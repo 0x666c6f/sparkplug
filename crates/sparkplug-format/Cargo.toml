@@ -1,0 +1,22 @@
+[package]
+name = "sparkplug-format"
+description = "The .splug artifact format: reader, residency, converter, tokenizer table"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sparkplug-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+blake3 = { workspace = true }
+crc32c = { workspace = true }
+fancy-regex = { workspace = true }
+rayon = { workspace = true }
+libc = { workspace = true }
+base64 = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

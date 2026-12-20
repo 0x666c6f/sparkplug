@@ -1,0 +1,51 @@
+//! Engine counters (ARCHITECTURE.md §10). Written by the engine thread, read by `/metrics`.
+use std::collections::VecDeque;
+
+use super::request::RequestState;
+use crate::ids::RequestId;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EngineStats {
+    pub submitted: u64,
+    pub rejected_queue_full: u64,
+    pub admitted: u64,
+    pub completed: u64,
+    pub cancelled: u64,
+    pub failed: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub generated_tokens: u64,
+    pub prefill_passes: u64,
+    pub steps: u64,
+    pub host_sampler_steps: u64,
+    /// The largest number of requests ever between `Admitted` and `Finalizing` at once (I1: 1).
+    pub max_active: u32,
+    pub active: u32,
+    pub queued: u32,
+    pub step_time_total_s: f64,
+}
+
+/// A bounded log of request state transitions, for observability and the E-tests.
+#[derive(Debug, Default)]
+pub struct TransitionLog {
+    entries: VecDeque<(RequestId, RequestState)>,
+}
+
+impl TransitionLog {
+    const CAP: usize = 4096;
+
+    pub fn push(&mut self, id: RequestId, s: RequestState) {
+        if self.entries.len() == Self::CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((id, s));
+    }
+
+    pub fn of(&self, id: RequestId) -> Vec<RequestState> {
+        self.entries.iter().filter(|e| e.0 == id).map(|e| e.1).collect()
+    }
+
+    pub fn all(&self) -> Vec<(RequestId, RequestState)> {
+        self.entries.iter().copied().collect()
+    }
+}

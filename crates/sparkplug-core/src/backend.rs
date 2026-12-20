@@ -1,0 +1,878 @@
+//! The kernel-call seam S2: `Backend`, `KernelCall` and the `#[repr(C)]` mirrors of
+//! `crates/sparkplug-cuda/include/sparkplug_cuda.h` (ARCHITECTURE.md §3.6, §5).
+//!
+//! Every pointer field is a device address stored as `u64` (`Dev`), so the structs are plain old
+//! data on every 64-bit host and `Send`. Sizes and field offsets are asserted at compile time below
+//! and checked against the C header by `sparkplug-cuda`'s ABI test.
+use crate::error::BackendError;
+use crate::weights::HostRegion;
+
+/// A device address (`void*` in the C header). 0 is NULL.
+pub type Dev = u64;
+
+pub const SPK_ABI_VERSION: u32 = 1;
+
+pub const SPK_OK: i32 = 0;
+pub const SPK_E_CUDA: i32 = 1;
+pub const SPK_E_UNSUPPORTED: i32 = 2;
+pub const SPK_E_OOM: i32 = 3;
+pub const SPK_E_INVALID: i32 = 4;
+pub const SPK_E_CAPTURE: i32 = 5;
+pub const SPK_E_FAULT: i32 = 6;
+
+pub const SPK_REG_MAPPED: u32 = 1;
+pub const SPK_REG_READ_ONLY: u32 = 2;
+pub const SPK_MEM_STATE: u32 = 0;
+pub const SPK_MEM_SCRATCH: u32 = 1;
+pub const SPK_MEM_CONTROL: u32 = 2;
+pub const SPK_ADVISE_READ_MOSTLY: u32 = 1;
+
+pub const SPK_ROWS_ALL: u32 = 0;
+pub const SPK_ROWS_COMMIT: u32 = 1;
+
+pub const SPK_RN_WRITE: u32 = 1;
+pub const SPK_RN_READ_A: u32 = 2;
+pub const SPK_RN_READ_B: u32 = 4;
+pub const SPK_RN_PLAIN: u32 = 8;
+
+pub const SPK_EPI_NONE: u32 = 0;
+pub const SPK_EPI_CLAMPED_RELU2_BF16: u32 = 1;
+pub const SPK_EPI_ADD_BF16: u32 = 2;
+pub const SPK_EPI_WHT64_HALF: u32 = 3;
+pub const SPK_EPI_F32: u32 = 4;
+/// M0 addition: store FP16 without rotation (the latent input of the MXFP4 experts, K08).
+pub const SPK_EPI_HALF: u32 = 5;
+
+pub const SPK_DSA_APPEND: u32 = 1;
+pub const SPK_DSA_TOPK: u32 = 2;
+
+pub const SPK_HEAD_SCREEN: u32 = 1;
+pub const SPK_HEAD_RESCORE: u32 = 2;
+pub const SPK_HEAD_FULL: u32 = 4;
+pub const SPK_HEAD_ARGMAX: u32 = 8;
+
+pub const SPK_SV_SAMPLE: u32 = 1;
+pub const SPK_SV_VERIFY: u32 = 2;
+
+/// `flags_out` bits of the step control block.
+pub const CTL_SCREEN_OVERFLOW: u32 = 1;
+pub const CTL_STOP_HIT: u32 = 2;
+pub const CTL_NUMERIC_FAULT: u32 = 4;
+
+/// Device attributes read by `spk_rt_probe` (WEIGHT_FORMAT.md §7.2).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpkDeviceInfo {
+    pub abi_version: u32,
+    pub cc_major: u32,
+    pub cc_minor: u32,
+    pub sm_count: u32,
+    pub total_mem_bytes: u64,
+    pub integrated: u32,
+    pub can_map_host_memory: u32,
+    pub unified_addressing: u32,
+    pub host_register_supported: u32,
+    pub host_register_read_only_supported: u32,
+    pub can_use_host_pointer_for_registered_mem: u32,
+    pub pageable_memory_access: u32,
+    pub pageable_uses_host_page_tables: u32,
+    pub concurrent_managed_access: u32,
+    pub direct_managed_mem_access_from_host: u32,
+    pub reserved: [u32; 6],
+    pub name: [u8; 64],
+}
+
+/// A stored weight tensor: the fields of a TensorDesc a kernel needs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpkWeight {
+    pub dev: Dev,
+    pub bytes: u64,
+    pub format: u32,
+    pub n: u32,
+    pub k: u32,
+    pub group: u32,
+    pub tile_rows: u32,
+    pub reserved: u32,
+    pub stride_bytes: u64,
+    pub sub_offsets: [u64; 4],
+    pub aux: u64,
+}
+
+/// The 512-byte step control block (ARCHITECTURE.md §5.3).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpkStepCtl {
+    pub request_seed: u64,
+    pub position: u64,
+    pub rows: u32,
+    pub k_drafts: u32,
+    pub window_ids: [u32; 8],
+    pub slot_of_row: [u32; 8],
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub top_k: u32,
+    pub sampler_mode: u32,
+    pub n_stop_ids: u32,
+    pub stop_ids: [u32; 16],
+    pub context_len: u64,
+    pub ring_base: u32,
+    pub flags_in: u32,
+    pub pad0: [u8; 64],
+    pub n_emit: u32,
+    pub n_acc: u32,
+    pub emit_ids: [u32; 8],
+    pub next_drafts: [u32; 8],
+    pub commit_row: u32,
+    pub flags_out: u32,
+    pub prev_position: u64,
+    pub cand_count: [u32; 8],
+    pub active_routes: u32,
+    pub prev_ring_base: u32,
+    pub pad1: [u8; 128],
+}
+
+impl Default for SpkStepCtl {
+    fn default() -> Self {
+        SpkStepCtl {
+            request_seed: 0,
+            position: 0,
+            rows: 0,
+            k_drafts: 0,
+            window_ids: [0; 8],
+            slot_of_row: [0; 8],
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            top_k: 0,
+            sampler_mode: 0,
+            n_stop_ids: 0,
+            stop_ids: [0; 16],
+            context_len: 0,
+            ring_base: 0,
+            flags_in: 0,
+            pad0: [0; 64],
+            n_emit: 0,
+            n_acc: 0,
+            emit_ids: [0; 8],
+            next_drafts: [0; 8],
+            commit_row: 0,
+            flags_out: 0,
+            prev_position: 0,
+            cand_count: [0; 8],
+            active_routes: 0,
+            prev_ring_base: 0,
+            pad1: [0; 128],
+        }
+    }
+}
+
+impl SpkStepCtl {
+    pub const BYTES: usize = 512;
+
+    pub fn to_bytes(&self) -> [u8; 512] {
+        let mut out = [0u8; 512];
+        let mut w = Writer { buf: &mut out, at: 0 };
+        w.u64(self.request_seed);
+        w.u64(self.position);
+        w.u32(self.rows);
+        w.u32(self.k_drafts);
+        self.window_ids.iter().for_each(|&v| w.u32(v));
+        self.slot_of_row.iter().for_each(|&v| w.u32(v));
+        w.f32(self.temperature);
+        w.f32(self.top_p);
+        w.f32(self.min_p);
+        w.u32(self.top_k);
+        w.u32(self.sampler_mode);
+        w.u32(self.n_stop_ids);
+        self.stop_ids.iter().for_each(|&v| w.u32(v));
+        w.u64(self.context_len);
+        w.u32(self.ring_base);
+        w.u32(self.flags_in);
+        w.at += 64;
+        w.u32(self.n_emit);
+        w.u32(self.n_acc);
+        self.emit_ids.iter().for_each(|&v| w.u32(v));
+        self.next_drafts.iter().for_each(|&v| w.u32(v));
+        w.u32(self.commit_row);
+        w.u32(self.flags_out);
+        w.u64(self.prev_position);
+        self.cand_count.iter().for_each(|&v| w.u32(v));
+        w.u32(self.active_routes);
+        w.u32(self.prev_ring_base);
+        debug_assert_eq!(w.at, 384);
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> SpkStepCtl {
+        assert!(b.len() >= 512);
+        let mut r = Reader { buf: b, at: 0 };
+        let mut c = SpkStepCtl { request_seed: r.u64(), position: r.u64(), rows: r.u32(), k_drafts: r.u32(), ..Default::default() };
+        c.window_ids.iter_mut().for_each(|v| *v = r.u32());
+        c.slot_of_row.iter_mut().for_each(|v| *v = r.u32());
+        c.temperature = r.f32();
+        c.top_p = r.f32();
+        c.min_p = r.f32();
+        c.top_k = r.u32();
+        c.sampler_mode = r.u32();
+        c.n_stop_ids = r.u32();
+        c.stop_ids.iter_mut().for_each(|v| *v = r.u32());
+        c.context_len = r.u64();
+        c.ring_base = r.u32();
+        c.flags_in = r.u32();
+        r.at += 64;
+        c.n_emit = r.u32();
+        c.n_acc = r.u32();
+        c.emit_ids.iter_mut().for_each(|v| *v = r.u32());
+        c.next_drafts.iter_mut().for_each(|v| *v = r.u32());
+        c.commit_row = r.u32();
+        c.flags_out = r.u32();
+        c.prev_position = r.u64();
+        c.cand_count.iter_mut().for_each(|v| *v = r.u32());
+        c.active_routes = r.u32();
+        c.prev_ring_base = r.u32();
+        c
+    }
+}
+
+struct Writer<'a> {
+    buf: &'a mut [u8],
+    at: usize,
+}
+impl Writer<'_> {
+    fn u32(&mut self, v: u32) {
+        self.buf[self.at..self.at + 4].copy_from_slice(&v.to_le_bytes());
+        self.at += 4;
+    }
+    fn u64(&mut self, v: u64) {
+        self.buf[self.at..self.at + 8].copy_from_slice(&v.to_le_bytes());
+        self.at += 8;
+    }
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
+    }
+}
+struct Reader<'a> {
+    buf: &'a [u8],
+    at: usize,
+}
+impl Reader<'_> {
+    fn u32(&mut self) -> u32 {
+        let v = u32::from_le_bytes(self.buf[self.at..self.at + 4].try_into().unwrap());
+        self.at += 4;
+        v
+    }
+    fn u64(&mut self) -> u64 {
+        let v = u64::from_le_bytes(self.buf[self.at..self.at + 8].try_into().unwrap());
+        self.at += 8;
+        v
+    }
+    fn f32(&mut self) -> f32 {
+        f32::from_bits(self.u32())
+    }
+}
+
+/// The active slot as kernels see it (ARCHITECTURE.md §5.3).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpkSlotView {
+    pub kv_rows: [Dev; 16],
+    pub index_keys: [Dev; 16],
+    pub ring: Dev,
+    pub capacity_tokens: u64,
+    pub kv_layers: u32,
+    pub ring_entries: u32,
+    pub recurrent_bytes: u64,
+}
+
+impl SpkSlotView {
+    pub const BYTES: usize = 288;
+
+    pub fn to_bytes(&self) -> [u8; 288] {
+        let mut out = [0u8; 288];
+        let mut w = Writer { buf: &mut out, at: 0 };
+        self.kv_rows.iter().for_each(|&v| w.u64(v));
+        self.index_keys.iter().for_each(|&v| w.u64(v));
+        w.u64(self.ring);
+        w.u64(self.capacity_tokens);
+        w.u32(self.kv_layers);
+        w.u32(self.ring_entries);
+        w.u64(self.recurrent_bytes);
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> SpkSlotView {
+        let mut r = Reader { buf: b, at: 0 };
+        let mut s = SpkSlotView::default();
+        s.kv_rows.iter_mut().for_each(|v| *v = r.u64());
+        s.index_keys.iter_mut().for_each(|v| *v = r.u64());
+        s.ring = r.u64();
+        s.capacity_tokens = r.u64();
+        s.kv_layers = r.u32();
+        s.ring_entries = r.u32();
+        s.recurrent_bytes = r.u64();
+        s
+    }
+}
+
+/// K01 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkEmbedGatherArgs {
+    pub ctl: Dev,
+    /// NULL → `ctl->window_ids`.
+    pub ids: Dev,
+    pub table: SpkWeight,
+    /// BF16 [rows, 3, d]; may be NULL.
+    pub streams: Dev,
+    /// BF16 [rows, d]; may be NULL.
+    pub plain: Dev,
+    pub rows: u32,
+    pub d_model: u32,
+}
+
+/// K02 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkResidNormArgs {
+    pub streams: Dev,
+    pub update: Dev,
+    pub out_a: Dev,
+    pub out_b: Dev,
+    pub plain_in: Dev,
+    pub write_gain: [f32; 3],
+    pub retain: [f32; 3],
+    pub read_a: [f32; 3],
+    pub read_b: [f32; 3],
+    pub weight_a: Dev,
+    pub weight_b: Dev,
+    pub eps: f32,
+    pub ops: u32,
+    pub rows: u32,
+    pub d_model: u32,
+}
+
+/// K03 / K04 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkLinearArgs {
+    pub w: SpkWeight,
+    pub x: Dev,
+    pub y: Dev,
+    pub add: Dev,
+    pub ctl: Dev,
+    pub wht_sign_mask: u64,
+    pub clamp: f32,
+    pub epilogue: u32,
+    pub rows: u32,
+    pub row_sel: u32,
+    pub ksplit: u32,
+    /// Explicit tail padding (M0).
+    pub reserved: u32,
+}
+
+/// K05 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkRouterArgs {
+    pub gate: SpkWeight,
+    pub bias: Dev,
+    pub x: Dev,
+    pub logits_in: Dev,
+    pub logits: Dev,
+    pub ids: Dev,
+    pub weights: Dev,
+    pub groups: Dev,
+    pub ctl: Dev,
+    pub routed_scale: f32,
+    pub cum_mass: f32,
+    pub top_k: u32,
+    pub min_k: u32,
+    pub prune: u32,
+    pub rows: u32,
+    pub row_sel: u32,
+    pub group_width: u32,
+}
+
+/// K06 / K07 / K08 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkExpertArgs {
+    pub experts: SpkWeight,
+    pub a: Dev,
+    pub groups: Dev,
+    pub h: Dev,
+    pub y: Dev,
+    pub out: Dev,
+    pub latent_norm_weight: Dev,
+    pub eps: f32,
+    pub clamp: f32,
+    pub rows: u32,
+    pub chunk_rows: u32,
+    pub flags: u32,
+    /// M0 addition (in the former tail padding): routes per row.
+    pub top_k: u32,
+}
+
+/// K09 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkGdpDecodeArgs {
+    pub u: Dev,
+    pub x: Dev,
+    pub out: Dev,
+    pub decay_beta: Dev,
+    pub conv: Dev,
+    pub decay_params: Dev,
+    pub o_norm_weight: Dev,
+    pub ctl: Dev,
+    pub slot: Dev,
+    pub ring_offset: u64,
+    pub rows: u32,
+    pub heads: u32,
+    pub key_dim: u32,
+    pub value_dim: u32,
+    pub householder: u32,
+    pub flags: u32,
+    /// M0 addition: width of `x`.
+    pub d_model: u32,
+    pub reserved: u32,
+}
+
+/// K10 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkGdpPrefillArgs {
+    pub u: Dev,
+    pub x: Dev,
+    pub out: Dev,
+    pub records: Dev,
+    pub decay_beta: Dev,
+    pub conv: Dev,
+    pub decay_params: Dev,
+    pub o_norm_weight: Dev,
+    pub slot: Dev,
+    pub ring_offset: u64,
+    pub ring_in: u32,
+    pub ring_out: u32,
+    pub checkpoint_bitmap: Dev,
+    pub checkpoint_out: Dev,
+    pub start_position: u64,
+    pub rows: u32,
+    pub heads: u32,
+    pub key_dim: u32,
+    pub value_dim: u32,
+    pub householder: u32,
+    /// The header's `reserved` field, used in M0 for the width of `x`.
+    pub d_model: u32,
+}
+
+/// K11 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkDsaIndexArgs {
+    pub qkv: Dev,
+    pub x: Dev,
+    pub q_idx: Dev,
+    pub wk_wp: SpkWeight,
+    pub q_norm: Dev,
+    pub k_norm: Dev,
+    pub head_w: Dev,
+    pub x_ln: Dev,
+    pub sel: Dev,
+    pub ctl: Dev,
+    pub slot: Dev,
+    pub start_position: u64,
+    pub ops: u32,
+    pub rows: u32,
+    pub kv_layer: u32,
+    pub topk: u32,
+    pub from_ctl: u32,
+    pub row_sel: u32,
+    /// M0 additions: the attention and indexer geometry.
+    pub q_heads: u32,
+    pub head_dim: u32,
+    pub idx_heads: u32,
+    pub idx_dim: u32,
+}
+
+/// K12 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkSmqaArgs {
+    pub qkv: Dev,
+    pub sel: Dev,
+    pub out: Dev,
+    pub ctl: Dev,
+    pub slot: Dev,
+    pub rows: u32,
+    pub kv_layer: u32,
+    pub heads: u32,
+    pub head_dim: u32,
+    pub topk: u32,
+    pub row_sel: u32,
+}
+
+/// K13 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkHeadArgs {
+    pub head: SpkWeight,
+    pub q2_codes: SpkWeight,
+    pub q2_params: SpkWeight,
+    pub shortlist: Dev,
+    pub x: Dev,
+    pub logits: Dev,
+    pub approx: Dev,
+    pub cand_ids: Dev,
+    pub cand_logits: Dev,
+    pub argmax_out: Dev,
+    pub ctl: Dev,
+    pub margin: f32,
+    pub ops: u32,
+    pub rows: u32,
+    pub cap: u32,
+    pub min_rank: u32,
+    pub row_sel: u32,
+    pub reserved: u32,
+    /// Explicit tail padding (M0).
+    pub reserved2: u32,
+}
+
+/// K14 arguments.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkSampleArgs {
+    pub ctl: Dev,
+    pub cand_ids: Dev,
+    pub cand_logits: Dev,
+    pub logits: Dev,
+    pub sampled: Dev,
+    pub ops: u32,
+    pub rows: u32,
+    pub cap: u32,
+    pub vocab: u32,
+    /// M0 additions: ring size for `ring_base` advance in `verify_commit`.
+    pub ring_entries: u32,
+    pub reserved: u32,
+}
+
+/// `(struct name, size, [(field, offset)])` for every C struct.
+pub type AbiLayout = Vec<(&'static str, usize, Vec<(&'static str, usize)>)>;
+
+/// Expected `(size, [(field, offset)])` of every C struct; the CUDA crate checks the C side
+/// against the same table.
+pub fn abi_layout() -> AbiLayout {
+    use std::mem::{offset_of, size_of};
+    macro_rules! layout {
+        ($t:ty, $name:literal, [$($f:ident),*]) => {
+            ($name, size_of::<$t>(), vec![$((stringify!($f), offset_of!($t, $f))),*])
+        };
+    }
+    vec![
+        layout!(SpkDeviceInfo, "SpkDeviceInfo", [abi_version, total_mem_bytes, integrated, direct_managed_mem_access_from_host, reserved, name]),
+        layout!(SpkWeight, "SpkWeight", [dev, bytes, format, n, k, group, tile_rows, stride_bytes, sub_offsets, aux]),
+        layout!(
+            SpkStepCtl,
+            "SpkStepCtl",
+            [
+                request_seed,
+                position,
+                rows,
+                k_drafts,
+                window_ids,
+                slot_of_row,
+                temperature,
+                top_p,
+                min_p,
+                top_k,
+                sampler_mode,
+                n_stop_ids,
+                stop_ids,
+                context_len,
+                ring_base,
+                flags_in,
+                pad0,
+                n_emit,
+                n_acc,
+                emit_ids,
+                next_drafts,
+                commit_row,
+                flags_out,
+                prev_position,
+                cand_count,
+                active_routes,
+                prev_ring_base,
+                pad1
+            ]
+        ),
+        layout!(SpkSlotView, "SpkSlotView", [kv_rows, index_keys, ring, capacity_tokens, kv_layers, ring_entries, recurrent_bytes]),
+        layout!(SpkEmbedGatherArgs, "SpkEmbedGatherArgs", [ctl, ids, table, streams, plain, rows, d_model]),
+        layout!(
+            SpkResidNormArgs,
+            "SpkResidNormArgs",
+            [streams, update, out_a, out_b, plain_in, write_gain, retain, read_a, read_b, weight_a, weight_b, eps, ops, rows, d_model]
+        ),
+        layout!(SpkLinearArgs, "SpkLinearArgs", [w, x, y, add, ctl, wht_sign_mask, clamp, epilogue, rows, row_sel, ksplit, reserved]),
+        layout!(
+            SpkRouterArgs,
+            "SpkRouterArgs",
+            [gate, bias, x, logits_in, logits, ids, weights, groups, ctl, routed_scale, cum_mass, top_k, min_k, prune, rows, row_sel, group_width]
+        ),
+        layout!(SpkExpertArgs, "SpkExpertArgs", [experts, a, groups, h, y, out, latent_norm_weight, eps, clamp, rows, chunk_rows, flags, top_k]),
+        layout!(
+            SpkGdpDecodeArgs,
+            "SpkGdpDecodeArgs",
+            [
+                u,
+                x,
+                out,
+                decay_beta,
+                conv,
+                decay_params,
+                o_norm_weight,
+                ctl,
+                slot,
+                ring_offset,
+                rows,
+                heads,
+                key_dim,
+                value_dim,
+                householder,
+                flags,
+                d_model,
+                reserved
+            ]
+        ),
+        layout!(
+            SpkGdpPrefillArgs,
+            "SpkGdpPrefillArgs",
+            [
+                u,
+                x,
+                out,
+                records,
+                decay_beta,
+                conv,
+                decay_params,
+                o_norm_weight,
+                slot,
+                ring_offset,
+                ring_in,
+                ring_out,
+                checkpoint_bitmap,
+                checkpoint_out,
+                start_position,
+                rows,
+                heads,
+                key_dim,
+                value_dim,
+                householder,
+                d_model
+            ]
+        ),
+        layout!(
+            SpkDsaIndexArgs,
+            "SpkDsaIndexArgs",
+            [
+                qkv,
+                x,
+                q_idx,
+                wk_wp,
+                q_norm,
+                k_norm,
+                head_w,
+                x_ln,
+                sel,
+                ctl,
+                slot,
+                start_position,
+                ops,
+                rows,
+                kv_layer,
+                topk,
+                from_ctl,
+                row_sel,
+                q_heads,
+                head_dim,
+                idx_heads,
+                idx_dim
+            ]
+        ),
+        layout!(SpkSmqaArgs, "SpkSmqaArgs", [qkv, sel, out, ctl, slot, rows, kv_layer, heads, head_dim, topk, row_sel]),
+        layout!(
+            SpkHeadArgs,
+            "SpkHeadArgs",
+            [
+                head,
+                q2_codes,
+                q2_params,
+                shortlist,
+                x,
+                logits,
+                approx,
+                cand_ids,
+                cand_logits,
+                argmax_out,
+                ctl,
+                margin,
+                ops,
+                rows,
+                cap,
+                min_rank,
+                row_sel,
+                reserved,
+                reserved2
+            ]
+        ),
+        layout!(SpkSampleArgs, "SpkSampleArgs", [ctl, cand_ids, cand_logits, logits, sampled, ops, rows, cap, vocab, ring_entries, reserved]),
+    ]
+}
+
+// The documented sizes (ARCHITECTURE.md §5.3, and the derived sizes of the other structs).
+const _: () = assert!(std::mem::size_of::<SpkStepCtl>() == 512);
+const _: () = assert!(std::mem::offset_of!(SpkStepCtl, n_emit) == 256);
+const _: () = assert!(std::mem::offset_of!(SpkStepCtl, context_len) == 176);
+const _: () = assert!(std::mem::offset_of!(SpkStepCtl, prev_ring_base) == 380);
+const _: () = assert!(std::mem::size_of::<SpkSlotView>() == 288);
+const _: () = assert!(std::mem::size_of::<SpkWeight>() == 88);
+const _: () = assert!(std::mem::size_of::<SpkDeviceInfo>() == 152);
+
+/// One launcher call (14 variants ↔ 14 kernel families ↔ 14 `spk_k_*` functions).
+#[derive(Debug, Clone, Copy)]
+pub enum KernelCall<'a> {
+    EmbedGather(&'a SpkEmbedGatherArgs),
+    ResidNorm(&'a SpkResidNormArgs),
+    LinearDecode(&'a SpkLinearArgs),
+    LinearPrefill(&'a SpkLinearArgs),
+    RouterTopk(&'a SpkRouterArgs),
+    W25Decode(&'a SpkExpertArgs),
+    W25Prefill(&'a SpkExpertArgs),
+    Mxfp4Moe(&'a SpkExpertArgs),
+    GdpDecode(&'a SpkGdpDecodeArgs),
+    GdpPrefill(&'a SpkGdpPrefillArgs),
+    DsaIndex(&'a SpkDsaIndexArgs),
+    SmqaAttend(&'a SpkSmqaArgs),
+    HeadScreen(&'a SpkHeadArgs),
+    SampleVerify(&'a SpkSampleArgs),
+}
+
+impl KernelCall<'_> {
+    /// The kernel family id, K01…K14.
+    pub fn family(&self) -> &'static str {
+        match self {
+            KernelCall::EmbedGather(_) => "K01",
+            KernelCall::ResidNorm(_) => "K02",
+            KernelCall::LinearDecode(_) => "K03",
+            KernelCall::LinearPrefill(_) => "K04",
+            KernelCall::RouterTopk(_) => "K05",
+            KernelCall::W25Decode(_) => "K06",
+            KernelCall::W25Prefill(_) => "K07",
+            KernelCall::Mxfp4Moe(_) => "K08",
+            KernelCall::GdpDecode(_) => "K09",
+            KernelCall::GdpPrefill(_) => "K10",
+            KernelCall::DsaIndex(_) => "K11",
+            KernelCall::SmqaAttend(_) => "K12",
+            KernelCall::HeadScreen(_) => "K13",
+            KernelCall::SampleVerify(_) => "K14",
+        }
+    }
+}
+
+/// Memory classes of `Backend::alloc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemClass {
+    State,
+    Scratch,
+    /// Host- and device-visible (step control block, active-slot record).
+    Control,
+}
+
+/// An allocation made by a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buf {
+    pub dev: Dev,
+    pub bytes: u64,
+    pub class: MemClass,
+}
+
+impl Buf {
+    pub fn slice(&self, offset: u64, bytes: u64) -> BufSlice {
+        assert!(offset + bytes <= self.bytes, "slice out of range");
+        BufSlice { dev: self.dev + offset, bytes }
+    }
+    pub fn all(&self) -> BufSlice {
+        BufSlice { dev: self.dev, bytes: self.bytes }
+    }
+}
+
+/// A byte range of device-addressable memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufSlice {
+    pub dev: Dev,
+    pub bytes: u64,
+}
+
+/// A captured graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GraphId(pub u32);
+
+/// What the backend can do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCaps {
+    pub name: String,
+    pub is_reference: bool,
+    pub sm_count: u32,
+}
+
+/// Who executes kernel calls: the CUDA backend or the CPU reference backend.
+pub trait Backend: Send {
+    fn caps(&self) -> &DeviceCaps;
+    fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError>;
+    fn free(&mut self, buf: Buf);
+    /// Makes a host region addressable by kernels; returns its device address.
+    fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError>;
+    /// Enqueued, ordered device-to-device copy.
+    fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError>;
+    fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError>;
+    fn begin_graph(&mut self) -> Result<(), BackendError>;
+    fn end_graph(&mut self) -> Result<GraphId, BackendError>;
+    fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError>;
+    fn sync(&mut self) -> Result<(), BackendError>;
+    /// M0 addition: host write into backend memory (control block, id buffers, state reset).
+    /// Ordered after previously enqueued work.
+    fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError>;
+    /// M0 addition: host read of backend memory after `sync`.
+    fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_ctl_serialisation_matches_repr_c_offsets() {
+        let mut c = SpkStepCtl { position: 77, context_len: 99, ring_base: 3, n_emit: 2, ..Default::default() };
+        c.emit_ids[1] = 1234;
+        c.prev_ring_base = 9;
+        let b = c.to_bytes();
+        assert_eq!(u64::from_le_bytes(b[8..16].try_into().unwrap()), 77);
+        assert_eq!(u64::from_le_bytes(b[176..184].try_into().unwrap()), 99);
+        assert_eq!(u32::from_le_bytes(b[256..260].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(b[268..272].try_into().unwrap()), 1234);
+        assert_eq!(u32::from_le_bytes(b[380..384].try_into().unwrap()), 9);
+        let back = SpkStepCtl::from_bytes(&b);
+        assert_eq!(back.to_bytes(), b);
+    }
+
+    #[test]
+    fn slot_view_round_trips() {
+        let mut s = SpkSlotView { ring: 0x1000, capacity_tokens: 4096, kv_layers: 9, ring_entries: 4, recurrent_bytes: 28_409_856, ..Default::default() };
+        s.kv_rows[8] = 0xABCD;
+        let b = s.to_bytes();
+        assert_eq!(SpkSlotView::from_bytes(&b), s);
+        assert_eq!(u64::from_le_bytes(b[64..72].try_into().unwrap()), 0xABCD);
+        assert_eq!(u64::from_le_bytes(b[280..288].try_into().unwrap()), 28_409_856);
+    }
+}

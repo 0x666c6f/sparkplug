@@ -1,0 +1,298 @@
+//! Command-line definitions (API_AND_CLI.md §1–§5).
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+pub const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (git ",
+    env!("SPARKPLUG_GIT_SHA"),
+    "; features: ",
+    env!("SPARKPLUG_FEATURES"),
+    "; abi ",
+    env!("SPARKPLUG_ABI_VERSION"),
+    ")"
+);
+
+#[derive(Debug, Parser)]
+#[command(name = "sparkplug", version, long_version = LONG_VERSION, about = "Single-request inference for NemoChonk-Nano on GB10")]
+pub struct Cli {
+    /// TOML configuration file.
+    #[arg(long, global = true, env = "SPARKPLUG_CONFIG", value_name = "FILE")]
+    pub config: Option<PathBuf>,
+    #[arg(long, global = true, env = "SPARKPLUG_LOG_LEVEL", default_value = "info")]
+    pub log_level: LogLevel,
+    /// Logs go to stderr; stdout is reserved for results.
+    #[arg(long, global = true, env = "SPARKPLUG_LOG_FORMAT", default_value = "text")]
+    pub log_format: LogFormat,
+    #[arg(long, global = true, env = "SPARKPLUG_COLOR", default_value = "auto")]
+    pub color: Color,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Serve the OpenAI-compatible HTTP API.
+    Serve(ServeArgs),
+    /// One-shot generation in the terminal.
+    Run(RunArgs),
+    /// Measure the gates of SPEC.md §10.
+    Bench(BenchArgs),
+    /// Convert a checkpoint into a .splug artifact, or verify / inspect one.
+    Convert(ConvertArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum Residency {
+    Auto,
+    Registered,
+    Pageable,
+    Pinned,
+    Device,
+}
+
+impl Residency {
+    pub fn name(self) -> &'static str {
+        match self {
+            Residency::Auto => "auto",
+            Residency::Registered => "registered",
+            Residency::Pageable => "pageable",
+            Residency::Pinned => "pinned",
+            Residency::Device => "device",
+        }
+    }
+}
+
+/// Engine and model flags shared by `serve` and `run`.
+#[derive(Debug, Clone, Args)]
+pub struct EngineArgs {
+    /// Tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64.
+    #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072)]
+    pub max_context: u32,
+    /// Default K (draft tokens per step). M0 runs K = 0.
+    #[arg(long, env = "SPARKPLUG_MTP_K", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=2))]
+    pub mtp_k: u8,
+    #[arg(long, env = "SPARKPLUG_RESIDENCY", default_value = "auto")]
+    pub residency: Residency,
+    #[arg(long, env = "SPARKPLUG_ROUTER_MIN_K", default_value_t = 6)]
+    pub router_min_k: u32,
+    #[arg(long, env = "SPARKPLUG_ROUTER_CUM_MASS", default_value_t = 0.90)]
+    pub router_cum_mass: f32,
+    #[arg(long, env = "SPARKPLUG_ROUTER_UNPRUNED_BLOCKS", value_delimiter = ',', default_value = "27")]
+    pub router_unpruned_blocks: Vec<u16>,
+    #[arg(long, env = "SPARKPLUG_NO_ROUTER_PRUNING")]
+    pub no_router_pruning: bool,
+    #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN")]
+    pub no_head_screen: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// The artifact to serve.
+    #[arg(env = "SPARKPLUG_MODEL", value_name = "ARTIFACT.splug")]
+    pub artifact: PathBuf,
+    #[arg(long, env = "SPARKPLUG_HOST", default_value = "127.0.0.1")]
+    pub host: String,
+    #[arg(long, env = "SPARKPLUG_PORT", default_value_t = 8000)]
+    pub port: u16,
+    /// Names accepted in `model` and listed by /v1/models.
+    #[arg(long, env = "SPARKPLUG_SERVED_MODEL_NAME", num_args = 1.., default_value = "nemochonk-nano")]
+    pub served_model_name: Vec<String>,
+    #[arg(long, env = "SPARKPLUG_API_KEY", hide_env_values = true)]
+    pub api_key: Option<String>,
+    #[arg(long, env = "SPARKPLUG_SLOTS", default_value_t = 4)]
+    pub slots: u32,
+    #[arg(long, env = "SPARKPLUG_CHECKPOINT_BUDGET", default_value = "4GiB", value_parser = parse_size)]
+    pub checkpoint_budget: u64,
+    #[arg(long, env = "SPARKPLUG_TURN_KEEP", default_value_t = 8)]
+    pub turn_keep: u32,
+    #[arg(long, env = "SPARKPLUG_QUEUE_CAPACITY", default_value_t = 8)]
+    pub queue_capacity: usize,
+    #[arg(long, env = "SPARKPLUG_MAX_PREFILL_ROWS", default_value_t = 8192)]
+    pub max_prefill_rows: u32,
+    #[arg(long, env = "SPARKPLUG_MAX_BODY_BYTES", default_value = "32MiB", value_parser = parse_size)]
+    pub max_body_bytes: u64,
+    #[arg(long, env = "SPARKPLUG_SHUTDOWN_GRACE", default_value_t = 30)]
+    pub shutdown_grace: u64,
+    #[command(flatten)]
+    pub engine: EngineArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    #[arg(env = "SPARKPLUG_MODEL", value_name = "ARTIFACT.splug")]
+    pub artifact: PathBuf,
+    /// The user message (stdin if neither this nor --prompt-file is given).
+    #[arg(short, long, conflicts_with = "prompt_file")]
+    pub prompt: Option<String>,
+    #[arg(long, value_name = "FILE")]
+    pub prompt_file: Option<PathBuf>,
+    #[arg(long)]
+    pub system: Option<String>,
+    /// No chat template: `<s>` followed by the tokenised text.
+    #[arg(long)]
+    pub raw: bool,
+    #[arg(long, default_value_t = 512)]
+    pub max_tokens: u32,
+    #[arg(long, default_value_t = 1.0)]
+    pub temperature: f32,
+    #[arg(long, default_value_t = 1.0)]
+    pub top_p: f32,
+    #[arg(long, default_value_t = 0)]
+    pub top_k: u32,
+    #[arg(long, default_value_t = 0.005)]
+    pub min_p: f32,
+    /// Random if absent.
+    #[arg(long)]
+    pub seed: Option<u64>,
+    #[arg(long, default_value = "high")]
+    pub reasoning_effort: ReasoningEffort,
+    /// Print one JSON object instead of streaming text.
+    #[arg(long)]
+    pub json: bool,
+    /// TTFT, decode tok/s and cached tokens to stderr.
+    #[arg(long)]
+    pub stats: bool,
+    #[command(flatten)]
+    pub engine: EngineArgs,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    None,
+    Low,
+    High,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub fn name(self) -> &'static str {
+        match self {
+            ReasoningEffort::None => "none",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::Max => "max",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    #[arg(value_name = "ARTIFACT.splug", required_unless_present = "url")]
+    pub artifact: Option<PathBuf>,
+    #[arg(long)]
+    pub suite: Suite,
+    #[arg(long)]
+    pub url: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub gate: bool,
+    #[arg(long, value_name = "FILE.json")]
+    pub report: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Suite {
+    Decode,
+    Prefill,
+    ColdStart,
+    Kernels,
+    Parity,
+    Soak,
+    All,
+}
+
+#[derive(Debug, Args)]
+pub struct ConvertArgs {
+    /// Checkpoint directory (params.json, tekken.json, consolidated-*.safetensors).
+    #[arg(long, value_name = "DIR")]
+    pub from_safetensors: Option<PathBuf>,
+    /// CHW25V01 routed-expert file (required for recipe w25-int4-mxfp8).
+    #[arg(long, value_name = "FILE")]
+    pub w25: Option<PathBuf>,
+    /// Draft-head shortlist; without it the artifact supports only K = 0.
+    #[arg(long, value_name = "FILE.json")]
+    pub shortlist: Option<PathBuf>,
+    /// Plan-only stand-in for --shortlist in a dry run (default 44,800 for NemoChonk-Nano).
+    #[arg(long, value_name = "N", requires = "dry_run")]
+    pub shortlist_rows: Option<u64>,
+    #[arg(long, default_value = "w25-int4-mxfp8")]
+    pub recipe: String,
+    #[arg(short, long, value_name = "FILE.splug")]
+    pub output: Option<PathBuf>,
+    #[arg(long)]
+    pub threads: Option<usize>,
+    /// Print the layout plan and byte budget; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub reproducible: bool,
+    #[arg(long)]
+    pub no_verify: bool,
+    #[arg(long)]
+    pub no_q2_screen: bool,
+    #[arg(long)]
+    pub force: bool,
+    /// Verify an existing artifact; exit 0 or 8.
+    #[arg(long, value_name = "FILE.splug", conflicts_with_all = ["inspect", "dry_run"])]
+    pub verify: Option<PathBuf>,
+    /// Print header, sections, tensors and provenance.
+    #[arg(long, value_name = "FILE.splug", conflicts_with = "dry_run")]
+    pub inspect: Option<PathBuf>,
+    /// JSON output for --inspect and --dry-run.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// A byte count with an optional `KiB`, `MiB` or `GiB` suffix.
+pub fn parse_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let (num, mul) =
+        [("GiB", 1u64 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)].iter().find_map(|(suf, m)| s.strip_suffix(suf).map(|n| (n.trim(), *m))).unwrap_or((s, 1));
+    let n: u64 = num.parse().map_err(|_| format!("{s:?} is not a size (bytes, or KiB / MiB / GiB)"))?;
+    n.checked_mul(mul).ok_or_else(|| format!("{s:?} overflows"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_accept_binary_suffixes() {
+        assert_eq!(parse_size("4GiB"), Ok(4_294_967_296));
+        assert_eq!(parse_size("32MiB"), Ok(33_554_432));
+        assert_eq!(parse_size("7 KiB"), Ok(7_168));
+        assert_eq!(parse_size("1234"), Ok(1234));
+        assert!(parse_size("4GB").is_err());
+    }
+
+    #[test]
+    fn clap_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "sparkplug-core"
+description = "sparkplug domain types, the six traits, the engine and the CPU reference backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+smallvec = { workspace = true }
+
+[dev-dependencies]

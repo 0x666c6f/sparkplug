@@ -1,0 +1,28 @@
+//! sparkplug-core: domain types, the six traits (`ModelArch`, `WeightStore`, `StatePool`,
+//! `Sampler`, `Backend`, `Tokenizer`), the engine and the CPU reference backend.
+//!
+//! This crate depends on no other sparkplug crate and on no CUDA symbol (ARCHITECTURE.md §1).
+pub mod arch;
+pub mod backend;
+pub mod engine;
+pub mod error;
+pub mod geometry;
+pub mod ids;
+pub mod layouts;
+pub mod numerics;
+pub mod reference;
+pub mod sampler;
+pub mod state;
+pub mod testing;
+pub mod tokenizer;
+pub mod weights;
+
+pub use arch::*;
+pub use backend::{Backend, KernelCall};
+pub use engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, Health};
+pub use error::*;
+pub use ids::*;
+pub use sampler::{Sampler, SamplingParams};
+pub use state::{CachePolicy, HostStatePool, PoolConfig, StatePool};
+pub use tokenizer::{ByteTokenizer, StreamDecoder, Tokenizer};
+pub use weights::*;

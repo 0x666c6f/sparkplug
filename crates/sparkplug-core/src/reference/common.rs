@@ -1,0 +1,137 @@
+//! Helpers shared by the reference kernels.
+use crate::backend::{Dev, SpkStepCtl, SpkWeight, SPK_ROWS_COMMIT};
+use crate::error::BackendError;
+use crate::layouts::{self, GroupMatrix};
+use crate::numerics::{e4m3_to_f32, f32_to_e4m3};
+use crate::weights::TensorFormat;
+
+use super::Mem;
+
+pub fn invalid<T>(msg: impl Into<String>) -> Result<T, BackendError> {
+    Err(BackendError::Invalid(msg.into()))
+}
+
+/// A decoded dense-linear weight.
+pub enum Matrix {
+    Group(GroupMatrix),
+    Dense { n: usize, k: usize, w: Vec<f32> },
+}
+
+impl Matrix {
+    pub fn load(m: &Mem, w: &SpkWeight) -> Result<Matrix, BackendError> {
+        let (n, k) = (w.n as usize, w.k as usize);
+        let bytes = m.read(w.dev, w.bytes as usize)?;
+        match TensorFormat::from_u16(w.format as u16) {
+            Some(TensorFormat::Int4G32T16) => Ok(Matrix::Group(layouts::int4_decode(&bytes, n, k))),
+            Some(TensorFormat::Mxfp8T16) => Ok(Matrix::Group(layouts::mxfp8_decode(&bytes, n, k))),
+            Some(TensorFormat::RawBf16) => {
+                if bytes.len() < n * k * 2 {
+                    return invalid("BF16 weight shorter than its shape");
+                }
+                Ok(Matrix::Dense { n, k, w: layouts::bf16_decode(&bytes[..n * k * 2]) })
+            }
+            other => invalid(format!("format {other:?} is not a dense linear format")),
+        }
+    }
+
+    pub fn n(&self) -> usize {
+        match self {
+            Matrix::Group(g) => g.n,
+            Matrix::Dense { n, .. } => *n,
+        }
+    }
+    pub fn k(&self) -> usize {
+        match self {
+            Matrix::Group(g) => g.k,
+            Matrix::Dense { k, .. } => *k,
+        }
+    }
+
+    pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
+        match self {
+            Matrix::Group(g) => g.matvec(x, y),
+            Matrix::Dense { n, k, w } => {
+                for r in 0..*n {
+                    y[r] = dot(&w[r * k..(r + 1) * k], x);
+                }
+            }
+        }
+    }
+
+    /// Exact logits of selected rows only (head rescore).
+    pub fn row_dot(&self, r: usize, x: &[f32]) -> f32 {
+        match self {
+            Matrix::Group(g) => {
+                let groups = g.k / 32;
+                let row = &g.q[r * g.k..(r + 1) * g.k];
+                (0..groups).map(|gi| g.scale[r * groups + gi] * dot(&row[gi * 32..gi * 32 + 32], &x[gi * 32..gi * 32 + 32])).sum()
+            }
+            Matrix::Dense { k, w, .. } => dot(&w[r * k..(r + 1) * k], x),
+        }
+    }
+}
+
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// `x · rsqrt(mean(x²) + eps) · w`.
+pub fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let r = 1.0 / (ms + eps).sqrt();
+    x.iter().zip(w).map(|(v, g)| v * r * g).collect()
+}
+
+/// LayerNorm with weight and bias.
+pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let r = 1.0 / (var + eps).sqrt();
+    x.iter().zip(w.iter().zip(b)).map(|(v, (g, bb))| (v - mean) * r * g + bb).collect()
+}
+
+/// The power of two at or above `amax / 448` (`(bits + 0x7FFFFF) & 0x7F800000`); 1 for zero.
+pub fn fp8_pow2_scale(amax: f32) -> f32 {
+    let s = f32::from_bits(((amax / 448.0).to_bits() + 0x7F_FFFF) & 0x7F80_0000);
+    if s == 0.0 || !s.is_finite() {
+        1.0
+    } else {
+        s
+    }
+}
+
+/// FP8-quantises `x` with one power-of-two scale; returns (codes, scale).
+pub fn fp8_quant(x: &[f32]) -> (Vec<u8>, f32) {
+    let amax = x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    let s = fp8_pow2_scale(amax);
+    (x.iter().map(|v| f32_to_e4m3(v / s)).collect(), s)
+}
+
+pub fn fp8_dequant(codes: &[u8], scale: f32) -> Vec<f32> {
+    codes.iter().map(|&c| e4m3_to_f32(c) * scale).collect()
+}
+
+pub fn read_ctl(m: &Mem, ctl: Dev) -> Result<SpkStepCtl, BackendError> {
+    if ctl == 0 {
+        return invalid("this call needs the step control block");
+    }
+    Ok(SpkStepCtl::from_bytes(&m.read(ctl, SpkStepCtl::BYTES)?))
+}
+
+pub fn write_ctl(m: &mut Mem, ctl: Dev, c: &SpkStepCtl) -> Result<(), BackendError> {
+    m.write(ctl, &c.to_bytes())
+}
+
+/// The rows a call acts on: all, or the commit row of the step control block.
+pub fn selected_rows(m: &Mem, rows: u32, row_sel: u32, ctl: Dev) -> Result<Vec<usize>, BackendError> {
+    if row_sel == SPK_ROWS_COMMIT {
+        let c = read_ctl(m, ctl)?;
+        if c.commit_row >= rows {
+            return invalid("commit row outside the window");
+        }
+        Ok(vec![c.commit_row as usize])
+    } else {
+        Ok((0..rows as usize).collect())
+    }
+}

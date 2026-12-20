@@ -1,0 +1,120 @@
+//! K11 `dsa_index`: KV-row and indexer-key append; indexer scoring and top-k (CUDA_KERNELS.md K11).
+use super::common::{fp8_dequant, fp8_quant, invalid, layer_norm, read_ctl, selected_rows, Matrix};
+use super::Mem;
+use crate::backend::{SpkDsaIndexArgs, SpkSlotView, SPK_DSA_APPEND, SPK_DSA_TOPK};
+use crate::error::BackendError;
+use crate::geometry::{index_key_bytes, kv_row_bytes};
+
+/// Encodes one KV row: key codes, value codes, key scales, value scales (per 128-group).
+pub fn encode_kv_row(k: &[f32], v: &[f32]) -> Vec<u8> {
+    let hd = k.len();
+    let (mut kc, mut vc, mut ks, mut vs) = (vec![], vec![], vec![], vec![]);
+    for g in (0..hd).step_by(128) {
+        let e = (g + 128).min(hd);
+        let (c, s) = fp8_quant(&k[g..e]);
+        kc.extend(c);
+        ks.push(s);
+        let (c, s) = fp8_quant(&v[g..e]);
+        vc.extend(c);
+        vs.push(s);
+    }
+    let mut out = kc;
+    out.extend(vc);
+    out.extend(ks.iter().chain(&vs).flat_map(|s| s.to_le_bytes()));
+    out
+}
+
+/// Decodes one KV row into (key, value).
+pub fn decode_kv_row(row: &[u8], hd: usize) -> (Vec<f32>, Vec<f32>) {
+    let ng = hd.div_ceil(128);
+    let sc = |i: usize| f32::from_le_bytes(row[2 * hd + 4 * i..2 * hd + 4 * i + 4].try_into().unwrap());
+    let (mut k, mut v) = (vec![], vec![]);
+    for g in 0..ng {
+        let (a, e) = (g * 128, ((g + 1) * 128).min(hd));
+        k.extend(fp8_dequant(&row[a..e], sc(g)));
+        v.extend(fp8_dequant(&row[hd + a..hd + e], sc(ng + g)));
+    }
+    (k, v)
+}
+
+fn slot(m: &Mem, at: u64) -> Result<SpkSlotView, BackendError> {
+    if at == 0 {
+        return invalid("DSA needs the active-slot record");
+    }
+    Ok(SpkSlotView::from_bytes(&m.read(at, SpkSlotView::BYTES)?))
+}
+
+pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
+    let sv = slot(m, a.slot)?;
+    let l = a.kv_layer as usize;
+    if l >= sv.kv_layers as usize {
+        return invalid("kv_layer out of range");
+    }
+    let (hd, qh, ih, idim) = (a.head_dim as usize, a.q_heads as usize, a.idx_heads as usize, a.idx_dim as usize);
+    let d = a.wk_wp.k as usize;
+    let kvb = kv_row_bytes(a.head_dim) as u64;
+    let ikb = index_key_bytes(a.idx_dim) as u64;
+    let base = if a.from_ctl != 0 { read_ctl(m, a.ctl)?.position } else { a.start_position };
+    let rows = selected_rows(m, a.rows, a.row_sel, a.ctl)?;
+    let qkv_w = qh * hd + 2 * hd;
+    if a.ops & SPK_DSA_APPEND != 0 {
+        let wkp = Matrix::load(m, &a.wk_wp)?;
+        if wkp.n() != idim + ih {
+            return invalid("wk_wp must have idx_dim + idx_heads rows");
+        }
+        let qn = m.bf16(a.q_norm, 2 * d)?;
+        let kn = m.bf16(a.k_norm, 2 * idim)?;
+        for &r in &rows {
+            let p = base + r as u64;
+            if p >= sv.capacity_tokens {
+                return invalid("position beyond the slot's capacity");
+            }
+            let qkv = m.bf16(a.qkv + (r * qkv_w * 2) as u64, qkv_w)?;
+            let row = encode_kv_row(&qkv[qh * hd..qh * hd + hd], &qkv[qh * hd + hd..]);
+            m.write(sv.kv_rows[l] + p * kvb, &row)?;
+            let x = m.bf16(a.x + (r * d * 2) as u64, d)?;
+            let mut kw = vec![0.0; idim + ih];
+            wkp.matvec(&x, &mut kw);
+            let key = layer_norm(&kw[..idim], &kn[..idim], &kn[idim..], 1e-6);
+            let (codes, s) = fp8_quant(&key);
+            let mut rec = codes;
+            rec.extend(s.to_le_bytes());
+            m.write(sv.index_keys[l] + p * ikb, &rec)?;
+            let hs = 1.0 / ((idim as f32).sqrt() * (ih as f32).sqrt());
+            let hw: Vec<f32> = kw[idim..].iter().map(|v| v * hs).collect();
+            m.put_f32(a.head_w + (r * ih * 4) as u64, &hw)?;
+            m.put_bf16(a.x_ln + (r * d * 2) as u64, &layer_norm(&x, &qn[..d], &qn[d..], 1e-6))?;
+        }
+    }
+    if a.ops & SPK_DSA_TOPK != 0 {
+        let topk = a.topk as usize;
+        for &r in &rows {
+            let p = base + r as u64;
+            let q = m.bf16(a.q_idx + (r * ih * idim * 2) as u64, ih * idim)?;
+            let hw = m.f32s(a.head_w + (r * ih * 4) as u64, ih)?;
+            let visible = p as usize + 1;
+            let mut sel: Vec<i32> = if visible <= topk {
+                (0..visible as i32).collect()
+            } else {
+                let keys = m.read(sv.index_keys[l], visible * ikb as usize)?;
+                let mut scored: Vec<(f32, usize)> = (0..visible)
+                    .map(|s| {
+                        let rec = &keys[s * ikb as usize..(s + 1) * ikb as usize];
+                        let sc = f32::from_le_bytes(rec[idim..idim + 4].try_into().unwrap());
+                        let key = fp8_dequant(&rec[..idim], sc);
+                        let score = (0..ih).map(|h| hw[h] * q[h * idim..(h + 1) * idim].iter().zip(&key).map(|(x, y)| x * y).sum::<f32>().max(0.0)).sum();
+                        (score, s)
+                    })
+                    .collect();
+                // Highest scores first; ties go to the higher position.
+                scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal).then(y.1.cmp(&x.1)));
+                let mut s: Vec<i32> = scored[..topk].iter().map(|v| v.1 as i32).collect();
+                s.sort_unstable();
+                s
+            };
+            sel.resize(topk, -1);
+            m.put_i32(a.sel + (r * topk * 4) as u64, &sel)?;
+        }
+    }
+    Ok(())
+}

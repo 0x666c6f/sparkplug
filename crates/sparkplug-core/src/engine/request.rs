@@ -1,0 +1,164 @@
+//! Request types of the engine seam S1 (ARCHITECTURE.md §3.1, §7.2).
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use smallvec::SmallVec;
+
+use crate::error::EngineError;
+use crate::ids::{RequestId, TokenId};
+use crate::sampler::SamplingParams;
+use crate::state::CachePolicy;
+
+/// A fully rendered token prompt and how to continue it.
+#[derive(Debug, Clone)]
+pub struct GenerateRequest {
+    /// BOS included.
+    pub prompt: Vec<TokenId>,
+    pub max_new_tokens: u32,
+    pub sampling: SamplingParams,
+    pub stop_token_ids: SmallVec<[TokenId; 4]>,
+    /// `None` → `EngineConfig::default_k`. M0 runs every request at K = 0.
+    pub k: Option<u8>,
+    /// Top-N logprobs per emitted token; forces the host sampler.
+    pub logprobs: Option<u8>,
+    pub cache: CachePolicy,
+}
+
+impl GenerateRequest {
+    pub fn greedy(prompt: Vec<TokenId>, max_new_tokens: u32) -> Self {
+        GenerateRequest {
+            prompt,
+            max_new_tokens,
+            sampling: SamplingParams::greedy(),
+            stop_token_ids: SmallVec::new(),
+            k: None,
+            logprobs: None,
+            cache: CachePolicy::UseAndStore,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenLogprobs {
+    pub token: TokenId,
+    pub logprob: f32,
+    pub top: Vec<(TokenId, f32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub cached_tokens: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Timings {
+    pub queue_wait: Duration,
+    pub prefill: Duration,
+    pub ttft: Duration,
+    pub decode: Duration,
+    pub steps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Started {
+        prompt_tokens: u32,
+        cached_tokens: u32,
+        queue_wait: Duration,
+    },
+    /// One per step.
+    Tokens {
+        ids: SmallVec<[TokenId; 4]>,
+        logprobs: Option<Vec<TokenLogprobs>>,
+    },
+    Finished {
+        reason: FinishReason,
+        usage: Usage,
+        timings: Timings,
+    },
+    Failed(EngineError),
+}
+
+/// The request state machine of ARCHITECTURE.md §7.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestState {
+    Queued,
+    Admitted,
+    Restoring,
+    Prefilling,
+    Decoding,
+    Finalizing,
+    Done(DoneReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneReason {
+    Stop,
+    Length,
+    Cancelled,
+    Failed,
+}
+
+/// A handle to a submitted request. Dropping it cancels the request.
+pub struct Generation {
+    pub id: RequestId,
+    pub events: tokio::sync::mpsc::Receiver<Event>,
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+impl Generation {
+    /// Cancels the request; the engine finishes it with `FinishReason::Cancelled`.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Blocks until the next event (for synchronous callers and tests).
+    pub fn next_blocking(&mut self) -> Option<Event> {
+        self.events.blocking_recv()
+    }
+
+    /// Collects every event until the stream ends.
+    pub fn collect_blocking(mut self) -> Vec<Event> {
+        let mut v = vec![];
+        while let Some(e) = self.events.blocking_recv() {
+            v.push(e);
+        }
+        v
+    }
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The emitted token ids of a finished event list.
+pub fn emitted_tokens(events: &[Event]) -> Vec<TokenId> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Tokens { ids, .. } => Some(ids.to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The finish reason of an event list, if it finished.
+pub fn finish_reason(events: &[Event]) -> Option<FinishReason> {
+    events.iter().find_map(|e| match e {
+        Event::Finished { reason, .. } => Some(*reason),
+        _ => None,
+    })
+}

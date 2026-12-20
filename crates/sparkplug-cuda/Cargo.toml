@@ -1,0 +1,21 @@
+[package]
+name = "sparkplug-cuda"
+description = "sparkplug CUDA backend: the extern \"C\" interface, FFI bindings and build of the kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+links = "sparkplug_kernels"
+
+[features]
+default = []
+# Opt-in: compiles crates/sparkplug-cuda/{shim,kernels} with nvcc and links cudart.
+cuda = []
+
+[dependencies]
+sparkplug-core = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
+sparkplug-core = { workspace = true }

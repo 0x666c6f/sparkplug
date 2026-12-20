@@ -1,0 +1,258 @@
+//! The weight store seam (S3 on the reader side): roles, formats, descriptors and `WeightStore`
+//! (ARCHITECTURE.md §3.3, WEIGHT_FORMAT.md §3.3, §4.1, §6).
+use crate::error::WeightError;
+use crate::ids::{ArchId, BlockIdx, RecipeId};
+
+/// What a tensor is for (WEIGHT_FORMAT.md §4.1). Values are stored as `u16` in the artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u16)]
+pub enum TensorRole {
+    EmbedTok = 0x0001,
+    FinalNorm = 0x0002,
+    ResidMixerNorm = 0x0010,
+    ResidMixerLogits = 0x0011,
+    ResidFfnNorm = 0x0012,
+    ResidFfnLogits = 0x0013,
+    MoeShortcut = 0x0014,
+    GdpWqkvGate = 0x0020,
+    GdpDecayBeta = 0x0021,
+    GdpConv = 0x0022,
+    GdpDecayParams = 0x0023,
+    GdpOnorm = 0x0024,
+    GdpOproj = 0x0025,
+    DsaQkv = 0x0030,
+    DsaOproj = 0x0031,
+    DsaIdxWq = 0x0032,
+    DsaIdxWkWp = 0x0033,
+    DsaIdxQnorm = 0x0034,
+    DsaIdxKnorm = 0x0035,
+    MlpW1 = 0x0040,
+    MlpW2 = 0x0041,
+    MoeGate = 0x0050,
+    MoeRouterBias = 0x0051,
+    MoeLatentDown = 0x0052,
+    MoeLatentNorm = 0x0053,
+    MoeLatentUp = 0x0054,
+    MoeSharedW1 = 0x0055,
+    MoeSharedW2 = 0x0056,
+    MoeExperts = 0x0057,
+    HeadInt4 = 0x0060,
+    HeadQ2Codes = 0x0061,
+    HeadQ2Params = 0x0062,
+    MtpNorms = 0x0070,
+    MtpEagle = 0x0071,
+    MtpDraftHead = 0x0072,
+    MtpShortlistIds = 0x0073,
+    MtpIdxNorms = 0x0074,
+}
+
+impl TensorRole {
+    pub const ALL: [TensorRole; 37] = [
+        TensorRole::EmbedTok,
+        TensorRole::FinalNorm,
+        TensorRole::ResidMixerNorm,
+        TensorRole::ResidMixerLogits,
+        TensorRole::ResidFfnNorm,
+        TensorRole::ResidFfnLogits,
+        TensorRole::MoeShortcut,
+        TensorRole::GdpWqkvGate,
+        TensorRole::GdpDecayBeta,
+        TensorRole::GdpConv,
+        TensorRole::GdpDecayParams,
+        TensorRole::GdpOnorm,
+        TensorRole::GdpOproj,
+        TensorRole::DsaQkv,
+        TensorRole::DsaOproj,
+        TensorRole::DsaIdxWq,
+        TensorRole::DsaIdxWkWp,
+        TensorRole::DsaIdxQnorm,
+        TensorRole::DsaIdxKnorm,
+        TensorRole::MlpW1,
+        TensorRole::MlpW2,
+        TensorRole::MoeGate,
+        TensorRole::MoeRouterBias,
+        TensorRole::MoeLatentDown,
+        TensorRole::MoeLatentNorm,
+        TensorRole::MoeLatentUp,
+        TensorRole::MoeSharedW1,
+        TensorRole::MoeSharedW2,
+        TensorRole::MoeExperts,
+        TensorRole::HeadInt4,
+        TensorRole::HeadQ2Codes,
+        TensorRole::HeadQ2Params,
+        TensorRole::MtpNorms,
+        TensorRole::MtpEagle,
+        TensorRole::MtpDraftHead,
+        TensorRole::MtpShortlistIds,
+        TensorRole::MtpIdxNorms,
+    ];
+
+    pub fn from_u16(v: u16) -> Option<TensorRole> {
+        TensorRole::ALL.iter().copied().find(|r| *r as u16 == v)
+    }
+}
+
+/// How a tensor's bytes are laid out (WEIGHT_FORMAT.md §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum TensorFormat {
+    RawBf16 = 1,
+    RawF32 = 2,
+    RawU32 = 3,
+    Int4G32T16 = 16,
+    Mxfp8T16 = 17,
+    W25Q2 = 18,
+    Mxfp4 = 19,
+    Q2G64Codes = 20,
+    Q2G64Params = 21,
+}
+
+impl TensorFormat {
+    pub fn from_u16(v: u16) -> Option<TensorFormat> {
+        use TensorFormat::*;
+        [RawBf16, RawF32, RawU32, Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Q2G64Codes, Q2G64Params].into_iter().find(|f| *f as u16 == v)
+    }
+
+    pub fn name(self) -> &'static str {
+        use TensorFormat::*;
+        match self {
+            RawBf16 => "RAW_BF16",
+            RawF32 => "RAW_F32",
+            RawU32 => "RAW_U32",
+            Int4G32T16 => "INT4G32_T16",
+            Mxfp8T16 => "MXFP8_T16",
+            W25Q2 => "W25Q2",
+            Mxfp4 => "MXFP4",
+            Q2G64Codes => "Q2G64_CODES",
+            Q2G64Params => "Q2G64_PARAMS",
+        }
+    }
+
+    pub fn is_tiled(self) -> bool {
+        matches!(self, TensorFormat::Int4G32T16 | TensorFormat::Mxfp8T16)
+    }
+
+    pub fn is_expert(self) -> bool {
+        matches!(self, TensorFormat::W25Q2 | TensorFormat::Mxfp4)
+    }
+}
+
+/// Global tensors carry this layer value.
+pub const LAYER_GLOBAL: u16 = 0xFFFF;
+
+/// The 128-byte tensor descriptor of WEIGHT_FORMAT.md §3.3, decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorDesc {
+    pub name: String,
+    pub role: u16,
+    pub layer: u16,
+    pub format: u16,
+    pub section_index: u16,
+    pub rank: u16,
+    pub offset: u64,
+    pub bytes: u64,
+    pub shape: [u32; 4],
+    pub group: u32,
+    pub tile_rows: u32,
+    pub stride_bytes: u64,
+    pub sub_offsets: [u64; 4],
+    pub aux: u64,
+    pub crc32c: u32,
+    pub flags: u32,
+}
+
+impl TensorDesc {
+    pub fn role(&self) -> Option<TensorRole> {
+        TensorRole::from_u16(self.role)
+    }
+    pub fn format(&self) -> Option<TensorFormat> {
+        TensorFormat::from_u16(self.format)
+    }
+    pub fn layer(&self) -> Option<BlockIdx> {
+        (self.layer != LAYER_GLOBAL).then_some(self.layer)
+    }
+    pub fn dims(&self) -> &[u32] {
+        &self.shape[..self.rank as usize]
+    }
+}
+
+/// Metadata blobs of the artifact (section kinds 1–4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetaKind {
+    Params,
+    TokenizerJson,
+    TokTab,
+    Provenance,
+}
+
+/// Where the weights live and how a kernel reaches them (WEIGHT_FORMAT.md §7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Residency {
+    Registered,
+    Pageable,
+    Pinned,
+    Device,
+    /// Host memory only; the reference backend reads it directly.
+    HostOnly,
+}
+
+impl Residency {
+    pub fn name(self) -> &'static str {
+        match self {
+            Residency::Registered => "registered",
+            Residency::Pageable => "pageable",
+            Residency::Pinned => "pinned",
+            Residency::Device => "device",
+            Residency::HostOnly => "host",
+        }
+    }
+}
+
+/// A tensor as seen by an architecture binding.
+#[derive(Debug, Clone, Copy)]
+pub struct TensorView<'a> {
+    pub desc: &'a TensorDesc,
+    /// Readable by the CPU; empty for device residency.
+    pub host: &'a [u8],
+    /// The address a kernel dereferences. For `HostOnly` this is the host address of `host`,
+    /// which is what the reference backend dereferences after `Backend::adopt`.
+    pub device_addr: u64,
+}
+
+/// A contiguous host region the backend must be able to address (`Backend::adopt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostRegion {
+    pub addr: u64,
+    pub bytes: u64,
+}
+
+/// The artifact behind one interface: "give me the tensor for this role in this block".
+pub trait WeightStore: Send + Sync {
+    fn arch_id(&self) -> ArchId;
+    fn recipe(&self) -> RecipeId;
+    /// The tensor for a role in a block (`layer = None` for model-wide tensors).
+    fn tensor(&self, role: TensorRole, layer: Option<BlockIdx>) -> Result<TensorView<'_>, WeightError>;
+    fn tensors(&self) -> &[TensorDesc];
+    fn metadata(&self, kind: MetaKind) -> Option<&[u8]>;
+    fn residency(&self) -> Residency;
+    fn total_bytes(&self) -> u64;
+    /// The payload region a backend must adopt before kernels may read tensors (host residency).
+    fn payload_region(&self) -> HostRegion;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_and_format_codes_round_trip() {
+        for r in TensorRole::ALL {
+            assert_eq!(TensorRole::from_u16(r as u16), Some(r));
+        }
+        assert_eq!(TensorRole::from_u16(0x0057), Some(TensorRole::MoeExperts));
+        assert_eq!(TensorRole::from_u16(0x0099), None);
+        assert_eq!(TensorFormat::from_u16(18), Some(TensorFormat::W25Q2));
+        assert_eq!(TensorFormat::from_u16(4), None);
+        assert!(TensorFormat::Mxfp8T16.is_tiled() && TensorFormat::Mxfp4.is_expert());
+    }
+}

@@ -1,0 +1,228 @@
+//! `MXFP8_T16` (§6.4): E4M3 codes with one E8M0 exponent per (row, 32 columns), 16-row tiles.
+use sparkplug_core::layouts::mxfp8_stride;
+use sparkplug_core::numerics::{e4m3_to_f32, f32_to_e4m3};
+
+use super::frag;
+use crate::FormatError;
+
+/// A quantized matrix before packing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mxfp8Matrix {
+    pub n: usize,
+    pub k: usize,
+    pub codes: Vec<u8>,
+    /// `[n, k/32]` E8M0 exponents.
+    pub e8m0: Vec<u8>,
+    /// Every stored value reproduces the source exactly.
+    pub lossless: bool,
+    pub max_abs_err: f32,
+}
+
+impl Mxfp8Matrix {
+    pub fn value(&self, r: usize, c: usize) -> f32 {
+        e4m3_to_f32(self.codes[r * self.k + c]) * pow2(self.e8m0[r * (self.k / 32) + c / 32] as i32 - 127)
+    }
+}
+
+fn pow2(e: i32) -> f32 {
+    2f32.powi(e)
+}
+
+/// The E8M0 byte of an exact power of two, or `None`.
+pub fn pow2_e8m0(s: f32) -> Option<u8> {
+    if !(s.is_finite() && s > 0.0) {
+        return None;
+    }
+    let bits = s.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let man = bits & 0x7F_FFFF;
+    let e = if exp == 0 {
+        // Subnormal: a power of two only if exactly one mantissa bit is set.
+        if man.count_ones() != 1 {
+            return None;
+        }
+        man.trailing_zeros() as i32 - 149
+    } else {
+        if man != 0 {
+            return None;
+        }
+        exp - 127
+    };
+    let b = e + 127;
+    (0..=254).contains(&b).then_some(b as u8)
+}
+
+fn finish(w: &[f32], n: usize, k: usize, scales: &[f32], e8m0: Vec<u8>) -> Mxfp8Matrix {
+    let g = k / 32;
+    let mut codes = vec![0u8; n * k];
+    let mut lossless = true;
+    let mut max_abs_err = 0f32;
+    for r in 0..n {
+        for c in 0..k {
+            let s = scales[r * g + c / 32];
+            let x = w[r * k + c];
+            let q = f32_to_e4m3((x / s).clamp(-448.0, 448.0));
+            codes[r * k + c] = q;
+            let back = e4m3_to_f32(q) * s;
+            if back != x {
+                lossless = false;
+            }
+            max_abs_err = max_abs_err.max((back - x).abs());
+        }
+    }
+    Mxfp8Matrix { n, k, codes, e8m0, lossless, max_abs_err }
+}
+
+/// Converts a BF16 weight with the checkpoint's F32 per-(row, 32-column) scales
+/// (`quantize_weight_to_mxfp8`): every scale must be an exact power of two.
+pub fn from_checkpoint(w: &[f32], qscale: &[f32], n: usize, k: usize) -> Result<Mxfp8Matrix, FormatError> {
+    assert_eq!(w.len(), n * k);
+    if k % 32 != 0 || qscale.len() != n * (k / 32) {
+        return Err(FormatError::Inventory(format!("qscale has {} entries for [{n}, {k}]", qscale.len())));
+    }
+    let mut e8m0 = Vec::with_capacity(qscale.len());
+    for (i, &s) in qscale.iter().enumerate() {
+        e8m0.push(pow2_e8m0(s).ok_or_else(|| FormatError::Inventory(format!("qscale[{i}] = {s} is not a power of two")))?);
+    }
+    Ok(finish(w, n, k, qscale, e8m0))
+}
+
+/// The online scale of the baseline's MXFP8 linear method for tensors without checkpoint scales:
+/// `exponent = clamp(ceil(log2(amax / 448)), −126, 127)`, `scale = 2^exponent`.
+/// `ceil(log2(x))` is computed exactly from the bits: the smallest `e` with `2^e ≥ x`.
+pub fn online_exponent(amax: f32) -> i32 {
+    let x = amax / 448.0;
+    if x.is_nan() || x <= 0.0 {
+        return -126;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let man = bits & 0x7F_FFFF;
+    let e = if exp == 0 {
+        // Subnormal x < 2^-126: the clamp below takes over.
+        -127
+    } else if man == 0 {
+        exp - 127
+    } else {
+        exp - 126
+    };
+    e.clamp(-126, 127)
+}
+
+/// Quantizes a matrix with online scales (latent projections).
+pub fn online(w: &[f32], n: usize, k: usize) -> Mxfp8Matrix {
+    assert_eq!(w.len(), n * k);
+    let g = k / 32;
+    let mut scales = vec![0f32; n * g];
+    let mut e8m0 = vec![0u8; n * g];
+    for r in 0..n {
+        for gi in 0..g {
+            let amax = w[r * k + gi * 32..r * k + gi * 32 + 32].iter().fold(0f32, |a, x| a.max(x.abs()));
+            let e = online_exponent(amax);
+            scales[r * g + gi] = pow2(e);
+            e8m0[r * g + gi] = (e + 127) as u8;
+        }
+    }
+    finish(w, n, k, &scales, e8m0)
+}
+
+/// Packs into `N/16` tiles of `mxfp8_stride(K)` bytes.
+pub fn pack(m: &Mxfp8Matrix) -> Vec<u8> {
+    assert!(m.n % 16 == 0, "MXFP8_T16 needs N % 16 == 0, got {}", m.n);
+    let (k, g) = (m.k, m.k / 32);
+    let stride = mxfp8_stride(k as u64) as usize;
+    let mut out = vec![0u8; (m.n / 16) * stride];
+    for (t, tile) in out.chunks_mut(stride).enumerate() {
+        for gi in 0..g {
+            for s in 0..2 {
+                for l in 0..32 {
+                    for e in 0..8 {
+                        let (r, c) = frag(l, e);
+                        tile[((2 * gi + s) * 32 + l) * 8 + e] = m.codes[(16 * t + r) * k + 32 * gi + 16 * s + c];
+                    }
+                }
+            }
+            for r in 0..16 {
+                tile[g * 512 + gi * 16 + r] = m.e8m0[(16 * t + r) * g + gi];
+            }
+        }
+    }
+    out
+}
+
+pub fn sub_offsets(k: u64) -> [u64; 4] {
+    [0, (k / 32) * 512, 0, 0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkplug_core::layouts::mxfp8_decode;
+    use sparkplug_core::numerics::on_e4m3_grid;
+
+    #[test]
+    fn power_of_two_scales() {
+        assert_eq!(pow2_e8m0(1.0), Some(127));
+        assert_eq!(pow2_e8m0(0.0078125), Some(120));
+        assert_eq!(pow2_e8m0(2f32.powi(-140)), None, "below the E8M0 range");
+        assert_eq!(pow2_e8m0(3.0), None);
+        assert_eq!(pow2_e8m0(-1.0), None);
+        assert_eq!(pow2_e8m0(2f32.powi(-127)), Some(0));
+    }
+
+    #[test]
+    fn online_exponent_is_the_ceiling_of_log2() {
+        assert_eq!(online_exponent(448.0), 0);
+        assert_eq!(online_exponent(448.1), 1);
+        assert_eq!(online_exponent(224.0), -1);
+        assert_eq!(online_exponent(1.0), -8, "1/448 lies in (2^-9, 2^-8]");
+        assert_eq!(online_exponent(0.0), -126);
+        assert_eq!(online_exponent(1e30), 91, "1e30/448 ≈ 2^90.8");
+    }
+
+    #[test]
+    fn checkpoint_scales_and_the_e4m3_grid() {
+        // Values on the E4M3 grid times a power-of-two scale convert losslessly.
+        let (n, k) = (16, 32);
+        let w: Vec<f32> = (0..n * k).map(|i| e4m3_to_f32((i % 120) as u8) * 0.25).collect();
+        assert!(w.iter().all(|x| on_e4m3_grid(x / 0.25)));
+        let m = from_checkpoint(&w, &vec![0.25; n], n, k).unwrap();
+        assert!(m.lossless && m.max_abs_err == 0.0);
+        assert!(m.e8m0.iter().all(|&e| e == 125));
+        // An off-grid value is rounded and the tensor is not flagged lossless.
+        let mut w2 = w.clone();
+        w2[1] = 0.3;
+        let m2 = from_checkpoint(&w2, &vec![0.25; n], n, k).unwrap();
+        assert!(!m2.lossless);
+        assert!(from_checkpoint(&w, &vec![0.3; n], n, k).is_err());
+    }
+
+    #[test]
+    fn packed_tile_places_codes_per_spec() {
+        let (n, k) = (16, 32);
+        let mut m = Mxfp8Matrix { n, k, codes: vec![0; n * k], e8m0: vec![127; n], lossless: true, max_abs_err: 0.0 };
+        m.codes[9 * k + 3] = 0x5A; // lane 5, element 3 of k-step 0
+        m.codes[16 + 1] = 0x11; // row 0, col 17: k-step 1, lane 0, element 1
+        m.e8m0[4] = 120;
+        let b = pack(&m);
+        assert_eq!(b.len(), 640, "ceil128(528)");
+        assert_eq!(b[5 * 8 + 3], 0x5A);
+        assert_eq!(b[32 * 8 + 1], 0x11);
+        assert_eq!(b[512 + 4], 120);
+    }
+
+    #[test]
+    fn online_round_trips_through_the_core_decoder() {
+        let (n, k) = (32, 64);
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0).collect();
+        let m = online(&w, n, k);
+        let dec = mxfp8_decode(&pack(&m), n, k).dense();
+        for r in 0..n {
+            for c in 0..k {
+                assert_eq!(dec[r * k + c], m.value(r, c));
+                // E4M3 has 3 mantissa bits: relative error ≤ 2^-4 of the group amax scale.
+                assert!((m.value(r, c) - w[r * k + c]).abs() <= 1.0 / 16.0 + 1e-6);
+            }
+        }
+    }
+}

@@ -1,0 +1,576 @@
+//! Inventory (§8.2 step 1): what tensors an artifact holds for a NemoChonk-format checkpoint,
+//! where each comes from and how it is transformed. Dimensions come from `params.json`, so the
+//! same code converts the 95B reference checkpoint and the tiny fixture.
+use sparkplug_core::layouts::{int4_stride, mxfp8_stride, ExpertGeom, W25_SIGN_MASK};
+use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
+use sparkplug_core::{ArchId, RecipeId};
+
+use super::safetensors::Checkpoint;
+use crate::FormatError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mixer {
+    Gdp,
+    Dsa,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ffn {
+    None,
+    /// Dense MLP stored under its own sublayer index.
+    Dense(u32),
+    /// Latent MoE stored under the mixer's sublayer index; `ordinal` counts MoEs in block order.
+    Moe {
+        ordinal: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Block {
+    pub index: u16,
+    /// The mixer's checkpoint sublayer index.
+    pub sub: u32,
+    pub mixer: Mixer,
+    pub ffn: Ffn,
+}
+
+/// Architecture hyper-parameters read from `params.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dims {
+    pub arch: ArchId,
+    pub d: u64,
+    pub vocab: u64,
+    pub blocks: Vec<Block>,
+    pub hidden: u64,
+    pub gdp_heads: u64,
+    pub gdp_dk: u64,
+    pub gdp_dv: u64,
+    pub gdp_householder: u64,
+    pub dsa_q: u64,
+    pub dsa_kv: u64,
+    pub idx_heads: u64,
+    pub idx_dim: u64,
+    pub experts: u64,
+    pub expert_hidden: u64,
+    pub expert_latent: u64,
+    pub has_mtp: bool,
+}
+
+/// Parses the hybrid layer pattern: `M` GDP mixer, `*` DSA mixer, `-` dense MLP, `E` latent MoE.
+pub fn parse_pattern(p: &str) -> Result<Vec<Block>, FormatError> {
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut moe = 0;
+    let mut open = false;
+    for (i, c) in p.chars().enumerate() {
+        match c {
+            'M' | '*' => {
+                blocks.push(Block { index: blocks.len() as u16, sub: i as u32, mixer: if c == 'M' { Mixer::Gdp } else { Mixer::Dsa }, ffn: Ffn::None });
+                open = true;
+            }
+            '-' | 'E' => {
+                let b = blocks.last_mut().filter(|_| open).ok_or_else(|| FormatError::Inventory(format!("pattern {p:?}: FFN at {i} without a mixer")))?;
+                b.ffn = if c == '-' {
+                    Ffn::Dense(i as u32)
+                } else {
+                    moe += 1;
+                    Ffn::Moe { ordinal: moe - 1 }
+                };
+                open = false;
+            }
+            _ => return Err(FormatError::Inventory(format!("pattern {p:?}: unknown character {c:?}"))),
+        }
+    }
+    Ok(blocks)
+}
+
+impl Dims {
+    pub fn from_params(json: &[u8]) -> Result<Dims, FormatError> {
+        let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Inventory(format!("params.json: {e}")))?;
+        let get = |path: &str| -> Result<u64, FormatError> {
+            let mut x = &v;
+            for k in path.split('.') {
+                x = &x[k];
+            }
+            x.as_u64().ok_or_else(|| FormatError::Inventory(format!("params.json: missing integer {path}")))
+        };
+        let pattern = v["hybrid_layer_pattern"].as_str().ok_or_else(|| FormatError::Inventory("params.json: no hybrid_layer_pattern".into()))?;
+        if pattern.chars().count() as u64 != get("n_layers")? {
+            return Err(FormatError::Inventory("params.json: n_layers differs from the pattern length".into()));
+        }
+        let arch = match v["sparkplug_arch"].as_str() {
+            Some("tiny_fixture") => ArchId::TINY_FIXTURE,
+            None | Some("nemochonk_nano") => ArchId::NEMOCHONK_NANO,
+            Some(o) => return Err(FormatError::Unsupported(format!("architecture {o}"))),
+        };
+        let d = Dims {
+            arch,
+            d: get("dim")?,
+            vocab: get("vocab_size")?,
+            blocks: parse_pattern(pattern)?,
+            hidden: get("hidden_dim")?,
+            gdp_heads: get("gdp.n_qk_heads")?,
+            gdp_dk: get("gdp.qk_head_dim")?,
+            gdp_dv: get("gdp.v_head_dim")?,
+            gdp_householder: get("gdp.num_householder")?,
+            dsa_q: get("n_heads")? * get("head_dim")?,
+            dsa_kv: get("n_kv_heads")? * get("head_dim")?,
+            idx_heads: get("dsa.n_heads")?,
+            idx_dim: get("dsa.head_dim")?,
+            experts: get("moe.num_experts")?,
+            expert_hidden: get("moe.expert_hidden_dim")?,
+            expert_latent: get("moe.expert_latent_dim")?,
+            has_mtp: v["mtp"]["n_layers"].as_u64().unwrap_or(0) > 0,
+        };
+        Ok(d)
+    }
+
+    pub fn gdp_dims(&self) -> (u64, u64, u64, u64) {
+        let (h, nh) = (self.gdp_heads, self.gdp_householder);
+        (h * self.gdp_dk, h * nh * self.gdp_dk, h * nh * self.gdp_dv, h * self.gdp_dv)
+    }
+
+    pub fn expert_geom(&self) -> ExpertGeom {
+        ExpertGeom { n_mid: self.expert_hidden as usize, k_lat: self.expert_latent as usize }
+    }
+
+    /// Checkpoint sublayer indices of the latent MoEs, in block order (the W25 directory).
+    pub fn moe_sublayers(&self) -> Vec<u32> {
+        self.blocks.iter().filter(|b| matches!(b.ffn, Ffn::Moe { .. })).map(|b| b.sub).collect()
+    }
+
+    /// The layer value of the MTP block.
+    pub fn mtp_layer(&self) -> u16 {
+        self.blocks.len() as u16
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SecKey {
+    Trunk,
+    Head,
+    Mtp,
+    Embed,
+    /// The routed experts of the latent MoE of this block.
+    Experts(u16),
+}
+
+/// Where a tensor's bytes come from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Src {
+    /// Concatenation of checkpoint tensors, verbatim.
+    Raw(Vec<String>),
+    /// Row-stacked BF16 matrices, quantized to INT4-g32.
+    Int4(Vec<String>),
+    /// Rows of the LM head selected by the shortlist (`MTP_DRAFT_HEAD`).
+    DraftHead,
+    /// Row-stacked BF16 matrices with their `qscale_weight`, converted to MXFP8. Names without `.weight`.
+    Mxfp8Scaled(Vec<String>),
+    /// A BF16 matrix converted to MXFP8 with online scales.
+    Mxfp8Online(String),
+    /// W25 directory entry `n`.
+    W25(usize),
+    /// `<prefix>.experts.{e}.{w1,w2}.{weight,weight_scale}`.
+    Mxfp4(String),
+    Q2Codes,
+    Q2Params,
+    Shortlist,
+}
+
+/// One tensor of the plan; `offset` is filled by the layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Planned {
+    pub name: String,
+    pub role: TensorRole,
+    pub layer: u16,
+    pub format: TensorFormat,
+    pub shape: Vec<u32>,
+    pub section: SecKey,
+    pub bytes: u64,
+    pub stride: u64,
+    pub sub_offsets: [u64; 4],
+    pub group: u32,
+    pub tile_rows: u32,
+    pub aux: u64,
+    pub src: Src,
+    pub offset: u64,
+}
+
+struct Builder<'a> {
+    out: Vec<Planned>,
+    ckpt: Option<&'a Checkpoint>,
+}
+
+fn names(prefix: &str, parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|p| format!("{prefix}{p}")).collect()
+}
+
+impl Builder<'_> {
+    fn push(&mut self, p: Planned) {
+        self.out.push(p);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn base(name: String, role: TensorRole, layer: u16, format: TensorFormat, shape: &[u64], section: SecKey, bytes: u64, src: Src) -> Planned {
+        Planned {
+            name,
+            role,
+            layer,
+            format,
+            shape: shape.iter().map(|&x| x as u32).collect(),
+            section,
+            bytes,
+            stride: 0,
+            sub_offsets: [0; 4],
+            group: 0,
+            tile_rows: 0,
+            aux: 0,
+            src,
+            offset: 0,
+        }
+    }
+
+    /// Checks that `parts` (each `[n_i, ...]` or 1-D) of `dtype` concatenate to `elems` elements.
+    fn check_concat(&self, parts: &[String], dtype: &str, elems: u64, what: &str) -> Result<(), FormatError> {
+        let Some(c) = self.ckpt else { return Ok(()) };
+        let mut total = 0;
+        for p in parts {
+            let e = c.entry(p)?;
+            if e.dtype != dtype {
+                return Err(FormatError::Inventory(format!("{p}: expected {dtype}, checkpoint has {}", e.dtype)));
+            }
+            total += e.elems();
+        }
+        if total != elems {
+            return Err(FormatError::Inventory(format!("{what}: sources hold {total} elements, expected {elems}")));
+        }
+        Ok(())
+    }
+
+    /// Checks row-stacked matrices `[n_i, k]` with Σ n_i = n.
+    fn check_rows(&self, parts: &[String], n: u64, k: u64, what: &str) -> Result<(), FormatError> {
+        let Some(c) = self.ckpt else { return Ok(()) };
+        let mut rows = 0;
+        for p in parts {
+            let e = c.entry(p)?;
+            if e.dtype != "BF16" || e.shape.len() != 2 || e.shape[1] != k {
+                return Err(FormatError::Inventory(format!("{p}: expected BF16 [_, {k}], checkpoint has {} {:?}", e.dtype, e.shape)));
+            }
+            rows += e.shape[0];
+        }
+        if rows != n {
+            return Err(FormatError::Inventory(format!("{what}: sources stack to {rows} rows, expected {n}")));
+        }
+        Ok(())
+    }
+
+    fn raw(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], parts: Vec<String>) -> Result<(), FormatError> {
+        let elems: u64 = shape.iter().product();
+        self.check_concat(&parts, "BF16", elems, &name)?;
+        let mut p = Self::base(name, role, layer, TensorFormat::RawBf16, shape, sec, elems * 2, Src::Raw(parts));
+        p.stride = shape.last().copied().unwrap_or(1) * 2;
+        self.push(p);
+        Ok(())
+    }
+
+    fn raw_f32(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, part: String) -> Result<(), FormatError> {
+        self.check_concat(std::slice::from_ref(&part), "F32", n, &name)?;
+        let mut p = Self::base(name, role, layer, TensorFormat::RawF32, &[n], sec, n * 4, Src::Raw(vec![part]));
+        p.stride = n * 4;
+        self.push(p);
+        Ok(())
+    }
+
+    fn check_tile(name: &str, n: u64, k: u64) -> Result<(), FormatError> {
+        if n % 16 != 0 || k % 32 != 0 {
+            return Err(FormatError::Inventory(format!("{name}: [{n}, {k}] is not a multiple of [16, 32]")));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn int4(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, k: u64, src: Src) -> Result<(), FormatError> {
+        Self::check_tile(&name, n, k)?;
+        if let Src::Int4(parts) = &src {
+            self.check_rows(parts, n, k, &name)?;
+        }
+        let stride = int4_stride(k);
+        let mut p = Self::base(name, role, layer, TensorFormat::Int4G32T16, &[n, k], sec, n / 16 * stride, src);
+        p.stride = stride;
+        p.sub_offsets = crate::formats::int4::sub_offsets(k);
+        p.group = 32;
+        p.tile_rows = 16;
+        self.push(p);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mxfp8(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, k: u64, src: Src) -> Result<(), FormatError> {
+        Self::check_tile(&name, n, k)?;
+        match &src {
+            Src::Mxfp8Scaled(bases) => {
+                let w: Vec<String> = bases.iter().map(|b| format!("{b}.weight")).collect();
+                self.check_rows(&w, n, k, &name)?;
+                if let Some(c) = self.ckpt {
+                    for b in bases {
+                        let ws = c.entry(&format!("{b}.weight"))?.shape[0];
+                        c.expect(&format!("{b}.qscale_weight"), &[ws, k / 32], "F32")?;
+                    }
+                }
+            }
+            Src::Mxfp8Online(w) => self.check_rows(std::slice::from_ref(w), n, k, &name)?,
+            _ => unreachable!(),
+        }
+        let stride = mxfp8_stride(k);
+        let mut p = Self::base(name, role, layer, TensorFormat::Mxfp8T16, &[n, k], sec, n / 16 * stride, src);
+        p.stride = stride;
+        p.sub_offsets = crate::formats::mxfp8::sub_offsets(k);
+        p.group = 32;
+        p.tile_rows = 16;
+        self.push(p);
+        Ok(())
+    }
+
+    fn experts(&mut self, name: String, layer: u16, sec: SecKey, dims: &Dims, format: TensorFormat, src: Src) -> Result<(), FormatError> {
+        let g = dims.expert_geom();
+        let (so, stride, group, aux) = match format {
+            TensorFormat::W25Q2 => {
+                let (so, s) = g.w25_sub_offsets();
+                (so, s, 64, W25_SIGN_MASK)
+            }
+            _ => {
+                let (so, s) = g.mxfp4_sub_offsets();
+                (so, s, 32, 0)
+            }
+        };
+        if let (Src::Mxfp4(prefix), Some(c)) = (&src, self.ckpt) {
+            let (hid, lat) = (dims.expert_hidden, dims.expert_latent);
+            for e in 0..dims.experts {
+                let x = format!("{prefix}.experts.{e}");
+                c.expect(&format!("{x}.w1.weight"), &[hid, lat / 2], "U8")?;
+                c.expect(&format!("{x}.w1.weight_scale"), &[hid, lat / 32], "U8")?;
+                c.expect(&format!("{x}.w2.weight"), &[lat, hid / 2], "U8")?;
+                c.expect(&format!("{x}.w2.weight_scale"), &[lat, hid / 32], "U8")?;
+            }
+        }
+        let shape = [dims.experts, dims.expert_hidden, dims.expert_latent];
+        let mut p = Self::base(name, TensorRole::MoeExperts, layer, format, &shape, sec, dims.experts * stride, src);
+        p.stride = stride;
+        p.sub_offsets = so;
+        p.group = group;
+        p.aux = aux;
+        self.push(p);
+        Ok(())
+    }
+
+    fn logits(prefix: &str) -> Vec<String> {
+        names(prefix, &["reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"])
+    }
+}
+
+/// The tensor list, in file order, for a recipe. `ckpt` enables the source checks.
+pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt: Option<&Checkpoint>) -> Result<Vec<Planned>, FormatError> {
+    use TensorRole as R;
+    let mut b = Builder { out: Vec::new(), ckpt };
+    let (d, v) = (dims.d, dims.vocab);
+    let (q, k, vv, o) = dims.gdp_dims();
+    let t = SecKey::Trunk;
+    let mut moe_layers = Vec::new();
+    for blk in &dims.blocks {
+        let (bi, s) = (blk.index, format!("layers.{}.", blk.sub));
+        let n = |r: &str| format!("blk.{bi}.{r}");
+        b.raw(n("mixer_norm"), R::ResidMixerNorm, bi, t, &[d], vec![format!("{s}attention_norm.weight")])?;
+        b.raw(n("mixer_logits"), R::ResidMixerLogits, bi, t, &[3, 3], Builder::logits(&format!("{s}attention_connection.")))?;
+        let a = format!("{s}attention.");
+        match blk.mixer {
+            Mixer::Gdp => {
+                b.int4(
+                    n("gdp.wqkv_gate"),
+                    R::GdpWqkvGate,
+                    bi,
+                    t,
+                    q + k + vv + o,
+                    d,
+                    Src::Int4(names(&a, &["wq.weight", "wk.weight", "wv.weight", "wo_gate.weight"])),
+                )?;
+                let hq = dims.gdp_heads;
+                b.raw(n("gdp.decay_beta"), R::GdpDecayBeta, bi, t, &[hq + hq * dims.gdp_householder, d], names(&a, &["w_decay.weight", "w_beta.weight"]))?;
+                b.raw(n("gdp.conv1d"), R::GdpConv, bi, t, &[q + k + vv, 4], names(&a, &["q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"]))?;
+                b.raw(n("gdp.decay"), R::GdpDecayParams, bi, t, &[2, hq], names(&a, &["decay.A_log", "decay.dt_bias"]))?;
+                b.raw(n("gdp.o_norm"), R::GdpOnorm, bi, t, &[o], vec![format!("{a}o_norm.weight")])?;
+                b.int4(n("gdp.o_proj"), R::GdpOproj, bi, t, d, o, Src::Int4(vec![format!("{a}wo.weight")]))?;
+            }
+            Mixer::Dsa => dsa(&mut b, dims, &a, bi, t, "blk", true)?,
+        }
+        match blk.ffn {
+            Ffn::None => {}
+            Ffn::Dense(f) => {
+                let fp = format!("layers.{f}.");
+                b.raw(n("ffn_norm"), R::ResidFfnNorm, bi, t, &[d], vec![format!("{fp}ffn_norm.weight")])?;
+                b.raw(n("ffn_logits"), R::ResidFfnLogits, bi, t, &[3, 3], Builder::logits(&format!("{fp}ffn_connection.")))?;
+                b.int4(n("mlp.w1"), R::MlpW1, bi, t, dims.hidden, d, Src::Int4(vec![format!("{fp}ffn.ffn.w1.weight")]))?;
+                b.int4(n("mlp.w2"), R::MlpW2, bi, t, d, dims.hidden, Src::Int4(vec![format!("{fp}ffn.ffn.w2.weight")]))?;
+            }
+            Ffn::Moe { ordinal } => {
+                b.raw(n("ffn_norm"), R::ResidFfnNorm, bi, t, &[d], vec![format!("{s}ffn_norm.weight")])?;
+                b.raw(n("ffn_logits"), R::ResidFfnLogits, bi, t, &[3, 3], Builder::logits(&format!("{s}ffn_connection.")))?;
+                b.raw(n("moe.shortcut"), R::MoeShortcut, bi, t, &[d + 3], names(&s, &["shortcut_moe_pre_norm.weight", "shortcut_moe_reader.read_logit"]))?;
+                moe_dense(&mut b, dims, &s, bi, t, &n)?;
+                moe_layers.push((bi, blk.sub, ordinal));
+            }
+        }
+    }
+    b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[d + 3], vec!["norm.weight".into(), "wide_residual_readout.read_logit".into()])?;
+
+    // HEAD
+    let h = SecKey::Head;
+    b.int4("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, h, v, d, Src::Int4(vec!["output.weight".into()]))?;
+    if v % 16 != 0 || d % 64 != 0 {
+        return Err(FormatError::Inventory(format!("Q2 screen needs V % 16 == 0 and D % 64 == 0 (V {v}, D {d})")));
+    }
+    let (tiles, groups) = (v / 16, d / 64);
+    let mut c = Builder::base(
+        "head.q2.codes".into(),
+        R::HeadQ2Codes,
+        LAYER_GLOBAL,
+        TensorFormat::Q2G64Codes,
+        &[tiles, groups, 64],
+        h,
+        tiles * groups * 256,
+        Src::Q2Codes,
+    );
+    c.stride = groups * 256;
+    c.group = 64;
+    b.push(c);
+    let mut p = Builder::base(
+        "head.q2.params".into(),
+        R::HeadQ2Params,
+        LAYER_GLOBAL,
+        TensorFormat::Q2G64Params,
+        &[tiles, groups, 16, 2],
+        h,
+        tiles * groups * 64,
+        Src::Q2Params,
+    );
+    p.stride = groups * 64;
+    p.group = 64;
+    b.push(p);
+
+    // EMBED
+    b.raw("embed.tok".into(), R::EmbedTok, LAYER_GLOBAL, SecKey::Embed, &[v, d], vec!["tok_embeddings.weight".into()])?;
+
+    // MTP
+    if dims.has_mtp {
+        let (m, ml, sec) = ("mtp_layers.0.", dims.mtp_layer(), SecKey::Mtp);
+        b.raw(
+            "mtp.norms".into(),
+            R::MtpNorms,
+            ml,
+            sec,
+            &[6, d],
+            vec![
+                "mtp_norm_e.weight".into(),
+                "mtp_norm_h.weight".into(),
+                format!("{m}attention_norm.weight"),
+                format!("{m}ffn_norm.weight"),
+                format!("{m}shortcut_moe_pre_norm.weight"),
+                "mtp_norm.weight".into(),
+            ],
+        )?;
+        b.int4("mtp.eagle".into(), R::MtpEagle, ml, sec, d, 2 * d, Src::Int4(vec!["mtp_linear.weight".into()]))?;
+        dsa(&mut b, dims, &format!("{m}attention."), ml, sec, "mtp", false)?;
+        let n = |r: &str| format!("mtp.{r}");
+        moe_dense(&mut b, dims, m, ml, sec, &n)?;
+        if let Some(rows) = shortlist_rows {
+            if rows == 0 || rows % 256 != 0 || rows > v {
+                return Err(FormatError::Inventory(format!("shortlist of {rows} rows: must be a positive multiple of 256 and ≤ vocab")));
+            }
+            b.int4("mtp.draft_head".into(), R::MtpDraftHead, ml, sec, rows, d, Src::DraftHead)?;
+            let mut s = Builder::base("mtp.shortlist_ids".into(), R::MtpShortlistIds, ml, TensorFormat::RawU32, &[rows], sec, rows * 4, Src::Shortlist);
+            s.stride = rows * 4;
+            b.push(s);
+        }
+        b.experts("mtp.moe.experts".into(), ml, sec, dims, TensorFormat::Mxfp4, Src::Mxfp4("mtp_layers.0".into()))?;
+    }
+
+    // EXPERTS, one section per latent MoE
+    for (bi, sub, ordinal) in moe_layers {
+        let sec = SecKey::Experts(bi);
+        let name = format!("blk.{bi}.moe.experts");
+        if recipe == RecipeId::W25_INT4_MXFP8 {
+            b.experts(name, bi, sec, dims, TensorFormat::W25Q2, Src::W25(ordinal as usize))?;
+        } else {
+            b.experts(name, bi, sec, dims, TensorFormat::Mxfp4, Src::Mxfp4(format!("layers.{sub}")))?;
+        }
+    }
+    Ok(b.out)
+}
+
+fn dsa(b: &mut Builder, dims: &Dims, a: &str, layer: u16, sec: SecKey, prefix: &str, trunk: bool) -> Result<(), FormatError> {
+    use TensorRole as R;
+    let d = dims.d;
+    let n = |r: &str| if trunk { format!("blk.{layer}.{r}") } else { format!("{prefix}.{r}") };
+    b.mxfp8(n("dsa.qkv_proj"), R::DsaQkv, layer, sec, dims.dsa_q + 2 * dims.dsa_kv, d, Src::Mxfp8Scaled(names(a, &["wq", "wk", "wv"])))?;
+    b.mxfp8(n("dsa.o_proj"), R::DsaOproj, layer, sec, d, dims.dsa_q, Src::Mxfp8Scaled(vec![format!("{a}wo")]))?;
+    b.mxfp8(n("dsa.indexer.wq_b"), R::DsaIdxWq, layer, sec, dims.idx_heads * dims.idx_dim, d, Src::Mxfp8Scaled(vec![format!("{a}indexer.wq_b")]))?;
+    b.raw(
+        n("dsa.indexer.wk_wp"),
+        R::DsaIdxWkWp,
+        layer,
+        sec,
+        &[dims.idx_dim + dims.idx_heads, d],
+        names(a, &["indexer.wk.weight", "indexer.weights_proj.weight"]),
+    )?;
+    if trunk {
+        b.raw(n("dsa.indexer.q_norm"), R::DsaIdxQnorm, layer, sec, &[2, d], names(a, &["indexer.q_input_norm.weight", "indexer.q_input_norm.bias"]))?;
+        b.raw(n("dsa.indexer.k_norm"), R::DsaIdxKnorm, layer, sec, &[2, dims.idx_dim], names(a, &["indexer.k_norm.weight", "indexer.k_norm.bias"]))?;
+    } else {
+        // Row 0: q_input_norm.weight ‖ k_norm.weight; row 1: the biases.
+        b.raw(
+            n("dsa.indexer.norms"),
+            R::MtpIdxNorms,
+            layer,
+            sec,
+            &[2, d + dims.idx_dim],
+            names(a, &["indexer.q_input_norm.weight", "indexer.k_norm.weight", "indexer.q_input_norm.bias", "indexer.k_norm.bias"]),
+        )?;
+    }
+    Ok(())
+}
+
+fn moe_dense(b: &mut Builder, dims: &Dims, s: &str, layer: u16, sec: SecKey, n: &dyn Fn(&str) -> String) -> Result<(), FormatError> {
+    use TensorRole as R;
+    let (d, e, hid, lat) = (dims.d, dims.experts, dims.expert_hidden, dims.expert_latent);
+    b.raw(n("moe.gate"), R::MoeGate, layer, sec, &[e, d], vec![format!("{s}gate.weight")])?;
+    b.raw_f32(n("moe.router_biases"), R::MoeRouterBias, layer, sec, e, format!("{s}router_biases"))?;
+    b.mxfp8(n("moe.latent_down"), R::MoeLatentDown, layer, sec, lat, d, Src::Mxfp8Online(format!("{s}routed_expert_down_proj.weight")))?;
+    b.raw(n("moe.latent_norm"), R::MoeLatentNorm, layer, sec, &[lat], vec![format!("{s}routed_expert_norm.weight")])?;
+    b.mxfp8(n("moe.latent_up"), R::MoeLatentUp, layer, sec, d, lat, Src::Mxfp8Online(format!("{s}routed_expert_up_proj.weight")))?;
+    b.int4(n("moe.shared.w1"), R::MoeSharedW1, layer, sec, hid, d, Src::Int4(vec![format!("{s}shared_experts.w1.weight")]))?;
+    b.int4(n("moe.shared.w2"), R::MoeSharedW2, layer, sec, d, hid, Src::Int4(vec![format!("{s}shared_experts.w2.weight")]))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REAL_PATTERN: &str = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+
+    #[test]
+    fn sublayer_to_block_map_matches_the_spec() {
+        // WEIGHT_FORMAT.md §4.2.
+        let b = parse_pattern(REAL_PATTERN).unwrap();
+        assert_eq!(b.len(), 40);
+        let dsa: Vec<u16> = b.iter().filter(|x| x.mixer == Mixer::Dsa).map(|x| x.index).collect();
+        assert_eq!(dsa, vec![3, 7, 12, 17, 22, 27, 32, 36]);
+        let dsa_sub: Vec<u32> = b.iter().filter(|x| x.mixer == Mixer::Dsa).map(|x| x.sub).collect();
+        assert_eq!(dsa_sub, vec![5, 12, 21, 30, 39, 48, 57, 64]);
+        let dense: Vec<u16> = b.iter().filter(|x| matches!(x.ffn, Ffn::Dense(_))).map(|x| x.index).collect();
+        assert_eq!(dense, vec![0, 1, 38, 39]);
+        let none: Vec<u16> = b.iter().filter(|x| x.ffn == Ffn::None).map(|x| x.index).collect();
+        assert_eq!(none, vec![2, 6, 11, 16, 21, 26, 31, 35]);
+        let moe: Vec<u32> = b.iter().filter(|x| matches!(x.ffn, Ffn::Moe { .. })).map(|x| x.sub).collect();
+        assert_eq!(moe, vec![5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]);
+        assert!(parse_pattern("-M").is_err() && parse_pattern("M--").is_err() && parse_pattern("MX").is_err());
+    }
+}

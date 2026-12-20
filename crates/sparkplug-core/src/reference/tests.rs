@@ -1,0 +1,482 @@
+//! Seam S2 tests of the reference backend: each kernel family through `Backend::launch`.
+use super::*;
+use crate::geometry::{kv_row_bytes, GdpGeom, GroupsLayout};
+use crate::numerics::{f32_to_bf16_bytes, f32_to_f16_bytes};
+use crate::weights::TensorFormat;
+
+fn buf(b: &mut ReferenceBackend, bytes: u64) -> Dev {
+    b.alloc(bytes, MemClass::Scratch).unwrap().dev
+}
+fn bf16_buf(b: &mut ReferenceBackend, v: &[f32]) -> Dev {
+    let d = buf(b, v.len() as u64 * 2);
+    b.write(d, &f32_to_bf16_bytes(v)).unwrap();
+    d
+}
+fn f32_buf(b: &mut ReferenceBackend, v: &[f32]) -> Dev {
+    let d = buf(b, v.len() as u64 * 4);
+    b.mem_mut().put_f32(d, v).unwrap();
+    d
+}
+fn bf16_weight(b: &mut ReferenceBackend, n: u32, k: u32, v: &[f32]) -> SpkWeight {
+    let dev = bf16_buf(b, v);
+    SpkWeight { dev, bytes: v.len() as u64 * 2, format: TensorFormat::RawBf16 as u32, n, k, stride_bytes: k as u64 * 2, ..Default::default() }
+}
+fn ctl_buf(b: &mut ReferenceBackend, c: &SpkStepCtl) -> Dev {
+    let d = b.alloc(512, MemClass::Control).unwrap().dev;
+    b.write(d, &c.to_bytes()).unwrap();
+    d
+}
+fn read_ctl(b: &ReferenceBackend, d: Dev) -> SpkStepCtl {
+    SpkStepCtl::from_bytes(&b.mem().read(d, 512).unwrap())
+}
+
+#[test]
+fn k01_copies_the_embedding_row_into_all_three_streams() {
+    let mut b = ReferenceBackend::new();
+    let table: Vec<f32> = (0..12).map(|i| i as f32).collect(); // V=3, d=4
+    let t = bf16_weight(&mut b, 3, 4, &table);
+    let mut c = SpkStepCtl::default();
+    c.window_ids[0] = 2;
+    let ctl = ctl_buf(&mut b, &c);
+    let streams = buf(&mut b, 3 * 4 * 2);
+    let plain = buf(&mut b, 8);
+    b.launch(&KernelCall::EmbedGather(&SpkEmbedGatherArgs { ctl, ids: 0, table: t, streams, plain, rows: 1, d_model: 4 })).unwrap();
+    assert_eq!(b.mem().bf16(streams, 12).unwrap(), vec![8., 9., 10., 11., 8., 9., 10., 11., 8., 9., 10., 11.]);
+    assert_eq!(b.mem().bf16(plain, 4).unwrap(), vec![8., 9., 10., 11.]);
+    // Out-of-vocabulary ids are rejected, not read out of bounds.
+    let ids = buf(&mut b, 4);
+    b.mem_mut().put_u32(ids, &[3]).unwrap();
+    assert!(b.launch(&KernelCall::EmbedGather(&SpkEmbedGatherArgs { ctl, ids, table: t, streams, plain, rows: 1, d_model: 4 })).is_err());
+}
+
+#[test]
+fn k02_writes_then_reads_the_wide_residual() {
+    let mut b = ReferenceBackend::new();
+    // d = 2; streams s0 = [1, 1], s1 = [2, 2], s2 = [0, 0]; update u = [1, -1].
+    let streams = bf16_buf(&mut b, &[1., 1., 2., 2., 0., 0.]);
+    let update = bf16_buf(&mut b, &[1., -1.]);
+    let w = bf16_buf(&mut b, &[1., 2.]);
+    let out = buf(&mut b, 4);
+    let a = SpkResidNormArgs {
+        streams,
+        update,
+        out_a: out,
+        write_gain: [1.0, 0.0, 0.5],
+        retain: [1.0, 0.5, 1.0],
+        read_a: [1.0, 0.0, 0.0],
+        weight_a: w,
+        eps: 0.0,
+        ops: SPK_RN_WRITE | SPK_RN_READ_A,
+        rows: 1,
+        d_model: 2,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::ResidNorm(&a)).unwrap();
+    // s0 = [2, 0], s1 = [1, 1], s2 = [0.5, -0.5]; mix = s0 = [2, 0]; rms = sqrt(2); out = [√2, 0]·[1, 2].
+    assert_eq!(b.mem().bf16(streams, 6).unwrap(), vec![2., 0., 1., 1., 0.5, -0.5]);
+    let o = b.mem().bf16(out, 2).unwrap();
+    assert!((o[0] - std::f32::consts::SQRT_2).abs() < 1e-2 && o[1] == 0.0, "{o:?}");
+}
+
+#[test]
+fn k03_linear_epilogues() {
+    let mut b = ReferenceBackend::new();
+    // W = [[1, 2], [3, 4]], x = [1, 1] → y = [3, 7].
+    let w = bf16_weight(&mut b, 2, 2, &[1., 2., 3., 4.]);
+    let x = bf16_buf(&mut b, &[1., 1.]);
+    let y = buf(&mut b, 8);
+    let add = bf16_buf(&mut b, &[10., 20.]);
+    let mut a = SpkLinearArgs { w, x, y, add, rows: 1, epilogue: SPK_EPI_F32, ..Default::default() };
+    b.launch(&KernelCall::LinearDecode(&a)).unwrap();
+    assert_eq!(b.mem().f32s(y, 2).unwrap(), vec![3., 7.]);
+    a.epilogue = SPK_EPI_ADD_BF16;
+    b.launch(&KernelCall::LinearPrefill(&a)).unwrap();
+    assert_eq!(b.mem().bf16(y, 2).unwrap(), vec![13., 27.]);
+    a.epilogue = SPK_EPI_CLAMPED_RELU2_BF16;
+    a.clamp = 16.0;
+    b.launch(&KernelCall::LinearDecode(&a)).unwrap();
+    let r = b.mem().bf16(y, 2).unwrap();
+    // 16·tanh(3/16) = 2.9658 → bf16 2.96875 → squared ≈ 8.81.
+    assert!((r[0] - 8.8125).abs() < 0.05, "{r:?}");
+}
+
+#[test]
+fn k03_wht64_epilogue_rotates_and_stores_fp16() {
+    let mut b = ReferenceBackend::new();
+    // W = I_64 (as a [64, 32·2] slice: identity on the first 64 columns), x = e_0.
+    let k = 64;
+    let mut wv = vec![0.0; 64 * k];
+    for i in 0..64 {
+        wv[i * k + i] = 1.0;
+    }
+    let w = bf16_weight(&mut b, 64, k as u32, &wv);
+    let mut xv = vec![0.0; k];
+    xv[0] = 1.0;
+    let x = bf16_buf(&mut b, &xv);
+    let y = buf(&mut b, 128);
+    b.launch(&KernelCall::LinearDecode(&SpkLinearArgs { w, x, y, rows: 1, epilogue: SPK_EPI_WHT64_HALF, wht_sign_mask: 1, ..Default::default() })).unwrap();
+    // sign bit 0 set flips e_0; H(−e_0)/8 = −1/8 everywhere.
+    assert!(b.mem().f16(y, 64).unwrap().iter().all(|&v| v == -0.125));
+}
+
+#[test]
+fn k05_selects_prunes_renormalises_and_groups() {
+    let mut b = ReferenceBackend::new();
+    // 4 experts, top 3; logits chosen so σ = [0.9, 0.5, 0.1, 0.7] roughly; bias favours expert 2.
+    let lg = [2.197_224_5f32, 0.0, -2.197_224_5, 0.847_298];
+    let logits_in = f32_buf(&mut b, &lg);
+    let bias = f32_buf(&mut b, &[0.0, 0.0, 0.5, 0.0]);
+    let ids = buf(&mut b, 12);
+    let weights = buf(&mut b, 12);
+    let lay = GroupsLayout::new(4, 1, 3);
+    let groups = buf(&mut b, lay.bytes());
+    let gate = SpkWeight { n: 4, k: 0, ..Default::default() };
+    let a = SpkRouterArgs {
+        gate,
+        bias,
+        logits_in,
+        ids,
+        weights,
+        groups,
+        routed_scale: 2.0,
+        cum_mass: 0.6,
+        top_k: 3,
+        min_k: 1,
+        prune: 1,
+        rows: 1,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::RouterTopk(&a)).unwrap();
+    // keys: e0 0.9, e1 0.5, e2 0.6, e3 0.7 → selected e0, e3, e2 (key order).
+    // by weight: e0 0.9, e3 0.7, e2 0.1; mass before e3 = 0.9/1.7 = 0.53 < 0.6 keep; before e2 = 1.0 → prune.
+    assert_eq!(b.mem().i32s(ids, 3).unwrap(), vec![0, 3, -1]);
+    let w = b.mem().f32s(weights, 3).unwrap();
+    assert!((w[0] - 2.0 * 0.9 / 1.6).abs() < 1e-5 && (w[1] - 2.0 * 0.7 / 1.6).abs() < 1e-5 && w[2] == 0.0, "{w:?}");
+    let g = k05::read_groups(b.mem(), groups, 4, 1, 3).unwrap();
+    assert_eq!(g.iter().map(|x| (x.0, x.1.len())).collect::<Vec<_>>(), vec![(0, 1), (3, 1)]);
+    assert_eq!((g[1].1[0].0, g[1].1[0].1), (0, 1));
+}
+
+fn gdp_setup(b: &mut ReferenceBackend, g: &GdpGeom, d: usize, rows: usize, entries: u32) -> (SpkGdpDecodeArgs, Dev) {
+    let width = (g.conv_channels() + g.o_dim()) as usize;
+    let f = |i: usize, s: f32| ((i * 2654435761) % 1000) as f32 / 1000.0 * s - s / 2.0;
+    let u = bf16_buf(b, &(0..rows * width).map(|i| f(i, 2.0)).collect::<Vec<_>>());
+    let x = bf16_buf(b, &(0..rows * d).map(|i| f(i + 7, 1.0)).collect::<Vec<_>>());
+    let nrow = (g.heads + g.heads * g.householder) as usize;
+    let decay_beta = bf16_buf(b, &(0..nrow * d).map(|i| f(i + 3, 0.5)).collect::<Vec<_>>());
+    let conv = bf16_buf(b, &(0..g.conv_channels() as usize * 4).map(|i| f(i + 5, 1.0)).collect::<Vec<_>>());
+    let dp = bf16_buf(b, &(0..2 * g.heads as usize).map(|i| f(i + 11, 1.0)).collect::<Vec<_>>());
+    let on = bf16_buf(b, &(0..g.o_dim() as usize).map(|i| 1.0 + f(i, 0.2)).collect::<Vec<_>>());
+    let out = buf(b, (rows * g.o_dim() as usize * 2) as u64);
+    let ring = buf(b, entries as u64 * g.state_bytes());
+    let sv = SpkSlotView { ring, ring_entries: entries, recurrent_bytes: g.state_bytes(), ..Default::default() };
+    let slot = buf(b, 288);
+    b.write(slot, &sv.to_bytes()).unwrap();
+    let a = SpkGdpDecodeArgs {
+        u,
+        x,
+        out,
+        decay_beta,
+        conv,
+        decay_params: dp,
+        o_norm_weight: on,
+        slot,
+        rows: rows as u32,
+        heads: g.heads,
+        key_dim: g.key_dim,
+        value_dim: g.value_dim,
+        householder: g.householder,
+        d_model: d as u32,
+        ..Default::default()
+    };
+    (a, ring)
+}
+
+#[test]
+fn p11_gdp_prefill_state_is_bit_identical_to_repeated_decode_steps() {
+    let g = GdpGeom { heads: 2, key_dim: 16, value_dim: 8, householder: 3 };
+    let (d, rows) = (32usize, 70usize);
+    let width = (g.conv_channels() + g.o_dim()) as u64;
+    // Prefill: all rows in one pass from entry 0 into entry 1, with a checkpoint at 64.
+    let mut bp = ReferenceBackend::new();
+    let (a, ring_p) = gdp_setup(&mut bp, &g, d, rows, 4);
+    let bitmap = buf(&mut bp, 16);
+    bp.write(bitmap, &1u128.to_le_bytes()).unwrap();
+    let cks = buf(&mut bp, g.state_bytes());
+    let pa = SpkGdpPrefillArgs {
+        u: a.u,
+        x: a.x,
+        out: a.out,
+        decay_beta: a.decay_beta,
+        conv: a.conv,
+        decay_params: a.decay_params,
+        o_norm_weight: a.o_norm_weight,
+        slot: a.slot,
+        ring_in: 0,
+        ring_out: 1,
+        checkpoint_bitmap: bitmap,
+        checkpoint_out: cks,
+        start_position: 0,
+        rows: rows as u32,
+        heads: g.heads,
+        key_dim: g.key_dim,
+        value_dim: g.value_dim,
+        householder: g.householder,
+        d_model: d as u32,
+        ..Default::default()
+    };
+    bp.launch(&KernelCall::GdpPrefill(&pa)).unwrap();
+    // Decode: one row per step, advancing ring_base as verify_commit would.
+    let mut bd = ReferenceBackend::new();
+    let (a2, ring_d) = gdp_setup(&mut bd, &g, d, rows, 4);
+    let ctl = ctl_buf(&mut bd, &SpkStepCtl::default());
+    let mut at64 = vec![];
+    for r in 0..rows as u64 {
+        let c = SpkStepCtl { ring_base: (r % 4) as u32, ..Default::default() };
+        bd.write(ctl, &c.to_bytes()).unwrap();
+        let step = SpkGdpDecodeArgs { u: a2.u + r * width * 2, x: a2.x + r * d as u64 * 2, out: a2.out + r * g.o_dim() as u64 * 2, ctl, rows: 1, ..a2 };
+        bd.launch(&KernelCall::GdpDecode(&step)).unwrap();
+        if r == 63 {
+            at64 = bd.mem().read(ring_d + ((r + 1) % 4) * g.state_bytes(), g.state_bytes() as usize).unwrap();
+        }
+    }
+    let final_d = bd.mem().read(ring_d + (rows as u64 % 4) * g.state_bytes(), g.state_bytes() as usize).unwrap();
+    let final_p = bp.mem().read(ring_p + g.state_bytes(), g.state_bytes() as usize).unwrap();
+    assert_eq!(final_p, final_d, "final state differs");
+    assert_eq!(bp.mem().read(cks, g.state_bytes() as usize).unwrap(), at64, "checkpoint at 64 differs");
+    let n = rows * g.o_dim() as usize;
+    assert_eq!(bp.mem().read(a.out, n * 2).unwrap(), bd.mem().read(a2.out, n * 2).unwrap(), "outputs differ");
+    assert!(final_p.iter().any(|&v| v != 0));
+}
+
+#[test]
+fn k11_k12_single_visible_position_attends_to_its_own_value() {
+    let mut b = ReferenceBackend::new();
+    let (qh, hd, ih, idim, d) = (2usize, 32usize, 2usize, 16usize, 8usize);
+    let kvb = kv_row_bytes(hd as u32) as u64;
+    let kv = buf(&mut b, 4 * kvb);
+    let ik = buf(&mut b, 4 * 20);
+    let mut sv = SpkSlotView { capacity_tokens: 4, kv_layers: 1, ..Default::default() };
+    sv.kv_rows[0] = kv;
+    sv.index_keys[0] = ik;
+    let slot = buf(&mut b, 288);
+    b.write(slot, &sv.to_bytes()).unwrap();
+    // qkv = [q (64) | k (32) | v (32)], v = 0.5, 1.0, … exactly representable.
+    let mut row = vec![0.25f32; qh * hd + hd];
+    row.extend((0..hd).map(|i| (i % 4) as f32 * 0.5));
+    let qkv = bf16_buf(&mut b, &row);
+    let x = bf16_buf(&mut b, &(0..d).map(|i| i as f32 * 0.1).collect::<Vec<_>>());
+    let wk_wp = bf16_weight(&mut b, (idim + ih) as u32, d as u32, &(0..(idim + ih) * d).map(|i| (i % 5) as f32 * 0.1).collect::<Vec<_>>());
+    let q_norm = bf16_buf(&mut b, &[vec![1.0; d], vec![0.0; d]].concat());
+    let k_norm = bf16_buf(&mut b, &[vec![1.0; idim], vec![0.0; idim]].concat());
+    let head_w = buf(&mut b, 8);
+    let x_ln = buf(&mut b, d as u64 * 2);
+    let q_idx = bf16_buf(&mut b, &vec![0.1; ih * idim]);
+    let sel = buf(&mut b, 4 * 4);
+    let a = SpkDsaIndexArgs {
+        qkv,
+        x,
+        q_idx,
+        wk_wp,
+        q_norm,
+        k_norm,
+        head_w,
+        x_ln,
+        sel,
+        slot,
+        start_position: 0,
+        ops: SPK_DSA_APPEND | SPK_DSA_TOPK,
+        rows: 1,
+        kv_layer: 0,
+        topk: 4,
+        q_heads: qh as u32,
+        head_dim: hd as u32,
+        idx_heads: ih as u32,
+        idx_dim: idim as u32,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::DsaIndex(&a)).unwrap();
+    assert_eq!(b.mem().i32s(sel, 4).unwrap(), vec![0, -1, -1, -1]);
+    let out = buf(&mut b, (qh * hd * 2) as u64);
+    b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs {
+        qkv,
+        sel,
+        out,
+        slot,
+        rows: 1,
+        kv_layer: 0,
+        heads: qh as u32,
+        head_dim: hd as u32,
+        topk: 4,
+        ..Default::default()
+    }))
+    .unwrap();
+    let o = b.mem().bf16(out, qh * hd).unwrap();
+    let want: Vec<f32> = (0..hd).map(|i| (i % 4) as f32 * 0.5).collect();
+    assert_eq!(&o[..hd], &want[..]);
+    assert_eq!(&o[hd..], &want[..]);
+    // LayerNorm with unit weight and zero bias leaves zero mean.
+    let xl = b.mem().bf16(x_ln, d).unwrap();
+    assert!(xl.iter().sum::<f32>().abs() < 1e-2);
+}
+
+#[test]
+fn k11_topk_keeps_the_highest_scores_in_position_order() {
+    let mut b = ReferenceBackend::new();
+    let (ih, idim) = (1usize, 16usize);
+    let ik = buf(&mut b, 8 * 20);
+    // Keys: position s has key = s·e_0 (scale 1/32 keeps codes exact): score grows with s, except 5.
+    for s in 0..8u64 {
+        let mut rec = vec![0u8; 20];
+        let val = if s == 5 { 0.0 } else { s as f32 };
+        rec[0] = crate::numerics::f32_to_e4m3(val);
+        rec[16..20].copy_from_slice(&1.0f32.to_le_bytes());
+        b.write(ik + s * 20, &rec).unwrap();
+    }
+    let mut sv = SpkSlotView { capacity_tokens: 8, kv_layers: 1, ..Default::default() };
+    sv.index_keys[0] = ik;
+    sv.kv_rows[0] = buf(&mut b, 8 * 72);
+    let slot = buf(&mut b, 288);
+    b.write(slot, &sv.to_bytes()).unwrap();
+    let mut q = vec![0.0; idim];
+    q[0] = 1.0;
+    let q_idx = bf16_buf(&mut b, &q);
+    let head_w = f32_buf(&mut b, &[1.0]);
+    let sel = buf(&mut b, 3 * 4);
+    let a = SpkDsaIndexArgs {
+        q_idx,
+        head_w,
+        sel,
+        slot,
+        start_position: 7,
+        ops: SPK_DSA_TOPK,
+        rows: 1,
+        topk: 3,
+        q_heads: 1,
+        head_dim: 32,
+        idx_heads: ih as u32,
+        idx_dim: idim as u32,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::DsaIndex(&a)).unwrap();
+    assert_eq!(b.mem().i32s(sel, 3).unwrap(), vec![4, 6, 7]);
+}
+
+#[test]
+fn k13_full_head_with_argmax_through_a_shortlist() {
+    let mut b = ReferenceBackend::new();
+    let head = bf16_weight(&mut b, 3, 2, &[1., 0., 0., 1., 1., 1.]);
+    let x = bf16_buf(&mut b, &[2., -1.]);
+    let logits = buf(&mut b, 12);
+    let argmax_out = buf(&mut b, 4);
+    let shortlist = buf(&mut b, 12);
+    b.mem_mut().put_u32(shortlist, &[100, 200, 300]).unwrap();
+    let ctl = ctl_buf(&mut b, &SpkStepCtl::default());
+    let a = SpkHeadArgs { head, x, logits, argmax_out, shortlist, ctl, ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX, rows: 1, ..Default::default() };
+    b.launch(&KernelCall::HeadScreen(&a)).unwrap();
+    assert_eq!(b.mem().f32s(logits, 3).unwrap(), vec![2., -1., 1.]);
+    assert_eq!(b.mem().u32s(argmax_out, 1).unwrap(), vec![100]);
+}
+
+#[test]
+fn k14_greedy_sample_and_verify_advances_the_control_block() {
+    let mut b = ReferenceBackend::new();
+    let logits = f32_buf(&mut b, &[0.0, 3.0, 1.0, 3.0]);
+    let sampled = buf(&mut b, 4);
+    let mut c = SpkStepCtl { position: 9, context_len: 9, ring_base: 1, n_stop_ids: 1, ..Default::default() };
+    c.stop_ids[0] = 1;
+    let ctl = ctl_buf(&mut b, &c);
+    b.launch(&KernelCall::SampleVerify(&SpkSampleArgs {
+        ctl,
+        logits,
+        sampled,
+        ops: SPK_SV_SAMPLE | SPK_SV_VERIFY,
+        rows: 1,
+        vocab: 4,
+        ring_entries: 4,
+        ..Default::default()
+    }))
+    .unwrap();
+    let c = read_ctl(&b, ctl);
+    assert_eq!((c.emit_ids[0], c.n_emit, c.position, c.context_len, c.ring_base), (1, 1, 10, 10, 2));
+    assert_eq!(c.flags_out & CTL_STOP_HIT, CTL_STOP_HIT);
+}
+
+#[test]
+fn k06_w25_single_route_matches_a_hand_decoded_expert() {
+    // One expert, n_mid = 64, k_lat = 64; all codes 3 (+1.5107), all scales 1 → W1 = 1.5107·J.
+    let mut b = ReferenceBackend::new();
+    let geom = crate::layouts::ExpertGeom { n_mid: 64, k_lat: 64 };
+    let (so, rec) = geom.w25_sub_offsets();
+    let mut r = vec![0xFFu8; rec as usize];
+    let one = f32_to_f16_bytes(&[1.0]);
+    for p in [so[1] as usize..so[2] as usize, so[3] as usize..rec as usize] {
+        for o in p.step_by(2) {
+            r[o..o + 2].copy_from_slice(&one);
+        }
+    }
+    let dev = buf(&mut b, rec);
+    b.write(dev, &r).unwrap();
+    let experts =
+        SpkWeight { dev, bytes: rec, format: TensorFormat::W25Q2 as u32, n: 64, k: 64, stride_bytes: rec, sub_offsets: so, aux: 0, ..Default::default() };
+    let lay = GroupsLayout::new(1, 1, 1);
+    let groups = buf(&mut b, lay.bytes());
+    let m = b.mem_mut();
+    m.put_i32(groups, &[1]).unwrap();
+    m.put_i32(groups + lay.expert_off(), &[0]).unwrap();
+    m.put_i32(groups + lay.count_off(), &[1]).unwrap();
+    m.put_i32(groups + lay.token_off(), &[0]).unwrap();
+    m.put_i32(groups + lay.slot_off(), &[0]).unwrap();
+    m.put_f32(groups + lay.weight_off(), &[0.5]).unwrap();
+    // a = e_0 / 1.5107 → W1·a = 1 for every hidden unit; relu2 clamp(1) ≈ 0.9987; ×0.25.
+    let mut av = vec![0.0f32; 64];
+    av[0] = 1.0 / 1.510_742_2;
+    let a = buf(&mut b, 128);
+    b.write(a, &f32_to_f16_bytes(&av)).unwrap();
+    let y = buf(&mut b, 64 * 4);
+    let out = buf(&mut b, 128);
+    let nw = bf16_buf(&mut b, &[1.0; 64]);
+    b.launch(&KernelCall::W25Decode(&SpkExpertArgs {
+        experts,
+        a,
+        groups,
+        y,
+        out,
+        latent_norm_weight: nw,
+        eps: 1e-5,
+        clamp: 16.0,
+        rows: 1,
+        top_k: 1,
+        ..Default::default()
+    }))
+    .unwrap();
+    let yv = b.mem().f32s(y, 64).unwrap();
+    // h_i ≈ 0.25·c (c = (16 tanh(1/16))² ≈ 0.99740); with sign mask 0, WHT of a constant vector puts
+    // 64·h/8 = 8h into element 0 and zero elsewhere; W2 row = 1.5107 everywhere → y = 1.5107·8h·w·4.
+    let c = (16.0f32 * (1.0f32 / 16.0).tanh()).powi(2);
+    let h0 = crate::numerics::round_f16(8.0 * 0.25 * c);
+    let want = 1.510_742_2 * h0 * 0.5 * 4.0;
+    assert!(yv.iter().all(|&v| (v - want).abs() < 1e-3 * want), "{} vs {want}", yv[0]);
+    // RMSNorm of a constant vector is all ones.
+    assert!(b.mem().bf16(out, 64).unwrap().iter().all(|&v| (v - 1.0).abs() < 1e-2));
+}
+
+#[test]
+fn graphs_record_without_executing_and_replay_on_demand() {
+    let mut b = ReferenceBackend::new();
+    let w = bf16_weight(&mut b, 1, 2, &[1., 1.]);
+    let x = bf16_buf(&mut b, &[1., 2.]);
+    let y = buf(&mut b, 4);
+    let a = SpkLinearArgs { w, x, y, rows: 1, epilogue: SPK_EPI_F32, ..Default::default() };
+    b.begin_graph().unwrap();
+    b.launch(&KernelCall::LinearDecode(&a)).unwrap();
+    assert!(b.write(y, &[0; 4]).is_err(), "host writes are not capturable");
+    let g = b.end_graph().unwrap();
+    assert_eq!(b.mem().f32s(y, 1).unwrap(), vec![0.0], "capture must not execute");
+    b.run_graph(g).unwrap();
+    assert_eq!(b.mem().f32s(y, 1).unwrap(), vec![3.0]);
+    b.write(x, &f32_to_bf16_bytes(&[2., 2.])).unwrap();
+    b.run_graph(g).unwrap();
+    assert_eq!(b.mem().f32s(y, 1).unwrap(), vec![4.0], "replay reads current data behind fixed pointers");
+    assert_eq!(b.launch_counts()["K03"], 2);
+}

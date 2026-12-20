@@ -1,0 +1,349 @@
+//! What the bytes of each tensor format mean (WEIGHT_FORMAT.md §6): the decoders the reference
+//! backend computes with. The converter's packers (in `sparkplug-format`) are tested against them.
+use crate::numerics::{bf16_to_f32, e2m1_to_f32, e4m3_to_f32, e8m0_to_f32, f16_to_f32, round_f16};
+
+pub const ALIGN_TILE: u64 = 128;
+
+/// Rounds `x` up to a multiple of `a`.
+pub const fn up(x: u64, a: u64) -> u64 {
+    x.div_ceil(a) * a
+}
+
+/// Row of element `e` of lane `l` in a 16×16 A-operand sub-tile (§6.2).
+#[inline]
+pub const fn frag_row(l: usize, e: usize) -> usize {
+    l / 4 + 8 * ((e / 2) % 2)
+}
+
+/// Column of element `e` of lane `l` in a 16×16 A-operand sub-tile (§6.2).
+#[inline]
+pub const fn frag_col(l: usize, e: usize) -> usize {
+    2 * (l % 4) + (e % 2) + 8 * (e / 4)
+}
+
+/// Bytes per 16-row tile of an `INT4G32_T16` matrix with `k` columns.
+pub const fn int4_stride(k: u64) -> u64 {
+    up((k / 32) * 296, ALIGN_TILE)
+}
+
+/// Bytes per 16-row tile of an `MXFP8_T16` matrix with `k` columns.
+pub const fn mxfp8_stride(k: u64) -> u64 {
+    up((k / 32) * 528, ALIGN_TILE)
+}
+
+/// A decoded group-quantized matrix: `W[n,k] = q[n,k] · scale[n, k/32]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupMatrix {
+    pub n: usize,
+    pub k: usize,
+    /// Integer (INT4: `code − zp`) or E4M3 values, row-major `[n, k]`.
+    pub q: Vec<f32>,
+    /// `[n, k/32]` scales.
+    pub scale: Vec<f32>,
+}
+
+impl GroupMatrix {
+    /// The dense FP32 matrix (`q · scale` per element).
+    pub fn dense(&self) -> Vec<f32> {
+        let g = self.k / 32;
+        let mut out = vec![0.0; self.n * self.k];
+        for r in 0..self.n {
+            for c in 0..self.k {
+                out[r * self.k + c] = self.q[r * self.k + c] * self.scale[r * g + c / 32];
+            }
+        }
+        out
+    }
+
+    /// `y[r] = Σ_g scale[r,g] · Σ_{k∈g} q[r,k]·x[k]`: the scale applied to each group's partial
+    /// sum in FP32, as the kernels do (CUDA_KERNELS.md K03 parity note).
+    pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
+        let g = self.k / 32;
+        for r in 0..self.n {
+            let row = &self.q[r * self.k..(r + 1) * self.k];
+            let mut total = 0.0f32;
+            for gi in 0..g {
+                let mut acc = 0.0f32;
+                for c in gi * 32..gi * 32 + 32 {
+                    acc += row[c] * x[c];
+                }
+                total += self.scale[r * g + gi] * acc;
+            }
+            y[r] = total;
+        }
+    }
+}
+
+/// Decodes an `INT4G32_T16` tensor `[n, k]` (§6.3).
+pub fn int4_decode(bytes: &[u8], n: usize, k: usize) -> GroupMatrix {
+    let g = k / 32;
+    let stride = int4_stride(k as u64) as usize;
+    assert!(bytes.len() >= n / 16 * stride, "INT4 tensor too short");
+    let mut q = vec![0.0f32; n * k];
+    let mut scale = vec![0.0f32; n * g];
+    for t in 0..n / 16 {
+        let tile = &bytes[t * stride..(t + 1) * stride];
+        let mut zp = vec![[0u8; 16]; g];
+        for gi in 0..g {
+            let zbytes = &tile[g * 288 + gi * 8..g * 288 + gi * 8 + 8];
+            let z = u64::from_le_bytes(zbytes.try_into().unwrap());
+            for r in 0..16 {
+                zp[gi][r] = ((z >> (4 * r)) & 0xF) as u8;
+                let s = &tile[g * 256 + gi * 32 + r * 2..g * 256 + gi * 32 + r * 2 + 2];
+                scale[(16 * t + r) * g + gi] = bf16_to_f32(u16::from_le_bytes([s[0], s[1]]));
+            }
+        }
+        for (gi, zg) in zp.iter().enumerate() {
+            for s in 0..2 {
+                for l in 0..32 {
+                    let wi = ((2 * gi + s) * 32 + l) * 4;
+                    let word = u32::from_le_bytes(tile[wi..wi + 4].try_into().unwrap());
+                    for e in 0..8 {
+                        let code = (word >> (4 * e)) & 0xF;
+                        let r = frag_row(l, e);
+                        let c = 32 * gi + 16 * s + frag_col(l, e);
+                        q[(16 * t + r) * k + c] = code as f32 - zg[r] as f32;
+                    }
+                }
+            }
+        }
+    }
+    GroupMatrix { n, k, q, scale }
+}
+
+/// Decodes an `MXFP8_T16` tensor `[n, k]` (§6.4).
+pub fn mxfp8_decode(bytes: &[u8], n: usize, k: usize) -> GroupMatrix {
+    let g = k / 32;
+    let stride = mxfp8_stride(k as u64) as usize;
+    assert!(bytes.len() >= n / 16 * stride, "MXFP8 tensor too short");
+    let mut q = vec![0.0f32; n * k];
+    let mut scale = vec![0.0f32; n * g];
+    for t in 0..n / 16 {
+        let tile = &bytes[t * stride..(t + 1) * stride];
+        for gi in 0..g {
+            for r in 0..16 {
+                scale[(16 * t + r) * g + gi] = e8m0_to_f32(tile[g * 512 + gi * 16 + r]);
+            }
+            for s in 0..2 {
+                for l in 0..32 {
+                    for e in 0..8 {
+                        let code = tile[((2 * gi + s) * 32 + l) * 8 + e];
+                        let r = frag_row(l, e);
+                        let c = 32 * gi + 16 * s + frag_col(l, e);
+                        q[(16 * t + r) * k + c] = e4m3_to_f32(code);
+                    }
+                }
+            }
+        }
+    }
+    GroupMatrix { n, k, q, scale }
+}
+
+/// Decodes a row-major BF16 matrix.
+pub fn bf16_decode(bytes: &[u8]) -> Vec<f32> {
+    crate::numerics::bf16_slice_to_f32(bytes)
+}
+
+/// The FP16 codebook of `W25Q2` (§6.5).
+pub const W25_CODEBOOK: [u16; 4] = [0xBE0B, 0xB73F, 0x373F, 0x3E0B];
+
+/// The WHT64 sign mask the W25 kernels are built for.
+pub const W25_SIGN_MASK: u64 = 0x8777_7888_7888_7888;
+
+/// Byte and shift of weight `i` inside a 64-weight, 16-byte W25 group.
+#[inline]
+pub const fn w25_pos(i: usize) -> (usize, u32) {
+    (2 * (i / 8) + (i % 2), (2 * ((i / 2) % 4)) as u32)
+}
+
+/// Geometry of one routed-expert record: `W1[n_mid, k_lat]`, `W2[k_lat, n_mid]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertGeom {
+    pub n_mid: usize,
+    pub k_lat: usize,
+}
+
+impl ExpertGeom {
+    /// `[W1 codes | S1 | W2 codes | S2]` offsets and record size for `W25Q2`.
+    pub fn w25_sub_offsets(&self) -> ([u64; 4], u64) {
+        let (n, k) = (self.n_mid as u64, self.k_lat as u64);
+        let w1 = n * k / 4;
+        let s1 = n * (k / 64) * 2;
+        let w2 = k * n / 4;
+        let s2 = k * (n / 64) * 2;
+        ([0, w1, w1 + s1, w1 + s1 + w2], w1 + s1 + w2 + s2)
+    }
+
+    /// `[W1 codes | S1 | W2 codes | S2]` offsets and record size for `MXFP4`.
+    pub fn mxfp4_sub_offsets(&self) -> ([u64; 4], u64) {
+        let (n, k) = (self.n_mid as u64, self.k_lat as u64);
+        let w1 = n * k / 2;
+        let s1 = n * (k / 32);
+        let w2 = k * n / 2;
+        let s2 = k * (n / 32);
+        ([0, w1, w1 + s1, w1 + s1 + w2], w1 + s1 + w2 + s2)
+    }
+}
+
+/// Decodes one W25 matrix `[rows, cols]` (codes plane + FP16 scale plane) to FP32 in the
+/// rotated basis: `Ŵ_rot[n,k] = codebook[code] · scale[n, k/64]`.
+pub fn w25_matrix_decode(codes: &[u8], scales: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    let gpr = cols / 64;
+    let mut out = vec![0.0; rows * cols];
+    for r in 0..rows {
+        for gi in 0..gpr {
+            let grp = &codes[(r * gpr + gi) * 16..(r * gpr + gi) * 16 + 16];
+            let so = (r * gpr + gi) * 2;
+            let s = f16_to_f32(u16::from_le_bytes([scales[so], scales[so + 1]]));
+            for i in 0..64 {
+                let (b, sh) = w25_pos(i);
+                let code = (grp[b] >> sh) & 3;
+                out[r * cols + gi * 64 + i] = f16_to_f32(W25_CODEBOOK[code as usize]) * s;
+            }
+        }
+    }
+    out
+}
+
+/// Decodes one W25 expert record into `(W1_rot [n_mid, k_lat], W2_rot [k_lat, n_mid])`.
+pub fn w25_expert_decode(record: &[u8], g: ExpertGeom) -> (Vec<f32>, Vec<f32>) {
+    let (so, size) = g.w25_sub_offsets();
+    assert!(record.len() as u64 >= size);
+    let so: Vec<usize> = so.iter().map(|&v| v as usize).collect();
+    let w1 = w25_matrix_decode(&record[so[0]..so[1]], &record[so[1]..so[2]], g.n_mid, g.k_lat);
+    let w2 = w25_matrix_decode(&record[so[2]..so[3]], &record[so[3]..size as usize], g.k_lat, g.n_mid);
+    (w1, w2)
+}
+
+/// Decodes one MXFP4 matrix `[rows, cols]` (packed E2M1 + E8M0 per 32 columns).
+pub fn mxfp4_matrix_decode(codes: &[u8], scales: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            let byte = codes[r * cols / 2 + c / 2];
+            let nib = if c % 2 == 0 { byte & 0xF } else { byte >> 4 };
+            let s = e8m0_to_f32(scales[r * (cols / 32) + c / 32]);
+            out[r * cols + c] = e2m1_to_f32(nib) * s;
+        }
+    }
+    out
+}
+
+/// Decodes one MXFP4 expert record into `(W1 [n_mid, k_lat], W2 [k_lat, n_mid])`.
+pub fn mxfp4_expert_decode(record: &[u8], g: ExpertGeom) -> (Vec<f32>, Vec<f32>) {
+    let (so, size) = g.mxfp4_sub_offsets();
+    assert!(record.len() as u64 >= size);
+    let so: Vec<usize> = so.iter().map(|&v| v as usize).collect();
+    let w1 = mxfp4_matrix_decode(&record[so[0]..so[1]], &record[so[1]..so[2]], g.n_mid, g.k_lat);
+    let w2 = mxfp4_matrix_decode(&record[so[2]..so[3]], &record[so[3]..size as usize], g.k_lat, g.n_mid);
+    (w1, w2)
+}
+
+/// Lane/slot → (row, column) of the first code of a Q2 word; the second code is at column + 16.
+#[inline]
+pub const fn q2_pos(word: usize, slot: usize) -> (usize, usize) {
+    let lane = word % 32;
+    let half = word / 32;
+    let row = lane / 4 + ((slot / 2) % 2) * 8;
+    let col = half * 32 + (slot / 4) * 8 + (lane % 4) * 2 + slot % 2;
+    (row, col)
+}
+
+/// Decodes the Q2 screen (§6.7) to approximate FP32 rows `[v, d]`: `fp16(code·step + offset)`.
+pub fn q2_decode(codes: &[u8], params: &[u8], v: usize, d: usize) -> Vec<f32> {
+    let groups = d / 64;
+    let mut out = vec![0.0; v * d];
+    for t in 0..v / 16 {
+        for gi in 0..groups {
+            let base = (t * groups + gi) * 64;
+            for w in 0..64 {
+                let o = (base + w) * 4;
+                let word = u32::from_le_bytes(codes[o..o + 4].try_into().unwrap());
+                for slot in 0..8 {
+                    let (r, c) = q2_pos(w, slot);
+                    for (half, col) in [(0u32, c), (16, c + 16)] {
+                        let code = (word >> (2 * slot as u32 + half)) & 3;
+                        let po = ((t * groups + gi) * 16 + r) * 4;
+                        let step = f16_to_f32(u16::from_le_bytes([params[po], params[po + 1]]));
+                        let off = f16_to_f32(u16::from_le_bytes([params[po + 2], params[po + 3]]));
+                        out[(16 * t + r) * d + gi * 64 + col] = round_f16(code as f32 * step + off);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragment_map_covers_each_subtile_element_once() {
+        let mut seen = [[false; 16]; 16];
+        for l in 0..32 {
+            for e in 0..8 {
+                let (r, c) = (frag_row(l, e), frag_col(l, e));
+                assert!(!seen[r][c]);
+                seen[r][c] = true;
+            }
+        }
+        // Lane 0 holds (0,0),(0,1),(8,0),(8,1),(0,8),(0,9),(8,8),(8,9) — the m16n8k16 A fragment.
+        let lane0: Vec<_> = (0..8).map(|e| (frag_row(0, e), frag_col(0, e))).collect();
+        assert_eq!(lane0, vec![(0, 0), (0, 1), (8, 0), (8, 1), (0, 8), (0, 9), (8, 8), (8, 9)]);
+    }
+
+    #[test]
+    fn documented_tile_strides() {
+        // WEIGHT_FORMAT.md §6.3 / §6.4 tables.
+        assert_eq!(int4_stride(1536), 14_208);
+        assert_eq!(int4_stride(3072), 28_416);
+        assert_eq!(int4_stride(4096), 37_888);
+        assert_eq!(int4_stride(6144), 56_832);
+        assert_eq!(int4_stride(12288), 113_664);
+        assert_eq!(mxfp8_stride(3072), 50_688);
+        assert_eq!(mxfp8_stride(4096), 67_584);
+        assert_eq!(mxfp8_stride(768), 12_672);
+    }
+
+    #[test]
+    fn documented_expert_records() {
+        let g = ExpertGeom { n_mid: 4096, k_lat: 768 };
+        assert_eq!(g.w25_sub_offsets(), ([0, 786_432, 884_736, 1_671_168], 1_769_472));
+        assert_eq!(g.mxfp4_sub_offsets(), ([0, 1_572_864, 1_671_168, 3_244_032], 3_342_336));
+    }
+
+    #[test]
+    fn w25_byte_interleave_matches_spec() {
+        // byte 0 holds weights {0,2,4,6}, byte 1 {1,3,5,7}, byte 2 {8,10,12,14}, byte 3 {9,11,13,15}.
+        let holders = |b: usize| (0..64).filter(|&i| w25_pos(i).0 == b).collect::<Vec<_>>();
+        assert_eq!(holders(0), vec![0, 2, 4, 6]);
+        assert_eq!(holders(1), vec![1, 3, 5, 7]);
+        assert_eq!(holders(2), vec![8, 10, 12, 14]);
+        assert_eq!(holders(3), vec![9, 11, 13, 15]);
+        // As u32 words: weight 16w + 2p + j sits at bit (16 if p ≥ 4 else 0) + 8j + 2(p mod 4).
+        for i in 0..64 {
+            let (b, sh) = w25_pos(i);
+            let bit_in_word = (b % 4) * 8 + sh as usize;
+            let (w, p, j) = (i / 16, (i % 16) / 2, i % 2);
+            assert_eq!(b / 4, w);
+            assert_eq!(bit_in_word, (if p >= 4 { 16 } else { 0 }) + 8 * j + 2 * (p % 4));
+        }
+    }
+
+    #[test]
+    fn q2_word_map_covers_each_group_element_once() {
+        let mut seen = vec![[false; 64]; 16];
+        for w in 0..64 {
+            for s in 0..8 {
+                let (r, c) = q2_pos(w, s);
+                for col in [c, c + 16] {
+                    assert!(!seen[r][col], "dup {r} {col}");
+                    seen[r][col] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|row| row.iter().all(|&b| b)));
+    }
+}

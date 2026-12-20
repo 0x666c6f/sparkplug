@@ -1,0 +1,275 @@
+//! The `sparkplug` binary end to end: flags, exit codes (API_AND_CLI.md §1.3) and every
+//! subcommand on the tiny fixture.
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+
+use serde_json::Value;
+use sparkplug_core::ids::RecipeId;
+use sparkplug_format::fixture::{self, TinyPaths};
+
+fn bin() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sparkplug"));
+    c.env_remove("SPARKPLUG_MODEL").env("SPARKPLUG_LOG_LEVEL", "warn");
+    c
+}
+
+fn run(args: &[&str]) -> Output {
+    bin().args(args).output().unwrap()
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+/// A tiny checkpoint and the artifact the CLI converted from it (once per test binary).
+struct Fixture {
+    _dir: tempfile::TempDir,
+    paths: TinyPaths,
+    artifact: PathBuf,
+    convert_output: String,
+}
+
+fn fixture() -> &'static Fixture {
+    static F: OnceLock<Fixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fixture::write_checkpoint(dir.path(), 7).unwrap();
+        let artifact = dir.path().join("tiny.splug");
+        let o = run(&[
+            "convert",
+            "--from-safetensors",
+            s(&paths.checkpoint),
+            "--w25",
+            s(&paths.w25),
+            "--shortlist",
+            s(&paths.shortlist),
+            "-o",
+            s(&artifact),
+            "--reproducible",
+            "--threads",
+            "2",
+        ]);
+        assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+        Fixture { convert_output: stdout(&o), _dir: dir, paths, artifact }
+    })
+}
+
+#[test]
+fn version_names_the_features_and_the_abi() {
+    let o = run(&["--version"]);
+    assert_eq!(code(&o), 0);
+    let v = stdout(&o);
+    assert!(v.starts_with("sparkplug 0.1.0 (git "), "{v}");
+    assert!(v.contains("cuda=off") && v.contains("abi 1"), "{v}");
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    assert_eq!(code(&run(&["convert", "--no-such-flag"])), 2);
+    assert_eq!(code(&run(&["frobnicate"])), 2);
+    assert_eq!(code(&run(&["convert", "-o", "x.splug"])), 2, "missing --from-safetensors");
+    let f = fixture();
+    assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "out.bin"])), 2, "output must end in .splug");
+    assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "x.splug", "--recipe", "fp64"])), 2);
+    assert_eq!(code(&run(&["run", s(&f.artifact), "-p", "x", "--config", "sparkplug.toml"])), 2);
+}
+
+#[test]
+fn convert_writes_the_same_artifact_as_the_library() {
+    let f = fixture();
+    assert!(f.convert_output.contains("verified:"), "{}", f.convert_output);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, lib) = fixture::build_artifact(dir.path(), 7, RecipeId::W25_INT4_MXFP8).unwrap();
+    assert_eq!(std::fs::read(&f.artifact).unwrap(), std::fs::read(&lib.output).unwrap());
+}
+
+#[test]
+fn dry_run_predicts_the_size_of_the_written_file() {
+    let f = fixture();
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("never-written.splug");
+    let o = run(&[
+        "convert",
+        "--dry-run",
+        "--from-safetensors",
+        s(&f.paths.checkpoint),
+        "--w25",
+        s(&f.paths.w25),
+        "--shortlist",
+        s(&f.paths.shortlist),
+        "-o",
+        s(&target),
+    ]);
+    assert_eq!(code(&o), 0);
+    let size = std::fs::metadata(&f.artifact).unwrap().len();
+    let grouped = size.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(",");
+    assert!(stdout(&o).contains(&format!("file_bytes {grouped} B")), "{} vs {}", stdout(&o), grouped);
+    assert!(!target.exists());
+    let j = run(&[
+        "convert",
+        "--dry-run",
+        "--json",
+        "--from-safetensors",
+        s(&f.paths.checkpoint),
+        "--w25",
+        s(&f.paths.w25),
+        "--shortlist",
+        s(&f.paths.shortlist),
+        "-o",
+        s(&target),
+    ]);
+    let v: Value = serde_json::from_slice(&j.stdout).unwrap();
+    assert_eq!(v["file_bytes"].as_u64(), Some(size));
+}
+
+#[test]
+fn verify_passes_and_a_flipped_payload_byte_exits_8() {
+    let f = fixture();
+    let o = run(&["convert", "--verify", s(&f.artifact)]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(stdout(&o).starts_with("ok: "));
+    let with_sources = run(&["convert", "--verify", s(&f.artifact), "--from-safetensors", s(&f.paths.checkpoint), "--w25", s(&f.paths.w25)]);
+    assert_eq!(code(&with_sources), 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.splug");
+    let mut bytes = std::fs::read(&f.artifact).unwrap();
+    let header = sparkplug_format::header::FileHeader::decode(&bytes[..256]).unwrap();
+    bytes[header.payload_offset as usize + 100] ^= 0x10;
+    std::fs::write(&bad, &bytes).unwrap();
+    assert_eq!(code(&run(&["convert", "--verify", s(&bad)])), 8);
+    assert_eq!(code(&run(&["convert", "--verify", s(&dir.path().join("missing.splug"))])), 6);
+}
+
+#[test]
+fn inspect_prints_text_and_json() {
+    let f = fixture();
+    let t = run(&["convert", "--inspect", s(&f.artifact)]);
+    assert_eq!(code(&t), 0);
+    assert!(stdout(&t).contains("tiny_fixture"), "{}", stdout(&t));
+    let j = run(&["convert", "--inspect", s(&f.artifact), "--json"]);
+    assert_eq!(code(&j), 0);
+    let v: Value = serde_json::from_slice(&j.stdout).unwrap();
+    assert!(v.is_object());
+}
+
+#[test]
+fn a_checkpoint_that_differs_from_its_params_exits_7() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let ck = dir.path().join("ck");
+    std::fs::create_dir(&ck).unwrap();
+    for e in std::fs::read_dir(&f.paths.checkpoint).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), ck.join(e.file_name())).unwrap();
+    }
+    let params = std::fs::read_to_string(ck.join("params.json")).unwrap().replace("\"hidden_dim\": 128", "\"hidden_dim\": 256");
+    assert!(params.contains("\"hidden_dim\": 256"));
+    std::fs::write(ck.join("params.json"), params).unwrap();
+    let o = run(&["convert", "--from-safetensors", s(&ck), "--w25", s(&f.paths.w25), "-o", s(&dir.path().join("x.splug"))]);
+    assert_eq!(code(&o), 7, "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn run_generates_greedily_and_reports_json() {
+    let f = fixture();
+    let args = ["run", s(&f.artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "6", "--json"];
+    let o = run(&args);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let ids: Vec<u64> = v["token_ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
+    assert!(!ids.is_empty() && ids.len() <= 6);
+    assert_eq!(v["usage"]["completion_tokens"].as_u64(), Some(ids.len() as u64));
+    // Greedy decoding is a function of the prompt alone (I8).
+    let again: Value = serde_json::from_slice(&run(&args).stdout).unwrap();
+    assert_eq!(again["token_ids"], v["token_ids"]);
+    let chat = run(&["run", s(&f.artifact), "-p", "hello", "--system", "be brief", "--seed", "3", "--max-tokens", "4", "--stats"]);
+    assert_eq!(code(&chat), 0, "{}", String::from_utf8_lossy(&chat.stderr));
+    assert!(String::from_utf8_lossy(&chat.stderr).contains("decode"), "--stats goes to stderr");
+}
+
+#[test]
+fn run_reads_the_prompt_from_stdin() {
+    let f = fixture();
+    let mut c = bin()
+        .args(["run", s(&f.artifact), "--raw", "--temperature", "0", "--max-tokens", "3", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(b"The quick brown fox").unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert_eq!(code(&o), 0);
+    let from_flag: Value = serde_json::from_slice(
+        &run(&["run", s(&f.artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "3", "--json"]).stdout,
+    )
+    .unwrap();
+    let from_stdin: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(from_stdin["token_ids"], from_flag["token_ids"]);
+}
+
+#[test]
+fn artifacts_that_cannot_run_here_map_to_their_exit_codes() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(code(&run(&["run", s(&dir.path().join("missing.splug")), "-p", "x"])), 6);
+    let junk = dir.path().join("junk.splug");
+    std::fs::write(&junk, vec![0x42u8; 8192]).unwrap();
+    assert_eq!(code(&run(&["run", s(&junk), "-p", "x"])), 3);
+    // The same file declaring NemoChonk-Nano: needs the CUDA backend, which this build lacks.
+    let mut bytes = std::fs::read(&f.artifact).unwrap();
+    let mut h = sparkplug_format::header::FileHeader::decode(&bytes[..256]).unwrap();
+    h.arch_id = sparkplug_core::ids::ArchId::NEMOCHONK_NANO.0;
+    bytes[..256].copy_from_slice(&h.encode());
+    let nano = dir.path().join("nano.splug");
+    std::fs::write(&nano, &bytes).unwrap();
+    let o = run(&["run", s(&nano), "-p", "x"]);
+    assert_eq!(code(&o), 4, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(code(&run(&["serve", s(&nano), "--port", "0"])), 4);
+    assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "decode"])), 4);
+    assert_eq!(code(&run(&["run", s(&f.artifact), "-p", "x", "--residency", "registered"])), 4);
+}
+
+fn http_get(addr: &str, path: &str) -> (u16, String) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut r = String::new();
+    s.read_to_string(&mut r).unwrap();
+    let status = r.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, r.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+}
+
+#[test]
+fn serve_answers_health_and_models_over_tcp() {
+    let f = fixture();
+    let mut child = bin()
+        .args(["serve", s(&f.artifact), "--port", "0", "--served-model-name", "spark", "nemochonk-nano", "--max-context", "1024"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr = loop {
+        let l = lines.next().expect("serve exited before listening").unwrap();
+        if let Some(a) = l.strip_prefix("listening on ") {
+            break a.to_string();
+        }
+    };
+    let (st, body) = http_get(&addr, "/healthz");
+    let (mst, models) = http_get(&addr, "/v1/models");
+    child.kill().unwrap();
+    let _ = child.wait();
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("\"status\":\"ready\""), "{body}");
+    assert_eq!(mst, 200);
+    assert!(models.contains("\"id\":\"spark\"") && models.contains("\"id\":\"nemochonk-nano\"") && models.contains("\"max_model_len\":1024"), "{models}");
+}

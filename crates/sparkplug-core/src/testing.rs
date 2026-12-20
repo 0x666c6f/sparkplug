@@ -1,0 +1,253 @@
+//! Adapters for tests at seam S1: they wrap a real adapter, delegate every call, and let a test
+//! observe it or interfere with it (pause at a call, inject a fault) without reaching inside the
+//! engine.
+use std::sync::{Arc, Condvar, Mutex};
+
+use crate::arch::{GridBitmap, StateGeometry};
+use crate::backend::*;
+use crate::error::{BackendError, StateError};
+use crate::ids::{Position, SlotId, TokenId};
+use crate::reference::ReferenceBackend;
+use crate::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
+use crate::weights::HostRegion;
+
+/// A reference backend shared between the engine and the test.
+#[derive(Clone)]
+pub struct SharedBackend(pub Arc<Mutex<ReferenceBackend>>);
+
+impl SharedBackend {
+    pub fn new() -> Self {
+        SharedBackend(Arc::new(Mutex::new(ReferenceBackend::new())))
+    }
+    pub fn read_bytes(&self, at: Dev, len: usize) -> Vec<u8> {
+        self.0.lock().unwrap().mem().read(at, len).unwrap()
+    }
+}
+
+impl Default for SharedBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A predicate deciding, for each launch, whether to pause (gate) or fail (fault) on it.
+pub type CallFilter = Box<dyn FnMut(&KernelCall<'_>) -> bool + Send>;
+
+/// A gate the test opens to let a paused backend continue.
+#[derive(Clone, Default)]
+pub struct Gate {
+    inner: Arc<(Mutex<GateState>, Condvar)>,
+}
+
+#[derive(Default)]
+struct GateState {
+    paused: bool,
+    released: u64,
+    hits: u64,
+}
+
+impl Gate {
+    /// Blocks until the backend is paused at the gate.
+    pub fn wait_paused(&self) {
+        let (m, cv) = &*self.inner;
+        let mut g = m.lock().unwrap();
+        while !g.paused {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    /// Lets the paused backend continue.
+    pub fn release(&self) {
+        let (m, cv) = &*self.inner;
+        let mut g = m.lock().unwrap();
+        g.released += 1;
+        g.paused = false;
+        cv.notify_all();
+    }
+    fn pass(&self) {
+        let (m, cv) = &*self.inner;
+        let mut g = m.lock().unwrap();
+        g.hits += 1;
+        let ticket = g.hits;
+        g.paused = true;
+        cv.notify_all();
+        while g.released < ticket {
+            g = cv.wait(g).unwrap();
+        }
+    }
+}
+
+/// Wraps a backend: pauses at launches matching `pause_on` and fails launches matching `fail_on`.
+pub struct InterposedBackend<B: Backend> {
+    pub inner: B,
+    pub gate: Gate,
+    pause_on: Option<CallFilter>,
+    fail_on: Option<CallFilter>,
+}
+
+impl<B: Backend> InterposedBackend<B> {
+    pub fn new(inner: B) -> Self {
+        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None }
+    }
+    pub fn pause_on(mut self, f: CallFilter) -> Self {
+        self.pause_on = Some(f);
+        self
+    }
+    pub fn fail_on(mut self, f: CallFilter) -> Self {
+        self.fail_on = Some(f);
+        self
+    }
+}
+
+impl Backend for SharedBackend {
+    fn caps(&self) -> &DeviceCaps {
+        static CAPS: std::sync::OnceLock<DeviceCaps> = std::sync::OnceLock::new();
+        CAPS.get_or_init(|| DeviceCaps { name: "reference (CPU FP32, shared)".into(), is_reference: true, sm_count: 0 })
+    }
+    fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        self.0.lock().unwrap().alloc(bytes, class)
+    }
+    fn free(&mut self, buf: Buf) {
+        self.0.lock().unwrap().free(buf)
+    }
+    fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
+        self.0.lock().unwrap().adopt(region, read_only)
+    }
+    fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
+        self.0.lock().unwrap().copy(dst, src)
+    }
+    fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
+        self.0.lock().unwrap().launch(call)
+    }
+    fn begin_graph(&mut self) -> Result<(), BackendError> {
+        self.0.lock().unwrap().begin_graph()
+    }
+    fn end_graph(&mut self) -> Result<GraphId, BackendError> {
+        self.0.lock().unwrap().end_graph()
+    }
+    fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
+        self.0.lock().unwrap().run_graph(g)
+    }
+    fn sync(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {
+        self.0.lock().unwrap().write(dst, data)
+    }
+    fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
+        self.0.lock().unwrap().read(src, out)
+    }
+}
+
+impl<B: Backend> Backend for InterposedBackend<B> {
+    fn caps(&self) -> &DeviceCaps {
+        self.inner.caps()
+    }
+    fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        self.inner.alloc(bytes, class)
+    }
+    fn free(&mut self, buf: Buf) {
+        self.inner.free(buf)
+    }
+    fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
+        self.inner.adopt(region, read_only)
+    }
+    fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
+        self.inner.copy(dst, src)
+    }
+    fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
+        if let Some(f) = &mut self.fail_on {
+            if f(call) {
+                return Err(BackendError::Device(format!("injected fault in {}", call.family())));
+            }
+        }
+        if let Some(f) = &mut self.pause_on {
+            if f(call) {
+                self.gate.pass();
+            }
+        }
+        self.inner.launch(call)
+    }
+    fn begin_graph(&mut self) -> Result<(), BackendError> {
+        self.inner.begin_graph()
+    }
+    fn end_graph(&mut self) -> Result<GraphId, BackendError> {
+        self.inner.end_graph()
+    }
+    fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
+        self.inner.run_graph(g)
+    }
+    fn sync(&mut self) -> Result<(), BackendError> {
+        self.inner.sync()
+    }
+    fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {
+        self.inner.write(dst, data)
+    }
+    fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
+        self.inner.read(src, out)
+    }
+}
+
+/// A state pool shared between the engine and the test.
+pub struct SharedPool<P: StatePool> {
+    pub inner: Arc<Mutex<P>>,
+    geom: StateGeometry,
+}
+
+impl<P: StatePool> SharedPool<P> {
+    pub fn new(p: P) -> Self {
+        let geom = *p.geometry();
+        SharedPool { inner: Arc::new(Mutex::new(p)), geom }
+    }
+}
+
+impl<P: StatePool> Clone for SharedPool<P> {
+    fn clone(&self) -> Self {
+        SharedPool { inner: self.inner.clone(), geom: self.geom }
+    }
+}
+
+impl<P: StatePool> StatePool for SharedPool<P> {
+    fn geometry(&self) -> &StateGeometry {
+        &self.geom
+    }
+    fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+        self.inner.lock().unwrap().acquire(prompt, policy, sink)
+    }
+    fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
+        self.inner.lock().unwrap().commit(lease, tokens, upto)
+    }
+    fn wanted_checkpoints(&self, lease: &SlotLease, start: Position, len: u32) -> GridBitmap {
+        self.inner.lock().unwrap().wanted_checkpoints(lease, start, len)
+    }
+    fn store_checkpoint(
+        &mut self,
+        lease: &mut SlotLease,
+        at: Position,
+        kind: CheckpointKind,
+        ring_entry: u8,
+        sink: &mut dyn Backend,
+    ) -> Result<(), StateError> {
+        self.inner.lock().unwrap().store_checkpoint(lease, at, kind, ring_entry, sink)
+    }
+    fn checkpoint_staging(&self) -> Dev {
+        self.inner.lock().unwrap().checkpoint_staging()
+    }
+    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+        self.inner.lock().unwrap().absorb_checkpoints(lease, positions, sink)
+    }
+    fn release(&mut self, lease: SlotLease, outcome: Outcome) {
+        self.inner.lock().unwrap().release(lease, outcome)
+    }
+    fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
+        self.inner.lock().unwrap().slot_view(lease)
+    }
+    fn stats(&self) -> PoolStats {
+        self.inner.lock().unwrap().stats()
+    }
+    fn history(&self, slot: SlotId) -> Vec<TokenId> {
+        self.inner.lock().unwrap().history(slot)
+    }
+    fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
+        self.inner.lock().unwrap().checkpoints(slot)
+    }
+}

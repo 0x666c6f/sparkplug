@@ -1,0 +1,43 @@
+//! K03 `linear_decode` / K04 `linear_prefill`: `y[r] = W · x[r]` with an epilogue. The two
+//! families compute the same function; they differ only in how a GPU schedules it.
+use super::common::{invalid, selected_rows, Matrix};
+use super::Mem;
+use crate::backend::*;
+use crate::error::BackendError;
+use crate::numerics::{clamped_relu2_bf16, round_bf16, wht64_rotate};
+
+pub fn linear(m: &mut Mem, a: &SpkLinearArgs) -> Result<(), BackendError> {
+    let w = Matrix::load(m, &a.w)?;
+    let (n, k) = (w.n(), w.k());
+    let rows = selected_rows(m, a.rows, a.row_sel, a.ctl)?;
+    let clamp = if a.clamp == 0.0 { 16.0 } else { a.clamp };
+    let mut y = vec![0.0f32; n];
+    for r in rows {
+        let x = m.bf16(a.x + (r * k * 2) as u64, k)?;
+        w.matvec(&x, &mut y);
+        match a.epilogue {
+            SPK_EPI_NONE => m.put_bf16(a.y + (r * n * 2) as u64, &y)?,
+            SPK_EPI_CLAMPED_RELU2_BF16 => {
+                let v: Vec<f32> = y.iter().map(|&v| clamped_relu2_bf16(round_bf16(v), clamp)).collect();
+                m.put_bf16(a.y + (r * n * 2) as u64, &v)?
+            }
+            SPK_EPI_ADD_BF16 => {
+                let add = m.bf16(a.add + (r * n * 2) as u64, n)?;
+                let v: Vec<f32> = y.iter().zip(&add).map(|(p, q)| p + q).collect();
+                m.put_bf16(a.y + (r * n * 2) as u64, &v)?
+            }
+            SPK_EPI_WHT64_HALF => {
+                if n % 64 != 0 {
+                    return invalid("WHT64 epilogue needs N multiple of 64");
+                }
+                let mut v = y.clone();
+                wht64_rotate(&mut v, a.wht_sign_mask);
+                m.put_f16(a.y + (r * n * 2) as u64, &v)?
+            }
+            SPK_EPI_HALF => m.put_f16(a.y + (r * n * 2) as u64, &y)?,
+            SPK_EPI_F32 => m.put_f32(a.y + (r * n * 4) as u64, &y)?,
+            e => return invalid(format!("unknown epilogue {e}")),
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sparkplug-core",
+    "crates/sparkplug-format",
+    "crates/sparkplug-cuda",
+    "crates/sparkplug-models",
+    "crates/sparkplug-server",
+    "crates/sparkplug-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+sparkplug-core = { path = "crates/sparkplug-core" }
+sparkplug-format = { path = "crates/sparkplug-format" }
+sparkplug-cuda = { path = "crates/sparkplug-cuda" }
+sparkplug-models = { path = "crates/sparkplug-models" }
+sparkplug-server = { path = "crates/sparkplug-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive", "env"] }
+blake3 = "1"
+crc32c = "0.6"
+fancy-regex = "0.14"
+rayon = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+smallvec = "1"
+libc = "0.2"
+base64 = "0.22"
+tempfile = "3"
+cc = "1"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test]
+opt-level = 1

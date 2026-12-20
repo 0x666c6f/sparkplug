@@ -1,0 +1,427 @@
+//! Transform + write (§8.2 step 3) and seal (step 4). Workers `pwrite` each tensor at its planned
+//! offset into a sparse temporary file; the header is written last, after the footer and `fsync`.
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
+use sparkplug_core::ArchId;
+
+use super::inventory::{Planned, SecKey, Src};
+use super::plan::Plan;
+use super::verify::{verify, VerifyReport, VerifySources};
+use super::{prepare, ConvertOptions, Inputs};
+use crate::checksum::{blake3, crc32c, crc32c_append, hex};
+use crate::formats::int4::{self, Int4Matrix};
+use crate::formats::{mxfp4, mxfp8, q2, raw};
+use crate::header::*;
+use crate::tables::{encode_tensor, SectionEntry, SectionKind, SECTION_HOT, SECTION_OPTIONAL};
+use crate::FormatError;
+
+#[derive(Debug, Clone)]
+pub struct ConvertReport {
+    pub output: PathBuf,
+    pub file_bytes: u64,
+    pub tensors: usize,
+    pub lossless_tensors: usize,
+    pub payload_blake3: [u8; 32],
+    pub verify: Option<VerifyReport>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Written {
+    crc: u32,
+    lossless: bool,
+    max_abs_err: f32,
+}
+
+/// What the head-derived tensors (Q2 screen, draft head) are built from, computed once up front.
+struct HeadDerived {
+    head: Int4Matrix,
+    q2: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+fn io(path: &Path) -> impl Fn(std::io::Error) -> FormatError + '_ {
+    move |e| FormatError::io(path.display(), e)
+}
+
+fn read_stack_f32(inp: &Inputs, parts: &[String]) -> Result<Vec<f32>, FormatError> {
+    let mut w = Vec::new();
+    for p in parts {
+        w.extend(inp.ckpt.read_f32(p)?);
+    }
+    Ok(w)
+}
+
+fn int4_error(m: &Int4Matrix, w: &[f32]) -> f32 {
+    (0..m.n).flat_map(|r| (0..m.k).map(move |c| (r, c))).fold(0f32, |a, (r, c)| a.max((m.value(r, c) - w[r * m.k + c]).abs()))
+}
+
+fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
+    let (k, g) = (head.k, head.k / 32);
+    let mut m = Int4Matrix { n: ids.len(), k, codes: Vec::new(), zp: Vec::new(), scale: Vec::new(), clipped: Vec::new() };
+    for &r in ids {
+        let r = r as usize;
+        m.codes.extend_from_slice(&head.codes[r * k..(r + 1) * k]);
+        m.zp.extend_from_slice(&head.zp[r * g..(r + 1) * g]);
+        m.scale.extend_from_slice(&head.scale[r * g..(r + 1) * g]);
+        m.clipped.extend_from_slice(&head.clipped[r * g..(r + 1) * g]);
+    }
+    m
+}
+
+fn put(file: &File, path: &Path, t: &Planned, bytes: &[u8]) -> Result<u32, FormatError> {
+    if bytes.len() as u64 != t.bytes {
+        return Err(FormatError::Inventory(format!("{}: produced {} bytes, planned {}", t.name, bytes.len(), t.bytes)));
+    }
+    file.write_all_at(bytes, t.offset).map_err(io(path))?;
+    Ok(crc32c(bytes))
+}
+
+fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File, path: &Path) -> Result<Written, FormatError> {
+    let exact = |crc| Ok(Written { crc, lossless: true, max_abs_err: 0.0 });
+    let (n, k) = (t.shape[0] as usize, t.shape.get(1).copied().unwrap_or(0) as usize);
+    match &t.src {
+        Src::Raw(parts) => {
+            let chunks: Vec<Vec<u8>> = parts.iter().map(|p| inp.ckpt.read(p)).collect::<Result<_, _>>()?;
+            exact(put(file, path, t, &raw::concat(&chunks))?)
+        }
+        Src::Int4(parts) => {
+            let w = read_stack_f32(inp, parts)?;
+            let owned;
+            let m = match hd {
+                Some(h) if t.name == "head.lm" => &h.head,
+                _ => {
+                    owned = int4::quantize(&w, n, k);
+                    &owned
+                }
+            };
+            let err = int4_error(m, &w);
+            let crc = put(file, path, t, &int4::pack(m))?;
+            Ok(Written { crc, lossless: err == 0.0, max_abs_err: err })
+        }
+        Src::DraftHead => {
+            let h = hd.ok_or_else(|| FormatError::Invalid("draft head without the LM head".into()))?;
+            let ids = inp.shortlist.as_ref().ok_or_else(|| FormatError::Inventory("draft head without a shortlist".into()))?;
+            let crc = put(file, path, t, &int4::pack(&select_rows(&h.head, ids)))?;
+            Ok(Written { crc, lossless: false, max_abs_err: f32::NAN })
+        }
+        Src::Mxfp8Scaled(bases) => {
+            let w = read_stack_f32(inp, &bases.iter().map(|b| format!("{b}.weight")).collect::<Vec<_>>())?;
+            let s = read_stack_f32(inp, &bases.iter().map(|b| format!("{b}.qscale_weight")).collect::<Vec<_>>())?;
+            let m = mxfp8::from_checkpoint(&w, &s, n, k).map_err(|e| FormatError::Inventory(format!("{}: {e}", t.name)))?;
+            let crc = put(file, path, t, &mxfp8::pack(&m))?;
+            Ok(Written { crc, lossless: m.lossless, max_abs_err: m.max_abs_err })
+        }
+        Src::Mxfp8Online(name) => {
+            let w = inp.ckpt.read_f32(name)?;
+            let m = mxfp8::online(&w, n, k);
+            let crc = put(file, path, t, &mxfp8::pack(&m))?;
+            Ok(Written { crc, lossless: m.lossless, max_abs_err: m.max_abs_err })
+        }
+        Src::W25(layer) => {
+            let w25 = inp.w25.as_ref().ok_or_else(|| FormatError::Inventory("W25 experts without --w25".into()))?;
+            w25.check_bitwidths(*layer)?;
+            let rec = w25.header.record_bytes();
+            let experts = t.shape[0] as u64;
+            let per = (64u64 << 20).div_ceil(rec).clamp(1, experts);
+            let mut crc = 0u32;
+            let mut e = 0;
+            while e < experts {
+                let cnt = per.min(experts - e);
+                let mut buf = vec![0u8; (cnt * rec) as usize];
+                w25.read_records(*layer, e, &mut buf)?;
+                file.write_all_at(&buf, t.offset + e * rec).map_err(io(path))?;
+                crc = crc32c_append(crc, &buf);
+                e += cnt;
+            }
+            exact(crc)
+        }
+        Src::Mxfp4(prefix) => {
+            let g = inp.dims.expert_geom();
+            let mut crc = 0u32;
+            for e in 0..t.shape[0] as u64 {
+                let x = format!("{prefix}.experts.{e}");
+                let mut rec = Vec::with_capacity(t.stride as usize);
+                let r = |s: &str| inp.ckpt.read(&format!("{x}.{s}"));
+                mxfp4::assemble(g, &r("w1.weight")?, &r("w1.weight_scale")?, &r("w2.weight")?, &r("w2.weight_scale")?, &mut rec)?;
+                file.write_all_at(&rec, t.offset + e * t.stride).map_err(io(path))?;
+                crc = crc32c_append(crc, &rec);
+            }
+            exact(crc)
+        }
+        Src::Q2Codes | Src::Q2Params => {
+            let (codes, params) = hd.and_then(|h| h.q2.as_ref()).ok_or_else(|| FormatError::Invalid("Q2 screen without the LM head".into()))?;
+            let b = if t.src == Src::Q2Codes { codes } else { params };
+            Ok(Written { crc: put(file, path, t, b)?, lossless: false, max_abs_err: f32::NAN })
+        }
+        Src::Shortlist => {
+            let ids = inp.shortlist.as_ref().ok_or_else(|| FormatError::Inventory("shortlist tensor without --shortlist".into()))?;
+            exact(put(file, path, t, &raw::u32_bytes(ids))?)
+        }
+    }
+}
+
+fn hash_range(file: &File, path: &Path, off: u64, len: u64) -> Result<[u8; 32], FormatError> {
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; (8 << 20).min(len.max(1)) as usize];
+    let mut pos = 0;
+    while pos < len {
+        let n = (len - pos).min(buf.len() as u64) as usize;
+        file.read_exact_at(&mut buf[..n], off + pos).map_err(io(path))?;
+        h.update(&buf[..n]);
+        pos += n as u64;
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
+fn hash_file(path: &Path) -> Result<(u64, String), FormatError> {
+    let f = File::open(path).map_err(io(path))?;
+    let len = f.metadata().map_err(io(path))?.len();
+    Ok((len, hex(&hash_range(&f, path, 0, len)?)))
+}
+
+fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written]) -> Result<Vec<u8>, FormatError> {
+    let mut shards = Vec::new();
+    for s in &inp.ckpt.shards {
+        let (bytes, b3) = hash_file(&s.path)?;
+        shards.push(serde_json::json!({"name": s.path.file_name().map(|n| n.to_string_lossy().into_owned()), "bytes": bytes, "blake3": b3}));
+    }
+    let mut sources = serde_json::json!({"checkpoint": {"dir_name": opts.checkpoint.file_name().map(|n| n.to_string_lossy().into_owned()), "shards": shards}});
+    if let (Some(w), Some(p)) = (&inp.w25, &opts.w25) {
+        let (bytes, b3) = hash_file(p)?;
+        sources["w25"] = serde_json::json!({"magic": "CHW25V01", "bytes": bytes, "blake3": b3, "wht64_sign_mask": format!("{:#018x}", w.header.sign_mask)});
+    }
+    if let (Some(ids), Some(p)) = (&inp.shortlist, &opts.shortlist) {
+        sources["shortlist"] = serde_json::json!({"rows": ids.len(), "blake3": hash_file(p)?.1});
+    }
+    let per_tensor: Vec<_> = plan
+        .tensors
+        .iter()
+        .zip(written)
+        .map(|(t, w)| {
+            let err = if w.max_abs_err.is_finite() { serde_json::json!(w.max_abs_err) } else { serde_json::Value::Null };
+            serde_json::json!({"name": t.name, "lossless_from_source": w.lossless, "max_abs_requant_error": err})
+        })
+        .collect();
+    let v = serde_json::json!({
+        "converter": {"name": "sparkplug", "version": env!("CARGO_PKG_VERSION"), "git_sha": option_env!("SPARKPLUG_GIT_SHA").unwrap_or("unknown")},
+        "arch": plan.dims.arch.name(),
+        "recipe": plan.recipe.name(),
+        "sources": sources,
+        "quantization": {
+            "int4": {"group": 32, "asymmetric": true, "mse_clip": true, "shrinks": int4::SHRINKS},
+            "mxfp8": {"group": 32, "scale": "ue8m0"}
+        },
+        "per_tensor": per_tensor,
+        "weights_license": if plan.dims.arch == ArchId::NEMOCHONK_NANO { "Mistral 5 Ecosystem Open-Weight License" } else { "test fixture (synthetic)" },
+        "notes": [],
+    });
+    let b = serde_json::to_vec(&v).map_err(|e| FormatError::Invalid(e.to_string()))?;
+    if b.len() as u64 > plan.provenance_capacity {
+        return Err(FormatError::Invalid(format!("META_PROVENANCE is {} bytes; capacity {}", b.len(), plan.provenance_capacity)));
+    }
+    Ok(b)
+}
+
+fn section_flags(key: SecKey) -> u32 {
+    match key {
+        SecKey::Trunk | SecKey::Head => SECTION_HOT,
+        SecKey::Mtp => SECTION_HOT | SECTION_OPTIONAL,
+        SecKey::Embed | SecKey::Experts(_) => 0,
+    }
+}
+
+fn tmp_path(out: &Path) -> PathBuf {
+    let mut s = out.as_os_str().to_owned();
+    s.push(format!(".tmp.{}", std::process::id()));
+    PathBuf::from(s)
+}
+
+/// Converts a checkpoint into a `.splug` artifact (§8.2), then verifies it unless disabled.
+pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
+    if opts.output.extension().and_then(|e| e.to_str()) != Some("splug") {
+        return Err(FormatError::Invalid(format!("output {} must end in .splug", opts.output.display())));
+    }
+    if opts.output.exists() && !opts.force {
+        return Err(FormatError::Io(format!("{} exists (use --force to overwrite)", opts.output.display())));
+    }
+    let (inp, plan) = prepare(opts, false)?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(opts.threads.unwrap_or(0))
+        .thread_name(|i| format!("convert-{i}"))
+        .build()
+        .map_err(|e| FormatError::Io(e.to_string()))?;
+    let tmp = tmp_path(&opts.output);
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp).map_err(io(&tmp))?;
+    // Sparse preallocation: every byte not written is a zero (padding is zero by construction).
+    file.set_len(plan.file_bytes).map_err(io(&tmp))?;
+
+    let needs_head = plan.tensors.iter().any(|t| matches!(t.src, Src::DraftHead | Src::Q2Codes | Src::Q2Params));
+    let hd = if needs_head {
+        let d = plan.dims.d as usize;
+        let v = plan.dims.vocab as usize;
+        Some(pool.install(|| -> Result<HeadDerived, FormatError> {
+            let w = inp.ckpt.read_f32("output.weight")?;
+            let head = int4::quantize(&w, v, d);
+            let q2 = plan.tensors.iter().any(|t| t.src == Src::Q2Codes).then(|| q2::build(&head));
+            Ok(HeadDerived { head, q2 })
+        })?)
+    } else {
+        None
+    };
+    let written: Vec<Written> = pool.install(|| plan.tensors.par_iter().map(|t| write_tensor(t, &inp, hd.as_ref(), &file, &tmp)).collect::<Result<_, _>>())?;
+    drop(hd);
+    if opts.crash_before_seal {
+        return Err(FormatError::Io(format!("simulated crash before seal; {} left unsealed", tmp.display())));
+    }
+    let payload_blake3 = seal(opts, &inp, &plan, &written, &file, &tmp)?;
+    std::fs::rename(&tmp, &opts.output).map_err(io(&opts.output))?;
+    if let Some(dir) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    let verify = if opts.verify {
+        let src = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
+        Some(verify(&opts.output, Some(&src))?)
+    } else {
+        None
+    };
+    Ok(ConvertReport {
+        output: opts.output.clone(),
+        file_bytes: plan.file_bytes,
+        tensors: plan.tensors.len(),
+        lossless_tensors: written.iter().filter(|w| w.lossless).count(),
+        payload_blake3,
+        verify,
+    })
+}
+
+fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], file: &File, path: &Path) -> Result<[u8; 32], FormatError> {
+    let page = ALIGN_TENSOR;
+    let prov = provenance(opts, inp, plan, written)?;
+    let toktab = inp.toktab.encode();
+    let mut index = vec![0u8; (plan.payload_offset - page) as usize];
+    let at = |off: u64| (off - page) as usize;
+
+    // Section table: metadata blobs, then payload sections with their BLAKE3.
+    let mut entries = Vec::new();
+    let mut digests = Vec::new();
+    for s in &plan.sections {
+        let entry = match s.kind {
+            SectionKind::MetaParams | SectionKind::MetaTokenizerJson | SectionKind::MetaTokTab | SectionKind::MetaProvenance => {
+                let blob: &[u8] = match s.kind {
+                    SectionKind::MetaParams => &inp.params,
+                    SectionKind::MetaTokenizerJson => &inp.tekken_json,
+                    SectionKind::MetaTokTab => &toktab,
+                    _ => &prov,
+                };
+                index[at(s.offset)..at(s.offset) + blob.len()].copy_from_slice(blob);
+                SectionEntry { kind: s.kind as u32, index: 0, offset: s.offset, bytes: blob.len() as u64, crc32c: crc32c(blob), flags: 0, blake3: blake3(blob) }
+            }
+            _ => {
+                let d = hash_range(file, path, s.offset, s.bytes)?;
+                digests.extend_from_slice(&d);
+                SectionEntry {
+                    kind: s.kind as u32,
+                    index: s.index,
+                    offset: s.offset,
+                    bytes: s.bytes,
+                    crc32c: 0,
+                    flags: section_flags(s.key.unwrap()),
+                    blake3: d,
+                }
+            }
+        };
+        entries.push(entry);
+    }
+    for (i, e) in entries.iter().enumerate() {
+        let o = at(plan.section_table_offset) + 64 * i;
+        index[o..o + 64].copy_from_slice(&e.encode());
+    }
+    // Tensor and string tables.
+    let mut name_off = 0usize;
+    for (i, (t, w)) in plan.tensors.iter().zip(written).enumerate() {
+        let desc = sparkplug_core::weights::TensorDesc {
+            name: t.name.clone(),
+            role: t.role as u16,
+            layer: t.layer,
+            format: t.format as u16,
+            section_index: plan.section_index(t.section) as u16,
+            rank: t.shape.len() as u16,
+            offset: t.offset,
+            bytes: t.bytes,
+            shape: std::array::from_fn(|j| t.shape.get(j).copied().unwrap_or(0)),
+            group: t.group,
+            tile_rows: t.tile_rows,
+            stride_bytes: t.stride,
+            sub_offsets: t.sub_offsets,
+            aux: t.aux,
+            crc32c: w.crc,
+            flags: w.lossless as u32,
+        };
+        let o = at(plan.tensor_table_offset) + 128 * i;
+        index[o..o + 128].copy_from_slice(&encode_tensor(&desc, name_off as u32));
+        let so = at(plan.string_table_offset) + name_off;
+        index[so..so + t.name.len()].copy_from_slice(t.name.as_bytes());
+        name_off += t.name.len() + 1;
+    }
+    let payload_blake3 = blake3(&digests);
+    let index_blake3 = blake3(&index);
+    file.write_all_at(&index, page).map_err(io(path))?;
+
+    let mut flags = FLAG_HAS_TOKTAB;
+    if plan.tensors.iter().any(|t| t.section == SecKey::Mtp) {
+        flags |= FLAG_HAS_MTP;
+    }
+    if plan.tensors.iter().any(|t| t.src == Src::Q2Codes) {
+        flags |= FLAG_HAS_Q2_SCREEN;
+    }
+    if opts.reproducible {
+        flags |= FLAG_REPRODUCIBLE;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let uuid: [u8; 16] = if opts.reproducible {
+        payload_blake3[..16].try_into().unwrap()
+    } else {
+        let mut seed = payload_blake3.to_vec();
+        seed.extend_from_slice(&now.as_nanos().to_le_bytes());
+        seed.extend_from_slice(&std::process::id().to_le_bytes());
+        blake3(&seed)[..16].try_into().unwrap()
+    };
+    let header = FileHeader {
+        version_major: VERSION_MAJOR,
+        version_minor: VERSION_MINOR,
+        file_bytes: plan.file_bytes,
+        flags,
+        arch_id: plan.dims.arch.0,
+        recipe_id: plan.recipe.0,
+        section_table_offset: plan.section_table_offset,
+        section_count: plan.sections.len() as u32,
+        tensor_table_offset: plan.tensor_table_offset,
+        tensor_count: plan.tensors.len() as u32,
+        string_table_offset: plan.string_table_offset,
+        string_table_bytes: plan.string_table_bytes,
+        payload_offset: plan.payload_offset,
+        index_used_bytes: plan.index_bytes + prov.len() as u64,
+        align_tile: ALIGN_TILE as u32,
+        align_tensor: ALIGN_TENSOR as u32,
+        align_section: ALIGN_SECTION as u32,
+        checksum_kind: CHECKSUM_CRC32C | CHECKSUM_BLAKE3,
+        index_blake3,
+        payload_blake3,
+        uuid,
+        created_unix_s: if opts.reproducible { 0 } else { now.as_secs() },
+        footer_offset: plan.footer_offset,
+        header_crc32c: 0,
+    };
+    let hb = header.encode();
+    let header_crc = u32::from_le_bytes(hb[252..256].try_into().unwrap());
+    let footer = FileFooter { file_bytes: plan.file_bytes, header_crc32c: header_crc, payload_blake3 };
+    file.write_all_at(&footer.encode(), plan.footer_offset).map_err(io(path))?;
+    file.sync_all().map_err(io(path))?;
+    file.write_all_at(&hb, 0).map_err(io(path))?;
+    file.sync_all().map_err(io(path))?;
+    Ok(payload_blake3)
+}
