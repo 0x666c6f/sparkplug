@@ -1,0 +1,912 @@
+# sparkplug — The `.splug` artifact format (version 1.0)
+
+Status: specification, implementation-ready. Date: 2026-12-20.
+Terms in **bold** on first use are defined in [GLOSSARY.md](GLOSSARY.md). The decision to have a
+dedicated format is recorded in [ADR-002](ADRs/ADR-002-gb10-unified-memory-mmap-format.md); the
+quantization recipe in [ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md).
+
+## 0. Sources and tags
+
+Every number in this document is either *defined* by this specification (layout constants) or carries
+one of these tags:
+
+| Tag | Meaning |
+|---|---|
+| `[CKPT]` | Read from `/path/to/nemochonk-nano/` on Spark A (`params.json`, SafeTensors headers, `tekken.json`) |
+| `[W25BIN]` | Read from the header and directory of `/path/to/moe_wht64_ldlq_225.bin` |
+| `[WT:path]` | Read from the baseline source tree `<baseline-vllm-tree>/` (vLLM fork at commit `f3884eb`) |
+| `[SCU:path]` | Read from `<spark-cu-tree>/` |
+| `[STUDY §n]` | `/tmp/spark-a-fable-study/STUDY.md`, section n |
+| `[TOOL]` | Computed by `tools/byte_budget.py` (this repository) from `[CKPT]` headers and `[W25BIN]`; reproducible with the command in §8.4 |
+| `[ESTIMATE]` | Projection; derivation given inline |
+| `[UNVERIFIED]` | Depends on GB10/CUDA behaviour that could not be probed while this was written (the GPU was busy) |
+
+**Extension.** The canonical extension is **`.splug`**. `.spkg` was rejected: it is already the
+extension of legacy SageMath packages and is one character away from Synology `.spk` and SharePoint
+`.sppkg`. `.splug` reads as the project name and collides with nothing we know of. No other extension
+is recognised by any sparkplug command.
+
+---
+
+## 1. Design goals
+
+1. **Zero-copy on unified memory.** The file *is* the in-memory model. A tensor's bytes on disk are the
+   bytes a kernel reads; loading performs no transformation, allocation proportional to model size, or
+   copy in the preferred **residency tier** (§7).
+2. **Kernel-native layouts.** Each tensor is stored in the exact order its streaming kernel consumes
+   (tensor-core fragment order for dense matrices, the proven CHW25V01 order for W25).
+3. **Alignment that the hardware and the kernel can exploit.** 128 bytes for a warp's coalesced load,
+   4 KiB for the base page, 2 MiB for section mapping and registration.
+4. **Self-describing and checkable.** Fixed-size little-endian records, an embedded copy of the model
+   configuration and tokenizer, CRC32C on everything small, BLAKE3 on everything large.
+5. **Deterministic.** The same inputs and converter version produce the same bytes.
+
+Non-goals: streaming download, partial files, compression, encryption, in-place update, big-endian hosts.
+
+---
+
+## 2. Conventions
+
+- All integers and floats are **little-endian**. Offsets are absolute file offsets in bytes unless stated.
+- `u8/u16/u32/u64` unsigned integers; `f32` IEEE-754 binary32; `FP16` IEEE binary16; `BF16` bfloat16;
+  `E4M3` FP8 with 4 exponent and 3 mantissa bits (`float8_e4m3fn`); `E2M1` FP4; `E8M0` an unsigned
+  exponent byte `e` meaning `2^(e−127)`.
+- A matrix `W[N, K]` has `N` output rows and `K` input columns: `y[n] = Σ_k W[n,k]·x[k]`. This is the
+  orientation of every checkpoint tensor `[CKPT]`.
+- **Padding is zero-filled.** Readers may reject non-zero padding.
+- Three alignment constants, also stored in the header so that a reader never hard-codes them:
+
+| Constant | Value | Applies to | Why |
+|---|---:|---|---|
+| `ALIGN_TILE` | 128 B | start and size of every **tile** record; start of every plane inside a tile | One warp-wide coalesced load of 32 four-byte words is 128 B. It is also the commonly documented NVIDIA cache-line size `[ASSUMPTION: not read from the device]`. |
+| `ALIGN_TENSOR` | 4,096 B | start of every tensor, every metadata blob, the footer | Base page size of Spark A (`Hugepagesize: 2048 kB` with 4 KiB base pages) `[MEASURED: /proc/meminfo]`. A tensor never shares a page with another, so `madvise`/`mlock` can be per tensor. |
+| `ALIGN_SECTION` | 2,097,152 B | start of every payload **section** | PMD size: lets the page cache map a section with 2 MiB entries when the filesystem provides large folios, and lets each section be registered with CUDA independently. |
+
+---
+
+## 3. File structure
+
+```
+offset 0
+┌───────────────────────────────────────────────────────────────┐
+│ FileHeader (256 B) + zero padding to 4 KiB                    │  page 0
+├───────────────────────────────────────────────────────────────┤
+│ SectionTable   section_count × 64 B          (4 KiB aligned)  │
+│ TensorTable    tensor_count × 128 B          (4 KiB aligned)  │  index region
+│ StringTable    UTF-8 names, NUL-terminated   (4 KiB aligned)  │
+│ META_PARAMS / META_TOKENIZER_JSON / META_TOKTAB /             │
+│ META_PROVENANCE              (each 4 KiB aligned)             │
+├─────────────── payload_offset (2 MiB aligned) ────────────────┤
+│ TRUNK section      dense trunk, block order                   │
+│ HEAD section       LM head (INT4-g32) + Q2 screen             │
+│ MTP section        MTP drafter + draft head                   │  payload
+│ EMBED section      token embeddings                           │
+│ EXPERTS sections   one per latent MoE, block order            │
+├─────────────── footer_offset (4 KiB aligned) ─────────────────┤
+│ FileFooter (64 B) + zero padding to 4 KiB                     │
+└───────────────────────────────────────────────────────────────┘
+file_bytes
+```
+
+Sections are ordered hot to cold: everything a decode step always reads comes first, then row-gathered
+embeddings, then the sparsely read routed experts.
+
+### 3.1 FileHeader — 256 bytes at offset 0
+
+| Offset | Size | Type | Field | Value / meaning |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `53 50 4C 55 47 0D 0A 1A` (`"SPLUG\r\n\x1A"`) |
+| 8 | 4 | u32 | `version_major` | 1 |
+| 12 | 4 | u32 | `version_minor` | 0 |
+| 16 | 4 | u32 | `header_bytes` | 256 |
+| 20 | 4 | u32 | `endian_tag` | `0x01020304` (reads as `04 03 02 01` on disk) |
+| 24 | 8 | u64 | `file_bytes` | total file size |
+| 32 | 8 | u64 | `flags` | bit 0 `HAS_MTP`, bit 1 `HAS_Q2_SCREEN`, bit 2 `HAS_TOKTAB`, bit 3 `REPRODUCIBLE`, bit 4 `HAS_VISION` (reserved, 0 in v1); others 0 |
+| 40 | 4 | u32 | `arch_id` | 1 = `nemochonk_nano`; 0x8000_0001 = `tiny_fixture` (tests) |
+| 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4` |
+| 48 | 8 | u64 | `section_table_offset` | 4,096 |
+| 56 | 4 | u32 | `section_count` | |
+| 60 | 4 | u32 | `section_entry_bytes` | 64 |
+| 64 | 8 | u64 | `tensor_table_offset` | |
+| 72 | 4 | u32 | `tensor_count` | |
+| 76 | 4 | u32 | `tensor_desc_bytes` | 128 |
+| 80 | 8 | u64 | `string_table_offset` | |
+| 88 | 8 | u64 | `string_table_bytes` | |
+| 96 | 8 | u64 | `payload_offset` | offset of the first payload section |
+| 104 | 8 | u64 | `index_used_bytes` | end offset of the last metadata blob (informational) |
+| 112 | 4 | u32 | `align_tile` | 128 |
+| 116 | 4 | u32 | `align_tensor` | 4,096 |
+| 120 | 4 | u32 | `align_section` | 2,097,152 |
+| 124 | 4 | u32 | `checksum_kind` | bit 0 CRC32C present, bit 1 BLAKE3 present; v1 writes 3 |
+| 128 | 32 | bytes | `index_blake3` | BLAKE3-256 of file bytes `[4096, payload_offset)` |
+| 160 | 32 | bytes | `payload_blake3` | BLAKE3-256 of the concatenated 32-byte digests of all payload sections, in section-table order |
+| 192 | 16 | bytes | `uuid` | random, or the first 16 bytes of `payload_blake3` when `REPRODUCIBLE` |
+| 208 | 8 | u64 | `created_unix_s` | 0 when `REPRODUCIBLE` |
+| 216 | 8 | u64 | `footer_offset` | |
+| 224 | 28 | bytes | `reserved` | zero |
+| 252 | 4 | u32 | `header_crc32c` | CRC32C of bytes `[0, 252)` |
+
+CRC32C is the Castagnoli CRC (polynomial `0x1EDC6F41`, reflected, initial value and final XOR
+`0xFFFFFFFF`), computed with the Armv8 CRC instructions on Spark A.
+
+**Version rules.** A reader rejects a file whose `version_major` differs from its own. A higher
+`version_minor` is accepted: minor versions may only add section kinds, tensor roles and tensor formats.
+A reader rejects a file in which a role it *requires* uses a format it does not know, and ignores
+sections and roles it does not know.
+
+### 3.2 SectionEntry — 64 bytes
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 4 | u32 | `kind` | see below |
+| 4 | 4 | u32 | `index` | block index for `EXPERTS`; 0 otherwise |
+| 8 | 8 | u64 | `offset` | `ALIGN_SECTION`-aligned for payload kinds, `ALIGN_TENSOR`-aligned for metadata kinds |
+| 16 | 8 | u64 | `bytes` | used bytes (from `offset` to the end of the last tensor in the section) |
+| 24 | 4 | u32 | `crc32c` | CRC32C of the used bytes for metadata kinds; 0 for payload kinds (tensors carry their own) |
+| 28 | 4 | u32 | `flags` | bit 0 `HOT` (read on every decode step), bit 1 `OPTIONAL` |
+| 32 | 32 | bytes | `blake3` | BLAKE3-256 of the used bytes |
+
+| `kind` | Name | Content |
+|---:|---|---|
+| 1 | `META_PARAMS` | the checkpoint's `params.json`, byte for byte |
+| 2 | `META_TOKENIZER_JSON` | the checkpoint's `tekken.json`, byte for byte |
+| 3 | `META_TOKTAB` | pre-parsed tokenizer table (§5.3) |
+| 4 | `META_PROVENANCE` | UTF-8 JSON (§5.4) |
+| 16 | `TRUNK` | dense trunk tensors of all 40 blocks, in block order, in execution order inside a block |
+| 17 | `HEAD` | LM head and Q2 screen |
+| 18 | `MTP` | MTP drafter, draft head, shortlist |
+| 19 | `EMBED` | token embedding table |
+| 20 | `EXPERTS` | the routed experts of one latent MoE |
+
+### 3.3 TensorDesc — 128 bytes
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 4 | u32 | `name_off` | offset of the tensor's name in the string table |
+| 4 | 2 | u16 | `name_len` | bytes, without the terminating NUL |
+| 6 | 2 | u16 | `role` | `TensorRole` (§4.1) |
+| 8 | 2 | u16 | `layer` | block index 0–39; 40 for the MTP block; `0xFFFF` for global tensors |
+| 10 | 2 | u16 | `format` | `TensorFormat` (§6) |
+| 12 | 2 | u16 | `section_index` | index into the section table |
+| 14 | 2 | u16 | `rank` | number of valid `shape` entries |
+| 16 | 8 | u64 | `offset` | absolute, `ALIGN_TENSOR`-aligned |
+| 24 | 8 | u64 | `bytes` | stored bytes, including intra-tensor padding |
+| 32 | 16 | u32[4] | `shape` | logical shape, e.g. `[N, K]` |
+| 48 | 4 | u32 | `group` | quantization group size along `K` (32 or 64), 0 if none |
+| 52 | 4 | u32 | `tile_rows` | 16 for tiled formats, 0 otherwise |
+| 56 | 8 | u64 | `stride_bytes` | bytes per tile (tiled formats), per expert (expert formats) or per row (raw formats) |
+| 64 | 32 | u64[4] | `sub_offsets` | plane offsets inside one tile or one expert record |
+| 96 | 8 | u64 | `aux` | format-specific: the WHT64 sign mask for `W25Q2`; 0 otherwise |
+| 104 | 4 | u32 | `crc32c` | CRC32C of the tensor's `bytes` |
+| 108 | 4 | u32 | `flags` | bit 0 `LOSSLESS_FROM_SOURCE` (stored values round-trip the checkpoint exactly) |
+| 112 | 16 | bytes | `reserved` | zero |
+
+Tensor names are stable identifiers of the form `blk.<b>.<role>` (for example `blk.3.dsa.qkv_proj`,
+`blk.3.moe.experts`), `mtp.<role>`, `head.<role>`, `embed.tok`. The TensorTable is sorted by `offset`.
+
+### 3.4 FileFooter — 64 bytes at `footer_offset`
+
+| Offset | Size | Type | Field |
+|---:|---:|---|---|
+| 0 | 8 | bytes | `magic_end` = `"SPLUGEND"` |
+| 8 | 8 | u64 | `file_bytes` (copy) |
+| 16 | 4 | u32 | `header_crc32c` (copy) |
+| 20 | 4 | u32 | `footer_crc32c` (CRC32C of footer bytes `[0, 20)`) |
+| 24 | 32 | bytes | `payload_blake3` (copy) |
+| 56 | 8 | bytes | zero |
+
+The footer exists to detect truncation with one `pread` and to prove the converter finished: the
+converter writes the header last, after the footer and `fsync`.
+
+---
+
+## 4. Tensor inventory
+
+### 4.1 Roles
+
+A role says *what a tensor is for*; `ModelArch::required_tensors` ([ARCHITECTURE.md](ARCHITECTURE.md) §3.2)
+lists the (role, layer) pairs an architecture needs for a recipe.
+
+| Value | Role | Per | Logical shape | Checkpoint source `[CKPT]` |
+|---:|---|---|---|---|
+| 0x0001 | `EMBED_TOK` | model | [262144, 3072] | `tok_embeddings.weight` |
+| 0x0002 | `FINAL_NORM` | model | [3075] | `norm.weight` [3072] ‖ `wide_residual_readout.read_logit` [3] |
+| 0x0010 | `RESID_MIXER_NORM` | block | [3072] | `layers.{s}.attention_norm.weight` |
+| 0x0011 | `RESID_MIXER_LOGITS` | block | [3, 3] | `layers.{s}.attention_connection.{reader.read_logit, writer.write_logit, writer.discount.retention_logit}` |
+| 0x0012 | `RESID_FFN_NORM` | FFN | [3072] | `layers.{f}.ffn_norm.weight` |
+| 0x0013 | `RESID_FFN_LOGITS` | FFN | [3, 3] | `layers.{f}.ffn_connection.{reader.read_logit, writer.write_logit, writer.discount.retention_logit}` |
+| 0x0014 | `MOE_SHORTCUT` | MoE | [3075] | `layers.{s}.shortcut_moe_pre_norm.weight` [3072] ‖ `layers.{s}.shortcut_moe_reader.read_logit` [3] |
+| 0x0020 | `GDP_WQKV_GATE` | GDP | [18432, 3072] | `attention.{wq, wk, wv, wo_gate}.weight` stacked in that order |
+| 0x0021 | `GDP_DECAY_BETA` | GDP | [96, 3072] | `attention.w_decay.weight` [24] ‖ `attention.w_beta.weight` [72] |
+| 0x0022 | `GDP_CONV` | GDP | [16896, 4] | `attention.{q, k, v}_conv1d.weight` stacked |
+| 0x0023 | `GDP_DECAY_PARAMS` | GDP | [2, 24] | `attention.decay.A_log`, `attention.decay.dt_bias` |
+| 0x0024 | `GDP_ONORM` | GDP | [1536] | `attention.o_norm.weight` |
+| 0x0025 | `GDP_OPROJ` | GDP | [3072, 1536] | `attention.wo.weight` |
+| 0x0030 | `DSA_QKV` | DSA | [4608, 3072] | `attention.{wq, wk, wv}.weight` stacked (+ `qscale_weight`) |
+| 0x0031 | `DSA_OPROJ` | DSA | [3072, 4096] | `attention.wo.weight` (+ `qscale_weight`) |
+| 0x0032 | `DSA_IDX_WQ` | DSA | [512, 3072] | `attention.indexer.wq_b.weight` (+ `qscale_weight`) |
+| 0x0033 | `DSA_IDX_WK_WP` | DSA | [132, 3072] | `attention.indexer.wk.weight` [128] ‖ `attention.indexer.weights_proj.weight` [4] |
+| 0x0034 | `DSA_IDX_QNORM` | DSA | [2, 3072] | `attention.indexer.q_input_norm.{weight, bias}` |
+| 0x0035 | `DSA_IDX_KNORM` | DSA | [2, 128] | `attention.indexer.k_norm.{weight, bias}` |
+| 0x0040 | `MLP_W1` | dense MLP | [12288, 3072] | `layers.{f}.ffn.ffn.w1.weight` |
+| 0x0041 | `MLP_W2` | dense MLP | [3072, 12288] | `layers.{f}.ffn.ffn.w2.weight` |
+| 0x0050 | `MOE_GATE` | MoE | [512, 3072] | `layers.{s}.gate.weight` |
+| 0x0051 | `MOE_ROUTER_BIAS` | MoE | [512] | `layers.{s}.router_biases` |
+| 0x0052 | `MOE_LATENT_DOWN` | MoE | [768, 3072] | `layers.{s}.routed_expert_down_proj.weight` |
+| 0x0053 | `MOE_LATENT_NORM` | MoE | [768] | `layers.{s}.routed_expert_norm.weight` |
+| 0x0054 | `MOE_LATENT_UP` | MoE | [3072, 768] | `layers.{s}.routed_expert_up_proj.weight` |
+| 0x0055 | `MOE_SHARED_W1` | MoE | [4096, 3072] | `layers.{s}.shared_experts.w1.weight` |
+| 0x0056 | `MOE_SHARED_W2` | MoE | [3072, 4096] | `layers.{s}.shared_experts.w2.weight` |
+| 0x0057 | `MOE_EXPERTS` | MoE | 512 experts | W25 file (recipe 1) or `layers.{s}.experts.{e}.{w1,w2}.{weight,weight_scale}` (recipe 2) |
+| 0x0060 | `HEAD_INT4` | model | [262144, 3072] | `output.weight` |
+| 0x0061 | `HEAD_Q2_CODES` | model | [16384, 48, 64] | derived from `output.weight` (§6.7) |
+| 0x0062 | `HEAD_Q2_PARAMS` | model | [16384, 48, 16, 2] | derived from `output.weight` (§6.7) |
+| 0x0070 | `MTP_NORMS` | MTP | [6, 3072] | `mtp_norm_e`, `mtp_norm_h`, `mtp_layers.0.attention_norm`, `mtp_layers.0.ffn_norm`, `mtp_layers.0.shortcut_moe_pre_norm`, `mtp_norm` (`.weight`), in this order |
+| 0x0071 | `MTP_EAGLE` | MTP | [3072, 6144] | `mtp_linear.weight` |
+| 0x0072 | `MTP_DRAFT_HEAD` | MTP | [R, 3072] | rows of `output.weight` selected by the shortlist; R = shortlist length |
+| 0x0073 | `MTP_SHORTLIST_IDS` | MTP | [R] | the shortlist, strictly increasing u32 token ids |
+| 0x0074 | `MTP_IDX_NORMS` | MTP | [2, 3200] | `mtp_layers.0.attention.indexer.{q_input_norm, k_norm}.{weight, bias}` |
+
+`{s}` is the mixer's **sublayer** index and `{f}` the FFN's sublayer index; a latent MoE's tensors are
+stored under its mixer's sublayer index in the checkpoint (there is no `layers.6`), a dense MLP's under
+its own (`layers.1`, `3`, `69`, `71`) `[CKPT: SafeTensors headers]`. The MTP block reuses the `DSA_*` and
+`MOE_*` roles with `layer = 40`, sourced from `mtp_layers.0.*`.
+
+The pairing of `mtp_layers.0.{attention_norm, ffn_norm, shortcut_moe_pre_norm}` with the baseline's
+`input_layernorm`, `post_attention_layernorm` and `shortcut_norm` `[WT:vllm/models/mistral/mistral_large5/nvidia/mtp.py:161-217]`
+is inferred from names; the converter's M0 work item confirms it against the baseline's name mapping in
+`model.py`, and parity test P-12 ([SPEC.md](SPEC.md) §9) would catch a wrong pairing.
+
+### 4.2 Sublayer → block map `[CKPT: params.json hybrid_layer_pattern; TOOL]`
+
+Pattern (72 characters): `M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`
+
+| | Blocks | Count |
+|---|---|---:|
+| GDP mixer | 0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 30, 31, 33, 34, 35, 37, 38, 39 | 32 |
+| DSA mixer | 3, 7, 12, 17, 22, 27, 32, 36 (sublayers 5, 12, 21, 30, 39, 48, 57, 64) | 8 |
+| Latent MoE | 3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37 | 28 |
+| Dense MLP | 0, 1, 38, 39 | 4 |
+| No FFN | 2, 6, 11, 16, 21, 26, 31, 35 | 8 |
+
+The W25 file's directory lists exactly the 28 latent-MoE mixer sublayers
+`5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66`
+`[W25BIN: directory, via TOOL]`.
+
+### 4.3 Formats per role, per recipe
+
+| Role | Recipe `w25-int4-mxfp8` (default) | Recipe `mxfp4` | Baseline runtime format `[STUDY §2.1]` |
+|---|---|---|---|
+| `GDP_WQKV_GATE`, `GDP_OPROJ` | `INT4G32_T16` | same | INT4 g32 |
+| `MLP_W1/W2`, `MOE_SHARED_W1/W2` | `INT4G32_T16` | same | INT4 g32 |
+| `DSA_QKV`, `DSA_OPROJ`, `DSA_IDX_WQ` | `MXFP8_T16` | same | MXFP8 |
+| `MOE_LATENT_DOWN/UP` | `MXFP8_T16` | same | MXFP8 |
+| `GDP_DECAY_BETA`, `GDP_CONV`, `DSA_IDX_WK_WP`, `MOE_GATE` | `RAW_BF16` | same | BF16 |
+| all norms, logits, biases, decay params | `RAW_BF16` / `RAW_F32` (source dtype) | same | source dtype |
+| `MOE_EXPERTS` (trunk) | **`W25Q2`** | **`MXFP4`** | W25 (v3) / MXFP4 (production) |
+| `MOE_EXPERTS` (MTP block) | `MXFP4` | `MXFP4` | MXFP4 ("MTP uses its original weights") |
+| `HEAD_INT4`, `MTP_DRAFT_HEAD`, `MTP_EAGLE` | `INT4G32_T16` | same | INT4 g32 |
+| `HEAD_Q2_*` | `Q2G64_CODES` / `Q2G64_PARAMS` | same | Q2 g64 screen |
+| `EMBED_TOK` | `RAW_BF16` | same | BF16 |
+| `MTP_SHORTLIST_IDS` | `RAW_U32` | same | — |
+
+"Pure MXFP4" in the locked decisions is read here as *routed experts in the checkpoint's native MXFP4*;
+the dense trunk keeps the same formats in both recipes. The vision encoder (3,339.2 MB in the baseline
+`[STUDY §2.1]`) is not stored: version 1 is text-only ([SPEC.md](SPEC.md) §11).
+
+---
+
+## 5. Metadata blobs
+
+### 5.1 `META_PARAMS`
+
+The checkpoint's `params.json` verbatim (3,908 B `[CKPT]`). The engine parses it once at load; it is the
+only source of architecture hyper-parameters at run time.
+
+### 5.2 `META_TOKENIZER_JSON`
+
+The checkpoint's `tekken.json` verbatim (33,528,416 B `[CKPT]`). It is the authoritative tokenizer
+definition and is what `sparkplug convert --verify` checks `META_TOKTAB` against. The engine does not
+parse it on the serving path.
+
+### 5.3 `META_TOKTAB` — pre-parsed tokenizer table
+
+Parsing 33.5 MB of JSON and base64 at every start would spend cold-start budget on work that never
+changes, so the converter does it once.
+
+```
+TokTabHeader (64 B)
+   0  8  bytes  magic = "SPTOKTAB"
+   8  4  u32    version = 1
+  12  4  u32    n_regular            (261,144)
+  16  4  u32    n_special            (1,000)
+  20  4  u32    max_token_bytes      (1,024)
+  24  8  u64    offsets_off          (= 64)
+  32  8  u64    bytes_off
+  40  8  u64    specials_off
+  48  8  u64    pattern_off
+  56  4  u32    pattern_bytes        (253)
+  60  4  u32    toktab_crc32c        (CRC32C of everything after this header)
+offsets   u32[n_regular + 1]   prefix offsets into `bytes`; token of rank r is bytes[offsets[r] .. offsets[r+1])
+bytes     u8[offsets[n_regular]]   concatenated token byte strings, rank order   (2,127,923 B)
+specials  n_special × 64 B     { u32 id; u16 flags (bit 0 is_control); u16 len; char text[56] }
+pattern   UTF-8 split regex of the tokenizer (`config.pattern`)
+```
+
+Counts and sizes are `[CKPT: tekken.json, via TOOL]`: version `v15`, 261,144 regular tokens, 1,000 special
+tokens, 2,127,923 token bytes in total, longest token 1,024 bytes, pattern 253 bytes. The table is
+64 + 4 × 261,145 + 2,127,923 + 64 × 1,000 + 253 = **3,236,820 B**. A regular token's id is its rank plus
+1,000 `[WT: mistral_common tekken.py]`.
+
+### 5.4 `META_PROVENANCE`
+
+UTF-8 JSON, at most 512 KiB, with at least:
+
+```json
+{
+  "converter": {"name": "sparkplug", "version": "…", "git_sha": "…"},
+  "arch": "nemochonk_nano",
+  "recipe": "w25-int4-mxfp8",
+  "sources": {
+    "checkpoint": {"repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                   "shards": [{"name": "consolidated-00001-of-00004.safetensors", "bytes": 19998636842, "blake3": "…"}, "…"]},
+    "w25": {"magic": "CHW25V01", "bytes": 25367181120, "blake3": "…", "wht64_sign_mask": "0x8777788878887888"},
+    "shortlist": {"rows": 44800, "blake3": "…"}
+  },
+  "quantization": {"int4": {"group": 32, "asymmetric": true, "mse_clip": true,
+                            "shrinks": [0.96, 0.92, 0.88, 0.84, 0.80, 0.76]},
+                   "mxfp8": {"group": 32, "scale": "ue8m0"}},
+  "per_tensor": [{"name": "blk.3.dsa.qkv_proj", "lossless_from_source": true, "max_abs_requant_error": 0.0}, "…"],
+  "weights_license": "Mistral 5 Ecosystem Open-Weight License",
+  "notes": []
+}
+```
+
+Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
+
+---
+
+## 6. Tensor formats
+
+| `format` | Name | bpw | Used for |
+|---:|---|---:|---|
+| 1 | `RAW_BF16` | 16 | norms, gates, convs, embeddings |
+| 2 | `RAW_F32` | 32 | `router_biases` |
+| 3 | `RAW_U32` | — | shortlist ids |
+| 16 | `INT4G32_T16` | 4.625 | GDP, MLP, shared experts, LM head, draft head, eagle |
+| 17 | `MXFP8_T16` | 8.25 | DSA projections, indexer query, latent projections |
+| 18 | `W25Q2` | 2.25 | routed experts (recipe 1) |
+| 19 | `MXFP4` | 4.25 | routed experts (recipe 2), MTP experts |
+| 20 | `Q2G64_CODES` | 2.0 | Q2 screen codes |
+| 21 | `Q2G64_PARAMS` | 0.5 | Q2 screen step and offset |
+
+### 6.1 `RAW_*`
+
+Row-major, native element type, no padding between rows. `stride_bytes` is the row size. Small parameter
+vectors are stored in their checkpoint dtype (BF16 for every logit, norm weight and decay parameter;
+F32 for `router_biases` `[CKPT]`) so that they are bit-identical to the source; the engine widens them
+to `f32` once at load into a few kilobytes of derived constants.
+
+### 6.2 The tile order shared by `INT4G32_T16` and `MXFP8_T16`
+
+Both tiled formats store 16 output rows × 16 input columns in the element order of the **A operand** of
+the tensor-core instruction `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`, the instruction the
+baseline's Q2 screen already uses on this machine `[WT:vllm/models/mistral/mistral_large5/nvidia/q2_head/screen.cu]`.
+For a 16 × 16 sub-tile, warp lane `ℓ ∈ [0, 32)` owns 8 elements `e ∈ [0, 8)`:
+
+```
+row(ℓ, e) = ℓ / 4  + 8 · ((e / 2) mod 2)
+col(ℓ, e) = 2 · (ℓ mod 4) + (e mod 2) + 8 · (e / 4)
+```
+
+This is the same lane/slot map the baseline uses to build its Q2 screen
+(`row = lane//4 + (slot//2 % 2)*8`, `col = … + (slot//4)*8 + (lane%4)*2 + slot%2`
+`[WT:…/q2_head/q2_head.py quantize_rows_to_q2]`). Storing weights in this order means a lane's load *is*
+its fragment: no shuffle, no shared-memory staging of weights.
+
+A tensor `W[N, K]` with `N mod 16 = 0` and `K mod 32 = 0` is cut into `N/16` **tiles**; tile `t` holds
+rows `16t … 16t+15`. Along `K`, a tile is cut into `K/32` **groups** of 32 columns, each group into two
+16-column **k-steps** `s ∈ {0, 1}` covering columns `32g + 16s … 32g + 16s + 15`. A tile is stored as
+consecutive *planes*, each starting on an `ALIGN_TILE` boundary; the tile's total size is rounded up to
+`ALIGN_TILE`. Tile `t` starts at `offset + t · stride_bytes`.
+
+Every matrix of the reference model satisfies `N mod 16 = 0` and `K mod 32 = 0` `[CKPT, checked by TOOL]`.
+
+### 6.3 `INT4G32_T16` — 4.625 bpw
+
+**Semantics** (identical to the baseline's online INT4, `[WT:vllm/model_executor/layers/quantization/online/int4.py:65-110]`):
+`W[n,k] ≈ (code[n,k] − zp[n,g]) · scale[n,g]`, `g = k / 32`, `code ∈ [0,15]`, `zp ∈ [0,15]`, `scale` a
+BF16 value.
+
+**Tile layout** (`G = K/32` groups):
+
+| Plane | `sub_offsets[i]` | Size | Content |
+|---|---|---:|---|
+| codes | `[0]` = 0 | `G × 256` B | for each group `g`, each k-step `s`, each lane `ℓ`: one `u32` whose nibble `e` (bits `4e … 4e+3`) is the code of element `(row(ℓ,e), 32g + 16s + col(ℓ,e))`. Word index: `(2g + s) · 32 + ℓ`. |
+| scales | `[1]` = `G × 256` | `G × 32` B | for each group, 16 BF16 bit patterns, row order |
+| zero points | `[2]` = `G × 288` | `G × 8` B | for each group, one `u64`; nibble `r` is the zero point of row `r` |
+
+`stride_bytes = ceil128(G × 296)`. Per 512 weights (16 rows × 32 columns): 256 + 32 + 8 = 296 B =
+**4.625 bpw**.
+
+| `K` | `G` | Tile bytes | Multiple of 128? |
+|---:|---:|---:|---|
+| 1,536 | 48 | 14,208 | yes (111 × 128) |
+| 3,072 | 96 | 28,416 | yes (222 × 128) |
+| 4,096 | 128 | 37,888 | yes (296 × 128) |
+| 6,144 | 192 | 56,832 | yes (444 × 128) |
+| 12,288 | 384 | 113,664 | yes (888 × 128) |
+
+All five input widths that use this format in the reference model need no padding.
+
+**Quantization procedure** (the converter reproduces the baseline operation for operation, in FP32, per
+row and per group of 32):
+
+```
+w_min = min(group, 0);  w_max = max(group, 0)                      # range always contains 0
+quantize(shrink):
+    scale = to_bf16( max((w_max − w_min) · shrink / 15, tiny_bf16) )
+    zp    = clamp(round(−w_min · shrink / f32(scale)), 0, 15)
+    code  = clamp(round(w / f32(scale)) + zp, 0, 15)
+error    = Σ ((code − zp) · f32(scale) − w)²
+start with shrink = 1.0; for shrink in (0.96, 0.92, 0.88, 0.84, 0.80, 0.76): keep it if its error is strictly lower
+```
+
+`round` is round-half-to-even (PyTorch `round`). The MSE-clip loop is on, matching the baseline deployment
+(`VLLM_ML5_INT4_MSE_CLIP=1`, group size 32, INT4 LM head) `[STUDY; WT:…/nvidia/mxfp4_routed_experts.py:526-548]`.
+Sources are the checkpoint's BF16 `weight` tensors. Where the checkpoint also ships a `qscale_weight`
+(shared experts, dense MLP, `mtp_linear`), the baseline still requantizes the BF16 weight to INT4, and so
+does the converter.
+
+**One copy serves three uses.** The LM head is stored once. The full-head kernel streams every tile; the
+**rescore** reads only the tiles of its candidates (28,416 B per candidate tile); the draft head is a
+separate, much smaller tensor (§6.8). The baseline keeps an extra row-major INT4 copy for rescoring
+(478.2 MB `[STUDY §2.1]`); sparkplug does not.
+
+### 6.4 `MXFP8_T16` — 8.25 bpw
+
+**Semantics**: `W[n,k] = e4m3(code[n,k]) · 2^(scale[n,g] − 127)`, `g = k / 32`.
+
+**Tile layout**:
+
+| Plane | `sub_offsets[i]` | Size | Content |
+|---|---|---:|---|
+| codes | `[0]` = 0 | `G × 512` B | for each group, each k-step, each lane: 8 bytes; byte `e` is the E4M3 code of element `(row(ℓ,e), 32g + 16s + col(ℓ,e))`. Byte index: `((2g + s) · 32 + ℓ) · 8 + e`. |
+| scales | `[1]` = `G × 512` | `G × 16` B | for each group, 16 E8M0 bytes, row order |
+
+`stride_bytes = ceil128(G × 528)`; 528 B per 512 weights = **8.25 bpw**. For `K = 3072`: 50,688 B
+(396 × 128); `K = 4096`: 67,584 B (528 × 128); `K = 768`: 12,672 B (99 × 128). No padding in the
+reference model.
+
+**Conversion.**
+- *Tensors with a checkpoint `qscale_weight`* (DSA `wq/wk/wv/wo`, indexer `wq_b`) `[CKPT]`: the checkpoint
+  stores a BF16 `weight` and an F32 per-(row, 32-column) scale. The converter asserts every scale is an
+  exact power of two, stores `log2(scale) + 127` as E8M0, divides the weight by the scale in FP32, clamps
+  to ±448 and rounds to E4M3 — the baseline's `quantize_weight_to_mxfp8`. It records in
+  `META_PROVENANCE` whether the result reproduces the BF16 weight exactly. Nothing in the baseline asserts
+  that checkpoint weights lie on the E4M3 grid, so `LOSSLESS_FROM_SOURCE` is *measured by the converter*,
+  not assumed.
+- *Latent projections* (`routed_expert_down_proj`, `routed_expert_up_proj`): the checkpoint has no scales
+  for them `[CKPT]`; the baseline, with `VLLM_ML5_KEEP_LATENT=1`, builds its MXFP8 linear method for them
+  online `[WT:…/nvidia/mxfp4_routed_experts.py:544-546]`. The converter transcribes that method's scale
+  rule; the transcription is an M0 work item and is pinned by a converter test that compares against
+  tensors dumped from the baseline.
+
+### 6.5 `W25Q2` — 2.25 bpw routed experts
+
+`W25Q2` is byte-compatible, per expert, with the proven CHW25V01 container, so that importing a W25 file
+is a verified copy and the baseline's kernels are a valid reference.
+
+**Source container** `[W25BIN; SCU:tools/quantize_moe_hadamard.py; WT:w25/probe.py]`:
+
+```
+header (64 B)      struct "<8s6IQf5I":
+                   magic "CHW25V01", version 1, num_layers 28, num_experts 512, n_mid 4096, k_lat 768,
+                   group_size 64, wht64_sign_mask 0x8777788878887888, avg_bpw 2.25, reserved[5]
+directory          28 × 64 B, struct "<iIQQIIff6I":
+                   ckpt_layer_idx, num_experts, data_offset, data_bytes, w1_q3_count, w2_q3_count,
+                   w1_mean_cos, w2_mean_cos, reserved[6]
+per layer blob     1,024 B bit-width table (512 W1 entries then 512 W2 entries; every byte is 2)
+                   then 512 × [ W1 codes | S1 | W2 codes | S2 ]
+```
+
+Measured on the file `[W25BIN via TOOL]`: 25,367,181,120 B in total; first blob at offset 1,856
+(= 64 + 28 × 64); every blob 905,970,688 B (= 1,024 + 1,024 × 884,736); `w1_q3_count = w2_q3_count = 0`
+for all 28 layers (pure 2-bit); for sublayer 5 the stored quality figures are `w1_mean_cos` 0.99125 and
+`w2_mean_cos` 0.97841.
+
+**Expert record in `.splug`** — 1,769,472 B, `stride_bytes`; identical bytes to the source:
+
+| Plane | `sub_offsets[i]` | Size | Content |
+|---|---:|---:|---|
+| W1 codes | `[0]` = 0 | 786,432 | `W1[4096, 768]`, 192 B per row |
+| S1 | `[1]` = 786,432 | 98,304 | FP16 `[4096, 12]`, one scale per 64 columns |
+| W2 codes | `[2]` = 884,736 | 786,432 | `W2[768, 4096]`, 1,024 B per row |
+| S2 | `[3]` = 1,671,168 | 98,304 | FP16 `[768, 64]` |
+
+These are the four per-expert pointers the baseline builds (`base + {0, 786432, 884736, 884736 + 786432}`)
+`[WT:w25/probe.py:44-45]`. One matrix is 884,736 B = 216 pages = 6,912 × 128 B; one expert is 432 pages;
+one latent MoE is 512 × 1,769,472 = **905,969,664 B = exactly 432 × 2 MiB**, so an `EXPERTS` section has
+no padding at all and expert `e` starts at `offset + e · 1,769,472`, always 4 KiB-aligned. The 1,024-byte
+bit-width table is dropped after the converter has asserted that every entry is 2.
+
+**Code packing** `[WT:w25/probe.py:48-55]`. Rows are stored one after another; a row is a sequence of
+64-weight groups of 16 bytes each. Inside a group, weight `i ∈ [0, 64)` is the 2-bit field
+
+```
+byte(i)  = 2 · (i / 8) + (i mod 2)
+shift(i) = 2 · ((i / 2) mod 4)
+code(i)  = (group_bytes[byte(i)] >> shift(i)) & 3
+```
+
+so byte 0 holds weights {0, 2, 4, 6}, byte 1 holds {1, 3, 5, 7}, byte 2 holds {8, 10, 12, 14}, byte 3
+holds {9, 11, 13, 15}, and so on. Read as four little-endian `u32` words, weight `16w + 2p + j` sits at
+bit `(16 if p ≥ 4 else 0) + 8j + 2·(p mod 4)` of word `w`. This interleaving is what lets a kernel turn
+two codes into an FP16 pair with one byte permutation: the baseline's tensor-core kernel computes
+`sel = ((bits >> 2l) & 0x303) * 0x22 + 0x1010` and `__byte_perm(0xb73fbe0b, 0x3e0b373f, sel)`
+`[WT:w25/prefill.cuh]`.
+
+**Codebook** (FP16 values; the constants above are their bit patterns):
+
+| Code | Value | FP16 bits |
+|---:|---:|---|
+| 0 | −1.5107421875 | `0xBE0B` |
+| 1 | −0.452880859375 | `0xB73F` |
+| 2 | +0.452880859375 | `0x373F` |
+| 3 | +1.5107421875 | `0x3E0B` |
+
+**Dequantization**: `Ŵ_rot[n, k] = codebook[code] · scale[n, k / 64]`.
+
+**Rotated basis.** Stored weights live in a rotated input basis. With
+`sign_i = 1 − 2·((0x8777788878887888 >> i) & 1)` and `H` the 64-point Hadamard transform computed by six
+butterfly stages `(a, b) → (a + b, a − b)` at strides 1, 2, 4, 8, 16, 32, the rotation of a vector is,
+for each consecutive block of 64 elements `[WT:w25/probe.py:58-64]`:
+
+```
+rotate(x) = H(sign ⊙ x) / 8
+```
+
+`rotate` is orthonormal, so `W·x = Ŵ_rot · rotate(x)`. Both matrices are rotated along their input:
+W1's input (the 768-wide latent, 12 blocks) and W2's input (the 4,096-wide hidden, 64 blocks). The run-time
+order is therefore `[SCU:src/kernels_mxfp4_w25.cuh; WT:w25/kernel.cu, prefill.cuh]`:
+
+```
+a = rotate(x_latent)                        # 768, FP16
+h = clamped_relu2(Ŵ1_rot · a, 16) · 0.25    # 4096
+h = rotate(h)                               # 64 blocks of 64
+y = (Ŵ2_rot · h) · route_weight · 4         # 768, standard basis
+```
+
+The `0.25` and `4` keep the hidden activation inside FP16 range and cancel exactly.
+
+**Provenance of the values.** The W25 weights were produced by `[SCU:tools/quantize_moe_hadamard.py]`
+from the *dequantized MXFP4* checkpoint experts (not from a BF16 original), using per-layer Hessians,
+LDLQ with block size 64 and damping 0.01, and a per-group FP16 scale. sparkplug's converter **imports**
+this file; it does not re-run the calibration (§8.1, [SPEC.md](SPEC.md) §11).
+
+### 6.6 `MXFP4` — 4.25 bpw routed experts
+
+Byte-identical to the checkpoint's packed tensors `[CKPT]`, concatenated per expert. Record size
+3,342,336 B (`stride_bytes`, 816 pages):
+
+| Plane | `sub_offsets[i]` | Size | Checkpoint tensor |
+|---|---:|---:|---|
+| W1 codes | `[0]` = 0 | 1,572,864 | `experts.{e}.w1.weight` U8 [4096, 384] |
+| S1 | `[1]` = 1,572,864 | 98,304 | `experts.{e}.w1.weight_scale` U8 [4096, 24] |
+| W2 codes | `[2]` = 1,671,168 | 1,572,864 | `experts.{e}.w2.weight` U8 [768, 2048] |
+| S2 | `[3]` = 3,244,032 | 98,304 | `experts.{e}.w2.weight_scale` U8 [768, 128] |
+
+Each code byte holds two E2M1 values, the even-indexed element in the low nibble. Codes 0–7 are
+0, 0.5, 1, 1.5, 2, 3, 4, 6; codes 8–15 are their negatives (sign in the high bit). Scales are E8M0, one
+per 32 input columns. One latent MoE is 512 × 3,342,336 = 1,711,276,032 B = exactly 816 × 2 MiB.
+
+### 6.7 `Q2G64_CODES` and `Q2G64_PARAMS` — the Q2 screen
+
+The layout the baseline's screen kernel reads `[WT:…/q2_head/screen.cu, q2_head.py]`:
+
+- codes: `i32[16384, 48, 64]` — 16,384 tiles of 16 vocabulary rows, 48 groups of 64 columns, 64 words per
+  (tile, group) holding 1,024 two-bit codes in tensor-core lane order. 201,326,592 B (96 × 2 MiB).
+- params: `FP16[16384, 48, 16, 2]` — per (tile, group, row): `step` and `offset`. 50,331,648 B (24 × 2 MiB).
+
+Together 2.5 bpw, 251,658,240 B. A weight is reconstructed as `code · step + offset` (the kernel uses
+`__hfma2(code, scale, offset)`). The converter derives both tensors from the *quantized* INT4-g32 LM head
+by transcribing `quantize_rows_to_q2` from the baseline. The screen is an approximation by design; its
+safety comes from the rescore margin, not from its own accuracy ([CUDA_KERNELS.md](CUDA_KERNELS.md) K13).
+
+### 6.8 Draft head and shortlist
+
+`MTP_SHORTLIST_IDS` is `u32[R]`, strictly increasing, `R mod 256 = 0` (the baseline's constraints
+`[WT:…/nvidia/mtp.py]`); the deployed shortlist has R = 44,800 `[STUDY §3.5]`. `MTP_DRAFT_HEAD` is
+`INT4G32_T16 [R, 3072]`, built by selecting rows of `output.weight` **then** quantizing them with §6.3
+(which, because INT4-g32 is per row, yields the same codes as selecting rows of the quantized head).
+Size: 2,800 tiles × 28,416 = 79,564,800 B `[TOOL]`.
+
+---
+
+## 7. Loading: zero-copy on unified memory
+
+On a GB10 the CPU and the GPU address the same LPDDR5X. The goal is that the page-cache pages of the
+`.splug` file are the pages the kernels read. Which CUDA mechanism makes that legal and fast on this
+device is `[UNVERIFIED]`: the device attributes below could not be queried while this was written. The
+loader therefore implements four **residency tiers** behind one `WeightStore` interface and selects one
+with a start-up probe.
+
+### 7.1 What CUDA 13 documents `[MEASURED: /usr/local/cuda/include, CUDART_VERSION 13000]`
+
+- `cudaHostRegister(ptr, size, flags)` with `cudaHostRegisterMapped (0x02)` maps host memory into the
+  CUDA address space; `cudaHostGetDevicePointer` returns the device pointer.
+- `cudaHostRegisterReadOnly (0x08)` is *required* to register a mapping the CPU can only read, on
+  platforms without `cudaDevAttrPageableMemoryAccessUsesHostPageTables`; support is reported by
+  `cudaDevAttrHostRegisterReadOnlySupported`, otherwise the call fails with `cudaErrorNotSupported`.
+- "On systems where `pageableMemoryAccessUsesHostPageTables` is true, `cudaHostRegister` will not
+  page-lock the memory range … but only populate unpopulated pages."
+- Registration is "supported only on I/O coherent devices that have a non-zero value for
+  `cudaDevAttrHostRegisterSupported`".
+- `cudaDevAttrCanUseHostPointerForRegisteredMem` says whether the device may use the host pointer itself.
+- `cudaMemAdvise(ptr, count, advice, location)` applies to managed or pageable memory;
+  `cudaMemAdviseSetAccessedBy` has no effect when the device uses host page tables.
+
+### 7.2 The probe
+
+`spk_rt_probe` ([ARCHITECTURE.md](ARCHITECTURE.md) §5.2) reads, without allocating anything:
+`cudaDevAttrIntegrated`, `CanMapHostMemory`, `UnifiedAddressing`, `HostRegisterSupported`,
+`HostRegisterReadOnlySupported`, `CanUseHostPointerForRegisteredMem`, `PageableMemoryAccess`,
+`PageableMemoryAccessUsesHostPageTables`, `ConcurrentManagedAccess`, `DirectManagedMemAccessFromHost`,
+the compute capability and the SM count.
+
+### 7.3 Tiers
+
+| Tier | Name (`--residency`) | Requires | Mechanism | Copies of the model in RAM |
+|---|---|---|---|---:|
+| A | `registered` | `HostRegisterSupported ≠ 0` and `HostRegisterReadOnlySupported ≠ 0` (or host page tables) | `mmap(PROT_READ, MAP_SHARED)` → populate → `cudaHostRegister(Mapped \| ReadOnly)` per section → `cudaHostGetDevicePointer` | 1 (the page cache) |
+| A′ | `pageable` | `PageableMemoryAccess ≠ 0` and `PageableMemoryAccessUsesHostPageTables ≠ 0` | same `mmap`, **no registration**; the GPU dereferences host virtual addresses; `cudaMemAdvise(SetReadMostly)` on each section | 1 |
+| B | `pinned` | `CanMapHostMemory ≠ 0` | anonymous pinned allocation (`cudaHostAlloc(Mapped)`, 2 MiB-aligned) filled by parallel `pread`; then `posix_fadvise(DONTNEED)` on the file | 1 after the page cache is dropped (2 transiently) |
+| C | `device` | nothing | `cudaMalloc` + chunked `cudaMemcpyAsync`; then `posix_fadvise(DONTNEED)` | 1 after drop (2 transiently) |
+
+`--residency auto` (default) tries A, then A′, then B, then C, and additionally demotes a tier whose
+measured **effective bandwidth** on a 256 MiB streaming probe is below 90% of tier C's on the same probe
+(the probe costs two reads of 256 MiB). The chosen tier and both measurements are logged and exported as
+`sparkplug_weights_bytes{residency=…}`.
+
+Tier C is what both existing engines do today: spark.cu's documentation describes host registration, but
+its code allocates with `cudaMalloc` and copies `[SCU: no cudaHostRegister call in src/]`; vLLM copies
+tensors to the device. Tiers B and C therefore carry no functional risk; tiers A and A′ carry the
+cold-start win.
+
+### 7.4 The sequence (tier A; A′ omits step 6)
+
+1. `open(O_RDONLY | O_CLOEXEC)`; `pread` page 0; check magic, version, `header_crc32c`, `endian_tag`,
+   `file_bytes == fstat.st_size`; `pread` the footer and check it.
+2. Reserve address space: `mmap(NULL, file_bytes + 2 MiB, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)`,
+   then map the file over it with `MAP_FIXED | MAP_SHARED | PROT_READ` at the first 2 MiB-aligned address.
+   File offset and virtual address are now congruent modulo 2 MiB, which is the precondition for PMD
+   mappings of large page-cache folios.
+3. Verify the index region: `index_blake3` over `[4096, payload_offset)` (37.7 MB in the reference
+   artifact), then parse the tables. Payload checksums are **not** verified on the serving path
+   (`sparkplug convert --verify` and `serve --verify-payload` do it).
+4. Advise: `madvise(MADV_HUGEPAGE)` and `MADV_DONTDUMP` on the payload; `posix_fadvise(POSIX_FADV_WILLNEED)`
+   on each payload section, hot sections first. Spark A shows file-backed huge pages in use
+   (`FileHugePages: 694,272 kB`) and THP in `madvise` mode `[MEASURED: /proc/meminfo, /sys/kernel/mm/transparent_hugepage/enabled]`;
+   whether ext4 on this kernel (7.0.0-1027-nvidia) maps *this* file with 2 MiB entries is `[UNVERIFIED]`
+   and is reported at start-up from `/proc/self/smaps` (`FilePmdMapped`).
+5. Populate page tables: `madvise(MADV_POPULATE_READ)` per section from a small thread pool (one thread
+   per section, at most 8 at a time). Unlike `MAP_POPULATE` it reports errors and can run in parallel.
+6. Register each payload section: `spk_rt_register(rt, host_ptr, bytes, SPK_REG_MAPPED | SPK_REG_READ_ONLY, &dev_ptr)`. If the
+   device pointer differs from the host pointer, `TensorView::device_addr` carries the device one.
+7. Optionally `mlock2(MLOCK_ONFAULT)` the payload (`--mlock auto|on|off`; `auto` locks only when
+   registration did not page-lock, and only if `RLIMIT_MEMLOCK` allows).
+8. `EMBED` gets `madvise(MADV_RANDOM)`; nothing else is read by the CPU after load.
+
+`cudaMemAdvise` is used **only** in tier A′ (and for the optional managed-memory variant of the state
+pool); registered and device memory are not managed memory and the call does not apply to them.
+
+### 7.5 Cold-start budget
+
+The gate is **cold start < 3 s** ([SPEC.md](SPEC.md) §10, gate G-C3). The baseline takes 86.07 s from
+launch to healthy, of which 58.60 s is model loading `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md:9,24]`.
+No stage of sparkplug's start has been measured yet; the table is a **budget allocation**, not an estimate:
+
+| Stage | Budget | What bounds it |
+|---|---:|---|
+| Process start, argument parsing, header + footer + index verification | 0.10 s | 37.7 MB of BLAKE3 and table parsing |
+| CUDA context and stream creation, probe | 0.60 s | driver; unmeasured `[UNVERIFIED]` |
+| Map + populate + register 31.8 GB (tier A) | 1.20 s | 7,753,216 base pages if nothing is PMD-mapped `[ESTIMATE: payload span 31,794,921,472 − 37,748,736 = 31,757,172,736 B, ÷ 4,096]`, or 15,143 PMD entries if everything is `[ESTIMATE: same ÷ 2,097,152]` |
+| State pool allocation (default 128K context, 4 slots) | 0.20 s | zero-fill-on-demand; arenas are touched lazily |
+| Tokenizer table and hash index | 0.05 s | 261,144 inserts |
+| Step graph capture and instantiation (default graph only) | 0.60 s | unmeasured `[UNVERIFIED]`; the baseline captures 65 graphs (9 FULL + 18 PIECEWISE target graphs, the same again for the drafter's first step, 11 FULL draft-decode graphs) in 3 s `[MEASURED: STUDY §4.4]` |
+| One warm-up step, HTTP bind, ready | 0.25 s | |
+| **Total** | **3.00 s** | |
+
+Tier B's floor is a memory-to-memory copy of the payload: at least
+31.76 GB × 2 (read + write) ÷ 225 GB/s = 0.28 s `[ESTIMATE: lower bound, ignores page faults and the page-cache lookup]`.
+The populate-and-register stage is the single largest unknown of the project; the M0 spike
+([ROADMAP.md](ROADMAP.md)) measures it before any kernel is written.
+
+---
+
+## 8. `sparkplug convert`
+
+### 8.1 Inputs
+
+| Input | Flag | Required for | Notes |
+|---|---|---|---|
+| Checkpoint directory | `--from-safetensors DIR` | always | `params.json`, `tekken.json`, `consolidated-*.safetensors`. Only headers are parsed up front; tensors are read by `pread`, one at a time. |
+| W25 expert file | `--w25 FILE` | recipe `w25-int4-mxfp8` | A CHW25V01 file. The converter imports it; it does **not** run Hessian calibration or LDLQ. |
+| Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it the artifact has no draft head and the engine refuses `K > 0`. |
+| Recipe | `--recipe NAME` | always | `w25-int4-mxfp8` (default) or `mxfp4`. |
+
+"Convert from MXFP4" means recipe `mxfp4`: the checkpoint's packed experts are copied unchanged.
+
+### 8.2 Pipeline
+
+```
+ inventory ──► plan ──► transform + write ──► seal ──► verify
+```
+
+1. **Inventory.** Parse SafeTensors headers (8-byte length + JSON) of every shard; parse `params.json`;
+   derive the sublayer → block map; read the W25 header and directory; load the shortlist. Fail (exit 7)
+   on any shape, dtype, count or magic that differs from what the architecture declares.
+2. **Plan.** Compute every tensor's format, size and offset with the alignment rules of §2 and the order
+   of §3. The plan is pure arithmetic on shapes. `--dry-run` prints it and stops; `tools/byte_budget.py`
+   is the reference implementation and must agree with it byte for byte (converter test CV-1).
+3. **Transform + write.** Preallocate the output (`fallocate`) under a temporary name in the destination
+   directory. A bounded worker pool processes tensors independently; each worker reads its sources with
+   `pread`, transforms on the CPU, and writes with `pwrite` at the planned offset. Peak memory is bounded
+   by `workers × largest_tensor_working_set`; the largest working set is the LM head (1.61 GB of BF16 in,
+   465.6 MB out), processed in row chunks. Transforms:
+   - `RAW_*`: copy (or concatenate, per §4.1).
+   - `INT4G32_T16`: §6.3 quantization, then tile packing (§6.2).
+   - `MXFP8_T16`: §6.4 conversion, then tile packing.
+   - `W25Q2`: per layer, assert the bit-width table is all 2, then copy 512 expert records; verify each
+     layer's size and count against the directory.
+   - `MXFP4`: copy the four checkpoint tensors of each expert into one record.
+   - `Q2G64_*`: derive from the INT4 head (§6.7).
+   - Draft head: select rows, quantize, pack (§6.8).
+   - `META_TOKTAB`: parse `tekken.json`, build §5.3.
+   Each worker computes the tensor's CRC32C; a per-section BLAKE3 is computed over the written bytes.
+4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`, then `rename` to the
+   final name. A crash at any point leaves no file with a valid header and footer.
+5. **Verify** (`--verify`, on by default after a conversion; also `sparkplug convert --verify FILE.splug`
+   on an existing artifact): re-read the whole file, check every CRC32C and BLAKE3, check zero padding,
+   check `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights
+   per tensor back to floating point to compare against the source within the format's bound (exact for
+   `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
+
+The converter needs **no GPU**. It is the first deliverable (M0) precisely because it can be built and
+verified while the GPU of Spark A is in use.
+
+### 8.3 Determinism
+
+Given the same inputs, converter version and `--reproducible`, the output is byte-identical: workers
+write to fixed offsets, padding is zero, `uuid` derives from `payload_blake3`, `created_unix_s` is 0.
+
+### 8.4 Exact byte budget `[TOOL]`
+
+Reproduce (CPU only, reads SafeTensors headers, `params.json`, `tekken.json` and 1,856 bytes of the W25 file):
+
+```
+python3 -I tools/byte_budget.py /path/to/nemochonk-nano \
+        --w25 /path/to/moe_wht64_ldlq_225.bin
+```
+
+**Source** `[CKPT, W25BIN]`: 4 shards, 63,290,582,542 file bytes, 60,861 tensors, 63,283,851,710 payload
+bytes (U8 49,627,004,928 in 59,392 tensors; BF16 13,493,602,750 in 1,328; F32 163,244,032 in 141).
+
+**Recipe `w25-int4-mxfp8`, tensor by tensor:**
+
+| Section | Tensor | Format | Count | Shape | Bytes each | Bytes total | bpw |
+|---|---|---|---:|---|---:|---:|---:|
+| TRUNK | mixer norm weight | RAW_BF16 | 40 | [3072] | 6,144 | 245,760 | 16 |
+| TRUNK | mixer residual logits | RAW_BF16 | 40 | [3, 3] | 18 | 720 | 16 |
+| TRUNK | `gdp.wqkv_gate` | INT4G32_T16 | 32 | [18432, 3072] | 32,735,232 | 1,047,527,424 | 4.625 |
+| TRUNK | `gdp.w_decay_beta` | RAW_BF16 | 32 | [96, 3072] | 589,824 | 18,874,368 | 16 |
+| TRUNK | `gdp.conv1d` | RAW_BF16 | 32 | [16896, 4] | 135,168 | 4,325,376 | 16 |
+| TRUNK | `gdp.decay` params | RAW_BF16 | 32 | [2, 24] | 96 | 3,072 | 16 |
+| TRUNK | `gdp.o_norm` weight | RAW_BF16 | 32 | [1536] | 3,072 | 98,304 | 16 |
+| TRUNK | `gdp.o_proj` | INT4G32_T16 | 32 | [3072, 1536] | 2,727,936 | 87,293,952 | 4.625 |
+| TRUNK | `dsa.qkv_proj` | MXFP8_T16 | 8 | [4608, 3072] | 14,598,144 | 116,785,152 | 8.25 |
+| TRUNK | `dsa.o_proj` | MXFP8_T16 | 8 | [3072, 4096] | 12,976,128 | 103,809,024 | 8.25 |
+| TRUNK | `dsa.indexer.wq_b` | MXFP8_T16 | 8 | [512, 3072] | 1,622,016 | 12,976,128 | 8.25 |
+| TRUNK | `dsa.indexer.wk_weights_proj` | RAW_BF16 | 8 | [132, 3072] | 811,008 | 6,488,064 | 16 |
+| TRUNK | `dsa.indexer.q_input_norm` | RAW_BF16 | 8 | [2, 3072] | 12,288 | 98,304 | 16 |
+| TRUNK | `dsa.indexer.k_norm` | RAW_BF16 | 8 | [2, 128] | 512 | 4,096 | 16 |
+| TRUNK | FFN norm weight | RAW_BF16 | 32 | [3072] | 6,144 | 196,608 | 16 |
+| TRUNK | FFN residual logits | RAW_BF16 | 32 | [3, 3] | 18 | 576 | 16 |
+| TRUNK | `mlp.w1` | INT4G32_T16 | 4 | [12288, 3072] | 21,823,488 | 87,293,952 | 4.625 |
+| TRUNK | `mlp.w2` | INT4G32_T16 | 4 | [3072, 12288] | 21,823,488 | 87,293,952 | 4.625 |
+| TRUNK | `moe.shortcut` (norm ‖ read logits) | RAW_BF16 | 28 | [3075] | 6,150 | 172,200 | 16 |
+| TRUNK | `moe.gate` | RAW_BF16 | 28 | [512, 3072] | 3,145,728 | 88,080,384 | 16 |
+| TRUNK | `moe.router_biases` | RAW_F32 | 28 | [512] | 2,048 | 57,344 | 32 |
+| TRUNK | `moe.latent_down` | MXFP8_T16 | 28 | [768, 3072] | 2,433,024 | 68,124,672 | 8.25 |
+| TRUNK | `moe.latent_norm` weight | RAW_BF16 | 28 | [768] | 1,536 | 43,008 | 16 |
+| TRUNK | `moe.latent_up` | MXFP8_T16 | 28 | [3072, 768] | 2,433,024 | 68,124,672 | 8.25 |
+| TRUNK | `moe.shared.w1` | INT4G32_T16 | 28 | [4096, 3072] | 7,274,496 | 203,685,888 | 4.625 |
+| TRUNK | `moe.shared.w2` | INT4G32_T16 | 28 | [3072, 4096] | 7,274,496 | 203,685,888 | 4.625 |
+| TRUNK | final norm ‖ readout logits | RAW_BF16 | 1 | [3075] | 6,150 | 6,150 | 16 |
+| EXPERTS | `moe.experts` | W25Q2 | 28 | 512 × 1,769,472 B | 905,969,664 | 25,367,150,592 | 2.25 |
+| HEAD | `head.lm` | INT4G32_T16 | 1 | [262144, 3072] | 465,567,744 | 465,567,744 | 4.625 |
+| HEAD | `head.q2.codes` | Q2G64_CODES | 1 | [16384, 48, 64] | 201,326,592 | 201,326,592 | 2.0 |
+| HEAD | `head.q2.params` | Q2G64_PARAMS | 1 | [16384, 48, 16, 2] | 50,331,648 | 50,331,648 | 0.5 |
+| EMBED | `embed.tok` | RAW_BF16 | 1 | [262144, 3072] | 1,610,612,736 | 1,610,612,736 | 16 |
+| MTP | `mtp.norms` | RAW_BF16 | 1 | [6, 3072] | 36,864 | 36,864 | 16 |
+| MTP | `mtp.eagle` | INT4G32_T16 | 1 | [3072, 6144] | 10,911,744 | 10,911,744 | 4.625 |
+| MTP | `mtp.dsa.qkv_proj` | MXFP8_T16 | 1 | [4608, 3072] | 14,598,144 | 14,598,144 | 8.25 |
+| MTP | `mtp.dsa.o_proj` | MXFP8_T16 | 1 | [3072, 4096] | 12,976,128 | 12,976,128 | 8.25 |
+| MTP | `mtp.dsa.indexer.wq_b` | MXFP8_T16 | 1 | [512, 3072] | 1,622,016 | 1,622,016 | 8.25 |
+| MTP | `mtp.dsa.indexer.wk_weights_proj` | RAW_BF16 | 1 | [132, 3072] | 811,008 | 811,008 | 16 |
+| MTP | `mtp.dsa.indexer` norms | RAW_BF16 | 1 | [2, 3200] | 12,800 | 12,800 | 16 |
+| MTP | `mtp.moe.gate` | RAW_BF16 | 1 | [512, 3072] | 3,145,728 | 3,145,728 | 16 |
+| MTP | `mtp.moe.router_biases` | RAW_F32 | 1 | [512] | 2,048 | 2,048 | 32 |
+| MTP | `mtp.moe.latent_down` | MXFP8_T16 | 1 | [768, 3072] | 2,433,024 | 2,433,024 | 8.25 |
+| MTP | `mtp.moe.latent_norm` weight | RAW_BF16 | 1 | [768] | 1,536 | 1,536 | 16 |
+| MTP | `mtp.moe.latent_up` | MXFP8_T16 | 1 | [3072, 768] | 2,433,024 | 2,433,024 | 8.25 |
+| MTP | `mtp.moe.shared.w1` | INT4G32_T16 | 1 | [4096, 3072] | 7,274,496 | 7,274,496 | 4.625 |
+| MTP | `mtp.moe.shared.w2` | INT4G32_T16 | 1 | [3072, 4096] | 7,274,496 | 7,274,496 | 4.625 |
+| MTP | `mtp.draft_head` | INT4G32_T16 | 1 | [44800, 3072] | 79,564,800 | 79,564,800 | 4.625 |
+| MTP | `mtp.shortlist_ids` | RAW_U32 | 1 | [44800] | 179,200 | 179,200 | — |
+| MTP | `mtp.moe.experts` | MXFP4 | 1 | 512 × 3,342,336 B | 1,711,276,032 | 1,711,276,032 | 4.25 |
+
+**Totals** (unpadded tensor bytes):
+
+| Section | Bytes | MB | GiB |
+|---|---:|---:|---:|
+| TRUNK (617 tensors) | 2,205,295,038 | 2,205.3 | 2.054 |
+| EXPERTS (28 tensors) | 25,367,150,592 | 25,367.2 | 23.625 |
+| HEAD (3 tensors) | 717,225,984 | 717.2 | 0.668 |
+| EMBED (1 tensor) | 1,610,612,736 | 1,610.6 | 1.500 |
+| MTP (17 tensors) | 1,854,553,088 | 1,854.6 | 1.727 |
+| **All tensors (666)** | **31,754,837,438** | **31,754.8** | **29.574** |
+| Metadata blobs (`params.json` 3,908 + `tekken.json` 33,528,416 + TOKTAB 3,236,820) | 36,769,144 | 36.8 | 0.034 |
+
+**File layout of the reference artifact** (36 sections: 4 metadata + 32 payload; 666 tensor descriptors):
+
+| Region | Offset | Span (bytes) | Note |
+|---|---:|---:|---|
+| Index region | 0 | 36,913,152 used | header page, section table (4,096), tensor table (86,016), string table (45,056 reserved), metadata blobs; `META_PROVENANCE` lives in the 835,584 B of slack before the payload |
+| `TRUNK` | 37,748,736 (18 × 2 MiB) | 2,206,111,750 | 816,712 B of 4 KiB tensor padding inside |
+| `HEAD` | 2,243,952,640 | 717,225,984 | 342 × 2 MiB exactly |
+| `MTP` | 2,961,178,624 | 1,854,562,304 | |
+| `EMBED` | 4,817,158,144 | 1,610,612,736 | 768 × 2 MiB exactly |
+| `EXPERTS[i]`, i = 0…27 | 6,427,770,880 + i × 905,969,664 | 905,969,664 each | 432 × 2 MiB exactly; no padding |
+| Footer | 31,794,921,472 | 4,096 | |
+| **`file_bytes`** | | **31,794,925,568** | **31.795 GB = 29.611 GiB**; total padding 3,318,986 B (0.010%) |
+
+**Recipe `mxfp4`**: identical except `EXPERTS` = 28 × 1,711,276,032 = 47,915,728,896 B; all tensors
+54,303,415,742 B; `file_bytes` **54,343,503,872** (54.344 GB = 50.611 GiB) `[TOOL]`.
+
+**Against the baseline.** vLLM W25 v3 reports "Model loading took 34.87 GiB" `[STUDY §2.1]`. The 5.26 GiB
+that the `.splug` artifact does not carry are, by the study's own attribution: the vision encoder
+(3,339.2 MB), the row-major INT4 rescore copy of the LM head (478.2 MB), the sparse-W2 copy of the MTP
+experts (855.6 MB) and 0.95 GiB the study could not attribute — together 5.30 GiB
+`[ESTIMATE: (3,339.2 + 478.2 + 855.6) MB = 4.352 GiB, + 0.95 GiB]`, which matches to within 0.04 GiB.
+
+**Cross-check of the dense trunk.** The tensors a decode step always reads sum to 2,204,368,896 B
+(2,204.4 MB) `[TOOL: read class "dense"]`, the same figure the study derived independently for the
+baseline (2,204.4 MB `[STUDY §2.3]`): GDP 1,158.0, DSA and indexer 240.1, shared experts 407.4, dense MLP
+174.6, latent projections 136.2, router gates 88.1.
+
+---
+
+## 9. Reader conformance checklist
+
+A conforming reader MUST:
+
+1. reject wrong magic, `version_major`, `endian_tag`, `header_crc32c`, footer, or `file_bytes`;
+2. verify `index_blake3` before trusting any table;
+3. reject a tensor whose `offset` is not `align_tensor`-aligned, whose range leaves its section, or which
+   overlaps another tensor;
+4. reject a tiled tensor whose `stride_bytes` is not a multiple of `align_tile` or whose
+   `bytes ≠ (shape[0] / tile_rows) × stride_bytes`;
+5. reject an expert tensor whose `bytes ≠ shape[0] × stride_bytes`;
+6. reject a `W25Q2` tensor whose `aux` is not the sign mask its kernels were built for;
+7. never write to the file or to its mapping.
+
+A conforming writer MUST produce zero padding, sorted tables, and checksums for every tensor and section.
+
+## 10. Test vectors
+
+The repository carries a `tiny_fixture` artifact (arch id `0x8000_0001`, a 2-block model with 8 experts,
+64-wide residual, a few hundred kilobytes) generated by the converter from a seeded random checkpoint,
+together with the expected FP32 dequantization of every tensor. It exercises every format, every section
+kind and every alignment rule, and is the fixture for the format round-trip tests
+([SPEC.md](SPEC.md) §9, seam S3).

@@ -1,0 +1,455 @@
+# sparkplug — Glossary
+
+The ubiquitous language of the project. Every document, type name, metric name and log line uses these
+terms with exactly these meanings. Definitions say what a thing **is**; how it is built lives in
+[ARCHITECTURE.md](ARCHITECTURE.md), [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) and
+[CUDA_KERNELS.md](CUDA_KERNELS.md).
+
+Vocabulary for describing the code itself (**module**, **interface**, **implementation**, **depth**,
+**seam**, **adapter**, **leverage**, **locality**) follows the `codebase-design` skill and is not
+redefined here. We do not say "component", "service", "API" (for a module's surface) or "boundary".
+
+---
+
+## Hardware and performance
+
+**Spark A**:
+The single NVIDIA DGX Spark machine this project targets and on which every measured number in these documents was taken.
+_Avoid_: the box, the server, the node
+
+**GB10**:
+The system-on-chip inside a DGX Spark: a Blackwell-generation GPU with compute capability `sm_121a` sharing one pool of LPDDR5X memory with a 20-core Arm CPU.
+_Avoid_: the card, the GPU board, DGX
+
+**Unified memory**:
+The single physical LPDDR5X pool that both the CPU and the GPU of the GB10 address; there is no separate VRAM.
+_Avoid_: VRAM, device memory, shared memory (that term is reserved for CUDA per-block shared memory)
+
+**Peak bandwidth**:
+The theoretical memory bandwidth of the GB10, 273 GB/s.
+_Avoid_: max speed, bus speed
+
+**Practical bandwidth**:
+The sustained bandwidth a well-written streaming kernel reaches on the GB10, taken as 225 GB/s in every projection.
+_Avoid_: real bandwidth, achieved bandwidth
+
+**Conservative bandwidth**:
+The pessimistic planning figure of 200 GB/s used to show what happens if kernels under-deliver.
+
+**Bandwidth roofline**:
+The lower bound on the time of an operation obtained by dividing the bytes it must read from memory by a bandwidth.
+_Avoid_: speed limit, theoretical max
+
+**Streamed bytes**:
+The bytes a step must pull from memory outside the L2 cache: weights it touches plus state it reads and writes.
+_Avoid_: memory traffic, I/O
+
+**Streaming time**:
+Streamed bytes divided by the practical bandwidth.
+
+**Step residual**:
+The part of a step's wall time that is not streaming time: launch gaps, compute-bound math, synchronisation and host work.
+_Avoid_: overhead (too vague), ρ (the study's per-row symbol; we always state the unit)
+
+**Effective bandwidth**:
+The bytes a kernel reads divided by its measured wall time, launch included.
+
+**Weight-stationary kernel**:
+A kernel that reads every weight byte of its tensor exactly once per call and applies it to all rows of the window in that single pass.
+
+**Cold start**:
+The interval from process `exec` to the first moment `/healthz` reports ready, with the artifact already resident in the page cache.
+_Avoid_: boot time, load time, warm-up
+
+**Cold-disk start**:
+A cold start with the artifact absent from the page cache; reported, never gated.
+
+**Cold prefill**:
+A prefill that finds no usable prefix in the prefix cache.
+
+**TTFT**:
+Time from a request being accepted to its first streamed token.
+
+**ITL**:
+Time between two consecutive streamed chunks of one response.
+_Avoid_: token latency (a chunk can carry up to 1 + K tokens)
+
+**Warm pass**:
+A benchmark repetition of a prompt whose prefix is already in the prefix cache.
+
+**c1**:
+Exactly one request being generated at any instant. `c2` is two. Version 1 of sparkplug is strictly c1.
+_Avoid_: single-threaded, batch size 1, concurrency level
+
+---
+
+## Model
+
+**NemoChonk-Nano**:
+The target model of version 1, `NemoChonk-Nano-95B-A7B`: 40 blocks, 512 routed experts per MoE layer, 262,144-token vocabulary.
+_Avoid_: ML5, Mistral 5 Nano, the model (when another architecture could be meant)
+
+**Sublayer**:
+One character of the checkpoint's 72-character hybrid layer pattern; the unit the checkpoint numbers its tensors by.
+_Avoid_: layer (ambiguous)
+
+**Block**:
+One mixer plus the feed-forward sublayer that follows it, if any; the unit the runtime numbers by (0–39).
+_Avoid_: layer, decoder layer
+
+**Mixer**:
+The sequence-mixing half of a block: either a GDP mixer or a DSA mixer.
+_Avoid_: attention (only the DSA mixer attends)
+
+**GDP mixer**:
+A Gated DeltaProduct mixer: a recurrent sequence mixer whose whole memory of the past is a fixed-size matrix state per head (pattern character `M`).
+_Avoid_: Mamba layer, linear attention, RNN layer
+
+**DSA mixer**:
+A sparse multi-query attention mixer whose attended positions are chosen per token by an indexer (pattern character `*`).
+_Avoid_: full attention, SMQA layer, attention layer
+
+**Sparse MQA**:
+The attention computation inside a DSA mixer: 16 query heads share one key/value head and attend only to the selected positions.
+
+**Indexer**:
+The small scoring network of a DSA mixer that ranks all earlier positions for the current token and selects the top 2,048.
+_Avoid_: retriever, selector
+
+**Indexer key**:
+The per-position vector the indexer scores against.
+
+**FFN**:
+The feed-forward half of a block: a dense MLP, a latent MoE, or absent.
+
+**Dense MLP**:
+A plain two-matrix FFN with a clamped ReLU² activation (pattern character `-`); four blocks have one.
+
+**Latent MoE**:
+The mixture-of-experts FFN (pattern character `E`): the residual is projected to a 768-wide latent, routed experts act there, and the result is projected back and added to a shared expert's output. 28 blocks have one.
+_Avoid_: MoE layer (acceptable only where no other MoE exists), sparse FFN
+
+**Routed expert**:
+One of the 512 small two-matrix networks of a latent MoE, of which at most 10 run for a given token.
+_Avoid_: expert (when the shared expert could be meant)
+
+**Shared expert**:
+The single always-on two-matrix network of a latent MoE that runs for every token at full width.
+
+**Shortcut**:
+The normalized pre-mixer residual read that feeds a latent MoE's router and latent projection.
+
+**Router**:
+The part of a latent MoE that scores the 512 routed experts for a token and selects and weights them.
+_Avoid_: gate (the gate is the router's weight matrix)
+
+**Route**:
+One (token, routed expert, weight) triple produced by the router.
+
+**Active k**:
+The number of routes a token keeps after adaptive pruning; at most 10.
+_Avoid_: top-k (that is the fixed 10 before pruning)
+
+**Adaptive pruning**:
+Dropping a token's weakest routes once the stronger ones hold enough of the routing mass.
+
+**Clamped ReLU²**:
+The FFN activation `relu(16·tanh(x/16))²`.
+_Avoid_: squared ReLU (omits the clamp), activation
+
+**Wide residual**:
+The model's residual state: three parallel 3,072-wide streams per token that sublayers read as a learned mix and write with learned gains and retention.
+_Avoid_: hidden state, residual stream (singular)
+
+**Stream** (residual):
+One of the three 3,072-wide vectors of the wide residual. Always qualified ("residual stream") where CUDA streams could be meant.
+
+**Trunk**:
+All 40 blocks, excluding embeddings, LM head and MTP drafter.
+_Avoid_: backbone, body
+
+**Dense trunk**:
+Every trunk weight that is read for every token regardless of routing: everything except routed experts.
+
+**LM head**:
+The 262,144 × 3,072 output matrix that turns the final hidden vector into logits.
+_Avoid_: unembedding, output layer, classifier
+
+**MTP drafter**:
+The model's built-in one-block draft network that proposes the next tokens from the trunk's final hidden vector.
+_Avoid_: draft model, speculator, assistant model
+
+**Draft head**:
+The reduced LM head the MTP drafter uses, restricted to the shortlist.
+
+**Shortlist**:
+The fixed, sorted list of token ids the draft head can propose.
+
+**NoPE**:
+The property that the model uses no positional encoding of any kind.
+
+---
+
+## Quantization and the artifact
+
+**bpw**:
+Stored bits per weight, scales and zero points included.
+
+**Recipe**:
+A named assignment of one tensor format to every weight of a model. Version 1 defines `w25-int4-mxfp8` (default) and `mxfp4`.
+_Avoid_: quantization config, scheme, profile
+
+**W25**:
+The 2.25 bpw routed-expert format: weights rotated by a 64-point Hadamard transform, quantized to four non-uniform levels, with one FP16 scale per 64 weights.
+_Avoid_: 2-bit, Q2 (reserved for the LM-head screen), WHT format
+
+**WHT64 rotation**:
+The fixed signed 64-point Walsh–Hadamard transform applied to an expert's input in blocks of 64 so that it meets W25 weights in their rotated basis.
+
+**INT4-g32**:
+The 4.625 bpw asymmetric 4-bit format with one scale and one zero point per 32 input columns of a row.
+_Avoid_: INT4 (without the group size, when precision matters), W4
+
+**MXFP8**:
+The 8.25 bpw format of FP8 E4M3 values with one power-of-two scale per 32 input columns of a row.
+
+**MXFP4**:
+The 4.25 bpw format of FP4 E2M1 values with one power-of-two scale per 32 input columns of a row; the checkpoint's native routed-expert format.
+
+**Q2 screen**:
+A 2.5 bpw approximation of the LM head used only to find the few vocabulary rows worth scoring exactly.
+_Avoid_: Q2 head, approximate head
+
+**Rescore**:
+Recomputing the exact INT4-g32 logits of the rows the Q2 screen kept.
+
+**Artifact**:
+One `.splug` file: a complete, self-describing, memory-mappable model for one architecture and one recipe.
+_Avoid_: checkpoint (that is the upstream SafeTensors input), model file, weights file, bundle
+
+**Checkpoint**:
+(1) The upstream SafeTensors distribution of the model, input to the converter. (2) A GDP checkpoint — always written in full where the two could be confused.
+
+**Section**:
+A 2 MiB-aligned contiguous range of an artifact holding tensors that are loaded and advised as a unit.
+_Avoid_: segment, chunk, shard (a shard is an upstream SafeTensors file)
+
+**Tile**:
+Sixteen consecutive output rows of a matrix stored in the element order a tensor-core instruction consumes.
+_Avoid_: block (reserved for model blocks and CUDA thread blocks), chunk
+
+**Tensor descriptor**:
+The fixed 128-byte record that tells a loader where one tensor is, how it is encoded and how to check it.
+
+**Residency tier**:
+One of the ways an artifact's bytes become readable by the GPU: registered zero-copy, pageable zero-copy, pinned copy, or device copy.
+_Avoid_: load mode, backend
+
+**Converter**:
+The module behind `sparkplug convert` that turns a checkpoint (plus a W25 expert file and a shortlist) into an artifact.
+
+---
+
+## Runtime
+
+**Engine**:
+The module that owns one loaded artifact, its state and the GPU, and turns a generation request into a stream of tokens.
+_Avoid_: runtime, model runner, executor, worker
+
+**Request**:
+One call to generate: a token prompt, sampling parameters and limits.
+
+**Turn**:
+One request seen as a step of a longer conversation whose earlier part is likely in the prefix cache.
+
+**Prefill**:
+Running the trunk over prompt tokens that are not yet in state, producing state but no sampled tokens until the last one.
+_Avoid_: prompt processing, encode
+
+**Step**:
+One trunk pass during decode over a window, followed by head, sampling, verification and drafting. One step emits 1 to 1 + K tokens.
+_Avoid_: iteration, forward, tick
+
+**Row**:
+One token position's vector travelling through a pass. A decode step has 1 + K rows.
+_Avoid_: batch element, sequence (rows of a c1 step all belong to one sequence)
+
+**Window**:
+The rows of one decode step: the last emitted token followed by the K draft tokens.
+
+**K**:
+The number of draft tokens per step (0, 1 or 2; default 2).
+_Avoid_: MTP depth (the checkpoint's `depth` field means something else), speculative length
+
+**Draft**:
+A token proposed by the MTP drafter for a future position.
+_Avoid_: speculative token, guess
+
+**Verification**:
+Deciding, row by row, whether the token sampled from the trunk's distribution equals the draft that was fed to the next row.
+
+**Acceptance rate**:
+Accepted drafts divided by proposed drafts.
+
+**Emitted token**:
+A token that has been sampled from the trunk's own distribution and is final.
+_Avoid_: output token, generated token (ambiguous with drafts)
+
+**Exact decode**:
+Decode in which every emitted token is sampled from the trunk's full-precision-of-recipe logits with K = 0 and no Q2 screen.
+
+**Eager mode**:
+Executing a step by launching each kernel individually from the host.
+
+**Step graph**:
+One CUDA Graph that contains an entire decode step, from embedding the window to writing the next drafts.
+_Avoid_: full graph, captured graph, compiled step
+
+**Step control block**:
+The small fixed-layout record in unified memory through which the host and a step graph exchange positions, token ids, sampling parameters, counters and results.
+_Avoid_: step args, context struct
+
+**Kernel family**:
+One `.cu` translation unit and the one launcher that fronts it; the unit of the kernel inventory (K01–K14).
+_Avoid_: op, primitive, kernel (alone, when the family is meant)
+
+**Entry point**:
+One `__global__` CUDA function inside a kernel family.
+
+**Launcher**:
+The one `extern "C"` function of a kernel family that enqueues its entry points on a CUDA stream.
+
+**Backend**:
+An adapter that executes launcher calls: the CUDA backend on the GPU, the reference backend on the CPU.
+
+**Reference backend**:
+The slow, scalar, CPU-only backend that defines the expected numerical result of every kernel family.
+_Avoid_: CPU fallback (it is a test oracle, not a serving path), emulator
+
+**Sampler**:
+The module that turns a row of logits and sampling parameters into one token id.
+
+---
+
+## State and the prefix cache
+
+**Slot**:
+The complete, independent state of one sequence: its KV arena, GDP state, checkpoints and token history.
+_Avoid_: session, context, cache entry, sequence state
+
+**KV arena**:
+A slot's contiguous, position-indexed store of KV rows and indexer keys for every DSA mixer and the MTP drafter.
+_Avoid_: KV cache (reserved for casual prose), block pool, paged cache
+
+**KV row**:
+The 528-byte FP8 key-and-value record of one position in one DSA mixer.
+
+**GDP state**:
+For one GDP mixer: the recurrent matrix state of its 24 heads plus its conv window.
+_Avoid_: mamba state, hidden state, RNN state
+
+**Conv window**:
+The three most recent raw pre-convolution inputs a GDP mixer needs to continue its causal convolution.
+
+**State ring**:
+The small set of per-row GDP state copies a step writes so that any accepted prefix of the window can become the committed state.
+
+**Commit**:
+Making the state after the last emitted token the slot's current state.
+
+**Rollback**:
+Discarding the state of rejected draft rows; for the KV arena this is a length truncation.
+
+**GDP checkpoint**:
+A saved copy of every GDP mixer's GDP state at one position.
+_Avoid_: snapshot, mamba checkpoint, state block
+
+**Checkpoint grid**:
+The positions at which a GDP checkpoint may exist: multiples of 64 tokens.
+
+**Anchor**:
+A GDP checkpoint kept at a coarse fixed interval so that deep rewinds stay cheap.
+
+**Turn checkpoint**:
+The GDP checkpoint at the last grid position at or before the end of a prompt or of a response.
+
+**Prefix cache**:
+The set of slots kept after their requests finish so that a later request sharing a token prefix can resume instead of recompute.
+_Avoid_: KV cache, session cache, context cache
+
+**Prefix hit**:
+A request whose prompt shares a non-empty token prefix with a slot.
+
+**Restore point**:
+The grid position a prefix hit resumes from: the latest GDP checkpoint not beyond the shared prefix.
+
+**Tail recompute**:
+The tokens between the restore point and the end of the prompt, which must be prefilled again.
+
+---
+
+## Serving
+
+**FIFO queue**:
+The ordered list of accepted requests waiting for the single active position.
+_Avoid_: scheduler, batcher
+
+**Active request**:
+The one request the engine is currently prefilling or decoding.
+
+**Reasoning**:
+Text the model emits between `[THINK]` and `[/THINK]`, returned separately from content.
+_Avoid_: thinking (in field names), chain of thought
+
+**Tool call**:
+A function invocation the model emits as `[TOOL_CALLS]name[ARGS]{json}`, returned as a structured object.
+
+**Tekken**:
+The model's tokenizer: a byte-pair encoding over 261,144 byte-string tokens plus 1,000 special tokens.
+
+---
+
+## Verification
+
+**Baseline**:
+vLLM at commit `f3884eb` serving the same model with W25 routed experts ("vLLM W25 v3"), as measured on Spark A.
+_Avoid_: production, vLLM (unqualified), the old stack
+
+**Parity**:
+Agreement, within a stated tolerance, between sparkplug and a reference on the same inputs.
+
+**Kernel parity**:
+Parity between the CUDA backend and the reference backend for one kernel family.
+
+**Model parity**:
+Parity between sparkplug's exact decode and the baseline's logits on teacher-forced token sequences.
+
+**Quality parity**:
+Task accuracy that is statistically indistinguishable from the baseline on the agreed suites.
+
+**Gate**:
+A numbered, measurable pass/fail criterion that a milestone must meet to exit.
+_Avoid_: goal, target (targets are aspirations; gates are binding)
+
+**`[MEASURED]`**:
+A number read from a file or instrument on Spark A; always followed by its source.
+
+**`[ESTIMATE]`**:
+A projection derived from measured numbers; always followed by its derivation.
+
+**`[ASSUMPTION]`**:
+A fact relied upon but read from no source and not yet measured.
+
+**`[UNVERIFIED]`**:
+A behaviour of the GB10 or CUDA that the design depends on and that could not be probed while this specification was written, because the GPU was busy.
+
+---
+
+## Flagged ambiguities
+
+- "layer" is banned without qualification: say **sublayer** (checkpoint numbering, 0–71) or **block** (runtime numbering, 0–39). The MTP drafter's block is "block 40" only in baseline logs; we call it the **MTP block**.
+- "checkpoint" means the upstream SafeTensors distribution unless it is preceded by "GDP".
+- "Q2" always refers to the LM-head screen format; the 2-bit codes of W25 are "W25 codes".
+- "cache" alone is banned: say **prefix cache**, **KV arena**, **page cache** or **L2 cache**.
+- "stream" alone means a CUDA stream in runtime text and a residual stream in model text; qualify it wherever both appear.
+- "depth" is never used for K: `params.json` has `mtp.depth = 3` while the baseline and sparkplug run K = 2.

@@ -1,0 +1,588 @@
+# sparkplug — CUDA kernel inventory for `sm_121a`
+
+Status: specification, implementation-ready. Date: 2026-12-20.
+Vocabulary: [GLOSSARY.md](GLOSSARY.md). Byte layouts: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md). How the
+host drives these kernels: [ARCHITECTURE.md](ARCHITECTURE.md) §5–§8. Source tags (`[STUDY §n]`,
+`[WT:path]`, `[SCU:path]`, `[CKPT]`, `[TOOL]`, `[ESTIMATE]`, `[ASSUMPTION]`, `[UNVERIFIED]`) are defined
+in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
+
+**Exact count: 14 kernel families (K01–K14) = 14 `.cu` files = 14 launchers, containing 30 `__global__`
+entry points.**
+
+---
+
+## 1. Target and ground rules
+
+### 1.1 Device facts used for sizing
+
+| Fact | Value | Source |
+|---|---|---|
+| Compute capability | `sm_121a` | `[WT:w25/Makefile]` (`nvcc -arch=sm_121a -O3`) |
+| Peak / practical / conservative bandwidth | 273 / 225 / 200 GB/s | `[SCU:ARCHITECTURE.md:44-45]`, used by `[STUDY §1.7]` |
+| L2 cache | 24 MiB | `[SCU:ARCHITECTURE.md:5]` |
+| Streaming multiprocessors | 48 | `[SCU:src/kernels_mxfp4.cuh:619]` (comment "384 CTAs = 8× 48 SMs"); not read from the device |
+| Register file per SM | 65,536 | `[ASSUMPTION]`, consistent with compiled register caps `[STUDY §1.2]`; not read from the device |
+| Proven tensor-core instruction | `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` | `[WT:vllm/models/mistral/mistral_large5/nvidia/q2_head/screen.cu]` |
+| CUDA toolkit | 13.0 (`CUDART_VERSION 13000`) | `[MEASURED: /usr/local/cuda/include]` |
+
+### 1.2 Rules every kernel obeys
+
+1. **Graph-capturable.** No host synchronisation, no allocation, no host-side branching on device data.
+   Shapes, grids and pointers are fixed at capture. Everything that varies between steps (positions, token
+   ids, sampling parameters, accepted-row index, context length) is read from the **step control block**
+   or from device buffers.
+2. **One launcher per family.** `SpkStatus spk_k_<family>(SpkRt*, const Spk<Family>Args*)` enqueues the
+   family's entry points on the runtime's stream and returns. The same call is used in eager mode, under graph
+   capture and by the reference backend.
+3. **Weight-stationary decode.** A decode kernel reads each weight byte once and applies it to all rows
+   of the window (at most 8) in the same pass. This is why K = 2 costs the dense trunk once, not three times.
+4. **Dtype placement mirrors the baseline** so that parity differences come only from summation order and
+   tensor-core operand conversion: residual streams and inter-kernel activations are BF16; accumulation is
+   FP32; router logits, GDP gates and recurrent state, attention scores and LM-head logits are FP32
+   (`unemb_logits_in_fp32 = true` `[CKPT]`); the W25 path uses FP16 for the rotated latent and hidden and
+   FP32 for per-route outputs, as W25 v3 does `[WT:w25/binding.cpp]`.
+5. **Clamped ReLU² follows the baseline per site.** Dense MLP and shared experts round the clamped value
+   to BF16 before squaring (vLLM `clamped_relu2`, `[WT:…/nvidia/moe.py]`); routed experts stay in FP32
+   (`c = 16·tanhf(x/16); r = max(c, 0); r·r`), as the W25 kernels do `[SCU:src/kernels_mxfp4_w25.cuh]`.
+6. **Register budget.** Streaming kernels target at most 64 registers per thread with
+   `__launch_bounds__(256, 4)` (or `(128, 8)`), so that a full wave is resident:
+   4 blocks × 256 threads × 64 = 65,536 `[ESTIMATE: under the register-file assumption]`. The baseline's
+   m16 kernels compiled to 128 and 122 registers and ran as two waves `[STUDY §1.2]`; that is the mistake
+   this rule exists to avoid.
+7. **No positional encoding.** The model is NoPE (`"nope": "nope"`, `dsa.rope_head_dim = 0` `[CKPT: params.json]`).
+   There is **no RoPE kernel**; the "fused RMSNorm / RoPE / ReLU²" item of the brief is realised as K02
+   (RMSNorm fused with the wide-residual read and write) plus activation epilogues in K03, K04, K06, K07, K08.
+
+### 1.3 Launch cost model
+
+`[STUDY §1.3]` measured the baseline W25 path at M = 1 as 59.61 µs for 10.6 MB over 5 launches
+(178 GB/s effective). Streaming 10.6 MB at 225 GB/s takes 47.1 µs; the remaining 12.5 µs over 5 launches is
+**2.5 µs per kernel** of non-streaming cost (launch gap, ramp, tail) `[ESTIMATE: (59.61 − 10.6 MB ÷ 225 GB/s) ÷ 5]`.
+Check against a second measured point: M = 3 is 150.18 µs at 208 GB/s effective, i.e. 31.2 MB; the model
+gives 31.2 MB ÷ 225 GB/s + 5 × 2.5 µs = 151.3 µs (+0.7%). Every time projection below uses
+`time = streamed bytes ÷ bandwidth + 2.5 µs × launches`.
+
+---
+
+## 2. Inventory
+
+| ID | Family / file / launcher | Entry points | Purpose |
+|---|---|---|---|
+| K01 | `embed_gather` | `embed_gather` | Token ids → embedding rows → initial wide residual |
+| K02 | `resid_norm` | `resid_norm` | Wide-residual write, read mix and RMSNorm, fused |
+| K03 | `linear_decode` | `linear_decode_int4`, `linear_decode_mxfp8`, `linear_decode_bf16` | Weight-stationary dense linear for windows of ≤ 8 rows |
+| K04 | `linear_prefill` | `linear_prefill_int4`, `linear_prefill_mxfp8`, `linear_prefill_bf16` | Tensor-core dense linear for up to 8,192 rows |
+| K05 | `router_topk` | `router_gate`, `router_select` | Router scores, top-10, adaptive pruning, weights, route grouping |
+| K06 | `w25_decode` | `w25_w1`, `w25_w2`, `w25_reduce_norm` | W25 routed experts for ≤ 16 rows |
+| K07 | `w25_prefill` | `w25_mm_w1`, `w25_mm_w2` | W25 routed experts, single-chunk tensor-core path |
+| K08 | `mxfp4_moe` | `mxfp4_w1`, `mxfp4_w2`, `mxfp4_mm_w1`, `mxfp4_mm_w2` | MXFP4 routed experts (MTP drafter; trunk in recipe `mxfp4`) |
+| K09 | `gdp_decode` | `gdp_decode` | GDP conv, gates, delta-product recurrence, gated norm, state-ring write |
+| K10 | `gdp_prefill` | `gdp_prefill_prep`, `gdp_prefill_scan` | GDP over a prompt; GDP checkpoint emission on the 64-token grid |
+| K11 | `dsa_index` | `dsa_append`, `dsa_index_topk` | KV-row and indexer-key append; indexer scoring and top-2,048 |
+| K12 | `smqa_attend` | `smqa_attend` | Sparse MQA over the selected FP8 KV rows |
+| K13 | `head_screen` | `head_q2_screen`, `head_int4_rescore`, `head_int4_full` | LM head: Q2 screen + exact rescore, or full INT4-g32; draft head |
+| K14 | `sample_verify` | `sample_rows`, `verify_commit` | In-graph sampling, verification, commit bookkeeping |
+
+Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
+
+Row counts: `M` is the number of rows in a pass. In a decode step `M = 1 + K ≤ 3` in version 1; decode
+kernels are written for `M ≤ 8` (one `n8` tensor-core operand) so that future c2 fits without new kernels.
+In prefill `M ≤ 8,192` (`max_prefill_rows`, the baseline's `--max-num-batched-tokens 8192` `[STUDY §4.4]`).
+
+---
+
+## 3. Kernel specifications
+
+Bytes are per decode step at c1, K = 2 (M = 3), recipe `w25-int4-mxfp8`, from `[TOOL]` unless marked.
+Times are `bytes ÷ bandwidth`, launch cost excluded, all `[ESTIMATE]`.
+
+### K01 `embed_gather`
+
+| | |
+|---|---|
+| Inputs | `ids: u32[M]` (step control block or prefill id buffer); `EMBED_TOK` BF16 [262144, 3072] |
+| Outputs | wide residual BF16 [M, 3, 3072] (each stream = the embedding row — the model's initialisation); optionally a plain copy BF16 [M, 3072] (drafter input) |
+| Grid / block | `<<<ceil(M·3072 / 2048), 256>>>`; each thread moves 8 elements with one 16-byte load |
+| Registers / shared | < 32 / none |
+| Bytes | 3 × 6,144 = 18,432 read; 55,296 written |
+| Notes | Rows are gathered, so the EMBED section is advised `MADV_RANDOM`. Prefill, M = 8,192: 50.3 MB read, 151.0 MB written. |
+
+### K02 `resid_norm`
+
+Realises every interaction with the wide residual `[WT:…/nvidia/wide_residual.py, model.py]`. One entry
+point with an operation mask:
+
+- `WRITE`: `stream_s ← stream_s · (1 − 0.1·σ(−retention_logit_s)) + 2·σ(write_logit_s) · update` for
+  `s = 0, 1, 2` (`max_forget = 0.1`, `[CKPT: params.json residual.wide_residual]`).
+- `READ_A`: `mix = Σ_s σ(read_logit_s) · stream_s`; `out = mix · rsqrt(mean(mix²) + 1e-5) · weight`.
+- `READ_B`: a second read with its own logits and weight from the same (pre-write) streams — the
+  **shortcut** read of a latent MoE block.
+- `PLAIN`: RMSNorm of a plain [M, 3072] input (drafter norms).
+
+The trunk never launches a write by itself: block *b*'s FFN update is written by the same launch that
+performs block *b+1*'s mixer read, and a mixer's update by the launch that performs its FFN read. Both
+reads of a MoE block's first launch (mixer read and shortcut read) use the streams *before* the mixer
+write, as the baseline does.
+
+| | |
+|---|---|
+| Inputs | streams BF16 [M, 3, 3072]; `update` BF16 [M, 3072]; logits and norm weights (pre-widened f32 constants) |
+| Outputs | streams (in place); `out_a`, `out_b` BF16 [M, 3072] |
+| Arithmetic | FP32 inside; BF16 round-to-nearest-even on store |
+| Grid / block | `<<<M, 256>>>`: one block per row, 12 columns per thread, warp-shuffle + 8-float shared reduction for the mean |
+| Registers / shared | < 32 / 64 B |
+| Bytes | ≈ 49 KB per row per launch (read 18,432 + 6,144; write 18,432 + 6,144), +6,144 with `READ_B`; L2-resident in decode |
+| Launches per step | 73 in the trunk (40 mixer reads + 32 FFN reads + 1 final readout) |
+| Prefill | 73 × 49,152 + 28 × 6,144 = 3.76 MB per token → 30.8 GB for 8,192 tokens, 137 ms at 225 GB/s `[ESTIMATE]`. The wide residual makes this traffic inherent; fusing write and read is what keeps it at one read and one write of the streams per sublayer. |
+
+### K03 `linear_decode`
+
+The workhorse of decode: 2,086.6 MB of the 2,204.4 MB dense trunk pass through it every step.
+
+| | |
+|---|---|
+| Inputs | `x` BF16 [M, K] (converted to FP16 operands; exact for magnitudes ≥ 2⁻¹⁴); weights `INT4G32_T16`, `MXFP8_T16` or `RAW_BF16` |
+| Outputs | `y` [M, N], dtype and post-processing chosen by `epilogue` |
+| Epilogues | `NONE` (BF16); `CLAMPED_RELU2_BF16`; `ADD_BF16` (`y += other`, used to sum shared and routed FFN outputs into one update); `WHT64_HALF` (rotate in 64-blocks and store FP16 — the latent projection feeding W25, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.5); `F32` |
+| Method | One warp owns one tile (16 output rows) for a contiguous range of groups. Per k-step: load the lane's code word (INT4: one `u32`, 8 nibbles; MXFP8: 8 bytes), convert to an FP16 A fragment in registers (INT4: `code − zp` as small integers; MXFP8: E4M3 → FP16, exact), one `mma m16n8k16` against the activation B fragment, FP32 accumulate. After each group of 32 columns: `total += scale[row, g] · group_acc` in FP32 (INT4: BF16 scale; MXFP8: `2^(e−127)`), reset `group_acc`. Weights are never staged in shared memory. Activations are staged in shared memory in windows of at most 512 columns, as `screen.cu` does. |
+| K-split | For matrices with few rows, `ksplit ∈ {1,2,4,8}` warps share one tile, each covering `K/ksplit` columns, combined by an in-block FP32 reduction, so that enough warps stream concurrently. |
+| Grid / block | `<<<tiles · ksplit / 8, 256>>>` (table below) |
+| Registers / shared | ≤ 64 / ≤ 8,192 B activations + 4,096 B reduction |
+| Parity note | The baseline's reference path forms `(code − zp)·scale` in BF16 per weight; sparkplug applies the scale to an exact integer partial sum in FP32. The two differ only by BF16 rounding of products. |
+
+Launch plan (design starting point, tuned in M2):
+
+| Tensor | N | K | Tiles | `ksplit` | Warps | Blocks | Bytes per launch |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gdp.wqkv_gate` | 18,432 | 3,072 | 1,152 | 1 | 1,152 | 144 | 32,735,232 |
+| `gdp.o_proj` | 3,072 | 1,536 | 192 | 8 | 1,536 | 192 | 2,727,936 |
+| `mlp.w1` | 12,288 | 3,072 | 768 | 2 | 1,536 | 192 | 21,823,488 |
+| `mlp.w2` | 3,072 | 12,288 | 192 | 8 | 1,536 | 192 | 21,823,488 |
+| `moe.shared.w1` | 4,096 | 3,072 | 256 | 4 | 1,024 | 128 | 7,274,496 |
+| `moe.shared.w2` | 3,072 | 4,096 | 192 | 8 | 1,536 | 192 | 7,274,496 |
+| `dsa.qkv_proj` | 4,608 | 3,072 | 288 | 4 | 1,152 | 144 | 14,598,144 |
+| `dsa.o_proj` | 3,072 | 4,096 | 192 | 8 | 1,536 | 192 | 12,976,128 |
+| `dsa.indexer.wq_b` | 512 | 3,072 | 32 | 8 | 256 | 32 | 1,622,016 |
+| `moe.latent_down` | 768 | 3,072 | 48 | 8 | 384 | 48 | 2,433,024 |
+| `moe.latent_up` | 3,072 | 768 | 192 | 8 | 1,536 | 192 | 2,433,024 |
+| `mtp.eagle` | 3,072 | 6,144 | 192 | 8 | 1,536 | 192 | 10,911,744 |
+
+192 blocks of 256 threads is one resident wave at ≤ 64 registers (4 per SM × 48 SMs) `[ESTIMATE]`.
+
+**Per step:** INT4-g32 1,716.8 MB (GDP 1,134.8 + dense MLP 174.6 + shared experts 407.4) and MXFP8
+369.8 MB (DSA 233.6 + latent 136.2) = **2,086.6 MB → 9.27 ms at 225 GB/s, 7.64 ms at 273 GB/s**.
+
+### K04 `linear_prefill`
+
+| | |
+|---|---|
+| Inputs / outputs | as K03 with `M ≤ 8,192`; same epilogues |
+| Method | Compute-bound tensor-core GEMM with **register-resident dequantisation**: the tile order of [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.2 makes a lane's load its A fragment, so no decoded weights pass through shared memory. This is the pattern `[STUDY §1.6]` recommends ("register-resident MMA") after finding that W25 v3's shared-memory decode costs two barriers per 64-column step. |
+| Blocking | Rows are processed in M-blocks of 2,048 so that the activation slab stays in L2 (2,048 × 3,072 × 2 B = 12.6 MB < 24 MiB) `[ESTIMATE]`; weights are streamed once per M-block (4 times for 8,192 rows). |
+| Grid / block | `<<<dim3(N/64, M_block/64), 256>>>`: a block computes 64 output rows × 64 input rows; 8 warps × (16 × 8) accumulators × 4 passes |
+| Registers / shared | ≤ 64 / 64 rows × 512 columns × 2 B = 65,536 B of staged activations |
+| Roofline | Compute. Dense trunk multiply-accumulates per token: 3,384,901,632 `[TOOL]`. |
+
+### K05 `router_topk`
+
+Semantics transcribed from `[WT:vllm/models/mistral/mistral_large5/nvidia/moe.py]`:
+
+1. `logit = gate · x_shortcut` in FP32 (`x_shortcut` is the shortcut read).
+2. `key = σ(logit) + bias` (`router_bias_space = "score"`); take the 10 largest keys (`num_experts_per_tok = 10` `[CKPT]`).
+3. `w = σ(logit)` (unbiased) for the selected experts.
+4. **Adaptive pruning** (when enabled for the block): order the selected routes by `w` descending; keep
+   route of rank `i` if `i < min_k` or the normalised mass of the routes before it is `< cum_mass`;
+   pruned routes get id −1 and weight 0.
+5. Renormalise kept weights to sum 1 and multiply by `routed_scale = 3.16` `[CKPT]`.
+6. Group routes by expert across the window (deduplication): for every distinct expert, the list of
+   (row, slot, weight). This is the baseline's `group_routes<<<1,512>>>`, which drops ids ≥ 512 and zero
+   weights `[WT:w25/kernel.cu:23-38]`.
+
+Baseline pruning configuration, reproduced by default: `min_k = 6`, `cum_mass = 0.90`; because of the
+exclude-list index mismatch documented in `[STUDY §3.6]`, the baseline leaves only block 27 unpruned, and
+so does sparkplug's default (`router.unpruned_blocks = [27]`). The MTP block is never pruned. Measured
+mean **active k**: 8.46 `[STUDY §3.6]`.
+
+| Entry point | Grid / block | Inputs → outputs | Bytes |
+|---|---|---|---:|
+| `router_gate` (decode) | `<<<64, 256>>>`: one warp per expert row, FP32 FMA | `x` BF16 [M, 3072], `MOE_GATE` BF16 [512, 3072] → `logits` f32 [M, 512] | 3,145,728 |
+| `router_select` | decode `<<<1, 512>>>`; prefill `<<<ceil(M/64), 512>>>` + one grouping block | `logits`, `MOE_ROUTER_BIAS` → `ids` i32 [M, 10], `w` f32 [M, 10], `Groups` | — |
+
+`Groups` has the baseline's shape `[WT:w25/kernel.cu]`: `limit = 512 + rows·10/16` expert entries and
+`slots = 512·32 + rows·10` route entries (`int size, expert[limit], count[limit], token[slots], slot[slots];
+float weight[slots]`); 1,224,708 B at 8,192 rows.
+In prefill the logits come from `linear_prefill_bf16`. Selection is exact integer logic: given identical
+logits, the reference backend must produce identical ids. **Per step:** 28 gates = 88.1 MB → 0.39 ms at
+225 GB/s.
+
+### K06 `w25_decode`
+
+A port of the baseline's decode path `[WT:w25/kernel.cu]`
+(`moe_q2nl_w1_dedup_m16_h2_kernel<4,2,128,true,false><<<384,128>>>`,
+`moe_q2nl_w2_dedup_m16_noatomic_h2_kernel<2,128,false><<<384,128>>>`) with three changes: the input
+rotation is the `WHT64_HALF` epilogue of the latent projection (one launch fewer), the slot reduction is
+fused with the latent RMSNorm, and the register cap is halved.
+
+| Entry point | Does | Grid / block |
+|---|---|---|
+| `w25_w1` | for each distinct expert: `h = clamped_relu2(Ŵ1_rot · a) · 0.25`, then WHT64 of `h` in 64 blocks, stored FP16 | `<<<384, 128>>>` persistent grid, work items = (expert, 4-row group) |
+| `w25_w2` | for each route: `y = (Ŵ2_rot · h) · w · 4`, FP32, no atomics | `<<<384, 128>>>` (288 when M ≤ 8, as spark.cu) |
+| `w25_reduce_norm` | `out[row] = RMSNorm_768(Σ_slots y)` with `MOE_LATENT_NORM`, BF16 | `<<<dim3(3, M), 256>>>` |
+
+| | |
+|---|---|
+| Inputs | `a` FP16 [M, 768]; `Groups`; `MOE_EXPERTS` (`W25Q2`), addressed as `base + e·1,769,472 + sub_offsets[i]` |
+| Scratch | `h` FP16 [M, 10, 4096]; `y` f32 [M, 10, 768] |
+| Arithmetic | codes → FP16 pairs by byte permutation; in-group dot in FP16; `fmaf` with the FP16 scale into FP32 `[SCU:src/kernels_mxfp4_w25.cuh]` |
+| Registers / shared | target ≤ 64 with `__launch_bounds__(128, 8)`; the baseline compiled to 128 (W1) and 122 (W2) under `__launch_bounds__(128, 4)` `[STUDY §1.2]` |
+| Small-M paths | M = 1: dedicated kernels on grids `(64, 10)` and `(48, 10)`; M = 2–4: dedup-by-4 on 384 / 288 blocks; M ≥ 5: m16 — the dispatch of `[SCU]`, which the vLLM port lacks. `[STUDY §1.7]` values this at −0.4 ms per step. A c1, K = 2 step is M = 3. |
+| Measured baseline | effective 178 GB/s at M = 1 (59.61 µs), 208 at M = 3 (150.18 µs), 226 at M = 12 (526.37 µs) per layer `[STUDY §1.3]` |
+| Bytes | 28 × 22.18 distinct experts × 1,769,472 = **1,098.9 MB → 4.88 ms at 225 GB/s, 4.03 ms at 273 GB/s**. Distinct experts follow the study's occupancy model, 92·(1 − e^(−8.46·M/92)) `[STUDY §2.3]`. |
+
+### K07 `w25_prefill`
+
+A port of `grouped_mm<Down, Tiles>` `[WT:w25/prefill.cuh]`: per 64-column step, stage inputs with 16-byte
+copies, load one `u64` of codes and one scale per lane, decode with
+`sel = ((v >> 2l) & 0x303) * 0x22 + 0x1010; __byte_perm(0xb73fbe0b, 0x3e0b373f, sel)`, multiply by the
+scale (`__hmul2`), WMMA `m16n16k16` with FP32 accumulation. Epilogues: W1 →
+`clamped_relu2(acc, 16) · 0.25` then WHT64, FP16; W2 → `acc · route_weight · 4`.
+
+| | |
+|---|---|
+| Dispatch | M < 256 → K06; 256 ≤ M < 1,536 → 16 routes per group; M ≥ 1,536 → 32 routes per group with grids `dim3(64, 512)` (W1) and `dim3(12, 512)` (W2), 128 threads `[WT:w25/kernel.cu]` |
+| Registers / shared | 40–64 registers; 15,616 B and 22,016 B shared `[STUDY §1.2]` |
+| **`kChunkRows = 8192`** | The baseline uses `kChunkRows = 3200` and `kGroupBytes = 640000` `[WT:w25/launch.h]`, so a prompt of more than 3,200 rows re-streams every latent MoE's weights once per chunk. Measured: +3.13 ms per extra chunk per layer; fit `T ≈ 4.03 ms × chunks + 2.46 µs × M`; M = 8,192 takes 32.67 ms `[STUDY §1.4]`. sparkplug sizes scratch for one chunk of 8,192 rows: `a` 12,582,912 + `h` 671,088,640 + `y` 251,658,240 + `Groups` 1,224,708 = 936,554,500 B (893 MiB) `[ESTIMATE: from the scratch shapes in WT:w25/binding.cpp; STUDY §4.5 quotes 892 MiB]`. Projected M = 8,192: 24–27 ms per layer `[STUDY §4.5]`. |
+| Bytes | one stream of the layer's distinct experts per chunk; with one chunk, at most 905,969,664 B per layer, 25.4 GB per pass (113 ms at 225 GB/s `[STUDY §4.4]`) |
+| Next step (P2) | replace the shared-memory decode with the register-resident pattern of K04; `[STUDY §5, Rank 2]` |
+
+### K08 `mxfp4_moe`
+
+MXFP4 routed experts ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.6): the MTP drafter in both recipes, the
+trunk in recipe `mxfp4`. No rotation. E2M1 nibbles decode to FP16 through a 16-entry table; the E8M0
+scale is applied per 32 columns in FP32.
+
+| Entry point | Use | Grid / block |
+|---|---|---|
+| `mxfp4_w1`, `mxfp4_w2` | ≤ 16 rows (decode, drafter) | as K06 |
+| `mxfp4_mm_w1`, `mxfp4_mm_w2` | prefill, recipe `mxfp4` only | as K07 |
+
+Drafter cost: the FFN runs on one row with 10 unpruned routes, 10 × 3,342,336 = 33.4 MB per draft step.
+The baseline also keeps a sparse-W2 copy of the drafter's experts (855.6 MB) that brings its draft step to
+160.8 MB `[STUDY §2.1, §3.1]`; sparkplug's dense-W2 draft step is 176.5 MB `[TOOL]`. Adopting the sparse
+copy is lever L2 in [SPEC.md](SPEC.md) §4.
+
+### K09 `gdp_decode`
+
+One launch per GDP mixer per step. Math transcribed from
+`[WT:vllm/models/mistral/mistral_large5/nvidia/gdp.py, gdp_decode_prep.py, gdp_decode_triton.py]`; dimensions
+`[CKPT: params.json gdp]`: 24 heads, key dimension 128, value dimension 64, 3 Householder updates per token.
+
+For each row of the window, in order, for each head `h`:
+
+```
+# causal conv, kernel 4, over q (3072), k (9216), v (4608) channels; no bias; FP32 accumulate
+c    = s0·w0 + s1·w1 + s2·w2 + u·w3          # s0..s2: the 3 previous RAW inputs, oldest first
+u'   = silu(c);  conv window ← (s1, s2, u)
+# gates, FP32
+g    = −exp(A_log[h]) · softplus(decay_logit[h] + dt_bias[h])     # softplus linear above 20
+β_j  = σ(beta_logit[h, j])                                        # FP32: BF16 would snap β > 0.998 to 1
+# recurrence on S[h] ∈ R^(64×128), FP32
+S   ← S · exp(g)
+for j in 0, 1, 2:
+    k̂  = k_j / sqrt(Σ k_j² + 1e-6)
+    v'  = (v_j − S·k̂) · β_j
+    S  ← S + v' ⊗ k̂
+q̂   = q / sqrt(Σ q² + 1e-6) · 128^(−1/2)
+o[h] = S·q̂                                    # read after all three updates
+```
+
+then `out = rms_norm_64(o ⊙ silu(z)) · o_norm_weight` with `z` the gate slice of the projection
+(gate before norm; groups of 64; eps 1e-5). Layouts are head-major: key row `h·384 + j·128 + d`, value
+row `h·192 + j·64 + d`; `decay_logit` and `beta_logit` come from `GDP_DECAY_BETA` applied to the normed
+mixer input (rows 0–23 decay, then `24 + h·3 + j`).
+
+| | |
+|---|---|
+| Inputs | `u` BF16 [M, 18432] = `gdp.wqkv_gate` output (q 3072 ‖ k 9216 ‖ v 4608 ‖ gate 1536); normed input BF16 [M, 3072]; `GDP_DECAY_BETA`, `GDP_CONV`, `GDP_DECAY_PARAMS`, `GDP_ONORM`; committed GDP state |
+| Outputs | `out` BF16 [M, 1536]; state-ring entries 0…M−1 (state after each row) |
+| Grid / block | `<<<dim3(24, 2), 256>>>` (head, half of the value rows): 32 × 128 state elements per block, 16 per thread, register-resident for the whole window |
+| Registers / shared | ≤ 64 / 2 KB (k̂, q̂, partial dots) |
+| State bytes | recurrent 24 × 64 × 128 × 4 = 786,432 B; conv window 16,896 × 3 × 2 = 101,376 B; 887,808 B per mixer, **28,409,856 B for all 32** `[TOOL]` |
+| Bytes | weights 32 × (589,824 + 135,168) = 23.2 MB; state 25.2 MB read + 3 × 25.2 MB written = 100.7 MB → **123.9 MB, 0.55 ms at 225 GB/s** |
+| Lever L3 | write the full state for row 0 only and, for later rows, the factors (`exp(g)`, `k̂`, `v'`: 55,392 B per mixer per row); the next step replays them in registers with the same operations in the same order, hence bit-identically. Saves about 43 MB per step `[ESTIMATE: 2 full writes avoided (50.3 MB) − factors written and re-read (2 × 2 × 32 × 55,392 B = 7.1 MB)]`. |
+| Pitfalls (each is a parity test) | decay is applied once per token before the three updates; the read uses the state after all three; the L2 norm epsilon is inside the square root; gates must be FP32; the conv state holds raw pre-conv inputs; the output gate is applied before the norm |
+
+### K10 `gdp_prefill`
+
+| Entry point | Does | Grid / block |
+|---|---|---|
+| `gdp_prefill_prep` | parallel over tokens: conv + SiLU, L2 normalisation of keys and queries, gates; writes per-token per-head records (`exp(g)`, `β`, `k̂`, `v`, `q̂`) | `<<<dim3(24, ceil(M/64)), 256>>>` |
+| `gdp_prefill_scan` | sequential over tokens, per head: the recurrence of K09 with the state in registers; gated norm; writes `out` and, at requested grid positions, a **GDP checkpoint** | `<<<dim3(24, 2), 256>>>` |
+
+- **Prefill ≡ decode.** The scan performs the same floating-point operations in the same order as K09.
+  A state reached by prefill is bit-identical to the state decode would have reached, so a GDP checkpoint
+  is valid regardless of which path produced it. The baseline does not have this property: on `sm_12x`
+  its prefill is a chunked WY formulation (64 expanded steps per chunk, BF16 triangular solve) while its
+  decode is a Triton kernel `[WT:…/nvidia/gdp.py]`.
+- **Checkpoint emission.** The launcher receives a bitmap of grid positions (multiples of 64 inside the
+  pass) chosen by the state pool; at each, the scan stores the 786,432-byte recurrent state and the
+  3-input conv window of this mixer into the checkpoint buffer. The baseline emits "align-mode checkpoints
+  on a 64-token grid" `[STUDY §4.3]`; sparkplug emits only the positions that will be retained.
+- **Cost.** `[ESTIMATE, weak]`: roughly 150–300 dependent instruction steps per token per thread at
+  1–3 ns each gives 1.2–7 ms per mixer per 8,192 tokens, 40–230 ms for 32 mixers. Unmeasured; it is a
+  named risk. Fallback: the chunked WY formulation.
+- **Scratch.** Records: 24 × (384 + 192 + 128 + 4) × 4 B = 67,968 B per token per mixer, 556.8 MB for 8,192
+  tokens, reused across mixers.
+
+### K11 `dsa_index`
+
+Semantics from `[WT:…/nvidia/indexer.py, sparse_mqa.py, sparse_mqa_fp8_cache.py, fp8_scales.py]`.
+
+**`dsa_append`** — for each row, at position `p`:
+
+- **KV row** (528 B): key 256 × E4M3, value 256 × E4M3, four FP32 scales (key groups 0–127 and 128–255,
+  value groups likewise). A scale is the power of two at or above `amax/448`
+  (`(bits + 0x7FFFFF) & 0x7F800000`).
+- **Indexer key** (132 B): `LayerNorm_128(wk · x)` (with bias, eps 1e-6) as 128 × FP8 plus one FP32 scale.
+- Head weights `w' = (weights_proj · x) · 128^(−1/2) · 4^(−1/2)` → scratch f32 [M, 4].
+- `x_ln = LayerNorm_3072(x)` (`q_input_norm`, with bias, eps 1e-6) → scratch, the input of the `wq_b` projection.
+
+`wk` and `weights_proj` are one merged BF16 matrix [132, 3072] (`DSA_IDX_WK_WP`, 811,008 B). Rows of
+rejected drafts are overwritten when their positions are reached again; nothing is ever erased.
+
+**`dsa_index_topk`** — for each row `t` at position `p_t`, over positions `s ≤ p_t`:
+
+```
+score[t, s] = Σ_{h=0..3} w'[t, h] · relu( q_idx[t, h] · key[s] )        # relu per head, before the weighted sum
+```
+
+and selects the 2,048 highest (`dsa.topk = 2048` `[CKPT]`). When fewer than 2,048 positions are visible
+the list is filled with −1 and the mixer is plain causal attention. Selection is a two-pass histogram
+threshold followed by a position-ordered compaction; ties at the threshold go to the higher position.
+
+| | `dsa_append` | `dsa_index_topk` |
+|---|---|---|
+| Inputs | `dsa.qkv_proj` output BF16 [M, 4608] (q 4096 ‖ k 256 ‖ v 256); normed input; `DSA_IDX_WK_WP`; norms | `q_idx` BF16 [M, 4, 128]; `w'`; indexer keys `[0, p]` |
+| Outputs | KV rows and indexer keys at `p … p+M−1`; `w'`; `x_ln` | `sel` i32 [M, 2048] |
+| Grid / block | `<<<M, 256>>>` | `<<<ceil(L/4096), 256>>>` scan + `<<<M, 256>>>` compaction inside the same entry point via a two-phase block role |
+| Bytes | 811,008 weights + 660 written per row | `L × 132` per mixer per step: one scan serves all rows of the window |
+
+Per token, per DSA mixer, the KV arena holds 528 + 132 = **660 B**; with 8 trunk DSA mixers and the MTP
+block, **5,940 B per token** (the baseline's packed row: 5,944 B per token slot `[STUDY §4.2]`).
+Indexer scan per step over the 8 trunk mixers: 5.9 MB at the bench prompt's 5,633 tokens; 138.4 MB at
+131,072; 553.6 MB at 524,288 `[TOOL]` — at long contexts the scan becomes a first-order term
+([SPEC.md](SPEC.md) §4.6).
+
+### K12 `smqa_attend`
+
+| | |
+|---|---|
+| Semantics | `score[h, s] = (q_h · K_s) · 256^(−1/2)` for 16 query heads against the single key head; plain softmax over the selected valid positions; `out_h = Σ_s p[h, s] · V_s`. No positional term, no soft cap `[WT:…/nvidia/sparse_mqa.py]`. |
+| Inputs | `q` BF16 [M, 16, 256]; `sel` i32 [M, 2048]; KV rows (E4M3 × per-128 scale) |
+| Outputs | BF16 [M, 4096] → `dsa.o_proj` |
+| Grid / block | `<<<dim3(M, 16), 256>>>` (row, head): gather keys, scores in 8 KB of shared memory, softmax, gather values |
+| Registers / shared | ≤ 48 / 8,192 B |
+| Bytes | 2,048 × 528 = 1.08 MB gathered per row per mixer (the 16 head blocks of a row hit the same rows in L2); 8 mixers × 3 rows = 25.9 MB per step, upper bound when the rows select disjoint sets |
+
+### K13 `head_screen`
+
+| Entry point | Does | Grid / block | Bytes |
+|---|---|---|---:|
+| `head_q2_screen` | approximate logits for all 262,144 rows from the Q2 screen; per-warp running maxima | `<<<2048, 256>>>`, one 16-row tile per warp (the baseline's `screen<8,512>`) | 251,658,240 |
+| `head_int4_rescore` | global best per row; candidates = rank < 16 or `score ≥ best − margin`; exact INT4-g32 logits of the candidates from their `HEAD_INT4` tiles | `<<<dim3(64, M), 256>>>` | 28,416 per candidate tile |
+| `head_int4_full` | exact logits of every row from `HEAD_INT4`; with `ARGMAX`, the greedy token (through `MTP_SHORTLIST_IDS` for the draft head) | `<<<2048, 256>>>` (LM head); `<<<350, 256>>>` (draft head, 2,800 tiles) | 465,567,744 / 79,564,800 |
+
+- Screen parameters are the baseline's: margin 10.0, candidate cap 512 `[WT:…/q2_head/q2_head.py; STUDY §3.4]`.
+  Worst-case rescore traffic: 512 × 3 rows × 28,416 = 43.6 MB; the working figure used in the roofline is
+  3.4 MB (40 candidate tiles per row `[ASSUMPTION]`, to be replaced by the measured histogram
+  `sparkplug_head_rescore_candidates`).
+- **Eligibility** (baseline rule `[WT:…/q2_head/integration.py]`): temperature 0, or 0 < temperature ≤ 1
+  with `min_p ≥ 0.005`; no logprobs, logit bias or penalties; at most 8 rows. Anything else uses
+  `head_int4_full` (+213.9 MB per step `[TOOL]`).
+- Candidate overflow (> 512) sets `SCREEN_OVERFLOW` in the step control block; the host re-runs the head
+  of that step with `head_int4_full` and counts `sparkplug_head_screen_fallback_total{reason="overflow"}`.
+- `--head-audit N` re-scores every N-th step with the full head and records whether the emitted token
+  would have changed (the baseline's audit mode).
+- **Per step:** 251.7 MB + rescore → **1.12–1.31 ms at 225 GB/s**; two draft-head passes 159.1 MB → 0.71 ms.
+  A Q2 screen for the draft head (lever L1) saves 73 MB per step `[STUDY §1.7]`.
+
+### K14 `sample_verify`
+
+**`sample_rows`** — one token per row of the window, from the candidates (screen mode) or by argmax
+(full mode, temperature 0):
+
+1. temperature 0: argmax, ties to the lower token id;
+2. otherwise `p = softmax(logit / T)` over the candidates, then `min_p` (`p ≥ min_p · p_max`), `top_k`,
+   `top_p` (≤ 512 candidates, bitonic sort in shared memory), renormalise, inverse-CDF draw.
+
+The uniform variate for position `p` is Philox4x32-10 keyed by the request seed with counter `p`: the
+token sampled at a position does not depend on K or on which earlier drafts were accepted.
+
+**`verify_commit`** — with drafts `d_1 … d_K` (rows 1…K were computed assuming them) and samples
+`y_0 … y_K`:
+
+```
+n_acc = number of leading r in 0..K-1 with y_r == d_{r+1}
+emit  = y_0 .. y_{n_acc}                 # 1 + n_acc tokens, truncated at the first stop token
+```
+
+Sampling `y_r` from the trunk's distribution and accepting the draft iff they are equal emits exactly
+the trunk's distribution: the draft is accepted with probability `p(d)`, and otherwise the emitted token
+is distributed as `p` restricted to tokens other than `d`. It writes `n_emit`, the emitted ids, the
+commit row `n_acc`, the new position and the stop flags into the step control block; the drafter kernels
+that follow read the commit row from there.
+
+| | |
+|---|---|
+| Grid / block | `<<<M, 512>>>` and `<<<1, 32>>>` |
+| Bytes | negligible |
+| Not in the graph | logprobs, logit bias, penalties, temperature > 1, `min_p < 0.005`, and sampling with temperature > 0 from full logits. These use the host sampler ([ARCHITECTURE.md](ARCHITECTURE.md) §3.5), which reads the FP32 logits in place from unified memory. |
+
+---
+
+## 4. The decode step as a kernel program (c1)
+
+### 4.1 Launch counts
+
+| Part | Launches each | Count | Total |
+|---|---|---:|---:|
+| GDP mixer: K02, K03 (`wqkv_gate`), K09, K03 (`o_proj`) | 4 | 32 | 128 |
+| DSA mixer: K02, K03 (`qkv`), K11 `dsa_append`, K03 (`wq_b`), K11 `dsa_index_topk`, K12, K03 (`o_proj`) | 7 | 8 | 56 |
+| Latent MoE: K02, K05 ×2, K03 (`latent_down`), K06 ×3, K03 (`latent_up`), K03 (`shared.w1`), K03 (`shared.w2`) | 10 | 28 | 280 |
+| Dense MLP: K02, K03 ×2 | 3 | 4 | 12 |
+| K01, final K02, K13 screen + rescore, K14 ×2 | 6 | 1 | 6 |
+| **Trunk step, K = 0** | | | **482** |
+| Draft step: K01, K02 (`norm_e`/`norm_h`), K03 (`eagle`), K02, K03 (`qkv`), K11 ×2 + K03 (`wq_b`), K12, K03 (`o_proj`), K02 (post-attention + shortcut), K05 ×2, K03 (`latent_down`), K08 ×2, K06 `w25_reduce_norm`, K03 (`latent_up`), K03 ×2 (shared), K02 (final), K13 `head_int4_full` | 22 | K | 22·K |
+| **Step, K = 2** | | | **526** |
+
+At 2.5 µs per launch: **1.32 ms** for K = 2, 1.21 ms for K = 0 `[ESTIMATE]`. Fusion candidates (lever L4)
+if the measured residual needs it: the router gate into a two-job launch with the latent projection
+(−30), `dsa_append` + `wq_b` + `dsa_index_topk` into one launch (−20), `w25_reduce_norm` into the latent
+up-projection's prologue (−30); target ≤ 450 launches, −0.19 ms.
+
+### 4.2 Streamed bytes and roofline, K = 2
+
+| Kernel family | MB per step | ms at 225 GB/s | ms at 273 GB/s | Source |
+|---|---:|---:|---:|---|
+| K03 `linear_decode` (trunk) | 2,086.6 | 9.27 | 7.64 | `[TOOL]` |
+| K05 `router_topk` | 88.1 | 0.39 | 0.32 | `[TOOL]` |
+| K06 `w25_decode` | 1,098.9 | 4.88 | 4.03 | `[TOOL]`, occupancy model of `[STUDY §2.3]` |
+| K09 `gdp_decode` weights | 23.2 | 0.10 | 0.08 | `[TOOL]` |
+| K11 `dsa_index` weights | 6.5 | 0.03 | 0.02 | `[TOOL]` |
+| K13 Q2 screen | 251.7 | 1.12 | 0.92 | `[TOOL]` |
+| Drafter, 2 steps (K03, K05, K08, K11, K13) | 352.9 | 1.57 | 1.29 | `[TOOL]` |
+| **Weights** | **3,907.9** | **17.37** | **14.31** | |
+| GDP state (1 read + 3 writes) | 100.7 | 0.45 | 0.37 | `[TOOL]` |
+| KV gather, trunk + drafter | 30.3 | 0.13 | 0.11 | `[ESTIMATE: (8 × 3 + 3 + 1) rows × 2,048 × 528 B]` |
+| Indexer scan at 5,633 tokens | 7.4 | 0.03 | 0.03 | `[ESTIMATE: 10 scans × 5,633 × 132 B]` |
+| Rescore | 3.4 | 0.02 | 0.01 | `[ASSUMPTION: 40 candidate tiles per row]` |
+| **Streamed bytes** | **4,049.7** | **18.00** | **14.83** | |
+| Launches (526 × 2.5 µs) | — | 1.32 | 1.32 | `[ESTIMATE]` §1.3 |
+| **Step** | | **19.31** | **16.15** | |
+
+The baseline's weight bytes per step are 3,876.6 MB `[STUDY §2.3]`; sparkplug's 3,907.9 MB differ only in
+the drafter (dense instead of sparse W2: +31.3 MB). What this means for tokens per second is in
+[SPEC.md](SPEC.md) §4.
+
+For K = 0 with the full head (exact decode, milestone M1): weights 2,204.4 + 400.5 + 465.6 = 3,070.5 MB
+`[TOOL]`, state ≈ 65 MB, 481 launches → 13.93 + 1.20 = 15.1 ms → 66 tok/s at 225 GB/s `[ESTIMATE]`.
+
+---
+
+## 5. Prefill as a kernel program
+
+One pass of up to 8,192 rows: K01, then per block K02 → K04/K10/K11/K12 → K02 → K04/K05/K07, then, for
+the last row only, the head. The drafter's attention also runs over every prefill row so that the MTP
+block's KV rows exist for the whole context; its FFN runs only on the last row.
+
+| Quantity | Value | Source |
+|---|---|---|
+| Baseline cold prefill | 5,960 tokens in 1.811 s (3,291 tok/s); 8,139 tokens in 2.485 s (3,276 tok/s) | `[STUDY §1.4, §5 (cold prefill probes)]` |
+| Gate | ≥ 3,500 tok/s on both probes: ≤ 1.703 s and ≤ 2.325 s | [SPEC.md](SPEC.md) §10 |
+| Multiply-accumulates per token | dense trunk 3,384,901,632 + latent MoE at k = 8.46: 1,490,320,097 = 4,875,221,729 | `[TOOL]` |
+| Average rate the gate requires | 3,500 × 4.875 × 10⁹ = 1.71 × 10¹³ MAC/s over the whole pass | `[ESTIMATE]` |
+| Average rate the baseline achieves | 3,276 × 4.875 × 10⁹ = 1.60 × 10¹³ MAC/s | `[ESTIMATE]` |
+| W25 chunks in the baseline | 5,960 rows → 2 chunks; 8,139 rows → 3 chunks (rule in `[WT:w25/binding.cpp]`) | derived |
+| Saving from one chunk | 28 layers × 3.13 ms (measured) to 4.03 ms (fit) per removed chunk: 87.6–112.8 ms and 175.3–225.7 ms | `[ESTIMATE from STUDY §1.4]` |
+| Projection if nothing else changed | 5,960 tokens: 3,459–3,510 tok/s; 8,139 tokens: 3,523–3,603 tok/s | `[ESTIMATE]` |
+| Activation traffic of K02 | 137 ms per 8,192 tokens at 225 GB/s | §3, K02 |
+| GDP scan | 40–230 ms per 8,192 tokens | `[ESTIMATE, weak]` §3, K10 |
+
+The single-chunk change alone lands on the gate for the shorter probe, not safely above it. The margin
+has to come from K04's register-resident dequantisation, from K10, and from the absence of a Python
+scheduler; none of these is quantified by a measurement yet. The prefill gate is a **named risk**
+([SPEC.md](SPEC.md) §12, R-3).
+
+---
+
+## 6. Parity
+
+Two different comparisons, never mixed.
+
+### 6.1 Kernel parity — CUDA backend against the reference backend
+
+Same artifact, same inputs, same dtype placement; the reference backend computes in scalar FP32 (FP64 for
+long sums). Metrics per output tensor: `rel = ‖y − ref‖₂ / ‖ref‖₂`, cosine similarity, `max_abs`.
+Thresholds are **gates chosen by this specification** (they are not measurements), tightened or relaxed
+only with a recorded reason.
+
+| Family | Requirement |
+|---|---|
+| K01 | bit-exact |
+| K02 | `rel ≤ 1e-5` before the BF16 store; stored BF16 differs by at most 1 ulp |
+| K03, K04 | `rel ≤ 2e-3`, cosine ≥ 0.99999 (FP16 operand conversion, tensor-core summation order) |
+| K05 | logits `rel ≤ 1e-5`; ids and grouping identical whenever the reference's 10th/11th key gap exceeds 1e-4 |
+| K06, K07, K08 | `rel ≤ 5e-3` — the tolerance the baseline itself uses between its tensor-core and m16 paths (`0.005 · ‖ref‖`, `[WT:w25/check_batch.py]`); K06 against K07 on the same inputs must also meet it |
+| K09 | output `rel ≤ 1e-5`; state after 256 steps `rel ≤ 1e-4`; every pitfall of K09 has a dedicated negative test |
+| K10 | state and output **bit-identical** to 8,192 repeated K09 steps on the CUDA backend |
+| K11 | KV rows and indexer keys bit-exact given bit-equal inputs; selected set identical whenever the reference's threshold gap exceeds 1e-4 |
+| K12 | `rel ≤ 1e-4` |
+| K13 | full head `rel ≤ 2e-3`; rescored logits bit-identical to the same rows of the full head; screen: the exact argmax is among the candidates on 100% of a 10,000-row calibration set |
+| K14 | bit-exact (integer logic and a counter-based generator) |
+
+### 6.2 Model parity — sparkplug exact decode against the baseline
+
+Teacher-forced: the same token sequences are fed to both engines; next-token logits are compared at every
+position. Reference logits are dumped from vLLM W25 v3 (`f3884eb`) by the parity harness
+([ROADMAP.md](ROADMAP.md), M1); this needs a GPU slot on Spark A and has not been done.
+
+| Metric | Provisional gate `[GATE, provisional]` |
+|---|---|
+| Top-1 agreement | ≥ 98.5% of positions |
+| KL(baseline ‖ sparkplug), nats | median ≤ 5 × 10⁻³, 99th percentile ≤ 5 × 10⁻² |
+| Cosine similarity of logits | median ≥ 0.999 |
+| `max_abs` logit difference | reported, not gated (heavy-tailed) |
+
+**Calibration rule.** The baseline disagrees with itself: its prefill and decode paths use different
+kernels for the routed experts (tolerance 0.5% per layer) and for GDP. Before the gate is applied, the
+harness measures the baseline's *self-noise* `N₀` — the same metrics between baseline logits obtained
+through its prefill path and through its token-by-token decode path. The binding threshold for each
+metric is the looser of the provisional gate and `1.5 × N₀`. The measured `N₀` and the final thresholds
+are recorded in an ADR when M1 closes. Model parity is a diagnostic gate; the binding quality gate is
+**quality parity** ([SPEC.md](SPEC.md) §10, G-Q1 and G-Q2).
+
+---
+
+## 7. Lessons carried over from W25 v3
+
+| Lesson | Evidence | Where it lands |
+|---|---|---|
+| Chunking a prompt re-streams 25.4 GB of expert weights per chunk | +3.13 ms per extra chunk per layer `[STUDY §1.4]` | K07: `kChunkRows = 8192`, one chunk per pass |
+| Register pressure halves occupancy | m16 kernels at 128/122 registers, two waves `[STUDY §1.2]` | Rule 6; K03, K06 launch bounds |
+| Shared-memory weight decode costs two barriers per step | W25 v3 is 1.42× / 1.64× slower than the MXFP4 tensor-core path at M = 4,096 / 8,192 `[STUDY §1.4]` | K04 register-resident dequantisation; K07 "P2" |
+| The small-M path matters at c1 | M = 1 runs at 178 GB/s effective against 226 at M = 12 `[STUDY §1.3]` | K06 small-M dispatch |
+| The draft head is the largest item of a draft step | 79.6 MB of 160.8 MB `[STUDY §3.1]` | lever L1 (draft-head screen) |
+| An extra INT4 copy of the head is not needed for rescoring | 478.2 MB `[STUDY §2.1]` | K13 rescoring from tiles |
+| Prefix hits at 1,344-token blocks waste a 672-token recompute on average | `[STUDY §4.3]` | 64-token checkpoint grid, K10 emission |
+
+## 8. Open kernel questions
+
+1. Register-file size and SM count are taken from comments and compiled caps, not from the device (rule 6
+   depends on them).
+2. Whether `sm_121a` offers a block-scaled FP8/FP4 tensor-core instruction worth using instead of
+   FP16-operand `m16n8k16` for K03/K04. The baseline's notes record a direct `mxf4` instruction as exact on
+   this device but rejected for repacked weights; unexamined for MXFP8.
+3. Effective bandwidth of the K03 launch plan for matrices with few rows (the `ksplit` design).
+4. K10's sequential scan rate.
+5. The per-launch cost inside a CUDA Graph (2.5 µs is derived from an eager micro-benchmark of the baseline).
+6. Top-2,048 selection cost at 524,288 positions.
