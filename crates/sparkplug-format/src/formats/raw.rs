@@ -15,6 +15,11 @@ pub fn u32_bytes(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+/// Encodes f32 values little-endian (`RAW_F32` tensors computed by the converter).
+pub fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
 /// Checks a shortlist: strictly increasing, below `vocab`, length a positive multiple of 256 (§6.8).
 pub fn check_shortlist(ids: &[u32], vocab: u32) -> Result<(), FormatError> {
     if ids.is_empty() || ids.len() % 256 != 0 {

@@ -10,6 +10,7 @@ use sparkplug_core::layouts::{int4_decode, mxfp8_decode, GroupMatrix};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
 use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
 
+use super::dense;
 use super::inventory::{tensors, Dims, Src};
 use super::safetensors::Checkpoint;
 use crate::checksum::{blake3, crc32c_append};
@@ -234,13 +235,17 @@ fn sample_check(
     sources: Option<&VerifySources>,
     rep: &mut VerifyReport,
 ) -> Result<(), FormatError> {
-    let dims = Dims::from_params(params)?;
-    let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), None)?;
-    let src_of: HashMap<&str, &Src> = planned.iter().map(|p| (p.name.as_str(), &p.src)).collect();
+    let mut dims = Dims::from_params(params)?;
     let ck = match sources.and_then(|s| s.checkpoint.as_ref()) {
         Some(p) => Some(Checkpoint::open(p)?),
         None => None,
     };
+    // A dense artifact's sources are named as the checkpoint at hand names them.
+    if let (Some(dd), Some(ck)) = (dims.dense.as_mut(), &ck) {
+        dd.layout = ck.layout;
+    }
+    let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), None)?;
+    let src_of: HashMap<&str, &Src> = planned.iter().map(|p| (p.name.as_str(), &p.src)).collect();
     let w25 = match sources.and_then(|s| s.w25.as_ref()) {
         Some(p) => Some(W25File::open(p)?),
         None => None,
@@ -272,9 +277,12 @@ fn sample_check(
                     }
                 }
             }
-            (Src::Int4(parts), Some(ck)) => {
+            (Src::Int4(parts) | Src::Int4Rope { parts, .. }, Some(ck)) => {
                 for row in sample_rows(n, k, ti as u64) {
-                    let w = source_row(ck, parts, row)?;
+                    let w = match src {
+                        Src::Int4Rope { rope_rows, head_dim, .. } => source_row(ck, parts, dense::rope_source_row(row as u64, *rope_rows, *head_dim) as usize)?,
+                        _ => source_row(ck, parts, row)?,
+                    };
                     let q = int4::quantize(&w, 1, k);
                     let got = row_of(&decode_tile(r, t, row / 16)?, row % 16);
                     for (c, &g) in got.iter().enumerate() {
@@ -333,6 +341,14 @@ fn sample_check(
                     }
                     checked += 1;
                 }
+            }
+            // Derived from the parameters alone.
+            (Src::RopeInvFreq, _) => {
+                let dd = dims.dense.as_ref().ok_or_else(|| FormatError::Invalid(format!("{}: RoPE frequencies of a model that is not dense", t.name)))?;
+                if r.at(t.offset, t.bytes)? != crate::formats::raw::f32_bytes(&dense::inv_freq(dd)) {
+                    return Err(mismatch(t, "inverse frequencies".into()));
+                }
+                checked = 1;
             }
             // Head-derived tensors are checked against the stored head (no source needed).
             (Src::Q2Codes | Src::Q2Params, _) if head.is_some() => {
