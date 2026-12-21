@@ -5,11 +5,17 @@
  * floating-point operation depends on which path ran: a state reached by prefill is bit-identical
  * to the one decode reaches (P-11). They differ only in where states are loaded and stored.
  *
- *   k_gdp_prep  parallel over tokens. One warp per (token, role) of a head: role 0 computes the
- *               decay exp(g) and q̂, role j+1 computes β_j, k̂_j and v_j. Writes the record.
+ *   k_gdp_prep  parallel over tokens. One block of eight warps per (head, token, role): role 0
+ *               computes the decay exp(g) and q̂, role j+1 computes β_j, k̂_j and v_j. Writes the
+ *               record. The gate's dot product over d is eight segments, one per warp, read as
+ *               whole lines and added in segment order; the vectors are 32-channel chunks, one
+ *               per warp. A single warp would be served one line at a time (M1_NOTES.md §5.2).
  *   k_gdp_scan  one block per head, sequential over tokens: the recurrence with the state in
- *               registers (16 elements per thread), the state stores, then, for all tokens in
- *               parallel, the conv windows of the stored states and the gated RMSNorm.
+ *               registers, the state stores, then, for all tokens in parallel, the conv windows
+ *               of the stored states and the gated RMSNorm. A state row of dk values belongs to
+ *               dk/8 threads, and thread `part` of them holds the values part, part + dk/8, …:
+ *               one load instruction of a warp then reads 16 consecutive values of each of its
+ *               rows, half a line, instead of one value from each of 32 places (M1_NOTES.md §5.2).
  *
  * Record of one (head, token), f32:   e | β[nh] | pad to 4 | k̂[nh][dk] | v[nh][dv] | q̂[dk]
  * (24 × 708 × 4 B = 67,968 B per token for NemoChonk-Nano). Once the scan has consumed v_0 its
@@ -23,8 +29,10 @@
 
 namespace {
 
-const uint32_t kEpt = 16;        /* state elements per thread */
-const uint32_t kScanThreads = 512;
+const uint32_t kEpt = 8;         /* state elements per thread */
+const uint32_t kScanThreads = 1024;
+const uint32_t kPrepWarps = 8;   /* warps of a prep block: segments of the gate's dot product */
+const uint32_t kPrepChunks = 8;  /* 32-channel chunks of q̂ or k̂: key dimension ≤ 256 */
 
 struct GdpP {
   const uint16_t* u;             /* [rows, width]: q ‖ k ‖ v ‖ gate */
@@ -60,10 +68,11 @@ __device__ __forceinline__ float group_sum(float v, uint32_t n) {
   return v;
 }
 
-__device__ __forceinline__ float dot16(const float* s, const float* k) {
+/* A thread's share of a row's dot product: four chains over its kEpt elements. */
+__device__ __forceinline__ float dot_part(const float* s, const float* k) {
   float a0 = __fmul_rn(s[0], k[0]), a1 = __fmul_rn(s[1], k[1]), a2 = __fmul_rn(s[2], k[2]), a3 = __fmul_rn(s[3], k[3]);
 #pragma unroll
-  for (int i = 4; i < 16; i += 4) {
+  for (int i = 4; i < (int)kEpt; i += 4) {
     a0 = __fmaf_rn(s[i], k[i], a0);
     a1 = __fmaf_rn(s[i + 1], k[i + 1], a1);
     a2 = __fmaf_rn(s[i + 2], k[i + 2], a2);
@@ -119,67 +128,94 @@ __device__ __forceinline__ float gdp_tap(const GdpP& p, const uint16_t* win, uin
   return bf16_to_f32(idx < 3u ? win[(uint64_t)i * 3u + idx] : p.u[(uint64_t)(idx - 3u) * p.width + i]);
 }
 
-/* Causal conv (kernel 4) of channel i at row r, then SiLU. */
+/* Causal conv (kernel 4) of channel i at row r, then SiLU. The four weights are one 8-byte load. */
 __device__ __forceinline__ float conv_silu(const GdpP& p, const uint16_t* win, uint32_t i, uint32_t r) {
-  const uint16_t* cw = p.conv + (uint64_t)i * 4u;
-  float c = __fmul_rn(gdp_tap(p, win, i, r), bf16_to_f32(cw[0]));
-  c = __fmaf_rn(gdp_tap(p, win, i, r + 1u), bf16_to_f32(cw[1]), c);
-  c = __fmaf_rn(gdp_tap(p, win, i, r + 2u), bf16_to_f32(cw[2]), c);
-  c = __fmaf_rn(bf16_to_f32(p.u[(uint64_t)r * p.width + i]), bf16_to_f32(cw[3]), c);
+  const uint64_t cw = *(const uint64_t*)(p.conv + (uint64_t)i * 4u);
+  float c = __fmul_rn(gdp_tap(p, win, i, r), bf16_to_f32((uint16_t)cw));
+  c = __fmaf_rn(gdp_tap(p, win, i, r + 1u), bf16_to_f32((uint16_t)(cw >> 16)), c);
+  c = __fmaf_rn(gdp_tap(p, win, i, r + 2u), bf16_to_f32((uint16_t)(cw >> 32)), c);
+  c = __fmaf_rn(bf16_to_f32(p.u[(uint64_t)r * p.width + i]), bf16_to_f32((uint16_t)(cw >> 48)), c);
   return siluf(c);
 }
 
-__global__ void __launch_bounds__(256) k_gdp_prep(GdpP p) {
-  const uint32_t lane = threadIdx.x & 31u, hh = blockIdx.x;
-  const uint32_t roles = p.nh + 1u, items = p.rows * roles, nwb = blockDim.x >> 5;
+__global__ void __launch_bounds__(kPrepWarps * 32) k_gdp_prep(GdpP p) {
+  __shared__ float seg[kPrepWarps][32];  /* per lane: the segments of the gate's dot product */
+  __shared__ float cv[kPrepChunks][32];  /* the role's vector before its normalisation */
+  __shared__ float rinv_s;
+  const uint32_t lane = threadIdx.x & 31u, s = threadIdx.x >> 5, hh = blockIdx.x;
+  const uint32_t roles = p.nh + 1u, items = p.rows * roles;
   const GdpRing g = gdp_ring(p);
   const uint16_t* win = (const uint16_t*)(gdp_entry(p, g, g.base) + p.s_bytes);
-  for (uint32_t item = blockIdx.y * nwb + (threadIdx.x >> 5); item < items; item += gridDim.y * nwb) {
+  /* A lane's words of a row of d columns are lane, lane + 32, …; a segment is `per` of them. */
+  const uint32_t hw = p.d / 2u, iters = (hw + 31u) / 32u, per = (iters + kPrepWarps - 1u) / kPrepWarps;
+  const uint32_t vchunks = (p.dk + 31u) / 32u, wchunks = (p.dv + 31u) / 32u;
+  for (uint32_t item = blockIdx.y; item < items; item += gridDim.y) {
     const uint32_t r = item / roles, w = item - r * roles;
     float* rec = p.rec + ((uint64_t)hh * p.rows + r) * p.rech;
-    /* The gate of this role: decay (role 0) or β_j, from decay_beta · x in FP32. */
-    const uint16_t* xr = p.x + (uint64_t)r * p.d;
-    const uint16_t* wr = p.decay_beta + (uint64_t)(w == 0 ? hh : p.heads + hh * p.nh + (w - 1u)) * p.d;
+    /* The gate of this role: decay (role 0) or β_j, from decay_beta · x in FP32. This warp's
+     * segment, both columns of a word in order. */
+    const uint32_t* xr = (const uint32_t*)(p.x + (uint64_t)r * p.d);
+    const uint32_t* wr = (const uint32_t*)(p.decay_beta + (uint64_t)(w == 0 ? hh : p.heads + hh * p.nh + (w - 1u)) * p.d);
     float acc = 0.0f;
-    for (uint32_t i = lane; i < p.d; i += 32u) acc = __fmaf_rn(bf16_to_f32(wr[i]), bf16_to_f32(xr[i]), acc);
-    acc = warp_sum(acc);
-    float gate;
-    if (w == 0) {
-      const float t = __fadd_rn(acc, bf16_to_f32(p.decay_params[p.heads + hh]));
-      const float sp = t > 20.0f ? t : log1pf(expf(t));
-      gate = expf(__fmul_rn(-expf(bf16_to_f32(p.decay_params[hh])), sp));
-    } else {
-      gate = sigmoidf(acc);
+    for (uint32_t it = s * per; it < min((s + 1u) * per, iters); it++) {
+      const uint32_t i = it * 32u + lane;
+      if (i < hw) {
+        const uint32_t a = wr[i], b = xr[i];
+        acc = __fmaf_rn(__uint_as_float(a << 16), __uint_as_float(b << 16), acc);
+        acc = __fmaf_rn(__uint_as_float(a & 0xFFFF0000u), __uint_as_float(b & 0xFFFF0000u), acc);
+      }
     }
-    if (lane == 0) rec[w] = gate;
-    /* The vector of this role: q̂ (role 0) or k̂_j; the L2 epsilon is inside the square root. */
+    seg[s][lane] = acc;
+    /* The vectors of this role, a chunk per warp: q̂ (role 0) or k̂_j, then v_j. */
     const uint32_t base = w == 0 ? hh * p.dk : p.qd + (hh * p.nh + (w - 1u)) * p.dk;
+    for (uint32_t ch = s; ch < vchunks + (w != 0 ? wchunks : 0u); ch += kPrepWarps) {
+      if (ch < vchunks) {
+        const uint32_t e = ch * 32u + lane;
+        cv[ch][lane] = e < p.dk ? conv_silu(p, win, base + e, r) : 0.0f;
+      } else {
+        const uint32_t e = (ch - vchunks) * 32u + lane;
+        if (e < p.dv) rec[p.voff + (w - 1u) * p.dv + e] = conv_silu(p, win, p.qd + p.kd + (hh * p.nh + (w - 1u)) * p.dv + e, r);
+      }
+    }
+    __syncthreads();
+    if (s == 0) {
+      float tot = seg[0][lane];
+      for (uint32_t k = 1; k < kPrepWarps; k++) tot = __fadd_rn(tot, seg[k][lane]);
+      tot = warp_sum(tot);
+      float gate;
+      if (w == 0) {
+        const float t = __fadd_rn(tot, bf16_to_f32(p.decay_params[p.heads + hh]));
+        const float sp = t > 20.0f ? t : log1pf(expf(t));
+        gate = expf(__fmul_rn(-expf(bf16_to_f32(p.decay_params[hh])), sp));
+      } else {
+        gate = sigmoidf(tot);
+      }
+      if (lane == 0) rec[w] = gate;
+      /* The L2 norm of the vector; the epsilon is inside the square root. */
+      float ss = 0.0f;
+      for (uint32_t ch = 0; ch < vchunks; ch++) ss = __fmaf_rn(cv[ch][lane], cv[ch][lane], ss);
+      ss = warp_sum(ss);
+      if (lane == 0) rinv_s = 1.0f / sqrtf(__fadd_rn(ss, 1e-6f));
+    }
+    __syncthreads();
+    const float rinv = rinv_s;
     float* dst = rec + (w == 0 ? p.qoff : p.koff + (w - 1u) * p.dk);
-    float ss = 0.0f;
-    for (uint32_t e = lane; e < p.dk; e += 32u) {
-      const float c = conv_silu(p, win, base + e, r);
-      dst[e] = c;
-      ss = __fmaf_rn(c, c, ss);
+    for (uint32_t ch = s; ch < vchunks; ch += kPrepWarps) {
+      const uint32_t e = ch * 32u + lane;
+      if (e < p.dk) {
+        float v = __fmul_rn(cv[ch][lane], rinv);
+        if (w == 0) v = __fmul_rn(v, p.qscale);
+        dst[e] = v;
+      }
     }
-    ss = warp_sum(ss);
-    const float rinv = 1.0f / sqrtf(__fadd_rn(ss, 1e-6f));
-    for (uint32_t e = lane; e < p.dk; e += 32u) {
-      float v = __fmul_rn(dst[e], rinv);
-      if (w == 0) v = __fmul_rn(v, p.qscale);
-      dst[e] = v;
-    }
-    if (w != 0) {
-      const uint32_t vb = p.qd + p.kd + (hh * p.nh + (w - 1u)) * p.dv;
-      float* vd = rec + p.voff + (w - 1u) * p.dv;
-      for (uint32_t e = lane; e < p.dv; e += 32u) vd[e] = conv_silu(p, win, vb + e, r);
-    }
+    __syncthreads();
   }
 }
 
-__device__ __forceinline__ void gdp_store(uint8_t* dst, uint64_t soff, const float* S) {
+__device__ __forceinline__ void gdp_store(uint8_t* dst, uint64_t soff, uint32_t tpr, const float* S) {
   float* s = (float*)(dst + soff);
 #pragma unroll
-  for (uint32_t i = 0; i < kEpt; i++) s[i] = S[i];
+  for (uint32_t i = 0; i < kEpt; i++) s[i * tpr] = S[i];
 }
 
 /* The conv window after row r of channel i: the three most recent raw inputs, oldest first.
@@ -200,15 +236,15 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
   /* Threads past the last row (block sizes are whole warps) run on row 0 and store nothing: every
    * lane takes part in the shuffles. */
   const bool live = row < p.dv;
-  const uint32_t arow = live ? row : 0u, eo = part * kEpt;
+  const uint32_t arow = live ? row : 0u, tpr = p.tpr; /* the thread's elements: part + i · tpr */
   const GdpRing g = gdp_ring(p);
   const uint8_t* src = gdp_entry(p, g, g.base);
-  const uint64_t soff = ((uint64_t)(hh * p.dv + arow) * p.dk + eo) * 4u;
+  const uint64_t soff = ((uint64_t)(hh * p.dv + arow) * p.dk + part) * 4u;
   float S[kEpt];
   {
     const float* s = (const float*)(src + soff);
 #pragma unroll
-    for (uint32_t i = 0; i < kEpt; i++) S[i] = s[i];
+    for (uint32_t i = 0; i < kEpt; i++) S[i] = s[i * tpr];
   }
   float* const rec0 = p.rec + (uint64_t)hh * p.rows * p.rech;
   float* rec = rec0;
@@ -219,27 +255,27 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
 #pragma unroll
     for (uint32_t i = 0; i < kEpt; i++) S[i] = __fmul_rn(S[i], e);
     for (uint32_t j = 0; j < p.nh; j++) {
-      const float* kp = rec + p.koff + j * p.dk + eo;
+      const float* kp = rec + p.koff + j * p.dk + part;
       float k[kEpt];
 #pragma unroll
-      for (uint32_t i = 0; i < kEpt; i++) k[i] = kp[i];
-      const float sk = group_sum(dot16(S, k), p.tpr);
+      for (uint32_t i = 0; i < kEpt; i++) k[i] = kp[i * tpr];
+      const float sk = group_sum(dot_part(S, k), tpr);
       const float vp = __fmul_rn(__fsub_rn(rec[p.voff + j * p.dv + arow], sk), rec[1u + j]);
 #pragma unroll
       for (uint32_t i = 0; i < kEpt; i++) S[i] = __fmaf_rn(vp, k[i], S[i]);
     }
     /* The read uses the state after all updates; the output gate comes before the norm. */
-    const float* qp = rec + p.qoff + eo;
+    const float* qp = rec + p.qoff + part;
     float q[kEpt];
 #pragma unroll
-    for (uint32_t i = 0; i < kEpt; i++) q[i] = qp[i];
-    const float o = group_sum(dot16(S, q), p.tpr);
+    for (uint32_t i = 0; i < kEpt; i++) q[i] = qp[i * tpr];
+    const float o = group_sum(dot_part(S, q), tpr);
     if (live && part == 0) rec[p.voff + arow] = __fmul_rn(o, siluf(bf16_to_f32(*gate)));
     uint8_t* dst = gdp_dst(p, g, r);
-    if (dst != nullptr && live) gdp_store(dst, soff, S);
+    if (dst != nullptr && live) gdp_store(dst, soff, tpr, S);
   }
   uint8_t* const last = p.decode ? nullptr : gdp_entry(p, g, p.ring_out);
-  if (last != nullptr && live) gdp_store(last, soff, S);
+  if (last != nullptr && live) gdp_store(last, soff, tpr, S);
   __syncthreads();
 
   /* Conv windows of every stored state. */
@@ -279,6 +315,8 @@ SpkStatus launch_gdp(SpkRt* rt, GdpP p, const char* fam) {
   const uint32_t threads = (uint32_t)spk_up((uint64_t)p.dv * p.tpr, 32);
   if (p.dk % kEpt != 0 || (p.tpr & (p.tpr - 1u)) != 0 || p.tpr > 32u || threads > kScanThreads || p.ring_offset % 4u != 0 || ((uintptr_t)p.rec & 3u) != 0)
     return spk_fail(rt, SPK_E_UNSUPPORTED, "%s: key dimension %u, value dimension %u or state alignment is outside what the kernel handles", fam, p.dk, p.dv);
+  if (p.d % 2u != 0 || p.dk > 32u * kPrepChunks || (((uintptr_t)p.x | (uintptr_t)p.decay_beta) & 3u) != 0 || ((uintptr_t)p.conv & 7u) != 0)
+    return spk_fail(rt, SPK_E_UNSUPPORTED, "%s: d_model %u is odd, or x, decay_beta or the conv weights are not aligned for word loads", fam, p.d);
   p.tpr_log2 = 0;
   while ((1u << p.tpr_log2) < p.tpr) p.tpr_log2++;
   p.qd = p.heads * p.dk;
@@ -293,11 +331,7 @@ SpkStatus launch_gdp(SpkRt* rt, GdpP p, const char* fam) {
   p.qoff = p.voff + p.nh * p.dv;
   p.rech = p.qoff + p.dk;
   const uint32_t items = p.rows * (p.nh + 1u);
-  const uint32_t nwb = items < 8u ? items : 8u;
-  const uint32_t cap = (uint32_t)rt->sm_count * 8u / p.heads + 1u;
-  uint32_t by = (items + nwb - 1u) / nwb;
-  if (by > cap) by = cap;
-  k_gdp_prep<<<dim3(p.heads, by), nwb * 32u, 0, rt->stream>>>(p);
+  k_gdp_prep<<<dim3(p.heads, items < 16384u ? items : 16384u), kPrepWarps * 32u, 0, rt->stream>>>(p);
   SPK_TRY(spk_launched(rt, p.decode ? "K09 gdp prep" : "K10 gdp_prefill_prep"));
   k_gdp_scan<<<p.heads, threads, 0, rt->stream>>>(p);
   return spk_launched(rt, p.decode ? "K09 gdp scan" : "K10 gdp_prefill_scan");

@@ -9,7 +9,7 @@ in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 **Exact count: 14 kernel families (K01–K14) = 14 `.cu` files = 14 launchers, containing 30 `__global__`
 entry points.**
 
-**As built (M1).** The 14 families and 14 launchers exist; they live in 10 files with 22 `__global__`
+**As built (M1).** The 14 families and 14 launchers exist; they live in 10 files with 23 `__global__`
 entry points (families that share operand decode share a file and templates), plus the residency
 probe's `stream.cu`. Paragraphs marked "As built (M1)" below record where the implementation differs
 from this design and what was measured; the full account is [M1_NOTES.md](M1_NOTES.md).
@@ -188,6 +188,14 @@ write, as the baseline does.
 | Launches per step | 73 in the trunk (40 mixer reads + 32 FFN reads + 1 final readout) |
 | Prefill | 73 × 49,152 + 28 × 6,144 = 3.76 MB per token → 30.8 GB for 8,192 tokens, 137 ms at 225 GB/s `[ESTIMATE]`. The wide residual makes this traffic inherent; fusing write and read is what keeps it at one read and one write of the streams per sublayer. |
 
+**As built (M1).** `<<<M, d/4>>>` (768 threads at d = 3,072, at most 1,024): a thread owns u32 words, two
+adjacent BF16 columns each, so every load and store of a warp is one whole 128-byte line, and it owns
+two words instead of twelve columns. One block-wide reduction serves both reads. The first version
+(`<<<M, 256>>>`, one BF16 value per lane per load) issued half-line requests in a chain twelve deep and
+took 12.7 µs per launch in decode; this one takes 8.9 µs (with a sync each; an empty launch is 4.9 µs).
+The streams stay bit-identical to the reference; the order of the mean's sum depends on d only, so
+decode and prefill agree bit for bit. Requires an even `d_model` ≤ 8,192 and 4-byte aligned buffers.
+
 ### K03 `linear_decode`
 
 The workhorse of decode: 2,086.6 MB of the 2,204.4 MB dense trunk pass through it every step.
@@ -305,6 +313,22 @@ fused with the latent RMSNorm, and the register cap is halved.
 | Measured baseline | effective 178 GB/s at M = 1 (59.61 µs), 208 at M = 3 (150.18 µs), 226 at M = 12 (526.37 µs) per layer `[STUDY §1.3]` |
 | Bytes | 28 × 22.18 distinct experts × 1,769,472 = **1,098.9 MB → 4.88 ms at 225 GB/s, 4.03 ms at 273 GB/s**. Distinct experts follow the study's occupancy model, 92·(1 − e^(−8.46·M/92)) `[STUDY §2.3]`. |
 
+**As built (M1).** Three kernels per call (W1, W2, `k_expert_reduce` with one block per row). M = 1 takes
+`k_expert_line`, not a port of the baseline's M = 1 kernels: in the m16 layout every lane reads one word
+of a different row per MMA, and the memory system charges per request (§1.3 and M1_NOTES §5.2). The
+line kernel loads each code line once, as one coalesced load of 32 words. A word is 16 codes of one row
+and four consecutive words are one 64-column scale group, so lanes 4q…4q+3 hold group q of the line. A
+lane keeps its own word and presents it as A row q of `mma.m16n8k16`, with the activations of the same
+columns as B column q: element (q, q) of the result is the group's Σ code · x, and four MMAs walk the 16
+codes of every word. Scales are read as whole lines in the same row-major order (one scale line per
+eight code lines). An item is 64 rows of W1 (a rotation block, 16 rows per warp) or 16 rows of W2 (4
+per warp); a persistent grid of 128-thread blocks, as many as an SM holds (12 by threads at 42
+registers, 10 for W2 by shared memory), pulls (route, item) pairs. Measured per launch with a sync
+each: W1 62.0 → 51.8 µs, W2 70.3 → 45.7 µs; a K06 call 133.8 → 104.0 µs, 108 → 140 GB/s. The stage is
+compute-bound, not memory-bound (M1_NOTES §5.2.6). The line kernel needs line-aligned records, rows of
+at least eight groups and warps that end on a scale line; anything else, M > 1 and MXFP4 take
+`k_expert<FMT, STAGE, NB>`, the m16 layout with decode in registers.
+
 ### K07 `w25_prefill`
 
 A port of `grouped_mm<Down, Tiles>` `[WT:w25/prefill.cuh]`: per 64-column step, stage inputs with 16-byte
@@ -377,6 +401,16 @@ mixer input (rows 0–23 decay, then `24 + h·3 + j`).
 | Bytes | weights 32 × (589,824 + 135,168) = 23.2 MB; state 25.2 MB read + 3 × 25.2 MB written = 100.7 MB → **123.9 MB, 0.55 ms at 225 GB/s** |
 | Lever L3 | write the full state for row 0 only and, for later rows, the factors (`exp(g)`, `k̂`, `v'`: 55,392 B per mixer per row); the next step replays them in registers with the same operations in the same order, hence bit-identically. Saves about 43 MB per step `[ESTIMATE: 2 full writes avoided (50.3 MB) − factors written and re-read (2 × 2 × 32 × 55,392 B = 7.1 MB)]`. |
 | Pitfalls (each is a parity test) | decay is applied once per token before the three updates; the read uses the state after all three; the L2 norm epsilon is inside the square root; gates must be FP32; the conv state holds raw pre-conv inputs; the output gate is applied before the norm |
+
+**As built (M1).** K09 and K10 launch the same two kernels (`k_gdp_prep`, `k_gdp_scan`) with the same
+thread-to-element mapping, which is what makes prefill ≡ decode hold by construction. Prep:
+`<<<dim3(24, M·4), 256>>>`, one block of eight warps per (head, token, role); the gate's dot product over
+d is eight segments, one per warp, read as whole lines and added in segment order, and the vectors are
+32-channel chunks, one per warp. Scan: `<<<24, 1024>>>`, one block per head; a state row belongs to 16
+threads and thread `part` holds the values `part, part + 16, …`, so a load instruction of a warp reads
+16 consecutive values of each of its two rows. Measured per launch in decode, with a sync each: prep
+16.0 → 11.4 µs (it was one warp per role, 96 half-line pairs in a chain), scan 23.8 → 13.1 µs (it was 16
+contiguous values per thread, 256 partial-line requests per warp). Lever L3 is not implemented.
 
 ### K10 `gdp_prefill`
 
@@ -502,6 +536,12 @@ about 45 µs with all 2,048 selections in use; 53 ms for a 5,961-row prefill (th
   would have changed (the baseline's audit mode).
 - **Per step:** 251.7 MB + rescore → **1.12–1.31 ms at 225 GB/s**; two draft-head passes 159.1 MB → 0.71 ms.
   A Q2 screen for the draft head (lever L1) saves 73 MB per step `[STUDY §1.7]`.
+
+**As built (M1).** Only `head_int4_full`: one `k_linear_u4` launch over the 16,384 tiles, then
+`k_head_post`, which raises NUMERIC_FAULT on a non-finite logit and takes the argmax on request. The
+finiteness check runs on 32 blocks per 262,144 logits (a single block read the megabyte of logits one
+line per warp at a time: 101 µs; now 10.7 µs); the argmax keeps one block. K14 still scans the logits
+with one block (51 µs).
 
 ### K14 `sample_verify`
 

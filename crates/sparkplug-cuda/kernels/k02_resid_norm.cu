@@ -1,18 +1,22 @@
 /* K02 resid_norm — wide-residual write, read mix and RMSNorm, fused (CUDA_KERNELS.md K02).
  *
- * One block per row. Each thread owns every 256th column (12 at d = 3,072) and keeps its mixed
- * values in registers between the two phases: (1) write the streams, form the read mixes and
- * their sums of squares; (2) after one block-wide reduction, scale and store.
+ * One block per row. A thread owns u32 words, two adjacent BF16 columns each, so that every load
+ * and every store of a warp is one whole 128-byte line (M1_NOTES.md §5.2), and the block is wide
+ * (d/4 threads, at most 1,024) so that a thread owns few of them: at d = 3,072, 24 warps with two
+ * words per thread. Mixed values stay in registers between the two phases: (1) write the streams,
+ * form the read mixes and their sums of squares; (2) after one block-wide reduction for both
+ * mixes, scale and store.
  *
  * The write and the mixes use the reference's exact operation order (`__fmul_rn`/`__fadd_rn`), so
  * the stored streams are bit-identical to the reference backend's; only the order of the mean's
- * summation differs (≤ 1 BF16 ulp on the normalised outputs).
+ * summation differs (≤ 1 BF16 ulp on the normalised outputs). The order depends on d alone, not on
+ * the number of rows, so decode and prefill agree bit for bit.
  */
 #include "common.cuh"
 
 namespace {
 
-constexpr int kMaxCols = 16;   /* columns per thread: d_model ≤ 4,096 */
+constexpr int kMaxWords = 4;   /* u32 words per thread: d_model ≤ 8,192 */
 
 struct ResidParams {
   float write_gain[3], retain[3], read_a[3], read_b[3];
@@ -20,79 +24,117 @@ struct ResidParams {
   uint32_t ops, d;
 };
 
-__device__ __forceinline__ float block_sum(float v, float* red) {
-  /* Warp shuffle, then one 8-float shared reduction. */
-  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
-  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-  __syncthreads();
-  float s = 0.0f;
-  for (int w = 0; w < 8; w++) s += red[w];
-  __syncthreads();
-  return s;
+__device__ __forceinline__ float bf16_half(uint32_t w, int h) { return __uint_as_float(h ? w & 0xFFFF0000u : w << 16); }
+
+__device__ __forceinline__ uint32_t bf16_word(float lo, float hi) { return (uint32_t)f32_to_bf16(lo) | ((uint32_t)f32_to_bf16(hi) << 16); }
+
+/* One stream word after the write: s · retain + gain · u, per column, in the reference's order. */
+__device__ __forceinline__ uint32_t resid_write(uint32_t s, uint32_t u, float retain, float gain) {
+  return bf16_word(__fadd_rn(__fmul_rn(bf16_half(s, 0), retain), __fmul_rn(gain, bf16_half(u, 0))),
+                   __fadd_rn(__fmul_rn(bf16_half(s, 1), retain), __fmul_rn(gain, bf16_half(u, 1))));
 }
 
-__global__ void __launch_bounds__(256) k_resid_norm(uint16_t* __restrict__ streams, const uint16_t* __restrict__ update, uint16_t* __restrict__ out_a,
-                                                    uint16_t* __restrict__ out_b, const uint16_t* __restrict__ plain_in,
-                                                    const uint16_t* __restrict__ weight_a, const uint16_t* __restrict__ weight_b, ResidParams p) {
-  __shared__ float red[8];
-  const uint32_t d = p.d, r = blockIdx.x;
-  float ma[kMaxCols], mb[kMaxCols];
+__device__ __forceinline__ float resid_mix(const float g[3], uint32_t w0, uint32_t w1, uint32_t w2, int h) {
+  return __fadd_rn(__fadd_rn(__fmul_rn(g[0], bf16_half(w0, h)), __fmul_rn(g[1], bf16_half(w1, h))), __fmul_rn(g[2], bf16_half(w2, h)));
+}
+
+/* out = m · rinv · weight for the thread's words. */
+__device__ __forceinline__ void resid_store(uint32_t* o, const uint32_t* weight, const float* m, float rinv, uint32_t hw) {
+  int n = 0;
+  for (uint32_t i = threadIdx.x; i < hw; i += blockDim.x, n += 2) {
+    const uint32_t w = weight[i];
+    o[i] = bf16_word(__fmul_rn(__fmul_rn(m[n], rinv), bf16_half(w, 0)), __fmul_rn(__fmul_rn(m[n + 1], rinv), bf16_half(w, 1)));
+  }
+}
+
+__global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ streams, const uint32_t* __restrict__ update, uint32_t* __restrict__ out_a,
+                                                     uint32_t* __restrict__ out_b, const uint32_t* __restrict__ plain_in,
+                                                     const uint32_t* __restrict__ weight_a, const uint32_t* __restrict__ weight_b, ResidParams p) {
+  __shared__ float red[2][32]; /* per warp: the sums of squares of the two mixes */
+  __shared__ float tot[2];
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, hw = p.d / 2u, r = blockIdx.x;
+  float ma[2 * kMaxWords], mb[2 * kMaxWords];
   float sa = 0.0f, sb = 0.0f;
   int n = 0;
   if (p.ops & SPK_RN_PLAIN) {
-    const uint16_t* x = plain_in + (uint64_t)r * d;
-    for (uint32_t i = threadIdx.x; i < d; i += 256, n++) {
-      ma[n] = bf16_to_f32(x[i]);
+    const uint32_t* x = plain_in + (uint64_t)r * hw;
+    for (uint32_t i = tid; i < hw; i += blockDim.x, n += 2) {
+      const uint32_t w = x[i];
+      ma[n] = bf16_half(w, 0);
+      ma[n + 1] = bf16_half(w, 1);
       sa += ma[n] * ma[n];
+      sa += ma[n + 1] * ma[n + 1];
     }
   } else {
-    uint16_t* st = streams + (uint64_t)r * 3u * d;
-    const uint16_t* u = update + (uint64_t)r * d;
-    for (uint32_t i = threadIdx.x; i < d; i += 256, n++) {
-      float s0 = bf16_to_f32(st[i]), s1 = bf16_to_f32(st[d + i]), s2 = bf16_to_f32(st[2u * d + i]);
+    uint32_t* st = streams + (uint64_t)r * 3u * hw;
+    const uint32_t* u = update + (uint64_t)r * hw;
+    for (uint32_t i = tid; i < hw; i += blockDim.x, n += 2) {
+      uint32_t w0 = st[i], w1 = st[hw + i], w2 = st[2u * hw + i];
       if (p.ops & SPK_RN_WRITE) {
-        const float uv = bf16_to_f32(u[i]);
-        const uint16_t b0 = f32_to_bf16(__fadd_rn(__fmul_rn(s0, p.retain[0]), __fmul_rn(p.write_gain[0], uv)));
-        const uint16_t b1 = f32_to_bf16(__fadd_rn(__fmul_rn(s1, p.retain[1]), __fmul_rn(p.write_gain[1], uv)));
-        const uint16_t b2 = f32_to_bf16(__fadd_rn(__fmul_rn(s2, p.retain[2]), __fmul_rn(p.write_gain[2], uv)));
-        st[i] = b0;
-        st[d + i] = b1;
-        st[2u * d + i] = b2;
-        s0 = bf16_to_f32(b0);
-        s1 = bf16_to_f32(b1);
-        s2 = bf16_to_f32(b2);
+        const uint32_t uw = u[i];
+        w0 = resid_write(w0, uw, p.retain[0], p.write_gain[0]);
+        w1 = resid_write(w1, uw, p.retain[1], p.write_gain[1]);
+        w2 = resid_write(w2, uw, p.retain[2], p.write_gain[2]);
+        st[i] = w0;
+        st[hw + i] = w1;
+        st[2u * hw + i] = w2;
       }
-      if (p.ops & SPK_RN_READ_A) {
-        ma[n] = __fadd_rn(__fadd_rn(__fmul_rn(p.read_a[0], s0), __fmul_rn(p.read_a[1], s1)), __fmul_rn(p.read_a[2], s2));
-        sa += ma[n] * ma[n];
-      }
-      if (p.ops & SPK_RN_READ_B) {
-        mb[n] = __fadd_rn(__fadd_rn(__fmul_rn(p.read_b[0], s0), __fmul_rn(p.read_b[1], s1)), __fmul_rn(p.read_b[2], s2));
-        sb += mb[n] * mb[n];
+#pragma unroll
+      for (int h = 0; h < 2; h++) {
+        if (p.ops & SPK_RN_READ_A) {
+          ma[n + h] = resid_mix(p.read_a, w0, w1, w2, h);
+          sa += ma[n + h] * ma[n + h];
+        }
+        if (p.ops & SPK_RN_READ_B) {
+          mb[n + h] = resid_mix(p.read_b, w0, w1, w2, h);
+          sb += mb[n + h] * mb[n + h];
+        }
       }
     }
   }
-  if (p.ops & (SPK_RN_READ_A | SPK_RN_PLAIN)) {
-    const float ms = block_sum(sa, red) / (float)d;
-    const float rinv = 1.0f / sqrtf(ms + p.eps);
-    uint16_t* o = out_a + (uint64_t)r * d;
-    n = 0;
-    for (uint32_t i = threadIdx.x; i < d; i += 256, n++) o[i] = f32_to_bf16(__fmul_rn(__fmul_rn(ma[n], rinv), bf16_to_f32(weight_a[i])));
+  if ((p.ops & (SPK_RN_READ_A | SPK_RN_READ_B | SPK_RN_PLAIN)) == 0) return;
+  /* Both sums: lanes, then the block's warps in warp 0. */
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    sa += __shfl_xor_sync(0xFFFFFFFFu, sa, o);
+    sb += __shfl_xor_sync(0xFFFFFFFFu, sb, o);
   }
-  if (p.ops & SPK_RN_READ_B) {
-    const float ms = block_sum(sb, red) / (float)d;
-    const float rinv = 1.0f / sqrtf(ms + p.eps);
-    uint16_t* o = out_b + (uint64_t)r * d;
-    n = 0;
-    for (uint32_t i = threadIdx.x; i < d; i += 256, n++) o[i] = f32_to_bf16(__fmul_rn(__fmul_rn(mb[n], rinv), bf16_to_f32(weight_b[i])));
+  if (lane == 0) {
+    red[0][warp] = sa;
+    red[1][warp] = sb;
   }
+  __syncthreads();
+  if (warp == 0) {
+    const bool on = lane < (blockDim.x >> 5);
+    float ta = on ? red[0][lane] : 0.0f, tb = on ? red[1][lane] : 0.0f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      ta += __shfl_xor_sync(0xFFFFFFFFu, ta, o);
+      tb += __shfl_xor_sync(0xFFFFFFFFu, tb, o);
+    }
+    if (lane == 0) {
+      tot[0] = ta;
+      tot[1] = tb;
+    }
+  }
+  __syncthreads();
+  if (p.ops & (SPK_RN_READ_A | SPK_RN_PLAIN)) resid_store(out_a + (uint64_t)r * hw, weight_a, ma, 1.0f / sqrtf(tot[0] / (float)p.d + p.eps), hw);
+  if (p.ops & SPK_RN_READ_B) resid_store(out_b + (uint64_t)r * hw, weight_b, mb, 1.0f / sqrtf(tot[1] / (float)p.d + p.eps), hw);
 }
 
 }  // namespace
 
 extern "C" SpkStatus spk_k_resid_norm(SpkRt* rt, const SpkResidNormArgs* a) {
   SPK_ARGS(rt, a, "K02");
-  SPK_REQUIRE(rt, a->rows > 0 && a->d_model > 0 && a->d_model <= 256u * kMaxCols, "K02: d_model %u is outside (0, %u]", a->d_model, 256u * kMaxCols);
+  SPK_REQUIRE(rt, a->rows > 0 && a->d_model > 0, "K02: empty window");
+  /* Words per row, and a block of d/4 threads (whole warps, at most 1,024). */
+  const uint32_t hw = a->d_model / 2u;
+  uint32_t threads = (uint32_t)spk_up((hw + 1u) / 2u, 32);
+  if (threads > 1024u) threads = 1024u;
+  const uintptr_t ptrs = (uintptr_t)a->streams | (uintptr_t)a->update | (uintptr_t)a->out_a | (uintptr_t)a->out_b | (uintptr_t)a->plain_in | (uintptr_t)a->weight_a |
+                         (uintptr_t)a->weight_b;
+  if (a->d_model % 2u != 0 || hw > threads * (uint32_t)kMaxWords || (ptrs & 3u) != 0)
+    return spk_fail(rt, SPK_E_UNSUPPORTED, "K02: d_model %u is odd or above %u, or a buffer is not 4-byte aligned", a->d_model, 2048u * (uint32_t)kMaxWords);
   ResidParams p;
   for (int s = 0; s < 3; s++) {
     p.write_gain[s] = a->write_gain[s];
@@ -113,7 +155,7 @@ extern "C" SpkStatus spk_k_resid_norm(SpkRt* rt, const SpkResidNormArgs* a) {
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_A) || (a->out_a && a->weight_a), "K02: READ_A needs out_a and weight_a");
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_B) || (a->out_b && a->weight_b), "K02: READ_B needs out_b and weight_b");
   }
-  k_resid_norm<<<a->rows, 256, 0, rt->stream>>>((uint16_t*)a->streams, (const uint16_t*)a->update, (uint16_t*)a->out_a, (uint16_t*)a->out_b,
-                                               (const uint16_t*)a->plain_in, (const uint16_t*)a->weight_a, (const uint16_t*)a->weight_b, p);
+  k_resid_norm<<<a->rows, threads, 0, rt->stream>>>((uint32_t*)a->streams, (const uint32_t*)a->update, (uint32_t*)a->out_a, (uint32_t*)a->out_b,
+                                                   (const uint32_t*)a->plain_in, (const uint32_t*)a->weight_a, (const uint32_t*)a->weight_b, p);
   return spk_launched(rt, "K02 resid_norm");
 }

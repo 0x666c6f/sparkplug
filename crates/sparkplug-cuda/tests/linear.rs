@@ -29,6 +29,21 @@ fn tiles(n: usize, k: usize) -> Vec<u8> {
     int4::pack(&int4::quantize(&w, n, k))
 }
 
+fn weight<B: Backend>(b: &mut B, tiles: &[u8], n: usize, k: usize) -> SpkWeight {
+    SpkWeight {
+        dev: put(b, tiles, MemClass::Scratch),
+        bytes: tiles.len() as u64,
+        format: TensorFormat::Int4G32T16 as u16 as u32,
+        n: n as u32,
+        k: k as u32,
+        group: 32,
+        tile_rows: 16,
+        stride_bytes: int4_stride(k as u64),
+        sub_offsets: int4::sub_offsets(k as u64),
+        ..Default::default()
+    }
+}
+
 struct Case<'a> {
     n: usize,
     k: usize,
@@ -43,18 +58,7 @@ struct Case<'a> {
 /// The stored output of the selected row.
 fn run<B: Backend>(b: &mut B, c: &Case) -> Vec<u8> {
     let (n, k) = (c.n, c.k);
-    let w = SpkWeight {
-        dev: put(b, c.tiles, MemClass::Scratch),
-        bytes: c.tiles.len() as u64,
-        format: TensorFormat::Int4G32T16 as u16 as u32,
-        n: n as u32,
-        k: k as u32,
-        group: 32,
-        tile_rows: 16,
-        stride_bytes: int4_stride(k as u64),
-        sub_offsets: int4::sub_offsets(k as u64),
-        ..Default::default()
-    };
+    let w = weight(b, c.tiles, n, k);
     let width = if c.epilogue == SPK_EPI_F32 { 4 } else { 2 };
     let rows = c.rows as usize;
     let add: Vec<f32> = (0..rows * n).map(|i| noise(i + 99) * 3.0).collect();
@@ -187,5 +191,61 @@ fn fixed_point_staging_holds_at_the_edges_of_the_exponent_range() {
         let (y, r) = (f32_slice(&run(&mut cuda, &c)), f32_slice(&run(&mut refb, &c)));
         assert!(r.iter().all(|v| !v.is_finite()), "{bad}: the reference keeps finite outputs");
         assert!(y.iter().all(|v| !v.is_finite()), "{bad}: the device laundered a non-finite activation");
+    }
+}
+
+/// K13 with the full head: `flags_out`, the argmax, and the indices of the non-finite logits.
+fn head<B: Backend>(b: &mut B, n: usize, k: usize, tiles: &[u8], x: &[u8], ops: u32) -> (u32, u32, Vec<usize>) {
+    let logits = put(b, &vec![0u8; n * 4], MemClass::Scratch);
+    let argmax_out = put(b, &[0u8; 4], MemClass::Scratch);
+    let ctl = put(b, &SpkStepCtl::default().to_bytes(), MemClass::Control);
+    let a = SpkHeadArgs {
+        head: weight(b, tiles, n, k),
+        x: put(b, x, MemClass::Scratch),
+        logits,
+        argmax_out,
+        ctl,
+        ops,
+        rows: 1,
+        row_sel: SPK_ROWS_ALL,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::HeadScreen(&a)).unwrap();
+    b.sync().unwrap();
+    let (mut c, mut am, mut l) = ([0u8; 512], [0u8; 4], vec![0u8; n * 4]);
+    b.read(ctl, &mut c).unwrap();
+    b.read(argmax_out, &mut am).unwrap();
+    b.read(logits, &mut l).unwrap();
+    let bad = f32_slice(&l).iter().enumerate().filter(|(_, v)| !v.is_finite()).map(|(i, _)| i).collect();
+    (SpkStepCtl::from_bytes(&c).flags_out, u32::from_le_bytes(am), bad)
+}
+
+/// K13's finiteness check runs on many blocks unless the argmax is asked for: one non-finite
+/// logit must raise NUMERIC_FAULT wherever it is, in both layouts, and a clean row must not. The
+/// logit is made infinite through one scale of the packed matrix, so every other row stays finite.
+#[test]
+fn the_head_flags_one_non_finite_logit_wherever_it_is() {
+    let mut cuda = CudaBackend::new().unwrap();
+    let mut refb = ReferenceBackend::new();
+    let (n, k) = (40960usize, 3072usize);
+    let clean = tiles(n, k);
+    let x = activations(1, k, 17);
+    let (f, pick, bad) = head(&mut cuda, n, k, &clean, &x, SPK_HEAD_FULL | SPK_HEAD_ARGMAX);
+    let (fr, pick_r, bad_r) = head(&mut refb, n, k, &clean, &x, SPK_HEAD_FULL | SPK_HEAD_ARGMAX);
+    assert!(bad.is_empty() && bad_r.is_empty() && f & CTL_NUMERIC_FAULT == 0 && fr & CTL_NUMERIC_FAULT == 0, "a clean head raised a fault");
+    assert_eq!(pick, pick_r, "argmax");
+    assert_eq!(head(&mut cuda, n, k, &clean, &x, SPK_HEAD_FULL).0 & CTL_NUMERIC_FAULT, 0, "a clean head raised a fault");
+    let (stride, scales) = (int4_stride(k as u64) as usize, int4::sub_offsets(k as u64)[1] as usize);
+    for row in [0usize, 20_011, n - 1] {
+        let mut t = clean.clone();
+        let at = row / 16 * stride + scales + row % 16 * 2; // the BF16 scale of (row, group 0)
+        t[at..at + 2].copy_from_slice(&0x7F80u16.to_le_bytes());
+        let (fr, _, bad_r) = head(&mut refb, n, k, &t, &x, SPK_HEAD_FULL);
+        assert!(fr & CTL_NUMERIC_FAULT != 0 && bad_r == [row], "reference: row {row} gave {bad_r:?}, flags {fr:#x}");
+        for ops in [SPK_HEAD_FULL, SPK_HEAD_FULL | SPK_HEAD_ARGMAX] {
+            let (f, _, bad) = head(&mut cuda, n, k, &t, &x, ops);
+            assert!(bad == [row], "device: row {row} gave {bad:?}");
+            assert!(f & CTL_NUMERIC_FAULT != 0, "device, ops {ops}: the non-finite logit {row} was not flagged");
+        }
     }
 }
