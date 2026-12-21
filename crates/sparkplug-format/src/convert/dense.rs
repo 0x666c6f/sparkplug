@@ -12,15 +12,17 @@
 //! of a consolidated checkpoint into it (the permutation Hugging Face's own conversion applies),
 //! so both layouts of the same weights convert to the same payload. `META_PARAMS` holds the
 //! canonical parameters ([`canonical_from_consolidated`], [`canonical_from_hf`]), whatever the
-//! source's own file looked like.
+//! source's own file looked like. Muse-Glimmer is the same family with a block of its own and a
+//! module of its own ([`super::muse`]).
 //!
-//! Both readers are strict ([`Keys`]): a key they do not know is refused by name, and one that is
+//! The readers are strict ([`Keys`]): a key they do not know is refused by name, and one that is
 //! missing means what the reference implementation takes it to mean. RoPE has a module of its own
 //! ([`Rope`]).
 use serde_json::{json, Value};
 use sparkplug_core::ArchId;
 
 use super::keys::Keys;
+use super::muse::MuseBlock;
 use super::rope::Rope;
 use crate::FormatError;
 
@@ -33,6 +35,78 @@ pub enum SourceLayout {
     #[default]
     Consolidated,
     Hf,
+    /// Hugging Face's for Muse-Glimmer: rotate-half too, the text model one level down.
+    MuseGlimmer,
+}
+
+/// What the checkpoint calls the parts of one block. A list is stacked in its order.
+pub struct BlockNames {
+    pub attn_norm: Vec<String>,
+    pub qkv: Vec<String>,
+    pub wo: String,
+    pub ffn_norm: Vec<String>,
+    /// The SwiGLU gate.
+    pub w1: String,
+    /// The up projection.
+    pub w3: String,
+    pub w2: String,
+}
+
+/// What the checkpoint calls the tensors outside the blocks.
+pub struct GlobalNames {
+    pub norm: &'static str,
+    pub embed: &'static str,
+    pub head: &'static str,
+}
+
+impl SourceLayout {
+    pub fn block(self, l: u64) -> BlockNames {
+        let list = |prefix: &str, parts: &[&str]| parts.iter().map(|p| format!("{prefix}.{p}.weight")).collect::<Vec<_>>();
+        match self {
+            SourceLayout::Consolidated => {
+                let p = format!("layers.{l}");
+                BlockNames {
+                    attn_norm: list(&p, &["attention_norm"]),
+                    qkv: list(&p, &["attention.wq", "attention.wk", "attention.wv"]),
+                    wo: format!("{p}.attention.wo.weight"),
+                    ffn_norm: list(&p, &["ffn_norm"]),
+                    w1: format!("{p}.feed_forward.w1.weight"),
+                    w3: format!("{p}.feed_forward.w3.weight"),
+                    w2: format!("{p}.feed_forward.w2.weight"),
+                }
+            }
+            SourceLayout::Hf | SourceLayout::MuseGlimmer => {
+                let muse = self == SourceLayout::MuseGlimmer;
+                let p = if muse { format!("model.language_model.layers.{l}") } else { format!("model.layers.{l}") };
+                let (q, k, v, g) = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj");
+                BlockNames {
+                    // The norm before a sublayer, then the one after it. In a Llama block
+                    // `post_attention_layernorm` is the one before the MLP.
+                    attn_norm: if muse { list(&p, &["input_layernorm", "post_attention_layernorm"]) } else { list(&p, &["input_layernorm"]) },
+                    qkv: if muse { list(&p, &[q, k, v, g]) } else { list(&p, &[q, k, v]) },
+                    wo: format!("{p}.self_attn.o_proj.weight"),
+                    ffn_norm: if muse {
+                        list(&p, &["pre_feedforward_layernorm", "post_feedforward_layernorm"])
+                    } else {
+                        list(&p, &["post_attention_layernorm"])
+                    },
+                    w1: format!("{p}.mlp.gate_proj.weight"),
+                    w3: format!("{p}.mlp.up_proj.weight"),
+                    w2: format!("{p}.mlp.down_proj.weight"),
+                }
+            }
+        }
+    }
+
+    pub fn globals(self) -> GlobalNames {
+        match self {
+            SourceLayout::Consolidated => GlobalNames { norm: "norm.weight", embed: "tok_embeddings.weight", head: "output.weight" },
+            SourceLayout::Hf => GlobalNames { norm: "model.norm.weight", embed: "model.embed_tokens.weight", head: "lm_head.weight" },
+            SourceLayout::MuseGlimmer => {
+                GlobalNames { norm: "model.language_model.norm.weight", embed: "model.language_model.embed_tokens.weight", head: "lm_head.weight" }
+            }
+        }
+    }
 }
 
 /// What the dense inventory needs beyond the shared dimensions.
@@ -42,9 +116,13 @@ pub struct DenseDims {
     pub q_heads: u64,
     pub kv_heads: u64,
     pub head_dim: u64,
+    /// ε of the RMSNorms.
+    pub norm_eps: f64,
     pub rope: Rope,
     /// The head is the embedding table (no `output.weight` / `lm_head.weight`).
     pub tied: bool,
+    /// Muse-Glimmer's block; `None` is the Llama block.
+    pub block: Option<MuseBlock>,
     /// The source's layout: tensor names, and whether q and k rows are permuted. Not part of the
     /// artifact; set from the checkpoint being read.
     pub layout: SourceLayout,
@@ -52,9 +130,21 @@ pub struct DenseDims {
 
 impl DenseDims {
     /// Rows of the fused QKV projection, and the first of them that carry RoPE (q and k heads).
+    /// The rows of a gate on the attention's output, one per element of it, come last.
     pub fn qkv_rows(&self) -> (u64, u64) {
         let (q, kv) = (self.q_heads * self.head_dim, self.kv_heads * self.head_dim);
-        (q + 2 * kv, q + kv)
+        (q + 2 * kv + if self.block.is_some() { q } else { 0 }, q + kv)
+    }
+
+    /// The shape and the values of `ROPE_INV_FREQ`: `[head_dim / 2]`, and with layers that have no
+    /// positions `[2, head_dim / 2]`, the second row the zeros that rotate by nothing.
+    pub fn rope_table(&self) -> (Vec<u64>, Vec<f32>) {
+        let (half, mut f) = (self.head_dim / 2, self.rope.inv_freq(self.head_dim));
+        if !self.block.as_ref().is_some_and(MuseBlock::has_nope) {
+            return (vec![half], f);
+        }
+        f.resize(2 * half as usize, 0.0);
+        (vec![2, half], f)
     }
 
     /// What conversion does to the stacked q, k and v rows of the source.
@@ -116,9 +206,9 @@ pub fn is_dense(v: &Value) -> bool {
 /// `[dim, n_layers, head_dim, hidden_dim, n_heads, n_kv_heads, vocab_size]`.
 type Shape = [u64; 7];
 
-fn canonical(arch: &str, shape: Shape, eps: f64, rope: &Rope, max_pos: u64, tied: bool) -> Vec<u8> {
+pub(super) fn canonical(arch: &str, shape: Shape, eps: f64, rope: &Rope, max_pos: u64, tied: bool) -> Value {
     let [dim, n_layers, head_dim, hidden_dim, n_heads, n_kv_heads, vocab_size] = shape;
-    let v = json!({
+    json!({
         "sparkplug_arch": arch,
         "dim": dim,
         "n_layers": n_layers,
@@ -133,11 +223,14 @@ fn canonical(arch: &str, shape: Shape, eps: f64, rope: &Rope, max_pos: u64, tied
         "max_position_embeddings": max_pos,
         "tied_embeddings": tied,
         "rope_layout": "rotate_half",
-    });
-    serde_json::to_vec_pretty(&v).expect("serialisable")
+    })
 }
 
-fn arch_name(k: &Keys) -> Result<&'static str, FormatError> {
+fn bytes(canonical: Value) -> Vec<u8> {
+    serde_json::to_vec_pretty(&canonical).expect("serialisable")
+}
+
+pub(super) fn arch_name(k: &Keys) -> Result<&'static str, FormatError> {
     match k.str("sparkplug_arch")? {
         Some("tiny_dense") => Ok("tiny_dense"),
         None | Some("dense_gqa") => Ok("dense_gqa"),
@@ -218,7 +311,7 @@ pub fn canonical_from_consolidated(v: &Value) -> Result<Vec<u8>, FormatError> {
     };
     let rope = Rope::from_consolidated(&k, max)?;
     let tied = k.flag("tied_embeddings")?.unwrap_or(false);
-    Ok(canonical(arch_name(&k)?, shape, k.num("norm_eps")?.unwrap_or(1e-5), &rope, context(&k, max, None)?, tied))
+    Ok(bytes(canonical(arch_name(&k)?, shape, k.num("norm_eps")?.unwrap_or(1e-5), &rope, context(&k, max, None)?, tied)))
 }
 
 /// What a `config.json` means when it leaves a key out: the defaults of transformers'
@@ -320,7 +413,7 @@ pub fn canonical_from_hf(json: &[u8]) -> Result<Vec<u8>, FormatError> {
     let rope = Rope::from_hf(&k, max)?;
     let tied = k.flag("tie_word_embeddings")?.unwrap_or(false);
     let context = context(&k, max, absent.sliding_window)?;
-    Ok(canonical(arch_name(&k)?, shape, k.num("rms_norm_eps")?.unwrap_or(absent.eps), &rope, context, tied))
+    Ok(bytes(canonical(arch_name(&k)?, shape, k.num("rms_norm_eps")?.unwrap_or(absent.eps), &rope, context, tied)))
 }
 
 /// `(arch, d_model, vocab, hidden, dense dims)` from canonical parameters.
@@ -330,15 +423,24 @@ pub fn parse(v: &Value) -> Result<(ArchId, u64, u64, u64, DenseDims), FormatErro
         "tiny_dense" => ArchId::TINY_DENSE,
         _ => ArchId::DENSE_GQA,
     };
+    k.only(&[
+        &["sparkplug_arch", "dim", "n_layers", "head_dim", "hidden_dim", "n_heads", "n_kv_heads", "norm_eps", "vocab_size"],
+        &["rope_theta", "rope_scaling", "rope_layout", "max_position_embeddings", "tied_embeddings"],
+        &["block", "bos_token_id", "eos_token_ids"],
+    ])?;
     let (dim, n_heads) = (k.need_int("dim")?, k.need_int("n_heads")?);
+    let layers = k.need_int("n_layers")?;
+    let block = k.object("block")?.map(|b| MuseBlock::from_canonical(&b, layers)).transpose()?;
     let dd = DenseDims {
-        layers: k.need_int("n_layers")?,
+        layers,
         q_heads: n_heads,
         kv_heads: k.int("n_kv_heads")?.unwrap_or(n_heads),
         head_dim: k.int("head_dim")?.unwrap_or(dim / n_heads.max(1)),
+        norm_eps: k.num("norm_eps")?.unwrap_or(1e-5),
         rope: Rope::from_canonical(v)?,
         tied: k.flag("tied_embeddings")?.unwrap_or(false),
-        layout: SourceLayout::Consolidated,
+        layout: if block.is_some() { SourceLayout::MuseGlimmer } else { SourceLayout::Consolidated },
+        block,
     };
     if dd.layers == 0 || dd.kv_heads == 0 || dd.q_heads % dd.kv_heads != 0 || dd.head_dim % 2 != 0 || dd.layers > u16::MAX as u64 / 2 {
         return k.shape_error(format!("{} q heads over {} KV heads of {} in {} layers", dd.q_heads, dd.kv_heads, dd.head_dim, dd.layers));

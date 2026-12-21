@@ -3,6 +3,7 @@ pub mod dense;
 pub mod inspect;
 pub mod inventory;
 pub mod keys;
+pub mod muse;
 pub mod plan;
 pub mod rope;
 pub mod safetensors;
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use sparkplug_core::{ArchId, RecipeId};
 
-pub use inventory::{Dims, Planned, SecKey, Src};
+pub use inventory::{Dims, LeftOut, Planned, SecKey, Src};
 pub use plan::Plan;
 pub use verify::{verify, VerifyReport, VerifySources};
 pub use write::{convert, ConvertReport};
@@ -86,7 +87,15 @@ pub fn read_shortlist(path: &Path) -> Result<Vec<u32>, FormatError> {
 /// Hugging Face `config.json` ([`dense`]).
 fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
     let (params, layout) = match ckpt.layout {
-        dense::SourceLayout::Hf => (dense::canonical_from_hf(&ckpt.file("config.json")?)?, dense::SourceLayout::Hf),
+        dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer => {
+            let config = ckpt.file("config.json")?;
+            if serde_json::from_slice(&config).is_ok_and(|v| muse::is_muse(&v)) {
+                let generation = ckpt.file("generation_config.json").ok();
+                (muse::canonical_from_config(&config, generation.as_deref())?, dense::SourceLayout::MuseGlimmer)
+            } else {
+                (dense::canonical_from_hf(&config)?, dense::SourceLayout::Hf)
+            }
+        }
         dense::SourceLayout::Consolidated => {
             let raw = ckpt.file("params.json")?;
             let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| FormatError::Inventory(format!("params.json: {e}")))?;
@@ -173,8 +182,9 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     if !opts.q2_screen {
         tensors.retain(|t| !matches!(t.src, Src::Q2Codes | Src::Q2Params));
     }
+    let left_out = dims.dense.as_ref().map(|dd| inventory::left_out(dd, &tensors, &ckpt)).transpose()?.flatten();
     let meta = [params.len() as u64, tekken_json.len() as u64, toktab.encoded_len() as u64];
-    let plan = Plan::layout(dims.clone(), opts.recipe, tensors, meta);
+    let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };
     Ok((Inputs { ckpt, dims, params, tekken_json, toktab, w25, shortlist }, plan))
 }
 

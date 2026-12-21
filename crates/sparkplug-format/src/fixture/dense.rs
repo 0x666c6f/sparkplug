@@ -118,6 +118,7 @@ impl Variant {
             (SourceLayout::Consolidated, _) => "native",
             (SourceLayout::Hf, ConfigStyle::V4) => "hf",
             (SourceLayout::Hf, ConfigStyle::V5) => "hf5",
+            (SourceLayout::MuseGlimmer, _) => "muse",
         };
         format!("{layout}{}{}", if self.tied { "-tied" } else { "" }, self.rope.tag())
     }
@@ -128,7 +129,7 @@ const STEP_VARIANCE: f32 = 23.5;
 
 /// A `[n, k]` matrix on the INT4-g32 grid whose rows have a gain near `gain` (weights of standard
 /// deviation about `gain / √k`).
-fn grid_matrix(rng: &mut Rng, n: usize, k: usize, gain: f32) -> Vec<f32> {
+pub(super) fn grid_matrix(rng: &mut Rng, n: usize, k: usize, gain: f32) -> Vec<f32> {
     let step = gain / (k as f32).sqrt() / STEP_VARIANCE.sqrt();
     let e = step.log2().round() as i32;
     let mut w = vec![0f32; n * k];
@@ -153,7 +154,7 @@ fn norm_weight(rng: &mut Rng, n: usize) -> Vec<f32> {
     (0..n).map(|_| sparkplug_core::numerics::round_bf16(1.0 + 0.1 * rng.normal())).collect()
 }
 
-fn bf16_bytes(v: &[f32]) -> Vec<u8> {
+pub(super) fn bf16_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|&x| f32_to_bf16(x).to_le_bytes()).collect()
 }
 
@@ -263,6 +264,9 @@ pub fn config_json(v: Variant) -> String {
 /// Writes the checkpoint of `seed` in `variant` under `dir` (`tiny-dense-<tag>/`) and returns its
 /// directory.
 pub fn write_checkpoint(dir: &Path, seed: u64, variant: Variant) -> Result<PathBuf, FormatError> {
+    if variant.layout == SourceLayout::MuseGlimmer {
+        return Err(FormatError::Unsupported("Muse-Glimmer has a fixture of its own, fixture::muse".into()));
+    }
     let ck = dir.join(format!("tiny-dense-{}", variant.tag()));
     std::fs::create_dir_all(&ck).map_err(|e| FormatError::io(ck.display(), e))?;
     let m = model(seed);
@@ -311,12 +315,12 @@ pub fn build_artifact(dir: &Path, seed: u64, variant: Variant) -> Result<(PathBu
     Ok((ck, report))
 }
 
-fn rms_norm(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
+pub(super) fn rms_norm(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
     let r = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + eps).sqrt();
     x.iter().zip(w).map(|(v, g)| v * r * g).collect()
 }
 
-fn matvec(w: &[f64], x: &[f64]) -> Vec<f64> {
+pub(super) fn matvec(w: &[f64], x: &[f64]) -> Vec<f64> {
     w.chunks(x.len()).map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
 }
 
@@ -385,7 +389,7 @@ impl OracleConfig {
     }
 }
 
-fn frequency(head_dim: usize, theta: f64, i: usize) -> f64 {
+pub(super) fn frequency(head_dim: usize, theta: f64, i: usize) -> f64 {
     theta.powf(-2.0 * i as f64 / head_dim as f64)
 }
 
@@ -418,7 +422,7 @@ fn yarn_frequencies(head_dim: usize, theta: f64, factor: f64, ctx: f64, fast: f6
 
 /// Rotates one head by `pos`: pairs `(2i, 2i + 1)` (interleaved, a consolidated checkpoint's) or
 /// `(i, i + head_dim / 2)` (rotate-half, Hugging Face's), with `cos` and `sin` times `gain`.
-fn rope(x: &mut [f64], pos: usize, freqs: &[f64], gain: f64, rotate_half: bool) {
+pub(super) fn rope(x: &mut [f64], pos: usize, freqs: &[f64], gain: f64, rotate_half: bool) {
     let half = x.len() / 2;
     for (i, f) in freqs.iter().enumerate() {
         let (s, c) = (pos as f64 * f).sin_cos();

@@ -7,6 +7,7 @@ use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
 
 use super::dense::{self, DenseDims, RopeRows, SourceLayout};
+use super::muse;
 use super::safetensors::Checkpoint;
 use crate::FormatError;
 
@@ -195,8 +196,15 @@ pub enum Src {
         parts: Vec<String>,
         rope: RopeRows,
     },
-    /// The RoPE inverse frequencies, derived from the parameters ([`super::rope::Rope::inv_freq`]).
+    /// The RoPE inverse frequencies, derived from the parameters ([`DenseDims::rope_table`]).
     RopeInvFreq,
+    /// Norm weights the checkpoint stores around zero, as the factors `1 + w` ([`muse::centered`]).
+    Centered(Vec<String>),
+    /// The rows of a BF16 matrix over their RMS ([`muse::normed_rows`]).
+    NormedRows {
+        part: String,
+        eps: f64,
+    },
     /// Rows of the LM head selected by the shortlist (`MTP_DRAFT_HEAD`).
     DraftHead,
     /// Row-stacked BF16 matrices with their `qscale_weight`, converted to MXFP8. Names without `.weight`.
@@ -210,6 +218,17 @@ pub enum Src {
     Q2Codes,
     Q2Params,
     Shortlist,
+}
+
+impl Src {
+    /// The checkpoint tensors a dense artifact's tensor is made from.
+    pub fn dense_sources(&self) -> Vec<String> {
+        match self {
+            Src::Raw(p) | Src::Int4(p) | Src::Int4Rope { parts: p, .. } | Src::Centered(p) => p.clone(),
+            Src::NormedRows { part, .. } => vec![part.clone()],
+            _ => vec![],
+        }
+    }
 }
 
 /// One tensor of the plan; `offset` is filled by the layout.
@@ -303,6 +322,16 @@ impl Builder<'_> {
         let elems: u64 = shape.iter().product();
         self.check_concat(&parts, "BF16", elems, &name)?;
         let mut p = Self::base(name, role, layer, TensorFormat::RawBf16, shape, sec, elems * 2, Src::Raw(parts));
+        p.stride = shape.last().copied().unwrap_or(1) * 2;
+        self.push(p);
+        Ok(())
+    }
+
+    /// BF16 values computed from BF16 sources that hold as many elements.
+    fn derived(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) -> Result<(), FormatError> {
+        let elems: u64 = shape.iter().product();
+        self.check_concat(&src.dense_sources(), "BF16", elems, &name)?;
+        let mut p = Self::base(name, role, layer, TensorFormat::RawBf16, shape, sec, elems * 2, src);
         p.stride = shape.last().copied().unwrap_or(1) * 2;
         self.push(p);
         Ok(())
@@ -440,10 +469,11 @@ fn q2_screen(b: &mut Builder, v: u64, d: u64) -> Result<(), FormatError> {
     Ok(())
 }
 
-/// The tensor list of a dense GQA checkpoint (recipe `int4`): per block the two RMSNorm weights,
-/// the fused QKV projection (q heads, k heads, v heads; rotate-half rows), the output projection
-/// and the SwiGLU MLP's gate (`w1`), up (`w3`) and down (`w2`) projections; the final norm and the
-/// RoPE inverse frequencies; the head and its Q2 screen; the embeddings.
+/// The tensor list of a dense GQA checkpoint (recipe `int4`): per block the RMSNorm weights, the
+/// fused QKV projection (q heads, k heads, v heads; rotate-half rows), the output projection and
+/// the SwiGLU MLP's gate (`w1`), up (`w3`) and down (`w2`) projections; the final norm and the RoPE
+/// inverse frequencies; the head and its Q2 screen; the embeddings. In Muse-Glimmer's block a norm
+/// tensor has two rows, before and after its sublayer, and the QKV projection ends with the gate's.
 fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt: Option<&Checkpoint>) -> Result<Vec<Planned>, FormatError> {
     use TensorRole as R;
     if recipe != RecipeId::INT4 {
@@ -453,43 +483,90 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
         return Err(FormatError::Inventory("a dense artifact has no draft head: a shortlist does not apply".into()));
     }
     let mut b = Builder { out: Vec::new(), ckpt };
-    let (d, v, hd) = (dims.d, dims.vocab, dd.head_dim);
+    let (d, v, muse) = (dims.d, dims.vocab, dd.block.is_some());
     let (qkv_rows, rope) = (dd.qkv_rows().0, dd.rope_rows());
     let t = SecKey::Trunk;
-    let hf = dd.layout == SourceLayout::Hf;
+    let norm = |b: &mut Builder, name: String, role, layer, parts: Vec<String>| match muse {
+        true => b.derived(name, role, layer, t, &[2, d], Src::Centered(parts)),
+        false => b.raw(name, role, layer, t, &[d], parts),
+    };
     for l in 0..dd.layers {
-        let bi = l as u16;
+        let (bi, s) = (l as u16, dd.layout.block(l));
         let n = |r: &str| format!("blk.{bi}.{r}");
-        let src = |consolidated: &str, hf_name: &str| if hf { format!("model.layers.{l}.{hf_name}") } else { format!("layers.{l}.{consolidated}") };
-        b.raw(n("attn_norm"), R::ResidMixerNorm, bi, t, &[d], vec![src("attention_norm.weight", "input_layernorm.weight")])?;
-        let qkv = vec![
-            src("attention.wq.weight", "self_attn.q_proj.weight"),
-            src("attention.wk.weight", "self_attn.k_proj.weight"),
-            src("attention.wv.weight", "self_attn.v_proj.weight"),
-        ];
-        let qkv = if rope.is_identity() { Src::Int4(qkv) } else { Src::Int4Rope { parts: qkv, rope } };
+        norm(&mut b, n("attn_norm"), R::ResidMixerNorm, bi, s.attn_norm)?;
+        let qkv = if rope.is_identity() { Src::Int4(s.qkv) } else { Src::Int4Rope { parts: s.qkv, rope } };
         b.int4(n("attn.qkv"), R::AttnQkv, bi, t, qkv_rows, d, qkv)?;
-        b.int4(n("attn.o_proj"), R::AttnOproj, bi, t, d, dd.q_heads * hd, Src::Int4(vec![src("attention.wo.weight", "self_attn.o_proj.weight")]))?;
-        b.raw(n("ffn_norm"), R::ResidFfnNorm, bi, t, &[d], vec![src("ffn_norm.weight", "post_attention_layernorm.weight")])?;
-        b.int4(n("mlp.w1"), R::MlpW1, bi, t, dims.hidden, d, Src::Int4(vec![src("feed_forward.w1.weight", "mlp.gate_proj.weight")]))?;
-        b.int4(n("mlp.w3"), R::MlpW3, bi, t, dims.hidden, d, Src::Int4(vec![src("feed_forward.w3.weight", "mlp.up_proj.weight")]))?;
-        b.int4(n("mlp.w2"), R::MlpW2, bi, t, d, dims.hidden, Src::Int4(vec![src("feed_forward.w2.weight", "mlp.down_proj.weight")]))?;
+        b.int4(n("attn.o_proj"), R::AttnOproj, bi, t, d, dd.q_heads * dd.head_dim, Src::Int4(vec![s.wo]))?;
+        norm(&mut b, n("ffn_norm"), R::ResidFfnNorm, bi, s.ffn_norm)?;
+        b.int4(n("mlp.w1"), R::MlpW1, bi, t, dims.hidden, d, Src::Int4(vec![s.w1]))?;
+        b.int4(n("mlp.w3"), R::MlpW3, bi, t, dims.hidden, d, Src::Int4(vec![s.w3]))?;
+        b.int4(n("mlp.w2"), R::MlpW2, bi, t, d, dims.hidden, Src::Int4(vec![s.w2]))?;
     }
-    b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[d], vec![if hf { "model.norm.weight" } else { "norm.weight" }.into()])?;
-    let mut f = Builder::base("rope.inv_freq".into(), R::RopeInvFreq, LAYER_GLOBAL, TensorFormat::RawF32, &[hd / 2], t, hd / 2 * 4, Src::RopeInvFreq);
-    f.stride = hd / 2 * 4;
+    let names = dd.layout.globals();
+    b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[d], vec![names.norm.into()])?;
+    let (shape, table) = dd.rope_table();
+    let bytes = table.len() as u64 * 4;
+    let mut f = Builder::base("rope.inv_freq".into(), R::RopeInvFreq, LAYER_GLOBAL, TensorFormat::RawF32, &shape, t, bytes, Src::RopeInvFreq);
+    f.stride = shape[shape.len() - 1] * 4;
     b.push(f);
 
-    let embed = if hf { "model.embed_tokens.weight" } else { "tok_embeddings.weight" };
-    let head = match (dd.tied, hf) {
-        (true, _) => embed,
-        (false, true) => "lm_head.weight",
-        (false, false) => "output.weight",
-    };
+    let head = if dd.tied { names.embed } else { names.head };
     b.int4("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, v, d, Src::Int4(vec![head.into()]))?;
     q2_screen(&mut b, v, d)?;
-    b.raw("embed.tok".into(), R::EmbedTok, LAYER_GLOBAL, SecKey::Embed, &[v, d], vec![embed.into()])?;
+    let (embed, sec) = (String::from(names.embed), SecKey::Embed);
+    if muse {
+        b.derived("embed.tok".into(), R::EmbedTok, LAYER_GLOBAL, sec, &[v, d], Src::NormedRows { part: embed, eps: dd.norm_eps })?;
+    } else {
+        b.raw("embed.tok".into(), R::EmbedTok, LAYER_GLOBAL, sec, &[v, d], vec![embed])?;
+    }
     Ok(b.out)
+}
+
+/// A part of the source model an artifact does without, by design.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub what: &'static str,
+    /// Name prefixes of its tensors in the checkpoint.
+    pub prefixes: Vec<&'static str>,
+    pub tensors: u64,
+    pub bytes: u64,
+}
+
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} tensors, {} bytes ({}*)", self.what, self.tensors, self.bytes, self.prefixes.join("*, "))
+    }
+}
+
+/// Accounts for every tensor of a dense checkpoint: read by the plan, or of a part the artifact
+/// leaves out. Anything else is refused by name, for the reason an unknown key is: a weight nobody
+/// reads is a part of the model the artifact would silently lack.
+pub fn left_out(dd: &DenseDims, planned: &[Planned], ckpt: &Checkpoint) -> Result<Option<LeftOut>, FormatError> {
+    let read: std::collections::HashSet<String> = planned.iter().flat_map(|p| p.src.dense_sources()).collect();
+    let vision: &[&'static str] = if dd.layout == SourceLayout::MuseGlimmer { &muse::VISION } else { &[] };
+    let mut out = LeftOut { what: "the vision encoder and its projection, left out", prefixes: vision.to_vec(), tensors: 0, bytes: 0 };
+    let mut unread: Vec<&str> = vec![];
+    for (name, e) in &ckpt.tensors {
+        if read.contains(name) {
+            continue;
+        }
+        if vision.iter().any(|p| name.starts_with(p)) {
+            out.tensors += 1;
+            out.bytes += e.len;
+        // The rotation's table, which old checkpoints store: derived from the parameters here.
+        } else if !name.ends_with("rotary_emb.inv_freq") && name != "rope.freqs" {
+            unread.push(name);
+        }
+    }
+    if !unread.is_empty() {
+        unread.sort_unstable();
+        let shown = unread.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+        let more = if unread.len() > 4 { format!(" and {} more", unread.len() - 4) } else { String::new() };
+        return Err(FormatError::Unsupported(format!(
+            "the checkpoint has tensors this converter does not read: {shown}{more}; the artifact would be another model"
+        )));
+    }
+    Ok(Some(out).filter(|o| o.tensors > 0))
 }
 
 /// The tensor list, in file order, for a recipe. `ckpt` enables the source checks.

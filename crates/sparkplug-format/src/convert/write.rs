@@ -10,6 +10,7 @@ use sparkplug_core::ArchId;
 
 use super::dense;
 use super::inventory::{Planned, SecKey, Src};
+use super::muse;
 use super::plan::Plan;
 use super::verify::{verify, VerifyReport, VerifySources};
 use super::{prepare, ConvertOptions, Inputs};
@@ -111,7 +112,15 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
         }
         Src::RopeInvFreq => {
             let dd = inp.dims.dense.as_ref().ok_or_else(|| FormatError::Invalid("RoPE frequencies of a model that is not dense".into()))?;
-            exact(put(file, path, t, &raw::f32_bytes(&dd.rope.inv_freq(dd.head_dim)))?)
+            exact(put(file, path, t, &raw::f32_bytes(&dd.rope_table().1))?)
+        }
+        Src::Centered(parts) => {
+            let (b, err) = muse::centered(&read_stack_f32(inp, parts)?);
+            Ok(Written { crc: put(file, path, t, &b)?, lossless: err == 0.0, max_abs_err: err })
+        }
+        Src::NormedRows { part, eps } => {
+            let (b, err) = muse::normed_rows(&inp.ckpt.read_f32(part)?, k, *eps);
+            Ok(Written { crc: put(file, path, t, &b)?, lossless: err == 0.0, max_abs_err: err })
         }
         Src::DraftHead => {
             let h = hd.ok_or_else(|| FormatError::Invalid("draft head without the LM head".into()))?;
@@ -213,13 +222,18 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
     if let Some(dd) = &plan.dims.dense {
         notes.push(match dd.layout {
             dense::SourceLayout::Consolidated => "q and k rows of each head permuted from interleaved RoPE pairs to rotate-half".into(),
-            dense::SourceLayout::Hf => "rotate-half RoPE rows as in the source".into(),
+            dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer => "rotate-half RoPE rows as in the source".into(),
         });
         let gain = dd.rope_rows().gain;
         if gain != 1.0 {
             notes.push(format!("q and k rows multiplied by YaRN's attention factor {gain}"));
         }
+        if dd.block.is_some() {
+            notes.push("norm weights stored as 1 + w; the source has w".into());
+            notes.push(format!("embedding rows divided by their RMS (epsilon {}), as the model does after looking one up", dd.norm_eps));
+        }
     }
+    notes.extend(plan.left_out.iter().map(|l| l.to_string()));
     let per_tensor: Vec<_> = plan
         .tensors
         .iter()

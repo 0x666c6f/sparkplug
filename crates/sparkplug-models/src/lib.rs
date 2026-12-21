@@ -2,8 +2,8 @@
 //!
 //! NemoChonk-Nano and the tiny fixture are one hybrid program ([`HybridArch`]) over different
 //! dimensions; the block structure comes from the artifact's inventory. Dense GQA models (the
-//! Llama-3 / Mistral-dense family) and the tiny dense fixture are one dense program
-//! ([`DenseArch`], ADR-011's `dense` runtime profile). [`model_from_store`] picks the program an
+//! Llama-3 / Mistral-dense family, and Muse-Glimmer's text model) and the tiny dense fixtures are
+//! one dense program ([`DenseArch`], ADR-011's `dense` runtime profile). [`model_from_store`] picks the program an
 //! artifact's architecture id names.
 pub mod dense;
 pub mod hybrid;
@@ -16,7 +16,7 @@ use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::weights::WeightStore;
 
-pub use dense::{BoundDense, DenseArch, DenseDims, WindowBuffers};
+pub use dense::{BoundDense, DenseArch, DenseDims, MuseBlock, WindowBuffers};
 pub use hybrid::{arch_from_store, arch_with_window, BlockPlan, FfnKind, HybridArch, HybridDims, MixerKind, Routing};
 pub use rope::{RopeParams, RopeScaling};
 

@@ -347,8 +347,8 @@ rounded once to f32:
 
 These are transformers' formulae; `crates/sparkplug-format/tests/data/rope_tables.py` evaluates them
 independently in decimal arithmetic, and converter and runtime both match its tables bit for bit.
-(transformers evaluates them in f32. The script's model of that arithmetic lands up to 5 units in the last
-place from the exact tables; transformers itself was not run.)
+transformers evaluates them in f32: run on the same 18 cases (`rope_ref.py`, next to it), its own functions
+land at most 5 units in the last place from the exact tables, with the same attention factors.
 Kernel K15 rotates position `p` by `θ_i = f32(p) · inv_freq[i]` (f32), sine and cosine in f64.
 
 **YaRN's attention factor** multiplies `cos` and `sin`, for q and k alike. The rotation is linear, so the
@@ -375,14 +375,58 @@ only `rope_theta` and `rope_scaling`: an artifact they made from a `config.json`
 `params.json` with `yarn`, has a base of 10,000 or no scaling, agrees with itself, and has to be converted
 again; only that second check can tell.
 
+**Every tensor of a dense checkpoint is accounted for:** it is read, left out by name (§4.5's vision tower;
+rotation tables that some checkpoints store and every reader computes), or the conversion stops and names it.
+
 **Not converted:** projection biases (`attention_bias`, `mlp_bias`), activations other than SiLU,
-vision encoders (`vision_encoder`, `model_type` `mistral3`), `model_type`s other than `llama`, `mistral` and
-`ministral3` (the last only with `llama_4_scaling_beta: 0`), quantized checkpoints (`quantization`,
+vision encoders (`vision_encoder`, `model_type` `mistral3`), `model_type`s other than `llama`, `mistral`,
+`ministral3` (only with `llama_4_scaling_beta: 0`) and `muse_glimmer` (§4.5), quantized checkpoints (`quantization`,
 `quantization_config`), F16 or F32 sources (BF16 only, as for the hybrid), and Hugging Face's
 `tokenizer.json`: the converter reads the Tekken tokenizer (`tekken.json`), so Llama-3 checkpoints and Mistral
 releases with a SentencePiece tokenizer (`tokenizer.model.v3`) do not convert yet. A sliding window — one, or
 the shortest of a `params.json`'s list — caps the served context at the window (the artifact's attention is
 full, which is exact inside it).
+
+### 4.5 Muse-Glimmer text models (`dense_gqa` with a `muse_glimmer` block)
+
+Muse-Glimmer-1.5-30B (`model_type` `muse_glimmer`) is a vision-language model whose text side is dense GQA with
+a block of its own ([ADR-014](ADR-014-MUSE-QWEN4.md) §2): RMS-normalised queries and keys, a sigmoid gate on the
+attention's output, a norm after each sublayer as well as before it, three layers with a sliding window to every
+one that sees everything and has no positions, normalised embeddings, and a multiplier and a softcap on the
+logits. It converts to a `dense_gqa` artifact with §4.4's roles, names, order and sections. What a table can
+hold is folded into one:
+
+| Role | Logical shape | Source, under `model.language_model.` | Stored |
+|---|---|---|---|
+| `EMBED_TOK` | [V, d] | `embed_tokens.weight` | each row over its RMS, `x / √(mean(x²) + ε)` |
+| `RESID_MIXER_NORM` | [2, d] | `layers.{l}.input_layernorm.weight`, then `….post_attention_layernorm.weight` | `1 + w`: row 0 before the sublayer, row 1 after it |
+| `ATTN_QKV` | [(2·Hq + 2·Hkv)·hd, d] | `layers.{l}.self_attn.{q, k, v, gate}_proj.weight` | stacked in that order, no row permuted |
+| `ATTN_OPROJ` | [d, Hq·hd] | `layers.{l}.self_attn.o_proj.weight` | |
+| `RESID_FFN_NORM` | [2, d] | `layers.{l}.pre_feedforward_layernorm.weight`, then `….post_feedforward_layernorm.weight` | `1 + w`, as above |
+| `MLP_W1`, `MLP_W3`, `MLP_W2` | §4.4 | `layers.{l}.mlp.{gate, up, down}_proj.weight` | |
+| `FINAL_NORM` | [d] | `norm.weight` | as it is: the one norm weight that is not stored around zero |
+| `ROPE_INV_FREQ` | [2, hd/2] | derived | row 0 the frequencies, row 1 zeros: the rotation of a layer without positions. [hd/2] when there is none |
+| `HEAD_INT4`, `HEAD_Q2_*` | §4.4 | `lm_head.weight` (not under the prefix) | |
+
+What no table can hold is the `block` object of the canonical parameters (§5.1). `1 + w` and the normalised rows
+are rounded to BF16 once; the provenance notes name the folding, and `--verify` with the checkpoint derives both
+again. A drafter that shares the target's *raw* embeddings (DFlash does) cannot take them from this table.
+
+**The vision tower is left out, by name:** the tensors under `model.vision_tower.`, `model.vision_adapter.` and
+`model.vision_projection.`. The plan (`--dry-run`) counts them. The artifact is a text model; the image and
+video tokens stay in the vocabulary with nothing behind them.
+
+**The end of a generation** is `generation_config.json`'s `eos_token_id` when the file is there, else the text
+config's. It matters here: a chat turn ends on `<|eot|>` (200008), and only `generation_config.json` says so.
+
+**Refused:** a tied head, projection biases, YaRN's attention factor (the norm of q and k would divide it out of
+the rows it is folded into), a `layer_rope_theta` with a base that is not `rope_parameters`' (the reference
+implementation reads the list only as rotated or not), and an explicit null where the reference class accepts none.
+
+The released checkpoint, planned from its headers: 1,436 tensors, of which 627 of text (27,854,780,928
+parameters) become 370 tensors in a file of 18,437,965,824 bytes, and 809 of vision (1,921,845,760 parameters)
+are left out. A decoded token reads 15,328,042,496 bytes of it. **It does not convert as released:** like
+Llama-3's, its tokenizer is a `tokenizer.json`, and the converter reads `tekken.json`.
 
 ---
 
@@ -409,6 +453,23 @@ low_freq_factor, high_freq_factor, original_max_position_embeddings}`; or `{rope
 original_max_position_embeddings, beta_fast, beta_slow, truncate, attention_factor}` with every value resolved
 (the attention factor is the source's own, or the one its `mscale`s or `factor` imply). A runtime refuses a
 `rope_type` it does not know.
+
+A Muse-Glimmer artifact (§4.5) has three more parameters: `bos_token_id`; `eos_token_ids`, a list whose first is
+the one the engine stops at by itself (`ArchSpec::eos`; a server adds the others to a request's stop tokens); and
+`block`:
+
+| Key | Meaning |
+|---|---|
+| `kind` | `"muse_glimmer"` |
+| `post_norm_eps` | ε of the norms after the sublayers (`norm_eps` is every other norm's) |
+| `q_scale` | factor on the normalised queries |
+| `layer_windows` | per layer, the positions a query attends to, its own included; null is all of them |
+| `layer_rotary` | per layer, whether q and k are rotated |
+| `logit_multiplier`, `logit_softcap` | `logits = softcap · tanh(z · multiplier / softcap)` of the head's `z` |
+
+An artifact without `block` is the plain dense model of §4.4, and its parameters have none of the three.
+**Converter and runtime refuse a canonical parameter they do not know**, a `block` of another kind, and one with a
+key missing or unknown: each would be a part of the model left out.
 
 ### 5.2 `META_TOKENIZER_JSON`
 
@@ -1054,3 +1115,11 @@ the `INT4G32_T16` grid (per group a power-of-two scale, a zero point in 6..=9, c
 conversion is exact (but for rows scaled by a YaRN attention factor) and `oracle_logits`, a textbook f64 forward
 pass over the *source* checkpoint in its own RoPE convention and with its own reader of the parameter file, is
 the reference the engine is held to (`crates/sparkplug-models/tests/dense.rs`).
+
+The tiny Muse-Glimmer fixture (`sparkplug_format::fixture::muse`, also arch id `0x8000_0002`) is a 5-layer
+checkpoint with the released model's names, `config.json` and vision tower, a window of 8 and layers 0 and 4
+global, so that a prompt of a few dozen tokens is several windows long and every part of the block shows in the
+logits. Its f64 oracle is itself held to a reference: `crates/sparkplug-format/tests/data/muse_glimmer_ref.py` runs
+transformers' own model on the checkpoint, which `cargo run -p sparkplug-format --example fixture_checkpoint`
+writes, and the oracle is within 2·10⁻⁵ of its logits (which span ±20). With the oracle's vectors rounded to BF16
+where the program stores them, the engine agrees with it in every rounding (`crates/sparkplug-models/tests/muse.rs`).

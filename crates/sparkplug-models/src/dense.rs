@@ -19,6 +19,10 @@
 //! then the final norm, the INT4 head (with the Q2 screen when the artifact has it) and K14. No
 //! router, no route grouping, no expert gather: the program never launches K05–K08.
 //!
+//! Muse-Glimmer is the same stack with a block of its own ([`muse`]): normalised queries and keys, a
+//! gate on the attention's output, a norm after each sublayer too, sliding windows and layers
+//! without positions, and a softcap on the logits.
+//!
 //! **State.** One KV arena per slot (`kv_layers = 1`) whose position-major rows pack every layer's
 //! K and V in BF16 ([`gqa_kv_row_bytes`]), so a model may have any number of layers; no indexer
 //! keys, no recurrent state. A prefix therefore resumes at any position, and rolling back is
@@ -40,6 +44,11 @@ use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, We
 use crate::hybrid::{spk_weight, SCREEN_CAP, SCREEN_MIN_RANK};
 use crate::rope::RopeParams;
 
+mod host;
+mod muse;
+
+pub use muse::MuseBlock;
+
 /// The largest context the engine serves.
 pub const MAX_CONTEXT_CAP: u32 = 524_288;
 const BF16: u64 = 2;
@@ -58,7 +67,34 @@ pub struct DenseDims {
     pub eps: f32,
     pub max_context: u32,
     pub rope: RopeParams,
+    /// Muse-Glimmer's block; `None` is the Llama block.
+    pub block: Option<MuseBlock>,
+    pub bos: TokenId,
+    /// The tokens that end a generation. The engine stops at the first ([`ArchSpec::eos`]); a
+    /// request stops at the others when they are among its stop tokens.
+    pub eos: Vec<TokenId>,
 }
+
+/// The canonical parameters this runtime reads (WEIGHT_FORMAT.md §5.1).
+const PARAMS: [&str; 17] = [
+    "sparkplug_arch",
+    "dim",
+    "n_layers",
+    "head_dim",
+    "hidden_dim",
+    "n_heads",
+    "n_kv_heads",
+    "norm_eps",
+    "vocab_size",
+    "rope_theta",
+    "rope_scaling",
+    "rope_layout",
+    "max_position_embeddings",
+    "tied_embeddings",
+    "block",
+    "bos_token_id",
+    "eos_token_ids",
+];
 
 impl DenseDims {
     pub fn from_params(json: &[u8]) -> Result<DenseDims, ArchError> {
@@ -66,10 +102,18 @@ impl DenseDims {
         let int = |k: &str| -> Result<u32, ArchError> {
             v[k].as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| ArchError::BadShape(format!("params.json: missing integer {k}")))
         };
+        // A parameter of a later format is a part of the model this program would leave out.
+        if let Some(k) = v.as_object().into_iter().flat_map(|m| m.keys()).find(|k| !PARAMS.contains(&k.as_str())) {
+            return Err(ArchError::Unsupported(format!("params.json: `{k}` is not known to this runtime")));
+        }
+        let layers = int("n_layers")?;
+        let token = |x: &Value| -> Result<TokenId, ArchError> {
+            x.as_u64().and_then(|t| u32::try_from(t).ok()).ok_or_else(|| ArchError::BadShape(format!("params.json: {x} is not a token id")))
+        };
         let d = DenseDims {
             d_model: int("dim")?,
             vocab: int("vocab_size")?,
-            layers: int("n_layers")?,
+            layers,
             q_heads: int("n_heads")?,
             kv_heads: int("n_kv_heads")?,
             head_dim: int("head_dim")?,
@@ -77,6 +121,12 @@ impl DenseDims {
             eps: v["norm_eps"].as_f64().unwrap_or(1e-5) as f32,
             max_context: v["max_position_embeddings"].as_u64().unwrap_or(MAX_CONTEXT_CAP as u64).min(MAX_CONTEXT_CAP as u64) as u32,
             rope: RopeParams::from_params(&v)?,
+            block: if v["block"].is_null() { None } else { Some(MuseBlock::from_params(&v["block"], layers)?) },
+            bos: if v["bos_token_id"].is_null() { BOS } else { token(&v["bos_token_id"])? },
+            eos: match v["eos_token_ids"].as_array() {
+                None => vec![EOS],
+                Some(ids) => ids.iter().map(token).collect::<Result<_, _>>()?,
+            },
         };
         if d.layers == 0 || d.q_heads == 0 || d.kv_heads == 0 || d.q_heads % d.kv_heads != 0 {
             return Err(ArchError::BadShape(format!("{} q heads over {} KV heads in {} layers", d.q_heads, d.kv_heads, d.layers)));
@@ -84,10 +134,14 @@ impl DenseDims {
         if d.head_dim == 0 || d.head_dim % 2 != 0 {
             return Err(ArchError::BadShape(format!("head_dim {} is not even", d.head_dim)));
         }
+        if d.eos.is_empty() || d.eos.iter().chain([&d.bos]).any(|&t| t >= d.vocab) {
+            return Err(ArchError::BadShape(format!("special tokens {} and {:?} in a vocabulary of {}", d.bos, d.eos, d.vocab)));
+        }
         Ok(d)
     }
 
-    /// Rows of the fused QKV projection: the q heads, then the k heads, then the v heads.
+    /// Rows of the fused QKV projection: the q heads, then the k heads, then the v heads. (Then
+    /// [`DenseDims::gate_rows`].)
     pub fn qkv_rows(&self) -> u32 {
         (self.q_heads + 2 * self.kv_heads) * self.head_dim
     }
@@ -121,7 +175,7 @@ impl DenseArch {
         // the host has no bytes to compare.)
         if let Ok(t) = store.tensor(TensorRole::RopeInvFreq, None) {
             if !t.host.is_empty() {
-                dims.rope.check_table(dims.head_dim, &f32_slice(t.host))?;
+                dims.check_rope_table(&f32_slice(t.host))?;
             }
         }
         let screen = store.tensor(TensorRole::HeadQ2Codes, None).is_ok() && store.tensor(TensorRole::HeadQ2Params, None).is_ok();
@@ -135,9 +189,10 @@ impl DenseArch {
             max_k: 0,
             // Nor host drafts: the engine's host windows (`HostDrafter`) are the hybrid's.
             max_window_k: 0,
-            bos: BOS,
-            eos: EOS,
-            dialect: ChatDialect::MistralV15,
+            bos: dims.bos,
+            eos: dims.eos[0],
+            // Muse-Glimmer's chat format is not one this engine renders.
+            dialect: if dims.block.is_some() { ChatDialect::Raw } else { ChatDialect::MistralV15 },
         };
         Ok(DenseArch { id, spec, dims, screen })
     }
@@ -173,9 +228,14 @@ impl DenseArch {
         let mut layers = vec![];
         for l in 0..d.layers as u16 {
             let l = Some(l);
+            let qkv = w(TensorRole::AttnQkv, l)?;
             layers.push(LayerW {
                 attn_norm: addr(TensorRole::ResidMixerNorm, l)?,
-                qkv: w(TensorRole::AttnQkv, l)?,
+                qkv: tile_rows(qkv, 0, d.qkv_rows())?,
+                attn_gate: match d.gate_rows() {
+                    0 => None,
+                    n => Some(tile_rows(qkv, d.qkv_rows(), n)?),
+                },
                 o_proj: w(TensorRole::AttnOproj, l)?,
                 ffn_norm: addr(TensorRole::ResidFfnNorm, l)?,
                 w1: w(TensorRole::MlpW1, l)?,
@@ -194,6 +254,9 @@ impl DenseArch {
             attn: s("attn")?,
             gate: s("gate")?,
             mlp_h: s("mlp_h")?,
+            streams: opt("streams"),
+            attn_gate: opt("attn_gate"),
+            post: opt("post"),
             fin: s("fin")?,
             logits: s("logits")?,
             sampled: s("sampled")?,
@@ -233,18 +296,22 @@ impl ModelArch for DenseArch {
         use TensorRole as R;
         let d = &self.dims;
         let req = |role, layer: Option<u16>, format, shape: &[u32]| TensorReq { role, layer, format, shape: shape.to_vec() };
+        // A second row in a norm is the norm after the sublayer; in the table, no rotation.
+        let norm: &[u32] = if d.block.is_some() { &[2, d.d_model] } else { &[d.d_model] };
+        let half = d.head_dim / 2;
+        let table: &[u32] = if d.block.as_ref().is_some_and(MuseBlock::has_nope) { &[2, half] } else { &[half] };
         let mut out = vec![
             req(R::EmbedTok, None, RawBf16, &[d.vocab, d.d_model]),
             req(R::FinalNorm, None, RawBf16, &[d.d_model]),
-            req(R::RopeInvFreq, None, RawF32, &[d.head_dim / 2]),
+            req(R::RopeInvFreq, None, RawF32, table),
             req(R::HeadInt4, None, Int4G32T16, &[d.vocab, d.d_model]),
         ];
         for l in 0..d.layers as u16 {
             let l = Some(l);
-            out.push(req(R::ResidMixerNorm, l, RawBf16, &[d.d_model]));
-            out.push(req(R::AttnQkv, l, Int4G32T16, &[d.qkv_rows(), d.d_model]));
+            out.push(req(R::ResidMixerNorm, l, RawBf16, norm));
+            out.push(req(R::AttnQkv, l, Int4G32T16, &[d.qkv_rows() + d.gate_rows(), d.d_model]));
             out.push(req(R::AttnOproj, l, Int4G32T16, &[d.d_model, d.q_heads * d.head_dim]));
-            out.push(req(R::ResidFfnNorm, l, RawBf16, &[d.d_model]));
+            out.push(req(R::ResidFfnNorm, l, RawBf16, norm));
             out.push(req(R::MlpW1, l, Int4G32T16, &[d.hidden, d.d_model]));
             out.push(req(R::MlpW3, l, Int4G32T16, &[d.hidden, d.d_model]));
             out.push(req(R::MlpW2, l, Int4G32T16, &[d.d_model, d.hidden]));
@@ -273,6 +340,11 @@ impl ModelArch for DenseArch {
         add("attn", m * (d.q_heads * d.head_dim) as u64 * BF16);
         add("gate", m * d.hidden as u64 * BF16);
         add("mlp_h", m * d.hidden as u64 * BF16);
+        if d.block.is_some() {
+            add("streams", m * 3 * d.d_model as u64 * BF16);
+            add("attn_gate", m * d.gate_rows() as u64 * F32);
+            add("post", m * d.d_model as u64 * BF16);
+        }
         add("fin", step_rows * d.d_model as u64 * BF16);
         add("logits", step_rows * d.vocab as u64 * F32);
         add("sampled", step_rows.max(8) * 4);
@@ -296,9 +368,20 @@ impl ModelArch for DenseArch {
     }
 }
 
+/// Rows `[first, first + n)` of a tiled weight, as a weight.
+fn tile_rows(w: SpkWeight, first: u32, n: u32) -> Result<SpkWeight, ArchError> {
+    if first % w.tile_rows != 0 || n % w.tile_rows != 0 || first + n > w.n {
+        return Err(ArchError::BadShape(format!("rows {first} to {} of {} in tiles of {}", first + n, w.n, w.tile_rows)));
+    }
+    let tiles = |rows: u32| (rows / w.tile_rows) as u64 * w.stride_bytes;
+    Ok(SpkWeight { dev: w.dev + tiles(first), bytes: tiles(n), n, ..w })
+}
+
 struct LayerW {
     attn_norm: Dev,
     qkv: SpkWeight,
+    /// The projection of the gate on the attention's output (Muse-Glimmer).
+    attn_gate: Option<SpkWeight>,
     o_proj: SpkWeight,
     ffn_norm: Dev,
     w1: SpkWeight,
@@ -307,13 +390,17 @@ struct LayerW {
 }
 
 struct Bufs {
-    /// The residual rows, updated in place by the residual epilogues.
+    /// The residual rows, updated in place by the residual epilogues. (Muse-Glimmer: the output of
+    /// a sublayer, whose norm is `post`; its residual rows are stream 0 of `streams`.)
     x: Dev,
     xn: Dev,
     qkv: Dev,
     attn: Dev,
     gate: Dev,
     mlp_h: Dev,
+    streams: Dev,
+    attn_gate: Dev,
+    post: Dev,
     /// The final norm of the rows the head reads.
     fin: Dev,
     logits: Dev,
@@ -385,6 +472,8 @@ impl Pass {
 #[derive(Clone, Copy)]
 enum Epi {
     None,
+    /// `y = W·x`, f32.
+    F32,
     /// `y = W·x + add`, BF16 (`y` may be `add`: the residual, in place).
     Add(Dev),
     /// `y = silu(gate) ⊙ (W·x)`, BF16.
@@ -414,9 +503,8 @@ impl BoundDense {
         if rows == 0 || rows > self.bufs.step_rows {
             return Err(ArchError::Unsupported(format!("a window of {rows} rows (this scratch holds {})", self.bufs.step_rows)));
         }
-        let pass = Pass::Window { rows, tree };
-        self.trunk(pass, sink)?;
-        self.norm(sink, rows, self.bufs.x, self.final_norm, self.bufs.fin)?;
+        self.trunk(Pass::Window { rows, tree }, sink)?;
+        self.final_norm(sink, rows)?;
         self.head(sink, head, self.bufs.fin, rows, self.control.ctl)
     }
 
@@ -458,6 +546,7 @@ impl BoundDense {
     fn linear(&self, sink: &mut dyn Backend, pass: Pass, w: SpkWeight, x: Dev, y: Dev, epi: Epi) -> Result<(), ArchError> {
         let (epilogue, add) = match epi {
             Epi::None => (SPK_EPI_NONE, 0),
+            Epi::F32 => (SPK_EPI_F32, 0),
             Epi::Add(a) => (SPK_EPI_ADD_BF16, a),
             Epi::SwiGlu(g) => (SPK_EPI_SWIGLU_BF16, g),
         };
@@ -495,58 +584,92 @@ impl BoundDense {
         }
     }
 
-    /// The blocks over `pass.rows()` rows, leaving the residual rows in `x`.
-    fn trunk(&self, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let (b, c, d) = (&self.bufs, &self.control, &self.dims);
-        let rows = pass.rows();
+    /// The final norm of `rows` rows of the trunk's output, into `fin`.
+    fn final_norm(&self, sink: &mut dyn Backend, rows: u32) -> Result<(), ArchError> {
+        match self.dims.block {
+            None => self.norm(sink, rows, self.bufs.x, self.final_norm, self.bufs.fin),
+            Some(_) => self.stream(sink, rows, None, Some((self.final_norm, self.bufs.fin))),
+        }
+    }
+
+    /// Row `r` of the trunk's output.
+    fn residual_row(&self, r: u32) -> Dev {
+        let d = self.dims.d_model;
+        match self.dims.block {
+            None => self.bufs.x + bf16_rows(r, d),
+            Some(_) => self.bufs.streams + bf16_rows(r, 3 * d),
+        }
+    }
+
+    /// K01: the embeddings of `pass`'s tokens, into the wide residual or into plain rows.
+    fn embed(&self, sink: &mut dyn Backend, pass: Pass, streams: Dev, plain: Dev) -> Result<(), ArchError> {
         let ids = match pass {
-            Pass::Prefill(_) => c.ids,
+            Pass::Prefill(_) => self.control.ids,
             Pass::Step { .. } => 0,
-            Pass::Window { .. } => b.win_ids,
+            Pass::Window { .. } => self.bufs.win_ids,
         };
-        let embed = SpkEmbedGatherArgs { ctl: c.ctl, ids, table: self.embed, streams: 0, plain: b.x, rows, d_model: d.d_model };
-        sink.launch(&KernelCall::EmbedGather(&embed))?;
-        let (start_position, from_ctl, tree) = self.at(pass);
+        let a = SpkEmbedGatherArgs { ctl: self.control.ctl, ids, table: self.embed, streams, plain, rows: pass.rows(), d_model: self.dims.d_model };
+        sink.launch(&KernelCall::EmbedGather(&a))?;
+        Ok(())
+    }
+
+    /// K15 of `layer`: rotate q and k, append K and V.
+    fn kv_args(&self, pass: Pass, layer: u32) -> SpkGqaKvArgs {
+        let (d, (start_position, from_ctl, tree)) = (&self.dims, self.at(pass));
+        SpkGqaKvArgs {
+            qkv: self.bufs.qkv,
+            inv_freq: self.inv_freq,
+            tree,
+            moves: 0,
+            ctl: self.ctl_of(pass),
+            slot: self.control.slot,
+            start_position,
+            ops: SPK_GQA_ROPE_APPEND,
+            rows: pass.rows(),
+            from_ctl,
+            layer,
+            layers: d.layers,
+            q_heads: d.q_heads,
+            kv_heads: d.kv_heads,
+            head_dim: d.head_dim,
+            n_moves: 0,
+            reserved: 0,
+        }
+    }
+
+    /// K16 of `layer`.
+    fn attend_args(&self, pass: Pass, layer: u32) -> SpkGqaAttendArgs {
+        let (d, (start_position, from_ctl, tree)) = (&self.dims, self.at(pass));
+        SpkGqaAttendArgs {
+            qkv: self.bufs.qkv,
+            out: self.bufs.attn,
+            tree,
+            ctl: self.ctl_of(pass),
+            slot: self.control.slot,
+            start_position,
+            rows: pass.rows(),
+            from_ctl,
+            layer,
+            layers: d.layers,
+            q_heads: d.q_heads,
+            kv_heads: d.kv_heads,
+            head_dim: d.head_dim,
+            reserved: 0,
+        }
+    }
+
+    /// The blocks over `pass.rows()` rows, leaving the residual rows for the final norm.
+    fn trunk(&self, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        if let Some(m) = &self.dims.block {
+            return self.muse_trunk(m, pass, sink);
+        }
+        let (b, rows) = (&self.bufs, pass.rows());
+        self.embed(sink, pass, 0, b.x)?;
         for (l, w) in self.layers.iter().enumerate() {
             self.norm(sink, rows, b.x, w.attn_norm, b.xn)?;
             self.linear(sink, pass, w.qkv, b.xn, b.qkv, Epi::None)?;
-            let kv = SpkGqaKvArgs {
-                qkv: b.qkv,
-                inv_freq: self.inv_freq,
-                tree,
-                moves: 0,
-                ctl: self.ctl_of(pass),
-                slot: c.slot,
-                start_position,
-                ops: SPK_GQA_ROPE_APPEND,
-                rows,
-                from_ctl,
-                layer: l as u32,
-                layers: d.layers,
-                q_heads: d.q_heads,
-                kv_heads: d.kv_heads,
-                head_dim: d.head_dim,
-                n_moves: 0,
-                reserved: 0,
-            };
-            sink.launch_dense(&DenseCall::GqaKv(&kv))?;
-            let att = SpkGqaAttendArgs {
-                qkv: b.qkv,
-                out: b.attn,
-                tree,
-                ctl: self.ctl_of(pass),
-                slot: c.slot,
-                start_position,
-                rows,
-                from_ctl,
-                layer: l as u32,
-                layers: d.layers,
-                q_heads: d.q_heads,
-                kv_heads: d.kv_heads,
-                head_dim: d.head_dim,
-                reserved: 0,
-            };
-            sink.launch_dense(&DenseCall::GqaAttend(&att))?;
+            sink.launch_dense(&DenseCall::GqaKv(&self.kv_args(pass, l as u32)))?;
+            sink.launch_dense(&DenseCall::GqaAttend(&self.attend_args(pass, l as u32)))?;
             self.linear(sink, pass, w.o_proj, b.attn, b.x, Epi::Add(b.x))?;
             self.norm(sink, rows, b.x, w.ffn_norm, b.xn)?;
             self.linear(sink, pass, w.w1, b.xn, b.gate, Epi::None)?;
@@ -574,7 +697,10 @@ impl BoundDense {
             (a.margin, a.cap, a.min_rank) = (s.margin, s.cap, SCREEN_MIN_RANK);
         }
         sink.launch(&KernelCall::HeadScreen(&a))?;
-        Ok(())
+        match &self.dims.block {
+            Some(m) => self.muse_logits(m, mode, rows, sink),
+            None => Ok(()),
+        }
     }
 
     /// K14 over `rows` rows: sampling (from the screen's candidates or the logits) into `sampled`,
@@ -610,7 +736,7 @@ impl BoundArch for BoundDense {
         }
         self.trunk(Pass::Prefill(rows), sink)?;
         if rows.want_logits {
-            let last = self.bufs.x + bf16_rows(rows.len - 1, self.dims.d_model);
+            let last = self.residual_row(rows.len - 1);
             self.norm(sink, 1, last, self.final_norm, self.bufs.fin)?;
             return self.head(sink, HeadMode::Full, self.bufs.fin, 1, 0);
         }
@@ -628,7 +754,7 @@ impl BoundArch for BoundDense {
         }
         if matches!(shape.part, StepPart::Whole | StepPart::TargetOnly) {
             self.trunk(Pass::Step { rows }, sink)?;
-            self.norm(sink, rows, self.bufs.x, self.final_norm, self.bufs.fin)?;
+            self.final_norm(sink, rows)?;
         }
         if shape.part != StepPart::DraftOnly {
             self.head(sink, shape.head, self.bufs.fin, rows, self.control.ctl)?;
@@ -655,7 +781,9 @@ impl BoundArch for BoundDense {
     }
 
     fn enable_screen(&mut self, margin: f32, cap: u32) -> bool {
-        let fits = self.q2.is_some() && self.bufs.cand_ids != 0 && (1..=SCREEN_CAP).contains(&cap) && margin.is_finite() && margin >= 0.0;
+        // The margin is a distance between raw logits; behind a softcap it would mean another.
+        let raw = self.dims.block.is_none();
+        let fits = raw && self.q2.is_some() && self.bufs.cand_ids != 0 && (1..=SCREEN_CAP).contains(&cap) && margin.is_finite() && margin >= 0.0;
         if fits {
             self.screen = Some(Screen { margin, cap });
         }

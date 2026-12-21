@@ -11,6 +11,7 @@ use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
 use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
 
 use super::inventory::{tensors, Dims, Src};
+use super::muse;
 use super::safetensors::Checkpoint;
 use crate::checksum::{blake3, crc32c_append};
 use crate::formats::int4;
@@ -255,8 +256,9 @@ fn sample_check(
     // A dense artifact's sources are named as the checkpoint at hand names them, and its canonical
     // parameters are the ones the checkpoint's own file gives.
     if let (Some(dd), Some(ck)) = (dims.dense.as_mut(), &ck) {
-        dd.layout = ck.layout;
-        same_params(params, &super::read_params(ck)?.0)?;
+        let (source, read) = super::read_params(ck)?;
+        same_params(params, &source)?;
+        dd.layout = read.dense.map_or(ck.layout, |d| d.layout);
     }
     let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), None)?;
     let src_of: HashMap<&str, &Src> = planned.iter().map(|p| (p.name.as_str(), &p.src)).collect();
@@ -289,6 +291,25 @@ fn sample_check(
                         }
                         checked += 1;
                     }
+                }
+            }
+            (Src::Centered(parts), Some(ck)) => {
+                let mut w = Vec::new();
+                for p in parts {
+                    w.extend(ck.read_f32(p)?);
+                }
+                if r.at(t.offset, t.bytes)? != muse::centered(&w).0 {
+                    return Err(mismatch(t, "1 + w".into()));
+                }
+                checked = parts.len();
+            }
+            (Src::NormedRows { part, eps }, Some(ck)) => {
+                for row in sample_rows(n, k, ti as u64) {
+                    let want = muse::normed_rows(&source_row(ck, std::slice::from_ref(part), row)?, k, *eps).0;
+                    if r.at(t.offset + row as u64 * t.stride_bytes, t.stride_bytes)? != want {
+                        return Err(mismatch(t, format!("row {row}")));
+                    }
+                    checked += 1;
                 }
             }
             (Src::Int4(parts) | Src::Int4Rope { parts, .. }, Some(ck)) => {
@@ -362,7 +383,7 @@ fn sample_check(
             // Derived from the parameters alone.
             (Src::RopeInvFreq, _) => {
                 let dd = dims.dense.as_ref().ok_or_else(|| FormatError::Invalid(format!("{}: RoPE frequencies of a model that is not dense", t.name)))?;
-                if r.at(t.offset, t.bytes)? != crate::formats::raw::f32_bytes(&dd.rope.inv_freq(dd.head_dim)) {
+                if r.at(t.offset, t.bytes)? != crate::formats::raw::f32_bytes(&dd.rope_table().1) {
                     return Err(mismatch(t, "inverse frequencies".into()));
                 }
                 checked = 1;

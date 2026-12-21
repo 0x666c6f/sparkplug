@@ -1,6 +1,8 @@
 //! A tiny-fixture engine rig for tests at seam S1: the real artifact, `MemStore`, the reference
 //! backend and the host state pool, with the backend and pool shared so a test can observe them.
 #![allow(dead_code)]
+pub mod dense;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
