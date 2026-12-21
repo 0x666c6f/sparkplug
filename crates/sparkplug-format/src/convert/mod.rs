@@ -5,6 +5,7 @@ pub mod inventory;
 pub mod keys;
 pub mod muse;
 pub mod plan;
+pub mod qwen4;
 pub mod rope;
 pub mod safetensors;
 pub mod verify;
@@ -89,7 +90,11 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
     let (params, layout) = match ckpt.layout {
         dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer => {
             let config = ckpt.file("config.json")?;
-            if serde_json::from_slice(&config).is_ok_and(|v| muse::is_muse(&v)) {
+            let v = serde_json::from_slice(&config).unwrap_or_default();
+            if qwen4::is_qwen4(&v) {
+                return Err(qwen4::refusal(ckpt));
+            }
+            if muse::is_muse(&v) {
                 let generation = ckpt.file("generation_config.json").ok();
                 (muse::canonical_from_config(&config, generation.as_deref())?, dense::SourceLayout::MuseGlimmer)
             } else {

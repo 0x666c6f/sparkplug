@@ -538,19 +538,30 @@ impl std::fmt::Display for LeftOut {
     }
 }
 
-/// Accounts for every tensor of a dense checkpoint: read by the plan, or of a part the artifact
-/// leaves out. Anything else is refused by name, for the reason an unknown key is: a weight nobody
-/// reads is a part of the model the artifact would silently lack.
+/// Accounts for every tensor of a dense checkpoint ([`account`]).
 pub fn left_out(dd: &DenseDims, planned: &[Planned], ckpt: &Checkpoint) -> Result<Option<LeftOut>, FormatError> {
-    let read: std::collections::HashSet<String> = planned.iter().flat_map(|p| p.src.dense_sources()).collect();
+    let read = planned.iter().flat_map(|p| p.src.dense_sources()).collect();
     let vision: &[&'static str] = if dd.layout == SourceLayout::MuseGlimmer { &muse::VISION } else { &[] };
-    let mut out = LeftOut { what: "the vision encoder and its projection, left out", prefixes: vision.to_vec(), tensors: 0, bytes: 0 };
+    account(ckpt, &read, "the vision encoder and its projection, left out", vision)
+}
+
+/// Accounts for every tensor of a checkpoint: read, or of a part that is left out (`what`, the
+/// tensors whose names start with one of `prefixes`). Anything else is refused by name, for the
+/// reason an unknown key is: a weight nobody reads is a part of the model the artifact would
+/// silently lack.
+pub fn account(
+    ckpt: &Checkpoint,
+    read: &std::collections::HashSet<String>,
+    what: &'static str,
+    prefixes: &[&'static str],
+) -> Result<Option<LeftOut>, FormatError> {
+    let mut out = LeftOut { what, prefixes: prefixes.to_vec(), tensors: 0, bytes: 0 };
     let mut unread: Vec<&str> = vec![];
     for (name, e) in &ckpt.tensors {
         if read.contains(name) {
             continue;
         }
-        if vision.iter().any(|p| name.starts_with(p)) {
+        if prefixes.iter().any(|p| name.starts_with(p)) {
             out.tensors += 1;
             out.bytes += e.len;
         // The rotation's table, which old checkpoints store: derived from the parameters here.

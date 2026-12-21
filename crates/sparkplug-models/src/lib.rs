@@ -4,9 +4,10 @@
 //! dimensions; the block structure comes from the artifact's inventory. Dense GQA models (the
 //! Llama-3 / Mistral-dense family, and Muse-Glimmer's text model) and the tiny dense fixtures are
 //! one dense program ([`DenseArch`], ADR-011's `dense` runtime profile). [`model_from_store`] picks the program an
-//! artifact's architecture id names.
+//! artifact's architecture id names. [`qwen4`] is a model without a program yet: a CPU reference.
 pub mod dense;
 pub mod hybrid;
+pub mod qwen4;
 pub mod rope;
 
 use std::sync::Arc;

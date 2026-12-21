@@ -428,6 +428,13 @@ parameters) become 370 tensors in a file of 18,437,965,824 bytes, and 809 of vis
 are left out. A decoded token reads 15,328,042,496 bytes of it. **It does not convert as released:** like
 Llama-3's, its tokenizer is a `tokenizer.json`, and the converter reads `tekken.json`.
 
+### 4.6 Qwen4 MoE: read, not written
+
+There is no artifact of Qwen4-35B-A3B (`model_type` `qwen4_moe`) in version 1.0: its mixers, its four-stream
+residual, its FP8 experts and its n-gram table need roles, formats and an architecture id that §4.1 and §6 do not
+have. [ADR-014](ADR-014-MUSE-QWEN4.md) §4 specifies them. `sparkplug convert` checks such a checkpoint whole,
+BF16 or FP8, against the parameters of its `config.json`, then writes nothing and says why.
+
 ---
 
 ## 5. Metadata blobs
@@ -1123,3 +1130,8 @@ logits. Its f64 oracle is itself held to a reference: `crates/sparkplug-format/t
 transformers' own model on the checkpoint, which `cargo run -p sparkplug-format --example fixture_checkpoint`
 writes, and the oracle is within 2·10⁻⁵ of its logits (which span ±20). With the oracle's vectors rounded to BF16
 where the program stores them, the engine agrees with it in every rounding (`crates/sparkplug-models/tests/muse.rs`).
+
+The tiny Qwen4 fixture (`sparkplug_format::fixture::qwen4`) is a checkpoint and no artifact (§4.6): five blocks
+with the released names, in both released forms, which hold the same weights bit for bit. transformers' logits on
+it, the groups its sparse attention picks and the rows its n-gram hash names are in
+`crates/sparkplug-models/tests/data/qwen4_moe_ref.json`.

@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use sparkplug_core::numerics::{f32_to_bf16, round_bf16};
 
 use super::dense::{arch_name, canonical, HF_INERT};
-use super::keys::Keys;
+use super::keys::{eos_ids, Keys};
 use super::rope::Rope;
 use crate::FormatError;
 
@@ -137,33 +137,6 @@ fn per_layer<T>(k: &Keys, key: &str, layers: u64, read: impl Fn(&Value) -> Optio
         return k.shape_error(format!("`{key}` has {} entries for {layers} layers", list.len()));
     }
     list.iter().map(|v| read(v).map_or_else(|| k.refuse(format!("`{key}` holds {v}")), Ok)).collect()
-}
-
-/// The ids generation ends on: `generation_config.json`'s, which is what transformers generates
-/// with, else the text config's. A chat model ends its turn on one that is not in `config.json`.
-fn eos_ids(text: &Keys, generation: Option<&[u8]>) -> Result<Vec<u64>, FormatError> {
-    let read = |k: &Keys| -> Result<Vec<u64>, FormatError> {
-        match k.get("eos_token_id") {
-            None => Ok(vec![]),
-            Some(Value::Array(a)) => {
-                a.iter().map(|v| v.as_u64().map_or_else(|| k.shape_error(format!("eos_token_id holds {v}")), Ok)).collect::<Result<Vec<_>, _>>()
-            }
-            Some(_) => Ok(k.int("eos_token_id")?.into_iter().collect()),
-        }
-    };
-    let mut ids = vec![];
-    if let Some(g) = generation {
-        let f = "generation_config.json";
-        let v: Value = serde_json::from_slice(g).map_err(|e| FormatError::Inventory(format!("{f}: {e}")))?;
-        ids = read(&Keys::of(&v, f)?)?;
-    }
-    if ids.is_empty() {
-        ids = read(text)?;
-    }
-    if ids.is_empty() {
-        return text.refuse("no eos_token_id: nothing would end a generation");
-    }
-    Ok(ids)
 }
 
 /// The canonical parameters of the text model of a Muse-Glimmer `config.json`, with the

@@ -101,6 +101,33 @@ impl<'a> Keys<'a> {
     }
 }
 
+/// The ids generation ends on: `generation_config.json`'s, which is what transformers generates
+/// with, else `text`'s, the text model's `config.json`. A chat model ends its turn on one that is not in `config.json`.
+pub(super) fn eos_ids(text: &Keys, generation: Option<&[u8]>) -> Result<Vec<u64>, FormatError> {
+    let read = |k: &Keys| -> Result<Vec<u64>, FormatError> {
+        match k.get("eos_token_id") {
+            None => Ok(vec![]),
+            Some(Value::Array(a)) => {
+                a.iter().map(|v| v.as_u64().map_or_else(|| k.shape_error(format!("eos_token_id holds {v}")), Ok)).collect::<Result<Vec<_>, _>>()
+            }
+            Some(_) => Ok(k.int("eos_token_id")?.into_iter().collect()),
+        }
+    };
+    let mut ids = vec![];
+    if let Some(g) = generation {
+        let f = "generation_config.json";
+        let v: Value = serde_json::from_slice(g).map_err(|e| FormatError::Inventory(format!("{f}: {e}")))?;
+        ids = read(&Keys::of(&v, f)?)?;
+    }
+    if ids.is_empty() {
+        ids = read(text)?;
+    }
+    if ids.is_empty() {
+        return text.refuse("no eos_token_id: nothing would end a generation");
+    }
+    Ok(ids)
+}
+
 fn is_unset(v: &Value) -> bool {
     match v {
         Value::Null => true,
