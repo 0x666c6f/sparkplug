@@ -520,9 +520,9 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
 
 /* ---- decode of a window over INT4: the rows of the sampled token and its drafts ------------------ */
 
-constexpr uint32_t kU4RowsWarps = 32;      /* per block; one block per SM */
+constexpr uint32_t kU4RowsWarps = 24;      /* per block, at most; one block per SM */
 constexpr uint32_t kU4RowsBlocks = 48;
-constexpr uint32_t kU4RowsForkSpare = 4;   /* SMs left to the side lane inside a fork */
+constexpr uint32_t kU4RowsAhead = 200;     /* code lines a warp requests into L2 before the PDL wait */
 constexpr uint32_t kU4MaxRows = 4;         /* 1 + K */
 
 /* D(16×8, s32) = A(16×32, u8) · B(32×8, s8). Fragment maps (lane l, g = l/4, t = l%4; a register
@@ -571,8 +571,9 @@ __device__ __forceinline__ uint32_t u4_codes_hi(uint32_t w) { return ((w >> 8) &
  * That integer is `d[0] + 16 · d[1]` of `k_linear_u4`, and from there on the code is that kernel's.
  *
  * The staging is 64 words per group and staged MMA, which half an SM's shared memory does not
- * hold at three rows, so the grid is one block of 32 warps per SM — 1,536 streaming warps instead
- * of 2,304 — and a block whose warps are not a multiple of KS leaves the remainder idle.
+ * hold at three rows, so the grid is one block per SM, of at most kU4RowsWarps warps — 1,152
+ * streaming warps instead of 2,304 — and a warp asks for its first round's code lines in L2 before
+ * it waits for the kernel ahead (PDL): it consumes them at the latency of L2, not of memory.
  *
  * Shared memory, in 4-byte words, NS = ⌈R/2⌉ staged MMAs:
  * bst[NS][2G][32] | sd[R][G·4] | fe[R][G·2] | scr[W·64] | part[W][R][16]. */
@@ -603,6 +604,11 @@ __global__ void __launch_bounds__(kU4RowsWarps * 32, 1) k_linear_u4_rows(LinP p)
     nzp = K03_LDW(tw + G * 72u + (g0 >> 4) * 32u);                                        \
   }
   U4_PRELOAD();
+  if (mine && tile < tiles) {
+    const uint8_t* cw = p.w + (uint64_t)tile * p.stride;
+    const uint32_t l0 = 2u * g0 + 2u, l1 = min(2u * g1, l0 + kU4RowsAhead);
+    for (uint32_t l = l0 + lane; l < l1; l += 32u) asm volatile("prefetch.global.L2 [%0];" ::"l"(cw + (uint64_t)l * 128u));
+  }
   spk_pdl_entry();
   const uint32_t row0 = first_row(p);
   const uint16_t* x = p.x + (uint64_t)row0 * p.k;
@@ -1157,7 +1163,7 @@ SpkStatus launch_u4(SpkRt* rt, LinP p) {
   return spk_launched(rt, "K03 linear_decode_u4");
 }
 
-uint32_t u4_rows_smem(uint32_t groups, uint32_t rows) { return 4u * (((rows + 1u) / 2u) * groups * 64u + rows * groups * 6u + kU4RowsWarps * (64u + 16u * rows)); }
+uint32_t u4_rows_smem(uint32_t groups, uint32_t rows, uint32_t warps) { return 4u * (((rows + 1u) / 2u) * groups * 64u + rows * groups * 6u + warps * (64u + 16u * rows)); }
 
 template <int R>
 SpkStatus launch_u4_rows(SpkRt* rt, LinP p) {
@@ -1168,17 +1174,17 @@ SpkStatus launch_u4_rows(SpkRt* rt, LinP p) {
   }
   const uint32_t tiles = p.n / 16u, groups = p.k / 32u;
   const uint32_t ks = u4_ksplit(tiles, groups);
-  const uint32_t tpr = kU4RowsWarps / ks;
-  /* A block holds an SM's registers. On the origin lane inside a fork (ADR-013 §3) the grid
-   * leaves kU4RowsForkSpare SMs to the side lane, whose router and experts would otherwise wait
-   * for the whole matrix. Which block takes which tiles does not change what a tile computes. */
-  uint32_t cap = kU4RowsBlocks;
-  if (rt->forked && !rt->lane && (uint32_t)rt->sm_count > 2u * kU4RowsForkSpare) cap = min(cap, (uint32_t)rt->sm_count - kU4RowsForkSpare);
-  const uint32_t blocks = min(cap, (tiles + tpr - 1u) / tpr);
+  /* As few rounds as the device holds the matrix in, then every round as full as the others: a
+   * last round of a few tiles streams from a few SMs only. The tiles of a round are spread over
+   * all SMs with fewer warps each rather than over fewer SMs. Which block takes which tiles does
+   * not change what a tile computes. */
+  const uint32_t most = max(kU4RowsWarps / ks, 1u), cap = kU4RowsBlocks;
+  p.rounds = (tiles + cap * most - 1u) / (cap * most);
+  const uint32_t tpr = (tiles + cap * p.rounds - 1u) / (cap * p.rounds);
+  const uint32_t blocks = (tiles + p.rounds * tpr - 1u) / (p.rounds * tpr), warps = tpr * ks;
   p.m = R;
   p.ksplit = ks;
-  p.rounds = (tiles + blocks * tpr - 1u) / (blocks * tpr);
-  spk_launch(rt, k_linear_u4_rows<R>, blocks, kU4RowsWarps * 32u, u4_rows_smem(groups, R), p);
+  spk_launch(rt, k_linear_u4_rows<R>, blocks, warps * 32u, u4_rows_smem(groups, R, warps), p);
   return spk_launched(rt, "K03 linear_decode_u4 rows");
 }
 
@@ -1188,7 +1194,7 @@ SpkStatus launch_u4_window(SpkRt* rt, const LinP& p) {
   const uint32_t groups = p.k / 32u, rows = p.m;
   const uint64_t ybytes = p.epilogue == SPK_EPI_F32 ? 4 : 2;
   uint32_t per = rows;
-  while (per > 1u && u4_rows_smem(groups, per) > kSmemLimit) per--;
+  while (per > 1u && u4_rows_smem(groups, per, kU4RowsWarps) > kSmemLimit) per--;
   for (uint32_t r = 0; r < rows; r += per) {
     LinP q = p;
     const uint32_t m = rows - r < per ? rows - r : per;
