@@ -1,27 +1,31 @@
-//! Lookup acceptance on the repository's own text (docs/V2_LOOKUP_ACCEPTANCE.md): the files of
-//! `crates/**/*.rs` and `docs/**/*.md` at a git revision, the edits of its history, and chat and
-//! code turns built from them, replayed through the lookup drafter the engine runs.
+//! Lookup acceptance on the repository's own text (docs/V2_LOOKUP_ACCEPTANCE.md): code, JSON,
+//! answers grounded in documents, and prose, made of the files of `crates/**/*.rs` and
+//! `docs/**/*.md` at a git revision and of its history, replayed through the drafters the engine
+//! runs.
 //!
 //! ```text
 //! cargo run --release -p sparkplug-spec --example replay_corpus
-//! cargo run --release -p sparkplug-spec --example replay_corpus -- --rev d2b5e97 --tekken path/to/tekken.json
+//! cargo run --release -p sparkplug-spec --example replay_corpus -- --rev d2bea75 --tekken path/to/tekken.json
 //! ```
 //!
 //! Every sequence is teacher-forced: the text after its prompt stands for what the model emits,
 //! and a draft is accepted exactly when it is the next token of that text — the equality rule of
-//! verification, exact for any model that would emit this text. The acceptance is measured on
-//! these sequences; the tokens per second come from the step model of docs/V2_SPEC_TREE.md §2 and
-//! are an estimate. No model and no device are involved.
+//! verification, exact for any model that would emit this text. No model and no device are
+//! involved, which sets what the numbers are:
 //!
-//! Four policies run over each scenario: fixed chains of up to `--k` drafts and of up to 3 (a
-//! batch of two), and the economic policy against a plain step and against an MTP step
-//! ([`LookupDrafter::economic_over`], what the engine should run beside MTP). Each is one drafter
-//! over the scenario's sequences in turn, as an engine slot serves its requests.
+//! - `[MEASURED-CPU-REPLAY]`: what the text accepts of lookup drafts. Counted, not modelled.
+//! - `[ESTIMATE]`: everything in ms or tokens per second (the step model of docs/V2_SPEC_TREE.md
+//!   §2), and everything that depends on the MTP drafter, which only the model can run:
+//!   [`SimulatedMtp`] stands in for it at the acceptance `--mtp` gives.
+//!
+//! Two bounds on a window run over each scenario: `--k` drafts, and 3, which is what the device's
+//! kernels compute exactly today and what a batch of two leaves a slot. Each drafter serves the
+//! scenario's sequences in turn, as an engine slot serves its requests.
 //!
 //! Tokenizers: `pieces` interns each piece of the Tekken v15 split pattern as one token (no piece
 //! is ever two tokens, as in a vocabulary that holds every piece); `tiny` is the 512-token BPE of
-//! the tiny fixture over the same pattern (most pieces are several tokens); `--tekken PATH` adds a
-//! `tekken.json` of the real vocabulary.
+//! the tiny fixture over the same pattern (most pieces are several tokens); `--tekken PATH` runs a
+//! `tekken.json` of the real vocabulary instead of both.
 use std::collections::HashMap;
 use std::process::{Command, ExitCode};
 
@@ -29,26 +33,28 @@ use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_format::tekken::TEKKEN_PATTERN;
 use sparkplug_format::{Tekken, TokTab};
 use sparkplug_spec::lookup::{LookupConfig, LEN_BUCKETS};
-use sparkplug_spec::replay::{next_token_hits, replay_with, ReplayConfig, ReplayReport};
+use sparkplug_spec::replay::{next_token_hits, replay_hybrid, replay_with, HybridReport, ReplayConfig, ReplayReport, SimulatedMtp};
 use sparkplug_spec::rng::SplitMix64;
-use sparkplug_spec::{LookupDrafter, TokenId, MAX_ROWS};
+use sparkplug_spec::{HybridConfig, HybridDrafter, LookupDrafter, TokenId, MAX_ROWS};
 
-const USAGE: &str = "usage: replay_corpus [--rev REV] [--tekken PATH] [--k 1..7] [--only SCENARIO] [--conversations N]";
+const USAGE: &str = "usage: replay_corpus [--rev REV] [--tekken PATH] [--k 1..7] [--mtp A1,A2] [--only SCENARIO] [--conversations N]";
 
-/// The MTP drafter of version 1, live: 2.054 tokens per step of 19.31 ms (SPEC.md §4.3).
-const MTP_TOKENS: f64 = 2.054;
-const MTP_STEP_MS: f64 = 19.31;
+/// The windows the device's kernels compute exactly today, and those of a batch of two.
+const K_DEVICE: usize = 3;
+/// The most text a prompt takes from a directory or a diff.
+const CONTEXT_BYTES: usize = 48 << 10;
 
 struct Args {
     rev: String,
     tekken: Option<String>,
     k: usize,
+    mtp: SimulatedMtp,
     only: Option<String>,
     conversations: usize,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rev: "HEAD".into(), tekken: None, k: 7, only: None, conversations: 64 };
+    let mut a = Args { rev: "HEAD".into(), tekken: None, k: 7, mtp: SimulatedMtp::LIVE, only: None, conversations: 64 };
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} takes a value"));
         match arg.as_str() {
@@ -56,6 +62,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--tekken" => a.tekken = Some(value("--tekken")?),
             "--only" => a.only = Some(value("--only")?),
             "--k" => a.k = value("--k")?.parse().map_err(|_| "--k takes a number")?,
+            "--mtp" => {
+                let v = value("--mtp")?;
+                let rates: Option<Vec<f32>> = v.split(',').map(|a| a.parse().ok().filter(|a| (0.0..=1.0).contains(a))).collect();
+                a.mtp.acceptance = rates.and_then(|r| r.try_into().ok()).ok_or("--mtp takes the acceptance of the first and of the second draft: 0.65,0.62")?;
+            }
             "--conversations" => a.conversations = value("--conversations")?.parse().map_err(|_| "--conversations takes a number")?,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other}")),
@@ -128,11 +139,37 @@ fn hunks(diff: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A commit of the history: what it says, and what it does to every file.
+struct Commit {
+    hash: String,
+    /// Subject and body, without trailers.
+    message: String,
+    diff: String,
+    /// `(lines added, lines deleted, path)`.
+    files: Vec<(u64, u64, String)>,
+}
+
 struct Corpus {
     rev: String,
     rs: Vec<File>,
     md: Vec<File>,
     edits: Vec<Edit>,
+    commits: Vec<Commit>,
+}
+
+fn commit(hash: &str) -> Result<Commit, String> {
+    let show = |args: &[&str]| git(&[&["show", "--no-color"], args, &[hash]].concat()).map(|b| String::from_utf8_lossy(&b).into_owned());
+    let message = show(&["-s", "--format=%B"])?;
+    let message: Vec<&str> = message.lines().filter(|l| !l.starts_with(concat!("Co-Authored", "-By:")) && !l.starts_with("Signed-off-by:")).collect();
+    let files = show(&["--format=", "--numstat"])?
+        .lines()
+        .filter_map(|l| {
+            let mut cols = l.split('\t');
+            // A binary file has no counts.
+            Some((cols.next()?.parse().ok()?, cols.next()?.parse().ok()?, cols.next()?.to_string()))
+        })
+        .collect();
+    Ok(Commit { hash: hash[..12].to_string(), message: message.join("\n").trim().to_string(), diff: show(&["--format="])?, files })
 }
 
 fn wanted(path: &str) -> Option<bool> {
@@ -158,24 +195,25 @@ fn load(rev: &str) -> Result<Corpus, String> {
             md.push(f);
         }
     }
-    let mut edits = vec![];
-    for commit in git_text(&["log", "--no-merges", "--format=%H", &rev])?.lines() {
-        let Ok(changed) = git_text(&["diff", "--name-status", &format!("{commit}^"), commit]) else { continue };
-        let subject = git_text(&["log", "-1", "--format=%s", commit])?.trim().to_string();
+    let (mut edits, mut commits) = (vec![], vec![]);
+    for hash in git_text(&["log", "--no-merges", "--format=%H", &rev])?.lines() {
+        commits.push(commit(hash)?);
+        let subject = commits.last().and_then(|c: &Commit| c.message.lines().next()).unwrap_or("").to_string();
+        let Ok(changed) = git_text(&["diff", "--name-status", &format!("{hash}^"), hash]) else { continue };
         for line in changed.lines() {
             let mut cols = line.split('\t');
             let (Some("M"), Some(path)) = (cols.next(), cols.next()) else { continue };
             if wanted(path).is_none() {
                 continue;
             }
-            let (Ok(old), Ok(new)) = (git_text(&["show", &format!("{commit}^:{path}")]), git_text(&["show", &format!("{commit}:{path}")])) else { continue };
+            let (Ok(old), Ok(new)) = (git_text(&["show", &format!("{hash}^:{path}")]), git_text(&["show", &format!("{hash}:{path}")])) else { continue };
             if old != new {
-                let diff = git_text(&["diff", "-U3", "--no-color", &format!("{commit}^"), commit, "--", path])?;
+                let diff = git_text(&["diff", "-U3", "--no-color", &format!("{hash}^"), hash, "--", path])?;
                 edits.push(Edit { path: path.to_string(), subject: subject.clone(), old, new, hunks: hunks(&diff) });
             }
         }
     }
-    Ok(Corpus { rev, rs, md, edits })
+    Ok(Corpus { rev, rs, md, edits, commits })
 }
 
 enum Tok {
@@ -249,7 +287,7 @@ fn continuation_in_dir(files: &[File], tok: &mut Tok) -> Vec<Seq> {
         .filter_map(|f| {
             let mut context = String::new();
             for g in files.iter().filter(|g| g.path != f.path && dir(&g.path) == dir(&f.path)) {
-                if context.len() + g.text.len() > 48 << 10 {
+                if context.len() + g.text.len() > CONTEXT_BYTES {
                     continue;
                 }
                 context.push_str(&format!("// {}\n{}\n", g.path, g.text));
@@ -476,21 +514,178 @@ fn tests_for(rs: &[File], n: usize, tok: &mut Tok) -> Vec<Seq> {
     out
 }
 
+/// `text` as a JSON string.
+fn json_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The cells of a line of a Markdown table.
+fn cells(line: &str) -> Vec<&str> {
+    line.trim().trim_start_matches('|').trim_end_matches('|').split('|').map(str::trim).collect()
+}
+
+/// Every table of the documents with at least 3 columns and 4 rows as a JSON array: the table in
+/// the prompt, one object per row in the answer, as an extraction asks for it.
+fn json_tables(md: &[File], tok: &mut Tok) -> Vec<Seq> {
+    let mut out = vec![];
+    for f in md {
+        let lines: Vec<&str> = f.text.lines().collect();
+        let mut i = 0;
+        while i + 1 < lines.len() {
+            let rule = lines[i + 1].starts_with('|') && lines[i + 1].contains("--") && lines[i + 1].chars().all(|c| "|-: ".contains(c));
+            if !lines[i].starts_with('|') || !rule {
+                i += 1;
+                continue;
+            }
+            let end = i + lines[i..].iter().take_while(|l| l.starts_with('|')).count();
+            let header: Vec<String> =
+                cells(lines[i]).iter().enumerate().map(|(c, h)| if h.is_empty() { format!("column {}", c + 1) } else { h.to_string() }).collect();
+            let rows: Vec<Vec<&str>> = lines[i + 2..end].iter().map(|l| cells(l)).collect();
+            if header.len() >= 3 && rows.len() >= 4 && rows.iter().all(|r| r.len() == header.len()) {
+                let objects: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        let fields: Vec<String> = header.iter().zip(r).map(|(h, c)| format!("    {}: {}", json_string(h), json_string(c))).collect();
+                        format!("  {{\n{}\n  }}", fields.join(",\n"))
+                    })
+                    .collect();
+                let prompt = format!("[INST] {}\n\nGive this table as a JSON array with one object per row. [/INST]", lines[i..end].join("\n"));
+                out.push(seq(tok, &prompt, &format!("[\n{}\n]\n", objects.join(",\n"))));
+            }
+            i = end;
+        }
+    }
+    out
+}
+
+/// Records out of plain text: eight commits at a time, as `git log --numstat` prints them, and the
+/// JSON a tool would make of them.
+fn json_records(commits: &[Commit], tok: &mut Tok) -> Vec<Seq> {
+    commits
+        .chunks(8)
+        .map(|group| {
+            let (mut log, mut records) = (String::new(), vec![]);
+            for c in group {
+                let subject = c.message.lines().next().unwrap_or("");
+                log.push_str(&format!("{} {subject}\n", c.hash));
+                let mut files = vec![];
+                for (added, deleted, path) in c.files.iter().take(20) {
+                    log.push_str(&format!("{added}\t{deleted}\t{path}\n"));
+                    files.push(format!("      {{ \"path\": {}, \"added\": {added}, \"deleted\": {deleted} }}", json_string(path)));
+                }
+                log.push('\n');
+                let (hash, subject) = (json_string(&c.hash), json_string(subject));
+                records.push(format!("  {{\n    \"commit\": {hash},\n    \"subject\": {subject},\n    \"files\": [\n{}\n    ]\n  }}", files.join(",\n")));
+            }
+            let prompt = format!("[INST] {log}Give these commits as JSON: commit, subject, and files with path, added and deleted lines. [/INST]");
+            seq(tok, &prompt, &format!("[\n{}\n]\n", records.join(",\n")))
+        })
+        .collect()
+}
+
+/// Each edit of the history as the arguments of an agent's edit tool: its hunks as pairs of JSON
+/// strings, in which the lines of the prompt come back escaped.
+fn json_edits(edits: &[Edit], tok: &mut Tok) -> Vec<Seq> {
+    edits
+        .iter()
+        .filter(|e| !e.hunks.is_empty())
+        .map(|e| {
+            let pairs: Vec<String> = e
+                .hunks
+                .iter()
+                .map(|(before, after)| format!("    {{\n      \"old_string\": {},\n      \"new_string\": {}\n    }}", json_string(before), json_string(after)))
+                .collect();
+            let answer = format!("{{\n  \"path\": {},\n  \"edits\": [\n{}\n  ]\n}}\n", json_string(&e.path), pairs.join(",\n"));
+            seq(tok, &format!("[INST] {}:\n\n{}\n\n{} [/INST]", e.path, e.old, e.subject), &answer)
+        })
+        .collect()
+}
+
+/// A document and the summary its authors gave it: its section "Summary", or what a decision
+/// record says before its first section.
+fn split_summary(f: &File) -> Option<(String, String)> {
+    let lines: Vec<&str> = f.text.lines().collect();
+    let sections: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].starts_with("## ")).collect();
+    let titled = sections.iter().position(|&i| lines[i].ends_with("Summary"));
+    let (from, to) = match titled {
+        Some(s) => (sections[s] + 1, sections.get(s + 1).copied().unwrap_or(lines.len())),
+        None if f.path.contains("/ADRs/") => (1, *sections.first()?),
+        None => return None,
+    };
+    let rest = [&lines[..titled.map_or(from, |s| sections[s])], &lines[to..]].concat().join("\n");
+    Some((rest, lines[from..to].join("\n").trim().to_string())).filter(|(_, summary)| summary.len() >= 200)
+}
+
+/// A summary of the document in the prompt, as its authors wrote it: grounded in the text, seldom
+/// quoting it.
+fn summaries(md: &[File], tok: &mut Tok) -> Vec<Seq> {
+    let pairs = md.iter().filter_map(split_summary);
+    pairs.map(|(rest, summary)| seq(tok, &format!("[INST] {rest}\n\nSummarise this document. [/INST]"), &format!("{summary}\n"))).collect()
+}
+
+/// A description of the diff in the prompt (at most 48 KiB of it): the message of each commit with
+/// at least 400 bytes of one.
+fn messages(commits: &[Commit], tok: &mut Tok) -> Vec<Seq> {
+    commits
+        .iter()
+        .filter(|c| c.message.len() >= 400)
+        .map(|c| {
+            let cut = floor_char(&c.diff, CONTEXT_BYTES);
+            let diff = &c.diff[..if cut < c.diff.len() { c.diff[..cut].rfind('\n').unwrap_or(cut) } else { cut }];
+            seq(tok, &format!("[INST] {diff}\n\nWrite the commit message for this change. [/INST]"), &format!("{}\n", c.message))
+        })
+        .collect()
+}
+
+/// The running text of each document, from its first quarter: its paragraphs of at least 80 bytes,
+/// without headings, tables, lists, quotes and code.
+fn prose(md: &[File], tok: &mut Tok) -> Vec<Seq> {
+    let files: Vec<File> = md
+        .iter()
+        .map(|f| {
+            // Every second part between fences is code.
+            let text: String = f.text.split("```").step_by(2).collect();
+            let marked = |l: &str| l.starts_with(['|', '#', '>', '-', '*', '+', ' ', '\t']) || l.starts_with(|c: char| c.is_ascii_digit());
+            let paragraphs: Vec<&str> = text.split("\n\n").map(|p| p.trim_matches('\n')).filter(|p| p.len() >= 80 && !p.lines().any(marked)).collect();
+            File { path: f.path.clone(), text: paragraphs.join("\n\n") }
+        })
+        .collect();
+    continuation(&files, tok)
+}
+
+/// Replays of one scenario under one bound on the lookup drafts of a window.
+struct Bounded {
+    /// Drafts whenever there is a match, as many as the window holds.
+    every_match: ReplayReport,
+    /// The hybrid drafter without MTP: windows as deep as they pay against plain steps.
+    alone: HybridReport,
+    /// The hybrid drafter beside the simulated MTP drafter.
+    beside: HybridReport,
+    /// What ran before it: the lookup drafter, drafting only where it beats an MTP step.
+    gate: ReplayReport,
+}
+
 /// Replays of one scenario, added up.
 struct Totals {
     seqs: usize,
     prompt: u64,
-    /// Up to `--k` drafts whenever there is a match.
-    fixed: ReplayReport,
-    /// Up to 3: the bound of a batch of two.
-    k3: ReplayReport,
-    /// The economic policy against a plain step.
-    economic: ReplayReport,
-    /// The economic policy against an MTP step: the drafter the engine runs beside MTP.
-    over_mtp: ReplayReport,
+    device: Bounded,
+    full: Bounded,
     /// `(matched, right, positions)` of the first draft, position by position.
     hits: (u64, u64, u64),
-    /// Tokens per step of each sequence under `fixed`, sorted.
+    /// Tokens per step of each sequence, drafting at every match with full windows, sorted.
     mean_a: Vec<f64>,
     /// Bytes and tokens of the sequences, prompts included.
     bytes: u64,
@@ -536,45 +731,67 @@ fn empty() -> ReplayReport {
     }
 }
 
-/// The MTP drafter's rate, the floor a lookup chain has to beat beside it `[ESTIMATE]`.
-fn mtp_tok_s() -> f64 {
-    MTP_TOKENS * 1e3 / MTP_STEP_MS
+/// The stock MTP drafter alone, at K = 2, under the step model `[ESTIMATE]`.
+#[derive(Clone, Copy)]
+struct MtpAlone {
+    tokens: f64,
+    step_ms: f64,
 }
 
-/// Each policy runs one drafter over the scenario's sequences in turn, as one engine slot serves
-/// its requests: the index starts afresh with each prompt, the calibration carries over.
-fn measure(seqs: &[Seq], k: usize) -> Result<Totals, String> {
+impl MtpAlone {
+    fn of(mtp: &SimulatedMtp) -> MtpAlone {
+        let ([a, b], cfg) = (mtp.acceptance.map(f64::from), ReplayConfig::new(1));
+        MtpAlone { tokens: 1.0 + a + a * b, step_ms: cfg.step_ms(2) + 2.0 * cfg.draft_step_ms() }
+    }
+
+    fn tok_s(&self) -> f64 {
+        self.tokens * 1e3 / self.step_ms
+    }
+}
+
+/// Each drafter runs over the scenario's sequences in turn, as one engine slot serves its requests:
+/// the index starts afresh with each prompt, what was learned of acceptance carries over.
+fn bounded(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Bounded, String> {
     let e = |e: sparkplug_spec::SpecError| e.to_string();
-    let lookup = LookupConfig::default();
-    let model = ReplayConfig { max_drafts: k, lookup, ..ReplayConfig::new(1) };
-    let plain: Vec<f64> = (0..=k).map(|n| model.step_ms(n)).collect();
+    let model = ReplayConfig { max_drafts: k, ..ReplayConfig::new(1) };
     // Beside MTP a step with lookup drafts also keeps the MTP block's KV rows.
     let beside: Vec<f64> = (0..=k).map(|n| model.step_ms(n) + if n > 0 { model.draft_step_ms() } else { 0.0 }).collect();
-    let mut fixed = LookupDrafter::new(lookup, k).map_err(e)?;
-    let mut k3 = LookupDrafter::new(lookup, k.min(3)).map_err(e)?;
-    let mut economic = LookupDrafter::new(lookup, k).map_err(e)?.economic(&plain).map_err(e)?;
-    let mut over_mtp = LookupDrafter::new(lookup, k).map_err(e)?.economic_over(&beside, mtp_tok_s()).map_err(e)?;
-    let mut t =
-        Totals { seqs: 0, prompt: 0, fixed: empty(), k3: empty(), economic: empty(), over_mtp: empty(), hits: (0, 0, 0), mean_a: vec![], bytes: 0, tokens: 0 };
-    for s in seqs.iter().filter(|s| s.tokens.len() > s.prompt && s.prompt > 0) {
-        let cfg = ReplayConfig { prompt_tokens: s.prompt, ..model };
-        let run = |d: &mut LookupDrafter, into: &mut ReplayReport| -> Result<ReplayReport, String> {
-            d.begin(&s.tokens[..s.prompt]);
-            let r = replay_with(d, &s.tokens, &cfg).map_err(e)?;
-            add(into, &r);
-            Ok(r)
-        };
-        let f = run(&mut fixed, &mut t.fixed)?;
-        run(&mut k3, &mut t.k3)?;
-        run(&mut economic, &mut t.economic)?;
-        run(&mut over_mtp, &mut t.over_mtp)?;
-        let (m, r, p) = next_token_hits(&s.tokens, s.prompt, lookup).map_err(e)?;
-        t.seqs += 1;
+    let mut every_match = LookupDrafter::new(model.lookup, k).map_err(e)?;
+    let mut gate = LookupDrafter::new(model.lookup, k).map_err(e)?.economic_over(&beside, MtpAlone::of(mtp).tok_s()).map_err(e)?;
+    let hybrid = || HybridDrafter::new(HybridConfig { max_drafts: k, ..HybridConfig::default() }).map_err(e);
+    let (mut alone, mut both) = (hybrid()?, hybrid()?);
+    let mut b = Bounded { every_match: empty(), alone: HybridReport::default(), beside: HybridReport::default(), gate: empty() };
+    for (i, s) in seqs.iter().enumerate() {
+        let (prompt, cfg) = (&s.tokens[..s.prompt], ReplayConfig { prompt_tokens: s.prompt, ..model });
+        for (d, into) in [(&mut every_match, &mut b.every_match), (&mut gate, &mut b.gate)] {
+            d.begin(prompt);
+            add(into, &replay_with(d, &s.tokens, &cfg).map_err(e)?);
+        }
+        // Every sequence has its own simulated drafts.
+        let mtp = SimulatedMtp { seed: i as u64, ..*mtp };
+        for (d, mtp, into) in [(&mut alone, None, &mut b.alone), (&mut both, Some(mtp), &mut b.beside)] {
+            d.begin(prompt);
+            replay_hybrid(d, &s.tokens, s.prompt, mtp, into).map_err(e)?;
+        }
+    }
+    Ok(b)
+}
+
+fn measure(mut seqs: Vec<Seq>, k: usize, mtp: &SimulatedMtp) -> Result<Totals, String> {
+    let e = |e: sparkplug_spec::SpecError| e.to_string();
+    seqs.retain(|s| s.tokens.len() > s.prompt && s.prompt > 0);
+    let (device, full) = (bounded(&seqs, k.min(K_DEVICE), mtp)?, bounded(&seqs, k, mtp)?);
+    let mut t = Totals { seqs: seqs.len(), prompt: 0, device, full, hits: (0, 0, 0), mean_a: vec![], bytes: 0, tokens: 0 };
+    let cfg = ReplayConfig { max_drafts: k, ..ReplayConfig::new(1) };
+    let mut every_match = LookupDrafter::new(cfg.lookup, k).map_err(e)?;
+    for s in &seqs {
+        every_match.begin(&s.tokens[..s.prompt]);
+        t.mean_a.push(replay_with(&mut every_match, &s.tokens, &ReplayConfig { prompt_tokens: s.prompt, ..cfg }).map_err(e)?.mean_a());
+        let (m, r, p) = next_token_hits(&s.tokens, s.prompt, cfg.lookup).map_err(e)?;
+        t.hits = (t.hits.0 + m, t.hits.1 + r, t.hits.2 + p);
         t.prompt += s.prompt as u64;
         t.bytes += s.bytes as u64;
         t.tokens += s.tokens.len() as u64;
-        t.mean_a.push(f.mean_a());
-        t.hits = (t.hits.0 + m, t.hits.1 + r, t.hits.2 + p);
     }
     t.mean_a.sort_by(f64::total_cmp);
     Ok(t)
@@ -587,18 +804,25 @@ fn quantile(v: &[f64], q: f64) -> f64 {
     v[((v.len() - 1) as f64 * q).round() as usize]
 }
 
-const SCENARIOS: [(&str, &str); 11] = [
-    ("file-rs", "every `crates/**/*.rs` of at least 64 tokens, from its first quarter"),
-    ("file-rs-dir", "the same, with the other `.rs` files of its directory before it in the prompt (at most 48 KiB)"),
-    ("file-md", "every `docs/**/*.md` of at least 64 tokens, from its first quarter"),
-    ("edit-rs", "every edit of a `.rs` file in the history, the file before it in the prompt, rewritten whole"),
-    ("edit-md", "every edit of a `.md` file in the history, the same way"),
-    ("blocks-rs", "every edit of a `.rs` file as search and replace blocks of its hunks (3 lines of context)"),
-    ("blocks-md", "every edit of a `.md` file the same way"),
-    ("chat-quote", "an answer quoting four spans of the documents in its prompt, between sentences of others"),
-    ("chat-rename", "a chunk of code with one identifier renamed"),
-    ("chat-follow-up", "a second turn that revises the first: its functions made public, with doc comments"),
-    ("code-tests", "a unit test for each function of a chunk of code, from a template"),
+/// The scenarios: name, kind of text, and what a sequence is.
+const SCENARIOS: [(&str, &str, &str); 17] = [
+    ("file-rs", "code", "every `crates/**/*.rs` of at least 64 tokens, from its first quarter"),
+    ("file-rs-dir", "code", "the same, with the other `.rs` files of its directory before it in the prompt (at most 48 KiB)"),
+    ("edit-rs", "code", "every edit of a `.rs` file in the history, the file before it in the prompt, rewritten whole"),
+    ("blocks-rs", "code", "every edit of a `.rs` file as search and replace blocks of its hunks (3 lines of context)"),
+    ("chat-rename", "code", "a chunk of code with one identifier renamed"),
+    ("chat-follow-up", "code", "a second turn that revises the first: its functions made public, with doc comments"),
+    ("code-tests", "code", "a unit test for each function of a chunk of code, from a template"),
+    ("json-table", "JSON", "every table of the documents (3 columns and 4 rows or more) as a JSON array of objects"),
+    ("json-records", "JSON", "eight commits of `git log --numstat` as JSON records"),
+    ("json-edits", "JSON", "every edit in the history as the arguments of an edit tool: hunks as escaped JSON strings"),
+    ("chat-quote", "RAG", "an answer quoting four spans of the documents in its prompt, between sentences of others"),
+    ("doc-summary", "RAG", "a document's own summary, from the rest of the document"),
+    ("commit-message", "RAG", "the message of every commit (400 bytes or more), from its diff (at most 48 KiB)"),
+    ("prose-md", "prose", "the running text of every `docs/**/*.md`, from its first quarter"),
+    ("file-md", "prose", "every `docs/**/*.md` of at least 64 tokens whole, tables and code included, from its first quarter"),
+    ("edit-md", "prose edited", "every edit of a `.md` file in the history, the file before it in the prompt, rewritten whole"),
+    ("blocks-md", "prose edited", "every edit of a `.md` file as search and replace blocks of its hunks"),
 ];
 
 fn build(name: &str, c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Seq> {
@@ -606,6 +830,7 @@ fn build(name: &str, c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Seq> {
         "file-rs" => continuation(&c.rs, tok),
         "file-rs-dir" => continuation_in_dir(&c.rs, tok),
         "file-md" => continuation(&c.md, tok),
+        "prose-md" => prose(&c.md, tok),
         "edit-rs" => rewrites(&c.edits, true, tok),
         "edit-md" => rewrites(&c.edits, false, tok),
         "blocks-rs" => blocks(&c.edits, true, tok),
@@ -614,126 +839,197 @@ fn build(name: &str, c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Seq> {
         "chat-rename" => renaming(&c.rs, n, tok),
         "chat-follow-up" => follow_up(&c.rs, n, tok),
         "code-tests" => tests_for(&c.rs, n, tok),
+        "json-table" => json_tables(&c.md, tok),
+        "json-records" => json_records(&c.commits, tok),
+        "json-edits" => json_edits(&c.edits, tok),
+        "doc-summary" => summaries(&c.md, tok),
+        "commit-message" => messages(&c.commits, tok),
         _ => unreachable!(),
     }
 }
 
+/// `a` of `b` in percent.
 fn pct(a: u64, b: u64) -> String {
     format!("{:.1} %", 100.0 * a as f64 / b.max(1) as f64)
 }
 
+/// The least and the largest of `v`.
+fn range(v: impl Iterator<Item = f64> + Clone, digits: usize) -> String {
+    let (lo, hi) = (v.clone().fold(f64::INFINITY, f64::min), v.fold(f64::NEG_INFINITY, f64::max));
+    format!("{lo:.digits$} to {hi:.digits$}")
+}
+
+fn geomean(v: impl Iterator<Item = f64>) -> f64 {
+    let (sum, n) = v.fold((0.0, 0), |(s, n), x| (s + x.ln(), n + 1));
+    (sum / n.max(1) as f64).exp()
+}
+
+type Measured<'a> = Vec<(&'a str, &'a str, Totals)>;
+
+/// What the text accepts of lookup drafts: at every match, then in the hybrid drafter's windows.
+fn print_acceptance(measured: &Measured<'_>, tok: &str, k: usize) {
+    println!("## Tokenizer `{tok}`: lookup drafts at every match [MEASURED-CPU-REPLAY]\n");
+    println!("Tokens per step count the accepted drafts and the token the trunk adds.\n");
+    println!("| kind | scenario | seqs | bytes per token | prompt tokens | emitted | next token: matched | right when matched | K ≤ {K_DEVICE}: tokens per step | K ≤ {k}: tokens per step | p10 / p50 / p90 by sequence | coverage | accepted ÷ drafted |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|");
+    for (name, kind, t) in measured {
+        let f = &t.full.every_match;
+        println!(
+            "| {kind} | `{name}` | {} | {:.2} | {} | {} | {} | {} | {:.3} | {:.3} | {:.2} / {:.2} / {:.2} | {} | {:.3} |",
+            t.seqs,
+            t.bytes as f64 / t.tokens.max(1) as f64,
+            t.prompt,
+            f.emitted,
+            pct(t.hits.0, t.hits.2),
+            pct(t.hits.1, t.hits.0),
+            t.device.every_match.mean_a(),
+            f.mean_a(),
+            quantile(&t.mean_a, 0.1),
+            quantile(&t.mean_a, 0.5),
+            quantile(&t.mean_a, 0.9),
+            pct(f.draft_steps, f.steps),
+            f.acceptance_rate(),
+        );
+    }
+    println!("\n## Tokenizer `{tok}`: the hybrid drafter's windows, without MTP [MEASURED-CPU-REPLAY]\n");
+    println!("Which windows it opens, and how deep, follows the step model's prices; what they accept is the text's.\n");
+    let columns = |k| format!("K ≤ {k}: tokens per step | steps with drafts | drafts per window | accepted ÷ drafted");
+    println!("| kind | scenario | {} | {} |", columns(K_DEVICE), columns(k));
+    println!("|---|---|{}", "---:|".repeat(8));
+    for (name, kind, t) in measured {
+        let side = |r: &HybridReport| {
+            let drafts = r.lookup.drafted as f64 / r.lookup.steps.max(1) as f64;
+            format!("{:.3} | {} | {drafts:.2} | {:.3}", r.tokens_per_step(), pct(r.lookup.steps, r.steps()), r.lookup.acceptance_rate())
+        };
+        println!("| {kind} | `{name}` | {} | {} |", side(&t.device.alone), side(&t.full.alone));
+    }
+}
+
+/// The hybrid drafter beside the simulated MTP drafter.
+fn print_estimates(measured: &Measured<'_>, tok: &str, k: usize, mtp: &MtpAlone) {
+    let (alone, cfg) = (mtp.tok_s(), ReplayConfig::new(1));
+    println!("\n## Tokenizer `{tok}`: the hybrid drafter beside a simulated MTP drafter [ESTIMATE]\n");
+    println!("Δ is against the MTP drafter alone, {alone:.1} tok/s. \"Gate\" is the drafter before it, `LookupDrafter::economic_over`, in an engine that makes no MTP drafts on demand; \"every match\" drafts whenever there is one.\n");
+    let columns = |k| format!("K ≤ {k}: lookup steps | tokens per lookup step | tokens per step | tok/s | Δ | gate, tok/s");
+    println!("| kind | scenario | {} | {} | every match, tok/s |", columns(K_DEVICE), columns(k));
+    println!("|---|---|{}", "---:|".repeat(13));
+    // A step that resumes MTP: no drafts, and the two draft steps for the next one.
+    let (upkeep, resume_ms) = (cfg.draft_step_ms(), cfg.step_ms(0) + 2.0 * cfg.draft_step_ms());
+    let gate = |b: &Bounded| b.gate.blended_tok_s_as_built(mtp.step_ms, mtp.tokens, upkeep, resume_ms);
+    for (name, kind, t) in measured {
+        let side = |b: &Bounded| {
+            let r = &b.beside;
+            let (share, rate) = (pct(r.lookup.steps, r.steps()), r.tok_s());
+            let delta = 100.0 * (rate / alone - 1.0);
+            format!("{share} | {:.2} | {:.3} | {rate:.1} | {delta:+.1} % | {:.1}", r.lookup.tokens_per_step(), r.tokens_per_step(), gate(b))
+        };
+        let every = t.full.every_match.blended_tok_s_as_built(mtp.step_ms, mtp.tokens, upkeep, resume_ms);
+        println!("| {kind} | `{name}` | {} | {} | {every:.1} |", side(&t.device), side(&t.full));
+    }
+    println!("\n## Tokenizer `{tok}`: by kind of text\n");
+    let measure = |k| format!("K ≤ {k}: tokens per step at every match [MEASURED-CPU-REPLAY] | with MTP, tokens per step [ESTIMATE] | tok/s [ESTIMATE]");
+    println!("| kind | scenarios | {} | {} |", measure(K_DEVICE), measure(k));
+    println!("|---|---:|{}", "---:|".repeat(6));
+    let mut kinds: Vec<&str> = measured.iter().map(|m| m.1).collect();
+    kinds.dedup();
+    for kind in kinds {
+        let of: Vec<&Totals> = measured.iter().filter(|m| m.1 == kind).map(|m| &m.2).collect();
+        let side = |pick: fn(&Totals) -> &Bounded| {
+            let b = of.iter().map(|t| pick(t));
+            let (steps, both, rate) = (b.clone().map(|b| b.every_match.mean_a()), b.clone().map(|b| b.beside.tokens_per_step()), b.map(|b| b.beside.tok_s()));
+            format!("{} | {} | {}", range(steps, 2), range(both, 2), range(rate, 1))
+        };
+        println!("| {kind} | {} | {} | {} |", of.len(), side(|t| &t.device), side(|t| &t.full));
+    }
+    let mean = |f: &dyn Fn(&Totals) -> f64| geomean(measured.iter().map(|m| f(&m.2)));
+    println!(
+        "\nGeometric mean over the {} scenarios, tok/s [ESTIMATE]: K ≤ {K_DEVICE} {:.1} (gate {:.1}), K ≤ {k} {:.1} (gate {:.1}), MTP alone {alone:.1}.",
+        measured.len(),
+        mean(&|t| t.device.beside.tok_s()),
+        mean(&|t| gate(&t.device)),
+        mean(&|t| t.full.beside.tok_s()),
+        mean(&|t| gate(&t.full)),
+    );
+}
+
+fn print_depths(measured: &Measured<'_>, tok: &str, k: usize) {
+    println!("\n## Tokenizer `{tok}`: acceptance by depth and by match length, at every match, K ≤ {k} [MEASURED-CPU-REPLAY]\n");
+    let depths: Vec<String> = (1..=k).map(|d| format!("depth {d}")).collect();
+    println!("| scenario | {} | match 2 | 3–4 | 5–8 | 9–16 | 17–32 | 33+ |", depths.join(" | "));
+    println!("|---|{}---:|---:|---:|---:|---:|---:|", "---:|".repeat(k));
+    for (name, _, t) in measured {
+        let f = &t.full.every_match;
+        let by_depth: Vec<String> = (0..k)
+            .map(|d| if f.drafted_by_depth[d] > 0 { format!("{:.2}", f.accepted_by_depth[d] as f64 / f.drafted_by_depth[d] as f64) } else { "–".into() })
+            .collect();
+        // The smallest order is 2: no match is shorter.
+        let by_len: Vec<String> =
+            f.by_match_len[1..].iter().map(|&(acc, ver)| if ver > 0 { format!("{:.2} ({ver})", acc as f64 / ver as f64) } else { "–".into() }).collect();
+        println!("| `{name}` | {} | {} |", by_depth.join(" | "), by_len.join(" | "));
+    }
+    println!();
+}
+
+fn tokenizers(tekken: Option<&str>) -> Result<Vec<Tok>, String> {
+    let bpe = |name, json: &[u8]| -> Result<Tok, String> {
+        let tab = TokTab::from_tekken_json(json).map_err(|e| e.to_string())?;
+        Ok(Tok::Bpe { name, tekken: Tekken::from_toktab(tab).map_err(|e| e.to_string())? })
+    };
+    Ok(match tekken {
+        Some(path) => vec![bpe("tekken", &std::fs::read(path).map_err(|e| format!("{path}: {e}"))?)?],
+        None => vec![
+            Tok::Pieces { split: fancy_regex::Regex::new(TEKKEN_PATTERN).map_err(|e| e.to_string())?, ids: HashMap::new() },
+            bpe("tiny", sparkplug_format::fixture::tekken_json().as_bytes())?,
+        ],
+    })
+}
+
 fn run(a: &Args) -> Result<(), String> {
+    let scenarios: Vec<_> = SCENARIOS.iter().filter(|(n, ..)| a.only.as_deref().is_none_or(|o| o == *n)).collect();
+    if scenarios.is_empty() {
+        return Err(format!("--only takes one of {}", SCENARIOS.map(|s| s.0).join(", ")));
+    }
+    let mut toks = tokenizers(a.tekken.as_deref())?;
     let corpus = load(&a.rev)?;
     let bytes = |fs: &[File]| fs.iter().map(|f| f.text.len()).sum::<usize>();
     println!(
-        "Corpus: revision `{}`, {} `.rs` files ({} bytes), {} `.md` files ({} bytes), {} edits of such files in its history.\n",
+        "Corpus: revision `{}`, {} `.rs` files ({} bytes), {} `.md` files ({} bytes), {} edits of such files in its {} non-merge commits.\n",
         corpus.rev,
         corpus.rs.len(),
         bytes(&corpus.rs),
         corpus.md.len(),
         bytes(&corpus.md),
-        corpus.edits.len()
+        corpus.edits.len(),
+        corpus.commits.len(),
     );
-    let tiny = TokTab::from_tekken_json(sparkplug_format::fixture::tekken_json().as_bytes()).map_err(|e| e.to_string())?;
-    let mut toks = vec![
-        Tok::Pieces { split: fancy_regex::Regex::new(TEKKEN_PATTERN).map_err(|e| e.to_string())?, ids: HashMap::new() },
-        Tok::Bpe { name: "tiny", tekken: Tekken::from_toktab(tiny).map_err(|e| e.to_string())? },
-    ];
-    if let Some(path) = &a.tekken {
-        let json = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        let tab = TokTab::from_tekken_json(&json).map_err(|e| e.to_string())?;
-        toks.push(Tok::Bpe { name: "tekken", tekken: Tekken::from_toktab(tab).map_err(|e| e.to_string())? });
-    }
-    let lookup = LookupConfig::default();
-    let model = ReplayConfig::new(1);
+    let (lookup, model, alone) = (LookupConfig::default(), ReplayConfig::new(1), MtpAlone::of(&a.mtp));
     println!(
-        "Lookup index of {} tokens, orders {:?}; at most {} drafts per step (K ≤ 3: the bound of a batch of two). Step model [ESTIMATE]: {:.2} ms at K = 0, {:.1} tok/s; {:.2} ms at K = {}; {:.2} ms for the MTP block to keep its KV rows in a step it does not draft. MTP drafter (SPEC.md §4.3, live): {MTP_TOKENS} tokens per {MTP_STEP_MS} ms step, {:.1} tok/s.\n",
+        "Lookup index of {} tokens, orders {:?}. Step model [ESTIMATE]: {:.2} ms at K = 0, {:.2} ms at K = {K_DEVICE}, {:.2} ms at K = {}, and {:.2} ms for an MTP draft or the MTP block's upkeep. MTP drafter simulated at {:.1} % and {:.1} %: alone {:.3} tokens per {:.2} ms step, {:.1} tok/s [ESTIMATE].\n",
         lookup.capacity,
         lookup.orders,
-        a.k,
         model.step_ms(0),
-        1e3 / model.step_ms(0),
+        model.step_ms(K_DEVICE),
         model.step_ms(a.k),
         a.k,
         model.draft_step_ms(),
-        mtp_tok_s(),
+        100.0 * a.mtp.acceptance[0],
+        100.0 * a.mtp.acceptance[1],
+        alone.tokens,
+        alone.step_ms,
+        alone.tok_s(),
     );
-    let scenarios: Vec<&(&str, &str)> = SCENARIOS.iter().filter(|(n, _)| a.only.as_deref().is_none_or(|o| o == *n)).collect();
-    if scenarios.is_empty() {
-        let names: Vec<&str> = SCENARIOS.iter().map(|(n, _)| *n).collect();
-        return Err(format!("--only takes one of {}", names.join(", ")));
-    }
     for tok in &mut toks {
         let mut measured = vec![];
-        for (name, _) in &scenarios {
-            let seqs = build(name, &corpus, a.conversations, tok);
-            measured.push((*name, measure(&seqs, a.k)?));
+        for (name, kind, _) in &scenarios {
+            measured.push((*name, *kind, measure(build(name, &corpus, a.conversations, tok), a.k, &a.mtp)?));
         }
-        println!("## Tokenizer `{}`: acceptance [MEASURED]\n", tok.name());
-        println!("| scenario | seqs | bytes per token | prompt tokens | emitted | next token: matched | right when matched | K ≤ {}: coverage | acceptance | mean_a | p10 / p50 / p90 | K ≤ 3: mean_a |", a.k);
-        println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|");
-        for (name, t) in &measured {
-            let f = &t.fixed;
-            println!(
-                "| {name} | {} | {:.2} | {} | {} | {} | {} | {:.1} % | {:.3} | {:.3} | {:.2} / {:.2} / {:.2} | {:.3} |",
-                t.seqs,
-                t.bytes as f64 / t.tokens.max(1) as f64,
-                t.prompt,
-                f.emitted,
-                pct(t.hits.0, t.hits.2),
-                pct(t.hits.1, t.hits.0),
-                100.0 * f.coverage(),
-                f.acceptance_rate(),
-                f.mean_a(),
-                quantile(&t.mean_a, 0.1),
-                quantile(&t.mean_a, 0.5),
-                quantile(&t.mean_a, 0.9),
-                t.k3.mean_a(),
-            );
-        }
-        println!("\n## Tokenizer `{}`: tokens per second [ESTIMATE] (step model; acceptance as measured)\n", tok.name());
-        println!("| scenario | lookup alone, fixed | lookup alone, economic | fixed lookup + MTP | lookup over MTP + MTP: coverage | tokens per lookup step | tok/s | Δ against MTP alone | as built: resumes per lookup step | tok/s | Δ |");
-        println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
-        let upkeep = model.draft_step_ms();
-        // A step that resumes MTP: no drafts, and the two draft steps for the next one.
-        let resume_ms = model.step_ms(0) + 2.0 * model.draft_step_ms();
-        for (name, t) in &measured {
-            let o = &t.over_mtp;
-            let blended = o.blended_tok_s(MTP_STEP_MS, MTP_TOKENS, upkeep);
-            let built = o.blended_tok_s_as_built(MTP_STEP_MS, MTP_TOKENS, upkeep, resume_ms);
-            println!(
-                "| {name} | {:.1} | {:.1} | {:.1} | {:.1} % | {:.2} | {:.1} | {:+.1} % | {:.2} | {:.1} | {:+.1} % |",
-                t.fixed.tok_s(),
-                t.economic.tok_s(),
-                t.fixed.blended_tok_s(MTP_STEP_MS, MTP_TOKENS, upkeep),
-                100.0 * o.coverage(),
-                o.draft_tokens as f64 / o.draft_steps.max(1) as f64,
-                blended,
-                100.0 * (blended / mtp_tok_s() - 1.0),
-                o.resumes as f64 / o.draft_steps.max(1) as f64,
-                built,
-                100.0 * (built / mtp_tok_s() - 1.0),
-            );
-        }
-        println!("\n## Tokenizer `{}`: acceptance by depth and by match length, K ≤ {} [MEASURED]\n", tok.name(), a.k);
-        let depths: Vec<String> = (1..=a.k).map(|d| format!("depth {d}")).collect();
-        println!("| scenario | {} | match 2 | 3–4 | 5–8 | 9–16 | 17–32 | 33+ |", depths.join(" | "));
-        println!("|---|{}---:|---:|---:|---:|---:|---:|", "---:|".repeat(a.k));
-        for (name, t) in &measured {
-            let f = &t.fixed;
-            let by_depth: Vec<String> = (0..a.k)
-                .map(|d| if f.drafted_by_depth[d] > 0 { format!("{:.2}", f.accepted_by_depth[d] as f64 / f.drafted_by_depth[d] as f64) } else { "–".into() })
-                .collect();
-            // The smallest order is 2: no match is shorter.
-            let by_len: Vec<String> =
-                f.by_match_len[1..].iter().map(|&(acc, ver)| if ver > 0 { format!("{:.2} ({ver})", acc as f64 / ver as f64) } else { "–".into() }).collect();
-            println!("| {name} | {} | {} |", by_depth.join(" | "), by_len.join(" | "));
-        }
-        println!();
+        print_acceptance(&measured, tok.name(), a.k);
+        print_estimates(&measured, tok.name(), a.k, &alone);
+        print_depths(&measured, tok.name(), a.k);
     }
     println!("Scenarios:\n");
-    for (name, what) in scenarios {
-        println!("- `{name}`: {what}");
+    for (name, kind, what) in scenarios {
+        println!("- `{name}` ({kind}): {what}");
     }
     Ok(())
 }

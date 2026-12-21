@@ -1,4 +1,4 @@
-//! HD-1…HD-9: lookup drafts and the stock MTP drafter in one request (docs/V2_SPEC_TREE.md §7.4),
+//! HD-1…HD-9 and HD-11: lookup drafts and the stock MTP drafter in one request (docs/V2_SPEC_TREE.md §7.4),
 //! at seam S1 on the tiny fixture and the reference backend: host windows, MTP windows whose depth
 //! the host drafter sets, and MTP drafts made on demand behind a step that made none.
 //!
@@ -23,6 +23,7 @@ use sparkplug_core::engine::{
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
 use sparkplug_core::testing::AfterLaunch;
 use sparkplug_core::{CachePolicy, SamplingParams, StatePool};
+use sparkplug_spec::replay::{replay_hybrid, HybridReport, SimulatedMtp};
 use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig};
 
 /// A host window of the script: `drafts` drafts, of which the first `right` are K = 0's tokens.
@@ -659,4 +660,63 @@ fn hd9_a_window_that_verifies_differently_the_second_time_fails_the_engine() {
     assert!(matches!(ev.last(), Some(Event::Failed(e)) if e.to_string().contains("differently")), "{:?}", ev.last());
     assert_eq!(emitted_tokens(&ev), want[..5], "the first token and the step before the one it was asked behind");
     assert_eq!(r.engine.health(), Health::Failed);
+}
+
+/// Makes every MTP draft right or wrong as `mtp` has it; `truth[p]` is the token of position `p`.
+fn simulated(mtp: SimulatedMtp, truth: Vec<TokenId>) -> AfterLaunch {
+    let mut ctl_at = 0;
+    Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| match call {
+        KernelCall::SampleVerify(a) => ctl_at = a.ctl,
+        KernelCall::HeadScreen(a) if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 => {
+            let mut b = [0u8; SpkStepCtl::BYTES];
+            backend.read(ctl_at, &mut b).unwrap();
+            let j = ((a.argmax_out - ctl_at - SpkStepCtl::window_id_offset(1)) / 4) as usize;
+            // K14 has advanced the block: the drafts are for the tokens behind `position`.
+            let from = SpkStepCtl::from_bytes(&b).position + 1;
+            if let Some(t) = truth.get(from as usize + j) {
+                let draft = if mtp.right(from, 2) > j { *t } else { (t + 1) % 512 };
+                backend.write(a.argmax_out, &draft.to_le_bytes()).unwrap();
+            }
+        }
+        _ => {}
+    })
+}
+
+/// HD-11: `replay_hybrid`, which docs/V2_LOOKUP_ACCEPTANCE.md measures with, is the engine's loop.
+/// On the tokens a request emitted, with the same MTP drafts, it counts the steps the engine ran:
+/// those of either drafter, their drafts and what was accepted, and the drafts made on demand.
+#[test]
+fn hd11_a_replay_counts_the_engine_s_steps() {
+    let base = rig();
+    let prompt = long_prompt(&base, 30);
+    let (mut lookup, mut mtp_steps, mut behind) = (0, 0, 0);
+    for (max_tokens, quoted, new) in [(200, 24, 5), (170, 9, 9), (120, 40, 1), (7, 5, 1), (2, 1, 1), (1, 1, 1)] {
+        let want = emitted_tokens(&base.run(fixed(&prompt, max_tokens)));
+        let (truth, doc) = ([prompt.clone(), want.clone()].concat(), document(&want, quoted, new));
+        for mtp in
+            [Some(SimulatedMtp::LIVE), Some(SimulatedMtp { acceptance: [0.9, 0.1], seed: 1 }), Some(SimulatedMtp { acceptance: [0.2, 0.5], seed: 2 }), None]
+        {
+            let at = format!("{max_tokens} tokens, {quoted} of {} quoted, {mtp:?}", quoted + new);
+            let host = quoting(doc.clone());
+            let r = match mtp {
+                Some(m) => both_rig(host, RigOptions { after: Some(simulated(m, truth.clone())), ..Default::default() }),
+                // The host's drafts alone.
+                None => rig_with(RigOptions { window: Some(WindowLimits::for_k(7).unwrap()), host: Some(host), ..Default::default() }),
+            };
+            assert_eq!(emitted_tokens(&r.run(fixed(&prompt, max_tokens))), want, "{at}");
+            let (mut drafter, mut rep) = (hybrid(), HybridReport::default());
+            drafter.begin(&doc);
+            drafter.extend(&prompt);
+            replay_hybrid(&mut drafter, &truth, prompt.len(), mtp, &mut rep).unwrap();
+            let (s, tel) = (r.engine.stats(), r.engine.telemetry());
+            assert_eq!(
+                [rep.steps(), rep.lookup.steps, rep.lookup.drafted, rep.lookup.accepted, rep.on_demand],
+                [s.steps, s.host_draft_steps, s.host_drafted, s.host_accepted, s.mtp_on_demand],
+                "{at}"
+            );
+            assert_eq!([rep.mtp.drafted, rep.mtp.accepted], [tel.mtp_drafted(0) + tel.mtp_drafted(1), tel.mtp_accepted(0) + tel.mtp_accepted(1)], "{at}");
+            (lookup, mtp_steps, behind) = (lookup + rep.lookup.steps, mtp_steps + rep.mtp.steps, behind + rep.on_demand);
+        }
+    }
+    assert!(lookup > 100 && mtp_steps > 100 && behind > 20, "{lookup} lookup steps, {mtp_steps} MTP steps, {behind} programs behind one");
 }
