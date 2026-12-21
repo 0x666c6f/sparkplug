@@ -56,7 +56,10 @@ pub struct Span {
 }
 
 /// The decode-step shape packed into one word: batch size, graph batch, K, rows, emitted and
-/// accepted tokens, and whose drafts they were (8 bits each).
+/// accepted tokens (8 bits each).
+///
+/// `k` counts the MTP drafter's drafts, whose acceptance is told from it. The window of a host
+/// drafter has `k` = 0 and `rows` − 1 drafts, of which `n_acc` were accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StepShapeWord {
     pub batch: u8,
@@ -65,17 +68,15 @@ pub struct StepShapeWord {
     pub rows: u8,
     pub n_emit: u8,
     pub n_acc: u8,
-    /// The window held a host drafter's drafts, not the MTP drafter's.
-    pub host: bool,
 }
 
 impl StepShapeWord {
     pub fn pack(self) -> u64 {
-        u64::from_le_bytes([self.batch, self.graph_batch, self.k, self.rows, self.n_emit, self.n_acc, self.host as u8, 0])
+        u64::from_le_bytes([self.batch, self.graph_batch, self.k, self.rows, self.n_emit, self.n_acc, 0, 0])
     }
     pub fn unpack(w: u64) -> StepShapeWord {
         let b = w.to_le_bytes();
-        StepShapeWord { batch: b[0], graph_batch: b[1], k: b[2], rows: b[3], n_emit: b[4], n_acc: b[5], host: b[6] != 0 }
+        StepShapeWord { batch: b[0], graph_batch: b[1], k: b[2], rows: b[3], n_emit: b[4], n_acc: b[5] }
     }
 }
 
@@ -229,11 +230,9 @@ mod tests {
     }
 
     #[test]
-    fn shape_word_packs_every_field() {
-        for host in [false, true] {
-            let w = StepShapeWord { batch: 3, graph_batch: 4, k: 0, rows: 1, n_emit: 1, n_acc: 0, host };
-            assert_eq!(StepShapeWord::unpack(w.pack()), w);
-        }
+    fn shape_word_packs_six_fields() {
+        let w = StepShapeWord { batch: 3, graph_batch: 4, k: 0, rows: 1, n_emit: 1, n_acc: 0 };
+        assert_eq!(StepShapeWord::unpack(w.pack()), w);
     }
 
     /// The hot-path budget of ADR-007: < 0.5 % of a 9 ms step is 45 µs; a record costs well under 1 µs.

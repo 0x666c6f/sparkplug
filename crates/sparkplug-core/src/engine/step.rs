@@ -753,7 +753,8 @@ impl Runner {
         self.write_ctl(&a.ctl)?;
         let t = Instant::now();
         // This request joins the decoding ones in the next tick.
-        let drafter = a.mtp_depth(self.drafter_for(a, self.k_of(a, decoding + 1), Self::tokens_left(a), l - 1));
+        let drafter = self.drafter_for(a, self.k_of(a, decoding + 1), Self::tokens_left(a), l - 1);
+        let drafter = a.mtp_depth(drafter);
         // K14 samples the first token as it samples any other, from the full head's logits
         // (CUDA_KERNELS.md K14). A draw that does not fit its working set is the host's, as is
         // every token of a request the host samples.
@@ -961,7 +962,7 @@ impl Runner {
         a.tr.max_batch = a.tr.max_batch.max(b);
         let screened = head != HeadMode::Full;
         let candidates: u64 = if screened { ctl.cand_count[..rows as usize].iter().map(|&c| c as u64).sum() } else { 0 };
-        let shape = StepShapeWord { batch: b as u8, graph_batch: plan.graph_batch as u8, k, rows: rows as u8, n_emit: n_emit as u8, n_acc, host: proposed > 0 };
+        let shape = StepShapeWord { batch: b as u8, graph_batch: plan.graph_batch as u8, k, rows: rows as u8, n_emit: n_emit as u8, n_acc };
         // The MTP drafter's acceptance by position counts its own drafts only.
         if proposed == 0 {
             let (d, acc) = mtp_observe(k, n_acc);
@@ -970,6 +971,8 @@ impl Runner {
                 a.tr.accepted[p] += acc[p];
             }
         }
+        // So does the record's K: a window of host drafts is one of K = 0 with more rows than one.
+        let shape = if proposed > 0 { StepShapeWord { k: 0, ..shape } } else { shape };
         a.tr.committed += 1 + n_acc as u64;
         a.tr.candidates += candidates;
         a.tr.step_us.push(dur.as_micros() as u64);
