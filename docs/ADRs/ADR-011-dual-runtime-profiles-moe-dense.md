@@ -2,8 +2,12 @@
 
 **Status:** proposed (2026-12-21). Version 2, [ROADMAP.md](../ROADMAP.md) §11 track 4. **Built with this
 ADR:** the profile type, its resolution from the artifact, `--profile` on `serve`, `run` and `bench`,
-the validation, and the telemetry label — CPU side only, every change additive. **Specified, not
-built:** everything a profile does differently on the device. No version 1 interface changes meaning.
+the validation, and the telemetry label — CPU side only, every change additive. **Built since, on the
+reference backend:** a dense tenant — the `dense_gqa` architecture (Llama-3 / Mistral-dense: RMSNorm,
+RoPE, GQA, SwiGLU), its converter and recipe `int4`, the `dense` row rule, chain and tree windows of up
+to 16 rows, and the `tiny_dense` fixture (§ "The dense architecture"). **Specified, not built:**
+everything a profile does differently on the device, starting with a CUDA build of the dense attention
+kernels K15 and K16. No version 1 interface changes meaning.
 Tags as in [GLOSSARY.md](../GLOSSARY.md); every projection below is `[ESTIMATE]` or `[ROOFLINE]` and
 comes from `tools/roofline_200tps.py`, the calculator of
 [ADR-012](ADR-012-200tps-c1-roofline-and-rd-plan.md).
@@ -106,18 +110,18 @@ Everything else is specified here and built only behind the gate in the last col
 
 | | `moe` | `dense` | State |
 |---|---|---|---|
-| **Step program** | K01–K14: router `K05`, routed experts `K06`/`K07` (W25) or `K08` (MXFP4) | no K05–K08: no gate scores, no top-k, no route grouping, no expert gather, no `w25_reduce_norm` | `ResolvedProfile::routes_experts()` built; the dense program needs a dense architecture (ADR-012 E-D1) |
+| **Step program** | K01–K14: router `K05`, routed experts `K06`/`K07` (W25) or `K08` (MXFP4) | no K05–K08: no gate scores, no top-k, no route grouping, no expert gather, no `w25_reduce_norm` | built on the reference backend: `DenseArch` emits K01–K04, K13, K14 and the dense attention families K15, K16, and a test pins that set. No CUDA K15 / K16 yet (ADR-012 E-D1) |
 | **Dense linears** | `K03` for the trunk: one row through the 4-bit integer tensor core, more rows through the FP16 path | the same family is the whole FFN: GEMV for one row, GEMM over the window, the next launch's first lines issued behind the current one's | v1 kernels; ≥ 200 GB/s over 8 and 16 rows is ADR-012's G-W8 and G-W16 |
 | **Rows of a step** | a row must pay for itself: π(row) > row bytes ÷ bytes per emitted token | the operand is filled: concurrency first, speculation with what is left | marginal-row rule: ADR-012 §2 |
-| **K per batch** | requested K for B ≤ 2, else 0 (v1's rule: rows of different slots share few experts) | `min(requested K, ⌊R ÷ B⌋ − 1)`, R = 8 rows with one activation operand, 16 with two | `moe`: v1, `mtp_k_for_batch`. `dense`: specified |
-| **Window at B = 1** | a chain, K = 2 (v1). Up to K = 7 in one operand, only with a drafter that earns it | K = 6…7 in one operand, K = 8…12 (up to 15) in two | v1 as built: K ≤ 2 (`ArchSpec::max_k`), on the reference backend. Beyond: ADR-012 E-S1, E-S3, E-S5 |
-| **Draft trees** | closed until sibling rows are shown to co-route ≥ 50% | allowed: a sibling costs no weight bytes | ADR-012 E-S4; kernel work listed there |
+| **K per batch** | requested K for B ≤ 2, else 0 (v1's rule: rows of different slots share few experts) | `min(requested K, ⌊R ÷ B⌋ − 1)`, R = 8 rows with one activation operand, 16 with two | built: `speculation::k_for_batch`, which `BatchPlan::new` takes the resolved profile into; `moe` is `mtp_k_for_batch` bit for bit. The engine's dense K is 0 until a dense drafter exists |
+| **Window at B = 1** | a chain, K = 2 (v1). Up to K = 7 in one operand, only with a drafter that earns it | K = 6…7 in one operand, K = 8…12 (up to 15) in two | `moe`: v1 as built, K ≤ 2 (`ArchSpec::max_k`). `dense`: windows of up to 16 rows built at the architecture seam (`BoundDense::emit_window`, `SpeculationConfig::dense_default` = a deep tree of K = 12), equal bit for bit to sequential decoding on the reference backend; nothing drafts them yet. Beyond: ADR-012 E-S1, E-S3, E-S5 |
+| **Draft trees** | closed until sibling rows are shown to co-route ≥ 50% | allowed: a sibling costs no weight bytes | `dense`: built on the reference backend — K16 attends each row to its ancestors (a parent list), `speculation::verify_tree` picks the accepted path, K15 moves its KV rows into place. `moe`: closed (ADR-012 E-S4) |
 | **Drafter** | the MTP block, one pass per draft token (125.1 MB each with levers L1 and L2 `[ESTIMATE]`); lookup drafts where a suffix match pays | a dedicated light drafter: one pass per step for the whole window (the shape of DFlash), a chained block where K is small (the shape of the MTP block and of EAGLE-3), or a small model of the same family; lookup drafts | ADR-012 E-S2, E-S3 |
 | **Routing** | adaptive pruning per row (`--router-min-k 6`, `--router-cum-mass 0.90`; mean active k 8.46); each distinct expert of a window read once | none; the router flags are refused | v1 |
 | **Union-aware routing** | optional and `lossy`: rows after the first prefer experts already in the window | not applicable | ADR-012 E-B1 |
 | **Expert formats** | `W25Q2` 2.25 bpw (default), `MXFP4` 4.25 bpw, trellis `exl3-2.0` 2.07 bpw and the 1.5 / 2.0-bit hybrid, 1.82 bpw; a live-tile count per expert where dead hidden units were removed | none | v1 for the first two; ADR-010, ADR-012 E-B2, E-B3 |
 | **Trunk formats** | `INT4G32_T16` 4.625 bpw; `MXFP8_T16` 8.25 bpw for DSA and latent projections, protected ([ADR-004](ADR-004-w25-int4-mxfp8-quantization-recipe.md)); router gates BF16 | `INT4G32_T16` (default). Candidates, each a new format id with its own K03 entry point and quality gates: `MXFP4` as a linear format, an EXL3-style trellis at 3.0 to 4.0 bits, NVFP4 `[UNVERIFIED: its layout, and a tensor-core path for it on sm_121a]` | v1 for INT4-g32 and MXFP8; candidates not built |
-| **LM head** | Q2 screen once per window, exact INT4 rescore; the draft head on its shortlist | the same | v1 (M2: the screen runs on the reference backend, the draft head's screen is lever L1); ADR-012 E-B4 |
+| **LM head** | Q2 screen once per window, exact INT4 rescore; the draft head on its shortlist | the same, without a draft head | v1 (M2: the screen runs on the reference backend, the draft head's screen is lever L1); `dense`: the screen and the exact rescore built, a test holds them to the full head; ADR-012 E-B4 |
 | **L2 cache** | persistence window on router gates, if the device offers one | nothing small and hot enough to pin | ADR-012 E-B5; worth ≤ 0.6% `[ROOFLINE]` |
 | **Telemetry** | `runtime_profile="moe"` | `runtime_profile="dense"` | built |
 
@@ -157,9 +161,46 @@ Nothing about ticks, the FIFO queue or the batch changes ([ADR-003](ADR-003-stri
   label into the request record. On the device the profile will choose which step program is emitted
   and captured at open; a captured graph has no profile branch in it. `BatchPlan::is_fast_path()`, the
   `ctl->batch == NULL` convention and the default K = 2 graph are untouched.
-- Rows per step under `dense` (specified): B = 1 → K ≤ 15 with two operands; B = 2 → K ≤ 7; B = 4 →
-  K ≤ 3; B = 8 → K ≤ 1; B = 16 → K = 0. Under `moe` the version 1 rule stands until an experiment of
-  ADR-012 changes it.
+- Rows per step under `dense` (built in `k_for_batch`): B = 1 → K ≤ 15 with two operands; B = 2 → K ≤ 7;
+  B = 4 → K ≤ 3; B = 8 → K ≤ 1; B = 16 → K = 0. With one operand, as `BatchPlan` plans today:
+  B = 1 → 7, 2 → 3, 3 and 4 → 1, 5 and above → 0. Under `moe` the version 1 rule stands until an
+  experiment of ADR-012 changes it.
+
+### The dense architecture (built, reference backend)
+
+`sparkplug_models::DenseArch` (`dense_gqa`, and `tiny_dense` for tests) runs, per block: K02 RMSNorm;
+one K03 / K04 launch for the stacked q, k, v projection; **K15** `gqa_kv` (RoPE on q and k, rotate-half,
+and the append of K and V to the slot's arena); **K16** `gqa_attend` (causal grouped-query attention,
+or tree attention over a parent list); K03 / K04 for the output projection with a residual epilogue;
+K02; the gate projection, then the up projection with a SwiGLU epilogue (`silu(gate) ⊙ up`), then the
+down projection with a residual epilogue. Then the final norm, the INT4 head with its Q2 screen, K14.
+`ModelArch::needs_dense_kernels` makes the engine refuse a backend without them, and the CLI refuses
+`--backend cuda` and `shadow` for a dense artifact (exit 4); `auto` picks the reference backend.
+
+- **K15 and K16 are outside `KernelCall`.** They go through `Backend::launch_dense(&DenseCall)`, a
+  provided method that answers `Unsupported` unless a backend implements it, so the C header, the ABI
+  layout and every existing backend are unchanged. The reference backend implements both.
+- **State.** One KV arena per slot whose position-major rows pack every layer's K and V in BF16, so a
+  model may have any number of layers. A prefix resumes at any position; rolling back is moving
+  `context_len`. The prefix cache works unchanged.
+- **Windows.** The engine runs a dense artifact at K = 0: it has no drafter, and K14 verifies at most 8
+  rows of the control block's window. `BoundDense::emit_window` runs up to 16 rows — a chain or a tree,
+  ids from a buffer of its own — and `emit_kv_moves` commits an accepted tree path. Tests hold a chain
+  of K = 6, 7, 12 and 15 to sequential decoding bit for bit, KV arena included, and three trees — a deep
+  tree of K = 12 over 16 rows, a comb of depth 4 and width 2, a hand-made one of 7 rows — to each row's
+  own path decoded sequentially, before and after the commit.
+- **Conversion.** `sparkplug convert` takes a consolidated (Mistral) or a Hugging Face (Llama, Mistral)
+  checkpoint; both give the same payload, byte for byte. `--recipe auto`, the default, chooses `int4`
+  for a checkpoint without routed experts ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.4).
+- **Correctness reference.** The `tiny_dense` fixture's weights convert exactly, and a textbook f64
+  forward pass over the *source* checkpoint, in the source's own RoPE convention, is the oracle. The
+  engine's logprobs stay within 0.0169, 0.0166 and 0.0222 of it, as a fraction of the standard deviation
+  of a position's logits, over 24 positions × the top 8 tokens, for the consolidated, the tied Hugging
+  Face and the Llama 3.1 RoPE variants; the bound asserted is 0.04 `[MEASURED: cargo test -p
+  sparkplug-models --test dense, reference backend, CPU, 2026-12-21]`. The difference is BF16 activations
+  between kernels. Disabling the converter's RoPE permutation fails that test.
+- **Not measured:** any throughput. No dense number in this ADR or in ADR-012 comes from a dense
+  model running on the device; they remain `[ESTIMATE]` and `[ROOFLINE]`.
 
 ### Telemetry (built)
 
@@ -189,8 +230,15 @@ label on a benchmark's headline, report and comparison and on a cold start's chi
 `bench`), the engine on the tiny fixture under `auto` and `moe` with identical tokens, and the profile
 beside each mode tag (`sparkplug-models/tests/profile.rs`), `/v1/models` and `/metrics`
 (`sparkplug-server`). The tiny fixture has two routing blocks and one dense MLP block, so `auto`
-resolves to `moe` there; `dense` is covered on synthetic tensor tables and as a refusal. No dense
-architecture exists to run it on.
+resolves to `moe` there; `dense` is covered on synthetic tensor tables and as a refusal.
+
+The dense architecture adds: K03's SwiGLU epilogue, K15 and K16 (causal, tree, KV moves), the row rule
+and window shapes (`sparkplug-core`); the converter in both layouts, its refusals, and the fixture
+(`sparkplug-format`, `tests/dense.rs`); the engine on `tiny_dense` under `auto`, `dense` and the `moe`
+control arm with identical tokens, the refusal of router settings and of a backend without K15 / K16,
+the oracle, prefill against decode, the prefix cache, the Q2 screen, concurrent slots, chain and tree
+windows (`sparkplug-models/tests/dense.rs`); `convert`, `run --profile dense|auto|moe`, `serve` and
+`bench` on a converted dense fixture (`sparkplug-cli`).
 
 ## Consequences
 
@@ -198,19 +246,19 @@ architecture exists to run it on.
   comparable without saying so, and reports make that visible.
 - "Profile" has three meanings in the project and the glossary separates them: **runtime profile**
   (this ADR), the kernel profiler (`--profile-kernels`, `bench --suite kernels`), and — banned — a recipe.
-- `dense` has no tenant. Until a dense `ModelArch` exists the profile is a resolved value, a validation
-  and a label. That is deliberate: the seam is in place before the second architecture, not cut through
-  it afterwards.
+- `dense` has a tenant, on the reference backend only: `DenseArch`. The seam was in place before the
+  second architecture and it took it without a change to the resolution, the flag or the label.
 - An explicit `moe` on a dense artifact is a supported control arm: it measures what the router and
   gather seams cost when they have nothing to do.
 - Added surface, all additive: one flag and one environment variable on three subcommands, one field
   each in `EngineConfig`, `ModelInfo` and `RequestRecord`, one error type that converts to
   `EngineError::Config`, JSON keys, one metric. A client that ignores unknown keys sees no difference;
   Rust code that builds those structs without `..Default::default()` names one more field.
-- `BatchPlan` and `mtp_k_for_batch` will take the resolved profile when the `dense` row rule is built.
-  They do not today, so version 1's batching is bit for bit what it was.
-- The device side is untouched. Which graphs are captured per profile, and the kernels a dense
-  architecture emits, are decided when that architecture is.
+- `BatchPlan` takes the resolved profile; under `moe` its K is `mtp_k_for_batch`'s, so version 1's
+  batching is bit for bit what it was.
+- The device side is untouched. The dense architecture's attention families K15 and K16 have no CUDA
+  build, so a dense artifact runs on the reference backend only; which graphs are captured per profile
+  is decided with that build.
 
 ## Adversarial grill-me Q&A
 
