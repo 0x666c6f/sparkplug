@@ -270,12 +270,25 @@ __global__ void __launch_bounds__(128) k_expert(ExpP p) {
 
 /* ---- W25 prefill: the blocked GEMM over an expert's routes -------------------------------------- */
 
-constexpr uint32_t kXgNB = 12;                         /* batches of 8 routes per block */
-constexpr uint32_t kXgW = 24;                          /* warps, and tiles, per block; a multiple of 4 */
-constexpr uint32_t kXgKW = 256;                        /* window, columns: 16 k-steps, 4 scale groups */
-constexpr uint32_t kXgRows = kXgNB * 8u, kXgCols = kXgW * 16u, kXgSteps = kXgKW / 16u;
-constexpr uint32_t kXgStage = kXgRows * kXgKW * 2u;    /* bytes of staged activations */
-constexpr uint32_t kXgRedRows = kXgStage / (kXgCols * 4u) / 8u * 8u;   /* routes per epilogue round */
+constexpr uint32_t kXgW = 24;                          /* warps per block; a multiple of 4 */
+constexpr uint32_t kXgRoutes = 96;                     /* routes per item, times tiles per warp */
+
+/* The blocking of a stage: TPW tiles per warp (kXgW·TPW tiles per item) over 96 / TPW routes, so
+ * the accumulators of a lane stay 48 registers; windows of KW columns, NBUF of them in flight. */
+template <uint32_t TPW, uint32_t KW, uint32_t NBUF>
+struct Xg {
+  static constexpr uint32_t NB = kXgRoutes / TPW / 8u;                 /* batches of 8 routes */
+  static constexpr uint32_t Rows = NB * 8u, Cols = kXgW * TPW * 16u;   /* routes and output rows per item */
+  static constexpr uint32_t Steps = KW / 16u, Gw = KW / 64u;           /* k-steps and scale groups per window */
+  static constexpr uint32_t Cs = kXgW * TPW * 16u * Steps;             /* words: code words of a window */
+  static constexpr uint32_t Ss = kXgW * TPW * 8u * Gw;                 /* words: FP16 scales of a window */
+  static constexpr uint32_t Xs = Rows * KW / 2u;                       /* words: FP16 activations of a window */
+  static constexpr uint32_t Buf = Cs + Ss + Xs;
+  static constexpr uint32_t Red = NBUF * Buf / Cols / 8u * 8u;         /* routes per epilogue round */
+  static constexpr uint32_t Chunks = Cols / 64u, Step = kXgW / Chunks; /* epilogue: lines of a route, routes at once */
+  static_assert(KW % 128u == 0 && KW <= 256u && (NBUF == 1u || NBUF == 2u), "windows of k_expert_gemm");
+  static_assert(Rows % kXgW == 0 && kXgW % Chunks == 0 && Red >= 8u, "the maps of k_expert_gemm");
+};
 
 __device__ __forceinline__ void mma_f16_new(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
   const float zero = 0.0f;
@@ -294,46 +307,46 @@ __device__ __forceinline__ void mma_f16_acc(float c[4], const uint32_t a[4], uin
 /* A stage of every routed expert over the window: h = rotate(act(W1 · a) / 4) (STAGE 1) or
  * y = (W2 · h) · w · 4 (STAGE 2).
  *
- * An item is (expert group, chunk of 96 routes, group of 24 tiles); a persistent grid of one block
- * per SM pulls items, so an expert's weights are streamed once and its later items read them from
- * L2. Per window of 256 columns the block stages
+ * An item is (expert group, chunk of Rows routes, group of kXgW·TPW tiles); a persistent grid of
+ * one block per SM pulls items, so an expert's weights are streamed once and its later items read
+ * them from L2. W1 (4,096 rows) takes one tile per warp and 96 routes; W2 (768 rows) two tiles per
+ * warp and 48 routes, so that an item covers every output row and a route's h (8 KB) is read once
+ * — with two tile groups the second group's reads of h came from DRAM again. Per window of 256
+ * columns the block stages
  *   xs   the routes' FP16 activations as B fragments, a 64-column line of a route per load, as
  *        `k_linear_gemm` does;
- *   cs   per warp, the 16 code words (one per 16-column block) of each of its tile's 16 rows — a
- *        lane's A fragment for a k-step is two of these words, shifted by its column pair, through
- *        the FP16 codebook (`w25_pair`);
- *   ss   per warp, the FP16 scales of its tile's rows for the window's four 64-column groups.
+ *   cs   per tile, the 16 code words (one per 16-column block) of each of its 16 rows — a lane's A
+ *        fragment for a k-step is two of these words, shifted by its column pair, through the FP16
+ *        codebook (`w25_pair`);
+ *   ss   per tile, the FP16 scales of its rows for the window's four 64-column groups.
  * A batch runs the four MMAs of a scale group chained through one temporary and scales the FP32
  * group sum into its accumulators, as the template above does.
  *
- * The epilogue reuses xs as red[route][output row], kXgRedRows routes a round, and writes whole
- * 64-value lines: STAGE 1 through `clamped_relu2 · 0.25` and the rotation (six butterfly stages
- * across a warp, the order of numerics::wht64_rotate), STAGE 2 times the route weight.
+ * The epilogue reuses the staging area as red[route][output row], Red routes a round, and writes
+ * whole 64-value lines: STAGE 1 through `clamped_relu2 · 0.25` and the rotation (six butterfly
+ * stages across a warp, the order of numerics::wht64_rotate), STAGE 2 times the route weight.
  *
- * Shared memory, in 4-byte words: cs[W·256] | ss[W·32] | xs (FP16 fragments, then red) | pre[2·(maxg + 1)]. */
-template <int STAGE>
+ * Shared memory, in 4-byte words: cs[Cs] | ss[Ss] | xs[Xs] (all three then red) | pre[2·(maxg + 1)]. */
+template <int STAGE, uint32_t TPW, uint32_t KW, uint32_t NBUF>
 __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
+  using X = Xg<TPW, KW, NBUF>;
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r_lo = lane >> 2, tq = lane & 3u;
-  uint32_t* cs = smem + warp * 256u;
-  uint16_t* ss = (uint16_t*)(smem + kXgW * 256u) + warp * 64u;
-  uint32_t* xs = smem + kXgW * 288u;
-  float* red = (float*)xs;
-  const unsigned long long* xs64 = (const unsigned long long*)xs;
-  uint32_t* pre = xs + kXgStage / 4u;
+  float* red = (float*)smem;
+  uint32_t* pre = smem + NBUF * X::Buf;
   const uint32_t size = min((uint32_t)max(p.g_size[0], 0), p.maxg);
-  const uint32_t tiles = p.n / 16u, subs = (tiles + kXgW - 1u) / kXgW;
+  const uint32_t tiles = p.n / 16u, subs = (tiles + kXgW * TPW - 1u) / (kXgW * TPW);
   const uint32_t G = p.k / 64u, rw = p.k / 16u; /* scale groups and code words per row */
 
   if (tid == 0) {
-    /* Items and entries before each group; a group of c routes is ceil(c / 96) chunks. */
+    /* Items and entries before each group; a group of c routes is ceil(c / Rows) chunks. */
     uint32_t items = 0, entries = 0;
     for (uint32_t gi = 0; gi < size; gi++) {
       pre[2u * gi] = items;
       pre[2u * gi + 1u] = entries;
       const uint32_t c = min((uint32_t)max(p.g_count[gi], 0), p.slots - entries);
-      items += (c + kXgRows - 1u) / kXgRows * subs;
+      items += (c + X::Rows - 1u) / X::Rows * subs;
       entries += c;
     }
     pre[2u * size] = items;
@@ -356,21 +369,17 @@ __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
       }
     }
     const uint32_t local = item - pre[2u * gi], chunk = local / subs, sub = local % subs;
-    const uint32_t ent0 = pre[2u * gi + 1u] + chunk * kXgRows;
-    const uint32_t cnt = min(kXgRows, pre[2u * gi + 3u] - ent0), nb_live = (cnt + 7u) / 8u;
+    const uint32_t ent0 = pre[2u * gi + 1u] + chunk * X::Rows;
+    const uint32_t cnt = min(X::Rows, pre[2u * gi + 3u] - ent0), nb_live = (cnt + 7u) / 8u;
     const uint32_t e = (uint32_t)p.g_expert[gi];
     if (e >= p.n_experts) continue;
     const uint8_t* rec = p.rec + (uint64_t)e * p.stride;
-    const uint32_t tile = sub * kXgW + warp;
-    const bool live = tile < tiles;
-    const uint32_t* codes = (const uint32_t*)(rec + p.off_codes) + (uint64_t)tile * 16u * rw;
-    const uint16_t* scales = (const uint16_t*)(rec + p.off_scales) + (uint64_t)tile * 16u * G;
 
     /* The routes this warp stages: r ≡ warp (mod W). */
-    const uint32_t* xrow[kXgRows / kXgW];
-    bool on[kXgRows / kXgW];
+    const uint32_t* xrow[X::Rows / kXgW];
+    bool on[X::Rows / kXgW];
 #pragma unroll
-    for (int i = 0; i < (int)(kXgRows / kXgW); i++) {
+    for (int i = 0; i < (int)(X::Rows / kXgW); i++) {
       const uint32_t r = warp + i * kXgW;
       on[i] = false;
       xrow[i] = (const uint32_t*)p.x;
@@ -382,90 +391,127 @@ __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
         }
       }
     }
-    float tot[kXgNB][4];
+    float tot[TPW][X::NB][4];
 #pragma unroll
-    for (int b = 0; b < (int)kXgNB; b++) tot[b][0] = tot[b][1] = tot[b][2] = tot[b][3] = 0.0f;
+    for (int j = 0; j < (int)TPW; j++)
+#pragma unroll
+      for (int b = 0; b < (int)X::NB; b++) tot[j][b][0] = tot[j][b][1] = tot[j][b][2] = tot[j][b][3] = 0.0f;
 
-    for (uint32_t k0 = 0; k0 < p.k; k0 += kXgKW) {
-      const uint32_t kw = min(kXgKW, p.k - k0);
+    /* Window w into buffer w % NBUF, by cp.async: a lane copies word `lane` of each 64-column line
+     * of its routes (to where the B fragment wants it), 16-byte pieces of its tiles' code rows and
+     * pairs of their scales; what lies past K or a missing route is zero-filled. */
+    auto issue = [&](uint32_t w) {
+      uint32_t* buf = smem + (w % NBUF) * X::Buf;
+      const uint32_t k0 = w * KW, kw = min(KW, p.k - k0);
 #pragma unroll
-      for (int i = 0; i < (int)(kXgRows / kXgW); i++) {
+      for (int i = 0; i < (int)(X::Rows / kXgW); i++) {
         const uint32_t r = warp + i * kXgW;
-        uint32_t* dst = xs + ((r >> 3) * kXgSteps * 32u + (lane >> 3) * 32u + (r & 7u) * 4u + (lane & 3u)) * 2u + ((lane >> 2) & 1u);
-        uint32_t v[kXgKW / 64u];
+        uint32_t* dst = buf + X::Cs + X::Ss + ((r >> 3) * X::Steps * 32u + (lane >> 3) * 32u + (r & 7u) * 4u + (lane & 3u)) * 2u + ((lane >> 2) & 1u);
 #pragma unroll
-        for (int c = 0; c < (int)(kXgKW / 64u); c++) v[c] = (on[i] && c * 64u < kw) ? __ldg(xrow[i] + k0 / 2u + c * 32) : 0u;
-#pragma unroll
-        for (int c = 0; c < (int)(kXgKW / 64u); c++) dst[c * 256] = v[c];
+        for (int c = 0; c < (int)X::Gw; c++) cp_async4z(dst + c * 256, xrow[i] + k0 / 2u + c * 32, (on[i] && c * 64u < kw) ? 4u : 0u);
       }
-      if (live) {
-        /* Lanes 0–15 take a row's 16 words of the window, lanes 16–31 the next row's. */
-        const uint32_t word = lane & 15u;
-        uint32_t v[8];
 #pragma unroll
-        for (int i = 0; i < 8; i++) v[i] = word * 16u < kw ? __ldg(codes + (uint64_t)(2u * i + (lane >> 4)) * rw + k0 / 16u + word) : 0u;
+      for (uint32_t j = 0; j < TPW; j++) {
+        const uint32_t lt = j * kXgW + warp, tile = sub * (kXgW * TPW) + lt;
+        if (tile >= tiles) continue;
+        const uint32_t* codes = (const uint32_t*)(rec + p.off_codes) + (uint64_t)tile * 16u * rw;
+        const uint16_t* scales = (const uint16_t*)(rec + p.off_scales) + (uint64_t)tile * 16u * G;
+        uint32_t* cs = buf + lt * (16u * X::Steps);
+        uint16_t* ss = (uint16_t*)(buf + X::Cs) + lt * (16u * X::Gw);
 #pragma unroll
-        for (int i = 0; i < 8; i++) cs[(2u * i + (lane >> 4)) * 16u + word] = v[i];
-        /* Lane (row, pair of groups): the row's scales of the window. */
-        const uint32_t g = k0 / 64u + 2u * (lane >> 4);
-        const uint16_t* sp = scales + (uint64_t)word * G + g;
-        ss[word * 4u + 2u * (lane >> 4)] = g < G ? __ldg(sp) : (uint16_t)0;
-        ss[word * 4u + 2u * (lane >> 4) + 1u] = g + 1u < G ? __ldg(sp + 1) : (uint16_t)0;
+        for (uint32_t i = 0; i < X::Gw / 2u; i++) {
+          const uint32_t q = lane + 32u * i, row = q / X::Gw, part = q % X::Gw;
+          cp_async16z(cs + row * X::Steps + part * 4u, codes + (uint64_t)row * rw + k0 / 16u + part * 4u, part * 64u < kw ? 16u : 0u);
+        }
+        if (lane < 8u * X::Gw) {
+          const uint32_t row = lane / (X::Gw / 2u), pair = lane % (X::Gw / 2u), g = k0 / 64u + 2u * pair;
+          cp_async4z(ss + row * X::Gw + 2u * pair, scales + (uint64_t)row * G + g, g + 1u < G ? 4u : g < G ? 2u : 0u);
+        }
       }
+    };
+    const uint32_t nw = (p.k + KW - 1u) / KW;
+    if (NBUF == 2u) {
+      issue(0);
+      cp_commit();
+    }
+    for (uint32_t w = 0; w < nw; w++) {
+      if (NBUF == 1u) {
+        issue(w);
+        cp_commit();
+      }
+      /* Window w has landed, and (two buffers) every warp is past window w − 1, whose buffer
+       * window w + 1 now takes. */
+      cp_wait<0>();
       __syncthreads();
-      if (live) {
+      if (NBUF == 2u) {
+        if (w + 1u < nw) issue(w + 1u);
+        cp_commit();
+      }
+      const uint32_t* buf = smem + (w % NBUF) * X::Buf;
+      const unsigned long long* xs64 = (const unsigned long long*)(buf + X::Cs + X::Ss);
+      const uint32_t kw = min(KW, p.k - w * KW);
+#pragma unroll
+      for (uint32_t j = 0; j < TPW; j++) {
+        const uint32_t lt = j * kXgW + warp;
+        if (sub * (kXgW * TPW) + lt >= tiles) continue;
+        const uint32_t* cs = buf + lt * (16u * X::Steps);
+        const uint16_t* ss = (const uint16_t*)(buf + X::Cs) + lt * (16u * X::Gw);
         for (uint32_t gl = 0; gl < kw / 64u; gl++) {
-          const float sl = f16_to_f32(ss[r_lo * 4u + gl]), sh = f16_to_f32(ss[(r_lo + 8u) * 4u + gl]);
+          const float sl = f16_to_f32(ss[r_lo * X::Gw + gl]), sh = f16_to_f32(ss[(r_lo + 8u) * X::Gw + gl]);
           uint32_t a[4][4];
 #pragma unroll
-          for (int j = 0; j < 4; j++) {
-            const uint32_t lo = cs[r_lo * 16u + gl * 4u + j] >> (2u * tq), hi = cs[(r_lo + 8u) * 16u + gl * 4u + j] >> (2u * tq);
-            a[j][0] = w25_pair(lo & 0x0303u);
-            a[j][1] = w25_pair(hi & 0x0303u);
-            a[j][2] = w25_pair((lo >> 16) & 0x0303u);
-            a[j][3] = w25_pair((hi >> 16) & 0x0303u);
+          for (int jj = 0; jj < 4; jj++) {
+            const uint32_t lo = cs[r_lo * X::Steps + gl * 4u + jj] >> (2u * tq), hi = cs[(r_lo + 8u) * X::Steps + gl * 4u + jj] >> (2u * tq);
+            a[jj][0] = w25_pair(lo & 0x0303u);
+            a[jj][1] = w25_pair(hi & 0x0303u);
+            a[jj][2] = w25_pair((lo >> 16) & 0x0303u);
+            a[jj][3] = w25_pair((hi >> 16) & 0x0303u);
           }
           const unsigned long long* xb = xs64 + (4u * gl) * 32u + lane;
 #pragma unroll
-          for (int b = 0; b < (int)kXgNB; b++) {
+          for (int b = 0; b < (int)X::NB; b++) {
             if ((uint32_t)b >= nb_live) break;
             float c[4];
-            unsigned long long q = xb[b * (int)(kXgSteps * 32u)];
+            unsigned long long q = xb[b * (int)(X::Steps * 32u)];
             mma_f16_new(c, a[0], (uint32_t)q, (uint32_t)(q >> 32));
-            q = xb[b * (int)(kXgSteps * 32u) + 32];
+            q = xb[b * (int)(X::Steps * 32u) + 32];
             mma_f16_acc(c, a[1], (uint32_t)q, (uint32_t)(q >> 32));
-            q = xb[b * (int)(kXgSteps * 32u) + 64];
+            q = xb[b * (int)(X::Steps * 32u) + 64];
             mma_f16_acc(c, a[2], (uint32_t)q, (uint32_t)(q >> 32));
-            q = xb[b * (int)(kXgSteps * 32u) + 96];
+            q = xb[b * (int)(X::Steps * 32u) + 96];
             mma_f16_acc(c, a[3], (uint32_t)q, (uint32_t)(q >> 32));
-            tot[b][0] = fmaf(sl, c[0], tot[b][0]);
-            tot[b][1] = fmaf(sl, c[1], tot[b][1]);
-            tot[b][2] = fmaf(sh, c[2], tot[b][2]);
-            tot[b][3] = fmaf(sh, c[3], tot[b][3]);
+            tot[j][b][0] = fmaf(sl, c[0], tot[j][b][0]);
+            tot[j][b][1] = fmaf(sl, c[1], tot[j][b][1]);
+            tot[j][b][2] = fmaf(sh, c[2], tot[j][b][2]);
+            tot[j][b][3] = fmaf(sh, c[3], tot[j][b][3]);
+          }
+        }
+      }
+      if (NBUF == 1u) __syncthreads();
+    }
+    if (NBUF == 2u) __syncthreads();
+
+    /* The lane holds rows r_lo, r_lo + 8 of its tiles and, per batch, routes 2tq, 2tq + 1. Warp w
+     * then writes line w % Chunks of routes w / Chunks + Step·i. */
+    for (uint32_t rd = 0; rd * X::Red < nb_live * 8u; rd++) {
+#pragma unroll
+      for (int j = 0; j < (int)TPW; j++) {
+#pragma unroll
+        for (int b = 0; b < (int)X::NB; b++) {
+          if ((uint32_t)b * 8u >= rd * X::Red && (uint32_t)b * 8u < (rd + 1u) * X::Red) {
+            float* dst = red + ((uint32_t)b * 8u - rd * X::Red + 2u * tq) * X::Cols + (j * kXgW + warp) * 16u + r_lo;
+            dst[0] = tot[j][b][0];
+            dst[X::Cols] = tot[j][b][1];
+            dst[8] = tot[j][b][2];
+            dst[X::Cols + 8u] = tot[j][b][3];
           }
         }
       }
       __syncthreads();
-    }
-
-    /* The lane holds tile rows r_lo, r_lo + 8 and, per batch, routes 2tq, 2tq + 1. Warp w then
-     * writes row chunk w % (W/4) of routes w / (W/4) + 4i. */
-    for (uint32_t rd = 0; rd * kXgRedRows < nb_live * 8u; rd++) {
-#pragma unroll
-      for (int b = 0; b < (int)kXgNB; b++) {
-        if ((uint32_t)b * 8u >= rd * kXgRedRows && (uint32_t)b * 8u < (rd + 1u) * kXgRedRows) {
-          float* dst = red + ((uint32_t)b * 8u - rd * kXgRedRows + 2u * tq) * kXgCols + warp * 16u + r_lo;
-          dst[0] = tot[b][0];
-          dst[kXgCols] = tot[b][1];
-          dst[8] = tot[b][2];
-          dst[kXgCols + 8u] = tot[b][3];
-        }
-      }
-      __syncthreads();
-      const uint32_t ch = warp % (kXgW / 4u);
-      const uint32_t n = sub * kXgCols + ch * 64u + 2u * lane;
-      for (uint32_t rr = warp / (kXgW / 4u); rr < kXgRedRows; rr += 4u) {
-        const uint32_t m = rd * kXgRedRows + rr;
+      const uint32_t ch = warp % X::Chunks;
+      const uint32_t n = sub * X::Cols + ch * 64u + 2u * lane;
+      for (uint32_t rr = warp / X::Chunks; rr < X::Red; rr += X::Step) {
+        const uint32_t m = rd * X::Red + rr;
         bool ok = m < cnt && n < p.n;
         uint32_t t = 0, sl = 0;
         if (m < cnt) {
@@ -474,7 +520,7 @@ __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
           ok = ok && t < p.rows && sl < p.top_k;
         }
         const uint64_t at = ((uint64_t)t * p.top_k + sl) * p.n + n;
-        float v0 = red[rr * kXgCols + ch * 64u + 2u * lane], v1 = red[rr * kXgCols + ch * 64u + 2u * lane + 1u];
+        float v0 = red[rr * X::Cols + ch * 64u + 2u * lane], v1 = red[rr * X::Cols + ch * 64u + 2u * lane + 1u];
         if (STAGE == 1) {
           v0 = clamped_relu2_f32(v0, p.clamp) * 0.25f;
           v1 = clamped_relu2_f32(v1, p.clamp) * 0.25f;
@@ -722,19 +768,35 @@ SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
 
 constexpr uint32_t kXgSmemLimit = 98304;
 
-uint32_t xg_smem(uint32_t maxg) { return 4u * (kXgW * 288u + 2u * (maxg + 1u)) + kXgStage; }
+/* W1 (4,096 rows): one tile per warp, 256-column windows one at a time. W2 (768 rows): two tiles
+ * per warp, 128-column windows double-buffered (see k_expert_gemm). */
+template <int STAGE>
+struct XgPlan {
+  static constexpr uint32_t TPW = STAGE == 1 ? 1u : 2u, KW = 256u, NBUF = 1u;
+  using X = Xg<TPW, KW, NBUF>;
+  static uint32_t smem(uint32_t maxg) { return 4u * (NBUF * X::Buf + 2u * (maxg + 1u)); }
+};
+
+/* What the cp.async staging of `k_expert_gemm` relies on: 16-byte code pieces and 4-byte scale
+ * pairs (both stages' K a multiple of 128), with records and their code and scale parts aligned. */
+bool xg_fits(uintptr_t dev, uint64_t record, const uint64_t so[4], uint32_t nm, uint32_t kl, uint32_t maxg) {
+  return nm % 128u == 0 && kl % 128u == 0 && dev % 16u == 0 && record % 16u == 0 && so[0] % 16u == 0 && so[2] % 16u == 0 && so[1] % 4u == 0 &&
+         so[3] % 4u == 0 && XgPlan<1>::smem(maxg) <= kXgSmemLimit && XgPlan<2>::smem(maxg) <= kXgSmemLimit;
+}
 
 template <int STAGE>
 SpkStatus launch_gemm(SpkRt* rt, const ExpP& p) {
+  using P = XgPlan<STAGE>;
+  constexpr auto kernel = k_expert_gemm<STAGE, P::TPW, P::KW, P::NBUF>;
   static bool allowed = false;
   if (!allowed) {
-    SPK_CUDA(rt, cudaFuncSetAttribute(k_expert_gemm<STAGE>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kXgSmemLimit));
+    SPK_CUDA(rt, cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kXgSmemLimit));
     allowed = true;
   }
-  /* One block per SM; fewer when the record cannot hold that many items. */
-  const uint64_t worst = ((uint64_t)p.maxg + (uint64_t)p.rows * p.top_k / kXgRows) * ((p.n / 16u + kXgW - 1u) / kXgW);
+  /* One block per SM; fewer when the window has fewer items. */
+  const uint64_t worst = ((uint64_t)p.maxg + (uint64_t)p.rows * p.top_k / P::X::Rows) * ((p.n / 16u + kXgW * P::TPW - 1u) / (kXgW * P::TPW));
   const uint32_t blocks = (uint32_t)(worst < (uint64_t)rt->sm_count ? worst : (uint64_t)rt->sm_count);
-  spk_launch(rt, k_expert_gemm<STAGE>, blocks, kXgW * 32u, xg_smem(p.maxg), p);
+  spk_launch(rt, kernel, blocks, kXgW * 32u, P::smem(p.maxg), p);
   return spk_launched(rt, STAGE == 1 ? "expert W1 gemm" : "expert W2 gemm");
 }
 
@@ -798,7 +860,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what) {
   } else if (a->rows <= 8u) {
     SPK_TRY((launch_stage<FMT, 1, 1>(rt, p1, what)));
     SPK_TRY((launch_stage<FMT, 2, 1>(rt, p2, what)));
-  } else if (FMT == X_W25 && xg_smem(p.maxg) <= kXgSmemLimit) {
+  } else if (FMT == X_W25 && xg_fits((uintptr_t)w.dev, record, so, nm, kl, p.maxg)) {
     SPK_TRY(launch_gemm<1>(rt, p1));
     SPK_TRY(launch_gemm<2>(rt, p2));
   } else {

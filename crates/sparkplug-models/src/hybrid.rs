@@ -209,7 +209,7 @@ impl HybridArch {
 }
 
 /// Rows of the indexer-score scratch (`idx_scores`).
-const SCORE_ROWS: u32 = 64;
+const SCORE_ROWS: u32 = 256;
 /// Rows the attention scratch (`attn_parts`) lets K12 split over one block per 32 selected
 /// positions: the rows of a decode step. A pass of more rows gets fewer blocks per row.
 const PART_ROWS: u32 = 4;

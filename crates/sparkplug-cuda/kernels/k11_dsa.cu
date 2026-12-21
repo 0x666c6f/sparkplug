@@ -133,6 +133,54 @@ __global__ void __launch_bounds__(256) k_dsa_dots(DsaP p) {
   if (lane == 0) p.scores[(uint64_t)blockIdx.y * nout + o] = v;
 }
 
+/* k_dsa_dots for a window: a block takes kDotRows rows × 8 outputs, so a weight line serves
+ * kDotRows dots (one row a block read the weights from L2 once per row). Each (row, output) runs
+ * k_dsa_dots's operations in its order — lane partials in chunk order, s0 + s1, the warp's tree —
+ * so the keys are the same bit for bit. Shared: the rows' activations, kDotRows × d BF16. */
+constexpr uint32_t kDotRows = 4; /* 5,961-token prefill: 8 rows 17.5 ms, 4: 12.0, 2: 13.2 (one row: 22.5) */
+__global__ void __launch_bounds__(256) k_dsa_dots_rows(DsaP p) {
+  extern __shared__ uint32_t xs[];
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+  const uint32_t nout = p.idim + p.ih, d = p.d, chunks = d / 64u, hw = d / 2u;
+  const uint32_t o = blockIdx.x * 8u + warp;
+  if (o < nout) spk_prefetch_l2(p.wkp + (uint64_t)o * d, (uint64_t)d * 2u, lane, 32u);
+  spk_pdl_entry();
+  const uint32_t g0 = blockIdx.y * kDotRows, nr = min(kDotRows, p.group - g0);
+  for (uint32_t i = tid; i < nr * hw; i += 256u) xs[i] = ((const uint32_t*)(p.x + (uint64_t)(p.first + g0) * d))[i];
+  __syncthreads();
+  if (o >= nout) return;
+  const uint32_t* w = (const uint32_t*)(p.wkp + (uint64_t)o * d) + lane;
+  float s0[kDotRows], s1[kDotRows];
+#pragma unroll
+  for (uint32_t k = 0; k < kDotRows; k++) s0[k] = s1[k] = 0.0f;
+  for (uint32_t c0 = 0; c0 < chunks; c0 += 8u) {
+    uint32_t wv[8];
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; i++) wv[i] = c0 + i < chunks ? __ldg(w + (c0 + i) * 32u) : 0u;
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; i++) {
+      if (c0 + i < chunks) {
+        const float wl = bf16_to_f32((uint16_t)wv[i]), wh = bf16_to_f32((uint16_t)(wv[i] >> 16));
+#pragma unroll
+        for (uint32_t k = 0; k < kDotRows; k++) {
+          if (k < nr) {
+            const uint32_t xv = xs[k * hw + (c0 + i) * 32u + lane];
+            s0[k] = __fadd_rn(s0[k], __fmul_rn(wl, bf16_to_f32((uint16_t)xv)));
+            s1[k] = __fadd_rn(s1[k], __fmul_rn(wh, bf16_to_f32((uint16_t)(xv >> 16))));
+          }
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < kDotRows; k++) {
+    if (k < nr) {
+      const float v = warp_add(__fadd_rn(s0[k], s1[k]));
+      if (lane == 0) p.scores[(uint64_t)(g0 + k) * nout + o] = v;
+    }
+  }
+}
+
 /* K11 append: one block per row of the group. */
 __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
   spk_pdl_entry();
@@ -336,7 +384,10 @@ __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
         if (!((live >> k) & 1u) || c0 + tid >= vis0 + k) continue;
         const float* hw = p.head_w + (uint64_t)(ra + k) * ih;
         float score = 0.0f;
-        for (uint32_t h = 0; h < ih; h++) score = __fadd_rn(score, __fmul_rn(hw[h], fmaxf(acc[k][h], 0.0f)));
+        /* Heads unrolled: a loop bound only known at run time put acc in local memory. */
+#pragma unroll
+        for (uint32_t h = 0; h < kMaxIdxHeads; h++)
+          if (h < ih) score = __fadd_rn(score, __fmul_rn(hw[h], fmaxf(acc[k][h], 0.0f)));
         p.scores[(uint64_t)(ra + k - r0) * p.stride + c0 + tid] = score;
       }
     }
@@ -1013,7 +1064,10 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
     for (uint32_t first = 0; first < blocks; first += (uint32_t)(cap < blocks ? cap : blocks)) {
       p.first = first;
       p.group = (uint32_t)(blocks - first < cap ? blocks - first : cap);
-      spk_launch(rt, k_dsa_dots, dim3((nout + 7u) / 8u, p.group), 256, p.d * 2u, p);
+      if (!commit && !a->from_ctl && p.group >= kDotRows && kDotRows * p.d * 2u <= 48u * 1024u)
+        spk_launch(rt, k_dsa_dots_rows, dim3((nout + 7u) / 8u, (p.group + kDotRows - 1u) / kDotRows), 256, kDotRows * p.d * 2u, p);
+      else
+        spk_launch(rt, k_dsa_dots, dim3((nout + 7u) / 8u, p.group), 256, p.d * 2u, p);
       SPK_TRY(spk_launched(rt, "K11 dsa_dots"));
       spk_launch(rt, k_dsa_append, p.group, 256, 0, p);
       SPK_TRY(spk_launched(rt, "K11 dsa_append"));
