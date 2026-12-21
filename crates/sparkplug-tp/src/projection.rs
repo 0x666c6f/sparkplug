@@ -88,31 +88,18 @@ pub fn c1_k2() -> Step {
     }
 }
 
-/// c1, K = 0, `lossless_k0`: the exact step of CUDA_KERNELS.md §4.2 (3,070.5 MB of weights, about 65 MB of state, 481 launches).
-pub fn c1_k0() -> Step {
-    // KV gather 8 × 2,048 × 528 B and indexer scan 8 × 5,633 × 132 B are read by both ranks.
-    let duplicated = TRUNK_DUPLICATED_WEIGHTS_MB + 8.65 + 5.95;
-    Step {
-        name: "c1, K = 0",
-        split_mb: 3_135.5 - duplicated,
-        duplicated_mb: duplicated,
-        launches: 481.0,
-        exchanges: 101.0,
-        payload_bytes: payload_bytes(1.0, 0.0),
-        tokens_per_step: 1.0,
-    }
-}
-
-/// c8, K = 0, `lossless_k0`: eight slots in one step, the occupancy model applied across slots.
-pub fn c8_k0() -> Step {
-    let rows = 8.0;
+/// `rows` slots, K = 0, `lossless_k0`: the exact step of CUDA_KERNELS.md §4.2 (at one row
+/// 3,070.5 MB of weights and about 65 MB of state, 481 launches), with the occupancy model
+/// applied across slots.
+pub fn k0(rows: f64) -> Step {
     let experts = 28.0 * distinct_experts(rows) * 1.769_472;
+    // One read and one write of each slot's GDP state; KV gather and indexer scan at 5,633 tokens.
     let gdp_state = rows * 2.0 * 25.165_824;
     let (kv, scan) = (8.0 * rows * 2_048.0 * 528.0 / 1e6, 8.0 * rows * 5_633.0 * 132.0 / 1e6);
     let total = 2_204.4 + experts + 465.6 + gdp_state + kv + scan;
     let duplicated = TRUNK_DUPLICATED_WEIGHTS_MB + kv + scan;
     Step {
-        name: "c8, K = 0",
+        name: "K = 0",
         split_mb: total - duplicated,
         duplicated_mb: duplicated,
         launches: 481.0,
@@ -120,6 +107,22 @@ pub fn c8_k0() -> Step {
         payload_bytes: payload_bytes(rows, 0.0),
         tokens_per_step: rows,
     }
+}
+
+/// c1, K = 0.
+pub fn c1_k0() -> Step {
+    Step { name: "c1, K = 0", ..k0(1.0) }
+}
+
+/// c8, K = 0.
+pub fn c8_k0() -> Step {
+    Step { name: "c8, K = 0", ..k0(8.0) }
+}
+
+/// Speed-up of a prefill split by position over two ranks: rank 1 runs the second half of the
+/// rows one mixer behind rank 0, whose state at the split position it needs.
+pub fn prefill_speedup(mixers: f64) -> f64 {
+    2.0 / (1.0 + 1.0 / mixers)
 }
 
 impl Step {
@@ -151,6 +154,11 @@ impl Step {
     /// Tokens per second for a step time in ms.
     pub fn tokens_per_second(&self, step_ms: f64) -> f64 {
         self.tokens_per_step * 1e3 / step_ms
+    }
+
+    /// The cost of one exchange at which TP = 2 is exactly as fast as TP = 1, in µs.
+    pub fn break_even_exchange_us(&self, gb_per_s: f64) -> f64 {
+        (self.tp1_mb() - self.tp2_mb()) / gb_per_s / self.exchanges * 1e3
     }
 
     /// Step time in ms when the leader runs both rank views alone after a fault: the split bytes once, the duplicated bytes twice.
@@ -217,6 +225,20 @@ mod tests {
             close(step.tokens_per_second(step.tp2_ms(bandwidth, &LINK)), tp2_tps, 0.06, &what);
             close(step.tp1_ms(bandwidth) / step.tp2_ms(bandwidth, &LINK), ratio, 0.0006, &what);
         }
+    }
+
+    #[test]
+    fn two_ranks_against_two_independent_engines() {
+        // Eight requests: one TP = 2 step of eight rows, or two machines with four rows each.
+        let (together, apart) = (c8_k0(), k0(4.0));
+        let tp2 = together.tokens_per_second(together.tp2_ms(PRACTICAL_GB_S, &LINK));
+        let replicated = 2.0 * apart.tokens_per_second(apart.tp1_ms(PRACTICAL_GB_S));
+        close(replicated, 391.0, 0.3, "two engines at c4");
+        close(tp2 / replicated, 1.29, 0.006, "TP = 2 over replication at eight requests");
+        // At one request replication adds nothing; TP = 2 breaks even at 76 µs per exchange.
+        close(c1_k2().break_even_exchange_us(PRACTICAL_GB_S), 76.2, 0.06, "break-even exchange");
+        close(c1_k2().exchange_ms(&LINK) * 1e3 / 111.0, 11.9, 0.06, "mean exchange at c1, µs");
+        close(prefill_speedup(40.0), 1.951, 0.0006, "prefill split by position");
     }
 
     #[test]
