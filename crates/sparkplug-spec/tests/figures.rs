@@ -1,0 +1,375 @@
+//! The figures of docs/V2_SPEC_TREE.md, table by table, as the document prints them. A number
+//! there that was not measured on a machine is computed here; change the model and these fail.
+use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, Link, ModelShape, StepModel, Window, LINK, NEMOCHONK};
+use sparkplug_spec::replay::{next_token_hits, replay, synth, DraftPolicy, ReplayConfig};
+use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
+use sparkplug_spec::{CoRouter, LookupConfig};
+
+const M: StepModel = StepModel::REFERENCE;
+const LOOKUP: Drafter = Drafter::None;
+const MTP: Drafter = Drafter::Mtp { steps: 2 };
+
+/// `x` as the document prints it.
+fn fig(x: f64, decimals: usize) -> String {
+    format!("{x:.decimals$}")
+}
+
+/// The per-draft acceptance at which a chain of `k` drafts commits `tokens` per step; `-` when
+/// even a chain accepted whole does not.
+fn acceptance_for(k: usize, tokens: f64) -> String {
+    if tokens > k as f64 + 1.0 {
+        return "-".into();
+    }
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if chain_tokens_per_step(&vec![mid; k]) < tokens {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    fig(hi, 2)
+}
+
+#[test]
+fn section_2_1_the_step_of_a_lookup_chain() {
+    // K, distinct routed experts per latent MoE, MB, ms, then at TP = 2 ms; and for 200 tok/s the
+    // tokens per step and the per-draft acceptance that gives them, on one Spark and on two.
+    let want = [
+        ["0", "8.08", "2922.6", "14.19", "9.21", "2.84", "-", "1.84", "-"],
+        ["1", "15.46", "3322.9", "15.97", "10.20", "3.19", "-", "2.04", "-"],
+        ["2", "22.18", "3691.0", "17.61", "11.11", "3.52", "-", "2.22", "0.71"],
+        ["3", "28.31", "4029.9", "19.12", "11.97", "3.82", "0.97", "2.39", "0.66"],
+        ["4", "33.91", "4342.0", "20.50", "12.76", "4.10", "0.90", "2.55", "0.66"],
+        ["5", "39.01", "4629.8", "21.78", "13.50", "4.36", "0.87", "2.70", "0.66"],
+        ["6", "43.67", "4895.4", "22.96", "14.19", "4.59", "0.85", "2.84", "0.67"],
+        ["7", "47.91", "5140.8", "24.05", "14.83", "4.81", "0.85", "2.97", "0.68"],
+    ];
+    for (k, want) in want.iter().enumerate() {
+        let w = Window::chain(k);
+        let c = M.cost(&w, LOOKUP, Head::Screen);
+        let (ms, tp2) = (M.step_ms(&w, LOOKUP, Head::Screen), M.tp2_step_ms(&w, LOOKUP, Head::Screen, &LINK));
+        assert_eq!(c.launches, 482.0, "no drafter kernel: the launches of the trunk step");
+        let got = [
+            k.to_string(),
+            fig(M.distinct_experts(w.rows), 2),
+            fig(c.total_mb(), 1),
+            fig(ms, 2),
+            fig(tp2, 2),
+            fig(0.2 * ms, 2),
+            acceptance_for(k, 0.2 * ms),
+            fig(0.2 * tp2, 2),
+            acceptance_for(k, 0.2 * tp2),
+        ];
+        assert_eq!(got, *want);
+    }
+    // The ninth row opens a second pass of the kernels as built.
+    let nine = Window::chain(8);
+    let c = M.cost(&nine, LOOKUP, Head::Screen);
+    assert_eq!((fig(c.total_mb(), 1), c.launches, fig(M.step_ms(&nine, LOOKUP, Head::Screen), 2)), ("8353.1".into(), 964.0, "39.53".into()));
+    // Without a lookup draft the step is the K = 0 step with the screened head: 70.5 tok/s.
+    assert_eq!(fig(M.tok_s(&Window::chain(0), LOOKUP, Head::Screen, 1.0), 1), "70.5");
+    // The parts of the table that opens section 2, in MB: the KV gathers of a row in one DSA
+    // mixer, one indexer scan at the benchmark prompt, the rescore of a row, one MTP draft step.
+    let s = &NEMOCHONK;
+    let parts =
+        [s.kv_gather_rows * s.kv_row_bytes / 1e6, M.context_tokens * s.index_key_bytes / 1e6, s.rescore_tiles * s.rescore_tile_bytes / 1e6, s.mtp_step_mb];
+    assert_eq!(parts.map(|mb| fig(mb, 2)), ["1.08", "0.74", "1.14", "176.45"]);
+    // At TP = 2 a row adds 971,264 B to the exchanges of a step.
+    let one = Window::chain(0);
+    let unmetered = Link { rail_gbit_s: f64::INFINITY, ..LINK };
+    let payload_ms = M.tp2_step_ms(&one, LOOKUP, Head::Screen, &LINK) - M.tp2_step_ms(&one, LOOKUP, Head::Screen, &unmetered);
+    assert_eq!((payload_ms * LINK.rail_gbit_s * 1e6 / 8.0).round(), 971_264.0);
+}
+
+#[test]
+fn section_2_2_what_a_row_costs() {
+    // Row n of a lookup chain: the routed experts it adds per latent MoE, its MB and its ms.
+    let want = [
+        ["2", "7.37", "400.2", "1.78"],
+        ["3", "6.72", "368.1", "1.64"],
+        ["4", "6.13", "338.9", "1.51"],
+        ["5", "5.60", "312.2", "1.39"],
+        ["6", "5.10", "287.8", "1.28"],
+        ["7", "4.66", "265.6", "1.18"],
+        ["8", "4.25", "245.3", "1.09"],
+    ];
+    for want in want {
+        let rows: usize = want[0].parse().unwrap();
+        let (a, b) = (M.cost(&Window::chain(rows - 2), LOOKUP, Head::Screen), M.cost(&Window::chain(rows - 1), LOOKUP, Head::Screen));
+        let mb = b.total_mb() - a.total_mb();
+        assert_eq!(
+            [rows.to_string(), fig(M.distinct_experts(rows as f64) - M.distinct_experts(rows as f64 - 1.0), 2), fig(mb, 1), fig(mb / M.bandwidth_gb_s, 2)],
+            want
+        );
+    }
+    // The fourth row by part.
+    let (three, four) = (M.cost(&Window::chain(2), LOOKUP, Head::Screen), M.cost(&Window::chain(3), LOOKUP, Head::Screen));
+    let parts = [
+        four.experts_mb - three.experts_mb,
+        four.gdp_state_mb - three.gdp_state_mb,
+        four.kv_gather_mb - three.kv_gather_mb,
+        four.rescore_mb - three.rescore_mb,
+    ];
+    assert_eq!(parts.map(|p| fig(p, 1)), ["303.9", "25.2", "8.7", "1.1"]);
+    assert_eq!(fig(parts.iter().sum::<f64>(), 1), "338.9");
+    assert_eq!((four.trunk_mb, four.head_mb, four.launches), (three.trunk_mb, three.head_mb, three.launches));
+    // The bar: at the published operating point a token costs 9.01 ms, so the row pays above a
+    // path probability of 0.17; a token is worth 40.9 new routed experts per latent MoE.
+    let per_token = 19.31 / 2.143;
+    assert_eq!(
+        (fig(per_token, 2), fig(parts.iter().sum::<f64>() / M.bandwidth_gb_s / per_token, 2), fig(M.experts_per_token(19.31, 2.143), 1)),
+        ("9.01".into(), "0.17".into(), "40.9".into())
+    );
+    // A row whose parent is not the row before it reloads one GDP state.
+    let tree = DraftTree::from_parents(0, &[1, 2, 3], &[0, 0, 2]).unwrap();
+    let jump = M.step_mb(&Window::of(&tree), LOOKUP, Head::Screen) - four.total_mb();
+    assert_eq!((fig(jump, 1), fig(jump / M.bandwidth_gb_s, 2)), ("25.2".into(), "0.11".into()));
+    // The same row in a model without routed experts (NemoChonk with its latent MoEs taken out).
+    let dense = StepModel { shape: ModelShape { moe_blocks: 0.0, ..NEMOCHONK }, ..M };
+    let row = dense.step_mb(&Window::chain(3), LOOKUP, Head::Screen) - dense.step_mb(&Window::chain(2), LOOKUP, Head::Screen);
+    assert_eq!((fig(row, 1), fig(row / M.bandwidth_gb_s, 2), fig(row / M.bandwidth_gb_s / per_token, 3)), ("35.0".into(), "0.16".into(), "0.017".into()));
+}
+
+#[test]
+fn section_2_3_the_economic_k() {
+    // Per-draft acceptance, then the K that maximises tok/s with its tokens per step, its step
+    // and its tok/s; then the same at TP = 2.
+    let want = [
+        ["0.50", "2", "1.75", "17.61", "99.4", "2", "157.4"],
+        ["0.60", "3", "2.18", "19.12", "113.8", "3", "181.8"],
+        ["0.70", "4", "2.77", "20.50", "135.3", "5", "217.9"],
+        ["0.80", "7", "4.16", "24.05", "173.0", "7", "280.6"],
+        ["0.90", "7", "5.70", "24.05", "236.8", "7", "384.1"],
+        ["0.95", "7", "6.73", "24.05", "279.9", "7", "453.9"],
+    ];
+    for want in want {
+        let a: f64 = want[0].parse().unwrap();
+        let path: Vec<f32> = (1..=12).map(|k| a.powi(k) as f32).collect();
+        let (k, rate) = M.best_prefix(&path, LOOKUP, Head::Screen);
+        let tp2 = (0..=7usize)
+            .map(|k| (k, chain_tokens_per_step(&vec![a; k]) * 1e3 / M.tp2_step_ms(&Window::chain(k), LOOKUP, Head::Screen, &LINK)))
+            .fold((0, 0.0), |best, x| if x.1 > best.1 { x } else { best });
+        let got = [
+            fig(a, 2),
+            k.to_string(),
+            fig(chain_tokens_per_step(&vec![a; k]), 2),
+            fig(M.step_ms(&Window::chain(k), LOOKUP, Head::Screen), 2),
+            fig(rate, 1),
+            tp2.0.to_string(),
+            fig(tp2.1, 1),
+        ];
+        assert_eq!(got, want);
+    }
+    // Rows that cost no routed experts, in kernels that take 16 rows per launch: K grows to what
+    // the mission calls the dense range. With routed experts the same kernels move K only where
+    // nearly every draft is accepted.
+    let dense = StepModel { shape: ModelShape { moe_blocks: 0.0, ..NEMOCHONK }, rows_per_launch: 16.0, ..M };
+    let wide = StepModel { rows_per_launch: 16.0, ..M };
+    let best = |m: &StepModel, a: f64| m.best_prefix(&(1..=15).map(|k| a.powi(k) as f32).collect::<Vec<_>>(), LOOKUP, Head::Screen);
+    assert_eq!([0.5, 0.6, 0.7, 0.8].map(|a| best(&dense, a).0), [5, 6, 9, 13]);
+    assert_eq!([0.5, 0.6, 0.7, 0.8].map(|a| best(&wide, a).0), [2, 3, 4, 7]);
+    assert_eq!((best(&wide, 0.9).0, fig(best(&wide, 0.9).1, 1)), (15, "268.4".into()));
+}
+
+#[test]
+fn section_2_4_windows_that_keep_the_mtp_drafter() {
+    // Rows, MB, ms, ms at TP = 2, with the two draft steps of version 1 in the step.
+    let want = [["3", "4049.7", "19.31", "12.18"], ["4", "4388.6", "20.82", "13.03"], ["6", "4988.5", "23.49", "14.56"], ["8", "5499.5", "25.76", "15.90"]];
+    for want in want {
+        let rows: usize = want[0].parse().unwrap();
+        let w = Window::chain(rows - 1);
+        let c = M.cost(&w, MTP, Head::Screen);
+        assert_eq!(c.launches, 526.0);
+        assert_eq!(
+            [rows.to_string(), fig(c.total_mb(), 1), fig(M.step_ms(&w, MTP, Head::Screen), 2), fig(M.tp2_step_ms(&w, MTP, Head::Screen, &LINK), 2)],
+            want
+        );
+    }
+    // The drafter itself, in a 3-row step.
+    let three = Window::chain(2);
+    assert_eq!(fig(M.step_ms(&three, MTP, Head::Screen) - M.step_ms(&three, LOOKUP, Head::Screen), 2), "1.70");
+}
+
+/// The candidates of a two-step drafter: the three best tokens after row 0 and after its best draft.
+fn two_step_candidates(b: &mut TreeBuilder, rank_accept: &[f32; 3]) {
+    b.begin(0);
+    let mut spine = b.root();
+    for depth in 0..2u32 {
+        let mut best = None;
+        for (rank, &conf) in rank_accept.iter().enumerate() {
+            let node = b.add_child(spine, 10 * depth + rank as u32 + 1, conf, Sources::MTP);
+            if rank == 0 {
+                best = node;
+            }
+        }
+        spine = best.expect("the builder has room");
+    }
+}
+
+#[test]
+fn section_4_3_three_ways_to_spend_rows() {
+    // Acceptance of the drafter's first, second and third candidate; then rows, jumps, tokens per
+    // step, ms and tok/s of the chain of version 1, of a fixed comb and of the economic prefix.
+    let want = [
+        ([0.68f32, 0.12, 0.05], [["3", "0", "2.14", "19.31", "110.9"], ["5", "2", "2.34", "22.43", "104.5"], ["3", "0", "2.14", "19.31", "110.9"]]),
+        ([0.5, 0.25, 0.1], [["3", "0", "1.75", "19.31", "90.6"], ["5", "2", "2.12", "22.43", "94.7"], ["4", "1", "2.00", "20.93", "95.5"]]),
+        ([0.4, 0.3, 0.15], [["3", "0", "1.56", "19.31", "80.8"], ["5", "2", "1.98", "22.43", "88.3"], ["5", "2", "2.01", "22.43", "89.6"]]),
+    ];
+    let mut b = TreeBuilder::new(16);
+    let mut tree = DraftTree::new(0);
+    let comb = TreeShape::comb(2, 2).unwrap();
+    let rate = |tree: &DraftTree| (1.0 + tree.expected_accepted() as f64) * 1e3 / M.step_ms(&Window::of(tree), MTP, Head::Screen);
+    let line = |tree: &DraftTree| {
+        let ms = M.step_ms(&Window::of(tree), MTP, Head::Screen);
+        let tokens = 1.0 + tree.expected_accepted() as f64;
+        [tree.rows().to_string(), tree.jumps().to_string(), fig(tokens, 2), fig(ms, 2), fig(rate(tree), 1)]
+    };
+    // What the comb and the economic prefix gain over the chain, in tok/s.
+    let mut gains = vec![];
+    for (rank_accept, want) in want {
+        two_step_candidates(&mut b, &rank_accept);
+        b.build_chain(2, &mut tree);
+        assert_eq!(line(&tree), want[0], "{rank_accept:?}, chain");
+        let chain = rate(&tree);
+        two_step_candidates(&mut b, &rank_accept);
+        b.build_static(&comb, RankBy::Confidence, &mut tree);
+        assert_eq!(line(&tree), want[1], "{rank_accept:?}, comb");
+        gains.push(fig(rate(&tree) - chain, 1));
+        // The ranked drafts that pay for their rows.
+        two_step_candidates(&mut b, &rank_accept);
+        b.rank(63, 0.0);
+        let k = M.best_ranked_prefix(&b, MTP, Head::Screen).0;
+        b.build(k, &mut tree);
+        assert_eq!(line(&tree), want[2], "{rank_accept:?}, economic prefix");
+        gains.push(fig(rate(&tree) - chain, 1));
+    }
+    assert_eq!(gains, ["-6.4", "0.0", "4.1", "4.9", "7.5", "8.8"]);
+    // What the shapes expect to accept, whatever a row costs (K = 4 and K = 8).
+    for (rank_accept, want) in [
+        ([0.68f32, 0.12, 0.05], ["1.67", "1.34", "1.67", "2.03", "1.97", "2.12"]),
+        ([0.5, 0.25, 0.1], ["0.94", "1.12", "1.12", "1.00", "1.41", "1.54"]),
+        ([0.4, 0.3, 0.15], ["0.65", "0.98", "1.01", "0.67", "1.14", "1.40"]),
+    ] {
+        let mut got = vec![];
+        for k in [4usize, 8] {
+            for shape in [TreeShape::chain(k).unwrap(), TreeShape::comb(k / 2, 2).unwrap(), TreeShape::optimal(k, &rank_accept).unwrap()] {
+                got.push(fig(shape.expected_accepted(&rank_accept) as f64, 2));
+            }
+        }
+        assert_eq!(got, want, "{rank_accept:?}");
+    }
+}
+
+#[test]
+fn section_7_what_the_seam_costs() {
+    // A state ring entry is the GDP state of all 32 mixers, recurrent state and conv window
+    // (ARCHITECTURE.md §6); the ring holds rows + 1 entries: 3, 8 and 16 rows.
+    const ENTRY: u64 = 32 * (786_432 + 101_376);
+    assert_eq!([4, 9, 17].map(|entries| entries * ENTRY), [113_639_424, 255_688_704, 482_967_552]);
+    assert_eq!([4, 9, 17].map(|entries| fig((entries * ENTRY) as f64 / 1e6, 1)), ["113.6", "255.7", "483.0"]);
+    // The step model streams the recurrent part of it per read and per write.
+    assert_eq!(fig(NEMOCHONK.gdp_state_mb, 1), fig(32.0 * 786_432.0 / 1e6, 1));
+    // The conv windows a jump reloads with the state: 32 × 101,376 B, which the step model leaves out.
+    assert_eq!(fig(32.0 * 101_376.0 / 1e6, 1), "3.2");
+    // A KV move copies the 660 B of a position in 8 DSA mixers and the MTP block.
+    assert_eq!(9 * (NEMOCHONK.kv_row_bytes as u64 + NEMOCHONK.index_key_bytes as u64), 5_940);
+    // The Groups record of 8, 16 and 64 rows, and the window record.
+    let mut c = CoRouter::new(512, 10, 64, 16).unwrap();
+    let ids: Vec<i32> = (0..640).map(|i| i % 10).collect();
+    let bytes = [8usize, 16, 64].map(|rows| {
+        c.set_routes(&ids[..rows * 10], &vec![0.316; rows * 10], rows).unwrap();
+        c.groups_bytes()
+    });
+    assert_eq!(bytes, [201_708, 202_708, 208_708]);
+    assert_eq!(std::mem::size_of::<SpkTreeWindow>(), 1_152);
+    // The host's turn against the shortest step of §2.1 (K = 0 at TP = 2), in percent: 0.42 µs of
+    // CPU measured (§9), 2.70 µs with the verification, each with one write of the control block
+    // through `spk_rt_copy` (about 4 µs as built, ARCHITECTURE.md §5.2).
+    let shortest = M.tp2_step_ms(&Window::chain(0), LOOKUP, Head::Screen, &LINK);
+    assert_eq!(fig(shortest, 2), "9.21");
+    assert_eq!([0.42e-3 + 4e-3, 2.70e-3 + 4e-3].map(|ms| fig(100.0 * ms / shortest, 2)), ["0.05", "0.07"]);
+}
+
+#[test]
+fn section_8_replays_of_the_synthetic_sequences() {
+    // One MTP draft step, on one Spark and on two: the bound on what a step with lookup drafts
+    // spends on the KV rows of the MTP block.
+    let one = ReplayConfig::new(1);
+    let two = ReplayConfig { link: Some(LINK), ..one };
+    assert_eq!([fig(one.draft_step_ms(), 2), fig(two.draft_step_ms(), 2)], ["0.85", "0.53"]);
+    // Steps, mean_a, acceptance rate, share of the steps with a lookup draft, rows per step, tok/s
+    // with the lookup drafter alone, tok/s with the MTP drafter of version 1 on the rest: with
+    // that upkeep in every step that has lookup drafts, and without it.
+    let cases = [
+        ("quoted text", synth::quoting(1, 2_000, 40, 48, 0.0), DraftPolicy::Fixed, ["422", "4.86", "0.940", "0.588", "5.11", "243.4", "262.8", "270.1"]),
+        (
+            "quoted text, one token in ten changed",
+            synth::quoting(1, 2_000, 40, 48, 0.1),
+            DraftPolicy::Fixed,
+            ["826", "2.49", "0.590", "0.361", "3.52", "140.2", "166.0", "169.4"],
+        ),
+        ("records", synth::records(2, 60, 8), DraftPolicy::Fixed, ["1733", "2.48", "0.498", "0.426", "3.98", "135.0", "155.2", "158.8"]),
+        ("records", synth::records(2, 60, 8), DraftPolicy::Economic, ["1739", "2.47", "0.535", "0.428", "3.76", "136.4", "156.9", "160.7"]),
+        ("code", synth::code(3, 600), DraftPolicy::Fixed, ["2210", "2.01", "0.170", "0.851", "6.95", "89.1", "89.0", "92.0"]),
+        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2382", "1.87", "0.394", "0.862", "3.20", "104.6", "104.2", "108.6"]),
+        ("text that does not repeat", synth::prose(4, 5_000), DraftPolicy::Fixed, ["4000", "1.00", "0.000", "0.000", "1.00", "70.5", "106.4", "106.4"]),
+    ];
+    let mtp_alone = 2.054e3 / 19.31;
+    let mut gains = vec![];
+    for (name, seq, policy, want) in cases {
+        let cfg = ReplayConfig { policy, ..ReplayConfig::new(seq.1) };
+        let rep = replay(&seq.0, &cfg).unwrap();
+        let (low, high) = (rep.blended_tok_s(19.31, 2.054, cfg.draft_step_ms()), rep.blended_tok_s(19.31, 2.054, 0.0));
+        let got = [
+            rep.steps.to_string(),
+            fig(rep.mean_a(), 2),
+            fig(rep.acceptance_rate(), 3),
+            fig(rep.coverage(), 3),
+            fig(rep.mean_rows(), 2),
+            fig(rep.tok_s(), 1),
+            fig(low, 1),
+            fig(high, 1),
+        ];
+        assert_eq!(got, want, "{name}, {policy:?}");
+        gains.push([fig(low - mtp_alone, 1), fig(high - mtp_alone, 1)]);
+    }
+    // Against the MTP drafter alone (106.4 tok/s): quoted text, with changes, records and code
+    // under the economic policy.
+    assert_eq!([&gains[0], &gains[1], &gains[3], &gains[5]], [&["156.4", "163.7"], &["59.6", "63.1"], &["50.6", "54.3"], &["-2.2", "2.3"]]);
+    // The same on two Sparks (ADR-009): steps, mean_a, rows per step, tok/s with the lookup drafter
+    // alone, tok/s with the MTP drafter on the rest (12.18 ms a step), with and without the
+    // upkeep. The economic policy cuts against the step times of two Sparks, hence its other
+    // step counts.
+    let cases = [
+        ("quoted text", synth::quoting(1, 2_000, 40, 48, 0.0), DraftPolicy::Fixed, ["422", "4.86", "5.11", "388.8", "424.0", "435.9"]),
+        (
+            "quoted text, one token in ten changed",
+            synth::quoting(1, 2_000, 40, 48, 0.1),
+            DraftPolicy::Fixed,
+            ["826", "2.49", "3.52", "221.4", "266.6", "272.3"],
+        ),
+        ("records", synth::records(2, 60, 8), DraftPolicy::Economic, ["1738", "2.48", "3.77", "216.0", "252.3", "258.3"]),
+        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2370", "1.88", "3.41", "164.0", "164.0", "170.8"]),
+        ("text that does not repeat", synth::prose(4, 5_000), DraftPolicy::Fixed, ["4000", "1.00", "1.00", "108.6", "168.6", "168.6"]),
+    ];
+    for (name, seq, policy, want) in cases {
+        let cfg = ReplayConfig { policy, link: Some(LINK), ..ReplayConfig::new(seq.1) };
+        let rep = replay(&seq.0, &cfg).unwrap();
+        let (low, high) = (rep.blended_tok_s(12.18, 2.054, cfg.draft_step_ms()), rep.blended_tok_s(12.18, 2.054, 0.0));
+        let got = [rep.steps.to_string(), fig(rep.mean_a(), 2), fig(rep.mean_rows(), 2), fig(rep.tok_s(), 1), fig(low, 1), fig(high, 1)];
+        assert_eq!(got, want, "{name}, {policy:?}, TP = 2");
+        if name == "code" {
+            // Lookup alone and the lower figure print alike here and are not the same number.
+            assert!((rep.tok_s() - low).abs() > 1e-3, "{} and {low}", rep.tok_s());
+        }
+    }
+    // How often the suffix has a match, and how often its first draft is the next token.
+    for (seq, want) in
+        [(synth::quoting(1, 2_000, 40, 48, 0.0), ["0.915", "0.972"]), (synth::records(2, 60, 8), ["0.769", "0.797"]), (synth::code(3, 600), ["0.926", "0.549"])]
+    {
+        let (matched, right, positions) = next_token_hits(&seq.0, seq.1, LookupConfig::default()).unwrap();
+        assert_eq!([fig(matched as f64 / positions as f64, 3), fig(right as f64 / matched as f64, 3)], want);
+    }
+}

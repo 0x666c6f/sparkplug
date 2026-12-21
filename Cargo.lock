@@ -866,6 +866,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-spec"
+version = "0.1.0"
+dependencies = [
+ "sparkplug-core",
+]
+
+[[package]]
 name = "sparkplug-tp"
 version = "0.1.0"
 dependencies = [

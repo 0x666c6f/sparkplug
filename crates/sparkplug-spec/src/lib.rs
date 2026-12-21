@@ -1,0 +1,81 @@
+//! sparkplug-spec: speculation beyond K = 2 and the routed-expert cost that comes with it
+//! (docs/V2_SPEC_TREE.md). A CPU reference; nothing in the engine depends on it yet.
+//!
+//! A decode step reads the dense trunk once whatever its window holds, so a longer or wider
+//! window is paid for almost entirely in routed experts: every row routes to its own experts and
+//! the step streams their union. Four modules follow from that:
+//!
+//! - [`lookup`]: the **lookup drafter**. An n-gram index over the prompt and the emitted tokens
+//!   finds the longest earlier occurrence of the current suffix and proposes what followed it. It
+//!   streams no weight, which is why it can afford long drafts on copied text.
+//! - [`tree`]: the **draft tree**. Drafts of several drafters (lookup, the MTP drafter, a block
+//!   drafter) are merged by token into one tree, the best K nodes are kept, and the tree is laid
+//!   out as the rows of a window with parent rows, position offsets and one attention bit set per
+//!   row.
+//! - [`verify`]: verification of a draft tree. Three rules, all of which emit exactly the trunk's
+//!   distribution: equality with the token sampled from the trunk (the rule of K14, any tree),
+//!   the same with Gumbel-coupled drafts, and rejection sampling against a declared draft
+//!   distribution. The result is the accepted path, the bonus token and the indices that roll the
+//!   KV arena and the GDP state ring back to it.
+//! - [`coroute`]: the **co-routing planner**. From the routes of all rows of a window in one
+//!   latent MoE it builds the `Groups` record K06 consumes (each distinct routed expert once, with
+//!   the rows it serves), counts the bytes that streams, and can hold the union under a budget by
+//!   dropping the rows that are not worth their experts.
+//!
+//! [`projection`] is the step model of SPEC.md §4 with the window as a parameter, [`replay`]
+//! measures what the lookup drafter would have drafted on a recorded token sequence, [`rng`] is
+//! the counter-based generator of the engine and [`stats`] the tests' goodness-of-fit arithmetic.
+//!
+//! **No allocation after construction.** Every structure takes its capacities when it is built;
+//! `tests/no_alloc.rs` runs each per-step entry point under a counting allocator.
+#![forbid(unsafe_code)]
+
+pub mod coroute;
+pub mod lookup;
+pub mod projection;
+pub mod replay;
+pub mod rng;
+pub mod stats;
+pub mod tree;
+pub mod verify;
+
+mod frontier;
+
+pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
+pub use lookup::{LookupConfig, LookupIndex, LookupMatch};
+pub use tree::{DraftTree, NodeId, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
+pub use verify::{Draw, Outcome, Rollback, Row, Rule, SamplingParams, StepState, TargetRows, Verifier, VerifyInput};
+
+use std::fmt;
+
+/// A token id in the model's vocabulary (as `sparkplug_core::ids::TokenId`).
+pub type TokenId = u32;
+/// An absolute position in a sequence (as `sparkplug_core::ids::Position`).
+pub type Position = u64;
+
+/// Rows a window can hold: row 0 and up to 63 drafts. One `u64` then holds a row's attention set.
+pub const MAX_ROWS: usize = 64;
+
+/// Errors of the crate. The payload is a static description: building an error allocates nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecError {
+    /// A configuration value outside its range.
+    Config(&'static str),
+    /// A fixed capacity would be exceeded.
+    Capacity(&'static str),
+    /// A draft tree that breaks one of its invariants.
+    Tree(&'static str),
+    /// Logits or candidates that do not describe the rows of the window.
+    Rows(&'static str),
+    /// A draft distribution that breaks the contract of the rejection rule.
+    Draft(&'static str),
+    /// A state ring too small for the window.
+    Ring(&'static str),
+}
+
+impl fmt::Display for SpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+impl std::error::Error for SpecError {}

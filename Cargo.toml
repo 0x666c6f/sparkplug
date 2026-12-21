@@ -9,6 +9,7 @@ members = [
     "crates/sparkplug-cli",
     "crates/sparkplug-exl3",
     "crates/sparkplug-tp",
+    "crates/sparkplug-spec",
 ]
 
 [workspace.package]
