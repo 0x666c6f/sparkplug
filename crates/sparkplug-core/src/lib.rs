@@ -19,6 +19,7 @@ pub mod state;
 pub mod telemetry;
 pub mod testing;
 pub mod tokenizer;
+pub mod tree;
 pub mod weights;
 
 pub use arch::*;

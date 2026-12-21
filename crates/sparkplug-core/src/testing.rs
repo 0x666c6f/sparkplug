@@ -11,6 +11,7 @@ use crate::error::{BackendError, StateError};
 use crate::ids::{Position, RequestId, SlotId, TokenId};
 use crate::reference::ReferenceBackend;
 use crate::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
+use crate::tree::TreeCall;
 use crate::weights::HostRegion;
 
 /// A reference backend shared between the engine and the test.
@@ -174,6 +175,12 @@ impl Backend for SharedBackend {
     fn max_window_rows(&self) -> u32 {
         self.0.lock().unwrap().max_window_rows()
     }
+    fn has_tree_kernels(&self) -> bool {
+        true
+    }
+    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        self.0.lock().unwrap().launch_tree(call)
+    }
 }
 
 impl<B: Backend> Backend for InterposedBackend<B> {
@@ -266,6 +273,12 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn max_window_rows(&self) -> u32 {
         self.inner.max_window_rows()
+    }
+    fn has_tree_kernels(&self) -> bool {
+        self.inner.has_tree_kernels()
+    }
+    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch_tree(call)
     }
 }
 

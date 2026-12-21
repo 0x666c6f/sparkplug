@@ -267,22 +267,31 @@ pub fn sample_bounded(cands: impl Iterator<Item = (TokenId, f32)> + Clone, ctl: 
 pub fn verify_commit(ctl: &mut SpkStepCtl, sampled: &[TokenId], ring_entries: u32) {
     let k = ctl.k_drafts as usize;
     assert!(sampled.len() > k);
-    let mut n_acc = 0;
-    while n_acc < k && sampled[n_acc] == ctl.window_ids[n_acc + 1] {
-        n_acc += 1;
+    let mut path: SmallVec<[usize; 8]> = SmallVec::from_slice(&[0]);
+    while path.len() <= k && sampled[path.len() - 1] == ctl.window_ids[path.len()] {
+        path.push(path.len());
     }
+    commit_path(ctl, sampled, ring_entries, &path);
+}
+
+/// The control block after a verification that accepted the window rows `path`: row 0, then the row
+/// of each accepted draft. In a chain they are rows 0, 1, 2, …; in a draft tree
+/// ([`verify_commit_tree`](crate::tree::verify_commit_tree)) any rows, each a child of the last.
+pub(crate) fn commit_path(ctl: &mut SpkStepCtl, sampled: &[TokenId], ring_entries: u32, path: &[usize]) {
     let stops = &ctl.stop_ids[..ctl.n_stop_ids as usize];
-    let mut n_emit = n_acc + 1;
+    let mut n_emit = path.len();
     let mut flags = 0;
-    if let Some(i) = sampled[..n_emit].iter().position(|t| stops.contains(t)) {
+    if let Some(i) = path.iter().position(|&r| stops.contains(&sampled[r])) {
         n_emit = i + 1;
         flags |= CTL_STOP_HIT;
     }
-    let commit = n_emit - 1;
-    ctl.n_acc = n_acc as u32;
+    let commit = path[n_emit - 1];
+    ctl.n_acc = path.len() as u32 - 1;
     ctl.n_emit = n_emit as u32;
     ctl.emit_ids = [0; 8];
-    ctl.emit_ids[..n_emit].copy_from_slice(&sampled[..n_emit]);
+    for (id, &r) in ctl.emit_ids.iter_mut().zip(&path[..n_emit]) {
+        *id = sampled[r];
+    }
     ctl.commit_row = commit as u32;
     // The head's flags of this step stand: a fault is fatal, an overflow makes the host redo the head.
     ctl.flags_out = flags | (ctl.flags_out & (CTL_NUMERIC_FAULT | CTL_SCREEN_OVERFLOW));

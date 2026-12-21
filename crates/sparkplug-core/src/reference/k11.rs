@@ -45,6 +45,12 @@ fn slot(m: &Mem, at: u64) -> Result<SpkSlotView, BackendError> {
 }
 
 pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
+    dsa_rows(m, a, None)
+}
+
+/// K11 with, for a draft tree, the window rows each row sees: bit `j` of `attend[r]` stands for the
+/// position window row `j` was appended at. Without it row `r` sees every position up to its own.
+pub(super) fn dsa_rows(m: &mut Mem, a: &SpkDsaIndexArgs, attend: Option<&[u64]>) -> Result<(), BackendError> {
     let sv = slot(m, a.slot)?;
     let l = a.kv_layer as usize;
     if l >= sv.kv_layers as usize {
@@ -96,12 +102,15 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
             let p = base + r as u64;
             let q = m.bf16(a.q_idx + (r * ih * idim * 2) as u64, ih * idim)?;
             let hw = m.f32s(a.head_w + (r * ih * 4) as u64, ih)?;
-            let visible = p as usize + 1;
-            let mut sel: Vec<i32> = if visible <= topk {
-                (0..visible as i32).collect()
+            let end = p as usize + 1;
+            // The positions the row sees, in increasing order.
+            let visible: Vec<usize> = (0..end).filter(|&s| attend.is_none_or(|t| s < base as usize || t[r] >> (s - base as usize) & 1 == 1)).collect();
+            let mut sel: Vec<i32> = if visible.len() <= topk {
+                visible.iter().map(|&s| s as i32).collect()
             } else {
-                let keys = m.read(sv.index_keys[l], visible * ikb as usize)?;
-                let mut scored: Vec<(f32, usize)> = (0..visible)
+                let keys = m.read(sv.index_keys[l], end * ikb as usize)?;
+                let mut scored: Vec<(f32, usize)> = visible
+                    .into_iter()
                     .map(|s| {
                         let rec = &keys[s * ikb as usize..(s + 1) * ikb as usize];
                         let sc = f32::from_le_bytes(rec[idim..idim + 4].try_into().unwrap());

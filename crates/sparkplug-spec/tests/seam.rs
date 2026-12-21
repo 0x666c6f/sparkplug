@@ -5,18 +5,22 @@
 //! - a weight is the one K14 computes: `exp64` and `weight`, bit for bit;
 //! - a row is sampled as `sample_rows` samples it, bit for bit;
 //! - a chain is committed as `verify_commit` commits it, field by field of the step control block;
+//! - a draft tree is described by the record the engine's tree launches read, byte for byte, and
+//!   committed as `verify_commit_tree` commits it;
 //! - routes are selected as K05 selects them and grouped into the same `Groups` bytes, by the
 //!   reference backend itself.
-use sparkplug_core::backend::{Backend, KernelCall, SpkRouterArgs, SpkStepCtl, SpkWeight, CTL_STOP_HIT, SPK_ROWS_ALL};
+use sparkplug_core::backend::{Backend, KernelCall, SpkRouterArgs, SpkStepCtl, SpkWeight, CTL_STOP_HIT, SPK_ROWS_ALL, SPK_TREE_ROOT};
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::sampler::{sample_candidates, sample_logits, verify_commit};
+use sparkplug_core::speculation::WindowShape;
+use sparkplug_core::tree::{verify_commit_tree, SpkTreeWindow, TREE_NO_ROW};
 use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 use sparkplug_spec::projection::NEMOCHONK;
 use sparkplug_spec::rng::{exp64, uniform_at, weight, SplitMix64};
-use sparkplug_spec::tree::DraftTree;
+use sparkplug_spec::tree::{self, DraftTree, SPK_TREE_WINDOW_BYTES};
 use sparkplug_spec::verify::{DenseRows, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
-use sparkplug_spec::TokenId;
+use sparkplug_spec::{TokenId, MAX_ROWS};
 
 #[test]
 fn the_variate_of_a_position_is_the_one_k14_draws() {
@@ -187,6 +191,101 @@ fn a_chain_is_committed_as_verify_commit_commits_it() {
         multi += (n > 2) as u32;
     }
     assert!(stops > 1_000 && multi > 3_000, "{stops} stops, {multi} steps of three tokens or more");
+}
+
+/// A random draft tree over few tokens, so that a walk goes deep and siblings compete.
+fn random_tree(rng: &mut SplitMix64, drafts: usize, vocab: u64) -> DraftTree {
+    let mut t = DraftTree::new(99);
+    while t.drafts() < drafts {
+        // Half the drafts continue the last row; a token its parent already has is refused.
+        let parent = if rng.below(2) == 0 { t.rows() - 1 } else { rng.below(t.rows() as u64) as usize };
+        let _ = t.push(parent, rng.below(vocab) as TokenId, 1.0, tree::Sources::OTHER);
+    }
+    t
+}
+
+/// The record of `t` as this crate writes it.
+fn record(t: &DraftTree, live: u64) -> [u8; SPK_TREE_WINDOW_BYTES] {
+    let (mut w, mut bytes) = (tree::SpkTreeWindow::zeroed(), [0xAA; SPK_TREE_WINDOW_BYTES]);
+    t.fill_window(live, &mut w);
+    assert_eq!(w.write_le(&mut bytes).unwrap(), bytes.len());
+    bytes
+}
+
+#[test]
+fn a_tree_is_described_by_the_record_the_tree_launches_read() {
+    assert_eq!((SPK_TREE_WINDOW_BYTES, MAX_ROWS, tree::NO_ROW), (SpkTreeWindow::BYTES, SpkTreeWindow::MAX_ROWS, TREE_NO_ROW));
+    let mut rng = SplitMix64(6);
+    let mut dead = 0;
+    for trial in 0..4_000usize {
+        let t = random_tree(&mut rng, trial % 64, 12);
+        // From the shape and the tokens, as the engine's crates have them, the same bytes.
+        if t.rows() <= 16 {
+            let parents: Vec<u32> = (0..t.rows()).map(|r| t.parent(r).map_or(SPK_TREE_ROOT, |p| p as u32)).collect();
+            let core = SpkTreeWindow::new(&WindowShape::from_parents(&parents).unwrap(), t.tokens()).unwrap();
+            assert!(core.to_bytes() == record(&t, u64::MAX), "trial {trial}");
+        }
+        // Up to 64 rows and with any set of live rows: a record the launches accept, and the tree it
+        // was made from.
+        let live = rng.next_u64() | rng.next_u64();
+        let core = SpkTreeWindow::from_bytes(&record(&t, live));
+        assert_eq!(core.check(), Ok(()), "trial {trial}");
+        assert_eq!((core.rows as usize, core.max_depth as usize, core.live), (t.rows(), t.max_depth(), t.close_live(live)));
+        dead += (core.live != t.all_rows()) as u32;
+        for r in 0..t.rows() {
+            assert!(core.children(r).eq(t.children(r)), "trial {trial}, row {r}");
+            let mut path = [0; MAX_ROWS];
+            let n = t.path(r, &mut path);
+            assert!(core.path(r as u32).iter().eq(path[..n].iter().map(|&r| r as u32).collect::<Vec<_>>().iter()), "trial {trial}, row {r}");
+        }
+    }
+    assert!(dead > 2_000, "{dead} records with dead rows");
+}
+
+#[test]
+fn a_tree_is_committed_as_verify_commit_tree_commits_it() {
+    const VOCAB: u64 = 4;
+    let mut rng = SplitMix64(7);
+    let (mut stops, mut cuts, mut moved, mut deep) = (0, 0, 0, 0);
+    for trial in 0..40_000u64 {
+        let k = rng.below(8) as usize;
+        let t = random_tree(&mut rng, k, VOCAB);
+        // Two rows in three sample the token of one of their children, if they have any.
+        let sampled: Vec<TokenId> = (0..=k)
+            .map(|r| match t.children(r).count() as u64 {
+                n if n > 0 && rng.below(3) > 0 => t.token(t.children(r).nth(rng.below(n) as usize).unwrap()),
+                _ => rng.below(VOCAB) as TokenId,
+            })
+            .collect();
+        let stop_ids: Vec<TokenId> = (0..rng.below(2)).map(|_| rng.below(VOCAB) as TokenId).collect();
+        let live = if trial % 4 == 0 { rng.next_u64() } else { u64::MAX };
+        let ring_entries = k as u32 + 2 + rng.below(3) as u32;
+        let (position, ring_base) = (rng.next_u64() >> 24, rng.below(ring_entries as u64) as u32);
+
+        let mut ctl = SpkStepCtl { position, rows: k as u32 + 1, k_drafts: k as u32, ring_base, n_stop_ids: stop_ids.len() as u32, ..SpkStepCtl::default() };
+        ctl.window_ids[..=k].copy_from_slice(t.tokens());
+        ctl.stop_ids[..stop_ids.len()].copy_from_slice(&stop_ids);
+        let rec = SpkTreeWindow::from_bytes(&record(&t, live));
+        verify_commit_tree(&mut ctl, &rec, &sampled, ring_entries);
+
+        let state = StepState { position, ring_base, ring_entries, checkpoint_grid: 64 };
+        let input = VerifyInput { params: SamplingParams::greedy(), rule: Rule::Equality, stop_ids: &stop_ids, max_emit: 8, live, state };
+        let out = Verifier::commit(&t, &sampled, &input).unwrap();
+        assert_eq!(out.emitted(), &ctl.emit_ids[..ctl.n_emit as usize], "trial {trial}");
+        assert_eq!((out.rollback.commit_row as u32, out.rollback.position, out.rollback.context_len), (ctl.commit_row, ctl.position, ctl.context_len));
+        assert_eq!((out.rollback.ring_base, out.rollback.prev_position, out.rollback.prev_ring_base), (ctl.ring_base, ctl.prev_position, ctl.prev_ring_base));
+        assert_eq!((out.bonus(), out.stop_hit), (ctl.window_ids[0], ctl.flags_out & CTL_STOP_HIT != 0));
+        assert!(out.path().iter().map(|&r| r as u32).eq(rec.path(ctl.commit_row).iter().copied()));
+        assert!(out.rollback.moves().iter().map(|m| (m.src as u32, m.dst as u32)).eq(rec.moves(ctl.commit_row)));
+        if !out.stop_hit {
+            assert_eq!(out.accepted() as u32, ctl.n_acc);
+        }
+        stops += out.stop_hit as u32;
+        cuts += out.live_cut as u32;
+        moved += !out.rollback.moves().is_empty() as u32;
+        deep += (out.n_emit() > 3) as u32;
+    }
+    assert!(stops > 5_000 && cuts > 1_000 && moved > 5_000 && deep > 1_000, "{stops} stops, {cuts} dead rows met, {moved} paths moved, {deep} deep ones");
 }
 
 /// Runs K05 of the reference backend on router logits and returns `(ids, weights, Groups bytes)`.

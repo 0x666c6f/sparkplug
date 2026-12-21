@@ -450,7 +450,9 @@ impl Iterator for Children<'_> {
 
 /// The window of one decode step as kernels would read it: the tree-shaped counterpart of
 /// `window_ids` and `rows` in `SpkStepCtl` (ARCHITECTURE.md §5.3). 1,152 bytes, nine lines of
-/// 128; fixed layout, little-endian. A proposal: no kernel reads it yet (docs/V2_SPEC_TREE.md §7).
+/// 128; fixed layout, little-endian. The tree launches of the engine read it
+/// (`sparkplug_core::tree`, docs/V2_SPEC_TREE.md §7.5); the reference backend has them, the CUDA
+/// backend not yet.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpkTreeWindow {
