@@ -3,8 +3,10 @@
 //!
 //! | Lever | Module | Entry point | What the CPU side here is |
 //! |---|---|---|---|
+//! | L1 Q2 screen for the draft head | [`l1_draft_screen`] | `spk_m2_draft_head_screen` | builder of the Q2 copy, the screen rule |
 //! | L2 sparse-W2 copy of the drafter's experts | [`l2_sparse_w2`] | `spk_m2_mxfp4_w2_sparse` | layout, builder, segmented sum |
 //! | L3 factor commit of the GDP state ring | [`l3_factor_commit`] | `spk_m2_gdp_decode_factor`, `spk_m2_gdp_materialize` | factor record, replay, ring protocol |
+pub mod l1_draft_screen;
 pub mod l2_sparse_w2;
 pub mod l3_factor_commit;
 
