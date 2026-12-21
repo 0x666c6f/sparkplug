@@ -7,7 +7,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, GenerateRequest};
 
-use super::target::{self, BENCH_PROMPT};
+use super::target;
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, OK, USAGE};
 use crate::model::{self, PoolArgs};
@@ -93,7 +93,7 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
     let pool = PoolArgs { profile: true, ..PoolArgs::single() };
     let m = model::open_ready(&artifact, &a.engine, &pool)?;
     let profile = m.profile.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "bench --suite kernels measures the CUDA backend"))?;
-    let text = a.prompt.clone().unwrap_or_else(|| BENCH_PROMPT.to_string());
+    let (text, _) = target::bench_prompt(&a)?;
     let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
     let mut out = std::io::stdout().lock();
     let _ = writeln!(

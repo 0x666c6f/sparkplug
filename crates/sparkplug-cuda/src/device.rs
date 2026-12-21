@@ -27,11 +27,20 @@ fn status(s: SpkStatus, what: &str) -> Result<(), BackendError> {
     }
 }
 
+/// Launcher calls in the first part of a captured graph (`Device::captured_call`). The trunk's
+/// first block is about that many calls, and well over the time the host needs to submit the
+/// rest of a step.
+pub const HEAD_PART_CALLS: u32 = 16;
+
 pub struct Device {
     rt: *mut SpkRt,
     caps: DeviceCaps,
     info: SpkDeviceInfo,
-    graphs: Vec<*mut SpkGraph>,
+    /// Every graph `end_graph` returned, as the parts its capture was cut into (in launch order).
+    graphs: Vec<Vec<*mut SpkGraph>>,
+    /// The capture in progress: the parts it has finished and the launcher calls of the current
+    /// part. `None` outside a capture.
+    capture: Option<(Vec<*mut SpkGraph>, u32)>,
     /// Host addresses registered by `adopt` and not yet released: unregistered on drop, so a
     /// later registration of the same addresses (a new store in memory the allocator reuses)
     /// does not find them "already mapped".
@@ -57,10 +66,10 @@ impl Device {
         // SAFETY: `rt` is a valid out pointer.
         status(unsafe { ffi::spk_rt_create(0, &mut rt) }, "spk_rt_create")?;
         let name = String::from_utf8_lossy(&info.name).trim_end_matches('\0').to_string();
-        // The drafter's program runs on the device (K02 PAIR, K11 packed norms and offsets); the Q2
-        // screen of K13 and K14's draws do not yet.
+        // The drafter's program runs on the device (K02 PAIR, K11 packed norms and offsets), and
+        // K14 draws; the Q2 screen of K13 does not yet.
         let caps = DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: true, mtp_drafter: true, head_screen: false };
-        Ok(Device { rt, caps, info, graphs: vec![], adopted: vec![], host_of: BTreeMap::new(), probe_blocks: 0, host_visible: false })
+        Ok(Device { rt, caps, info, graphs: vec![], capture: None, adopted: vec![], host_of: BTreeMap::new(), probe_blocks: 0, host_visible: false })
     }
 
     pub fn info(&self) -> &SpkDeviceInfo {
@@ -156,7 +165,8 @@ impl Device {
                 KernelCall::SampleVerify(a) => ffi::spk_k_sample_verify(rt, a),
             }
         };
-        self.check(s, call.family())
+        self.check(s, call.family())?;
+        self.captured_call()
     }
 
     /// One M2 entry point (`step_graph::ffi`), checked like a launcher call.
@@ -164,7 +174,29 @@ impl Device {
         // SAFETY: `rt` is live; the pointers inside the call are device addresses from this
         // runtime or adopted regions, as for `launch`.
         let s = unsafe { crate::step_graph::ffi::launch(self.rt, call) };
-        self.check(s, call.name())
+        self.check(s, call.name())?;
+        self.captured_call()
+    }
+
+    /// Counts a launcher call of the capture in progress, and cuts the capture after the first
+    /// [`HEAD_PART_CALLS`] of them: `cudaGraphLaunch` costs about 0.6 µs per node on the host
+    /// before the device starts, so a step graph of 430 kernels left the device idle for
+    /// 260 µs. Launched as a short head and the rest, the device runs the head while the host
+    /// submits the rest.
+    fn captured_call(&mut self) -> Result<(), BackendError> {
+        let Some((parts, calls)) = &mut self.capture else { return Ok(()) };
+        *calls += 1;
+        if !parts.is_empty() || *calls < HEAD_PART_CALLS {
+            return Ok(());
+        }
+        let mut g = std::ptr::null_mut();
+        // SAFETY: a capture is open on `rt`; valid out pointer.
+        self.check(unsafe { ffi::spk_rt_graph_end(self.rt, &mut g) }, "spk_rt_graph_end")?;
+        let Some((parts, calls)) = &mut self.capture else { unreachable!("checked above") };
+        parts.push(g);
+        *calls = 0;
+        // SAFETY: `rt` is live and no capture is open.
+        self.check(unsafe { ffi::spk_rt_graph_begin(self.rt) }, "spk_rt_graph_begin")
     }
 
     /// `spk_m2_sample_weights`: the weights K14 gives the `n` f32 logits at `logits`, at
@@ -177,21 +209,35 @@ impl Device {
 
     pub fn begin_graph(&mut self) -> Result<(), BackendError> {
         // SAFETY: `rt` is live.
-        self.check(unsafe { ffi::spk_rt_graph_begin(self.rt) }, "spk_rt_graph_begin")
+        self.check(unsafe { ffi::spk_rt_graph_begin(self.rt) }, "spk_rt_graph_begin")?;
+        self.capture = Some((vec![], 0));
+        Ok(())
     }
 
     pub fn end_graph(&mut self) -> Result<GraphId, BackendError> {
+        let (mut parts, _) = self.capture.take().unwrap_or_default();
         let mut g = std::ptr::null_mut();
         // SAFETY: valid out pointer.
-        self.check(unsafe { ffi::spk_rt_graph_end(self.rt, &mut g) }, "spk_rt_graph_end")?;
-        self.graphs.push(g);
+        let ended = self.check(unsafe { ffi::spk_rt_graph_end(self.rt, &mut g) }, "spk_rt_graph_end");
+        if let Err(e) = ended {
+            for p in parts {
+                // SAFETY: each part came from `spk_rt_graph_end` on this runtime.
+                unsafe { ffi::spk_rt_graph_destroy(self.rt, p) };
+            }
+            return Err(e);
+        }
+        parts.push(g);
+        self.graphs.push(parts);
         Ok(GraphId(self.graphs.len() as u32 - 1))
     }
 
     pub fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
-        let gp = *self.graphs.get(g.0 as usize).ok_or_else(|| BackendError::Invalid(format!("unknown graph {}", g.0)))?;
-        // SAFETY: `gp` came from `end_graph` on this runtime.
-        self.check(unsafe { ffi::spk_rt_graph_launch(self.rt, gp) }, "spk_rt_graph_launch")
+        let parts = self.graphs.get(g.0 as usize).ok_or_else(|| BackendError::Invalid(format!("unknown graph {}", g.0)))?;
+        for &gp in parts {
+            // SAFETY: `gp` came from `end_graph` on this runtime.
+            self.check(unsafe { ffi::spk_rt_graph_launch(self.rt, gp) }, "spk_rt_graph_launch")?;
+        }
+        Ok(())
     }
 
     pub fn sync(&mut self) -> Result<(), BackendError> {
@@ -272,8 +318,9 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        for g in self.graphs.drain(..) {
-            // SAFETY: each graph came from `end_graph` on this runtime.
+        let open = self.capture.take().map(|(parts, _)| parts).unwrap_or_default();
+        for g in self.graphs.drain(..).flatten().chain(open) {
+            // SAFETY: each part came from `spk_rt_graph_end` on this runtime.
             unsafe { ffi::spk_rt_graph_destroy(self.rt, g) };
         }
         for addr in self.adopted.drain(..) {
