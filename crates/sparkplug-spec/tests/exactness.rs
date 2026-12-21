@@ -54,31 +54,30 @@ fn kept(logits: &[f32; V], p: &SamplingParams) -> [f64; V] {
         out[order[0]] = 1.0;
         return out;
     }
+    // K14's rule (sparkplug_core::sampler::{kept_candidates, draw}), written out independently:
+    // weights relative to the best token; `min_p` keeps the weights of at least `min_p`; `top_k`
+    // the first k of those; `top_p` the shortest prefix reaching `top_p` of what `top_k` kept.
     let w: Vec<f64> = order.iter().map(|&i| ((logits[i] as f64 - logits[order[0]] as f64) / p.temperature as f64).exp()).collect();
-    let z: f64 = w.iter().sum();
-    let probs: Vec<f64> = w.iter().map(|x| x / z).collect();
-    let mut keep = V;
-    if p.min_p > 0.0 {
-        keep = keep.min(probs.iter().take_while(|&&x| x >= p.min_p as f64 * probs[0]).count().max(1));
-    }
+    let mut keep = if p.min_p > 0.0 { w.iter().take_while(|&&x| x >= p.min_p as f64).count().max(1) } else { V };
     if p.top_k > 0 {
         keep = keep.min(p.top_k as usize);
     }
     if p.top_p < 1.0 {
+        let bound = p.top_p as f64 * w[..keep].iter().sum::<f64>();
         let mut cum = 0.0;
         let mut n = 0;
-        for &x in &probs[..keep] {
+        for &x in &w[..keep] {
             n += 1;
             cum += x;
-            if cum >= p.top_p as f64 {
+            if cum >= bound {
                 break;
             }
         }
         keep = n;
     }
-    let z2: f64 = probs[..keep].iter().sum();
+    let z: f64 = w[..keep].iter().sum();
     for i in 0..keep {
-        out[order[i]] = probs[i] / z2;
+        out[order[i]] = w[i] / z;
     }
     out
 }

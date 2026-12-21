@@ -22,7 +22,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use crate::rng::{gumbel, uniform53, uniform_at, STREAM_ACCEPT, STREAM_DRAFT, STREAM_RESIDUAL};
+use crate::rng::{gumbel, uniform53, uniform_at, weight, STREAM_ACCEPT, STREAM_DRAFT, STREAM_RESIDUAL};
 use crate::tree::DraftTree;
 use crate::{Position, SpecError, TokenId, MAX_ROWS};
 
@@ -536,47 +536,57 @@ impl Verifier {
         best.0
     }
 
-    /// Sorts the loaded candidates by decreasing logit (ties to the lower id), fills `p` with
-    /// `softmax(logit ÷ T)` and returns how many candidates `min_p`, `top_k` and `top_p` keep and
-    /// their mass. The arithmetic and its order are those of `sparkplug_core::sampler`.
+    /// What K14 draws from at temperature `T > 0`, as `sparkplug_core::sampler::{kept_candidates,
+    /// draw}` compute it: every candidate gets the weight `exp64(logit ÷ T − best ÷ T)`, `min_p`
+    /// keeps those of weight at least `min_p` (that is `p ≥ min_p·p_max`; all at `min_p = 0`), and
+    /// the kept candidates are sorted by decreasing logit, ties to the lower id. `top_k` keeps the
+    /// first k, `top_p` the shortest prefix whose weight reaches `top_p` of the weight `top_k`
+    /// left. Leaves the kept candidates in `c` and their weights in `p`, and returns how many the
+    /// draw is over and the sum of their weights, added front to back as K14 adds them.
     fn distribution(&mut self, params: &SamplingParams) -> (usize, f64) {
-        self.c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
         let t = params.temperature;
-        let m = self.c[0].1 / t;
+        let mut best = f32::NEG_INFINITY;
+        for c in &self.c {
+            best = best.max(c.1);
+        }
+        let m = best / t;
+        // Each candidate on its own weight, as K14 filters them; the best one weighs exp64(0) = 1.
+        let mut n = 0;
+        for i in 0..self.c.len() {
+            let c = self.c[i];
+            if params.min_p <= 0.0 || weight(c.1, t, m) >= params.min_p as f64 {
+                self.c[n] = c;
+                n += 1;
+            }
+        }
+        self.c.truncate(n);
+        self.c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
         self.p.clear();
-        let mut z = 0.0f64;
-        for x in &self.c {
-            let v = ((x.1 / t - m) as f64).exp();
-            z += v;
-            self.p.push(v);
-        }
-        for v in &mut self.p {
-            *v /= z;
-        }
+        self.p.extend(self.c.iter().map(|c| weight(c.1, t, m)));
+        let sum = |p: &[f64]| {
+            let mut z = 0.0f64;
+            for &v in p {
+                z += v;
+            }
+            z
+        };
         let mut keep = self.p.len();
-        if params.min_p > 0.0 {
-            let thr = params.min_p as f64 * self.p[0];
-            keep = keep.min(self.p.iter().take_while(|&&v| v >= thr).count().max(1));
-        }
         if params.top_k > 0 {
             keep = keep.min(params.top_k as usize);
         }
         if params.top_p < 1.0 {
+            let bound = params.top_p as f64 * sum(&self.p[..keep]);
             let (mut cum, mut n) = (0.0f64, 0usize);
             for &v in &self.p[..keep] {
                 n += 1;
                 cum += v;
-                if cum >= params.top_p as f64 {
+                if cum >= bound {
                     break;
                 }
             }
             keep = n.max(1);
         }
-        let mut z2 = 0.0f64;
-        for &v in &self.p[..keep] {
-            z2 += v;
-        }
-        (keep, z2)
+        (keep, sum(&self.p[..keep]))
     }
 
     fn sample_loaded(&mut self, params: &SamplingParams, position: Position) -> TokenId {
