@@ -133,6 +133,10 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
         }
         return device_suite(a);
     }
+    if matches!(a.suite, Suite::Exactness) {
+        // The gate's protocol: the full head. Set before `config` so the report says what ran.
+        a.engine.no_head_screen = true;
+    }
     let (started, t0) = (SystemTime::now(), Instant::now());
     let config = config(&a);
     let mut sections: Vec<Section> = vec![];
@@ -149,8 +153,6 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
             if a.url.is_some() {
                 return Err(Fail::new(USAGE, "bench --suite exactness is local only: it compares K = 0 and K = 2 on one engine"));
             }
-            // The gate's protocol: the full head.
-            a.engine.no_head_screen = true;
             emit(exactness::run(&a)?)
         }
         _ => {
