@@ -102,22 +102,32 @@ __device__ __forceinline__ uint64_t dsa_base(const DsaP& p) { return p.from_ctl 
 __global__ void __launch_bounds__(256) k_dsa_dots(DsaP p) {
   extern __shared__ uint32_t xs[];   /* the row's activations as BF16 pairs */
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
-  const uint32_t r = p.commit ? p.ctl->commit_row : p.first + blockIdx.y;
-  if (r >= p.rows) return;
   const uint32_t nout = p.idim + p.ih, d = p.d, chunks = d / 64u;
   const uint32_t o = blockIdx.x * 8u + warp;
+  /* The warp's weight row into L2 before the wait for the activations (common.cuh). */
+  if (o < nout) spk_prefetch_l2(p.wkp + (uint64_t)o * d, (uint64_t)d * 2u, lane, 32u);
+  spk_pdl_entry();
+  const uint32_t r = p.commit ? p.ctl->commit_row : p.first + blockIdx.y;
+  if (r >= p.rows) return;
   const uint32_t* w = (const uint32_t*)(p.wkp + (uint64_t)(o < nout ? o : 0u) * d) + lane;
-  uint32_t wn = o < nout ? __ldg(w) : 0u;   /* on its way while the block stages x */
   const uint32_t* xr = (const uint32_t*)(p.x + (uint64_t)r * d);
   for (uint32_t i = tid; i < d / 2u; i += 256u) xs[i] = xr[i];
   __syncthreads();
   if (o >= nout) return;
+  /* Eight lines in flight at a time; the sums run in chunk order as before. */
   float s0 = 0.0f, s1 = 0.0f;
-  for (uint32_t c = 0; c < chunks; c++) {
-    const uint32_t wv = wn, xv = xs[c * 32u + lane];
-    if (c + 1u < chunks) wn = __ldg(w + (c + 1u) * 32u);
-    s0 = __fadd_rn(s0, __fmul_rn(bf16_to_f32((uint16_t)wv), bf16_to_f32((uint16_t)xv)));
-    s1 = __fadd_rn(s1, __fmul_rn(bf16_to_f32((uint16_t)(wv >> 16)), bf16_to_f32((uint16_t)(xv >> 16))));
+  for (uint32_t c0 = 0; c0 < chunks; c0 += 8u) {
+    uint32_t wv[8];
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; i++) wv[i] = c0 + i < chunks ? __ldg(w + (c0 + i) * 32u) : 0u;
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; i++) {
+      if (c0 + i < chunks) {
+        const uint32_t xv = xs[(c0 + i) * 32u + lane];
+        s0 = __fadd_rn(s0, __fmul_rn(bf16_to_f32((uint16_t)wv[i]), bf16_to_f32((uint16_t)xv)));
+        s1 = __fadd_rn(s1, __fmul_rn(bf16_to_f32((uint16_t)(wv[i] >> 16)), bf16_to_f32((uint16_t)(xv >> 16))));
+      }
+    }
   }
   const float v = warp_add(__fadd_rn(s0, s1));
   if (lane == 0) p.scores[(uint64_t)blockIdx.y * nout + o] = v;
@@ -125,6 +135,7 @@ __global__ void __launch_bounds__(256) k_dsa_dots(DsaP p) {
 
 /* K11 append: one block per row of the group. */
 __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
+  spk_pdl_entry();
   __shared__ float kw[kMaxIdx];   /* the outputs of wk_wp · x: idim + ih ≤ 256 */
   __shared__ float red[8][5];   /* per warp: |k| max, |v| max, Σx, Σ(x − mean)², |key| max */
   __shared__ float stat[2];
@@ -237,12 +248,16 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
 
 /* K11 top-k, scoring: score[row, s] = Σ_h w'[h] · relu(q_idx[h] · key[s]) for every visible
  * position of the rows of this group that select (more than topk positions visible). Blocks take
- * (row, `span` positions) items in turn, so the grid does not depend on the context length, which
- * the launcher cannot read. An item's key records are contiguous: the block copies them into
- * shared memory with whole-line loads (M1_NOTES.md §5.2) and each thread scores its position from
- * there, in the reference's order. Shared: q[heads][idim] (static) | keys[span][idim + 4]. */
+ * (R rows, `span` positions) items in turn, so the grid does not depend on the context length,
+ * which the launcher cannot read. An item's key records are contiguous: the block copies them into
+ * shared memory with whole-line loads (M1_NOTES.md §5.2) and each thread scores its position for
+ * the R rows from there, in the reference's order for each (row, head). Neighbouring rows see the
+ * same keys, so a copy serves R rows, and a thread keeps R · heads independent sums: one chain per
+ * thread left the scan bound by the latency of its adds. Shared: keys[span][idim + 4] |
+ * q[R][heads][idim]. */
+template <uint32_t R>
 __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
-  __shared__ float q[kMaxIdxHeads * kMaxIdx];
+  spk_pdl_entry();
   extern __shared__ uint32_t keysm[];
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
   const uint64_t base = dsa_base(p);
@@ -251,18 +266,36 @@ __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
   const SpkSlotView* sv = p.slot;
   const uint64_t cap = sv->capacity_tokens;
   const uint8_t* keys = (const uint8_t*)sv->index_keys[p.kv_layer];
-  const uint32_t ikb = p.idim + 4u, span = p.span;
+  const uint32_t ikb = p.idim + 4u, span = p.span, ih = p.ih, idim = p.idim;
+  float* q = (float*)(keysm + span * (ikb / 4u));
+  const uint32_t nq = (nrows + R - 1u) / R;
   const uint64_t chunks = (base + r0 + nrows + span - 1u) / span;
-  for (uint64_t item = blockIdx.x; item < nrows * chunks; item += gridDim.x) {
-    const uint32_t gr = (uint32_t)(item / chunks);
+  uint32_t staged = 0xFFFFFFFFu;
+  for (uint64_t item = blockIdx.x; item < nq * chunks; item += gridDim.x) {
+    const uint32_t gq = (uint32_t)(item / chunks);
     const uint64_t c0 = (item % chunks) * span;
-    const uint32_t r = r0 + gr;
-    const uint64_t visible = base + r + 1u;
-    if (visible <= p.topk || visible > p.stride || visible > cap || c0 >= visible) continue;
-    const uint16_t* qr = p.q_idx + (uint64_t)r * p.ih * p.idim;
-    for (uint32_t i = tid; i < p.ih * p.idim; i += 256u) q[i] = bf16_to_f32(qr[i]);
+    const uint32_t ra = r0 + gq * R, nr = r0 + nrows - ra < R ? r0 + nrows - ra : R;
+    /* Positions the item's first row sees, in 64 bits from the start (a 32-bit row index added to
+     * the base trips the uniform-LEA tripwire of build.rs). */
+    const uint64_t vis0 = base + (uint64_t)r0 + (uint64_t)gq * R + 1u;
+    /* Rows of the item that score positions of this span; the last one sees the most. */
+    uint32_t live = 0u;
+#pragma unroll
+    for (uint32_t k = 0; k < R; k++) {
+      const uint64_t visible = vis0 + k;
+      if (k < nr && ra + k < p.rows && visible > p.topk && visible <= p.stride && visible <= cap && c0 < visible) live |= 1u << k;
+    }
+    if (live == 0u) continue;
+    const uint64_t vmax = vis0 + (31u - __clz(live));
+    if (gq != staged) {
+      for (uint32_t i = tid; i < R * ih * idim; i += 256u) {
+        const uint32_t k = i / (ih * idim);
+        q[i] = k < nr ? bf16_to_f32(p.q_idx[(uint64_t)(ra + k) * ih * idim + i % (ih * idim)]) : 0.0f;
+      }
+      staged = gq;
+    }
     /* The item's key records, line by line; the copy starts the first record at offset 0. */
-    const uint32_t n = visible - c0 < span ? (uint32_t)(visible - c0) : span, bytes = n * ikb;
+    const uint32_t n = vmax - c0 < span ? (uint32_t)(vmax - c0) : span, bytes = n * ikb;
     const uintptr_t a = (uintptr_t)(keys + c0 * ikb), a0 = a & ~(uintptr_t)127u;
     const uint32_t o = (uint32_t)(a - a0), nl = (o + bytes + 127u) >> 7;
     for (uint32_t l = warp; l < nl; l += 8u) {
@@ -273,22 +306,39 @@ __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
     __syncthreads();
     if (tid < n) {
       const uint32_t* rec = keysm + tid * (ikb / 4u);
-      const float sc = __uint_as_float(rec[p.idim / 4u]);
-      float acc[kMaxIdxHeads];
+      const float sc = __uint_as_float(rec[idim / 4u]);
+      float acc[R][kMaxIdxHeads];
 #pragma unroll
-      for (uint32_t h = 0; h < kMaxIdxHeads; h++) acc[h] = 0.0f;
-      for (uint32_t i = 0; i < p.idim; i += 4u) {
+      for (uint32_t k = 0; k < R; k++)
+#pragma unroll
+        for (uint32_t h = 0; h < kMaxIdxHeads; h++) acc[k][h] = 0.0f;
+      for (uint32_t i = 0; i < idim; i += 4u) {
         const uint32_t w = rec[i / 4u];
+        float kv[4];
 #pragma unroll
-        for (uint32_t b = 0; b < 4u; b++) {
-          const float kv = __fmul_rn(e4m3_to_f32((w >> (8u * b)) & 255u), sc);
-          for (uint32_t h = 0; h < p.ih; h++) acc[h] = __fadd_rn(acc[h], __fmul_rn(q[h * p.idim + i + b], kv));
+        for (uint32_t b = 0; b < 4u; b++) kv[b] = __fmul_rn(e4m3_to_f32((w >> (8u * b)) & 255u), sc);
+#pragma unroll
+        for (uint32_t k = 0; k < R; k++) {
+#pragma unroll
+          for (uint32_t h = 0; h < kMaxIdxHeads; h++) {
+            if (h < ih) {
+              const float4 qv = *(const float4*)(q + (k * ih + h) * idim + i);
+              acc[k][h] = __fadd_rn(acc[k][h], __fmul_rn(qv.x, kv[0]));
+              acc[k][h] = __fadd_rn(acc[k][h], __fmul_rn(qv.y, kv[1]));
+              acc[k][h] = __fadd_rn(acc[k][h], __fmul_rn(qv.z, kv[2]));
+              acc[k][h] = __fadd_rn(acc[k][h], __fmul_rn(qv.w, kv[3]));
+            }
+          }
         }
       }
-      const float* hw = p.head_w + (uint64_t)r * p.ih;
-      float score = 0.0f;
-      for (uint32_t h = 0; h < p.ih; h++) score = __fadd_rn(score, __fmul_rn(hw[h], fmaxf(acc[h], 0.0f)));
-      p.scores[(uint64_t)gr * p.stride + c0 + tid] = score;
+#pragma unroll
+      for (uint32_t k = 0; k < R; k++) {
+        if (!((live >> k) & 1u) || c0 + tid >= vis0 + k) continue;
+        const float* hw = p.head_w + (uint64_t)(ra + k) * ih;
+        float score = 0.0f;
+        for (uint32_t h = 0; h < ih; h++) score = __fadd_rn(score, __fmul_rn(hw[h], fmaxf(acc[k][h], 0.0f)));
+        p.scores[(uint64_t)(ra + k - r0) * p.stride + c0 + tid] = score;
+      }
     }
     __syncthreads();
   }
@@ -305,6 +355,7 @@ __device__ __forceinline__ uint32_t okey(float v) {
 /* K11 top-k, selection: one block per row. Radix select of the topk-th highest score, then a
  * compaction in position order; among equal scores at the threshold the highest positions win. */
 __global__ void __launch_bounds__(256) k_dsa_select(DsaP p) {
+  spk_pdl_entry();
   __shared__ uint32_t hist[256];
   __shared__ uint32_t wcnt[8][2];
   __shared__ uint32_t pick[3];
@@ -426,6 +477,7 @@ __host__ __device__ __forceinline__ uint32_t smqa_row_floats(uint32_t heads, uin
  * KV row arrays are 4-byte aligned (they are allocations); a line that holds a row's first or
  * last bytes lies in the same page as those bytes, so whole-line loads stay inside the mapping. */
 __global__ void __launch_bounds__(256, 2) k_smqa(SmqaP p) {
+  spk_pdl_entry();
   extern __shared__ uint32_t smw[];
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
   const uint32_t r = p.commit ? p.ctl->commit_row : blockIdx.x, blk = blockIdx.y;
@@ -586,9 +638,282 @@ __global__ void __launch_bounds__(256, 2) k_smqa(SmqaP p) {
   }
 }
 
+/* ---- K12 on the tensor core ------------------------------------------------------------------ */
+
+/* D(16×8, f32) += A(16×16, bf16) · B(16×8, bf16); the fragment maps of `mma_m16n8k16`. */
+__device__ __forceinline__ void mma_bf16_acc(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+/* Two E4M3 codes (low byte first) → the same two values as a BF16 pair, exactly: E4M3 → FP16 is
+ * exact in hardware, and so are FP16 → FP32 → BF16 for values of three mantissa bits. */
+__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t codes) {
+  uint32_t h, r;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((uint16_t)codes));
+  const float lo = __half2float(__ushort_as_half((uint16_t)(h & 0xFFFFu)));
+  const float hi = __half2float(__ushort_as_half((uint16_t)(h >> 16)));
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+  return r;
+}
+
+
+const uint32_t kPaStride = 40; /* BF16 per head row of the probability fragments: 32 positions + pad */
+
+/* K12, position-major, on the BF16 tensor core: the walk, the chunking, the running softmax and the
+ * output records of `k_smqa`, with both products as `mma.m16n8k16` (heads are the 16 rows).
+ *
+ * Every operand is exact: Q is BF16, and E4M3 keys and values convert to BF16 without rounding.
+ * Scores: warp w takes the 8 positions 8(w % 4) … of the chunk and half the channels, (w / 4); a
+ * group's scale multiplies that group's sum, and the two halves meet in shared memory. Values:
+ * warp w takes channels 32w … 32w + 31. A probability p_s times the value scale of (s, group) is
+ * split into a BF16 high part and a BF16 low part, two products, so the weights carry 16 bits.
+ * Within a k-step the tensor core's k index 2t, 2t+1, 2t+8, 2t+9 is the physical 4t … 4t+3 (any
+ * order of a sum's terms is a valid order for the tensor core), which makes each lane's part of
+ * an operand one contiguous load.
+ *
+ * Needs head_dim a multiple of 32, at most 256; at most 16 heads. Shared: rows[32][kvb] |
+ * part[2][16][32] f32 | pa[groups][2][16][kPaStride] bf16 | pos[32] | run[3][16] | flag. */
+__global__ void __launch_bounds__(256, 2) k_smqa_tc(SmqaP p) {
+  spk_pdl_entry();
+  extern __shared__ uint32_t smw[];
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3u;
+  const uint32_t r = p.commit ? p.ctl->commit_row : blockIdx.x, blk = blockIdx.y;
+  if (r >= p.rows) return;
+  const uint32_t hd = p.hd, H = p.heads, ng = (hd + 127u) / 128u, kvb = 2u * hd + 8u * ng, wpr = kvb / 4u;
+  uint32_t* rowsm = smw;
+  float* part = (float*)(rowsm + kChunk * wpr);
+  uint16_t* pa = (uint16_t*)(part + 2u * kSmqaHeads * kChunk);
+  int32_t* spos = (int32_t*)(pa + ng * 2u * kSmqaHeads * kPaStride);
+  float* run = (float*)(spos + kChunk);
+  uint32_t* flag = (uint32_t*)(run + 3u * kSmqaHeads);
+  const SpkSlotView* sv = p.slot;
+  const uint64_t cap = sv->capacity_tokens;
+  const uint8_t* kv = (const uint8_t*)sv->kv_rows[p.kv_layer];
+  const uint16_t* qr = p.qkv + (uint64_t)r * (H + 2u) * hd;
+  const int32_t* sel = p.sel + (uint64_t)r * p.topk;
+  const uint32_t nchunks = (p.topk + kChunk - 1u) / kChunk;
+  const uint32_t c0 = blk * p.cpb, c1 = c0 + p.cpb < nchunks ? c0 + p.cpb : nchunks;
+  const uint32_t nks = hd / 16u, half = nks / 2u, snt = warp & 3u, kh = warp >> 2;
+
+  /* This warp's Q fragments: k-steps kh·half … of rows g8 and g8 + 8 (heads past H are zero). */
+  uint32_t qf[8][4];
+#pragma unroll
+  for (uint32_t j = 0; j < 8u; j++) {
+    const uint32_t ks = kh * half + j;
+    uint2 lo = make_uint2(0u, 0u), hi = make_uint2(0u, 0u);
+    if (j < half) {
+      if (g8 < H) lo = *(const uint2*)(qr + g8 * hd + ks * 16u + 4u * t4);
+      if (g8 + 8u < H) hi = *(const uint2*)(qr + (g8 + 8u) * hd + ks * 16u + 4u * t4);
+    }
+    qf[j][0] = lo.x;
+    qf[j][1] = hi.x;
+    qf[j][2] = lo.y;
+    qf[j][3] = hi.y;
+  }
+  if (tid < kSmqaHeads) {
+    run[tid] = -INFINITY;
+    run[kSmqaHeads + tid] = 0.0f;
+    run[2u * kSmqaHeads + tid] = 0.0f;
+  }
+  const bool pv = warp * 32u < hd;
+  const uint32_t vg = (warp * 32u) / 128u;
+  float acc[4][4];
+#pragma unroll
+  for (uint32_t n = 0; n < 4u; n++)
+#pragma unroll
+    for (uint32_t i = 0; i < 4u; i++) acc[n][i] = 0.0f;
+
+  for (uint32_t ci = c0; ci < c1; ci++) {
+    if (warp == 0) {
+      const uint32_t i = ci * kChunk + lane;
+      const int32_t s = i < p.topk ? sel[i] : -1;
+      const int32_t ok = (s >= 0 && (uint64_t)s < cap) ? s : -1;
+      spos[lane] = ok;
+      const uint32_t any = __ballot_sync(0xFFFFFFFFu, ok >= 0);
+      if (lane == 0) *flag = any;
+    }
+    __syncthreads();
+    if (*flag == 0u) {
+      __syncthreads();
+      continue;
+    }
+    /* The chunk's KV rows, line by line (warp w: positions w, w + 8, …); a row that is not
+     * selected is zeros, so that its values add nothing. */
+    {
+      int32_t s[4];
+      uint32_t o[4], w[4][6];
+#pragma unroll
+      for (uint32_t i = 0; i < 4u; i++) {
+        s[i] = spos[warp + 8u * i];
+        const uintptr_t a = (uintptr_t)(kv + (uint64_t)(s[i] < 0 ? 0 : s[i]) * kvb), a0 = a & ~(uintptr_t)127u;
+        o[i] = (uint32_t)(a - a0);
+        const uint32_t nl = (o[i] + kvb + 127u) >> 7;
+#pragma unroll
+        for (uint32_t l = 0; l < 6u; l++) w[i][l] = (s[i] >= 0 && l < nl) ? ((const uint32_t*)a0)[l * 32u + lane] : 0u;
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < 4u; i++) {
+        uint32_t* dst = rowsm + (warp + 8u * i) * wpr;
+#pragma unroll
+        for (uint32_t l = 0; l < 6u; l++) {
+          const int32_t at = (int32_t)(l * 128u + lane * 4u) - (int32_t)o[i];
+          if (at >= 0 && (uint32_t)at < kvb) dst[at >> 2] = w[i][l];
+        }
+      }
+    }
+    __syncthreads();
+
+    /* Scores of positions 8·snt …, channels of k-steps kh·half …: one sum per scale group. */
+    {
+      float sg[2][4];
+#pragma unroll
+      for (uint32_t i = 0; i < 4u; i++) sg[0][i] = sg[1][i] = 0.0f;
+      const uint32_t* krow = rowsm + (snt * 8u + g8) * wpr;
+#pragma unroll
+      for (uint32_t j = 0; j < 8u; j++) {
+        if (j < half) {
+          const uint32_t ks = kh * half + j;
+          const uint32_t w = krow[ks * 4u + t4];
+          const uint32_t b0 = e4m3x2_to_bf16x2(w & 0xFFFFu), b1 = e4m3x2_to_bf16x2(w >> 16);
+          if (ks < 8u) mma_bf16_acc(sg[0], qf[j], b0, b1);
+          else mma_bf16_acc(sg[1], qf[j], b0, b1);
+        }
+      }
+      /* c[0], c[1]: head g8, positions 2·t4 + {0, 1}; c[2], c[3]: head g8 + 8. */
+#pragma unroll
+      for (uint32_t i = 0; i < 4u; i++) {
+        const uint32_t pp = snt * 8u + 2u * t4 + (i & 1u), h = g8 + 8u * (i >> 1);
+        const uint32_t* row = rowsm + pp * wpr + hd / 2u;
+        float v = __fmul_rn(sg[0][i], __uint_as_float(row[0]));
+        if (ng > 1u) v = __fmaf_rn(sg[1][i], __uint_as_float(row[1]), v);
+        part[(kh * kSmqaHeads + h) * kChunk + pp] = v;
+      }
+    }
+    __syncthreads();
+
+    /* The chunk joins the running softmax: warp w takes heads 2w and 2w + 1, a lane one position.
+     * Weights: e · (value scale of the position's group), as BF16 high and low parts. */
+    {
+      const bool ok = spos[lane] >= 0;
+#pragma unroll
+      for (uint32_t k = 0; k < 2u; k++) {
+        const uint32_t hh = 2u * warp + k;
+        const float s = ok ? __fmul_rn(__fadd_rn(part[hh * kChunk + lane], part[(kSmqaHeads + hh) * kChunk + lane]), p.scale) : -INFINITY;
+        const float m0 = run[hh], z0 = run[kSmqaHeads + hh];
+        const float m1 = fmaxf(m0, warp_max(s));
+        const float e = s == -INFINITY ? 0.0f : expf(__fsub_rn(s, m1));
+        const float z = warp_add(e);
+        const float f = m0 == -INFINITY ? 0.0f : expf(__fsub_rn(m0, m1));
+        for (uint32_t g = 0; g < ng; g++) {
+          const float wt = e > 0.0f ? __fmul_rn(e, __uint_as_float(rowsm[lane * wpr + hd / 2u + ng + g])) : 0.0f;
+          const uint16_t whi = f32_to_bf16(wt);
+          const uint16_t wlo = f32_to_bf16(__fsub_rn(wt, bf16_to_f32(whi)));
+          pa[((g * 2u + 0u) * kSmqaHeads + hh) * kPaStride + lane] = whi;
+          pa[((g * 2u + 1u) * kSmqaHeads + hh) * kPaStride + lane] = wlo;
+        }
+        if (lane == 0) {
+          run[hh] = m1;
+          run[kSmqaHeads + hh] = __fmaf_rn(z0, f, z);
+          run[2u * kSmqaHeads + hh] = f;
+        }
+      }
+    }
+    __syncthreads();
+
+    /* Σ_s w_s · V_s for channels 32·warp …: two k-steps of 16 positions, high and low parts. */
+    if (pv) {
+      float d[4][4];
+#pragma unroll
+      for (uint32_t n = 0; n < 4u; n++)
+#pragma unroll
+        for (uint32_t i = 0; i < 4u; i++) d[n][i] = 0.0f;
+      const uint8_t* vb = (const uint8_t*)rowsm + hd + warp * 32u + g8;
+#pragma unroll
+      for (uint32_t ks = 0; ks < 2u; ks++) {
+        const uint32_t p0 = ks * 16u + 4u * t4;
+        uint32_t ahi[4], alo[4];
+        {
+          const uint16_t* ph = pa + ((vg * 2u + 0u) * kSmqaHeads) * kPaStride + p0;
+          const uint16_t* pl = pa + ((vg * 2u + 1u) * kSmqaHeads) * kPaStride + p0;
+          const uint2 h0 = *(const uint2*)(ph + g8 * kPaStride), h1 = *(const uint2*)(ph + (g8 + 8u) * kPaStride);
+          const uint2 l0 = *(const uint2*)(pl + g8 * kPaStride), l1 = *(const uint2*)(pl + (g8 + 8u) * kPaStride);
+          ahi[0] = h0.x;
+          ahi[1] = h1.x;
+          ahi[2] = h0.y;
+          ahi[3] = h1.y;
+          alo[0] = l0.x;
+          alo[1] = l1.x;
+          alo[2] = l0.y;
+          alo[3] = l1.y;
+        }
+#pragma unroll
+        for (uint32_t n = 0; n < 4u; n++) {
+          const uint8_t* v = vb + n * 8u + (uint64_t)p0 * kvb;
+          const uint32_t b0 = e4m3x2_to_bf16x2((uint32_t)v[0] | ((uint32_t)v[kvb] << 8));
+          const uint32_t b1 = e4m3x2_to_bf16x2((uint32_t)v[2u * kvb] | ((uint32_t)v[3u * kvb] << 8));
+          mma_bf16_acc(d[n], ahi, b0, b1);
+          mma_bf16_acc(d[n], alo, b0, b1);
+        }
+      }
+      const float f0 = run[2u * kSmqaHeads + g8], f1 = run[2u * kSmqaHeads + g8 + 8u];
+#pragma unroll
+      for (uint32_t n = 0; n < 4u; n++) {
+        acc[n][0] = __fmaf_rn(acc[n][0], f0, d[n][0]);
+        acc[n][1] = __fmaf_rn(acc[n][1], f0, d[n][1]);
+        acc[n][2] = __fmaf_rn(acc[n][2], f1, d[n][2]);
+        acc[n][3] = __fmaf_rn(acc[n][3], f1, d[n][3]);
+      }
+    }
+    __syncthreads();
+  }
+
+  /* c[0], c[1]: head g8, channels 32·warp + 8n + 2·t4 + {0, 1}; c[2], c[3]: head g8 + 8. */
+  if (p.nblk == 1u) {
+    if (pv) {
+#pragma unroll
+      for (uint32_t k = 0; k < 2u; k++) {
+        const uint32_t h = g8 + 8u * k;
+        if (h >= H) continue;
+        const float z = run[kSmqaHeads + h];
+        uint32_t* o = (uint32_t*)(p.out + (uint64_t)r * H * hd + h * hd + warp * 32u + 2u * t4);
+#pragma unroll
+        for (uint32_t n = 0; n < 4u; n++) {
+          const float a = z > 0.0f ? acc[n][2u * k] / z : 0.0f, b = z > 0.0f ? acc[n][2u * k + 1u] / z : 0.0f;
+          o[n * 4u] = (uint32_t)f32_to_bf16(a) | ((uint32_t)f32_to_bf16(b) << 16);
+        }
+      }
+    }
+    return;
+  }
+  float* rec = p.parts + (uint64_t)blockIdx.x * smqa_row_floats(H, hd, p.nblk);
+  if (tid < H) {
+    float* hdr = rec + ((uint64_t)tid * p.nblk + blk) * 2u;
+    hdr[0] = run[tid];
+    hdr[1] = run[kSmqaHeads + tid];
+  }
+  if (pv) {
+    const uint32_t hdp = (hd + 31u) & ~31u;
+    float* pr = rec + smqa_hdr_floats(H, p.nblk) + (uint64_t)blk * H * hdp + warp * 32u + 2u * t4;
+#pragma unroll
+    for (uint32_t k = 0; k < 2u; k++) {
+      const uint32_t h = g8 + 8u * k;
+      if (h >= H) continue;
+#pragma unroll
+      for (uint32_t n = 0; n < 4u; n++) {
+        pr[h * hdp + n * 8u] = acc[n][2u * k];
+        pr[h * hdp + n * 8u + 1u] = acc[n][2u * k + 1u];
+      }
+    }
+  }
+}
+
 /* K12, second launch when rows were split: one block per (row, head) combines the blocks' partial
  * sums in block order. Shared: m → weight [nblk] | z [nblk] | red[16]. */
 __global__ void __launch_bounds__(256) k_smqa_merge(SmqaP p) {
+  spk_pdl_entry();
   extern __shared__ float sm[];
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
   const uint32_t r = p.commit ? p.ctl->commit_row : blockIdx.x, hh = blockIdx.y;
@@ -672,8 +997,8 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
   p.idim = a->idx_dim;
   p.d = a->wk_wp.k;
   p.stride = a->scores_stride;
-  /* The scan keeps a span of key records in shared memory next to q (8 KB): 256 positions of up
-   * to 152 bytes, or 128 of up to 260. */
+  /* The scan keeps a span of key records in shared memory next to q (up to 8 KB a row): 256
+   * positions of up to 160 bytes, or 128 of up to 260. */
   p.span = 256u * (a->idx_dim + 4u) <= 40u * 1024u ? 256u : 128u;
   const uint32_t blocks = commit ? 1u : a->rows;
   if (a->ops & SPK_DSA_APPEND) {
@@ -688,9 +1013,9 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
     for (uint32_t first = 0; first < blocks; first += (uint32_t)(cap < blocks ? cap : blocks)) {
       p.first = first;
       p.group = (uint32_t)(blocks - first < cap ? blocks - first : cap);
-      k_dsa_dots<<<dim3((nout + 7u) / 8u, p.group), 256, p.d * 2u, rt->stream>>>(p);
+      spk_launch(rt, k_dsa_dots, dim3((nout + 7u) / 8u, p.group), 256, p.d * 2u, p);
       SPK_TRY(spk_launched(rt, "K11 dsa_dots"));
-      k_dsa_append<<<p.group, 256, 0, rt->stream>>>(p);
+      spk_launch(rt, k_dsa_append, p.group, 256, 0, p);
       SPK_TRY(spk_launched(rt, "K11 dsa_append"));
     }
   }
@@ -702,10 +1027,15 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
       p.first = first;
       p.group = blocks - first < a->scores_rows ? blocks - first : a->scores_rows;
       if (a->from_ctl || commit || a->start_position + first + p.group > a->topk) {
-        k_dsa_scan<<<(uint32_t)rt->sm_count * 2u, 256, (size_t)p.span * (a->idx_dim + 4u), rt->stream>>>(p);
+        /* Four rows per copy when their q fits next to the keys in the default 48 KB. */
+        const size_t keys = (size_t)p.span * (a->idx_dim + 4u), q4 = 4u * a->idx_heads * a->idx_dim * 4u;
+        if (p.group >= 4u && !commit && keys + q4 <= 48u * 1024u)
+          spk_launch(rt, k_dsa_scan<4>, (uint32_t)rt->sm_count * 2u, 256, keys + q4, p);
+        else
+          spk_launch(rt, k_dsa_scan<1>, (uint32_t)rt->sm_count * 2u, 256, keys + q4 / 4u, p);
         SPK_TRY(spk_launched(rt, "K11 dsa_index_topk scan"));
       }
-      k_dsa_select<<<p.group, 256, 0, rt->stream>>>(p);
+      spk_launch(rt, k_dsa_select, p.group, 256, 0, p);
       SPK_TRY(spk_launched(rt, "K11 dsa_index_topk select"));
     }
   }
@@ -747,11 +1077,16 @@ extern "C" SpkStatus spk_k_smqa_attend(SpkRt* rt, const SpkSmqaArgs* a) {
   p.commit = commit ? 1u : 0u;
   p.nblk = nblk;
   p.cpb = cpb;
-  const size_t shared = ((size_t)kChunk * (kvb / 4u) + kSmqaHeads * 256u + kSmqaHeads * kChunk + (size_t)ng * kChunk * kSmqaHeads + kChunk + 3u * kSmqaHeads + 2u) * 4u;
-  k_smqa<<<dim3(rows, nblk), 256, shared, rt->stream>>>(p);
+  if (a->head_dim % 32u == 0) {
+    const size_t shared = ((size_t)kChunk * (kvb / 4u) + 2u * kSmqaHeads * kChunk + (size_t)ng * kSmqaHeads * kPaStride + kChunk + 3u * kSmqaHeads + 2u) * 4u;
+    spk_launch(rt, k_smqa_tc, dim3(rows, nblk), 256, shared, p);
+  } else {
+    const size_t shared = ((size_t)kChunk * (kvb / 4u) + kSmqaHeads * 256u + kSmqaHeads * kChunk + (size_t)ng * kChunk * kSmqaHeads + kChunk + 3u * kSmqaHeads + 2u) * 4u;
+    spk_launch(rt, k_smqa, dim3(rows, nblk), 256, shared, p);
+  }
   SPK_TRY(spk_launched(rt, "K12 smqa_attend"));
   if (nblk > 1u) {
-    k_smqa_merge<<<dim3(rows, a->heads), 256, ((size_t)nblk * 2u + 16u) * 4u, rt->stream>>>(p);
+    spk_launch(rt, k_smqa_merge, dim3(rows, a->heads), 256, ((size_t)nblk * 2u + 16u) * 4u, p);
     SPK_TRY(spk_launched(rt, "K12 smqa_attend merge"));
   }
   return SPK_OK;

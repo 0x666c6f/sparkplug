@@ -10,6 +10,8 @@
 
 #include <cuda_fp16.h>
 
+#include <utility>
+
 #include "../shim/rt_internal.h"
 
 /* ---- number formats ---------------------------------------------------------------------- */
@@ -68,7 +70,59 @@ __device__ __forceinline__ void mma_m16n8k16(float c[4], const uint32_t a[4], co
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+/* ---- asynchronous copies ------------------------------------------------------------------ */
+
+/* Asynchronous copies global → shared (cp.async): a thread waits for its own copies only at
+ * cp_wait, and a barrier after that makes every thread's copies visible to the block. */
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;"); }
+template <int N>
+__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N)); }
+
 /* ---- launch plumbing ----------------------------------------------------------------------- */
+
+/* Programmatic dependent launch. Every kernel is launched with programmatic stream serialization
+ * (spk_launch) and starts with spk_pdl_entry: it waits until the grid before it has completed and
+ * its writes are visible (griddepcontrol.wait), then lets the next grid launch
+ * (griddepcontrol.launch_dependents). The next kernel's blocks therefore become resident during
+ * this one's tail and are waiting when it ends, instead of being launched after it. Nothing reads
+ * a predecessor's output before the wait; a kernel that streams weights, which no kernel writes,
+ * may request them first (spk_pdl_wait / spk_pdl_trigger separately). Without the launch
+ * attribute both instructions are no-ops. */
+__device__ __forceinline__ void spk_pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+__device__ __forceinline__ void spk_pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+__device__ __forceinline__ void spk_pdl_entry() {
+  spk_pdl_wait();
+  spk_pdl_trigger();
+}
+
+/* Requests the lines of [base, base + bytes) into L2, lane i taking lines i, i + n, …: weights a
+ * kernel will stream, asked for before spk_pdl_wait. */
+__device__ __forceinline__ void spk_prefetch_l2(const void* base, uint64_t bytes, uint32_t i, uint32_t n) {
+  const uint8_t* b = (const uint8_t*)((uintptr_t)base & ~(uintptr_t)127u);
+  const uint64_t end = (uint64_t)((const uint8_t*)base - b) + bytes;
+  for (uint64_t o = (uint64_t)i * 128u; o < end; o += (uint64_t)n * 128u) asm volatile("prefetch.global.L2 [%0];" ::"l"(b + o));
+}
+
+template <typename... KArgs, typename... Args>
+static inline void spk_launch(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = rt->stream;
+  cfg.attrs = at;
+  cfg.numAttrs = rt->pdl ? 1u : 0u;
+  (void)cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+}
 
 #define SPK_ARGS(rt, a, name)                                                          \
   do {                                                                                 \

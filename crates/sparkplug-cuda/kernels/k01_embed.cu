@@ -10,6 +10,7 @@ namespace {
 
 __global__ void __launch_bounds__(256) k_embed_gather(const SpkStepCtl* ctl, const uint32_t* ids, const uint16_t* __restrict__ table, uint32_t vocab,
                                                       uint16_t* __restrict__ streams, uint16_t* __restrict__ plain, uint32_t d) {
+  spk_pdl_entry();
   const uint32_t r = blockIdx.y;
   const uint32_t id = ids ? ids[r] : ctl->window_ids[r];
   const bool ok = id < vocab;   /* the engine validates ids; an invalid one yields a zero row */
@@ -48,6 +49,6 @@ extern "C" SpkStatus spk_k_embed_gather(SpkRt* rt, const SpkEmbedGatherArgs* a) 
   SPK_REQUIRE(rt, a->ids || (a->ctl && a->rows <= 8), "K01: window_ids holds at most 8 rows");
   if (!a->streams && !a->plain) return SPK_OK;
   const dim3 grid((a->d_model + 2047u) / 2048u, a->rows);
-  k_embed_gather<<<grid, 256, 0, rt->stream>>>(a->ctl, a->ids, (const uint16_t*)a->table.dev, a->table.n, (uint16_t*)a->streams, (uint16_t*)a->plain, a->d_model);
+  spk_launch(rt, k_embed_gather, grid, 256, 0, a->ctl, a->ids, (const uint16_t*)a->table.dev, a->table.n, (uint16_t*)a->streams, (uint16_t*)a->plain, a->d_model);
   return spk_launched(rt, "K01 embed_gather");
 }

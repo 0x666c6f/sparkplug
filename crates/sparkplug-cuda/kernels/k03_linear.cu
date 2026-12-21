@@ -87,31 +87,41 @@ __device__ __forceinline__ void build_lut(uint32_t* lut, uint32_t tid, uint32_t 
   }
 }
 
-/* The A fragment of lane `lane` for sub-tile `sub` (= 2g + s) of a tile; `k` is the row length
- * of a row-major BF16 matrix. */
+/* The A fragment of lane `lane` for sub-tile `sub` (= 2g + s) of a tile, in two halves: the
+ * lane's raw words (what is in flight), then the fragment. `k` is the row length of a row-major
+ * BF16 matrix. */
 template <int FMT>
-__device__ __forceinline__ void load_a(uint32_t a[4], const uint8_t* tile, uint32_t sub, uint32_t lane, const uint32_t* lut, uint32_t k) {
+__device__ __forceinline__ void load_a_raw(uint32_t r[4], const uint8_t* tile, uint32_t sub, uint32_t lane, uint32_t k) {
   if (FMT == W_INT4) {
-    const uint32_t w = __ldg((const uint32_t*)tile + sub * 32u + lane);
-    a[0] = lut[w & 255u];
-    a[1] = lut[(w >> 8) & 255u];
-    a[2] = lut[(w >> 16) & 255u];
-    a[3] = lut[w >> 24];
+    r[0] = __ldg((const uint32_t*)tile + sub * 32u + lane);
   } else if (FMT == W_MXFP8) {
     const unsigned long long q = __ldg((const unsigned long long*)tile + sub * 32u + lane);
-    const uint32_t lo = (uint32_t)q, hi = (uint32_t)(q >> 32);
-    a[0] = lut[lo & 255u] | (lut[(lo >> 8) & 255u] << 16);
-    a[1] = lut[(lo >> 16) & 255u] | (lut[lo >> 24] << 16);
-    a[2] = lut[hi & 255u] | (lut[(hi >> 8) & 255u] << 16);
-    a[3] = lut[(hi >> 16) & 255u] | (lut[hi >> 24] << 16);
+    r[0] = (uint32_t)q;
+    r[1] = (uint32_t)(q >> 32);
   } else {
-    /* Rows lane/4 and lane/4 + 8, column pairs 2(lane%4) and 8 + 2(lane%4) of the sub-tile. */
     const uint32_t* lo = (const uint32_t*)((const uint16_t*)tile + (uint64_t)(lane >> 2) * k + sub * 16u) + (lane & 3u);
     const uint32_t* hi = (const uint32_t*)((const uint16_t*)tile + (uint64_t)((lane >> 2) + 8u) * k + sub * 16u) + (lane & 3u);
-    a[0] = bf16x2_to_f16x2(__ldg(lo));
-    a[1] = bf16x2_to_f16x2(__ldg(hi));
-    a[2] = bf16x2_to_f16x2(__ldg(lo + 4));
-    a[3] = bf16x2_to_f16x2(__ldg(hi + 4));
+    r[0] = __ldg(lo);
+    r[1] = __ldg(hi);
+    r[2] = __ldg(lo + 4);
+    r[3] = __ldg(hi + 4);
+  }
+}
+
+template <int FMT>
+__device__ __forceinline__ void raw_to_a(uint32_t a[4], const uint32_t r[4], const uint32_t* lut) {
+  if (FMT == W_INT4) {
+    a[0] = lut[r[0] & 255u];
+    a[1] = lut[(r[0] >> 8) & 255u];
+    a[2] = lut[(r[0] >> 16) & 255u];
+    a[3] = lut[r[0] >> 24];
+  } else if (FMT == W_MXFP8) {
+    a[0] = lut[r[0] & 255u] | (lut[(r[0] >> 8) & 255u] << 16);
+    a[1] = lut[(r[0] >> 16) & 255u] | (lut[r[0] >> 24] << 16);
+    a[2] = lut[r[1] & 255u] | (lut[(r[1] >> 8) & 255u] << 16);
+    a[3] = lut[(r[1] >> 16) & 255u] | (lut[r[1] >> 24] << 16);
+  } else {
+    for (int i = 0; i < 4; i++) a[i] = bf16x2_to_f16x2(r[i]);
   }
 }
 
@@ -190,7 +200,7 @@ __device__ __forceinline__ uint32_t first_row(const LinP& p) { return p.row_sel 
 
 /* Shared memory, in 4-byte words: lut[256] | part[4·KS·128] | red[8·64] | sx[G·8] (INT4) | xs (FP16 [M][K]). */
 template <int FMT>
-__global__ void k_linear_decode(LinP p) {
+__global__ void __launch_bounds__(1024) k_linear_decode(LinP p) {
   extern __shared__ uint32_t smem[];
   const uint32_t KS = p.ksplit, nthreads = blockDim.x, tid = threadIdx.x;
   const uint32_t G = p.k / 32u, M = p.m;
@@ -199,9 +209,14 @@ __global__ void k_linear_decode(LinP p) {
   float* red = part + 4u * KS * 128u;
   float* sx = red + 512;
   uint16_t* xs = (uint16_t*)(sx + (FMT == W_INT4 ? G * 8u : 0u));
-  const uint32_t row0 = first_row(p);
-
+  /* Before the wait for the activations: the tables, and this warp's share of its tile into L2. */
   build_lut<FMT>(lut, tid, nthreads);
+  {
+    const uint32_t wt = blockIdx.x * 4u + (tid >> 5) / KS, wk = (tid >> 5) % KS;
+    if (wt < p.n / 16u) spk_prefetch_l2(p.w + (uint64_t)wt * p.stride + (uint64_t)p.stride * wk / KS, p.stride / KS, tid & 31u, 32u);
+  }
+  spk_pdl_entry();
+  const uint32_t row0 = first_row(p);
   const uint16_t* x = p.x + (uint64_t)row0 * p.k;
   for (uint32_t i = tid; i < M * p.k; i += nthreads) xs[i] = f32_to_f16(bf16_to_f32(x[i]));
   if (FMT == W_INT4) {
@@ -229,19 +244,35 @@ __global__ void k_linear_decode(LinP p) {
     const uint32_t mb = lane >> 2;                       /* the activation row of this lane's B fragment */
     const uint32_t bmask = mb < M ? 0xFFFFFFFFu : 0u;
     const uint32_t* xb = (const uint32_t*)(xs + (uint64_t)(mb < M ? mb : 0u) * p.k) + tq;
-    for (uint32_t g = g0; g < g1; g++) {
+    /* Four groups at a time: their weight and scale loads are all in flight before the first
+     * MMA (one group at a time, a warp waited for a memory round trip per group). The groups
+     * still join `tot` in order. */
+    for (uint32_t gb = g0; gb < g1; gb += 4u) {
+    uint32_t rq[4][2][4];
+    GroupScale<FMT> gq[4];
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; j++) {
+      if (gb + j < g1) {
+        load_a_raw<FMT>(rq[j][0], tile, 2u * (gb + j), lane, p.k);
+        load_a_raw<FMT>(rq[j][1], tile, 2u * (gb + j) + 1u, lane, p.k);
+        gq[j].load(tile, G, gb + j, r_lo);
+      }
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; j++) {
+      if (gb + j >= g1) break;
+      const uint32_t g = gb + j;
       float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       uint32_t a[4], b[2];
-      load_a<FMT>(a, tile, 2u * g, lane, lut, p.k);
+      raw_to_a<FMT>(a, rq[j][0], lut);
       b[0] = xb[g * 16u] & bmask;
       b[1] = xb[g * 16u + 4u] & bmask;
       mma_m16n8k16(c, a, b);
-      load_a<FMT>(a, tile, 2u * g + 1u, lane, lut, p.k);
+      raw_to_a<FMT>(a, rq[j][1], lut);
       b[0] = xb[g * 16u + 8u] & bmask;
       b[1] = xb[g * 16u + 12u] & bmask;
       mma_m16n8k16(c, a, b);
-      GroupScale<FMT> gs;
-      gs.load(tile, G, g, r_lo);
+      const GroupScale<FMT>& gs = gq[j];
       if (FMT == W_INT4) {
         const float sx0 = sx[g * 8u + 2u * tq], sx1 = sx[g * 8u + 2u * tq + 1u];
         tot[0] += gs.s_lo * (c[0] - gs.z_lo * sx0);
@@ -254,6 +285,7 @@ __global__ void k_linear_decode(LinP p) {
         tot[2] += gs.s_hi * c[2];
         tot[3] += gs.s_hi * c[3];
       }
+    }
     }
   }
   float* mine = part + (tl * KS + kp) * 128u + lane * 4u;
@@ -353,8 +385,6 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
   float* fe = (float*)(sd + G * 4u);
   uint32_t* scr = (uint32_t*)(fe + G * 2u) + warp * 64u;   /* [0, 32): a line of scales; [32, 64): a line of zero points */
   float* part = (float*)(fe + G * 2u) + W * 64u;
-  const uint32_t row0 = first_row(p);
-  const uint16_t* x = p.x + (uint64_t)row0 * p.k;
   const uint32_t tiles = p.n / 16u, TPR = W / KS, tloc = warp / KS;
   const uint32_t g0 = ((warp % KS) * G) / KS, g1 = ((warp % KS + 1u) * G) / KS;
   const uint32_t per_round = gridDim.x * TPR;
@@ -371,6 +401,11 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
     nzp = __ldg(tw + G * 72u + (g0 >> 4) * 32u);                                        \
   }
   U4_PRELOAD();
+  /* Weights are no kernel's output: the first lines are requested before the wait for the grid
+   * that wrote the activations (common.cuh, programmatic dependent launch). */
+  spk_pdl_entry();
+  const uint32_t row0 = first_row(p);
+  const uint16_t* x = p.x + (uint64_t)row0 * p.k;
 
   /* Staging. Thread i owns columns 2tt, 2tt+1, 8+2tt, 9+2tt of k-step S = i / 4; the eight
    * threads of a group are neighbours in a warp (the block size is a multiple of 8). The B
@@ -479,6 +514,7 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
 
 /* RAW_BF16 weights, M ≤ 8: a block owns 64 output rows, a warp 8 of them in turn; FP32 throughout. */
 __global__ void __launch_bounds__(256) k_linear_decode_bf16(LinP p) {
+  spk_pdl_entry();
   __shared__ float red[512];
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, M = p.m;
   const uint32_t row0 = first_row(p);
@@ -742,6 +778,7 @@ __device__ __forceinline__ void gemm_store(const LinP& p, const float* v, uint32
  * Shared memory, in 4-byte words: lut[kGemmLut] | scr[W·kGemmScr] | xs (BF16 fragments, then red). */
 template <int FMT>
 __global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p) {
+  spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r_lo = lane >> 2, tq = lane & 3u;
   const uint32_t G = p.k / 32u;
@@ -882,7 +919,7 @@ SpkStatus launch_u4(SpkRt* rt, LinP p) {
   p.m = 1;
   p.ksplit = ks;
   p.rounds = (tiles + blocks * tpr - 1u) / (blocks * tpr);
-  k_linear_u4<<<blocks, kU4Warps * 32u, u4_smem(groups), rt->stream>>>(p);
+  spk_launch(rt, k_linear_u4, blocks, kU4Warps * 32u, u4_smem(groups), p);
   return spk_launched(rt, "K03 linear_decode_u4");
 }
 
@@ -907,7 +944,7 @@ SpkStatus launch_tiles(SpkRt* rt, LinP p, uint32_t ksplit_hint, bool commit) {
       q.x = p.x + (uint64_t)r * p.k;
       q.y = (uint8_t*)p.y + (uint64_t)r * p.n * ybytes;
       q.add = p.add ? p.add + (uint64_t)r * p.n : nullptr;
-      k_linear_decode<FMT><<<(tiles + 3u) / 4u, 128u * ks, decode_smem(FMT, ks, q.m, p.k), rt->stream>>>(q);
+      spk_launch(rt, k_linear_decode<FMT>, (tiles + 3u) / 4u, 128u * ks, decode_smem(FMT, ks, q.m, p.k), q);
       SPK_TRY(spk_launched(rt, "K03 linear_decode"));
     }
     return SPK_OK;
@@ -918,7 +955,7 @@ SpkStatus launch_tiles(SpkRt* rt, LinP p, uint32_t ksplit_hint, bool commit) {
   const uint32_t fit = kGemmSlabBytes / (2u * p.k) / kGemmRows;
   p.slab = min(blocks, max(fit, 1u));
   const dim3 grid(p.slab, (tiles + kGemmW - 1u) / kGemmW, (blocks + p.slab - 1u) / p.slab);
-  k_linear_gemm<FMT><<<grid, kGemmW * 32u, kGemmSmem, rt->stream>>>(p);
+  spk_launch(rt, k_linear_gemm<FMT>, grid, kGemmW * 32u, kGemmSmem, p);
   return spk_launched(rt, "K04 linear_prefill");
 }
 
@@ -931,7 +968,7 @@ SpkStatus launch_bf16(SpkRt* rt, LinP p, bool commit) {
     q.x = p.x + (uint64_t)r * p.k;
     q.y = (uint8_t*)p.y + (uint64_t)r * p.n * ybytes;
     q.add = p.add ? p.add + (uint64_t)r * p.n : nullptr;
-    k_linear_decode_bf16<<<(p.n + 63u) / 64u, 256, 0, rt->stream>>>(q);
+    spk_launch(rt, k_linear_decode_bf16, (p.n + 63u) / 64u, 256, 0, q);
     SPK_TRY(spk_launched(rt, "K03 linear_decode_bf16"));
   }
   return SPK_OK;

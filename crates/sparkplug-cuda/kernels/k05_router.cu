@@ -45,6 +45,9 @@ __device__ __forceinline__ float bf16_hi(uint32_t v) { return __uint_as_float(v 
 __global__ void __launch_bounds__(256) k_router_gate(RouterP p, uint32_t m_rows) {
   const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const uint32_t e = blockIdx.x * 8u + warp;
+  /* The expert's gate row into L2 before the wait for the activations (common.cuh). */
+  if (e < p.e) spk_prefetch_l2(p.gate + (uint64_t)e * p.d, (uint64_t)p.d * 2u, lane, 32u);
+  spk_pdl_entry();
   if (e >= p.e) return;
   const uint32_t row0 = p.row_sel == SPK_ROWS_COMMIT ? p.ctl->commit_row : 0u;
   const uint16_t* wr = p.gate + (uint64_t)e * p.d;
@@ -87,6 +90,7 @@ __device__ __forceinline__ bool key_better(float bv, uint32_t bid, float av, uin
 
 /* Shared memory, 4-byte words: key[8][E] | rid[256] | rw[256] | first[256] | acc[8]. */
 __global__ void __launch_bounds__(256) k_router_select(RouterP p, uint32_t sel_rows, uint32_t fused) {
+  spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
   const uint32_t E = p.e, K = p.top_k;
@@ -105,8 +109,36 @@ __global__ void __launch_bounds__(256) k_router_select(RouterP p, uint32_t sel_r
   bool keep = false;
   uint32_t kept_n = 0;
 
+  /* One selecting row (decode): the block ranks the row's keys together. An expert's rank is the
+   * number of keys better than its own in key_better's total order, so slot s receives the expert
+   * of rank s — what the warp's s-th argmax pass below picks. Ten dependent passes of one warp
+   * were most of this kernel's time. */
+  const bool coop = sel_rows == 1u && E >= K && K <= 32u;
+  if (coop) {
+    const uint32_t row1 = p.row_sel == SPK_ROWS_COMMIT ? p.ctl->commit_row : 0u;
+    const float* lg = p.src + (uint64_t)row1 * E;
+    float* key0 = (float*)smem;
+    for (uint32_t e = tid; e < E; e += 256u) {
+      const float l = lg[e];
+      if (p.logits) p.logits[(uint64_t)row1 * E + e] = l;
+      const float v = sigmoidf(l) + p.bias[e];
+      key0[e] = isnan(v) ? -INFINITY : v;
+    }
+    __syncthreads();
+    for (uint32_t e = tid; e < E; e += 256u) {
+      const float v = key0[e];
+      uint32_t rank = 0;
+      for (uint32_t j = 0; j < E; j++) rank += key_better(key0[j], j, v, e) ? 1u : 0u;
+      if (rank < K) first_s[rank] = e;
+    }
+    __syncthreads();
+  }
+
   if (live) {
     const float* lg = p.src + (uint64_t)row * E;
+    if (coop) {
+      if (lane < K) my_id = (int32_t)first_s[lane];
+    } else {
     for (uint32_t e = lane; e < E; e += 32u) {
       const float l = lg[e];
       if (p.logits) p.logits[(uint64_t)row * E + e] = l;
@@ -134,6 +166,7 @@ __global__ void __launch_bounds__(256) k_router_select(RouterP p, uint32_t sel_r
       }
       if ((bid & 31u) == lane) picked |= 1u << (bid >> 5);
       if (lane == s) my_id = (int32_t)bid;
+    }
     }
     if (has) my_w = sigmoidf(lg[my_id]);
     keep = has;
@@ -244,6 +277,7 @@ __global__ void __launch_bounds__(256) k_router_select(RouterP p, uint32_t sel_r
 
 /* Grouping for more than 8 rows: one warp per expert, 32 tokens per step. Shared: count[E]. */
 __global__ void __launch_bounds__(256) k_router_fill(RouterP p) {
+  spk_pdl_entry();
   extern __shared__ uint32_t cnt_s[];
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
   const uint32_t E = p.e, K = p.top_k;
@@ -342,7 +376,7 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
     SPK_REQUIRE(rt, a->logits, "K05: the CUDA router needs a logits buffer unless logits_in is given");
     if (sel <= 8u) {
       p.wide = p.d % 8u == 0 && ((uintptr_t)p.gate & 15u) == 0 && ((uintptr_t)p.x & 15u) == 0;
-      k_router_gate<<<(E + 7u) / 8u, 256, 0, rt->stream>>>(p, sel);
+      spk_launch(rt, k_router_gate, (E + 7u) / 8u, 256, 0, p, sel);
       SPK_TRY(spk_launched(rt, "K05 router_gate"));
     } else {
       SpkLinearArgs l = {};
@@ -362,14 +396,14 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
 
   const uint32_t smem = 4u * (8u * E + 3u * 256u + 8u);
   if (sel <= 8u) {
-    k_router_select<<<1, 256, smem, rt->stream>>>(p, sel, a->groups ? 1u : 0u);
+    spk_launch(rt, k_router_select, 1, 256, smem, p, sel, a->groups ? 1u : 0u);
     return spk_launched(rt, "K05 router_select");
   }
   if (a->groups) SPK_CUDA(rt, cudaMemsetAsync(p.g.tail, 0, (size_t)E * 4u, rt->stream));
-  k_router_select<<<(sel + 7u) / 8u, 256, smem, rt->stream>>>(p, sel, 0u);
+  spk_launch(rt, k_router_select, (sel + 7u) / 8u, 256, smem, p, sel, 0u);
   SPK_TRY(spk_launched(rt, "K05 router_select"));
   if (a->groups) {
-    k_router_fill<<<(E + 7u) / 8u, 256, E * 4u, rt->stream>>>(p);
+    spk_launch(rt, k_router_fill, (E + 7u) / 8u, 256, E * 4u, p);
     SPK_TRY(spk_launched(rt, "K05 router_fill"));
   }
   return SPK_OK;

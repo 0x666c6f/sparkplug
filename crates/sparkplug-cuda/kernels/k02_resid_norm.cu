@@ -50,6 +50,7 @@ __device__ __forceinline__ void resid_store(uint32_t* o, const uint32_t* weight,
 __global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ streams, const uint32_t* __restrict__ update, uint32_t* __restrict__ out_a,
                                                      uint32_t* __restrict__ out_b, const uint32_t* __restrict__ plain_in,
                                                      const uint32_t* __restrict__ weight_a, const uint32_t* __restrict__ weight_b, ResidParams p) {
+  spk_pdl_entry();
   __shared__ float red[2][32]; /* per warp: the sums of squares of the two mixes */
   __shared__ float tot[2];
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, hw = p.d / 2u, r = blockIdx.x;
@@ -155,7 +156,7 @@ extern "C" SpkStatus spk_k_resid_norm(SpkRt* rt, const SpkResidNormArgs* a) {
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_A) || (a->out_a && a->weight_a), "K02: READ_A needs out_a and weight_a");
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_B) || (a->out_b && a->weight_b), "K02: READ_B needs out_b and weight_b");
   }
-  k_resid_norm<<<a->rows, threads, 0, rt->stream>>>((uint32_t*)a->streams, (const uint32_t*)a->update, (uint32_t*)a->out_a, (uint32_t*)a->out_b,
+  spk_launch(rt, k_resid_norm, a->rows, threads, 0, (uint32_t*)a->streams, (const uint32_t*)a->update, (uint32_t*)a->out_a, (uint32_t*)a->out_b,
                                                    (const uint32_t*)a->plain_in, (const uint32_t*)a->weight_a, (const uint32_t*)a->weight_b, p);
   return spk_launched(rt, "K02 resid_norm");
 }

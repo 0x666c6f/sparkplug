@@ -22,6 +22,8 @@ struct SpkRt {
   char         err[512];
   /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
   int          tracing, trace_n;
+  /* Programmatic dependent launch (common.cuh, spk_launch); SPARKPLUG_NO_PDL=1 turns it off. */
+  int          pdl;
   double       trace_last;
   struct {
     const char* name;

@@ -155,6 +155,8 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
   }
   const char* trace = getenv("SPARKPLUG_KERNEL_TRACE");
   rt->tracing = trace && trace[0] && trace[0] != '0';
+  const char* no_pdl = getenv("SPARKPLUG_NO_PDL");
+  rt->pdl = !(no_pdl && no_pdl[0] && no_pdl[0] != '0');
   rt->trace_last = now_seconds();
   *out = rt;
   return SPK_OK;

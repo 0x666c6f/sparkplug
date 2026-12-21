@@ -14,6 +14,7 @@ namespace {
 
 __global__ void __launch_bounds__(1024) k_sample_verify(SpkStepCtl* ctl, const uint32_t* cand_ids, const float* cand_logits, const float* logits, uint32_t* sampled,
                                                         uint32_t ops, uint32_t rows, uint32_t cap, uint32_t vocab, uint32_t ring_entries) {
+  spk_pdl_entry();
   __shared__ Pick red[32];
   if (ops & SPK_SV_SAMPLE) {
     for (uint32_t r = 0; r < rows; r++) {
@@ -75,6 +76,6 @@ extern "C" SpkStatus spk_k_sample_verify(SpkRt* rt, const SpkSampleArgs* a) {
   if (a->ops & SPK_SV_SAMPLE) {
     SPK_REQUIRE(rt, a->cand_ids ? a->cand_logits != nullptr : (a->logits != nullptr && a->vocab > 0), "K14: no candidates to sample from");
   }
-  k_sample_verify<<<1, 1024, 0, rt->stream>>>(a->ctl, a->cand_ids, a->cand_logits, (const float*)a->logits, a->sampled, a->ops, a->rows, a->cap, a->vocab, a->ring_entries);
+  spk_launch(rt, k_sample_verify, 1, 1024, 0, a->ctl, a->cand_ids, a->cand_logits, (const float*)a->logits, a->sampled, a->ops, a->rows, a->cap, a->vocab, a->ring_entries);
   return spk_launched(rt, "K14 sample_verify");
 }

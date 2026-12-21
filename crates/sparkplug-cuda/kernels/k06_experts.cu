@@ -113,6 +113,7 @@ __device__ __forceinline__ void expert_scale(float& s_lo, float& s_hi, const uin
  * lut[256] | part[4·32·NB·4] | red[8·NB][16·TILES] | pre[2·(maxg + 1)]. */
 template <int FMT, int STAGE, int NB>
 __global__ void __launch_bounds__(128) k_expert(ExpP p) {
+  spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   constexpr uint32_t TILES = STAGE == 1 ? 4u : 1u, KS = STAGE == 1 ? 1u : 4u, CAP = 8u * NB, OUT = 16u * TILES;
   constexpr uint32_t GROUP = FMT == X_W25 ? 64u : 32u;
@@ -312,6 +313,7 @@ __device__ __forceinline__ void mma_f16_acc(float c[4], const uint32_t a[4], uin
  * Shared memory, in 4-byte words: cs[W·256] | ss[W·32] | xs (FP16 fragments, then red) | pre[2·(maxg + 1)]. */
 template <int STAGE>
 __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
+  spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r_lo = lane >> 2, tq = lane & 3u;
   uint32_t* cs = smem + warp * 256u;
@@ -529,6 +531,7 @@ __device__ __forceinline__ float warp_sum(float v) {
  * line-aligned, a row has at least eight groups, and a warp's rows end on a scale line. */
 template <int STAGE>
 __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
+  spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   constexpr uint32_t RW = STAGE == 1 ? 16u : 4u, OUT = 4u * RW;
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
@@ -655,6 +658,7 @@ struct RedP {
 /* w25_reduce_norm: zero-fills the slots without a route, then out[row] = RMSNorm(Σ_slots y).
  * One block per row. Shared: sum[k_lat] | partial[8]. */
 __global__ void __launch_bounds__(256) k_expert_reduce(RedP p) {
+  spk_pdl_entry();
   extern __shared__ float sum_s[];
   const uint32_t tid = threadIdx.x, t = blockIdx.x, KL = p.k_lat;
   float* part = sum_s + KL;
@@ -698,7 +702,7 @@ SpkStatus launch_stage(SpkRt* rt, const ExpP& p, const char* what) {
   const uint32_t cap = (uint32_t)rt->sm_count * 8u;
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
   const uint32_t smem = 4u * (256u + 4u * 32u * NB * 4u + CAP * 16u * TILES + 2u * (p.maxg + 1u));
-  k_expert<FMT, STAGE, NB><<<blocks, 128, smem, rt->stream>>>(p);
+  spk_launch(rt, k_expert<FMT, STAGE, NB>, blocks, 128, smem, p);
   return spk_launched(rt, STAGE == 1 ? "expert W1" : "expert W2");
 }
 
@@ -712,7 +716,7 @@ SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
   const uint32_t by_smem = 100u * 1024u / (smem + 1024u);
   const uint32_t cap = (uint32_t)rt->sm_count * (by_smem < 12u ? (by_smem > 0u ? by_smem : 1u) : 12u);
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
-  k_expert_line<STAGE><<<blocks, 128, smem, rt->stream>>>(p);
+  spk_launch(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
   return spk_launched(rt, STAGE == 1 ? "expert W1 lines" : "expert W2 lines");
 }
 
@@ -730,7 +734,7 @@ SpkStatus launch_gemm(SpkRt* rt, const ExpP& p) {
   /* One block per SM; fewer when the record cannot hold that many items. */
   const uint64_t worst = ((uint64_t)p.maxg + (uint64_t)p.rows * p.top_k / kXgRows) * ((p.n / 16u + kXgW - 1u) / kXgW);
   const uint32_t blocks = (uint32_t)(worst < (uint64_t)rt->sm_count ? worst : (uint64_t)rt->sm_count);
-  k_expert_gemm<STAGE><<<blocks, kXgW * 32u, xg_smem(p.maxg), rt->stream>>>(p);
+  spk_launch(rt, k_expert_gemm<STAGE>, blocks, kXgW * 32u, xg_smem(p.maxg), p);
   return spk_launched(rt, STAGE == 1 ? "expert W1 gemm" : "expert W2 gemm");
 }
 
@@ -809,7 +813,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what) {
   r.k_lat = kl;
   r.top_k = a->top_k;
   r.skip_norm = norm ? 0u : 1u;
-  k_expert_reduce<<<a->rows, 256, 4u * (kl + 8u), rt->stream>>>(r);
+  spk_launch(rt, k_expert_reduce, a->rows, 256, 4u * (kl + 8u), r);
   return spk_launched(rt, "expert reduce_norm");
 }
 

@@ -11,6 +11,7 @@ namespace {
  * strided by the whole grid, so a warp reads whole lines); the argmax needs the row in one block. */
 __global__ void __launch_bounds__(1024) k_head_post(const float* logits, uint32_t vocab, uint32_t rows, uint32_t row_sel, const uint32_t* shortlist,
                                                     uint32_t* argmax_out, SpkStepCtl* ctl) {
+  spk_pdl_entry();
   __shared__ Pick red[32];
   const uint32_t first = row_sel == SPK_ROWS_COMMIT ? ctl->commit_row : 0u;
   const uint32_t count = row_sel == SPK_ROWS_COMMIT ? 1u : rows;
@@ -50,7 +51,7 @@ extern "C" SpkStatus spk_k_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
     /* One block for the argmax; otherwise a block per 8 lines of logits, at most one per SM. */
     const uint64_t want = argmax ? 1u : ((uint64_t)a->head.n * (a->row_sel == SPK_ROWS_COMMIT ? 1u : a->rows) + 262143u) / 262144u * 32u;
     const uint32_t blocks = (uint32_t)(want < (uint64_t)rt->sm_count ? (want > 0 ? want : 1u) : (uint64_t)rt->sm_count);
-    k_head_post<<<blocks, 1024, 0, rt->stream>>>((const float*)a->logits, a->head.n, a->rows, a->row_sel, argmax ? a->shortlist : nullptr, argmax ? a->argmax_out : nullptr, a->ctl);
+    spk_launch(rt, k_head_post, blocks, 1024, 0, (const float*)a->logits, a->head.n, a->rows, a->row_sel, argmax ? a->shortlist : nullptr, argmax ? a->argmax_out : nullptr, a->ctl);
     SPK_TRY(spk_launched(rt, "K13 head_post"));
   }
   return SPK_OK;
