@@ -37,7 +37,10 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     if out.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(Fail::usage(format!("output {} must end in .splug", out.display())));
     }
-    let recipe = RecipeId::from_name(&a.recipe).ok_or_else(|| Fail::usage(format!("unknown recipe {:?} (w25-int4-mxfp8 or mxfp4)", a.recipe)))?;
+    let recipe = match a.recipe.as_str() {
+        "auto" => sparkplug_format::convert::default_recipe(&ckpt)?,
+        name => RecipeId::from_name(name).ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, w25-int4-mxfp8, mxfp4 or int4)")))?,
+    };
     let mut o = ConvertOptions::new(&ckpt, &out);
     o.w25 = a.w25.clone();
     o.shortlist = a.shortlist.clone();

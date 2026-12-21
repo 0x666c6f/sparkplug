@@ -11,7 +11,7 @@ use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, Engi
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::state::StatePool;
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, RuntimeProfile, WeightStore};
+use sparkplug_core::{HostStatePool, PoolConfig, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::Tekken;
 
@@ -177,17 +177,33 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
     };
     // `FilePmdMapped` is read after ready ([`Loaded::pmd_mapped_bytes`]), not on the way there.
     let opts = OpenOptions { residency: policy, mlock, verify_payload: p.verify_payload, measure_pmd: false, ..OpenOptions::default() };
+    // The dense GQA program's attention families (K15, K16) exist on the reference backend only:
+    // `auto` runs a dense artifact there, and a device backend is refused before it is opened.
     let choice = match (e.backend, arch_id) {
-        (BackendChoice::Auto, ArchId::TINY_FIXTURE) => BackendChoice::Reference,
+        (BackendChoice::Auto, id) if id.is_test_fixture() || id.is_dense() => BackendChoice::Reference,
         (BackendChoice::Auto, _) => BackendChoice::Cuda,
+        (BackendChoice::Cuda | BackendChoice::Shadow, id) if id.is_dense() => {
+            return Err(Fail::new(
+                DEVICE_UNSUPPORTED,
+                format!(
+                    "{}: {} needs the dense GQA kernels (K15, K16), which have no CUDA build yet: use --backend reference (or auto)",
+                    path.display(),
+                    id.name()
+                ),
+            ))
+        }
         (other, _) => other,
     };
     let no_device =
         |err: sparkplug_core::error::BackendError| Fail::new(DEVICE_UNSUPPORTED, format!("{}: the CUDA backend is not available: {err}", path.display()));
     match choice {
         BackendChoice::Reference | BackendChoice::Auto => {
-            if arch_id != ArchId::TINY_FIXTURE {
-                tracing::warn!("the reference backend is a CPU FP32 oracle: NemoChonk-Nano runs at seconds per token on it");
+            match arch_id {
+                id if id.is_test_fixture() => {}
+                ArchId::DENSE_GQA => {
+                    tracing::warn!("the reference backend is a CPU FP32 oracle: a dense GQA model of billions of parameters runs at seconds per token on it")
+                }
+                _ => tracing::warn!("the reference backend is a CPU FP32 oracle: NemoChonk-Nano runs at seconds per token on it"),
             }
             // A device tier asked of the CPU oracle is refused (exit code 4) before the file is read.
             if !policy.is_host() {
@@ -271,7 +287,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     if e.mtp_k != 0 {
         tracing::info!("--mtp-k {}: this build runs K = 0 (exact decode; the drafter is M2)", e.mtp_k);
     }
-    if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO) {
+    if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO | ArchId::TINY_DENSE | ArchId::DENSE_GQA) {
         return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
     }
     let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p)?;
@@ -312,7 +328,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         );
     }
     let t = Instant::now();
-    let arch = sparkplug_models::arch_from_store(store.as_ref(), &router)?;
+    let arch = sparkplug_models::model_from_store(store.as_ref(), &router)?;
     let bind_s = t.elapsed().as_secs_f64();
     let max_context = e.max_context.min(arch.spec().max_context);
     let max_context = max_context - max_context % 64;

@@ -6,7 +6,7 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::process::Stdio;
 
-use common::{bin, code, fixture, http_get, run, s, stdout};
+use common::{bin, code, dense_fixture, fixture, http_get, http_post, run, s, stderr, stdout, Server};
 use serde_json::Value;
 use sparkplug_core::ids::RecipeId;
 use sparkplug_format::fixture;
@@ -353,4 +353,107 @@ fn serve_reports_the_runtime_profile_over_tcp() {
     assert_eq!((mst, pst), (200, 200));
     assert!(models.contains("\"runtime_profile\":\"moe\"") && models.contains("\"runtime_profile_requested\":\"moe\""), "{models}");
     assert!(metrics.contains("sparkplug_runtime_profile{runtime_profile=\"moe\",requested=\"moe\"} 1"), "{metrics}");
+}
+
+/// A dense GQA checkpoint converts with the default recipe (`auto` picks int4), in either layout,
+/// to the library's bytes and one payload; the hybrid's recipes are refused on it, and int4 on the
+/// hybrid.
+#[test]
+fn convert_picks_int4_for_a_dense_checkpoint_in_either_layout() {
+    use sparkplug_format::fixture::dense::{self as fx, Variant};
+    let f = dense_fixture();
+    assert!(f.convert_output.contains("verified:"), "{}", f.convert_output);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, lib) = fx::build_artifact(dir.path(), 7, Variant::NATIVE).unwrap();
+    assert_eq!(std::fs::read(&f.artifact).unwrap(), std::fs::read(&lib.output).unwrap());
+    let hf = fx::write_checkpoint(dir.path(), 7, Variant::HF).unwrap();
+    let out = dir.path().join("hf.splug");
+    let o = run(&["convert", "--from-safetensors", s(&hf), "-o", s(&out), "--reproducible"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let payload = |t: &str| t.lines().find(|l| l.starts_with("payload_blake3 ")).map(str::to_string);
+    assert_eq!(payload(&stdout(&o)), payload(&f.convert_output), "one model, one payload");
+    let inspect = stdout(&run(&["convert", "--inspect", s(&out)]));
+    assert!(inspect.contains("tiny_dense") && inspect.contains("int4"), "{inspect}");
+    let dry = run(&["convert", "--from-safetensors", s(&hf), "-o", s(&dir.path().join("never.splug")), "--dry-run"]);
+    assert_eq!(code(&dry), 0, "{}", stderr(&dry));
+    assert!(stdout(&dry).contains("recipe int4"), "{}", stdout(&dry));
+
+    let wrong = run(&["convert", "--from-safetensors", s(&f.checkpoint), "-o", s(&dir.path().join("w.splug")), "--recipe", "w25-int4-mxfp8"]);
+    assert_eq!(code(&wrong), 4, "{}", stderr(&wrong));
+    assert!(stderr(&wrong).contains("no routed experts"), "{}", stderr(&wrong));
+    let h = fixture();
+    let int4 = run(&["convert", "--from-safetensors", s(&h.paths.checkpoint), "-o", s(&dir.path().join("h.splug")), "--recipe", "int4"]);
+    assert_eq!(code(&int4), 4, "{}", stderr(&int4));
+    let unknown = run(&["convert", "--from-safetensors", s(&f.checkpoint), "-o", s(&dir.path().join("u.splug")), "--recipe", "fp64"]);
+    assert_eq!(code(&unknown), 2);
+    assert!(stderr(&unknown).contains("int4"), "{}", stderr(&unknown));
+}
+
+/// `--profile` on a dense artifact (ADR-011): `auto` resolves dense, `dense` is the same engine,
+/// `moe` is the control arm (a warning, the `moe` label, the same tokens). Router settings are a
+/// usage error wherever the dense program runs, and a device backend is refused (exit code 4):
+/// the dense attention kernels are the reference backend's alone so far.
+#[test]
+fn run_profiles_dense_auto_and_moe_on_the_dense_fixture() {
+    let f = dense_fixture();
+    let go = |extra: &[&str]| {
+        let mut a = vec!["run", s(&f.artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "8", "--json"];
+        a.extend_from_slice(extra);
+        run(&a)
+    };
+    let json = |o: &std::process::Output| -> Value {
+        assert_eq!(code(o), 0, "{}", stderr(o));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let auto = go(&[]);
+    assert!(!stderr(&auto).contains("CPU FP32 oracle"), "a test fixture runs on the reference backend quietly: {}", stderr(&auto));
+    let auto = json(&auto);
+    assert_eq!(auto["timings"]["runtime_profile"], "dense", "no block routes");
+    assert!(!auto["token_ids"].as_array().unwrap().is_empty());
+    let dense = json(&go(&["--profile", "dense"]));
+    assert_eq!((dense["timings"]["runtime_profile"].as_str(), &dense["token_ids"]), (Some("dense"), &auto["token_ids"]));
+    let moe_out = go(&["--profile", "moe"]);
+    assert!(stderr(&moe_out).contains("control arm"), "{}", stderr(&moe_out));
+    let moe = json(&moe_out);
+    assert_eq!((moe["timings"]["runtime_profile"].as_str(), &moe["token_ids"]), (Some("moe"), &auto["token_ids"]));
+    let stats = run(&["run", s(&f.artifact), "--raw", "-p", "hi", "--temperature", "0", "--max-tokens", "2", "--stats"]);
+    assert_eq!(code(&stats), 0, "{}", stderr(&stats));
+    assert!(stderr(&stats).contains("profile dense, mode lossless_k0"), "{}", stderr(&stats));
+
+    for extra in [&["--profile", "dense", "--router-min-k", "4"][..], &["--no-router-pruning"]] {
+        let o = go(extra);
+        assert_eq!(code(&o), 2, "{extra:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains("no router"), "{}", stderr(&o));
+    }
+    for backend in ["cuda", "shadow"] {
+        let o = go(&["--backend", backend]);
+        assert_eq!(code(&o), 4, "{backend}: {}", stderr(&o));
+        assert!(stderr(&o).contains("K15, K16") && stderr(&o).contains("--backend reference"), "{}", stderr(&o));
+    }
+}
+
+/// `serve` and `bench` on the dense fixture: the profile on `/v1/models`, `/metrics` and the
+/// bench report, and a chat completion over TCP.
+#[test]
+fn serve_and_bench_run_the_dense_fixture() {
+    let f = dense_fixture();
+    let srv = Server::try_start_on(&f.artifact, &[]).unwrap_or_else(|(code, log)| panic!("serve exited with {code:?}:\n{log}"));
+    let (mst, models) = srv.get("/v1/models");
+    let chat = r#"{"model":"nemochonk-nano","max_tokens":8,"temperature":0,"messages":[{"role":"user","content":"hello"}]}"#;
+    let (cst, reply) = http_post(&srv.addr, "/v1/chat/completions", chat);
+    let (pst, metrics) = srv.get("/metrics");
+    drop(srv);
+    assert_eq!((mst, cst, pst), (200, 200, 200), "{reply}");
+    assert!(models.contains("\"runtime_profile\":\"dense\"") && models.contains("\"runtime_profile_requested\":\"auto\""), "{models}");
+    let v: Value = serde_json::from_str(&reply).unwrap();
+    assert!(v["usage"]["completion_tokens"].as_u64().unwrap() >= 1, "{reply}");
+    assert!(metrics.contains("sparkplug_runtime_profile{runtime_profile=\"dense\",requested=\"auto\"} 1"), "{metrics}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("bench.json");
+    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "3", "--warm-passes", "1", "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains(" · profile dense · mode lossless_k0 · "), "{}", stdout(&o));
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!((r["runtime_profile"].as_str(), r["runtime_profile_requested"].as_str()), (Some("dense"), Some("auto")));
 }
