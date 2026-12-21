@@ -7,6 +7,7 @@
 //! artifact's architecture id names.
 pub mod dense;
 pub mod hybrid;
+pub mod rope;
 
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use sparkplug_core::weights::WeightStore;
 
 pub use dense::{BoundDense, DenseArch, DenseDims, WindowBuffers};
 pub use hybrid::{arch_from_store, arch_with_window, BlockPlan, FfnKind, HybridArch, HybridDims, MixerKind, Routing};
+pub use rope::{RopeParams, RopeScaling};
 
 /// The architecture an artifact declares: the hybrid program (with the routing the engine
 /// configures) or the dense one.

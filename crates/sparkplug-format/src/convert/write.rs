@@ -102,8 +102,8 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             let crc = put(file, path, t, &int4::pack(m))?;
             Ok(Written { crc, lossless: err == 0.0, max_abs_err: err })
         }
-        Src::Int4Rope { parts, rope_rows, head_dim } => {
-            let w = dense::permute_rope_rows(&read_stack_f32(inp, parts)?, k, *rope_rows, *head_dim);
+        Src::Int4Rope { parts, rope } => {
+            let w = rope.apply(&read_stack_f32(inp, parts)?, k);
             let m = int4::quantize(&w, n, k);
             let err = int4_error(&m, &w);
             let crc = put(file, path, t, &int4::pack(&m))?;
@@ -111,7 +111,7 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
         }
         Src::RopeInvFreq => {
             let dd = inp.dims.dense.as_ref().ok_or_else(|| FormatError::Invalid("RoPE frequencies of a model that is not dense".into()))?;
-            exact(put(file, path, t, &raw::f32_bytes(&dense::inv_freq(dd)))?)
+            exact(put(file, path, t, &raw::f32_bytes(&dd.rope.inv_freq(dd.head_dim)))?)
         }
         Src::DraftHead => {
             let h = hd.ok_or_else(|| FormatError::Invalid("draft head without the LM head".into()))?;
@@ -209,12 +209,16 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
     if let (Some(ids), Some(p)) = (&inp.shortlist, &opts.shortlist) {
         sources["shortlist"] = serde_json::json!({"rows": ids.len(), "blake3": hash_file(p)?.1});
     }
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     if let Some(dd) = &plan.dims.dense {
         notes.push(match dd.layout {
-            dense::SourceLayout::Consolidated => "q and k rows of each head permuted from interleaved RoPE pairs to rotate-half",
-            dense::SourceLayout::Hf => "rotate-half RoPE rows as in the source",
+            dense::SourceLayout::Consolidated => "q and k rows of each head permuted from interleaved RoPE pairs to rotate-half".into(),
+            dense::SourceLayout::Hf => "rotate-half RoPE rows as in the source".into(),
         });
+        let gain = dd.rope_rows().gain;
+        if gain != 1.0 {
+            notes.push(format!("q and k rows multiplied by YaRN's attention factor {gain}"));
+        }
     }
     let per_tensor: Vec<_> = plan
         .tensors

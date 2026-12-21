@@ -335,18 +335,54 @@ Face's own conversion applies, and v rows stay. Both layouts of one model theref
 payload (`payload_blake3` covers the payload sections only), and `sparkplug convert --verify` checks an
 artifact against either.
 
-**`ROPE_INV_FREQ`** is `θ^(−2i/hd)` for `i < hd/2`, scaled as the parameters say (none, `linear`, or
-Llama 3.1's `llama3` rule: wavelengths below `original_max_position_embeddings / high_freq_factor` kept,
-above `… / low_freq_factor` divided by `factor`, a smooth blend between), computed in f64 and rounded
-once to f32. Other scalings (YaRN, dynamic NTK, LongRoPE) are refused, not approximated. Kernel K15
-rotates position `p` by `θ_i = f32(p) · inv_freq[i]` (f32), sine and cosine in f64.
+**`ROPE_INV_FREQ`** is `f_i = θ^(−2i/hd)` for `i < hd/2`, scaled as the parameters say, computed in f64 and
+rounded once to f32:
+
+| `rope_type` | Frequency `i` |
+|---|---|
+| none | `f_i` |
+| `linear` | `f_i / factor` |
+| `llama3` | `f_i` for wavelengths `2π/f_i` below `original_max_position_embeddings / high_freq_factor`, `f_i / factor` above `… / low_freq_factor`, a smooth blend between |
+| `yarn` | `f_i · (1 − r_i) + f_i / factor · r_i`, with `r_i` rising from 0 to 1 between the pairs that turn `beta_fast` and `beta_slow` times over the original context |
+
+These are transformers' formulae; `crates/sparkplug-format/tests/data/rope_tables.py` evaluates them
+independently in decimal arithmetic, and converter and runtime both match its tables bit for bit.
+(transformers evaluates them in f32. The script's model of that arithmetic lands up to 5 units in the last
+place from the exact tables; transformers itself was not run.)
+Kernel K15 rotates position `p` by `θ_i = f32(p) · inv_freq[i]` (f32), sine and cosine in f64.
+
+**YaRN's attention factor** multiplies `cos` and `sin`, for q and k alike. The rotation is linear, so the
+converter multiplies the q and k rows of `ATTN_QKV` by it instead and the kernels need no parameter; the
+provenance notes say so. The scaled rows are quantized like any others.
+
+**Spellings.** One rotation is written as `rope_theta` + `rope_scaling` (transformers 4), as `rope_parameters`
+with the base inside, possibly once per layer type (transformers 5), or as `rope_theta` + `yarn` with
+`beta`/`alpha` for `beta_fast`/`beta_slow` and `apply_scale: false` for an attention factor of 1 (Mistral's
+`params.json`). All convert to one canonical form (§5.1) and one payload. A parameter given twice with two
+values is refused, as readers differ in which one they take.
+
+**Refused, with the name of the key:** other rotations (dynamic NTK, LongRoPE, partial or per-layer-type
+rotation, Llama-4 attention scaling), and **every key of the parameter file that is set and that the
+converter does not know**. It cannot tell whether such a key changes the model, and an artifact of another
+model loads, verifies and generates fluent text. Keys that only say how a model was trained, saved or is
+sampled from (`torch_dtype`, `initializer_range`, …) pass. A value of the wrong type is an error, not a
+missing key.
+
+**Checks that find a misread rotation later.** The runtime computes the table again from the canonical
+parameters and refuses an artifact whose `ROPE_INV_FREQ` is another one. `sparkplug convert --verify` with the
+checkpoint also derives the canonical parameters again and compares them. Converters before 2026-12-21 read
+only `rope_theta` and `rope_scaling`: an artifact they made from a `config.json` of transformers 5, or from a
+`params.json` with `yarn`, has a base of 10,000 or no scaling, agrees with itself, and has to be converted
+again; only that second check can tell.
 
 **Not converted:** projection biases (`attention_bias`, `mlp_bias`), activations other than SiLU,
-vision encoders (`vision_encoder`, `model_type` `mistral3`), `model_type`s other than `llama` and
-`mistral`, F16 or F32 sources (BF16 only, as for the hybrid), and Hugging Face's `tokenizer.json`: the
-converter reads the Tekken tokenizer (`tekken.json`), so Llama-3 checkpoints and Mistral releases with a
-SentencePiece tokenizer (`tokenizer.model.v3`) do not convert yet. A sliding window caps the served
-context at the window (the artifact's attention is full, which is exact inside it).
+vision encoders (`vision_encoder`, `model_type` `mistral3`), `model_type`s other than `llama`, `mistral` and
+`ministral3` (the last only with `llama_4_scaling_beta: 0`), quantized checkpoints (`quantization`,
+`quantization_config`), F16 or F32 sources (BF16 only, as for the hybrid), and Hugging Face's
+`tokenizer.json`: the converter reads the Tekken tokenizer (`tekken.json`), so Llama-3 checkpoints and Mistral
+releases with a SentencePiece tokenizer (`tokenizer.model.v3`) do not convert yet. A sliding window — one, or
+the shortest of a `params.json`'s list — caps the served context at the window (the artifact's attention is
+full, which is exact inside it).
 
 ---
 
@@ -364,7 +400,15 @@ object), `max_position_embeddings`, `tied_embeddings`, and `rope_layout: "rotate
 consolidated `params.json` the defaults are Mistral's (`head_dim = dim / n_heads`, `n_kv_heads = n_heads`,
 `norm_eps` 1e-5, `rope_theta` 10,000, a context of 32,768 when none is named); from a Hugging Face
 `config.json` the keys are `hidden_size`, `num_hidden_layers`, `intermediate_size`,
-`num_attention_heads`, `num_key_value_heads`, `rms_norm_eps`, `tie_word_embeddings`, … .
+`num_attention_heads`, `num_key_value_heads`, `rms_norm_eps`, `tie_word_embeddings`, … , and a missing key has
+the default of transformers' configuration class for that model type (`rms_norm_eps` 1e-6 for Llama and
+Mistral; a sliding window of 4096 for Mistral, unless the key is there and null).
+
+`rope_scaling` is null or one object: `{rope_type: "linear", factor}`; `{rope_type: "llama3", factor,
+low_freq_factor, high_freq_factor, original_max_position_embeddings}`; or `{rope_type: "yarn", factor,
+original_max_position_embeddings, beta_fast, beta_slow, truncate, attention_factor}` with every value resolved
+(the attention factor is the source's own, or the one its `mscale`s or `factor` imply). A runtime refuses a
+`rope_type` it does not know.
 
 ### 5.2 `META_TOKENIZER_JSON`
 
@@ -1004,7 +1048,9 @@ kind and every alignment rule, and is the fixture for the format round-trip test
 
 The `tiny_dense` fixture (arch id `0x8000_0002`, recipe `int4`; `sparkplug_format::fixture::dense`) is a
 seeded 3-block dense GQA model (d 64, 4 q heads over 2 KV heads of 16, SwiGLU 128, vocabulary 512) written
-in either source layout, optionally with a tied head and Llama 3.1 RoPE scaling. Its INT4 weights lie on
+in either source layout and either spelling of `config.json`, optionally with a tied head, another RoPE base,
+and Llama 3.1 or YaRN scaling. Its INT4 weights lie on
 the `INT4G32_T16` grid (per group a power-of-two scale, a zero point in 6..=9, codes reaching 0 and 15), so
-conversion is exact and `oracle_logits`, a textbook f64 forward pass over the *source* checkpoint in its
-own RoPE convention, is the reference the engine is held to (`crates/sparkplug-models/tests/dense.rs`).
+conversion is exact (but for rows scaled by a YaRN attention factor) and `oracle_logits`, a textbook f64 forward
+pass over the *source* checkpoint in its own RoPE convention and with its own reader of the parameter file, is
+the reference the engine is held to (`crates/sparkplug-models/tests/dense.rs`).

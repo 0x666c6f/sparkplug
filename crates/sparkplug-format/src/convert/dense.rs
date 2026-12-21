@@ -13,9 +13,15 @@
 //! so both layouts of the same weights convert to the same payload. `META_PARAMS` holds the
 //! canonical parameters ([`canonical_from_consolidated`], [`canonical_from_hf`]), whatever the
 //! source's own file looked like.
+//!
+//! Both readers are strict ([`Keys`]): a key they do not know is refused by name, and one that is
+//! missing means what the reference implementation takes it to mean. RoPE has a module of its own
+//! ([`Rope`]).
 use serde_json::{json, Value};
 use sparkplug_core::ArchId;
 
+use super::keys::Keys;
+use super::rope::Rope;
 use crate::FormatError;
 
 /// The default context of a consolidated checkpoint whose `params.json` names none.
@@ -29,46 +35,6 @@ pub enum SourceLayout {
     Hf,
 }
 
-/// RoPE frequency scaling, as the artifact applies it to the inverse frequencies.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RopeScaling {
-    /// Every frequency divided by `factor`.
-    Linear { factor: f64 },
-    /// Llama 3.1's: long wavelengths divided by `factor`, short ones kept, a smooth blend between.
-    Llama3 { factor: f64, low_freq_factor: f64, high_freq_factor: f64, original_max_position_embeddings: f64 },
-}
-
-impl RopeScaling {
-    fn from_json(v: &Value) -> Result<Option<RopeScaling>, FormatError> {
-        if v.is_null() {
-            return Ok(None);
-        }
-        let kind = v["rope_type"].as_str().or_else(|| v["type"].as_str()).unwrap_or("default");
-        let num = |k: &str| v[k].as_f64().ok_or_else(|| FormatError::Inventory(format!("rope_scaling {kind}: missing {k}")));
-        match kind {
-            "default" => Ok(None),
-            "linear" => Ok(Some(RopeScaling::Linear { factor: num("factor")? })),
-            "llama3" => Ok(Some(RopeScaling::Llama3 {
-                factor: num("factor")?,
-                low_freq_factor: num("low_freq_factor")?,
-                high_freq_factor: num("high_freq_factor")?,
-                original_max_position_embeddings: num("original_max_position_embeddings")?,
-            })),
-            other => Err(FormatError::Unsupported(format!("rope_scaling of type {other:?} (default, linear and llama3 are)"))),
-        }
-    }
-
-    fn to_json(&self) -> Value {
-        match *self {
-            RopeScaling::Linear { factor } => json!({"rope_type": "linear", "factor": factor}),
-            RopeScaling::Llama3 { factor, low_freq_factor, high_freq_factor, original_max_position_embeddings } => json!({
-                "rope_type": "llama3", "factor": factor, "low_freq_factor": low_freq_factor,
-                "high_freq_factor": high_freq_factor, "original_max_position_embeddings": original_max_position_embeddings,
-            }),
-        }
-    }
-}
-
 /// What the dense inventory needs beyond the shared dimensions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DenseDims {
@@ -76,8 +42,7 @@ pub struct DenseDims {
     pub q_heads: u64,
     pub kv_heads: u64,
     pub head_dim: u64,
-    pub rope_theta: f64,
-    pub rope_scaling: Option<RopeScaling>,
+    pub rope: Rope,
     /// The head is the embedding table (no `output.weight` / `lm_head.weight`).
     pub tied: bool,
     /// The source's layout: tensor names, and whether q and k rows are permuted. Not part of the
@@ -91,6 +56,55 @@ impl DenseDims {
         let (q, kv) = (self.q_heads * self.head_dim, self.kv_heads * self.head_dim);
         (q + 2 * kv, q + kv)
     }
+
+    /// What conversion does to the stacked q, k and v rows of the source.
+    pub fn rope_rows(&self) -> RopeRows {
+        RopeRows {
+            rows: self.qkv_rows().1,
+            head_dim: self.head_dim,
+            interleaved: self.layout == SourceLayout::Consolidated,
+            gain: self.rope.attention_factor() as f32,
+        }
+    }
+}
+
+/// The changes to the rows of a stacked q, k, v projection that RoPE asks for, to its first `rows`
+/// rows (the q heads, then the k heads, `head_dim` rows each).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RopeRows {
+    pub rows: u64,
+    pub head_dim: u64,
+    /// The source pairs elements `(2i, 2i + 1)` of a head: permuted to rotate-half.
+    pub interleaved: bool,
+    /// Multiplies every q and k row: YaRN's attention factor. The reference multiplies `cos` and
+    /// `sin` by it, for q and k alike; the rotation is linear, so scaling what is rotated is the
+    /// same function, and the kernels need no parameter for it.
+    pub gain: f32,
+}
+
+impl RopeRows {
+    /// The rows are the source's, as they are.
+    pub fn is_identity(&self) -> bool {
+        !self.interleaved && self.gain == 1.0
+    }
+
+    /// The source row of artifact row `row`, and what it is multiplied by.
+    pub fn source(&self, row: u64) -> (u64, f32) {
+        if row >= self.rows {
+            return (row, 1.0);
+        }
+        (if self.interleaved { rope_source_row(row, self.rows, self.head_dim) } else { row }, self.gain)
+    }
+
+    /// The row-major `[n, k]` stack `w` as the artifact has it.
+    pub fn apply(&self, w: &[f32], k: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(w.len());
+        for r in 0..(w.len() / k) as u64 {
+            let (s, gain) = self.source(r);
+            out.extend(w[s as usize * k..(s as usize + 1) * k].iter().map(|x| x * gain));
+        }
+        out
+    }
 }
 
 /// Whether a parsed `params.json` describes a dense model (no hybrid layer pattern, or a dense
@@ -99,22 +113,11 @@ pub fn is_dense(v: &Value) -> bool {
     matches!(v["sparkplug_arch"].as_str(), Some("tiny_dense" | "dense_gqa")) || (v["hybrid_layer_pattern"].is_null() && v["sparkplug_arch"].is_null())
 }
 
-fn int(v: &Value, k: &str, file: &str) -> Result<u64, FormatError> {
-    v[k].as_u64().ok_or_else(|| FormatError::Inventory(format!("{file}: missing integer {k}")))
-}
+/// `[dim, n_layers, head_dim, hidden_dim, n_heads, n_kv_heads, vocab_size]`.
+type Shape = [u64; 7];
 
-/// The context a model serves: its position limit, capped at a sliding window if it has one (the
-/// artifact's attention is full, which is exact inside the window).
-fn max_position(v: &Value, keys: &[&str], default: u64) -> u64 {
-    let max = keys.iter().find_map(|k| v[*k].as_u64()).unwrap_or(default);
-    match v["sliding_window"].as_u64() {
-        Some(w) if w > 0 => max.min(w),
-        _ => max,
-    }
-}
-
-fn canonical(arch: &str, dims: [u64; 7], eps: f64, theta: f64, scaling: Option<RopeScaling>, max_pos: u64, tied: bool) -> Vec<u8> {
-    let [dim, n_layers, head_dim, hidden_dim, n_heads, n_kv_heads, vocab_size] = dims;
+fn canonical(arch: &str, shape: Shape, eps: f64, rope: &Rope, max_pos: u64, tied: bool) -> Vec<u8> {
+    let [dim, n_layers, head_dim, hidden_dim, n_heads, n_kv_heads, vocab_size] = shape;
     let v = json!({
         "sparkplug_arch": arch,
         "dim": dim,
@@ -125,8 +128,8 @@ fn canonical(arch: &str, dims: [u64; 7], eps: f64, theta: f64, scaling: Option<R
         "n_kv_heads": n_kv_heads,
         "norm_eps": eps,
         "vocab_size": vocab_size,
-        "rope_theta": theta,
-        "rope_scaling": scaling.map(|s| s.to_json()),
+        "rope_theta": rope.theta,
+        "rope_scaling": rope.to_canonical(),
         "max_position_embeddings": max_pos,
         "tied_embeddings": tied,
         "rope_layout": "rotate_half",
@@ -134,118 +137,213 @@ fn canonical(arch: &str, dims: [u64; 7], eps: f64, theta: f64, scaling: Option<R
     serde_json::to_vec_pretty(&v).expect("serialisable")
 }
 
-fn arch_name(v: &Value) -> Result<&'static str, FormatError> {
-    match v["sparkplug_arch"].as_str() {
+fn arch_name(k: &Keys) -> Result<&'static str, FormatError> {
+    match k.str("sparkplug_arch")? {
         Some("tiny_dense") => Ok("tiny_dense"),
         None | Some("dense_gqa") => Ok("dense_gqa"),
         Some(o) => Err(FormatError::Unsupported(format!("architecture {o} is not dense"))),
     }
 }
 
+/// Refuses the keys of `why` a file sets: features with a name, and what they would need.
+fn refuse_features(k: &Keys, why: &[(&str, &str)]) -> Result<(), FormatError> {
+    match why.iter().find(|(key, _)| k.get(key).is_some()) {
+        Some((key, why)) => k.refuse(format!("`{key}`: {why}")),
+        None => Ok(()),
+    }
+}
+
+/// The context a model serves: its position limit, capped at its shortest sliding window (the
+/// artifact's attention is full, which is exact inside the window). Mistral's files give one
+/// window, or a list to repeat over the layers in which `null` is a layer without one.
+fn context(k: &Keys, max: u64, window_if_absent: Option<u64>) -> Result<u64, FormatError> {
+    let windows: Vec<Option<u64>> = match k.get("sliding_window") {
+        None if k.names().any(|n| n == "sliding_window") => vec![None],
+        None => vec![window_if_absent],
+        Some(Value::Array(a)) => {
+            a.iter()
+                .map(|w| {
+                    if w.is_null() {
+                        Ok(None)
+                    } else {
+                        w.as_u64().map(Some).ok_or_else(|| FormatError::Inventory(format!("{}: sliding_window {w}", k.what())))
+                    }
+                })
+                .collect::<Result<_, _>>()?
+        }
+        Some(_) => vec![k.int("sliding_window")?],
+    };
+    Ok(windows.into_iter().flatten().filter(|w| *w > 0).fold(max, u64::min))
+}
+
+const QUANTIZED: &str = "the dense converter reads BF16 weights and quantizes them itself";
+
 /// The canonical parameters of a consolidated checkpoint's `params.json`.
 pub fn canonical_from_consolidated(v: &Value) -> Result<Vec<u8>, FormatError> {
-    let f = "params.json";
-    for key in ["moe", "vision_encoder", "hybrid_layer_pattern"] {
-        if !v[key].is_null() {
-            return Err(FormatError::Unsupported(format!("{f}: `{key}`: a dense GQA checkpoint has none")));
+    let k = Keys::of(v, "params.json")?;
+    let none = "a dense GQA checkpoint has none";
+    refuse_features(
+        &k,
+        &[
+            ("moe", none),
+            ("vision_encoder", none),
+            ("hybrid_layer_pattern", none),
+            ("llama_4_scaling", "attention scaled by position is not implemented"),
+            ("quantization", QUANTIZED),
+        ],
+    )?;
+    k.only(&[
+        &["sparkplug_arch", "dim", "n_layers", "head_dim", "hidden_dim", "n_heads", "n_kv_heads", "norm_eps", "vocab_size"],
+        &["rope_theta", "rope_scaling", "yarn", "max_position_embeddings", "max_seq_len", "tied_embeddings", "sliding_window"],
+        &["model_type", "activation", "max_batch_size"],
+    ])?;
+    for (key, only) in [("model_type", "transformer"), ("activation", "silu")] {
+        if let Some(o) = k.str(key)?.filter(|x| *x != only) {
+            return k.refuse(format!("{key} {o:?} ({only} is dense GQA)"));
         }
     }
-    let (dim, n_heads) = (int(v, "dim", f)?, int(v, "n_heads", f)?);
-    let dims = [
+    let (dim, n_heads) = (k.need_int("dim")?, k.need_int("n_heads")?);
+    let shape = [
         dim,
-        int(v, "n_layers", f)?,
-        v["head_dim"].as_u64().unwrap_or(dim / n_heads.max(1)),
-        int(v, "hidden_dim", f)?,
+        k.need_int("n_layers")?,
+        k.int("head_dim")?.unwrap_or(dim / n_heads.max(1)),
+        k.need_int("hidden_dim")?,
         n_heads,
-        v["n_kv_heads"].as_u64().unwrap_or(n_heads),
-        int(v, "vocab_size", f)?,
+        k.int("n_kv_heads")?.unwrap_or(n_heads),
+        k.need_int("vocab_size")?,
     ];
-    let scaling = RopeScaling::from_json(&v["rope_scaling"])?;
-    let max_pos = max_position(v, &["max_position_embeddings", "max_seq_len"], DEFAULT_MAX_POSITION);
-    let tied = v["tied_embeddings"].as_bool().unwrap_or(false);
-    Ok(canonical(arch_name(v)?, dims, v["norm_eps"].as_f64().unwrap_or(1e-5), v["rope_theta"].as_f64().unwrap_or(10_000.0), scaling, max_pos, tied))
+    let max = match k.int("max_position_embeddings")? {
+        Some(m) => m,
+        None => k.int("max_seq_len")?.unwrap_or(DEFAULT_MAX_POSITION),
+    };
+    let rope = Rope::from_consolidated(&k, max)?;
+    let tied = k.flag("tied_embeddings")?.unwrap_or(false);
+    Ok(canonical(arch_name(&k)?, shape, k.num("norm_eps")?.unwrap_or(1e-5), &rope, context(&k, max, None)?, tied))
 }
+
+/// What a `config.json` means when it leaves a key out: the defaults of transformers'
+/// configuration class for its model type.
+struct HfDefaults {
+    eps: f64,
+    max_position: u64,
+    /// `None`: as many as there are q heads.
+    kv_heads: Option<u64>,
+    sliding_window: Option<u64>,
+}
+
+impl HfDefaults {
+    fn of(model_type: &str) -> Option<HfDefaults> {
+        Some(match model_type {
+            "llama" => HfDefaults { eps: 1e-6, max_position: 2048, kv_heads: None, sliding_window: None },
+            "mistral" => HfDefaults { eps: 1e-6, max_position: 131_072, kv_heads: Some(8), sliding_window: Some(4096) },
+            // Mistral 3's text model: Mistral, with Llama-4 attention scaling that a file can switch off.
+            "ministral3" => HfDefaults { eps: 1e-5, max_position: 262_144, kv_heads: Some(8), sliding_window: None },
+            _ => return None,
+        })
+    }
+}
+
+/// Keys of a `config.json` that say how a model was trained, saved, or is to be sampled from.
+pub(crate) const HF_INERT: [&str; 26] = [
+    "architectures",
+    "auto_map",
+    "attention_dropout",
+    "bos_token_id",
+    "eos_token_id",
+    "pad_token_id",
+    "initializer_range",
+    "pretraining_tp",
+    "torch_dtype",
+    "dtype",
+    "transformers_version",
+    "use_cache",
+    "max_sequence_length",
+    "output_attentions",
+    "output_hidden_states",
+    "return_dict",
+    "return_dict_in_generate",
+    "id2label",
+    "label2id",
+    "max_length",
+    "temperature",
+    "top_k",
+    "top_p",
+    "do_sample",
+    "unsloth_fixed",
+    "unsloth_version",
+];
 
 /// The canonical parameters of a Hugging Face `config.json` (Llama and Mistral model types).
 pub fn canonical_from_hf(json: &[u8]) -> Result<Vec<u8>, FormatError> {
     let f = "config.json";
     let v: Value = serde_json::from_slice(json).map_err(|e| FormatError::Inventory(format!("{f}: {e}")))?;
-    let model_type = v["model_type"].as_str().unwrap_or("");
-    if !matches!(model_type, "llama" | "mistral") {
-        return Err(FormatError::Unsupported(format!("{f}: model_type {model_type:?} (llama and mistral are dense GQA)")));
+    let k = Keys::of(&v, f)?;
+    let model_type = k.str("model_type")?.unwrap_or("");
+    let Some(absent) = HfDefaults::of(model_type) else {
+        return k.refuse(format!("model_type {model_type:?} (llama, mistral and ministral3 are dense GQA)"));
+    };
+    if k.flag("attention_bias")?.unwrap_or(false) || k.flag("mlp_bias")?.unwrap_or(false) {
+        return k.refuse("projection biases");
     }
-    if v["attention_bias"].as_bool().unwrap_or(false) || v["mlp_bias"].as_bool().unwrap_or(false) {
-        return Err(FormatError::Unsupported(format!("{f}: projection biases")));
+    if let Some(act) = k.str("hidden_act")?.filter(|a| *a != "silu") {
+        return k.refuse(format!("hidden_act {act:?} (SwiGLU is silu)"));
     }
-    let act = v["hidden_act"].as_str().unwrap_or("silu");
-    if act != "silu" {
-        return Err(FormatError::Unsupported(format!("{f}: hidden_act {act:?} (SwiGLU is silu)")));
+    refuse_features(&k, &[("quantization_config", QUANTIZED), ("compression_config", QUANTIZED)])?;
+    k.only(&[
+        &["model_type", "sparkplug_arch", "hidden_size", "num_hidden_layers", "head_dim", "intermediate_size", "num_attention_heads"],
+        &["num_key_value_heads", "vocab_size", "rms_norm_eps", "tie_word_embeddings", "hidden_act", "attention_bias", "mlp_bias"],
+        &["rope_theta", "rope_scaling", "rope_parameters", "partial_rotary_factor", "original_max_position_embeddings"],
+        &["max_position_embeddings", "sliding_window", "layer_types"],
+        &HF_INERT,
+    ])?;
+    // Which layers have the window does not matter once the context is capped at it.
+    if let Some(t) = k.list("layer_types")?.unwrap_or(&[]).iter().find(|t| !matches!(t.as_str(), Some("full_attention" | "sliding_attention"))) {
+        return k.refuse(format!("layer type {t}"));
     }
-    let (dim, n_heads) = (int(&v, "hidden_size", f)?, int(&v, "num_attention_heads", f)?);
-    let dims = [
+    let (dim, n_heads) = (k.need_int("hidden_size")?, k.need_int("num_attention_heads")?);
+    if model_type == "ministral3" {
+        k.need_int("head_dim")?;
+        if k.get("rope_parameters").is_none() && k.get("rope_scaling").is_none() {
+            return k.refuse("ministral3 without `rope_parameters` means YaRN with Llama-4 attention scaling, which is not implemented");
+        }
+    }
+    let shape = [
         dim,
-        int(&v, "num_hidden_layers", f)?,
-        v["head_dim"].as_u64().unwrap_or(dim / n_heads.max(1)),
-        int(&v, "intermediate_size", f)?,
+        k.need_int("num_hidden_layers")?,
+        k.int("head_dim")?.unwrap_or(dim / n_heads.max(1)),
+        k.need_int("intermediate_size")?,
         n_heads,
-        v["num_key_value_heads"].as_u64().unwrap_or(n_heads),
-        int(&v, "vocab_size", f)?,
+        k.int("num_key_value_heads")?.or(absent.kv_heads).unwrap_or(n_heads),
+        k.need_int("vocab_size")?,
     ];
-    let scaling = RopeScaling::from_json(&v["rope_scaling"])?;
-    let max_pos = max_position(&v, &["max_position_embeddings"], DEFAULT_MAX_POSITION);
-    let tied = v["tie_word_embeddings"].as_bool().unwrap_or(false);
-    Ok(canonical(arch_name(&v)?, dims, v["rms_norm_eps"].as_f64().unwrap_or(1e-5), v["rope_theta"].as_f64().unwrap_or(10_000.0), scaling, max_pos, tied))
+    let max = k.int("max_position_embeddings")?.unwrap_or(absent.max_position);
+    let rope = Rope::from_hf(&k, max)?;
+    let tied = k.flag("tie_word_embeddings")?.unwrap_or(false);
+    let context = context(&k, max, absent.sliding_window)?;
+    Ok(canonical(arch_name(&k)?, shape, k.num("rms_norm_eps")?.unwrap_or(absent.eps), &rope, context, tied))
 }
 
 /// `(arch, d_model, vocab, hidden, dense dims)` from canonical parameters.
 pub fn parse(v: &Value) -> Result<(ArchId, u64, u64, u64, DenseDims), FormatError> {
-    let f = "params.json";
-    let arch = match arch_name(v)? {
+    let k = Keys::of(v, "params.json")?;
+    let arch = match arch_name(&k)? {
         "tiny_dense" => ArchId::TINY_DENSE,
         _ => ArchId::DENSE_GQA,
     };
-    let (dim, n_heads) = (int(v, "dim", f)?, int(v, "n_heads", f)?);
+    let (dim, n_heads) = (k.need_int("dim")?, k.need_int("n_heads")?);
     let dd = DenseDims {
-        layers: int(v, "n_layers", f)?,
+        layers: k.need_int("n_layers")?,
         q_heads: n_heads,
-        kv_heads: v["n_kv_heads"].as_u64().unwrap_or(n_heads),
-        head_dim: v["head_dim"].as_u64().unwrap_or(dim / n_heads.max(1)),
-        rope_theta: v["rope_theta"].as_f64().unwrap_or(10_000.0),
-        rope_scaling: RopeScaling::from_json(&v["rope_scaling"])?,
-        tied: v["tied_embeddings"].as_bool().unwrap_or(false),
+        kv_heads: k.int("n_kv_heads")?.unwrap_or(n_heads),
+        head_dim: k.int("head_dim")?.unwrap_or(dim / n_heads.max(1)),
+        rope: Rope::from_canonical(v)?,
+        tied: k.flag("tied_embeddings")?.unwrap_or(false),
         layout: SourceLayout::Consolidated,
     };
     if dd.layers == 0 || dd.kv_heads == 0 || dd.q_heads % dd.kv_heads != 0 || dd.head_dim % 2 != 0 || dd.layers > u16::MAX as u64 / 2 {
-        return Err(FormatError::Inventory(format!("{f}: {} q heads over {} KV heads of {} in {} layers", dd.q_heads, dd.kv_heads, dd.head_dim, dd.layers)));
+        return k.shape_error(format!("{} q heads over {} KV heads of {} in {} layers", dd.q_heads, dd.kv_heads, dd.head_dim, dd.layers));
     }
-    Ok((arch, dim, int(v, "vocab_size", f)?, int(v, "hidden_dim", f)?, dd))
-}
-
-/// The RoPE inverse frequencies `θ^(−2i / head_dim)`, scaled, in f64 rounded once to f32.
-pub fn inv_freq(dd: &DenseDims) -> Vec<f32> {
-    let hd = dd.head_dim as f64;
-    (0..dd.head_dim / 2)
-        .map(|i| {
-            let f = 1.0 / dd.rope_theta.powf(2.0 * i as f64 / hd);
-            let f = match dd.rope_scaling {
-                None => f,
-                Some(RopeScaling::Linear { factor }) => f / factor,
-                Some(RopeScaling::Llama3 { factor, low_freq_factor, high_freq_factor, original_max_position_embeddings: old }) => {
-                    let (low_wavelen, high_wavelen) = (old / low_freq_factor, old / high_freq_factor);
-                    let wavelen = 2.0 * std::f64::consts::PI / f;
-                    if wavelen < high_wavelen {
-                        f
-                    } else if wavelen > low_wavelen {
-                        f / factor
-                    } else {
-                        let smooth = (old / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
-                        (1.0 - smooth) * f / factor + smooth * f
-                    }
-                }
-            };
-            f as f32
-        })
-        .collect()
+    Ok((arch, dim, k.need_int("vocab_size")?, k.need_int("hidden_dim")?, dd))
 }
 
 /// The source row of artifact row `row` of a consolidated checkpoint's stacked `[wq; wk; wv]`:
@@ -259,19 +357,9 @@ pub fn rope_source_row(row: u64, rope_rows: u64, head_dim: u64) -> u64 {
     head * head_dim + 2 * (t % half) + t / half
 }
 
-/// Rows of the row-major `[n, k]` matrix `w` in artifact order (see [`rope_source_row`]).
-pub fn permute_rope_rows(w: &[f32], k: usize, rope_rows: u64, head_dim: u64) -> Vec<f32> {
-    let n = w.len() / k;
-    let mut out = Vec::with_capacity(w.len());
-    for r in 0..n as u64 {
-        let s = rope_source_row(r, rope_rows, head_dim) as usize;
-        out.extend_from_slice(&w[s * k..(s + 1) * k]);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::rope::RopeScaling;
     use super::*;
 
     #[test]
@@ -281,55 +369,148 @@ mod tests {
         assert_eq!(rows, vec![0, 2, 1, 3, 4, 6, 5, 7]);
         assert_eq!(rope_source_row(9, 8, 4), 9, "v rows stay");
         let w: Vec<f32> = (0..12).map(|i| i as f32).collect(); // [6, 2]
-        assert_eq!(permute_rope_rows(&w, 2, 4, 4), vec![0., 1., 4., 5., 2., 3., 6., 7., 8., 9., 10., 11.]);
+        let mut r = RopeRows { rows: 4, head_dim: 4, interleaved: true, gain: 1.0 };
+        assert_eq!(r.apply(&w, 2), vec![0., 1., 4., 5., 2., 3., 6., 7., 8., 9., 10., 11.]);
+        // A gain is the q and k rows', whichever layout they come in.
+        r.gain = 1.5;
+        assert_eq!(r.apply(&w, 2), vec![0., 1.5, 6., 7.5, 3., 4.5, 9., 10.5, 8., 9., 10., 11.]);
+        r.interleaved = false;
+        assert_eq!(r.apply(&w, 2), vec![0., 1.5, 3., 4.5, 6., 7.5, 9., 10.5, 8., 9., 10., 11.]);
+        assert!(!r.is_identity() && RopeRows { gain: 1.0, ..r }.is_identity());
     }
 
-    #[test]
-    fn llama3_scaling_keeps_short_wavelengths_and_divides_long_ones() {
-        let mut dd =
-            DenseDims { layers: 1, q_heads: 1, kv_heads: 1, head_dim: 128, rope_theta: 500_000.0, rope_scaling: None, tied: false, layout: SourceLayout::Hf };
-        let plain = inv_freq(&dd);
-        dd.rope_scaling = Some(RopeScaling::Llama3 { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_max_position_embeddings: 8192.0 });
-        let scaled = inv_freq(&dd);
-        assert_eq!(plain.len(), 64);
-        assert_eq!(scaled[0], plain[0], "wavelength 2π < 2048: kept");
-        assert!((scaled[63] - plain[63] / 8.0).abs() <= 1e-6 * plain[63], "the longest wavelength is divided by the factor");
-        assert!(scaled.iter().zip(&plain).all(|(s, p)| s <= p && *s >= p / 8.0 * (1.0 - 1e-6)));
-        dd.rope_scaling = Some(RopeScaling::Linear { factor: 2.0 });
-        assert!((inv_freq(&dd)[5] - plain[5] / 2.0).abs() <= 1e-7);
+    fn native() -> Value {
+        json!({"dim": 64, "n_layers": 2, "head_dim": 16, "hidden_dim": 128, "n_heads": 4, "n_kv_heads": 2,
+            "norm_eps": 1e-5, "vocab_size": 512, "rope_theta": 10000.0, "max_position_embeddings": 4096, "sparkplug_arch": "tiny_dense"})
+    }
+
+    fn hf() -> Value {
+        json!({"model_type": "llama", "hidden_size": 64, "num_hidden_layers": 2, "head_dim": 16, "intermediate_size": 128,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-5, "vocab_size": 512, "rope_theta": 10000.0,
+            "max_position_embeddings": 4096, "tie_word_embeddings": false, "hidden_act": "silu", "sparkplug_arch": "tiny_dense"})
+    }
+
+    /// `v` with `edits` made; a `null` edit removes the key.
+    fn with(mut v: Value, edits: &[(&str, Value)]) -> Value {
+        for (k, e) in edits {
+            match e {
+                Value::Null => drop(v.as_object_mut().unwrap().remove(*k)),
+                e => v[*k] = e.clone(),
+            }
+        }
+        v
+    }
+
+    fn from_hf(v: &Value) -> Result<Value, FormatError> {
+        canonical_from_hf(&serde_json::to_vec(v).unwrap()).map(|b| serde_json::from_slice(&b).unwrap())
+    }
+
+    fn from_native(v: &Value) -> Result<Value, FormatError> {
+        canonical_from_consolidated(v).map(|b| serde_json::from_slice(&b).unwrap())
+    }
+
+    /// The message of a refusal, which has to name `what`.
+    fn refused(r: Result<Value, FormatError>, what: &str) {
+        let m = r.map(|v| panic!("{what}: accepted as {v}")).unwrap_err().to_string();
+        assert!(m.contains(what), "{what}: {m}");
     }
 
     #[test]
     fn both_layouts_of_one_model_have_one_canonical_form() {
-        let native = json!({"dim": 64, "n_layers": 2, "head_dim": 16, "hidden_dim": 128, "n_heads": 4, "n_kv_heads": 2,
-            "norm_eps": 1e-5, "vocab_size": 512, "rope_theta": 10000.0, "max_position_embeddings": 4096, "sparkplug_arch": "tiny_dense"});
-        let hf = json!({"model_type": "llama", "hidden_size": 64, "num_hidden_layers": 2, "head_dim": 16, "intermediate_size": 128,
-            "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-5, "vocab_size": 512, "rope_theta": 10000.0,
-            "max_position_embeddings": 4096, "tie_word_embeddings": false, "hidden_act": "silu", "sparkplug_arch": "tiny_dense"});
-        let a = canonical_from_consolidated(&native).unwrap();
-        let b = canonical_from_hf(&serde_json::to_vec(&hf).unwrap()).unwrap();
+        let a = canonical_from_consolidated(&native()).unwrap();
+        let b = canonical_from_hf(&serde_json::to_vec(&hf()).unwrap()).unwrap();
         assert_eq!(a, b);
         let v: Value = serde_json::from_slice(&a).unwrap();
         let (arch, d, vocab, hidden, dd) = parse(&v).unwrap();
         assert_eq!((arch, d, vocab, hidden, dd.layers, dd.q_heads, dd.kv_heads, dd.head_dim, dd.tied), (ArchId::TINY_DENSE, 64, 512, 128, 2, 4, 2, 16, false));
-        assert!(is_dense(&native) && is_dense(&v));
-        // What the converter cannot represent is refused, not ignored.
-        let mut bad = hf.clone();
-        bad["attention_bias"] = json!(true);
-        assert!(canonical_from_hf(&serde_json::to_vec(&bad).unwrap()).is_err());
-        let mut bad = hf.clone();
-        bad["model_type"] = json!("qwen2");
-        assert!(canonical_from_hf(&serde_json::to_vec(&bad).unwrap()).is_err());
-        let mut bad = hf.clone();
-        bad["rope_scaling"] = json!({"rope_type": "yarn", "factor": 4.0});
-        assert!(matches!(canonical_from_hf(&serde_json::to_vec(&bad).unwrap()), Err(FormatError::Unsupported(_))));
-        let mut moe = native.clone();
-        moe["moe"] = json!({"num_experts": 8});
-        assert!(canonical_from_consolidated(&moe).is_err());
-        // A sliding window caps the context.
-        let mut sw = hf;
-        sw["sliding_window"] = json!(1024);
-        let v: Value = serde_json::from_slice(&canonical_from_hf(&serde_json::to_vec(&sw).unwrap()).unwrap()).unwrap();
-        assert_eq!(v["max_position_embeddings"], 1024);
+        assert_eq!(dd.rope, Rope::plain(10_000.0));
+        assert!(is_dense(&native()) && is_dense(&v));
+    }
+
+    /// Everything a file says is either in the artifact or an error.
+    #[test]
+    fn what_the_converter_does_not_know_is_refused_by_name() {
+        for (key, value, says) in [
+            ("attention_bias", json!(true), "biases"),
+            ("mlp_bias", json!(true), "biases"),
+            ("model_type", json!("qwen2"), "qwen2"),
+            ("hidden_act", json!("gelu"), "gelu"),
+            ("quantization_config", json!({"quant_method": "fp8"}), "quantization_config"),
+            ("final_logit_softcapping", json!(30.0), "`final_logit_softcapping` is not known"),
+            ("residual_multiplier", json!(0.22), "`residual_multiplier` is not known"),
+            ("layer_types", json!(["full_attention", "linear_attention"]), "linear_attention"),
+            // Values of the wrong type are not read as absent.
+            ("rope_theta", json!("1e6"), "`rope_theta` is \"1e6\""),
+            ("rms_norm_eps", json!("1e-5"), "`rms_norm_eps`"),
+            ("num_key_value_heads", json!(2.5), "`num_key_value_heads`"),
+        ] {
+            refused(from_hf(&with(hf(), &[(key, value)])), says);
+        }
+        for (key, value, says) in [
+            ("moe", json!({"num_experts": 8}), "`moe`"),
+            ("vision_encoder", json!({"hidden_size": 8}), "`vision_encoder`"),
+            ("quantization", json!({"qformat_weight": "fp8_e4m3"}), "`quantization`"),
+            ("llama_4_scaling", json!({"beta": 0.1}), "`llama_4_scaling`"),
+            ("q_lora_rank", json!(64), "`q_lora_rank` is not known"),
+            ("model_type", json!("mamba"), "mamba"),
+        ] {
+            refused(from_native(&with(native(), &[(key, value)])), says);
+        }
+        // What only says how a model is trained, saved or sampled passes, and so does a null.
+        let inert =
+            [("architectures", json!(["LlamaForCausalLM"])), ("torch_dtype", json!("bfloat16")), ("_name_or_path", json!("x")), ("bos_token_id", json!(1))];
+        let mut v = with(hf(), &inert);
+        v["rope_scaling"] = Value::Null;
+        v["ada_rms_norm"] = Value::Null;
+        assert_eq!(from_hf(&v).unwrap(), from_hf(&hf()).unwrap());
+        let nulls = with(native(), &[("head_dim", json!(16))]);
+        let mut n = nulls.clone();
+        n["kv_lora_rank"] = Value::Null;
+        assert_eq!(from_native(&n).unwrap(), from_native(&nulls).unwrap());
+    }
+
+    /// A key a `config.json` leaves out has the value transformers gives it, not Mistral's.
+    #[test]
+    fn missing_keys_mean_what_transformers_takes_them_to_mean() {
+        let bare = with(
+            hf(),
+            &[("rms_norm_eps", Value::Null), ("max_position_embeddings", Value::Null), ("num_key_value_heads", Value::Null), ("rope_theta", Value::Null)],
+        );
+        let v = from_hf(&bare).unwrap();
+        assert_eq!((v["norm_eps"].as_f64(), v["max_position_embeddings"].as_u64(), v["n_kv_heads"].as_u64()), (Some(1e-6), Some(2048), Some(4)));
+        assert_eq!(v["rope_theta"].as_f64(), Some(10_000.0));
+        // Mistral's window is 4096 unless the file says otherwise, and null says otherwise.
+        let mistral = with(bare, &[("model_type", json!("mistral")), ("num_key_value_heads", json!(2)), ("max_position_embeddings", json!(32768))]);
+        assert_eq!(from_hf(&mistral).unwrap()["max_position_embeddings"], 4096);
+        let mut open = mistral.clone();
+        open["sliding_window"] = Value::Null;
+        assert_eq!(from_hf(&open).unwrap()["max_position_embeddings"], 32768);
+        // Mistral 3 without RoPE parameters is YaRN with position-dependent attention.
+        refused(from_hf(&with(mistral, &[("model_type", json!("ministral3"))])), "ministral3");
+    }
+
+    /// The artifact's attention is full, so the context stops at the shortest window.
+    #[test]
+    fn sliding_windows_cap_the_context() {
+        assert_eq!(from_hf(&with(hf(), &[("sliding_window", json!(1024))])).unwrap()["max_position_embeddings"], 1024);
+        assert_eq!(from_hf(&with(hf(), &[("sliding_window", json!(1 << 20))])).unwrap()["max_position_embeddings"], 4096);
+        // Ministral-8B's params.json: a pattern over the layers.
+        let v = with(native(), &[("sliding_window", json!([null, 2048, 2048, 2048]))]);
+        assert_eq!(from_native(&v).unwrap()["max_position_embeddings"], 2048);
+        assert_eq!(from_native(&with(native(), &[("sliding_window", json!([null, null]))])).unwrap()["max_position_embeddings"], 4096);
+        assert!(from_native(&with(native(), &[("sliding_window", json!(["x"]))])).is_err());
+    }
+
+    /// YaRN reaches the artifact twice: in the table and in the q and k rows.
+    #[test]
+    fn the_attention_factor_scales_the_rows_that_rotate() {
+        let v = with(native(), &[("yarn", json!({"factor": 16, "original_max_position_embeddings": 256, "beta": 4, "alpha": 1}))]);
+        let c = from_native(&v).unwrap();
+        let dd = parse(&c).unwrap().4;
+        assert!(matches!(dd.rope.scaling, Some(RopeScaling::Yarn { factor, .. }) if factor == 16.0));
+        let r = dd.rope_rows();
+        assert_eq!((r.rows, r.head_dim, r.interleaved), (96, 16, true));
+        assert_eq!(r.gain, (0.1 * 16f64.ln() + 1.0) as f32);
+        assert_eq!((r.source(1), r.source(96)), ((2, r.gain), (96, 1.0)));
     }
 }

@@ -26,7 +26,8 @@ use sparkplug_core::telemetry::HeadFallback;
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::weights::{HostRegion, WeightStore};
 use sparkplug_core::{CachePolicy, EngineError, HostStatePool, PoolConfig, ProfileEvidence, ResolvedProfile, RuntimeProfile};
-use sparkplug_format::fixture::dense::{self as fx, Variant};
+use sparkplug_format::convert::dense::SourceLayout;
+use sparkplug_format::fixture::dense::{self as fx, ConfigStyle, RopeKind, Variant};
 use sparkplug_format::MemStore;
 use sparkplug_models::{model_from_store, BoundDense, DenseArch};
 
@@ -136,17 +137,27 @@ fn a_backend_without_the_dense_kernels_is_refused() {
 }
 
 /// The engine against a textbook forward pass in f64 over the source checkpoint, in the source's
-/// own RoPE convention: what the converter permuted, the kernels rotate and attend back — with the
-/// RoPE permutation (consolidated), a tied head and Llama 3.1 frequency scaling. Greedy decoding
-/// emits the oracle's argmax wherever the oracle's top two are not within the error.
+/// own RoPE convention and by its own parameters: what the converter permuted, the kernels rotate
+/// and attend back — with the RoPE permutation (consolidated), a tied head, a base that is not the
+/// usual one, Llama 3.1 and YaRN frequency scaling, and YaRN's attention factor, which the oracle
+/// applies to `cos` and `sin` and the converter to the q and k rows. Greedy decoding emits the
+/// oracle's argmax wherever the oracle's top two are not within the error.
 #[test]
 fn the_engine_matches_the_textbook_oracle_of_the_source_checkpoint() {
     // |engine − oracle| for a logprob, over the standard deviation of the position's logits: BF16
-    // activations between kernels. Measured: at most 0.022 on these variants (0.034 absolute with
-    // logits of SD 1.8, 0.14 with a tied head's SD 8.3).
+    // activations between kernels. Measured: at most 0.022 on the variants whose weights convert
+    // exactly, 0.032 with YaRN's attention factor, whose scaled rows round to BF16 INT4 steps.
     const TOL: f64 = 0.04;
     let dir = tempfile::tempdir().unwrap();
-    let variants = [Variant::NATIVE, Variant { tied: true, ..Variant::HF }, Variant { llama3_rope: true, ..Variant::NATIVE }];
+    let variants = [
+        Variant::NATIVE,
+        Variant { tied: true, ..Variant::HF },
+        Variant { rope: RopeKind::Llama3, ..Variant::NATIVE },
+        Variant { rope: RopeKind::Theta1M, style: ConfigStyle::V5, ..Variant::HF },
+        Variant { rope: RopeKind::Yarn, ..Variant::NATIVE },
+        Variant { rope: RopeKind::Yarn, style: ConfigStyle::V5, ..Variant::HF },
+        Variant { rope: RopeKind::YarnUnscaled, ..Variant::NATIVE },
+    ];
     for v in variants {
         let ck = fx::write_checkpoint(dir.path(), DENSE_SEED, v).unwrap();
         let r = dense(RigOptions { dense: Some(v), ..Default::default() });
@@ -178,6 +189,28 @@ fn the_engine_matches_the_textbook_oracle_of_the_source_checkpoint() {
         eprintln!("{v:?}: max |logprob − oracle| / SD(logits) = {worst:.4} over 24 positions × top 8; {decided} argmax decided");
         assert!(worst < TOL, "{v:?}: {worst}");
         assert!(decided >= 12, "{v:?}: only {decided} positions with a clear argmax");
+    }
+}
+
+/// One model whose file spells its rotation in three ways emits one text. The converter once read
+/// the base from `rope_theta` alone and fell back to 10,000: a `config.json` of transformers 5, which
+/// has it in `rope_parameters`, converted, verified and generated the text of another model.
+#[test]
+fn the_spelling_of_the_rotation_does_not_change_a_token() {
+    let run = |v: Variant| {
+        let r = dense(RigOptions { dense: Some(v), ..Default::default() });
+        let prompt = r.prompt("Spark plugs ignite the mixture in the cylinder; this one ignites tokens.");
+        emitted_tokens(&r.run(fixed(&prompt, 32)))
+    };
+    let fallback = run(Variant::HF);
+    for rope in [RopeKind::Theta1M, RopeKind::Yarn] {
+        let v4 = Variant { rope, ..Variant::HF };
+        let want = run(v4);
+        assert_eq!(want.len(), 32);
+        assert_eq!(run(Variant { style: ConfigStyle::V5, ..v4 }), want, "{rope:?}: rope_parameters");
+        assert_eq!(run(v4.with_layout(SourceLayout::Consolidated)), want, "{rope:?}: Mistral's own file");
+        let same = want.iter().zip(&fallback).filter(|(a, b)| a == b).count();
+        assert!(same < 24, "{rope:?} and the fallback base agree on {same} of 32 tokens: the test cannot tell them apart");
     }
 }
 

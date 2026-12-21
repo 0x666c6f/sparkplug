@@ -10,7 +10,6 @@ use sparkplug_core::layouts::{int4_decode, mxfp8_decode, GroupMatrix};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
 use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
 
-use super::dense;
 use super::inventory::{tensors, Dims, Src};
 use super::safetensors::Checkpoint;
 use crate::checksum::{blake3, crc32c_append};
@@ -115,6 +114,19 @@ fn source_row(ck: &Checkpoint, parts: &[String], r: usize) -> Result<Vec<f32>, F
         base += n;
     }
     Err(FormatError::Invalid(format!("row {r} beyond the sources")))
+}
+
+/// An artifact cannot show that its parameters were misread when it was written: its frequencies
+/// are the ones they give either way. Reading the checkpoint again can.
+fn same_params(stored: &[u8], source: &[u8]) -> Result<(), FormatError> {
+    let json = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).map_err(|e| FormatError::Invalid(format!("META_PARAMS: {e}")));
+    let (a, b) = (json(stored)?, json(source)?);
+    let keys: std::collections::BTreeSet<&String> = [&a, &b].iter().filter_map(|v| v.as_object()).flat_map(|m| m.keys()).collect();
+    let differ: Vec<String> = keys.into_iter().filter(|k| a[k.as_str()] != b[k.as_str()]).map(|k| format!("{k} {} (the checkpoint: {})", a[k], b[k])).collect();
+    if differ.is_empty() {
+        return Ok(());
+    }
+    Err(FormatError::Invalid(format!("META_PARAMS is not what this checkpoint converts to: {}; convert it again", differ.join(", "))))
 }
 
 /// Verifies an artifact. With `sources`, also re-derives a sample of every tensor.
@@ -240,9 +252,11 @@ fn sample_check(
         Some(p) => Some(Checkpoint::open(p)?),
         None => None,
     };
-    // A dense artifact's sources are named as the checkpoint at hand names them.
+    // A dense artifact's sources are named as the checkpoint at hand names them, and its canonical
+    // parameters are the ones the checkpoint's own file gives.
     if let (Some(dd), Some(ck)) = (dims.dense.as_mut(), &ck) {
         dd.layout = ck.layout;
+        same_params(params, &super::read_params(ck)?.0)?;
     }
     let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), None)?;
     let src_of: HashMap<&str, &Src> = planned.iter().map(|p| (p.name.as_str(), &p.src)).collect();
@@ -280,7 +294,10 @@ fn sample_check(
             (Src::Int4(parts) | Src::Int4Rope { parts, .. }, Some(ck)) => {
                 for row in sample_rows(n, k, ti as u64) {
                     let w = match src {
-                        Src::Int4Rope { rope_rows, head_dim, .. } => source_row(ck, parts, dense::rope_source_row(row as u64, *rope_rows, *head_dim) as usize)?,
+                        Src::Int4Rope { rope, .. } => {
+                            let (s, gain) = rope.source(row as u64);
+                            source_row(ck, parts, s as usize)?.iter().map(|x| x * gain).collect()
+                        }
                         _ => source_row(ck, parts, row)?,
                     };
                     let q = int4::quantize(&w, 1, k);
@@ -345,7 +362,7 @@ fn sample_check(
             // Derived from the parameters alone.
             (Src::RopeInvFreq, _) => {
                 let dd = dims.dense.as_ref().ok_or_else(|| FormatError::Invalid(format!("{}: RoPE frequencies of a model that is not dense", t.name)))?;
-                if r.at(t.offset, t.bytes)? != crate::formats::raw::f32_bytes(&dense::inv_freq(dd)) {
+                if r.at(t.offset, t.bytes)? != crate::formats::raw::f32_bytes(&dd.rope.inv_freq(dd.head_dim)) {
                     return Err(mismatch(t, "inverse frequencies".into()));
                 }
                 checked = 1;

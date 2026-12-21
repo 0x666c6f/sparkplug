@@ -34,9 +34,11 @@ use sparkplug_core::arch::*;
 use sparkplug_core::backend::*;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
+use sparkplug_core::numerics::f32_slice;
 use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, WeightStore};
 
 use crate::hybrid::{spk_weight, SCREEN_CAP, SCREEN_MIN_RANK};
+use crate::rope::RopeParams;
 
 /// The largest context the engine serves.
 pub const MAX_CONTEXT_CAP: u32 = 524_288;
@@ -55,6 +57,7 @@ pub struct DenseDims {
     pub hidden: u32,
     pub eps: f32,
     pub max_context: u32,
+    pub rope: RopeParams,
 }
 
 impl DenseDims {
@@ -73,6 +76,7 @@ impl DenseDims {
             hidden: int("hidden_dim")?,
             eps: v["norm_eps"].as_f64().unwrap_or(1e-5) as f32,
             max_context: v["max_position_embeddings"].as_u64().unwrap_or(MAX_CONTEXT_CAP as u64).min(MAX_CONTEXT_CAP as u64) as u32,
+            rope: RopeParams::from_params(&v)?,
         };
         if d.layers == 0 || d.q_heads == 0 || d.kv_heads == 0 || d.q_heads % d.kv_heads != 0 {
             return Err(ArchError::BadShape(format!("{} q heads over {} KV heads in {} layers", d.q_heads, d.kv_heads, d.layers)));
@@ -113,6 +117,13 @@ impl DenseArch {
         }
         let params = store.metadata(MetaKind::Params).ok_or_else(|| ArchError::MissingTensor("params.json metadata".into()))?;
         let dims = DenseDims::from_params(params)?;
+        // The table the kernels rotate by is the one the parameters describe. (With device residency
+        // the host has no bytes to compare.)
+        if let Ok(t) = store.tensor(TensorRole::RopeInvFreq, None) {
+            if !t.host.is_empty() {
+                dims.rope.check_table(dims.head_dim, &f32_slice(t.host))?;
+            }
+        }
         let screen = store.tensor(TensorRole::HeadQ2Codes, None).is_ok() && store.tensor(TensorRole::HeadQ2Params, None).is_ok();
         let spec = ArchSpec {
             name: id.name(),

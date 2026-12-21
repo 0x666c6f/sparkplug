@@ -2,7 +2,9 @@
 pub mod dense;
 pub mod inspect;
 pub mod inventory;
+pub mod keys;
 pub mod plan;
+pub mod rope;
 pub mod safetensors;
 pub mod verify;
 pub mod write;

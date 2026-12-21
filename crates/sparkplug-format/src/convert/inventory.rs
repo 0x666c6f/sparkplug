@@ -6,7 +6,7 @@ use sparkplug_core::layouts::{int4_stride, mxfp8_stride, ExpertGeom, W25_SIGN_MA
 use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
 
-use super::dense::{self, DenseDims, SourceLayout};
+use super::dense::{self, DenseDims, RopeRows, SourceLayout};
 use super::safetensors::Checkpoint;
 use crate::FormatError;
 
@@ -189,14 +189,13 @@ pub enum Src {
     Raw(Vec<String>),
     /// Row-stacked BF16 matrices, quantized to INT4-g32.
     Int4(Vec<String>),
-    /// As `Int4`, with the rows of each q and k head (the first `rope_rows` rows) permuted from
-    /// interleaved RoPE pairs to rotate-half ([`dense::rope_source_row`]).
+    /// As `Int4`, with the rows of the q and k heads as the artifact's rotation needs them:
+    /// permuted from interleaved pairs to rotate-half, multiplied by YaRN's attention factor.
     Int4Rope {
         parts: Vec<String>,
-        rope_rows: u64,
-        head_dim: u64,
+        rope: RopeRows,
     },
-    /// The RoPE inverse frequencies, derived from the parameters ([`dense::inv_freq`]).
+    /// The RoPE inverse frequencies, derived from the parameters ([`super::rope::Rope::inv_freq`]).
     RopeInvFreq,
     /// Rows of the LM head selected by the shortlist (`MTP_DRAFT_HEAD`).
     DraftHead,
@@ -455,7 +454,7 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
     }
     let mut b = Builder { out: Vec::new(), ckpt };
     let (d, v, hd) = (dims.d, dims.vocab, dd.head_dim);
-    let (qkv_rows, rope_rows) = dd.qkv_rows();
+    let (qkv_rows, rope) = (dd.qkv_rows().0, dd.rope_rows());
     let t = SecKey::Trunk;
     let hf = dd.layout == SourceLayout::Hf;
     for l in 0..dd.layers {
@@ -468,8 +467,7 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
             src("attention.wk.weight", "self_attn.k_proj.weight"),
             src("attention.wv.weight", "self_attn.v_proj.weight"),
         ];
-        // A consolidated checkpoint's q and k rows pair interleaved; the artifact's rotate half.
-        let qkv = if hf { Src::Int4(qkv) } else { Src::Int4Rope { parts: qkv, rope_rows, head_dim: hd } };
+        let qkv = if rope.is_identity() { Src::Int4(qkv) } else { Src::Int4Rope { parts: qkv, rope } };
         b.int4(n("attn.qkv"), R::AttnQkv, bi, t, qkv_rows, d, qkv)?;
         b.int4(n("attn.o_proj"), R::AttnOproj, bi, t, d, dd.q_heads * hd, Src::Int4(vec![src("attention.wo.weight", "self_attn.o_proj.weight")]))?;
         b.raw(n("ffn_norm"), R::ResidFfnNorm, bi, t, &[d], vec![src("ffn_norm.weight", "post_attention_layernorm.weight")])?;
