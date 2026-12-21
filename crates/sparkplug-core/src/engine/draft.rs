@@ -15,8 +15,8 @@
 //! allocates nothing in them keeps the decode loop's host turn free of allocation.
 use std::sync::Arc;
 
-use crate::arch::WindowLimits;
-use crate::backend::SPK_MTP_MAX_BATCH;
+use crate::arch::{ArchSpec, WindowLimits};
+use crate::backend::{Backend, SPK_MTP_MAX_BATCH};
 use crate::ids::TokenId;
 
 /// Drafts for the windows of one request at a time.
@@ -44,7 +44,9 @@ pub type HostDrafterFactory = Arc<dyn Fn() -> Box<dyn HostDrafter> + Send + Sync
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostDraftConfig {
     /// The most host drafts a window holds, 1 ..= 7. The architecture's windows
-    /// (`ArchSpec::max_window_k`) and the request's K bound it as well.
+    /// (`ArchSpec::max_window_k`), the rows the backend computes exactly
+    /// (`Backend::max_window_rows`: 3 drafts on the CUDA kernels) and the request's K bound it as
+    /// well.
     pub max_k: u8,
 }
 
@@ -61,6 +63,18 @@ impl HostDraftConfig {
         }
         Ok(())
     }
+}
+
+/// The largest K of a step on `backend`, for the windows of the MTP drafter and for the host's:
+/// the architecture's and, for the host's, `host_max_k` (`None` without a host drafter), within
+/// the rows the backend's window kernels compute exactly ([`Backend::max_window_rows`]). Both are
+/// 0 on a backend whose kernels cannot verify drafts (`DeviceCaps::mtp_drafter`).
+pub(super) fn window_ks(spec: &ArchSpec, backend: &dyn Backend, host_max_k: Option<u8>) -> (u8, u8) {
+    if !backend.caps().mtp_drafter {
+        return (0, 0);
+    }
+    let exact = backend.max_window_rows().saturating_sub(1).min(u8::MAX as u32) as u8;
+    (spec.max_k.min(exact), host_max_k.map_or(0, |k| k.min(spec.max_window_k).min(exact)))
 }
 
 /// K of a host window in a batch of `batch` decoding slots: the windows of a batch share the

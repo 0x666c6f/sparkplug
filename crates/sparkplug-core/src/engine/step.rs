@@ -32,7 +32,7 @@ use std::time::Instant;
 use smallvec::SmallVec;
 
 use super::batch::BatchPlan;
-use super::draft::{host_k_for_batch, HostDrafter, HostDrafterFactory};
+use super::draft::{host_k_for_batch, window_ks, HostDrafter, HostDrafterFactory};
 use super::fifo::{Next, Queued};
 use super::prefill::passes_with;
 use super::*;
@@ -70,11 +70,13 @@ struct Runner {
     resident: Option<RequestId>,
     /// `DeviceCaps::in_graph_stochastic` of the backend.
     stochastic_in_graph: bool,
-    /// The largest K a step runs with: the architecture's, or 0 on a backend whose kernels do
-    /// not run the drafter's program (`DeviceCaps::mtp_drafter`).
+    /// The largest K a step runs with: the architecture's, within the rows the backend computes
+    /// exactly, or 0 on a backend whose kernels do not run the drafter's program
+    /// ([`window_ks`]).
     k_max: u8,
     /// The largest K of a host window: `EngineConfig::host_drafts` within the architecture's
-    /// windows, or 0 without a host drafter or on a backend whose kernels cannot verify drafts.
+    /// windows and the backend's rows, or 0 without a host drafter or on a backend whose kernels
+    /// cannot verify drafts.
     host_k_max: u8,
     /// The host drafters no active request holds: one per request the engine can hold active,
     /// built at start-up and lent at admission.
@@ -348,8 +350,11 @@ impl Runner {
                 spec.max_window_k, spec.max_k, geom.ring_entries
             )));
         }
-        // The largest window: the MTP drafter's or the host's.
-        let limits = Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows: 1 + spec.max_window_k as u32, max_context: cfg.max_context };
+        // The largest window: the MTP drafter's or the host's, within the rows the backend
+        // computes exactly. The program refuses a step of more rows than it has scratch for, so
+        // no window the kernels would compute differently can run, whoever asks for it.
+        let max_step_rows = (1 + spec.max_window_k as u32).min(backend.max_window_rows()).max(1);
+        let limits = Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows, max_context: cfg.max_context };
         let mut scratch = ScratchMap { control, ..Default::default() };
         for (name, bytes) in arch.scratch_plan(&limits).buffers {
             scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch)?);
@@ -360,12 +365,8 @@ impl Runner {
         let stochastic_in_graph = backend.caps().in_graph_stochastic;
         // The drafter's program and the screened head use kernel operations a backend may lack
         // (docs/M2_NOTES.md): without them a device runs K = 0, or the full head.
-        let (drafter, head_screen) = (backend.caps().mtp_drafter, backend.caps().head_screen);
-        let k_max = if drafter { spec.max_k } else { 0 };
-        let host_k_max = match &host {
-            Some(_) if drafter => cfg.host_drafts.max_k.min(spec.max_window_k),
-            _ => 0,
-        };
+        let head_screen = backend.caps().head_screen;
+        let (k_max, host_k_max) = window_ks(&spec, backend.as_ref(), host.is_some().then_some(cfg.host_drafts.max_k));
         let drafters = match &host {
             Some(build) if host_k_max > 0 => (0..cap).map(|_| build()).collect(),
             _ => vec![],

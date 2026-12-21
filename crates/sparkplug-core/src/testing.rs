@@ -171,6 +171,9 @@ impl Backend for SharedBackend {
     fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
         self.0.lock().unwrap().launch_dense(call)
     }
+    fn max_window_rows(&self) -> u32 {
+        self.0.lock().unwrap().max_window_rows()
+    }
 }
 
 impl<B: Backend> Backend for InterposedBackend<B> {
@@ -260,6 +263,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
         self.inner.launch_dense(call)
+    }
+    fn max_window_rows(&self) -> u32 {
+        self.inner.max_window_rows()
     }
 }
 

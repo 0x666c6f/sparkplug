@@ -261,6 +261,11 @@ impl Backend for ReferenceBackend {
         }
         self.execute_dense(call)
     }
+    /// Every row is computed on its own, whatever the launch holds: a window is as long as the
+    /// step control block allows.
+    fn max_window_rows(&self) -> u32 {
+        crate::arch::WindowLimits::MAX_ROWS
+    }
 }
 
 #[cfg(test)]

@@ -73,8 +73,10 @@ lets any accepted path, not only a prefix of the window, become the committed st
 - **The co-routing planner emits the `Groups` record of K05 byte for byte** (§6), counts the bytes a
   window streams, and holds the expert union under a budget without touching any distribution, by
   dropping whole rows.
-- **A chain of up to 7 lookup drafts needs no new kernel and no new ABI record** (§7.1): a step part
-  without draft steps, a host turn between steps and a longer state ring. A request that keeps the MTP
+- **A chain of up to 3 lookup drafts needs no new kernel, and one of up to 7 no new ABI record**
+  (§7.1): a step part without draft steps, a host turn between steps and a longer state ring. The CUDA
+  window kernels compute 4 rows exactly, so the engine holds windows to 4 rows on them
+  (`Backend::max_window_rows`); 5 to 8 rows need K03, K06, K12 and K13 widened. A request that keeps the MTP
   drafter as well owes the MTP block its KV rows in every step, at most 0.85 ms. Trees need a variant
   of four entry points, and a budget a fifth (§7.2).
 - **The host's turn is 0.42 µs of CPU per step** `[MEASURED]`, 3.62 µs if the host also verifies (§9),
@@ -606,14 +608,33 @@ with the rows above them.
 
 ## 7. The seam to the device
 
-### 7.1 Chains of lookup drafts: no new kernel
+### 7.1 Chains of lookup drafts: no new kernel up to 4 rows
 
-A window of row 0 and up to 7 lookup drafts stays inside every limit of version 1: `window_ids[8]`,
-`emit_ids[8]` and `cand_count[8]` of the step control block, the 8 rows per launch the decode kernels
-are written for, K09's rows in order with one ring entry per row, the Q2 screen's eligibility up to 8
-rows, and a `verify_commit` that counts leading matches whatever K is. The verifier of §5 agrees with
+A window of row 0 and up to 7 lookup drafts fits the records of version 1: `window_ids[8]`,
+`emit_ids[8]` and `cand_count[8]` of the step control block, K09's rows in order with one ring entry per
+row, and a `verify_commit` that counts leading matches whatever K is. The verifier of §5 agrees with
 the reference backend's `verify_commit` for K = 0…7 (`tests/seam.rs`). No kernel entry point and no
-record of the ABI changes. What the engine needs:
+record of the ABI changes.
+
+**The kernels as written take 4 rows.** An earlier version of this section said 8. Beyond 4 rows a
+window either fails on the device or is computed in another arithmetic than K = 0, which breaks the
+parity this document rests on (finding P1-6 of the version 1 review, read from the sources):
+
+| Kernel | Bound | A window of 5 to 8 rows |
+|---|---|---|
+| K13 screen, and the draft head's screen | `SPK_M2_SCREEN_ROWS` | refused: the engine goes to `Failed` |
+| K03 `linear_decode`, INT4 | `kU4MaxRows` | leaves the exact window kernel for the FP16 path, which rounds differently |
+| K06 `w25_decode` | `kLineRows` | leaves the line kernel for one that sums in another order |
+| K12 `smqa_attend` | `kSmqaDecodeRows` | splits a row's sum over fewer blocks |
+
+`Backend::max_window_rows` states the bound. Its default is 4 (`EXACT_WINDOW_ROWS`), which is what the
+CUDA backend reports; the reference backend, which computes every row on its own, reports 8. The engine
+clamps the K of its MTP and host windows to it and sizes the scratch of the step program with it, so a
+longer window is refused before a launch (`sparkplug-models/tests/window_rows.rs`, W-1…W-5). **On the
+device a lookup window therefore holds at most 3 drafts**, whatever `host_drafts.max_k` says. Once the
+four kernels compute 8 rows exactly, the backend overrides `max_window_rows` and nothing else changes.
+
+What the engine needs:
 
 | Need | Detail |
 |---|---|
