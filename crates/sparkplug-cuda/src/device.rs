@@ -48,6 +48,9 @@ pub struct Device {
     /// Host address and size of every host-visible allocation (STAGING), by device address.
     /// Everything else is device memory the host reaches with `spk_rt_copy`.
     host_of: BTreeMap<Dev, (u64, u64)>,
+    /// A fork not yet joined (`fork` … `join`): the capture is not cut inside one, since a
+    /// capture must end with the side stream joined.
+    forked: bool,
     /// Blocks of the streaming probe (0 = the shim's default launch plan).
     pub probe_blocks: u32,
     /// Every class is allocated host-visible (pinned, one address on both sides). Slower for
@@ -69,7 +72,18 @@ impl Device {
         // The drafter's program runs on the device (K02 PAIR, K11 packed norms and offsets), K14
         // draws, and K13 screens the head through its Q2 copy (k13_screen.cu).
         let caps = DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: true, mtp_drafter: true, head_screen: true };
-        Ok(Device { rt, caps, info, graphs: vec![], capture: None, adopted: vec![], host_of: BTreeMap::new(), probe_blocks: 0, host_visible: false })
+        Ok(Device {
+            rt,
+            caps,
+            info,
+            graphs: vec![],
+            capture: None,
+            adopted: vec![],
+            host_of: BTreeMap::new(),
+            forked: false,
+            probe_blocks: 0,
+            host_visible: false,
+        })
     }
 
     pub fn info(&self) -> &SpkDeviceInfo {
@@ -186,7 +200,7 @@ impl Device {
     fn captured_call(&mut self) -> Result<(), BackendError> {
         let Some((parts, calls)) = &mut self.capture else { return Ok(()) };
         *calls += 1;
-        if !parts.is_empty() || *calls < HEAD_PART_CALLS {
+        if !parts.is_empty() || *calls < HEAD_PART_CALLS || self.forked {
             return Ok(());
         }
         let mut g = std::ptr::null_mut();
@@ -205,6 +219,38 @@ impl Device {
         // SAFETY: `rt` is live; the caller's two device ranges hold `n` f32 and `n` f64.
         let s = unsafe { crate::step_graph::ffi::spk_m2_sample_weights(self.rt, logits as *const f32, weights as *mut f64, n, temperature, best) };
         self.check(s, "spk_m2_sample_weights")
+    }
+
+    /// Dual stream (ADR-013 §3): the side stream waits for everything enqueued so far, and may
+    /// run beside what follows on the stream.
+    pub fn fork(&mut self) -> Result<(), BackendError> {
+        if self.forked {
+            return Err(BackendError::Invalid("fork inside a fork".into()));
+        }
+        // SAFETY: `rt` is live.
+        self.check(unsafe { ffi::spk_rt_fork(self.rt) }, "spk_rt_fork")?;
+        self.forked = true;
+        Ok(())
+    }
+
+    /// The lane later launches go to: the side stream (`true`, inside a fork) or the stream.
+    pub fn lane(&mut self, side: bool) -> Result<(), BackendError> {
+        if side && !self.forked {
+            return Err(BackendError::Invalid("the side lane outside a fork".into()));
+        }
+        // SAFETY: `rt` is live.
+        self.check(unsafe { ffi::spk_rt_lane(self.rt, side as u32) }, "spk_rt_lane")
+    }
+
+    /// The stream waits for the side stream's work; launches return to the stream.
+    pub fn join(&mut self) -> Result<(), BackendError> {
+        if !self.forked {
+            return Err(BackendError::Invalid("join without a fork".into()));
+        }
+        // SAFETY: `rt` is live.
+        self.check(unsafe { ffi::spk_rt_join(self.rt) }, "spk_rt_join")?;
+        self.forked = false;
+        Ok(())
     }
 
     pub fn begin_graph(&mut self) -> Result<(), BackendError> {

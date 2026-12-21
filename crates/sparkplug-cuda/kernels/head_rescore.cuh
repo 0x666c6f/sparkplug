@@ -267,7 +267,7 @@ SpkStatus launch_rescore(SpkRt* rt, RescoreP rp, uint32_t rows, uint32_t tiles, 
       }
     }
     rp.per = 1;
-    k_rescore_u4<<<grid, 32u * (rp.ks > 4u ? rp.ks : 4u), 0, rt->stream>>>(rp);
+    k_rescore_u4<<<grid, 32u * (rp.ks > 4u ? rp.ks : 4u), 0, spk_stream(rt)>>>(rp);
     return spk_launched(rt, what_u4);
   }
   uint32_t ks = k03_plan_ksplit(tiles, groups32), per = rows;
@@ -275,7 +275,7 @@ SpkStatus launch_rescore(SpkRt* rt, RescoreP rp, uint32_t rows, uint32_t tiles, 
   while (ks > 1u && k03_decode_smem(ks, per, d) > kK03SmemLimit) ks /= 2;
   rp.ks = ks;
   rp.per = per;
-  k_rescore_mma<<<grid, 32u * (ks > 4u ? ks : 4u), 0, rt->stream>>>(rp);
+  k_rescore_mma<<<grid, 32u * (ks > 4u ? ks : 4u), 0, spk_stream(rt)>>>(rp);
   return spk_launched(rt, what_mma);
 }
 

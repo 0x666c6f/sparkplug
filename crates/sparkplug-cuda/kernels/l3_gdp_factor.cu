@@ -138,6 +138,6 @@ extern "C" SpkStatus spk_m2_gdp_materialize(SpkRt* rt, const SpkGdpDecodeArgs* a
   p.kd = a->heads * p.nh * p.dk;
   p.s_bytes = (uint64_t)a->heads * p.dv * p.dk * 4u;
   p.out_win = p.out != nullptr ? (uint16_t*)(p.out + p.s_bytes) : nullptr;
-  k_gdp_materialize<<<a->heads, threads, 0, rt->stream>>>(p);
+  k_gdp_materialize<<<a->heads, threads, 0, spk_stream(rt)>>>(p);
   return spk_launched(rt, "L3 gdp_materialize");
 }

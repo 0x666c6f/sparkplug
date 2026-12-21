@@ -184,6 +184,10 @@ __device__ __forceinline__ unsigned long long spk_ld_weight(const unsigned long 
   }
 }
 
+/* The stream a launch goes to: the side stream while the runtime's lane is the side (spk_rt_lane,
+ * ADR-013 §3), the runtime's stream otherwise. Every launcher launches on it. */
+static inline cudaStream_t spk_stream(SpkRt* rt) { return rt->lane ? rt->side : rt->stream; }
+
 template <typename... KArgs, typename... Args>
 static inline void spk_launch_as(SpkRt* rt, bool dependent, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
   cudaLaunchAttribute at[1];
@@ -193,7 +197,7 @@ static inline void spk_launch_as(SpkRt* rt, bool dependent, void (*kernel)(KArgs
   cfg.gridDim = grid;
   cfg.blockDim = block;
   cfg.dynamicSmemBytes = smem;
-  cfg.stream = rt->stream;
+  cfg.stream = spk_stream(rt);
   cfg.attrs = at;
   cfg.numAttrs = (dependent && rt->pdl) ? 1u : 0u;
   (void)cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);

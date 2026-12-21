@@ -764,6 +764,17 @@ impl Backend for ShadowBackend {
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.cuda.copy(dst, src)
     }
+    // Lanes go to the device; every launch here is followed by a sync of both streams, so the
+    // reference's issue order is the device's.
+    fn fork(&mut self) -> Result<(), BackendError> {
+        self.cuda.fork()
+    }
+    fn lane(&mut self, side: bool) -> Result<(), BackendError> {
+        self.cuda.lane(side)
+    }
+    fn join(&mut self) -> Result<(), BackendError> {
+        self.cuda.join()
+    }
     fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
         let fam = call.family();
         self.cuda.sync()?;

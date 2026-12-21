@@ -305,7 +305,7 @@ extern "C" SpkStatus spk_m2_mxfp4_w2_sparse(SpkRt* rt, const SpkExpertArgs* a) {
 
   const dim3 grid(slots, (kl + kTile - 1u) / kTile);
   const uint32_t smem = 4u * nm + 4u * kRound * kTile;
-  k_w2_sparse<<<grid, kThreads, smem, rt->stream>>>(p);
+  k_w2_sparse<<<grid, kThreads, smem, spk_stream(rt)>>>(p);
   SPK_TRY(spk_launched(rt, "L2 w2_sparse"));
   if (!reduce) return SPK_OK;
   return spk_expert_reduce_launch(rt, a, kl);

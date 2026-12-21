@@ -182,6 +182,10 @@ pub struct EngineArgs {
     /// the emitted tokens do not.
     #[arg(long, env = "SPARKPLUG_NO_DRAFT_SCREEN")]
     pub no_draft_screen: bool,
+    /// Run every step on one stream instead of running its routed experts beside the mixer on a
+    /// second stream (ADR-013 §3). The tokens are the same either way.
+    #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM")]
+    pub no_dual_stream: bool,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is
     /// finished from the full logits and counted as a host step.
     #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = 0)]

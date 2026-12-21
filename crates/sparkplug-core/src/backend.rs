@@ -1057,6 +1057,24 @@ pub trait Backend: Send {
     /// M0 addition: host read of backend memory after `sync`.
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError>;
 
+    /// Dual stream (ADR-013 §3): the launches after `fork` and `lane(true)` may run beside the
+    /// ones after `lane(false)`, until `join`, after which everything waits for both. A program
+    /// only forks around launches that touch disjoint memory, so issue order computes what the
+    /// device computes: a backend without a second stream runs the calls in issue order, which
+    /// is what these defaults do.
+    fn fork(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// The lane the following launches go to: the side (`true`, inside a fork) or the origin.
+    fn lane(&mut self, side: bool) -> Result<(), BackendError> {
+        let _ = side;
+        Ok(())
+    }
+    /// Ends a fork: the origin waits for the side's launches, and launches return to it.
+    fn join(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// Device attributes (`spk_rt_probe`); `None` on a backend that is not a CUDA device.
     fn device_info(&self) -> Option<SpkDeviceInfo> {
         None

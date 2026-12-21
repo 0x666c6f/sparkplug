@@ -115,6 +115,10 @@ pub struct EngineConfig {
     pub head: HeadConfig,
     pub cache: CacheConfig,
     pub telemetry: TelemetryConfig,
+    /// Dual stream (ADR-013 §3; on unless `--no-dual-stream`): a step's MoE blocks run their
+    /// routed experts beside the mixer, on the backend's second stream. The tokens are the same
+    /// either way.
+    pub dual_stream: bool,
 }
 
 impl EngineConfig {
@@ -137,6 +141,7 @@ impl Default for EngineConfig {
             head: HeadConfig::default(),
             cache: CacheConfig::default(),
             telemetry: TelemetryConfig::default(),
+            dual_stream: true,
         }
     }
 }

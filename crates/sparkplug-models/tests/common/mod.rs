@@ -9,7 +9,7 @@ use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, Precapture, RouterConfig,
 };
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
-use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, SampleRewrite, SharedBackend, SharedPool};
+use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
 use sparkplug_format::{MemStore, Tekken};
@@ -53,6 +53,9 @@ pub struct RigOptions {
     pub turn_keep: u32,
     pub anchor_interval: u32,
     pub fork_threshold: f32,
+    /// `EngineConfig::dual_stream`, and where the backend logs its lanes (`log_lanes`).
+    pub dual_stream: bool,
+    pub lanes: Option<LaneLog>,
 }
 
 impl Default for RigOptions {
@@ -75,6 +78,8 @@ impl Default for RigOptions {
             turn_keep: 8,
             anchor_interval: 4_096,
             fork_threshold: 0.5,
+            dual_stream: EngineConfig::default().dual_stream,
+            lanes: None,
         }
     }
 }
@@ -113,6 +118,9 @@ pub fn rig_with(o: RigOptions) -> Rig {
     if let Some(f) = o.rewrite_sample {
         ib = ib.rewrite_sample(f);
     }
+    if let Some(log) = o.lanes {
+        ib = ib.log_lanes(log);
+    }
     let gate = ib.gate.clone();
     let backend: Box<dyn Backend> = Box::new(ib);
     let mut cfg = EngineConfig {
@@ -122,6 +130,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         default_k: o.default_k,
         head: o.head,
         precapture: o.precapture,
+        dual_stream: o.dual_stream,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {

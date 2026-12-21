@@ -170,7 +170,7 @@ extern "C" SpkStatus spk_sg_begin(SpkRt* rt, const SpkSgArgs* a) {
   SPK_ARGS(rt, a, "sg_begin");
   SPK_TRY(check(rt, a, "sg_begin"));
   SPK_REQUIRE(rt, a->batch && a->entry_slots, "sg_begin: a batched graph needs the batch view and the working slot records");
-  k_sg_begin<<<1, 32u * a->entries, 0, rt->stream>>>(*a);
+  k_sg_begin<<<1, 32u * a->entries, 0, spk_stream(rt)>>>(*a);
   return spk_launched(rt, "sg_begin");
 }
 
@@ -178,7 +178,7 @@ extern "C" SpkStatus spk_sg_end(SpkRt* rt, const SpkSgArgs* a) {
   SPK_ARGS(rt, a, "sg_end");
   SPK_TRY(check(rt, a, "sg_end"));
   SPK_REQUIRE(rt, a->batch || a->entries == 1u, "sg_end: the fast path has one entry");
-  k_sg_end<<<1, 32u * a->entries, 0, rt->stream>>>(*a);
+  k_sg_end<<<1, 32u * a->entries, 0, spk_stream(rt)>>>(*a);
   return spk_launched(rt, "sg_end");
 }
 

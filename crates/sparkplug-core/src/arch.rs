@@ -242,6 +242,12 @@ pub trait BoundArch: Send {
         let _ = (backend, margin, cap);
         Ok(false)
     }
+    /// Dual stream (ADR-013 §3): steps fork the backend around the launches of each block that
+    /// may run beside its mixer (`Backend::fork`, `lane`, `join`). Called once, before the first
+    /// step. False when the program has no such blocks. The values computed never depend on it.
+    fn enable_dual_stream(&mut self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

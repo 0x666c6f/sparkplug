@@ -219,6 +219,15 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     fn read(&mut self, src: sparkplug_core::backend::Dev, out: &mut [u8]) -> Result<(), BackendError> {
         self.inner.read(src, out)
     }
+    fn fork(&mut self) -> Result<(), BackendError> {
+        self.inner.fork()
+    }
+    fn lane(&mut self, side: bool) -> Result<(), BackendError> {
+        self.inner.lane(side)
+    }
+    fn join(&mut self) -> Result<(), BackendError> {
+        self.inner.join()
+    }
     fn device_info(&self) -> Option<SpkDeviceInfo> {
         Some(*self.inner.info())
     }

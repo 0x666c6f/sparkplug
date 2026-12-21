@@ -42,6 +42,7 @@ static double now_seconds() { return std::chrono::duration<double>(std::chrono::
  * host time between launches is counted with the kernel that follows it. */
 static void trace_launch(SpkRt* rt, const char* what) {
   cudaStreamSynchronize(rt->stream);
+  cudaStreamSynchronize(rt->side);
   const double t = now_seconds();
   int i = 0;
   while (i < rt->trace_n && rt->trace[i].name != what && strcmp(rt->trace[i].name, what) != 0) i++;
@@ -147,6 +148,16 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
     delete rt;
     return SPK_E_CUDA;
   }
+  e = cudaStreamCreateWithFlags(&rt->side, cudaStreamNonBlocking);
+  for (int i = 0; e == cudaSuccess && i < SPK_LANE_EVENTS; i++) e = cudaEventCreateWithFlags(&rt->ev[i], cudaEventDisableTiming);
+  if (e != cudaSuccess) {
+    for (int i = 0; i < SPK_LANE_EVENTS; i++)
+      if (rt->ev[i]) cudaEventDestroy(rt->ev[i]);
+    if (rt->side) cudaStreamDestroy(rt->side);
+    cudaStreamDestroy(rt->stream);
+    delete rt;
+    return SPK_E_CUDA;
+  }
   e = cudaMalloc((void**)&rt->probe_out, 2 * sizeof(unsigned long long));
   if (e == cudaSuccess) {
     e = cudaMalloc(&rt->pick_parts, (size_t)SPK_PICK_PARTS * SPK_PICK_ROWS * 8u);
@@ -160,6 +171,8 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
     }
   }
   if (e != cudaSuccess) {
+    for (int i = 0; i < SPK_LANE_EVENTS; i++) cudaEventDestroy(rt->ev[i]);
+    cudaStreamDestroy(rt->side);
     cudaStreamDestroy(rt->stream);
     delete rt;
     return SPK_E_CUDA;
@@ -175,11 +188,14 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
 
 extern "C" void spk_rt_destroy(SpkRt* rt) {
   if (!rt) return;
+  cudaStreamSynchronize(rt->side);
   cudaStreamSynchronize(rt->stream);
   trace_report(rt);
   cudaFree(rt->probe_out);
   cudaFree(rt->pick_parts);
   cudaFree(rt->screen_scratch);
+  for (int i = 0; i < SPK_LANE_EVENTS; i++) cudaEventDestroy(rt->ev[i]);
+  cudaStreamDestroy(rt->side);
   cudaStreamDestroy(rt->stream);
   delete rt;
 }
@@ -311,12 +327,41 @@ extern "C" SpkStatus spk_rt_advise(SpkRt* rt, const void* dev, uint64_t bytes, u
 extern "C" SpkStatus spk_rt_graph_begin(SpkRt* rt) {
   if (!rt) return SPK_E_INVALID;
   if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "a capture is already open");
+  rt->lane = 0;
   cudaError_t e = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeThreadLocal);
   if (e != cudaSuccess) {
     cudaGetLastError();
     return spk_fail(rt, SPK_E_CAPTURE, "cudaStreamBeginCapture: %s", cudaGetErrorString(e));
   }
   rt->capturing = 1;
+  return SPK_OK;
+}
+
+/* Dual stream (ADR-013 §3). The fork records on the stream and makes the side wait: from here the
+ * side may run beside the stream, and in a capture that wait is what brings the side into the
+ * graph. The join records on the side and makes the stream wait; every fork is joined before a
+ * capture ends (cudaErrorStreamCaptureUnjoined otherwise) and before anything the host orders on
+ * the stream alone. The lane picks the stream launches go to (spk_stream). */
+extern "C" SpkStatus spk_rt_fork(SpkRt* rt) {
+  if (!rt) return SPK_E_INVALID;
+  cudaEvent_t ev = rt->ev[rt->ev_next++ % SPK_LANE_EVENTS];
+  SPK_CUDA(rt, cudaEventRecord(ev, rt->stream));
+  SPK_CUDA(rt, cudaStreamWaitEvent(rt->side, ev, 0));
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_lane(SpkRt* rt, uint32_t side) {
+  if (!rt) return SPK_E_INVALID;
+  rt->lane = side ? 1 : 0;
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_join(SpkRt* rt) {
+  if (!rt) return SPK_E_INVALID;
+  cudaEvent_t ev = rt->ev[rt->ev_next++ % SPK_LANE_EVENTS];
+  SPK_CUDA(rt, cudaEventRecord(ev, rt->side));
+  SPK_CUDA(rt, cudaStreamWaitEvent(rt->stream, ev, 0));
+  rt->lane = 0;
   return SPK_OK;
 }
 
@@ -358,7 +403,10 @@ extern "C" SpkStatus spk_rt_graph_launch(SpkRt* rt, SpkGraph* g) {
 
 extern "C" void spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g) {
   if (!g) return;
-  if (rt) cudaStreamSynchronize(rt->stream);
+  if (rt) {
+    cudaStreamSynchronize(rt->side);
+    cudaStreamSynchronize(rt->stream);
+  }
   cudaGraphExecDestroy(g->exec);
   cudaGraphDestroy(g->graph);
   delete g;
@@ -367,7 +415,8 @@ extern "C" void spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g) {
 extern "C" SpkStatus spk_rt_sync(SpkRt* rt) {
   if (!rt) return SPK_E_INVALID;
   if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "synchronisation during a graph capture");
-  cudaError_t e = cudaStreamSynchronize(rt->stream);
+  cudaError_t e = cudaStreamSynchronize(rt->side);
+  if (e == cudaSuccess) e = cudaStreamSynchronize(rt->stream);
   if (e != cudaSuccess) {
     cudaGetLastError();
     return spk_fail(rt, SPK_E_CUDA, "cudaStreamSynchronize: %s", cudaGetErrorString(e));

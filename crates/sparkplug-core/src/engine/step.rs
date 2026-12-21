@@ -321,6 +321,9 @@ impl Runner {
         if head_screen && cfg.head.draft_screen && k_max > 0 {
             bound.enable_draft_screen(backend.as_mut(), cfg.head.margin, cfg.head.cap)?;
         }
+        if cfg.dual_stream {
+            bound.enable_dual_stream();
+        }
         Ok(Runner {
             capacity: cfg.max_context.min(spec.max_context) as Position,
             cap,

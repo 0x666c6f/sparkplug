@@ -314,7 +314,7 @@ SpkStatus launch_screen(SpkRt* rt, const ScreenP& p, uint32_t threads) {
     SPK_CUDA(rt, cudaFuncSetAttribute(k_q2_screen<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(SPK_M2_SCREEN_MAX_D * 4u * 4u)));
     allowed = true;
   }
-  k_q2_screen<R><<<kBlocks, threads, smem, rt->stream>>>(p);
+  k_q2_screen<R><<<kBlocks, threads, smem, spk_stream(rt)>>>(p);
   return spk_launched(rt, "L1 q2_screen");
 }
 
@@ -388,7 +388,7 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   se.v = v;
   se.cap = cap;
   se.chunk = (v + kSelectThreads - 1u) / kSelectThreads * 32u;
-  k_q2_select<<<rows, kSelectThreads, 0, rt->stream>>>(se);
+  k_q2_select<<<rows, kSelectThreads, 0, spk_stream(rt)>>>(se);
   SPK_TRY(spk_launched(rt, "L1 q2_select"));
 
   /* The path the full head takes on this call (spk_linear_launch → launch_tiles). */
@@ -414,6 +414,6 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   }
   pp.shortlist = a->shortlist;
   pp.ctl = a->ctl;
-  k_pick<<<rows, kPickThreads, 0, rt->stream>>>(pp);
+  k_pick<<<rows, kPickThreads, 0, spk_stream(rt)>>>(pp);
   return spk_launched(rt, "L1 pick");
 }

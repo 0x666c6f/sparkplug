@@ -618,6 +618,7 @@ impl ModelArch for HybridArch {
             q2,
             screen: None,
             draft_screen: None,
+            dual: false,
             bufs,
             control: scratch.control,
         }))
@@ -803,6 +804,8 @@ struct BoundHybrid {
     screen: Option<Screen>,
     /// The draft head's screen (lever L1) as the engine enabled it.
     draft_screen: Option<Screen>,
+    /// Dual stream (ADR-013 §3): a step's MoE blocks run their routed experts on the side lane.
+    dual: bool,
     bufs: Bufs,
     control: ControlAddrs,
 }
@@ -1021,6 +1024,23 @@ impl BoundHybrid {
                 _ => None,
             };
             self.resid(sink, rows, pending.take(), (blk.mixer_gains.read, blk.mixer_norm, b.xa), shortcut)?;
+            if let (true, Pass::Step { .. }, FfnW::Moe(m), Some((norm, g))) = (self.dual, pass, &blk.ffn, blk.ffn_rn) {
+                // The routed experts read the shortcut (`xb`) alone, which the read above wrote:
+                // they run on the side lane beside the mixer, the FFN read and the shared
+                // expert's first matrix, and touch none of their buffers (`moe_routed`). The
+                // shared expert's second matrix adds their output, after the join.
+                sink.fork()?;
+                sink.lane(true)?;
+                self.moe_routed(m, pass, MoeIo { routed_x: b.xb, shared_x: b.xa, resid: None, out: b.upd, ctl: pass.ctl(c) }, sink)?;
+                sink.lane(false)?;
+                self.mixer(blk, pass, sink)?;
+                self.resid(sink, rows, Some(blk.mixer_gains), (g.read, norm, b.xa), None)?;
+                self.linear(sink, pass, m.shared_w1, b.xa, b.shared_h, Epi::ClampedRelu2)?;
+                sink.join()?;
+                self.linear(sink, pass, m.shared_w2, b.shared_h, b.upd, Epi::Add(b.lat_up))?;
+                pending = Some(g);
+                continue;
+            }
             self.mixer(blk, pass, sink)?;
             pending = Some(blk.mixer_gains);
             let Some((norm, g)) = blk.ffn_rn else { continue };
@@ -1177,6 +1197,17 @@ impl BoundHybrid {
     /// Routed experts on `io.routed_x`, the shared expert on `io.shared_x`; their sum, plus
     /// `io.resid` if any, goes to `io.out`.
     fn moe(&self, m: &MoeW, pass: Pass, io: MoeIo, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let b = &self.bufs;
+        self.moe_routed(m, pass, io, sink)?;
+        self.linear(sink, pass, m.shared_w1, io.shared_x, b.shared_h, Epi::ClampedRelu2)?;
+        self.linear(sink, pass, m.shared_w2, b.shared_h, io.out, Epi::Add(b.lat_up))
+    }
+
+    /// The routed half of a MoE block: K05 on `io.routed_x`, `latent_down`, K06–K08 with the
+    /// reduction and the latent norm, `latent_up` into `lat_up` (plus `io.resid` if any). It reads
+    /// `io.routed_x` and the control block's route count (an atomic add, K05) and writes only the
+    /// router's and the experts' own buffers: what the dual-stream order runs beside the mixer.
+    fn moe_routed(&self, m: &MoeW, pass: Pass, io: MoeIo, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, dm) = (&self.bufs, &self.dims);
         let rows = pass.rows();
         let router = SpkRouterArgs {
@@ -1223,9 +1254,7 @@ impl BoundHybrid {
             (true, Pass::Step { .. }) => KernelCall::W25Decode(&e),
         };
         sink.launch(&call)?;
-        self.linear(sink, pass, m.latent_up, b.lat_out, b.lat_up, io.resid.map_or(Epi::None, Epi::Add))?;
-        self.linear(sink, pass, m.shared_w1, io.shared_x, b.shared_h, Epi::ClampedRelu2)?;
-        self.linear(sink, pass, m.shared_w2, b.shared_h, io.out, Epi::Add(b.lat_up))
+        self.linear(sink, pass, m.latent_up, b.lat_out, b.lat_up, io.resid.map_or(Epi::None, Epi::Add))
     }
 
     /// K13 over `rows` rows at `x`: the full INT4 head into `logits`, the Q2 screen and its exact
@@ -1494,6 +1523,11 @@ impl BoundArch for BoundHybrid {
             self.screen = Some(Screen { margin, cap });
         }
         fits
+    }
+
+    fn enable_dual_stream(&mut self) -> bool {
+        self.dual = self.blocks.iter().any(|blk| matches!(blk.ffn, FfnW::Moe(_)) && blk.ffn_rn.is_some());
+        self.dual
     }
 
     /// Lever L1. The draft head is the LM head's rows at the shortlist's ids (the converter

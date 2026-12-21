@@ -89,6 +89,20 @@ pub type SampleRewrite = Box<dyn FnMut(SpkSampleArgs) -> SpkSampleArgs + Send>;
 /// Wraps a backend: pauses at launches matching `pause_on`, fails launches matching `fail_on`,
 /// runs K14 with the arguments `rewrite_sample` returns, and hands every launch that ran to
 /// `after`.
+/// What [`InterposedBackend::log_lanes`] records, in issue order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneEvent {
+    Fork,
+    Join,
+    /// A launch of a kernel family, on the side lane (`true`) or the origin.
+    Launch {
+        side: bool,
+        family: &'static str,
+    },
+}
+
+pub type LaneLog = Arc<Mutex<Vec<LaneEvent>>>;
+
 pub struct InterposedBackend<B: Backend> {
     pub inner: B,
     pub gate: Gate,
@@ -96,11 +110,19 @@ pub struct InterposedBackend<B: Backend> {
     fail_on: Option<CallFilter>,
     after: Option<AfterLaunch>,
     rewrite_sample: Option<SampleRewrite>,
+    lanes: Option<LaneLog>,
+    side: bool,
 }
 
 impl<B: Backend> InterposedBackend<B> {
     pub fn new(inner: B) -> Self {
-        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None, after: None, rewrite_sample: None }
+        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None, after: None, rewrite_sample: None, lanes: None, side: false }
+    }
+    /// Records forks, joins and each launch's lane into `log` (no hook: graphs still capture,
+    /// so a replay is not seen).
+    pub fn log_lanes(mut self, log: LaneLog) -> Self {
+        self.lanes = Some(log);
+        self
     }
     pub fn rewrite_sample(mut self, f: SampleRewrite) -> Self {
         self.rewrite_sample = Some(f);
@@ -183,7 +205,27 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.inner.copy(dst, src)
     }
+    fn fork(&mut self) -> Result<(), BackendError> {
+        if let Some(log) = &self.lanes {
+            log.lock().unwrap().push(LaneEvent::Fork);
+        }
+        self.inner.fork()
+    }
+    fn lane(&mut self, side: bool) -> Result<(), BackendError> {
+        self.side = side;
+        self.inner.lane(side)
+    }
+    fn join(&mut self) -> Result<(), BackendError> {
+        if let Some(log) = &self.lanes {
+            log.lock().unwrap().push(LaneEvent::Join);
+        }
+        self.side = false;
+        self.inner.join()
+    }
     fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
+        if let Some(log) = &self.lanes {
+            log.lock().unwrap().push(LaneEvent::Launch { side: self.side, family: call.family() });
+        }
         if let Some(f) = &mut self.fail_on {
             if f(call) {
                 return Err(BackendError::Device(format!("injected fault in {}", call.family())));

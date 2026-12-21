@@ -586,3 +586,49 @@ fn x17_the_draft_head_screen_drafts_what_the_full_draft_head_drafts() {
     let ids = |v: &[(bool, u32)]| v.iter().map(|&(_, id)| id).collect::<Vec<_>>();
     assert_eq!(ids(&with), ids(&without), "the screen drafts what the full draft head drafts");
 }
+
+/// X-18 (dual stream, ADR-013 §3): in the dual-stream order a step forks once per MoE block of the
+/// trunk and puts exactly the block's routed half on the side lane — K05, `latent_down` (K03), the
+/// experts (K06 or K08), `latent_up` (K03) — beside the mixer, the FFN read and the shared
+/// expert's first matrix, and joins before its second. Prefill and the drafter never fork. On the
+/// reference, which runs the calls in issue order, the order emits K = 0's tokens at K = 0 and 2.
+#[test]
+fn x18_the_dual_stream_order_forks_the_routed_experts_and_keeps_the_tokens() {
+    use sparkplug_core::testing::{LaneEvent, LaneLog};
+    use std::sync::Mutex;
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        let base = rig_with(RigOptions { recipe, dual_stream: false, ..Default::default() });
+        let prompt = long_prompt(&base, 70);
+        let want = base.greedy(&prompt, 40);
+        let expert = if recipe == RecipeId::MXFP4 { "K08" } else { "K06" };
+        for k in [0u8, 2] {
+            let log: LaneLog = Arc::new(Mutex::new(vec![]));
+            let r = rig_with(RigOptions { recipe, default_k: k, dual_stream: true, lanes: Some(log.clone()), ..Default::default() });
+            let ev = r.run(GenerateRequest::greedy(prompt.clone(), 40));
+            assert_eq!(emitted_tokens(&ev), want, "recipe {recipe:?}, K = {k}");
+            let log = log.lock().unwrap().clone();
+            let (mut forks, mut i) = (0, 0);
+            while i < log.len() {
+                if log[i] != LaneEvent::Fork {
+                    assert!(matches!(log[i], LaneEvent::Launch { side: false, .. }), "{:?} outside a fork, at {i}", log[i]);
+                    i += 1;
+                    continue;
+                }
+                forks += 1;
+                let end = i + log[i..].iter().position(|e| *e == LaneEvent::Join).expect("every fork is joined");
+                let region = &log[i + 1..end];
+                let side: Vec<&str> =
+                    region.iter().filter_map(|e| if let LaneEvent::Launch { side: true, family } = e { Some(*family) } else { None }).collect();
+                assert_eq!(side, ["K05", "K03", expert, "K03"], "the side lane of fork {forks}");
+                // The origin's share: the mixer, the FFN read (K02) and the shared expert's first
+                // matrix (K03, last); the second matrix follows the join.
+                let origin: Vec<&str> =
+                    region.iter().filter_map(|e| if let LaneEvent::Launch { side: false, family } = e { Some(*family) } else { None }).collect();
+                assert!(origin.len() >= 3 && origin[origin.len() - 2..] == ["K02", "K03"], "the origin lane of fork {forks}: {origin:?}");
+                assert_eq!(log.get(end + 1), Some(&LaneEvent::Launch { side: false, family: "K03" }), "the shared expert's second matrix after the join");
+                i = end + 1;
+            }
+            assert!(forks > 0, "recipe {recipe:?}, K = {k}: no fork");
+        }
+    }
+}

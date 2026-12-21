@@ -11,8 +11,18 @@
 
 #include "sparkplug_cuda.h"
 
+#define SPK_LANE_EVENTS 8
+
 struct SpkRt {
   cudaStream_t stream;
+  /* Dual stream (ADR-013 §3, spk_rt_fork / spk_rt_lane / spk_rt_join): the side stream, which
+   * joins a capture through the fork's wait, and the lane launches go to (0 the stream, 1 the
+   * side; spk_stream in common.cuh). Fork and join events come from a pool, round robin: a wait
+   * binds to its event's latest record, and every record is waited on at once. */
+  cudaStream_t side;
+  int          lane;
+  unsigned     ev_next;
+  cudaEvent_t  ev[SPK_LANE_EVENTS];
   int          capturing;
   int          sm_count;
   SpkDeviceInfo info;

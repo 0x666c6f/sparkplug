@@ -147,6 +147,18 @@ impl Backend for LeverSink<'_> {
             self.single(&c)
         }
     }
+    fn fork(&mut self) -> Result<(), BackendError> {
+        self.flush()?;
+        self.inner.fork()
+    }
+    fn lane(&mut self, side: bool) -> Result<(), BackendError> {
+        self.flush()?;
+        self.inner.lane(side)
+    }
+    fn join(&mut self) -> Result<(), BackendError> {
+        self.flush()?;
+        self.inner.join()
+    }
     fn begin_graph(&mut self) -> Result<(), BackendError> {
         self.flush()?;
         self.inner.begin_graph()
