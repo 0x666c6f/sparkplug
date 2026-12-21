@@ -76,6 +76,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--queue-capacity N` | `8` | FIFO admission queue length (waiting requests, not active ones); beyond it requests get 429 |
 | `--max-prefill-rows N` | `8192` | rows per prefill pass (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
 | `--residency auto\|hybrid\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3, §7.6); `auto` is `device` on CUDA; on the reference backend any tier but `auto` exits 4 |
+| `--profile auto\|moe\|dense` | `auto` | **runtime profile** ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)): the execution path over the weights. `auto` follows the artifact's tensor table — `moe` if any block holds a router or routed experts, `dense` otherwise. `dense` on an artifact with routed experts exits 2; so does a changed router flag where the resolved profile is `dense`; `moe` on an artifact without routed experts runs with a warning (a control arm). Fixed for the life of the engine; not the kernel profiler (`--profile-kernels`) |
 | `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixture. `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
@@ -106,7 +107,9 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
 Start-up prints one line per cold-start stage with its duration, the residency tier chosen and why, the
-memory plan, and finally `ready in <t> s`. Failure to meet a stage's needs maps to exit codes 3, 4 or 5.
+runtime profile (what it resolved to, what was requested, and the routed and dense-MLP block counts it
+was resolved from), the memory plan, and finally `ready in <t> s`. Failure to meet a stage's needs maps
+to exit codes 3, 4 or 5.
 
 Example:
 
@@ -137,11 +140,11 @@ as the server.
 | `--mtp-k 0\|1\|2` | `2` | |
 | `--reasoning-effort none\|low\|high\|max` | `high` | |
 | `--show-reasoning` | off | print reasoning (dimmed) before the answer |
-| `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `mean_a`, `cache`, `itl_us`) |
-| `--stats` | off | print TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
+| `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `runtime_profile`, `mean_a`, `cache`, `itl_us`) |
+| `--stats` | off | print the runtime profile, TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
 | `--no-telemetry` | off | as `serve` |
-| `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, router flags | as `serve` | |
+| `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
 Output text goes to stdout as it is generated. Exit code 0 on a normal stop or length stop.
 
@@ -172,6 +175,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--max-tokens N` | `256` | |
 | `--temperature F` | `0` | also run with `0.6` when `--suite all` |
 | `--mtp-k 0\|1\|2` | `2` | |
+| `--profile auto\|moe\|dense` | `auto` | runtime profile, as `serve`: of the engine a local run opens, and of the `serve` that `cold-start` spawns. With `--url` the flag has no effect and the report names the profile the server's `/v1/models` gives, if any |
 | `--prefill-tokens LIST` | `5960,8139` | cold prefill probe lengths, the baseline's probes `[STUDY]` |
 | `--duration SECS` | `1800` | soak length |
 | `--ref-dir DIR` | | reference logits for `parity` |
@@ -202,12 +206,16 @@ every kernel launch and print time per kernel at exit (a debugging aid; it slows
 Every `bench` header and report carries the **mode tag** — `lossless_k0` (K = 0, exact head, default
 router), `speculative` (MTP K > 0, distribution-preserving) or `lossy` (a router or head setting more
 aggressive than the defaults) — so a number measured under a lossy setting is never compared with a
-lossless one by accident ([ADR-007](ADRs/ADR-007-telemetry.md)). Requests use `ignore_eos` so every pass
+lossless one by accident ([ADR-007](ADRs/ADR-007-telemetry.md)). They carry the **runtime profile** beside
+it — in the header, in the report (`runtime_profile` and `runtime_profile_requested`, also under
+`target`; what the command asked for under `config.engine.profile`), in every decode pass, and as a
+difference in `--compare` when two reports disagree — so a `moe` number is never read as a `dense` one
+([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)). Requests use `ignore_eos` so every pass
 emits exactly `--max-tokens` tokens. On the reference backend `decode`'s gate line reads `not judged`
 because the CPU oracle's speed is not a sparkplug number.
 
 ```
-sparkplug bench · suite decode · backend reference (CPU FP32) · mode lossless_k0 · k 0 · concurrency 1 · …
+sparkplug bench · suite decode · backend reference (CPU FP32) · profile moe · mode lossless_k0 · k 0 · concurrency 1 · …
 pass  kind  cache   ttft_ms  tok/s  itl_p50/p95/p99_ms  gap_p50/p95/p99/max_ms  mean_a  cached  tokens
 ```
 
@@ -492,11 +500,14 @@ second `[TOOL_CALLS]` is emitted.
   "max_model_len": 131072,
   "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8",
                   "artifact_uuid": "3f9a1c2e-…", "mtp_k": 2, "residency": "registered",
-                  "max_concurrency": 8}
+                  "max_concurrency": 8,
+                  "runtime_profile": "moe", "runtime_profile_requested": "auto"}
 }]}
 ```
 
-One entry per served model name; all entries describe the same artifact.
+One entry per served model name; all entries describe the same artifact. `runtime_profile` is the
+profile the engine runs, `runtime_profile_requested` what `--profile` asked for
+([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)).
 
 ### 6.7 `GET /healthz`
 
@@ -532,6 +543,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `restore_seconds` | histogram | | prefix-cache lookup and restore |
 | `prefill_chunk_seconds`, `prefill_seconds` | histogram | | one prefill pass; all passes of a request |
 | `requests_by_mode_total` | counter | `mode` (`lossless_k0`, `speculative`, `lossy`) | |
+| `runtime_profile` | gauge (0/1) | `runtime_profile` (`moe`, `dense`), `requested` (`auto`, `moe`, `dense`) | one series per profile, 1 on the one the engine runs ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)); reported with telemetry off too |
 | `telemetry_enabled` | gauge (0/1) | | |
 | `telemetry_spans_total`, `telemetry_records_dropped_total` | counter | | flight-recorder ring health |
 | `http_connections_total`, `http_connections_nodelay_total` | counter | | accepted sockets; those with `TCP_NODELAY` |
