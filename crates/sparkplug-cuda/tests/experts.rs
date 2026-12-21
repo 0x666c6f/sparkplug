@@ -2,7 +2,8 @@
 //! one token, which takes the line kernel (`k_expert_line`: whole code lines, the tensor core's
 //! diagonal as group sums), against the reference backend through the shadow backend. The tiny
 //! fixture cannot reach this path: its expert rows have fewer than eight scale groups. The same
-//! records placed off a line boundary take the general kernel and must agree as well.
+//! records placed off a line boundary take the general kernel and must agree as well. K08 (MXFP4,
+//! the drafter's experts at the same geometry) is held to the same checks.
 //! A window of many tokens (K07) takes the blocked GEMM (`k_expert_gemm`) and is held to the
 //! reference the same way, with experts of 1 to more than 96 routes and pruned slots.
 //! Needs a CUDA device (feature `cuda`).
@@ -35,9 +36,33 @@ fn hash(i: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// `EXPERTS` records: every code pattern, FP16 scales spread over three binades and both signs.
-fn records() -> (Vec<u8>, [u64; 4], u64) {
-    let (so, rec) = ExpertGeom { n_mid: N_MID, k_lat: K_LAT }.w25_sub_offsets();
+/// The expert format under test: K06's W25Q2 or K08's MXFP4.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fmt {
+    W25,
+    Fp4,
+}
+
+impl Fmt {
+    fn call(self, a: &SpkExpertArgs) -> KernelCall<'_> {
+        match self {
+            Fmt::W25 => KernelCall::W25Decode(a),
+            Fmt::Fp4 => KernelCall::Mxfp4Moe(a),
+        }
+    }
+    fn family(self) -> &'static str {
+        match self {
+            Fmt::W25 => "K06",
+            Fmt::Fp4 => "K08",
+        }
+    }
+}
+
+/// `EXPERTS` records: every code pattern; W25 FP16 scales spread over three binades and both
+/// signs, MXFP4 E8M0 scales over four binades.
+fn records(fmt: Fmt) -> (Vec<u8>, [u64; 4], u64) {
+    let geom = ExpertGeom { n_mid: N_MID, k_lat: K_LAT };
+    let (so, rec) = if fmt == Fmt::W25 { geom.w25_sub_offsets() } else { geom.mxfp4_sub_offsets() };
     let mut r = vec![0u8; EXPERTS * rec as usize];
     for (i, chunk) in r.chunks_exact_mut(8).enumerate() {
         chunk.copy_from_slice(&hash(i as u64).to_le_bytes());
@@ -45,6 +70,12 @@ fn records() -> (Vec<u8>, [u64; 4], u64) {
     for e in 0..EXPERTS {
         let base = e * rec as usize;
         for (lo, hi) in [(so[1] as usize, so[2] as usize), (so[3] as usize, rec as usize)] {
+            if fmt == Fmt::Fp4 {
+                for (j, o) in (base + lo..base + hi).enumerate() {
+                    r[o] = 120 + (hash((e * 7_000_003 + lo + j) as u64) % 4) as u8;
+                }
+                continue;
+            }
             for (j, o) in (base + lo..base + hi).step_by(2).enumerate() {
                 let h = hash((e * 7_000_003 + lo + j) as u64);
                 let scale = (0.01 + (h % 1000) as f32 * 6e-5) * if h & 0x1000 == 0 { 1.0 } else { -1.0 };
@@ -84,7 +115,11 @@ fn groups<B: Backend>(b: &mut B, n_experts: u32, routes: &[(u32, u32, f32)]) -> 
 /// `copies` × `EXPERTS` records at `offset` in a line-aligned block, one input row and the scratch of
 /// one token. Returns the arguments (without a `Groups` record) and the expert count.
 fn setup<B: Backend>(b: &mut B, offset: u64, copies: usize, salt: u64) -> (SpkExpertArgs, u32) {
-    let (bytes, so, rec) = records();
+    setup_as(Fmt::W25, b, offset, copies, salt)
+}
+
+fn setup_as<B: Backend>(fmt: Fmt, b: &mut B, offset: u64, copies: usize, salt: u64) -> (SpkExpertArgs, u32) {
+    let (bytes, so, rec) = records(fmt);
     let base = b.alloc((bytes.len() * copies) as u64 + 128, MemClass::Scratch).unwrap().dev;
     assert_eq!(base % 128, 0, "allocations are line-aligned");
     for c in 0..copies {
@@ -93,12 +128,12 @@ fn setup<B: Backend>(b: &mut B, offset: u64, copies: usize, salt: u64) -> (SpkEx
     let experts = SpkWeight {
         dev: base + offset,
         bytes: (bytes.len() * copies) as u64,
-        format: TensorFormat::W25Q2 as u32,
+        format: if fmt == Fmt::W25 { TensorFormat::W25Q2 } else { TensorFormat::Mxfp4 } as u32,
         n: N_MID as u32,
         k: K_LAT as u32,
         stride_bytes: rec,
         sub_offsets: so,
-        aux: W25_SIGN_MASK,
+        aux: if fmt == Fmt::W25 { W25_SIGN_MASK } else { 0 },
         ..Default::default()
     };
     let x: Vec<f32> = (0..K_LAT).map(|i| (hash(salt * 1_000_003 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
@@ -113,19 +148,23 @@ fn setup<B: Backend>(b: &mut B, offset: u64, copies: usize, salt: u64) -> (SpkEx
 }
 
 fn run(offset: u64, routes: &[(u32, u32, f32)], salt: u64) {
+    run_as(Fmt::W25, offset, routes, salt)
+}
+
+fn run_as(fmt: Fmt, offset: u64, routes: &[(u32, u32, f32)], salt: u64) {
     let (mut b, parity) = ShadowBackend::new().expect("backend");
-    let (mut args, n) = setup(&mut b, offset, 1, salt);
+    let (mut args, n) = setup_as(fmt, &mut b, offset, 1, salt);
     args.groups = groups(&mut b, n, routes);
-    b.launch(&KernelCall::W25Decode(&args)).unwrap();
+    b.launch(&fmt.call(&args)).unwrap();
     b.sync().unwrap();
     let mut got = vec![0u8; K_LAT * 2];
     b.read(args.out, &mut got).unwrap();
     let got = bf16_slice_to_f32(&got);
     assert!(got.iter().all(|v| v.is_finite()) && got.iter().any(|&v| v.abs() > 0.1), "the output is degenerate");
     let rep = parity.snapshot();
-    eprintln!("K06 at model geometry, records at offset {offset}, {} routes:\n{}", routes.len(), rep.table());
+    eprintln!("{} at model geometry, records at offset {offset}, {} routes:\n{}", fmt.family(), routes.len(), rep.table());
     assert!(rep.failures.is_empty(), "{} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
-    assert!(rep.reference_only().is_empty() && rep.families.get("K06").is_some_and(|f| f.launches == 1));
+    assert!(rep.reference_only().is_empty() && rep.families.get(fmt.family()).is_some_and(|f| f.launches == 1));
 }
 
 /// A `Groups` record over `rows` tokens: routes (token, expert, slot, weight), grouped by expert in
@@ -194,17 +233,20 @@ const ROUTES: [(u32, u32, f32); 7] = [(3, 0, 0.21), (0, 1, 0.17), (11, 2, 0.13),
 
 #[test]
 fn one_token_takes_the_line_kernel_and_meets_the_reference() {
-    run(0, &ROUTES, 1);
-    // All ten slots routed, ten different experts.
-    let full: Vec<(u32, u32, f32)> = (0..TOP_K).map(|s| ((s * 5 + 1) % EXPERTS as u32, s, 0.3 / (1 + s) as f32)).collect();
-    run(0, &full, 2);
-    // A single route.
-    run(0, &[(6, 3, 0.9)], 3);
+    for fmt in [Fmt::W25, Fmt::Fp4] {
+        run_as(fmt, 0, &ROUTES, 1);
+        // All ten slots routed, ten different experts.
+        let full: Vec<(u32, u32, f32)> = (0..TOP_K).map(|s| ((s * 5 + 1) % EXPERTS as u32, s, 0.3 / (1 + s) as f32)).collect();
+        run_as(fmt, 0, &full, 2);
+        // A single route.
+        run_as(fmt, 0, &[(6, 3, 0.9)], 3);
+    }
 }
 
 #[test]
 fn records_off_a_line_boundary_take_the_general_kernel_and_meet_the_reference() {
     run(64, &ROUTES, 1);
+    run_as(Fmt::Fp4, 64, &ROUTES, 1);
 }
 
 /// Routes (token, expert, slot, weight) of a window whose rows share experts: expert 3 is every
@@ -235,11 +277,16 @@ fn shared_routes(rows: u32) -> Vec<(u32, u32, u32, f32)> {
 /// held to the reference through the shadow backend.
 #[test]
 fn a_window_whose_rows_share_experts_gives_every_row_the_bits_it_has_alone() {
+    window_rows_have_their_bits_alone(Fmt::W25);
+    window_rows_have_their_bits_alone(Fmt::Fp4);
+}
+
+fn window_rows_have_their_bits_alone(fmt: Fmt) {
     for rows in [2u32, 3, 4] {
         let r = rows as usize;
         let routes = shared_routes(rows);
         let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(313 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
-        fn window<B: Backend>(b: &mut B, args: &mut SpkExpertArgs, n: u32, rows: u32, x: &[f32], routes: &[(u32, u32, u32, f32)]) {
+        fn window<B: Backend>(fmt: Fmt, b: &mut B, args: &mut SpkExpertArgs, n: u32, rows: u32, x: &[f32], routes: &[(u32, u32, u32, f32)]) {
             let r = rows as usize;
             args.a = put(b, &f32_to_f16_bytes(x), MemClass::Scratch);
             args.h = put(b, &vec![0u8; r * TOP_K as usize * N_MID * 2], MemClass::Scratch);
@@ -248,19 +295,19 @@ fn a_window_whose_rows_share_experts_gives_every_row_the_bits_it_has_alone() {
             args.rows = rows;
             args.chunk_rows = rows;
             args.groups = window_groups(b, n, rows, routes);
-            b.launch(&KernelCall::W25Decode(args)).unwrap();
+            b.launch(&fmt.call(args)).unwrap();
             b.sync().unwrap();
         }
         {
             let (mut b, parity) = ShadowBackend::new().expect("backend");
-            let (mut args, n) = setup(&mut b, 0, 1, 7);
-            window(&mut b, &mut args, n, rows, &x, &routes);
+            let (mut args, n) = setup_as(fmt, &mut b, 0, 1, 7);
+            window(fmt, &mut b, &mut args, n, rows, &x, &routes);
             let rep = parity.snapshot();
-            assert!(rep.failures.is_empty(), "{rows} rows: {} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
+            assert!(rep.failures.is_empty(), "{fmt:?}, {rows} rows: {} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
         }
         let mut b = CudaBackend::new().expect("backend");
-        let (mut args, n) = setup(&mut b, 0, 1, 7);
-        window(&mut b, &mut args, n, rows, &x, &routes);
+        let (mut args, n) = setup_as(fmt, &mut b, 0, 1, 7);
+        window(fmt, &mut b, &mut args, n, rows, &x, &routes);
         let read = |b: &mut CudaBackend, dev: Dev, bytes: usize| {
             let mut v = vec![0u8; bytes];
             b.read(dev, &mut v).unwrap();
@@ -270,21 +317,21 @@ fn a_window_whose_rows_share_experts_gives_every_row_the_bits_it_has_alone() {
             (read(&mut b, args.h, r * TOP_K as usize * N_MID * 2), read(&mut b, args.y, r * TOP_K as usize * K_LAT * 4), read(&mut b, args.out, r * K_LAT * 2));
         for t in 0..rows {
             let mine: Vec<(u32, u32, u32, f32)> = routes.iter().filter(|q| q.0 == t).map(|&(_, e, s, w)| (0, e, s, w)).collect();
-            let (mut one, _) = setup(&mut b, 0, 1, 7);
+            let (mut one, _) = setup_as(fmt, &mut b, 0, 1, 7);
             let xt = &x[t as usize * K_LAT..(t as usize + 1) * K_LAT];
             one.a = put(&mut b, &f32_to_f16_bytes(xt), MemClass::Scratch);
             one.groups = window_groups(&mut b, n, 1, &mine);
-            b.launch(&KernelCall::W25Decode(&one)).unwrap();
+            b.launch(&fmt.call(&one)).unwrap();
             b.sync().unwrap();
             let (oh, oy, oo) =
                 (read(&mut b, one.h, TOP_K as usize * N_MID * 2), read(&mut b, one.y, TOP_K as usize * K_LAT * 4), read(&mut b, one.out, K_LAT * 2));
             let t = t as usize;
-            assert_eq!(&wo[t * K_LAT * 2..(t + 1) * K_LAT * 2], &oo[..], "{rows} rows: out of row {t}");
+            assert_eq!(&wo[t * K_LAT * 2..(t + 1) * K_LAT * 2], &oo[..], "{fmt:?}, {rows} rows: out of row {t}");
             for &(_, _, s, _) in &mine {
                 let s = s as usize;
                 let (wslot, hb, yb) = (t * TOP_K as usize + s, N_MID * 2, K_LAT * 4);
-                assert_eq!(&wh[wslot * hb..(wslot + 1) * hb], &oh[s * hb..(s + 1) * hb], "{rows} rows: h of row {t}, slot {s}");
-                assert_eq!(&wy[wslot * yb..(wslot + 1) * yb], &oy[s * yb..(s + 1) * yb], "{rows} rows: y of row {t}, slot {s}");
+                assert_eq!(&wh[wslot * hb..(wslot + 1) * hb], &oh[s * hb..(s + 1) * hb], "{fmt:?}, {rows} rows: h of row {t}, slot {s}");
+                assert_eq!(&wy[wslot * yb..(wslot + 1) * yb], &oy[s * yb..(s + 1) * yb], "{fmt:?}, {rows} rows: y of row {t}, slot {s}");
             }
         }
     }
@@ -393,5 +440,34 @@ fn time_by_route_count() {
             let mb = per_call as f64 * args.experts.stride_bytes as f64 / 1e6;
             eprintln!("{rows} rows × {per_row:>2} routes: {best:>6.1} µs per call, {mb:>5.1} MB, {:>5.1} GB/s", mb / best * 1e3);
         }
+    }
+}
+
+/// Timing aid, not a check: K08 (MXFP4, the drafter's experts) for one token with ten routes, through
+/// the line kernel and, with the records off a line boundary, through the general kernel, queued
+/// back to back over 516 records (1.72 GB).
+#[test]
+#[ignore = "timing aid"]
+fn time_mxfp4_one_token() {
+    for offset in [0u64, 64] {
+        let mut b = CudaBackend::new().expect("backend");
+        let (args, n) = setup_as(Fmt::Fp4, &mut b, offset, 43, 1);
+        let calls: Vec<SpkExpertArgs> = (0..n / 10)
+            .map(|j| {
+                let routes: Vec<(u32, u32, f32)> = (0..10).map(|i| (10 * j + i, i, 0.1)).collect();
+                SpkExpertArgs { groups: groups(&mut b, n, &routes), ..args }
+            })
+            .collect();
+        let mut best = f64::INFINITY;
+        for _ in 0..4 {
+            let t = Instant::now();
+            for a in &calls {
+                b.launch(&KernelCall::Mxfp4Moe(a)).unwrap();
+            }
+            b.sync().unwrap();
+            best = best.min(t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
+        }
+        let mb = 10.0 * args.experts.stride_bytes as f64 / 1e6;
+        eprintln!("records at offset {offset}: {best:.1} µs per call, {mb:.1} MB, {:.1} GB/s", mb / best * 1e3);
     }
 }
