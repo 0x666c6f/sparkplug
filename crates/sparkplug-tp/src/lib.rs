@@ -24,9 +24,20 @@
 //!   `tests/parity.rs` holds the two against each other.
 //! - [`overlap`]: a step on one time axis — kernels at the roofline, exchanges over the link —
 //!   under the blocking schedule of ADR-009 and under one that hides exchanges behind work.
+//! - `tcp` (Linux): `TcpTransport`, the [`Transport`] between processes — loopback or LAN —
+//!   with one `TCP_NODELAY` connection per pair of ranks, frames sent from the caller's buffer
+//!   and received straight into the mailbox, a handshake that refuses a peer with another plan,
+//!   and prompt errors when a peer dies. The CPU stand-in for the RDMA WRITE data plane.
+//! - `verbs` (feature `rdma`, off by default): `#[repr(C)]` mirrors of `<infiniband/verbs.h>`,
+//!   still loaded with `dlopen`, and the discovery of Mellanox adapters, ConnectX-7 included, in
+//!   the manner of `ibv_devinfo`.
+//! - [`bench`](mod@bench): ping-pong and all-reduce timing over any [`Transport`], every exchange checked;
+//!   the `sparkplug-tp-bench` binary runs it between two processes.
 //!
-//! What these found is in `docs/V2_TP2_NOTES.md`; `examples/tp2_report.rs` prints its figures.
+//! What these found is in `docs/V2_TP2_NOTES.md` and `docs/V2_RDMA_TRANSPORT.md`;
+//! `examples/tp2_report.rs` prints the figures of the first.
 pub mod allreduce;
+pub mod bench;
 pub mod collective;
 pub mod dl;
 pub mod overlap;
@@ -36,10 +47,16 @@ pub mod rankops;
 pub mod rankview;
 pub mod session;
 pub mod simlink;
+#[cfg(target_os = "linux")]
+pub mod tcp;
 pub mod transport;
+#[cfg(feature = "rdma")]
+pub mod verbs;
 
 pub use allreduce::{all_reduce, Algorithm};
 pub use collective::{Collectives, Op};
+#[cfg(target_os = "linux")]
+pub use tcp::{RecvMode, TcpOptions, TcpTransport};
 pub use transport::{Fabric, Link, Loopback, MockEndpoint, Transport};
 
 use std::fmt;

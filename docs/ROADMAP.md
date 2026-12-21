@@ -381,7 +381,8 @@ them changes a version 1 interface.
    keeps no link-time dependency on them. The TP = 2 step is captured as one CUDA Graph per batch size,
    like the TP = 1 graphs. Gate to define: tok/s at c1 and c8 against TP = 1, with the same
    `lossless_k0`/`speculative` mode tags. → [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) (proposed);
-   prototype of the transport seam: `crates/sparkplug-tp`.
+   prototype of the transport seam: `crates/sparkplug-tp`, with its TCP transport, verbs discovery and
+   link benchmark in [V2_RDMA_TRANSPORT.md](V2_RDMA_TRANSPORT.md).
 2. **Crash-safe persistent SSD prefix cache** (`--ssd-cache DIR`). The 64-token prefix grid and its GDP
    checkpoints spill to a radix tree on SSD, keyed by the SHA-256 of the token prefix (and the artifact
    UUID), written append-only with checksums and an fsync'd index so a crash loses at most the last

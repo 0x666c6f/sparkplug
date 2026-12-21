@@ -1,0 +1,244 @@
+//! The `sparkplug-tp-bench` binary as a user runs it: two processes over 127.0.0.1 started by
+//! one command, the `--listen` / `--connect` pair of the two-machine setup, the mock fabric, the
+//! RDMA placeholder and `devinfo`. The numbers are not checked, only that every case ran, every
+//! exchange passed its bit-for-bit check and the output has the documented shape: timing belongs
+//! to a quiet machine and a release build (docs/V2_RDMA_TRANSPORT.md).
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const BENCH: &str = env!("CARGO_BIN_EXE_sparkplug-tp-bench");
+/// Bound of every run here; a healthy one takes well under a second.
+const DEADLINE: Duration = Duration::from_secs(120);
+
+/// Waits for `child` until [`DEADLINE`]; kills it after.
+fn wait(mut child: Child, what: &str) -> Output {
+    let start = Instant::now();
+    loop {
+        match child.try_wait().expect("try_wait") {
+            Some(_) => return child.wait_with_output().expect("the output of a finished child"),
+            None if start.elapsed() < DEADLINE => std::thread::sleep(Duration::from_millis(5)),
+            None => {
+                let _ = child.kill();
+                let out = child.wait_with_output().expect("the output of a killed child");
+                panic!("{what} did not finish within {DEADLINE:?}; stderr:\n{}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
+    }
+}
+
+fn start(args: &[&str]) -> Child {
+    Command::new(BENCH).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("sparkplug-tp-bench starts")
+}
+
+fn run(args: &[&str]) -> Output {
+    wait(start(args), &format!("sparkplug-tp-bench {}", args.join(" ")))
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The raw value of `key` in a flat JSON object line: a number, `null` or a quoted string.
+fn field<'a>(line: &'a str, key: &str) -> &'a str {
+    let tag = format!("\"{key}\":");
+    let at = line.find(&tag).unwrap_or_else(|| panic!("no {key:?} in {line}")) + tag.len();
+    let rest = &line[at..];
+    let end = rest.find([',', '}']).unwrap_or_else(|| panic!("unterminated {key:?} in {line}"));
+    &rest[..end]
+}
+
+fn number(line: &str, key: &str) -> f64 {
+    field(line, key).parse().unwrap_or_else(|_| panic!("{key:?} is not a number in {line}"))
+}
+
+/// One JSON line per row, each a flat object with the documented fields in a sane order.
+fn rows(out: &Output) -> Vec<String> {
+    let stdout = text(&out.stdout);
+    let rows: Vec<String> = stdout.lines().map(str::to_owned).collect();
+    for row in &rows {
+        assert!(row.starts_with('{') && row.ends_with('}'), "not a JSON object: {row}");
+        let (min, p50, p90, p99, p999, max) =
+            (number(row, "min_us"), number(row, "p50_us"), number(row, "p90_us"), number(row, "p99_us"), number(row, "p999_us"), number(row, "max_us"));
+        assert!(0.0 < min && min <= p50 && p50 <= p90 && p90 <= p99 && p99 <= p999 && p999 <= max, "percentiles out of order: {row}");
+        let mean = number(row, "mean_us");
+        assert!(min <= mean && mean <= max, "{row}");
+        let rate = number(row, "gbit_s_p50");
+        let expected = number(row, "bytes") * 8.0 / (p50 * 1_000.0);
+        assert!((rate - expected).abs() <= 1e-3 * expected.max(1.0) + 2e-3, "Gb/s is not bytes over p50: {row}");
+    }
+    rows
+}
+
+fn assert_success(out: &Output, what: &str) {
+    assert!(out.status.success(), "{what} failed with {}; stderr:\n{}\nstdout:\n{}", out.status, text(&out.stderr), text(&out.stdout));
+}
+
+#[test]
+fn one_command_measures_both_patterns_between_two_processes() {
+    for recv in ["spin", "block"] {
+        let out = run(&["--json", "--sizes", "4,36864", "--iters", "60", "--warmup", "6", "--recv", recv, "--spin-us", "50", "--timeout-ms", "30000"]);
+        assert_success(&out, recv);
+        let rows = rows(&out);
+        let shape: Vec<(String, String)> = rows.iter().map(|r| (field(r, "pattern").to_owned(), field(r, "bytes").to_owned())).collect();
+        let expected: Vec<(String, String)> = [("\"pingpong\"", "4"), ("\"pingpong\"", "36864"), ("\"allreduce\"", "4"), ("\"allreduce\"", "36864")]
+            .iter()
+            .map(|(p, b)| (p.to_string(), b.to_string()))
+            .collect();
+        assert_eq!(shape, expected, "{recv}");
+        for row in &rows {
+            assert_eq!((field(row, "transport"), field(row, "iters"), field(row, "warmup")), ("\"tcp\"", "60", "6"), "{row}");
+            assert_eq!((field(row, "recv"), field(row, "spin_us")), (format!("\"{recv}\"").as_str(), "50"), "{row}");
+        }
+    }
+}
+
+#[test]
+fn the_table_says_what_was_measured() {
+    let out = run(&["--sizes", "1536", "--iters", "40", "--warmup", "4", "--pattern", "allreduce", "--recv", "block", "--spin-us", "forever"]);
+    assert_success(&out, "the table");
+    let stdout = text(&out.stdout);
+    for needle in [
+        "tcp between two processes over 127.0.0.1:",
+        "sleeps in recv",
+        "spins for the whole wait",
+        "load average at start",
+        "checked bit for bit",
+        "p99.9",
+        "Gb/s",
+    ] {
+        assert!(stdout.contains(needle), "{needle:?} missing from:\n{stdout}");
+    }
+    let row = stdout.lines().find(|l| l.starts_with("allreduce")).unwrap_or_else(|| panic!("no allreduce row in:\n{stdout}"));
+    let columns: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!((columns.len(), columns[1], columns[2]), (11, "1536", "40"), "{row}");
+}
+
+/// Starts a rank 0 that listens on a free port of 127.0.0.1. Returns it with the address it
+/// prints first on stderr and a thread that collects the rest of its stderr; the line is read on
+/// that thread, so a leader that says nothing fails the test instead of hanging it.
+fn listen(plan: &[&str]) -> (Child, String, std::thread::JoinHandle<String>) {
+    let mut leader = start(&[&["--listen", "127.0.0.1:0"], plan].concat());
+    let stderr = leader.stderr.take().expect("piped stderr");
+    let (lines, first) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut stderr = BufReader::new(stderr);
+        let mut line = String::new();
+        let _ = stderr.read_line(&mut line);
+        let _ = lines.send(line);
+        let mut rest = String::new();
+        let _ = stderr.read_to_string(&mut rest);
+        rest
+    });
+    let Ok(line) = first.recv_timeout(DEADLINE) else {
+        let _ = leader.kill();
+        let _ = leader.wait();
+        panic!("the leader did not say where it listens within {DEADLINE:?}");
+    };
+    let Some(addr) = line.trim().strip_prefix("listening on ").map(str::to_owned) else {
+        let _ = leader.kill();
+        let _ = leader.wait();
+        panic!("unexpected first line {line:?}; then:\n{}", reader.join().unwrap_or_default());
+    };
+    assert!(addr.starts_with("127.0.0.1:") && !addr.ends_with(":0"), "{addr}");
+    (leader, addr, reader)
+}
+
+#[test]
+fn a_listening_rank_and_a_dialing_rank_measure_together() {
+    let plan = ["--json", "--sizes", "4,9216", "--iters", "50", "--warmup", "5", "--recv", "block", "--spin-us", "100", "--timeout-ms", "30000"];
+    let (leader, addr, leader_stderr) = listen(&plan);
+    let follower = run(&[&["--connect", addr.as_str()], &plan[..]].concat());
+    let leader = wait(leader, "the leader");
+    let leader_stderr = leader_stderr.join().expect("the stderr reader");
+    assert!(leader.status.success(), "the leader failed with {}:\n{leader_stderr}", leader.status);
+    assert_success(&follower, "the follower");
+    let (ours, theirs) = (rows(&leader), rows(&follower));
+    let patterns = |rows: &[String]| rows.iter().map(|r| format!("{} {}", field(r, "pattern"), field(r, "bytes"))).collect::<Vec<_>>();
+    assert_eq!(patterns(&ours), ["\"pingpong\" 4", "\"pingpong\" 9216", "\"allreduce\" 4", "\"allreduce\" 9216"]);
+    // Rank 1 only echoes in ping-pong: it times its all-reduce calls and nothing else.
+    assert_eq!(patterns(&theirs), ["\"allreduce\" 4", "\"allreduce\" 9216"]);
+}
+
+#[test]
+fn ranks_with_different_plans_refuse_each_other() {
+    let (leader, addr, leader_stderr) = listen(&["--sizes", "4", "--iters", "50", "--json"]);
+    // One more iteration on the follower: another plan, another digest.
+    let follower = run(&["--connect", &addr, "--sizes", "4", "--iters", "51", "--json", "--timeout-ms", "5000"]);
+    let leader = wait(leader, "the leader");
+    let leader_stderr = leader_stderr.join().expect("the stderr reader");
+    let follower_stderr = text(&follower.stderr);
+    assert_eq!((leader.status.code(), follower.status.code()), (Some(1), Some(1)), "leader:\n{leader_stderr}\nfollower:\n{follower_stderr}");
+    assert!(follower_stderr.contains("the digest differs"), "{follower_stderr}");
+    assert!(leader_stderr.contains("the digest differs"), "{leader_stderr}");
+    assert!(follower.stdout.is_empty() && leader.stdout.is_empty(), "no case may run");
+}
+
+#[test]
+fn the_mock_fabric_runs_without_a_network() {
+    let out = run(&["--transport", "mock", "--json", "--sizes", "4,147456", "--iters", "30", "--warmup", "3"]);
+    assert_success(&out, "mock");
+    let rows = rows(&out);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    for row in &rows {
+        assert_eq!((field(row, "transport"), field(row, "recv"), field(row, "spin_us")), ("\"mock\"", "null", "null"), "{row}");
+    }
+    let refused = run(&["--transport", "mock", "--connect", "127.0.0.1:9"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("both ranks in this process"), "{}", text(&refused.stderr));
+}
+
+#[test]
+fn rdma_is_reported_as_not_written_and_devinfo_probes() {
+    let rdma = run(&["--transport", "rdma"]);
+    assert_eq!(rdma.status.code(), Some(2), "{}", text(&rdma.stderr));
+    assert!(text(&rdma.stderr).contains("not written yet"), "{}", text(&rdma.stderr));
+    let devinfo = run(&["devinfo"]);
+    assert_success(&devinfo, "devinfo");
+    let report = text(&devinfo.stdout);
+    // With the feature: the PCIe scan and the verbs devices; without: the provider probe.
+    let expected = if cfg!(feature = "rdma") { "PCIe functions of vendor 0x15b3" } else { "plan for two ranks" };
+    assert!(report.contains(expected), "{report}");
+    assert_eq!(text(&rdma.stdout), report, "--transport rdma prints the same probe");
+}
+
+#[test]
+fn bad_arguments_print_the_usage_and_exit_2() {
+    for args in [
+        &["--sizes", "3"][..],
+        &["--sizes", "0"],
+        &["--pattern", "broadcast"],
+        &["--iters", "0"],
+        &["--recv", "poll"],
+        &["--pin", "1,2,3"],
+        &["--listen"],
+        &["--frobnicate"],
+        &["--transport", "ib"],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(text(&out.stderr).contains("usage: sparkplug-tp-bench"), "{args:?}: {}", text(&out.stderr));
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(2));
+    assert!(text(&help.stderr).starts_with("usage: sparkplug-tp-bench"));
+}
+
+/// The binary, like the library, links no provider (tests/no_link_dependency.rs): the dynamic
+/// section names libc and its kin only, with or without the `rdma` feature.
+#[test]
+fn the_binary_links_no_provider() {
+    let out = match Command::new("readelf").args(["-d", BENCH]).output() {
+        Ok(out) if out.status.success() => out,
+        _ => return eprintln!("bench_binary: skipped the link check, readelf did not run"),
+    };
+    let needed: Vec<String> = text(&out.stdout).lines().filter(|l| l.contains("(NEEDED)")).map(|l| l.trim().to_owned()).collect();
+    assert!(needed.iter().any(|n| n.contains("libc.so")), "a dynamic executable needs libc: {needed:?}");
+    for library in ["libibverbs", "libnccl", "libmlx5", "librdmacm", "libcuda"] {
+        assert!(needed.iter().all(|n| !n.contains(library)), "{library} in {needed:?}");
+    }
+}

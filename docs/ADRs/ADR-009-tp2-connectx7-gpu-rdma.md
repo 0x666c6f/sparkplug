@@ -215,7 +215,9 @@ exchange, 1.32 ms per K = 2 step**. All three are `[ASSUMPTION]` until G-T1.
   plane will go, and its mock fabric remains the test double of the fallback logic.
 - Unverified today and first on the bring-up list: the ConnectX-7 is not enumerated on Spark A; no latency
   figure exists for the link; visibility of an adapter-written flag to `ld.acquire.sys` (question 3); the
-  function-table offsets of rdma-core; whether NCCL's GPU-rung doorbell works on a GB10 at all.
+  function-table offsets of rdma-core (since checked against the rdma-core 50.0 header of Spark A, not
+  against a device: [V2_RDMA_TRANSPORT.md](../V2_RDMA_TRANSPORT.md) §3.1); whether NCCL's GPU-rung doorbell
+  works on a GB10 at all.
 
 ## Adversarial grill-me Q&A
 

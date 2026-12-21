@@ -1,0 +1,521 @@
+//! The TCP transport between threads of one process, over 127.0.0.1: the checks of the mock
+//! fabric's tests, and what only a real connection has (handshake, loss, order of close).
+//! `tests/tcp_two_process.rs` runs the same protocol between two processes.
+use super::*;
+use crate::allreduce::{self, Algorithm, CHANNELS_PER_POINT};
+use crate::collective::{self, Collectives, Op, Poll};
+
+const WAIT: Duration = Duration::from_secs(30);
+const SHORT: Duration = Duration::from_millis(20);
+
+fn options(channels: usize, capacity: usize) -> TcpOptions {
+    TcpOptions { connect_timeout: WAIT, ..TcpOptions::new(channels, capacity) }
+}
+
+fn pair(options: &TcpOptions) -> (TcpTransport, TcpTransport) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let follower = scope.spawn(|| TcpTransport::follower(addr, options).unwrap());
+        let leader = TcpTransport::leader(&listener, options).unwrap();
+        (leader, follower.join().unwrap())
+    })
+}
+
+/// A world of `world` ranks in threads: every rank but the last listens on its own port.
+fn mesh(world: usize, options: &TcpOptions) -> Vec<TcpTransport> {
+    let listeners: Vec<TcpListener> = (0..world - 1).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..world)
+            .map(|rank| (rank, listeners.get(rank), &addrs[..rank]))
+            .map(|(rank, l, lower)| scope.spawn(move || TcpTransport::establish(rank, world, l, lower, options).unwrap()))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < WAIT, "{what}: still false after {WAIT:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_put_is_seen_by_the_peer_and_only_at_its_sequence_number() {
+    for recv in [RecvMode::Block, RecvMode::Spin] {
+        let (a, b) = pair(&TcpOptions { recv, ..options(2, 4) });
+        assert_eq!((a.rank(), a.world(), b.rank(), b.world()), (0, 2, 1, 2));
+        a.put(1, 0, 1, &[1.0, 2.0, 3.0]).unwrap();
+        let mut out = [0f32; 3];
+        b.get(0, 0, 1, &mut out, WAIT).unwrap();
+        assert_eq!(out, [1.0, 2.0, 3.0]);
+        assert_eq!((a.puts(), a.bytes_sent()), (1, 12));
+        eventually("delivered", || (b.delivered(), b.bytes_received()) == (1, 12));
+        // The other channel and the other direction are untouched.
+        assert!(matches!(b.get(0, 1, 1, &mut out, SHORT), Err(TpError::Timeout { .. })));
+        assert!(matches!(a.get(1, 0, 1, &mut out, SHORT), Err(TpError::Timeout { .. })));
+        // A consumer that waits for a number the producer has passed is told so.
+        a.put(1, 0, 2, &[4.0, 5.0, 6.0]).unwrap();
+        eventually("second message", || b.peek(0, 0, &mut Vec::new()) == Some(2));
+        assert!(matches!(b.get(0, 0, 1, &mut out, WAIT), Err(TpError::Protocol(_))));
+        b.get(0, 0, 2, &mut out, WAIT).unwrap();
+        assert_eq!(out, [4.0, 5.0, 6.0]);
+        // A poll does not wait.
+        assert!(matches!(b.get(0, 0, 3, &mut out, Duration::ZERO), Err(TpError::Timeout { .. })));
+    }
+}
+
+#[test]
+fn the_protocol_is_checked() {
+    let (a, b) = pair(&options(1, 2));
+    assert!(matches!(a.put(1, 0, 0, &[1.0]), Err(TpError::Protocol(_))), "sequence 0 means nothing was published");
+    a.put(1, 0, 5, &[1.0]).unwrap();
+    assert!(matches!(a.put(1, 0, 5, &[1.0]), Err(TpError::Protocol(_))), "a sequence number is used once");
+    assert!(matches!(a.put(1, 0, 4, &[1.0]), Err(TpError::Protocol(_))), "and never goes back");
+    assert!(matches!(a.put(1, 0, 6, &[1.0, 2.0, 3.0]), Err(TpError::Protocol(_))), "larger than the mailbox");
+    assert!(matches!(a.put(0, 0, 6, &[1.0]), Err(TpError::Protocol(_))), "no mailbox to oneself");
+    assert!(matches!(a.put(2, 0, 6, &[1.0]), Err(TpError::Protocol(_))));
+    assert!(matches!(a.put(1, 1, 6, &[1.0]), Err(TpError::Protocol(_))), "no such channel");
+    let mut wrong = [0f32; 2];
+    assert!(matches!(b.get(0, 0, 5, &mut wrong, WAIT), Err(TpError::Protocol(_))), "size mismatch");
+    assert!(matches!(b.get(1, 0, 5, &mut wrong, WAIT), Err(TpError::Protocol(_))), "no mailbox from oneself");
+    assert!(matches!(b.get(0, 3, 5, &mut wrong, WAIT), Err(TpError::Protocol(_))));
+    let mut right = [0f32; 1];
+    b.get(0, 0, 5, &mut right, WAIT).unwrap();
+    assert_eq!(right, [1.0]);
+    assert_eq!(b.peek(0, 3, &mut Vec::new()), None);
+}
+
+#[test]
+fn an_abort_crosses_the_link_and_ends_a_wait_on_the_other_side() {
+    let (a, b) = pair(&TcpOptions { spin: Duration::ZERO, ..options(1, 1) });
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let mut out = [0f32; 1];
+            b.get(0, 0, 1, &mut out, WAIT)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        a.abort();
+        assert_eq!(waiter.join().unwrap(), Err(TpError::Aborted));
+    });
+    assert!(a.is_aborted() && b.is_aborted());
+    assert_eq!(a.put(1, 0, 1, &[1.0]), Err(TpError::Aborted));
+    assert_eq!(b.put(0, 0, 1, &[1.0]), Err(TpError::Aborted));
+    // Once up, the flag stays up; a second abort sends nothing and changes nothing.
+    b.abort();
+    assert!(a.is_aborted() && b.is_aborted());
+}
+
+/// A peer that completes the handshake as rank 1 of two and then never reads, with a receive
+/// buffer pinned small so that the kernel cannot soak up what the leader sends.
+fn silent_peer(addr: SocketAddr, options: &TcpOptions) -> TcpStream {
+    let stream = TcpStream::connect(addr).unwrap();
+    let small: libc::c_int = 4096;
+    // SAFETY: the option value is a live `c_int` of the size passed.
+    let status = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&small as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    (&stream).write_all(&options.hello(1, 2, false).encode()).unwrap();
+    let mut welcome = [0u8; HELLO_BYTES];
+    (&stream).read_exact(&mut welcome).unwrap();
+    assert!(Hello::decode(&welcome).unwrap().welcome);
+    stream
+}
+
+#[test]
+fn an_abort_does_not_wait_for_a_put_stuck_on_a_peer_that_stopped_reading() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // 32 MB: far more than the send buffer and the pinned receive buffer hold.
+    let values = 8 << 20;
+    let opts = TcpOptions { send_timeout: WAIT, ..options(1, values) };
+    let (leader, silent) = std::thread::scope(|scope| {
+        let peer = scope.spawn(|| silent_peer(addr, &opts));
+        (TcpTransport::leader(&listener, &opts).unwrap(), peer.join().unwrap())
+    });
+    let payload = vec![1.0f32; values];
+    std::thread::scope(|scope| {
+        let put = scope.spawn(|| leader.put(1, 0, 1, &payload));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!put.is_finished(), "the put should be stuck on the full socket");
+        let start = Instant::now();
+        leader.abort();
+        let took = start.elapsed();
+        assert!(took < Duration::from_millis(500), "abort waited {took:?} for the stuck put");
+        assert!(leader.is_aborted());
+        // The peer goes away: the stuck put fails at once, and the abort frame with it.
+        drop(silent);
+        let result = put.join().unwrap();
+        assert!(matches!(&result, Err(TpError::Unavailable(_))), "{result:?}");
+    });
+    assert_eq!(leader.put(1, 0, 2, &[1.0]), Err(TpError::Aborted));
+}
+
+#[test]
+fn an_abort_posted_during_a_put_is_never_lost() {
+    for round in 0..100u64 {
+        let (a, b) = pair(&options(1, 16 << 10));
+        let payload = vec![0.5f32; 16 << 10];
+        std::thread::scope(|scope| {
+            let putter = scope.spawn(|| {
+                let mut seq = 1;
+                while a.put(1, 0, seq, &payload).is_ok() {
+                    seq += 1;
+                }
+                seq
+            });
+            std::thread::sleep(Duration::from_micros(10 * (round % 13)));
+            a.abort();
+            assert!(putter.join().unwrap() >= 1);
+        });
+        eventually("the peer sees the abort", || b.is_aborted());
+    }
+}
+
+#[test]
+fn a_severed_link_ends_waits_at_once_on_both_sides_and_keeps_what_arrived() {
+    for recv in [RecvMode::Block, RecvMode::Spin] {
+        let (a, b) = pair(&TcpOptions { recv, ..options(2, 4) });
+        a.put(1, 0, 1, &[1.0, 2.0]).unwrap();
+        let mut two = [0f32; 2];
+        b.get(0, 0, 1, &mut two, WAIT).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let start = Instant::now();
+                let mut out = [0f32; 1];
+                (b.get(0, 1, 1, &mut out, WAIT), start.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            a.sever();
+            let (result, waited) = waiter.join().unwrap();
+            assert!(matches!(&result, Err(TpError::Unavailable(why)) if why.contains("rank 0")), "{result:?}");
+            assert!(waited < WAIT / 2, "the loss is seen at once, not after the timeout: {waited:?}");
+        });
+        let mut one = [0f32; 1];
+        assert!(matches!(a.get(1, 0, 1, &mut one, WAIT), Err(TpError::Unavailable(why)) if why.contains("severed")));
+        assert!(matches!(a.put(1, 1, 1, &[1.0]), Err(TpError::Unavailable(_))));
+        // Memory is local: what arrived before the cut is still there.
+        b.get(0, 0, 1, &mut two, WAIT).unwrap();
+        let mut seen = Vec::new();
+        assert_eq!((b.peek(0, 0, &mut seen), seen), (Some(1), vec![1.0, 2.0]));
+        // The first puts after the cut may still land in the local send buffer; then they fail.
+        let mut seq = 0;
+        eventually("the follower's puts fail", || {
+            seq += 1;
+            b.put(0, 0, seq, &[0.0]).is_err()
+        });
+        assert!(!a.is_aborted() && !b.is_aborted(), "a lost link is not an abort: the leader decides");
+    }
+}
+
+#[test]
+fn a_reused_mailbox_is_reported_not_summed() {
+    let (slow, fast) = pair(&options(CHANNELS_PER_POINT, 2));
+    // Round 1: the slow rank has written its partial and is held up before it reads.
+    slow.put(1, 0, 1, &[1.0, 1.0]).unwrap();
+    let mut out = [0f32; 2];
+    allreduce::all_reduce(&fast, Algorithm::OneShot, 0, 1, &[10.0, 10.0], &mut out, WAIT).unwrap();
+    assert_eq!(out, [11.0, 11.0]);
+    // The fast rank is back at the same exchange point and overwrites its round-1 partial.
+    fast.put(0, 0, 2, &[20.0, 20.0]).unwrap();
+    eventually("the second partial", || slow.peek(1, 0, &mut Vec::new()) == Some(2));
+    let late = slow.get(1, 0, 1, &mut out, Duration::from_millis(50));
+    assert!(matches!(late, Err(TpError::Protocol(_))), "{late:?}");
+}
+
+#[test]
+fn peek_returns_the_newest_whole_message_while_messages_stream_in() {
+    const MESSAGES: u64 = 3_000;
+    const CAPACITY: usize = 4_096;
+    let length = |seq: u64| 1 + (seq as usize * 7919) % CAPACITY;
+    let (a, b) = pair(&options(1, CAPACITY));
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let peeker = scope.spawn(|| {
+            let (mut seen, mut last, mut values) = (0u64, 0u64, Vec::new());
+            while !done.load(SeqCst) {
+                if let Some(seq) = b.peek(0, 0, &mut values) {
+                    assert_eq!(values.len(), length(seq), "message {seq}");
+                    assert!(values.iter().all(|&v| v == seq as f32), "message {seq} is torn");
+                    assert!(seq >= last);
+                    (seen, last) = (seen + 1, seq);
+                }
+            }
+            seen
+        });
+        let payload: Vec<f32> = vec![0.0; CAPACITY];
+        let mut message = payload.clone();
+        for seq in 1..=MESSAGES {
+            message[..length(seq)].fill(seq as f32);
+            a.put(1, 0, seq, &message[..length(seq)]).unwrap();
+        }
+        eventually("every message", || b.peek(0, 0, &mut Vec::new()) == Some(MESSAGES));
+        done.store(true, SeqCst);
+        assert!(peeker.join().unwrap() > 0);
+    });
+    a.abort();
+    let mut last = Vec::new();
+    assert_eq!(b.peek(0, 0, &mut last), Some(MESSAGES), "peek works after an abort");
+    assert_eq!(last.len(), length(MESSAGES));
+}
+
+fn partial(rank: usize, round: u64, n: usize) -> Vec<f32> {
+    (0..n).map(|i| ((rank * 7919 + i * 104_729 + round as usize * 31) % 1000) as f32 * 10f32.powi(rank as i32 * 3 - 4) + 1e-3 * i as f32).collect()
+}
+
+fn sum_bits(round: u64, n: usize) -> Vec<u32> {
+    partial(0, round, n).iter().zip(partial(1, round, n)).map(|(a, b)| (a + b).to_bits()).collect()
+}
+
+/// The loop of gate G-T1 on a real socket: one double-buffered exchange point, two free-running
+/// threads, every result checked bit for bit, in both receive modes.
+#[test]
+fn a_loop_over_one_exchange_point_is_bit_exact_over_tcp() {
+    const ROUNDS: u64 = 3_000;
+    const N: usize = 96;
+    for recv in [RecvMode::Block, RecvMode::Spin] {
+        let (a, b) = pair(&TcpOptions { recv, ..options(collective::channels(1), N) });
+        std::thread::scope(|scope| {
+            for t in [&a, &b] {
+                scope.spawn(move || {
+                    let mut c = Collectives::new(t, &[N]).unwrap();
+                    let mut out = vec![0f32; N];
+                    for round in 0..ROUNDS {
+                        c.all_reduce(0, &partial(t.rank(), round, N), &mut out, WAIT).unwrap();
+                        assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), sum_bits(round, N), "{recv:?}, rank {}, round {round}", t.rank());
+                    }
+                });
+            }
+        });
+        assert_eq!((a.puts(), b.puts()), (ROUNDS, ROUNDS));
+    }
+}
+
+#[test]
+fn reduce_scatter_and_all_gather_cross_the_socket() {
+    const N: usize = 10;
+    let (a, b) = pair(&options(collective::channels(2), N));
+    std::thread::scope(|scope| {
+        for t in [&a, &b] {
+            scope.spawn(move || {
+                let rank = t.rank();
+                let mut c = Collectives::new(t, &[N, N]).unwrap();
+                let mine = partial(rank, 7, N);
+                let mut part = vec![0f32; collective::own_range(rank, 4, N).len()];
+                c.reduce_scatter(0, 4, &mine, &mut part, WAIT).unwrap();
+                let want = sum_bits(7, N);
+                assert_eq!(part.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want[collective::own_range(rank, 4, N)]);
+                let mut whole = vec![0f32; N];
+                c.all_gather(1, &part, &mut whole, WAIT).unwrap();
+                assert_eq!(whole.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
+                // A poll before the peer posts is pending, and changes nothing.
+                c.post(0, Op::AllReduce, &mine).unwrap();
+                if rank == 0 {
+                    let mut out = vec![0f32; N];
+                    while c.poll(0, &mut out).unwrap() == Poll::Pending {}
+                    assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), sum_bits(7, N));
+                } else {
+                    let mut out = vec![0f32; N];
+                    c.wait(0, &mut out, WAIT).unwrap();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn three_ranks_get_the_same_bits_from_both_algorithms() {
+    const ROUNDS: u64 = 200;
+    const N: usize = 33;
+    let world = 3;
+    let ranks = mesh(world, &options(2 * CHANNELS_PER_POINT, N));
+    for algorithm in [Algorithm::OneShot, Algorithm::Ring] {
+        let offset = if algorithm == Algorithm::OneShot { 0 } else { ROUNDS };
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = ranks
+                .iter()
+                .map(|t| {
+                    scope.spawn(move || {
+                        (1..=ROUNDS)
+                            .map(|round| {
+                                let mut out = vec![0f32; N];
+                                let seq = offset + round;
+                                allreduce::all_reduce(t, algorithm, (round % 2) as usize, seq, &partial(t.rank(), round, N), &mut out, WAIT).unwrap();
+                                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        for round in 1..=ROUNDS {
+            let mut want = partial(0, round, N);
+            for rank in 1..world {
+                want.iter_mut().zip(partial(rank, round, N)).for_each(|(w, v)| *w += v);
+            }
+            let want: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+            for (rank, got) in results.iter().enumerate() {
+                assert_eq!(got[round as usize - 1], want, "{algorithm:?}, rank {rank}, round {round}");
+            }
+        }
+    }
+    let writes: u64 = ranks.iter().map(TcpTransport::puts).sum();
+    assert_eq!(writes, ROUNDS * (Algorithm::OneShot.writes(world) + Algorithm::Ring.writes(world)) as u64);
+}
+
+#[test]
+fn large_messages_arrive_whole() {
+    const N: usize = 1 << 20;
+    // One mailbox per message: the producer does not wait for the consumer here.
+    let (a, b) = pair(&options(4, N));
+    let big: Vec<f32> = (0..N).map(|i| i as f32 * 0.25).collect();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for seq in 1..=4 {
+                a.put(1, seq as usize - 1, seq, &big[..N - seq as usize]).unwrap();
+            }
+        });
+        let mut out = vec![0f32; N];
+        for seq in 1..=4u64 {
+            let len = N - seq as usize;
+            b.get(0, seq as usize - 1, seq, &mut out[..len], WAIT).unwrap();
+            assert!(out[..len] == big[..len], "message {seq}");
+        }
+    });
+    assert_eq!(a.bytes_sent(), 4 * (4 * N as u64) - 4 * (1 + 2 + 3 + 4));
+}
+
+#[test]
+fn mismatched_peers_do_not_connect() {
+    let base = TcpOptions { connect_timeout: Duration::from_secs(5), ..options(2, 8) };
+    let cases = [
+        (TcpOptions { digest: wire::digest_of(&[b"other artifact"]), ..base.clone() }, "digest"),
+        (TcpOptions { capacity: 9, ..base.clone() }, "values per mailbox"),
+        (TcpOptions { channels: 3, ..base.clone() }, "mailboxes per peer"),
+    ];
+    for (theirs, what) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (leader, follower) = std::thread::scope(|scope| {
+            let follower = scope.spawn(|| TcpTransport::follower(addr, &theirs));
+            (TcpTransport::leader(&listener, &base), follower.join().unwrap())
+        });
+        for (side, result) in [("leader", leader), ("follower", follower)] {
+            match result {
+                Err(TpError::Unavailable(why)) => assert!(why.contains(what), "{side}: {why}"),
+                other => panic!("{side} connected to a peer whose {what} differs: {other:?}"),
+            }
+        }
+    }
+    // A world of three is not a world of two.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let follower = scope.spawn(|| TcpTransport::establish(1, 3, Some(&TcpListener::bind("127.0.0.1:0").unwrap()), &[addr], &base));
+        assert!(matches!(TcpTransport::leader(&listener, &base), Err(TpError::Unavailable(why)) if why.contains("world")));
+        assert!(matches!(follower.join().unwrap(), Err(TpError::Unavailable(why)) if why.contains("world")));
+    });
+}
+
+#[test]
+fn a_stray_client_does_not_take_the_place_of_a_rank() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let options = options(1, 1);
+    let mut stray = TcpStream::connect(addr).unwrap();
+    stray.write_all(&[b'x'; HELLO_BYTES]).unwrap();
+    let (a, b) = std::thread::scope(|scope| {
+        let follower = scope.spawn(|| TcpTransport::follower(addr, &options).unwrap());
+        (TcpTransport::leader(&listener, &options).unwrap(), follower.join().unwrap())
+    });
+    a.put(1, 0, 1, &[3.0]).unwrap();
+    let mut out = [0f32];
+    b.get(0, 0, 1, &mut out, WAIT).unwrap();
+    assert_eq!(out, [3.0]);
+}
+
+#[test]
+fn nobody_listening_is_unavailable_after_the_connect_timeout() {
+    // A port that was free a moment ago and has no listener now.
+    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let start = Instant::now();
+    let result = TcpTransport::follower(addr, &TcpOptions { connect_timeout: Duration::from_millis(200), ..TcpOptions::new(1, 1) });
+    assert!(matches!(&result, Err(TpError::Unavailable(why)) if why.contains("did not accept")), "{result:?}");
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let result = TcpTransport::leader(&listener, &TcpOptions { connect_timeout: Duration::from_millis(100), ..TcpOptions::new(1, 1) });
+    assert!(matches!(&result, Err(TpError::Unavailable(why)) if why.contains("did not connect")), "{result:?}");
+    assert!(matches!(TcpTransport::establish(0, 2, None, &[], &TcpOptions::new(1, 1)), Err(TpError::Protocol(_))), "rank 0 of two needs a listener");
+    assert!(matches!(TcpTransport::establish(2, 2, None, &[], &TcpOptions::new(1, 1)), Err(TpError::Protocol(_))));
+}
+
+#[test]
+fn close_is_orderly_and_a_drop_ends_the_peers_waits() {
+    let (a, b) = pair(&options(1, 1));
+    a.put(1, 0, 1, &[1.0]).unwrap();
+    std::thread::scope(|scope| {
+        let closing = scope.spawn(|| b.close(WAIT));
+        a.close(WAIT).unwrap();
+        closing.join().unwrap().unwrap();
+    });
+    let (a, b) = pair(&options(1, 1));
+    a.put(1, 0, 1, &[5.0]).unwrap();
+    drop(a);
+    let mut out = [0f32];
+    b.get(0, 0, 1, &mut out, WAIT).unwrap();
+    assert_eq!(out, [5.0], "what was sent before the drop arrives");
+    let result = b.get(0, 0, 2, &mut out, WAIT);
+    assert!(matches!(&result, Err(TpError::Unavailable(why)) if why.contains("closed its end")), "{result:?}");
+    // A drop says goodbye too; only a process that dies does not (tests/tcp_two_process.rs).
+    b.close(Duration::from_millis(50)).unwrap();
+}
+
+#[test]
+fn close_after_a_lost_link_reports_the_loss_at_once() {
+    let (a, b) = pair(&options(1, 1));
+    a.sever();
+    eventually("the follower sees the cut", || matches!(b.get(0, 0, 1, &mut [0f32], Duration::ZERO), Err(TpError::Unavailable(_))));
+    for (t, expected) in [(a, "severed"), (b, "rank 0 is gone")] {
+        let start = Instant::now();
+        let result = t.close(WAIT);
+        assert!(matches!(&result, Err(TpError::Unavailable(why)) if why.contains(expected)), "{result:?}");
+        assert!(start.elapsed() < WAIT / 2, "the end was known already: {:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn a_long_wait_sleeps_and_is_woken() {
+    let (a, b) = pair(&TcpOptions { spin: Duration::ZERO, ..options(1, 1) });
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let mut out = [0f32];
+            b.get(0, 0, 1, &mut out, WAIT).map(|()| out)
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        a.put(1, 0, 1, &[8.0]).unwrap();
+        assert_eq!(waiter.join().unwrap(), Ok([8.0]));
+    });
+}
+
+#[test]
+fn a_thread_can_be_pinned() {
+    std::thread::spawn(|| {
+        // SAFETY: `sched_getcpu` has no arguments and no preconditions.
+        let here = unsafe { libc::sched_getcpu() };
+        pin_current_thread(usize::try_from(here).expect("a CPU number")).unwrap();
+        assert!(pin_current_thread(libc::CPU_SETSIZE as usize).is_err());
+    })
+    .join()
+    .unwrap();
+}
