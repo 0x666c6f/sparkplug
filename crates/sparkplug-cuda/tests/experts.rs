@@ -263,3 +263,52 @@ fn time_a_decode_window() {
         eprintln!("pass {pass}: {:.1} µs per call", t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
     }
 }
+
+/// Timing aid, not a check: the decode call by rows of the window and routes per row, every route
+/// on a different expert, queued back to back. How a stage's items spread over the grid depends on
+/// the number of routes, so one count does not speak for the others.
+#[test]
+#[ignore = "timing aid"]
+fn time_by_route_count() {
+    // `SPK_TIME_ROWS` and `SPK_TIME_ROUTES` narrow the sweep to one value (for the kernel trace).
+    let only = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
+    let (only_rows, only_routes) = (only("SPK_TIME_ROWS"), only("SPK_TIME_ROUTES"));
+    for rows in [1u32, 2, 3] {
+        if only_rows.is_some_and(|r| r != rows) {
+            continue;
+        }
+        let mut b = CudaBackend::new().expect("backend");
+        let (mut args, n) = setup(&mut b, 0, 43, 1);
+        let r = rows as usize;
+        let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(91 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
+        args.a = put(&mut b, &f32_to_f16_bytes(&x), MemClass::Scratch);
+        args.h = put(&mut b, &vec![0u8; r * TOP_K as usize * N_MID * 2], MemClass::Scratch);
+        args.y = put(&mut b, &vec![0u8; r * TOP_K as usize * K_LAT * 4], MemClass::Scratch);
+        args.out = put(&mut b, &vec![0u8; r * K_LAT * 2], MemClass::Scratch);
+        args.rows = rows;
+        args.chunk_rows = rows;
+        for per_row in 5u32..=10 {
+            if only_routes.is_some_and(|r| r != per_row) {
+                continue;
+            }
+            let per_call = rows * per_row;
+            let calls: Vec<SpkExpertArgs> = (0..(n / per_call).min(40))
+                .map(|j| {
+                    let routes: Vec<(u32, u32, u32, f32)> = (0..per_call).map(|i| (i / per_row, per_call * j + i, i % per_row, 0.1)).collect();
+                    SpkExpertArgs { groups: window_groups(&mut b, n, rows, &routes), ..args }
+                })
+                .collect();
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                let t = Instant::now();
+                for a in &calls {
+                    b.launch(&KernelCall::W25Decode(a)).unwrap();
+                }
+                b.sync().unwrap();
+                best = best.min(t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
+            }
+            let mb = per_call as f64 * args.experts.stride_bytes as f64 / 1e6;
+            eprintln!("{rows} rows × {per_row:>2} routes: {best:>6.1} µs per call, {mb:>5.1} MB, {:>5.1} GB/s", mb / best * 1e3);
+        }
+    }
+}

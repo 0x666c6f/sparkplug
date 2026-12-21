@@ -614,8 +614,15 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
   const uint32_t q = lane >> 2, tq = lane & 3u;
   const bool diag = tq == (q >> 1);
   const uint32_t nl = RW * p.k / 512u; /* code lines of a warp's RW rows */
+  /* The items in as few rounds as the grid allows, and every round as wide as the others. With a
+   * stride of the grid the last round is whatever is left, and a few blocks streaming alone do
+   * not fill the memory system (M1_NOTES.md §5.2): three rows of eight routes took 225 µs with a
+   * last round of 192 of 480 blocks in W2, and take 211 µs as three rounds of 384. */
+  const uint32_t rounds = (total + gridDim.x - 1u) / gridDim.x;
+  const uint32_t active = rounds ? (total + rounds - 1u) / rounds : 0u;
+  if (blockIdx.x >= active) return;
 
-  for (uint32_t item = blockIdx.x; item < total; item += gridDim.x) {
+  for (uint32_t item = blockIdx.x; item < total; item += active) {
     uint32_t gi = 0, hi = size; /* pre[2·gi] ≤ item < pre[2·hi] */
     while (hi - gi > 1u) {
       const uint32_t mid = (gi + hi) / 2u;
@@ -760,7 +767,9 @@ SpkStatus launch_stage(SpkRt* rt, const ExpP& p, const char* what) {
   const uint32_t cap = (uint32_t)rt->sm_count * 8u;
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
   const uint32_t smem = 4u * (256u + 4u * 32u * NB * 4u + CAP * 16u * TILES + 2u * (p.maxg + 1u));
-  spk_launch(rt, k_expert<FMT, STAGE, NB>, blocks, 128, smem, p);
+  /* Not a dependent launch, like the line stages below (the drafter's K08 runs here: a K = 2 step
+   * is 0.10 ms shorter for it). */
+  spk_launch_alone(rt, k_expert<FMT, STAGE, NB>, blocks, 128, smem, p);
   return spk_launched(rt, STAGE == 1 ? "expert W1" : "expert W2");
 }
 
@@ -774,7 +783,11 @@ SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
   const uint32_t by_smem = 100u * 1024u / (smem + 1024u);
   const uint32_t cap = (uint32_t)rt->sm_count * (by_smem < 12u ? (by_smem > 0u ? by_smem : 1u) : 12u);
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
-  spk_launch(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
+  /* Not a dependent launch (spk_launch_alone): W2 wants all ten of its blocks on every SM, and
+   * when its blocks were placed while W1's were leaving, a window whose items filled the grid
+   * (ten routes a row) took 297 µs instead of 262 µs at three rows. Over a K = 2 step the two
+   * line stages are 0.16 ms shorter this way; at K = 0 the step is the same to 0.01 ms. */
+  spk_launch_alone(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
   return spk_launched(rt, STAGE == 1 ? "expert W1 lines" : "expert W2 lines");
 }
 

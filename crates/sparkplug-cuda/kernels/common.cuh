@@ -118,7 +118,7 @@ __device__ __forceinline__ void spk_prefetch_l2(const void* base, uint64_t bytes
 }
 
 template <typename... KArgs, typename... Args>
-static inline void spk_launch(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
+static inline void spk_launch_as(SpkRt* rt, bool dependent, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
   cudaLaunchAttribute at[1];
   at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   at[0].val.programmaticStreamSerializationAllowed = 1;
@@ -128,8 +128,23 @@ static inline void spk_launch(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, di
   cfg.dynamicSmemBytes = smem;
   cfg.stream = rt->stream;
   cfg.attrs = at;
-  cfg.numAttrs = rt->pdl ? 1u : 0u;
+  cfg.numAttrs = (dependent && rt->pdl) ? 1u : 0u;
   (void)cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+}
+
+template <typename... KArgs, typename... Args>
+static inline void spk_launch(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
+  spk_launch_as(rt, true, kernel, grid, block, smem, std::forward<Args>(args)...);
+}
+
+/* The same without the attribute: the grid is placed once the grid before it has left the device,
+ * and spk_pdl_entry is a no-op in it. For a grid that is sized to fill every SM and whose blocks
+ * are not equal work (the expert stages: a persistent grid that pulls items). Placed early, into
+ * the slots the grid before it frees one by one, such a grid ran slower than placed on an empty
+ * device (M2_NOTES.md §7). */
+template <typename... KArgs, typename... Args>
+static inline void spk_launch_alone(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
+  spk_launch_as(rt, false, kernel, grid, block, smem, std::forward<Args>(args)...);
 }
 
 #define SPK_ARGS(rt, a, name)                                                          \
