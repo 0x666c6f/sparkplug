@@ -140,7 +140,8 @@ start-up when the artifact has the screen tensors and `EngineConfig.head.screen`
 
 - A request is **screened** when K14 samples it (§2.5) and the screen is on. Its steps run
   `HeadMode::Screen`: K13 `SCREEN | RESCORE` with `min_rank = 16`, then K14 from the candidates.
-- **Overflow.** A step whose screen kept more than `cap` candidates (`SCREEN_OVERFLOW`) is finished
+- **Overflow.** A step whose screen kept more than `cap` candidates (`SCREEN_OVERFLOW`) in a row it
+  emits (rows `0 ..= commit_row`; refined on `main`, [M2_NOTES.md](M2_NOTES.md) §8) is finished
   from the full head: the control block is put back as the step found it, the head runs again in full
   over the final hidden vectors the trunk left (`StepPart::HeadOnly`), the host samples its logits, and
   verification and the drafter follow as for any host-sampled step.
@@ -314,7 +315,8 @@ marked **decision wanted** change what a user or the CUDA work sees.
 11. **A reference run screens by default.** `EngineConfig.head.screen` defaults to on, so
     `--backend reference` now uses the screen when the artifact has one. The reference K13 decodes the
     whole Q2 matrix per launch (3.2 GB of f32 at model geometry `[ESTIMATE: 262,144 × 3,072 × 4 B]`):
-    pass `--no-head-screen` for a reference run of the real artifact.
+    pass `--no-head-screen` for a reference run of the real artifact. (On `main` the decode looks
+    each code up in its row's four values instead of converting every code, [M2_NOTES.md](M2_NOTES.md) §8.)
 12. **Test rig defaults**: `default_k: 0` and `head.screen: false` (`tests/common/mod.rs`), so the
     suites that existed keep testing what they tested; the new suites opt in.
 13. `HybridArch` gained two public fields, `mtp` and `screen`; `Sampler::sample` takes a `History`

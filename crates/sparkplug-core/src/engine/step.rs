@@ -414,6 +414,21 @@ impl Runner {
         Ok(logits)
     }
 
+    /// Whether a step's SCREEN_OVERFLOW reaches a token it emits. A row that overflowed the
+    /// screen keeps `cap` candidates, and the rows after the commit row emit nothing: when every
+    /// emitted row of a screened step kept fewer, the overflow was a later row's and the step
+    /// stands, its tokens the full head's. On a screened step (the audit's included: K14 draws
+    /// from the candidates there too) the flag is K13's alone — K14 draws from at most `cap`
+    /// (≤ 512) candidates, inside its working set of SPK_SV_KEEP_MAX — while from the logits it
+    /// may be K14's, of any row.
+    fn overflow_is_emitted(&self, head: HeadMode, ctl: &SpkStepCtl) -> bool {
+        if head == HeadMode::Full {
+            return true;
+        }
+        let last = (ctl.commit_row as usize).min(ctl.cand_count.len() - 1);
+        ctl.cand_count[..=last].iter().any(|&n| n >= self.cfg.head.cap)
+    }
+
     /// The control block after a program ran; a numeric fault of its head ends the request.
     fn ctl_after(&mut self) -> Result<SpkStepCtl, Stop> {
         let ctl = self.read_ctl()?;
@@ -752,10 +767,10 @@ impl Runner {
             self.run_step(sh, shape)?;
             self.backend.sync()?;
             let mut ctl = self.ctl_after()?;
-            // A screen that kept more candidates than its cap, a draw of K14 that kept more
-            // tokens than its working set, or a screen whose tokens are not the full head's, does
-            // not serve this step.
-            let failed = if ctl.flags_out & CTL_SCREEN_OVERFLOW != 0 {
+            // A screen that kept more candidates than its cap in a row the step emits, a draw of
+            // K14 that kept more tokens than its working set, or a screen whose tokens are not the
+            // full head's, does not serve this step.
+            let failed = if ctl.flags_out & CTL_SCREEN_OVERFLOW != 0 && self.overflow_is_emitted(head, &ctl) {
                 Some(HeadFallback::Overflow)
             } else if head == HeadMode::Audit && self.audit_disagrees(sh, a, &pre, &ctl)? {
                 Some(HeadFallback::Audit)
