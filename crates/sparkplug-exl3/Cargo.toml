@@ -1,0 +1,15 @@
+[package]
+name = "sparkplug-exl3"
+description = "CPU prototype of the EXL3-style half-bit trellis quantizer for routed experts (ADR-010)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sparkplug-core = { workspace = true }
+rayon = { workspace = true }
+
+[[bench]]
+name = "trellis"
+harness = false
