@@ -68,6 +68,13 @@ pub const SPK_HEAD_SCREEN: u32 = 1;
 pub const SPK_HEAD_RESCORE: u32 = 2;
 pub const SPK_HEAD_FULL: u32 = 4;
 pub const SPK_HEAD_ARGMAX: u32 = 8;
+/// `SpkHeadArgs::reserved` of a K13 call on the MTP draft head: with `SPK_HEAD_SCREEN` it is the
+/// draft-head screen of lever L1 (`spk_m2_draft_head_screen` of sparkplug_m2.h on the device,
+/// [`crate::reference::k13::draft_screen`] on the CPU), not the LM head's screen.
+pub const SPK_M2_HEAD_DRAFT: u32 = 1;
+/// The id of no draft: what the draft screen proposes without a candidate, and the terminator of
+/// its candidate list (`SPK_NO_DRAFT` of sparkplug_m2.h).
+pub const SPK_NO_DRAFT: u32 = 0xFFFF_FFFF;
 
 pub const SPK_SV_SAMPLE: u32 = 1;
 pub const SPK_SV_VERIFY: u32 = 2;

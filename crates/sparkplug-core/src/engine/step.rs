@@ -317,6 +317,10 @@ impl Runner {
         let (drafter, head_screen) = (backend.caps().mtp_drafter, backend.caps().head_screen);
         let k_max = if drafter { spec.max_k } else { 0 };
         let screen = head_screen && cfg.head.screen && bound.enable_screen(cfg.head.margin, cfg.head.cap);
+        // Lever L1 builds the draft head's Q2 copy here, once, through the backend.
+        if head_screen && cfg.head.draft_screen && k_max > 0 {
+            bound.enable_draft_screen(backend.as_mut(), cfg.head.margin, cfg.head.cap)?;
+        }
         Ok(Runner {
             capacity: cfg.max_context.min(spec.max_context) as Position,
             cap,

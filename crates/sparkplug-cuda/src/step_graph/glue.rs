@@ -22,7 +22,7 @@ use sparkplug_core::error::BackendError;
 use sparkplug_core::reference::Mem;
 
 /// A slot of `next_drafts[]` that holds no draft: the drafter cut its proposal there.
-pub const SPK_NO_DRAFT: u32 = 0xFFFF_FFFF;
+pub use sparkplug_core::backend::SPK_NO_DRAFT;
 /// `SpkSgArgs::flags`: move `next_drafts[]` into the window — the next step's rows.
 pub const SPK_SG_ADVANCE: u32 = 1;
 /// `SpkSgArgs::flags`: append one record per live entry to the staging ring.

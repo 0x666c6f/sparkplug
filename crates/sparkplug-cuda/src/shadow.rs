@@ -365,6 +365,9 @@ impl ShadowBackend {
                     if a.ops & SPK_HEAD_ARGMAX != 0 {
                         o.push(Out { label: "argmax", dev: a.argmax_out + first * 4, bytes: count * 4, check: Check::Exact });
                     }
+                } else if a.reserved == SPK_M2_HEAD_DRAFT && a.ops & SPK_HEAD_ARGMAX != 0 {
+                    // The draft screen's pick (lever L1): the argmax of its candidates' exact logits.
+                    o.push(Out { label: "argmax", dev: a.argmax_out + first * 4, bytes: count * 4, check: Check::Exact });
                 }
                 if a.ops & (SPK_HEAD_SCREEN | SPK_HEAD_RESCORE) != 0 {
                     let cap = a.cap as u64;

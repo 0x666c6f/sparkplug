@@ -178,6 +178,10 @@ pub struct EngineArgs {
     pub no_router_pruning: bool,
     #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN")]
     pub no_head_screen: bool,
+    /// Draft from the full draft head instead of its Q2 screen (lever L1). The drafts may differ,
+    /// the emitted tokens do not.
+    #[arg(long, env = "SPARKPLUG_NO_DRAFT_SCREEN")]
+    pub no_draft_screen: bool,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is
     /// finished from the full logits and counted as a host step.
     #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = 0)]

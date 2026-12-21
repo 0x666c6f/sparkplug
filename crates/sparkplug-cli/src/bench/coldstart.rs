@@ -60,6 +60,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         (e.serial_start, "--serial-start"),
         (e.no_router_pruning, "--no-router-pruning"),
         (e.no_head_screen, "--no-head-screen"),
+        (e.no_draft_screen, "--no-draft-screen"),
         (e.no_telemetry, "--no-telemetry"),
     ] {
         if on {

@@ -13,48 +13,23 @@
 //!
 //! # The rule
 //!
-//! Per row of activations, with `approx[i] = Σ_c q2(i, c) · fp16(x[c])`:
-//!
-//! 1. `best = max approx`; the candidates of level `j` are the rows with
-//!    `approx ≥ best − margin_j`, for `margin_j = margin · (1, ½, ¼, ⅛, 1⁄16, 0)`;
-//! 2. the level is the first whose candidates number at most `cap`; if even the last has more
-//!    (a tie of more than `cap` rows), its `cap` lowest ids;
-//! 3. the candidates, in ascending id order, get their exact logits — the INT4 head's numbers,
-//!    bit for bit those of the full head — and the pick is the largest, ties to the lower id,
-//!    through the shortlist if there is one.
-//!
-//! This differs from the trunk's screen (K13) where a greedy drafter lets it be simpler: no rank
-//! floor, no sort, and no overflow to report — the margin shrinks until the candidates fit, so
-//! the call never asks for a second pass. A proposal that the screen gets wrong is a draft the
-//! verification rejects; the emitted tokens do not depend on it.
-//!
-//! No candidates (every approximate logit is NaN) proposes nothing (`SPK_NO_DRAFT`) and raises
-//! `NUMERIC_FAULT`, as does a non-finite exact logit. `ctl.cand_count[]` is the trunk's and is
-//! not touched: the candidate list ends at `cap` entries or at an `SPK_NO_DRAFT`.
+//! The screen rule, its CPU definition and its constants are the reference backend's K13
+//! ([`sparkplug_core::reference::k13::draft_screen`], re-exported here as [`screen`]): K13 on
+//! the CPU runs it for a call tagged `SPK_M2_HEAD_DRAFT`, so the oracle, the shadow parity and the
+//! engine's programs on the reference backend all screen the draft head the way the device does.
+//! In short: keep the rows whose approximate logit is within `margin` of the best, halving the
+//! margin until at most `cap` remain, and take the argmax of their exact INT4 logits. A proposal
+//! that the screen gets wrong is a draft the verification rejects; the emitted tokens do not
+//! depend on it.
 use sparkplug_core::backend::*;
-use sparkplug_core::error::BackendError;
-use sparkplug_core::layouts::{int4_decode, int4_stride, q2_decode, q2_pos, GroupMatrix};
-use sparkplug_core::numerics::{f16_to_f32, f32_to_f16, round_bf16, round_f16};
-use sparkplug_core::reference::Mem;
+use sparkplug_core::layouts::{int4_decode, int4_stride, q2_pos, GroupMatrix};
+use sparkplug_core::numerics::{f16_to_f32, f32_to_f16, round_bf16};
+pub use sparkplug_core::reference::k13::{
+    draft_screen as screen, exact_logit, margins, select, DRAFT_SCREEN_BLOCKS as SPK_M2_SCREEN_BLOCKS, DRAFT_SCREEN_CAP as SPK_M2_SCREEN_CAP,
+    DRAFT_SCREEN_LEVELS as SPK_M2_SCREEN_LEVELS, DRAFT_SCREEN_MAX_D as SPK_M2_SCREEN_MAX_D, DRAFT_SCREEN_MAX_VOCAB as SPK_M2_SCREEN_MAX_VOCAB,
+    DRAFT_SCREEN_ROWS as SPK_M2_SCREEN_ROWS,
+};
 use sparkplug_core::weights::TensorFormat;
-
-use crate::step_graph::glue::SPK_NO_DRAFT;
-
-/// Rows of activations one call screens.
-pub const SPK_M2_SCREEN_ROWS: u32 = 4;
-/// Blocks of the screen kernel, and floats of kernel scratch after each row of `approx`.
-pub const SPK_M2_SCREEN_BLOCKS: u32 = 64;
-/// Margin levels of the rule.
-pub const SPK_M2_SCREEN_LEVELS: usize = 6;
-/// Largest candidate cap.
-pub const SPK_M2_SCREEN_CAP: u32 = 512;
-/// Largest head the kernels take: `[65,536 × 4,096]`.
-pub const SPK_M2_SCREEN_MAX_VOCAB: u32 = 65_536;
-pub const SPK_M2_SCREEN_MAX_D: u32 = 4096;
-
-fn invalid<T>(msg: impl Into<String>) -> Result<T, BackendError> {
-    Err(BackendError::Invalid(msg.into()))
-}
 
 /// Bytes of the Q2 codes of a head `[v, d]`: 2 bits per weight (34,406,400 for the draft head).
 pub const fn q2_codes_bytes(v: u64, d: u64) -> u64 {
@@ -162,127 +137,9 @@ pub fn build_q2(head: &[u8], v: usize, d: usize, threads: usize) -> (Vec<u8>, Ve
     (codes, params)
 }
 
-/// The margins of the rule's levels.
-pub fn margins(margin: f32) -> [f32; SPK_M2_SCREEN_LEVELS] {
-    [1.0, 0.5, 0.25, 0.125, 0.0625, 0.0].map(|f| margin * f)
-}
-
-/// Steps 1 and 2 of the rule: `(level, candidate ids in ascending order)`.
-pub fn select(approx: &[f32], margin: f32, cap: usize) -> (usize, Vec<u32>) {
-    // NaN is never the best and never a candidate.
-    let best = approx.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let passes = |level: usize| {
-        let threshold = best - margins(margin)[level];
-        approx.iter().enumerate().filter(move |(_, v)| **v >= threshold).map(|(i, _)| i as u32)
-    };
-    let level = (0..SPK_M2_SCREEN_LEVELS).find(|&l| passes(l).count() <= cap).unwrap_or(SPK_M2_SCREEN_LEVELS - 1);
-    (level, passes(level).take(cap).collect())
-}
-
-/// The exact logit of head row `r`: `Σ_g scale[r, g] · Σ_{c ∈ g} q[r, c] · x[c]`, every sum in
-/// column order from zero — the full head's number (`GroupMatrix::matvec`).
-pub fn exact_logit(w: &GroupMatrix, r: usize, x: &[f32]) -> f32 {
-    let groups = w.k / 32;
-    let mut total = 0.0f32;
-    for g in 0..groups {
-        let mut acc = 0.0f32;
-        for c in g * 32..g * 32 + 32 {
-            acc += w.q[r * w.k + c] * x[c];
-        }
-        total += w.scale[r * groups + g] * acc;
-    }
-    total
-}
-
-/// The pick among candidates with exact logits `exact`: the largest, ties to the earlier one; a
-/// NaN never wins a comparison, so a NaN in first place stays (K13's argmax).
-fn pick(exact: &[f32]) -> usize {
-    let mut best = 0;
-    for i in 1..exact.len() {
-        if exact[i] > exact[best] {
-            best = i;
-        }
-    }
-    best
-}
-
-/// `spk_m2_draft_head_screen` on the CPU.
-///
-/// Reads `a.x` (BF16 `[rows, d]`); writes `a.approx` (FP32, `v` logits per row at a pitch of
-/// `v + 64`), `a.cand_ids` and `a.cand_logits` (`[rows, cap]`, the ids ended by `SPK_NO_DRAFT`
-/// when fewer than `cap`), and `a.argmax_out[row]`.
-pub fn screen(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
-    let (v, d) = (a.head.n as usize, a.head.k as usize);
-    if a.ops & SPK_HEAD_SCREEN == 0 || a.ops & SPK_HEAD_FULL != 0 {
-        return invalid("draft head screen: ops must ask for the screen and not for the full head");
-    }
-    if a.head.format != TensorFormat::Int4G32T16 as u32
-        || a.q2_codes.format != TensorFormat::Q2G64Codes as u32
-        || a.q2_params.format != TensorFormat::Q2G64Params as u32
-    {
-        return invalid("draft head screen: needs an INT4-g32 head and its Q2 codes and parameters");
-    }
-    if v == 0 || v % 16 != 0 || d == 0 || d % 64 != 0 || v as u32 > SPK_M2_SCREEN_MAX_VOCAB || d as u32 > SPK_M2_SCREEN_MAX_D {
-        return invalid(format!(
-            "draft head screen: head [{v} × {d}] (rows in 16s up to {SPK_M2_SCREEN_MAX_VOCAB}, columns in 64s up to {SPK_M2_SCREEN_MAX_D})"
-        ));
-    }
-    let head_bytes = (v / 16) as u64 * int4_stride(d as u64);
-    if a.head.dev == 0 || a.head.bytes < head_bytes || a.head.stride_bytes != int4_stride(d as u64) {
-        return invalid("draft head screen: the head tensor does not match its shape");
-    }
-    let (codes_bytes, params_bytes) = (q2_codes_bytes(v as u64, d as u64), q2_params_bytes(v as u64, d as u64));
-    if a.q2_codes.dev == 0 || a.q2_params.dev == 0 || a.q2_codes.bytes < codes_bytes || a.q2_params.bytes < params_bytes {
-        return invalid("draft head screen: the Q2 tensors do not match the head's shape");
-    }
-    let (rows, cap) = (a.rows as usize, a.cap as usize);
-    if rows == 0 || a.rows > SPK_M2_SCREEN_ROWS || cap == 0 || a.cap > SPK_M2_SCREEN_CAP || a.row_sel != SPK_ROWS_ALL {
-        return invalid(format!("draft head screen: {rows} rows, cap {cap} (1..={SPK_M2_SCREEN_ROWS} rows, cap 1..={SPK_M2_SCREEN_CAP}, all rows)"));
-    }
-    if !(a.margin >= 0.0 && a.margin.is_finite()) {
-        return invalid(format!("draft head screen: margin {}", a.margin));
-    }
-    if a.x == 0 || a.approx == 0 || a.cand_ids == 0 || a.cand_logits == 0 || a.argmax_out == 0 {
-        return invalid("draft head screen: needs x, the approx scratch, the candidate buffers and an output");
-    }
-    let w = int4_decode(&m.read(a.head.dev, head_bytes as usize)?, v, d);
-    let q2 = q2_decode(&m.read(a.q2_codes.dev, codes_bytes as usize)?, &m.read(a.q2_params.dev, params_bytes as usize)?, v, d);
-    let shortlist = if a.shortlist != 0 { Some(m.u32s(a.shortlist, v)?) } else { None };
-    let pitch = v + SPK_M2_SCREEN_BLOCKS as usize;
-    let mut fault = false;
-    for r in 0..rows {
-        let x = m.bf16(a.x + (r * d * 2) as u64, d)?;
-        // The tensor core takes FP16 operands.
-        let xh: Vec<f32> = x.iter().map(|&v| round_f16(v)).collect();
-        let approx: Vec<f32> = (0..v).map(|i| q2[i * d..(i + 1) * d].iter().zip(&xh).map(|(p, q)| p * q).sum()).collect();
-        m.put_f32(a.approx + (r * pitch * 4) as u64, &approx)?;
-        let (_, mut ids) = select(&approx, a.margin, cap);
-        let exact: Vec<f32> = ids.iter().map(|&i| exact_logit(&w, i as usize, &x)).collect();
-        fault |= ids.is_empty() || exact.iter().any(|l| !l.is_finite());
-        let token = match ids.is_empty() {
-            true => SPK_NO_DRAFT,
-            false => {
-                let id = ids[pick(&exact)];
-                shortlist.as_ref().map_or(id, |s| s[id as usize])
-            }
-        };
-        m.put_f32(a.cand_logits + (r * cap * 4) as u64, &exact)?;
-        if ids.len() < cap {
-            ids.push(SPK_NO_DRAFT);
-        }
-        m.put_u32(a.cand_ids + (r * cap * 4) as u64, &ids)?;
-        m.put_u32(a.argmax_out + (r * 4) as u64, &[token])?;
-    }
-    if fault && a.ctl != 0 {
-        let mut ctl = SpkStepCtl::from_bytes(&m.read(a.ctl, SpkStepCtl::BYTES)?);
-        ctl.flags_out |= CTL_NUMERIC_FAULT;
-        m.write(a.ctl, &ctl.to_bytes())?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use sparkplug_core::error::BackendError;
     use sparkplug_core::reference::ReferenceBackend;
     use sparkplug_format::fixture::Rng;
     use sparkplug_format::formats::{int4, q2};
@@ -327,6 +184,29 @@ mod tests {
         let (want_codes, want_params) = q2::build(&matrix);
         assert!(codes == want_codes && params == want_params);
         assert!(build_q2(&bytes, v, d, 1) == (codes, params));
+    }
+
+    /// The engine does not run the row search at load: the draft head is the LM head's rows at
+    /// the shortlist's ids (the converter's `select_rows`), so its copy is gathered from the
+    /// artifact's LM-head copy (`layouts::q2_gather_rows`). That is the copy `build_q2` makes.
+    #[test]
+    fn the_lm_heads_copy_gathered_at_the_shortlist_is_the_draft_heads_copy() {
+        let mut rng = Rng::new(31);
+        let (v, d) = (96, 192);
+        let (head, _) = random_head(&mut rng, v, d);
+        let (codes, params) = q2::build(&head);
+        let ids: Vec<u32> = (0..v as u32).filter(|i| i % 3 != 1).take(32).collect();
+        let g = d / 32;
+        let mut draft = int4::Int4Matrix { n: ids.len(), k: d, codes: vec![], zp: vec![], scale: vec![], clipped: vec![] };
+        for &r in &ids {
+            let r = r as usize;
+            draft.codes.extend_from_slice(&head.codes[r * d..(r + 1) * d]);
+            draft.zp.extend_from_slice(&head.zp[r * g..(r + 1) * g]);
+            draft.scale.extend_from_slice(&head.scale[r * g..(r + 1) * g]);
+            draft.clipped.extend_from_slice(&head.clipped[r * g..(r + 1) * g]);
+        }
+        let built = build_q2(&int4::pack(&draft), ids.len(), d, 2);
+        assert!(sparkplug_core::layouts::q2_gather_rows(&codes, &params, d, &ids) == built);
     }
 
     #[test]

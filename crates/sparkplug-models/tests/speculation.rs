@@ -544,3 +544,45 @@ fn x16_the_drafter_adds_a_known_number_of_launches() {
     .concat();
     assert_eq!(*k2.lock().unwrap(), want_calls);
 }
+
+/// X-17 (lever L1): with the draft screen on (the default) the drafter reads its head through a
+/// Q2 copy gathered from the LM head's (`enable_draft_screen`): every draft-head call is the
+/// tagged screen, and K = 2 still emits K = 0's tokens. On the tiny fixture its drafts are also
+/// the full draft head's, draft for draft: a margin of 10 keeps the true argmax among the
+/// candidates, and their exact logits are the full head's numbers.
+#[test]
+fn x17_the_draft_head_screen_drafts_what_the_full_draft_head_drafts() {
+    use sparkplug_core::backend::{SPK_HEAD_ARGMAX, SPK_M2_HEAD_DRAFT};
+    use sparkplug_core::engine::HeadConfig;
+    use sparkplug_core::testing::AfterLaunch;
+    use std::sync::Mutex;
+    let base = k0();
+    let prompt = long_prompt(&base, 70);
+    let want = base.greedy(&prompt, 40);
+    let run = |draft_screen: bool| -> (Vec<TokenId>, Vec<(bool, u32)>) {
+        let drafts: Arc<Mutex<Vec<(bool, u32)>>> = Arc::default();
+        let seen = drafts.clone();
+        let after: AfterLaunch = Box::new(move |call: &KernelCall<'_>, backend: &mut dyn sparkplug_core::backend::Backend| {
+            if let KernelCall::HeadScreen(a) = call {
+                if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 {
+                    let mut id = [0u8; 4];
+                    backend.read(a.argmax_out, &mut id).unwrap();
+                    seen.lock().unwrap().push((a.reserved == SPK_M2_HEAD_DRAFT, u32::from_le_bytes(id)));
+                }
+            }
+        });
+        let head = HeadConfig { screen: false, draft_screen, ..Default::default() };
+        let r = rig_with(RigOptions { default_k: 2, head, after: Some(after), ..Default::default() });
+        let ev = r.run(GenerateRequest::greedy(prompt.clone(), 40));
+        let d = drafts.lock().unwrap().clone();
+        (emitted_tokens(&ev), d)
+    };
+    let (screened, with) = run(true);
+    let (full, without) = run(false);
+    assert_eq!(screened, want, "K = 2 with the draft screen emits K = 0's tokens");
+    assert_eq!(full, want);
+    assert!(!with.is_empty() && with.iter().all(|&(tagged, _)| tagged), "every draft-head call is the screen: {with:?}");
+    assert!(without.iter().all(|&(tagged, _)| !tagged));
+    let ids = |v: &[(bool, u32)]| v.iter().map(|&(_, id)| id).collect::<Vec<_>>();
+    assert_eq!(ids(&with), ids(&without), "the screen drafts what the full draft head drafts");
+}

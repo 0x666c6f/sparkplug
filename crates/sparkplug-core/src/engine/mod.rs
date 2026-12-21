@@ -67,11 +67,14 @@ pub struct HeadConfig {
     pub cap: u32,
     pub audit_every: u32,
     pub screen: bool,
+    /// The drafter reads its head through a Q2 screen too (lever L1), with the same margin and
+    /// cap. Lossless: a draft is a proposal that verification accepts or rejects.
+    pub draft_screen: bool,
 }
 
 impl Default for HeadConfig {
     fn default() -> Self {
-        HeadConfig { margin: 10.0, cap: 512, audit_every: 0, screen: true }
+        HeadConfig { margin: 10.0, cap: 512, audit_every: 0, screen: true, draft_screen: true }
     }
 }
 

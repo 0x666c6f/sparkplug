@@ -20,7 +20,7 @@ pub mod sink;
 
 /// `SpkHeadArgs::reserved` of a head call on the draft head: with `SPK_HEAD_SCREEN` the call is
 /// routed to `spk_m2_draft_head_screen`.
-pub const SPK_M2_HEAD_DRAFT: u32 = 1;
+pub use sparkplug_core::backend::SPK_M2_HEAD_DRAFT;
 /// `SpkWeight::format` of the sparse-W2 copy (L2).
 pub const SPK_M2_FMT_MXFP4_W2T: u32 = 0x113;
 /// `SpkGdpDecodeArgs::flags` bit 0: factor commit (L3).
