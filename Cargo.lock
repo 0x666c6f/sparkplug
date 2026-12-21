@@ -845,6 +845,7 @@ dependencies = [
  "serde_json",
  "sparkplug-core",
  "sparkplug-format",
+ "sparkplug-spec",
  "tempfile",
 ]
 

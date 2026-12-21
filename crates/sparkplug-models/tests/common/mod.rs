@@ -4,16 +4,18 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX};
 use sparkplug_core::engine::{
-    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, Precapture, RouterConfig,
+    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, HostDraftConfig, HostDrafterFactory,
+    Precapture, RouterConfig,
 };
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
 use sparkplug_format::{MemStore, Tekken};
-use sparkplug_models::arch_from_store;
+use sparkplug_models::{arch_from_store, arch_with_window};
 
 /// The bytes of a tiny artifact, converted once per test binary.
 pub fn artifact(recipe: RecipeId) -> &'static [u8] {
@@ -53,6 +55,12 @@ pub struct RigOptions {
     pub turn_keep: u32,
     pub anchor_interval: u32,
     pub fork_threshold: f32,
+    /// The architecture's windows and state ring (`HybridArch::with_window`); `None` keeps the
+    /// artifact's (version 1's).
+    pub window: Option<WindowLimits>,
+    /// A host drafter (`Engine::open_with_drafter`) and `EngineConfig::host_drafts`.
+    pub host: Option<HostDrafterFactory>,
+    pub host_drafts: HostDraftConfig,
 }
 
 impl Default for RigOptions {
@@ -75,6 +83,9 @@ impl Default for RigOptions {
             turn_keep: 8,
             anchor_interval: 4_096,
             fork_threshold: 0.5,
+            window: None,
+            host: None,
+            host_drafts: HostDraftConfig::default(),
         }
     }
 }
@@ -95,7 +106,10 @@ pub fn rig() -> Rig {
 pub fn rig_with(o: RigOptions) -> Rig {
     let store = Arc::new(MemStore::from_bytes(artifact(o.recipe)).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-    let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+    let arch = match o.window {
+        Some(w) => arch_with_window(store.as_ref(), &RouterConfig::default(), w).unwrap(),
+        None => arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap(),
+    };
     let geom = arch.state_geometry();
     let mut shared = SharedBackend::new();
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
@@ -122,6 +136,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         default_k: o.default_k,
         head: o.head,
         precapture: o.precapture,
+        host_drafts: o.host_drafts,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {
@@ -129,7 +144,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     cfg.telemetry.enabled = o.telemetry;
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool.clone()) };
-    let engine = Engine::open(cfg, parts).unwrap();
+    let engine = Engine::open_with_drafter(cfg, parts, o.host).unwrap();
     Rig { engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes }
 }
 
