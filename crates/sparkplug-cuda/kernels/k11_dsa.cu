@@ -202,6 +202,18 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
   const uint16_t* xr = p.x + (uint64_t)r * d;
   const uint16_t* kvs = p.qkv + (uint64_t)r * (p.qh + 2u) * hd + (uint64_t)p.qh * hd;
 
+  /* The thread's values of x (every 256th), kXs in flight at a time; all of them at once, and only
+   * once, when d ≤ 256 · kXs. */
+  constexpr uint32_t kXs = 12u;
+  float xv[kXs];
+  uint32_t have = 0xFFFFFFFFu;
+  auto load_x = [&](uint32_t b) {
+    if (b == have) return;
+    have = b;
+#pragma unroll
+    for (uint32_t i = 0; i < kXs; i++) xv[i] = b + i * 256u + tid < d ? bf16_to_f32(xr[b + i * 256u + tid]) : 0.0f;
+  };
+
   /* Phase A: group maxima of the key and value, wk_wp · x, Σx. */
   float ek = 0.0f, ev = 0.0f;
   if (tid < hd) {
@@ -211,7 +223,12 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
   {
     const float mk = warp_max(fabsf(ek)), mv = warp_max(fabsf(ev));
     float sx = 0.0f;
-    for (uint32_t i = tid; i < d; i += 256u) sx = __fadd_rn(sx, bf16_to_f32(xr[i]));
+    for (uint32_t b = 0; b < d; b += kXs * 256u) {
+      load_x(b);
+#pragma unroll
+      for (uint32_t i = 0; i < kXs; i++)
+        if (b + i * 256u + tid < d) sx = __fadd_rn(sx, xv[i]);
+    }
     sx = warp_add(sx);
     if (lane == 0) {
       red[warp][0] = mk;
@@ -243,13 +260,25 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
     }
   }
   if (tid == 0) {
-    float sum = 0.0f;
-    for (uint32_t i = 0; i < p.idim; i++) sum = __fadd_rn(sum, kw[i]);
-    const float mean = sum / (float)p.idim;
-    float var = 0.0f;
-    for (uint32_t i = 0; i < p.idim; i++) {
-      const float dl = __fsub_rn(kw[i], mean);
-      var = __fadd_rn(var, __fmul_rn(dl, dl));
+    /* In element order, eight loads at a time. */
+    float sum = 0.0f, var = 0.0f, mean = 0.0f;
+    for (uint32_t pass = 0; pass < 2u; pass++) {
+      for (uint32_t i0 = 0; i0 < p.idim; i0 += 8u) {
+        float v[8];
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; i++) v[i] = i0 + i < p.idim ? kw[i0 + i] : 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; i++) {
+          if (i0 + i >= p.idim) continue;
+          if (pass == 0u) {
+            sum = __fadd_rn(sum, v[i]);
+          } else {
+            const float dl = __fsub_rn(v[i], mean);
+            var = __fadd_rn(var, __fmul_rn(dl, dl));
+          }
+        }
+      }
+      if (pass == 0u) mean = sum / (float)p.idim;
     }
     stat[0] = mean;
     stat[1] = 1.0f / sqrtf(__fadd_rn(var / (float)p.idim, 1e-6f));
@@ -259,9 +288,13 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
   xmean = xmean / (float)d;
   {
     float sq = 0.0f;
-    for (uint32_t i = tid; i < d; i += 256u) {
-      const float dl = __fsub_rn(bf16_to_f32(xr[i]), xmean);
-      sq = __fmaf_rn(dl, dl, sq);
+    for (uint32_t b = 0; b < d; b += kXs * 256u) {
+      load_x(b);
+#pragma unroll
+      for (uint32_t i = 0; i < kXs; i++) {
+        const float dl = __fsub_rn(xv[i], xmean);
+        if (b + i * 256u + tid < d) sq = __fmaf_rn(dl, dl, sq);
+      }
     }
     sq = warp_add(sq);
     if (lane == 0) red[warp][3] = sq;
@@ -282,8 +315,21 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
     for (uint32_t w = 0; w < 8u; w++) xvar = __fadd_rn(xvar, red[w][3]);
     const float rinv = 1.0f / sqrtf(__fadd_rn(xvar / (float)d, 1e-6f));
     uint16_t* o = p.x_ln + (uint64_t)r * d;
-    for (uint32_t i = tid; i < d; i += 256u)
-      o[i] = f32_to_bf16(__fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(bf16_to_f32(xr[i]), xmean), rinv), bf16_to_f32(p.q_norm[i])), bf16_to_f32(p.q_bias[i])));
+    for (uint32_t b = 0; b < d; b += kXs * 256u) {
+      load_x(b);
+      uint16_t qn[kXs], qb[kXs];
+#pragma unroll
+      for (uint32_t i = 0; i < kXs; i++) {
+        const uint32_t at = b + i * 256u + tid;
+        qn[i] = at < d ? p.q_norm[at] : (uint16_t)0;
+        qb[i] = at < d ? p.q_bias[at] : (uint16_t)0;
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kXs; i++) {
+        const uint32_t at = b + i * 256u + tid;
+        if (at < d) o[at] = f32_to_bf16(__fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(xv[i], xmean), rinv), bf16_to_f32(qn[i])), bf16_to_f32(qb[i])));
+      }
+    }
   }
   __syncthreads();
 
@@ -350,10 +396,16 @@ __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
     const uint32_t n = vmax - c0 < span ? (uint32_t)(vmax - c0) : span, bytes = n * ikb;
     const uintptr_t a = (uintptr_t)(keys + c0 * ikb), a0 = a & ~(uintptr_t)127u;
     const uint32_t o = (uint32_t)(a - a0), nl = (o + bytes + 127u) >> 7;
-    for (uint32_t l = warp; l < nl; l += 8u) {
-      const uint32_t w = ((const uint32_t*)a0)[l * 32u + lane];
-      const int32_t at = (int32_t)(l * 128u + lane * 4u) - (int32_t)o;
-      if (at >= 0 && (uint32_t)at < bytes) keysm[at >> 2] = w;
+    for (uint32_t l0 = warp; l0 < nl; l0 += 64u) { /* eight lines of the warp in flight at a time */
+      uint32_t w[8];
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; i++) w[i] = l0 + 8u * i < nl ? ((const uint32_t*)a0)[(l0 + 8u * i) * 32u + lane] : 0u;
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; i++) {
+        const uint32_t l = l0 + 8u * i;
+        const int32_t at = (int32_t)(l * 128u + lane * 4u) - (int32_t)o;
+        if (l < nl && at >= 0 && (uint32_t)at < bytes) keysm[at >> 2] = w[i];
+      }
     }
     __syncthreads();
     if (tid < n) {
@@ -407,13 +459,15 @@ __device__ __forceinline__ uint32_t okey(float v) {
   return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+constexpr uint32_t kSelWarps = 16;
 /* K11 top-k, selection: one block per row. Radix select of the topk-th highest score, then a
  * compaction in position order; among equal scores at the threshold the highest positions win. */
-__global__ void __launch_bounds__(256) k_dsa_select(DsaP p) {
+__global__ void __launch_bounds__(kSelWarps * 32) k_dsa_select(DsaP p) {
   spk_pdl_entry();
   __shared__ uint32_t hist[256];
-  __shared__ uint32_t wcnt[8][2];
+  __shared__ uint32_t wcnt[kSelWarps][2];
   __shared__ uint32_t pick[3];
+  constexpr uint32_t T = kSelWarps * 32u;
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
   const uint32_t gr = p.commit ? 0u : blockIdx.x;
   const uint32_t r = p.commit ? p.ctl->commit_row : p.first + blockIdx.x;
@@ -424,30 +478,52 @@ __global__ void __launch_bounds__(256) k_dsa_select(DsaP p) {
     /* Everything visible, then −1. (Past the scratch or the capacity: nothing; the reference
      * rejects such a call.) */
     const uint64_t n = visible <= p.topk ? visible : 0u;
-    for (uint32_t i = tid; i < p.topk; i += 256u) sel[i] = i < n ? (int32_t)i : -1;
+    for (uint32_t i = tid; i < p.topk; i += T) sel[i] = i < n ? (int32_t)i : -1;
     return;
   }
   const float* sc = p.scores + (uint64_t)gr * p.stride;
   const uint32_t len = (uint32_t)visible;
   uint32_t prefix = 0u, need = p.topk, eq = 0u;
   for (int shift = 24; shift >= 0; shift -= 8) {
-    hist[tid] = 0u;
+    if (tid < 256u) hist[tid] = 0u;
     __syncthreads();
-    for (uint32_t s = tid; s < len; s += 256u) {
-      const uint32_t k = okey(sc[s]);
-      if (shift == 24 || (k >> (shift + 8)) == (prefix >> (shift + 8))) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+    for (uint32_t s0 = tid; s0 < len; s0 += 8u * T) {
+      float v[8];
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; i++) v[i] = s0 + i * T < len ? sc[s0 + i * T] : 0.0f;
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; i++) {
+        const uint32_t k = okey(v[i]);
+        const bool in = s0 + i * T < len && (shift == 24 || (k >> (shift + 8)) == (prefix >> (shift + 8)));
+        if (in) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+      }
     }
     __syncthreads();
-    if (tid == 0) {
-      uint32_t cum = 0u;
-      int b = 255;
-      for (; b > 0; b--) {
-        if (cum + hist[b] >= need) break;
-        cum += hist[b];
+    if (warp == 0) {
+      /* The bucket the need-th highest score falls in, one warp over the counts from the top:
+       * eight a lane, then the sums ahead of each lane. */
+      uint32_t c[8], own = 0u;
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; i++) c[i] = hist[255u - (lane * 8u + i)];
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; i++) own += c[i];
+      uint32_t upto = own;
+#pragma unroll
+      for (uint32_t o = 1; o < 32u; o <<= 1) {
+        const uint32_t x = __shfl_up_sync(0xFFFFFFFFu, upto, o);
+        if (lane >= o) upto += x;
       }
-      pick[0] = (uint32_t)b;
-      pick[1] = need - cum;
-      pick[2] = hist[b];
+      uint32_t cum = upto - own;
+      if (cum < need && upto >= need) {
+        uint32_t i = 0;
+        for (; i < 7u; i++) {
+          if (cum + c[i] >= need) break;
+          cum += c[i];
+        }
+        pick[0] = 255u - (lane * 8u + i);
+        pick[1] = need - cum;
+        pick[2] = c[i];
+      }
     }
     __syncthreads();
     prefix |= pick[0] << shift;
@@ -458,9 +534,17 @@ __global__ void __launch_bounds__(256) k_dsa_select(DsaP p) {
    * threshold the `need` highest. */
   const uint32_t skip = eq - need;
   uint32_t run_gt = 0u, run_eq = 0u;
-  for (uint32_t c0 = 0; c0 < len; c0 += 256u) {
+  float ahead[8];
+  for (uint32_t c0 = 0, ci = 0; c0 < len; c0 += T, ci++) {
     const uint32_t s = c0 + tid;
-    const uint32_t k = s < len ? okey(sc[s]) : 0u;
+    if ((ci & 7u) == 0u) {
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; i++) ahead[i] = s + i * T < len ? sc[s + i * T] : 0.0f;
+    }
+    const float vs = ahead[0];
+#pragma unroll
+    for (uint32_t i = 0; i < 7u; i++) ahead[i] = ahead[i + 1u];
+    const uint32_t k = s < len ? okey(vs) : 0u;
     const bool gt = s < len && k > prefix, e = s < len && k == prefix;
     const uint32_t gm = __ballot_sync(0xFFFFFFFFu, gt), em = __ballot_sync(0xFFFFFFFFu, e);
     if (lane == 0) {
@@ -469,7 +553,7 @@ __global__ void __launch_bounds__(256) k_dsa_select(DsaP p) {
     }
     __syncthreads();
     uint32_t gb = run_gt, eb = run_eq, gall = 0u, eall = 0u;
-    for (uint32_t w = 0; w < 8u; w++) {
+    for (uint32_t w = 0; w < kSelWarps; w++) {
       const uint32_t a = wcnt[w][0], b = wcnt[w][1];
       if (w < warp) {
         gb += a;
@@ -959,8 +1043,7 @@ __global__ void __launch_bounds__(256, 2) k_smqa_tc(SmqaP p) {
       if (h >= H) continue;
 #pragma unroll
       for (uint32_t n = 0; n < 4u; n++) {
-        pr[h * hdp + n * 8u] = acc[n][2u * k];
-        pr[h * hdp + n * 8u + 1u] = acc[n][2u * k + 1u];
+        *(float2*)(pr + h * hdp + n * 8u) = make_float2(acc[n][2u * k], acc[n][2u * k + 1u]);   /* whole 32-byte sectors */
       }
     }
   }
@@ -1007,9 +1090,18 @@ __global__ void __launch_bounds__(256) k_smqa_merge(SmqaP p) {
   if (tid < hd) {
     float acc = 0.0f;
     if (z > 0.0f) {
-      for (uint32_t b = 0; b < nb; b++) {
-        const float w = wgt[b];
-        if (w != 0.0f) acc = __fmaf_rn(w, part[(uint64_t)b * H * hdp + tid], acc);
+      /* Sixteen blocks' partial sums in flight at a time (one at a time, the kernel was nb round
+       * trips to memory long); they join in block order. */
+      const uint64_t step = (uint64_t)H * hdp;
+      for (uint32_t b0 = 0; b0 < nb; b0 += 16u) {
+        float v[16];
+#pragma unroll
+        for (uint32_t i = 0; i < 16u; i++) v[i] = b0 + i < nb ? part[(b0 + i) * step + tid] : 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < 16u; i++) {
+          const float w = b0 + i < nb ? wgt[b0 + i] : 0.0f;
+          if (w != 0.0f) acc = __fmaf_rn(w, v[i], acc);
+        }
       }
       acc = acc / z;
     }
@@ -1101,7 +1193,7 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
           spk_launch(rt, k_dsa_scan<1>, (uint32_t)rt->sm_count * 2u, 256, keys + q4 / 4u, p);
         SPK_TRY(spk_launched(rt, "K11 dsa_index_topk scan"));
       }
-      spk_launch(rt, k_dsa_select, p.group, 256, 0, p);
+      spk_launch(rt, k_dsa_select, p.group, kSelWarps * 32u, 0, p);
       SPK_TRY(spk_launched(rt, "K11 dsa_index_topk select"));
     }
   }
