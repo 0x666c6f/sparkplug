@@ -11,6 +11,7 @@ members = [
     "crates/sparkplug-exl3",
     "crates/sparkplug-tp",
     "crates/sparkplug-prune",
+    "crates/sparkplug-spec",
 ]
 
 [workspace.package]

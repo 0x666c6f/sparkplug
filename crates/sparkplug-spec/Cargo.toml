@@ -1,0 +1,19 @@
+[package]
+name = "sparkplug-spec"
+description = "Speculation for the version 2 decode step: lookup drafter, draft trees, exact tree verification and the co-routing planner for routed experts (CPU reference, docs/V2_SPEC_TREE.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# The library has no dependency: it is the oracle a device implementation is held to, and it
+# must build wherever the workspace does.
+[dependencies]
+
+[dev-dependencies]
+# Parity only: the sampler of K14 and the router of K05, as the reference backend computes them.
+sparkplug-core = { workspace = true }
+
+[[bench]]
+name = "hot_path"
+harness = false
