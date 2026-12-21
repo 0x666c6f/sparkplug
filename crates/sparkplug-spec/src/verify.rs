@@ -22,7 +22,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use crate::rng::{gumbel, uniform53, uniform_at, STREAM_ACCEPT, STREAM_DRAFT, STREAM_RESIDUAL};
+use crate::rng::{gumbel, uniform53, uniform_at, weight, STREAM_ACCEPT, STREAM_DRAFT, STREAM_RESIDUAL};
 use crate::tree::DraftTree;
 use crate::{Position, SpecError, TokenId, MAX_ROWS};
 
@@ -883,53 +883,6 @@ pub fn sample_children(ids: &[TokenId], weights: &[f32], exclude: &[TokenId], se
     }
     out.len()
 }
-
-/// The weight of a logit relative to the best one at temperature `t`: `exp(logit/t − best/t)`,
-/// with a single-precision quotient and difference, then [`exp64`]. Bit-identical to
-/// `sparkplug_core::sampler::weight`, which K14 repeats on a device (`tests/seam.rs`).
-#[inline]
-pub fn weight(logit: f32, t: f32, best_over_t: f32) -> f64 {
-    exp64((logit / t - best_over_t) as f64)
-}
-
-/// `e^x` for the sampler's weights, bit-identical to `sparkplug_core::numerics::exp64`
-/// (`tests/seam.rs`): a fixed sequence of IEEE-754 double operations, none of them fused, so
-/// that the host, the reference backend and a device draw from the same numbers. `k = ⌊x/ln 2 +
-/// ½⌋`, `r = (x − k·ln2_hi) − k·ln2_lo`, the Taylor polynomial of degree 13 in `r` by Horner's
-/// rule, and two exact scalings by powers of two. `exp64(0) = 1` exactly.
-pub fn exp64(x: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
-    if x > EXP64_MAX {
-        return f64::INFINITY;
-    }
-    if x < EXP64_MIN {
-        return 0.0;
-    }
-    let kf = (x * EXP64_INV_LN2 + 0.5).floor();
-    let r = (x - kf * EXP64_LN2_HI) - kf * EXP64_LN2_LO;
-    let mut p = 1.0 / EXP64_FACTORIALS[13];
-    for f in EXP64_FACTORIALS[..13].iter().rev() {
-        p = p * r + 1.0 / f;
-    }
-    // 2^k in two factors, each a normal number, so that a subnormal result is rounded once.
-    let k = kf as i64;
-    let half = k >> 1;
-    let pow2 = |e: i64| f64::from_bits(((e + 1023) as u64) << 52);
-    p * pow2(half) * pow2(k - half)
-}
-
-/// Above this `e^x` overflows; below [`EXP64_MIN`] it is less than half the smallest subnormal.
-const EXP64_MAX: f64 = 709.782712893384;
-const EXP64_MIN: f64 = -745.1332191019412;
-/// `1/ln 2`, and `ln 2` in two parts whose first has 21 trailing zero bits, so `k·ln2_hi` is
-/// exact for every `k` in range.
-const EXP64_INV_LN2: f64 = f64::from_bits(0x3FF7_1547_652B_82FE);
-const EXP64_LN2_HI: f64 = f64::from_bits(0x3FE6_2E42_FEE0_0000);
-const EXP64_LN2_LO: f64 = f64::from_bits(0x3DEA_39EF_3579_3C76);
-/// `n!` for `n = 0..=13`, all exact in a double; the polynomial's coefficients are `1/n!`.
-const EXP64_FACTORIALS: [f64; 14] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0, 362880.0, 3628800.0, 39916800.0, 479001600.0, 6227020800.0];
 
 /// The sum of `w`, front to back in double precision, as K14 adds the kept weights.
 fn total(w: &[f64]) -> f64 {

@@ -57,6 +57,7 @@ fn kept(logits: &[f32; V], p: &SamplingParams) -> [f64; V] {
         out[order[0]] = 1.0;
         return out;
     }
+    // K14's rule (`sparkplug_core::sampler::{kept_candidates, draw}`), written out independently.
     let w: Vec<f64> = order.iter().map(|&i| ((logits[i] as f64 - logits[order[0]] as f64) / p.temperature as f64).exp()).collect();
     let mut keep = V;
     if p.min_p > 0.0 {

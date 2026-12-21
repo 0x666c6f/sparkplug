@@ -51,6 +51,52 @@ pub fn uniform_at(seed: u64, position: Position) -> f32 {
     (block(seed, position, STREAM_SAMPLE, 0)[0] >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
+/// `e^x` for the sampler's weights, bit-identical to `sparkplug_core::numerics::exp64`
+/// (`tests/seam.rs`): a fixed sequence of IEEE-754 double operations, never fused, that K14
+/// repeats on a device. `k = ⌊x/ln 2 + ½⌋`, `r = (x − k·ln2_hi) − k·ln2_lo`, the Taylor
+/// polynomial of degree 13 in `r` by Horner's rule, and two exact scalings by powers of two.
+/// `exp64(0) = 1` exactly.
+pub fn exp64(x: f64) -> f64 {
+    // Above MAX `e^x` overflows; below MIN it is less than half the smallest subnormal.
+    const MAX: f64 = 709.782712893384;
+    const MIN: f64 = -745.1332191019412;
+    // `1/ln 2`, and `ln 2` in two parts whose first has 21 trailing zero bits, so `k·ln2_hi` is
+    // exact for every `k` in range.
+    const INV_LN2: f64 = f64::from_bits(0x3FF7_1547_652B_82FE);
+    const LN2_HI: f64 = f64::from_bits(0x3FE6_2E42_FEE0_0000);
+    const LN2_LO: f64 = f64::from_bits(0x3DEA_39EF_3579_3C76);
+    // `n!` for `n = 0..=13`, all exact in a double; the polynomial's coefficients are `1/n!`.
+    const FACTORIALS: [f64; 14] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0, 362880.0, 3628800.0, 39916800.0, 479001600.0, 6227020800.0];
+    if x.is_nan() {
+        return x;
+    }
+    if x > MAX {
+        return f64::INFINITY;
+    }
+    if x < MIN {
+        return 0.0;
+    }
+    let kf = (x * INV_LN2 + 0.5).floor();
+    let r = (x - kf * LN2_HI) - kf * LN2_LO;
+    let mut p = 1.0 / FACTORIALS[13];
+    for f in FACTORIALS[..13].iter().rev() {
+        p = p * r + 1.0 / f;
+    }
+    // 2^k in two factors, each a normal number, so that a subnormal result is rounded once.
+    let k = kf as i64;
+    let half = k >> 1;
+    let pow2 = |e: i64| f64::from_bits(((e + 1023) as u64) << 52);
+    p * pow2(half) * pow2(k - half)
+}
+
+/// The weight K14 gives a logit at temperature `t`, relative to the best logit (`best_over_t` is
+/// the best logit ÷ `t`): `exp64(logit ÷ t − best_over_t)`, quotient and difference in single
+/// precision as `sparkplug_core::sampler::weight` takes them.
+#[inline]
+pub fn weight(logit: f32, t: f32, best_over_t: f32) -> f64 {
+    exp64((logit / t - best_over_t) as f64)
+}
+
 /// A 53-bit variate in `[0, 1)` of `stream` at `position`.
 #[inline]
 pub fn uniform53(seed: u64, position: Position, stream: u32, index: u32) -> f64 {
@@ -109,6 +155,24 @@ mod tests {
             philox4x32_10([0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344], [0xa409_3822, 0x299f_31d0]),
             [0xd16c_fe09, 0x94fd_cceb, 0x5001_e420, 0x2412_6ea1]
         );
+    }
+
+    /// The bits `sparkplug_core::numerics` pins for `exp64` (and `k14_sample.cu` reproduces).
+    #[test]
+    fn exp64_has_the_pinned_bits() {
+        const PINNED: [(f64, u64); 6] = [
+            (-1.0, 0x3fd7_8b56_362c_ef38),
+            (-5.298317366548036, 0x3f74_7ae1_47ae_147d),
+            (-0.3465735902799727, 0x3fe6_a09e_667f_3bcc),
+            (-37.25, 0x3c93_278b_cd70_e981),
+            (-744.5, 0x0000_0000_0000_0001),
+            (88.7228394, 0x47f0_0000_4d65_aeee),
+        ];
+        for (x, bits) in PINNED {
+            assert_eq!(exp64(x).to_bits(), bits, "exp64({x})");
+        }
+        assert_eq!(exp64(0.0), 1.0);
+        assert_eq!((exp64(-800.0), exp64(800.0)), (0.0, f64::INFINITY));
     }
 
     #[test]

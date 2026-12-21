@@ -7,22 +7,18 @@
 //! would — draft from the index, accept the leading drafts that match the recording, emit one
 //! bonus token, push what was emitted — and adds up the step times of [`StepModel`].
 //!
+//! The drafts are those of [`LookupDrafter`], the engine's host drafter: the replay asks it for
+//! a chain before each step and reports what the recording accepted, as the engine does after
+//! verification.
+//!
 //! The acceptance it reports is measured on the transcript it is given. The tokens per second
 //! are the step model's and so are `[ESTIMATE]`.
+pub use crate::drafter::DraftPolicy;
+use crate::drafter::LookupDrafter;
 use crate::lookup::{LookupConfig, LookupIndex, LEN_BUCKETS};
 use crate::projection::{Drafter, Head, Link, StepModel, Window};
 use crate::rng::SplitMix64;
 use crate::{SpecError, TokenId, MAX_ROWS};
-
-/// How many drafts a step takes from a match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DraftPolicy {
-    /// As many as `max_drafts` allows whenever the suffix has a match.
-    Fixed,
-    /// The prefix of the chain that maximises tokens per second under the step model, from the
-    /// calibrated confidences (as [`StepModel::best_prefix`] does on one Spark).
-    Economic,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReplayConfig {
@@ -85,6 +81,9 @@ pub struct ReplayReport {
     pub draft_ms: f64,
     /// Modelled time of the steps without a draft (one token each).
     pub plain_ms: f64,
+    /// Steps without a draft right after a step with one. Beside the MTP drafter, as the engine
+    /// is built, such a step has no MTP drafts at hand: the step before drafted none.
+    pub resumes: u64,
     pub drafted: u64,
     pub accepted: u64,
     /// Rows over all steps.
@@ -135,9 +134,38 @@ impl ReplayReport {
         let ms = self.draft_ms + self.draft_steps as f64 * upkeep_ms + plain_tokens / tokens_per_step * step_ms;
         self.emitted as f64 * 1e3 / ms.max(f64::MIN_POSITIVE)
     }
+
+    /// [`blended_tok_s`](Self::blended_tok_s) as the engine is built, without the MTP drafter on
+    /// demand (docs/V2_SPEC_TREE.md §7.1): each step that resumes the other drafter after lookup
+    /// drafts ([`resumes`](Self::resumes)) emits one token in `resume_ms`, the drafts it runs for
+    /// the next step included `[ESTIMATE]`.
+    pub fn blended_tok_s_as_built(&self, step_ms: f64, tokens_per_step: f64, upkeep_ms: f64, resume_ms: f64) -> f64 {
+        let plain_tokens = (self.emitted - self.draft_tokens - self.resumes) as f64;
+        let ms = self.draft_ms + self.draft_steps as f64 * upkeep_ms + self.resumes as f64 * resume_ms + plain_tokens / tokens_per_step * step_ms;
+        self.emitted as f64 * 1e3 / ms.max(f64::MIN_POSITIVE)
+    }
 }
 
-/// Replays `tokens` (prompt, then the tokens the model emitted) against a fresh lookup index.
+impl ReplayConfig {
+    /// The drafter this configuration replays: a fresh index, `max_drafts`, the policy over the
+    /// step model's times.
+    pub fn drafter(&self) -> Result<LookupDrafter, SpecError> {
+        let d = LookupDrafter::new(self.lookup, self.max_drafts)?;
+        match self.policy {
+            DraftPolicy::Fixed => Ok(d),
+            DraftPolicy::Economic => {
+                let mut step_ms = [0.0f64; MAX_ROWS];
+                for (k, ms) in step_ms.iter_mut().enumerate() {
+                    *ms = self.step_ms(k);
+                }
+                d.economic(&step_ms[..=self.max_drafts])
+            }
+        }
+    }
+}
+
+/// Replays `tokens` (prompt, then the tokens the model emitted) through a fresh
+/// [`LookupDrafter`].
 pub fn replay(tokens: &[TokenId], cfg: &ReplayConfig) -> Result<ReplayReport, SpecError> {
     if cfg.prompt_tokens == 0 || cfg.prompt_tokens > tokens.len() {
         return Err(SpecError::Config("the prompt is 1 token to the whole sequence"));
@@ -145,8 +173,19 @@ pub fn replay(tokens: &[TokenId], cfg: &ReplayConfig) -> Result<ReplayReport, Sp
     if cfg.max_drafts >= MAX_ROWS {
         return Err(SpecError::Config("at most 63 drafts per step"));
     }
-    let mut ix = LookupIndex::new(cfg.lookup)?;
-    ix.extend(&tokens[..cfg.prompt_tokens]);
+    let mut drafter = cfg.drafter()?;
+    drafter.begin(&tokens[..cfg.prompt_tokens]);
+    replay_with(&mut drafter, tokens, cfg)
+}
+
+/// [`replay`] through `drafter`, which has indexed the prompt: its calibration carries over from
+/// earlier sequences, as it does from one request to the next in an engine slot.
+pub fn replay_with(drafter: &mut LookupDrafter, tokens: &[TokenId], cfg: &ReplayConfig) -> Result<ReplayReport, SpecError> {
+    if cfg.prompt_tokens == 0 || cfg.prompt_tokens > tokens.len() {
+        return Err(SpecError::Config("the prompt is 1 token to the whole sequence"));
+    }
+    let max_drafts = cfg.max_drafts.min(drafter.max_drafts());
+    let observed_before: [(u64, u64); LEN_BUCKETS] = std::array::from_fn(|b| drafter.index().calibrator().observed(b));
     let mut rep = ReplayReport {
         emitted: 0,
         steps: 0,
@@ -154,6 +193,7 @@ pub fn replay(tokens: &[TokenId], cfg: &ReplayConfig) -> Result<ReplayReport, Sp
         draft_tokens: 0,
         draft_ms: 0.0,
         plain_ms: 0.0,
+        resumes: 0,
         drafted: 0,
         accepted: 0,
         rows: 0,
@@ -161,33 +201,22 @@ pub fn replay(tokens: &[TokenId], cfg: &ReplayConfig) -> Result<ReplayReport, Sp
         accepted_by_depth: [0; MAX_ROWS],
         by_match_len: [(0, 0); LEN_BUCKETS],
     };
+    let mut drafted_last = false;
     let mut step_ms = [0.0f64; MAX_ROWS];
     for (k, ms) in step_ms.iter_mut().enumerate() {
         *ms = cfg.step_ms(k);
     }
-    let mut chain: [(TokenId, f32); MAX_ROWS] = [(0, 0.0); MAX_ROWS];
-    let mut path = [0.0f32; MAX_ROWS];
+    let mut drafts = [0 as TokenId; MAX_ROWS];
     let mut pos = cfg.prompt_tokens;
     while pos < tokens.len() {
         let left = tokens.len() - pos;
         // A draft past the end of the recording could not be checked.
-        let room = cfg.max_drafts.min(left - 1);
-        let found = ix.longest_match();
-        let mut n = if found.is_some() { ix.draft(&mut chain[..room]) } else { 0 };
-        if cfg.policy == DraftPolicy::Economic && n > 0 {
-            let mut p = 1.0f32;
-            for (dst, c) in path.iter_mut().zip(&chain[..n]) {
-                p *= c.1;
-                *dst = p;
-            }
-            n = economic_prefix(&step_ms, &path[..n]);
-        }
-        let accepted = chain[..n].iter().zip(&tokens[pos..]).take_while(|(d, t)| d.0 == **t).count();
+        let room = max_drafts.min(left - 1);
+        let n = drafter.propose(&mut drafts[..room]);
+        let accepted = drafts[..n].iter().zip(&tokens[pos..]).take_while(|(d, t)| d == t).count();
         let emitted = accepted + 1;
-        if let Some(m) = found {
-            ix.observe_chain(m.len, accepted, accepted < n);
-        }
-        ix.extend(&tokens[pos..pos + emitted]);
+        drafter.observe(accepted, accepted < n);
+        drafter.extend(&tokens[pos..pos + emitted]);
         pos += emitted;
         rep.steps += 1;
         rep.emitted += emitted as u64;
@@ -204,27 +233,15 @@ pub fn replay(tokens: &[TokenId], cfg: &ReplayConfig) -> Result<ReplayReport, Sp
             rep.draft_ms += step_ms[n];
         } else {
             rep.plain_ms += step_ms[0];
+            rep.resumes += drafted_last as u64;
         }
+        drafted_last = n > 0;
     }
     for (b, slot) in rep.by_match_len.iter_mut().enumerate() {
-        *slot = ix.calibrator().observed(b);
+        let (a, v) = drafter.index().calibrator().observed(b);
+        *slot = (a - observed_before[b].0, v - observed_before[b].1);
     }
     Ok(rep)
-}
-
-/// How many of the drafts to keep so that tokens per second is largest: `path[i]` is the
-/// probability that draft `i + 1` is accepted and `step_ms[k]` the time of a step with `k` drafts.
-fn economic_prefix(step_ms: &[f64], path: &[f32]) -> usize {
-    let mut best = (0usize, 1e3 / step_ms[0]);
-    let mut tokens = 1.0f64;
-    for (i, &p) in path.iter().enumerate() {
-        tokens += p as f64;
-        let rate = tokens * 1e3 / step_ms[i + 1];
-        if rate > best.1 {
-            best = (i + 1, rate);
-        }
-    }
-    best.0
 }
 
 /// How often the first lookup draft is the next token, position by position and whatever K is:
@@ -358,6 +375,7 @@ pub mod synth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drafter::economic_prefix;
 
     fn run(seq: &synth::Sequence, policy: DraftPolicy) -> ReplayReport {
         replay(&seq.0, &ReplayConfig { policy, ..ReplayConfig::new(seq.1) }).unwrap()
@@ -372,6 +390,7 @@ mod tests {
         assert!(rep.accepted_by_depth.windows(2).all(|w| w[1] <= w[0]), "a draft is accepted only below an accepted draft");
         let verified: u64 = rep.by_match_len.iter().map(|b| b.1).sum();
         assert!(rep.by_match_len.iter().map(|b| b.0).sum::<u64>() == rep.accepted && verified >= rep.accepted && verified <= rep.drafted);
+        assert!(rep.resumes <= rep.draft_steps && rep.resumes <= rep.steps - rep.draft_steps, "a resume ends a run of steps with drafts");
     }
 
     #[test]
@@ -427,6 +446,13 @@ mod tests {
         let (with, without) = (rep.blended_tok_s(19.31, 2.054, upkeep), rep.blended_tok_s(19.31, 2.054, 0.0));
         let ms = |rate: f64| rep.emitted as f64 * 1e3 / rate;
         assert!((ms(with) - ms(without) - rep.draft_steps as f64 * upkeep).abs() < 1e-6);
+        // Without the MTP drafter on demand, each of the 40 returns to new text resumes it with a
+        // step of one token.
+        assert!(rep.resumes > 30 && rep.resumes <= 41, "{}", rep.resumes);
+        let resume_ms = 14.19 + 2.0 * upkeep;
+        let built = rep.blended_tok_s_as_built(19.31, 2.054, upkeep, resume_ms);
+        assert!((ms(built) - ms(with) - rep.resumes as f64 * (resume_ms - 19.31 / 2.054)).abs() < 1e-6);
+        assert!(built < with);
     }
 
     #[test]
@@ -452,10 +478,10 @@ mod tests {
         let mut longer = 0;
         for a in [0.3f32, 0.5, 0.6, 0.7, 0.8, 0.9, 0.97] {
             let path: Vec<f32> = (1..=7).map(|k| a.powi(k)).collect();
-            let k = economic_prefix(&ms(&one), &path);
+            let k = economic_prefix(&ms(&one), &path, 1e3 / one.step_ms(0));
             assert_eq!(k, StepModel::REFERENCE.best_prefix(&path, Drafter::None, Head::Screen).0, "acceptance {a}");
             // A step on two Sparks is shorter but a row costs half: drafts pay further down the chain.
-            let k2 = economic_prefix(&ms(&two), &path);
+            let k2 = economic_prefix(&ms(&two), &path, 1e3 / two.step_ms(0));
             assert!(k2 >= k, "acceptance {a}: {k2} drafts on two Sparks, {k} on one");
             longer += (k2 > k) as u32;
         }

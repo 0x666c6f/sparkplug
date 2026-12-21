@@ -12,4 +12,6 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 sparkplug-format = { workspace = true }
+# The lookup drafter as the engine's host drafter (tests/lookup.rs).
+sparkplug-spec = { workspace = true, features = ["engine"] }
 tempfile = { workspace = true }

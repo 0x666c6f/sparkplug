@@ -15,7 +15,7 @@ use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilde
 use sparkplug_spec::verify::{
     gumbel_top_k, sample_children, DenseRows, DraftDists, Draw, Outcome, Row, Rule, SamplingParams, SparseRows, StepState, Verifier, VerifyInput,
 };
-use sparkplug_spec::{SpecError, TokenId, MAX_ROWS};
+use sparkplug_spec::{LookupDrafter, SpecError, TokenId, MAX_ROWS};
 
 thread_local! {
     static CALLS: Cell<u64> = const { Cell::new(0) };
@@ -95,6 +95,43 @@ fn a_structure_holds_the_bytes_it_reports() {
     assert_eq!((bytes, verifier.memory_bytes()), (18_432, 18_432), "rows of up to 512 candidates");
     // The rest are plain values: the window, its record and the outcome of a verification.
     assert_eq!((size_of::<DraftTree>(), size_of::<SpkTreeWindow>(), size_of::<Outcome>()), (1_736, SPK_TREE_WINDOW_BYTES, 504));
+}
+
+/// The host turn of the engine's decode loop (`sparkplug_core::engine::HostDrafter`): a new
+/// request's prompt, then per step a proposal of up to 7 drafts, the feedback of verification and
+/// the tokens the step emitted, for requests one after the other on the same drafter — the
+/// economic policy included, whose cut reads the calibration the feedback writes.
+#[test]
+fn the_host_drafter_of_the_engine_allocates_nothing() {
+    let step_ms: Vec<f64> = (0..8).map(|k| 17.6 + 0.9 * k as f64).collect();
+    let mut drafters = [
+        LookupDrafter::new(LookupConfig { capacity: 4_096, ..LookupConfig::default() }, 7).unwrap(),
+        LookupDrafter::new(LookupConfig { capacity: 4_096, ..LookupConfig::default() }, 7).unwrap().economic(&step_ms).unwrap(),
+    ];
+    let requests = [synth::records(3, 120, 6), synth::code(4, 300), synth::quoting(5, 600, 6, 40, 0.1), synth::prose(6, 1_500)];
+    for d in &mut drafters {
+        let mut out = [0 as TokenId; 7];
+        let (mut proposed, mut accepted) = (0usize, 0usize);
+        for (recorded, prompt) in &requests {
+            let (n, _, ()) = measured(|| d.begin(&recorded[..*prompt]));
+            assert_eq!(n, 0, "begin");
+            let mut pos = *prompt;
+            while pos < recorded.len() {
+                let room = 7.min(recorded.len() - pos - 1);
+                let (n, _, k) = measured(|| d.propose(&mut out[..room]));
+                assert_eq!(n, 0, "propose at {pos}");
+                let ok = out[..k].iter().zip(&recorded[pos..]).take_while(|(a, b)| a == b).count();
+                let emitted = &recorded[pos..pos + ok + 1];
+                let (n, _, ()) = measured(|| {
+                    d.observe(ok, ok < k);
+                    d.extend(emitted);
+                });
+                assert_eq!(n, 0, "observe and extend at {pos}");
+                (proposed, accepted, pos) = (proposed + k, accepted + ok, pos + ok + 1);
+            }
+        }
+        assert!(accepted > 1_000 && proposed > accepted, "{:?}: {accepted} of {proposed} drafts accepted", d.policy());
+    }
 }
 
 const CANDS: usize = 8;

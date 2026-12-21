@@ -18,6 +18,11 @@ pub struct EngineStats {
     pub prefill_passes: u64,
     pub steps: u64,
     pub host_sampler_steps: u64,
+    /// Steps whose window held host drafts (`HostDrafter`), the drafts they verified and those
+    /// accepted.
+    pub host_draft_steps: u64,
+    pub host_drafted: u64,
+    pub host_accepted: u64,
     /// Step programs captured as graphs (one per shape that ran), and step programs run as the
     /// replay of one; the others ran launch by launch. `graph_capture_us` is the time the captures
     /// took, failed ones included: what the first step of each shape paid on top of its launches.

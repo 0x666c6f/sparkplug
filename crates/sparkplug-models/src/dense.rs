@@ -122,6 +122,8 @@ impl DenseArch {
             max_context: dims.max_context,
             // No drafter: the engine decodes exactly (ADR-012 E-D1). Windows are `emit_window`'s.
             max_k: 0,
+            // Nor host drafts: the engine's host windows (`HostDrafter`) are the hybrid's.
+            max_window_k: 0,
             bos: BOS,
             eos: EOS,
             dialect: ChatDialect::MistralV15,

@@ -16,7 +16,7 @@ use sparkplug_core::error::ArchError;
 use sparkplug_core::weights::WeightStore;
 
 pub use dense::{BoundDense, DenseArch, DenseDims, WindowBuffers};
-pub use hybrid::{arch_from_store, BlockPlan, FfnKind, HybridArch, HybridDims, MixerKind, Routing};
+pub use hybrid::{arch_from_store, arch_with_window, BlockPlan, FfnKind, HybridArch, HybridDims, MixerKind, Routing};
 
 /// The architecture an artifact declares: the hybrid program (with the routing the engine
 /// configures) or the dense one.

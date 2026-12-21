@@ -13,9 +13,9 @@ use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::sampler::{sample_candidates, sample_logits, verify_commit};
 use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 use sparkplug_spec::projection::NEMOCHONK;
-use sparkplug_spec::rng::{uniform_at, SplitMix64};
+use sparkplug_spec::rng::{exp64, uniform_at, weight, SplitMix64};
 use sparkplug_spec::tree::DraftTree;
-use sparkplug_spec::verify::{exp64, weight, DenseRows, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
+use sparkplug_spec::verify::{DenseRows, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
 use sparkplug_spec::TokenId;
 
 #[test]
@@ -55,6 +55,29 @@ fn a_weight_is_the_one_k14_computes() {
         let logit = if rng.below(50) == 0 { f32::NEG_INFINITY } else { best - (rng.unit() * 30.0) as f32 };
         let m = best / t;
         assert_eq!(weight(logit, t, m).to_bits(), sparkplug_core::sampler::weight(logit, t, m).to_bits(), "weight({logit}, {t}, {m})");
+    }
+}
+
+/// The weights K14 draws with are the engine's: `exp64` bit for bit over the sampler's range and
+/// beyond (overflow, underflow to subnormals and zero, NaN), and `weight` as the sampler takes it.
+#[test]
+fn the_weight_of_a_logit_is_the_one_k14_draws_with() {
+    let mut rng = SplitMix64(4);
+    for i in 0..200_000u32 {
+        let u = rng.unit();
+        let x = match i % 5 {
+            0 => -8.0 * u,
+            1 => -750.0 * u,
+            2 => 712.0 * u,
+            3 => (-(u * 64.0) as f32 / 0.6f32) as f64,
+            _ => rng.normal() * 30.0,
+        };
+        assert_eq!(exp64(x).to_bits(), sparkplug_core::numerics::exp64(x).to_bits(), "exp64({x:e})");
+    }
+    assert!(exp64(f64::NAN).is_nan() && sparkplug_core::numerics::exp64(f64::NAN).is_nan());
+    for _ in 0..50_000 {
+        let (logit, best, t) = ((rng.normal() * 8.0) as f32, (rng.normal() * 8.0) as f32, [0.05f32, 0.3, 0.7, 1.0][rng.below(4) as usize]);
+        assert_eq!(weight(logit, t, best / t).to_bits(), sparkplug_core::sampler::weight(logit, t, best / t).to_bits());
     }
 }
 

@@ -6,6 +6,7 @@
 //! multi-slot continuous batching (ADR-003 revised). With one active request the loop is the
 //! dedicated B = 1 fast path. There is no lock around the model.
 pub mod batch;
+mod draft;
 mod fifo;
 mod metrics;
 mod prefill;
@@ -18,6 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use batch::{BatchPlan, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY};
+pub use draft::{host_k_for_batch, HostDraftConfig, HostDrafter, HostDrafterFactory};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::DEFAULT_PREFILL_CHUNK_ROWS;
 pub use request::*;
@@ -115,6 +117,8 @@ pub struct EngineConfig {
     pub telemetry: TelemetryConfig,
     /// The runtime profile asked for (`--profile`, ADR-011); `auto` follows the artifact.
     pub runtime_profile: RuntimeProfile,
+    /// Windows of host drafts, for an engine opened with a drafter (`Engine::open_with_drafter`).
+    pub host_drafts: HostDraftConfig,
 }
 
 impl EngineConfig {
@@ -138,6 +142,7 @@ impl Default for EngineConfig {
             cache: CacheConfig::default(),
             telemetry: TelemetryConfig::default(),
             runtime_profile: RuntimeProfile::Auto,
+            host_drafts: HostDraftConfig::default(),
         }
     }
 }
@@ -174,6 +179,9 @@ pub struct ModelInfo {
     /// The largest K a step runs with: the architecture's, or 0 when the artifact has no drafter
     /// or the backend's kernels do not run its program.
     pub max_k: u8,
+    /// The most host drafts a window holds: 0 for an engine without a host drafter, or on a
+    /// backend whose kernels cannot verify drafts.
+    pub max_host_k: u8,
     /// The runtime profile this engine runs, what was asked for and what the artifact showed (ADR-011).
     pub runtime_profile: ProfileResolution,
 }
@@ -243,6 +251,14 @@ impl Engine {
     /// Wires the engine from its adapters and starts the engine thread. Returns once the
     /// architecture is bound and the engine is `Ready`, or with the start-up error.
     pub fn open(cfg: EngineConfig, parts: EngineParts) -> Result<Engine, EngineError> {
+        Self::open_with_drafter(cfg, parts, None)
+    }
+
+    /// [`Engine::open`] with a host drafter: `drafter` builds one [`HostDrafter`] per request the
+    /// engine can hold active, at start-up, and the engine lends one to each admitted request.
+    /// Its drafts fill windows of up to `cfg.host_drafts.max_k` drafts, within the
+    /// architecture's windows (`ArchSpec::max_window_k`); the tokens emitted are those of K = 0.
+    pub fn open_with_drafter(cfg: EngineConfig, parts: EngineParts, drafter: Option<HostDrafterFactory>) -> Result<Engine, EngineError> {
         if cfg.max_context < 64 || cfg.max_context > 524_288 || cfg.max_context % 64 != 0 {
             return Err(EngineError::Config("max_context must be a multiple of 64 in [64, 524288]".into()));
         }
@@ -256,7 +272,11 @@ impl Engine {
             return Err(EngineError::Config(format!("artifact is for {}, architecture is {}", parts.weights.arch_id().name(), parts.arch.id().name())));
         }
         let runtime_profile = resolve_runtime_profile(cfg.runtime_profile, &cfg.router, parts.weights.tensors())?;
+        if drafter.is_some() {
+            cfg.host_drafts.validate().map_err(EngineError::Config)?;
+        }
         let spec = parts.arch.spec().clone();
+        let verifies = parts.backend.caps().mtp_drafter;
         let info = ModelInfo {
             name: spec.name.to_string(),
             arch: parts.arch.id(),
@@ -266,7 +286,8 @@ impl Engine {
             bos: spec.bos,
             eos: spec.eos,
             backend: parts.backend.caps().name.clone(),
-            max_k: if parts.backend.caps().mtp_drafter { spec.max_k } else { 0 },
+            max_k: if verifies { spec.max_k } else { 0 },
+            max_host_k: if verifies && drafter.is_some() { cfg.host_drafts.max_k.min(spec.max_window_k) } else { 0 },
             runtime_profile,
         };
         let shared = Arc::new(Shared {
@@ -284,7 +305,7 @@ impl Engine {
         let c = cfg.clone();
         let thread = std::thread::Builder::new()
             .name("sparkplug-engine".into())
-            .spawn(move || step::engine_thread(c, parts, runtime_profile.resolved, sh, ready_tx))
+            .spawn(move || step::engine_thread(c, parts, runtime_profile.resolved, drafter, sh, ready_tx))
             .map_err(|e| EngineError::Config(format!("cannot spawn the engine thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Engine { shared, info, cfg, thread: Mutex::new(Some(thread)) }),
