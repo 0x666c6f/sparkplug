@@ -1,0 +1,249 @@
+# prod-bench
+
+An apples-to-apples benchmark and quality-gate harness for any OpenAI-compatible HTTP server:
+`sparkplug serve`, the vLLM W25 v3 baseline, or anything else that speaks `/v1/chat/completions`.
+Every server is measured with the same requests, the same prompts and the same arithmetic, and the
+results carry the gates of [SPEC §10](../../docs/SPEC.md).
+
+- **Decode**: c1/c4/c8 on the cached 5,633-token bench prompt, 256 tokens with `ignore_eos`,
+  decode-only tok/s = 255 · c ÷ (t_last − t_first), tok/s including TTFT, TTFT, ITL p50/p95/p99.
+- **GSM8K-300**: the baseline harness's prompt and answer extraction, per-item rows in its schema,
+  exact McNemar test against the baseline's per-item results (gate G-Q1).
+- **Needle at 32K**: three depths, exact-match answers (gate G-A2).
+- **Report and compare**: JSON and Markdown, and the study's win/parity/regression verdicts.
+
+It is standalone: it doesn't depend on any sparkplug crate and never touches a GPU. It builds in
+seconds anywhere Rust does, and its tests run against a mock server on 127.0.0.1. Deploying and
+benchmarking on a DGX Spark is covered in [docs/OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md).
+
+## Build
+
+```sh
+cargo build --release -p prod-bench        # target/release/prod-bench
+cargo test -p prod-bench                   # CPU only: unit tests plus the CLI against the mock server
+```
+
+Run the client on the same host as the server (loopback), as the study did. Client-side timing
+includes the network path.
+
+## Quick start
+
+A dry run against the built-in mock, which needs no model and no GPU:
+
+```sh
+prod-bench mock-serve --port 18999 &       # prints http://127.0.0.1:18999
+prod-bench suite --url http://127.0.0.1:18999 --label dry-run --out-dir /tmp/dry-run
+kill %1
+```
+
+A real run of every gate against a server on port 8000:
+
+```sh
+prod-bench suite --url http://127.0.0.1:8000 --label sparkplug \
+  --gsm8k-dataset /path/to/gsm8k/test.jsonl \
+  --gsm8k-baseline /path/to/w25-v3/gsm.jsonl \
+  --temperatures 0,0.6 \
+  --out-dir results/sparkplug --gate
+```
+
+Then compare it with a control measured the same way:
+
+```sh
+prod-bench compare --baseline results/vllm-w25v3 --candidate results/sparkplug \
+  --out-md results/compare.md --out-json results/compare.json
+```
+
+## Commands
+
+| command | does |
+|---|---|
+| `decode` | the decode sweep; `--out FILE.json`, `--out-md FILE.md` |
+| `gsm8k` | GSM8K; `--dataset`, `--gsm8k-baseline`, `--out-jsonl` (per-item rows as they finish) |
+| `needle` | Needle at 32K |
+| `suite` | decode, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-needle` |
+| `report PATHS…` | renders saved results (files or directories) as Markdown and judges their gates |
+| `compare --baseline PATHS… --candidate PATHS…` | candidate against control: decode verdicts, paired GSM8K, Needle, the candidate's gates |
+| `prompt` | prints the bench prompt (`--suite N`, `--needle N`; `--info` for size and BLAKE3) |
+| `mock-serve` | the CPU-only mock server (`--flavor sparkplug\|vllm`, timing flags) |
+
+Options shared by every runner:
+
+- `--url`: the base URL, plain HTTP; a trailing `/v1` is dropped. Env: `PROD_BENCH_URL`.
+- `--model`: by default the first entry of `/v1/models`.
+- `--api-key`: a bearer token. Env: `PROD_BENCH_API_KEY`. It's never written to a result or a log.
+- `--label`: this side's name in reports. Default: `<server>-<model>`.
+- `--request-timeout`: seconds a request may stay silent. Default: 900.
+- `--extra-body JSON`: fields merged into every request body, e.g. `'{"x_mtp_k":2}'`.
+
+Progress goes to stderr and the Markdown to stdout.
+
+Exit codes:
+
+| code | meaning |
+|---|---|
+| 0 | success |
+| 1 | a run failed: server unreachable, a request failed, an output file could not be written |
+| 2 | usage: bad flags, unreadable inputs, or a baseline from a different test set |
+| 4 | with `--gate`: a gate could not be judged and none failed, or no gate applies |
+| 8 | with `--gate`: a judged gate failed |
+
+## Decode protocol
+
+**Bench prompt.** This is suite prompt 2 of the W25 v3 study's generator (`prompt(2)` in
+`run_bench_config.py`): a French synthesis task over 102 JSON rows. It is 14,133 bytes and 13,892
+characters, and measured 5,633 prompt tokens on the study's server. The harness rebuilds it byte
+for byte. The tests pin all eight suite prompts and the three Needle prompts against the output of
+the study's own generator. `prod-bench prompt --info` prints its size and fingerprint.
+
+**Settings.** Concurrency 1, 4 and 8 at temperature 0 by default. `--temperatures 0,0.6` adds the
+settings of gate G-D2.
+
+**Passes.** Each setting runs one discarded warm-up pass, then 5 warm passes with seeds 42–46: one
+seed per pass, shared by its c streams. The warm-up pass also fills the prefix cache, so every warm
+stream finds the prompt cached. The report shows this as *cached (min)* where the server reports
+`prompt_tokens_details.cached_tokens`.
+
+The order is interleaved: every warm-up pass first, then pass p of every setting before pass
+p + 1. Slow drift then spreads over all settings instead of landing on the last one.
+
+**Requests.** Streaming chat completions with `max_tokens 256`, `ignore_eos true`, `temperature`,
+`seed` and `stream_options.include_usage`. A barrier releases the c streams of a pass together once
+their connections are open. Nothing else is sent: top-p, top-k and the rest are the server's
+defaults. Use `--extra-body` to pin them on both sides.
+
+**Numbers.** Per pass, over its c streams. nᵢ is stream i's `usage.completion_tokens`, or its
+counted chunks when the server reports no usage (a lower bound).
+
+| metric | definition |
+|---|---|
+| decode tok/s | Σ(nᵢ − 1) ÷ (t_last − t_first). t_first is the earliest first text chunk of any stream, t_last the latest last one. At nᵢ = 256 this is 255 · c ÷ (t_last − t_first). Prefill and TTFT are excluded. |
+| tok/s incl. TTFT | Σnᵢ ÷ (last stream end − first request sent). This is the metric of SPEC G-D1 and of the study. |
+| TTFT | Request written → first chunk carrying text: content, reasoning or a tool call. The role-only chunk doesn't count. |
+| ITL | Gap between consecutive text chunks. With MTP one chunk can carry several tokens (see *tokens/chunk*), so ITL is per chunk. |
+| TPOT | (t_last − t_first) ÷ (nᵢ − 1) per stream: per token. |
+| MTP acceptance | Accepted ÷ drafted tokens, from `/metrics` deltas around each pass. vLLM: `vllm:spec_decode_num_accepted_tokens_total` ÷ `vllm:spec_decode_num_draft_tokens_total`. sparkplug: `sparkplug_mtp_accepted_total` ÷ `sparkplug_mtp_drafted_total`. sparkplug's decode mode comes from `sparkplug_requests_by_mode_total`. |
+
+A setting reports the mean ± sample SD of its warm passes. TTFT, ITL and TPOT pool every stream of
+every warm pass. Percentiles interpolate linearly, as numpy's default does.
+
+**Conformance.** A setting is *ok* only if every warm stream emitted exactly `max_tokens` tokens
+and, with the bench prompt, reported 5,633 prompt tokens. Otherwise the report marks it **not
+comparable** and no gate is judged on it. `--expect-prompt-tokens N` changes the expected count,
+and 0 turns the check off. `--prompt-file` replaces the bench prompt.
+
+### How the historical numbers differ
+
+The headline W25 v3 throughput is 92.94 / 180.69 / 237.96 tok/s at c1/c4/c8, T = 0. 92.94 is the
+G-D1 baseline. The study's `measure()` produced these numbers in a different way:
+
+- c concurrent non-streaming requests, with stream i sending suite prompt i. At c1 that is prompt 0,
+  not the bench prompt.
+- No `ignore_eos` and `max_tokens 256`, so a stream could end early on EOS.
+- tok/s = Σ completion tokens ÷ wall time including TTFT.
+- The warm mean of passes 2–3 of a three-pass sweep with seeds 42–44, after a single warm-up
+  request.
+
+`--prompts suite` reproduces the prompt choice, but the other differences remain. The study's own
+rule applies here: historical numbers are not an acceptable control. Measure the control and the
+candidate with prod-bench in the same session (docs/OPS_DEPLOY.md, *Benchmarking against the
+baseline*), and use the historical table only as context.
+
+### Server notes
+
+- **sparkplug serve** has no `ignore_eos` in its request schema
+  (`crates/sparkplug-server/src/schema.rs`). It ignores the field, or rejects it with HTTP 400
+  under `--strict-requests`; pass `--no-ignore-eos` there. A stream that meets EOS before 256
+  tokens is flagged and its setting is reported as not comparable, so the harness never silently
+  averages short streams.
+- **vLLM** honours `ignore_eos`. It streams reasoning as `reasoning_content` or `reasoning`, and
+  both count as text.
+
+## GSM8K
+
+- **Requests.** The baseline harness's instruction (`eval_gsm8k_ab.py`) followed by the question.
+  Temperature 0, `max_tokens 1024`, no seed, non-streaming. The first `--gsm8k-limit` (300) items
+  in file order. A dataset with fewer rows is refused rather than run short.
+- **Dataset.** JSONL with `question` plus either `gold` or the upstream `answer` (the number after
+  its last `####`). `idx` defaults to the row's position.
+- **Extraction.** From the content only, not the reasoning. The patterns are `#### N`, then
+  `\boxed{N}`, then the last number in the text. The last match of the first pattern that matches
+  wins, normalized the way Python's `Decimal(…).normalize()` prints it. One divergence: digits are
+  ASCII `[0-9]`, while Python's `\d` also matches other Unicode digits.
+- **Rows.** Written as they finish, in the harness's schema and key order: `idx`, `gold`, `pred`,
+  `correct`, `method`, `finish_reason`, `truncated`, `prompt_tokens`, `completion_tokens`,
+  `latency_s`, `content`, `reasoning_len`, plus `error` on a failed request.
+- **Pairing.** By `idx` against a baseline's per-item rows: the harness's own `gsm.jsonl`, or a
+  prod-bench result. Gold must agree on every shared item. A baseline from another test set is
+  refused before the first request. The exact two-sided McNemar test over the b and c discordant
+  items gives p = min(1, 2 · Σ_{k ≤ min(b,c)} C(b+c, k) ÷ 2^(b+c)).
+- **Concurrency.** `--gsm8k-concurrency` defaults to 1, a sequential run. The W25 v3 run used 16.
+  Greedy outputs can still change with batch composition, so pair runs made at the same
+  concurrency.
+
+## Needle at 32K
+
+The study's construction, rebuilt byte for byte:
+
+- **Rows.** All 888 rows of suite prompts 0–7, doubled and cut to round(32000 ÷ 55) = 582 rows.
+- **Needle.** "The archival identifier for project Willow is `<code>`." goes in at row
+  round(582 · depth), using Python's round-half-to-even. Depths 0.1, 0.5 and 0.9 give rows 58, 291
+  and 524.
+- **Message.** "Read these delivery archives." then the rows, then "Return only the archival
+  identifier for project Willow."
+- **Requests.** Temperature 0, seed 42, `max_tokens 256`.
+- **Pass.** The stripped content equals the code.
+
+The study measured 31,729 to 31,730 prompt tokens per case and passed 3 / 3.
+
+## Gates
+
+| gate | criterion | judged only when |
+|---|---|---|
+| G-D1 | c1, T = 0: tok/s incl. TTFT, mean of 5 warm passes of 256 tokens ≥ 110 | 5 warm passes, `max_tokens 256`, the built-in bench prompt for every stream, conformance ok, and the server reports K = 2 (a server that doesn't report K is held to it) |
+| G-D2 | the same at T = 0.6, ≥ 79.74 | as G-D1, with `--temperatures` including 0.6 |
+| G-Q1 | GSM8K-300: ≥ 285 correct and exact McNemar p ≥ 0.05 against the baseline's per-item rows | 300 items, paired against a baseline over the same items. A failed request fails the gate. |
+| G-A2 | Needle at 32K: 3 / 3 | all three cases ran. A failed request fails the gate. |
+
+A gate that cannot be judged says why. With `--gate` the command exits 4 if any gate wasn't
+judged (or none applies) and 8 if one failed.
+
+## Comparing two servers
+
+`compare` matches decode settings by key (`c1_t0`, `c4_t0.6`, …). It warns when the two sides
+differ in prompt, `max_tokens`, `ignore_eos`, prompt set or pass count, or when either side failed
+conformance.
+
+Each setting gets the study's G4 verdict on decode tok/s and on tok/s including TTFT, with
+SE = √(sd²ₐ ÷ nₐ + sd²ᵦ ÷ nᵦ):
+
+- **win**: the candidate's mean is above the control's by more than 2 % and by more than 2 SE;
+- **regression**: it is below by more than 1 % and by more than 2 SE;
+- **parity**: anything else.
+
+GSM8K is paired by `idx`, Needle compared per depth, and the candidate's gates listed. The study's
+numbers give a sense of scale: the c4 SD is 2.15–3.62 tok/s, so a 5-against-5 difference has an SE
+of about 0.8–1.3 %. Gains under 2 % need more passes (`--warm-passes 10 --seeds 42,…,51`).
+
+## Result files
+
+Every result is a JSON envelope with these fields:
+
+- `tool`, `version`, `git_sha`: prod-bench's own revision;
+- `kind`: `decode`, `gsm8k` or `needle`;
+- `label`, `started_unix`, `elapsed_s`;
+- `target`: URL, model, server kind, `max_model_len`, `mtp_k`, sparkplug's `x_sparkplug` and
+  `sparkplug_build_info`. Never the key.
+- `config`: every protocol parameter, the prompt's BLAKE3 and the dataset's BLAKE3;
+- `results`;
+- `gates`.
+
+Decode results keep every pass and every stream, down to each text chunk's arrival offset
+(`chunk_offsets_ms`), so any statistic can be recomputed later. `report` and `compare` accept
+files and directories. A `.jsonl` file is read as GSM8K per-item rows, so the baseline harness's
+`gsm.jsonl` can be the control side of a comparison.
+
+## Limits
+
+- Plain HTTP only. Reach a TLS endpoint through an SSH tunnel or a local proxy.
+- Token counts are the server's own (`usage`), so they come from each server's tokenizer.
+- The mock server exists for tests and dry runs. Its timings say nothing about any real server.

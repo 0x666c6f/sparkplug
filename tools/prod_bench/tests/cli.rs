@@ -1,0 +1,527 @@
+//! End-to-end tests of the `prod-bench` binary against the mock server: CPU only, no model, no GPU,
+//! no network beyond 127.0.0.1. The mock runs in this process (so that the tests can read what it
+//! received) or, for `mock-serve`, as a child process killed through its handle.
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+
+use prod_bench::gsm8k::INSTRUCTION;
+use prod_bench::mock::{Flavor, MockConfig, MockServer};
+use prod_bench::prompts;
+use prod_bench::stats::mcnemar_exact;
+use serde_json::{json, Value};
+
+const BIN: &str = env!("CARGO_BIN_EXE_prod-bench");
+
+/// The binary with no target or key leaking in from the caller's environment.
+fn command() -> Command {
+    let mut c = Command::new(BIN);
+    for v in ["PROD_BENCH_URL", "PROD_BENCH_API_KEY", "PROD_BENCH_MOCK_API_KEY"] {
+        c.env_remove(v);
+    }
+    c
+}
+
+fn run(args: &[&str]) -> Output {
+    command().args(args).output().expect("prod-bench runs")
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap_or(-1)
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn path(p: &Path) -> &str {
+    p.to_str().expect("a UTF-8 temp path")
+}
+
+fn read_json(p: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).expect("JSON")
+}
+
+/// A mock fast enough for tests: 3 ms to the first token, 1 ms a chunk.
+fn quick() -> MockConfig {
+    MockConfig { first_token_ms: 3, chunk_ms: 1, ..MockConfig::default() }
+}
+
+fn values(v: &Value) -> Vec<f64> {
+    v.as_array().expect("an array").iter().map(|x| x.as_f64().expect("a number")).collect()
+}
+
+/// `question`/`gold` rows whose question ends with the number the mock answers: correct where
+/// `right[i]`, otherwise the gold is one more than the answer.
+fn dataset(dir: &Path, right: &[bool]) -> std::path::PathBuf {
+    let rows: Vec<String> = right
+        .iter()
+        .enumerate()
+        .map(|(i, &ok)| {
+            let answer = 10 + i as u64;
+            json!({"idx": i, "question": format!("Item {i}: how many? The count is {answer}"), "gold": (answer + u64::from(!ok)).to_string()}).to_string()
+        })
+        .collect();
+    let p = dir.join("gsm8k-test.jsonl");
+    std::fs::write(&p, rows.join("\n") + "\n").unwrap();
+    p
+}
+
+/// Rows in the baseline harness's schema, right on `right[i]`.
+fn baseline(dir: &Path, gold_of: &Path, right: &[bool]) -> std::path::PathBuf {
+    let gold: Vec<String> =
+        std::fs::read_to_string(gold_of).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["gold"].as_str().unwrap().to_string()).collect();
+    let rows: Vec<String> = right
+        .iter()
+        .enumerate()
+        .map(|(i, &ok)| {
+            json!({"idx": i, "gold": gold[i], "pred": if ok { gold[i].clone() } else { "0".into() }, "correct": ok, "method": "hash", "finish_reason": "stop"})
+                .to_string()
+        })
+        .collect();
+    let p = dir.join("baseline-gsm.jsonl");
+    std::fs::write(&p, rows.join("\n") + "\n").unwrap();
+    p
+}
+
+#[test]
+fn decode_follows_the_protocol_at_c1_and_c4() {
+    // Chunks of 3 tokens: the first token, then 1 + 2 accepted drafts, as K = 2 MTP sends them.
+    let m = MockServer::start(MockConfig { tokens_per_chunk: 3, first_token_ms: 20, ..quick() }, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (out, md) = (dir.path().join("decode.json"), dir.path().join("decode.md"));
+    let o = run(&[
+        "decode",
+        "--url",
+        &m.url(),
+        "--concurrency",
+        "1,4",
+        "--warm-passes",
+        "2",
+        "--seeds",
+        "42,43",
+        "--max-tokens",
+        "32",
+        "--out",
+        path(&out),
+        "--out-md",
+        path(&md),
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let e = read_json(&out);
+    assert_eq!((e["tool"].as_str(), e["kind"].as_str()), (Some("prod-bench"), Some("decode")));
+    assert_eq!((e["target"]["server"].as_str(), e["target"]["mtp_k"].as_u64()), (Some("sparkplug"), Some(2)));
+    assert_eq!(e["config"]["prompt_blake3_16"].as_str(), Some(prompts::fingerprint(&prompts::bench_prompt()).as_str()));
+    let settings = e["results"]["settings"].as_array().unwrap();
+    assert_eq!(settings.iter().map(|s| s["key"].as_str().unwrap()).collect::<Vec<_>>(), ["c1_t0", "c4_t0"]);
+    for s in settings {
+        let sum = &s["summary"];
+        assert_eq!(sum["warm_passes"], 2);
+        let c = &sum["conformance"];
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(c["prompt_tokens"], json!([prompts::BENCH_PROMPT_TOKENS]));
+        assert!(c["min_cached_ratio"].as_f64().unwrap() > 0.99, "the warm-up pass cached the prompt: {c}");
+        let decode = values(&sum["decode_tok_s"]["values"]);
+        assert_eq!(decode.len(), 2);
+        assert!(decode.iter().all(|v| *v > 0.0), "{decode:?}");
+        for k in ["ttft_ms", "itl_ms", "tpot_ms"] {
+            for q in ["p50", "p95", "p99"] {
+                assert!(sum[k][q].as_f64().is_some(), "{k} {q}: {sum}");
+            }
+        }
+        // 32 tokens in 12 chunks; 20 of 22 drafts accepted (the last chunk carries one token).
+        assert!(sum["tokens_per_chunk"].as_f64().unwrap() > 2.5, "{sum}");
+        assert!((sum["acceptance"].as_f64().unwrap() - 20.0 / 22.0).abs() < 1e-9, "{sum}");
+        assert_eq!(sum["modes"], json!(["speculative"]));
+        assert_eq!(s["passes"].as_array().unwrap().len(), 3, "one warm-up pass and two warm passes");
+        for p in s["passes"].as_array().unwrap() {
+            for st in p["streams"].as_array().unwrap() {
+                assert_eq!((st["completion_tokens"].as_u64(), st["finish_reason"].as_str()), (Some(32), Some("length")));
+            }
+        }
+    }
+    let bodies = m.bodies();
+    assert_eq!(bodies.len(), 3 * (1 + 4));
+    let bench = prompts::bench_prompt();
+    for b in &bodies {
+        assert_eq!(b["model"], "mock-model");
+        assert_eq!(b["messages"][0]["content"].as_str(), Some(bench.as_str()));
+        assert_eq!((b["stream"].as_bool(), b["stream_options"]["include_usage"].as_bool(), b["ignore_eos"].as_bool()), (Some(true), Some(true), Some(true)));
+        assert_eq!((b["max_tokens"].as_u64(), b["temperature"].as_f64()), (Some(32), Some(0.0)));
+    }
+    let seeds: Vec<u64> = bodies.iter().map(|b| b["seed"].as_u64().unwrap()).collect();
+    assert_eq!(seeds, [vec![42; 10], vec![43; 5]].concat(), "the warm-up and warm pass 1 send seed 42, warm pass 2 seed 43");
+    assert_eq!(m.max_in_flight(), 4, "the c4 passes ran 4 streams at once");
+    let text = std::fs::read_to_string(&md).unwrap();
+    assert!(text.contains("## Decode — W25 v3 protocol") && text.contains("c4_t0"), "{text}");
+    assert!(stdout(&o).contains("c1_t0"));
+}
+
+#[test]
+fn the_full_protocol_judges_g_d1() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("decode.json");
+    let o = run(&["decode", "--url", &m.url(), "--concurrency", "1", "--out", path(&out), "--gate"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let e = read_json(&out);
+    assert_eq!(e["config"]["warm_passes"], 5);
+    assert_eq!(e["config"]["max_tokens"], 256);
+    let g = &e["gates"][0];
+    assert_eq!((g["id"].as_str(), g["verdict"].as_str()), (Some("G-D1"), Some("pass")), "{g}");
+    assert!(stderr(&o).contains("G-D1 pass"), "{}", stderr(&o));
+    let seeds: Vec<u64> = m.bodies().iter().map(|b| b["seed"].as_u64().unwrap()).collect();
+    assert_eq!(seeds, [42, 42, 43, 44, 45, 46]);
+}
+
+#[test]
+fn a_server_that_stops_early_is_flagged_and_not_judged() {
+    let m = MockServer::start(MockConfig { honor_ignore_eos: false, natural_tokens: 20, ..quick() }, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("decode.json");
+    let o = run(&["decode", "--url", &m.url(), "--concurrency", "1", "--out", path(&out), "--gate"]);
+    assert_eq!(code(&o), 4, "a gate that cannot be judged exits 4: {}", stderr(&o));
+    let e = read_json(&out);
+    let c = &e["results"]["settings"][0]["summary"]["conformance"];
+    assert_eq!((c["ok"].as_bool(), c["exact_tokens"].as_bool()), (Some(false), Some(false)), "{c}");
+    assert!(c["notes"][0].as_str().unwrap().contains("ignored ignore_eos"), "{c}");
+    let g = &e["gates"][0];
+    assert_eq!((g["id"].as_str(), g["verdict"].as_str()), (Some("G-D1"), Some("not judged")), "{g}");
+    assert!(g["reason"].as_str().unwrap().contains("did not follow the protocol"), "{g}");
+}
+
+#[test]
+fn vllm_dialect_suite_prompts_and_extra_fields() {
+    let m = MockServer::start(MockConfig { flavor: Flavor::Vllm, tokens_per_chunk: 2, ..quick() }, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("decode.json");
+    let o = run(&[
+        "decode",
+        "--url",
+        &m.url(),
+        "--concurrency",
+        "2",
+        "--warm-passes",
+        "1",
+        "--seeds",
+        "7",
+        "--max-tokens",
+        "16",
+        "--prompts",
+        "suite",
+        "--no-ignore-eos",
+        "--extra-body",
+        r#"{"min_tokens": 16, "top_k": 1}"#,
+        "--out",
+        path(&out),
+        "--gate",
+    ]);
+    assert_eq!(code(&o), 4, "without a c1 setting no gate applies, and --gate says so: {}", stderr(&o));
+    assert!(stderr(&o).contains("no SPEC §10 gate applies"), "{}", stderr(&o));
+    let e = read_json(&out);
+    assert_eq!(e["gates"], json!([]));
+    assert_eq!(e["target"]["server"], "vllm");
+    assert!(e["target"]["mtp_k"].is_null());
+    let sum = &e["results"]["settings"][0]["summary"];
+    assert_eq!(sum["conformance"]["ok"], true, "{sum}");
+    assert!(sum["conformance"]["min_cached_ratio"].is_null(), "vLLM reports no cached tokens here: {sum}");
+    assert!(sum["conformance"]["prompt_tokens_ok"].is_null(), "no expected length off the bench prompt");
+    // 16 tokens: 1, then 7 chunks of 2 and one of 1; vLLM's counters sum both draft positions.
+    assert!((sum["acceptance"].as_f64().unwrap() - 7.0 / 16.0).abs() < 1e-9, "{sum}");
+    assert_eq!(sum["modes"], json!([]));
+    let bodies = m.bodies();
+    assert_eq!(bodies.len(), 2 * 2);
+    for b in &bodies {
+        assert!(b.get("ignore_eos").is_none(), "{b}");
+        assert_eq!((b["min_tokens"].as_u64(), b["top_k"].as_u64(), b["seed"].as_u64()), (Some(16), Some(1), Some(7)));
+    }
+    for pass in bodies.chunks(2) {
+        let mut sent: Vec<&str> = pass.iter().map(|b| b["messages"][0]["content"].as_str().unwrap()).collect();
+        sent.sort_by_key(|p| p.len());
+        assert_eq!(sent, [prompts::suite_prompt(0), prompts::suite_prompt(1)], "stream i sends suite prompt i");
+    }
+}
+
+#[test]
+fn a_prompt_file_replaces_the_bench_prompt() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (file, out) = (dir.path().join("prompt.txt"), dir.path().join("decode.json"));
+    std::fs::write(&file, "Count to one hundred.").unwrap();
+    let args = |expect: &str| {
+        let o = run(&[
+            "decode",
+            "--url",
+            &m.url(),
+            "--concurrency",
+            "1",
+            "--warm-passes",
+            "1",
+            "--seeds",
+            "42",
+            "--max-tokens",
+            "8",
+            "--prompt-file",
+            path(&file),
+            "--expect-prompt-tokens",
+            expect,
+            "--out",
+            path(&out),
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        read_json(&out)
+    };
+    let e = args("0");
+    assert!(e["config"]["prompt_source"].as_str().unwrap().starts_with("file:"), "{}", e["config"]);
+    assert_eq!(e["results"]["settings"][0]["summary"]["conformance"]["ok"], true);
+    assert_eq!(m.bodies()[0]["messages"][0]["content"], "Count to one hundred.");
+    let e = args("5633");
+    let c = &e["results"]["settings"][0]["summary"]["conformance"];
+    assert_eq!((c["ok"].as_bool(), c["prompt_tokens_ok"].as_bool()), (Some(false), Some(false)), "{c}");
+}
+
+#[test]
+fn gsm8k_writes_the_harness_rows_and_pairs_them_with_a_baseline() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let candidate = [true, true, false, true, true, false];
+    let control = [true, true, true, false, false, false];
+    let ds = dataset(dir.path(), &candidate);
+    let base = baseline(dir.path(), &ds, &control);
+    let (out, rows) = (dir.path().join("gsm8k.json"), dir.path().join("gsm8k.jsonl"));
+    let o = run(&[
+        "gsm8k",
+        "--url",
+        &m.url(),
+        "--dataset",
+        path(&ds),
+        "--gsm8k-limit",
+        "6",
+        "--gsm8k-concurrency",
+        "3",
+        "--gsm8k-baseline",
+        path(&base),
+        "--out",
+        path(&out),
+        "--out-jsonl",
+        path(&rows),
+        "--gate",
+    ]);
+    assert_eq!(code(&o), 4, "G-Q1 is not judged on 6 items: {}", stderr(&o));
+    let e = read_json(&out);
+    let s = &e["results"]["summary"];
+    assert_eq!((s["n"].as_u64(), s["correct"].as_u64(), s["errors"].as_u64()), (Some(6), Some(4), Some(0)), "{s}");
+    let p = &e["results"]["paired"];
+    assert_eq!((p["lost"].clone(), p["gained"].clone()), (json!([2]), json!([3, 4])), "{p}");
+    assert_eq!(p["exact_two_sided_p"].as_f64(), Some(mcnemar_exact(1, 2)));
+    assert_eq!(p["control_label"], "baseline-gsm");
+    let lines: Vec<String> = std::fs::read_to_string(&rows).unwrap().lines().map(String::from).collect();
+    assert_eq!(lines.len(), 6);
+    let mut seen: Vec<u64> = vec![];
+    for l in &lines {
+        assert!(l.starts_with("{\"idx\": ") && l.contains("\"method\": \"hash\""), "{l}");
+        let r: Value = serde_json::from_str(l).unwrap();
+        assert_eq!(r["correct"].as_bool(), Some(candidate[r["idx"].as_u64().unwrap() as usize]), "{l}");
+        seen.push(r["idx"].as_u64().unwrap());
+    }
+    seen.sort();
+    assert_eq!(seen, [0, 1, 2, 3, 4, 5]);
+    let bodies = m.bodies();
+    assert_eq!(bodies.len(), 6);
+    for b in &bodies {
+        assert_eq!((b["temperature"].as_f64(), b["max_tokens"].as_u64()), (Some(0.0), Some(1024)));
+        assert!(b.get("stream").is_none() && b.get("seed").is_none(), "the harness sent neither: {b}");
+        assert!(b["messages"][0]["content"].as_str().unwrap().starts_with(INSTRUCTION));
+    }
+    assert!((1..=3).contains(&m.max_in_flight()));
+}
+
+#[test]
+fn g_q1_is_judged_on_300_items() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // The candidate misses 10 items, the control 11 others: p = 1, 290 ≥ 285.
+    let candidate: Vec<bool> = (0..300).map(|i| i % 30 != 7).collect();
+    let control: Vec<bool> = (0..300).map(|i| i >= 11).collect();
+    let ds = dataset(dir.path(), &candidate);
+    let base = baseline(dir.path(), &ds, &control);
+    let out = dir.path().join("gsm8k.json");
+    let gsm = |ds: &Path, base: &Path| {
+        run(&["gsm8k", "--url", &m.url(), "--dataset", path(ds), "--gsm8k-concurrency", "8", "--gsm8k-baseline", path(base), "--out", path(&out), "--gate"])
+    };
+    let o = gsm(&ds, &base);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let e = read_json(&out);
+    let g = &e["gates"][0];
+    assert_eq!((g["id"].as_str(), g["verdict"].as_str()), (Some("G-Q1"), Some("pass")), "{g}");
+    let p = &e["results"]["paired"];
+    assert_eq!((p["lost"].as_array().unwrap().len(), p["gained"].as_array().unwrap().len()), (9, 10), "{p}");
+    let requests = m.requests();
+    assert_eq!(requests, 300);
+    // 20 misses: 280 < 285 fails.
+    let worse: Vec<bool> = (0..300).map(|i| i % 15 != 7).collect();
+    let worse_ds = dataset(dir.path(), &worse);
+    // A baseline of another test set is refused before the first request.
+    let o = gsm(&worse_ds, &base);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("not the same test set"), "{}", stderr(&o));
+    assert_eq!(m.requests(), requests);
+    let o = gsm(&worse_ds, &baseline(dir.path(), &worse_ds, &control));
+    assert_eq!(code(&o), 8, "a failed gate exits 8: {}", stderr(&o));
+    let g = &read_json(&out)["gates"][0];
+    assert_eq!(g["verdict"], "fail", "{g}");
+}
+
+#[test]
+fn needle_passes_on_the_bare_identifier_only() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("needle.json");
+    let o = run(&["needle", "--url", &m.url(), "--out", path(&out), "--gate"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let e = read_json(&out);
+    let cases = e["results"]["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for (i, c) in cases.iter().enumerate() {
+        assert_eq!((c["passed"].as_bool(), c["code"].as_str()), (Some(true), Some(prompts::NEEDLE_CODES[i])), "{c}");
+        assert!(c["prompt_tokens"].as_u64().unwrap() > 30_000, "a 32K prompt: {c}");
+    }
+    assert_eq!(cases.iter().map(|c| c["position"].as_u64().unwrap()).collect::<Vec<_>>(), [58, 291, 524]);
+    assert_eq!(e["gates"][0]["verdict"], "pass");
+    for b in m.bodies() {
+        assert_eq!((b["temperature"].as_f64(), b["seed"].as_u64(), b["max_tokens"].as_u64()), (Some(0.0), Some(42), Some(256)));
+    }
+    let chatty = MockServer::start(MockConfig { chatty_needle: true, ..quick() }, 0).unwrap();
+    let o = run(&["needle", "--url", &chatty.url(), "--gate"]);
+    assert_eq!(code(&o), 8, "{}", stderr(&o));
+    assert!(stderr(&o).contains("G-A2 fail: 0 / 3"), "{}", stderr(&o));
+}
+
+#[test]
+fn the_api_key_is_sent_and_never_written() {
+    let key = "s3cret-key-for-the-mock";
+    let m = MockServer::start(MockConfig { api_key: Some(key.into()), ..quick() }, 0).unwrap();
+    let o = run(&["needle", "--url", &m.url()]);
+    assert_eq!(code(&o), 1, "a refused target is a failed run: {}", stderr(&o));
+    assert!(stderr(&o).contains("401"), "{}", stderr(&o));
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("needle.json");
+    let o = command().args(["needle", "--url", &m.url(), "--out", path(&out)]).env("PROD_BENCH_API_KEY", key).output().unwrap();
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    for text in [std::fs::read_to_string(&out).unwrap(), stdout(&o), stderr(&o)] {
+        assert!(!text.contains(key), "the key leaked: {text}");
+    }
+}
+
+#[test]
+fn suite_report_and_compare_end_to_end() {
+    let control = MockServer::start(MockConfig { flavor: Flavor::Vllm, chunk_ms: 4, ..quick() }, 0).unwrap();
+    let candidate = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dataset(dir.path(), &[true, false, true, true, true, true]);
+    for (m, name) in [(&control, "vllm"), (&candidate, "sparkplug")] {
+        let out_dir = dir.path().join(name);
+        let o = run(&[
+            "suite",
+            "--url",
+            &m.url(),
+            "--label",
+            name,
+            "--concurrency",
+            "1,2",
+            "--warm-passes",
+            "2",
+            "--seeds",
+            "42,43",
+            "--max-tokens",
+            "24",
+            "--gsm8k-dataset",
+            path(&ds),
+            "--gsm8k-limit",
+            "6",
+            "--out-dir",
+            path(&out_dir),
+        ]);
+        assert_eq!(code(&o), 0, "{name}: {}", stderr(&o));
+        for f in ["decode.json", "needle.json", "gsm8k.json", "gsm8k.jsonl", "report.md"] {
+            assert!(out_dir.join(f).is_file(), "{name}: no {f}");
+        }
+        assert_eq!(read_json(&out_dir.join("decode.json"))["label"], name);
+    }
+    let (md, js) = (dir.path().join("compare.md"), dir.path().join("compare.json"));
+    let (a, b) = (dir.path().join("vllm"), dir.path().join("sparkplug"));
+    let o = run(&["compare", "--baseline", path(&a), "--candidate", path(&b), "--out-md", path(&md), "--out-json", path(&js), "--gate"]);
+    assert_eq!(code(&o), 4, "the candidate's gates are not judged on this short protocol: {}", stderr(&o));
+    let c = read_json(&js);
+    assert_eq!((c["kind"].as_str(), c["control"]["label"].as_str(), c["candidate"]["label"].as_str()), (Some("comparison"), Some("vllm"), Some("sparkplug")));
+    let rows = c["decode"].as_array().unwrap();
+    assert_eq!(rows.iter().map(|r| r["key"].as_str().unwrap()).collect::<Vec<_>>(), ["c1_t0", "c2_t0"]);
+    for r in rows {
+        let d = &r["decode_tok_s"];
+        assert!(d["candidate_mean"].as_f64().unwrap() > d["control_mean"].as_f64().unwrap(), "1 ms a chunk against 4: {d}");
+        assert!(["win", "parity", "regression"].contains(&d["verdict"].as_str().unwrap()), "{d}");
+    }
+    let p = &c["gsm8k"]["paired"];
+    assert_eq!((p["items"].as_u64(), p["lost"].clone(), p["gained"].clone()), (Some(6), json!([]), json!([])), "the same answers on both sides: {p}");
+    assert_eq!((c["needle"]["control_passed"].as_u64(), c["needle"]["candidate_passed"].as_u64()), (Some(3), Some(3)));
+    assert_eq!(c["warnings"], json!([]), "one protocol on both sides");
+    let text = std::fs::read_to_string(&md).unwrap();
+    assert!(text.contains("| c1_t0 |") && text.contains("## Gates of the candidate (SPEC §10)"), "{text}");
+    let o = run(&["report", path(&b)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("## Gates (SPEC §10)"), "{}", stdout(&o));
+    // The baseline harness's own per-item file pairs as well.
+    let o = run(&["compare", "--baseline", path(&a.join("gsm8k.jsonl")), "--candidate", path(&b)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("## GSM8K (paired by idx)"), "{}", stdout(&o));
+}
+
+/// A child process killed through its handle when the test ends, however it ends.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn mock_serve_prints_its_url_and_serves_the_harness() {
+    let child = command().args(["mock-serve", "--port", "0", "--chunk-ms", "1"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut child = Reaped(child);
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let url = line.trim();
+    assert!(url.starts_with("http://127.0.0.1:"), "{line}");
+    let o = run(&["needle", "--url", url, "--gate"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+}
+
+#[test]
+fn prompts_and_usage_errors() {
+    let o = run(&["prompt"]);
+    assert_eq!(code(&o), 0);
+    assert_eq!(stdout(&o), prompts::bench_prompt(), "the bench prompt, byte for byte");
+    let o = run(&["prompt", "--info"]);
+    assert!(stdout(&o).starts_with("bytes 14133 · chars 13892 · "), "{}", stdout(&o));
+    let o = run(&["prompt", "--needle", "2", "--info"]);
+    assert!(stdout(&o).contains(&prompts::fingerprint(&prompts::needle_case(2).text)), "{}", stdout(&o));
+    assert_eq!(code(&run(&["prompt", "--suite", "8"])), 2);
+    assert_eq!(code(&run(&["decode"])), 2, "--url is required");
+    assert_eq!(code(&run(&["decode", "--url", "http://127.0.0.1:9", "--extra-body", "[1]"])), 2, "checked before connecting");
+    for bad in [["--concurrency", "0"], ["--warm-passes", "0"], ["--max-tokens", "1"], ["--temperatures", "-1"]] {
+        assert_eq!(code(&run(&["decode", "--url", "http://127.0.0.1:9", bad[0], bad[1]])), 2, "{bad:?} is checked before connecting");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(code(&run(&["report", path(&dir.path().join("missing.json"))])), 2);
+    // A port nothing listens on.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let o = run(&["needle", "--url", &format!("http://127.0.0.1:{port}")]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+}

@@ -1,0 +1,21 @@
+//! prod-bench: an apples-to-apples benchmark and quality-gate harness for any OpenAI-compatible
+//! HTTP server — `sparkplug serve` or the vLLM baseline — that measures every server with the
+//! protocol of the W25 v3 study and reports the gates of SPEC §10.
+//!
+//! - [`decode`]: c1/c4/c8 decode on the cached 5,633-token bench prompt, 256 tokens with
+//!   `ignore_eos`, decode-only tok/s = 255 · c ÷ (t_last − t_first), TTFT, ITL p50/p95/p99.
+//! - [`gsm8k`]: GSM8K-300 with the baseline harness's prompt, extraction and paired McNemar (G-Q1).
+//! - [`needle`]: Needle at 32K, three depths (G-A2).
+//! - [`report`]: JSON envelopes, Markdown, gates, and the comparison of a candidate with a control.
+//! - [`mock`]: a CPU-only stand-in server for the tests and for dry runs.
+//!
+//! Standalone: no sparkplug crate is a dependency, and nothing here touches a GPU.
+pub mod decode;
+pub mod gsm8k;
+pub mod http;
+pub mod mock;
+pub mod needle;
+pub mod openai;
+pub mod prompts;
+pub mod report;
+pub mod stats;

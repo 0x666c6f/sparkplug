@@ -198,6 +198,15 @@ python3 -I tools/byte_budget.py <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin>
 <venv>/bin/python -B tools/cv4_baseline_quant.py …   # torch, numpy, safetensors and a baseline source tree; usage in its header
 ```
 
+[prod-bench](tools/prod_bench/README.md) measures any OpenAI-compatible server, `sparkplug serve` or the
+vLLM baseline, with the W25 v3 protocol (decode at c1/c4/c8, GSM8K-300, Needle 32K) and reports the gates
+of SPEC §10. It is a standalone Rust binary, and its tests run CPU-only against a mock server:
+
+```
+cargo build --release -p prod-bench
+target/release/prod-bench suite --url http://127.0.0.1:8000 --gsm8k-dataset <test.jsonl> --out-dir results/sparkplug --gate
+```
+
 ## Documentation
 
 | Document | What it settles |
