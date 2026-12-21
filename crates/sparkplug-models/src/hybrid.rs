@@ -1203,11 +1203,18 @@ impl BoundHybrid {
         self.linear(sink, pass, m.shared_w2, b.shared_h, io.out, Epi::Add(b.lat_up))
     }
 
-    /// The routed half of a MoE block: K05 on `io.routed_x`, `latent_down`, K06–K08 with the
-    /// reduction and the latent norm, `latent_up` into `lat_up` (plus `io.resid` if any). It reads
-    /// `io.routed_x` and the control block's route count (an atomic add, K05) and writes only the
-    /// router's and the experts' own buffers: what the dual-stream order runs beside the mixer.
+    /// The routed half of a MoE block: [`Self::moe_experts`], then `latent_up` into `lat_up`
+    /// (plus `io.resid` if any). It reads `io.routed_x` (and `io.resid`) and the control block's
+    /// route count (an atomic add, K05) and writes only the router's and the experts' own
+    /// buffers: what the dual-stream order runs beside the mixer.
     fn moe_routed(&self, m: &MoeW, pass: Pass, io: MoeIo, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        self.moe_experts(m, pass, io, sink)?;
+        self.linear(sink, pass, m.latent_up, self.bufs.lat_out, self.bufs.lat_up, io.resid.map_or(Epi::None, Epi::Add))
+    }
+
+    /// K05 on `io.routed_x`, `latent_down`, and K06–K08 with the reduction and the latent norm,
+    /// into `lat_out`.
+    fn moe_experts(&self, m: &MoeW, pass: Pass, io: MoeIo, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, dm) = (&self.bufs, &self.dims);
         let rows = pass.rows();
         let router = SpkRouterArgs {
@@ -1254,7 +1261,7 @@ impl BoundHybrid {
             (true, Pass::Step { .. }) => KernelCall::W25Decode(&e),
         };
         sink.launch(&call)?;
-        self.linear(sink, pass, m.latent_up, b.lat_out, b.lat_up, io.resid.map_or(Epi::None, Epi::Add))
+        Ok(())
     }
 
     /// K13 over `rows` rows at `x`: the full INT4 head into `logits`, the Q2 screen and its exact
@@ -1316,6 +1323,13 @@ impl BoundHybrid {
     /// input (`upd`), then the block's KV rows and indexer keys at `at`. Leaves `qkv`, `head_w`
     /// and `x_ln` for [`Self::mtp_attend`].
     fn mtp_append(&self, m: &MtpW, pass: Pass, at: KvAt, ids: Dev, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        self.mtp_input(m, pass, ids, hidden, sink)?;
+        self.mtp_kv(m, pass, at, sink)
+    }
+
+    /// The drafter's block input (`upd`) for `pass.rows()` rows: the embeddings of the ids at
+    /// `ids` paired with the hidden vectors at `hidden`, through `eagle`.
+    fn mtp_input(&self, m: &MtpW, pass: Pass, ids: Dev, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, dm) = (&self.bufs, &self.dims);
         let rows = pass.rows();
         // The trunk is done with its wide residual: its three rows per row hold the embeddings and
@@ -1323,8 +1337,13 @@ impl BoundHybrid {
         let (emb, pair) = (b.streams, b.streams + bf16_rows(rows, dm.d_model));
         self.embed_plain(sink, ids, self.embed, emb, rows)?;
         self.norm_pair(sink, rows, (emb, m.norm_e), (hidden, m.norm_h), pair)?;
-        self.linear(sink, pass, m.eagle, pair, b.upd, Epi::None)?;
-        self.norm(sink, rows, b.upd, m.attn_norm, b.xa)?;
+        self.linear(sink, pass, m.eagle, pair, b.upd, Epi::None)
+    }
+
+    /// The block's KV rows and indexer keys at `at`, from its input in `upd`.
+    fn mtp_kv(&self, m: &MtpW, pass: Pass, at: KvAt, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let b = &self.bufs;
+        self.norm(sink, pass.rows(), b.upd, m.attn_norm, b.xa)?;
         self.linear(sink, pass, m.qkv, b.xa, b.qkv, Epi::None)?;
         self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_APPEND, 0)
     }
@@ -1357,14 +1376,51 @@ impl BoundHybrid {
     /// the draft head reads and the next pass pairs), and the draft head's choice into
     /// `ctl->window_ids[1 + j]`.
     fn mtp_draft(&self, m: &MtpW, r1: Dev, h: Dev, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        self.mtp_ffn(m, r1, h, &|_| Ok(()), sink)?;
+        self.mtp_head(m, j, sink)
+    }
+
+    /// The drafter's latent MoE for one row, from the residual after attention `r1` and the
+    /// block's input `h`, into the block's output: the shared expert on the normed residual,
+    /// the routed experts on the normed input, `r1` added. `beside` is what computes `r1` (the
+    /// attention of a pass j ≥ 1; nothing at j = 0), launched first.
+    ///
+    /// With dual stream (ADR-013 §3) the routed experts need only `h`: they run on the side lane
+    /// from their input norm to the experts' output, beside `beside`, the FFN read and the shared
+    /// expert's first matrix. `latent_up`, which adds `r1`, and the second matrix follow the
+    /// join. Every launch computes what it computes in one stream, so the draft is the same.
+    fn mtp_ffn(&self, m: &MtpW, r1: Dev, h: Dev, beside: &dyn Fn(&mut dyn Backend) -> Result<(), ArchError>, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, dm) = (&self.bufs, &self.dims);
         let one = Pass::Step { rows: 1 };
         let out = b.mtp_row + bf16_rows(2, dm.d_model);
-        // One launch for both reads of the FFN: the normed residual (the shared expert's input)
-        // and, beside it, the normed block input (the shortcut: router and routed experts).
         let (shared_x, routed_x) = (b.mtp_row + bf16_rows(3, dm.d_model), b.mtp_row + bf16_rows(4, dm.d_model));
-        self.norm_pair(sink, 1, (r1, m.ffn_norm), (h, m.moe.shortcut_norm), shared_x)?;
-        self.moe(&m.moe, one, MoeIo { routed_x, shared_x, resid: Some(r1), out, ctl: 0 }, sink)?;
+        let io = MoeIo { routed_x, shared_x, resid: Some(r1), out, ctl: 0 };
+        if !self.dual {
+            beside(sink)?;
+            // One launch for both reads of the FFN: the normed residual (the shared expert's
+            // input) and, beside it, the normed block input (the shortcut: router and routed
+            // experts). Each half is the single norm's, bit for bit.
+            self.norm_pair(sink, 1, (r1, m.ffn_norm), (h, m.moe.shortcut_norm), shared_x)?;
+            return self.moe(&m.moe, one, io, sink);
+        }
+        sink.fork()?;
+        sink.lane(true)?;
+        self.norm(sink, 1, h, m.moe.shortcut_norm, routed_x)?;
+        self.moe_experts(&m.moe, one, io, sink)?;
+        sink.lane(false)?;
+        beside(sink)?;
+        self.norm(sink, 1, r1, m.ffn_norm, shared_x)?;
+        self.linear(sink, one, m.moe.shared_w1, shared_x, b.shared_h, Epi::ClampedRelu2)?;
+        sink.join()?;
+        self.linear(sink, one, m.moe.latent_up, b.lat_out, b.lat_up, Epi::Add(r1))?;
+        self.linear(sink, one, m.moe.shared_w2, b.shared_h, out, Epi::Add(b.lat_up))
+    }
+
+    /// The drafter block's output norm into `xa` (what the draft head reads and the next pass
+    /// pairs), and the draft head's choice into `ctl->window_ids[1 + j]`.
+    fn mtp_head(&self, m: &MtpW, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        let out = b.mtp_row + bf16_rows(2, dm.d_model);
         self.norm(sink, 1, out, m.out_norm, b.xa)?;
         // No control block: what the drafter computes is never a fault of the step, and a draft
         // that is not a number's argmax is just a draft that verification rejects.
@@ -1399,9 +1455,13 @@ impl BoundHybrid {
         let one = Pass::Step { rows: 1 };
         for j in 1..n {
             let at = KvAt::FromCtl(j as u64 - 1);
-            self.mtp_append(m, one, at, c.ctl + SpkStepCtl::window_id_offset(j as usize), b.xa, sink)?;
-            self.mtp_attend(m, one, at, 0, sink)?;
-            self.mtp_draft(m, b.xb, b.upd, j, sink)?;
+            self.mtp_input(m, one, c.ctl + SpkStepCtl::window_id_offset(j as usize), b.xa, sink)?;
+            let attention = |sink: &mut dyn Backend| -> Result<(), ArchError> {
+                self.mtp_kv(m, one, at, sink)?;
+                self.mtp_attend(m, one, at, 0, sink)
+            };
+            self.mtp_ffn(m, b.xb, b.upd, &attention, sink)?;
+            self.mtp_head(m, j, sink)?;
         }
         Ok(())
     }
