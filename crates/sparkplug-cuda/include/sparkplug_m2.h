@@ -212,7 +212,10 @@ enum { SPK_GDP_FACTOR_COMMIT = 1u };  /* SpkGdpDecodeArgs.flags bit 0 */
  * sources were overwritten by the live entry it repeats.
  *
  * Unsupported when a head's factors do not fit its share of an entry (nh·(dk + dv) + 1 > dv·dk)
- * or when rows > ring_entries − 1. */
+ * or rows > 8. The ring size lives in device memory, out of the launcher's reach under the
+ * capture rules, so the device checks it: a step with rows > ring_entries − 1, or a commit_row
+ * the ring cannot hold, stores nothing and raises NUMERIC_FAULT in ctl->flags_out (the CPU
+ * definition, which can read the slot record, reports these as errors instead). */
 SpkStatus spk_m2_gdp_decode_factor(SpkRt*, const SpkGdpDecodeArgs*);
 
 /* Writes the full state after a row of the last factor-commit step: row `reserved − 1`, or the
@@ -220,7 +223,8 @@ SpkStatus spk_m2_gdp_decode_factor(SpkRt*, const SpkGdpDecodeArgs*);
  * state, then conv window); NULL means in place, into the ring entry at ctl->ring_base, legal for
  * the commit row only — the host then sets commit_row to 0, once every mixer of the slot is done.
  * Uses ctl, slot, ring_offset, heads, key_dim, value_dim and householder; everything else is
- * ignored. */
+ * ignored. On the device a row past the commit row, or NULL `out` for any other row, stores
+ * nothing and raises NUMERIC_FAULT (the same device-side checks as above). */
 SpkStatus spk_m2_gdp_materialize(SpkRt*, const SpkGdpDecodeArgs*);
 
 /* ---- L4: launch fusion (item 10) ---------------------------------------------------------- */

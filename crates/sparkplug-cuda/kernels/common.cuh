@@ -79,6 +79,12 @@ __device__ __forceinline__ void mma_m16n8k16(float c[4], const uint32_t a[4], co
 /* The dense linear launch shared by K03, K04 and the full head of K13 (k03_linear.cu). */
 SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what);
 
+/* The last stage of K06–K08 (k06_experts.cu `k_expert_reduce`), shared with L2: zero-fills the
+ * slots of a->y still marked absent by the W1 stage, then, unless a->flags bit 0, writes
+ * a->out[row] = RMSNorm(Σ_slots y) with a->latent_norm_weight and a->eps; a->rows blocks. The
+ * caller has validated the arguments, and k_lat <= 8192. */
+SpkStatus spk_expert_reduce_launch(SpkRt* rt, const SpkExpertArgs* a, uint32_t k_lat);
+
 /* The arrays of a Groups record (geometry::GroupsLayout):
  * `i32 size; i32 expert[limit]; i32 count[limit]; i32 token[slots]; i32 slot[slots]; f32 weight[slots]`.
  *

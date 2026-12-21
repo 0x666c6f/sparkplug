@@ -544,19 +544,24 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what) {
     SPK_TRY((launch_stage<FMT, 1, 4>(rt, p1, what)));
     SPK_TRY((launch_stage<FMT, 2, 4>(rt, p2, what)));
   }
-  RedP r;
-  r.y = p.y;
-  r.out = (uint16_t*)a->out;
-  r.weight = (const uint16_t*)a->latent_norm_weight;
-  r.eps = a->eps;
-  r.k_lat = kl;
-  r.top_k = a->top_k;
-  r.skip_norm = norm ? 0u : 1u;
-  k_expert_reduce<<<a->rows, 256, 4u * (kl + 8u), rt->stream>>>(r);
-  return spk_launched(rt, "expert reduce_norm");
+  return spk_expert_reduce_launch(rt, a, kl);
 }
 
 }  // namespace
+
+/* Also the last stage of L2 (l2_sparse_w2.cu), which therefore reduces exactly as K08 does. */
+SpkStatus spk_expert_reduce_launch(SpkRt* rt, const SpkExpertArgs* a, uint32_t k_lat) {
+  RedP r;
+  r.y = (float*)a->y;
+  r.out = (uint16_t*)a->out;
+  r.weight = (const uint16_t*)a->latent_norm_weight;
+  r.eps = a->eps;
+  r.k_lat = k_lat;
+  r.top_k = a->top_k;
+  r.skip_norm = (a->flags & 1u) ? 1u : 0u;
+  k_expert_reduce<<<a->rows, 256, 4u * (k_lat + 8u), rt->stream>>>(r);
+  return spk_launched(rt, "expert reduce_norm");
+}
 
 extern "C" SpkStatus spk_k_w25_decode(SpkRt* rt, const SpkExpertArgs* a) {
   SPK_ARGS(rt, a, "K06");

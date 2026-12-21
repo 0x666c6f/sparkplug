@@ -24,13 +24,19 @@
  * Operation order is fixed with __fmaf_rn / __fmul_rn / __fadd_rn. Sums are trees (per lane, then
  * across lanes), so values differ from the reference's sequential sums by rounding only. The conv
  * is exact: products of two BF16 values are exact in FP32.
+ *
+ * Lever L3 (spk_m2_gdp_decode_factor, l3_gdp_factor.cu) is this file's scan instantiated with
+ * kFactor = true: it loads its start state as the full entry ring_base − commit_row with the
+ * factor entries after it replayed (k09_gdp.cuh), stores row 0 in full and later rows as the
+ * factors k̂ | v' | e of their update, and stores nothing for a padding entry. The kFactor = false
+ * instantiation is K09 as it was; every difference sits behind `if constexpr (kFactor)`.
  */
-#include "common.cuh"
+#include "k09_gdp.cuh"
 
 namespace {
 
-const uint32_t kEpt = 8;         /* state elements per thread */
-const uint32_t kScanThreads = 1024;
+using gdp::kEpt;
+using gdp::kScanThreads;
 const uint32_t kPrepWarps = 8;   /* warps of a prep block: segments of the gate's dot product */
 const uint32_t kPrepChunks = 8;  /* 32-channel chunks of q̂ or k̂: key dimension ≤ 256 */
 
@@ -230,6 +236,7 @@ __device__ __forceinline__ void gdp_put_window(const GdpP& p, uint8_t* dst, uint
   }
 }
 
+template <bool kFactor>
 __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
   const uint32_t tid = threadIdx.x, hh = blockIdx.x, lane = tid & 31u;
   const uint32_t row = tid >> p.tpr_log2, part = tid & (p.tpr - 1u);
@@ -241,7 +248,27 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
   const uint8_t* src = gdp_entry(p, g, g.base);
   const uint64_t soff = ((uint64_t)(hh * p.dv + arow) * p.dk + part) * 4u;
   float S[kEpt];
-  {
+  /* Factor commit: whether this launch stores (not a padding entry, and a ring the step fits),
+   * and the factor record of the current row's destination. */
+  bool store = true;
+  const uint64_t hoff = gdp::head_share(hh, p.dk, p.dv);
+  if constexpr (kFactor) {
+    const uint32_t cr = p.ctl->commit_row;
+    /* rows ≤ entries − 1 keeps the base entry (the conv source) out of the destinations; a
+     * chain depth c ≤ entries − 2 is one a step of this ring can have left. */
+    const bool fits = g.entries >= 2u && p.rows <= g.entries - 1u && cr <= g.entries - 2u;
+    store = fits && (p.ctl->flags_in & SPK_CTL_IN_PADDING) == 0u;
+    if (!fits && hh == 0u && tid == 0u) atomicOr((uint32_t*)&p.ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
+    /* The full entry F = base − c, then the factor entries F + 1 … base in order. */
+    const uint32_t c = fits ? cr : 0u, full = g.base + g.entries - c;
+    const float* s = (const float*)(gdp_entry(p, g, full) + soff);
+#pragma unroll
+    for (uint32_t i = 0; i < kEpt; i++) S[i] = s[i * tpr];
+    for (uint32_t t = 1; t <= c; t++) gdp::replay(S, (const float*)(gdp_entry(p, g, full + t) + hoff), arow, part, tpr, p.dk, p.dv, p.nh);
+    /* Every ring load of this block precedes its first ring store: the destinations may be the
+     * sources. Other blocks own other heads' shares and channels, so the block is the scope. */
+    __syncthreads();
+  } else {
     const float* s = (const float*)(src + soff);
 #pragma unroll
     for (uint32_t i = 0; i < kEpt; i++) S[i] = s[i * tpr];
@@ -254,6 +281,11 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
     const float e = rec[0];
 #pragma unroll
     for (uint32_t i = 0; i < kEpt; i++) S[i] = __fmul_rn(S[i], e);
+    float* fac = nullptr; /* factor commit, row r ≥ 1: this head's record k̂[nh][dk] | v'[nh][dv] | e */
+    if constexpr (kFactor) {
+      if (store && r > 0u) fac = (float*)(gdp_dst(p, g, r) + hoff);
+      if (fac != nullptr && tid == 0u) fac[(uint64_t)p.nh * (p.dk + p.dv)] = e;
+    }
     for (uint32_t j = 0; j < p.nh; j++) {
       const float* kp = rec + p.koff + j * p.dk + part;
       float k[kEpt];
@@ -263,6 +295,16 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
       const float vp = __fmul_rn(__fsub_rn(rec[p.voff + j * p.dv + arow], sk), rec[1u + j]);
 #pragma unroll
       for (uint32_t i = 0; i < kEpt; i++) S[i] = __fmaf_rn(vp, k[i], S[i]);
+      if constexpr (kFactor) {
+        if (fac != nullptr) {
+          /* v' of every row (the group's lanes hold the same value), k̂ from row 0's threads. */
+          if (live && part == 0u) fac[p.nh * p.dk + j * p.dv + arow] = vp;
+          if (row == 0u) {
+#pragma unroll
+            for (uint32_t i = 0; i < kEpt; i++) fac[j * p.dk + part + i * tpr] = k[i];
+          }
+        }
+      }
     }
     /* The read uses the state after all updates; the output gate comes before the norm. */
     const float* qp = rec + p.qoff + part;
@@ -271,14 +313,18 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
     for (uint32_t i = 0; i < kEpt; i++) q[i] = qp[i * tpr];
     const float o = group_sum(dot_part(S, q), tpr);
     if (live && part == 0) rec[p.voff + arow] = __fmul_rn(o, siluf(bf16_to_f32(*gate)));
-    uint8_t* dst = gdp_dst(p, g, r);
-    if (dst != nullptr && live) gdp_store(dst, soff, tpr, S);
+    if constexpr (kFactor) {
+      if (store && r == 0u && live) gdp_store(gdp_dst(p, g, 0u), soff, tpr, S);
+    } else {
+      uint8_t* dst = gdp_dst(p, g, r);
+      if (dst != nullptr && live) gdp_store(dst, soff, tpr, S);
+    }
   }
   uint8_t* const last = p.decode ? nullptr : gdp_entry(p, g, p.ring_out);
   if (last != nullptr && live) gdp_store(last, soff, tpr, S);
   __syncthreads();
 
-  /* Conv windows of every stored state. */
+  /* Conv windows of every stored state (factor commit: of every row, unless nothing is stored). */
   const uint32_t kc = p.nh * p.dk, hch = p.dk + kc + p.nh * p.dv;
   const uint16_t* swin = (const uint16_t*)(src + p.s_bytes);
   const uint32_t first = p.decode ? 0u : (uint32_t)((64u - ((p.start_position + 1u) & 63u)) & 63u);
@@ -287,6 +333,9 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
     const uint32_t i = c < p.dk ? hh * p.dk + c : c < p.dk + kc ? p.qd + hh * kc + (c - p.dk) : p.qd + p.kd + hh * p.nh * p.dv + (c - p.dk - kc);
     const uint16_t s1 = swin[(uint64_t)i * 3u + 1u], s2 = swin[(uint64_t)i * 3u + 2u];
     for (uint32_t r = first; r < p.rows; r += step) {
+      if constexpr (kFactor) {
+        if (!store) break;
+      }
       uint8_t* dst = gdp_dst(p, g, r);
       if (dst != nullptr) gdp_put_window(p, dst, i, r, s1, s2);
     }
@@ -307,7 +356,7 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
   }
 }
 
-SpkStatus launch_gdp(SpkRt* rt, GdpP p, const char* fam) {
+SpkStatus launch_gdp(SpkRt* rt, GdpP p, const char* fam, bool factor = false) {
   SPK_REQUIRE(rt, p.rows > 0 && p.heads > 0 && p.dk > 0 && p.dv > 0 && p.nh > 0 && p.d > 0, "%s: empty geometry", fam);
   SPK_REQUIRE(rt, p.u && p.x && p.out && p.decay_beta && p.conv && p.decay_params && p.o_norm && p.slot, "%s: null buffer", fam);
   SPK_REQUIRE(rt, p.rec, "%s: the CUDA mixer needs the records scratch (heads × rows × record floats)", fam);
@@ -332,17 +381,19 @@ SpkStatus launch_gdp(SpkRt* rt, GdpP p, const char* fam) {
   p.rech = p.qoff + p.dk;
   const uint32_t items = p.rows * (p.nh + 1u);
   k_gdp_prep<<<dim3(p.heads, items < 16384u ? items : 16384u), kPrepWarps * 32u, 0, rt->stream>>>(p);
-  SPK_TRY(spk_launched(rt, p.decode ? "K09 gdp prep" : "K10 gdp_prefill_prep"));
-  k_gdp_scan<<<p.heads, threads, 0, rt->stream>>>(p);
+  SPK_TRY(spk_launched(rt, factor ? "L3 gdp_decode_factor prep" : p.decode ? "K09 gdp prep" : "K10 gdp_prefill_prep"));
+  if (factor) {
+    k_gdp_scan<true><<<p.heads, threads, 0, rt->stream>>>(p);
+    return spk_launched(rt, "L3 gdp_decode_factor scan");
+  }
+  k_gdp_scan<false><<<p.heads, threads, 0, rt->stream>>>(p);
   return spk_launched(rt, p.decode ? "K09 gdp scan" : "K10 gdp_prefill_scan");
 }
 
 }  // namespace
 
-/* Record floats per (head, token): what `records` must hold is heads × rows × this × 4 bytes. */
-extern "C" SpkStatus spk_k_gdp_decode(SpkRt* rt, const SpkGdpDecodeArgs* a) {
-  SPK_ARGS(rt, a, "K09");
-  SPK_REQUIRE(rt, a->ctl, "K09: null ctl");
+SpkStatus spk_gdp_decode_launch(SpkRt* rt, const SpkGdpDecodeArgs* a, bool factor, const char* fam) {
+  SPK_REQUIRE(rt, a->ctl, "%s: null ctl", fam);
   GdpP p = {};
   p.u = (const uint16_t*)a->u;
   p.x = (const uint16_t*)a->x;
@@ -362,7 +413,13 @@ extern "C" SpkStatus spk_k_gdp_decode(SpkRt* rt, const SpkGdpDecodeArgs* a) {
   p.dv = a->value_dim;
   p.nh = a->householder;
   p.d = a->d_model;
-  return launch_gdp(rt, p, "K09");
+  return launch_gdp(rt, p, fam, factor);
+}
+
+/* Record floats per (head, token): what `records` must hold is heads × rows × this × 4 bytes. */
+extern "C" SpkStatus spk_k_gdp_decode(SpkRt* rt, const SpkGdpDecodeArgs* a) {
+  SPK_ARGS(rt, a, "K09");
+  return spk_gdp_decode_launch(rt, a, false, "K09");
 }
 
 extern "C" SpkStatus spk_k_gdp_prefill(SpkRt* rt, const SpkGdpPrefillArgs* a) {
