@@ -1,0 +1,196 @@
+//! What the integration tests share: the binary, the tiny fixture converted by it, a spawned
+//! `sparkplug serve`, and the stub server `bench --url` is pointed at.
+#![allow(dead_code)]
+pub mod stub;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use sparkplug_format::fixture::{self, TinyPaths};
+
+pub fn bin() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sparkplug"));
+    c.env_remove("SPARKPLUG_MODEL").env_remove("SPARKPLUG_API_KEY").env("SPARKPLUG_LOG_LEVEL", "warn");
+    c
+}
+
+pub fn run(args: &[&str]) -> Output {
+    bin().args(args).output().unwrap()
+}
+
+pub fn code(o: &Output) -> i32 {
+    o.status.code().unwrap()
+}
+
+pub fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+pub fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+pub fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+/// A tiny checkpoint and the artifact the CLI converted from it (once per test binary).
+pub struct Fixture {
+    pub dir: tempfile::TempDir,
+    pub paths: TinyPaths,
+    pub artifact: PathBuf,
+    pub convert_output: String,
+}
+
+pub fn fixture() -> &'static Fixture {
+    static F: OnceLock<Fixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fixture::write_checkpoint(dir.path(), 7).unwrap();
+        let artifact = dir.path().join("tiny.splug");
+        let o = run(&[
+            "convert",
+            "--from-safetensors",
+            s(&paths.checkpoint),
+            "--w25",
+            s(&paths.w25),
+            "--shortlist",
+            s(&paths.shortlist),
+            "-o",
+            s(&artifact),
+            "--reproducible",
+            "--threads",
+            "2",
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        Fixture { convert_output: stdout(&o), dir, paths, artifact }
+    })
+}
+
+/// One GET on a fresh connection: status and body.
+pub fn http_get(addr: &str, path: &str) -> (u16, String) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut r = String::new();
+    s.read_to_string(&mut r).unwrap();
+    let status = r.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, r.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+}
+
+/// The value of one series of a Prometheus exposition, named with its labels.
+pub fn metric(text: &str, series: &str) -> Option<f64> {
+    text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.trim().parse().ok())
+}
+
+/// A running `sparkplug serve` on the tiny fixture; killed when dropped.
+pub struct Server {
+    pub child: Child,
+    pub addr: String,
+    lines: Receiver<String>,
+    /// Every stderr line read so far.
+    pub log: Vec<String>,
+}
+
+impl Server {
+    /// `serve <fixture> --port 0` with a small context and checkpoint budget, at log level `info`,
+    /// plus `extra`; returns once it listens. `Err` carries the exit code and stderr of a start
+    /// that failed.
+    pub fn try_start_on(artifact: &Path, extra: &[&str]) -> Result<Server, (Option<i32>, String)> {
+        let mut child = bin()
+            .args(["serve", s(artifact), "--port", "0", "--max-context", "1024", "--checkpoint-budget", "64MiB"])
+            .args(extra)
+            .env("SPARKPLUG_LOG_LEVEL", "info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let err = child.stderr.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut server = Server { child, addr: String::new(), lines, log: vec![] };
+        match server.line_with("listening on ", Duration::from_secs(60)) {
+            Some(l) => {
+                server.addr = l.split("listening on ").nth(1).unwrap().trim().to_string();
+                Ok(server)
+            }
+            None => {
+                let code = server.wait(Duration::from_secs(10));
+                Err((code, server.log.join("\n")))
+            }
+        }
+    }
+
+    pub fn start(extra: &[&str]) -> Server {
+        Server::try_start_on(&fixture().artifact, extra).unwrap_or_else(|(code, log)| panic!("serve exited with {code:?} before listening:\n{log}"))
+    }
+
+    /// Reads stderr until a line contains `needle`; `None` if the stream ends or `timeout` passes first.
+    pub fn line_with(&mut self, needle: &str, timeout: Duration) -> Option<String> {
+        if let Some(l) = self.log.iter().find(|l| l.contains(needle)) {
+            return Some(l.clone());
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let line = self.lines.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
+            self.log.push(line.clone());
+            if line.contains(needle) {
+                return Some(line);
+            }
+        }
+    }
+
+    pub fn signal(&self, signal: i32) {
+        // SAFETY: `kill` takes a pid and a signal number; the pid is our own child's, not yet waited for.
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, signal);
+        }
+    }
+
+    /// The exit code once the server has exited; `None` if it is still running after `timeout`
+    /// (it is then killed) or was ended by a signal.
+    pub fn wait(&mut self, timeout: Duration) -> Option<i32> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait().unwrap() {
+                Some(status) => {
+                    // Whatever it still had to say.
+                    while let Ok(l) = self.lines.recv_timeout(Duration::from_millis(200)) {
+                        self.log.push(l);
+                    }
+                    return status.code();
+                }
+                None if Instant::now() > deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return None;
+                }
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    pub fn get(&self, path: &str) -> (u16, String) {
+        http_get(&self.addr, path)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}

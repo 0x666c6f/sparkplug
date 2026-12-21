@@ -1,0 +1,336 @@
+//! A deterministic OpenAI-compatible chat server for tests: what `bench --url` is driven against,
+//! in-process from the crate's unit tests and as the target of the binary in `tests/`.
+//!
+//! Its "model" answers a request with words drawn from a hash of the request, so the same request
+//! always gets the same answer and a longer answer extends a shorter one. Its "tokenizer" counts
+//! words: a message costs its words plus three, a prompt one more. One word is one token and one
+//! stream event. A [`Fault`] makes it break one rule a client must notice.
+#![allow(dead_code)]
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+const VOCABULARY: [&str; 16] =
+    ["amber", "birch", "cedar", "delta", "ember", "fjord", "grove", "heron", "ivory", "jetty", "kelp", "larch", "moss", "north", "ochre", "pine"];
+
+/// One rule broken on purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    None,
+    /// The same request is answered differently every time.
+    Unstable,
+    /// Streams end without `[DONE]`.
+    NoDone,
+    /// `usage.completion_tokens` counts more than `max_tokens`.
+    Overcount,
+    /// Stop strings are ignored.
+    IgnoresStop,
+    /// Every chat completion is a 500.
+    Broken,
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// `x_sparkplug.residency` of the model entry; `None` for a server that is not sparkplug
+    /// (no `x_sparkplug`, no `/metrics`).
+    pub residency: Option<&'static str>,
+    pub mtp_k: u8,
+    pub max_model_len: u64,
+    /// Chat completions answered at once; one more gets a 429.
+    pub max_active: usize,
+    /// Time per generated token.
+    pub token_delay: Duration,
+    /// Time before the first token, per prompt token.
+    pub prompt_token_delay: Duration,
+    pub api_key: Option<&'static str>,
+    pub fault: Fault,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            residency: Some("device"),
+            mtp_k: 2,
+            max_model_len: 131_072,
+            max_active: 64,
+            token_delay: Duration::ZERO,
+            prompt_token_delay: Duration::ZERO,
+            api_key: None,
+            fault: Fault::None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Counters {
+    /// Chat completions answered (not the refused ones).
+    pub completions: AtomicU64,
+    /// Chat completions refused with 429.
+    pub refused: AtomicU64,
+    /// Streams the client left before their end.
+    pub disconnects: AtomicU64,
+    pub active: AtomicUsize,
+    pub max_active_seen: AtomicUsize,
+    unstable: AtomicU64,
+}
+
+pub struct Stub {
+    pub url: String,
+    pub counters: Arc<Counters>,
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn read_request(s: &TcpStream) -> Option<Request> {
+    let mut r = BufReader::new(s.try_clone().ok()?);
+    let mut line = String::new();
+    if r.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let (method, path) = (parts.next()?.to_string(), parts.next()?.to_string());
+    let mut headers = vec![];
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h).ok()? == 0 || h.trim().is_empty() {
+            break;
+        }
+        let (k, v) = h.trim().split_once(':')?;
+        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+    }
+    let len: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).ok()?;
+    Some(Request { method, path, headers, body: String::from_utf8_lossy(&body).into_owned() })
+}
+
+fn respond(s: &mut TcpStream, status: u16, content_type: &str, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        _ => "Internal Server Error",
+    };
+    let retry = if status == 429 { "Retry-After: 1\r\n" } else { "" };
+    let _ = s.write_all(
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{retry}Connection: close\r\n\r\n{body}", body.len())
+            .as_bytes(),
+    );
+}
+
+fn error(s: &mut TcpStream, status: u16, kind: &str, code: &str, message: &str) {
+    respond(s, status, "application/json", &json!({"error": {"message": message, "type": kind, "param": null, "code": code}}).to_string());
+}
+
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Words plus three per message, plus one.
+pub fn prompt_tokens(messages: &Value) -> u64 {
+    let empty = vec![];
+    1 + messages.as_array().unwrap_or(&empty).iter().map(|m| 3 + m["content"].as_str().unwrap_or("").split_whitespace().count() as u64).sum::<u64>()
+}
+
+/// The answer to a request, one piece per token; greedy ignores the seed.
+pub fn answer(messages: &Value, temperature: f64, seed: u64, max_tokens: u64, salt: u64) -> Vec<String> {
+    let sampled = if temperature > 0.0 { mix(seed ^ temperature.to_bits()) } else { 0 };
+    let h = fnv(&messages.to_string()) ^ sampled ^ salt;
+    (0..max_tokens)
+        .map(|i| format!(" {}", VOCABULARY[(mix(h.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15))) % VOCABULARY.len() as u64) as usize]))
+        .collect()
+}
+
+/// Counts a request as active until dropped.
+struct Active<'a>(&'a Counters);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return error(s, 400, "invalid_request_error", "invalid_json", "the body is not JSON");
+    };
+    let active = c.active.fetch_add(1, Ordering::SeqCst) + 1;
+    let _active = Active(c);
+    if active > o.max_active {
+        c.refused.fetch_add(1, Ordering::SeqCst);
+        return error(s, 429, "rate_limit_error", "queue_full", "the queue is full");
+    }
+    c.max_active_seen.fetch_max(active, Ordering::SeqCst);
+    if o.fault == Fault::Broken {
+        return error(s, 500, "server_error", "internal_error", "broken on purpose");
+    }
+    c.completions.fetch_add(1, Ordering::SeqCst);
+    let messages = &v["messages"];
+    if !messages.is_array() {
+        return error(s, 400, "invalid_request_error", "invalid_messages", "messages must be an array");
+    }
+    let p = prompt_tokens(messages);
+    let max_tokens = v["max_tokens"].as_u64().or(v["max_completion_tokens"].as_u64()).unwrap_or(16);
+    if p + max_tokens > o.max_model_len {
+        return error(s, 400, "invalid_request_error", "context_length_exceeded", "the prompt and max_tokens exceed the context");
+    }
+    let stream = v["stream"].as_bool().unwrap_or(false);
+    let model = v["model"].as_str().unwrap_or("stub").to_string();
+    let salt = if o.fault == Fault::Unstable { 1 + c.unstable.fetch_add(1, Ordering::SeqCst) } else { 0 };
+    std::thread::sleep(o.prompt_token_delay * p as u32);
+    let tools = v["tools"].as_array().is_some_and(|t| !t.is_empty());
+    let (mut pieces, mut finish) = (answer(messages, v["temperature"].as_f64().unwrap_or(1.0), v["seed"].as_u64().unwrap_or(0), max_tokens, salt), "length");
+    // A stop string ends the answer where it first occurs and is not returned.
+    let stops: Vec<String> = match &v["stop"] {
+        Value::String(x) => vec![x.clone()],
+        Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+        _ => vec![],
+    };
+    let text: String = pieces.concat();
+    let cut = stops.iter().filter(|x| !x.is_empty()).filter_map(|x| text.find(x.as_str())).min();
+    if let (Some(cut), true) = (cut, o.fault != Fault::IgnoresStop) {
+        let (mut kept, mut used) = (vec![], 0usize);
+        for piece in pieces {
+            if used >= cut {
+                break;
+            }
+            let take = piece.len().min(cut - used);
+            kept.push(piece[..take].to_string());
+            used += piece.len();
+        }
+        (pieces, finish) = (kept, "stop");
+    }
+    let mut completion = pieces.len() as u64;
+    if o.fault == Fault::Overcount {
+        completion = max_tokens + 1;
+    }
+    let call = json!({"id": "call_stub0001", "type": "function", "function": {"name": v["tools"][0]["function"]["name"].as_str().unwrap_or("tool"), "arguments": "{\"city\":\"Paris\"}"}});
+    if tools {
+        (pieces, finish, completion) = (vec![], "tool_calls", 6);
+    }
+    let usage = json!({"prompt_tokens": p, "completion_tokens": completion, "total_tokens": p + completion, "prompt_tokens_details": {"cached_tokens": 0}});
+    if !stream {
+        std::thread::sleep(o.token_delay * pieces.len() as u32);
+        let message =
+            if tools { json!({"role": "assistant", "content": null, "tool_calls": [call]}) } else { json!({"role": "assistant", "content": pieces.concat()}) };
+        let body = json!({"id": "chatcmpl-stub", "object": "chat.completion", "created": 0, "model": model,
+                          "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": usage});
+        return respond(s, 200, "application/json", &body.to_string());
+    }
+    let chunk = |delta: Value, finish: Value| json!({"id": "chatcmpl-stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    let send = |s: &mut TcpStream, data: String| s.write_all(format!("data: {data}\n\n").as_bytes()).and_then(|_| s.flush());
+    if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").is_err() {
+        return;
+    }
+    let gone = |c: &Counters| {
+        c.disconnects.fetch_add(1, Ordering::SeqCst);
+    };
+    if send(s, chunk(json!({"role": "assistant", "content": ""}), Value::Null).to_string()).is_err() {
+        return gone(c);
+    }
+    if tools {
+        let delta = json!({"tool_calls": [{"index": 0, "id": call["id"], "type": "function", "function": call["function"]}]});
+        if send(s, chunk(delta, Value::Null).to_string()).is_err() {
+            return gone(c);
+        }
+    }
+    for piece in &pieces {
+        std::thread::sleep(o.token_delay);
+        if send(s, chunk(json!({"content": piece}), Value::Null).to_string()).is_err() {
+            return gone(c);
+        }
+    }
+    let mut tail = vec![chunk(json!({}), json!(finish)).to_string()];
+    if v["stream_options"]["include_usage"].as_bool().unwrap_or(false) {
+        tail.push(json!({"id": "chatcmpl-stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [], "usage": usage}).to_string());
+    }
+    if o.fault != Fault::NoDone {
+        tail.push("[DONE]".into());
+    }
+    for data in tail {
+        if send(s, data).is_err() {
+            return gone(c);
+        }
+    }
+}
+
+fn handle(o: &Options, c: &Counters, mut s: TcpStream) {
+    let Some(req) = read_request(&s) else { return };
+    if let Some(key) = o.api_key {
+        if !req.headers.iter().any(|(k, v)| k == "authorization" && v == &format!("Bearer {key}")) {
+            return error(&mut s, 401, "authentication_error", "invalid_api_key", "missing or wrong API key");
+        }
+    }
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/healthz") => {
+            let body = json!({"status": "ready", "state": "ready", "queue_depth": 0, "active": c.active.load(Ordering::SeqCst), "max_concurrency": o.max_active, "uptime_s": 1.0});
+            respond(&mut s, 200, "application/json", &body.to_string())
+        }
+        ("GET", "/v1/models") => {
+            let mut entry = json!({"id": "stub-model", "object": "model", "created": 0, "owned_by": "tests", "max_model_len": o.max_model_len});
+            if let Some(residency) = o.residency {
+                entry["x_sparkplug"] = json!({"arch": "nemochonk-nano", "recipe": "w25-int4-mxfp8", "artifact_uuid": "00112233445566778899aabbccddeeff",
+                                               "mtp_k": o.mtp_k, "residency": residency, "max_concurrency": o.max_active});
+            }
+            respond(&mut s, 200, "application/json", &json!({"object": "list", "data": [entry, {"id": "other-model", "object": "model"}]}).to_string())
+        }
+        ("GET", "/metrics") if o.residency.is_some() => {
+            let n = c.completions.load(Ordering::SeqCst);
+            let (k0, spec) = if o.mtp_k == 0 { (n, 0) } else { (0, n) };
+            let text = format!(
+                "# TYPE sparkplug_requests_by_mode_total counter\nsparkplug_requests_by_mode_total{{mode=\"lossless_k0\"}} {k0}\n\
+                 sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {spec}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} 0\n\
+                 sparkplug_requests_total{{outcome=\"failed\"}} 0\nsparkplug_mean_accepted_tokens 2.25\n"
+            );
+            respond(&mut s, 200, "text/plain; version=0.0.4", &text)
+        }
+        ("POST", "/v1/chat/completions") => chat(o, c, &mut s, &req.body),
+        _ => error(&mut s, 404, "invalid_request_error", "not_found", "no such route"),
+    }
+}
+
+impl Stub {
+    /// Serves on a free local port until the process ends.
+    pub fn start(options: Options) -> Stub {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free local port");
+        let url = format!("http://{}", listener.local_addr().expect("a bound socket"));
+        let counters = Arc::new(Counters::default());
+        let (o, c) = (Arc::new(options), counters.clone());
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let (o, c) = (o.clone(), c.clone());
+                std::thread::spawn(move || handle(&o, &c, s));
+            }
+        });
+        Stub { url, counters }
+    }
+
+    pub fn completions(&self) -> u64 {
+        self.counters.completions.load(Ordering::SeqCst)
+    }
+
+    pub fn refused(&self) -> u64 {
+        self.counters.refused.load(Ordering::SeqCst)
+    }
+
+    pub fn disconnects(&self) -> u64 {
+        self.counters.disconnects.load(Ordering::SeqCst)
+    }
+}

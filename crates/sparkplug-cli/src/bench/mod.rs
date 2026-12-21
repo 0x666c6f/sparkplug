@@ -12,8 +12,14 @@ mod decode;
 mod device;
 pub mod http;
 mod prefill;
+#[cfg(test)]
+mod remote_tests;
 pub mod report;
 mod soak;
+/// The stub server the `--url` tests run against, shared with `tests/`.
+#[cfg(test)]
+#[path = "../../tests/common/stub.rs"]
+mod stub;
 mod target;
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
