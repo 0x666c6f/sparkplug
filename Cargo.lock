@@ -813,6 +813,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-dualstream"
+version = "0.1.0"
+dependencies = [
+ "sparkplug-core",
+]
+
+[[package]]
+name = "sparkplug-eagle3"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-mxfp4s2",
+]
+
+[[package]]
 name = "sparkplug-exl3"
 version = "0.1.0"
 dependencies = [
@@ -846,6 +863,14 @@ dependencies = [
  "sparkplug-core",
  "sparkplug-format",
  "tempfile",
+]
+
+[[package]]
+name = "sparkplug-mxfp4s2"
+version = "0.1.0"
+dependencies = [
+ "sparkplug-core",
+ "sparkplug-format",
 ]
 
 [[package]]

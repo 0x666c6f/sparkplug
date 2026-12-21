@@ -1,0 +1,587 @@
+# ADR-013: EAGLE-3 3-tap drafter, dual-stream MoE ∥ mixer step graphs, L2 load hints, MXFP4-S2 expert scales
+
+**Status:** proposed (2026-12-21). Version 2. An evaluation of three ideas of `spark.cu` v7
+(github.com/andginja/spark.cu, MIT, commit `b4737c7`) against sparkplug's step model, and a plan to
+integrate them. The CPU halves exist: `crates/sparkplug-eagle3`, `crates/sparkplug-mxfp4s2`,
+`crates/sparkplug-dualstream` and `sparkplug_format::image`. Nothing in the engine depends on them yet,
+and **nothing here has run on a GPU**: another worker owned the GB10 while this was written. The changes
+to existing crates are additive: two tensor roles (`MtpFc3Tap` 0x0075, `MtpTaps` 0x0076), one tensor
+format (`MXFP4_S2` = 22) and a test-only image writer. Tags as in [SPEC.md](../SPEC.md), plus:
+
+| Tag | Meaning |
+|---|---|
+| `[ROOFLINE]` | bytes ÷ bandwidth with no launch term: an upper bound on tokens per second |
+| `[PUBLISHED: source]` | read from a public document or file, not checked on Spark A |
+| `[HF]` | read from the SafeTensors headers of `andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap` at revision `5d434e03`, fetched with HTTP range requests; no payload was downloaded |
+| `[PTXAS]` | assembled by ptxas / nvcc 13.0.88 for `sm_121a` and read back with cuobjdump on the CPU: what the hardware is asked to do, not how fast it does it |
+
+**Decisions in one paragraph each.**
+
+1. **EAGLE-3 3-tap drafter: adopt it as an optional drafter, measured at K = 3.** The drafter fuses three
+   trunk activations into the MTP block's input. The published file's own validation numbers give
+   `E[L]` = 2.055 at K = 2 `[ESTIMATE from HF]`, the same as the MTP head's live 2.054 on another prompt
+   set. At K = 2 it therefore buys nothing we can see, for +0.43% step time. At K = 3 it gives
+   **113.3 tok/s** `[ESTIMATE]`, against 111.2 `[ESTIMATE]` for the MTP head at K = 2 with L1–L4, and
+   **124.3 tok/s** `[ROOFLINE, 233 GB/s]`. **130 tok/s is above the roofline at the published
+   acceptance.** 180+ is a per-category number (format, JSON) or a TP = 2 number, not a one-Spark
+   average.
+2. **Dual-stream MoE ∥ mixer capture: adopt the split, gated, built last.** The routed path of a MoE
+   block (router, `latent_down`, experts, `latent_up`) runs on a side stream beside the mixer and the
+   shared expert. It forks after the block's first K02 and joins before `shared_w2`. A CPU validator
+   proves the split race-free on the real buffers and catches every misplaced edge. The gain is at most
+   **1.47 ms of a 19.31 ms K = 2 step** `[ROOFLINE]`, about 1.3 ms after L4. An eager prototype measured
+   at most 6% per block `[MEASURED: M1_NOTES.md §5.2]`. The L2 hints close the same gap, so the two gains
+   do not add.
+3. **MXFP4-S2 scales: adopt format 22 for every MXFP4 expert tensor.** The scales are stored as a
+   per-row base exponent plus 2-bit deltas, with an exact fallback. This is bit-exact by construction
+   (tested on every row, fallbacks included). It saves **86.0 MB / 0.38 ms per K = 2 step** on recipe
+   `mxfp4` `[ROOFLINE]`. On W25 only the drafter's experts are MXFP4, so it saves 2.77 MB. The artifact
+   grows 31.5 MB per MoE layer.
+4. **L2 hints: adopt the helper header and its selection rule.** That is `.L2::256B` on contiguous
+   weight streams and evict-first on streams of 4 MiB or more per step. The 528-byte KV-row gather keeps
+   32-byte sectors. Every form the generator emits assembles and keeps its hint in SASS `[PTXAS]`. Speed
+   is `[UNVERIFIED]`.
+
+## 1. Context
+
+The K = 2 step streams 4,049.7 MB in 526 launches: **19.31 ms**, **111.0 tok/s** at 2.143 tokens per
+step and 106.4 at the live 2.054 (positions 0 and 1 accepted 65.01% and 40.40%) `[ESTIMATE, SPEC.md §4.3]`.
+L1–L4 bring it to 18.47 ms and 116.0 tok/s `[ESTIMATE, SPEC.md §4.5]`. Of the 19.31 ms, 18.00 ms is
+streaming at the practical 225 GB/s and 1.32 ms is launches. 233 GB/s has been measured (232.6 GB/s
+`[MEASURED: M1_NOTES.md §5.2]`) and 273 GB/s is the peak. Every idea below either raises tokens per step
+(the drafter), removes bytes (MXFP4-S2), or closes part of the 1.9 ms between the step model and the
+233 GB/s roofline (dual stream, L2 hints): 19.31 against 17.38 ms `[ROOFLINE]`.
+
+**Measured today**, before any of this: 76.2 tok/s at K = 2 on the bench prompt (temperature 0, 256
+tokens) `[MEASURED: commits e8a2f2a, 31ab062]`. The kernels do not reach the step model yet. Every
+tok/s in this ADR is therefore the step model's: what an idea adds once the kernels do, not a forecast
+for today's binary. The GPU gates of §6 are relative, against the same build without the idea.
+
+What `spark.cu` v7 publishes `[PUBLISHED: README.md, commit b4737c7]`:
+
+| Preset | C1 tok/s | What it includes | Mean KL vs BF16 + MXFP4 |
+|---|---:|---|---:|
+| `v7-lossless`, zero-file (no drafter file) | 98.0 | MXFP4-S2, INT4/FP8 dense, mass-thresholded routing (`k_min` 6, mass 0.94) | — |
+| `v7-lossless` + 3-tap drafter | 104.5 (+6.6%) | the same + `eagle3_v7_stock_wild_full3600.safetensors` | 0.03005 |
+| "strict" BF16 + MXFP4-S2 k = 10 + 3-tap | — | — | 0.00037 |
+| `v7-turbo` | 132.6 (format 174.9, JSON 165.4) | the Blackfrost fine-tune with its own drafter file, 2.25 bpw LDLQ experts, LExI-3, FP8 router, `--mtp 3`, drafter MoE at 8 routes, 65,536-token draft vocabulary, dual stream, 3-tap | 0.44950 (PPL +47.18%) |
+
+Its other claims for the three ideas: "held-out E[L] up to +14.6% overall (+17.0% Math, +20.0%
+Multilingual)" for the drafter; for MXFP4-S2, "99.9918% of 564,224 routed expert rows" packable,
+"−1.42 ms MTP-3, −1.62 ms M=16, 0.78 GiB VRAM, 0.00000 KL"; and a "race-free" dual-stream fork-join with
+`L2::evict_first + L2::256B` weight loads. The dual stream and the hints come without an isolated number.
+The 132.6 tok/s point is lossy (GPQA-Diamond 69.19% against 78.28% for BF16 + MXFP4) and runs another
+checkpoint; no turbo number is published for the stock drafter. Its expert reduction changes output, like
+sparkplug's lever L6 (SPEC.md §4.5), and would have to pass G-Q1 first. The like-for-like reference
+number for this ADR is the +6.6% of the drafter at lossless settings.
+
+## 2. The 3-tap EAGLE-3 drafter
+
+### 2.1 What it is
+
+The drafter is sparkplug's MTP block with one more matrix in front. Three activations of the trunk, the
+**taps** {2, 20, 39}, are captured for every trunk row the drafter sees:
+
+| Slot | Reference (`model.cu`) | sparkplug buffer |
+|---|---|---|
+| 0 | `d_normed_` at block 3 (`b40 == tap + 1`), unit-RMS-normalized | `xa` after block 3's K02 read, then `u(·)` |
+| 1 | `d_normed_` at block 21, unit-RMS-normalized | `xa` after block 21's K02 read, then `u(·)` |
+| 2 | `d_final_hidden_`, verbatim, normalized when concatenated | `fin`, then `u(·)` |
+
+`u(x) = bf16(x · rsqrt(Σx²/d + ε))` with an FP32 sum and no weight. Then
+`h_fused = bf16(bf16(fc_3tap · [u(t0), u(t1), u(fin)]) + fin)`, with `fc_3tap` `[3072, 9216]` and two
+roundings: the reference's `run_linear` writes BF16, then its `plain_residual_add` adds in FP32. `h_fused`
+takes the place of `fin` as the MTP block's hidden input, and the rest of the block is unchanged. The
+fusion is a **zero-initialized residual**: with `fc_3tap = 0` the drafter is the MTP drafter bit for bit
+(test `a_zero_fusion_matrix_is_the_plain_mtp_drafter_bit_for_bit`).
+
+**Which rows.** Every row the drafter's KV cache receives from the trunk takes `h_fused`: prefill
+windows, the first token, and the decode window's K + 1 rows, including the commit row's first draft.
+The reference captures the taps on every trunk pass (`cap_e3` in its prefill, verify and batch paths).
+Chained drafts (2 … K) feed the block its own output, as today. The reference trained the file with HASS
+(K = 5 BPTT, scheduled sampling 0 → 0.25) on 3,598 prompts, 1.84 M tokens `[PUBLISHED: HF model card]`.
+sparkplug does not train; it loads the file.
+
+### 2.2 The Hugging Face files, tensor by tensor `[HF]`
+
+There is **no `config.json`** (HTTP 404), so the configuration is the tensor shapes, the metadata block
+and the engine's tap constant. There are two files of 25 tensors, payload 219,649,536 B each, F32 tensors
+first and then BF16, each group in name order:
+
+| File | Bytes | Header | Trained against (model card; the header's `base_model`) |
+|---|---:|---:|---|
+| `eagle3_v7_stock_wild_full3600.safetensors` | 219,652,592 | 3,048 | `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`NemoChonk-Nano-95B-A7B-Preview`): **the one sparkplug uses** |
+| `eagle3_v7_blackfrost_wild_full3600.safetensors` | 219,652,600 | 3,056 | `Blackfrost-Research/…-Preview-Derisked` (`…-Blackfrost-Derisked`): a fine-tune, another checkpoint |
+
+The tensors are `mtp_fc_3tap.weight` BF16 `[3072, 9216]`, `mtp_linear.weight` BF16 `[3072, 6144]` with
+its F32 `qscale_weight`, three norms, and the block under `mtp_layers.0.`. The block holds `wq` `[4096,
+3072]`, `wk`/`wv` `[256, 3072]` and `wo` `[3072, 4096]`, each with an F32 `qscale_weight`; three more
+norms; `gate` `[512, 3072]`; `routed_expert_down_proj` `[768, 3072]`, `routed_expert_norm` `[768]` and
+`routed_expert_up_proj` `[3072, 768]`; and the shared expert `w1` `[4096, 3072]` and `w2` `[3072, 4096]`
+with their qscales. The routed experts, router biases, indexer, embedding and head are **not in the
+file**: they stay the checkpoint's. `crates/sparkplug-eagle3/src/inventory.rs` encodes this. Its
+env-gated test (`SPARKPLUG_EAGLE3_HF_HEADERS`) checked both real headers: their length, and every
+tensor's name, dtype, shape and byte range.
+
+The metadata (stock): `method` `eagle3_v7_3tap_hass_onpolicy`, `val_alpha` [0.6439, 0.5748, 0.5426,
+0.5186, 0.5034], `val_E_L_K3/K4/K5` 2.3272 / 2.5140 / 2.6473. **`val_alpha` past position 1 is not a
+chain.** As unconditional rates, K = 3 would give 1 + 0.6439 + 0.5748 + 0.5426 = 2.761. As conditional
+rates it would give 1 + 0.6439 + 0.3701 + 0.2008 = 2.215. Neither is 2.3272. We therefore take
+π₁ = α₁ = 0.6439, π₄ = 0.1868 and π₅ = 0.1333 exactly from the `E[L]` increments, and split
+π₂ + π₃ = 0.6833 so that the conditional rates rise geometrically. That gives
+**π = [0.6439, 0.4111, 0.2722, 0.1868, 0.1333]** `[ESTIMATE]` and **E[L]₂ = 2.055**.
+
+### 2.3 The reference forward (`forward.rs`)
+
+The CPU forward reproduces the reference's rounding points and sparkplug's MTP block:
+`mtp_norm_concat` → `mtp_linear` → attention norms → DSA (dense MQA, 16 × 256 heads) → residual →
+`ffn_norm` / shortcut norm → K05 routing (σ + bias, renormalized × 3.16, ties to the lower expert) →
+latent down (FP16) → experts (`h = f16(clamped_relu2(W1 a, 16) · ¼)`, `y = W2 h · w · 4`) → latent
+norm and up → shared expert → `mtp_norm` → head. `draft(w, kv, rows, k)` appends the trunk rows, drafts
+from the commit row, chains K − 1 passes and truncates the chained KV rows afterwards.
+
+### 2.4 The drafter in a `.splug` artifact (`splug.rs`)
+
+`convert` maps the HF tensors onto the converter's MTP inventory at the recipe's precisions, so the
+drafter keeps the format family of the existing MTP block. `Precision::Bf16` keeps every matrix BF16 for
+the acceptance A/B of G-E3.
+
+| sparkplug tensor | Role | Format | Shape | Bytes | From |
+|---|---|---|---|---:|---|
+| `mtp.norms` | existing | RAW_BF16 | [6, 3072] | 36,864 | the six norms |
+| `mtp.eagle` | existing | INT4G32_T16 | [3072, 6144] | 10,911,744 | `mtp_linear` |
+| `mtp.dsa.qkv_proj` | existing | MXFP8_T16 | [4608, 3072] | 14,598,144 | `wq ‖ wk ‖ wv` (qscales applied) |
+| `mtp.dsa.o_proj` | existing | MXFP8_T16 | [3072, 4096] | 12,976,128 | `wo` |
+| `mtp.moe.gate` | existing | RAW_BF16 | [512, 3072] | 3,145,728 | `gate` |
+| `mtp.moe.latent_down` / `latent_up` | existing | MXFP8_T16 | | 2,433,024 each | `routed_expert_down/up_proj` |
+| `mtp.moe.latent_norm` | existing | RAW_BF16 | [768] | 1,536 | `routed_expert_norm` |
+| `mtp.moe.shared.w1` / `w2` | existing | INT4G32_T16 | | 7,274,496 each | `shared_experts.w1/w2` |
+| **`mtp.eagle3.fc_3tap`** | **`MtpFc3Tap` 0x0075** | INT4G32_T16 | [3072, 9216] | **16,367,616** | `mtp_fc_3tap` |
+| **`mtp.eagle3.taps`** | **`MtpTaps` 0x0076** | RAW_U32 | [3] | 12 | {2, 20, 39} |
+
+The overlay is 77.5 MB, of which 16.4 MB is new. Three F32 qscales are checked to be powers of two and
+then dropped, because the INT4 quantizer derives its own scales: `mtp_linear` and shared `w1`/`w2`.
+**Loader rule:** `fc_3tap` is used only when `MtpTaps` is present and equals the taps the trunk captures.
+A drafter without it is the plain MTP drafter. Seven integration tests cover the path (G-E1, passed):
+HF layout → `.splug` (`ImageBuilder`) → reader checks → loader → forward equals the forward on the HF
+values bit for bit. The loader refuses wrong taps, missing tensors and wrong formats. MXFP4-S2 drafter
+experts change no draft.
+
+### 2.5 Bytes, time and what 130 / 180 tok/s would need (`budget.rs`)
+
+The model reproduces the design point (4,049.7 MB, 526 launches, 19.31 ms, 111.0 tok/s) and L1–L4
+(446 launches, 18.47 ms) before it is used. The fusion at K = 2 costs `fc_3tap` once (16,367,616 B: one
+pass over the window's rows), 92,160 B of activations for each of the three rows, and four launches
+(two captures, the concatenation, the fusion): **+0.084 ms, +0.43%** `[ESTIMATE]`.
+Below +0.43% in `E[L]` the drafter is a loss.
+
+Best case on one Spark: W25 trunk, MXFP4-S2 drafter experts, L1–L4, captures folded into K02 (one launch):
+
+| K | E[L] (published π) | MB / step | Launches | `[ESTIMATE]` 225 GB/s + 2.5 µs | `[ROOFLINE]` 233 GB/s | `[ROOFLINE]` 273 GB/s |
+|---:|---:|---:|---:|---|---|---|
+| 2 | 2.055 | 3,917.6 | 447 | 18.53 ms, 110.9 tok/s | 16.81 ms, 122.2 | 14.35 ms, 143.2 |
+| **3** | **2.327** | 4,361.5 | 465 | 20.55 ms, **113.3** | 18.72 ms, **124.3** | 15.98 ms, 145.7 |
+| 4 | 2.514 | 4,778.7 | 483 | 22.45 ms, 112.0 | 20.51 ms, 122.6 | 17.50 ms, 143.6 |
+| 5 | 2.647 | 5,171.6 | 501 | 24.24 ms, 109.2 | 22.20 ms, 119.3 | 18.94 ms, 139.7 |
+
+For comparison, the MTP head at K = 2 with L1–L4 and the live acceptance gives 111.2 tok/s `[ESTIMATE]`.
+**K = 3 peaks.** 130 tok/s at K = 3 needs `E[L]` ≥ 2.433 `[ROOFLINE, 233 GB/s]` (+4.6% over the
+published value), or ≥ 2.67 `[ESTIMATE]` (+14.8%). 180 tok/s needs 3.37 `[ROOFLINE, 233 GB/s]`: that is
+a high-acceptance category, not an average. At K = 2 even full acceptance stays under 180. With
+π_j = 0.9^j at K = 4 (text the drafter almost always predicts) the roofline passes 195. "130–180+ tok/s on one Spark"
+therefore means **≈ 113–124 on average with this drafter and these weights, and 130–200 on predictable
+categories** `[ROOFLINE]`. A higher average needs a better drafter (G-E3 measures what this one does on
+sparkplug's trunk), TP = 2 ([ADR-009](ADR-009-tp2-connectx7-gpu-rdma.md)), or lossy levers this ADR
+does not propose.
+
+Dual stream and the L2 hints move the 225 GB/s + launches column toward the 233 GB/s column. They do not
+move the roofline: the K = 3 roofline stays 124.3 tok/s.
+
+## 3. Dual-stream MoE ∥ mixer capture
+
+### 3.1 The split
+
+`crates/sparkplug-dualstream/src/moe.rs` builds the trunk's MoE blocks as `hybrid.rs` emits them. It
+gives each launch the byte ranges it reads and writes, over the buffers of `HybridArch::scratch_plan` and
+the real `SpkStepCtl` offsets:
+
+| Stream | Launches | Reads | Writes |
+|---|---|---|---|
+| origin | K02 mixer read ‖ shortcut read | `streams`, `upd` | `streams`, `xa`, **`xb`** |
+| *fork* | record on the origin, the side waits | | |
+| side | K05 `k_router_gate` → `k_router_select` | `xb`; ctl inputs [0, 256) | `router_logits`, route buffers, `groups`, `ctl.active_routes` [376, 380) (`atomicAdd`) |
+| side | K03 `latent_down` → K06 W1 → K06 W2 (no PDL above one row: `spk_launch_alone`) → K06 reduce + latent norm → K03 `latent_up` | `xb` → `lat_a` → `moe_h` → `moe_y` → `lat_out` | `lat_up` |
+| origin | mixer (GDP: `wqkv_gate`, K09, `o_proj`; DSA: six launches) | `xa`, state, ctl inputs | `upd`; `ctl.flags_out` [332, 336) (K09 `atomicOr`) |
+| origin | K02 FFN read, K03 `shared_w1` | `streams`, `upd`, `xa` | `streams`, `xa`, `shared_h` |
+| *join* | record on the side, the origin waits | | |
+| origin | K03 `shared_w2`, epilogue `+ lat_up` | `shared_h`, **`lat_up`** | `upd` |
+
+This is the reference's split: fork after `dual_read_rmsnorm`, routed MoE on `gdp_stream_`, join before
+the block's write. The reference uses it only for passes of up to 16 rows, and so does this plan:
+`Pass::Step` only, never prefill. These are the device kernels CUDA_KERNELS.md §4.1 counts: 14 for a
+GDP block with a latent MoE and 17 for a DSA block, 7 of them on the side stream. L4 fuses the gate with
+`latent_down` and the reduce with `latent_up`, leaving 5.
+
+### 3.2 What the validator checks (`validate.rs`)
+
+The validator works over ops in issue order, the way stream capture builds the graph:
+
+- **Capture structure.** A stream other than the origin must wait on an event recorded inside the
+  capture before it does anything. Otherwise its work runs outside the graph and its records bind
+  nothing (`Uncaptured`, `WaitBeforeRecord`). Every stream's last op must reach the origin's last op
+  (`Unjoined`, which is CUDA's `cudaErrorStreamCaptureUnjoined`).
+- **Data.** Happens-before is stream order plus record → wait. Two unordered launches touching
+  overlapping bytes, at least one of them writing, are a RAW, WAR or WAW hazard, reported with the
+  bytes. A race-free capture computes what serial execution in issue order computes. That is why the
+  CPU reference backend, which runs in issue order, stays the parity oracle for the dual-stream graph.
+- **PDL.** A programmatic launch after a cross-stream wait gets a full dependency from the other
+  stream. That is two per block: the router after the fork and `shared_w2` after the join. How capture
+  treats mixed programmatic and event in-edges is `[UNVERIFIED]` on CUDA 13, so these are warnings.
+
+G-D1 (passed, CPU) covers it. `Split::DUAL` validates over GDP and DSA blocks, with and without L4, and
+one stream needs no edges. Each wrong variant is caught where it should be:
+
+| Variant | Found |
+|---|---|
+| join after `shared_w2` | RAW `latent_up` → `shared_w2` on `lat_up` |
+| routed path fed from `xa` | WAR router / `latent_down` against the FFN read on `xa` |
+| no fork | `Uncaptured` side work, `WaitBeforeRecord` at the join |
+| no join | `Unjoined`; WAR router against the next block's K02 on `xb` |
+| K09 storing the control block whole | WAW against `k_router_select`'s `active_routes` |
+
+The router's `atomicAdd` and K09's `atomicOr` hit separate words (376 and 332), so they do not
+conflict.
+
+### 3.3 What it can gain
+
+`[MEASURED: M1_NOTES.md §5.2 item 8]`, eager, standalone: a MoE block's nine launches (43 MB) took
+208 µs on one stream, 203 µs with the shared matrix on a second, 195 µs with the router on a third, and
+214 µs with the fork and join but no overlap (5.5 µs per fork/join pair). The 43 MB floor at 233 GB/s is
+184.5 µs `[ROOFLINE]`, so the prototype won 13 of the 23.5 µs available.
+
+`estimate` models each launch alone as `bytes ÷ 225 GB/s + 2.5 µs`. Streams overlap, but device memory
+is one resource, so a program can never beat bytes ÷ 233 GB/s. Event edges cost 2.75 µs each (half the
+eager pair) and each lost PDL edge 2.5 µs `[ESTIMATE]`.
+
+| K = 2 block | Bytes | Launches | One stream `[ESTIMATE]` | Two streams: longest path `[ESTIMATE]` | Floor at 233 GB/s `[ROOFLINE]` | Gain `[ROOFLINE]` |
+|---|---:|---:|---:|---:|---:|---:|
+| GDP + MoE (×20) | 101,141,729 | 14 | 484.52 µs | 275.37 µs | 434.08 µs | −50.43 µs (10.4%) |
+| DSA + MoE (×8) | 95,802,725 | 17 | 468.29 µs | 275.37 µs | 411.17 µs | −57.12 µs (12.2%) |
+
+The longest path is far below the floor, so the floor decides. The gain is exactly the launch gaps
+plus 225 → 233 GB/s on the block's bytes, nothing more: **−1.466 ms per K = 2 step at most**
+`[ROOFLINE]`, which is 19.31 → 17.85 ms. L4 removes some of those gaps first, two per MoE block and two
+per DSA mixer, and the bound shrinks to about −1.29 ms at K = 2 and −1.34 ms at K = 3. The best K = 3
+step of §2.5 then goes from 20.55 to about 19.2 ms, about 121 tok/s at the published acceptance
+`[ESTIMATE, best case]`. The bound is for kernels at the step model. At M1 most matrices ran below 225 GB/s
+(85 to 213 GB/s by matrix, the head at 224 `[MEASURED: M1_NOTES.md §3]`), so an overlap measured on such
+kernels can win more, and the excess shrinks as they improve. G-D2 therefore measures after L4 and the
+hints.
+
+Four things can take it away:
+
+- **The expert stage shares SMs by design.** K06/K08 fill the device with item-pulling blocks.
+  sparkplug launches a window of several rows without PDL because, placed while the previous grid's
+  blocks were leaving, a three-row window "took 297 µs instead of 262 µs"
+  `[MEASURED: kernels/k06_experts.cu]`. On a second stream the experts run beside the mixer's K03 grids
+  for their whole length. Whether two streaming kernels sharing the SMs reach 233 GB/s together is
+  `[UNVERIFIED]`.
+- **Overlap with L4 and the L2 hints.** L4 removes the launches whose gaps the overlap would fill, and
+  the hints chase the same 225 → 233 GB/s.
+- **The edges.** Two cross-stream edges and two lost PDL edges per block, 56 each per step. In a graph
+  their cost is `[UNVERIFIED]`.
+- **Raw stream uses.** Launchers that name `rt->stream` directly bypass a lane. On the routed path that
+  is K05's `cudaMemsetAsync` for more than 8 rows; outside it, the L1/L2/L3 lever kernels and the
+  step-graph kernels.
+
+## 4. MXFP4-S2 expert scales (format 22)
+
+### 4.1 The packing (`scales.rs`)
+
+An MXFP4 expert stores a UE8M0 exponent per 32 weights. A row of W1 (`[4096, 768]`: 24 blocks) and a row
+of W2 (`[768, 4096]`: 128 blocks) usually spans at most 3 exponent steps. MXFP4-S2 stores the row's
+minimum and a 2-bit delta per block. The layout is the reference's `kernels_mxfp4.cuh`, reproduced bit
+for bit:
+
+- **W1:** one `u64` per row = `min | Σ delta_b << (8 + 2b)`. Bit 56 marks a fallback row, whose word is
+  exactly `1 << 56`. A row falls back when it does not have 1 … 24 blocks or its span exceeds 3. Decode:
+  if bit 56 is clear, `(w & 0xFF) + ((w >> (8 + 2·blk)) & 3)`; otherwise the original byte.
+- **W2:** a base byte per row (0xFF marks a fallback: span > 3, a minimum of 0xFF, or not 128 blocks),
+  plus 32 delta bytes, one per lane. Byte `l` is `d(l) | d(l+32) << 2 | d(l+64) << 4 | d(l+96) << 6`, so
+  lane `l` of a warp holds its four blocks. Decode: `base + ((d4 >> (2·iter)) & 3)` for block
+  `l + 32·iter`.
+
+Fallback rows read their original exponent bytes, so the format is exact for any checkpoint. Only the
+saving depends on how many rows pack.
+
+### 4.2 The record (`record.rs`)
+
+Format 22 is the MXFP4 record **unchanged**, followed by the S2 region and padded to a 4 KiB page.
+`aux` points at the S2 region, and the `LOSSLESS_FROM_SOURCE` flag is kept. The real geometry:
+
+| Part | Offset | Bytes |
+|---|---:|---:|
+| W1 codes, W1 scales, W2 codes, W2 scales (MXFP4) | 0, 1,572,864, 1,671,168, 3,244,032 | 3,342,336 |
+| S1 words (`u64` × 4096) | 3,342,336 | 32,768 |
+| S2 bases (768) | 3,375,104 | 768 |
+| S2 deltas (768 × 32) | 3,375,872 | 24,576 |
+| padding | 3,400,448 | 3,328 |
+| **record** | | **3,403,776** (831 pages; 512 records = 831 × 2 MiB) |
+
+A kernel streams 3,203,840 B per expert (−4.14%): codes, words, bases and deltas, plus the original
+scale bytes of fallback rows only. `transcode` (MXFP4 → S2) and `to_mxfp4` (S2 → MXFP4) are exact
+inverses. `verify_record` rejects a changed S2 byte or non-zero padding, and `validate_desc` rejects any
+descriptor whose shape, stride, offsets, `aux` or group disagree.
+
+G-S1 (passed, CPU, 12 tests) covers it. Decoded exponents are bit-identical to the original bytes for
+the real geometry and two small ones, including NaN exponents (255) and forced fallbacks. A real-geometry
+expert forward into a 64-way softmax gives a **KL of exactly 0.0**. A format-22 image passes the reader's
+checks and its expert rule, and `to_mxfp4` gives back the original bytes.
+
+### 4.3 What it saves
+
+| | Per K = 2 step | At 225 GB/s `[ROOFLINE]` |
+|---|---:|---:|
+| Recipe `mxfp4`, trunk: 22.18 distinct × 28 layers × 138,496 B | 86.0 MB | **−0.38 ms** `[ROOFLINE]` |
+| Recipe `mxfp4`, trunk, K = 0: one row's 8.46 routes, all distinct, × 28 × 138,496 B | 32.8 MB | −0.15 ms |
+| Either recipe, drafter: 2 drafts × 10 routes × 138,496 B | 2.77 MB | −0.012 ms |
+| Artifact | +31,457,280 B per MoE layer (15 × 2 MiB) | recipe `mxfp4`: +0.91 GB for 29 layers |
+
+The reference's numbers against these:
+
+- **"−1.42 ms MTP-3"** is 2.8 times what its bytes allow at K = 3 (113.9 MB, 0.51 ms `[ROOFLINE]`). The
+  rest would be latency: dependent scale loads in the K loop. sparkplug's K08 has the same loads, one
+  `__ldg` of a scale byte per row and 32-column group (`expert_scale` in `kernels/k06_experts.cu`), so
+  part of that excess may exist here too `[UNVERIFIED]`.
+- **"0.78 GiB VRAM"** is the S2 tables of 28 layers (28 × 512 × 58,112 B = 0.776 GiB). Ours is larger
+  (0.85 GiB for 29 layers) because the record keeps the MXFP4 bytes for fallbacks and pages its tail.
+- **"564,224 routed expert rows"** is not this model's row count, 29 × 512 × (4,096 + 768) = 72.2 M.
+  The packable fraction is G-S2's to measure.
+- **"0.00000 KL"** is what exact exponents give. The reference's own table shows 0.00037 for "strict
+  BF16 + MXFP4-S2 + 3-tap", which must come from something other than the scales.
+
+## 5. L2 load hints
+
+### 5.1 What `sm_121a` accepts `[PTXAS]`
+
+`crates/sparkplug-dualstream/src/l2hint.rs` generates the load text. Every combination of width
+(128/256-bit), eviction (normal/first/last) and prefetch size (none/64/128/256 B) was assembled and
+disassembled:
+
+| PTX | SASS |
+|---|---|
+| `ld.global.nc.L1::no_allocate.L2::256B.v4.u32` | `LDG.E.NA.LTC256B.128.CONSTANT` (`LTC128B`, `LTC64B` likewise) |
+| `createpolicy.fractional.L2::evict_first.b64` + `….L2::cache_hint.L2::256B.v4.u32` | the policy built in a uniform register (`UMOV URn, 0x120`; 0x140 for evict-last), used as the load's `desc[URn]` |
+| `ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32` | `LDG.E.NA.EFL2.LTC256B.256.CONSTANT` (`ELL2`, `ENL2`) |
+| `….L2::evict_first.….v4.u32` | **rejected**: "requires '.v8.b32/.v4.b64' type" |
+
+On a 128-bit load, evict-first therefore needs a policy register. `blueprint/spk_l2hint.cuh` holds five
+helpers: `spk_ld_stream16`, `spk_ld_stream32`, `spk_ld_gather16`, `spk_ld_block16` and the experimental
+`spk_ld_keep16`, plus the two policy makers. Its strings are the generator's (a test fails if they
+drift). With `SPARKPLUG_CUDA_BIN` set, nvcc compiles the header for `sm_121a` and the SASS keeps every
+hint (G-L1, passed).
+
+### 5.2 Which access gets which hint
+
+`choose` picks the largest prefetch size that adds at most 3% DRAM traffic over 32-byte sectors,
+averaged over the run starts the alignment allows. It makes read-once streams of at least 4 MiB per step
+evict-first and everything else normal. Evict-last stays off: whether PTX evict-last needs the
+persisting-L2 carve-out on GB10 is `[UNVERIFIED]`.
+
+| Access at K = 2 | Run, alignment | Per step | Hint |
+|---|---|---:|---|
+| K03 weight tiles | whole tensor, 4 KiB | 2,086.6 MB | 256 B, evict-first |
+| W25 / MXFP4-S2 expert records | record (S2's shortest run: 768 B bases), 64 KiB / 256 B | 1,098.9 / 1,989.7 MB | 256 B, evict-first |
+| router gate, Q2 screen, GDP state, index-key scan | whole tensor | 88.1 / 251.7 / 25.2 / 7.4 MB | 256 B, evict-first |
+| head rescore tiles, embedding rows | 28,416 B / 6,144 B, self-aligned | 3.4 MB / 18 KB | 256 B, normal |
+| **DSA KV rows** | **528 B at a 528 B stride** | 30.3 MB | **sectors only** (64 B blocks: +6.1%; 256 B: +42%), evict-first |
+| activations | rows × 6,144 B | small, re-read | 256 B, normal |
+
+Use the hints for weights only. No kernel writes a weight, so these loads may be issued before
+`spk_pdl_wait()`. Activations keep their loads, after the wait.
+
+### 5.3 What it can gain
+
+The hints remove no bytes. At most they lift the streams from 225 to 233 GB/s: 4,049.7 MB ×
+(1/225 − 1/233) = **−0.62 ms per K = 2 step** `[ROOFLINE]`. That overlaps with §3.3, whose bound already
+counts 225 → 233 GB/s on the MoE blocks' bytes. Whether `.L2::256B` makes LPDDR5X requests more
+efficient on GB10, and whether 256-bit loads stream faster than 128-bit ones, is `[UNVERIFIED]`.
+
+## 6. Gates
+
+| Gate | Where | Passes when | Status |
+|---|---|---|---|
+| G-E1 | CPU | HF layout → `.splug` → loader → forward equals the forward on the HF values; the real headers match the inventory | **passed** |
+| G-E2 | GPU | the CUDA drafter (captures, fusion, MTP body) matches `forward.rs` bit for bit on the synthetic artifact | open |
+| G-E3 | GPU | on the bench prompt, with the INT4 and the BF16 `fc_3tap`: `E[L]`₂ beats the MTP head by ≥ 0.43%, and K = 3 beats the MTP head's K = 2 L1–L4 tok/s by ≥ 2% measured (the estimate is +1.9%) | open |
+| G-S1 | CPU | exponents bit-identical, KL exactly 0, `.splug` round trip | **passed** |
+| G-S2 | CPU | packable fraction over the real 29 × 512 MXFP4 experts (`PackStats`) ≥ 99.9% | open (needs the checkpoint, read-only) |
+| G-S3 | GPU | K08 with format 22 decodes the same exponents as `decode_exponents`; recipe `mxfp4` K = 2 step −0.19 ms or better (half the roofline) | open |
+| G-D1 | CPU | the split validates; every variant of §3.2 is caught | **passed** |
+| G-D2 | GPU | the dual-stream graph captures and instantiates, its outputs equal the one-stream graph's bit for bit, and the step is ≥ 2% faster after L4 and the hints; otherwise not built | open |
+| G-L1 | CPU | every generated form assembles; the SASS keeps the hint; the blueprint header compiles | **passed** |
+| G-L2 | GPU | per kernel (K03, K06/K08, K05, K13) A/B: ≥ 1% faster, else that kernel keeps plain loads | open |
+
+## 7. Order of work
+
+1. **G-S2 (CPU)**: run `PackStats` over the checkpoint's experts, read-only. It decides whether
+   MXFP4-S2 is worth a kernel.
+2. **L2 hints in K03 (GPU, G-L2)**: one kernel, one A/B, no format change. It is the cheapest
+   experiment and it calibrates §3's bound.
+3. **MXFP4-S2 in K08 (GPU, G-S3)**, for the drafter's experts and recipe `mxfp4`.
+4. **The 3-tap drafter (GPU, G-E2, G-E3)**: captures, fusion, loader. G-E3 decides K = 3.
+5. **Dual stream (GPU, G-D2)** last. Its gain overlaps with steps 2 and L4. It needs graphs on the c1
+   path, which exist since `c3bc99f`.
+
+## 8. CUDA patch blueprint (for the GPU worker, on main)
+
+### 8.1 Lanes in the runtime (`shim/rt.cpp`, `kernels/common.cuh`)
+
+- `SpkRt` gains `cudaStream_t side`, `uint32_t lane`, and a pool of `cudaEventDisableTiming` events. The
+  side stream is created `cudaStreamNonBlocking` at `spk_rt_create`.
+- `spk_launch_as` launches on `rt->lane ? rt->side : rt->stream`. A helper `spk_stream(rt)` returns the
+  same, and every launcher that names `rt->stream` directly takes it: K05's memset, and the `<<<…>>>`
+  launches of the lever and step-graph kernels.
+- New FFI: `spk_rt_fork(rt)` records an event on `stream` and makes `side` wait on it.
+  `spk_rt_lane(rt, l)` sets `lane`. `spk_rt_join(rt)` records on `side`, makes `stream` wait and sets
+  `lane = 0`. In a capture (`cudaStreamCaptureModeThreadLocal`), the fork's wait is what brings `side`
+  into the graph. Reusing a pool event is safe: a wait binds to its event's latest record, as the
+  validator assumes.
+- `SPARKPLUG_KERNEL_TRACE=1` synchronizes both streams after each launch, and `spk_rt_sync` waits on
+  both.
+
+### 8.2 The backend seam (`sparkplug-core/src/backend.rs`)
+
+`Backend` gains `fork`, `lane(side: bool)` and `join`, defaulting to no-ops. The CPU reference backend
+and the recording backends then run the program in issue order. Because the split is race-free, they
+compute the same values (§3.2). The CUDA backend maps the three calls to the FFI of §8.1. The step-graph
+glue (`step_graph/`) must record fork, lane and join wherever it records launches.
+
+### 8.3 The emission (`sparkplug-models/src/hybrid.rs`)
+
+Split `moe()` into `moe_routed` (K05, `latent_down`, K06/K08, `latent_up`) and `moe_shared`
+(`shared_w1`, `shared_w2 + lat_up`). In `trunk()`, for a MoE block in `Pass::Step` with dual stream on,
+the order becomes: K02 (mixer read ‖ shortcut read), `fork`, `lane(side)`, `moe_routed`, `lane(origin)`,
+the mixer, the FFN read, `shared_w1`, `join`, `shared_w2`. Prefill and the drafter's MoE stay on one
+stream. A test on main records the emitted launches and checks them against
+`sparkplug_dualstream::moe::blocks(…, Some(Split::DUAL))`, which names the same launches in the same
+order.
+
+### 8.4 Taps and fusion
+
+- **Scratch:** `hcat` `[m, 3·d]` BF16 and `h_fused` `[m, d]` BF16, with
+  `m = max(max_prefill_rows, max_step_rows)`. For four step rows that is 73,728 + 24,576 B.
+- **Captures:** a new K02 op bit `SPK_RN_TAP` (32) writes `u(out_a)` into the slot's third of each `hcat`
+  row in the same launch: blocks `taps[0] + 1` and `taps[1] + 1` (3 and 21) for slots 0 and 1, and the
+  final K02 (`fin`) for slot 2. The `u` arithmetic is `forward.rs::unit_rms_bf16`. With separate
+  capture and concatenation kernels the drafter adds four launches instead of one; the +0.084 ms of §2.5
+  counts four.
+- **Fusion:** K03 `fc_3tap` over `hcat` → `h_fused` with a new epilogue `SPK_EPI_ADD_ROUNDED_BF16`,
+  `y = bf16(bf16(acc) + add)`. The existing `SPK_EPI_ADD_BF16` rounds once, `bf16(acc + add)`, and would
+  differ from the reference in the last bit.
+- **Use:** every `mtp_append(…, b.fin, …)` (prefill, first token, decode window) passes `h_fused` when
+  the loader found `MtpTaps`. Chained drafts are unchanged.
+
+### 8.5 MXFP4-S2 in K08 (`kernels/k06_experts.cu`, where K06–K08 share `launch_experts<FMT>`)
+
+- **Constants:** `SPK_FMT_MXFP4_S2 = 22` in `include/sparkplug_cuda.h`, and its row in the constant
+  table of `build.rs`, which checks the header against `TensorFormat`.
+- **Dispatch:** a third `FMT` (`X_MXFP4_S2`) next to `X_W25` and `X_MXFP4`. Today the format
+  `SPK_REQUIRE` of `launch_experts` is what keeps a format-22 tensor out, so loading one before the
+  kernel exists fails at launch instead of decoding wrong. `levers/l4_fusion.rs::expand` sends every
+  expert format other than MXFP4 to the W25 decode, and needs the same third arm.
+- **Decode:** the codes and their offsets are identical, and `SpkWeight.aux` is the S2 offset. W1: one
+  `u64` load per row before the K loop replaces 24 scale bytes, and only fallback rows (bit 56) read
+  their bytes. W2: lane `l` loads its delta byte once, and the row's base is one byte. The decode must
+  equal `sparkplug_mxfp4s2::record::decode_exponents` (G-S3).
+
+### 8.6 L2 hints
+
+Include `blueprint/spk_l2hint.cuh` from `common.cuh`. Make the policy once per kernel, before
+`spk_pdl_wait()`. Weight loads in K03 (tile words), K05 (gate), K06/K08 (records) and K13 (Q2 screen)
+become `spk_ld_stream16`, and K12's KV rows `spk_ld_gather16`. Do one kernel at a time, each with its
+own A/B (G-L2).
+
+## 9. Considered options
+
+| Option | Why not |
+|---|---|
+| **3-tap drafter from the published stock file, INT4 `fc_3tap`, all trunk-paired rows, K = 3** | **chosen** |
+| BF16 `fc_3tap` | 56.6 MB instead of 16.4 MB per step (+0.18 ms `[ROOFLINE]`); kept as `Precision::Bf16` to measure the INT4 loss in G-E3 |
+| MXFP8 `fc_3tap` | 29.2 MB; only if INT4 loses acceptance and BF16 is too slow |
+| The Blackfrost file | trained against another checkpoint |
+| Train our own drafter on the W25 trunk | the right answer if G-E3 finds the stock file degraded by W25's hidden states; out of scope for CPU work |
+| **Two streams, routed path on the side, join before `shared_w2`** | **chosen** |
+| Router on a third stream | 195 µs against 203 µs `[MEASURED: M1_NOTES.md §5.2]`, for one more fork/join and a 3 MB kernel; after the two-stream split if G-D2 leaves room |
+| Overlap consecutive blocks | `xb`, the route buffers and `lat_up` are reused per block: the validator reports the races |
+| **MXFP4-S2 stored in the artifact (format 22)** | **chosen** |
+| Derive the S2 tables at load (the reference's "zero files") | 0.86 GB (29 × 512 × 58,112 B) allocated and computed at every start; breaks the zero-copy load of [ADR-002](ADR-002-gb10-unified-memory-mmap-format.md) and its checksums |
+| Replace the MXFP4 scale bytes with S2 only | not exact for rows with a span over 3 |
+| **Per-load PTX hints** | **chosen** |
+| `cudaAccessPolicyWindow` on graph kernel nodes | one window per node, coarser than a per-tensor choice; kept as a fallback if per-load hints show nothing |
+| `ld.global.cs` (also `LDG.E.EF` `[PTXAS]`) | evict-first without a policy register, but it leaves the read-only path |
+
+## 10. Consequences
+
+- Three CPU crates are the references a GPU kernel must reproduce. `sparkplug-eagle3`: architecture,
+  HF inventory, `.splug` mapping and loader, forward, budget (19 tests). `sparkplug-mxfp4s2`: packing,
+  record, budget (12). `sparkplug-dualstream`: IR, validator, MoE programs, L2 hints (13; two are gated
+  on `SPARKPLUG_CUDA_BIN`).
+- Additive codes: roles 0x0075 and 0x0076, and format 22 (an expert format, not tiled). The reader
+  treats format 22 as an expert format; `sparkplug_mxfp4s2::validate_desc` and `verify_record` add the
+  S2 checks, and the drafter loader calls both.
+- `sparkplug_format::image::ImageBuilder` writes small but complete `.splug` images (checksummed index,
+  aligned sections, blake3 digests) for tests and tools.
+- Artifact growth: 16.4 MB for the drafter's new tensors; +0.91 GB for format 22 on recipe `mxfp4`.
+- The drafter weights are under the Mistral 5 ecosystem licence. sparkplug converts a file the user
+  downloaded and ships none.
+- `[UNVERIFIED]`:
+  - the drafter's acceptance on sparkplug's W25 trunk and with an INT4 fusion;
+  - what CUDA 13 capture does with mixed PDL and event in-edges;
+  - two persistent streaming grids sharing SMs;
+  - the cost of a graph event edge;
+  - any effect of the L2 hints;
+  - the real packable fraction.
+
+## 11. Adversarial Q&A
+
+**1. `spark.cu` shows 132.6 tok/s with 2.25 bpw and the 3-tap drafter. You say 124.3 is the ceiling.
+Who is wrong?** Neither. The two numbers are for different engines and checkpoints. `v7-turbo` runs the
+Blackfrost fine-tune with its own drafter file, and adds LExI-3 expert reduction, an FP8 router, an
+8-route drafter MoE and a 65,536-token draft vocabulary. Its mean KL is 0.4495 and its PPL +47%. Expert
+reduction is lever L6's territory (SPEC.md §4.5): it changes output and would have to pass G-Q1 first.
+The reference's lossless preset with the same drafter runs at 104.5 tok/s, and its own drafter gain
+there is +6.6%.
+
+**2. The drafter claims +14.6% `E[L]`. Why do you get no gain at K = 2?** The claim is relative to the
+reference's MTP head, at K up to 5, on its held-out set. The file's own numbers give 2.055 at K = 2,
+which is sparkplug's live MTP figure, 2.054, though not on the same prompts. The gain grows with K, but
+so does the step (§2.5): K = 3 wins by about 2% `[ESTIMATE]` and K = 4 already loses some of it. G-E3
+measures both on our prompt; nothing here assumes the claim.
+
+**3. The validator reasons about bytes, not time. Could a graph still race?** A captured graph orders
+exactly what stream order and record → wait order, and that relation is the validator's. A race it
+cannot see is aliasing it was not told about. The scratch plan gives every MoE and mixer buffer its own
+allocation today; an arena that reuses bytes must declare its ranges in the IR.
+
+**4. The bound is 7.6% and M1 measured 6%. Why build the dual stream last?** Because the 7.6% is the
+whole gap between the step model and the roofline on those blocks. L4 removes launch gaps from the same
+gap, and the hints chase the same bandwidth. After both, the overlap may have under 2% left, and G-D2
+does not build it then. It is also the riskiest change: two streams, two persistent-grid
+co-residencies, new capture semantics.
+
+**5. MXFP4-S2's "0 KL": the reference's own table shows 0.00037.** sparkplug's claim is narrower and
+proven: the decoded exponents equal the original bytes for every row, fallbacks included, so K08
+receives identical weights. Whatever produced 0.00037 in the reference, it was not the packing.
+
+**6. What if the real checkpoint has many fallback rows?** The format stays exact; only the saving
+shrinks, linearly in the packed fraction. G-S2 measures that on CPU before any kernel work.
+
+**7. Why evict-first on weights the next step reads again?** A step streams 4 GB through a 24 MiB L2,
+so no weight line survives to the next step either way. Evict-first decides what else survives within
+this step: the activations, routes and control-block lines the next kernels read.
+
+**8. Why not take the reference kernels as they are?** Their buffers, kernel boundaries and rounding
+points are not sparkplug's. Two examples: the fusion's double rounding needs a new K03 epilogue, and
+the reference's tap 2 is unit-normalized at concatenation, not at capture. The CPU crates pin
+sparkplug's semantics, so a ported kernel can be checked against them.
