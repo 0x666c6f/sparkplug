@@ -43,6 +43,8 @@ enum { X_W25 = 0, X_MXFP4 = 1 };
 
 constexpr uint32_t kAbsent = 0x7FC5A17Eu; /* a NaN payload no computation produces */
 constexpr uint32_t kLineRows = 4;         /* rows of a window `k_expert_line` takes: 1 + K */
+constexpr uint32_t kLineAhead = 2;        /* code lines a warp of `k_expert_line` has in flight (1: +1%) */
+constexpr uint32_t kLineShare = 3;        /* routes of one expert a W1 item of a window takes */
 
 struct ExpP {
   const uint8_t* rec;      /* expert records */
@@ -554,7 +556,7 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
-/* W25, a decode window: a stage of an expert as whole lines, one route at a time.
+/* W25, a decode window: a stage of an expert as whole lines.
  *
  * A code line is 32 words; a word is 16 two-bit codes of one row, and four consecutive words are
  * one 64-column scale group, so a line is eight groups ("quads") in row-major order and lanes
@@ -572,14 +574,18 @@ __device__ __forceinline__ float warp_sum(float v) {
  * it by one shuffle. A diagonal lane adds its group sums per row (a line touches at most two rows,
  * since a row has at least eight groups) and a warp reduction closes each row into rs[row].
  *
- * STAGE 1: an item is one 64-row rotation block of W1 (a warp takes 16 rows), then
- * `clamped_relu2 · 0.25` and the rotation. STAGE 2: an item is 16 rows of W2 (a warp takes 4).
- * A persistent grid pulls (route, item) pairs. Shared, 4-byte words:
- * xs[8][k/16] | rs[OUT] | red[OUT] | pre[2·(maxg + 1)].
+ * STAGE 1: an item is one 64-row rotation block of W1 (a warp takes 16 rows) for up to EP routes
+ * of one expert (over a window, rows that chose it: EP = kLineShare), then `clamped_relu2 · 0.25`
+ * and the rotation per route. A line is loaded and its codes are decoded once for all of them;
+ * every route has its own activations, MMAs and sums, in the order a route alone has them, so each
+ * comes out bit for bit as it does alone. STAGE 2: an item is 16 rows of W2 (a warp takes 4) for one route:
+ * its activations are 8 KB a route, and staging several would cost the stage its occupancy.
+ * A persistent grid pulls (routes, item) pairs. Shared, 4-byte words:
+ * xs[EP][8][k/16] | rs[EP][OUT] | red[EP][OUT] | slots[EP] | pre[2·(maxg + 1)].
  *
  * The launcher checks what this relies on: records, their four parts and the tensor itself are
  * line-aligned, a row has at least eight groups, and a warp's rows end on a scale line. */
-template <int STAGE>
+template <int STAGE, uint32_t EP>
 __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
@@ -587,20 +593,21 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
   const uint32_t G = p.k / 64u, kw = p.k / 16u;
   uint32_t* xs = smem;
-  float* rs = (float*)(xs + 8u * kw);
-  float* red = rs + OUT;
-  uint32_t* pre = (uint32_t*)(red + OUT);
+  float* rs = (float*)(xs + EP * 8u * kw);
+  float* red = rs + EP * OUT;
+  uint32_t* slots = (uint32_t*)(red + EP * OUT);
+  uint32_t* pre = slots + EP;
   const uint32_t size = min((uint32_t)max(p.g_size[0], 0), p.maxg);
   const uint32_t subs = p.n / OUT;
 
   if (tid == 0) {
-    /* Items and entries before each group; every route is `subs` items. */
+    /* Items and entries before each group; every EP routes of a group are `subs` items. */
     uint32_t items = 0, entries = 0;
     for (uint32_t gi = 0; gi < size; gi++) {
       pre[2u * gi] = items;
       pre[2u * gi + 1u] = entries;
       const uint32_t c = min((uint32_t)max(p.g_count[gi], 0), p.slots - entries);
-      items += c * subs;
+      items += (c + EP - 1u) / EP * subs;
       entries += c;
     }
     pre[2u * size] = items;
@@ -633,80 +640,125 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
       }
     }
     const uint32_t local = item - pre[2u * gi], sub = local % subs;
-    const uint32_t ent = pre[2u * gi + 1u] + local / subs;
+    const uint32_t ent0 = pre[2u * gi + 1u] + local / subs * EP;
+    const uint32_t n_ent = min(EP, pre[2u * gi + 3u] - ent0);
     const uint32_t e = (uint32_t)p.g_expert[gi];
-    const uint32_t t = (uint32_t)p.g_token[ent], s = (uint32_t)p.g_slot[ent];
-    if (e >= p.n_experts || t >= p.rows || s >= p.top_k) continue;
+    if (e >= p.n_experts) continue;
+    /* The item's routes, in their order in the group; a route out of range is left out, as it
+     * was when every route was an item. */
+    uint32_t live = 0u;
+#pragma unroll
+    for (uint32_t j = 0; j < EP; j++) {
+      if (j < n_ent) {
+        const uint32_t t = (uint32_t)p.g_token[ent0 + j], s = (uint32_t)p.g_slot[ent0 + j];
+        if (t < p.rows && s < p.top_k) live |= 1u << j;
+      }
+    }
+    if (!live) continue;
     const uint8_t* rec = p.rec + (uint64_t)e * p.stride;
-    const uint64_t slot = (uint64_t)t * p.top_k + s;
     const uint32_t r_a = sub * OUT + warp * RW;
     const uint32_t* cl = (const uint32_t*)(rec + p.off_codes + (uint64_t)r_a * (p.k / 4u));
     const uint32_t* sl = (const uint32_t*)(rec + p.off_scales + (uint64_t)r_a * G * 2u);
-    /* The warp's first code line and scale line are on their way while the block stages the
-     * activations, and each later line while the one before it is consumed: a line's arithmetic
-     * takes about as long as its load, and the two overlap only if the load is issued first. */
-    uint32_t wn = cl[lane], sn = sl[lane];
-    const uint32_t* x32 = (const uint32_t*)(p.x + (STAGE == 1 ? (uint64_t)t : slot) * p.k);
-    for (uint32_t i = tid; i < p.k / 2u; i += 128u) xs[(i & 7u) * kw + (i >> 3)] = x32[i];
+    /* The warp's first code lines and scale line are on their way while the block stages the
+     * activations, and each later line kLineAhead lines before it is consumed. */
+    uint32_t ahead[kLineAhead];
+#pragma unroll
+    for (uint32_t d = 0; d < kLineAhead; d++) ahead[d] = d < nl ? cl[d * 32u + lane] : 0u;
+    uint32_t sn = sl[lane];
+#pragma unroll
+    for (uint32_t j = 0; j < EP; j++) {
+      if ((live >> j) & 1u) {
+        const uint64_t slot = (uint64_t)p.g_token[ent0 + j] * p.top_k + (uint32_t)p.g_slot[ent0 + j];
+        const uint32_t* x32 = (const uint32_t*)(p.x + (STAGE == 1 ? (uint64_t)p.g_token[ent0 + j] : slot) * p.k);
+        uint32_t* xj = xs + j * 8u * kw;
+        for (uint32_t i = tid; i < p.k / 2u; i += 128u) xj[(i & 7u) * kw + (i >> 3)] = x32[i];
+        if (tid == 0) slots[j] = (uint32_t)slot;
+      }
+    }
     __syncthreads();
 
-    float* mine = rs + warp * RW;
     uint32_t sreg = 0u, g0 = 0u, row0 = 0u; /* the line's first quad is group g0 of row r_a + row0 */
-    float acc0 = 0.0f, acc1 = 0.0f;         /* the lane's share of rows row0 and row0 + 1 */
+    float acc0[EP], acc1[EP];               /* a route's share of rows row0 and row0 + 1 */
+#pragma unroll
+    for (uint32_t j = 0; j < EP; j++) acc0[j] = acc1[j] = 0.0f;
     for (uint32_t li = 0; li < nl; li++) {
       if ((li & 7u) == 0u) {
         sreg = sn;
         if (li + 8u < nl) sn = sl[((li >> 3) + 1u) * 32u + lane];
       }
-      const uint32_t w = wn;
-      if (li + 1u < nl) wn = cl[(li + 1u) * 32u + lane];
+      const uint32_t w = ahead[0];
+#pragma unroll
+      for (uint32_t d = 0; d + 1u < kLineAhead; d++) ahead[d] = ahead[d + 1u];
+      ahead[kLineAhead - 1u] = li + kLineAhead < nl ? cl[(li + kLineAhead) * 32u + lane] : 0u;
       uint32_t gq = g0 + q, rq = row0;
       if (gq >= G) {
         gq -= G;
         rq++;
       }
       const uint32_t wr = gq * 4u + tq; /* the word's place in its row: columns 16·wr … 16·wr + 15 */
-      float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      uint32_t a_lo[4], a_hi[4];
 #pragma unroll
       for (uint32_t u = 0; u < 4u; u++) {
         const uint32_t sh = w >> (2u * u);
-        const uint32_t a[4] = {w25_pair(sh & 0x0303u), 0u, w25_pair((sh >> 16) & 0x0303u), 0u};
-        const uint32_t b[2] = {xs[u * kw + wr], xs[(4u + u) * kw + wr]};
-        mma_m16n8k16(c, a, b);
+        a_lo[u] = w25_pair(sh & 0x0303u);
+        a_hi[u] = w25_pair((sh >> 16) & 0x0303u);
       }
       const uint32_t sw = __shfl_sync(0xFFFFFFFFu, sreg, 4u * (li & 7u) + (q >> 1));
       const float sc = f16_to_f32((uint16_t)((q & 1u) ? sw >> 16 : sw));
-      const float v = diag ? sc * ((q & 1u) ? c[1] : c[0]) : 0.0f;
-      if (rq == row0) {
-        acc0 += v;
-      } else {
-        acc1 += v;
+#pragma unroll
+      for (uint32_t j = 0; j < EP; j++) {
+        if ((live >> j) & 1u) {
+          const uint32_t* xj = xs + j * 8u * kw;
+          float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+          for (uint32_t u = 0; u < 4u; u++) {
+            const uint32_t a[4] = {a_lo[u], 0u, a_hi[u], 0u};
+            const uint32_t b[2] = {xj[u * kw + wr], xj[(4u + u) * kw + wr]};
+            mma_m16n8k16(c, a, b);
+          }
+          const float v = diag ? sc * ((q & 1u) ? c[1] : c[0]) : 0.0f;
+          if (rq == row0) {
+            acc0[j] += v;
+          } else {
+            acc1[j] += v;
+          }
+        }
       }
       g0 += 8u;
-      if (g0 >= G) { /* row0 is complete: the warp's sum, then the next row takes its place */
-        const float sum = warp_sum(acc0);
-        if (lane == 0) mine[row0] = sum;
-        acc0 = acc1;
-        acc1 = 0.0f;
+      if (g0 >= G) { /* row0 is complete: the warp's sums, then the next row takes its place */
+#pragma unroll
+        for (uint32_t j = 0; j < EP; j++) {
+          if ((live >> j) & 1u) {
+            const float sum = warp_sum(acc0[j]);
+            if (lane == 0) rs[j * OUT + warp * RW + row0] = sum;
+          }
+          acc0[j] = acc1[j];
+          acc1[j] = 0.0f;
+        }
         g0 -= G;
         row0++;
       }
     }
     __syncthreads();
     if (STAGE == 1) {
-      if (tid < OUT) red[tid] = clamped_relu2_f32(rs[tid], p.clamp) * 0.25f;
+      for (uint32_t i = tid; i < EP * OUT; i += 128u) {
+        if ((live >> (i / OUT)) & 1u) red[i] = clamped_relu2_f32(rs[i], p.clamp) * 0.25f;
+      }
       __syncthreads();
-      if (tid < OUT) {
+      for (uint32_t i = tid; i < EP * OUT; i += 128u) {
+        const uint32_t j = i / OUT, o = i % OUT;
+        if (!((live >> j) & 1u)) continue;
         /* numerics::wht64_rotate: H(sign ⊙ v) / 8 over the block's 64 rows. */
+        const float* rj = red + j * OUT;
         float acc = 0.0f;
-        for (uint32_t i = 0; i < 64u; i++) {
-          const uint32_t neg = (uint32_t)((p.wht_mask >> i) & 1ull) ^ (uint32_t)(__popc(i & tid) & 1);
-          acc += neg ? -red[i] : red[i];
+        for (uint32_t r = 0; r < 64u; r++) {
+          const uint32_t neg = (uint32_t)((p.wht_mask >> r) & 1ull) ^ (uint32_t)(__popc(r & o) & 1);
+          acc += neg ? -rj[r] : rj[r];
         }
-        p.h[slot * p.n + sub * OUT + tid] = f32_to_f16(acc * 0.125f);
+        p.h[(uint64_t)slots[j] * p.n + sub * OUT + o] = f32_to_f16(acc * 0.125f);
       }
     } else if (tid < OUT) {
-      p.y[slot * p.n + sub * OUT + tid] = rs[tid] * p.g_weight[ent] * 4.0f;
+      p.y[(uint64_t)slots[0] * p.n + sub * OUT + tid] = rs[tid] * p.g_weight[ent0] * 4.0f;
     }
     __syncthreads();
   }
@@ -773,15 +825,16 @@ SpkStatus launch_stage(SpkRt* rt, const ExpP& p, const char* what) {
   return spk_launched(rt, STAGE == 1 ? "expert W1" : "expert W2");
 }
 
-template <int STAGE>
-SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
+template <int STAGE, uint32_t EP>
+SpkStatus launch_line_ep(SpkRt* rt, const ExpP& p) {
   constexpr uint32_t OUT = STAGE == 1 ? 64u : 16u;
   const uint64_t worst = (uint64_t)p.rows * p.top_k * (p.n / OUT);
-  const uint32_t smem = 4u * (p.k / 2u + 2u * OUT + 2u * (p.maxg + 1u));
-  /* One item per block when the device holds them: an SM of the GB10 takes twelve 128-thread
-   * blocks of this kernel (1,536 threads at 42 registers) as far as 100 KB of shared memory go. */
-  const uint32_t by_smem = 100u * 1024u / (smem + 1024u);
-  const uint32_t cap = (uint32_t)rt->sm_count * (by_smem < 12u ? (by_smem > 0u ? by_smem : 1u) : 12u);
+  const uint32_t smem = 4u * (EP * (p.k / 2u + 2u * OUT) + EP + 2u * (p.maxg + 1u));
+  /* One item per block when the device holds them, and no more blocks than it holds at once:
+   * a block placed only when another has left takes its rounds after everyone else's. */
+  int per_sm = 0;
+  SPK_CUDA(rt, cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_expert_line<STAGE, EP>, 128, smem));
+  const uint32_t cap = (uint32_t)rt->sm_count * (uint32_t)(per_sm > 0 ? per_sm : 1);
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
   /* A window of several rows is not a dependent launch (spk_launch_alone): its items take more
    * than one round, W2 wants all ten of its blocks on every SM, and when they were placed while
@@ -789,11 +842,24 @@ SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
    * instead of 262 µs at three rows. Over a K = 2 step the two line stages are 0.16 ms shorter
    * this way. One row is one round and stays dependent: placed early it saves 1.4 µs a call. */
   if (p.rows > 1u) {
-    spk_launch_alone(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
+    spk_launch_alone(rt, k_expert_line<STAGE, EP>, blocks, 128, smem, p);
   } else {
-    spk_launch(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
+    spk_launch(rt, k_expert_line<STAGE, EP>, blocks, 128, smem, p);
   }
   return spk_launched(rt, STAGE == 1 ? "expert W1 lines" : "expert W2 lines");
+}
+
+/* W1 over a window takes up to three routes of an expert in one item — the rows of a K = 2 window
+ * that chose it share its lines. One row, and W2, take one route an item: such a block holds 55
+ * registers, not 40 (9 blocks an SM, not 12), and a row alone has no route to share. Three rows of
+ * eight routes whose experts number 20 (18, 14, 8): 188.2 µs a call against 196.7 (183.1, 173.6,
+ * 145.3) one route an item; 216 µs either way when no expert is shared. */
+template <int STAGE>
+SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
+  if constexpr (STAGE == 1) {
+    if (p.rows > 1u) return launch_line_ep<STAGE, kLineShare>(rt, p);
+  }
+  return launch_line_ep<STAGE, 1u>(rt, p);
 }
 
 constexpr uint32_t kXgSmemLimit = 98304;

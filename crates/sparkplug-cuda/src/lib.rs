@@ -116,7 +116,19 @@ impl CudaBackend {
             K::LinearDecode(a) | K::LinearPrefill(a) => {
                 (a.w.bytes, Some(format!("{fam} fmt{} [{}x{}] rows {} epi {}", a.w.format, a.w.n, a.w.k, a.rows, a.epilogue)))
             }
-            K::HeadScreen(a) => (a.head.bytes, Some(format!("{fam} fmt{} [{}x{}] rows {}", a.head.format, a.head.n, a.head.k, a.rows))),
+            // A screen streams its Q2 copy (the rescore's candidate rows, a fraction of a megabyte,
+            // are not counted); the full head, or the audit's full pass besides, the INT4 head.
+            K::HeadScreen(a) => {
+                use sparkplug_core::backend::{SPK_HEAD_FULL, SPK_HEAD_SCREEN};
+                let (full, screen) = (a.ops & SPK_HEAD_FULL != 0, a.ops & SPK_HEAD_SCREEN != 0);
+                let bytes = if full { a.head.bytes } else { 0 } + if screen { a.q2_codes.bytes + a.q2_params.bytes } else { 0 };
+                let what = match (full, screen) {
+                    (true, true) => "full + q2 screen",
+                    (false, true) => "q2 screen",
+                    _ => "full",
+                };
+                (bytes, Some(format!("{fam} {what} fmt{} [{}x{}] rows {}", a.head.format, a.head.n, a.head.k, a.rows)))
+            }
             K::W25Decode(a) | K::W25Prefill(a) | K::Mxfp4Moe(a) => {
                 // One record per group of routes: the Groups record starts with the group count.
                 let mut n = [0u8; 4];

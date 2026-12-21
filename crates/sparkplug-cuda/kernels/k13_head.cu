@@ -1,9 +1,11 @@
-/* K13 head_screen — the LM head (CUDA_KERNELS.md K13). M1 implements the exact path: the full
- * INT4-g32 head as one weight-stationary K03 launch storing FP32 logits, then `k_head_post`, which
- * raises NUMERIC_FAULT on a non-finite logit and, on request, takes the argmax.
- * The Q2 screen and the rescore (SCREEN, RESCORE) are M2 work and report SPK_E_UNSUPPORTED.
+/* K13 head_screen — the LM head (CUDA_KERNELS.md K13). The exact path: the full INT4-g32 head as
+ * one weight-stationary K03 launch storing FP32 logits, then `k_head_post`, which raises
+ * NUMERIC_FAULT on a non-finite logit and, on request, takes the argmax. The Q2 screen and its
+ * exact rescore (SCREEN, RESCORE): k13_screen.cu, after the full head when both are asked for (the
+ * audit). A screen call tagged SPK_M2_HEAD_DRAFT is L1's (spk_m2_draft_head_screen).
  */
 #include "argmax.cuh"
+#include "sparkplug_m2.h"
 
 namespace {
 
@@ -32,8 +34,9 @@ __global__ void __launch_bounds__(1024) k_head_post(const float* logits, uint32_
 
 extern "C" SpkStatus spk_k_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   SPK_ARGS(rt, a, "K13");
-  if (a->ops & (SPK_HEAD_SCREEN | SPK_HEAD_RESCORE)) return spk_fail(rt, SPK_E_UNSUPPORTED, "K13: the Q2 screen and rescore are not implemented (M2)");
-  if (!(a->ops & SPK_HEAD_FULL)) return SPK_OK;
+  const bool screen = (a->ops & (SPK_HEAD_SCREEN | SPK_HEAD_RESCORE)) != 0;
+  if (screen && a->reserved == SPK_M2_HEAD_DRAFT) return spk_m2_draft_head_screen(rt, a);
+  if (!(a->ops & SPK_HEAD_FULL)) return screen ? spk_head_q2_screen(rt, a) : SPK_OK;
   if (!a->logits) return spk_fail(rt, SPK_E_UNSUPPORTED, "K13: the full head needs a logits buffer");
   const bool argmax = (a->ops & SPK_HEAD_ARGMAX) != 0;
   SPK_REQUIRE(rt, !argmax || a->argmax_out, "K13: ARGMAX without an output");
@@ -54,5 +57,5 @@ extern "C" SpkStatus spk_k_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
     spk_launch(rt, k_head_post, blocks, 1024, 0, (const float*)a->logits, a->head.n, a->rows, a->row_sel, argmax ? a->shortlist : nullptr, argmax ? a->argmax_out : nullptr, a->ctl);
     SPK_TRY(spk_launched(rt, "K13 head_post"));
   }
-  return SPK_OK;
+  return screen ? spk_head_q2_screen(rt, a) : SPK_OK;
 }

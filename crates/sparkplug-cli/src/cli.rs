@@ -208,6 +208,10 @@ pub struct EngineArgs {
     pub no_router_pruning: bool,
     #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN")]
     pub no_head_screen: bool,
+    /// Audit every N-th screened step against the full head (0: never); a step that disagrees is
+    /// finished from the full logits and counted as a host step.
+    #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = 0)]
+    pub head_audit: u32,
     /// Step programs as replayed CUDA graphs, or (`none`) launched kernel by kernel.
     #[arg(long, env = "SPARKPLUG_PRECAPTURE", default_value = "default")]
     pub precapture: PrecaptureArg,

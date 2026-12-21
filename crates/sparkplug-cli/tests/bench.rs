@@ -323,6 +323,8 @@ fn bench_exactness_compares_k2_with_k0_token_for_token() {
     assert_eq!((r["differing_prompts"].as_u64(), r["tokens_compared"].as_u64(), r["k"].as_u64()), (Some(0), Some(72), Some(2)));
     assert_eq!(r["prompts"].as_array().unwrap().len(), 3);
     assert!(r["prompts"].as_array().unwrap().iter().all(|p| p["identical"] == true && p["tokens"] == 24), "{}", r["prompts"]);
+    // The gate's protocol runs the full head, and the report's configuration says so.
+    assert_eq!(r["config"]["engine"]["no_head_screen"], true, "{}", r["config"]);
     // Three prompts on the reference backend are not the gate's protocol: reported, not judged.
     let g = gate(&r, "G-X1");
     assert_eq!(g["verdict"], "not_judged");

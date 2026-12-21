@@ -52,6 +52,8 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         e.router_cum_mass.to_string(),
         "--precapture".into(),
         name(&|| e.precapture.to_possible_value()),
+        "--head-audit".into(),
+        e.head_audit.to_string(),
     ];
     if !e.router_unpruned_blocks.is_empty() {
         v.extend(["--router-unpruned-blocks".into(), e.router_unpruned_blocks.iter().map(u16::to_string).collect::<Vec<_>>().join(",")]);

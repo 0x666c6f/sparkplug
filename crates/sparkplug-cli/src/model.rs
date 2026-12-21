@@ -348,6 +348,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         ..Default::default()
     };
     cfg.head.screen = !e.no_head_screen;
+    cfg.head.audit_every = e.head_audit;
     cfg.precapture = match e.precapture {
         crate::cli::PrecaptureArg::Default => sparkplug_core::engine::Precapture::Default,
         crate::cli::PrecaptureArg::All => sparkplug_core::engine::Precapture::All,

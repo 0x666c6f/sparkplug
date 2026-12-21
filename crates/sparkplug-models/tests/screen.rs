@@ -153,6 +153,55 @@ fn q4_an_overflowing_screen_falls_back_to_the_full_head() {
     assert_eq!(tight.engine.telemetry().head_fallbacks(HeadFallback::Overflow), 0);
 }
 
+/// Q-4b: an overflow redoes a step only when it is in a row the step emits. A hook makes the last
+/// row of every screened window overflow (its candidate list padded to `cap` with logits no draw
+/// keeps, so what K14 samples is unchanged): with every first draft wrong the step commits row 0
+/// and stands; with every draft right it emits that row and is redone from the full head. The
+/// tokens are the full head's either way.
+#[test]
+fn q4b_an_overflow_in_a_row_the_step_does_not_emit_does_not_redo_it() {
+    use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, CTL_SCREEN_OVERFLOW, SPK_HEAD_RESCORE};
+    use sparkplug_core::testing::AfterLaunch;
+    let full = rig();
+    let prompt = long_prompt(&full, 30);
+    let want = emitted_tokens(&full.run(fixed(&prompt, 40)));
+    let cap = 64u32;
+    for (pattern, redone) in [(&[[Wrong, Right]][..], false), (ALL_RIGHT, true)] {
+        let script = DraftScript::default();
+        let mut inner = script.hook();
+        let after: AfterLaunch = Box::new(move |call: &KernelCall<'_>, b: &mut dyn Backend| {
+            inner(call, b);
+            let KernelCall::HeadScreen(a) = call else { return };
+            if a.ops & SPK_HEAD_RESCORE == 0 || a.ctl == 0 || a.rows < 2 {
+                return;
+            }
+            let mut bytes = [0u8; SpkStepCtl::BYTES];
+            b.read(a.ctl, &mut bytes).unwrap();
+            let mut ctl = SpkStepCtl::from_bytes(&bytes);
+            let r = a.rows as usize - 1;
+            let n = ctl.cand_count[r];
+            for i in n..cap {
+                let at = (r as u64 * cap as u64 + i as u64) * 4;
+                b.write(a.cand_ids + at, &i.to_le_bytes()).unwrap();
+                b.write(a.cand_logits + at, &(-1.0e4f32).to_le_bytes()).unwrap();
+            }
+            ctl.cand_count[r] = cap;
+            ctl.flags_out |= CTL_SCREEN_OVERFLOW;
+            b.write(a.ctl, &ctl.to_bytes()).unwrap();
+        });
+        let r = rig_with(RigOptions { default_k: 2, head: screen(1.0, cap, 0), after: Some(after), ..Default::default() });
+        script.set(prompt.len(), &want, pattern);
+        let ev = r.run(fixed(&prompt, 40));
+        assert_eq!(emitted_tokens(&ev), want, "drafts {pattern:?}");
+        let fallbacks = r.engine.telemetry().head_fallbacks(HeadFallback::Overflow);
+        if redone {
+            assert!(fallbacks > 0, "an overflow in an emitted row must redo the step");
+        } else {
+            assert_eq!(fallbacks, 0, "an overflow after the commit row must not redo the step");
+        }
+    }
+}
+
 /// Q-5: the audit. A screen that keeps only the 16 best approximate logits loses the full head's
 /// token now and then; audited at every step, each loss is found, counted, and the step
 /// finished from the full logits the audit already has — the tokens are the full head's again.

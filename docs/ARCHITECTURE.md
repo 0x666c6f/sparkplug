@@ -343,8 +343,10 @@ Both draw the uniform variate for position `p` from Philox4x32-10 keyed by the r
 As built (M2): the engine picks `GraphSampler` when it `supports` the request and either the request
 is greedy or the backend's K14 draws (`DeviceCaps.in_graph_stochastic`: the reference backend and,
 since M2, CUDA). K14 draws from the screen's candidates or from the full logits, the first token
-included, so one thing is the host's for a request K14 samples: a step whose screen overflowed or
-failed its audit, or whose draw kept more tokens than K14's working set holds
+included, so one thing is the host's for a request K14 samples: a step whose screen overflowed in a
+row the step emits (rows `0 ..= commit_row`: a row after the first rejected draft emits nothing; on the
+device, [M2_NOTES.md](M2_NOTES.md) §8) or failed its audit, or whose draw kept more tokens than K14's
+working set holds
 ([CUDA_KERNELS.md](CUDA_KERNELS.md) K14). It uses `sampler::sample_logits` with the request's
 parameters, seed and positions ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.5); the weights of both sites
 come from one `numerics::exp64`, so they draw the same token from the same logits.

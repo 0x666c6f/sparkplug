@@ -424,6 +424,8 @@ impl ModelArch for HybridArch {
         if self.screen {
             add("cand_ids", step_rows * SCREEN_CAP as u64 * 4);
             add("cand_logits", step_rows * SCREEN_CAP as u64 * F32);
+            // The screen's approximate logits: a device ranks them in memory (k13_screen.cu).
+            add("approx", step_rows * d.vocab as u64 * F32);
         }
         if let Some(mtp) = self.mtp {
             // One row each: the commit row's residual and block input, a draft pass's output, and
@@ -586,6 +588,7 @@ impl ModelArch for HybridArch {
             sampled: s("sampled")?,
             cand_ids: opt("cand_ids"),
             cand_logits: opt("cand_logits"),
+            approx: opt("approx"),
             step_rows: scratch.buffers.get("logits").map(|b| (b.bytes / (self.dims.vocab as u64 * F32)) as u32).unwrap_or(1),
             mtp_row: opt("mtp_row"),
             mtp_logits: opt("mtp_logits"),
@@ -749,6 +752,8 @@ struct Bufs {
     sampled: Dev,
     cand_ids: Dev,
     cand_logits: Dev,
+    /// The screen's approximate logits, `[step_rows, vocab]` f32.
+    approx: Dev,
     /// Rows `logits` and the candidate buffers hold: the largest window.
     step_rows: u32,
     /// Five rows: the commit row's residual after attention, its block input, a draft pass's
@@ -1215,7 +1220,7 @@ impl BoundHybrid {
                 return Err(ArchError::Unsupported("the Q2 screen is not enabled".into()));
             };
             a.ops |= SPK_HEAD_SCREEN | SPK_HEAD_RESCORE;
-            (a.q2_codes, a.q2_params, a.cand_ids, a.cand_logits) = (codes, params, b.cand_ids, b.cand_logits);
+            (a.q2_codes, a.q2_params, a.cand_ids, a.cand_logits, a.approx) = (codes, params, b.cand_ids, b.cand_logits, b.approx);
             (a.margin, a.cap, a.min_rank) = (s.margin, s.cap, SCREEN_MIN_RANK);
         }
         sink.launch(&KernelCall::HeadScreen(&a))?;

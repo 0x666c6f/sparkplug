@@ -23,6 +23,9 @@ struct SpkRt {
    * SPK_PICK_PARTS slices for each of SPK_PICK_ROWS rows. Device memory; only K14 launches on
    * rt->stream touch it, one after the other. */
   void*        pick_parts;
+  /* K13's screen of the main head (k13_screen.cu): block maxima, counts and the rows a call
+   * passes between its launches. Device memory, SPK_SCREEN_SCRATCH_BYTES. */
+  void*        screen_scratch;
   char         err[512];
   /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
   int          tracing, trace_n;
@@ -38,6 +41,9 @@ struct SpkRt {
 
 #define SPK_PICK_PARTS 64
 #define SPK_PICK_ROWS 8
+#define SPK_SCREEN_MAX_BLOCKS 1024 /* screen blocks of 64 tiles: heads up to 1,048,576 rows */
+#define SPK_SCREEN_TMAX 4096       /* rows >= the collect bound one call keeps per activation row */
+#define SPK_SCREEN_SCRATCH_BYTES (160u * 1024u)
 
 /* Records a formatted message in rt->err and returns `st` (rt may be NULL). */
 SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) __attribute__((format(printf, 3, 4)));

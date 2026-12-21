@@ -342,6 +342,20 @@ compute-bound, not memory-bound (M1_NOTES §5.2.6). The line kernel needs line-a
 at least eight groups and warps that end on a scale line; anything else, M > 1 and MXFP4 take
 `k_expert<FMT, STAGE, NB>`, the m16 layout with decode in registers.
 
+**As built (M2, device).** `k_expert_line` also takes a decode window of up to `kLineRows` = 4 rows
+(2c31827). Its rounds are of equal width, and a window launches without programmatic dependence
+(e8a2f2a, 31ab062; [M2_NOTES.md](M2_NOTES.md) §7). In W1 an item of a window takes up to `kLineShare` = 3
+routes of one expert (390dc3a). Each code line is loaded and decoded into A fragments once. Every route
+keeps its own activations, MMAs and sums, so each row is bit for bit the row alone. W2 and one-row calls
+take one route an item, because a sharing block holds 55 registers, not 40. The grid is what the device
+holds at once (`cudaOccupancyMaxActiveBlocksPerMultiprocessor`): at one row, 576 blocks for W1 and 480
+for W2. Each warp keeps two code lines in flight. Measured with a sync per launch on 390dc3a:
+
+- K = 0, the bench prompt: 91.7 µs and 158.7 GB/s a call;
+- K = 2, the baseline's c1 prompt, three rows: 201.2 µs and 169.5 GB/s.
+
+MXFP4 (K08, the drafter) still takes `k_expert`.
+
 ### K07 `w25_prefill`
 
 A port of `grouped_mm<Down, Tiles>` `[WT:w25/prefill.cuh]`: per 64-column step, stage inputs with 16-byte
@@ -573,6 +587,29 @@ whose screen overflowed. The draft head is `FULL | ARGMAX` on one row through th
 control block, with `argmax_out = &ctl->window_ids[1 + j]`. The engine finishes a step whose screen
 overflowed, and a step whose audit disagreed, from the full logits on the host; both are counted in
 `sparkplug_head_screen_fallback_total` (`reason="overflow"`, `reason="audit"`).
+
+**As built (M2, device).** `kernels/k13_screen.cu`, `spk_head_q2_screen`. All three forms run on the
+GB10 (`DeviceCaps.head_screen`), and K13 computes what the reference computes: `approx` bit for bit,
+the candidate ids and `ctl` byte for byte, and the candidates' logits bit for bit those of the full head
+(`tests/head_screen.rs`). Four launches:
+
+| Launch | Does | Grid |
+|---|---|---|
+| `k_head_screen` | `approx` of every row: the 4 FP16 values of a row and group from `q2_half` and `q2_decode`'s multiply-then-add, times the FP32 activation staged in shared memory, one `fmaf` chain per (row, activation row) in column order from −0.0 (the reference's sequential sum); the block maxima | ⌈tiles / 64⌉ × 512, two blocks per SM; the next group's weights prefetched in registers |
+| `k_head_collect` | per row: best = the largest block maximum, the `min_rank`-th largest block maximum bounds the rank floor from below; appends every row with `approx ≥ min(best − margin, that bound)` | (16, rows) × 1024 |
+| `k_head_order` | sorts the appended rows by (approx descending, id ascending) — a bitonic sort in shared memory for up to 4,096, otherwise a bisection for the cut and a sort of what is above it — and keeps the reference's candidates: the first `min_rank`, then all with `approx ≥ best − margin`; cut to `cap` with `SCREEN_OVERFLOW` | rows × 1024 |
+| rescore | exact logits of the candidates: the L1 rescore kernels, moved to `kernels/head_rescore.cuh` and shared | as L1 |
+
+Per call at the LM head's shape, 16 candidates, the device to itself: 1.21 ms for one row and 1.25 ms
+for three, against 2.16 / 2.19 ms for `head_int4_full` (`time_the_head_screen`, ignored timing aid).
+The screen streams the 251.7 MB at about 201 GB/s. A NaN activation is a `NUMERIC_FAULT`, as is a
+non-finite exact logit.
+
+**Overflow is judged per row.** The engine finishes a step from the full head only if a row it *emits*
+overflowed: rows `0 ..= commit_row` (`Runner::overflow_is_emitted`). A window row after the first
+rejected draft emits nothing, so its candidates cannot change a token. K14 cannot overflow on candidates
+either, because `cap ≤ 512 < SPK_SV_KEEP_MAX`. On the baseline's c1 prompt at K = 2 every overflow seen
+was in row 2 of a window whose commit row was 1, so the rule removed every fallback there.
 
 ### K14 `sample_verify`
 

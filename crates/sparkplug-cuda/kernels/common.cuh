@@ -156,6 +156,9 @@ static inline void spk_launch_alone(SpkRt* rt, void (*kernel)(KArgs...), dim3 gr
 /* The dense linear launch shared by K03, K04 and the full head of K13 (k03_linear.cu). */
 SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what);
 
+/* K13's Q2 screen and exact rescore, SPK_HEAD_SCREEN | SPK_HEAD_RESCORE (k13_screen.cu). */
+SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a);
+
 /* The last stage of K06–K08 (k06_experts.cu `k_expert_reduce`), shared with L2: zero-fills the
  * slots of a->y still marked absent by the W1 stage, then, unless a->flags bit 0, writes
  * a->out[row] = RMSNorm(Σ_slots y) with a->latent_norm_weight and a->eps; a->rows blocks. The

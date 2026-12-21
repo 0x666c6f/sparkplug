@@ -207,6 +207,89 @@ fn records_off_a_line_boundary_take_the_general_kernel_and_meet_the_reference() 
     run(64, &ROUTES, 1);
 }
 
+/// Routes (token, expert, slot, weight) of a window whose rows share experts: expert 3 is every
+/// row's, expert 7 two rows', one row keeps only three routes (the rest of its slots pruned), and an
+/// expert is routed by the last row alone.
+fn shared_routes(rows: u32) -> Vec<(u32, u32, u32, f32)> {
+    let mut routes = vec![];
+    for t in 0..rows {
+        let mut mine: Vec<u32> = vec![3, (t * 5 + 1) % EXPERTS as u32, 7 + (t % 2) * 3, (t + 9) % EXPERTS as u32];
+        if t != 1 {
+            mine.extend([0, 11, 5 + t % 3]);
+        }
+        mine.dedup();
+        let mut seen = vec![];
+        for (s, e) in mine.into_iter().enumerate() {
+            if !seen.contains(&e) {
+                seen.push(e);
+                routes.push((t, e, (s as u32 * 3 + t) % TOP_K, 0.05 + 0.03 * s as f32 + 0.01 * t as f32));
+            }
+        }
+    }
+    routes
+}
+
+/// A decode window through the line kernel gives every row the bits that row gets alone, when the
+/// rows share experts (an item of W1 then takes all routes of its expert): `h`, `y` and `out` of
+/// every routed slot, compared bit for bit with the row run as a window of one. The window is also
+/// held to the reference through the shadow backend.
+#[test]
+fn a_window_whose_rows_share_experts_gives_every_row_the_bits_it_has_alone() {
+    for rows in [2u32, 3, 4] {
+        let r = rows as usize;
+        let routes = shared_routes(rows);
+        let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(313 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
+        fn window<B: Backend>(b: &mut B, args: &mut SpkExpertArgs, n: u32, rows: u32, x: &[f32], routes: &[(u32, u32, u32, f32)]) {
+            let r = rows as usize;
+            args.a = put(b, &f32_to_f16_bytes(x), MemClass::Scratch);
+            args.h = put(b, &vec![0u8; r * TOP_K as usize * N_MID * 2], MemClass::Scratch);
+            args.y = put(b, &vec![0u8; r * TOP_K as usize * K_LAT * 4], MemClass::Scratch);
+            args.out = put(b, &vec![0u8; r * K_LAT * 2], MemClass::Scratch);
+            args.rows = rows;
+            args.chunk_rows = rows;
+            args.groups = window_groups(b, n, rows, routes);
+            b.launch(&KernelCall::W25Decode(args)).unwrap();
+            b.sync().unwrap();
+        }
+        {
+            let (mut b, parity) = ShadowBackend::new().expect("backend");
+            let (mut args, n) = setup(&mut b, 0, 1, 7);
+            window(&mut b, &mut args, n, rows, &x, &routes);
+            let rep = parity.snapshot();
+            assert!(rep.failures.is_empty(), "{rows} rows: {} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
+        }
+        let mut b = CudaBackend::new().expect("backend");
+        let (mut args, n) = setup(&mut b, 0, 1, 7);
+        window(&mut b, &mut args, n, rows, &x, &routes);
+        let read = |b: &mut CudaBackend, dev: Dev, bytes: usize| {
+            let mut v = vec![0u8; bytes];
+            b.read(dev, &mut v).unwrap();
+            v
+        };
+        let (wh, wy, wo) =
+            (read(&mut b, args.h, r * TOP_K as usize * N_MID * 2), read(&mut b, args.y, r * TOP_K as usize * K_LAT * 4), read(&mut b, args.out, r * K_LAT * 2));
+        for t in 0..rows {
+            let mine: Vec<(u32, u32, u32, f32)> = routes.iter().filter(|q| q.0 == t).map(|&(_, e, s, w)| (0, e, s, w)).collect();
+            let (mut one, _) = setup(&mut b, 0, 1, 7);
+            let xt = &x[t as usize * K_LAT..(t as usize + 1) * K_LAT];
+            one.a = put(&mut b, &f32_to_f16_bytes(xt), MemClass::Scratch);
+            one.groups = window_groups(&mut b, n, 1, &mine);
+            b.launch(&KernelCall::W25Decode(&one)).unwrap();
+            b.sync().unwrap();
+            let (oh, oy, oo) =
+                (read(&mut b, one.h, TOP_K as usize * N_MID * 2), read(&mut b, one.y, TOP_K as usize * K_LAT * 4), read(&mut b, one.out, K_LAT * 2));
+            let t = t as usize;
+            assert_eq!(&wo[t * K_LAT * 2..(t + 1) * K_LAT * 2], &oo[..], "{rows} rows: out of row {t}");
+            for &(_, _, s, _) in &mine {
+                let s = s as usize;
+                let (wslot, hb, yb) = (t * TOP_K as usize + s, N_MID * 2, K_LAT * 4);
+                assert_eq!(&wh[wslot * hb..(wslot + 1) * hb], &oh[s * hb..(s + 1) * hb], "{rows} rows: h of row {t}, slot {s}");
+                assert_eq!(&wy[wslot * yb..(wslot + 1) * yb], &oy[s * yb..(s + 1) * yb], "{rows} rows: y of row {t}, slot {s}");
+            }
+        }
+    }
+}
+
 /// Timing aid, not a check: one decode call (W1, W2, reduction) with eight routes, queued back to
 /// back over 516 records (913 MB, so that no call finds its experts in a cache).
 /// `cargo test --release -p sparkplug-cuda --features cuda --test experts -- --ignored --nocapture`;

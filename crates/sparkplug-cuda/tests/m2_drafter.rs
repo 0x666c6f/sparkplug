@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use common::{rig, rig_cfg, rig_on, Rig, Which};
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSampleArgs, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_SV_SAMPLE};
-use sparkplug_core::engine::{emitted_tokens, EngineConfig, Event, GenerateRequest, Precapture, Timings};
+use sparkplug_core::engine::{emitted_tokens, EngineConfig, Event, GenerateRequest, HeadConfig, Precapture, Timings};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::state::CachePolicy;
 use sparkplug_core::telemetry::HeadFallback;
@@ -306,12 +306,15 @@ fn sampled_speculation_commits_and_rolls_back_exactly_on_the_device() {
 
 /// A draw that does not fit K14's working set (narrowed here to one token, at every second
 /// launch that samples) is redone on the host from the device's logits: the same tokens, with
-/// and without drafts, the first token included.
+/// and without drafts, the first token included. The working set bounds draws from the logits —
+/// from the screen's candidates (at most `cap` ≤ 512) it cannot overflow — so the engine runs
+/// the full head here.
 #[test]
 fn a_draw_that_overflows_k14_on_the_device_is_redone_on_the_host() {
     let recipe = RecipeId::W25_INT4_MXFP8;
     let sampling = warm(4).remove(1);
-    let plain = rig(Which::Cuda, recipe, 8_192);
+    let full_head = || EngineConfig { max_prefill_rows: 8_192, head: HeadConfig { screen: false, ..Default::default() }, ..Default::default() };
+    let plain = rig_cfg(Box::new(CudaBackend::new().unwrap()), recipe, full_head());
     let prompt = plain.long_prompt(40);
     let (truth, _) = generate_with(&plain, &prompt, 48, 0, None, sampling.clone());
     for every in [1u32, 2] {
@@ -325,7 +328,7 @@ fn a_draw_that_overflows_k14_on_the_device_is_redone_on_the_host() {
                 a
             }
         });
-        let device = rig_on(Box::new(InterposedBackend::new(CudaBackend::new().unwrap()).after(script.hook()).rewrite_sample(narrow)), recipe, 8_192);
+        let device = rig_cfg(Box::new(InterposedBackend::new(CudaBackend::new().unwrap()).after(script.hook()).rewrite_sample(narrow)), recipe, full_head());
         script.set(40, &[], &[]);
         let (got, _) = generate_with(&device, &prompt, 48, 0, None, sampling.clone());
         assert_eq!(got, truth, "every {every}, K = 0");
