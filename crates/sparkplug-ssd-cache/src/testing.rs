@@ -1,0 +1,227 @@
+//! Support for this crate's tests, its crash matrix and its bench: state bytes that are a function
+//! of their prefix key, and a driver that spills and restores them the way the engine's pool does.
+//!
+//! Because the bytes of a record follow from its key alone, a test can tell whether anything the
+//! store returns — after any crash, in any order — is exactly right, without remembering what it
+//! wrote.
+use std::time::{Duration, Instant};
+
+use crate::key::chain;
+use crate::store::{Chunk, RestoreError, RestoreSink, SpillTxn, SsdPrefixCache};
+use crate::{Key, Kind, Layout};
+
+const STRIP_SALT: u64 = 0x5354_5249_5053;
+const CHECKPOINT_SALT: u64 = 0x434b_5054;
+
+/// Fills `out` with bytes that depend on `key` and `salt` and on nothing else.
+pub fn fill(key: &Key, salt: u64, out: &mut [u8]) {
+    let mut s = u64::from_le_bytes(key.0[8..16].try_into().unwrap()) ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for chunk in out.chunks_mut(8) {
+        // SplitMix64.
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
+}
+
+/// The state bytes of the KV strip that ends at the node `key`.
+pub fn strip_state(layout: &Layout, key: &Key) -> Vec<u8> {
+    let mut v = vec![0u8; layout.strip_bytes as usize];
+    fill(key, STRIP_SALT, &mut v);
+    v
+}
+
+/// The GDP state at the node `key`.
+pub fn checkpoint_state(layout: &Layout, key: &Key) -> Vec<u8> {
+    let mut v = vec![0u8; layout.checkpoint_bytes as usize];
+    fill(key, CHECKPOINT_SALT, &mut v);
+    v
+}
+
+/// Writes the payload of the record of `kind` at the node `key`: for a KV strip, the ids of its
+/// `tokens` and then its state; for a GDP checkpoint, the GDP state.
+pub fn fill_payload(kind: Kind, key: &Key, tokens: &[u32], payload: &mut [u8]) {
+    match kind {
+        Kind::Kv => {
+            let (ids, state) = payload.split_at_mut(tokens.len() * 4);
+            for (b, t) in ids.chunks_exact_mut(4).zip(tokens) {
+                b.copy_from_slice(&t.to_le_bytes());
+            }
+            fill(key, STRIP_SALT, state);
+        }
+        Kind::Checkpoint => fill(key, CHECKPOINT_SALT, payload),
+    }
+}
+
+/// `len` token ids that depend on `seed` alone.
+pub fn prompt(seed: u64, len: usize) -> Vec<u32> {
+    let mut bytes = vec![0u8; len * 4];
+    let mut key = [0u8; 32];
+    key[8..16].copy_from_slice(&seed.to_le_bytes());
+    fill(&Key(key), 0x0054_4f4b, &mut bytes);
+    bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) % 150_000).collect()
+}
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+fn take_chunk(cache: &SsdPrefixCache) -> Option<Chunk> {
+    let started = Instant::now();
+    loop {
+        if let Some(c) = cache.chunk() {
+            return Some(c);
+        }
+        if !cache.writes_enabled() {
+            return None;
+        }
+        assert!(started.elapsed() < PATIENCE, "the writer never returned a chunk");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
+fn begin(cache: &SsdPrefixCache, parent: Key) -> Option<SpillTxn> {
+    let started = Instant::now();
+    loop {
+        if let Some(t) = cache.begin(parent) {
+            return Some(t);
+        }
+        if !cache.writes_enabled() {
+            return None;
+        }
+        assert!(started.elapsed() < PATIENCE, "the writer's queue never drained");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
+/// Spills the path of `tokens` with a GDP checkpoint at each of `restore_points` (ascending grid
+/// positions): one transaction per restore point, carrying the KV strips the index does not hold
+/// yet and the GDP checkpoint, exactly as the engine's pool plans it. Waits for the writer and
+/// returns the number of transactions handed to it.
+pub fn spill(cache: &SsdPrefixCache, tokens: &[u32], restore_points: &[u64]) -> usize {
+    let layout = cache.layout();
+    let stride = layout.stride as usize;
+    let keys: Vec<Key> = chain(cache.root(), tokens, stride).collect();
+    let above = |i: usize| if i == 0 { cache.root() } else { keys[i - 1] };
+    let mut done = cache.present(&keys);
+    let mut sent = 0;
+    'points: for &p in restore_points {
+        let n = p as usize / stride;
+        assert!(p as usize % stride == 0 && (1..=keys.len()).contains(&n), "restore point {p} is not on the grid of this prompt");
+        let node = keys[n - 1];
+        let first = done.min(n);
+        if first == n && cache.has_checkpoint(&node) {
+            continue;
+        }
+        // All of its strips are there: the transaction hangs the GDP checkpoint on the node itself.
+        let parent = if first == n { node } else { above(first) };
+        let Some(mut txn) = begin(cache, parent) else { break };
+        let Some(mut chunk) = take_chunk(cache) else { break };
+        for (i, key) in keys.iter().enumerate().take(n).skip(first) {
+            if !chunk.fits(Kind::Kv) {
+                txn.submit(chunk);
+                let Some(next) = take_chunk(cache) else { break 'points };
+                chunk = next;
+            }
+            let payload = chunk.push(Kind::Kv, *key, above(i), ((i + 1) * stride) as u64).expect("a fresh chunk holds any record");
+            fill_payload(Kind::Kv, key, &tokens[i * stride..(i + 1) * stride], payload);
+        }
+        if !chunk.fits(Kind::Checkpoint) {
+            txn.submit(chunk);
+            let Some(next) = take_chunk(cache) else { break };
+            chunk = next;
+        }
+        fill_payload(Kind::Checkpoint, &node, &[], chunk.push(Kind::Checkpoint, node, above(n - 1), p).expect("a fresh chunk holds any record"));
+        txn.submit(chunk);
+        txn.commit();
+        sent += 1;
+        done = done.max(n);
+    }
+    cache.flush(PATIENCE);
+    sent
+}
+
+/// What a restore delivered, in the order it was delivered.
+#[derive(Default)]
+pub struct Collected {
+    pub strips: Vec<(u64, Vec<u8>)>,
+    pub checkpoint: Option<(u64, Vec<u8>)>,
+    /// A KV strip arrived after the GDP checkpoint: the store must never do that.
+    pub strip_after_checkpoint: bool,
+}
+
+impl std::fmt::Debug for Collected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let positions: Vec<u64> = self.strips.iter().map(|(p, _)| *p).collect();
+        write!(f, "Collected {{ strips at {positions:?}, checkpoint at {:?} }}", self.checkpoint.as_ref().map(|(p, _)| *p))
+    }
+}
+
+impl RestoreSink for Collected {
+    fn strip(&mut self, position: u64, state: &[u8]) -> Result<(), String> {
+        self.strip_after_checkpoint |= self.checkpoint.is_some();
+        self.strips.push((position, state.to_vec()));
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, position: u64, state: &[u8]) -> Result<(), String> {
+        self.checkpoint = Some((position, state.to_vec()));
+        Ok(())
+    }
+}
+
+/// Looks up `tokens` and runs the restore. `None` is a miss; `Some(Ok((position, delivered)))` a
+/// restore to `position`.
+pub fn restore(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, limit: u64, min_gain: u64) -> Option<Result<(u64, Collected), RestoreError>> {
+    let found = cache.find(tokens, floor, limit, min_gain)?;
+    let position = found.position();
+    let mut sink = Collected::default();
+    Some(found.run(tokens, &mut sink).map(|()| (position, sink)))
+}
+
+/// Whether `got` is exactly the state of `tokens` from `floor` up to `position`: every KV strip of
+/// `(floor, position]` once, ascending, then the GDP checkpoint at `position`, all byte for byte.
+pub fn exact(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, position: u64, got: &Collected) -> Result<(), String> {
+    let layout = cache.layout();
+    let stride = layout.stride as u64;
+    let keys: Vec<Key> = chain(cache.root(), tokens, stride as usize).collect();
+    if got.strip_after_checkpoint {
+        return Err("a KV strip was delivered after the GDP checkpoint".into());
+    }
+    let want: Vec<u64> = (floor / stride + 1..=position / stride).map(|i| i * stride).collect();
+    let have: Vec<u64> = got.strips.iter().map(|(p, _)| *p).collect();
+    if want != have {
+        return Err(format!("KV strips delivered at {have:?}, expected {want:?}"));
+    }
+    for (p, bytes) in &got.strips {
+        if *bytes != strip_state(&layout, &keys[(*p / stride) as usize - 1]) {
+            return Err(format!("the KV strip at {p} is not the one that was spilled"));
+        }
+    }
+    match &got.checkpoint {
+        Some((p, bytes)) if *p == position && *bytes == checkpoint_state(&layout, &keys[(position / stride) as usize - 1]) => Ok(()),
+        Some((p, _)) => Err(format!("the GDP checkpoint delivered for {p} is not the one spilled at {position}")),
+        None => Err("no GDP checkpoint was delivered".into()),
+    }
+}
+
+/// Checks every record the index holds: it must read back verified and be exactly the bytes its
+/// key implies. Returns how many records there are.
+pub fn audit(cache: &SsdPrefixCache) -> Result<usize, String> {
+    cache.check()?;
+    let layout = cache.layout();
+    let entries = cache.entries();
+    for e in &entries {
+        let payload = cache.read(e.kind, &e.key).map_err(|err| format!("{} {:?} at {}: {err}", e.kind.name(), e.key, e.position))?;
+        let want = match e.kind {
+            Kind::Kv => strip_state(&layout, &e.key),
+            Kind::Checkpoint => checkpoint_state(&layout, &e.key),
+        };
+        let state = if e.kind == Kind::Kv { &payload[layout.token_bytes() as usize..] } else { &payload[..] };
+        if state != want.as_slice() {
+            return Err(format!("{} {:?} at {} verified but holds other bytes", e.kind.name(), e.key, e.position));
+        }
+    }
+    Ok(entries.len())
+}

@@ -868,6 +868,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-ssd-cache"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "crc32c",
+ "libc",
+ "rayon",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "sparkplug-tp"
 version = "0.1.0"
 dependencies = [
