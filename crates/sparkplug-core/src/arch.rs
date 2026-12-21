@@ -43,24 +43,66 @@ pub struct StateGeometry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadMode {
+    /// Q2 screen, then the exact rescore of its candidates; K14 samples from the candidates.
     Screen,
+    /// The full INT4 head: logits of every token for every row.
     Full,
+    /// `Screen`, and the full logits next to it so the host can check the screen (`--head-audit`).
+    Audit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepPart {
-    /// Through K14 (in-graph sampling and verification).
+    /// Trunk, head, K14 sampling, the drafter's window pass, K14 verification, the drafts.
     Whole,
-    /// Through the head only (host sampler afterwards).
+    /// Trunk and head only: the host samples from the logits it leaves.
     TargetOnly,
+    /// Everything after sampling, from the tokens the host wrote to `ProgramOutputs::sampled`:
+    /// the drafter's window pass, K14 verification, the drafts.
     DraftOnly,
+    /// The head alone, over the readout the trunk left in scratch: the full logits of a step
+    /// whose Q2 screen overflowed, for the host to sample.
+    HeadOnly,
+}
+
+/// What the MTP drafter does in a step, once the rows are sampled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Drafter {
+    /// Nothing: the artifact has no drafter, or the request never speculates.
+    #[default]
+    Off,
+    /// Write the MTP block's KV rows and indexer keys for the window, so that the drafter's
+    /// context stays whole while a step produces no drafts.
+    Track,
+    /// As `Track`, then this many drafts for the next step.
+    Draft(u8),
+}
+
+impl Drafter {
+    /// Drafts the next step finds in `window_ids[1…]`.
+    pub fn drafts(self) -> u8 {
+        match self {
+            Drafter::Draft(n) => n,
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StepShape {
+    /// Drafts verified by this step: the window has `1 + k` rows.
     pub k: u8,
     pub head: HeadMode,
     pub part: StepPart,
+    pub drafter: Drafter,
+}
+
+/// How the first token is produced, after the last prefill pass left the logits of its last row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirstToken {
+    /// K14 samples the token; otherwise the host wrote it (see [`BoundArch::emit_first`]).
+    pub sample: bool,
+    pub drafter: Drafter,
 }
 
 /// Grid positions (multiples of 64) inside one prefill pass at which a GDP checkpoint is wanted.
@@ -93,6 +135,11 @@ pub struct PrefillRows {
     /// Ring entry holding the state before the pass, and the entry receiving the state after it.
     pub ring_in: u32,
     pub ring_out: u32,
+    /// Also write the MTP block's KV rows and indexer keys of the pass (a request that
+    /// speculates). Row `r` pairs the hidden state of its position with the token after it, so the
+    /// id buffer then holds `len + 1` ids. For the last pass the extra id is the first generated
+    /// token, and its rows are written by [`BoundArch::emit_first`] once that token exists.
+    pub mtp: bool,
 }
 
 /// A (role, layer, format) the architecture needs.
@@ -155,9 +202,9 @@ impl ScratchMap {
 /// Where a bound program leaves its results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgramOutputs {
-    /// f32 `[rows, vocab]` logits of the last head evaluation.
+    /// f32 `[rows, vocab]` logits of the last full-head evaluation.
     pub logits: Dev,
-    /// u32 `[rows]` tokens sampled by K14.
+    /// u32 `[rows]` tokens sampled by K14 — or written by the host before a `DraftOnly` part.
     pub sampled: Dev,
 }
 
@@ -173,9 +220,18 @@ pub trait ModelArch: Send + Sync + 'static {
 pub trait BoundArch: Send {
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
-    /// M0 addition: K14 sample + verify of one row of full logits (the first token after prefill).
-    fn emit_sample(&self, sink: &mut dyn Backend) -> Result<(), ArchError>;
+    /// The first token, after the last prefill pass `rows` (M0 addition, extended in M2): K14
+    /// samples it from the logits of the pass's last row — or, with `first.sample` unset, the
+    /// host sampled it and wrote it to the id buffer at index `rows.len` — then the drafter's
+    /// pass over the rows (`rows.mtp`), K14 verification of the one row, and the first drafts.
+    fn emit_first(&self, rows: PrefillRows, first: FirstToken, sink: &mut dyn Backend) -> Result<(), ArchError>;
     fn outputs(&self) -> ProgramOutputs;
+    /// Turns the Q2 screen on for later `HeadMode::Screen` steps, with its margin and candidate
+    /// cap. False when the artifact has no screen or scratch has no room for `cap` candidates.
+    fn enable_screen(&mut self, margin: f32, cap: u32) -> bool {
+        let _ = (margin, cap);
+        false
+    }
 }
 
 #[cfg(test)]
