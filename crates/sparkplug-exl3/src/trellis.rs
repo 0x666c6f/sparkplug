@@ -47,8 +47,8 @@ impl TrellisSpec {
         Ok(spec)
     }
 
-    /// The production code of ADR-010: 16 state bits, 256 weights, 3INST.
-    pub fn production(half_bits: u32) -> Result<Self, Exl3Error> {
+    /// The code of an ADR-010 recipe at `half_bits`: 16 state bits, 256 weights, 3INST.
+    pub fn recipe(half_bits: u32) -> Result<Self, Exl3Error> {
         Self::new(16, half_bits, 256, Codebook::Inst3)
     }
 
@@ -348,7 +348,7 @@ mod tests {
         for (l, h, t) in [(1, 4, 256), (17, 4, 256), (16, 1, 256), (16, 17, 256), (2, 6, 256), (8, 4, 6), (8, 5, 4), (16, 2, 8)] {
             assert!(TrellisSpec::new(l, h, t, Codebook::Inst3).is_err(), "L {l}, h {h}, T {t}");
         }
-        assert!(TrellisSpec::production(5).is_ok());
+        assert!(TrellisSpec::recipe(5).is_ok());
     }
 
     #[test]

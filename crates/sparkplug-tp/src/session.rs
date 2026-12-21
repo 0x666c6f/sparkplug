@@ -9,9 +9,10 @@
 //!   non-linearity on the same bits.
 //!
 //! The leader (rank 0) survives the loss of a follower: followers mirror their state to it
-//! every `checkpoint_every` steps, into two alternating mailboxes; after a timeout the leader
-//! raises the abort flag, restores every rank's state from the newest checkpoint all of them
-//! delivered, replays the steps since then with all rank views on its own, and goes on alone.
+//! every `mirror_every` steps, into two alternating mailboxes (in the engine: the GDP
+//! checkpoints of the 64-token grid); after a timeout the leader raises the abort flag, restores
+//! every rank's state from the newest mirror all of them delivered, replays the steps since then
+//! with all rank views on its own, and goes on alone.
 use crate::allreduce::{all_reduce, Algorithm, CHANNELS_PER_POINT};
 use crate::transport::{Fabric, Link, Transport};
 use crate::TpError;
@@ -121,7 +122,7 @@ pub struct Fault {
     pub rank: usize,
     pub step: u64,
     /// The exchange point before which the link dies; `points` means after the last exchange of
-    /// the step and before the checkpoint.
+    /// the step and before the mirror.
     pub point: usize,
 }
 
@@ -133,8 +134,8 @@ pub struct RunConfig {
     pub link: Link,
     /// Bound of every spin; must exceed the link latency.
     pub timeout: Duration,
-    /// Followers mirror their state to the leader after every `checkpoint_every` steps.
-    pub checkpoint_every: u64,
+    /// Followers mirror their state to the leader after every `mirror_every` steps.
+    pub mirror_every: u64,
     pub fault: Option<Fault>,
 }
 
@@ -169,7 +170,7 @@ fn exchange_seq(model: &ToyModel, step: u64, point: usize) -> u64 {
     step * model.points as u64 + point as u64 + 1
 }
 
-fn checkpoint_channel(model: &ToyModel, index: u64) -> usize {
+fn mirror_channel(model: &ToyModel, index: u64) -> usize {
     model.points * CHANNELS_PER_POINT + (index % 2) as usize
 }
 
@@ -197,9 +198,9 @@ fn follower(model: &ToyModel, cfg: &RunConfig, fabric: &Fabric, t: &dyn Transpor
         if dies_at(step, model.points) {
             fabric.kill(rank);
         }
-        if (step + 1) % cfg.checkpoint_every == 0 {
-            let index = (step + 1) / cfg.checkpoint_every;
-            if t.put(0, checkpoint_channel(model, index), index, &state).is_err() {
+        if (step + 1) % cfg.mirror_every == 0 {
+            let index = (step + 1) / cfg.mirror_every;
+            if t.put(0, mirror_channel(model, index), index, &state).is_err() {
                 return outputs;
             }
         }
@@ -207,14 +208,14 @@ fn follower(model: &ToyModel, cfg: &RunConfig, fabric: &Fabric, t: &dyn Transpor
     outputs
 }
 
-/// The newest checkpoint index every follower has delivered, with the followers' states at it.
-fn common_checkpoint(model: &ToyModel, t: &dyn Transport) -> (u64, Vec<Vec<f32>>) {
+/// The newest mirror index every follower has delivered, with the followers' states at it.
+fn common_mirror(model: &ToyModel, t: &dyn Transport) -> (u64, Vec<Vec<f32>>) {
     let mut delivered: Vec<Vec<(u64, Vec<f32>)>> = Vec::new();
     for src in 1..model.world {
         let mut found = Vec::new();
         for region in 0..2 {
             let mut state = Vec::new();
-            if let Some(index) = t.peek(src, checkpoint_channel(model, region), &mut state) {
+            if let Some(index) = t.peek(src, mirror_channel(model, region), &mut state) {
                 found.push((index, state));
             }
         }
@@ -233,8 +234,8 @@ fn common_checkpoint(model: &ToyModel, t: &dyn Transport) -> (u64, Vec<Vec<f32>>
 
 fn leader(model: &ToyModel, cfg: &RunConfig, t: &dyn Transport) -> (Vec<Vec<f32>>, Option<Fallback>) {
     let mut state = vec![0f32; model.state_len()];
-    // The leader's own state at every checkpoint: index 0 is the start.
-    let mut own_checkpoints = vec![state.clone()];
+    // The leader's own state at every mirror: index 0 is the start.
+    let mut own_mirrors = vec![state.clone()];
     let (mut part, mut sum) = (vec![0f32; model.dim], vec![0f32; model.dim]);
     let mut outputs: Vec<Vec<f32>> = Vec::new();
     let mut alone: Option<Vec<Vec<f32>>> = None;
@@ -257,16 +258,16 @@ fn leader(model: &ToyModel, cfg: &RunConfig, t: &dyn Transport) -> (Vec<Vec<f32>
         match exchanged {
             Ok(()) => {
                 outputs.push(x);
-                if (step + 1) % cfg.checkpoint_every == 0 {
-                    own_checkpoints.push(state.clone());
+                if (step + 1) % cfg.mirror_every == 0 {
+                    own_mirrors.push(state.clone());
                 }
             }
             Err(cause) => {
                 // Every wait on every rank ends; the step in flight is discarded.
                 t.abort();
-                let (index, follower_states) = common_checkpoint(model, t);
-                let restored_step = index * cfg.checkpoint_every;
-                let mut states = vec![own_checkpoints[index as usize].clone()];
+                let (index, follower_states) = common_mirror(model, t);
+                let restored_step = index * cfg.mirror_every;
+                let mut states = vec![own_mirrors[index as usize].clone()];
                 states.extend(follower_states);
                 let mut replay_mismatches = 0;
                 for replayed in restored_step..step {
@@ -288,7 +289,7 @@ fn leader(model: &ToyModel, cfg: &RunConfig, t: &dyn Transport) -> (Vec<Vec<f32>
 
 /// Runs the toy decode loop on an in-process fabric, one thread per rank.
 pub fn run(model: &ToyModel, cfg: &RunConfig) -> Report {
-    assert!(cfg.checkpoint_every >= 1 && cfg.timeout > cfg.link.latency);
+    assert!(cfg.mirror_every >= 1 && cfg.timeout > cfg.link.latency);
     let fabric = Fabric::new(model.world, model.points * CHANNELS_PER_POINT + 2, model.dim.max(model.state_len()), cfg.link);
     let (leader_result, follower_outputs) = std::thread::scope(|scope| {
         let handles: Vec<_> = (1..model.world)
@@ -315,7 +316,7 @@ mod tests {
     fn config(steps: u64, algorithm: Algorithm, fault: Option<Fault>) -> RunConfig {
         // Faultless runs never time out on a loaded machine; faulted runs find out quickly.
         let timeout = if fault.is_some() { Duration::from_millis(150) } else { Duration::from_secs(60) };
-        RunConfig { steps, algorithm, link: Link { latency: Duration::ZERO }, timeout, checkpoint_every: 8, fault }
+        RunConfig { steps, algorithm, link: Link { latency: Duration::ZERO }, timeout, mirror_every: 8, fault }
     }
 
     #[test]
@@ -327,7 +328,7 @@ mod tests {
             assert_eq!(bits(&report.outputs), want, "{algorithm:?}: leader");
             assert_eq!(bits(&report.follower_outputs[0]), want, "{algorithm:?}: follower");
             assert_eq!(report.fallback, None);
-            // 40 steps × 5 exchange points × 2 writes, and 5 checkpoints of the follower's state.
+            // 40 steps × 5 exchange points × 2 writes, and 5 mirrors of the follower's state.
             assert_eq!(report.puts, 40 * 5 * 2 + 5);
             assert_eq!(report.bytes, (40 * 5 * 2 * 48 + 5 * model.state_len() as u64) * 4);
         }
@@ -380,10 +381,10 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_checkpoint_costs_one_more_interval_of_replay() {
+    fn a_lost_mirror_costs_one_more_interval_of_replay() {
         let model = ToyModel::new(5, 32, 4, 2);
         let want = bits(&model.reference(30));
-        // The link dies after the last exchange of step 15 and before the checkpoint of step 16.
+        // The link dies after the last exchange of step 15 and before the mirror of step 16.
         let report = run(&model, &config(30, Algorithm::OneShot, Some(Fault { rank: 1, step: 15, point: 4 })));
         assert_eq!(bits(&report.outputs), want);
         let fallback = report.fallback.unwrap();

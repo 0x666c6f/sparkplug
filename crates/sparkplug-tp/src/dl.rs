@@ -1,4 +1,4 @@
-//! Runtime loading of shared libraries. This file and [`crate::provider`] hold every `unsafe`
+//! Loading shared libraries at run time. This file and [`crate::provider`] hold every `unsafe`
 //! block of the crate and are the only place where a foreign library is touched.
 use std::ffi::{c_void, CString};
 use std::fmt;

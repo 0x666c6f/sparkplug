@@ -173,7 +173,7 @@ pub fn probe() -> Probe {
     probe_with(&VERBS_SONAMES, &NCCL_SONAMES)
 }
 
-/// Who rings the doorbell of the network card.
+/// Who rings the doorbell of the network adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataPlane {
     /// A device thread, through NCCL's GPU-initiated networking.

@@ -110,7 +110,7 @@ mod tests {
     fn artifact_sizes() {
         assert_eq!(EXPERT_COUNT * W25_RECORD_BYTES, 25_367_150_592, "WEIGHT_FORMAT.md §8.4: the EXPERTS section");
         assert_eq!(artifact_bytes(MXFP4_RECORD_BYTES), 54_343_503_872, "WEIGHT_FORMAT.md §8.4: the mxfp4 recipe");
-        let sizes: Vec<u64> = (4..=8).map(|h| artifact_bytes(TrellisExpert::record_size(EXPERT, &TrellisSpec::production(h).unwrap()))).collect();
+        let sizes: Vec<u64> = (4..=8).map(|h| artifact_bytes(TrellisExpert::record_size(EXPERT, &TrellisSpec::recipe(h).unwrap()))).collect();
         assert_eq!(sizes, [29_820_456_960, 35_457_601_536, 41_094_746_112, 46_731_890_688, 52_369_035_264]);
         assert_eq!(EXPERT_COUNT * EXPERT_WEIGHTS, 90_194_313_216, "weights to encode per rate");
     }
@@ -124,7 +124,7 @@ mod tests {
         // (half-bits, MB per step, MB saved, tok/s at 225 GB/s)
         let rows = [(4, 260.05, 321.91, 119.8), (5, 322.96, 259.00, 118.0), (6, 385.88, 196.08, 116.2), (7, 448.79, 133.17, 114.5), (8, 511.71, 70.25, 112.8)];
         for (h, mb, saved, tps) in rows {
-            let got = l8_trellis_mb(&TrellisSpec::production(h).unwrap());
+            let got = l8_trellis_mb(&TrellisSpec::recipe(h).unwrap());
             assert!((got - mb).abs() < 0.006, "h {h}: {got} MB");
             assert!((l8_int4_mb() - got - saved).abs() < 0.006, "h {h}: saves {} MB", l8_int4_mb() - got);
             let t = TOKENS_PER_STEP * 1e3 / step_ms_saving(l8_int4_mb() - got, PRACTICAL_GB_S);
@@ -144,7 +144,7 @@ mod tests {
             (8, 3_204_608, 4.0749, 1_990.2, 23.27, 92.1, 19.41, 110.4),
         ];
         for (h, bytes, bpw, mb, ms, tps, ms_peak, tps_peak) in rows {
-            let record = TrellisExpert::record_size(EXPERT, &TrellisSpec::production(h).unwrap());
+            let record = TrellisExpert::record_size(EXPERT, &TrellisSpec::recipe(h).unwrap());
             assert_eq!(record, bytes);
             assert!((record_bpw(record) - bpw).abs() < 5e-5, "h {h}: {} bpw", record_bpw(record));
             assert!((expert_mb(record) - mb).abs() < 0.05, "h {h}: {} MB", expert_mb(record));

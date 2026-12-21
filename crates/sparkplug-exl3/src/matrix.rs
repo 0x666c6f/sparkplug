@@ -257,14 +257,14 @@ mod tests {
     #[test]
     fn record_sizes_of_the_routed_expert() {
         let geom = ExpertGeom { n_mid: 4096, k_lat: 768 };
-        let sizes: Vec<u64> = [3, 4, 5, 6, 7, 8].iter().map(|&h| TrellisExpert::record_size(geom, &TrellisSpec::production(h).unwrap())).collect();
+        let sizes: Vec<u64> = [3, 4, 5, 6, 7, 8].iter().map(|&h| TrellisExpert::record_size(geom, &TrellisSpec::recipe(h).unwrap())).collect();
         assert_eq!(sizes, [1_238_528, 1_631_744, 2_024_960, 2_418_176, 2_811_392, 3_204_608]);
         // Streams are 393,216 bytes per half-bit; the scales add 58,880 bytes, 0.0749 bits per weight.
         assert!(sizes.windows(2).all(|w| w[1] - w[0] == 393_216));
         assert_eq!(sizes[0] - 3 * 393_216, 58_880);
         // Every plane is whole 128-byte lines without padding at this geometry.
         for h in 3..=8 {
-            let planes = TrellisMatrix::plane_bytes(4096, 768, &TrellisSpec::production(h).unwrap());
+            let planes = TrellisMatrix::plane_bytes(4096, 768, &TrellisSpec::recipe(h).unwrap());
             assert_eq!(planes, [196_608 * h as u64, 24_576, 8_192]);
         }
     }

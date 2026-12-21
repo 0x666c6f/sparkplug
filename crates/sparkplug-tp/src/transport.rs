@@ -2,7 +2,7 @@
 //!
 //! An exchange is two writes into memory the receiver owns: the payload, then a sequence
 //! number in a flag word. The receiver spins on the flag. On the device the flag is written by
-//! the peer's network card and read with `ld.acquire.sys`; here it is an `AtomicU64` written
+//! the peer's network adapter and read with `ld.acquire.sys`; here it is an `AtomicU64` written
 //! with `Release` and read with `Acquire`, and the payload words are plain relaxed stores
 //! that the flag orders, exactly as the RDMA WRITE of the data precedes the WRITE of the flag
 //! on one reliable queue pair.

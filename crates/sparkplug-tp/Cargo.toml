@@ -1,6 +1,6 @@
 [package]
 name = "sparkplug-tp"
-description = "TP = 2 transport seam: runtime-loaded RDMA providers, an in-process mock fabric and the all-reduce verifier (ADR-009)"
+description = "TP = 2 transport seam: RDMA providers loaded at run time, an in-process mock fabric and the all-reduce verifier (ADR-009)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

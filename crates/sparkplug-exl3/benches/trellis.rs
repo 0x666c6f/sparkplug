@@ -93,7 +93,7 @@ fn main() {
     );
     let mut decoded = Vec::new();
     for h in 3..=8u32 {
-        let record = TrellisExpert::record_size(EXPERT, &TrellisSpec::production(h).expect("valid code"));
+        let record = TrellisExpert::record_size(EXPERT, &TrellisSpec::recipe(h).expect("valid code"));
         let start = Instant::now();
         let (g, e) = (quantize(&gauss, rows, cols, l, h, Codebook::Inst3), quantize(&expert, rows, cols, l, h, Codebook::Inst3));
         let secs = start.elapsed().as_secs_f64();
@@ -180,7 +180,7 @@ fn main() {
         sqnr_db(&expert, &int4_decoded(&expert))
     );
     for (h, g, e) in decoded.iter().filter(|d| d.0 >= 4) {
-        let mb = l8_trellis_mb(&TrellisSpec::production(*h).expect("valid code"));
+        let mb = l8_trellis_mb(&TrellisSpec::recipe(*h).expect("valid code"));
         let plain = if *h == 6 { format!("{plain:.2} (not rotated)") } else { "—".to_string() };
         println!(
             "| trellis {:.1}, rotated | {:.4} | {mb:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {plain} |",

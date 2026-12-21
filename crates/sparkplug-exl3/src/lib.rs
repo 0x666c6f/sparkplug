@@ -9,7 +9,7 @@
 //! alternates between `⌊h/2⌋` and `⌈h/2⌉` bits. Decoding is one window read and one hash per
 //! weight, with no dependence between weights; encoding is a Viterbi search.
 //!
-//! This crate is the reference and the oracle of ADR-010, not a production converter: it has no
+//! This crate is the reference and the oracle of ADR-010, not the converter of artifacts: it has no
 //! Hessians and no LDLQ, it runs on the CPU, and nothing in the engine depends on it.
 #![forbid(unsafe_code)]
 
