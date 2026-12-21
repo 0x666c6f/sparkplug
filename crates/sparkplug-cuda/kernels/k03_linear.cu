@@ -35,6 +35,11 @@
  */
 #include "common.cuh"
 
+#ifndef SPK_L2HINT_K03
+#define SPK_L2HINT_K03 2 /* spk_ld_weight: the decode kernels' weight words (common.cuh); G-L2, M2_NOTES.md §9 */
+#endif
+#define K03_LDW(ptr) spk_ld_weight<SPK_L2HINT_K03>(ptr)
+
 namespace {
 
 enum { W_INT4 = 0, W_MXFP8 = 1, W_BF16 = 2 };   /* W_BF16: row-major BF16, 16 rows as one "tile" */
@@ -94,18 +99,18 @@ __device__ __forceinline__ void build_lut(uint32_t* lut, uint32_t tid, uint32_t 
 template <int FMT>
 __device__ __forceinline__ void load_a_raw(uint32_t r[4], const uint8_t* tile, uint32_t sub, uint32_t lane, uint32_t k) {
   if (FMT == W_INT4) {
-    r[0] = __ldg((const uint32_t*)tile + sub * 32u + lane);
+    r[0] = K03_LDW((const uint32_t*)tile + sub * 32u + lane);
   } else if (FMT == W_MXFP8) {
-    const unsigned long long q = __ldg((const unsigned long long*)tile + sub * 32u + lane);
+    const unsigned long long q = K03_LDW((const unsigned long long*)tile + sub * 32u + lane);
     r[0] = (uint32_t)q;
     r[1] = (uint32_t)(q >> 32);
   } else {
     const uint32_t* lo = (const uint32_t*)((const uint16_t*)tile + (uint64_t)(lane >> 2) * k + sub * 16u) + (lane & 3u);
     const uint32_t* hi = (const uint32_t*)((const uint16_t*)tile + (uint64_t)((lane >> 2) + 8u) * k + sub * 16u) + (lane & 3u);
-    r[0] = __ldg(lo);
-    r[1] = __ldg(hi);
-    r[2] = __ldg(lo + 4);
-    r[3] = __ldg(hi + 4);
+    r[0] = K03_LDW(lo);
+    r[1] = K03_LDW(hi);
+    r[2] = K03_LDW(lo + 4);
+    r[3] = K03_LDW(hi + 4);
   }
 }
 
@@ -396,10 +401,10 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
 #define U4_PRELOAD()                                                                    \
   if (tile < tiles) {                                                                   \
     const uint32_t* tw = (const uint32_t*)(p.w + (uint64_t)tile * p.stride) + lane;     \
-    n0 = __ldg(tw + (2u * g0) * 32u);                                                   \
-    n1 = __ldg(tw + (2u * g0 + 1u) * 32u);                                              \
-    nsc = __ldg(tw + G * 64u + (g0 >> 2) * 32u);                                        \
-    nzp = __ldg(tw + G * 72u + (g0 >> 4) * 32u);                                        \
+    n0 = K03_LDW(tw + (2u * g0) * 32u);                                                   \
+    n1 = K03_LDW(tw + (2u * g0 + 1u) * 32u);                                              \
+    nsc = K03_LDW(tw + G * 64u + (g0 >> 2) * 32u);                                        \
+    nzp = K03_LDW(tw + G * 72u + (g0 >> 4) * 32u);                                        \
   }
   U4_PRELOAD();
   /* Weights are no kernel's output: the first lines are requested before the wait for the grid
@@ -464,17 +469,17 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
         if (g == g0 || (g & 3u) == 0u) {
           scr[lane] = nsc;
           const uint32_t nl = (g >> 2) + 1u;
-          if (nl * 4u < g1) nsc = __ldg(tw + G * 64u + nl * 32u);
+          if (nl * 4u < g1) nsc = K03_LDW(tw + G * 64u + nl * 32u);
         }
         if (g == g0 || (g & 15u) == 0u) {
           scr[32u + lane] = nzp;
           const uint32_t nl = (g >> 4) + 1u;
-          if (nl * 16u < g1) nzp = __ldg(tw + G * 72u + nl * 32u);
+          if (nl * 16u < g1) nzp = K03_LDW(tw + G * 72u + nl * 32u);
         }
         const uint32_t w0 = n0, w1 = n1;
         if (g + 1u < g1) {
-          n0 = __ldg(tw + (2u * g + 2u) * 32u);
-          n1 = __ldg(tw + (2u * g + 3u) * 32u);
+          n0 = K03_LDW(tw + (2u * g + 2u) * 32u);
+          n1 = K03_LDW(tw + (2u * g + 3u) * 32u);
         }
         int d[4];
         mma_m16n8k64_u4s4(d, w0, w0 >> 8, w1, w1 >> 8, bst[(2u * g) * 32u + lane], bst[(2u * g + 1u) * 32u + lane]);
@@ -591,10 +596,10 @@ __global__ void __launch_bounds__(kU4RowsWarps * 32, 1) k_linear_u4_rows(LinP p)
 #define U4_PRELOAD()                                                                    \
   if (mine && tile < tiles) {                                                           \
     const uint32_t* tw = (const uint32_t*)(p.w + (uint64_t)tile * p.stride) + lane;     \
-    n0 = __ldg(tw + (2u * g0) * 32u);                                                   \
-    n1 = __ldg(tw + (2u * g0 + 1u) * 32u);                                              \
-    nsc = __ldg(tw + G * 64u + (g0 >> 2) * 32u);                                        \
-    nzp = __ldg(tw + G * 72u + (g0 >> 4) * 32u);                                        \
+    n0 = K03_LDW(tw + (2u * g0) * 32u);                                                   \
+    n1 = K03_LDW(tw + (2u * g0 + 1u) * 32u);                                              \
+    nsc = K03_LDW(tw + G * 64u + (g0 >> 2) * 32u);                                        \
+    nzp = K03_LDW(tw + G * 72u + (g0 >> 4) * 32u);                                        \
   }
   U4_PRELOAD();
   spk_pdl_entry();
@@ -664,17 +669,17 @@ __global__ void __launch_bounds__(kU4RowsWarps * 32, 1) k_linear_u4_rows(LinP p)
         if (g == g0 || (g & 3u) == 0u) {
           scr[lane] = nsc;
           const uint32_t nl = (g >> 2) + 1u;
-          if (nl * 4u < g1) nsc = __ldg(tw + G * 64u + nl * 32u);
+          if (nl * 4u < g1) nsc = K03_LDW(tw + G * 64u + nl * 32u);
         }
         if (g == g0 || (g & 15u) == 0u) {
           scr[32u + lane] = nzp;
           const uint32_t nl = (g >> 4) + 1u;
-          if (nl * 16u < g1) nzp = __ldg(tw + G * 72u + nl * 32u);
+          if (nl * 16u < g1) nzp = K03_LDW(tw + G * 72u + nl * 32u);
         }
         const uint32_t w0 = n0, w1 = n1;
         if (g + 1u < g1) {
-          n0 = __ldg(tw + (2u * g + 2u) * 32u);
-          n1 = __ldg(tw + (2u * g + 3u) * 32u);
+          n0 = K03_LDW(tw + (2u * g + 2u) * 32u);
+          n1 = K03_LDW(tw + (2u * g + 3u) * 32u);
         }
         const uint32_t* zw = scr + 32u + (g & 15u) * 2u;
         const int zl = (int)((zw[0] >> zsh) & 15u), zh = (int)((zw[1] >> zsh) & 15u);

@@ -37,6 +37,11 @@
  */
 #include "common.cuh"
 
+#ifndef SPK_L2HINT_K06
+#define SPK_L2HINT_K06 2 /* spk_ld_weight: k_expert_line's code and scale lines (common.cuh); G-L2, M2_NOTES.md §9 */
+#endif
+#define K06_LDW(ptr) spk_ld_weight<SPK_L2HINT_K06>(ptr)
+
 namespace {
 
 enum { X_W25 = 0, X_MXFP4 = 1 };
@@ -663,8 +668,8 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
      * activations, and each later line kLineAhead lines before it is consumed. */
     uint32_t ahead[kLineAhead];
 #pragma unroll
-    for (uint32_t d = 0; d < kLineAhead; d++) ahead[d] = d < nl ? cl[d * 32u + lane] : 0u;
-    uint32_t sn = sl[lane];
+    for (uint32_t d = 0; d < kLineAhead; d++) ahead[d] = d < nl ? K06_LDW(cl + d * 32u + lane) : 0u;
+    uint32_t sn = K06_LDW(sl + lane);
 #pragma unroll
     for (uint32_t j = 0; j < EP; j++) {
       if ((live >> j) & 1u) {
@@ -684,12 +689,12 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
     for (uint32_t li = 0; li < nl; li++) {
       if ((li & 7u) == 0u) {
         sreg = sn;
-        if (li + 8u < nl) sn = sl[((li >> 3) + 1u) * 32u + lane];
+        if (li + 8u < nl) sn = K06_LDW(sl + ((li >> 3) + 1u) * 32u + lane);
       }
       const uint32_t w = ahead[0];
 #pragma unroll
       for (uint32_t d = 0; d + 1u < kLineAhead; d++) ahead[d] = ahead[d + 1u];
-      ahead[kLineAhead - 1u] = li + kLineAhead < nl ? cl[(li + kLineAhead) * 32u + lane] : 0u;
+      ahead[kLineAhead - 1u] = li + kLineAhead < nl ? K06_LDW(cl + (li + kLineAhead) * 32u + lane) : 0u;
       uint32_t gq = g0 + q, rq = row0;
       if (gq >= G) {
         gq -= G;
