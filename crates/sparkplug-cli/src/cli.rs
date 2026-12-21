@@ -275,8 +275,8 @@ pub struct ServeArgs {
     /// Rows per prefill pass.
     #[arg(long, env = "SPARKPLUG_MAX_PREFILL_ROWS", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..=8192))]
     pub max_prefill_rows: u32,
-    /// Rows per prefill pass while other requests decode, whose next tokens wait for it: fewer keep
-    /// streams smoother, more read a prompt sooner.
+    /// Rows of prompt read between two tokens of the streams that decode: fewer keep them smoother,
+    /// more read a prompt sooner.
     #[arg(long, env = "SPARKPLUG_INTERLEAVED_PREFILL_ROWS", default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=8192))]
     pub interleaved_prefill_rows: u32,
     #[arg(long, env = "SPARKPLUG_MAX_BODY_BYTES", default_value = "32MiB", value_parser = parse_size)]

@@ -2,8 +2,8 @@
 
 **Status:** accepted (2026-12-20) as "strictly one active request in version 1, with a FIFO queue";
 **revised 2026-12-21** — the strict-c1 lock-in is superseded by multi-slot continuous batching;
-**amended 2026-12-22** — one prefill pass per tick, a short one while anything decodes, and a queue bound
-that counts the free slots. The filename is kept so that every existing link resolves; the original
+**amended 2026-12-22** — one prefill pass per tick, a short one while anything decodes, or a few short
+prompts that take no longer; and a queue bound that counts the free slots. The filename is kept so that every existing link resolves; the original
 decision is summarised under [History](#history).
 
 Version 1 generates for up to `--max-concurrency` requests at once (default **8**, configurable
@@ -50,8 +50,9 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   the waiting ones alone refused 7 of 16 simultaneous requests while 7 of 8 slots were free.
 - **The engine tick** (*amended*). One engine thread runs, per tick, one decode step for every decoding
   request, in admission order, and then one prefill pass for one request that still has prompt to read.
-  Between two tokens of a stream there is one pass at most. Before, every prefilling request ran a pass
-  in every tick: seven of them put seven passes, up to 2.3 s each, between two tokens.
+  Between two tokens of a stream there is one pass at most, or a few short ones that take no longer
+  (below). Before, every prefilling request ran a pass in every tick: seven of them put seven passes, up
+  to 2.3 s each, between two tokens.
 - **The length of a pass** (*added*). With nothing decoding, ≤ 8,192 rows (`--max-prefill-rows`, the
   Track 2 chunk), so the time to the first token of a lone request is what it was. While anything decodes,
   ≤ 1,024 (`--interleaved-prefill-rows`): about 0.4 s a pass, at 70 % of the rows per second, because every
@@ -60,6 +61,16 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
 - **Whose pass** (*added*). By turns the request admitted first and the one with the fewest rows left.
   Strict arrival order would make a short question wait for the whole of a long document ahead of it;
   plain round robin would give every prompt of a burst its first token at the end of the burst.
+- **Short prompts share a tick** (*added*). Decode steps are not batched yet, so every further tick costs
+  a step of every stream. At one pass a tick, the last of eight requests with a cached prompt and one row
+  to read would get its first token after about 0.75 s `[ESTIMATE]`; with a pass for everyone in every tick
+  it took 0.34 s `[MEASURED: p95 at c8, M2_NOTES.md §10]`. So while anything decodes, other prompts that
+  end with one pass get it in the same tick, the shortest first, as long as the passes are together worth
+  at most `--interleaved-prefill-rows` rows. Each counts 192 rows on top of its own, about 75 ms, for what
+  a pass costs whatever its length: 40 ms with one row (M2_NOTES.md §10), up to 113 ms for the experts
+  once it needs them all. That makes five one-row prompts a tick, and about 0.43 s for the last of the
+  eight `[ESTIMATE: the costs of M2_NOTES.md §10]`. No prompt is cut to fill what is left, so two long ones
+  never share a tick.
 - **The batch step.** The decoding slots of a tick form one batch step of size B. Its slots, graph
   batch and K are described by `SpkBatchView` (`batch_size`, `graph_batch`, `k_drafts`,
   `slot_ids[16]`, the per-slot step control blocks and the slot table); every launcher that takes a

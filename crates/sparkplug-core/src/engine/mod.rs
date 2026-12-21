@@ -3,8 +3,9 @@
 //! One OS thread owns the backend, the state pool and the bound architecture; the bounded FIFO
 //! queue is its command channel. Up to `min(max_concurrency, slots)` requests are active at once,
 //! each in its own slot. An engine tick is a decode step for each of them that decodes and one
-//! prefill pass for one that does not yet — multi-slot continuous batching (ADR-003 revised). With
-//! one active request the loop is the dedicated B = 1 fast path. There is no lock around the model.
+//! prefill pass for one that does not yet, or for a few with little to read — multi-slot continuous
+//! batching (ADR-003 revised). With one active request the loop is the dedicated B = 1 fast path.
+//! There is no lock around the model.
 pub mod batch;
 mod draft;
 mod fifo;
@@ -115,8 +116,8 @@ pub struct EngineConfig {
     pub queue_capacity: usize,
     /// Rows per prefill pass, 1 ..= 8,192.
     pub max_prefill_rows: u32,
-    /// Rows per prefill pass while other requests decode, 1 ..= 8,192 and never more than
-    /// `max_prefill_rows`: their next tokens wait for it.
+    /// Rows read between two tokens of the streams, 1 ..= 8,192 and never more than
+    /// `max_prefill_rows`: one pass, or a few short prompts that take no longer.
     pub interleaved_prefill_rows: u32,
     pub precapture: Precapture,
     pub router: RouterConfig,

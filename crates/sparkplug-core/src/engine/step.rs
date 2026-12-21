@@ -4,13 +4,13 @@
 //! An engine tick is one decode step for every request that decodes, in admission order, and then one
 //! prefill pass for one of those that do not yet: continuous batching with chunked prefill
 //! interleaved with decode (ADR-003 revised). While anything decodes the pass is a short one
-//! (`interleaved_prefill_rows`), because every stream waits for it; whose prompt it reads is
-//! [`Turns`]' to say. The decoding requests of a tick form one batch step ([`BatchPlan`]): its
-//! size, graph batch and K (the MTP concurrency policy) are recorded per step. The reference
-//! backend executes a batch as one B = 1 program per slot behind the same control addresses (the
-//! slot's step control block and slot record are swapped in only when the resident slot changes,
-//! so a lone request writes nothing between steps — the B = 1 fast path); the CUDA backend runs it
-//! as one per-batch-size graph over `SpkBatchView` (M1–M2).
+//! (`interleaved_prefill_rows`), because every stream waits for it, or a few short prompts take its
+//! place; whose they are is [`Turns`]' to say. The decoding requests of a tick form one batch step
+//! ([`BatchPlan`]): its size, graph batch and K (the MTP concurrency policy) are recorded per step.
+//! The reference backend executes a batch as one B = 1 program per slot behind the same control
+//! addresses (the slot's step control block and slot record are swapped in only when the resident
+//! slot changes, so a lone request writes nothing between steps — the B = 1 fast path); the CUDA
+//! backend runs it as one per-batch-size graph over `SpkBatchView` (M1–M2).
 //!
 //! A step is a window of `1 + K` rows (ARCHITECTURE.md §9.3): the request's last token and the K
 //! drafts the previous step left. Verification keeps the leading rows whose draft was the token
@@ -650,8 +650,9 @@ impl Runner {
         Ok(())
     }
 
-    /// One engine tick: a decode step for every request that decodes, then one prefill pass. So a
-    /// stream's next token waits for one pass at most, however many prompts there are to read.
+    /// One engine tick: a decode step for every request that decodes, then one prefill pass, or a few
+    /// that take no longer. So a stream's next token waits for that long at most, however many prompts
+    /// there are to read.
     fn tick(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
         let decoding: SmallVec<[SlotId; 16]> = active.iter().filter(|a| a.phase == Phase::Decode).map(|a| a.slot).collect();
         let k_req = active.iter().filter(|a| a.phase == Phase::Decode).map(|a| a.k_requested).max().unwrap_or(0);
@@ -659,11 +660,19 @@ impl Runner {
         let t0 = Instant::now();
         self.advance(sh, active, Phase::Decode, |r, a| r.decode_step(sh, a, &plan))?;
         sh.tel.batch(t0, t0.elapsed(), plan.batch_size(), plan.graph_batch, plan.k);
-        // Of the requests with a prompt to read, one gets its pass; the others are only asked whether
-        // their client is still there.
+        // Of the requests with a prompt to read, those whose turn it is get their pass; the others are
+        // only asked whether their client is still there.
         let decoding = active.iter().filter(|a| a.phase == Phase::Decode).count() as u32;
-        let turn = self.turns.next(active.iter().filter(|a| a.phase == Phase::Prefill).map(|a| (a.q.id, a.prefill_left())));
-        self.advance(sh, active, Phase::Prefill, |r, a| if turn == Some(a.q.id) { r.prefill_unit(sh, a, decoding) } else { a.check(sh).map(|()| None) })
+        let share = (decoding > 0).then_some(self.cfg.max_prefill_rows.min(self.cfg.interleaved_prefill_rows));
+        let waiting = active.iter().filter(|a| a.phase == Phase::Prefill).map(|a| (a.q.id, a.prefill_left()));
+        let turns = self.turns.next(waiting, share);
+        let max_rows = share.unwrap_or(self.cfg.max_prefill_rows);
+        // Requests share a tick only to end their prompts in it: then all of them decode in the next.
+        let batch = decoding + turns.len() as u32;
+        self.advance(sh, active, Phase::Prefill, |r, a| match turns.contains(&a.q.id) {
+            true => r.prefill_unit(sh, a, max_rows, batch),
+            false => a.check(sh).map(|()| None),
+        })
     }
 
     /// Does `unit` for each active request in `phase`, in admission order; the ones that end are
@@ -691,18 +700,14 @@ impl Runner {
         Ok(())
     }
 
-    /// One eager prefill pass; after the last one, the first token. The `decoding` streams wait for
-    /// it: with none, it is as long as a pass can be.
-    fn prefill_unit(&mut self, sh: &Shared, a: &mut Active, decoding: u32) -> Result<Option<FinishReason>, Stop> {
+    /// One eager prefill pass of at most `max_rows`; after the last one, the first token of a request
+    /// that decodes in a batch of `batch` from the next tick on.
+    fn prefill_unit(&mut self, sh: &Shared, a: &mut Active, max_rows: u32, batch: u32) -> Result<Option<FinishReason>, Stop> {
         a.check(sh)?;
         self.ensure_resident(a)?;
-        let max = match decoding {
-            0 => self.cfg.max_prefill_rows,
-            _ => self.cfg.max_prefill_rows.min(self.cfg.interleaved_prefill_rows),
-        };
         let (i, start, l) = (a.tr.chunks.len(), a.prefilled, a.q.req.prompt.len() as Position);
         // The pool bounds the checkpoints per pass.
-        let len = pass_rows(start, l, max, |start, max| self.pool.prefill_pass_rows(a.lease.as_ref().unwrap(), start, max));
+        let len = pass_rows(start, l, max_rows, |start, max| self.pool.prefill_pass_rows(a.lease.as_ref().unwrap(), start, max));
         let last = start + len as Position == l;
         let t = Instant::now();
         let entries = self.ring_entries;
@@ -739,7 +744,7 @@ impl Runner {
             return Ok(None);
         }
         a.timings.prefill = a.t_admit.elapsed();
-        self.first_token(sh, a, rows, decoding)
+        self.first_token(sh, a, rows, batch)
     }
 
     /// Tokens the request may still emit.
@@ -789,9 +794,9 @@ impl Runner {
     }
 
     /// The first token: the last prompt row as row 0 of a K = 0 window at position L − 1, sampled
-    /// from the logits the last prefill pass `rows` left. From the next tick on the request decodes
-    /// beside `decoding` others.
-    fn first_token(&mut self, sh: &Shared, a: &mut Active, rows: PrefillRows, decoding: u32) -> Result<Option<FinishReason>, Stop> {
+    /// from the logits the last prefill pass `rows` left. The drafter makes what a batch of `batch`,
+    /// the next tick's, has a use for.
+    fn first_token(&mut self, sh: &Shared, a: &mut Active, rows: PrefillRows, batch: u32) -> Result<Option<FinishReason>, Stop> {
         let l = a.q.req.prompt.len() as Position;
         let entries = self.ring_entries;
         a.ctl.position = l - 1;
@@ -801,7 +806,7 @@ impl Runner {
         (a.ctl.rows, a.ctl.k_drafts) = (1, 0);
         self.write_ctl(&a.ctl)?;
         let t = Instant::now();
-        let drafter = self.drafter_for(a, self.k_of(a, decoding + 1), Self::tokens_left(a), l - 1);
+        let drafter = self.drafter_for(a, self.k_of(a, batch), Self::tokens_left(a), l - 1);
         // K14 samples the first token as it samples any other, from the full head's logits
         // (CUDA_KERNELS.md K14). A draw that does not fit its working set is the host's, as is
         // every token of a request the host samples.

@@ -1,17 +1,24 @@
 //! Prefill planning: the length of each eager pass over `[restore point, prompt end)`, and whose
-//! prompt the next one reads.
+//! prompts the next ones read.
+use smallvec::SmallVec;
+
 use crate::ids::Position;
 
 /// Default (and largest) prefill pass: 8,192 rows. Spark A Track 2 measured +4.25 % on an 8K
 /// prefill with 8,192-row chunking against the baseline's smaller chunks, at the same peak scratch.
 pub const DEFAULT_PREFILL_CHUNK_ROWS: u32 = 8_192;
 
-/// Default prefill pass while other requests decode: 1,024 rows. Every stream waits for the pass, so
-/// it is much shorter than a full one. Each pass streams the experts from memory anew, whatever its
+/// Default for the rows read between two tokens of the streams: 1,024. Every stream waits for them, so
+/// it is much shorter than a full pass. Each pass streams the experts from memory anew, whatever its
 /// length (up to 113 ms, CUDA_KERNELS.md K07), so it is not shorter still. Against the 2.28 s of
 /// 8,139 rows (M2_NOTES.md §1) that is about 0.4 s a pass, at 70 % of the rows per second
 /// `[ESTIMATE]`.
 pub const DEFAULT_INTERLEAVED_PREFILL_ROWS: u32 = 1_024;
+
+/// What a pass costs whatever its length, in rows of a long one. About 75 ms: between the 40 ms from a
+/// tail of one row to its first token (M2_NOTES.md §10) and the 113 ms of streaming every expert once
+/// `[ESTIMATE]`.
+const PASS_ROWS: Position = 192;
 
 /// The rows of the pass at `start` of a prompt that ends at `end`: at most `max_rows`.
 /// `rows_of(start, max)` may shorten it (`StatePool::prefill_pass_rows`: no more checkpoints per
@@ -21,8 +28,8 @@ pub(crate) fn pass_rows(start: Position, end: Position, max_rows: u32, rows_of: 
     rows_of(start, max).clamp(1, max)
 }
 
-/// Whose prompt the next pass reads when several requests have one to read: by turns that of the
-/// request that came first and that of the one with the fewest rows left. So prompts of one length are
+/// Whose prompts are read next when several requests have one to read. The first pass goes by turns to
+/// the request that came first and to the one with the fewest rows left. So prompts of one length are
 /// read one after the other, a short prompt behind a long one waits for about one pass, and nobody
 /// starves, because the first in line gets every other pass at least.
 #[derive(Debug, Default)]
@@ -31,12 +38,24 @@ pub(crate) struct Turns {
 }
 
 impl Turns {
-    /// Of `waiting` — each request and the rows it has left, in the order they came.
-    pub fn next<T>(&mut self, mut waiting: impl Iterator<Item = (T, Position)>) -> Option<T> {
-        // Of several with as few rows, `min_by_key` takes the first.
-        let next = if self.shortest { waiting.min_by_key(|w| w.1) } else { waiting.next() };
-        self.shortest ^= next.is_some();
-        next.map(|w| w.0)
+    /// The requests that get a pass in this tick, of `waiting`: each with the rows it has left, in the
+    /// order they came. One of them by turns; and if streams wait for passes worth `share` rows, the
+    /// shortest of the others too, as many as end their prompts within what is left of it. No prompt
+    /// is cut to fill the rest, so if there are several, all of them end.
+    pub fn next<T>(&mut self, waiting: impl Iterator<Item = (T, Position)>, share: Option<u32>) -> SmallVec<[T; 16]> {
+        let mut waiting: SmallVec<[(T, Position); 16]> = waiting.collect();
+        // Of several with as few rows, `min_by_key` takes the first, and so does the sort below.
+        let turn = if self.shortest { (0..waiting.len()).min_by_key(|&i| waiting[i].1) } else { Some(0) };
+        let Some(turn) = turn.filter(|&i| i < waiting.len()) else { return SmallVec::new() };
+        self.shortest ^= true;
+        let (first, rows) = waiting.remove(turn);
+        let mut rest = share.map_or(0, Position::from).saturating_sub(rows + PASS_ROWS);
+        waiting.sort_by_key(|w| w.1);
+        let more = waiting.into_iter().map_while(|(id, rows)| {
+            rest = rest.checked_sub(rows + PASS_ROWS)?;
+            Some(id)
+        });
+        std::iter::once(first).chain(more).collect()
     }
 }
 
@@ -59,26 +78,51 @@ mod tests {
         passes_with(start, end, max_rows, |_, rows| rows)
     }
 
-    /// Who gets each pass of `rows` rows until the prompts of `left` are read, one letter a request.
-    fn turns(left: &[Position], rows: Position) -> String {
-        let (mut turns, mut left, mut out) = (Turns::default(), left.to_vec(), String::new());
-        while let Some(i) = turns.next(left.iter().copied().enumerate().filter(|w| w.1 > 0)) {
-            left[i] -= left[i].min(rows);
-            out.push((b'a' + i as u8) as char);
+    /// Who gets a pass in each tick until the prompts of `left` are read, one letter a request, while
+    /// others wait for passes worth `share` rows.
+    fn ticks(left: &[Position], share: u32) -> String {
+        let (mut turns, mut left, mut out) = (Turns::default(), left.to_vec(), vec![]);
+        loop {
+            let waiting = left.iter().copied().enumerate().filter(|w| w.1 > 0);
+            let tick = turns.next(waiting, Some(share));
+            if tick.is_empty() {
+                return out.join(" ");
+            }
+            for &i in &tick {
+                left[i] -= left[i].min(share as Position);
+                assert!(tick.len() == 1 || left[i] == 0, "prompts share a tick only if all of them end in it");
+            }
+            out.push(tick.iter().map(|&i| (b'a' + i as u8) as char).collect::<String>());
         }
-        out
     }
 
     #[test]
     fn turns_go_to_the_first_and_to_the_shortest() {
-        assert_eq!(turns(&[30], 10), "aaa");
-        assert_eq!(turns(&[30, 30, 30], 10), "aaabbbccc", "prompts of one length: in the order they came");
-        assert_eq!(turns(&[60, 10, 10], 10), "abacaaaa", "a short one waits for one pass, not for the whole prompt ahead of it");
-        assert_eq!(turns(&[20, 60, 10], 10), "aabcbbbbb", "of two as short, the one that came first");
-        assert_eq!(turns(&[10, 50, 30], 10), "acbcbcbbb");
+        assert_eq!(ticks(&[30], 10), "a a a");
+        assert_eq!(ticks(&[30, 30, 30], 10), "a a a b b b c c c", "prompts of one length: in the order they came");
+        assert_eq!(ticks(&[60, 10, 10], 10), "a b a c a a a a", "a short one waits for one pass, not for the whole prompt ahead of it");
+        assert_eq!(ticks(&[20, 60, 10], 10), "a a b c b b b b b", "of two as short, the one that came first");
+        assert_eq!(ticks(&[10, 50, 30], 10), "a c b c b c b b b");
         // Nobody to serve is nobody's turn.
-        let mut t = Turns::default();
-        assert_eq!((t.next(std::iter::empty::<(u8, Position)>()), t.next([('a', 9), ('b', 1)].into_iter())), (None, Some('a')));
+        let (mut t, nobody) = (Turns::default(), std::iter::empty::<(char, Position)>);
+        assert!(t.next(nobody(), None).is_empty() && t.next(nobody(), Some(1_024)).is_empty());
+        assert_eq!(t.next([('a', 9), ('b', 1)].into_iter(), None).as_slice(), ['a']);
+        assert_eq!(t.next([('a', 9), ('b', 1), ('c', 1)].into_iter(), None).as_slice(), ['b'], "one pass, if no stream waits");
+    }
+
+    #[test]
+    fn short_prompts_share_a_tick() {
+        // As many as are worth one long pass, each counting 192 rows on top of its own.
+        assert_eq!(ticks(&[1; 8], 1_024), "abcde fgh");
+        assert_eq!(ticks(&[12; 6], 1_024), "abcde f", "5 × 204 = 1,020");
+        assert_eq!(ticks(&[13; 6], 1_024), "abcd ef", "5 × 205 = 1,025");
+        assert_eq!(ticks(&[320, 320, 320], 1_024), "ab c", "2 × 512 = 1,024");
+        assert_eq!(ticks(&[700, 700], 1_024), "a b");
+        assert_eq!(ticks(&[1, 1, 1], 385), "a b c", "a limit too low for two");
+        // The shortest of the others, and only those that end with their pass: b is never cut to fit.
+        assert_eq!(ticks(&[100, 2_000, 400, 1, 2], 1_024), "ade c b b");
+        // A long pass takes the tick to itself; the long prompt gets every other one.
+        assert_eq!(ticks(&[4_000, 1, 1, 1, 1, 1, 1, 1], 1_024), "a bcdef a gh a a");
     }
 
     #[test]

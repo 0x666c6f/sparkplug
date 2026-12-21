@@ -1,4 +1,4 @@
-//! S-1…S-8: what the engine tick and the queue promise to several requests at once
+//! S-1…S-9: what the engine tick and the queue promise to several requests at once
 //! (ARCHITECTURE.md §7.3, ADR-003), at c4, c8 and c16 on the reference backend. The order of the
 //! work is read from the spans the engine recorded, so nothing here depends on how long it took.
 mod common;
@@ -53,8 +53,12 @@ fn passes(schedule: &[Unit]) -> Vec<(u64, u64)> {
     schedule.iter().filter_map(pass).collect()
 }
 
-/// What a stream is promised: from one of its token events to the next, the engine runs at most one
-/// prefill pass, of at most `limit` rows, and one step of each other stream.
+/// What a prefill pass costs whatever its length, in rows (ARCHITECTURE.md §7.3).
+const PASS: u64 = 192;
+
+/// What a stream is promised: from one of its token events to the next, the engine runs one step of
+/// each other stream at most, and one prefill pass of at most `limit` rows — or several short ones
+/// that together are worth no more than `limit`.
 fn assert_no_stream_is_stalled(schedule: &[Unit], limit: u64) {
     let mut last_pass: HashMap<u64, usize> = HashMap::new();
     for (i, u) in schedule.iter().enumerate() {
@@ -75,8 +79,9 @@ fn assert_no_stream_is_stalled(schedule: &[Unit], limit: u64) {
         let from = sent.insert(id, i).expect("a request decodes after its prompt");
         let between = &schedule[from + 1..i];
         let passes = passes(between);
-        assert!(passes.len() <= 1, "request {id} waited for {} prefill passes: {between:?}", passes.len());
         assert!(passes.iter().all(|p| p.1 <= limit), "request {id} waited for a pass of more than {limit} rows: {passes:?}");
+        let worth: u64 = passes.iter().map(|p| p.1 + PASS).sum();
+        assert!(passes.len() <= 1 || worth <= limit, "request {id} waited for {} prefill passes: {between:?}", passes.len());
         let mut steps: Vec<u64> = between.iter().filter(|u| matches!(u, Unit::Step { .. })).map(|u| u.request()).collect();
         let n = steps.len();
         steps.sort_unstable();
@@ -159,6 +164,21 @@ fn s2_a_prompt_that_keeps_nobody_waiting_is_read_in_full_passes() {
     stream.collect_blocking();
     second.collect_blocking();
     assert_eq!(passes(&self::schedule(&r))[1..], [(2, 64), (2, 64), (2, 22)]);
+
+    // And one pass at a time, though three of these would fit: whoever gets a first token is a stream
+    // from then on, and waits like one.
+    let on = Arc::new(AtomicBool::new(true));
+    let pause_on = Some(armed(&on, prefill_start()));
+    let r = rig_with(RigOptions { slots: 8, max_prefill_rows: 640, interleaved_prefill_rows: Some(400), pause_on, ..Default::default() });
+    let mut gs = vec![r.engine.submit(fixed(&distinct(&r, 0, 1_000), 2)).unwrap()];
+    r.gate.wait_paused();
+    gs.extend((1..8).map(|i| r.engine.submit(fixed(&distinct(&r, i, 13), 2)).unwrap()));
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    gs.into_iter().for_each(|g| drop(g.collect_blocking()));
+    let schedule = self::schedule(&r);
+    assert_no_stream_is_stalled(&schedule, 400);
+    assert_eq!(passes(&schedule)[..3], [(1, 640), (2, 13), (1, 360)]);
 }
 
 /// S-3: a short prompt does not wait for the whole of a long one ahead of it, and the short ones
@@ -387,4 +407,34 @@ fn mixed_traffic(slots: u32, k: u8) {
     assert!(st.cancelled <= all * 3 / 10 + 3, "{st:?}");
     assert!((slots / 2 + 1..=slots).contains(&st.max_active), "hardly concurrent, or more than there are slots: {st:?}");
     assert_eq!((st.active, st.queued, r.pool.stats().slots_leased), (0, 0, 0));
+}
+
+/// S-9: short prompts that arrive together — follow-up turns whose history is cached — share a tick, as
+/// many as are worth one long pass. At one a tick, the last of them would wait for a step of every
+/// stream once for each prompt ahead of it. They know what they will decode in: a batch of more than
+/// two, for which nobody drafts.
+#[test]
+fn s9_short_prompts_that_arrive_together_share_a_tick() {
+    for (slots, shares) in [(4, vec![3]), (8, vec![5, 2]), (16, vec![5, 5, 5])] {
+        let script = DraftScript::default();
+        (0..slots).for_each(|slot| script.set_slot(slot, 0, &[], &[]));
+        let o = RigOptions { slots, max_concurrency: Some(slots), default_k: 2, after: Some(script.hook()), ..Default::default() };
+        let (r, stream, go) = held_stream(o, 60);
+        // Five passes of 12 rows are worth 1,020 of the 1,024.
+        let requests: Vec<_> = (1..slots as usize).map(|i| fixed(&distinct(&r, i, 12), 20)).collect();
+        let gs: Vec<_> = requests.iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
+        go(&r);
+        for (g, want) in gs.into_iter().zip(alone(&requests)) {
+            assert_eq!(emitted_tokens(&g.collect_blocking()), want);
+        }
+        stream.collect_blocking();
+        let schedule = schedule(&r);
+        assert_no_stream_is_stalled(&schedule, 1_024);
+        // The passes between one step of the stream and its next, where there were any.
+        let between = schedule.split(|u| matches!(u, Unit::Step { request: 1, .. })).skip(1);
+        let shared: Vec<usize> = between.map(|units| passes(units).len()).filter(|&n| n > 0).collect();
+        assert_eq!(shared, shares, "at c{slots}");
+        let drafted: Vec<u32> = (0..slots).filter(|&slot| script.programs(slot) > 0).collect();
+        assert_eq!(drafted, [0], "the slots drafted for at c{slots}: only the stream decodes alone");
+    }
 }

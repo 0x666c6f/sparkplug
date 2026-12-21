@@ -156,7 +156,7 @@ pub struct EngineConfig {
     pub queue_capacity: usize,     // default 8: requests waiting beside the active ones (§7.3)
     pub max_concurrency: u32,      // default 8, 1..=16: requests active at once (ADR-003 revised)
     pub max_prefill_rows: u32,     // default 8_192 (Spark A Track 2: +4.25 % at 8K prefill)
-    pub interleaved_prefill_rows: u32, // default 1_024: rows per pass while other requests decode (§7.3)
+    pub interleaved_prefill_rows: u32, // default 1_024: rows read between two tokens of the streams (§7.3)
     pub precapture: Precapture,    // Default | All | None
     pub router: RouterConfig,      // min_k 6, cum_mass 0.90, unpruned_blocks [27]
     pub head: HeadConfig,          // screen margin 10.0, cap 512, audit_every 0
@@ -408,7 +408,7 @@ pub trait Tokenizer: Send + Sync {
 The FIFO queue is the bounded command channel into the engine thread: there is no lock around the model.
 The engine thread admits requests from it in arrival order while fewer than
 `min(max_concurrency, slots)` are active and runs one **tick** at a time: a decode step for every request
-that decodes, then one prefill pass for one that does not yet (§7.3). The decoding requests of a
+that decodes, then a prefill pass for one that does not yet, or for a few with little to read (§7.3). The decoding requests of a
 tick form one batch (`BatchPlan`: slot ids, graph batch size, MTP K) — continuous batching without a
 separate scheduler thread ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). With one active
 request the tick is the **B = 1 fast path**: nothing is re-planned, the control block and slot record are
@@ -836,12 +836,17 @@ There is no priority and no pre-emption. The fairness rule is the tick:
 
 1. one decode step for every decoding request, in admission order;
 2. one prefill pass for one request that still has prompt to read — at most `max_prefill_rows` (8,192)
-   rows if nothing decodes, at most `interleaved_prefill_rows` (1,024) if anything does.
+   rows if nothing decodes, at most `interleaved_prefill_rows` (1,024) if anything does;
+3. if anything decodes, a pass for each of the shortest other prompts, as long as it ends the prompt and
+   the passes of the tick are together worth at most `interleaved_prefill_rows`. A pass is worth its rows
+   and 192 more, for what it costs whatever its length.
 
-The pass goes by turns to the request admitted first and to the one with the fewest rows left. So a
-stream's next token waits for one short pass at most, however many prompts arrive; prompts of one length
-are read one after the other, in arrival order; a short prompt behind a long one waits for about one pass;
-and no prompt starves, because the first in line gets every other pass at least.
+The pass of rule 2 goes by turns to the request admitted first and to the one with the fewest rows left.
+So a stream's next token waits for one short pass at most, or for a few that take about as long, however
+many prompts arrive; prompts of one length are read one after the other, in arrival order; a short prompt
+behind a long one waits for about one pass; short ones that arrive together, such as follow-up turns whose
+history is cached, do not each wait for another step of every stream; and no prompt starves, because the
+first in line has every other turn at least.
 
 A client that disconnects while queued is removed; one that disconnects while active is cancelled at the
 next tick and its slot released, whether or not it had a turn.

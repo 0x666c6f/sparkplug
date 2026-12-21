@@ -299,6 +299,11 @@ impl DraftScript {
         self.0.lock().unwrap().slots.insert(slot, SlotScript { prompt_len, truth: truth.to_vec(), pattern: pattern.to_vec(), programs: 0 });
     }
 
+    /// The programs that drafted for `slot` since it was scripted; an empty pattern only counts them.
+    pub fn programs(&self, slot: SlotId) -> usize {
+        self.0.lock().unwrap().slots[&slot].programs
+    }
+
     /// Drafts rewritten so far: `(right, wrong)`.
     pub fn rewritten(&self) -> (u64, u64) {
         let s = self.0.lock().unwrap();
