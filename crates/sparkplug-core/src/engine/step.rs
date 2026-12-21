@@ -49,6 +49,8 @@ struct Runner {
     kv_per_pos: u64,
     /// The request whose step control block and slot record are in control memory.
     resident: Option<RequestId>,
+    /// `DeviceCaps::in_graph_stochastic` of the backend.
+    stochastic_in_graph: bool,
     // Keeps adopted weight memory alive for as long as the backend may read it.
     _weights: Arc<dyn WeightStore>,
 }
@@ -279,6 +281,7 @@ impl Runner {
         let bound = arch.bind(weights.as_ref(), &scratch, weights.recipe())?;
         let outputs = bound.outputs();
         let cap = cfg.max_concurrency.min(pool.stats().slots).max(1) as usize;
+        let stochastic_in_graph = backend.caps().in_graph_stochastic;
         Ok(Runner {
             capacity: cfg.max_context.min(spec.max_context) as Position,
             cap,
@@ -294,6 +297,7 @@ impl Runner {
             vocab: spec.vocab_size as usize,
             eos: spec.eos,
             ring_entries: geom.ring_entries as u32,
+            stochastic_in_graph,
             _weights: weights,
         })
     }
@@ -345,8 +349,11 @@ impl Runner {
     /// slot and restores the longest cached prefix. Prefill runs in later ticks.
     fn admit(&mut self, sh: &Shared, q: Queued) -> (Active, Result<(), Stop>) {
         let t_admit = Instant::now();
-        let sampler: Box<dyn Sampler> =
-            if q.req.logprobs.is_none() && GraphSampler.supports(&q.req.sampling, None) { Box::new(GraphSampler) } else { Box::new(HostSampler::default()) };
+        // The device samples in the graph when it can; a backend whose K14 is greedy-only hands
+        // temperature > 0 to the host sampler (same algorithm, from the full logits).
+        let in_graph =
+            q.req.logprobs.is_none() && GraphSampler.supports(&q.req.sampling, None) && (self.stochastic_in_graph || q.req.sampling.temperature == 0.0);
+        let sampler: Box<dyn Sampler> = if in_graph { Box::new(GraphSampler) } else { Box::new(HostSampler::default()) };
         let mut ctl = SpkStepCtl { k_drafts: 0, rows: 1, ..Default::default() };
         let mut sampler = sampler;
         sampler.configure(&q.req.sampling, &mut ctl);

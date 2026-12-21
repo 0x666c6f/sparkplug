@@ -74,7 +74,7 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
             m.write(sv.kv_rows[l] + p * kvb, &row)?;
             let x = m.bf16(a.x + (r * d * 2) as u64, d)?;
             let mut kw = vec![0.0; idim + ih];
-            wkp.matvec(&x, &mut kw);
+            wkp.matvec_lanes64(&x, &mut kw);
             let key = layer_norm(&kw[..idim], &kn[..idim], &kn[idim..], 1e-6);
             let (codes, s) = fp8_quant(&key);
             let mut rec = codes;

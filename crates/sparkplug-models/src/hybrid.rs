@@ -208,6 +208,8 @@ impl HybridArch {
     }
 }
 
+/// Rows of the indexer-score scratch (`idx_scores`).
+const SCORE_ROWS: u32 = 64;
 const BF16: u64 = 2;
 const F32: u64 = 4;
 
@@ -306,6 +308,7 @@ impl ModelArch for HybridArch {
             let g = d.gdp;
             add("gdp_u", m * (g.conv_channels() + g.o_dim()) as u64 * BF16);
             add("gdp_o", m * g.o_dim() as u64 * BF16);
+            add("gdp_rec", m * g.record_bytes());
         }
         if self.n_dsa() > 0 {
             add("qkv", m * ((d.attn_heads + 2) * d.head_dim) as u64 * BF16);
@@ -314,16 +317,23 @@ impl ModelArch for HybridArch {
             add("q_idx", m * (d.idx_heads * d.idx_dim) as u64 * BF16);
             add("sel", m * d.idx_topk as u64 * 4);
             add("attn", m * (d.attn_heads * d.head_dim) as u64 * BF16);
+            // Indexer scores of the CUDA top-k (K11): `max_context` positions for each row of a
+            // group of SCORE_ROWS rows (the launcher takes the rows of a pass group by group).
+            add("idx_scores", SCORE_ROWS as u64 * limits.max_context.max(1) as u64 * F32);
         }
         if self.has_ffn(FfnKind::Dense) {
             add("mlp_h", m * d.hidden as u64 * BF16);
         }
         if self.has_ffn(FfnKind::Moe) {
             let k = d.top_k as u64;
+            add("router_logits", m * d.experts as u64 * F32);
             add("route_ids", m * k * 4);
             add("route_w", m * k * 4);
             add("groups", GroupsLayout::new(d.experts, m as u32, d.top_k).bytes());
             add("lat_a", m * d.expert_latent as u64 * BF16);
+            // Per (row, slot): the experts' hidden activations (FP16) and outputs (f32), K06–K08.
+            add("moe_h", m * k * d.expert_hidden as u64 * 2);
+            add("moe_y", m * k * d.expert_latent as u64 * F32);
             add("lat_out", m * d.expert_latent as u64 * BF16);
             add("lat_up", m * dm * BF16);
             add("shared_h", m * d.expert_hidden as u64 * BF16);
@@ -427,6 +437,9 @@ impl ModelArch for HybridArch {
             fin: s("fin")?,
             gdp_u: opt("gdp_u"),
             gdp_o: opt("gdp_o"),
+            gdp_rec: opt("gdp_rec"),
+            idx_scores: opt("idx_scores"),
+            score_stride: scratch.buffers.get("idx_scores").map(|b| (b.bytes / (SCORE_ROWS as u64 * F32)) as u32).unwrap_or(0),
             qkv: opt("qkv"),
             head_w: opt("head_w"),
             x_ln: opt("x_ln"),
@@ -434,10 +447,13 @@ impl ModelArch for HybridArch {
             sel: opt("sel"),
             attn: opt("attn"),
             mlp_h: opt("mlp_h"),
+            router_logits: opt("router_logits"),
             route_ids: opt("route_ids"),
             route_w: opt("route_w"),
             groups: opt("groups"),
             lat_a: opt("lat_a"),
+            moe_h: opt("moe_h"),
+            moe_y: opt("moe_y"),
             lat_out: opt("lat_out"),
             lat_up: opt("lat_up"),
             shared_h: opt("shared_h"),
@@ -548,6 +564,10 @@ struct Bufs {
     fin: Dev,
     gdp_u: Dev,
     gdp_o: Dev,
+    gdp_rec: Dev,
+    idx_scores: Dev,
+    /// Positions per row of `idx_scores`.
+    score_stride: u32,
     qkv: Dev,
     head_w: Dev,
     x_ln: Dev,
@@ -555,10 +575,13 @@ struct Bufs {
     sel: Dev,
     attn: Dev,
     mlp_h: Dev,
+    router_logits: Dev,
     route_ids: Dev,
     route_w: Dev,
     groups: Dev,
     lat_a: Dev,
+    moe_h: Dev,
+    moe_y: Dev,
     lat_out: Dev,
     lat_up: Dev,
     shared_h: Dev,
@@ -726,7 +749,7 @@ impl BoundHybrid {
                             u: b.gdp_u,
                             x: b.xa,
                             out: b.gdp_o,
-                            records: 0,
+                            records: b.gdp_rec,
                             decay_beta: *decay_beta,
                             conv: *conv,
                             decay_params: *decay_params,
@@ -767,6 +790,7 @@ impl BoundHybrid {
                             flags: 0,
                             d_model: dm.d_model,
                             reserved: 0,
+                            records: b.gdp_rec,
                         };
                         sink.launch(&KernelCall::GdpDecode(&a))?;
                     }
@@ -802,6 +826,9 @@ impl BoundHybrid {
                     head_dim: dm.head_dim,
                     idx_heads: dm.idx_heads,
                     idx_dim: dm.idx_dim,
+                    scores: b.idx_scores,
+                    scores_stride: b.score_stride,
+                    scores_rows: SCORE_ROWS,
                 };
                 sink.launch(&KernelCall::DsaIndex(&idx))?;
                 self.linear(sink, pass, *wq_b, b.x_ln, b.q_idx, Epi::None)?;
@@ -836,7 +863,7 @@ impl BoundHybrid {
             bias: m.bias,
             x: b.xb,
             logits_in: 0,
-            logits: 0,
+            logits: b.router_logits,
             ids: b.route_ids,
             weights: b.route_w,
             groups: b.groups,
@@ -858,8 +885,8 @@ impl BoundHybrid {
             experts: m.experts,
             a: b.lat_a,
             groups: b.groups,
-            h: 0,
-            y: 0,
+            h: b.moe_h,
+            y: b.moe_y,
             out: b.lat_out,
             latent_norm_weight: m.latent_norm,
             eps: dm.eps,

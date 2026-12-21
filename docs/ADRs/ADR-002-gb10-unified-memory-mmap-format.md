@@ -1,6 +1,6 @@
 # ADR-002: A dedicated memory-mapped artifact format for unified memory (`.splug`)
 
-**Status:** accepted (2026-12-20); the preferred residency tier is pending the M0 measurement (gate G-C0)
+**Status:** accepted (2026-12-20); residency tier decided by the M0 measurement (2026-12-21, below)
 
 sparkplug loads exactly one file format, `.splug`: every tensor is stored in the byte order its kernel
 reads, tiles aligned to 128 bytes, tensors to 4 KiB, sections to 2 MiB, with fixed-size descriptors,
@@ -52,3 +52,23 @@ character from Synology `.spk` and SharePoint `.sppkg`.
   the format and the converter, not artifacts.
 - If zero-copy registration turns out not to work on the GB10, cold start is bounded below by a 31.8 GB
   memory copy and gate G-C3 must be re-examined (risk R-1 in [SPEC.md](../SPEC.md) §12).
+
+## M0 update (2026-12-21): the residency tier, measured
+
+Gate G-C0 ran on Spark A with the real 31.8 GB artifact ([M0_NOTES.md](../M0_NOTES.md) §4.2).
+
+- Zero-copy works: the GB10 reports `HostRegisterSupported` 1 and
+  `PageableMemoryAccessUsesHostPageTables` 1; both the registered and the pageable tier read the mapped
+  file with a correct checksum. Risk R-1 as written (zero-copy does not work) does not materialise.
+- Zero-copy is slower to read: host memory streams at about 162 GB/s, device memory at 233 GB/s. Decode
+  is bandwidth-bound, so 30% less bandwidth is 30% less decode speed.
+- **Decision: weights live in device memory** (`--residency auto` = `device` on a CUDA backend). The
+  format's alignment rules still pay: the load is one streaming copy of whole sections (0.31 s) after
+  one `cudaMalloc` (1.0–1.1 s), and the file needs no parsing or re-tiling.
+- Consequences changed: two copies of the weights exist while the file stays in the page cache (the
+  kernel may evict it under pressure; `posix_fadvise(DONTNEED)` after the copy is the option if RAM
+  becomes tight), and cold start is bounded below by `cudaMalloc` plus one copy: 1.35–1.45 s measured,
+  against the 1.2 s stage budget, with `ready` at 1.8–1.9 s. Gate G-C3 (< 3 s) stays reachable.
+- A `hybrid` tier (hot sections in device memory, experts and embedding zero-copy) loads in 0.30 s and
+  is kept as an option, not the default.
+

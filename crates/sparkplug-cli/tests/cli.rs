@@ -70,7 +70,8 @@ fn version_names_the_features_and_the_abi() {
     assert_eq!(code(&o), 0);
     let v = stdout(&o);
     assert!(v.starts_with("sparkplug 0.1.0 (git "), "{v}");
-    assert!(v.contains("cuda=off") && v.contains("abi 1"), "{v}");
+    let cuda = if cfg!(feature = "cuda") { "cuda=on" } else { "cuda=off" };
+    assert!(v.contains(cuda) && v.contains("abi 1"), "{v}");
 }
 
 #[test]
@@ -226,6 +227,12 @@ fn artifacts_that_cannot_run_here_map_to_their_exit_codes() {
     let junk = dir.path().join("junk.splug");
     std::fs::write(&junk, vec![0x42u8; 8192]).unwrap();
     assert_eq!(code(&run(&["run", s(&junk), "-p", "x"])), 3);
+    // The reference backend has one residency; a device tier asked of it is refused, not ignored.
+    assert_eq!(code(&run(&["run", s(&f.artifact), "-p", "x", "--backend", "reference", "--residency", "registered"])), 4);
+    if cfg!(feature = "cuda") {
+        // What a build with the CUDA backend does with these is the GPU suites' business.
+        return;
+    }
     // The same file declaring NemoChonk-Nano: needs the CUDA backend, which this build lacks.
     let mut bytes = std::fs::read(&f.artifact).unwrap();
     let mut h = sparkplug_format::header::FileHeader::decode(&bytes[..256]).unwrap();
@@ -238,6 +245,7 @@ fn artifacts_that_cannot_run_here_map_to_their_exit_codes() {
     assert_eq!(code(&run(&["serve", s(&nano), "--port", "0"])), 4);
     assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "kernels"])), 4);
     assert_eq!(code(&run(&["run", s(&f.artifact), "-p", "x", "--residency", "registered"])), 4);
+    assert_eq!(code(&run(&["run", s(&f.artifact), "-p", "x", "--backend", "shadow"])), 4);
 }
 
 fn http_get(addr: &str, path: &str) -> (u16, String) {

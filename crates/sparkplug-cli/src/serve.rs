@@ -11,6 +11,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         turn_keep: a.turn_keep,
         queue_capacity: a.queue_capacity,
         max_prefill_rows: a.max_prefill_rows,
+        profile: false,
     };
     let mut m = model::open(&a.artifact, &a.engine, &pool)?;
     let cfg = sparkplug_server::ServerConfig {

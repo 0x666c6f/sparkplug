@@ -1,0 +1,191 @@
+//! K03 on the device at NemoChonk-Nano's matrix shapes: the single-row INT4 decode path
+//! (`k_linear_u4`, the 4-bit tensor core) against the reference backend, for every epilogue it
+//! serves, every column split its launch plan picks, several rounds, the commit-row selector, and
+//! activations at the edges of its fixed-point staging. The tiny fixture cannot reach this path:
+//! its matrices have fewer than 16 groups. Needs a CUDA device (feature `cuda`).
+#![cfg(feature = "cuda")]
+
+use sparkplug_core::backend::*;
+use sparkplug_core::layouts::int4_stride;
+use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, f32_to_bf16_bytes};
+use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::weights::TensorFormat;
+use sparkplug_cuda::CudaBackend;
+use sparkplug_format::formats::int4;
+
+fn put<B: Backend>(b: &mut B, bytes: &[u8], class: MemClass) -> Dev {
+    let buf = b.alloc(bytes.len().max(1) as u64, class).unwrap();
+    b.write(buf.dev, bytes).unwrap();
+    buf.dev
+}
+
+fn noise(i: usize) -> f32 {
+    ((i.wrapping_mul(2654435761) >> 7) % 20001) as f32 / 10000.0 - 1.0
+}
+
+/// A packed INT4G32_T16 matrix with weights of mixed sign and per-row spread.
+fn tiles(n: usize, k: usize) -> Vec<u8> {
+    let w: Vec<f32> = (0..n * k).map(|i| noise(i) * 0.05 * (1.0 + (i / k % 7) as f32)).collect();
+    int4::pack(&int4::quantize(&w, n, k))
+}
+
+struct Case<'a> {
+    n: usize,
+    k: usize,
+    tiles: &'a [u8],
+    /// `[rows, k]`, as BF16 bytes.
+    x: &'a [u8],
+    rows: u32,
+    commit_row: Option<u32>,
+    epilogue: u32,
+}
+
+/// The stored output of the selected row.
+fn run<B: Backend>(b: &mut B, c: &Case) -> Vec<u8> {
+    let (n, k) = (c.n, c.k);
+    let w = SpkWeight {
+        dev: put(b, c.tiles, MemClass::Scratch),
+        bytes: c.tiles.len() as u64,
+        format: TensorFormat::Int4G32T16 as u16 as u32,
+        n: n as u32,
+        k: k as u32,
+        group: 32,
+        tile_rows: 16,
+        stride_bytes: int4_stride(k as u64),
+        sub_offsets: int4::sub_offsets(k as u64),
+        ..Default::default()
+    };
+    let width = if c.epilogue == SPK_EPI_F32 { 4 } else { 2 };
+    let rows = c.rows as usize;
+    let add: Vec<f32> = (0..rows * n).map(|i| noise(i + 99) * 3.0).collect();
+    let y = put(b, &vec![0u8; rows * n * width], MemClass::Scratch);
+    let ctl = SpkStepCtl { commit_row: c.commit_row.unwrap_or(0), ..Default::default() };
+    let a = SpkLinearArgs {
+        w,
+        x: put(b, c.x, MemClass::Scratch),
+        y,
+        add: put(b, &f32_to_bf16_bytes(&add), MemClass::Scratch),
+        ctl: put(b, &ctl.to_bytes(), MemClass::Control),
+        epilogue: c.epilogue,
+        rows: c.rows,
+        row_sel: if c.commit_row.is_some() { SPK_ROWS_COMMIT } else { SPK_ROWS_ALL },
+        ..Default::default()
+    };
+    b.launch(&KernelCall::LinearDecode(&a)).unwrap();
+    b.sync().unwrap();
+    let row = c.commit_row.unwrap_or(0) as usize;
+    let mut out = vec![0u8; n * width];
+    b.read(y + (row * n * width) as u64, &mut out).unwrap();
+    out
+}
+
+fn values(bytes: &[u8], epilogue: u32) -> Vec<f32> {
+    match epilogue {
+        SPK_EPI_F32 => f32_slice(bytes),
+        SPK_EPI_HALF => bytes.chunks_exact(2).map(|b| sparkplug_core::numerics::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect(),
+        _ => bf16_slice_to_f32(bytes),
+    }
+}
+
+fn rel(y: &[f32], r: &[f32]) -> f64 {
+    let (mut num, mut den) = (0.0f64, 0.0f64);
+    for (a, b) in y.iter().zip(r) {
+        num += (*a as f64 - *b as f64).powi(2);
+        den += (*b as f64).powi(2);
+    }
+    if den == 0.0 {
+        num.sqrt()
+    } else {
+        (num / den).sqrt()
+    }
+}
+
+/// Activations as the trunk produces them: unit scale with a few large coordinates.
+fn activations(rows: usize, k: usize, seed: usize) -> Vec<u8> {
+    f32_to_bf16_bytes(&(0..rows * k).map(|i| noise(i + seed) * if i % 97 == 3 { 40.0 } else { 1.0 }).collect::<Vec<_>>())
+}
+
+const EPILOGUES: [(u32, &str); 5] =
+    [(SPK_EPI_F32, "f32"), (SPK_EPI_NONE, "bf16"), (SPK_EPI_CLAMPED_RELU2_BF16, "relu2"), (SPK_EPI_ADD_BF16, "add"), (SPK_EPI_HALF, "half")];
+
+/// CUDA_KERNELS.md §6.1 asks K03 for rel ≤ 2e-3. The integer path is exact up to the FP32 sum over
+/// groups, so the FP32 output is held to 1e-5 here; stored BF16/FP16 values then differ by
+/// rounding flips only.
+#[test]
+fn single_row_int4_decode_meets_the_reference_at_model_shapes() {
+    let mut cuda = CudaBackend::new().unwrap();
+    let mut refb = ReferenceBackend::new();
+    // [N, K]: the model's INT4 shapes that reach the 4-bit path — column splits 6, 3, 8, 2 —
+    // and one with more tiles than a round holds (split 1, two rounds).
+    for (n, k) in [(4096usize, 3072usize), (3072, 1536), (3072, 4096), (18432, 3072), (40960, 3072)] {
+        let t = tiles(n, k);
+        let x = activations(1, k, n);
+        for (epilogue, name) in EPILOGUES {
+            if n > 20000 && epilogue != SPK_EPI_F32 {
+                continue;
+            }
+            let c = Case { n, k, tiles: &t, x: &x, rows: 1, commit_row: None, epilogue };
+            let (y, r) = (values(&run(&mut cuda, &c), epilogue), values(&run(&mut refb, &c), epilogue));
+            let e = rel(&y, &r);
+            let differing = y.iter().zip(&r).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            println!("K03 u4 [{n}x{k}] {name}: rel {e:.3e}, {differing} of {n} stored values differ");
+            assert!(r.iter().any(|v| *v != 0.0), "[{n}x{k}] {name}: the reference output is all zero");
+            let bound = if epilogue == SPK_EPI_F32 { 1e-5 } else { 2e-3 };
+            assert!(e <= bound, "[{n}x{k}] {name}: rel {e:.3e} > {bound:e}");
+        }
+    }
+}
+
+#[test]
+fn the_commit_row_selects_the_activation_and_output_row() {
+    let mut cuda = CudaBackend::new().unwrap();
+    let mut refb = ReferenceBackend::new();
+    let (n, k) = (4096usize, 3072usize);
+    let t = tiles(n, k);
+    let x = activations(3, k, 5);
+    for commit in [0u32, 2] {
+        let c = Case { n, k, tiles: &t, x: &x, rows: 3, commit_row: Some(commit), epilogue: SPK_EPI_F32 };
+        let (y, r) = (f32_slice(&run(&mut cuda, &c)), f32_slice(&run(&mut refb, &c)));
+        let e = rel(&y, &r);
+        println!("K03 u4 commit row {commit}: rel {e:.3e}");
+        assert!(e <= 1e-5, "commit row {commit}: rel {e:.3e}");
+    }
+}
+
+/// The staging is fixed point relative to the row's largest exponent: check both ends of the
+/// exponent range, a row spanning more binades than the 30 bits hold, zeros, and that a
+/// non-finite activation still poisons every output (the head's NUMERIC_FAULT check relies on it).
+#[test]
+fn fixed_point_staging_holds_at_the_edges_of_the_exponent_range() {
+    let mut cuda = CudaBackend::new().unwrap();
+    let mut refb = ReferenceBackend::new();
+    let (n, k) = (3072usize, 1536usize);
+    let t = tiles(n, k);
+    let base: Vec<f32> = (0..k).map(|i| noise(i + 31)).collect();
+    let scaled = |s: f32| f32_to_bf16_bytes(&base.iter().map(|v| v * s).collect::<Vec<_>>());
+    let mut wide = base.clone();
+    for (i, v) in wide.iter_mut().enumerate() {
+        *v *= [1.0, 1e-3, 1e-6, 1e-9, 1e-12][i % 5];
+    }
+    wide[7] = 3.0e4;
+    for (name, x) in [("2^-100", scaled(7.9e-31)), ("2^+100", scaled(1.3e30)), ("subnormal", scaled(1.0e-39)), ("45 binades", f32_to_bf16_bytes(&wide))] {
+        let c = Case { n, k, tiles: &t, x: &x, rows: 1, commit_row: None, epilogue: SPK_EPI_F32 };
+        let (y, r) = (f32_slice(&run(&mut cuda, &c)), f32_slice(&run(&mut refb, &c)));
+        let e = rel(&y, &r);
+        println!("K03 u4 activations {name}: rel {e:.3e}");
+        assert!(r.iter().all(|v| v.is_finite()) && r.iter().any(|v| *v != 0.0), "{name}: degenerate reference");
+        assert!(e <= 1e-5, "{name}: rel {e:.3e}");
+    }
+    let zeros = f32_to_bf16_bytes(&vec![0.0f32; k]);
+    let c = Case { n, k, tiles: &t, x: &zeros, rows: 1, commit_row: None, epilogue: SPK_EPI_F32 };
+    assert!(f32_slice(&run(&mut cuda, &c)).iter().all(|v| *v == 0.0), "zero activations must give zero outputs");
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut v = base.clone();
+        v[k / 2] = bad;
+        let x = f32_to_bf16_bytes(&v);
+        let c = Case { n, k, tiles: &t, x: &x, rows: 1, commit_row: None, epilogue: SPK_EPI_F32 };
+        let (y, r) = (f32_slice(&run(&mut cuda, &c)), f32_slice(&run(&mut refb, &c)));
+        assert!(r.iter().all(|v| !v.is_finite()), "{bad}: the reference keeps finite outputs");
+        assert!(y.iter().all(|v| !v.is_finite()), "{bad}: the device laundered a non-finite activation");
+    }
+}

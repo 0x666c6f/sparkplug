@@ -256,8 +256,12 @@ _Avoid_: block (reserved for model blocks and CUDA thread blocks), chunk
 The fixed 128-byte record that tells a loader where one tensor is, how it is encoded and how to check it.
 
 **Residency tier**:
-One of the ways an artifact's bytes become readable by the GPU: registered zero-copy, pageable zero-copy, pinned copy, or device copy.
+One of the ways an artifact's bytes become readable by the GPU: registered zero-copy, pageable zero-copy, pinned copy, device copy, or hybrid (hot sections as a device copy, the rest pageable zero-copy).
 _Avoid_: load mode, backend
+
+**Device allocation**:
+Memory obtained from `cudaMalloc`, as opposed to host memory (the page cache, pinned or registered host allocations); both are the same unified memory, but a kernel streams a device allocation at 233 GB/s and host memory at about 162 GB/s on the GB10.
+_Avoid_: VRAM; "device memory" is acceptable only in this sense, never for unified memory as a whole
 
 **Converter**:
 The module behind `sparkplug convert` that turns a checkpoint (plus a W25 expert file and a shortlist) into an artifact.
@@ -444,6 +448,10 @@ Agreement, within a stated tolerance, between sparkplug and a reference on the s
 
 **Kernel parity**:
 Parity between the CUDA backend and the reference backend for one kernel family.
+
+**Shadow backend**:
+The backend that runs every launcher call on the CUDA backend and on the reference backend over the same memory and judges each output against its tolerance; the instrument of kernel parity on real tensors, never a serving path.
+_Avoid_: dual backend, compare mode
 
 **Model parity**:
 Parity between sparkplug's exact decode and the baseline's logits on teacher-forced token sequences.

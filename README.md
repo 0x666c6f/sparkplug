@@ -10,10 +10,14 @@ are already in the order the kernels read them, a decode step that is a single C
 continuous batching for a single user's concurrent requests, and an OpenAI-compatible HTTP server in
 front.
 
-> **Status: specification only.** This repository currently contains the complete design — format,
-> kernels, FFI, CLI and HTTP contract, test plan, roadmap — and two small CPU-only tools. **No engine
-> code exists yet and no sparkplug performance number has been measured.** Every sparkplug figure below
-> is a projection, tagged `[ESTIMATE]`, derived from measurements of the existing baseline. Start with
+> **Status (2026-12-21): M0 done, M1 in progress, gates not met.** The format, converter, reference
+> backend, engine, CLI and server skeleton exist and are tested on the CPU
+> ([docs/M0_NOTES.md](docs/M0_NOTES.md)). All 14 CUDA kernel families run on a DGX Spark and agree with
+> the reference backend on the real 31.8 GB artifact, which loads in 1.9 s and generates text
+> ([docs/M1_NOTES.md](docs/M1_NOTES.md)). **Measured: exact decode (K = 0) at 45.8 tok/s against an M1
+> gate of 60; cold prefill 6.5 times slower than its gate; model parity against the baseline not yet
+> run.** No MTP, no CUDA graphs, no HTTP generation yet. Every other sparkplug figure below is still a
+> projection, tagged `[ESTIMATE]`, derived from measurements of the existing baseline. Start with
 > [docs/SPEC.md](docs/SPEC.md).
 
 ---
@@ -114,8 +118,8 @@ possible.
                                        traits · reference backend (CPU oracle)
             ┌─────────────┼──────────────────────┐
      sparkplug-models   sparkplug-format      sparkplug-cuda                      seam S2
-     NemoChonkNano      .splug · converter    build.rs · 14 × .cu · extern "C"
-     TinyFixture        Tekken tokenizer      29 C functions in one header
+     NemoChonkNano      .splug · converter    build.rs · 14 kernel families · extern "C"
+     TinyFixture        Tekken tokenizer      30 C functions in one header
                               │  .splug file                                      seam S3
 ```
 
@@ -125,8 +129,9 @@ scalar reference backend and a tiny synthetic model; CUDA is confined to one cra
 
 ## Quickstart
 
-> The commands below are the **specified** interface ([API_AND_CLI.md](docs/API_AND_CLI.md)). They do
-> not run yet.
+> The commands below are the **specified** interface ([API_AND_CLI.md](docs/API_AND_CLI.md)).
+> `convert`, `run` and `bench --suite decode|kernels|parity|residency` run today (see "What runs today");
+> HTTP generation, `--suite all` and `--url` do not yet.
 
 Convert once (CPU only):
 
@@ -164,12 +169,33 @@ sparkplug bench --url http://127.0.0.1:18001 --model spark --suite decode --prom
 
 ### What runs today
 
-Two CPU-only, standard-library-only scripts that read file headers and reproduce every byte count in the
-specification:
+Without a GPU: the whole workspace and its tests, on the reference backend and a tiny synthetic model.
+
+```
+cargo test --workspace
+```
+
+On a DGX Spark (CUDA 13, `nvcc` on the path or `CUDA_HOME` set), with the kernels:
+
+```
+cargo build --release -p sparkplug-cli --features cuda
+cargo test --release -p sparkplug-cuda --features cuda          # kernel parity on the device
+target/release/sparkplug convert --from-safetensors <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin> \
+    --shortlist <shortlist_union_fr_44800.json> -o nemochonk-nano.splug --verify
+target/release/sparkplug run nemochonk-nano.splug -p "Why is the sky blue?" --temperature 0 --stats
+target/release/sparkplug bench nemochonk-nano.splug --suite decode     # also: kernels, residency
+target/release/sparkplug bench nemochonk-nano.splug --suite parity --residency registered
+```
+
+Measured numbers and what is still missing: [docs/M1_NOTES.md](docs/M1_NOTES.md).
+
+Two CPU-only, standard-library-only scripts read file headers and reproduce every byte count in the
+specification, and a third checks the converter's quantizers against the baseline's own code (CV-4):
 
 ```
 python3 -I tools/ckpt_inventory.py <checkpoint-dir>
 python3 -I tools/byte_budget.py <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin>
+<venv>/bin/python -B tools/cv4_baseline_quant.py …   # torch, numpy, safetensors and a baseline source tree; usage in its header
 ```
 
 ## Documentation
@@ -183,6 +209,7 @@ python3 -I tools/byte_budget.py <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin>
 | [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | `serve`, `run`, `bench`, `convert`; the HTTP contract; prompt rendering; metrics; errors |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | The project's vocabulary |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Milestones M0–M3, work items, exit gates, effort estimate |
+| [docs/M0_NOTES.md](docs/M0_NOTES.md), [docs/M1_NOTES.md](docs/M1_NOTES.md) | What was built, what was measured, every deviation from the documents above |
 
 Decision records:
 

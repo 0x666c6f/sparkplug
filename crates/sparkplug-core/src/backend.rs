@@ -547,6 +547,9 @@ pub struct SpkGdpDecodeArgs {
     /// M0 addition: width of `x`.
     pub d_model: u32,
     pub reserved: u32,
+    /// M1 addition: f32 scratch of `heads × rows × gdp_record_floats` (CUDA only; the reference
+    /// backend ignores it).
+    pub records: Dev,
 }
 
 /// K10 arguments.
@@ -604,6 +607,12 @@ pub struct SpkDsaIndexArgs {
     pub head_dim: u32,
     pub idx_heads: u32,
     pub idx_dim: u32,
+    /// M1 additions: f32 scratch `[scores_rows, scores_stride]` of the CUDA kernels — the
+    /// top-k's indexer scores of the visible positions, and the append's indexer projection
+    /// (`idx_dim + idx_heads` floats per row); the reference backend ignores it.
+    pub scores: Dev,
+    pub scores_stride: u32,
+    pub scores_rows: u32,
 }
 
 /// K12 arguments.
@@ -756,7 +765,8 @@ pub fn abi_layout() -> AbiLayout {
                 householder,
                 flags,
                 d_model,
-                reserved
+                reserved,
+                records
             ]
         ),
         layout!(
@@ -811,7 +821,10 @@ pub fn abi_layout() -> AbiLayout {
                 q_heads,
                 head_dim,
                 idx_heads,
-                idx_dim
+                idx_dim,
+                scores,
+                scores_stride,
+                scores_rows
             ]
         ),
         layout!(SpkSmqaArgs, "SpkSmqaArgs", [qkv, sel, out, ctl, slot, rows, kv_layer, heads, head_dim, topk, row_sel]),
@@ -904,7 +917,8 @@ impl KernelCall<'_> {
 pub enum MemClass {
     State,
     Scratch,
-    /// Host- and device-visible (step control block, active-slot record, batch view).
+    /// Small records both sides exchange through `Backend::read` / `Backend::write` (step control
+    /// block, active-slot record, batch view). Zero-filled at allocation.
     Control,
     /// Pinned host memory with a device alias: the readback staging buffer.
     Staging,
@@ -945,6 +959,32 @@ pub struct DeviceCaps {
     pub name: String,
     pub is_reference: bool,
     pub sm_count: u32,
+    /// K14 can sample at temperature > 0 on the device. When false the engine samples such
+    /// requests on the host from the full logits (M1: the CUDA K14 is greedy + verify).
+    pub in_graph_stochastic: bool,
+}
+
+/// The result of one streaming read of the residency probe (WEIGHT_FORMAT.md §7.3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamRead {
+    /// Launch to completion, wall clock.
+    pub seconds: f64,
+    /// XOR of the even 32-bit words (low half) and wrapping sum of the odd ones (high half).
+    pub checksum: u64,
+}
+
+/// The checksum a streaming read of `bytes` must report (the CPU side of the probe).
+pub fn stream_checksum(bytes: &[u8]) -> u64 {
+    let (mut x, mut s) = (0u32, 0u32);
+    for (i, w) in bytes.chunks_exact(4).enumerate() {
+        let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        if i % 2 == 0 {
+            x ^= v;
+        } else {
+            s = s.wrapping_add(v);
+        }
+    }
+    x as u64 | (s as u64) << 32
 }
 
 /// Who executes kernel calls: the CUDA backend or the CPU reference backend.
@@ -966,6 +1006,40 @@ pub trait Backend: Send {
     fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError>;
     /// M0 addition: host read of backend memory after `sync`.
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError>;
+
+    /// Device attributes (`spk_rt_probe`); `None` on a backend that is not a CUDA device.
+    fn device_info(&self) -> Option<SpkDeviceInfo> {
+        None
+    }
+    /// The host address of `bytes` of backend memory at `dev`, when the host may read and write
+    /// it in place (host-visible classes on unified memory). The loader fills tier B through it.
+    fn host_ptr(&self, dev: Dev, bytes: u64) -> Option<*mut u8> {
+        let _ = (dev, bytes);
+        None
+    }
+    /// Ends the adoption of a region given to [`Backend::adopt`].
+    fn release(&mut self, region: HostRegion) -> Result<(), BackendError> {
+        let _ = region;
+        Ok(())
+    }
+    /// Tells the device a range of pageable host memory is read-mostly (tier A′).
+    fn advise_read_mostly(&mut self, dev: Dev, bytes: u64) -> Result<(), BackendError> {
+        let _ = (dev, bytes);
+        Ok(())
+    }
+    /// One streaming read of `[dev, dev + bytes)` by a kernel, timed (the residency probe).
+    /// `None` when the backend has no such kernel (the reference backend).
+    fn stream_read(&mut self, dev: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
+        let _ = (dev, bytes);
+        Ok(None)
+    }
+    /// The same kernel storing what it reads: a bulk copy of `[src, src + bytes)` — device-readable,
+    /// 16-byte aligned — to backend memory at `dst`, complete on return. `None` when the backend
+    /// has no such kernel; the caller then uses [`Backend::write`].
+    fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
+        let _ = (dst, src, bytes);
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

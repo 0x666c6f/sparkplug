@@ -1,0 +1,327 @@
+//! K09/K10 on the device at NemoChonk-Nano's mixer geometry (24 heads, key 128, value 64, three
+//! Householder updates, d_model 3072): prefill ≡ decode bit for bit (P-11 at kernel level), and
+//! the tolerances of CUDA_KERNELS.md §6.1 against the reference backend, including the state
+//! after 256 free-running steps. Needs a CUDA device (feature `cuda`).
+#![cfg(feature = "cuda")]
+
+use sparkplug_core::backend::{Backend, Dev, KernelCall, MemClass, SpkGdpDecodeArgs, SpkGdpPrefillArgs, SpkSlotView, SpkStepCtl};
+use sparkplug_core::geometry::GdpGeom;
+use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, f32_to_bf16_bytes};
+use sparkplug_core::reference::k09::{step, GdpState, GdpWeights};
+use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_cuda::CudaBackend;
+
+const G: GdpGeom = GdpGeom { heads: 24, key_dim: 128, value_dim: 64, householder: 3 };
+const D: usize = 3072;
+const ENTRIES: u32 = 4;
+
+struct Setup {
+    a: SpkGdpDecodeArgs,
+    ring: Dev,
+    ctl: Dev,
+}
+
+fn put<B: Backend>(b: &mut B, bytes: &[u8], class: MemClass) -> Dev {
+    let buf = b.alloc(bytes.len() as u64, class).unwrap();
+    b.write(buf.dev, bytes).unwrap();
+    buf.dev
+}
+
+fn bf16<B: Backend>(b: &mut B, v: &[f32]) -> Dev {
+    put(b, &f32_to_bf16_bytes(v), MemClass::Scratch)
+}
+
+fn read<B: Backend>(b: &mut B, at: Dev, n: u64) -> Vec<u8> {
+    b.sync().unwrap();
+    let mut v = vec![0u8; n as usize];
+    b.read(at, &mut v).unwrap();
+    v
+}
+
+/// Deterministic inputs as the kernels see them (BF16 values widened to f32; the recurrent state
+/// is f32).
+struct Inputs {
+    u: Vec<f32>,
+    x: Vec<f32>,
+    decay_beta: Vec<f32>,
+    conv: Vec<f32>,
+    decay_params: Vec<f32>,
+    o_norm: Vec<f32>,
+    s0: Vec<f32>,
+    window: Vec<f32>,
+}
+
+fn inputs(rows: usize) -> Inputs {
+    let g = G;
+    let width = (g.conv_channels() + g.o_dim()) as usize;
+    let f = |i: usize, s: f32| ((i * 2654435761) % 1000) as f32 / 1000.0 * s - s / 2.0;
+    let gen = |n: usize, off: usize, s: f32, bias: f32| bf16_slice_to_f32(&f32_to_bf16_bytes(&(0..n).map(|i| bias + f(i + off, s)).collect::<Vec<_>>()));
+    Inputs {
+        u: gen(rows * width, 0, 2.0, 0.0),
+        x: gen(rows * D, 7, 1.0, 0.0),
+        decay_beta: gen((g.heads + g.heads * g.householder) as usize * D, 3, 0.1, 0.0),
+        conv: gen(g.conv_channels() as usize * 4, 5, 1.0, 0.0),
+        decay_params: gen(2 * g.heads as usize, 11, 1.0, 0.0),
+        o_norm: gen(g.o_dim() as usize, 0, 0.2, 1.0),
+        s0: (0..(g.recurrent_bytes() / 4) as usize).map(|i| f(i + 13, 0.2)).collect(),
+        window: gen(g.conv_channels() as usize * 3, 17, 2.0, 0.0),
+    }
+}
+
+/// The inputs on a backend, a non-zero state in ring entry 0, and every buffer a launch needs.
+fn setup<B: Backend>(b: &mut B, rows: usize) -> Setup {
+    let g = G;
+    let i = inputs(rows);
+    let (u, x, decay_beta, conv) = (bf16(b, &i.u), bf16(b, &i.x), bf16(b, &i.decay_beta), bf16(b, &i.conv));
+    let (dp, on) = (bf16(b, &i.decay_params), bf16(b, &i.o_norm));
+    let out = put(b, &vec![0u8; rows * g.o_dim() as usize * 2], MemClass::Scratch);
+    let records = put(b, &vec![0u8; rows * g.record_bytes() as usize], MemClass::Scratch);
+    let mut state = vec![0u8; (ENTRIES as u64 * g.state_bytes()) as usize];
+    let s0: Vec<u8> = i.s0.iter().flat_map(|v| v.to_le_bytes()).collect();
+    state[..s0.len()].copy_from_slice(&s0);
+    let w0 = f32_to_bf16_bytes(&i.window);
+    state[s0.len()..s0.len() + w0.len()].copy_from_slice(&w0);
+    let ring = put(b, &state, MemClass::State);
+    let sv = SpkSlotView { ring, ring_entries: ENTRIES, recurrent_bytes: g.state_bytes(), ..Default::default() };
+    let slot = put(b, &sv.to_bytes(), MemClass::Control);
+    let ctl = put(b, &SpkStepCtl::default().to_bytes(), MemClass::Control);
+    let a = SpkGdpDecodeArgs {
+        u,
+        x,
+        out,
+        decay_beta,
+        conv,
+        decay_params: dp,
+        o_norm_weight: on,
+        ctl,
+        slot,
+        rows: rows as u32,
+        heads: g.heads,
+        key_dim: g.key_dim,
+        value_dim: g.value_dim,
+        householder: g.householder,
+        d_model: D as u32,
+        records,
+        ..Default::default()
+    };
+    Setup { a, ring, ctl }
+}
+
+/// What a pass left behind. `y` is the device's gated read before the norm, `[rows][heads·dv]`,
+/// taken from the records scratch (meaningless on the reference backend, which has no records).
+struct Run {
+    state: Vec<u8>,
+    checkpoint: Vec<u8>,
+    out: Vec<u8>,
+    y: Vec<f32>,
+}
+
+/// The gated reads of `rows` rows from a records buffer laid out `[head][row][record]`: they sit
+/// in the slot of v_0 (k09_gdp.cu).
+fn gated_reads(records: &[u8], rows: usize) -> Vec<f32> {
+    let g = G;
+    let rec = f32_slice(records);
+    let (rech, dv) = (g.record_floats() as usize, g.value_dim as usize);
+    let voff = ((g.householder as usize + 4) & !3) + (g.householder * g.key_dim) as usize;
+    let mut y = vec![0f32; rows * g.o_dim() as usize];
+    for h in 0..g.heads as usize {
+        for r in 0..rows {
+            let at = (h * rows + r) * rech + voff;
+            y[r * g.o_dim() as usize + h * dv..][..dv].copy_from_slice(&rec[at..at + dv]);
+        }
+    }
+    y
+}
+
+/// One prefill pass over all rows from entry 0 into entry 1, checkpoint at position 64.
+fn prefill<B: Backend>(b: &mut B, rows: usize) -> Run {
+    let g = G;
+    let s = setup(b, rows);
+    let bitmap = put(b, &1u128.to_le_bytes(), MemClass::Control);
+    let cks = put(b, &vec![0u8; g.state_bytes() as usize], MemClass::State);
+    let a = s.a;
+    let pa = SpkGdpPrefillArgs {
+        u: a.u,
+        x: a.x,
+        out: a.out,
+        records: a.records,
+        decay_beta: a.decay_beta,
+        conv: a.conv,
+        decay_params: a.decay_params,
+        o_norm_weight: a.o_norm_weight,
+        slot: a.slot,
+        ring_in: 0,
+        ring_out: 1,
+        checkpoint_bitmap: bitmap,
+        checkpoint_out: cks,
+        start_position: 0,
+        rows: rows as u32,
+        heads: g.heads,
+        key_dim: g.key_dim,
+        value_dim: g.value_dim,
+        householder: g.householder,
+        d_model: D as u32,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::GdpPrefill(&pa)).unwrap();
+    Run {
+        state: read(b, s.ring + g.state_bytes(), g.state_bytes()),
+        checkpoint: read(b, cks, g.state_bytes()),
+        out: read(b, a.out, rows as u64 * g.o_dim() as u64 * 2),
+        y: gated_reads(&read(b, a.records, rows as u64 * g.record_bytes()), rows),
+    }
+}
+
+/// The same rows one decode step at a time, advancing ring_base as verify_commit does. The
+/// checkpoint is the state after row 63.
+fn decode<B: Backend>(b: &mut B, rows: usize) -> Run {
+    let g = G;
+    let s = setup(b, rows);
+    let width = (g.conv_channels() + g.o_dim()) as u64;
+    let n = ENTRIES as u64;
+    let (mut at64, mut y) = (vec![], vec![]);
+    for r in 0..rows as u64 {
+        let c = SpkStepCtl { ring_base: (r % n) as u32, ..Default::default() };
+        b.write(s.ctl, &c.to_bytes()).unwrap();
+        let step = SpkGdpDecodeArgs { u: s.a.u + r * width * 2, x: s.a.x + r * D as u64 * 2, out: s.a.out + r * g.o_dim() as u64 * 2, rows: 1, ..s.a };
+        b.launch(&KernelCall::GdpDecode(&step)).unwrap();
+        // Also the sync before the next step rewrites ctl.
+        y.extend(gated_reads(&read(b, s.a.records, g.record_bytes()), 1));
+        if r == 63 {
+            at64 = read(b, s.ring + ((r + 1) % n) * g.state_bytes(), g.state_bytes());
+        }
+    }
+    Run {
+        state: read(b, s.ring + (rows as u64 % n) * g.state_bytes(), g.state_bytes()),
+        checkpoint: at64,
+        out: read(b, s.a.out, rows as u64 * g.o_dim() as u64 * 2),
+        y,
+    }
+}
+
+/// The reference's outputs before the BF16 store: its step function on the same inputs.
+fn reference_out_f32(rows: usize) -> Vec<f32> {
+    let g = G;
+    let i = inputs(rows);
+    let (h, width) = (g.heads as usize, (g.conv_channels() + g.o_dim()) as usize);
+    let w = GdpWeights { decay_beta: i.decay_beta, conv: i.conv, a_log: i.decay_params[..h].to_vec(), dt_bias: i.decay_params[h..].to_vec(), o_norm: i.o_norm };
+    let mut st = GdpState { s: i.s0, conv: i.window };
+    (0..rows).flat_map(|r| step(&mut st, &i.u[r * width..(r + 1) * width], &i.x[r * D..(r + 1) * D], &w, &g)).collect()
+}
+
+/// The device's outputs before the BF16 store: its gated reads through the per-head RMSNorm
+/// (eps 1e-5) and the norm weight, in f32 on the host.
+fn device_out_f32(y: &[f32], rows: usize) -> Vec<f32> {
+    let g = G;
+    let on = inputs(0).o_norm;
+    let dv = g.value_dim as usize;
+    let mut out = vec![0f32; y.len()];
+    for (group, (yo, o)) in y.chunks_exact(dv).zip(out.chunks_exact_mut(dv)).enumerate() {
+        let r = 1.0 / (yo.iter().map(|v| v * v).sum::<f32>() / dv as f32 + 1e-5).sqrt();
+        let hh = group % g.heads as usize;
+        for a in 0..dv {
+            o[a] = yo[a] * r * on[hh * dv + a];
+        }
+    }
+    assert_eq!(out.len(), rows * g.o_dim() as usize);
+    out
+}
+
+/// Largest distance, in BF16 steps, between two stored BF16 buffers.
+fn bf16_steps(a: &[u8], b: &[u8]) -> u32 {
+    let ord = |c: &[u8]| {
+        let v = u16::from_le_bytes([c[0], c[1]]);
+        if v & 0x8000 != 0 {
+            -((v & 0x7FFF) as i32)
+        } else {
+            v as i32
+        }
+    };
+    a.chunks_exact(2).zip(b.chunks_exact(2)).map(|(x, y)| (ord(x) - ord(y)).unsigned_abs()).max().unwrap_or(0)
+}
+
+fn rel(got: &[f32], want: &[f32]) -> f64 {
+    let (mut d2, mut w2) = (0f64, 0f64);
+    for (&g, &w) in got.iter().zip(want) {
+        assert!(g.is_finite() && w.is_finite());
+        d2 += (g as f64 - w as f64).powi(2);
+        w2 += (w as f64).powi(2);
+    }
+    assert!(w2 > 0.0);
+    (d2 / w2).sqrt()
+}
+
+/// (recurrent state as f32, conv window bytes) of one mixer state record.
+fn split(state: &[u8]) -> (Vec<f32>, &[u8]) {
+    let n = G.recurrent_bytes() as usize;
+    (f32_slice(&state[..n]), &state[n..])
+}
+
+#[test]
+fn p11_prefill_is_bit_identical_to_repeated_decode_steps_on_the_device() {
+    let rows = 70;
+    let mut b = CudaBackend::new().expect("backend");
+    let p = prefill(&mut b, rows);
+    let d = decode(&mut b, rows);
+    assert!(p.state == d.state, "final state differs");
+    assert!(p.checkpoint == d.checkpoint, "checkpoint at 64 differs");
+    assert!(p.out == d.out, "outputs differ");
+    assert!(split(&p.state).0.iter().any(|&v| v != 0.0));
+    // Decode over a window of several rows reaches the same state as one row per step.
+    let s = setup(&mut b, rows);
+    let mut base = 0u32;
+    for chunk in (0..rows as u64).collect::<Vec<_>>().chunks(3) {
+        let (r, n) = (chunk[0], chunk.len() as u32);
+        b.write(s.ctl, &SpkStepCtl { ring_base: base, ..Default::default() }.to_bytes()).unwrap();
+        let width = (G.conv_channels() + G.o_dim()) as u64;
+        let step = SpkGdpDecodeArgs { u: s.a.u + r * width * 2, x: s.a.x + r * D as u64 * 2, out: s.a.out + r * G.o_dim() as u64 * 2, rows: n, ..s.a };
+        b.launch(&KernelCall::GdpDecode(&step)).unwrap();
+        b.sync().unwrap();
+        base = (base + n) % ENTRIES;
+    }
+    assert!(read(&mut b, s.ring + base as u64 * G.state_bytes(), G.state_bytes()) == d.state, "a 3-row window differs");
+    assert!(read(&mut b, s.a.out, rows as u64 * G.o_dim() as u64 * 2) == d.out, "3-row window outputs differ");
+}
+
+/// §6.1 for one pass: output `rel ≤ 1e-5` before the BF16 store, stored outputs within one BF16
+/// step, state `rel ≤ 1e-4`, conv windows exact.
+fn meets_the_reference(what: &str, rows: usize, got: &Run, want: &Run) {
+    let before_store = rel(&device_out_f32(&got.y, rows), &reference_out_f32(rows));
+    let stored = rel(&bf16_slice_to_f32(&got.out), &bf16_slice_to_f32(&want.out));
+    // Stored values: one BF16 step at most, except values that are cancellation noise against
+    // the output scale (a read near zero keeps its absolute accuracy, not its relative one).
+    let w = bf16_slice_to_f32(&want.out);
+    let rms = (w.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / w.len() as f64).sqrt();
+    let differ: Vec<(u32, f32)> =
+        got.out.chunks_exact(2).zip(want.out.chunks_exact(2)).zip(&w).map(|((a, b), y)| (bf16_steps(a, b), *y)).filter(|t| t.0 > 0).collect();
+    let steps = differ.iter().filter(|t| t.1.abs() as f64 > 1e-4 * rms).map(|t| t.0).max().unwrap_or(0);
+    let noise = differ.iter().filter(|t| t.1.abs() as f64 <= 1e-4 * rms).count();
+    let state = rel(&split(&got.state).0, &split(&want.state).0);
+    eprintln!(
+        "{what}, {rows} rows: out rel {before_store:.3e} before the BF16 store, {stored:.3e} as stored ({} of {} values differ, by ≤ {steps} BF16 step; {noise} of them below 1e-4 of the output rms); state rel {state:.3e}",
+        differ.len(),
+        w.len()
+    );
+    assert!(before_store <= 1e-5 && steps <= 1 && stored <= 1e-4 && state <= 1e-4);
+    assert!(split(&got.state).1 == split(&want.state).1, "conv windows are raw inputs: exact");
+    if !want.checkpoint.is_empty() {
+        let ck = rel(&split(&got.checkpoint).0, &split(&want.checkpoint).0);
+        assert!(ck <= 1e-4 && split(&got.checkpoint).1 == split(&want.checkpoint).1, "checkpoint rel {ck:.3e}");
+    }
+}
+
+#[test]
+fn prefill_meets_the_reference_at_model_geometry() {
+    let rows = 70;
+    let got = prefill(&mut CudaBackend::new().expect("backend"), rows);
+    let want = prefill(&mut ReferenceBackend::new(), rows);
+    meets_the_reference("K10 at model geometry", rows, &got, &want);
+}
+
+#[test]
+fn the_state_after_256_free_running_steps_meets_the_drift_bound() {
+    let rows = 256;
+    let got = decode(&mut CudaBackend::new().expect("backend"), rows);
+    let want = decode(&mut ReferenceBackend::new(), rows);
+    meets_the_reference("K09 at model geometry, free-running", rows, &got, &want);
+}

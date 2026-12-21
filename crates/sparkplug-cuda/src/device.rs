@@ -1,5 +1,5 @@
 //! The CUDA device behind `CudaBackend` (feature `cuda`): a thin, checked wrapper over the FFI.
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr};
 
 use sparkplug_core::backend::*;
@@ -30,9 +30,20 @@ fn status(s: SpkStatus, what: &str) -> Result<(), BackendError> {
 pub struct Device {
     rt: *mut SpkRt,
     caps: DeviceCaps,
+    info: SpkDeviceInfo,
     graphs: Vec<*mut SpkGraph>,
-    /// Host address of every CONTROL allocation, by device address (host reads and writes).
-    host_of: HashMap<Dev, (u64, u64)>,
+    /// Host addresses registered by `adopt` and not yet released: unregistered on drop, so a
+    /// later registration of the same addresses (a new store in memory the allocator reuses)
+    /// does not find them "already mapped".
+    adopted: Vec<u64>,
+    /// Host address and size of every host-visible allocation (STAGING), by device address.
+    /// Everything else is device memory the host reaches with `spk_rt_copy`.
+    host_of: BTreeMap<Dev, (u64, u64)>,
+    /// Blocks of the streaming probe (0 = the shim's default launch plan).
+    pub probe_blocks: u32,
+    /// Every class is allocated host-visible (pinned, one address on both sides). Slower for
+    /// kernels; it is what lets the reference backend compute on the same memory (`shadow`).
+    pub host_visible: bool,
 }
 
 // SAFETY: the runtime handle is used from one thread at a time (the engine thread owns the
@@ -46,7 +57,12 @@ impl Device {
         // SAFETY: `rt` is a valid out pointer.
         status(unsafe { ffi::spk_rt_create(0, &mut rt) }, "spk_rt_create")?;
         let name = String::from_utf8_lossy(&info.name).trim_end_matches('\0').to_string();
-        Ok(Device { rt, caps: DeviceCaps { name, is_reference: false, sm_count: info.sm_count }, graphs: vec![], host_of: HashMap::new() })
+        let caps = DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: false };
+        Ok(Device { rt, caps, info, graphs: vec![], adopted: vec![], host_of: BTreeMap::new(), probe_blocks: 0, host_visible: false })
+    }
+
+    pub fn info(&self) -> &SpkDeviceInfo {
+        &self.info
     }
 
     fn check(&self, s: SpkStatus, what: &str) -> Result<(), BackendError> {
@@ -66,6 +82,7 @@ impl Device {
 
     pub fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
         let mc = match class {
+            _ if self.host_visible => SPK_MEM_STAGING,
             MemClass::State => SPK_MEM_STATE,
             MemClass::Scratch => SPK_MEM_SCRATCH,
             MemClass::Control => SPK_MEM_CONTROL,
@@ -75,19 +92,25 @@ impl Device {
         // SAFETY: valid out pointers; `rt` is live.
         self.check(unsafe { ffi::spk_rt_alloc(self.rt, bytes, mc, &mut host, &mut dev) }, "spk_rt_alloc")?;
         if !host.is_null() {
-            self.host_of.insert(dev as u64, (host as u64, bytes));
+            self.host_of.insert(dev as u64, (host as u64, bytes.max(1)));
+            if self.host_visible && matches!(class, MemClass::Scratch | MemClass::Control) {
+                // The shim zero-fills these classes only as device memory.
+                // SAFETY: a fresh host-visible allocation of at least `bytes` bytes.
+                unsafe { std::ptr::write_bytes(host as *mut u8, 0, bytes as usize) };
+            }
         }
         Ok(Buf { dev: dev as u64, bytes, class })
     }
 
     pub fn free(&mut self, buf: Buf) {
+        // Host-visible allocations are pinned host memory whatever their class.
         let mc = match buf.class {
+            _ if self.host_of.remove(&buf.dev).is_some() => SPK_MEM_STAGING,
             MemClass::State => SPK_MEM_STATE,
             MemClass::Scratch => SPK_MEM_SCRATCH,
             MemClass::Control => SPK_MEM_CONTROL,
             MemClass::Staging => SPK_MEM_STAGING,
         };
-        self.host_of.remove(&buf.dev);
         // SAFETY: `buf` came from `alloc` on this runtime.
         let _ = unsafe { ffi::spk_rt_free(self.rt, buf.dev as *mut c_void, mc) };
     }
@@ -97,6 +120,7 @@ impl Device {
         let mut dev = std::ptr::null_mut();
         // SAFETY: the caller guarantees the region outlives the backend's use of it.
         self.check(unsafe { ffi::spk_rt_register(self.rt, region.addr as *mut c_void, region.bytes, flags, &mut dev) }, "spk_rt_register")?;
+        self.adopted.push(region.addr);
         Ok(dev as u64)
     }
 
@@ -157,29 +181,74 @@ impl Device {
         self.check(unsafe { ffi::spk_rt_sync(self.rt) }, "spk_rt_sync")
     }
 
-    fn host_range(&self, dev: Dev, len: usize) -> Result<*mut u8, BackendError> {
-        let (&base, &(host, _)) = self
-            .host_of
-            .iter()
-            .find(|(&b, &(_, n))| dev >= b && dev + len as u64 <= b + n)
-            .ok_or_else(|| BackendError::Invalid(format!("{dev:#x} is not in host-visible memory")))?;
-        Ok((host + (dev - base)) as *mut u8)
+    /// The host address of `[dev, dev + len)` when it lies inside one host-visible allocation.
+    pub fn host_range(&self, dev: Dev, len: u64) -> Option<*mut u8> {
+        let (&base, &(host, bytes)) = self.host_of.range(..=dev).next_back()?;
+        (dev + len <= base + bytes).then(|| (host + (dev - base)) as *mut u8)
     }
 
-    /// Host write into CONTROL memory, ordered after enqueued work.
+    /// Host write into backend memory, ordered after enqueued work.
     pub fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {
-        self.sync()?;
-        let p = self.host_range(dst, data.len())?;
-        // SAFETY: `p..p+len` lies inside a live host-visible allocation (checked above).
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) };
-        Ok(())
+        if data.is_empty() {
+            return Ok(());
+        }
+        match self.host_range(dst, data.len() as u64) {
+            Some(p) => {
+                self.sync()?;
+                // SAFETY: `p..p+len` lies inside a live host-visible allocation (checked above).
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) };
+                Ok(())
+            }
+            None => {
+                // Device memory: an ordered host-to-device copy, complete before `data` goes away.
+                // SAFETY: `dst` is a device range of this runtime (the caller's contract), `data` is live.
+                self.check(unsafe { ffi::spk_rt_copy(self.rt, dst as *mut c_void, data.as_ptr() as *const c_void, data.len() as u64) }, "spk_rt_copy")?;
+                self.sync()
+            }
+        }
     }
 
     pub fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
-        let p = self.host_range(src, out.len())?;
-        // SAFETY: as in `write`.
-        unsafe { std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len()) };
-        Ok(())
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.sync()?;
+        match self.host_range(src, out.len() as u64) {
+            Some(p) => {
+                // SAFETY: as in `write`.
+                unsafe { std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len()) };
+                Ok(())
+            }
+            None => {
+                // SAFETY: `src` is a device range of this runtime; `out` is live and writable.
+                self.check(unsafe { ffi::spk_rt_copy(self.rt, out.as_mut_ptr() as *mut c_void, src as *const c_void, out.len() as u64) }, "spk_rt_copy")?;
+                self.sync()
+            }
+        }
+    }
+
+    pub fn release(&mut self, region: HostRegion) -> Result<(), BackendError> {
+        self.adopted.retain(|a| *a != region.addr);
+        // SAFETY: the region was registered by `adopt` on this runtime.
+        self.check(unsafe { ffi::spk_rt_unregister(self.rt, region.addr as *mut c_void) }, "spk_rt_unregister")
+    }
+
+    pub fn advise_read_mostly(&mut self, dev: Dev, bytes: u64) -> Result<(), BackendError> {
+        // SAFETY: an advisory call on a caller-owned range.
+        self.check(unsafe { ffi::spk_rt_advise(self.rt, dev as *const c_void, bytes, SPK_ADVISE_READ_MOSTLY) }, "spk_rt_advise")
+    }
+
+    /// One timed streaming read of `[dev, dev + bytes)`; with `copy_to` the bytes are stored there too.
+    pub fn stream_read(&mut self, dev: Dev, bytes: u64, copy_to: Option<Dev>) -> Result<StreamRead, BackendError> {
+        let (mut checksum, mut seconds) = (0u64, 0f64);
+        let dst = copy_to.map_or(std::ptr::null_mut(), |d| d as *mut c_void);
+        // SAFETY: the caller guarantees `[dev, dev + bytes)` is device-readable and the destination,
+        // when given, device-writable for as many bytes; the out pointers are valid.
+        self.check(
+            unsafe { ffi::spk_rt_stream_read(self.rt, dev as *const c_void, bytes, self.probe_blocks, dst, &mut checksum, &mut seconds) },
+            "spk_rt_stream_read",
+        )?;
+        Ok(StreamRead { seconds, checksum })
     }
 }
 
@@ -188,6 +257,11 @@ impl Drop for Device {
         for g in self.graphs.drain(..) {
             // SAFETY: each graph came from `end_graph` on this runtime.
             unsafe { ffi::spk_rt_graph_destroy(self.rt, g) };
+        }
+        for addr in self.adopted.drain(..) {
+            // SAFETY: registered by `adopt` on this runtime; the owner of the memory outlives the
+            // backend (the engine drops its backend before its weight store).
+            unsafe { ffi::spk_rt_unregister(self.rt, addr as *mut c_void) };
         }
         // SAFETY: `rt` came from `spk_rt_create` and is destroyed once.
         unsafe { ffi::spk_rt_destroy(self.rt) };

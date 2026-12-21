@@ -1,5 +1,5 @@
 /* sparkplug_cuda.h — the whole C interface between sparkplug and its CUDA kernels
- * (ARCHITECTURE.md §5): 15 runtime functions + 14 launchers = 29 functions.
+ * (ARCHITECTURE.md §5): 16 runtime functions + 14 launchers = 30 functions.
  *
  * All structs are plain old data with a fixed, little-endian layout and explicit padding. Their
  * sizes and field offsets are checked at build time against the Rust #[repr(C)] mirrors in
@@ -45,7 +45,8 @@ typedef struct SpkDeviceInfo {
            can_use_host_pointer_for_registered_mem,
            pageable_memory_access, pageable_uses_host_page_tables,
            concurrent_managed_access, direct_managed_mem_access_from_host;
-  uint32_t reserved[6];
+  uint32_t reserved[6];         /* M0: [0] registers/SM, [1] shared memory bytes/SM, [2] shared memory
+                                 * bytes/block (opt-in), [3] threads/SM, [4] L2 cache bytes, [5] 0 */
   char     name[64];
 } SpkDeviceInfo;
 
@@ -60,8 +61,15 @@ typedef struct SpkWeight {
   uint64_t aux;
 } SpkWeight;
 
+/* SpkWeight.format: the TensorFormat values of WEIGHT_FORMAT.md §3.3 (M1). */
+enum { SPK_FMT_RAW_BF16 = 1, SPK_FMT_RAW_F32 = 2, SPK_FMT_RAW_U32 = 3, SPK_FMT_INT4G32_T16 = 16,
+       SPK_FMT_MXFP8_T16 = 17, SPK_FMT_W25Q2 = 18, SPK_FMT_MXFP4 = 19, SPK_FMT_Q2G64_CODES = 20,
+       SPK_FMT_Q2G64_PARAMS = 21 };
+/* SpkStepCtl.flags_out bits (M1: named here so that kernels and the engine share them). */
+enum { SPK_CTL_SCREEN_OVERFLOW = 1u, SPK_CTL_STOP_HIT = 2u, SPK_CTL_NUMERIC_FAULT = 4u };
+
 enum { SPK_REG_MAPPED = 1u, SPK_REG_READ_ONLY = 2u };
-enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2,    /* CONTROL: host- and device-visible */
+enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2,    /* CONTROL: exchanged with the host by spk_rt_copy */
        SPK_MEM_STAGING = 3 };                                          /* pinned host + device alias */
 enum { SPK_ADVISE_READ_MOSTLY = 1 };
 
@@ -70,7 +78,7 @@ enum { SPK_ADVISE_READ_MOSTLY = 1 };
 enum { SPK_MAX_BATCH = 16, SPK_MTP_MAX_BATCH = 2 };
 #define SPK_STAGING_BYTES 16777216ull                   /* 16 MiB pinned readback staging */
 
-/* Runtime functions (15). */
+/* Runtime functions (16: the 15 of ARCHITECTURE.md §5.2 and the residency probe's streaming read). */
 SpkStatus   spk_rt_probe(SpkDeviceInfo* out);
 SpkStatus   spk_rt_create(uint32_t flags, SpkRt** out);
 void        spk_rt_destroy(SpkRt* rt);
@@ -86,6 +94,13 @@ SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);
 const char* spk_rt_last_error(SpkRt* rt);
+/* M0 item 12 / WEIGHT_FORMAT.md §7.3: reads [dev, dev + bytes) once with a streaming kernel and
+ * waits for it. `blocks` = 0 picks the default launch plan. `checksum` = XOR of the even 32-bit
+ * words (low half) and the wrapping sum of the odd ones (high half); `seconds` = launch to done.
+ * A non-NULL `copy_to` also receives the bytes: the loader's bulk copy from a device-readable
+ * host mapping into device memory. */
+SpkStatus   spk_rt_stream_read(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t blocks,
+                               void* copy_to, uint64_t* checksum, double* seconds);
 
 /* The step control block and the active-slot record (§5.3). */
 typedef struct SpkStepCtl {                 /* 512 bytes */
@@ -206,6 +221,9 @@ typedef struct SpkExpertArgs {                        /* K06, K07, K08 */
   uint32_t top_k;                                     /* M0: routes per row */
 } SpkExpertArgs;
 
+/* K09 and K10 on CUDA need `records`: f32 scratch of heads × rows × R floats, with
+ * R = roundup(householder + 1, 4) + householder × (key_dim + value_dim) + key_dim
+ * (67,968 B per row for NemoChonk-Nano). The reference backend ignores it. */
 typedef struct SpkGdpDecodeArgs {
   const void* u;  const void* x;  void* out;
   const void* decay_beta;  const void* conv;  const void* decay_params;  const void* o_norm_weight;
@@ -213,6 +231,7 @@ typedef struct SpkGdpDecodeArgs {
   uint64_t ring_offset;
   uint32_t rows, heads, key_dim, value_dim, householder, flags;
   uint32_t d_model, reserved;                         /* M0 */
+  void* records;                                      /* M1: see above */
 } SpkGdpDecodeArgs;
 
 typedef struct SpkGdpPrefillArgs {
@@ -234,6 +253,11 @@ typedef struct SpkDsaIndexArgs {
   uint64_t start_position;
   uint32_t ops, rows, kv_layer, topk, from_ctl, row_sel;
   uint32_t q_heads, head_dim, idx_heads, idx_dim;     /* M0 */
+  /* M1: f32 scratch [scores_rows, scores_stride] of the CUDA kernels. The top-k keeps indexer
+   * scores here; a row that sees more than scores_stride positions cannot select. The append
+   * passes the indexer projection through it, idx_dim + idx_heads floats per row, as many rows at
+   * a time as it holds. The reference backend ignores it. */
+  void* scores;  uint32_t scores_stride, scores_rows;
 } SpkDsaIndexArgs;
 
 typedef struct SpkSmqaArgs {

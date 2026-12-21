@@ -5,6 +5,8 @@ mod cli;
 mod convert;
 mod fail;
 mod model;
+#[cfg(feature = "cuda")]
+mod residency;
 mod run;
 mod serve;
 
@@ -41,10 +43,19 @@ fn dispatch(cli: Cli) -> fail::Result<u8> {
         Command::Bench(a) => match &a.url {
             Some(url) => Err(Fail::new(UNCLASSIFIED, format!("bench --url {url}: the HTTP driver arrives in M1"))),
             None if matches!(a.suite, cli::Suite::Decode) => bench::decode(a),
+            #[cfg(feature = "cuda")]
+            None if matches!(a.suite, cli::Suite::Residency) => residency::run(a),
+            #[cfg(feature = "cuda")]
+            None if matches!(a.suite, cli::Suite::Parity) => bench::parity(a),
+            #[cfg(feature = "cuda")]
+            None if matches!(a.suite, cli::Suite::Kernels) => bench::kernels(a),
+            None if matches!(a.suite, cli::Suite::Residency | cli::Suite::Parity | cli::Suite::Kernels) => {
+                Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --suite {:?} measures the CUDA backend: build with --features cuda", a.suite)))
+            }
             None => Err(Fail::new(
                 DEVICE_UNSUPPORTED,
                 format!(
-                    "bench --suite {:?}: this suite measures the CUDA backend (M1/M2); this build has cuda={}",
+                    "bench --suite {:?} is not implemented yet (decode, kernels, parity and residency are; this build has cuda={})",
                     a.suite,
                     if sparkplug_cuda::compiled_with_cuda() { "on" } else { "off" }
                 ),

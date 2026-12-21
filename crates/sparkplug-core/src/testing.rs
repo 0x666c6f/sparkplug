@@ -101,7 +101,7 @@ impl<B: Backend> InterposedBackend<B> {
 impl Backend for SharedBackend {
     fn caps(&self) -> &DeviceCaps {
         static CAPS: std::sync::OnceLock<DeviceCaps> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| DeviceCaps { name: "reference (CPU FP32, shared)".into(), is_reference: true, sm_count: 0 })
+        CAPS.get_or_init(|| DeviceCaps { name: "reference (CPU FP32, shared)".into(), is_reference: true, sm_count: 0, in_graph_stochastic: true })
     }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
         self.0.lock().unwrap().alloc(bytes, class)
@@ -184,6 +184,24 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
         self.inner.read(src, out)
+    }
+    fn device_info(&self) -> Option<SpkDeviceInfo> {
+        self.inner.device_info()
+    }
+    fn host_ptr(&self, dev: Dev, bytes: u64) -> Option<*mut u8> {
+        self.inner.host_ptr(dev, bytes)
+    }
+    fn release(&mut self, region: HostRegion) -> Result<(), BackendError> {
+        self.inner.release(region)
+    }
+    fn advise_read_mostly(&mut self, dev: Dev, bytes: u64) -> Result<(), BackendError> {
+        self.inner.advise_read_mostly(dev, bytes)
+    }
+    fn stream_read(&mut self, dev: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
+        self.inner.stream_read(dev, bytes)
+    }
+    fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
+        self.inner.stream_copy(dst, src, bytes)
     }
 }
 

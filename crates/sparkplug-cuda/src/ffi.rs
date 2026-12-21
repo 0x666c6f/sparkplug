@@ -1,4 +1,4 @@
-//! The 29 functions of `include/sparkplug_cuda.h` (15 runtime + 14 launchers).
+//! The 30 functions of `include/sparkplug_cuda.h` (16 runtime + 14 launchers).
 #![allow(non_camel_case_types)]
 use std::ffi::{c_char, c_void};
 
@@ -32,6 +32,15 @@ unsafe extern "C" {
     pub fn spk_rt_graph_destroy(rt: *mut SpkRt, g: *mut SpkGraph);
     pub fn spk_rt_sync(rt: *mut SpkRt) -> SpkStatus;
     pub fn spk_rt_last_error(rt: *mut SpkRt) -> *const c_char;
+    pub fn spk_rt_stream_read(
+        rt: *mut SpkRt,
+        dev: *const c_void,
+        bytes: u64,
+        blocks: u32,
+        copy_to: *mut c_void,
+        checksum: *mut u64,
+        seconds: *mut f64,
+    ) -> SpkStatus;
 
     pub fn spk_k_embed_gather(rt: *mut SpkRt, a: *const SpkEmbedGatherArgs) -> SpkStatus;
     pub fn spk_k_resid_norm(rt: *mut SpkRt, a: *const SpkResidNormArgs) -> SpkStatus;

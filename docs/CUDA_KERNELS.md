@@ -9,6 +9,11 @@ in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 **Exact count: 14 kernel families (K01–K14) = 14 `.cu` files = 14 launchers, containing 30 `__global__`
 entry points.**
 
+**As built (M1).** The 14 families and 14 launchers exist; they live in 10 files with 21 `__global__`
+entry points (families that share operand decode share a file and templates), plus the residency
+probe's `stream.cu`. Paragraphs marked "As built (M1)" below record where the implementation differs
+from this design and what was measured; the full account is [M1_NOTES.md](M1_NOTES.md).
+
 ---
 
 ## 1. Target and ground rules
@@ -24,6 +29,13 @@ entry points.**
 | Register file per SM | 65,536 | `[ASSUMPTION]`, consistent with compiled register caps `[STUDY §1.2]`; not read from the device |
 | Proven tensor-core instruction | `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` | `[WT:vllm/models/mistral/mistral_large5/nvidia/q2_head/screen.cu]` |
 | CUDA toolkit | 13.0 (`CUDART_VERSION 13000`) | `[MEASURED: /usr/local/cuda/include]` |
+
+Read from the device and measured in M0 pass 3 and M1 ([M0_NOTES.md](M0_NOTES.md) §4.2,
+[M1_NOTES.md](M1_NOTES.md) §5): 48 SMs; 65,536 registers, 1,536 threads and 102,400 B of shared memory per
+SM; L2 25,165,824 B. A streaming read runs at **233 GB/s from device memory and 162 GB/s from host
+memory** (registered or pageable), so 225 GB/s is a fair practical figure for device-resident weights
+and 273 GB/s was never observed. `mma.sync.aligned.m16n8k64.row.col.s32.u4.s4.s32` (4-bit integer
+operands) works on `sm_121a` and is used by K03.
 
 ### 1.2 Rules every kernel obeys
 
@@ -59,6 +71,14 @@ entry points.**
 7. **No positional encoding.** The model is NoPE (`"nope": "nope"`, `dsa.rope_head_dim = 0` `[CKPT: params.json]`).
    There is **no RoPE kernel**; the "fused RMSNorm / RoPE / ReLU²" item of the brief is realised as K02
    (RMSNorm fused with the wide-residual read and write) plus activation epilogues in K03, K04, K06, K07, K08.
+10. **Whole lines only** (added in M1 from measurement, [M1_NOTES.md](M1_NOTES.md) §5.2). The memory
+    system charges per request: a streaming kernel reads weights with full 128-byte loads that one warp
+    issues as a single coalesced instruction, never with per-lane loads from different rows or partial
+    lines (a 32-byte read costs like its whole line). A warp is served about one line per 190 ns
+    whatever it does, so bandwidth is a count of streaming warps: about 1,500–2,300 of the device's
+    2,304 are needed to reach the DRAM bound, and a small matrix must be split by columns to occupy
+    them. Data that several lanes need (scales, zero points) is loaded as whole lines and passed
+    through per-warp shared scratch.
 
 ### 1.3 Launch cost model
 
@@ -68,6 +88,13 @@ entry points.**
 Check against a second measured point: M = 3 is 150.18 µs at 208 GB/s effective, i.e. 31.2 MB; the model
 gives 31.2 MB ÷ 225 GB/s + 5 × 2.5 µs = 151.3 µs (+0.7%). Every time projection below uses
 `time = streamed bytes ÷ bandwidth + 2.5 µs × launches`.
+
+**As built (M1).** Measured on the GB10: an empty kernel costs 2.0 µs per launch when launches are
+queued back to back and 4.9 µs with a sync each, whatever its grid; a kernel that stages activations in
+shared memory before it streams adds 4–9 µs. The fixed part of a K03 launch is therefore 6–11 µs, not
+2.5 µs: a 7.27 MB matrix takes 45 µs where the model predicts 34.8 µs. An eager K = 0 step is 396
+launcher calls and 529 kernel launches, so this fixed part is a large share of the difference between
+the projections below and what M1 measures.
 
 ### 1.4 Graphs, staging and kernel profiling
 
@@ -197,6 +224,19 @@ Launch plan (design starting point, tuned in M2):
 
 **Per step:** INT4-g32 1,716.8 MB (GDP 1,134.8 + dense MLP 174.6 + shared experts 407.4) and MXFP8
 369.8 MB (DSA 233.6 + latent 136.2) = **2,086.6 MB → 9.27 ms at 225 GB/s, 7.64 ms at 273 GB/s**.
+
+**As built (M1).** Two paths. (1) Single-row INT4 (`k_linear_u4`): the stored tile words are the A
+operand of the 4-bit integer tensor core (`m16n8k64`, u4 × s4); the row's activations are staged once
+as eight signed base-16 digits of a 30-bit fixed-point value, zero points fold exactly as
+`Σ code·x − zp·Σ x`, group scales and the sum over groups are FP32. It applies when `rows == 1` (or the
+commit row), `K/32` is a multiple of 16, the activations fit shared memory and the epilogue is not
+`WHT64_HALF`; the launch plan is 24-warp blocks, two per SM, with a column split that puts up to 2,304
+warps on the matrix. (2) Everything else (`k_linear_decode<FMT>`: MXFP8, `[3072×12288]`, M > 1) follows
+the method above with FP16 operands. Measured: 12.05 ms per step for 2,086.4 MB (173 GB/s); by matrix
+from 202 GB/s (`gdp.wqkv_gate`) down to 80 GB/s (`dsa.indexer.wq_b`), the small ones bounded by the
+fixed cost of a launch ([M1_NOTES.md](M1_NOTES.md) §3, §5.3). The parity note holds with one change: on
+the integer path the per-group sum is exact, so the only differences from the reference are the FP32
+order of the sum over groups and BF16 rounding of the result.
 
 ### K04 `linear_prefill`
 
@@ -393,6 +433,16 @@ threshold followed by a position-ordered compaction; ties at the threshold go to
 | Grid / block | `<<<M, 256>>>` | `<<<ceil(L/4096), 256>>>` scan + `<<<M, 256>>>` compaction inside the same entry point via a two-phase block role |
 | Bytes | 811,008 weights + 660 written per row | `L × 132` per mixer per step: one scan serves all rows of the window |
 
+**As built (M1).** (1) The indexer projection `wk_wp · x` has a defined summation order, the same in
+the reference backend and on the device (`dot_lanes64`): 64 strided partial sums, pairs `2l, 2l + 1`
+added, then a pairwise reduction of the 32 values at strides 16, 8, 4, 2, 1. One warp per output
+reproduces it with one full-line load per 64 elements, which is what keeps index keys bit-exact at 41 µs
+per mixer instead of 247 µs; it needs `d_model` to be a multiple of 64. (2) Selection is an exact
+four-pass radix select over the FP32 scores kept in a scratch buffer (`SpkDsaIndexArgs.scores`), not a
+two-pass histogram; ties still go to the higher position. (3) The append is two launches (`k_dsa_dots`,
+`k_dsa_append`) and the top-k two (`k_dsa_scan`, `k_dsa_select`), per group of 64 rows in prefill, where
+the scan is skipped while no row of a group sees more than `topk` positions.
+
 Per token, per DSA mixer, the KV arena holds 528 + 132 = **660 B**; with 8 trunk DSA mixers and the MTP
 block, **5,940 B per token** (the baseline's packed row: 5,944 B per token slot `[STUDY §4.2]`).
 Indexer scan per step over the 8 trunk mixers: 5.9 MB at the bench prompt's 5,633 tokens; 138.4 MB at
@@ -569,6 +619,16 @@ only with a recorded reason.
 | K12 | `rel ≤ 1e-4` |
 | K13 | full head `rel ≤ 2e-3`; rescored logits bit-identical to the same rows of the full head; screen: the exact argmax is among the candidates on 100% of a 10,000-row calibration set |
 | K14 | bit-exact (integer logic and a counter-based generator) |
+
+**Stored BF16 outputs (reading recorded in M1).** Where a tolerance is stated before the BF16 store
+(K02, the `out` of K09/K10, `x_ln` of K11, K12), the stored values cannot be held to the same L2 figure:
+two FP32 results that agree to 1e-7 may round to neighbouring BF16 numbers, 2⁻⁸ apart, and one such flip
+in a 3,072-value row is a stored `rel` of 1e-5 to 1e-3. The harness (`shadow::Check::Stored`) checks what
+the pre-store bound implies instead: the part of each difference that one BF16 step cannot explain stays
+within the bound as an L2 norm relative to the reference; at most `max(3, 1000 · bound · n)` values
+differ at all; and for K02 no value is more than one step away. No threshold in the table changed.
+Measured results: [M1_NOTES.md](M1_NOTES.md) §4. The reference computes K11's indexer projection in the
+lane order defined under K11, not in FP64.
 
 ### 6.2 Model parity — sparkplug exact decode against the baseline
 

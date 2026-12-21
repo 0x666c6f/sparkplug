@@ -130,6 +130,10 @@ pub struct HostStatePool {
     slots: Vec<Slot>,
     records: Vec<Record>,
     staging: Option<Buf>,
+    /// One recurrent state of zeros a cold acquire copies from, device to device: scratch-class
+    /// memory starts zeroed and nothing writes this block. (Zeros copied from a fresh host buffer
+    /// cost 11 ms or 200 ms at NemoChonk-Nano's 28 MB, depending on how the pages fault.)
+    zero: Option<Buf>,
     clock: u64,
     stats: PoolStats,
 }
@@ -162,8 +166,9 @@ impl HostStatePool {
         } else {
             None
         };
+        let zero = if geom.recurrent_bytes > 0 { Some(backend.alloc(rb, MemClass::Scratch)?) } else { None };
         let stats = PoolStats { slots: slots.len() as u32, checkpoint_capacity: records.len() as u32, ..Default::default() };
-        Ok(HostStatePool { geom, cfg, slots, records, staging, clock: 0, stats })
+        Ok(HostStatePool { geom, cfg, slots, records, staging, zero, clock: 0, stats })
     }
 
     fn ring_entry(&self, slot: SlotId, e: u32) -> BufSlice {
@@ -336,8 +341,8 @@ impl StatePool for HostStatePool {
         s.history.clear();
         s.last_used = self.clock;
         s.leased = true;
-        if self.geom.recurrent_bytes > 0 {
-            sink.write(self.ring_entry(slot, 0).dev, &vec![0u8; self.geom.recurrent_bytes as usize])?;
+        if let Some(zero) = self.zero {
+            sink.copy(self.ring_entry(slot, 0), zero.slice(0, self.geom.recurrent_bytes))?;
         }
         Ok(SlotLease { slot, restored_to: 0, shared_prefix: 0, ring_base: 0, prompt_len: l, store })
     }

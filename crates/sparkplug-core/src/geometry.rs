@@ -48,6 +48,15 @@ impl GdpGeom {
     pub const fn state_bytes(&self) -> u64 {
         self.recurrent_bytes() + self.conv_bytes()
     }
+    /// f32 values of the prefill/decode record of one (head, token) on CUDA (K09/K10):
+    /// `e | β[nh] | pad to 4 | k̂[nh][dk] | v[nh][dv] | q̂[dk]` — 708 for NemoChonk-Nano.
+    pub const fn record_floats(&self) -> u64 {
+        ((self.householder as u64 + 1 + 3) & !3) + self.householder as u64 * (self.key_dim as u64 + self.value_dim as u64) + self.key_dim as u64
+    }
+    /// Bytes of the K09/K10 records scratch for one row (67,968 B for NemoChonk-Nano).
+    pub const fn record_bytes(&self) -> u64 {
+        self.heads as u64 * self.record_floats() * 4
+    }
 }
 
 /// Layout of the `Groups` route-grouping record of K05 (CUDA_KERNELS.md K05):

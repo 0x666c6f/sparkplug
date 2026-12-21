@@ -1,0 +1,53 @@
+/* K01 embed_gather — token ids → embedding rows → the initial wide residual (CUDA_KERNELS.md K01).
+ *
+ * One block column per 2,048 elements of a row, one block row per token; each thread moves eight
+ * BF16 elements with one 16-byte load and up to four 16-byte stores (three streams and the plain
+ * copy). Rows are gathered, so the loads are the only uncoalesced traffic of the step.
+ */
+#include "common.cuh"
+
+namespace {
+
+__global__ void __launch_bounds__(256) k_embed_gather(const SpkStepCtl* ctl, const uint32_t* ids, const uint16_t* __restrict__ table, uint32_t vocab,
+                                                      uint16_t* __restrict__ streams, uint16_t* __restrict__ plain, uint32_t d) {
+  const uint32_t r = blockIdx.y;
+  const uint32_t id = ids ? ids[r] : ctl->window_ids[r];
+  const bool ok = id < vocab;   /* the engine validates ids; an invalid one yields a zero row */
+  const uint16_t* src = table + (uint64_t)id * d;
+  const uint32_t first = blockIdx.x * 2048u + threadIdx.x * 8u;
+  if ((d & 7u) == 0) {
+    if (first >= d) return;
+    const uint4 v = ok ? *(const uint4*)(src + first) : make_uint4(0, 0, 0, 0);
+    if (streams) {
+      uint16_t* s = streams + (uint64_t)r * 3u * d + first;
+      *(uint4*)s = v;
+      *(uint4*)(s + d) = v;
+      *(uint4*)(s + 2u * d) = v;
+    }
+    if (plain) *(uint4*)(plain + (uint64_t)r * d + first) = v;
+    return;
+  }
+  for (uint32_t i = first; i < first + 8u && i < d; i++) {
+    const uint16_t v = ok ? src[i] : (uint16_t)0;
+    if (streams) {
+      uint16_t* s = streams + (uint64_t)r * 3u * d + i;
+      s[0] = v;
+      s[d] = v;
+      s[2u * d] = v;
+    }
+    if (plain) plain[(uint64_t)r * d + i] = v;
+  }
+}
+
+}  // namespace
+
+extern "C" SpkStatus spk_k_embed_gather(SpkRt* rt, const SpkEmbedGatherArgs* a) {
+  SPK_ARGS(rt, a, "K01");
+  SPK_REQUIRE(rt, a->table.format == SPK_FMT_RAW_BF16 && a->table.k == a->d_model && a->table.dev, "K01: the embedding table must be RAW_BF16 [V, d_model]");
+  SPK_REQUIRE(rt, a->rows > 0 && a->d_model > 0, "K01: empty window");
+  SPK_REQUIRE(rt, a->ids || (a->ctl && a->rows <= 8), "K01: window_ids holds at most 8 rows");
+  if (!a->streams && !a->plain) return SPK_OK;
+  const dim3 grid((a->d_model + 2047u) / 2048u, a->rows);
+  k_embed_gather<<<grid, 256, 0, rt->stream>>>(a->ctl, a->ids, (const uint16_t*)a->table.dev, a->table.n, (uint16_t*)a->streams, (uint16_t*)a->plain, a->d_model);
+  return spk_launched(rt, "K01 embed_gather");
+}

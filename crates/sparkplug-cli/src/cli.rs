@@ -68,6 +68,8 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum Residency {
     Auto,
+    /// Trunk, head and MTP in device memory; embedding and experts zero-copy from the page cache.
+    Hybrid,
     Registered,
     Pageable,
     Pinned,
@@ -78,6 +80,7 @@ impl Residency {
     pub fn name(self) -> &'static str {
         match self {
             Residency::Auto => "auto",
+            Residency::Hybrid => "hybrid",
             Residency::Registered => "registered",
             Residency::Pageable => "pageable",
             Residency::Pinned => "pinned",
@@ -86,9 +89,24 @@ impl Residency {
     }
 }
 
+/// Which backend runs the kernels.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum BackendChoice {
+    /// CUDA for NemoChonk-Nano, the reference backend for the tiny fixture.
+    Auto,
+    /// The CPU FP32 oracle (tiny fixtures only at useful speed).
+    Reference,
+    Cuda,
+    /// Every launch on CUDA and on the reference backend over the same memory, each output held
+    /// to its tolerance (CUDA_KERNELS.md §6.1). Slow; needs `--residency registered`.
+    Shadow,
+}
+
 /// Engine and model flags shared by `serve` and `run`.
 #[derive(Debug, Clone, Args)]
 pub struct EngineArgs {
+    #[arg(long, env = "SPARKPLUG_BACKEND", default_value = "auto")]
+    pub backend: BackendChoice,
     /// Tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64.
     #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072)]
     pub max_context: u32,
@@ -245,6 +263,8 @@ pub enum Suite {
     ColdStart,
     Kernels,
     Parity,
+    /// Load time and streaming bandwidth of every residency tier (gate G-C0).
+    Residency,
     Soak,
     All,
 }

@@ -3,8 +3,24 @@
 Four milestones. Each one ends on gates defined in [SPEC.md](SPEC.md) §10 and is verified at the seams
 of [SPEC.md](SPEC.md) §6.2 (S1 engine, S2 kernel call, S3 artifact, and the HTTP surface).
 
-Apart from M0 on the CPU ([M0_NOTES.md](M0_NOTES.md)), nothing below has been built or measured. Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`,
-`[TOOL]`, `[ESTIMATE: derivation]`, `[ASSUMPTION]`, `[UNVERIFIED]`, `[GATE]`.
+Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`, `[TOOL]`, `[ESTIMATE: derivation]`,
+`[ASSUMPTION]`, `[UNVERIFIED]`, `[GATE]`.
+
+**Status (2026-12-21).** The plan below is unchanged; what has been built and measured against it:
+
+| Milestone | State | Gates | Notes |
+|---|---|---|---|
+| M0 | done, one open decision | G-F2 pass; G-F1 pass except CV-4 (INT4 equal except in exact-tie cells: decision needed); G-C0 pass by re-plan (device tier, weights load in 1.35–1.45 s) | [M0_NOTES.md](M0_NOTES.md) |
+| M1 | in progress | G-N1 pass at kernel level (P-11 reading to confirm); G-N2 owed (no baseline dumps); **G-D0 fail: 45.8 tok/s against 60**; **G-P1, G-P2 fail: 11.0 s and 15.6 s against 1.703 s and 2.325 s** | [M1_NOTES.md](M1_NOTES.md) |
+| M2, M3 | not started | — | ROADMAP §8: no M2 work while G-D0 fails |
+
+M1 work items: 1–13, 15 and 17 are built and pass kernel parity on the real artifact; 14 has the full
+head only (the Q2 screen and rescore are not built); 19 has `decode`, `kernels` and the kernel half of
+`parity` (plus `residency`), not `prefill`; 20 is under way (K13 211 GB/s, K03 173, K06 110); 16, 18,
+21 and 22 are not started (a per-kernel trace and profile exist in place of NVTX); 23 exists as a
+memory class but token readback goes through `spk_rt_copy`; 24: the kernels index rows through the
+slot records and decode windows of up to 8 rows are tested, but B > 1 has not been run end to end on
+the device.
 
 ---
 
@@ -114,7 +130,7 @@ thresholds; cold prefill meets its gate.
 
 | # | Work item | Seam / tests | Class |
 |---|---|---|---|
-| 1 | Runtime shim complete (15 runtime functions), CUDA backend in eager mode, device state memory | S2 | M |
+| 1 | Runtime shim complete (16 runtime functions), CUDA backend in eager mode, device state memory | S2 | M |
 | 2 | K01 `embed_gather` | KP-01 | L |
 | 3 | K02 `resid_norm` | KP-02 | M |
 | 4 | K03 `linear_decode` (INT4-g32, MXFP8, BF16) — 2,086.6 MB of the 3,907.9 MB of weights per step `[TOOL]` | KP-03 | H |

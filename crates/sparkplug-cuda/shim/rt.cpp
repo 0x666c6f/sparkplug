@@ -1,0 +1,363 @@
+/* rt.cpp — the runtime shim: the only file that touches the CUDA runtime's memory, registration,
+ * copy and graph-capture API (ARCHITECTURE.md §5.2). Kernel files only launch on rt->stream.
+ *
+ * Memory classes on the GB10 (unified memory; measured in the M0 residency spike, M0_NOTES.md §4):
+ *   STATE, SCRATCH, CONTROL → cudaMalloc. Device memory streams ~35 % faster than HMM-mirrored host
+ *                      pages and allocates at tens of ms per GiB. The host reaches it with
+ *                      spk_rt_copy (≈ 4 µs for a control block). CONTROL is device memory too:
+ *                      a kernel that touches host-mapped memory pays ~2–3 µs, a device atomic on
+ *                      it ~0.4 µs, and a decode step launches several hundred kernels.
+ *   STAGING          → cudaHostAlloc(Mapped): one address valid on both sides, for bulk host
+ *                      transfers (weight copies, token readback).
+ */
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+
+#include "rt_internal.h"
+
+struct SpkGraph {
+  cudaGraph_t     graph;
+  cudaGraphExec_t exec;
+};
+
+SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) {
+  if (rt) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(rt->err, sizeof rt->err, fmt, ap);
+    va_end(ap);
+  }
+  return st;
+}
+
+static double now_seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+/* SPARKPLUG_KERNEL_TRACE=1: every launch is followed by a stream synchronisation and the wall time
+ * since the previous launch returned is charged to the kernel's name; the table goes to stderr
+ * when the runtime is destroyed. A debugging aid — the run is slower by one sync per kernel and
+ * host time between launches is counted with the kernel that follows it. */
+static void trace_launch(SpkRt* rt, const char* what) {
+  cudaStreamSynchronize(rt->stream);
+  const double t = now_seconds();
+  int i = 0;
+  while (i < rt->trace_n && rt->trace[i].name != what && strcmp(rt->trace[i].name, what) != 0) i++;
+  if (i == rt->trace_n) {
+    if (i == (int)(sizeof rt->trace / sizeof rt->trace[0])) return;
+    rt->trace[i].name = what;
+    rt->trace_n++;
+  }
+  rt->trace[i].launches++;
+  rt->trace[i].seconds += t - rt->trace_last;
+  rt->trace_last = t;
+}
+
+static void trace_report(SpkRt* rt) {
+  if (!rt->tracing || rt->trace_n == 0) return;
+  double total = 0;
+  for (int i = 0; i < rt->trace_n; i++) total += rt->trace[i].seconds;
+  fprintf(stderr, "SPARKPLUG_KERNEL_TRACE: %.3f s in %d kernels (one sync per launch)\n%-28s %10s %12s %10s %7s\n", total, rt->trace_n, "kernel", "launches", "ms", "us/launch",
+          "share");
+  for (int done = 0; done < rt->trace_n; done++) {
+    int best = -1;
+    for (int i = 0; i < rt->trace_n; i++)
+      if (rt->trace[i].name && (best < 0 || rt->trace[i].seconds > rt->trace[best].seconds)) best = i;
+    fprintf(stderr, "%-28s %10llu %12.3f %10.2f %6.1f%%\n", rt->trace[best].name, (unsigned long long)rt->trace[best].launches, rt->trace[best].seconds * 1e3,
+            rt->trace[best].seconds * 1e6 / (double)rt->trace[best].launches, 100.0 * rt->trace[best].seconds / total);
+    rt->trace[best].name = nullptr;
+  }
+}
+
+SpkStatus spk_launched(SpkRt* rt, const char* what) {
+  cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess) return spk_fail(rt, rt->capturing ? SPK_E_CAPTURE : SPK_E_CUDA, "%s: %s", what, cudaGetErrorString(e));
+  if (rt->tracing && !rt->capturing) trace_launch(rt, what);
+  return SPK_OK;
+}
+
+static int attr(cudaDeviceAttr a) {
+  int v = 0;
+  if (cudaDeviceGetAttribute(&v, a, 0) != cudaSuccess) {
+    cudaGetLastError();
+    return 0;
+  }
+  return v;
+}
+
+extern "C" SpkStatus spk_rt_probe(SpkDeviceInfo* out) {
+  if (!out) return SPK_E_INVALID;
+  memset(out, 0, sizeof *out);
+  out->abi_version = SPK_ABI_VERSION;
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) {
+    cudaGetLastError();
+    return SPK_E_UNSUPPORTED;
+  }
+  cudaDeviceProp p;
+  if (cudaGetDeviceProperties(&p, 0) != cudaSuccess) {
+    cudaGetLastError();
+    return SPK_E_CUDA;
+  }
+  out->cc_major = (uint32_t)p.major;
+  out->cc_minor = (uint32_t)p.minor;
+  out->sm_count = (uint32_t)p.multiProcessorCount;
+  out->total_mem_bytes = (uint64_t)p.totalGlobalMem;
+  out->integrated = (uint32_t)attr(cudaDevAttrIntegrated);
+  out->can_map_host_memory = (uint32_t)attr(cudaDevAttrCanMapHostMemory);
+  out->unified_addressing = (uint32_t)attr(cudaDevAttrUnifiedAddressing);
+  out->host_register_supported = (uint32_t)attr(cudaDevAttrHostRegisterSupported);
+  out->host_register_read_only_supported = (uint32_t)attr(cudaDevAttrHostRegisterReadOnlySupported);
+  out->can_use_host_pointer_for_registered_mem = (uint32_t)attr(cudaDevAttrCanUseHostPointerForRegisteredMem);
+  out->pageable_memory_access = (uint32_t)attr(cudaDevAttrPageableMemoryAccess);
+  out->pageable_uses_host_page_tables = (uint32_t)attr(cudaDevAttrPageableMemoryAccessUsesHostPageTables);
+  out->concurrent_managed_access = (uint32_t)attr(cudaDevAttrConcurrentManagedAccess);
+  out->direct_managed_mem_access_from_host = (uint32_t)attr(cudaDevAttrDirectManagedMemAccessFromHost);
+  /* reserved[0..4]: sizing facts the kernels' launch plans are derived from (CUDA_KERNELS.md §8.1). */
+  out->reserved[0] = (uint32_t)p.regsPerMultiprocessor;
+  out->reserved[1] = (uint32_t)p.sharedMemPerMultiprocessor;
+  out->reserved[2] = (uint32_t)p.sharedMemPerBlockOptin;
+  out->reserved[3] = (uint32_t)p.maxThreadsPerMultiProcessor;
+  out->reserved[4] = (uint32_t)p.l2CacheSize;
+  strncpy(out->name, p.name, sizeof out->name - 1);
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
+  if (!out) return SPK_E_INVALID;
+  *out = nullptr;
+  SpkRt* rt = new (std::nothrow) SpkRt();
+  if (!rt) return SPK_E_OOM;
+  memset(rt, 0, sizeof *rt);
+  SpkStatus s = spk_rt_probe(&rt->info);
+  if (s != SPK_OK) {
+    delete rt;
+    return s;
+  }
+  rt->sm_count = (int)rt->info.sm_count;
+  /* flags bit 0: yield instead of spinning while waiting for the device. The flags must be set
+   * before the context exists; a second runtime in the same process keeps the first one's. */
+  cudaError_t e = cudaSetDeviceFlags(((flags & 1u) ? cudaDeviceScheduleYield : cudaDeviceScheduleSpin) | cudaDeviceMapHost);
+  if (e != cudaSuccess) cudaGetLastError();
+  e = cudaSetDevice(0);
+  if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&rt->stream, cudaStreamNonBlocking);
+  if (e != cudaSuccess) {
+    delete rt;
+    return SPK_E_CUDA;
+  }
+  e = cudaMalloc((void**)&rt->probe_out, 2 * sizeof(unsigned long long));
+  if (e != cudaSuccess) {
+    cudaStreamDestroy(rt->stream);
+    delete rt;
+    return SPK_E_CUDA;
+  }
+  const char* trace = getenv("SPARKPLUG_KERNEL_TRACE");
+  rt->tracing = trace && trace[0] && trace[0] != '0';
+  rt->trace_last = now_seconds();
+  *out = rt;
+  return SPK_OK;
+}
+
+extern "C" void spk_rt_destroy(SpkRt* rt) {
+  if (!rt) return;
+  cudaStreamSynchronize(rt->stream);
+  trace_report(rt);
+  cudaFree(rt->probe_out);
+  cudaStreamDestroy(rt->stream);
+  delete rt;
+}
+
+extern "C" SpkStatus spk_rt_register(SpkRt* rt, void* host, uint64_t bytes, uint32_t flags, void** dev) {
+  if (!rt || !host || !dev || bytes == 0) return spk_fail(rt, SPK_E_INVALID, "spk_rt_register: null argument");
+  if (!rt->info.host_register_supported) return spk_fail(rt, SPK_E_UNSUPPORTED, "host registration is not supported on this device");
+  unsigned f = (flags & SPK_REG_MAPPED) ? cudaHostRegisterMapped : cudaHostRegisterDefault;
+  if (flags & SPK_REG_READ_ONLY) {
+    if (rt->info.host_register_read_only_supported) {
+      f |= cudaHostRegisterReadOnly;
+    } else if (!rt->info.pageable_uses_host_page_tables) {
+      /* Without host page tables a read-only mapping cannot be registered without the flag. */
+      return spk_fail(rt, SPK_E_UNSUPPORTED, "read-only host registration is not supported on this device");
+    }
+    /* With host page tables the flag is neither needed nor accepted (GB10: cudaErrorNotSupported). */
+  }
+  cudaError_t e = cudaHostRegister(host, bytes, f);
+  if (e != cudaSuccess) {
+    cudaGetLastError();
+    return spk_fail(rt, e == cudaErrorNotSupported ? SPK_E_UNSUPPORTED : SPK_E_CUDA, "cudaHostRegister(%p, %llu, %#x): %s", host,
+                    (unsigned long long)bytes, f, cudaGetErrorString(e));
+  }
+  void* d = host;
+  if (flags & SPK_REG_MAPPED) {
+    e = cudaHostGetDevicePointer(&d, host, 0);
+    if (e != cudaSuccess) {
+      cudaGetLastError();
+      cudaHostUnregister(host);
+      return spk_fail(rt, SPK_E_CUDA, "cudaHostGetDevicePointer: %s", cudaGetErrorString(e));
+    }
+  }
+  *dev = d;
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_unregister(SpkRt* rt, void* host) {
+  if (!rt || !host) return SPK_E_INVALID;
+  SPK_CUDA(rt, cudaStreamSynchronize(rt->stream));
+  SPK_CUDA(rt, cudaHostUnregister(host));
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_alloc(SpkRt* rt, uint64_t bytes, uint32_t mem_class, void** host, void** dev) {
+  if (!rt || !host || !dev) return SPK_E_INVALID;
+  if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "allocation during a graph capture");
+  *host = nullptr;
+  *dev = nullptr;
+  if (bytes == 0) bytes = 1;
+  cudaError_t e;
+  if (mem_class == SPK_MEM_STAGING) {
+    void* p = nullptr;
+    e = cudaHostAlloc(&p, bytes, cudaHostAllocMapped);
+    if (e != cudaSuccess) {
+      cudaGetLastError();
+      return spk_fail(rt, e == cudaErrorMemoryAllocation ? SPK_E_OOM : SPK_E_CUDA, "cudaHostAlloc(%llu): %s", (unsigned long long)bytes, cudaGetErrorString(e));
+    }
+    void* d = nullptr;
+    e = cudaHostGetDevicePointer(&d, p, 0);
+    if (e != cudaSuccess) {
+      cudaGetLastError();
+      cudaFreeHost(p);
+      return spk_fail(rt, SPK_E_CUDA, "cudaHostGetDevicePointer: %s", cudaGetErrorString(e));
+    }
+    *host = p;
+    *dev = d;
+    return SPK_OK;
+  }
+  if (mem_class != SPK_MEM_STATE && mem_class != SPK_MEM_SCRATCH && mem_class != SPK_MEM_CONTROL)
+    return spk_fail(rt, SPK_E_INVALID, "unknown memory class %u", mem_class);
+  void* d = nullptr;
+  e = cudaMalloc(&d, bytes);
+  if (e != cudaSuccess) {
+    cudaGetLastError();
+    return spk_fail(rt, e == cudaErrorMemoryAllocation ? SPK_E_OOM : SPK_E_CUDA, "cudaMalloc(%llu): %s", (unsigned long long)bytes, cudaGetErrorString(e));
+  }
+  if (mem_class != SPK_MEM_STATE) {
+    /* Scratch and control blocks are small and reused; a defined initial value keeps every run
+     * reproducible. State is large and written before it is read (STATE_AND_MEMORY.md §4). */
+    e = cudaMemsetAsync(d, 0, bytes, rt->stream);
+    if (e != cudaSuccess) {
+      cudaGetLastError();
+      cudaFree(d);
+      return spk_fail(rt, SPK_E_CUDA, "cudaMemsetAsync: %s", cudaGetErrorString(e));
+    }
+  }
+  *dev = d;
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_free(SpkRt* rt, void* dev, uint32_t mem_class) {
+  if (!rt) return SPK_E_INVALID;
+  if (!dev) return SPK_OK;
+  SPK_CUDA(rt, cudaStreamSynchronize(rt->stream));
+  if (mem_class == SPK_MEM_STAGING) {
+    SPK_CUDA(rt, cudaFreeHost(dev));
+  } else {
+    SPK_CUDA(rt, cudaFree(dev));
+  }
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_copy(SpkRt* rt, void* dst, const void* src, uint64_t bytes) {
+  if (!rt || !dst || !src) return spk_fail(rt, SPK_E_INVALID, "spk_rt_copy: null argument");
+  if (bytes == 0) return SPK_OK;
+  /* Unified addressing: the runtime infers the direction from the two pointers. */
+  cudaError_t e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, rt->stream);
+  if (e != cudaSuccess) {
+    cudaGetLastError();
+    return spk_fail(rt, rt->capturing ? SPK_E_CAPTURE : SPK_E_CUDA, "cudaMemcpyAsync(%llu): %s", (unsigned long long)bytes, cudaGetErrorString(e));
+  }
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_advise(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t advice) {
+  if (!rt || !dev) return SPK_E_INVALID;
+  if (advice != SPK_ADVISE_READ_MOSTLY) return spk_fail(rt, SPK_E_INVALID, "unknown advice %u", advice);
+  cudaMemLocation loc;
+  loc.type = cudaMemLocationTypeDevice;
+  loc.id = 0;
+  cudaError_t e = cudaMemAdvise(dev, bytes, cudaMemAdviseSetReadMostly, loc);
+  if (e != cudaSuccess) {
+    cudaGetLastError();
+    return spk_fail(rt, e == cudaErrorNotSupported || e == cudaErrorInvalidValue ? SPK_E_UNSUPPORTED : SPK_E_CUDA, "cudaMemAdvise: %s", cudaGetErrorString(e));
+  }
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_graph_begin(SpkRt* rt) {
+  if (!rt) return SPK_E_INVALID;
+  if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "a capture is already open");
+  cudaError_t e = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeThreadLocal);
+  if (e != cudaSuccess) {
+    cudaGetLastError();
+    return spk_fail(rt, SPK_E_CAPTURE, "cudaStreamBeginCapture: %s", cudaGetErrorString(e));
+  }
+  rt->capturing = 1;
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_graph_end(SpkRt* rt, SpkGraph** out) {
+  if (!rt || !out) return SPK_E_INVALID;
+  if (!rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "no capture is open");
+  rt->capturing = 0;
+  cudaGraph_t g = nullptr;
+  cudaError_t e = cudaStreamEndCapture(rt->stream, &g);
+  if (e != cudaSuccess || !g) {
+    cudaGetLastError();
+    return spk_fail(rt, SPK_E_CAPTURE, "cudaStreamEndCapture: %s", cudaGetErrorString(e));
+  }
+  cudaGraphExec_t x = nullptr;
+  e = cudaGraphInstantiate(&x, g, 0);
+  if (e != cudaSuccess) {
+    cudaGetLastError();
+    cudaGraphDestroy(g);
+    return spk_fail(rt, SPK_E_CAPTURE, "cudaGraphInstantiate: %s", cudaGetErrorString(e));
+  }
+  SpkGraph* sg = new (std::nothrow) SpkGraph();
+  if (!sg) {
+    cudaGraphExecDestroy(x);
+    cudaGraphDestroy(g);
+    return SPK_E_OOM;
+  }
+  sg->graph = g;
+  sg->exec = x;
+  *out = sg;
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_graph_launch(SpkRt* rt, SpkGraph* g) {
+  if (!rt || !g) return SPK_E_INVALID;
+  if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "graph launch during a capture");
+  SPK_CUDA(rt, cudaGraphLaunch(g->exec, rt->stream));
+  return SPK_OK;
+}
+
+extern "C" void spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g) {
+  if (!g) return;
+  if (rt) cudaStreamSynchronize(rt->stream);
+  cudaGraphExecDestroy(g->exec);
+  cudaGraphDestroy(g->graph);
+  delete g;
+}
+
+extern "C" SpkStatus spk_rt_sync(SpkRt* rt) {
+  if (!rt) return SPK_E_INVALID;
+  if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "synchronisation during a graph capture");
+  cudaError_t e = cudaStreamSynchronize(rt->stream);
+  if (e != cudaSuccess) {
+    cudaGetLastError();
+    return spk_fail(rt, SPK_E_CUDA, "cudaStreamSynchronize: %s", cudaGetErrorString(e));
+  }
+  return SPK_OK;
+}
+
+extern "C" const char* spk_rt_last_error(SpkRt* rt) { return rt ? rt->err : "no runtime"; }

@@ -7,7 +7,7 @@ mod k02;
 mod k03;
 mod k05;
 mod k06;
-mod k09;
+pub mod k09;
 mod k11;
 mod k12;
 mod k13;
@@ -104,7 +104,7 @@ impl ReferenceBackend {
     pub fn new() -> Self {
         ReferenceBackend {
             mem: Mem::default(),
-            caps: DeviceCaps { name: "reference (CPU FP32)".into(), is_reference: true, sm_count: 0 },
+            caps: DeviceCaps { name: "reference (CPU FP32)".into(), is_reference: true, sm_count: 0, in_graph_stochastic: true },
             recording: None,
             graphs: vec![],
             launches: BTreeMap::new(),

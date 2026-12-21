@@ -805,6 +805,9 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
+ "tempfile",
 ]
 
 [[package]]

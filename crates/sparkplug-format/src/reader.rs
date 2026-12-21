@@ -4,14 +4,17 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::time::Instant;
 
+use sparkplug_core::backend::{Backend, Buf, MemClass};
+use sparkplug_core::error::BackendError;
 use sparkplug_core::layouts::W25_SIGN_MASK;
 use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, BlockIdx, RecipeId, WeightError};
 
 use crate::checksum::{blake3, crc32c};
 use crate::header::{FileFooter, FileHeader, FOOTER_BYTES, HEADER_BYTES};
-use crate::tables::{decode_tensor, SectionEntry, SectionKind};
+use crate::tables::{decode_tensor, SectionEntry, SectionKind, SECTION_HOT};
 use crate::FormatError;
 
 /// A parsed, checked artifact index: header, footer, sections, tensors.
@@ -177,7 +180,10 @@ impl Artifact {
 /// `--residency` (WEIGHT_FORMAT.md §7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResidencyPolicy {
+    /// The tier the device is fastest on: `device` on a CUDA backend, `host` on the reference one.
     Auto,
+    /// Hot sections (trunk, head, MTP) in device memory, the rest zero-copy from the page cache.
+    Hybrid,
     Registered,
     Pageable,
     Pinned,
@@ -190,6 +196,7 @@ impl ResidencyPolicy {
     pub fn from_name(s: &str) -> Option<ResidencyPolicy> {
         Some(match s {
             "auto" => ResidencyPolicy::Auto,
+            "hybrid" => ResidencyPolicy::Hybrid,
             "registered" => ResidencyPolicy::Registered,
             "pageable" => ResidencyPolicy::Pageable,
             "pinned" => ResidencyPolicy::Pinned,
@@ -206,11 +213,18 @@ pub struct OpenOptions {
     pub residency: ResidencyPolicy,
     /// `madvise(MADV_POPULATE_READ)` each payload section (step 5 of §7.4).
     pub populate: bool,
+    /// Run the streaming kernel once over zero-copy sections so the device's page-table entries
+    /// exist before the first request (otherwise the first read of each page faults on the GPU).
+    pub prefault: bool,
+    /// `posix_fadvise(DONTNEED)` the file ranges copied into device or pinned memory. Off by
+    /// default: the page-cache copy is reclaimable, and keeping it makes the next start a copy
+    /// from memory instead of a 31.8 GB read from disk.
+    pub drop_page_cache: bool,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        OpenOptions { residency: ResidencyPolicy::Auto, populate: false }
+        OpenOptions { residency: ResidencyPolicy::Auto, populate: false, prefault: true, drop_page_cache: false }
     }
 }
 
@@ -256,6 +270,26 @@ impl Mapping {
         // SAFETY: the range lies inside our mapping; madvise does not change memory contents.
         unsafe { libc::madvise(self.base.add(off as usize) as *mut libc::c_void, len as usize, advice) == 0 }
     }
+
+    /// Bytes of this mapping the kernel maps with 2 MiB entries (`FilePmdMapped` of its VMAs).
+    fn pmd_mapped_bytes(&self) -> u64 {
+        let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else { return 0 };
+        let (lo, hi) = (self.base as u64, self.base as u64 + self.len as u64);
+        let (mut inside, mut total) = (false, 0u64);
+        for line in smaps.lines() {
+            let first = line.split_whitespace().next().unwrap_or("");
+            if let Some((a, b)) = first.split_once('-') {
+                if let (Ok(a), Ok(b)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) {
+                    inside = a >= lo && b <= hi;
+                    continue;
+                }
+            }
+            if inside && first == "FilePmdMapped:" {
+                total += line.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
+            }
+        }
+        total
+    }
 }
 
 impl Drop for Mapping {
@@ -268,11 +302,57 @@ impl Drop for Mapping {
 /// `MADV_POPULATE_READ` (Linux ≥ 5.14).
 const MADV_POPULATE_READ: libc::c_int = 22;
 
+/// Where one section's bytes live for the kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The kernels dereference the host mapping (reference backend, tiers A and A′).
+    Host,
+    /// A copy in backend memory (tiers B and C).
+    Copy(Buf),
+}
+
+/// What making the payload resident cost (WEIGHT_FORMAT.md §7.4; gate G-C0).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadReport {
+    pub residency: &'static str,
+    /// Header, footer and index checks; `mmap`; advice.
+    pub map_s: f64,
+    /// `MADV_POPULATE_READ` of the sections served from the page cache.
+    pub populate_s: f64,
+    /// `cudaHostRegister` (tier A).
+    pub register_s: f64,
+    /// Device or pinned allocations (tiers B, C).
+    pub alloc_s: f64,
+    /// Filling those allocations from the file.
+    pub copy_s: f64,
+    /// First streaming pass over the zero-copy sections (device page-table entries).
+    pub prefault_s: f64,
+    pub total_s: f64,
+    pub device_bytes: u64,
+    pub pinned_bytes: u64,
+    /// Bytes served zero-copy from the page cache (registered or pageable).
+    pub zero_copy_bytes: u64,
+    /// Bytes of the mapping the host maps with 2 MiB entries after the load.
+    pub pmd_mapped_bytes: u64,
+}
+
+fn backend_err(e: BackendError) -> FormatError {
+    match e {
+        BackendError::Unsupported(m) => FormatError::Unsupported(m),
+        other => FormatError::Io(other.to_string()),
+    }
+}
+
 /// The serving-path store: the file mapped once, read-only, 2 MiB-congruent (§7.4).
 pub struct MmapStore {
     art: Artifact,
     map: Mapping,
+    file: File,
     residency: Residency,
+    /// Per section index: where its bytes live for the kernels.
+    places: Vec<Place>,
+    /// The region registered with the backend (tier A).
+    registered: Option<HostRegion>,
 }
 
 impl std::fmt::Debug for MmapStore {
@@ -282,39 +362,298 @@ impl std::fmt::Debug for MmapStore {
 }
 
 impl MmapStore {
+    /// Opens for the reference backend: the kernels read the host mapping.
     pub fn open(path: &Path, residency: ResidencyPolicy) -> Result<MmapStore, FormatError> {
         MmapStore::open_with(path, OpenOptions { residency, ..OpenOptions::default() })
     }
 
+    /// Opens for the reference backend. Device tiers need a device: see [`MmapStore::open_on`].
     pub fn open_with(path: &Path, opts: OpenOptions) -> Result<MmapStore, FormatError> {
-        let residency = match opts.residency {
-            ResidencyPolicy::Auto | ResidencyPolicy::Host => Residency::HostOnly,
+        match opts.residency {
+            ResidencyPolicy::Auto | ResidencyPolicy::Host => {}
             other => {
                 return Err(FormatError::Unsupported(format!("residency {other:?} needs the CUDA backend (build with --features cuda)")));
             }
-        };
+        }
+        let store = MmapStore::map(path)?;
+        for (_, s) in store.payload_sections() {
+            // SAFETY: plain advisory syscall on our own descriptor.
+            unsafe { libc::posix_fadvise(store.file.as_raw_fd(), s.offset as libc::off_t, s.bytes as libc::off_t, libc::POSIX_FADV_WILLNEED) };
+            if opts.populate && s.bytes > 0 && !store.map.advise(s.offset, s.bytes, MADV_POPULATE_READ) {
+                return Err(FormatError::Io(format!("MADV_POPULATE_READ: {}", std::io::Error::last_os_error())));
+            }
+        }
+        tracing::info!(tensors = store.art.tensors.len(), file_bytes = store.art.header.file_bytes, residency = store.residency.name(), "artifact mapped");
+        Ok(store)
+    }
+
+    /// Steps 1–4 of §7.4: checks, the 2 MiB-congruent mapping, advice. Nothing is read yet.
+    fn map(path: &Path) -> Result<MmapStore, FormatError> {
         let (art, file) = Artifact::open(path)?;
         let map = Mapping::new(&file, art.header.file_bytes as usize, art.header.align_section as usize)?;
         let (p0, span) = (art.header.payload_offset, art.payload_span());
-        // Step 4: advice. Failures are not fatal: the kernel may not support huge pages here.
+        // Failures are not fatal: the kernel may not support huge pages here. With the advice, a
+        // page that is not cached yet is read in as part of a 2 MiB folio and mapped with one entry.
         if !map.advise(p0, span, libc::MADV_HUGEPAGE) {
             tracing::debug!("MADV_HUGEPAGE not applied");
         }
         map.advise(p0, span, libc::MADV_DONTDUMP);
-        let mut order: Vec<&SectionEntry> = art.sections.iter().filter(|s| s.kind().is_some_and(|k| !k.is_meta())).collect();
-        order.sort_by_key(|s| (s.kind().map(|k| k as u32).unwrap_or(u32::MAX) >= SectionKind::Embed as u32, s.offset));
-        for s in &order {
-            // SAFETY: plain advisory syscall on our own descriptor.
-            unsafe { libc::posix_fadvise(file.as_raw_fd(), s.offset as libc::off_t, s.bytes as libc::off_t, libc::POSIX_FADV_WILLNEED) };
-            if opts.populate && s.bytes > 0 && !map.advise(s.offset, s.bytes, MADV_POPULATE_READ) {
+        for s in art.sections.iter().filter(|s| s.kind() == Some(SectionKind::Embed)) {
+            map.advise(s.offset, s.bytes, libc::MADV_RANDOM);
+        }
+        let places = vec![Place::Host; art.sections.len()];
+        Ok(MmapStore { art, map, file, residency: Residency::HostOnly, places, registered: None })
+    }
+
+    /// Payload sections, hot ones first, then by offset.
+    fn payload_sections(&self) -> Vec<(usize, SectionEntry)> {
+        let mut order: Vec<(usize, SectionEntry)> =
+            self.art.sections.iter().cloned().enumerate().filter(|(_, s)| s.kind().is_some_and(|k| !k.is_meta()) && s.bytes > 0).collect();
+        order.sort_by_key(|(_, s)| (s.flags & SECTION_HOT == 0, s.offset));
+        order
+    }
+
+    /// `MADV_POPULATE_READ` on the given sections, at most 8 at a time (§7.4 step 5).
+    fn populate(&self, sections: &[(usize, SectionEntry)]) -> Result<(), FormatError> {
+        let map = &self.map;
+        for group in sections.chunks(8) {
+            let ok = std::thread::scope(|sc| {
+                let hs: Vec<_> = group.iter().map(|(_, s)| sc.spawn(move || map.advise(s.offset, s.bytes, MADV_POPULATE_READ))).collect();
+                hs.into_iter().all(|h| h.join().unwrap_or(false))
+            });
+            if !ok {
                 return Err(FormatError::Io(format!("MADV_POPULATE_READ: {}", std::io::Error::last_os_error())));
             }
-            if s.kind() == Some(SectionKind::Embed) {
-                map.advise(s.offset, s.bytes, libc::MADV_RANDOM);
+        }
+        Ok(())
+    }
+
+    /// Opens the artifact and makes its payload addressable by `backend`'s kernels under
+    /// `opts.residency` (§7.3, §7.4). On a backend without a device (the reference backend),
+    /// `auto` and `host` are the host mapping and every device tier is `Unsupported`.
+    pub fn open_on(path: &Path, opts: OpenOptions, backend: &mut dyn Backend) -> Result<(MmapStore, LoadReport), FormatError> {
+        let t0 = Instant::now();
+        let info = backend.device_info();
+        let policy = match (opts.residency, &info) {
+            (ResidencyPolicy::Auto | ResidencyPolicy::Host, None) => {
+                return Ok((MmapStore::open_with(path, opts)?, LoadReport { residency: "host", ..Default::default() }))
+            }
+            (other, None) => return Err(FormatError::Unsupported(format!("residency {other:?} needs the CUDA backend (build with --features cuda)"))),
+            (ResidencyPolicy::Host, Some(_)) => return Err(FormatError::Unsupported("residency host is the reference backend's".into())),
+            // Device memory streams fastest on every device measured so far (ADR-002, M0 update).
+            (ResidencyPolicy::Auto, Some(_)) => ResidencyPolicy::Device,
+            (p, Some(_)) => p,
+        };
+        let info = info.expect("checked above");
+        let pageable = info.pageable_memory_access != 0 && info.pageable_uses_host_page_tables != 0;
+        let mut store = MmapStore::map(path)?;
+        let mut rep = LoadReport { map_s: t0.elapsed().as_secs_f64(), ..Default::default() };
+        let sections = store.payload_sections();
+        let (copied, zero_copy): (Vec<_>, Vec<_>) = match policy {
+            ResidencyPolicy::Device | ResidencyPolicy::Pinned => (sections, vec![]),
+            ResidencyPolicy::Hybrid => sections.into_iter().partition(|(_, s)| s.flags & SECTION_HOT != 0),
+            _ => (vec![], sections),
+        };
+        match policy {
+            ResidencyPolicy::Registered if info.host_register_supported == 0 => {
+                return Err(FormatError::Unsupported("this device cannot register host memory (tier A)".into()));
+            }
+            ResidencyPolicy::Pageable | ResidencyPolicy::Hybrid if !pageable => {
+                return Err(FormatError::Unsupported("this device cannot read pageable host memory through the host's page tables (tier A′)".into()));
+            }
+            _ => {}
+        }
+        let pinned = policy == ResidencyPolicy::Pinned;
+        // Page-cache population and device allocation are independent and each costs up to a
+        // second for the whole artifact: run them side by side. Sections the device reads through
+        // the mapping (zero-copy tiers, and the kernel copy into device memory) are populated;
+        // `pread` (pinned) and `cudaMemcpy` (devices without pageable access) want no populated
+        // mapping — the latter is 2.5× slower from one on the GB10.
+        let kernel_copy = !pinned && pageable;
+        let t = Instant::now();
+        let to_populate: Vec<(usize, SectionEntry)> = zero_copy.iter().chain(copied.iter().filter(|_| kernel_copy)).cloned().collect();
+        let (bufs, populated) = std::thread::scope(|sc| {
+            let pop = (!to_populate.is_empty()).then(|| sc.spawn(|| store.populate(&to_populate).map(|()| t.elapsed().as_secs_f64())));
+            let mut bufs = Vec::with_capacity(copied.len());
+            for (_, s) in &copied {
+                // Padded to the kernels' 16-byte loads; State memory is not zero-filled by the shim.
+                bufs.push(backend.alloc(s.bytes.next_multiple_of(4096), if pinned { MemClass::Staging } else { MemClass::State }));
+            }
+            if !copied.is_empty() {
+                rep.alloc_s = t.elapsed().as_secs_f64();
+            }
+            (bufs, pop.map(|h| h.join().expect("populate thread")))
+        });
+        // Record every allocation before failing on any, so that `unload` frees them all.
+        let mut failed = None;
+        for ((i, _), buf) in copied.iter().zip(bufs) {
+            match buf {
+                Ok(buf) => store.places[*i] = Place::Copy(buf),
+                Err(e) => failed = Some(backend_err(e)),
             }
         }
-        tracing::info!(tensors = art.tensors.len(), file_bytes = art.header.file_bytes, residency = residency.name(), "artifact mapped");
-        Ok(MmapStore { art, map, residency })
+        if let Some(e) = failed.or(populated.as_ref().and_then(|p| p.as_ref().err().map(|e| FormatError::Io(e.to_string())))) {
+            store.unload(backend)?;
+            return Err(e);
+        }
+        if let Some(Ok(p)) = populated {
+            rep.populate_s = p;
+        }
+        if !zero_copy.is_empty() {
+            if policy == ResidencyPolicy::Registered {
+                // One registration of the whole payload span, rounded up to a page.
+                let t = Instant::now();
+                let (p0, span) = (store.art.header.payload_offset, store.art.payload_span().next_multiple_of(4096));
+                let region = HostRegion { addr: store.map.base as u64 + p0, bytes: span.min(store.map.len as u64 - p0) };
+                let dev = backend.adopt(region, true).map_err(backend_err)?;
+                if dev != region.addr {
+                    let _ = backend.release(region);
+                    return Err(FormatError::Unsupported("the device address of registered memory differs from its host address".into()));
+                }
+                store.registered = Some(region);
+                rep.register_s = t.elapsed().as_secs_f64();
+            }
+            rep.zero_copy_bytes = zero_copy.iter().map(|(_, s)| s.bytes).sum();
+            if opts.prefault {
+                let t = Instant::now();
+                for (_, s) in &zero_copy {
+                    let addr = store.map.base as u64 + s.offset;
+                    if policy != ResidencyPolicy::Registered {
+                        // Advisory; a device that walks the host's page tables may not implement it.
+                        let _ = backend.advise_read_mostly(addr, s.bytes);
+                    }
+                    backend.stream_read(addr, s.bytes / 16 * 16).map_err(backend_err)?;
+                }
+                rep.prefault_s = t.elapsed().as_secs_f64();
+            }
+        }
+        if !copied.is_empty() {
+            let t = Instant::now();
+            for (i, s) in &copied {
+                let Place::Copy(buf) = store.places[*i] else { unreachable!() };
+                if pinned {
+                    let host = backend
+                        .host_ptr(buf.dev, s.bytes)
+                        .ok_or_else(|| FormatError::Unsupported("pinned memory is not host-visible on this backend".into()))?;
+                    store.fill_pinned(host, s)?;
+                } else {
+                    let src = &store.map.bytes()[s.offset as usize..(s.offset + s.bytes) as usize];
+                    // Whole 16-byte words through the streaming kernel when the device can read
+                    // the mapping; the rest (or everything, elsewhere) as ordered host writes.
+                    let mut done = 0u64;
+                    if kernel_copy {
+                        let n16 = s.bytes / 16 * 16;
+                        if n16 > 0 && backend.stream_copy(buf.dev, src.as_ptr() as u64, n16).map_err(backend_err)?.is_some() {
+                            done = n16;
+                        }
+                    }
+                    const CHUNK: u64 = 256 << 20;
+                    for (k, c) in src[done as usize..].chunks(CHUNK as usize).enumerate() {
+                        backend.write(buf.dev + done + k as u64 * CHUNK, c).map_err(backend_err)?;
+                    }
+                }
+                if opts.drop_page_cache {
+                    crate::pagecache::drop_range(&store.file, s.offset, s.bytes);
+                }
+            }
+            rep.copy_s = t.elapsed().as_secs_f64();
+            let total: u64 = copied.iter().map(|(_, s)| s.bytes).sum();
+            if pinned {
+                rep.pinned_bytes = total;
+            } else {
+                rep.device_bytes = total;
+            }
+        }
+        store.residency = match policy {
+            ResidencyPolicy::Hybrid => Residency::Hybrid,
+            ResidencyPolicy::Registered => Residency::Registered,
+            ResidencyPolicy::Pageable => Residency::Pageable,
+            ResidencyPolicy::Pinned => Residency::Pinned,
+            _ => Residency::Device,
+        };
+        rep.residency = store.residency.name();
+        rep.pmd_mapped_bytes = store.map.pmd_mapped_bytes();
+        rep.total_s = t0.elapsed().as_secs_f64();
+        tracing::info!(
+            tensors = store.art.tensors.len(),
+            file_bytes = store.art.header.file_bytes,
+            residency = rep.residency,
+            map_s = rep.map_s,
+            populate_s = rep.populate_s,
+            register_s = rep.register_s,
+            alloc_s = rep.alloc_s,
+            copy_s = rep.copy_s,
+            prefault_s = rep.prefault_s,
+            total_s = rep.total_s,
+            "artifact resident"
+        );
+        Ok((store, rep))
+    }
+
+    /// Fills pinned memory from the file with parallel `pread` (tier B).
+    fn fill_pinned(&self, host: *mut u8, s: &SectionEntry) -> Result<(), FormatError> {
+        const THREADS: u64 = 16;
+        let per = s.bytes.div_ceil(THREADS).next_multiple_of(1 << 20);
+        let (file, base) = (&self.file, host as usize);
+        let ok = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..THREADS)
+                .filter(|t| t * per < s.bytes)
+                .map(|t| {
+                    sc.spawn(move || {
+                        let (off, len) = (t * per, per.min(s.bytes - t * per));
+                        // SAFETY: `[base + off, base + off + len)` lies inside the section's pinned allocation,
+                        // and no other thread writes that range.
+                        let dst = unsafe { std::slice::from_raw_parts_mut((base + off as usize) as *mut u8, len as usize) };
+                        file.read_exact_at(dst, s.offset + off).is_ok()
+                    })
+                })
+                .collect();
+            hs.into_iter().all(|h| h.join().unwrap_or(false))
+        });
+        if ok {
+            Ok(())
+        } else {
+            Err(FormatError::Io("reading the artifact into pinned memory".into()))
+        }
+    }
+
+    /// Returns backend memory and registrations taken by [`MmapStore::open_on`]; the store is the
+    /// host mapping again. The backend must be the one it was opened on, with no work in flight.
+    pub fn unload(&mut self, backend: &mut dyn Backend) -> Result<(), FormatError> {
+        for p in self.places.iter_mut() {
+            if let Place::Copy(buf) = *p {
+                backend.free(buf);
+            }
+            *p = Place::Host;
+        }
+        if let Some(region) = self.registered.take() {
+            backend.release(region).map_err(backend_err)?;
+        }
+        self.residency = Residency::HostOnly;
+        Ok(())
+    }
+
+    /// The address kernels use for `bytes` at file offset `offset` of section `section`.
+    fn device_addr(&self, section: usize, offset: u64) -> u64 {
+        match self.places.get(section) {
+            Some(Place::Copy(buf)) => buf.dev + (offset - self.art.sections[section].offset),
+            _ => self.map.base as u64 + offset,
+        }
+    }
+
+    /// `(device address, bytes)` of every payload section, hot ones first (the residency probe).
+    pub fn section_ranges(&self) -> Vec<(String, u64, u64)> {
+        self.payload_sections()
+            .into_iter()
+            .map(|(i, s)| {
+                let name = match s.kind() {
+                    Some(SectionKind::Experts) => format!("EXPERTS[{}]", s.index),
+                    Some(k) => k.name().to_string(),
+                    None => format!("section {i}"),
+                };
+                (name, self.device_addr(i, s.offset), s.bytes)
+            })
+            .collect()
     }
 
     pub fn artifact(&self) -> &Artifact {
@@ -348,7 +687,11 @@ impl WeightStore for MmapStore {
         self.art.recipe()
     }
     fn tensor(&self, role: TensorRole, layer: Option<BlockIdx>) -> Result<TensorView<'_>, WeightError> {
-        view(&self.art, self.map.bytes(), role, layer)
+        // `host` is always the mapping (the binding reads small tensors from it); the device
+        // address follows the section's placement.
+        let mut v = view(&self.art, self.map.bytes(), role, layer)?;
+        v.device_addr = self.device_addr(v.desc.section_index as usize, v.desc.offset);
+        Ok(v)
     }
     fn tensors(&self) -> &[TensorDesc] {
         &self.art.tensors

@@ -19,3 +19,8 @@ sparkplug-core = { workspace = true }
 [build-dependencies]
 cc = { workspace = true }
 sparkplug-core = { workspace = true }
+
+[dev-dependencies]
+sparkplug-format = { workspace = true }
+sparkplug-models = { workspace = true }
+tempfile = { workspace = true }

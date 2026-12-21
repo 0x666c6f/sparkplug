@@ -1,9 +1,10 @@
-//! sparkplug-cuda: the CUDA backend behind the 29-function C interface of
+//! sparkplug-cuda: the CUDA backend behind the 30-function C interface of
 //! `include/sparkplug_cuda.h` (ARCHITECTURE.md §5).
 //!
-//! The `cuda` feature is opt-in. Without it (the M0 default) the crate still compiles the header
+//! The `cuda` feature is opt-in. Without it (the default) the crate still compiles the header
 //! and checks every struct layout and constant against `sparkplug-core::backend` at build time,
-//! and [`CudaBackend::new`] reports `Unsupported`, which the CLI maps to exit code 4.
+//! and [`CudaBackend::new`] reports `Unsupported`, which the CLI maps to exit code 4. With it,
+//! `build.rs` compiles `shim/rt.cpp` and `kernels/*.cu` with nvcc and links `cudart`.
 use sparkplug_core::backend::SpkDeviceInfo;
 use sparkplug_core::error::BackendError;
 
@@ -12,16 +13,56 @@ pub mod abi;
 mod device;
 #[cfg(feature = "cuda")]
 pub mod ffi;
+#[cfg(feature = "cuda")]
+pub mod shadow;
 
 /// Whether this build links the CUDA kernels.
 pub const fn compiled_with_cuda() -> bool {
     cfg!(feature = "cuda")
 }
 
+/// Wall time of one kernel family's launches in profiling mode, each measured with a stream
+/// synchronisation after it (so launch and sync overheads are inside), and the weight bytes those
+/// launches streamed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FamilyTime {
+    pub launches: u64,
+    pub seconds: f64,
+    pub weight_bytes: u64,
+}
+
+/// The profile of a backend in profiling mode ([`CudaBackend::profile`]).
+#[derive(Clone, Default)]
+pub struct ProfileHandle(std::sync::Arc<std::sync::Mutex<Profile>>);
+
+#[derive(Default)]
+struct Profile {
+    families: std::collections::BTreeMap<&'static str, FamilyTime>,
+    shapes: std::collections::BTreeMap<String, FamilyTime>,
+}
+
+impl ProfileHandle {
+    /// Per kernel family.
+    pub fn snapshot(&self) -> std::collections::BTreeMap<&'static str, FamilyTime> {
+        self.0.lock().unwrap().families.clone()
+    }
+    /// The launches that stream a weight matrix, per `family format [N×K] rows epilogue`.
+    pub fn shapes(&self) -> std::collections::BTreeMap<String, FamilyTime> {
+        self.0.lock().unwrap().shapes.clone()
+    }
+    pub fn reset(&self) {
+        let mut p = self.0.lock().unwrap();
+        p.families.clear();
+        p.shapes.clear();
+    }
+}
+
 /// The CUDA backend: one context, one stream, graphs captured from launcher calls.
 pub struct CudaBackend {
     #[cfg(feature = "cuda")]
     inner: device::Device,
+    #[cfg(feature = "cuda")]
+    profile: Option<ProfileHandle>,
     #[cfg(not(feature = "cuda"))]
     _never: std::convert::Infallible,
 }
@@ -31,11 +72,58 @@ impl CudaBackend {
     pub fn new() -> Result<CudaBackend, BackendError> {
         #[cfg(feature = "cuda")]
         {
-            Ok(CudaBackend { inner: device::Device::create()? })
+            Ok(CudaBackend { inner: device::Device::create()?, profile: None })
         }
         #[cfg(not(feature = "cuda"))]
         {
             Err(unsupported())
+        }
+    }
+
+    /// A backend whose every allocation is host-visible pinned memory at one address on both
+    /// sides. Kernels run slower on it; the parity harness ([`shadow`]) needs it.
+    pub fn new_host_visible() -> Result<CudaBackend, BackendError> {
+        #[cfg(feature = "cuda")]
+        {
+            let mut b = CudaBackend::new()?;
+            b.inner.host_visible = true;
+            Ok(b)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Err(unsupported())
+        }
+    }
+
+    /// Switches to profiling mode: every launch is followed by a stream synchronisation and its
+    /// wall time is added to its family. Slower than normal operation by one sync per launch.
+    #[cfg(feature = "cuda")]
+    pub fn profile(&mut self) -> ProfileHandle {
+        self.profile.get_or_insert_with(ProfileHandle::default).clone()
+    }
+
+    /// Weight bytes one launch streams (0 for families that read no weight matrix) and, for those
+    /// that do, what the matrix is.
+    #[cfg(feature = "cuda")]
+    fn weight_bytes(&mut self, call: &sparkplug_core::backend::KernelCall<'_>) -> (u64, Option<String>) {
+        use sparkplug_core::backend::KernelCall as K;
+        let fam = call.family();
+        match *call {
+            K::LinearDecode(a) | K::LinearPrefill(a) => {
+                (a.w.bytes, Some(format!("{fam} fmt{} [{}x{}] rows {} epi {}", a.w.format, a.w.n, a.w.k, a.rows, a.epilogue)))
+            }
+            K::HeadScreen(a) => (a.head.bytes, Some(format!("{fam} fmt{} [{}x{}] rows {}", a.head.format, a.head.n, a.head.k, a.rows))),
+            K::W25Decode(a) | K::W25Prefill(a) | K::Mxfp4Moe(a) => {
+                // One record per group of routes: the Groups record starts with the group count.
+                let mut n = [0u8; 4];
+                match self.inner.read(a.groups, &mut n) {
+                    Ok(()) => {
+                        (i32::from_le_bytes(n).max(0) as u64 * a.experts.stride_bytes, Some(format!("{fam} experts fmt{} rows {}", a.experts.format, a.rows)))
+                    }
+                    Err(_) => (0, None),
+                }
+            }
+            _ => (0, None),
         }
     }
 
@@ -75,7 +163,23 @@ impl sparkplug_core::backend::Backend for CudaBackend {
         self.inner.copy(dst, src)
     }
     fn launch(&mut self, call: &sparkplug_core::backend::KernelCall<'_>) -> Result<(), BackendError> {
-        self.inner.launch(call)
+        let Some(profile) = self.profile.clone() else { return self.inner.launch(call) };
+        let t0 = std::time::Instant::now();
+        self.inner.launch(call)?;
+        self.inner.sync()?;
+        let seconds = t0.elapsed().as_secs_f64();
+        let (weight_bytes, shape) = self.weight_bytes(call);
+        let mut p = profile.0.lock().unwrap();
+        let add = |f: &mut FamilyTime| {
+            f.launches += 1;
+            f.seconds += seconds;
+            f.weight_bytes += weight_bytes;
+        };
+        add(p.families.entry(call.family()).or_default());
+        if let Some(shape) = shape {
+            add(p.shapes.entry(shape).or_default());
+        }
+        Ok(())
     }
     fn begin_graph(&mut self) -> Result<(), BackendError> {
         self.inner.begin_graph()
@@ -94,6 +198,37 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     }
     fn read(&mut self, src: sparkplug_core::backend::Dev, out: &mut [u8]) -> Result<(), BackendError> {
         self.inner.read(src, out)
+    }
+    fn device_info(&self) -> Option<SpkDeviceInfo> {
+        Some(*self.inner.info())
+    }
+    fn host_ptr(&self, dev: sparkplug_core::backend::Dev, bytes: u64) -> Option<*mut u8> {
+        self.inner.host_range(dev, bytes)
+    }
+    fn release(&mut self, region: sparkplug_core::weights::HostRegion) -> Result<(), BackendError> {
+        self.inner.release(region)
+    }
+    fn advise_read_mostly(&mut self, dev: sparkplug_core::backend::Dev, bytes: u64) -> Result<(), BackendError> {
+        self.inner.advise_read_mostly(dev, bytes)
+    }
+    fn stream_read(&mut self, dev: sparkplug_core::backend::Dev, bytes: u64) -> Result<Option<sparkplug_core::backend::StreamRead>, BackendError> {
+        self.inner.stream_read(dev, bytes, None).map(Some)
+    }
+    fn stream_copy(
+        &mut self,
+        dst: sparkplug_core::backend::Dev,
+        src: sparkplug_core::backend::Dev,
+        bytes: u64,
+    ) -> Result<Option<sparkplug_core::backend::StreamRead>, BackendError> {
+        self.inner.stream_read(src, bytes, Some(dst)).map(Some)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl CudaBackend {
+    /// Blocks of the streaming probe's launch plan (0 = the default, 6 per SM).
+    pub fn set_probe_blocks(&mut self, blocks: u32) {
+        self.inner.probe_blocks = blocks;
     }
 }
 

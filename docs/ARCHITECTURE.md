@@ -392,8 +392,9 @@ default unpinned until the M2 measurement says otherwise.
 
 ## 5. The FFI
 
-The complete C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **15 runtime
-functions + 14 launchers = 29 functions.** Nothing else crosses the language line. All structs are plain
+The complete C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **16 runtime
+functions + 14 launchers = 30 functions** (15 runtime functions as designed, plus the residency probe's
+`spk_rt_stream_read`, added in M0 pass 3). Nothing else crosses the language line. All structs are plain
 old data, fixed layout, little-endian, with explicit padding; `build.rs` emits `static_assert`s for every
 size and field offset against the Rust `#[repr(C)]` mirrors in `sparkplug-core::backend`.
 
@@ -438,11 +439,12 @@ typedef struct SpkWeight {
 } SpkWeight;
 
 enum { SPK_REG_MAPPED = 1u, SPK_REG_READ_ONLY = 2u };
-enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2 };   /* CONTROL: host- and device-visible */
+enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2,    /* CONTROL: exchanged with the host by spk_rt_copy */
+       SPK_MEM_STAGING = 3 };                                           /* pinned: one address valid on both sides */
 enum { SPK_ADVISE_READ_MOSTLY = 1 };
 ```
 
-### 5.2 Runtime functions (15)
+### 5.2 Runtime functions (16)
 
 ```c
 SpkStatus   spk_rt_probe(SpkDeviceInfo* out);                    /* cudaDeviceGetAttribute only; no context */
@@ -461,7 +463,17 @@ SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);         /* cudaGraphLau
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);                              /* cudaStreamSynchronize */
 const char* spk_rt_last_error(SpkRt* rt);                        /* valid until the next call on rt */
+SpkStatus   spk_rt_stream_read(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t blocks,
+                               void* copy_to, uint64_t* checksum, double* seconds);
+                                                                 /* streaming read (and copy) of a range; waits */
 ```
+
+**As built (M0 pass 3, M1).** STATE, SCRATCH and CONTROL are `cudaMalloc` memory: a kernel that touches
+host-mapped memory pays 2–3 µs and a device atomic on it 0.4 µs, which a step of several hundred
+launches cannot afford. The host therefore reads and writes control blocks through `spk_rt_copy`
+(about 4 µs), and a launcher never reads device data. SCRATCH and CONTROL start zeroed; STATE does not.
+STAGING is pinned memory for bulk transfers. `spk_rt_stream_read` is the residency probe and, with
+`copy_to`, the loader's bulk copy ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.6).
 
 ### 5.3 The step control block, the slot records and the batch view
 

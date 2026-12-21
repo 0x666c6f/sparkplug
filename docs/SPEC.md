@@ -455,7 +455,7 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
    graphs (B = 1, 2, 4, 8); MTP is active for B ≤ 2 and off (K = 0) for B > 2; a single active request
    runs the dedicated B = 1 fast path (the full-step graph with K = 2). No pre-emption or priority
    ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
-4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a 29-function
+4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a 30-function
    C interface ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).
 5. The engine is token-in, token-out; chat templates, parsers and stop strings live in the server crate.
 

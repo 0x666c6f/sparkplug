@@ -58,6 +58,19 @@ impl Matrix {
         }
     }
 
+    /// `y = W · x` with each row's dot taken in the order of [`dot_lanes64`] (K11's indexer
+    /// projection; the matrix is RAW_BF16 there).
+    pub fn matvec_lanes64(&self, x: &[f32], y: &mut [f32]) {
+        match self {
+            Matrix::Dense { n, k, w } => {
+                for r in 0..*n {
+                    y[r] = dot_lanes64(&w[r * k..(r + 1) * k], x);
+                }
+            }
+            Matrix::Group(_) => self.matvec(x, y),
+        }
+    }
+
     /// Exact logits of selected rows only (head rescore).
     pub fn row_dot(&self, r: usize, x: &[f32]) -> f32 {
         match self {
@@ -73,6 +86,31 @@ impl Matrix {
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// The dot product in the order K11 defines for the indexer projection `wk_wp · x`, whose result
+/// is quantised into state (the FP8 indexer key) and therefore has to be the same number on every
+/// backend: 64 strided partial sums — sum `j` adds the products of elements `j, j + 64, j + 128, …`
+/// in that order — then sums `2l` and `2l + 1` are added, and the 32 values are reduced pairwise
+/// with strides 16, 8, 4, 2, 1 (value `l` with value `l ^ stride`). The products of BF16 values
+/// are exact, so the order of the additions is all there is to reproduce; a warp does it from
+/// one coalesced 128-byte load per 64 elements (k11_dsa.cu, `k_dsa_dots`).
+pub fn dot_lanes64(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0.0f32; 64];
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        s[i % 64] += x * y;
+    }
+    let mut v = [0.0f32; 32];
+    for (l, v) in v.iter_mut().enumerate() {
+        *v = s[2 * l] + s[2 * l + 1];
+    }
+    for stride in [16, 8, 4, 2, 1] {
+        let p = v;
+        for (l, v) in v.iter_mut().enumerate() {
+            *v = p[l] + p[l ^ stride];
+        }
+    }
+    v[0]
 }
 
 /// `x · rsqrt(mean(x²) + eps) · w`.

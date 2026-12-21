@@ -192,6 +192,8 @@ pub enum Residency {
     Pageable,
     Pinned,
     Device,
+    /// Hot sections in device memory, the others read zero-copy from the page cache (M0 spike).
+    Hybrid,
     /// Host memory only; the reference backend reads it directly.
     HostOnly,
 }
@@ -203,6 +205,7 @@ impl Residency {
             Residency::Pageable => "pageable",
             Residency::Pinned => "pinned",
             Residency::Device => "device",
+            Residency::Hybrid => "hybrid",
             Residency::HostOnly => "host",
         }
     }

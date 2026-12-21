@@ -629,7 +629,8 @@ On a GB10 the CPU and the GPU address the same LPDDR5X. The goal is that the pag
 `.splug` file are the pages the kernels read. Which CUDA mechanism makes that legal and fast on this
 device is `[UNVERIFIED]`: the device attributes below could not be queried while this was written. The
 loader therefore implements four **residency tiers** behind one `WeightStore` interface and selects one
-with a start-up probe.
+with a start-up probe. (Measured since: §7.6. Both zero-copy tiers work, device memory streams 44%
+faster, and `auto` selects the device tier.)
 
 ### 7.1 What CUDA 13 documents `[MEASURED: /usr/local/cuda/include, CUDART_VERSION 13000]`
 
@@ -721,6 +722,32 @@ Tier B's floor is a memory-to-memory copy of the payload: at least
 31.76 GB × 2 (read + write) ÷ 225 GB/s = 0.28 s `[ESTIMATE: lower bound, ignores page faults and the page-cache lookup]`.
 The populate-and-register stage is the single largest unknown of the project; the M0 spike
 ([ROADMAP.md](ROADMAP.md)) measures it before any kernel is written.
+
+### 7.6 Measured on the GB10 (M0 pass 3, 2026-12-21)
+
+The spike ran on the real artifact; tables and method are in [M0_NOTES.md](M0_NOTES.md) §4.2. What it
+changes in this section:
+
+- **The probe (§7.2)**: `HostRegisterSupported` 1, `HostRegisterReadOnlySupported` 0, `PageableMemoryAccess`
+  1, `PageableMemoryAccessUsesHostPageTables` 1, `CanMapHostMemory` 1, integrated. Tiers A and A′ both
+  work: with host page tables the read-only mapping registers without the `ReadOnly` flag.
+- **Tiers (§7.3)**: zero-copy host memory streams at about 162 GB/s, device memory at 233 GB/s, pinned
+  memory at 224 GB/s. `--residency auto` therefore selects **`device` (tier C)** on a CUDA backend; the
+  demotion rule above is what decides it, with the measurement made once instead of at every start. A
+  fifth tier, **`hybrid`**, keeps the hot sections (trunk, head, MTP: 4.78 GB) in device memory and
+  reads the rest zero-copy; it loads in 0.30 s and is not the default.
+- **Tier C as built**: page-cache population and `cudaMalloc` run side by side, then a streaming kernel
+  copies from the device-readable mapping into device memory (0.31 s for 31.8 GB, where `cudaMemcpy`
+  took 1.8–5.5 s). The mapping stays for the metadata the CPU reads, and the file stays in the page
+  cache unless the loader is asked to drop it (`OpenOptions::drop_page_cache`).
+- **Huge pages (§7.4 step 4)**: ext4 on this kernel does map the file with 2 MiB entries when it was
+  read in through the `MADV_HUGEPAGE` mapping (31.70 GB of `FilePmdMapped`); a file read or written
+  through `read()`/`write()` sits in small folios and loads several times slower until its cache is
+  dropped once.
+- **Budget (§7.5)**, measured and re-planned: context creation and probe 0.29 s (budget 0.60 s);
+  weights 1.35–1.45 s for tier C (budget 1.20 s; `cudaMalloc` alone is 1.0–1.1 s and does not
+  parallelise); state pool 0.07 s; tokenizer and engine 0.10 s; no graphs yet. `ready in 1.80–1.91 s`
+  in M1, which leaves about 1.1 s of the 3 s gate for graph capture, warm-up and the HTTP bind.
 
 ---
 

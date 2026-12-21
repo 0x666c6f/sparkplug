@@ -75,7 +75,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--fork-threshold F` | `0.5` | reuse a slot in place if the shared prefix is at least this fraction of it |
 | `--queue-capacity N` | `8` | FIFO admission queue length (waiting requests, not active ones); beyond it requests get 429 |
 | `--max-prefill-rows N` | `8192` | rows per prefill pass (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
-| `--residency auto\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3) |
+| `--residency auto\|hybrid\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3, §7.6); `auto` is `device` on CUDA; on the reference backend any tier but `auto` exits 4 |
+| `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixture. `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
 | `--precapture default\|all\|none` | `default` | which step graphs to capture at start |
@@ -162,7 +163,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--suite decode\|prefill\|cold-start\|kernels\|parity\|soak\|all` | required | |
+| `--suite decode\|prefill\|cold-start\|kernels\|parity\|residency\|soak\|all` | required | |
 | `--url URL`, `--model NAME`, `--api-key KEY` | | measure an external server (suites `decode`, `prefill`, `soak`) |
 | `--prompt-file FILE` | required for `decode` unless `--prompt` | the benchmark prompt (the study's prompt is 5,633 tokens `[STUDY §4.3]`) |
 | `--warm-passes N` (alias `--passes`) | `5` | warm passes after the cold one |
@@ -186,14 +187,24 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `cold-start` | (local only) spawns `sparkplug serve` 5 times with the artifact in the page cache, measures `exec` → first 200 from `/healthz`; then once after `posix_fadvise(DONTNEED)` on the artifact for the cold-disk figure | per-stage timings, min/median/max |
 | `kernels` | (local only) each kernel family in isolation on real tensors | bytes, wall time, effective bandwidth per family and per tensor |
 | `parity` | (local only) kernel parity against the reference backend; model parity against `--ref-dir` | the metrics and verdicts of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6 |
+| `residency` | (local only) loads the artifact in every residency tier and streams the whole payload once per pass | per tier: map, populate, register, allocate and copy times, 2 MiB-mapped bytes, first-pass and best bandwidth, checksum; gate G-C0 |
 | `soak` | continuous mixed traffic for `--duration` (short and long prompts, tools, stop strings, cancellations) | errors, state-invariant violations, memory growth, tok/s drift |
+
+**As built (M1).** `decode`, `kernels`, `parity` and `residency` run in-process on the CUDA backend
+(`--features cuda`); `prefill`, `cold-start`, `soak`, `all` and `--url` exit 4 or 1 until they exist
+(prefill is measured with `run --prompt-file … --max-tokens 1 --stats` meanwhile). `kernels` profiles a
+real generation with one sync per launch rather than each family in isolation: time, launches and
+weight bytes per family for prefill and decode, and per weight matrix for decode. `parity` is the
+kernel half only (the shadow backend on a short greedy generation); `--ref-dir` model parity is owed.
+`decode` judges G-D0. Setting `SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync after
+every kernel launch and print time per kernel at exit (a debugging aid; it slows the run).
 
 Every `bench` header and report carries the **mode tag** — `lossless_k0` (K = 0, exact head, default
 router), `speculative` (MTP K > 0, distribution-preserving) or `lossy` (a router or head setting more
 aggressive than the defaults) — so a number measured under a lossy setting is never compared with a
 lossless one by accident ([ADR-007](ADRs/ADR-007-telemetry.md)). Requests use `ignore_eos` so every pass
-emits exactly `--max-tokens` tokens. In M0 only `decode` runs, in-process on the reference backend; its
-gate line reads `not judged` because the CPU oracle's speed is not a sparkplug number.
+emits exactly `--max-tokens` tokens. On the reference backend `decode`'s gate line reads `not judged`
+because the CPU oracle's speed is not a sparkplug number.
 
 ```
 sparkplug bench · suite decode · backend reference (CPU FP32) · mode lossless_k0 · k 0 · concurrency 1 · …

@@ -1,0 +1,56 @@
+/* rt_internal.h — what the runtime shim (rt.cpp) and the kernel launchers share.
+ *
+ * Not part of the C interface: nothing here crosses the language line. rt.cpp is the only file that
+ * allocates, registers, copies or captures; the kernel files only launch on rt->stream.
+ */
+#ifndef SPARKPLUG_RT_INTERNAL_H
+#define SPARKPLUG_RT_INTERNAL_H
+
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+#include "sparkplug_cuda.h"
+
+struct SpkRt {
+  cudaStream_t stream;
+  int          capturing;
+  int          sm_count;
+  SpkDeviceInfo info;
+  /* 16 bytes of device memory for the streaming probe's result. Host-mapped (pinned) memory is
+   * unsuitable: a device atomic on it costs ~0.4 µs on the GB10 (M0_NOTES.md §4). */
+  unsigned long long* probe_out;
+  char         err[512];
+  /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
+  int          tracing, trace_n;
+  double       trace_last;
+  struct {
+    const char* name;
+    unsigned long long launches;
+    double seconds;
+  } trace[64];
+};
+
+/* Records a formatted message in rt->err and returns `st` (rt may be NULL). */
+SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+
+/* After a kernel launch: turns a pending CUDA error into SPK_E_CUDA. */
+SpkStatus spk_launched(SpkRt* rt, const char* what);
+
+#define SPK_TRY(expr)                                 \
+  do {                                                \
+    SpkStatus spk_try_s_ = (expr);                    \
+    if (spk_try_s_ != SPK_OK) return spk_try_s_;      \
+  } while (0)
+
+#define SPK_CUDA(rt, call)                                                                      \
+  do {                                                                                          \
+    cudaError_t spk_e_ = (call);                                                                \
+    if (spk_e_ != cudaSuccess) return spk_fail((rt), SPK_E_CUDA, "%s: %s", #call, cudaGetErrorString(spk_e_)); \
+  } while (0)
+
+#define SPK_REQUIRE(rt, cond, ...)                                    \
+  do {                                                                \
+    if (!(cond)) return spk_fail((rt), SPK_E_INVALID, __VA_ARGS__);   \
+  } while (0)
+
+#endif /* SPARKPLUG_RT_INTERNAL_H */

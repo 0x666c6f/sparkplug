@@ -21,7 +21,7 @@ pub fn run(a: RunArgs) -> Result<u8> {
             s
         }
     };
-    let pool = PoolArgs { slots: 1, checkpoint_budget: 256 << 20, turn_keep: 8, queue_capacity: 1, max_prefill_rows: 8192, max_concurrency: 1 };
+    let pool = PoolArgs { slots: 1, checkpoint_budget: 256 << 20, turn_keep: 8, queue_capacity: 1, max_prefill_rows: 8192, max_concurrency: 1, profile: false };
     let mut m = model::open(&a.artifact, &a.engine, &pool)?;
     let t: &dyn Tokenizer = &m.tokenizer;
     let effort = (a.reasoning_effort != ReasoningEffort::None).then(|| a.reasoning_effort.name());
