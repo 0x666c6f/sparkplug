@@ -148,6 +148,10 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
     return SPK_E_CUDA;
   }
   e = cudaMalloc((void**)&rt->probe_out, 2 * sizeof(unsigned long long));
+  if (e == cudaSuccess) {
+    e = cudaMalloc(&rt->pick_parts, (size_t)SPK_PICK_PARTS * SPK_PICK_ROWS * 8u);
+    if (e != cudaSuccess) cudaFree(rt->probe_out);
+  }
   if (e != cudaSuccess) {
     cudaStreamDestroy(rt->stream);
     delete rt;
@@ -167,6 +171,7 @@ extern "C" void spk_rt_destroy(SpkRt* rt) {
   cudaStreamSynchronize(rt->stream);
   trace_report(rt);
   cudaFree(rt->probe_out);
+  cudaFree(rt->pick_parts);
   cudaStreamDestroy(rt->stream);
   delete rt;
 }

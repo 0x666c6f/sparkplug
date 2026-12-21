@@ -331,3 +331,57 @@ fn a_draw_k14_does_not_make_is_a_fault_not_a_different_token() {
     let (sampled, after) = launch(&mut dev, &c);
     assert_eq!((sampled, after.flags_out), (vec![1], 0));
 }
+
+/// The greedy pick over full logits runs on every SM first, a slice of each row per block, and
+/// K14 folds the slices' picks: still the largest logit, ties to the lower id even when the tied
+/// logits sit in different slices, NaN never picked unless it is the first logit, -inf a
+/// candidate like any other.
+#[test]
+fn the_greedy_pick_over_slices_of_a_row_is_the_pick_of_the_whole_row() {
+    let mut dev = CudaBackend::new().unwrap();
+    let greedy = SpkStepCtl { temperature: 0.0, top_p: 1.0, ..Default::default() };
+    // The reference's rule, spelled out: scanning in id order, a logit replaces the pick only when
+    // it is larger, so a tie keeps the lower id and nothing replaces a NaN first logit.
+    let pick = |lg: &[f32]| (1..lg.len()).fold(0usize, |b, i| if lg[i] > lg[b] { i } else { b }) as u32;
+    let mut rng = Rng(77);
+    // Vocabularies of 1, 2, 16 and 48 slices, and some that end mid-slice.
+    for vocab in [4096usize, 8193, 65_536, 196_609, 262_144, 262_145] {
+        for case in 0..6u32 {
+            let rows = 1 + (case as usize % 3);
+            let mut logits: Vec<f32> = (0..rows * vocab).map(|_| rng.bell()).collect();
+            for r in 0..rows {
+                let lg = &mut logits[r * vocab..(r + 1) * vocab];
+                let a = (rng.next() % vocab as u64) as usize;
+                let b = (rng.next() % vocab as u64) as usize;
+                match case {
+                    // The largest value twice, far apart: the lower id.
+                    0 => (lg[a], lg[b]) = (9.0, 9.0),
+                    // The largest value at the very end of the row.
+                    1 => lg[vocab - 1] = 9.0,
+                    // NaN everywhere but three logits, one of them -inf.
+                    2 => {
+                        lg.fill(f32::NAN);
+                        (lg[0], lg[a], lg[b]) = (-5.0, f32::NEG_INFINITY, -3.0);
+                    }
+                    // NaN first: the first logit is the pick, whatever follows.
+                    3 => (lg[0], lg[a]) = (f32::NAN, 9.0),
+                    // Nothing but -inf: the first.
+                    4 => lg.fill(f32::NEG_INFINITY),
+                    // -0.0 and +0.0 tie at the top: the lower id.
+                    _ => {
+                        lg.iter_mut().for_each(|v| *v = -v.abs() - 1.0);
+                        (lg[a], lg[b]) = (-0.0, 0.0);
+                    }
+                }
+            }
+            let ctl = SpkStepCtl { rows: rows as u32, k_drafts: rows as u32 - 1, ..greedy };
+            let c = Case { logits, vocab, rows, cands: None, cap: 0, ctl, ops: SPK_SV_SAMPLE };
+            let want = launch(&mut ReferenceBackend::new(), &c);
+            let got = launch(&mut dev, &c);
+            assert_eq!(got, want, "vocab {vocab}, case {case}");
+            for r in 0..rows {
+                assert_eq!(got.0[r], pick(&c.logits[r * vocab..(r + 1) * vocab]), "vocab {vocab}, case {case}, row {r}");
+            }
+        }
+    }
+}
