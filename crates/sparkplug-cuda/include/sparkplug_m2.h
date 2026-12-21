@@ -241,6 +241,14 @@ SpkStatus spk_m2_router_latent(SpkRt*, const SpkRouterArgs*, const SpkLinearArgs
 SpkStatus spk_m2_dsa_select(SpkRt*, const SpkDsaIndexArgs*, const SpkLinearArgs*);
 SpkStatus spk_m2_experts_latent_up(SpkRt*, const SpkExpertArgs*, const SpkLinearArgs*);
 
+/* ---- K14: the sampler's weights --------------------------------------------------------- */
+
+/* weights[i] = the weight K14 gives logits[i] at `temperature` (> 0) when `best` is the largest
+ * logit: sampler::weight on the device, f64 per logit. K14 draws by comparing sums of these
+ * weights with the host's bit for bit (k14_sample.cu), so the test of that claim reads them here
+ * rather than inferring them from tokens. Not part of a step. */
+SpkStatus spk_m2_sample_weights(SpkRt*, const float* logits, double* weights, uint32_t n, float temperature, float best);
+
 /* sizeof / offsetof of the two structs above as the kernel compiler sees them, in the order of
  * step_graph::glue::abi_layout(): per struct, its size and then its fields. */
 extern const uint64_t spk_m2_abi_table[];

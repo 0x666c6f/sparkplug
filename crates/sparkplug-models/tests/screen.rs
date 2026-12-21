@@ -90,26 +90,30 @@ fn q2_a_screen_of_few_candidates_is_audited_exact() {
 }
 
 /// Q-3: sampling with temperature in the graph, from the screen's candidates, draws the token
-/// the host sampler draws from the full logits — the same distribution, the same variate.
+/// K14 draws from the full head's logits and the host sampler draws from them — the same
+/// distribution, the same variate.
 #[test]
 fn q3_sampling_from_the_candidates_is_sampling_from_the_logits() {
-    let host = rig();
-    let prompt = long_prompt(&host, 50);
+    let full = rig();
+    let prompt = long_prompt(&full, 50);
     for seed in [1, 2, 3] {
-        let want = emitted_tokens(&host.run(warm(&prompt, 120, seed)));
+        // On the host (logprobs put the request there), and in the graph from the full logits.
+        let want = emitted_tokens(&full.run(GenerateRequest { logprobs: Some(1), ..warm(&prompt, 120, seed) }));
+        assert_eq!(emitted_tokens(&full.run(warm(&prompt, 120, seed))), want, "seed {seed}, the full head in the graph");
         // The recipe's margin, and a tighter one that still holds what min_p = 0.05 keeps at
         // temperature 0.8 (2.4 logits from the best one), audited.
         for head in [HeadConfig::default(), screen(4.0, 512, 1)] {
             let r = screened(RecipeId::W25_INT4_MXFP8, head.clone());
             assert_eq!(emitted_tokens(&r.run(warm(&prompt, 120, seed))), want, "seed {seed}, {head:?}");
             let tel = r.engine.telemetry();
-            assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (119, 1), "K14 sampled every token but the first");
-            assert_eq!(tel.head_steps(true), 119);
+            assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (120, 0), "K14 sampled every token");
+            assert_eq!(tel.head_steps(true), 119, "the first token comes from the prefill's full head");
             assert_eq!(tel.head_audits().1, 0);
         }
     }
-    assert_eq!(host.engine.telemetry().sampler_steps(true), 360);
-    assert_ne!(emitted_tokens(&host.run(warm(&prompt, 120, 1))), emitted_tokens(&host.run(warm(&prompt, 120, 2))));
+    let tel = full.engine.telemetry();
+    assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (360, 360));
+    assert_ne!(emitted_tokens(&full.run(warm(&prompt, 120, 1))), emitted_tokens(&full.run(warm(&prompt, 120, 2))));
 }
 
 /// Q-4: a screen that keeps more candidates than its cap does not serve the step: the head runs
@@ -130,11 +134,12 @@ fn q4_an_overflowing_screen_falls_back_to_the_full_head() {
     assert_eq!(tel.head_candidates(), 0);
     // The fallback's tokens are the host's, from the full logits: K14 sampled the first token only.
     assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (1, 49));
-    // A request K14 would draw for: the fallback draws from the full logits with the same variate.
+    // A request K14 would draw for: the fallback draws from the full logits with the same
+    // variate. K14 drew its first token, from the prefill's logits.
     let host = emitted_tokens(&full.run(warm(&prompt, 50, 5)));
     assert_eq!(emitted_tokens(&r.run(warm(&prompt, 50, 5))), host);
     assert_eq!(tel.head_fallbacks(HeadFallback::Overflow), 98);
-    assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (1, 99));
+    assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (2, 98));
     // Under speculation the fallback redoes verification and the drafts as well.
     let (k2, script) = scripted_rig(2, RigOptions { head: screen(10.0, 64, 0), ..Default::default() });
     script.set(prompt.len(), &want, ALL_RIGHT);
@@ -235,6 +240,6 @@ fn q7_screened_windows_commit_what_the_full_head_commits() {
         let ev = r.run(warm(&prompt, 61, 8));
         assert_eq!(emitted_tokens(&ev), truth, "{pattern:?}");
         assert!(steps_of(&ev).contains(&3), "{pattern:?}");
-        assert_eq!(r.engine.telemetry().sampler_steps(true), 1, "the first token only");
+        assert_eq!(r.engine.telemetry().sampler_steps(true), 0, "K14 drew every token, the first included");
     }
 }

@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 use crate::backend::{SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, TokenId};
-use crate::numerics::uniform_at;
+use crate::numerics::{exp64, uniform_at};
 
 /// The smallest `min_p` with which non-greedy sampling may take its tokens from the Q2 screen's
 /// candidates (CUDA_KERNELS.md K13, eligibility): a token `min_p` would keep is then within
@@ -136,90 +136,126 @@ pub trait Sampler: Send {
     fn sample(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>) -> SmallVec<[Sampled; 4]>;
 }
 
-/// The weight of a logit relative to the best one at temperature `t`: `exp(logit/t − best/t)`.
+/// The weight of a logit relative to the best one at temperature `t`: `exp(logit/t − best/t)`,
+/// in the operations K14 repeats on a device (single-precision quotient and difference, then
+/// [`exp64`]), so that every site weighs a logit with the same bits.
 #[inline]
-fn weight(logit: f32, t: f32, best_over_t: f32) -> f64 {
-    ((logit / t - best_over_t) as f64).exp()
+pub fn weight(logit: f32, t: f32, best_over_t: f32) -> f64 {
+    exp64((logit / t - best_over_t) as f64)
+}
+
+/// A candidate `min_p` kept: its id, its logit and its weight.
+pub type Kept = (TokenId, f32, f64);
+
+/// The greedy pick of `cands`: the largest logit, ties to the lower id.
+fn best_of(cands: impl Iterator<Item = (TokenId, f32)>) -> Option<(TokenId, f32)> {
+    cands.reduce(|best, c| if c.1 > best.1 || (c.1 == best.1 && c.0 < best.0) { c } else { best })
+}
+
+/// What `min_p` keeps of `cands` at temperature `t > 0`: the candidates of weight
+/// `w = exp((logit − logit_max)/t) ≥ min_p` (that is `p ≥ min_p·p_max`; all of them at
+/// `min_p = 0`), in order of logit (descending, ties by id), each with its weight. The best
+/// candidate always stays, so the list is empty only if `cands` is.
+pub fn kept_candidates(cands: impl Iterator<Item = (TokenId, f32)> + Clone, temperature: f32, min_p: f32) -> Vec<Kept> {
+    let Some(best) = best_of(cands.clone()) else { return vec![] };
+    let m = best.1 / temperature;
+    let mut c: Vec<Kept> = cands.map(|(id, l)| (id, l, weight(l, temperature, m))).filter(|x| min_p <= 0.0 || x.2 >= min_p as f64).collect();
+    if c.is_empty() {
+        c.push((best.0, best.1, weight(best.1, temperature, m)));
+    }
+    // By logit descending, ties by id ascending: a total order, so the list is the same whatever
+    // order the candidates came in.
+    c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    c
+}
+
+/// The draw over what `min_p` kept (in [`kept_candidates`]' order) for the token at `position`:
+/// `top_k` keeps the first k, `top_p` the shortest prefix whose share of the kept weight reaches
+/// `top_p`, and the token is the inverse-CDF draw over what is left, with the Philox variate of
+/// `(seed, position)`. Sums run front to back in double precision; K14 on a device adds the same
+/// numbers in the same order.
+pub fn draw(kept: &[Kept], top_k: u32, top_p: f32, seed: u64, position: Position) -> Sampled {
+    assert!(!kept.is_empty());
+    let sum = |n: usize| {
+        let mut z = 0.0f64;
+        for k in &kept[..n] {
+            z += k.2;
+        }
+        z
+    };
+    let mut keep = kept.len();
+    if top_k > 0 {
+        keep = keep.min(top_k as usize);
+    }
+    if top_p < 1.0 {
+        let bound = top_p as f64 * sum(keep);
+        let mut cum = 0.0f64;
+        let mut n = 0;
+        for k in &kept[..keep] {
+            n += 1;
+            cum += k.2;
+            if cum >= bound {
+                break;
+            }
+        }
+        keep = n.max(1);
+    }
+    let z = sum(keep);
+    let u = uniform_at(seed, position) as f64 * z;
+    let mut cum = 0.0f64;
+    let mut pick = keep - 1;
+    for (i, k) in kept[..keep].iter().enumerate() {
+        cum += k.2;
+        if u < cum {
+            pick = i;
+            break;
+        }
+    }
+    Sampled { token: kept[pick].0, logprob: (kept[pick].2 / z).ln() as f32 }
 }
 
 /// Samples one token from `(id, logit)` candidates for the token at `position`.
 ///
-/// Temperature 0: argmax, ties to the lower id. Otherwise, with the candidates in order of
-/// logit (descending, ties by id) and weights `w = exp((logit − logit_max)/T)`: `min_p` keeps
-/// `w ≥ min_p` (that is `p ≥ min_p·p_max`), `top_k` the first k of those, `top_p` the shortest
-/// prefix whose share of the kept weight reaches `top_p`; the token is the inverse-CDF draw over
-/// what is left, with the Philox variate of `(seed, position)`.
+/// Temperature 0: argmax, ties to the lower id. Otherwise [`kept_candidates`] (`min_p`), then
+/// [`draw`] (`top_k`, `top_p`, the inverse-CDF draw).
 ///
 /// After `min_p`, every quantity is a function of the kept candidates alone. A candidate list
 /// that holds every token `min_p` keeps therefore samples exactly what the full vocabulary
 /// samples: the Q2 screen's exactness argument (ARCHITECTURE.md §9.3) holds bit for bit.
 pub fn sample_candidates(cands: &[(TokenId, f32)], temperature: f32, top_k: u32, top_p: f32, min_p: f32, seed: u64, position: Position) -> Sampled {
     assert!(!cands.is_empty());
+    let cands = cands.iter().copied();
     if temperature == 0.0 {
-        let mut best = cands[0];
-        for &c in &cands[1..] {
-            if c.1 > best.1 || (c.1 == best.1 && c.0 < best.0) {
-                best = c;
-            }
-        }
-        return Sampled { token: best.0, logprob: 0.0 };
+        return Sampled { token: best_of(cands).unwrap().0, logprob: 0.0 };
     }
-    // Sort by logit descending, ties by id ascending: deterministic order for the CDF.
-    let mut c: Vec<(TokenId, f32)> = cands.to_vec();
-    c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
-    let m = c[0].1 / temperature;
-    let w: Vec<f64> = c.iter().map(|x| weight(x.1, temperature, m)).collect();
-    let mut keep = w.len();
-    if min_p > 0.0 {
-        keep = w.iter().take_while(|&&v| v >= min_p as f64).count().max(1);
-    }
-    if top_k > 0 {
-        keep = keep.min(top_k as usize);
-    }
-    if top_p < 1.0 {
-        let z: f64 = w[..keep].iter().sum();
-        let mut cum = 0.0;
-        let mut n = 0;
-        for &v in &w[..keep] {
-            n += 1;
-            cum += v;
-            if cum >= top_p as f64 * z {
-                break;
-            }
-        }
-        keep = n.max(1);
-    }
-    let z: f64 = w[..keep].iter().sum();
-    let u = uniform_at(seed, position) as f64 * z;
-    let mut cum = 0.0;
-    let mut pick = keep - 1;
-    for (i, &v) in w[..keep].iter().enumerate() {
-        cum += v;
-        if u < cum {
-            pick = i;
-            break;
-        }
-    }
-    Sampled { token: c[pick].0, logprob: (w[pick] / z).ln() as f32 }
+    draw(&kept_candidates(cands, temperature, min_p), top_k, top_p, seed, position)
 }
 
-/// Samples from a full logit row. With `min_p`, only the tokens it keeps are sorted (the same
-/// set `sample_candidates` would keep from the whole row), so a 262,144-entry row costs one scan.
+/// Samples from a full logit row: [`sample_candidates`] with token `i` as candidate `i`. With
+/// `min_p`, only the tokens it keeps are sorted, so a 262,144-entry row costs one scan.
 pub fn sample_logits(logits: &[f32], temperature: f32, top_k: u32, top_p: f32, min_p: f32, seed: u64, position: Position) -> Sampled {
-    let all = || logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l)).collect::<Vec<_>>();
-    let cands: Vec<(TokenId, f32)> = if temperature > 0.0 && min_p > 0.0 {
-        let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) / temperature;
-        let kept: Vec<(TokenId, f32)> =
-            logits.iter().enumerate().filter(|(_, &l)| weight(l, temperature, m) >= min_p as f64).map(|(i, &l)| (i as TokenId, l)).collect();
-        if kept.is_empty() {
-            all()
-        } else {
-            kept
-        }
-    } else {
-        all()
-    };
-    sample_candidates(&cands, temperature, top_k, top_p, min_p, seed, position)
+    assert!(!logits.is_empty());
+    let cands = logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l));
+    if temperature == 0.0 {
+        return Sampled { token: best_of(cands).unwrap().0, logprob: 0.0 };
+    }
+    draw(&kept_candidates(cands, temperature, min_p), top_k, top_p, seed, position)
+}
+
+/// K14's sample of the row at `position`, with the parameters of the control block:
+/// [`sample_candidates`] unless `min_p` keeps more than `keep_max` tokens at a temperature above
+/// 0 (`backend::SPK_SV_KEEP_MAX`, the working set of the device kernel) — then the greedy token,
+/// and `false`.
+pub fn sample_bounded(cands: impl Iterator<Item = (TokenId, f32)> + Clone, ctl: &SpkStepCtl, position: Position, keep_max: u32) -> (TokenId, bool) {
+    let greedy = || best_of(cands.clone()).expect("no candidates to sample from").0;
+    if ctl.temperature == 0.0 {
+        return (greedy(), true);
+    }
+    let kept = kept_candidates(cands.clone(), ctl.temperature, ctl.min_p);
+    if kept.len() > keep_max as usize {
+        return (greedy(), false);
+    }
+    (draw(&kept, ctl.top_k, ctl.top_p, ctl.request_seed, position).token, true)
 }
 
 /// `verify_commit` (K14) on the host or in the reference backend: with drafts

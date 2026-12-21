@@ -1,0 +1,333 @@
+//! K14 on the device at a temperature above 0: the draw of `sampler::draw` over the tokens
+//! `min_p` keeps, bit for bit the reference backend's — the weights (`exp64` on both sides), the
+//! order of the kept tokens, `top_k`, `top_p`, the inverse-CDF draw — from full logits and from a
+//! candidate list, for windows of 1 … 4 rows; the working-set limit and its overflow flag; and
+//! the fault for a draw K14 does not make. The tiny fixture's vocabulary is too small to reach
+//! the limit or the second pass of the ranking. Needs a CUDA device (feature `cuda`).
+#![cfg(feature = "cuda")]
+
+use sparkplug_core::backend::*;
+use sparkplug_core::numerics::{exp64, f32_bytes};
+use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::sampler::{kept_candidates, sample_logits, weight};
+use sparkplug_cuda::CudaBackend;
+
+fn put<B: Backend>(b: &mut B, bytes: &[u8], class: MemClass) -> Dev {
+    let buf = b.alloc(bytes.len().max(1) as u64, class).unwrap();
+    b.write(buf.dev, bytes).unwrap();
+    buf.dev
+}
+
+fn u32_bytes(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 11
+    }
+    /// Uniform in [0, 1).
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 29) as f32 / (1u64 << 24) as f32
+    }
+    fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[(self.next() % of.len() as u64) as usize]
+    }
+    /// Roughly normal: the sum of four uniforms, centred.
+    fn bell(&mut self) -> f32 {
+        (0..4).map(|_| self.unit()).sum::<f32>() - 2.0
+    }
+}
+
+/// One K14 launch: `rows` rows over `vocab` logits each, or over candidate lists of `cap` entries.
+#[derive(Clone)]
+struct Case {
+    logits: Vec<f32>,
+    vocab: usize,
+    rows: usize,
+    /// `(ids, logits, counts)`, `[rows, cap]` each, when K14 draws from candidates.
+    cands: Option<(Vec<u32>, Vec<f32>, Vec<u32>)>,
+    cap: u32,
+    ctl: SpkStepCtl,
+    ops: u32,
+}
+
+/// A control block as a launch left it; equal when every byte is.
+#[derive(Debug, Clone, Copy)]
+struct Ctl(SpkStepCtl);
+
+impl PartialEq for Ctl {
+    fn eq(&self, other: &Ctl) -> bool {
+        self.0.to_bytes() == other.0.to_bytes()
+    }
+}
+
+impl std::ops::Deref for Ctl {
+    type Target = SpkStepCtl;
+    fn deref(&self) -> &SpkStepCtl {
+        &self.0
+    }
+}
+
+fn launch<B: Backend>(b: &mut B, c: &Case) -> (Vec<u32>, Ctl) {
+    let logits = put(b, &f32_bytes(&c.logits), MemClass::Scratch);
+    let sampled = put(b, &vec![0xEEu8; 4 * c.rows], MemClass::Scratch);
+    let mut ctl = c.ctl;
+    let (mut cand_ids, mut cand_logits) = (0, 0);
+    if let Some((ids, lg, counts)) = &c.cands {
+        cand_ids = put(b, &u32_bytes(ids), MemClass::Scratch);
+        cand_logits = put(b, &f32_bytes(lg), MemClass::Scratch);
+        ctl.cand_count[..c.rows].copy_from_slice(counts);
+    }
+    let ctl_dev = put(b, &ctl.to_bytes(), MemClass::Control);
+    let a = SpkSampleArgs {
+        ctl: ctl_dev,
+        cand_ids,
+        cand_logits,
+        logits,
+        sampled,
+        ops: c.ops,
+        rows: c.rows as u32,
+        cap: c.cap,
+        vocab: c.vocab as u32,
+        ring_entries: 8,
+        reserved: 0,
+    };
+    b.launch(&KernelCall::SampleVerify(&a)).unwrap();
+    b.sync().unwrap();
+    let mut s = vec![0u8; 4 * c.rows];
+    b.read(sampled, &mut s).unwrap();
+    let mut cb = vec![0u8; SpkStepCtl::BYTES];
+    b.read(ctl_dev, &mut cb).unwrap();
+    (s.chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect(), Ctl(SpkStepCtl::from_bytes(&cb)))
+}
+
+/// Logits of one of a few shapes: spread out, peaked, on a coarse grid (exact ties), or flat.
+fn row(rng: &mut Rng, vocab: usize, shape: u32) -> Vec<f32> {
+    match shape {
+        0 => (0..vocab).map(|_| rng.bell() * 1.5).collect(),
+        1 => (0..vocab).map(|_| rng.bell() * 6.0).collect(),
+        2 => (0..vocab).map(|_| (rng.bell() * 8.0).round() * 0.25).collect(),
+        3 => {
+            let mut v: Vec<f32> = (0..vocab).map(|_| rng.bell() * 0.5 - 12.0).collect();
+            let at = (rng.next() % vocab as u64) as usize;
+            v[at] = 9.0;
+            v
+        }
+        _ => (0..vocab).map(|_| 3.25 + (rng.next() % 3) as f32 * 0.03125).collect(),
+    }
+}
+
+fn params(rng: &mut Rng, rows: usize) -> SpkStepCtl {
+    let mut ctl = SpkStepCtl {
+        temperature: rng.pick(&[1.0, 0.6, 0.6, 0.25, 0.05, 0.0]),
+        min_p: rng.pick(&[0.005, 0.005, 0.02, 0.3, 1.0]),
+        top_k: rng.pick(&[0, 0, 1, 3, 40]),
+        top_p: rng.pick(&[1.0, 1.0, 0.95, 0.5, 0.01]),
+        request_seed: rng.next(),
+        position: rng.next() % 100_000,
+        rows: rows as u32,
+        k_drafts: rows as u32 - 1,
+        ..Default::default()
+    };
+    ctl.sampler_mode = u32::from(ctl.temperature > 0.0);
+    ctl
+}
+
+#[test]
+fn the_device_weighs_a_logit_with_the_bits_of_the_host() {
+    let mut dev = CudaBackend::new().unwrap();
+    let mut rng = Rng(11);
+    let n = 1 << 20;
+    for (t, best) in [(1.0f32, 17.5f32), (0.6, 3.3125), (0.05, -2.0), (0.31, 40.0), (1.0, 0.0)] {
+        // Logits at every distance below the best that matters and far beyond, the best itself,
+        // values a hair below it, and what a weight must not trip over.
+        let mut logits: Vec<f32> = (0..n)
+            .map(|i| match i % 4 {
+                0 => best - rng.unit() * 8.0 * t,
+                1 => best - rng.unit() * 60.0,
+                2 => best - rng.unit() * 1e-3,
+                _ => best - rng.unit() * 800.0 * t,
+            })
+            .collect();
+        logits[0] = best;
+        logits[1] = f32::from_bits(best.to_bits().wrapping_sub(1)).min(best);
+        logits[2] = f32::NEG_INFINITY;
+        logits[3] = -3.0e38;
+        logits[4] = best - 5.298_317_4 * t;
+        let l = put(&mut dev, &f32_bytes(&logits), MemClass::Scratch);
+        let w = put(&mut dev, &vec![0u8; 8 * n], MemClass::Scratch);
+        dev.sample_weights(l, w, n as u32, t, best).unwrap();
+        dev.sync().unwrap();
+        let mut out = vec![0u8; 8 * n];
+        dev.read(w, &mut out).unwrap();
+        let m = best / t;
+        let mut differing = 0;
+        for (i, (c, &lg)) in out.chunks_exact(8).zip(&logits).enumerate() {
+            let got = u64::from_le_bytes(c.try_into().unwrap());
+            let want = weight(lg, t, m).to_bits();
+            if got != want {
+                differing += 1;
+                assert!(differing < 5, "t {t} logit {lg} ({i}): device {got:#018x}, host {want:#018x}");
+            }
+        }
+        assert_eq!(differing, 0, "t {t}");
+        assert_eq!(f64::from_le_bytes(out[..8].try_into().unwrap()), 1.0, "the best logit weighs exactly 1");
+    }
+    // The pinned values of numerics::exp64 hold on the device too: exp64(x) = weight(x, 1, 0).
+    let xs = [-1.0f32, -5.298_317_4, -0.346_573_6, -37.25, -744.5, 88.722_84];
+    let l = put(&mut dev, &f32_bytes(&xs), MemClass::Scratch);
+    let w = put(&mut dev, &[0u8; 48], MemClass::Scratch);
+    dev.sample_weights(l, w, 6, 1.0, 0.0).unwrap();
+    dev.sync().unwrap();
+    let mut out = [0u8; 48];
+    dev.read(w, &mut out).unwrap();
+    for (c, &x) in out.chunks_exact(8).zip(&xs) {
+        assert_eq!(u64::from_le_bytes(c.try_into().unwrap()), exp64(x as f64).to_bits(), "exp64({x})");
+    }
+}
+
+#[test]
+fn k14_draws_the_token_of_the_reference_from_full_logits() {
+    let mut dev = CudaBackend::new().unwrap();
+    let mut rng = Rng(5);
+    let (mut drawn, mut most_kept, mut accepted) = (0, 0, 0);
+    for case in 0..260u32 {
+        let vocab = if case % 65 == 64 { 262_144 } else { rng.pick(&[5usize, 33, 1000, 4097, 40_000]) };
+        let rows = 1 + (rng.next() % 4) as usize;
+        let shape = case % 5;
+        let logits: Vec<f32> = (0..rows).flat_map(|_| row(&mut rng, vocab, shape)).collect();
+        let mut ctl = params(&mut rng, rows);
+        // Drafts that are sometimes the token K14 will draw, so that verification accepts some.
+        for r in 0..rows {
+            let lg = &logits[r * vocab..(r + 1) * vocab];
+            let y = sample_logits(lg, ctl.temperature, ctl.top_k, ctl.top_p, ctl.min_p, ctl.request_seed, ctl.position + r as u64 + 1).token;
+            if r + 1 < rows {
+                ctl.window_ids[r + 1] = if rng.next() % 3 == 0 { (y + 1) % vocab as u32 } else { y };
+            }
+            if ctl.temperature > 0.0 {
+                let kept = kept_candidates(lg.iter().enumerate().map(|(i, &l)| (i as u32, l)), ctl.temperature, ctl.min_p).len();
+                most_kept = most_kept.max(kept.min(SPK_SV_KEEP_MAX as usize));
+                drawn += usize::from(kept > 1);
+            }
+        }
+        let c = Case { logits, vocab, rows, cands: None, cap: 0, ctl, ops: if case % 7 == 0 { SPK_SV_SAMPLE } else { SPK_SV_SAMPLE | SPK_SV_VERIFY } };
+        let want = launch(&mut ReferenceBackend::new(), &c);
+        let got = launch(&mut dev, &c);
+        assert_eq!(
+            got.0, want.0,
+            "case {case}: vocab {vocab}, rows {rows}, shape {shape}, T {}, min_p {}, top_k {}, top_p {}",
+            ctl.temperature, ctl.min_p, ctl.top_k, ctl.top_p
+        );
+        assert_eq!(got.1, want.1, "case {case}: the control block");
+        // And both are the host sampler's tokens, unless the row did not fit K14's working set.
+        if want.1.flags_out & CTL_SCREEN_OVERFLOW == 0 {
+            for r in 0..rows {
+                let lg = &c.logits[r * vocab..(r + 1) * vocab];
+                let y = sample_logits(lg, ctl.temperature, ctl.top_k, ctl.top_p, ctl.min_p, ctl.request_seed, ctl.position + r as u64 + 1).token;
+                assert_eq!(got.0[r], y, "case {case} row {r}");
+            }
+        }
+        accepted += want.1.n_acc;
+    }
+    // The cases reach what they are for: real draws, a kept set that takes the ranking's second
+    // pass over the block, and accepted drafts.
+    assert!(drawn > 150, "{drawn} rows drew among several tokens");
+    assert!(most_kept > 1024, "the largest kept set had {most_kept} tokens");
+    assert!(accepted > 40, "{accepted} drafts accepted");
+}
+
+#[test]
+fn k14_draws_the_token_of_the_reference_from_candidates() {
+    let mut dev = CudaBackend::new().unwrap();
+    let mut rng = Rng(23);
+    for case in 0..120u32 {
+        let rows = 1 + (rng.next() % 4) as usize;
+        let cap = rng.pick(&[8u32, 64, 256]);
+        let vocab = 50_000u32;
+        let (mut ids, mut lg, mut counts) = (vec![0u32; rows * cap as usize], vec![0f32; rows * cap as usize], vec![0u32; rows]);
+        for r in 0..rows {
+            let n = 1 + (rng.next() % cap as u64) as usize;
+            counts[r] = n as u32;
+            // Increasing ids, as the screen leaves them; logits from a coarse grid now and then.
+            let mut id = rng.next() as u32 % 7;
+            let coarse = case % 3 == 0;
+            for i in 0..n {
+                ids[r * cap as usize + i] = id;
+                id += 1 + (rng.next() % (vocab as u64 / cap as u64)) as u32;
+                let v = rng.bell() * 3.0;
+                lg[r * cap as usize + i] = if coarse { (v * 2.0).round() * 0.5 } else { v };
+            }
+        }
+        let ctl = params(&mut rng, rows);
+        let c = Case { logits: vec![0.0; 4], vocab: vocab as usize, rows, cands: Some((ids, lg, counts)), cap, ctl, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+        let want = launch(&mut ReferenceBackend::new(), &c);
+        let got = launch(&mut dev, &c);
+        assert_eq!(got, want, "case {case}: rows {rows}, cap {cap}, T {}, min_p {}, top_k {}, top_p {}", ctl.temperature, ctl.min_p, ctl.top_k, ctl.top_p);
+    }
+}
+
+#[test]
+fn a_row_that_keeps_more_than_the_working_set_overflows_to_the_greedy_token() {
+    let mut dev = CudaBackend::new().unwrap();
+    let base =
+        SpkStepCtl { temperature: 1.0, min_p: 0.005, top_p: 1.0, request_seed: 9, position: 40, rows: 2, k_drafts: 1, sampler_mode: 1, ..Default::default() };
+    // Row 0 is flat over 5,000 tokens (all kept); row 1 has one token far above the rest.
+    let vocab = 5000;
+    let mut logits = vec![1.5f32; 2 * vocab];
+    logits[777] = 1.5000001;
+    for (i, v) in logits[vocab..].iter_mut().enumerate() {
+        *v = if i == 4321 { 30.0 } else { 0.0 };
+    }
+    let flat = Case { logits: logits.clone(), vocab, rows: 2, cands: None, cap: 0, ctl: base, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+    let want = launch(&mut ReferenceBackend::new(), &flat);
+    let got = launch(&mut dev, &flat);
+    assert_eq!(got, want);
+    assert_eq!(got.0, vec![777, 4321], "the overflowing row takes the greedy token, the other row its draw");
+    assert_ne!(got.1.flags_out & CTL_SCREEN_OVERFLOW, 0);
+
+    // Exactly the working set fits; one more does not.
+    for (n, fits) in [(SPK_SV_KEEP_MAX as usize, true), (SPK_SV_KEEP_MAX as usize + 1, false)] {
+        let mut lg = vec![-40.0f32; 3000];
+        lg[..n].fill(2.0);
+        let c = Case { logits: lg, vocab: 3000, rows: 1, cands: None, cap: 0, ctl: SpkStepCtl { rows: 1, k_drafts: 0, ..base }, ops: SPK_SV_SAMPLE };
+        let want = launch(&mut ReferenceBackend::new(), &c);
+        let got = launch(&mut dev, &c);
+        assert_eq!(got, want, "{n} tokens kept");
+        assert_eq!(got.1.flags_out & CTL_SCREEN_OVERFLOW == 0, fits, "{n} tokens kept");
+    }
+
+    // `cap` lowers the limit when K14 draws from the logits, and an overflow of the step before
+    // does not outlive a step that fits.
+    let mut lg = vec![-40.0f32; 64];
+    lg[..17].fill(0.5);
+    let stale = SpkStepCtl { rows: 1, k_drafts: 0, flags_out: CTL_SCREEN_OVERFLOW, ..base };
+    for (cap, fits) in [(16u32, false), (17, true), (0, true)] {
+        let c = Case { logits: lg.clone(), vocab: 64, rows: 1, cands: None, cap, ctl: stale, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+        let want = launch(&mut ReferenceBackend::new(), &c);
+        let got = launch(&mut dev, &c);
+        assert_eq!(got, want, "cap {cap}");
+        assert_eq!(got.1.flags_out & CTL_SCREEN_OVERFLOW == 0, fits, "cap {cap}");
+    }
+}
+
+#[test]
+fn a_draw_k14_does_not_make_is_a_fault_not_a_different_token() {
+    let mut dev = CudaBackend::new().unwrap();
+    let logits = vec![0.0f32, 2.0, 1.0, 2.0];
+    for (temperature, min_p) in [(1.5f32, 0.005f32), (0.6, 0.0), (0.6, 0.001), (-1.0, 0.005), (f32::NAN, 0.005), (0.6, 1.5)] {
+        let ctl = SpkStepCtl { temperature, min_p, top_p: 1.0, rows: 1, k_drafts: 0, ..Default::default() };
+        let c = Case { logits: logits.clone(), vocab: 4, rows: 1, cands: None, cap: 0, ctl, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+        let (sampled, after) = launch(&mut dev, &c);
+        assert_ne!(after.flags_out & CTL_NUMERIC_FAULT, 0, "T {temperature}, min_p {min_p}");
+        assert_eq!(sampled, vec![1], "the greedy token stands in");
+    }
+    // The same parameters at temperature 0 are greedy and no fault.
+    let ctl = SpkStepCtl { temperature: 0.0, min_p: 0.0, top_p: 1.0, rows: 1, k_drafts: 0, ..Default::default() };
+    let c = Case { logits, vocab: 4, rows: 1, cands: None, cap: 0, ctl, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+    let (sampled, after) = launch(&mut dev, &c);
+    assert_eq!((sampled, after.flags_out), (vec![1], 0));
+}

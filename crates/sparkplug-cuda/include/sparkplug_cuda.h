@@ -290,7 +290,13 @@ typedef struct SpkHeadArgs {
   uint32_t reserved2;                                 /* M0: explicit tail padding */
 } SpkHeadArgs;
 
+/* M2: K14 draws at a temperature in (0, 1] with min_p in [0.005, 1] (anything else it is asked to
+ * draw raises NUMERIC_FAULT). A row of which min_p keeps more than SPK_SV_KEEP_MAX tokens — or
+ * more than `cap`, when K14 draws from the logits (cand_ids == NULL) and cap != 0 — takes the
+ * greedy token and sets SCREEN_OVERFLOW: the host samples that step. Drawing from the logits,
+ * K14 clears SCREEN_OVERFLOW first; a screened head's overflow stands. */
 enum { SPK_SV_SAMPLE = 1, SPK_SV_VERIFY = 2 };
+enum { SPK_SV_KEEP_MAX = 2048 };
 typedef struct SpkSampleArgs {
   SpkStepCtl* ctl;  const uint32_t* cand_ids;  const float* cand_logits;  const void* logits;
   uint32_t* sampled;  uint32_t ops, rows, cap, vocab;

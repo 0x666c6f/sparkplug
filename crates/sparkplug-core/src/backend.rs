@@ -71,6 +71,11 @@ pub const SPK_HEAD_ARGMAX: u32 = 8;
 
 pub const SPK_SV_SAMPLE: u32 = 1;
 pub const SPK_SV_VERIFY: u32 = 2;
+/// M2: the most tokens K14 keeps under `min_p` when it draws at a temperature above 0 — the
+/// working set of the device kernel. A row that keeps more takes the greedy token and sets
+/// `CTL_SCREEN_OVERFLOW`; the engine then samples the step on the host, which has no limit.
+/// `SpkSampleArgs.cap`, when K14 draws from the logits and it is not 0, lowers the limit.
+pub const SPK_SV_KEEP_MAX: u32 = 2048;
 
 /// `flags_out` bits of the step control block.
 pub const CTL_SCREEN_OVERFLOW: u32 = 1;
@@ -991,8 +996,9 @@ pub struct DeviceCaps {
     pub name: String,
     pub is_reference: bool,
     pub sm_count: u32,
-    /// K14 can sample at temperature > 0 on the device. When false the engine samples such
-    /// requests on the host from the full logits (M1: the CUDA K14 is greedy + verify).
+    /// K14 can sample at temperature > 0 on the device (from the screen's candidates and from
+    /// the full logits). When false the engine samples such requests on the host from the full
+    /// logits.
     pub in_graph_stochastic: bool,
     /// The kernels run the MTP drafter's program (K02 `PAIR`, K11 with packed norms and a
     /// position offset from the control block): steps may verify drafts (K > 0).

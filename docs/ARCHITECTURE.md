@@ -340,13 +340,14 @@ request and the Q2 screen is eligible, otherwise `HostSampler` with `HeadMode::F
 Both draw the uniform variate for position `p` from Philox4x32-10 keyed by the request seed with counter
 `p`, so the two adapters produce the same token from the same distribution and seed.
 
-As built (M2, reference backend): the engine picks `GraphSampler` when it `supports` the request and
-either the request is greedy or the Q2 screen is on with a backend whose K14 draws
-(`DeviceCaps.in_graph_stochastic`). K14 takes only the argmax from full logits, so two things are the
-host's even for a request K14 samples: the first token of a non-greedy request, which comes from the
-prefill's full head, and a step whose screen overflowed or failed its audit. Both use
-`sampler::sample_logits` with the request's parameters, seed and positions
-([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.5).
+As built (M2): the engine picks `GraphSampler` when it `supports` the request and either the request
+is greedy or the backend's K14 draws (`DeviceCaps.in_graph_stochastic`: the reference backend and,
+since M2, CUDA). K14 draws from the screen's candidates or from the full logits, the first token
+included, so one thing is the host's for a request K14 samples: a step whose screen overflowed or
+failed its audit, or whose draw kept more tokens than K14's working set holds
+([CUDA_KERNELS.md](CUDA_KERNELS.md) K14). It uses `sampler::sample_logits` with the request's
+parameters, seed and positions ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.5); the weights of both sites
+come from one `numerics::exp64`, so they draw the same token from the same logits.
 
 ### 3.6 `Backend`
 

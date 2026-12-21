@@ -59,7 +59,7 @@ impl Device {
         let name = String::from_utf8_lossy(&info.name).trim_end_matches('\0').to_string();
         // The drafter's program runs on the device (K02 PAIR, K11 packed norms and offsets); the Q2
         // screen of K13 and K14's draws do not yet.
-        let caps = DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: false, mtp_drafter: true, head_screen: false };
+        let caps = DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: true, mtp_drafter: true, head_screen: false };
         Ok(Device { rt, caps, info, graphs: vec![], adopted: vec![], host_of: BTreeMap::new(), probe_blocks: 0, host_visible: false })
     }
 
@@ -165,6 +165,14 @@ impl Device {
         // runtime or adopted regions, as for `launch`.
         let s = unsafe { crate::step_graph::ffi::launch(self.rt, call) };
         self.check(s, call.name())
+    }
+
+    /// `spk_m2_sample_weights`: the weights K14 gives the `n` f32 logits at `logits`, at
+    /// `temperature` and relative to `best`, as `n` f64 at `weights`.
+    pub fn sample_weights(&mut self, logits: Dev, weights: Dev, n: u32, temperature: f32, best: f32) -> Result<(), BackendError> {
+        // SAFETY: `rt` is live; the caller's two device ranges hold `n` f32 and `n` f64.
+        let s = unsafe { crate::step_graph::ffi::spk_m2_sample_weights(self.rt, logits as *const f32, weights as *mut f64, n, temperature, best) };
+        self.check(s, "spk_m2_sample_weights")
     }
 
     pub fn begin_graph(&mut self) -> Result<(), BackendError> {

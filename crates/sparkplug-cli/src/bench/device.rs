@@ -7,12 +7,13 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, GenerateRequest};
 
-use super::target::BENCH_PROMPT;
+use super::target::{self, BENCH_PROMPT};
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, OK, USAGE};
 use crate::model::{self, PoolArgs};
 
-/// `bench --suite parity`: a short greedy generation on the shadow backend. Every launch runs on
+/// `bench --suite parity`: a short generation on the shadow backend (greedy, or sampled by K14
+/// at `--temperature`). Every launch runs on
 /// CUDA and on the reference backend over the same memory, each output held to its tolerance
 /// (CUDA_KERNELS.md §6.1). The reference is a CPU oracle: on NemoChonk-Nano a token takes it
 /// seconds to minutes, so keep the prompt and `--max-tokens` small.
@@ -25,7 +26,8 @@ pub fn parity(mut a: BenchArgs) -> Result<u8> {
     let text = a.prompt.clone().unwrap_or_else(|| "The quick brown fox".to_string());
     let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
     let t0 = Instant::now();
-    let req = GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(prompt.clone(), a.max_tokens) };
+    let sampling = target::sampling(a.temperature, a.seeds.first().copied().unwrap_or(42));
+    let req = GenerateRequest { ignore_eos: true, sampling, ..GenerateRequest::greedy(prompt.clone(), a.max_tokens) };
     let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
     let mut tokens = vec![];
     while let Some(ev) = g.next_blocking() {
@@ -39,8 +41,9 @@ pub fn parity(mut a: BenchArgs) -> Result<u8> {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,
-        "sparkplug bench · suite parity · backend {} · prompt {} tokens · {} tokens generated in {:.1} s",
+        "sparkplug bench · suite parity · backend {} · temperature {} · prompt {} tokens · {} tokens generated in {:.1} s",
         m.engine.info().backend,
+        a.temperature,
         prompt.len(),
         tokens.len(),
         t0.elapsed().as_secs_f64()
@@ -94,8 +97,9 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,
-        "sparkplug bench · suite kernels · backend {} · prompt {} tokens · max_tokens {} (profiling: one sync per launch)",
+        "sparkplug bench · suite kernels · backend {} · temperature {} · prompt {} tokens · max_tokens {} (profiling: one sync per launch)",
         m.engine.info().backend,
+        a.temperature,
         prompt.len(),
         a.max_tokens
     );
@@ -104,7 +108,8 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
     // decode launches at the end of the pass.
     for pass in 0..2 {
         profile.reset();
-        let req = GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(prompt.clone(), a.max_tokens) };
+        let sampling = target::sampling(a.temperature, a.seeds.first().copied().unwrap_or(42));
+        let req = GenerateRequest { ignore_eos: true, sampling, ..GenerateRequest::greedy(prompt.clone(), a.max_tokens) };
         let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
         let (mut prefill, mut n, t0, mut first) = (None, 0u64, Instant::now(), None);
         while let Some(ev) = g.next_blocking() {

@@ -398,11 +398,12 @@ impl Runner {
     /// slot and restores the longest cached prefix. Prefill runs in later ticks.
     fn admit(&mut self, sh: &Shared, q: Queued) -> (Active, Result<(), Stop>) {
         let t_admit = Instant::now();
-        // K14 samples what it supports (ARCHITECTURE.md §3.5): greedy from any head; temperature
-        // > 0 from the screen's candidates, on a device whose K14 draws. Everything else is the
-        // host sampler's, from the full logits — the same algorithm, the same token.
+        // K14 samples what it supports (ARCHITECTURE.md §3.5): greedy, and on a device whose K14
+        // draws, temperature > 0 — from the screen's candidates or from the full logits.
+        // Everything else is the host sampler's, from the full logits: the same algorithm, the
+        // same token.
         let greedy = q.req.sampling.temperature == 0.0;
-        let in_graph = GraphSampler.supports(&q.req.sampling, q.req.logprobs) && (greedy || (self.screen && self.stochastic_in_graph));
+        let in_graph = GraphSampler.supports(&q.req.sampling, q.req.logprobs) && (greedy || self.stochastic_in_graph);
         let sampler: Box<dyn Sampler> = if in_graph { Box::new(GraphSampler) } else { Box::new(HostSampler::default()) };
         let mut ctl = SpkStepCtl { k_drafts: 0, rows: 1, ..Default::default() };
         let mut sampler = sampler;
@@ -590,9 +591,20 @@ impl Runner {
         let t = Instant::now();
         // This request joins the decoding ones in the next tick.
         let drafter = self.drafter_for(a, self.k_of(a, decoding + 1), Self::tokens_left(a), l - 1);
-        // K14 takes the argmax of the full head's logits; it draws only from the screen's
-        // candidates (CUDA_KERNELS.md K14). Any other first token is sampled here.
-        let host = a.sampler.site() == SamplerSite::Host || a.q.req.sampling.temperature > 0.0;
+        // K14 samples the first token as it samples any other, from the full head's logits
+        // (CUDA_KERNELS.md K14). A draw that does not fit its working set is the host's, as is
+        // every token of a request the host samples.
+        let mut host = a.sampler.site() == SamplerSite::Host;
+        if !host {
+            self.bound.emit_first(rows, FirstToken { sample: true, drafter }, self.backend.as_mut())?;
+            self.backend.sync()?;
+            if self.ctl_after()?.flags_out & CTL_SCREEN_OVERFLOW != 0 {
+                // The control block as the program found it; the logits are still the head's.
+                sh.tel.head_fallback(HeadFallback::Overflow);
+                self.write_ctl(&a.ctl)?;
+                host = true;
+            }
+        }
         let mut logprobs = None;
         if host {
             sh.stat(|s| s.host_sampler_steps += 1);
@@ -606,11 +618,9 @@ impl Runner {
             } else {
                 // Behind the pass's ids, where the drafter pairs the last row with it and K14 verifies it.
                 self.backend.write(self.control.ids + 4 * rows.len as u64, &token.to_le_bytes())?;
+                self.bound.emit_first(rows, FirstToken { sample: false, drafter }, self.backend.as_mut())?;
+                self.backend.sync()?;
             }
-        }
-        if !host || drafter != Drafter::Off {
-            self.bound.emit_first(rows, FirstToken { sample: !host, drafter }, self.backend.as_mut())?;
-            self.backend.sync()?;
         }
         a.ctl = self.ctl_after()?;
         a.drafts = drafter.drafts();
@@ -686,11 +696,10 @@ impl Runner {
             self.bound.emit_step(shape, self.backend.as_mut())?;
             self.backend.sync()?;
             let mut ctl = self.ctl_after()?;
-            // A screen that kept more candidates than its cap, or whose tokens are not the full
-            // head's, does not serve this step.
-            let failed = if head == HeadMode::Full {
-                None
-            } else if ctl.flags_out & CTL_SCREEN_OVERFLOW != 0 {
+            // A screen that kept more candidates than its cap, a draw of K14 that kept more
+            // tokens than its working set, or a screen whose tokens are not the full head's, does
+            // not serve this step.
+            let failed = if ctl.flags_out & CTL_SCREEN_OVERFLOW != 0 {
                 Some(HeadFallback::Overflow)
             } else if head == HeadMode::Audit && self.audit_disagrees(sh, a, &pre, &ctl)? {
                 Some(HeadFallback::Audit)

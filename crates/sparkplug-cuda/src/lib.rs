@@ -234,6 +234,20 @@ impl CudaBackend {
     pub fn set_probe_blocks(&mut self, blocks: u32) {
         self.inner.probe_blocks = blocks;
     }
+
+    /// The weights K14 gives the `n` f32 logits at `logits`, at `temperature` (> 0) and relative
+    /// to `best`: `n` f64 at `weights`, each `sampler::weight` of its logit bit for bit
+    /// (`spk_m2_sample_weights`; `tests/sample.rs` holds the device to that).
+    pub fn sample_weights(
+        &mut self,
+        logits: sparkplug_core::backend::Dev,
+        weights: sparkplug_core::backend::Dev,
+        n: u32,
+        temperature: f32,
+        best: f32,
+    ) -> Result<(), BackendError> {
+        self.inner.sample_weights(logits, weights, n, temperature, best)
+    }
 }
 
 #[cfg(all(test, not(feature = "cuda")))]

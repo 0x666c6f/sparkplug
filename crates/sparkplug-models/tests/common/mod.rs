@@ -9,7 +9,7 @@ use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RouterConfig,
 };
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
-use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, SharedBackend, SharedPool};
+use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
 use sparkplug_format::{MemStore, Tekken};
@@ -43,6 +43,7 @@ pub struct RigOptions {
     pub pause_on: Option<CallFilter>,
     pub fail_on: Option<CallFilter>,
     pub after: Option<AfterLaunch>,
+    pub rewrite_sample: Option<SampleRewrite>,
     /// The prefix cache: `PoolConfig::checkpoint_budget` (bytes), `turn_keep`, and the pool's
     /// anchor spacing and in-place/fork threshold.
     pub checkpoint_budget: u64,
@@ -65,6 +66,7 @@ impl Default for RigOptions {
             pause_on: None,
             fail_on: None,
             after: None,
+            rewrite_sample: None,
             checkpoint_budget: 64 << 20,
             turn_keep: 8,
             anchor_interval: 4_096,
@@ -103,6 +105,9 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     if let Some(f) = o.after {
         ib = ib.after(f);
+    }
+    if let Some(f) = o.rewrite_sample {
+        ib = ib.rewrite_sample(f);
     }
     let gate = ib.gate.clone();
     let backend: Box<dyn Backend> = Box::new(ib);

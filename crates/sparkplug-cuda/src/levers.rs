@@ -86,6 +86,8 @@ mod tests {
             let decl = format!("SpkStatus {}(SpkRt*, ", call.name());
             assert_eq!(HEADER.matches(&decl).count(), 1, "{}", call.name());
         }
-        assert_eq!(HEADER.matches("\nSpkStatus spk_").count(), calls.len(), "an entry point without an M2Call");
+        // One more is no call of a step: the probe of K14's weights (`CudaBackend::sample_weights`).
+        assert_eq!(HEADER.matches("SpkStatus spk_m2_sample_weights(SpkRt*, ").count(), 1);
+        assert_eq!(HEADER.matches("\nSpkStatus spk_").count(), calls.len() + 1, "an entry point without an M2Call");
     }
 }

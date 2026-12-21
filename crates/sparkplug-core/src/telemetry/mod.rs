@@ -107,11 +107,12 @@ impl CacheOutcome {
     }
 }
 
-/// Why a screened step was redone with the full head.
+/// Why the tokens of a step K14 sampled were sampled again on the host from the full head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum HeadFallback {
-    /// The screen kept more candidates than its cap.
+    /// The screen kept more candidates than its cap, or K14's draw kept more tokens than its
+    /// working set holds (`SPK_SV_KEEP_MAX`).
     Overflow = 0,
     /// The audit found a token the full head does not sample.
     Audit = 1,

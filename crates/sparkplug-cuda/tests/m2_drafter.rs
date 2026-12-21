@@ -9,6 +9,11 @@
 //! shadow backend, which holds every launch of a speculative step to its tolerance, and through
 //! the host-sampled path (the trunk, the host's samples, then the drafter and verification as a
 //! second program).
+//!
+//! At a temperature above 0 the tokens are K14's draws on the device (`tests/sample.rs` holds
+//! the kernel to the reference); here the engine's use of them: the tokens of the reference
+//! backend at every K, the shadow backend over sampled windows, and the step K14 hands back to
+//! the host when a draw does not fit its working set.
 #![cfg(feature = "cuda")]
 
 mod common;
@@ -16,11 +21,13 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{rig, rig_on, Rig, Which};
-use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkStepCtl, SPK_HEAD_ARGMAX};
+use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSampleArgs, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_SV_SAMPLE};
 use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, Timings};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::state::CachePolicy;
+use sparkplug_core::telemetry::HeadFallback;
 use sparkplug_core::testing::{AfterLaunch, InterposedBackend};
+use sparkplug_core::SamplingParams;
 use sparkplug_cuda::shadow::ShadowBackend;
 use sparkplug_cuda::CudaBackend;
 
@@ -103,7 +110,11 @@ impl Script {
 }
 
 fn generate(r: &Rig, prompt: &[TokenId], n: u32, k: u8, logprobs: Option<u8>) -> (Vec<TokenId>, Timings) {
-    let req = GenerateRequest { k: Some(k), logprobs, cache: CachePolicy::Bypass, ignore_eos: true, ..GenerateRequest::greedy(prompt.to_vec(), n) };
+    generate_with(r, prompt, n, k, logprobs, SamplingParams::greedy())
+}
+
+fn generate_with(r: &Rig, prompt: &[TokenId], n: u32, k: u8, logprobs: Option<u8>, sampling: SamplingParams) -> (Vec<TokenId>, Timings) {
+    let req = GenerateRequest { k: Some(k), logprobs, sampling, cache: CachePolicy::Bypass, ignore_eos: true, ..GenerateRequest::greedy(prompt.to_vec(), n) };
     let ev = r.run(req);
     let timings = ev.iter().find_map(|e| if let Event::Finished { timings, .. } = e { Some(*timings) } else { None });
     (emitted_tokens(&ev), timings.unwrap_or_else(|| panic!("the generation did not finish: {ev:?}")))
@@ -213,5 +224,120 @@ fn the_shadow_backend_holds_every_launch_of_scripted_speculation() {
         eprintln!("{}", rep.table());
         assert!(rep.failures.is_empty(), "{}: {} parity failures, first:\n{}", recipe.name(), rep.failed, rep.failures.join("\n"));
         assert!(rep.reference_only().is_empty(), "{}: families on the reference only: {:?}", recipe.name(), rep.reference_only());
+    }
+}
+
+/// The parameters K14 draws with in these tests, by seed.
+fn warm(seed: u64) -> Vec<SamplingParams> {
+    vec![
+        SamplingParams { temperature: 0.7, min_p: 0.01, seed, ..SamplingParams::greedy() },
+        SamplingParams { temperature: 1.0, min_p: 0.005, seed, ..SamplingParams::greedy() },
+        SamplingParams { temperature: 0.9, min_p: 0.005, top_p: 0.9, top_k: 20, seed, ..SamplingParams::greedy() },
+    ]
+}
+
+/// Sampling at a temperature above 0 in the graph: the device's K14 draws, from the full head's
+/// logits, the tokens the host sampler draws from those same logits — the first token included,
+/// at K = 0 and in windows of two and three rows — and no step goes to the host.
+///
+/// The host-sampled run is the device's own (`logprobs` puts a request there), not the reference
+/// backend's: the two backends' logits agree to the kernels' tolerances, not bit for bit, and a
+/// draw compares sums of weights — a variate next to a boundary of the CDF falls on either side.
+/// Across backends only the kernel is held exactly (`tests/sample.rs`, and the shadow backend
+/// below, which hands both the same logits).
+#[test]
+fn sampled_generation_on_the_device_draws_the_tokens_of_the_host_sampler() {
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        let host = rig(Which::Cuda, recipe, 8_192);
+        let device = rig(Which::Cuda, recipe, 8_192);
+        let mut distinct = std::collections::HashSet::new();
+        for (len, seed) in [(5usize, 1u64), (63, 2), (150, 3)] {
+            let prompt = device.long_prompt(len);
+            for sampling in warm(seed) {
+                let (want, _) = generate_with(&host, &prompt, 48, 0, Some(1), sampling.clone());
+                assert_eq!(want.len(), 48);
+                distinct.insert(want.clone());
+                for k in [0u8, 1, 2] {
+                    let (got, _) = generate_with(&device, &prompt, 48, k, None, sampling.clone());
+                    assert_eq!(got, want, "{}: a prompt of {len} tokens at K = {k}, {sampling:?}", recipe.name());
+                }
+            }
+        }
+        assert!(distinct.len() >= 8, "{}: the draws depend on their parameters and seeds", recipe.name());
+        let tel = device.engine.telemetry();
+        assert_eq!(tel.sampler_steps(true), 0, "{}: K14 drew every token", recipe.name());
+        assert!(tel.sampler_steps(false) > 500);
+        assert_eq!(tel.head_fallbacks(HeadFallback::Overflow), 0);
+        assert_eq!(host.engine.telemetry().sampler_steps(false), 0, "{}: the host sampled every token of its runs", recipe.name());
+    }
+}
+
+/// Sampled windows with scripted drafts on the device, then through the shadow backend: every
+/// launch — K14's draws and its control block bit for bit — within its tolerance.
+#[test]
+fn sampled_speculation_commits_and_rolls_back_exactly_on_the_device() {
+    let recipe = RecipeId::W25_INT4_MXFP8;
+    let sampling = warm(9).remove(0);
+    let script = Script::default();
+    let device = rig_on(Box::new(InterposedBackend::new(CudaBackend::new().unwrap()).after(script.hook())), recipe, 8_192);
+    let prompt = device.long_prompt(50);
+    script.set(50, &[], &[]);
+    let (truth, _) = generate_with(&device, &prompt, 64, 0, None, sampling.clone());
+    for (name, pattern) in patterns() {
+        script.set(50, &truth, &pattern);
+        let (got, t) = generate_with(&device, &prompt, 64, 2, None, sampling.clone());
+        assert_eq!(got, truth, "sampled, drafts {name}");
+        assert!(name != "all right" || t.mean_a > 2.4, "sampled, every draft right: mean_a {}", t.mean_a);
+    }
+    assert_eq!(device.engine.telemetry().sampler_steps(true), 0, "K14 drew every token");
+
+    let script = Script::default();
+    let (shadow, parity) = ShadowBackend::new().unwrap();
+    let r = rig_on(Box::new(InterposedBackend::new(shadow).after(script.hook())), recipe, 8_192);
+    let mixed = patterns().pop().unwrap().1;
+    script.set(50, &truth, &mixed);
+    let (got, t) = generate_with(&r, &prompt, 64, 2, None, sampling);
+    assert_eq!(got, truth, "the shadow backend");
+    assert!(t.mean_a > 1.0, "no draft was accepted");
+    let rep = parity.snapshot();
+    eprintln!("{}", rep.table());
+    assert!(rep.failures.is_empty(), "{} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
+}
+
+/// A draw that does not fit K14's working set (narrowed here to one token, at every second
+/// launch that samples) is redone on the host from the device's logits: the same tokens, with
+/// and without drafts, the first token included.
+#[test]
+fn a_draw_that_overflows_k14_on_the_device_is_redone_on_the_host() {
+    let recipe = RecipeId::W25_INT4_MXFP8;
+    let sampling = warm(4).remove(1);
+    let plain = rig(Which::Cuda, recipe, 8_192);
+    let prompt = plain.long_prompt(40);
+    let (truth, _) = generate_with(&plain, &prompt, 48, 0, None, sampling.clone());
+    for every in [1u32, 2] {
+        let script = Script::default();
+        let mut launches = 0;
+        let narrow = Box::new(move |a: SpkSampleArgs| {
+            launches += u32::from(a.ops & SPK_SV_SAMPLE != 0);
+            if a.ops & SPK_SV_SAMPLE != 0 && launches % every == 0 {
+                SpkSampleArgs { cap: 1, ..a }
+            } else {
+                a
+            }
+        });
+        let device = rig_on(Box::new(InterposedBackend::new(CudaBackend::new().unwrap()).after(script.hook()).rewrite_sample(narrow)), recipe, 8_192);
+        script.set(40, &[], &[]);
+        let (got, _) = generate_with(&device, &prompt, 48, 0, None, sampling.clone());
+        assert_eq!(got, truth, "every {every}, K = 0");
+        let tel = device.engine.telemetry();
+        let redone = tel.head_fallbacks(HeadFallback::Overflow);
+        assert!(redone >= 48 / every as u64 / 2, "every {every}: {redone} steps redone");
+        assert_eq!(tel.sampler_steps(true), redone);
+        for (name, pattern) in patterns() {
+            script.set(40, &truth, &pattern);
+            let (got, _) = generate_with(&device, &prompt, 48, 2, None, sampling.clone());
+            assert_eq!(got, truth, "every {every}, drafts {name}");
+        }
+        assert!(tel.head_fallbacks(HeadFallback::Overflow) > redone + 20, "every {every}: windows were redone too");
     }
 }

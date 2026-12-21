@@ -1,6 +1,6 @@
-//! H-1…H-7: the host sampler at seam S1 (ARCHITECTURE.md §3.5) — logprobs, logit bias,
-//! repetition, presence and frequency penalties, temperature above 1 — on the tiny fixture and
-//! the reference backend, alone and under speculation.
+//! H-1…H-8: the host sampler at seam S1 (ARCHITECTURE.md §3.5) — logprobs, logit bias,
+//! repetition, presence and frequency penalties, temperature above 1, and the steps it takes
+//! over from K14 — on the tiny fixture and the reference backend, alone and under speculation.
 //!
 //! A request the graph sampler declines runs split steps: the trunk and the full head, the host
 //! sampler over the rows' logits, then verification and the drafter. What it emits must not
@@ -193,9 +193,9 @@ fn h6_temperature_above_one_samples_on_the_host_by_seed() {
     assert!(distinct(&hot) > distinct(&warm), "{} against {}", distinct(&hot), distinct(&warm));
 }
 
-/// H-7: where a request is sampled, by its parameters: K14 takes greedy requests from any head
-/// and low temperatures with `min_p` from the screen's candidates; the host takes the rest —
-/// the first token of a non-greedy request included, which comes from the prefill's full head.
+/// H-7: where a request is sampled, by its parameters: K14 takes greedy requests and low
+/// temperatures with `min_p`, from the screen's candidates or from the full head's logits — the
+/// first token included, which comes from the prefill's full head; the host takes the rest.
 #[test]
 fn h7_the_sampler_site_follows_the_parameters() {
     let prompt = |r: &Rig| long_prompt(r, 20);
@@ -211,22 +211,92 @@ fn h7_the_sampler_site_follows_the_parameters() {
     };
     let greedy = |p: &[TokenId]| fixed(p, 10);
     let warm = |p: &[TokenId]| sampled(p, 10, SamplingParams { temperature: 0.7, min_p: 0.01, seed: 6, ..SamplingParams::greedy() });
+    let warm_with_logprobs = |p: &[TokenId]| GenerateRequest { logprobs: Some(1), ..warm(p) };
     let no_min_p = |p: &[TokenId]| sampled(p, 10, SamplingParams { temperature: 0.7, seed: 6, ..SamplingParams::greedy() });
+    let hot = |p: &[TokenId]| sampled(p, 10, SamplingParams { temperature: 1.3, min_p: 0.01, seed: 6, ..SamplingParams::greedy() });
     let with_logprobs = |p: &[TokenId]| GenerateRequest { logprobs: Some(1), ..fixed(p, 10) };
     let (host, greedy_full, screened) = site(false, &greedy);
     assert_eq!((host, screened), (0, 0));
     let (host, greedy_screened, screened) = site(true, &greedy);
     assert_eq!((host, screened), (0, 9), "every step but the first token, which the prefill's full head serves");
     assert_eq!(greedy_screened, greedy_full);
-    // Non-greedy sampling needs the screen's candidates to run in the graph.
-    let (host, warm_host, screened) = site(false, &warm);
-    assert_eq!((host, screened), (10, 0));
+    // Non-greedy sampling runs in the graph from either head.
+    let (host, warm_full, screened) = site(false, &warm);
+    assert_eq!((host, screened), (0, 0), "K14 draws from the full head's logits");
     let (host, warm_graph, screened) = site(true, &warm);
-    assert_eq!((host, screened), (1, 9), "K14 draws from candidates: the first token is the host's");
+    assert_eq!((host, screened), (0, 9), "K14 draws from the candidates, and the first token from the prefill's logits");
+    assert_eq!(warm_graph, warm_full);
+    // The same parameters on the host (logprobs put them there): the same tokens.
+    let (host, warm_host, screened) = site(true, &warm_with_logprobs);
+    assert_eq!((host, screened), (10, 0));
     assert_eq!(warm_graph, warm_host, "the same token from the same distribution and seed on both sites");
     assert_ne!(warm_graph, greedy_full);
-    for req in [&no_min_p as &dyn Fn(&[TokenId]) -> GenerateRequest, &with_logprobs] {
+    for req in [&no_min_p as &dyn Fn(&[TokenId]) -> GenerateRequest, &hot, &with_logprobs] {
         let (host, _, screened) = site(true, req);
         assert_eq!((host, screened), (10, 0), "the host sampler reads the full head's logits");
+    }
+}
+
+/// H-8: a draw of K14 that keeps more tokens than its working set holds is the host's for that
+/// step — the first token included, with and without drafts — and the tokens are those of a
+/// run in which every draw fits; what the redone steps left in the slot is what that run leaves.
+#[test]
+fn h8_a_draw_that_overflows_k14_is_redone_on_the_host() {
+    use sparkplug_core::backend::{SpkSampleArgs, SPK_SV_SAMPLE};
+    use sparkplug_core::telemetry::HeadFallback;
+    let warm = |p: &[TokenId], n: u32| sampled(p, n, SamplingParams { temperature: 0.9, min_p: 0.005, top_p: 0.97, seed: 11, ..SamplingParams::greedy() });
+    let plain = rig();
+    let prompt = long_prompt(&plain, 30);
+    let want = emitted_tokens(&plain.run(warm(&prompt, 61)));
+    assert_eq!(plain.engine.telemetry().sampler_steps(true), 0, "K14 drew every token");
+    // A working set of one token overflows whenever `min_p` keeps two: at every draw, or at
+    // every third launch that samples.
+    let narrow = |every: u32| -> sparkplug_core::testing::SampleRewrite {
+        let mut launches = 0;
+        Box::new(move |a: SpkSampleArgs| {
+            launches += u32::from(a.ops & SPK_SV_SAMPLE != 0);
+            if a.ops & SPK_SV_SAMPLE != 0 && launches % every == 0 {
+                SpkSampleArgs { cap: 1, ..a }
+            } else {
+                a
+            }
+        })
+    };
+    for every in [1, 3] {
+        let r = rig_with(RigOptions { rewrite_sample: Some(narrow(every)), ..Default::default() });
+        assert_eq!(emitted_tokens(&r.run(warm(&prompt, 61))), want, "every {every}");
+        let tel = r.engine.telemetry();
+        let redone = tel.head_fallbacks(HeadFallback::Overflow);
+        assert!(if every == 1 { redone > 50 } else { (10..30).contains(&redone) }, "every {every}: {redone} steps redone");
+        assert_eq!((tel.sampler_steps(true), tel.sampler_steps(false)), (redone, 61 - redone), "every {every}");
+        // A greedy request never overflows: K14 keeps nothing but the best token.
+        assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 20))), emitted_tokens(&plain.run(fixed(&prompt, 20))));
+        assert_eq!(tel.head_fallbacks(HeadFallback::Overflow), redone);
+    }
+    // Under speculation the host's tokens are verified against the drafts and the drafter runs
+    // again from them: the tokens and the slot of a run whose draws all fit. (The script hands
+    // a redone step the next entry of its pattern, so the windows are compared where every
+    // draft is right.)
+    let patterns: [&[[Draft; 2]]; 3] = [ALL_RIGHT, MIXED, &[[Natural, Natural]]];
+    for pattern in patterns {
+        let state = |rewrite: Option<sparkplug_core::testing::SampleRewrite>| {
+            let (r, script) = scripted_rig(2, RigOptions { rewrite_sample: rewrite, ..Default::default() });
+            script.set(prompt.len(), &want, pattern);
+            let ev = r.run(warm(&prompt, 61));
+            assert_eq!(emitted_tokens(&ev), want, "{pattern:?}");
+            let (ctl, view) = (r.ctl(&script), r.slot_view(&script));
+            let n = ctl.context_len;
+            assert_eq!(n as usize, prompt.len() + 60);
+            let ring = r.backend.read_bytes(view.ring + ctl.ring_base as u64 * r.recurrent_bytes, r.recurrent_bytes as usize);
+            ((r.kv(&view, 0, n), r.kv(&view, 1, n), ring), step_sizes(&ev), r.engine.telemetry().head_fallbacks(HeadFallback::Overflow))
+        };
+        let (reference, windows, redone) = state(None);
+        assert_eq!(redone, 0);
+        for every in [1, 2] {
+            let (got, steps, redone) = state(Some(narrow(every)));
+            assert!(redone > 5, "{pattern:?}, every {every}: {redone} steps redone");
+            assert!(got == reference, "{pattern:?}, every {every}");
+            assert!(pattern != ALL_RIGHT || steps == windows, "every {every}: {steps:?}");
+        }
     }
 }

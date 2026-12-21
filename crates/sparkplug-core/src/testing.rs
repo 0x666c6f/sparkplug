@@ -82,19 +82,29 @@ impl Gate {
 /// launch wrote (a draft, say) before the next launch reads it.
 pub type AfterLaunch = Box<dyn FnMut(&KernelCall<'_>, &mut dyn Backend) + Send>;
 
+/// The arguments a K14 launch runs with, from those the program emitted: a test narrows K14's
+/// working set (`cap`) to make a draw overflow.
+pub type SampleRewrite = Box<dyn FnMut(SpkSampleArgs) -> SpkSampleArgs + Send>;
+
 /// Wraps a backend: pauses at launches matching `pause_on`, fails launches matching `fail_on`,
-/// and hands every launch that ran to `after`.
+/// runs K14 with the arguments `rewrite_sample` returns, and hands every launch that ran to
+/// `after`.
 pub struct InterposedBackend<B: Backend> {
     pub inner: B,
     pub gate: Gate,
     pause_on: Option<CallFilter>,
     fail_on: Option<CallFilter>,
     after: Option<AfterLaunch>,
+    rewrite_sample: Option<SampleRewrite>,
 }
 
 impl<B: Backend> InterposedBackend<B> {
     pub fn new(inner: B) -> Self {
-        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None, after: None }
+        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None, after: None, rewrite_sample: None }
+    }
+    pub fn rewrite_sample(mut self, f: SampleRewrite) -> Self {
+        self.rewrite_sample = Some(f);
+        self
     }
     pub fn pause_on(mut self, f: CallFilter) -> Self {
         self.pause_on = Some(f);
@@ -184,6 +194,14 @@ impl<B: Backend> Backend for InterposedBackend<B> {
                 self.gate.pass();
             }
         }
+        let rewritten = match (call, &mut self.rewrite_sample) {
+            (KernelCall::SampleVerify(a), Some(f)) => Some(f(**a)),
+            _ => None,
+        };
+        let call = match &rewritten {
+            Some(a) => &KernelCall::SampleVerify(a),
+            None => call,
+        };
         self.inner.launch(call)?;
         if let Some(f) = &mut self.after {
             f(call, &mut self.inner);

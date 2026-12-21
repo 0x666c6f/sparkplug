@@ -202,6 +202,7 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
             "gap_p99_ms",
             "gap_max_ms",
             "mean_a",
+            "host_steps",
             "cached",
             "tokens",
         ],
@@ -229,6 +230,7 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
             ms(p.gap.p99),
             ms(p.gap.max),
             p.mean_a.map_or("—".to_string(), |x| format!("{x:.2}")),
+            p.host_steps.map_or("—".to_string(), |x| x.to_string()),
             p.cached_tokens.to_string(),
             p.completion_tokens.to_string(),
         ]);
@@ -237,7 +239,7 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
             "prompt_tokens": p.prompt_tokens, "cached_tokens": p.cached_tokens, "completion_tokens": p.completion_tokens, "tokens_counted": p.counted,
             "ttft_ms": p.ttft_s * 1e3, "total_s": p.total_s, "tok_s_incl_ttft": p.tok_s_incl_ttft(), "decode_tok_s": p.decode_tok_s(),
             "mean_a": p.mean_a, "itl_us": p.itl.as_ref().map(target::quantiles_json), "event_gap_us": target::quantiles_json(&p.gap),
-            "prefill_s": p.prefill_s, "queue_wait_s": p.queue_wait_s,
+            "prefill_s": p.prefill_s, "queue_wait_s": p.queue_wait_s, "host_sampled_steps": p.host_steps,
         }));
     }
     s.tables.push(t);

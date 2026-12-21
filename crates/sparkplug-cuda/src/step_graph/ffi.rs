@@ -1,7 +1,7 @@
 //! The M2 entry points of `include/sparkplug_m2.h` and `M2Backend` for the CUDA backend
 //! (feature `cuda`).
 //!
-//! Additive like the header: `crate::ffi` keeps the 30 functions of seam S2, and the nine
+//! Additive like the header: `crate::ffi` keeps the 30 functions of seam S2, and the ten
 //! functions here are declared next to the Rust mirrors of their argument structs.
 #![allow(non_camel_case_types)]
 use sparkplug_core::backend::*;
@@ -22,6 +22,7 @@ unsafe extern "C" {
     pub fn spk_m2_router_latent(rt: *mut SpkRt, r: *const SpkRouterArgs, l: *const SpkLinearArgs) -> SpkStatus;
     pub fn spk_m2_dsa_select(rt: *mut SpkRt, a: *const SpkDsaIndexArgs, l: *const SpkLinearArgs) -> SpkStatus;
     pub fn spk_m2_experts_latent_up(rt: *mut SpkRt, e: *const SpkExpertArgs, l: *const SpkLinearArgs) -> SpkStatus;
+    pub fn spk_m2_sample_weights(rt: *mut SpkRt, logits: *const f32, weights: *mut f64, n: u32, temperature: f32, best: f32) -> SpkStatus;
 
     static spk_m2_abi_table_len: u64;
     static spk_m2_abi_table: [u64; 0];

@@ -617,6 +617,35 @@ launches only `VERIFY`, on the tokens the host wrote to `sampled` (without a dra
 as `NUMERIC_FAULT` in `flags_out`. The M1 device kernel keeps only the latter
 ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5).
 
+**As built (M2, device).** K14 draws on the device, from the candidates and from the full logits
+(`DeviceCaps.in_graph_stochastic` is true on CUDA), so the last row of the table above shrinks to:
+logprobs, logit bias, penalties, temperature > 1 and `min_p < 0.005`. The first token is K14's too.
+What makes that exact, not approximately equal to the host sampler ([M2_NOTES.md](M2_NOTES.md) §4):
+
+- *One `exp`.* The weights are `exp64(logit/T − best/T)`: the quotient and the difference in single
+  precision, then `numerics::exp64` — a fixed sequence of IEEE-754 double operations (`k = ⌊x/ln 2 + ½⌋`,
+  a two-part reduction, the Taylor polynomial of degree 13 by Horner's rule, two exact scalings) that
+  the host sampler, the reference K14 and `k14_sample.cu` all run, the kernel with `__dmul_rn` /
+  `__dadd_rn` / `__dsub_rn` / `__fdiv_rn` / `__fsub_rn` so that nvcc fuses nothing. A library `exp`
+  differs between the host and the device in the last place now and then; a sampler that compares sums
+  of weights must not. `tests/sample.rs` compares 5 million weights bit for bit.
+- *One kept set.* `min_p` keeps the tokens with `w ≥ min_p` (a filter, on every site). The kernel
+  compacts them into shared memory with an atomic counter, in no particular order, then ranks them by
+  (logit descending, id ascending): a total order, so the list is the reference's sorted one. Tokens
+  with `logit/T − best/T < −8` weigh less than `e^-8 < 0.005 ≤ min_p` and are not weighed.
+- *One order of summation.* One thread adds the kept weights front to back in double precision for
+  `top_k`, `top_p` and the inverse-CDF draw, as `sampler::draw` does.
+
+Limits, the same on the reference backend so that the shadow backend compares `sampled` and the control
+block byte for byte: K14 draws at `0 < T ≤ 1` with `0.005 ≤ min_p ≤ 1` (anything else it is asked to
+draw is `NUMERIC_FAULT` on the device and `invalid` on the reference); a row of which `min_p` keeps
+more than `SPK_SV_KEEP_MAX = 2048` tokens (or more than `SpkSampleArgs.cap`, drawing from the logits
+with `cap ≠ 0`) takes the greedy token and sets `SCREEN_OVERFLOW`, and the engine samples that step on
+the host from the full logits — the path of a screen overflow, counted under the same
+`reason="overflow"`. Drawing from the logits K14 clears `SCREEN_OVERFLOW` first; a screened head's
+overflow stands. Since `Σp ≤ 1`, a row can keep more than 2,048 tokens only if its best token has
+`p < 1 / (2048 · min_p)` — under 10% at `min_p = 0.005`.
+
 ---
 
 ## 4. The decode step as a kernel program (c1)
