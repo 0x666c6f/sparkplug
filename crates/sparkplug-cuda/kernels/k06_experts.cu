@@ -27,10 +27,13 @@
  * different rows per lane and 16-column block and its B fragments from 8 rows of global memory per
  * MMA, which the memory system charges per request.
  *
- * W25 with one token in the window (decode at c1) takes `k_expert_line` instead: there every lane
- * of the template above reads one word of a different row per MMA, and the memory system charges
- * per request (M1_NOTES.md §5.2). The line kernel reads each code line once, as one coalesced
- * load, and no code moves between lanes — see its comment for how the tensor core is used.
+ * W25 over a decode window (at most kLineRows tokens: the sampled row and its drafts at c1) takes
+ * `k_expert_line` instead: there every lane of the template above reads one word of a different
+ * row per MMA, and the memory system charges per request (M1_NOTES.md §5.2). The line kernel reads
+ * each code line once, as one coalesced load, and no code moves between lanes — see its comment
+ * for how the tensor core is used. It works route by route, so a row of a window comes out bit
+ * for bit as it does alone: what makes K = 2 and K = 0 emit the same tokens (G-X1). An expert two
+ * rows of the window share is streamed once per route.
  */
 #include "common.cuh"
 
@@ -39,6 +42,7 @@ namespace {
 enum { X_W25 = 0, X_MXFP4 = 1 };
 
 constexpr uint32_t kAbsent = 0x7FC5A17Eu; /* a NaN payload no computation produces */
+constexpr uint32_t kLineRows = 4;         /* rows of a window `k_expert_line` takes: 1 + K */
 
 struct ExpP {
   const uint8_t* rec;      /* expert records */
@@ -550,7 +554,7 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
-/* W25, one token: a stage of an expert as whole lines.
+/* W25, a decode window: a stage of an expert as whole lines, one route at a time.
  *
  * A code line is 32 words; a word is 16 two-bit codes of one row, and four consecutive words are
  * one 64-column scale group, so a line is eight groups ("quads") in row-major order and lanes
@@ -610,8 +614,15 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
   const uint32_t q = lane >> 2, tq = lane & 3u;
   const bool diag = tq == (q >> 1);
   const uint32_t nl = RW * p.k / 512u; /* code lines of a warp's RW rows */
+  /* The items in as few rounds as the grid allows, and every round as wide as the others. With a
+   * stride of the grid the last round is whatever is left, and a few blocks streaming alone do
+   * not fill the memory system (M1_NOTES.md §5.2): three rows of eight routes took 225 µs with a
+   * last round of 192 of 480 blocks in W2, and take 211 µs as three rounds of 384. */
+  const uint32_t rounds = (total + gridDim.x - 1u) / gridDim.x;
+  const uint32_t active = rounds ? (total + rounds - 1u) / rounds : 0u;
+  if (blockIdx.x >= active) return;
 
-  for (uint32_t item = blockIdx.x; item < total; item += gridDim.x) {
+  for (uint32_t item = blockIdx.x; item < total; item += active) {
     uint32_t gi = 0, hi = size; /* pre[2·gi] ≤ item < pre[2·hi] */
     while (hi - gi > 1u) {
       const uint32_t mid = (gi + hi) / 2u;
@@ -628,19 +639,27 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
     if (e >= p.n_experts || t >= p.rows || s >= p.top_k) continue;
     const uint8_t* rec = p.rec + (uint64_t)e * p.stride;
     const uint64_t slot = (uint64_t)t * p.top_k + s;
+    const uint32_t r_a = sub * OUT + warp * RW;
+    const uint32_t* cl = (const uint32_t*)(rec + p.off_codes + (uint64_t)r_a * (p.k / 4u));
+    const uint32_t* sl = (const uint32_t*)(rec + p.off_scales + (uint64_t)r_a * G * 2u);
+    /* The warp's first code line and scale line are on their way while the block stages the
+     * activations, and each later line while the one before it is consumed: a line's arithmetic
+     * takes about as long as its load, and the two overlap only if the load is issued first. */
+    uint32_t wn = cl[lane], sn = sl[lane];
     const uint32_t* x32 = (const uint32_t*)(p.x + (STAGE == 1 ? (uint64_t)t : slot) * p.k);
     for (uint32_t i = tid; i < p.k / 2u; i += 128u) xs[(i & 7u) * kw + (i >> 3)] = x32[i];
     __syncthreads();
 
-    const uint32_t r_a = sub * OUT + warp * RW;
-    const uint32_t* cl = (const uint32_t*)(rec + p.off_codes + (uint64_t)r_a * (p.k / 4u));
-    const uint32_t* sl = (const uint32_t*)(rec + p.off_scales + (uint64_t)r_a * G * 2u);
     float* mine = rs + warp * RW;
     uint32_t sreg = 0u, g0 = 0u, row0 = 0u; /* the line's first quad is group g0 of row r_a + row0 */
     float acc0 = 0.0f, acc1 = 0.0f;         /* the lane's share of rows row0 and row0 + 1 */
     for (uint32_t li = 0; li < nl; li++) {
-      if ((li & 7u) == 0u) sreg = sl[(li >> 3) * 32u + lane];
-      const uint32_t w = cl[li * 32u + lane];
+      if ((li & 7u) == 0u) {
+        sreg = sn;
+        if (li + 8u < nl) sn = sl[((li >> 3) + 1u) * 32u + lane];
+      }
+      const uint32_t w = wn;
+      if (li + 1u < nl) wn = cl[(li + 1u) * 32u + lane];
       uint32_t gq = g0 + q, rq = row0;
       if (gq >= G) {
         gq -= G;
@@ -748,7 +767,9 @@ SpkStatus launch_stage(SpkRt* rt, const ExpP& p, const char* what) {
   const uint32_t cap = (uint32_t)rt->sm_count * 8u;
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
   const uint32_t smem = 4u * (256u + 4u * 32u * NB * 4u + CAP * 16u * TILES + 2u * (p.maxg + 1u));
-  spk_launch(rt, k_expert<FMT, STAGE, NB>, blocks, 128, smem, p);
+  /* Not a dependent launch, like the line stages below (the drafter's K08 runs here: a K = 2 step
+   * is 0.10 ms shorter for it). */
+  spk_launch_alone(rt, k_expert<FMT, STAGE, NB>, blocks, 128, smem, p);
   return spk_launched(rt, STAGE == 1 ? "expert W1" : "expert W2");
 }
 
@@ -762,7 +783,16 @@ SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
   const uint32_t by_smem = 100u * 1024u / (smem + 1024u);
   const uint32_t cap = (uint32_t)rt->sm_count * (by_smem < 12u ? (by_smem > 0u ? by_smem : 1u) : 12u);
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
-  spk_launch(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
+  /* A window of several rows is not a dependent launch (spk_launch_alone): its items take more
+   * than one round, W2 wants all ten of its blocks on every SM, and when they were placed while
+   * W1's were leaving, a window whose items filled the grid (ten routes a row) took 297 µs
+   * instead of 262 µs at three rows. Over a K = 2 step the two line stages are 0.16 ms shorter
+   * this way. One row is one round and stays dependent: placed early it saves 1.4 µs a call. */
+  if (p.rows > 1u) {
+    spk_launch_alone(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
+  } else {
+    spk_launch(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
+  }
   return spk_launched(rt, STAGE == 1 ? "expert W1 lines" : "expert W2 lines");
 }
 
@@ -854,7 +884,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what) {
   ExpP p1 = p, p2 = p;
   p1.n = nm, p1.k = kl, p1.off_codes = so[0], p1.off_scales = so[1], p1.x = (const uint16_t*)a->a;
   p2.n = kl, p2.k = nm, p2.off_codes = so[2], p2.off_scales = so[3], p2.x = (const uint16_t*)a->h;
-  if (FMT == X_W25 && a->rows == 1u && w25_lines_fit((uintptr_t)w.dev, record, so, nm, kl)) {
+  if (FMT == X_W25 && a->rows <= kLineRows && w25_lines_fit((uintptr_t)w.dev, record, so, nm, kl)) {
     SPK_TRY(launch_line<1>(rt, p1));
     SPK_TRY(launch_line<2>(rt, p2));
   } else if (a->rows <= 8u) {
@@ -867,19 +897,24 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what) {
     SPK_TRY((launch_stage<FMT, 1, 4>(rt, p1, what)));
     SPK_TRY((launch_stage<FMT, 2, 4>(rt, p2, what)));
   }
-  RedP r;
-  r.y = p.y;
-  r.out = (uint16_t*)a->out;
-  r.weight = (const uint16_t*)a->latent_norm_weight;
-  r.eps = a->eps;
-  r.k_lat = kl;
-  r.top_k = a->top_k;
-  r.skip_norm = norm ? 0u : 1u;
-  spk_launch(rt, k_expert_reduce, a->rows, 256, 4u * (kl + 8u), r);
-  return spk_launched(rt, "expert reduce_norm");
+  return spk_expert_reduce_launch(rt, a, kl);
 }
 
 }  // namespace
+
+/* Also the last stage of L2 (l2_sparse_w2.cu), which therefore reduces exactly as K08 does. */
+SpkStatus spk_expert_reduce_launch(SpkRt* rt, const SpkExpertArgs* a, uint32_t k_lat) {
+  RedP r;
+  r.y = (float*)a->y;
+  r.out = (uint16_t*)a->out;
+  r.weight = (const uint16_t*)a->latent_norm_weight;
+  r.eps = a->eps;
+  r.k_lat = k_lat;
+  r.top_k = a->top_k;
+  r.skip_norm = (a->flags & 1u) ? 1u : 0u;
+  spk_launch(rt, k_expert_reduce, a->rows, 256, 4u * (k_lat + 8u), r);
+  return spk_launched(rt, "expert reduce_norm");
+}
 
 extern "C" SpkStatus spk_k_w25_decode(SpkRt* rt, const SpkExpertArgs* a) {
   SPK_ARGS(rt, a, "K06");

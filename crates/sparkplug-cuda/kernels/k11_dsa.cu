@@ -75,8 +75,10 @@ struct DsaP {
   const uint16_t* x;        /* [rows, d] */
   const uint16_t* q_idx;    /* [rows, ih, idim] */
   const uint16_t* wkp;      /* BF16 [idim + ih, d] */
-  const uint16_t* q_norm;   /* weight[d] ‖ bias[d] */
-  const uint16_t* k_norm;   /* weight[idim] ‖ bias[idim] */
+  const uint16_t* q_norm;   /* weight[d] */
+  const uint16_t* k_norm;   /* weight[idim] */
+  const uint16_t* q_bias;   /* bias[d]: behind its weight, or d + idim after it (PACKED_NORMS) */
+  const uint16_t* k_bias;   /* bias[idim], likewise */
   float* head_w;            /* [rows, ih] */
   uint16_t* x_ln;           /* [rows, d] */
   int32_t* sel;             /* [rows, topk] */
@@ -90,7 +92,9 @@ struct DsaP {
   uint32_t span;           /* positions a scan block takes at a time */
 };
 
-__device__ __forceinline__ uint64_t dsa_base(const DsaP& p) { return p.from_ctl ? p.ctl->position : p.start_position; }
+/* The position of row 0: absolute, or an offset from the step's position (0 in the trunk, j − 1
+ * in the drafter's pass j). */
+__device__ __forceinline__ uint64_t dsa_base(const DsaP& p) { return p.from_ctl ? p.ctl->position + p.start_position : p.start_position; }
 
 /* K11 append, the indexer projection kw = wk_wp · x: grid (outputs / 8, rows of the group), one
  * warp per output. A lane owns elements 2l and 2l + 1 of every 64 — one u32 of the row's 128-byte
@@ -268,7 +272,7 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
   /* Phase C: the key before quantisation; x_ln. */
   float key = 0.0f;
   if (tid < p.idim)
-    key = __fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(kw[tid], stat[0]), stat[1]), bf16_to_f32(p.k_norm[tid])), bf16_to_f32(p.k_norm[p.idim + tid]));
+    key = __fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(kw[tid], stat[0]), stat[1]), bf16_to_f32(p.k_norm[tid])), bf16_to_f32(p.k_bias[tid]));
   {
     const float mk = warp_max(fabsf(key));
     if (lane == 0) red[warp][4] = mk;
@@ -279,7 +283,7 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
     const float rinv = 1.0f / sqrtf(__fadd_rn(xvar / (float)d, 1e-6f));
     uint16_t* o = p.x_ln + (uint64_t)r * d;
     for (uint32_t i = tid; i < d; i += 256u)
-      o[i] = f32_to_bf16(__fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(bf16_to_f32(xr[i]), xmean), rinv), bf16_to_f32(p.q_norm[i])), bf16_to_f32(p.q_norm[d + i])));
+      o[i] = f32_to_bf16(__fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(bf16_to_f32(xr[i]), xmean), rinv), bf16_to_f32(p.q_norm[i])), bf16_to_f32(p.q_bias[i])));
   }
   __syncthreads();
 
@@ -487,6 +491,7 @@ __global__ void __launch_bounds__(256) k_dsa_select(DsaP p) {
 /* ---- K12 ------------------------------------------------------------------------------------ */
 
 const uint32_t kChunk = 32;     /* selected positions per chunk: one line of `sel` */
+const uint32_t kSmqaDecodeRows = 4; /* rows of a window that are split over blocks like a single row */
 const uint32_t kSmqaHeads = 16; /* heads the register and shared-memory layouts of K12 hold */
 
 struct SmqaP {
@@ -1029,6 +1034,13 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
   p.wkp = (const uint16_t*)a->wk_wp.dev;
   p.q_norm = (const uint16_t*)a->q_norm;
   p.k_norm = (const uint16_t*)a->k_norm;
+  {
+    /* Resolved here: a kernel must not add a scaled parameter to a pointer parameter (common.cuh). */
+    const bool packed = (a->ops & SPK_DSA_PACKED_NORMS) != 0;
+    const uint64_t both = (uint64_t)a->wk_wp.k + a->idx_dim;
+    p.q_bias = p.q_norm ? p.q_norm + (packed ? both : (uint64_t)a->wk_wp.k) : nullptr;
+    p.k_bias = p.k_norm ? p.k_norm + (packed ? both : (uint64_t)a->idx_dim) : nullptr;
+  }
   p.head_w = (float*)a->head_w;
   p.x_ln = (uint16_t*)a->x_ln;
   p.sel = (int32_t*)a->sel;
@@ -1108,8 +1120,11 @@ extern "C" SpkStatus spk_k_smqa_attend(SpkRt* rt, const SpkSmqaArgs* a) {
   const uint32_t ng = (a->head_dim + 127u) / 128u, kvb = 2u * a->head_dim + 8u * ng;
   const uint32_t rows = commit ? 1u : a->rows, nchunks = (a->topk + kChunk - 1u) / kChunk;
   /* Blocks per row: what fills the device's block slots (two of these blocks fit an SM) and what
-   * `parts` holds. Many rows fill the device by themselves: one block each, no second launch. */
-  const uint32_t wide = (uint32_t)rt->sm_count * 2u / rows;
+   * `parts` holds. Many rows fill the device by themselves: one block each, no second launch.
+   * A decode window (the sampled row and up to kSmqaDecodeRows − 1 drafts) is split as one row is:
+   * the split is the order of a row's sums, and a row verified in a window has to come out as it
+   * does alone at K = 0 (G-X1). */
+  const uint32_t wide = (uint32_t)rt->sm_count * 2u / (rows <= kSmqaDecodeRows ? 1u : rows);
   uint32_t nblk = !a->parts ? 1u : (wide < nchunks ? wide : nchunks);
   while (nblk > 1u && (uint64_t)rows * smqa_row_floats(a->heads, a->head_dim, nblk) > a->parts_floats) nblk--;
   if (nblk < 1u) nblk = 1u;

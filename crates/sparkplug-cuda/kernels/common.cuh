@@ -118,7 +118,7 @@ __device__ __forceinline__ void spk_prefetch_l2(const void* base, uint64_t bytes
 }
 
 template <typename... KArgs, typename... Args>
-static inline void spk_launch(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
+static inline void spk_launch_as(SpkRt* rt, bool dependent, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
   cudaLaunchAttribute at[1];
   at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   at[0].val.programmaticStreamSerializationAllowed = 1;
@@ -128,8 +128,23 @@ static inline void spk_launch(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, di
   cfg.dynamicSmemBytes = smem;
   cfg.stream = rt->stream;
   cfg.attrs = at;
-  cfg.numAttrs = rt->pdl ? 1u : 0u;
+  cfg.numAttrs = (dependent && rt->pdl) ? 1u : 0u;
   (void)cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+}
+
+template <typename... KArgs, typename... Args>
+static inline void spk_launch(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
+  spk_launch_as(rt, true, kernel, grid, block, smem, std::forward<Args>(args)...);
+}
+
+/* The same without the attribute: the grid is placed once the grid before it has left the device,
+ * and spk_pdl_entry is a no-op in it. For a grid that is sized to fill every SM and whose blocks
+ * are not equal work (the expert stages: a persistent grid that pulls items). Placed early, into
+ * the slots the grid before it frees one by one, such a grid ran slower than placed on an empty
+ * device (M2_NOTES.md §7). */
+template <typename... KArgs, typename... Args>
+static inline void spk_launch_alone(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
+  spk_launch_as(rt, false, kernel, grid, block, smem, std::forward<Args>(args)...);
 }
 
 #define SPK_ARGS(rt, a, name)                                                          \
@@ -140,6 +155,12 @@ static inline void spk_launch(SpkRt* rt, void (*kernel)(KArgs...), dim3 grid, di
 
 /* The dense linear launch shared by K03, K04 and the full head of K13 (k03_linear.cu). */
 SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what);
+
+/* The last stage of K06–K08 (k06_experts.cu `k_expert_reduce`), shared with L2: zero-fills the
+ * slots of a->y still marked absent by the W1 stage, then, unless a->flags bit 0, writes
+ * a->out[row] = RMSNorm(Σ_slots y) with a->latent_norm_weight and a->eps; a->rows blocks. The
+ * caller has validated the arguments, and k_lat <= 8192. */
+SpkStatus spk_expert_reduce_launch(SpkRt* rt, const SpkExpertArgs* a, uint32_t k_lat);
 
 /* The arrays of a Groups record (geometry::GroupsLayout):
  * `i32 size; i32 expert[limit]; i32 count[limit]; i32 token[slots]; i32 slot[slots]; f32 weight[slots]`.

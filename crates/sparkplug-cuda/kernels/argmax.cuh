@@ -14,9 +14,10 @@ struct Pick {
 
 __device__ __forceinline__ Pick pick_better(Pick a, Pick b) { return (b.v > a.v || (b.v == a.v && b.id < a.id)) ? b : a; }
 
-/* Block-wide argmax of `n` candidates; every thread of the block must call it (it contains
- * barriers). `ids` == NULL means candidate i has id i. `red` is shared scratch for 32 picks. */
-__device__ __forceinline__ uint32_t block_argmax(const float* logits, const uint32_t* ids, uint32_t n, Pick* red) {
+/* Block-wide greedy pick of `n` candidates, with its logit; every thread of the block must call it
+ * (it contains barriers). `ids` == NULL means candidate i has id i. `red` is shared scratch for 32
+ * picks. */
+__device__ __forceinline__ Pick block_pick(const float* logits, const uint32_t* ids, uint32_t n, Pick* red) {
   Pick best = {-INFINITY, 0xFFFFFFFFu};
   for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
     const Pick c = {logits[i], ids ? ids[i] : i};
@@ -33,8 +34,12 @@ __device__ __forceinline__ uint32_t block_argmax(const float* logits, const uint
   Pick all = {-INFINITY, 0xFFFFFFFFu};
   for (uint32_t w = 0; w < (blockDim.x + 31u) / 32u; w++) all = pick_better(all, red[w]);
   __syncthreads();
-  const uint32_t first = ids ? ids[0] : 0u;
-  return (isnan(logits[0]) || all.id == 0xFFFFFFFFu) ? first : all.id;
+  const Pick first = {logits[0], ids ? ids[0] : 0u};
+  return (isnan(first.v) || all.id == 0xFFFFFFFFu) ? first : all;
+}
+
+__device__ __forceinline__ uint32_t block_argmax(const float* logits, const uint32_t* ids, uint32_t n, Pick* red) {
+  return block_pick(logits, ids, n, red).id;
 }
 
 #endif /* SPARKPLUG_ARGMAX_CUH */

@@ -36,11 +36,15 @@ pub fn head(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
         if a.q2_codes.dev == 0 || a.q2_params.dev == 0 {
             return invalid("Q2 screen requested without screen tensors");
         }
-        let codes = m.read(a.q2_codes.dev, a.q2_codes.bytes as usize)?;
-        let params = m.read(a.q2_params.dev, a.q2_params.bytes as usize)?;
-        let approx_w = q2_decode(&codes, &params, v, d);
+        // The screen's weights are a table of the artifact: decoded once while it is read-only.
+        let (codes, params) = (a.q2_codes, a.q2_params);
+        let approx_w = m.memo(&[(codes.dev, codes.bytes), (params.dev, params.bytes)], ((v as u64) << 32) | d as u64, |m| {
+            Ok(q2_decode(&m.read(codes.dev, codes.bytes as usize)?, &m.read(params.dev, params.bytes as usize)?, v, d))
+        })?;
         let cap = a.cap as usize;
         let mut ctl = read_ctl(m, a.ctl)?;
+        // The flag describes this step's screen: set or cleared here, kept by K14's verify.
+        ctl.flags_out &= !CTL_SCREEN_OVERFLOW;
         for &r in &rows {
             let x = m.bf16(a.x + (r * d * 2) as u64, d)?;
             let approx: Vec<f32> = (0..v).map(|i| approx_w[i * d..(i + 1) * d].iter().zip(&x).map(|(p, q)| p * q).sum()).collect();

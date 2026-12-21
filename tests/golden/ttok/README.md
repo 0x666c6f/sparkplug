@@ -74,4 +74,4 @@ The layout, rejection and mini-tokenizer tests need nothing but this directory. 
 model's tokenizer reads `SPARKPLUG_TEKKEN_JSON` or the local Hugging Face cache and is skipped, with
 a message, when the file is not there.
 
-Findings and the deliberate differences from the reference: `docs/TTOK_LONGCTX_NOTES.md`.
+Findings and the deliberate differences from the reference: `docs/M3_SERVER_NOTES.md` §3.3.

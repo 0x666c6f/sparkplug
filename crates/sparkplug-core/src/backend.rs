@@ -44,6 +44,10 @@ pub const SPK_RN_WRITE: u32 = 1;
 pub const SPK_RN_READ_A: u32 = 2;
 pub const SPK_RN_READ_B: u32 = 4;
 pub const SPK_RN_PLAIN: u32 = 8;
+/// M2, with `SPK_RN_PLAIN`: a second plain input (`update`) is normed with `weight_b` and the two
+/// normed rows are stored side by side, `out_a[r] = [norm_a(plain_in[r]) ‖ norm_b(update[r])]`
+/// (`2 · d_model` values per row): the input of the drafter's `eagle` projection in one launch.
+pub const SPK_RN_PAIR: u32 = 16;
 
 pub const SPK_EPI_NONE: u32 = 0;
 pub const SPK_EPI_CLAMPED_RELU2_BF16: u32 = 1;
@@ -55,6 +59,10 @@ pub const SPK_EPI_HALF: u32 = 5;
 
 pub const SPK_DSA_APPEND: u32 = 1;
 pub const SPK_DSA_TOPK: u32 = 2;
+/// M2, with `SPK_DSA_APPEND`: the two indexer norms are the rows of one `[2, d_model + idx_dim]`
+/// tensor (`MTP_IDX_NORMS`: the weights `q ‖ k`, then the biases `q ‖ k`). `q_norm` points at it
+/// and `k_norm` at its element `d_model`; each bias is `d_model + idx_dim` values after its weight.
+pub const SPK_DSA_PACKED_NORMS: u32 = 4;
 
 pub const SPK_HEAD_SCREEN: u32 = 1;
 pub const SPK_HEAD_RESCORE: u32 = 2;
@@ -63,6 +71,11 @@ pub const SPK_HEAD_ARGMAX: u32 = 8;
 
 pub const SPK_SV_SAMPLE: u32 = 1;
 pub const SPK_SV_VERIFY: u32 = 2;
+/// M2: the most tokens K14 keeps under `min_p` when it draws at a temperature above 0 — the
+/// working set of the device kernel. A row that keeps more takes the greedy token and sets
+/// `CTL_SCREEN_OVERFLOW`; the engine then samples the step on the host, which has no limit.
+/// `SpkSampleArgs.cap`, when K14 draws from the logits and it is not 0, lowers the limit.
+pub const SPK_SV_KEEP_MAX: u32 = 2048;
 
 /// `flags_out` bits of the step control block.
 pub const CTL_SCREEN_OVERFLOW: u32 = 1;
@@ -189,6 +202,14 @@ impl Default for SpkStepCtl {
 
 impl SpkStepCtl {
     pub const BYTES: usize = 512;
+    /// Byte offset of `commit_row`: where a launch reads the commit row as a row index (K01).
+    pub const COMMIT_ROW_OFFSET: u64 = std::mem::offset_of!(SpkStepCtl, commit_row) as u64;
+
+    /// Byte offset of `window_ids[i]`: where the draft head writes draft `i` (`i ≥ 1`) and where
+    /// the next draft pass reads it.
+    pub const fn window_id_offset(i: usize) -> u64 {
+        (std::mem::offset_of!(SpkStepCtl, window_ids) + 4 * i) as u64
+    }
 
     pub fn to_bytes(&self) -> [u8; 512] {
         let mut out = [0u8; 512];
@@ -595,6 +616,8 @@ pub struct SpkDsaIndexArgs {
     pub sel: Dev,
     pub ctl: Dev,
     pub slot: Dev,
+    /// Position of row 0 (`from_ctl == 0`). M2: with `from_ctl != 0` it is an offset added to
+    /// `ctl->position` (draft pass `j ≥ 1` runs at `position + j − 1`); the trunk passes 0.
     pub start_position: u64,
     pub ops: u32,
     pub rows: u32,
@@ -973,9 +996,15 @@ pub struct DeviceCaps {
     pub name: String,
     pub is_reference: bool,
     pub sm_count: u32,
-    /// K14 can sample at temperature > 0 on the device. When false the engine samples such
-    /// requests on the host from the full logits (M1: the CUDA K14 is greedy + verify).
+    /// K14 can sample at temperature > 0 on the device (from the screen's candidates and from
+    /// the full logits). When false the engine samples such requests on the host from the full
+    /// logits.
     pub in_graph_stochastic: bool,
+    /// The kernels run the MTP drafter's program (K02 `PAIR`, K11 with packed norms and a
+    /// position offset from the control block): steps may verify drafts (K > 0).
+    pub mtp_drafter: bool,
+    /// K13 screens with the Q2 head and rescores its candidates (`SPK_HEAD_SCREEN | SPK_HEAD_RESCORE`).
+    pub head_screen: bool,
 }
 
 /// The result of one streaming read of the residency probe (WEIGHT_FORMAT.md §7.3).

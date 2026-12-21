@@ -1,13 +1,26 @@
 //! K02 `resid_norm`: wide-residual write, read mix and RMSNorm, fused (CUDA_KERNELS.md K02).
 use super::common::{invalid, rms_norm};
 use super::Mem;
-use crate::backend::{SpkResidNormArgs, SPK_RN_PLAIN, SPK_RN_READ_A, SPK_RN_READ_B, SPK_RN_WRITE};
+use crate::backend::{SpkResidNormArgs, SPK_RN_PAIR, SPK_RN_PLAIN, SPK_RN_READ_A, SPK_RN_READ_B, SPK_RN_WRITE};
 use crate::error::BackendError;
 use crate::numerics::round_bf16;
 
 pub fn resid_norm(m: &mut Mem, a: &SpkResidNormArgs) -> Result<(), BackendError> {
     let (rows, d) = (a.rows as usize, a.d_model as usize);
     let rb = (d * 2) as u64;
+    if a.ops & SPK_RN_PAIR != 0 {
+        // Two plain inputs, each with its own RMSNorm, stored side by side (the `eagle` input).
+        if a.ops != SPK_RN_PLAIN | SPK_RN_PAIR {
+            return invalid("resid_norm: PAIR goes with PLAIN only");
+        }
+        let (wa, wb) = (m.bf16(a.weight_a, d)?, m.bf16(a.weight_b, d)?);
+        for r in 0..rows as u64 {
+            let mut out = rms_norm(&m.bf16(a.plain_in + r * rb, d)?, &wa, a.eps);
+            out.extend(rms_norm(&m.bf16(a.update + r * rb, d)?, &wb, a.eps));
+            m.put_bf16(a.out_a + r * 2 * rb, &out)?;
+        }
+        return Ok(());
+    }
     if a.ops & SPK_RN_PLAIN != 0 {
         let w = m.bf16(a.weight_a, d)?;
         for r in 0..rows as u64 {

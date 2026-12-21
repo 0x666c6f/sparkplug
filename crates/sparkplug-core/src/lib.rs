@@ -4,6 +4,7 @@
 //! This crate depends on no other sparkplug crate and on no CUDA symbol (ARCHITECTURE.md §1).
 pub mod arch;
 pub mod backend;
+pub mod chat;
 pub mod engine;
 pub mod error;
 pub mod geometry;

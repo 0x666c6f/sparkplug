@@ -241,6 +241,12 @@ _Avoid_: Q2 head, approximate head
 **Rescore**:
 Recomputing the exact INT4-g32 logits of the rows the Q2 screen kept.
 
+**Candidate**:
+A token the Q2 screen kept for a row: its exact logit is rescored and the token can be sampled.
+
+**Audit** (of the Q2 screen):
+Checking a screened step against the full LM head: whether the tokens emitted from the candidates are the tokens the full logits give.
+
 **Artifact**:
 One `.splug` file: a complete, self-describing, memory-mappable model for one architecture and one recipe.
 _Avoid_: checkpoint (that is the upstream SafeTensors input), model file, weights file, bundle
@@ -319,6 +325,9 @@ _Avoid_: speculative token, guess
 
 **Verification**:
 Deciding, row by row, whether the token sampled from the trunk's distribution equals the draft that was fed to the next row.
+
+**Commit row**:
+The last row of a window that verification keeps: the row whose sampled token is the step's last emitted token.
 
 **Acceptance rate**:
 Accepted drafts divided by proposed drafts.
@@ -417,6 +426,42 @@ The grid position a prefix hit resumes from: the latest GDP checkpoint not beyon
 
 **Tail recompute**:
 The tokens between the restore point and the end of the prompt, which must be prefilled again.
+
+**SSD prefix cache**:
+The persistent part of the prefix cache: prefix nodes kept on SSD so that a token prefix can be resumed after the process restarts.
+_Avoid_: disk cache, SSD cache, L2 cache, persistent KV cache
+
+**Prefix node**:
+The saved state of one checkpoint-grid position of one token prefix: its KV strip and, where the position is a restore point, its GDP checkpoint.
+_Avoid_: cache entry, page, tree node
+
+**KV strip**:
+The KV rows and indexer keys of the 64 positions between two consecutive checkpoint-grid positions, for every DSA mixer and the MTP drafter.
+_Avoid_: KV block (a block is a model block), KV page, chunk
+
+**Prefix key**:
+The name of a prefix node: a digest of its namespace and of the token prefix up to its position.
+_Avoid_: hash, cache key
+
+**Namespace**:
+Everything besides the token prefix that the bytes of a slot depend on — artifact, state geometry, backend, build and router configuration — reduced to one digest.
+_Avoid_: cache version, model key
+
+**Spill**:
+Copying the prefix nodes of a finished request from its slot to the SSD prefix cache.
+_Avoid_: flush, persist, write-back, checkpoint (as a verb)
+
+**SSD restore**:
+Resuming a request from prefix nodes of the SSD prefix cache instead of from a slot.
+_Avoid_: disk hit, L2 hit, reload
+
+**Log segment**:
+One append-only file of the SSD prefix cache, holding the records of prefix nodes.
+_Avoid_: section (that is a range of an artifact), data file, shard
+
+**Manifest**:
+The file that names every live record of the SSD prefix cache; a record it does not name does not exist.
+_Avoid_: index (the index is its in-RAM form), journal, catalog
 
 ---
 
@@ -528,7 +573,8 @@ _Avoid_: bit width, precision
 - "layer" is banned without qualification: say **sublayer** (checkpoint numbering, 0–71) or **block** (runtime numbering, 0–39). The MTP drafter's block is "block 40" only in baseline logs; we call it the **MTP block**.
 - "checkpoint" means the upstream SafeTensors distribution unless it is preceded by "GDP".
 - "Q2" always refers to the LM-head screen format; the 2-bit codes of W25 are "W25 codes".
-- "cache" alone is banned: say **prefix cache**, **KV arena**, **page cache** or **L2 cache**.
+- "cache" alone is banned: say **prefix cache**, **SSD prefix cache**, **KV arena**, **page cache** or **L2 cache**.
+- "segment" alone is banned: a range of an artifact is a **section**; a file of the SSD prefix cache is a **log segment**.
 - "stream" alone means a CUDA stream in runtime text and a residual stream in model text; qualify it wherever both appear.
 - "sequence" alone is a sequence of tokens; the unit of a trellis code is a **trellis sequence**, and its bits are a **bit stream**.
 - "depth" is never used for K: `params.json` has `mtp.depth = 3` while the baseline and sparkplug run K = 2.

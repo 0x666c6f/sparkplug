@@ -41,7 +41,7 @@ fn main() {
     }
     use sparkplug_core::backend as b;
     use sparkplug_core::weights::TensorFormat as f;
-    let constants: [(&str, i64); 50] = [
+    let constants: [(&str, i64); 53] = [
         ("SPK_ABI_VERSION", b::SPK_ABI_VERSION as i64),
         ("SPK_OK", b::SPK_OK as i64),
         ("SPK_E_CUDA", b::SPK_E_CUDA as i64),
@@ -66,6 +66,7 @@ fn main() {
         ("SPK_RN_READ_A", b::SPK_RN_READ_A as i64),
         ("SPK_RN_READ_B", b::SPK_RN_READ_B as i64),
         ("SPK_RN_PLAIN", b::SPK_RN_PLAIN as i64),
+        ("SPK_RN_PAIR", b::SPK_RN_PAIR as i64),
         ("SPK_EPI_NONE", b::SPK_EPI_NONE as i64),
         ("SPK_EPI_CLAMPED_RELU2_BF16", b::SPK_EPI_CLAMPED_RELU2_BF16 as i64),
         ("SPK_EPI_ADD_BF16", b::SPK_EPI_ADD_BF16 as i64),
@@ -74,12 +75,14 @@ fn main() {
         ("SPK_EPI_HALF", b::SPK_EPI_HALF as i64),
         ("SPK_DSA_APPEND", b::SPK_DSA_APPEND as i64),
         ("SPK_DSA_TOPK", b::SPK_DSA_TOPK as i64),
+        ("SPK_DSA_PACKED_NORMS", b::SPK_DSA_PACKED_NORMS as i64),
         ("SPK_HEAD_SCREEN", b::SPK_HEAD_SCREEN as i64),
         ("SPK_HEAD_RESCORE", b::SPK_HEAD_RESCORE as i64),
         ("SPK_HEAD_FULL", b::SPK_HEAD_FULL as i64),
         ("SPK_HEAD_ARGMAX", b::SPK_HEAD_ARGMAX as i64),
         ("SPK_SV_SAMPLE", b::SPK_SV_SAMPLE as i64),
         ("SPK_SV_VERIFY", b::SPK_SV_VERIFY as i64),
+        ("SPK_SV_KEEP_MAX", b::SPK_SV_KEEP_MAX as i64),
         ("SPK_CTL_SCREEN_OVERFLOW", b::CTL_SCREEN_OVERFLOW as i64),
         ("SPK_CTL_STOP_HIT", b::CTL_STOP_HIT as i64),
         ("SPK_CTL_NUMERIC_FAULT", b::CTL_NUMERIC_FAULT as i64),

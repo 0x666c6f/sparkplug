@@ -43,6 +43,8 @@ fn bench_decode_reports_mode_mean_a_and_event_gaps() {
         s(&f.artifact),
         "--suite",
         "decode",
+        "--mtp-k",
+        "0",
         "--max-tokens",
         "6",
         "--warm-passes",
@@ -115,7 +117,7 @@ fn bench_decode_reports_mode_mean_a_and_event_gaps() {
     }
 
     // The gates are judged only on the CUDA backend.
-    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "2", "--warm-passes", "1", "--gate"]);
+    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--mtp-k", "0", "--max-tokens", "2", "--warm-passes", "1", "--gate"]);
     assert_eq!(code(&o), 4, "{}", stderr(&o));
     assert!(stderr(&o).contains("judged on the CUDA backend only") && stderr(&o).contains("gate G-D0"), "{}", stderr(&o));
 }
@@ -288,13 +290,53 @@ fn bench_soak_at_max_concurrency_8_keeps_every_invariant_on_the_reference_backen
     assert_eq!(code(&bench(&f.artifact, "soak", &["--duration", "0"])), 2);
 }
 
+/// Without `--mtp-k 0` a bench speculates (K = 2 is the default): the mode says so and the gate is
+/// the K = 2 one.
+#[test]
+fn bench_decode_speculates_by_default() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("k2.json");
+    let o = bench(&f.artifact, "decode", &["--max-tokens", "6", "--warm-passes", "1", "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("mode speculative · k 2") && out.contains("gate G-D1"), "{out}");
+    let r = json(&report);
+    assert_eq!((r["mode"].as_str(), r["k"].as_u64()), (Some("speculative"), Some(2)));
+    assert_eq!(gate(&r, "G-D1")["verdict"], "not_judged");
+    assert!(r["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", r["mtp"]);
+}
+
+/// `--suite exactness` (G-X1): K = 2 against K = 0, token for token, on prompts from a file.
+#[test]
+fn bench_exactness_compares_k2_with_k0_token_for_token() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let (report, prompts) = (dir.path().join("x.json"), dir.path().join("prompts.txt"));
+    std::fs::write(&prompts, "The quick brown fox\n\nOnce upon a time there was\nOne two three four five six\n").unwrap();
+    let o = bench(&f.artifact, "exactness", &["--max-tokens", "24", "--prompt-file", s(&prompts), "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("suite exactness") && out.contains("K = 2 against K = 0") && out.contains("3 of 3 prompts identical"), "{out}");
+    let r = json(&report);
+    assert_eq!(r["suite"], "exactness");
+    assert_eq!((r["differing_prompts"].as_u64(), r["tokens_compared"].as_u64(), r["k"].as_u64()), (Some(0), Some(72), Some(2)));
+    assert_eq!(r["prompts"].as_array().unwrap().len(), 3);
+    assert!(r["prompts"].as_array().unwrap().iter().all(|p| p["identical"] == true && p["tokens"] == 24), "{}", r["prompts"]);
+    // Three prompts on the reference backend are not the gate's protocol: reported, not judged.
+    let g = gate(&r, "G-X1");
+    assert_eq!(g["verdict"], "not_judged");
+    // It compares two runs of one engine: there is nothing to compare over HTTP.
+    assert_eq!(code(&bench_url("http://127.0.0.1:1", "exactness", &[])), 2);
+}
+
 #[test]
 fn bench_all_runs_every_suite_into_one_report() {
     let dir = tempfile::tempdir().unwrap();
     let artifact = dir.path().join("all.splug");
     std::fs::copy(&fixture().artifact, &artifact).unwrap();
     let (report, md, trace) = (dir.path().join("all.json"), dir.path().join("all.md"), dir.path().join("all.jsonl"));
-    let flags = ["--passes", "1", "--max-tokens", "4", "--prefill-tokens", "64", "--duration", "2", "--max-concurrency", "2", "--no-cold-disk"];
+    let flags = ["--mtp-k", "0", "--passes", "1", "--max-tokens", "4", "--prefill-tokens", "64", "--duration", "2", "--max-concurrency", "2", "--no-cold-disk"];
     let mut with_reports = flags.to_vec();
     with_reports.extend(["--report", s(&report), "--report-md", s(&md), "--trace-out", s(&trace), "--gate"]);
     let o = bench(&artifact, "all", &with_reports);

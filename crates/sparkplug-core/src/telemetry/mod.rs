@@ -107,6 +107,28 @@ impl CacheOutcome {
     }
 }
 
+/// Why the tokens of a step K14 sampled were sampled again on the host from the full head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HeadFallback {
+    /// The screen kept more candidates than its cap, or K14's draw kept more tokens than its
+    /// working set holds (`SPK_SV_KEEP_MAX`).
+    Overflow = 0,
+    /// The audit found a token the full head does not sample.
+    Audit = 1,
+}
+
+impl HeadFallback {
+    pub const ALL: [HeadFallback; 2] = [HeadFallback::Overflow, HeadFallback::Audit];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            HeadFallback::Overflow => "overflow",
+            HeadFallback::Audit => "audit",
+        }
+    }
+}
+
 /// Drafted and accepted counts by draft position for one step of `k` drafts with `n_acc` accepted.
 pub fn mtp_observe(k: u8, n_acc: u8) -> ([u32; MTP_POSITIONS], [u32; MTP_POSITIONS]) {
     let (mut d, mut a) = ([0; MTP_POSITIONS], [0; MTP_POSITIONS]);
@@ -286,6 +308,8 @@ pub struct StateGauges {
     pub checkpoints: u64,
     pub checkpoint_count: u64,
     pub slots_leased: u64,
+    /// Retained checkpoints by why they are kept: tail, turn, anchor (they add up to `checkpoint_count`).
+    pub checkpoint_kinds: [u64; 3],
 }
 
 /// The telemetry of one engine. Shared (`Arc`) between the engine thread (writer) and readers.
@@ -316,7 +340,14 @@ pub struct Telemetry {
     decode_steps: AtomicU64,
     committed_tokens: AtomicU64,
     head_candidates: AtomicU64,
-    state: [AtomicU64; 6],
+    /// Tokens' heads: `[screen, full]`.
+    head_steps: [AtomicU64; 2],
+    head_fallbacks: [AtomicU64; 2],
+    head_audits: AtomicU64,
+    head_audit_disagreements: AtomicU64,
+    /// Sampling sites: `[graph, host]`.
+    sampler_steps: [AtomicU64; 2],
+    state: [AtomicU64; 9],
     records: OnceLock<Sender<RequestRecord>>,
     records_dropped: AtomicU64,
     /// Gauges the embedding binary sets at start-up (cold-start stages, weight bytes by tier).
@@ -369,6 +400,11 @@ impl Telemetry {
             decode_steps: AtomicU64::new(0),
             committed_tokens: AtomicU64::new(0),
             head_candidates: AtomicU64::new(0),
+            head_steps: Default::default(),
+            head_fallbacks: Default::default(),
+            head_audits: AtomicU64::new(0),
+            head_audit_disagreements: AtomicU64::new(0),
+            sampler_steps: Default::default(),
             state: Default::default(),
             records: OnceLock::new(),
             records_dropped: AtomicU64::new(0),
@@ -437,6 +473,36 @@ impl Telemetry {
         }
     }
 
+    /// The head that produced the tokens of a step (or the first token): the Q2 screen with its
+    /// exact rescore, or the full head.
+    pub fn head_step(&self, screened: bool) {
+        if self.enabled {
+            self.head_steps[!screened as usize].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// A screened step redone with the full head.
+    pub fn head_fallback(&self, reason: HeadFallback) {
+        if self.enabled {
+            self.head_fallbacks[reason as usize].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// A screened step checked against the full head.
+    pub fn head_audit(&self, disagreed: bool) {
+        if self.enabled {
+            self.head_audits.fetch_add(1, Relaxed);
+            self.head_audit_disagreements.fetch_add(disagreed as u64, Relaxed);
+        }
+    }
+
+    /// Where the tokens of a step (or the first token) were sampled.
+    pub fn sampler_step(&self, host: bool) {
+        if self.enabled {
+            self.sampler_steps[host as usize].fetch_add(1, Relaxed);
+        }
+    }
+
     /// One engine tick over `batch` decoding slots.
     pub fn batch(&self, start: Instant, dur: Duration, batch: u32, graph_batch: u32, k: u8) {
         if !self.enabled || batch == 0 {
@@ -480,14 +546,23 @@ impl Telemetry {
     }
 
     pub fn set_state(&self, g: StateGauges) {
-        for (slot, v) in self.state.iter().zip([g.kv_used, g.kv_reserved, g.ring, g.checkpoints, g.checkpoint_count, g.slots_leased]) {
+        let [tail, turn, anchor] = g.checkpoint_kinds;
+        for (slot, v) in self.state.iter().zip([g.kv_used, g.kv_reserved, g.ring, g.checkpoints, g.checkpoint_count, g.slots_leased, tail, turn, anchor]) {
             slot.store(v, Relaxed);
         }
     }
 
     pub fn state(&self) -> StateGauges {
         let s: Vec<u64> = self.state.iter().map(|x| x.load(Relaxed)).collect();
-        StateGauges { kv_used: s[0], kv_reserved: s[1], ring: s[2], checkpoints: s[3], checkpoint_count: s[4], slots_leased: s[5] }
+        StateGauges {
+            kv_used: s[0],
+            kv_reserved: s[1],
+            ring: s[2],
+            checkpoints: s[3],
+            checkpoint_count: s[4],
+            slots_leased: s[5],
+            checkpoint_kinds: [s[6], s[7], s[8]],
+        }
     }
 
     /// Connects the flight recorder's channel; only one recorder per engine.
@@ -535,6 +610,24 @@ impl Telemetry {
     }
     pub fn records_dropped(&self) -> u64 {
         self.records_dropped.load(Relaxed)
+    }
+    /// Steps (and first tokens) whose tokens came from the screened head, or from the full head.
+    pub fn head_steps(&self, screened: bool) -> u64 {
+        self.head_steps[!screened as usize].load(Relaxed)
+    }
+    pub fn head_fallbacks(&self, reason: HeadFallback) -> u64 {
+        self.head_fallbacks[reason as usize].load(Relaxed)
+    }
+    /// `(audited steps, those that disagreed with the full head)`.
+    pub fn head_audits(&self) -> (u64, u64) {
+        (self.head_audits.load(Relaxed), self.head_audit_disagreements.load(Relaxed))
+    }
+    pub fn head_candidates(&self) -> u64 {
+        self.head_candidates.load(Relaxed)
+    }
+    /// Steps (and first tokens) sampled on the host, or in the graph.
+    pub fn sampler_steps(&self, host: bool) -> u64 {
+        self.sampler_steps[host as usize].load(Relaxed)
     }
 
     /// Prometheus text exposition (format 0.0.4) of every series, `sparkplug_` prefixed.
@@ -602,9 +695,30 @@ impl Telemetry {
         );
         counter(
             out,
+            "head_steps_total",
+            "Steps by the head that produced their tokens.",
+            &[("{mode=\"screen\"}".into(), self.head_steps(true)), ("{mode=\"full\"}".into(), self.head_steps(false))],
+        );
+        counter(
+            out,
             "head_rescore_candidates_total",
             "Candidates the head screen sent to the exact rescore.",
             &[(String::new(), self.head_candidates.load(Relaxed))],
+        );
+        counter(
+            out,
+            "head_screen_fallback_total",
+            "Screened steps redone with the full head, by reason.",
+            &HeadFallback::ALL.map(|r| (format!("{{reason=\"{}\"}}", r.name()), self.head_fallbacks(r))),
+        );
+        let (audits, disagreements) = self.head_audits();
+        counter(out, "head_audits_total", "Screened steps checked against the full head.", &[(String::new(), audits)]);
+        counter(out, "head_audit_disagreements_total", "Audited steps whose tokens the full head does not sample.", &[(String::new(), disagreements)]);
+        counter(
+            out,
+            "sampler_steps_total",
+            "Steps by where their tokens were sampled.",
+            &[("{site=\"graph\"}".into(), self.sampler_steps(false)), ("{site=\"host\"}".into(), self.sampler_steps(true))],
         );
         let g = self.state();
         gauge(
@@ -618,7 +732,12 @@ impl Telemetry {
                 ("{kind=\"checkpoints\"}".into(), g.checkpoints.to_string()),
             ],
         );
-        gauge(out, "checkpoints", "Retained GDP checkpoints.", &[(String::new(), g.checkpoint_count.to_string())]);
+        gauge(
+            out,
+            "checkpoints",
+            "Retained GDP checkpoints by why they are kept.",
+            &["tail", "turn", "anchor"].map(|k| format!("{{kind=\"{k}\"}}")).into_iter().zip(g.checkpoint_kinds.map(|n| n.to_string())).collect::<Vec<_>>(),
+        );
         gauge(out, "slots_leased", "Slots held by active requests.", &[(String::new(), g.slots_leased.to_string())]);
         if let Some(m) = MemInfo::read() {
             gauge(

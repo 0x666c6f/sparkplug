@@ -480,3 +480,261 @@ fn graphs_record_without_executing_and_replay_on_demand() {
     assert_eq!(b.mem().f32s(y, 1).unwrap(), vec![4.0], "replay reads current data behind fixed pointers");
     assert_eq!(b.launch_counts()["K03"], 2);
 }
+
+// M2: the kernel operations the drafter's program and the screened head add.
+
+#[test]
+fn k02_pair_norms_two_plain_rows_side_by_side() {
+    let mut b = ReferenceBackend::new();
+    // Two rows of d = 2: embeddings e, hidden vectors h, each with its own RMSNorm weight.
+    let e = bf16_buf(&mut b, &[3., 4., 1., 0.]);
+    let h = bf16_buf(&mut b, &[0., 2., 6., 8.]);
+    let (we, wh) = (bf16_buf(&mut b, &[1., 2.]), bf16_buf(&mut b, &[0.5, 1.]));
+    let out = buf(&mut b, 2 * 4 * 2);
+    let a = SpkResidNormArgs {
+        plain_in: e,
+        update: h,
+        out_a: out,
+        weight_a: we,
+        weight_b: wh,
+        eps: 0.0,
+        ops: SPK_RN_PLAIN | SPK_RN_PAIR,
+        rows: 2,
+        d_model: 2,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::ResidNorm(&a)).unwrap();
+    // rms([3, 4]) = √12.5, rms([0, 2]) = √2, rms([1, 0]) = √0.5, rms([6, 8]) = √50.
+    let r = |x: f32, ms: f32, w: f32| crate::numerics::round_bf16(x / ms.sqrt() * w);
+    let want = [r(3., 12.5, 1.), r(4., 12.5, 2.), r(0., 2., 0.5), r(2., 2., 1.), r(1., 0.5, 1.), r(0., 0.5, 2.), r(6., 50., 0.5), r(8., 50., 1.)];
+    assert_eq!(b.mem().bf16(out, 8).unwrap(), want);
+    // PAIR is a mode of the plain norm: with the wide-residual operations it is refused.
+    assert!(b.launch(&KernelCall::ResidNorm(&SpkResidNormArgs { ops: SPK_RN_PAIR | SPK_RN_READ_A, ..a })).is_err());
+}
+
+/// One K11 append of one row, returning the KV row, the indexer key, `head_w` and `x_ln` it wrote.
+fn k11_append(b: &mut ReferenceBackend, at: u64, set: impl FnOnce(&mut ReferenceBackend, &mut SpkDsaIndexArgs)) -> (Vec<u8>, Vec<u8>, Vec<f32>, Vec<f32>) {
+    let (qh, hd, ih, idim, d) = (2usize, 32usize, 2usize, 16usize, 8usize);
+    let kvb = kv_row_bytes(hd as u32) as u64;
+    let (kv, ik) = (buf(b, 8 * kvb), buf(b, 8 * 20));
+    let mut sv = SpkSlotView { capacity_tokens: 8, kv_layers: 1, ..Default::default() };
+    (sv.kv_rows[0], sv.index_keys[0]) = (kv, ik);
+    let slot = buf(b, 288);
+    b.write(slot, &sv.to_bytes()).unwrap();
+    let qkv = bf16_buf(b, &(0..qh * hd + 2 * hd).map(|i| (i % 7) as f32 * 0.25 - 0.5).collect::<Vec<_>>());
+    let x = bf16_buf(b, &(0..d).map(|i| i as f32 * 0.25 - 1.0).collect::<Vec<_>>());
+    let wk_wp = bf16_weight(b, (idim + ih) as u32, d as u32, &(0..(idim + ih) * d).map(|i| (i % 5) as f32 * 0.125 - 0.25).collect::<Vec<_>>());
+    let (head_w, x_ln) = (buf(b, ih as u64 * 4), buf(b, d as u64 * 2));
+    let mut a = SpkDsaIndexArgs {
+        qkv,
+        x,
+        wk_wp,
+        head_w,
+        x_ln,
+        slot,
+        ops: SPK_DSA_APPEND,
+        rows: 1,
+        q_heads: qh as u32,
+        head_dim: hd as u32,
+        idx_heads: ih as u32,
+        idx_dim: idim as u32,
+        ..Default::default()
+    };
+    set(b, &mut a);
+    b.launch(&KernelCall::DsaIndex(&a)).unwrap();
+    let m = b.mem();
+    (m.read(kv + at * kvb, kvb as usize).unwrap(), m.read(ik + at * 20, 20).unwrap(), m.f32s(head_w, ih).unwrap(), m.bf16(x_ln, d).unwrap())
+}
+
+#[test]
+fn k11_packed_norms_and_an_offset_from_the_control_block_address_the_same_row() {
+    let (idim, d) = (16usize, 8usize);
+    let qw: Vec<f32> = (0..d).map(|i| 1.0 + i as f32 * 0.125).collect();
+    let qb: Vec<f32> = (0..d).map(|i| i as f32 * 0.25).collect();
+    let kw: Vec<f32> = (0..idim).map(|i| 0.5 + i as f32 * 0.0625).collect();
+    let kb: Vec<f32> = (0..idim).map(|i| -(i as f32) * 0.125).collect();
+    // The trunk's way: weight then bias per norm, row 0 at an absolute position.
+    let mut b = ReferenceBackend::new();
+    let trunk = k11_append(&mut b, 5, |b, a| {
+        a.q_norm = bf16_buf(b, &[qw.clone(), qb.clone()].concat());
+        a.k_norm = bf16_buf(b, &[kw.clone(), kb.clone()].concat());
+        a.start_position = 5;
+    });
+    // The drafter's way: one `[2, d + idim]` tensor, and the position as an offset from the
+    // control block's (draft pass j runs at `position + j − 1`).
+    let mut b = ReferenceBackend::new();
+    let drafter = k11_append(&mut b, 5, |b, a| {
+        let packed = bf16_buf(b, &[qw.clone(), kw.clone(), qb.clone(), kb.clone()].concat());
+        (a.q_norm, a.k_norm) = (packed, packed + d as u64 * 2);
+        a.ops |= SPK_DSA_PACKED_NORMS;
+        a.ctl = ctl_buf(b, &SpkStepCtl { position: 3, ..Default::default() });
+        (a.from_ctl, a.start_position) = (1, 2);
+    });
+    assert_eq!(drafter, trunk);
+    assert!(trunk.0.iter().any(|&x| x != 0) && trunk.1.iter().any(|&x| x != 0));
+    // The biases matter: without them the key and the indexer's query input differ.
+    let mut b = ReferenceBackend::new();
+    let unbiased = k11_append(&mut b, 5, |b, a| {
+        a.q_norm = bf16_buf(b, &[qw.clone(), vec![0.0; d]].concat());
+        a.k_norm = bf16_buf(b, &[kw.clone(), vec![0.0; idim]].concat());
+        a.start_position = 5;
+    });
+    assert_ne!(unbiased.1, trunk.1);
+    assert_ne!(unbiased.3, trunk.3);
+}
+
+#[test]
+fn k01_gathers_the_commit_row_of_scratch_rows() {
+    let mut b = ReferenceBackend::new();
+    // Three rows of d = 4 in scratch, described as a RAW_BF16 table; the id is the commit row.
+    let rows = bf16_weight(&mut b, 3, 4, &(0..12).map(|i| i as f32).collect::<Vec<_>>());
+    let ctl = ctl_buf(&mut b, &SpkStepCtl { commit_row: 2, ..Default::default() });
+    let out = buf(&mut b, 8);
+    let a = SpkEmbedGatherArgs { ctl, ids: ctl + SpkStepCtl::COMMIT_ROW_OFFSET, table: rows, streams: 0, plain: out, rows: 1, d_model: 4 };
+    b.launch(&KernelCall::EmbedGather(&a)).unwrap();
+    assert_eq!(b.mem().bf16(out, 4).unwrap(), vec![8., 9., 10., 11.]);
+    // A draft pass reads its token the same way, from the window the draft head wrote into.
+    let mut c = read_ctl(&b, ctl);
+    c.window_ids[2] = 1;
+    b.write(ctl, &c.to_bytes()).unwrap();
+    b.launch(&KernelCall::EmbedGather(&SpkEmbedGatherArgs { ids: ctl + SpkStepCtl::window_id_offset(2), ..a })).unwrap();
+    assert_eq!(b.mem().bf16(out, 4).unwrap(), vec![4., 5., 6., 7.]);
+}
+
+#[test]
+fn k13_draft_head_writes_its_draft_into_the_window() {
+    let mut b = ReferenceBackend::new();
+    let head = bf16_weight(&mut b, 3, 2, &[1., 0., 0., 1., 1., 1.]);
+    let x = bf16_buf(&mut b, &[-1., 2.]);
+    let shortlist = buf(&mut b, 12);
+    b.mem_mut().put_u32(shortlist, &[100, 200, 300]).unwrap();
+    let before = SpkStepCtl { position: 7, k_drafts: 2, flags_out: CTL_STOP_HIT, ..Default::default() };
+    let ctl = ctl_buf(&mut b, &before);
+    // No logits buffer and no control block: only the draft is written, at `window_ids[2]`.
+    let a = SpkHeadArgs {
+        head,
+        x,
+        shortlist,
+        argmax_out: ctl + SpkStepCtl::window_id_offset(2),
+        ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX,
+        rows: 1,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::HeadScreen(&a)).unwrap();
+    let c = read_ctl(&b, ctl);
+    assert_eq!(c.window_ids, [0, 0, 200, 0, 0, 0, 0, 0]);
+    assert_eq!((c.position, c.k_drafts, c.flags_out), (7, 2, CTL_STOP_HIT));
+    // Logits that are not numbers are no fault of the step: the draft is whatever the argmax is.
+    let nan = bf16_buf(&mut b, &[f32::NAN, 1.0]);
+    b.launch(&KernelCall::HeadScreen(&SpkHeadArgs { x: nan, ..a })).unwrap();
+    assert_eq!(read_ctl(&b, ctl).flags_out & CTL_NUMERIC_FAULT, 0);
+}
+
+/// A Q2 screen whose approximate row `r` is the constant `offsets[r]` (codes 0, so every weight
+/// is its row's offset): V = 16, d = 64.
+fn q2_constant_rows(b: &mut ReferenceBackend, offsets: &[f32; 16]) -> (SpkWeight, SpkWeight) {
+    let codes = buf(b, 64 * 4);
+    let mut params = vec![];
+    for &o in offsets {
+        params.extend(f32_to_f16_bytes(&[0.0, o]));
+    }
+    let p = buf(b, params.len() as u64);
+    b.write(p, &params).unwrap();
+    (SpkWeight { dev: codes, bytes: 256, ..Default::default() }, SpkWeight { dev: p, bytes: params.len() as u64, ..Default::default() })
+}
+
+#[test]
+fn k13_screen_keeps_the_margin_rescores_exactly_and_flags_an_overflow_per_step() {
+    let mut b = ReferenceBackend::new();
+    // x sums to 1, so the approximate logit of row r is its offset: 0, −1, …, −15.
+    let x = bf16_buf(&mut b, &[1.0 / 64.0; 64]);
+    let offsets: [f32; 16] = std::array::from_fn(|r| -(r as f32));
+    let (q2_codes, q2_params) = q2_constant_rows(&mut b, &offsets);
+    // The exact head disagrees with the screen about the order: row r scores r.
+    let exact: Vec<f32> = (0..16).flat_map(|r| vec![r as f32; 64]).collect();
+    let head = bf16_weight(&mut b, 16, 64, &exact);
+    let (cand_ids, cand_logits, logits) = (buf(&mut b, 8 * 4), buf(&mut b, 8 * 4), buf(&mut b, 16 * 4));
+    let ctl = ctl_buf(&mut b, &SpkStepCtl { flags_out: CTL_SCREEN_OVERFLOW, ..Default::default() });
+    let a = SpkHeadArgs {
+        head,
+        q2_codes,
+        q2_params,
+        x,
+        cand_ids,
+        cand_logits,
+        ctl,
+        margin: 2.5,
+        ops: SPK_HEAD_SCREEN | SPK_HEAD_RESCORE,
+        rows: 1,
+        cap: 4,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::HeadScreen(&a)).unwrap();
+    // Within 2.5 of the best approximate logit: rows 0, 1, 2, with their exact logits. The flag an
+    // earlier step left is cleared.
+    let c = read_ctl(&b, ctl);
+    assert_eq!((c.cand_count[0], c.flags_out & CTL_SCREEN_OVERFLOW), (3, 0));
+    assert_eq!(b.mem().u32s(cand_ids, 3).unwrap(), vec![0, 1, 2]);
+    assert_eq!(b.mem().f32s(cand_logits, 3).unwrap(), vec![0., 1., 2.]);
+    // K14 samples from the candidates: the best exact logit among them — not the full head's
+    // argmax (row 15), which this too-narrow margin screened out.
+    let sampled = buf(&mut b, 4);
+    let s = SpkSampleArgs {
+        ctl,
+        cand_ids,
+        cand_logits,
+        logits,
+        sampled,
+        ops: SPK_SV_SAMPLE | SPK_SV_VERIFY,
+        rows: 1,
+        cap: 4,
+        vocab: 16,
+        ring_entries: 4,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::SampleVerify(&s)).unwrap();
+    assert_eq!(read_ctl(&b, ctl).emit_ids[0], 2);
+    // `min_rank` keeps candidates whatever the margin; more than the cap is an overflow, which
+    // K14's verification leaves for the host to see.
+    b.launch(&KernelCall::HeadScreen(&SpkHeadArgs { min_rank: 6, ..a })).unwrap();
+    let c = read_ctl(&b, ctl);
+    assert_eq!((c.cand_count[0], c.flags_out & CTL_SCREEN_OVERFLOW), (4, CTL_SCREEN_OVERFLOW));
+    b.launch(&KernelCall::SampleVerify(&s)).unwrap();
+    let c = read_ctl(&b, ctl);
+    assert_eq!((c.emit_ids[0], c.flags_out & CTL_SCREEN_OVERFLOW), (3, CTL_SCREEN_OVERFLOW));
+    // The audit's head: the full logits next to the candidates, in one launch.
+    b.launch(&KernelCall::HeadScreen(&SpkHeadArgs { logits, ops: SPK_HEAD_FULL | SPK_HEAD_SCREEN | SPK_HEAD_RESCORE, ..a })).unwrap();
+    assert_eq!(b.mem().f32s(logits, 16).unwrap(), (0..16).map(|r| r as f32).collect::<Vec<_>>());
+    assert_eq!(read_ctl(&b, ctl).flags_out & CTL_SCREEN_OVERFLOW, 0);
+}
+
+#[test]
+fn k14_samples_a_window_then_verifies_it_in_a_later_launch() {
+    let mut b = ReferenceBackend::new();
+    // Three rows over a vocabulary of 4: argmax 1, 3, 0.
+    let logits = f32_buf(&mut b, &[0., 5., 1., 2., 0., 1., 2., 9., 7., 1., 2., 3.]);
+    let sampled = buf(&mut b, 12);
+    let mut before = SpkStepCtl { position: 20, context_len: 20, ring_base: 3, rows: 3, k_drafts: 2, ..Default::default() };
+    before.window_ids = [6, 1, 2, 0, 0, 0, 0, 0];
+    let ctl = ctl_buf(&mut b, &before);
+    let a = SpkSampleArgs { ctl, logits, sampled, ops: SPK_SV_SAMPLE, rows: 3, vocab: 4, ring_entries: 4, ..Default::default() };
+    b.launch(&KernelCall::SampleVerify(&a)).unwrap();
+    // Sampling writes the tokens and leaves the control block as it was: the drafter's window
+    // pass still finds the window's position.
+    assert_eq!(b.mem().u32s(sampled, 3).unwrap(), vec![1, 3, 0]);
+    assert_eq!(read_ctl(&b, ctl).to_bytes(), before.to_bytes());
+    // Verification: draft 1 was right, draft 2 (2 ≠ 3) was not — two tokens, commit row 1.
+    b.launch(&KernelCall::SampleVerify(&SpkSampleArgs { ops: SPK_SV_VERIFY, ..a })).unwrap();
+    let c = read_ctl(&b, ctl);
+    assert_eq!((c.n_acc, c.n_emit, c.commit_row, &c.emit_ids[..2]), (1, 2, 1, &[1u32, 3][..]));
+    assert_eq!((c.position, c.context_len, c.ring_base, c.prev_position, c.prev_ring_base), (22, 22, 1, 20, 3));
+    assert_eq!(c.window_ids[0], 3, "the next window starts from the last emitted token");
+    // The host sampler's path: its tokens, the same verification.
+    b.write(ctl, &before.to_bytes()).unwrap();
+    b.mem_mut().put_u32(sampled, &[1, 2, 2]).unwrap();
+    b.launch(&KernelCall::SampleVerify(&SpkSampleArgs { ops: SPK_SV_VERIFY, ..a })).unwrap();
+    let c = read_ctl(&b, ctl);
+    assert_eq!((c.n_acc, c.n_emit, c.position, c.ring_base, &c.emit_ids[..3]), (2, 3, 23, 2, &[1u32, 2, 2][..]));
+    // A window and its drafts have to agree.
+    assert!(b.launch(&KernelCall::SampleVerify(&SpkSampleArgs { ops: SPK_SV_VERIFY, rows: 2, ..a })).is_err());
+}

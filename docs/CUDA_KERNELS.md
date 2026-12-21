@@ -160,6 +160,12 @@ Times are `bytes ÷ bandwidth`, launch cost excluded, all `[ESTIMATE]`.
 | Bytes | 3 × 6,144 = 18,432 read; 55,296 written |
 | Notes | Rows are gathered, so the EMBED section is advised `MADV_RANDOM`. Prefill, M = 8,192: 50.3 MB read, 151.0 MB written. |
 
+**As built (M2, reference backend).** The drafter uses K01 in three more ways, all with `streams` null:
+the embeddings of the tokens K14 sampled (`ids` = the `sampled` buffer), of a draft (`ids` =
+`&ctl->window_ids[j]`), and as a plain row gather — `table` is a scratch buffer of M rows described as
+RAW_BF16 [M, d] and `ids` = `&ctl->commit_row`, which copies the commit row of that buffer into a one-row
+buffer ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.5).
+
 ### K02 `resid_norm`
 
 Realises every interaction with the wide residual `[WT:…/nvidia/wide_residual.py, model.py]`. One entry
@@ -195,6 +201,13 @@ two words instead of twelve columns. One block-wide reduction serves both reads.
 took 12.7 µs per launch in decode; this one takes 8.9 µs (with a sync each; an empty launch is 4.9 µs).
 The streams stay bit-identical to the reference; the order of the mean's sum depends on d only, so
 decode and prefill agree bit for bit. Requires an even `d_model` ≤ 8,192 and 4-byte aligned buffers.
+
+**As built (M2, reference backend).** A fifth operation, `PAIR` (`SPK_RN_PAIR = 16`, with `PLAIN`): a
+second plain input, `update`, is normed with `weight_b`, and the two normed rows are stored side by side,
+`out_a[r] = [norm_a(plain_in[r]) ‖ norm_b(update[r])]`, 2 · 3,072 values per row. It serves the drafter's
+two pairs: `[norm_e(embedding) ‖ norm_h(hidden)]`, the input of `eagle`, and
+`[ffn_norm(residual after attention) ‖ shortcut_moe_pre_norm(block input)]`, the two reads of its FFN.
+The M1 device kernel does not have it and ignores the bit ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5).
 
 ### K03 `linear_decode`
 
@@ -481,6 +494,13 @@ positions at a time; their key records are contiguous (33,792 B) and are copied 
 41 µs per launch at 6,000 positions where word loads per lane took 55 µs, and 0.30 s instead of 0.39 s
 for the scans of a 5,961-row prefill.
 
+**As built (M2, reference backend).** Two additions for the MTP block. (1) With `from_ctl != 0`,
+`start_position` is an offset added to `ctl->position`: the trunk passes 0, and the pass that makes draft
+`j ≥ 1` runs at `position + j − 1`. (2) `SPK_DSA_PACKED_NORMS = 4`, with the append: the two indexer
+norms come from the one `[2, 3200]` tensor `MTP_IDX_NORMS` (weights `q ‖ k`, then biases `q ‖ k`), so each
+bias is 3,200 values after its weight instead of directly behind it. The M1 device kernel ignores both
+([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5).
+
 Per token, per DSA mixer, the KV arena holds 528 + 132 = **660 B**; with 8 trunk DSA mixers and the MTP
 block, **5,940 B per token** (the baseline's packed row: 5,944 B per token slot `[STUDY §4.2]`).
 Indexer scan per step over the 8 trunk mixers: 5.9 MB at the bench prompt's 5,633 tokens; 138.4 MB at
@@ -543,6 +563,17 @@ finiteness check runs on 32 blocks per 262,144 logits (a single block read the m
 line per warp at a time: 101 µs; now 10.7 µs); the argmax keeps one block. K14 still scans the logits
 with one block (51 µs).
 
+**As built (M2, reference backend).** The step uses three forms. `SCREEN | RESCORE` (`min_rank` 16): the
+candidates of each row and their exact logits, `cand_count[r]` in the step control block, and
+`SCREEN_OVERFLOW` — cleared when a screen starts, set when a row keeps more than `cap` candidates (the
+list is then cut to `cap`), and kept by K14's verification, so it describes the step that just ran.
+`FULL | SCREEN | RESCORE` in one launch is the audit's head: the candidates for K14 and the full logits
+for the host to compare. `FULL` alone over the final hidden vectors the trunk left is the redo of a step
+whose screen overflowed. The draft head is `FULL | ARGMAX` on one row through the shortlist, without a
+control block, with `argmax_out = &ctl->window_ids[1 + j]`. The engine finishes a step whose screen
+overflowed, and a step whose audit disagreed, from the full logits on the host; both are counted in
+`sparkplug_head_screen_fallback_total` (`reason="overflow"`, `reason="audit"`).
+
 ### K14 `sample_verify`
 
 **`sample_rows`** — one token per row of the window, from the candidates (screen mode) or by argmax
@@ -575,6 +606,46 @@ that follow read the commit row from there.
 | Bytes | negligible |
 | Not in the graph | logprobs, logit bias, penalties, temperature > 1, `min_p < 0.005`, and sampling with temperature > 0 from full logits. These use the host sampler ([ARCHITECTURE.md](ARCHITECTURE.md) §3.5), which reads the FP32 logits in place from unified memory. |
 
+**As built (M2, reference backend).** (1) Step 2 of `sample_rows` is `sampler::sample_candidates`: with
+the candidates in order of logit and weights `w = exp((logit − logit_max) / T)`, `min_p` keeps
+`w ≥ min_p`, `top_k` the first k of those, and `top_p` the shortest prefix whose share of the *kept*
+weight reaches `top_p`; the draw is the inverse CDF over what is left. Every quantity after `min_p`
+depends on the kept candidates alone, so a candidate list that holds every token `min_p` keeps samples
+bit for bit what the full vocabulary samples. (2) A step with a drafter launches K14 twice, `SAMPLE`
+then `VERIFY`, with the drafter's pass over the window in between; a host-sampled step with a drafter
+launches only `VERIFY`, on the tokens the host wrote to `sampled` (without a drafter the host verifies). (3) Verification keeps `SCREEN_OVERFLOW` as well
+as `NUMERIC_FAULT` in `flags_out`. The M1 device kernel keeps only the latter
+([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5).
+
+**As built (M2, device).** K14 draws on the device, from the candidates and from the full logits
+(`DeviceCaps.in_graph_stochastic` is true on CUDA), so the last row of the table above shrinks to:
+logprobs, logit bias, penalties, temperature > 1 and `min_p < 0.005`. The first token is K14's too.
+What makes that exact, not approximately equal to the host sampler ([M2_NOTES.md](M2_NOTES.md) §4):
+
+- *One `exp`.* The weights are `exp64(logit/T − best/T)`: the quotient and the difference in single
+  precision, then `numerics::exp64` — a fixed sequence of IEEE-754 double operations (`k = ⌊x/ln 2 + ½⌋`,
+  a two-part reduction, the Taylor polynomial of degree 13 by Horner's rule, two exact scalings) that
+  the host sampler, the reference K14 and `k14_sample.cu` all run, the kernel with `__dmul_rn` /
+  `__dadd_rn` / `__dsub_rn` / `__fdiv_rn` / `__fsub_rn` so that nvcc fuses nothing. A library `exp`
+  differs between the host and the device in the last place now and then; a sampler that compares sums
+  of weights must not. `tests/sample.rs` compares 5 million weights bit for bit.
+- *One kept set.* `min_p` keeps the tokens with `w ≥ min_p` (a filter, on every site). The kernel
+  compacts them into shared memory with an atomic counter, in no particular order, then ranks them by
+  (logit descending, id ascending): a total order, so the list is the reference's sorted one. Tokens
+  with `logit/T − best/T < −8` weigh less than `e^-8 < 0.005 ≤ min_p` and are not weighed.
+- *One order of summation.* One thread adds the kept weights front to back in double precision for
+  `top_k`, `top_p` and the inverse-CDF draw, as `sampler::draw` does.
+
+Limits, the same on the reference backend so that the shadow backend compares `sampled` and the control
+block byte for byte: K14 draws at `0 < T ≤ 1` with `0.005 ≤ min_p ≤ 1` (anything else it is asked to
+draw is `NUMERIC_FAULT` on the device and `invalid` on the reference); a row of which `min_p` keeps
+more than `SPK_SV_KEEP_MAX = 2048` tokens (or more than `SpkSampleArgs.cap`, drawing from the logits
+with `cap ≠ 0`) takes the greedy token and sets `SCREEN_OVERFLOW`, and the engine samples that step on
+the host from the full logits — the path of a screen overflow, counted under the same
+`reason="overflow"`. Drawing from the logits K14 clears `SCREEN_OVERFLOW` first; a screened head's
+overflow stands. Since `Σp ≤ 1`, a row can keep more than 2,048 tokens only if its best token has
+`p < 1 / (2048 · min_p)` — under 10% at `min_p = 0.005`.
+
 ---
 
 ## 4. The decode step as a kernel program (c1)
@@ -595,6 +666,13 @@ GDP state update, KV gather, sampling — grows with B.
 | **Trunk step, K = 0** | | | **482** |
 | Draft step: K01, K02 (`norm_e`/`norm_h`), K03 (`eagle`), K02, K03 (`qkv`), K11 ×2 + K03 (`wq_b`), K12, K03 (`o_proj`), K02 (post-attention + shortcut), K05 ×2, K03 (`latent_down`), K08 ×2, K06 `w25_reduce_norm`, K03 (`latent_up`), K03 ×2 (shared), K02 (final), K13 `head_int4_full` | 22 | K | 22·K |
 | **Step, K = 2** | | | **526** |
+
+**As built (M2, reference backend).** In launcher calls the drafter's part of a step is 21 for the first
+draft and 19 for each further one, and K14 is two calls instead of one: K01, K02 (`PAIR`), K03 (`eagle`),
+K02, K03 (`qkv`), K11 append; K03 (`wq_b`), K11 top-k, K12, K03 (`o_proj`); K01 ×2 (the commit row, first
+draft only); K02 (`PAIR`), K05, K03 (`latent_down`), K08, K03 (`latent_up`), K03 ×2 (shared), K02 (final),
+K13. A step that only keeps the MTP block's KV rows runs the first six. The routed experts of the MTP
+block are one K08 call; the table above counts device kernels, of which a call may launch several.
 
 At 2.5 µs per launch: **1.32 ms** for K = 2, 1.21 ms for K = 0 `[ESTIMATE]`. Fusion candidates (lever L4)
 if the measured residual needs it: the router gate into a two-job launch with the latent projection

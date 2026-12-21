@@ -385,7 +385,8 @@ them changes a version 1 interface.
    checkpoints spill to a radix tree on SSD, keyed by the SHA-256 of the token prefix (and the artifact
    UUID), written append-only with checksums and an fsync'd index so a crash loses at most the last
    unsynced entries and never yields a wrong restore. A restart then serves repeat prompts at repeat TTFT
-   instead of cold prefill.
+   instead of cold prefill. Decided in [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md): hash-chained prefix
+   nodes, an append-only log behind an fsync'd manifest, LRU over restore points, spills at idle time.
 3. **Optional EXL3 half-bit quantization.** An EXL3-style trellis quantizer for the routed experts at
    fractional bit rates (≈ 0.5-bit steps), as an alternative recipe next to W25/INT4-g32/MXFP8. Optional,
    behind the same quality gates as L6–L8 (G-Q1, G-Q2); attention and latent projections stay at their

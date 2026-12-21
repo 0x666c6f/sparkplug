@@ -178,6 +178,12 @@ pub struct Pass {
     pub queue_wait_s: Option<f64>,
     /// False when a server sent no usage: the token counts are then the events seen.
     pub counted: bool,
+    /// Programs whose tokens the host sampled — a request K14 does not sample, or a step it
+    /// handed back (in-process only).
+    pub host_steps: Option<u64>,
+    /// Step graphs captured during the pass, the time their captures took (µs) and the programs
+    /// that ran as the replay of a graph (in-process only).
+    pub graphs: Option<(u64, u64, u64)>,
 }
 
 impl Pass {
@@ -217,6 +223,8 @@ pub fn sampling(temperature: f32, seed: u64) -> SamplingParams {
 /// One request through the in-process engine. `ignore_eos`: every pass emits exactly `max_tokens`.
 pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperature: f32, seed: u64) -> Result<Pass> {
     let req = GenerateRequest { ignore_eos: true, sampling: sampling(temperature, seed), ..GenerateRequest::greedy(prompt.to_vec(), max_tokens) };
+    let before = m.engine.stats();
+    let host_before = before.host_sampler_steps;
     let t0 = Instant::now();
     let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
     let (mut gaps, mut ttft, mut n, mut cached, mut fin) = (GapTracker::new(), None, 0u64, 0u32, None);
@@ -234,6 +242,7 @@ pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperatu
     }
     let total_s = t0.elapsed().as_secs_f64();
     let (reason, t) = fin.ok_or_else(|| Fail::new(DEVICE_FAULT, "the generation ended without a finish event"))?;
+    let after = m.engine.stats();
     Ok(Pass {
         prompt_tokens: prompt.len() as u64,
         cached_tokens: cached as u64,
@@ -254,6 +263,8 @@ pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperatu
         prefill_s: Some(t.prefill.as_secs_f64()),
         queue_wait_s: Some(t.queue_wait.as_secs_f64()),
         counted: true,
+        host_steps: Some(after.host_sampler_steps - host_before),
+        graphs: Some((after.step_graphs - before.step_graphs, after.graph_capture_us - before.graph_capture_us, after.graph_programs - before.graph_programs)),
     })
 }
 

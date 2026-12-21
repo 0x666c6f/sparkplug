@@ -16,6 +16,10 @@ pub mod ffi;
 #[cfg(feature = "cuda")]
 pub mod shadow;
 
+// M2 (additive): step graphs and the levers L1–L4. docs/M2_STEPGRAPH_NOTES.md.
+pub mod levers;
+pub mod step_graph;
+
 /// Whether this build links the CUDA kernels.
 pub const fn compiled_with_cuda() -> bool {
     cfg!(feature = "cuda")
@@ -182,6 +186,10 @@ impl sparkplug_core::backend::Backend for CudaBackend {
         Ok(())
     }
     fn begin_graph(&mut self) -> Result<(), BackendError> {
+        // Profiling synchronises after every launch, which a capture refuses.
+        if self.profile.is_some() {
+            return Err(BackendError::Unsupported("the profiling backend runs launch by launch".into()));
+        }
         self.inner.begin_graph()
     }
     fn end_graph(&mut self) -> Result<sparkplug_core::backend::GraphId, BackendError> {
@@ -229,6 +237,20 @@ impl CudaBackend {
     /// Blocks of the streaming probe's launch plan (0 = the default, 6 per SM).
     pub fn set_probe_blocks(&mut self, blocks: u32) {
         self.inner.probe_blocks = blocks;
+    }
+
+    /// The weights K14 gives the `n` f32 logits at `logits`, at `temperature` (> 0) and relative
+    /// to `best`: `n` f64 at `weights`, each `sampler::weight` of its logit bit for bit
+    /// (`spk_m2_sample_weights`; `tests/sample.rs` holds the device to that).
+    pub fn sample_weights(
+        &mut self,
+        logits: sparkplug_core::backend::Dev,
+        weights: sparkplug_core::backend::Dev,
+        n: u32,
+        temperature: f32,
+        best: f32,
+    ) -> Result<(), BackendError> {
+        self.inner.sample_weights(logits, weights, n, temperature, best)
     }
 }
 

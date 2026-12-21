@@ -1,9 +1,15 @@
 //! K14 `sample_verify`: in-graph sampling, verification and commit bookkeeping.
+//!
+//! Sampling: one token per row, from the candidates of a screened head or from the logits
+//! (`cand_ids == 0`), by `sampler::sample_candidates` — with the one limit a device kernel has:
+//! a row of which `min_p` keeps more than `SPK_SV_KEEP_MAX` tokens (or than `cap`, when it draws
+//! from the logits and `cap != 0`) takes the greedy token and sets `CTL_SCREEN_OVERFLOW`, and the
+//! engine samples that step on the host.
 use super::common::{invalid, read_ctl, write_ctl};
 use super::Mem;
-use crate::backend::{SpkSampleArgs, SPK_SV_SAMPLE, SPK_SV_VERIFY};
+use crate::backend::{SpkSampleArgs, CTL_SCREEN_OVERFLOW, SPK_SV_KEEP_MAX, SPK_SV_SAMPLE, SPK_SV_VERIFY};
 use crate::error::BackendError;
-use crate::sampler::{sample_candidates, verify_commit};
+use crate::sampler::{sample_bounded, verify_commit, SCREEN_MIN_P};
 
 pub fn sample_verify(m: &mut Mem, a: &SpkSampleArgs) -> Result<(), BackendError> {
     let mut ctl = read_ctl(m, a.ctl)?;
@@ -12,6 +18,14 @@ pub fn sample_verify(m: &mut Mem, a: &SpkSampleArgs) -> Result<(), BackendError>
         return invalid("sample_verify handles 1..=8 rows");
     }
     if a.ops & SPK_SV_SAMPLE != 0 {
+        if !(ctl.temperature == 0.0 || (ctl.temperature > 0.0 && ctl.temperature <= 1.0 && ctl.min_p >= SCREEN_MIN_P && ctl.min_p <= 1.0)) {
+            return invalid("K14 draws at 0 < temperature <= 1 with min_p >= 0.005 only");
+        }
+        // From the logits, K14 owns the overflow bit; a screened head's overflow stands.
+        if a.cand_ids == 0 {
+            ctl.flags_out &= !CTL_SCREEN_OVERFLOW;
+        }
+        let keep_max = if a.cand_ids == 0 && a.cap != 0 { a.cap.min(SPK_SV_KEEP_MAX) } else { SPK_SV_KEEP_MAX };
         let mut out = vec![];
         for r in 0..rows {
             let cands: Vec<(u32, f32)> = if a.cand_ids != 0 {
@@ -26,10 +40,17 @@ pub fn sample_verify(m: &mut Mem, a: &SpkSampleArgs) -> Result<(), BackendError>
             if cands.is_empty() {
                 return invalid("no candidates to sample from");
             }
-            let s = sample_candidates(&cands, ctl.temperature, ctl.top_k, ctl.top_p, ctl.min_p, ctl.request_seed, ctl.position + r as u64 + 1);
-            out.push(s.token);
+            let at = ctl.position + r as u64 + 1;
+            let (token, fits) = sample_bounded(cands.iter().copied(), &ctl, at, keep_max);
+            if !fits {
+                ctl.flags_out |= CTL_SCREEN_OVERFLOW;
+            }
+            out.push(token);
         }
         m.put_u32(a.sampled, &out)?;
+        if a.ops & SPK_SV_VERIFY == 0 {
+            write_ctl(m, a.ctl, &ctl)?;
+        }
     }
     if a.ops & SPK_SV_VERIFY != 0 {
         let sampled = m.u32s(a.sampled, rows)?;

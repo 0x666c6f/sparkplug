@@ -1,0 +1,814 @@
+//! A filesystem in memory that remembers what a power cut would keep.
+//!
+//! For every file it holds two contents: what the process sees, and what was durable at the last
+//! `sync_data`. For every directory it holds the entries as the process sees them and as they
+//! were at the last `sync_dir`, plus the operations in between, in order. A test schedules a
+//! crash at the n-th mutating operation; the store then sees every operation fail, and the test
+//! takes the [`CrashImage`] and materializes the filesystems a real crash could leave behind:
+//! unsynced bytes kept, dropped, torn block by block or replaced by noise, and unsynced directory
+//! operations kept, undone, or applied up to some point.
+//!
+//! Direct handles check what `O_DIRECT` demands (block-aligned offset, length and buffer), so the
+//! simulation also catches I/O the real drive would refuse.
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::format::BLOCK;
+use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
+
+const B: usize = BLOCK as usize;
+
+/// The kinds of mutating operation; each one is a crash point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    Create,
+    Write,
+    Sync,
+    SetLen,
+    Punch,
+    Rename,
+    Remove,
+    RemoveDir,
+    SyncDir,
+}
+
+/// What happens to bytes written since a file's last `sync_data` when the power goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsynced {
+    /// Everything written reached the drive.
+    Kept,
+    /// Nothing did: every file is as of its last `sync_data`.
+    Dropped,
+    /// Each changed block independently survived or did not; the length is anywhere in between.
+    Torn(u64),
+    /// As `Torn`, and a changed block may also hold garbage.
+    Noise(u64),
+}
+
+/// What happens to creations, renames and removals since a directory's last `sync_dir`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirOps {
+    Kept,
+    Undone,
+    /// The first operations, up to a point chosen from the seed, are kept.
+    Prefix(u64),
+}
+
+/// An error to inject: the `nth` next operation of `kind` on a path containing `path_contains`
+/// fails with `error` instead of happening.
+#[derive(Clone, Debug)]
+pub struct Fault {
+    pub kind: OpKind,
+    pub path_contains: String,
+    pub nth: u64,
+    pub error: io::ErrorKind,
+}
+
+#[derive(Clone)]
+struct FileObj {
+    data: Vec<u8>,
+    durable: Vec<u8>,
+    /// Per block: occupies storage (written and not punched).
+    alloc: Vec<bool>,
+    modified: u64,
+}
+
+impl FileObj {
+    fn allocated(&self) -> u64 {
+        self.alloc.iter().filter(|a| **a).count() as u64 * BLOCK
+    }
+
+    fn fit_alloc(&mut self) {
+        self.alloc.resize(self.data.len().div_ceil(B), false);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DirOp {
+    Create(PathBuf, usize),
+    Rename(PathBuf, PathBuf, usize),
+    Remove(PathBuf),
+}
+
+impl DirOp {
+    fn dir(&self) -> &Path {
+        let p = match self {
+            DirOp::Create(p, _) | DirOp::Remove(p) | DirOp::Rename(_, p, _) => p,
+        };
+        p.parent().unwrap_or(Path::new(""))
+    }
+
+    fn apply(&self, names: &mut BTreeMap<PathBuf, usize>) {
+        match self {
+            DirOp::Create(p, id) => {
+                names.insert(p.clone(), *id);
+            }
+            DirOp::Rename(from, to, id) => {
+                names.remove(from);
+                names.insert(to.clone(), *id);
+            }
+            DirOp::Remove(p) => {
+                names.remove(p);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Tree {
+    files: Vec<FileObj>,
+    names: BTreeMap<PathBuf, usize>,
+    durable_names: BTreeMap<PathBuf, usize>,
+    dirs: BTreeSet<PathBuf>,
+    /// Directory operations not yet covered by a `sync_dir`, oldest first.
+    journal: Vec<DirOp>,
+}
+
+struct Inner {
+    tree: Tree,
+    /// File ids with an exclusive lock, and the handle holding each.
+    locks: BTreeMap<usize, u64>,
+    next_handle: u64,
+    ops: u64,
+    trace: Vec<(OpKind, String)>,
+    crash_at: Option<u64>,
+    crashed: Option<CrashImage>,
+    faults: Vec<Fault>,
+    capacity: Option<u64>,
+    punch_supported: bool,
+    clock: u64,
+}
+
+/// The filesystem as a crash at one instant found it.
+#[derive(Clone)]
+pub struct CrashImage {
+    tree: Tree,
+    /// Mutating operations that had completed.
+    pub ops: u64,
+    /// The operation the crash prevented, if it was scheduled rather than taken with [`SimFs::image`].
+    pub interrupted: Option<(OpKind, String)>,
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            (self.next() >> 11) % n
+        }
+    }
+}
+
+impl CrashImage {
+    /// One filesystem this crash could have left, ready to be opened.
+    pub fn materialize(&self, bytes: Unsynced, dirs: DirOps) -> SimFs {
+        let mut names = match dirs {
+            DirOps::Kept => self.tree.names.clone(),
+            DirOps::Undone | DirOps::Prefix(_) => self.tree.durable_names.clone(),
+        };
+        if let DirOps::Prefix(seed) = dirs {
+            let keep = Rng::new(seed).below(self.tree.journal.len() as u64 + 1) as usize;
+            for op in &self.tree.journal[..keep] {
+                op.apply(&mut names);
+            }
+        }
+        let mut files = Vec::with_capacity(self.tree.files.len());
+        for (id, f) in self.tree.files.iter().enumerate() {
+            let content = match bytes {
+                Unsynced::Kept => f.data.clone(),
+                Unsynced::Dropped => f.durable.clone(),
+                Unsynced::Torn(seed) => tear(f, &mut Rng::new(seed ^ (id as u64) << 32), false),
+                Unsynced::Noise(seed) => tear(f, &mut Rng::new(seed ^ (id as u64) << 32), true),
+            };
+            let alloc = content.chunks(B).map(|b| b.iter().any(|&x| x != 0)).collect();
+            files.push(FileObj { durable: content.clone(), data: content, alloc, modified: f.modified });
+        }
+        let tree = Tree { files, durable_names: names.clone(), names, dirs: self.tree.dirs.clone(), journal: vec![] };
+        SimFs::from_tree(tree)
+    }
+
+    /// The crash states the recovery tests open: every combination of the deterministic choices,
+    /// and `random` seeded ones.
+    pub fn variants(&self, random: u64) -> Vec<(Unsynced, DirOps)> {
+        let mut v = vec![];
+        for b in [Unsynced::Kept, Unsynced::Dropped] {
+            for d in [DirOps::Kept, DirOps::Undone] {
+                v.push((b, d));
+            }
+        }
+        for s in 0..random {
+            let seed = self.ops.wrapping_mul(1_000_003).wrapping_add(s);
+            v.push((Unsynced::Torn(seed), DirOps::Kept));
+            v.push((Unsynced::Noise(seed), DirOps::Prefix(seed)));
+            v.push((Unsynced::Torn(seed), DirOps::Undone));
+        }
+        v
+    }
+}
+
+/// A file after a crash with some of its unsynced blocks lost.
+fn tear(f: &FileObj, rng: &mut Rng, noise: bool) -> Vec<u8> {
+    let (old, new) = (&f.durable, &f.data);
+    let (lo, hi) = (old.len().min(new.len()), old.len().max(new.len()));
+    let len = match rng.below(3) {
+        0 => old.len(),
+        1 => new.len(),
+        _ => (lo + rng.below((hi - lo) as u64 + 1) as usize).min(hi),
+    };
+    let block = |src: &Vec<u8>, i: usize| -> Vec<u8> {
+        let mut b = vec![0u8; B];
+        if i * B < src.len() {
+            let end = ((i + 1) * B).min(src.len());
+            b[..end - i * B].copy_from_slice(&src[i * B..end]);
+        }
+        b
+    };
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len.div_ceil(B) {
+        let (o, n) = (block(old, i), block(new, i));
+        let pick = if o == n {
+            o
+        } else {
+            match rng.below(if noise { 3 } else { 2 }) {
+                0 => o,
+                1 => n,
+                _ => (0..B).map(|_| rng.next() as u8).collect(),
+            }
+        };
+        out.extend_from_slice(&pick);
+    }
+    out.truncate(len);
+    out
+}
+
+/// The simulated filesystem. Clones share one state.
+#[derive(Clone)]
+pub struct SimFs {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Default for SimFs {
+    fn default() -> Self {
+        SimFs::new()
+    }
+}
+
+fn crashed() -> io::Error {
+    io::Error::other("simulated crash: the filesystem is gone")
+}
+
+impl SimFs {
+    pub fn new() -> SimFs {
+        SimFs::from_tree(Tree::default())
+    }
+
+    fn from_tree(tree: Tree) -> SimFs {
+        let inner = Inner {
+            tree,
+            locks: BTreeMap::new(),
+            next_handle: 1,
+            ops: 0,
+            trace: vec![],
+            crash_at: None,
+            crashed: None,
+            faults: vec![],
+            capacity: None,
+            punch_supported: true,
+            clock: 1,
+        };
+        SimFs { inner: Arc::new(Mutex::new(inner)) }
+    }
+
+    /// Crashes instead of executing the mutating operation number `op` (0-based, counted from now
+    /// on top of the operations already done).
+    pub fn crash_at(&self, op: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.crash_at = Some(g.ops + op);
+    }
+
+    /// Mutating operations executed so far.
+    pub fn ops(&self) -> u64 {
+        self.inner.lock().unwrap().ops
+    }
+
+    /// The executed mutating operations, in order.
+    pub fn trace(&self) -> Vec<(OpKind, String)> {
+        self.inner.lock().unwrap().trace.clone()
+    }
+
+    pub fn has_crashed(&self) -> bool {
+        self.inner.lock().unwrap().crashed.is_some()
+    }
+
+    /// The image of the scheduled crash, once it happened.
+    pub fn crash_image(&self) -> Option<CrashImage> {
+        self.inner.lock().unwrap().crashed.clone()
+    }
+
+    /// The image a crash at this instant would leave (the filesystem keeps running).
+    pub fn image(&self) -> CrashImage {
+        let g = self.inner.lock().unwrap();
+        CrashImage { tree: g.tree.clone(), ops: g.ops, interrupted: None }
+    }
+
+    pub fn inject(&self, fault: Fault) {
+        self.inner.lock().unwrap().faults.push(fault);
+    }
+
+    /// Total bytes the filesystem can hold; `free_bytes` is what is left of it.
+    pub fn set_capacity(&self, bytes: u64) {
+        self.inner.lock().unwrap().capacity = Some(bytes);
+    }
+
+    /// Whether `punch` works (a filesystem without hole punching answers `Ok(false)`).
+    pub fn set_punch_supported(&self, yes: bool) {
+        self.inner.lock().unwrap().punch_supported = yes;
+    }
+
+    /// The current bytes of a file (tests corrupt and inspect files through this and [`SimFs::overwrite`]).
+    pub fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
+        let g = self.inner.lock().unwrap();
+        g.tree.names.get(path).map(|&id| g.tree.files[id].data.clone())
+    }
+
+    /// Replaces a file's bytes behind the store's back, durably (bit rot, a lost write, an edit).
+    pub fn overwrite(&self, path: &Path, bytes: Vec<u8>) {
+        let mut g = self.inner.lock().unwrap();
+        let id = *g.tree.names.get(path).expect("overwrite of a file that does not exist");
+        let f = &mut g.tree.files[id];
+        f.alloc = bytes.chunks(B).map(|b| b.iter().any(|&x| x != 0)).collect();
+        f.durable = bytes.clone();
+        f.data = bytes;
+    }
+
+    /// Storage occupied by every file under `dir`.
+    pub fn allocated_under(&self, dir: &Path) -> u64 {
+        let g = self.inner.lock().unwrap();
+        g.tree.names.iter().filter(|(p, _)| p.starts_with(dir)).map(|(_, &id)| g.tree.files[id].allocated()).sum()
+    }
+}
+
+impl Inner {
+    /// Accounts for one mutating operation: the scheduled crash, an injected fault, or go ahead.
+    fn begin(&mut self, kind: OpKind, path: &Path) -> io::Result<()> {
+        if self.crashed.is_some() {
+            return Err(crashed());
+        }
+        let name = path.to_string_lossy().into_owned();
+        if self.crash_at == Some(self.ops) {
+            self.crashed = Some(CrashImage { tree: self.tree.clone(), ops: self.ops, interrupted: Some((kind, name)) });
+            return Err(crashed());
+        }
+        if let Some(i) = self.faults.iter().position(|f| f.kind == kind && name.contains(&f.path_contains)) {
+            if self.faults[i].nth == 0 {
+                let f = self.faults.remove(i);
+                return Err(io::Error::new(f.error, "injected fault"));
+            }
+            self.faults[i].nth -= 1;
+        }
+        self.ops += 1;
+        self.clock += 1;
+        self.trace.push((kind, name));
+        Ok(())
+    }
+
+    fn alive(&self) -> io::Result<()> {
+        if self.crashed.is_some() {
+            Err(crashed())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn path_of(&self, id: usize) -> PathBuf {
+        self.tree.names.iter().find(|(_, &i)| i == id).map(|(p, _)| p.clone()).unwrap_or_else(|| PathBuf::from(format!("<unlinked #{id}>")))
+    }
+}
+
+impl Vfs for SimFs {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.alive()?;
+        for a in dir.ancestors() {
+            if !a.as_os_str().is_empty() {
+                g.tree.dirs.insert(a.to_path_buf());
+            }
+        }
+        Ok(())
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<DirEntry>> {
+        let g = self.inner.lock().unwrap();
+        g.alive()?;
+        if !g.tree.dirs.contains(dir) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such directory"));
+        }
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let mut out: Vec<DirEntry> = g
+            .tree
+            .dirs
+            .iter()
+            .filter(|d| d.parent() == Some(dir))
+            .map(|d| DirEntry { name: name(d), is_dir: true, len: 0, allocated: 0, modified: 0 })
+            .collect();
+        for (p, &id) in g.tree.names.iter().filter(|(p, _)| p.parent() == Some(dir)) {
+            let f = &g.tree.files[id];
+            out.push(DirEntry { name: name(p), is_dir: false, len: f.data.len() as u64, allocated: f.allocated(), modified: f.modified });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    fn open(&self, path: &Path, opts: OpenOpts) -> io::Result<Arc<dyn VFile>> {
+        let mut g = self.inner.lock().unwrap();
+        g.alive()?;
+        let id = match g.tree.names.get(path) {
+            Some(&id) => id,
+            None if opts.create => {
+                if !path.parent().is_some_and(|d| g.tree.dirs.contains(d)) {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "no such directory"));
+                }
+                g.begin(OpKind::Create, path)?;
+                let id = g.tree.files.len();
+                let modified = g.clock;
+                g.tree.files.push(FileObj { data: vec![], durable: vec![], alloc: vec![], modified });
+                g.tree.names.insert(path.to_path_buf(), id);
+                g.tree.journal.push(DirOp::Create(path.to_path_buf(), id));
+                id
+            }
+            None => return Err(io::Error::new(io::ErrorKind::NotFound, "no such file")),
+        };
+        let handle = g.next_handle;
+        g.next_handle += 1;
+        Ok(Arc::new(SimFile { fs: self.inner.clone(), id, handle, direct: opts.direct, writable: opts.write }))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.alive()?;
+        let Some(&id) = g.tree.names.get(from) else { return Err(io::Error::new(io::ErrorKind::NotFound, "rename of a missing file")) };
+        g.begin(OpKind::Rename, to)?;
+        g.tree.names.remove(from);
+        g.tree.names.insert(to.to_path_buf(), id);
+        g.tree.journal.push(DirOp::Rename(from.to_path_buf(), to.to_path_buf(), id));
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.alive()?;
+        if !g.tree.names.contains_key(path) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "remove of a missing file"));
+        }
+        g.begin(OpKind::Remove, path)?;
+        g.tree.names.remove(path);
+        g.tree.journal.push(DirOp::Remove(path.to_path_buf()));
+        Ok(())
+    }
+
+    fn remove_dir(&self, dir: &Path) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.alive()?;
+        if g.tree.names.keys().any(|p| p.parent() == Some(dir)) || g.tree.dirs.iter().any(|d| d.parent() == Some(dir)) {
+            return Err(io::Error::new(io::ErrorKind::DirectoryNotEmpty, "directory not empty"));
+        }
+        g.begin(OpKind::RemoveDir, dir)?;
+        g.tree.dirs.remove(dir);
+        Ok(())
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.alive()?;
+        g.begin(OpKind::SyncDir, dir)?;
+        let t = &mut g.tree;
+        t.durable_names.retain(|p, _| p.parent() != Some(dir));
+        for (p, &id) in t.names.iter().filter(|(p, _)| p.parent() == Some(dir)) {
+            t.durable_names.insert(p.clone(), id);
+        }
+        t.journal.retain(|op| op.dir() != dir);
+        Ok(())
+    }
+
+    fn free_bytes(&self, _dir: &Path) -> io::Result<u64> {
+        let g = self.inner.lock().unwrap();
+        g.alive()?;
+        let used: u64 = g.tree.names.values().map(|&id| g.tree.files[id].allocated()).sum();
+        Ok(g.capacity.map_or(u64::MAX / 4, |c| c.saturating_sub(used)))
+    }
+}
+
+struct SimFile {
+    fs: Arc<Mutex<Inner>>,
+    id: usize,
+    handle: u64,
+    direct: bool,
+    writable: bool,
+}
+
+impl SimFile {
+    /// What `O_DIRECT` requires of a transfer.
+    fn check_direct(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        if self.direct && (offset % BLOCK != 0 || buf.len() % B != 0 || buf.as_ptr() as usize % B != 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "direct I/O needs a block-aligned offset, length and buffer"));
+        }
+        Ok(())
+    }
+}
+
+impl VFile for SimFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let g = self.fs.lock().unwrap();
+        g.alive()?;
+        self.check_direct(offset, buf)?;
+        let f = &g.tree.files[self.id];
+        let (start, end) = (offset as usize, offset as usize + buf.len());
+        if end > f.data.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the file"));
+        }
+        buf.copy_from_slice(&f.data[start..end]);
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut g = self.fs.lock().unwrap();
+        g.alive()?;
+        if !self.writable {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is not open for writing"));
+        }
+        self.check_direct(offset, data)?;
+        let path = g.path_of(self.id);
+        g.begin(OpKind::Write, &path)?;
+        let clock = g.clock;
+        let f = &mut g.tree.files[self.id];
+        let (start, end) = (offset as usize, offset as usize + data.len());
+        if f.data.len() < end {
+            f.data.resize(end, 0);
+        }
+        f.data[start..end].copy_from_slice(data);
+        f.fit_alloc();
+        f.alloc[start / B..end.div_ceil(B)].fill(true);
+        f.modified = clock;
+        Ok(())
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        let mut g = self.fs.lock().unwrap();
+        g.alive()?;
+        let path = g.path_of(self.id);
+        g.begin(OpKind::Sync, &path)?;
+        let f = &mut g.tree.files[self.id];
+        f.durable = f.data.clone();
+        Ok(())
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        let mut g = self.fs.lock().unwrap();
+        g.alive()?;
+        let path = g.path_of(self.id);
+        g.begin(OpKind::SetLen, &path)?;
+        let f = &mut g.tree.files[self.id];
+        f.data.resize(len as usize, 0);
+        f.fit_alloc();
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        let g = self.fs.lock().unwrap();
+        g.alive()?;
+        Ok(g.tree.files[self.id].data.len() as u64)
+    }
+
+    fn allocated(&self) -> io::Result<u64> {
+        let g = self.fs.lock().unwrap();
+        g.alive()?;
+        Ok(g.tree.files[self.id].allocated())
+    }
+
+    fn punch(&self, offset: u64, len: u64) -> io::Result<bool> {
+        let mut g = self.fs.lock().unwrap();
+        g.alive()?;
+        if !g.punch_supported {
+            return Ok(false);
+        }
+        let path = g.path_of(self.id);
+        g.begin(OpKind::Punch, &path)?;
+        let f = &mut g.tree.files[self.id];
+        let end = ((offset + len) as usize).min(f.data.len());
+        let start = (offset as usize).min(end);
+        f.data[start..end].fill(0);
+        // Only whole blocks return to the filesystem.
+        let (first, last) = (start.div_ceil(B), end / B);
+        if first < last {
+            f.alloc[first..last].fill(false);
+        }
+        Ok(true)
+    }
+
+    fn try_lock(&self) -> io::Result<bool> {
+        let mut g = self.fs.lock().unwrap();
+        g.alive()?;
+        match g.locks.get(&self.id) {
+            Some(&h) if h != self.handle => Ok(false),
+            _ => {
+                g.locks.insert(self.id, self.handle);
+                Ok(true)
+            }
+        }
+    }
+
+    fn drop_cache(&self, _offset: u64, _len: u64) {}
+
+    fn is_direct(&self) -> bool {
+        self.direct
+    }
+}
+
+impl Drop for SimFile {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.fs.lock() {
+            if g.locks.get(&self.id) == Some(&self.handle) {
+                g.locks.remove(&self.id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::AlignedBuf;
+
+    fn fs_with_dir() -> (SimFs, PathBuf) {
+        let fs = SimFs::new();
+        let dir = PathBuf::from("/c/ns");
+        fs.create_dir_all(&dir).unwrap();
+        (fs, dir)
+    }
+
+    #[test]
+    fn unsynced_bytes_survive_a_crash_only_if_kept() {
+        let (fs, dir) = fs_with_dir();
+        let f = fs.open(&dir.join("m"), OpenOpts::CREATE).unwrap();
+        f.write_at(0, b"durable!").unwrap();
+        f.sync_data().unwrap();
+        fs.sync_dir(&dir).unwrap();
+        f.write_at(8, b" volatile").unwrap();
+        let image = fs.image();
+        let kept = image.materialize(Unsynced::Kept, DirOps::Kept);
+        assert_eq!(kept.read_file(&dir.join("m")).unwrap(), b"durable! volatile");
+        let dropped = image.materialize(Unsynced::Dropped, DirOps::Kept);
+        assert_eq!(dropped.read_file(&dir.join("m")).unwrap(), b"durable!");
+        // The running filesystem is unaffected by taking an image.
+        assert_eq!(fs.read_file(&dir.join("m")).unwrap(), b"durable! volatile");
+    }
+
+    #[test]
+    fn a_file_whose_directory_entry_was_never_synced_can_vanish_and_a_removed_one_can_return() {
+        let (fs, dir) = fs_with_dir();
+        let old = fs.open(&dir.join("old"), OpenOpts::CREATE).unwrap();
+        old.write_at(0, b"old").unwrap();
+        old.sync_data().unwrap();
+        fs.sync_dir(&dir).unwrap();
+        let new = fs.open(&dir.join("new.tmp"), OpenOpts::CREATE).unwrap();
+        new.write_at(0, b"new").unwrap();
+        new.sync_data().unwrap();
+        fs.rename(&dir.join("new.tmp"), &dir.join("new")).unwrap();
+        fs.remove_file(&dir.join("old")).unwrap();
+        let image = fs.image();
+        let names = |fs: &SimFs| fs.list(&dir).unwrap().into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(&image.materialize(Unsynced::Kept, DirOps::Kept)), ["new"]);
+        let undone = image.materialize(Unsynced::Kept, DirOps::Undone);
+        assert_eq!(names(&undone), ["old"]);
+        assert_eq!(undone.read_file(&dir.join("old")).unwrap(), b"old");
+        // Some prefix of create, rename, remove: every seed gives one of the four consistent states.
+        let mut seen = BTreeSet::new();
+        for seed in 0..64 {
+            seen.insert(names(&image.materialize(Unsynced::Kept, DirOps::Prefix(seed))));
+        }
+        let want: BTreeSet<Vec<String>> =
+            [vec!["old"], vec!["new.tmp", "old"], vec!["new", "old"], vec!["new"]].iter().map(|v| v.iter().map(|s| s.to_string()).collect()).collect();
+        assert_eq!(seen, want);
+        // After sync_dir nothing can be undone.
+        fs.sync_dir(&dir).unwrap();
+        assert_eq!(names(&fs.image().materialize(Unsynced::Dropped, DirOps::Undone)), ["new"]);
+    }
+
+    #[test]
+    fn a_scheduled_crash_stops_the_operation_and_everything_after_it() {
+        let (fs, dir) = fs_with_dir();
+        let f = fs.open(&dir.join("a"), OpenOpts::CREATE).unwrap();
+        f.write_at(0, b"one").unwrap();
+        assert_eq!(fs.ops(), 2);
+        fs.crash_at(1);
+        f.write_at(3, b"two").unwrap();
+        assert!(f.write_at(6, b"three").is_err(), "the crash point");
+        assert!(fs.has_crashed());
+        assert!(f.read_at(0, &mut [0u8; 3]).is_err());
+        assert!(fs.open(&dir.join("a"), OpenOpts::READ).is_err());
+        assert!(fs.list(&dir).is_err());
+        let image = fs.crash_image().unwrap();
+        assert_eq!(image.ops, 3);
+        assert_eq!(image.interrupted.as_ref().unwrap().0, OpKind::Write);
+        let after = image.materialize(Unsynced::Kept, DirOps::Kept);
+        assert_eq!(after.read_file(&dir.join("a")).unwrap(), b"onetwo");
+        assert_eq!(fs.trace().len(), 3);
+    }
+
+    #[test]
+    fn torn_and_noisy_variants_are_deterministic_and_never_touch_synced_blocks() {
+        let (fs, dir) = fs_with_dir();
+        let f = fs.open(&dir.join("seg"), OpenOpts::CREATE.direct(true)).unwrap();
+        let mut a = AlignedBuf::new(4 * B);
+        a.fill(0x11);
+        f.write_at(0, &a).unwrap();
+        f.sync_data().unwrap();
+        fs.sync_dir(&dir).unwrap();
+        let mut b = AlignedBuf::new(8 * B);
+        b.fill(0x22);
+        f.write_at(4 * BLOCK, &b).unwrap();
+        let image = fs.image();
+        let mut lengths = BTreeSet::new();
+        for seed in 0..200 {
+            for bytes in [Unsynced::Torn(seed), Unsynced::Noise(seed)] {
+                let got = image.materialize(bytes, DirOps::Kept).read_file(&dir.join("seg")).unwrap();
+                assert_eq!(got, image.materialize(bytes, DirOps::Kept).read_file(&dir.join("seg")).unwrap(), "same seed, same file");
+                assert!(got.len() >= 4 * B && got.len() <= 12 * B);
+                assert!(got[..4 * B].iter().all(|&x| x == 0x11), "synced blocks are intact");
+                for blk in got[4 * B..].chunks(B) {
+                    let uniform = |v: u8| blk.iter().all(|&x| x == v);
+                    assert!(uniform(0x22) || uniform(0) || matches!(bytes, Unsynced::Noise(_)));
+                }
+                lengths.insert(got.len());
+            }
+        }
+        assert!(lengths.len() > 3, "the length is torn too");
+    }
+
+    #[test]
+    fn direct_handles_refuse_unaligned_transfers() {
+        let (fs, dir) = fs_with_dir();
+        let f = fs.open(&dir.join("seg"), OpenOpts::CREATE.direct(true)).unwrap();
+        let buf = AlignedBuf::new(2 * B);
+        assert!(f.write_at(0, &buf).is_ok());
+        assert!(f.write_at(512, &buf).is_err(), "offset");
+        assert!(f.write_at(0, &buf[..B + 1]).is_err(), "length");
+        assert!(f.write_at(0, &buf[1..B + 1]).is_err(), "buffer address");
+        let ro = fs.open(&dir.join("seg"), OpenOpts::READ).unwrap();
+        assert!(ro.write_at(0, b"x").is_err());
+    }
+
+    #[test]
+    fn punching_frees_whole_blocks_and_capacity_counts_what_is_allocated() {
+        let (fs, dir) = fs_with_dir();
+        fs.set_capacity(100 * BLOCK);
+        let f = fs.open(&dir.join("seg"), OpenOpts::CREATE).unwrap();
+        f.write_at(0, &vec![9u8; 10 * B]).unwrap();
+        assert_eq!(f.allocated().unwrap(), 10 * BLOCK);
+        assert_eq!(fs.free_bytes(&dir).unwrap(), 90 * BLOCK);
+        assert!(f.punch(2 * BLOCK, 3 * BLOCK).unwrap());
+        assert_eq!(f.allocated().unwrap(), 7 * BLOCK);
+        assert_eq!(f.size().unwrap(), 10 * BLOCK);
+        let mut r = vec![1u8; 3 * B];
+        f.read_at(2 * BLOCK, &mut r).unwrap();
+        assert!(r.iter().all(|&x| x == 0));
+        fs.set_punch_supported(false);
+        assert!(!f.punch(0, BLOCK).unwrap());
+        assert_eq!(f.allocated().unwrap(), 7 * BLOCK);
+        assert_eq!(fs.allocated_under(&dir), 7 * BLOCK);
+    }
+
+    #[test]
+    fn locks_exclude_other_handles_and_faults_fire_once() {
+        let (fs, dir) = fs_with_dir();
+        let a = fs.open(&dir.join("LOCK"), OpenOpts::CREATE).unwrap();
+        let b = fs.open(&dir.join("LOCK"), OpenOpts::CREATE).unwrap();
+        assert!(a.try_lock().unwrap());
+        assert!(a.try_lock().unwrap(), "re-locking one's own lock is fine");
+        assert!(!b.try_lock().unwrap());
+        drop(a);
+        assert!(b.try_lock().unwrap());
+
+        fs.inject(Fault { kind: OpKind::Sync, path_contains: "MAN".into(), nth: 1, error: io::ErrorKind::StorageFull });
+        let m = fs.open(&dir.join("MANIFEST-1"), OpenOpts::CREATE).unwrap();
+        assert!(m.sync_data().is_ok(), "the first matching operation passes");
+        assert!(b.sync_data().is_ok(), "other files are not affected");
+        assert_eq!(m.sync_data().unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(m.sync_data().is_ok(), "a fault fires once");
+    }
+}

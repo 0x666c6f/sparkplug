@@ -1,0 +1,17 @@
+[package]
+name = "sparkplug-ssd-cache"
+description = "The crash-safe persistent SSD prefix cache: prefix nodes in an append-only log behind an fsync'd manifest (ADR-008)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blake3 = { workspace = true, features = ["rayon"] }
+crc32c = { workspace = true }
+libc = { workspace = true }
+rayon = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -104,7 +104,14 @@ impl ReferenceBackend {
     pub fn new() -> Self {
         ReferenceBackend {
             mem: Mem::default(),
-            caps: DeviceCaps { name: "reference (CPU FP32)".into(), is_reference: true, sm_count: 0, in_graph_stochastic: true },
+            caps: DeviceCaps {
+                name: "reference (CPU FP32)".into(),
+                is_reference: true,
+                sm_count: 0,
+                in_graph_stochastic: true,
+                mtp_drafter: true,
+                head_screen: true,
+            },
             recording: None,
             graphs: vec![],
             launches: BTreeMap::new(),

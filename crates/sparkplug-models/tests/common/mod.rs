@@ -1,12 +1,15 @@
 //! A tiny-fixture engine rig for tests at seam S1: the real artifact, `MemStore`, the reference
 //! backend and the host state pool, with the backend and pool shared so a test can observe them.
 #![allow(dead_code)]
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use sparkplug_core::backend::{Backend, KernelCall};
-use sparkplug_core::engine::{emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, RouterConfig};
-use sparkplug_core::ids::{RecipeId, TokenId};
-use sparkplug_core::testing::{CallFilter, Gate, InterposedBackend, SharedBackend, SharedPool};
+use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX};
+use sparkplug_core::engine::{
+    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, Precapture, RouterConfig,
+};
+use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
+use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
 use sparkplug_format::{MemStore, Tekken};
@@ -32,8 +35,24 @@ pub struct RigOptions {
     pub max_concurrency: Option<u32>,
     /// `EngineConfig::telemetry.enabled` (default on).
     pub telemetry: bool,
+    /// `EngineConfig::default_k`: 0 here, so a test speculates only when it says so.
+    pub default_k: u8,
+    /// `EngineConfig::head`: the full head here, so a test screens only when it says so.
+    pub head: HeadConfig,
+    pub max_context: u32,
     pub pause_on: Option<CallFilter>,
     pub fail_on: Option<CallFilter>,
+    pub after: Option<AfterLaunch>,
+    pub rewrite_sample: Option<SampleRewrite>,
+    /// `EngineConfig::precapture`: step programs as replayed graphs (the default) or launch by
+    /// launch (`Precapture::None`).
+    pub precapture: Precapture,
+    /// The prefix cache: `PoolConfig::checkpoint_budget` (bytes), `turn_keep`, and the pool's
+    /// anchor spacing and in-place/fork threshold.
+    pub checkpoint_budget: u64,
+    pub turn_keep: u32,
+    pub anchor_interval: u32,
+    pub fork_threshold: f32,
 }
 
 impl Default for RigOptions {
@@ -44,8 +63,18 @@ impl Default for RigOptions {
             slots: 1,
             max_concurrency: None,
             telemetry: true,
+            default_k: 0,
+            head: HeadConfig { screen: false, ..Default::default() },
+            max_context: 1024,
             pause_on: None,
             fail_on: None,
+            after: None,
+            rewrite_sample: None,
+            precapture: Precapture::Default,
+            checkpoint_budget: 64 << 20,
+            turn_keep: 8,
+            anchor_interval: 4_096,
+            fork_threshold: 0.5,
         }
     }
 }
@@ -69,8 +98,8 @@ pub fn rig_with(o: RigOptions) -> Rig {
     let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
     let geom = arch.state_geometry();
     let mut shared = SharedBackend::new();
-    let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: 1024, checkpoint_budget: 64 << 20, turn_keep: 8 };
-    let pool = SharedPool::new(HostStatePool::new(geom, pool_cfg, &mut shared).unwrap());
+    let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
+    let pool = SharedPool::new(HostStatePool::new(geom, pool_cfg, &mut shared).unwrap().with_policy(o.anchor_interval, o.fork_threshold));
     let mut ib = InterposedBackend::new(shared.clone());
     if let Some(f) = o.pause_on {
         ib = ib.pause_on(f);
@@ -78,9 +107,23 @@ pub fn rig_with(o: RigOptions) -> Rig {
     if let Some(f) = o.fail_on {
         ib = ib.fail_on(f);
     }
+    if let Some(f) = o.after {
+        ib = ib.after(f);
+    }
+    if let Some(f) = o.rewrite_sample {
+        ib = ib.rewrite_sample(f);
+    }
     let gate = ib.gate.clone();
     let backend: Box<dyn Backend> = Box::new(ib);
-    let mut cfg = EngineConfig { max_context: 1024, max_prefill_rows: o.max_prefill_rows, queue_capacity: 8, ..Default::default() };
+    let mut cfg = EngineConfig {
+        max_context: o.max_context,
+        max_prefill_rows: o.max_prefill_rows,
+        queue_capacity: 8,
+        default_k: o.default_k,
+        head: o.head,
+        precapture: o.precapture,
+        ..Default::default()
+    };
     if let Some(c) = o.max_concurrency {
         cfg.max_concurrency = c;
     }
@@ -118,12 +161,166 @@ pub fn long_prompt(r: &Rig, n: usize) -> Vec<TokenId> {
     p
 }
 
-/// A filter matching the first launch of each prefill pass (K01 reading the prefill id buffer).
+/// A request that runs to its token budget, whatever it emits.
+pub fn fixed(prompt: &[TokenId], n: u32) -> GenerateRequest {
+    GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(prompt.to_vec(), n) }
+}
+
+/// `f` while `flag` is set.
+pub fn armed(flag: &Arc<std::sync::atomic::AtomicBool>, mut f: CallFilter) -> CallFilter {
+    let flag = flag.clone();
+    Box::new(move |c: &KernelCall<'_>| flag.load(std::sync::atomic::Ordering::SeqCst) && f(c))
+}
+
+/// A filter matching the first launch of each prefill pass (K01 reading the prefill id buffer
+/// into the wide residual; the drafter's K01 launches write plain rows).
 pub fn prefill_start() -> CallFilter {
-    Box::new(|c: &KernelCall<'_>| matches!(c, KernelCall::EmbedGather(a) if a.ids != 0))
+    Box::new(|c: &KernelCall<'_>| matches!(c, KernelCall::EmbedGather(a) if a.ids != 0 && a.streams != 0))
 }
 
 /// A filter matching the first launch of each decode step (K01 reading the step control block).
 pub fn decode_start() -> CallFilter {
     Box::new(|c: &KernelCall<'_>| matches!(c, KernelCall::EmbedGather(a) if a.ids == 0))
+}
+
+/// What a test makes of one draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Draft {
+    /// What the drafter wrote.
+    Natural,
+    /// The token the request will emit at the draft's position.
+    Right,
+    /// Another token.
+    Wrong,
+}
+
+#[derive(Default)]
+struct SlotScript {
+    prompt_len: usize,
+    truth: Vec<TokenId>,
+    /// Per program that drafts (the first token, then each step), its two drafts; cycled.
+    pattern: Vec<[Draft; 2]>,
+    programs: usize,
+}
+
+#[derive(Default)]
+struct ScriptState {
+    slots: HashMap<SlotId, SlotScript>,
+    ctl: Dev,
+    slot: Dev,
+    /// The slot record of each slot, as its last program found it.
+    views: HashMap<SlotId, SpkSlotView>,
+    /// Drafts rewritten, by kind `[right, wrong]`.
+    rewritten: [u64; 2],
+}
+
+/// Rewrites the drafter's drafts right after the draft head wrote them, so a test decides how
+/// many each window accepts: verification, commit and rollback are then exercised on demand,
+/// whatever the tiny fixture's drafter would have drafted.
+#[derive(Clone, Default)]
+pub struct DraftScript(Arc<Mutex<ScriptState>>);
+
+impl DraftScript {
+    /// Scripts the request in slot 0: `truth` are the tokens it emits after a prompt of
+    /// `prompt_len` tokens (from a run without drafts).
+    pub fn set(&self, prompt_len: usize, truth: &[TokenId], pattern: &[[Draft; 2]]) {
+        self.set_slot(0, prompt_len, truth, pattern);
+    }
+
+    pub fn set_slot(&self, slot: SlotId, prompt_len: usize, truth: &[TokenId], pattern: &[[Draft; 2]]) {
+        self.0.lock().unwrap().slots.insert(slot, SlotScript { prompt_len, truth: truth.to_vec(), pattern: pattern.to_vec(), programs: 0 });
+    }
+
+    /// Drafts rewritten so far: `(right, wrong)`.
+    pub fn rewritten(&self) -> (u64, u64) {
+        let s = self.0.lock().unwrap();
+        (s.rewritten[0], s.rewritten[1])
+    }
+
+    /// The address of the step control block, once a program has sampled.
+    pub fn ctl_addr(&self) -> Dev {
+        self.0.lock().unwrap().ctl
+    }
+
+    /// The address of the active-slot record, once a program has run attention.
+    pub fn slot_addr(&self) -> Dev {
+        self.0.lock().unwrap().slot
+    }
+
+    /// The slot record of `slot`, as the last program that ran in it found it.
+    pub fn view_of(&self, slot: SlotId) -> SpkSlotView {
+        self.0.lock().unwrap().views[&slot]
+    }
+
+    pub fn hook(&self) -> AfterLaunch {
+        let state = self.0.clone();
+        Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| {
+            let mut st = state.lock().unwrap();
+            match call {
+                KernelCall::SampleVerify(a) => {
+                    st.ctl = a.ctl;
+                    if st.slot != 0 {
+                        let (mut c, mut v) = ([0u8; SpkStepCtl::BYTES], [0u8; SpkSlotView::BYTES]);
+                        backend.read(a.ctl, &mut c).unwrap();
+                        backend.read(st.slot, &mut v).unwrap();
+                        st.views.insert(SpkStepCtl::from_bytes(&c).slot_id, SpkSlotView::from_bytes(&v));
+                    }
+                }
+                KernelCall::DsaIndex(a) => st.slot = a.slot,
+                // The draft head: the shortlist's argmax into `ctl.window_ids[1 + j]`.
+                KernelCall::HeadScreen(a) if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 => {
+                    let j = ((a.argmax_out - st.ctl - SpkStepCtl::window_id_offset(1)) / 4) as usize;
+                    let mut bytes = [0u8; SpkStepCtl::BYTES];
+                    backend.read(st.ctl, &mut bytes).unwrap();
+                    let ctl = SpkStepCtl::from_bytes(&bytes);
+                    let Some(script) = st.slots.get_mut(&ctl.slot_id) else { return };
+                    if j == 0 {
+                        script.programs += 1;
+                    }
+                    if script.pattern.is_empty() {
+                        return;
+                    }
+                    // K14 has advanced the block: draft j is the token at `position + 1 + j`.
+                    let kind = script.pattern[(script.programs - 1) % script.pattern.len()][j.min(1)];
+                    let at = (ctl.position as usize + 1 + j).checked_sub(script.prompt_len);
+                    let Some(&truth) = at.and_then(|i| script.truth.get(i)) else { return };
+                    let token = match kind {
+                        Draft::Natural => return,
+                        Draft::Right => truth,
+                        Draft::Wrong => (truth + 1) % 512,
+                    };
+                    backend.write(a.argmax_out, &token.to_le_bytes()).unwrap();
+                    st.rewritten[(kind == Draft::Wrong) as usize] += 1;
+                }
+                _ => {}
+            }
+        })
+    }
+}
+
+/// A rig that speculates at `k`, with its drafts scripted.
+pub fn scripted_rig(k: u8, o: RigOptions) -> (Rig, DraftScript) {
+    let script = DraftScript::default();
+    let r = rig_with(RigOptions { default_k: k, after: Some(script.hook()), ..o });
+    (r, script)
+}
+
+impl Rig {
+    /// The step control block as the last program left it.
+    pub fn ctl(&self, script: &DraftScript) -> SpkStepCtl {
+        SpkStepCtl::from_bytes(&self.backend.read_bytes(script.ctl_addr(), SpkStepCtl::BYTES))
+    }
+
+    /// The active-slot record as the last program found it.
+    pub fn slot_view(&self, script: &DraftScript) -> SpkSlotView {
+        SpkSlotView::from_bytes(&self.backend.read_bytes(script.slot_addr(), SpkSlotView::BYTES))
+    }
+
+    /// The KV rows and indexer keys of positions `[0, upto)` of one KV layer.
+    pub fn kv(&self, view: &SpkSlotView, layer: usize, upto: Position) -> (Vec<u8>, Vec<u8>) {
+        use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes};
+        let rows = self.backend.read_bytes(view.kv_rows[layer], upto as usize * kv_row_bytes(32) as usize);
+        let keys = self.backend.read_bytes(view.index_keys[layer], upto as usize * index_key_bytes(16) as usize);
+        (rows, keys)
+    }
 }

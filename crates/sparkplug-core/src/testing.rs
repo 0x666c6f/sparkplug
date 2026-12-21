@@ -1,12 +1,14 @@
 //! Adapters for tests at seam S1: they wrap a real adapter, delegate every call, and let a test
 //! observe it or interfere with it (pause at a call, inject a fault) without reaching inside the
 //! engine.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::*;
+use crate::engine::{Event, Generation};
 use crate::error::{BackendError, StateError};
-use crate::ids::{Position, SlotId, TokenId};
+use crate::ids::{Position, RequestId, SlotId, TokenId};
 use crate::reference::ReferenceBackend;
 use crate::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
 use crate::weights::HostRegion;
@@ -76,17 +78,33 @@ impl Gate {
     }
 }
 
-/// Wraps a backend: pauses at launches matching `pause_on` and fails launches matching `fail_on`.
+/// Called after each launch that succeeded, with the backend it ran on: a test rewrites what the
+/// launch wrote (a draft, say) before the next launch reads it.
+pub type AfterLaunch = Box<dyn FnMut(&KernelCall<'_>, &mut dyn Backend) + Send>;
+
+/// The arguments a K14 launch runs with, from those the program emitted: a test narrows K14's
+/// working set (`cap`) to make a draw overflow.
+pub type SampleRewrite = Box<dyn FnMut(SpkSampleArgs) -> SpkSampleArgs + Send>;
+
+/// Wraps a backend: pauses at launches matching `pause_on`, fails launches matching `fail_on`,
+/// runs K14 with the arguments `rewrite_sample` returns, and hands every launch that ran to
+/// `after`.
 pub struct InterposedBackend<B: Backend> {
     pub inner: B,
     pub gate: Gate,
     pause_on: Option<CallFilter>,
     fail_on: Option<CallFilter>,
+    after: Option<AfterLaunch>,
+    rewrite_sample: Option<SampleRewrite>,
 }
 
 impl<B: Backend> InterposedBackend<B> {
     pub fn new(inner: B) -> Self {
-        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None }
+        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None, after: None, rewrite_sample: None }
+    }
+    pub fn rewrite_sample(mut self, f: SampleRewrite) -> Self {
+        self.rewrite_sample = Some(f);
+        self
     }
     pub fn pause_on(mut self, f: CallFilter) -> Self {
         self.pause_on = Some(f);
@@ -96,12 +114,23 @@ impl<B: Backend> InterposedBackend<B> {
         self.fail_on = Some(f);
         self
     }
+    pub fn after(mut self, f: AfterLaunch) -> Self {
+        self.after = Some(f);
+        self
+    }
 }
 
 impl Backend for SharedBackend {
     fn caps(&self) -> &DeviceCaps {
         static CAPS: std::sync::OnceLock<DeviceCaps> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| DeviceCaps { name: "reference (CPU FP32, shared)".into(), is_reference: true, sm_count: 0, in_graph_stochastic: true })
+        CAPS.get_or_init(|| DeviceCaps {
+            name: "reference (CPU FP32, shared)".into(),
+            is_reference: true,
+            sm_count: 0,
+            in_graph_stochastic: true,
+            mtp_drafter: true,
+            head_screen: true,
+        })
     }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
         self.0.lock().unwrap().alloc(bytes, class)
@@ -165,9 +194,26 @@ impl<B: Backend> Backend for InterposedBackend<B> {
                 self.gate.pass();
             }
         }
-        self.inner.launch(call)
+        let rewritten = match (call, &mut self.rewrite_sample) {
+            (KernelCall::SampleVerify(a), Some(f)) => Some(f(**a)),
+            _ => None,
+        };
+        let call = match &rewritten {
+            Some(a) => &KernelCall::SampleVerify(a),
+            None => call,
+        };
+        self.inner.launch(call)?;
+        if let Some(f) = &mut self.after {
+            f(call, &mut self.inner);
+        }
+        Ok(())
     }
+    /// A hook has to see every launch as it runs, which the replay of a graph does not show it:
+    /// with one installed this backend does not capture, and the engine runs launch by launch.
     fn begin_graph(&mut self) -> Result<(), BackendError> {
+        if self.pause_on.is_some() || self.fail_on.is_some() || self.after.is_some() || self.rewrite_sample.is_some() {
+            return Err(BackendError::Unsupported("an interposed backend with hooks runs launch by launch".into()));
+        }
         self.inner.begin_graph()
     }
     fn end_graph(&mut self) -> Result<GraphId, BackendError> {
@@ -234,6 +280,9 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
         self.inner.lock().unwrap().commit(lease, tokens, upto)
     }
+    fn prefill_pass_rows(&self, lease: &SlotLease, start: Position, max_rows: u32) -> u32 {
+        self.inner.lock().unwrap().prefill_pass_rows(lease, start, max_rows)
+    }
     fn wanted_checkpoints(&self, lease: &SlotLease, start: Position, len: u32) -> GridBitmap {
         self.inner.lock().unwrap().wanted_checkpoints(lease, start, len)
     }
@@ -268,4 +317,25 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
         self.inner.lock().unwrap().checkpoints(slot)
     }
+}
+
+/// The feeding end of a [`Generation`] that no engine runs: a test of a layer above seam S1 (the
+/// HTTP server) scripts the events its consumer receives, and sees whether it cancelled.
+pub struct ScriptedGeneration {
+    pub events: tokio::sync::mpsc::Sender<Event>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ScriptedGeneration {
+    /// Whether the consumer cancelled the generation or dropped its handle.
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+/// A generation and the end that feeds it, with room for `capacity` undelivered events.
+pub fn scripted_generation(id: u64, capacity: usize) -> (Generation, ScriptedGeneration) {
+    let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+    let cancel = Arc::new(AtomicBool::new(false));
+    (Generation { id: RequestId(id), events: rx, cancel: cancel.clone() }, ScriptedGeneration { events: tx, cancel })
 }

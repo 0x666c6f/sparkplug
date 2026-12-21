@@ -37,6 +37,9 @@ pub struct PoolArgs {
     pub slots: u32,
     pub checkpoint_budget: u64,
     pub turn_keep: u32,
+    /// `--anchor-interval`, `--fork-threshold` (ARCHITECTURE.md §8).
+    pub anchor_interval: u32,
+    pub fork_threshold: f32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
     pub max_concurrency: u32,
@@ -48,12 +51,15 @@ pub struct PoolArgs {
 }
 
 impl PoolArgs {
-    /// One slot, one request at a time: `run` and the in-process single-stream suites.
+    /// One slot, one request at a time, the default cache policy: `run` and the in-process
+    /// single-stream suites.
     pub fn single() -> PoolArgs {
         PoolArgs {
             slots: 1,
             checkpoint_budget: 256 << 20,
             turn_keep: 8,
+            anchor_interval: 4096,
+            fork_threshold: 0.5,
             queue_capacity: 1,
             max_prefill_rows: 8192,
             max_concurrency: 1,
@@ -262,9 +268,6 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let origin = startup::origin();
     let args_s = origin.elapsed().as_secs_f64();
     let arch_id = peek_arch(path)?;
-    if e.mtp_k != 0 {
-        tracing::info!("--mtp-k {}: this build runs K = 0 (exact decode; the drafter is M2)", e.mtp_k);
-    }
     if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO) {
         return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
     }
@@ -298,7 +301,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let max_context = max_context - max_context % 64;
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let t = Instant::now();
-    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?;
+    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
     st.add("state", t.elapsed().as_secs_f64());
     let ps = pool.stats();
     tracing::info!(stage = "state", elapsed_s = startup::since_process_start(), "state pool allocated");
@@ -325,15 +328,24 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         queue_capacity: p.queue_capacity,
         max_prefill_rows: p.max_prefill_rows,
         max_concurrency: p.max_concurrency,
-        default_k: 0,
+        default_k: e.mtp_k,
         router,
         ..Default::default()
     };
     cfg.head.screen = !e.no_head_screen;
+    cfg.precapture = match e.precapture {
+        crate::cli::PrecaptureArg::Default => sparkplug_core::engine::Precapture::Default,
+        crate::cli::PrecaptureArg::All => sparkplug_core::engine::Precapture::All,
+        crate::cli::PrecaptureArg::None => sparkplug_core::engine::Precapture::None,
+    };
     cfg.telemetry.enabled = !e.no_telemetry;
     let uuid_hex = sparkplug_format::checksum::hex(&art.header.uuid);
     let t = Instant::now();
     let engine = Engine::open(cfg, EngineParts { arch, weights: store.clone(), backend, pool: Box::new(pool) })?;
+    let k = engine.info().effective_k(e.mtp_k);
+    if k != e.mtp_k {
+        tracing::info!("--mtp-k {}: this artifact and backend run K = {k}", e.mtp_k);
+    }
     // Binding and the engine's own start; the step graphs of M2 are captured in this stage.
     st.add("graph", bind_s + t.elapsed().as_secs_f64());
     let ready_s = origin.elapsed().as_secs_f64();

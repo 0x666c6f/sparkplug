@@ -4,7 +4,8 @@
 //! models exactly that: allocations are host buffers whose addresses it hands out, and adopted
 //! regions (the weight image) are addressed in place. Every access is bounds-checked against the
 //! region table and copies in or out, so no Rust reference ever aliases backend memory.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::backend::Dev;
 use crate::error::BackendError;
@@ -17,10 +18,17 @@ struct Region {
     _owned: Option<Box<[u64]>>,
 }
 
+/// The most bytes of decoded tensors [`Mem::memo`] keeps: the tiny fixture's tables fit many times
+/// over, a tensor of a real model does not and is decoded on every call, as before.
+const MEMO_BYTES: usize = 64 << 20;
+
 #[derive(Default)]
 pub struct Mem {
     regions: BTreeMap<u64, Region>,
     allocated: u64,
+    /// Decoded forms of tensors in read-only regions, by `(address, bytes, tag)` ([`Mem::memo`]).
+    memo: HashMap<(Dev, u64, u64), Arc<Vec<f32>>>,
+    memo_bytes: usize,
 }
 
 impl Mem {
@@ -35,6 +43,7 @@ impl Mem {
     }
 
     pub fn free(&mut self, addr: Dev) {
+        self.forget();
         if let Some(r) = self.regions.remove(&addr) {
             if r._owned.is_some() {
                 self.allocated -= r.len;
@@ -44,11 +53,53 @@ impl Mem {
 
     /// Registers caller-owned memory. The caller guarantees it outlives every access.
     pub fn adopt(&mut self, addr: Dev, bytes: u64, writable: bool) {
+        self.forget();
         self.regions.insert(addr, Region { len: bytes, writable, _owned: None });
     }
 
     pub fn allocated_bytes(&self) -> u64 {
         self.allocated
+    }
+
+    /// Whether `[addr, addr + len)` lies in a region nothing can write through this table: an
+    /// adopted read-only image, whose bytes stay what they are for as long as it is adopted.
+    fn read_only(&self, addr: Dev, len: u64) -> bool {
+        match self.regions.range(..=addr).next_back() {
+            Some((start, r)) => !r.writable && addr + len <= start + r.len,
+            None => false,
+        }
+    }
+
+    fn forget(&mut self) {
+        self.memo.clear();
+        self.memo_bytes = 0;
+    }
+
+    /// `decode()`, computed once for a tensor that cannot change: every `(address, bytes)` of
+    /// `sources` must lie in a read-only region, otherwise — or when the result is too large to
+    /// keep — it is computed on every call. `tag` tells apart different decodings of one tensor.
+    /// What a kernel computes does not depend on which of the two happened.
+    pub fn memo(
+        &mut self,
+        sources: &[(Dev, u64)],
+        tag: u64,
+        decode: impl FnOnce(&Mem) -> Result<Vec<f32>, BackendError>,
+    ) -> Result<Arc<Vec<f32>>, BackendError> {
+        let stable = !sources.is_empty() && sources.iter().all(|&(a, n)| self.read_only(a, n));
+        if !stable {
+            return Ok(Arc::new(decode(self)?));
+        }
+        let key = (sources[0].0, sources[0].1, tag);
+        if let Some(hit) = self.memo.get(&key) {
+            return Ok(hit.clone());
+        }
+        let v = Arc::new(decode(self)?);
+        let bytes = v.len() * 4;
+        if self.memo_bytes + bytes <= MEMO_BYTES {
+            self.memo_bytes += bytes;
+            self.memo.insert(key, v.clone());
+        }
+        Ok(v)
     }
 
     fn check(&self, addr: Dev, len: u64, write: bool) -> Result<(), BackendError> {
@@ -148,5 +199,47 @@ mod tests {
         assert!(m.write(ro.as_ptr() as u64, &[0]).is_err());
         m.free(a);
         assert!(m.read(a, 1).is_err());
+    }
+
+    #[test]
+    fn memo_keeps_only_what_cannot_change() {
+        fn decode(m: &mut Mem, src: &[(Dev, u64)], tag: u64, calls: &mut u32) -> Vec<f32> {
+            let (addr, len) = src[0];
+            let v = m.memo(src, tag, |m| {
+                *calls += 1;
+                Ok(m.read(addr, len as usize)?.iter().map(|&b| b as f32).collect())
+            });
+            v.unwrap().to_vec()
+        }
+        let mut m = Mem::default();
+        let ro = [1u8, 2, 3, 4];
+        let ro_addr = ro.as_ptr() as u64;
+        m.adopt(ro_addr, 4, false);
+        let mut calls = 0;
+        // A read-only tensor is decoded once per tag.
+        assert_eq!(decode(&mut m, &[(ro_addr, 4)], 0, &mut calls), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(decode(&mut m, &[(ro_addr, 4)], 0, &mut calls), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(calls, 1);
+        decode(&mut m, &[(ro_addr, 4)], 1, &mut calls);
+        assert_eq!(calls, 2);
+        // Writable memory is decoded every time, and so is a tensor with a writable part.
+        let rw = m.alloc(4);
+        m.write(rw, &[5, 6, 7, 8]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(decode(&mut m, &[(rw, 4)], 0, &mut calls), vec![5.0, 6.0, 7.0, 8.0]);
+            decode(&mut m, &[(ro_addr, 4), (rw, 4)], 2, &mut calls);
+        }
+        assert_eq!(calls, 6);
+        // A range that leaves its region is not kept either.
+        decode(&mut m, &[(ro_addr, 2)], 3, &mut calls);
+        decode(&mut m, &[(ro_addr, 2)], 3, &mut calls);
+        assert_eq!(calls, 7);
+        // Adopting again, at this address or any other, forgets; so does a free.
+        m.adopt(ro_addr, 4, false);
+        decode(&mut m, &[(ro_addr, 4)], 0, &mut calls);
+        assert_eq!(calls, 8);
+        m.free(rw);
+        decode(&mut m, &[(ro_addr, 4)], 0, &mut calls);
+        assert_eq!(calls, 9);
     }
 }

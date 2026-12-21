@@ -214,6 +214,49 @@ pub fn uniform_at(seed: u64, position: u64) -> f32 {
     (out[0] >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
+/// `e^x` for the sampler's weights: the same bits wherever it runs.
+///
+/// A library `exp` is accurate, but the host's and the device's differ in the last place now and
+/// then, and a sampler that draws by comparing sums of weights must compare the same numbers on
+/// both sides (CUDA_KERNELS.md K14). This one is a fixed sequence of IEEE-754 double operations
+/// — a multiply, an add or a `floor` each, never fused — that `k14_sample.cu` repeats one for
+/// one: `k = ⌊x/ln 2 + ½⌋`, `r = (x − k·ln2_hi) − k·ln2_lo`, the Taylor polynomial of degree 13
+/// in `r` by Horner's rule, and two exact scalings by powers of two. Its error is below
+/// 2 units in the last place for results in the normal range; `exp64(0) = 1` exactly.
+pub fn exp64(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x > EXP64_MAX {
+        return f64::INFINITY;
+    }
+    if x < EXP64_MIN {
+        return 0.0;
+    }
+    let kf = (x * EXP64_INV_LN2 + 0.5).floor();
+    let r = (x - kf * EXP64_LN2_HI) - kf * EXP64_LN2_LO;
+    let mut p = 1.0 / EXP64_FACTORIALS[13];
+    for f in EXP64_FACTORIALS[..13].iter().rev() {
+        p = p * r + 1.0 / f;
+    }
+    // 2^k in two factors, each a normal number, so that a subnormal result is rounded once.
+    let k = kf as i64;
+    let half = k >> 1;
+    let pow2 = |e: i64| f64::from_bits(((e + 1023) as u64) << 52);
+    p * pow2(half) * pow2(k - half)
+}
+
+/// Above this `e^x` overflows; below [`EXP64_MIN`] it is less than half the smallest subnormal.
+pub const EXP64_MAX: f64 = 709.782712893384;
+pub const EXP64_MIN: f64 = -745.1332191019412;
+/// `1/ln 2`, and `ln 2` in two parts whose first has 21 trailing zero bits (fdlibm's split), so
+/// `k·ln2_hi` is exact for every `k` in range.
+pub const EXP64_INV_LN2: f64 = f64::from_bits(0x3FF7_1547_652B_82FE);
+pub const EXP64_LN2_HI: f64 = f64::from_bits(0x3FE6_2E42_FEE0_0000);
+pub const EXP64_LN2_LO: f64 = f64::from_bits(0x3DEA_39EF_3579_3C76);
+/// `n!` for `n = 0..=13`, all exact in a double; the polynomial's coefficients are `1/n!`.
+pub const EXP64_FACTORIALS: [f64; 14] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0, 362880.0, 3628800.0, 39916800.0, 479001600.0, 6227020800.0];
+
 /// Reads little-endian BF16 values into f32.
 pub fn bf16_slice_to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect()
@@ -346,6 +389,76 @@ mod tests {
             philox4x32_10([0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344], [0xa409_3822, 0x299f_31d0]),
             [0xd16c_fe09, 0x94fd_cceb, 0x5001_e420, 0x2412_6ea1]
         );
+    }
+
+    /// `exp64` of a few arguments, as first computed (and as `k14_sample.cu` computes them:
+    /// `sparkplug-cuda/tests/sample.rs` holds the device to these bits and to a million more).
+    const EXP64_PINNED: [(f64, u64); 6] = [
+        (-1.0, 0x3fd7_8b56_362c_ef38),
+        (-5.298317366548036, 0x3f74_7ae1_47ae_147d),
+        (-0.3465735902799727, 0x3fe6_a09e_667f_3bcc),
+        (-37.25, 0x3c93_278b_cd70_e981),
+        (-744.5, 0x0000_0000_0000_0001),
+        (88.7228394, 0x47f0_0000_4d65_aeee),
+    ];
+
+    #[test]
+    fn exp64_is_exp_to_two_units_in_the_last_place() {
+        let ulps = |a: f64, b: f64| (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs();
+        let mut worst = 0;
+        // The sampler's range (weights of logits within 46 of the best at T ≥ 1/16), and beyond.
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..400_000u32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = (s >> 11) as f64 / (1u64 << 53) as f64;
+            let x = match i % 4 {
+                0 => -8.0 * u,
+                1 => -745.0 * u,
+                2 => 709.0 * u,
+                _ => (-(u * 64.0) as f32 / 0.6f32) as f64,
+            };
+            worst = worst.max(ulps(exp64(x), x.exp()));
+        }
+        assert!(worst <= 2, "{worst} units in the last place");
+    }
+
+    #[test]
+    fn exp64_edges() {
+        assert_eq!(exp64(0.0), 1.0);
+        assert_eq!(exp64(-0.0), 1.0);
+        assert_eq!(exp64(f64::NEG_INFINITY), 0.0);
+        assert_eq!(exp64(f64::INFINITY), f64::INFINITY);
+        assert!(exp64(f64::NAN).is_nan());
+        assert_eq!(exp64(-746.0), 0.0);
+        assert_eq!(exp64(710.0), f64::INFINITY);
+        // Subnormal results, and the largest finite ones, are close to the library's.
+        for x in [-745.0, -740.5, -709.0, -708.4, 709.7] {
+            let (a, b) = (exp64(x), x.exp());
+            assert!((a - b).abs() <= b * 1e-15 + 5e-324, "{x}: {a:e} against {b:e}");
+        }
+        // The first-order range: a tiny negative argument never gives more than 1.
+        assert_eq!(exp64(-1e-40), 1.0);
+        assert!(exp64(-1e-10) < 1.0);
+        // Fixed bits, so that a change of the sequence of operations is seen here first.
+        for (x, bits) in EXP64_PINNED {
+            assert_eq!(exp64(x).to_bits(), bits, "exp64({x})");
+        }
+    }
+
+    #[test]
+    fn exp64_does_not_decrease_along_the_floats_the_sampler_feeds_it() {
+        // Consecutive f32 arguments around the thresholds `min_p` cuts at (ln 0.005 = −5.3 up to
+        // 0): the weights of a list in order of logit are in order themselves.
+        for start in [-5.2983174f32, -4.6051702, -2.9957323, -std::f32::consts::LN_2, -1.0e-3, -6.5] {
+            let mut x = start;
+            let mut last = exp64(x as f64);
+            for _ in 0..200_000 {
+                x = f32::from_bits(x.to_bits() - 1); // towards zero
+                let w = exp64(x as f64);
+                assert!(w >= last, "exp64 decreases at {x}");
+                last = w;
+            }
+        }
     }
 
     #[test]
