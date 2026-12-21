@@ -10,6 +10,7 @@
 //! | [`control`] | the control memory graphs are captured against (step control block, slot records, batch view, staging ring) and the host's side of it |
 //! | [`key`] | `GraphKey` — B ∈ {1, 2, 4, 8}, K, the draft length L, head, part — and `GraphPolicy`: which graphs exist at start-up, which graph a step runs, padding to the next size, two launches above eight slots |
 //! | [`table`] | `StepGraphs`: capture, replay, capture on first use, the eager fallback |
+//! | `ffi` | (feature `cuda`) the nine C functions of `sparkplug_m2.h` and `M2Backend` for `CudaBackend` |
 //! | [`launch`] | owned launcher calls, the M2 calls, and `M2Backend`, the seam's additive extension |
 //! | [`reference`] | `RefM2`, the CPU oracle: the 14 families of `sparkplug-core` plus the M2 entry points |
 //!
@@ -38,6 +39,8 @@
 //! * A shape whose capture fails runs as the same launch list, eagerly; for the default graph that
 //!   is an error unless the policy allows it.
 pub mod control;
+#[cfg(feature = "cuda")]
+pub mod ffi;
 pub mod glue;
 pub mod key;
 pub mod launch;
