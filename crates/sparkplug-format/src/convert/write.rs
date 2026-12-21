@@ -5,8 +5,10 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
+use sparkplug_core::weights::TensorRole;
 use sparkplug_core::ArchId;
 
+use super::dense;
 use super::inventory::{Planned, SecKey, Src};
 use super::plan::Plan;
 use super::verify::{verify, VerifyReport, VerifySources};
@@ -90,7 +92,7 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             let w = read_stack_f32(inp, parts)?;
             let owned;
             let m = match hd {
-                Some(h) if t.name == "head.lm" => &h.head,
+                Some(h) if t.role == TensorRole::HeadInt4 => &h.head,
                 _ => {
                     owned = int4::quantize(&w, n, k);
                     &owned
@@ -99,6 +101,17 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             let err = int4_error(m, &w);
             let crc = put(file, path, t, &int4::pack(m))?;
             Ok(Written { crc, lossless: err == 0.0, max_abs_err: err })
+        }
+        Src::Int4Rope { parts, rope_rows, head_dim } => {
+            let w = dense::permute_rope_rows(&read_stack_f32(inp, parts)?, k, *rope_rows, *head_dim);
+            let m = int4::quantize(&w, n, k);
+            let err = int4_error(&m, &w);
+            let crc = put(file, path, t, &int4::pack(&m))?;
+            Ok(Written { crc, lossless: err == 0.0, max_abs_err: err })
+        }
+        Src::RopeInvFreq => {
+            let dd = inp.dims.dense.as_ref().ok_or_else(|| FormatError::Invalid("RoPE frequencies of a model that is not dense".into()))?;
+            exact(put(file, path, t, &raw::f32_bytes(&dense::inv_freq(dd)))?)
         }
         Src::DraftHead => {
             let h = hd.ok_or_else(|| FormatError::Invalid("draft head without the LM head".into()))?;
@@ -196,6 +209,13 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
     if let (Some(ids), Some(p)) = (&inp.shortlist, &opts.shortlist) {
         sources["shortlist"] = serde_json::json!({"rows": ids.len(), "blake3": hash_file(p)?.1});
     }
+    let mut notes = Vec::new();
+    if let Some(dd) = &plan.dims.dense {
+        notes.push(match dd.layout {
+            dense::SourceLayout::Consolidated => "q and k rows of each head permuted from interleaved RoPE pairs to rotate-half",
+            dense::SourceLayout::Hf => "rotate-half RoPE rows as in the source",
+        });
+    }
     let per_tensor: Vec<_> = plan
         .tensors
         .iter()
@@ -215,8 +235,12 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
             "mxfp8": {"group": 32, "scale": "ue8m0"}
         },
         "per_tensor": per_tensor,
-        "weights_license": if plan.dims.arch == ArchId::NEMOCHONK_NANO { "Mistral 5 Ecosystem Open-Weight License" } else { "test fixture (synthetic)" },
-        "notes": [],
+        "weights_license": match plan.dims.arch {
+            ArchId::NEMOCHONK_NANO => "Mistral 5 Ecosystem Open-Weight License",
+            a if a.is_test_fixture() => "test fixture (synthetic)",
+            _ => "the source checkpoint's own (see its model card)",
+        },
+        "notes": notes,
     });
     let b = serde_json::to_vec(&v).map_err(|e| FormatError::Invalid(e.to_string()))?;
     if b.len() as u64 > plan.provenance_capacity {
@@ -259,17 +283,21 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
     file.set_len(plan.file_bytes).map_err(io(&tmp))?;
 
     let needs_head = plan.tensors.iter().any(|t| matches!(t.src, Src::DraftHead | Src::Q2Codes | Src::Q2Params));
-    let hd = if needs_head {
-        let d = plan.dims.d as usize;
-        let v = plan.dims.vocab as usize;
-        Some(pool.install(|| -> Result<HeadDerived, FormatError> {
-            let w = inp.ckpt.read_f32("output.weight")?;
+    // The head's own source: `output.weight`, `lm_head.weight`, or the embeddings when tied.
+    let head_src = plan.tensors.iter().find_map(|t| match (&t.src, t.role) {
+        (Src::Int4(parts), TensorRole::HeadInt4) => Some(parts.clone()),
+        _ => None,
+    });
+    let hd = match (needs_head, head_src) {
+        (false, _) => None,
+        (true, None) => return Err(FormatError::Invalid("head-derived tensors without an INT4 LM head".into())),
+        (true, Some(parts)) => Some(pool.install(|| -> Result<HeadDerived, FormatError> {
+            let (d, v) = (plan.dims.d as usize, plan.dims.vocab as usize);
+            let w = read_stack_f32(&inp, &parts)?;
             let head = int4::quantize(&w, v, d);
             let q2 = plan.tensors.iter().any(|t| t.src == Src::Q2Codes).then(|| q2::build(&head));
             Ok(HeadDerived { head, q2 })
-        })?)
-    } else {
-        None
+        })?),
     };
     let written: Vec<Written> = pool.install(|| plan.tensors.par_iter().map(|t| write_tensor(t, &inp, hd.as_ref(), &file, &tmp)).collect::<Result<_, _>>())?;
     drop(hd);

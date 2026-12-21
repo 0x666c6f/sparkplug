@@ -56,6 +56,11 @@ pub const SPK_EPI_WHT64_HALF: u32 = 3;
 pub const SPK_EPI_F32: u32 = 4;
 /// M0 addition: store FP16 without rotation (the latent input of the MXFP4 experts, K08).
 pub const SPK_EPI_HALF: u32 = 5;
+/// Dense GQA addition, reference backend only (the CUDA K03 refuses an epilogue it does not know):
+/// the up projection of a SwiGLU MLP times the SiLU of its gate, `y[r] = silu(add[r]) ⊙ (W · x[r])`,
+/// stored BF16. `add` holds the BF16 gate rows (`N` values per row); the SiLU is taken in f32 of
+/// the BF16 gate and the product is rounded once.
+pub const SPK_EPI_SWIGLU_BF16: u32 = 6;
 
 pub const SPK_DSA_APPEND: u32 = 1;
 pub const SPK_DSA_TOPK: u32 = 2;
@@ -713,6 +718,110 @@ pub struct SpkSampleArgs {
     pub reserved: u32,
 }
 
+/// K15 op: rotate the q and k heads of the window's rows (RoPE) in place and store each row's K
+/// and V in the slot's KV arena.
+pub const SPK_GQA_ROPE_APPEND: u32 = 1;
+/// K15 op: copy whole KV rows of the window — every layer of the packed row — from `moves[i].0`
+/// to `moves[i].1` (window rows, relative to row 0), in order: the accepted path of a tree.
+pub const SPK_GQA_KV_MOVE: u32 = 2;
+/// The parent of the root row of a draft tree (`tree[0]`).
+pub const SPK_TREE_ROOT: u32 = u32::MAX;
+/// The most rows of a speculation window: two activation operands of 8 rows (ADR-011).
+pub const SPK_MAX_WINDOW_ROWS: u32 = 16;
+
+/// Bytes of one position of a dense GQA KV arena: every layer's K then V, BF16, side by side.
+pub const fn gqa_kv_row_bytes(layers: u32, kv_heads: u32, head_dim: u32) -> u32 {
+    layers * 2 * kv_heads * head_dim * 2
+}
+
+/// K15 `gqa_kv` arguments (the dense GQA architecture; reference backend only, not in the C
+/// header — [`Backend::launch_dense`]).
+///
+/// The KV arena of the slot is one region (`kv_rows[0]`) of `capacity_tokens` rows of
+/// [`gqa_kv_row_bytes`]: layer `l`'s K at `l · 4 · kv_heads · head_dim` bytes into the row, its V
+/// `2 · kv_heads · head_dim` bytes later. Window row `r` is stored at row `base + r` of the arena,
+/// `base` being the position of row 0; its RoPE position is `base + depth(r)` — `base + r` in a
+/// chain.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkGqaKvArgs {
+    /// BF16 `[rows, (q_heads + 2 · kv_heads) · head_dim]`: q heads, k heads, v heads per row.
+    pub qkv: Dev,
+    /// f32 `[head_dim / 2]`: the RoPE inverse frequencies.
+    pub inv_freq: Dev,
+    /// u32 `[rows]`: the parent row of each row of a draft tree (`tree[0] == SPK_TREE_ROOT`, every
+    /// other parent an earlier row). NULL: a chain, row `r`'s parent is `r − 1`.
+    pub tree: Dev,
+    /// u32 `[n_moves, 2]`: `(from, to)` window rows of `SPK_GQA_KV_MOVE`.
+    pub moves: Dev,
+    pub ctl: Dev,
+    pub slot: Dev,
+    /// Position of row 0 (`from_ctl == 0`); with `from_ctl != 0`, an offset to `ctl->position`.
+    pub start_position: u64,
+    pub ops: u32,
+    pub rows: u32,
+    pub from_ctl: u32,
+    /// This launch's layer, and the layers of the packed KV row.
+    pub layer: u32,
+    pub layers: u32,
+    pub q_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub n_moves: u32,
+    pub reserved: u32,
+}
+
+/// K16 `gqa_attend` arguments: causal grouped-query attention of the window's rows over the
+/// committed positions `[0, base)` and the window rows each row sees (itself and its ancestors;
+/// in a chain, the rows before it). Scale `1 / sqrt(head_dim)`, softmax in f32, BF16 out; q head
+/// `h` reads KV head `h / (q_heads / kv_heads)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkGqaAttendArgs {
+    /// BF16 `[rows, (q_heads + 2 · kv_heads) · head_dim]`: the rotated queries K15 left.
+    pub qkv: Dev,
+    /// BF16 `[rows, q_heads · head_dim]`.
+    pub out: Dev,
+    /// As [`SpkGqaKvArgs::tree`].
+    pub tree: Dev,
+    pub ctl: Dev,
+    pub slot: Dev,
+    pub start_position: u64,
+    pub rows: u32,
+    pub from_ctl: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub q_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub reserved: u32,
+}
+
+/// One call of the dense GQA kernel families, which only the reference backend has
+/// ([`Backend::launch_dense`]). They are outside [`KernelCall`] so that the 14 families of the C
+/// ABI, and every backend that matches on them, are untouched.
+#[derive(Debug, Clone, Copy)]
+pub enum DenseCall<'a> {
+    GqaKv(&'a SpkGqaKvArgs),
+    GqaAttend(&'a SpkGqaAttendArgs),
+}
+
+impl DenseCall<'_> {
+    /// The kernel family id: K15 or K16.
+    pub fn family(&self) -> &'static str {
+        match self {
+            DenseCall::GqaKv(_) => "K15",
+            DenseCall::GqaAttend(_) => "K16",
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            DenseCall::GqaKv(_) => "gqa_kv",
+            DenseCall::GqaAttend(_) => "gqa_attend",
+        }
+    }
+}
+
 /// `(struct name, size, [(field, offset)])` for every C struct.
 pub type AbiLayout = Vec<(&'static str, usize, Vec<(&'static str, usize)>)>;
 
@@ -1082,6 +1191,16 @@ pub trait Backend: Send {
     fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
         let _ = (dst, src, bytes);
         Ok(None)
+    }
+    /// Whether [`Backend::launch_dense`] runs the dense GQA families K15 and K16.
+    fn has_dense_kernels(&self) -> bool {
+        false
+    }
+    /// One call of the dense GQA families (K15 `gqa_kv`, K16 `gqa_attend`): the attention of the
+    /// dense architecture, which the CUDA backend does not have yet. Recorded into a graph like a
+    /// [`Backend::launch`].
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!("{} {} (dense GQA) on {}", call.family(), call.name(), self.caps().name)))
     }
 }
 

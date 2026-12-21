@@ -77,7 +77,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--max-prefill-rows N` | `8192` | rows per prefill pass (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
 | `--residency auto\|hybrid\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3, §7.6); `auto` is `device` on CUDA; on the reference backend any tier but `auto` exits 4 |
 | `--profile auto\|moe\|dense` | `auto` | **runtime profile** ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)): the execution path over the weights. `auto` follows the artifact's tensor table — `moe` if any block holds a router or routed experts, `dense` otherwise. `dense` on an artifact with routed experts exits 2; so does a changed router flag where the resolved profile is `dense`; `moe` on an artifact without routed experts runs with a warning (a control arm). Fixed for the life of the engine; not the kernel profiler (`--profile-kernels`) |
-| `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixture. `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
+| `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixtures and for a dense GQA artifact (its attention kernels K15 and K16 have no CUDA build: `cuda` and `shadow` exit 4 on one). `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
 | `--precapture default\|all\|none` | `default` | which step graphs to capture at start. As built (M2): `default` and `all` capture the program of a step shape as a CUDA graph the first time the shape runs and replay it afterwards; `none` launches every step kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3). Also `SPARKPLUG_PRECAPTURE`, and on `run` and `bench` |
@@ -236,10 +236,10 @@ Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`) |
+| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4) |
 | `--w25 FILE` | required for recipe `w25-int4-mxfp8` | CHW25V01 routed-expert file |
 | `--shortlist FILE.json` | none | draft-head shortlist; without it the artifact supports only K = 0 |
-| `--recipe w25-int4-mxfp8\|mxfp4` | `w25-int4-mxfp8` | |
+| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `w25-int4-mxfp8` otherwise; `int4` is refused for the hybrid, the others for a dense checkpoint |
 | `-o`, `--output FILE.splug` | required | must end in `.splug` |
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |

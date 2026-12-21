@@ -28,6 +28,8 @@ pub enum TensorRole {
     DsaIdxKnorm = 0x0035,
     MlpW1 = 0x0040,
     MlpW2 = 0x0041,
+    /// The up projection of a SwiGLU MLP (`MLP_W1` is its gate, `MLP_W2` its down projection).
+    MlpW3 = 0x0042,
     MoeGate = 0x0050,
     MoeRouterBias = 0x0051,
     MoeLatentDown = 0x0052,
@@ -44,10 +46,17 @@ pub enum TensorRole {
     MtpDraftHead = 0x0072,
     MtpShortlistIds = 0x0073,
     MtpIdxNorms = 0x0074,
+    /// GQA attention: `[(q_heads + 2·kv_heads)·head_dim, d_model]`, the q heads, then the k heads,
+    /// then the v heads; the rows of each q and k head in the rotate-half RoPE order.
+    AttnQkv = 0x0080,
+    /// `[d_model, q_heads·head_dim]`.
+    AttnOproj = 0x0081,
+    /// RAW_F32 `[head_dim / 2]`: the RoPE inverse frequencies, scaling included (global).
+    RopeInvFreq = 0x0082,
 }
 
 impl TensorRole {
-    pub const ALL: [TensorRole; 37] = [
+    pub const ALL: [TensorRole; 41] = [
         TensorRole::EmbedTok,
         TensorRole::FinalNorm,
         TensorRole::ResidMixerNorm,
@@ -69,6 +78,7 @@ impl TensorRole {
         TensorRole::DsaIdxKnorm,
         TensorRole::MlpW1,
         TensorRole::MlpW2,
+        TensorRole::MlpW3,
         TensorRole::MoeGate,
         TensorRole::MoeRouterBias,
         TensorRole::MoeLatentDown,
@@ -85,6 +95,9 @@ impl TensorRole {
         TensorRole::MtpDraftHead,
         TensorRole::MtpShortlistIds,
         TensorRole::MtpIdxNorms,
+        TensorRole::AttnQkv,
+        TensorRole::AttnOproj,
+        TensorRole::RopeInvFreq,
     ];
 
     pub fn from_u16(v: u16) -> Option<TensorRole> {

@@ -1,4 +1,5 @@
 //! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify.
+pub mod dense;
 pub mod inspect;
 pub mod inventory;
 pub mod plan;
@@ -78,13 +79,50 @@ pub fn read_shortlist(path: &Path) -> Result<Vec<u32>, FormatError> {
     serde_json::from_slice(&b).map_err(|e| FormatError::Inventory(format!("{}: expected a JSON array of token ids: {e}", path.display())))
 }
 
+/// The parameters `META_PARAMS` stores, and the dimensions read from them: a hybrid checkpoint's
+/// `params.json` verbatim; a dense checkpoint's canonical parameters, from its `params.json` or its
+/// Hugging Face `config.json` ([`dense`]).
+fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
+    let (params, layout) = match ckpt.layout {
+        dense::SourceLayout::Hf => (dense::canonical_from_hf(&ckpt.file("config.json")?)?, dense::SourceLayout::Hf),
+        dense::SourceLayout::Consolidated => {
+            let raw = ckpt.file("params.json")?;
+            let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| FormatError::Inventory(format!("params.json: {e}")))?;
+            if !dense::is_dense(&v) {
+                let dims = Dims::from_params(&raw)?;
+                return Ok((raw, dims));
+            }
+            (dense::canonical_from_consolidated(&v)?, dense::SourceLayout::Consolidated)
+        }
+    };
+    let mut dims = Dims::from_params(&params)?;
+    if let Some(dd) = dims.dense.as_mut() {
+        dd.layout = layout;
+    }
+    Ok((params, dims))
+}
+
+/// The recipe a checkpoint converts with when none is named: `int4` for a dense model (it has no
+/// routed experts), `w25-int4-mxfp8` for the hybrid.
+pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
+    let (_, dims) = read_params(&Checkpoint::open(checkpoint)?)?;
+    Ok(if dims.dense.is_some() { RecipeId::INT4 } else { RecipeId::W25_INT4_MXFP8 })
+}
+
 /// Inventory (§8.2 step 1) and plan (step 2). `dry` allows a missing W25 file and a
 /// rows-only shortlist.
 pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), FormatError> {
     let ckpt = Checkpoint::open(&opts.checkpoint)?;
-    let params = ckpt.file("params.json")?;
-    let tekken_json = ckpt.file("tekken.json")?;
-    let dims = Dims::from_params(&params)?;
+    let (params, dims) = read_params(&ckpt)?;
+    let tekken_json = ckpt.file("tekken.json").map_err(|e| match &dims.dense {
+        Some(_) => FormatError::Inventory(format!(
+            "a dense checkpoint converts with its Tekken tokenizer, tekken.json (a Hugging Face tokenizer.json is not read): {e}"
+        )),
+        None => e,
+    })?;
+    if dims.dense.is_some() && opts.w25.is_some() {
+        return Err(FormatError::Inventory("--w25 holds routed experts; a dense checkpoint has none".into()));
+    }
     let toktab = TokTab::from_tekken_json(&tekken_json)?;
     if (toktab.n_regular() + toktab.n_special()) as u64 != dims.vocab {
         return Err(FormatError::Inventory(format!(
@@ -111,7 +149,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         (None, None) => None,
     };
     let w25 = match (&opts.w25, opts.recipe) {
-        (Some(p), RecipeId::W25_INT4_MXFP8) => {
+        (Some(p), RecipeId::W25_INT4_MXFP8) if dims.dense.is_none() => {
             let f = W25File::open(p)?;
             f.validate(&W25Expect {
                 num_experts: dims.experts as u32,
@@ -121,10 +159,10 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
             })?;
             Some(f)
         }
-        (None, RecipeId::W25_INT4_MXFP8) if !dry => {
+        (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.dense.is_none() => {
             return Err(FormatError::Inventory("recipe w25-int4-mxfp8 needs --w25 FILE".into()));
         }
-        (_, r) if r != RecipeId::W25_INT4_MXFP8 && r != RecipeId::MXFP4 => {
+        (_, r) if r != RecipeId::W25_INT4_MXFP8 && r != RecipeId::MXFP4 && r != RecipeId::INT4 => {
             return Err(FormatError::Unsupported(format!("recipe id {}", r.0)));
         }
         _ => None,

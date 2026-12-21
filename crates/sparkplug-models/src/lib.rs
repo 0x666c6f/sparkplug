@@ -1,10 +1,62 @@
 //! sparkplug-models: architecture adapters (ARCHITECTURE.md §3.2).
 //!
 //! NemoChonk-Nano and the tiny fixture are one hybrid program ([`HybridArch`]) over different
-//! dimensions; the block structure comes from the artifact's inventory.
+//! dimensions; the block structure comes from the artifact's inventory. Dense GQA models (the
+//! Llama-3 / Mistral-dense family) and the tiny dense fixture are one dense program
+//! ([`DenseArch`], ADR-011's `dense` runtime profile). [`model_from_store`] picks the program an
+//! artifact's architecture id names.
+pub mod dense;
 pub mod hybrid;
 
+use std::sync::Arc;
+
+use sparkplug_core::arch::ModelArch;
+use sparkplug_core::engine::RouterConfig;
+use sparkplug_core::error::ArchError;
+use sparkplug_core::weights::WeightStore;
+
+pub use dense::{BoundDense, DenseArch, DenseDims, WindowBuffers};
 pub use hybrid::{arch_from_store, BlockPlan, FfnKind, HybridArch, HybridDims, MixerKind, Routing};
+
+/// The architecture an artifact declares: the hybrid program (with the routing the engine
+/// configures) or the dense one.
+pub fn model_from_store(store: &dyn WeightStore, router: &RouterConfig) -> Result<Arc<dyn ModelArch>, ArchError> {
+    if store.arch_id().is_dense() {
+        return Ok(dense::dense_from_store(store)?);
+    }
+    Ok(arch_from_store(store, router)?)
+}
+
+/// The tiny dense test architecture: three blocks of GQA (4 q heads over 2 KV heads, head_dim 16)
+/// and SwiGLU (hidden 128), D = 64, V = 512.
+pub mod tiny_dense {
+    use super::DenseArch;
+    use sparkplug_core::error::ArchError;
+    use sparkplug_core::ids::ArchId;
+    use sparkplug_core::weights::WeightStore;
+
+    pub fn from_store(store: &dyn WeightStore) -> Result<DenseArch, ArchError> {
+        if store.arch_id() != ArchId::TINY_DENSE {
+            return Err(ArchError::Unsupported(format!("not a tiny-dense artifact ({})", store.arch_id().name())));
+        }
+        DenseArch::from_store(store)
+    }
+}
+
+/// A dense GQA model (`DENSE_GQA`): Llama-3 / Mistral-dense shapes, any layer count.
+pub mod dense_gqa {
+    use super::DenseArch;
+    use sparkplug_core::error::ArchError;
+    use sparkplug_core::ids::ArchId;
+    use sparkplug_core::weights::WeightStore;
+
+    pub fn from_store(store: &dyn WeightStore) -> Result<DenseArch, ArchError> {
+        if store.arch_id() != ArchId::DENSE_GQA {
+            return Err(ArchError::Unsupported(format!("not a dense GQA artifact ({})", store.arch_id().name())));
+        }
+        DenseArch::from_store(store)
+    }
+}
 
 /// The tiny test architecture: two blocks (GDP + dense MLP, DSA + latent MoE), D = 64, V = 512.
 pub mod tiny_fixture {

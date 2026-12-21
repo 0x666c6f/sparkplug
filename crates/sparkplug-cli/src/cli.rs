@@ -139,7 +139,8 @@ pub enum PrecaptureArg {
 /// Which backend runs the kernels.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum BackendChoice {
-    /// CUDA for NemoChonk-Nano, the reference backend for the tiny fixture.
+    /// CUDA for NemoChonk-Nano; the reference backend for the tiny fixtures and for dense GQA
+    /// artifacts (their attention kernels, K15 and K16, are the reference backend's alone so far).
     Auto,
     /// The CPU FP32 oracle (tiny fixtures only at useful speed).
     Reference,
@@ -440,7 +441,8 @@ pub enum Suite {
 
 #[derive(Debug, Args)]
 pub struct ConvertArgs {
-    /// Checkpoint directory (params.json, tekken.json, consolidated-*.safetensors).
+    /// Checkpoint directory: params.json, tekken.json, consolidated-*.safetensors — or, for a
+    /// dense GQA model in Hugging Face's layout, config.json, tekken.json, model-*.safetensors.
     #[arg(long, value_name = "DIR")]
     pub from_safetensors: Option<PathBuf>,
     /// CHW25V01 routed-expert file (required for recipe w25-int4-mxfp8).
@@ -452,7 +454,9 @@ pub struct ConvertArgs {
     /// Plan-only stand-in for --shortlist in a dry run (default 44,800 for NemoChonk-Nano).
     #[arg(long, value_name = "N", requires = "dry_run")]
     pub shortlist_rows: Option<u64>,
-    #[arg(long, default_value = "w25-int4-mxfp8")]
+    /// w25-int4-mxfp8 or mxfp4 (the hybrid), int4 (a dense GQA model); `auto` picks from the
+    /// checkpoint: int4 without routed experts, w25-int4-mxfp8 with.
+    #[arg(long, default_value = "auto")]
     pub recipe: String,
     #[arg(short, long, value_name = "FILE.splug")]
     pub output: Option<PathBuf>,

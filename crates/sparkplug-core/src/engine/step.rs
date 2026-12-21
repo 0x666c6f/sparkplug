@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use smallvec::SmallVec;
 
-use super::batch::{mtp_k_for_batch, BatchPlan};
+use super::batch::BatchPlan;
 use super::fifo::{Next, Queued};
 use super::prefill::passes_with;
 use super::*;
@@ -33,6 +33,7 @@ use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NU
 use crate::ids::{Position, SlotId, TokenId};
 use crate::profile::ResolvedProfile;
 use crate::sampler::{sample_logits, verify_commit, GraphSampler, History, HostSampler, LogitRows, Sampler, SamplerSite};
+use crate::speculation::{k_for_batch, Operands};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
     mtp_observe, CacheOutcome, ChunkRecord, HeadFallback, Mode, Quantiles, RequestRecord, SpanKind, StateGauges, StepShapeWord, MTP_POSITIONS,
@@ -295,6 +296,13 @@ impl Runner {
         let geom = arch.state_geometry();
         if pool.geometry() != &geom {
             return Err(EngineError::Config("state pool geometry differs from the architecture's".into()));
+        }
+        if arch.needs_dense_kernels() && !backend.has_dense_kernels() {
+            return Err(EngineError::Config(format!(
+                "{} needs the dense GQA kernels (K15, K16), which {} does not have: run it on the reference backend",
+                arch.spec().name,
+                backend.caps().name
+            )));
         }
         if weights.residency() == Residency::HostOnly {
             backend.adopt(weights.payload_region(), true)?;
@@ -559,7 +567,7 @@ impl Runner {
     fn tick(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
         let decoding: SmallVec<[SlotId; 16]> = active.iter().filter(|a| a.phase == Phase::Decode).map(|a| a.slot).collect();
         let k_req = active.iter().filter(|a| a.phase == Phase::Decode).map(|a| a.k_requested).max().unwrap_or(0);
-        let plan = BatchPlan::new(&decoding, k_req, self.k_max);
+        let plan = BatchPlan::new(&decoding, k_req, self.k_max, self.runtime_profile);
         let t0 = Instant::now();
         let mut i = 0;
         while i < active.len() {
@@ -624,9 +632,10 @@ impl Runner {
         a.q.req.max_new_tokens.saturating_sub(a.emitted.len() as u32)
     }
 
-    /// The request's K under the batch policy for a batch of `batch` decoding slots.
+    /// The request's K under the runtime profile's batch rule for a batch of `batch` decoding
+    /// slots (one activation operand, as [`BatchPlan::new`]).
     fn k_of(&self, a: &Active, batch: u32) -> u8 {
-        mtp_k_for_batch(a.k_requested.min(self.k_max), batch)
+        k_for_batch(self.runtime_profile, a.k_requested.min(self.k_max), batch, Operands::One)
     }
 
     /// Whether a window at `position`, and the drafts made after it, stay inside the slot: the

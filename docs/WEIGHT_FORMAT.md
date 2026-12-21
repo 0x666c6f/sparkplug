@@ -102,8 +102,8 @@ embeddings, then the sparsely read routed experts.
 | 20 | 4 | u32 | `endian_tag` | `0x01020304` (reads as `04 03 02 01` on disk) |
 | 24 | 8 | u64 | `file_bytes` | total file size |
 | 32 | 8 | u64 | `flags` | bit 0 `HAS_MTP`, bit 1 `HAS_Q2_SCREEN`, bit 2 `HAS_TOKTAB`, bit 3 `REPRODUCIBLE`, bit 4 `HAS_VISION` (reserved, 0 in v1); others 0 |
-| 40 | 4 | u32 | `arch_id` | 1 = `nemochonk_nano`; 0x8000_0001 = `tiny_fixture` (tests) |
-| 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4` |
+| 40 | 4 | u32 | `arch_id` | 1 = `nemochonk_nano`; 2 = `dense_gqa` (§4.4); 0x8000_0001 = `tiny_fixture`, 0x8000_0002 = `tiny_dense` (tests) |
+| 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4`; 3 = `int4` (dense GQA, §4.4) |
 | 48 | 8 | u64 | `section_table_offset` | 4,096 |
 | 56 | 4 | u32 | `section_count` | |
 | 60 | 4 | u32 | `section_entry_bytes` | 64 |
@@ -205,7 +205,8 @@ converter writes the header last, after the footer and `fsync`.
 ### 4.1 Roles
 
 A role says *what a tensor is for*; `ModelArch::required_tensors` ([ARCHITECTURE.md](ARCHITECTURE.md) §3.2)
-lists the (role, layer) pairs an architecture needs for a recipe.
+lists the (role, layer) pairs an architecture needs for a recipe. The table is NemoChonk-Nano's; the
+dense GQA architecture's roles (`MLP_W3`, `ATTN_QKV`, `ATTN_OPROJ`, `ROPE_INV_FREQ`) are in §4.4.
 
 | Value | Role | Per | Logical shape | Checkpoint source `[CKPT]` |
 |---:|---|---|---|---|
@@ -294,6 +295,55 @@ The W25 file's directory lists exactly the 28 latent-MoE mixer sublayers
 the dense trunk keeps the same formats in both recipes. The vision encoder (3,339.2 MB in the baseline
 `[STUDY §2.1]`) is not stored: version 1 is text-only ([SPEC.md](SPEC.md) §11).
 
+### 4.4 Dense GQA artifacts (`dense_gqa`, recipe `int4`)
+
+ADR-011's `dense` runtime profile serves the Llama-3 / Mistral-dense family: per block RMSNorm,
+grouped-query attention with RoPE, RMSNorm, a SwiGLU MLP; no router, no routed experts. Every block
+has the same tensors; `layer` is the block index.
+
+| Value | Role | Per | Logical shape | Format | Consolidated source | Hugging Face source |
+|---:|---|---|---|---|---|---|
+| 0x0001 | `EMBED_TOK` | model | [V, d] | `RAW_BF16` | `tok_embeddings.weight` | `model.embed_tokens.weight` |
+| 0x0002 | `FINAL_NORM` | model | [d] | `RAW_BF16` | `norm.weight` | `model.norm.weight` |
+| 0x0010 | `RESID_MIXER_NORM` | block | [d] | `RAW_BF16` | `layers.{l}.attention_norm.weight` | `model.layers.{l}.input_layernorm.weight` |
+| 0x0080 | `ATTN_QKV` | block | [(Hq + 2·Hkv)·hd, d] | `INT4G32_T16` | `layers.{l}.attention.{wq, wk, wv}.weight` stacked, q and k rows permuted | `model.layers.{l}.self_attn.{q, k, v}_proj.weight` stacked |
+| 0x0081 | `ATTN_OPROJ` | block | [d, Hq·hd] | `INT4G32_T16` | `layers.{l}.attention.wo.weight` | `model.layers.{l}.self_attn.o_proj.weight` |
+| 0x0012 | `RESID_FFN_NORM` | block | [d] | `RAW_BF16` | `layers.{l}.ffn_norm.weight` | `model.layers.{l}.post_attention_layernorm.weight` |
+| 0x0040 | `MLP_W1` | block | [hidden, d] | `INT4G32_T16` | `layers.{l}.feed_forward.w1.weight` (gate) | `model.layers.{l}.mlp.gate_proj.weight` |
+| 0x0042 | `MLP_W3` | block | [hidden, d] | `INT4G32_T16` | `layers.{l}.feed_forward.w3.weight` (up) | `model.layers.{l}.mlp.up_proj.weight` |
+| 0x0041 | `MLP_W2` | block | [d, hidden] | `INT4G32_T16` | `layers.{l}.feed_forward.w2.weight` (down) | `model.layers.{l}.mlp.down_proj.weight` |
+| 0x0082 | `ROPE_INV_FREQ` | model | [hd / 2] | `RAW_F32` | derived from the parameters | same |
+| 0x0060 | `HEAD_INT4` | model | [V, d] | `INT4G32_T16` | `output.weight` (`tok_embeddings.weight` when tied) | `lm_head.weight` (`model.embed_tokens.weight` when tied) |
+| 0x0061, 0x0062 | `HEAD_Q2_*` | model | as §4.1 | `Q2G64_*` | derived from the head (§6.7) | same |
+
+Tensor names, in file order: per block `blk.<l>.attn_norm`, `blk.<l>.attn.qkv`, `blk.<l>.attn.o_proj`,
+`blk.<l>.ffn_norm`, `blk.<l>.mlp.w1`, `blk.<l>.mlp.w3`, `blk.<l>.mlp.w2`; then `final.norm`,
+`rope.inv_freq`, `head.lm`, the Q2 screen, `embed.tok`. `ATTN_QKV` stacks q, k, v rows (q heads, then the
+KV heads' k, then their v); KV head `g` serves q heads `g·Hq/Hkv … (g + 1)·Hq/Hkv − 1`.
+
+Sections: TRUNK (the blocks, `FINAL_NORM`, `ROPE_INV_FREQ`), HEAD, EMBED; no MTP, no EXPERTS. A shortlist,
+`--w25` and the hybrid's recipes are refused for a dense checkpoint, and recipe `int4` for the hybrid.
+
+**One RoPE layout: rotate-half.** The artifact pairs element `i` of a head with `i + hd/2` (Hugging
+Face's convention). A consolidated checkpoint pairs `(2i, 2i + 1)` (interleaved); the converter permutes
+the rows of each q and k head — artifact row `j·hd/2 + i` is source row `2i + j` — the permutation Hugging
+Face's own conversion applies, and v rows stay. Both layouts of one model therefore convert to the same
+payload (`payload_blake3` covers the payload sections only), and `sparkplug convert --verify` checks an
+artifact against either.
+
+**`ROPE_INV_FREQ`** is `θ^(−2i/hd)` for `i < hd/2`, scaled as the parameters say (none, `linear`, or
+Llama 3.1's `llama3` rule: wavelengths below `original_max_position_embeddings / high_freq_factor` kept,
+above `… / low_freq_factor` divided by `factor`, a smooth blend between), computed in f64 and rounded
+once to f32. Other scalings (YaRN, dynamic NTK, LongRoPE) are refused, not approximated. Kernel K15
+rotates position `p` by `θ_i = f32(p) · inv_freq[i]` (f32), sine and cosine in f64.
+
+**Not converted:** projection biases (`attention_bias`, `mlp_bias`), activations other than SiLU,
+vision encoders (`vision_encoder`, `model_type` `mistral3`), `model_type`s other than `llama` and
+`mistral`, F16 or F32 sources (BF16 only, as for the hybrid), and Hugging Face's `tokenizer.json`: the
+converter reads the Tekken tokenizer (`tekken.json`), so Llama-3 checkpoints and Mistral releases with a
+SentencePiece tokenizer (`tokenizer.model.v3`) do not convert yet. A sliding window caps the served
+context at the window (the artifact's attention is full, which is exact inside it).
+
 ---
 
 ## 5. Metadata blobs
@@ -302,6 +352,15 @@ the dense trunk keeps the same formats in both recipes. The vision encoder (3,33
 
 The checkpoint's `params.json` verbatim (3,908 B `[CKPT]`). The engine parses it once at load; it is the
 only source of architecture hyper-parameters at run time.
+
+A dense GQA artifact (§4.4) stores its **canonical parameters** instead, the same for both source layouts
+of one model: `sparkplug_arch` (`dense_gqa` or `tiny_dense`), `dim`, `n_layers`, `head_dim`, `hidden_dim`,
+`n_heads`, `n_kv_heads`, `norm_eps`, `vocab_size`, `rope_theta`, `rope_scaling` (null or the scaling
+object), `max_position_embeddings`, `tied_embeddings`, and `rope_layout: "rotate_half"`. From a
+consolidated `params.json` the defaults are Mistral's (`head_dim = dim / n_heads`, `n_kv_heads = n_heads`,
+`norm_eps` 1e-5, `rope_theta` 10,000, a context of 32,768 when none is named); from a Hugging Face
+`config.json` the keys are `hidden_size`, `num_hidden_layers`, `intermediate_size`,
+`num_attention_heads`, `num_key_value_heads`, `rms_norm_eps`, `tie_word_embeddings`, … .
 
 ### 5.2 `META_TOKENIZER_JSON`
 
@@ -757,10 +816,10 @@ changes in this section:
 
 | Input | Flag | Required for | Notes |
 |---|---|---|---|
-| Checkpoint directory | `--from-safetensors DIR` | always | `params.json`, `tekken.json`, `consolidated-*.safetensors`. Only headers are parsed up front; tensors are read by `pread`, one at a time. |
+| Checkpoint directory | `--from-safetensors DIR` | always | `params.json`, `tekken.json`, `consolidated-*.safetensors` — or, for a dense GQA model in Hugging Face's layout (§4.4), `config.json`, `tekken.json`, `model-*.safetensors` (consolidated shards win when a directory holds both). Only headers are parsed up front; tensors are read by `pread`, one at a time. |
 | W25 expert file | `--w25 FILE` | recipe `w25-int4-mxfp8` | A CHW25V01 file. The converter imports it; it does **not** run Hessian calibration or LDLQ. |
 | Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it the artifact has no draft head and the engine refuses `K > 0`. |
-| Recipe | `--recipe NAME` | always | `w25-int4-mxfp8` (default) or `mxfp4`. |
+| Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `w25-int4-mxfp8` with), `w25-int4-mxfp8`, `mxfp4` or `int4` (dense GQA only, §4.4). |
 
 "Convert from MXFP4" means recipe `mxfp4`: the checkpoint's packed experts are copied unchanged.
 
@@ -937,3 +996,10 @@ The repository carries a `tiny_fixture` artifact (arch id `0x8000_0001`, a 2-blo
 together with the expected FP32 dequantization of every tensor. It exercises every format, every section
 kind and every alignment rule, and is the fixture for the format round-trip tests
 ([SPEC.md](SPEC.md) §9, seam S3).
+
+The `tiny_dense` fixture (arch id `0x8000_0002`, recipe `int4`; `sparkplug_format::fixture::dense`) is a
+seeded 3-block dense GQA model (d 64, 4 q heads over 2 KV heads of 16, SwiGLU 128, vocabulary 512) written
+in either source layout, optionally with a tied head and Llama 3.1 RoPE scaling. Its INT4 weights lie on
+the `INT4G32_T16` grid (per group a power-of-two scale, a zero point in 6..=9, codes reaching 0 and 15), so
+conversion is exact and `oracle_logits`, a textbook f64 forward pass over the *source* checkpoint in its
+own RoPE convention, is the reference the engine is held to (`crates/sparkplug-models/tests/dense.rs`).

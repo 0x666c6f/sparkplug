@@ -14,6 +14,7 @@ pub mod numerics;
 pub mod profile;
 pub mod reference;
 pub mod sampler;
+pub mod speculation;
 pub mod state;
 pub mod telemetry;
 pub mod testing;
@@ -21,7 +22,7 @@ pub mod tokenizer;
 pub mod weights;
 
 pub use arch::*;
-pub use backend::{Backend, KernelCall};
+pub use backend::{Backend, DenseCall, KernelCall};
 pub use engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, Health};
 pub use error::*;
 pub use ids::*;

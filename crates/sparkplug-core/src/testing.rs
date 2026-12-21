@@ -165,6 +165,12 @@ impl Backend for SharedBackend {
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
         self.0.lock().unwrap().read(src, out)
     }
+    fn has_dense_kernels(&self) -> bool {
+        true
+    }
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        self.0.lock().unwrap().launch_dense(call)
+    }
 }
 
 impl<B: Backend> Backend for InterposedBackend<B> {
@@ -248,6 +254,12 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
         self.inner.stream_copy(dst, src, bytes)
+    }
+    fn has_dense_kernels(&self) -> bool {
+        self.inner.has_dense_kernels()
+    }
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch_dense(call)
     }
 }
 

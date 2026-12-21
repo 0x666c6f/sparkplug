@@ -71,6 +71,39 @@ pub fn fixture() -> &'static Fixture {
     })
 }
 
+/// The tiny dense checkpoint (consolidated layout) and the artifact the CLI converted from it
+/// with the default recipe (once per test binary).
+pub struct DenseFixture {
+    pub dir: tempfile::TempDir,
+    pub checkpoint: PathBuf,
+    pub artifact: PathBuf,
+    pub convert_output: String,
+}
+
+pub fn dense_fixture() -> &'static DenseFixture {
+    static F: OnceLock<DenseFixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = fixture::dense::write_checkpoint(dir.path(), 7, fixture::dense::Variant::NATIVE).unwrap();
+        let artifact = dir.path().join("tiny-dense.splug");
+        let o = run(&["convert", "--from-safetensors", s(&checkpoint), "-o", s(&artifact), "--reproducible", "--threads", "2"]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        DenseFixture { convert_output: stdout(&o), dir, checkpoint, artifact }
+    })
+}
+
+/// One POST of a JSON body on a fresh connection: status and body.
+pub fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    write!(s, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        .unwrap();
+    let mut r = String::new();
+    s.read_to_string(&mut r).unwrap();
+    let status = r.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, r.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+}
+
 /// One GET on a fresh connection: status and body.
 pub fn http_get(addr: &str, path: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();

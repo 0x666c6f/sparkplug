@@ -1,10 +1,12 @@
 //! Inventory (§8.2 step 1): what tensors an artifact holds for a NemoChonk-format checkpoint,
 //! where each comes from and how it is transformed. Dimensions come from `params.json`, so the
-//! same code converts the 95B reference checkpoint and the tiny fixture.
+//! same code converts the 95B reference checkpoint and the tiny fixture. A dense GQA checkpoint
+//! (`Dims::dense`) has its own list ([`super::dense`]).
 use sparkplug_core::layouts::{int4_stride, mxfp8_stride, ExpertGeom, W25_SIGN_MASK};
 use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
 
+use super::dense::{self, DenseDims, SourceLayout};
 use super::safetensors::Checkpoint;
 use crate::FormatError;
 
@@ -54,6 +56,8 @@ pub struct Dims {
     pub expert_hidden: u64,
     pub expert_latent: u64,
     pub has_mtp: bool,
+    /// A dense GQA model: no blocks of the hybrid pattern, and every hybrid field 0.
+    pub dense: Option<DenseDims>,
 }
 
 /// Parses the hybrid layer pattern: `M` GDP mixer, `*` DSA mixer, `-` dense MLP, `E` latent MoE.
@@ -86,6 +90,29 @@ pub fn parse_pattern(p: &str) -> Result<Vec<Block>, FormatError> {
 impl Dims {
     pub fn from_params(json: &[u8]) -> Result<Dims, FormatError> {
         let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Inventory(format!("params.json: {e}")))?;
+        if dense::is_dense(&v) {
+            let (arch, d, vocab, hidden, dd) = dense::parse(&v)?;
+            return Ok(Dims {
+                arch,
+                d,
+                vocab,
+                blocks: vec![],
+                hidden,
+                gdp_heads: 0,
+                gdp_dk: 0,
+                gdp_dv: 0,
+                gdp_householder: 0,
+                dsa_q: dd.q_heads * dd.head_dim,
+                dsa_kv: dd.kv_heads * dd.head_dim,
+                idx_heads: 0,
+                idx_dim: 0,
+                experts: 0,
+                expert_hidden: 0,
+                expert_latent: 0,
+                has_mtp: false,
+                dense: Some(dd),
+            });
+        }
         let get = |path: &str| -> Result<u64, FormatError> {
             let mut x = &v;
             for k in path.split('.') {
@@ -120,6 +147,7 @@ impl Dims {
             expert_hidden: get("moe.expert_hidden_dim")?,
             expert_latent: get("moe.expert_latent_dim")?,
             has_mtp: v["mtp"]["n_layers"].as_u64().unwrap_or(0) > 0,
+            dense: None,
         };
         Ok(d)
     }
@@ -161,6 +189,15 @@ pub enum Src {
     Raw(Vec<String>),
     /// Row-stacked BF16 matrices, quantized to INT4-g32.
     Int4(Vec<String>),
+    /// As `Int4`, with the rows of each q and k head (the first `rope_rows` rows) permuted from
+    /// interleaved RoPE pairs to rotate-half ([`dense::rope_source_row`]).
+    Int4Rope {
+        parts: Vec<String>,
+        rope_rows: u64,
+        head_dim: u64,
+    },
+    /// The RoPE inverse frequencies, derived from the parameters ([`dense::inv_freq`]).
+    RopeInvFreq,
     /// Rows of the LM head selected by the shortlist (`MTP_DRAFT_HEAD`).
     DraftHead,
     /// Row-stacked BF16 matrices with their `qscale_weight`, converted to MXFP8. Names without `.weight`.
@@ -290,7 +327,7 @@ impl Builder<'_> {
     #[allow(clippy::too_many_arguments)]
     fn int4(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, k: u64, src: Src) -> Result<(), FormatError> {
         Self::check_tile(&name, n, k)?;
-        if let Src::Int4(parts) = &src {
+        if let Src::Int4(parts) | Src::Int4Rope { parts, .. } = &src {
             self.check_rows(parts, n, k, &name)?;
         }
         let stride = int4_stride(k);
@@ -367,9 +404,105 @@ impl Builder<'_> {
     }
 }
 
+/// The Q2 screen of a `[v, d]` LM head (HEAD section).
+fn q2_screen(b: &mut Builder, v: u64, d: u64) -> Result<(), FormatError> {
+    use TensorRole as R;
+    let h = SecKey::Head;
+    if v % 16 != 0 || d % 64 != 0 {
+        return Err(FormatError::Inventory(format!("Q2 screen needs V % 16 == 0 and D % 64 == 0 (V {v}, D {d})")));
+    }
+    let (tiles, groups) = (v / 16, d / 64);
+    let mut c = Builder::base(
+        "head.q2.codes".into(),
+        R::HeadQ2Codes,
+        LAYER_GLOBAL,
+        TensorFormat::Q2G64Codes,
+        &[tiles, groups, 64],
+        h,
+        tiles * groups * 256,
+        Src::Q2Codes,
+    );
+    c.stride = groups * 256;
+    c.group = 64;
+    b.push(c);
+    let mut p = Builder::base(
+        "head.q2.params".into(),
+        R::HeadQ2Params,
+        LAYER_GLOBAL,
+        TensorFormat::Q2G64Params,
+        &[tiles, groups, 16, 2],
+        h,
+        tiles * groups * 64,
+        Src::Q2Params,
+    );
+    p.stride = groups * 64;
+    p.group = 64;
+    b.push(p);
+    Ok(())
+}
+
+/// The tensor list of a dense GQA checkpoint (recipe `int4`): per block the two RMSNorm weights,
+/// the fused QKV projection (q heads, k heads, v heads; rotate-half rows), the output projection
+/// and the SwiGLU MLP's gate (`w1`), up (`w3`) and down (`w2`) projections; the final norm and the
+/// RoPE inverse frequencies; the head and its Q2 screen; the embeddings.
+fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt: Option<&Checkpoint>) -> Result<Vec<Planned>, FormatError> {
+    use TensorRole as R;
+    if recipe != RecipeId::INT4 {
+        return Err(FormatError::Unsupported(format!("recipe {} on a dense checkpoint, which has no routed experts (its recipe is int4)", recipe.name())));
+    }
+    if shortlist_rows.is_some() {
+        return Err(FormatError::Inventory("a dense artifact has no draft head: a shortlist does not apply".into()));
+    }
+    let mut b = Builder { out: Vec::new(), ckpt };
+    let (d, v, hd) = (dims.d, dims.vocab, dd.head_dim);
+    let (qkv_rows, rope_rows) = dd.qkv_rows();
+    let t = SecKey::Trunk;
+    let hf = dd.layout == SourceLayout::Hf;
+    for l in 0..dd.layers {
+        let bi = l as u16;
+        let n = |r: &str| format!("blk.{bi}.{r}");
+        let src = |consolidated: &str, hf_name: &str| if hf { format!("model.layers.{l}.{hf_name}") } else { format!("layers.{l}.{consolidated}") };
+        b.raw(n("attn_norm"), R::ResidMixerNorm, bi, t, &[d], vec![src("attention_norm.weight", "input_layernorm.weight")])?;
+        let qkv = vec![
+            src("attention.wq.weight", "self_attn.q_proj.weight"),
+            src("attention.wk.weight", "self_attn.k_proj.weight"),
+            src("attention.wv.weight", "self_attn.v_proj.weight"),
+        ];
+        // A consolidated checkpoint's q and k rows pair interleaved; the artifact's rotate half.
+        let qkv = if hf { Src::Int4(qkv) } else { Src::Int4Rope { parts: qkv, rope_rows, head_dim: hd } };
+        b.int4(n("attn.qkv"), R::AttnQkv, bi, t, qkv_rows, d, qkv)?;
+        b.int4(n("attn.o_proj"), R::AttnOproj, bi, t, d, dd.q_heads * hd, Src::Int4(vec![src("attention.wo.weight", "self_attn.o_proj.weight")]))?;
+        b.raw(n("ffn_norm"), R::ResidFfnNorm, bi, t, &[d], vec![src("ffn_norm.weight", "post_attention_layernorm.weight")])?;
+        b.int4(n("mlp.w1"), R::MlpW1, bi, t, dims.hidden, d, Src::Int4(vec![src("feed_forward.w1.weight", "mlp.gate_proj.weight")]))?;
+        b.int4(n("mlp.w3"), R::MlpW3, bi, t, dims.hidden, d, Src::Int4(vec![src("feed_forward.w3.weight", "mlp.up_proj.weight")]))?;
+        b.int4(n("mlp.w2"), R::MlpW2, bi, t, d, dims.hidden, Src::Int4(vec![src("feed_forward.w2.weight", "mlp.down_proj.weight")]))?;
+    }
+    b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[d], vec![if hf { "model.norm.weight" } else { "norm.weight" }.into()])?;
+    let mut f = Builder::base("rope.inv_freq".into(), R::RopeInvFreq, LAYER_GLOBAL, TensorFormat::RawF32, &[hd / 2], t, hd / 2 * 4, Src::RopeInvFreq);
+    f.stride = hd / 2 * 4;
+    b.push(f);
+
+    let embed = if hf { "model.embed_tokens.weight" } else { "tok_embeddings.weight" };
+    let head = match (dd.tied, hf) {
+        (true, _) => embed,
+        (false, true) => "lm_head.weight",
+        (false, false) => "output.weight",
+    };
+    b.int4("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, v, d, Src::Int4(vec![head.into()]))?;
+    q2_screen(&mut b, v, d)?;
+    b.raw("embed.tok".into(), R::EmbedTok, LAYER_GLOBAL, SecKey::Embed, &[v, d], vec![embed.into()])?;
+    Ok(b.out)
+}
+
 /// The tensor list, in file order, for a recipe. `ckpt` enables the source checks.
 pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt: Option<&Checkpoint>) -> Result<Vec<Planned>, FormatError> {
     use TensorRole as R;
+    if let Some(dd) = &dims.dense {
+        return dense_tensors(dims, dd, recipe, shortlist_rows, ckpt);
+    }
+    if recipe == RecipeId::INT4 {
+        return Err(FormatError::Unsupported("recipe int4 has no expert format: a hybrid checkpoint converts with w25-int4-mxfp8 or mxfp4".into()));
+    }
     let mut b = Builder { out: Vec::new(), ckpt };
     let (d, v) = (dims.d, dims.vocab);
     let (q, k, vv, o) = dims.gdp_dims();
@@ -422,38 +555,8 @@ pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt:
     b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[d + 3], vec!["norm.weight".into(), "wide_residual_readout.read_logit".into()])?;
 
     // HEAD
-    let h = SecKey::Head;
-    b.int4("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, h, v, d, Src::Int4(vec!["output.weight".into()]))?;
-    if v % 16 != 0 || d % 64 != 0 {
-        return Err(FormatError::Inventory(format!("Q2 screen needs V % 16 == 0 and D % 64 == 0 (V {v}, D {d})")));
-    }
-    let (tiles, groups) = (v / 16, d / 64);
-    let mut c = Builder::base(
-        "head.q2.codes".into(),
-        R::HeadQ2Codes,
-        LAYER_GLOBAL,
-        TensorFormat::Q2G64Codes,
-        &[tiles, groups, 64],
-        h,
-        tiles * groups * 256,
-        Src::Q2Codes,
-    );
-    c.stride = groups * 256;
-    c.group = 64;
-    b.push(c);
-    let mut p = Builder::base(
-        "head.q2.params".into(),
-        R::HeadQ2Params,
-        LAYER_GLOBAL,
-        TensorFormat::Q2G64Params,
-        &[tiles, groups, 16, 2],
-        h,
-        tiles * groups * 64,
-        Src::Q2Params,
-    );
-    p.stride = groups * 64;
-    p.group = 64;
-    b.push(p);
+    b.int4("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, v, d, Src::Int4(vec!["output.weight".into()]))?;
+    q2_screen(&mut b, v, d)?;
 
     // EMBED
     b.raw("embed.tok".into(), R::EmbedTok, LAYER_GLOBAL, SecKey::Embed, &[v, d], vec!["tok_embeddings.weight".into()])?;
