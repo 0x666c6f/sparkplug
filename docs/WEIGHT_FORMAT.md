@@ -206,7 +206,9 @@ converter writes the header last, after the footer and `fsync`.
 
 A role says *what a tensor is for*; `ModelArch::required_tensors` ([ARCHITECTURE.md](ARCHITECTURE.md) §3.2)
 lists the (role, layer) pairs an architecture needs for a recipe. The table is NemoChonk-Nano's; the
-dense GQA architecture's roles (`MLP_W3`, `ATTN_QKV`, `ATTN_OPROJ`, `ROPE_INV_FREQ`) are in §4.4.
+dense GQA architecture's roles (`MLP_W3`, `ATTN_QKV`, `ATTN_OPROJ`, `ROPE_INV_FREQ`) are in §4.4. Its
+last two rows, `MTP_FC_3TAP` and `MTP_TAPS`, are the EAGLE-3 drafter's (ADR-013): `sparkplug-eagle3` maps
+them, `sparkplug convert` does not write them yet.
 
 | Value | Role | Per | Logical shape | Checkpoint source `[CKPT]` |
 |---:|---|---|---|---|
@@ -247,6 +249,8 @@ dense GQA architecture's roles (`MLP_W3`, `ATTN_QKV`, `ATTN_OPROJ`, `ROPE_INV_FR
 | 0x0072 | `MTP_DRAFT_HEAD` | MTP | [R, 3072] | rows of `output.weight` selected by the shortlist; R = shortlist length |
 | 0x0073 | `MTP_SHORTLIST_IDS` | MTP | [R] | the shortlist, strictly increasing u32 token ids |
 | 0x0074 | `MTP_IDX_NORMS` | MTP | [2, 3200] | `mtp_layers.0.attention.indexer.{q_input_norm, k_norm}.{weight, bias}` |
+| 0x0075 | `MTP_FC_3TAP` | MTP | [3072, 9216] | `mtp_fc_3tap` of the EAGLE-3 drafter's own file, not of the checkpoint ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4) |
+| 0x0076 | `MTP_TAPS` | MTP | [3] | `RAW_U32`: the trunk layers the 3-tap drafter reads, {2, 20, 39} (ADR-013 §2.4) |
 
 `{s}` is the mixer's **sublayer** index and `{f}` the FFN's sublayer index; a latent MoE's tensors are
 stored under its mixer's sublayer index in the checkpoint (there is no `layers.6`), a dense MLP's under
@@ -438,6 +442,7 @@ Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 | 19 | `MXFP4` | 4.25 | routed experts (recipe 2), MTP experts |
 | 20 | `Q2G64_CODES` | 2.0 | Q2 screen codes |
 | 21 | `Q2G64_PARAMS` | 0.5 | Q2 screen step and offset |
+| 22 | `MXFP4_S2` | 4.33 | routed experts: the `MXFP4` record unchanged, then its scales as a base and 2-bit deltas per row, padded to a page; a kernel streams 4.07 bpw when no row falls back ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4.2; written by `sparkplug_mxfp4s2::transcode`, not by `sparkplug convert`) |
 
 ### 6.1 `RAW_*`
 

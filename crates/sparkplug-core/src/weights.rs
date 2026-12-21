@@ -46,6 +46,11 @@ pub enum TensorRole {
     MtpDraftHead = 0x0072,
     MtpShortlistIds = 0x0073,
     MtpIdxNorms = 0x0074,
+    /// EAGLE-3 3-tap fusion `[d_model, 3·d_model]` of the MTP drafter (ADR-013): the trunk's tap
+    /// hidden states `[u(t₀) ‖ u(t₁) ‖ u(h_final)]` → a residual added to the drafter's hidden input.
+    MtpFc3Tap = 0x0075,
+    /// RAW_U32 `[n_taps]`: the trunk layers whose outputs the 3-tap drafter reads (ADR-013).
+    MtpTaps = 0x0076,
     /// GQA attention: `[(q_heads + 2·kv_heads)·head_dim, d_model]`, the q heads, then the k heads,
     /// then the v heads; the rows of each q and k head in the rotate-half RoPE order.
     AttnQkv = 0x0080,
@@ -56,7 +61,7 @@ pub enum TensorRole {
 }
 
 impl TensorRole {
-    pub const ALL: [TensorRole; 41] = [
+    pub const ALL: [TensorRole; 43] = [
         TensorRole::EmbedTok,
         TensorRole::FinalNorm,
         TensorRole::ResidMixerNorm,
@@ -95,6 +100,8 @@ impl TensorRole {
         TensorRole::MtpDraftHead,
         TensorRole::MtpShortlistIds,
         TensorRole::MtpIdxNorms,
+        TensorRole::MtpFc3Tap,
+        TensorRole::MtpTaps,
         TensorRole::AttnQkv,
         TensorRole::AttnOproj,
         TensorRole::RopeInvFreq,
@@ -118,12 +125,15 @@ pub enum TensorFormat {
     Mxfp4 = 19,
     Q2G64Codes = 20,
     Q2G64Params = 21,
+    /// An `MXFP4` expert record followed by its scales in MXFP4-S2 form: a base exponent and
+    /// 2-bit deltas per row (ADR-013, crate `sparkplug-mxfp4s2`).
+    Mxfp4S2 = 22,
 }
 
 impl TensorFormat {
     pub fn from_u16(v: u16) -> Option<TensorFormat> {
         use TensorFormat::*;
-        [RawBf16, RawF32, RawU32, Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Q2G64Codes, Q2G64Params].into_iter().find(|f| *f as u16 == v)
+        [RawBf16, RawF32, RawU32, Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Q2G64Codes, Q2G64Params, Mxfp4S2].into_iter().find(|f| *f as u16 == v)
     }
 
     pub fn name(self) -> &'static str {
@@ -138,6 +148,7 @@ impl TensorFormat {
             Mxfp4 => "MXFP4",
             Q2G64Codes => "Q2G64_CODES",
             Q2G64Params => "Q2G64_PARAMS",
+            Mxfp4S2 => "MXFP4_S2",
         }
     }
 
@@ -146,7 +157,7 @@ impl TensorFormat {
     }
 
     pub fn is_expert(self) -> bool {
-        matches!(self, TensorFormat::W25Q2 | TensorFormat::Mxfp4)
+        matches!(self, TensorFormat::W25Q2 | TensorFormat::Mxfp4 | TensorFormat::Mxfp4S2)
     }
 }
 
@@ -270,5 +281,10 @@ mod tests {
         assert_eq!(TensorFormat::from_u16(18), Some(TensorFormat::W25Q2));
         assert_eq!(TensorFormat::from_u16(4), None);
         assert!(TensorFormat::Mxfp8T16.is_tiled() && TensorFormat::Mxfp4.is_expert());
+        assert_eq!(TensorRole::from_u16(0x0075), Some(TensorRole::MtpFc3Tap));
+        assert_eq!(TensorRole::from_u16(0x0076), Some(TensorRole::MtpTaps));
+        assert_eq!(TensorFormat::from_u16(22), Some(TensorFormat::Mxfp4S2));
+        assert!(TensorFormat::Mxfp4S2.is_expert() && !TensorFormat::Mxfp4S2.is_tiled());
+        assert_eq!(TensorFormat::Mxfp4S2.name(), "MXFP4_S2");
     }
 }

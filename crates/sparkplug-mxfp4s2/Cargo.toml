@@ -1,0 +1,11 @@
+[package]
+name = "sparkplug-mxfp4s2"
+description = "MXFP4-S2: MXFP4 expert scales as a per-row base exponent and 2-bit deltas, bit-exact, with its .splug record (ADR-013)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sparkplug-core = { workspace = true }
+sparkplug-format = { workspace = true }

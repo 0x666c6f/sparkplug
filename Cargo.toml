@@ -13,6 +13,9 @@ members = [
     "crates/sparkplug-prune",
     "crates/sparkplug-spec",
     "crates/sparkplug-shortlist",
+    "crates/sparkplug-mxfp4s2",
+    "crates/sparkplug-eagle3",
+    "crates/sparkplug-dualstream",
     "tools/prod_bench",
 ]
 
@@ -29,6 +32,7 @@ sparkplug-cuda = { path = "crates/sparkplug-cuda" }
 sparkplug-models = { path = "crates/sparkplug-models" }
 sparkplug-server = { path = "crates/sparkplug-server" }
 sparkplug-spec = { path = "crates/sparkplug-spec" }
+sparkplug-mxfp4s2 = { path = "crates/sparkplug-mxfp4s2" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }

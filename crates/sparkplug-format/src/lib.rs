@@ -5,6 +5,7 @@ pub mod convert;
 pub mod fixture;
 pub mod formats;
 pub mod header;
+pub mod image;
 pub mod memstore;
 pub mod pagecache;
 pub mod reader;
