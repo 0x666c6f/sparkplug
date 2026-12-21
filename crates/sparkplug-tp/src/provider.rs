@@ -1,0 +1,290 @@
+//! Finding `libibverbs` and `libnccl` at run time, and what the engine may do with what is
+//! found (ADR-009 "Decision details: providers").
+//!
+//! Nothing here links against either library. The probe loads them, checks that the functions
+//! the data plane needs are exported, and asks rdma-core for its device list; it opens no
+//! device, creates no CUDA context and sends nothing.
+use crate::dl::Library;
+use std::ffi::{c_char, c_int, c_void, CStr};
+
+/// Names tried for rdma-core's verbs library.
+pub const VERBS_SONAMES: [&str; 2] = ["libibverbs.so.1", "libibverbs.so"];
+/// Names tried for NCCL.
+pub const NCCL_SONAMES: [&str; 2] = ["libnccl.so.2", "libnccl.so"];
+
+/// Exported functions the RDMA WRITE data plane needs. `ibv_post_send` and `ibv_poll_cq` are
+/// not in the list: rdma-core defines them inline, through the function table of the context.
+pub const VERBS_SYMBOLS: [&str; 15] = [
+    "ibv_get_device_list",
+    "ibv_free_device_list",
+    "ibv_get_device_name",
+    "ibv_open_device",
+    "ibv_close_device",
+    "ibv_alloc_pd",
+    "ibv_dealloc_pd",
+    "ibv_reg_mr",
+    "ibv_dereg_mr",
+    "ibv_create_cq",
+    "ibv_destroy_cq",
+    "ibv_create_qp",
+    "ibv_destroy_qp",
+    "ibv_modify_qp",
+    "ibv_query_gid",
+];
+/// Registration of device memory by dma-buf, the route to GPU memory without a peer-memory module.
+pub const VERBS_DMABUF_SYMBOL: &str = "ibv_reg_dmabuf_mr";
+/// Host-side NCCL functions of the bootstrap and of the window registration the device API builds on.
+pub const NCCL_SYMBOLS: [&str; 5] = ["ncclGetVersion", "ncclCommInitRank", "ncclCommDestroy", "ncclCommAbort", "ncclAllReduce"];
+/// Present from the release that introduced the device API.
+pub const NCCL_WINDOW_SYMBOL: &str = "ncclCommWindowRegister";
+/// First NCCL release whose documentation lists GPU-initiated networking.
+pub const NCCL_GIN_MIN: (u32, u32, u32) = (2, 28, 7);
+
+/// State of one provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Provider<T> {
+    /// The library is not installed; the loader's message.
+    Missing(String),
+    /// The library is installed but lacks functions of the list.
+    Incomplete {
+        library: String,
+        missing: Vec<String>,
+    },
+    Ready(T),
+}
+
+/// What rdma-core reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerbsInfo {
+    pub library: String,
+    /// RDMA device names, as `ibv_devices` prints them (`rocep1s0f0`, …).
+    pub devices: Vec<String>,
+    /// Whether `ibv_reg_dmabuf_mr` is exported.
+    pub dmabuf_mr: bool,
+}
+
+/// What NCCL reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NcclInfo {
+    pub library: String,
+    pub version: (u32, u32, u32),
+    /// Whether the window registration of the device API is exported.
+    pub window_api: bool,
+}
+
+/// The result of a probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub verbs: Provider<VerbsInfo>,
+    pub nccl: Provider<NcclInfo>,
+}
+
+/// `NCCL_VERSION_CODE` to `(major, minor, patch)`: `major · 10000 + minor · 100 + patch` (22809 is 2.28.9).
+pub const fn nccl_version(code: u32) -> (u32, u32, u32) {
+    (code / 10_000, code / 100 % 100, code % 100)
+}
+
+fn load(names: &[&str], symbols: &[&str]) -> Result<Library, Provider<std::convert::Infallible>> {
+    let library = Library::open(names).map_err(|e| Provider::Missing(e.to_string()))?;
+    let missing: Vec<String> = symbols.iter().filter(|s| !library.has(s)).map(|s| (*s).to_string()).collect();
+    if missing.is_empty() {
+        Ok(library)
+    } else {
+        Err(Provider::Incomplete { library: library.name().to_string(), missing })
+    }
+}
+
+fn widen<T>(p: Provider<std::convert::Infallible>) -> Provider<T> {
+    match p {
+        Provider::Missing(m) => Provider::Missing(m),
+        Provider::Incomplete { library, missing } => Provider::Incomplete { library, missing },
+        Provider::Ready(never) => match never {},
+    }
+}
+
+fn probe_verbs(names: &[&str]) -> Provider<VerbsInfo> {
+    let library = match load(names, &VERBS_SYMBOLS) {
+        Ok(library) => library,
+        Err(state) => return widen(state),
+    };
+    type GetDeviceList = unsafe extern "C" fn(*mut c_int) -> *mut *mut c_void;
+    type FreeDeviceList = unsafe extern "C" fn(*mut *mut c_void);
+    type GetDeviceName = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+    let mut devices = Vec::new();
+    // SAFETY: the three symbols exist (checked by `load`) and have these signatures in every
+    // rdma-core release (`verbs.h`: `struct ibv_device **ibv_get_device_list(int *)`,
+    // `void ibv_free_device_list(struct ibv_device **)`, `const char *ibv_get_device_name(struct ibv_device *)`).
+    // The list is NULL-terminated, holds `count` entries, and is freed once, after the names were copied.
+    unsafe {
+        let (Ok(get), Ok(free), Ok(name)) = (
+            library.function::<GetDeviceList>("ibv_get_device_list"),
+            library.function::<FreeDeviceList>("ibv_free_device_list"),
+            library.function::<GetDeviceName>("ibv_get_device_name"),
+        ) else {
+            return Provider::Incomplete { library: library.name().to_string(), missing: vec!["ibv_get_device_list".into()] };
+        };
+        let mut count: c_int = 0;
+        let list = get(&mut count);
+        if !list.is_null() {
+            for i in 0..count.max(0) as usize {
+                let device = *list.add(i);
+                if device.is_null() {
+                    break;
+                }
+                let text = name(device);
+                if !text.is_null() {
+                    devices.push(CStr::from_ptr(text).to_string_lossy().into_owned());
+                }
+            }
+            free(list);
+        }
+    }
+    Provider::Ready(VerbsInfo { library: library.name().to_string(), devices, dmabuf_mr: library.has(VERBS_DMABUF_SYMBOL) })
+}
+
+fn probe_nccl(names: &[&str]) -> Provider<NcclInfo> {
+    let library = match load(names, &NCCL_SYMBOLS) {
+        Ok(library) => library,
+        Err(state) => return widen(state),
+    };
+    type GetVersion = unsafe extern "C" fn(*mut c_int) -> c_int;
+    let mut code: c_int = 0;
+    // SAFETY: `ncclResult_t ncclGetVersion(int *version)` (nccl.h); it writes one int and
+    // touches neither a device nor a communicator.
+    let status = unsafe {
+        match library.function::<GetVersion>("ncclGetVersion") {
+            Ok(get_version) => get_version(&mut code),
+            Err(_) => -1,
+        }
+    };
+    if status != 0 || code <= 0 {
+        return Provider::Incomplete { library: library.name().to_string(), missing: vec!["ncclGetVersion (call failed)".into()] };
+    }
+    Provider::Ready(NcclInfo { library: library.name().to_string(), version: nccl_version(code as u32), window_api: library.has(NCCL_WINDOW_SYMBOL) })
+}
+
+/// Probes the providers under the given library names.
+pub fn probe_with(verbs_names: &[&str], nccl_names: &[&str]) -> Probe {
+    Probe { verbs: probe_verbs(verbs_names), nccl: probe_nccl(nccl_names) }
+}
+
+/// Probes the providers of this machine.
+pub fn probe() -> Probe {
+    probe_with(&VERBS_SONAMES, &NCCL_SONAMES)
+}
+
+/// Who rings the doorbell of the network card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataPlane {
+    /// A device thread, through NCCL's GPU-initiated networking.
+    GpuInitiated,
+    /// A pinned host thread that posts the RDMA WRITE when a device kernel raises a flag.
+    CpuProxy,
+}
+
+/// Why the engine runs on one rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tp1Reason {
+    /// One rank was asked for.
+    Requested,
+    /// More than two ranks were asked for; two Sparks is the whole design.
+    UnsupportedWorld(usize),
+    VerbsMissing(String),
+    VerbsIncomplete(Vec<String>),
+    /// rdma-core is there and lists no device: no cable, no module, or the port is not enumerated.
+    NoRdmaDevice,
+}
+
+/// What the engine does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    Tp1(Tp1Reason),
+    Tp2 { devices: Vec<String>, data_plane: DataPlane },
+}
+
+/// Decides between TP = 1 and TP = 2 from a probe. NCCL is optional: without it, or below the
+/// first release with GPU-initiated networking, the data plane is the host proxy.
+pub fn plan(requested_ranks: usize, probe: &Probe) -> Plan {
+    if requested_ranks <= 1 {
+        return Plan::Tp1(Tp1Reason::Requested);
+    }
+    if requested_ranks != 2 {
+        return Plan::Tp1(Tp1Reason::UnsupportedWorld(requested_ranks));
+    }
+    let verbs = match &probe.verbs {
+        Provider::Missing(detail) => return Plan::Tp1(Tp1Reason::VerbsMissing(detail.clone())),
+        Provider::Incomplete { missing, .. } => return Plan::Tp1(Tp1Reason::VerbsIncomplete(missing.clone())),
+        Provider::Ready(info) => info,
+    };
+    if verbs.devices.is_empty() {
+        return Plan::Tp1(Tp1Reason::NoRdmaDevice);
+    }
+    let gpu_initiated = matches!(&probe.nccl, Provider::Ready(n) if n.version >= NCCL_GIN_MIN && n.window_api);
+    Plan::Tp2 { devices: verbs.devices.clone(), data_plane: if gpu_initiated { DataPlane::GpuInitiated } else { DataPlane::CpuProxy } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verbs(devices: &[&str]) -> Provider<VerbsInfo> {
+        Provider::Ready(VerbsInfo { library: "libibverbs.so.1".into(), devices: devices.iter().map(|d| (*d).to_string()).collect(), dmabuf_mr: true })
+    }
+
+    fn nccl(version: (u32, u32, u32), window_api: bool) -> Provider<NcclInfo> {
+        Provider::Ready(NcclInfo { library: "libnccl.so.2".into(), version, window_api })
+    }
+
+    #[test]
+    fn version_codes_decode() {
+        assert_eq!(nccl_version(22_809), (2, 28, 9));
+        assert_eq!(nccl_version(22_903), (2, 29, 3));
+        assert_eq!(nccl_version(23_206), (2, 32, 6));
+    }
+
+    #[test]
+    fn every_missing_piece_falls_back_to_one_rank() {
+        let missing = Probe { verbs: Provider::Missing("not found".into()), nccl: Provider::Missing("not found".into()) };
+        assert_eq!(plan(2, &missing), Plan::Tp1(Tp1Reason::VerbsMissing("not found".into())));
+        let incomplete =
+            Probe { verbs: Provider::Incomplete { library: "libibverbs.so.1".into(), missing: vec!["ibv_reg_mr".into()] }, nccl: nccl((2, 32, 6), true) };
+        assert_eq!(plan(2, &incomplete), Plan::Tp1(Tp1Reason::VerbsIncomplete(vec!["ibv_reg_mr".into()])));
+        // Spark A on 2026-12-21: rdma-core installed, no device listed, no NCCL.
+        let spark_a = Probe { verbs: verbs(&[]), nccl: Provider::Missing("libnccl.so.2: cannot open shared object file".into()) };
+        assert_eq!(plan(2, &spark_a), Plan::Tp1(Tp1Reason::NoRdmaDevice));
+        let ready = Probe { verbs: verbs(&["rocep1s0f0", "roceP2p1s0f0"]), nccl: nccl((2, 32, 6), true) };
+        assert_eq!(plan(1, &ready), Plan::Tp1(Tp1Reason::Requested));
+        assert_eq!(plan(3, &ready), Plan::Tp1(Tp1Reason::UnsupportedWorld(3)));
+    }
+
+    #[test]
+    fn the_data_plane_follows_what_nccl_offers() {
+        let devices = ["rocep1s0f0", "roceP2p1s0f0"];
+        let with = |n: Provider<NcclInfo>| plan(2, &Probe { verbs: verbs(&devices), nccl: n });
+        let tp2 = |data_plane| Plan::Tp2 { devices: devices.iter().map(|d| (*d).to_string()).collect(), data_plane };
+        assert_eq!(with(nccl((2, 32, 6), true)), tp2(DataPlane::GpuInitiated));
+        assert_eq!(with(nccl((2, 28, 7), true)), tp2(DataPlane::GpuInitiated));
+        assert_eq!(with(nccl((2, 28, 3), true)), tp2(DataPlane::CpuProxy), "older than the first release with GPU-initiated networking");
+        assert_eq!(with(nccl((2, 32, 6), false)), tp2(DataPlane::CpuProxy));
+        assert_eq!(with(Provider::Missing("not installed".into())), tp2(DataPlane::CpuProxy), "NCCL is optional");
+    }
+
+    #[test]
+    fn libraries_that_do_not_exist_are_missing_not_fatal() {
+        let p = probe_with(&["libsparkplug-no-verbs.so.1"], &["libsparkplug-no-nccl.so.2"]);
+        assert!(matches!(p.verbs, Provider::Missing(_)) && matches!(p.nccl, Provider::Missing(_)));
+        assert!(matches!(plan(2, &p), Plan::Tp1(Tp1Reason::VerbsMissing(_))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_library_without_the_functions_is_incomplete() {
+        // The C library stands in for an rdma-core that lacks every verb.
+        let p = probe_with(&["libc.so.6"], &["libc.so.6"]);
+        match p.verbs {
+            Provider::Incomplete { missing, .. } => assert_eq!(missing.len(), VERBS_SYMBOLS.len()),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(p.nccl, Provider::Incomplete { .. }));
+    }
+}

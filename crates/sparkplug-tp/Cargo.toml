@@ -1,0 +1,10 @@
+[package]
+name = "sparkplug-tp"
+description = "TP = 2 transport seam: runtime-loaded RDMA providers, an in-process mock fabric and the all-reduce verifier (ADR-009)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc = { workspace = true }
