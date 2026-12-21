@@ -42,6 +42,7 @@ pub fn fingerprint(text: &str) -> String {
 
 pub fn local_info(m: &Loaded, artifact: &Path) -> TargetInfo {
     let backend = m.engine.info().backend.clone();
+    let served = m.engine.info().runtime_profile;
     TargetInfo {
         kind: "local",
         judged: !backend.starts_with("reference"),
@@ -53,6 +54,8 @@ pub fn local_info(m: &Loaded, artifact: &Path) -> TargetInfo {
         recipe: Some(m.artifact_kind.1.clone()),
         url: None,
         model: None,
+        runtime_profile: Some(served.resolved.name().to_string()),
+        runtime_profile_requested: Some(served.requested.name().to_string()),
     }
 }
 
@@ -119,6 +122,8 @@ impl Remote {
             recipe: text("recipe"),
             url: Some(ep.url()),
             model: Some(model.clone()),
+            runtime_profile: text("runtime_profile"),
+            runtime_profile_requested: text("runtime_profile_requested"),
             judged: !reference,
         };
         Ok(Remote { ep, model, info, max_context: entry["max_model_len"].as_u64(), k: x["mtp_k"].as_u64().map(|k| k as u8), timeout: Duration::from_secs(600) })

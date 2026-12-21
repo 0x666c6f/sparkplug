@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sparkplug_core::backend::Backend;
-use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, RouterConfig};
+use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::state::StatePool;
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
+use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::Tekken;
 
@@ -292,9 +292,23 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         copy_s = load.copy_s,
         "artifact loaded"
     );
-    let t = Instant::now();
     let router =
         RouterConfig { min_k: e.router_min_k, cum_mass: e.router_cum_mass, unpruned_blocks: e.router_unpruned_blocks.clone(), pruning: !e.no_router_pruning };
+    // The runtime profile (ADR-011) is settled here, from the tensor table alone: a profile this
+    // artifact cannot run under is a usage error before the architecture is bound and before the
+    // state pool or the engine exist. `Engine::open` resolves it again from the same inputs and
+    // is the authority.
+    let runtime_profile = RuntimeProfile::from(e.runtime_profile);
+    let resolution = resolve_runtime_profile(runtime_profile, &router, store.tensors())
+        .map_err(|err| Fail::usage(format!("--profile {}: {err}", e.runtime_profile.name())))?;
+    if resolution.overrides_inference() {
+        tracing::warn!(
+            "--profile {}: this artifact holds no routed experts (auto resolves to {}); the router path runs idle — a control arm, not a serving configuration",
+            e.runtime_profile.name(),
+            resolution.evidence.inferred().name()
+        );
+    }
+    let t = Instant::now();
     let arch = sparkplug_models::arch_from_store(store.as_ref(), &router)?;
     let bind_s = t.elapsed().as_secs_f64();
     let max_context = e.max_context.min(arch.spec().max_context);
@@ -330,6 +344,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         max_concurrency: p.max_concurrency,
         default_k: e.mtp_k,
         router,
+        runtime_profile,
         ..Default::default()
     };
     cfg.head.screen = !e.no_head_screen;
@@ -388,7 +403,7 @@ pub fn open_ready(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
 impl Loaded {
     /// Closes the start-up timeline: `warmup_s` is what the caller spent between the engine and
     /// ready. Exports it (`sparkplug_cold_start_seconds`, `sparkplug_weights_bytes`) and logs one
-    /// line per stage, the tier and why, the memory plan, then `ready in <t> s`.
+    /// line per stage, the tier and why, the runtime profile, the memory plan, then `ready in <t> s`.
     pub fn ready(&mut self, warmup_s: f64) {
         self.startup.add("warmup", warmup_s);
         self.startup.total_s = self.origin.elapsed().as_secs_f64();
@@ -409,6 +424,15 @@ impl Loaded {
             tracing::info!("{line}");
         }
         tracing::info!("residency {} ({})", self.residency, self.tier_reason);
+        // `self.profile` is the kernel profiler's handle; the runtime profile is what the engine reports.
+        let served = self.engine.info().runtime_profile;
+        tracing::info!(
+            "runtime profile {} (requested {}; {} routed and {} dense-MLP blocks)",
+            served.resolved.name(),
+            served.requested.name(),
+            served.evidence.routed_blocks,
+            served.evidence.dense_blocks
+        );
         tracing::info!("memory plan: {}", self.memory_plan);
         tracing::info!(
             "ready in {:.3} s of {:.2} s (backend {}, residency {})",

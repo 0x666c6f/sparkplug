@@ -149,11 +149,41 @@ pub enum BackendChoice {
     Shadow,
 }
 
-/// Engine and model flags shared by `serve` and `run`.
+/// The runtime profile of ADR-011: which execution path the engine runs over the weights.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum ProfileChoice {
+    /// Follow the artifact: `moe` if any block holds a router or routed experts, `dense` otherwise.
+    Auto,
+    /// The sparse routed-expert path.
+    Moe,
+    /// The dense path: no router and no expert gather. Refused on an artifact with routed experts.
+    Dense,
+}
+
+impl ProfileChoice {
+    pub fn name(self) -> &'static str {
+        sparkplug_core::RuntimeProfile::from(self).name()
+    }
+}
+
+impl From<ProfileChoice> for sparkplug_core::RuntimeProfile {
+    fn from(c: ProfileChoice) -> Self {
+        match c {
+            ProfileChoice::Auto => sparkplug_core::RuntimeProfile::Auto,
+            ProfileChoice::Moe => sparkplug_core::RuntimeProfile::Moe,
+            ProfileChoice::Dense => sparkplug_core::RuntimeProfile::Dense,
+        }
+    }
+}
+
+/// Engine and model flags shared by `serve`, `run` and `bench`.
 #[derive(Debug, Clone, Args)]
 pub struct EngineArgs {
     #[arg(long, env = "SPARKPLUG_BACKEND", default_value = "auto")]
     pub backend: BackendChoice,
+    /// Runtime profile (ADR-011). Not the kernel profiler: that is `bench --suite kernels`.
+    #[arg(long = "profile", env = "SPARKPLUG_PROFILE", default_value = "auto", value_name = "PROFILE")]
+    pub runtime_profile: ProfileChoice,
     /// Tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64.
     #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072)]
     pub max_context: u32,
@@ -490,5 +520,43 @@ mod tests {
     fn clap_definition_is_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    fn engine_args(argv: &[&str]) -> EngineArgs {
+        use clap::Parser;
+        match Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}")).command {
+            Command::Serve(a) => a.engine,
+            Command::Run(a) => a.engine,
+            Command::Bench(a) => a.engine,
+            Command::Convert(_) => panic!("convert has no engine flags"),
+        }
+    }
+
+    #[test]
+    fn profile_is_an_engine_flag_of_run_serve_and_bench() {
+        use sparkplug_core::RuntimeProfile;
+        let commands: [&[&str]; 3] =
+            [&["sparkplug", "run", "m.splug", "-p", "x"], &["sparkplug", "serve", "m.splug"], &["sparkplug", "bench", "m.splug", "--suite", "decode"]];
+        for base in commands {
+            assert_eq!(engine_args(base).runtime_profile, ProfileChoice::Auto, "{base:?}: auto is the default");
+            for (value, want) in [("auto", RuntimeProfile::Auto), ("moe", RuntimeProfile::Moe), ("dense", RuntimeProfile::Dense)] {
+                let argv: Vec<&str> = base.iter().copied().chain(["--profile", value]).collect();
+                let got = engine_args(&argv).runtime_profile;
+                assert_eq!((RuntimeProfile::from(got), got.name()), (want, value), "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn profile_values_are_closed_and_the_flag_is_not_a_prefix_match() {
+        use clap::Parser;
+        let bad = Cli::try_parse_from(["sparkplug", "run", "m.splug", "-p", "x", "--profile", "sparse"]).unwrap_err();
+        assert_eq!(bad.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(bad.exit_code(), 2);
+        // `--profile` is the runtime profile only: no other flag is reached through it by abbreviation
+        // (the kernel profiler keeps its own spelling, `--profile-kernels`), and convert has no profile.
+        let unknown = Cli::try_parse_from(["sparkplug", "run", "m.splug", "-p", "x", "--prof", "moe"]).unwrap_err();
+        assert_eq!(unknown.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert!(Cli::try_parse_from(["sparkplug", "convert", "--inspect", "m.splug", "--profile", "moe"]).is_err());
     }
 }

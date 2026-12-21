@@ -30,9 +30,14 @@ impl FlightRecorder {
         if !tel.attach(tx) {
             return Err(io::Error::other("a flight recorder is already attached to this engine"));
         }
+        // The runtime profile labels the whole file: every span that follows ran under it (ADR-011).
+        let profile = match tel.runtime_profile() {
+            Some(p) => format!(",\"runtime_profile\":\"{}\",\"runtime_profile_requested\":\"{}\"", p.resolved.name(), p.requested.name()),
+            None => String::new(),
+        };
         writeln!(
             w,
-            "{{\"type\":\"meta\",\"version\":1,\"clock\":\"us\",\"epoch_unix_us\":{},\"sparkplug\":\"{}\",\"telemetry_enabled\":{}}}",
+            "{{\"type\":\"meta\",\"version\":1,\"clock\":\"us\",\"epoch_unix_us\":{},\"sparkplug\":\"{}\",\"telemetry_enabled\":{}{profile}}}",
             tel.epoch_unix_us(),
             env!("CARGO_PKG_VERSION"),
             tel.enabled()

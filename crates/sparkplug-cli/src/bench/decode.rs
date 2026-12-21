@@ -3,7 +3,8 @@
 //! server, which is how the baseline is measured for a like-for-like number. Every pass and the
 //! report carry the mode tag (`lossless_k0` / `speculative` / `lossy`), `mean_a`, engine-side ITL
 //! and the client-side gap between events, so a K = 0 lossless number is never mixed with a
-//! speculative or lossy one (ADR-007).
+//! speculative or lossy one (ADR-007). The headline, every pass and the report also carry the
+//! runtime profile the engine ran, when the target says (ADR-011).
 //!
 //! Which gate a run can carry follows from what ran: G-D0 at K = 0 and temperature 0 (decode-only
 //! tok/s); G-D1 at K = 2 and temperature 0, G-D2 at K = 2 and temperature 0.6 (tokens ÷ wall time,
@@ -235,7 +236,8 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
             p.completion_tokens.to_string(),
         ]);
         passes.push(json!({
-            "pass": i, "kind": kind, "mode": pass_mode, "k": m.k, "seed": seed, "cache": p.cache, "finish": p.finish,
+            "pass": i, "kind": kind, "mode": pass_mode, "runtime_profile": m.info.runtime_profile, "k": m.k, "seed": seed, "cache": p.cache,
+            "finish": p.finish,
             "prompt_tokens": p.prompt_tokens, "cached_tokens": p.cached_tokens, "completion_tokens": p.completion_tokens, "tokens_counted": p.counted,
             "ttft_ms": p.ttft_s * 1e3, "total_s": p.total_s, "tok_s_incl_ttft": p.tok_s_incl_ttft(), "decode_tok_s": p.decode_tok_s(),
             "mean_a": p.mean_a, "itl_us": p.itl.as_ref().map(target::quantiles_json), "event_gap_us": target::quantiles_json(&p.gap),

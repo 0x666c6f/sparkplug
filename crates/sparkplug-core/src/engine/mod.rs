@@ -26,9 +26,10 @@ use crate::arch::ModelArch;
 use crate::backend::Backend;
 use crate::error::{EngineError, Rejected};
 use crate::ids::{ArchId, RecipeId, RequestId};
+use crate::profile::{ProfileError, ProfileEvidence, ProfileResolution, RuntimeProfile};
 use crate::state::StatePool;
 use crate::telemetry::{Telemetry, TelemetryConfig};
-use crate::weights::WeightStore;
+use crate::weights::{TensorDesc, WeightStore};
 use fifo::{Fifo, Queued};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -112,6 +113,8 @@ pub struct EngineConfig {
     pub head: HeadConfig,
     pub cache: CacheConfig,
     pub telemetry: TelemetryConfig,
+    /// The runtime profile asked for (`--profile`, ADR-011); `auto` follows the artifact.
+    pub runtime_profile: RuntimeProfile,
 }
 
 impl EngineConfig {
@@ -134,8 +137,20 @@ impl Default for EngineConfig {
             head: HeadConfig::default(),
             cache: CacheConfig::default(),
             telemetry: TelemetryConfig::default(),
+            runtime_profile: RuntimeProfile::Auto,
         }
     }
+}
+
+/// Resolves a requested runtime profile against an artifact's tensor table and refuses settings
+/// the resolved profile would have to ignore (ADR-011). `Engine::open` applies it; a caller may
+/// apply it earlier, to fail before anything is allocated.
+pub fn resolve_runtime_profile(requested: RuntimeProfile, router: &RouterConfig, tensors: &[TensorDesc]) -> Result<ProfileResolution, ProfileError> {
+    let resolution = requested.resolve(ProfileEvidence::from_tensors(tensors))?;
+    if !resolution.resolved.routes_experts() && *router != RouterConfig::default() {
+        return Err(ProfileError::RouterSettingsWithoutRouter);
+    }
+    Ok(resolution)
 }
 
 /// The four adapters an engine is wired from.
@@ -159,6 +174,8 @@ pub struct ModelInfo {
     /// The largest K a step runs with: the architecture's, or 0 when the artifact has no drafter
     /// or the backend's kernels do not run its program.
     pub max_k: u8,
+    /// The runtime profile this engine runs, what was asked for and what the artifact showed (ADR-011).
+    pub runtime_profile: ProfileResolution,
 }
 
 impl ModelInfo {
@@ -238,6 +255,7 @@ impl Engine {
         if parts.weights.arch_id() != parts.arch.id() {
             return Err(EngineError::Config(format!("artifact is for {}, architecture is {}", parts.weights.arch_id().name(), parts.arch.id().name())));
         }
+        let runtime_profile = resolve_runtime_profile(cfg.runtime_profile, &cfg.router, parts.weights.tensors())?;
         let spec = parts.arch.spec().clone();
         let info = ModelInfo {
             name: spec.name.to_string(),
@@ -249,6 +267,7 @@ impl Engine {
             eos: spec.eos,
             backend: parts.backend.caps().name.clone(),
             max_k: if parts.backend.caps().mtp_drafter { spec.max_k } else { 0 },
+            runtime_profile,
         };
         let shared = Arc::new(Shared {
             fifo: Fifo::new(cfg.queue_capacity),
@@ -258,14 +277,14 @@ impl Engine {
             next_id: AtomicU64::new(1),
             deadline: Mutex::new(None),
             stopping: AtomicBool::new(false),
-            tel: Arc::new(Telemetry::new(cfg.telemetry)),
+            tel: Arc::new(Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile)),
         });
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let sh = shared.clone();
         let c = cfg.clone();
         let thread = std::thread::Builder::new()
             .name("sparkplug-engine".into())
-            .spawn(move || step::engine_thread(c, parts, sh, ready_tx))
+            .spawn(move || step::engine_thread(c, parts, runtime_profile.resolved, sh, ready_tx))
             .map_err(|e| EngineError::Config(format!("cannot spawn the engine thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Engine { shared, info, cfg, thread: Mutex::new(Some(thread)) }),
@@ -400,6 +419,48 @@ mod tests {
         assert_eq!((c.max_concurrency, c.max_prefill_rows), (8, 8_192));
         assert!(c.telemetry.enabled);
         assert!(!c.is_lossy());
+    }
+
+    #[test]
+    fn the_runtime_profile_defaults_to_auto_and_follows_the_tensor_table() {
+        use crate::profile::{test_tensor as tensor, ResolvedProfile};
+        use crate::weights::TensorRole;
+        let c = EngineConfig::default();
+        assert_eq!(c.runtime_profile, RuntimeProfile::Auto);
+        let routed = [tensor(TensorRole::MlpW1, 0), tensor(TensorRole::MoeGate, 1), tensor(TensorRole::MoeExperts, 1)];
+        let dense = [tensor(TensorRole::MlpW1, 0), tensor(TensorRole::MlpW1, 1)];
+        let r = resolve_runtime_profile(c.runtime_profile, &c.router, &routed).unwrap();
+        assert_eq!((r.resolved, r.evidence.routed_blocks, r.evidence.dense_blocks), (ResolvedProfile::Moe, 1, 1));
+        let r = resolve_runtime_profile(c.runtime_profile, &c.router, &dense).unwrap();
+        assert_eq!((r.resolved, r.evidence.routed_blocks, r.evidence.dense_blocks), (ResolvedProfile::Dense, 0, 2));
+        assert_eq!(
+            resolve_runtime_profile(RuntimeProfile::Dense, &c.router, &routed),
+            Err(ProfileError::DenseWithRoutedExperts { routed_blocks: 1 }),
+            "the dense profile has no kernel for a routed block"
+        );
+        let control = resolve_runtime_profile(RuntimeProfile::Moe, &c.router, &dense).unwrap();
+        assert!(control.resolved.routes_experts() && control.overrides_inference(), "an explicit moe on a dense artifact is a control arm");
+    }
+
+    #[test]
+    fn router_settings_are_refused_where_no_router_runs() {
+        use crate::profile::test_tensor as tensor;
+        use crate::weights::TensorRole;
+        let dense = [tensor(TensorRole::MlpW1, 0)];
+        let routed = [tensor(TensorRole::MoeGate, 0), tensor(TensorRole::MoeExperts, 0)];
+        let tuned = RouterConfig { min_k: 4, ..Default::default() };
+        for requested in [RuntimeProfile::Auto, RuntimeProfile::Dense] {
+            assert_eq!(resolve_runtime_profile(requested, &tuned, &dense), Err(ProfileError::RouterSettingsWithoutRouter), "{requested:?}");
+            assert_eq!(
+                resolve_runtime_profile(requested, &RouterConfig { pruning: false, ..Default::default() }, &dense),
+                Err(ProfileError::RouterSettingsWithoutRouter)
+            );
+        }
+        // Where a router runs — or is asked to idle as a control arm — its settings are the caller's.
+        assert!(resolve_runtime_profile(RuntimeProfile::Auto, &tuned, &routed).is_ok());
+        assert!(resolve_runtime_profile(RuntimeProfile::Moe, &tuned, &dense).is_ok());
+        let e: EngineError = ProfileError::RouterSettingsWithoutRouter.into();
+        assert!(matches!(e, EngineError::Config(m) if m.contains("no router")), "a profile error is a configuration error");
     }
 
     #[test]

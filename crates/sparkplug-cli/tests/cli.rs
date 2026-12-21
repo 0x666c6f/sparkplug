@@ -296,3 +296,115 @@ fn serve_validates_max_concurrency() {
         assert_eq!(code(&o), 2, "--max-concurrency {bad}: {}", String::from_utf8_lossy(&o.stderr));
     }
 }
+
+/// `--profile` (ADR-011): `auto` follows the artifact, naming the same profile changes the label
+/// and no token, and the profile is on every output a number is read from.
+#[test]
+fn profile_auto_and_moe_run_the_fixture_and_label_the_output() {
+    let f = fixture();
+    let base = ["run", s(&f.artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "4", "--json"];
+    let o = run(&base);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let auto: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(auto["timings"]["runtime_profile"], "moe", "the fixture holds routed experts");
+
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("moe.jsonl");
+    let mut args = base.to_vec();
+    args.extend(["--profile", "moe", "--trace-out", s(&trace)]);
+    let o = run(&args);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let moe: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(moe["timings"]["runtime_profile"], "moe");
+    assert_eq!(moe["token_ids"], auto["token_ids"]);
+    let lines: Vec<Value> = std::fs::read_to_string(&trace).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[0]["type"], "meta");
+    assert_eq!((lines[0]["runtime_profile"].as_str(), lines[0]["runtime_profile_requested"].as_str()), (Some("moe"), Some("moe")));
+    let req = lines.iter().find(|l| l["type"] == "request").expect("a request record");
+    assert_eq!(req["runtime_profile"], "moe");
+
+    let stats = run(&["run", s(&f.artifact), "--raw", "-p", "hi", "--temperature", "0", "--max-tokens", "2", "--stats"]);
+    assert_eq!(code(&stats), 0, "{}", String::from_utf8_lossy(&stats.stderr));
+    assert!(String::from_utf8_lossy(&stats.stderr).contains("profile moe, mode lossless_k0"), "{}", String::from_utf8_lossy(&stats.stderr));
+}
+
+/// The dense profile has no router and no expert kernel: asking it of an artifact with routed
+/// experts is a usage error (exit code 2) on `run`, `serve` and `bench`, from the flag or the
+/// environment, and nothing is generated.
+#[test]
+fn profile_dense_is_a_usage_error_on_routed_experts() {
+    let f = fixture();
+    let o = run(&["run", s(&f.artifact), "--raw", "-p", "x", "--max-tokens", "1", "--profile", "dense"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(code(&o), 2, "{err}");
+    assert!(err.contains("--profile dense") && err.contains("routed experts") && err.contains("moe"), "{err}");
+    assert!(o.stdout.is_empty(), "{}", stdout(&o));
+    assert_eq!(code(&run(&["serve", s(&f.artifact), "--port", "0", "--profile", "dense"])), 2);
+    assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "2", "--warm-passes", "1", "--profile", "dense"])), 2);
+
+    // SPARKPLUG_PROFILE is the same setting; the flag wins over it (API_AND_CLI.md §1.1).
+    let short = ["run", s(&f.artifact), "--raw", "-p", "x", "--temperature", "0", "--max-tokens", "1"];
+    let from_env = bin().env("SPARKPLUG_PROFILE", "dense").args(short).output().unwrap();
+    assert_eq!(code(&from_env), 2, "{}", String::from_utf8_lossy(&from_env.stderr));
+    let flag_wins = bin().env("SPARKPLUG_PROFILE", "dense").args(short).args(["--profile", "auto"]).output().unwrap();
+    assert_eq!(code(&flag_wins), 0, "{}", String::from_utf8_lossy(&flag_wins.stderr));
+
+    // Not a profile: clap's own usage error, before any file is opened.
+    let o = run(&["run", "no-such-file.splug", "-p", "x", "--profile", "sparse"]);
+    assert_eq!(code(&o), 2);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("possible values: auto, moe, dense"), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn bench_decode_reports_the_runtime_profile() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("bench.json");
+    // `--mtp-k 0`: a bench speculates by default (K = 2), and this one pins the exact-decode headline.
+    let o = run(&[
+        "bench",
+        s(&f.artifact),
+        "--suite",
+        "decode",
+        "--mtp-k",
+        "0",
+        "--max-tokens",
+        "3",
+        "--warm-passes",
+        "1",
+        "--profile",
+        "moe",
+        "--report",
+        s(&report),
+    ]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let out = stdout(&o);
+    assert!(out.contains("backend reference") && out.contains(" · profile moe · mode lossless_k0 · "), "{out}");
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!((r["runtime_profile"].as_str(), r["runtime_profile_requested"].as_str()), (Some("moe"), Some("moe")));
+    let passes = r["passes"].as_array().unwrap();
+    assert_eq!(passes.len(), 2);
+    for p in passes {
+        assert_eq!(p["runtime_profile"], "moe");
+    }
+}
+
+#[test]
+fn serve_reports_the_runtime_profile_over_tcp() {
+    let f = fixture();
+    let mut child = bin().args(["serve", s(&f.artifact), "--port", "0", "--max-context", "1024", "--profile", "moe"]).stderr(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr = loop {
+        let l = lines.next().expect("serve exited before listening").unwrap();
+        if let Some(a) = l.strip_prefix("listening on ") {
+            break a.to_string();
+        }
+    };
+    let (mst, models) = http_get(&addr, "/v1/models");
+    let (pst, metrics) = http_get(&addr, "/metrics");
+    child.kill().unwrap();
+    let _ = child.wait();
+    assert_eq!((mst, pst), (200, 200));
+    assert!(models.contains("\"runtime_profile\":\"moe\"") && models.contains("\"runtime_profile_requested\":\"moe\""), "{models}");
+    assert!(metrics.contains("sparkplug_runtime_profile{runtime_profile=\"moe\",requested=\"moe\"} 1"), "{metrics}");
+}

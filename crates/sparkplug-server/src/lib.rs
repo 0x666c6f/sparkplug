@@ -301,7 +301,9 @@ async fn models(State(s): State<AppState>) -> axum::Json<Value> {
                 "id": name, "object": "model", "created": chat::unix_now(), "owned_by": "sparkplug",
                 "max_model_len": info.max_context,
                 "x_sparkplug": {"arch": info.arch.name(), "recipe": info.recipe.name(), "artifact_uuid": cfg.artifact_uuid,
-                                "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency}
+                                "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency,
+                                "runtime_profile": info.runtime_profile.resolved.name(),
+                                "runtime_profile_requested": info.runtime_profile.requested.name()}
             })
         })
         .collect();
