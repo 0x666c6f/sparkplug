@@ -1,0 +1,220 @@
+//! `sparkplug serve` as a process at `--max-concurrency 8` (ROADMAP M3 items 8 and 9): the
+//! start-up timeline it logs and exports, the drain on the first signal, the exit on the second,
+//! and clients that go away or never finish what they began.
+mod common;
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use common::{code, fixture, metric, run, s, stderr, Server};
+
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+const C8: [&str; 2] = ["--max-concurrency", "8"];
+
+/// A request the client never finishes: the headers without the blank line that ends them.
+fn half_sent_request(addr: &str) -> TcpStream {
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n").unwrap();
+    c.flush().unwrap();
+    c
+}
+
+#[test]
+fn serve_logs_its_start_stage_by_stage_and_exports_it() {
+    let mut srv = Server::start(&C8);
+    // One line per line of the budget of WEIGHT_FORMAT.md §7.5, then the tier, the plan, and ready.
+    for stage in ["verify", "context", "map+register", "state", "tokenizer", "graph", "warmup"] {
+        assert!(srv.log.iter().any(|l| l.contains(&format!("startup {stage} ")) && l.contains(" s of ")), "no line for {stage} in\n{}", srv.log.join("\n"));
+    }
+    let log = srv.log.join("\n");
+    assert!(log.contains("residency host (the reference backend reads the mapping)"), "{log}");
+    assert!(log.contains("memory plan: weights ") && log.contains("state 8 slots × 1024 tokens"), "{log}");
+    assert!(log.contains(" s of 3.00 s (backend reference (CPU FP32), residency host)"), "{log}");
+    assert!(!log.contains('\u{1b}'), "no colour codes off a terminal");
+    let ready = log.find("ready in ").unwrap();
+    assert!(ready < log.find("listening on ").unwrap(), "ready is logged before the socket is announced");
+
+    let (status, health) = srv.get("/healthz");
+    assert_eq!(status, 200);
+    assert!(health.contains("\"status\":\"ready\"") && health.contains("\"max_concurrency\":8"), "{health}");
+    let (status, metrics) = srv.get("/metrics");
+    assert_eq!(status, 200);
+    let stage =
+        |name: &str| metric(&metrics, &format!("sparkplug_cold_start_seconds{{stage=\"{name}\"}}")).unwrap_or_else(|| panic!("no stage {name} in\n{metrics}"));
+    let total = stage("total");
+    assert!(total > 0.0 && total < 60.0, "{total}");
+    for name in ["verify", "context", "map", "register", "state", "tokenizer", "graph", "warmup"] {
+        assert!((0.0..=total).contains(&stage(name)), "{name}: {} of {total}", stage(name));
+    }
+    assert!(stage("state") > 0.0 && stage("tokenizer") > 0.0);
+    // The whole payload is read from the page cache by the CPU oracle.
+    let weights = metric(&metrics, "sparkplug_weights_bytes{residency=\"host\"}").expect("the weights series");
+    assert!(weights > 0.0 && weights <= std::fs::metadata(&fixture().artifact).unwrap().len() as f64);
+    // The 2 MiB-page gauge is read off the start-up path and arrives a moment later.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while metric(&srv.get("/metrics").1, "sparkplug_weights_pmd_mapped_bytes").is_none() {
+        assert!(Instant::now() < deadline, "sparkplug_weights_pmd_mapped_bytes never appeared");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(srv.line_with("mapped with 2 MiB entries (FilePmdMapped)", Duration::from_secs(10)).is_some());
+}
+
+#[test]
+fn the_first_signal_drains_and_the_server_exits_0() {
+    for signal in [SIGTERM, SIGINT] {
+        let mut srv = Server::start(&C8);
+        assert_eq!(srv.get("/healthz").0, 200);
+        let t = Instant::now();
+        srv.signal(signal);
+        assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "signal {signal}:\n{}", srv.log.join("\n"));
+        assert!(t.elapsed() < Duration::from_secs(10), "nothing was active: the drain is immediate ({:?})", t.elapsed());
+        let log = srv.log.join("\n");
+        let (draining, stopped) = (log.find("draining (up to 30 s; a second signal exits at once)"), log.find("\nstopped"));
+        assert!(draining.is_some() && stopped.is_some() && draining < stopped, "{log}");
+        assert!(TcpStream::connect(&srv.addr).is_err(), "the socket is closed");
+    }
+}
+
+#[test]
+fn a_second_signal_exits_at_once_with_128_plus_the_signal() {
+    for (second, exit) in [(SIGINT, 130), (SIGTERM, 143)] {
+        let mut srv = Server::start(&C8);
+        // What keeps a drain from finishing: a connection in the middle of a request.
+        let _held = half_sent_request(&srv.addr);
+        std::thread::sleep(Duration::from_millis(100));
+        srv.signal(SIGTERM);
+        assert!(srv.line_with("draining (up to 30 s", Duration::from_secs(10)).is_some(), "{}", srv.log.join("\n"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(srv.child.try_wait().unwrap().is_none(), "the drain waits for the open request:\n{}", srv.log.join("\n"));
+        let t = Instant::now();
+        srv.signal(second);
+        assert_eq!(srv.wait(Duration::from_secs(10)), Some(exit), "{}", srv.log.join("\n"));
+        assert!(t.elapsed() < Duration::from_secs(1), "at once, not after the grace period: {:?}", t.elapsed());
+        let log = srv.log.join("\n");
+        assert!(log.contains("second signal: exiting") && !log.contains("\nstopped"), "{log}");
+    }
+}
+
+#[test]
+fn a_request_never_finished_does_not_hold_the_drain_past_its_grace() {
+    let mut srv = Server::start(&C8);
+    let _held = half_sent_request(&srv.addr);
+    std::thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    srv.signal(SIGTERM);
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "{}", srv.log.join("\n"));
+    // The engine drained at once; the connection got its two seconds to close, and no more.
+    assert!(t.elapsed() > Duration::from_millis(1500) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    assert!(srv.log.iter().any(|l| l == "stopped"), "{}", srv.log.join("\n"));
+}
+
+#[test]
+fn clients_that_go_away_leave_the_server_whole() {
+    let mut srv = Server::start(&C8);
+    let chat = "{\"model\":\"nemochonk-nano\",\"stream\":true,\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+    let post = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{chat}", chat.len());
+    let cut_body =
+        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", chat.len(), &chat[..20]);
+    let addr = srv.addr.clone();
+    let clients: Vec<_> = (0..8)
+        .map(|c| {
+            let (addr, post, cut_body) = (addr.clone(), post.clone(), cut_body.clone());
+            std::thread::spawn(move || {
+                for i in 0..24 {
+                    let Ok(mut s) = TcpStream::connect(&addr) else { continue };
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    match (c + i) % 6 {
+                        // Connects and leaves.
+                        0 => {}
+                        // Half a request line.
+                        1 => drop(s.write_all(b"GET /heal")),
+                        // A whole request, gone before the answer is read.
+                        2 => drop(s.write_all(post.as_bytes())),
+                        // A body that stops short of its Content-Length.
+                        3 => drop(s.write_all(cut_body.as_bytes())),
+                        // Not HTTP.
+                        4 => drop(s.write_all(&[0xff, 0x00, 0x13, 0x37, b'\r', b'\n', b'\r', b'\n'])),
+                        // A whole request, the first byte of the answer, then gone mid-response.
+                        _ => {
+                            let _ = s.write_all(post.as_bytes());
+                            let _ = s.read(&mut [0u8; 1]);
+                        }
+                    }
+                    // Closed with data unread where the server answered: a reset, as a killed client leaves.
+                    drop(s);
+                }
+            })
+        })
+        .collect();
+    for c in clients {
+        c.join().unwrap();
+    }
+    // Still serving, nothing left active or queued, nothing counted as failed.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, health) = srv.get("/healthz");
+        assert_eq!(status, 200, "{health}");
+        if health.contains("\"active\":0") && health.contains("\"queue_depth\":0") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "requests left behind: {health}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let metrics = srv.get("/metrics").1;
+    assert_eq!(metric(&metrics, "sparkplug_requests_total{outcome=\"failed\"}"), Some(0.0), "{metrics}");
+    assert_eq!(metric(&metrics, "sparkplug_engine_state{state=\"ready\"}"), Some(1.0), "{metrics}");
+    assert_eq!(metric(&metrics, "sparkplug_active_requests"), Some(0.0), "{metrics}");
+    // And it still drains cleanly.
+    srv.signal(SIGTERM);
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "{}", srv.log.join("\n"));
+    assert!(!srv.log.iter().any(|l| l.contains("panicked")), "{}", srv.log.join("\n"));
+}
+
+#[test]
+fn the_start_up_switches_each_do_what_they_say() {
+    // --warmup: one decode step before ready, counted in its own stage and as a request.
+    let warm = Server::start(&["--warmup"]);
+    let metrics = warm.get("/metrics").1;
+    assert_eq!(metric(&metrics, "sparkplug_requests_total{outcome=\"completed\"}"), Some(1.0), "{metrics}");
+    let cold = Server::start(&[]);
+    let cold_metrics = cold.get("/metrics").1;
+    assert_eq!(metric(&cold_metrics, "sparkplug_requests_total{outcome=\"completed\"}"), Some(0.0));
+    assert!(metric(&metrics, "sparkplug_cold_start_seconds{stage=\"warmup\"}").unwrap() > 0.0);
+    // --serial-start prepares the artifact after the backend instead of beside it: the same server.
+    let serial = Server::start(&["--serial-start"]);
+    assert_eq!(serial.get("/healthz").0, 200);
+    // --mlock on locks what the kernels read from the mapping and says so; off locks nothing.
+    let locked = Server::start(&["--mlock", "on"]);
+    assert!(locked.log.iter().any(|l| l.contains("memory plan: ") && l.contains(" locked)")), "{}", locked.log.join("\n"));
+    let unlocked = Server::start(&["--mlock", "off"]);
+    assert!(unlocked.log.iter().any(|l| l.contains("memory plan: ")) && !unlocked.log.iter().any(|l| l.contains(" locked)")), "{}", unlocked.log.join("\n"));
+    // A port already taken is an I/O error, reported after the engine was ready.
+    let port = warm.addr.rsplit(':').next().unwrap();
+    let o = run(&["serve", s(&fixture().artifact), "--port", port, "--max-context", "1024", "--checkpoint-budget", "64MiB"]);
+    assert_eq!(code(&o), 6, "{}", stderr(&o));
+    assert!(stderr(&o).contains("bind 127.0.0.1:"), "{}", stderr(&o));
+}
+
+#[test]
+fn verify_payload_catches_a_damaged_payload_that_a_normal_start_does_not_read() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.splug");
+    let mut bytes = std::fs::read(&f.artifact).unwrap();
+    let header = sparkplug_format::header::FileHeader::decode(&bytes[..256]).unwrap();
+    bytes[header.payload_offset as usize + 100] ^= 0x10;
+    std::fs::write(&bad, &bytes).unwrap();
+    // The serving path checks the header, the footer and the index — not 31.8 GB of payload.
+    let started = Server::try_start_on(&bad, &[]);
+    assert!(started.is_ok(), "{:?}", started.err());
+    drop(started);
+    // --verify-payload hashes every section before ready: exit 3, invalid artifact.
+    let (exit, log) = Server::try_start_on(&bad, &["--verify-payload"]).err().expect("a damaged payload must not be served");
+    assert_eq!(exit, Some(3), "{log}");
+    assert!(log.contains("sparkplug: "), "{log}");
+    // On a sound artifact the check passes and is reported outside the budget.
+    let ok = Server::try_start_on(&f.artifact, &["--verify-payload"]).unwrap_or_else(|(c, l)| panic!("exit {c:?}:\n{l}"));
+    assert!(ok.log.iter().any(|l| l.contains("startup verify-payload") && l.contains("outside the budget")), "{}", ok.log.join("\n"));
+}
