@@ -1,0 +1,71 @@
+{
+  "format": 1,
+  "generator": "tests/golden/ttok/generate.py",
+  "environment": {
+    "python": "3.12.3",
+    "mistral_common": "2.0.0rc1",
+    "tiktoken": "0.14.0",
+    "pydantic": "2.14.4",
+    "regex": "2026.12.10"
+  },
+  "tokenizer_version": "v15",
+  "validation_mode": "test",
+  "model_tekken": {
+    "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+    "bytes": 33528416,
+    "regular_tokens": 261144,
+    "special_tokens": 1000
+  },
+  "mini_tekken": {
+    "regular_tokens": 765,
+    "special_tokens": 1000
+  },
+  "model_settings_builder": {
+    "reasoning_effort": {
+      "type": "enum",
+      "accepts_none": true,
+      "default": "high",
+      "values": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "json_schema": {
+      "type": "json_schema",
+      "accepts_none": false,
+      "default": null
+    }
+  },
+  "counts": {
+    "chat": 485,
+    "chat_rendered": 400,
+    "chat_rejected": 85,
+    "tokenizer": 217,
+    "numbers": 2593,
+    "long": 27,
+    "by_category": {
+      "args": 56,
+      "long": 3,
+      "multi": 22,
+      "parts": 13,
+      "prefix": 25,
+      "reasoning": 23,
+      "settings": 13,
+      "single": 17,
+      "system": 19,
+      "toolcall": 31,
+      "toolchoice": 25,
+      "toolresult": 24,
+      "tools": 34,
+      "unicode": 180
+    }
+  },
+  "sha256": {
+    "corpus.jsonl": "d499a178f1b25cc19037f27471c8b72a1efe26cffd03c4bac1c8c1974d210367",
+    "long.jsonl": "460d6e9a1aee46acae99d69b261fe44cb31ea6ab1b667ce83c43b120c1e59055",
+    "numbers.jsonl": "ca0f357e6632ca09ac482661fdfdc7fc85e24b08289ae0202674b2c6847655e8",
+    "tekken_mini.json": "e40f70892ac838d0bc3ebeb2b835c6e82132cdf55d5464a72dba82bd8c10c325",
+    "tokenizer.jsonl": "c915d1ec2378970381e54ccda46f96a697630789bbfb451a1e5da95adbe0c865"
+  }
+}

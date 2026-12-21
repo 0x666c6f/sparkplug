@@ -6,6 +6,8 @@
 //! `TCP_NODELAY` (on by default) so SSE token events leave as soon as they are written.
 //! Generation over HTTP (Tekken v15 rendering §6.4, output parsing §6.5, SSE §6.3) arrives in M1;
 //! until then a valid chat request is answered with 501 `not_implemented`.
+pub mod template;
+
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
