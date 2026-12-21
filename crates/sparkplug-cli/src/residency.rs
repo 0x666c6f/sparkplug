@@ -11,7 +11,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use sparkplug_core::backend::Backend;
 use sparkplug_cuda::CudaBackend;
-use sparkplug_format::reader::{MmapStore, OpenOptions, ResidencyPolicy};
+use sparkplug_format::reader::{MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 
 use crate::cli::{BenchArgs, Residency};
 use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, OK, USAGE};
@@ -87,7 +87,8 @@ pub fn run(a: BenchArgs) -> Result<u8> {
         let label = format!("{tier:?}").to_lowercase();
         // No prefault here: the first pass is reported separately so that it shows what a first
         // touch costs on each tier.
-        let opts = OpenOptions { residency: tier, populate: true, prefault: false, drop_page_cache: false };
+        // No lock either: the suite times the tiers themselves.
+        let opts = OpenOptions { residency: tier, prefault: false, mlock: MlockPolicy::Off, ..OpenOptions::default() };
         let (mut store, rep) = match MmapStore::open_on(&artifact, opts, &mut backend) {
             Ok(v) => v,
             Err(e) => {

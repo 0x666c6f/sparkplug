@@ -4,6 +4,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use sparkplug_core::backend::{Backend, Buf, MemClass};
@@ -31,14 +32,55 @@ fn invalid<T>(m: impl Into<String>) -> Result<T, FormatError> {
     Err(FormatError::Invalid(m.into()))
 }
 
+/// `off + len`, or `Invalid` when a hostile length wraps around.
+fn end_of(off: u64, len: u64, what: &str) -> Result<u64, FormatError> {
+    off.checked_add(len).ok_or_else(|| FormatError::Invalid(format!("{what}: offset + bytes overflows")))
+}
+
+/// How much of the index a reader recomputes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Validation {
+    /// Rules 1–6 of §9, and the CRC32C and BLAKE3 of every metadata section.
+    #[default]
+    Full,
+    /// Rules 1–6 only: the serving path (§7.4 step 3). `index_blake3` covers every byte of the
+    /// metadata sections, so their own checksums can disagree only if the writer was wrong, and
+    /// that is `convert --verify`'s to find.
+    Serving,
+}
+
+/// BLAKE3 of the index region. From 1 MiB up the tree hash runs on a small thread pool: the
+/// reference artifact's index is 36 MiB, tens of milliseconds on one core and a few on eight.
+fn index_digest(index: &[u8]) -> [u8; 32] {
+    const PARALLEL_FROM: usize = 1 << 20;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(POPULATE_THREADS);
+    if index.len() >= PARALLEL_FROM && threads > 1 {
+        if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("splug-index-{i}")).build() {
+            return pool.install(|| {
+                let mut h = blake3::Hasher::new();
+                h.update_rayon(index);
+                *h.finalize().as_bytes()
+            });
+        }
+    }
+    blake3(index)
+}
+
 impl Artifact {
     /// Parses the index. `read(offset, len)` reads file bytes; `file_len` is the real file size.
-    /// Applies checklist rules 1–6 (rule 7 is the caller's: never write).
+    /// Applies checklist rules 1–6 (rule 7 is the caller's: never write) with [`Validation::Full`].
     pub fn parse(file_len: u64, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, FormatError>) -> Result<Artifact, FormatError> {
+        let (header, footer) = Artifact::parse_head(file_len, read)?;
+        let index = read(4096, (header.payload_offset - 4096) as usize)?;
+        Artifact::parse_index(header, footer, &index, Validation::Full)
+    }
+
+    /// Rule 1: header, footer and file size (§7.4 step 1). Both records carry a CRC32C, so what
+    /// this returns can be trusted to place the mapping; no table has been read yet.
+    pub fn parse_head(file_len: u64, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, FormatError>) -> Result<(FileHeader, FileFooter), FormatError> {
         if file_len < 4096 + FOOTER_BYTES as u64 {
             return Err(FormatError::Truncated(format!("{file_len} bytes")));
         }
-        // Rule 1: header, footer and file size.
         let header = FileHeader::decode(&read(0, HEADER_BYTES as usize)?)?;
         if header.file_bytes != file_len {
             return Err(FormatError::Truncated(format!("header says {} bytes, file has {file_len}", header.file_bytes)));
@@ -48,7 +90,7 @@ impl Artifact {
             return invalid("alignment constants are not powers of two");
         }
         let (at, asec) = (header.align_tensor as u64, header.align_section as u64);
-        if header.footer_offset % at != 0 || header.footer_offset + FOOTER_BYTES as u64 > file_len {
+        if header.footer_offset % at != 0 || end_of(header.footer_offset, FOOTER_BYTES as u64, "footer")? > file_len {
             return invalid("footer offset");
         }
         let footer = FileFooter::decode(&read(header.footer_offset, FOOTER_BYTES)?)?;
@@ -58,16 +100,26 @@ impl Artifact {
         if header.payload_offset % asec != 0 || header.payload_offset < 4096 || header.payload_offset > header.footer_offset {
             return invalid("payload offset");
         }
+        Ok((header, footer))
+    }
+
+    /// Rules 2–6 over `index`, the file bytes `[4096, payload_offset)` (§7.4 step 3): the digest
+    /// first, then the tables, which are copied out of `index`.
+    pub fn parse_index(header: FileHeader, footer: FileFooter, index: &[u8], validation: Validation) -> Result<Artifact, FormatError> {
+        if header.payload_offset < 4096 || index.len() as u64 != header.payload_offset - 4096 {
+            return invalid("index region length");
+        }
         // Rule 2: index_blake3 before trusting any table.
-        let index = read(4096, (header.payload_offset - 4096) as usize)?;
-        if blake3(&index) != header.index_blake3 {
+        if index_digest(index) != header.index_blake3 {
             return Err(FormatError::Checksum("index_blake3".into()));
         }
+        let (at, asec) = (header.align_tensor as u64, header.align_section as u64);
         let region = |off: u64, len: u64, what: &str| -> Result<&[u8], FormatError> {
-            if off < 4096 || off + len > header.payload_offset {
+            let end = end_of(off, len, what)?;
+            if off < 4096 || end > header.payload_offset {
                 return Err(FormatError::Invalid(format!("{what} outside the index region")));
             }
-            Ok(&index[(off - 4096) as usize..(off - 4096 + len) as usize])
+            Ok(&index[(off - 4096) as usize..(end - 4096) as usize])
         };
         let st = region(header.section_table_offset, header.section_count as u64 * 64, "section table")?;
         let sections: Vec<SectionEntry> = st.chunks(64).map(SectionEntry::decode).collect();
@@ -78,48 +130,55 @@ impl Artifact {
             tensors.push(decode_tensor(b, strings)?);
         }
         for (i, s) in sections.iter().enumerate() {
-            let kind = s.kind();
-            let align = if kind.is_some_and(|k| k.is_meta()) { at } else { asec };
-            if s.offset % align != 0 || s.offset + s.bytes > header.footer_offset {
+            let meta = s.kind().is_some_and(|k| k.is_meta());
+            let align = if meta { at } else { asec };
+            let end = end_of(s.offset, s.bytes, "section")?;
+            if s.offset % align != 0 || end > header.footer_offset {
                 return invalid(format!("section {i}: offset {} / bytes {}", s.offset, s.bytes));
             }
-            if kind.is_some_and(|k| k.is_meta()) && s.offset + s.bytes > header.payload_offset {
-                return invalid(format!("metadata section {i} reaches into the payload"));
-            }
-            if kind.is_some_and(|k| k.is_meta()) {
+            if meta {
+                if end > header.payload_offset {
+                    return invalid(format!("metadata section {i} reaches into the payload"));
+                }
                 let b = region(s.offset, s.bytes, "metadata")?;
-                if crc32c(b) != s.crc32c || blake3(b) != s.blake3 {
+                if validation == Validation::Full && (crc32c(b) != s.crc32c || blake3(b) != s.blake3) {
                     return Err(FormatError::Checksum(format!("metadata section {i}")));
                 }
+            } else if s.kind().is_some() && s.offset < header.payload_offset {
+                // The loader advises, populates and locks section ranges: they are payload.
+                return invalid(format!("payload section {i} starts inside the index region"));
             }
         }
         // Rules 3–6, per tensor.
         let mut idx = HashMap::new();
+        let mut prev_end = 0u64;
         for (i, t) in tensors.iter().enumerate() {
             let n = &t.name;
             if t.offset % at != 0 {
                 return invalid(format!("{n}: offset {} is not {at}-aligned", t.offset));
             }
+            let end = end_of(t.offset, t.bytes, n)?;
             let s = sections.get(t.section_index as usize).ok_or_else(|| FormatError::Invalid(format!("{n}: section index")))?;
-            if t.offset < s.offset || t.offset + t.bytes > s.offset + s.bytes {
+            if t.offset < s.offset || end > s.offset + s.bytes {
                 return invalid(format!("{n}: range leaves its section"));
             }
-            if i > 0 && tensors[i - 1].offset + tensors[i - 1].bytes > t.offset {
+            if i > 0 && prev_end > t.offset {
                 return invalid(format!("{n}: overlaps {} (or the table is not sorted)", tensors[i - 1].name));
             }
+            prev_end = end;
             match t.format() {
                 Some(f) if f.is_tiled() => {
                     let tr = t.tile_rows as u64;
                     if t.stride_bytes % header.align_tile as u64 != 0
                         || tr == 0
                         || t.shape[0] as u64 % tr != 0
-                        || t.bytes != t.shape[0] as u64 / tr * t.stride_bytes
+                        || Some(t.bytes) != (t.shape[0] as u64 / tr).checked_mul(t.stride_bytes)
                     {
                         return invalid(format!("{n}: tiled stride/bytes"));
                     }
                 }
                 Some(f) if f.is_expert() => {
-                    if t.bytes != t.shape[0] as u64 * t.stride_bytes {
+                    if Some(t.bytes) != (t.shape[0] as u64).checked_mul(t.stride_bytes) {
                         return invalid(format!("{n}: expert bytes ≠ shape[0] × stride"));
                     }
                     if f == TensorFormat::W25Q2 && t.aux != W25_SIGN_MASK {
@@ -143,6 +202,19 @@ impl Artifact {
         };
         let a = Artifact::parse(len, &mut read)?;
         Ok((a, f))
+    }
+
+    /// Opens `path` and applies rule 1 with two small `pread`s (§7.4 step 1).
+    fn open_head(path: &Path) -> Result<(FileHeader, FileFooter, File), FormatError> {
+        let f = File::open(path).map_err(|e| FormatError::io(path.display(), e))?;
+        let len = f.metadata().map_err(|e| FormatError::io(path.display(), e))?.len();
+        let mut read = |off: u64, n: usize| -> Result<Vec<u8>, FormatError> {
+            let mut b = vec![0u8; n];
+            f.read_exact_at(&mut b, off).map_err(|e| FormatError::io(path.display(), e))?;
+            Ok(b)
+        };
+        let (header, footer) = Artifact::parse_head(len, &mut read)?;
+        Ok((header, footer, f))
     }
 
     pub fn arch(&self) -> ArchId {
@@ -205,13 +277,48 @@ impl ResidencyPolicy {
             _ => return None,
         })
     }
+
+    /// Whether a backend without a device serves this policy (the host mapping).
+    pub fn is_host(self) -> bool {
+        matches!(self, ResidencyPolicy::Auto | ResidencyPolicy::Host)
+    }
+
+    /// The refusal of a device tier asked of a backend without a device.
+    pub fn needs_device(self) -> FormatError {
+        FormatError::Unsupported(format!("residency {self:?} needs the CUDA backend (build with --features cuda)"))
+    }
+}
+
+/// `--mlock` (§7.4 step 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MlockPolicy {
+    /// Lock the sections a device reads from the page cache when nothing else pins them (tiers A′
+    /// and `hybrid`; tier A where registration does not page-lock), if `RLIMIT_MEMLOCK` allows.
+    /// Never on the host tier or on the copy tiers, whose kernels do not read the mapping.
+    #[default]
+    Auto,
+    /// Lock every section served from the mapping; the load fails if the kernel refuses.
+    On,
+    Off,
+}
+
+impl MlockPolicy {
+    pub fn from_name(s: &str) -> Option<MlockPolicy> {
+        Some(match s {
+            "auto" => MlockPolicy::Auto,
+            "on" => MlockPolicy::On,
+            "off" => MlockPolicy::Off,
+            _ => return None,
+        })
+    }
 }
 
 /// Load-time options of `MmapStore`.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenOptions {
     pub residency: ResidencyPolicy,
-    /// `madvise(MADV_POPULATE_READ)` each payload section (step 5 of §7.4).
+    /// Host tier: `madvise(MADV_POPULATE_READ)` the payload (step 5 of §7.4). The device tiers
+    /// populate what the device reads through the mapping whatever this says.
     pub populate: bool,
     /// Run the streaming kernel once over zero-copy sections so the device's page-table entries
     /// exist before the first request (otherwise the first read of each page faults on the GPU).
@@ -220,11 +327,40 @@ pub struct OpenOptions {
     /// default: the page-cache copy is reclaimable, and keeping it makes the next start a copy
     /// from memory instead of a 31.8 GB read from disk.
     pub drop_page_cache: bool,
+    /// Threads of step 5, 1 to [`POPULATE_THREADS`].
+    pub populate_threads: usize,
+    /// What step 3 recomputes. The serving default trusts `index_blake3` for the metadata blobs.
+    pub validation: Validation,
+    /// Step 7.
+    pub mlock: MlockPolicy,
+    /// `posix_fadvise(WILLNEED)` on each payload section before it is populated (step 4 as first
+    /// written). Off by default: on a cold cache the kernel's read-ahead for `fadvise` fills the
+    /// page cache with small folios, which is the slow state of M0_NOTES.md §4.2; a section read
+    /// in by step 5 through the `MADV_HUGEPAGE` mapping arrives in 2 MiB folios.
+    pub willneed: bool,
+    /// `serve --verify-payload`: check every payload checksum through the mapping before use.
+    pub verify_payload: bool,
+    /// Read `FilePmdMapped` of the mapping from `/proc/self/smaps` into the report at the end of
+    /// the load. It is outside every stage time but not free (measured: 2–5 ms for 3.5 GiB mapped
+    /// with 2 MiB entries, 13 ms with 4 KiB ones), so the serving path turns it off and asks
+    /// [`MmapStore::pmd_mapped_bytes`] once it is ready.
+    pub measure_pmd: bool,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        OpenOptions { residency: ResidencyPolicy::Auto, populate: false, prefault: true, drop_page_cache: false }
+        OpenOptions {
+            residency: ResidencyPolicy::Auto,
+            populate: true,
+            prefault: true,
+            drop_page_cache: false,
+            populate_threads: POPULATE_THREADS,
+            validation: Validation::Serving,
+            mlock: MlockPolicy::Auto,
+            willneed: false,
+            verify_payload: false,
+            measure_pmd: true,
+        }
     }
 }
 
@@ -271,6 +407,49 @@ impl Mapping {
         unsafe { libc::madvise(self.base.add(off as usize) as *mut libc::c_void, len as usize, advice) == 0 }
     }
 
+    /// Makes `[off, off + len)` present in the page tables, reading it in if it is not cached
+    /// (`MADV_POPULATE_READ`). The error is the `errno` of the calling thread.
+    fn populate_range(&self, off: u64, len: u64) -> Result<(), i32> {
+        if self.advise(off, len, MADV_POPULATE_READ) {
+            return Ok(());
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            // A kernel older than 5.14 does not know the advice: fault the pages in by reading them.
+            Some(libc::EINVAL) => {
+                self.touch(off, len);
+                Ok(())
+            }
+            e => Err(e.unwrap_or(libc::EIO)),
+        }
+    }
+
+    /// Reads one byte of every 4 KiB page of `[off, off + len)`.
+    fn touch(&self, off: u64, len: u64) -> u64 {
+        let b = &self.bytes()[off as usize..(off + len) as usize];
+        let mut sum = 0u64;
+        for i in (0..b.len()).step_by(4096) {
+            // SAFETY: `i < b.len()`; the volatile read keeps the access from being optimised away.
+            sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(b.as_ptr().add(i)) } as u64);
+        }
+        sum
+    }
+
+    /// `mlock2(MLOCK_ONFAULT)`: a page stays resident once it is present; nothing is read in.
+    fn lock_onfault(&self, off: u64, len: u64) -> std::io::Result<()> {
+        // SAFETY: the range lies inside our mapping; locking changes no memory contents.
+        let rc = unsafe { libc::syscall(libc::SYS_mlock2, self.base.add(off as usize) as *const libc::c_void, len as libc::size_t, MLOCK_ONFAULT) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn unlock(&self, off: u64, len: u64) {
+        // SAFETY: the range lies inside our mapping.
+        unsafe { libc::munlock(self.base.add(off as usize) as *const libc::c_void, len as usize) };
+    }
+
     /// Bytes of this mapping the kernel maps with 2 MiB entries (`FilePmdMapped` of its VMAs).
     fn pmd_mapped_bytes(&self) -> u64 {
         let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else { return 0 };
@@ -301,6 +480,36 @@ impl Drop for Mapping {
 
 /// `MADV_POPULATE_READ` (Linux ≥ 5.14).
 const MADV_POPULATE_READ: libc::c_int = 22;
+/// `MLOCK_ONFAULT` (Linux ≥ 4.4).
+const MLOCK_ONFAULT: libc::c_uint = 1;
+/// At most this many threads populate at once (§7.4 step 5).
+pub const POPULATE_THREADS: usize = 8;
+/// The unit of step 5. A section is populated in 2 MiB-aligned chunks of this size taken from one
+/// queue, so every thread stays busy until the last section is in, whatever the section sizes are
+/// (the reference artifact has one 4 GB section and 28 of 0.9 GB).
+const POPULATE_CHUNK: u64 = 64 << 20;
+
+/// `sections` cut into `(offset, bytes)` chunks of at most `chunk` bytes, in the order given.
+fn populate_chunks(sections: &[(usize, SectionEntry)], chunk: u64) -> Vec<(u64, u64)> {
+    let mut out = vec![];
+    for (_, s) in sections {
+        let mut off = s.offset;
+        while off < s.offset + s.bytes {
+            let n = chunk.min(s.offset + s.bytes - off);
+            out.push((off, n));
+            off += n;
+        }
+    }
+    out
+}
+
+/// The soft `RLIMIT_MEMLOCK` in bytes; `None` when it is unlimited or cannot be read.
+fn memlock_limit() -> Option<u64> {
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `rl` is a valid out-pointer for the duration of the call.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) };
+    (rc == 0 && rl.rlim_cur != libc::RLIM_INFINITY).then_some(rl.rlim_cur)
+}
 
 /// Where one section's bytes live for the kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,15 +520,19 @@ enum Place {
     Copy(Buf),
 }
 
-/// What making the payload resident cost (WEIGHT_FORMAT.md §7.4; gate G-C0).
+/// What making the payload resident cost (WEIGHT_FORMAT.md §7.4; gate G-C0). Times are seconds
+/// spent inside the loader: the two halves of a load ([`MmapStore::prepare`], then
+/// [`MmapStore::place_on`]) may run with other start-up work in between or beside them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LoadReport {
     pub residency: &'static str,
-    /// Header, footer and index checks; `mmap`; advice.
+    /// Steps 1–4: header, footer and index checks; `mmap`; advice.
     pub map_s: f64,
-    /// `MADV_POPULATE_READ` of the sections served from the page cache.
+    /// The part of `map_s` spent checking: header, footer, `index_blake3`, tables (steps 1 and 3).
+    pub verify_s: f64,
+    /// `MADV_POPULATE_READ` of the sections served or copied from the page cache (step 5).
     pub populate_s: f64,
-    /// `cudaHostRegister` (tier A).
+    /// `cudaHostRegister` (tier A, step 6).
     pub register_s: f64,
     /// Device or pinned allocations (tiers B, C).
     pub alloc_s: f64,
@@ -327,11 +540,19 @@ pub struct LoadReport {
     pub copy_s: f64,
     /// First streaming pass over the zero-copy sections (device page-table entries).
     pub prefault_s: f64,
+    /// `mlock2(MLOCK_ONFAULT)` (step 7).
+    pub mlock_s: f64,
+    /// `--verify-payload`; not part of `map_s`.
+    pub verify_payload_s: f64,
     pub total_s: f64,
+    /// Bytes of the index region `[4096, payload_offset)` that step 3 hashed.
+    pub index_bytes: u64,
     pub device_bytes: u64,
     pub pinned_bytes: u64,
     /// Bytes served zero-copy from the page cache (registered or pageable).
     pub zero_copy_bytes: u64,
+    /// Bytes locked by step 7.
+    pub mlocked_bytes: u64,
     /// Bytes of the mapping the host maps with 2 MiB entries after the load.
     pub pmd_mapped_bytes: u64,
 }
@@ -369,40 +590,86 @@ impl MmapStore {
 
     /// Opens for the reference backend. Device tiers need a device: see [`MmapStore::open_on`].
     pub fn open_with(path: &Path, opts: OpenOptions) -> Result<MmapStore, FormatError> {
-        match opts.residency {
-            ResidencyPolicy::Auto | ResidencyPolicy::Host => {}
-            other => {
-                return Err(FormatError::Unsupported(format!("residency {other:?} needs the CUDA backend (build with --features cuda)")));
-            }
-        }
-        let store = MmapStore::map(path)?;
-        for (_, s) in store.payload_sections() {
-            // SAFETY: plain advisory syscall on our own descriptor.
-            unsafe { libc::posix_fadvise(store.file.as_raw_fd(), s.offset as libc::off_t, s.bytes as libc::off_t, libc::POSIX_FADV_WILLNEED) };
-            if opts.populate && s.bytes > 0 && !store.map.advise(s.offset, s.bytes, MADV_POPULATE_READ) {
-                return Err(FormatError::Io(format!("MADV_POPULATE_READ: {}", std::io::Error::last_os_error())));
-            }
-        }
-        tracing::info!(tensors = store.art.tensors.len(), file_bytes = store.art.header.file_bytes, residency = store.residency.name(), "artifact mapped");
-        Ok(store)
+        MmapStore::open_host(path, opts).map(|(store, _)| store)
     }
 
-    /// Steps 1–4 of §7.4: checks, the 2 MiB-congruent mapping, advice. Nothing is read yet.
-    fn map(path: &Path) -> Result<MmapStore, FormatError> {
-        let (art, file) = Artifact::open(path)?;
-        let map = Mapping::new(&file, art.header.file_bytes as usize, art.header.align_section as usize)?;
-        let (p0, span) = (art.header.payload_offset, art.payload_span());
+    /// [`MmapStore::open_with`], with what the load cost.
+    pub fn open_host(path: &Path, opts: OpenOptions) -> Result<(MmapStore, LoadReport), FormatError> {
+        if !opts.residency.is_host() {
+            return Err(opts.residency.needs_device());
+        }
+        let (store, rep) = MmapStore::prepare(path, &opts)?;
+        store.finish_host(&opts, rep)
+    }
+
+    /// Steps 1–4 of §7.4, in order: the header and footer checks, the 2 MiB-congruent mapping,
+    /// the index check and the tables, the advice. It needs no backend and touches no payload
+    /// byte (unless `opts.verify_payload`), so a caller may run it beside device creation and
+    /// finish with [`MmapStore::place_on`]. The store it returns is the host mapping.
+    pub fn prepare(path: &Path, opts: &OpenOptions) -> Result<(MmapStore, LoadReport), FormatError> {
+        let t0 = Instant::now();
+        let (header, footer, file) = Artifact::open_head(path)?;
+        let head_s = t0.elapsed().as_secs_f64();
+        let map = Mapping::new(&file, header.file_bytes as usize, header.align_section as usize)?;
+        // The index is hashed where it is mapped: no copy, and the tables are parsed from the
+        // bytes that were hashed.
+        let t = Instant::now();
+        let p0 = header.payload_offset;
+        let art = Artifact::parse_index(header, footer, &map.bytes()[4096..p0 as usize], opts.validation)?;
+        let verify_s = head_s + t.elapsed().as_secs_f64();
+        let span = art.payload_span();
         // Failures are not fatal: the kernel may not support huge pages here. With the advice, a
         // page that is not cached yet is read in as part of a 2 MiB folio and mapped with one entry.
         if !map.advise(p0, span, libc::MADV_HUGEPAGE) {
             tracing::debug!("MADV_HUGEPAGE not applied");
         }
         map.advise(p0, span, libc::MADV_DONTDUMP);
-        for s in art.sections.iter().filter(|s| s.kind() == Some(SectionKind::Embed)) {
-            map.advise(s.offset, s.bytes, libc::MADV_RANDOM);
-        }
         let places = vec![Place::Host; art.sections.len()];
-        Ok(MmapStore { art, map, file, residency: Residency::HostOnly, places, registered: None })
+        let store = MmapStore { art, map, file, residency: Residency::HostOnly, places, registered: None };
+        if opts.willneed {
+            for (_, s) in store.payload_sections() {
+                // SAFETY: plain advisory syscall on our own descriptor.
+                unsafe { libc::posix_fadvise(store.file.as_raw_fd(), s.offset as libc::off_t, s.bytes as libc::off_t, libc::POSIX_FADV_WILLNEED) };
+            }
+        }
+        let mut rep = LoadReport { residency: "host", verify_s, map_s: t0.elapsed().as_secs_f64(), index_bytes: p0 - 4096, ..Default::default() };
+        if opts.verify_payload {
+            let t = Instant::now();
+            store.verify_payload()?;
+            rep.verify_payload_s = t.elapsed().as_secs_f64();
+        }
+        rep.total_s = t0.elapsed().as_secs_f64();
+        Ok((store, rep))
+    }
+
+    /// The host tier's steps 5, 7 and 8.
+    fn finish_host(self, opts: &OpenOptions, mut rep: LoadReport) -> Result<(MmapStore, LoadReport), FormatError> {
+        let t0 = Instant::now();
+        let sections = self.payload_sections();
+        if opts.populate {
+            self.populate(&sections, opts.populate_threads)?;
+            rep.populate_s = t0.elapsed().as_secs_f64();
+        }
+        if opts.mlock == MlockPolicy::On {
+            (rep.mlocked_bytes, rep.mlock_s) = self.lock(&sections, true)?;
+        }
+        self.advise_random_access();
+        rep.residency = "host";
+        rep.total_s += t0.elapsed().as_secs_f64();
+        if opts.measure_pmd {
+            rep.pmd_mapped_bytes = self.map.pmd_mapped_bytes();
+        }
+        tracing::info!(
+            tensors = self.art.tensors.len(),
+            file_bytes = self.art.header.file_bytes,
+            residency = rep.residency,
+            verify_s = rep.verify_s,
+            map_s = rep.map_s,
+            populate_s = rep.populate_s,
+            total_s = rep.total_s,
+            "artifact mapped"
+        );
+        Ok((self, rep))
     }
 
     /// Payload sections, hot ones first, then by offset.
@@ -413,32 +680,138 @@ impl MmapStore {
         order
     }
 
-    /// `MADV_POPULATE_READ` on the given sections, at most 8 at a time (§7.4 step 5).
-    fn populate(&self, sections: &[(usize, SectionEntry)]) -> Result<(), FormatError> {
-        let map = &self.map;
-        for group in sections.chunks(8) {
-            let ok = std::thread::scope(|sc| {
-                let hs: Vec<_> = group.iter().map(|(_, s)| sc.spawn(move || map.advise(s.offset, s.bytes, MADV_POPULATE_READ))).collect();
-                hs.into_iter().all(|h| h.join().unwrap_or(false))
+    /// Step 5: `MADV_POPULATE_READ` over `sections` in the order given, from `threads` threads
+    /// (at most [`POPULATE_THREADS`]) that share one queue of chunks.
+    fn populate(&self, sections: &[(usize, SectionEntry)], threads: usize) -> Result<(), FormatError> {
+        let chunks = populate_chunks(sections, POPULATE_CHUNK);
+        let threads = threads.clamp(1, POPULATE_THREADS).min(chunks.len());
+        let (next, failed, map) = (AtomicUsize::new(0), AtomicI32::new(0), &self.map);
+        let work = || loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= chunks.len() || failed.load(Ordering::Relaxed) != 0 {
+                break;
+            }
+            if let Err(errno) = map.populate_range(chunks[i].0, chunks[i].1) {
+                let _ = failed.compare_exchange(0, errno, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        };
+        if threads <= 1 {
+            work();
+        } else {
+            std::thread::scope(|sc| {
+                for _ in 1..threads {
+                    sc.spawn(work);
+                }
+                work();
             });
-            if !ok {
-                return Err(FormatError::Io(format!("MADV_POPULATE_READ: {}", std::io::Error::last_os_error())));
+        }
+        match failed.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            errno => Err(FormatError::Io(format!("MADV_POPULATE_READ: {}", std::io::Error::from_raw_os_error(errno)))),
+        }
+    }
+
+    /// Step 7: `mlock2(MLOCK_ONFAULT)` on `sections`; returns the bytes locked and the seconds
+    /// taken. Strict (`--mlock on`): a refusal is an error. Otherwise (`auto`) nothing is locked
+    /// when `RLIMIT_MEMLOCK` is below the total or the kernel refuses, and the load goes on.
+    fn lock(&self, sections: &[(usize, SectionEntry)], strict: bool) -> Result<(u64, f64), FormatError> {
+        let t = Instant::now();
+        let want: u64 = sections.iter().map(|(_, s)| s.bytes).sum();
+        let limit = memlock_limit();
+        if !strict && limit.is_some_and(|l| l < want) {
+            tracing::info!(
+                want_bytes = want,
+                rlimit_memlock = limit.unwrap_or(0),
+                "--mlock auto: RLIMIT_MEMLOCK is below the bytes served from the page cache; not locking"
+            );
+            return Ok((0, 0.0));
+        }
+        for (k, (_, s)) in sections.iter().enumerate() {
+            if let Err(e) = self.map.lock_onfault(s.offset, s.bytes) {
+                for (_, done) in &sections[..k] {
+                    self.map.unlock(done.offset, done.bytes);
+                }
+                let limit = limit.map_or("unlimited".to_string(), |l| format!("{l} bytes"));
+                if strict {
+                    return Err(FormatError::Io(format!("mlock2(MLOCK_ONFAULT) of {} bytes at offset {}: {e} (RLIMIT_MEMLOCK is {limit})", s.bytes, s.offset)));
+                }
+                tracing::info!("--mlock auto: mlock2 refused ({e}; RLIMIT_MEMLOCK is {limit}); not locking");
+                return Ok((0, t.elapsed().as_secs_f64()));
             }
         }
-        Ok(())
+        Ok((want, t.elapsed().as_secs_f64()))
+    }
+
+    /// Step 8: `EMBED` is read one row at a time.
+    fn advise_random_access(&self) {
+        for s in self.art.sections.iter().filter(|s| s.kind() == Some(SectionKind::Embed) && s.bytes > 0) {
+            self.map.advise(s.offset, s.bytes, libc::MADV_RANDOM);
+        }
+    }
+
+    /// `serve --verify-payload`: the BLAKE3 of every payload section, the CRC32C of every tensor
+    /// and `payload_blake3`, read through the mapping — the bytes checked are the bytes served,
+    /// and a cold file comes in through the huge-page mapping. Returns the payload bytes hashed.
+    /// Padding is `convert --verify`'s to check.
+    pub fn verify_payload(&self) -> Result<u64, FormatError> {
+        use rayon::prelude::*;
+        let (art, bytes) = (&self.art, self.map.bytes());
+        let sections: Vec<(usize, &SectionEntry)> = art.sections.iter().enumerate().filter(|(_, s)| s.kind().is_some_and(|k| !k.is_meta())).collect();
+        let check = |&(i, s): &(usize, &SectionEntry)| -> Result<(), FormatError> {
+            let mut h = blake3::Hasher::new();
+            h.update_rayon(&bytes[s.offset as usize..(s.offset + s.bytes) as usize]);
+            if *h.finalize().as_bytes() != s.blake3 {
+                return Err(FormatError::Checksum(format!("section {i} ({}) BLAKE3", s.kind().map_or("?", |k| k.name()))));
+            }
+            art.tensors.par_iter().filter(|t| t.section_index as usize == i).try_for_each(|t| {
+                if crc32c(&bytes[t.offset as usize..(t.offset + t.bytes) as usize]) != t.crc32c {
+                    return Err(FormatError::Checksum(format!("tensor {} CRC32C", t.name)));
+                }
+                Ok(())
+            })
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("splug-verify-{i}"))
+            .build()
+            .map_err(|e| FormatError::Io(e.to_string()))?;
+        pool.install(|| sections.par_iter().try_for_each(check))?;
+        let digests: Vec<u8> = sections.iter().flat_map(|(_, s)| s.blake3).collect();
+        if blake3(&digests) != art.header.payload_blake3 {
+            return Err(FormatError::Checksum("payload_blake3".into()));
+        }
+        Ok(sections.iter().map(|(_, s)| s.bytes).sum())
+    }
+
+    /// Bytes of the mapping the kernel maps with 2 MiB entries right now (`FilePmdMapped`).
+    pub fn pmd_mapped_bytes(&self) -> u64 {
+        self.map.pmd_mapped_bytes()
     }
 
     /// Opens the artifact and makes its payload addressable by `backend`'s kernels under
     /// `opts.residency` (§7.3, §7.4). On a backend without a device (the reference backend),
     /// `auto` and `host` are the host mapping and every device tier is `Unsupported`.
     pub fn open_on(path: &Path, opts: OpenOptions, backend: &mut dyn Backend) -> Result<(MmapStore, LoadReport), FormatError> {
+        // A tier the backend cannot serve is refused before the file is looked at.
+        match (opts.residency, backend.device_info().is_some()) {
+            (ResidencyPolicy::Auto | ResidencyPolicy::Host, false) => return MmapStore::open_host(path, opts),
+            (other, false) => return Err(other.needs_device()),
+            (ResidencyPolicy::Host, true) => return Err(FormatError::Unsupported("residency host is the reference backend's".into())),
+            _ => {}
+        }
+        let (store, rep) = MmapStore::prepare(path, &opts)?;
+        store.place_on(opts, backend, rep)
+    }
+
+    /// Steps 5–8 of §7.4 on `backend`, for a store and report that come from
+    /// [`MmapStore::prepare`]: populate beside the device allocations, register or copy, lock.
+    pub fn place_on(self, opts: OpenOptions, backend: &mut dyn Backend, mut rep: LoadReport) -> Result<(MmapStore, LoadReport), FormatError> {
         let t0 = Instant::now();
         let info = backend.device_info();
         let policy = match (opts.residency, &info) {
-            (ResidencyPolicy::Auto | ResidencyPolicy::Host, None) => {
-                return Ok((MmapStore::open_with(path, opts)?, LoadReport { residency: "host", ..Default::default() }))
-            }
-            (other, None) => return Err(FormatError::Unsupported(format!("residency {other:?} needs the CUDA backend (build with --features cuda)"))),
+            (ResidencyPolicy::Auto | ResidencyPolicy::Host, None) => return self.finish_host(&opts, rep),
+            (other, None) => return Err(other.needs_device()),
             (ResidencyPolicy::Host, Some(_)) => return Err(FormatError::Unsupported("residency host is the reference backend's".into())),
             // Device memory streams fastest on every device measured so far (ADR-002, M0 update).
             (ResidencyPolicy::Auto, Some(_)) => ResidencyPolicy::Device,
@@ -446,8 +819,7 @@ impl MmapStore {
         };
         let info = info.expect("checked above");
         let pageable = info.pageable_memory_access != 0 && info.pageable_uses_host_page_tables != 0;
-        let mut store = MmapStore::map(path)?;
-        let mut rep = LoadReport { map_s: t0.elapsed().as_secs_f64(), ..Default::default() };
+        let mut store = self;
         let sections = store.payload_sections();
         let (copied, zero_copy): (Vec<_>, Vec<_>) = match policy {
             ResidencyPolicy::Device | ResidencyPolicy::Pinned => (sections, vec![]),
@@ -473,7 +845,7 @@ impl MmapStore {
         let t = Instant::now();
         let to_populate: Vec<(usize, SectionEntry)> = zero_copy.iter().chain(copied.iter().filter(|_| kernel_copy)).cloned().collect();
         let (bufs, populated) = std::thread::scope(|sc| {
-            let pop = (!to_populate.is_empty()).then(|| sc.spawn(|| store.populate(&to_populate).map(|()| t.elapsed().as_secs_f64())));
+            let pop = (!to_populate.is_empty()).then(|| sc.spawn(|| store.populate(&to_populate, opts.populate_threads).map(|()| t.elapsed().as_secs_f64())));
             let mut bufs = Vec::with_capacity(copied.len());
             for (_, s) in &copied {
                 // Padded to the kernels' 16-byte loads; State memory is not zero-filled by the shim.
@@ -492,7 +864,7 @@ impl MmapStore {
                 Err(e) => failed = Some(backend_err(e)),
             }
         }
-        if let Some(e) = failed.or(populated.as_ref().and_then(|p| p.as_ref().err().map(|e| FormatError::Io(e.to_string())))) {
+        if let Some(e) = failed.or(populated.as_ref().and_then(|p| p.as_ref().err().cloned())) {
             store.unload(backend)?;
             return Err(e);
         }
@@ -514,6 +886,12 @@ impl MmapStore {
                 rep.register_s = t.elapsed().as_secs_f64();
             }
             rep.zero_copy_bytes = zero_copy.iter().map(|(_, s)| s.bytes).sum();
+            // With host page tables `cudaHostRegister` populates but does not page-lock (§7.1), and
+            // tier A′ registers nothing: the page-cache pages the device reads stay evictable.
+            let unpinned = policy != ResidencyPolicy::Registered || info.pageable_uses_host_page_tables != 0;
+            if opts.mlock == MlockPolicy::On || (opts.mlock == MlockPolicy::Auto && unpinned) {
+                (rep.mlocked_bytes, rep.mlock_s) = store.lock(&zero_copy, opts.mlock == MlockPolicy::On)?;
+            }
             if opts.prefault {
                 let t = Instant::now();
                 for (_, s) in &zero_copy {
@@ -564,6 +942,7 @@ impl MmapStore {
                 rep.device_bytes = total;
             }
         }
+        store.advise_random_access();
         store.residency = match policy {
             ResidencyPolicy::Hybrid => Residency::Hybrid,
             ResidencyPolicy::Registered => Residency::Registered,
@@ -572,18 +951,22 @@ impl MmapStore {
             _ => Residency::Device,
         };
         rep.residency = store.residency.name();
-        rep.pmd_mapped_bytes = store.map.pmd_mapped_bytes();
-        rep.total_s = t0.elapsed().as_secs_f64();
+        rep.total_s += t0.elapsed().as_secs_f64();
+        if opts.measure_pmd {
+            rep.pmd_mapped_bytes = store.map.pmd_mapped_bytes();
+        }
         tracing::info!(
             tensors = store.art.tensors.len(),
             file_bytes = store.art.header.file_bytes,
             residency = rep.residency,
+            verify_s = rep.verify_s,
             map_s = rep.map_s,
             populate_s = rep.populate_s,
             register_s = rep.register_s,
             alloc_s = rep.alloc_s,
             copy_s = rep.copy_s,
             prefault_s = rep.prefault_s,
+            mlock_s = rep.mlock_s,
             total_s = rep.total_s,
             "artifact resident"
         );
@@ -707,5 +1090,44 @@ impl WeightStore for MmapStore {
     }
     fn payload_region(&self) -> HostRegion {
         payload(&self.art, self.map.bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(offset: u64, bytes: u64) -> (usize, SectionEntry) {
+        (0, SectionEntry { kind: SectionKind::Experts as u32, index: 0, offset, bytes, crc32c: 0, flags: 0, blake3: [0; 32] })
+    }
+
+    #[test]
+    fn populate_chunks_cover_every_section_once_in_the_order_given() {
+        let mib = 1u64 << 20;
+        // A hot section listed first although it lies after the others in the file.
+        let sections = [section(400 * mib, 150 * mib), section(2 * mib, 64 * mib), section(100 * mib, mib + 4096)];
+        let chunks = populate_chunks(&sections, 64 * mib);
+        assert_eq!(
+            chunks,
+            vec![(400 * mib, 64 * mib), (464 * mib, 64 * mib), (528 * mib, 22 * mib), (2 * mib, 64 * mib), (100 * mib, mib + 4096)],
+            "hot first, each chunk at most 64 MiB, nothing outside a section"
+        );
+        assert_eq!(chunks.iter().map(|c| c.1).sum::<u64>(), sections.iter().map(|(_, s)| s.bytes).sum::<u64>());
+        assert!(chunks.iter().all(|(off, _)| off % (2 * mib) == 0), "chunks of a 2 MiB-aligned section start 2 MiB-aligned");
+        assert!(populate_chunks(&[section(2 * mib, 0)], 64 * mib).is_empty());
+    }
+
+    #[test]
+    fn the_parallel_index_digest_is_the_serial_one() {
+        for n in [0usize, 1, 4096, (1 << 20) - 1, 1 << 20, (3 << 20) + 17] {
+            let data: Vec<u8> = (0..n).map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes()[3]).collect();
+            assert_eq!(index_digest(&data), blake3(&data), "{n} bytes");
+        }
+    }
+
+    #[test]
+    fn overflowing_ranges_are_invalid_not_wrapped() {
+        assert_eq!(end_of(8, 16, "x"), Ok(24));
+        assert!(matches!(end_of(u64::MAX - 4, 8, "tensor t"), Err(FormatError::Invalid(m)) if m.contains("tensor t")));
     }
 }

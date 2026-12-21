@@ -1,0 +1,271 @@
+//! Seam S3 — the load sequence of WEIGHT_FORMAT.md §7.4 on the CPU: what the serving path checks
+//! and what it leaves to `--verify`, the stages it times, populate, lock, payload verification,
+//! and the scaled fixture the cold-start measurements use.
+use std::path::{Path, PathBuf};
+
+use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::weights::{MetaKind, Residency, TensorRole, WeightStore};
+use sparkplug_core::{RecipeId, Tokenizer};
+use sparkplug_format::checksum::{blake3, crc32c};
+use sparkplug_format::fixture::{self, Scale};
+use sparkplug_format::reader::{MlockPolicy, OpenOptions, Validation};
+use sparkplug_format::tables::SectionKind;
+use sparkplug_format::{verify, Artifact, FormatError, MemStore, MmapStore, ResidencyPolicy, Tekken};
+
+fn tiny(dir: &Path) -> PathBuf {
+    fixture::build_artifact(dir, 7, RecipeId::W25_INT4_MXFP8).unwrap().1.output
+}
+
+/// Re-seals a modified index region (index_blake3, header CRC, footer copy).
+fn reseal(b: &mut [u8]) {
+    let payload = u64::from_le_bytes(b[96..104].try_into().unwrap()) as usize;
+    let footer = u64::from_le_bytes(b[216..224].try_into().unwrap()) as usize;
+    let d = blake3(&b[4096..payload]);
+    b[128..160].copy_from_slice(&d);
+    let crc = crc32c(&b[..252]);
+    b[252..256].copy_from_slice(&crc.to_le_bytes());
+    b[footer + 16..footer + 20].copy_from_slice(&crc.to_le_bytes());
+    let fcrc = crc32c(&b[footer..footer + 20]);
+    b[footer + 20..footer + 24].copy_from_slice(&fcrc.to_le_bytes());
+}
+
+fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+fn payload_bytes(art: &Artifact) -> u64 {
+    art.sections.iter().filter(|s| s.kind().is_some_and(|k| !k.is_meta())).map(|s| s.bytes).sum()
+}
+
+/// The serving path trusts `index_blake3` for the metadata blobs and recomputes nothing else of
+/// theirs; a full validation does. Damage to a blob is caught by both, through `index_blake3`.
+#[test]
+fn serving_validation_skips_only_the_metadata_section_checksums() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = std::fs::read(tiny(dir.path())).unwrap();
+    let (art, _) = Artifact::open(&tiny(dir.path())).unwrap();
+    let st = art.header.section_table_offset as usize;
+    let params = art.sections.iter().position(|s| s.kind() == Some(SectionKind::MetaParams)).unwrap();
+
+    // A writer that stored a wrong BLAKE3 for META_PARAMS, under a correct index digest.
+    let mut b = good.clone();
+    b[st + 64 * params + 32] ^= 1;
+    reseal(&mut b);
+    let p = write(dir.path(), "wrong-meta-digest.splug", &b);
+    assert!(matches!(MemStore::from_bytes(&b), Err(FormatError::Checksum(m)) if m.contains("metadata section")));
+    assert!(matches!(Artifact::open(&p), Err(FormatError::Checksum(_))), "the converter's reader is the full one");
+    let full = OpenOptions { validation: Validation::Full, ..OpenOptions::default() };
+    assert!(matches!(MmapStore::open_with(&p, full), Err(FormatError::Checksum(_))));
+    let store = MmapStore::open(&p, ResidencyPolicy::Auto).unwrap();
+    assert_eq!(store.metadata(MetaKind::Params).unwrap(), &good[art.sections[params].offset as usize..][..art.sections[params].bytes as usize]);
+
+    // A flipped byte inside the blob itself: `index_blake3` is rule 2 on every path.
+    let mut b = good.clone();
+    b[art.sections[params].offset as usize + 3] ^= 0x20;
+    let p = write(dir.path(), "damaged-blob.splug", &b);
+    assert_eq!(MmapStore::open(&p, ResidencyPolicy::Auto).map(|_| ()), Err(FormatError::Checksum("index_blake3".into())));
+    // And rule 1 still comes first.
+    let mut b = good.clone();
+    b[40] ^= 1;
+    let p = write(dir.path(), "bad-header.splug", &b);
+    assert!(matches!(MmapStore::open(&p, ResidencyPolicy::Auto), Err(FormatError::Checksum(m)) if m == "header_crc32c"));
+    assert!(matches!(MmapStore::open(&write(dir.path(), "short.splug", &good[..good.len() - 4096]), ResidencyPolicy::Auto), Err(FormatError::Truncated(_))));
+}
+
+/// Lengths and offsets that would wrap or leave the payload are `Invalid` on both readers (a
+/// table reaches these checks only under a valid `index_blake3`, so each case is re-sealed).
+#[test]
+fn hostile_table_entries_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = std::fs::read(tiny(dir.path())).unwrap();
+    let (art, _) = Artifact::open(&tiny(dir.path())).unwrap();
+    let (st, tt) = (art.header.section_table_offset as usize, art.header.tensor_table_offset as usize);
+    let trunk = art.sections.iter().position(|s| s.kind() == Some(SectionKind::Trunk)).unwrap();
+    let cases: [(&str, usize, u64); 4] = [
+        ("tensor bytes that wrap", tt + 24, u64::MAX - 100),
+        ("tensor offset near the end of the address space", tt + 16, u64::MAX - 4095),
+        ("section bytes that wrap", st + 64 * trunk + 16, u64::MAX - 8),
+        ("payload section inside the index region", st + 64 * trunk + 8, 0),
+    ];
+    for (what, at, value) in cases {
+        let mut b = good.clone();
+        b[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        reseal(&mut b);
+        assert!(matches!(MemStore::from_bytes(&b), Err(FormatError::Invalid(_))), "{what}: full reader");
+        let p = write(dir.path(), "hostile.splug", &b);
+        assert!(matches!(MmapStore::open(&p, ResidencyPolicy::Auto), Err(FormatError::Invalid(_))), "{what}: serving reader");
+    }
+}
+
+fn resident(addr: u64, bytes: u64) -> (usize, usize) {
+    let pages = (bytes as usize).div_ceil(4096);
+    let mut vec = vec![0u8; pages];
+    // SAFETY: `[addr, addr + bytes)` is a live mapping of the store the caller holds; `vec` has one byte per page.
+    let rc = unsafe { libc::mincore(addr as *mut libc::c_void, bytes as usize, vec.as_mut_ptr()) };
+    assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+    (vec.iter().filter(|&&v| v & 1 == 1).count(), pages)
+}
+
+/// The host tier's load: every stage is timed, the payload is populated from a shared queue of
+/// chunks, and the report is consistent with itself.
+#[test]
+fn host_load_reports_each_stage_and_populates_the_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two extra sections of 70 MiB: more than one populate chunk per section (holes: no disk blocks).
+    let scaled = dir.path().join("scaled.splug");
+    fixture::inflate(&tiny(dir.path()), &scaled, Scale { index_bytes: 4 << 20, extra_sections: 2, extra_section_bytes: 70 << 20, materialize: false }).unwrap();
+    for threads in [1usize, 3, 8, 64] {
+        let (store, rep) = MmapStore::open_host(&scaled, OpenOptions { populate_threads: threads, ..OpenOptions::default() }).unwrap();
+        let art = store.artifact();
+        assert_eq!(rep.residency, "host");
+        assert_eq!(store.residency(), Residency::HostOnly);
+        assert_eq!(rep.index_bytes, art.header.payload_offset - 4096);
+        assert_eq!(rep.index_bytes, (4 << 20) - 4096);
+        assert!(rep.verify_s > 0.0 && rep.map_s >= rep.verify_s, "{rep:?}");
+        assert!(rep.populate_s > 0.0 && rep.total_s >= rep.map_s + rep.populate_s - 1e-9, "{rep:?}");
+        assert_eq!((rep.mlocked_bytes, rep.device_bytes, rep.pinned_bytes, rep.zero_copy_bytes), (0, 0, 0, 0), "auto locks nothing on the host tier");
+        for s in art.sections.iter().filter(|s| s.kind().is_some_and(|k| !k.is_meta()) && s.bytes > 0) {
+            let (present, pages) = resident(store.bytes().as_ptr() as u64 + s.offset, s.bytes);
+            assert_eq!(present, pages, "{threads} threads: section at {} is fully in the page cache after the load", s.offset);
+        }
+        assert!(rep.pmd_mapped_bytes <= art.header.file_bytes);
+    }
+    // Without populate nothing is timed for it, and the store serves the same bytes.
+    let lazy = OpenOptions { populate: false, measure_pmd: false, ..OpenOptions::default() };
+    let (store, rep) = MmapStore::open_host(&scaled, lazy).unwrap();
+    assert_eq!((rep.populate_s, rep.pmd_mapped_bytes), (0.0, 0));
+    let reference = MemStore::open(&tiny(dir.path())).unwrap();
+    for role in [TensorRole::EmbedTok, TensorRole::HeadInt4, TensorRole::FinalNorm] {
+        assert_eq!(store.tensor(role, None).unwrap().host, reference.tensor(role, None).unwrap().host, "{role:?}");
+    }
+}
+
+/// `prepare` needs no backend; `place_on` finishes on one. Together they are `open_on`.
+#[test]
+fn prepare_then_place_is_open_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = tiny(dir.path());
+    let opts = OpenOptions::default();
+    let (prepared, rep) = MmapStore::prepare(&path, &opts).unwrap();
+    assert!(rep.verify_s > 0.0 && rep.populate_s == 0.0, "prepare stops before step 5: {rep:?}");
+    // The tokenizer needs only the prepared mapping: it can be built beside the device work.
+    let tok = Tekken::from_store(&prepared).unwrap();
+    assert_eq!(tok.special("[INST]"), Some(3));
+    let mut backend = ReferenceBackend::new();
+    let (placed, rep2) = prepared.place_on(opts, &mut backend, rep.clone()).unwrap();
+    assert!(rep2.total_s >= rep.total_s && rep2.populate_s > 0.0);
+    let (direct, _) = MmapStore::open_on(&path, opts, &mut backend).unwrap();
+    assert_eq!(placed.tensors(), direct.tensors());
+    assert_eq!(placed.tensor(TensorRole::EmbedTok, None).unwrap().host, direct.tensor(TensorRole::EmbedTok, None).unwrap().host);
+
+    // A device tier on a backend without a device is refused before the file is looked at.
+    for tier in [ResidencyPolicy::Device, ResidencyPolicy::Registered, ResidencyPolicy::Pageable, ResidencyPolicy::Pinned, ResidencyPolicy::Hybrid] {
+        let o = OpenOptions { residency: tier, ..OpenOptions::default() };
+        assert!(matches!(MmapStore::open_on(Path::new("/nonexistent/x.splug"), o, &mut backend), Err(FormatError::Unsupported(_))), "{tier:?}");
+        assert!(matches!(MmapStore::open_with(&path, o), Err(FormatError::Unsupported(_))), "{tier:?}");
+        let (prepared, rep) = MmapStore::prepare(&path, &o).unwrap();
+        assert!(matches!(prepared.place_on(o, &mut backend, rep), Err(FormatError::Unsupported(_))), "{tier:?}");
+    }
+    assert!(matches!(MmapStore::open_on(Path::new("/nonexistent/x.splug"), opts, &mut backend), Err(FormatError::Io(_))));
+}
+
+fn vm_lck_bytes() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmLck:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 1024
+}
+
+/// `--mlock on` locks the payload (`mlock2(MLOCK_ONFAULT)`) or fails naming the limit.
+#[test]
+fn mlock_on_locks_the_payload_or_says_why_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = tiny(dir.path());
+    let before = vm_lck_bytes();
+    match MmapStore::open_host(&path, OpenOptions { mlock: MlockPolicy::On, ..OpenOptions::default() }) {
+        Ok((store, rep)) => {
+            let want = payload_bytes(store.artifact());
+            assert_eq!(rep.mlocked_bytes, want);
+            assert!(vm_lck_bytes() >= before + want, "VmLck grew by the payload: {} → {}", before, vm_lck_bytes());
+            drop(store);
+        }
+        Err(FormatError::Io(m)) => assert!(m.contains("mlock2") && m.contains("RLIMIT_MEMLOCK"), "{m}"),
+        Err(e) => panic!("unexpected error {e}"),
+    }
+    let (_store, rep) = MmapStore::open_host(&path, OpenOptions { mlock: MlockPolicy::Off, ..OpenOptions::default() }).unwrap();
+    assert_eq!(rep.mlocked_bytes, 0);
+    assert_eq!(MlockPolicy::from_name("on"), Some(MlockPolicy::On));
+    assert_eq!(MlockPolicy::from_name("auto"), Some(MlockPolicy::Auto));
+    assert_eq!(MlockPolicy::from_name("yes"), None);
+}
+
+/// Payload damage is not looked for on the serving path; `verify_payload` finds it through the
+/// mapping, per section and per tensor.
+#[test]
+fn verify_payload_finds_what_the_serving_path_does_not_look_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = tiny(dir.path());
+    let good = std::fs::read(&path).unwrap();
+    let checked = OpenOptions { verify_payload: true, ..OpenOptions::default() };
+    let (store, rep) = MmapStore::open_host(&path, checked).unwrap();
+    assert!(rep.verify_payload_s > 0.0 && rep.total_s >= rep.map_s + rep.verify_payload_s - 1e-9);
+    assert_eq!(store.verify_payload().unwrap(), payload_bytes(store.artifact()));
+    let lm = store.artifact().by_name("head.lm").unwrap().clone();
+    drop(store);
+
+    let mut b = good.clone();
+    b[lm.offset as usize + 1000] ^= 1;
+    let bad = write(dir.path(), "payload-bit.splug", &b);
+    MmapStore::open(&bad, ResidencyPolicy::Auto).unwrap();
+    assert!(matches!(MmapStore::open_with(&bad, checked), Err(FormatError::Checksum(m)) if m.contains("BLAKE3")));
+    // The same answer as the converter's verifier.
+    assert!(matches!(verify(&bad, None), Err(FormatError::Checksum(_))));
+}
+
+/// The scaled fixture is a conforming artifact with the source's tensors, a larger index and
+/// more payload; sparse unless materialised.
+#[test]
+fn inflate_writes_a_conforming_scaled_artifact() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let src = tiny(dir.path());
+    let (small, _) = Artifact::open(&src).unwrap();
+    for (name, scale) in [
+        ("holes.splug", Scale { index_bytes: 6 << 20, extra_sections: 3, extra_section_bytes: 4 << 20, materialize: false }),
+        ("noise.splug", Scale { index_bytes: 0, extra_sections: 1, extra_section_bytes: (2 << 20) + 1, materialize: true }),
+    ] {
+        let dst = dir.path().join(name);
+        let file_bytes = fixture::inflate(&src, &dst, scale).unwrap();
+        let meta = std::fs::metadata(&dst).unwrap();
+        assert_eq!(meta.len(), file_bytes);
+        let report = verify(&dst, None).unwrap();
+        assert_eq!(report.sections, small.sections.len() + scale.extra_sections as usize);
+        let (art, _) = Artifact::open(&dst).unwrap();
+        assert_eq!(art.header.payload_offset, scale.index_bytes.max(small.header.payload_offset).next_multiple_of(2 << 20));
+        assert_eq!((art.header.arch_id, art.header.recipe_id, art.tensors.len()), (small.header.arch_id, small.header.recipe_id, small.tensors.len()));
+        assert_ne!(art.header.uuid, small.header.uuid, "a different payload is a different artifact");
+        let extra = art.sections.last().unwrap();
+        assert_eq!((extra.kind(), extra.bytes), (Some(SectionKind::Experts), scale.extra_section_bytes.next_multiple_of(2 << 20)));
+        if scale.materialize {
+            assert!(meta.blocks() * 512 >= extra.bytes, "noise occupies disk blocks");
+        } else {
+            assert!(meta.blocks() * 512 < file_bytes - 3 * extra.bytes + (1 << 20), "the extra sections are holes: {} blocks", meta.blocks());
+            let tok = art.meta_section(MetaKind::TokenizerJson).unwrap();
+            assert!(tok.bytes > 3 << 20, "the tokenizer blob carries the index padding, so a full validation hashes it");
+        }
+        // The same model: every tensor byte, and the tokenizer.
+        let (a, b) = (MmapStore::open(&src, ResidencyPolicy::Auto).unwrap(), MmapStore::open(&dst, ResidencyPolicy::Auto).unwrap());
+        for t in a.tensors() {
+            let role = b.tensors().iter().find(|x| x.name == t.name).unwrap();
+            assert_eq!(
+                (role.bytes, role.crc32c, role.offset - art.header.payload_offset),
+                (t.bytes, t.crc32c, t.offset - small.header.payload_offset),
+                "{}",
+                t.name
+            );
+        }
+        assert_eq!(a.tensor(TensorRole::HeadInt4, None).unwrap().host, b.tensor(TensorRole::HeadInt4, None).unwrap().host);
+        assert_eq!(Tekken::from_store(&b).unwrap().vocab_size(), fixture::VOCAB as u32);
+    }
+}

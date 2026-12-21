@@ -10,7 +10,7 @@ rust-version.workspace = true
 sparkplug-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-blake3 = { workspace = true }
+blake3 = { workspace = true, features = ["rayon"] }
 crc32c = { workspace = true }
 fancy-regex = { workspace = true }
 rayon = { workspace = true }

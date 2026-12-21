@@ -9,9 +9,13 @@ use sparkplug_core::layouts::W25_SIGN_MASK;
 use sparkplug_core::numerics::{e4m3_to_f32, f32_to_bf16, f32_to_e4m3, f32_to_f16};
 use sparkplug_core::RecipeId;
 
+use crate::checksum::{blake3, crc32c};
 use crate::convert::safetensors;
 use crate::convert::{convert, ConvertOptions, ConvertReport};
 use crate::formats::w25::{self, W25Header};
+use crate::header::{FileFooter, FileHeader, ALIGN_SECTION, ALIGN_TENSOR};
+use crate::reader::Artifact;
+use crate::tables::{encode_tensor, SectionEntry, SectionKind};
 use crate::FormatError;
 
 pub const D: usize = 64;
@@ -383,4 +387,177 @@ pub fn build_artifact(dir: &Path, seed: u64, recipe: RecipeId) -> Result<(TinyPa
     o.threads = Some(2);
     let report = convert(&o)?;
     Ok((paths, report))
+}
+
+/// How [`inflate`] scales an artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scale {
+    /// The `payload_offset` to reach (rounded up to 2 MiB): `META_TOKENIZER_JSON` is padded with
+    /// spaces until the index region `[4096, payload_offset)` is that large. The reference
+    /// artifact's is 37,748,736.
+    pub index_bytes: u64,
+    /// Tensor-less `EXPERTS` sections of zeros appended after the payload.
+    pub extra_sections: u32,
+    /// Bytes of each (rounded up to 2 MiB). The reference artifact's expert sections are 0.9 GB.
+    pub extra_section_bytes: u64,
+    /// Write pseudo-random bytes into the extra sections instead of leaving holes, so that a cold
+    /// load reads real disk blocks.
+    pub materialize: bool,
+}
+
+/// The block an extra section repeats: zeros (a hole in the file), or seeded noise.
+fn filler(materialize: bool) -> Vec<u8> {
+    let mut buf = vec![0u8; 8 << 20];
+    if materialize {
+        let mut rng = Rng::new(0x5CA1E);
+        for w in buf.chunks_exact_mut(8) {
+            w.copy_from_slice(&rng.next_u64().to_le_bytes());
+        }
+    }
+    buf
+}
+
+/// BLAKE3 of `n` bytes of `block` repeated.
+fn repeated_digest(block: &[u8], n: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    let mut left = n;
+    while left > 0 {
+        let k = left.min(block.len() as u64) as usize;
+        h.update_rayon(&block[..k]);
+        left -= k as u64;
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Writes at `dst` a scaled copy of the (small) artifact `src`, for measuring the load path at
+/// the reference artifact's sizes without its weights: the same tensors and metadata, a larger
+/// index region and extra payload sections. The result is a conforming artifact (`verify` accepts
+/// it) that the same engine serves. Unless `scale.materialize`, the extra sections are holes in
+/// a sparse file: populating them instantiates page cache but reads no disk block. Like the
+/// converter, this leaves `dst` out of the page cache. Returns the file size.
+pub fn inflate(src: &Path, dst: &Path, scale: Scale) -> Result<u64, FormatError> {
+    use std::os::unix::fs::FileExt;
+    let up = |x: u64, a: u64| x.div_ceil(a) * a;
+    let page = ALIGN_TENSOR;
+    let (art, _) = Artifact::open(src)?;
+    let bytes = std::fs::read(src).map_err(|e| FormatError::io(src.display(), e))?;
+    let h = &art.header;
+    let is_meta = |s: &SectionEntry| s.kind().is_some_and(|k| k.is_meta());
+
+    // The index: section table, tensor table, string table, then the blobs, each on a page.
+    let n_sections = art.sections.len() + scale.extra_sections as usize;
+    let section_table_offset = page;
+    let tensor_table_offset = section_table_offset + up(n_sections as u64 * 64, page);
+    let string_table_offset = tensor_table_offset + up(art.tensors.len() as u64 * 128, page);
+    let (mut strings, mut name_offs) = (Vec::new(), Vec::new());
+    for t in &art.tensors {
+        name_offs.push(strings.len() as u32);
+        strings.extend_from_slice(t.name.as_bytes());
+        strings.push(0);
+    }
+    let string_table_bytes = up(strings.len() as u64, page);
+    let lay = |pad: u64| {
+        let mut off = string_table_offset + string_table_bytes;
+        let mut blobs = vec![];
+        for (i, s) in art.sections.iter().enumerate().filter(|(_, s)| is_meta(s)) {
+            let mut b = bytes[s.offset as usize..(s.offset + s.bytes) as usize].to_vec();
+            if s.kind() == Some(SectionKind::MetaTokenizerJson) {
+                b.resize(b.len() + pad as usize, b' ');
+            }
+            let at = off;
+            off = up(off + b.len() as u64, page);
+            blobs.push((i, at, b));
+        }
+        (blobs, off)
+    };
+    let (_, unpadded_end) = lay(0);
+    let payload_offset = up(scale.index_bytes.max(unpadded_end), ALIGN_SECTION);
+    let (blobs, index_used) = lay((payload_offset - unpadded_end) / page * page);
+
+    // Sections: the source's, payload moved by a multiple of 2 MiB, then the extra ones.
+    let delta = payload_offset - h.payload_offset;
+    let payload_end = art.sections.iter().filter(|s| !is_meta(s)).map(|s| s.offset + s.bytes).max().unwrap_or(h.payload_offset);
+    let mut sections: Vec<SectionEntry> = art
+        .sections
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match blobs.iter().find(|(j, _, _)| *j == i) {
+            Some((_, at, b)) => SectionEntry { offset: *at, bytes: b.len() as u64, crc32c: crc32c(b), blake3: blake3(b), ..s.clone() },
+            None => SectionEntry { offset: s.offset + delta, ..s.clone() },
+        })
+        .collect();
+    let extra_bytes = up(scale.extra_section_bytes, ALIGN_SECTION);
+    let block = filler(scale.materialize);
+    let extra_digest = if scale.extra_sections > 0 { repeated_digest(&block, extra_bytes) } else { [0; 32] };
+    let extra_offset = up(payload_end + delta, ALIGN_SECTION);
+    let mut off = extra_offset;
+    for j in 0..scale.extra_sections {
+        sections.push(SectionEntry {
+            kind: SectionKind::Experts as u32,
+            index: 1000 + j,
+            offset: off,
+            bytes: extra_bytes,
+            crc32c: 0,
+            flags: 0,
+            blake3: extra_digest,
+        });
+        off += extra_bytes;
+    }
+    let footer_offset = up(off.max(payload_end + delta), page);
+    let file_bytes = footer_offset + page;
+
+    let mut index = vec![0u8; (payload_offset - page) as usize];
+    let at = |o: u64| (o - page) as usize;
+    for (i, e) in sections.iter().enumerate() {
+        index[at(section_table_offset) + 64 * i..][..64].copy_from_slice(&e.encode());
+    }
+    for (i, t) in art.tensors.iter().enumerate() {
+        let moved = sparkplug_core::weights::TensorDesc { offset: t.offset + delta, ..t.clone() };
+        index[at(tensor_table_offset) + 128 * i..][..128].copy_from_slice(&encode_tensor(&moved, name_offs[i]));
+    }
+    index[at(string_table_offset)..][..strings.len()].copy_from_slice(&strings);
+    for (_, o, b) in &blobs {
+        index[at(*o)..][..b.len()].copy_from_slice(b);
+    }
+    let digests: Vec<u8> = sections.iter().filter(|s| s.kind().is_some_and(|k| !k.is_meta())).flat_map(|s| s.blake3).collect();
+    let payload_blake3 = blake3(&digests);
+    let header = FileHeader {
+        file_bytes,
+        section_table_offset,
+        section_count: sections.len() as u32,
+        tensor_table_offset,
+        string_table_offset,
+        string_table_bytes,
+        payload_offset,
+        index_used_bytes: index_used,
+        index_blake3: blake3(&index),
+        payload_blake3,
+        uuid: payload_blake3[..16].try_into().unwrap(),
+        footer_offset,
+        header_crc32c: 0,
+        ..h.clone()
+    };
+    let hb = header.encode();
+    let footer = FileFooter { file_bytes, header_crc32c: u32::from_le_bytes(hb[252..256].try_into().unwrap()), payload_blake3 };
+
+    let io = |e: std::io::Error| FormatError::io(dst.display(), e);
+    let file = std::fs::File::create(dst).map_err(io)?;
+    file.set_len(file_bytes).map_err(io)?;
+    file.write_all_at(&index, page).map_err(io)?;
+    file.write_all_at(&bytes[h.payload_offset as usize..payload_end as usize], payload_offset).map_err(io)?;
+    if scale.materialize {
+        for j in 0..scale.extra_sections as u64 {
+            let mut done = 0u64;
+            while done < extra_bytes {
+                let k = (extra_bytes - done).min(block.len() as u64) as usize;
+                file.write_all_at(&block[..k], extra_offset + j * extra_bytes + done).map_err(io)?;
+                done += k as u64;
+            }
+        }
+    }
+    file.write_all_at(&footer.encode(), footer_offset).map_err(io)?;
+    file.write_all_at(&hb, 0).map_err(io)?;
+    file.sync_all().map_err(io)?;
+    crate::pagecache::drop_file(&file);
+    Ok(file_bytes)
 }
