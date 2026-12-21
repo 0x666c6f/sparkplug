@@ -6,8 +6,9 @@ so a reviewer can check or revert it. Passes 1 and 2 were CPU only; pass 3 (2026
 on Spark A (DGX Spark, GB10, 121 GiB unified memory, the GPU dedicated to sparkplug) and is measured in §4.
 M1 work is in [M1_NOTES.md](M1_NOTES.md).
 
-**M0 exit: G-F2 passes; G-F1 passes except CV-4, which is partial (§4.3, a decision is needed); G-C0
-passes by its second clause (measured, and the cold-start plan is revised in §4.2).**
+**M0 exit: G-F2 passes; G-F1 passes with CV-4 read as "INT4 equal except in exact-tie cells" (§4.3,
+accepted for now by decision of 2026-12-21); G-C0 passes by its second clause (measured, and the
+cold-start plan is revised in §4.2).**
 
 ## 1. Done
 
@@ -42,11 +43,12 @@ passes by its second clause (measured, and the cold-start plan is revised in §4
 |---|---|---|---|
 | 12 | Residency spike: runtime shim, streaming-read kernel, five residency tiers timed on the real artifact | `sparkplug-cuda/shim/rt.cpp`, `kernels/stream.cu`, `sparkplug-format::reader::{MmapStore::open_on, ResidencyPolicy}`, `bench --suite residency` | G-C0: §4.2 |
 | 13 | Converter end to end on the real inputs, twice | `sparkplug convert … --verify`, `--inspect` | G-F1: §4.1 |
-| — | CV-4 against the baseline's own quantizer code | `tools/cv4_baseline_quant.py` | partial: §4.3 |
+| — | CV-4 against the baseline's own quantizer code | `tools/cv4_baseline_quant.py` | partial, accepted for now: §4.3 |
 
 ## 2. Not done in M0
 
-- **CV-4 is partial**: MXFP8 is bit-equal; INT4-g32 is bit-equal except in exact-tie cells (§4.3).
+- **CV-4 is partial**: MXFP8 is bit-equal; INT4-g32 is bit-equal except in exact-tie cells (§4.3). The
+  difference is accepted for now (decision of 2026-12-21).
 - HTTP generation (`/v1/chat/completions` answers 501 `not_implemented` after validation), SSE, the full
   Tekken v15 renderer with its golden corpus (T-TOK) and output parsing (§6.5); `bench --suite prefill`,
   `cold-start`, `soak` and `--url`; `--config` TOML files (flags and `SPARKPLUG_*` environment variables work).
@@ -206,6 +208,9 @@ matches bit for bit. At most 2,336 dequantized weights differ, each by the diffe
 equally good clips. Not verified: which order the baseline's GPU path uses, since CV-4 was run on the
 CPU; baseline dumps from the GPU would settle it.
 
-**Decision needed**: either dump the tensors from the running baseline and make the converter follow
-its summation order, or define CV-4 for INT4 as "equal except in exact-tie cells". The converter was
-not changed.
+**Decision (maintainer, 2026-12-21): accept the INT4 tie-cell difference for now.** CV-4 for INT4 is read
+as "equal except in exact-tie cells"; the converter is not changed and keeps its index-order sum. The
+alternative, dumping the tensors from the running baseline and making the converter follow its
+summation order, stays open: it becomes possible when baseline dumps from the GPU exist (they would say
+which order the baseline's GPU path uses), and it is worth doing only if P-10 shows a difference that
+these cells explain.

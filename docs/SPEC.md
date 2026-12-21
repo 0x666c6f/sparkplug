@@ -581,7 +581,7 @@ Plan, verification seams and effort: [ROADMAP.md](ROADMAP.md).
 | CV-1 | S3 | converter plan equals `tools/byte_budget.py` byte for byte | no |
 | CV-2 | S3 | round trip: convert the tiny fixture, read back every tensor, compare dequantized values with expectations | no |
 | CV-3 | S3 | every reader rejection of the conformance checklist (one corrupted file per rule) | no |
-| CV-4 | S3 | INT4-g32 and MXFP8 quantizers equal tensors dumped from the baseline for a sample of real layers | no (uses dumps) |
+| CV-4 | S3 | INT4-g32 and MXFP8 quantizers equal tensors dumped from the baseline for a sample of real layers (INT4: equal except in exact-tie cells, accepted for now on 2026-12-21, [M0_NOTES.md](M0_NOTES.md) §4.3) | no (uses dumps) |
 | CV-5 | S3 | W25 import: an expert decoded from the artifact equals the same expert decoded from the CHW25V01 file | no |
 | CV-6 | S3 | determinism: two conversions are byte-identical; an interrupted one leaves no valid file | no |
 | T-TOK | server | golden corpus: rendered token ids equal `mistral_common`'s for every case | no |
@@ -592,7 +592,7 @@ Plan, verification seams and effort: [ROADMAP.md](ROADMAP.md).
 | E-10 | S1 | resumed generation is token-identical to uninterrupted generation | no (and yes, repeated on GPU) |
 | KP-01…KP-14 | S2 | kernel parity of each family against the reference backend ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1), on the tiny fixture and on real tensors | yes |
 | P-10 | S1 | model parity: exact-decode logits against baseline dumps, teacher-forced | yes |
-| P-11 | S2 | prefill ≡ decode: GDP state and KV rows bit-identical between one prefill pass and repeated decode steps | yes |
+| P-11 | S2 | prefill ≡ decode: GDP state and KV rows bit-identical between one prefill pass and repeated decode steps, read at kernel level: given bit-equal inputs (decision of 2026-12-21, [M1_NOTES.md](M1_NOTES.md) §6.4) | yes |
 | P-12 | S1 | drafter parity: drafter hidden vectors and draft tokens against baseline dumps (pins the MTP norm pairing and the eagle input pairing) | yes |
 | P-13 | S1 | Q2 screen audit: emitted tokens with the screen equal those with the full head over a long run | yes |
 | A-1…A-n | HTTP | every row of the request table, every error code, SSE framing, parser state machine, stop strings, tool choice | no |

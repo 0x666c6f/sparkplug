@@ -16,7 +16,7 @@ been run.
 
 | Gate | Requirement | Measured | Verdict |
 |---|---|---|---|
-| G-N1 | KP-01…KP-14 at the tolerances of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1; P-11 | 0 failed comparisons on the tiny fixture (W25 and MXFP4 variants, chunked prefill) and on the real artifact (§4); P-11 holds per kernel and per token, not bit for bit across the whole model (§6.4) | **pass at kernel level; P-11 needs a decision** |
+| G-N1 | KP-01…KP-14 at the tolerances of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1; P-11 | 0 failed comparisons on the tiny fixture (W25 and MXFP4 variants, chunked prefill) and on the real artifact (§4); P-11 holds per kernel and per token, which is the accepted reading (§6.4) | **pass** |
 | G-N2 | P-10 against baseline dumps at calibrated thresholds | not run: no baseline dumps exist yet | **owed** |
 | G-D0 | exact decode ≥ 60 tok/s at c1; K03, K06, K13 ≥ 200 GB/s | 52.1 tok/s (256 tokens after a 38-token prompt); K03 173 GB/s, K06 140 GB/s, K13 219 GB/s | **fail** |
 | G-P1 | cold prefill, 5,960 tokens: TTFT ≤ 1.703 s | 7.91 s (5,961 tokens, 753 tok/s) | **fail** |
@@ -367,8 +367,10 @@ is the largest part of the cold start ([M0_NOTES.md](M0_NOTES.md) §4.2).
    identity, because the activations that reach the mixers come from K03 in decode (integer tensor
    core) and K04 in prefill (FP16 tensor core), which agree to 3e-4, not bit for bit. Making them
    identical means one arithmetic for both paths, a constraint on the prefill kernel that is still to be
-   written for speed. **Decision needed** before G-N1 is declared: accept the kernel-level reading, or
-   require identical arithmetic.
+   written for speed. **Decision (maintainer, 2026-12-21): the kernel-level reading is accepted.** P-11 is
+   "K10 ≡ repeated K09 and one K11 append kernel, bit for bit, given bit-equal inputs"; decode and
+   prefill linears may use different arithmetic within the K03/K04 tolerance. SPEC §9 carries the
+   same wording.
 5. **The oracle changed once**: the K11 indexer projection order (§5.4). Nothing else in
    `sparkplug-core::reference` changed semantics.
 6. **Residency.** `auto` selects `device` on CUDA ([ADR-002](ADRs/ADR-002-gb10-unified-memory-mmap-format.md),
@@ -400,7 +402,8 @@ is the largest part of the cold start ([M0_NOTES.md](M0_NOTES.md) §4.2).
     decodes in registers.
 13. **`tests/cli.rs`** asserts `cuda=on` in a CUDA build and keeps the "cannot run here" exit codes for
     builds without it.
-14. **CV-4** stayed partial; see [M0_NOTES.md](M0_NOTES.md) §4.3.
+14. **CV-4** stayed partial and is accepted as it is for now (decision of 2026-12-21: INT4 equal except
+    in exact-tie cells); see [M0_NOTES.md](M0_NOTES.md) §4.3.
 
 ## 7. What is owed, in order
 
@@ -425,7 +428,7 @@ the gate is 16.7 ms.
    scans the logits a second time; needs a scratch for per-block picks), the expert reduction 12 µs,
    K02 8.9 µs × 73. Then fewer launches: merge the router pair, fuse K02 into its neighbours; CUDA
    graphs (M2's item) for the launch cost itself and for overlapping independent chains (§5.2.8).
-4. **P-10 and the P-11 decision** (§6.4): baseline dumps, calibrated thresholds, `N₀` (G-N2).
+4. **P-10**: baseline dumps, calibrated thresholds, `N₀` (G-N2). The P-11 reading is decided (§6.4).
 5. **Prefill** (G-P1, G-P2): K04 and K07 as real GEMMs (dequantise a tile once, then FP16 tensor core at
    full occupancy), K10's scan, K12 and the K11 scan on tensor cores with the key rows shared by the
    query rows of a block. A factor of 4.7 is missing.

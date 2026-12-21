@@ -10,8 +10,8 @@ Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`, `[TOOL]`, `[EST
 
 | Milestone | State | Gates | Notes |
 |---|---|---|---|
-| M0 | done, one open decision | G-F2 pass; G-F1 pass except CV-4 (INT4 equal except in exact-tie cells: decision needed); G-C0 pass by re-plan (device tier, weights load in 1.35–1.45 s) | [M0_NOTES.md](M0_NOTES.md) |
-| M1 | in progress | G-N1 pass at kernel level (P-11 reading to confirm); G-N2 owed (no baseline dumps); **G-D0 fail: 52.1 tok/s against 60**; **G-P1, G-P2 fail: 7.9 s and 11.0 s against 1.703 s and 2.325 s** | [M1_NOTES.md](M1_NOTES.md) |
+| M0 | done | G-F2 pass; G-F1 pass with CV-4 read as "INT4 equal except in exact-tie cells" (accepted for now, decision of 2026-12-21); G-C0 pass by re-plan (device tier, weights load in 1.35–1.45 s) | [M0_NOTES.md](M0_NOTES.md) |
+| M1 | in progress | G-N1 pass (P-11 read at kernel level, decision of 2026-12-21); G-N2 owed (no baseline dumps); **G-D0 fail: 52.1 tok/s against 60**; **G-P1, G-P2 fail: 7.9 s and 11.0 s against 1.703 s and 2.325 s** | [M1_NOTES.md](M1_NOTES.md) |
 | M2, M3 | not started | — | ROADMAP §8: no M2 work while G-D0 fails |
 
 M1 work items: 1–13, 15 and 17 are built and pass kernel parity on the real artifact; 14 has the full
