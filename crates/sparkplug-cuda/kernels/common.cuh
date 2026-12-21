@@ -190,16 +190,23 @@ static inline cudaStream_t spk_stream(SpkRt* rt) { return rt->lane ? rt->side : 
 
 template <typename... KArgs, typename... Args>
 static inline void spk_launch_as(SpkRt* rt, bool dependent, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
-  cudaLaunchAttribute at[1];
-  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchAttribute at[2];
+  unsigned n = 0;
+  if (dependent && rt->pdl) {
+    at[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[n++].val.programmaticStreamSerializationAllowed = 1;
+  }
+  if (rt->lane && rt->side_prio) {
+    at[n].id = cudaLaunchAttributePriority;
+    at[n++].val.priority = rt->side_prio;
+  }
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = grid;
   cfg.blockDim = block;
   cfg.dynamicSmemBytes = smem;
   cfg.stream = spk_stream(rt);
   cfg.attrs = at;
-  cfg.numAttrs = (dependent && rt->pdl) ? 1u : 0u;
+  cfg.numAttrs = n;
   (void)cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
 }
 

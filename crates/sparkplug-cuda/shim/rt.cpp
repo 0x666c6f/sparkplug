@@ -148,7 +148,12 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
     delete rt;
     return SPK_E_CUDA;
   }
-  e = cudaStreamCreateWithFlags(&rt->side, cudaStreamNonBlocking);
+  {
+    int least = 0, greatest = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) rt->side_prio = greatest;
+    cudaGetLastError();
+  }
+  e = cudaStreamCreateWithPriority(&rt->side, cudaStreamNonBlocking, rt->side_prio);
   for (int i = 0; e == cudaSuccess && i < SPK_LANE_EVENTS; i++) e = cudaEventCreateWithFlags(&rt->ev[i], cudaEventDisableTiming);
   if (e != cudaSuccess) {
     for (int i = 0; i < SPK_LANE_EVENTS; i++)
@@ -328,6 +333,7 @@ extern "C" SpkStatus spk_rt_graph_begin(SpkRt* rt) {
   if (!rt) return SPK_E_INVALID;
   if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "a capture is already open");
   rt->lane = 0;
+  rt->forked = 0;
   cudaError_t e = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeThreadLocal);
   if (e != cudaSuccess) {
     cudaGetLastError();
@@ -347,6 +353,7 @@ extern "C" SpkStatus spk_rt_fork(SpkRt* rt) {
   cudaEvent_t ev = rt->ev[rt->ev_next++ % SPK_LANE_EVENTS];
   SPK_CUDA(rt, cudaEventRecord(ev, rt->stream));
   SPK_CUDA(rt, cudaStreamWaitEvent(rt->side, ev, 0));
+  rt->forked = 1;
   return SPK_OK;
 }
 
@@ -362,6 +369,7 @@ extern "C" SpkStatus spk_rt_join(SpkRt* rt) {
   SPK_CUDA(rt, cudaEventRecord(ev, rt->side));
   SPK_CUDA(rt, cudaStreamWaitEvent(rt->stream, ev, 0));
   rt->lane = 0;
+  rt->forked = 0;
   return SPK_OK;
 }
 
@@ -376,7 +384,7 @@ extern "C" SpkStatus spk_rt_graph_end(SpkRt* rt, SpkGraph** out) {
     return spk_fail(rt, SPK_E_CAPTURE, "cudaStreamEndCapture: %s", cudaGetErrorString(e));
   }
   cudaGraphExec_t x = nullptr;
-  e = cudaGraphInstantiate(&x, g, 0);
+  e = cudaGraphInstantiate(&x, g, rt->side_prio ? cudaGraphInstantiateFlagUseNodePriority : 0);
   if (e != cudaSuccess) {
     cudaGetLastError();
     cudaGraphDestroy(g);

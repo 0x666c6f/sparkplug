@@ -522,6 +522,7 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
 
 constexpr uint32_t kU4RowsWarps = 32;      /* per block; one block per SM */
 constexpr uint32_t kU4RowsBlocks = 48;
+constexpr uint32_t kU4RowsForkSpare = 4;   /* SMs left to the side lane inside a fork */
 constexpr uint32_t kU4MaxRows = 4;         /* 1 + K */
 
 /* D(16×8, s32) = A(16×32, u8) · B(32×8, s8). Fragment maps (lane l, g = l/4, t = l%4; a register
@@ -1168,7 +1169,12 @@ SpkStatus launch_u4_rows(SpkRt* rt, LinP p) {
   const uint32_t tiles = p.n / 16u, groups = p.k / 32u;
   const uint32_t ks = u4_ksplit(tiles, groups);
   const uint32_t tpr = kU4RowsWarps / ks;
-  const uint32_t blocks = min(kU4RowsBlocks, (tiles + tpr - 1u) / tpr);
+  /* A block holds an SM's registers. On the origin lane inside a fork (ADR-013 §3) the grid
+   * leaves kU4RowsForkSpare SMs to the side lane, whose router and experts would otherwise wait
+   * for the whole matrix. Which block takes which tiles does not change what a tile computes. */
+  uint32_t cap = kU4RowsBlocks;
+  if (rt->forked && !rt->lane && (uint32_t)rt->sm_count > 2u * kU4RowsForkSpare) cap = min(cap, (uint32_t)rt->sm_count - kU4RowsForkSpare);
+  const uint32_t blocks = min(cap, (tiles + tpr - 1u) / tpr);
   p.m = R;
   p.ksplit = ks;
   p.rounds = (tiles + blocks * tpr - 1u) / (blocks * tpr);

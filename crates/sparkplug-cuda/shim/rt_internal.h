@@ -18,9 +18,13 @@ struct SpkRt {
   /* Dual stream (ADR-013 §3, spk_rt_fork / spk_rt_lane / spk_rt_join): the side stream, which
    * joins a capture through the fork's wait, and the lane launches go to (0 the stream, 1 the
    * side; spk_stream in common.cuh). Fork and join events come from a pool, round robin: a wait
-   * binds to its event's latest record, and every record is waited on at once. */
+   * binds to its event's latest record, and every record is waited on at once. The side runs at
+   * the greatest priority, so that its kernels take an SM before the origin's when both wait for
+   * one (in a graph through each node's priority, cudaGraphInstantiateFlagUseNodePriority). */
   cudaStream_t side;
+  int          side_prio; /* the side's launch priority: the device's greatest */
   int          lane;
+  int          forked;    /* between spk_rt_fork and spk_rt_join */
   unsigned     ev_next;
   cudaEvent_t  ev[SPK_LANE_EVENTS];
   int          capturing;
