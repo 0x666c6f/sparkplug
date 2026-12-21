@@ -411,6 +411,60 @@ BLOCKS = [
 ]
 
 
+def _pseudo_random(alphabet, length, seed):
+    """A fixed pseudo-random string: the same on every machine and every Python."""
+    out, state = [], seed
+    for _ in range(length):
+        state = (state * 6364136223846793005 + 1442695040888963407) % (1 << 64)
+        out.append(alphabet[(state >> 33) % len(alphabet)])
+    return "".join(out)
+
+
+_PARAGRAPH = (
+    "The quick brown fox jumps over the lazy dog, while 1,234 engineers debug `fn main() { println!(\"hi\"); }` at 09:30.\n"
+    "Les \u00e9l\u00e8ves fran\u00e7ais \u00e9tudient l'\u00e9t\u00e9 ; \u65e5\u672c\u8a9e\u306e\u30c6\u30ad\u30b9\u30c8\u3082\u542b\u307e\u308c\u307e\u3059\u3002\n\n"
+    "    if x >= 10_000:\n\t\treturn {\"total\": 3.14159, \"ids\": [1, 22, 333, 4444, 55555]}  # TODO\n"
+    "| col A | col B |\n|-------|-------|\n| 1.5e-07 | https://example.com/a/b?c=d&e=1 |\n"
+)
+
+# Long texts as (string, repetitions) parts, so that the fixture holds a recipe and a digest rather than megabytes.
+# What a long context is made of in practice, and the runs on which a tokenizer's cost or limits show:
+# one unbroken piece of a megabyte, a million spaces, digit runs (quadratic for the reference, hence short here).
+LONG = [
+    ("long-prose", "about 2 MB of prose, code, a table and CJK", [(_PARAGRAPH, 5_000)]),
+    ("long-words", "400,000 short words", [("word ", 400_000)]),
+    ("long-letter", "one piece of a million identical letters", [("a", 1_000_000)]),
+    ("long-syllable", "one piece of 800,000 bytes with a repeating pair", [("na", 400_000)]),
+    ("long-lowercase", "one piece of 299,100 pseudo-random lowercase letters", [(_pseudo_random("abcdefghijklmnopqrstuvwxyz", 997, 7), 300)]),
+    ("long-dna", "one piece of 400,000 letters from a four-letter alphabet", [(_pseudo_random("ACGT", 1009, 11), 396), ("ACGT", 109)]),
+    ("long-uppercase", "one piece of 200,000 capitals", [("Q", 200_000)]),
+    ("long-cjk", "a million CJK characters without punctuation: one piece of 3 MB", [("\u4e2d\u6587\u5b57\u7b26", 250_000)]),
+    ("long-cjk-sentences", "CJK sentences with their punctuation", [("\u65e5\u672c\u8a9e\u306e\u30c6\u30ad\u30b9\u30c8\u3067\u3059\u3002", 100_000)]),
+    ("long-emoji", "300,000 emoji", [("\U0001f600", 300_000)]),
+    ("long-base64", "600,000 base64 characters", [(_pseudo_random("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", 1021, 17), 588)]),
+    ("long-hex", "600,000 hexadecimal digits: letters and digit runs alternate", [(_pseudo_random("0123456789abcdef", 1013, 19), 592)]),
+    ("long-digits", "a run of 12,000 digits", [("1234567890", 1_200)]),
+    ("long-digits-12001", "a run of 12,001 digits: the first group has one", [("7", 1), ("1234567890", 1_200)]),
+    ("long-digits-12002", "a run of 12,002 digits: the first group has two", [("42", 1), ("1234567890", 1_200)]),
+    ("long-numbers-in-text", "20,000 twenty-digit numbers between words", [("id 12345678901234567890 ", 20_000)]),
+    ("long-spaces", "999,000 spaces between two words: just within the reference's reach", [("x", 1), (" ", 999_000), ("y z", 1)]),
+    ("long-spaces-at-end", "999,000 trailing spaces", [("x", 1), (" ", 999_000)]),
+    ("long-tabs", "500,000 tabs before a word", [("\t", 500_000), ("x", 1)]),
+    ("long-newlines", "1,100,000 line feeds", [("\n", 1_100_000), ("a", 1)]),
+    ("long-crlf", "300,000 CRLF", [("\r\n", 300_000)]),
+    ("long-blank-lines", "600,000 spaces, a line feed, 600,000 spaces, a word", [(" ", 600_000), ("\n", 1), (" ", 600_000), ("end", 1)]),
+    ("long-indented-code", "100,000 lines indented with four tabs", [("\t\t\t\tx = 1\n", 100_000)]),
+    ("long-punctuation", "1,100,000 exclamation marks", [("!", 1_100_000)]),
+    ("long-rule", "a million characters of ASCII art", [("-=#*", 250_000)]),
+    ("long-spaces-beyond-reach-rejected", "1,000,001 spaces: the reference's regex engine gives up", [("x", 1), (" ", 1_000_001), ("y", 1)]),
+    ("long-tabs-beyond-reach-rejected", "1,100,000 trailing tabs: the same", [("x", 1), ("\t", 1_100_000)]),
+]
+
+
+def long_cases():
+    return [{"id": lid, "note": note, "parts": [[text, times] for text, times in parts]} for lid, note, parts in LONG]
+
+
 def tokenizer_cases():
     out = [{"id": "empty", "note": "the empty string encodes to no token", "text": ""}]
     for group in (SAMPLES, DOCS, RUNS, BLOCKS):

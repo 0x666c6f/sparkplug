@@ -13,6 +13,7 @@ renderer (`sparkplug_server::template`) and tokenizer (`sparkplug_format::tekken
 | `corpus.jsonl` | One chat case per line. |
 | `tokenizer.jsonl` | One raw string per line with its token ids. |
 | `numbers.jsonl` | JSON number literals and `json.dumps(json.loads(literal))`: tool-call arguments go through that. |
+| `long.jsonl` | Long texts (up to 3 MB) as `(string, repetitions)` parts with, per tokenizer, the number of ids, their CRC-32 (ids as little-endian `u32`) and both ends. Two texts the reference cannot encode carry its error instead. |
 | `tekken_mini.json` | A small Tekken v15 tokenizer (256 bytes + 765 merges trained on the case texts) with the model's split pattern, 1,000 special tokens and settings builder. It makes the id checks hermetic. |
 | `manifest.json` | Versions of the reference, hash and size of the model's `tekken.json`, counts, hashes of the fixtures. |
 
@@ -53,6 +54,10 @@ $PY -I -B tests/golden/ttok/generate.py                      # rewrite the fixtu
 $PY -I -B tests/golden/ttok/generate.py --check              # verify they are reproduced byte for byte
 $PY -I -B tests/golden/ttok/generate.py --check --mini-only  # the same without the model's tekken.json
 ```
+
+A run takes about ten seconds. The two texts of `long.jsonl` that the reference refuses make
+tiktoken print a Rust panic ("RuntimeError(StackOverflow)") on stderr: that is the expected outcome,
+recorded as their `error`.
 
 `--tekken PATH` or `SPARKPLUG_TEKKEN_JSON` points at another `tekken.json`. The generator refuses to
 run if that file's split pattern, special tokens or settings builder differ from the ones the mini

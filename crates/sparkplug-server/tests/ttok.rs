@@ -205,6 +205,59 @@ fn compare_ids(tokenizer: &Tekken, which: &str) {
     eprintln!("T-TOK {which} tokenizer: {checked} cases, {total} token ids, all equal to mistral_common's");
 }
 
+/// CRC-32 (IEEE, as zlib computes it) of token ids written as little-endian `u32`.
+fn crc32(ids: &[u32]) -> u32 {
+    let mut table = [0u32; 256];
+    for (byte, slot) in table.iter_mut().enumerate() {
+        *slot = (0..8).fold(byte as u32, |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 });
+    }
+    let bytes = ids.iter().flat_map(|id| id.to_le_bytes());
+    !bytes.fold(!0u32, |crc, byte| table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8))
+}
+
+/// `long.jsonl`: texts of up to 3 MB given as (string, repetitions) parts, with a digest of the
+/// ids `mistral_common` produces. Returns how many texts and token ids were compared.
+fn compare_long_texts(tokenizer: &Tekken, which: &str) -> (usize, usize) {
+    let (mut failures, mut checked, mut total) = (Vec::new(), 0, 0);
+    for line in read("long.jsonl").lines() {
+        let record: Json = serde_json::from_str(line).expect("long.jsonl line");
+        let id = record["id"].as_str().expect("id");
+        let parts = record["parts"].as_array().expect("parts").iter();
+        let text: String = parts.map(|part| part[0].as_str().expect("a string").repeat(part[1].as_u64().expect("a count") as usize)).collect();
+        assert_eq!(record["bytes"].as_u64(), Some(text.len() as u64), "{id}");
+        let mut got = Vec::new();
+        tokenizer.encode(&text, &mut got);
+        checked += 1;
+        total += got.len();
+        let Some(tokens) = record.get("tokens") else {
+            // The reference cannot encode this text (its regex engine gives up on the run). sparkplug splits it as
+            // the pattern says; all that can be checked here is that nothing is lost.
+            assert_eq!(record["error"]["type"], "ValueError", "{id}");
+            let mut decoder = tokenizer.decode_stream();
+            let mut back: String = got.iter().map(|&t| decoder.push(t)).collect();
+            back.push_str(&decoder.finish());
+            assert!(back == text, "{id}: the ids do not decode to the text");
+            continue;
+        };
+        let want = &tokens[if which == "model" { "real" } else { "mini" }];
+        let (head, tail) = (ids(&want["head"]), ids(&want["tail"]));
+        let same_ends = got.len() >= head.len() && got[..head.len()] == head[..] && got[got.len() - tail.len()..] == tail[..];
+        if want["count"].as_u64() != Some(got.len() as u64) || !same_ends || want["crc32"].as_u64() != Some(u64::from(crc32(&got))) {
+            let ends = |v: &[u32]| format!("{:?}…{:?}", &v[..v.len().min(8)], &v[v.len().saturating_sub(8)..]);
+            failures.push(format!(
+                "  {id}: {} ids {} crc {}, expected {} ids {head:?}…{tail:?} crc {}",
+                got.len(),
+                ends(&got),
+                crc32(&got),
+                want["count"],
+                want["crc32"]
+            ));
+        }
+    }
+    report(&format!("long texts ({which} tokenizer)"), checked, &failures);
+    (checked, total)
+}
+
 #[test]
 fn the_corpus_is_the_one_the_manifest_describes() {
     let manifest: Json = serde_json::from_str(&read("manifest.json")).expect("manifest.json");
@@ -290,6 +343,26 @@ fn rendering_does_not_depend_on_how_the_request_was_read() {
 #[test]
 fn token_ids_equal_mistral_common_with_the_mini_tokenizer() {
     compare_ids(&load(read("tekken_mini.json").as_bytes()), "mini");
+}
+
+/// T-TOK at the lengths of M3 item 5: megabytes of text, and the runs on which a tokenizer's cost
+/// or its regex engine's limits show.
+#[test]
+fn long_texts_equal_mistral_common_with_the_mini_tokenizer() {
+    assert_eq!(crc32(&[]), 0);
+    assert_eq!(crc32(&[0x3332_3130, 0x3736_3534]), 0x2D80_3AF5, "CRC-32 of \"01234567\"");
+    let started = std::time::Instant::now();
+    let (texts, ids) = compare_long_texts(&load(read("tekken_mini.json").as_bytes()), "mini");
+    eprintln!("T-TOK long texts, mini tokenizer: {texts} texts, {ids} token ids, {:.1?}", started.elapsed());
+}
+
+#[test]
+fn long_texts_equal_mistral_common_with_the_model_tokenizer() {
+    let Some((_, bytes)) = model_tokenizer() else { return };
+    let model = load(&bytes);
+    let started = std::time::Instant::now();
+    let (texts, ids) = compare_long_texts(&model, "model");
+    eprintln!("T-TOK long texts, model tokenizer: {texts} texts, {ids} token ids, {:.1?}", started.elapsed());
 }
 
 #[test]

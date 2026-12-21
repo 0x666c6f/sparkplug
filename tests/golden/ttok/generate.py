@@ -6,6 +6,7 @@ Renders every case of `cases.py` with `mistral_common` on the CPU and writes, ne
   corpus.jsonl      one chat case per line: request, rendered segments, token ids, or the rejection
   tokenizer.jsonl   one raw string per line with its token ids
   numbers.jsonl     JSON number literals and how Python writes them back (tool-call arguments go through that)
+  long.jsonl        long texts as a recipe, with a digest of their token ids
   tekken_mini.json  a small synthetic Tekken v15 tokenizer, so that the checks run without the model
   manifest.json     versions, hashes and counts
 
@@ -33,6 +34,7 @@ import os
 import random
 import struct
 import tempfile
+import zlib
 from collections import Counter
 from pathlib import Path
 
@@ -331,6 +333,36 @@ def build_tokenizer_cases(cases, sides):
     return lines
 
 
+def digest(ids):
+    """Enough of a token list to tell it from any other: its length, both ends and the CRC-32 of the ids as little-endian u32."""
+    return {"count": len(ids), "crc32": zlib.crc32(struct.pack(f"<{len(ids)}I", *ids)), "head": ids[:8], "tail": ids[-8:]}
+
+
+def build_long_cases(cases, sides):
+    """Long texts: megabytes of ordinary text, and the runs that make a tokenizer slow or make it give up."""
+    lines = []
+    for case in cases.long_cases():
+        parts = json.loads(dump_line(case["parts"]))
+        text = "".join(piece * times for piece, times in parts)
+        record = {"id": case["id"], "note": case["note"], "parts": parts, "chars": len(text), "bytes": len(text.encode("utf-8"))}
+        results = {}
+        for side in sides:
+            try:
+                results[side.name] = digest(side.encode_text(text))
+            except Exception as exc:  # tiktoken's regex engine has limits; mistral_common turns them into a ValueError
+                results[side.name] = error_record(exc)
+        failed = ["type" in result for result in results.values()]
+        assert all(failed) or not any(failed), f"{case['id']}: the tokenizers disagree on whether the text can be encoded"
+        assert failed[0] == case["id"].endswith("-rejected"), f"{case['id']}: the id must say whether the reference encodes the text"
+        if failed[0]:
+            record["error"] = results[sides[0].name]
+            assert all(result == record["error"] for result in results.values())
+        else:
+            record["tokens"] = results
+        lines.append(record)
+    return lines
+
+
 def build_number_cases():
     """JSON number literals with `json.dumps(json.loads(literal))`, which is what the arguments of a tool call go through."""
     rng = random.Random(20261221)
@@ -450,6 +482,7 @@ def main() -> int:
         sides.append(Side("mini", mini_path))
         corpus, stats = build_corpus(cases, sides)
         tokenizer = build_tokenizer_cases(cases, sides)
+        long = build_long_cases(cases, sides)
     numbers = build_number_cases()
 
     files = {
@@ -457,6 +490,7 @@ def main() -> int:
         "corpus.jsonl": "".join(dump_line(record) + "\n" for record in corpus),
         "tokenizer.jsonl": "".join(dump_line(record) + "\n" for record in tokenizer),
         "numbers.jsonl": "".join(dump_line(record) + "\n" for record in numbers),
+        "long.jsonl": "".join(dump_line(record) + "\n" for record in long),
     }
     manifest = {
         "format": 1,
@@ -473,6 +507,7 @@ def main() -> int:
             "chat_rejected": stats["rejected"],
             "tokenizer": len(tokenizer),
             "numbers": len(numbers),
+            "long": len(long),
             "by_category": {k.split(":", 1)[1]: v for k, v in sorted(stats.items()) if k.startswith("category:")},
         },
         "sha256": {name: sha256(text.encode("utf-8")) for name, text in sorted(files.items())},
@@ -483,7 +518,7 @@ def main() -> int:
         out.mkdir(parents=True, exist_ok=True)
         for name, text in files.items():
             (out / name).write_text(text, encoding="utf-8")
-        print(f"wrote {len(corpus)} chat cases ({stats['rendered']} rendered, {stats['rejected']} rejected), {len(tokenizer)} tokenizer cases and {len(numbers)} number cases to {out}")
+        print(f"wrote {len(corpus)} chat cases ({stats['rendered']} rendered, {stats['rejected']} rejected), {len(tokenizer)} tokenizer cases, {len(long)} long texts and {len(numbers)} number cases to {out}")
         return 0
 
     failed = False

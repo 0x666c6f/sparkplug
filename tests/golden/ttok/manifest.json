@@ -43,6 +43,7 @@
     "chat_rejected": 85,
     "tokenizer": 217,
     "numbers": 2593,
+    "long": 27,
     "by_category": {
       "args": 56,
       "long": 3,
@@ -62,6 +63,7 @@
   },
   "sha256": {
     "corpus.jsonl": "d499a178f1b25cc19037f27471c8b72a1efe26cffd03c4bac1c8c1974d210367",
+    "long.jsonl": "460d6e9a1aee46acae99d69b261fe44cb31ea6ab1b667ce83c43b120c1e59055",
     "numbers.jsonl": "ca0f357e6632ca09ac482661fdfdc7fc85e24b08289ae0202674b2c6847655e8",
     "tekken_mini.json": "e40f70892ac838d0bc3ebeb2b835c6e82132cdf55d5464a72dba82bd8c10c325",
     "tokenizer.jsonl": "c915d1ec2378970381e54ccda46f96a697630789bbfb451a1e5da95adbe0c865"
