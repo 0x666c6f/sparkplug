@@ -250,11 +250,26 @@ pub const fn q2_pos(word: usize, slot: usize) -> (usize, usize) {
 }
 
 /// Decodes the Q2 screen (§6.7) to approximate FP32 rows `[v, d]`: `fp16(code·step + offset)`.
+///
+/// A row of a group takes four values only, so they are computed once per (row, group) and the
+/// codes look them up: the same values as evaluating the expression per code, at a small fraction
+/// of the cost (the FP16 conversions are exact software routines, and the main head of the real
+/// artifact has 805 million codes, decoded on every launch of the reference K13 because the table
+/// is too large to keep).
 pub fn q2_decode(codes: &[u8], params: &[u8], v: usize, d: usize) -> Vec<f32> {
     let groups = d / 64;
     let mut out = vec![0.0; v * d];
     for t in 0..v / 16 {
         for gi in 0..groups {
+            let mut values = [[0.0f32; 4]; 16];
+            for (r, row) in values.iter_mut().enumerate() {
+                let po = ((t * groups + gi) * 16 + r) * 4;
+                let step = f16_to_f32(u16::from_le_bytes([params[po], params[po + 1]]));
+                let off = f16_to_f32(u16::from_le_bytes([params[po + 2], params[po + 3]]));
+                for (code, value) in row.iter_mut().enumerate() {
+                    *value = round_f16(code as f32 * step + off);
+                }
+            }
             let base = (t * groups + gi) * 64;
             for w in 0..64 {
                 let o = (base + w) * 4;
@@ -263,10 +278,7 @@ pub fn q2_decode(codes: &[u8], params: &[u8], v: usize, d: usize) -> Vec<f32> {
                     let (r, c) = q2_pos(w, slot);
                     for (half, col) in [(0u32, c), (16, c + 16)] {
                         let code = (word >> (2 * slot as u32 + half)) & 3;
-                        let po = ((t * groups + gi) * 16 + r) * 4;
-                        let step = f16_to_f32(u16::from_le_bytes([params[po], params[po + 1]]));
-                        let off = f16_to_f32(u16::from_le_bytes([params[po + 2], params[po + 3]]));
-                        out[(16 * t + r) * d + gi * 64 + col] = round_f16(code as f32 * step + off);
+                        out[(16 * t + r) * d + gi * 64 + col] = values[r][code as usize];
                     }
                 }
             }
@@ -345,5 +357,48 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|row| row.iter().all(|&b| b)));
+    }
+
+    #[test]
+    fn q2_decode_is_the_expression_of_each_code() {
+        let (v, d) = (32, 128);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let codes: Vec<u8> = (0..v * d / 4).map(|_| next() as u8).collect();
+        // Every bit pattern of FP16 occurs as a step or an offset somewhere: subnormals, infinities
+        // and NaNs included.
+        let mut params = Vec::new();
+        for i in 0..v * d / 64 {
+            let (step, off) = (if i % 4 == 0 { 0x7C00u16 + (i as u16 % 3) } else { next() as u16 }, next() as u16);
+            params.extend_from_slice(&step.to_le_bytes());
+            params.extend_from_slice(&off.to_le_bytes());
+        }
+        let got = q2_decode(&codes, &params, v, d);
+        let groups = d / 64;
+        for t in 0..v / 16 {
+            for gi in 0..groups {
+                for w in 0..64 {
+                    let o = ((t * groups + gi) * 64 + w) * 4;
+                    let word = u32::from_le_bytes(codes[o..o + 4].try_into().unwrap());
+                    for slot in 0..8 {
+                        let (r, c) = q2_pos(w, slot);
+                        for (half, col) in [(0u32, c), (16, c + 16)] {
+                            let code = (word >> (2 * slot as u32 + half)) & 3;
+                            let po = ((t * groups + gi) * 16 + r) * 4;
+                            let step = f16_to_f32(u16::from_le_bytes([params[po], params[po + 1]]));
+                            let off = f16_to_f32(u16::from_le_bytes([params[po + 2], params[po + 3]]));
+                            let want = round_f16(code as f32 * step + off);
+                            let at = (16 * t + r) * d + gi * 64 + col;
+                            assert_eq!(got[at].to_bits(), want.to_bits(), "row {} column {}", 16 * t + r, gi * 64 + col);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
