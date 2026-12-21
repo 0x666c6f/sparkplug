@@ -5,6 +5,7 @@ members = [
     "crates/sparkplug-format",
     "crates/sparkplug-cuda",
     "crates/sparkplug-models",
+    "crates/sparkplug-ssd-cache",
     "crates/sparkplug-server",
     "crates/sparkplug-cli",
 ]

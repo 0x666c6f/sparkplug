@@ -1,0 +1,48 @@
+//! The crash-safe persistent SSD prefix cache (ADR-008, `--ssd-cache DIR`).
+//!
+//! Prefix nodes — a KV strip per checkpoint-grid position, a GDP checkpoint at restore points — are
+//! appended to log segments and exist only once an fsync'd manifest transaction names them. Every
+//! byte read back is verified before it reaches a slot.
+pub mod format;
+pub mod key;
+#[cfg(unix)]
+pub mod os;
+pub mod sha256;
+pub mod sim;
+pub mod vfs;
+
+pub use format::{Kind, Layout};
+pub use key::{Key, Namespace, NamespaceBuilder};
+
+/// Why the SSD prefix cache could not be opened or configured. Nothing at run time returns this:
+/// once open, a failure is a miss and a counter, never an error to the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsdCacheError {
+    Io(String),
+    /// The directory exists, is not empty and is not an SSD prefix cache directory.
+    NotACacheDir(String),
+    /// Another process holds this namespace.
+    Locked(String),
+    Config(String),
+    Unsupported(String),
+}
+
+impl std::fmt::Display for SsdCacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SsdCacheError::Io(s) => write!(f, "SSD prefix cache I/O error: {s}"),
+            SsdCacheError::NotACacheDir(s) => write!(f, "not an SSD prefix cache directory: {s}"),
+            SsdCacheError::Locked(s) => write!(f, "SSD prefix cache is in use: {s}"),
+            SsdCacheError::Config(s) => write!(f, "SSD prefix cache configuration: {s}"),
+            SsdCacheError::Unsupported(s) => write!(f, "SSD prefix cache: unsupported: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for SsdCacheError {}
+
+impl SsdCacheError {
+    pub fn io(ctx: impl std::fmt::Display, e: std::io::Error) -> SsdCacheError {
+        SsdCacheError::Io(format!("{ctx}: {e}"))
+    }
+}

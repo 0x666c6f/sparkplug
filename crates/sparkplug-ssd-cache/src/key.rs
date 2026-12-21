@@ -1,0 +1,257 @@
+//! Prefix keys and the namespace (ADR-008, "Names").
+//!
+//! ```text
+//! namespace  = SHA-256("SPKS" ‖ format version ‖ artifact UUID ‖ arch id ‖ recipe id ‖ state geometry
+//!                       ‖ stride ‖ sorted (label, value) pairs)
+//! key(0)     = namespace
+//! key(P)     = SHA-256("SPKN" ‖ key(P − stride) ‖ le32(token[P − stride]) ‖ … ‖ le32(token[P − 1]))
+//! ```
+//!
+//! Every link hashes an input of one fixed length per namespace, so two different (namespace,
+//! prefix) pairs with the same key are a SHA-256 collision at some link.
+use crate::format::{Kind, Layout, FORMAT_VERSION};
+use crate::sha256::Sha256;
+use crate::SsdCacheError;
+
+/// A SHA-256 digest: a prefix key, or the namespace digest (`key(0)`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key(pub [u8; 32]);
+
+impl Key {
+    pub fn hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The first eight hex digits, for logs.
+    pub fn short(&self) -> String {
+        self.0[..4].iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Key({})", self.short())
+    }
+}
+
+const NAMESPACE_TAG: &[u8; 4] = b"SPKS";
+const NODE_TAG: &[u8; 4] = b"SPKN";
+
+/// `key(P)` from `key(P − stride)` and the token ids of `[P − stride, P)`.
+pub fn child_key(parent: &Key, tokens: &[u32]) -> Key {
+    let mut h = Sha256::new();
+    h.update(NODE_TAG).update(&parent.0);
+    // 64 ids at a time on the stack: no allocation on the lookup path.
+    let mut buf = [0u8; 256];
+    for chunk in tokens.chunks(64) {
+        for (b, t) in buf.chunks_exact_mut(4).zip(chunk) {
+            b.copy_from_slice(&t.to_le_bytes());
+        }
+        h.update(&buf[..chunk.len() * 4]);
+    }
+    Key(h.finalize())
+}
+
+/// The keys of every whole strip of `tokens`: `key(stride)`, `key(2·stride)`, …
+pub fn chain<'a>(root: Key, tokens: &'a [u32], stride: usize) -> impl Iterator<Item = Key> + 'a {
+    let mut parent = root;
+    tokens.chunks_exact(stride).map(move |strip| {
+        parent = child_key(&parent, strip);
+        parent
+    })
+}
+
+/// Everything besides the token prefix that the bytes of a slot depend on, reduced to one digest,
+/// together with the sizes of the two kinds of record it implies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Namespace {
+    digest: Key,
+    layout: Layout,
+    description: String,
+}
+
+impl Namespace {
+    /// `key(0)`: the root of this namespace's radix tree.
+    pub fn key(&self) -> Key {
+        self.digest
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// The namespace's directory under the SSD prefix cache directory.
+    pub fn dir_name(&self) -> String {
+        let hex: String = self.digest.0[..16].iter().map(|b| format!("{b:02x}")).collect();
+        format!("ns-{hex}")
+    }
+
+    /// What went into the digest, for the start-up log.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+}
+
+/// Collects what a namespace digest covers.
+#[derive(Clone, Debug)]
+pub struct NamespaceBuilder {
+    artifact_uuid: [u8; 16],
+    arch_id: u32,
+    recipe_id: u32,
+    kv_layers: u32,
+    kv_row_bytes: u32,
+    index_key_bytes: u32,
+    recurrent_bytes: u64,
+    checkpoint_grid: u32,
+    labels: Vec<(String, String)>,
+}
+
+impl NamespaceBuilder {
+    pub fn new(artifact_uuid: [u8; 16], arch_id: u32, recipe_id: u32) -> Self {
+        NamespaceBuilder {
+            artifact_uuid,
+            arch_id,
+            recipe_id,
+            kv_layers: 0,
+            kv_row_bytes: 0,
+            index_key_bytes: 0,
+            recurrent_bytes: 0,
+            checkpoint_grid: 64,
+            labels: vec![],
+        }
+    }
+
+    /// The state geometry of a slot (`sparkplug_core::arch::StateGeometry`).
+    pub fn geometry(mut self, kv_layers: u32, kv_row_bytes: u32, index_key_bytes: u32, recurrent_bytes: u64, checkpoint_grid: u32) -> Self {
+        self.kv_layers = kv_layers;
+        self.kv_row_bytes = kv_row_bytes;
+        self.index_key_bytes = index_key_bytes;
+        self.recurrent_bytes = recurrent_bytes;
+        self.checkpoint_grid = checkpoint_grid;
+        self
+    }
+
+    /// One more thing state bytes depend on: the backend, the build, a router setting.
+    pub fn label(mut self, name: &str, value: &str) -> Self {
+        self.labels.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn build(mut self) -> Result<Namespace, SsdCacheError> {
+        if self.checkpoint_grid == 0 || self.checkpoint_grid > 4096 {
+            return Err(SsdCacheError::Config(format!("checkpoint grid {} is outside 1..=4096", self.checkpoint_grid)));
+        }
+        let per_position = self.kv_layers as u64 * (self.kv_row_bytes as u64 + self.index_key_bytes as u64);
+        let layout = Layout { stride: self.checkpoint_grid, strip_bytes: self.checkpoint_grid as u64 * per_position, checkpoint_bytes: self.recurrent_bytes };
+        if layout.stored_bytes(Kind::Kv).max(layout.stored_bytes(Kind::Checkpoint)) > u32::MAX as u64 {
+            return Err(SsdCacheError::Config("a record of this geometry would exceed 4 GiB".into()));
+        }
+        self.labels.sort();
+        let mut h = Sha256::new();
+        h.update(NAMESPACE_TAG).update(&FORMAT_VERSION.to_le_bytes()).update(&self.artifact_uuid);
+        for v in [self.arch_id, self.recipe_id, self.kv_layers, self.kv_row_bytes, self.index_key_bytes] {
+            h.update(&v.to_le_bytes());
+        }
+        h.update(&self.recurrent_bytes.to_le_bytes()).update(&self.checkpoint_grid.to_le_bytes()).update(&layout.stride.to_le_bytes());
+        // Length-prefixed, so no two label sets serialize to the same bytes.
+        h.update(&(self.labels.len() as u32).to_le_bytes());
+        for (name, value) in &self.labels {
+            for s in [name, value] {
+                h.update(&(s.len() as u32).to_le_bytes()).update(s.as_bytes());
+            }
+        }
+        let uuid: String = self.artifact_uuid.iter().map(|b| format!("{b:02x}")).collect();
+        let labels: Vec<String> = self.labels.iter().map(|(n, v)| format!("{n}={v}")).collect();
+        let description = format!(
+            "artifact {uuid} arch {:#x} recipe {} kv {}×({}+{}) B gdp {} B grid {} [{}]",
+            self.arch_id,
+            self.recipe_id,
+            self.kv_layers,
+            self.kv_row_bytes,
+            self.index_key_bytes,
+            self.recurrent_bytes,
+            self.checkpoint_grid,
+            labels.join(", ")
+        );
+        Ok(Namespace { digest: Key(h.finalize()), layout, description })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sha256::sha256;
+
+    fn nano() -> NamespaceBuilder {
+        NamespaceBuilder::new([7; 16], 1, 1).geometry(9, 528, 132, 28_409_856, 64)
+    }
+
+    #[test]
+    fn nemochonk_nano_record_sizes_are_the_adrs() {
+        let l = nano().build().unwrap().layout();
+        assert_eq!((l.stride, l.strip_bytes, l.checkpoint_bytes), (64, 380_160, 28_409_856));
+        assert_eq!(l.payload_bytes(Kind::Kv), 380_416);
+        assert_eq!(l.stored_bytes(Kind::Kv), 380_928);
+        assert_eq!(l.stored_bytes(Kind::Checkpoint), 28_413_952);
+    }
+
+    #[test]
+    fn a_link_is_the_sha256_of_tag_parent_and_little_endian_ids() {
+        let parent = Key([0xAB; 32]);
+        let tokens: Vec<u32> = (0..64).map(|i| i * 1_000_003 + 5).collect();
+        let mut msg = b"SPKN".to_vec();
+        msg.extend_from_slice(&parent.0);
+        for t in &tokens {
+            msg.extend_from_slice(&t.to_le_bytes());
+        }
+        assert_eq!(msg.len(), 292);
+        assert_eq!(child_key(&parent, &tokens).0, sha256(&msg));
+    }
+
+    #[test]
+    fn the_chain_names_every_whole_strip_and_ignores_the_tail() {
+        let ns = nano().build().unwrap();
+        let tokens: Vec<u32> = (0..200).collect();
+        let keys: Vec<Key> = chain(ns.key(), &tokens, 64).collect();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], child_key(&ns.key(), &tokens[..64]));
+        assert_eq!(keys[2], child_key(&keys[1], &tokens[128..192]));
+        // A different continuation shares the keys of the shared strips only.
+        let mut other = tokens.clone();
+        other[130] ^= 1;
+        let o: Vec<Key> = chain(ns.key(), &other, 64).collect();
+        assert_eq!((o[0], o[1]), (keys[0], keys[1]));
+        assert_ne!(o[2], keys[2]);
+    }
+
+    #[test]
+    fn everything_state_bytes_depend_on_changes_the_namespace() {
+        let base = nano().label("backend", "cuda").label("build", "0.1.0+abc").build().unwrap();
+        let same = nano().label("build", "0.1.0+abc").label("backend", "cuda").build().unwrap();
+        assert_eq!(base.key(), same.key(), "label order does not matter");
+        assert_eq!(base.dir_name().len(), 3 + 32);
+        let variants = [
+            NamespaceBuilder::new([8; 16], 1, 1).geometry(9, 528, 132, 28_409_856, 64).label("backend", "cuda").label("build", "0.1.0+abc"),
+            NamespaceBuilder::new([7; 16], 2, 1).geometry(9, 528, 132, 28_409_856, 64).label("backend", "cuda").label("build", "0.1.0+abc"),
+            NamespaceBuilder::new([7; 16], 1, 2).geometry(9, 528, 132, 28_409_856, 64).label("backend", "cuda").label("build", "0.1.0+abc"),
+            NamespaceBuilder::new([7; 16], 1, 1).geometry(8, 528, 132, 28_409_856, 64).label("backend", "cuda").label("build", "0.1.0+abc"),
+            NamespaceBuilder::new([7; 16], 1, 1).geometry(9, 528, 132, 28_409_857, 64).label("backend", "cuda").label("build", "0.1.0+abc"),
+            nano().label("backend", "reference").label("build", "0.1.0+abc"),
+            nano().label("backend", "cuda").label("build", "0.1.0+abd"),
+            nano().label("backend", "cuda").label("build", "0.1.0+abc").label("router", "min_k=4"),
+            // Moving a byte between a name and its value must not collide.
+            nano().label("backendc", "uda").label("build", "0.1.0+abc"),
+        ];
+        let mut seen = vec![base.key()];
+        for v in variants {
+            let k = v.build().unwrap().key();
+            assert!(!seen.contains(&k));
+            seen.push(k);
+        }
+    }
+
+    #[test]
+    fn a_zero_grid_is_refused() {
+        assert!(matches!(NamespaceBuilder::new([0; 16], 1, 1).geometry(1, 8, 8, 8, 0).build(), Err(SsdCacheError::Config(_))));
+    }
+}
