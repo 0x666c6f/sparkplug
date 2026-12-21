@@ -55,6 +55,10 @@ fn a_plain_drafter_grafted_by_the_cli_verifies_and_run_speculates_losslessly_wit
     let v = run(&["convert", "--verify", s(&out)]);
     assert_eq!(code(&v), 0, "{}", stderr(&v));
     assert!(stdout(&v).starts_with("ok: "), "{}", stdout(&v));
+    // Against the original checkpoint, the sampled re-derivation finds the drafter's tensors: 8.
+    let v = run(&["convert", "--verify", s(&out), "--from-safetensors", s(&f.paths.checkpoint), "--w25", s(&f.paths.w25)]);
+    assert_eq!(code(&v), 8, "{}", stderr(&v));
+    assert!(stderr(&v).contains("mtp."), "{}", stderr(&v));
     // `run` binds the grafted block: speculation is on and the tokens are K = 0's.
     let (k2, k0) = (generate(&out, "2"), generate(&out, "0"));
     assert_eq!(k2["timings"]["mode"], "speculative");
