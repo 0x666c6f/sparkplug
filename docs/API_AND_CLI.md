@@ -79,8 +79,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixture. `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
-| `--precapture default\|all\|none` | `default` | which step graphs to capture at start |
-| `--allow-eager` | off | start even if the default step graph cannot be captured |
+| `--precapture default\|all\|none` | `default` | which step graphs to capture at start. As built (M2): `default` and `all` capture the program of a step shape as a CUDA graph the first time the shape runs and replay it afterwards; `none` launches every step kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3). Also `SPARKPLUG_PRECAPTURE`, and on `run` and `bench` |
+| `--allow-eager` | off | start even if the default step graph cannot be captured. As built (M2): not a flag — nothing is captured at start, and a shape that cannot be captured runs kernel by kernel |
 | `--router-min-k N` | `6` | adaptive pruning: routes always kept |
 | `--router-cum-mass F` | `0.90` | adaptive pruning: mass threshold |
 | `--router-unpruned-blocks LIST` | `27` | blocks exempt from pruning (the baseline's effective setting `[STUDY §3.6]`) |

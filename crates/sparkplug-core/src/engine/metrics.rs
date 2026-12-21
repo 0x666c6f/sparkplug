@@ -18,6 +18,12 @@ pub struct EngineStats {
     pub prefill_passes: u64,
     pub steps: u64,
     pub host_sampler_steps: u64,
+    /// Step programs captured as graphs (one per shape that ran), and step programs run as the
+    /// replay of one; the others ran launch by launch. `graph_capture_us` is the time the captures
+    /// took, failed ones included: what the first step of each shape paid on top of its launches.
+    pub step_graphs: u64,
+    pub graph_programs: u64,
+    pub graph_capture_us: u64,
     /// The largest number of requests ever between `Admitted` and `Finalizing` at once (I1: 1).
     pub max_active: u32,
     pub active: u32,

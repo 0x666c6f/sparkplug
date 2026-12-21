@@ -986,6 +986,24 @@ control block, slot records, batch views, staging buffer, weights), and everythi
 | `k = 0 / 1, Screen, Whole` at B = 1 | on first use, or at start-up with `--precapture all` |
 | `k = 0…2, Full, TargetOnly` + `DraftOnly` | on first use (host-sampler requests) |
 
+**As built (M2, B = 1).** The engine keeps one graph per `StepShape` it has run, in a map on the engine
+thread (`Runner::run_step`). A shape is captured the **first time it runs**, not at start-up: `begin_graph`,
+the same `emit_step`, `end_graph`, then the replay of the new graph as that step. Nothing is captured before
+the first request, so the cold start pays nothing; the first step of a shape is 2.2–2.5 ms longer (the
+capture, measured: [M2_NOTES.md](M2_NOTES.md) §5). The table above is therefore, for now, "on first use" in every
+row, and `--precapture all` means the same as `default`. The shapes are those of the table plus what the
+host-sampler and redo paths need (`TargetOnly`, `DraftOnly`, `HeadOnly`), each per `k` and per state of the
+drafter — 17 graphs over the device tests' generations. `--precapture none` launches every step kernel by
+kernel, as M1 did. A backend that cannot capture runs launch by launch without a warning, because it is
+asked to on purpose: the shadow backend (it compares after every launch), the profiling backend of
+`bench --suite kernels` (it synchronises after every launch) and a test backend with hooks installed. A
+capture that fails for any other reason degrades that shape the same way; there is no fatal start-up
+capture and no `--allow-eager`. `EngineStats::step_graphs`, `graph_capture_us` and `graph_programs` count
+the graphs captured, the time their captures took and the step programs that were replays; `bench --suite
+decode` prints them. The per-draft-length continuation graphs and the batched graphs below
+are the scaffold of `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)) and
+are not what the engine runs yet.
+
 **Per-batch-size graphs.** Graphs are captured for B = 1, 2, 4, 8 only; a batch of B′ live requests runs
 the smallest captured size ≥ B′ with padding entries that repeat entry 0 and whose outputs are discarded,
 and B′ > 8 runs as two launches. The slot ids are data in the batch view, so one graph serves any set of

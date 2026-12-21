@@ -333,6 +333,11 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         ..Default::default()
     };
     cfg.head.screen = !e.no_head_screen;
+    cfg.precapture = match e.precapture {
+        crate::cli::PrecaptureArg::Default => sparkplug_core::engine::Precapture::Default,
+        crate::cli::PrecaptureArg::All => sparkplug_core::engine::Precapture::All,
+        crate::cli::PrecaptureArg::None => sparkplug_core::engine::Precapture::None,
+    };
     cfg.telemetry.enabled = !e.no_telemetry;
     let uuid_hex = sparkplug_format::checksum::hex(&art.header.uuid);
     let t = Instant::now();

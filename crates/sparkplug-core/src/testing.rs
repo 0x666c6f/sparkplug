@@ -208,7 +208,12 @@ impl<B: Backend> Backend for InterposedBackend<B> {
         }
         Ok(())
     }
+    /// A hook has to see every launch as it runs, which the replay of a graph does not show it:
+    /// with one installed this backend does not capture, and the engine runs launch by launch.
     fn begin_graph(&mut self) -> Result<(), BackendError> {
+        if self.pause_on.is_some() || self.fail_on.is_some() || self.after.is_some() || self.rewrite_sample.is_some() {
+            return Err(BackendError::Unsupported("an interposed backend with hooks runs launch by launch".into()));
+        }
         self.inner.begin_graph()
     }
     fn end_graph(&mut self) -> Result<GraphId, BackendError> {

@@ -56,14 +56,19 @@ pub fn rig(which: Which, recipe: RecipeId, max_prefill_rows: u32) -> Rig {
 }
 
 /// The rig over a backend the test built (an interposed one, say).
-pub fn rig_on(mut backend: Box<dyn Backend>, recipe: RecipeId, max_prefill_rows: u32) -> Rig {
+pub fn rig_on(backend: Box<dyn Backend>, recipe: RecipeId, max_prefill_rows: u32) -> Rig {
+    rig_cfg(backend, recipe, EngineConfig { max_prefill_rows, ..Default::default() })
+}
+
+/// The rig with the engine configured by `cfg` (its context length and queue are the rig's).
+pub fn rig_cfg(mut backend: Box<dyn Backend>, recipe: RecipeId, cfg: EngineConfig) -> Rig {
     let store = Arc::new(MemStore::from_bytes(artifact(recipe)).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
     let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
     let geom = arch.state_geometry();
     let pool_cfg = PoolConfig { slots: 1, capacity_tokens: 1024, checkpoint_budget: 64 << 20, turn_keep: 8 };
     let pool = HostStatePool::new(geom, pool_cfg, backend.as_mut()).unwrap();
-    let cfg = EngineConfig { max_context: 1024, max_prefill_rows, queue_capacity: 8, ..Default::default() };
+    let cfg = EngineConfig { max_context: 1024, queue_capacity: 8, ..cfg };
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool) };
     let engine = Engine::open(cfg, parts).unwrap();
     Rig { engine, tokenizer, parity: None }

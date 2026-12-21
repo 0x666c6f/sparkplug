@@ -16,6 +16,7 @@
 //! the slot's history, `context_len` and `ring_base` move past them — and rollback is that the
 //! other rows' KV rows and ring entries are beyond both. K is the request's, bounded by the batch
 //! policy, by the drafts at hand, by the tokens left to generate and by the room left in the slot.
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use super::fifo::{Next, Queued};
 use super::prefill::passes_with;
 use super::*;
 use crate::arch::{BoundArch, ControlAddrs, Drafter, FirstToken, HeadMode, Limits, PrefillRows, ProgramOutputs, ScratchMap, StepPart, StepShape};
-use crate::backend::{Backend, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
+use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
 use crate::sampler::{sample_logits, verify_commit, GraphSampler, History, HostSampler, LogitRows, Sampler, SamplerSite};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
@@ -64,6 +65,9 @@ struct Runner {
     screen: bool,
     /// Screened steps since the last audited one.
     since_audit: u32,
+    /// The step programs captured as graphs, by shape; `None` for a shape the backend could not
+    /// capture, which runs launch by launch.
+    graphs: HashMap<StepShape, Option<GraphId>>,
     // Keeps adopted weight memory alive for as long as the backend may read it.
     _weights: Arc<dyn WeightStore>,
 }
@@ -332,8 +336,60 @@ impl Runner {
             k_max,
             screen,
             since_audit: 0,
+            graphs: HashMap::new(),
             _weights: weights,
         })
+    }
+
+    /// Enqueues the step program of `shape`: the replay of its graph, captured the first time
+    /// the shape runs (ARCHITECTURE.md §9.3), or the same launch list one launch at a time —
+    /// with `Precapture::None`, and for a shape the backend did not capture.
+    ///
+    /// A program is a function of its shape: every pointer in it is an engine-lifetime address,
+    /// and what changes from step to step (the window, the position, the slot, the sampling
+    /// parameters) reaches the kernels through the control block and the slot record behind
+    /// `ControlAddrs`. That is what lets one capture serve every later step of the shape.
+    fn run_step(&mut self, sh: &Shared, shape: StepShape) -> Result<(), Stop> {
+        if self.cfg.precapture == Precapture::None {
+            return Ok(self.bound.emit_step(shape, self.backend.as_mut())?);
+        }
+        let graph = match self.graphs.get(&shape) {
+            Some(g) => *g,
+            None => {
+                let t = Instant::now();
+                let g = self.capture(shape);
+                let us = t.elapsed().as_micros() as u64;
+                self.graphs.insert(shape, g);
+                sh.stat(|s| {
+                    s.step_graphs += g.is_some() as u64;
+                    s.graph_capture_us += us;
+                });
+                g
+            }
+        };
+        match graph {
+            Some(g) => {
+                self.backend.run_graph(g)?;
+                sh.stat(|s| s.graph_programs += 1);
+            }
+            None => self.bound.emit_step(shape, self.backend.as_mut())?,
+        }
+        Ok(())
+    }
+
+    /// The graph of `shape`'s program, or `None`: the backend does not capture (the shadow
+    /// backend, a profiling or an interposed one), or the capture failed. An error of the program
+    /// itself is found again, and reported, when the shape then runs launch by launch.
+    fn capture(&mut self, shape: StepShape) -> Option<GraphId> {
+        if self.backend.begin_graph().is_err() {
+            return None;
+        }
+        let emitted = self.bound.emit_step(shape, self.backend.as_mut());
+        let ended = self.backend.end_graph();
+        match (emitted, ended) {
+            (Ok(()), Ok(g)) => Some(g),
+            _ => None,
+        }
     }
 
     fn read_ctl(&mut self) -> Result<SpkStepCtl, Stop> {
@@ -677,13 +733,13 @@ impl Runner {
         let ctl = if host {
             sh.stat(|s| s.host_sampler_steps += 1);
             let shape = StepShape { k, head, part: StepPart::TargetOnly, drafter };
-            self.bound.emit_step(shape, self.backend.as_mut())?;
+            self.run_step(sh, shape)?;
             self.backend.sync()?;
             let ctl = self.ctl_after()?;
             let logits = self.read_logits(rows as usize)?;
             let logits = LogitRows { data: &logits, vocab: self.vocab };
             let sampled = self.sample_on_host(a, logits, pre.position + 1);
-            let ctl = self.verify(ctl, &sampled, shape)?;
+            let ctl = self.verify(sh, ctl, &sampled, shape)?;
             logprobs = a.q.req.logprobs.map(|n| (0..ctl.n_emit as usize).map(|r| top_logprobs(logits.row(r), sampled[r], n as usize)).collect());
             ctl
         } else {
@@ -693,7 +749,7 @@ impl Runner {
                 head = if every > 0 && self.since_audit >= every { HeadMode::Audit } else { HeadMode::Screen };
             }
             let shape = StepShape { k, head, part: StepPart::Whole, drafter };
-            self.bound.emit_step(shape, self.backend.as_mut())?;
+            self.run_step(sh, shape)?;
             self.backend.sync()?;
             let mut ctl = self.ctl_after()?;
             // A screen that kept more candidates than its cap, a draw of K14 that kept more
@@ -716,14 +772,14 @@ impl Runner {
                 let mut redo = SpkStepCtl { active_routes: ctl.active_routes, ..pre };
                 self.write_ctl(&redo)?;
                 if head == HeadMode::Screen {
-                    self.bound.emit_step(StepShape { head: HeadMode::Full, part: StepPart::HeadOnly, ..shape }, self.backend.as_mut())?;
+                    self.run_step(sh, StepShape { head: HeadMode::Full, part: StepPart::HeadOnly, ..shape })?;
                     self.backend.sync()?;
                     redo = self.ctl_after()?;
                 }
                 (head, host) = (HeadMode::Full, true);
                 let logits = self.read_logits(rows as usize)?;
                 let sampled = self.sample_on_host(a, LogitRows { data: &logits, vocab: self.vocab }, pre.position + 1);
-                ctl = self.verify(redo, &sampled, shape)?;
+                ctl = self.verify(sh, redo, &sampled, shape)?;
             }
             ctl
         };
@@ -804,7 +860,7 @@ impl Runner {
     /// Verification of the tokens the host sampled for the window `ctl` describes: K14's, in the
     /// program that also runs the drafter (ARCHITECTURE.md §9.3), or the host's when there is no
     /// drafter to run.
-    fn verify(&mut self, mut ctl: SpkStepCtl, sampled: &[TokenId], shape: StepShape) -> Result<SpkStepCtl, Stop> {
+    fn verify(&mut self, sh: &Shared, mut ctl: SpkStepCtl, sampled: &[TokenId], shape: StepShape) -> Result<SpkStepCtl, Stop> {
         if shape.drafter == Drafter::Off {
             verify_commit(&mut ctl, sampled, self.ring_entries);
             self.write_ctl(&ctl)?;
@@ -813,7 +869,7 @@ impl Runner {
         // The drafter pairs the rows with these tokens before K14 verifies them.
         let bytes: SmallVec<[u8; 16]> = sampled.iter().flat_map(|t| t.to_le_bytes()).collect();
         self.backend.write(self.outputs.sampled, &bytes)?;
-        self.bound.emit_step(StepShape { part: StepPart::DraftOnly, ..shape }, self.backend.as_mut())?;
+        self.run_step(sh, StepShape { part: StepPart::DraftOnly, ..shape })?;
         self.backend.sync()?;
         self.ctl_after()
     }

@@ -240,6 +240,7 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
             "ttft_ms": p.ttft_s * 1e3, "total_s": p.total_s, "tok_s_incl_ttft": p.tok_s_incl_ttft(), "decode_tok_s": p.decode_tok_s(),
             "mean_a": p.mean_a, "itl_us": p.itl.as_ref().map(target::quantiles_json), "event_gap_us": target::quantiles_json(&p.gap),
             "prefill_s": p.prefill_s, "queue_wait_s": p.queue_wait_s, "host_sampled_steps": p.host_steps,
+            "step_graphs_captured": p.graphs.map(|g| g.0), "graph_capture_us": p.graphs.map(|g| g.1), "graph_programs": p.graphs.map(|g| g.2),
         }));
     }
     s.tables.push(t);
@@ -248,6 +249,9 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
         "warm mean ({} passes, mode {mode}): ttft {warm_ttft_ms:.3} ms, {warm_incl:.1} tok/s incl. TTFT, {warm_decode:.1} decode tok/s",
         a.warm_passes
     ));
+    if let Some(g) = graphs_note(&m.passes) {
+        s.notes.push(g);
+    }
     let (gates, no_gate) = gates(a, &m, temperature, warm_decode, warm_incl);
     s.gates = gates;
     s.notes.extend(no_gate);
@@ -279,6 +283,27 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
         s.metric("cold.tok_s_incl_ttft", cold.tok_s_incl_ttft());
     }
     Ok(s)
+}
+
+/// What the passes captured and replayed as step graphs (in-process only; nothing with
+/// `--precapture none` or on a backend that does not capture).
+fn graphs_note(passes: &[target::Pass]) -> Option<String> {
+    let (mut captured, mut us, mut replayed) = (0u64, 0u64, 0u64);
+    for g in passes.iter().filter_map(|p| p.graphs) {
+        captured += g.0;
+        us += g.1;
+        replayed += g.2;
+    }
+    let first = passes.first().and_then(|p| p.graphs)?;
+    Some(if captured == 0 && replayed == 0 {
+        "step graphs: none (every step launched kernel by kernel)".to_string()
+    } else {
+        format!(
+            "step graphs: {captured} captured on first use in {:.3} ms ({} of them in the cold pass), {replayed} step programs replayed",
+            us as f64 / 1e3,
+            first.0
+        )
+    })
 }
 
 #[cfg(test)]

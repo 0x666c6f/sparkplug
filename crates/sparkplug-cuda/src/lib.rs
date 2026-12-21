@@ -186,6 +186,10 @@ impl sparkplug_core::backend::Backend for CudaBackend {
         Ok(())
     }
     fn begin_graph(&mut self) -> Result<(), BackendError> {
+        // Profiling synchronises after every launch, which a capture refuses.
+        if self.profile.is_some() {
+            return Err(BackendError::Unsupported("the profiling backend runs launch by launch".into()));
+        }
         self.inner.begin_graph()
     }
     fn end_graph(&mut self) -> Result<sparkplug_core::backend::GraphId, BackendError> {

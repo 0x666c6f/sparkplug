@@ -125,6 +125,17 @@ pub enum Mlock {
     Off,
 }
 
+/// `--precapture`: step programs as CUDA graphs (ARCHITECTURE.md §9.3).
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum PrecaptureArg {
+    /// Capture the program of a step shape the first time it runs and replay it afterwards.
+    Default,
+    /// As `default` (every shape is captured on first use).
+    All,
+    /// No graphs: every step is launched kernel by kernel.
+    None,
+}
+
 /// Which backend runs the kernels.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum BackendChoice {
@@ -167,6 +178,9 @@ pub struct EngineArgs {
     pub no_router_pruning: bool,
     #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN")]
     pub no_head_screen: bool,
+    /// Step programs as replayed CUDA graphs, or (`none`) launched kernel by kernel.
+    #[arg(long, env = "SPARKPLUG_PRECAPTURE", default_value = "default")]
+    pub precapture: PrecaptureArg,
     /// Turn off the default-on telemetry (histograms, span ring, /metrics series of ADR-007).
     #[arg(long, env = "SPARKPLUG_NO_TELEMETRY")]
     pub no_telemetry: bool,

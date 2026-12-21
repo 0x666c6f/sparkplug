@@ -20,9 +20,9 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::{rig, rig_on, Rig, Which};
+use common::{rig, rig_cfg, rig_on, Rig, Which};
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSampleArgs, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_SV_SAMPLE};
-use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, Timings};
+use sparkplug_core::engine::{emitted_tokens, EngineConfig, Event, GenerateRequest, Precapture, Timings};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::state::CachePolicy;
 use sparkplug_core::telemetry::HeadFallback;
@@ -339,5 +339,38 @@ fn a_draw_that_overflows_k14_on_the_device_is_redone_on_the_host() {
             assert_eq!(got, truth, "every {every}, drafts {name}");
         }
         assert!(tel.head_fallbacks(HeadFallback::Overflow) > redone + 20, "every {every}: windows were redone too");
+    }
+}
+
+/// Step programs as CUDA graphs: the engine captures the program of a step shape the first time
+/// it runs and replays the graph afterwards — every launch of a step, with its programmatic
+/// dependencies, as one `cudaGraphLaunch`. The replay emits the tokens of the same steps launched
+/// kernel by kernel (`Precapture::None`): greedy and sampled, at K = 0, 1 and 2, host-sampled
+/// (two programs per step), from prompts on both sides of the checkpoint grid, the later requests
+/// replaying what the earlier ones captured.
+#[test]
+fn replayed_cuda_graphs_emit_the_tokens_of_steps_launched_one_by_one() {
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        let cfg = |precapture| EngineConfig { max_prefill_rows: 8_192, precapture, ..Default::default() };
+        let eager = rig_cfg(Box::new(CudaBackend::new().unwrap()), recipe, cfg(Precapture::None));
+        let graphs = rig_cfg(Box::new(CudaBackend::new().unwrap()), recipe, cfg(Precapture::Default));
+        let mut steps = 0;
+        for (len, seed) in [(5usize, 1u64), (63, 2), (150, 3)] {
+            let prompt = eager.long_prompt(len);
+            for k in [0u8, 1, 2] {
+                for (sampling, logprobs) in [(SamplingParams::greedy(), None), (warm(seed).remove(0), None), (warm(seed).remove(2), Some(1))] {
+                    let (want, _) = generate_with(&eager, &prompt, 80, k, logprobs, sampling.clone());
+                    let (got, t) = generate_with(&graphs, &prompt, 80, k, logprobs, sampling.clone());
+                    assert_eq!(got, want, "{}: a prompt of {len} tokens at K = {k}, {sampling:?}, logprobs {logprobs:?}", recipe.name());
+                    steps += t.steps as u64;
+                }
+            }
+        }
+        let (e, g) = (eager.engine.stats(), graphs.engine.stats());
+        assert_eq!((e.step_graphs, e.graph_programs), (0, 0), "{}", recipe.name());
+        // K = 0 … 2 with and without drafts for the next step, whole and in two parts.
+        assert!(g.step_graphs >= 6, "{}: {} shapes captured", recipe.name(), g.step_graphs);
+        assert!(g.graph_programs >= steps, "{}: {} programs replayed over {steps} steps", recipe.name(), g.graph_programs);
+        eprintln!("{}: {} graphs, {} programs replayed, {} steps", recipe.name(), g.step_graphs, g.graph_programs, steps);
     }
 }

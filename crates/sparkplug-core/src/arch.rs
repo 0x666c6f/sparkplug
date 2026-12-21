@@ -41,7 +41,7 @@ pub struct StateGeometry {
     pub ring_entries: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeadMode {
     /// Q2 screen, then the exact rescore of its candidates; K14 samples from the candidates.
     Screen,
@@ -51,7 +51,7 @@ pub enum HeadMode {
     Audit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StepPart {
     /// Trunk, head, K14 sampling, the drafter's window pass, K14 verification, the drafts.
     Whole,
@@ -66,7 +66,7 @@ pub enum StepPart {
 }
 
 /// What the MTP drafter does in a step, once the rows are sampled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Drafter {
     /// Nothing: the artifact has no drafter, or the request never speculates.
     #[default]
@@ -88,7 +88,7 @@ impl Drafter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StepShape {
     /// Drafts verified by this step: the window has `1 + k` rows.
     pub k: u8,

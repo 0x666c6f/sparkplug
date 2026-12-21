@@ -48,6 +48,8 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         e.router_min_k.to_string(),
         "--router-cum-mass".into(),
         e.router_cum_mass.to_string(),
+        "--precapture".into(),
+        name(&|| e.precapture.to_possible_value()),
     ];
     if !e.router_unpruned_blocks.is_empty() {
         v.extend(["--router-unpruned-blocks".into(), e.router_unpruned_blocks.iter().map(u16::to_string).collect::<Vec<_>>().join(",")]);

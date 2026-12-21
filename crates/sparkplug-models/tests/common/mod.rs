@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX};
 use sparkplug_core::engine::{
-    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RouterConfig,
+    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, Precapture, RouterConfig,
 };
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, SampleRewrite, SharedBackend, SharedPool};
@@ -44,6 +44,9 @@ pub struct RigOptions {
     pub fail_on: Option<CallFilter>,
     pub after: Option<AfterLaunch>,
     pub rewrite_sample: Option<SampleRewrite>,
+    /// `EngineConfig::precapture`: step programs as replayed graphs (the default) or launch by
+    /// launch (`Precapture::None`).
+    pub precapture: Precapture,
     /// The prefix cache: `PoolConfig::checkpoint_budget` (bytes), `turn_keep`, and the pool's
     /// anchor spacing and in-place/fork threshold.
     pub checkpoint_budget: u64,
@@ -67,6 +70,7 @@ impl Default for RigOptions {
             fail_on: None,
             after: None,
             rewrite_sample: None,
+            precapture: Precapture::Default,
             checkpoint_budget: 64 << 20,
             turn_keep: 8,
             anchor_interval: 4_096,
@@ -117,6 +121,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         queue_capacity: 8,
         default_k: o.default_k,
         head: o.head,
+        precapture: o.precapture,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {
