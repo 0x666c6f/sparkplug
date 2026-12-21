@@ -19,7 +19,15 @@ otherwise, and every deviation names the code that carries it.
   fixture from 0.40 ms to 2.09 ms `[MEASURED: bench --suite soak, test profile]`, which halved what the
   CLI's soak test gets through in its six seconds; it is 0.43 ms now. What K13 computes is unchanged.
 
-The device work that §5 lists is recorded in [M2_NOTES.md](M2_NOTES.md).
+Most of the device work that §5 lists was done on `main` after this file was written:
+
+- 2c31827: K02 `PAIR`, K11's offset and packed norms, K14 keeping the head's flags, the shadow
+  backend, and `DeviceCaps` in place of the M1 gate;
+- 9a036e7: K14 draws at temperature > 0.
+
+K13's `SCREEN` and `RESCORE` still return `SPK_E_UNSUPPORTED`, and the CUDA backend reports
+`head_screen: false`. For now that device work is recorded only in those commit messages. The
+`M2_NOTES.md` this line used to link has not been written.
 
 **No GPU was used.** The GB10 was running the M1 performance benchmarks, so nothing here was executed
 on a CUDA device: every engine test runs the reference backend on the tiny fixture, and the T-TOK test
@@ -260,7 +268,7 @@ marked **decision wanted** change what a user or the CUDA work sees.
      after the final norm;
    - a draft pass `j ≥ 1` pairs the previous pass's block output with the embedding of draft
      `j − 1`, and appends its own KV row before attending. As first built the output was paired
-     before `mtp_norm`; the first device runs (M2_NOTES.md §3) measured both on the real model and
+     before `mtp_norm`; the first device runs (commit 2c31827) measured both on the real model and
      the output after `mtp_norm` — what the draft head read — is accepted more often at the second
      position on every one of 18 prompts, so that is what the program pairs now;
    - `attention_norm`, `ffn_norm` and `shortcut_moe_pre_norm` are the baseline's `input_layernorm`,

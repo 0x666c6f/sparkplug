@@ -7,18 +7,37 @@ without the GPU** (another worker had it exclusively). Nothing here was executed
 side is tested; the CUDA side is compiled by nvcc for `sm_121a`, passes the SASS lint of `build.rs`, and
 has device tests that were written and type-checked but not run.
 
+**Merged into `main` on 2026-12-21** (merge commit 0231ccd). On `main`, three things differ from what
+this file says below:
+
+- The device tests ran for the first time when the branch was merged, on the GB10. The merge commit
+  records `m2_glue` 3, `m2_l1` 13, `m2_l2` 5 (plus one timing aid) and `m2_l3` 4, all passing, and
+  `cargo test --release -p sparkplug-cuda --features cuda` at 122 passed, 2 ignored. This file records
+  no timing from that run.
+- Three `m2_l1` tests failed on the device at first. L1's rescore of one row (§3) copied K03's integer
+  path as it was before the M1 performance pass, which put candidate logits 1–2 ulp off the full head's.
+  The merge brought the rescore up to date with `k_linear_u4` and added two cases. Later, 2c31827 put
+  K03's decode windows of 2 … 4 rows on the integer path too (`k_linear_u4_rows`), and the rescore
+  followed. The header of `kernels/l1_draft_screen.cu` describes the rescore as it is now; §3 describes
+  it as the branch built it.
+- The engine still does not drive `StepGraphs`. On `main`, 2c31827 runs the drafter's program on the
+  device through the CUDA backend and adds `bench --suite exactness` for G-X1. c3bc99f captures each
+  step shape as a CUDA graph in `Runner::run_step`. Neither uses `StepGraphs`, which no code outside
+  `sparkplug-cuda`'s `step_graph` module refers to. The measurements are in those two commit messages.
+
 | Part | CPU definition and tests | CUDA | Device test |
 |---|---|---|---|
-| Glue: `spk_sg_begin`, `spk_sg_end` | `step_graph/glue.rs` | `kernels/step_graph_ffi.cu` | `tests/m2_glue.rs` (not run) |
+| Glue: `spk_sg_begin`, `spk_sg_end` | `step_graph/glue.rs` | `kernels/step_graph_ffi.cu` | `tests/m2_glue.rs` (run at the merge: 3 pass) |
 | Control memory, graph keys and policy, graph table | `step_graph/{control,key,table}.rs` | backend-agnostic Rust, runs on any `M2Backend` | covered through the glue test; no end-to-end device run |
-| L1 `spk_m2_draft_head_screen` | `levers/l1_draft_screen.rs` | `kernels/l1_draft_screen.cu` | `tests/m2_l1.rs` (not run) |
-| L2 `spk_m2_mxfp4_w2_sparse` | `levers/l2_sparse_w2.rs` | `kernels/l2_sparse_w2.cu` | `tests/m2_l2.rs` (not run) |
-| L3 `spk_m2_gdp_decode_factor`, `spk_m2_gdp_materialize` | `levers/l3_factor_commit.rs` | `kernels/l3_gdp_factor.cu` | `tests/m2_l3.rs` (not run) |
+| L1 `spk_m2_draft_head_screen` | `levers/l1_draft_screen.rs` | `kernels/l1_draft_screen.cu` | `tests/m2_l1.rs` (run at the merge: 13 pass) |
+| L2 `spk_m2_mxfp4_w2_sparse` | `levers/l2_sparse_w2.rs` | `kernels/l2_sparse_w2.cu` | `tests/m2_l2.rs` (run at the merge: 5 pass, plus a timing aid) |
+| L3 `spk_m2_gdp_decode_factor`, `spk_m2_gdp_materialize` | `levers/l3_factor_commit.rs` | `kernels/l3_gdp_factor.cu` | `tests/m2_l3.rs` (run at the merge: 4 pass) |
 | L4 `spk_m2_router_latent`, `spk_m2_dsa_select`, `spk_m2_experts_latent_up` | `levers/l4_fusion.rs`, `levers/sink.rs` | `kernels/l4_fused.cu` | identical by construction (§6) |
 | `M2Backend` for `CudaBackend` | `step_graph/launch.rs` (trait), `step_graph/reference.rs` (`RefM2`) | `step_graph/ffi.rs` | through the tests above |
 
-No gate of ROADMAP §5 is claimed. G-X1, G-D1 and G-D2 need the engine to drive `StepGraphs` with the
-drafter program on the device, which is not wired yet (§9).
+No gate of ROADMAP §5 is claimed here. On the branch, G-X1, G-D1 and G-D2 needed the engine to drive
+`StepGraphs` with the drafter program on the device. That is still not wired (§9), and `main` has since
+reached the device by another path (see the note above).
 
 ## 1. The interface
 
@@ -290,15 +309,18 @@ On this branch, without the GPU:
 * `cargo test --workspace` (CPU): 71 unit tests in `sparkplug-cuda`, among them every CPU claim made
   above.
 
-Not done: any run of a device test, any timing.
+Not done on the branch: any run of a device test, any timing. The merge into `main` ran the device
+tests (the note at the top has the counts and the L1 fix). This file records no timing.
 
 ## 9. What is owed, in order
 
 1. Run the device tests on the GPU: `cargo test -p sparkplug-cuda --features cuda --test m2_glue --test
    m2_l1 --test m2_l2 --test m2_l3`. Each file's header says what it compares; §3–§5 say what to look at
-   first if one fails.
+   first if one fails. *Done when the branch was merged into `main` (see the note at the top).*
 2. Wire the engine to `StepGraphs` with the drafter program (items 1, 2), so that G-X1 can run: K = 2
-   against K = 0 at temperature 0 on the full head.
+   against K = 0 at temperature 0 on the full head. *Still open for `StepGraphs`. On `main`, G-X1 runs
+   without it (2c31827, `bench --suite exactness`), and step shapes are captured as CUDA graphs by
+   `Runner::run_step` (c3bc99f).*
 3. Measure graph replay against eager steps (item 6, the step trace) and the lever deltas against
    SPEC.md §4.5.
 4. L4 proper: merge the kernels of each fused run (§6).

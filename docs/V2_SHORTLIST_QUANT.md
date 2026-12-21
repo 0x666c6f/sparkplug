@@ -10,8 +10,8 @@ hit rate below comes from synthetic data. The two designs meet in one place: the
 Tags as in [SPEC.md](SPEC.md), with one added for projections and two used in a narrower sense:
 
 - `[ROOFLINE]`: the step model of [SPEC.md](SPEC.md) §4.1 with no measured residual: streamed MB ÷
-  bandwidth + 2.5 µs per launch, on one Spark. A bound, not a forecast: M1 as built reaches 79 % of its
-  own ([M1_NOTES.md](M1_NOTES.md)).
+  bandwidth + 2.5 µs per launch, on one Spark. A bound, not a forecast: M1 as built reaches 92 % of its
+  own, 60.9 of 66.1 tok/s at K = 0 ([M1_NOTES.md](M1_NOTES.md) §3).
 - `[ESTIMATE]` on a two-Spark figure: the TP = 2 model of
   [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md), a roofline per rank plus exchanges whose cost
   nobody has measured.
