@@ -7,7 +7,7 @@ use sparkplug_core::engine::{Event, FinishReason, GenerateRequest};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::SamplingParams;
 
-use crate::cli::{ReasoningEffort, RunArgs};
+use crate::cli::RunArgs;
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, USAGE};
 use crate::model::{self, PoolArgs};
 
@@ -24,8 +24,9 @@ pub fn run(a: RunArgs) -> Result<u8> {
     let pool = PoolArgs { slots: 1, checkpoint_budget: 256 << 20, turn_keep: 8, queue_capacity: 1, max_prefill_rows: 8192, max_concurrency: 1, profile: false };
     let mut m = model::open(&a.artifact, &a.engine, &pool)?;
     let t: &dyn Tokenizer = &m.tokenizer;
-    let effort = (a.reasoning_effort != ReasoningEffort::None).then(|| a.reasoning_effort.name());
-    let prompt = if a.raw { crate::chat::raw(t, &text) } else { crate::chat::render(t, a.system.as_deref(), &text, effort) };
+    // Passed as given: the checkpoint's tokenizer refuses `none` (M2_CPU_NOTES.md §7).
+    let effort = a.reasoning_effort.name();
+    let prompt = if a.raw { crate::chat::raw(t, &text)? } else { crate::chat::render(t, a.system.as_deref(), &text, Some(effort))? };
     let seed = a.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0));
     let sampling = SamplingParams { temperature: a.temperature, top_p: a.top_p, top_k: a.top_k, min_p: a.min_p, seed, ..SamplingParams::greedy() };
     let req = GenerateRequest { sampling, ..GenerateRequest::greedy(prompt.clone(), a.max_tokens) };

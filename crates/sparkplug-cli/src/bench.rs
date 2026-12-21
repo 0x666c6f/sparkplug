@@ -32,7 +32,7 @@ pub fn decode(a: BenchArgs) -> Result<u8> {
     let pool = PoolArgs { slots: 1, checkpoint_budget: 256 << 20, turn_keep: 8, queue_capacity: 1, max_prefill_rows: 8192, max_concurrency: 1, profile: false };
     let mut m = model::open(&artifact, &a.engine, &pool)?;
     let text = a.prompt.clone().unwrap_or_else(|| BENCH_PROMPT.to_string());
-    let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
+    let prompt = crate::chat::render(&m.tokenizer, None, &text, None)?;
     let backend = m.engine.info().backend.clone();
     let mut passes = vec![];
     for i in 0..=a.warm_passes {
@@ -182,7 +182,7 @@ pub fn parity(mut a: BenchArgs) -> Result<u8> {
     let m = model::open(&artifact, &a.engine, &pool)?;
     let handle = m.parity.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "the shadow backend did not open"))?;
     let text = a.prompt.clone().unwrap_or_else(|| "The quick brown fox".to_string());
-    let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
+    let prompt = crate::chat::render(&m.tokenizer, None, &text, None)?;
     let t0 = Instant::now();
     let req = GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(prompt.clone(), a.max_tokens) };
     let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
@@ -250,7 +250,7 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
     let m = model::open(&artifact, &a.engine, &pool)?;
     let profile = m.profile.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "bench --suite kernels measures the CUDA backend"))?;
     let text = a.prompt.clone().unwrap_or_else(|| BENCH_PROMPT.to_string());
-    let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
+    let prompt = crate::chat::render(&m.tokenizer, None, &text, None)?;
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,

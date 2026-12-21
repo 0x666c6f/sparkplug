@@ -8,7 +8,8 @@ with its audit), 5 (host sampler) and 11 (golden corpus and prompt renderer). Wr
 otherwise, and every deviation names the code that carries it.
 
 **No GPU was used.** The GB10 was running the M1 performance benchmarks, so nothing here was executed
-on a CUDA device: every test runs the reference backend on the tiny fixture. **M2 is not finished and
+on a CUDA device: every engine test runs the reference backend on the tiny fixture, and the T-TOK test
+(§7) reads the checkpoint's `tekken.json` on the CPU. **M2 is not finished and
 none of its exit gates has been run.** What exists is the logic those gates exercise, proven on the
 reference backend, and the list of what the CUDA kernels need before a device can run it (§5).
 
@@ -24,7 +25,7 @@ ordering rule stands for everything that does.
 | 2 | Speculation in the engine | done on the reference backend | the logic of G-X1 passes on the tiny fixture (X-15); G-X1 itself is a real-model run: not run |
 | 4 | Q2 screen in the step, with its audit | done on the reference backend | the logic of P-13 passes on the tiny fixture (Q-1…Q-7); P-13 itself: not run |
 | 5 | Host sampler | done | H-1…H-7, 16 unit tests |
-| 11 | Golden corpus and prompt renderer | see §7 | T-TOK subset |
+| 11 | Golden corpus and prompt renderer for conversations without tools | done: `ChatDialect::render`, 47 cases from `mistral_common` 2.0.0rc1 (§7) | the T-TOK subset passes, 47 / 47 |
 
 ## 2. What exists
 
@@ -169,6 +170,8 @@ passes at the head of the branch.
 | `sparkplug-core` `sampler::tests` | 16 | the definition of §2.5: candidates ≡ full row, `min_p`/`top_k`/`top_p` supports, seeds, penalties, bias, windows of rows, `verify_commit` |
 | `sparkplug-models` `tests/speculation.rs` | X-1…X-16 | below |
 | `sparkplug-models` `tests/sampling.rs` | H-1…H-7 | logprobs and their independence of K; logit bias; penalties at every K; temperature above 1; the sampler site per parameter set |
+| `sparkplug-core` `chat::tests` | 7 | the renderer's rules of §7 on a byte tokenizer, without the real vocabulary |
+| `sparkplug-format` `tests/tok_golden.rs` | T-TOK subset | the 47 cases of the golden corpus (§7) |
 | `sparkplug-models` `tests/screen.rs` | Q-1…Q-7 | screen ≡ full head on long runs for both recipes; a screen of few candidates audited exact; sampling from candidates ≡ host sampling; overflow fallback; the audit finds and repairs a lossy screen; audit every N-th step; screened windows leave the slot the full head leaves |
 
 The speculation tests compare every run with the same request at K = 0. The tiny fixture's drafter has
@@ -338,9 +341,65 @@ The step graph (items 3, 3a, 3b) is untouched. What it will capture is what `emi
   (`sparkplug-cli/src/model.rs`): `run` and `serve` do not speculate, and `--head-margin`, `--head-cap`
   and `--head-audit` do not reach the engine, until their owner wires them. A request that carries its
   own K does speculate on the reference backend.
+- Item 12: the server does not render yet (`/v1/chat/completions` still answers that generation over
+  HTTP arrives later); mapping the request's fields onto `chat::Conversation` is its job (§7).
+- Tools: tool rendering and the rest of the golden corpus are M3 item 2.
 - Known limits of what was built:
   - only a request that speculates writes the MTP block's KV rows. A prefix that a K = 0 request wrote
     and a speculating request restores from the prefix cache has none: the drafter attends over
     whatever those rows hold. Draft quality only — verification decides the tokens (X-11);
   - the tiny fixture cannot say anything about acceptance rates;
   - `read_logits` checks every logit it hands to the host sampler for finiteness on the host.
+
+## 7. Prompt rendering without tools (item 11)
+
+**What exists.** `sparkplug_core::chat`: `ChatDialect::render(tokenizer, &Conversation)` with
+`Conversation { messages, reasoning_effort }` and `ChatMessage { role, content, reasoning, prefix }`
+(roles system, user, assistant; text parts already concatenated). It ports the three stages
+`MistralTokenizer.encode_chat_completion` runs — normalisation, validation, encoding — as the module's
+header lists them; `RenderError` names each refusal. `run` and `bench` render through it
+(`sparkplug-cli/src/chat.rs`); the server does not render yet (item 12).
+
+**The corpus.** `tools/tok_golden.py` renders 47 requests with `mistral_common` 2.0.0rc1 and the
+checkpoint's `tekken.json` (read only), and writes their token ids or refusals to
+`crates/sparkplug-format/tests/data/tok_golden_v15.json`: settings absent, each accepted and two
+refused values; one and two system messages, a system message between turns, one alone, empty, in
+parts; multi-turn; consecutive messages of one role; text parts; reasoning in every position; prefix
+messages; every structural refusal; markup typed as text; whitespace, Unicode, code and a long
+message. `mistral_common` was installed for this in a virtual environment under `/tmp`, not in the
+repository. `tests/tok_golden.rs` (T-TOK, the subset without tools) reproduces all 47
+`[MEASURED: cargo test -p sparkplug-format --test tok_golden]`. Without `tekken.json` it checks only
+the corpus's shape, like the other tests of the real tokenizer. Two mutations were run by hand: joining
+merged user messages with `"\n"`, and stripping a prefix that holds reasoning. They fail 3 and 1 cases.
+
+**What the corpus decided**, against or beyond API_AND_CLI §6.4:
+
+1. **The default reasoning effort is applied.** A request without `reasoning_effort` gets
+   `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]` (the `model_settings_builder` of
+   `tekken.json`). The settings go before the first user message's `[INST]`, and nowhere if no message
+   is a user's.
+2. **`"none"` is refused.** The tokenizer accepts `low`, `high` and `max` only; `none` and `medium`
+   raise `InvalidRequestException`. API_AND_CLI lists `none` for `reasoning_effort`,
+   `--reasoning-effort` and `--default-reasoning-effort`. As built, `sparkplug run --reasoning-effort none`
+   exits with a usage error (before this branch it omitted the settings block, a prompt
+   `mistral_common` never produces). **Decision wanted**: drop `none` from the API and the CLI, or
+   define it as something `mistral_common` does not render.
+3. **Merging.** Consecutive user messages, and consecutive assistant messages, become one: texts joined
+   with `"\n\n"`, empty ones skipped. Consecutive system messages stay separate blocks. An assistant's
+   reasoning is `[THINK] … [/THINK]` before its text, with no separator after it.
+4. **Prefix.** Only trailing spaces are stripped (not tabs or newlines), and only when the merged
+   message is plain text: a prefix that carries reasoning keeps its spaces. A prefix that is not the
+   last message is refused. OpenAI's format has no `prefix`; the corpus sets it on the message.
+5. **Structure.** Refused: no message; one assistant message alone (also after merging); an assistant
+   message last unless it is a prefix; a system message right after an assistant message; an assistant
+   message with neither content nor reasoning. Accepted: an assistant message first (rendered
+   `<s> text </s>` with no `[INST]` before it), an empty user message, and a system message last.
+
+**What changes for `run` and `bench`.** Their prompts now carry the settings block whenever the
+tokenizer has `[MODEL_SETTINGS]`. On the real artifact a `bench` prompt grows by the block
+(`[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]`, 12 tokens `[MEASURED: mistral_common]`). That is what `mistral_common` renders for a request
+without `reasoning_effort`, and so what the baseline's server renders `[ASSUMPTION: it renders through
+`encode_chat_completion`]`. Prefill and TTFT figures measured
+before this branch used the shorter prompt. The tiny fixture's tokenizer has no `[MODEL_SETTINGS]`, so
+its prompts do not change.
+

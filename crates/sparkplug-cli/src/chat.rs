@@ -1,42 +1,27 @@
-//! The single-turn subset of Tekken v15 rendering (API_AND_CLI.md §6.4) that `run` needs:
-//! `<s> [SYSTEM_PROMPT] T(system) [/SYSTEM_PROMPT]? settings? [INST] T(user) [/INST]`.
+//! The prompts `run` and `bench` send: one turn, an optional system message and a user message,
+//! rendered by `ChatDialect::render` (API_AND_CLI.md §6.4; `sparkplug_core::chat`).
 //!
-//! The binding definition is the `mistral_common` golden corpus (T-TOK), which M0 does not have
-//! yet; markers the tokenizer lacks (the tiny fixture has no `[MODEL_SETTINGS]`) are left out.
+//! With no reasoning effort the tokenizer's default applies, as for a chat request that sets none.
+use sparkplug_core::chat::{ChatMessage, Conversation, RenderError};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
+use sparkplug_core::ChatDialect;
 
-pub fn render(t: &dyn Tokenizer, system: Option<&str>, user: &str, reasoning_effort: Option<&str>) -> Vec<TokenId> {
-    let mut ids = vec![t.special("<s>").unwrap_or(1)];
-    let wrapped = |open: &str, text: &str, close: &str, ids: &mut Vec<TokenId>| {
-        if let (Some(o), Some(c)) = (t.special(open), t.special(close)) {
-            ids.push(o);
-            t.encode(text, ids);
-            ids.push(c);
-        }
-    };
-    if let Some(s) = system {
-        wrapped("[SYSTEM_PROMPT]", s, "[/SYSTEM_PROMPT]", &mut ids);
-    }
-    if let Some(effort) = reasoning_effort {
-        wrapped("[MODEL_SETTINGS]", &format!("{{\"reasoning_effort\": \"{effort}\"}}"), "[/MODEL_SETTINGS]", &mut ids);
-    }
-    match (t.special("[INST]"), t.special("[/INST]")) {
-        (Some(o), Some(c)) => {
-            ids.push(o);
-            t.encode(user, &mut ids);
-            ids.push(c);
-        }
-        _ => t.encode(user, &mut ids),
-    }
-    ids
+use crate::fail::{Fail, USAGE};
+
+pub fn render(t: &dyn Tokenizer, system: Option<&str>, user: &str, reasoning_effort: Option<&str>) -> Result<Vec<TokenId>, Fail> {
+    let messages = system.map(ChatMessage::system).into_iter().chain([ChatMessage::user(user)]).collect();
+    let c = Conversation { messages, reasoning_effort: reasoning_effort.map(str::to_string) };
+    ChatDialect::MistralV15.render(t, &c).map_err(usage)
 }
 
 /// `--raw`: `<s>` followed by the tokenised text.
-pub fn raw(t: &dyn Tokenizer, text: &str) -> Vec<TokenId> {
-    let mut ids = vec![t.special("<s>").unwrap_or(1)];
-    t.encode(text, &mut ids);
-    ids
+pub fn raw(t: &dyn Tokenizer, text: &str) -> Result<Vec<TokenId>, Fail> {
+    ChatDialect::Raw.render(t, &Conversation { messages: vec![ChatMessage::user(text)], reasoning_effort: None }).map_err(usage)
+}
+
+fn usage(e: RenderError) -> Fail {
+    Fail::new(USAGE, format!("prompt: {e}"))
 }
 
 #[cfg(test)]
@@ -51,9 +36,11 @@ mod tests {
 
     #[test]
     fn system_then_user_in_v15_order() {
+        // This tokenizer has no [MODEL_SETTINGS]: no settings block.
         let b = |c: u8| 7 + c as u32;
-        assert_eq!(render(&tok(), Some("S"), "hi", Some("high")), vec![1, 5, b(b'S'), 6, 3, b(b'h'), b(b'i'), 4]);
-        assert_eq!(render(&tok(), None, "hi", None), vec![1, 3, b(b'h'), b(b'i'), 4]);
-        assert_eq!(raw(&tok(), "hi"), vec![1, b(b'h'), b(b'i')]);
+        assert_eq!(render(&tok(), Some("S"), "hi", Some("high")).unwrap(), vec![1, 5, b(b'S'), 6, 3, b(b'h'), b(b'i'), 4]);
+        assert_eq!(render(&tok(), None, "hi", None).unwrap(), vec![1, 3, b(b'h'), b(b'i'), 4]);
+        assert_eq!(raw(&tok(), "hi").unwrap(), vec![1, b(b'h'), b(b'i')]);
+        assert_eq!(render(&tok(), None, "hi", Some("none")).unwrap_err().code, USAGE, "the tokenizer accepts low, high and max");
     }
 }

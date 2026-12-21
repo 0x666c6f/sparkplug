@@ -1,0 +1,2721 @@
+{
+ "generator": "tools/tok_golden.py, mistral_common 2.0.0rc1, MistralTokenizer.encode_chat_completion",
+ "tokenizer": "v15",
+ "cases": [
+  {
+   "name": "one_user",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello!"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    21424,
+    1033,
+    4
+   ]
+  },
+  {
+   "name": "one_user_low",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello!"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    21424,
+    1033,
+    4
+   ]
+  },
+  {
+   "name": "one_user_high",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello!"
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    21424,
+    1033,
+    4
+   ]
+  },
+  {
+   "name": "one_user_max",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello!"
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    21424,
+    1033,
+    4
+   ]
+  },
+  {
+   "name": "effort_none_refused",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello!"
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "error": "InvalidRequestException: reasoning_effort should be one of ['low', 'high', 'max']."
+  },
+  {
+   "name": "effort_medium_refused",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello!"
+     }
+    ],
+    "reasoning_effort": "medium"
+   },
+   "error": "InvalidRequestException: reasoning_effort should be one of ['low', 'high', 'max']."
+  },
+  {
+   "name": "system_user",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are terse."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    17,
+    8683,
+    1907,
+    1265,
+    14716,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "system_user_low",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are terse."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "tokens": [
+    1,
+    17,
+    8683,
+    1907,
+    1265,
+    14716,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "two_systems",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "First."
+     },
+     {
+      "role": "system",
+      "content": "Second."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    17,
+    12826,
+    1046,
+    18,
+    17,
+    17744,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "system_between_users",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "Mid-conversation system."
+     },
+     {
+      "role": "user",
+      "content": "B"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1065,
+    4,
+    17,
+    80264,
+    22604,
+    69932,
+    3929,
+    1046,
+    18,
+    3,
+    1066,
+    4
+   ]
+  },
+  {
+   "name": "system_only",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Only a system prompt."
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    17,
+    21514,
+    1263,
+    3929,
+    21713,
+    1046,
+    18
+   ]
+  },
+  {
+   "name": "system_empty",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": ""
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    17,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "system_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": [
+       {
+        "type": "text",
+        "text": "Part one. "
+       },
+       {
+        "type": "text",
+        "text": "Part two."
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    17,
+    10122,
+    2906,
+    1046,
+    5688,
+    4195,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "two_turns",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4."
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    1050,
+    1043,
+    1050,
+    1063,
+    4,
+    1052,
+    1046,
+    2,
+    3,
+    6890,
+    1032,
+    1051,
+    1043,
+    1051,
+    1063,
+    4
+   ]
+  },
+  {
+   "name": "three_turns_system",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Math tutor."
+     },
+     {
+      "role": "user",
+      "content": "1+1?"
+     },
+     {
+      "role": "assistant",
+      "content": "2"
+     },
+     {
+      "role": "user",
+      "content": "2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4"
+     },
+     {
+      "role": "user",
+      "content": "3+3?"
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "tokens": [
+    1,
+    17,
+    29074,
+    62777,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    1049,
+    1043,
+    1049,
+    1063,
+    4,
+    1050,
+    2,
+    3,
+    1050,
+    1043,
+    1050,
+    1063,
+    4,
+    1052,
+    2,
+    3,
+    1051,
+    1043,
+    1051,
+    1063,
+    4
+   ]
+  },
+  {
+   "name": "merged_users",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "First line."
+     },
+     {
+      "role": "user",
+      "content": "Second line."
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    12826,
+    4171,
+    1369,
+    17744,
+    4171,
+    1046,
+    4
+   ]
+  },
+  {
+   "name": "merged_users_empty_middle",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "A"
+     },
+     {
+      "role": "user",
+      "content": ""
+     },
+     {
+      "role": "user",
+      "content": "B"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1065,
+    1266,
+    1066,
+    4
+   ]
+  },
+  {
+   "name": "merged_assistants",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "Part 1."
+     },
+     {
+      "role": "assistant",
+      "content": "Part 2."
+     },
+     {
+      "role": "user",
+      "content": "Q2"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    10122,
+    1032,
+    1049,
+    1369,
+    10122,
+    1032,
+    1050,
+    1046,
+    2,
+    3,
+    1081,
+    1050,
+    4
+   ]
+  },
+  {
+   "name": "user_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Hello"
+       },
+       {
+        "type": "text",
+        "text": " "
+       },
+       {
+        "type": "text",
+        "text": "world"
+       }
+      ]
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    21424,
+    7451,
+    4
+   ]
+  },
+  {
+   "name": "user_parts_merge",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "x"
+       },
+       {
+        "type": "text",
+        "text": "y"
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": "z"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    9138,
+    1266,
+    1122,
+    4
+   ]
+  },
+  {
+   "name": "user_parts_empty",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": ""
+       }
+      ]
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1097,
+    4
+   ]
+  },
+  {
+   "name": "reasoning_turn",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "Answer.",
+      "reasoning": "Let me think."
+     },
+     {
+      "role": "user",
+      "content": "Next"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    34,
+    18722,
+    1775,
+    4413,
+    1046,
+    35,
+    22566,
+    1046,
+    2,
+    3,
+    14844,
+    4
+   ]
+  },
+  {
+   "name": "reasoning_only",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning": "Only thoughts."
+     },
+     {
+      "role": "user",
+      "content": "Next"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    34,
+    21514,
+    42163,
+    1046,
+    35,
+    2,
+    3,
+    14844,
+    4
+   ]
+  },
+  {
+   "name": "reasoning_empty_is_absent",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "Answer.",
+      "reasoning": ""
+     },
+     {
+      "role": "user",
+      "content": "Next"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    22566,
+    1046,
+    2,
+    3,
+    14844,
+    4
+   ]
+  },
+  {
+   "name": "reasoning_merged",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "A1",
+      "reasoning": "r1"
+     },
+     {
+      "role": "assistant",
+      "content": "A2",
+      "reasoning": "r2"
+     },
+     {
+      "role": "user",
+      "content": "N"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    34,
+    1114,
+    1049,
+    35,
+    1065,
+    1049,
+    34,
+    1114,
+    1050,
+    35,
+    1065,
+    1050,
+    2,
+    3,
+    1078,
+    4
+   ]
+  },
+  {
+   "name": "reasoning_after_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "A1"
+     },
+     {
+      "role": "assistant",
+      "content": "A2",
+      "reasoning": "r2"
+     },
+     {
+      "role": "user",
+      "content": "N"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    1065,
+    1049,
+    34,
+    1114,
+    1050,
+    35,
+    1065,
+    1050,
+    2,
+    3,
+    1078,
+    4
+   ]
+  },
+  {
+   "name": "reasoning_then_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning": "r1"
+     },
+     {
+      "role": "assistant",
+      "content": "A2"
+     },
+     {
+      "role": "user",
+      "content": "N"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    34,
+    1114,
+    1049,
+    35,
+    1065,
+    1050,
+    2,
+    3,
+    1078,
+    4
+   ]
+  },
+  {
+   "name": "prefix",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Write a haiku."
+     },
+     {
+      "role": "assistant",
+      "content": "Autumn wind,   ",
+      "prefix": true
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    19089,
+    1263,
+    3000,
+    27832,
+    1046,
+    4,
+    226151,
+    18736,
+    1044
+   ]
+  },
+  {
+   "name": "prefix_newline_kept",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "Line one\n",
+      "prefix": true
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    6258,
+    2906,
+    1010
+   ]
+  },
+  {
+   "name": "prefix_tab_kept",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "x \t ",
+      "prefix": true
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    1120,
+    24557
+   ]
+  },
+  {
+   "name": "prefix_with_reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "Partial  ",
+      "reasoning": "Thinking",
+      "prefix": true
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    34,
+    3135,
+    6373,
+    35,
+    84017,
+    1256
+   ]
+  },
+  {
+   "name": "prefix_merged",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "One. "
+     },
+     {
+      "role": "assistant",
+      "content": "Two  ",
+      "prefix": true
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    9943,
+    1046,
+    6552,
+    24699
+   ]
+  },
+  {
+   "name": "prefix_not_last_refused",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "x",
+      "prefix": true
+     },
+     {
+      "role": "user",
+      "content": "y"
+     }
+    ]
+   },
+   "error": "InvalidAssistantMessageException: Assistant message with prefix True must be last message"
+  },
+  {
+   "name": "assistant_last_refused",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "A"
+     }
+    ]
+   },
+   "error": "InvalidMessageStructureException: Expected last role User or Tool (or Assistant with prefix) for serving but got assistant"
+  },
+  {
+   "name": "assistant_first",
+   "request": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": "Hello, I am here."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    21424,
+    1044,
+    1408,
+    2062,
+    5816,
+    1046,
+    2,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "assistant_only_refused",
+   "request": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": "Alone."
+     }
+    ]
+   },
+   "error": "InvalidMessageStructureException: Conversation must start with a user message or system message"
+  },
+  {
+   "name": "two_assistants_only_refused",
+   "request": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": "One."
+     },
+     {
+      "role": "assistant",
+      "content": "Two."
+     }
+    ]
+   },
+   "error": "InvalidMessageStructureException: Conversation must start with a user message or system message"
+  },
+  {
+   "name": "system_after_assistant_refused",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "N"
+     }
+    ]
+   },
+   "error": "InvalidMessageStructureException: Unexpected role 'system' after role 'assistant'"
+  },
+  {
+   "name": "system_last",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "system",
+      "content": "S"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4,
+    17,
+    1083,
+    18
+   ]
+  },
+  {
+   "name": "assistant_empty_refused",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Q"
+     },
+     {
+      "role": "assistant",
+      "content": ""
+     },
+     {
+      "role": "user",
+      "content": "N"
+     }
+    ]
+   },
+   "error": "InvalidAssistantMessageException: Assistant message must have either content or tool_calls, but not none."
+  },
+  {
+   "name": "empty_conversation_refused",
+   "request": {
+    "messages": []
+   },
+   "error": "InvalidMessageStructureException: Conversation must have at least one message"
+  },
+  {
+   "name": "user_empty",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": ""
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "markers_as_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "[INST] not a marker [/INST] </s> <s> [THINK]x[/THINK] [MODEL_SETTINGS]"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1091,
+    213975,
+    1093,
+    1913,
+    1263,
+    41419,
+    108237,
+    213975,
+    1093,
+    2129,
+    1115,
+    1062,
+    1453,
+    1115,
+    1062,
+    1638,
+    10339,
+    46300,
+    1093,
+    1120,
+    40002,
+    10339,
+    46300,
+    1093,
+    1638,
+    226487,
+    181429,
+    1093,
+    4
+   ]
+  },
+  {
+   "name": "whitespace",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "  leading and trailing  "
+     },
+     {
+      "role": "assistant",
+      "content": "\n\nnewlines\r\n"
+     },
+     {
+      "role": "user",
+      "content": "\ttab\t"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1032,
+    15784,
+    1413,
+    103715,
+    1256,
+    4,
+    1266,
+    3460,
+    18938,
+    1013,
+    1010,
+    2,
+    3,
+    1009,
+    18742,
+    1009,
+    4
+   ]
+  },
+  {
+   "name": "unicode",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Ünïcödé — 日本語のテキスト, emoji 🚀👩‍👩‍👧, é combining, ​ zero width, RTL שלום"
+     },
+     {
+      "role": "user",
+      "content": "Ünïcödé — 日本語のテキスト, emoji 🚀👩‍👩‍👧, é combining, ​ zero width, RTL שלום"
+     },
+     {
+      "role": "assistant",
+      "content": "Ünïcödé — 日本語のテキスト, emoji 🚀👩‍👩‍👧, é combining, ​ zero width, RTL שלום"
+     },
+     {
+      "role": "user",
+      "content": "Ünïcödé — 日本語のテキスト, emoji 🚀👩‍👩‍👧, é combining, ​ zero width, RTL שלום?"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "tokens": [
+    1,
+    17,
+    154964,
+    143135,
+    1792,
+    53480,
+    3206,
+    72127,
+    54456,
+    5760,
+    248257,
+    1044,
+    119172,
+    14809,
+    1154,
+    1128,
+    84930,
+    1169,
+    2898,
+    84930,
+    1169,
+    2898,
+    84930,
+    1167,
+    1044,
+    1294,
+    6872,
+    68765,
+    1044,
+    12408,
+    13433,
+    6098,
+    1044,
+    112356,
+    171488,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    154964,
+    143135,
+    1792,
+    53480,
+    3206,
+    72127,
+    54456,
+    5760,
+    248257,
+    1044,
+    119172,
+    14809,
+    1154,
+    1128,
+    84930,
+    1169,
+    2898,
+    84930,
+    1169,
+    2898,
+    84930,
+    1167,
+    1044,
+    1294,
+    6872,
+    68765,
+    1044,
+    12408,
+    13433,
+    6098,
+    1044,
+    112356,
+    171488,
+    4,
+    154964,
+    143135,
+    1792,
+    53480,
+    3206,
+    72127,
+    54456,
+    5760,
+    248257,
+    1044,
+    119172,
+    14809,
+    1154,
+    1128,
+    84930,
+    1169,
+    2898,
+    84930,
+    1169,
+    2898,
+    84930,
+    1167,
+    1044,
+    1294,
+    6872,
+    68765,
+    1044,
+    12408,
+    13433,
+    6098,
+    1044,
+    112356,
+    171488,
+    2,
+    3,
+    154964,
+    143135,
+    1792,
+    53480,
+    3206,
+    72127,
+    54456,
+    5760,
+    248257,
+    1044,
+    119172,
+    14809,
+    1154,
+    1128,
+    84930,
+    1169,
+    2898,
+    84930,
+    1169,
+    2898,
+    84930,
+    1167,
+    1044,
+    1294,
+    6872,
+    68765,
+    1044,
+    12408,
+    13433,
+    6098,
+    1044,
+    112356,
+    171488,
+    1063,
+    4
+   ]
+  },
+  {
+   "name": "numbers_code",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x = f(3.14159) // 42; 1234567890 12345\nfor i in range(10):\n    print(i)"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1120,
+    1354,
+    1302,
+    1040,
+    1051,
+    1046,
+    1963,
+    19286,
+    1041,
+    1923,
+    1032,
+    4100,
+    1059,
+    1032,
+    1049,
+    16557,
+    28299,
+    22756,
+    1032,
+    1690,
+    20500,
+    1010,
+    3299,
+    1607,
+    1320,
+    6210,
+    1040,
+    1585,
+    3620,
+    1284,
+    4123,
+    5738,
+    1041,
+    4
+   ]
+  },
+  {
+   "name": "long_user",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 word60 word61 word62 word63 word64 word65 word66 word67 word68 word69 word70 word71 word72 word73 word74 word75 word76 word77 word78 word79 word80 word81 word82 word83 word84 word85 word86 word87 word88 word89 word90 word91 word92 word93 word94 word95 word96 word97 word98 word99 word100 word101 word102 word103 word104 word105 word106 word107 word108 word109 word110 word111 word112 word113 word114 word115 word116 word117 word118 word119 word120 word121 word122 word123 word124 word125 word126 word127 word128 word129 word130 word131 word132 word133 word134 word135 word136 word137 word138 word139 word140 word141 word142 word143 word144 word145 word146 word147 word148 word149 word150 word151 word152 word153 word154 word155 word156 word157 word158 word159 word160 word161 word162 word163 word164 word165 word166 word167 word168 word169 word170 word171 word172 word173 word174 word175 word176 word177 word178 word179 word180 word181 word182 word183 word184 word185 word186 word187 word188 word189 word190 word191 word192 word193 word194 word195 word196 word197 word198 word199 word200 word201 word202 word203 word204 word205 word206 word207 word208 word209 word210 word211 word212 word213 word214 word215 word216 word217 word218 word219 word220 word221 word222 word223 word224 word225 word226 word227 word228 word229 word230 word231 word232 word233 word234 word235 word236 word237 word238 word239 word240 word241 word242 word243 word244 word245 word246 word247 word248 word249 word250 word251 word252 word253 word254 word255 word256 word257 word258 word259 word260 word261 word262 word263 word264 word265 word266 word267 word268 word269 word270 word271 word272 word273 word274 word275 word276 word277 word278 word279 word280 word281 word282 word283 word284 word285 word286 word287 word288 word289 word290 word291 word292 word293 word294 word295 word296 word297 word298 word299 word300 word301 word302 word303 word304 word305 word306 word307 word308 word309 word310 word311 word312 word313 word314 word315 word316 word317 word318 word319 word320 word321 word322 word323 word324 word325 word326 word327 word328 word329 word330 word331 word332 word333 word334 word335 word336 word337 word338 word339 word340 word341 word342 word343 word344 word345 word346 word347 word348 word349 word350 word351 word352 word353 word354 word355 word356 word357 word358 word359 word360 word361 word362 word363 word364 word365 word366 word367 word368 word369 word370 word371 word372 word373 word374 word375 word376 word377 word378 word379 word380 word381 word382 word383 word384 word385 word386 word387 word388 word389 word390 word391 word392 word393 word394 word395 word396 word397 word398 word399"
+     }
+    ]
+   },
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    3362,
+    1048,
+    2828,
+    1049,
+    2828,
+    1050,
+    2828,
+    1051,
+    2828,
+    1052,
+    2828,
+    1053,
+    2828,
+    1054,
+    2828,
+    1055,
+    2828,
+    1056,
+    2828,
+    1057,
+    2828,
+    1585,
+    2828,
+    1787,
+    2828,
+    1690,
+    2828,
+    1990,
+    2828,
+    1963,
+    2828,
+    1821,
+    2828,
+    1941,
+    2828,
+    2098,
+    2828,
+    2023,
+    2828,
+    2130,
+    2828,
+    1806,
+    2828,
+    2466,
+    2828,
+    2251,
+    2828,
+    2362,
+    2828,
+    2147,
+    2828,
+    1964,
+    2828,
+    2499,
+    2828,
+    2454,
+    2828,
+    2443,
+    2828,
+    2660,
+    2828,
+    1895,
+    2828,
+    2815,
+    2828,
+    2622,
+    2828,
+    2086,
+    2828,
+    3096,
+    2828,
+    2697,
+    2828,
+    2934,
+    2828,
+    2984,
+    2828,
+    3019,
+    2828,
+    3545,
+    2828,
+    2295,
+    2828,
+    4338,
+    2828,
+    4100,
+    2828,
+    4476,
+    2828,
+    2951,
+    2828,
+    2666,
+    2828,
+    3876,
+    2828,
+    3763,
+    2828,
+    3331,
+    2828,
+    4002,
+    2828,
+    2057,
+    2828,
+    5702,
+    2828,
+    5692,
+    2828,
+    5977,
+    2828,
+    5890,
+    2828,
+    3248,
+    2828,
+    4440,
+    2828,
+    4802,
+    2828,
+    4650,
+    2828,
+    4909,
+    2828,
+    2385,
+    2828,
+    7159,
+    2828,
+    7017,
+    2828,
+    6902,
+    2828,
+    2883,
+    2828,
+    3753,
+    2828,
+    3556,
+    2828,
+    4929,
+    2828,
+    4670,
+    2828,
+    5294,
+    2828,
+    3546,
+    2828,
+    7686,
+    2828,
+    6952,
+    2828,
+    7951,
+    2828,
+    7640,
+    2828,
+    3439,
+    2828,
+    6382,
+    2828,
+    4210,
+    2828,
+    4390,
+    2828,
+    6100,
+    2828,
+    2749,
+    2828,
+    7531,
+    2828,
+    8061,
+    2828,
+    7938,
+    2828,
+    7615,
+    2828,
+    4110,
+    2828,
+    5927,
+    2828,
+    5620,
+    2828,
+    3736,
+    2828,
+    5784,
+    2828,
+    2813,
+    2828,
+    7925,
+    2828,
+    8037,
+    2828,
+    8218,
+    2828,
+    8325,
+    2828,
+    2882,
+    2828,
+    3205,
+    2828,
+    2751,
+    2828,
+    2457,
+    2828,
+    1967,
+    2828,
+    2270,
+    2828,
+    7910,
+    2828,
+    10430,
+    2828,
+    11980,
+    2828,
+    12223,
+    2828,
+    10830,
+    2828,
+    13303,
+    2828,
+    13547,
+    2828,
+    12580,
+    2828,
+    13446,
+    2828,
+    7745,
+    2828,
+    8113,
+    2828,
+    12001,
+    2828,
+    14433,
+    2828,
+    13961,
+    2828,
+    12508,
+    2828,
+    14866,
+    2828,
+    15180,
+    2828,
+    15024,
+    2828,
+    14376,
+    2828,
+    6103,
+    2828,
+    13546,
+    2828,
+    13685,
+    2828,
+    9768,
+    2828,
+    14385,
+    2828,
+    9584,
+    2828,
+    15151,
+    2828,
+    13425,
+    2828,
+    9947,
+    2828,
+    15612,
+    2828,
+    9877,
+    2828,
+    15117,
+    2828,
+    16252,
+    2828,
+    16832,
+    2828,
+    17715,
+    2828,
+    14062,
+    2828,
+    17813,
+    2828,
+    18305,
+    2828,
+    17229,
+    2828,
+    17817,
+    2828,
+    9911,
+    2828,
+    17787,
+    2828,
+    17294,
+    2828,
+    18740,
+    2828,
+    15222,
+    2828,
+    16607,
+    2828,
+    18848,
+    2828,
+    18302,
+    2828,
+    19115,
+    2828,
+    18335,
+    2828,
+    5673,
+    2828,
+    17486,
+    2828,
+    17183,
+    2828,
+    19102,
+    2828,
+    19540,
+    2828,
+    17359,
+    2828,
+    19265,
+    2828,
+    20212,
+    2828,
+    20109,
+    2828,
+    19286,
+    2828,
+    9583,
+    2828,
+    19502,
+    2828,
+    19086,
+    2828,
+    19667,
+    2828,
+    20418,
+    2828,
+    17353,
+    2828,
+    20027,
+    2828,
+    19757,
+    2828,
+    15192,
+    2828,
+    19630,
+    2828,
+    12817,
+    2828,
+    20255,
+    2828,
+    18792,
+    2828,
+    21294,
+    2828,
+    22037,
+    2828,
+    16468,
+    2828,
+    20618,
+    2828,
+    21505,
+    2828,
+    21702,
+    2828,
+    21400,
+    2828,
+    7912,
+    2828,
+    21054,
+    2828,
+    21527,
+    2828,
+    22261,
+    2828,
+    22490,
+    2828,
+    19237,
+    2828,
+    23281,
+    2828,
+    23237,
+    2828,
+    21749,
+    2828,
+    21792,
+    2828,
+    14167,
+    2828,
+    21604,
+    2828,
+    14466,
+    2828,
+    23207,
+    2828,
+    23412,
+    2828,
+    19996,
+    2828,
+    21614,
+    2828,
+    23285,
+    2828,
+    18300,
+    2828,
+    18509,
+    2828,
+    3280,
+    2828,
+    11232,
+    2828,
+    14973,
+    2828,
+    18505,
+    2828,
+    17664,
+    2828,
+    18359,
+    2828,
+    19860,
+    2828,
+    21196,
+    2828,
+    20487,
+    2828,
+    22639,
+    2828,
+    12573,
+    2828,
+    17995,
+    2828,
+    18350,
+    2828,
+    20759,
+    2828,
+    22536,
+    2828,
+    18890,
+    2828,
+    20523,
+    2828,
+    22874,
+    2828,
+    23528,
+    2828,
+    23498,
+    2828,
+    10838,
+    2828,
+    19632,
+    2828,
+    14497,
+    2828,
+    21520,
+    2828,
+    20590,
+    2828,
+    16916,
+    2828,
+    23683,
+    2828,
+    24896,
+    2828,
+    23843,
+    2828,
+    24012,
+    2828,
+    13144,
+    2828,
+    20482,
+    2828,
+    21207,
+    2828,
+    22271,
+    2828,
+    16557,
+    2828,
+    20043,
+    2828,
+    24885,
+    2828,
+    26166,
+    2828,
+    25197,
+    2828,
+    25621,
+    2828,
+    11323,
+    2828,
+    23941,
+    2828,
+    24343,
+    2828,
+    24781,
+    2828,
+    24074,
+    2828,
+    22175,
+    2828,
+    26223,
+    2828,
+    25294,
+    2828,
+    24848,
+    2828,
+    23540,
+    2828,
+    6645,
+    2828,
+    23197,
+    2828,
+    22686,
+    2828,
+    24759,
+    2828,
+    23810,
+    2828,
+    9375,
+    2828,
+    10996,
+    2828,
+    25539,
+    2828,
+    27957,
+    2828,
+    22944,
+    2828,
+    16433,
+    2828,
+    21928,
+    2828,
+    26005,
+    2828,
+    27685,
+    2828,
+    22663,
+    2828,
+    23535,
+    2828,
+    23766,
+    2828,
+    28618,
+    2828,
+    28104,
+    2828,
+    27557,
+    2828,
+    17095,
+    2828,
+    28239,
+    2828,
+    23799,
+    2828,
+    26648,
+    2828,
+    27512,
+    2828,
+    22164,
+    2828,
+    28544,
+    2828,
+    29520,
+    2828,
+    24915,
+    2828,
+    28894,
+    2828,
+    14704,
+    2828,
+    29021,
+    2828,
+    28426,
+    2828,
+    29788,
+    2828,
+    29744,
+    2828,
+    25575,
+    2828,
+    29451,
+    2828,
+    28919,
+    2828,
+    27154,
+    2828,
+    27997,
+    2828,
+    20074,
+    2828,
+    27363,
+    2828,
+    27707,
+    2828,
+    28297,
+    2828,
+    26440,
+    2828,
+    26312,
+    2828,
+    27663,
+    2828,
+    28277,
+    2828,
+    28759,
+    2828,
+    22739,
+    2828,
+    4542,
+    2828,
+    17309,
+    2828,
+    20621,
+    2828,
+    22407,
+    2828,
+    19267,
+    2828,
+    22015,
+    2828,
+    19518,
+    2828,
+    25613,
+    2828,
+    23968,
+    2828,
+    28087,
+    2828,
+    18287,
+    2828,
+    22080,
+    2828,
+    21910,
+    2828,
+    24632,
+    2828,
+    26649,
+    2828,
+    22649,
+    2828,
+    23999,
+    2828,
+    27524,
+    2828,
+    28467,
+    2828,
+    28166,
+    2828,
+    14242,
+    2828,
+    21588,
+    2828,
+    27534,
+    2828,
+    26884,
+    2828,
+    23902,
+    2828,
+    22957,
+    2828,
+    29387,
+    2828,
+    30691,
+    2828,
+    29422,
+    2828,
+    29949,
+    2828,
+    18007,
+    2828,
+    25708,
+    2828,
+    26615,
+    2828,
+    4129,
+    2828,
+    29624,
+    2828,
+    26371,
+    2828,
+    28603,
+    2828,
+    29616,
+    2828,
+    30574,
+    2828,
+    29261,
+    2828,
+    19124,
+    2828,
+    29855,
+    2828,
+    30584,
+    2828,
+    27608,
+    2828,
+    29452,
+    2828,
+    20500,
+    2828,
+    32419,
+    2828,
+    32227,
+    2828,
+    32495,
+    2828,
+    30968,
+    2828,
+    11220,
+    2828,
+    27146,
+    2828,
+    29334,
+    2828,
+    29825,
+    2828,
+    31801,
+    2828,
+    27563,
+    2828,
+    31585,
+    2828,
+    32137,
+    2828,
+    33377,
+    2828,
+    32074,
+    2828,
+    10845,
+    2828,
+    29442,
+    2828,
+    32790,
+    2828,
+    28757,
+    2828,
+    32899,
+    2828,
+    16878,
+    2828,
+    31486,
+    2828,
+    34282,
+    2828,
+    30617,
+    2828,
+    33619,
+    2828,
+    22685,
+    2828,
+    32071,
+    2828,
+    32757,
+    2828,
+    32520,
+    2828,
+    32125,
+    2828,
+    21184,
+    2828,
+    32270,
+    2828,
+    32741,
+    2828,
+    24548,
+    2828,
+    31996,
+    2828,
+    18620,
+    2828,
+    26562,
+    2828,
+    35293,
+    2828,
+    33368,
+    2828,
+    21667,
+    2828,
+    30237,
+    2828,
+    29769,
+    2828,
+    35001,
+    2828,
+    31658,
+    2828,
+    32266,
+    2828,
+    23065,
+    2828,
+    32536,
+    2828,
+    32218,
+    2828,
+    31703,
+    2828,
+    31650,
+    2828,
+    30079,
+    2828,
+    32104,
+    2828,
+    33431,
+    2828,
+    30569,
+    2828,
+    27384,
+    4
+   ]
+  }
+ ]
+}
