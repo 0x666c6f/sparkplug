@@ -16,6 +16,9 @@ pub mod ffi;
 #[cfg(feature = "cuda")]
 pub mod shadow;
 
+// M2 (additive): step graphs and the levers L1–L4. docs/M2_STEPGRAPH_NOTES.md.
+pub mod step_graph;
+
 /// Whether this build links the CUDA kernels.
 pub const fn compiled_with_cuda() -> bool {
     cfg!(feature = "cuda")
