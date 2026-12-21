@@ -19,6 +19,10 @@ struct SpkRt {
   /* 16 bytes of device memory for the streaming probe's result. Host-mapped (pinned) memory is
    * unsuitable: a device atomic on it costs ~0.4 µs on the GB10 (M0_NOTES.md §4). */
   unsigned long long* probe_out;
+  /* K14's greedy pre-pass (k14_sample.cu): one pick of 8 bytes per slice of a row, at most
+   * SPK_PICK_PARTS slices for each of SPK_PICK_ROWS rows. Device memory; only K14 launches on
+   * rt->stream touch it, one after the other. */
+  void*        pick_parts;
   char         err[512];
   /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
   int          tracing, trace_n;
@@ -31,6 +35,9 @@ struct SpkRt {
     double seconds;
   } trace[64];
 };
+
+#define SPK_PICK_PARTS 64
+#define SPK_PICK_ROWS 8
 
 /* Records a formatted message in rt->err and returns `st` (rt may be NULL). */
 SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) __attribute__((format(printf, 3, 4)));

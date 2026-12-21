@@ -3,7 +3,8 @@
  *
  * One block. Per row a greedy pick (full logits, or the candidates of the head screen); at a
  * temperature above 0 then the draw of sampler::draw over the tokens `min_p` keeps; finally one
- * thread advances the step control block.
+ * thread advances the step control block. Over full logits a pre-pass on every SM makes the
+ * greedy pick first (`k_pick_parts`): a row of 262144 logits was 39 µs in the one block.
  *
  * The draw is the reference's bit for bit, not approximately:
  *
@@ -93,11 +94,38 @@ struct Draw {
   uint64_t seed;
 };
 
+/* ---- the greedy pre-pass ------------------------------------------------------------------------- */
+
+/* Block (b, r) picks among slice b of row r of the logits, `per` logits a slice, and leaves the pick
+ * in out[r · SPK_PICK_PARTS + b] (an empty slice leaves pick_none). Folding a row's slices in
+ * K14's block (`parts_pick`) gives the pick of block_pick over the whole row: pick_better orders
+ * the non-NaN candidates totally, and the NaN-first rule is applied after the fold. */
+__global__ void __launch_bounds__(1024) k_pick_parts(const float* logits, uint32_t vocab, uint32_t per, Pick* out) {
+  spk_pdl_entry();
+  __shared__ Pick red[32];
+  const float* row = logits + (uint64_t)blockIdx.y * vocab;
+  const uint32_t lo = blockIdx.x * per;
+  const uint32_t hi = lo >= vocab ? lo : (per < vocab - lo ? lo + per : vocab);
+  Pick best = pick_none();
+#pragma unroll 4
+  for (uint32_t i = lo + threadIdx.x; i < hi; i += blockDim.x) best = pick_better(best, Pick{row[i], i});
+  best = block_fold_pick(best, red);
+  if (threadIdx.x == 0) out[blockIdx.y * SPK_PICK_PARTS + blockIdx.x] = best;
+}
+
+/* A row's pick from its `n_parts` pre-pass picks; every thread of the block calls it (barriers). */
+__device__ __forceinline__ Pick parts_pick(const float* lg, const Pick* parts, uint32_t n_parts, Pick* red) {
+  Pick best = pick_none();
+  for (uint32_t i = threadIdx.x; i < n_parts; i += blockDim.x) best = pick_better(best, parts[i]);
+  return pick_or_first(block_fold_pick(best, red), Pick{lg[0], 0u});
+}
+
 /* The sample of one row; every thread of the block calls it (barriers). Returns false when the
- * row keeps more than `d.keep_max` tokens. `*out` is written by thread 0. */
-__device__ __forceinline__ bool sample_row(const float* lg, const uint32_t* ids, uint32_t n, const Draw& d, uint64_t position, uint32_t* out, Pick* red,
-                                           uint32_t* count, uint32_t* kid, float* klg, uint32_t* sid, double* sw) {
-  const Pick best = block_pick(lg, ids, n, red);
+ * row keeps more than `d.keep_max` tokens. `*out` is written by thread 0. `parts` (or NULL): the
+ * row's picks of the pre-pass, over full logits. */
+__device__ __forceinline__ bool sample_row(const float* lg, const uint32_t* ids, uint32_t n, const Pick* parts, uint32_t n_parts, const Draw& d, uint64_t position,
+                                           uint32_t* out, Pick* red, uint32_t* count, uint32_t* kid, float* klg, uint32_t* sid, double* sw) {
+  const Pick best = parts ? parts_pick(lg, parts, n_parts, red) : block_pick(lg, ids, n, red);
   if (d.temperature == 0.0f) {
     if (threadIdx.x == 0) *out = best.id;
     return true;
@@ -176,7 +204,8 @@ __device__ __forceinline__ bool sample_row(const float* lg, const uint32_t* ids,
 }
 
 __global__ void __launch_bounds__(1024) k_sample_verify(SpkStepCtl* ctl, const uint32_t* cand_ids, const float* cand_logits, const float* logits, uint32_t* sampled,
-                                                        uint32_t ops, uint32_t rows, uint32_t cap, uint32_t vocab, uint32_t ring_entries) {
+                                                        uint32_t ops, uint32_t rows, uint32_t cap, uint32_t vocab, uint32_t ring_entries, const Pick* parts,
+                                                        uint32_t n_parts) {
   spk_pdl_entry();
   __shared__ Pick red[32];
   __shared__ uint32_t count;
@@ -204,7 +233,8 @@ __global__ void __launch_bounds__(1024) k_sample_verify(SpkStepCtl* ctl, const u
       const float* lg = cand_ids ? cand_logits + (uint64_t)r * cap : logits + (uint64_t)r * vocab;
       const uint32_t* ids = cand_ids ? cand_ids + (uint64_t)r * cap : nullptr;
       const uint32_t n = cand_ids ? ctl->cand_count[r] : vocab;
-      if (!sample_row(lg, ids, n, d, position + r + 1u, sampled + r, red, &count, kid, klg, sid, sw)) overflow = SPK_CTL_SCREEN_OVERFLOW;
+      const Pick* row_parts = parts ? parts + (uint64_t)r * SPK_PICK_PARTS : nullptr;
+      if (!sample_row(lg, ids, n, row_parts, n_parts, d, position + r + 1u, sampled + r, red, &count, kid, klg, sid, sw)) overflow = SPK_CTL_SCREEN_OVERFLOW;
     }
   }
   __syncthreads();
@@ -267,7 +297,20 @@ extern "C" SpkStatus spk_k_sample_verify(SpkRt* rt, const SpkSampleArgs* a) {
   if (a->ops & SPK_SV_SAMPLE) {
     SPK_REQUIRE(rt, a->cand_ids ? a->cand_logits != nullptr : (a->logits != nullptr && a->vocab > 0), "K14: no candidates to sample from");
   }
-  spk_launch(rt, k_sample_verify, 1, 1024, 0, a->ctl, a->cand_ids, a->cand_logits, (const float*)a->logits, a->sampled, a->ops, a->rows, a->cap, a->vocab, a->ring_entries);
+  static_assert(SPK_PICK_ROWS >= 8, "a window of 8 rows");
+  const bool pre = (a->ops & SPK_SV_SAMPLE) && !a->cand_ids;
+  uint32_t n_parts = 0;
+  if (pre) {
+    /* Slices of 4096 logits or more, about one block per SM over the window. */
+    const uint32_t by_size = (a->vocab + 4095u) / 4096u, by_sm = ((uint32_t)rt->sm_count + a->rows - 1u) / a->rows;
+    n_parts = by_size < by_sm ? by_size : by_sm;
+    n_parts = n_parts < SPK_PICK_PARTS ? (n_parts > 0u ? n_parts : 1u) : SPK_PICK_PARTS;
+    const uint32_t per = (a->vocab + n_parts - 1u) / n_parts;
+    spk_launch(rt, k_pick_parts, dim3(n_parts, a->rows), 1024, 0, (const float*)a->logits, a->vocab, per, (Pick*)rt->pick_parts);
+    SPK_TRY(spk_launched(rt, "K14 pick_parts"));
+  }
+  spk_launch(rt, k_sample_verify, 1, 1024, 0, a->ctl, a->cand_ids, a->cand_logits, (const float*)a->logits, a->sampled, a->ops, a->rows, a->cap, a->vocab, a->ring_entries,
+             pre ? (const Pick*)rt->pick_parts : (const Pick*)nullptr, n_parts);
   return spk_launched(rt, "K14 sample_verify");
 }
 
