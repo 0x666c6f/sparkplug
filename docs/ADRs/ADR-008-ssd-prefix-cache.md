@@ -150,7 +150,11 @@ the number of snapshot frames, CRC32C) followed by frames. A frame is one transa
 transaction number, the next free `seq` and segment id, CRC32C over all of it — holding operations: `Put`
 (kind, key, parent, position, seq, segment, offset, lengths, LRU tick), `Del` (kind, key, and the
 location to punch), `Touch` (key, tick). A frame is valid or it is not; there is no partially applied
-transaction. A new generation is written as `MANIFEST-<n>.tmp` (a snapshot of the live index),
+transaction. The snapshot's frames are contiguous; every frame appended after them starts on a 4,096 B
+boundary, after zeros, so that an append never rewrites a block holding an acknowledged frame — a drive
+that tears the block it is writing when the power goes cannot take a committed transaction with it (the
+crash matrix, G-K2, found this: with frames packed, a noisy tear of the shared block lost one). The
+price is one block per transaction until the next rewrite. A new generation is written as `MANIFEST-<n>.tmp` (a snapshot of the live index),
 `fdatasync`, `rename`, `fsync` of the directory, and only then is the previous generation unlinked.
 
 ### The commit protocol

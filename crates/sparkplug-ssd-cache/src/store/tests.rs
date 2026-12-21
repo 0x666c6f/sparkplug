@@ -1,0 +1,847 @@
+//! The store on the simulated filesystem: what it keeps, what it evicts, what it refuses, and
+//! what it does when the drive lies or fails. Crash recovery has its own matrix in
+//! `tests/crash_matrix.rs`.
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::*;
+use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE};
+use crate::key::chain;
+use crate::sim::{Fault, OpKind, SimFs};
+use crate::testing::{audit, exact, fill_payload, prompt, restore, spill, Collected};
+use crate::NamespaceBuilder;
+
+const STRIDE: u64 = 8;
+/// One layer of 24 + 8 B per position: a KV strip of 256 B (and 32 B of ids), one block stored.
+const STRIP: u64 = 4096;
+/// A GDP state of 5,000 B: two blocks stored.
+const CKPT: u64 = 8192;
+/// Four KV strips and their GDP checkpoint.
+const PATH: u64 = 4 * STRIP + CKPT;
+
+fn ns(tag: &str) -> Namespace {
+    NamespaceBuilder::new([3; 16], 1, 1).geometry(1, 24, 8, 5000, STRIDE as u32).label("test", tag).build().unwrap()
+}
+
+fn cfg(budget: u64) -> SsdCacheConfig {
+    SsdCacheConfig {
+        budget_bytes: budget,
+        min_free_bytes: 0,
+        segment_bytes: 64 << 10,
+        chunk_bytes: 32 << 10,
+        chunks: 2,
+        read_buffer_bytes: 16 << 10,
+        hash_threads: 1,
+        // Appended frames each start a block: rewritten as soon as it is mostly history, the
+        // manifest stays within the few kilobytes of headroom the budgets below leave it.
+        manifest_slack_bytes: 0,
+        io: IoMode::Auto,
+        observer: None,
+    }
+}
+
+struct Rig {
+    sim: SimFs,
+    root: PathBuf,
+    ns: Namespace,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Rig { sim: SimFs::new(), root: PathBuf::from("/ssd"), ns: ns("a") }
+    }
+
+    fn try_open(&self, cfg: SsdCacheConfig) -> Result<(SsdPrefixCache, OpenReport), SsdCacheError> {
+        SsdPrefixCache::open_on(Arc::new(self.sim.clone()), &self.root, &self.ns, cfg)
+    }
+
+    fn open(&self, cfg: SsdCacheConfig) -> (SsdPrefixCache, OpenReport) {
+        self.try_open(cfg).unwrap()
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.root.join(self.ns.dir_name())
+    }
+
+    /// Storage the log segments of this namespace occupy.
+    fn log_bytes(&self) -> u64 {
+        self.sim.list(&self.dir()).unwrap().iter().filter(|e| e.name.starts_with("seg-")).map(|e| e.allocated).sum()
+    }
+
+    fn segment_path(&self, loc: &Loc) -> PathBuf {
+        self.dir().join(segment_file_name(loc.segment))
+    }
+
+    /// Changes bytes of a log segment behind the store's back.
+    fn damage(&self, loc: &Loc, edit: impl FnOnce(&mut [u8])) {
+        let path = self.segment_path(loc);
+        let mut bytes = self.sim.read_file(&path).unwrap();
+        edit(&mut bytes[loc.offset as usize..loc.end() as usize]);
+        self.sim.overwrite(&path, bytes);
+    }
+}
+
+const WAIT: Duration = Duration::from_secs(30);
+
+/// A prompt of `strips` whole strips and a tail.
+fn path(seed: u64, strips: u64) -> Vec<u32> {
+    prompt(seed, (strips * STRIDE) as usize + 3)
+}
+
+fn entry(cache: &SsdPrefixCache, kind: Kind, position: u64) -> Entry {
+    let all: Vec<Entry> = cache.entries().into_iter().filter(|e| e.kind == kind && e.position == position).collect();
+    assert_eq!(all.len(), 1, "exactly one {} at {position}", kind.name());
+    all[0].clone()
+}
+
+/// The deepest restore of `tokens` from nothing, checked byte for byte; `None` on a miss.
+fn restored(cache: &SsdPrefixCache, tokens: &[u32]) -> Option<u64> {
+    let (position, got) = restore(cache, tokens, 0, tokens.len() as u64 - 1, STRIDE)?.unwrap();
+    exact(cache, tokens, 0, position, &got).unwrap();
+    Some(position)
+}
+
+/// One record of a hand-made transaction.
+struct Raw {
+    kind: Kind,
+    key: Key,
+    parent: Key,
+    position: u64,
+    tokens: Vec<u32>,
+}
+
+/// Sends one transaction made of exactly `records`, bypassing the driver's planning.
+fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) {
+    let mut txn = cache.begin(parent).unwrap();
+    let mut chunk = cache.chunk().unwrap();
+    for r in records {
+        let payload = chunk.push(r.kind, r.key, r.parent, r.position).unwrap();
+        fill_payload(r.kind, &r.key, &r.tokens, payload);
+    }
+    txn.submit(chunk);
+    txn.commit();
+    assert!(cache.flush(WAIT));
+}
+
+/// The records of the first `strips` strips of `tokens`, and optionally the GDP checkpoint at their end.
+fn raw_path(cache: &SsdPrefixCache, tokens: &[u32], strips: usize, checkpoint: bool) -> Vec<Raw> {
+    let keys: Vec<Key> = chain(cache.root(), tokens, STRIDE as usize).collect();
+    let above = |i: usize| if i == 0 { cache.root() } else { keys[i - 1] };
+    let s = STRIDE as usize;
+    let mut out: Vec<Raw> = (0..strips)
+        .map(|i| Raw { kind: Kind::Kv, key: keys[i], parent: above(i), position: ((i + 1) * s) as u64, tokens: tokens[i * s..(i + 1) * s].to_vec() })
+        .collect();
+    if checkpoint {
+        out.push(Raw { kind: Kind::Checkpoint, key: keys[strips - 1], parent: above(strips - 1), position: (strips * s) as u64, tokens: vec![] });
+    }
+    out
+}
+
+#[test]
+fn a_spilled_path_restores_byte_for_byte_and_survives_a_reopen() {
+    let rig = Rig::new();
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!((report.replayed_generation, report.generation, report.strips), (None, 1, 0));
+    let tokens = path(1, 20);
+    assert_eq!(spill(&cache, &tokens, &[64, 160]), 2);
+    let s = cache.stats();
+    assert_eq!((s.spilled_strips, s.spilled_checkpoints, s.txns_committed, s.txns_aborted), (20, 2, 2, 0));
+    assert_eq!((s.live_strips, s.live_checkpoints, s.live_bytes), (20, 2, 20 * STRIP + 2 * CKPT));
+    assert_eq!(s.spilled_bytes, s.live_bytes);
+    assert_eq!(rig.log_bytes(), s.live_bytes, "the log holds the live records and nothing else");
+
+    // Another prompt is a miss; this one restores to its deepest restore point.
+    assert!(restore(&cache, &path(2, 20), 0, 162, STRIDE).is_none());
+    let (position, got) = restore(&cache, &tokens, 0, 162, STRIDE).unwrap().unwrap();
+    assert_eq!(position, 160);
+    exact(&cache, &tokens, 0, 160, &got).unwrap();
+    // With state up to 64 already in the slot, only the strips above it are read.
+    let (position, got) = restore(&cache, &tokens, 64, 162, STRIDE).unwrap().unwrap();
+    assert_eq!((position, got.strips.len()), (160, 12));
+    exact(&cache, &tokens, 64, 160, &got).unwrap();
+    // The limit is the last position a restore may resume at.
+    assert_eq!(restore(&cache, &tokens, 0, 159, STRIDE).unwrap().unwrap().0, 64);
+    // A restore that gains too little is not worth its reads.
+    assert!(restore(&cache, &tokens, 64, 162, 128).is_none());
+    assert!(restore(&cache, &tokens, 160, 162, STRIDE).is_none());
+    // A prompt that leaves the path after 100 tokens restores from the last restore point before that.
+    let mut other = tokens.clone();
+    other[100] ^= 1;
+    let (position, got) = restore(&cache, &other, 0, 162, STRIDE).unwrap().unwrap();
+    assert_eq!(position, 64);
+    exact(&cache, &other, 0, 64, &got).unwrap();
+    let s = cache.stats();
+    assert_eq!((s.lookups, s.lookup_hits, s.restores, s.restore_failures), (7, 4, 4, 0));
+    assert_eq!(audit(&cache).unwrap(), 22);
+    let generation = cache.stats().manifest_generation;
+    drop(cache);
+
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!((report.replayed_generation, report.generation, report.torn_tail), (Some(generation), generation + 1, false));
+    assert_eq!((report.strips, report.checkpoints, report.dropped_records, report.orphan_segments), (20, 2, 0, 0));
+    assert_eq!(restored(&cache, &tokens), Some(160));
+    assert_eq!(audit(&cache).unwrap(), 22);
+    assert!(!rig.sim.list(&rig.dir()).unwrap().iter().any(|e| e.name == manifest_file_name(generation)), "the replayed generation is removed");
+}
+
+#[test]
+fn what_is_already_there_is_not_spilled_again() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 10);
+    assert_eq!(spill(&cache, &tokens, &[40, 80]), 2);
+    assert_eq!(spill(&cache, &tokens, &[40, 80]), 0, "every node and both GDP checkpoints are present");
+    // A new restore point on an existing path costs one GDP checkpoint and no KV strip.
+    assert_eq!(spill(&cache, &tokens, &[40, 64, 80]), 1);
+    let s = cache.stats();
+    assert_eq!((s.spilled_strips, s.spilled_checkpoints), (10, 3));
+    // A branch shares the strips it has in common.
+    let mut branch = tokens.clone();
+    branch[50] ^= 1;
+    assert_eq!(spill(&cache, &branch, &[80]), 1);
+    let s = cache.stats();
+    assert_eq!((s.spilled_strips, s.live_strips, s.live_checkpoints), (14, 14, 4), "six strips are shared, four are new");
+    assert_eq!(restored(&cache, &branch), Some(80));
+    assert_eq!(restored(&cache, &tokens), Some(80));
+
+    // A transaction that carries what the index already holds adds nothing and keeps no bytes.
+    let before = rig.log_bytes();
+    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 5, true));
+    let s = cache.stats();
+    assert_eq!((s.duplicate_records, s.live_strips, s.live_checkpoints, s.txns_aborted), (6, 14, 4, 0));
+    assert_eq!(rig.log_bytes(), before);
+    // One that brings one new GDP checkpoint among duplicates commits just that.
+    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 3, true));
+    let s = cache.stats();
+    assert_eq!((s.duplicate_records, s.live_strips, s.live_checkpoints), (9, 14, 5));
+    assert_eq!(rig.log_bytes(), before + CKPT);
+    assert_eq!(audit(&cache).unwrap(), 19);
+}
+
+#[test]
+fn a_transaction_that_would_break_the_tree_is_discarded_whole() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 6);
+    let keys: Vec<Key> = chain(cache.root(), &tokens, STRIDE as usize).collect();
+
+    // KV strips that end in no GDP checkpoint lead nowhere.
+    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, false));
+    // A parent that is not in the index.
+    let mut records = raw_path(&cache, &tokens, 4, true);
+    raw_txn(&cache, keys[1], &records.split_off(2));
+    // A strip at the wrong position.
+    let mut records = raw_path(&cache, &tokens, 4, true);
+    records[2].position += STRIDE;
+    raw_txn(&cache, cache.root(), &records);
+    // A GDP checkpoint at a position that is not its node's.
+    let mut records = raw_path(&cache, &tokens, 4, true);
+    records[4].position -= STRIDE;
+    raw_txn(&cache, cache.root(), &records);
+    // A GDP checkpoint on a node nobody has.
+    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true)[4..]);
+    // A hole in the path.
+    let mut records = raw_path(&cache, &tokens, 4, true);
+    records.remove(1);
+    raw_txn(&cache, cache.root(), &records);
+
+    let s = cache.stats();
+    assert_eq!((s.txns_committed, s.txns_aborted, s.live_bytes), (0, 6, 0));
+    assert!(cache.entries().is_empty());
+    assert_eq!(rig.log_bytes(), 0, "what was written for them went back to the filesystem");
+    cache.check().unwrap();
+    // The same records in order are fine.
+    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true));
+    assert_eq!(restored(&cache, &tokens), Some(32));
+}
+
+#[test]
+fn an_abandoned_transaction_leaves_no_bytes() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 4);
+    let mut txn = cache.begin(cache.root()).unwrap();
+    let mut chunk = cache.chunk().unwrap();
+    for r in raw_path(&cache, &tokens, 4, true) {
+        fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    }
+    txn.submit(chunk);
+    assert!(cache.flush(WAIT));
+    assert_eq!(rig.log_bytes(), PATH, "written, named by nothing");
+    assert!(cache.entries().is_empty(), "and invisible");
+    drop(txn);
+    assert!(cache.flush(WAIT));
+    let s = cache.stats();
+    assert_eq!((s.txns_aborted, s.txns_committed, rig.log_bytes()), (1, 0, 0));
+    // A transaction whose owner vanished without a word is discarded by the next one.
+    let mut txn = cache.begin(cache.root()).unwrap();
+    let mut chunk = cache.chunk().unwrap();
+    let r = &raw_path(&cache, &tokens, 1, false)[0];
+    fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    txn.submit(chunk);
+    std::mem::forget(txn);
+    assert_eq!(spill(&cache, &tokens, &[32]), 1);
+    assert_eq!((cache.stats().txns_aborted, rig.log_bytes()), (2, PATH));
+    assert_eq!(restored(&cache, &tokens), Some(32));
+}
+
+#[test]
+fn eviction_takes_the_least_recently_used_restore_point() {
+    let rig = Rig::new();
+    let budget = 3 * PATH + 8192;
+    let (cache, _) = rig.open(cfg(budget));
+    let (a, b, c, d, e) = (path(1, 4), path(2, 4), path(3, 4), path(4, 4), path(5, 4));
+    for p in [&a, &b, &c] {
+        assert_eq!(spill(&cache, p, &[32]), 1);
+    }
+    assert_eq!(cache.stats().evicted_checkpoints, 0);
+    // Using `a` makes `b` the oldest.
+    assert_eq!(restored(&cache, &a), Some(32));
+    assert_eq!(spill(&cache, &d, &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.evicted_strips, s.evicted_bytes), (1, 4, PATH));
+    assert_eq!(restored(&cache, &b), None);
+    assert_eq!(spill(&cache, &e, &[32]), 1);
+    assert_eq!(restored(&cache, &c), None, "`c` was older than the restored `a`");
+    for p in [&a, &d, &e] {
+        assert_eq!(restored(&cache, p), Some(32));
+    }
+    let s = cache.stats();
+    assert_eq!((s.live_bytes, s.evicted_checkpoints, s.txns_committed), (3 * PATH, 2, 5));
+    assert!(s.live_bytes + s.manifest_bytes <= budget);
+    assert_eq!(rig.log_bytes(), 3 * PATH, "evicted records were punched out of the log");
+    assert_eq!(audit(&cache).unwrap(), 15);
+}
+
+#[test]
+fn evicting_a_restore_point_keeps_the_strips_another_one_needs() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(65_536));
+    let one = path(1, 6);
+    let mut two = one.clone();
+    two[35] ^= 1; // leaves the path inside the fifth strip
+    assert_eq!(spill(&cache, &one, &[48]), 1);
+    assert_eq!(spill(&cache, &two, &[48]), 1);
+    assert_eq!(cache.stats().live_bytes, 8 * STRIP + 2 * CKPT);
+    // Room for a third path means the oldest restore point goes: its GDP checkpoint and the two
+    // strips only it needed. The four shared strips stay.
+    assert_eq!(spill(&cache, &path(3, 4), &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.evicted_strips), (1, 2));
+    assert_eq!(restored(&cache, &two), Some(48));
+    assert_eq!(restored(&cache, &one), None, "four of its strips are there, but no restore point");
+    assert_eq!(cache.present(&chain(cache.root(), &one, STRIDE as usize).collect::<Vec<_>>()), 4);
+    assert_eq!(audit(&cache).unwrap(), 6 + 1 + 4 + 1);
+}
+
+#[test]
+fn a_restore_point_in_use_is_never_evicted() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(2 * PATH + 8192));
+    let (a, b, c, d) = (path(1, 4), path(2, 4), path(3, 4), path(4, 4));
+    spill(&cache, &a, &[32]);
+    spill(&cache, &b, &[32]);
+    let held = cache.find(&a, 0, 34, STRIDE).unwrap();
+    assert_eq!((held.position(), held.from(), held.bytes()), (32, 0, PATH));
+    // `b` is used after `a`: `a` is now the oldest, and a restore holds it.
+    assert_eq!(restored(&cache, &b), Some(32));
+    assert_eq!(spill(&cache, &c, &[32]), 1);
+    assert_eq!(restored(&cache, &b), None, "the unpinned one went instead");
+    let mut sink = Collected::default();
+    held.run(&a, &mut sink).unwrap();
+    exact(&cache, &a, 0, 32, &sink).unwrap();
+    // Released, it is the oldest again.
+    assert_eq!(spill(&cache, &d, &[32]), 1);
+    assert_eq!(restored(&cache, &a), None);
+    assert_eq!(restored(&cache, &c), Some(32));
+    assert_eq!(restored(&cache, &d), Some(32));
+    assert_eq!(audit(&cache).unwrap(), 10);
+}
+
+#[test]
+fn a_path_larger_than_the_budget_is_refused_and_leaves_nothing() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(40_000));
+    assert!(cache.fits_path(32) && !cache.fits_path(96));
+    let small = path(1, 4);
+    spill(&cache, &small, &[32]);
+    // Twelve strips and a GDP checkpoint are 57,344 B: more than everything the budget allows.
+    assert_eq!(spill(&cache, &path(2, 12), &[96]), 1);
+    let s = cache.stats();
+    assert_eq!((s.txns_refused, s.txns_committed, s.live_bytes), (1, 1, 0), "making room evicted what was there, and it still did not fit");
+    assert_eq!(rig.log_bytes(), 0);
+    assert!(cache.entries().is_empty());
+    cache.check().unwrap();
+    assert_eq!(spill(&cache, &small, &[32]), 1, "the store still works");
+    assert_eq!(restored(&cache, &small), Some(32));
+}
+
+#[test]
+fn the_free_space_reserve_comes_before_the_budget() {
+    let rig = Rig::new();
+    let mut config = cfg(1 << 20);
+    config.min_free_bytes = 100_000;
+    rig.sim.set_capacity(200_000);
+    let (cache, _) = rig.open(config);
+    let (a, b, c) = (path(1, 4), path(2, 4), path(3, 4));
+    assert_eq!(spill(&cache, &a, &[32]), 1);
+    assert_eq!(restored(&cache, &a), Some(32));
+    // The filesystem fills up for other reasons: the next spill has to give storage back first.
+    rig.sim.set_capacity(150_000);
+    assert_eq!(spill(&cache, &b, &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.live_bytes), (1, PATH));
+    assert_eq!((restored(&cache, &a), restored(&cache, &b)), (None, Some(32)));
+    // And when giving everything back is not enough, nothing is written.
+    rig.sim.set_capacity(120_000);
+    assert_eq!(spill(&cache, &c, &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.txns_refused, s.live_bytes, rig.log_bytes()), (1, 0, 0));
+    assert!(!s.writes_disabled, "a full filesystem is not a failed drive");
+}
+
+#[test]
+fn a_damaged_kv_strip_is_a_miss_and_takes_what_hangs_below_it() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 6);
+    spill(&cache, &tokens, &[24, 48]);
+    // One flipped bit in the state bytes of the fifth strip.
+    rig.damage(&entry(&cache, Kind::Kv, 40).loc, |rec| rec[RECORD_HEADER_BYTES + 100] ^= 0x10);
+    let err = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap_err();
+    assert_eq!(err, RestoreError::Corrupt { kind: Kind::Kv, position: 40, error: RecordError::Payload });
+    assert!(cache.flush(WAIT));
+    let s = cache.stats();
+    assert_eq!((s.corrupt_records, s.restore_failures, s.restores), (1, 1, 0));
+    // Strips 40 and 48 and the GDP checkpoint at 48 are gone, and with them strip 32, which led nowhere else.
+    assert_eq!((s.live_strips, s.live_checkpoints), (3, 1));
+    assert_eq!(rig.log_bytes(), 3 * STRIP + CKPT);
+    assert_eq!(restored(&cache, &tokens), Some(24));
+    // The next spill of the same path puts it back.
+    assert_eq!(spill(&cache, &tokens, &[48]), 1);
+    assert_eq!(restored(&cache, &tokens), Some(48));
+    assert_eq!(audit(&cache).unwrap(), 8);
+}
+
+#[test]
+fn a_damaged_gdp_checkpoint_is_dropped_alone() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 6);
+    spill(&cache, &tokens, &[24, 48]);
+    // The checkpoint at 24 reads as zeros, as if a hole had been punched under it. Nobody notices
+    // while restores go to 48: its bytes are not read.
+    rig.damage(&entry(&cache, Kind::Checkpoint, 24).loc, |rec| rec.fill(0));
+    assert_eq!(restored(&cache, &tokens), Some(48));
+    let err = restore(&cache, &tokens, 0, 30, STRIDE).unwrap().unwrap_err();
+    assert!(matches!(err, RestoreError::Corrupt { kind: Kind::Checkpoint, position: 24, .. }), "{err:?}");
+    assert!(cache.flush(WAIT));
+    let s = cache.stats();
+    assert_eq!((s.corrupt_records, s.live_strips, s.live_checkpoints), (1, 6, 1), "the node stays: the restore point at 48 needs its strip");
+    assert!(restore(&cache, &tokens, 0, 30, STRIDE).is_none());
+    assert_eq!(restored(&cache, &tokens), Some(48));
+    // A header whose CRC no longer holds, on the deepest restore point: its strips lead nowhere now.
+    rig.damage(&entry(&cache, Kind::Checkpoint, 48).loc, |rec| rec[20] ^= 1);
+    let err = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap_err();
+    assert_eq!(err, RestoreError::Corrupt { kind: Kind::Checkpoint, position: 48, error: RecordError::Crc });
+    assert!(cache.flush(WAIT));
+    assert!(cache.entries().is_empty());
+    assert_eq!(rig.log_bytes(), 0);
+    cache.check().unwrap();
+}
+
+#[test]
+fn records_that_are_valid_but_not_the_ones_asked_for_are_rejected() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 6);
+    spill(&cache, &tokens, &[48]);
+    // The drive returns the strip of position 16 where the strip of position 8 lives (a misdirected
+    // write, a stale block): its checksums hold, its identity does not.
+    let (first, second) = (entry(&cache, Kind::Kv, 8).loc, entry(&cache, Kind::Kv, 16).loc);
+    assert_eq!(first.segment, second.segment);
+    let path_ = rig.segment_path(&first);
+    let mut bytes = rig.sim.read_file(&path_).unwrap();
+    let copy = bytes[second.offset as usize..second.end() as usize].to_vec();
+    bytes[first.offset as usize..first.end() as usize].copy_from_slice(&copy);
+    rig.sim.overwrite(&path_, bytes);
+    let err = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap_err();
+    assert_eq!(err, RestoreError::Corrupt { kind: Kind::Kv, position: 8, error: RecordError::Mismatch("key") });
+    assert!(cache.flush(WAIT));
+    assert!(cache.entries().is_empty(), "everything hangs below the first strip");
+    assert_eq!(rig.log_bytes(), 0);
+
+    // Records whose key and checksums are right but whose token ids are not the prompt's: a key
+    // collision would look like this, and so would a spill that filed state under the wrong prefix.
+    let mut records = raw_path(&cache, &tokens, 4, true);
+    records[2].tokens[5] ^= 1;
+    raw_txn(&cache, cache.root(), &records);
+    assert_eq!(cache.stats().live_checkpoints, 1);
+    let err = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap_err();
+    assert_eq!(err, RestoreError::Corrupt { kind: Kind::Kv, position: 24, error: RecordError::Tokens });
+    assert!(cache.flush(WAIT));
+    assert_eq!(cache.stats().corrupt_records, 2);
+    assert!(cache.entries().is_empty());
+}
+
+#[test]
+fn a_read_error_is_a_miss_and_the_path_is_dropped() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 6);
+    spill(&cache, &tokens, &[48]);
+    // The log segment is shorter than the manifest says (truncated behind the store's back).
+    let loc = entry(&cache, Kind::Kv, 8).loc;
+    let seg = rig.segment_path(&loc);
+    let bytes = rig.sim.read_file(&seg).unwrap();
+    rig.sim.overwrite(&seg, bytes[..bytes.len() / 2].to_vec());
+    let err = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap_err();
+    assert!(matches!(err, RestoreError::Io(_)), "{err:?}");
+    assert!(cache.flush(WAIT));
+    assert!(cache.entries().is_empty());
+    assert!(restore(&cache, &tokens, 0, 50, STRIDE).is_none());
+    // A reopen would have found the same: an entry whose log segment cannot hold it does not exist.
+    spill(&cache, &tokens, &[48]);
+    let loc = entry(&cache, Kind::Checkpoint, 48).loc;
+    drop(cache);
+    let seg = rig.segment_path(&loc);
+    let bytes = rig.sim.read_file(&seg).unwrap();
+    rig.sim.overwrite(&seg, bytes[..loc.offset as usize + 100].to_vec());
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!((report.strips, report.checkpoints, report.dropped_records), (0, 0, 7));
+    assert!(cache.entries().is_empty());
+    assert_eq!(rig.log_bytes(), 0);
+}
+
+#[test]
+fn a_node_whose_checkpoint_was_dropped_under_a_reader_is_pruned_when_the_reader_lets_go() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 4);
+    spill(&cache, &tokens, &[32]);
+    rig.damage(&entry(&cache, Kind::Checkpoint, 32).loc, |rec| rec[RECORD_HEADER_BYTES + 7] ^= 1);
+    // Two restores hold the same restore point; the first to read finds the damage.
+    let held = cache.find(&tokens, 0, 34, STRIDE).unwrap();
+    let reader = cache.find(&tokens, 0, 34, STRIDE).unwrap();
+    assert!(reader.run(&tokens, &mut Collected::default()).is_err());
+    assert!(cache.flush(WAIT));
+    // The GDP checkpoint is gone; the node stays while the other restore holds it.
+    let s = cache.stats();
+    assert_eq!((s.live_strips, s.live_checkpoints), (4, 0));
+    cache.check().unwrap();
+    assert!(cache.find(&tokens, 0, 34, STRIDE).is_none());
+    // Its read fails too (the record was punched), and when it lets go the strips that lead nowhere go.
+    assert!(held.run(&tokens, &mut Collected::default()).is_err());
+    assert!(cache.flush(WAIT));
+    assert!(cache.entries().is_empty());
+    assert_eq!(rig.log_bytes(), 0);
+    cache.check().unwrap();
+}
+
+#[test]
+fn a_write_error_stops_writing_for_good_and_restores_keep_working() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let (a, b) = (path(1, 4), path(2, 4));
+    spill(&cache, &a, &[32]);
+    rig.sim.inject(Fault { kind: OpKind::Write, path_contains: "seg-".into(), nth: 0, error: std::io::ErrorKind::Other });
+    assert_eq!(spill(&cache, &b, &[32]), 1);
+    let s = cache.stats();
+    assert!(s.writes_disabled && !cache.writes_enabled());
+    assert_eq!((s.write_errors, s.txns_committed), (1, 1));
+    assert!(cache.begin(cache.root()).is_none());
+    assert_eq!(spill(&cache, &b, &[32]), 0, "the drive works again, the store does not try it");
+    assert_eq!(restored(&cache, &a), Some(32));
+    assert_eq!(restored(&cache, &b), None);
+    drop(cache);
+    // A restart is the only way back.
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!((report.strips, report.checkpoints), (4, 1));
+    assert!(cache.writes_enabled());
+    assert_eq!(spill(&cache, &b, &[32]), 1);
+    assert_eq!(restored(&cache, &b), Some(32));
+    assert_eq!(rig.log_bytes(), 2 * PATH);
+}
+
+#[test]
+fn a_failed_flush_is_never_retried() {
+    for (target, committed_after_reopen) in [("seg-", false), ("MANIFEST", true)] {
+        let rig = Rig::new();
+        let (cache, _) = rig.open(cfg(1 << 20));
+        let (a, b) = (path(1, 4), path(2, 4));
+        spill(&cache, &a, &[32]);
+        rig.sim.inject(Fault { kind: OpKind::Sync, path_contains: target.into(), nth: 0, error: std::io::ErrorKind::Other });
+        let before = rig.sim.trace().len();
+        spill(&cache, &b, &[32]);
+        spill(&cache, &path(3, 4), &[32]);
+        let s = cache.stats();
+        assert!(s.writes_disabled, "{target}");
+        assert_eq!((s.write_errors, s.txns_committed), (1, 1), "{target}");
+        // Everything the drive was asked to do from the failed flush on: nothing. No second flush,
+        // no punch, no further write, for this transaction or the next.
+        let after: Vec<OpKind> = rig.sim.trace()[before..].iter().map(|(k, _)| *k).collect();
+        let expected = if target == "seg-" { vec![OpKind::Write] } else { vec![OpKind::Write, OpKind::Sync, OpKind::Write] };
+        assert_eq!(after, expected, "{target}: up to the flush that failed, and no further");
+        // Not acknowledged, so not visible: whatever the drive did with it.
+        assert_eq!(restored(&cache, &b), None, "{target}");
+        assert_eq!(restored(&cache, &a), Some(32));
+        let ops = rig.sim.ops();
+        drop(cache);
+        assert_eq!(rig.sim.ops(), ops, "{target}: shutting down does not try the drive again either");
+        // The simulated file still holds what was written before the failed flush. A frame that
+        // reached the manifest names records that were left untouched for exactly this case; data
+        // that no frame names is reclaimed.
+        let (cache, report) = rig.open(cfg(1 << 20));
+        assert_eq!(report.checkpoints, if committed_after_reopen { 2 } else { 1 }, "{target}");
+        assert_eq!(restored(&cache, &b), committed_after_reopen.then_some(32), "{target}");
+        assert_eq!(rig.log_bytes(), report.live_bytes, "{target}");
+        audit(&cache).unwrap();
+    }
+}
+
+#[test]
+fn without_hole_punching_dead_bytes_count_until_their_log_segment_goes() {
+    let rig = Rig::new();
+    rig.sim.set_punch_supported(false);
+    let (cache, _) = rig.open(cfg(2 * PATH + 8192));
+    let (a, b, c) = (path(1, 4), path(2, 4), path(3, 4));
+    spill(&cache, &a, &[32]);
+    spill(&cache, &b, &[32]);
+    assert_eq!(cache.stats().segments, 1);
+    // Evicting `a` frees nothing on this filesystem, so `b` goes too; then their log segment is
+    // empty and unlinking it does what punching could not.
+    assert_eq!(spill(&cache, &c, &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.dead_bytes, s.live_bytes, s.segments), (2, 0, PATH, 1));
+    assert_eq!(rig.log_bytes(), PATH);
+    assert_eq!(restored(&cache, &c), Some(32));
+    // An aborted transaction's bytes are dead until then as well.
+    let mut txn = cache.begin(cache.root()).unwrap();
+    let mut chunk = cache.chunk().unwrap();
+    let r = &raw_path(&cache, &a, 1, false)[0];
+    fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    txn.submit(chunk);
+    drop(txn);
+    assert!(cache.flush(WAIT));
+    assert_eq!(cache.stats().dead_bytes, STRIP);
+    drop(cache);
+    // A reopen truncates what follows the last live record.
+    let (cache, report) = rig.open(cfg(2 * PATH + 8192));
+    assert_eq!((report.reclaimed_bytes, cache.stats().dead_bytes), (STRIP, 0));
+    assert_eq!(rig.log_bytes(), PATH);
+}
+
+#[test]
+fn a_manifest_that_is_mostly_history_is_rewritten() {
+    let rig = Rig::new();
+    // Appended frames each start a block: the manifest has four of them before it is rewritten.
+    let mut config = cfg(PATH + 4 * BLOCK);
+    config.manifest_slack_bytes = 2 * BLOCK;
+    let (cache, _) = rig.open(config.clone());
+    let (a, b) = (path(1, 4), path(2, 4));
+    spill(&cache, &a, &[32]);
+    assert_eq!(cache.stats().manifest_rewrites, 0);
+    // Spilling `b` evicts `a`: five puts, five deletions and five puts for five live records.
+    spill(&cache, &b, &[32]);
+    let s = cache.stats();
+    assert_eq!((s.manifest_rewrites, s.manifest_generation, s.evicted_checkpoints), (1, 2, 1));
+    assert_eq!(s.manifest_bytes, 128 + 32 + 5 * 120 + 8, "a header and one frame of five puts");
+    let names: Vec<String> = rig.sim.list(&rig.dir()).unwrap().into_iter().map(|e| e.name).filter(|n| n.starts_with("MANIFEST")).collect();
+    assert_eq!(names, vec![manifest_file_name(2)]);
+    drop(cache);
+    let (cache, report) = rig.open(config);
+    assert_eq!((report.replayed_generation, report.generation, report.checkpoints), (Some(2), 3, 1));
+    assert_eq!(restored(&cache, &b), Some(32));
+    assert_eq!(restored(&cache, &a), None);
+}
+
+#[test]
+fn a_stale_namespace_is_emptied_before_anything_live_is_evicted() {
+    let rig = Rig::new();
+    let old = Rig { sim: rig.sim.clone(), root: rig.root.clone(), ns: ns("an older build") };
+    let (a, b, c) = (path(1, 4), path(2, 4), path(3, 4));
+    let (cache, _) = old.open(cfg(1 << 20));
+    spill(&cache, &a, &[32]);
+    drop(cache);
+
+    let budget = PATH + PATH / 2 + 8192;
+    let (cache, report) = rig.open(cfg(budget));
+    assert_eq!(report.foreign_bytes, PATH + 4096, "its log and its manifest");
+    assert_eq!(restored(&cache, &a), None, "another namespace's entries are not this one's");
+    spill(&cache, &b, &[32]);
+    let s = cache.stats();
+    assert_eq!((s.stale_namespaces_removed, s.evicted_checkpoints, s.foreign_bytes), (1, 0, 0));
+    assert_eq!(restored(&cache, &b), Some(32));
+    assert_eq!(old.log_bytes(), 0);
+    // What is left of it is an empty directory with its lock file, which opens as an empty namespace.
+    let (other, report) = old.open(cfg(1 << 20));
+    assert_eq!((report.strips, report.replayed_generation), (0, None));
+    spill(&other, &a, &[32]);
+    assert_eq!(restored(&other, &a), Some(32));
+    // While a process serves it, it is not stale: this namespace has to live within what is left.
+    assert_eq!(spill(&cache, &c, &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.stale_namespaces_removed, s.evicted_checkpoints, s.txns_refused), (1, 1, 1), "evicting its own entry was not enough");
+    assert_eq!(restored(&other, &a), Some(32));
+    assert!(cache.entries().is_empty());
+}
+
+#[test]
+fn only_a_directory_that_is_ours_or_empty_is_used() {
+    let rig = Rig::new();
+    // A directory with someone else's files and no marker is refused, and nothing in it is touched.
+    rig.sim.create_dir_all(&rig.root).unwrap();
+    let stranger = rig.root.join("thesis.tex");
+    rig.sim.open(&stranger, crate::vfs::OpenOpts::CREATE).unwrap().write_at(0, b"years of work").unwrap();
+    let err = rig.try_open(cfg(1 << 20)).err().unwrap();
+    assert!(matches!(err, SsdCacheError::NotACacheDir(_)), "{err}");
+    assert_eq!(rig.sim.list(&rig.root).unwrap().len(), 1);
+    // With the marker (a directory this code created, to which someone added a file) it opens.
+    rig.sim.open(&rig.root.join(MARKER_FILE), crate::vfs::OpenOpts::CREATE).unwrap();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    // One process per namespace.
+    let err = rig.try_open(cfg(1 << 20)).err().unwrap();
+    assert!(matches!(err, SsdCacheError::Locked(_)), "{err}");
+    drop(cache);
+    assert!(rig.try_open(cfg(1 << 20)).is_ok());
+    assert_eq!(rig.sim.read_file(&stranger).unwrap(), b"years of work");
+    // A budget that cannot hold one restore point is a configuration error, not a silent no-op.
+    let err = rig.try_open(cfg(STRIP + CKPT - 1)).err().unwrap();
+    assert!(matches!(err, SsdCacheError::Config(_)), "{err}");
+}
+
+#[test]
+fn a_lowered_budget_is_enforced_at_open_and_the_lru_order_survives_the_restart() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let (a, b, c) = (path(1, 4), path(2, 4), path(3, 4));
+    for p in [&a, &b, &c] {
+        spill(&cache, p, &[32]);
+    }
+    // `a` is used last; nothing is written afterwards, so only the shutdown records it.
+    assert_eq!(restored(&cache, &a), Some(32));
+    drop(cache);
+    let (cache, report) = rig.open(cfg(2 * PATH + 8192));
+    assert_eq!((report.strips, report.checkpoints, report.live_bytes), (8, 2, 2 * PATH));
+    assert_eq!(cache.stats().evicted_checkpoints, 1);
+    assert_eq!((restored(&cache, &a), restored(&cache, &b), restored(&cache, &c)), (Some(32), None, Some(32)));
+    assert_eq!(rig.log_bytes(), 2 * PATH);
+    audit(&cache).unwrap();
+}
+
+#[test]
+fn a_long_path_spans_chunks_and_log_segments_and_restores_in_several_reads() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(4 << 20));
+    let tokens = path(9, 100);
+    assert_eq!(spill(&cache, &tokens, &[80, 400, 800]), 3);
+    let s = cache.stats();
+    assert_eq!((s.live_strips, s.live_checkpoints), (100, 3));
+    assert!(s.segments >= 6, "{} log segments of 64 KiB for 424 KiB", s.segments);
+    let (position, got) = restore(&cache, &tokens, 0, 802, STRIDE).unwrap().unwrap();
+    assert_eq!(position, 800);
+    exact(&cache, &tokens, 0, 800, &got).unwrap();
+    let (position, got) = restore(&cache, &tokens, 400, 802, STRIDE).unwrap().unwrap();
+    exact(&cache, &tokens, 400, position, &got).unwrap();
+    assert_eq!(audit(&cache).unwrap(), 103);
+    drop(cache);
+    let (cache, report) = rig.open(cfg(4 << 20));
+    assert_eq!((report.strips, report.checkpoints), (100, 3));
+    assert_eq!(restored(&cache, &tokens), Some(800));
+}
+
+#[test]
+fn readers_and_the_writer_never_see_each_others_half_done_work() {
+    let rig = Rig::new();
+    // Room for four paths: the writer evicts constantly while the reader restores.
+    let (cache, _) = rig.open(cfg(4 * PATH + 8192));
+    let prompts: Vec<Vec<u32>> = (0..12).map(|i| path(100 + i, 4)).collect();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (mut hits, mut misses) = (0u32, 0u32);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..40 {
+                for p in prompts.iter().skip(round % 3).step_by(2) {
+                    spill(&cache, p, &[32]);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        while !stop.load(Ordering::Relaxed) {
+            for p in &prompts {
+                match restore(&cache, p, 0, 34, STRIDE) {
+                    // A restore that started is pinned: it must finish and be exact.
+                    Some(r) => {
+                        let (position, got) = r.expect("a pinned restore point was evicted or damaged under its reader");
+                        exact(&cache, p, 0, position, &got).unwrap();
+                        hits += 1;
+                    }
+                    None => misses += 1,
+                }
+            }
+        }
+    });
+    assert!(cache.flush(WAIT));
+    assert!(hits > 0 && misses > 0, "{hits} hits, {misses} misses");
+    let s = cache.stats();
+    assert_eq!((s.corrupt_records, s.restore_failures, s.write_errors), (0, 0, 0));
+    assert!(s.evicted_checkpoints > 0 && s.live_bytes <= 4 * PATH);
+    assert_eq!(rig.log_bytes(), s.live_bytes);
+    audit(&cache).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_real_filesystem_with_direct_io() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ssd");
+    // Two layers of 96 + 32 B on a grid of 16: a KV strip of 4,096 B (8,192 B stored with ids and
+    // header); a GDP state of 100,000 B (102,400 B stored).
+    let ns = NamespaceBuilder::new([9; 16], 1, 1).geometry(2, 96, 32, 100_000, 16).build().unwrap();
+    let (strip, ckpt) = (8192u64, 102_400u64);
+    let path_bytes = 8 * strip + ckpt;
+    let config = SsdCacheConfig {
+        budget_bytes: 3 * path_bytes + 65_536,
+        min_free_bytes: 1 << 30,
+        segment_bytes: 256 << 10,
+        chunk_bytes: 128 << 10,
+        chunks: 2,
+        ..SsdCacheConfig::default()
+    };
+    let on_disk = |name: &str| -> u64 {
+        use crate::vfs::Vfs;
+        crate::os::OsVfs.list(&dir.join(ns.dir_name())).unwrap().iter().filter(|e| e.name.starts_with(name)).map(|e| e.allocated).sum()
+    };
+    let prompts: Vec<Vec<u32>> = (0..5).map(|i| prompt(i, 8 * 16 + 5)).collect();
+    let (cache, report) = SsdPrefixCache::open(&dir, &ns, config.clone()).unwrap();
+    assert!(dir.join(MARKER_FILE).exists());
+    for p in &prompts[..3] {
+        assert_eq!(spill(&cache, p, &[128]), 1);
+    }
+    assert_eq!(on_disk("seg-"), 3 * path_bytes);
+    for p in &prompts[..3] {
+        let (position, got) = restore(&cache, p, 0, 132, 16).unwrap().unwrap();
+        exact(&cache, p, 0, position, &got).unwrap();
+    }
+    // Two more paths evict the two oldest, and their blocks really go back to the filesystem.
+    spill(&cache, &prompts[3], &[128]);
+    spill(&cache, &prompts[4], &[128]);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.live_bytes, s.write_errors), (2, 3 * path_bytes, 0));
+    assert_eq!(on_disk("seg-"), 3 * path_bytes, "st_blocks after hole punching");
+    drop(cache);
+    let (cache, reopened) = SsdPrefixCache::open(&dir, &ns, config).unwrap();
+    assert_eq!(reopened.direct_io, report.direct_io);
+    assert_eq!((reopened.strips, reopened.checkpoints, reopened.dropped_records), (24, 3, 0));
+    for (i, p) in prompts.iter().enumerate() {
+        let got = restore(&cache, p, 0, 132, 16);
+        assert_eq!(got.is_some(), i >= 2, "path {i}");
+        if let Some(r) = got {
+            let (position, got) = r.unwrap();
+            exact(&cache, p, 0, position, &got).unwrap();
+        }
+    }
+    assert_eq!(audit(&cache).unwrap(), 27);
+    eprintln!("real filesystem: direct_io={} open={} µs", reopened.direct_io, reopened.open_micros);
+}

@@ -14,8 +14,15 @@ use crate::sha256::Sha256;
 use crate::SsdCacheError;
 
 /// A SHA-256 digest: a prefix key, or the namespace digest (`key(0)`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key(pub [u8; 32]);
+
+impl std::hash::Hash for Key {
+    /// Eight bytes of a SHA-256 digest are as good a hash as all thirty-two.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(u64::from_le_bytes(self.0[..8].try_into().unwrap()));
+    }
+}
 
 impl Key {
     pub fn hex(&self) -> String {

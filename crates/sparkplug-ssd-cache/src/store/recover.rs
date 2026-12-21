@@ -1,0 +1,259 @@
+//! Opening: from whatever a crash left to a consistent store (ADR-008, "Opening").
+//!
+//! The manifest is the only source of truth. Nothing in a log segment is read here: an entry the
+//! manifest names is kept if its segment is long enough to hold it, and proven byte for byte only
+//! when a restore reads it. Whatever no live entry covers is truncated, punched or unlinked, and
+//! the result is written as a new manifest generation before the store accepts any work.
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use super::manifest::{read_all, replay, snapshot_ops, write_generation, Manifest, Replayed};
+use super::{IoMode, OpenReport, Segment, State};
+use crate::format::{parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, BLOCK, LOCK_FILE, MARKER_FILE, TMP_SUFFIX};
+use crate::index::{Index, Rec};
+use crate::key::Namespace;
+use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
+use crate::SsdCacheError;
+
+pub(crate) struct Recovered {
+    pub state: State,
+    pub manifest: Manifest,
+    pub next_seq: u64,
+    pub next_segment: u32,
+    /// Allocated bytes no live record covers and no punch could return.
+    pub dead_bytes: u64,
+    pub lock: Arc<dyn VFile>,
+    pub report: OpenReport,
+}
+
+pub(crate) fn is_namespace_dir(name: &str) -> bool {
+    name.strip_prefix("ns-").is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Another namespace in the same SSD prefix cache directory.
+pub(crate) struct Foreign {
+    pub name: String,
+    pub bytes: u64,
+    pub modified: u64,
+}
+
+/// The other namespaces of `root`, with the storage each occupies.
+pub(crate) fn foreign_namespaces(vfs: &Arc<dyn Vfs>, root: &Path, own: &str) -> Vec<Foreign> {
+    let Ok(entries) = vfs.list(root) else { return vec![] };
+    entries
+        .into_iter()
+        .filter(|e| e.is_dir && is_namespace_dir(&e.name) && e.name != own)
+        .map(|e| {
+            let files = vfs.list(&root.join(&e.name)).unwrap_or_default();
+            Foreign { bytes: files.iter().map(|f| f.allocated).sum(), modified: files.iter().map(|f| f.modified).max().unwrap_or(0), name: e.name }
+        })
+        .collect()
+}
+
+pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMode) -> Result<Recovered, SsdCacheError> {
+    let layout = ns.layout();
+    let own = ns.dir_name();
+    let at = |what: &str| format!("{what} in {}", root.display());
+    let mut report = OpenReport::default();
+
+    // The directory and its marker: a directory that holds anything else is never adopted.
+    vfs.create_dir_all(root).map_err(|e| SsdCacheError::io(at("creating the directory"), e))?;
+    let listing = vfs.list(root).map_err(|e| SsdCacheError::io(at("listing"), e))?;
+    if !listing.iter().any(|e| e.name == MARKER_FILE && !e.is_dir) {
+        if let Some(stranger) = listing.iter().find(|e| !(e.is_dir && is_namespace_dir(&e.name))) {
+            return Err(SsdCacheError::NotACacheDir(format!(
+                "{} holds {:?} and has no {MARKER_FILE} marker; point --ssd-cache at an empty directory",
+                root.display(),
+                stranger.name
+            )));
+        }
+        let marker = vfs.open(&root.join(MARKER_FILE), OpenOpts::CREATE).map_err(|e| SsdCacheError::io(at("creating the marker"), e))?;
+        marker
+            .write_at(0, b"sparkplug SSD prefix cache, format 1 (ADR-008)\n")
+            .and_then(|_| marker.sync_data())
+            .and_then(|_| vfs.sync_dir(root))
+            .map_err(|e| SsdCacheError::io(at("writing the marker"), e))?;
+    }
+
+    // The namespace and its lock.
+    let dir = root.join(&own);
+    let io_err = |what: &str, e: std::io::Error| SsdCacheError::io(format!("{what} in {}", dir.display()), e);
+    vfs.create_dir_all(&dir).map_err(|e| io_err("creating the namespace", e))?;
+    if !listing.iter().any(|e| e.is_dir && e.name == own) {
+        vfs.sync_dir(root).map_err(|e| io_err("flushing the directory", e))?;
+    }
+    let lock = vfs.open(&dir.join(LOCK_FILE), OpenOpts::CREATE).map_err(|e| io_err("opening the lock", e))?;
+    if !lock.try_lock().map_err(|e| io_err("locking", e))? {
+        return Err(SsdCacheError::Locked(format!("another process serves this namespace from {}", dir.display())));
+    }
+    let direct = io != IoMode::Buffered;
+    report.direct_io = direct && vfs.open(&dir.join(LOCK_FILE), OpenOpts::READ.direct(true)).is_ok_and(|f| f.is_direct());
+    if io == IoMode::Direct && !report.direct_io {
+        return Err(SsdCacheError::Unsupported(format!("the filesystem of {} refuses O_DIRECT", root.display())));
+    }
+
+    // What is there.
+    let mut generations: Vec<u64> = vec![];
+    let mut leftovers: Vec<String> = vec![];
+    let mut on_disk: HashMap<u32, DirEntry> = HashMap::new();
+    for e in vfs.list(&dir).map_err(|e| io_err("listing", e))? {
+        if e.is_dir {
+            continue;
+        }
+        if let Some(g) = parse_manifest_file_name(&e.name) {
+            generations.push(g);
+        } else if e.name.strip_suffix(TMP_SUFFIX).is_some_and(|stem| parse_manifest_file_name(stem).is_some()) {
+            leftovers.push(e.name);
+        } else if let Some(id) = parse_segment_file_name(&e.name) {
+            on_disk.insert(id, e);
+        }
+    }
+    generations.sort_unstable_by(|a, b| b.cmp(a));
+
+    // The highest generation that is ours and whole; failing that, the valid head of the highest.
+    let mut chosen: Option<Replayed> = None;
+    for &g in &generations {
+        let Ok(bytes) = read_all(vfs, &dir.join(crate::format::manifest_file_name(g))) else { continue };
+        let Some(r) = replay(&bytes) else { continue };
+        if r.header.generation != g || r.header.namespace != ns.key() || r.header.layout != layout {
+            continue;
+        }
+        if r.complete {
+            chosen = Some(r);
+            break;
+        }
+        chosen.get_or_insert(r);
+    }
+
+    // Replay.
+    let mut index = Index::new(ns.key(), layout.stride as u64);
+    let (mut next_seq, mut next_segment, mut next_txn) = (1u64, 1u32, 1u64);
+    let mut dropped = 0u64;
+    let mut gone = vec![];
+    if let Some(r) = &chosen {
+        report.replayed_generation = Some(r.header.generation);
+        report.replayed_frames = r.frames.len() as u64;
+        report.torn_tail = r.torn_tail || !r.complete;
+        next_txn = r.header.first_txn + r.frames.len() as u64;
+        let sane = |kind: Kind, loc: &Loc| loc.offset % BLOCK == 0 && loc.stored_bytes == layout.stored_bytes(kind);
+        for frame in &r.frames {
+            next_seq = next_seq.max(frame.next_seq);
+            next_segment = next_segment.max(frame.next_segment);
+            for op in &frame.ops {
+                match op {
+                    Op::Put { kind, key, parent, position, seq, loc, tick, .. } => {
+                        next_seq = next_seq.max(seq + 1);
+                        let rec = Rec { loc: *loc, seq: *seq };
+                        let put = match kind {
+                            _ if !sane(*kind, loc) => false,
+                            Kind::Kv => index.insert_kv(*key, *parent, *position, rec).is_ok(),
+                            Kind::Checkpoint => index.set_ckpt(*key, rec, *tick).is_ok(),
+                        };
+                        dropped += !put as u64;
+                    }
+                    Op::Del { kind, key, loc } => {
+                        index.remove_exact(*kind, key, loc, &mut gone);
+                    }
+                    Op::Touch { key, tick } => {
+                        index.touch(key, *tick);
+                    }
+                }
+            }
+        }
+    }
+    gone.clear();
+
+    // An entry whose log segment is missing or too short to hold it does not exist.
+    let mut homeless: Vec<(Kind, crate::key::Key)> = vec![];
+    for (key, n) in index.nodes() {
+        let lost = |loc: &Loc| on_disk.get(&loc.segment).is_none_or(|e| e.len < loc.end());
+        if n.kv.is_some_and(|r| lost(&r.loc)) {
+            homeless.push((Kind::Kv, *key));
+        } else if n.ckpt.is_some_and(|c| lost(&c.rec.loc)) {
+            homeless.push((Kind::Checkpoint, *key));
+        }
+    }
+    for (kind, key) in homeless {
+        match kind {
+            Kind::Kv => index.remove_subtree(&key, &mut gone),
+            Kind::Checkpoint => index.remove_ckpt(&key, &mut gone),
+        };
+    }
+    // Every remaining node must lead to a GDP checkpoint.
+    index.prune_unanchored(&mut gone);
+    report.dropped_records = dropped + gone.len() as u64;
+    debug_assert_eq!(index.check(), Ok(()));
+
+    // Log segments: unlink the ones nothing names; in the others keep exactly the live records.
+    let mut extents: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
+    for (_, n) in index.nodes() {
+        for loc in n.kv.iter().map(|r| r.loc).chain(n.ckpt.iter().map(|c| c.rec.loc)) {
+            extents.entry(loc.segment).or_default().push((loc.offset, loc.stored_bytes));
+        }
+    }
+    let mut segments = HashMap::new();
+    let mut dead_bytes = 0u64;
+    let mut ids: Vec<u32> = on_disk.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let entry = &on_disk[&id];
+        let path = dir.join(segment_file_name(id));
+        next_segment = next_segment.max(id + 1);
+        let Some(live) = extents.get_mut(&id) else {
+            vfs.remove_file(&path).map_err(|e| io_err("removing an orphan log segment", e))?;
+            report.orphan_segments += 1;
+            report.reclaimed_bytes += entry.allocated;
+            continue;
+        };
+        live.sort_unstable();
+        let file = vfs.open(&path, OpenOpts::WRITE.direct(direct)).map_err(|e| io_err("opening a log segment", e))?;
+        let end = live.last().map_or(0, |(o, l)| o + l);
+        let live_bytes: u64 = live.iter().map(|(_, l)| l).sum();
+        let reconcile = || -> std::io::Result<u64> {
+            if entry.len > end {
+                file.set_len(end)?;
+            }
+            if file.allocated()? > live_bytes {
+                // Something between the live records still holds storage: an aborted transaction,
+                // or a deletion whose punch a crash prevented.
+                let mut at = 0;
+                for (offset, len) in live.iter() {
+                    if *offset > at && !file.punch(at, offset - at)? {
+                        break;
+                    }
+                    at = offset + len;
+                }
+            }
+            file.allocated()
+        };
+        let allocated = reconcile().map_err(|e| io_err("reclaiming a log segment", e))?;
+        report.reclaimed_bytes += entry.allocated.saturating_sub(allocated);
+        let dead = allocated.saturating_sub(live_bytes);
+        dead_bytes += dead;
+        segments.insert(id, Segment { file, live: live.len() as u32, pending: 0, dead_bytes: dead, len: end });
+    }
+
+    report.foreign_bytes = foreign_namespaces(vfs, root, &own).iter().map(|f| f.bytes).sum();
+
+    // The result becomes a new generation; only then do the old one and any leftovers go.
+    let generation = generations.first().copied().unwrap_or(0) + 1;
+    let manifest = write_generation(vfs, &dir, ns.key(), layout, generation, next_txn, next_seq, next_segment, snapshot_ops(&index))
+        .map_err(|e| io_err("writing the manifest", e))?;
+    for g in generations {
+        let _ = vfs.remove_file(&dir.join(crate::format::manifest_file_name(g)));
+    }
+    for name in leftovers {
+        let _ = vfs.remove_file(&dir.join(name));
+    }
+    report.generation = generation;
+    Ok(Recovered {
+        state: State { index, segments, drops: vec![], touched: vec![], prune: vec![] },
+        manifest,
+        next_seq,
+        next_segment,
+        dead_bytes,
+        lock,
+        report,
+    })
+}

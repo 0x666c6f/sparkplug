@@ -4,15 +4,19 @@
 //! appended to log segments and exist only once an fsync'd manifest transaction names them. Every
 //! byte read back is verified before it reaches a slot.
 pub mod format;
+mod index;
 pub mod key;
 #[cfg(unix)]
 pub mod os;
 pub mod sha256;
 pub mod sim;
+pub mod store;
+pub mod testing;
 pub mod vfs;
 
 pub use format::{Kind, Layout};
 pub use key::{Key, Namespace, NamespaceBuilder};
+pub use store::{Chunk, Entry, IoMode, Observer, OpenReport, Restore, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdPrefixCache, Stats};
 
 /// Why the SSD prefix cache could not be opened or configured. Nothing at run time returns this:
 /// once open, a failure is a miss and a counter, never an error to the engine.

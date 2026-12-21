@@ -163,6 +163,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures",
+ "rayon-core",
 ]
 
 [[package]]
@@ -858,9 +859,12 @@ dependencies = [
 name = "sparkplug-ssd-cache"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "crc32c",
  "libc",
+ "rayon",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

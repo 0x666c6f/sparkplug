@@ -1,0 +1,927 @@
+//! The store: keys, token ids and bytes in; verified bytes out (ADR-008).
+//!
+//! Three parties share one [`Shared`]:
+//!
+//! - the **caller's thread** (the engine thread, through `SsdStatePool`): walks the index, reads
+//!   and verifies records for a restore, and fills chunks with records to spill;
+//! - the **writer thread** ([`writer`]): the only one that writes, flushes, evicts, or changes the
+//!   structure of the index. It owns the commit protocol;
+//! - **recovery** ([`recover`]), once, before either exists.
+//!
+//! The index mutex is never held across file I/O.
+mod manifest;
+mod recover;
+#[cfg(test)]
+mod tests;
+mod writer;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use rayon::prelude::*;
+
+use crate::format::{align_up, Kind, Layout, Loc, RecordError, RecordHeader, BLOCK, RECORD_HEADER_BYTES};
+use crate::index::{Index, Rec};
+use crate::key::{child_key, Key, Namespace};
+use crate::vfs::{AlignedBuf, VFile, Vfs};
+use crate::SsdCacheError;
+
+/// Sees what the writer makes durable (tests check acknowledgements against it).
+pub trait Observer: Send + Sync {
+    /// The records of a transaction whose manifest frame is durable: acknowledged.
+    fn committed(&self, _records: &[(Kind, Key)]) {}
+    /// Records about to be deleted (evicted, or dropped as corrupt): they may be gone from now on.
+    fn deleting(&self, _records: &[(Kind, Key)]) {}
+}
+
+/// How log segments are opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IoMode {
+    /// `O_DIRECT` where the filesystem grants it, buffered otherwise.
+    #[default]
+    Auto,
+    /// `O_DIRECT` or refuse to open.
+    Direct,
+    Buffered,
+}
+
+#[derive(Clone)]
+pub struct SsdCacheConfig {
+    /// Bytes the SSD prefix cache directory may occupy (`--ssd-cache-budget`).
+    pub budget_bytes: u64,
+    /// No chunk is written that would leave the filesystem with less than this.
+    pub min_free_bytes: u64,
+    /// A log segment is closed once it holds this much.
+    pub segment_bytes: u64,
+    /// The size of one chunk: a block-aligned buffer of consecutive records, the unit of writing.
+    pub chunk_bytes: u64,
+    /// Chunks allocated at open. With none free, a spill waits; the engine never does.
+    pub chunks: usize,
+    /// The buffer one restore reads into.
+    pub read_buffer_bytes: u64,
+    /// Threads of the BLAKE3 pool.
+    pub hash_threads: usize,
+    /// The manifest is rewritten as a snapshot once it exceeds twice a snapshot's size by this much.
+    pub manifest_slack_bytes: u64,
+    pub io: IoMode,
+    pub observer: Option<Arc<dyn Observer>>,
+}
+
+impl Default for SsdCacheConfig {
+    fn default() -> Self {
+        SsdCacheConfig {
+            budget_bytes: 64 << 30,
+            min_free_bytes: 16 << 30,
+            segment_bytes: 256 << 20,
+            chunk_bytes: 32 << 20,
+            chunks: 3,
+            read_buffer_bytes: 32 << 20,
+            hash_threads: 4,
+            manifest_slack_bytes: 1 << 20,
+            io: IoMode::Auto,
+            observer: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for SsdCacheConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsdCacheConfig")
+            .field("budget_bytes", &self.budget_bytes)
+            .field("min_free_bytes", &self.min_free_bytes)
+            .field("segment_bytes", &self.segment_bytes)
+            .field("chunk_bytes", &self.chunk_bytes)
+            .field("chunks", &self.chunks)
+            .field("read_buffer_bytes", &self.read_buffer_bytes)
+            .field("hash_threads", &self.hash_threads)
+            .field("manifest_slack_bytes", &self.manifest_slack_bytes)
+            .field("io", &self.io)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The configuration with every size made to fit the namespace's records.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sizes {
+    pub budget: u64,
+    pub min_free: u64,
+    pub segment: u64,
+    pub chunk: u64,
+    pub read_buffer: u64,
+    pub manifest_slack: u64,
+}
+
+impl Sizes {
+    fn resolve(cfg: &SsdCacheConfig, layout: &Layout) -> Result<Sizes, SsdCacheError> {
+        let record = layout.max_stored_bytes();
+        if cfg.chunks == 0 || cfg.hash_threads == 0 {
+            return Err(SsdCacheError::Config("at least one chunk and one hash thread are needed".into()));
+        }
+        // One transaction is at least one KV strip and one GDP checkpoint.
+        let floor = layout.stored_bytes(Kind::Kv) + layout.stored_bytes(Kind::Checkpoint);
+        if cfg.budget_bytes < floor {
+            return Err(SsdCacheError::Config(format!("a budget of {} B cannot hold one restore point ({floor} B)", cfg.budget_bytes)));
+        }
+        let chunk = align_up(cfg.chunk_bytes, BLOCK).max(record);
+        Ok(Sizes {
+            budget: cfg.budget_bytes,
+            min_free: cfg.min_free_bytes,
+            segment: align_up(cfg.segment_bytes, BLOCK).max(chunk),
+            chunk,
+            read_buffer: align_up(cfg.read_buffer_bytes, BLOCK).max(record),
+            manifest_slack: cfg.manifest_slack_bytes,
+        })
+    }
+}
+
+macro_rules! counters {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
+        #[derive(Default)]
+        pub(crate) struct Counters {
+            $(pub $name: AtomicU64,)*
+        }
+
+        /// The store's counters and gauges at one instant (`sparkplug_ssd_prefix_cache_*`).
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        pub struct Stats {
+            $($(#[$doc])* pub $name: u64,)*
+            /// A write or flush failed: nothing is written for the rest of the process's life.
+            pub writes_disabled: bool,
+            pub budget_bytes: u64,
+        }
+
+        impl Counters {
+            fn snapshot(&self) -> Stats {
+                Stats { $($name: self.$name.load(Ordering::Relaxed),)* writes_disabled: false, budget_bytes: 0 }
+            }
+        }
+    };
+}
+
+counters! {
+    /// Index walks.
+    lookups,
+    /// Walks that found a restore point worth restoring from.
+    lookup_hits,
+    /// Restores that delivered every record.
+    restores,
+    /// Restores abandoned because a record failed a check or a read failed.
+    restore_failures,
+    restored_strips,
+    restored_bytes,
+    spilled_strips,
+    spilled_checkpoints,
+    /// Stored bytes of records made durable.
+    spilled_bytes,
+    txns_committed,
+    /// Transactions that did not commit: aborted by the caller, refused for want of room, left
+    /// without a parent by an eviction, malformed, or stopped by a write error.
+    txns_aborted,
+    /// Transactions refused because no room could be made for them within the budget and above
+    /// the free-space reserve.
+    txns_refused,
+    /// Records a transaction carried that the index already held.
+    duplicate_records,
+    evicted_checkpoints,
+    evicted_strips,
+    evicted_bytes,
+    /// Records that failed verification on read and were dropped.
+    corrupt_records,
+    write_errors,
+    manifest_rewrites,
+    stale_namespaces_removed,
+    /// Stored bytes of every live record.
+    live_bytes,
+    live_strips,
+    live_checkpoints,
+    /// Bytes of deleted records that could not be returned to the filesystem yet.
+    dead_bytes,
+    /// Bytes of other namespaces in the same directory.
+    foreign_bytes,
+    manifest_bytes,
+    manifest_generation,
+    segments,
+}
+
+pub(crate) fn add(c: &AtomicU64, n: u64) {
+    c.fetch_add(n, Ordering::Relaxed);
+}
+
+pub(crate) fn set(c: &AtomicU64, n: u64) {
+    c.store(n, Ordering::Relaxed);
+}
+
+/// One log segment as the running store knows it.
+pub(crate) struct Segment {
+    pub file: Arc<dyn VFile>,
+    /// Records the index names.
+    pub live: u32,
+    /// Records of the open transaction.
+    pub pending: u32,
+    /// Bytes of deleted records still allocated (the filesystem cannot punch holes).
+    pub dead_bytes: u64,
+    pub len: u64,
+}
+
+pub(crate) struct State {
+    pub index: Index,
+    pub segments: HashMap<u32, Segment>,
+    /// Records a reader found corrupt; the writer deletes them.
+    pub drops: Vec<(Kind, Key)>,
+    /// GDP checkpoints used since the last manifest frame (their new LRU ticks are not durable yet).
+    pub touched: Vec<Key>,
+    /// Nodes a reader unpinned that may now lead nowhere; the writer prunes them.
+    pub prune: Vec<Key>,
+}
+
+/// More unsaved LRU touches than this are forgotten: losing one only ages an entry early.
+const MAX_TOUCHED: usize = 4096;
+
+impl State {
+    fn touch(&mut self, key: &Key) {
+        let tick = self.index.next_tick();
+        if self.index.touch(key, tick) && self.touched.len() < MAX_TOUCHED {
+            self.touched.push(*key);
+        }
+    }
+}
+
+pub(crate) struct ChunkRec {
+    pub kind: Kind,
+    pub key: Key,
+    pub parent: Key,
+    pub position: u64,
+    /// Offset of the record in the chunk.
+    pub at: usize,
+}
+
+pub(crate) struct ChunkBuf {
+    pub buf: AlignedBuf,
+    pub recs: Vec<ChunkRec>,
+}
+
+pub(crate) struct Shared {
+    pub vfs: Arc<dyn Vfs>,
+    /// The SSD prefix cache directory (`--ssd-cache DIR`).
+    pub root_dir: PathBuf,
+    /// This namespace's directory under it.
+    pub dir: PathBuf,
+    pub ns: Namespace,
+    pub layout: Layout,
+    pub sizes: Sizes,
+    pub io: IoMode,
+    pub observer: Option<Arc<dyn Observer>>,
+    pub state: Mutex<State>,
+    pub counters: Counters,
+    pub free_chunks: Mutex<Vec<ChunkBuf>>,
+    pub read_buf: Mutex<AlignedBuf>,
+    pub hash_pool: rayon::ThreadPool,
+    pub writes_disabled: AtomicBool,
+    pub next_txn: AtomicU64,
+    /// Held for the life of the store: one process per namespace.
+    pub _lock: Arc<dyn VFile>,
+}
+
+impl Shared {
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        // A panic while the index was locked cannot leave it half-updated in a way a reader would
+        // trust: every byte is verified on the way out. Carry on with the state as it is.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// BLAKE3 of a payload, large ones in parallel on the store's pool.
+    pub fn hash(&self, payload: &[u8]) -> [u8; 32] {
+        if payload.len() >= 1 << 20 {
+            let mut h = blake3::Hasher::new();
+            h.update_rayon(payload);
+            *h.finalize().as_bytes()
+        } else {
+            *blake3::hash(payload).as_bytes()
+        }
+    }
+}
+
+pub(crate) enum Msg {
+    Begin {
+        txn: u64,
+        parent: Key,
+    },
+    Data {
+        txn: u64,
+        chunk: Chunk,
+    },
+    Commit {
+        txn: u64,
+    },
+    Abort {
+        txn: u64,
+    },
+    /// Readers left work for the writer (corrupt records to delete).
+    Wake,
+    Barrier(std::sync::mpsc::Sender<()>),
+    Shutdown,
+}
+
+struct Handle {
+    sh: Arc<Shared>,
+    tx: SyncSender<Msg>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Shutdown);
+        if let Some(t) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// What opening found and did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenReport {
+    /// The manifest generation written by this open.
+    pub generation: u64,
+    /// The generation replayed, if there was one.
+    pub replayed_generation: Option<u64>,
+    pub replayed_frames: u64,
+    /// The replayed manifest ended in bytes that were not a valid frame.
+    pub torn_tail: bool,
+    pub strips: u64,
+    pub checkpoints: u64,
+    pub live_bytes: u64,
+    /// Records the manifest named that were dropped: their log segment was missing or short, or
+    /// they no longer led from the root to a GDP checkpoint.
+    pub dropped_records: u64,
+    /// Log segments no live record named.
+    pub orphan_segments: u64,
+    /// Bytes truncated or punched because no live record covered them.
+    pub reclaimed_bytes: u64,
+    /// Bytes other namespaces occupy in the same directory.
+    pub foreign_bytes: u64,
+    /// Whether log segments are written with `O_DIRECT`.
+    pub direct_io: bool,
+    pub open_micros: u64,
+}
+
+/// A record as the index holds it (tools and tests).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub key: Key,
+    pub parent: Key,
+    pub position: u64,
+    pub loc: Loc,
+    pub seq: u64,
+    /// LRU tick of a GDP checkpoint; 0 for a KV strip.
+    pub tick: u64,
+}
+
+/// Why a restore was abandoned. The engine's answer to each is the same: prefill instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// A record failed a check; it has been quarantined and will be deleted.
+    Corrupt {
+        kind: Kind,
+        position: u64,
+        error: RecordError,
+    },
+    Io(String),
+    /// The sink refused the bytes (a backend error: not the store's to judge).
+    Sink(String),
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RestoreError::Corrupt { kind, position, error } => write!(f, "{} at position {position}: {error}", kind.name()),
+            RestoreError::Io(s) => write!(f, "read failed: {s}"),
+            RestoreError::Sink(s) => write!(f, "sink: {s}"),
+        }
+    }
+}
+
+/// Where restored bytes go. KV strips arrive in ascending order; the GDP checkpoint arrives last,
+/// only after every record of the restore has been verified.
+pub trait RestoreSink {
+    /// The state bytes of the KV strip of `[position − stride, position)`.
+    fn strip(&mut self, position: u64, state: &[u8]) -> Result<(), String>;
+    /// The GDP state after exactly the tokens before `position`.
+    fn checkpoint(&mut self, position: u64, state: &[u8]) -> Result<(), String>;
+}
+
+#[derive(Clone)]
+struct Planned {
+    kind: Kind,
+    key: Key,
+    parent: Key,
+    position: u64,
+    rec: Rec,
+    file: Arc<dyn VFile>,
+}
+
+/// A restore point found by [`SsdPrefixCache::find`], pinned until this is dropped.
+pub struct Restore {
+    sh: Arc<Shared>,
+    tx: SyncSender<Msg>,
+    position: u64,
+    from: u64,
+    /// KV strips in ascending order, then the GDP checkpoint.
+    plan: Vec<Planned>,
+}
+
+impl Restore {
+    /// The grid position the restore resumes at.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Stored bytes the restore will read.
+    pub fn bytes(&self) -> u64 {
+        self.plan.iter().map(|p| p.rec.loc.stored_bytes).sum()
+    }
+
+    /// Reads, verifies and delivers the KV strips of `(from, position]` and then the GDP
+    /// checkpoint at `position`. `tokens` is the prompt the restore point was found for.
+    pub fn run(self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<(), RestoreError> {
+        let r = self.run_inner(tokens, sink);
+        let c = &self.sh.counters;
+        match &r {
+            Ok(()) => {
+                add(&c.restores, 1);
+                add(&c.restored_strips, self.plan.len() as u64 - 1);
+                add(&c.restored_bytes, self.bytes());
+            }
+            Err(_) => add(&c.restore_failures, 1),
+        }
+        r
+    }
+
+    fn run_inner(&self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<(), RestoreError> {
+        let sh = &self.sh;
+        let stride = sh.layout.stride as usize;
+        let token_bytes = sh.layout.token_bytes() as usize;
+        let mut buf = sh.read_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < self.plan.len() {
+            // A run: neighbours in one log segment, as much as the read buffer holds.
+            let first = &self.plan[i];
+            let mut run = first.rec.loc.stored_bytes as usize;
+            let mut j = i + 1;
+            while j < self.plan.len() {
+                let (prev, next) = (&self.plan[j - 1].rec.loc, &self.plan[j].rec.loc);
+                if next.segment != prev.segment || next.offset != prev.end() || run + next.stored_bytes as usize > buf.len() {
+                    break;
+                }
+                run += next.stored_bytes as usize;
+                j += 1;
+            }
+            if let Err(e) = first.file.read_at(first.rec.loc.offset, &mut buf[..run]) {
+                // Which record the drive could not return is unknown; the first one's node is an
+                // ancestor of every later one, so dropping it drops them all.
+                self.quarantine(first);
+                return Err(RestoreError::Io(e.to_string()));
+            }
+            if !first.file.is_direct() {
+                first.file.drop_cache(first.rec.loc.offset, run as u64);
+            }
+            let base = first.rec.loc.offset;
+            let data: &[u8] = &buf[..run];
+            let check = |p: &Planned| {
+                let at = (p.rec.loc.offset - base) as usize;
+                let bytes = &data[at..at + p.rec.loc.stored_bytes as usize];
+                let strip = (p.kind == Kind::Kv).then(|| &tokens[p.position as usize - stride..p.position as usize]);
+                verify(sh, p, bytes, strip)
+            };
+            let records = &self.plan[i..j];
+            let verdicts: Vec<Result<(), RecordError>> =
+                if records.len() > 1 { sh.hash_pool.install(|| records.par_iter().map(check).collect()) } else { vec![sh.hash_pool.install(|| check(first))] };
+            for (p, v) in records.iter().zip(verdicts) {
+                if let Err(error) = v {
+                    self.quarantine(p);
+                    tracing::warn!(kind = p.kind.name(), position = p.position, key = %p.key.short(), %error, "SSD prefix cache: record failed verification, dropped");
+                    return Err(RestoreError::Corrupt { kind: p.kind, position: p.position, error });
+                }
+            }
+            for p in records {
+                let at = (p.rec.loc.offset - base) as usize + RECORD_HEADER_BYTES;
+                let payload = &data[at..at + sh.layout.payload_bytes(p.kind) as usize];
+                match p.kind {
+                    Kind::Kv => sink.strip(p.position, &payload[token_bytes..]),
+                    Kind::Checkpoint => sink.checkpoint(p.position, payload),
+                }
+                .map_err(RestoreError::Sink)?;
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
+    fn quarantine(&self, p: &Planned) {
+        add(&self.sh.counters.corrupt_records, 1);
+        let mut st = self.sh.lock();
+        st.index.quarantine(&p.key);
+        st.drops.push((p.kind, p.key));
+        drop(st);
+        let _ = self.tx.try_send(Msg::Wake);
+    }
+
+    /// The first position whose KV strip the restore delivers is `from + stride`.
+    pub fn from(&self) -> u64 {
+        self.from
+    }
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let Some(last) = self.plan.last() else { return };
+        let mut st = self.sh.lock();
+        // Its GDP checkpoint may have been dropped as corrupt while this held the node: readers do
+        // not change the tree, so the node is handed to the writer.
+        if st.index.unpin(&last.key) {
+            st.prune.push(last.key);
+            drop(st);
+            let _ = self.tx.try_send(Msg::Wake);
+        }
+    }
+}
+
+/// Every check a record passes before one of its bytes is used (ADR-008, "Reading").
+fn verify(sh: &Shared, want: &Planned, bytes: &[u8], tokens: Option<&[u32]>) -> Result<(), RecordError> {
+    let h = RecordHeader::decode(bytes)?;
+    let layout = &sh.layout;
+    let same = |ok: bool, field: &'static str| if ok { Ok(()) } else { Err(RecordError::Mismatch(field)) };
+    same(h.kind == want.kind, "kind")?;
+    same(h.namespace == sh.ns.key(), "namespace")?;
+    same(h.key == want.key, "key")?;
+    same(h.parent == want.parent, "parent")?;
+    same(h.position == want.position, "position")?;
+    same(h.seq == want.rec.seq, "sequence number")?;
+    same(h.segment == want.rec.loc.segment, "segment")?;
+    same(h.offset == want.rec.loc.offset, "offset")?;
+    same(h.stored_bytes == want.rec.loc.stored_bytes && h.stored_bytes == layout.stored_bytes(h.kind), "stored length")?;
+    same(h.payload_bytes == layout.payload_bytes(h.kind), "payload length")?;
+    same(h.stride == layout.stride, "stride")?;
+    let payload = &bytes[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + h.payload_bytes as usize];
+    if sh.hash(payload) != h.payload_blake3 {
+        return Err(RecordError::Payload);
+    }
+    if let Some(tokens) = tokens {
+        let stored = payload[..layout.token_bytes() as usize].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        if !stored.eq(tokens.iter().copied()) {
+            return Err(RecordError::Tokens);
+        }
+    }
+    Ok(())
+}
+
+/// A block-aligned buffer of consecutive records being filled: the unit the writer appends with
+/// one write. Returned to the store's pool when dropped.
+pub struct Chunk {
+    inner: Option<ChunkBuf>,
+    used: usize,
+    sh: Arc<Shared>,
+}
+
+impl Chunk {
+    /// Whether one more record of `kind` fits.
+    pub fn fits(&self, kind: Kind) -> bool {
+        self.used as u64 + self.sh.layout.stored_bytes(kind) <= self.sh.sizes.chunk
+    }
+
+    /// Reserves the next record and returns its payload to fill: for a KV strip, the token ids
+    /// (little-endian) and then the strip's state bytes; for a GDP checkpoint, the GDP state.
+    /// `None` if the record does not fit.
+    pub fn push(&mut self, kind: Kind, key: Key, parent: Key, position: u64) -> Option<&mut [u8]> {
+        if !self.fits(kind) {
+            return None;
+        }
+        let layout = self.sh.layout;
+        let (stored, payload) = (layout.stored_bytes(kind) as usize, layout.payload_bytes(kind) as usize);
+        let at = self.used;
+        let inner = self.inner.as_mut().unwrap();
+        inner.recs.push(ChunkRec { kind, key, parent, position, at });
+        self.used += stored;
+        let rec = &mut inner.buf[at..at + stored];
+        // The buffer is reused: the padding must not carry bytes of an earlier record.
+        rec[RECORD_HEADER_BYTES + payload..].fill(0);
+        Some(&mut rec[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + payload])
+    }
+
+    pub fn records(&self) -> usize {
+        self.inner.as_ref().map_or(0, |c| c.recs.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.used == 0
+    }
+
+    /// Stored bytes of the records pushed so far.
+    pub fn bytes(&self) -> u64 {
+        self.used as u64
+    }
+
+    pub(crate) fn parts(&mut self) -> (&mut AlignedBuf, &[ChunkRec], usize) {
+        let inner = self.inner.as_mut().unwrap();
+        (&mut inner.buf, &inner.recs, self.used)
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.inner.take() {
+            c.recs.clear();
+            self.sh.free_chunks.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+        }
+    }
+}
+
+/// One transaction being spilled: chunks, then `commit`. Dropped uncommitted, it is aborted and
+/// its bytes are punched.
+///
+/// Nothing here waits for the writer or the drive. There is no acknowledgement either: whether a
+/// transaction committed shows in the index ([`SsdPrefixCache::has_checkpoint`]), and a transaction
+/// that did not is simply not there.
+pub struct SpillTxn {
+    id: u64,
+    tx: SyncSender<Msg>,
+    open: bool,
+    /// A chunk could not be handed over: the transaction must not commit without it.
+    broken: bool,
+}
+
+impl SpillTxn {
+    /// Hands a filled chunk to the writer.
+    pub fn submit(&mut self, chunk: Chunk) {
+        if !chunk.is_empty() && !self.broken && self.tx.try_send(Msg::Data { txn: self.id, chunk }).is_err() {
+            self.broken = true;
+        }
+    }
+
+    /// Asks the writer to make the transaction durable and then publish it.
+    pub fn commit(mut self) {
+        if !self.broken {
+            // If even this cannot be queued, the writer discards the transaction at the next one.
+            self.open = self.tx.try_send(Msg::Commit { txn: self.id }).is_err();
+        }
+    }
+}
+
+impl Drop for SpillTxn {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self.tx.try_send(Msg::Abort { txn: self.id });
+        }
+    }
+}
+
+/// The SSD prefix cache of one namespace. Clones share the store; the last one dropped stops the
+/// writer thread after it has finished everything handed to it.
+#[derive(Clone)]
+pub struct SsdPrefixCache {
+    inner: Arc<Handle>,
+}
+
+impl SsdPrefixCache {
+    /// Opens (creating it if needed) the namespace `ns` of the SSD prefix cache directory `dir`.
+    #[cfg(unix)]
+    pub fn open(dir: &Path, ns: &Namespace, cfg: SsdCacheConfig) -> Result<(SsdPrefixCache, OpenReport), SsdCacheError> {
+        SsdPrefixCache::open_on(Arc::new(crate::os::OsVfs), dir, ns, cfg)
+    }
+
+    /// As [`SsdPrefixCache::open`], on any filesystem (the simulation, in tests).
+    pub fn open_on(vfs: Arc<dyn Vfs>, dir: &Path, ns: &Namespace, cfg: SsdCacheConfig) -> Result<(SsdPrefixCache, OpenReport), SsdCacheError> {
+        let started = std::time::Instant::now();
+        let layout = ns.layout();
+        let sizes = Sizes::resolve(&cfg, &layout)?;
+        let hash_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(cfg.hash_threads)
+            .thread_name(|i| format!("spk-ssd-hash-{i}"))
+            .build()
+            .map_err(|e| SsdCacheError::Config(format!("hash pool: {e}")))?;
+        let recovered = recover::recover(&vfs, dir, ns, cfg.io)?;
+        let mut report = recovered.report.clone();
+        let free_chunks = (0..cfg.chunks).map(|_| ChunkBuf { buf: AlignedBuf::new(sizes.chunk as usize), recs: Vec::with_capacity(64) }).collect();
+        let sh = Arc::new(Shared {
+            vfs,
+            root_dir: dir.to_path_buf(),
+            dir: dir.join(ns.dir_name()),
+            ns: ns.clone(),
+            layout,
+            sizes,
+            io: cfg.io,
+            observer: cfg.observer.clone(),
+            state: Mutex::new(recovered.state),
+            counters: Counters::default(),
+            free_chunks: Mutex::new(free_chunks),
+            read_buf: Mutex::new(AlignedBuf::new(sizes.read_buffer as usize)),
+            hash_pool,
+            writes_disabled: AtomicBool::new(false),
+            next_txn: AtomicU64::new(1),
+            _lock: recovered.lock,
+        });
+        // Every chunk can be in flight at once, each with its transaction's control messages.
+        let (tx, rx) = sync_channel(cfg.chunks * 4 + 16);
+        let mut w =
+            writer::Writer::new(sh.clone(), rx, recovered.manifest, recovered.next_seq, recovered.next_segment, recovered.dead_bytes, report.foreign_bytes);
+        // A budget lowered since the last run is enforced before the first request.
+        w.settle();
+        w.publish_gauges();
+        {
+            let st = sh.lock();
+            report.strips = st.index.strips();
+            report.checkpoints = st.index.checkpoints();
+            report.live_bytes = st.index.live_bytes();
+        }
+        report.generation = sh.counters.manifest_generation.load(Ordering::Relaxed);
+        let writer =
+            std::thread::Builder::new().name("spk-ssd-writer".into()).spawn(move || w.run()).map_err(|e| SsdCacheError::io("spawning the writer thread", e))?;
+        report.open_micros = started.elapsed().as_micros() as u64;
+        Ok((SsdPrefixCache { inner: Arc::new(Handle { sh, tx, writer: Mutex::new(Some(writer)) }) }, report))
+    }
+
+    fn sh(&self) -> &Arc<Shared> {
+        &self.inner.sh
+    }
+
+    pub fn namespace(&self) -> &Namespace {
+        &self.sh().ns
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.sh().layout
+    }
+
+    /// `key(0)` of this namespace.
+    pub fn root(&self) -> Key {
+        self.sh().ns.key()
+    }
+
+    /// Walks the index along `tokens` and returns the deepest restore point `p` with
+    /// `floor + min_gain ≤ p ≤ limit`, pinned and ready to be read. `floor` is the grid position
+    /// the caller already has state for: only the KV strips above it are read. No file I/O.
+    pub fn find(&self, tokens: &[u32], floor: u64, limit: u64, min_gain: u64) -> Option<Restore> {
+        let sh = self.sh();
+        let stride = sh.layout.stride as u64;
+        let floor = floor - floor % stride;
+        add(&sh.counters.lookups, 1);
+        let mut st = sh.lock();
+        let mut key = sh.ns.key();
+        let mut best: Option<(u64, Key)> = None;
+        let mut position = 0u64;
+        for strip in tokens.chunks_exact(stride as usize) {
+            position += stride;
+            if position > limit {
+                break;
+            }
+            key = child_key(&key, strip);
+            let Some(node) = st.index.usable(&key) else { break };
+            if node.position != position {
+                break;
+            }
+            if node.ckpt.is_some() && position >= floor + min_gain.max(1) {
+                best = Some((position, key));
+            }
+        }
+        let (position, key) = best?;
+        // The path back up to the floor, then the GDP checkpoint.
+        let mut plan = Vec::with_capacity(((position - floor) / stride) as usize + 1);
+        let node = st.index.get(&key)?;
+        let ckpt = node.ckpt?;
+        let file = |st: &State, loc: &Loc| st.segments.get(&loc.segment).map(|s| s.file.clone());
+        plan.push(Planned { kind: Kind::Checkpoint, key, parent: node.parent, position, rec: ckpt.rec, file: file(&st, &ckpt.rec.loc)? });
+        let mut at = key;
+        loop {
+            let n = st.index.get(&at)?;
+            if n.position <= floor {
+                break;
+            }
+            let rec = n.kv?;
+            plan.push(Planned { kind: Kind::Kv, key: at, parent: n.parent, position: n.position, rec, file: file(&st, &rec.loc)? });
+            at = n.parent;
+        }
+        plan.reverse();
+        if !st.index.pin(&key) {
+            return None;
+        }
+        st.touch(&key);
+        drop(st);
+        add(&sh.counters.lookup_hits, 1);
+        Some(Restore { sh: sh.clone(), tx: self.inner.tx.clone(), position, from: floor, plan })
+    }
+
+    /// How many of `keys` — `key(stride)`, `key(2·stride)`, … of one path — are nodes, counted
+    /// from the first. A spill starts after them.
+    pub fn present(&self, keys: &[Key]) -> usize {
+        let st = self.sh().lock();
+        keys.iter().take_while(|k| st.index.usable(k).is_some()).count()
+    }
+
+    /// Whether the node `key` holds a GDP checkpoint; if so it counts as used now.
+    pub fn has_checkpoint(&self, key: &Key) -> bool {
+        let mut st = self.sh().lock();
+        let has = st.index.usable(key).is_some_and(|n| n.ckpt.is_some());
+        if has {
+            st.touch(key);
+        }
+        has
+    }
+
+    /// Whether the store still writes (it stops for good at the first write or flush error).
+    pub fn writes_enabled(&self) -> bool {
+        !self.sh().writes_disabled.load(Ordering::Relaxed)
+    }
+
+    /// A free chunk to fill, if there is one. With none, the writer is behind: try again later.
+    pub fn chunk(&self) -> Option<Chunk> {
+        let sh = self.sh();
+        let inner = sh.free_chunks.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+        Some(Chunk { inner: Some(inner), used: 0, sh: sh.clone() })
+    }
+
+    /// Starts a transaction whose first new node hangs below `parent` (an existing node, or
+    /// [`SsdPrefixCache::root`]). `None` once writes are disabled.
+    pub fn begin(&self, parent: Key) -> Option<SpillTxn> {
+        if !self.writes_enabled() {
+            return None;
+        }
+        let id = self.sh().next_txn.fetch_add(1, Ordering::Relaxed);
+        let tx = self.inner.tx.clone();
+        // A full queue means the writer is far behind: the caller tries again later.
+        tx.try_send(Msg::Begin { txn: id, parent }).ok()?;
+        Some(SpillTxn { id, tx, open: true, broken: false })
+    }
+
+    /// Whether the whole path to grid position `position` — every KV strip from the root and one
+    /// GDP checkpoint — fits the budget at all. A spill that cannot fit is not worth starting.
+    pub fn fits_path(&self, position: u64) -> bool {
+        let sh = self.sh();
+        let strips = position / sh.layout.stride as u64;
+        strips.saturating_mul(sh.layout.stored_bytes(Kind::Kv)).saturating_add(sh.layout.stored_bytes(Kind::Checkpoint)) <= sh.sizes.budget
+    }
+
+    /// Returns once the writer has finished everything handed to it before this call. `false` if
+    /// it did not within `timeout`.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.inner.tx.send(Msg::Barrier(tx)).is_err() {
+            return false;
+        }
+        rx.recv_timeout(timeout).is_ok()
+    }
+
+    pub fn stats(&self) -> Stats {
+        let sh = self.sh();
+        let mut s = sh.counters.snapshot();
+        s.writes_disabled = sh.writes_disabled.load(Ordering::Relaxed);
+        s.budget_bytes = sh.sizes.budget;
+        s
+    }
+
+    /// Every record the index holds, in no particular order.
+    pub fn entries(&self) -> Vec<Entry> {
+        let st = self.sh().lock();
+        let mut out = Vec::with_capacity((st.index.strips() + st.index.checkpoints()) as usize);
+        for (key, n) in st.index.nodes() {
+            if let Some(r) = n.kv {
+                out.push(Entry { kind: Kind::Kv, key: *key, parent: n.parent, position: n.position, loc: r.loc, seq: r.seq, tick: 0 });
+            }
+            if let Some(c) = n.ckpt {
+                out.push(Entry { kind: Kind::Checkpoint, key: *key, parent: n.parent, position: n.position, loc: c.rec.loc, seq: c.rec.seq, tick: c.tick });
+            }
+        }
+        out
+    }
+
+    /// Checks both tree invariants and the index's counters from scratch.
+    pub fn check(&self) -> Result<(), String> {
+        self.sh().lock().index.check()
+    }
+
+    /// Reads and verifies one record and returns its payload (tools and tests; a restore goes
+    /// through [`SsdPrefixCache::find`]).
+    pub fn read(&self, kind: Kind, key: &Key) -> Result<Vec<u8>, RestoreError> {
+        let sh = self.sh();
+        let planned = {
+            let st = sh.lock();
+            let missing = || RestoreError::Io(format!("no {} under {key:?}", kind.name()));
+            let n = st.index.get(key).ok_or_else(missing)?;
+            let rec = match kind {
+                Kind::Kv => n.kv,
+                Kind::Checkpoint => n.ckpt.map(|c| c.rec),
+            }
+            .ok_or_else(missing)?;
+            let file = st.segments.get(&rec.loc.segment).ok_or_else(missing)?.file.clone();
+            Planned { kind, key: *key, parent: n.parent, position: n.position, rec, file }
+        };
+        let mut buf = AlignedBuf::new(planned.rec.loc.stored_bytes as usize);
+        planned.file.read_at(planned.rec.loc.offset, &mut buf).map_err(|e| RestoreError::Io(e.to_string()))?;
+        verify(sh, &planned, &buf, None).map_err(|error| RestoreError::Corrupt { kind, position: planned.position, error })?;
+        Ok(buf[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + sh.layout.payload_bytes(kind) as usize].to_vec())
+    }
+}
