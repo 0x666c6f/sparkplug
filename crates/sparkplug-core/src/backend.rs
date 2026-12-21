@@ -630,6 +630,20 @@ pub struct SpkSmqaArgs {
     pub head_dim: u32,
     pub topk: u32,
     pub row_sel: u32,
+    /// M1 addition: f32 scratch of `parts_floats` floats for the CUDA kernel's per-block partial
+    /// sums (see [`smqa_parts_floats`]); null, or too small for two blocks per row, means one
+    /// block per row. The reference backend ignores it.
+    pub parts: Dev,
+    pub parts_floats: u32,
+    pub reserved: u32,
+}
+
+/// Floats of `SpkSmqaArgs::parts` that let each of `rows` rows be split over `blocks` blocks:
+/// per row, a (maximum, sum) pair per head and block, padded to a line, then the blocks' partial
+/// sums with the head dimension padded to a line.
+pub fn smqa_parts_floats(rows: u32, blocks: u32, heads: u32, head_dim: u32) -> u64 {
+    let pad32 = |v: u64| v.div_ceil(32) * 32;
+    rows as u64 * (pad32(2 * heads as u64 * blocks as u64) + blocks as u64 * heads as u64 * pad32(head_dim as u64))
 }
 
 /// K13 arguments.
@@ -827,7 +841,7 @@ pub fn abi_layout() -> AbiLayout {
                 scores_rows
             ]
         ),
-        layout!(SpkSmqaArgs, "SpkSmqaArgs", [qkv, sel, out, ctl, slot, rows, kv_layer, heads, head_dim, topk, row_sel]),
+        layout!(SpkSmqaArgs, "SpkSmqaArgs", [qkv, sel, out, ctl, slot, rows, kv_layer, heads, head_dim, topk, row_sel, parts, parts_floats, reserved]),
         layout!(
             SpkHeadArgs,
             "SpkHeadArgs",

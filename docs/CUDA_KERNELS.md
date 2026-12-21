@@ -9,7 +9,7 @@ in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 **Exact count: 14 kernel families (K01–K14) = 14 `.cu` files = 14 launchers, containing 30 `__global__`
 entry points.**
 
-**As built (M1).** The 14 families and 14 launchers exist; they live in 10 files with 21 `__global__`
+**As built (M1).** The 14 families and 14 launchers exist; they live in 10 files with 22 `__global__`
 entry points (families that share operand decode share a file and templates), plus the residency
 probe's `stream.cu`. Paragraphs marked "As built (M1)" below record where the implementation differs
 from this design and what was measured; the full account is [M1_NOTES.md](M1_NOTES.md).
@@ -93,7 +93,7 @@ gives 31.2 MB ÷ 225 GB/s + 5 × 2.5 µs = 151.3 µs (+0.7%). Every time project
 queued back to back and 4.9 µs with a sync each, whatever its grid; a kernel that stages activations in
 shared memory before it streams adds 4–9 µs. The fixed part of a K03 launch is therefore 6–11 µs, not
 2.5 µs: a 7.27 MB matrix takes 45 µs where the model predicts 34.8 µs. An eager K = 0 step is 396
-launcher calls and 529 kernel launches, so this fixed part is a large share of the difference between
+launcher calls and 537 kernel launches, so this fixed part is a large share of the difference between
 the projections below and what M1 measures.
 
 ### 1.4 Graphs, staging and kernel profiling
@@ -441,7 +441,11 @@ per mixer instead of 247 µs; it needs `d_model` to be a multiple of 64. (2) Sel
 four-pass radix select over the FP32 scores kept in a scratch buffer (`SpkDsaIndexArgs.scores`), not a
 two-pass histogram; ties still go to the higher position. (3) The append is two launches (`k_dsa_dots`,
 `k_dsa_append`) and the top-k two (`k_dsa_scan`, `k_dsa_select`), per group of 64 rows in prefill, where
-the scan is skipped while no row of a group sees more than `topk` positions.
+the scan is skipped while no row of a group sees more than `topk` positions. (4) A scan block takes 256
+positions at a time; their key records are contiguous (33,792 B) and are copied into shared memory as
+264 whole lines before each thread scores its position from there, in the same order as before:
+41 µs per launch at 6,000 positions where word loads per lane took 55 µs, and 0.30 s instead of 0.39 s
+for the scans of a 5,961-row prefill.
 
 Per token, per DSA mixer, the KV arena holds 528 + 132 = **660 B**; with 8 trunk DSA mixers and the MTP
 block, **5,940 B per token** (the baseline's packed row: 5,944 B per token slot `[STUDY §4.2]`).
@@ -459,6 +463,23 @@ Indexer scan per step over the 8 trunk mixers: 5.9 MB at the bench prompt's 5,63
 | Grid / block | `<<<dim3(M, 16), 256>>>` (row, head): gather keys, scores in 8 KB of shared memory, softmax, gather values |
 | Registers / shared | ≤ 48 / 8,192 B |
 | Bytes | 2,048 × 528 = 1.08 MB gathered per row per mixer (the 16 head blocks of a row hit the same rows in L2); 8 mixers × 3 rows = 25.9 MB per step, upper bound when the rows select disjoint sets |
+
+**As built (M1).** Position-major, not head-major: the (row, head) grid above read every KV row 16 times
+with one lane per row and took 168 µs per mixer at 300 positions and 1 ms at 2,048. `k_smqa` gives a
+block (256 threads, 39.7 KB of shared memory, two blocks per SM) chunks of 32 selected positions. Per
+chunk, eight warps copy the 32 KV rows into shared memory with one coalesced load per line (five lines
+per row); scores for all heads come from there (a lane holds 32 key values of one position in
+registers and reads `q` from a layout in which the eight slices of a warp hit eight banks); the chunk
+then joins a running softmax per head — maximum so far, Σ exp(score − maximum), and per channel
+Σ exp(score − maximum) · V, rescaled when the maximum moves. Grid `<<<dim3(M, B), 256>>>`: B = 1 when
+the rows fill the device (prefill), and the block stores the output; otherwise B is as large as
+`SpkSmqaArgs.parts` and the device's block slots allow (one block per chunk for a decode row), each
+block stores (maximum, sum, partial sums) and `k_smqa_merge` `<<<dim3(M, heads), 256>>>` combines them
+in block order. The result is a function of the inputs and of B, never of timing; it differs from the
+reference by rounding only (rel ≤ 1e-4 holds as a stored-BF16 bound, §6.1). Any selection is accepted:
+negative entries and entries past the capacity count for nothing, in any order. Limits: `head_dim` ≤
+256 and a multiple of 4, at most 16 heads. Measured per mixer: 28 µs in decode at 300 positions and
+about 45 µs with all 2,048 selections in use; 53 ms for a 5,961-row prefill (the first kernel: 410 ms).
 
 ### K13 `head_screen`
 

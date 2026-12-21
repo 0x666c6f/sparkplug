@@ -14,8 +14,8 @@ front.
 > backend, engine, CLI and server skeleton exist and are tested on the CPU
 > ([docs/M0_NOTES.md](docs/M0_NOTES.md)). All 14 CUDA kernel families run on a DGX Spark and agree with
 > the reference backend on the real 31.8 GB artifact, which loads in 1.9 s and generates text
-> ([docs/M1_NOTES.md](docs/M1_NOTES.md)). **Measured: exact decode (K = 0) at 45.8 tok/s against an M1
-> gate of 60; cold prefill 6.5 times slower than its gate; model parity against the baseline not yet
+> ([docs/M1_NOTES.md](docs/M1_NOTES.md)). **Measured: exact decode (K = 0) at 48.1 tok/s against an M1
+> gate of 60; cold prefill 4.7 times slower than its gate; model parity against the baseline not yet
 > run.** No MTP, no CUDA graphs, no HTTP generation yet. Every other sparkplug figure below is still a
 > projection, tagged `[ESTIMATE]`, derived from measurements of the existing baseline. Start with
 > [docs/SPEC.md](docs/SPEC.md).

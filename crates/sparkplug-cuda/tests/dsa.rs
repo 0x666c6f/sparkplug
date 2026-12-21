@@ -7,12 +7,14 @@
 #![cfg(feature = "cuda")]
 
 use sparkplug_core::backend::{
-    Backend, Dev, KernelCall, MemClass, SpkDsaIndexArgs, SpkSlotView, SpkSmqaArgs, SpkStepCtl, SpkWeight, SPK_DSA_APPEND, SPK_DSA_TOPK, SPK_ROWS_ALL,
+    smqa_parts_floats, Backend, Dev, KernelCall, MemClass, SpkDsaIndexArgs, SpkSlotView, SpkSmqaArgs, SpkStepCtl, SpkWeight, SPK_DSA_APPEND, SPK_DSA_TOPK,
+    SPK_ROWS_ALL,
 };
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::weights::TensorFormat;
+use sparkplug_cuda::shadow::ShadowBackend;
 use sparkplug_cuda::CudaBackend;
 
 const QH: u32 = 16;
@@ -47,6 +49,8 @@ struct Run {
     x_ln: Vec<u8>,
     sel: Vec<u8>,
     attn: Vec<u8>,
+    /// The same attention with the scratch that lets the device split a row over blocks.
+    attn_split: Vec<u8>,
 }
 
 /// Prefill-style: append all rows, select for all rows, attend for the last `ATTEND`; then one
@@ -79,6 +83,10 @@ fn run<B: Backend>(b: &mut B) -> Run {
     let scores = put(b, &vec![0u8; (SCORE_ROWS as u64 * CAPACITY * 4) as usize], MemClass::Scratch);
     let attn_row = (QH * HD) as u64 * 2;
     let attn = put(b, &vec![0u8; ((ATTEND + 1) as u64 * attn_row) as usize], MemClass::Scratch);
+    let attn_split = put(b, &vec![0u8; ((ATTEND + 1) as u64 * attn_row) as usize], MemClass::Scratch);
+    // Room for 16 blocks per row of the prefill-style call and for one block per chunk of the step.
+    let parts_floats = smqa_parts_floats(ATTEND as u32, 16, QH, HD).max(smqa_parts_floats(1, TOPK.div_ceil(32), QH, HD)) as u32;
+    let parts = put(b, &vec![0u8; parts_floats as usize * 4], MemClass::Scratch);
     let idx = SpkDsaIndexArgs {
         qkv,
         x,
@@ -121,8 +129,10 @@ fn run<B: Backend>(b: &mut B) -> Run {
         head_dim: HD,
         topk: TOPK,
         row_sel: SPK_ROWS_ALL,
+        ..Default::default()
     };
     b.launch(&KernelCall::SmqaAttend(&att)).unwrap();
+    b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs { out: attn_split, parts, parts_floats, ..att })).unwrap();
     // The decode step: one row at ctl.position, its buffers at row index ROWS.
     let r = ROWS as u64;
     let step = SpkDsaIndexArgs {
@@ -140,6 +150,7 @@ fn run<B: Backend>(b: &mut B) -> Run {
     b.launch(&KernelCall::DsaIndex(&SpkDsaIndexArgs { ops: SPK_DSA_TOPK, ..step })).unwrap();
     let att = SpkSmqaArgs { qkv: step.qkv, sel: step.sel, out: attn + ATTEND as u64 * attn_row, rows: 1, ..att };
     b.launch(&KernelCall::SmqaAttend(&att)).unwrap();
+    b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs { out: attn_split + ATTEND as u64 * attn_row, parts, parts_floats, ..att })).unwrap();
     Run {
         kv_rows: read(b, kv, rows as u64 * kvb),
         index_keys: read(b, ik, rows as u64 * ikb),
@@ -147,6 +158,7 @@ fn run<B: Backend>(b: &mut B) -> Run {
         x_ln: read(b, x_ln, (rows * D * 2) as u64),
         sel: read(b, sel, rows as u64 * TOPK as u64 * 4),
         attn: read(b, attn, (ATTEND + 1) as u64 * attn_row),
+        attn_split: read(b, attn_split, (ATTEND + 1) as u64 * attn_row),
     }
 }
 
@@ -178,7 +190,80 @@ fn append_and_selection_are_exact_and_attention_meets_its_tolerance_at_model_geo
     let last = sel(&want, ROWS);
     assert!(last.iter().all(|&s| s >= 0) && last.windows(2).all(|w| w[0] < w[1]) && (last[TOPK as usize - 1] as usize) < ROWS + 1);
     assert!(sel(&want, 100)[..101].iter().enumerate().all(|(i, &s)| s == i as i32) && sel(&want, 100)[101] == -1);
-    let (x_ln, attn) = (rel(&got.x_ln, &want.x_ln), rel(&got.attn, &want.attn));
-    eprintln!("K11/K12 at model geometry, {} positions: KV rows, indexer keys, head weights and selection exact; x_ln rel {x_ln:.3e} as stored; attention rel {attn:.3e} ({} rows)", ROWS + 1, ATTEND + 1);
-    assert!(x_ln <= 1e-4 && attn <= 1e-4);
+    assert!(want.attn == want.attn_split, "the reference ignores the scratch");
+    let (x_ln, attn, split) = (rel(&got.x_ln, &want.x_ln), rel(&got.attn, &want.attn), rel(&got.attn_split, &want.attn));
+    eprintln!(
+        "K11/K12 at model geometry, {} positions: KV rows, indexer keys, head weights and selection exact; x_ln rel {x_ln:.3e} as stored; attention rel {attn:.3e} one block per row, {split:.3e} split over blocks ({} rows)",
+        ROWS + 1,
+        ATTEND + 1
+    );
+    assert!(x_ln <= 1e-4 && attn <= 1e-4 && split <= 1e-4);
+}
+
+/// K12 on selections the top-k never produces but the contract allows — holes, any order, a
+/// last chunk that is not full, a row with a single position — at head dimensions that leave the
+/// kernel's slices and scale groups partly empty and put KV rows at every offset of a line. The
+/// shadow backend runs each launch on the device and on the reference and judges the output.
+#[test]
+fn attention_takes_any_selection_at_any_geometry() {
+    let h = |i: u64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40;
+    for (case, &(heads, hd, topk, capacity)) in [(5u32, 20u32, 70u32, 200u64), (16, 200, 100, 300), (3, 256, 33, 64), (16, 128, 64, 4096)].iter().enumerate() {
+        let (mut b, parity) = ShadowBackend::new().expect("backend");
+        let kvb = kv_row_bytes(hd) as u64;
+        let groups = hd.div_ceil(128) as usize;
+        // KV rows: any E4M3 code but the two NaNs, power-of-two scales of different sizes.
+        let mut kv = vec![0u8; (capacity * kvb) as usize];
+        for (s, row) in kv.chunks_exact_mut(kvb as usize).enumerate() {
+            for (c, byte) in row[..2 * hd as usize].iter_mut().enumerate() {
+                let v = (h((case * 1_000_003 + s * 4099 + c) as u64) % 256) as u8;
+                *byte = if v & 0x7F == 0x7F { v & 0xF3 } else { v };
+            }
+            for g in 0..2 * groups {
+                let scale = 2f32.powi((h((s * 31 + g + 7 * case) as u64) % 5) as i32 - 9);
+                row[2 * hd as usize + 4 * g..2 * hd as usize + 4 * g + 4].copy_from_slice(&scale.to_le_bytes());
+            }
+        }
+        let kv = put(&mut b, &kv, MemClass::State);
+        let mut sv = SpkSlotView { capacity_tokens: capacity, kv_layers: 1, ..Default::default() };
+        sv.kv_rows[0] = kv;
+        let slot = put(&mut b, &sv.to_bytes(), MemClass::Control);
+        let rows = 4u32;
+        let qkv_w = ((heads + 2) * hd) as usize;
+        let q: Vec<f32> = (0..rows as usize * qkv_w).map(|i| (h((i + 17 * case) as u64) % 2001) as f32 / 1000.0 - 1.0).collect();
+        let qkv = put(&mut b, &f32_to_bf16_bytes(&q), MemClass::Scratch);
+        // Row 0: every entry, in a scrambled order. Row 1: holes. Row 2: one position, in the last
+        // entry. Row 3: the first chunk empty.
+        let mut sel = vec![-1i32; (rows * topk) as usize];
+        for i in 0..topk as usize {
+            let pos = |salt: usize| (h((i * 7919 + salt) as u64) % capacity) as i32;
+            sel[i] = pos(1 + case);
+            if i % 3 != 1 {
+                sel[topk as usize + i] = pos(2 + case);
+            }
+            if i >= 32 {
+                sel[3 * topk as usize + i] = pos(3 + case);
+            }
+        }
+        sel[3 * topk as usize - 1] = (capacity - 1) as i32;
+        let sel = put(&mut b, &sel.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>(), MemClass::Scratch);
+        let out_bytes = (rows * heads * hd * 2) as usize;
+        let out = put(&mut b, &vec![0u8; out_bytes], MemClass::Scratch);
+        let chunks = topk.div_ceil(32);
+        let parts_floats = smqa_parts_floats(rows, chunks, heads, hd) as u32;
+        let parts = put(&mut b, &vec![0u8; parts_floats as usize * 4], MemClass::Scratch);
+        let att = SpkSmqaArgs { qkv, sel, out, slot, rows, kv_layer: 0, heads, head_dim: hd, topk, row_sel: SPK_ROWS_ALL, ..Default::default() };
+        // One block per row; one block per chunk; and a scratch that only holds two blocks per row.
+        b.launch(&KernelCall::SmqaAttend(&att)).unwrap();
+        b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs { parts, parts_floats, ..att })).unwrap();
+        b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs { parts, parts_floats: smqa_parts_floats(rows, 2, heads, hd) as u32, ..att })).unwrap();
+        // One row alone, as a decode step launches it.
+        b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs { qkv: qkv + qkv_w as u64 * 2, sel: sel + topk as u64 * 4, rows: 1, parts, parts_floats, ..att }))
+            .unwrap();
+        let got = bf16_slice_to_f32(&read(&mut b, out, out_bytes as u64));
+        assert!(got.iter().all(|v| v.is_finite()) && got.iter().any(|&v| v != 0.0));
+        let rep = parity.snapshot();
+        eprintln!("heads {heads}, head_dim {hd}, top-k {topk}:\n{}", rep.table());
+        assert!(rep.failures.is_empty(), "{} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
+        assert!(rep.reference_only().is_empty() && rep.families.get("K12").is_some_and(|f| f.launches == 4));
+    }
 }

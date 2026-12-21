@@ -264,6 +264,12 @@ typedef struct SpkSmqaArgs {
   const void* qkv;  const void* sel;  void* out;
   const SpkStepCtl* ctl;  const SpkSlotView* slot;
   uint32_t rows, kv_layer, heads, head_dim, topk, row_sel;
+  /* M1: f32 scratch [parts_floats] of the CUDA kernel. With it, the selected positions of a row
+   * are split over several blocks and a second launch merges their partial sums; without it (or
+   * when it is too small for two blocks per row) one block per row walks them all. Sized by the
+   * caller: rows × (pad32(2·heads·B) + B·heads·pad32(head_dim)) floats let a row use B blocks.
+   * The reference backend ignores it. */
+  void* parts;  uint32_t parts_floats, reserved;
 } SpkSmqaArgs;
 
 enum { SPK_HEAD_SCREEN = 1, SPK_HEAD_RESCORE = 2, SPK_HEAD_FULL = 4, SPK_HEAD_ARGMAX = 8 };

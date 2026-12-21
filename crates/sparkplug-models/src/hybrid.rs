@@ -210,6 +210,9 @@ impl HybridArch {
 
 /// Rows of the indexer-score scratch (`idx_scores`).
 const SCORE_ROWS: u32 = 64;
+/// Rows the attention scratch (`attn_parts`) lets K12 split over one block per 32 selected
+/// positions: the rows of a decode step. A pass of more rows gets fewer blocks per row.
+const PART_ROWS: u32 = 4;
 const BF16: u64 = 2;
 const F32: u64 = 4;
 
@@ -320,6 +323,9 @@ impl ModelArch for HybridArch {
             // Indexer scores of the CUDA top-k (K11): `max_context` positions for each row of a
             // group of SCORE_ROWS rows (the launcher takes the rows of a pass group by group).
             add("idx_scores", SCORE_ROWS as u64 * limits.max_context.max(1) as u64 * F32);
+            // Partial sums of the CUDA attention (K12), which splits a row's selected positions
+            // over blocks of 32 when there are few rows.
+            add("attn_parts", smqa_parts_floats(PART_ROWS, d.idx_topk.div_ceil(32), d.attn_heads, d.head_dim) * F32);
         }
         if self.has_ffn(FfnKind::Dense) {
             add("mlp_h", m * d.hidden as u64 * BF16);
@@ -440,6 +446,8 @@ impl ModelArch for HybridArch {
             gdp_rec: opt("gdp_rec"),
             idx_scores: opt("idx_scores"),
             score_stride: scratch.buffers.get("idx_scores").map(|b| (b.bytes / (SCORE_ROWS as u64 * F32)) as u32).unwrap_or(0),
+            attn_parts: opt("attn_parts"),
+            attn_parts_floats: scratch.buffers.get("attn_parts").map(|b| (b.bytes / F32) as u32).unwrap_or(0),
             qkv: opt("qkv"),
             head_w: opt("head_w"),
             x_ln: opt("x_ln"),
@@ -568,6 +576,9 @@ struct Bufs {
     idx_scores: Dev,
     /// Positions per row of `idx_scores`.
     score_stride: u32,
+    attn_parts: Dev,
+    /// Floats of `attn_parts`.
+    attn_parts_floats: u32,
     qkv: Dev,
     head_w: Dev,
     x_ln: Dev,
@@ -846,6 +857,9 @@ impl BoundHybrid {
                     head_dim: dm.head_dim,
                     topk: dm.idx_topk,
                     row_sel: SPK_ROWS_ALL,
+                    parts: b.attn_parts,
+                    parts_floats: b.attn_parts_floats,
+                    reserved: 0,
                 };
                 sink.launch(&KernelCall::SmqaAttend(&att))?;
                 self.linear(sink, pass, *o_proj, b.attn, b.upd, Epi::None)

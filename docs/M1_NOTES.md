@@ -8,8 +8,8 @@ and every deviation names the code that carries it.
 
 **M1 is not finished.** All 14 kernel families run on the GPU and meet their kernel tolerances against
 the reference backend, on the tiny fixture and on the real 31.8 GB artifact, and the real model generates
-text end to end. The performance gates are not met: exact decode runs at 45.8 tok/s against a gate of 60,
-and cold prefill is 6.5 times slower than its gate. Model parity against baseline dumps (P-10) has not
+text end to end. The performance gates are not met: exact decode runs at 48.1 tok/s against a gate of 60,
+and cold prefill is 4.7 times slower than its gate. Model parity against baseline dumps (P-10) has not
 been run.
 
 ## 1. Gates
@@ -18,9 +18,9 @@ been run.
 |---|---|---|---|
 | G-N1 | KP-01…KP-14 at the tolerances of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1; P-11 | 0 failed comparisons on the tiny fixture (W25 and MXFP4 variants, chunked prefill) and on the real artifact (§4); P-11 holds per kernel and per token, not bit for bit across the whole model (§6.4) | **pass at kernel level; P-11 needs a decision** |
 | G-N2 | P-10 against baseline dumps at calibrated thresholds | not run: no baseline dumps exist yet | **owed** |
-| G-D0 | exact decode ≥ 60 tok/s at c1; K03, K06, K13 ≥ 200 GB/s | 45.8 tok/s (256 tokens after a 38-token prompt); K03 173 GB/s, K06 110 GB/s, K13 211 GB/s | **fail** |
-| G-P1 | cold prefill, 5,960 tokens: TTFT ≤ 1.703 s | 11.02 s (5,961 tokens, 541 tok/s) | **fail** |
-| G-P2 | cold prefill, 8,139 tokens: TTFT ≤ 2.325 s | 15.61 s (8,138 tokens, 521 tok/s) | **fail** |
+| G-D0 | exact decode ≥ 60 tok/s at c1; K03, K06, K13 ≥ 200 GB/s | 48.1 tok/s (256 tokens after a 38-token prompt); K03 173 GB/s, K06 108 GB/s, K13 210 GB/s | **fail** |
+| G-P1 | cold prefill, 5,960 tokens: TTFT ≤ 1.703 s | 7.91 s (5,961 tokens, 753 tok/s) | **fail** |
+| G-P2 | cold prefill, 8,139 tokens: TTFT ≤ 2.325 s | 11.03 s (8,138 tokens, 738 tok/s) | **fail** |
 
 ROADMAP §8 says what a G-D0 failure means: stop and fix the kernels before any M2 work. §7 below is the
 ordered list of what that takes, with the measurements behind each estimate.
@@ -42,8 +42,8 @@ type-checks without nvcc).
 | K05 | `k05_router.cu` | `k_router_gate`, `k_router_select`, `k_router_fill` | gate logits, exact top-k with pruning and softmax, `Groups` record |
 | K06–K08 | `k06_experts.cu` | `k_expert<FMT, STAGE, NB>`, `k_expert_reduce` | persistent blocks pull (expert, route chunk, rows) items; W1, W2, then slot reduction with the latent norm |
 | K09, K10 | `k09_gdp.cu` | `k_gdp_prep`, `k_gdp_scan` | decode and prefill launch the same two kernels, so they are bit-identical by construction |
-| K11 | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select` | append: E4M3 KV row and indexer key; top-k: scores, then an exact four-pass radix select |
-| K12 | `k11_dsa.cu` | `k_smqa` | one block per (row, head) over the selected positions |
+| K11 | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select` | append: E4M3 KV row and indexer key; top-k: scores from key records copied line by line into shared memory, then an exact four-pass radix select |
+| K12 | `k11_dsa.cu` | `k_smqa`, `k_smqa_merge` | position-major: a block copies 32 selected KV rows into shared memory as whole lines and scores them for all heads; a running softmax per block, merged in block order when a row is split over blocks (§5.2.5) |
 | K13 | `k13_head.cu` | K03's kernels, `k_head_post` | full INT4 head through `k_linear_u4`, then argmax; the Q2 screen is M2 |
 | K14 | `k14_sample.cu` | `k_sample_verify` | greedy sample, verify, commit bookkeeping; integer logic |
 
@@ -52,7 +52,7 @@ Host side: `CudaBackend` (`src/lib.rs`, `src/device.rs`), the `shadow` parity ba
 loader (`sparkplug-format/src/reader.rs`), and the CLI: `--backend auto|reference|cuda|shadow`,
 `--residency auto|hybrid|registered|pageable|pinned|device`, `bench --suite decode|kernels|parity|residency`.
 
-Tests on the GPU (`cargo test --release -p sparkplug-cuda --features cuda`: 17 device tests and the 2
+Tests on the GPU (`cargo test --release -p sparkplug-cuda --features cuda`: 18 device tests and the 2
 ABI layout tests):
 
 | File | What it checks |
@@ -60,7 +60,7 @@ ABI layout tests):
 | `tests/smoke.rs` | probe, memory classes round trip, zeroed scratch and control memory, an empty graph, the streaming probe |
 | `tests/parity.rs` | every launch of a tiny generation against the reference, W25 and MXFP4 experts; chunked prefill |
 | `tests/gdp.rs` | K10 at model geometry; state drift over 256 free-running steps; K10 ≡ repeated K09, bit for bit |
-| `tests/dsa.rs` | K11 and K12 at model geometry: KV rows, keys, head weights, selection exact; attention within tolerance |
+| `tests/dsa.rs` | K11 and K12 at model geometry: KV rows, keys, head weights, selection exact; attention within tolerance with one block per row and with rows split over blocks. K12 on the shadow backend with selections the top-k never produces (holes, any order, partial chunks, a single position) at four geometries |
 | `tests/linear.rs` | `k_linear_u4` at the five INT4 shapes of the model, each epilogue it supports, commit rows, exponent-range edges, NaN/Inf |
 | `tests/e2e.rs` | greedy generation on the device equals the reference token for token; prefilling a generated prefix continues like decode |
 
@@ -77,57 +77,63 @@ with a 13-token prompt and 160 generated tokens takes 5.9 s of wall time in tota
 
 | Generated | tok/s | ITL p50 | ITL p95 | ITL p99 |
 |---:|---:|---:|---:|---:|
-| 256 | 45.8 | 21.8 ms | 22.4 ms | 22.8 ms |
-| 512 | 44.7 | 22.4 ms | 23.3 ms | 23.5 ms |
-| 2,048 | 38.9 | 25.7 ms | 29.5 ms | 30.2 ms |
-| after a 5,961-token prompt | 29.9 | 33.5 ms | — | — |
+| 256 | 48.1 | 20.8 ms | 21.2 ms | 21.6 ms |
+| 512 | 48.0 | 20.8 ms | 21.1 ms | 21.5 ms |
+| 2,048 | 47.8 | 20.9 ms | 21.3 ms | 21.6 ms |
+| 48, after a 5,961-token prompt | 46.2 | 21.6 ms | — | 22.7 ms |
+| 48, after an 8,138-token prompt | 46.0 | 21.6 ms | — | 23.6 ms |
 
-Decode slows with context because K12 walks the selected positions (up to 2,048) with one thread per
-position; this is the first thing to fix for real use (§7.2). TTFT for the 38-token prompt is 127 ms.
+Decode no longer slows with context. With the first K12 (one thread per selected position, one block
+per head) the first four rows read 45.8, 44.7, 38.9 and 29.9 tok/s; the position-major K12 (§5.2.5)
+removed the slope. What is left at 6,000–8,000 positions (0.8 ms per step) is, per mixer, the K11
+scan (41 µs) and select (26 µs) over all visible positions and a K12 with all 64 chunks in use.
+TTFT for the 38-token prompt is 123 ms.
 
 Progression during this pass, same bench: 40.8 tok/s with the first complete kernel set, 43.2 after
-`k_linear_u4`, 45.7–46.5 after the K11 rework.
+`k_linear_u4`, 45.7–46.5 after the K11 append rework, 48.1 after the K12 rework.
 
-**Decode by family** (`bench --suite kernels`, one sync per launcher call, 255 steps, 22.98 ms/step in
-kernels; a step is 396 launcher calls and 529 kernel launches):
+**Decode by family** (`bench --suite kernels`, one sync per launcher call, 255 steps, 21.91 ms/step in
+kernels; a step is 396 launcher calls and 537 kernel launches):
 
 | Family | Calls/step (kernels per call) | ms/step | Weight MB/step | GB/s |
 |---|---:|---:|---:|---:|
-| K03 trunk linears | 208 (1) | 12.05 | 2,086.4 | 173.2 |
-| K06 routed experts | 28 (3) | 3.71 | 407.5 | 109.8 |
-| K13 head | 1 (2) | 2.21 | 465.6 | 210.7 |
-| K12 attention | 8 (1) | 1.35 | — | — |
-| K09 GDP | 32 (2) | 1.18 | — | — |
-| K05 router | 28 (2) | 1.11 | (88 MB of gates, not counted) | — |
-| K02 norms | 73 (1) | 0.93 | — | — |
-| K11 append, top-k | 16 (2) | 0.38 | — | — |
+| K03 trunk linears | 208 (1) | 12.04 | 2,086.6 | 173.4 |
+| K06 routed experts | 28 (3) | 3.75 | 404.6 | 108.0 |
+| K13 head | 1 (2) | 2.21 | 465.6 | 210.4 |
+| K09 GDP | 32 (2) | 1.17 | — | — |
+| K05 router | 28 (2) | 1.12 | (88 MB of gates, not counted) | — |
+| K02 norms | 73 (1) | 0.94 | — | — |
+| K11 append, top-k | 16 (2) | 0.37 | — | — |
+| K12 attention | 8 (2) | 0.25 | — | — |
 | K14, K01 | 2 (1) | 0.06 | — | — |
 
-By weight matrix (µs per launch → GB/s): INT4 `[18432×3072]` 162.0 → 202; `[12288×3072]` 111.2 → 196;
-`[4096×3072]` 44.7 → 163; `[3072×4096]` 45.7 → 159; `[3072×1536]` 25.4 → 107; `[3072×12288]` (FP16 path)
-148.1 → 147; MXFP8 `[4608×3072]` 74.1 → 197; `[3072×4096]` 72.7 → 178; `[3072×768]` 18.9 → 128;
-`[768×3072]` (WHT epilogue) 21.9 → 111; `[512×3072]` 20.2 → 80; one K06 call (3 kernels, 14.6 MB)
-132.5 µs → 110; the head 2,210 µs → 211. Large matrices are near the DRAM bound of 233 GB/s; small ones
+By weight matrix (µs per launch → GB/s): INT4 `[18432×3072]` 162.6 → 201; `[12288×3072]` 111.1 → 196;
+`[4096×3072]` 44.6 → 163; `[3072×4096]` 45.6 → 160; `[3072×1536]` 25.1 → 109; `[3072×12288]` (FP16 path)
+147.8 → 148; MXFP8 `[4608×3072]` 74.4 → 196; `[3072×4096]` 71.2 → 182; `[3072×768]` 18.7 → 130;
+`[768×3072]` (WHT epilogue) 22.0 → 111; `[512×3072]` 20.1 → 81; one K06 call (3 kernels, 14.5 MB)
+133.8 µs → 108; the head 2,213 µs → 210. Large matrices are near the DRAM bound of 233 GB/s; small ones
 are dominated by the fixed cost of a launch (§5.2).
 
-**Where the gate is.** A K = 0 step streams 2,959.5 MB of weights through K03, K06 and K13: 12.7 ms at
-233 GB/s, against 18.0 ms measured. The other families take 5.0 ms in the profile (about 4.4 ms without
-the profiler's syncs), of which only the router's 88 MB of gates is streaming. So even with every
-weight at the DRAM bound a step would take about 17 ms, 58 tok/s, and the gate is 16.7 ms: G-D0 needs
-the remaining bandwidth and a smaller fixed part as well (fewer launches, fused norms, a K12 that does
-not grow with context). §7 lists the pieces.
+**Where the gate is.** A K = 0 step streams 2,956.8 MB of weights through K03, K06 and K13: 12.7 ms at
+233 GB/s, against 18.0 ms measured. The other families take 3.9 ms in the profile (about 3.3 ms without
+the profiler's syncs), of which only the router's 88 MB of gates is streaming. With every weight at
+the DRAM bound a step would take about 16 ms, 62 tok/s, and the gate is 16.7 ms: G-D0 needs nearly all
+of the remaining bandwidth, or some of it and a smaller fixed part (fewer launches, fused norms). §7
+lists the pieces.
 
 **Prefill** (cold, raw prompt of documentation text):
 
 | Prompt | TTFT | tok/s | Gate |
 |---:|---:|---:|---:|
-| 38 tokens | 0.127 s | — | — |
-| 5,961 tokens | 11.02 s | 541 | 1.703 s |
-| 8,138 tokens | 15.61 s | 521 | 2.325 s |
+| 38 tokens | 0.123 s | — | — |
+| 5,961 tokens | 7.91 s | 753 | 1.703 s |
+| 8,138 tokens | 11.03 s | 738 | 2.325 s |
 
-Kernel trace of the 5,961-token pass (`SPARKPLUG_KERNEL_TRACE=1`): K04 3.46 s (708 launches), K12 3.31 s
-(8 launches of 0.41 s), K07 2.50 s (W2 1.45 s, W1 1.05 s), K10 1.09 s (scan 0.93 s), K11 top-k scan
-0.41 s, K02 0.10 s. No prefill tuning was done in this pass; the kernels are correct, not fast.
+Kernel trace of the 5,961-token pass (`SPARKPLUG_KERNEL_TRACE=1`): K04 3.42 s (708 launches), K07 2.50 s
+(W2 1.43 s, W1 1.04 s), K10 1.09 s (scan 0.92 s), K12 0.43 s (8 launches of 53 ms), K11 top-k scan
+0.30 s, K02 0.10 s. The only prefill work in this pass came with the K12 rework, which took K12 from
+3.31 s to 0.43 s and the TTFT from 11.02 s to 7.91 s (15.61 s to 11.03 s at 8,138 tokens); K04, K07 and
+K10 are correct, not fast.
 
 ## 4. Parity
 
@@ -155,32 +161,32 @@ as an L2 norm relative to the reference; at most `max(3, 1000 · pre · n)` valu
 `out` and K11 `x_ln` (1e-5), K12 `out` (1e-4). K03/K04 outputs keep the plain `rel ≤ 2e-3, cos ≥ 0.99999`.
 This is a reading of §6.1, recorded here and in CUDA_KERNELS.md §6.1; no threshold was loosened.
 
-**Real artifact**, prompt "Paris is the capital of" (8 tokens), 6 tokens generated, 127 s, final binary:
+**Real artifact**, prompt "Paris is the capital of" (8 tokens), 6 tokens generated, 129 s, final binary:
 **PASS, 0 failed comparisons, no family on the reference only.** Worst values over all launches:
 
 | Family | Output | Compared | Worst |
 |---|---|---:|---|
 | K01 | streams | 6 | exact |
-| K02 | out_a, out_b | 606 | stored rel 3.0e-4, 1 BF16 step |
-| K03 | y | 1,040 | rel 3.3e-4 |
-| K04 | y | 208 | rel 1.8e-4 |
+| K02 | out_a, out_b | 606 | stored rel 4.1e-4, 1 BF16 step |
+| K03 | y | 1,040 | rel 6.2e-4 |
+| K04 | y | 208 | rel 2.6e-4 |
 | K05 | ids, ctl | 308 | exact |
-| K05 | logits, weights, groups | 504 | rel 7.4e-7 |
-| K06 | h, y, out | 420 | rel 1.1e-4, 8.2e-5, 6.2e-4 |
-| K07 | h, y, out | 84 | rel 3.4e-5, 2.4e-5, 2.7e-4 |
-| K09 | state, conv window, out | 480 | rel 1.2e-6, exact, stored 3.3e-4 |
-| K10 | state, conv window, out | 96 | rel 3.1e-7, exact, stored 1.3e-4 |
+| K05 | logits, weights, groups | 504 | rel 7.2e-7 |
+| K06 | h, y, out | 420 | rel 5.9e-5, 5.9e-5, 7.1e-4 |
+| K07 | h, y, out | 84 | rel 2.8e-5, 2.1e-5, 2.5e-4 |
+| K09 | state, conv window, out | 480 | rel 9.8e-7, exact, stored 1.7e-4 |
+| K10 | state, conv window, out | 96 | rel 3.7e-7, exact, stored 6.1e-5 |
 | K11 | head weights, index keys, KV rows, selection | 192 | exact |
-| K11 | x_ln | 48 | stored rel 1.1e-4, 1 step |
-| K12 | out | 48 | stored rel 1.4e-4 |
+| K11 | x_ln | 48 | stored rel 2.7e-4 |
+| K12 | out | 48 | stored rel 1.1e-4 |
 | K13 | logits | 6 | rel 1.9e-7 |
 | K14 | sampled, ctl | 12 | exact |
 
 K08 (MXFP4 experts) is covered by the tiny fixture only: the real recipe uses W25.
 
 **Model geometry, synthetic tensors**: `tests/linear.rs` FP32 rel 1.1e-7…1.7e-7 at all five INT4 shapes
-(the bound is 2e-3); `tests/dsa.rs` KV rows, keys, head weights and selection exact, attention rel 6.2e-5
-over 7 rows; `tests/gdp.rs` prefill within tolerance, the state after 256 free-running steps within 1e-4.
+(the bound is 2e-3); `tests/dsa.rs` KV rows, keys, head weights and selection exact, attention rel 7.8e-5
+over 7 rows with one block per row and 7.2e-5 with rows split over blocks; `tests/gdp.rs` prefill within tolerance, the state after 256 free-running steps within 1e-4.
 
 **Generated text.** `sparkplug run` on the real artifact produces coherent English and French (the
 model reasons at length before it answers); greedy output is reproducible from run to run.
@@ -224,7 +230,23 @@ Measured with standalone prototypes on device memory; these rules explain every 
    and 4.9 µs with a sync each; a 96-block kernel that returns at once costs the same; the prologue of
    `k_linear_u4` (activation staging) adds 4–9 µs. A 7 MB matrix needs 31 µs at the DRAM bound and
    takes 45 µs: the difference is this fixed part, and an eager decode step is 396 launcher calls
-   and 529 kernel launches.
+   and 537 kernel launches.
+5. **The rules hold outside the weight kernels.** The first K12 ran one block per head with one thread
+   per selected position: every lane read a different KV row, word by word, and the 16 head blocks
+   read the same rows again. It took 168 µs per mixer at 300 positions and about 1 ms at 2,048. The
+   present K12 gives a block 32 selected positions: eight warps copy their KV rows (528 B each, five
+   lines) into shared memory with one coalesced load per line, and scores, softmax and value sums for
+   all 16 heads are computed from there. A decode row is split over one block per 32 positions and a
+   second small kernel merges the blocks' (maximum, sum, partial sums) in block order, so the result
+   does not depend on timing. It takes about 28 µs per mixer at 300 positions (per launch, with a
+   sync each: 25.6 µs for the blocks, of which 8 µs is loading and 9 µs arithmetic, and 8.7 µs for
+   the merge) and about 45 µs once all 2,048 selections are in use. In prefill, where the rows fill
+   the device by themselves, K12 uses one block per row and no merge: 3.31 s became 0.43 s at 5,961
+   tokens. The same change to the K11 scan — a block's 256 key records are contiguous and are copied
+   as 264 whole lines instead of 33 word loads per lane — gained much less, because a scan thread
+   already read its own 132-byte record from at most two lines: 55 → 41 µs per launch in decode at
+   6,000 positions (no measurable change in ITL), 0.39 → 0.30 s in the 5,961-token prefill, scores
+   bit-identical. What costs is many lanes re-reading many lines, not an uncoalesced load as such.
 
 ### 5.3 INT4 through the 4-bit integer tensor core
 
@@ -274,12 +296,14 @@ is the largest part of the cold start ([M0_NOTES.md](M0_NOTES.md) §4.2).
 ## 6. Deviations and decisions
 
 1. **File and kernel counts.** CUDA_KERNELS.md plans 14 `.cu` files and 30 `__global__` kernels; there
-   are 10 files (K03/K04, K06–K08, K09/K10 and K11/K12 share one each, plus `stream.cu`) and 21
+   are 10 files (K03/K04, K06–K08, K09/K10 and K11/K12 share one each, plus `stream.cu`) and 22
    kernels, several of them templates. The launcher count is 14 as specified.
 2. **ABI** (version still 1; every size, offset and constant asserted at build time and compared at run
    time): a 16th runtime function, `spk_rt_stream_read`; `SpkGdpDecodeArgs.records` (f32 scratch,
-   67,968 B per row at model geometry) and `SpkDsaIndexArgs.{scores, scores_stride,
-   scores_rows}`; named constants `SPK_FMT_*` and `SPK_CTL_*`; `SpkDeviceInfo.reserved[0..5]` carry
+   67,968 B per row at model geometry), `SpkDsaIndexArgs.{scores, scores_stride, scores_rows}` and
+   `SpkSmqaArgs.{parts, parts_floats}` (f32 scratch for K12's per-block partial sums, sized by
+   `backend::smqa_parts_floats`; 4.2 MB at model geometry for 4 rows of 64 blocks; without it K12 runs
+   one block per row); named constants `SPK_FMT_*` and `SPK_CTL_*`; `SpkDeviceInfo.reserved[0..5]` carry
    registers/SM, shared memory/SM, shared memory/block, threads/SM and L2 bytes.
 3. **Memory classes.** STATE, SCRATCH and CONTROL are `cudaMalloc` memory, not host-readable: launchers
    cannot read the step control block, the slot record or bitmaps, and everything data-dependent is
@@ -305,7 +329,8 @@ is the largest part of the cold start ([M0_NOTES.md](M0_NOTES.md) §4.2).
    `SPK_E_UNSUPPORTED` (M2), so `--no-head-screen` is effectively always on.
 9. **Device-side requirements beyond the reference**: a logits buffer for the router; the `h` and `y`
    scratch for experts; `records` for K09/K10; the scores scratch for K11 (top-k and append). Limits:
-   ≤ 1,024 experts and top-k ≤ 32 (K05, K06); GDP key dimension a multiple of 16; DSA `head_dim` ≤ 256 and `idx_dim + idx_heads` ≤ 256; `wk_wp` in RAW_BF16;
+   ≤ 1,024 experts and top-k ≤ 32 (K05, K06); GDP key dimension a multiple of 16; DSA `head_dim` ≤ 256
+   and a multiple of 4, at most 16 query heads (K12), `idx_dim + idx_heads` ≤ 256; `wk_wp` in RAW_BF16;
    `d_model` a multiple of 64 (K11) and at most 256 × `kMaxCols` (K02); K01 window ids and K14 at most 8
    rows; INT4/MXFP8 matrices with N a multiple of 16 and K of 32. A geometry outside these returns
    `SPK_E_UNSUPPORTED` or `SPK_E_INVALID` with a message; none is silently mishandled.
@@ -327,22 +352,23 @@ is the largest part of the cold start ([M0_NOTES.md](M0_NOTES.md) §4.2).
 
 Estimates are from the profile of §3 and the rules of §5.2; none is a promise.
 
-1. **K06/K07 experts** (3.7 ms/step, 110 GB/s; gate 200). The kernel reads two-bit codes row-major with
+1. **K06/K07 experts** (3.7 ms/step, 108 GB/s; gate 200). The kernel reads two-bit codes row-major with
    every lane on a different row and per-(row, group) scales: partial lines throughout. A design that
    fits §5.2: a warp loads whole code lines, each lane keeps its own word, and `mma.m16n8k16` runs with
    the eight B columns indexing the line's eight 64-column groups instead of routes, so that the
    diagonal of the result is the group sums and no data moves between lanes; scales come as whole
-   lines (one line per W2 row). Expected: about 90 µs per call instead of 132, 1.2 ms per step.
-2. **K12 decode** (1.35 ms/step at 300 positions, about 9 ms at 2,048). Position-major blocks that read
-   KV rows as whole lines, per-block maxima and partial sums combined in a fixed order (no floating
-   atomics, so results stay deterministic). Needs scratch fields in `SpkSmqaArgs`. This is the fix for
-   the 38.9 and 29.9 tok/s rows of §3.
-3. **Fixed cost per step**: 529 kernel launches. Merge `k_gdp_prep` and `k_gdp_scan`, `k_router_gate` and
-   `k_router_select`, fuse K02 into its neighbours, shorten `k_head_post` (100 µs); then CUDA graphs
+   lines (one line per W2 row). Expected: about 90 µs per call instead of 134, 1.2 ms per step.
+2. **Fixed cost per step**: 537 kernel launches and 3.9 ms outside the weight kernels. Per launch, with
+   a sync each (`SPARKPLUG_KERNEL_TRACE`): `k_router_select` 22 µs and `k_router_gate` 21 µs (28 each per
+   step), `k_gdp_scan` 24 µs and `k_gdp_prep` 16 µs (32 each), K02 12.7 µs (73), `k_head_post` 101 µs,
+   K14 50 µs. Merge the pairs, fuse K02 into its neighbours, shorten the selects; then CUDA graphs
    (M2's item, but the launch overhead is already visible here).
-4. **Small and MXFP8 matrices in K03** (`[3072×1536]` 107 GB/s, `[512×3072]` 80, `[768×3072]` 111): scale
+3. **Small and MXFP8 matrices in K03** (`[3072×1536]` 109 GB/s, `[512×3072]` 81, `[768×3072]` 111): scale
    reads as whole lines on the FP16 path, and launch plans that fit the fixed cost of §5.2.4.
-5. **P-10 and the P-11 decision** (§6.4): baseline dumps, calibrated thresholds, `N₀` (G-N2).
-6. **Prefill** (G-P1, G-P2): K04 and K07 as real GEMMs (dequantise a tile once, then FP16 tensor core at
-   full occupancy), K12 prefill on tensor cores, K10's scan. A factor of 6.5 is missing.
-7. K09 negative tests on the device, NVTX ranges, device-side stochastic sampling, the Q2 screen (M2).
+4. **P-10 and the P-11 decision** (§6.4): baseline dumps, calibrated thresholds, `N₀` (G-N2).
+5. **Prefill** (G-P1, G-P2): K04 and K07 as real GEMMs (dequantise a tile once, then FP16 tensor core at
+   full occupancy), K10's scan, K12 and the K11 scan on tensor cores with the key rows shared by the
+   query rows of a block. A factor of 4.7 is missing.
+6. K09 negative tests on the device, NVTX ranges, device-side stochastic sampling, the Q2 screen (M2).
+
+Done since the first version of this list: the K12 rework and the K11 scan (§5.2.5), which were item 2.
