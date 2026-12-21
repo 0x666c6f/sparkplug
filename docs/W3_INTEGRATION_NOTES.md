@@ -118,10 +118,10 @@ variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HE
 
 ## 4. Merge 7: `main` at `534ef7c`
 
-Made on `feat/w4-serve-p0-p1-fixes`, which starts from this branch's `d2bea75`. It brings `main`'s ten
-commits since `ba91158`: the draft head's Q2 screen, the L2 load hints, K05 over decode windows, dual
-stream in the step and in the drafter, K08 as lines, prod-bench and the systemd unit (already here through
-merge 4), and M2 measured at `a011a9b`.
+Made on `feat/w4-serve-p0-p1-fixes`, which starts from this branch's `d2bea75`; the rest of that branch is
+in [W4_SERVE_NOTES.md](W4_SERVE_NOTES.md). It brings `main`'s ten commits since `ba91158`: the draft head's
+Q2 screen, the L2 load hints, K05 over decode windows, dual stream in the step and in the drafter, K08 as
+lines, prod-bench and the systemd unit (already here through merge 4), and M2 measured at `a011a9b`.
 
 - **Three textual conflicts, six hunks.** Both sides had added lines at the same place, so both are
   kept: the workspace members in `Cargo.toml`, `EngineConfig` in `engine/mod.rs` (`runtime_profile`,
