@@ -23,7 +23,7 @@ use super::*;
 use crate::arch::{BoundArch, ControlAddrs, HeadMode, Limits, PrefillRows, ProgramOutputs, ScratchMap, StepPart, StepShape};
 use crate::backend::{Backend, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
-use crate::sampler::{verify_commit, GraphSampler, HostSampler, LogitRows, Sampler, SamplerSite};
+use crate::sampler::{verify_commit, GraphSampler, History, HostSampler, LogitRows, Sampler, SamplerSite};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{mtp_observe, CacheOutcome, ChunkRecord, Mode, Quantiles, RequestRecord, SpanKind, StateGauges, StepShapeWord, MTP_POSITIONS};
 use crate::weights::{Residency, WeightStore};
@@ -203,7 +203,6 @@ struct Active {
     plan: Vec<(Position, u32)>,
     next_pass: usize,
     base: u32,
-    history: Vec<TokenId>,
     emitted: Vec<TokenId>,
     usage: Usage,
     timings: Timings,
@@ -375,7 +374,6 @@ impl Runner {
             plan: vec![],
             next_pass: 0,
             base: 0,
-            history: vec![],
             emitted: vec![],
             usage: Usage { prompt_tokens: q.req.prompt.len() as u32, ..Default::default() },
             timings: Timings { queue_wait: t_admit - q.enqueued, ..Default::default() },
@@ -494,7 +492,7 @@ impl Runner {
         a.ctl.window_ids[0] = a.q.req.prompt[l as usize - 1];
         self.write_ctl(&a.ctl)?;
         let t = Instant::now();
-        let logprobs = self.sample(sh, &mut *a.sampler, a.q.req.logprobs, false, &a.q.req.prompt)?;
+        let logprobs = self.sample(sh, &mut *a.sampler, a.q.req.logprobs, false, History { prompt: &a.q.req.prompt, output: &[] })?;
         a.ctl = self.read_ctl()?;
         if a.ctl.flags_out & CTL_NUMERIC_FAULT != 0 {
             return Err(Stop::Fatal(EngineError::Device("non-finite logits".into())));
@@ -509,8 +507,6 @@ impl Runner {
             return Ok(Some(FinishReason::Stop));
         }
         a.state(sh, RequestState::Decoding);
-        a.history = a.q.req.prompt.clone();
-        a.history.push(first);
         a.phase = Phase::Decode;
         Ok(self.budget_left(a))
     }
@@ -532,7 +528,7 @@ impl Runner {
         self.ensure_resident(a)?;
         let (input, position) = (a.ctl.window_ids[0], a.ctl.position);
         let t = Instant::now();
-        let logprobs = self.sample(sh, &mut *a.sampler, a.q.req.logprobs, true, &a.history)?;
+        let logprobs = self.sample(sh, &mut *a.sampler, a.q.req.logprobs, true, History { prompt: &a.q.req.prompt, output: &a.emitted })?;
         let ctl = self.read_ctl()?;
         let dur = t.elapsed();
         a.ctl = ctl;
@@ -547,7 +543,6 @@ impl Runner {
         }
         let ids: SmallVec<[TokenId; 4]> = ctl.emit_ids[..ctl.n_emit as usize].iter().copied().collect();
         a.emitted.extend_from_slice(&ids);
-        a.history.extend_from_slice(&ids);
         sh.stat(|s| {
             s.steps += 1;
             s.step_time_total_s += dur.as_secs_f64();
@@ -680,7 +675,7 @@ impl Runner {
         sampler: &mut dyn Sampler,
         want: Option<u8>,
         step: bool,
-        history: &[TokenId],
+        history: History<'_>,
     ) -> Result<Option<Vec<TokenLogprobs>>, Stop> {
         let host = sampler.site() == SamplerSite::Host;
         if step {
