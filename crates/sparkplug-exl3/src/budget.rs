@@ -88,6 +88,35 @@ pub fn tokens_per_second(record_bytes: u64, gb_per_s: f64) -> f64 {
     TOKENS_PER_STEP * 1e3 / step_ms(record_bytes, gb_per_s)
 }
 
+/// MB both ranks of TP = 2 read in full at c1, K = 2: the k and v rows of the DSA projections, the
+/// indexer, the latent down-projections, the router gates, the KV gather, the indexer scan and the
+/// drafter's share of them (ADR-009; `sparkplug-tp` computes the same figure from its parts).
+pub const TP2_DUPLICATED_MB: f64 = 245.7;
+/// Exchange points of one K = 2 step (ADR-009).
+pub const TP2_EXCHANGES: f64 = 111.0;
+/// Assumed cost of one exchange in µs: 8.7 µs for a small one-way write and 1.0 µs of skew (ADR-009).
+pub const TP2_EXCHANGE_US: f64 = 9.7;
+/// FP32 bytes one rank sends in the exchanges of one K = 2 step (ADR-009).
+pub const TP2_PAYLOAD_BYTES: f64 = 2_994_688.0;
+/// Assumed payload rate of one rail in Gb/s (ADR-009).
+pub const TP2_RAIL_GBIT_S: f64 = 98.0;
+
+/// Time of all exchanges of one K = 2 step in ms. An assumption about the link until G-T0 and G-T1 measure it.
+pub fn tp2_exchange_ms() -> f64 {
+    (TP2_EXCHANGES * TP2_EXCHANGE_US + TP2_PAYLOAD_BYTES * 8.0 / (TP2_RAIL_GBIT_S * 1e3)) / 1e3
+}
+
+/// MB each rank of TP = 2 streams per step when the tensors a rank reads half of are `saved_split_mb`
+/// smaller than in the W25 recipe. Routed experts and the LM head are such tensors.
+pub fn tp2_rank_mb(saved_split_mb: f64) -> f64 {
+    (STEP_MB - TP2_DUPLICATED_MB - saved_split_mb) / 2.0 + TP2_DUPLICATED_MB
+}
+
+/// Step time in ms at c1, K = 2, TP = 2, with `saved_split_mb` fewer MB of split tensors than the W25 recipe.
+pub fn tp2_step_ms_saving(saved_split_mb: f64, gb_per_s: f64) -> f64 {
+    tp2_rank_mb(saved_split_mb) / gb_per_s + STEP_LAUNCHES * LAUNCH_MS + tp2_exchange_ms()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +159,37 @@ mod tests {
             let t = TOKENS_PER_STEP * 1e3 / step_ms_saving(l8_int4_mb() - got, PRACTICAL_GB_S);
             assert!((t - tps).abs() < 0.06, "h {h}: {t} tok/s");
         }
+    }
+
+    /// The TP = 2 column of docs/V2_IDEAS.md §3.3 and the reference row of ADR-009.
+    #[test]
+    fn the_tp2_rows_reproduce_adr_009() {
+        assert!((tp2_exchange_ms() - 1.32).abs() < 0.006, "ADR-009: 1.32 ms of exchanges, got {}", tp2_exchange_ms());
+        assert!((tp2_rank_mb(0.0) - 2_147.7).abs() < 0.05, "ADR-009: 2,147.7 MB per rank, got {}", tp2_rank_mb(0.0));
+        assert!((tp2_step_ms_saving(0.0, PRACTICAL_GB_S) - 12.18).abs() < 0.006, "ADR-009: 12.18 ms");
+        assert!((TOKENS_PER_STEP * 1e3 / tp2_step_ms_saving(0.0, PRACTICAL_GB_S) - 175.9).abs() < 0.06, "ADR-009: 175.9 tok/s");
+        assert!((TOKENS_PER_STEP * 1e3 / tp2_step_ms_saving(0.0, PEAK_GB_S) - 204.0).abs() < 0.06, "ADR-009: 204.0 tok/s at the peak");
+        // (half-bits, tok/s under TP = 2), docs/V2_IDEAS.md §3.3.
+        for (h, tps) in [(3, 187.2), (4, 178.7), (5, 171.0), (6, 163.9), (7, 157.3), (8, 151.3)] {
+            let record = TrellisExpert::record_size(EXPERT, &TrellisSpec::recipe(h).unwrap());
+            let saved = expert_mb(W25_RECORD_BYTES) - expert_mb(record);
+            let got = TOKENS_PER_STEP * 1e3 / tp2_step_ms_saving(saved, PRACTICAL_GB_S);
+            assert!((got - tps).abs() < 0.06, "h {h}: {got} tok/s under TP = 2");
+        }
+    }
+
+    /// The same step, as `sparkplug-tp` builds it from its parts: the two crates must not drift apart.
+    #[test]
+    fn the_tp2_model_agrees_with_sparkplug_tp() {
+        use sparkplug_tp::projection::{c1_k2, LINK};
+        let step = c1_k2();
+        assert!((step.tp1_mb() - STEP_MB).abs() < 1e-9 && step.launches == STEP_LAUNCHES && step.tokens_per_step == TOKENS_PER_STEP);
+        assert!((step.duplicated_mb - TP2_DUPLICATED_MB).abs() < 0.05, "duplicated MB: {} here, {} there", TP2_DUPLICATED_MB, step.duplicated_mb);
+        assert!((step.exchange_ms(&LINK) - tp2_exchange_ms()).abs() < 1e-9, "exchange time");
+        assert!((step.tp2_ms(PRACTICAL_GB_S, &LINK) - tp2_step_ms_saving(0.0, PRACTICAL_GB_S)).abs() < 5e-4, "TP = 2 step");
+        // Routed experts are read by halves: a saving of s MB is s/2 per rank.
+        let lighter = sparkplug_tp::projection::Step { split_mb: step.split_mb - 100.0, ..step };
+        assert!((lighter.tp2_ms(PRACTICAL_GB_S, &LINK) - tp2_step_ms_saving(100.0, PRACTICAL_GB_S)).abs() < 5e-4);
     }
 
     /// The byte-budget table of ADR-010, row by row.

@@ -18,11 +18,13 @@ pub mod budget;
 pub mod codebook;
 pub mod matrix;
 pub mod metrics;
+pub mod recipe;
 pub mod synth;
 pub mod trellis;
 
 pub use codebook::Codebook;
 pub use matrix::{TrellisExpert, TrellisMatrix};
+pub use recipe::{Recipe, RecipeProblem};
 pub use trellis::{Decoder, Encoder, TailBiting, TrellisSpec};
 
 use std::fmt;
@@ -38,6 +40,8 @@ pub enum Exl3Error {
     NonFinite,
     /// A serialized record has the wrong size.
     Record(String),
+    /// A recipe problem no assignment can satisfy: the byte budget is below the cheapest one, or an input is not a finite positive number.
+    Budget(String),
 }
 
 impl fmt::Display for Exl3Error {

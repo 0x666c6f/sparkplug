@@ -819,6 +819,7 @@ dependencies = [
  "rayon",
  "sparkplug-core",
  "sparkplug-format",
+ "sparkplug-tp",
 ]
 
 [[package]]
@@ -880,6 +881,15 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "sparkplug-shortlist"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "sparkplug-core",
+ "sparkplug-exl3",
 ]
 
 [[package]]
