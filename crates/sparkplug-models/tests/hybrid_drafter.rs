@@ -23,8 +23,8 @@ use sparkplug_core::engine::{
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
 use sparkplug_core::testing::AfterLaunch;
 use sparkplug_core::{CachePolicy, SamplingParams, StatePool};
-use sparkplug_spec::replay::{replay_hybrid, HybridReport, SimulatedMtp};
-use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig};
+use sparkplug_spec::replay::{replay_hybrid, replay_mtp, HybridReport, SimulatedMtp};
+use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig, StepCosts};
 
 /// A host window of the script: `drafts` drafts, of which the first `right` are K = 0's tokens.
 type Window = (usize, usize);
@@ -632,8 +632,9 @@ fn hd8_the_hybrid_drafter_sets_the_mtp_depth() {
     assert!(share(450, 690) > 0.9, "and that always do: {}", share(450, 690));
 }
 
-/// HD-9: a second verification that comes to another end than the first, whose tokens are out, is
-/// a device error: the request fails, no other token is emitted, the engine stops serving.
+/// HD-9: a second verification that comes to another end than the first, whose tokens are
+/// committed, is a device error: the request fails, no other token is emitted, the engine stops
+/// serving.
 #[test]
 fn hd9_a_window_that_verifies_differently_the_second_time_fails_the_engine() {
     let base = rig();
@@ -684,7 +685,8 @@ fn simulated(mtp: SimulatedMtp, truth: Vec<TokenId>) -> AfterLaunch {
 
 /// HD-11: `replay_hybrid`, which docs/V2_LOOKUP_ACCEPTANCE.md measures with, is the engine's loop.
 /// On the tokens a request emitted, with the same MTP drafts, it counts the steps the engine ran:
-/// those of either drafter, their drafts and what was accepted, and the drafts made on demand.
+/// those of either drafter, their drafts and what was accepted, and the drafts made on demand. So
+/// does `replay_mtp`, which it is compared with there, for an engine without a host drafter.
 #[test]
 fn hd11_a_replay_counts_the_engine_s_steps() {
     let base = rig();
@@ -716,6 +718,16 @@ fn hd11_a_replay_counts_the_engine_s_steps() {
             );
             assert_eq!([rep.mtp.drafted, rep.mtp.accepted], [tel.mtp_drafted(0) + tel.mtp_drafted(1), tel.mtp_accepted(0) + tel.mtp_accepted(1)], "{at}");
             (lookup, mtp_steps, behind) = (lookup + rep.lookup.steps, mtp_steps + rep.mtp.steps, behind + rep.on_demand);
+            // The stock engine: the MTP drafter alone.
+            if let Some(m) = mtp {
+                let r = rig_with(RigOptions { default_k: 2, after: Some(simulated(m, truth.clone())), ..Default::default() });
+                assert_eq!(emitted_tokens(&r.run(fixed(&prompt, max_tokens))), want, "{at}");
+                let mut rep = HybridReport::default();
+                replay_mtp(&truth, prompt.len(), m, &StepCosts::default(), &mut rep).unwrap();
+                let (s, tel) = (r.engine.stats(), r.engine.telemetry());
+                assert_eq!([rep.steps(), rep.mtp.steps + rep.plain], [s.steps; 2], "{at}");
+                assert_eq!([rep.mtp.drafted, rep.mtp.accepted], [tel.mtp_drafted(0) + tel.mtp_drafted(1), tel.mtp_accepted(0) + tel.mtp_accepted(1)], "{at}");
+            }
         }
     }
     assert!(lookup > 100 && mtp_steps > 100 && behind > 20, "{lookup} lookup steps, {mtp_steps} MTP steps, {behind} programs behind one");

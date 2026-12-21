@@ -1,6 +1,7 @@
 //! sparkplug-spec: speculation beyond K = 2 and the routed-expert cost that comes with it
 //! (docs/V2_SPEC_TREE.md). A CPU reference with no dependency; with feature `engine` its lookup
-//! drafter is the engine's host drafter (`sparkplug_core::engine::HostDrafter`).
+//! drafter and its hybrid drafter are host drafters of the engine
+//! (`sparkplug_core::engine::HostDrafter`).
 //!
 //! A decode step reads the dense trunk once whatever its window holds, so a longer or wider
 //! window is paid for almost entirely in routed experts: every row routes to its own experts and

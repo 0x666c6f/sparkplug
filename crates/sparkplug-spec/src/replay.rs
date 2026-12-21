@@ -16,9 +16,10 @@
 //!
 //! [`replay_hybrid`] does the same for [`HybridDrafter`]. What the MTP drafter would have drafted
 //! needs the model: [`SimulatedMtp`] stands in for it, and what depends on it is `[ESTIMATE]` too.
+//! [`replay_mtp`] is the MTP drafter alone, to compare with.
 pub use crate::drafter::DraftPolicy;
 use crate::drafter::LookupDrafter;
-use crate::hybrid::{HybridDrafter, MtpBeside, MAX_WINDOW_DRAFTS};
+use crate::hybrid::{HybridDrafter, MtpBeside, StepCosts, MAX_WINDOW_DRAFTS};
 use crate::lookup::{LookupConfig, LookupIndex, LEN_BUCKETS};
 use crate::projection::{Drafter, Head, Link, StepModel, Window};
 use crate::rng::{uniform_at, SplitMix64};
@@ -85,8 +86,9 @@ pub struct ReplayReport {
     pub draft_ms: f64,
     /// Modelled time of the steps without a draft (one token each).
     pub plain_ms: f64,
-    /// Steps without a draft right after a step with one. Beside the MTP drafter, as the engine
-    /// is built, such a step has no MTP drafts at hand: the step before drafted none.
+    /// Steps without a draft right after a step with one. Beside the MTP drafter such a step has
+    /// no MTP drafts at hand, because the step before made none, unless they are made on demand:
+    /// [`HybridDrafter`] asks the engine for them, [`LookupDrafter`] does not.
     pub resumes: u64,
     pub drafted: u64,
     pub accepted: u64,
@@ -139,11 +141,11 @@ impl ReplayReport {
         self.emitted as f64 * 1e3 / ms.max(f64::MIN_POSITIVE)
     }
 
-    /// [`blended_tok_s`](Self::blended_tok_s) as the engine is built, without the MTP drafter on
-    /// demand (docs/V2_SPEC_TREE.md §7.1): each step that resumes the other drafter after lookup
-    /// drafts ([`resumes`](Self::resumes)) emits one token in `resume_ms`, the drafts it runs for
-    /// the next step included `[ESTIMATE]`.
-    pub fn blended_tok_s_as_built(&self, step_ms: f64, tokens_per_step: f64, upkeep_ms: f64, resume_ms: f64) -> f64 {
+    /// [`blended_tok_s`](Self::blended_tok_s) as the engine runs [`LookupDrafter`], which has no
+    /// MTP drafts made on demand (docs/V2_SPEC_TREE.md §7.4): each step that resumes the other
+    /// drafter after lookup drafts ([`resumes`](Self::resumes)) emits one token in `resume_ms`,
+    /// the drafts it runs for the next step included `[ESTIMATE]`.
+    pub fn blended_tok_s_without_on_demand(&self, step_ms: f64, tokens_per_step: f64, upkeep_ms: f64, resume_ms: f64) -> f64 {
         let plain_tokens = (self.emitted - self.draft_tokens - self.resumes) as f64;
         let ms = self.draft_ms + self.draft_steps as f64 * upkeep_ms + self.resumes as f64 * resume_ms + plain_tokens / tokens_per_step * step_ms;
         self.emitted as f64 * 1e3 / ms.max(f64::MIN_POSITIVE)
@@ -395,6 +397,33 @@ pub fn replay_hybrid(
     Ok(())
 }
 
+/// Replays `tokens` as the engine runs a request with the stock MTP drafter alone: two drafts in
+/// every step, `mtp` standing in for the drafter, the same accounts as [`replay_hybrid`]'s. A draft
+/// for a position is right in both replays or in neither, so what one gains on the other is not the
+/// luck of the draws.
+pub fn replay_mtp(tokens: &[TokenId], prompt_tokens: usize, mtp: SimulatedMtp, costs: &StepCosts, into: &mut HybridReport) -> Result<(), SpecError> {
+    if prompt_tokens == 0 || prompt_tokens > tokens.len() {
+        return Err(SpecError::Config("the prompt is 1 token to the whole sequence"));
+    }
+    let most = |left: usize| left.saturating_sub(1).min(mtp.acceptance.len());
+    // The first token is the prefill's, whose program makes the drafts of the first step.
+    let mut at = prompt_tokens + 1;
+    let mut at_hand = most(tokens.len().saturating_sub(at));
+    while at < tokens.len() {
+        let left = tokens.len() - at;
+        let (k, next) = (at_hand.min(left - 1), most(left - 1));
+        let accepted = mtp.right(at as Position, k);
+        if k > 0 {
+            into.mtp.add(k, accepted);
+        } else {
+            into.plain += 1;
+        }
+        into.ms += costs.window_ms[k] + if next > 0 { next as f64 * costs.draft_ms } else { costs.track_ms };
+        (at, at_hand) = (at + accepted + 1, next);
+    }
+    Ok(())
+}
+
 /// How often the first lookup draft is the next token, position by position and whatever K is:
 /// `(positions with a match, of which the draft was right, positions)` over the emitted part.
 pub fn next_token_hits(tokens: &[TokenId], prompt_tokens: usize, lookup: LookupConfig) -> Result<(u64, u64, u64), SpecError> {
@@ -602,7 +631,7 @@ mod tests {
         // step of one token.
         assert!(rep.resumes > 30 && rep.resumes <= 41, "{}", rep.resumes);
         let resume_ms = 14.19 + 2.0 * upkeep;
-        let built = rep.blended_tok_s_as_built(19.31, 2.054, upkeep, resume_ms);
+        let built = rep.blended_tok_s_without_on_demand(19.31, 2.054, upkeep, resume_ms);
         assert!((ms(built) - ms(with) - rep.resumes as f64 * (resume_ms - 19.31 / 2.054)).abs() < 1e-6);
         assert!(built < with);
     }
@@ -661,6 +690,13 @@ mod tests {
         // SPEC.md §4.3: 65.0 % of first drafts, 62.1 % of second ones, 2.054 tokens per 19.31 ms.
         assert!(rep.lookup.steps * 100 < rep.steps(), "{rep:?}");
         assert!((rep.mtp.tokens_per_step() - 2.054).abs() < 0.02 && (rep.tok_s() - 106.4).abs() < 1.0, "{} tok/s", rep.tok_s());
+        // The MTP drafter alone, over the same draws. The two part where the hybrid drafter drafts
+        // less than two deep or takes a step, and meet again at the next position both stand at.
+        let mut mtp = HybridReport::default();
+        replay_mtp(&s.0, s.1, SimulatedMtp::LIVE, &StepCosts::default(), &mut mtp).unwrap();
+        assert_eq!((mtp.emitted(), mtp.lookup.steps, mtp.on_demand), (rep.emitted(), 0, 0));
+        assert!((mtp.mtp.tokens_per_step() - 2.054).abs() < 0.02 && (mtp.tok_s() - 106.4).abs() < 1.0, "{} tok/s", mtp.tok_s());
+        assert!((rep.tok_s() / mtp.tok_s() - 1.0).abs() < 0.002, "{} tok/s against {}", rep.tok_s(), mtp.tok_s());
         // Without it every token is a plain step.
         let alone = hybrid(&s, 7, None);
         assert_eq!((alone.mtp.steps, alone.on_demand), (0, 0));
@@ -676,7 +712,7 @@ mod tests {
             let beside: Vec<f64> = (0..=7).map(|n| gate.step_ms(n) + if n > 0 { gate.draft_step_ms() } else { 0.0 }).collect();
             let mut d = LookupDrafter::new(gate.lookup, 7).unwrap().economic_over(&beside, 106.4).unwrap();
             d.begin(&seq.0[..seq.1]);
-            let before = replay_with(&mut d, &seq.0, &gate).unwrap().blended_tok_s_as_built(19.31, 2.054, gate.draft_step_ms(), resume_ms);
+            let before = replay_with(&mut d, &seq.0, &gate).unwrap().blended_tok_s_without_on_demand(19.31, 2.054, gate.draft_step_ms(), resume_ms);
             let rep = hybrid(&seq, 7, Some(SimulatedMtp::LIVE));
             assert!(rep.tok_s() > gain * before, "{} tok/s against {before}", rep.tok_s());
             assert!(rep.depths[7] * 4 > rep.lookup.steps * 3, "{:?}", rep.depths);
@@ -690,6 +726,8 @@ mod tests {
         let mut rep = HybridReport::default();
         assert!([0, 101].iter().all(|&p| replay_hybrid(&mut d, &s.0, p, None, &mut rep).is_err()));
         assert!(replay_hybrid(&mut d, &s.0, 100, None, &mut rep).is_ok() && rep == HybridReport::default());
+        let mut mtp = |p| replay_mtp(&s.0, p, SimulatedMtp::LIVE, &StepCosts::default(), &mut rep);
+        assert!(mtp(0).is_err() && mtp(101).is_err() && mtp(100).is_ok() && rep == HybridReport::default());
         assert!(replay(&s.0, &ReplayConfig::new(0)).is_err() && replay(&s.0, &ReplayConfig::new(101)).is_err());
         assert!(replay(&s.0, &ReplayConfig { max_drafts: 64, ..ReplayConfig::new(10) }).is_err());
         assert!(next_token_hits(&s.0, 0, LookupConfig::default()).is_err());

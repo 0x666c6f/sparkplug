@@ -18,11 +18,13 @@
 //!   §2), and everything that depends on the MTP drafter, which only the model can run:
 //!   [`SimulatedMtp`] stands in for it at the acceptance `--mtp A1,A2` gives: `A1` of the first
 //!   drafts, and `A2` of the second drafts behind a first one that is right. A rate counted over
-//!   every second draft made is `A1 × A2`.
+//!   every second draft made is `A1 × A2`. What the hybrid drafter gains is against the MTP
+//!   drafter alone over the same draws, so that the luck of the draws is in neither. `--seed N`
+//!   makes other draws.
 //!
-//! Two bounds on a window run over each scenario: `--k` drafts, and 3, which is what the device's
-//! kernels compute exactly today and what a batch of two leaves a slot. Each drafter serves the
-//! scenario's sequences in turn, as an engine slot serves its requests.
+//! Two bounds on a window run over each scenario: `--k` drafts, and at most 3 of them, which is what
+//! the device's kernels compute exactly today and what a batch of two leaves a slot. Each drafter
+//! serves the scenario's sequences in turn, as an engine slot serves its requests.
 //!
 //! Tokenizers: `pieces` interns each piece of the Tekken v15 split pattern as one token (no piece
 //! is ever two tokens, as in a vocabulary that holds every piece); `tiny` is the 512-token BPE of
@@ -35,16 +37,21 @@ use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_format::tekken::TEKKEN_PATTERN;
 use sparkplug_format::{Tekken, TokTab};
 use sparkplug_spec::lookup::{LookupConfig, LEN_BUCKETS};
-use sparkplug_spec::replay::{next_token_hits, replay_hybrid, replay_with, HybridReport, ReplayConfig, ReplayReport, SimulatedMtp};
+use sparkplug_spec::replay::{next_token_hits, replay_hybrid, replay_mtp, replay_with, HybridReport, ReplayConfig, ReplayReport, SimulatedMtp};
 use sparkplug_spec::rng::SplitMix64;
-use sparkplug_spec::{HybridConfig, HybridDrafter, LookupDrafter, TokenId, MAX_ROWS};
+use sparkplug_spec::{HybridConfig, HybridDrafter, LookupDrafter, StepCosts, TokenId, MAX_ROWS};
 
-const USAGE: &str = "usage: replay_corpus [--rev REV] [--tekken PATH] [--k 1..7] [--mtp A1,A2] [--only SCENARIO] [--conversations N]";
+const USAGE: &str = "usage: replay_corpus [--rev REV] [--tekken PATH] [--k 1..7] [--mtp A1,A2] [--seed N] [--only SCENARIO] [--conversations N]";
 
 /// The windows the device's kernels compute exactly today, and those of a batch of two.
 const K_DEVICE: usize = 3;
 /// The most text a prompt takes from a directory or a diff.
 const CONTEXT_BYTES: usize = 48 << 10;
+
+/// The device's bound beside a bound of `k` drafts.
+fn on_device(k: usize) -> usize {
+    k.min(K_DEVICE)
+}
 
 struct Args {
     rev: String,
@@ -71,6 +78,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .and_then(|r| r.try_into().ok())
                     .ok_or("--mtp takes the acceptance of the first draft, and of the second where the first is right: 0.65,0.62")?;
             }
+            "--seed" => a.mtp.seed = value("--seed")?.parse::<u32>().map_err(|_| "--seed takes a number")?.into(),
             "--conversations" => a.conversations = value("--conversations")?.parse().map_err(|_| "--conversations takes a number")?,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other}")),
@@ -687,6 +695,8 @@ struct Totals {
     prompt: u64,
     device: Bounded,
     full: Bounded,
+    /// The simulated MTP drafter alone, over the draws the hybrid drafter had beside it.
+    mtp: HybridReport,
     /// `(matched, right, positions)` of the first draft, position by position.
     hits: (u64, u64, u64),
     /// Tokens per step of each sequence, drafting at every match with full windows, sorted.
@@ -771,8 +781,7 @@ fn bounded(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Bounded, String
             d.begin(prompt);
             add(into, &replay_with(d, &s.tokens, &cfg).map_err(e)?);
         }
-        // Every sequence has its own simulated drafts.
-        let mtp = SimulatedMtp { seed: i as u64, ..*mtp };
+        let mtp = drafts_of(mtp, i);
         for (d, mtp, into) in [(&mut alone, None, &mut b.alone), (&mut both, Some(mtp), &mut b.beside)] {
             d.begin(prompt);
             replay_hybrid(d, &s.tokens, s.prompt, mtp, into).map_err(e)?;
@@ -781,14 +790,20 @@ fn bounded(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Bounded, String
     Ok(b)
 }
 
+/// The simulated drafts of sequence `i`: every sequence has its own, and every `--seed`.
+fn drafts_of(mtp: &SimulatedMtp, i: usize) -> SimulatedMtp {
+    SimulatedMtp { seed: (mtp.seed << 32) | i as u64, ..*mtp }
+}
+
 fn measure(mut seqs: Vec<Seq>, k: usize, mtp: &SimulatedMtp) -> Result<Totals, String> {
     let e = |e: sparkplug_spec::SpecError| e.to_string();
     seqs.retain(|s| s.tokens.len() > s.prompt && s.prompt > 0);
-    let (device, full) = (bounded(&seqs, k.min(K_DEVICE), mtp)?, bounded(&seqs, k, mtp)?);
-    let mut t = Totals { seqs: seqs.len(), prompt: 0, device, full, hits: (0, 0, 0), mean_a: vec![], bytes: 0, tokens: 0 };
+    let (device, full) = (bounded(&seqs, on_device(k), mtp)?, bounded(&seqs, k, mtp)?);
+    let mut t = Totals { seqs: seqs.len(), prompt: 0, device, full, mtp: HybridReport::default(), hits: (0, 0, 0), mean_a: vec![], bytes: 0, tokens: 0 };
     let cfg = ReplayConfig { max_drafts: k, ..ReplayConfig::new(1) };
     let mut every_match = LookupDrafter::new(cfg.lookup, k).map_err(e)?;
-    for s in &seqs {
+    for (i, s) in seqs.iter().enumerate() {
+        replay_mtp(&s.tokens, s.prompt, drafts_of(mtp, i), &StepCosts::default(), &mut t.mtp).map_err(e)?;
         every_match.begin(&s.tokens[..s.prompt]);
         t.mean_a.push(replay_with(&mut every_match, &s.tokens, &ReplayConfig { prompt_tokens: s.prompt, ..cfg }).map_err(e)?.mean_a());
         let (m, r, p) = next_token_hits(&s.tokens, s.prompt, cfg.lookup).map_err(e)?;
@@ -874,7 +889,7 @@ type Measured<'a> = Vec<(&'a str, &'a str, Totals)>;
 fn print_acceptance(measured: &Measured<'_>, tok: &str, k: usize) {
     println!("## Tokenizer `{tok}`: lookup drafts at every match [MEASURED-CPU-REPLAY]\n");
     println!("Tokens per step count the accepted drafts and the token the trunk adds.\n");
-    println!("| kind | scenario | seqs | bytes per token | prompt tokens | emitted | next token: matched | right when matched | K ≤ {K_DEVICE}: tokens per step | K ≤ {k}: tokens per step | p10 / p50 / p90 by sequence | coverage | accepted ÷ drafted |");
+    println!("| kind | scenario | seqs | bytes per token | prompt tokens | emitted | next token: matched | right when matched | K ≤ {}: tokens per step | K ≤ {k}: tokens per step | p10 / p50 / p90 by sequence | coverage | accepted ÷ drafted |", on_device(k));
     println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|");
     for (name, kind, t) in measured {
         let f = &t.full.every_match;
@@ -898,7 +913,7 @@ fn print_acceptance(measured: &Measured<'_>, tok: &str, k: usize) {
     println!("\n## Tokenizer `{tok}`: the hybrid drafter's windows, without MTP [MEASURED-CPU-REPLAY]\n");
     println!("Which windows it opens, and how deep, follows the step model's prices; what they accept is the text's.\n");
     let columns = |k| format!("K ≤ {k}: tokens per step | steps with drafts | drafts per window | accepted ÷ drafted");
-    println!("| kind | scenario | {} | {} |", columns(K_DEVICE), columns(k));
+    println!("| kind | scenario | {} | {} |", columns(on_device(k)), columns(k));
     println!("|---|---|{}", "---:|".repeat(8));
     for (name, kind, t) in measured {
         let side = |r: &HybridReport| {
@@ -913,26 +928,26 @@ fn print_acceptance(measured: &Measured<'_>, tok: &str, k: usize) {
 fn print_estimates(measured: &Measured<'_>, tok: &str, k: usize, mtp: &MtpAlone) {
     let (alone, cfg) = (mtp.tok_s(), ReplayConfig::new(1));
     println!("\n## Tokenizer `{tok}`: the hybrid drafter beside a simulated MTP drafter [ESTIMATE]\n");
-    println!("Δ is against the MTP drafter alone, {alone:.1} tok/s. \"Gate\" is the drafter before it, `LookupDrafter::economic_over`, in an engine that makes no MTP drafts on demand; \"every match\" drafts whenever there is one.\n");
+    println!("Δ is against the MTP drafter alone over the same draws: {alone:.1} tok/s but for their luck. \"Gate\" is the drafter before it, `LookupDrafter::economic_over`, in an engine that makes no MTP drafts on demand; \"every match\" drafts whenever there is one. Both take the MTP drafter at its mean.\n");
     let columns = |k| format!("K ≤ {k}: lookup steps | tokens per lookup step | tokens per step | tok/s | Δ | gate, tok/s");
-    println!("| kind | scenario | {} | {} | every match, tok/s |", columns(K_DEVICE), columns(k));
-    println!("|---|---|{}", "---:|".repeat(13));
+    println!("| kind | scenario | MTP alone, tok/s | {} | {} | every match, tok/s |", columns(on_device(k)), columns(k));
+    println!("|---|---|{}", "---:|".repeat(14));
     // A step that resumes MTP: no drafts, and the two draft steps for the next one.
     let (upkeep, resume_ms) = (cfg.draft_step_ms(), cfg.step_ms(0) + 2.0 * cfg.draft_step_ms());
-    let gate = |b: &Bounded| b.gate.blended_tok_s_as_built(mtp.step_ms, mtp.tokens, upkeep, resume_ms);
+    let gate = |b: &Bounded| b.gate.blended_tok_s_without_on_demand(mtp.step_ms, mtp.tokens, upkeep, resume_ms);
     for (name, kind, t) in measured {
         let side = |b: &Bounded| {
             let r = &b.beside;
             let (share, rate) = (pct(r.lookup.steps, r.steps()), r.tok_s());
-            let delta = 100.0 * (rate / alone - 1.0);
+            let delta = 100.0 * (rate / t.mtp.tok_s() - 1.0);
             format!("{share} | {:.2} | {:.3} | {rate:.1} | {delta:+.1} % | {:.1}", r.lookup.tokens_per_step(), r.tokens_per_step(), gate(b))
         };
-        let every = t.full.every_match.blended_tok_s_as_built(mtp.step_ms, mtp.tokens, upkeep, resume_ms);
-        println!("| {kind} | `{name}` | {} | {} | {every:.1} |", side(&t.device), side(&t.full));
+        let every = t.full.every_match.blended_tok_s_without_on_demand(mtp.step_ms, mtp.tokens, upkeep, resume_ms);
+        println!("| {kind} | `{name}` | {:.1} | {} | {} | {every:.1} |", t.mtp.tok_s(), side(&t.device), side(&t.full));
     }
     println!("\n## Tokenizer `{tok}`: by kind of text\n");
     let measure = |k| format!("K ≤ {k}: tokens per step at every match [MEASURED-CPU-REPLAY] | with MTP, tokens per step [ESTIMATE] | tok/s [ESTIMATE]");
-    println!("| kind | scenarios | {} | {} |", measure(K_DEVICE), measure(k));
+    println!("| kind | scenarios | {} | {} |", measure(on_device(k)), measure(k));
     println!("|---|---:|{}", "---:|".repeat(6));
     let mut kinds: Vec<&str> = measured.iter().map(|m| m.1).collect();
     kinds.dedup();
@@ -947,12 +962,14 @@ fn print_estimates(measured: &Measured<'_>, tok: &str, k: usize, mtp: &MtpAlone)
     }
     let mean = |f: &dyn Fn(&Totals) -> f64| geomean(measured.iter().map(|m| f(&m.2)));
     println!(
-        "\nGeometric mean over the {} scenarios, tok/s [ESTIMATE]: K ≤ {K_DEVICE} {:.1} (gate {:.1}), K ≤ {k} {:.1} (gate {:.1}), MTP alone {alone:.1}.",
+        "\nGeometric mean over the {} scenarios, tok/s [ESTIMATE]: K ≤ {} {:.1} (gate {:.1}), K ≤ {k} {:.1} (gate {:.1}), MTP alone {:.1}.",
         measured.len(),
+        on_device(k),
         mean(&|t| t.device.beside.tok_s()),
         mean(&|t| gate(&t.device)),
         mean(&|t| t.full.beside.tok_s()),
         mean(&|t| gate(&t.full)),
+        mean(&|t| t.mtp.tok_s()),
     );
 }
 
