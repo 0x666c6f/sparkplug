@@ -86,7 +86,8 @@ pub fn parity(mut a: BenchArgs) -> Result<u8> {
 /// `bench --suite kernels`: where a decode step spends its time. The backend runs in profiling
 /// mode — a stream synchronisation after every launch — so each family's wall time includes
 /// launch and sync overheads, and the step is slower than in normal operation. Bandwidth is the
-/// weight bytes a family streamed over that time (G-D0: K03, K06 and K13 ≥ 200 GB/s).
+/// weight bytes a family streamed over that time (G-D0: K03, K06 and K13 ≥ 200 GB/s). Times are
+/// per token after the first; with drafts a step commits several, and the header gives both.
 pub fn kernels(a: BenchArgs) -> Result<u8> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench --suite kernels needs an artifact"))?;
     let pool = PoolArgs { profile: true, ..PoolArgs::single() };
@@ -111,7 +112,7 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
         let sampling = target::sampling(a.temperature, a.seeds.first().copied().unwrap_or(42));
         let req = GenerateRequest { ignore_eos: true, sampling, ..GenerateRequest::greedy(prompt.clone(), a.max_tokens) };
         let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
-        let (mut prefill, mut n, t0, mut first) = (None, 0u64, Instant::now(), None);
+        let (mut prefill, mut n, mut events, t0, mut first) = (None, 0u64, 0u64, Instant::now(), None);
         while let Some(ev) = g.next_blocking() {
             match ev {
                 Event::Tokens { ids, .. } => {
@@ -121,6 +122,7 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
                         first = Some(t0.elapsed());
                     }
                     n += ids.len() as u64;
+                    events += 1;
                 }
                 Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, format!("kernels pass {pass}: {e}"))),
                 _ => {}
@@ -129,6 +131,7 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
         if pass == 0 {
             continue;
         }
+        // Tokens after the first: at K = 0 a token is a step, with drafts a step commits several.
         let steps = n.saturating_sub(1).max(1);
         let decode_s = (t0.elapsed() - first.unwrap_or_default()).as_secs_f64();
         let shapes = profile.shapes();
@@ -140,9 +143,11 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
                 snap.values().map(|f| f.launches).sum::<u64>(),
                 total * 1e3,
                 if name == "decode" {
+                    let engine_steps = events.saturating_sub(1).max(1);
                     format!(
-                        " over {steps} steps = {:.3} ms/step ({:.3} ms/step wall, {:.1} tok/s while profiling)",
+                        " over {steps} tokens in {engine_steps} steps = {:.3} ms/token, {:.3} ms/step ({:.3} ms/token wall, {:.1} tok/s while profiling)",
                         total * 1e3 / steps as f64,
+                        total * 1e3 / engine_steps as f64,
                         decode_s * 1e3 / steps as f64,
                         steps as f64 / decode_s
                     )
@@ -156,7 +161,7 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
                 "fam",
                 "launches",
                 "ms",
-                if per > 1 { "ms/step" } else { "ms/pass" },
+                if per > 1 { "ms/token" } else { "ms/pass" },
                 "share",
                 "weight_MB",
                 "GB/s"
@@ -182,7 +187,7 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
         let _ = writeln!(
             out,
             "\ndecode, by weight matrix:\n{:<52} {:>8} {:>10} {:>10} {:>10} {:>8}",
-            "launch", "per step", "us/launch", "MB/launch", "ms/step", "GB/s"
+            "launch", "per token", "us/launch", "MB/launch", "ms/token", "GB/s"
         );
         for (shape, f) in &shapes {
             let n = f.launches.max(1) as f64;

@@ -783,11 +783,16 @@ SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
   const uint32_t by_smem = 100u * 1024u / (smem + 1024u);
   const uint32_t cap = (uint32_t)rt->sm_count * (by_smem < 12u ? (by_smem > 0u ? by_smem : 1u) : 12u);
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
-  /* Not a dependent launch (spk_launch_alone): W2 wants all ten of its blocks on every SM, and
-   * when its blocks were placed while W1's were leaving, a window whose items filled the grid
-   * (ten routes a row) took 297 µs instead of 262 µs at three rows. Over a K = 2 step the two
-   * line stages are 0.16 ms shorter this way; at K = 0 the step is the same to 0.01 ms. */
-  spk_launch_alone(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
+  /* A window of several rows is not a dependent launch (spk_launch_alone): its items take more
+   * than one round, W2 wants all ten of its blocks on every SM, and when they were placed while
+   * W1's were leaving, a window whose items filled the grid (ten routes a row) took 297 µs
+   * instead of 262 µs at three rows. Over a K = 2 step the two line stages are 0.16 ms shorter
+   * this way. One row is one round and stays dependent: placed early it saves 1.4 µs a call. */
+  if (p.rows > 1u) {
+    spk_launch_alone(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
+  } else {
+    spk_launch(rt, k_expert_line<STAGE>, blocks, 128, smem, p);
+  }
   return spk_launched(rt, STAGE == 1 ? "expert W1 lines" : "expert W2 lines");
 }
 
