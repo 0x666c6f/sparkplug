@@ -377,3 +377,31 @@ fn replayed_cuda_graphs_emit_the_tokens_of_steps_launched_one_by_one() {
         eprintln!("{}: {} graphs, {} programs replayed, {} steps", recipe.name(), g.step_graphs, g.graph_programs, steps);
     }
 }
+
+/// Dual stream (ADR-013 §3) on the device: the routed experts of every trunk MoE block run on the
+/// side stream beside the mixer, and the drafter's beside its attention and shared expert, in
+/// replayed graphs and launched kernel by kernel. Both emit the tokens of the one-stream program
+/// in as many steps (the same drafts), greedy and sampled, at K = 0, 1 and 2, for both recipes;
+/// the graphs are cut after the join of the block the head part ends in.
+#[test]
+fn the_dual_stream_program_emits_the_tokens_of_the_one_stream_program() {
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        let cfg = |precapture, dual_stream| EngineConfig { max_prefill_rows: 8_192, precapture, dual_stream, ..Default::default() };
+        let one = rig_cfg(Box::new(CudaBackend::new().unwrap()), recipe, cfg(Precapture::Default, false));
+        let dual = rig_cfg(Box::new(CudaBackend::new().unwrap()), recipe, cfg(Precapture::Default, true));
+        let dual_eager = rig_cfg(Box::new(CudaBackend::new().unwrap()), recipe, cfg(Precapture::None, true));
+        for (len, seed) in [(5usize, 4u64), (63, 5), (150, 6)] {
+            let prompt = one.long_prompt(len);
+            for k in [0u8, 1, 2] {
+                for sampling in [SamplingParams::greedy(), warm(seed).remove(1)] {
+                    let (want, wt) = generate_with(&one, &prompt, 64, k, None, sampling.clone());
+                    for (name, r) in [("graphs", &dual), ("eager", &dual_eager)] {
+                        let (got, gt) = generate_with(r, &prompt, 64, k, None, sampling.clone());
+                        assert_eq!((got, gt.steps), (want.clone(), wt.steps), "{} {name}: a prompt of {len} tokens at K = {k}, {sampling:?}", recipe.name());
+                    }
+                }
+            }
+        }
+        assert!(dual.engine.stats().step_graphs > 0, "{}: the dual-stream steps captured no graph", recipe.name());
+    }
+}

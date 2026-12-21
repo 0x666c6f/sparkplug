@@ -76,6 +76,11 @@
 
 #include "sparkplug_m2.h"
 
+#ifndef SPK_L2HINT_L1
+#define SPK_L2HINT_L1 0 /* spk_ld_weight: the draft screen's Q2 code and parameter words (common.cuh) */
+#endif
+#define L1_LDW(ptr) spk_ld_weight<SPK_L2HINT_L1>(ptr)
+
 namespace {
 
 constexpr uint32_t kBlocks = SPK_M2_SCREEN_BLOCKS;
@@ -128,15 +133,15 @@ __global__ void __launch_bounds__(1024) k_q2_screen(ScreenP p) {
     const uint4* cw = p.codes + (uint64_t)tile * p.groups * 16u + (r & 7u);
     const uint32_t* pw = p.params + (uint64_t)tile * p.groups * 16u + r;
     const uint32_t sh = 4u * (r >> 3);
-    uint4 n0 = __ldg(cw), n1 = __ldg(cw + 8);
-    uint32_t np = __ldg(pw);
+    uint4 n0 = L1_LDW(cw), n1 = L1_LDW(cw + 8);
+    uint32_t np = L1_LDW(pw);
     for (uint32_t g = 0; g < p.groups; g++) {
       const uint4 c0 = n0, c1 = n1;
       const uint32_t pc = np;
       if (g + 1u < p.groups) {
-        n0 = __ldg(cw + (g + 1u) * 16u);
-        n1 = __ldg(cw + (g + 1u) * 16u + 8u);
-        np = __ldg(pw + (g + 1u) * 16u);
+        n0 = L1_LDW(cw + (g + 1u) * 16u);
+        n1 = L1_LDW(cw + (g + 1u) * 16u + 8u);
+        np = L1_LDW(pw + (g + 1u) * 16u);
       }
       const float step = f16_to_f32((uint16_t)(pc & 0xFFFFu)), off = f16_to_f32((uint16_t)(pc >> 16));
       const float v0 = q2_value(0.0f, step, off), v1 = q2_value(1.0f, step, off);
@@ -309,7 +314,7 @@ SpkStatus launch_screen(SpkRt* rt, const ScreenP& p, uint32_t threads) {
     SPK_CUDA(rt, cudaFuncSetAttribute(k_q2_screen<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(SPK_M2_SCREEN_MAX_D * 4u * 4u)));
     allowed = true;
   }
-  k_q2_screen<R><<<kBlocks, threads, smem, rt->stream>>>(p);
+  k_q2_screen<R><<<kBlocks, threads, smem, spk_stream(rt)>>>(p);
   return spk_launched(rt, "L1 q2_screen");
 }
 
@@ -383,7 +388,7 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   se.v = v;
   se.cap = cap;
   se.chunk = (v + kSelectThreads - 1u) / kSelectThreads * 32u;
-  k_q2_select<<<rows, kSelectThreads, 0, rt->stream>>>(se);
+  k_q2_select<<<rows, kSelectThreads, 0, spk_stream(rt)>>>(se);
   SPK_TRY(spk_launched(rt, "L1 q2_select"));
 
   /* The path the full head takes on this call (spk_linear_launch → launch_tiles). */
@@ -409,6 +414,6 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   }
   pp.shortlist = a->shortlist;
   pp.ctl = a->ctl;
-  k_pick<<<rows, kPickThreads, 0, rt->stream>>>(pp);
+  k_pick<<<rows, kPickThreads, 0, spk_stream(rt)>>>(pp);
   return spk_launched(rt, "L1 pick");
 }

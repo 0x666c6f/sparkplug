@@ -3,10 +3,13 @@
 **Status:** proposed (2026-12-21). Version 2. An evaluation of three ideas of `spark.cu` v7
 (github.com/andginja/spark.cu, MIT, commit `b4737c7`) against sparkplug's step model, and a plan to
 integrate them. The CPU halves exist: `crates/sparkplug-eagle3`, `crates/sparkplug-mxfp4s2`,
-`crates/sparkplug-dualstream` and `sparkplug_format::image`. Nothing in the engine depends on them yet,
-and **nothing here has run on a GPU**: another worker owned the GB10 while this was written. The changes
-to existing crates are additive: two tensor roles (`MtpFc3Tap` 0x0075, `MtpTaps` 0x0076), one tensor
-format (`MXFP4_S2` = 22) and a test-only image writer. Tags as in [SPEC.md](../SPEC.md), plus:
+`crates/sparkplug-dualstream` and `sparkplug_format::image`. Nothing in the engine depends on these
+crates, and nothing in this document was measured on a GPU: another worker owned the GB10 while it was
+written. Since then `main` has built two of the ideas into the M2 step and measured them on the device,
+the load hints (1d0b042) and dual stream (b3b8fd6, aa39acc, 7a06dff): [M2_NOTES.md](../M2_NOTES.md) §9.
+The 3-tap drafter and MXFP4-S2 have still not run on a GPU. The changes to existing crates are additive:
+two tensor roles (`MtpFc3Tap` 0x0075, `MtpTaps` 0x0076), one tensor format (`MXFP4_S2` = 22) and a
+test-only image writer. Tags as in [SPEC.md](../SPEC.md), plus:
 
 | Tag | Meaning |
 |---|---|

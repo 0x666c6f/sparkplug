@@ -287,6 +287,21 @@ pub trait BoundArch: Send {
         let _ = (margin, cap);
         false
     }
+    /// Turns on the screen of the drafter's head (lever L1, `reference::k13::draft_screen`) for
+    /// later drafts, with its margin and candidate cap. The program may build what it needs for
+    /// it through `backend` (a copy derived from tensors it holds); called once, before the first
+    /// step. False when it has no drafter, no Q2 screen to derive the copy from, or no room for
+    /// `cap` candidates. The emitted tokens never depend on it: a draft is only a proposal.
+    fn enable_draft_screen(&mut self, backend: &mut dyn Backend, margin: f32, cap: u32) -> Result<bool, ArchError> {
+        let _ = (backend, margin, cap);
+        Ok(false)
+    }
+    /// Dual stream (ADR-013 §3): steps fork the backend around the launches of each block that
+    /// may run beside its mixer (`Backend::fork`, `lane`, `join`). Called once, before the first
+    /// step. False when the program has no such blocks. The values computed never depend on it.
+    fn enable_dual_stream(&mut self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

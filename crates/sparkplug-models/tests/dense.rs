@@ -221,7 +221,7 @@ fn the_prefix_cache_resumes_a_dense_slot() {
 fn the_q2_screen_emits_what_the_full_head_does() {
     let full = dense(RigOptions::default());
     let screened = dense(RigOptions { head: HeadConfig::default(), ..Default::default() });
-    let tight = dense(RigOptions { head: HeadConfig { screen: true, margin: 2.0, cap: 512, audit_every: 1 }, ..Default::default() });
+    let tight = dense(RigOptions { head: HeadConfig { screen: true, margin: 2.0, cap: 512, audit_every: 1, ..Default::default() }, ..Default::default() });
     let mut steps = 0;
     for len in [3, 64, 150] {
         let p = long_prompt(&full, len);

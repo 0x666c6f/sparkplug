@@ -94,6 +94,11 @@ SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);
 const char* spk_rt_last_error(SpkRt* rt);
+/* Dual stream (ADR-013 §3): fork the side stream off the stream, pick the lane launches go to
+ * (0 the stream, 1 the side), join the side back (which also returns to lane 0). */
+SpkStatus   spk_rt_fork(SpkRt* rt);
+SpkStatus   spk_rt_lane(SpkRt* rt, uint32_t side);
+SpkStatus   spk_rt_join(SpkRt* rt);
 /* M0 item 12 / WEIGHT_FORMAT.md §7.3: reads [dev, dev + bytes) once with a streaming kernel and
  * waits for it. `blocks` = 0 picks the default launch plan. `checksum` = XOR of the even 32-bit
  * words (low half) and the wrapping sum of the odd ones (high half); `seconds` = launch to done.

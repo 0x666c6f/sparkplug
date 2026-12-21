@@ -399,7 +399,7 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
     spk_launch(rt, k_router_select, 1, 256, smem, p, sel, a->groups ? 1u : 0u);
     return spk_launched(rt, "K05 router_select");
   }
-  if (a->groups) SPK_CUDA(rt, cudaMemsetAsync(p.g.tail, 0, (size_t)E * 4u, rt->stream));
+  if (a->groups) SPK_CUDA(rt, cudaMemsetAsync(p.g.tail, 0, (size_t)E * 4u, spk_stream(rt)));
   spk_launch(rt, k_router_select, (sel + 7u) / 8u, 256, smem, p, sel, 0u);
   SPK_TRY(spk_launched(rt, "K05 router_select"));
   if (a->groups) {

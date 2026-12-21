@@ -11,7 +11,7 @@ mod k06;
 pub mod k09;
 mod k11;
 mod k12;
-mod k13;
+pub mod k13;
 mod k14;
 pub mod k15;
 mod k16;

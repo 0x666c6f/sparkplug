@@ -32,6 +32,9 @@ unsafe extern "C" {
     pub fn spk_rt_graph_destroy(rt: *mut SpkRt, g: *mut SpkGraph);
     pub fn spk_rt_sync(rt: *mut SpkRt) -> SpkStatus;
     pub fn spk_rt_last_error(rt: *mut SpkRt) -> *const c_char;
+    pub fn spk_rt_fork(rt: *mut SpkRt) -> SpkStatus;
+    pub fn spk_rt_lane(rt: *mut SpkRt, side: u32) -> SpkStatus;
+    pub fn spk_rt_join(rt: *mut SpkRt) -> SpkStatus;
     pub fn spk_rt_stream_read(
         rt: *mut SpkRt,
         dev: *const c_void,

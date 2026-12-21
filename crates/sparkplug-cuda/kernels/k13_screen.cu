@@ -42,6 +42,11 @@
  */
 #include "head_rescore.cuh"
 
+#ifndef SPK_L2HINT_K13
+#define SPK_L2HINT_K13 0 /* spk_ld_weight: the Q2 screen's code and parameter words (common.cuh) */
+#endif
+#define K13_LDW(ptr) spk_ld_weight<SPK_L2HINT_K13>(ptr)
+
 namespace {
 
 constexpr uint32_t kScreenThreads = 512;
@@ -116,10 +121,10 @@ __global__ void __launch_bounds__(kScreenThreads, 2) k_head_screen(HScreenP p) {
   uint4 n0 = make_uint4(0u, 0u, 0u, 0u), n1 = n0;
   uint32_t np0 = 0, np1 = 0;
   if (live) {
-    n0 = __ldg(cw);
-    n1 = __ldg(cw + 8);
-    np0 = __ldg(pw);
-    np1 = __ldg(pw + 8);
+    n0 = K13_LDW(cw);
+    n1 = K13_LDW(cw + 8);
+    np0 = K13_LDW(pw);
+    np1 = K13_LDW(pw + 8);
   }
   spk_pdl_wait();
   if (blockIdx.x == 0u) {
@@ -142,10 +147,10 @@ __global__ void __launch_bounds__(kScreenThreads, 2) k_head_screen(HScreenP p) {
       const uint4 c0 = n0, c1 = n1;
       const uint32_t pc0 = np0, pc1 = np1;
       if (g + 1u < p.groups) {
-        n0 = __ldg(cw + (g + 1u) * 16u);
-        n1 = __ldg(cw + (g + 1u) * 16u + 8u);
-        np0 = __ldg(pw + (g + 1u) * 16u);
-        np1 = __ldg(pw + (g + 1u) * 16u + 8u);
+        n0 = K13_LDW(cw + (g + 1u) * 16u);
+        n1 = K13_LDW(cw + (g + 1u) * 16u + 8u);
+        np0 = K13_LDW(pw + (g + 1u) * 16u);
+        np1 = K13_LDW(pw + (g + 1u) * 16u + 8u);
       }
       uint32_t lo0, hi0, lo1, hi1;
       q2_table(pc0, lo0, hi0);

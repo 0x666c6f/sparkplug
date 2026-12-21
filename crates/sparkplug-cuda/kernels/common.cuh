@@ -117,18 +117,96 @@ __device__ __forceinline__ void spk_prefetch_l2(const void* base, uint64_t bytes
   for (uint64_t o = (uint64_t)i * 128u; o < end; o += (uint64_t)n * 128u) asm volatile("prefetch.global.L2 [%0];" ::"l"(b + o));
 }
 
+/* Loads of a weight stream with an L2 hint (ADR-013 §5, gate G-L2): weights only, which no kernel
+ * writes, so the asm reads no memory the compiler tracks and may move above spk_pdl_wait. MODE:
+ *   0  __ldg (the non-coherent path, no hint)
+ *   1  L1::no_allocate + L2::256B: a miss fetches the 256-byte block around the line
+ *   2  as 1, and the lines leave L2 first (a createpolicy register; sm_121a rejects the policy
+ *      without one on loads narrower than 256 bits)
+ *   3  a plain load (what the compiler emits for `*p`)
+ * A family's mode is a build define (SPK_L2HINT_K03, _K06, _K13, _L1), set through
+ * SPARKPLUG_NVCC_FLAGS for an A/B. K03's decode kernels and K06's line kernel take mode 2, which
+ * measured +1.6% on the K = 2 step (M2_NOTES.md §9); the screens keep mode 0, where the hint
+ * measured nothing. */
+__device__ __forceinline__ uint64_t spk_l2_policy_evict_first() {
+  uint64_t p;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+template <int MODE>
+__device__ __forceinline__ uint32_t spk_ld_weight(const uint32_t* p) {
+  if constexpr (MODE == 0) {
+    return __ldg(p);
+  } else if constexpr (MODE == 1) {
+    uint32_t v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.b32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+  } else if constexpr (MODE == 2) {
+    uint32_t v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.b32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(spk_l2_policy_evict_first()));
+    return v;
+  } else {
+    return *p;
+  }
+}
+template <int MODE>
+__device__ __forceinline__ uint4 spk_ld_weight(const uint4* p) {
+  if constexpr (MODE == 0) {
+    return __ldg(p);
+  } else if constexpr (MODE == 1) {
+    uint4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+  } else if constexpr (MODE == 2) {
+    uint4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p), "l"(spk_l2_policy_evict_first()));
+    return v;
+  } else {
+    return *p;
+  }
+}
+template <int MODE>
+__device__ __forceinline__ unsigned long long spk_ld_weight(const unsigned long long* p) {
+  if constexpr (MODE == 0) {
+    return __ldg(p);
+  } else if constexpr (MODE == 1) {
+    unsigned long long v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.b64 %0, [%1];" : "=l"(v) : "l"(p));
+    return v;
+  } else if constexpr (MODE == 2) {
+    unsigned long long v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.b64 %0, [%1], %2;" : "=l"(v) : "l"(p), "l"(spk_l2_policy_evict_first()));
+    return v;
+  } else {
+    return *p;
+  }
+}
+
+/* The stream a launch goes to: the side stream while the runtime's lane is the side (spk_rt_lane,
+ * ADR-013 §3), the runtime's stream otherwise. Every launcher launches on it. */
+static inline cudaStream_t spk_stream(SpkRt* rt) { return rt->lane ? rt->side : rt->stream; }
+
 template <typename... KArgs, typename... Args>
 static inline void spk_launch_as(SpkRt* rt, bool dependent, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
-  cudaLaunchAttribute at[1];
-  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchAttribute at[2];
+  unsigned n = 0;
+  if (dependent && rt->pdl) {
+    at[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[n++].val.programmaticStreamSerializationAllowed = 1;
+  }
+  if (rt->lane && rt->side_prio) {
+    at[n].id = cudaLaunchAttributePriority;
+    at[n++].val.priority = rt->side_prio;
+  }
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = grid;
   cfg.blockDim = block;
   cfg.dynamicSmemBytes = smem;
-  cfg.stream = rt->stream;
+  cfg.stream = spk_stream(rt);
   cfg.attrs = at;
-  cfg.numAttrs = (dependent && rt->pdl) ? 1u : 0u;
+  cfg.numAttrs = n;
   (void)cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
 }
 

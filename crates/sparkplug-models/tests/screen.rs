@@ -20,7 +20,7 @@ const MIXED: &[[Draft; 2]] = &[[Right, Right], [Right, Wrong], [Wrong, Right], [
 const ALL_RIGHT: &[[Draft; 2]] = &[[Right, Right]];
 
 fn screen(margin: f32, cap: u32, audit_every: u32) -> HeadConfig {
-    HeadConfig { screen: true, margin, cap, audit_every }
+    HeadConfig { screen: true, margin, cap, audit_every, draft_screen: true }
 }
 
 fn screened(recipe: RecipeId, head: HeadConfig) -> Rig {

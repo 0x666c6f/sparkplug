@@ -115,3 +115,25 @@ variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HE
   The tests that look for local reference files found them and ran.
 - **ADR-013's crates are CPU halves.** The engine does not use them yet, and `sparkplug convert` does not
   write roles 0x0075 and 0x0076 or format 22.
+
+## 4. Merge 7: `main` at `534ef7c`
+
+Made on `feat/w4-serve-p0-p1-fixes`, which starts from this branch's `d2bea75`. It brings `main`'s ten
+commits since `ba91158`: the draft head's Q2 screen, the L2 load hints, K05 over decode windows, dual
+stream in the step and in the drafter, K08 as lines, prod-bench and the systemd unit (already here through
+merge 4), and M2 measured at `a011a9b`.
+
+- **Three textual conflicts, six hunks.** Both sides had added lines at the same place, so both are
+  kept: the workspace members in `Cargo.toml`, `EngineConfig` in `engine/mod.rs` (`runtime_profile`,
+  `host_drafts`, `dual_stream`), and `RigOptions` in `sparkplug-models/tests/common`.
+- **One break git did not see.** `main` added `HeadConfig::draft_screen`, and `tests/dense.rs` built
+  that struct field by field, so the binaries compiled and the tests did not. The literal now ends in
+  `..Default::default()`.
+- **Tests: 1219 passed, 0 failed, 0 ignored**, across 93 test binaries and doc-test runs: the 1215 above
+  and four CPU tests from `main` (the Q2 copy, one in `sparkplug-core` and one in `sparkplug-cuda`; X-17
+  and X-18). `cargo fmt` and clippy are clean.
+- **The `cuda` feature type-checks.** §3 checked it by reading; now
+  `SPARKPLUG_CUDA_CHECK_ONLY=1 cargo clippy -p sparkplug-cuda -p sparkplug-cli --features
+  sparkplug-cuda/cuda,sparkplug-cli/cuda --all-targets -- -D warnings` is clean on the merged tree.
+  That runs no `nvcc`, links nothing and touches no GPU: the CUDA build and its suite are still owed.
+  `crates/sparkplug-cuda` is byte for byte `main`'s `534ef7c`.

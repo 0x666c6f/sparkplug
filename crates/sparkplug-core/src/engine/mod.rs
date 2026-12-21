@@ -70,11 +70,14 @@ pub struct HeadConfig {
     pub cap: u32,
     pub audit_every: u32,
     pub screen: bool,
+    /// The drafter reads its head through a Q2 screen too (lever L1), with the same margin and
+    /// cap. Lossless: a draft is a proposal that verification accepts or rejects.
+    pub draft_screen: bool,
 }
 
 impl Default for HeadConfig {
     fn default() -> Self {
-        HeadConfig { margin: 10.0, cap: 512, audit_every: 0, screen: true }
+        HeadConfig { margin: 10.0, cap: 512, audit_every: 0, screen: true, draft_screen: true }
     }
 }
 
@@ -119,6 +122,10 @@ pub struct EngineConfig {
     pub runtime_profile: RuntimeProfile,
     /// Windows of host drafts, for an engine opened with a drafter (`Engine::open_with_drafter`).
     pub host_drafts: HostDraftConfig,
+    /// Dual stream (ADR-013 §3; on unless `--no-dual-stream`): a step's MoE blocks run their
+    /// routed experts beside the mixer, on the backend's second stream. The tokens are the same
+    /// either way.
+    pub dual_stream: bool,
 }
 
 impl EngineConfig {
@@ -143,6 +150,7 @@ impl Default for EngineConfig {
             telemetry: TelemetryConfig::default(),
             runtime_profile: RuntimeProfile::Auto,
             host_drafts: HostDraftConfig::default(),
+            dual_stream: true,
         }
     }
 }

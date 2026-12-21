@@ -287,9 +287,100 @@ pub fn q2_decode(codes: &[u8], params: &[u8], v: usize, d: usize) -> Vec<f32> {
     out
 }
 
+/// The Q2 copy (§6.7) of the rows `ids` of a head whose Q2 copy is `(codes, params)`, `d`
+/// columns wide: row `i` of the result is row `ids[i]` of the head, code for code and parameter
+/// for parameter. The Q2 search runs per row and group of 64 columns, so this is the copy the
+/// converter would build of the selected rows — and the MTP draft head is the LM head's rows at
+/// the shortlist's ids (`select_rows` in the converter), so its Q2 copy is the LM head's at those
+/// rows. `ids.len()` must be a multiple of 16.
+///
+/// Within a tile's group, row `r`'s 64 codes are in the words `half · 32 + 4 · (r mod 8) + q`
+/// (`half` 0 … 1, `q` 0 … 3) at the bits `0x0F0F_0F0F << 4 · (r / 8)` ([`q2_pos`]): moving a row
+/// is one masked shift per word.
+pub fn q2_gather_rows(codes: &[u8], params: &[u8], d: usize, ids: &[u32]) -> (Vec<u8>, Vec<u8>) {
+    assert!(d % 64 == 0 && ids.len() % 16 == 0, "Q2G64 rows come in tiles of 16, columns in groups of 64");
+    let groups = d / 64;
+    let rows = ids.len();
+    let mut out_codes = vec![0u8; rows * d / 4];
+    let mut out_params = vec![0u8; rows * d / 16];
+    let word = |b: &[u8], w: usize| u32::from_le_bytes([b[4 * w], b[4 * w + 1], b[4 * w + 2], b[4 * w + 3]]);
+    for t in 0..rows / 16 {
+        for g in 0..groups {
+            let mut words = [0u32; 64];
+            for (rd, &id) in ids[16 * t..16 * t + 16].iter().enumerate() {
+                let (ts, rs) = (id as usize / 16, id as usize % 16);
+                let (po_s, po_d) = (((ts * groups + g) * 16 + rs) * 4, ((t * groups + g) * 16 + rd) * 4);
+                out_params[po_d..po_d + 4].copy_from_slice(&params[po_s..po_s + 4]);
+                let src = (ts * groups + g) * 64;
+                for half in 0..2 {
+                    for q in 0..4 {
+                        let bits = (word(codes, src + half * 32 + 4 * (rs % 8) + q) >> (4 * (rs / 8))) & 0x0F0F_0F0F;
+                        words[half * 32 + 4 * (rd % 8) + q] |= bits << (4 * (rd / 8));
+                    }
+                }
+            }
+            let dst = (t * groups + g) * 64 * 4;
+            for (w, v) in words.iter().enumerate() {
+                out_codes[dst + 4 * w..dst + 4 * w + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    (out_codes, out_params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The code of head row `row`, column `col` of a Q2 copy `d` columns wide, by [`q2_pos`].
+    fn q2_code(codes: &[u8], d: usize, row: usize, col: usize) -> u32 {
+        let (t, g, c) = (row / 16, col / 64, col % 64);
+        let base = (t * (d / 64) + g) * 64;
+        for w in 0..64 {
+            for slot in 0..8 {
+                let (r, c0) = q2_pos(w, slot);
+                if r != row % 16 || (c0 != c && c0 + 16 != c) {
+                    continue;
+                }
+                let o = (base + w) * 4;
+                let word = u32::from_le_bytes(codes[o..o + 4].try_into().unwrap());
+                return (word >> (2 * slot + if c0 == c { 0 } else { 16 })) & 3;
+            }
+        }
+        unreachable!("every (row, column) has a slot")
+    }
+
+    #[test]
+    fn a_gathered_q2_copy_is_the_selected_rows_code_for_code() {
+        let (v, d) = (80, 192);
+        // Deterministic pseudo-random bytes: every code and parameter pattern is a copy test.
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u8
+        };
+        let codes: Vec<u8> = (0..v * d / 4).map(|_| next()).collect();
+        let params: Vec<u8> = (0..v * d / 16).map(|_| next()).collect();
+        // 32 rows, out of order, with a repeat, from every tile.
+        let ids: Vec<u32> = (0..31u32).map(|i| (i * 37 + 5) % v as u32).chain([5]).collect();
+        let (gc, gp) = q2_gather_rows(&codes, &params, d, &ids);
+        assert_eq!((gc.len(), gp.len()), (32 * d / 4, 32 * d / 16));
+        for (i, &id) in ids.iter().enumerate() {
+            for col in 0..d {
+                assert_eq!(q2_code(&gc, d, i, col), q2_code(&codes, d, id as usize, col), "row {i} (head row {id}), column {col}");
+            }
+            for g in 0..d / 64 {
+                let (src, dst) = ((((id as usize / 16) * (d / 64) + g) * 16 + id as usize % 16) * 4, (((i / 16) * (d / 64) + g) * 16 + i % 16) * 4);
+                assert_eq!(gp[dst..dst + 4], params[src..src + 4]);
+            }
+        }
+        // So the decoded rows are the head's rows.
+        let (all, some) = (q2_decode(&codes, &params, v, d), q2_decode(&gc, &gp, 32, d));
+        for (i, &id) in ids.iter().enumerate() {
+            let (a, b) = (&all[id as usize * d..(id as usize + 1) * d], &some[i * d..(i + 1) * d]);
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "row {i}");
+        }
+    }
 
     #[test]
     fn fragment_map_covers_each_subtile_element_once() {

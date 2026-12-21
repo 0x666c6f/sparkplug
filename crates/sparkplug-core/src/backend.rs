@@ -73,6 +73,13 @@ pub const SPK_HEAD_SCREEN: u32 = 1;
 pub const SPK_HEAD_RESCORE: u32 = 2;
 pub const SPK_HEAD_FULL: u32 = 4;
 pub const SPK_HEAD_ARGMAX: u32 = 8;
+/// `SpkHeadArgs::reserved` of a K13 call on the MTP draft head: with `SPK_HEAD_SCREEN` it is the
+/// draft-head screen of lever L1 (`spk_m2_draft_head_screen` of sparkplug_m2.h on the device,
+/// [`crate::reference::k13::draft_screen`] on the CPU), not the LM head's screen.
+pub const SPK_M2_HEAD_DRAFT: u32 = 1;
+/// The id of no draft: what the draft screen proposes without a candidate, and the terminator of
+/// its candidate list (`SPK_NO_DRAFT` of sparkplug_m2.h).
+pub const SPK_NO_DRAFT: u32 = 0xFFFF_FFFF;
 
 pub const SPK_SV_SAMPLE: u32 = 1;
 pub const SPK_SV_VERIFY: u32 = 2;
@@ -1158,6 +1165,24 @@ pub trait Backend: Send {
     fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError>;
     /// M0 addition: host read of backend memory after `sync`.
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError>;
+
+    /// Dual stream (ADR-013 §3): the launches after `fork` and `lane(true)` may run beside the
+    /// ones after `lane(false)`, until `join`, after which everything waits for both. A program
+    /// only forks around launches that touch disjoint memory, so issue order computes what the
+    /// device computes: a backend without a second stream runs the calls in issue order, which
+    /// is what these defaults do.
+    fn fork(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// The lane the following launches go to: the side (`true`, inside a fork) or the origin.
+    fn lane(&mut self, side: bool) -> Result<(), BackendError> {
+        let _ = side;
+        Ok(())
+    }
+    /// Ends a fork: the origin waits for the side's launches, and launches return to it.
+    fn join(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
 
     /// Device attributes (`spk_rt_probe`); `None` on a backend that is not a CUDA device.
     fn device_info(&self) -> Option<SpkDeviceInfo> {

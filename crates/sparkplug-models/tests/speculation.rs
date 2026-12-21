@@ -501,9 +501,15 @@ fn x15_gx1_32_prompts_of_256_tokens() {
 /// of the window, attention, the two gathers of the commit row, the FFN and the draft head), 19
 /// for each further one, 6 to keep its KV rows only — and K14 is launched twice, sampling before
 /// the drafter's rows and verification after them, whenever a drafter runs. Without one a program
-/// is launch for launch what it is at K = 0.
+/// is launch for launch what it is at K = 0. In the dual-stream order (the default) a draft takes
+/// one call more: the FFN's two reads are two K02 launches, one on each lane.
 #[test]
 fn x16_the_drafter_adds_a_known_number_of_launches() {
+    x16_launches(false);
+    x16_launches(true);
+}
+
+fn x16_launches(dual_stream: bool) {
     // Launcher calls per program: a program of the trunk starts with K01 into the wide residual.
     let counted = |k: u8| {
         let programs = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
@@ -516,7 +522,7 @@ fn x16_the_drafter_adds_a_known_number_of_launches() {
             *p.last_mut().unwrap() += 1;
             false
         });
-        let (r, script) = scripted_rig(k, RigOptions { pause_on: Some(count), ..Default::default() });
+        let (r, script) = scripted_rig(k, RigOptions { pause_on: Some(count), dual_stream, ..Default::default() });
         (r, script, programs)
     };
     let (base, _, k0) = counted(0);
@@ -530,7 +536,7 @@ fn x16_the_drafter_adds_a_known_number_of_launches() {
     let (r, script, k2) = counted(2);
     script.set(prompt.len(), &want, ALL_WRONG);
     assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 9))), want);
-    let (draft0, draft, track, k14) = (21, 19, 6, 1);
+    let (draft0, draft, track, k14) = if dual_stream { (22, 20, 6, 1) } else { (21, 19, 6, 1) };
     let want_calls = [
         // The first token: the drafter's rows of the prefill pass, then two drafts from its last
         // row, which needs no gather.
@@ -542,5 +548,107 @@ fn x16_the_drafter_adds_a_known_number_of_launches() {
         vec![step + k14 + track; 2],
     ]
     .concat();
-    assert_eq!(*k2.lock().unwrap(), want_calls);
+    assert_eq!(*k2.lock().unwrap(), want_calls, "dual stream {dual_stream}");
+}
+
+/// X-17 (lever L1): with the draft screen on (the default) the drafter reads its head through a
+/// Q2 copy gathered from the LM head's (`enable_draft_screen`): every draft-head call is the
+/// tagged screen, and K = 2 still emits K = 0's tokens. On the tiny fixture its drafts are also
+/// the full draft head's, draft for draft: a margin of 10 keeps the true argmax among the
+/// candidates, and their exact logits are the full head's numbers.
+#[test]
+fn x17_the_draft_head_screen_drafts_what_the_full_draft_head_drafts() {
+    use sparkplug_core::backend::{SPK_HEAD_ARGMAX, SPK_M2_HEAD_DRAFT};
+    use sparkplug_core::engine::HeadConfig;
+    use sparkplug_core::testing::AfterLaunch;
+    use std::sync::Mutex;
+    let base = k0();
+    let prompt = long_prompt(&base, 70);
+    let want = base.greedy(&prompt, 40);
+    let run = |draft_screen: bool| -> (Vec<TokenId>, Vec<(bool, u32)>) {
+        let drafts: Arc<Mutex<Vec<(bool, u32)>>> = Arc::default();
+        let seen = drafts.clone();
+        let after: AfterLaunch = Box::new(move |call: &KernelCall<'_>, backend: &mut dyn sparkplug_core::backend::Backend| {
+            if let KernelCall::HeadScreen(a) = call {
+                if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 {
+                    let mut id = [0u8; 4];
+                    backend.read(a.argmax_out, &mut id).unwrap();
+                    seen.lock().unwrap().push((a.reserved == SPK_M2_HEAD_DRAFT, u32::from_le_bytes(id)));
+                }
+            }
+        });
+        let head = HeadConfig { screen: false, draft_screen, ..Default::default() };
+        let r = rig_with(RigOptions { default_k: 2, head, after: Some(after), ..Default::default() });
+        let ev = r.run(GenerateRequest::greedy(prompt.clone(), 40));
+        let d = drafts.lock().unwrap().clone();
+        (emitted_tokens(&ev), d)
+    };
+    let (screened, with) = run(true);
+    let (full, without) = run(false);
+    assert_eq!(screened, want, "K = 2 with the draft screen emits K = 0's tokens");
+    assert_eq!(full, want);
+    assert!(!with.is_empty() && with.iter().all(|&(tagged, _)| tagged), "every draft-head call is the screen: {with:?}");
+    assert!(without.iter().all(|&(tagged, _)| !tagged));
+    let ids = |v: &[(bool, u32)]| v.iter().map(|&(_, id)| id).collect::<Vec<_>>();
+    assert_eq!(ids(&with), ids(&without), "the screen drafts what the full draft head drafts");
+}
+
+/// X-18 (dual stream, ADR-013 §3): in the dual-stream order a step forks once per MoE block of the
+/// trunk and puts exactly the block's routed half on the side lane — K05, `latent_down` (K03), the
+/// experts (K06 or K08), `latent_up` (K03) — beside the mixer, the FFN read and the shared
+/// expert's first matrix, and joins before its second. The drafter forks once a draft: its side
+/// lane runs the routed experts from their input norm — K02, K05, K03, K08 — beside the pass's
+/// attention (none at draft 0), the FFN read and the shared expert's first matrix; `latent_up`
+/// and the second matrix follow the join. Prefill never forks. On the reference, which runs the
+/// calls in issue order, the order emits K = 0's tokens at K = 0 and 2.
+#[test]
+fn x18_the_dual_stream_order_forks_the_routed_experts_and_keeps_the_tokens() {
+    use sparkplug_core::testing::{LaneEvent, LaneLog};
+    use std::sync::Mutex;
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        let base = rig_with(RigOptions { recipe, dual_stream: false, ..Default::default() });
+        let prompt = long_prompt(&base, 70);
+        let want = base.greedy(&prompt, 40);
+        let expert = if recipe == RecipeId::MXFP4 { "K08" } else { "K06" };
+        for k in [0u8, 2] {
+            let log: LaneLog = Arc::new(Mutex::new(vec![]));
+            let r = rig_with(RigOptions { recipe, default_k: k, dual_stream: true, lanes: Some(log.clone()), ..Default::default() });
+            let ev = r.run(GenerateRequest::greedy(prompt.clone(), 40));
+            assert_eq!(emitted_tokens(&ev), want, "recipe {recipe:?}, K = {k}");
+            let log = log.lock().unwrap().clone();
+            let (mut forks, mut drafter_forks, mut i) = (0, 0, 0);
+            let k03 = LaneEvent::Launch { side: false, family: "K03" };
+            while i < log.len() {
+                if log[i] != LaneEvent::Fork {
+                    assert!(matches!(log[i], LaneEvent::Launch { side: false, .. }), "{:?} outside a fork, at {i}", log[i]);
+                    i += 1;
+                    continue;
+                }
+                forks += 1;
+                let end = i + log[i..].iter().position(|e| *e == LaneEvent::Join).expect("every fork is joined");
+                let region = &log[i + 1..end];
+                let side: Vec<&str> =
+                    region.iter().filter_map(|e| if let LaneEvent::Launch { side: true, family } = e { Some(*family) } else { None }).collect();
+                // The origin's share ends with the FFN read (K02) and the shared expert's first
+                // matrix (K03); the second matrix follows the join.
+                let origin: Vec<&str> =
+                    region.iter().filter_map(|e| if let LaneEvent::Launch { side: false, family } = e { Some(*family) } else { None }).collect();
+                assert!(origin.len() >= 2 && origin[origin.len() - 2..] == ["K02", "K03"], "the origin lane of fork {forks}: {origin:?}");
+                if side.first() == Some(&"K02") {
+                    // The drafter: `latent_up`, which adds the residual, and the second matrix
+                    // follow the join.
+                    drafter_forks += 1;
+                    assert_eq!(side, ["K02", "K05", "K03", "K08"], "the side lane of fork {forks}");
+                    assert_eq!(log[end + 1..end + 3], [k03, k03], "latent_up and the shared expert's second matrix after the join");
+                } else {
+                    assert_eq!(side, ["K05", "K03", expert, "K03"], "the side lane of fork {forks}");
+                    assert!(origin.len() >= 3, "the origin lane of fork {forks}: {origin:?}");
+                    assert_eq!(log.get(end + 1), Some(&k03), "the shared expert's second matrix after the join");
+                }
+                i = end + 1;
+            }
+            assert!(forks > drafter_forks, "recipe {recipe:?}, K = {k}: no trunk fork");
+            assert_eq!(drafter_forks > 0, k > 0, "recipe {recipe:?}, K = {k}: {drafter_forks} drafter forks");
+        }
+    }
 }
