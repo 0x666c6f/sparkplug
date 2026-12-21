@@ -344,6 +344,16 @@ impl Engine {
         self.stop(deadline)
     }
 
+    /// [`Engine::shutdown`] for an engine that is shared (`Arc<Engine>` under a server): stops
+    /// admitting at once, lets the active requests finish until `deadline`, cancels what is left
+    /// and returns once the engine thread has stopped. Draining a stopped engine does nothing.
+    pub fn drain(&self, deadline: Duration) -> Result<(), EngineError> {
+        if self.health() == Health::Stopped {
+            return Ok(());
+        }
+        self.stop(deadline)
+    }
+
     fn stop(&self, deadline: Duration) -> Result<(), EngineError> {
         if self.health() != Health::Failed {
             self.shared.set_health(Health::Draining);

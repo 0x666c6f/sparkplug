@@ -9,14 +9,16 @@ mod model;
 mod residency;
 mod run;
 mod serve;
+mod startup;
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use clap::Parser;
-use cli::{Cli, Command, LogFormat, LogLevel};
-use fail::{Fail, DEVICE_UNSUPPORTED, UNCLASSIFIED, USAGE};
+use cli::{Cli, Color, Command, LogFormat, LogLevel};
+use fail::{Fail, USAGE};
 
-fn init_logging(level: LogLevel, format: LogFormat) {
+fn init_logging(level: LogLevel, format: LogFormat, color: Color) {
     let level = match level {
         LogLevel::Error => "error",
         LogLevel::Warn => "warn",
@@ -25,7 +27,13 @@ fn init_logging(level: LogLevel, format: LogFormat) {
         LogLevel::Trace => "trace",
     };
     let filter = tracing_subscriber::EnvFilter::new(level);
-    let b = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr);
+    // Escape codes only where they are read as colours: a terminal, unless told otherwise.
+    let ansi = match color {
+        Color::Auto => std::io::stderr().is_terminal(),
+        Color::Always => true,
+        Color::Never => false,
+    };
+    let b = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr);
     let _ = match format {
         LogFormat::Text => b.try_init(),
         LogFormat::Json => b.json().try_init(),
@@ -40,33 +48,14 @@ fn dispatch(cli: Cli) -> fail::Result<u8> {
         Command::Convert(a) => convert::run(a),
         Command::Run(a) => run::run(a),
         Command::Serve(a) => serve::run(a),
-        Command::Bench(a) => match &a.url {
-            Some(url) => Err(Fail::new(UNCLASSIFIED, format!("bench --url {url}: the HTTP driver arrives in M1"))),
-            None if matches!(a.suite, cli::Suite::Decode) => bench::decode(a),
-            #[cfg(feature = "cuda")]
-            None if matches!(a.suite, cli::Suite::Residency) => residency::run(a),
-            #[cfg(feature = "cuda")]
-            None if matches!(a.suite, cli::Suite::Parity) => bench::parity(a),
-            #[cfg(feature = "cuda")]
-            None if matches!(a.suite, cli::Suite::Kernels) => bench::kernels(a),
-            None if matches!(a.suite, cli::Suite::Residency | cli::Suite::Parity | cli::Suite::Kernels) => {
-                Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --suite {:?} measures the CUDA backend: build with --features cuda", a.suite)))
-            }
-            None => Err(Fail::new(
-                DEVICE_UNSUPPORTED,
-                format!(
-                    "bench --suite {:?} is not implemented yet (decode, kernels, parity and residency are; this build has cuda={})",
-                    a.suite,
-                    if sparkplug_cuda::compiled_with_cuda() { "on" } else { "off" }
-                ),
-            )),
-        },
+        Command::Bench(a) => bench::run(a),
     }
 }
 
 fn main() -> ExitCode {
+    startup::mark_process_start();
     let cli = Cli::parse();
-    init_logging(cli.log_level, cli.log_format);
+    init_logging(cli.log_level, cli.log_format, cli.color);
     match dispatch(cli) {
         Ok(code) => ExitCode::from(code),
         Err(f) => {

@@ -1,4 +1,7 @@
-//! Opening an artifact into a running engine (the cold-start path shared by `serve` and `run`).
+//! Opening an artifact into a running engine: the cold-start path shared by `serve`, `run` and
+//! `bench` (WEIGHT_FORMAT.md §7.4, §7.5). The artifact is prepared — checked, mapped, its
+//! tokenizer table built — on a helper thread while this thread creates the backend, and every
+//! stage is timed into a [`Startup`] timeline.
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,14 +10,14 @@ use sparkplug_core::backend::Backend;
 use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::state::StatePool;
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
-#[cfg(feature = "cuda")]
-use sparkplug_format::reader::OpenOptions;
-use sparkplug_format::reader::{LoadReport, MmapStore, ResidencyPolicy};
+use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::Tekken;
 
-use crate::cli::{BackendChoice, EngineArgs, Residency};
-use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED};
+use crate::cli::{BackendChoice, EngineArgs, Mlock, Residency};
+use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, UNCLASSIFIED};
+use crate::startup::{self, Startup};
 
 /// The parity report of `--backend shadow` (CUDA builds).
 #[cfg(feature = "cuda")]
@@ -28,7 +31,8 @@ pub type ProfileHandle = sparkplug_cuda::ProfileHandle;
 #[cfg(not(feature = "cuda"))]
 pub type ProfileHandle = ();
 
-/// Pool and queue sizes (the `serve` flags; `run` uses one slot).
+/// Pool and queue sizes (the `serve` flags; `run` uses one slot), and what else differs per command.
+#[derive(Debug, Clone)]
 pub struct PoolArgs {
     pub slots: u32,
     pub checkpoint_budget: u64,
@@ -37,7 +41,26 @@ pub struct PoolArgs {
     pub max_prefill_rows: u32,
     pub max_concurrency: u32,
     /// Per-launch timing (`bench --suite kernels`): one stream sync per launch.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub profile: bool,
+    /// `serve --verify-payload`.
+    pub verify_payload: bool,
+}
+
+impl PoolArgs {
+    /// One slot, one request at a time: `run` and the in-process single-stream suites.
+    pub fn single() -> PoolArgs {
+        PoolArgs {
+            slots: 1,
+            checkpoint_budget: 256 << 20,
+            turn_keep: 8,
+            queue_capacity: 1,
+            max_prefill_rows: 8192,
+            max_concurrency: 1,
+            profile: false,
+            verify_payload: false,
+        }
+    }
 }
 
 pub struct Loaded {
@@ -48,8 +71,22 @@ pub struct Loaded {
     pub recorder: Option<sparkplug_core::telemetry::FlightRecorder>,
     /// Stage times of the weight load.
     pub load: LoadReport,
-    /// Seconds from the start of `open` to a ready engine.
+    /// Seconds from the timeline's origin — process start, for the first engine of a process — to
+    /// ready (to a ready engine until [`Loaded::ready`] is called).
     pub ready_s: f64,
+    /// The start-up timeline, closed by [`Loaded::ready`].
+    pub startup: Startup,
+    /// Why this residency tier.
+    pub tier_reason: &'static str,
+    /// Where the bytes are: one line for the start-up log.
+    pub memory_plan: String,
+    /// `(architecture, recipe)` names of the artifact.
+    pub artifact_kind: (&'static str, String),
+    /// State bytes the plan reserves: the KV arena, the rings and the checkpoint budget.
+    pub state_plan_bytes: u64,
+    /// Where this load's timeline starts ([`startup::origin`]).
+    origin: Instant,
+    store: Arc<MmapStore>,
     /// The parity report of `--backend shadow`.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub parity: Option<ParityHandle>,
@@ -59,7 +96,7 @@ pub struct Loaded {
 }
 
 /// Reads only the 256-byte header: which architecture and recipe the file declares.
-fn peek_arch(path: &Path) -> Result<ArchId> {
+pub(crate) fn peek_arch(path: &Path) -> Result<ArchId> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).map_err(|e| Fail::new(crate::fail::IO, format!("{}: {e}", path.display())))?;
     let mut b = [0u8; 256];
@@ -68,14 +105,72 @@ fn peek_arch(path: &Path) -> Result<ArchId> {
     Ok(ArchId(h.arch_id))
 }
 
-/// The backend an artifact opens on, with the weight store loaded for it.
-type Opened = (Box<dyn Backend>, MmapStore, LoadReport, Option<ParityHandle>, Option<ProfileHandle>);
+/// The artifact as a helper thread leaves it: steps 1–4 of the load, then the tokenizer table,
+/// which needs only the mapping.
+struct Prepared {
+    store: MmapStore,
+    load: LoadReport,
+    tokenizer: Tekken,
+    tokenizer_s: f64,
+}
 
-fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, profile: bool) -> Result<Opened> {
+fn prepare(path: &Path, opts: &OpenOptions) -> Result<Prepared> {
+    let (store, load) = MmapStore::prepare(path, opts)?;
+    let t = Instant::now();
+    let tokenizer = Tekken::from_store(&store)?;
+    Ok(Prepared { store, load, tokenizer, tokenizer_s: t.elapsed().as_secs_f64() })
+}
+
+/// Creates the backend on this thread while a helper prepares the artifact: device creation
+/// (0.29 s on the GB10) and the artifact's checks, mapping and tokenizer table need nothing of
+/// each other. Returns the seconds the backend took. A backend that cannot be created is
+/// reported before a bad artifact, as when the two ran one after the other (`serial`).
+fn beside<B>(path: &Path, opts: &OpenOptions, serial: bool, make: impl FnOnce() -> Result<B>) -> Result<(B, Prepared, f64)> {
+    let timed = |make: Box<dyn FnOnce() -> Result<B> + '_>| {
+        let t = Instant::now();
+        let backend = make();
+        (backend, t.elapsed().as_secs_f64())
+    };
+    if serial {
+        let (backend, context_s) = timed(Box::new(make));
+        return Ok((backend?, prepare(path, opts)?, context_s));
+    }
+    std::thread::scope(|sc| {
+        let helper = std::thread::Builder::new().name("sparkplug-prepare".into()).spawn_scoped(sc, || prepare(path, opts));
+        let (backend, context_s) = timed(Box::new(make));
+        let prepared = match helper {
+            Ok(h) => h.join().unwrap_or_else(|_| Err(Fail::new(UNCLASSIFIED, "preparing the artifact panicked"))),
+            Err(_) => prepare(path, opts),
+        };
+        Ok((backend?, prepared?, context_s))
+    })
+}
+
+/// The backend an artifact opens on, with the weight store loaded for it.
+struct Opened {
+    backend: Box<dyn Backend>,
+    store: MmapStore,
+    load: LoadReport,
+    tokenizer: Tekken,
+    tokenizer_s: f64,
+    context_s: f64,
+    tier_reason: &'static str,
+    parity: Option<ParityHandle>,
+    profile: Option<ProfileHandle>,
+}
+
+fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Result<Opened> {
     let policy = match e.residency {
         Residency::Auto => ResidencyPolicy::Auto,
         other => ResidencyPolicy::from_name(other.name()).unwrap_or(ResidencyPolicy::Auto),
     };
+    let mlock = match e.mlock {
+        Mlock::Auto => MlockPolicy::Auto,
+        Mlock::On => MlockPolicy::On,
+        Mlock::Off => MlockPolicy::Off,
+    };
+    // `FilePmdMapped` is read after ready ([`Loaded::pmd_mapped_bytes`]), not on the way there.
+    let opts = OpenOptions { residency: policy, mlock, verify_payload: p.verify_payload, measure_pmd: false, ..OpenOptions::default() };
     let choice = match (e.backend, arch_id) {
         (BackendChoice::Auto, ArchId::TINY_FIXTURE) => BackendChoice::Reference,
         (BackendChoice::Auto, _) => BackendChoice::Cuda,
@@ -88,10 +183,23 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, profile: bool) -> R
             if arch_id != ArchId::TINY_FIXTURE {
                 tracing::warn!("the reference backend is a CPU FP32 oracle: NemoChonk-Nano runs at seconds per token on it");
             }
-            // A device tier asked of the CPU oracle is refused by the store (exit code 4), not ignored.
-            let store = MmapStore::open(path, policy)?;
-            let _ = profile;
-            Ok((Box::new(ReferenceBackend::new()), store, LoadReport { residency: "host", ..Default::default() }, None, None))
+            // A device tier asked of the CPU oracle is refused (exit code 4) before the file is read.
+            if !policy.is_host() {
+                return Err(policy.needs_device().into());
+            }
+            let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || Ok(ReferenceBackend::new()))?;
+            let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
+            Ok(Opened {
+                backend: Box::new(backend),
+                store,
+                load,
+                tokenizer: prep.tokenizer,
+                tokenizer_s: prep.tokenizer_s,
+                context_s,
+                tier_reason: "the reference backend reads the mapping",
+                parity: None,
+                profile: None,
+            })
         }
         #[cfg(not(feature = "cuda"))]
         BackendChoice::Cuda => Err(match sparkplug_cuda::CudaBackend::new() {
@@ -100,10 +208,21 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, profile: bool) -> R
         }),
         #[cfg(feature = "cuda")]
         BackendChoice::Cuda => {
-            let mut backend = sparkplug_cuda::CudaBackend::new().map_err(no_device)?;
-            let (store, report) = MmapStore::open_on(path, OpenOptions { residency: policy, ..OpenOptions::default() }, &mut backend)?;
-            let handle = profile.then(|| backend.profile());
-            Ok((Box::new(backend), store, report, None, handle))
+            let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || sparkplug_cuda::CudaBackend::new().map_err(no_device))?;
+            let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
+            let handle = p.profile.then(|| backend.profile());
+            let tier_reason = if policy == ResidencyPolicy::Auto { "auto: device memory streams fastest on this device" } else { "requested" };
+            Ok(Opened {
+                backend: Box::new(backend),
+                store,
+                load,
+                tokenizer: prep.tokenizer,
+                tokenizer_s: prep.tokenizer_s,
+                context_s,
+                tier_reason,
+                parity: None,
+                profile: handle,
+            })
         }
         #[cfg(feature = "cuda")]
         BackendChoice::Shadow => {
@@ -111,17 +230,37 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, profile: bool) -> R
             if !matches!(policy, ResidencyPolicy::Auto | ResidencyPolicy::Registered) {
                 return Err(Fail::new(crate::fail::USAGE, "--backend shadow needs --residency registered (both backends read the same memory)"));
             }
-            let (mut backend, handle) = sparkplug_cuda::shadow::ShadowBackend::new().map_err(no_device)?;
-            let (store, report) = MmapStore::open_on(path, OpenOptions { residency: ResidencyPolicy::Registered, ..OpenOptions::default() }, &mut backend)?;
-            Ok((Box::new(backend), store, report, Some(handle), None))
+            // Parity runs keep the memory as M1 measured it: no lock unless asked for.
+            let opts = OpenOptions { residency: ResidencyPolicy::Registered, mlock: if mlock == MlockPolicy::On { mlock } else { MlockPolicy::Off }, ..opts };
+            let (made, prep, context_s) = beside(path, &opts, e.serial_start, || sparkplug_cuda::shadow::ShadowBackend::new().map_err(no_device))?;
+            let (mut backend, handle) = made;
+            let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
+            Ok(Opened {
+                backend: Box::new(backend),
+                store,
+                load,
+                tokenizer: prep.tokenizer,
+                tokenizer_s: prep.tokenizer_s,
+                context_s,
+                tier_reason: "both backends of the shadow read the same memory",
+                parity: Some(handle),
+                profile: None,
+            })
         }
         #[cfg(not(feature = "cuda"))]
         BackendChoice::Shadow => Err(Fail::new(DEVICE_UNSUPPORTED, "--backend shadow needs a build with --features cuda")),
     }
 }
 
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
+/// Opens the artifact into a ready engine. The timeline stays open: the caller closes it with
+/// [`Loaded::ready`] once whatever it does before serving (a warm-up, the HTTP bind) is done.
 pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
-    let t0 = Instant::now();
+    let origin = startup::origin();
+    let args_s = origin.elapsed().as_secs_f64();
     let arch_id = peek_arch(path)?;
     if e.mtp_k != 0 {
         tracing::info!("--mtp-k {}: this build runs K = 0 (exact decode; the drafter is M2)", e.mtp_k);
@@ -129,27 +268,58 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO) {
         return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
     }
-    let (mut backend, store, load, parity, profile) = backend_for(path, arch_id, e, p.profile)?;
+    let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p)?;
+    let mut st = Startup::default();
+    // §7.5 budgets process start and argument parsing with the header, footer and index checks.
+    st.add("verify", args_s + load.verify_s);
+    st.add("context", context_s);
+    st.add("map", load.map_s - load.verify_s + load.populate_s);
+    st.add("register", load.register_s + load.alloc_s + load.copy_s + load.prefault_s + load.mlock_s);
+    st.add("tokenizer", tokenizer_s);
+    st.verify_payload_s = load.verify_payload_s;
     let store = Arc::new(store);
     tracing::info!(
         stage = "weights",
-        elapsed_s = t0.elapsed().as_secs_f64(),
+        elapsed_s = startup::since_process_start(),
         residency = load.residency,
+        verify_s = load.verify_s,
         populate_s = load.populate_s,
         register_s = load.register_s,
         alloc_s = load.alloc_s,
         copy_s = load.copy_s,
         "artifact loaded"
     );
-    let tokenizer = Tekken::from_store(store.as_ref())?;
+    let t = Instant::now();
     let router =
         RouterConfig { min_k: e.router_min_k, cum_mass: e.router_cum_mass, unpruned_blocks: e.router_unpruned_blocks.clone(), pruning: !e.no_router_pruning };
     let arch = sparkplug_models::arch_from_store(store.as_ref(), &router)?;
+    let bind_s = t.elapsed().as_secs_f64();
     let max_context = e.max_context.min(arch.spec().max_context);
     let max_context = max_context - max_context % 64;
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
+    let t = Instant::now();
     let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?;
-    tracing::info!(stage = "state", elapsed_s = t0.elapsed().as_secs_f64(), "state pool allocated");
+    st.add("state", t.elapsed().as_secs_f64());
+    let ps = pool.stats();
+    tracing::info!(stage = "state", elapsed_s = startup::since_process_start(), "state pool allocated");
+    let art = store.artifact();
+    let payload = art.payload_span();
+    let from_page_cache = if load.device_bytes + load.pinned_bytes == 0 { payload } else { load.zero_copy_bytes };
+    let memory_plan = format!(
+        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved, {:.3} GiB of rings · checkpoints up to {:.3} GiB",
+        gib(payload),
+        gib(load.device_bytes),
+        gib(load.pinned_bytes),
+        gib(from_page_cache),
+        if load.mlocked_bytes > 0 { format!(", {:.3} locked", gib(load.mlocked_bytes)) } else { String::new() },
+        p.slots,
+        max_context,
+        gib(ps.kv_bytes_reserved),
+        gib(ps.ring_bytes),
+        gib(p.checkpoint_budget),
+    );
+    let artifact_kind = (art.arch().name(), art.recipe().name().to_string());
+    let state_plan_bytes = ps.kv_bytes_reserved + ps.ring_bytes + p.checkpoint_budget;
     let mut cfg = EngineConfig {
         max_context,
         queue_capacity: p.queue_capacity,
@@ -161,10 +331,12 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     };
     cfg.head.screen = !e.no_head_screen;
     cfg.telemetry.enabled = !e.no_telemetry;
-    let uuid_hex = sparkplug_format::checksum::hex(&store.artifact().header.uuid);
-    let engine = Engine::open(cfg, EngineParts { arch, weights: store, backend, pool: Box::new(pool) })?;
-    let ready_s = t0.elapsed().as_secs_f64();
-    tracing::info!("ready in {ready_s:.3} s (backend {}, residency {})", engine.info().backend, load.residency);
+    let uuid_hex = sparkplug_format::checksum::hex(&art.header.uuid);
+    let t = Instant::now();
+    let engine = Engine::open(cfg, EngineParts { arch, weights: store.clone(), backend, pool: Box::new(pool) })?;
+    // Binding and the engine's own start; the step graphs of M2 are captured in this stage.
+    st.add("graph", bind_s + t.elapsed().as_secs_f64());
+    let ready_s = origin.elapsed().as_secs_f64();
     let engine = Arc::new(engine);
     let recorder = match &e.trace_out {
         Some(path) => Some(
@@ -173,10 +345,91 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         ),
         None => None,
     };
-    Ok(Loaded { engine, tokenizer, uuid_hex, residency: load.residency, recorder, load, ready_s, parity, profile })
+    Ok(Loaded {
+        engine,
+        tokenizer,
+        uuid_hex,
+        residency: load.residency,
+        recorder,
+        load,
+        ready_s,
+        startup: st,
+        tier_reason,
+        memory_plan,
+        artifact_kind,
+        state_plan_bytes,
+        origin,
+        store,
+        parity,
+        profile,
+    })
+}
+
+/// [`open`], ready at once: `run` and the in-process bench suites do nothing between the engine
+/// and their first request.
+pub fn open_ready(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
+    let mut m = open(path, e, p)?;
+    m.ready(0.0);
+    Ok(m)
 }
 
 impl Loaded {
+    /// Closes the start-up timeline: `warmup_s` is what the caller spent between the engine and
+    /// ready. Exports it (`sparkplug_cold_start_seconds`, `sparkplug_weights_bytes`) and logs one
+    /// line per stage, the tier and why, the memory plan, then `ready in <t> s`.
+    pub fn ready(&mut self, warmup_s: f64) {
+        self.startup.add("warmup", warmup_s);
+        self.startup.total_s = self.origin.elapsed().as_secs_f64();
+        self.ready_s = self.startup.total_s;
+        let tel = self.engine.telemetry();
+        self.startup.publish(tel);
+        const HELP: &str = "Weight bytes by where the kernels read them (WEIGHT_FORMAT.md §7.3).";
+        let l = &self.load;
+        let payload = self.store.artifact().payload_span();
+        let zero_copy = if l.device_bytes + l.pinned_bytes == 0 { payload } else { l.zero_copy_bytes };
+        let host_tier = if l.device_bytes > 0 { "pageable" } else { l.residency };
+        for (tier, bytes) in [("device", l.device_bytes), ("pinned", l.pinned_bytes), (host_tier, zero_copy)] {
+            if bytes > 0 {
+                tel.set_gauge("weights_bytes", HELP, &format!("{{residency=\"{tier}\"}}"), bytes as f64);
+            }
+        }
+        for line in self.startup.lines() {
+            tracing::info!("{line}");
+        }
+        tracing::info!("residency {} ({})", self.residency, self.tier_reason);
+        tracing::info!("memory plan: {}", self.memory_plan);
+        tracing::info!(
+            "ready in {:.3} s of {:.2} s (backend {}, residency {})",
+            self.ready_s,
+            startup::TOTAL_BUDGET_S,
+            self.engine.info().backend,
+            self.residency
+        );
+    }
+
+    /// Bytes of the artifact mapping the host maps with 2 MiB entries right now (`FilePmdMapped`
+    /// in `/proc/self/smaps`): which of the two page-cache states of M0_NOTES.md §4.2 the file is
+    /// in. Milliseconds, so it is asked after ready.
+    pub fn pmd_mapped_bytes(&self) -> u64 {
+        self.store.pmd_mapped_bytes()
+    }
+
+    /// Payload bytes of the artifact (what `pmd_mapped_bytes` is a part of).
+    pub fn payload_bytes(&self) -> u64 {
+        self.store.artifact().payload_span()
+    }
+
+    /// Reports the page-cache state from a helper thread: a log line and
+    /// `sparkplug_weights_pmd_mapped_bytes`.
+    pub fn report_huge_pages(&self) {
+        let (store, tel) = (self.store.clone(), self.engine.telemetry().clone());
+        let _ = std::thread::Builder::new().name("sparkplug-smaps".into()).spawn(move || {
+            let (pmd, payload) = (store.pmd_mapped_bytes(), store.artifact().payload_span());
+            tel.set_gauge("weights_pmd_mapped_bytes", "Bytes of the artifact mapping the host maps with 2 MiB entries (FilePmdMapped).", "", pmd as f64);
+            tracing::info!("artifact pages: {:.3} of {:.3} GiB mapped with 2 MiB entries (FilePmdMapped)", gib(pmd), gib(payload));
+        });
+    }
+
     /// Drains and closes the flight recorder, if one was requested.
     pub fn finish_trace(&mut self) -> Result<()> {
         if let Some(r) = self.recorder.take() {

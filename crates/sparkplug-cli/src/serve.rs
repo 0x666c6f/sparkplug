@@ -1,7 +1,47 @@
-//! `sparkplug serve` (API_AND_CLI.md §2).
+//! `sparkplug serve` (API_AND_CLI.md §2): start-up against the cold-start budget, the HTTP
+//! contract, and the lifecycle of API_AND_CLI.md §1.3 — the first SIGINT or SIGTERM drains (no new
+//! request is admitted, the active ones get `--shutdown-grace` seconds, then are cancelled), the
+//! second exits at once with 130 or 143.
+use std::time::{Duration, Instant};
+
+use sparkplug_core::engine::{Event, GenerateRequest};
+use sparkplug_core::tokenizer::Tokenizer;
+use tokio::signal::unix::{signal, Signal, SignalKind};
+
 use crate::cli::ServeArgs;
-use crate::fail::{Fail, Result, IO, OK, UNCLASSIFIED};
-use crate::model::{self, PoolArgs};
+use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED, USAGE};
+use crate::model::{self, Loaded, PoolArgs};
+
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+
+/// After the engine has drained, every stream has had its last event; connections get this long
+/// to flush and close before the process exits anyway.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// `--warmup`: one decode step before ready, so that the first request does not pay for what the
+/// device loads lazily. The prompt is one token no request starts with (requests start with
+/// `<s>`), so the slot it leaves behind shares no prefix with any of them.
+fn warm_up(m: &Loaded) -> Result<()> {
+    let t: &dyn Tokenizer = &m.tokenizer;
+    let bos = m.engine.info().bos;
+    let id = ["<pad>", "</s>", "<unk>"].iter().filter_map(|s| t.special(s)).find(|&id| id != bos).unwrap_or(0);
+    let req = GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(vec![id], 1) };
+    let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, format!("warm-up step: {e}")))?;
+    while let Some(ev) = g.next_blocking() {
+        if let Event::Failed(e) = ev {
+            return Err(Fail::new(DEVICE_FAULT, format!("warm-up step: {e}")));
+        }
+    }
+    Ok(())
+}
+
+async fn next_signal(int: &mut Signal, term: &mut Signal) -> i32 {
+    tokio::select! {
+        _ = int.recv() => SIGINT,
+        _ = term.recv() => SIGTERM,
+    }
+}
 
 pub fn run(a: ServeArgs) -> Result<u8> {
     let pool = PoolArgs {
@@ -12,8 +52,13 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         queue_capacity: a.queue_capacity,
         max_prefill_rows: a.max_prefill_rows,
         profile: false,
+        verify_payload: a.verify_payload,
     };
     let mut m = model::open(&a.artifact, &a.engine, &pool)?;
+    let t_warm = Instant::now();
+    if a.warmup {
+        warm_up(&m)?;
+    }
     let cfg = sparkplug_server::ServerConfig {
         served_model_names: a.served_model_name.clone(),
         api_key: a.api_key.clone(),
@@ -26,20 +71,47 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     };
     let state = sparkplug_server::AppState::new(m.engine.clone(), cfg);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| Fail::new(UNCLASSIFIED, format!("tokio runtime: {e}")))?;
-    rt.block_on(async move {
+    let grace = Duration::from_secs(a.shutdown_grace);
+    let code = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind((a.host.as_str(), a.port)).await.map_err(|e| Fail::new(IO, format!("bind {}:{}: {e}", a.host, a.port)))?;
         let addr = listener.local_addr().map_err(|e| Fail::new(IO, e.to_string()))?;
+        let sig = |kind| signal(kind).map_err(|e| Fail::new(UNCLASSIFIED, format!("signal handler: {e}")));
+        let (mut int, mut term) = (sig(SignalKind::interrupt())?, sig(SignalKind::terminate())?);
+        // Ready: the warm-up stage is whatever came between the engine and the bound socket.
+        m.ready(t_warm.elapsed().as_secs_f64());
         eprintln!("listening on {addr}");
-        let shutdown = async {
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending::<()>().await } } => {}
-            }
-            eprintln!("draining");
+        m.report_huge_pages();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = sparkplug_server::serve(listener, state, async move {
+            let _ = stopped.await;
+        });
+        tokio::pin!(server);
+        tokio::select! {
+            r = &mut server => return r.map(|()| OK).map_err(|e| Fail::new(IO, format!("server: {e}"))),
+            _ = next_signal(&mut int, &mut term) => {}
+        }
+        eprintln!("draining (up to {} s; a second signal exits at once)", grace.as_secs());
+        let _ = stop.send(());
+        let engine = m.engine.clone();
+        let drained = tokio::task::spawn_blocking(move || engine.drain(grace));
+        let finish = async {
+            let d = drained.await;
+            let _ = tokio::time::timeout(CLOSE_GRACE, &mut server).await;
+            d
         };
-        sparkplug_server::serve(listener, state, shutdown).await.map_err(|e| Fail::new(IO, format!("server: {e}")))
+        tokio::select! {
+            second = next_signal(&mut int, &mut term) => {
+                eprintln!("second signal: exiting");
+                std::process::exit(128 + second);
+            }
+            d = finish => match d {
+                Ok(Ok(())) => Ok(OK),
+                Ok(Err(e)) => Err(Fail::new(UNCLASSIFIED, format!("drain: {e}"))),
+                Err(e) => Err(Fail::new(UNCLASSIFIED, format!("drain: {e}"))),
+            },
+        }
     })?;
     m.finish_trace()?;
-    Ok(OK)
+    eprintln!("stopped");
+    Ok(code)
 }

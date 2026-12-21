@@ -14,7 +14,7 @@ mod ring;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use gaps::GapTracker;
@@ -319,6 +319,19 @@ pub struct Telemetry {
     state: [AtomicU64; 6],
     records: OnceLock<Sender<RequestRecord>>,
     records_dropped: AtomicU64,
+    /// Gauges the embedding binary sets at start-up (cold-start stages, weight bytes by tier).
+    startup: Mutex<Vec<StartupGauge>>,
+}
+
+/// One gauge sample set by [`Telemetry::set_gauge`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartupGauge {
+    /// Series name without the `sparkplug_` prefix.
+    pub name: &'static str,
+    pub help: &'static str,
+    /// The label set as rendered, `{stage="map"}`, or empty.
+    pub labels: String,
+    pub value: f64,
 }
 
 impl Default for Telemetry {
@@ -359,7 +372,25 @@ impl Telemetry {
             state: Default::default(),
             records: OnceLock::new(),
             records_dropped: AtomicU64::new(0),
+            startup: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Sets a gauge that is rendered with the engine's series: what start-up measured once and
+    /// the engine cannot know (`cold_start_seconds{stage=…}`, `weights_bytes{residency=…}`). A
+    /// sample with the same name and labels is replaced. Recorded whether or not telemetry is
+    /// enabled: it costs nothing per request.
+    pub fn set_gauge(&self, name: &'static str, help: &'static str, labels: &str, value: f64) {
+        let mut g = self.startup.lock().unwrap_or_else(|e| e.into_inner());
+        match g.iter_mut().find(|x| x.name == name && x.labels == labels) {
+            Some(x) => x.value = value,
+            None => g.push(StartupGauge { name, help, labels: labels.to_string(), value }),
+        }
+    }
+
+    /// The gauges set by [`Telemetry::set_gauge`], in the order they were first set.
+    pub fn gauges(&self) -> Vec<StartupGauge> {
+        self.startup.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn enabled(&self) -> bool {
@@ -604,6 +635,18 @@ impl Telemetry {
         }
         counter(out, "telemetry_spans_total", "Spans written to the flight-recorder ring.", &[(String::new(), self.ring.written())]);
         counter(out, "telemetry_records_dropped_total", "Request records the flight recorder could not take.", &[(String::new(), self.records_dropped())]);
+        let startup = self.gauges();
+        let mut names: Vec<&'static str> = Vec::new();
+        for g in &startup {
+            if !names.contains(&g.name) {
+                names.push(g.name);
+            }
+        }
+        for name in names {
+            let lines: Vec<(String, String)> = startup.iter().filter(|g| g.name == name).map(|g| (g.labels.clone(), format!("{}", g.value))).collect();
+            let help = startup.iter().find(|g| g.name == name).map_or("", |g| g.help);
+            gauge(out, name, help, &lines);
+        }
     }
 }
 
@@ -730,6 +773,27 @@ mod tests {
         assert!(s.contains("sparkplug_ttft_seconds_bucket{cache=\"repeat\",le=\"0.234\"} 0\n"));
         assert!(s.contains("sparkplug_batch_size_bucket{le=\"8\"} 0\n"));
         // Every sample line is a sparkplug_ series with one value.
+        for line in s.lines().filter(|l| !l.starts_with('#')) {
+            assert!(line.starts_with("sparkplug_") && line.split(' ').count() == 2, "{line}");
+        }
+    }
+
+    #[test]
+    fn startup_gauges_render_once_per_series_and_replace_by_label() {
+        let t = Telemetry::new(TelemetryConfig { enabled: false, ..TelemetryConfig::default() });
+        let mut s = String::new();
+        t.render_prometheus(&mut s);
+        assert!(!s.contains("cold_start_seconds"), "nothing is rendered before start-up reports");
+        t.set_gauge("cold_start_seconds", "Start-up time by stage.", "{stage=\"map\"}", 0.5);
+        t.set_gauge("weights_bytes", "Weight bytes by residency tier.", "{residency=\"host\"}", 4096.0);
+        t.set_gauge("cold_start_seconds", "Start-up time by stage.", "{stage=\"total\"}", 1.75);
+        t.set_gauge("cold_start_seconds", "Start-up time by stage.", "{stage=\"map\"}", 0.25);
+        assert_eq!(t.gauges().len(), 3, "the second map sample replaced the first");
+        let mut s = String::new();
+        t.render_prometheus(&mut s);
+        assert_eq!(s.matches("# TYPE sparkplug_cold_start_seconds gauge").count(), 1);
+        assert!(s.contains("sparkplug_cold_start_seconds{stage=\"map\"} 0.25\nsparkplug_cold_start_seconds{stage=\"total\"} 1.75\n"), "{s}");
+        assert!(s.contains("# HELP sparkplug_weights_bytes Weight bytes by residency tier.\n# TYPE sparkplug_weights_bytes gauge\nsparkplug_weights_bytes{residency=\"host\"} 4096\n"));
         for line in s.lines().filter(|l| !l.starts_with('#')) {
             assert!(line.starts_with("sparkplug_") && line.split(' ').count() == 2, "{line}");
         }

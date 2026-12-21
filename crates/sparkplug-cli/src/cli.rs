@@ -89,6 +89,17 @@ impl Residency {
     }
 }
 
+/// `--mlock` (WEIGHT_FORMAT.md §7.4 step 7).
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum Mlock {
+    /// Lock the pages a device reads from the page cache when nothing else pins them, if
+    /// RLIMIT_MEMLOCK allows; nothing on the device tier or the reference backend.
+    Auto,
+    /// Lock every artifact page the kernels read from the mapping; fail if the kernel refuses.
+    On,
+    Off,
+}
+
 /// Which backend runs the kernels.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum BackendChoice {
@@ -115,6 +126,12 @@ pub struct EngineArgs {
     pub mtp_k: u8,
     #[arg(long, env = "SPARKPLUG_RESIDENCY", default_value = "auto")]
     pub residency: Residency,
+    /// Lock artifact pages in memory (mlock2 with MLOCK_ONFAULT).
+    #[arg(long, env = "SPARKPLUG_MLOCK", default_value = "auto")]
+    pub mlock: Mlock,
+    /// Prepare the artifact after the device context instead of beside it (to compare start-up times).
+    #[arg(long, env = "SPARKPLUG_SERIAL_START", hide = true)]
+    pub serial_start: bool,
     #[arg(long, env = "SPARKPLUG_ROUTER_MIN_K", default_value_t = 6)]
     pub router_min_k: u32,
     #[arg(long, env = "SPARKPLUG_ROUTER_CUM_MASS", default_value_t = 0.90)]
@@ -163,8 +180,15 @@ pub struct ServeArgs {
     pub max_prefill_rows: u32,
     #[arg(long, env = "SPARKPLUG_MAX_BODY_BYTES", default_value = "32MiB", value_parser = parse_size)]
     pub max_body_bytes: u64,
+    /// Seconds the active requests get to finish after the first SIGINT or SIGTERM.
     #[arg(long, env = "SPARKPLUG_SHUTDOWN_GRACE", default_value_t = 30)]
     pub shutdown_grace: u64,
+    /// Verify every payload checksum at start (slow; breaks the cold-start gate by design).
+    #[arg(long, env = "SPARKPLUG_VERIFY_PAYLOAD")]
+    pub verify_payload: bool,
+    /// Run one decode step before reporting ready (the warm-up step of the cold-start budget).
+    #[arg(long, env = "SPARKPLUG_WARMUP")]
+    pub warmup: bool,
     /// Leave Nagle's algorithm on for accepted sockets (TCP_NODELAY is on by default).
     #[arg(long, env = "SPARKPLUG_NO_TCP_NODELAY")]
     pub no_tcp_nodelay: bool,
@@ -236,22 +260,67 @@ pub struct BenchArgs {
     pub artifact: Option<PathBuf>,
     #[arg(long)]
     pub suite: Suite,
-    #[arg(long)]
+    /// Measure an OpenAI-compatible server over HTTP instead (suites decode, prefill, soak).
+    #[arg(long, value_name = "URL")]
     pub url: Option<String>,
-    #[arg(long)]
+    /// The `model` sent to --url (default: the first the server lists).
+    #[arg(long, value_name = "NAME")]
     pub model: Option<String>,
+    /// Bearer token for --url.
+    #[arg(long, env = "SPARKPLUG_API_KEY", hide_env_values = true, value_name = "KEY")]
+    pub api_key: Option<String>,
+    /// Exit 8 if a gate of the selected suites fails or is not established; exit 4 when the
+    /// backend cannot be judged (the reference backend).
     #[arg(long)]
     pub gate: bool,
+    /// Machine-readable results.
     #[arg(long, value_name = "FILE.json")]
     pub report: Option<PathBuf>,
-    /// The user message of the decode suite (default: a fixed bench text).
-    #[arg(long)]
+    /// The same results as Markdown.
+    #[arg(long, value_name = "FILE.md")]
+    pub report_md: Option<PathBuf>,
+    /// Print deltas against a saved report.
+    #[arg(long, value_name = "FILE.json")]
+    pub compare: Option<PathBuf>,
+    /// The benchmark prompt inline (default: a fixed bench text).
+    #[arg(long, conflicts_with = "prompt_file")]
     pub prompt: Option<String>,
+    /// The benchmark prompt from a file.
+    #[arg(long, value_name = "FILE")]
+    pub prompt_file: Option<PathBuf>,
     #[arg(long, default_value_t = 256)]
     pub max_tokens: u32,
-    /// Warm passes after the cold one.
+    /// Warm passes after the cold one; timed starts of cold-start; runs per prefill probe.
     #[arg(long, visible_alias = "passes", default_value_t = 5)]
     pub warm_passes: u32,
+    /// One seed per warm pass.
+    #[arg(long, value_delimiter = ',', default_value = "42,43,44,45,46", value_name = "LIST")]
+    pub seeds: Vec<u64>,
+    /// Sampling temperature of the decode suite; `--suite all` also runs it at 0.6.
+    #[arg(long, default_value_t = 0.0)]
+    pub temperature: f32,
+    /// Cold prefill probe lengths, in tokens.
+    #[arg(long, value_delimiter = ',', default_value = "5960,8139", value_name = "LIST")]
+    pub prefill_tokens: Vec<u32>,
+    /// Soak length in seconds.
+    #[arg(long, default_value_t = 1800, value_name = "SECS")]
+    pub duration: u64,
+    /// Reference logits for model parity.
+    #[arg(long, value_name = "DIR")]
+    pub ref_dir: Option<PathBuf>,
+    /// Requests decoded at once in the soak and in the servers cold-start spawns; with --url, the
+    /// number of client streams of the soak.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub max_concurrency: u32,
+    /// Checkpoint budget of the soak engine and of the servers cold-start spawns.
+    #[arg(long, default_value = "4GiB", value_parser = parse_size)]
+    pub checkpoint_budget: u64,
+    /// cold-start: skip the start after posix_fadvise(DONTNEED) (it evicts the artifact for everyone).
+    #[arg(long)]
+    pub no_cold_disk: bool,
+    /// cold-start: one more argument for the spawned `serve`; repeatable (--serve-arg=--warmup).
+    #[arg(long = "serve-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub serve_args: Vec<String>,
     #[command(flatten)]
     pub engine: EngineArgs,
 }

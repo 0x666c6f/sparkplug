@@ -1,0 +1,425 @@
+//! `sparkplug bench` end to end (API_AND_CLI.md §4): every suite that runs without a device, on
+//! the tiny fixture through the reference backend and over HTTP against the stub server; the
+//! reports; `--compare`; and what `--gate` exits with.
+mod common;
+
+use std::path::Path;
+
+use common::stub::{Fault, Options, Stub};
+use common::{bin, code, fixture, run, s, stderr, stdout};
+use serde_json::Value;
+
+/// A small engine: the suites measure the harness here, not the model.
+const SMALL: [&str; 4] = ["--max-context", "1024", "--checkpoint-budget", "64MiB"];
+
+fn bench(artifact: &Path, suite: &str, extra: &[&str]) -> std::process::Output {
+    let mut args = vec!["bench", s(artifact), "--suite", suite];
+    args.extend_from_slice(&SMALL);
+    args.extend_from_slice(extra);
+    run(&args)
+}
+
+fn bench_url(url: &str, suite: &str, extra: &[&str]) -> std::process::Output {
+    let mut args = vec!["bench", "--url", url, "--suite", suite];
+    args.extend_from_slice(extra);
+    run(&args)
+}
+
+fn json(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn gate<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["gates"].as_array().unwrap().iter().find(|g| g["id"] == id).unwrap_or_else(|| panic!("no gate {id} in {}", report["gates"]))
+}
+
+#[test]
+fn bench_decode_reports_mode_mean_a_and_event_gaps() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let (report, md, trace) = (dir.path().join("bench.json"), dir.path().join("bench.md"), dir.path().join("bench.jsonl"));
+    let o = run(&[
+        "bench",
+        s(&f.artifact),
+        "--suite",
+        "decode",
+        "--max-tokens",
+        "6",
+        "--warm-passes",
+        "2",
+        "--report",
+        s(&report),
+        "--report-md",
+        s(&md),
+        "--trace-out",
+        s(&trace),
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let out = stdout(&o);
+    for needle in ["mode lossless_k0", "backend reference", "mean_a", "itl_p99_ms", "gap_p50_ms", "gap_p95_ms", "gap_p99_ms", "gap_max_ms", "not judged"] {
+        assert!(out.contains(needle), "missing {needle:?} in\n{out}");
+    }
+    let r = json(&report);
+    assert_eq!(r["suite"], "decode");
+    assert_eq!(r["mode"], "lossless_k0");
+    assert_eq!(r["k"], 0);
+    let passes = r["passes"].as_array().unwrap();
+    assert_eq!(passes.len(), 3, "one cold and two warm passes");
+    assert_eq!(passes[0]["kind"], "cold");
+    assert_eq!(passes[1]["kind"], "warm");
+    for p in passes {
+        assert_eq!(p["mode"], "lossless_k0");
+        assert_eq!(p["mean_a"], 1.0);
+        assert_eq!(p["completion_tokens"], 6);
+        for k in ["p50", "p95", "p99", "max"] {
+            assert!(p["event_gap_us"][k].is_u64(), "{p}");
+        }
+        assert_eq!(p["event_gap_us"]["count"], 5);
+    }
+    assert!(passes[1]["cached_tokens"].as_u64().unwrap() > 0 || passes[1]["prompt_tokens"].as_u64().unwrap() < 64);
+    assert!(std::fs::read_to_string(&trace).unwrap().lines().filter(|l| l.contains("\"type\":\"request\"")).count() == 3);
+
+    // The envelope: what makes two reports comparable, or visibly not.
+    assert_eq!(r["schema"], "sparkplug.bench/1");
+    assert_eq!((r["target"]["kind"].as_str(), r["residency"].as_str()), (Some("local"), Some("host")));
+    assert!(r["backend"].as_str().unwrap().starts_with("reference"));
+    assert_eq!(r["artifact"]["uuid"].as_str().unwrap().len(), 32);
+    assert_eq!((r["artifact"]["arch"].as_str(), r["artifact"]["path"].as_str()), (Some("tiny_fixture"), Some(s(&f.artifact))));
+    assert!(r["sparkplug"]["git_sha"].is_string() && r["sparkplug"]["version"] == "0.1.0" && r["started"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(
+        (r["config"]["max_tokens"].as_u64(), r["config"]["warm_passes"].as_u64(), r["config"]["engine"]["backend"].as_str()),
+        (Some(6), Some(2), Some("auto"))
+    );
+    assert_eq!(r["prompt_source"], "builtin");
+    // The gate this run is the protocol of, measured and not judged on the CPU oracle.
+    let g = gate(&r, "G-D0");
+    assert_eq!((g["verdict"].as_str(), g["suite"].as_str(), r["verdict"].as_str()), (Some("not_judged"), Some("decode"), Some("not_judged")));
+    assert!(g["why"].as_str().unwrap().contains("reference backend"));
+    assert!(g["criteria"][0]["value"].as_f64().unwrap() > 0.0 && g["criteria"][0]["limit"] == 60.0 && g["criteria"][0]["held"].is_null());
+    assert!(r["metrics"]["decode.warm.decode_tok_s"].as_f64().unwrap() > 0.0);
+    // The start this process made, stage by stage.
+    let timeline = &r["cold_start"]["timeline"];
+    assert_eq!(timeline["stages"].as_object().unwrap().len(), 8);
+    assert!(timeline["total_s"].as_f64().unwrap() > 0.0 && timeline["budget"].as_array().unwrap().len() == 7);
+
+    let md = std::fs::read_to_string(&md).unwrap();
+    for needle in [
+        "# sparkplug bench — suite `decode`",
+        "| backend | reference (CPU FP32) · residency host |",
+        "## Gates",
+        "G-D0 — exact decode",
+        "## Suite `decode`",
+        "| pass | kind | mode |",
+    ] {
+        assert!(md.contains(needle), "missing {needle:?} in\n{md}");
+    }
+
+    // The gates are judged only on the CUDA backend.
+    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "2", "--warm-passes", "1", "--gate"]);
+    assert_eq!(code(&o), 4, "{}", stderr(&o));
+    assert!(stderr(&o).contains("judged on the CUDA backend only") && stderr(&o).contains("gate G-D0"), "{}", stderr(&o));
+}
+
+#[test]
+fn bench_compare_prints_deltas_and_names_what_differs() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("first.json"), dir.path().join("second.json"));
+    let o = bench(&f.artifact, "decode", &["--max-tokens", "6", "--passes", "1", "--report", s(&first)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let o = bench(&f.artifact, "decode", &["--max-tokens", "4", "--passes", "1", "--report", s(&second), "--compare", s(&first)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains(&format!("against {}\n", s(&first))), "{out}");
+    assert!(!out.contains("NOT COMPARABLE"), "the same suite in the same mode: {out}");
+    assert!(out.contains("differs: config.max_tokens: 6 → 4") && out.contains("decode.warm.decode_tok_s"), "{out}");
+    let r = json(&second);
+    assert_eq!(r["compare"]["comparable"], true);
+    assert_eq!(r["compare"]["against"].as_str(), Some(s(&first)));
+    let d = &r["compare"]["deltas"]["decode.warm.decode_tok_s"];
+    assert!((d["now"].as_f64().unwrap() - d["saved"].as_f64().unwrap() - d["delta"].as_f64().unwrap()).abs() < 1e-9, "{d}");
+    // Another suite is another measurement.
+    let o = bench(&f.artifact, "prefill", &["--prefill-tokens", "64", "--passes", "1", "--compare", s(&first)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("NOT COMPARABLE") && stdout(&o).contains("differs: suite: decode → prefill"), "{}", stdout(&o));
+    // A saved report that is not there, or not one.
+    assert_eq!(code(&bench(&f.artifact, "decode", &["--max-tokens", "2", "--passes", "1", "--compare", s(&dir.path().join("missing.json"))])), 6);
+    let junk = dir.path().join("junk.json");
+    std::fs::write(&junk, "not json").unwrap();
+    assert_eq!(code(&bench(&f.artifact, "decode", &["--max-tokens", "2", "--passes", "1", "--compare", s(&junk)])), 2);
+}
+
+#[test]
+fn bench_prefill_times_never_seen_prompts_of_exact_length() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("prefill.json");
+    let o = bench(&f.artifact, "prefill", &["--prefill-tokens", "64,200,5960", "--passes", "2", "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("suite prefill") && out.contains("ttft_median_ms") && out.contains("probe 5960 skipped"), "{out}");
+    let r = json(&report);
+    let probes = r["probes"].as_array().unwrap();
+    assert_eq!(probes.len(), 3);
+    for (p, tokens) in probes.iter().zip([64u64, 200]) {
+        let runs = p["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            assert_eq!(run["prompt_tokens"], tokens, "exact by construction");
+            assert_eq!(run["cached_tokens"], 0, "no two prompts share a prefix the cache could restore");
+            assert!(run["ttft_s"].as_f64().unwrap() > 0.0 && run["engine_prefill_s"].as_f64().unwrap() > 0.0);
+        }
+        assert!(p["ttft_s"]["min"].as_f64().unwrap() <= p["ttft_s"]["median"].as_f64().unwrap());
+        assert!(r["metrics"][format!("prefill.{tokens}.tok_s_at_median")].as_f64().unwrap() > 0.0);
+    }
+    // 5,960 tokens do not fit a context of 1,024: the probe is skipped and its gate left open.
+    assert!(probes[2]["skipped"].as_str().unwrap().contains("do not fit the context of 1024"));
+    assert_eq!(gate(&r, "G-P1")["verdict"], "not_judged");
+    assert_eq!(code(&bench(&f.artifact, "prefill", &["--prefill-tokens", "5960", "--gate"])), 4, "the reference backend is named before the skipped probe");
+    // Probes without a gate: nothing to judge, and --gate says so.
+    let o = bench(&f.artifact, "prefill", &["--prefill-tokens", "64", "--passes", "1", "--gate"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stderr(&o).contains("no gate is judged on what was run"), "{}", stderr(&o));
+}
+
+#[test]
+fn bench_cold_start_times_spawned_servers_stage_by_stage() {
+    // Its own copy of the artifact: the cold-disk start evicts the file from the page cache.
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = dir.path().join("cold.splug");
+    std::fs::copy(&fixture().artifact, &artifact).unwrap();
+    let report = dir.path().join("cold.json");
+    let o = bench(&artifact, "cold-start", &["--passes", "2", "--max-concurrency", "2", "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let out = stdout(&o);
+    for needle in [
+        "suite cold-start",
+        "exec → first 200 from /healthz",
+        "median startup state",
+        "median startup map+register",
+        "cold disk (after posix_fadvise(DONTNEED)",
+        "gate G-C3",
+    ] {
+        assert!(out.contains(needle), "missing {needle:?} in\n{out}");
+    }
+    let r = json(&report);
+    let runs = r["runs"].as_array().unwrap();
+    assert_eq!(runs.iter().map(|x| x["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["prime", "page-cache", "page-cache", "cold-disk"]);
+    for x in runs {
+        assert_eq!((x["exit_code"].as_i64(), x["killed"].as_bool()), (Some(0), Some(false)), "SIGTERM drains and exits 0: {x}");
+        assert_eq!(x["timeline"]["stages"].as_object().unwrap().len(), 8, "{x}");
+        // The child's own clock stops at ready; ours when /healthz has answered.
+        assert!(x["ready_s"].as_f64().unwrap() > 0.0 && x["total_s"].as_f64().unwrap() >= x["listening_s"].as_f64().unwrap());
+        assert_eq!(x["residency"], "host");
+        assert!(x["weights_bytes"].as_u64().unwrap() > 0);
+    }
+    assert_eq!(r["all_stopped_cleanly"], true);
+    assert_eq!((r["summary"]["starts"].as_u64(), r["mode"].as_str(), r["k"].is_null()), (Some(2), Some("none"), true));
+    assert!(r["summary"]["total_s"]["median"].as_f64().unwrap() > 0.0);
+    assert!(r["summary"]["stages"]["state"]["median"].as_f64().unwrap() > 0.0);
+    assert!(r["metrics"]["cold-start.total_median_s"].as_f64().unwrap() > 0.0 && r["metrics"]["cold-start.cold_disk.total_s"].as_f64().unwrap() > 0.0);
+    let argv: Vec<&str> = r["serve_argv"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(argv.starts_with(&["serve", s(&artifact), "--host", "127.0.0.1", "--port", "0", "--max-concurrency", "2"]), "{argv:?}");
+    let g = gate(&r, "G-C3");
+    assert_eq!(g["verdict"], "not_judged");
+    assert!(g["criteria"][0]["what"].as_str().unwrap().contains("median of 2") && g["criteria"][0]["limit"] == 3.0);
+
+    // --no-cold-disk leaves the page cache alone; --serve-arg is handed to the child as it is.
+    let warm = dir.path().join("warm.json");
+    let o = bench(&artifact, "cold-start", &["--passes", "1", "--no-cold-disk", "--serve-arg=--warmup", "--report", s(&warm)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let w = json(&warm);
+    assert_eq!(w["runs"].as_array().unwrap().len(), 2);
+    assert!(w["cold_disk"].is_null() && w["cold_disk_dropped"].is_null());
+    assert_eq!(w["serve_argv"].as_array().unwrap().last().unwrap(), "--warmup");
+    assert!(w["summary"]["stages"]["warmup"]["median"].as_f64().unwrap() > 0.0);
+    let o = bench(&artifact, "cold-start", &["--passes", "1", "--no-cold-disk", "--serve-arg=--no-such-flag"]);
+    assert_eq!(code(&o), 2, "the child's usage error is ours: {}", stderr(&o));
+    // A server that cannot start hands its exit code on: a device tier asked of the CPU oracle is 4.
+    let o = bench(&artifact, "cold-start", &["--passes", "1", "--no-cold-disk", "--residency", "registered"]);
+    assert_eq!(code(&o), 4, "{}", stderr(&o));
+    assert!(stderr(&o).contains("the server exited with Some(4) before it was ready"), "{}", stderr(&o));
+    assert_eq!(code(&bench_url("http://127.0.0.1:1", "cold-start", &[])), 2, "cold-start starts the server itself");
+}
+
+/// M3 item 9: the synthetic soak on the reference backend at `--max-concurrency 8`.
+#[test]
+fn bench_soak_at_max_concurrency_8_keeps_every_invariant_on_the_reference_backend() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let (report, md) = (dir.path().join("soak.json"), dir.path().join("soak.md"));
+    let o = bench(&f.artifact, "soak", &["--duration", "6", "--max-concurrency", "8", "--report", s(&report), "--report-md", s(&md)]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let r = json(&report);
+    assert_eq!((r["errors"].as_u64(), r["invariant_violations"].as_u64()), (Some(0), Some(0)), "{}\n{}", r["error_lines"], r["violation_lines"]);
+    assert!(r["invariant_checks"].as_u64().unwrap() > 500, "{}", r["invariant_checks"]);
+    assert_eq!(
+        (r["clients"].as_u64(), r["max_concurrency"].as_u64(), r["slots"].as_u64(), r["queue_capacity"].as_u64()),
+        (Some(10), Some(8), Some(8), Some(8))
+    );
+    // Every scenario ran and ended the way it should.
+    let n = |kind: &str, outcome: &str| r["scenarios"][kind][outcome].as_u64().unwrap_or_else(|| panic!("scenario {kind} in {}", r["scenarios"]));
+    for kind in ["short", "long", "sampled", "turn", "stop"] {
+        assert!(n(kind, "completed") > 0, "{kind}: {}", r["scenarios"]);
+    }
+    assert!(n("cancel", "cancelled") > 0 && n("cancel", "completed") == 0, "a cancelled request ends cancelled");
+    assert!(n("drop", "cancelled") > 0, "a dropped handle is a client that went away");
+    assert!(n("burst", "completed") > 0 && n("burst", "rejected") > 0, "a burst past the queue is refused in part: {}", r["scenarios"]["burst"]);
+    assert!(r["scenarios"].as_object().unwrap().values().all(|k| k["failed"] == 0));
+    // The engine's own account, at rest.
+    let e = &r["engine"];
+    let c = |k: &str| e[k].as_u64().unwrap();
+    assert_eq!(c("submitted"), c("completed") + c("cancelled") + c("failed") + c("rejected_queue_full"), "{e}");
+    assert!(c("max_active") <= 8 && c("max_active") >= 2 && c("failed") == 0 && c("cancelled") > 0 && c("rejected_queue_full") > 0, "{e}");
+    assert!(c("cached_tokens") > 0, "turns extend a conversation the prefix cache holds: {e}");
+    assert!(r["drain_s"].as_f64().unwrap() < 10.0);
+    // Six windows; memory held against the plan.
+    let windows = r["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 6);
+    assert!(windows.iter().all(|w| w["failed"] == 0) && windows.iter().any(|w| w["tok_s"].as_f64().unwrap() > 0.0));
+    assert!(r["memory"]["state_plan_bytes"].as_u64().unwrap() >= 64 << 20 && r["memory"]["samples"].as_u64().unwrap() > 10);
+    // G-S1 is a 30-minute soak on the device: measured here, not judged.
+    let g = gate(&r, "G-S1");
+    assert_eq!(g["verdict"], "not_judged");
+    assert_eq!(g["criteria"].as_array().unwrap().len(), 4);
+    assert!(g["why"].as_str().unwrap().contains("reference backend"));
+    let md = std::fs::read_to_string(&md).unwrap();
+    assert!(md.contains("## Suite `soak`") && md.contains("| scenario | completed |") && md.contains("G-S1 — 30-minute soak"), "{md}");
+    assert_eq!(code(&bench(&f.artifact, "soak", &["--duration", "0"])), 2);
+}
+
+#[test]
+fn bench_all_runs_every_suite_into_one_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = dir.path().join("all.splug");
+    std::fs::copy(&fixture().artifact, &artifact).unwrap();
+    let (report, md, trace) = (dir.path().join("all.json"), dir.path().join("all.md"), dir.path().join("all.jsonl"));
+    let flags = ["--passes", "1", "--max-tokens", "4", "--prefill-tokens", "64", "--duration", "2", "--max-concurrency", "2", "--no-cold-disk"];
+    let mut with_reports = flags.to_vec();
+    with_reports.extend(["--report", s(&report), "--report-md", s(&md), "--trace-out", s(&trace), "--gate"]);
+    let o = bench(&artifact, "all", &with_reports);
+    // Nothing failed; on the reference backend nothing is judged either.
+    assert_eq!(code(&o), 4, "{}\n{}", stdout(&o), stderr(&o));
+    let out = stdout(&o);
+    for suite in [
+        "suite decode",
+        "temperature 0.6",
+        "suite prefill",
+        "suite cold-start",
+        "suite soak",
+        "suite all ran decode (temperature 0 and 0.6), prefill, cold-start, soak",
+    ] {
+        assert!(out.contains(suite), "missing {suite:?} in\n{out}");
+    }
+    let r = json(&report);
+    assert_eq!(r["suite"], "all");
+    assert_eq!(r["suites"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["cold-start", "decode", "decode-t0.6", "prefill", "soak"]);
+    assert!(r.get("passes").is_none(), "with several suites nothing sits at the top level");
+    assert_eq!((r["mode"].as_str(), r["k"].as_u64()), (Some("lossless_k0"), Some(0)), "the starts of cold-start generate nothing and name no mode");
+    assert_eq!(r["suites"]["decode-t0.6"]["temperature"].as_f64().map(|t| (t * 10.0).round()), Some(6.0));
+    assert_eq!(r["suites"]["soak"]["errors"], 0);
+    assert_eq!(r["suites"]["soak"]["invariant_violations"], 0);
+    let ids: Vec<&str> = r["gates"].as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["G-D0", "G-C3", "G-S1"], "decode at 0.6 and a 64-token probe carry no gate at K = 0");
+    assert_eq!(r["verdict"], "not_judged");
+    for key in ["decode.warm.decode_tok_s", "decode-t0.6.warm.decode_tok_s", "prefill.64.ttft_median_s", "cold-start.total_median_s", "soak.requests"] {
+        assert!(r["metrics"][key].is_number(), "{key} in {}", r["metrics"]);
+    }
+    // Each engine's start is timed from where it began, not from the start of the process.
+    let ready = |suite: &str| r["suites"][suite]["cold_start"]["ready_s"].as_f64().unwrap();
+    assert!(ready("decode-t0.6") < ready("decode") + 0.5, "{} then {}", ready("decode"), ready("decode-t0.6"));
+    // The trace is the first decode suite's: one cold and one warm request.
+    assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().filter(|l| l.contains("\"type\":\"request\"")).count(), 2);
+    let md = std::fs::read_to_string(&md).unwrap();
+    for needle in ["# sparkplug bench — suite `all`", "## Suite `decode-t0.6`", "## Suite `cold-start`", "## Suite `soak`", "| gates | not_judged |"] {
+        assert!(md.contains(needle), "missing {needle:?} in\n{md}");
+    }
+}
+
+#[test]
+fn bench_over_http_measures_any_openai_compatible_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("url.json");
+    let stub = Stub::start(Options { api_key: Some("sekrit-key"), ..Options::default() });
+    // The key comes from the environment and stays out of the report.
+    let o = bin()
+        .args(["bench", "--url", &format!("{}/v1", stub.url), "--suite", "decode", "--gate", "--report", s(&report)])
+        .env("SPARKPLUG_API_KEY", "sekrit-key")
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("1 gate(s) judged, all passed"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("gate G-D1 (decode at c1 ≥ 110 tok/s incl. TTFT, K = 2, temperature 0): PASS"), "{}", stdout(&o));
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(!text.contains("sekrit-key"));
+    let r = json(&report);
+    assert_eq!(
+        (r["target"]["kind"].as_str(), r["target"]["url"].as_str(), r["target"]["model"].as_str()),
+        (Some("url"), Some(stub.url.as_str()), Some("stub-model"))
+    );
+    assert_eq!(
+        (r["mode"].as_str(), r["k"].as_u64(), r["verdict"].as_str(), r["residency"].as_str()),
+        (Some("speculative"), Some(2), Some("pass"), Some("device"))
+    );
+    assert_eq!(r["artifact"]["uuid"], "00112233445566778899aabbccddeeff");
+    assert_eq!(r["passes"].as_array().unwrap().len(), 6);
+    assert_eq!(code(&bench_url(&stub.url, "decode", &["--passes", "1"])), 2, "no key: the server's 401 is a usage error");
+
+    // Every suite a client can run, in one report; a short soak leaves G-S1 open, which --gate does not let pass.
+    let open = Stub::start(Options::default());
+    let all = dir.path().join("all.json");
+    let o =
+        bench_url(&open.url, "all", &["--prefill-tokens", "5960", "--passes", "5", "--duration", "1", "--max-concurrency", "4", "--report", s(&all), "--gate"]);
+    assert_eq!(code(&o), 8, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("not established by this run") && stderr(&o).contains("gate G-S1"), "{}", stderr(&o));
+    let r = json(&all);
+    assert_eq!(
+        r["suites"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
+        ["decode", "decode-t0.6", "prefill", "soak"],
+        "no cold start of someone else's server"
+    );
+    let verdicts: Vec<(&str, &str)> = r["gates"].as_array().unwrap().iter().map(|g| (g["id"].as_str().unwrap(), g["verdict"].as_str().unwrap())).collect();
+    assert_eq!(verdicts, [("G-D1", "pass"), ("G-D2", "pass"), ("G-P1", "pass"), ("G-S1", "not_judged")]);
+    assert_eq!(r["suites"]["soak"]["invariant_violations"], 0, "{}", r["suites"]["soak"]["violation_lines"]);
+    assert!(open.disconnects() > 0, "the soak hung up on streams");
+
+    // A server that answers the same request two ways fails the soak, however short.
+    let unstable = Stub::start(Options { fault: Fault::Unstable, ..Options::default() });
+    let o = bench_url(&unstable.url, "soak", &["--duration", "1", "--max-concurrency", "4", "--gate"]);
+    assert_eq!(code(&o), 8, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("gate G-S1") && stderr(&o).contains("FAIL (invariant violations"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("violation: ") && stdout(&o).contains("the same request answered differently"), "{}", stdout(&o));
+    // The device suites measure a device, not a server.
+    assert_eq!(code(&bench_url(&open.url, "kernels", &[])), 2);
+    assert_eq!(code(&bench_url(&open.url, "residency", &[])), 2);
+}
+
+#[test]
+fn bench_refuses_what_it_cannot_run() {
+    let f = fixture();
+    assert_eq!(code(&run(&["bench", "--suite", "decode"])), 2, "an artifact or --url");
+    assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "frobnicate"])), 2);
+    assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "decode", "--prompt", "x", "--prompt-file", "y"])), 2);
+    assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "decode", "--max-concurrency", "17"])), 2);
+    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--ref-dir", "/tmp/none"]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert!(stderr(&o).contains("model parity against reference logits is owed"), "{}", stderr(&o));
+    assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "decode", "--prompt-file", "/tmp/sparkplug-no-such-prompt"])), 6);
+    assert_eq!(code(&run(&["bench", s(&f.dir.path().join("missing.splug")), "--suite", "soak", "--duration", "1"])), 6);
+    if !cfg!(feature = "cuda") {
+        for suite in ["kernels", "parity", "residency"] {
+            let o = run(&["bench", s(&f.artifact), "--suite", suite]);
+            assert_eq!(code(&o), 4, "{suite}: {}", stderr(&o));
+            assert!(stderr(&o).contains("measures the CUDA backend"), "{}", stderr(&o));
+        }
+    }
+    // A prompt from a file is named in the report by its source and its fingerprint.
+    let dir = tempfile::tempdir().unwrap();
+    let (prompt, report) = (dir.path().join("prompt.txt"), dir.path().join("r.json"));
+    std::fs::write(&prompt, "Tell me about rivers.").unwrap();
+    let o = bench(&f.artifact, "decode", &["--prompt-file", s(&prompt), "--max-tokens", "2", "--passes", "1", "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let r = json(&report);
+    assert_eq!(r["prompt_source"].as_str(), Some(format!("file:{}", s(&prompt)).as_str()));
+    assert_eq!(r["prompt_blake3_16"].as_str().unwrap().len(), 16);
+}

@@ -1,0 +1,408 @@
+//! `bench --suite cold-start` (API_AND_CLI.md §4, gate G-C3): spawns `sparkplug serve` on the
+//! artifact, measures `exec` → the first 200 from `/healthz`, reads the per-stage timeline back
+//! from the child's `/metrics`, and stops it with SIGTERM — once to put the artifact in the page
+//! cache the way the loader leaves it, then N timed starts (five by default), then one start
+//! after `posix_fadvise(DONTNEED)` for the cold-disk figure, which is reported and not gated.
+//!
+//! The child is this binary, with the engine flags of this command and `serve`'s defaults for
+//! everything else; `--serve-arg` passes one more argument through.
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use clap::ValueEnum;
+use serde_json::{json, Value};
+use sparkplug_core::ids::ArchId;
+
+use super::http::Endpoint;
+use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
+use super::{min_median_max, target};
+use crate::cli::{BenchArgs, EngineArgs};
+use crate::fail::{Fail, Result, IO, UNCLASSIFIED, USAGE};
+use crate::startup::{Startup, STAGES, TOTAL_BUDGET_S};
+
+/// G-C3 is the median of this many starts.
+const GATE_RUNS: usize = 5;
+/// A start that has not answered by then has failed (a cold disk reads 31.8 GB in seconds, not minutes).
+const START_DEADLINE: Duration = Duration::from_secs(600);
+/// A drain with nothing active is immediate; past this the child is killed and the run says so.
+const STOP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The engine flags of this command as `serve` takes them.
+fn engine_argv(e: &EngineArgs) -> Vec<String> {
+    let name = |v: &dyn Fn() -> Option<clap::builder::PossibleValue>| v().map(|p| p.get_name().to_string()).unwrap_or_default();
+    let mut v = vec![
+        "--backend".into(),
+        name(&|| e.backend.to_possible_value()),
+        "--max-context".into(),
+        e.max_context.to_string(),
+        "--mtp-k".into(),
+        e.mtp_k.to_string(),
+        "--residency".into(),
+        e.residency.name().into(),
+        "--mlock".into(),
+        name(&|| e.mlock.to_possible_value()),
+        "--router-min-k".into(),
+        e.router_min_k.to_string(),
+        "--router-cum-mass".into(),
+        e.router_cum_mass.to_string(),
+    ];
+    if !e.router_unpruned_blocks.is_empty() {
+        v.extend(["--router-unpruned-blocks".into(), e.router_unpruned_blocks.iter().map(u16::to_string).collect::<Vec<_>>().join(",")]);
+    }
+    for (on, flag) in [
+        (e.serial_start, "--serial-start"),
+        (e.no_router_pruning, "--no-router-pruning"),
+        (e.no_head_screen, "--no-head-screen"),
+        (e.no_telemetry, "--no-telemetry"),
+    ] {
+        if on {
+            v.push(flag.into());
+        }
+    }
+    v
+}
+
+/// The command line of the child, after the program name.
+fn serve_argv(a: &BenchArgs, artifact: &Path) -> Vec<String> {
+    let mut v = vec!["serve".to_string(), artifact.display().to_string(), "--host".into(), "127.0.0.1".into(), "--port".into(), "0".into()];
+    v.extend(["--max-concurrency".into(), a.max_concurrency.to_string(), "--checkpoint-budget".into(), a.checkpoint_budget.to_string()]);
+    v.extend(engine_argv(&a.engine));
+    v.extend(a.serve_args.iter().cloned());
+    v
+}
+
+/// One start of the server, from `exec` to its exit.
+#[derive(Debug, Clone, Default)]
+struct Start {
+    kind: &'static str,
+    /// `exec` → the first 200 from `/healthz`: what G-C3 measures.
+    total_s: f64,
+    /// `exec` → the child's `listening on` line.
+    listening_s: f64,
+    /// The child's own timeline, from its `/metrics`.
+    startup: Option<Startup>,
+    residency: Option<String>,
+    weights_bytes: Option<u64>,
+    pmd_mapped_bytes: Option<u64>,
+    /// SIGTERM → exit.
+    stop_s: f64,
+    exit_code: Option<i32>,
+    /// The child ignored SIGTERM for [`STOP_DEADLINE`] and was killed.
+    killed: bool,
+}
+
+fn terminate(child: &Child) {
+    // SAFETY: `kill` takes a pid and a signal number and touches no memory; the pid is our own
+    // child's, which has not been waited for, so it cannot have been reused.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+}
+
+/// Kills the child if the measurement is abandoned half-way.
+struct Reap(Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// The residency label of the largest `sparkplug_weights_bytes` series, and the bytes of all of them.
+fn weights(metrics: &str) -> (Option<String>, Option<u64>) {
+    let series: Vec<(String, u64)> = metrics
+        .lines()
+        .filter_map(|l| {
+            let (label, value) = l.strip_prefix("sparkplug_weights_bytes{residency=\"")?.split_once("\"} ")?;
+            Some((label.to_string(), value.trim().parse::<f64>().ok()? as u64))
+        })
+        .collect();
+    let total: u64 = series.iter().map(|s| s.1).sum();
+    (series.iter().max_by_key(|s| s.1).map(|s| s.0.clone()), (!series.is_empty()).then_some(total))
+}
+
+fn start_once(exe: &Path, argv: &[String], kind: &'static str) -> Result<Start> {
+    let mut cmd = Command::new(exe);
+    cmd.args(argv)
+        .env_remove("SPARKPLUG_MODEL")
+        .env_remove("SPARKPLUG_PORT")
+        .env_remove("SPARKPLUG_HOST")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let t0 = Instant::now();
+    let child = cmd.spawn().map_err(|e| Fail::new(IO, format!("cannot start {}: {e}", exe.display())))?;
+    let mut child = Reap(child);
+    let stderr = child.0.stderr.take().expect("a piped stderr");
+    let (tx, rx) = mpsc::channel::<(Instant, String)>();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(|l| l.ok()) {
+            if tx.send((Instant::now(), line)).is_err() {
+                break;
+            }
+        }
+    });
+    let mut tail: Vec<String> = vec![];
+    let gone = |tail: &[String], child: &mut Child| {
+        let code = child.wait().ok().and_then(|s| s.code());
+        let last = tail.iter().rev().take(6).rev().cloned().collect::<Vec<_>>().join(" | ");
+        // A start that fails keeps the child's exit code: 3, 4, 5 and 6 mean here what they mean there.
+        let exit = code.filter(|c| (1..=9).contains(c)).map_or(UNCLASSIFIED, |c| c as u8);
+        Fail::new(exit, format!("the server exited with {code:?} before it was ready: {last}"))
+    };
+    let wait_listening = |rx: &Receiver<(Instant, String)>, tail: &mut Vec<String>| -> Option<(Instant, String)> {
+        loop {
+            match rx.recv_timeout(START_DEADLINE.saturating_sub(t0.elapsed())) {
+                Ok((at, line)) => {
+                    if let Some(addr) = line.strip_prefix("listening on ") {
+                        return Some((at, addr.trim().to_string()));
+                    }
+                    tail.push(line);
+                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    };
+    let Some((at, addr)) = wait_listening(&rx, &mut tail) else {
+        return Err(gone(&tail, &mut child.0));
+    };
+    let ep = Endpoint::parse(&addr, None).map_err(|e| Fail::new(UNCLASSIFIED, format!("the server listens on {addr:?}: {e}")))?;
+    let mut s = Start { kind, listening_s: at.duration_since(t0).as_secs_f64(), ..Start::default() };
+    // The engine is ready before the socket is bound, so the first answer is the 200.
+    loop {
+        match ep.get("/healthz", Duration::from_secs(5)) {
+            Ok(r) if r.status == 200 => break,
+            _ if t0.elapsed() > START_DEADLINE => return Err(Fail::new(UNCLASSIFIED, format!("{addr}/healthz never answered 200"))),
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    s.total_s = t0.elapsed().as_secs_f64();
+    // The 2 MiB-page gauge is set off the start-up path, a little after ready.
+    let scrape_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = ep.get("/metrics", Duration::from_secs(5)).ok().filter(|r| r.status == 200).map(|r| r.text()).unwrap_or_default();
+        s.startup = Startup::from_metrics(&text);
+        (s.residency, s.weights_bytes) = weights(&text);
+        s.pmd_mapped_bytes = target::metric(&text, "sparkplug_weights_pmd_mapped_bytes").map(|v| v as u64);
+        if s.pmd_mapped_bytes.is_some() || Instant::now() > scrape_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let t_stop = Instant::now();
+    terminate(&child.0);
+    loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) => {
+                s.exit_code = status.code();
+                break;
+            }
+            Ok(None) if t_stop.elapsed() > STOP_DEADLINE => {
+                s.killed = true;
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Err(e) => return Err(Fail::new(IO, format!("waiting for the server: {e}"))),
+        }
+    }
+    s.stop_s = t_stop.elapsed().as_secs_f64();
+    let _ = reader.join();
+    Ok(s)
+}
+
+impl Start {
+    fn to_json(&self) -> Value {
+        json!({
+            "kind": self.kind, "total_s": self.total_s, "listening_s": self.listening_s,
+            "ready_s": self.startup.as_ref().map(|t| t.total_s), "timeline": self.startup.as_ref().map(Startup::to_json),
+            "residency": self.residency, "weights_bytes": self.weights_bytes, "pmd_mapped_bytes": self.pmd_mapped_bytes,
+            "stop_s": self.stop_s, "exit_code": self.exit_code, "killed": self.killed,
+        })
+    }
+
+    fn row(&self, label: String) -> Vec<String> {
+        let stage = |name: &str| self.startup.as_ref().map_or("—".to_string(), |t| format!("{:.3}", t.get(name)));
+        let mut row =
+            vec![label, self.kind.to_string(), format!("{:.3}", self.total_s), self.startup.as_ref().map_or("—".to_string(), |t| format!("{:.3}", t.total_s))];
+        row.extend(STAGES.iter().map(|name| stage(name)));
+        row.push(self.pmd_mapped_bytes.map_or("—".to_string(), |b| format!("{:.3}", b as f64 / (1u64 << 30) as f64)));
+        row.push(format!("{:.3}", self.stop_s));
+        row
+    }
+}
+
+pub fn run(a: &BenchArgs) -> Result<Section> {
+    if a.url.is_some() {
+        return Err(Fail::new(USAGE, "bench --suite cold-start is local only: it starts the server itself"));
+    }
+    let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench --suite cold-start needs an artifact"))?;
+    let arch = crate::model::peek_arch(artifact)?;
+    let exe = std::env::current_exe().map_err(|e| Fail::new(IO, format!("cannot find this binary: {e}")))?;
+    let argv = serve_argv(a, artifact);
+    let runs = a.warm_passes.max(1) as usize;
+    let prime = start_once(&exe, &argv, "prime")?;
+    let mut starts = vec![prime];
+    for _ in 0..runs {
+        starts.push(start_once(&exe, &argv, "page-cache")?);
+    }
+    let mut cold_disk_dropped = None;
+    if !a.no_cold_disk {
+        let f = std::fs::File::open(artifact).map_err(|e| Fail::new(IO, format!("{}: {e}", artifact.display())))?;
+        cold_disk_dropped = Some(sparkplug_format::pagecache::drop_file(&f));
+        drop(f);
+        starts.push(start_once(&exe, &argv, "cold-disk")?);
+    }
+    let timed: Vec<&Start> = starts.iter().filter(|s| s.kind == "page-cache").collect();
+    let residency = timed.iter().find_map(|s| s.residency.clone());
+    // The reference backend reads the mapping: `host` is its residency and no device tier's.
+    let reference = residency.as_deref() == Some("host");
+    let info = TargetInfo {
+        kind: "local",
+        backend: if reference { "reference (CPU FP32), spawned".into() } else { "sparkplug serve, spawned".into() },
+        residency: residency.clone(),
+        artifact_path: Some(artifact.display().to_string()),
+        artifact_uuid: None,
+        arch: Some(arch.name().to_string()),
+        recipe: None,
+        url: None,
+        model: None,
+        judged: !reference,
+    };
+    let mut s = Section { name: "cold-start".into(), target: info.clone(), mode: "none".into(), k: None, ..Section::default() };
+    s.headline = format!(
+        "sparkplug bench · suite cold-start · {} · residency {} · exec → first 200 from /healthz · {runs} starts with the artifact in the page cache{}",
+        info.describe(),
+        residency.as_deref().unwrap_or("?"),
+        if a.no_cold_disk { "" } else { ", then one from a cold disk" }
+    );
+    let mut columns = vec!["run", "kind", "total_s", "ready_s"];
+    columns.extend(STAGES);
+    columns.extend(["2MiB_GiB", "stop_s"]);
+    let mut t = Table::new("", &columns);
+    let mut n = 0;
+    for st in &starts {
+        let label = if st.kind == "page-cache" {
+            n += 1;
+            n.to_string()
+        } else {
+            "-".to_string()
+        };
+        t.push(st.row(label));
+    }
+    let totals: Vec<f64> = timed.iter().map(|s| s.total_s).collect();
+    let (min, median, max) = min_median_max(&totals).expect("at least one timed start");
+    let ready = min_median_max(&timed.iter().filter_map(|s| s.startup.as_ref().map(|t| t.total_s)).collect::<Vec<_>>());
+    let per_stage: Vec<Option<(f64, f64, f64)>> =
+        STAGES.iter().map(|name| min_median_max(&timed.iter().filter_map(|s| s.startup.as_ref().map(|t| t.get(name))).collect::<Vec<_>>())).collect();
+    for (label, pick) in [("min", 0usize), ("median", 1), ("max", 2)] {
+        let of = |x: Option<(f64, f64, f64)>| x.map_or("—".to_string(), |x| format!("{:.3}", [x.0, x.1, x.2][pick]));
+        let mut row = vec![label.to_string(), "page-cache".into(), of(Some((min, median, max))), of(ready)];
+        row.extend(per_stage.iter().map(|x| of(*x)));
+        row.extend(["".to_string(), "".to_string()]);
+        t.push(row);
+    }
+    s.tables.push(t);
+    // The median of each stage against its line of the budget (WEIGHT_FORMAT.md §7.5).
+    let mut typical = Startup::default();
+    for (name, x) in STAGES.iter().zip(&per_stage) {
+        typical.add(name, x.map_or(0.0, |x| x.1));
+    }
+    typical.total_s = ready.map_or(0.0, |x| x.1);
+    if per_stage.iter().any(Option::is_some) {
+        s.notes.extend(typical.lines().into_iter().map(|l| format!("median {l}")));
+    } else {
+        s.notes.push("the server exports no sparkplug_cold_start_seconds: no per-stage timeline".into());
+    }
+    s.notes.push(format!(
+        "exec → first 200: min {min:.3} s, median {median:.3} s, max {max:.3} s over {runs} starts (budget {TOTAL_BUDGET_S:.2} s); the server's own start to ready: median {} s",
+        ready.map_or("—".to_string(), |x| format!("{:.3}", x.1))
+    ));
+    if let Some(c) = starts.iter().find(|s| s.kind == "cold-disk") {
+        s.notes.push(format!(
+            "cold disk (after posix_fadvise(DONTNEED){}): {:.3} s — reported, not gated",
+            if cold_disk_dropped == Some(false) { "; the kernel refused the advice" } else { "" },
+            c.total_s
+        ));
+        s.metric("cold_disk.total_s", c.total_s);
+    }
+    let unclean: Vec<String> = starts
+        .iter()
+        .filter(|s| s.killed || s.exit_code != Some(0))
+        .map(|s| format!("{} (exit {:?}{})", s.kind, s.exit_code, if s.killed { ", killed" } else { "" }))
+        .collect();
+    if !unclean.is_empty() {
+        s.notes.push(format!("SIGTERM did not end every start with exit 0: {}", unclean.join(", ")));
+    }
+    let protocol = if arch != ArchId::NEMOCHONK_NANO {
+        Some(Why::Protocol(format!("G-C3 is the cold start of NemoChonk-Nano, not of {}", arch.name())))
+    } else if runs < GATE_RUNS {
+        Some(Why::Protocol(format!("the gate is the median of {GATE_RUNS} starts; this run made {runs}")))
+    } else {
+        None
+    };
+    let c = Criterion::new(format!("exec → first 200 from /healthz, median of {runs}"), median, Cmp::Below, TOTAL_BUDGET_S, "s");
+    s.gates.push(Gate::new("G-C3", "cold start < 3 s with the artifact in the page cache", vec![c.withheld(info.unjudged().or(protocol))]));
+    s.metric("total_median_s", median);
+    s.metric("total_min_s", min);
+    s.metric("total_max_s", max);
+    for (name, x) in STAGES.iter().zip(&per_stage) {
+        if let Some(x) = x {
+            s.metric(&format!("stage.{name}_median_s"), x.1);
+        }
+    }
+    let stats = |x: Option<(f64, f64, f64)>| x.map(|x| json!({"min": x.0, "median": x.1, "max": x.2}));
+    let stages: serde_json::Map<String, Value> = STAGES.iter().zip(&per_stage).map(|(name, x)| (name.to_string(), json!(stats(*x)))).collect();
+    s.body.insert("runs".into(), json!(starts.iter().map(Start::to_json).collect::<Vec<_>>()));
+    s.body.insert(
+        "summary".into(),
+        json!({"starts": runs, "total_s": stats(Some((min, median, max))), "ready_s": stats(ready), "stages": stages, "median_timeline": typical.to_json()}),
+    );
+    s.body.insert("cold_disk".into(), json!(starts.iter().find(|s| s.kind == "cold-disk").map(Start::to_json)));
+    s.body.insert("cold_disk_dropped".into(), json!(cold_disk_dropped));
+    s.body.insert("serve_argv".into(), json!(argv));
+    s.body.insert("all_stopped_cleanly".into(), json!(unclean.is_empty()));
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn the_child_gets_the_engine_flags_of_this_command() {
+        let argv =
+            ["sparkplug", "bench", "x.splug", "--suite", "cold-start", "--max-context", "1024", "--no-head-screen", "--mlock", "off", "--backend", "reference"];
+        let a = match crate::cli::Cli::parse_from(argv.iter().chain(&["--serve-arg=--warmup", "--checkpoint-budget", "64MiB"])).command {
+            crate::cli::Command::Bench(a) => a,
+            _ => unreachable!(),
+        };
+        let v = serve_argv(&a, Path::new("x.splug"));
+        assert_eq!(&v[..6], ["serve", "x.splug", "--host", "127.0.0.1", "--port", "0"]);
+        let has = |flag: &str, value: &str| v.windows(2).any(|w| w[0] == flag && w[1] == value);
+        assert!(has("--max-context", "1024") && has("--mlock", "off") && has("--backend", "reference") && has("--residency", "auto"), "{v:?}");
+        assert!(has("--max-concurrency", "8") && has("--checkpoint-budget", "67108864") && has("--router-unpruned-blocks", "27"), "{v:?}");
+        assert!(v.contains(&"--no-head-screen".to_string()) && !v.contains(&"--no-telemetry".to_string()));
+        assert_eq!(v.last().unwrap(), "--warmup");
+        // `serve` parses what was built.
+        let mut full = vec!["sparkplug".to_string()];
+        full.extend(v);
+        assert!(matches!(crate::cli::Cli::try_parse_from(full).map(|c| c.command), Ok(crate::cli::Command::Serve(_))));
+    }
+
+    #[test]
+    fn the_tier_is_read_from_the_weights_series() {
+        let m = "sparkplug_weights_bytes{residency=\"device\"} 1000\nsparkplug_weights_bytes{residency=\"pageable\"} 3000\nsparkplug_other 1\n";
+        assert_eq!(weights(m), (Some("pageable".into()), Some(4000)));
+        assert_eq!(weights("sparkplug_weights_bytes{residency=\"host\"} 3768582144\n"), (Some("host".into()), Some(3_768_582_144)));
+        assert_eq!(weights(""), (None, None));
+    }
+}

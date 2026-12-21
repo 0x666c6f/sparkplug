@@ -1,0 +1,204 @@
+//! The `--url` half of the suites, run against the stub server of `tests/common/stub.rs`: what a
+//! client measures, which gate it may judge, and that it notices a server breaking a rule.
+use std::time::Duration;
+
+use clap::Parser;
+
+use super::report::{gate_outcome, GateOutcome, Section, Verdict, Why};
+use super::stub::{Fault, Options, Stub};
+use super::target::BENCH_PROMPT;
+use super::{decode, prefill, soak};
+use crate::cli::{BenchArgs, Cli, Command};
+use crate::fail::{IO, UNCLASSIFIED, USAGE};
+
+fn args(url: &str, extra: &[&str]) -> BenchArgs {
+    let mut argv = vec!["sparkplug", "bench", "--url", url];
+    argv.extend_from_slice(extra);
+    match Cli::parse_from(argv).command {
+        Command::Bench(a) => a,
+        _ => unreachable!(),
+    }
+}
+
+/// A soak of `seconds` from four clients.
+fn soak_of(options: Options, seconds: &str) -> (Stub, Section) {
+    let stub = Stub::start(options);
+    let s = soak::run(&args(&stub.url, &["--suite", "soak", "--duration", seconds, "--max-concurrency", "4"])).expect("the soak runs");
+    (stub, s)
+}
+
+fn count(s: &Section, key: &str) -> u64 {
+    s.body[key].as_u64().unwrap_or_else(|| panic!("{key} in {:?}", s.body.keys().collect::<Vec<_>>()))
+}
+
+#[test]
+fn decode_over_http_times_every_pass_and_judges_the_gate_of_what_ran() {
+    let stub = Stub::start(Options::default());
+    let s = decode::run(&args(&stub.url, &["--suite", "decode"]), 0.0, "decode").unwrap();
+    assert_eq!(stub.completions(), 6, "one cold and five warm passes");
+    assert_eq!((s.mode.as_str(), s.k), ("speculative", Some(2)), "read from /metrics and x_sparkplug");
+    assert!(s.headline.contains(&format!("{} (model stub-model) · backend sparkplug, over HTTP · mode speculative · k 2", stub.url)), "{}", s.headline);
+    let passes = s.body["passes"].as_array().unwrap();
+    assert_eq!(passes.len(), 6);
+    let words = BENCH_PROMPT.split_whitespace().count() as u64;
+    for p in passes {
+        assert_eq!(
+            (p["completion_tokens"].as_u64(), p["prompt_tokens"].as_u64(), p["tokens_counted"].as_bool()),
+            (Some(256), Some(words + 4), Some(true)),
+            "{p}"
+        );
+        assert_eq!(p["event_gap_us"]["count"], 255, "one event per token, timed as it arrived");
+        assert!(p["itl_us"].is_null() && p["mean_a"].is_null(), "engine-side numbers are not a client's to report");
+        assert_eq!(p["finish"], "length");
+    }
+    assert_eq!(s.body["mean_accepted_tokens"], 2.25);
+    // K = 2 at temperature 0, five warm passes of 256 tokens: G-D1, judged.
+    assert_eq!((s.gates.len(), s.gates[0].id, s.gates[0].verdict()), (1, "G-D1", Verdict::Pass), "{}", s.gates[0].line());
+    assert_eq!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::Passed(1));
+    // The same server at 0.6: G-D2.
+    let sampled = decode::run(&args(&stub.url, &["--suite", "decode"]), 0.6, "decode-t0.6").unwrap();
+    assert_eq!((sampled.name.as_str(), sampled.gates[0].id, sampled.gates[0].verdict()), ("decode-t0.6", "G-D2", Verdict::Pass));
+    // Fewer tokens than the protocol: the number is reported, the gate is not judged.
+    let short = decode::run(&args(&stub.url, &["--suite", "decode", "--max-tokens", "16", "--passes", "1"]), 0.0, "decode").unwrap();
+    assert_eq!(short.gates[0].verdict(), Verdict::NotJudged);
+    assert!(matches!(gate_outcome(std::slice::from_ref(&short)), GateOutcome::NotEstablished(_)));
+}
+
+#[test]
+fn a_server_is_named_for_what_it_says_it_is() {
+    // No x_sparkplug, no /metrics: an external server, held to the K = 2 gate the baseline is compared on.
+    let external = Stub::start(Options { residency: None, ..Options::default() });
+    let s = decode::run(&args(&external.url, &["--suite", "decode"]), 0.0, "decode").unwrap();
+    assert_eq!((s.mode.as_str(), s.k, s.target.backend.as_str(), s.target.judged), ("external", None, "external server, over HTTP", true));
+    assert_eq!((s.gates[0].id, s.gates[0].verdict()), ("G-D1", Verdict::Pass));
+    assert!(s.body.get("mean_accepted_tokens").is_none());
+    // A sparkplug server on the reference backend: measured, never judged.
+    let reference = Stub::start(Options { residency: Some("host"), mtp_k: 0, ..Options::default() });
+    let s = decode::run(&args(&reference.url, &["--suite", "decode"]), 0.0, "decode").unwrap();
+    assert_eq!((s.mode.as_str(), s.k, s.target.judged), ("lossless_k0", Some(0), false));
+    assert_eq!((s.gates[0].id, s.gates[0].verdict(), s.gates[0].why()), ("G-D0", Verdict::NotJudged, Some(Why::Backend)));
+    assert!(matches!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::Backend(_)));
+    assert_eq!(s.target.artifact_uuid.as_deref(), Some("00112233445566778899aabbccddeeff"));
+}
+
+#[test]
+fn prefill_over_http_sizes_each_prompt_from_the_servers_own_count() {
+    let stub = Stub::start(Options::default());
+    let s = prefill::run(&args(&stub.url, &["--suite", "prefill", "--prefill-tokens", "64,5960", "--passes", "2"])).unwrap();
+    let probes = s.body["probes"].as_array().unwrap();
+    assert_eq!(probes.len(), 2);
+    for (probe, tokens) in probes.iter().zip([64u64, 5960]) {
+        assert_eq!((probe["tokens"].as_u64(), probe["exact"].as_bool()), (Some(tokens), Some(true)), "{probe}");
+        let runs = probe["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|r| r["prompt_tokens"] == tokens && r["cached_tokens"] == 0), "{runs:?}");
+        // Three words are not four tokens to this server: the first request missed, and is reported as sizing.
+        assert!(!probe["sizing_runs"].as_array().unwrap().is_empty());
+        assert!(probe["ttft_s"]["median"].as_f64().unwrap() > 0.0);
+    }
+    assert_eq!((s.gates.len(), s.gates[0].id, s.gates[0].verdict()), (1, "G-P1", Verdict::Pass), "{}", s.gates[0].line());
+    assert!(s.metrics.iter().any(|(k, _)| k == "prefill.5960.ttft_median_s"));
+    // A probe that cannot fit the model is skipped; its gate is then not established, not absent.
+    let small = Stub::start(Options { max_model_len: 4096, ..Options::default() });
+    let s = prefill::run(&args(&small.url, &["--suite", "prefill", "--prefill-tokens", "5960", "--passes", "1"])).unwrap();
+    assert!(s.notes.iter().any(|n| n.contains("probe 5960 skipped")), "{:?}", s.notes);
+    assert_eq!((s.gates[0].id, s.gates[0].verdict()), ("G-P1", Verdict::NotJudged));
+    assert!(s.gates[0].line().contains("not judged (the probe was skipped: 5960 tokens and one generated do not fit"), "{}", s.gates[0].line());
+    assert!(matches!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::NotEstablished(_)));
+    assert_eq!(small.completions(), 0);
+}
+
+#[test]
+fn a_prefill_slower_than_its_bound_fails_its_gate() {
+    // 5,960 tokens at 0.32 ms each: 1.9 s to the first token, past the 1.703 s of G-P1.
+    let stub = Stub::start(Options { prompt_token_delay: Duration::from_micros(320), ..Options::default() });
+    let s = prefill::run(&args(&stub.url, &["--suite", "prefill", "--prefill-tokens", "5960", "--passes", "1"])).unwrap();
+    assert_eq!((s.gates[0].id, s.gates[0].verdict()), ("G-P1", Verdict::Fail), "{}", s.gates[0].line());
+    assert!(matches!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::Failed(l) if l[0].contains("G-P1") && l[0].contains("FAIL")));
+}
+
+#[test]
+fn soak_over_http_runs_every_scenario_and_finds_nothing_on_a_sound_server() {
+    let (stub, s) = soak_of(Options { token_delay: Duration::from_micros(200), ..Options::default() }, "2");
+    assert_eq!((count(&s, "errors"), count(&s, "invariant_violations")), (0, 0), "{:#?}", s.notes);
+    assert!(count(&s, "invariant_checks") > 100 && count(&s, "requests") > 20);
+    for kind in ["short", "long", "sampled", "turn", "stop", "cancel", "tools", "plain"] {
+        let n = &s.body["scenarios"][kind];
+        assert!(n["completed"].as_u64().unwrap_or(0) + n["cancelled"].as_u64().unwrap_or(0) > 0, "scenario {kind}: {}", s.body["scenarios"]);
+        assert_eq!(n["failed"], 0);
+    }
+    // The client hung up mid-stream, and the server saw it go.
+    assert!(s.body["scenarios"]["cancel"]["cancelled"].as_u64().unwrap() > 0);
+    assert!(stub.disconnects() > 0);
+    assert_eq!(s.mode, "speculative");
+    // A clean two seconds is not G-S1, and a client cannot see the server's memory plan.
+    let g = &s.gates[0];
+    assert_eq!((g.id, g.verdict()), ("G-S1", Verdict::NotJudged));
+    assert!(g.line().contains("G-S1 is a soak of 1800 s; this one ran 2 s"), "{}", g.line());
+    assert_eq!(s.body["windows"].as_array().unwrap().len(), soak::WINDOWS);
+    assert!(matches!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::NotEstablished(_)));
+}
+
+#[test]
+fn backpressure_is_not_an_error() {
+    let (stub, s) = soak_of(Options { max_active: 2, token_delay: Duration::from_micros(500), ..Options::default() }, "1");
+    assert!(stub.refused() > 0, "four clients on a server of two: some were refused");
+    assert_eq!((count(&s, "errors"), count(&s, "invariant_violations")), (0, 0), "{:#?}", s.notes);
+    let refused: u64 = s.body["scenarios"].as_object().unwrap().values().map(|k| k["rejected"].as_u64().unwrap()).sum();
+    assert!(refused > 0 && refused <= stub.refused(), "a request that waits is counted as refused once");
+    assert!(stub.counters.max_active_seen.load(std::sync::atomic::Ordering::SeqCst) <= 2);
+}
+
+#[test]
+fn a_server_that_breaks_a_rule_fails_the_soak_whatever_its_length() {
+    let failed = |s: &Section| s.gates[0].verdict() == Verdict::Fail && matches!(gate_outcome(std::slice::from_ref(s)), GateOutcome::Failed(_));
+    let violation = |s: &Section, needle: &str| s.notes.iter().any(|n| n.starts_with("violation: ") && n.contains(needle));
+    // The same request, another answer.
+    let (_, s) = soak_of(Options { fault: Fault::Unstable, ..Options::default() }, "1");
+    assert!(count(&s, "invariant_violations") > 0 && failed(&s), "{:#?}", s.notes);
+    assert!(violation(&s, "the same request answered differently"), "{:#?}", s.notes);
+    // A stop string that does not stop.
+    let (_, s) = soak_of(Options { fault: Fault::IgnoresStop, ..Options::default() }, "1");
+    assert!(violation(&s, "stop: with stop") && failed(&s), "{:#?}", s.notes);
+    // A stream that just ends.
+    let (_, s) = soak_of(Options { fault: Fault::NoDone, ..Options::default() }, "1");
+    assert!(violation(&s, "the stream ended without [DONE]") && failed(&s), "{:#?}", s.notes);
+    // More tokens billed than asked for.
+    let (_, s) = soak_of(Options { fault: Fault::Overcount, ..Options::default() }, "1");
+    assert!(violation(&s, "completion tokens with max_tokens") && failed(&s), "{:#?}", s.notes);
+    // A server that fails every request: errors, not violations.
+    let (_, s) = soak_of(Options { fault: Fault::Broken, ..Options::default() }, "1");
+    assert!(count(&s, "errors") > 0 && failed(&s), "{:#?}", s.notes);
+    assert!(s.notes.iter().any(|n| n.starts_with("error: ") && n.contains("HTTP 500")), "{:#?}", s.notes);
+}
+
+#[test]
+fn a_target_that_cannot_be_measured_says_why() {
+    let stub = Stub::start(Options { api_key: Some("sekrit"), ..Options::default() });
+    let no_key = decode::run(&args(&stub.url, &["--suite", "decode", "--passes", "1"]), 0.0, "decode").unwrap_err();
+    assert_eq!(no_key.code, USAGE, "{}", no_key.message);
+    assert!(no_key.message.contains("HTTP 401"), "{}", no_key.message);
+    let keyed = ["--suite", "decode", "--passes", "1", "--max-tokens", "4", "--api-key", "sekrit"];
+    assert!(decode::run(&args(&stub.url, &keyed), 0.0, "decode").is_ok());
+    let mut other = keyed.to_vec();
+    other.extend(["--model", "other-model"]);
+    assert!(decode::run(&args(&stub.url, &other), 0.0, "decode").unwrap().headline.contains("(model other-model)"));
+    let mut unknown = keyed.to_vec();
+    unknown.extend(["--model", "nope"]);
+    let e = decode::run(&args(&stub.url, &unknown), 0.0, "decode").unwrap_err();
+    assert_eq!(e.code, USAGE);
+    assert!(e.message.contains("--model nope") && e.message.contains("stub-model"), "{}", e.message);
+    // Nobody listening.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let e = decode::run(&args(&format!("http://127.0.0.1:{port}"), &["--suite", "decode"]), 0.0, "decode").unwrap_err();
+    assert_eq!(e.code, IO, "{}", e.message);
+    assert_eq!(decode::run(&args("https://example.invalid", &["--suite", "decode"]), 0.0, "decode").unwrap_err().code, USAGE);
+    // A stream without [DONE] is not a measurement.
+    let cut = Stub::start(Options { fault: Fault::NoDone, ..Options::default() });
+    let e = decode::run(&args(&cut.url, &["--suite", "decode", "--passes", "1", "--max-tokens", "4"]), 0.0, "decode").unwrap_err();
+    assert_eq!(e.code, UNCLASSIFIED);
+    assert!(e.message.contains("bench pass 0") && e.message.contains("without [DONE]"), "{}", e.message);
+    let broken = Stub::start(Options { fault: Fault::Broken, ..Options::default() });
+    let e = prefill::run(&args(&broken.url, &["--suite", "prefill", "--prefill-tokens", "64"])).unwrap_err();
+    assert!(e.message.contains("prefill probe 64") && e.message.contains("HTTP 500"), "{}", e.message);
+}

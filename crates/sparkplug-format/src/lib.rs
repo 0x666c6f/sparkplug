@@ -14,7 +14,7 @@ pub mod toktab;
 
 pub use convert::{convert, dry_run, verify, ConvertOptions, ConvertReport, Plan, VerifyReport, VerifySources};
 pub use memstore::MemStore;
-pub use reader::{Artifact, LoadReport, MmapStore, OpenOptions, ResidencyPolicy};
+pub use reader::{Artifact, LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy, Validation};
 pub use tekken::Tekken;
 pub use toktab::TokTab;
 

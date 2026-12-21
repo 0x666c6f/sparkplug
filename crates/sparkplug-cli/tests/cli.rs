@@ -1,68 +1,15 @@
 //! The `sparkplug` binary end to end: flags, exit codes (API_AND_CLI.md §1.3) and every
-//! subcommand on the tiny fixture.
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+//! subcommand on the tiny fixture. The bench suites are in `bench.rs`, the server's start-up,
+//! drain and faults in `lifecycle.rs`.
+mod common;
 
+use std::io::{BufRead, BufReader, Write};
+use std::process::Stdio;
+
+use common::{bin, code, fixture, http_get, run, s, stdout};
 use serde_json::Value;
 use sparkplug_core::ids::RecipeId;
-use sparkplug_format::fixture::{self, TinyPaths};
-
-fn bin() -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_sparkplug"));
-    c.env_remove("SPARKPLUG_MODEL").env("SPARKPLUG_LOG_LEVEL", "warn");
-    c
-}
-
-fn run(args: &[&str]) -> Output {
-    bin().args(args).output().unwrap()
-}
-
-fn code(o: &Output) -> i32 {
-    o.status.code().unwrap()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn s(p: &Path) -> &str {
-    p.to_str().unwrap()
-}
-
-/// A tiny checkpoint and the artifact the CLI converted from it (once per test binary).
-struct Fixture {
-    _dir: tempfile::TempDir,
-    paths: TinyPaths,
-    artifact: PathBuf,
-    convert_output: String,
-}
-
-fn fixture() -> &'static Fixture {
-    static F: OnceLock<Fixture> = OnceLock::new();
-    F.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = fixture::write_checkpoint(dir.path(), 7).unwrap();
-        let artifact = dir.path().join("tiny.splug");
-        let o = run(&[
-            "convert",
-            "--from-safetensors",
-            s(&paths.checkpoint),
-            "--w25",
-            s(&paths.w25),
-            "--shortlist",
-            s(&paths.shortlist),
-            "-o",
-            s(&artifact),
-            "--reproducible",
-            "--threads",
-            "2",
-        ]);
-        assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
-        Fixture { convert_output: stdout(&o), _dir: dir, paths, artifact }
-    })
-}
+use sparkplug_format::fixture;
 
 #[test]
 fn version_names_the_features_and_the_abi() {
@@ -248,15 +195,6 @@ fn artifacts_that_cannot_run_here_map_to_their_exit_codes() {
     assert_eq!(code(&run(&["run", s(&f.artifact), "-p", "x", "--backend", "shadow"])), 4);
 }
 
-fn http_get(addr: &str, path: &str) -> (u16, String) {
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
-    write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
-    let mut r = String::new();
-    s.read_to_string(&mut r).unwrap();
-    let status = r.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, r.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
-}
-
 #[test]
 fn serve_answers_health_and_models_over_tcp() {
     let f = fixture();
@@ -298,42 +236,6 @@ fn run_trace_out_writes_a_jsonl_flight_record() {
     assert_eq!(req["mode"], "lossless_k0");
     assert_eq!(req["completion_tokens"], 4);
     assert_eq!(lines.iter().filter(|l| l["kind"] == "decode_step").count(), 3);
-}
-
-#[test]
-fn bench_decode_reports_mode_mean_a_and_event_gaps() {
-    let f = fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let report = dir.path().join("bench.json");
-    let trace = dir.path().join("bench.jsonl");
-    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "6", "--warm-passes", "2", "--report", s(&report), "--trace-out", s(&trace)]);
-    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
-    let out = stdout(&o);
-    for needle in ["mode lossless_k0", "backend reference", "mean_a", "itl_p99_ms", "gap_p50_ms", "gap_p95_ms", "gap_p99_ms", "gap_max_ms", "not judged"] {
-        assert!(out.contains(needle), "missing {needle:?} in\n{out}");
-    }
-    let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
-    assert_eq!(r["suite"], "decode");
-    assert_eq!(r["mode"], "lossless_k0");
-    assert_eq!(r["k"], 0);
-    let passes = r["passes"].as_array().unwrap();
-    assert_eq!(passes.len(), 3, "one cold and two warm passes");
-    assert_eq!(passes[0]["kind"], "cold");
-    assert_eq!(passes[1]["kind"], "warm");
-    for p in passes {
-        assert_eq!(p["mode"], "lossless_k0");
-        assert_eq!(p["mean_a"], 1.0);
-        assert_eq!(p["completion_tokens"], 6);
-        for k in ["p50", "p95", "p99", "max"] {
-            assert!(p["event_gap_us"][k].is_u64(), "{p}");
-        }
-        assert_eq!(p["event_gap_us"]["count"], 5);
-    }
-    assert!(passes[1]["cached_tokens"].as_u64().unwrap() > 0 || passes[1]["prompt_tokens"].as_u64().unwrap() < 64);
-    assert!(std::fs::read_to_string(&trace).unwrap().lines().filter(|l| l.contains("\"type\":\"request\"")).count() == 3);
-    // The gates are judged only on the CUDA backend.
-    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "2", "--warm-passes", "1", "--gate"]);
-    assert_eq!(code(&o), 4, "{}", String::from_utf8_lossy(&o.stderr));
 }
 
 #[test]

@@ -1,0 +1,1479 @@
+//! `bench --suite soak` (API_AND_CLI.md §4, gate G-S1): continuous mixed traffic for
+//! `--duration` from closed-loop clients — short and long prompts, sampled requests, conversations
+//! extended turn by turn, stops, cancellations, dropped handles, bursts past the queue — while a
+//! ledger holds every answer against the invariants a server must keep under load:
+//!
+//! * the same request gives the same tokens, whatever ran beside it and whatever the prefix cache
+//!   held (I8), and a shorter answer is a prefix of a longer one;
+//! * a stream is `Started`, tokens, one terminal event, nothing after; usage counts what was sent;
+//! * a stop ends the answer at its first occurrence; a cancel ends it within a few tokens;
+//! * a full queue refuses and nothing else does; nothing is lost: at rest, every submitted
+//!   request is accounted for as completed, cancelled, failed or refused, no slot is leased;
+//! * the engine never runs more requests than `--max-concurrency`, queues more than its capacity
+//!   or holds more checkpoints than its budget.
+//!
+//! The schedule is a fixed cycle per client, not a random draw, so the traffic of the last window
+//! is the traffic of the first and their tok/s can be held against each other (G-S1: within 2 %).
+//!
+//! In-process the clients speak tokens to the engine. With `--url` they speak HTTP: streaming and
+//! not, stop strings, a tool, disconnects mid-stream.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+use sparkplug_core::engine::{Engine, Event, FinishReason, GenerateRequest, Generation, Health};
+use sparkplug_core::error::Rejected;
+use sparkplug_core::ids::TokenId;
+use sparkplug_core::tokenizer::Tokenizer;
+
+use super::http::{HttpError, SseEnd};
+use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
+use super::target::{self, Remote};
+use super::{Rng, WORDS};
+use crate::cli::BenchArgs;
+use crate::fail::{Fail, Result, USAGE};
+use crate::model::{self, PoolArgs};
+
+/// G-S1 is a soak of this length; the first and the last of the [`WINDOWS`] are its five minutes.
+const GATE_DURATION_S: u64 = 1800;
+pub const WINDOWS: usize = 6;
+/// G-S1: tok/s of the last window within this of the first.
+const DRIFT_LIMIT_PCT: f64 = 2.0;
+/// What a process may gain beyond the state its start-up plan reserved.
+const MEMORY_SLACK: u64 = 256 << 20;
+/// A stream silent for this long is reported as hung.
+const EVENT_DEADLINE: Duration = Duration::from_secs(120);
+/// How long past the end the clients may take to finish what they started.
+const WIND_DOWN: Duration = Duration::from_secs(60);
+const LINES_KEPT: usize = 20;
+
+const TOPICS: usize = 6;
+const SHORT_NEW: u32 = 24;
+const LONG_NEW: u32 = 4;
+const TURN_NEW: u32 = 12;
+const TURNS: u32 = 3;
+const BURST_NEW: u32 = 2;
+/// A request that is cancelled asks for this many tokens and is cancelled after [`CANCEL_AFTER`].
+const CANCEL_NEW: u32 = 200;
+const CANCEL_AFTER: usize = 3;
+/// Tokens that may still arrive after a cancel: the steps already under way.
+const CANCEL_SLACK: usize = 8;
+/// Which token of the short answer the stop scenario stops at.
+const STOP_AT: usize = 8;
+const QUEUE_CAPACITY: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    Short,
+    Long,
+    Sampled,
+    Turn,
+    Stop,
+    Cancel,
+    Drop,
+    Burst,
+    Tools,
+    Plain,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Short => "short",
+            Kind::Long => "long",
+            Kind::Sampled => "sampled",
+            Kind::Turn => "turn",
+            Kind::Stop => "stop",
+            Kind::Cancel => "cancel",
+            Kind::Drop => "drop",
+            Kind::Burst => "burst",
+            Kind::Tools => "tools",
+            Kind::Plain => "plain",
+        }
+    }
+}
+
+/// One client's schedule in-process; client `c` starts `3 c` steps in.
+const LOCAL_CYCLE: [Kind; 20] = [
+    Kind::Short,
+    Kind::Turn,
+    Kind::Sampled,
+    Kind::Short,
+    Kind::Cancel,
+    Kind::Long,
+    Kind::Turn,
+    Kind::Stop,
+    Kind::Short,
+    Kind::Drop,
+    Kind::Sampled,
+    Kind::Turn,
+    Kind::Short,
+    Kind::Stop,
+    Kind::Cancel,
+    Kind::Long,
+    Kind::Short,
+    Kind::Turn,
+    Kind::Burst,
+    Kind::Sampled,
+];
+
+/// One client's schedule over HTTP.
+const REMOTE_CYCLE: [Kind; 16] = [
+    Kind::Short,
+    Kind::Turn,
+    Kind::Sampled,
+    Kind::Plain,
+    Kind::Cancel,
+    Kind::Long,
+    Kind::Turn,
+    Kind::Stop,
+    Kind::Short,
+    Kind::Tools,
+    Kind::Sampled,
+    Kind::Turn,
+    Kind::Plain,
+    Kind::Stop,
+    Kind::Cancel,
+    Kind::Short,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Completed,
+    Cancelled,
+    Rejected,
+    Failed,
+}
+
+/// One request as the windows see it. Times are seconds since the soak began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Done {
+    pub kind: Kind,
+    pub outcome: Outcome,
+    /// When its first token arrived (its end, if none did).
+    pub t_first: f64,
+    pub t_end: f64,
+    pub tokens: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    done: Vec<Done>,
+    references: HashMap<u64, Vec<u32>>,
+    violations: u64,
+    violation_lines: Vec<String>,
+    errors: u64,
+    error_lines: Vec<String>,
+    modes: BTreeSet<&'static str>,
+}
+
+/// Everything the clients report: finished requests, errors, and the invariant checks.
+pub struct Ledger {
+    t0: Instant,
+    inner: Mutex<Inner>,
+    checks: AtomicU64,
+}
+
+impl Ledger {
+    pub fn new() -> Ledger {
+        Ledger { t0: Instant::now(), inner: Mutex::new(Inner::default()), checks: AtomicU64::new(0) }
+    }
+
+    pub fn now(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64()
+    }
+
+    pub fn done(&self, kind: Kind, outcome: Outcome, t_first: Option<f64>, tokens: u64) {
+        let t_end = self.now();
+        self.inner.lock().unwrap().done.push(Done { kind, outcome, t_first: t_first.unwrap_or(t_end), t_end, tokens });
+    }
+
+    /// A request that failed, a transport that broke, a server that hung.
+    pub fn error(&self, msg: String) {
+        let mut i = self.inner.lock().unwrap();
+        i.errors += 1;
+        if i.error_lines.len() < LINES_KEPT {
+            i.error_lines.push(msg);
+        }
+    }
+
+    /// One invariant check; a failed one is a violation. Returns `ok`.
+    pub fn check(&self, ok: bool, msg: impl FnOnce() -> String) -> bool {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        if !ok {
+            let mut i = self.inner.lock().unwrap();
+            i.violations += 1;
+            if i.violation_lines.len() < LINES_KEPT {
+                let line = msg();
+                i.violation_lines.push(line);
+            }
+        }
+        ok
+    }
+
+    /// Holds `out` against what the request `key` answered before: the two must agree on their
+    /// common prefix (the same request gives the same tokens; a shorter answer is a prefix of a
+    /// longer one). Keeps the longer as the reference and returns it.
+    pub fn reference(&self, key: u64, what: &str, out: &[u32]) -> Vec<u32> {
+        let previous = {
+            let mut i = self.inner.lock().unwrap();
+            match i.references.get(&key) {
+                Some(r) => Some(r.clone()),
+                None => {
+                    i.references.insert(key, out.to_vec());
+                    None
+                }
+            }
+        };
+        let Some(prev) = previous else { return out.to_vec() };
+        let common = prev.len().min(out.len());
+        let agree = prev[..common] == out[..common];
+        self.check(agree, || {
+            let at = prev.iter().zip(out).position(|(a, b)| a != b).unwrap_or(common);
+            format!("{what}: the same request answered differently from position {at} ({:?} then, {:?} now)", prev.get(at), out.get(at))
+        });
+        if agree && out.len() > prev.len() {
+            self.inner.lock().unwrap().references.insert(key, out.to_vec());
+            return out.to_vec();
+        }
+        prev
+    }
+
+    pub fn known(&self, key: u64) -> Option<Vec<u32>> {
+        self.inner.lock().unwrap().references.get(&key).cloned()
+    }
+
+    fn mode(&self, mode: &'static str) {
+        self.inner.lock().unwrap().modes.insert(mode);
+    }
+}
+
+/// FNV-1a over the words that identify a request.
+fn key_of(parts: &[&[u32]]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for (i, part) in parts.iter().enumerate() {
+        for w in part.iter().chain(&[0xffff_ffff, i as u32]) {
+            for b in w.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    h
+}
+
+fn chars(s: &str) -> Vec<u32> {
+    s.chars().map(|c| c as u32).collect()
+}
+
+/// One of [`WINDOWS`] equal spans of the soak.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Window {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub requests: u64,
+    pub completed: u64,
+    pub cancelled: u64,
+    pub rejected: u64,
+    pub failed: u64,
+    pub tokens: f64,
+}
+
+impl Window {
+    pub fn tok_s(&self) -> f64 {
+        if self.end_s > self.start_s {
+            self.tokens / (self.end_s - self.start_s)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// A request is counted in the window it ended in; its tokens are spread over the time they were
+/// emitted in, so a window's tok/s is what was produced in it, not what happened to end in it.
+/// What ends after the last window is counted in none.
+pub fn windows(done: &[Done], duration_s: f64, n: usize) -> Vec<Window> {
+    let w = duration_s / n as f64;
+    let mut out: Vec<Window> = (0..n).map(|i| Window { start_s: i as f64 * w, end_s: (i + 1) as f64 * w, ..Window::default() }).collect();
+    for d in done {
+        if let Some(win) = out.get_mut((d.t_end / w) as usize) {
+            win.requests += 1;
+            match d.outcome {
+                Outcome::Completed => win.completed += 1,
+                Outcome::Cancelled => win.cancelled += 1,
+                Outcome::Rejected => win.rejected += 1,
+                Outcome::Failed => win.failed += 1,
+            }
+        }
+        if d.tokens == 0 {
+            continue;
+        }
+        let (a, b) = (d.t_first.min(d.t_end), d.t_end);
+        if b <= a {
+            if let Some(win) = out.get_mut((a / w) as usize) {
+                win.tokens += d.tokens as f64;
+            }
+            continue;
+        }
+        for win in &mut out {
+            let overlap = (b.min(win.end_s) - a.max(win.start_s)).max(0.0);
+            win.tokens += d.tokens as f64 * overlap / (b - a);
+        }
+    }
+    out
+}
+
+/// The change of tok/s from the first window to the last, in percent.
+pub fn drift_pct(w: &[Window]) -> Option<f64> {
+    let (first, last) = (w.first()?.tok_s(), w.last()?.tok_s());
+    (w.len() >= 2 && first > 0.0).then(|| (last - first) / first * 100.0)
+}
+
+/// What a sampler saw at one moment.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sample {
+    t: f64,
+    /// Anonymous resident memory of the measured process, when it can be read.
+    rss_anon: Option<u64>,
+    kv_used: u64,
+    checkpoint_bytes: u64,
+    mem_available: Option<u64>,
+    steps: u64,
+    step_time_s: f64,
+}
+
+/// `RssAnon` of this process.
+fn rss_anon() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: u64 = status.lines().find_map(|l| l.strip_prefix("RssAnon:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kb * 1024)
+}
+
+fn words_text(seed: u64, n: usize) -> String {
+    let mut rng = Rng::new(seed);
+    (0..n).map(|_| WORDS[rng.below(WORDS.len() as u64) as usize]).collect::<Vec<_>>().join(" ")
+}
+
+// ---------------------------------------------------------------------------------------------
+// In-process: tokens to the engine.
+
+struct Local<'a> {
+    engine: &'a Engine,
+    ledger: &'a Ledger,
+    stop: &'a AtomicBool,
+    hard_stop: Instant,
+    short: Vec<Vec<TokenId>>,
+    long: Vec<Vec<TokenId>>,
+    follow: Vec<Vec<TokenId>>,
+    max_context: usize,
+    max_concurrency: u32,
+}
+
+/// One request to the engine: greedy unless a temperature is set.
+#[derive(Clone, Copy)]
+struct Ask<'a> {
+    prompt: &'a [TokenId],
+    max_new: u32,
+    temperature: f32,
+    seed: u64,
+    stops: &'a [TokenId],
+}
+
+impl<'a> Ask<'a> {
+    fn greedy(prompt: &'a [TokenId], max_new: u32) -> Ask<'a> {
+        Ask { prompt, max_new, temperature: 0.0, seed: 0, stops: &[] }
+    }
+
+    /// What identifies the answer: the prompt and how it is sampled.
+    fn key(&self) -> u64 {
+        key_of(&[self.prompt, &[self.temperature.to_bits(), self.seed as u32]])
+    }
+}
+
+/// What one stream delivered.
+#[derive(Default)]
+struct Got {
+    ids: Vec<u32>,
+    prompt_tokens: u32,
+    cached: u32,
+    finish: Option<FinishReason>,
+    usage: Option<sparkplug_core::engine::Usage>,
+    t_first: Option<f64>,
+    /// Tokens that arrived after the cancel was sent.
+    after_cancel: usize,
+    hung: bool,
+    failed: Option<String>,
+}
+
+/// A conversation one client extends turn by turn.
+#[derive(Default)]
+struct Conversation {
+    prompt: Vec<TokenId>,
+    turns: u32,
+    topic: usize,
+}
+
+impl Local<'_> {
+    fn request(&self, ask: &Ask) -> GenerateRequest {
+        GenerateRequest {
+            ignore_eos: true,
+            sampling: target::sampling(ask.temperature, ask.seed),
+            stop_token_ids: ask.stops.iter().copied().collect(),
+            ..GenerateRequest::greedy(ask.prompt.to_vec(), ask.max_new)
+        }
+    }
+
+    /// A full queue is backpressure — the burst scenario fills it on purpose — so the client waits
+    /// and tries again; any other refusal is an error.
+    fn submit(&self, kind: Kind, req: &GenerateRequest) -> Option<Generation> {
+        let mut refused = false;
+        loop {
+            match self.engine.submit(req.clone()) {
+                Ok(g) => return Some(g),
+                Err(Rejected::QueueFull) => {
+                    // Counted once per request, however long it waits.
+                    if !std::mem::replace(&mut refused, true) {
+                        self.ledger.done(kind, Outcome::Rejected, None, 0);
+                    }
+                    if Instant::now() > self.hard_stop {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    self.ledger.error(format!("{}: the engine refused a valid request: {e}", kind.name()));
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Reads a stream to its end, checking its shape. `cancel_after`: cancel once that many tokens
+    /// arrived and keep reading. `leave_after`: stop reading there, as a client that went away.
+    fn collect(&self, rt: &tokio::runtime::Runtime, kind: Kind, g: &mut Generation, cancel_after: Option<usize>, leave_after: Option<usize>) -> Got {
+        let (l, name) = (self.ledger, kind.name());
+        let (mut started, mut terminal, mut cancelled_at) = (0u32, false, None::<usize>);
+        let mut got = Got::default();
+        loop {
+            let ev = match rt.block_on(async { tokio::time::timeout(EVENT_DEADLINE, g.events.recv()).await }) {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    l.error(format!("{name}: no event for {} s — the engine hung or lost the request", EVENT_DEADLINE.as_secs()));
+                    got.hung = true;
+                    return got;
+                }
+            };
+            l.check(!terminal, || format!("{name}: an event after the terminal one"));
+            match ev {
+                Event::Started { prompt_tokens, cached_tokens, .. } => {
+                    started += 1;
+                    l.check(started == 1 && got.ids.is_empty(), || format!("{name}: Started twice, or after tokens"));
+                    (got.prompt_tokens, got.cached) = (prompt_tokens, cached_tokens);
+                }
+                Event::Tokens { ids, .. } => {
+                    l.check(started == 1, || format!("{name}: tokens before Started"));
+                    l.check(!ids.is_empty(), || format!("{name}: a Tokens event without tokens"));
+                    got.t_first.get_or_insert_with(|| l.now());
+                    got.ids.extend(ids.iter().copied());
+                    if cancelled_at.is_none() && cancel_after.is_some_and(|n| got.ids.len() >= n) {
+                        g.cancel();
+                        cancelled_at = Some(got.ids.len());
+                    }
+                    if leave_after.is_some_and(|n| got.ids.len() >= n) {
+                        return got;
+                    }
+                }
+                Event::Finished { reason, usage, timings } => {
+                    terminal = true;
+                    (got.finish, got.usage) = (Some(reason), Some(usage));
+                    l.mode(timings.mode.name());
+                }
+                Event::Failed(e) => {
+                    terminal = true;
+                    got.failed = Some(e.to_string());
+                }
+            }
+        }
+        l.check(terminal, || format!("{name}: the stream closed without a terminal event"));
+        got.after_cancel = cancelled_at.map_or(0, |n| got.ids.len() - n);
+        got
+    }
+
+    /// Whether the stream ended as a stream should; a failure or a hang is an error and is recorded.
+    fn sound(&self, kind: Kind, got: &Got) -> bool {
+        if let Some(e) = &got.failed {
+            self.ledger.error(format!("{}: the generation failed: {e}", kind.name()));
+        }
+        if got.failed.is_some() || got.hung {
+            self.ledger.done(kind, Outcome::Failed, got.t_first, got.ids.len() as u64);
+            return false;
+        }
+        true
+    }
+
+    fn check_usage(&self, kind: Kind, got: &Got, prompt_len: usize) {
+        let (l, name) = (self.ledger, kind.name());
+        let Some(u) = got.usage else { return };
+        l.check(u.completion_tokens as usize == got.ids.len(), || {
+            format!("{name}: usage counts {} completion tokens, {} were sent", u.completion_tokens, got.ids.len())
+        });
+        l.check(u.prompt_tokens as usize == prompt_len && got.prompt_tokens as usize == prompt_len, || {
+            format!("{name}: a prompt of {prompt_len} tokens reported as {} (Started) and {} (usage)", got.prompt_tokens, u.prompt_tokens)
+        });
+        l.check(u.cached_tokens == got.cached && (got.cached as usize) < prompt_len, || {
+            format!("{name}: {} cached tokens at Started, {} in usage, of a prompt of {prompt_len}", got.cached, u.cached_tokens)
+        });
+    }
+
+    /// One request run to its end and held against every earlier answer to it.
+    fn fixed(&self, rt: &tokio::runtime::Runtime, kind: Kind, ask: Ask) -> Option<Got> {
+        let mut g = self.submit(kind, &self.request(&ask))?;
+        let got = self.collect(rt, kind, &mut g, None, None);
+        drop(g);
+        if !self.sound(kind, &got) {
+            return None;
+        }
+        self.check_usage(kind, &got, ask.prompt.len());
+        if ask.stops.is_empty() {
+            self.ledger.check(got.finish == Some(FinishReason::Length) && got.ids.len() == ask.max_new as usize, || {
+                format!("{}: asked for {} tokens with ignore_eos, got {} and {:?}", kind.name(), ask.max_new, got.ids.len(), got.finish)
+            });
+        }
+        self.ledger.reference(ask.key(), kind.name(), &got.ids);
+        self.ledger.done(kind, Outcome::Completed, got.t_first, got.ids.len() as u64);
+        Some(got)
+    }
+
+    fn turn(&self, rt: &tokio::runtime::Runtime, topic: usize, conv: &mut Conversation) {
+        if conv.turns == 0 || conv.turns >= TURNS || conv.prompt.len() + 128 > self.max_context / 2 {
+            *conv = Conversation { prompt: self.short[topic].clone(), turns: 0, topic };
+        }
+        match self.fixed(rt, Kind::Turn, Ask::greedy(&conv.prompt, TURN_NEW)) {
+            // The next turn is this prompt, its answer, and more: what the prefix cache is for.
+            Some(got) => {
+                conv.prompt.extend(&got.ids);
+                conv.prompt.extend(&self.follow[(conv.topic + conv.turns as usize) % self.follow.len()]);
+                conv.turns += 1;
+            }
+            None => conv.turns = 0,
+        }
+    }
+
+    fn stop_token(&self, rt: &tokio::runtime::Runtime, topic: usize) {
+        let prompt = &self.short[topic];
+        let known = || self.ledger.known(Ask::greedy(prompt, 0).key()).filter(|r| r.len() > STOP_AT);
+        if known().is_none() {
+            // The answer to stop inside is not known yet: learn it first.
+            self.fixed(rt, Kind::Short, Ask::greedy(prompt, SHORT_NEW));
+        }
+        let Some(reference) = known() else { return };
+        let stop = reference[STOP_AT];
+        let first = reference.iter().position(|&t| t == stop).unwrap_or(STOP_AT);
+        let Some(got) = self.fixed(rt, Kind::Stop, Ask { stops: &[stop], ..Ask::greedy(prompt, SHORT_NEW) }) else { return };
+        self.ledger.check(got.finish == Some(FinishReason::Stop) && got.ids == reference[..=first], || {
+            format!("stop: the answer must end with the first stop token, at {} tokens; it has {} and finished {:?}", first + 1, got.ids.len(), got.finish)
+        });
+    }
+
+    fn cancel(&self, rt: &tokio::runtime::Runtime, topic: usize) {
+        let prompt = &self.short[topic];
+        let Some(mut g) = self.submit(Kind::Cancel, &self.request(&Ask::greedy(prompt, CANCEL_NEW))) else { return };
+        let got = self.collect(rt, Kind::Cancel, &mut g, Some(CANCEL_AFTER), None);
+        drop(g);
+        if !self.sound(Kind::Cancel, &got) {
+            return;
+        }
+        let l = self.ledger;
+        l.check(got.finish == Some(FinishReason::Cancelled), || {
+            format!("cancel: cancelled after {CANCEL_AFTER} of {CANCEL_NEW} tokens, finished {:?}", got.finish)
+        });
+        l.check(got.after_cancel <= CANCEL_SLACK, || format!("cancel: {} tokens arrived after the cancel", got.after_cancel));
+        self.check_usage(Kind::Cancel, &got, prompt.len());
+        l.reference(Ask::greedy(prompt, 0).key(), "cancel", &got.ids);
+        l.done(Kind::Cancel, Outcome::Cancelled, got.t_first, got.ids.len() as u64);
+    }
+
+    /// The client goes away mid-stream: the handle is dropped, as the HTTP layer drops it on a
+    /// disconnect. What the engine made of it shows in the accounting at rest.
+    fn drop_handle(&self, rt: &tokio::runtime::Runtime, topic: usize) {
+        let prompt = &self.short[topic];
+        let Some(mut g) = self.submit(Kind::Drop, &self.request(&Ask::greedy(prompt, CANCEL_NEW))) else { return };
+        let got = self.collect(rt, Kind::Drop, &mut g, None, Some(2));
+        drop(g);
+        if got.hung || got.failed.is_some() {
+            self.sound(Kind::Drop, &got);
+            return;
+        }
+        self.ledger.done(Kind::Drop, Outcome::Cancelled, got.t_first, got.ids.len() as u64);
+    }
+
+    /// More requests at once than the engine admits and queues: each is accepted or refused with
+    /// `QueueFull`, and every accepted one runs to its end.
+    fn burst(&self, rt: &tokio::runtime::Runtime, topic: usize) {
+        let prompt = &self.short[topic];
+        let req = self.request(&Ask::greedy(prompt, BURST_NEW));
+        let mut accepted = vec![];
+        for _ in 0..QUEUE_CAPACITY + self.max_concurrency as usize + 4 {
+            match self.engine.submit(req.clone()) {
+                Ok(g) => accepted.push(g),
+                Err(Rejected::QueueFull) => self.ledger.done(Kind::Burst, Outcome::Rejected, None, 0),
+                Err(e) => self.ledger.error(format!("burst: the engine refused a valid request: {e}")),
+            }
+        }
+        for mut g in accepted {
+            let got = self.collect(rt, Kind::Burst, &mut g, None, None);
+            drop(g);
+            if !self.sound(Kind::Burst, &got) {
+                continue;
+            }
+            self.ledger.check(got.finish == Some(FinishReason::Length) && got.ids.len() == BURST_NEW as usize, || {
+                format!("burst: asked for {BURST_NEW} tokens, got {} and {:?}", got.ids.len(), got.finish)
+            });
+            self.ledger.reference(Ask::greedy(prompt, 0).key(), "burst", &got.ids);
+            self.ledger.done(Kind::Burst, Outcome::Completed, got.t_first, got.ids.len() as u64);
+        }
+    }
+
+    fn client(&self, client: usize) {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_time().build() else {
+            self.ledger.error("a client could not start its timer".into());
+            return;
+        };
+        let mut conv = Conversation::default();
+        let mut i = client * 3;
+        while !self.stop.load(Ordering::Relaxed) {
+            let topic = (client + i) % TOPICS;
+            match LOCAL_CYCLE[i % LOCAL_CYCLE.len()] {
+                Kind::Short => drop(self.fixed(&rt, Kind::Short, Ask::greedy(&self.short[topic], SHORT_NEW))),
+                Kind::Long => drop(self.fixed(&rt, Kind::Long, Ask::greedy(&self.long[topic % self.long.len()], LONG_NEW))),
+                Kind::Sampled => {
+                    drop(self.fixed(&rt, Kind::Sampled, Ask { temperature: 0.6, seed: 1000 + topic as u64, ..Ask::greedy(&self.short[topic], SHORT_NEW) }))
+                }
+                Kind::Turn => self.turn(&rt, topic, &mut conv),
+                Kind::Stop => self.stop_token(&rt, topic),
+                Kind::Cancel => self.cancel(&rt, topic),
+                Kind::Drop => self.drop_handle(&rt, topic),
+                Kind::Burst => self.burst(&rt, topic),
+                Kind::Tools | Kind::Plain => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// The limits the engine must keep at every moment.
+    fn sample(&self, slots: u32, checkpoint_budget: u64) -> Sample {
+        let (st, state, l) = (self.engine.stats(), self.engine.telemetry().state(), self.ledger);
+        l.check(st.active <= self.max_concurrency, || format!("{} requests active with --max-concurrency {}", st.active, self.max_concurrency));
+        l.check(st.queued as usize <= QUEUE_CAPACITY, || format!("{} requests queued in a queue of {QUEUE_CAPACITY}", st.queued));
+        l.check(state.slots_leased <= slots as u64, || format!("{} slots leased of {slots}", state.slots_leased));
+        l.check(state.kv_used <= state.kv_reserved, || format!("{} KV bytes used of {} reserved", state.kv_used, state.kv_reserved));
+        l.check(state.checkpoints <= checkpoint_budget, || format!("{} checkpoint bytes held with a budget of {checkpoint_budget}", state.checkpoints));
+        l.check(matches!(self.engine.health(), Health::Ready | Health::Busy), || format!("the engine is {:?} under load", self.engine.health()));
+        Sample {
+            t: l.now(),
+            rss_anon: rss_anon(),
+            kv_used: state.kv_used,
+            checkpoint_bytes: state.checkpoints,
+            mem_available: sparkplug_core::telemetry::MemInfo::read().map(|m| m.available),
+            steps: st.steps,
+            step_time_s: st.step_time_total_s,
+        }
+    }
+
+    /// At rest: nothing active, nothing queued, no slot leased, and every request accounted for.
+    fn settle(&self) -> Value {
+        let idle = |e: &Engine| {
+            let s = e.stats();
+            s.active == 0 && s.queued == 0
+        };
+        let t = Instant::now();
+        while !idle(self.engine) && t.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (s, l) = (self.engine.stats(), self.ledger);
+        l.check(s.active == 0 && s.queued == 0, || format!("at rest the engine still has {} active and {} queued requests", s.active, s.queued));
+        l.check(s.submitted == s.completed + s.cancelled + s.failed + s.rejected_queue_full, || {
+            format!(
+                "{} requests submitted, but {} completed + {} cancelled + {} failed + {} refused",
+                s.submitted, s.completed, s.cancelled, s.failed, s.rejected_queue_full
+            )
+        });
+        l.check(s.max_active <= self.max_concurrency, || {
+            format!("{} requests were active at once with --max-concurrency {}", s.max_active, self.max_concurrency)
+        });
+        // The lease gauge is published as each request ends; the last one may still be on its way.
+        let t = Instant::now();
+        while self.engine.telemetry().state().slots_leased != 0 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let leased = self.engine.telemetry().state().slots_leased;
+        l.check(leased == 0, || format!("at rest {leased} slots are still leased"));
+        l.check(s.failed == 0, || format!("the engine counts {} failed requests", s.failed));
+        json!({"submitted": s.submitted, "admitted": s.admitted, "completed": s.completed, "cancelled": s.cancelled, "failed": s.failed,
+               "rejected_queue_full": s.rejected_queue_full, "max_active": s.max_active, "prompt_tokens": s.prompt_tokens, "cached_tokens": s.cached_tokens,
+               "generated_tokens": s.generated_tokens, "prefill_passes": s.prefill_passes, "steps": s.steps, "step_time_total_s": s.step_time_total_s})
+    }
+}
+
+/// What a soak measured, whatever it ran against.
+struct Measured {
+    info: TargetInfo,
+    mode: String,
+    clients: usize,
+    samples: Vec<Sample>,
+    /// State bytes the start-up plan reserved (in-process only).
+    plan_bytes: Option<u64>,
+    extra: Map<String, Value>,
+    notes: Vec<String>,
+}
+
+/// Runs `client(i)` on `clients` threads until `duration` has passed, with `sample` called at a
+/// steady tick on another.
+fn drive(
+    ledger: &Ledger,
+    stop: &AtomicBool,
+    duration: Duration,
+    clients: usize,
+    client: &(dyn Fn(usize) + Sync),
+    sample: &(dyn Fn() -> Sample + Sync),
+) -> Vec<Sample> {
+    let tick = (duration / 120).clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let samples = Mutex::new(vec![sample()]);
+    let sampler_done = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        for c in 0..clients {
+            let _ = std::thread::Builder::new().name(format!("soak-client-{c}")).spawn_scoped(sc, move || client(c));
+        }
+        let sampler = sc.spawn(|| {
+            while !sampler_done.load(Ordering::Relaxed) {
+                std::thread::sleep(tick);
+                samples.lock().unwrap().push(sample());
+            }
+        });
+        while ledger.t0.elapsed() < duration {
+            std::thread::sleep(Duration::from_millis(20).min(duration.saturating_sub(ledger.t0.elapsed())));
+        }
+        stop.store(true, Ordering::Relaxed);
+        sampler_done.store(true, Ordering::Relaxed);
+        let _ = sampler.join();
+    });
+    samples.into_inner().unwrap()
+}
+
+fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured> {
+    let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench needs an artifact or --url"))?;
+    let mc = a.max_concurrency;
+    let pool = PoolArgs {
+        slots: mc,
+        max_concurrency: mc,
+        checkpoint_budget: a.checkpoint_budget,
+        turn_keep: 8,
+        queue_capacity: QUEUE_CAPACITY,
+        max_prefill_rows: 8192,
+        profile: false,
+        verify_payload: false,
+    };
+    let mut m = model::open_ready(artifact, &a.engine, &pool)?;
+    let info = target::local_info(&m, artifact);
+    let t: &dyn Tokenizer = &m.tokenizer;
+    let max_context = m.engine.info().max_context as usize;
+    // Long enough to cross prefill chunks on the device, short enough that prefill does not crowd out decode.
+    let long_tokens = (max_context / 16).clamp(16, 2048);
+    let short = (0..TOPICS).map(|i| crate::chat::render(t, None, &words_text(100 + i as u64, 12), None)).collect();
+    let long = (0..3).map(|i| super::prefill::never_seen(t, long_tokens, &mut Rng::new(200 + i))).collect();
+    let follow = (0..TOPICS)
+        .map(|i| {
+            let mut ids = vec![];
+            t.encode(&format!(" {}", words_text(300 + i as u64, 6)), &mut ids);
+            ids
+        })
+        .collect();
+    let stop = AtomicBool::new(false);
+    let clients = mc as usize + 2;
+    let cx = Local {
+        engine: &m.engine,
+        ledger,
+        stop: &stop,
+        hard_stop: Instant::now() + duration + WIND_DOWN,
+        short,
+        long,
+        follow,
+        max_context,
+        max_concurrency: mc,
+    };
+    let samples = drive(ledger, &stop, duration, clients, &|c| cx.client(c), &|| cx.sample(mc, a.checkpoint_budget));
+    let engine_stats = cx.settle();
+    let mut samples = samples;
+    samples.push(cx.sample(mc, a.checkpoint_budget));
+    // A drain with nothing left to do: the engine stops, and says so.
+    let t = Instant::now();
+    let drained = m.engine.drain(Duration::from_secs(10));
+    ledger.check(drained.is_ok() && m.engine.health() == Health::Stopped, || {
+        format!("the drain at the end returned {drained:?} and left the engine {:?}", m.engine.health())
+    });
+    let drain_s = t.elapsed().as_secs_f64();
+    m.finish_trace()?;
+    let modes = ledger.inner.lock().unwrap().modes.clone();
+    let mode = match modes.len() {
+        0 => "none".to_string(),
+        1 => modes.iter().next().unwrap().to_string(),
+        _ => "mixed".into(),
+    };
+    let mut extra = Map::new();
+    extra.insert("engine".into(), engine_stats);
+    extra.insert("drain_s".into(), json!(drain_s));
+    extra.insert("slots".into(), json!(mc));
+    extra.insert("queue_capacity".into(), json!(QUEUE_CAPACITY));
+    extra.insert("long_prompt_tokens".into(), json!(long_tokens));
+    let notes = vec![format!("in-process: {clients} clients on an engine of {mc} slots and a queue of {QUEUE_CAPACITY}; long prompts of {long_tokens} tokens")];
+    Ok(Measured { info, mode, clients, samples, plan_bytes: Some(m.state_plan_bytes), extra, notes })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Over HTTP.
+
+struct Http<'a> {
+    r: &'a Remote,
+    ledger: &'a Ledger,
+    stop: &'a AtomicBool,
+    hard_stop: Instant,
+    short: Vec<String>,
+    long: Vec<String>,
+    follow: Vec<String>,
+}
+
+/// What one streamed completion delivered.
+#[derive(Default)]
+struct Reply {
+    content: String,
+    reasoning: String,
+    events: u64,
+    usage: Option<Value>,
+    finish: Option<String>,
+    t_first: Option<f64>,
+    end: Option<SseEnd>,
+}
+
+impl Reply {
+    fn tokens(&self) -> u64 {
+        self.usage.as_ref().and_then(|u| u["completion_tokens"].as_u64()).unwrap_or(self.events)
+    }
+    /// Everything the model wrote, reasoning first.
+    fn text(&self) -> Vec<u32> {
+        chars(&format!("{}\u{1}{}", self.reasoning, self.content))
+    }
+}
+
+impl Http<'_> {
+    fn body(&self, messages: Value, max_tokens: u32, temperature: f32, seed: u64) -> Value {
+        json!({"model": self.r.model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature, "seed": seed})
+    }
+
+    /// 429 is backpressure: wait, try again. A request is counted as refused once.
+    fn backoff(&self, kind: Kind, refused: &mut bool) -> bool {
+        if !std::mem::replace(refused, true) {
+            self.ledger.done(kind, Outcome::Rejected, None, 0);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        Instant::now() <= self.hard_stop
+    }
+
+    fn check_usage(&self, kind: Kind, u: &Value, max_tokens: u32) {
+        let (l, name) = (self.ledger, kind.name());
+        let n = |k: &str| u[k].as_u64();
+        l.check(n("prompt_tokens").is_some() && n("completion_tokens").is_some(), || format!("{name}: usage without token counts: {u}"));
+        let (p, c) = (n("prompt_tokens").unwrap_or(0), n("completion_tokens").unwrap_or(0));
+        l.check(c <= max_tokens as u64, || format!("{name}: {c} completion tokens with max_tokens {max_tokens}"));
+        l.check(n("total_tokens").is_none_or(|t| t == p + c), || format!("{name}: total_tokens is not prompt + completion: {u}"));
+        l.check(u["prompt_tokens_details"]["cached_tokens"].as_u64().is_none_or(|x| x <= p), || format!("{name}: more cached than prompt tokens: {u}"));
+    }
+
+    /// A streamed completion. `hang_up_after`: close the connection after that many text events.
+    fn stream(&self, kind: Kind, mut body: Value, hang_up_after: Option<u64>) -> Option<Reply> {
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage": true});
+        let max_tokens = body["max_tokens"].as_u64().unwrap_or(0) as u32;
+        let mut refused = false;
+        loop {
+            let (mut reply, mut bad) = (Reply::default(), None::<String>);
+            let l = self.ledger;
+            let res = self.r.ep.post_sse("/v1/chat/completions", &body.to_string(), EVENT_DEADLINE, &mut |data, _| {
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    bad = Some(format!("an event that is not JSON: {}", data.chars().take(120).collect::<String>()));
+                    return false;
+                };
+                if let Some(e) = v.get("error") {
+                    bad = Some(format!("an error in the stream: {e}"));
+                    return false;
+                }
+                if v["usage"].is_object() {
+                    reply.usage = Some(v["usage"].clone());
+                }
+                let Some(c) = v["choices"].get(0) else { return true };
+                let d = &c["delta"];
+                reply.content.push_str(d["content"].as_str().unwrap_or(""));
+                reply.reasoning.push_str(d["reasoning"].as_str().or(d["reasoning_content"].as_str()).unwrap_or(""));
+                if let Some(f) = c["finish_reason"].as_str() {
+                    reply.finish = Some(f.to_string());
+                }
+                if target::delta_has_text(d) {
+                    reply.events += 1;
+                    reply.t_first.get_or_insert_with(|| l.now());
+                    if hang_up_after.is_some_and(|n| reply.events >= n) {
+                        return false;
+                    }
+                }
+                true
+            });
+            match res {
+                Err(HttpError::Status { status: 429, .. }) => {
+                    if !self.backoff(kind, &mut refused) {
+                        return None;
+                    }
+                }
+                Err(e) => {
+                    l.error(format!("{}: {e}", kind.name()));
+                    l.done(kind, Outcome::Failed, None, 0);
+                    return None;
+                }
+                Ok(_) if bad.is_some() => {
+                    l.error(format!("{}: {}", kind.name(), bad.unwrap_or_default()));
+                    l.done(kind, Outcome::Failed, reply.t_first, reply.events);
+                    return None;
+                }
+                Ok(end) => {
+                    reply.end = Some(end);
+                    if end != SseEnd::HungUp {
+                        l.check(end == SseEnd::Done, || format!("{}: the stream ended without [DONE]", kind.name()));
+                        l.check(reply.finish.is_some(), || format!("{}: no finish_reason in the stream", kind.name()));
+                        if let Some(u) = &reply.usage {
+                            self.check_usage(kind, u, max_tokens);
+                        }
+                    }
+                    return Some(reply);
+                }
+            }
+        }
+    }
+
+    /// A completion in one response.
+    fn post(&self, kind: Kind, body: &Value) -> Option<Value> {
+        let mut refused = false;
+        loop {
+            match self.r.ep.post("/v1/chat/completions", &body.to_string(), EVENT_DEADLINE) {
+                Ok(r) if r.status == 200 => match serde_json::from_slice::<Value>(&r.body) {
+                    Ok(v) => return Some(v),
+                    Err(e) => {
+                        self.ledger.error(format!("{}: a 200 whose body is not JSON: {e}", kind.name()));
+                        self.ledger.done(kind, Outcome::Failed, None, 0);
+                        return None;
+                    }
+                },
+                Ok(r) if r.status == 429 => {
+                    if !self.backoff(kind, &mut refused) {
+                        return None;
+                    }
+                }
+                Ok(r) => {
+                    self.ledger.error(format!("{}: HTTP {}: {}", kind.name(), r.status, r.text().chars().take(200).collect::<String>()));
+                    self.ledger.done(kind, Outcome::Failed, None, 0);
+                    return None;
+                }
+                Err(e) => {
+                    self.ledger.error(format!("{}: {e}", kind.name()));
+                    self.ledger.done(kind, Outcome::Failed, None, 0);
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn user(text: &str) -> Value {
+        json!([{"role": "user", "content": text}])
+    }
+
+    /// A streamed request run to its end and held against every earlier answer to it.
+    fn fixed(&self, kind: Kind, messages: Value, max_tokens: u32, temperature: f32, seed: u64) -> Option<Reply> {
+        let key = key_of(&[&chars(&messages.to_string()), &[temperature.to_bits(), seed as u32]]);
+        let reply = self.stream(kind, self.body(messages, max_tokens, temperature, seed), None)?;
+        self.ledger.reference(key, kind.name(), &reply.text());
+        self.ledger.done(kind, Outcome::Completed, reply.t_first, reply.tokens());
+        Some(reply)
+    }
+
+    fn turn(&self, topic: usize, conv: &mut (Vec<Value>, u32)) {
+        if conv.1 == 0 || conv.1 >= TURNS {
+            *conv = (vec![json!({"role": "user", "content": self.short[topic]})], 0);
+        }
+        match self.fixed(Kind::Turn, Value::Array(conv.0.clone()), TURN_NEW, 0.0, 1) {
+            Some(reply) => {
+                conv.0.push(json!({"role": "assistant", "content": reply.content}));
+                conv.0.push(json!({"role": "user", "content": self.follow[(topic + conv.1 as usize) % self.follow.len()]}));
+                conv.1 += 1;
+            }
+            None => conv.1 = 0,
+        }
+    }
+
+    /// A stop string taken from the middle of the known answer: the new answer is the old one up
+    /// to where the string first occurs, and the string itself is not returned.
+    fn stop_string(&self, topic: usize) {
+        let messages = Self::user(&self.short[topic]);
+        let content_key = key_of(&[&chars(&messages.to_string()), &[u32::MAX]]);
+        let known = || self.ledger.known(content_key).map(|c| c.into_iter().filter_map(char::from_u32).collect::<String>());
+        if known().is_none() {
+            // Learn the answer first, kept by its content: that is what a stop string is matched on.
+            let reply = self.fixed(Kind::Short, messages.clone(), SHORT_NEW, 0.0, 1);
+            if let (Some(reply), None) = (reply, known()) {
+                self.ledger.reference(content_key, "short", &chars(&reply.content));
+            }
+        }
+        // An answer too short to cut a stop string from is left alone.
+        let Some(reference) = known().filter(|c| c.chars().count() >= 9) else { return };
+        let all: Vec<char> = reference.chars().collect();
+        let stop: String = all[all.len() / 3..all.len() / 3 + 3].iter().collect();
+        let expected = &reference[..reference.find(&stop).unwrap_or(reference.len())];
+        let mut body = self.body(messages, SHORT_NEW, 0.0, 1);
+        body["stop"] = json!([stop]);
+        let Some(reply) = self.stream(Kind::Stop, body, None) else { return };
+        self.ledger.check(reply.content == expected && reply.finish.as_deref() == Some("stop"), || {
+            format!("stop: with stop {stop:?} the content must be {expected:?} and finish \"stop\"; got {:?} and {:?}", reply.content, reply.finish)
+        });
+        self.ledger.done(Kind::Stop, Outcome::Completed, reply.t_first, reply.tokens());
+    }
+
+    fn disconnect(&self, topic: usize) {
+        let body = self.body(Self::user(&self.short[topic]), CANCEL_NEW, 0.0, 1);
+        let Some(reply) = self.stream(Kind::Cancel, body, Some(CANCEL_AFTER as u64)) else { return };
+        // A short answer may end before the client hangs up; that is a completion.
+        let outcome = if reply.end == Some(SseEnd::HungUp) { Outcome::Cancelled } else { Outcome::Completed };
+        self.ledger.done(Kind::Cancel, outcome, reply.t_first, reply.events);
+    }
+
+    /// The non-streaming answer to the request the `short` scenario streams: the same text.
+    fn plain(&self, topic: usize) {
+        let messages = Self::user(&self.short[topic]);
+        let key = key_of(&[&chars(&messages.to_string()), &[0f32.to_bits(), 1]]);
+        let Some(v) = self.post(Kind::Plain, &self.body(messages, SHORT_NEW, 0.0, 1)) else { return };
+        let (l, m) = (self.ledger, &v["choices"][0]["message"]);
+        l.check(v["object"] == "chat.completion" && m["role"] == "assistant", || {
+            format!("plain: not a chat.completion with an assistant message: {}", excerpt(&v))
+        });
+        l.check(v["choices"][0]["finish_reason"].is_string(), || format!("plain: no finish_reason: {}", excerpt(&v)));
+        self.check_usage(Kind::Plain, &v["usage"], SHORT_NEW);
+        let reasoning = m["reasoning"].as_str().or(m["reasoning_content"].as_str()).unwrap_or("");
+        l.reference(key, "plain", &chars(&format!("{reasoning}\u{1}{}", m["content"].as_str().unwrap_or(""))));
+        l.done(Kind::Plain, Outcome::Completed, None, v["usage"]["completion_tokens"].as_u64().unwrap_or(0));
+    }
+
+    /// A request that offers a tool: the answer is content or well-formed tool calls.
+    fn tools(&self) {
+        let mut body = self.body(Self::user("What is the weather in Paris right now? Use the tool."), 64, 0.0, 1);
+        body["tools"] = json!([{"type": "function", "function": {"name": "get_weather", "description": "Current weather in a city.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]);
+        body["tool_choice"] = json!("auto");
+        let Some(v) = self.post(Kind::Tools, &body) else { return };
+        let (l, choice) = (self.ledger, &v["choices"][0]);
+        let m = &choice["message"];
+        match m["tool_calls"].as_array() {
+            Some(calls) if !calls.is_empty() => {
+                let well_formed = calls.iter().all(|c| {
+                    c["type"] == "function"
+                        && c["id"].is_string()
+                        && c["function"]["name"].as_str().is_some_and(|n| !n.is_empty())
+                        && c["function"]["arguments"].is_string()
+                });
+                l.check(well_formed, || format!("tools: a malformed tool call: {}", excerpt(&v)));
+                l.check(choice["finish_reason"] == "tool_calls", || format!("tools: tool calls with finish_reason {}", choice["finish_reason"]));
+            }
+            _ => {
+                l.check(m["content"].is_string(), || format!("tools: neither content nor tool calls: {}", excerpt(&v)));
+            }
+        }
+        self.check_usage(Kind::Tools, &v["usage"], 64);
+        l.done(Kind::Tools, Outcome::Completed, None, v["usage"]["completion_tokens"].as_u64().unwrap_or(0));
+    }
+
+    fn client(&self, client: usize) {
+        let mut conv = (vec![], 0u32);
+        let mut i = client * 3;
+        while !self.stop.load(Ordering::Relaxed) {
+            let topic = (client + i) % TOPICS;
+            match REMOTE_CYCLE[i % REMOTE_CYCLE.len()] {
+                Kind::Short => drop(self.fixed(Kind::Short, Self::user(&self.short[topic]), SHORT_NEW, 0.0, 1)),
+                Kind::Long => drop(self.fixed(Kind::Long, Self::user(&self.long[topic % self.long.len()]), LONG_NEW, 0.0, 1)),
+                Kind::Sampled => drop(self.fixed(Kind::Sampled, Self::user(&self.short[topic]), SHORT_NEW, 0.6, 1000 + topic as u64)),
+                Kind::Turn => self.turn(topic, &mut conv),
+                Kind::Stop => self.stop_string(topic),
+                Kind::Cancel => self.disconnect(topic),
+                Kind::Plain => self.plain(topic),
+                Kind::Tools => self.tools(),
+                Kind::Drop | Kind::Burst => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn sample(&self) -> Sample {
+        let l = self.ledger;
+        match self.r.ep.get("/healthz", Duration::from_secs(10)) {
+            Ok(h) if h.status == 200 || h.status == 404 => {}
+            Ok(h) => l.error(format!("/healthz answered {} under load", h.status)),
+            Err(e) => l.error(format!("/healthz: {e}")),
+        }
+        let text = self.r.metrics().unwrap_or_default();
+        let m = |series: &str| target::metric(&text, series);
+        Sample {
+            t: l.now(),
+            rss_anon: m("process_resident_memory_bytes").map(|v| v as u64),
+            kv_used: m("sparkplug_state_bytes{kind=\"kv_used\"}").unwrap_or(0.0) as u64,
+            checkpoint_bytes: m("sparkplug_state_bytes{kind=\"checkpoints\"}").unwrap_or(0.0) as u64,
+            mem_available: m("sparkplug_unified_memory_bytes{kind=\"available\"}").map(|v| v as u64),
+            steps: 0,
+            step_time_s: 0.0,
+        }
+    }
+
+    /// At rest a sparkplug server reports nothing active and nothing queued.
+    fn settle(&self) {
+        let t = Instant::now();
+        loop {
+            let Ok(h) = self.r.ep.get("/healthz", Duration::from_secs(10)) else {
+                self.ledger.error("/healthz does not answer after the soak".into());
+                return;
+            };
+            let v: Value = serde_json::from_slice(&h.body).unwrap_or(Value::Null);
+            let (Some(active), Some(queued)) = (v["active"].as_u64(), v["queue_depth"].as_u64()) else { return };
+            if (active == 0 && queued == 0) || t.elapsed() > Duration::from_secs(30) {
+                self.ledger.check(active == 0 && queued == 0, || format!("at rest the server still has {active} active and {queued} queued requests"));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn excerpt(v: &Value) -> String {
+    v.to_string().chars().take(240).collect()
+}
+
+fn remote(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured> {
+    let r = Remote::connect(a)?;
+    let before = r.metrics();
+    let stop = AtomicBool::new(false);
+    let clients = a.max_concurrency as usize;
+    let cx = Http {
+        r: &r,
+        ledger,
+        stop: &stop,
+        hard_stop: Instant::now() + duration + WIND_DOWN,
+        short: (0..TOPICS).map(|i| words_text(100 + i as u64, 12)).collect(),
+        // About 1,600 tokens where the context allows; a sixteenth of a smaller one.
+        long: (0..3).map(|i| words_text(200 + i, r.max_context.map_or(1200, |c| (c as usize / 16).clamp(12, 1200)))).collect(),
+        follow: (0..TOPICS).map(|i| words_text(300 + i as u64, 6)).collect(),
+    };
+    let mut samples = drive(ledger, &stop, duration, clients, &|c| cx.client(c), &|| cx.sample());
+    cx.settle();
+    samples.push(cx.sample());
+    let after = r.metrics();
+    let failed = |t: &Option<String>| t.as_deref().and_then(|t| target::metric(t, "sparkplug_requests_total{outcome=\"failed\"}"));
+    if let (Some(b), Some(x)) = (failed(&before), failed(&after)) {
+        ledger.check(x <= b, || format!("the server counts {} requests failed during the soak", x - b));
+    }
+    let mode = target::mode_between(before.as_deref(), after.as_deref());
+    let notes = vec![format!("over HTTP: {clients} client streams (--max-concurrency); the server's memory plan is not known to a client")];
+    Ok(Measured { info: r.info.clone(), mode, clients, samples, plan_bytes: None, extra: Map::new(), notes })
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// The sample nearest to `t`.
+fn at(samples: &[Sample], t: f64) -> Option<&Sample> {
+    samples.iter().min_by(|a, b| (a.t - t).abs().total_cmp(&(b.t - t).abs()))
+}
+
+pub fn run(a: &BenchArgs) -> Result<Section> {
+    if a.duration == 0 {
+        return Err(Fail::new(USAGE, "--duration must be at least 1 second"));
+    }
+    let duration = Duration::from_secs(a.duration);
+    let ledger = Ledger::new();
+    let m = if a.url.is_some() { remote(a, &ledger, duration)? } else { local(a, &ledger, duration)? };
+    let elapsed_s = ledger.now();
+    let checks = ledger.checks.load(Ordering::Relaxed);
+    let inner = ledger.inner.into_inner().unwrap();
+    let win = windows(&inner.done, duration.as_secs_f64(), WINDOWS);
+    let drift = drift_pct(&win);
+    let mut s = Section { name: "soak".into(), target: m.info.clone(), mode: m.mode.clone(), k: None, ..Section::default() };
+    s.headline = format!(
+        "sparkplug bench · suite soak · {} · mode {} · {} clients · max_concurrency {} · {} s",
+        m.info.describe(),
+        m.mode,
+        m.clients,
+        a.max_concurrency,
+        a.duration
+    );
+    let mib = |b: u64| format!("{:.1}", b as f64 / (1u64 << 20) as f64);
+    let mut wt = Table::new(
+        "",
+        &[
+            "window",
+            "from_s",
+            "to_s",
+            "requests",
+            "completed",
+            "cancelled",
+            "refused",
+            "failed",
+            "tokens",
+            "tok_s",
+            "engine_steps_per_s",
+            "rss_anon_MiB",
+            "kv_used_MiB",
+        ],
+    );
+    let mut windows_json = vec![];
+    for (i, w) in win.iter().enumerate() {
+        let (from, to) = (at(&m.samples, w.start_s), at(&m.samples, w.end_s));
+        let step_rate = match (from, to) {
+            (Some(f), Some(t)) if t.step_time_s > f.step_time_s => Some((t.steps - f.steps) as f64 / (t.step_time_s - f.step_time_s)),
+            _ => None,
+        };
+        let rss = to.and_then(|x| x.rss_anon);
+        wt.push(vec![
+            i.to_string(),
+            format!("{:.1}", w.start_s),
+            format!("{:.1}", w.end_s),
+            w.requests.to_string(),
+            w.completed.to_string(),
+            w.cancelled.to_string(),
+            w.rejected.to_string(),
+            w.failed.to_string(),
+            format!("{:.0}", w.tokens),
+            format!("{:.1}", w.tok_s()),
+            step_rate.map_or("—".to_string(), |r| format!("{r:.1}")),
+            rss.map_or("—".to_string(), mib),
+            to.map_or("—".to_string(), |x| mib(x.kv_used)),
+        ]);
+        windows_json.push(json!({
+            "window": i, "start_s": w.start_s, "end_s": w.end_s, "requests": w.requests, "completed": w.completed, "cancelled": w.cancelled,
+            "rejected": w.rejected, "failed": w.failed, "tokens": w.tokens, "tok_s": w.tok_s(), "engine_steps_per_s": step_rate,
+            "rss_anon_bytes": rss, "kv_used_bytes": to.map(|x| x.kv_used), "checkpoint_bytes": to.map(|x| x.checkpoint_bytes),
+            "mem_available_bytes": to.and_then(|x| x.mem_available),
+        }));
+    }
+    s.tables.push(wt);
+    let mut by_kind: BTreeMap<Kind, [u64; 5]> = BTreeMap::new();
+    for d in &inner.done {
+        let e = by_kind.entry(d.kind).or_default();
+        e[match d.outcome {
+            Outcome::Completed => 0,
+            Outcome::Cancelled => 1,
+            Outcome::Rejected => 2,
+            Outcome::Failed => 3,
+        }] += 1;
+        e[4] += d.tokens;
+    }
+    let mut kt = Table::new("", &["scenario", "completed", "cancelled", "refused", "failed", "tokens"]);
+    let mut kinds_json = Map::new();
+    for (kind, c) in &by_kind {
+        kt.push(vec![kind.name().into(), c[0].to_string(), c[1].to_string(), c[2].to_string(), c[3].to_string(), c[4].to_string()]);
+        kinds_json.insert(kind.name().into(), json!({"completed": c[0], "cancelled": c[1], "rejected": c[2], "failed": c[3], "tokens": c[4]}));
+    }
+    s.tables.push(kt);
+    s.notes = m.notes.clone();
+    let requests = inner.done.iter().filter(|d| d.outcome != Outcome::Rejected).count();
+    let tokens: u64 = inner.done.iter().map(|d| d.tokens).sum();
+    s.notes.push(format!(
+        "{requests} requests, {tokens} tokens in {elapsed_s:.1} s · {} errors · {} invariant violations in {checks} checks",
+        inner.errors, inner.violations
+    ));
+    s.notes.extend(inner.error_lines.iter().map(|l| format!("error: {l}")));
+    s.notes.extend(inner.violation_lines.iter().map(|l| format!("violation: {l}")));
+    // Memory: what the process gained since the first request, against what the plan reserved.
+    let rss: Vec<(f64, u64)> = m.samples.iter().filter_map(|x| x.rss_anon.map(|r| (x.t, r))).collect();
+    let growth = rss.first().zip(rss.iter().map(|x| x.1).max()).map(|(first, peak)| peak.saturating_sub(first.1));
+    let half = duration.as_secs_f64() / 2.0;
+    let second_half = at(&m.samples, half).and_then(|x| x.rss_anon).zip(rss.last()).map(|(mid, last)| last.1 as i64 - mid as i64);
+    if let (Some(g), Some(h)) = (growth, second_half) {
+        s.notes.push(format!(
+            "anonymous memory: +{} MiB at its peak since the first request, {:+.1} MiB over the second half{}",
+            mib(g),
+            h as f64 / (1u64 << 20) as f64,
+            m.plan_bytes.map_or(String::new(), |p| format!(" (the plan reserves {} MiB of state)", mib(p)))
+        ));
+    }
+    if let Some(d) = drift {
+        s.notes.push(format!("tok/s: {:.1} in the first window, {:.1} in the last: {d:+.2} %", win[0].tok_s(), win[WINDOWS - 1].tok_s()));
+    }
+    // G-S1.
+    let short = (a.duration < GATE_DURATION_S).then(|| Why::Protocol(format!("G-S1 is a soak of {GATE_DURATION_S} s; this one ran {} s", a.duration)));
+    let outside = m.info.unjudged().or(short);
+    const GAINED: &str = "anonymous memory gained since the first request";
+    let in_mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    let memory = match (growth, m.plan_bytes) {
+        (Some(g), Some(plan)) => Criterion::new(GAINED, in_mib(g), Cmp::AtMost, in_mib(plan + MEMORY_SLACK), "MiB").withheld_if_held(outside.clone()),
+        (g, _) => Criterion::new(GAINED, g.map_or(f64::NAN, in_mib), Cmp::AtMost, 0.0, "MiB").withheld(Some(
+            outside.clone().filter(|w| *w == Why::Backend).unwrap_or(Why::Protocol("the memory plan of this target is not known to the client".into())),
+        )),
+    };
+    s.gates.push(Gate::new(
+        "G-S1",
+        "30-minute soak: no error, no invariant violation, no memory growth beyond the plan, tok/s within 2 %",
+        vec![
+            Criterion::new("errors", inner.errors as f64, Cmp::AtMost, 0.0, "").withheld_if_held(outside.clone()),
+            Criterion::new("invariant violations", inner.violations as f64, Cmp::AtMost, 0.0, "").withheld_if_held(outside.clone()),
+            memory,
+            Criterion::new("tok/s change, last window against the first", drift.map_or(f64::NAN, f64::abs), Cmp::AtMost, DRIFT_LIMIT_PCT, "%")
+                .withheld(outside),
+        ],
+    ));
+    s.metric("errors", inner.errors as f64);
+    s.metric("invariant_violations", inner.violations as f64);
+    s.metric("requests", requests as f64);
+    s.metric("tokens", tokens as f64);
+    s.metric("tok_s_first_window", win[0].tok_s());
+    s.metric("tok_s_last_window", win[WINDOWS - 1].tok_s());
+    if let Some(d) = drift {
+        s.metric("drift_pct", d);
+    }
+    if let Some(g) = growth {
+        s.metric("rss_anon_growth_bytes", g as f64);
+    }
+    let b = &mut s.body;
+    b.insert("duration_s".into(), json!(a.duration));
+    b.insert("elapsed_s".into(), json!(elapsed_s));
+    b.insert("clients".into(), json!(m.clients));
+    b.insert("max_concurrency".into(), json!(a.max_concurrency));
+    b.insert("requests".into(), json!(requests));
+    b.insert("tokens".into(), json!(tokens));
+    b.insert("errors".into(), json!(inner.errors));
+    b.insert("error_lines".into(), json!(inner.error_lines));
+    b.insert("invariant_violations".into(), json!(inner.violations));
+    b.insert("violation_lines".into(), json!(inner.violation_lines));
+    b.insert("invariant_checks".into(), json!(checks));
+    b.insert("windows".into(), json!(windows_json));
+    b.insert("scenarios".into(), Value::Object(kinds_json));
+    b.insert("drift_pct".into(), json!(drift));
+    b.insert(
+        "memory".into(),
+        json!({"rss_anon_first_bytes": rss.first().map(|x| x.1), "rss_anon_last_bytes": rss.last().map(|x| x.1), "rss_anon_peak_growth_bytes": growth,
+               "rss_anon_second_half_growth_bytes": second_half, "state_plan_bytes": m.plan_bytes, "slack_bytes": MEMORY_SLACK, "samples": m.samples.len()}),
+    );
+    for (key, v) in m.extra {
+        b.insert(key, v);
+    }
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::report::Verdict;
+
+    fn done(kind: Kind, outcome: Outcome, t_first: f64, t_end: f64, tokens: u64) -> Done {
+        Done { kind, outcome, t_first, t_end, tokens }
+    }
+
+    #[test]
+    fn tokens_are_counted_in_the_windows_they_were_emitted_in() {
+        let d = [
+            done(Kind::Short, Outcome::Completed, 1.0, 2.0, 10),
+            // Emitted evenly from 8 s to 12 s: half before the boundary at 10 s, half after.
+            done(Kind::Long, Outcome::Completed, 8.0, 12.0, 40),
+            done(Kind::Cancel, Outcome::Cancelled, 15.0, 15.0, 3),
+            done(Kind::Burst, Outcome::Rejected, 25.0, 25.0, 0),
+            done(Kind::Short, Outcome::Failed, 29.0, 29.5, 0),
+            // Ended after the soak: counted in no window, its tokens up to the end are.
+            done(Kind::Turn, Outcome::Completed, 29.0, 31.0, 20),
+        ];
+        let w = windows(&d, 30.0, 3);
+        assert_eq!(w.iter().map(|w| (w.start_s, w.end_s)).collect::<Vec<_>>(), [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)]);
+        assert_eq!(w.iter().map(|w| w.requests).collect::<Vec<_>>(), [1, 2, 2]);
+        assert_eq!((w[0].completed, w[1].completed, w[1].cancelled, w[2].rejected, w[2].failed), (1, 1, 1, 1, 1));
+        assert_eq!(w.iter().map(|w| w.tokens).collect::<Vec<_>>(), [30.0, 23.0, 10.0]);
+        assert_eq!(w[0].tok_s(), 3.0);
+        assert!((drift_pct(&w).unwrap() + 66.666).abs() < 0.01);
+        assert_eq!(drift_pct(&windows(&[], 30.0, 3)), None, "nothing in the first window: no ratio");
+    }
+
+    #[test]
+    fn the_ledger_holds_an_answer_against_the_earlier_ones() {
+        let l = Ledger::new();
+        assert_eq!(l.reference(7, "short", &[1, 2, 3]), [1, 2, 3]);
+        // A shorter answer that is a prefix, then a longer one that extends it: both agree.
+        assert_eq!(l.reference(7, "cancel", &[1, 2]), [1, 2, 3]);
+        assert_eq!(l.reference(7, "short", &[1, 2, 3, 4]), [1, 2, 3, 4]);
+        assert_eq!(l.known(7), Some(vec![1, 2, 3, 4]));
+        assert_eq!(l.known(8), None);
+        assert_eq!(l.inner.lock().unwrap().violations, 0);
+        // The same request, another token: a violation, and the reference stays.
+        assert_eq!(l.reference(7, "short", &[1, 9, 3, 4, 5]), [1, 2, 3, 4]);
+        let i = l.inner.lock().unwrap();
+        assert_eq!((i.violations, i.errors), (1, 0));
+        assert!(i.violation_lines[0].contains("from position 1 (Some(2) then, Some(9) now)"), "{:?}", i.violation_lines);
+        drop(i);
+        assert!(l.check(true, || unreachable!()));
+        assert!(!l.check(false, || "queue over capacity".into()));
+        l.error("boom".into());
+        assert_eq!(l.checks.load(Ordering::Relaxed), 5);
+        let i = l.inner.lock().unwrap();
+        assert_eq!((i.violations, i.errors, i.error_lines.len()), (2, 1, 1));
+    }
+
+    #[test]
+    fn only_the_first_lines_are_kept_and_every_one_is_counted() {
+        let l = Ledger::new();
+        for n in 0..LINES_KEPT + 30 {
+            l.check(false, || format!("violation {n}"));
+            l.error(format!("error {n}"));
+        }
+        let i = l.inner.lock().unwrap();
+        assert_eq!(
+            (i.violations as usize, i.violation_lines.len(), i.errors as usize, i.error_lines.len()),
+            (LINES_KEPT + 30, LINES_KEPT, LINES_KEPT + 30, LINES_KEPT)
+        );
+    }
+
+    #[test]
+    fn a_request_is_identified_by_all_of_its_parts() {
+        let k = key_of(&[&[1, 2, 3], &[0, 7]]);
+        assert_eq!(k, key_of(&[&[1, 2, 3], &[0, 7]]));
+        for other in [key_of(&[&[1, 2], &[3, 0, 7]]), key_of(&[&[1, 2, 3], &[0, 8]]), key_of(&[&[1, 2, 3, 0, 7]]), key_of(&[&[1, 2, 3], &[0, 7], &[]])] {
+            assert_ne!(k, other);
+        }
+    }
+
+    #[test]
+    fn the_schedules_cover_every_scenario_of_their_target() {
+        let has = |cycle: &[Kind], k: Kind| cycle.contains(&k);
+        for k in [Kind::Short, Kind::Long, Kind::Sampled, Kind::Turn, Kind::Stop, Kind::Cancel, Kind::Drop, Kind::Burst] {
+            assert!(has(&LOCAL_CYCLE, k), "{k:?}");
+        }
+        for k in [Kind::Short, Kind::Long, Kind::Sampled, Kind::Turn, Kind::Stop, Kind::Cancel, Kind::Tools, Kind::Plain] {
+            assert!(has(&REMOTE_CYCLE, k), "{k:?}");
+        }
+        assert!(!has(&LOCAL_CYCLE, Kind::Tools) && !has(&REMOTE_CYCLE, Kind::Burst));
+    }
+
+    #[test]
+    fn an_error_fails_the_gate_anywhere_and_a_clean_short_run_proves_nothing() {
+        let gate = |errors: f64, outside: Option<Why>| {
+            Gate::new(
+                "G-S1",
+                "soak",
+                vec![
+                    Criterion::new("errors", errors, Cmp::AtMost, 0.0, "").withheld_if_held(outside.clone()),
+                    Criterion::new("drift", 0.5, Cmp::AtMost, 2.0, "%").withheld(outside),
+                ],
+            )
+        };
+        let short = Some(Why::Protocol("60 s".into()));
+        assert_eq!(gate(1.0, short.clone()).verdict(), Verdict::Fail);
+        assert_eq!(gate(1.0, Some(Why::Backend)).verdict(), Verdict::Fail);
+        assert_eq!(gate(0.0, short).verdict(), Verdict::NotJudged);
+        assert_eq!(gate(0.0, None).verdict(), Verdict::Pass);
+    }
+}

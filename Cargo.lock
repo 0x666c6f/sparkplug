@@ -163,6 +163,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures",
+ "rayon-core",
 ]
 
 [[package]]
@@ -779,6 +780,7 @@ name = "sparkplug-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "serde_json",
  "sparkplug-core",
  "sparkplug-cuda",
