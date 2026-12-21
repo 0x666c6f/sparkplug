@@ -76,17 +76,23 @@ impl Gate {
     }
 }
 
-/// Wraps a backend: pauses at launches matching `pause_on` and fails launches matching `fail_on`.
+/// Called after each launch that succeeded, with the backend it ran on: a test rewrites what the
+/// launch wrote (a draft, say) before the next launch reads it.
+pub type AfterLaunch = Box<dyn FnMut(&KernelCall<'_>, &mut dyn Backend) + Send>;
+
+/// Wraps a backend: pauses at launches matching `pause_on`, fails launches matching `fail_on`,
+/// and hands every launch that ran to `after`.
 pub struct InterposedBackend<B: Backend> {
     pub inner: B,
     pub gate: Gate,
     pause_on: Option<CallFilter>,
     fail_on: Option<CallFilter>,
+    after: Option<AfterLaunch>,
 }
 
 impl<B: Backend> InterposedBackend<B> {
     pub fn new(inner: B) -> Self {
-        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None }
+        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None, after: None }
     }
     pub fn pause_on(mut self, f: CallFilter) -> Self {
         self.pause_on = Some(f);
@@ -94,6 +100,10 @@ impl<B: Backend> InterposedBackend<B> {
     }
     pub fn fail_on(mut self, f: CallFilter) -> Self {
         self.fail_on = Some(f);
+        self
+    }
+    pub fn after(mut self, f: AfterLaunch) -> Self {
+        self.after = Some(f);
         self
     }
 }
@@ -165,7 +175,11 @@ impl<B: Backend> Backend for InterposedBackend<B> {
                 self.gate.pass();
             }
         }
-        self.inner.launch(call)
+        self.inner.launch(call)?;
+        if let Some(f) = &mut self.after {
+            f(call, &mut self.inner);
+        }
+        Ok(())
     }
     fn begin_graph(&mut self) -> Result<(), BackendError> {
         self.inner.begin_graph()

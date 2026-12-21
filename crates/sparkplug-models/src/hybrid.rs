@@ -4,6 +4,10 @@
 //! One implementation serves NemoChonk-Nano and the tiny fixture: the block structure is read from
 //! the artifact's tensor inventory (which roles exist for which layer) and the dimensions from its
 //! `params.json`, so both architectures run the same program.
+//!
+//! M2 adds the windows of `1 + K` rows, the MTP drafter ([`MtpPlan`]: one DSA + latent-MoE block
+//! behind the trunk, with its own KV layer and a draft head over a shortlist) and the Q2 screen of
+//! the LM head.
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -12,14 +16,19 @@ use sparkplug_core::backend::*;
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
-use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
+use sparkplug_core::ids::{ArchId, Position, RecipeId, TokenId};
 use sparkplug_core::numerics::{bf16_slice_to_f32, sigmoid};
 use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
 
 /// The largest context any hybrid model is served at in M0.
 pub const MAX_CONTEXT_CAP: u32 = 524_288;
-/// Ring entries per slot: the state before a step, after it, and room for K = 2 drafts.
+/// Ring entries per slot: the state before a step, and the state after each of the `1 + K` rows
+/// of its window (K ≤ 2).
 pub const RING_ENTRIES: u8 = 4;
+/// The most candidates per row the Q2 screen hands to the exact rescore (scratch is sized for it).
+pub const SCREEN_CAP: u32 = 512;
+/// Candidates the screen keeps whatever the margin (CUDA_KERNELS.md K13).
+pub const SCREEN_MIN_RANK: u32 = 16;
 
 /// The mixer of a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +52,23 @@ pub struct BlockPlan {
     pub index: u16,
     pub mixer: MixerKind,
     pub ffn: FfnKind,
+}
+
+/// The MTP drafter of an artifact: one block (DSA attention, then a latent MoE that is never
+/// pruned) fed by the `eagle` projection of a token embedding and a hidden vector, and a draft head
+/// over a shortlist of the vocabulary.
+///
+/// The row at position `q` pairs the trunk's final readout at `q` with the embedding of the token
+/// at `q + 1`, and its draft is the token at `q + 2`. A further draft pairs the block's output of
+/// the previous pass with the embedding of the previous draft, one position later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MtpPlan {
+    /// The `layer` value of its tensors: the number of trunk blocks.
+    pub layer: u16,
+    /// Its KV layer, after those of the trunk's DSA mixers.
+    pub kv_layer: u32,
+    /// Rows of the draft head.
+    pub shortlist: u32,
 }
 
 /// Dimensions of the hybrid, from `params.json`.
@@ -145,6 +171,10 @@ pub struct HybridArch {
     pub dims: HybridDims,
     pub blocks: Vec<BlockPlan>,
     pub routing: Routing,
+    /// The drafter, when the artifact carries all of it.
+    pub mtp: Option<MtpPlan>,
+    /// The artifact carries the Q2 screen of the LM head.
+    pub screen: bool,
 }
 
 impl HybridArch {
@@ -182,6 +212,17 @@ impl HybridArch {
         if dsa > 16 {
             return Err(ArchError::Unsupported(format!("{dsa} DSA layers (at most 16)")));
         }
+        // The drafter's tensors carry the layer value after the last block. Without all of them, or
+        // without a KV layer left for it, the model runs at K = 0.
+        let ml = blocks.len() as u16;
+        let mtp_roles = [TensorRole::MtpNorms, TensorRole::MtpEagle, TensorRole::DsaQkv, TensorRole::MtpIdxNorms, TensorRole::MoeGate, TensorRole::MoeExperts];
+        let mtp = match (store.tensor(TensorRole::MtpDraftHead, Some(ml)), store.tensor(TensorRole::MtpShortlistIds, Some(ml))) {
+            (Ok(head), Ok(_)) if dsa < 16 && mtp_roles.iter().all(|&r| has(r, ml)) => {
+                Some(MtpPlan { layer: ml, kv_layer: dsa, shortlist: head.desc.dims()[0] })
+            }
+            _ => None,
+        };
+        let screen = store.tensor(TensorRole::HeadQ2Codes, None).is_ok() && store.tensor(TensorRole::HeadQ2Params, None).is_ok();
         let id = store.arch_id();
         let spec = ArchSpec {
             name: id.name(),
@@ -189,12 +230,12 @@ impl HybridArch {
             d_model: dims.d_model,
             n_blocks: blocks.len() as u16,
             max_context: dims.max_context,
-            max_k: 0,
+            max_k: if mtp.is_some() { RING_ENTRIES - 2 } else { 0 },
             bos: 1,
             eos: 2,
             dialect: ChatDialect::MistralV15,
         };
-        Ok(HybridArch { id, spec, dims, blocks, routing })
+        Ok(HybridArch { id, spec, dims, blocks, routing, mtp, screen })
     }
 
     fn n_gdp(&self) -> u32 {
@@ -205,6 +246,10 @@ impl HybridArch {
     }
     fn has_ffn(&self, f: FfnKind) -> bool {
         self.blocks.iter().any(|b| b.ffn == f)
+    }
+    /// KV layers of a slot: the trunk's DSA mixers, then the drafter's.
+    fn kv_layers(&self) -> u32 {
+        self.n_dsa() + self.mtp.is_some() as u32
     }
 }
 
@@ -231,6 +276,27 @@ impl ModelArch for HybridArch {
         let d = &self.dims;
         let g = d.gdp;
         let req = |role, layer: Option<u16>, format, shape: &[u32]| TensorReq { role, layer, format, shape: shape.to_vec() };
+        // What a DSA mixer and a latent MoE need, in a trunk block or in the drafter's.
+        let dsa = |l: Option<u16>| {
+            vec![
+                req(R::DsaQkv, l, Mxfp8T16, &[(d.attn_heads + 2) * d.head_dim, d.d_model]),
+                req(R::DsaOproj, l, Mxfp8T16, &[d.d_model, d.attn_heads * d.head_dim]),
+                req(R::DsaIdxWq, l, Mxfp8T16, &[d.idx_heads * d.idx_dim, d.d_model]),
+                req(R::DsaIdxWkWp, l, RawBf16, &[d.idx_dim + d.idx_heads, d.d_model]),
+            ]
+        };
+        let moe = |l: Option<u16>, experts: TensorFormat| {
+            vec![
+                req(R::MoeGate, l, RawBf16, &[d.experts, d.d_model]),
+                req(R::MoeRouterBias, l, RawF32, &[d.experts]),
+                req(R::MoeLatentDown, l, Mxfp8T16, &[d.expert_latent, d.d_model]),
+                req(R::MoeLatentNorm, l, RawBf16, &[d.expert_latent]),
+                req(R::MoeLatentUp, l, Mxfp8T16, &[d.d_model, d.expert_latent]),
+                req(R::MoeSharedW1, l, Int4G32T16, &[d.expert_hidden, d.d_model]),
+                req(R::MoeSharedW2, l, Int4G32T16, &[d.d_model, d.expert_hidden]),
+                req(R::MoeExperts, l, experts, &[d.experts, d.expert_hidden, d.expert_latent]),
+            ]
+        };
         let mut out = vec![
             req(R::EmbedTok, None, RawBf16, &[d.vocab, d.d_model]),
             req(R::FinalNorm, None, RawBf16, &[d.d_model + 3]),
@@ -250,10 +316,7 @@ impl ModelArch for HybridArch {
                     out.push(req(R::GdpOproj, l, Int4G32T16, &[d.d_model, g.o_dim()]));
                 }
                 MixerKind::Dsa { .. } => {
-                    out.push(req(R::DsaQkv, l, Mxfp8T16, &[(d.attn_heads + 2) * d.head_dim, d.d_model]));
-                    out.push(req(R::DsaOproj, l, Mxfp8T16, &[d.d_model, d.attn_heads * d.head_dim]));
-                    out.push(req(R::DsaIdxWq, l, Mxfp8T16, &[d.idx_heads * d.idx_dim, d.d_model]));
-                    out.push(req(R::DsaIdxWkWp, l, RawBf16, &[d.idx_dim + d.idx_heads, d.d_model]));
+                    out.extend(dsa(l));
                     out.push(req(R::DsaIdxQnorm, l, RawBf16, &[2, d.d_model]));
                     out.push(req(R::DsaIdxKnorm, l, RawBf16, &[2, d.idx_dim]));
                 }
@@ -271,23 +334,32 @@ impl ModelArch for HybridArch {
                 FfnKind::Moe => {
                     let expert_format = if recipe == RecipeId::MXFP4 { Mxfp4 } else { W25Q2 };
                     out.push(req(R::MoeShortcut, l, RawBf16, &[d.d_model + 3]));
-                    out.push(req(R::MoeGate, l, RawBf16, &[d.experts, d.d_model]));
-                    out.push(req(R::MoeRouterBias, l, RawF32, &[d.experts]));
-                    out.push(req(R::MoeLatentDown, l, Mxfp8T16, &[d.expert_latent, d.d_model]));
-                    out.push(req(R::MoeLatentNorm, l, RawBf16, &[d.expert_latent]));
-                    out.push(req(R::MoeLatentUp, l, Mxfp8T16, &[d.d_model, d.expert_latent]));
-                    out.push(req(R::MoeSharedW1, l, Int4G32T16, &[d.expert_hidden, d.d_model]));
-                    out.push(req(R::MoeSharedW2, l, Int4G32T16, &[d.d_model, d.expert_hidden]));
-                    out.push(req(R::MoeExperts, l, expert_format, &[d.experts, d.expert_hidden, d.expert_latent]));
+                    out.extend(moe(l, expert_format));
                 }
             }
+        }
+        if let Some(m) = self.mtp {
+            // The drafter's experts are MXFP4 in every recipe.
+            let l = Some(m.layer);
+            out.push(req(R::MtpNorms, l, RawBf16, &[6, d.d_model]));
+            out.push(req(R::MtpEagle, l, Int4G32T16, &[d.d_model, 2 * d.d_model]));
+            out.extend(dsa(l));
+            out.push(req(R::MtpIdxNorms, l, RawBf16, &[2, d.d_model + d.idx_dim]));
+            out.extend(moe(l, Mxfp4));
+            out.push(req(R::MtpDraftHead, l, Int4G32T16, &[m.shortlist, d.d_model]));
+            out.push(req(R::MtpShortlistIds, l, RawU32, &[m.shortlist]));
+        }
+        if self.screen {
+            let (tiles, groups) = (d.vocab / 16, d.d_model / 64);
+            out.push(req(R::HeadQ2Codes, None, Q2G64Codes, &[tiles, groups, 64]));
+            out.push(req(R::HeadQ2Params, None, Q2G64Params, &[tiles, groups, 16, 2]));
         }
         out
     }
 
     fn state_geometry(&self) -> StateGeometry {
         StateGeometry {
-            kv_layers: self.n_dsa() as u16,
+            kv_layers: self.kv_layers() as u16,
             kv_row_bytes: kv_row_bytes(self.dims.head_dim),
             index_key_bytes: index_key_bytes(self.dims.idx_dim),
             recurrent_bytes: self.n_gdp() as u64 * self.dims.gdp.state_bytes(),
@@ -313,7 +385,7 @@ impl ModelArch for HybridArch {
             add("gdp_o", m * g.o_dim() as u64 * BF16);
             add("gdp_rec", m * g.record_bytes());
         }
-        if self.n_dsa() > 0 {
+        if self.kv_layers() > 0 {
             add("qkv", m * ((d.attn_heads + 2) * d.head_dim) as u64 * BF16);
             add("head_w", m * d.idx_heads as u64 * F32);
             add("x_ln", m * dm * BF16);
@@ -330,7 +402,7 @@ impl ModelArch for HybridArch {
         if self.has_ffn(FfnKind::Dense) {
             add("mlp_h", m * d.hidden as u64 * BF16);
         }
-        if self.has_ffn(FfnKind::Moe) {
+        if self.has_ffn(FfnKind::Moe) || self.mtp.is_some() {
             let k = d.top_k as u64;
             add("router_logits", m * d.experts as u64 * F32);
             add("route_ids", m * k * 4);
@@ -347,6 +419,17 @@ impl ModelArch for HybridArch {
         let step_rows = limits.max_step_rows.max(1) as u64;
         add("logits", step_rows * d.vocab as u64 * F32);
         add("sampled", 8 * 4);
+        if self.screen {
+            add("cand_ids", step_rows * SCREEN_CAP as u64 * 4);
+            add("cand_logits", step_rows * SCREEN_CAP as u64 * F32);
+        }
+        if let Some(mtp) = self.mtp {
+            // One row each: the commit row's residual and block input, a draft pass's output, and
+            // the two normed inputs of the drafter's FFN. Everything else the drafter writes goes
+            // to trunk scratch that is free by then.
+            add("mtp_row", 5 * dm * BF16);
+            add("mtp_logits", mtp.shortlist as u64 * F32);
+        }
         ScratchPlan { buffers: b }
     }
 
@@ -368,6 +451,28 @@ impl ModelArch for HybridArch {
         };
         let gains = |role, layer| -> Result<Gains, ArchError> { Ok(Gains::from_logits(&host_f32(role, layer)?)) };
         let d = self.dims.d_model as usize;
+        // The latent MoE of a trunk block or of the drafter's, reading its shortcut with `shortcut_norm`.
+        let moe_w = |l: Option<u16>, shortcut_norm: Dev, shortcut_read: [f32; 3], prune: bool| -> Result<MoeW, ArchError> {
+            let experts = w(TensorRole::MoeExperts, l)?;
+            let w25 = experts.format == TensorFormat::W25Q2 as u32;
+            Ok(MoeW {
+                shortcut_norm,
+                shortcut_read,
+                gate: w(TensorRole::MoeGate, l)?,
+                bias: addr(TensorRole::MoeRouterBias, l)?,
+                latent_down: w(TensorRole::MoeLatentDown, l)?,
+                latent_norm: addr(TensorRole::MoeLatentNorm, l)?,
+                latent_up: w(TensorRole::MoeLatentUp, l)?,
+                shared_w1: w(TensorRole::MoeSharedW1, l)?,
+                shared_w2: w(TensorRole::MoeSharedW2, l)?,
+                w25,
+                sign_mask: if w25 { experts.aux } else { 0 },
+                experts,
+                prune,
+                min_k: self.routing.min_k,
+                cum_mass: self.routing.cum_mass,
+            })
+        };
         let mut blocks = vec![];
         for b in &self.blocks {
             let l = Some(b.index);
@@ -399,25 +504,7 @@ impl ModelArch for HybridArch {
                     if shortcut.len() != d + 3 {
                         return Err(ArchError::BadShape(format!("block {} shortcut has {} values", b.index, shortcut.len())));
                     }
-                    let experts = w(TensorRole::MoeExperts, l)?;
-                    let w25 = experts.format == TensorFormat::W25Q2 as u32;
-                    FfnW::Moe(Box::new(MoeW {
-                        shortcut_norm: addr(TensorRole::MoeShortcut, l)?,
-                        shortcut_read: read_gains(&shortcut[d..]),
-                        gate: w(TensorRole::MoeGate, l)?,
-                        bias: addr(TensorRole::MoeRouterBias, l)?,
-                        latent_down: w(TensorRole::MoeLatentDown, l)?,
-                        latent_norm: addr(TensorRole::MoeLatentNorm, l)?,
-                        latent_up: w(TensorRole::MoeLatentUp, l)?,
-                        shared_w1: w(TensorRole::MoeSharedW1, l)?,
-                        shared_w2: w(TensorRole::MoeSharedW2, l)?,
-                        w25,
-                        sign_mask: if w25 { experts.aux } else { 0 },
-                        experts,
-                        prune: self.routing.prunes(b.index),
-                        min_k: self.routing.min_k,
-                        cum_mass: self.routing.cum_mass,
-                    }))
+                    FfnW::Moe(Box::new(moe_w(l, addr(TensorRole::MoeShortcut, l)?, read_gains(&shortcut[d..]), self.routing.prunes(b.index))?))
                 }
             };
             let ffn_rn = if b.ffn == FfnKind::None { None } else { Some((addr(TensorRole::ResidFfnNorm, l)?, gains(TensorRole::ResidFfnLogits, l)?)) };
@@ -433,6 +520,34 @@ impl ModelArch for HybridArch {
         if final_norm.len() != d + 3 {
             return Err(ArchError::BadShape(format!("final norm has {} values", final_norm.len())));
         }
+        let mtp = match self.mtp {
+            None => None,
+            Some(plan) => {
+                let l = Some(plan.layer);
+                // `MTP_NORMS`: six RMSNorm weights of `d_model` values, in this order.
+                let norms = addr(TensorRole::MtpNorms, l)?;
+                let [norm_e, norm_h, attn_norm, ffn_norm, shortcut_norm, out_norm] = [0, 1, 2, 3, 4, 5].map(|i| norms + i * d as u64 * BF16);
+                Some(Box::new(MtpW {
+                    kv_layer: plan.kv_layer,
+                    norm_e,
+                    norm_h,
+                    attn_norm,
+                    ffn_norm,
+                    out_norm,
+                    eagle: w(TensorRole::MtpEagle, l)?,
+                    qkv: w(TensorRole::DsaQkv, l)?,
+                    o_proj: w(TensorRole::DsaOproj, l)?,
+                    wq_b: w(TensorRole::DsaIdxWq, l)?,
+                    wk_wp: w(TensorRole::DsaIdxWkWp, l)?,
+                    idx_norms: addr(TensorRole::MtpIdxNorms, l)?,
+                    // The drafter's block reads plain rows, not the wide residual, and keeps every route.
+                    moe: moe_w(l, shortcut_norm, [0.0; 3], false)?,
+                    draft_head: w(TensorRole::MtpDraftHead, l)?,
+                    shortlist: addr(TensorRole::MtpShortlistIds, l)?,
+                }))
+            }
+        };
+        let q2 = if self.screen { Some((w(TensorRole::HeadQ2Codes, None)?, w(TensorRole::HeadQ2Params, None)?)) } else { None };
         let s = |name: &str| scratch.get(name);
         let opt = |name: &str| scratch.buffers.get(name).map(|b| b.dev).unwrap_or(0);
         let bufs = Bufs {
@@ -467,6 +582,11 @@ impl ModelArch for HybridArch {
             shared_h: opt("shared_h"),
             logits: s("logits")?,
             sampled: s("sampled")?,
+            cand_ids: opt("cand_ids"),
+            cand_logits: opt("cand_logits"),
+            step_rows: scratch.buffers.get("logits").map(|b| (b.bytes / (self.dims.vocab as u64 * F32)) as u32).unwrap_or(1),
+            mtp_row: opt("mtp_row"),
+            mtp_logits: opt("mtp_logits"),
         };
         Ok(Box::new(BoundHybrid {
             dims: self.dims.clone(),
@@ -476,6 +596,9 @@ impl ModelArch for HybridArch {
             final_norm: addr(TensorRole::FinalNorm, None)?,
             readout: read_gains(&final_norm[d..]),
             blocks,
+            mtp,
+            q2,
+            screen: None,
             bufs,
             control: scratch.control,
         }))
@@ -564,6 +687,30 @@ struct BoundBlock {
     ffn: FfnW,
 }
 
+/// The drafter's weights. Its norms are plain RMSNorm weights (no wide residual, no gains).
+struct MtpW {
+    kv_layer: u32,
+    /// Of the paired token's embedding and of the hidden vector, before `eagle`.
+    norm_e: Dev,
+    norm_h: Dev,
+    attn_norm: Dev,
+    ffn_norm: Dev,
+    /// Of the block's output, before the draft head.
+    out_norm: Dev,
+    /// `[d_model, 2·d_model]`: `[norm_e(embedding) ‖ norm_h(hidden)]` → the block's input.
+    eagle: SpkWeight,
+    qkv: SpkWeight,
+    o_proj: SpkWeight,
+    wq_b: SpkWeight,
+    wk_wp: SpkWeight,
+    /// `MTP_IDX_NORMS`, read by K11 with `SPK_DSA_PACKED_NORMS`.
+    idx_norms: Dev,
+    /// `shortcut_norm` is the block's `shortcut_moe_pre_norm`, applied to the block's input.
+    moe: MoeW,
+    draft_head: SpkWeight,
+    shortlist: Dev,
+}
+
 struct Bufs {
     streams: Dev,
     xa: Dev,
@@ -598,6 +745,21 @@ struct Bufs {
     shared_h: Dev,
     logits: Dev,
     sampled: Dev,
+    cand_ids: Dev,
+    cand_logits: Dev,
+    /// Rows `logits` and the candidate buffers hold: the largest window.
+    step_rows: u32,
+    /// Five rows: the commit row's residual after attention, its block input, a draft pass's
+    /// output, and the two normed inputs of the drafter's FFN side by side.
+    mtp_row: Dev,
+    mtp_logits: Dev,
+}
+
+/// The Q2 screen as the engine enabled it.
+#[derive(Clone, Copy)]
+struct Screen {
+    margin: f32,
+    cap: u32,
 }
 
 struct BoundHybrid {
@@ -608,6 +770,10 @@ struct BoundHybrid {
     final_norm: Dev,
     readout: [f32; 3],
     blocks: Vec<BoundBlock>,
+    mtp: Option<Box<MtpW>>,
+    /// The Q2 codes and parameters of the LM head, if the artifact has them.
+    q2: Option<(SpkWeight, SpkWeight)>,
+    screen: Option<Screen>,
     bufs: Bufs,
     control: ControlAddrs,
 }
@@ -622,27 +788,81 @@ enum Epi {
     Half,
 }
 
-/// How one trunk pass is run: a prefill window or a decode step.
+/// How one pass is run: a prefill window, or the rows of a decode step.
 #[derive(Clone, Copy)]
 enum Pass {
     Prefill(PrefillRows),
-    Step,
+    Step { rows: u32 },
 }
 
 impl Pass {
     fn rows(self) -> u32 {
         match self {
             Pass::Prefill(p) => p.len,
-            Pass::Step => 1,
+            Pass::Step { rows } => rows,
         }
     }
     /// The control block for kernels that may read it: prefill kernels run without one.
     fn ctl(self, c: &ControlAddrs) -> Dev {
         match self {
             Pass::Prefill(_) => 0,
-            Pass::Step => c.ctl,
+            Pass::Step { .. } => c.ctl,
         }
     }
+    /// Where K11 finds the position of row 0.
+    fn at(self) -> KvAt {
+        match self {
+            Pass::Prefill(p) => KvAt::Absolute(p.start),
+            Pass::Step { .. } => KvAt::FromCtl(0),
+        }
+    }
+}
+
+/// The position of row 0 of a K11 launch.
+#[derive(Clone, Copy)]
+enum KvAt {
+    Absolute(Position),
+    /// `ctl->position` plus this offset.
+    FromCtl(u64),
+}
+
+impl KvAt {
+    /// `(start_position, from_ctl)`.
+    fn args(self) -> (u64, u32) {
+        match self {
+            KvAt::Absolute(p) => (p, 0),
+            KvAt::FromCtl(o) => (o, 1),
+        }
+    }
+}
+
+/// The inputs and the output of one latent MoE.
+#[derive(Clone, Copy)]
+struct MoeIo {
+    /// The routed experts' input (the shortcut read).
+    routed_x: Dev,
+    /// The shared expert's input (the FFN read).
+    shared_x: Dev,
+    /// Added to the result: the drafter's residual. The trunk's write is K02's.
+    resid: Option<Dev>,
+    out: Dev,
+    /// Where K05 counts the active routes; null leaves the count to the trunk's blocks.
+    ctl: Dev,
+}
+
+/// The DSA weights and scratch rows of one attention launch group.
+#[derive(Clone, Copy)]
+struct Attn {
+    kv_layer: u32,
+    wk_wp: SpkWeight,
+    q_norm: Dev,
+    k_norm: Dev,
+    /// `SPK_DSA_PACKED_NORMS` or 0.
+    norm_ops: u32,
+}
+
+const fn bf16_rows(rows: u32, width: u32) -> u64 {
+    rows as u64 * width as u64 * BF16
 }
 
 impl BoundHybrid {
@@ -670,7 +890,7 @@ impl BoundHybrid {
         };
         let call = match pass {
             Pass::Prefill(_) => KernelCall::LinearPrefill(&a),
-            Pass::Step => KernelCall::LinearDecode(&a),
+            Pass::Step { .. } => KernelCall::LinearDecode(&a),
         };
         sink.launch(&call)?;
         Ok(())
@@ -709,6 +929,48 @@ impl BoundHybrid {
         Ok(())
     }
 
+    /// K02 on plain rows: `out = rms_norm(x) · weight`.
+    fn norm(&self, sink: &mut dyn Backend, rows: u32, x: Dev, weight: Dev, out: Dev) -> Result<(), ArchError> {
+        let a = SpkResidNormArgs {
+            plain_in: x,
+            weight_a: weight,
+            out_a: out,
+            eps: self.dims.eps,
+            ops: SPK_RN_PLAIN,
+            rows,
+            d_model: self.dims.d_model,
+            ..Default::default()
+        };
+        sink.launch(&KernelCall::ResidNorm(&a))?;
+        Ok(())
+    }
+
+    /// K02 on two sets of plain rows, each `(rows, norm weight)`: row r of `out` is
+    /// `[rms_norm(a[r]) · weight_a ‖ rms_norm(b[r]) · weight_b]`, `2 · d_model` wide.
+    fn norm_pair(&self, sink: &mut dyn Backend, rows: u32, a: (Dev, Dev), b: (Dev, Dev), out: Dev) -> Result<(), ArchError> {
+        let args = SpkResidNormArgs {
+            plain_in: a.0,
+            weight_a: a.1,
+            update: b.0,
+            weight_b: b.1,
+            out_a: out,
+            eps: self.dims.eps,
+            ops: SPK_RN_PLAIN | SPK_RN_PAIR,
+            rows,
+            d_model: self.dims.d_model,
+            ..Default::default()
+        };
+        sink.launch(&KernelCall::ResidNorm(&args))?;
+        Ok(())
+    }
+
+    /// K01 into plain rows: the embeddings of `rows` ids at `ids`.
+    fn embed_plain(&self, sink: &mut dyn Backend, ids: Dev, table: SpkWeight, out: Dev, rows: u32) -> Result<(), ArchError> {
+        let a = SpkEmbedGatherArgs { ctl: self.control.ctl, ids, table, streams: 0, plain: out, rows, d_model: self.dims.d_model };
+        sink.launch(&KernelCall::EmbedGather(&a))?;
+        Ok(())
+    }
+
     /// The trunk over `pass.rows()` rows, ending with the final readout in `fin`.
     fn trunk(&self, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
@@ -740,7 +1002,7 @@ impl BoundHybrid {
                     self.linear(sink, pass, *w1, b.xa, b.mlp_h, Epi::ClampedRelu2)?;
                     self.linear(sink, pass, *w2, b.mlp_h, b.upd, Epi::None)?;
                 }
-                FfnW::Moe(m) => self.moe(m, pass, sink)?,
+                FfnW::Moe(m) => self.moe(m, pass, MoeIo { routed_x: b.xb, shared_x: b.xa, resid: None, out: b.upd, ctl: pass.ctl(c) }, sink)?,
             }
             pending = Some(g);
         }
@@ -781,7 +1043,7 @@ impl BoundHybrid {
                         };
                         sink.launch(&KernelCall::GdpPrefill(&a))?;
                     }
-                    Pass::Step => {
+                    Pass::Step { .. } => {
                         let a = SpkGdpDecodeArgs {
                             u: b.gdp_u,
                             x: b.xa,
@@ -809,79 +1071,95 @@ impl BoundHybrid {
                 self.linear(sink, pass, *o_proj, b.gdp_o, b.upd, Epi::None)
             }
             MixerW::Dsa { kv_layer, qkv, o_proj, wq_b, wk_wp, q_norm, k_norm } => {
+                let attn = Attn { kv_layer: *kv_layer, wk_wp: *wk_wp, q_norm: *q_norm, k_norm: *k_norm, norm_ops: 0 };
                 self.linear(sink, pass, *qkv, b.xa, b.qkv, Epi::None)?;
-                let (start, from_ctl) = match pass {
-                    Pass::Prefill(p) => (p.start, 0),
-                    Pass::Step => (0, 1),
-                };
-                let mut idx = SpkDsaIndexArgs {
-                    qkv: b.qkv,
-                    x: b.xa,
-                    q_idx: b.q_idx,
-                    wk_wp: *wk_wp,
-                    q_norm: *q_norm,
-                    k_norm: *k_norm,
-                    head_w: b.head_w,
-                    x_ln: b.x_ln,
-                    sel: b.sel,
-                    ctl: pass.ctl(c),
-                    slot: c.slot,
-                    start_position: start,
-                    ops: SPK_DSA_APPEND,
-                    rows,
-                    kv_layer: *kv_layer,
-                    topk: dm.idx_topk,
-                    from_ctl,
-                    row_sel: SPK_ROWS_ALL,
-                    q_heads: dm.attn_heads,
-                    head_dim: dm.head_dim,
-                    idx_heads: dm.idx_heads,
-                    idx_dim: dm.idx_dim,
-                    scores: b.idx_scores,
-                    scores_stride: b.score_stride,
-                    scores_rows: SCORE_ROWS,
-                };
-                sink.launch(&KernelCall::DsaIndex(&idx))?;
+                self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_APPEND, 0)?;
                 self.linear(sink, pass, *wq_b, b.x_ln, b.q_idx, Epi::None)?;
-                idx.ops = SPK_DSA_TOPK;
-                sink.launch(&KernelCall::DsaIndex(&idx))?;
-                let att = SpkSmqaArgs {
-                    qkv: b.qkv,
-                    sel: b.sel,
-                    out: b.attn,
-                    ctl: pass.ctl(c),
-                    slot: c.slot,
-                    rows,
-                    kv_layer: *kv_layer,
-                    heads: dm.attn_heads,
-                    head_dim: dm.head_dim,
-                    topk: dm.idx_topk,
-                    row_sel: SPK_ROWS_ALL,
-                    parts: b.attn_parts,
-                    parts_floats: b.attn_parts_floats,
-                    reserved: 0,
-                };
-                sink.launch(&KernelCall::SmqaAttend(&att))?;
+                self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_TOPK, 0)?;
+                self.attend(sink, pass, *kv_layer, 0)?;
                 self.linear(sink, pass, *o_proj, b.attn, b.upd, Epi::None)
             }
         }
     }
 
-    /// Routed experts on the shortcut read `xb`, shared experts on the FFN read `xa`; their sum is
-    /// the block's update.
-    fn moe(&self, m: &MoeW, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
+    /// K11 over `pass.rows()` rows. `ops` is the append (KV rows and indexer keys from `qkv` and
+    /// `xa`, leaving `head_w` and `x_ln`) or the top-k (from `q_idx` and `head_w` into `sel`).
+    /// The rows read start at row `first` of the buffers the append wrote; what the top-k writes
+    /// starts at row 0.
+    fn dsa_index(&self, sink: &mut dyn Backend, pass: Pass, at: KvAt, w: &Attn, ops: u32, first: u32) -> Result<(), ArchError> {
+        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        let (start_position, from_ctl) = at.args();
+        let append = ops & SPK_DSA_APPEND != 0;
+        let idx = SpkDsaIndexArgs {
+            qkv: b.qkv + bf16_rows(first, (dm.attn_heads + 2) * dm.head_dim),
+            x: b.xa + bf16_rows(first, dm.d_model),
+            q_idx: b.q_idx,
+            wk_wp: w.wk_wp,
+            q_norm: w.q_norm,
+            k_norm: w.k_norm,
+            head_w: b.head_w + first as u64 * dm.idx_heads as u64 * F32,
+            x_ln: b.x_ln + bf16_rows(first, dm.d_model),
+            sel: b.sel,
+            ctl: pass.ctl(c),
+            slot: c.slot,
+            start_position,
+            ops: if append { ops | w.norm_ops } else { ops },
+            rows: pass.rows(),
+            kv_layer: w.kv_layer,
+            topk: dm.idx_topk,
+            from_ctl,
+            row_sel: SPK_ROWS_ALL,
+            q_heads: dm.attn_heads,
+            head_dim: dm.head_dim,
+            idx_heads: dm.idx_heads,
+            idx_dim: dm.idx_dim,
+            scores: b.idx_scores,
+            scores_stride: b.score_stride,
+            scores_rows: SCORE_ROWS,
+        };
+        sink.launch(&KernelCall::DsaIndex(&idx))?;
+        Ok(())
+    }
+
+    /// K12 over `pass.rows()` rows: the queries from row `first` of `qkv`, the selection from
+    /// `sel`, the result into `attn`.
+    fn attend(&self, sink: &mut dyn Backend, pass: Pass, kv_layer: u32, first: u32) -> Result<(), ArchError> {
+        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        let att = SpkSmqaArgs {
+            qkv: b.qkv + bf16_rows(first, (dm.attn_heads + 2) * dm.head_dim),
+            sel: b.sel,
+            out: b.attn,
+            ctl: pass.ctl(c),
+            slot: c.slot,
+            rows: pass.rows(),
+            kv_layer,
+            heads: dm.attn_heads,
+            head_dim: dm.head_dim,
+            topk: dm.idx_topk,
+            row_sel: SPK_ROWS_ALL,
+            parts: b.attn_parts,
+            parts_floats: b.attn_parts_floats,
+            reserved: 0,
+        };
+        sink.launch(&KernelCall::SmqaAttend(&att))?;
+        Ok(())
+    }
+
+    /// Routed experts on `io.routed_x`, the shared expert on `io.shared_x`; their sum, plus
+    /// `io.resid` if any, goes to `io.out`.
+    fn moe(&self, m: &MoeW, pass: Pass, io: MoeIo, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, dm) = (&self.bufs, &self.dims);
         let rows = pass.rows();
         let router = SpkRouterArgs {
             gate: m.gate,
             bias: m.bias,
-            x: b.xb,
+            x: io.routed_x,
             logits_in: 0,
             logits: b.router_logits,
             ids: b.route_ids,
             weights: b.route_w,
             groups: b.groups,
-            ctl: pass.ctl(&self.control),
+            ctl: io.ctl,
             routed_scale: dm.routed_scale,
             cum_mass: m.cum_mass,
             top_k: dm.top_k,
@@ -894,7 +1172,7 @@ impl BoundHybrid {
         sink.launch(&KernelCall::RouterTopk(&router))?;
         // W25 experts take the latent rotated (WHT64 with the file's sign mask); MXFP4 plain FP16.
         let epi = if m.w25 { Epi::Wht64Half(m.sign_mask) } else { Epi::Half };
-        self.linear(sink, pass, m.latent_down, b.xb, b.lat_a, epi)?;
+        self.linear(sink, pass, m.latent_down, io.routed_x, b.lat_a, epi)?;
         let e = SpkExpertArgs {
             experts: m.experts,
             a: b.lat_a,
@@ -913,23 +1191,132 @@ impl BoundHybrid {
         let call = match (m.w25, pass) {
             (false, _) => KernelCall::Mxfp4Moe(&e),
             (true, Pass::Prefill(_)) => KernelCall::W25Prefill(&e),
-            (true, Pass::Step) => KernelCall::W25Decode(&e),
+            (true, Pass::Step { .. }) => KernelCall::W25Decode(&e),
         };
         sink.launch(&call)?;
-        self.linear(sink, pass, m.latent_up, b.lat_out, b.lat_up, Epi::None)?;
-        self.linear(sink, pass, m.shared_w1, b.xa, b.shared_h, Epi::ClampedRelu2)?;
-        self.linear(sink, pass, m.shared_w2, b.shared_h, b.upd, Epi::Add(b.lat_up))
+        self.linear(sink, pass, m.latent_up, b.lat_out, b.lat_up, io.resid.map_or(Epi::None, Epi::Add))?;
+        self.linear(sink, pass, m.shared_w1, io.shared_x, b.shared_h, Epi::ClampedRelu2)?;
+        self.linear(sink, pass, m.shared_w2, b.shared_h, io.out, Epi::Add(b.lat_up))
     }
 
-    /// K13 over one row of `fin`, full INT4 head, into `logits`.
-    fn head(&self, sink: &mut dyn Backend, row: u32, ctl: Dev) -> Result<(), ArchError> {
+    /// K13 over `rows` rows at `x`: the full INT4 head into `logits`, the Q2 screen and its exact
+    /// rescore into the candidate buffers, or both (`Audit`).
+    fn head(&self, sink: &mut dyn Backend, mode: HeadMode, x: Dev, rows: u32, ctl: Dev) -> Result<(), ArchError> {
         let b = &self.bufs;
-        let a = SpkHeadArgs {
-            head: self.head,
-            x: b.fin + row as u64 * self.dims.d_model as u64 * BF16,
+        let mut a = SpkHeadArgs { head: self.head, x, ctl, rows, row_sel: SPK_ROWS_ALL, ..Default::default() };
+        if mode != HeadMode::Screen {
+            a.ops |= SPK_HEAD_FULL;
+            a.logits = b.logits;
+        }
+        if mode != HeadMode::Full {
+            let (Some(s), Some((codes, params))) = (self.screen, self.q2) else {
+                return Err(ArchError::Unsupported("the Q2 screen is not enabled".into()));
+            };
+            a.ops |= SPK_HEAD_SCREEN | SPK_HEAD_RESCORE;
+            (a.q2_codes, a.q2_params, a.cand_ids, a.cand_logits) = (codes, params, b.cand_ids, b.cand_logits);
+            (a.margin, a.cap, a.min_rank) = (s.margin, s.cap, SCREEN_MIN_RANK);
+        }
+        sink.launch(&KernelCall::HeadScreen(&a))?;
+        Ok(())
+    }
+
+    /// K14 over `rows` rows: sampling (from the candidates of a screened head, or the logits) into
+    /// `sampled`, verification of `sampled` against the window's drafts, or both.
+    fn sample_verify(&self, sink: &mut dyn Backend, ops: u32, rows: u32, sampled: Dev, candidates: bool) -> Result<(), ArchError> {
+        let b = &self.bufs;
+        let cap = self.screen.filter(|_| candidates).map_or(0, |s| s.cap);
+        let a = SpkSampleArgs {
+            ctl: self.control.ctl,
+            cand_ids: if candidates { b.cand_ids } else { 0 },
+            cand_logits: if candidates { b.cand_logits } else { 0 },
             logits: b.logits,
-            ctl,
-            ops: SPK_HEAD_FULL,
+            sampled,
+            ops,
+            rows,
+            cap,
+            vocab: self.dims.vocab,
+            ring_entries: self.ring_entries,
+            reserved: 0,
+        };
+        sink.launch(&KernelCall::SampleVerify(&a))?;
+        Ok(())
+    }
+
+    fn drafter(&self, d: Drafter) -> Result<Option<(&MtpW, u8)>, ArchError> {
+        match (d, &self.mtp) {
+            (Drafter::Off, _) => Ok(None),
+            (_, None) => Err(ArchError::Unsupported("the artifact has no MTP drafter".into())),
+            (Drafter::Draft(n), Some(_)) if n as u32 + 2 > self.ring_entries => {
+                Err(ArchError::Unsupported(format!("{n} drafts (at most {})", self.ring_entries - 2)))
+            }
+            (d, Some(m)) => Ok(Some((m, d.drafts()))),
+        }
+    }
+
+    /// The drafter's rows for `pass`: the embeddings of the `pass.rows()` ids at `ids` (the token
+    /// after each row) paired with the hidden vectors at `hidden`, through `eagle` into the block's
+    /// input (`upd`), then the block's KV rows and indexer keys at `at`. Leaves `qkv`, `head_w`
+    /// and `x_ln` for [`Self::mtp_attend`].
+    fn mtp_append(&self, m: &MtpW, pass: Pass, at: KvAt, ids: Dev, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, dm) = (&self.bufs, &self.dims);
+        let rows = pass.rows();
+        // The trunk is done with its wide residual: its three rows per row hold the embeddings and
+        // the pair.
+        let (emb, pair) = (b.streams, b.streams + bf16_rows(rows, dm.d_model));
+        self.embed_plain(sink, ids, self.embed, emb, rows)?;
+        self.norm_pair(sink, rows, (emb, m.norm_e), (hidden, m.norm_h), pair)?;
+        self.linear(sink, pass, m.eagle, pair, b.upd, Epi::None)?;
+        self.norm(sink, rows, b.upd, m.attn_norm, b.xa)?;
+        self.linear(sink, pass, m.qkv, b.xa, b.qkv, Epi::None)?;
+        self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_APPEND, 0)
+    }
+
+    fn mtp_attn(&self, m: &MtpW) -> Attn {
+        Attn {
+            kv_layer: m.kv_layer,
+            wk_wp: m.wk_wp,
+            q_norm: m.idx_norms,
+            k_norm: m.idx_norms + bf16_rows(1, self.dims.d_model),
+            norm_ops: SPK_DSA_PACKED_NORMS,
+        }
+    }
+
+    /// The drafter's attention for `pass.rows()` rows starting at row `first` of what
+    /// [`Self::mtp_append`] left, row 0 of them at `at`: the residual after attention
+    /// (`o_proj · attention + block input`) goes to `xb`, from row 0.
+    fn mtp_attend(&self, m: &MtpW, pass: Pass, at: KvAt, first: u32, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, dm) = (&self.bufs, &self.dims);
+        let off = bf16_rows(first, dm.d_model);
+        self.linear(sink, pass, m.wq_b, b.x_ln + off, b.q_idx, Epi::None)?;
+        self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_TOPK, first)?;
+        self.attend(sink, pass, m.kv_layer, first)?;
+        self.linear(sink, pass, m.o_proj, b.attn, b.xb, Epi::Add(b.upd + off))
+    }
+
+    /// The rest of the drafter's block for one row, and draft `j`: from the residual after
+    /// attention `r1` and the block's input `h`, the latent MoE (the shared expert on the normed
+    /// residual, routed experts on the normed input), the block's output (kept for the next
+    /// pass), and the draft head's choice into `ctl->window_ids[1 + j]`.
+    fn mtp_draft(&self, m: &MtpW, r1: Dev, h: Dev, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        let one = Pass::Step { rows: 1 };
+        let out = b.mtp_row + bf16_rows(2, dm.d_model);
+        // One launch for both reads of the FFN: the normed residual (the shared expert's input)
+        // and, beside it, the normed block input (the shortcut: router and routed experts).
+        let (shared_x, routed_x) = (b.mtp_row + bf16_rows(3, dm.d_model), b.mtp_row + bf16_rows(4, dm.d_model));
+        self.norm_pair(sink, 1, (r1, m.ffn_norm), (h, m.moe.shortcut_norm), shared_x)?;
+        self.moe(&m.moe, one, MoeIo { routed_x, shared_x, resid: Some(r1), out, ctl: 0 }, sink)?;
+        self.norm(sink, 1, out, m.out_norm, b.xa)?;
+        // No control block: what the drafter computes is never a fault of the step, and a draft
+        // that is not a number's argmax is just a draft that verification rejects.
+        let a = SpkHeadArgs {
+            head: m.draft_head,
+            shortlist: m.shortlist,
+            x: b.xa,
+            logits: b.mtp_logits,
+            argmax_out: c.ctl + SpkStepCtl::window_id_offset(1 + j as usize),
+            ctl: 0,
+            ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX,
             rows: 1,
             row_sel: SPK_ROWS_ALL,
             ..Default::default()
@@ -938,21 +1325,52 @@ impl BoundHybrid {
         Ok(())
     }
 
-    fn sample(&self, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let a = SpkSampleArgs {
-            ctl: self.control.ctl,
-            cand_ids: 0,
-            cand_logits: 0,
-            logits: self.bufs.logits,
-            sampled: self.bufs.sampled,
-            ops: SPK_SV_SAMPLE | SPK_SV_VERIFY,
-            rows: 1,
-            cap: 0,
-            vocab: self.dims.vocab,
-            ring_entries: self.ring_entries,
-            reserved: 0,
+    /// Drafts `1 … n − 1`, after K14 advanced the control block: pass `j` pairs the previous
+    /// pass's output with the embedding of draft `j − 1` (`window_ids[j]`) at position
+    /// `ctl->position + j − 1`. The KV rows it writes are beyond the context: the next window's
+    /// pass writes them again from what was sampled.
+    fn mtp_more_drafts(&self, m: &MtpW, n: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        let one = Pass::Step { rows: 1 };
+        let out = b.mtp_row + bf16_rows(2, dm.d_model);
+        for j in 1..n {
+            let at = KvAt::FromCtl(j as u64 - 1);
+            self.mtp_append(m, one, at, c.ctl + SpkStepCtl::window_id_offset(j as usize), out, sink)?;
+            self.mtp_attend(m, one, at, 0, sink)?;
+            self.mtp_draft(m, b.xb, b.upd, j, sink)?;
+        }
+        Ok(())
+    }
+
+    /// K01 as a gather: row `ctl->commit_row` of the `rows` rows at `table`, into `out`.
+    fn commit_row(&self, sink: &mut dyn Backend, table: Dev, rows: u32, out: Dev) -> Result<(), ArchError> {
+        let d = self.dims.d_model;
+        let t = SpkWeight { dev: table, bytes: bf16_rows(rows, d), format: TensorFormat::RawBf16 as u32, n: rows, k: d, ..Default::default() };
+        self.embed_plain(sink, self.control.ctl + SpkStepCtl::COMMIT_ROW_OFFSET, t, out, 1)
+    }
+
+    /// Everything of a step after its sampling: the drafter's rows for the window, K14's
+    /// verification, and the drafts for the next step.
+    fn after_sampling(&self, rows: u32, drafter: Drafter, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, dm) = (&self.bufs, &self.dims);
+        let Some((m, drafts)) = self.drafter(drafter)? else {
+            return self.sample_verify(sink, SPK_SV_VERIFY, rows, b.sampled, false);
         };
-        sink.launch(&KernelCall::SampleVerify(&a))?;
+        // Before verification moves the control block: row r is at `position + r`, and pairs the
+        // trunk's readout of its row with the token sampled from it.
+        let pass = Pass::Step { rows };
+        self.mtp_append(m, pass, KvAt::FromCtl(0), b.sampled, b.fin, sink)?;
+        if drafts > 0 {
+            self.mtp_attend(m, pass, KvAt::FromCtl(0), 0, sink)?;
+        }
+        self.sample_verify(sink, SPK_SV_VERIFY, rows, b.sampled, false)?;
+        if drafts > 0 {
+            let (r1, h) = (b.mtp_row, b.mtp_row + bf16_rows(1, dm.d_model));
+            self.commit_row(sink, b.xb, rows, r1)?;
+            self.commit_row(sink, b.upd, rows, h)?;
+            self.mtp_draft(m, r1, h, 0, sink)?;
+            self.mtp_more_drafts(m, drafts, sink)?;
+        }
         Ok(())
     }
 }
@@ -962,34 +1380,85 @@ impl BoundArch for BoundHybrid {
         if rows.len == 0 {
             return Err(ArchError::Unsupported("empty prefill pass".into()));
         }
-        self.trunk(Pass::Prefill(rows), sink)?;
+        let pass = Pass::Prefill(rows);
+        self.trunk(pass, sink)?;
         if rows.want_logits {
-            self.head(sink, rows.len - 1, 0)?;
+            // The last pass: its drafter rows wait for the first token (`emit_first`).
+            return self.head(sink, HeadMode::Full, self.bufs.fin + bf16_rows(rows.len - 1, self.dims.d_model), 1, 0);
+        }
+        if rows.mtp {
+            let Some(m) = &self.mtp else { return Err(ArchError::Unsupported("the artifact has no MTP drafter".into())) };
+            // Row r pairs with the token after it: the id buffer, one id on.
+            self.mtp_append(m, pass, pass.at(), self.control.ids + 4, self.bufs.fin, sink)?;
         }
         Ok(())
     }
 
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        if shape.k != 0 {
-            return Err(ArchError::Unsupported(format!("K = {} (M0 runs K = 0)", shape.k)));
+        let b = &self.bufs;
+        let rows = 1 + shape.k as u32;
+        if rows + 1 > self.ring_entries || rows > b.step_rows {
+            return Err(ArchError::Unsupported(format!("K = {} (at most {})", shape.k, (self.ring_entries - 2).min(b.step_rows - 1))));
         }
-        if shape.head != HeadMode::Full || shape.part == StepPart::DraftOnly {
-            return Err(ArchError::Unsupported("M0 steps use the full head and no drafter".into()));
+        let pass = Pass::Step { rows };
+        if matches!(shape.part, StepPart::Whole | StepPart::TargetOnly) {
+            self.trunk(pass, sink)?;
         }
-        self.trunk(Pass::Step, sink)?;
-        self.head(sink, 0, self.control.ctl)?;
-        if shape.part == StepPart::Whole {
-            self.sample(sink)?;
+        if shape.part != StepPart::DraftOnly {
+            self.head(sink, shape.head, b.fin, rows, self.control.ctl)?;
+        }
+        match shape.part {
+            StepPart::TargetOnly | StepPart::HeadOnly => Ok(()),
+            StepPart::DraftOnly => self.after_sampling(rows, shape.drafter, sink),
+            StepPart::Whole => {
+                let candidates = shape.head != HeadMode::Full;
+                if shape.drafter == Drafter::Off {
+                    return self.sample_verify(sink, SPK_SV_SAMPLE | SPK_SV_VERIFY, rows, b.sampled, candidates);
+                }
+                self.sample_verify(sink, SPK_SV_SAMPLE, rows, b.sampled, candidates)?;
+                self.after_sampling(rows, shape.drafter, sink)
+            }
+        }
+    }
+
+    fn emit_first(&self, rows: PrefillRows, first: FirstToken, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        let Some((m, drafts)) = self.drafter(first.drafter)? else {
+            if first.sample {
+                self.sample_verify(sink, SPK_SV_SAMPLE | SPK_SV_VERIFY, 1, b.sampled, false)?;
+            }
+            return Ok(());
+        };
+        if rows.len == 0 || !rows.mtp {
+            return Err(ArchError::Unsupported("the first token's drafter needs the last prefill pass with its MTP rows".into()));
+        }
+        // The first token goes behind the pass's ids, where the pass's last row pairs with it.
+        let token = c.ids + 4 * rows.len as u64;
+        if first.sample {
+            self.sample_verify(sink, SPK_SV_SAMPLE, 1, token, false)?;
+        }
+        let pass = Pass::Prefill(rows);
+        self.mtp_append(m, pass, pass.at(), c.ids + 4, b.fin, sink)?;
+        self.sample_verify(sink, SPK_SV_VERIFY, 1, token, false)?;
+        if drafts > 0 {
+            let last = rows.len - 1;
+            self.mtp_attend(m, Pass::Step { rows: 1 }, KvAt::Absolute(rows.start + last as Position), last, sink)?;
+            self.mtp_draft(m, b.xb, b.upd + bf16_rows(last, dm.d_model), 0, sink)?;
+            self.mtp_more_drafts(m, drafts, sink)?;
         }
         Ok(())
     }
 
-    fn emit_sample(&self, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        self.sample(sink)
-    }
-
     fn outputs(&self) -> ProgramOutputs {
         ProgramOutputs { logits: self.bufs.logits, sampled: self.bufs.sampled }
+    }
+
+    fn enable_screen(&mut self, margin: f32, cap: u32) -> bool {
+        let fits = self.q2.is_some() && self.bufs.cand_ids != 0 && (1..=SCREEN_CAP).contains(&cap) && margin.is_finite() && margin >= 0.0;
+        if fits {
+            self.screen = Some(Screen { margin, cap });
+        }
+        fits
     }
 }
 

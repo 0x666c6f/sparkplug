@@ -54,7 +54,7 @@ pub struct BatchPlan {
 
 impl BatchPlan {
     /// `requested_k`: the largest K any decoding request asks for; `supported_k`: what the
-    /// architecture and milestone can run (0 in M0).
+    /// architecture and the backend can run (0 without a drafter program).
     pub fn new(slot_ids: &[SlotId], requested_k: u8, supported_k: u8) -> BatchPlan {
         let b = slot_ids.len() as u32;
         BatchPlan {
@@ -126,7 +126,7 @@ mod tests {
         let one = BatchPlan::new(&[5], 2, 2);
         assert!(one.is_fast_path());
         assert_eq!((one.k, one.slot_ids[0]), (2, 5), "B = 1 keeps MTP and its own slot id");
-        assert_eq!(BatchPlan::new(&[5], 2, 0).k, 0, "M0 supports K = 0 only");
+        assert_eq!(BatchPlan::new(&[5], 2, 0).k, 0, "a backend without the drafter's program runs K = 0");
         assert_eq!(DEFAULT_MAX_CONCURRENCY, 8);
         assert_eq!(MAX_CONCURRENCY, 16);
     }

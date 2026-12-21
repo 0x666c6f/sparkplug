@@ -212,8 +212,15 @@ pub trait ModelArch: Send + Sync + 'static {
 pub trait BoundArch: Send {
     /// One prefill pass over `rows.len ≤ max_prefill_rows` positions starting at `rows.start`.
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
-    /// One decode step, or one half of it when the sampler runs on the host.
+    /// One decode step, or one part of it when the sampler runs on the host.
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
+    /// The first token, after the last prefill pass `rows`: K14 on the pass's logits (or the token the
+    /// host sampled), the drafter's rows of the pass, verification of the one row, the first drafts.
+    fn emit_first(&self, rows: PrefillRows, first: FirstToken, sink: &mut dyn Backend) -> Result<(), ArchError>;
+    /// Where a program leaves the full head's logits and the sampled tokens.
+    fn outputs(&self) -> ProgramOutputs;
+    /// Turns the Q2 screen on for `Screen` and `Audit` steps; false when the artifact has none.
+    fn enable_screen(&mut self, margin: f32, cap: u32) -> bool;
 }
 
 pub struct ArchSpec {
@@ -236,11 +243,21 @@ pub struct StateGeometry {
     pub ring_entries: u8,            // max_k + 2 = 4
 }
 
-pub struct StepShape { pub k: u8, pub head: HeadMode, pub part: StepPart }
-pub enum HeadMode { Screen, Full }
-pub enum StepPart { Whole, TargetOnly, DraftOnly }      // Whole = single fused step graph
-pub struct PrefillRows { pub start: Position, pub len: u32, pub want_logits: bool, pub checkpoints: GridBitmap }
+pub struct StepShape { pub k: u8, pub head: HeadMode, pub part: StepPart, pub drafter: Drafter }
+pub enum HeadMode { Screen, Full, Audit }               // Audit = Screen plus the full logits, for the host to compare
+pub enum StepPart { Whole, TargetOnly, DraftOnly, HeadOnly }   // Whole = single fused step graph
+pub enum Drafter { Off, Track, Draft(u8) }              // nothing; the MTP block's KV rows only; then n drafts
+pub struct FirstToken { pub sample: bool, pub drafter: Drafter }
+pub struct PrefillRows { pub start: Position, pub len: u32, pub want_logits: bool, pub checkpoints: GridBitmap,
+                         pub ring_in: u32, pub ring_out: u32, pub mtp: bool }
 ```
+
+`StepPart` names the pieces a step is cut into when the host has to act in the middle: `TargetOnly` is
+the trunk and the head; `DraftOnly` is everything after sampling, from the tokens the host wrote to
+`ProgramOutputs::sampled`; `HeadOnly` is the full head alone over the final hidden vectors the trunk
+left, for a step whose Q2 screen overflowed. `Drafter::Track` keeps the MTP block's KV rows whole in a
+step that wants no drafts; `PrefillRows.mtp` does the same for a prefill pass, whose id buffer then holds
+one id more than the pass has rows ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2).
 
 `StateGeometry` is what makes the trait honest about version 2: a Qwen3-MoE or Llama adapter reports
 `recurrent_bytes = 0` and `checkpoint_grid = 1`, and the prefix cache degenerates to plain KV-prefix
@@ -310,8 +327,9 @@ pub trait Sampler: Send {
     fn site(&self) -> SamplerSite;                              // InGraph | Host
     /// Writes the per-request fields of the step control block.
     fn configure(&mut self, p: &SamplingParams, ctl: &mut StepCtl);
-    /// Host site only: turn the rows' logits into tokens. `history` is for penalties.
-    fn sample(&mut self, logits: LogitRows<'_>, positions: &[Position], history: &[TokenId])
+    /// Host site only: turn the rows' logits into tokens. `history` — the prompt and the emitted tokens
+    /// before row 0 — is for penalties; a row counts the tokens sampled for the rows before it.
+    fn sample(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>)
         -> SmallVec<[Sampled; 4]>;
 }
 ```
@@ -321,6 +339,14 @@ logits in place from unified memory — no copy). The engine picks `GraphSampler
 request and the Q2 screen is eligible, otherwise `HostSampler` with `HeadMode::Full` and a split step.
 Both draw the uniform variate for position `p` from Philox4x32-10 keyed by the request seed with counter
 `p`, so the two adapters produce the same token from the same distribution and seed.
+
+As built (M2, reference backend): the engine picks `GraphSampler` when it `supports` the request and
+either the request is greedy or the Q2 screen is on with a backend whose K14 draws
+(`DeviceCaps.in_graph_stochastic`). K14 takes only the argmax from full logits, so two things are the
+host's even for a request K14 samples: the first token of a non-greedy request, which comes from the
+prefill's full head, and a step whose screen overflowed or failed its audit. Both use
+`sampler::sample_logits` with the request's parameters, seed and positions
+([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.5).
 
 ### 3.6 `Backend`
 
@@ -906,13 +932,33 @@ GDP state after row `n_acc` are final. Rows beyond are simply not referenced aga
 assignment of two integers** (`context_len`, `ring_base`). Stale KV rows are overwritten when their
 positions are computed for real (I3, I6).
 
+**As built (M2, reference backend).** Step 5 is interleaved with step 4, because K11 addresses its rows
+from `ctl->position` and verification moves it:
+
+```
+4a K14 sample y_0 … y_K
+5a drafter over the window: row r pairs the final hidden vector of row r with the embedding of y_r,
+       and writes the MTP block's KV row at p + r; attention for all rows when drafts are wanted
+4b K14 verify (as above)
+5b the commit row's two vectors gathered (K01); FFN, draft head, argmax → window_ids[1]
+5c for each further draft j: one row at position + j − 1, pairing the previous pass's output with the
+       embedding of window_ids[j] → window_ids[1 + j]
+```
+
+Drafts go straight into `window_ids`; `next_drafts` is unused. A step that wants no drafts but belongs to
+a request that speculates runs 5a without attention, so that the MTP block's KV rows cover the whole
+context (`Drafter::Track`). The launch list, and what in it is an assumption about the baseline, is in
+[M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2 and §4.
+
 The drafter follows the baseline `[STUDY §3.1; WT:…/nvidia/mtp.py:195-224, 315-361]`: input
 `eagle_linear(concat(norm_e(embedding), norm_h(trunk hidden)))`; one block (`input_layernorm` → sparse
 MQA → `post_attention_layernorm` on `attention + residual` → latent MoE whose routed input is
 `shortcut_norm(residual)`, unpruned top-10, MXFP4 experts) → final norm → draft head over the shortlist →
 greedy argmax. The exact pairing of embeddings and hidden states per row in the first pass is defined by
 the baseline's `target_dependent_ar/speculator.py:339-389` and is transcribed, not redesigned, in M2;
-parity test P-12 pins it.
+parity test P-12 pins it. The program that exists was written from this description, without the
+baseline's source: until P-12 runs, the pairing is an `[ASSUMPTION]`
+([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.3).
 
 ### 9.2 M1 — exact decode
 
@@ -974,7 +1020,10 @@ It is not part of the M2 gate.
 
 **Host-sampler steps** run as two graphs with the host in between: `TargetOnly` (through the head,
 `HeadMode::Full`), then `HostSampler::sample` and verification on the CPU writing the same control-block
-fields `verify_commit` would, then `DraftOnly`.
+fields `verify_commit` would, then `DraftOnly`. As built (M2, reference backend): with a drafter the host
+writes its samples to `ProgramOutputs::sampled` and K14 verifies them inside `DraftOnly`, after the
+drafter's pass over the window (§9.1); without one the host verifies and there is no second part. A step
+whose screen overflowed, or whose audit disagreed, is finished the same way after `HeadOnly`.
 
 **Exactness.** Verification accepts a draft only if the token sampled from the trunk's own distribution
 at that position equals it ([CUDA_KERNELS.md](CUDA_KERNELS.md) K14), so MTP changes speed, never the
@@ -983,6 +1032,10 @@ candidates; the restriction is exact for greedy decoding whenever the true argma
 sampling with `min_p ≥ 0.005` because a token more than `ln(1/0.005) = 5.3` logits below the maximum is
 excluded by `min_p` itself, well inside the screen's margin of 10 once the screen's own error is accounted
 for by that margin. `--head-audit` measures how often the screen would have changed an emitted token.
+As built, an audited step that disagrees is also finished from the full logits, and "sampling" above means
+the definition of `sampler::sample_candidates`, in which `top_p` is measured over what `min_p` and `top_k`
+keep — the definition under which the restriction is exact bit for bit
+([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.6, §4.7).
 
 ### 9.4 Faults
 
