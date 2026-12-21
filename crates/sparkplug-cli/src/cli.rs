@@ -53,6 +53,31 @@ pub enum Color {
     Never,
 }
 
+/// `--default-reasoning-effort`.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum ReasoningEffortArg {
+    None,
+    Low,
+    High,
+    Max,
+}
+
+/// `--reasoning-field`.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum ReasoningFieldArg {
+    Reasoning,
+    #[value(name = "reasoning_content")]
+    ReasoningContent,
+    Both,
+}
+
+/// `--stream-granularity`.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum StreamGranularityArg {
+    Step,
+    Token,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Serve the OpenAI-compatible HTTP API.
@@ -174,6 +199,12 @@ pub struct ServeArgs {
     pub checkpoint_budget: u64,
     #[arg(long, env = "SPARKPLUG_TURN_KEEP", default_value_t = 8)]
     pub turn_keep: u32,
+    /// Tokens between anchor checkpoints; a multiple of 64; 0 disables anchors.
+    #[arg(long, env = "SPARKPLUG_ANCHOR_INTERVAL", default_value_t = 4096, value_parser = parse_anchor_interval)]
+    pub anchor_interval: u32,
+    /// Reuse a slot in place if the shared prefix is at least this fraction of it.
+    #[arg(long, env = "SPARKPLUG_FORK_THRESHOLD", default_value_t = 0.5, value_parser = parse_fraction)]
+    pub fork_threshold: f32,
     #[arg(long, env = "SPARKPLUG_QUEUE_CAPACITY", default_value_t = 8)]
     pub queue_capacity: usize,
     #[arg(long, env = "SPARKPLUG_MAX_PREFILL_ROWS", default_value_t = 8192)]
@@ -192,6 +223,25 @@ pub struct ServeArgs {
     /// Leave Nagle's algorithm on for accepted sockets (TCP_NODELAY is on by default).
     #[arg(long, env = "SPARKPLUG_NO_TCP_NODELAY")]
     pub no_tcp_nodelay: bool,
+    /// Applied when a request omits `temperature` (model card: 1.0).
+    #[arg(long, env = "SPARKPLUG_DEFAULT_TEMPERATURE", default_value_t = 1.0)]
+    pub default_temperature: f32,
+    #[arg(long, env = "SPARKPLUG_DEFAULT_TOP_P", default_value_t = 1.0)]
+    pub default_top_p: f32,
+    #[arg(long, env = "SPARKPLUG_DEFAULT_MIN_P", default_value_t = 0.005)]
+    pub default_min_p: f32,
+    /// Rendered into the model settings of a request that sets no `reasoning_effort`.
+    #[arg(long, env = "SPARKPLUG_DEFAULT_REASONING_EFFORT", default_value = "high")]
+    pub default_reasoning_effort: ReasoningEffortArg,
+    /// The response field of reasoning text.
+    #[arg(long, env = "SPARKPLUG_REASONING_FIELD", default_value = "reasoning")]
+    pub reasoning_field: ReasoningFieldArg,
+    /// One SSE chunk per step, or one per token.
+    #[arg(long, env = "SPARKPLUG_STREAM_GRANULARITY", default_value = "step")]
+    pub stream_granularity: StreamGranularityArg,
+    /// Reject unknown request fields instead of ignoring them.
+    #[arg(long, env = "SPARKPLUG_STRICT_REQUESTS")]
+    pub strict_requests: bool,
     #[command(flatten)]
     pub engine: EngineArgs,
 }
@@ -381,6 +431,24 @@ pub struct ConvertArgs {
 }
 
 /// A byte count with an optional `KiB`, `MiB` or `GiB` suffix.
+/// `--anchor-interval`: a multiple of 64 (0 disables anchors).
+fn parse_anchor_interval(s: &str) -> Result<u32, String> {
+    let n: u32 = s.parse().map_err(|e| format!("{e}"))?;
+    if n % 64 != 0 {
+        return Err(format!("{n} is not a multiple of 64"));
+    }
+    Ok(n)
+}
+
+/// `--fork-threshold`: a fraction in [0, 1].
+fn parse_fraction(s: &str) -> Result<f32, String> {
+    let f: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    if !(0.0..=1.0).contains(&f) {
+        return Err(format!("{f} is not in [0, 1]"));
+    }
+    Ok(f)
+}
+
 pub fn parse_size(s: &str) -> Result<u64, String> {
     let s = s.trim();
     let (num, mul) =

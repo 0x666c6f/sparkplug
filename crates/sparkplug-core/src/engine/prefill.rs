@@ -6,11 +6,19 @@ use crate::ids::Position;
 pub const DEFAULT_PREFILL_CHUNK_ROWS: u32 = 8_192;
 
 /// The `(start, len)` of each pass covering `[start, end)`.
+#[cfg(test)]
 pub(crate) fn passes(start: Position, end: Position, max_rows: u32) -> Vec<(Position, u32)> {
+    passes_with(start, end, max_rows, |_, rows| rows)
+}
+
+/// The `(start, len)` of each pass covering `[start, end)`. `rows_of(start, max)` may shorten a
+/// pass (`StatePool::prefill_pass_rows`: no more checkpoints per pass than staging records).
+pub(crate) fn passes_with(start: Position, end: Position, max_rows: u32, rows_of: impl Fn(Position, u32) -> u32) -> Vec<(Position, u32)> {
     let mut out = vec![];
     let mut s = start;
     while s < end {
-        let len = (end - s).min(max_rows as Position) as u32;
+        let max = (end - s).min(max_rows.max(1) as Position) as u32;
+        let len = rows_of(s, max).clamp(1, max);
         out.push((s, len));
         s += len as Position;
     }
@@ -26,6 +34,14 @@ mod tests {
         assert_eq!(passes(0, 10, 4), vec![(0, 4), (4, 4), (8, 2)]);
         assert_eq!(passes(64, 65, 8192), vec![(64, 1)]);
         assert!(passes(5, 5, 8).is_empty());
+    }
+
+    #[test]
+    fn a_pool_may_end_a_pass_early() {
+        // Passes end at 256-token boundaries when the pool asks for it; a zero is not a pass.
+        let rows = |s: Position, max: u32| ((s / 256 + 1) * 256 - s).min(max as Position) as u32;
+        assert_eq!(passes_with(100, 700, 512, rows), vec![(100, 156), (256, 256), (512, 188)]);
+        assert_eq!(passes_with(0, 3, 8, |_, _| 0), vec![(0, 1), (1, 1), (2, 1)]);
     }
 
     #[test]

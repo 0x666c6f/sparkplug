@@ -770,6 +770,8 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
         max_concurrency: mc,
         checkpoint_budget: a.checkpoint_budget,
         turn_keep: 8,
+        anchor_interval: 4096,
+        fork_threshold: 0.5,
         queue_capacity: QUEUE_CAPACITY,
         max_prefill_rows: 8192,
         profile: false,

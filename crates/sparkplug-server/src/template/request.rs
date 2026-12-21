@@ -10,7 +10,7 @@
 //! 4. `reasoning_effort`, `tool_choice` and `response_format` are checked.
 //!
 //! Unknown fields are ignored, as `from_openai` ignores them. Three points differ from it on purpose
-//! and are listed in `docs/TTOK_LONGCTX_NOTES.md`: a message-level `"prefix": true` is honoured
+//! and are listed in `docs/M3_SERVER_NOTES.md` §3.3: a message-level `"prefix": true` is honoured
 //! (API_AND_CLI.md §6.4; `from_openai` drops it, the native model reads it); image and audio parts are
 //! refused as [`ErrorKind::Unsupported`] (the model is served text-only); booleans must be JSON
 //! booleans (pydantic also takes `1` and `"true"`).

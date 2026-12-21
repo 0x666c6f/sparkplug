@@ -43,6 +43,12 @@ pub struct RigOptions {
     pub pause_on: Option<CallFilter>,
     pub fail_on: Option<CallFilter>,
     pub after: Option<AfterLaunch>,
+    /// The prefix cache: `PoolConfig::checkpoint_budget` (bytes), `turn_keep`, and the pool's
+    /// anchor spacing and in-place/fork threshold.
+    pub checkpoint_budget: u64,
+    pub turn_keep: u32,
+    pub anchor_interval: u32,
+    pub fork_threshold: f32,
 }
 
 impl Default for RigOptions {
@@ -59,6 +65,10 @@ impl Default for RigOptions {
             pause_on: None,
             fail_on: None,
             after: None,
+            checkpoint_budget: 64 << 20,
+            turn_keep: 8,
+            anchor_interval: 4_096,
+            fork_threshold: 0.5,
         }
     }
 }
@@ -82,8 +92,8 @@ pub fn rig_with(o: RigOptions) -> Rig {
     let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
     let geom = arch.state_geometry();
     let mut shared = SharedBackend::new();
-    let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: 64 << 20, turn_keep: 8 };
-    let pool = SharedPool::new(HostStatePool::new(geom, pool_cfg, &mut shared).unwrap());
+    let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
+    let pool = SharedPool::new(HostStatePool::new(geom, pool_cfg, &mut shared).unwrap().with_policy(o.anchor_interval, o.fork_threshold));
     let mut ib = InterposedBackend::new(shared.clone());
     if let Some(f) = o.pause_on {
         ib = ib.pause_on(f);

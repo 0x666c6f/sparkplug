@@ -151,21 +151,22 @@ fn clients_that_go_away_leave_the_server_whole() {
     for c in clients {
         c.join().unwrap();
     }
-    // Still serving, nothing left active or queued, nothing counted as failed.
+    // Still serving, nothing left active or queued, nothing counted as failed. A request whose
+    // client left may still be on its way from its connection to the engine when the last client
+    // thread returns, so idle is what the server settles into, not what one scrape shows.
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let metrics = loop {
         let (status, health) = srv.get("/healthz");
         assert_eq!(status, 200, "{health}");
-        if health.contains("\"active\":0") && health.contains("\"queue_depth\":0") {
-            break;
+        let metrics = srv.get("/metrics").1;
+        let idle = health.contains("\"active\":0") && health.contains("\"queue_depth\":0");
+        if idle && metric(&metrics, "sparkplug_engine_state{state=\"ready\"}") == Some(1.0) && metric(&metrics, "sparkplug_active_requests") == Some(0.0) {
+            break metrics;
         }
-        assert!(Instant::now() < deadline, "requests left behind: {health}");
+        assert!(Instant::now() < deadline, "requests left behind: {health}\n{metrics}");
         std::thread::sleep(Duration::from_millis(20));
-    }
-    let metrics = srv.get("/metrics").1;
+    };
     assert_eq!(metric(&metrics, "sparkplug_requests_total{outcome=\"failed\"}"), Some(0.0), "{metrics}");
-    assert_eq!(metric(&metrics, "sparkplug_engine_state{state=\"ready\"}"), Some(1.0), "{metrics}");
-    assert_eq!(metric(&metrics, "sparkplug_active_requests"), Some(0.0), "{metrics}");
     // And it still drains cleanly.
     srv.signal(SIGTERM);
     assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "{}", srv.log.join("\n"));
@@ -174,13 +175,16 @@ fn clients_that_go_away_leave_the_server_whole() {
 
 #[test]
 fn the_start_up_switches_each_do_what_they_say() {
-    // --warmup: one decode step before ready, counted in its own stage and as a request.
+    // --warmup: one decode step before ready, counted in its own stage and in the engine's token
+    // counters. It is not a chat request: `requests_total` counts those, by how the client saw
+    // them end.
     let warm = Server::start(&["--warmup"]);
     let metrics = warm.get("/metrics").1;
-    assert_eq!(metric(&metrics, "sparkplug_requests_total{outcome=\"completed\"}"), Some(1.0), "{metrics}");
+    assert_eq!(metric(&metrics, "sparkplug_generation_tokens_total"), Some(1.0), "{metrics}");
+    assert_eq!(metric(&metrics, "sparkplug_requests_total{outcome=\"length\"}"), Some(0.0), "{metrics}");
     let cold = Server::start(&[]);
     let cold_metrics = cold.get("/metrics").1;
-    assert_eq!(metric(&cold_metrics, "sparkplug_requests_total{outcome=\"completed\"}"), Some(0.0));
+    assert_eq!(metric(&cold_metrics, "sparkplug_generation_tokens_total"), Some(0.0), "{cold_metrics}");
     assert!(metric(&metrics, "sparkplug_cold_start_seconds{stage=\"warmup\"}").unwrap() > 0.0);
     // --serial-start prepares the artifact after the backend instead of beside it: the same server.
     let serial = Server::start(&["--serial-start"]);

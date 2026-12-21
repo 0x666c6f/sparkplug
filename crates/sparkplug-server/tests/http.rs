@@ -1,66 +1,41 @@
-//! The HTTP surface (API_AND_CLI.md §6) against a real engine on the tiny fixture.
-use std::sync::{Arc, OnceLock};
+//! The HTTP surface around chat completions (API_AND_CLI.md §6.6–§6.9) against a real engine on
+//! the tiny fixture: `/healthz`, `/v1/models`, `/metrics`, authentication, the error format.
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use common::*;
 use serde_json::Value;
-use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, RouterConfig};
-use sparkplug_core::ids::RecipeId;
-use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
-use sparkplug_format::MemStore;
-use sparkplug_server::{router, AppState, ServerConfig};
-use tower::ServiceExt;
-
-fn artifact() -> &'static [u8] {
-    static A: OnceLock<Vec<u8>> = OnceLock::new();
-    A.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let (_, r) = sparkplug_format::fixture::build_artifact(dir.path(), 7, RecipeId::W25_INT4_MXFP8).unwrap();
-        std::fs::read(r.output).unwrap()
-    })
-}
+use sparkplug_core::Health;
+use sparkplug_server::{AppState, ServerConfig};
 
 fn app(api_key: Option<&str>) -> axum::Router {
-    let store = Arc::new(MemStore::from_bytes(artifact()).unwrap());
-    let arch = sparkplug_models::arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
-    let mut backend = ReferenceBackend::new();
-    let pool =
-        HostStatePool::new(arch.state_geometry(), PoolConfig { slots: 1, capacity_tokens: 1024, checkpoint_budget: 1 << 20, turn_keep: 4 }, &mut backend)
-            .unwrap();
-    let cfg = EngineConfig { max_context: 1024, ..Default::default() };
-    let engine = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(backend), pool: Box::new(pool) }).unwrap();
-    let sc = ServerConfig {
-        served_model_names: vec!["spark".into(), "nemochonk-nano".into()],
-        api_key: api_key.map(Into::into),
-        artifact_uuid: "3f9a1c2e".into(),
-        max_body_bytes: 4096,
-        ..Default::default()
-    };
-    router(AppState::new(Arc::new(engine), sc))
+    let cfg = ServerConfig { api_key: api_key.map(Into::into), artifact_uuid: "3f9a1c2e".into(), max_body_bytes: 4096, ..server_config() };
+    real(cfg, EngineOptions::default()).app
 }
 
-async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, Vec<(String, String)>, String) {
-    let r = app.clone().oneshot(req).await.unwrap();
-    let status = r.status();
-    let headers = r.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
-    let body = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    (status, headers, body)
+/// Waits for the engine thread to go back to `Ready` after its last request (it does so right
+/// after sending the last event).
+async fn idle(rig: &Rig) {
+    for _ in 0..5_000 {
+        if rig.engine.health() == Health::Ready {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("the engine never went back to Ready");
 }
 
-fn get(path: &str) -> Request<Body> {
-    Request::get(path).body(Body::empty()).unwrap()
+/// A prompt long enough to leave 64-token checkpoints behind.
+fn long_text() -> String {
+    "The quick brown fox jumps over the lazy dog. ".repeat(12)
 }
 
-fn chat(body: &str) -> Request<Body> {
-    Request::post("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
-}
-
-fn error_code(body: &str) -> String {
-    let v: Value = serde_json::from_str(body).unwrap();
-    assert!(v["error"]["message"].is_string() && v["error"]["type"].is_string(), "{body}");
-    v["error"]["code"].as_str().unwrap().to_string()
+fn code(body: &str) -> String {
+    error_code(&serde_json::from_str(body).unwrap())
 }
 
 #[tokio::test]
@@ -72,9 +47,45 @@ async fn healthz_reports_ready_with_queue_depth() {
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["status"], "ready");
         assert_eq!(v["state"], "Ready");
-        assert_eq!(v["queue_depth"], 0);
+        assert_eq!((v["queue_depth"].as_u64(), v["active"].as_u64(), v["max_concurrency"].as_u64()), (Some(0), Some(0), Some(2)));
         assert!(v["uptime_s"].as_f64().unwrap() >= 0.0);
     }
+}
+
+/// §6.9: a device fault ends the request it happened in with 500 `device_fault` and fails the
+/// engine; `/healthz` answers 503 from then on, and so does every later request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_fault_fails_the_request_and_then_the_health_check() {
+    let ask = r#"{"model": "spark", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "temperature": 0}"#;
+    // The first decode step fails: the first token (sampled from the prefill) was already out.
+    let rig = real(server_config(), EngineOptions { fail_on: Some(decode_start()), ..Default::default() });
+    let (status, v) = rig.post(ask).await;
+    assert_eq!((status, error_code(&v).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"), "{v}");
+    assert_eq!(v["error"]["type"], "server_error");
+    let (status, _, body) = call(&rig.app, get("/healthz")).await;
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((status, health["status"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("failed")), "{body}");
+    assert!(health["error"].is_string());
+    let (status, v) = rig.post(ask).await;
+    assert_eq!((status, error_code(&v).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"), "a failed engine takes no request: {v}");
+    let m = rig.metrics().await;
+    for line in [
+        "sparkplug_engine_state{state=\"failed\"} 1\n",
+        "sparkplug_engine_state{state=\"ready\"} 0\n",
+        "sparkplug_requests_total{outcome=\"failed\"} 1\n",
+        "sparkplug_device_errors_total 1\n",
+    ] {
+        assert!(m.contains(line), "missing {line:?} in\n{m}");
+    }
+
+    // In a stream the fault arrives after the first chunks: an error event, and no [DONE].
+    let rig = real(server_config(), EngineOptions { fail_on: Some(decode_start()), ..Default::default() });
+    let events = rig.stream(&ask.replace("\"max_tokens\"", "\"stream\": true, \"max_tokens\"")).await;
+    assert!(!events.contains(&SseEvent::Done), "{events:?}");
+    let SseEvent::Data(first) = &events[0] else { panic!("{events:?}") };
+    assert_eq!(first["choices"][0]["delta"]["role"], "assistant");
+    let SseEvent::Data(last) = events.last().unwrap() else { panic!("{events:?}") };
+    assert_eq!(error_code(last), "device_fault");
 }
 
 #[tokio::test]
@@ -85,24 +96,12 @@ async fn models_lists_every_served_name_for_the_same_artifact() {
     assert_eq!(v["object"], "list");
     let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["spark", "nemochonk-nano"]);
-    let m = &v["data"][0];
-    assert_eq!((m["object"].as_str(), m["owned_by"].as_str(), m["max_model_len"].as_u64()), (Some("model"), Some("sparkplug"), Some(1024)));
-    assert_eq!(m["x_sparkplug"]["arch"], "tiny_fixture");
-    assert_eq!(m["x_sparkplug"]["recipe"], "w25-int4-mxfp8");
-    assert_eq!(m["x_sparkplug"]["artifact_uuid"], "3f9a1c2e");
-}
-
-#[tokio::test]
-async fn metrics_are_prometheus_text_with_the_sparkplug_prefix() {
-    let (s, h, body) = call(&app(None), get("/metrics")).await;
-    assert_eq!(s, StatusCode::OK);
-    assert!(h.iter().any(|(k, v)| k == "content-type" && v.starts_with("text/plain; version=0.0.4")));
-    assert!(body.contains("sparkplug_engine_state{state=\"ready\"} 1\n"), "{body}");
-    assert!(body.contains("sparkplug_engine_state{state=\"failed\"} 0\n"));
-    assert!(body.contains("sparkplug_queue_depth 0\n"));
-    assert!(body.contains("# TYPE sparkplug_requests_total counter\n"));
-    for line in body.lines().filter(|l| !l.starts_with('#')) {
-        assert!(line.starts_with("sparkplug_"), "{line}");
+    for m in v["data"].as_array().unwrap() {
+        assert_eq!((m["object"].as_str(), m["owned_by"].as_str(), m["max_model_len"].as_u64()), (Some("model"), Some("sparkplug"), Some(1024)));
+        assert!(m["created"].as_u64().unwrap() > 1_700_000_000);
+        let x = &m["x_sparkplug"];
+        assert_eq!((x["arch"].as_str(), x["recipe"].as_str(), x["artifact_uuid"].as_str()), (Some("tiny_fixture"), Some("w25-int4-mxfp8"), Some("3f9a1c2e")));
+        assert_eq!((x["mtp_k"].as_u64(), x["residency"].as_str(), x["max_concurrency"].as_u64()), (Some(0), Some("host"), Some(2)));
     }
 }
 
@@ -110,71 +109,187 @@ async fn metrics_are_prometheus_text_with_the_sparkplug_prefix() {
 async fn api_key_guards_the_api_but_not_health_or_metrics() {
     let app = app(Some("s3cret"));
     let (s, _, body) = call(&app, get("/v1/models")).await;
-    assert_eq!((s, error_code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"));
+    assert_eq!((s, code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["type"], "authentication_error");
     let wrong = Request::get("/v1/models").header("authorization", "Bearer nope").body(Body::empty()).unwrap();
     assert_eq!(call(&app, wrong).await.0, StatusCode::UNAUTHORIZED);
+    let basic = Request::get("/v1/models").header("authorization", "Basic s3cret").body(Body::empty()).unwrap();
+    assert_eq!(call(&app, basic).await.0, StatusCode::UNAUTHORIZED);
     let right = Request::get("/v1/models").header("authorization", "Bearer s3cret").body(Body::empty()).unwrap();
     assert_eq!(call(&app, right).await.0, StatusCode::OK);
     assert_eq!(call(&app, get("/healthz")).await.0, StatusCode::OK);
+    assert_eq!(call(&app, get("/health")).await.0, StatusCode::OK);
     assert_eq!(call(&app, get("/metrics")).await.0, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn chat_requests_are_validated_with_openai_error_codes() {
-    let app = app(None);
-    let cases = [
-        ("{not json", StatusCode::BAD_REQUEST, "invalid_json"),
-        (r#"{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}"#, StatusCode::NOT_FOUND, "model_not_found"),
-        (r#"{"model":"spark","messages":[{"role":"user","content":"hi"}],"n":2}"#, StatusCode::BAD_REQUEST, "n_not_supported"),
-        (
-            r#"{"model":"spark","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}"#,
-            StatusCode::BAD_REQUEST,
-            "unsupported_content",
-        ),
-        (
-            r#"{"model":"spark","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#,
-            StatusCode::BAD_REQUEST,
-            "unsupported_parameter",
-        ),
-        (r#"{"model":"spark","messages":[{"role":"user","content":"hi"}],"temperature":3}"#, StatusCode::BAD_REQUEST, "invalid_value"),
-        (r#"{"model":"spark"}"#, StatusCode::BAD_REQUEST, "invalid_value"),
-        (r#"{"model":"spark","messages":[{"role":"user","content":"hi"}]}"#, StatusCode::NOT_IMPLEMENTED, "not_implemented"),
-    ];
-    for (body, status, code) in cases {
-        let (s, _, out) = call(&app, chat(body)).await;
-        assert_eq!((s, error_code(&out)), (status, code.to_string()), "{body}");
-    }
+    // Chat completions are guarded like the model list, before the body is looked at.
+    let (s, _, body) = call(&app, chat("{not json")).await;
+    assert_eq!((s, code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"));
+    let authorised = Request::post("/v1/chat/completions").header("authorization", "Bearer s3cret").body(Body::from("{not json")).unwrap();
+    let (s, _, body) = call(&app, authorised).await;
+    assert_eq!((s, code(&body).as_str()), (StatusCode::BAD_REQUEST, "invalid_json"));
 }
 
 #[tokio::test]
 async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     let app = app(None);
-    let (s, _, body) = call(&app, get("/v1/completions")).await;
-    assert_eq!((s, error_code(&body).as_str()), (StatusCode::NOT_FOUND, "not_found"));
+    for path in ["/v1/completions", "/v1/embeddings", "/v1/responses", "/v1/messages", "/tokenize", "/"] {
+        let (s, _, body) = call(&app, get(path)).await;
+        assert_eq!((s, code(&body).as_str()), (StatusCode::NOT_FOUND, "not_found"), "{path}");
+    }
     let big = format!(r#"{{"model":"spark","messages":[{{"role":"user","content":"{}"}}]}}"#, "x".repeat(8192));
     let (s, _, body) = call(&app, chat(&big)).await;
-    assert_eq!((s, error_code(&body).as_str()), (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"));
+    assert_eq!((s, code(&body).as_str()), (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((v["error"]["type"].as_str(), v["error"]["message"].as_str()), (Some("invalid_request_error"), Some("the body exceeds 4096 bytes")));
+}
+
+/// §6.8, series by series: what this build exposes, with its type. The series a CPU-only build
+/// cannot produce are listed in docs/M3_SERVER_NOTES.md and must stay absent rather than be
+/// reported as zeros.
+#[tokio::test]
+async fn metrics_expose_the_series_of_the_contract() {
+    let rig = real(server_config(), EngineOptions::default());
+    // Some traffic, so that every series has a sample to show.
+    let request =
+        format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "{}"}}], "max_tokens": 8, "temperature": 0, "stream": true}}"#, long_text());
+    rig.stream(&request).await;
+    rig.stream(&request).await;
+    idle(&rig).await;
+    let body = rig.metrics().await;
+    let present = [
+        ("build_info", "gauge"),
+        ("engine_state", "gauge"),
+        ("state_bytes", "gauge"),
+        ("slots_leased", "gauge"),
+        ("unified_memory_bytes", "gauge"),
+        ("checkpoints", "gauge"),
+        ("requests_total", "counter"),
+        ("queue_depth", "gauge"),
+        ("active_requests", "gauge"),
+        ("max_concurrency", "gauge"),
+        ("batch_size", "histogram"),
+        ("queue_wait_seconds", "histogram"),
+        ("restore_seconds", "histogram"),
+        ("prefill_chunk_seconds", "histogram"),
+        ("prefill_seconds", "histogram"),
+        ("requests_by_mode_total", "counter"),
+        ("telemetry_enabled", "gauge"),
+        ("telemetry_spans_total", "counter"),
+        ("telemetry_records_dropped_total", "counter"),
+        ("http_connections_total", "counter"),
+        ("http_connections_nodelay_total", "counter"),
+        ("prompt_tokens_total", "counter"),
+        ("prompt_tokens_cached_total", "counter"),
+        ("generation_tokens_total", "counter"),
+        ("ttft_seconds", "histogram"),
+        ("itl_seconds", "histogram"),
+        ("tpot_seconds", "histogram"),
+        ("sse_event_gap_seconds", "histogram"),
+        ("request_seconds", "histogram"),
+        ("decode_step_seconds", "histogram"),
+        ("batch_step_seconds", "histogram"),
+        ("decode_tokens_per_second", "gauge"),
+        ("prefill_tokens_per_second", "gauge"),
+        ("mtp_drafted_total", "counter"),
+        ("mtp_accepted_total", "counter"),
+        ("mean_accepted_tokens", "gauge"),
+        ("head_rescore_candidates_total", "counter"),
+        ("sampler_steps_total", "counter"),
+        ("head_steps_total", "counter"),
+        ("head_screen_fallback_total", "counter"),
+        ("head_audits_total", "counter"),
+        ("head_audit_disagreements_total", "counter"),
+        ("prefix_cache_lookups_total", "counter"),
+        ("prefix_cache_hit_ratio", "gauge"),
+        ("prefix_cache_token_hit_ratio", "gauge"),
+        ("prefix_cache_restored_tokens_total", "counter"),
+        ("prefix_cache_recomputed_tokens_total", "counter"),
+        ("tool_call_invalid_json_total", "counter"),
+        ("device_errors_total", "counter"),
+    ];
+    for (name, kind) in present {
+        assert!(body.contains(&format!("# TYPE sparkplug_{name} {kind}\n")), "missing {name} ({kind}) in\n{body}");
+        assert_eq!(body.matches(&format!("# TYPE sparkplug_{name} ")).count(), 1, "{name} is declared once");
+        assert!(body.contains(&format!("# HELP sparkplug_{name} ")), "{name} has no HELP");
+    }
+    // Owed by other work (the router counters of the CUDA path), or set by the binary that
+    // embeds the server (the cold-start timeline and the weight bytes of `sparkplug serve`): not
+    // faked here.
+    for name in ["cold_start_seconds", "weights_bytes", "router_routes_total", "router_rows_total"] {
+        assert!(!body.contains(&format!("sparkplug_{name}")), "{name} appeared: move it to the list above");
+    }
+    // Labels of the contract.
+    for line in [
+        "sparkplug_engine_state{state=\"ready\"} 1\n",
+        "sparkplug_engine_state{state=\"failed\"} 0\n",
+        "sparkplug_requests_total{outcome=\"stop\"} ",
+        "sparkplug_requests_total{outcome=\"length\"} ",
+        "sparkplug_requests_total{outcome=\"tool_calls\"} 0\n",
+        "sparkplug_requests_total{outcome=\"cancelled\"} 0\n",
+        "sparkplug_requests_total{outcome=\"rejected\"} 0\n",
+        "sparkplug_requests_total{outcome=\"failed\"} 0\n",
+        "sparkplug_checkpoints{kind=\"tail\"} ",
+        "sparkplug_checkpoints{kind=\"turn\"} ",
+        "sparkplug_checkpoints{kind=\"anchor\"} ",
+        "sparkplug_state_bytes{kind=\"kv_used\"} ",
+        "sparkplug_state_bytes{kind=\"checkpoints\"} ",
+        "sparkplug_sampler_steps_total{site=\"graph\"} ",
+        "sparkplug_sampler_steps_total{site=\"host\"} ",
+        "sparkplug_prefix_cache_lookups_total{result=\"miss\"} 1\n",
+        "sparkplug_prefix_cache_lookups_total{result=\"repeat\"} 1\n",
+        "sparkplug_ttft_seconds_bucket{cache=\"repeat\",le=\"0.234\"} ",
+        "sparkplug_requests_by_mode_total{mode=\"lossless_k0\"} 2\n",
+        "sparkplug_mtp_drafted_total{position=\"0\"} ",
+        "sparkplug_telemetry_enabled 1\n",
+        "sparkplug_queue_depth 0\n",
+        "sparkplug_active_requests 0\n",
+        "sparkplug_max_concurrency 2\n",
+        "sparkplug_request_seconds_count 2\n",
+        "sparkplug_itl_seconds_bucket{le=\"0.0005\"} ",
+        "sparkplug_decode_step_seconds_bucket{le=\"0.0001\"} ",
+        "sparkplug_device_errors_total 0\n",
+    ] {
+        assert!(body.contains(line), "missing {line:?} in\n{body}");
+    }
+    let build = body.lines().find(|l| l.starts_with("sparkplug_build_info{")).unwrap();
+    for label in ["version=\"", "git_sha=\"", "arch=\"tiny_fixture\"", "recipe=\"w25-int4-mxfp8\"", "artifact_uuid=\"3f9a1c2e77aa4b1c\""] {
+        assert!(build.contains(label), "{build}");
+    }
+    assert!(build.ends_with(" 1"), "{build}");
+    // Format 0.0.4: every sample is `sparkplug_<name>[{labels}] <value>`, and its value is a number.
+    for line in body.lines().filter(|l| !l.starts_with('#')) {
+        let (name, value) = line.rsplit_once(' ').unwrap_or_else(|| panic!("{line}"));
+        assert!(name.starts_with("sparkplug_"), "{line}");
+        assert!(value.parse::<f64>().is_ok(), "{line}");
+    }
 }
 
 #[tokio::test]
-async fn metrics_include_default_on_telemetry_with_sub_ms_buckets() {
-    let (_, _, body) = call(&app(None), get("/metrics")).await;
-    for needle in [
-        "sparkplug_telemetry_enabled 1\n",
-        "# TYPE sparkplug_itl_seconds histogram\n",
-        "sparkplug_itl_seconds_bucket{le=\"0.0005\"} 0\n",
-        "sparkplug_decode_step_seconds_bucket{le=\"0.0001\"} 0\n",
-        "# TYPE sparkplug_sse_event_gap_seconds histogram\n",
-        "sparkplug_requests_by_mode_total{mode=\"lossless_k0\"} 0\n",
-        "sparkplug_requests_by_mode_total{mode=\"speculative\"} 0\n",
-        "sparkplug_requests_by_mode_total{mode=\"lossy\"} 0\n",
-        "sparkplug_http_connections_total",
-    ] {
-        assert!(body.contains(needle), "missing {needle:?} in\n{body}");
-    }
-    for line in body.lines().filter(|l| !l.starts_with('#')) {
-        assert!(line.starts_with("sparkplug_"), "{line}");
-    }
+async fn metrics_follow_the_tokens_and_the_prefix_cache() {
+    let rig = real(server_config(), EngineOptions::default());
+    let value = |body: &str, series: &str| -> f64 {
+        let line = body.lines().find(|l| l.starts_with(series) && l[series.len()..].starts_with(' ')).unwrap_or_else(|| panic!("no {series} in\n{body}"));
+        line[series.len() + 1..].parse().unwrap()
+    };
+    let text = long_text();
+    let ask = |extra: &str| format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "{text}{extra}"}}], "max_tokens": 6, "temperature": 0}}"#);
+    let first = rig.complete(&ask("")).await;
+    let second = rig.complete(&ask(" And then?")).await;
+    let usage = |v: &Value, path: &str| v["usage"][path].as_u64().unwrap();
+    let cached = second["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+    assert_eq!(first["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    assert!(cached >= 64 && cached % 64 == 0, "the second prompt shares a long prefix with the first: {cached}");
+    let m = rig.metrics().await;
+    let prompt = usage(&first, "prompt_tokens") + usage(&second, "prompt_tokens");
+    assert_eq!(value(&m, "sparkplug_prompt_tokens_total") as u64, prompt);
+    assert_eq!(value(&m, "sparkplug_prompt_tokens_cached_total") as u64, cached);
+    assert_eq!(value(&m, "sparkplug_prefix_cache_restored_tokens_total") as u64, cached);
+    assert_eq!(value(&m, "sparkplug_prefix_cache_recomputed_tokens_total") as u64, prompt - cached);
+    assert_eq!(value(&m, "sparkplug_generation_tokens_total") as u64, usage(&first, "completion_tokens") + usage(&second, "completion_tokens"));
+    assert_eq!(value(&m, "sparkplug_prefix_cache_lookups_total{result=\"continuation\"}"), 1.0);
+    assert!(value(&m, "sparkplug_prefill_tokens_per_second") > 0.0);
+    let kinds: f64 = ["tail", "turn", "anchor"].iter().map(|k| value(&m, &format!("sparkplug_checkpoints{{kind=\"{k}\"}}"))).sum();
+    assert!(kinds >= 1.0, "the conversation left checkpoints behind");
 }
 
 #[test]
@@ -186,18 +301,8 @@ fn tcp_nodelay_is_on_by_default() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_sockets_get_tcp_nodelay() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let store = Arc::new(MemStore::from_bytes(artifact()).unwrap());
-    let arch = sparkplug_models::arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
-    let mut backend = ReferenceBackend::new();
-    let pool =
-        HostStatePool::new(arch.state_geometry(), PoolConfig { slots: 1, capacity_tokens: 1024, checkpoint_budget: 1 << 20, turn_keep: 4 }, &mut backend)
-            .unwrap();
-    let engine = Engine::open(
-        EngineConfig { max_context: 1024, ..Default::default() },
-        EngineParts { arch, weights: store, backend: Box::new(backend), pool: Box::new(pool) },
-    )
-    .unwrap();
-    let state = AppState::new(Arc::new(engine), ServerConfig::default());
+    let (engine, tok, _) = engine(EngineOptions::default());
+    let state = AppState::new(engine, Arc::new(tok), ServerConfig::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();

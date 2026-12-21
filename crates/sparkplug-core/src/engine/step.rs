@@ -25,7 +25,7 @@ use smallvec::SmallVec;
 
 use super::batch::{mtp_k_for_batch, BatchPlan};
 use super::fifo::{Next, Queued};
-use super::prefill::passes;
+use super::prefill::passes_with;
 use super::*;
 use crate::arch::{BoundArch, ControlAddrs, Drafter, FirstToken, HeadMode, Limits, PrefillRows, ProgramOutputs, ScratchMap, StepPart, StepShape};
 use crate::backend::{Backend, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
@@ -89,6 +89,11 @@ pub(crate) fn engine_thread(cfg: EngineConfig, parts: EngineParts, sh: Arc<Share
         // Admission, in arrival order, while a slot is free. Blocks only when nothing is active.
         let mut fatal = None;
         while !closed && active.len() < runner.cap {
+            // Idle is Ready before the engine waits for work — also when the request just taken
+            // ended inside its admission (a client gone before its slot was leased).
+            if active.is_empty() && sh.health() == Health::Busy {
+                sh.set_health(Health::Ready);
+            }
             let next = if active.is_empty() { Some(sh.fifo.pop()) } else { sh.fifo.try_pop() };
             let q = match next {
                 None => break,
@@ -386,6 +391,7 @@ impl Runner {
             checkpoints: p.checkpoint_bytes,
             checkpoint_count: p.checkpoints as u64,
             slots_leased: p.slots_leased as u64,
+            checkpoint_kinds: [p.tail_checkpoints as u64, p.turn_checkpoints as u64, p.anchor_checkpoints as u64],
         });
     }
 
@@ -457,6 +463,8 @@ impl Runner {
         a.base = lease.ring_base;
         a.tr.shared_prefix = lease.shared_prefix;
         a.tr.cache = CacheOutcome::classify(restored, lease.shared_prefix, l);
+        // The tail recompute `[restore point, prompt end)`; the pool bounds the checkpoints per pass.
+        a.plan = passes_with(restored, l, self.cfg.max_prefill_rows, |start, max| self.pool.prefill_pass_rows(&lease, start, max));
         a.lease = Some(lease);
         a.usage.cached_tokens = restored as u32;
         sh.stat(|s| {
@@ -469,7 +477,6 @@ impl Runner {
         self.publish_state(sh);
         a.check(sh)?;
         a.state(sh, RequestState::Prefilling);
-        a.plan = passes(restored, l, self.cfg.max_prefill_rows);
         Ok(())
     }
 

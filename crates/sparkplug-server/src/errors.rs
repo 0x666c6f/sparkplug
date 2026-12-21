@@ -1,0 +1,158 @@
+//! Errors in the format of API_AND_CLI.md §6.9.
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+
+/// One row of the error table: HTTP status, `type`, `code`, and the offending field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub kind: &'static str,
+    pub code: &'static str,
+    pub message: String,
+    pub param: Option<String>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, kind: &'static str, code: &'static str, message: impl Into<String>) -> ApiError {
+        ApiError { status, kind, code, message: message.into(), param: None }
+    }
+
+    fn bad_request(code: &'static str, param: Option<&str>, message: impl Into<String>) -> ApiError {
+        ApiError { param: param.map(str::to_owned), ..ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", code, message) }
+    }
+
+    /// 400: the body is not JSON.
+    pub fn invalid_json(message: impl Into<String>) -> ApiError {
+        ApiError::bad_request("invalid_json", None, message)
+    }
+
+    /// 400: a field has the wrong type or range.
+    pub fn invalid_value(param: &str, message: impl Into<String>) -> ApiError {
+        ApiError::bad_request("invalid_value", Some(param), message)
+    }
+
+    /// 400: a field or a value this server does not implement.
+    pub fn unsupported_parameter(param: &str, message: impl Into<String>) -> ApiError {
+        ApiError::bad_request("unsupported_parameter", Some(param), message)
+    }
+
+    /// 400: an image, audio or file content part.
+    pub fn unsupported_content(param: &str, message: impl Into<String>) -> ApiError {
+        ApiError::bad_request("unsupported_content", Some(param), message)
+    }
+
+    /// 400: `n` other than 1.
+    pub fn n_not_supported() -> ApiError {
+        ApiError::bad_request("n_not_supported", Some("n"), "only n = 1 is supported")
+    }
+
+    /// 400: the rendered prompt does not leave room for one generated token.
+    pub fn context_length_exceeded(prompt_tokens: usize, max_context: u32) -> ApiError {
+        ApiError::bad_request("context_length_exceeded", Some("messages"), format!("prompt is {prompt_tokens} tokens; the context limit is {max_context}"))
+    }
+
+    /// 401.
+    pub fn invalid_api_key() -> ApiError {
+        ApiError::new(StatusCode::UNAUTHORIZED, "authentication_error", "invalid_api_key", "missing or invalid bearer token")
+    }
+
+    /// 404: `model` is not a served name.
+    pub fn model_not_found(model: &str, served: &[String]) -> ApiError {
+        ApiError {
+            param: Some("model".into()),
+            ..ApiError::new(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "model_not_found",
+                format!("model {model:?} is not served; served: {}", served.join(", ")),
+            )
+        }
+    }
+
+    /// 404: unknown path.
+    pub fn not_found() -> ApiError {
+        ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", "not_found", "unknown path")
+    }
+
+    /// 413.
+    pub fn request_too_large(limit: usize) -> ApiError {
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", "request_too_large", format!("the body exceeds {limit} bytes"))
+    }
+
+    /// 429, with `Retry-After: 1`.
+    pub fn queue_full() -> ApiError {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "queue_full", "the request queue is full; retry shortly")
+    }
+
+    /// 500: a bug.
+    pub fn internal(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal_error", message)
+    }
+
+    /// 500: a CUDA or numeric fault.
+    pub fn device_fault(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "device_fault", message)
+    }
+
+    /// 503: the engine is starting.
+    pub fn not_ready() -> ApiError {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", "not_ready", "the engine is starting")
+    }
+
+    /// 503: the engine is draining.
+    pub fn shutting_down() -> ApiError {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", "shutting_down", "the server is shutting down")
+    }
+
+    /// The `{"error": …}` body (also the payload of an SSE error event).
+    pub fn body(&self) -> Value {
+        json!({"error": {"message": self.message, "type": self.kind, "param": self.param, "code": self.code}})
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut r = (self.status, Json(self.body())).into_response();
+        if self.code == "queue_full" {
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_row_of_the_error_table_has_its_status_type_and_code() {
+        let rows: [(ApiError, u16, &str, &str); 14] = [
+            (ApiError::invalid_json("x"), 400, "invalid_request_error", "invalid_json"),
+            (ApiError::invalid_value("temperature", "x"), 400, "invalid_request_error", "invalid_value"),
+            (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
+            (ApiError::unsupported_content("messages[0].content[1]", "x"), 400, "invalid_request_error", "unsupported_content"),
+            (ApiError::n_not_supported(), 400, "invalid_request_error", "n_not_supported"),
+            (ApiError::context_length_exceeded(140_213, 131_072), 400, "invalid_request_error", "context_length_exceeded"),
+            (ApiError::invalid_api_key(), 401, "authentication_error", "invalid_api_key"),
+            (ApiError::model_not_found("gpt", &["a".into()]), 404, "invalid_request_error", "model_not_found"),
+            (ApiError::not_found(), 404, "invalid_request_error", "not_found"),
+            (ApiError::request_too_large(10), 413, "invalid_request_error", "request_too_large"),
+            (ApiError::queue_full(), 429, "rate_limit_error", "queue_full"),
+            (ApiError::internal("x"), 500, "server_error", "internal_error"),
+            (ApiError::device_fault("x"), 500, "server_error", "device_fault"),
+            (ApiError::not_ready(), 503, "server_error", "not_ready"),
+        ];
+        for (e, status, kind, code) in rows {
+            assert_eq!((e.status.as_u16(), e.kind, e.code), (status, kind, code));
+            assert_eq!(e.body()["error"]["code"], code);
+        }
+        assert_eq!(ApiError::shutting_down().status.as_u16(), 503);
+        let e = ApiError::context_length_exceeded(140_213, 131_072);
+        assert_eq!(e.body()["error"]["message"], "prompt is 140213 tokens; the context limit is 131072");
+        assert_eq!(e.body()["error"]["param"], "messages");
+        assert!(ApiError::queue_full().into_response().headers().get(header::RETRY_AFTER).is_some_and(|v| v == "1"));
+        assert!(ApiError::not_ready().into_response().headers().get(header::RETRY_AFTER).is_none());
+    }
+}

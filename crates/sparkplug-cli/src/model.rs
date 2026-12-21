@@ -37,6 +37,9 @@ pub struct PoolArgs {
     pub slots: u32,
     pub checkpoint_budget: u64,
     pub turn_keep: u32,
+    /// `--anchor-interval`, `--fork-threshold` (ARCHITECTURE.md §8).
+    pub anchor_interval: u32,
+    pub fork_threshold: f32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
     pub max_concurrency: u32,
@@ -48,12 +51,15 @@ pub struct PoolArgs {
 }
 
 impl PoolArgs {
-    /// One slot, one request at a time: `run` and the in-process single-stream suites.
+    /// One slot, one request at a time, the default cache policy: `run` and the in-process
+    /// single-stream suites.
     pub fn single() -> PoolArgs {
         PoolArgs {
             slots: 1,
             checkpoint_budget: 256 << 20,
             turn_keep: 8,
+            anchor_interval: 4096,
+            fork_threshold: 0.5,
             queue_capacity: 1,
             max_prefill_rows: 8192,
             max_concurrency: 1,
@@ -298,7 +304,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let max_context = max_context - max_context % 64;
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let t = Instant::now();
-    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?;
+    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
     st.add("state", t.elapsed().as_secs_f64());
     let ps = pool.stats();
     tracing::info!(stage = "state", elapsed_s = startup::since_process_start(), "state pool allocated");

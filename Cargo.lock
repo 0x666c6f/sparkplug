@@ -853,6 +853,7 @@ name = "sparkplug-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-core",
  "http-body-util",
  "serde",
  "serde_json",
@@ -863,6 +864,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -17,7 +17,7 @@
 //! with any [`Tokenizer`]. Every text segment is tokenised on its own, so a merge never crosses a
 //! control token or the boundary between two segments.
 //!
-//! Known, deliberate differences from the reference are listed in `docs/TTOK_LONGCTX_NOTES.md`.
+//! Known, deliberate differences from the reference are listed in `docs/M3_SERVER_NOTES.md` §3.3.
 mod normalize;
 pub mod pyjson;
 mod request;

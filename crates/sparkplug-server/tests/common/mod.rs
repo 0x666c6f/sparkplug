@@ -1,0 +1,464 @@
+//! The rig of the server's A-tests: a real engine on the tiny fixture (reference backend, CPU),
+//! the fixture's Tekken tokenizer, and — for tests that choose what the model says — a scripted
+//! token source behind the same HTTP layer.
+#![allow(dead_code)]
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use sparkplug_core::backend::{Backend, KernelCall};
+use sparkplug_core::engine::request::{TokenLogprobs, Usage};
+use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, RouterConfig, Timings};
+use sparkplug_core::ids::{RecipeId, TokenId};
+use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedBackend, ScriptedGeneration};
+use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
+use sparkplug_format::{MemStore, Tekken};
+use sparkplug_server::{router, AppState, ServerConfig, TokenSource};
+use tower::ServiceExt;
+
+/// The bytes of the tiny artifact, converted once per test binary.
+pub fn artifact() -> &'static [u8] {
+    static A: OnceLock<Vec<u8>> = OnceLock::new();
+    A.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, r) = sparkplug_format::fixture::build_artifact(dir.path(), 7, RecipeId::W25_INT4_MXFP8).unwrap();
+        std::fs::read(r.output).unwrap()
+    })
+}
+
+pub struct EngineOptions {
+    pub slots: u32,
+    pub max_context: u32,
+    pub max_concurrency: u32,
+    pub queue_capacity: usize,
+    pub pause_on: Option<CallFilter>,
+    pub fail_on: Option<CallFilter>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        EngineOptions { slots: 2, max_context: 1024, max_concurrency: 2, queue_capacity: 8, pause_on: None, fail_on: None }
+    }
+}
+
+/// A filter matching the first launch of each decode step (K01 reading the step control block).
+pub fn decode_start() -> CallFilter {
+    Box::new(|c: &KernelCall<'_>| matches!(c, KernelCall::EmbedGather(a) if a.ids == 0))
+}
+
+/// A filter matching the first launch of each prefill pass.
+pub fn prefill_start() -> CallFilter {
+    Box::new(|c: &KernelCall<'_>| matches!(c, KernelCall::EmbedGather(a) if a.ids != 0))
+}
+
+/// A tiny-fixture engine on the reference backend, its tokenizer, and the gate of `pause_on`.
+pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
+    let store = Arc::new(MemStore::from_bytes(artifact()).unwrap());
+    let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
+    let arch = sparkplug_models::arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+    let mut reference = ReferenceBackend::new();
+    let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: 8 << 20, turn_keep: 4 };
+    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, &mut reference).unwrap();
+    let mut backend = InterposedBackend::new(reference);
+    if let Some(f) = o.pause_on {
+        backend = backend.pause_on(f);
+    }
+    if let Some(f) = o.fail_on {
+        backend = backend.fail_on(f);
+    }
+    let gate = backend.gate.clone();
+    let backend: Box<dyn Backend> = Box::new(backend);
+    // K = 0 and the full head: these tests are about the HTTP contract of exact decode; the
+    // drafter and the screen have their own (sparkplug-models/tests).
+    let cfg = EngineConfig {
+        max_context: o.max_context,
+        max_concurrency: o.max_concurrency,
+        queue_capacity: o.queue_capacity,
+        default_k: 0,
+        head: HeadConfig { screen: false, ..Default::default() },
+        ..Default::default()
+    };
+    let engine = Engine::open(cfg, EngineParts { arch, weights: store, backend, pool: Box::new(pool) }).unwrap();
+    (Arc::new(engine), tokenizer, gate)
+}
+
+pub fn server_config() -> ServerConfig {
+    ServerConfig { served_model_names: vec!["spark".into(), "nemochonk-nano".into()], artifact_uuid: "3f9a1c2e77aa4b1c".into(), ..Default::default() }
+}
+
+/// What the scripted model says for one request.
+#[derive(Debug, Clone, Default)]
+pub struct Script {
+    /// The token ids of each step (one `Tokens` event each).
+    pub steps: Vec<Vec<TokenId>>,
+    /// Reported as restored from the prefix cache.
+    pub cached_tokens: u32,
+}
+
+/// A token source that plays scripts with the engine's rules: it stops after the EOS, at
+/// `max_new_tokens` (`length`), or when the script ends (`length`, as if the context were full).
+pub struct Scripted {
+    eos: TokenId,
+    vocab: u32,
+    scripts: Mutex<VecDeque<Script>>,
+    /// Every request submitted, in order.
+    pub requests: Mutex<Vec<GenerateRequest>>,
+    reject: Mutex<Option<Rejected>>,
+    manual: Mutex<bool>,
+    /// The feeding ends of generations submitted in manual mode.
+    pub held: Mutex<Vec<ScriptedGeneration>>,
+    next_id: AtomicU64,
+}
+
+impl Scripted {
+    pub fn new(eos: TokenId, vocab: u32) -> Scripted {
+        Scripted {
+            eos,
+            vocab,
+            scripts: Mutex::default(),
+            requests: Mutex::default(),
+            reject: Mutex::default(),
+            manual: Mutex::new(false),
+            held: Mutex::default(),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Queues the script of the next request.
+    pub fn script(&self, steps: Vec<Vec<TokenId>>) {
+        self.scripts.lock().unwrap().push_back(Script { steps, cached_tokens: 0 });
+    }
+
+    pub fn script_cached(&self, steps: Vec<Vec<TokenId>>, cached_tokens: u32) {
+        self.scripts.lock().unwrap().push_back(Script { steps, cached_tokens });
+    }
+
+    /// The next submission is refused.
+    pub fn reject_next(&self, r: Rejected) {
+        *self.reject.lock().unwrap() = Some(r);
+    }
+
+    /// From now on a submission plays nothing: the test feeds its events through `held`.
+    pub fn manual(&self) {
+        *self.manual.lock().unwrap() = true;
+    }
+
+    /// The request the server submitted last.
+    pub fn last(&self) -> GenerateRequest {
+        self.requests.lock().unwrap().last().cloned().expect("a request was submitted")
+    }
+
+    /// The feeding end of the `i`-th manual generation, once it was submitted.
+    pub async fn feed(&self, i: usize) -> tokio::sync::mpsc::Sender<Event> {
+        for _ in 0..2_000 {
+            if let Some(g) = self.held.lock().unwrap().get(i) {
+                return g.events.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("generation {i} was never submitted");
+    }
+
+    /// Waits until the consumer of the `i`-th manual generation cancelled it.
+    pub async fn cancelled(&self, i: usize) -> bool {
+        for _ in 0..2_000 {
+            if self.held.lock().unwrap().get(i).is_some_and(ScriptedGeneration::cancelled) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        false
+    }
+
+    /// The deterministic log-probabilities the script reports for the `index`-th emitted token.
+    pub fn logprob(index: u32) -> f32 {
+        -0.25 * (index + 1) as f32
+    }
+
+    fn play(&self, req: &GenerateRequest, script: &Script, feed: &ScriptedGeneration) {
+        let send = |e: Event| feed.events.try_send(e).expect("the script fits the channel");
+        let prompt_tokens = req.prompt.len() as u32;
+        send(Event::Started { prompt_tokens, cached_tokens: script.cached_tokens, queue_wait: Duration::ZERO });
+        let mut stops = req.stop_token_ids.to_vec();
+        if !req.ignore_eos {
+            stops.push(self.eos);
+        }
+        let (mut emitted, mut reason) = (0u32, FinishReason::Length);
+        'steps: for step in &script.steps {
+            let mut ids = vec![];
+            let mut logprobs = vec![];
+            let mut stop = false;
+            for &id in step {
+                if emitted == req.max_new_tokens {
+                    break;
+                }
+                ids.push(id);
+                if let Some(n) = req.logprobs {
+                    let lp = Scripted::logprob(emitted);
+                    let top = (0..n as u32).map(|j| ((id + j) % self.vocab, lp - j as f32)).collect();
+                    logprobs.push(TokenLogprobs { token: id, logprob: lp, top });
+                }
+                emitted += 1;
+                if stops.contains(&id) {
+                    stop = true;
+                    break;
+                }
+            }
+            if !ids.is_empty() {
+                send(Event::Tokens { ids: ids.into_iter().collect(), logprobs: req.logprobs.map(|_| logprobs) });
+            }
+            if stop {
+                reason = FinishReason::Stop;
+                break 'steps;
+            }
+            if emitted == req.max_new_tokens {
+                break 'steps;
+            }
+        }
+        let usage = Usage { prompt_tokens, completion_tokens: emitted, cached_tokens: script.cached_tokens };
+        send(Event::Finished { reason, usage, timings: Timings::default() });
+    }
+}
+
+impl TokenSource for Scripted {
+    fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
+        if let Some(r) = self.reject.lock().unwrap().take() {
+            return Err(r);
+        }
+        let (generation, feed) = scripted_generation(self.next_id.fetch_add(1, Ordering::SeqCst), 4096);
+        self.requests.lock().unwrap().push(req.clone());
+        if *self.manual.lock().unwrap() {
+            self.held.lock().unwrap().push(feed);
+        } else {
+            let script = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| Script { steps: vec![vec![self.eos]], cached_tokens: 0 });
+            self.play(&req, &script, &feed);
+        }
+        Ok(generation)
+    }
+}
+
+/// A server and what a test needs to talk to it and to look behind it.
+pub struct Rig {
+    pub app: axum::Router,
+    pub state: AppState,
+    pub engine: Arc<Engine>,
+    pub tok: Tekken,
+    pub source: Arc<Scripted>,
+    pub gate: Gate,
+}
+
+/// A server whose chat completions come from scripts.
+pub fn scripted(cfg: ServerConfig) -> Rig {
+    let (engine, tok, gate) = engine(EngineOptions::default());
+    let info = engine.info();
+    let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
+    let state = AppState::with_source(engine.clone(), source.clone(), Arc::new(tok.clone()), cfg);
+    Rig { app: router(state.clone()), state, engine, tok, source, gate }
+}
+
+/// A server over the real engine.
+pub fn real(cfg: ServerConfig, o: EngineOptions) -> Rig {
+    let cfg = ServerConfig { max_concurrency: o.max_concurrency, ..cfg };
+    let (engine, tok, gate) = engine(o);
+    let info = engine.info();
+    let state = AppState::new(engine.clone(), Arc::new(tok.clone()), cfg);
+    Rig { app: router(state.clone()), state, source: Arc::new(Scripted::new(info.eos, info.vocab_size)), engine, tok, gate }
+}
+
+impl Rig {
+    /// Token ids of a script: an item that names a special token is that token, anything else is
+    /// tokenised as text.
+    pub fn ids(&self, items: &[&str]) -> Vec<TokenId> {
+        let mut out = vec![];
+        for item in items {
+            match self.tok.special(item) {
+                Some(id) => out.push(id),
+                None => self.tok.encode(item, &mut out),
+            }
+        }
+        out
+    }
+
+    /// The token that is the single byte `b`.
+    pub fn byte(&self, b: u8) -> TokenId {
+        (0..self.tok.vocab_size()).find(|&id| self.tok.token_bytes(id) == [b]).unwrap_or_else(|| panic!("no token for byte {b:#04x}"))
+    }
+
+    /// One step per inner list.
+    pub fn steps(&self, steps: &[&[&str]]) -> Vec<Vec<TokenId>> {
+        steps.iter().map(|s| self.ids(s)).collect()
+    }
+
+    /// Queues a script: one step per inner list.
+    pub fn say(&self, steps: &[&[&str]]) {
+        self.source.script(self.steps(steps));
+    }
+
+    /// A prompt as the template writes it, from the same notation as scripts.
+    pub fn prompt(&self, items: &[&str]) -> Vec<TokenId> {
+        self.ids(items)
+    }
+
+    /// Token ids back to text, special tokens by name.
+    pub fn show(&self, ids: &[TokenId]) -> String {
+        let names = sparkplug_format::fixture::SPECIALS;
+        let mut out = String::new();
+        let mut d = self.tok.decode_stream();
+        for &id in ids {
+            if self.tok.is_special(id) {
+                out.push_str(&d.finish());
+                out.push_str(names[id as usize]);
+            } else {
+                out.push_str(&d.push(id));
+            }
+        }
+        out.push_str(&d.finish());
+        out
+    }
+
+    pub async fn post(&self, body: &str) -> (StatusCode, Value) {
+        let (status, _, text) = call(&self.app, chat(body)).await;
+        (status, serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}")))
+    }
+
+    /// A non-streaming completion that must succeed.
+    pub async fn complete(&self, body: &str) -> Value {
+        let (status, v) = self.post(body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        v
+    }
+
+    /// A streamed completion: the events of the whole stream.
+    pub async fn stream(&self, body: &str) -> Vec<SseEvent> {
+        let (status, headers, text) = call(&self.app, chat(body)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(headers.iter().any(|(k, v)| k == "content-type" && v == "text/event-stream; charset=utf-8"), "{headers:?}");
+        sse_events(&text)
+    }
+
+    pub async fn metrics(&self) -> String {
+        call(&self.app, get("/metrics")).await.2
+    }
+}
+
+pub async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, Vec<(String, String)>, String) {
+    let r = app.clone().oneshot(req).await.unwrap();
+    let status = r.status();
+    let headers = r.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
+    let body = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, headers, body)
+}
+
+pub fn get(path: &str) -> Request<Body> {
+    Request::get(path).body(Body::empty()).unwrap()
+}
+
+pub fn chat(body: &str) -> Request<Body> {
+    Request::post("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+}
+
+/// The `error.code` of an error body, after checking its shape (§6.9).
+pub fn error_code(v: &Value) -> String {
+    let e = &v["error"];
+    assert!(e["message"].is_string() && e["type"].is_string() && e.get("param").is_some(), "{v}");
+    assert_eq!(v.as_object().unwrap().len(), 1, "{v}");
+    e["code"].as_str().unwrap().to_string()
+}
+
+/// One frame of an SSE body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SseEvent {
+    Data(Value),
+    Done,
+    /// A comment line (`: keep-alive`).
+    Comment(String),
+}
+
+/// Parses an SSE body, checking the framing: every frame is `data: <json>` or a comment, ends
+/// with a blank line, and nothing is left over.
+pub fn sse_events(body: &str) -> Vec<SseEvent> {
+    assert!(body.is_empty() || body.ends_with("\n\n"), "the stream ends inside a frame: {body:?}");
+    body.split_terminator("\n\n")
+        .map(|frame| {
+            assert!(!frame.contains('\n'), "one line per frame: {frame:?}");
+            if let Some(comment) = frame.strip_prefix(':') {
+                SseEvent::Comment(comment.trim().to_string())
+            } else {
+                match frame.strip_prefix("data: ").unwrap_or_else(|| panic!("not a data frame: {frame:?}")) {
+                    "[DONE]" => SseEvent::Done,
+                    json => SseEvent::Data(serde_json::from_str(json).unwrap_or_else(|e| panic!("not JSON ({e}): {json}"))),
+                }
+            }
+        })
+        .collect()
+}
+
+/// The JSON events of a stream that ended properly with `[DONE]`.
+pub fn chunks_of(events: &[SseEvent]) -> Vec<Value> {
+    assert_eq!(events.last(), Some(&SseEvent::Done), "{events:?}");
+    let data: Vec<Value> = events
+        .iter()
+        .filter_map(|e| match e {
+            SseEvent::Data(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.iter().filter(|e| **e == SseEvent::Done).count(), 1);
+    data
+}
+
+/// What a stream delivered, put back together as a client would.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Assembled {
+    pub role: Option<String>,
+    pub content: String,
+    pub reasoning: String,
+    /// `(id, name, arguments)` by index.
+    pub tool_calls: Vec<(String, String, String)>,
+    pub finish_reason: Option<String>,
+    pub usage: Option<Value>,
+}
+
+pub fn assemble(chunks: &[Value]) -> Assembled {
+    let mut a = Assembled::default();
+    for c in chunks {
+        if let Some(u) = c.get("usage") {
+            assert_eq!(c["choices"].as_array().map(Vec::len), Some(0), "the usage chunk has no choices: {c}");
+            a.usage = Some(u.clone());
+            continue;
+        }
+        let choice = &c["choices"][0];
+        assert_eq!(choice["index"], 0);
+        let d = &choice["delta"];
+        if let Some(r) = d.get("role") {
+            a.role = Some(r.as_str().unwrap().to_string());
+        }
+        if let Some(t) = d.get("content").and_then(Value::as_str) {
+            a.content.push_str(t);
+        }
+        if let Some(t) = d.get("reasoning").and_then(Value::as_str) {
+            a.reasoning.push_str(t);
+        }
+        for call in d.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+            let i = call["index"].as_u64().unwrap() as usize;
+            if let Some(id) = call.get("id") {
+                assert_eq!(i, a.tool_calls.len(), "a call is announced once, in order: {c}");
+                assert_eq!(call["type"], "function");
+                a.tool_calls.push((id.as_str().unwrap().to_string(), call["function"]["name"].as_str().unwrap().to_string(), String::new()));
+            }
+            a.tool_calls[i].2.push_str(call["function"]["arguments"].as_str().unwrap());
+        }
+        if let Some(f) = choice["finish_reason"].as_str() {
+            assert!(a.finish_reason.is_none(), "one finish_reason per stream");
+            assert_eq!(d.as_object().map(|o| o.len()), Some(0), "the last chunk has an empty delta: {c}");
+            a.finish_reason = Some(f.to_string());
+        }
+    }
+    a
+}
