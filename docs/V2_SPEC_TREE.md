@@ -5,11 +5,18 @@ GB10, and how such a window is verified, rolled back and routed. `crates/sparkpl
 reference of all of it: a pure-Rust library without dependencies and without `unsafe`, which allocates
 nothing after construction. This document is its specification and the seam to the device (§7).
 
-Nothing here is scheduled. The engine's seam for chains of lookup drafts (§7.1) is built on the CPU
-reference backend. Nothing in the engine depends on the crate: its `engine` feature implements the
-engine's `HostDrafter`. It is sized against a target of **200 tok/s at c1**, which no gate states: M2 asks for
-≥ 110 tok/s ([ROADMAP.md](ROADMAP.md) §5), and the version 2 tracks are in [ROADMAP.md](ROADMAP.md) §11
-and [V2_IDEAS.md](V2_IDEAS.md).
+**What is built**, on the CPU reference backend:
+
+- the engine's windows of lookup drafts (§7.1);
+- the hybrid drafter, which fills each window with lookup drafts or with the stock MTP drafter's (§7.4);
+- the step of a draft tree, as the reference and the tests a CUDA lowering is held to (§7.5). The engine
+  runs no trees.
+
+None of it has run on a device, and no option of the command line or the server opens the first two yet.
+The engine does not depend on the crate: the crate's `engine` feature implements the engine's
+`HostDrafter`. The work is sized against a target of **200 tok/s at c1**, which no gate states: M2 asks
+for ≥ 110 tok/s ([ROADMAP.md](ROADMAP.md) §5), and the version 2 tracks are in
+[ROADMAP.md](ROADMAP.md) §11 and [V2_IDEAS.md](V2_IDEAS.md).
 
 Tags as in [SPEC.md](SPEC.md), plus `[PUBLISHED: source]` as in [V2_IDEAS.md](V2_IDEAS.md). Vocabulary:
 [GLOSSARY.md](GLOSSARY.md) and the table below. How to read the numbers:
@@ -18,8 +25,10 @@ Tags as in [SPEC.md](SPEC.md), plus `[PUBLISHED: source]` as in [V2_IDEAS.md](V2
   (`step = streamed MB ÷ 225 GB/s + launches × 2.5 µs`, [SPEC.md](SPEC.md) §4, with the window as a
   parameter: §2) unless it carries another tag. No figure here was read on a device, and M1 as built
   runs exact decode at 60.9 tok/s where the same model gives 66.1 ([M1_NOTES.md](M1_NOTES.md)).
-- **Every figure is pinned.** `crates/sparkplug-spec/tests/figures.rs` computes each table as printed;
-  its tests are named after the sections. `[MEASURED]` figures are host timings (§9).
+- **Every figure is pinned.** `crates/sparkplug-spec/tests/figures.rs` computes each table as printed,
+  and a unit test of the module `hybrid` those of §7.4; the tests are named after the sections.
+  `[MEASURED]` figures are host timings (§9). Two kinds of figure come from elsewhere and say so: those
+  of [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md), and one estimate of §7.5.
 - **Mode tag `speculative`** throughout: every rule of §5 emits the trunk's distribution. The one
   `lossy` option is marked (§6.3).
 
@@ -28,6 +37,8 @@ Tags as in [SPEC.md](SPEC.md), plus `[PUBLISHED: source]` as in [V2_IDEAS.md](V2
 | Term | Meaning |
 |---|---|
 | **Lookup drafter** | A drafter that proposes the tokens that followed an earlier occurrence of the current suffix of the token sequence (prompt, then emitted tokens). It streams no weight and launches no kernel. |
+| **Hybrid drafter** | The lookup drafter and the stock MTP drafter as one: for every window it decides which of the two fills it, and how deep. |
+| **MTP drafts on demand** | Drafts the MTP drafter makes behind a step of lookup drafts, in a program of their own, because that step made none. |
 | **Draft** (widened) | A token proposed for a future position by any drafter, not only the MTP drafter. |
 | **Draft tree** | The drafts of one window when they are not a single chain: every draft follows row 0 or another draft. |
 | **Parent row** | The row whose token a draft follows. Row 0 has none. |
@@ -60,6 +71,12 @@ lets any accepted path, not only a prefix of the window, become the committed st
 - **The lookup drafter is the cheapest long draft.** It adds no weight bytes and no launch: a step with
   K lookup drafts is the K = 0 step plus K rows (§2.1). It drafts only what the sequence already holds:
   quoted text, records, tool calls, code.
+- **Both stock drafters serve one request** (§7.4). The hybrid drafter gives a step to lookup drafts only
+  where they beat the MTP drafter's window, sets how deep each of the two drafts, and has MTP drafts made
+  on demand when a copy ends. On this repository's text, beside an MTP drafter simulated at its published
+  acceptance (106.4 tok/s alone), windows of up to 3 lookup drafts, the most the device's kernels take
+  today, give 106.4 tok/s (commit messages) to 194.5 (a revised answer); windows of up to 7 give 106.4 to
+  299.4 `[ESTIMATE]` ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4).
 - **200 tok/s at c1** is reached by a chain of 6 or 7 lookup drafts on one Spark where the conditional
   acceptance is at least **0.85**, and under TP = 2 by 3 to 5 drafts where it is at least **0.66**
   (§2.1, §2.5). Text that does not repeat is not moved: there the MTP drafter stays, at 106.4 tok/s on
@@ -77,19 +94,23 @@ lets any accepted path, not only a prefix of the window, become the committed st
   (§7.1): a step part without draft steps, a host turn between steps and a longer state ring. The CUDA
   window kernels compute 4 rows exactly, so the engine holds windows to 4 rows on them
   (`Backend::max_window_rows`); 5 to 8 rows need K03, K06, K12 and K13 widened. A request that keeps the MTP
-  drafter as well owes the MTP block its KV rows in every step, at most 0.85 ms. Trees need a variant
-  of four entry points, and a budget a fifth (§7.2).
-- **The host's turn is 0.42 µs of CPU per step** `[MEASURED]`, 3.62 µs if the host also verifies (§9),
-  and one write of the control block, about 4 µs as built.
-- **Not known:** the acceptance of lookup drafts on real transcripts. The replay of §8 measures it from
-  a file of token ids; the sequences replayed so far are synthetic.
+  drafter as well owes the MTP block its KV rows in every step, at most 0.85 ms.
+- **Trees need a tree form of K09, of K11's selection and of K14, and a small copy behind K14** (§7.2). The
+  reference backend has all four, with tests that hold a row of a tree to the bits of a chain (§7.5). A
+  budget changes K05 as well.
+- **The host's turn is under half a microsecond of CPU per step** `[MEASURED]`: 0.42 µs through the tree
+  builder and the window record, 0.12 to 0.33 µs with the hybrid drafter as the engine runs it, 3.62 µs
+  if the host also verifies (§9). Then comes one write of the control block, about 4 µs as built.
+- **Not known:** what any of this does on a device, and the acceptance of lookup drafts on served
+  transcripts. This repository's own text stands in for them, teacher-forced
+  ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md)); the sequences of §8 are synthetic.
 
 ## 2. What a row costs
 
 `projection::StepModel` is the step model of [SPEC.md](SPEC.md) §4 with the streamed bytes written as a
-function of the window. A **pass** is one run of the decode kernels: they are written for at most 8
-rows per launch ([CUDA_KERNELS.md](CUDA_KERNELS.md) §2), so a window of more rows is `ceil(rows ÷ 8)`
-passes (`rows_per_launch`), each streaming the dense trunk again.
+function of the window. A **pass** is one run of the decode kernels: they are designed for at most 8
+rows per launch ([CUDA_KERNELS.md](CUDA_KERNELS.md) §2; as written they are exact up to 4, §7.1), so a
+window of more rows is `ceil(rows ÷ 8)` passes (`rows_per_launch`), each streaming the dense trunk again.
 
 | Part | Streamed | MB | Source |
 |---|---|---:|---|
@@ -126,7 +147,7 @@ where even a chain accepted whole falls short.
 | 7 | 47.91 | 5,140.8 | 24.05 | 14.83 | 4.81 | 0.85 | 2.97 | 0.68 |
 
 - A step without a draft is the K = 0 row: 70.5 tok/s with the screened head.
-- **The ninth row opens a second pass** of the kernels as built: 8,353.1 MB, 964 launches, 39.53 ms. No
+- **The ninth row opens a second pass** of the kernels as designed: 8,353.1 MB, 964 launches, 39.53 ms. No
   acceptance pays for that. K = 7 is the ceiling until a kernel set takes 16 rows per launch (§2.3).
 - TP = 2 as [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) counts it (`StepModel::tp2_step_ms`): a
   rank streams half of what is split and all of what is duplicated, and every row adds 971,264 B to the
@@ -253,6 +274,9 @@ updates but grows with the sequence and cannot forget its oldest tokens. Here:
   for (`the_best_continuations_do_not_depend_on_the_room_for_them`); past 64 distinct continuations the
   weakest gives way. `propose()` hands the builder of §4 one chain, or with `branches > 1` one chain
   per candidate.
+- `followed_by(token)` says how far the earlier occurrences of the suffix agree: how many of the
+  `max_chain` most recent, over the smallest order, were followed by `token`. The hybrid drafter rates
+  the first draft of a chain by it (§7.4).
 - `truncate(len)` takes back the most recent pushes (an answer asked for again, an edited turn);
   `clear()` starts a new request and keeps the calibration.
 
@@ -373,8 +397,10 @@ What the shapes expect to accept, whatever a row costs (accepted drafts, chain /
 ### 4.4 The window record
 
 `SpkTreeWindow` is the tree-shaped counterpart of `rows` and `window_ids` in the step control block
-([ARCHITECTURE.md](ARCHITECTURE.md) §5.3): what the kernels of §7.2 would read. A proposal; no kernel
-reads it. 1,152 B, nine lines of 128 B, little-endian (`fill_window`, `write_le`).
+([ARCHITECTURE.md](ARCHITECTURE.md) §5.3): what the launches of a tree's step read. The reference backend
+runs them (§7.5); no CUDA kernel reads the record yet. 1,152 B, nine lines of 128 B, little-endian
+(`fill_window`, `write_le`). `sparkplug_core::tree::SpkTreeWindow` is the same record on the engine's
+side, byte for byte (§7.3).
 
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
@@ -658,20 +684,24 @@ step, not to M1's.
 | Need | As built |
 |---|---|
 | A step part without draft steps | M2's step shapes already carry it, with no new `StepPart`. A `Whole` step of `1 + K` rows whose drafter program is `Off` runs the trunk, the head and K14's sampling and verification, and no drafter kernel. `Track` adds the MTP block's KV rows for the window. One graph per step shape, as in M2. |
-| A host turn between steps | `sparkplug_core::engine::HostDrafter`: `begin` with the prompt, `extend` with every emitted token, `propose` before a step, `observe` after one. `Engine::open_with_drafter` takes a factory, and `sparkplug_spec::engine::factory` builds `LookupDrafter`s. A non-empty proposal becomes the window, and the engine writes the control block for it. Outside the backend's launches the turn allocates nothing (H-14), and neither does a K = 0 step any more: the reference backend reads the control block into a buffer (`reference::mem::Mem::read_into`). |
+| A host turn between steps | `sparkplug_core::engine::HostDrafter`: `begin` with the prompt, `extend` with every emitted token, `propose` before a step, `observe` after one, and four calls with defaults for a drafter that runs beside the MTP drafter (§7.4). `Engine::open_with_drafter` takes a factory, and `sparkplug_spec::engine::factory` builds one from a `LookupDrafter` or a `HybridDrafter`. A non-empty proposal becomes the window, and the engine writes the control block for it. Outside the backend's launches the turn allocates nothing (H-14), and neither does a K = 0 step any more: the reference backend reads the control block into a buffer (`reference::mem::Mem::read_into`). |
 | The KV rows of the MTP block | `Track` for a request that speculates with MTP. Its MTP KV rows equal those of a prefill of the same tokens (H-4). Their cost on the device is still `[UNVERIFIED]`. |
-| The MTP drafter on demand | **Not built.** A step without a proposal right after a host window has no MTP drafts at hand, so it runs K = 0 with the MTP draft steps. That costs 0.7 to 10.6 percentage points of the gains against the MTP drafter alone in [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4 `[ESTIMATE]`. |
+| The MTP drafter on demand | `HostDrafter::mtp_on_demand` asks for it behind a step of host drafts, and `HybridDrafter` does where a copy ends (§7.4). `LookupDrafter` never asks: with it, a step without a proposal right after a host window has no MTP drafts at hand and runs K = 0 with the MTP draft steps. |
 | A longer state ring | `WindowLimits { max_k, ring_entries }`: up to 8 rows, at least one ring entry more than rows. `sparkplug_models::arch_with_window` builds such an architecture. `ArchSpec::max_window_k` bounds every window, and `ArchSpec::max_k` stays the MTP drafter's (2). H-1 tests windows of 1 to 7 drafts over rings of 4 to 16 entries. |
-| One index per slot | One drafter per request the engine can hold active, built at start and lent at admission (H-11). Host K is the smallest of `EngineConfig::host_drafts.max_k` (default 7), `max_window_k`, the request's K, the batch bound (`host_k_for_batch`: 7 at B = 1, 3 at B = 2, none above `SPK_MTP_MAX_BATCH`), the tokens left and the capacity. |
+| One index per slot | One drafter per request the engine can hold active, built at start and lent at admission (H-11). Host K is the smallest of `EngineConfig::host_drafts.max_k` (default 7), `max_window_k`, the backend's exact rows less one (`max_window_rows`), the request's K, the batch bound (`host_k_for_batch`: 7 at B = 1, 3 at B = 2, none above `SPK_MTP_MAX_BATCH`), the tokens left and the capacity. |
 | Parity with K = 0 | With host windows a request emits the tokens, finish reason and logprobs of K = 0, and leaves the slot the same history and state (H-1…H-13). This covers right, wrong and mixed drafts, the real lookup drafter, rollback and checkpoints, MTP beside it, seeded sampling and logprobs, stop tokens, budget and capacity, the Q2 screen, two slots, the prefix cache, the request's K, and the version 1 window. |
 
-Still open, besides the MTP drafter on demand:
+Still open:
 
 - **Host windows on CUDA.** Not run: this work is CPU-only. Steps of `Off` or `Track` with drafts,
-  windows of more than 3 rows and the capture time of 8 shapes are `[UNVERIFIED]`.
+  windows of 4 rows and the capture time of the added shapes are `[UNVERIFIED]`; windows of 5 rows and
+  more are refused (above).
+- **An option that turns them on.** `sparkplug serve` and `sparkplug bench` open the engine without a
+  host drafter.
 - **Telemetry.** Host drafts appear only in `EngineStats` (`host_draft_steps`, `host_drafted`,
-  `host_accepted`); per-request counts in `RequestRecord` are not built.
-- **A gate that charges resumes** ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §5).
+  `host_accepted`, and `mtp_on_demand` for the programs behind them). In the step records a host window
+  is a step of K = 0 with more rows than one, so the MTP drafter's acceptance counts its own drafts only.
+  Per-request counts in `RequestRecord` are not built.
 - **Host windows on a dense artifact.** `DenseArch` (ADR-011's `dense` profile) has
   `max_window_k = 0`, so the engine lends a dense request no host drafter; the dense program's own
   windows are `BoundDense::emit_window`'s, which the engine does not drive yet.
@@ -703,24 +733,27 @@ loop {
 
 ### 7.2 Trees: what each kernel family needs
 
+The bound of §7.1 holds for trees as for chains: as written, the window kernels are exact up to 4 rows.
+
 | Kernel family | Version 1 | For a draft tree | Reads from `SpkTreeWindow` |
 |---|---|---|---|
 | K01, K02, K03 | per row | unchanged | `window_ids` |
 | K05 `router_select` | selection per row, `Groups` across the window | unchanged without a budget. With one: between selection and grouping, walk `admit`, drop the rows that do not fit, give dead rows id −1, clear them from `live`. | `admit`, `live`, `parent` |
 | K06 `w25_decode` | consumes `Groups` | unchanged up to 8 rows. In a kernel set of 16 rows per launch (§2.3) the m16 path still reads a routed expert once for the rows that chose it; how it splits a group beyond 16 rows is `[UNVERIFIED]`, and the planner counts one read per 16 rows served. | – |
-| K09 `gdp_decode` | rows in order, state in registers, one ring entry per row | continue in registers while `parent[r] = r − 1`; at a jump, reload the ring entry of `parent[r]`: recurrent state and conv window | `parent` |
+| K09 `gdp_decode` | rows in order, state in registers, one ring entry per row | continue in registers while `parent[r] = r − 1`; at a jump, reload the recurrent state from the ring entry of `parent[r]`. The conv window of a row holds the inputs of its ancestors. | `parent`, `depth` |
 | K11 `dsa_append` | KV row and indexer key at `p + r` | unchanged: by row, not by depth | – |
 | K11 `dsa_index_topk` | positions `≤ p_t` | every committed position `< p`, and window row `j` when bit `j` of `attend[r]` is set. Ancestors keep their order by arena index, so ties resolve as in a chain and `sel` lists the same tokens in the same order. | `attend` |
 | K12 `smqa_attend` | reads `sel`; no positional term | unchanged | – |
 | K13 `head_screen` | per row, screen up to 8 rows | unchanged | – |
 | K14 `sample_rows` | variate of position `p + r + 1` at row `r` | variate of position `p + depth[r] + 1` | `depth`, `live` |
 | K14 `verify_commit` | leading matches | the walk of §5.1 over `first_child` and `next_sibling`; writes the path, `commit_row`, `ring_base`, `context_len` | `first_child`, `next_sibling`, `live` |
-| after the commit | – | the KV moves of §5.4, when the path is not rows 0 … c | – |
+| after the commit | – | the KV moves of §5.4, when the path is not rows 0 … c: a small launch of its own | `parent` |
 
 - **One graph per (rows, draft steps, head).** The tree is data behind a fixed pointer, like everything
   else that changes between steps ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.2). No graph per shape.
 - **Four entry points change**: `gdp_decode`, `dsa_index_topk`, `sample_rows` and `verify_commit`; a
-  budget adds `router_select`. The linear, routed-expert, attention and head kernels do not.
+  budget adds `router_select`. The linear, routed-expert, attention and head kernels do not. What
+  changes in the sources as they are: §7.5.
 - **Coupled drafts** (§5.2) are a third change to K14 and one to the draft head: the same noise added to
   the kept candidates and to the shortlist logits.
 - **Lever L3** (factors instead of full states for the rows after row 0) composes in principle, since
@@ -739,11 +772,243 @@ loop {
 | The weight of a logit | `numerics::exp64`, `sampler::weight` | two tests: 400,000 arguments and the edges with 100,000 weights; 200,000 arguments over a wider range, NaN, and 50,000 weights; bit for bit |
 | Sampling a row, dense and candidates, with ties and −∞ | `sampler::sample_logits`, `sample_candidates` | 20,000 rows, the same token |
 | Committing a chain | `sampler::verify_commit` on a `SpkStepCtl` | 20,000 steps, K = 0…7: `n_emit`, emitted ids, `n_acc`, commit row, position, `context_len`, ring base, the previous position and ring base, the next `window_ids[0]`, the stop flag |
+| The window record of a tree | `sparkplug_core::tree::SpkTreeWindow`: `new`, `check`, `children`, `path` | 4,000 random trees: the same 1,152 bytes up to 16 rows; up to 64 rows, with any set of dead rows, a record that `check` accepts and that names the same children and paths |
+| Committing a tree | `sparkplug_core::tree::verify_commit_tree` on a `SpkStepCtl` | 40,000 steps of up to 8 rows, with stop tokens and dead rows: the fields of a chain's commit, the path and the KV moves |
 | Routes and `Groups` | `ReferenceBackend`, `KernelCall::RouterTopk` | 120 windows of 1 to 64 rows: ids, weight bits, record bytes |
 | Sizes of the step model | `geometry`, `GroupsLayout`, the step control block | 528 B, 132 B, the recurrent bytes of 32 mixers, 1,224,708 B of `Groups` at 8,192 rows |
 
 A device implementation of §7.2 is held to the same oracle: `Verifier` for the walk, `CoRouter` for the
-routes and the budget, `DraftTree` for the masks, and `stats::fit` for the distribution.
+routes and the budget, `DraftTree` for the masks, and `stats::fit` for the distribution. The step as a whole
+is held to the tests of §7.5.
+
+### 7.4 The hybrid drafter: lookup drafts and the stock MTP drafter in one request
+
+Module `hybrid`. `HybridDrafter` fills every window of a request from one of the two stock drafters: with
+lookup drafts where the text repeats itself, with the MTP drafter's where it does not, each as deep as its
+acceptance pays for. It needs nothing beyond §7.1: no weight, no kernel, no field of the ABI.
+
+| The step verifies | Its drafter program | MTP drafts at hand for the next step |
+|---|---|---|
+| lookup drafts: up to 7, and up to 3 on the kernels as written (§7.1) | `Track`: the MTP block writes its KV rows and drafts nothing | none, unless they are made on demand |
+| the MTP drafts at hand: 0 to 2 | `Draft(n)`, n = 1 or 2 | n |
+
+**What a window is worth.** Time is priced at the MTP drafter's own rate `r`: the tokens per ms of its best
+cycle, a step that verifies n drafts and makes n, at the acceptance seen so far. At the published
+acceptance n is 2 and `r` is 106.4 tok/s. A window of n lookup drafts with path probabilities `P₁ … Pₙ` is
+then worth
+
+```text
+1 + P₁ + … + Pₙ − r × (window_ms[n] + track_ms + (1 − Pₙ) × the time of MTP drafts on demand)
+```
+
+tokens more than the same time spent on MTP steps. The last term is what a copy that breaks costs: the
+step after it needs MTP drafts, and this one made none. The proposal is the prefix of the chain that is
+worth most, and it takes the step if it is worth more than what the step would do without it. For a chain
+whose every draft holds with the same probability, at the published MTP acceptance:
+
+| Probability | Best window with room for 3 drafts, and its worth in tokens | With room for 7 |
+|---:|---|---|
+| 0.50 | 2 drafts, −0.36 | 2 drafts, −0.36 |
+| 0.60 | 3 drafts, −0.10 | 3 drafts, −0.10 |
+| 0.70 | 3 drafts, +0.28 | 5 drafts, +0.37 |
+| 0.80 | 3 drafts, +0.73 | 7 drafts, +1.36 |
+| 0.90 | 3 drafts, +1.26 | 7 drafts, +2.95 |
+| 0.95 | 3 drafts, +1.56 | 7 drafts, +4.02 |
+
+| What the window has to beat | Worth in tokens | Probability from which it does |
+|---|---:|---:|
+| the window of two MTP drafts at hand | 0.00 | 0.63 |
+| behind a step of lookup drafts: two MTP drafts made on demand | −0.19 | 0.57 |
+| no MTP draft at hand: a step of one token that makes two | −0.69 | 0.24 |
+| a request without the MTP drafter: a step of one token, 70.5 tok/s | 0.00 | 0.13 |
+
+**How deep the MTP drafter drafts** is the n of its best cycle, 1 or 2. The second draft pays while, behind a
+right first one, it holds more than 0.376 of the time where the first holds 0.650 (published: 0.621), and
+more than 0.433 where the first holds 0.52. On M2's bench prompt 228 of 438 first drafts held, and behind
+those 99 second ones ([M2_NOTES.md](M2_NOTES.md) §3): 0.521 and 0.434, where one draft and two come to the
+same rate. n is never 0, because a drafter that does not run cannot show that it has recovered.
+
+**What it learns:**
+
+- A lookup draft is rated by the length of the match it continues (the buckets and priors of §3.3) and, if it
+  is the first of its chain, by how far the earlier occurrences agree on it: one occurrence, all of several,
+  at least half, or fewer (`Agreement`).
+- An MTP draft is rated by its depth. Its prior is the published acceptance.
+- A prior weighs as much as 8 observations. Each observation fades the earlier ones of its kind, by 0.98 for
+  lookup drafts and 0.97 for MTP drafts.
+- **Every chain is compared with the tokens that were emitted, whether or not the step ran it.** The gate of
+  `LookupDrafter::economic_over` learns only from the chains it lets through, so once shut it can stay
+  shut.
+
+**Why no token can change.** A drafter decides what a window holds; verification decides what is emitted.
+K14 keeps a draft only where it is the token sampled for its row with the variate of its position (§5.1), so
+a request emits the tokens of K = 0, at temperature 0 and above it (I8). Above 0 that gives nothing away
+against rejection sampling: both kinds of draft are functions of the context, not draws, and such a draft is
+accepted with the trunk's own probability of its token under either rule (§5.3).
+`crates/sparkplug-spec/tests/hybrid.rs` runs both rules over the drafter's own windows.
+
+**On demand.** A step of lookup drafts leaves in its buffers what a draft step reads: the trunk's readout of
+every row and the token sampled at it. When the host drafter asks for MTP drafts, the engine writes the
+control block the step started from and runs the `DraftOnly` half of the same program with `Draft(n)`. That
+half writes the MTP block's KV rows again with the same values, verifies the window again, and drafts behind
+the token emitted last. Its verification has to end where the first one did, whose tokens are committed;
+otherwise the request fails and the engine stops, as after any device error. The cost is the draft steps,
+0.85 ms each, and one more submission and read of the control block, 0.1 ms `[ASSUMPTION]`. Nothing is
+drafted behind the last step of a request.
+
+**The seam.** Four calls of `HostDrafter` beside those of §7.1. Their defaults leave the MTP drafter as it
+runs alone:
+
+| Call | When | Default |
+|---|---|---|
+| `propose_beside(mtp, out)` | before a step; `mtp` holds the MTP drafts at hand and the most the step may make, or is `None` in a request without the MTP drafter | `propose(out)` |
+| `mtp_drafts(most)` | in the first token's program and in a step without host drafts: how many drafts the MTP drafter makes | `most` |
+| `mtp_on_demand(most)` | behind a step of host drafts, once its tokens are given: the same, in a program of its own | 0 |
+| `observe_mtp(drafted, accepted, refused)` | after a window of MTP drafts | nothing |
+
+**To run it** on a device as its kernels are, with windows of 4 rows and a ring of 5 entries, one GDP state
+(28.4 MB) per slot more than version 1. The default architecture has version 1's windows and holds lookup
+drafts to 2:
+
+```rust
+let arch = arch_with_window(store.as_ref(), &router, WindowLimits::for_k(3)?)?;
+let drafter = HybridDrafter::new(HybridConfig::default())?;
+let engine = Engine::open_with_drafter(cfg, parts, Some(sparkplug_spec::engine::factory(drafter)))?;
+```
+
+`HybridConfig::costs` (`StepCosts`) holds the step times it weighs tokens against, those of §2 by default.
+On a device the measured time of each step shape belongs there. What the drafter is worth:
+[V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4.
+
+**Tests**, in `crates/sparkplug-models/tests/hybrid_drafter.rs` (HD-10 in `lookup_alloc.rs`), on the tiny
+fixture and the reference backend:
+
+| Test | Establishes |
+|---|---|
+| HD-1 | Windows of both drafters in every order and with every outcome emit the tokens of K = 0 and leave its slot: both recipes, the full head and the screen. |
+| HD-2 | Drafts made on demand are those the step's own program would have made. |
+| HD-3 | The calls of the seam, one by one, in order. |
+| HD-4 | With a seed, tokens and logprobs are those of K = 0. |
+| HD-5 | A stop token, the token budget and the slot's capacity end a request as at K = 0; nothing is drafted behind the end. |
+| HD-6 | Two slots side by side, and the prefix cache. |
+| HD-7 | The shipped drafter on answers that quote their prompt, with windows of up to 8 rows and of 4: deep lookup windows inside a quote, drafts on demand behind it, the tokens of K = 0. |
+| HD-8 | The MTP drafter's depth follows its acceptance, down and up again. |
+| HD-9 | A second verification that ends elsewhere than the first fails the request, emits nothing more and stops the engine. |
+| HD-10 | The host's turn allocates nothing. |
+| HD-11 | `replay_hybrid` (§8) counts the steps the engine runs, and `replay_mtp` those of an engine without a host drafter. |
+
+### 7.5 The step of a draft tree: the reference, and how to lower it
+
+`sparkplug_core::tree` is §7.2 in code: one pass over the trunk verifies several continuations, for instance
+the MTP drafter's chain beside one the lookup drafter found. The reference backend runs it
+(`reference/tree.rs`). It is there to be lowered against: the engine runs no trees, and
+[ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) builds no tree kernel for the device before its E-S4
+says GO.
+
+**The contract.** A row of a tree computes, bit for bit, what the last row of a chain over its root path
+computes. K14's rule then emits the tokens of K = 0 whatever the tree holds (I8).
+
+**The launches.** `TreeSink` wraps a backend and turns the step program of a chain into a tree's:
+
+```rust
+// `record` is the device address of the window record (§4.4); `shape.k` counts the drafts of the tree.
+bound.emit_step(shape, &mut TreeSink::new(backend, record, slot, &geometry))?;
+```
+
+Launches pass through as they are, except these, up to K14's verification:
+
+| In a chain's program | Goes to `Backend::launch_tree` as | What differs |
+|---|---|---|
+| K09 | `TreeCall::GdpDecode` | Row `r` continues the recurrent state and the conv window of row `parent[r]`. |
+| K11 with a top-k | `TreeCall::DsaIndex` | Row `r` selects among the committed positions and the window rows in `attend[r]`. The append is a chain's, at arena index `p + r`. |
+| K14 | `TreeCall::SampleVerify` | The variate of position `p + depth[r] + 1`; the walk of §5.1. |
+| nothing, behind the verification | `TreeCall::KvCommit` | The moves of §5.4 in every KV layer, the MTP block's included. |
+
+What follows is a chain's again: the MTP drafter's passes over one row at the new position.
+
+- **No ABI change.** A `TreeCall` is no `KernelCall`, so the 14 kernel families, the C header and every
+  backend that matches on them stay as they are. A backend without these launches answers `Unsupported`, and
+  its `has_tree_kernels` is false.
+- **One graph per row count.** The record is data behind a fixed address, like the control block: a captured
+  step serves every tree of as many rows (TV-6).
+- **A chain is a tree.** On a chain's record every launch gives the chain kernel's result bit for bit (TV-8).
+  That is the first thing to hold a lowering to, before it sees a tree.
+- **The host answers for the record.** The reference checks it (`SpkTreeWindow::check`), its tokens against
+  the control block's, and the rows of the launch against its own (TV-9). A kernel takes them on trust.
+
+**Lowering it to CUDA.** Read from the kernel sources of this branch and of main 34c2c3f, which has rewritten
+K11 with the same semantics. Nothing here was compiled or run.
+
+| Kernel | What assumes a chain | For a tree |
+|---|---|---|
+| K09 `k_gdp_prep` | `conv_silu` reads the taps `r`, `r + 1`, `r + 2` of one sequence: the 3 inputs of the start state's conv window, then the rows of `u` (`gdp_tap`) | Taps `depth[r]` to `depth[r] + 2`. A tap `t ≥ 3` is the row of `u` of the ancestor at depth `t − 3`, at most three steps up `parent`. |
+| K09 `k_gdp_scan<false>`, the state | the rows run in order on the state `S` in registers | Before the decay of a row `r > 0` with `parent[r] ≠ r − 1`, load `S` from ring entry `ring_base + 1 + parent[r]`, at the offsets of `gdp_store`. The same thread stored it there earlier in the launch, so this needs no barrier. (Threads past the last state row, of which NemoChonk-Nano's sizes leave none, load a value nobody uses.) The ring has `rows + 1` entries, so none that is still needed is overwritten. |
+| K09 `k_gdp_scan<false>`, the conv windows | `gdp_put_window` stores the inputs `r + 1` to `r + 3` of that sequence | Inputs `depth[r] + 1` to `depth[r] + 3`, found as in `k_gdp_prep`. |
+| K11 `k_dsa_select` | row `r` sees `p + r + 1` positions | It sees `p + popcount(attend[r])`, the number to compare with `topk`. Up to `topk`, `sel` lists 0 to `p − 1` and then `p + j` for the rows `j` of `attend[r]`. Beyond, the window positions whose bit is clear stay out of the histogram and out of the compaction. The loops and the bounds against the stride and the capacity stay at `p + r + 1`. |
+| K11 `k_dsa_append`, `k_dsa_scan` | – | Unchanged. The scan scores every position up to `p + r`, and the selection leaves out those the row does not see. |
+| K14 `k_sample_verify` | the variate of `position + r + 1`; a loop over the leading matches | `position + depth[r] + 1`; the walk. `emit_ids`, `n_emit`, `commit_row`, `ring_base` and `window_ids[0]` follow from the rows of the path, as in `verify_commit_tree`. |
+| A new one behind K14 | – | The KV moves: 660 B per move and layer, 9 layers. A row can be the source of one move and the destination of the next: read every source before the first write, or move in the order given. |
+| K01, K02, K03, K05, K06, K12, K13 | – | Unchanged, up to the 4 rows they compute exactly. |
+
+- **L3 stays off.** `k_gdp_scan<true>` stores the rows after row 0 as the factors of a chain.
+- **The dual stream.** main's `Backend` has `fork`, `lane` and `join`, whose defaults run the calls in issue
+  order. `TreeSink` has to forward them after the merge; until then a tree's step is right and loses the
+  overlap.
+
+**The tests a lowering has to pass** are in `crates/sparkplug-models/tests/tree_window.rs`: nine shapes of up
+to 8 rows, four of them within 4, both recipes, contexts on both sides of `topk`. The oracle is the same
+program without a tree on the same backend, so a device is held to its own bits. The driver, `Seam`, uses
+`ReferenceBackend` through the `Backend` trait alone: a device run puts the CUDA backend in its place, with a
+`sync` before each read. The kernels one by one compare with the reference backend, as the chain kernels do
+in `sparkplug-cuda/tests` (`gdp.rs`, `dsa.rs`, `sample.rs`).
+
+| Test | Compares | With |
+|---|---|---|
+| TV-1 | every row's logits, KV rows, indexer keys, GDP state and sampled token | the last row of a chain over its root path |
+| TV-2 | the slot after a step that accepts the path to any row, and the MTP drafts behind it | K = 0 after as many tokens |
+| TV-3 | generations with a tree in every step, greedy and seeded, both heads, every drafter program | the tokens and the slot of K = 0 |
+| TV-4 | MTP drafts on demand behind a tree's step | the drafts and the slot of K = 0 |
+| TV-5 | steps whose tokens the host samples | the tokens and the slot of K = 0 |
+| TV-6 | one captured graph per row count, run for every tree of that size | the tokens and the slot of K = 0 |
+| TV-7 | a stop token, or a row whose state may not be committed, on the accepted path | K = 0 after as many tokens |
+| TV-8 | the program on a chain's record, all it wrote | the program of a chain |
+| TV-9 | records and launches that do not fit the window | refused, and a backend without tree launches says so |
+| TV-10 | the trees `sparkplug-spec` makes of the two stock drafters' chains, end to end | the tokens and the slot of K = 0 |
+
+**What the engine still needs** to run trees; none of it is built:
+
+- a host drafter that proposes a tree (TV-10 makes one with `TreeBuilder` and
+  `StepModel::best_ranked_prefix`), the address of a record, and a graph key that tells a tree's step from a
+  chain's;
+- the committed tokens and GDP checkpoints of a step by the rows of its path (`SpkTreeWindow::path`):
+  `window_ids[path[i]]`, and ring entry `ring_base + 1 + path[i]` from the base the step started at;
+- for steps whose tokens the host samples, each row's own position, and the `DraftOnly` half through the sink
+  even without a drafter, for the KV moves (TV-5);
+- `TreeSink::committing_only` for MTP drafts on demand behind a tree, or the trunk's rows move twice (TV-4);
+- `SpeculationConfig`, which refuses trees under the `moe` profile until E-S4.
+
+**What trees are worth here** `[ESTIMATE]`. A second candidate for the first draft of a 3-row window is a
+fourth row behind a jump. Its price depends on how many of the routed experts it adds (§2.2) the window
+streams already, which is not measured:
+
+| Of the routed experts it adds, already in the window | ms | Path probability that pays for it | The same, as how often the second candidate is right where the first is wrong |
+|---:|---:|---:|---:|
+| none | 1.62 | 0.17 (0.15) | 0.49 (0.31) |
+| 0.5 | 0.94 | 0.10 (0.09) | 0.29 (0.18) |
+| 0.8 | 0.54 | 0.06 (0.05) | 0.16 (0.10) |
+
+In parentheses, at the acceptance of M2's bench prompt instead of the published one. The candidates can come
+from two places:
+
+- **The lookup drafter's chain beside the MTP drafter's.** Over the scenarios of
+  [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) such trees came to 0.5% more tokens per second than the
+  hybrid drafter with windows of 4 rows and 0.9% more with windows of 8, in the geometric mean, and 2.3%
+  more in the best scenario. This is the estimate that cannot be reproduced from here: the simulation was a
+  scratch program and is not in the repository. It does not justify the kernels, and `HybridDrafter`
+  proposes no trees.
+- **The draft head's second choice.** How often it is right where the first is wrong, and how many routed
+  experts siblings share, are what E-M4 and E-M3 of
+  [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) measure, both on the device. E-S4 decides from them.
 
 ## 8. Replay: what the lookup drafter would have drafted
 
@@ -804,6 +1069,12 @@ and its first draft is the next token 0.972 of the time; records 0.769 and 0.797
   repository's own text (`examples/replay_corpus.rs`); transcripts of served requests are still owed
   (§10.3).
 
+**The hybrid drafter** (§7.4) is replayed by `replay_hybrid`, with the engine's calls in the engine's order;
+HD-11 holds its counts to the steps the engine runs. What the MTP drafter would have drafted takes the
+model, so `SimulatedMtp` stands in for it: each draft is right with a given probability, drawn from the
+position it is for. Whatever depends on it is `[ESTIMATE]`, tokens per step included. `replay_mtp` runs the
+MTP drafter alone over the same draws: the two are compared without the luck of either.
+
 ## 9. Host cost and memory
 
 `[MEASURED: cargo bench -p sparkplug-spec, Spark A, one core pinned with taskset, 2026-12-21]`. Median
@@ -816,6 +1087,9 @@ under 1 during the runs.
 | Lookup: push (orders 2, 4, 8) | 12.6 | 28.2 |
 | Lookup: push and a 7-draft query, quoted text | 27.0 | 71.9 |
 | Lookup: push and a 7-draft query, code | 70.3 | 190.7 |
+| Hybrid: a step's turn, quoted text; 61% of the steps ran lookup drafts, 4.76 tokens per step ² | 123.1 | 296.2 |
+| Hybrid: a step's turn, records; 50%, 3.19 ² | 207.4 | 436.6 |
+| Hybrid: a step's turn, code; 54%, 2.44 ² | 334.9 | 738.3 |
 | Tree: propose, merge, rank and lay out a 12-row window with 2 jumps | 323.1 | 486.5 |
 | Tree: fill the window record | 25.8 | 57.9 |
 | Verify an 8-row chain, 40 candidates per row, greedy | 503.3 | 826.0 |
@@ -831,8 +1105,9 @@ under 1 during the runs.
 
 - **The host's turn** (§7.1): 2.5 pushes with their queries, the builder and the window record:
   **0.42 µs** on an X925 core. With the verification of an 8-row chain at 40 candidates and T = 0.8, as
-  a host-sampler step does it: **3.62 µs**, 9.39 µs on an A725 core ¹. CPU work only: the write of the
-  control block that ends the turn, about 4 µs as built, is not in these figures.
+  a host-sampler step does it: **3.62 µs**, 9.39 µs on an A725 core ¹. The hybrid drafter, as the engine
+  runs it, builds no tree and no record: **0.12 to 0.33 µs**, 0.30 to 0.74 µs on an A725 core ². CPU work
+  only: the write of the control block that ends the turn, about 4 µs as built, is not in these figures.
 - ¹ **Re-measured at the integration with main**, when the sampler took the arithmetic K14 has had
   since main's 9a036e7: weights through `exp64`, and `top_p` against the weight still kept (§5). Same
   harness and day, cores 7 (X925) and 2 (A725), load average 1.1 to 2.0; each figure is the median of
@@ -840,6 +1115,10 @@ under 1 during the runs.
   table's earlier figures within 1% (2,284.5, 39,492 and 2,047 ns, and 2.70 µs for the turn, on the
   X925 core). The change costs 39%, 34% and 9% on those rows and 33% on the turn there; 67%, 48%,
   19% and 59% on the A725 core. The greedy rows do not run it.
+- ² **Added with the hybrid drafter**, 2026-12-22: same harness, cores 7 and 2 at once, load average about
+  3. A turn is everything the engine asks of the drafter in one step: `extend`, how the MTP drafter is to
+  draft, `propose`. In that run the other rows came out within 7% of the figures printed here, except the
+  window record on the X925 core (29.5 ns).
 - **The planner** over the 28 latent MoEs of a step is 305 µs at 8 rows and 615 µs at 16 on an X925
   core: a reference, not a host stage (§6.3).
 
@@ -856,8 +1135,9 @@ Memory, fixed at construction (`a_structure_holds_the_bytes_it_reports`):
 **No allocation after construction.** `tests/no_alloc.rs` installs a counting allocator and runs 2,000
 decode steps of the whole pipeline (propose, merge, build by four methods, window record and masks,
 routes and plans under four policies, `Groups`, verification, sampling and commit, feedback, step
-cost), then the rejection rule with its drafter, then every other entry point including the error
-paths: zero allocations in each stage. Errors carry a static description (`SpecError`).
+cost), then the rejection rule with its drafter, both host drafters as the engine calls them, and every
+other entry point including the error paths: zero allocations in each stage. Errors carry a static
+description (`SpecError`).
 
 ## 10. Interface, tests and what is owed
 
@@ -865,16 +1145,19 @@ paths: zero allocations in each stage. Errors carry a static description (`SpecE
 
 | Module | Types | Entry points |
 |---|---|---|
-| `lookup` | `LookupConfig`, `LookupIndex`, `LookupMatch`, `LookupCandidate`, `LookupStats`, `Calibrator` | `new`, `push`, `extend`, `truncate`, `clear`, `longest_match`, `continuation`, `draft`, `candidates`, `propose`, `observe_chain`, `memory_bytes`, `stats` |
+| `lookup` | `LookupConfig`, `LookupIndex`, `LookupMatch`, `LookupCandidate`, `LookupStats`, `Calibrator` | `new`, `push`, `extend`, `truncate`, `clear`, `longest_match`, `continuation`, `draft`, `candidates`, `followed_by`, `propose`, `observe_chain`, `memory_bytes`, `stats` |
 | `tree` | `DraftTree`, `Sources`, `SpkTreeWindow`, `TreeShape`, `TreeBuilder`, `NodeId`, `Merge`, `RankBy` | `DraftTree::{new, chain, from_parents, push, attend, masks, write_mask_bytes, write_mask_additive, path, jumps, close_live, admission_order, fill_window, validate}`; `TreeBuilder::{begin, add_child, add_chain, add_lattice, best_leaves, rank, ranked_path_prob, ranked_jump, build, build_dynamic, build_chain, build_static}`; `TreeShape::{chain, full, comb, from_parents, optimal}` |
 | `verify` | `SamplingParams`, `Draw`, `Row`, `TargetRows`, `DenseRows`, `SparseRows`, `Rule`, `DraftDists`, `StepState`, `VerifyInput`, `Outcome`, `Rollback`, `KvMove`, `Checkpoint`, `Verifier` | `Verifier::{new, verify, sample_row, sample_rows, commit, kept_distribution, coupled_drafts}`; `gumbel_top_k`, `sample_children` |
 | `coroute` | `RouterConfig`, `ExpertFormat`, `CoRoutePolicy`, `ByteReport`, `CoRouter` | `route`, `set_routes`, `plan`, `live_out`, `altered`, `union`, `entries`, `gather`, `planned_routes`, `groups_bytes`, `write_groups`, `report` |
 | `projection` | `ModelShape`, `StepModel`, `Window`, `Drafter`, `Head`, `StepCost`, `Link` | `cost`, `step_mb`, `step_ms`, `tok_s`, `tp2_step_ms`, `experts_per_token`, `best_prefix`, `best_ranked_prefix`, `chain_tokens_per_step` |
 | `drafter` | `LookupDrafter`, `DraftPolicy` | `new`, `economic`, `economic_over`, `begin`, `extend`, `propose`, `observe`, `index` |
-| `engine` (feature `engine`) | `impl HostDrafter for LookupDrafter` | `factory` |
-| `replay` | `ReplayConfig`, `ReplayReport` (and `DraftPolicy`, re-exported) | `replay`, `replay_with`, `next_token_hits`, `ReplayConfig::{drafter, step_ms, draft_step_ms}`, `ReplayReport::{tok_s, blended_tok_s, blended_tok_s_as_built}`, `synth::{quoting, records, code, prose}` |
+| `hybrid` | `HybridDrafter`, `HybridConfig`, `StepCosts`, `MtpBeside`, `Agreement` | `new`, `begin`, `extend`, `propose`, `mtp_drafts`, `mtp_on_demand`, `observe_mtp`, `lookup_acceptance`, `mtp_acceptance`, `index` |
+| `engine` (feature `engine`) | `impl HostDrafter` for `LookupDrafter` and `HybridDrafter` | `factory` |
+| `replay` | `ReplayConfig`, `ReplayReport`, `HybridReport`, `Windows`, `SimulatedMtp` (and `DraftPolicy`, re-exported) | `replay`, `replay_with`, `replay_hybrid`, `replay_mtp`, `next_token_hits`, `ReplayConfig::{drafter, step_ms, draft_step_ms}`, `ReplayReport::{tok_s, blended_tok_s, blended_tok_s_without_on_demand}`, `HybridReport::{tokens_per_step, tok_s}`, `synth::{quoting, records, code, prose}` |
 | `rng` | `SplitMix64` | `philox4x32_10`, `uniform_at`, `uniform53`, `gumbel`, `exp64`, `weight`; the variate streams of the generator: `STREAM_SAMPLE` (K14's own), `STREAM_ACCEPT`, `STREAM_RESIDUAL`, `STREAM_DRAFT`, `STREAM_GUMBEL` |
 | `stats` | `Fit` | `chi_square`, `chi_square_p`, `total_variation`, `fit`, `gamma_q`, `ln_gamma` |
+
+On the engine's side: `sparkplug_core::engine::HostDrafter` (§7.1, §7.4) and `sparkplug_core::tree` (§7.5).
 
 A step, end to end:
 
@@ -897,45 +1180,50 @@ lookup.extend(out.emitted());                                     // out.rollbac
 
 ### 10.2 Tests and what they establish
 
-`cargo test -p sparkplug-spec`: 62 unit tests and 29 integration tests, CPU only. The engine's host
-windows are tested in `sparkplug-models` (§7.1).
+`cargo test -p sparkplug-spec`: 74 unit tests and 35 integration tests, CPU only. The engine's host
+windows, the hybrid drafter in the engine and the step of a draft tree are tested in `sparkplug-models`
+(§7.1, §7.4, §7.5).
 
 | File | Establishes | Size |
 |---|---|---|
 | `tests/exactness.rs` | Equality emits the K = 0 sequence for any tree, any dead rows and both draws. Rejection preserves the joint distribution of the first three emitted tokens for drawn, deterministic and mixed children. Greedy is exact under both rules. Acceptance matches theory. Two wrong rules fail the same tests. | 1,500 sequences × 5 draft styles, over 20,000 accepting steps; 150,000 trials per histogram: χ² p > 10⁻⁴, total variation < 0.02; the wrong rules at p < 10⁻¹² |
 | `tests/rollback.rs` | I3, I6, I7 and I8 through the whole pipeline on a toy model that reads only the window record: lookup drafter and a second drafter merged, rows dropped under a budget, verification, rollback, GDP checkpoints. The rejection rule leaves the state of what it emitted. | 36,000 tokens at mean_a above 2.0; over 15,000 jumps, 8,000 dropped rows, 800 live cuts, 400 KV moves |
+| `tests/hybrid.rs` | The hybrid drafter's windows, filled from both drafters over a toy trunk: under equality the K = 0 sequence, at temperature 0 and above it; under rejection the joint distribution of the first tokens, each draft accepted as often as under equality. A rule that accepts likely drafts outright fails the same test. | 96 settings of two 400-token requests, over 10,000 accepted drafts; 120,000 trials per histogram: χ² p > 10⁻⁴, total variation < 0.02; the wrong rule at p < 10⁻⁹ |
 | `tests/seam.rs` | Parity with the engine's reference backend (§7.3). | see §7.3 |
 | `tests/no_alloc.rs` | No allocation after construction; the bytes every structure reports. | 2,000 steps per loop |
-| `tests/figures.rs` | Every figure of this document that was not measured on a machine. | 7 tests, one per section with figures |
+| `tests/figures.rs` | Every figure of this document that was not measured on a machine, those of §7.4 excepted (`hybrid`). | 8 tests, one per section with figures |
 | `lookup` unit tests | The longest match is the longest there is; a running match runs no search; overlapping copies; `truncate`; fixed memory and forgetting; wrap at 2³²; candidate ranking and confidences, whatever the room for them and past 64 continuations; the calibrator. | 12,000 positions against brute force |
+| `hybrid` unit tests | The figures of §7.4; new text is left to the MTP drafter; a copy is drafted at full depth and the MTP drafter takes over behind it; a gate that shut opens again; occurrences that disagree; the depth of the MTP drafter; refused settings. | |
 | `tree` unit tests | Chains are the window of version 1; attention sets hold ancestors only; broken trees are refused; the layout of the window record; merging; ranking; fixed and optimal shapes; the lattice of a block drafter. | |
 | `verify`, `coroute`, `projection`, `replay`, `rng`, `stats` unit tests | Commits, stops, budgets and GDP checkpoints on small trees; coupled drafts under every truncation; a routed expert two rows choose is read once, budgets, trimming, plans as permutations of the routes; the published step part by part; the economic prefix of a ranking against every prefix built and costed (200 rankings); replay accounts; Philox known answers; χ² tables. | |
 
 ### 10.3 Measurements owed and open questions
 
-1. **Lookup acceptance on real transcripts.** Token ids of served requests (code edits, tool calls,
-   answers over retrieved text) through the replay of §8. Needs no device. Replayed on this
-   repository's text instead ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md)):
-   - with the MTP drafter on demand, +134.9 % to +176.1 % against the MTP drafter alone where the
-     output copies its prompt, and +4.9 % on new code `[ESTIMATE]`;
-   - as built, +130.2 % to +173.5 %, and +1.7 % on new code.
-
-   Still owed: served transcripts, and the checkpoint's own tokenizer.
-2. **What the KV rows of the MTP block cost in a step without draft steps** (§7.1): bytes and
-   launches of the append, bounded here by one draft step. With item 1 it decides whether a request
-   keeps the MTP drafter beside the lookup drafter: the range of the last column of §8.
-3. **The streamed bandwidth of K03 and K06 at 8 rows.** The step model charges every row at the
+1. **Lookup acceptance on served transcripts.** Token ids of served requests (code edits, tool calls,
+   answers over retrieved text) through the replay of §8. Needs no device. Replayed so far: this
+   repository's text, with the checkpoint's own vocabulary
+   ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md)).
+2. **The hybrid drafter on the device**: E-S2 of
+   [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md), GO at ≥ +10% on the grounded set and
+   ≥ −1% on the bench prompt. It takes an option that opens the engine with the drafter and windows of 4
+   rows (§7.4), and the measured time of each step shape in `StepCosts`: windows of 1 to 4 rows with
+   `Track`, a draft step, and MTP drafts on demand. The first of these also answers what the KV rows of
+   the MTP block cost in a step without draft steps, bounded here by one draft step (§7.1).
+3. **Windows of 5 to 8 rows on the device**: K03, K06, K12 and K13 exact over 8 rows, then
+   `max_window_rows` (§7.1). [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4 has what they are worth
+   beside windows of 4.
+4. **The streamed bandwidth of K03 and K06 at 8 rows.** The step model charges every row at the
    practical bandwidth; K06 as built is compute-bound at one row, 140 GB/s
    ([CUDA_KERNELS.md](CUDA_KERNELS.md) K06), and is not measured at eight. Needs the device.
-4. **How many routed experts the rows of a tree share** (§6.2), from the routes of recorded windows
-   through `CoRouter::set_routes`.
-5. **The calibration of the draft head's probabilities** as confidences (§4.2), and the acceptance of
+5. **How many routed experts the rows of a tree share** (§6.2), from the routes of recorded windows
+   through `CoRouter::set_routes`. With item 6 it decides whether the kernels of §7.5 are built (E-S4).
+6. **The calibration of the draft head's probabilities** as confidences (§4.2), and the acceptance of
    its second and third candidates (§4.3).
-6. **`DropByValue` on the device** needs, per row, the routed experts it may add
+7. **`DropByValue` on the device** needs, per row, the routed experts it may add
    (`floor(path probability × experts_per_token)`); the window record carries only the admission order.
-7. **Lever L3 with jumps**, and **K06 beyond 16 rows**, which only a kernel set of 16 rows per launch
+8. **Lever L3 with jumps**, and **K06 beyond 16 rows**, which only a kernel set of 16 rows per launch
    would meet (§7.2).
-8. **A sampling drafter.** Coupled drafts need noise in the draft head; whether the MTP drafter's
+9. **A sampling drafter.** Coupled drafts need noise in the draft head; whether the MTP drafter's
    acceptance at temperatures above 0 justifies it is `[UNVERIFIED]`.
 
 Limits of the crate as it stands: at most 64 rows per window, 32 routes per row, 65,000 candidates per

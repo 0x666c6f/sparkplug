@@ -451,6 +451,13 @@ KV region, and a `verify_commit` that walks a tree. None of it is built before E
 less: up to K = 7 the ring entries named in E-S1 — the control block of a step already carries seven
 drafts — and from K = 8 the second operand of E-S5.
 
+**Built since, on the reference backend only** ([V2_SPEC_TREE.md](../V2_SPEC_TREE.md)): the step of a draft
+tree, with the tests a CUDA lowering is held to (§7.5 there), and the drafter of E-S2 in the engine (§7.4).
+The tree step turned out to need less than listed above: no mask in K12, which reads only what K11 selects,
+and no scratch KV region, since the window's rows fit in the arena past the committed context. No gate has
+moved: E-S2 and E-S4 are decided on the device, and E-M2 has been replayed on this repository's text but not
+on emitted transcripts ([V2_LOOKUP_ACCEPTANCE.md](../V2_LOOKUP_ACCEPTANCE.md)).
+
 *Bytes on the `moe` profile.*
 
 | | Class | Hypothesis | GO | NO-GO |

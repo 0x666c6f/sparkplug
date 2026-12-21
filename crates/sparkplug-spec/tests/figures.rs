@@ -293,6 +293,32 @@ fn section_7_what_the_seam_costs() {
 }
 
 #[test]
+fn section_7_5_a_fourth_row_behind_a_jump() {
+    // What it takes for a second candidate beside a chain of two drafts to pay for its row. The
+    // share of the routed experts the row would add that are in the window already; its ms; then,
+    // at the acceptance the MTP drafter is published with and at the bench prompt's (M2_NOTES.md
+    // §3): the path probability that is worth it, and for a second candidate of the first draft
+    // how often it has to be right where the first one is wrong.
+    let want =
+        [["0.0", "1.62", "0.17", "0.49", "0.15", "0.31"], ["0.5", "0.94", "0.10", "0.29", "0.09", "0.18"], ["0.8", "0.54", "0.06", "0.16", "0.05", "0.10"]];
+    let three = Window::chain(2);
+    let four = Window::of(&DraftTree::from_parents(0, &[1, 2, 3], &[0, 1, 0]).unwrap());
+    assert_eq!((four.rows, four.jumps), (4.0, 1.0));
+    let mtp_ms = M.step_ms(&three, MTP, Head::Screen);
+    for want in want {
+        let shared: f64 = want[0].parse().unwrap();
+        let experts = M.distinct_experts(3.0) + (1.0 - shared) * (M.distinct_experts(4.0) - M.distinct_experts(3.0));
+        let ms = M.step_ms(&four.with_experts(experts), LOOKUP, Head::Screen) - M.step_ms(&three, LOOKUP, Head::Screen);
+        let mut got = vec![fig(shared, 1), fig(ms, 2)];
+        for [first, second] in [[0.6501, 0.6214], [228.0 / 438.0, 99.0 / 228.0]] {
+            let needed = ms * (1.0 + first + first * second) / mtp_ms;
+            got.extend([fig(needed, 2), fig(needed / (1.0 - first), 2)]);
+        }
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
 fn section_8_replays_of_the_synthetic_sequences() {
     // One MTP draft step, on one Spark and on two: the bound on what a step with lookup drafts
     // spends on the KV rows of the MTP block.

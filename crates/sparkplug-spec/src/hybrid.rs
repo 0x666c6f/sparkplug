@@ -450,6 +450,58 @@ mod tests {
         assert!((cycle.rate * 1e3 - 106.4).abs() < 0.1, "{} tok/s", cycle.rate * 1e3);
     }
 
+    /// The figures of docs/V2_SPEC_TREE.md §7.4: the best window of a chain whose every draft holds
+    /// with the same probability, what it is worth, and the least probability it is taken at.
+    #[test]
+    fn section_7_4_what_a_window_is_worth() {
+        fn best(a: f64, room: usize, cycle: &Cycle) -> (usize, f64) {
+            let mut d = drafter();
+            d.lookup = [[Cell { accepted: 1e6 * a as f32, verified: 1e6 }; LEN_BUCKETS]; Agreement::CLASSES];
+            d.chain = Chain { known: true, drafts: MAX_WINDOW_DRAFTS, len: 4, ..Chain::UNKNOWN };
+            d.room = room;
+            d.best_window(cycle)
+        }
+        let d = drafter();
+        let beside = d.cycle(Some(2));
+        // Probability; then drafts and worth in tokens with room for 3 drafts, and for 7.
+        let want = [
+            ["0.50", "2 -0.36", "2 -0.36"],
+            ["0.60", "3 -0.10", "3 -0.10"],
+            ["0.70", "3 +0.28", "5 +0.37"],
+            ["0.80", "3 +0.73", "7 +1.36"],
+            ["0.90", "3 +1.26", "7 +2.95"],
+            ["0.95", "3 +1.56", "7 +4.02"],
+        ];
+        for want in want {
+            let a: f64 = want[0].parse().unwrap();
+            let [three, seven] = [3, 7].map(|room| best(a, room, &beside)).map(|(n, value)| format!("{n} {value:+.2}"));
+            assert_eq!([three.as_str(), seven.as_str()], want[1..], "drafts that hold with probability {a}");
+        }
+        // What a window has to beat, in tokens, and the least probability that does.
+        let least = |worth: f64, room, cycle: &Cycle| (1..1_000).map(|m| m as f64 / 1e3).find(|&a| best(a, room, cycle).1 > worth).unwrap();
+        let mtp_window = |at_hand: usize| 1.0 + d.mtp_tokens(at_hand) - beside.rate * (d.cfg.costs.window_ms[at_hand] + beside.draft_ms);
+        let on_demand = -beside.rate * beside.on_demand_ms;
+        for (worth, tokens, probability) in [(mtp_window(2), "0.00", "0.63"), (on_demand, "-0.19", "0.57"), (mtp_window(0), "-0.69", "0.24")] {
+            // Adding 0.0 keeps a worth of nothing from printing as `-0.00`.
+            assert_eq!(format!("{:.2}", (worth * 1e2).round() / 1e2 + 0.0), tokens);
+            for room in [3, 7] {
+                assert_eq!(format!("{:.2}", least(worth, room, &beside)), probability, "against {tokens} tokens, room for {room}");
+            }
+        }
+        // Without the MTP drafter: against a step of one token.
+        assert_eq!(format!("{:.2}", least(0.0, 7, &d.cycle(None))), "0.13");
+        // The second MTP draft pays while it holds more often than this behind a right first one:
+        // at the published acceptance of the first, and at that of the bench prompt (M2_NOTES.md §3).
+        for (first, second) in [(0.6501f32, 0.376f32), (0.5205, 0.433)] {
+            let depth = |second: f32| {
+                let mut mtp_acceptance = [second; MAX_WINDOW_DRAFTS];
+                mtp_acceptance[0] = first;
+                HybridDrafter::new(HybridConfig { mtp_acceptance, ..Default::default() }).unwrap().mtp_drafts(2)
+            };
+            assert_eq!((depth(second - 0.001), depth(second + 0.001)), (1, 2), "{first} then {second}");
+        }
+    }
+
     #[test]
     fn new_text_is_the_mtp_drafter_s() {
         let mut d = drafter();
