@@ -8,6 +8,7 @@
 //! |---|---|
 //! | [`glue`] | `SpkSgArgs`, `SpkSgRecord` and the CPU definition of `spk_sg_begin` / `spk_sg_end`: the two glue launches that load a graph's working records from the batch view and store, advance and publish them |
 //! | [`launch`] | owned launcher calls, the M2 calls, and `M2Backend`, the seam's additive extension |
+//! | [`reference`] | `RefM2`, the CPU oracle: the 14 families of `sparkplug-core` plus the M2 entry points |
 //!
 //! # A step, end to end
 //!
@@ -35,6 +36,8 @@
 //!   is an error unless the policy allows it.
 pub mod glue;
 pub mod launch;
+pub mod reference;
 
 pub use glue::{SpkSgArgs, SpkSgRecord, SPK_CTL_IN_PADDING, SPK_NO_DRAFT, SPK_SG_ADVANCE, SPK_SG_MAX_ENTRIES, SPK_SG_PUBLISH};
 pub use launch::{Launch, M2Backend, M2Call, OwnedCall};
+pub use reference::RefM2;
