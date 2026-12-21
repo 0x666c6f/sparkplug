@@ -50,7 +50,8 @@ enum { X_W25 = 0, X_MXFP4 = 1 };
 
 constexpr uint32_t kAbsent = 0x7FC5A17Eu; /* a NaN payload no computation produces */
 constexpr uint32_t kLineRows = 4;         /* rows of a window `k_expert_line` takes: 1 + K */
-constexpr uint32_t kLineAhead = 2;        /* code lines a warp of `k_expert_line` has in flight (1: +1%) */
+constexpr uint32_t kLineAhead = 1;        /* pairs of code lines a warp of `k_expert_line` has in flight (2: no gain) */
+constexpr uint32_t kScaleLines = 4;       /* scale lines of a warp's rows, at most */
 constexpr uint32_t kLineShare = 3;        /* routes of one expert a W1 item of a window takes */
 
 struct ExpP {
@@ -576,23 +577,30 @@ __device__ __forceinline__ float warp_sum(float v) {
  * A code line is 32 words. A W25 word is 16 two-bit codes of one row, and four consecutive words
  * are one 64-column scale group, so a line is eight groups ("quads") in row-major order and lanes
  * 4q … 4q+3 hold quad q. A lane keeps its own word. In `mma.m16n8k16` a lane supplies elements of
- * A row lane/4 and of B column lane/4, at the same four K positions; with the lane's codes as A
- * (through the FP16 codebook) and the activations of the same columns as B, element (q, q) of the
- * result is Σ code · x over the columns the four lanes of quad q presented. Four MMAs walk the 16
- * codes of every word, and the diagonal — lane 4q + q/2, component q mod 2 — holds the eight group
- * sums of the line. The off-diagonal products (codes of one group against activations of another)
- * and A rows 8–15 are computed and ignored.
+ * A rows lane/4 and lane/4 + 8 and of B column lane/4, at the same four K positions; with the
+ * lane's codes as A (through the FP16 codebook) and the activations of the same columns as B,
+ * element (q, q) of the result is Σ code · x over the columns the four lanes of quad q presented.
+ * Four MMAs walk the 16 codes of every word, and the diagonal — lane 4q + q/2, component q mod 2 —
+ * holds the eight group sums of the line. The off-diagonal products (codes of one group against
+ * activations of another) are computed and ignored.
+ *
+ * Two lines share the MMAs and the B loads: line `li` in A rows 0–7 and, in A rows 8–15, the line
+ * that holds the same columns RG rows further down (element (q + 8, q), component 2 + q mod 2). RG
+ * is the least number of rows that ends on a line: 1, or 2 where a row is an odd number of half
+ * lines (W25's W1, 12 groups). A warp's rows are therefore walked 2·RG at a time, and each keeps
+ * the order of sums it has alone.
  *
  * MXFP4 is the same with 8-column words: a byte is two E2M1 codes (`fp4_pair`, the FP16 pairs of
  * `k_expert`'s table), four words are one 32-column group with an E8M0 scale, and two MMAs walk a
  * word (bytes 2u and 2u + 1 against the activations of the same columns).
  *
  * Activations are staged once per item as xs[v][w] = x32[P·w + v], P the FP16 column pairs of a
- * word (8, MXFP4 4), so the B loads of a warp hit 32 banks. Scales are consumed in the same
- * row-major order as quads: one scale line per eight code lines (MXFP4 sixteen: a byte a group),
- * fetched from the lane that holds it by one shuffle. A diagonal lane adds its group sums per row
- * (a line touches at most two rows, since a row has at least eight groups) and a warp reduction
- * closes each row into rs[row].
+ * word (8, MXFP4 4), so the B loads of a warp hit 32 banks. Scales are stored in the same
+ * row-major order as quads: one scale line per eight code lines (MXFP4 sixteen: a byte a group).
+ * A warp's rows have at most kScaleLines of them, all held in registers; a quad's scale comes from
+ * the lane that holds it by one shuffle. A diagonal lane adds its group sums per row (a line
+ * touches at most two rows, since a row has at least eight groups) and a warp reduction closes
+ * each row into rs[row].
  *
  * STAGE 1: an item is one 64-row block of W1 (a warp takes 16 rows; W25 rotates it) for up to EP
  * routes of one expert (over a window, rows that chose it: EP = kLineShare), then
@@ -604,8 +612,9 @@ __device__ __forceinline__ float warp_sum(float v) {
  * words: xs[EP][P][k/(2P)] | rs[EP][OUT] | red[EP][OUT] | slots[EP] | pre[2·(maxg + 1)].
  *
  * The launcher checks what this relies on: records, their four parts and the tensor itself are
- * line-aligned, a row has at least eight groups, and a warp's rows end on a scale line. */
-template <int FMT, int STAGE, uint32_t EP>
+ * line-aligned, a row has at least eight groups, and a warp's rows end on a scale line and take at
+ * most kScaleLines of them. */
+template <int FMT, int STAGE, uint32_t EP, uint32_t RG>
 __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
@@ -645,6 +654,7 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
   const uint32_t q = lane >> 2, tq = lane & 3u;
   const bool diag = tq == (q >> 1);
   const uint32_t nl = RW * p.k / (32u * WC); /* code lines of a warp's RW rows */
+  const uint32_t lg = RG * G / 8u;           /* code lines of RG rows */
   /* The items in as few rounds as the grid allows, and every round as wide as the others. With a
    * stride of the grid the last round is whatever is left, and a few blocks streaming alone do
    * not fill the memory system (M1_NOTES.md §5.2): three rows of eight routes took 225 µs with a
@@ -683,12 +693,31 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
     const uint32_t r_a = sub * OUT + warp * RW;
     const uint32_t* cl = (const uint32_t*)(rec + p.off_codes + (uint64_t)r_a * (p.k / (W25 ? 4u : 2u)));
     const uint32_t* sl = (const uint32_t*)(rec + p.off_scales + (uint64_t)r_a * G * (W25 ? 2u : 1u));
-    /* The warp's first code lines and scale line are on their way while the block stages the
-     * activations, and each later line kLineAhead lines before it is consumed. */
-    uint32_t ahead[kLineAhead];
+    /* The warp's scale lines and first code lines are on their way while the block stages the
+     * activations, and each later pair of lines kLineAhead pairs before it is consumed. */
+    uint32_t sr[kScaleLines];
 #pragma unroll
-    for (uint32_t d = 0; d < kLineAhead; d++) ahead[d] = d < nl ? K06_LDW(cl + d * 32u + lane) : 0u;
-    uint32_t sn = K06_LDW(sl + lane);
+    for (uint32_t d = 0; d < kScaleLines; d++) sr[d] = d * SL < nl ? K06_LDW(sl + d * 32u + lane) : 0u;
+    /* The lines come in pairs (li, li + lg): the same columns of rows RG apart. `fi`, `fl` walk the
+     * pairs being requested, `li`, `l` those being consumed. */
+    uint32_t fi = 0u, fl = 0u;
+    uint32_t wa[kLineAhead], wb[kLineAhead];
+    auto fetch = [&](uint32_t d) {
+      if (fi < nl) {
+        wa[d] = K06_LDW(cl + fi * 32u + lane);
+        wb[d] = K06_LDW(cl + (fi + lg) * 32u + lane);
+      }
+      fi++;
+      if (++fl == lg) {
+        fl = 0u;
+        fi += lg;
+      }
+    };
+#pragma unroll
+    for (uint32_t d = 0; d < kLineAhead; d++) {
+      wa[d] = wb[d] = 0u;
+      fetch(d);
+    }
 #pragma unroll
     for (uint32_t j = 0; j < EP; j++) {
       if ((live >> j) & 1u) {
@@ -701,45 +730,55 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
     }
     __syncthreads();
 
-    uint32_t sreg = 0u, g0 = 0u, row0 = 0u; /* the line's first quad is group g0 of row r_a + row0 */
-    float acc0[EP], acc1[EP];               /* a route's share of rows row0 and row0 + 1 */
+    uint32_t li = 0u, l = 0u, g0 = 0u, row0 = 0u; /* line li's first quad is group g0 of row r_a + row0 */
+    float acc[EP][2][RG];                         /* a route's share of rows row0 (+ 1), of either line */
 #pragma unroll
-    for (uint32_t j = 0; j < EP; j++) acc0[j] = acc1[j] = 0.0f;
-    for (uint32_t li = 0; li < nl; li++) {
-      if ((li % SL) == 0u) {
-        sreg = sn;
-        if (li + SL < nl) sn = K06_LDW(sl + (li / SL + 1u) * 32u + lane);
-      }
-      const uint32_t w = ahead[0];
+    for (uint32_t j = 0; j < EP; j++)
 #pragma unroll
-      for (uint32_t d = 0; d + 1u < kLineAhead; d++) ahead[d] = ahead[d + 1u];
-      ahead[kLineAhead - 1u] = li + kLineAhead < nl ? K06_LDW(cl + (li + kLineAhead) * 32u + lane) : 0u;
-      uint32_t gq = g0 + q, rq = row0;
-      if (gq >= G) {
-        gq -= G;
-        rq++;
+      for (uint32_t h = 0; h < RG; h++) acc[j][0][h] = acc[j][1][h] = 0.0f;
+    while (li < nl) {
+      const uint32_t w0 = wa[0], w1 = wb[0];
+#pragma unroll
+      for (uint32_t d = 0; d + 1u < kLineAhead; d++) {
+        wa[d] = wa[d + 1u];
+        wb[d] = wb[d + 1u];
       }
+      fetch(kLineAhead - 1u);
+      uint32_t gq = g0 + q;
+      const bool nxt = RG > 1u && gq >= G;    /* the quad belongs to the row after row0 */
+      if (nxt) gq -= G;
       const uint32_t wr = gq * 4u + tq; /* the word's place in its row: columns WC·wr … WC·wr + WC − 1 */
-      constexpr uint32_t NM = W25 ? 4u : 2u; /* MMAs a word takes */
-      uint32_t a_lo[NM], a_hi[NM];
+      constexpr uint32_t NM = W25 ? 4u : 2u; /* MMAs a pair of words takes */
+      uint32_t a[NM][4];
 #pragma unroll
       for (uint32_t u = 0; u < NM; u++) {
         if (W25) {
-          const uint32_t sh = w >> (2u * u);
-          a_lo[u] = w25_pair(sh & 0x0303u);
-          a_hi[u] = w25_pair((sh >> 16) & 0x0303u);
+          const uint32_t s0 = w0 >> (2u * u), s1 = w1 >> (2u * u);
+          a[u][0] = w25_pair(s0 & 0x0303u);
+          a[u][1] = w25_pair(s1 & 0x0303u);
+          a[u][2] = w25_pair((s0 >> 16) & 0x0303u);
+          a[u][3] = w25_pair((s1 >> 16) & 0x0303u);
         } else {
-          a_lo[u] = fp4_pair((w >> (16u * u)) & 255u);
-          a_hi[u] = fp4_pair((w >> (16u * u + 8u)) & 255u);
+          a[u][0] = fp4_pair((w0 >> (16u * u)) & 255u);
+          a[u][1] = fp4_pair((w1 >> (16u * u)) & 255u);
+          a[u][2] = fp4_pair((w0 >> (16u * u + 8u)) & 255u);
+          a[u][3] = fp4_pair((w1 >> (16u * u + 8u)) & 255u);
         }
       }
-      float sc;
-      if (W25) {
-        const uint32_t sw = __shfl_sync(0xFFFFFFFFu, sreg, 4u * (li & 7u) + (q >> 1));
-        sc = f16_to_f32((uint16_t)((q & 1u) ? sw >> 16 : sw));
-      } else {
-        const uint32_t sw = __shfl_sync(0xFFFFFFFFu, sreg, 2u * (li & 15u) + (q >> 2));
-        sc = e8m0_value((sw >> (8u * (q & 3u))) & 255u);
+      float sc[2];
+#pragma unroll
+      for (uint32_t h = 0; h < 2u; h++) {
+        const uint32_t ln = li + h * lg, at = ln / SL;
+        uint32_t sreg = sr[0];
+#pragma unroll
+        for (uint32_t d = 1; d < kScaleLines; d++) sreg = at == d ? sr[d] : sreg;
+        if (W25) {
+          const uint32_t sw = __shfl_sync(0xFFFFFFFFu, sreg, 4u * (ln & 7u) + (q >> 1));
+          sc[h] = f16_to_f32((uint16_t)((q & 1u) ? sw >> 16 : sw));
+        } else {
+          const uint32_t sw = __shfl_sync(0xFFFFFFFFu, sreg, 2u * (ln & 15u) + (q >> 2));
+          sc[h] = e8m0_value((sw >> (8u * (q & 3u))) & 255u);
+        }
       }
 #pragma unroll
       for (uint32_t j = 0; j < EP; j++) {
@@ -748,32 +787,47 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
           float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
           for (uint32_t u = 0; u < NM; u++) {
-            const uint32_t a[4] = {a_lo[u], 0u, a_hi[u], 0u};
             /* W25: pairs u and 4 + u of the word; MXFP4: pairs 2u and 2u + 1. */
             const uint32_t b[2] = {xj[(W25 ? u : 2u * u) * kw + wr], xj[(W25 ? 4u + u : 2u * u + 1u) * kw + wr]};
-            mma_m16n8k16(c, a, b);
+            mma_m16n8k16(c, a[u], b);
           }
-          const float v = diag ? sc * ((q & 1u) ? c[1] : c[0]) : 0.0f;
-          if (rq == row0) {
-            acc0[j] += v;
+          const float v0 = diag ? sc[0] * ((q & 1u) ? c[1] : c[0]) : 0.0f;
+          const float v1 = diag ? sc[1] * ((q & 1u) ? c[3] : c[2]) : 0.0f;
+          if (!nxt) {
+            acc[j][0][0] += v0;
+            acc[j][1][0] += v1;
           } else {
-            acc1[j] += v;
+            acc[j][0][RG - 1u] += v0;
+            acc[j][1][RG - 1u] += v1;
           }
         }
       }
       g0 += 8u;
-      if (g0 >= G) { /* row0 is complete: the warp's sums, then the next row takes its place */
+      if (g0 >= G) { /* row0 is complete, in both lines: the warp's sums, then the next row takes its place */
 #pragma unroll
         for (uint32_t j = 0; j < EP; j++) {
           if ((live >> j) & 1u) {
-            const float sum = warp_sum(acc0[j]);
-            if (lane == 0) rs[j * OUT + warp * RW + row0] = sum;
+            const float s0 = warp_sum(acc[j][0][0]), s1 = warp_sum(acc[j][1][0]);
+            if (lane == 0) {
+              rs[j * OUT + warp * RW + row0] = s0;
+              rs[j * OUT + warp * RW + row0 + RG] = s1;
+            }
           }
-          acc0[j] = acc1[j];
-          acc1[j] = 0.0f;
+#pragma unroll
+          for (uint32_t h = 0; h + 1u < RG; h++) {
+            acc[j][0][h] = acc[j][0][h + 1u];
+            acc[j][1][h] = acc[j][1][h + 1u];
+          }
+          acc[j][0][RG - 1u] = acc[j][1][RG - 1u] = 0.0f;
         }
         g0 -= G;
         row0++;
+      }
+      li++;
+      if (++l == lg) { /* past the partners of the lines just done */
+        l = 0u;
+        li += lg;
+        row0 += RG;
       }
     }
     __syncthreads();
@@ -866,7 +920,7 @@ SpkStatus launch_stage(SpkRt* rt, const ExpP& p, const char* what) {
   return spk_launched(rt, STAGE == 1 ? "expert W1" : "expert W2");
 }
 
-template <int FMT, int STAGE, uint32_t EP>
+template <int FMT, int STAGE, uint32_t EP, uint32_t RG>
 SpkStatus launch_line_ep(SpkRt* rt, const ExpP& p) {
   constexpr uint32_t OUT = STAGE == 1 ? 64u : 16u;
   const uint64_t worst = (uint64_t)p.rows * p.top_k * (p.n / OUT);
@@ -874,7 +928,7 @@ SpkStatus launch_line_ep(SpkRt* rt, const ExpP& p) {
   /* One item per block when the device holds them, and no more blocks than it holds at once:
    * a block placed only when another has left takes its rounds after everyone else's. */
   int per_sm = 0;
-  SPK_CUDA(rt, cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_expert_line<FMT, STAGE, EP>, 128, smem));
+  SPK_CUDA(rt, cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_expert_line<FMT, STAGE, EP, RG>, 128, smem));
   const uint32_t cap = (uint32_t)rt->sm_count * (uint32_t)(per_sm > 0 ? per_sm : 1);
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
   /* A window of several rows is not a dependent launch (spk_launch_alone): its items take more
@@ -883,9 +937,9 @@ SpkStatus launch_line_ep(SpkRt* rt, const ExpP& p) {
    * instead of 262 µs at three rows. Over a K = 2 step the two line stages are 0.16 ms shorter
    * this way. One row is one round and stays dependent: placed early it saves 1.4 µs a call. */
   if (p.rows > 1u) {
-    spk_launch_alone(rt, k_expert_line<FMT, STAGE, EP>, blocks, 128, smem, p);
+    spk_launch_alone(rt, k_expert_line<FMT, STAGE, EP, RG>, blocks, 128, smem, p);
   } else {
-    spk_launch(rt, k_expert_line<FMT, STAGE, EP>, blocks, 128, smem, p);
+    spk_launch(rt, k_expert_line<FMT, STAGE, EP, RG>, blocks, 128, smem, p);
   }
   return spk_launched(rt, STAGE == 1 ? "expert W1 lines" : "expert W2 lines");
 }
@@ -897,10 +951,12 @@ SpkStatus launch_line_ep(SpkRt* rt, const ExpP& p) {
  * 145.3) one route an item; 216 µs either way when no expert is shared. */
 template <int FMT, int STAGE>
 SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
+  /* Rows whose lines start at a line: every row, or (W25's W1) every second. */
+  const bool two = (p.k / (FMT == X_W25 ? 64u : 32u)) % 8u != 0;
   if constexpr (STAGE == 1) {
-    if (p.rows > 1u) return launch_line_ep<FMT, STAGE, kLineShare>(rt, p);
+    if (p.rows > 1u) return two ? launch_line_ep<FMT, STAGE, kLineShare, 2u>(rt, p) : launch_line_ep<FMT, STAGE, kLineShare, 1u>(rt, p);
   }
-  return launch_line_ep<FMT, STAGE, 1u>(rt, p);
+  return two ? launch_line_ep<FMT, STAGE, 1u, 2u>(rt, p) : launch_line_ep<FMT, STAGE, 1u, 1u>(rt, p);
 }
 
 constexpr uint32_t kXgSmemLimit = 98304;
@@ -945,7 +1001,7 @@ static bool lines_fit(uintptr_t dev, uint64_t record, const uint64_t* so, uint32
   if ((dev | record | so[1] | so[2] | so[3]) & 127u) return false;
   const uint32_t gc = FMT == X_W25 ? 64u : 32u, per_line = FMT == X_W25 ? 64u : 128u;
   const uint32_t g1 = kl / gc, g2 = nm / gc;
-  return g1 >= 8u && (16u * g1) % per_line == 0 && g2 >= 8u && (4u * g2) % per_line == 0 && nm <= 16384u && kl <= 16384u;
+  return g1 >= 8u && (16u * g1) % per_line == 0 && 16u * g1 <= kScaleLines * per_line && g2 >= 8u && (4u * g2) % per_line == 0 && 4u * g2 <= kScaleLines * per_line;
 }
 
 template <int FMT>
