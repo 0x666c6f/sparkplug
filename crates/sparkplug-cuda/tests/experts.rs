@@ -3,6 +3,8 @@
 //! diagonal as group sums), against the reference backend through the shadow backend. The tiny
 //! fixture cannot reach this path: its expert rows have fewer than eight scale groups. The same
 //! records placed off a line boundary take the general kernel and must agree as well.
+//! A window of many tokens (K07) takes the blocked GEMM (`k_expert_gemm`) and is held to the
+//! reference the same way, with experts of 1 to more than 96 routes and pruned slots.
 //! Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
 
@@ -124,6 +126,66 @@ fn run(offset: u64, routes: &[(u32, u32, f32)], salt: u64) {
     eprintln!("K06 at model geometry, records at offset {offset}, {} routes:\n{}", routes.len(), rep.table());
     assert!(rep.failures.is_empty(), "{} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
     assert!(rep.reference_only().is_empty() && rep.families.get("K06").is_some_and(|f| f.launches == 1));
+}
+
+/// A `Groups` record over `rows` tokens: routes (token, expert, slot, weight), grouped by expert in
+/// order of first appearance.
+fn window_groups<B: Backend>(b: &mut B, n_experts: u32, rows: u32, routes: &[(u32, u32, u32, f32)]) -> Dev {
+    let lay = GroupsLayout::new(n_experts, rows, TOP_K);
+    let mut rec = vec![0u8; lay.bytes() as usize];
+    let mut put_i32 = |off: u64, v: &[i32]| {
+        for (i, x) in v.iter().enumerate() {
+            rec[off as usize + 4 * i..off as usize + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        }
+    };
+    let mut experts: Vec<u32> = vec![];
+    for r in routes {
+        if !experts.contains(&r.1) {
+            experts.push(r.1);
+        }
+    }
+    let ordered: Vec<(u32, u32, u32, f32)> = experts.iter().flat_map(|&e| routes.iter().copied().filter(move |r| r.1 == e)).collect();
+    put_i32(0, &[experts.len() as i32]);
+    put_i32(lay.expert_off(), &experts.iter().map(|&e| e as i32).collect::<Vec<_>>());
+    put_i32(lay.count_off(), &experts.iter().map(|&e| routes.iter().filter(|r| r.1 == e).count() as i32).collect::<Vec<_>>());
+    put_i32(lay.token_off(), &ordered.iter().map(|r| r.0 as i32).collect::<Vec<_>>());
+    put_i32(lay.slot_off(), &ordered.iter().map(|r| r.2 as i32).collect::<Vec<_>>());
+    put_i32(lay.weight_off(), &ordered.iter().map(|r| r.3.to_bits() as i32).collect::<Vec<_>>());
+    put(b, &rec, MemClass::Scratch)
+}
+
+/// K07 over a window: expert 3 takes every token (two chunks of routes, the second partial), expert
+/// 0 one token, expert 11 nine (a batch and one route), expert 7 seventeen; most slots stay pruned
+/// and the last token keeps a single route. Both stages run tile groups with dead warps (W1: 256
+/// tiles in groups of 24) and whole ones (W2: 48 tiles).
+#[test]
+fn a_window_takes_the_gemm_and_meets_the_reference() {
+    const ROWS: u32 = 120;
+    let (mut b, parity) = ShadowBackend::new().expect("backend");
+    let (mut args, n) = setup(&mut b, 0, 1, 5);
+    let rows = ROWS as usize;
+    let x: Vec<f32> = (0..rows * K_LAT).map(|i| (hash(77 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
+    args.a = put(&mut b, &f32_to_f16_bytes(&x), MemClass::Scratch);
+    args.h = put(&mut b, &vec![0u8; rows * TOP_K as usize * N_MID * 2], MemClass::Scratch);
+    args.y = put(&mut b, &vec![0u8; rows * TOP_K as usize * K_LAT * 4], MemClass::Scratch);
+    args.out = put(&mut b, &vec![0u8; rows * K_LAT * 2], MemClass::Scratch);
+    args.rows = ROWS;
+    args.chunk_rows = ROWS;
+    let mut routes: Vec<(u32, u32, u32, f32)> = (0..ROWS).map(|t| (t, 3, t % 3, 0.2 + (t % 5) as f32 * 0.03)).collect();
+    routes.push((40, 0, 9, 0.4));
+    routes.extend((0..9).map(|i| (10 + 11 * i, 11, 4 + i % 2, 0.15)));
+    routes.extend((0..17).map(|i| (2 + 6 * i, 7, 6 + i % 3, 0.05 + i as f32 * 0.01)));
+    args.groups = window_groups(&mut b, n, ROWS, &routes);
+    b.launch(&KernelCall::W25Prefill(&args)).unwrap();
+    b.sync().unwrap();
+    let mut got = vec![0u8; rows * K_LAT * 2];
+    b.read(args.out, &mut got).unwrap();
+    let got = bf16_slice_to_f32(&got);
+    assert!(got.iter().all(|v| v.is_finite()) && got.chunks(K_LAT).all(|row| row.iter().any(|&v| v.abs() > 0.1)), "the output is degenerate");
+    let rep = parity.snapshot();
+    eprintln!("K07 at model geometry, {ROWS} tokens, {} routes:\n{}", routes.len(), rep.table());
+    assert!(rep.failures.is_empty(), "{} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
+    assert!(rep.reference_only().is_empty() && rep.families.get("K07").is_some_and(|f| f.launches == 1));
 }
 
 /// Seven routes over ten slots (three slots pruned), an expert routed twice, the first and the
