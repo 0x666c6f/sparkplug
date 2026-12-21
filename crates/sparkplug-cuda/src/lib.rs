@@ -17,6 +17,7 @@ pub mod ffi;
 pub mod shadow;
 
 // M2 (additive): step graphs and the levers L1–L4. docs/M2_STEPGRAPH_NOTES.md.
+pub mod levers;
 pub mod step_graph;
 
 /// Whether this build links the CUDA kernels.
