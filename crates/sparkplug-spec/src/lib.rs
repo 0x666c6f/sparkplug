@@ -1,5 +1,6 @@
 //! sparkplug-spec: speculation beyond K = 2 and the routed-expert cost that comes with it
-//! (docs/V2_SPEC_TREE.md). A CPU reference; nothing in the engine depends on it yet.
+//! (docs/V2_SPEC_TREE.md). A CPU reference with no dependency; with feature `engine` its lookup
+//! drafter is the engine's host drafter (`sparkplug_core::engine::HostDrafter`).
 //!
 //! A decode step reads the dense trunk once whatever its window holds, so a longer or wider
 //! window is paid for almost entirely in routed experts: every row routes to its own experts and
@@ -22,15 +23,20 @@
 //!   the rows it serves), counts the bytes that streams, and can hold the union under a budget by
 //!   dropping the rows that are not worth their experts.
 //!
-//! [`projection`] is the step model of SPEC.md §4 with the window as a parameter, [`replay`]
-//! measures what the lookup drafter would have drafted on a recorded token sequence, [`rng`] is
-//! the counter-based generator of the engine and [`stats`] the tests' goodness-of-fit arithmetic.
+//! [`drafter`] runs the lookup index as a decode loop does — one chain per step, cut by a policy,
+//! calibrated by what verification accepted — for the engine and for [`replay`], which measures
+//! what the lookup drafter would have drafted on a recorded token sequence. [`projection`] is the
+//! step model of SPEC.md §4 with the window as a parameter, [`rng`] is the counter-based generator
+//! of the engine and [`stats`] the tests' goodness-of-fit arithmetic.
 //!
 //! **No allocation after construction.** Every structure takes its capacities when it is built;
 //! `tests/no_alloc.rs` runs each per-step entry point under a counting allocator.
 #![forbid(unsafe_code)]
 
 pub mod coroute;
+pub mod drafter;
+#[cfg(feature = "engine")]
+pub mod engine;
 pub mod lookup;
 pub mod projection;
 pub mod replay;
@@ -42,6 +48,7 @@ pub mod verify;
 mod frontier;
 
 pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
+pub use drafter::{DraftPolicy, LookupDrafter};
 pub use lookup::{LookupConfig, LookupIndex, LookupMatch};
 pub use tree::{DraftTree, NodeId, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
 pub use verify::{Draw, Outcome, Rollback, Row, Rule, SamplingParams, StepState, TargetRows, Verifier, VerifyInput};

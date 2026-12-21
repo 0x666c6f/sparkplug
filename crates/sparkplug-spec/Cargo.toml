@@ -7,8 +7,13 @@ license.workspace = true
 rust-version.workspace = true
 
 # The library has no dependency: it is the oracle a device implementation is held to, and it
-# must build wherever the workspace does.
+# must build wherever the workspace does. Feature `engine` adds the lookup drafter as the engine's
+# host drafter (`sparkplug_core::engine::HostDrafter`).
 [dependencies]
+sparkplug-core = { workspace = true, optional = true }
+
+[features]
+engine = ["dep:sparkplug-core"]
 
 [dev-dependencies]
 # Parity only: the sampler of K14 and the router of K05, as the reference backend computes them.

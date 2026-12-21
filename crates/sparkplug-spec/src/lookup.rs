@@ -470,6 +470,15 @@ impl LookupIndex {
     /// that the one before it was accepted. Returns the number of drafts written.
     pub fn draft(&mut self, out: &mut [(TokenId, f32)]) -> usize {
         let Some(m) = self.longest_match() else { return 0 };
+        self.chain(&m, out)
+    }
+
+    /// The draft chain of `m`, the longest match since the last push, with the estimated
+    /// acceptance of each draft given that the one before it was accepted ([`LookupIndex::draft`]).
+    pub fn chain(&self, m: &LookupMatch, out: &mut [(TokenId, f32)]) -> usize {
+        if m.source < self.floor || m.source >= self.len || m.distance == 0 {
+            return 0;
+        }
         for (k, o) in out.iter_mut().enumerate() {
             *o = (self.tok(m.source + k as u64 % m.distance), self.calib.rate(m.len.saturating_add(k as u32)));
         }
