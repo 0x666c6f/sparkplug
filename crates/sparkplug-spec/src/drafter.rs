@@ -30,6 +30,8 @@ pub struct LookupDrafter {
     max_drafts: usize,
     /// `step_ms[k]`: the time of a step of `k` drafts, for the economic policy.
     step_ms: [f64; MAX_ROWS],
+    /// The tokens per second a proposal has to beat, for the economic policy.
+    floor_tok_s: f64,
     /// The match the last proposal came from, until its verification is observed.
     matched: Option<LookupMatch>,
 }
@@ -41,16 +43,39 @@ impl LookupDrafter {
         if max_drafts == 0 || max_drafts >= MAX_ROWS {
             return Err(SpecError::Config("1 to 63 drafts per step"));
         }
-        Ok(LookupDrafter { index: LookupIndex::new(lookup)?, policy: DraftPolicy::Fixed, max_drafts, step_ms: [1.0; MAX_ROWS], matched: None })
+        Ok(LookupDrafter {
+            index: LookupIndex::new(lookup)?,
+            policy: DraftPolicy::Fixed,
+            max_drafts,
+            step_ms: [1.0; MAX_ROWS],
+            floor_tok_s: 0.0,
+            matched: None,
+        })
     }
 
     /// Cuts each chain where tokens per second is largest when a step of `k` drafts takes
     /// `step_ms[k]` ([`DraftPolicy::Economic`]); `step_ms` covers 0 to `max_drafts` drafts.
-    pub fn economic(mut self, step_ms: &[f64]) -> Result<Self, SpecError> {
+    pub fn economic(self, step_ms: &[f64]) -> Result<Self, SpecError> {
+        let plain = step_ms.first().map_or(0.0, |&ms| 1e3 / ms);
+        self.economic_over(step_ms, plain)
+    }
+
+    /// [`economic`](Self::economic) beside another drafter: a chain is proposed only where its
+    /// tokens per second beat `floor_tok_s`, what the step would do without it. That is
+    /// `1e3 / step_ms[0]` when the step would be a plain one, and the other drafter's rate when it
+    /// drafts the steps lookup leaves — the MTP drafter of version 1, 2.054 tokens per 19.31 ms
+    /// step, sets a floor of 106.4 tok/s, a third above a plain step's 70.5 `[ESTIMATE]`.
+    /// `step_ms[k]` for `k ≥ 1` then includes what that drafter spends in a step it does not
+    /// draft (the MTP block keeps its KV rows: [`crate::replay::ReplayConfig::draft_step_ms`]).
+    pub fn economic_over(mut self, step_ms: &[f64], floor_tok_s: f64) -> Result<Self, SpecError> {
         if step_ms.len() <= self.max_drafts || step_ms.len() > MAX_ROWS || step_ms.iter().any(|&ms| !(ms.is_finite() && ms > 0.0)) {
             return Err(SpecError::Config("a positive step time for 0 to max_drafts drafts"));
         }
+        if !(floor_tok_s.is_finite() && floor_tok_s > 0.0) {
+            return Err(SpecError::Config("a positive rate for the step without lookup drafts"));
+        }
         self.step_ms[..step_ms.len()].copy_from_slice(step_ms);
+        self.floor_tok_s = floor_tok_s;
         self.policy = DraftPolicy::Economic;
         Ok(self)
     }
@@ -98,7 +123,7 @@ impl LookupDrafter {
                 p *= c.1;
                 *dst = p;
             }
-            n = economic_prefix(&self.step_ms, &path[..n]);
+            n = economic_prefix(&self.step_ms, &path[..n], self.floor_tok_s);
         }
         self.matched = Some(m);
         for (o, c) in out.iter_mut().zip(&chain[..n]) {
@@ -117,10 +142,11 @@ impl LookupDrafter {
     }
 }
 
-/// How many of the drafts to keep so that tokens per second is largest: `path[i]` is the
-/// probability that draft `i + 1` is accepted and `step_ms[k]` the time of a step with `k` drafts.
-pub(crate) fn economic_prefix(step_ms: &[f64], path: &[f32]) -> usize {
-    let mut best = (0usize, 1e3 / step_ms[0]);
+/// How many of the drafts to keep so that tokens per second is largest, 0 unless it beats
+/// `floor_tok_s`: `path[i]` is the probability that draft `i + 1` is accepted and `step_ms[k]` the
+/// time of a step with `k` drafts.
+pub(crate) fn economic_prefix(step_ms: &[f64], path: &[f32], floor_tok_s: f64) -> usize {
+    let mut best = (0usize, floor_tok_s);
     let mut tokens = 1.0f64;
     for (i, &p) in path.iter().enumerate() {
         tokens += p as f64;
@@ -188,10 +214,36 @@ mod tests {
     fn the_economic_policy_cuts_where_the_step_model_says() {
         // A draft that is never accepted is not worth a step that costs more.
         let step_ms: Vec<f64> = (0..8).map(|k| 10.0 + k as f64).collect();
-        assert_eq!(economic_prefix(&step_ms, &[0.05, 0.01]), 0);
-        assert_eq!(economic_prefix(&step_ms, &[0.95, 0.9, 0.85]), 3);
+        assert_eq!(economic_prefix(&step_ms, &[0.05, 0.01], 100.0), 0);
+        assert_eq!(economic_prefix(&step_ms, &[0.95, 0.9, 0.85], 100.0), 3);
         assert!(drafter().economic(&step_ms[..7]).is_err(), "no time for 7 drafts");
         assert!(drafter().economic(&step_ms).is_ok());
+        assert!(drafter().economic_over(&step_ms, 0.0).is_err());
         assert!(LookupDrafter::new(LookupConfig::default(), 64).is_err());
+    }
+
+    #[test]
+    fn beside_another_drafter_a_chain_has_to_beat_its_rate() {
+        // Three drafts at 0.9 each: 3.44 tokens in 13 ms, 265 tok/s; one: 1.9 tokens in 11 ms,
+        // 173 tok/s.
+        let step_ms: Vec<f64> = (0..8).map(|k| 10.0 + k as f64).collect();
+        let path = [0.9, 0.81, 0.729];
+        assert_eq!(economic_prefix(&step_ms, &path, 100.0), 3);
+        assert_eq!(economic_prefix(&step_ms, &path, 300.0), 0, "the other drafter does better");
+        // The drafter: a sure chain of 7 is kept whatever the floor below its rate.
+        let text: Vec<TokenId> = (100..140).collect();
+        let mut out = [0; 7];
+        for (floor, drafts) in [(100.0, 7), (1e4, 0)] {
+            let mut d = drafter().economic_over(&step_ms, floor).unwrap();
+            d.begin(&text);
+            for _ in 0..4 {
+                d.extend(&text[..10]);
+                let n = d.propose(&mut out);
+                d.observe(n, false);
+            }
+            d.begin(&text);
+            d.extend(&text[..10]);
+            assert_eq!(d.propose(&mut out), drafts, "floor {floor}");
+        }
     }
 }

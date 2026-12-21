@@ -28,6 +28,11 @@ impl HostDrafter for LookupDrafter {
 
 /// Builds copies of `proto` for the engine, one per request it can hold active: an index each,
 /// of `proto`'s size, with its policy and calibration.
+///
+/// A proposal takes its step from the MTP drafter, so for requests that also speculate with it
+/// `proto` should be [`LookupDrafter::economic_over`] the MTP drafter's rate: on new code and
+/// prose, drafting whenever there is a match runs below the MTP drafter alone
+/// (docs/V2_LOOKUP_ACCEPTANCE.md).
 pub fn factory(proto: LookupDrafter) -> HostDrafterFactory {
     Arc::new(move || Box::new(proto.clone()))
 }

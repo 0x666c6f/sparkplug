@@ -27,6 +27,8 @@ pub trait HostDrafter: Send {
     fn extend(&mut self, emitted: &[TokenId]);
     /// Up to `out.len()` drafts for the tokens after the last one given; returns how many were
     /// written. With none, the step's window is the MTP drafter's (its drafts at hand), or row 0.
+    /// A proposal takes the step from the MTP drafter, so beside it a drafter should propose only
+    /// what beats an MTP step (docs/V2_LOOKUP_ACCEPTANCE.md).
     fn propose(&mut self, out: &mut [TokenId]) -> usize;
     /// What verification made of the last proposal, whose `drafted` drafts all ran: the leading
     /// `accepted` were the tokens sampled for their rows, and `refused` tells whether the next one

@@ -81,6 +81,9 @@ pub struct ReplayReport {
     pub draft_ms: f64,
     /// Modelled time of the steps without a draft (one token each).
     pub plain_ms: f64,
+    /// Steps without a draft right after a step with one. Beside the MTP drafter, as the engine
+    /// is built, such a step has no MTP drafts at hand: the step before drafted none.
+    pub resumes: u64,
     pub drafted: u64,
     pub accepted: u64,
     /// Rows over all steps.
@@ -129,6 +132,16 @@ impl ReplayReport {
     pub fn blended_tok_s(&self, step_ms: f64, tokens_per_step: f64, upkeep_ms: f64) -> f64 {
         let plain_tokens = (self.emitted - self.draft_tokens) as f64;
         let ms = self.draft_ms + self.draft_steps as f64 * upkeep_ms + plain_tokens / tokens_per_step * step_ms;
+        self.emitted as f64 * 1e3 / ms.max(f64::MIN_POSITIVE)
+    }
+
+    /// [`blended_tok_s`](Self::blended_tok_s) as the engine is built, without the MTP drafter on
+    /// demand (docs/V2_SPEC_TREE.md §7.1): each step that resumes the other drafter after lookup
+    /// drafts ([`resumes`](Self::resumes)) emits one token in `resume_ms`, the drafts it runs for
+    /// the next step included `[ESTIMATE]`.
+    pub fn blended_tok_s_as_built(&self, step_ms: f64, tokens_per_step: f64, upkeep_ms: f64, resume_ms: f64) -> f64 {
+        let plain_tokens = (self.emitted - self.draft_tokens - self.resumes) as f64;
+        let ms = self.draft_ms + self.draft_steps as f64 * upkeep_ms + self.resumes as f64 * resume_ms + plain_tokens / tokens_per_step * step_ms;
         self.emitted as f64 * 1e3 / ms.max(f64::MIN_POSITIVE)
     }
 }
@@ -180,6 +193,7 @@ pub fn replay_with(drafter: &mut LookupDrafter, tokens: &[TokenId], cfg: &Replay
         draft_tokens: 0,
         draft_ms: 0.0,
         plain_ms: 0.0,
+        resumes: 0,
         drafted: 0,
         accepted: 0,
         rows: 0,
@@ -187,6 +201,7 @@ pub fn replay_with(drafter: &mut LookupDrafter, tokens: &[TokenId], cfg: &Replay
         accepted_by_depth: [0; MAX_ROWS],
         by_match_len: [(0, 0); LEN_BUCKETS],
     };
+    let mut drafted_last = false;
     let mut step_ms = [0.0f64; MAX_ROWS];
     for (k, ms) in step_ms.iter_mut().enumerate() {
         *ms = cfg.step_ms(k);
@@ -218,7 +233,9 @@ pub fn replay_with(drafter: &mut LookupDrafter, tokens: &[TokenId], cfg: &Replay
             rep.draft_ms += step_ms[n];
         } else {
             rep.plain_ms += step_ms[0];
+            rep.resumes += drafted_last as u64;
         }
+        drafted_last = n > 0;
     }
     for (b, slot) in rep.by_match_len.iter_mut().enumerate() {
         let (a, v) = drafter.index().calibrator().observed(b);
@@ -373,6 +390,7 @@ mod tests {
         assert!(rep.accepted_by_depth.windows(2).all(|w| w[1] <= w[0]), "a draft is accepted only below an accepted draft");
         let verified: u64 = rep.by_match_len.iter().map(|b| b.1).sum();
         assert!(rep.by_match_len.iter().map(|b| b.0).sum::<u64>() == rep.accepted && verified >= rep.accepted && verified <= rep.drafted);
+        assert!(rep.resumes <= rep.draft_steps && rep.resumes <= rep.steps - rep.draft_steps, "a resume ends a run of steps with drafts");
     }
 
     #[test]
@@ -428,6 +446,13 @@ mod tests {
         let (with, without) = (rep.blended_tok_s(19.31, 2.054, upkeep), rep.blended_tok_s(19.31, 2.054, 0.0));
         let ms = |rate: f64| rep.emitted as f64 * 1e3 / rate;
         assert!((ms(with) - ms(without) - rep.draft_steps as f64 * upkeep).abs() < 1e-6);
+        // Without the MTP drafter on demand, each of the 40 returns to new text resumes it with a
+        // step of one token.
+        assert!(rep.resumes > 30 && rep.resumes <= 41, "{}", rep.resumes);
+        let resume_ms = 14.19 + 2.0 * upkeep;
+        let built = rep.blended_tok_s_as_built(19.31, 2.054, upkeep, resume_ms);
+        assert!((ms(built) - ms(with) - rep.resumes as f64 * (resume_ms - 19.31 / 2.054)).abs() < 1e-6);
+        assert!(built < with);
     }
 
     #[test]
@@ -453,10 +478,10 @@ mod tests {
         let mut longer = 0;
         for a in [0.3f32, 0.5, 0.6, 0.7, 0.8, 0.9, 0.97] {
             let path: Vec<f32> = (1..=7).map(|k| a.powi(k)).collect();
-            let k = economic_prefix(&ms(&one), &path);
+            let k = economic_prefix(&ms(&one), &path, 1e3 / one.step_ms(0));
             assert_eq!(k, StepModel::REFERENCE.best_prefix(&path, Drafter::None, Head::Screen).0, "acceptance {a}");
             // A step on two Sparks is shorter but a row costs half: drafts pay further down the chain.
-            let k2 = economic_prefix(&ms(&two), &path);
+            let k2 = economic_prefix(&ms(&two), &path, 1e3 / two.step_ms(0));
             assert!(k2 >= k, "acceptance {a}: {k2} drafts on two Sparks, {k} on one");
             longer += (k2 > k) as u32;
         }
