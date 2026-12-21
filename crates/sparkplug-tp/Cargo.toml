@@ -8,3 +8,9 @@ rust-version.workspace = true
 
 [dependencies]
 libc = { workspace = true }
+
+[features]
+default = []
+# Opt-in: libibverbs declarations and ConnectX-7 discovery (`verbs`). Still loaded with dlopen at
+# run time, never linked; the default build carries none of it.
+rdma = []

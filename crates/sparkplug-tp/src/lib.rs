@@ -28,6 +28,9 @@
 //!   with one `TCP_NODELAY` connection per pair of ranks, frames sent from the caller's buffer
 //!   and received straight into the mailbox, a handshake that refuses a peer with another plan,
 //!   and prompt errors when a peer dies. The CPU stand-in for the RDMA WRITE data plane.
+//! - `verbs` (feature `rdma`, off by default): `#[repr(C)]` mirrors of `<infiniband/verbs.h>`,
+//!   still loaded with `dlopen`, and the discovery of Mellanox adapters, ConnectX-7 included, in
+//!   the manner of `ibv_devinfo`.
 //!
 //! What these found is in `docs/V2_TP2_NOTES.md`; `examples/tp2_report.rs` prints its figures.
 pub mod allreduce;
@@ -43,6 +46,8 @@ pub mod simlink;
 #[cfg(target_os = "linux")]
 pub mod tcp;
 pub mod transport;
+#[cfg(feature = "rdma")]
+pub mod verbs;
 
 pub use allreduce::{all_reduce, Algorithm};
 pub use collective::{Collectives, Op};
