@@ -1,10 +1,11 @@
 //! `sparkplug convert` (API_AND_CLI.md §5, WEIGHT_FORMAT.md §8).
 use sparkplug_core::ids::RecipeId;
+use sparkplug_eagle3::{FcFormat, GraftError, GraftOptions};
 use sparkplug_format::convert::inspect::{inspect_json, inspect_text};
 use sparkplug_format::{convert, dry_run, verify, ConvertOptions, FormatError, VerifySources};
 
 use crate::cli::ConvertArgs;
-use crate::fail::{Fail, Result, GATE_FAILED, IO, OK};
+use crate::fail::{Fail, Result, GATE_FAILED, IO, OK, SOURCE_MISMATCH, USAGE};
 
 /// `--verify` failures are gate failures (8); a file that cannot be read stays an I/O error (6).
 fn verification(e: FormatError) -> Fail {
@@ -32,7 +33,13 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         );
         return Ok(OK);
     }
-    let ckpt = a.from_safetensors.clone().ok_or_else(|| Fail::usage("convert needs --from-safetensors DIR (or --verify / --inspect FILE)"))?;
+    if a.eagle3.is_some() {
+        return graft(&a);
+    }
+    let ckpt = a
+        .from_safetensors
+        .clone()
+        .ok_or_else(|| Fail::usage("convert needs --from-safetensors DIR, --base FILE --eagle3 FILE, or --verify / --inspect FILE"))?;
     let out = a.output.clone().ok_or_else(|| Fail::usage("convert needs -o/--output FILE.splug"))?;
     if out.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(Fail::usage(format!("output {} must end in .splug", out.display())));
@@ -66,4 +73,69 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         println!("verified: {} tensors, {} sections, {} tensors re-derived from sources", v.tensors, v.sections, v.sampled_tensors);
     }
     Ok(OK)
+}
+
+/// `--base FILE.splug --eagle3 FILE.safetensors` (ADR-013 §2.6): the base with the drafter's MTP
+/// block. The graft verifies what it wrote unless `--no-verify`: every checksum and padding byte,
+/// then the grafted tensors against the conversion; a failure there is exit code 8.
+fn graft(a: &ConvertArgs) -> Result<u8> {
+    let (Some(base), Some(drafter)) = (&a.base, &a.eagle3) else { return Err(Fail::usage("--eagle3 needs --base FILE.splug")) };
+    let out = a.output.clone().ok_or_else(|| Fail::usage("convert --eagle3 needs -o/--output FILE.splug"))?;
+    let mut o = GraftOptions::new(base, drafter, &out);
+    o.fc = a.eagle3_fc;
+    o.taps = a.eagle3_taps;
+    o.threads = a.threads;
+    o.force = a.force;
+    o.reproducible = a.reproducible;
+    o.verify = !a.no_verify;
+    o.drop_base_cache = a.drop_base_cache;
+    if a.dry_run {
+        let plan = sparkplug_eagle3::graft::dry_run(&o).map_err(graft_failure)?;
+        if a.json {
+            println!("{}", serde_json::to_string_pretty(&plan.to_json()).unwrap());
+        } else {
+            print!("{}", plan.render());
+        }
+        return Ok(OK);
+    }
+    let r = sparkplug_eagle3::graft(&o).map_err(graft_failure)?;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&r.to_json()).unwrap());
+        return Ok(OK);
+    }
+    print!("{}", r.plan.render());
+    for t in &r.tensors {
+        let err = if t.lossless { "exact".to_string() } else { format!("max |stored - HF| {:.3e}", t.max_abs_err) };
+        println!("  {} {} {:?} {} bytes, {err}", t.name, t.format, t.shape, t.bytes);
+    }
+    println!("wrote {} ({} bytes; convert {:.2} s, write {:.2} s, verify {:.2} s)", out.display(), r.plan.file_bytes, r.seconds[0], r.seconds[1], r.seconds[2]);
+    println!("payload_blake3 {} (base {})", sparkplug_format::checksum::hex(&r.payload_blake3), sparkplug_format::checksum::hex(&r.base_payload_blake3));
+    if let Some(v) = &r.verify {
+        println!("verified: {} tensors, {} sections, {} bytes read", v.tensors, v.sections, v.bytes_read);
+    }
+    Ok(OK)
+}
+
+/// Exit codes of a graft: usage 2, a damaged or unreadable base 3 / 6, a drafter that does not
+/// fit 7, a written file that fails its verification 8.
+fn graft_failure(e: GraftError) -> Fail {
+    let code = match &e {
+        GraftError::Usage(_) => USAGE,
+        GraftError::Io(_) => IO,
+        GraftError::Base(f) => Fail::from(f.clone()).code,
+        GraftError::Mismatch(_) => SOURCE_MISMATCH,
+        GraftError::Verify(_) => GATE_FAILED,
+    };
+    Fail::new(code, e.to_string())
+}
+
+/// `--eagle3-fc`.
+pub fn parse_fc(s: &str) -> std::result::Result<FcFormat, String> {
+    FcFormat::parse(s).ok_or_else(|| format!("{s:?} is not int4, mxfp8 or bf16"))
+}
+
+/// `--eagle3-taps L0,L1,LAST`: three trunk layer indices.
+pub fn parse_taps(s: &str) -> std::result::Result<[u16; 3], String> {
+    let v = s.split(',').map(|x| x.trim().parse::<u16>().map_err(|e| format!("{x:?}: {e}"))).collect::<std::result::Result<Vec<u16>, String>>()?;
+    v.try_into().map_err(|v: Vec<u16>| format!("{} layers given; a 3-tap drafter reads three (L0,L1,LAST)", v.len()))
 }

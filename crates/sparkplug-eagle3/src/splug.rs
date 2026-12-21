@@ -6,6 +6,11 @@
 //! `[d, 3·d]`, INT4G32_T16 like `MTP_EAGLE`) and `MTP_TAPS` (0x0076, RAW_U32 `[3]`). An artifact
 //! without `MTP_TAPS` is a plain MTP drafter; one with it is a 3-tap drafter whose trunk captures
 //! the listed layers.
+//!
+//! `fc_3tap` is INT4 by default, as spark.cu v7 loads it (`load_linear(…, opts_.quant_mtp)`, INT4
+//! in the `v7-lossless` profile); [`FcFormat`] also offers MXFP8 (online scales) and BF16 for
+//! accuracy experiments. The other ten tensors keep the converter's formats: a graft replaces them
+//! in place ([`crate::graft`]).
 use sparkplug_core::layouts::{int4_decode, mxfp4_expert_decode, mxfp8_decode, ExpertGeom};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, f32_to_bf16_bytes};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
@@ -14,7 +19,7 @@ use sparkplug_format::image::desc;
 
 use crate::arch::Eagle3Arch;
 use crate::forward::{BlockWeights, DrafterWeights, Expert, Mat};
-use crate::inventory::{hf_tensors, BLOCK};
+use crate::inventory::{hf_tensors_of, DrafterKind, BLOCK, FC_3TAP};
 
 /// `TensorDesc.flags` bit 0.
 pub const LOSSLESS_FROM_SOURCE: u32 = 1;
@@ -48,10 +53,64 @@ impl Store {
 /// Which formats the conversion writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Precision {
-    /// What the converter writes for the MTP block today; `fc_3tap` in INT4 like `MTP_EAGLE`.
+    /// What the converter writes for the MTP block today; `fc_3tap` as [`FcFormat`] says (INT4,
+    /// like `MTP_EAGLE`, by default).
     Production,
     /// Every matrix RAW_BF16: the HF values exactly — the loader's parity reference.
     Bf16,
+}
+
+/// The format of `MTP_FC_3TAP` in a production artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FcFormat {
+    /// INT4G32_T16, MSE-clipped asymmetric groups of 32: spark.cu v7's `quant_mtp` for this matrix.
+    #[default]
+    Int4,
+    /// MXFP8_T16 with online exponents (the file has no `qscale_weight` for it).
+    Mxfp8,
+    /// RAW_BF16: the trained values exactly, 56.6 MB instead of 16.4 MB at NemoChonk-Nano's size.
+    Bf16,
+}
+
+impl FcFormat {
+    pub fn parse(s: &str) -> Option<FcFormat> {
+        match s {
+            "int4" => Some(FcFormat::Int4),
+            "mxfp8" => Some(FcFormat::Mxfp8),
+            "bf16" => Some(FcFormat::Bf16),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            FcFormat::Int4 => "int4",
+            FcFormat::Mxfp8 => "mxfp8",
+            FcFormat::Bf16 => "bf16",
+        }
+    }
+    fn store(self) -> Store {
+        match self {
+            FcFormat::Int4 => Store::Int4,
+            FcFormat::Mxfp8 => Store::Mxfp8Online,
+            FcFormat::Bf16 => Store::RawBf16,
+        }
+    }
+}
+
+/// Everything that decides the overlay's tensors: precision, `fc_3tap`'s format, and the kind of
+/// drafter (a plain one has neither `fc_3tap` nor the tap list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Formats {
+    pub precision: Precision,
+    pub fc: FcFormat,
+    pub kind: DrafterKind,
+}
+
+impl Formats {
+    /// The 3-tap drafter at precision `p`, `fc_3tap` in INT4.
+    pub fn new(p: Precision) -> Formats {
+        Formats { precision: p, fc: FcFormat::Int4, kind: DrafterKind::ThreeTap }
+    }
 }
 
 /// One sparkplug tensor of the overlay.
@@ -79,20 +138,43 @@ impl Planned {
             Store::Mxfp8Scaled | Store::Mxfp8Online => n / 16 * sparkplug_core::layouts::mxfp8_stride(k),
         }
     }
+
+    /// The descriptor the conversion writes at `layer`: everything but `offset`, `section_index`,
+    /// `crc32c` and the `LOSSLESS_FROM_SOURCE` flag, with the strides and sub-offsets the
+    /// converter gives the same format and shape (`convert/inventory.rs`).
+    pub fn desc(&self, layer: u16) -> TensorDesc {
+        let shape: Vec<u32> = self.shape.iter().map(|&s| s as u32).collect();
+        let mut d = desc(self.name, self.role as u16, layer, self.store.format() as u16, &shape, self.bytes());
+        let k = self.shape.get(1).copied().unwrap_or(1) as u64;
+        match self.store {
+            Store::RawBf16 => d.stride_bytes = (*self.shape.last().unwrap() * 2) as u64,
+            Store::Taps => d.stride_bytes = (self.shape[0] * 4) as u64,
+            Store::Int4 => tiled(&mut d, sparkplug_core::layouts::int4_stride(k), int4::sub_offsets(k)),
+            Store::Mxfp8Scaled | Store::Mxfp8Online => tiled(&mut d, sparkplug_core::layouts::mxfp8_stride(k), mxfp8::sub_offsets(k)),
+        }
+        d
+    }
 }
 
 fn hf(name: &str) -> String {
     format!("{BLOCK}{name}")
 }
 
-/// The overlay's tensors for `a`, in the order the converter writes the MTP section.
+/// The 3-tap overlay's tensors for `a` at precision `p` ([`plan_with`], `fc_3tap` in INT4).
 pub fn plan(a: &Eagle3Arch, p: Precision) -> Vec<Planned> {
+    plan_with(a, Formats::new(p))
+}
+
+/// The overlay's tensors for `a`, in the order the converter writes the MTP section, then
+/// `fc_3tap` and the tap list for a 3-tap drafter.
+pub fn plan_with(a: &Eagle3Arch, f: Formats) -> Vec<Planned> {
+    let p = f.precision;
     let (d, q, hd, e, lat, sh) = (a.d_model, a.dsa_q(), a.head_dim, a.experts, a.expert.k_lat, a.shared_hidden);
     let m = |s: Store| if p == Precision::Bf16 { Store::RawBf16 } else { s };
     let t =
         |name, role, store, shape: &[usize], sources: Vec<String>, scales: Vec<String>| Planned { name, role, store, shape: shape.to_vec(), sources, scales };
     let qs = |names: &[&str]| if p == Precision::Bf16 { vec![] } else { names.iter().map(|n| hf(&format!("attention.{n}.qscale_weight"))).collect() };
-    vec![
+    let mut v = vec![
         t(
             "mtp.norms",
             TensorRole::MtpNorms,
@@ -124,16 +206,24 @@ pub fn plan(a: &Eagle3Arch, p: Precision) -> Vec<Planned> {
         t("mtp.moe.latent_up", TensorRole::MoeLatentUp, m(Store::Mxfp8Online), &[d, lat], vec![hf("routed_expert_up_proj.weight")], vec![]),
         t("mtp.moe.shared.w1", TensorRole::MoeSharedW1, m(Store::Int4), &[sh, d], vec![hf("shared_experts.w1.weight")], vec![]),
         t("mtp.moe.shared.w2", TensorRole::MoeSharedW2, m(Store::Int4), &[d, sh], vec![hf("shared_experts.w2.weight")], vec![]),
-        t("mtp.eagle3.fc_3tap", TensorRole::MtpFc3Tap, m(Store::Int4), &[d, 3 * d], vec!["mtp_fc_3tap.weight".into()], vec![]),
-        t("mtp.eagle3.taps", TensorRole::MtpTaps, Store::Taps, &[3], vec![], vec![]),
-    ]
+    ];
+    if f.kind == DrafterKind::ThreeTap {
+        v.push(t("mtp.eagle3.fc_3tap", TensorRole::MtpFc3Tap, m(f.fc.store()), &[d, 3 * d], vec![FC_3TAP.into()], vec![]));
+        v.push(t("mtp.eagle3.taps", TensorRole::MtpTaps, Store::Taps, &[3], vec![], vec![]));
+    }
+    v
+}
+
+/// HF tensors the 3-tap plan at precision `p` does not store ([`unused_with`]).
+pub fn unused(a: &Eagle3Arch, p: Precision) -> Vec<String> {
+    unused_with(a, Formats::new(p))
 }
 
 /// HF tensors the plan does not store: the FP8 scales of matrices sparkplug stores in INT4 (they
 /// are checked to be powers of two, then dropped — the converter quantizes from the BF16 values).
-pub fn unused(a: &Eagle3Arch, p: Precision) -> Vec<String> {
-    let used: Vec<String> = plan(a, p).into_iter().flat_map(|t| t.sources.into_iter().chain(t.scales)).collect();
-    hf_tensors(a).into_iter().map(|t| t.name).filter(|n| !used.contains(n)).collect()
+pub fn unused_with(a: &Eagle3Arch, f: Formats) -> Vec<String> {
+    let used: Vec<String> = plan_with(a, f).into_iter().flat_map(|t| t.sources.into_iter().chain(t.scales)).collect();
+    hf_tensors_of(a, f.kind).into_iter().map(|t| t.name).filter(|n| !used.contains(n)).collect()
 }
 
 /// Errors of conversion and loading.
@@ -143,6 +233,8 @@ pub enum DrafterError {
     Shape(String),
     Format(String),
     Taps(String),
+    /// Reading the source failed.
+    Io(String),
 }
 
 impl std::fmt::Display for DrafterError {
@@ -152,6 +244,7 @@ impl std::fmt::Display for DrafterError {
             DrafterError::Shape(s) => write!(f, "shape: {s}"),
             DrafterError::Format(s) => write!(f, "format: {s}"),
             DrafterError::Taps(s) => write!(f, "taps: {s}"),
+            DrafterError::Io(s) => write!(f, "I/O: {s}"),
         }
     }
 }
@@ -160,18 +253,22 @@ impl std::error::Error for DrafterError {}
 
 /// Where the HF values come from: a file ([`crate::inventory::HfOverlay`]) or a test's map.
 pub trait HfSource {
-    fn read_f32(&self, name: &str) -> Option<Vec<f32>>;
+    /// The tensor's values; `Ok(None)` if the source has no tensor of that name.
+    fn read_f32(&self, name: &str) -> Result<Option<Vec<f32>>, DrafterError>;
 }
 
 impl HfSource for crate::inventory::HfOverlay {
-    fn read_f32(&self, name: &str) -> Option<Vec<f32>> {
-        crate::inventory::HfOverlay::read_f32(self, name).ok()
+    fn read_f32(&self, name: &str) -> Result<Option<Vec<f32>>, DrafterError> {
+        if !self.header().entries.iter().any(|e| e.0 == name) {
+            return Ok(None);
+        }
+        crate::inventory::HfOverlay::read_f32(self, name).map(Some).map_err(|e| DrafterError::Io(e.to_string()))
     }
 }
 
 impl HfSource for std::collections::HashMap<String, Vec<f32>> {
-    fn read_f32(&self, name: &str) -> Option<Vec<f32>> {
-        self.get(name).cloned()
+    fn read_f32(&self, name: &str) -> Result<Option<Vec<f32>>, DrafterError> {
+        Ok(self.get(name).cloned())
     }
 }
 
@@ -192,19 +289,25 @@ fn tiled(d: &mut TensorDesc, stride: u64, so: [u64; 4]) {
     d.tile_rows = 16;
 }
 
-/// Converts the overlay. Every HF tensor of the inventory must be present with its shape; the
-/// scales of `unused` tensors must be powers of two (what the HF card says they are).
+/// Converts the 3-tap overlay at precision `p`, `fc_3tap` in INT4 ([`convert_with`]).
 pub fn convert(a: &Eagle3Arch, p: Precision, src: &dyn HfSource) -> Result<Vec<Converted>, DrafterError> {
-    let inv = hf_tensors(a);
+    convert_with(a, Formats::new(p), src)
+}
+
+/// Converts the overlay. Every HF tensor of the drafter's inventory must be present with its
+/// shape; the scales of `unused` tensors must be powers of two (what the HF card says they are).
+/// Each descriptor carries the CRC32C of its bytes. Quantization runs on the current rayon pool.
+pub fn convert_with(a: &Eagle3Arch, f: Formats, src: &dyn HfSource) -> Result<Vec<Converted>, DrafterError> {
+    let inv = hf_tensors_of(a, f.kind);
     let get = |name: &str| -> Result<Vec<f32>, DrafterError> {
         let t = inv.iter().find(|t| t.name == name).ok_or_else(|| DrafterError::Missing(format!("{name} is not in the inventory")))?;
-        let v = src.read_f32(name).ok_or_else(|| DrafterError::Missing(name.into()))?;
+        let v = src.read_f32(name)?.ok_or_else(|| DrafterError::Missing(name.into()))?;
         if v.len() != t.shape.iter().product::<usize>() {
             return Err(DrafterError::Shape(format!("{name}: {} values for {:?}", v.len(), t.shape)));
         }
         Ok(v)
     };
-    for name in unused(a, p) {
+    for name in unused_with(a, f) {
         let v = get(&name)?;
         if name.ends_with(".qscale_weight") && v.iter().any(|&s| mxfp8::pow2_e8m0(s).is_none()) {
             return Err(DrafterError::Format(format!("{name}: a scale is not a power of two")));
@@ -212,28 +315,20 @@ pub fn convert(a: &Eagle3Arch, p: Precision, src: &dyn HfSource) -> Result<Vec<C
     }
     let layer = a.mtp_layer();
     let mut out = Vec::new();
-    for t in plan(a, p) {
-        let shape: Vec<u32> = t.shape.iter().map(|&s| s as u32).collect();
-        let mut d = desc(t.name, t.role as u16, layer, t.store.format() as u16, &shape, t.bytes());
+    for t in plan_with(a, f) {
+        let mut d = t.desc(layer);
         let (n, k) = (t.shape[0], t.shape.get(1).copied().unwrap_or(1));
         let mut w = Vec::new();
         for s in &t.sources {
             w.extend(get(s)?);
         }
         let (bytes, err) = match t.store {
-            Store::RawBf16 => {
-                d.stride_bytes = (*t.shape.last().unwrap() * 2) as u64;
-                (f32_to_bf16_bytes(&w), 0.0)
-            }
-            Store::Taps => {
-                d.stride_bytes = 12;
-                (a.taps.iter().flat_map(|&l| (l as u32).to_le_bytes()).collect(), 0.0)
-            }
+            Store::RawBf16 => (f32_to_bf16_bytes(&w), 0.0),
+            Store::Taps => (a.taps.iter().flat_map(|&l| (l as u32).to_le_bytes()).collect(), 0.0),
             Store::Int4 => {
                 let m = int4::quantize(&w, n, k);
                 let bytes = int4::pack(&m);
                 let g = int4_decode(&bytes, n, k).dense();
-                tiled(&mut d, sparkplug_core::layouts::int4_stride(k as u64), int4::sub_offsets(k as u64));
                 (bytes, g.iter().zip(&w).fold(0f32, |e, (x, y)| e.max((x - y).abs())))
             }
             Store::Mxfp8Scaled => {
@@ -242,12 +337,10 @@ pub fn convert(a: &Eagle3Arch, p: Precision, src: &dyn HfSource) -> Result<Vec<C
                     s.extend(get(name)?);
                 }
                 let m = mxfp8::from_checkpoint(&w, &s, n, k).map_err(|e| DrafterError::Format(format!("{}: {e}", t.name)))?;
-                tiled(&mut d, sparkplug_core::layouts::mxfp8_stride(k as u64), mxfp8::sub_offsets(k as u64));
                 (mxfp8::pack(&m), m.max_abs_err)
             }
             Store::Mxfp8Online => {
                 let m = mxfp8::online(&w, n, k);
-                tiled(&mut d, sparkplug_core::layouts::mxfp8_stride(k as u64), mxfp8::sub_offsets(k as u64));
                 (mxfp8::pack(&m), m.max_abs_err)
             }
         };
@@ -257,6 +350,7 @@ pub fn convert(a: &Eagle3Arch, p: Precision, src: &dyn HfSource) -> Result<Vec<C
         if err == 0.0 {
             d.flags |= LOSSLESS_FROM_SOURCE;
         }
+        d.crc32c = sparkplug_format::checksum::crc32c(&bytes);
         out.push(Converted { desc: d, bytes, max_abs_err: err });
     }
     Ok(out)
@@ -333,6 +427,19 @@ pub fn taps(s: &dyn WeightStore, a: &Eagle3Arch) -> Result<Option<[u16; 3]>, Dra
     Ok(Some(t))
 }
 
+/// The draft head's row → token map: RAW_U32, strictly increasing (the artifact rule `verify`
+/// checks), every id a token of the vocabulary.
+pub fn shortlist_ids(v: &TensorView, vocab: usize) -> Result<Vec<u32>, DrafterError> {
+    if v.desc.format() != Some(TensorFormat::RawU32) || v.host.len() % 4 != 0 {
+        return Err(DrafterError::Format(format!("{}: expected RAW_U32", v.desc.name)));
+    }
+    let ids: Vec<u32> = v.host.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    if ids.windows(2).any(|w| w[0] >= w[1]) || ids.last().is_some_and(|&x| x as usize >= vocab) {
+        return Err(DrafterError::Format(format!("{}: the ids are not strictly increasing tokens below {vocab}", v.desc.name)));
+    }
+    Ok(ids)
+}
+
 /// Loads the drafter: the block at layer `a.mtp_layer()`, the embedding, and the draft head
 /// (`MTP_DRAFT_HEAD` + `MTP_SHORTLIST_IDS`, else the full `HEAD_INT4`). A 3-tap drafter must
 /// declare the taps `a` says the trunk captures.
@@ -370,7 +477,7 @@ pub fn load(s: &dyn WeightStore, a: &Eagle3Arch) -> Result<DrafterWeights, Draft
     let (head, head_ids) = match s.tensor(TensorRole::MtpDraftHead, Some(l)) {
         Ok(h) => {
             let ids = view(s, TensorRole::MtpShortlistIds, l)?;
-            let ids: Vec<u32> = ids.host.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let ids = shortlist_ids(&ids, a.vocab)?;
             (matrix(&h, ids.len(), d)?, Some(ids))
         }
         Err(_) => (matrix(&view(s, TensorRole::HeadInt4, LAYER_GLOBAL)?, a.vocab, d)?, None),

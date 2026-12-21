@@ -28,6 +28,7 @@ sparkplug-cuda = { path = "crates/sparkplug-cuda" }
 sparkplug-models = { path = "crates/sparkplug-models" }
 sparkplug-server = { path = "crates/sparkplug-server" }
 sparkplug-mxfp4s2 = { path = "crates/sparkplug-mxfp4s2" }
+sparkplug-eagle3 = { path = "crates/sparkplug-eagle3" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }

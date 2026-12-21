@@ -87,6 +87,8 @@ fn frozen(seed: u64) -> Frozen {
         ids.swap(i, rng.next_u64() as usize % (i + 1));
     }
     ids.truncate(a.shortlist);
+    // A shortlist is strictly increasing (the artifact rule the loader checks).
+    ids.sort_unstable();
     Frozen {
         bias: (0..a.experts).map(|_| 0.05 * rng.normal()).collect(),
         experts,

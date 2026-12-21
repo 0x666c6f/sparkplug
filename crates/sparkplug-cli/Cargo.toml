@@ -20,6 +20,7 @@ sparkplug-format = { workspace = true }
 sparkplug-models = { workspace = true }
 sparkplug-cuda = { workspace = true }
 sparkplug-server = { workspace = true }
+sparkplug-eagle3 = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 libc = { workspace = true }

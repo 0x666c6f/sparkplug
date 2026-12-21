@@ -220,6 +220,7 @@ tier and the full configuration, so that two reports are comparable or visibly n
 
 ```
 sparkplug convert --from-safetensors DIR [--w25 FILE] [--shortlist FILE.json] [--recipe NAME] -o OUT.splug [flags]
+sparkplug convert --base BASE.splug --eagle3 DRAFTER.safetensors -o OUT.splug [--eagle3-fc F] [--eagle3-taps L0,L1,LAST] [flags]
 sparkplug convert --verify  FILE.splug
 sparkplug convert --inspect FILE.splug [--json]
 ```
@@ -241,11 +242,41 @@ Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
 | `--force` | off | overwrite an existing output |
 | `--verify FILE.splug` | | verify an existing artifact (all checksums, padding, tokenizer table, sampled dequantisation where sources are given); exit 0 or 8 |
 | `--inspect FILE.splug` | | print header, sections, tensors, provenance |
+| `--json` | off | JSON output for `--inspect`, `--dry-run` and `--eagle3` |
 
 ```
 sparkplug convert --from-safetensors ~/hf/nemochonk-nano \
     --w25 ~/spark-cu/moe_wht64_ldlq_225.bin --shortlist shortlist_union_fr_44800.json \
     -o nemochonk-nano.splug
+```
+
+**Grafting an EAGLE-3 drafter** ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.6,
+§8.7). `--eagle3` takes a SafeTensors file of an MTP block under the Hugging Face names, for example
+`andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap`'s `eagle3_v7_stock_wild_full3600.safetensors`, with
+(3-tap) or without (plain) `mtp_fc_3tap.weight`. The output is `--base` with that MTP block: every
+other section is copied byte for byte and keeps its digest. A 3-tap drafter adds `mtp.eagle3.fc_3tap`
+and `mtp.eagle3.taps`, and the provenance records the file's SHA-256 and training metadata. It takes
+`-o`, `--threads`, `--dry-run`, `--reproducible`, `--no-verify`, `--force` and `--json`, and conflicts
+with the conversion's source flags.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--base FILE.splug` | required with `--eagle3` | the artifact whose trunk, head, embedding and experts the output keeps |
+| `--eagle3 FILE.safetensors` | | the drafter |
+| `--eagle3-fc int4\|mxfp8\|bf16` | `int4` | storage of `mtp_fc_3tap` (3-tap drafters only) |
+| `--eagle3-taps L0,L1,LAST` | `2,20,39` on a 40-block NemoChonk-Nano base, else required | the trunk layers the 3-tap drafter reads (3-tap drafters only) |
+| `--drop-base-cache` | off | drop the base's cached pages once copied; leave it off while a server maps the base |
+
+Exit codes: 2 for options that cannot work (including a 3-tap drafter without taps, and taps or
+`--eagle3-fc` given for a plain drafter); 3 for a damaged base; 6 for I/O, including an existing output
+without `--force`; 7 for a drafter whose names, shapes or scales do not fit the base; 8 for a written
+file that fails its verification. Verify a grafted artifact without `--from-safetensors`: its MTP tensors
+are no longer the checkpoint's.
+
+```
+sparkplug convert --base nemochonk-nano.splug \
+    --eagle3 ~/.cache/sparkplug-eagle3-3tap/5d434e0318b4f472a320b29fa1c497232aeb57e4/eagle3_v7_stock_wild_full3600.safetensors \
+    -o nemochonk-nano-eagle3.splug --reproducible
 ```
 
 ---
