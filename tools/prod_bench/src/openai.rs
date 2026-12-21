@@ -1,0 +1,296 @@
+//! The OpenAI-compatible surface every runner drives: which model a server serves and what it says
+//! about itself (`GET /v1/models`), one non-streaming chat completion, and the counters of
+//! `GET /metrics` that the reports read — MTP acceptance as vLLM and sparkplug each expose it, and
+//! sparkplug's mode tag.
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::http::{Endpoint, HttpError};
+
+/// What kind of server answered, as far as `/v1/models` tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerKind {
+    /// The entry carries `x_sparkplug`.
+    Sparkplug,
+    /// `owned_by: "vllm"`.
+    Vllm,
+    /// Anything else, by its `owned_by`.
+    Other(String),
+}
+
+impl ServerKind {
+    pub fn name(&self) -> String {
+        match self {
+            ServerKind::Sparkplug => "sparkplug".into(),
+            ServerKind::Vllm => "vllm".into(),
+            ServerKind::Other(o) if o.is_empty() => "unknown".into(),
+            ServerKind::Other(o) => o.clone(),
+        }
+    }
+}
+
+/// A server and the model on it that a run measures.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub ep: Endpoint,
+    pub model: String,
+    pub kind: ServerKind,
+    /// The `/v1/models` entry of the model, as served.
+    pub entry: Value,
+    /// How long one request may stay silent.
+    pub timeout: Duration,
+}
+
+/// One non-streaming chat completion.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChatReply {
+    pub content: String,
+    /// `reasoning_content`, else `reasoning`: servers name the field differently.
+    pub reasoning: String,
+    pub finish_reason: Option<String>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub latency_s: f64,
+}
+
+impl Target {
+    /// Asks `/v1/models` which model to measure: `model` if given (it must be listed), else the first.
+    pub fn connect(url: &str, api_key: Option<String>, model: Option<&str>, timeout: Duration) -> Result<Target, String> {
+        let ep = Endpoint::parse(url, api_key)?;
+        let r = ep.get("/v1/models", Duration::from_secs(30)).map_err(|e| format!("{}/v1/models: {e}", ep.url()))?;
+        if r.status != 200 {
+            return Err(format!("{}/v1/models: {}", ep.url(), HttpError::Status { status: r.status, body: r.text() }));
+        }
+        let v: Value = serde_json::from_slice(&r.body).map_err(|e| format!("{}/v1/models is not JSON: {e}", ep.url()))?;
+        let data = v["data"].as_array().cloned().unwrap_or_default();
+        let names: Vec<&str> = data.iter().filter_map(|d| d["id"].as_str()).collect();
+        let entry = match model {
+            Some(name) => data.iter().find(|d| d["id"] == name).ok_or_else(|| format!("--model {name}: {} serves {names:?}", ep.url()))?,
+            None => data.first().ok_or_else(|| format!("{}/v1/models lists no model", ep.url()))?,
+        }
+        .clone();
+        let kind = if entry["x_sparkplug"].is_object() {
+            ServerKind::Sparkplug
+        } else if entry["owned_by"] == "vllm" {
+            ServerKind::Vllm
+        } else {
+            ServerKind::Other(entry["owned_by"].as_str().unwrap_or_default().to_string())
+        };
+        let model = entry["id"].as_str().unwrap_or_default().to_string();
+        Ok(Target { ep, model, kind, entry, timeout })
+    }
+
+    /// The K a sparkplug server runs (`x_sparkplug.mtp_k`); `None` for any other server.
+    pub fn mtp_k(&self) -> Option<u64> {
+        self.entry["x_sparkplug"]["mtp_k"].as_u64()
+    }
+
+    /// The Prometheus exposition, if the server has one.
+    pub fn metrics(&self) -> Option<String> {
+        self.ep.get("/metrics", Duration::from_secs(30)).ok().filter(|r| r.status == 200).map(|r| r.text())
+    }
+
+    /// What reports say about the target: never the API key.
+    pub fn describe(&self) -> Value {
+        let build = self.metrics().map(|m| build_info(&m)).unwrap_or_default();
+        json!({
+            "url": self.ep.url(),
+            "model": self.model,
+            "server": self.kind.name(),
+            "max_model_len": self.entry["max_model_len"],
+            "mtp_k": self.mtp_k(),
+            "x_sparkplug": self.entry["x_sparkplug"],
+            "build_info": build,
+        })
+    }
+
+    /// A chat request with the model filled in and `extra` merged over it at the top level.
+    pub fn body(&self, fields: Value, extra: &Map<String, Value>) -> Value {
+        let mut b = json!({"model": self.model});
+        if let (Some(o), Value::Object(f)) = (b.as_object_mut(), fields) {
+            o.extend(f);
+            o.extend(extra.clone());
+        }
+        b
+    }
+
+    /// One non-streaming chat completion; any status but 200 is an error carrying the body.
+    pub fn chat(&self, body: &Value) -> Result<ChatReply, String> {
+        let t0 = Instant::now();
+        let r = self.ep.post_json("/v1/chat/completions", &body.to_string(), self.timeout).map_err(|e| e.to_string())?;
+        let latency_s = t0.elapsed().as_secs_f64();
+        if r.status != 200 {
+            return Err(HttpError::Status { status: r.status, body: r.text() }.to_string());
+        }
+        let v: Value = serde_json::from_slice(&r.body).map_err(|e| format!("the answer is not JSON: {e}"))?;
+        if let Some(e) = v.get("error") {
+            return Err(format!("the answer carries an error: {e}"));
+        }
+        let choice = &v["choices"][0];
+        let msg = &choice["message"];
+        let text = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
+        let reasoning = Some(text("reasoning_content")).filter(|s| !s.is_empty()).unwrap_or_else(|| text("reasoning"));
+        let u = &v["usage"];
+        Ok(ChatReply {
+            content: text("content"),
+            reasoning,
+            finish_reason: choice["finish_reason"].as_str().map(str::to_string),
+            prompt_tokens: u["prompt_tokens"].as_u64(),
+            completion_tokens: u["completion_tokens"].as_u64(),
+            cached_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64(),
+            latency_s,
+        })
+    }
+}
+
+/// The samples of one metric family: `(labels, value)` for every line `name{labels} value` or
+/// `name value` (an optional timestamp after the value is ignored).
+pub fn samples<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str, f64)> + 'a {
+    text.lines().filter_map(move |l| {
+        let rest = l.strip_prefix(name)?;
+        let (labels, tail) = if let Some(inner) = rest.strip_prefix('{') {
+            // The closing brace outside any quoted label value.
+            let (mut quoted, mut escaped, mut end) = (false, false, None);
+            for (i, c) in inner.char_indices() {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' if quoted => escaped = true,
+                    '"' => quoted = !quoted,
+                    '}' if !quoted => {
+                        end = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let end = end?;
+            (&inner[..end], &inner[end + 1..])
+        } else if rest.starts_with([' ', '\t']) {
+            ("", rest)
+        } else {
+            // Another family whose name starts with this one.
+            return None;
+        };
+        let value = tail.split_whitespace().next()?;
+        let v = match value {
+            "+Inf" => f64::INFINITY,
+            "-Inf" => f64::NEG_INFINITY,
+            other => other.parse().ok()?,
+        };
+        Some((labels, v))
+    })
+}
+
+/// The sum of a family over all its label sets; `None` when the family is absent.
+pub fn sum_samples(text: &str, name: &str) -> Option<f64> {
+    let mut found = false;
+    let total = samples(text, name).fold(0.0, |acc, (_, v)| {
+        found = true;
+        acc + v
+    });
+    found.then_some(total)
+}
+
+/// The value of one label in a `{k="v",…}` label set.
+pub fn label<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
+    let at = labels.find(&format!("{key}=\""))?;
+    let v = &labels[at + key.len() + 2..];
+    v.find('"').map(|end| &v[..end])
+}
+
+/// MTP counters, `(accepted, drafted)` draft tokens since the server started: vLLM's
+/// `vllm:spec_decode_num_{accepted,draft}_tokens_total` (the study's source) or sparkplug's
+/// `sparkplug_mtp_{accepted,drafted}_total`, summed over their labels.
+pub fn spec_counters(text: &str) -> Option<(f64, f64)> {
+    let pair = |a: &str, d: &str| Some((sum_samples(text, a)?, sum_samples(text, d)?));
+    pair("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_num_draft_tokens_total")
+        .or_else(|| pair("sparkplug_mtp_accepted_total", "sparkplug_mtp_drafted_total"))
+}
+
+/// sparkplug's finished requests by mode tag (`lossless_k0`, `speculative`, `lossy`).
+pub fn mode_counts(text: &str) -> BTreeMap<String, f64> {
+    samples(text, "sparkplug_requests_by_mode_total").filter_map(|(labels, v)| Some((label(labels, "mode")?.to_string(), v))).collect()
+}
+
+/// The modes whose counters grew between two scrapes.
+pub fn modes_between(before: &BTreeMap<String, f64>, after: &BTreeMap<String, f64>) -> Vec<String> {
+    after.iter().filter(|(m, v)| **v > before.get(*m).copied().unwrap_or(0.0)).map(|(m, _)| m.clone()).collect()
+}
+
+/// The labels of `sparkplug_build_info` (version, git sha, artifact), when the server has them.
+pub fn build_info(text: &str) -> BTreeMap<String, String> {
+    let Some((labels, _)) = samples(text, "sparkplug_build_info").next() else { return BTreeMap::new() };
+    ["version", "git_sha", "arch", "recipe", "artifact_uuid"].iter().filter_map(|k| Some((k.to_string(), label(labels, k)?.to_string()))).collect()
+}
+
+/// Whether a streamed delta carries generated text: content, reasoning or a tool call. The role
+/// chunk does not — servers send it before the first token exists.
+pub fn delta_has_text(delta: &Value) -> bool {
+    ["content", "reasoning", "reasoning_content"].iter().any(|k| delta[*k].as_str().is_some_and(|s| !s.is_empty()))
+        || delta["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
+}
+
+/// Characters of generated text in a delta.
+pub fn delta_chars(delta: &Value) -> usize {
+    ["content", "reasoning_content"].iter().map(|k| delta[*k].as_str().map_or(0, |s| s.chars().count())).sum::<usize>()
+        + if delta["reasoning_content"].is_string() { 0 } else { delta["reasoning"].as_str().map_or(0, |s| s.chars().count()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VLLM: &str = "# HELP vllm:spec_decode_num_accepted_tokens_total Number of accepted tokens.\n\
+        # TYPE vllm:spec_decode_num_accepted_tokens_total counter\n\
+        vllm:spec_decode_num_accepted_tokens_total{engine=\"0\",model_name=\"spark\"} 465.0\n\
+        vllm:spec_decode_num_accepted_tokens_total_created{engine=\"0\"} 1.7e9\n\
+        vllm:spec_decode_num_draft_tokens_total{engine=\"0\",model_name=\"spark\"} 1000.0\n";
+
+    const SPARKPLUG: &str =
+        "sparkplug_build_info{version=\"0.1.0\",git_sha=\"31ab06254fc4\",arch=\"nemochonk-nano\",recipe=\"w25-int4-mxfp8\",artifact_uuid=\"ab12\"} 1\n\
+        sparkplug_mtp_drafted_total{pos=\"0\"} 600\nsparkplug_mtp_drafted_total{pos=\"1\"} 600\n\
+        sparkplug_mtp_accepted_total{pos=\"0\"} 390\nsparkplug_mtp_accepted_total{pos=\"1\"} 242\n\
+        sparkplug_requests_by_mode_total{mode=\"lossless_k0\"} 3\nsparkplug_requests_by_mode_total{mode=\"speculative\"} 12\n\
+        sparkplug_requests_by_mode_total{mode=\"lossy\"} 0\nsparkplug_queue_depth 0 1700000000000\n";
+
+    #[test]
+    fn counters_are_summed_over_labels_and_names_are_matched_whole() {
+        assert_eq!(spec_counters(VLLM), Some((465.0, 1000.0)), "the _created series is another family");
+        assert_eq!(spec_counters(SPARKPLUG), Some((632.0, 1200.0)));
+        assert_eq!(spec_counters("other_metric 1\n"), None);
+        assert_eq!(sum_samples(SPARKPLUG, "sparkplug_queue_depth"), Some(0.0), "a timestamp after the value is ignored");
+        assert_eq!(sum_samples(SPARKPLUG, "sparkplug_queue"), None);
+        assert_eq!(samples("x{a=\"}\\\"\"} 2\n", "x").collect::<Vec<_>>(), [("a=\"}\\\"\"", 2.0)], "a brace inside a quoted value");
+        assert_eq!(samples("h_bucket{le=\"+Inf\"} +Inf\n", "h_bucket").next().map(|s| s.1), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn modes_and_build_info_are_read_from_sparkplug_series() {
+        let before = mode_counts(SPARKPLUG);
+        assert_eq!(before.get("speculative"), Some(&12.0));
+        let after = mode_counts(&SPARKPLUG.replace("{mode=\"speculative\"} 12", "{mode=\"speculative\"} 17"));
+        assert_eq!(modes_between(&before, &after), ["speculative"]);
+        assert!(modes_between(&before, &before).is_empty());
+        let b = build_info(SPARKPLUG);
+        assert_eq!((b["git_sha"].as_str(), b["recipe"].as_str()), ("31ab06254fc4", "w25-int4-mxfp8"));
+        assert!(build_info(VLLM).is_empty());
+        assert_eq!(label("a=\"1\",mode=\"lossy\"", "mode"), Some("lossy"));
+        assert_eq!(label("a=\"1\"", "mode"), None);
+    }
+
+    #[test]
+    fn a_role_chunk_is_not_a_token() {
+        assert!(!delta_has_text(&json!({"role": "assistant", "content": ""})));
+        assert!(!delta_has_text(&json!({})));
+        assert!(delta_has_text(&json!({"content": "The"})));
+        assert!(delta_has_text(&json!({"reasoning": "Let me"})));
+        assert!(delta_has_text(&json!({"reasoning_content": "Let me"})));
+        assert!(delta_has_text(&json!({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]})));
+        assert_eq!(delta_chars(&json!({"content": "é!"})), 2);
+        assert_eq!(delta_chars(&json!({"reasoning": "abc", "reasoning_content": "abc"})), 3, "a server that sends both is counted once");
+        assert_eq!(delta_chars(&json!({"reasoning": "abcd"})), 4);
+    }
+}

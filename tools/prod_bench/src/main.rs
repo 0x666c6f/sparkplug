@@ -1,0 +1,642 @@
+//! `prod-bench`: the command line of the harness (tools/prod_bench/README.md).
+//!
+//! Exit codes: 0 success; 1 a run failed (server unreachable, a request failed, a file could not
+//! be written); 2 usage; with `--gate`, 8 when a judged gate failed and 4 when a gate of what ran
+//! could not be judged (and none failed).
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::{json, Map, Value};
+
+use prod_bench::decode::{self, DecodeConfig, PromptSet};
+use prod_bench::gsm8k::{self, GsmConfig};
+use prod_bench::mock::{Flavor, MockConfig, MockServer};
+use prod_bench::needle::{self, NeedleConfig};
+use prod_bench::openai::Target;
+use prod_bench::prompts;
+use prod_bench::report::{self, Verdict};
+
+const FAILURE: u8 = 1;
+const USAGE: u8 = 2;
+const NOT_JUDGED: u8 = 4;
+const GATE_FAILED: u8 = 8;
+
+#[derive(Parser)]
+#[command(
+    name = "prod-bench",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (git ", env!("PROD_BENCH_GIT_SHA"), ")"),
+    about = "Apples-to-apples benchmark and quality gates for OpenAI-compatible servers (sparkplug serve, vLLM), W25 v3 protocol"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Decode throughput: c1/c4/c8 on the cached 5,633-token bench prompt, 256 tokens, ignore_eos.
+    Decode(DecodeArgs),
+    /// GSM8K-300 as the baseline's harness ran it, paired against a baseline's per-item rows (gate G-Q1).
+    Gsm8k(Gsm8kArgs),
+    /// Needle at 32K: depths 0.1, 0.5 and 0.9 (gate G-A2).
+    Needle(NeedleArgs),
+    /// Decode, Needle and GSM8K in sequence, every result and a report in one directory.
+    Suite(SuiteArgs),
+    /// Render saved results as Markdown and judge their gates.
+    Report(ReportArgs),
+    /// Compare a candidate's results with a control's measured the same way.
+    Compare(CompareArgs),
+    /// Print a protocol prompt (the bench prompt by default).
+    Prompt(PromptArgs),
+    /// Serve the CPU-only mock server (dry runs of the harness; no model, no GPU).
+    MockServe(MockArgs),
+}
+
+#[derive(Args, Clone)]
+struct TargetArgs {
+    /// Base URL of the OpenAI-compatible server, e.g. http://127.0.0.1:8000 (plain HTTP).
+    #[arg(long, env = "PROD_BENCH_URL")]
+    url: String,
+    /// The model to request; by default the first one /v1/models lists.
+    #[arg(long)]
+    model: Option<String>,
+    /// Bearer token, if the server wants one (never written to a report).
+    #[arg(long, env = "PROD_BENCH_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+    /// This side's name in reports; by default <server>-<model>.
+    #[arg(long)]
+    label: Option<String>,
+    /// Seconds a request may stay silent before it fails.
+    #[arg(long, default_value_t = 900, value_name = "SECS")]
+    request_timeout: u64,
+    /// A JSON object merged into every request body, e.g. '{"x_mtp_k":2}' or '{"min_tokens":256}'.
+    #[arg(long, value_name = "JSON")]
+    extra_body: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PromptsArg {
+    /// Every stream sends the bench prompt (or --prompt-file).
+    Same,
+    /// Stream i sends suite prompt i mod 8, the study's historical sweep.
+    Suite,
+}
+
+#[derive(Args, Clone)]
+struct DecodeOpts {
+    /// Concurrencies to measure.
+    #[arg(long, value_delimiter = ',', default_value = "1,4,8", value_name = "LIST")]
+    concurrency: Vec<usize>,
+    /// Temperatures to measure (the study reports 0.6 next to the gated 0).
+    #[arg(long, value_delimiter = ',', default_value = "0", value_name = "LIST")]
+    temperatures: Vec<f64>,
+    /// Discarded passes per setting before the measured ones (they fill the prefix cache).
+    #[arg(long, default_value_t = 1)]
+    warmup_passes: usize,
+    /// Measured passes per setting.
+    #[arg(long, default_value_t = 5)]
+    warm_passes: usize,
+    /// One seed per warm pass, in order; the warm-up passes use the first.
+    #[arg(long, value_delimiter = ',', default_value = "42,43,44,45,46", value_name = "LIST")]
+    seeds: Vec<u64>,
+    #[arg(long, default_value_t = 256)]
+    max_tokens: u64,
+    /// Leave `ignore_eos` out of the requests (for a server that rejects unknown fields).
+    #[arg(long)]
+    no_ignore_eos: bool,
+    /// Which prompt each stream sends.
+    #[arg(long, value_enum, default_value = "same")]
+    prompts: PromptsArg,
+    /// A prompt file instead of the bench prompt (with --prompts same).
+    #[arg(long, value_name = "FILE")]
+    prompt_file: Option<PathBuf>,
+    /// usage.prompt_tokens every stream must report; 0 turns the check off. Default: 5633 with the bench prompt.
+    #[arg(long, value_name = "N")]
+    expect_prompt_tokens: Option<u64>,
+    /// Do not scrape /metrics around each pass (no MTP acceptance, no mode tag).
+    #[arg(long)]
+    no_metrics: bool,
+}
+
+#[derive(Args)]
+struct Outputs {
+    /// Write the result as JSON.
+    #[arg(long, value_name = "FILE.json")]
+    out: Option<PathBuf>,
+    /// Write the result as Markdown.
+    #[arg(long, value_name = "FILE.md")]
+    out_md: Option<PathBuf>,
+    /// Exit 8 if a gate fails, 4 if a gate cannot be judged.
+    #[arg(long)]
+    gate: bool,
+}
+
+#[derive(Args)]
+struct DecodeArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[command(flatten)]
+    opts: DecodeOpts,
+    #[command(flatten)]
+    outputs: Outputs,
+}
+
+/// GSM8K options; prefixed so that `suite` can take them next to the decode options.
+#[derive(Args, Clone)]
+struct GsmOpts {
+    /// Concurrent requests (the gated run uses 1; the baseline's run used 16).
+    #[arg(long, default_value_t = 1)]
+    gsm8k_concurrency: usize,
+    /// Items: the first N rows of the dataset (a dataset with fewer rows is refused).
+    #[arg(long, default_value_t = 300)]
+    gsm8k_limit: usize,
+    #[arg(long, default_value_t = 1024)]
+    gsm8k_max_tokens: u64,
+    /// Per-item rows to pair with: the baseline's gsm.jsonl, or a prod-bench GSM8K result.
+    #[arg(long, value_name = "FILE")]
+    gsm8k_baseline: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct Gsm8kArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    /// The GSM8K test set as JSONL (`question` plus `gold` or `answer` per row).
+    #[arg(long, value_name = "FILE.jsonl")]
+    dataset: PathBuf,
+    #[command(flatten)]
+    opts: GsmOpts,
+    /// Write the per-item rows (the baseline harness's schema) as they finish.
+    #[arg(long, value_name = "FILE.jsonl")]
+    out_jsonl: Option<PathBuf>,
+    #[command(flatten)]
+    outputs: Outputs,
+}
+
+#[derive(Args)]
+struct NeedleArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[arg(long, default_value_t = 256)]
+    max_tokens: u64,
+    #[command(flatten)]
+    outputs: Outputs,
+}
+
+#[derive(Args)]
+struct SuiteArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[command(flatten)]
+    opts: DecodeOpts,
+    /// Where decode.json, needle.json, gsm8k.json, gsm8k.jsonl and report.md go.
+    #[arg(long, value_name = "DIR")]
+    out_dir: PathBuf,
+    /// The GSM8K test set; without it the suite skips GSM8K.
+    #[arg(long, value_name = "FILE.jsonl")]
+    gsm8k_dataset: Option<PathBuf>,
+    #[command(flatten)]
+    gsm: GsmOpts,
+    #[arg(long)]
+    skip_decode: bool,
+    #[arg(long)]
+    skip_needle: bool,
+    /// Exit 8 if a gate fails, 4 if a gate cannot be judged.
+    #[arg(long)]
+    gate: bool,
+}
+
+#[derive(Args)]
+struct ReportArgs {
+    /// Result files or directories (a .jsonl file is read as GSM8K per-item rows).
+    #[arg(required = true)]
+    paths: Vec<PathBuf>,
+    #[arg(long, value_name = "FILE.md")]
+    out_md: Option<PathBuf>,
+    /// Exit 8 if a gate fails, 4 if a gate cannot be judged.
+    #[arg(long)]
+    gate: bool,
+}
+
+#[derive(Args)]
+struct CompareArgs {
+    /// The control's results (files or directories), e.g. the vLLM W25 v3 baseline.
+    #[arg(long, num_args = 1.., required = true, value_name = "PATH")]
+    baseline: Vec<PathBuf>,
+    /// The candidate's results (files or directories), e.g. sparkplug serve.
+    #[arg(long, num_args = 1.., required = true, value_name = "PATH")]
+    candidate: Vec<PathBuf>,
+    #[arg(long, value_name = "FILE.md")]
+    out_md: Option<PathBuf>,
+    #[arg(long, value_name = "FILE.json")]
+    out_json: Option<PathBuf>,
+    /// Exit 8 if a gate of the candidate fails, 4 if one cannot be judged.
+    #[arg(long)]
+    gate: bool,
+}
+
+#[derive(Args)]
+struct PromptArgs {
+    /// Suite prompt 0–7 instead of the bench prompt (suite prompt 2).
+    #[arg(long, conflicts_with = "needle", value_name = "N")]
+    suite: Option<usize>,
+    /// Needle case 0–2 (depths 0.1, 0.5, 0.9).
+    #[arg(long, value_name = "N")]
+    needle: Option<usize>,
+    /// Print the prompt's size and fingerprint instead of its text.
+    #[arg(long)]
+    info: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FlavorArg {
+    Sparkplug,
+    Vllm,
+}
+
+#[derive(Args)]
+struct MockArgs {
+    /// Port on 127.0.0.1 (0: any free port); the URL is printed on stdout.
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    #[arg(long, value_enum, default_value = "sparkplug")]
+    flavor: FlavorArg,
+    #[arg(long, default_value = "mock-model")]
+    model: String,
+    #[arg(long, default_value_t = 5)]
+    first_token_ms: u64,
+    #[arg(long, default_value_t = 2)]
+    chunk_ms: u64,
+    #[arg(long, default_value_t = 1)]
+    tokens_per_chunk: u64,
+    /// Ignore `ignore_eos`: streams stop after --natural-tokens.
+    #[arg(long)]
+    no_ignore_eos: bool,
+    #[arg(long, default_value_t = 64)]
+    natural_tokens: u64,
+    #[arg(long, env = "PROD_BENCH_MOCK_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+}
+
+/// A failure and its exit code.
+struct Fail(u8, String);
+
+type Result<T> = std::result::Result<T, Fail>;
+
+fn usage(m: impl Into<String>) -> Fail {
+    Fail(USAGE, m.into())
+}
+
+fn failure(m: impl Into<String>) -> Fail {
+    Fail(FAILURE, m.into())
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn log(line: String) {
+    eprintln!("prod-bench: {line}");
+}
+
+fn extra_body(a: &TargetArgs) -> Result<Map<String, Value>> {
+    match &a.extra_body {
+        None => Ok(Map::new()),
+        Some(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(m)) => Ok(m),
+            Ok(_) => Err(usage("--extra-body must be a JSON object")),
+            Err(e) => Err(usage(format!("--extra-body: not JSON: {e}"))),
+        },
+    }
+}
+
+fn connect(a: &TargetArgs) -> Result<Target> {
+    let t = Target::connect(&a.url, a.api_key.clone(), a.model.as_deref(), Duration::from_secs(a.request_timeout)).map_err(failure)?;
+    log(format!("target {} · model {} · server {}{}", t.ep.url(), t.model, t.kind.name(), t.mtp_k().map(|k| format!(" (mtp_k {k})")).unwrap_or_default()));
+    Ok(t)
+}
+
+fn label(a: &TargetArgs, t: &Target) -> String {
+    a.label.clone().unwrap_or_else(|| format!("{}-{}", t.kind.name(), t.model))
+}
+
+fn write_file(path: &Path, text: &str) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| failure(format!("{}: {e}", dir.display())))?;
+    }
+    std::fs::write(path, text).map_err(|e| failure(format!("{}: {e}", path.display())))
+}
+
+fn write_json(path: &Path, v: &Value) -> Result<()> {
+    write_file(path, &(serde_json::to_string_pretty(v).unwrap_or_default() + "\n"))
+}
+
+/// Writes what `--out` and `--out-md` ask for and prints the Markdown.
+fn emit(results: &[Value], out: &Outputs) -> Result<u8> {
+    let md = report::markdown(results);
+    if let (Some(path), [one]) = (&out.out, results) {
+        write_json(path, one)?;
+    }
+    if let Some(path) = &out.out_md {
+        write_file(path, &md)?;
+    }
+    println!("{md}");
+    Ok(gate_code(results, out.gate))
+}
+
+/// The exit code of `--gate` over a set of results.
+fn gate_code(results: &[Value], gate: bool) -> u8 {
+    let gates = report::all_gates(results);
+    for g in &gates {
+        log(g.line());
+    }
+    if !gate {
+        return 0;
+    }
+    if gates.is_empty() {
+        log("no SPEC §10 gate applies to these results (G-D1 and G-D2 need a c1 setting at temperature 0 and 0.6)".into());
+        return NOT_JUDGED;
+    }
+    if gates.iter().any(|g| g.verdict == Verdict::Fail) {
+        GATE_FAILED
+    } else if gates.iter().any(|g| g.verdict == Verdict::NotJudged) {
+        NOT_JUDGED
+    } else {
+        0
+    }
+}
+
+fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConfig> {
+    if o.concurrency.is_empty() || o.concurrency.contains(&0) {
+        return Err(usage("--concurrency: one or more concurrencies of at least 1"));
+    }
+    if o.temperatures.is_empty() || o.temperatures.iter().any(|t| !t.is_finite() || *t < 0.0) {
+        return Err(usage("--temperatures: one or more temperatures of at least 0"));
+    }
+    if o.seeds.is_empty() || o.warm_passes == 0 {
+        return Err(usage("decode needs at least one warm pass and one seed"));
+    }
+    if o.max_tokens < 2 {
+        return Err(usage("--max-tokens: at least 2, so that a stream has a decode window"));
+    }
+    if o.seeds.len() < o.warm_passes {
+        log(format!("{} warm passes on {} seeds: the seeds repeat", o.warm_passes, o.seeds.len()));
+    }
+    let prompt_text = match &o.prompt_file {
+        Some(f) => Some((std::fs::read_to_string(f).map_err(|e| usage(format!("--prompt-file {}: {e}", f.display())))?, format!("file:{}", f.display()))),
+        None => None,
+    };
+    let builtin_same = matches!(o.prompts, PromptsArg::Same) && prompt_text.is_none();
+    if prompt_text.is_some() && matches!(o.prompts, PromptsArg::Suite) {
+        return Err(usage("--prompt-file goes with --prompts same"));
+    }
+    let expect_prompt_tokens = match o.expect_prompt_tokens {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => builtin_same.then_some(prompts::BENCH_PROMPT_TOKENS),
+    };
+    Ok(DecodeConfig {
+        concurrency: o.concurrency.clone(),
+        temperatures: o.temperatures.clone(),
+        warmup_passes: o.warmup_passes,
+        warm_passes: o.warm_passes,
+        seeds: o.seeds.clone(),
+        max_tokens: o.max_tokens,
+        ignore_eos: !o.no_ignore_eos,
+        prompts: match o.prompts {
+            PromptsArg::Same => PromptSet::Same,
+            PromptsArg::Suite => PromptSet::Suite,
+        },
+        prompt_text,
+        expect_prompt_tokens,
+        extra_body: extra,
+        scrape_metrics: !o.no_metrics,
+    })
+}
+
+fn run_decode(t: &Target, label: &str, cfg: &DecodeConfig) -> Result<Value> {
+    let (started, t0) = (now_unix(), Instant::now());
+    let settings = decode::run(t, cfg, &mut log).map_err(failure)?;
+    let results = json!({"settings": settings.iter().map(|s| s.json(cfg)).collect::<Vec<_>>()});
+    Ok(report::envelope("decode", label, t.describe(), cfg.json(), results, started, t0.elapsed().as_secs_f64()))
+}
+
+fn run_needle(t: &Target, label: &str, cfg: &NeedleConfig) -> Value {
+    let (started, t0) = (now_unix(), Instant::now());
+    let cases = needle::run(t, cfg, &mut log);
+    report::envelope("needle", label, t.describe(), cfg.json(), json!({"cases": cases}), started, t0.elapsed().as_secs_f64())
+}
+
+/// The control rows a GSM8K run pairs with, and the control's label.
+fn baseline_rows(path: &Path) -> Result<(Vec<Value>, String)> {
+    let loaded = report::load(&[path.to_path_buf()]).map_err(usage)?;
+    let e = loaded.iter().find(|e| e["kind"] == "gsm8k").ok_or_else(|| usage(format!("--gsm8k-baseline {}: no GSM8K result in it", path.display())))?;
+    let rows = e["results"]["rows"].as_array().cloned().unwrap_or_default();
+    Ok((rows, e["label"].as_str().unwrap_or("baseline").to_string()))
+}
+
+/// A GSM8K run checked before its first request: the items, and the control rows it pairs with.
+struct GsmPlan {
+    dataset: PathBuf,
+    dataset_blake3_16: String,
+    items: Vec<gsm8k::Item>,
+    baseline: Option<(Vec<Value>, String)>,
+    opts: GsmOpts,
+}
+
+fn plan_gsm8k(dataset: &Path, o: &GsmOpts) -> Result<GsmPlan> {
+    let items = gsm8k::load_dataset(dataset, o.gsm8k_limit).map_err(usage)?;
+    let bytes = std::fs::read(dataset).map_err(|e| usage(format!("{}: {e}", dataset.display())))?;
+    let baseline = o.gsm8k_baseline.as_deref().map(baseline_rows).transpose()?;
+    if let Some((control, _)) = &baseline {
+        // The same test set or nothing: checked on the gold of every shared idx before the first request.
+        let planned: Vec<Value> = items.iter().map(|i| json!({"idx": i.idx, "gold": i.gold, "correct": false})).collect();
+        let p = gsm8k::pair(control, &planned).map_err(|e| usage(format!("--gsm8k-baseline: {e}")))?;
+        if p.items == 0 {
+            return Err(usage("--gsm8k-baseline shares no idx with the dataset"));
+        }
+        if !p.only_control.is_empty() || !p.only_candidate.is_empty() {
+            log(format!(
+                "gsm8k: {} baseline item(s) are not in this run, {} item(s) of this run not in the baseline",
+                p.only_control.len(),
+                p.only_candidate.len()
+            ));
+        }
+    }
+    let dataset_blake3_16 = blake3::hash(&bytes).to_hex()[..16].to_string();
+    Ok(GsmPlan { dataset: dataset.to_path_buf(), dataset_blake3_16, items, baseline, opts: o.clone() })
+}
+
+fn run_gsm8k(t: &Target, label: &str, plan: &GsmPlan, extra: Map<String, Value>, out_jsonl: Option<&Path>) -> Result<Value> {
+    let (items, o) = (&plan.items, &plan.opts);
+    let cfg = GsmConfig { concurrency: o.gsm8k_concurrency.max(1), max_tokens: o.gsm8k_max_tokens, extra_body: extra };
+    let mut file = match out_jsonl {
+        Some(p) => {
+            if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir).map_err(|e| failure(format!("{}: {e}", dir.display())))?;
+            }
+            Some(std::fs::File::create(p).map_err(|e| failure(format!("{}: {e}", p.display())))?)
+        }
+        None => None,
+    };
+    let (started, t0) = (now_unix(), Instant::now());
+    log(format!("gsm8k: {} items, concurrency {}, max_tokens {}", items.len(), cfg.concurrency, cfg.max_tokens));
+    let mut logger = log;
+    let (rows, wall_s) = gsm8k::run(t, items, &cfg, file.as_mut().map(|f| f as &mut (dyn Write + Send)), &mut logger);
+    let mut results = json!({"summary": gsm8k::summary(&rows, Some(wall_s)), "rows": gsm8k::compact(&rows)});
+    if let Some((control, control_label)) = &plan.baseline {
+        // Checked before the run, so this does not fail; if it did, the rows are still worth keeping.
+        match gsm8k::pair(control, &rows) {
+            Ok(p) => report::attach_pairing(&mut results, control_label, &p),
+            Err(e) => log(format!("gsm8k: not paired with the baseline: {e}")),
+        }
+    }
+    let config = json!({
+        "dataset": plan.dataset.display().to_string(), "dataset_blake3_16": plan.dataset_blake3_16, "limit": o.gsm8k_limit,
+        "concurrency": cfg.concurrency, "max_tokens": cfg.max_tokens, "temperature": 0.0, "instruction": gsm8k::INSTRUCTION,
+        "baseline": o.gsm8k_baseline.as_ref().map(|p| p.display().to_string()), "extra_body": cfg.extra_body,
+    });
+    Ok(report::envelope("gsm8k", label, t.describe(), config, results, started, t0.elapsed().as_secs_f64()))
+}
+
+fn run(cli: Cli) -> Result<u8> {
+    match cli.command {
+        Command::Decode(a) => {
+            let cfg = decode_config(&a.opts, extra_body(&a.target)?)?;
+            let t = connect(&a.target)?;
+            let e = run_decode(&t, &label(&a.target, &t), &cfg)?;
+            emit(&[e], &a.outputs)
+        }
+        Command::Gsm8k(a) => {
+            let extra = extra_body(&a.target)?;
+            let plan = plan_gsm8k(&a.dataset, &a.opts)?;
+            let t = connect(&a.target)?;
+            let e = run_gsm8k(&t, &label(&a.target, &t), &plan, extra, a.out_jsonl.as_deref())?;
+            emit(&[e], &a.outputs)
+        }
+        Command::Needle(a) => {
+            let cfg = NeedleConfig { max_tokens: a.max_tokens, extra_body: extra_body(&a.target)?, ..NeedleConfig::protocol() };
+            let t = connect(&a.target)?;
+            let e = run_needle(&t, &label(&a.target, &t), &cfg);
+            emit(&[e], &a.outputs)
+        }
+        Command::Suite(a) => {
+            let extra = extra_body(&a.target)?;
+            let cfg = decode_config(&a.opts, extra.clone())?;
+            // Every input is checked before the first request, not after the decode sweep.
+            let plan = a.gsm8k_dataset.as_deref().map(|ds| plan_gsm8k(ds, &a.gsm)).transpose()?;
+            let t = connect(&a.target)?;
+            let name = label(&a.target, &t);
+            let dir = &a.out_dir;
+            let mut results = vec![];
+            if !a.skip_decode {
+                let e = run_decode(&t, &name, &cfg)?;
+                write_json(&dir.join("decode.json"), &e)?;
+                results.push(e);
+            }
+            if !a.skip_needle {
+                let e = run_needle(&t, &name, &NeedleConfig { extra_body: extra.clone(), ..NeedleConfig::protocol() });
+                write_json(&dir.join("needle.json"), &e)?;
+                results.push(e);
+            }
+            match &plan {
+                Some(plan) => {
+                    let e = run_gsm8k(&t, &name, plan, extra, Some(&dir.join("gsm8k.jsonl")))?;
+                    write_json(&dir.join("gsm8k.json"), &e)?;
+                    results.push(e);
+                }
+                None => log("gsm8k skipped: no --gsm8k-dataset".into()),
+            }
+            let md = report::markdown(&results);
+            write_file(&dir.join("report.md"), &md)?;
+            println!("{md}");
+            log(format!("results in {}", dir.display()));
+            Ok(gate_code(&results, a.gate))
+        }
+        Command::Report(a) => {
+            let results = report::load(&a.paths).map_err(usage)?;
+            let md = report::markdown(&results);
+            if let Some(p) = &a.out_md {
+                write_file(p, &md)?;
+            }
+            println!("{md}");
+            Ok(gate_code(&results, a.gate))
+        }
+        Command::Compare(a) => {
+            let (control, candidate) = (report::load(&a.baseline).map_err(usage)?, report::load(&a.candidate).map_err(usage)?);
+            let c = report::compare(&control, &candidate);
+            if let Some(p) = &a.out_md {
+                write_file(p, &c.markdown)?;
+            }
+            if let Some(p) = &a.out_json {
+                write_json(p, &c.json)?;
+            }
+            println!("{}", c.markdown);
+            Ok(gate_code(&candidate, a.gate))
+        }
+        Command::Prompt(a) => {
+            let text = match (a.suite, a.needle) {
+                (Some(i), _) if i < prompts::TASKS.len() => prompts::suite_prompt(i),
+                (Some(i), _) => return Err(usage(format!("--suite {i}: there are {} suite prompts", prompts::TASKS.len()))),
+                (None, Some(i)) if i < prompts::NEEDLE_DEPTHS.len() => prompts::needle_case(i).text,
+                (None, Some(i)) => return Err(usage(format!("--needle {i}: there are {} needle cases", prompts::NEEDLE_DEPTHS.len()))),
+                (None, None) => prompts::bench_prompt(),
+            };
+            if a.info {
+                println!("bytes {} · chars {} · lines {} · blake3-16 {}", text.len(), text.chars().count(), text.lines().count(), prompts::fingerprint(&text));
+            } else {
+                print!("{text}");
+            }
+            Ok(0)
+        }
+        Command::MockServe(a) => {
+            let cfg = MockConfig {
+                flavor: match a.flavor {
+                    FlavorArg::Sparkplug => Flavor::Sparkplug,
+                    FlavorArg::Vllm => Flavor::Vllm,
+                },
+                model: a.model,
+                first_token_ms: a.first_token_ms,
+                chunk_ms: a.chunk_ms,
+                tokens_per_chunk: a.tokens_per_chunk,
+                honor_ignore_eos: !a.no_ignore_eos,
+                natural_tokens: a.natural_tokens,
+                api_key: a.api_key,
+                ..MockConfig::default()
+            };
+            let m = MockServer::start(cfg, a.port).map_err(|e| failure(format!("mock-serve: {e}")))?;
+            println!("{}", m.url());
+            let _ = std::io::stdout().flush();
+            log(format!("mock server on {} (CPU only, no model); stop it with Ctrl-C", m.url()));
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => ExitCode::from(code),
+        Err(Fail(code, message)) => {
+            eprintln!("prod-bench: error: {message}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::Cli;
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        // clap checks argument ids only in debug builds: a clash would misparse a release build.
+        Cli::command().debug_assert();
+    }
+}
