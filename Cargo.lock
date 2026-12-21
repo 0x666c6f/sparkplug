@@ -816,6 +816,7 @@ version = "0.1.0"
 dependencies = [
  "rayon",
  "sparkplug-core",
+ "sparkplug-format",
 ]
 
 [[package]]

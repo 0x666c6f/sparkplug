@@ -5,11 +5,15 @@
 //! the `[rows, 768]` test matrix, default 256), `EXL3_BENCH_SWEEP` (state widths of the sweep,
 //! default `8,10,12,14,16`). The figures of ADR-010 come from the defaults.
 use sparkplug_exl3::baseline::{mxfp4_like, w25_like, MXFP4_BPW, W25_BPW};
-use sparkplug_exl3::budget::{expert_mb, record_bpw, step_ms, tokens_per_second, EXPERT, MXFP4_RECORD_BYTES, PEAK_GB_S, PRACTICAL_GB_S, W25_RECORD_BYTES};
+use sparkplug_exl3::budget::{
+    expert_mb, l8_int4_mb, l8_trellis_mb, l8_weights, record_bpw, step_ms, step_ms_saving, tokens_per_second, EXPERT, INT4_G32_BPW, MXFP4_RECORD_BYTES,
+    PEAK_GB_S, PRACTICAL_GB_S, TOKENS_PER_STEP, W25_RECORD_BYTES,
+};
 use sparkplug_exl3::matrix::{rotate_input, TrellisExpert, TrellisMatrix, SEQ, SUB};
 use sparkplug_exl3::metrics::{gaussian_bound_db, relative_mse, sqnr_db};
 use sparkplug_exl3::synth::{expert_like, gaussian, ExpertLike};
 use sparkplug_exl3::{Codebook, Decoder, Encoder, TailBiting, TrellisSpec};
+use sparkplug_format::formats::int4;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -65,7 +69,7 @@ fn main() {
 
     println!("\n## 2. SQNR against stored bytes (L = {l}, 3INST)\n");
     println!(
-        "| format | rate | stored bpw | record B | MB/step | ms @225 | tok/s @225 | ms @273 | tok/s @273 | SQNR Gaussian | bound − SQNR | SQNR expert-like |"
+        "| format | rate | stored bpw | record B | MB/step | ms @225 | tok/s @225 | ms @273 | tok/s @273 | SQNR Gaussian | bound at the stored bpw − SQNR | SQNR expert-like |"
     );
     println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
     let budget = |bytes: u64| {
@@ -94,7 +98,7 @@ fn main() {
         let (g, e) = (quantize(&gauss, rows, cols, l, h, Codebook::Inst3), quantize(&expert, rows, cols, l, h, Codebook::Inst3));
         let secs = start.elapsed().as_secs_f64();
         let (sg, se) = (sqnr_db(&gauss, &g), sqnr_db(&expert, &e));
-        println!("| trellis | {:.1} | {} | {sg:.2} | {:.2} | {se:.2} |", h as f64 / 2.0, budget(record), gaussian_bound_db(h as f64 / 2.0) - sg);
+        println!("| trellis | {:.1} | {} | {sg:.2} | {:.2} | {se:.2} |", h as f64 / 2.0, budget(record), gaussian_bound_db(record_bpw(record)) - sg);
         eprintln!("  h {h}: {secs:.1} s wall for {} sequences", 2 * rows * cols / SEQ);
         decoded.push((h, g, e));
     }
@@ -156,4 +160,36 @@ fn main() {
     black_box(acc);
     let hash_ns = start.elapsed().as_secs_f64() * 1e9 / (reps * SEQ / 8) as f64;
     println!("| window read + table | 3INST hash alone (soft-float FP16) |\n|---|---|\n| {table_ns:.2} ns/weight | {hash_ns:.2} ns/weight |");
+
+    println!("\n## 7. Lever L8: INT4-g32 against the trellis on shared experts and dense MLPs (L = {l})\n");
+    println!("| format | stored bpw | MB/step | MB saved | tok/s @225 | SQNR Gaussian | SQNR expert-like, as stored | SQNR expert-like, other basis |");
+    println!("|---|---|---|---|---|---|---|---|");
+    // The converter's own quantizer (WEIGHT_FORMAT.md §6.3): asymmetric codes, a zero point and a
+    // BF16 scale per 32 weights of a row, MSE clip. The trunk does not rotate its input.
+    let int4_decoded = |w: &[f32]| {
+        let m = int4::quantize(w, rows, cols);
+        (0..rows * cols).map(|i| m.value(i / cols, i % cols)).collect::<Vec<f32>>()
+    };
+    let tok = |saved_mb: f64| TOKENS_PER_STEP * 1e3 / step_ms_saving(saved_mb, PRACTICAL_GB_S);
+    println!(
+        "| INT4-g32, not rotated | {INT4_G32_BPW:.4} | {:.1} | 0.0 | {:.1} | {:.2} | {:.2} | {:.2} (rotated) |",
+        l8_int4_mb(),
+        tok(0.0),
+        sqnr_db(&gauss, &int4_decoded(&gauss)),
+        sqnr_db(&unrotated, &int4_decoded(&unrotated)),
+        sqnr_db(&expert, &int4_decoded(&expert))
+    );
+    for (h, g, e) in decoded.iter().filter(|d| d.0 >= 4) {
+        let mb = l8_trellis_mb(&TrellisSpec::production(*h).expect("valid code"));
+        let plain = if *h == 6 { format!("{plain:.2} (not rotated)") } else { "—".to_string() };
+        println!(
+            "| trellis {:.1}, rotated | {:.4} | {mb:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {plain} |",
+            *h as f64 / 2.0,
+            mb * 8e6 / l8_weights() as f64,
+            l8_int4_mb() - mb,
+            tok(l8_int4_mb() - mb),
+            sqnr_db(&gauss, g),
+            sqnr_db(&expert, e)
+        );
+    }
 }

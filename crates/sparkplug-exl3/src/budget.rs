@@ -4,6 +4,9 @@
 //! `step = streamed bytes ÷ bandwidth + launches × 2.5 µs`.
 use sparkplug_core::layouts::ExpertGeom;
 
+use crate::matrix::TrellisMatrix;
+use crate::trellis::TrellisSpec;
+
 /// The routed expert of NemoChonk-Nano: `W1 [4096, 768]`, `W2 [768, 4096]`.
 pub const EXPERT: ExpertGeom = ExpertGeom { n_mid: 4096, k_lat: 768 };
 /// Weights of one routed expert.
@@ -26,6 +29,44 @@ pub const TOKENS_PER_STEP: f64 = 2.143;
 pub const PRACTICAL_GB_S: f64 = 225.0;
 /// The peak bandwidth of the memory system, GB/s; never observed on the device.
 pub const PEAK_GB_S: f64 = 273.0;
+
+/// Routed experts of the model: 28 MoE blocks × 512.
+pub const EXPERT_COUNT: u64 = 28 * 512;
+/// Bytes of the `w25-int4-mxfp8` artifact (WEIGHT_FORMAT.md §8.4).
+pub const W25_ARTIFACT_BYTES: u64 = 31_794_925_568;
+
+/// Bytes of an artifact whose routed experts are records of `record_bytes`, everything else as in `w25-int4-mxfp8`.
+pub fn artifact_bytes(record_bytes: u64) -> u64 {
+    W25_ARTIFACT_BYTES - EXPERT_COUNT * W25_RECORD_BYTES + EXPERT_COUNT * record_bytes
+}
+
+/// The dense matrices of lever L8 (SPEC.md §4.5) as `(rows, columns, matrices per step)`:
+/// `moe.shared.w1` and `.w2` of the 28 latent MoE blocks and `mlp.w1` and `.w2` of the four dense
+/// MLPs (WEIGHT_FORMAT.md §8.4). All are `INT4G32_T16` and a step streams each once.
+pub const L8_MATRICES: [(usize, usize, u64); 4] = [(4_096, 3_072, 28), (3_072, 4_096, 28), (12_288, 3_072, 4), (3_072, 12_288, 4)];
+/// Stored bits per weight of `INT4G32_T16` (WEIGHT_FORMAT.md §6.3).
+pub const INT4_G32_BPW: f64 = 4.625;
+
+/// Weights of the L8 matrices one step streams.
+pub fn l8_weights() -> u64 {
+    L8_MATRICES.iter().map(|&(rows, cols, count)| (rows * cols) as u64 * count).sum()
+}
+
+/// MB of the L8 matrices one step streams as `INT4G32_T16`.
+pub fn l8_int4_mb() -> f64 {
+    l8_weights() as f64 * INT4_G32_BPW / 8e6
+}
+
+/// MB of the L8 matrices one step streams as trellis sequences of `spec`, scales included.
+pub fn l8_trellis_mb(spec: &TrellisSpec) -> f64 {
+    let bytes: u64 = L8_MATRICES.iter().map(|&(rows, cols, count)| TrellisMatrix::plane_bytes(rows, cols, spec).iter().sum::<u64>() * count).sum();
+    bytes as f64 / 1e6
+}
+
+/// Step time in ms at c1, K = 2, with `saved_mb` fewer streamed MB than the W25 recipe.
+pub fn step_ms_saving(saved_mb: f64, gb_per_s: f64) -> f64 {
+    (STEP_MB - saved_mb) / gb_per_s + STEP_LAUNCHES * LAUNCH_MS
+}
 
 /// MB of routed experts one K = 2 step streams with records of `record_bytes`.
 pub fn expert_mb(record_bytes: u64) -> f64 {
@@ -51,7 +92,6 @@ pub fn tokens_per_second(record_bytes: u64, gb_per_s: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::matrix::TrellisExpert;
-    use crate::trellis::TrellisSpec;
 
     #[test]
     fn the_w25_row_reproduces_the_spec() {
@@ -64,6 +104,32 @@ mod tests {
         assert!(
             (step_ms(MXFP4_RECORD_BYTES, PRACTICAL_GB_S) - 23.66).abs() < 0.006 && (tokens_per_second(MXFP4_RECORD_BYTES, PRACTICAL_GB_S) - 90.6).abs() < 0.06
         );
+    }
+
+    #[test]
+    fn artifact_sizes() {
+        assert_eq!(EXPERT_COUNT * W25_RECORD_BYTES, 25_367_150_592, "WEIGHT_FORMAT.md §8.4: the EXPERTS section");
+        assert_eq!(artifact_bytes(MXFP4_RECORD_BYTES), 54_343_503_872, "WEIGHT_FORMAT.md §8.4: the mxfp4 recipe");
+        let sizes: Vec<u64> = (4..=8).map(|h| artifact_bytes(TrellisExpert::record_size(EXPERT, &TrellisSpec::production(h).unwrap()))).collect();
+        assert_eq!(sizes, [29_820_456_960, 35_457_601_536, 41_094_746_112, 46_731_890_688, 52_369_035_264]);
+        assert_eq!(EXPERT_COUNT * EXPERT_WEIGHTS, 90_194_313_216, "weights to encode per rate");
+    }
+
+    /// Lever L8 with a trellis instead of the 2.25 bpw of SPEC.md §4.5 (docs/V2_IDEAS.md).
+    #[test]
+    fn the_l8_ladder() {
+        assert_eq!(l8_weights(), 1_006_632_960);
+        assert!((l8_int4_mb() - 582.0).abs() < 0.05, "shared experts and dense MLPs today: {} MB", l8_int4_mb());
+        assert!((l8_int4_mb() * (1.0 - 2.25 / INT4_G32_BPW) - 298.9).abs() < 0.1, "SPEC.md §4.5: L8 saves 298.9 MB at 2.25 bpw");
+        // (half-bits, MB per step, MB saved, tok/s at 225 GB/s)
+        let rows = [(4, 260.05, 321.91, 119.8), (5, 322.96, 259.00, 118.0), (6, 385.88, 196.08, 116.2), (7, 448.79, 133.17, 114.5), (8, 511.71, 70.25, 112.8)];
+        for (h, mb, saved, tps) in rows {
+            let got = l8_trellis_mb(&TrellisSpec::production(h).unwrap());
+            assert!((got - mb).abs() < 0.006, "h {h}: {got} MB");
+            assert!((l8_int4_mb() - got - saved).abs() < 0.006, "h {h}: saves {} MB", l8_int4_mb() - got);
+            let t = TOKENS_PER_STEP * 1e3 / step_ms_saving(l8_int4_mb() - got, PRACTICAL_GB_S);
+            assert!((t - tps).abs() < 0.06, "h {h}: {t} tok/s");
+        }
     }
 
     /// The byte-budget table of ADR-010, row by row.
