@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 
 use super::batch::BatchPlan;
 use super::fifo::{Next, Queued};
-use super::prefill::passes;
+use super::prefill::passes_with;
 use super::*;
 use crate::arch::{BoundArch, ControlAddrs, HeadMode, Limits, PrefillRows, ProgramOutputs, ScratchMap, StepPart, StepShape};
 use crate::backend::{Backend, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_STOP_HIT};
@@ -410,6 +410,8 @@ impl Runner {
         a.base = lease.ring_base;
         a.tr.shared_prefix = lease.shared_prefix;
         a.tr.cache = CacheOutcome::classify(restored, lease.shared_prefix, l);
+        // The tail recompute `[restore point, prompt end)`; the pool bounds the checkpoints per pass.
+        a.plan = passes_with(restored, l, self.cfg.max_prefill_rows, |start, max| self.pool.prefill_pass_rows(&lease, start, max));
         a.lease = Some(lease);
         a.usage.cached_tokens = restored as u32;
         sh.stat(|s| {
@@ -422,7 +424,6 @@ impl Runner {
         self.publish_state(sh);
         a.check(sh)?;
         a.state(sh, RequestState::Prefilling);
-        a.plan = passes(restored, l, self.cfg.max_prefill_rows);
         Ok(())
     }
 

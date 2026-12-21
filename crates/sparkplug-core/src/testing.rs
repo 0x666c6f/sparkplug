@@ -234,6 +234,9 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
         self.inner.lock().unwrap().commit(lease, tokens, upto)
     }
+    fn prefill_pass_rows(&self, lease: &SlotLease, start: Position, max_rows: u32) -> u32 {
+        self.inner.lock().unwrap().prefill_pass_rows(lease, start, max_rows)
+    }
     fn wanted_checkpoints(&self, lease: &SlotLease, start: Position, len: u32) -> GridBitmap {
         self.inner.lock().unwrap().wanted_checkpoints(lease, start, len)
     }
