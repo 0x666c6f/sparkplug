@@ -7,6 +7,9 @@
 //! | Module | What it holds |
 //! |---|---|
 //! | [`glue`] | `SpkSgArgs`, `SpkSgRecord` and the CPU definition of `spk_sg_begin` / `spk_sg_end`: the two glue launches that load a graph's working records from the batch view and store, advance and publish them |
+//! | [`control`] | the control memory graphs are captured against (step control block, slot records, batch view, staging ring) and the host's side of it |
+//! | [`key`] | `GraphKey` — B ∈ {1, 2, 4, 8}, K, the draft length L, head, part — and `GraphPolicy`: which graphs exist at start-up, which graph a step runs, padding to the next size, two launches above eight slots |
+//! | [`table`] | `StepGraphs`: capture, replay, capture on first use, the eager fallback |
 //! | [`launch`] | owned launcher calls, the M2 calls, and `M2Backend`, the seam's additive extension |
 //! | [`reference`] | `RefM2`, the CPU oracle: the 14 families of `sparkplug-core` plus the M2 entry points |
 //!
@@ -34,10 +37,16 @@
 //!   guess; B ≥ 3 runs K = 0.
 //! * A shape whose capture fails runs as the same launch list, eagerly; for the default graph that
 //!   is an error unless the policy allows it.
+pub mod control;
 pub mod glue;
+pub mod key;
 pub mod launch;
 pub mod reference;
+pub mod table;
 
+pub use control::{ControlMap, StepControl, DEFAULT_RING_RECORDS};
 pub use glue::{SpkSgArgs, SpkSgRecord, SPK_CTL_IN_PADDING, SPK_NO_DRAFT, SPK_SG_ADVANCE, SPK_SG_MAX_ENTRIES, SPK_SG_PUBLISH};
+pub use key::{GraphKey, GraphPolicy, PlannedLaunch};
 pub use launch::{Launch, M2Backend, M2Call, OwnedCall};
 pub use reference::RefM2;
+pub use table::{GraphError, GraphState, GraphStats, PerEntry, Ran, StepEmitter, StepGraphs};
