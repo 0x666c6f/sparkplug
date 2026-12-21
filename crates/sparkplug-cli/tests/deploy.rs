@@ -162,21 +162,25 @@ fn the_unit_restarts_a_faulted_server_and_not_a_misconfigured_one() {
     let stay_down: Vec<i32> = service("RestartPreventExitStatus").split_whitespace().map(|c| c.parse().unwrap()).collect();
     assert_eq!(stay_down, [2, 3, 4, 5, 6, 7], "usage, artifact, device unsupported, memory, I/O, source mismatch");
     // Two of them as the binary really exits, from the unit's own command line.
+    let exits = |env: &Env| match Server::try_start(unit_command(env)) {
+        Err((exit, log)) => (exit.unwrap_or_else(|| panic!("neither listening nor gone:\n{log}")), log),
+        Ok(_) => panic!("the server came up"),
+    };
     let missing = fixture().dir.path().join("missing.splug");
     for (variable, value, exit) in [("SPARKPLUG_MODEL", s(&missing), 6), ("SPARKPLUG_WARMUP", "maybe", 2), ("SPARKPLUG_EXTRA_ARGS", "--no-such-flag", 2)] {
         let mut env = here(shipped_environment());
         env.insert(variable.into(), value.into());
-        let o = unit_command(&env).output().unwrap();
-        assert_eq!(code(&o), exit, "{variable}={value}: {}", stderr(&o));
-        assert!(stay_down.contains(&code(&o)));
+        let (got, log) = exits(&env);
+        assert_eq!(got, exit, "{variable}={value}: {log}");
+        assert!(stay_down.contains(&got));
     }
     // A device that faults is worth another start: here in the warm-up step the unit asks for.
     let dir = tempfile::tempdir().unwrap();
     let mut env = here(shipped_environment());
     env.insert("SPARKPLUG_MODEL".into(), s(&faulty_artifact(dir.path())).into());
-    let o = unit_command(&env).output().unwrap();
-    assert_eq!(code(&o), 9, "{}", stderr(&o));
-    assert!(!stay_down.contains(&code(&o)));
+    let (got, log) = exits(&env);
+    assert_eq!(got, 9, "{log}");
+    assert!(!stay_down.contains(&got));
 }
 
 /// The probe watches the process it waits for (systemd names it in `$MAINPID`): when a start fails
