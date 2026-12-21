@@ -31,9 +31,12 @@
 //! - `verbs` (feature `rdma`, off by default): `#[repr(C)]` mirrors of `<infiniband/verbs.h>`,
 //!   still loaded with `dlopen`, and the discovery of Mellanox adapters, ConnectX-7 included, in
 //!   the manner of `ibv_devinfo`.
+//! - [`bench`](mod@bench): ping-pong and all-reduce timing over any [`Transport`], every exchange checked;
+//!   the `sparkplug-tp-bench` binary runs it between two processes.
 //!
 //! What these found is in `docs/V2_TP2_NOTES.md`; `examples/tp2_report.rs` prints its figures.
 pub mod allreduce;
+pub mod bench;
 pub mod collective;
 pub mod dl;
 pub mod overlap;
