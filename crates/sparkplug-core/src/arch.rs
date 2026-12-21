@@ -215,6 +215,11 @@ pub trait ModelArch: Send + Sync + 'static {
     fn state_geometry(&self) -> StateGeometry;
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan;
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError>;
+    /// Whether the program launches the dense GQA families K15 and K16 ([`Backend::launch_dense`]),
+    /// which a backend has only if [`Backend::has_dense_kernels`] says so.
+    fn needs_dense_kernels(&self) -> bool {
+        false
+    }
 }
 
 pub trait BoundArch: Send {

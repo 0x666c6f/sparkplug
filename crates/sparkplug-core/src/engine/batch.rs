@@ -4,6 +4,8 @@ use smallvec::SmallVec;
 
 use crate::backend::{Dev, SpkBatchView, SPK_MAX_BATCH, SPK_MTP_MAX_BATCH};
 use crate::ids::SlotId;
+use crate::profile::ResolvedProfile;
+use crate::speculation::{k_for_batch, Operands};
 
 /// `--max-concurrency` default.
 pub const DEFAULT_MAX_CONCURRENCY: u32 = 8;
@@ -54,14 +56,16 @@ pub struct BatchPlan {
 
 impl BatchPlan {
     /// `requested_k`: the largest K any decoding request asks for; `supported_k`: what the
-    /// architecture and the backend can run (0 without a drafter program).
-    pub fn new(slot_ids: &[SlotId], requested_k: u8, supported_k: u8) -> BatchPlan {
+    /// architecture and the backend can run (0 without a drafter program). K follows the runtime
+    /// profile's rule ([`k_for_batch`]) over one activation operand: the step control block
+    /// names the 8 rows of one.
+    pub fn new(slot_ids: &[SlotId], requested_k: u8, supported_k: u8, profile: ResolvedProfile) -> BatchPlan {
         let b = slot_ids.len() as u32;
         BatchPlan {
             slot_ids: slot_ids.iter().copied().collect(),
             graph_batch: graph_batch(b.max(1)),
             launches: graph_launches(b),
-            k: mtp_k_for_batch(requested_k.min(supported_k), b),
+            k: k_for_batch(profile, requested_k.min(supported_k), b, Operands::One),
         }
     }
 
@@ -118,16 +122,27 @@ mod tests {
 
     #[test]
     fn a_plan_carries_the_real_slot_ids() {
-        let p = BatchPlan::new(&[3, 1, 6], 2, 2);
+        let moe = ResolvedProfile::Moe;
+        let p = BatchPlan::new(&[3, 1, 6], 2, 2, moe);
         assert_eq!((p.batch_size(), p.graph_batch, p.k, p.is_fast_path()), (3, 4, 0, false));
         let v = p.view(0x100, 0x200, 0x300);
         assert_eq!(&v.slot_ids[..4], &[3, 1, 6, 0]);
         assert_eq!((v.batch_size, v.graph_batch, v.k_drafts, v.ctls), (3, 4, 0, 0x100));
-        let one = BatchPlan::new(&[5], 2, 2);
+        let one = BatchPlan::new(&[5], 2, 2, moe);
         assert!(one.is_fast_path());
         assert_eq!((one.k, one.slot_ids[0]), (2, 5), "B = 1 keeps MTP and its own slot id");
-        assert_eq!(BatchPlan::new(&[5], 2, 0).k, 0, "a backend without the drafter's program runs K = 0");
+        assert_eq!(BatchPlan::new(&[5], 2, 0, moe).k, 0, "a backend without the drafter's program runs K = 0");
         assert_eq!(DEFAULT_MAX_CONCURRENCY, 8);
         assert_eq!(MAX_CONCURRENCY, 16);
+    }
+
+    #[test]
+    fn the_dense_profile_gives_each_slot_its_share_of_the_operand() {
+        let dense = ResolvedProfile::Dense;
+        // One operand of 8 rows: B = 1 → K ≤ 7, B = 2 → 3, B = 3 and 4 → 1, B ≥ 5 → 0.
+        let ks: Vec<u8> = [1usize, 2, 3, 4, 5, 8].iter().map(|&b| BatchPlan::new(&(0..b as u32).collect::<Vec<_>>(), 7, 7, dense).k).collect();
+        assert_eq!(ks, vec![7, 3, 1, 1, 0, 0]);
+        assert_eq!(BatchPlan::new(&[0, 1], 7, 7, ResolvedProfile::Moe).k, 7, "moe: v1's rule, K for B ≤ 2");
+        assert_eq!(BatchPlan::new(&[0], 7, 0, dense).k, 0, "no drafter, no drafts");
     }
 }

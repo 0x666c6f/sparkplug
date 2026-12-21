@@ -1,6 +1,7 @@
 //! `ReferenceBackend`: the 14 kernel families in scalar FP32 — the oracle every CUDA kernel is
-//! tested against (seam S2). Calls execute immediately; `begin_graph`/`end_graph`/`run_graph`
-//! record and replay the call list, so graph-shaped control flow is testable without a GPU.
+//! tested against (seam S2) — and the dense GQA families K15 and K16, which only it has. Calls
+//! execute immediately; `begin_graph`/`end_graph`/`run_graph` record and replay the call list, so
+//! graph-shaped control flow is testable without a GPU.
 mod common;
 mod k01;
 mod k02;
@@ -12,6 +13,8 @@ mod k11;
 mod k12;
 mod k13;
 mod k14;
+pub mod k15;
+mod k16;
 pub mod mem;
 
 use std::collections::BTreeMap;
@@ -25,7 +28,29 @@ pub use mem::Mem;
 #[derive(Debug, Clone)]
 enum Op {
     Call(Box<OwnedCall>),
+    Dense(Box<OwnedDense>),
     Copy(BufSlice, BufSlice),
+}
+
+#[derive(Debug, Clone)]
+enum OwnedDense {
+    GqaKv(SpkGqaKvArgs),
+    GqaAttend(SpkGqaAttendArgs),
+}
+
+impl OwnedDense {
+    fn from(c: &DenseCall<'_>) -> OwnedDense {
+        match *c {
+            DenseCall::GqaKv(a) => OwnedDense::GqaKv(*a),
+            DenseCall::GqaAttend(a) => OwnedDense::GqaAttend(*a),
+        }
+    }
+    fn as_call(&self) -> DenseCall<'_> {
+        match self {
+            OwnedDense::GqaKv(a) => DenseCall::GqaKv(a),
+            OwnedDense::GqaAttend(a) => DenseCall::GqaAttend(a),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +167,14 @@ impl ReferenceBackend {
             KernelCall::SampleVerify(a) => k14::sample_verify(m, a),
         }
     }
+
+    fn execute_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        *self.launches.entry(call.family()).or_default() += 1;
+        match *call {
+            DenseCall::GqaKv(a) => k15::gqa_kv(&mut self.mem, a),
+            DenseCall::GqaAttend(a) => k16::gqa_attend(&mut self.mem, a),
+        }
+    }
 }
 
 impl Backend for ReferenceBackend {
@@ -193,6 +226,7 @@ impl Backend for ReferenceBackend {
         for op in &ops {
             match op {
                 Op::Call(c) => self.execute(&c.as_call())?,
+                Op::Dense(c) => self.execute_dense(&c.as_call())?,
                 Op::Copy(d, s) => self.mem.copy(d.dev, s.dev, s.bytes)?,
             }
         }
@@ -211,6 +245,16 @@ impl Backend for ReferenceBackend {
         let v = self.mem.read(src, out.len())?;
         out.copy_from_slice(&v);
         Ok(())
+    }
+    fn has_dense_kernels(&self) -> bool {
+        true
+    }
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        if let Some(rec) = &mut self.recording {
+            rec.push(Op::Dense(Box::new(OwnedDense::from(call))));
+            return Ok(());
+        }
+        self.execute_dense(call)
     }
 }
 
