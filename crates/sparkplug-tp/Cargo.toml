@@ -1,6 +1,6 @@
 [package]
 name = "sparkplug-tp"
-description = "TP = 2 (ADR-009): RDMA providers loaded at run time, mock fabrics, rank-view planner, two-rank collectives, CPU parity reference and step-timing simulator"
+description = "TP = 2 (ADR-009): RDMA providers loaded at run time, mock fabrics, a TCP transport between processes, rank-view planner, two-rank collectives, CPU parity reference and step-timing simulator"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
