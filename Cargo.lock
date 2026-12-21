@@ -849,6 +849,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-prune"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "crc32c",
+ "libc",
+ "rayon",
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "tempfile",
+]
+
+[[package]]
 name = "sparkplug-server"
 version = "0.1.0"
 dependencies = [

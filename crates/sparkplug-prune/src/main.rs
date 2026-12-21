@@ -1,0 +1,515 @@
+//! `sparkplug-prune`: analyse, repack and verify dead hidden units of MoE experts. CPU only; the
+//! sources are opened read-only.
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+
+use sparkplug_prune::analyze::{analyze, AnalyzeOptions};
+use sparkplug_prune::fixture::{write_checkpoint, LayerFixture};
+use sparkplug_prune::mask::PackView;
+use sparkplug_prune::mmap::MappedPack;
+use sparkplug_prune::payload::{FfnGeom, PayloadKind};
+use sparkplug_prune::pipeline::{describe_pack, prove_parity, repack, repack_to, verify_parity, MaskSource, ParityOptions, RepackOptions};
+use sparkplug_prune::policy::{Granularity, Policy};
+use sparkplug_prune::savings::{bandwidth_rows, project, rows_markdown, StepModel};
+use sparkplug_prune::source::{self, small_geom, FixtureSource};
+use sparkplug_prune::{PruneError, Result};
+
+#[derive(Parser)]
+#[command(name = "sparkplug-prune", version, about = "Lossless dead-neuron pruning of MoE experts: census, prune packs, bit-exact parity (CPU only)")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Count the dead hidden units of every expert and project the bytes a GB10 stops streaming
+    Analyze(AnalyzeArgs),
+    /// Compact the experts of a source into a prune pack
+    Repack(RepackArgs),
+    /// Check a prune pack: checksums and layout, and bit-exact parity against its source
+    Verify(VerifyArgs),
+    /// Prune sampled experts of a source in memory and check bit-exact parity, writing nothing
+    Prove(ProveArgs),
+    /// Print the header and the layers of a prune pack
+    Inspect(InspectArgs),
+    /// Print the GB10 step-model tables for a number of bytes saved per step
+    Project(ProjectArgs),
+    /// Write a synthetic SafeTensors checkpoint with planted dead units
+    Fixture(FixtureArgs),
+    /// Analyse, repack and verify synthetic experts of every payload kind
+    Selftest(SelftestArgs),
+}
+
+fn parse_kind(s: &str) -> std::result::Result<PayloadKind, String> {
+    PayloadKind::parse(s).ok_or_else(|| format!("unknown payload kind `{s}` (w25, mxfp4, int4, f16, bf16, f32)"))
+}
+
+fn parse_granularity(s: &str) -> std::result::Result<Granularity, String> {
+    Granularity::parse(s).ok_or_else(|| format!("unknown granularity `{s}` (unit, aligned)"))
+}
+
+#[derive(Args)]
+struct AnalyzeArgs {
+    /// A SafeTensors checkpoint (directory or shard) or a .splug artifact; opened read-only
+    source: PathBuf,
+    /// Experts read per layer, evenly spaced (64 of 512 are the ids of tools/dead_units.py); all if absent
+    #[arg(long, value_name = "N")]
+    per_layer: Option<u32>,
+    /// Call a column dead when no weight exceeds this magnitude (lossy above 0); exact zero if absent
+    #[arg(long, value_name = "E")]
+    epsilon: Option<f32>,
+    /// Also read up_proj / gate_proj and count their all-zero rows (doubles the reads)
+    #[arg(long)]
+    companions: bool,
+    /// Only these layer ids
+    #[arg(long, value_delimiter = ',', value_name = "ID,…")]
+    layers: Option<Vec<u32>>,
+    /// Worker threads; keep it low on a machine that is serving
+    #[arg(long, default_value_t = 4)]
+    threads: usize,
+    /// Also price the dead units in these payload kinds, e.g. w25 for an artifact converted from this checkpoint
+    #[arg(long = "target", value_delimiter = ',', value_parser = parse_kind, value_name = "KIND,…")]
+    targets: Vec<PayloadKind>,
+    /// Write the full report and the projections as JSON
+    #[arg(long, value_name = "FILE")]
+    json: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct RepackArgs {
+    /// A SafeTensors checkpoint (directory or shard) or a .splug artifact; opened read-only
+    source: PathBuf,
+    /// The prune pack to write
+    #[arg(short, long, value_name = "FILE")]
+    output: PathBuf,
+    /// Write masks and index tables only, no compacted records
+    #[arg(long)]
+    masks_only: bool,
+    /// unit: every dead unit goes, its row and (raw, MXFP4) its column; aligned: only whole dead scale groups
+    #[arg(long, default_value = "unit", value_parser = parse_granularity)]
+    granularity: Granularity,
+    /// Leave an expert dense unless a visit then streams at least this many bytes fewer
+    #[arg(long, default_value_t = 1, value_name = "BYTES")]
+    min_gain: usize,
+    /// Record every dead unit whatever it saves: masks to hand to another repack with --masks-from
+    #[arg(long, requires = "masks_only", conflicts_with = "min_gain")]
+    census: bool,
+    /// Call a column dead when no weight exceeds this magnitude (needs --allow-lossy above 0)
+    #[arg(long, value_name = "E", conflicts_with = "masks_from")]
+    epsilon: Option<f32>,
+    /// Take the dead units from this prune pack instead of scanning the records (matched by layer id and expert)
+    #[arg(long, value_name = "PACK")]
+    masks_from: Option<PathBuf>,
+    /// Accept masks that change what an expert computes; the pack is then not flagged lossless
+    #[arg(long)]
+    allow_lossy: bool,
+    /// Only these layer ids
+    #[arg(long, value_delimiter = ',', value_name = "ID,…")]
+    layers: Option<Vec<u32>>,
+    #[arg(long, default_value_t = 4)]
+    threads: usize,
+    /// Alignment of every record: a power of two from 128 to 2097152
+    #[arg(long, default_value_t = 128, value_name = "BYTES")]
+    align_record: u32,
+    /// After writing, evaluate this many experts per layer against the source, bit for bit
+    #[arg(long, default_value_t = 2, value_name = "N")]
+    verify: u32,
+}
+
+#[derive(Args)]
+struct VerifyArgs {
+    /// The prune pack
+    pack: PathBuf,
+    /// The source the pack was made from: enables the parity check
+    #[arg(long, value_name = "PATH")]
+    source: Option<PathBuf>,
+    /// Experts evaluated per layer, evenly spaced; 0 evaluates all of them
+    #[arg(long, default_value_t = 4, value_name = "N")]
+    per_layer: u32,
+    /// Random inputs per expert
+    #[arg(long, default_value_t = 4)]
+    inputs: usize,
+    /// Experts routed together in the multi-expert check of each layer
+    #[arg(long, default_value_t = 4)]
+    routes: usize,
+    #[arg(long, default_value_t = 0x5EED)]
+    seed: u64,
+    #[arg(long, default_value_t = 4)]
+    threads: usize,
+    /// Skip the hash of the records region
+    #[arg(long)]
+    index_only: bool,
+}
+
+#[derive(Args)]
+struct ProveArgs {
+    /// A SafeTensors checkpoint (directory or shard) or a .splug artifact; opened read-only
+    source: PathBuf,
+    /// Experts pruned and evaluated per layer, evenly spaced; 0 takes all of them
+    #[arg(long, default_value_t = 4, value_name = "N")]
+    per_layer: u32,
+    /// unit or aligned, as for repack
+    #[arg(long, default_value = "unit", value_parser = parse_granularity)]
+    granularity: Granularity,
+    /// Leave an expert dense unless a visit then streams at least this many bytes fewer
+    #[arg(long, default_value_t = 1, value_name = "BYTES")]
+    min_gain: usize,
+    /// Only these layer ids
+    #[arg(long, value_delimiter = ',', value_name = "ID,…")]
+    layers: Option<Vec<u32>>,
+    /// Random inputs per expert
+    #[arg(long, default_value_t = 4)]
+    inputs: usize,
+    /// Experts routed together in the multi-expert check of each layer
+    #[arg(long, default_value_t = 4)]
+    routes: usize,
+    #[arg(long, default_value_t = 0x5EED)]
+    seed: u64,
+    #[arg(long, default_value_t = 4)]
+    threads: usize,
+}
+
+#[derive(Args)]
+struct InspectArgs {
+    /// The prune pack
+    pack: PathBuf,
+    /// Also print one expert: its entry, mask words and index table, as LAYER_ID:EXPERT
+    #[arg(long, value_name = "LAYER:EXPERT")]
+    expert: Option<String>,
+}
+
+#[derive(Args)]
+struct ProjectArgs {
+    /// Megabytes (10^6 bytes) a decode step stops streaming
+    #[arg(long, value_name = "MB", conflicts_with = "routed_share")]
+    saved_mb: Option<f64>,
+    /// Or: the share of the routed-expert bytes removed, in percent
+    #[arg(long, value_name = "PERCENT")]
+    routed_share: Option<f64>,
+    /// Megabytes a step streams before; the reference point of SPEC.md §4.2 if absent
+    #[arg(long, value_name = "MB")]
+    step_mb: Option<f64>,
+}
+
+#[derive(Args)]
+struct FixtureArgs {
+    /// Directory to create
+    dir: PathBuf,
+    /// mxfp4 (packed, as the reference checkpoint), f16, bf16 or f32
+    #[arg(long, default_value = "mxfp4", value_parser = parse_kind)]
+    kind: PayloadKind,
+    /// Routed layers
+    #[arg(long, default_value_t = 2)]
+    layers: u32,
+    #[arg(long, default_value_t = 8)]
+    experts: u32,
+    #[arg(long, default_value_t = 256)]
+    hidden: usize,
+    #[arg(long, default_value_t = 64)]
+    d_in: usize,
+    #[arg(long, default_value_t = 64)]
+    d_out: usize,
+    /// Give the experts a gate_proj (raw kinds only)
+    #[arg(long)]
+    gated: bool,
+    /// Also write a drafter layer, `mtp_layers.0`
+    #[arg(long)]
+    mtp: bool,
+    /// Share of the hidden units to kill in a typical expert
+    #[arg(long, default_value_t = 0.1)]
+    dead: f32,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+}
+
+#[derive(Args)]
+struct SelftestArgs {
+    /// Also run one layer of the reference expert shape (4096 × 768 → 768) in W25 and MXFP4
+    #[arg(long)]
+    reference_shape: bool,
+    #[arg(long, default_value_t = 4)]
+    threads: usize,
+}
+
+fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    std::fs::write(path, bytes).map_err(|e| PruneError::io(path.display(), e))
+}
+
+fn cmd_analyze(a: AnalyzeArgs) -> Result<ExitCode> {
+    let src = source::open(&a.source)?;
+    eprintln!("{}", src.describe());
+    let opts = AnalyzeOptions {
+        epsilon: a.epsilon,
+        companions: a.companions,
+        per_layer: a.per_layer,
+        layers: a.layers,
+        threads: a.threads,
+        targets: a.targets,
+        keep_masks: false,
+    };
+    let report = analyze(src.as_ref(), &opts)?;
+    print!("{}", report.to_markdown());
+    let model = StepModel::C1_K2;
+    let mut projections = Vec::new();
+    // Routed experts in their own kind first (what a scan of these bytes proves), then in every
+    // other kind that was asked for (a mask carried over to an artifact of that kind).
+    let own: Vec<PayloadKind> = report.layers.iter().filter(|l| !l.is_drafter()).map(|l| l.kind).collect();
+    let mut routed: Vec<Option<PayloadKind>> = vec![None];
+    routed.extend(report.targets().into_iter().filter(|t| !own.contains(t)).map(Some));
+    for target in routed {
+        for granularity in Granularity::ALL {
+            let p = project(&report, target, granularity, &model);
+            println!("\n{}", p.to_markdown(&model));
+            projections.push(p.to_json());
+        }
+    }
+    println!("Every projection assumes the experts of a layer are visited uniformly; a route census (ADR-012 E-M3) would replace that assumption.");
+    if let Some(path) = a.json {
+        let doc = serde_json::json!({"analysis": report.to_json(), "projections": projections});
+        write_file(&path, serde_json::to_string_pretty(&doc).expect("JSON values serialise").as_bytes())?;
+        eprintln!("wrote {}", path.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_repack(a: RepackArgs) -> Result<ExitCode> {
+    let src = source::open(&a.source)?;
+    eprintln!("{}", src.describe());
+    let opts = RepackOptions {
+        policy: Policy { granularity: a.granularity, min_gain_bytes: a.min_gain, census: a.census },
+        masks_only: a.masks_only,
+        allow_lossy: a.allow_lossy,
+        layers: a.layers.clone(),
+        threads: a.threads,
+        align_record: a.align_record,
+    };
+    let external = a.masks_from.as_deref().map(MappedPack::open).transpose()?;
+    let external_view = external.as_ref().map(|m| m.view()).transpose()?;
+    if let Some(v) = &external_view {
+        v.verify_index()?;
+    }
+    let masks = match &external_view {
+        Some(v) => MaskSource::Pack(v),
+        None => MaskSource::Scan { epsilon: a.epsilon },
+    };
+    let report = repack(src.as_ref(), masks, &a.output, &opts)?;
+    print!("{}", report.to_markdown());
+    println!("wrote {}", a.output.display());
+    if a.verify == 0 {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mapped = MappedPack::open(&a.output)?;
+    let view = mapped.view()?;
+    view.verify()?;
+    let parity =
+        verify_parity(src.as_ref(), &view, &ParityOptions { per_layer: Some(a.verify), threads: a.threads, layers: a.layers, ..ParityOptions::default() })?;
+    print!("\n{}", parity.to_markdown());
+    Ok(if parity.holds() { ExitCode::SUCCESS } else { ExitCode::from(2) })
+}
+
+fn cmd_verify(a: VerifyArgs) -> Result<ExitCode> {
+    let mapped = MappedPack::open(&a.pack)?;
+    let view = mapped.view()?;
+    view.verify_index()?;
+    println!("index: header, footer, tables, masks and index tables are consistent");
+    if a.index_only {
+        println!("records: not hashed (--index-only)");
+    } else {
+        view.verify_records()?;
+        println!("records: BLAKE3, every record CRC32C and the zero padding hold");
+    }
+    let Some(path) = a.source else { return Ok(ExitCode::SUCCESS) };
+    let src = source::open(&path)?;
+    eprintln!("{}", src.describe());
+    let opts = ParityOptions {
+        per_layer: (a.per_layer > 0).then_some(a.per_layer),
+        inputs: a.inputs,
+        routes: a.routes,
+        seed: a.seed,
+        threads: a.threads,
+        layers: None,
+    };
+    let parity = verify_parity(src.as_ref(), &view, &opts)?;
+    print!("{}", parity.to_markdown());
+    Ok(if parity.holds() { ExitCode::SUCCESS } else { ExitCode::from(2) })
+}
+
+fn cmd_prove(a: ProveArgs) -> Result<ExitCode> {
+    let src = source::open(&a.source)?;
+    eprintln!("{}", src.describe());
+    let policy = Policy { granularity: a.granularity, min_gain_bytes: a.min_gain, census: false };
+    let opts = ParityOptions {
+        per_layer: (a.per_layer > 0).then_some(a.per_layer),
+        inputs: a.inputs,
+        routes: a.routes,
+        seed: a.seed,
+        threads: a.threads,
+        layers: a.layers,
+    };
+    let parity = prove_parity(src.as_ref(), &policy, &opts)?;
+    println!("exactly-zero down_proj columns, {} granularity, every plan checked lossless against its record", a.granularity.name());
+    print!("{}", parity.to_markdown());
+    Ok(if parity.holds() { ExitCode::SUCCESS } else { ExitCode::from(2) })
+}
+
+fn cmd_inspect(a: InspectArgs) -> Result<ExitCode> {
+    let mapped = MappedPack::open(&a.pack)?;
+    let view = mapped.view()?;
+    print!("{}", describe_pack(&view)?);
+    if let Some(spec) = a.expert {
+        let parsed = spec.split_once(':').and_then(|(l, e)| Some((l.parse::<u32>().ok()?, e.parse::<u32>().ok()?)));
+        let (layer_id, expert) = parsed.ok_or_else(|| PruneError::invalid(format!("`{spec}` is not LAYER_ID:EXPERT")))?;
+        let layer = view.find_layer(layer_id).ok_or_else(|| PruneError::invalid(format!("the pack has no layer {layer_id}")))?;
+        let x = layer.expert(expert)?;
+        let e = x.entry;
+        println!(
+            "\nlayer {layer_id} expert {expert}: {} live rows, {} stored columns in {} scale groups, flags {:#x}{}{}{}, record {} bytes at +{} (CRC32C {:08x}), source record CRC32C {:08x}",
+            e.n_live,
+            x.plan()?.n_cols(),
+            e.n_groups,
+            e.flags,
+            if e.is_dense() { " dense" } else { "" },
+            if e.is_empty() { " empty" } else { "" },
+            if e.is_aligned() { " aligned" } else { "" },
+            e.record_bytes,
+            e.record_offset,
+            e.record_crc32c,
+            e.source_crc32c
+        );
+        println!("| block | units | mask word (bit i = unit 64·block + i is live) | row_base | group_base |\n|---:|---|---|---:|---:|");
+        let ait = x.ait();
+        for (b, w) in x.mask_words().iter().enumerate() {
+            println!("| {b} | {}..{} | {w:#018x} | {} | {} |", b * 64, b * 64 + 64, ait[b].row_base, ait[b].group_base);
+        }
+        let last = ait.last().expect("an index table has a totals entry");
+        println!("| total | | | {} | {} |", last.row_base, last.group_base);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_project(a: ProjectArgs) -> Result<ExitCode> {
+    let mut model = StepModel::C1_K2;
+    if let Some(mb) = a.step_mb {
+        model.step_bytes = mb * 1e6;
+    }
+    let saved = match (a.saved_mb, a.routed_share) {
+        (Some(mb), _) => mb * 1e6,
+        (None, Some(percent)) => percent / 100.0 * model.routed_bytes,
+        (None, None) => return Err(PruneError::invalid("give --saved-mb or --routed-share")),
+    };
+    if !(0.0..=model.step_bytes).contains(&saved) {
+        return Err(PruneError::invalid(format!("{:.1} MB saved of a step of {:.1} MB", saved / 1e6, model.step_bytes / 1e6)));
+    }
+    println!(
+        "GB10 projection, c1, K = {:.0}: a step of {:.1} MB that stops streaming {:.2} MB ({:.3}% of the step, {:.3}% of the {:.1} MB of routed experts)\n",
+        model.draft_tokens,
+        model.step_bytes / 1e6,
+        saved / 1e6,
+        100.0 * saved / model.step_bytes,
+        100.0 * saved / model.routed_bytes,
+        model.routed_bytes / 1e6
+    );
+    print!("{}", rows_markdown(&model, &bandwidth_rows(&model, model.step_bytes, model.step_bytes - saved)));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_fixture(a: FixtureArgs) -> Result<ExitCode> {
+    let geom = FfnGeom { hidden: a.hidden, d_in: a.d_in, d_out: a.d_out, gated: a.gated };
+    geom.validate(a.kind)?;
+    if a.layers == 0 || a.experts == 0 {
+        return Err(PruneError::invalid("a fixture needs at least one layer and one expert"));
+    }
+    let mut layers: Vec<(String, LayerFixture)> =
+        (0..a.layers).map(|i| (format!("layers.{i}"), LayerFixture::generate(i, a.kind, geom, a.experts as usize, a.seed, a.dead))).collect();
+    if a.mtp {
+        layers.push(("mtp_layers.0".to_string(), LayerFixture::generate(a.layers, a.kind, geom, a.experts as usize, a.seed ^ 0x4D54, a.dead)));
+    }
+    let shard = write_checkpoint(&a.dir, &layers)?;
+    let dead: usize = layers.iter().map(|(_, l)| l.dead_units()).sum();
+    println!("wrote {}: {} layers × {} experts of {} {geom:?}, {dead} dead units planted", shard.display(), layers.len(), a.experts, a.kind);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One self-test case: a synthetic layer set, repacked in memory and verified.
+fn selftest_case(name: &str, src: &FixtureSource, opts: &RepackOptions, parity: &ParityOptions) -> Result<bool> {
+    let planted: usize = src.fixtures().iter().map(|l| l.dead_units()).sum();
+    let found = analyze(src, &AnalyzeOptions { threads: opts.threads, ..AnalyzeOptions::default() })?;
+    let counted = found.dead_units_scaled() as usize;
+    let (blob, report) = repack_to(src, MaskSource::Scan { epsilon: None }, std::io::Cursor::new(Vec::new()), opts)?;
+    let blob = blob.into_inner();
+    let view = PackView::parse(&blob)?;
+    view.verify()?;
+    let p = verify_parity(src, &view, parity)?;
+    let ok =
+        counted == planted && view.header().is_lossless() && p.holds() && p.reference_vs_pruned.is_bit_exact() && p.layer_reference_vs_pruned.is_bit_exact();
+    println!(
+        "| {name} | {counted} of {planted} | {} → {} | {} | {} | {} |",
+        report.dense_bytes(),
+        report.compact_bytes(),
+        if p.reference_vs_pruned.is_bit_exact() { format!("0 ULP over {}", p.reference_vs_pruned.outputs) } else { p.reference_vs_pruned.to_string() },
+        if p.layer_reference_vs_pruned.is_bit_exact() {
+            format!("0 ULP over {}", p.layer_reference_vs_pruned.outputs)
+        } else {
+            p.layer_reference_vs_pruned.to_string()
+        },
+        if ok { "PASS" } else { "FAIL" }
+    );
+    Ok(ok)
+}
+
+fn cmd_selftest(a: SelftestArgs) -> Result<ExitCode> {
+    println!("| case | dead units found of planted | record bytes | pruned vs unpruned reference | routed slot sums | result |\n|---|---:|---:|---|---|---|");
+    let mut ok = true;
+    let parity = ParityOptions { per_layer: None, inputs: 4, routes: 6, threads: a.threads, ..ParityOptions::default() };
+    for kind in PayloadKind::ALL {
+        for gated in [false, true] {
+            if gated && !kind.supports_gate() {
+                continue;
+            }
+            for granularity in Granularity::ALL {
+                for masks_only in [false, true] {
+                    let geom = small_geom(kind, gated);
+                    let src =
+                        FixtureSource::new((0..2).map(|i| (format!("layers.{i}"), LayerFixture::generate(i, kind, geom, 6, 7 + i as u64, 0.3))).collect());
+                    let opts =
+                        RepackOptions { policy: Policy { granularity, ..Policy::default() }, masks_only, threads: a.threads, ..RepackOptions::default() };
+                    let name = format!("{kind}{}, {}{}", if gated { " gated" } else { "" }, granularity.name(), if masks_only { ", masks only" } else { "" });
+                    ok &= selftest_case(&name, &src, &opts, &parity)?;
+                }
+            }
+        }
+    }
+    if a.reference_shape {
+        for kind in [PayloadKind::W25Q2, PayloadKind::Mxfp4] {
+            let src = FixtureSource::new(vec![("layers.5".to_string(), LayerFixture::generate(3, kind, FfnGeom::NEMOCHONK_EXPERT, 3, 11, 0.05))]);
+            let opts = RepackOptions { threads: a.threads, ..RepackOptions::default() };
+            let parity = ParityOptions { per_layer: None, inputs: 2, routes: 3, threads: a.threads, ..ParityOptions::default() };
+            ok &= selftest_case(&format!("{kind}, 4096 × 768 → 768"), &src, &opts, &parity)?;
+        }
+    }
+    println!("\n{}", if ok { "selftest: PASS" } else { "selftest: FAIL" });
+    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(2) })
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Analyze(a) => cmd_analyze(a),
+        Command::Repack(a) => cmd_repack(a),
+        Command::Verify(a) => cmd_verify(a),
+        Command::Prove(a) => cmd_prove(a),
+        Command::Inspect(a) => cmd_inspect(a),
+        Command::Project(a) => cmd_project(a),
+        Command::Fixture(a) => cmd_fixture(a),
+        Command::Selftest(a) => cmd_selftest(a),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
