@@ -31,6 +31,8 @@ pub struct EngineStats {
     pub graph_capture_us: u64,
     /// The largest number of requests ever between `Admitted` and `Finalizing` at once (I1: 1).
     pub max_active: u32,
+    /// The requests with a slot and the ones waiting, at one moment: together at most the requests
+    /// active at once plus `queue_capacity`.
     pub active: u32,
     pub queued: u32,
     pub step_time_total_s: f64,

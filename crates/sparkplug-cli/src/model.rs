@@ -42,6 +42,7 @@ pub struct PoolArgs {
     pub fork_threshold: f32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
+    pub interleaved_prefill_rows: u32,
     pub max_concurrency: u32,
     /// Per-launch timing (`bench --suite kernels`): one stream sync per launch.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -62,6 +63,7 @@ impl PoolArgs {
             fork_threshold: 0.5,
             queue_capacity: 1,
             max_prefill_rows: 8192,
+            interleaved_prefill_rows: sparkplug_core::engine::DEFAULT_INTERLEAVED_PREFILL_ROWS,
             max_concurrency: 1,
             profile: false,
             verify_payload: false,
@@ -357,6 +359,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         max_context,
         queue_capacity: p.queue_capacity,
         max_prefill_rows: p.max_prefill_rows,
+        interleaved_prefill_rows: p.interleaved_prefill_rows,
         max_concurrency: p.max_concurrency,
         default_k: e.mtp_k,
         router,

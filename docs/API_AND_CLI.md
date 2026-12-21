@@ -75,8 +75,9 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--anchor-interval N` | `4096` | tokens between anchors; multiple of 64; 0 disables anchors |
 | `--turn-keep N` | `8` | turn checkpoints kept per slot |
 | `--fork-threshold F` | `0.5` | reuse a slot in place if the shared prefix is at least this fraction of it |
-| `--queue-capacity N` | `8` | FIFO admission queue length (waiting requests, not active ones); beyond it requests get 429 |
-| `--max-prefill-rows N` | `8192` | rows per prefill pass (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
+| `--queue-capacity N` | `8` | requests that may wait beside the active ones, N ≥ 1. A request gets 429 only when there is one for every slot and N more wait ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3) |
+| `--max-prefill-rows N` | `8192` | rows per prefill pass, 1 ≤ N ≤ 8,192 (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
+| `--interleaved-prefill-rows N` | `1024` | rows per prefill pass while other requests decode, 1 ≤ N ≤ 8,192, `--max-prefill-rows` at most. Between two tokens of a stream the engine runs one such pass at most: about 0.4 s at 1,024 rows, against 2.3 s at 8,192 `[ESTIMATE]`. Fewer rows keep the streams smoother, more read the prompts that arrive under load sooner. A request that has the engine to itself is read in full passes either way |
 | `--residency auto\|hybrid\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3, §7.6); `auto` is `device` on CUDA; on the reference backend any tier but `auto` exits 4 |
 | `--profile auto\|moe\|dense` | `auto` | **runtime profile** ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)): the execution path over the weights. `auto` follows the artifact's tensor table — `moe` if any block holds a router or routed experts, `dense` otherwise. `dense` on an artifact with routed experts exits 2; so does a changed router flag where the resolved profile is `dense`; `moe` on an artifact without routed experts runs with a warning (a control arm). Fixed for the life of the engine; not the kernel profiler (`--profile-kernels`) |
 | `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixtures and for a dense GQA artifact (its attention kernels K15 and K16 have no CUDA build: `cuda` and `shadow` exit 4 on one). `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
@@ -523,7 +524,8 @@ profile the engine runs, `runtime_profile_requested` what `--profile` asked for
 | `Draining` | 503 | `{"status":"draining"}` |
 | `Failed` | 503 | `{"status":"failed","error":"…"}`, for the moment until the server exits with code 9 |
 
-The first 200 defines the end of a **cold start**.
+`active` and `queue_depth` are read at one moment: together they are at most min(`--max-concurrency`,
+`--slots`) + `--queue-capacity`. The first 200 defines the end of a **cold start**.
 
 ### 6.8 `GET /metrics`
 
@@ -540,7 +542,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `unified_memory_bytes` | gauge | `kind` (`total`, `available`, `page_cache`, `dirty`) | from `/proc/meminfo` |
 | `checkpoints` | gauge | `kind` (`tail`, `turn`, `anchor`) | |
 | `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`; M0 reports `completed` for stop + length) | |
-| `queue_depth` | gauge | | |
+| `queue_depth` | gauge | | requests not admitted yet, those on their way into a free slot included |
 | `active_requests` | gauge | | requests between admission and finish |
 | `max_concurrency` | gauge | | configured `--max-concurrency` |
 | `batch_size` | histogram | | decoding slots per engine tick; buckets 1, 2, 4, 8, 16 |
@@ -560,7 +562,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `tpot_seconds` | histogram | | per-request mean time per output token after the first |
 | `sse_event_gap_seconds` | histogram | | server-side gap between SSE events (M1) |
 | `request_seconds` | histogram | | admission to finish |
-| `decode_step_seconds`, `batch_step_seconds` | histogram | | one slot's decode step; one tick over all decoding slots |
+| `decode_step_seconds`, `batch_step_seconds` | histogram | | one slot's decode step; the decode steps of one tick over all decoding slots, without the tick's prefill pass |
 | `decode_tokens_per_second` | gauge | | last finished request, decode only |
 | `prefill_tokens_per_second` | gauge | | last finished request |
 | `mtp_drafted_total` | counter | `position` (`0`, `1`) | |

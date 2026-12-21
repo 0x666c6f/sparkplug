@@ -277,11 +277,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn healthz(State(s): State<AppState>) -> Response {
     use axum::http::StatusCode;
     let e = &s.0.engine;
+    let st = e.stats();
     let (code, body) = match e.health() {
         Health::Starting => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "starting"})),
         h @ (Health::Ready | Health::Busy) => (
             StatusCode::OK,
-            json!({"status": "ready", "state": format!("{h:?}"), "queue_depth": e.stats().queued, "active": e.stats().active,
+            json!({"status": "ready", "state": format!("{h:?}"), "queue_depth": st.queued, "active": st.active,
                    "max_concurrency": s.0.cfg.max_concurrency, "uptime_s": s.0.started.elapsed().as_secs_f64()}),
         ),
         Health::Draining | Health::Stopped => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "draining"})),

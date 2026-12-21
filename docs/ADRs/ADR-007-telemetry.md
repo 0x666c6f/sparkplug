@@ -42,7 +42,7 @@ ones.
   step); a record costs well under 1 µs (unit-tested bound: 5 µs).
 - **Spans:** `queue_wait`, `restore` (prefix-cache lookup and restore), `prefill_chunk` (every pass:
   start, rows), `first_token`, `decode_step` (position, batch size, graph batch, K, rows, `n_emit`,
-  `n_acc`, head rescore candidates, mode), `batch_step` (one engine tick: B, graph batch, K).
+  `n_acc`, head rescore candidates, mode), `batch_step` (the decode steps of one engine tick: B, graph batch, K).
 - **Exact per-request record** (`RequestRecord`, one per request, handed to the recorder over a channel
   before the client sees the end of its stream): queue wait; restore time; exact cached tokens, shared
   prefix and **cache outcome** (`miss`, `repeat` = the whole prompt was cached, `continuation` = a

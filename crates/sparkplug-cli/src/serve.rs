@@ -79,6 +79,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         fork_threshold: a.fork_threshold,
         queue_capacity: a.queue_capacity,
         max_prefill_rows: a.max_prefill_rows,
+        interleaved_prefill_rows: a.interleaved_prefill_rows,
         profile: false,
         verify_payload: a.verify_payload,
     };

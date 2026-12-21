@@ -16,7 +16,7 @@ use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, RouterConfig, Timings};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedBackend, ScriptedGeneration};
+use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
 use sparkplug_format::{MemStore, Tekken};
 use sparkplug_server::{router, AppState, ServerConfig, TokenSource};
@@ -245,6 +245,8 @@ impl TokenSource for Scripted {
 
 /// A server and what a test needs to talk to it and to look behind it.
 pub struct Rig {
+    /// Dropped before the engine, which waits for its thread.
+    _gate_opens: OpenOnDrop,
     pub app: axum::Router,
     pub state: AppState,
     pub engine: Arc<Engine>,
@@ -264,7 +266,7 @@ pub fn scripted_over(cfg: ServerConfig, o: EngineOptions) -> Rig {
     let info = engine.info();
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
     let state = AppState::with_source(engine.clone(), source.clone(), Arc::new(tok.clone()), cfg);
-    Rig { app: router(state.clone()), state, engine, tok, source, gate }
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate }
 }
 
 /// A server over the real engine.
@@ -273,7 +275,8 @@ pub fn real(cfg: ServerConfig, o: EngineOptions) -> Rig {
     let (engine, tok, gate) = engine(o);
     let info = engine.info();
     let state = AppState::new(engine.clone(), Arc::new(tok.clone()), cfg);
-    Rig { app: router(state.clone()), state, source: Arc::new(Scripted::new(info.eos, info.vocab_size)), engine, tok, gate }
+    let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate }
 }
 
 impl Rig {

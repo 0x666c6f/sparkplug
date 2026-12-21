@@ -439,8 +439,8 @@ fn x14_beyond_two_slots_the_drafter_only_keeps_its_context() {
     for i in 0..3 {
         script.set_slot(i as u32, prompts[i].len(), &truths[i], ALL_RIGHT);
     }
-    // The first request is held in its prefill until the other two are queued: from the third
-    // tick on, three slots decode.
+    // The first request is held in its prefill until the other two are queued. Each tick reads one
+    // prompt after the steps of the others: from the fourth tick on, three slots decode.
     let ga = r.engine.submit(fixed(&prompts[0], budgets[0])).unwrap();
     r.gate.wait_paused();
     let gb = r.engine.submit(fixed(&prompts[1], budgets[1])).unwrap();
@@ -454,11 +454,11 @@ fn x14_beyond_two_slots_the_drafter_only_keeps_its_context() {
     }
     // The third request decoded among three all along: one token per step.
     assert_eq!(token_events(&evs[2]), vec![1; 8]);
-    // The first: its first token, a window of three while it decoded alone, single rows while
-    // three decoded (seven ticks) and for the step that drafts again, then windows of three up
-    // to the last token.
-    assert_eq!(token_events(&evs[0]), [vec![1, 3], vec![1; 8], vec![3; 9], vec![1]].concat());
-    assert_eq!(token_events(&evs[1]), [vec![1; 9], vec![3; 10], vec![1]].concat());
+    // The first: its first token, a window of three while it decoded alone and one beside the
+    // second, single rows while three decoded (seven ticks) and for the step that drafts again,
+    // then windows of three up to the last token. The second is one tick behind.
+    assert_eq!(token_events(&evs[0]), [vec![1, 3, 3], vec![1; 8], vec![3; 8], vec![1]].concat());
+    assert_eq!(token_events(&evs[1]), [vec![1, 3], vec![1; 8], vec![3; 9], vec![1]].concat());
     // The drafter's rows of every slot — windows, single rows that only tracked, and all — are
     // those one prefill of the conversation writes.
     for i in 0..3 {

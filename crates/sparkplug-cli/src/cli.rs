@@ -269,10 +269,16 @@ pub struct ServeArgs {
     /// Reuse a slot in place if the shared prefix is at least this fraction of it.
     #[arg(long, env = "SPARKPLUG_FORK_THRESHOLD", default_value_t = 0.5, value_parser = parse_fraction)]
     pub fork_threshold: f32,
+    /// Requests that may wait while --max-concurrency others are active; the next one gets 429.
     #[arg(long, env = "SPARKPLUG_QUEUE_CAPACITY", default_value_t = 8)]
     pub queue_capacity: usize,
-    #[arg(long, env = "SPARKPLUG_MAX_PREFILL_ROWS", default_value_t = 8192)]
+    /// Rows per prefill pass.
+    #[arg(long, env = "SPARKPLUG_MAX_PREFILL_ROWS", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..=8192))]
     pub max_prefill_rows: u32,
+    /// Rows per prefill pass while other requests decode, whose next tokens wait for it: fewer keep
+    /// streams smoother, more read a prompt sooner.
+    #[arg(long, env = "SPARKPLUG_INTERLEAVED_PREFILL_ROWS", default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=8192))]
+    pub interleaved_prefill_rows: u32,
     #[arg(long, env = "SPARKPLUG_MAX_BODY_BYTES", default_value = "32MiB", value_parser = parse_size)]
     pub max_body_bytes: u64,
     /// Seconds the active requests get to finish after the first SIGINT or SIGTERM.

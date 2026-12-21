@@ -11,7 +11,7 @@ use sparkplug_core::engine::{
     Precapture, RouterConfig,
 };
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
-use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, SampleRewrite, SharedBackend, SharedPool};
+use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, OpenOnDrop, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::weights::{TensorRole, WeightStore};
 use sparkplug_core::{HostStatePool, PoolConfig, RuntimeProfile};
@@ -51,6 +51,10 @@ pub struct RigOptions {
     /// `EngineConfig::runtime_profile` (default `auto`).
     pub runtime_profile: RuntimeProfile,
     pub max_prefill_rows: u32,
+    /// `EngineConfig::interleaved_prefill_rows`; `None` keeps the default.
+    pub interleaved_prefill_rows: Option<u32>,
+    /// `EngineConfig::queue_capacity`.
+    pub queue_capacity: usize,
     pub slots: u32,
     /// `EngineConfig::max_concurrency`; `None` keeps the default (8, clamped to `slots`).
     pub max_concurrency: Option<u32>,
@@ -93,6 +97,8 @@ impl Default for RigOptions {
             nan_norm: false,
             runtime_profile: RuntimeProfile::Auto,
             max_prefill_rows: 8_192,
+            interleaved_prefill_rows: None,
+            queue_capacity: 8,
             slots: 1,
             max_concurrency: None,
             telemetry: true,
@@ -118,6 +124,8 @@ impl Default for RigOptions {
 }
 
 pub struct Rig {
+    /// Dropped before the engine, which waits for its thread.
+    _gate_opens: OpenOnDrop,
     pub engine: Engine,
     pub backend: SharedBackend,
     pub pool: SharedPool<HostStatePool>,
@@ -172,7 +180,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
     let mut cfg = EngineConfig {
         max_context: o.max_context,
         max_prefill_rows: o.max_prefill_rows,
-        queue_capacity: 8,
+        queue_capacity: o.queue_capacity,
         default_k: o.default_k,
         head: o.head,
         precapture: o.precapture,
@@ -184,10 +192,13 @@ pub fn rig_with(o: RigOptions) -> Rig {
     if let Some(c) = o.max_concurrency {
         cfg.max_concurrency = c;
     }
+    if let Some(rows) = o.interleaved_prefill_rows {
+        cfg.interleaved_prefill_rows = rows;
+    }
     cfg.telemetry.enabled = o.telemetry;
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool.clone()) };
     let engine = Engine::open_with_drafter(cfg, parts, o.host).unwrap();
-    Rig { engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes }
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes }
 }
 
 impl Rig {

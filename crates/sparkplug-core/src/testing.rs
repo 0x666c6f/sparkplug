@@ -61,7 +61,15 @@ impl Gate {
     pub fn release(&self) {
         let (m, cv) = &*self.inner;
         let mut g = m.lock().unwrap();
-        g.released += 1;
+        g.released = g.released.saturating_add(1);
+        g.paused = false;
+        cv.notify_all();
+    }
+    /// Lets the backend continue, now and at every later pause.
+    pub fn open(&self) {
+        let (m, cv) = &*self.inner;
+        let mut g = m.lock().unwrap();
+        g.released = u64::MAX;
         g.paused = false;
         cv.notify_all();
     }
@@ -75,6 +83,16 @@ impl Gate {
         while g.released < ticket {
             g = cv.wait(g).unwrap();
         }
+    }
+}
+
+/// Opens the gate when dropped. Held in front of the engine it guards, it lets a test that fails
+/// while the engine is paused fail, instead of waiting for the engine thread for ever.
+pub struct OpenOnDrop(pub Gate);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
     }
 }
 

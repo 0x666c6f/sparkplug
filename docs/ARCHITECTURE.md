@@ -153,9 +153,10 @@ pub struct EngineParts {
 pub struct EngineConfig {
     pub max_context: u32,          // default 131_072; at most 524_288
     pub default_k: u8,             // 0 | 1 | 2; default 2
-    pub queue_capacity: usize,     // default 8 (waiting, not active)
+    pub queue_capacity: usize,     // default 8: requests waiting beside the active ones (§7.3)
     pub max_concurrency: u32,      // default 8, 1..=16: requests active at once (ADR-003 revised)
     pub max_prefill_rows: u32,     // default 8_192 (Spark A Track 2: +4.25 % at 8K prefill)
+    pub interleaved_prefill_rows: u32, // default 1_024: rows per pass while other requests decode (§7.3)
     pub precapture: Precapture,    // Default | All | None
     pub router: RouterConfig,      // min_k 6, cum_mass 0.90, unpruned_blocks [27]
     pub head: HeadConfig,          // screen margin 10.0, cap 512, audit_every 0
@@ -406,8 +407,8 @@ pub trait Tokenizer: Send + Sync {
 
 The FIFO queue is the bounded command channel into the engine thread: there is no lock around the model.
 The engine thread admits requests from it in arrival order while fewer than
-`min(max_concurrency, slots)` are active and runs one **tick** at a time: each active request
-contributes one unit (a prefill pass of ≤ 8,192 rows, or a decode step), and the decoding requests of a
+`min(max_concurrency, slots)` are active and runs one **tick** at a time: a decode step for every request
+that decodes, then one prefill pass for one that does not yet (§7.3). The decoding requests of a
 tick form one batch (`BatchPlan`: slot ids, graph batch size, MTP K) — continuous batching without a
 separate scheduler thread ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). With one active
 request the tick is the **B = 1 fast path**: nothing is re-planned, the control block and slot record are
@@ -796,7 +797,7 @@ the fault at the latest if the device no longer answers its own teardown.
 | `Queued` | waits in the FIFO queue | it reaches the head and fewer than `min(max_concurrency, slots)` requests are active |
 | `Admitted` | `Started` not yet sent; step control block and sampler configured | immediately |
 | `Restoring` | `StatePool::acquire`: longest-common-prefix match, restore point, GDP checkpoint copied into the ring, the slot's `SpkSlotView` written | restore copy enqueued |
-| `Prefilling` | eager passes of ≤ 8,192 rows over `[restore point, prompt end)`; the last pass produces logits for the last prompt token; the first token is sampled | the first token is emitted (`Started`, then the first `Tokens`) |
+| `Prefilling` | eager passes over `[restore point, prompt end)`, one in each tick that is this request's turn, of ≤ 8,192 rows, or ≤ 1,024 while others decode (§7.3); the last pass produces logits for the last prompt token; the first token is sampled | the first token is emitted (`Started`, then the first `Tokens`) |
 | `Decoding` | one decode step per tick, batched with the other decoding requests (§9) | stop token, `max_new_tokens`, context full, or cancellation |
 | `Finalizing` | commit, store the turn checkpoint, `StatePool::release` | done |
 
@@ -820,13 +821,30 @@ the fault at the latest if the device no longer answers its own teardown.
 
 ### 7.3 Admission and the batch tick
 
-The FIFO is bounded (`queue_capacity`, default 8, counting *waiting* requests). `submit` on a full queue
-returns `Rejected::QueueFull` (HTTP 429 with `Retry-After`). Up to `max_concurrency` (default 8, 1..16)
-requests are active at once, each on its own leased slot. There is no priority and no pre-emption; the
-only fairness rule is the tick: every active request advances by exactly one unit per tick (a prefill pass
-of ≤ 8,192 rows or one decode step), so a long prefill delays other requests' next token by at most one
-pass. A client that disconnects while queued is removed; one that disconnects while active is cancelled
-at the next tick and its slot released.
+Up to `max_concurrency` (default 8, 1..16) requests are active at once, each on its own leased slot, and
+`queue_capacity` (default 8) more may wait. Beyond that `submit` returns `Rejected::QueueFull` (HTTP 429
+with `Retry-After`). The engine thread admits requests between two ticks, and a tick can take seconds, so
+the bound is on both numbers together:
+
+    active + queued ≤ min(max_concurrency, slots) + queue_capacity
+
+A request that a free slot is there for is therefore never refused because the engine has not got round to
+it. A slot is given back before the last event of its request goes out, so as many clients as the right
+side says, each with one request at a time, never see a 429.
+
+There is no priority and no pre-emption. The fairness rule is the tick:
+
+1. one decode step for every decoding request, in admission order;
+2. one prefill pass for one request that still has prompt to read — at most `max_prefill_rows` (8,192)
+   rows if nothing decodes, at most `interleaved_prefill_rows` (1,024) if anything does.
+
+The pass goes by turns to the request admitted first and to the one with the fewest rows left. So a
+stream's next token waits for one short pass at most, however many prompts arrive; prompts of one length
+are read one after the other, in arrival order; a short prompt behind a long one waits for about one pass;
+and no prompt starves, because the first in line gets every other pass at least.
+
+A client that disconnects while queued is removed; one that disconnects while active is cancelled at the
+next tick and its slot released, whether or not it had a turn.
 
 | Active decoding requests B | Graph | MTP K | Note |
 |---:|---|---:|---|

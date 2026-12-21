@@ -12,6 +12,7 @@ use common::*;
 use serde_json::Value;
 use sparkplug_core::backend::KernelCall;
 use sparkplug_core::ids::TokenId;
+use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected};
 use sparkplug_server::{router, AppState, ServerConfig, TokenSource};
 
@@ -140,6 +141,49 @@ async fn a_panic_on_the_engine_thread_fails_the_requests_and_the_health_check() 
     assert_eq!((status, code(&body).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"), "a failed engine takes no request: {body}");
     let m = rig.metrics().await;
     for line in ["sparkplug_engine_state{state=\"failed\"} 1\n", "sparkplug_requests_total{outcome=\"failed\"} 2\n", "sparkplug_device_errors_total 2\n"] {
+        assert!(m.contains(line), "missing {line:?} in\n{m}");
+    }
+}
+
+/// The defaults of `serve`, eight slots and a queue of eight, and sixteen requests at once that find
+/// the engine at the first one's prompt: all sixteen are answered. The seventeenth is told to come
+/// back, and once the sixteen are done it may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_slots_plus_queue_is_answered_and_one_more_gets_429() {
+    let hold = Arc::new(AtomicBool::new(true));
+    let (h, mut at) = (hold.clone(), prefill_start());
+    let pause_on: CallFilter = Box::new(move |c: &KernelCall<'_>| h.load(Ordering::SeqCst) && at(c));
+    let rig = real(server_config(), EngineOptions { slots: 8, max_concurrency: 8, queue_capacity: 8, pause_on: Some(pause_on), ..Default::default() });
+    let ask = |i: usize| {
+        let stream = i % 2 == 0;
+        format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "request {i}"}}], "max_tokens": 3, "temperature": 0, "stream": {stream}}}"#)
+    };
+    let post = |i: usize| {
+        let (app, body) = (rig.app.clone(), ask(i));
+        tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(20), call(&app, chat(&body))).await.expect("a request hangs") })
+    };
+    let mut burst = vec![post(0)];
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    burst.extend((1..16).map(post));
+    while rig.engine.stats().queued < 15 {
+        assert!(!burst.iter().any(|r| r.is_finished()), "refused with {} requests queued", rig.engine.stats().queued);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let (status, headers, body) = post(16).await.unwrap();
+    assert_eq!((status, code(&body).as_str()), (StatusCode::TOO_MANY_REQUESTS, "queue_full"), "{body}");
+    assert!(headers.iter().any(|(k, v)| k == "retry-after" && v == "1"), "{headers:?}");
+    let health: Value = serde_json::from_str(&call(&rig.app, get("/healthz")).await.2).unwrap();
+    assert_eq!((health["active"].as_u64(), health["queue_depth"].as_u64()), (Some(1), Some(15)), "{health}");
+    hold.store(false, Ordering::SeqCst);
+    rig.gate.release();
+    for (i, request) in burst.into_iter().enumerate() {
+        let (status, _, body) = request.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "request {i}: {body}");
+    }
+    assert_eq!(post(16).await.unwrap().0, StatusCode::OK);
+    let m = rig.metrics().await;
+    for line in ["sparkplug_requests_total{outcome=\"rejected\"} 1\n", "sparkplug_requests_total{outcome=\"length\"} 17\n", "sparkplug_queue_depth 0\n"] {
         assert!(m.contains(line), "missing {line:?} in\n{m}");
     }
 }

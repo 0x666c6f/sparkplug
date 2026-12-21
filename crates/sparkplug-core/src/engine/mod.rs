@@ -2,9 +2,9 @@
 //!
 //! One OS thread owns the backend, the state pool and the bound architecture; the bounded FIFO
 //! queue is its command channel. Up to `min(max_concurrency, slots)` requests are active at once,
-//! each in its own slot, advanced one unit (a prefill pass, or a decode step) per engine tick —
-//! multi-slot continuous batching (ADR-003 revised). With one active request the loop is the
-//! dedicated B = 1 fast path. There is no lock around the model.
+//! each in its own slot. An engine tick is a decode step for each of them that decodes and one
+//! prefill pass for one that does not yet — multi-slot continuous batching (ADR-003 revised). With
+//! one active request the loop is the dedicated B = 1 fast path. There is no lock around the model.
 pub mod batch;
 mod draft;
 mod fifo;
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 pub use batch::{BatchPlan, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY};
 pub use draft::{host_k_for_batch, HostDraftConfig, HostDrafter, HostDrafterFactory};
 pub use metrics::{EngineStats, TransitionLog};
-pub use prefill::DEFAULT_PREFILL_CHUNK_ROWS;
+pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
 
 use crate::arch::ModelArch;
@@ -111,8 +111,13 @@ pub struct EngineConfig {
     pub default_k: u8,
     /// Requests active at once (`--max-concurrency`, 1 ..= 16, default 8), bounded by the slots.
     pub max_concurrency: u32,
+    /// Requests that may wait while every slot is in use; `submit` refuses the next.
     pub queue_capacity: usize,
+    /// Rows per prefill pass, 1 ..= 8,192.
     pub max_prefill_rows: u32,
+    /// Rows per prefill pass while other requests decode, 1 ..= 8,192 and never more than
+    /// `max_prefill_rows`: their next tokens wait for it.
+    pub interleaved_prefill_rows: u32,
     pub precapture: Precapture,
     pub router: RouterConfig,
     pub head: HeadConfig,
@@ -143,6 +148,7 @@ impl Default for EngineConfig {
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
+            interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
             precapture: Precapture::Default,
             router: RouterConfig::default(),
             head: HeadConfig::default(),
@@ -246,9 +252,9 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    fn new(queue_capacity: usize, tel: Telemetry) -> Shared {
+    fn new(slots: usize, queue_capacity: usize, tel: Telemetry) -> Shared {
         Shared {
-            fifo: Fifo::new(queue_capacity),
+            fifo: Fifo::new(slots, queue_capacity),
             health: AtomicU8::new(Health::Starting.code()),
             fault: OnceLock::new(),
             failure: tokio::sync::Notify::new(),
@@ -327,8 +333,9 @@ impl Engine {
         if cfg.max_context < 64 || cfg.max_context > 524_288 || cfg.max_context % 64 != 0 {
             return Err(EngineError::Config("max_context must be a multiple of 64 in [64, 524288]".into()));
         }
-        if cfg.queue_capacity == 0 || cfg.max_prefill_rows == 0 || cfg.max_prefill_rows > 8192 {
-            return Err(EngineError::Config("queue_capacity ≥ 1 and max_prefill_rows in 1..=8192".into()));
+        let pass = 1..=DEFAULT_PREFILL_CHUNK_ROWS;
+        if cfg.queue_capacity == 0 || !pass.contains(&cfg.max_prefill_rows) || !pass.contains(&cfg.interleaved_prefill_rows) {
+            return Err(EngineError::Config("queue_capacity ≥ 1, max_prefill_rows and interleaved_prefill_rows in 1..=8192".into()));
         }
         if cfg.max_concurrency == 0 || cfg.max_concurrency > MAX_CONCURRENCY {
             return Err(EngineError::Config(format!("max_concurrency must be in 1..={MAX_CONCURRENCY}")));
@@ -355,7 +362,8 @@ impl Engine {
             max_host_k: if verifies && drafter.is_some() { cfg.host_drafts.max_k.min(spec.max_window_k) } else { 0 },
             runtime_profile,
         };
-        let shared = Arc::new(Shared::new(cfg.queue_capacity, Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile)));
+        let slots = cfg.max_concurrency.min(parts.pool.stats().slots).max(1) as usize;
+        let shared = Arc::new(Shared::new(slots, cfg.queue_capacity, Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile)));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let sh = shared.clone();
         let c = cfg.clone();
@@ -442,9 +450,9 @@ impl Engine {
     }
 
     pub fn stats(&self) -> EngineStats {
-        let mut s = locked(&self.shared.stats).clone();
-        s.queued = self.shared.fifo.len() as u32;
-        s
+        // The queue first: a request that was active and no longer is, is in the counters.
+        let (queued, active) = self.shared.fifo.depth();
+        EngineStats { queued: queued as u32, active: active as u32, ..locked(&self.shared.stats).clone() }
     }
 
     /// The state transitions recorded for a request.
@@ -507,7 +515,7 @@ mod tests {
     }
 
     fn shared() -> Arc<Shared> {
-        Arc::new(Shared::new(2, Telemetry::new(TelemetryConfig::default())))
+        Arc::new(Shared::new(1, 2, Telemetry::new(TelemetryConfig::default())))
     }
 
     fn fault(m: &str) -> EngineError {
