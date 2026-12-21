@@ -342,6 +342,20 @@ compute-bound, not memory-bound (M1_NOTES §5.2.6). The line kernel needs line-a
 at least eight groups and warps that end on a scale line; anything else, M > 1 and MXFP4 take
 `k_expert<FMT, STAGE, NB>`, the m16 layout with decode in registers.
 
+**As built (M2, device).** `k_expert_line` also takes a decode window of up to `kLineRows` = 4 rows
+(2c31827). Its rounds are of equal width, and a window launches without programmatic dependence
+(e8a2f2a, 31ab062; [M2_NOTES.md](M2_NOTES.md) §7). In W1 an item of a window takes up to `kLineShare` = 3
+routes of one expert (390dc3a). Each code line is loaded and decoded into A fragments once. Every route
+keeps its own activations, MMAs and sums, so each row is bit for bit the row alone. W2 and one-row calls
+take one route an item, because a sharing block holds 55 registers, not 40. The grid is what the device
+holds at once (`cudaOccupancyMaxActiveBlocksPerMultiprocessor`): at one row, 576 blocks for W1 and 480
+for W2. Each warp keeps two code lines in flight. Measured with a sync per launch on 390dc3a:
+
+- K = 0, the bench prompt: 91.7 µs and 158.7 GB/s a call;
+- K = 2, the baseline's c1 prompt, three rows: 201.2 µs and 169.5 GB/s.
+
+MXFP4 (K08, the drafter) still takes `k_expert`.
+
 ### K07 `w25_prefill`
 
 A port of `grouped_mm<Down, Tiles>` `[WT:w25/prefill.cuh]`: per 64-column step, stage inputs with 16-byte

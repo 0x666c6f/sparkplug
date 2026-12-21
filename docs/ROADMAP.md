@@ -11,13 +11,14 @@ Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`, `[TOOL]`, `[EST
 | Milestone | State | Gates | Notes |
 |---|---|---|---|
 | M0 | done | G-F2 pass; G-F1 pass with CV-4 read as "INT4 equal except in exact-tie cells" (accepted for now, decision of 2026-12-21); G-C0 pass by re-plan (device tier, weights load in 1.35–1.45 s) | [M0_NOTES.md](M0_NOTES.md) |
-| M1 | in progress | G-N1 pass (P-11 read at kernel level, decision of 2026-12-21); G-N2 owed (no baseline dumps); G-D0 pass on tok/s (60.9 against 60), its bandwidth clause not met (K03 189 GB/s, K06 149, K13 224 in the profile); G-P1 pass (1.692–1.698 s against 1.703 s); G-P2 pass (2.314–2.319 s against 2.325 s) | [M1_NOTES.md](M1_NOTES.md) |
-| M2, M3 | not started | — | M2 waits for M1's exit: G-N2 owed, G-D0's bandwidth clause to be decided |
+| M1 | in progress | G-N1 pass (P-11 read at kernel level, decision of 2026-12-21); G-N2 owed (no baseline dumps); G-D0 pass on tok/s (66.07 against 60 on 390dc3a; 60.9 at M1), its bandwidth clause not met (K03 188.8 GB/s, K06 158.7, K13 212.1 in the profile); G-P1 pass (1.615 s against 1.703 s on 390dc3a; 1.692–1.698 s at M1); G-P2 pass (2.226 s against 2.325 s; 2.314–2.319 s at M1) | [M1_NOTES.md](M1_NOTES.md) |
+| M2 | in progress | G-X1 pass (32 of 32 prompts identical); G-D1 fail (95.09 tok/s against 110 on the baseline's c1 prompt; baseline 92.94); G-D2 pass (89.04 against 79.74); G-Q1 and G-Q2 not run — all on 390dc3a | [M2_NOTES.md](M2_NOTES.md) (device), [M2_CPU_NOTES.md](M2_CPU_NOTES.md), [M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md); L1–L4 built, not in the step |
+| M3 | in progress | — | the server, its OpenAI contract and the prefix cache, built and tested on the reference backend ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md)); not measured on the device |
 
-M1 work items: 1–13, 15 and 17 are built and pass kernel parity on the real artifact; 14 has the full
-head only (the Q2 screen and rescore are not built); 19 has `decode`, `kernels` and the kernel half of
-`parity` (plus `residency`), not `prefill`; 20 is under way (K13 224 GB/s, K03 189, K06 149); 21 is
-done to the gate with 5–11 ms to spare; 16, 18 and 22 are not started (a per-kernel trace and profile
+M1 work items: 1–13, 15 and 17 are built and pass kernel parity on the real artifact; 14 runs on the
+device, the Q2 screen and rescore included (f39ed4a); 19 has `decode`, `prefill`, `exactness`,
+`kernels` and the kernel half of `parity` (plus `residency`); 20 is under way (K = 0 profile on
+390dc3a: K13 212.1 GB/s, K03 188.8, K06 158.7); 21 is done to the gate with 88–99 ms to spare; 16, 18 and 22 are not started (a per-kernel trace and profile
 exist in place of NVTX); 23 exists as a memory class but token readback goes through `spk_rt_copy`; 24: the kernels index rows through the
 slot records and decode windows of up to 8 rows are tested, but B > 1 has not been run end to end on
 the device.
