@@ -476,3 +476,39 @@ fn malformed_calls_are_rejected() {
     dev.launch_m2(&M2Call::DraftHeadScreen(ok)).unwrap();
     dev.sync().unwrap();
 }
+
+/// Timing aid, not a check: the screen against the full head at the draft head's shape, each
+/// queued back to back. `cargo test --release -p sparkplug-cuda --features cuda --test m2_l1 --
+/// --ignored --nocapture`; with `SPARKPLUG_KERNEL_TRACE=1` the shim adds the time per kernel.
+#[test]
+#[ignore = "timing aid"]
+fn time_the_screen_at_the_draft_heads_shape() {
+    let (v, d) = (44_800usize, 3072usize);
+    let mut rng = Rng::new(19);
+    let head = random_head_bytes(&mut rng, v, d);
+    let (codes, params) = build_q2(&head, v, d, threads());
+    for rows in [1u32, 3] {
+        let c = Case::new(v, d, rows, 512, 10.0, 21);
+        let h = Host { head: head.clone(), codes: codes.clone(), params: params.clone(), x: activations(&mut rng, &c), shortlist: vec![] };
+        let c = Case { shortlist: false, ..c };
+        let mut dev = CudaBackend::new().unwrap();
+        let a = place(&mut dev, &h, &c);
+        let logits = put(&mut dev, &vec![0u8; rows as usize * v * 4]);
+        let out = put(&mut dev, &vec![0u8; rows as usize * 4]);
+        let full = SpkHeadArgs { head: a.head, x: a.x, logits, argmax_out: out, ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX, rows, ..Default::default() };
+        for pass in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..40 {
+                dev.launch_m2(&M2Call::DraftHeadScreen(a)).unwrap();
+            }
+            dev.sync().unwrap();
+            let screen = t.elapsed().as_secs_f64() * 1e6 / 40.0;
+            let t = std::time::Instant::now();
+            for _ in 0..40 {
+                dev.launch(&KernelCall::HeadScreen(&full)).unwrap();
+            }
+            dev.sync().unwrap();
+            eprintln!("{rows} rows, pass {pass}: screen {screen:.1} µs, full head {:.1} µs per call", t.elapsed().as_secs_f64() * 1e6 / 40.0);
+        }
+    }
+}

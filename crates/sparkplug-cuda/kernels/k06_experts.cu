@@ -632,19 +632,27 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
     if (e >= p.n_experts || t >= p.rows || s >= p.top_k) continue;
     const uint8_t* rec = p.rec + (uint64_t)e * p.stride;
     const uint64_t slot = (uint64_t)t * p.top_k + s;
+    const uint32_t r_a = sub * OUT + warp * RW;
+    const uint32_t* cl = (const uint32_t*)(rec + p.off_codes + (uint64_t)r_a * (p.k / 4u));
+    const uint32_t* sl = (const uint32_t*)(rec + p.off_scales + (uint64_t)r_a * G * 2u);
+    /* The warp's first code line and scale line are on their way while the block stages the
+     * activations, and each later line while the one before it is consumed: a line's arithmetic
+     * takes about as long as its load, and the two overlap only if the load is issued first. */
+    uint32_t wn = cl[lane], sn = sl[lane];
     const uint32_t* x32 = (const uint32_t*)(p.x + (STAGE == 1 ? (uint64_t)t : slot) * p.k);
     for (uint32_t i = tid; i < p.k / 2u; i += 128u) xs[(i & 7u) * kw + (i >> 3)] = x32[i];
     __syncthreads();
 
-    const uint32_t r_a = sub * OUT + warp * RW;
-    const uint32_t* cl = (const uint32_t*)(rec + p.off_codes + (uint64_t)r_a * (p.k / 4u));
-    const uint32_t* sl = (const uint32_t*)(rec + p.off_scales + (uint64_t)r_a * G * 2u);
     float* mine = rs + warp * RW;
     uint32_t sreg = 0u, g0 = 0u, row0 = 0u; /* the line's first quad is group g0 of row r_a + row0 */
     float acc0 = 0.0f, acc1 = 0.0f;         /* the lane's share of rows row0 and row0 + 1 */
     for (uint32_t li = 0; li < nl; li++) {
-      if ((li & 7u) == 0u) sreg = sl[(li >> 3) * 32u + lane];
-      const uint32_t w = cl[li * 32u + lane];
+      if ((li & 7u) == 0u) {
+        sreg = sn;
+        if (li + 8u < nl) sn = sl[((li >> 3) + 1u) * 32u + lane];
+      }
+      const uint32_t w = wn;
+      if (li + 1u < nl) wn = cl[(li + 1u) * 32u + lane];
       uint32_t gq = g0 + q, rq = row0;
       if (gq >= G) {
         gq -= G;

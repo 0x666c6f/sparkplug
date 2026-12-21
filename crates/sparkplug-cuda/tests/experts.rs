@@ -231,3 +231,35 @@ fn time_one_token() {
         eprintln!("pass {pass}: {:.1} µs per call", t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
     }
 }
+
+/// The same for a decode window of three rows (the sampled token and two drafts), eight routes a
+/// row over 24 different experts: what a K = 2 step asks of K06.
+#[test]
+#[ignore = "timing aid"]
+fn time_a_decode_window() {
+    const ROWS: u32 = 3;
+    let mut b = CudaBackend::new().expect("backend");
+    let (mut args, n) = setup(&mut b, 0, 43, 1);
+    let rows = ROWS as usize;
+    let x: Vec<f32> = (0..rows * K_LAT).map(|i| (hash(91 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
+    args.a = put(&mut b, &f32_to_f16_bytes(&x), MemClass::Scratch);
+    args.h = put(&mut b, &vec![0u8; rows * TOP_K as usize * N_MID * 2], MemClass::Scratch);
+    args.y = put(&mut b, &vec![0u8; rows * TOP_K as usize * K_LAT * 4], MemClass::Scratch);
+    args.out = put(&mut b, &vec![0u8; rows * K_LAT * 2], MemClass::Scratch);
+    args.rows = ROWS;
+    args.chunk_rows = ROWS;
+    let calls: Vec<SpkExpertArgs> = (0..n / 24)
+        .map(|j| {
+            let routes: Vec<(u32, u32, u32, f32)> = (0..24).map(|i| (i / 8, 24 * j + i, i % 8 + (i % 8) / 4, 0.1)).collect();
+            SpkExpertArgs { groups: window_groups(&mut b, n, ROWS, &routes), ..args }
+        })
+        .collect();
+    for pass in 0..4 {
+        let t = Instant::now();
+        for a in &calls {
+            b.launch(&KernelCall::W25Decode(a)).unwrap();
+        }
+        b.sync().unwrap();
+        eprintln!("pass {pass}: {:.1} µs per call", t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
+    }
+}
