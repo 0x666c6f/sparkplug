@@ -670,7 +670,9 @@ kernel build hash.
   `sparkplug-cuda` and `sparkplug-models` are untouched and the plan is consumed by nothing yet.
 - **No link.** There is no verbs data plane behind `Transport`; `provider::plan` still returns
   `Tp1(NoRdmaDevice)` on Spark A. The base time, the rail rate and the visibility of an adapter-written
-  flag to `ld.acquire.sys` are as unverified as in ADR-009.
+  flag to `ld.acquire.sys` are as unverified as in ADR-009. A TCP transport between processes, the verbs
+  declarations and the device discovery (feature `rdma`), and the link benchmark `sparkplug-tp-bench` came
+  after this document: [V2_RDMA_TRANSPORT.md](V2_RDMA_TRANSPORT.md).
 - **Every time is a roofline.** The simulator knows bytes and launches, not kernels. In M1's profile K03
   streams at 189 GB/s and K06 at 149, not 225. A rank's matrices are half as large, and rule 10 says a
   small matrix needs to be split by columns to occupy enough streaming warps: whether half-size kernels

@@ -34,7 +34,8 @@
 //! - [`bench`](mod@bench): ping-pong and all-reduce timing over any [`Transport`], every exchange checked;
 //!   the `sparkplug-tp-bench` binary runs it between two processes.
 //!
-//! What these found is in `docs/V2_TP2_NOTES.md`; `examples/tp2_report.rs` prints its figures.
+//! What these found is in `docs/V2_TP2_NOTES.md` and `docs/V2_RDMA_TRANSPORT.md`;
+//! `examples/tp2_report.rs` prints the figures of the first.
 pub mod allreduce;
 pub mod bench;
 pub mod collective;
