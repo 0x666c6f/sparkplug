@@ -571,6 +571,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "prod-bench"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "fancy-regex",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

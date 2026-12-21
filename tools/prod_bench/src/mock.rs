@@ -1,0 +1,379 @@
+//! A CPU-only stand-in for an OpenAI-compatible inference server, for the tests and for a dry run
+//! of the harness (`prod-bench mock-serve`): no model, no GPU, timed SSE streams of placeholder
+//! tokens, and the side channels the harness reads — `usage` with cached prompt tokens, MTP
+//! counters and sparkplug's mode tag on `/metrics`, and `x_sparkplug` on `/v1/models`, in the
+//! dialect of sparkplug or of vLLM.
+//!
+//! Non-streaming replies have just enough of a brain for the quality runners: a GSM8K question is
+//! answered with `#### <its last integer>`, a Needle prompt with the identifier it hides.
+use std::collections::HashSet;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::gsm8k::INSTRUCTION;
+
+/// Whose dialect the mock speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    /// `x_sparkplug` on `/v1/models`, `reasoning` deltas, cached tokens in `usage`, `sparkplug_*` series.
+    Sparkplug,
+    /// `owned_by: vllm`, `reasoning_content` deltas, no prompt token details, `vllm:*` series.
+    Vllm,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockConfig {
+    pub flavor: Flavor,
+    pub model: String,
+    pub first_token_ms: u64,
+    pub chunk_ms: u64,
+    /// Tokens per streamed chunk: 1 + accepted drafts, as a server with MTP sends them.
+    pub tokens_per_chunk: u64,
+    /// Whether `ignore_eos` is obeyed; if not, a stream stops with `stop` after `natural_tokens`.
+    pub honor_ignore_eos: bool,
+    pub natural_tokens: u64,
+    /// Leading tokens of a stream sent as reasoning rather than content.
+    pub reasoning_tokens: u64,
+    pub api_key: Option<String>,
+    /// Needle answers wrapped in a sentence (an answer the study's check rejects).
+    pub chatty_needle: bool,
+}
+
+impl Default for MockConfig {
+    fn default() -> MockConfig {
+        MockConfig {
+            flavor: Flavor::Sparkplug,
+            model: "mock-model".into(),
+            first_token_ms: 5,
+            chunk_ms: 2,
+            tokens_per_chunk: 1,
+            honor_ignore_eos: true,
+            natural_tokens: 64,
+            reasoning_tokens: 4,
+            api_key: None,
+            chatty_needle: false,
+        }
+    }
+}
+
+/// What the mock saw.
+#[derive(Debug, Default)]
+struct State {
+    requests: AtomicU64,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    drafted: [AtomicU64; 2],
+    accepted: [AtomicU64; 2],
+    seen_prompts: Mutex<HashSet<String>>,
+    bodies: Mutex<Vec<Value>>,
+}
+
+/// A running mock; stops accepting when dropped.
+pub struct MockServer {
+    addr: SocketAddr,
+    state: Arc<State>,
+    stop: Arc<AtomicBool>,
+}
+
+impl MockServer {
+    /// Binds `127.0.0.1:port` (0: any free port) and serves on background threads.
+    pub fn start(cfg: MockConfig, port: u16) -> io::Result<MockServer> {
+        let l = TcpListener::bind(("127.0.0.1", port))?;
+        let addr = l.local_addr()?;
+        let (state, stop) = (Arc::new(State::default()), Arc::new(AtomicBool::new(false)));
+        let (st, sp, cfg) = (state.clone(), stop.clone(), Arc::new(cfg));
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                if sp.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(s) = s else { continue };
+                let (st, cfg) = (st.clone(), cfg.clone());
+                std::thread::spawn(move || {
+                    let _ = s.set_nodelay(true);
+                    let _ = handle(&cfg, &st, s);
+                });
+            }
+        });
+        Ok(MockServer { addr, state, stop })
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Chat requests answered so far.
+    pub fn requests(&self) -> u64 {
+        self.state.requests.load(Ordering::SeqCst)
+    }
+
+    /// The most chat requests that were in flight at once.
+    pub fn max_in_flight(&self) -> usize {
+        self.state.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Every chat request body received, in arrival order.
+    pub fn bodies(&self) -> Vec<Value> {
+        self.state.bodies.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wakes the accept loop so that it sees the flag.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn read_request(s: &TcpStream) -> io::Result<Option<Request>> {
+    let mut r = BufReader::new(s.try_clone()?);
+    let mut line = String::new();
+    if r.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let mut parts = line.split_whitespace();
+    let (method, path) = (parts.next().unwrap_or_default().to_string(), parts.next().unwrap_or_default().to_string());
+    let mut headers = vec![];
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h)? == 0 || h.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.trim().split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let len: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    Ok(Some(Request { method, path, headers, body }))
+}
+
+fn respond(s: &mut TcpStream, status: u16, content_type: &str, body: &str) -> io::Result<()> {
+    write!(s, "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+    s.flush()
+}
+
+fn error(s: &mut TcpStream, status: u16, message: &str) -> io::Result<()> {
+    respond(s, status, "application/json", &json!({"error": {"message": message, "code": status}}).to_string())
+}
+
+fn handle(cfg: &MockConfig, st: &State, mut s: TcpStream) -> io::Result<()> {
+    let Some(req) = read_request(&s)? else { return Ok(()) };
+    let path = req.path.split('?').next().unwrap_or_default().to_string();
+    let open = matches!(path.as_str(), "/healthz" | "/health" | "/metrics");
+    if let Some(key) = cfg.api_key.as_deref().filter(|_| !open) {
+        let auth = req.headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.as_str());
+        if auth != Some(&format!("Bearer {key}")) {
+            return error(&mut s, 401, "missing or wrong bearer token");
+        }
+    }
+    match (req.method.as_str(), path.as_str()) {
+        ("GET", "/healthz" | "/health") => respond(&mut s, 200, "application/json", r#"{"status":"ready"}"#),
+        ("GET", "/v1/models") => respond(&mut s, 200, "application/json", &models(cfg).to_string()),
+        ("GET", "/metrics") => respond(&mut s, 200, "text/plain; version=0.0.4", &metrics(cfg, st)),
+        ("POST", "/v1/chat/completions") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else { return error(&mut s, 400, "the body is not JSON") };
+            if body["model"] != cfg.model.as_str() {
+                return error(&mut s, 404, &format!("the model `{}` does not exist", body["model"]));
+            }
+            st.requests.fetch_add(1, Ordering::SeqCst);
+            st.bodies.lock().unwrap_or_else(|e| e.into_inner()).push(body.clone());
+            let now = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            st.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let r = if body["stream"] == true { stream(cfg, st, &mut s, &body) } else { complete(cfg, st, &mut s, &body) };
+            st.in_flight.fetch_sub(1, Ordering::SeqCst);
+            r
+        }
+        _ => error(&mut s, 404, "no such route"),
+    }
+}
+
+fn models(cfg: &MockConfig) -> Value {
+    let entry = match cfg.flavor {
+        Flavor::Sparkplug => json!({
+            "id": cfg.model, "object": "model", "owned_by": "sparkplug", "max_model_len": 131072,
+            "x_sparkplug": {"arch": "mock", "recipe": "mock", "artifact_uuid": "00000000000000000000000000000000", "mtp_k": 2, "residency": "host", "max_concurrency": 8},
+        }),
+        Flavor::Vllm => json!({"id": cfg.model, "object": "model", "owned_by": "vllm", "max_model_len": 524288}),
+    };
+    json!({"object": "list", "data": [entry]})
+}
+
+fn metrics(cfg: &MockConfig, st: &State) -> String {
+    let (d, a) = ([0, 1].map(|p| st.drafted[p].load(Ordering::SeqCst)), [0, 1].map(|p| st.accepted[p].load(Ordering::SeqCst)));
+    match cfg.flavor {
+        Flavor::Sparkplug => format!(
+            "# TYPE sparkplug_build_info gauge\nsparkplug_build_info{{version=\"0.0.0\",git_sha=\"mock\",arch=\"mock\",recipe=\"mock\",artifact_uuid=\"0\"}} 1\n\
+             # TYPE sparkplug_mtp_drafted_total counter\nsparkplug_mtp_drafted_total{{pos=\"0\"}} {}\nsparkplug_mtp_drafted_total{{pos=\"1\"}} {}\n\
+             # TYPE sparkplug_mtp_accepted_total counter\nsparkplug_mtp_accepted_total{{pos=\"0\"}} {}\nsparkplug_mtp_accepted_total{{pos=\"1\"}} {}\n\
+             # TYPE sparkplug_requests_by_mode_total counter\nsparkplug_requests_by_mode_total{{mode=\"lossless_k0\"}} 0\n\
+             sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} 0\n",
+            d[0],
+            d[1],
+            a[0],
+            a[1],
+            // Counted at admission, so that a scrape right after a stream's [DONE] sees it.
+            st.requests.load(Ordering::SeqCst)
+        ),
+        Flavor::Vllm => format!(
+            "# TYPE vllm:spec_decode_num_accepted_tokens_total counter\nvllm:spec_decode_num_accepted_tokens_total{{engine=\"0\",model_name=\"{m}\"}} {}\n\
+             # TYPE vllm:spec_decode_num_draft_tokens_total counter\nvllm:spec_decode_num_draft_tokens_total{{engine=\"0\",model_name=\"{m}\"}} {}\n",
+            a[0] + a[1],
+            d[0] + d[1],
+            m = cfg.model
+        ),
+    }
+}
+
+/// The user's text: every message's content.
+fn prompt_text(body: &Value) -> String {
+    body["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n")
+}
+
+/// Tokens of a prompt: the bench prompt's ratio, 5,633 tokens for its 13,892 characters.
+pub fn prompt_tokens(text: &str) -> u64 {
+    (text.chars().count() as f64 * 5633.0 / 13892.0).round() as u64
+}
+
+fn usage(cfg: &MockConfig, st: &State, prompt: &str, completion: u64) -> Value {
+    let p = prompt_tokens(prompt);
+    let seen = !st.seen_prompts.lock().unwrap_or_else(|e| e.into_inner()).insert(prompt.to_string());
+    let details = match cfg.flavor {
+        // A prefix cache on a 64-token grid recomputes at least the last token.
+        Flavor::Sparkplug => json!({"cached_tokens": if seen { p.saturating_sub(1) } else { 0 }}),
+        Flavor::Vllm => Value::Null,
+    };
+    json!({"prompt_tokens": p, "completion_tokens": completion, "total_tokens": p + completion, "prompt_tokens_details": details})
+}
+
+fn sse(s: &mut TcpStream, event: &Value) -> io::Result<()> {
+    let data = format!("data: {event}\n\n");
+    write!(s, "{:x}\r\n{data}\r\n", data.len())?;
+    s.flush()
+}
+
+fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::Result<()> {
+    let max = body["max_tokens"].as_u64().or_else(|| body["max_completion_tokens"].as_u64()).unwrap_or(16);
+    let n = if body["ignore_eos"] == true && cfg.honor_ignore_eos { max } else { max.min(cfg.natural_tokens) };
+    let finish = if n == max { "length" } else { "stop" };
+    let reasoning_field = match cfg.flavor {
+        Flavor::Sparkplug => "reasoning",
+        Flavor::Vllm => "reasoning_content",
+    };
+    write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    let chunk = |delta: Value, finish: Option<&str>| json!({"id": "mock", "object": "chat.completion.chunk", "model": cfg.model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    sse(s, &chunk(json!({"role": "assistant", "content": ""}), None))?;
+    std::thread::sleep(Duration::from_millis(cfg.first_token_ms));
+    let per = cfg.tokens_per_chunk.max(1);
+    let mut sent = 0u64;
+    while sent < n {
+        // The first chunk is the prefill's one token; later chunks carry `per` tokens.
+        let k = if sent == 0 { 1 } else { per.min(n - sent) };
+        let text: String = (sent..sent + k).map(|i| format!(" t{i}")).collect();
+        let field = if sent < cfg.reasoning_tokens { reasoning_field } else { "content" };
+        sse(s, &chunk(json!({ field: text }), None))?;
+        if sent > 0 {
+            for p in 0..2 {
+                st.drafted[p].fetch_add(1, Ordering::SeqCst);
+                if k > p as u64 + 1 {
+                    st.accepted[p].fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        sent += k;
+        if sent < n {
+            std::thread::sleep(Duration::from_millis(cfg.chunk_ms));
+        }
+    }
+    sse(s, &chunk(json!({}), Some(finish)))?;
+    if body["stream_options"]["include_usage"] == true {
+        sse(s, &json!({"id": "mock", "object": "chat.completion.chunk", "model": cfg.model, "choices": [], "usage": usage(cfg, st, &prompt_text(body), n)}))?;
+    }
+    let done = "data: [DONE]\n\n";
+    write!(s, "{:x}\r\n{done}\r\n0\r\n\r\n", done.len())?;
+    s.flush()
+}
+
+/// What precedes the code in a Needle prompt's hidden sentence.
+const NEEDLE_PHRASE: &str = "archival identifier for project Willow is ";
+
+/// The last run of ASCII digits in a text.
+fn last_integer(text: &str) -> Option<&str> {
+    let b = text.as_bytes();
+    let end = b.iter().rposition(u8::is_ascii_digit)? + 1;
+    let start = b[..end].iter().rposition(|c| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+    Some(&text[start..end])
+}
+
+fn complete(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::Result<()> {
+    let prompt = prompt_text(body);
+    let max = body["max_tokens"].as_u64().unwrap_or(16);
+    let (reasoning, content) = if let Some(q) = prompt.strip_prefix(INSTRUCTION) {
+        ("Add it up.".to_string(), format!("Working.\n\n#### {}", last_integer(q).unwrap_or("0")))
+    } else if let Some(at) = prompt.find(NEEDLE_PHRASE) {
+        let code: String = prompt[at + NEEDLE_PHRASE.len()..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        ("Searching the rows.".to_string(), if cfg.chatty_needle { format!("The identifier is {code}.") } else { format!("{code}\n") })
+    } else {
+        (String::new(), "A mock reply.".to_string())
+    };
+    let completion = (reasoning.split_whitespace().count() + content.split_whitespace().count()) as u64;
+    let mut message = json!({"role": "assistant", "content": content});
+    let field = match cfg.flavor {
+        Flavor::Sparkplug => "reasoning",
+        Flavor::Vllm => "reasoning_content",
+    };
+    message[field] = json!(reasoning);
+    let v = json!({
+        "id": "mock", "object": "chat.completion", "model": cfg.model,
+        "choices": [{"index": 0, "message": message, "finish_reason": if completion >= max { "length" } else { "stop" }}],
+        "usage": usage(cfg, st, &prompt, completion.min(max)),
+    });
+    respond(s, 200, "application/json", &v.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::Endpoint;
+
+    #[test]
+    fn the_last_integer_is_the_last_digit_run() {
+        assert_eq!(last_integer("Tom has 3 apples and 12 pears."), Some("12"));
+        assert_eq!(last_integer("7"), Some("7"));
+        assert_eq!(last_integer("none"), None);
+        assert_eq!(prompt_tokens(&crate::prompts::bench_prompt()), 5633);
+    }
+
+    #[test]
+    fn the_mock_speaks_both_dialects_and_checks_the_key() {
+        let m = MockServer::start(MockConfig { api_key: Some("k".into()), ..MockConfig::default() }, 0).unwrap();
+        let t = Duration::from_secs(5);
+        let open = Endpoint::parse(&m.url(), None).unwrap();
+        assert_eq!(open.get("/v1/models", t).unwrap().status, 401);
+        assert_eq!(open.get("/healthz", t).unwrap().status, 200, "health needs no key");
+        let keyed = Endpoint::parse(&m.url(), Some("k".into())).unwrap();
+        let v: Value = serde_json::from_slice(&keyed.get("/v1/models", t).unwrap().body).unwrap();
+        assert_eq!(v["data"][0]["x_sparkplug"]["mtp_k"], 2);
+        let r = keyed.post_json("/v1/chat/completions", r#"{"model":"other","messages":[]}"#, t).unwrap();
+        assert_eq!(r.status, 404);
+        let vllm = MockServer::start(MockConfig { flavor: Flavor::Vllm, ..MockConfig::default() }, 0).unwrap();
+        let ep = Endpoint::parse(&vllm.url(), None).unwrap();
+        let v: Value = serde_json::from_slice(&ep.get("/v1/models", t).unwrap().body).unwrap();
+        assert_eq!(v["data"][0]["owned_by"], "vllm");
+        assert!(ep.get("/metrics", t).unwrap().text().contains("vllm:spec_decode_num_draft_tokens_total"));
+    }
+}
