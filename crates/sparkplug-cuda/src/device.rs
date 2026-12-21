@@ -157,6 +157,14 @@ impl Device {
         self.check(s, call.family())
     }
 
+    /// One M2 entry point (`step_graph::ffi`), checked like a launcher call.
+    pub fn launch_m2(&mut self, call: &crate::step_graph::M2Call) -> Result<(), BackendError> {
+        // SAFETY: `rt` is live; the pointers inside the call are device addresses from this
+        // runtime or adopted regions, as for `launch`.
+        let s = unsafe { crate::step_graph::ffi::launch(self.rt, call) };
+        self.check(s, call.name())
+    }
+
     pub fn begin_graph(&mut self) -> Result<(), BackendError> {
         // SAFETY: `rt` is live.
         self.check(unsafe { ffi::spk_rt_graph_begin(self.rt) }, "spk_rt_graph_begin")
