@@ -1,7 +1,7 @@
-//! sparkplug-tp: the transport seam of tensor parallelism over two DGX Sparks (ROADMAP.md §11
-//! track 1, ADR-009).
+//! sparkplug-tp: tensor parallelism over two DGX Sparks (ROADMAP.md §11 track 1, ADR-009) —
+//! the transport seam, and everything about TP = 2 that a CPU can settle.
 //!
-//! Three things live here, and nothing in the engine depends on any of them yet:
+//! Nothing in the engine depends on this crate yet, and nothing in it needs a GPU or a link:
 //!
 //! - [`dl`] and [`provider`]: `libibverbs` and `libnccl` are found with `dlopen` at run time.
 //!   The crate links neither; a machine without them, or without an RDMA device, gets a
@@ -13,14 +13,33 @@
 //! - [`allreduce`], [`session`] and [`projection`]: the one-shot and ring all-reduce, a toy
 //!   rank-split decode loop that falls back to one rank after a fault, and the step-time model
 //!   behind the figures of ADR-009.
+//! - [`rankview`]: the rank views of every tensor of NemoChonk-Nano-95B-A7B — which rows,
+//!   columns, experts and state each rank computes — with the bytes a rank holds and the bytes
+//!   it streams per step, and the exchange points of the step graph.
+//! - [`collective`]: all-reduce, reduce-scatter and all-gather of two ranks as one
+//!   double-buffered state machine per exchange point, over any [`Transport`].
+//! - [`simlink`]: a two-rank loopback in virtual time, for timing that must not depend on the
+//!   machine a test runs on.
+//! - [`rankops`]: the CPU reference of the operations a rank view cuts, on one rank and on two.
+//!   `tests/parity.rs` holds the two against each other.
+//! - [`overlap`]: a step on one time axis — kernels at the roofline, exchanges over the link —
+//!   under the blocking schedule of ADR-009 and under one that hides exchanges behind work.
+//!
+//! What these found is in `docs/V2_TP2_NOTES.md`; `examples/tp2_report.rs` prints its figures.
 pub mod allreduce;
+pub mod collective;
 pub mod dl;
+pub mod overlap;
 pub mod projection;
 pub mod provider;
+pub mod rankops;
+pub mod rankview;
 pub mod session;
+pub mod simlink;
 pub mod transport;
 
 pub use allreduce::{all_reduce, Algorithm};
+pub use collective::{Collectives, Op};
 pub use transport::{Fabric, Link, Loopback, MockEndpoint, Transport};
 
 use std::fmt;
