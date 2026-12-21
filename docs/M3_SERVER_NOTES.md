@@ -12,7 +12,11 @@ owed is in §4.
 
 | Item | What | State | Tests |
 |---|---|---|---|
-| 4 | Prefix cache: retention (tail, turn, anchor), longest-common-prefix match on the 64-token grid, fork or in place, eviction under the budget, shared across slots | done on the reference backend | E-9, E-10 (`sparkplug-models/tests/prefix_cache.rs`), policy unit tests (`sparkplug-core::state`) |
+| 1 | Full request contract: every field of §6.1, every error of §6.9, stop strings, usage, `/v1/models`, `/healthz`; the response and SSE framing of §6.2–§6.3 | done (the `Starting` body has no `stage`, §4) | A01–A42 (`sparkplug-server/tests/chat.rs`, scripted model), `tests/http.rs` (real engine), unit tests of `schema`, `errors`, `stop`, `json` |
+| 2 | Tool calling: tool rendering, tool-call parser, forced tool choice by prompt prefix; the whole golden corpus | done; **T-TOK 100 %** | `tests/ttok.rs` (485 chat cases — 400 rendered, 85 rejected — and 217 tokenizer cases, equal to `mistral_common` with both the mini and the model tokenizer), A06, A23–A25, A33 |
+| 3 | Reasoning parser across stream boundaries, all five states | done | A22, A32, A34 (every way of cutting a scripted answer into steps), parser unit tests |
+| 4 | Prefix cache: retention (tail, turn, anchor), longest-common-prefix match on the 64-token grid, fork or in place, eviction under the budget, shared across slots | done on the reference backend; `serve --anchor-interval`, `--fork-threshold` wired | E-9, E-10 (`sparkplug-models/tests/prefix_cache.rs`), policy unit tests (`sparkplug-core::state`), `metrics_follow_the_tokens_and_the_prefix_cache` (`tests/http.rs`) |
+| 6 | Structured request log; `/metrics` with every series of §6.8 the CPU build can produce | done on CPU; the audit against the GPU build is owed (§4) | `tests/logs.rs`, `metrics_expose_the_series_of_the_contract` |
 
 ## 2. What exists
 
@@ -66,7 +70,51 @@ requests running at once from one cached prefix, interruption at seven points re
 (greedy and seeded sampling), and the three cache policies. The pool's own unit tests drive it with
 fingerprint states through the same protocol and pin the exact eviction order.
 
+
+### 2.2 The HTTP contract (`sparkplug-server`)
+
+| Module | Carries |
+|---|---|
+| `schema` | §6.1: the body is read once, every field parsed and range-checked into a `ChatRequest`, or the §6.9 error naming the field (`param`) |
+| `template` | §6.4: the Tekken v15 renderer, step for step `mistral_common` 2.0.0rc1 (request reader, normaliser, settings builder, validator, layout); held to T-TOK |
+| `prompt` | the server's use of the template: `--default-reasoning-effort`, `tool_choice` forcing, the state the output parser starts in, the error of a refused conversation |
+| `parser` | §6.5: the five-state parser over token ids, one token at a time; tool-call ids |
+| `stop` | stop strings on content text, holding back only what could still begin a match |
+| `chat` | `POST /v1/chat/completions`: one `Run` per request (engine events in, pieces out, accounting), the JSON body of §6.2 and the SSE stream of §6.3 built from it |
+| `errors`, `json`, `metrics` | the §6.9 table; compact JSON with the key order of §6.2–§6.3; `/metrics` (§6.8) |
+| `lib` | routing, bearer authentication (constant-time compare), `/healthz` and `/health`, `/v1/models`, `TCP_NODELAY` on every accepted socket |
+
+`AppState::new(engine, tokenizer, cfg)` takes the artifact's tokenizer (the server now renders and
+parses itself). `AppState::with_source` puts any `TokenSource` behind the same HTTP layer: the
+A-tests of `tests/chat.rs` script what the model says through `sparkplug_core::testing::scripted_generation`
+(new), and see exactly the `GenerateRequest` the engine would have received. `tests/http.rs` runs the
+real engine on the tiny fixture.
+
+`sparkplug serve` gained the request-default flags of API_AND_CLI.md §2 (`--default-temperature`,
+`--default-top-p`, `--default-min-p`, `--default-reasoning-effort`, `--reasoning-field`,
+`--stream-granularity`, `--strict-requests`) and the prefix-cache flags `--anchor-interval` (multiple of
+64, 0 disables anchors) and `--fork-threshold` (in [0, 1]); bad values exit 2 before the artifact opens.
+
+### 2.3 Structured logs and `/metrics`
+
+Every chat request that reaches the engine leaves **one** event of target `sparkplug::request`
+(`--log-format json` makes its fields JSON keys): `id` (the response's `chatcmpl-…`), `model`,
+`stream`, then either `finish_reason`, `prompt_tokens`, `cached_tokens`, `completion_tokens`,
+`reasoning_tokens`, `tool_calls`, `tool_calls_invalid_json`, `queue_wait_ms`, `ttft_ms`, `total_ms`
+(INFO), or `outcome` (`rejected`, `failed`, `cancelled`), `code` and `completion_tokens` (WARN; a client
+disconnect is INFO). A request refused by validation (400) gets its answer and no event.
+
+`/metrics` carries every series of §6.8 except the seven the CPU build has nothing to report for
+(§4); `tests/http.rs` asserts each present series is declared once with HELP and TYPE, the labels of the
+contract, and that the absent ones stay absent rather than being faked. New on this branch:
+`requests_total{outcome}` with the six outcomes of the contract (the HTTP layer counts them; M0's
+`completed` is gone), `checkpoints{kind}` by tail / turn / anchor, `tool_call_invalid_json_total`,
+`request_seconds`, `decode_tokens_per_second`, `prefill_tokens_per_second`, and
+`sse_event_gap_seconds` fed by chat streams.
+
 ## 3. Deviations and decisions
+
+### 3.1 Prefix cache
 
 1. **The slot with the largest restore point, not the largest `H`.** ARCHITECTURE.md §8.3 step 2 chooses
    the slot with the longest common prefix. A slot can share more and still offer less (its checkpoints
@@ -116,6 +164,54 @@ fingerprint states through the same protocol and pin the exact eviction order.
    can resume from it; `last_used` is reset so the next cold start takes that slot rather than a useful
    one.
 
+
+### 3.2 HTTP server
+
+10. **`finish_reason` is `tool_calls` whenever a call was parsed**, even if `max_tokens` cut the
+    arguments (the baseline's parser reports it so). The cut arguments are returned and counted by
+    `tool_call_invalid_json_total`. A call closed without `[ARGS]` gets arguments `{}`; a blank name is
+    no call; a name still being read when the output is cut is dropped, not announced half-read.
+11. **The server, not the engine, ends a generation at a stop string or at a second `[TOOL_CALLS]`**
+    (`parallel_tool_calls: false`): it answers at once and drops the generation, which cancels it.
+    `completion_tokens` counts the tokens read up to and including the one that matched.
+12. **`reasoning_tokens` counts the reasoning text and its `[THINK]` / `[/THINK]` markers.** A response
+    with reasoning only has `content: ""`, not `null` (`null` is kept for tool calls without content).
+13. **Log-probabilities.** A special token is reported by name with `bytes: null`; a token the sampler
+    had ruled out (`-inf`) is reported as `-9999.0`, as OpenAI does. In a stream the entries travel with
+    the chunk of the step that produced them; those of tokens that produced no text (the EOS) with the
+    final chunk.
+14. **Outcomes.** `rejected` counts admission refusals (queue full, not accepting) only. A request the
+    engine cancels while draining answers 503 `shutting_down` and counts as `cancelled`.
+    `Rejected::Invalid` from the engine maps to 400 `invalid_value` without `param`.
+15. **Context check.** A prompt fits if one generated token fits after it (`prompt + 1 ≤ max_context`),
+    else 400 `context_length_exceeded`; `max_tokens` is then clamped to what is left.
+16. **`reasoning_effort: "none"`** (and `--default-reasoning-effort none`) leaves the effort out of the
+    model settings, and the block out of the prompt when nothing else is in it. `mistral_common` has no
+    such prompt (its builder does not list `none`); the default `high` is what the corpus shows the
+    reference renders for a request that names none (`single/hello`), so the default matches the baseline.
+17. **Keep-alive.** `: keep-alive` comments are sent every `ServerConfig::keep_alive` (15 s) until the
+    first token, as §6.3 says, and not after: once tokens flow, the chunks are the keep-alive.
+
+### 3.3 Prompt rendering (T-TOK)
+
+The renderer follows `mistral_common` 2.0.0rc1 and the corpus decides every point the transcription of
+§6.4 left open (tool-list key order and defaults; `[MODEL_SETTINGS]` with the default effort when the
+request names none). Five differences are deliberate; each is on input the reference treats in a way
+the served model cannot use, or that no client sends by accident:
+
+18. A message-level `"prefix": true` on the final assistant message is honoured (§6.4); `from_openai`
+    drops it, the native model reads it.
+19. Image and audio parts are refused as `unsupported_content`: the model is served text-only.
+20. Booleans must be JSON booleans (pydantic also takes `1` and `"true"`).
+21. A lone surrogate escape (`"\ud800"`) becomes U+FFFD when read. Python keeps the surrogate and
+    tiktoken replaces it when it encodes: the tokens are the same.
+22. JSON nesting stops at 256 levels with 400 `invalid_json`; CPython stops near 10,000 with a `RecursionError`
+    whose depth depends on the interpreter build.
+
+`tool_choice` is sparkplug's rule (§6.5: `required` appends `[TOOL_CALLS]`, a named function
+`[TOOL_CALLS] T(name) [ARGS]`); `mistral_common` ignores the field, so the corpus checks the layout
+without it.
+
 ## 4. What is owed
 
 - **E-10 on the GPU** (SPEC: "no (and yes, repeated on GPU)", gate G-K1). The pool is the same code on
@@ -124,3 +220,14 @@ fingerprint states through the same protocol and pin the exact eviction order.
   branch, and the E-10 scenarios repeated on the device.
 - **Warm TTFT on the device** (ROADMAP item 4 quotes Spark A Track 1: repeat TTFT 369 → 234 ms). Not
   measured: no GPU benchmark was run.
+- **The `/metrics` audit against the GPU build** (item 6). Seven series of §6.8 are not emitted, on
+  purpose, until something measures them: `cold_start_seconds` and `weights_bytes` (cold-start work,
+  item 8), `router_routes_total`, `router_rows_total`, `head_steps_total`, `head_screen_fallback_total`,
+  `head_audit_disagreements_total` (counters of the CUDA path). The release dashboards are not written.
+- **`/healthz` while `Starting`** answers `{"status":"starting"}` without the `stage` of §6.7: the
+  engine does not expose its cold-start stage yet (item 8).
+- **`--shutdown-grace`** is parsed but not applied: the server stops accepting and lets open responses
+  finish (axum's graceful shutdown); the deadline after which the engine cancels the rest belongs to the
+  lifecycle work under load (item 9, E-tests on GPU).
+- **SSE gap and per-step chunks on the device** (§6.3): `sse_event_gap_seconds` is fed and tested on the
+  reference backend only.

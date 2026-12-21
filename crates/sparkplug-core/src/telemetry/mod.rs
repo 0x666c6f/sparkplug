@@ -286,6 +286,8 @@ pub struct StateGauges {
     pub checkpoints: u64,
     pub checkpoint_count: u64,
     pub slots_leased: u64,
+    /// Retained checkpoints by why they are kept: tail, turn, anchor (they add up to `checkpoint_count`).
+    pub checkpoint_kinds: [u64; 3],
 }
 
 /// The telemetry of one engine. Shared (`Arc`) between the engine thread (writer) and readers.
@@ -316,7 +318,7 @@ pub struct Telemetry {
     decode_steps: AtomicU64,
     committed_tokens: AtomicU64,
     head_candidates: AtomicU64,
-    state: [AtomicU64; 6],
+    state: [AtomicU64; 9],
     records: OnceLock<Sender<RequestRecord>>,
     records_dropped: AtomicU64,
 }
@@ -449,14 +451,23 @@ impl Telemetry {
     }
 
     pub fn set_state(&self, g: StateGauges) {
-        for (slot, v) in self.state.iter().zip([g.kv_used, g.kv_reserved, g.ring, g.checkpoints, g.checkpoint_count, g.slots_leased]) {
+        let [tail, turn, anchor] = g.checkpoint_kinds;
+        for (slot, v) in self.state.iter().zip([g.kv_used, g.kv_reserved, g.ring, g.checkpoints, g.checkpoint_count, g.slots_leased, tail, turn, anchor]) {
             slot.store(v, Relaxed);
         }
     }
 
     pub fn state(&self) -> StateGauges {
         let s: Vec<u64> = self.state.iter().map(|x| x.load(Relaxed)).collect();
-        StateGauges { kv_used: s[0], kv_reserved: s[1], ring: s[2], checkpoints: s[3], checkpoint_count: s[4], slots_leased: s[5] }
+        StateGauges {
+            kv_used: s[0],
+            kv_reserved: s[1],
+            ring: s[2],
+            checkpoints: s[3],
+            checkpoint_count: s[4],
+            slots_leased: s[5],
+            checkpoint_kinds: [s[6], s[7], s[8]],
+        }
     }
 
     /// Connects the flight recorder's channel; only one recorder per engine.
@@ -587,7 +598,12 @@ impl Telemetry {
                 ("{kind=\"checkpoints\"}".into(), g.checkpoints.to_string()),
             ],
         );
-        gauge(out, "checkpoints", "Retained GDP checkpoints.", &[(String::new(), g.checkpoint_count.to_string())]);
+        gauge(
+            out,
+            "checkpoints",
+            "Retained GDP checkpoints by why they are kept.",
+            &["tail", "turn", "anchor"].map(|k| format!("{{kind=\"{k}\"}}")).into_iter().zip(g.checkpoint_kinds.map(|n| n.to_string())).collect::<Vec<_>>(),
+        );
         gauge(out, "slots_leased", "Slots held by active requests.", &[(String::new(), g.slots_leased.to_string())]);
         if let Some(m) = MemInfo::read() {
             gauge(

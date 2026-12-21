@@ -28,16 +28,36 @@ pub type ProfileHandle = sparkplug_cuda::ProfileHandle;
 #[cfg(not(feature = "cuda"))]
 pub type ProfileHandle = ();
 
-/// Pool and queue sizes (the `serve` flags; `run` uses one slot).
+/// Pool and queue sizes (the `serve` flags; `run` and `bench` use one slot).
 pub struct PoolArgs {
     pub slots: u32,
     pub checkpoint_budget: u64,
     pub turn_keep: u32,
+    /// `--anchor-interval`, `--fork-threshold` (ARCHITECTURE.md §8).
+    pub anchor_interval: u32,
+    pub fork_threshold: f32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
     pub max_concurrency: u32,
     /// Per-launch timing (`bench --suite kernels`): one stream sync per launch.
     pub profile: bool,
+}
+
+impl PoolArgs {
+    /// One slot, one request at a time, the default cache policy: `run` and `bench`.
+    pub fn single(profile: bool) -> PoolArgs {
+        PoolArgs {
+            slots: 1,
+            checkpoint_budget: 256 << 20,
+            turn_keep: 8,
+            anchor_interval: 4096,
+            fork_threshold: 0.5,
+            queue_capacity: 1,
+            max_prefill_rows: 8192,
+            max_concurrency: 1,
+            profile,
+        }
+    }
 }
 
 pub struct Loaded {
@@ -148,7 +168,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let max_context = e.max_context.min(arch.spec().max_context);
     let max_context = max_context - max_context % 64;
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
-    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?;
+    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
     tracing::info!(stage = "state", elapsed_s = t0.elapsed().as_secs_f64(), "state pool allocated");
     let mut cfg = EngineConfig {
         max_context,

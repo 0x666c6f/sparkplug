@@ -342,6 +342,7 @@ impl Runner {
             checkpoints: p.checkpoint_bytes,
             checkpoint_count: p.checkpoints as u64,
             slots_leased: p.slots_leased as u64,
+            checkpoint_kinds: [p.tail_checkpoints as u64, p.turn_checkpoints as u64, p.anchor_checkpoints as u64],
         });
     }
 

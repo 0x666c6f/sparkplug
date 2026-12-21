@@ -1,32 +1,75 @@
 //! sparkplug-server: the OpenAI-compatible HTTP surface of API_AND_CLI.md §6.
 //!
-//! M0 skeleton: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models`,
-//! `/metrics` (engine counters plus the default-on telemetry of ADR-007), the error format of
-//! §6.9, and request validation for `/v1/chat/completions`. Every accepted socket gets
-//! `TCP_NODELAY` (on by default) so SSE token events leave as soon as they are written.
-//! Generation over HTTP (Tekken v15 rendering §6.4, output parsing §6.5, SSE §6.3) arrives in M1;
-//! until then a valid chat request is answered with 501 `not_implemented`.
-pub mod template;
-
-use std::fmt::Write as _;
+//! - [`schema`]: the request of `POST /v1/chat/completions`, every field of §6.1 validated;
+//! - [`template`]: Tekken v15 prompt rendering (§6.4), held to the T-TOK golden corpus;
+//! - [`prompt`]: the server's use of it — default reasoning effort, where the answer starts;
+//! - [`parser`]: the output parser over token ids (§6.5) — reasoning, content, tool calls;
+//! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
+//! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
+//! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models`.
+//!
+//! Every accepted socket gets `TCP_NODELAY` (on by default) so an SSE event leaves as soon as it
+//! is written.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::serve::ListenerExt;
-use axum::{Json, Router};
+use axum::Router;
 use serde_json::{json, Value};
-use sparkplug_core::engine::Engine;
-use sparkplug_core::Health;
+use sparkplug_core::engine::{Engine, GenerateRequest, Generation};
+use sparkplug_core::{ChatDialect, Health, Rejected, Tokenizer};
 
-/// What the server says about the artifact it serves.
+mod chat;
+pub mod errors;
+pub mod json;
+pub mod metrics;
+pub mod parser;
+pub mod prompt;
+pub mod schema;
+pub mod stop;
+pub mod template;
+
+pub use errors::ApiError;
+pub use metrics::{Outcome, ServerMetrics};
+pub use prompt::{Renderer, Specials};
+pub use schema::ReasoningEffort;
+
+/// `--reasoning-field`: the name of the reasoning text in responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningField {
+    #[default]
+    Reasoning,
+    ReasoningContent,
+    Both,
+}
+
+impl ReasoningField {
+    pub fn names(self) -> &'static [&'static str] {
+        match self {
+            ReasoningField::Reasoning => &["reasoning"],
+            ReasoningField::ReasoningContent => &["reasoning_content"],
+            ReasoningField::Both => &["reasoning", "reasoning_content"],
+        }
+    }
+}
+
+/// `--stream-granularity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamGranularity {
+    /// One chunk carries the text of one step (1 to 1 + K tokens).
+    #[default]
+    Step,
+    /// One chunk per token.
+    Token,
+}
+
+/// What the server says about the artifact it serves, and its request defaults.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// Names accepted in `model` and listed by `/v1/models` (`--served-model-name`).
@@ -43,6 +86,21 @@ pub struct ServerConfig {
     pub tcp_nodelay: bool,
     /// `--max-concurrency` as configured (reported by `/healthz` and `/v1/models`).
     pub max_concurrency: u32,
+    /// `--default-temperature`, `--default-top-p`, `--default-min-p`: applied when a request
+    /// omits the field (the model card's values).
+    pub default_temperature: f32,
+    pub default_top_p: f32,
+    pub default_min_p: f32,
+    /// `--default-reasoning-effort`; `None` renders no model settings for a request without one.
+    pub default_reasoning_effort: Option<ReasoningEffort>,
+    pub reasoning_field: ReasoningField,
+    pub stream_granularity: StreamGranularity,
+    /// `--strict-requests`: unknown request fields are errors.
+    pub strict_requests: bool,
+    /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling.
+    pub keep_alive: Duration,
+    /// The architecture's prompt dialect.
+    pub dialect: ChatDialect,
 }
 
 impl Default for ServerConfig {
@@ -56,15 +114,41 @@ impl Default for ServerConfig {
             mtp_k: 0,
             tcp_nodelay: true,
             max_concurrency: sparkplug_core::engine::DEFAULT_MAX_CONCURRENCY,
+            default_temperature: 1.0,
+            default_top_p: 1.0,
+            default_min_p: 0.005,
+            default_reasoning_effort: Some(ReasoningEffort::High),
+            reasoning_field: ReasoningField::Reasoning,
+            stream_granularity: StreamGranularity::Step,
+            strict_requests: false,
+            keep_alive: Duration::from_secs(15),
+            dialect: ChatDialect::MistralV15,
         }
+    }
+}
+
+/// Where chat completions get their tokens: the engine, or a scripted source in tests of the
+/// HTTP layer.
+pub trait TokenSource: Send + Sync {
+    fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected>;
+}
+
+impl TokenSource for Engine {
+    fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
+        Engine::submit(self, req)
     }
 }
 
 struct Inner {
     engine: Arc<Engine>,
+    source: Arc<dyn TokenSource>,
+    tokenizer: Arc<dyn Tokenizer>,
+    specials: Specials,
+    renderer: Renderer,
     cfg: ServerConfig,
     started: Instant,
     conn: Arc<ConnCounters>,
+    metrics: ServerMetrics,
 }
 
 /// Accepted connections, and how many got `TCP_NODELAY`.
@@ -93,42 +177,53 @@ pub fn configure_socket(tcp: &tokio::net::TcpStream, cfg: &ServerConfig, counter
 pub struct AppState(Arc<Inner>);
 
 impl AppState {
-    pub fn new(engine: Arc<Engine>, cfg: ServerConfig) -> AppState {
-        AppState(Arc::new(Inner { engine, cfg, started: Instant::now(), conn: Arc::default() }))
+    /// The server over `engine`; `tokenizer` is the artifact's.
+    pub fn new(engine: Arc<Engine>, tokenizer: Arc<dyn Tokenizer>, cfg: ServerConfig) -> AppState {
+        let source = engine.clone();
+        AppState::with_source(engine, source, tokenizer, cfg)
+    }
+
+    /// As [`AppState::new`], with chat completions generated by `source` instead of the engine.
+    pub fn with_source(engine: Arc<Engine>, source: Arc<dyn TokenSource>, tokenizer: Arc<dyn Tokenizer>, cfg: ServerConfig) -> AppState {
+        let info = engine.info();
+        let specials = Specials::of(tokenizer.as_ref(), info.eos);
+        let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort);
+        let (started, conn, metrics) = (Instant::now(), Arc::default(), ServerMetrics::default());
+        AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics }))
     }
 
     pub fn connections(&self) -> &ConnCounters {
         &self.0.conn
     }
-}
 
-/// An error in the format of API_AND_CLI.md §6.9.
-#[derive(Debug, Clone)]
-pub struct ApiError {
-    pub status: StatusCode,
-    pub kind: &'static str,
-    pub code: &'static str,
-    pub message: String,
-    pub param: Option<&'static str>,
-}
-
-impl ApiError {
-    fn invalid(code: &'static str, param: Option<&'static str>, message: impl Into<String>) -> ApiError {
-        ApiError { status: StatusCode::BAD_REQUEST, kind: "invalid_request_error", code, message: message.into(), param }
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.0.engine
     }
-    fn new(status: StatusCode, kind: &'static str, code: &'static str, message: impl Into<String>) -> ApiError {
-        ApiError { status, kind, code, message: message.into(), param: None }
-    }
-}
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let body = json!({"error": {"message": self.message, "type": self.kind, "param": self.param, "code": self.code}});
-        let mut r = (self.status, Json(body)).into_response();
-        if self.code == "queue_full" {
-            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        }
-        r
+    pub fn config(&self) -> &ServerConfig {
+        &self.0.cfg
+    }
+
+    /// The counters of the HTTP layer.
+    pub fn metrics(&self) -> &ServerMetrics {
+        &self.0.metrics
+    }
+
+    pub fn tokenizer(&self) -> &Arc<dyn Tokenizer> {
+        &self.0.tokenizer
+    }
+
+    pub fn specials(&self) -> &Specials {
+        &self.0.specials
+    }
+
+    /// How prompts are laid out for the served model.
+    pub fn renderer(&self) -> &Renderer {
+        &self.0.renderer
+    }
+
+    pub(crate) fn source(&self) -> &dyn TokenSource {
+        self.0.source.as_ref()
     }
 }
 
@@ -137,14 +232,14 @@ pub fn router(state: AppState) -> Router {
     let limit = state.0.cfg.max_body_bytes;
     let api = Router::new()
         .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/chat/completions", post(chat::chat_completions))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
-        .route("/metrics", get(metrics))
+        .route("/metrics", get(metrics_page))
         .merge(api)
-        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", "not_found", "unknown path") })
+        .fallback(|| async { ApiError::not_found() })
         .layer(axum::extract::DefaultBodyLimit::max(limit))
         .with_state(state)
 }
@@ -169,7 +264,7 @@ async fn authenticate(State(s): State<AppState>, headers: HeaderMap, req: Reques
             .and_then(|v| v.strip_prefix("Bearer "))
             .is_some_and(|t| constant_time_eq(t.as_bytes(), key.as_bytes()));
         if !ok {
-            return ApiError::new(StatusCode::UNAUTHORIZED, "authentication_error", "invalid_api_key", "missing or invalid bearer token").into_response();
+            return ApiError::invalid_api_key().into_response();
         }
     }
     next.run(req).await
@@ -180,6 +275,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 async fn healthz(State(s): State<AppState>) -> Response {
+    use axum::http::StatusCode;
     let e = &s.0.engine;
     let (code, body) = match e.health() {
         Health::Starting => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "starting"})),
@@ -191,14 +287,10 @@ async fn healthz(State(s): State<AppState>) -> Response {
         Health::Draining | Health::Stopped => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "draining"})),
         Health::Failed => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "failed", "error": "the engine failed; see the server log"})),
     };
-    (code, Json(body)).into_response()
+    (code, axum::Json(body)).into_response()
 }
 
-fn created_unix() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-async fn models(State(s): State<AppState>) -> Json<Value> {
+async fn models(State(s): State<AppState>) -> axum::Json<Value> {
     let info = s.0.engine.info();
     let cfg = &s.0.cfg;
     let data: Vec<Value> = cfg
@@ -206,163 +298,16 @@ async fn models(State(s): State<AppState>) -> Json<Value> {
         .iter()
         .map(|name| {
             json!({
-                "id": name, "object": "model", "created": created_unix(), "owned_by": "sparkplug",
+                "id": name, "object": "model", "created": chat::unix_now(), "owned_by": "sparkplug",
                 "max_model_len": info.max_context,
                 "x_sparkplug": {"arch": info.arch.name(), "recipe": info.recipe.name(), "artifact_uuid": cfg.artifact_uuid,
                                 "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency}
             })
         })
         .collect();
-    Json(json!({"object": "list", "data": data}))
+    axum::Json(json!({"object": "list", "data": data}))
 }
 
-async fn metrics(State(s): State<AppState>) -> Response {
-    let e = &s.0.engine;
-    let st = e.stats();
-    let info = e.info();
-    let mut m = String::new();
-    let mut series = |name: &str, kind: &str, lines: &[(String, f64)]| {
-        let _ = writeln!(m, "# TYPE sparkplug_{name} {kind}");
-        for (labels, v) in lines {
-            let _ = writeln!(m, "sparkplug_{name}{labels} {v}");
-        }
-    };
-    series(
-        "build_info",
-        "gauge",
-        &[(
-            format!(
-                "{{version=\"{}\",arch=\"{}\",recipe=\"{}\",artifact_uuid=\"{}\"}}",
-                env!("CARGO_PKG_VERSION"),
-                info.arch.name(),
-                info.recipe.name(),
-                s.0.cfg.artifact_uuid
-            ),
-            1.0,
-        )],
-    );
-    let h = e.health();
-    let states = [
-        ("starting", Health::Starting),
-        ("ready", Health::Ready),
-        ("busy", Health::Busy),
-        ("draining", Health::Draining),
-        ("stopped", Health::Stopped),
-        ("failed", Health::Failed),
-    ];
-    series("engine_state", "gauge", &states.map(|(n, x)| (format!("{{state=\"{n}\"}}"), (h == x) as u8 as f64)));
-    let outcome = |o: &str, v: u64| (format!("{{outcome=\"{o}\"}}"), v as f64);
-    series(
-        "requests_total",
-        "counter",
-        &[outcome("completed", st.completed), outcome("cancelled", st.cancelled), outcome("rejected", st.rejected_queue_full), outcome("failed", st.failed)],
-    );
-    series("queue_depth", "gauge", &[(String::new(), st.queued as f64)]);
-    series("prompt_tokens_total", "counter", &[(String::new(), st.prompt_tokens as f64)]);
-    series("prompt_tokens_cached_total", "counter", &[(String::new(), st.cached_tokens as f64)]);
-    series("generation_tokens_total", "counter", &[(String::new(), st.generated_tokens as f64)]);
-    let graph = st.steps.saturating_sub(st.host_sampler_steps);
-    series("sampler_steps_total", "counter", &[("{site=\"graph\"}".into(), graph as f64), ("{site=\"host\"}".into(), st.host_sampler_steps as f64)]);
-    series("active_requests", "gauge", &[(String::new(), st.active as f64)]);
-    series("max_concurrency", "gauge", &[(String::new(), s.0.cfg.max_concurrency as f64)]);
-    let c = &s.0.conn;
-    series("http_connections_total", "counter", &[(String::new(), c.accepted.load(Ordering::Relaxed) as f64)]);
-    series("http_connections_nodelay_total", "counter", &[(String::new(), c.nodelay.load(Ordering::Relaxed) as f64)]);
-    e.telemetry().render_prometheus(&mut m);
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], m).into_response()
-}
-
-/// Validates a chat request (API_AND_CLI.md §6.1) as far as M0 can without rendering it.
-pub fn validate_chat(body: &[u8], served: &[String]) -> Result<Value, ApiError> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| ApiError::invalid("invalid_json", None, format!("body is not JSON: {e}")))?;
-    let obj = v.as_object().ok_or_else(|| ApiError::invalid("invalid_json", None, "body must be a JSON object"))?;
-    let model = obj
-        .get("model")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::invalid("invalid_value", Some("model"), "`model` is required and must be a string"))?;
-    if !served.iter().any(|m| m == model) {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "model_not_found",
-            format!("model {model:?} is not served; served: {}", served.join(", ")),
-        ));
-    }
-    let messages = obj
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ApiError::invalid("invalid_value", Some("messages"), "`messages` is required and must be an array"))?;
-    if messages.is_empty() {
-        return Err(ApiError::invalid("invalid_value", Some("messages"), "`messages` must not be empty"));
-    }
-    for m in messages {
-        match m.get("role").and_then(Value::as_str) {
-            Some("system" | "user" | "assistant" | "tool") => {}
-            _ => return Err(ApiError::invalid("invalid_value", Some("messages"), "each message needs a role of system, user, assistant or tool")),
-        }
-        if let Some(parts) = m.get("content").and_then(Value::as_array) {
-            for p in parts {
-                match p.get("type").and_then(Value::as_str) {
-                    Some("text") => {}
-                    Some(t) => return Err(ApiError::invalid("unsupported_content", Some("messages"), format!("content part type {t:?} is not supported"))),
-                    None => return Err(ApiError::invalid("invalid_value", Some("messages"), "content parts need a type")),
-                }
-            }
-        }
-    }
-    if let Some(n) = obj.get("n") {
-        if n.as_u64() != Some(1) {
-            return Err(ApiError::invalid("n_not_supported", Some("n"), "only n = 1 is supported"));
-        }
-    }
-    if let Some(rf) = obj.get("response_format") {
-        if rf.get("type").and_then(Value::as_str) != Some("text") {
-            return Err(ApiError::invalid("unsupported_parameter", Some("response_format"), "only response_format {\"type\":\"text\"} is supported"));
-        }
-    }
-    if let Some(t) = obj.get("temperature") {
-        if !t.as_f64().is_some_and(|t| (0.0..=2.0).contains(&t)) {
-            return Err(ApiError::invalid("invalid_value", Some("temperature"), "temperature must be a number in [0, 2]"));
-        }
-    }
-    if let Some(p) = obj.get("top_p") {
-        if !p.as_f64().is_some_and(|p| p > 0.0 && p <= 1.0) {
-            return Err(ApiError::invalid("invalid_value", Some("top_p"), "top_p must be a number in (0, 1]"));
-        }
-    }
-    Ok(v)
-}
-
-async fn chat_completions(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
-    let body = match body {
-        Ok(b) => b,
-        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request_error",
-                "request_too_large",
-                format!("the body exceeds {} bytes", s.0.cfg.max_body_bytes),
-            )
-            .into_response()
-        }
-        Err(e) => return ApiError::invalid("invalid_json", None, e.body_text()).into_response(),
-    };
-    match s.0.engine.health() {
-        Health::Ready | Health::Busy => {}
-        Health::Starting => return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", "not_ready", "the engine is starting").into_response(),
-        Health::Draining | Health::Stopped => {
-            return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", "shutting_down", "the server is shutting down").into_response()
-        }
-        Health::Failed => return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "device_fault", "the engine failed").into_response(),
-    }
-    if let Err(e) = validate_chat(&body, &s.0.cfg.served_model_names) {
-        return e.into_response();
-    }
-    ApiError::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "server_error",
-        "not_implemented",
-        "chat generation over HTTP arrives in M1 (Tekken v15 rendering and output parsing); use `sparkplug run`",
-    )
-    .into_response()
+async fn metrics_page(State(s): State<AppState>) -> Response {
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], metrics::render(&s)).into_response()
 }

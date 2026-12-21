@@ -1,0 +1,562 @@
+//! The output parser (API_AND_CLI.md §6.5): token ids in, reasoning, content and tool calls out.
+//!
+//! ```text
+//!                  [THINK]                    [/THINK]
+//!      ┌─────────► Reasoning ────────────────────────────┐
+//!      │               │ [TOOL_CALLS]                     ▼
+//!   Content ───────────┼──────────────► ToolName ──[ARGS]──► ToolArgs ──[TOOL_CALLS]──► ToolName …
+//!      ▲  [TOOL_CALLS] │                    │ [CALL_ID]         │
+//!      └───────────────┘                    ▼                   │ </s>
+//!                                       ToolCallId ──[ARGS]─────┘──────────► End
+//! ```
+//!
+//! It consumes ids, so text that merely looks like a marker cannot confuse it, and it works one
+//! token at a time, so a marker or a character split across steps or stream chunks is no special
+//! case. Special tokens never come back as text.
+use sparkplug_core::ids::TokenId;
+use sparkplug_core::StreamDecoder;
+
+use crate::prompt::{Specials, Start};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Content,
+    Reasoning,
+    ToolName,
+    ToolCallId,
+    ToolArgs,
+    End,
+}
+
+/// A piece of the response, in generation order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    Content(String),
+    Reasoning(String),
+    /// `[ARGS]` arrived: call `index` has its name; its arguments follow.
+    ToolCall {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolArgs {
+        index: usize,
+        text: String,
+    },
+}
+
+impl Piece {
+    /// Appends `other` if it continues this piece (same kind, same call).
+    fn absorb(&mut self, other: &Piece) -> bool {
+        match (self, other) {
+            (Piece::Content(a), Piece::Content(b)) | (Piece::Reasoning(a), Piece::Reasoning(b)) => a.push_str(b),
+            (Piece::ToolArgs { index: i, text: a }, Piece::ToolArgs { index: j, text: b }) if i == j => a.push_str(b),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Appends `piece` to `out`, merged into the last piece when it continues it; empty text is dropped.
+pub fn push_piece(out: &mut Vec<Piece>, piece: Piece) {
+    let empty = match &piece {
+        Piece::Content(t) | Piece::Reasoning(t) | Piece::ToolArgs { text: t, .. } => t.is_empty(),
+        Piece::ToolCall { .. } => false,
+    };
+    if empty || out.last_mut().is_some_and(|last| last.absorb(&piece)) {
+        return;
+    }
+    out.push(piece);
+}
+
+/// What the caller does after a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    /// The response is complete: `</s>`, or a second tool call with `parallel_tool_calls: false`.
+    Done,
+}
+
+pub struct Parser {
+    sp: Specials,
+    decoder: Box<dyn StreamDecoder>,
+    state: State,
+    parallel: bool,
+    /// The name of the call being read (`ToolName`).
+    name: String,
+    /// Calls announced so far.
+    calls: usize,
+    reasoning_tokens: u32,
+    ids: IdSource,
+}
+
+impl Parser {
+    /// A parser starting where the prompt left off. `seed` feeds the tool-call ids.
+    pub fn new(sp: Specials, decoder: Box<dyn StreamDecoder>, start: &Start, parallel_tool_calls: bool, seed: u64) -> (Parser, Vec<Piece>) {
+        let mut p = Parser {
+            sp,
+            decoder,
+            state: State::Content,
+            parallel: parallel_tool_calls,
+            name: String::new(),
+            calls: 0,
+            reasoning_tokens: 0,
+            ids: IdSource(seed),
+        };
+        let mut first = vec![];
+        match start {
+            Start::Content => {}
+            Start::Reasoning => p.state = State::Reasoning,
+            Start::ToolName => p.state = State::ToolName,
+            Start::ToolArgs { name } => {
+                p.name = name.clone();
+                p.announce(&mut first);
+                p.state = State::ToolArgs;
+            }
+        }
+        (p, first)
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Tool calls announced so far.
+    pub fn tool_calls(&self) -> usize {
+        self.calls
+    }
+
+    /// Tokens of reasoning: its text and the `[THINK]` / `[/THINK]` markers around it.
+    pub fn reasoning_tokens(&self) -> u32 {
+        self.reasoning_tokens
+    }
+
+    /// Text goes where the state says.
+    fn text(&mut self, text: String, out: &mut Vec<Piece>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.state {
+            State::Content => push_piece(out, Piece::Content(text)),
+            State::Reasoning => push_piece(out, Piece::Reasoning(text)),
+            State::ToolName => self.name.push_str(&text),
+            State::ToolArgs => push_piece(out, Piece::ToolArgs { index: self.calls - 1, text }),
+            State::ToolCallId | State::End => {}
+        }
+    }
+
+    /// Leaves the current state: bytes of an unfinished character belong to it.
+    fn switch(&mut self, to: State, out: &mut Vec<Piece>) {
+        let rest = self.decoder.finish();
+        self.text(rest, out);
+        self.state = to;
+    }
+
+    /// The call whose name was read becomes call `calls`.
+    fn announce(&mut self, out: &mut Vec<Piece>) {
+        out.push(Piece::ToolCall { index: self.calls, id: self.ids.next_id(), name: std::mem::take(&mut self.name) });
+        self.calls += 1;
+    }
+
+    /// A call that ends without `[ARGS]` has no arguments: `{}`. A blank name is no call.
+    fn close_name(&mut self, out: &mut Vec<Piece>) {
+        if self.name.trim().is_empty() {
+            self.name.clear();
+            return;
+        }
+        self.announce(out);
+        out.push(Piece::ToolArgs { index: self.calls - 1, text: "{}".into() });
+    }
+
+    /// Feeds one generated token.
+    pub fn push(&mut self, id: TokenId, out: &mut Vec<Piece>) -> Flow {
+        if self.state == State::End {
+            return Flow::Done;
+        }
+        let sp = self.sp;
+        let is = |marker: Option<TokenId>| marker == Some(id);
+        if id == sp.eos {
+            if self.state == State::ToolName {
+                self.switch(State::ToolName, out);
+                self.close_name(out);
+            }
+            self.switch(State::End, out);
+            return Flow::Done;
+        }
+        if is(sp.tool_calls) {
+            match self.state {
+                State::ToolName => {
+                    self.switch(State::ToolName, out);
+                    self.close_name(out);
+                }
+                _ => self.switch(State::ToolName, out),
+            }
+            if !self.parallel && self.calls >= 1 {
+                self.state = State::End;
+                return Flow::Done;
+            }
+            return Flow::Continue;
+        }
+        match self.state {
+            State::Content if is(sp.think.map(|t| t.0)) => {
+                self.reasoning_tokens += 1;
+                self.switch(State::Reasoning, out);
+            }
+            State::Reasoning if is(sp.think.map(|t| t.1)) => {
+                self.reasoning_tokens += 1;
+                self.switch(State::Content, out);
+            }
+            State::ToolName if is(sp.args) => {
+                self.switch(State::ToolName, out);
+                self.announce(out);
+                self.state = State::ToolArgs;
+            }
+            State::ToolName if is(sp.call_id) => self.switch(State::ToolCallId, out),
+            State::ToolCallId if is(sp.args) => {
+                // The id's bytes are dropped with the state; the name was complete before it.
+                let _ = self.decoder.finish();
+                self.announce(out);
+                self.state = State::ToolArgs;
+            }
+            state => {
+                if state == State::Reasoning {
+                    self.reasoning_tokens += 1;
+                }
+                // Any other special decodes to nothing.
+                let text = self.decoder.push(id);
+                self.text(text, out);
+            }
+        }
+        Flow::Continue
+    }
+
+    /// The end of generation. `complete` is false when the output was cut (`max_tokens`, context,
+    /// a stop string): a name still being read is then dropped rather than announced half-read.
+    pub fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
+        if self.state == State::End {
+            return;
+        }
+        if self.state == State::ToolName {
+            self.switch(State::ToolName, out);
+            if complete {
+                self.close_name(out);
+            }
+        }
+        self.switch(State::End, out);
+    }
+}
+
+/// Tool-call ids: 9 alphanumeric characters, the format of the baseline's Mistral parser.
+struct IdSource(u64);
+
+impl IdSource {
+    fn next_id(&mut self) -> String {
+        random_alphanumeric(&mut self.0, 9)
+    }
+}
+
+/// SplitMix64.
+pub fn next_random(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// `n` characters of `[0-9A-Za-z]`.
+pub fn random_alphanumeric(state: &mut u64, n: usize) -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    (0..n).map(|_| ALPHABET[(next_random(state) % 62) as usize] as char).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use sparkplug_core::{ByteTokenizer, Tokenizer};
+
+    use super::*;
+    use crate::prompt::tests::{fixture_like, tekken_like};
+
+    /// A scripted output: text is tokenised, `<…>` / `[…]` items are specials by name.
+    fn ids(t: &ByteTokenizer, script: &[&str]) -> Vec<TokenId> {
+        let mut out = vec![];
+        for item in script {
+            match t.special(item) {
+                Some(id) => out.push(id),
+                None => t.encode(item, &mut out),
+            }
+        }
+        out
+    }
+
+    struct Parsed {
+        pieces: Vec<Piece>,
+        consumed: usize,
+        done: bool,
+        reasoning_tokens: u32,
+        state: State,
+    }
+
+    fn parse_with(t: &ByteTokenizer, start: Start, parallel: bool, complete: bool, script: &[&str]) -> Parsed {
+        let tokens = ids(t, script);
+        let (mut p, mut pieces) = Parser::new(Specials::of(t, 2), t.decode_stream(), &start, parallel, 7);
+        let (mut consumed, mut done) = (0, false);
+        for &id in &tokens {
+            consumed += 1;
+            if p.push(id, &mut pieces) == Flow::Done {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            p.finish(complete, &mut pieces);
+        }
+        assert_eq!(p.state(), State::End);
+        Parsed { pieces, consumed, done, reasoning_tokens: p.reasoning_tokens(), state: p.state() }
+    }
+
+    fn parse(script: &[&str]) -> Vec<Piece> {
+        let p = parse_with(&tekken_like(), Start::Content, true, true, script);
+        assert_eq!(p.state, State::End);
+        p.pieces
+    }
+
+    fn content(s: &str) -> Piece {
+        Piece::Content(s.into())
+    }
+    fn reasoning(s: &str) -> Piece {
+        Piece::Reasoning(s.into())
+    }
+    fn args(index: usize, s: &str) -> Piece {
+        Piece::ToolArgs { index, text: s.into() }
+    }
+    /// A call announcement, whatever its id.
+    fn call(index: usize, name: &str) -> Piece {
+        Piece::ToolCall { index, id: String::new(), name: name.into() }
+    }
+    fn no_ids(pieces: &[Piece]) -> Vec<Piece> {
+        pieces
+            .iter()
+            .cloned()
+            .map(|p| match p {
+                Piece::ToolCall { index, name, .. } => Piece::ToolCall { index, id: String::new(), name },
+                other => other,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn content_ends_at_eos() {
+        let p = parse_with(&tekken_like(), Start::Content, true, true, &["Hello", " world", "</s>", "ignored"]);
+        assert_eq!((p.pieces, p.consumed, p.done, p.reasoning_tokens), (vec![content("Hello world")], 12, true, 0));
+        // Without EOS (max_tokens), the text so far.
+        let p = parse_with(&tekken_like(), Start::Content, true, false, &["Hello"]);
+        assert_eq!((p.pieces, p.done), (vec![content("Hello")], false));
+        assert_eq!(parse(&["</s>"]), vec![]);
+    }
+
+    #[test]
+    fn reasoning_then_content() {
+        let p = parse_with(&tekken_like(), Start::Content, true, true, &["[THINK]", "Let me think.", "[/THINK]", "The answer.", "</s>"]);
+        assert_eq!(p.pieces, vec![reasoning("Let me think."), content("The answer.")]);
+        // The two markers and the 13 bytes of reasoning text.
+        assert_eq!(p.reasoning_tokens, 15);
+        // Content, reasoning, content again: pieces keep the order.
+        assert_eq!(
+            parse(&["A", "[THINK]", "B", "[/THINK]", "C", "[THINK]", "D", "[/THINK]", "</s>"]),
+            vec![content("A"), reasoning("B"), content("C"), reasoning("D")]
+        );
+        // Reasoning cut by the end of generation, and reasoning ended by EOS.
+        assert_eq!(parse_with(&tekken_like(), Start::Content, true, false, &["[THINK]", "half"]).pieces, vec![reasoning("half")]);
+        assert_eq!(parse(&["[THINK]", "all", "</s>"]), vec![reasoning("all")]);
+        // An empty block produces nothing.
+        assert_eq!(parse(&["[THINK]", "[/THINK]", "x", "</s>"]), vec![content("x")]);
+    }
+
+    #[test]
+    fn a_prompt_that_ends_in_reasoning_starts_there() {
+        let p = parse_with(&tekken_like(), Start::Reasoning, true, true, &["more", "[/THINK]", "done", "</s>"]);
+        assert_eq!((p.pieces, p.reasoning_tokens), (vec![reasoning("more"), content("done")], 5));
+    }
+
+    #[test]
+    fn a_tool_call_is_announced_at_args_and_its_arguments_follow() {
+        let pieces = parse(&["[TOOL_CALLS]", "get_weather", "[ARGS]", r#"{"city": "Paris"}"#, "</s>"]);
+        assert_eq!(no_ids(&pieces), vec![call(0, "get_weather"), args(0, r#"{"city": "Paris"}"#)]);
+        let Piece::ToolCall { id, .. } = &pieces[0] else { panic!() };
+        assert!(id.len() == 9 && id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
+    }
+
+    #[test]
+    fn content_then_several_calls_with_distinct_ids() {
+        let pieces =
+            parse(&["I will check.", "[TOOL_CALLS]", "a", "[ARGS]", "{}", "[TOOL_CALLS]", "b", "[ARGS]", r#"{"x": 1}"#, "[TOOL_CALLS]", "c", "[ARGS]", "</s>"]);
+        assert_eq!(no_ids(&pieces), vec![content("I will check."), call(0, "a"), args(0, "{}"), call(1, "b"), args(1, r#"{"x": 1}"#), call(2, "c")]);
+        let ids: Vec<&String> = pieces.iter().filter_map(|p| if let Piece::ToolCall { id, .. } = p { Some(id) } else { None }).collect();
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{ids:?}");
+    }
+
+    #[test]
+    fn a_tool_call_ends_reasoning() {
+        let p = parse_with(&tekken_like(), Start::Content, true, true, &["[THINK]", "need it", "[TOOL_CALLS]", "f", "[ARGS]", "{}", "</s>"]);
+        assert_eq!(no_ids(&p.pieces), vec![reasoning("need it"), call(0, "f"), args(0, "{}")]);
+        assert_eq!(p.reasoning_tokens, 8, "[THINK] and seven bytes");
+    }
+
+    #[test]
+    fn a_call_id_is_discarded() {
+        let pieces = parse(&["[TOOL_CALLS]", "f", "[CALL_ID]", "abc123xyz", "[ARGS]", r#"{"a": 1}"#, "</s>"]);
+        assert_eq!(no_ids(&pieces), vec![call(0, "f"), args(0, r#"{"a": 1}"#)]);
+        let Piece::ToolCall { id, .. } = &pieces[0] else { panic!() };
+        assert_ne!(id, "abc123xyz", "ids are ours");
+        // A tokenizer without [CALL_ID] (the tiny fixture) parses calls all the same.
+        let p = parse_with(&fixture_like(), Start::Content, true, true, &["[TOOL_CALLS]", "f", "[ARGS]", "{}", "</s>"]);
+        assert_eq!(no_ids(&p.pieces), vec![call(0, "f"), args(0, "{}")]);
+    }
+
+    #[test]
+    fn forced_tool_choice_starts_in_the_tool_states() {
+        // "required": the prompt ended with [TOOL_CALLS].
+        let p = parse_with(&tekken_like(), Start::ToolName, true, true, &["f", "[ARGS]", "{}", "</s>"]);
+        assert_eq!(no_ids(&p.pieces), vec![call(0, "f"), args(0, "{}")]);
+        // A named function: the prompt ended with [TOOL_CALLS] name [ARGS]; the call is announced at once.
+        let start = Start::ToolArgs { name: "get_weather".into() };
+        let (parser, first) = Parser::new(Specials::of(&tekken_like(), 2), tekken_like().decode_stream(), &start, true, 1);
+        assert_eq!((no_ids(&first), parser.state(), parser.tool_calls()), (vec![call(0, "get_weather")], State::ToolArgs, 1));
+        let p = parse_with(&tekken_like(), start, true, true, &[r#"{"city": "Paris"}"#, "[TOOL_CALLS]", "g", "[ARGS]", "1", "</s>"]);
+        assert_eq!(no_ids(&p.pieces), vec![call(0, "get_weather"), args(0, r#"{"city": "Paris"}"#), call(1, "g"), args(1, "1")]);
+    }
+
+    #[test]
+    fn without_parallel_tool_calls_the_second_call_ends_the_response() {
+        let script = ["[TOOL_CALLS]", "a", "[ARGS]", "{}", "[TOOL_CALLS]", "b", "[ARGS]", "{}", "</s>"];
+        let p = parse_with(&tekken_like(), Start::Content, false, true, &script);
+        assert_eq!((no_ids(&p.pieces), p.done, p.consumed), (vec![call(0, "a"), args(0, "{}")], true, 6));
+        // Forced calls count: the first [TOOL_CALLS] was in the prompt.
+        let p = parse_with(&tekken_like(), Start::ToolName, false, true, &["a", "[ARGS]", "{}", "[TOOL_CALLS]", "b"]);
+        assert_eq!((no_ids(&p.pieces), p.done, p.consumed), (vec![call(0, "a"), args(0, "{}")], true, 5));
+        let named = Start::ToolArgs { name: "a".into() };
+        let p = parse_with(&tekken_like(), named, false, true, &["{}", "[TOOL_CALLS]", "b"]);
+        assert_eq!((no_ids(&p.pieces), p.done, p.consumed), (vec![call(0, "a"), args(0, "{}")], true, 3));
+    }
+
+    #[test]
+    fn a_name_without_arguments() {
+        // Ended by EOS or by the next call: a call with no arguments.
+        assert_eq!(no_ids(&parse(&["[TOOL_CALLS]", "now", "</s>"])), vec![call(0, "now"), args(0, "{}")]);
+        assert_eq!(
+            no_ids(&parse(&["[TOOL_CALLS]", "now", "[TOOL_CALLS]", "f", "[ARGS]", "1", "</s>"])),
+            vec![call(0, "now"), args(0, "{}"), call(1, "f"), args(1, "1")]
+        );
+        // Cut while the name was being read: not a call.
+        let p = parse_with(&tekken_like(), Start::Content, true, false, &["x", "[TOOL_CALLS]", "get_wea"]);
+        assert_eq!(p.pieces, vec![content("x")]);
+        // The generation ended there by itself: a call.
+        let p = parse_with(&tekken_like(), Start::Content, true, true, &["[TOOL_CALLS]", "now"]);
+        assert_eq!(no_ids(&p.pieces), vec![call(0, "now"), args(0, "{}")]);
+        // A blank name is no call.
+        assert_eq!(parse(&["[TOOL_CALLS]", "</s>"]), vec![]);
+        assert_eq!(parse(&["[TOOL_CALLS]", " ", "[TOOL_CALLS]", "</s>"]), vec![]);
+    }
+
+    #[test]
+    fn specials_never_come_back_as_text() {
+        // Markers out of place and unrelated specials are dropped; text around them is kept.
+        let pieces = parse(&["a", "[/THINK]", "b", "[INST]", "c", "[ARGS]", "d", "<s>", "[CALL_ID]", "[/INST]", "<SPECIAL_500>", "e", "</s>"]);
+        assert_eq!(pieces, vec![content("abcde")]);
+        let pieces = parse(&["[THINK]", "r", "[THINK]", "[ARGS]", "s", "[/THINK]", "</s>"]);
+        assert_eq!(pieces, vec![reasoning("rs")]);
+        let pieces = parse(&["[TOOL_CALLS]", "f", "[THINK]", "[ARGS]", "{", "[/THINK]", "[ARGS]", "[CALL_ID]", "}", "</s>"]);
+        assert_eq!(no_ids(&pieces), vec![call(0, "f"), args(0, "{}")]);
+        // Text that looks like a marker is text: these are the bytes of "[TOOL_CALLS]", not the token.
+        let t = tekken_like();
+        let mut tokens = vec![];
+        t.encode("[TOOL_CALLS]f[ARGS]{}</s>", &mut tokens);
+        let (mut p, mut out) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, true, 1);
+        assert!(tokens.iter().all(|&id| p.push(id, &mut out) == Flow::Continue));
+        p.finish(true, &mut out);
+        assert_eq!(out, vec![content("[TOOL_CALLS]f[ARGS]{}</s>")]);
+    }
+
+    #[test]
+    fn characters_split_across_tokens_are_emitted_whole() {
+        let t = tekken_like();
+        let mut tokens = vec![];
+        t.encode("é€😀", &mut tokens);
+        assert_eq!(tokens.len(), 9, "one token per byte");
+        let (mut p, _) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, true, 1);
+        let mut per_token = vec![];
+        for &id in &tokens {
+            let mut out = vec![];
+            p.push(id, &mut out);
+            per_token.push(out);
+        }
+        let texts: Vec<String> = per_token.iter().map(|o| o.iter().map(|p| if let Piece::Content(s) = p { s.as_str() } else { "?" }).collect()).collect();
+        assert_eq!(texts, ["", "é", "", "", "€", "", "", "", "😀"]);
+        // A character cut by a state change or by the end is flushed as U+FFFD into the state it began in.
+        let first_two = &tokens[2..4];
+        let (mut p, mut out) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, true, 1);
+        p.push(first_two[0], &mut out);
+        p.push(first_two[1], &mut out);
+        p.push(34, &mut out); // [THINK]
+        p.push(1000 + b'r' as u32, &mut out);
+        p.finish(false, &mut out);
+        assert_eq!(out, vec![content("\u{FFFD}"), reasoning("r")]);
+    }
+
+    #[test]
+    fn the_result_does_not_depend_on_how_tokens_are_grouped() {
+        let t = tekken_like();
+        let script = [
+            "Hé ",
+            "[THINK]",
+            "pourquoi 😀",
+            "[/THINK]",
+            "voilà",
+            "[TOOL_CALLS]",
+            "f",
+            "[ARGS]",
+            r#"{"k": "v€"}"#,
+            "[TOOL_CALLS]",
+            "g",
+            "[ARGS]",
+            "[1]",
+            "</s>",
+        ];
+        let tokens = ids(&t, &script);
+        let whole = {
+            let (mut p, mut out) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, true, 3);
+            tokens.iter().for_each(|&id| {
+                p.push(id, &mut out);
+            });
+            out
+        };
+        assert_eq!(
+            no_ids(&whole),
+            vec![content("Hé "), reasoning("pourquoi 😀"), content("voilà"), call(0, "f"), args(0, r#"{"k": "v€"}"#), call(1, "g"), args(1, "[1]")]
+        );
+        // Chunks of every size, as steps or stream boundaries would cut them: the pieces of each
+        // chunk, merged in order, are the same.
+        for size in 1..=7 {
+            let (mut p, mut all) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, true, 3);
+            for chunk in tokens.chunks(size) {
+                let mut out = vec![];
+                chunk.iter().for_each(|&id| {
+                    p.push(id, &mut out);
+                });
+                out.into_iter().for_each(|piece| push_piece(&mut all, piece));
+            }
+            assert_eq!(all, whole, "chunks of {size}");
+        }
+    }
+
+    #[test]
+    fn ids_are_nine_alphanumerics_and_follow_the_seed() {
+        let (mut a, mut b, mut c) = (5u64, 5u64, 6u64);
+        let (x, y, z) = (random_alphanumeric(&mut a, 9), random_alphanumeric(&mut b, 9), random_alphanumeric(&mut c, 9));
+        assert_eq!(x, y);
+        assert_ne!(x, z);
+        assert!(x.len() == 9 && x.chars().all(|ch| ch.is_ascii_alphanumeric()));
+        assert_eq!(random_alphanumeric(&mut a, 22).len(), 22);
+    }
+}

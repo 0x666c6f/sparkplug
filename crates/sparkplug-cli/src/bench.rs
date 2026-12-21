@@ -29,7 +29,7 @@ fn ms(us: u64) -> f64 {
 
 pub fn decode(a: BenchArgs) -> Result<u8> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench needs an artifact or --url"))?;
-    let pool = PoolArgs { slots: 1, checkpoint_budget: 256 << 20, turn_keep: 8, queue_capacity: 1, max_prefill_rows: 8192, max_concurrency: 1, profile: false };
+    let pool = PoolArgs::single(false);
     let mut m = model::open(&artifact, &a.engine, &pool)?;
     let text = a.prompt.clone().unwrap_or_else(|| BENCH_PROMPT.to_string());
     let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
@@ -178,7 +178,7 @@ pub fn decode(a: BenchArgs) -> Result<u8> {
 pub fn parity(mut a: BenchArgs) -> Result<u8> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench --suite parity needs an artifact"))?;
     a.engine.backend = crate::cli::BackendChoice::Shadow;
-    let pool = PoolArgs { slots: 1, checkpoint_budget: 256 << 20, turn_keep: 8, queue_capacity: 1, max_prefill_rows: 8192, max_concurrency: 1, profile: false };
+    let pool = PoolArgs::single(false);
     let m = model::open(&artifact, &a.engine, &pool)?;
     let handle = m.parity.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "the shadow backend did not open"))?;
     let text = a.prompt.clone().unwrap_or_else(|| "The quick brown fox".to_string());
@@ -246,7 +246,7 @@ pub fn parity(mut a: BenchArgs) -> Result<u8> {
 #[cfg(feature = "cuda")]
 pub fn kernels(a: BenchArgs) -> Result<u8> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench --suite kernels needs an artifact"))?;
-    let pool = PoolArgs { slots: 1, checkpoint_budget: 256 << 20, turn_keep: 8, queue_capacity: 1, max_prefill_rows: 8192, max_concurrency: 1, profile: true };
+    let pool = PoolArgs::single(true);
     let m = model::open(&artifact, &a.engine, &pool)?;
     let profile = m.profile.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "bench --suite kernels measures the CUDA backend"))?;
     let text = a.prompt.clone().unwrap_or_else(|| BENCH_PROMPT.to_string());

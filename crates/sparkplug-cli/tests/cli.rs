@@ -83,6 +83,18 @@ fn usage_errors_exit_2() {
     assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "out.bin"])), 2, "output must end in .splug");
     assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "x.splug", "--recipe", "fp64"])), 2);
     assert_eq!(code(&run(&["run", s(&f.artifact), "-p", "x", "--config", "sparkplug.toml"])), 2);
+    // The serve flags of the M3 contract are checked before the artifact is opened.
+    for bad in [
+        &["--anchor-interval", "100"][..],
+        &["--fork-threshold", "1.5"],
+        &["--default-reasoning-effort", "medium"],
+        &["--reasoning-field", "thoughts"],
+        &["--stream-granularity", "byte"],
+    ] {
+        let mut args = vec!["serve", s(&f.artifact)];
+        args.extend_from_slice(bad);
+        assert_eq!(code(&run(&args)), 2, "{bad:?}");
+    }
 }
 
 #[test]

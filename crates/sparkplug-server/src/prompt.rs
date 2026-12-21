@@ -1,0 +1,423 @@
+//! From a validated request to the engine's prompt (API_AND_CLI.md §6.4): the conversation is
+//! laid out by the Tekken v15 template of [`crate::template`] — the renderer the T-TOK golden
+//! corpus holds to `mistral_common` — and tokenised with the served tokenizer. What the server
+//! adds is its own: the default reasoning effort (`--default-reasoning-effort`), the state the
+//! output parser starts in (§6.5), and the §6.9 error of a request the template refuses.
+use sparkplug_core::ids::TokenId;
+use sparkplug_core::{ChatDialect, Tokenizer};
+
+use crate::errors::ApiError;
+use crate::schema::{template_error, ReasoningEffort};
+use crate::template::{self, Chunk, Content, ErrorKind, Message, MistralV15, Rendered, Segment, SettingsBuilder, TemplateError, ToolChoice};
+
+/// The control tokens the output parser reacts to (§6.5), by id. A tokenizer may lack some of
+/// them: the tiny fixture has no `[CALL_ID]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Specials {
+    pub eos: TokenId,
+    /// `[THINK]` and `[/THINK]`.
+    pub think: Option<(TokenId, TokenId)>,
+    pub tool_calls: Option<TokenId>,
+    pub args: Option<TokenId>,
+    pub call_id: Option<TokenId>,
+}
+
+impl Specials {
+    /// Looks the markers up in `t`; `eos` is the architecture's when the tokenizer does not name it.
+    pub fn of(t: &dyn Tokenizer, eos: TokenId) -> Specials {
+        Specials {
+            eos: t.special("</s>").unwrap_or(eos),
+            think: t.special("[THINK]").zip(t.special("[/THINK]")),
+            tool_calls: t.special("[TOOL_CALLS]"),
+            args: t.special("[ARGS]"),
+            call_id: t.special("[CALL_ID]"),
+        }
+    }
+}
+
+/// The control tokens of the dialect: the ones the template writes and the ones the model answers with.
+pub const CONTROL_TOKENS: [&str; 19] = [
+    "<unk>",
+    "<s>",
+    "</s>",
+    "[INST]",
+    "[/INST]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "<pad>",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[ARGS]",
+    "[CALL_ID]",
+    "[THINK]",
+    "[/THINK]",
+    "[MODEL_SETTINGS]",
+    "[/MODEL_SETTINGS]",
+];
+
+/// The name of a control token, for log-probability entries (a special token has no bytes).
+pub fn control_token_name(t: &dyn Tokenizer, id: TokenId) -> Option<&'static str> {
+    CONTROL_TOKENS.into_iter().find(|name| t.special(name) == Some(id))
+}
+
+/// Where the model's output begins: the state the output parser starts in (§6.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    Content,
+    /// The prompt ends inside an open `[THINK]` block (a prefix message).
+    Reasoning,
+    /// `tool_choice: "required"`: the prompt ends with `[TOOL_CALLS]`.
+    ToolName,
+    /// A named `tool_choice`: the prompt ends with `[TOOL_CALLS] T(name) [ARGS]`.
+    ToolArgs {
+        name: String,
+    },
+}
+
+impl Start {
+    /// Read off the laid-out prompt: the last control token says what the model is in the middle of.
+    pub fn of(rendered: &Rendered) -> Start {
+        let segments = &rendered.segments;
+        let Some(last) = segments.iter().rposition(|s| matches!(s, Segment::Special(_))) else { return Start::Content };
+        match &segments[last] {
+            Segment::Special("[THINK]") => Start::Reasoning,
+            Segment::Special("[TOOL_CALLS]") => Start::ToolName,
+            Segment::Special("[ARGS]") => match last.checked_sub(1).map(|before| &segments[before]) {
+                Some(Segment::Text(name)) => Start::ToolArgs { name: name.clone() },
+                _ => Start::ToolArgs { name: String::new() },
+            },
+            _ => Start::Content,
+        }
+    }
+}
+
+/// A prompt ready for the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    /// BOS included.
+    pub tokens: Vec<TokenId>,
+    pub start: Start,
+}
+
+/// How the served model's prompts are laid out; fixed when the server starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renderer {
+    dialect: ChatDialect,
+    template: MistralV15,
+    /// The architecture's BOS, for a tokenizer that does not name `<s>` (raw dialect only).
+    bos: TokenId,
+    /// The effort of a request that names none; `None`: no effort is rendered for it.
+    default_effort: Option<ReasoningEffort>,
+}
+
+impl Renderer {
+    pub fn new(tokenizer: &dyn Tokenizer, dialect: ChatDialect, bos: TokenId, default_effort: Option<ReasoningEffort>) -> Renderer {
+        // An artifact does not carry its tokenizer's `model_settings_builder` (which efforts the
+        // model was trained with): a tokenizer that has the `[MODEL_SETTINGS]` markers is taken to
+        // have NemoChonk-Nano's, and one without them renders no settings at all.
+        let has_settings = tokenizer.special("[MODEL_SETTINGS]").is_some() && tokenizer.special("[/MODEL_SETTINGS]").is_some();
+        let settings = if has_settings { SettingsBuilder::nemochonk() } else { SettingsBuilder::none() };
+        // `reasoning_effort: "none"` is part of the API (§6.1): it leaves the effort out.
+        Renderer { dialect, template: MistralV15 { settings, effort_none: true }, bos, default_effort }
+    }
+
+    /// Lays `request` out and tokenises it. `effort` is the request's `reasoning_effort`; the
+    /// server's default stands in for an absent one.
+    pub fn render(&self, tokenizer: &dyn Tokenizer, request: &mut template::ChatRequest, effort: Option<ReasoningEffort>) -> Result<Prompt, ApiError> {
+        if self.dialect == ChatDialect::Raw {
+            return self.raw(tokenizer, request);
+        }
+        // The template would give a request without an effort the tokenizer's default; the server's
+        // default is the one that counts, so the effort is always spelled out.
+        let effort = effort.or(self.default_effort).unwrap_or(ReasoningEffort::None);
+        request.reasoning_effort = Some(effort.as_str().to_owned());
+        let rendered = self.template.render(request).map_err(render_error)?;
+        let tokens = rendered.tokens(tokenizer).map_err(render_error)?;
+        Ok(Prompt { tokens, start: Start::of(&rendered) })
+    }
+
+    /// `ChatDialect::Raw`: `<s>` and the messages' text, one after the other.
+    fn raw(&self, tokenizer: &dyn Tokenizer, request: &template::ChatRequest) -> Result<Prompt, ApiError> {
+        if request.tools.as_ref().is_some_and(|t| !t.is_empty()) && request.tool_choice != ToolChoice::None {
+            return Err(ApiError::unsupported_parameter("tools", "this model has no chat template for tools"));
+        }
+        let mut text = String::new();
+        let mut add = |content: &Content| match content {
+            Content::Text(s) => text.push_str(s),
+            Content::Chunks(chunks) => chunks.iter().for_each(|c| match c {
+                Chunk::Text(s) | Chunk::Think { thinking: s, .. } => text.push_str(s),
+            }),
+        };
+        for m in &request.messages {
+            match m {
+                Message::System { content } | Message::User { content } | Message::Tool { content, .. } => add(content),
+                Message::Assistant { content, .. } => content.iter().for_each(&mut add),
+            }
+        }
+        let mut tokens = vec![tokenizer.special("<s>").unwrap_or(self.bos)];
+        tokenizer.encode(&text, &mut tokens);
+        Ok(Prompt { tokens, start: Start::Content })
+    }
+}
+
+/// A request the template refuses to lay out: its tools, or — everything else it checks at that
+/// point — its conversation.
+fn render_error(e: TemplateError) -> ApiError {
+    let param = match e.kind {
+        ErrorKind::InvalidTool | ErrorKind::InvalidToolSchema => "tools",
+        _ => "messages",
+    };
+    template_error(param, e)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use sparkplug_core::ByteTokenizer;
+
+    use super::*;
+    use crate::schema::{ChatRequest, Limits};
+
+    /// The special tokens of Tekken v15 at their real ids (§6.4); bytes are tokens from 1000 on.
+    pub(crate) fn tekken_like() -> ByteTokenizer {
+        let mut specials: Vec<String> = (0..1000).map(|i| format!("<SPECIAL_{i}>")).collect();
+        for (id, name) in [
+            (0, "<unk>"),
+            (1, "<s>"),
+            (2, "</s>"),
+            (3, "[INST]"),
+            (4, "[/INST]"),
+            (5, "[AVAILABLE_TOOLS]"),
+            (6, "[/AVAILABLE_TOOLS]"),
+            (7, "[TOOL_RESULTS]"),
+            (8, "[/TOOL_RESULTS]"),
+            (9, "[TOOL_CALLS]"),
+            (17, "[SYSTEM_PROMPT]"),
+            (18, "[/SYSTEM_PROMPT]"),
+            (32, "[ARGS]"),
+            (33, "[CALL_ID]"),
+            (34, "[THINK]"),
+            (35, "[/THINK]"),
+            (36, "[MODEL_SETTINGS]"),
+            (37, "[/MODEL_SETTINGS]"),
+        ] {
+            specials[id] = name.to_string();
+        }
+        ByteTokenizer { n_special: 1000, specials }
+    }
+
+    /// The tiny fixture's specials: no `[CALL_ID]`, no `[MODEL_SETTINGS]`, other ids.
+    pub(crate) fn fixture_like() -> ByteTokenizer {
+        let names = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "[AVAILABLE_TOOLS]",
+            "[/AVAILABLE_TOOLS]",
+            "[TOOL_RESULTS]",
+            "[/TOOL_RESULTS]",
+            "[TOOL_CALLS]",
+            "<pad>",
+            "[SYSTEM_PROMPT]",
+            "[/SYSTEM_PROMPT]",
+            "[THINK]",
+            "[/THINK]",
+            "[ARGS]",
+        ];
+        ByteTokenizer { n_special: 16, specials: names.iter().map(|s| s.to_string()).collect() }
+    }
+
+    fn request(body: &str) -> ChatRequest {
+        let served = vec!["m".to_string()];
+        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict: false, vocab_size: 1256 }).unwrap()
+    }
+
+    /// Token ids as text, control tokens by name.
+    fn show(t: &ByteTokenizer, tokens: &[TokenId]) -> String {
+        let mut out = String::new();
+        let mut bytes = vec![];
+        for &id in tokens {
+            if t.is_special(id) {
+                out.push_str(&String::from_utf8(std::mem::take(&mut bytes)).unwrap());
+                out.push_str(&t.specials[id as usize]);
+            } else {
+                bytes.extend(t.token_bytes(id));
+            }
+        }
+        out.push_str(&String::from_utf8(bytes).unwrap());
+        out
+    }
+
+    fn render_with(t: &ByteTokenizer, default: Option<ReasoningEffort>, body: &str) -> Result<(String, Start), ApiError> {
+        let mut req = request(body);
+        let prompt = Renderer::new(t, ChatDialect::MistralV15, 1, default).render(t, &mut req.prompt, req.reasoning_effort)?;
+        Ok((show(t, &prompt.tokens), prompt.start))
+    }
+
+    fn render(body: &str) -> (String, Start) {
+        render_with(&tekken_like(), Some(ReasoningEffort::High), body).unwrap()
+    }
+
+    fn refused(body: &str) -> (u16, &'static str, Option<String>) {
+        let e = render_with(&tekken_like(), Some(ReasoningEffort::High), body).unwrap_err();
+        (e.status.as_u16(), e.code, e.param)
+    }
+
+    const HIGH: &str = r#"[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]"#;
+    const TOOLS: &str = r#""tools": [{"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]"#;
+    const TOOLS_JSON: &str = r#"[{"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]"#;
+
+    #[test]
+    fn the_parser_markers_are_looked_up_by_name() {
+        let sp = Specials::of(&tekken_like(), 2);
+        assert_eq!((sp.eos, sp.think, sp.tool_calls, sp.args, sp.call_id), (2, Some((34, 35)), Some(9), Some(32), Some(33)));
+        let sp = Specials::of(&fixture_like(), 2);
+        assert_eq!((sp.eos, sp.think, sp.tool_calls, sp.args, sp.call_id), (2, Some((13, 14)), Some(9), Some(15), None));
+        // A tokenizer without names: the architecture's EOS, and nothing to parse.
+        let sp = Specials::of(&ByteTokenizer { n_special: 3, specials: vec![] }, 2);
+        assert_eq!(sp, Specials { eos: 2, think: None, tool_calls: None, args: None, call_id: None });
+
+        let t = tekken_like();
+        assert_eq!(control_token_name(&t, 9), Some("[TOOL_CALLS]"));
+        assert_eq!(control_token_name(&t, 35), Some("[/THINK]"));
+        assert_eq!(control_token_name(&t, 2), Some("</s>"));
+        assert_eq!(control_token_name(&t, 500), None, "a reserved special token has no name here");
+        assert_eq!(control_token_name(&t, 1000 + u32::from(b'a')), None);
+        for name in CONTROL_TOKENS {
+            if let Some(id) = t.special(name) {
+                assert_eq!(control_token_name(&t, id), Some(name));
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_effort_is_the_servers() {
+        let ask = r#"{"model": "m", "messages": [{"role": "user", "content": "hi"}]}"#;
+        let with = |effort: &str| ask.replace("\"messages\"", &format!("\"reasoning_effort\": \"{effort}\", \"messages\""));
+        let t = tekken_like();
+        let text = |default, body: &str| render_with(&t, default, body).unwrap().0;
+        assert_eq!(text(Some(ReasoningEffort::High), ask), format!("<s>{HIGH}[INST]hi[/INST]"));
+        assert_eq!(text(Some(ReasoningEffort::Low), ask), "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST]");
+        // No default: a request that names no effort gets no settings.
+        assert_eq!(text(None, ask), "<s>[INST]hi[/INST]");
+        assert_eq!(text(Some(ReasoningEffort::None), ask), "<s>[INST]hi[/INST]");
+        // The request's effort wins, and "none" leaves the block out.
+        assert_eq!(text(Some(ReasoningEffort::High), &with("max")), "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]hi[/INST]");
+        assert_eq!(text(None, &with("high")), format!("<s>{HIGH}[INST]hi[/INST]"));
+        assert_eq!(text(Some(ReasoningEffort::High), &with("none")), "<s>[INST]hi[/INST]");
+        // A tokenizer without the markers has no settings to render, whatever is asked.
+        let fixture = fixture_like();
+        assert_eq!(render_with(&fixture, Some(ReasoningEffort::High), &with("max")).unwrap().0, "<s>[INST]hi[/INST]");
+    }
+
+    #[test]
+    fn the_parser_starts_where_the_prompt_ends() {
+        let ask = |rest: &str| format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "q"}}{rest}"#);
+        let (text, start) = render(&ask("]}"));
+        assert_eq!((text, start), (format!("<s>{HIGH}[INST]q[/INST]"), Start::Content));
+        // A prefix is continued: no </s>, trailing spaces gone.
+        let (text, start) = render(&ask(r#", {"role": "assistant", "content": "The answer is  ", "prefix": true}]}"#));
+        assert_eq!((text, start), (format!("<s>{HIGH}[INST]q[/INST]The answer is"), Start::Content));
+        // An open reasoning block is continued as reasoning; a closed one as content.
+        let open = r#", {"role": "assistant", "prefix": true, "content": [{"type": "thinking", "thinking": "Let me", "closed": false}]}]}"#;
+        assert_eq!(render(&ask(open)), (format!("<s>{HIGH}[INST]q[/INST][THINK]Let me"), Start::Reasoning));
+        let closed = r#", {"role": "assistant", "prefix": true, "content": [{"type": "thinking", "thinking": "Done."}, {"type": "text", "text": "So"}]}]}"#;
+        assert_eq!(render(&ask(closed)), (format!("<s>{HIGH}[INST]q[/INST][THINK]Done.[/THINK]So"), Start::Content));
+        // Forced tool choices are prompt prefixes.
+        let tools = format!("<s>[AVAILABLE_TOOLS]{TOOLS_JSON}[/AVAILABLE_TOOLS]{HIGH}[INST]q[/INST]");
+        assert_eq!(render(&ask(&format!("], {TOOLS}}}"))), (tools.clone(), Start::Content));
+        assert_eq!(render(&ask(&format!(r#"], {TOOLS}, "tool_choice": "required"}}"#))), (format!("{tools}[TOOL_CALLS]"), Start::ToolName));
+        let named = format!(r#"], {TOOLS}, "tool_choice": {{"type": "function", "function": {{"name": "get_weather"}}}}}}"#);
+        assert_eq!(render(&ask(&named)), (format!("{tools}[TOOL_CALLS]get_weather[ARGS]"), Start::ToolArgs { name: "get_weather".into() }));
+        // "none" hides the tools.
+        assert_eq!(render(&ask(&format!(r#"], {TOOLS}, "tool_choice": "none"}}"#))), (format!("<s>{HIGH}[INST]q[/INST]"), Start::Content));
+        // A tool call forced after an open reasoning block ends the reasoning.
+        let both = format!(r#"{}, {TOOLS}, "tool_choice": "required"}}"#, open.trim_end_matches('}'));
+        assert_eq!(render(&ask(&both)).1, Start::ToolName);
+    }
+
+    #[test]
+    fn a_whole_conversation_on_the_fixture_tokenizer() {
+        let body = r#"{"model": "m", "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": [{"type": "text", "text": "Weather in "}, {"type": "text", "text": "Paris?"}]},
+            {"role": "assistant", "reasoning": "I need the tool.", "content": "", "tool_calls": [
+                {"id": "a1B2c3D4e", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]},
+            {"role": "tool", "tool_call_id": "a1B2c3D4e", "content": "18°C"},
+            {"role": "user", "content": "Thanks"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}]}"#;
+        let (text, start) = render_with(&fixture_like(), Some(ReasoningEffort::High), body).unwrap();
+        assert_eq!(
+            text,
+            "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT]\
+             [AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS]\
+             [INST]Weather in Paris?[/INST][THINK]I need the tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>\
+             [TOOL_RESULTS]18°C[/TOOL_RESULTS][INST]Thanks[/INST]"
+        );
+        assert_eq!(start, Start::Content);
+    }
+
+    #[test]
+    fn what_the_template_refuses_is_an_invalid_value_of_its_field() {
+        let invalid = |param: &str| (400, "invalid_value", Some(param.to_owned()));
+        // A finished assistant turn cannot be continued.
+        assert_eq!(refused(r#"{"model": "m", "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]}"#), invalid("messages"));
+        // A reasoning part in a system message (§6.4).
+        assert_eq!(
+            refused(
+                r#"{"model": "m", "messages": [{"role": "system", "content": [{"type": "thinking", "thinking": "x"}]}, {"role": "user", "content": "q"}]}"#
+            ),
+            invalid("messages")
+        );
+        // A tool result without its call.
+        assert_eq!(
+            refused(r#"{"model": "m", "messages": [{"role": "user", "content": "q"}, {"role": "tool", "tool_call_id": "a1B2c3D4e", "content": "r"}]}"#),
+            invalid("messages")
+        );
+        // Tools: a name the reference refuses, parameters that are no JSON Schema.
+        let tool = |function: &str| {
+            format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "q"}}], "tools": [{{"type": "function", "function": {function}}}]}}"#)
+        };
+        assert_eq!(refused(&tool(r#"{"name": "not a name"}"#)), invalid("tools"));
+        assert_eq!(refused(&tool(r#"{"name": "f", "parameters": {"type": "no-such-type"}}"#)), invalid("tools"));
+        // Hidden tools are still checked.
+        let hidden = tool(r#"{"name": "not a name"}"#).replace("\"tools\"", "\"tool_choice\": \"none\", \"tools\"");
+        assert_eq!(refused(&hidden), invalid("tools"));
+    }
+
+    #[test]
+    fn a_tokenizer_without_the_control_tokens_cannot_render_what_needs_them() {
+        let names = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]"];
+        let bare = ByteTokenizer { n_special: 5, specials: names.iter().map(|s| s.to_string()).collect() };
+        let plain = r#"{"model": "m", "messages": [{"role": "user", "content": "hi"}]}"#;
+        assert_eq!(render_with(&bare, Some(ReasoningEffort::High), plain).unwrap().0, "<s>[INST]hi[/INST]");
+        let system = r#"{"model": "m", "messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "hi"}]}"#;
+        let e = render_with(&bare, None, system).unwrap_err();
+        assert_eq!((e.status.as_u16(), e.code, e.param.as_deref()), (400, "unsupported_parameter", None));
+        assert!(e.message.contains("[SYSTEM_PROMPT]"), "{}", e.message);
+    }
+
+    #[test]
+    fn the_raw_dialect_is_bos_and_text() {
+        let t = fixture_like();
+        let raw = Renderer::new(&t, ChatDialect::Raw, 1, Some(ReasoningEffort::High));
+        let mut req = request(
+            r#"{"model": "m", "messages": [{"role": "system", "content": "S. "}, {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+                {"role": "assistant", "content": " c", "prefix": true}]}"#,
+        );
+        let prompt = raw.render(&t, &mut req.prompt, None).unwrap();
+        assert_eq!((show(&t, &prompt.tokens), prompt.start), ("<s>S. ab c".to_string(), Start::Content));
+        let mut tools =
+            request(r#"{"model": "m", "messages": [{"role": "user", "content": "q"}], "tools": [{"type": "function", "function": {"name": "f"}}]}"#);
+        let e = raw.render(&t, &mut tools.prompt, None).unwrap_err();
+        assert_eq!((e.code, e.param.as_deref()), ("unsupported_parameter", Some("tools")));
+        // A tokenizer that does not name <s>: the architecture's BOS.
+        let nameless = ByteTokenizer { n_special: 3, specials: vec![] };
+        let mut req = request(r#"{"model": "m", "messages": [{"role": "user", "content": "a"}]}"#);
+        assert_eq!(Renderer::new(&nameless, ChatDialect::Raw, 1, None).render(&nameless, &mut req.prompt, None).unwrap().tokens, vec![1, 3 + u32::from(b'a')]);
+    }
+}

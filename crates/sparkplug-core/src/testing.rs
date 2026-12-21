@@ -1,12 +1,14 @@
 //! Adapters for tests at seam S1: they wrap a real adapter, delegate every call, and let a test
 //! observe it or interfere with it (pause at a call, inject a fault) without reaching inside the
 //! engine.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::*;
+use crate::engine::{Event, Generation};
 use crate::error::{BackendError, StateError};
-use crate::ids::{Position, SlotId, TokenId};
+use crate::ids::{Position, RequestId, SlotId, TokenId};
 use crate::reference::ReferenceBackend;
 use crate::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
 use crate::weights::HostRegion;
@@ -271,4 +273,25 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
         self.inner.lock().unwrap().checkpoints(slot)
     }
+}
+
+/// The feeding end of a [`Generation`] that no engine runs: a test of a layer above seam S1 (the
+/// HTTP server) scripts the events its consumer receives, and sees whether it cancelled.
+pub struct ScriptedGeneration {
+    pub events: tokio::sync::mpsc::Sender<Event>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ScriptedGeneration {
+    /// Whether the consumer cancelled the generation or dropped its handle.
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+/// A generation and the end that feeds it, with room for `capacity` undelivered events.
+pub fn scripted_generation(id: u64, capacity: usize) -> (Generation, ScriptedGeneration) {
+    let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+    let cancel = Arc::new(AtomicBool::new(false));
+    (Generation { id: RequestId(id), events: rx, cancel: cancel.clone() }, ScriptedGeneration { events: tx, cancel })
 }
