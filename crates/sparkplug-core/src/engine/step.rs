@@ -30,6 +30,7 @@ use super::*;
 use crate::arch::{BoundArch, ControlAddrs, Drafter, FirstToken, HeadMode, Limits, PrefillRows, ProgramOutputs, ScratchMap, StepPart, StepShape};
 use crate::backend::{Backend, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
+use crate::profile::ResolvedProfile;
 use crate::sampler::{sample_logits, verify_commit, GraphSampler, History, HostSampler, LogitRows, Sampler, SamplerSite};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
@@ -51,6 +52,8 @@ struct Runner {
     /// Requests active at once: `min(max_concurrency, slots)`.
     cap: usize,
     lossy: bool,
+    /// The runtime profile this engine runs (ADR-011): fixed for its life, on every request record.
+    runtime_profile: ResolvedProfile,
     /// KV arena bytes per committed position (all layers, rows + keys).
     kv_per_pos: u64,
     /// The request whose step control block and slot record are in control memory.
@@ -68,8 +71,8 @@ struct Runner {
     _weights: Arc<dyn WeightStore>,
 }
 
-pub(crate) fn engine_thread(cfg: EngineConfig, parts: EngineParts, sh: Arc<Shared>, ready: Sender<Result<(), EngineError>>) {
-    let mut runner = match Runner::start(cfg, parts) {
+pub(crate) fn engine_thread(cfg: EngineConfig, parts: EngineParts, runtime_profile: ResolvedProfile, sh: Arc<Shared>, ready: Sender<Result<(), EngineError>>) {
+    let mut runner = match Runner::start(cfg, parts, runtime_profile) {
         Ok(r) => r,
         Err(e) => {
             sh.set_health(Health::Failed);
@@ -283,7 +286,7 @@ impl Active {
 }
 
 impl Runner {
-    fn start(cfg: EngineConfig, parts: EngineParts) -> Result<Runner, EngineError> {
+    fn start(cfg: EngineConfig, parts: EngineParts, runtime_profile: ResolvedProfile) -> Result<Runner, EngineError> {
         let EngineParts { arch, weights, mut backend, pool } = parts;
         let geom = arch.state_geometry();
         if pool.geometry() != &geom {
@@ -318,6 +321,7 @@ impl Runner {
             capacity: cfg.max_context.min(spec.max_context) as Position,
             cap,
             lossy: cfg.is_lossy(),
+            runtime_profile,
             kv_per_pos: geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64,
             resident: None,
             cfg,
@@ -821,6 +825,7 @@ impl Runner {
             request: a.q.id.0,
             slot: a.slot,
             mode: a.mode(self.lossy),
+            runtime_profile: self.runtime_profile,
             k_requested: a.k_requested,
             k_effective_max: a.tr.k_max,
             max_batch: a.tr.max_batch,

@@ -307,6 +307,10 @@ pub struct TargetInfo {
     pub recipe: Option<String>,
     pub url: Option<String>,
     pub model: Option<String>,
+    /// The runtime profile the engine runs (ADR-011), and the one that was asked of it. `None`
+    /// for a server that does not say.
+    pub runtime_profile: Option<String>,
+    pub runtime_profile_requested: Option<String>,
     /// Whether a speed measured on this target is a number a gate can judge.
     pub judged: bool,
 }
@@ -317,16 +321,23 @@ impl TargetInfo {
         (!self.judged).then_some(Why::Backend)
     }
 
+    /// The target as a headline names it. The runtime profile follows the backend, so that a
+    /// `moe` number is never read as a `dense` one (ADR-011).
     pub fn describe(&self) -> String {
-        match (&self.url, &self.model) {
+        let target = match (&self.url, &self.model) {
             (Some(u), Some(m)) => format!("{u} (model {m}) · backend {}", self.backend),
             (Some(u), None) => format!("{u} · backend {}", self.backend),
             _ => format!("backend {}", self.backend),
+        };
+        match &self.runtime_profile {
+            Some(profile) => format!("{target} · profile {profile}"),
+            None => target,
         }
     }
 
     fn to_json(&self) -> Value {
-        json!({"kind": self.kind, "backend": self.backend, "residency": self.residency, "url": self.url, "model": self.model, "judged": self.judged})
+        json!({"kind": self.kind, "backend": self.backend, "residency": self.residency, "url": self.url, "model": self.model, "judged": self.judged,
+               "runtime_profile": self.runtime_profile, "runtime_profile_requested": self.runtime_profile_requested})
     }
 }
 
@@ -495,6 +506,8 @@ pub fn build(run: &Run, sections: &[Section]) -> Value {
     r.insert("artifact".into(), json!({"path": target.artifact_path, "uuid": target.artifact_uuid, "arch": target.arch, "recipe": target.recipe}));
     r.insert("backend".into(), json!(target.backend));
     r.insert("residency".into(), json!(target.residency));
+    r.insert("runtime_profile".into(), json!(target.runtime_profile));
+    r.insert("runtime_profile_requested".into(), json!(target.runtime_profile_requested));
     r.insert("mode".into(), json!(common_mode(sections)));
     r.insert("k".into(), json!(common_k(sections)));
     r.insert("config".into(), run.config.clone());
@@ -529,6 +542,9 @@ pub fn markdown(report: &Value, sections: &[Section], comparison: Option<&Compar
     };
     head.push(vec!["target".into(), target]);
     head.push(vec!["backend".into(), format!("{} · residency {}", s(&report["backend"]), s(&report["residency"]))]);
+    if let Some(profile) = report["runtime_profile"].as_str() {
+        head.push(vec!["runtime profile".into(), format!("{profile} (requested {})", s(&report["runtime_profile_requested"]))]);
+    }
     let a = &report["artifact"];
     if a["uuid"].is_string() || a["path"].is_string() {
         head.push(vec!["artifact".into(), format!("{} · uuid {} · {} · {}", s(&a["path"]), s(&a["uuid"]), s(&a["arch"]), s(&a["recipe"]))]);
@@ -645,6 +661,10 @@ pub fn compare(old: &Value, new: &Value, against: &str) -> Comparison {
     };
     for key in ["suite", "mode", "k", "backend", "residency"] {
         differ(key, &old[key], &new[key]);
+    }
+    // A report that names no runtime profile (one saved before ADR-011) has none to hold against this one.
+    if old.get("runtime_profile").is_some() {
+        differ("runtime_profile", &old["runtime_profile"], &new["runtime_profile"]);
     }
     differ("artifact.uuid", &old["artifact"]["uuid"], &new["artifact"]["uuid"]);
     differ("target.kind", &old["target"]["kind"], &new["target"]["kind"]);
@@ -813,6 +833,32 @@ mod tests {
         assert!(c.comparable);
         assert_eq!(c.json["deltas"]["decode.warm.decode_tok_s"]["delta_pct"], 23.0);
         assert!(!c.differences.iter().any(|d| d.starts_with("config.")), "no configuration to hold against: {:?}", c.differences);
+    }
+
+    #[test]
+    fn the_runtime_profile_is_on_the_headline_the_envelope_and_the_comparison() {
+        let of = |profile: &str, requested: &str| {
+            let mut s = section("decode", "lossless_k0", vec![]);
+            (s.target.runtime_profile, s.target.runtime_profile_requested) = (Some(profile.into()), Some(requested.into()));
+            s
+        };
+        // A target that says which profile it runs is named with it; one that does not is named as before.
+        assert_eq!(of("moe", "auto").target.describe(), "backend reference (CPU FP32) · profile moe");
+        assert_eq!(section("decode", "lossless_k0", vec![]).target.describe(), "backend reference (CPU FP32)");
+        let moe = build(&run("decode"), &[of("moe", "auto")]);
+        assert_eq!((moe["runtime_profile"].as_str(), moe["runtime_profile_requested"].as_str()), (Some("moe"), Some("auto")));
+        assert_eq!((moe["target"]["runtime_profile"].as_str(), moe["target"]["runtime_profile_requested"].as_str()), (Some("moe"), Some("auto")));
+        assert!(markdown(&moe, &[of("moe", "auto")], None).contains("| runtime profile | moe (requested auto) |"));
+        let silent = build(&run("decode"), &[section("decode", "lossless_k0", vec![])]);
+        assert!(silent["runtime_profile"].is_null() && !markdown(&silent, &[], None).contains("runtime profile"));
+        // Two profiles over one artifact are a control arm and its subject: a difference that is listed, and numbers that are compared.
+        let c = compare(&build(&run("decode"), &[of("dense", "dense")]), &moe, "dense.json");
+        assert!(c.comparable && c.differences.contains(&"runtime_profile: dense → moe".to_string()), "{:?}", c.differences);
+        assert!(compare(&silent, &moe, "url.json").differences.contains(&"runtime_profile: — → moe".to_string()));
+        // A report saved before ADR-011 names no profile to hold against this one.
+        let mut before = moe.clone();
+        before.as_object_mut().unwrap().remove("runtime_profile");
+        assert!(!compare(&before, &moe, "before.json").differences.iter().any(|d| d.starts_with("runtime_profile")));
     }
 
     #[test]

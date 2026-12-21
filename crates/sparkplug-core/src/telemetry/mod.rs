@@ -23,6 +23,8 @@ pub use jsonl::FlightRecorder;
 pub use meminfo::MemInfo;
 pub use ring::{Span, SpanKind, SpanRing, StepShapeWord};
 
+use crate::profile::{ProfileResolution, ResolvedProfile};
+
 /// Draft positions tracked by the MTP counters (K ≤ 2).
 pub const MTP_POSITIONS: usize = 2;
 
@@ -152,6 +154,8 @@ pub struct RequestRecord {
     pub request: u64,
     pub slot: u32,
     pub mode: Mode,
+    /// The runtime profile of the engine that served it (ADR-011).
+    pub runtime_profile: ResolvedProfile,
     pub k_requested: u8,
     /// The largest K any of its steps ran with (the MTP policy turns K off above B = 2).
     pub k_effective_max: u8,
@@ -194,12 +198,13 @@ impl RequestRecord {
         };
         let _ = write!(
             s,
-            "{{\"type\":\"request\",\"request\":{},\"slot\":{},\"mode\":\"{}\",\"k_requested\":{},\"k_effective_max\":{},\"max_batch\":{},\
+            "{{\"type\":\"request\",\"request\":{},\"slot\":{},\"mode\":\"{}\",\"runtime_profile\":\"{}\",\"k_requested\":{},\"k_effective_max\":{},\"max_batch\":{},\
              \"prompt_tokens\":{},\"cached_tokens\":{},\"shared_prefix\":{},\"cache\":\"{}\",\"queue_wait_us\":{},\"restore_us\":{},\
              \"prefill_us\":{},\"prefill_chunks\":[",
             self.request,
             self.slot,
             self.mode.name(),
+            self.runtime_profile.name(),
             self.k_requested,
             self.k_effective_max,
             self.max_batch,
@@ -317,6 +322,8 @@ pub struct Telemetry {
     epoch: Instant,
     epoch_unix_us: u64,
     enabled: bool,
+    /// The engine's runtime profile; `None` for telemetry that belongs to no engine.
+    runtime_profile: Option<ProfileResolution>,
     pub ring: SpanRing,
     pub queue_wait: Histogram,
     pub restore: Histogram,
@@ -378,6 +385,7 @@ impl Telemetry {
             epoch: Instant::now(),
             epoch_unix_us: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0),
             enabled: cfg.enabled,
+            runtime_profile: None,
             ring: SpanRing::new(if cfg.enabled { cfg.ring_capacity } else { 2 }),
             queue_wait: lat(),
             restore: lat(),
@@ -430,6 +438,18 @@ impl Telemetry {
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Labels this telemetry with the engine's runtime profile (ADR-011): the `runtime_profile`
+    /// series of `/metrics` and the header line of the flight recorder. A label, not a measurement:
+    /// it is reported with telemetry off too.
+    pub fn with_runtime_profile(mut self, profile: ProfileResolution) -> Telemetry {
+        self.runtime_profile = Some(profile);
+        self
+    }
+
+    pub fn runtime_profile(&self) -> Option<ProfileResolution> {
+        self.runtime_profile
     }
 
     /// Wall-clock time of the epoch, µs since the Unix epoch (for the JSONL header).
@@ -644,6 +664,12 @@ impl Telemetry {
             }
         };
         gauge(out, "telemetry_enabled", "1 when the engine records telemetry (default on).", &[(String::new(), (self.enabled as u8).to_string())]);
+        if let Some(p) = self.runtime_profile {
+            let line = |r: ResolvedProfile| {
+                (format!("{{runtime_profile=\"{}\",requested=\"{}\"}}", r.name(), p.requested.name()), ((r == p.resolved) as u8).to_string())
+            };
+            gauge(out, "runtime_profile", "Runtime profile of the engine (ADR-011): 1 on the profile it runs.", &ResolvedProfile::ALL.map(line));
+        }
         histogram_header(out, "queue_wait_seconds", "Time from submit to admission.");
         render_hist(out, "queue_wait_seconds", "", &self.queue_wait.snapshot(), true);
         histogram_header(out, "restore_seconds", "Prefix-cache lookup and restore.");
@@ -856,6 +882,9 @@ mod tests {
         let j = r.to_json();
         assert!(j.starts_with("{\"type\":\"request\",\"request\":7,") && j.ends_with('}'), "{j}");
         assert!(j.contains("\"mode\":\"lossless_k0\"") && j.contains("\"mean_a\":1.0") && j.contains("\"cache\":\"miss\""), "{j}");
+        assert!(j.contains("\"mode\":\"lossless_k0\",\"runtime_profile\":\"moe\",\"k_requested\":0"), "the profile sits beside the mode tag: {j}");
+        let dense = RequestRecord { runtime_profile: ResolvedProfile::Dense, ..Default::default() }.to_json();
+        assert!(dense.contains("\"runtime_profile\":\"dense\""), "{dense}");
         assert!(j.contains("\"prefill_chunks\":[{\"start\":0,\"rows\":64,\"dur_us\":10},{\"start\":64,\"rows\":86,\"dur_us\":12}]"), "{j}");
         assert!(j.contains("\"itl_us\":{\"count\":3,\"p50\":2,\"p95\":3,\"p99\":3,\"max\":3,\"mean\":2}"), "{j}");
         assert!(j.contains("\"mtp\":{\"drafted\":[0, 0],\"accepted\":[0, 0]}"), "{j}");
@@ -912,6 +941,35 @@ mod tests {
         assert_eq!(s.matches("# TYPE sparkplug_cold_start_seconds gauge").count(), 1);
         assert!(s.contains("sparkplug_cold_start_seconds{stage=\"map\"} 0.25\nsparkplug_cold_start_seconds{stage=\"total\"} 1.75\n"), "{s}");
         assert!(s.contains("# HELP sparkplug_weights_bytes Weight bytes by residency tier.\n# TYPE sparkplug_weights_bytes gauge\nsparkplug_weights_bytes{residency=\"host\"} 4096\n"));
+        for line in s.lines().filter(|l| !l.starts_with('#')) {
+            assert!(line.starts_with("sparkplug_") && line.split(' ').count() == 2, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_runtime_profile_is_a_label_series_even_with_telemetry_off() {
+        use crate::profile::{ProfileEvidence, RuntimeProfile};
+        let render = |t: &Telemetry| {
+            let mut s = String::new();
+            t.render_prometheus(&mut s);
+            s
+        };
+        // Telemetry that belongs to no engine has no profile to report.
+        let bare = Telemetry::default();
+        assert_eq!(bare.runtime_profile(), None);
+        assert!(!render(&bare).contains("runtime_profile"));
+        let routed = ProfileEvidence { routed_blocks: 28, dense_blocks: 4 };
+        let auto = RuntimeProfile::Auto.resolve(routed).unwrap();
+        let t = Telemetry::new(TelemetryConfig { enabled: false, ..Default::default() }).with_runtime_profile(auto);
+        assert_eq!(t.runtime_profile(), Some(auto));
+        let s = render(&t);
+        assert!(s.contains("# TYPE sparkplug_runtime_profile gauge\n"), "{s}");
+        assert!(s.contains("sparkplug_runtime_profile{runtime_profile=\"moe\",requested=\"auto\"} 1\n"), "{s}");
+        assert!(s.contains("sparkplug_runtime_profile{runtime_profile=\"dense\",requested=\"auto\"} 0\n"), "{s}");
+        let explicit = RuntimeProfile::Dense.resolve(ProfileEvidence { routed_blocks: 0, dense_blocks: 32 }).unwrap();
+        let s = render(&Telemetry::default().with_runtime_profile(explicit));
+        assert!(s.contains("sparkplug_runtime_profile{runtime_profile=\"dense\",requested=\"dense\"} 1\n"), "{s}");
+        assert!(s.contains("sparkplug_runtime_profile{runtime_profile=\"moe\",requested=\"dense\"} 0\n"), "{s}");
         for line in s.lines().filter(|l| !l.starts_with('#')) {
             assert!(line.starts_with("sparkplug_") && line.split(' ').count() == 2, "{line}");
         }

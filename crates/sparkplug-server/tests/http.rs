@@ -292,6 +292,29 @@ async fn metrics_follow_the_tokens_and_the_prefix_cache() {
     assert!(kinds >= 1.0, "the conversation left checkpoints behind");
 }
 
+/// The runtime profile of the engine (ADR-011) is part of what the server says about the model.
+#[tokio::test]
+async fn models_and_metrics_report_the_runtime_profile() {
+    let app = app(None);
+    let (s, _, body) = call(&app, get("/v1/models")).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let data = v["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2);
+    for m in data {
+        assert_eq!(m["x_sparkplug"]["runtime_profile"], "moe", "auto follows the artifact: the fixture holds routed experts");
+        assert_eq!(m["x_sparkplug"]["runtime_profile_requested"], "auto");
+    }
+    let (_, _, metrics) = call(&app, get("/metrics")).await;
+    for needle in [
+        "# TYPE sparkplug_runtime_profile gauge\n",
+        "sparkplug_runtime_profile{runtime_profile=\"moe\",requested=\"auto\"} 1\n",
+        "sparkplug_runtime_profile{runtime_profile=\"dense\",requested=\"auto\"} 0\n",
+    ] {
+        assert!(metrics.contains(needle), "missing {needle:?} in\n{metrics}");
+    }
+}
+
 #[test]
 fn tcp_nodelay_is_on_by_default() {
     assert!(ServerConfig::default().tcp_nodelay);
