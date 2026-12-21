@@ -15,7 +15,7 @@ use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilde
 use sparkplug_spec::verify::{
     gumbel_top_k, sample_children, DenseRows, DraftDists, Draw, Outcome, Row, Rule, SamplingParams, SparseRows, StepState, Verifier, VerifyInput,
 };
-use sparkplug_spec::{LookupDrafter, SpecError, TokenId, MAX_ROWS};
+use sparkplug_spec::{HybridConfig, HybridDrafter, LookupDrafter, MtpBeside, SpecError, TokenId, MAX_ROWS};
 
 thread_local! {
     static CALLS: Cell<u64> = const { Cell::new(0) };
@@ -132,6 +132,48 @@ fn the_host_drafter_of_the_engine_allocates_nothing() {
         }
         assert!(accepted > 1_000 && proposed > accepted, "{:?}: {accepted} of {proposed} drafts accepted", d.policy());
     }
+}
+
+/// The same turn with the hybrid drafter (§7.4), and what it is asked beside the MTP drafter: how
+/// deep that one drafts, whether it makes drafts up behind a step, and what came of them. Its
+/// index is all it holds.
+#[test]
+fn the_hybrid_drafter_allocates_nothing() {
+    let lookup = LookupConfig { capacity: 4_096, ..LookupConfig::default() };
+    let (_, bytes, mut d) = measured(|| HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap());
+    assert_eq!(bytes as usize, d.index().memory_bytes());
+    let requests = [synth::records(3, 120, 6), synth::code(4, 300), synth::quoting(5, 600, 6, 40, 0.1), synth::prose(6, 1_500)];
+    let mut out = [0 as TokenId; 7];
+    let (mut proposed, mut accepted, mut behind) = (0usize, 0usize, 0usize);
+    for (r, (recorded, prompt)) in requests.iter().enumerate() {
+        let (n, _, ()) = measured(|| d.begin(&recorded[..*prompt]));
+        assert_eq!(n, 0, "begin");
+        let (mut pos, mut at_hand) = (*prompt, 2);
+        while pos < recorded.len() {
+            let room = 7.min(recorded.len() - pos - 1);
+            // The last request runs without the MTP drafter.
+            let mtp = (r < 3).then_some(MtpBeside { at_hand, most: 2 });
+            let (n, _, k) = measured(|| d.propose(mtp, &mut out[..room]));
+            assert_eq!(n, 0, "propose at {pos}");
+            let ok = out[..k].iter().zip(&recorded[pos..]).take_while(|(a, b)| a == b).count();
+            let emitted = &recorded[pos..pos + ok + 1];
+            let (n, _, made) = measured(|| {
+                if k == 0 {
+                    d.observe_mtp(pos % 3, pos % 3 < at_hand);
+                }
+                d.extend(emitted);
+                match (mtp, k) {
+                    (None, _) => 0,
+                    (_, 0) => d.mtp_drafts(2),
+                    _ => d.mtp_on_demand(2),
+                }
+            });
+            assert_eq!(n, 0, "the feedback at {pos}");
+            behind += (k > 0 && made > 0) as usize;
+            (proposed, accepted, pos, at_hand) = (proposed + k, accepted + ok, pos + ok + 1, made);
+        }
+    }
+    assert!(accepted > 700 && proposed > accepted && behind > 50, "{accepted} of {proposed} drafts accepted, MTP drafts on demand {behind} times");
 }
 
 const CANDS: usize = 8;

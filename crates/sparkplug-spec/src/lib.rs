@@ -25,9 +25,11 @@
 //!
 //! [`drafter`] runs the lookup index as a decode loop does — one chain per step, cut by a policy,
 //! calibrated by what verification accepted — for the engine and for [`replay`], which measures
-//! what the lookup drafter would have drafted on a recorded token sequence. [`projection`] is the
-//! step model of SPEC.md §4 with the window as a parameter, [`rng`] is the counter-based generator
-//! of the engine and [`stats`] the tests' goodness-of-fit arithmetic.
+//! what the lookup drafter would have drafted on a recorded token sequence. [`hybrid`] runs it
+//! beside the stock MTP drafter: lookup drafts where they beat the MTP window, MTP drafts
+//! elsewhere, each as deep as its acceptance pays for. [`projection`] is the step model of SPEC.md
+//! §4 with the window as a parameter, [`rng`] is the counter-based generator of the engine and
+//! [`stats`] the tests' goodness-of-fit arithmetic.
 //!
 //! **No allocation after construction.** Every structure takes its capacities when it is built;
 //! `tests/no_alloc.rs` runs each per-step entry point under a counting allocator.
@@ -37,6 +39,7 @@ pub mod coroute;
 pub mod drafter;
 #[cfg(feature = "engine")]
 pub mod engine;
+pub mod hybrid;
 pub mod lookup;
 pub mod projection;
 pub mod replay;
@@ -49,6 +52,7 @@ mod frontier;
 
 pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 pub use drafter::{DraftPolicy, LookupDrafter};
+pub use hybrid::{HybridConfig, HybridDrafter, MtpBeside, StepCosts};
 pub use lookup::{LookupConfig, LookupIndex, LookupMatch};
 pub use tree::{DraftTree, NodeId, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
 pub use verify::{Draw, Outcome, Rollback, Row, Rule, SamplingParams, StepState, TargetRows, Verifier, VerifyInput};

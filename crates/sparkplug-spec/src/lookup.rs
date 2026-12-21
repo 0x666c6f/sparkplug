@@ -571,6 +571,26 @@ impl LookupIndex {
         (a.len, a.count, a.source) > (b.len, b.count, b.source)
     }
 
+    /// What followed the earlier occurrences of the current suffix over the smallest indexed
+    /// order, among the `max_chain` most recent: `(those followed by token, all of them)`. How far
+    /// they agree says how much the continuation of the longest one is worth. Nothing is ranked
+    /// or collected, so it costs one walk of one chain.
+    pub fn followed_by(&self, token: TokenId) -> (u32, u32) {
+        let order = self.orders[0];
+        if self.len < order as u64 || self.len - 1 < self.floor {
+            return (0, 0);
+        }
+        let (mut same, mut all) = (0, 0);
+        self.walk(0, |pos, len| {
+            if len >= order {
+                all += 1;
+                same += (self.tok(pos + 1) == token) as u32;
+            }
+            true
+        });
+        (same, all)
+    }
+
     /// Proposes drafts for the step whose row 0 is the last token pushed: a chain of up to
     /// `max_drafts` tokens under the builder's root, and with `branches > 1` a chain for each of
     /// the other continuations the suffix had. Returns the longest match, for the feedback.
@@ -699,6 +719,28 @@ mod tests {
                 }
             }
             assert!(ix.stats().extended > 300, "the running match carried {} pushes", ix.stats().extended);
+        }
+    }
+
+    #[test]
+    fn what_followed_the_suffix_is_counted() {
+        let mut rng = SplitMix64(12);
+        let mut ix = index(64, [2, 4, 8, 0]);
+        let mut near = LookupIndex::new(LookupConfig { capacity: 64, max_chain: 3, max_match: 24, ..Default::default() }).unwrap();
+        let mut seq: Vec<TokenId> = vec![];
+        assert_eq!(ix.followed_by(0), (0, 0), "nothing pushed");
+        for _ in 0..1500 {
+            seq.push(rng.below(4) as TokenId);
+            ix.push(seq[seq.len() - 1]);
+            near.push(seq[seq.len() - 1]);
+            // By comparing every pair of tokens the ring still holds, the most recent first.
+            let (e, floor) = (seq.len() - 1, seq.len().saturating_sub(64));
+            let after: Vec<TokenId> = (floor + 1..e).rev().filter(|&p| seq[p] == seq[e] && seq[p - 1] == seq[e - 1]).map(|p| seq[p + 1]).collect();
+            let count = |of: &[TokenId], t| (of.iter().filter(|&&a| a == t).count() as u32, of.len() as u32);
+            for t in 0..4 {
+                assert_eq!(ix.followed_by(t), count(&after, t), "at {} tokens", seq.len());
+                assert_eq!(near.followed_by(t), count(&after[..after.len().min(3)], t), "the 3 most recent, at {} tokens", seq.len());
+            }
         }
     }
 

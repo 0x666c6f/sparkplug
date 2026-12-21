@@ -1,0 +1,274 @@
+//! The hybrid drafter decides how many tokens a step emits and nothing else (docs/V2_SPEC_TREE.md
+//! §7.4), at temperature 0 and above it.
+//!
+//! A toy trunk gives every context a fixed distribution; a toy MTP drafter, the same one disturbed,
+//! drafts its most probable tokens. Whatever windows the drafter fills, from either source:
+//!
+//! - under the equality rule (K14's, the engine's) the sequence *is* the K = 0 sequence;
+//! - under rejection sampling the joint distribution of the first tokens is the trunk's (χ² and
+//!   total variation), and a draft is accepted as often as under equality, with the trunk's own
+//!   probability of the token — its drafts are functions of the context, not draws;
+//! - a rule that accepts likely drafts outright, on the same drafts, fails the same test.
+use sparkplug_spec::rng::SplitMix64;
+use sparkplug_spec::stats::fit;
+use sparkplug_spec::tree::DraftTree;
+use sparkplug_spec::verify::{DenseRows, DraftDists, Draw, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
+use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig, MtpBeside, TokenId};
+
+const V: usize = 5;
+/// The trunk depends on the last two tokens and on the position modulo this, so that a greedy
+/// sequence is not a short cycle.
+const PHASES: usize = 9;
+
+struct World {
+    trunk: Vec<[f32; V]>,
+    mtp: Vec<[f32; V]>,
+}
+
+impl World {
+    fn new(seed: u64) -> Self {
+        let mut rng = SplitMix64(seed);
+        let trunk: Vec<[f32; V]> = (0..V * V * PHASES).map(|_| std::array::from_fn(|_| (rng.normal() * 1.4) as f32)).collect();
+        let mtp = trunk.iter().map(|p| std::array::from_fn(|i| p[i] + (rng.normal() * 0.5) as f32)).collect();
+        World { trunk, mtp }
+    }
+
+    fn at(ctx: &[TokenId]) -> usize {
+        (ctx[ctx.len() - 2] as usize * V + ctx[ctx.len() - 1] as usize) * PHASES + ctx.len() % PHASES
+    }
+
+    /// The `n` tokens the MTP drafter makes of a context: its most probable one, then on from it.
+    fn mtp_drafts(&self, ctx: &[TokenId], n: usize) -> Vec<TokenId> {
+        let mut c = ctx.to_vec();
+        for _ in 0..n {
+            let q = &self.mtp[Self::at(&c)];
+            c.push((0..V).fold(0, |b, i| if q[i] > q[b] { i } else { b }) as TokenId);
+        }
+        c.split_off(ctx.len())
+    }
+}
+
+/// Every draft is a function of the context before it.
+struct Fixed;
+
+impl DraftDists for Fixed {
+    fn dist(&self, _: usize) -> Option<(&[TokenId], &[f32])> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Accept {
+    Equality,
+    Rejection,
+    /// Not a rule: accepts a draft the trunk finds likely.
+    Likely,
+}
+
+/// What the windows of a run held, and what became of them.
+#[derive(Debug, Default, Clone, Copy)]
+struct Seen {
+    lookup_windows: u64,
+    lookup_accepted: u64,
+    mtp_windows: u64,
+    mtp_accepted: u64,
+    on_demand: u64,
+    deepest: usize,
+    /// First lookup drafts, and the sum of the probabilities the trunk gave them.
+    first: u64,
+    first_accepted: u64,
+    first_probability: f64,
+}
+
+struct Decoder<'a> {
+    world: &'a World,
+    drafter: HybridDrafter,
+    verifier: Verifier,
+    accept: Accept,
+    with_mtp: bool,
+    seen: Seen,
+}
+
+impl<'a> Decoder<'a> {
+    fn new(world: &'a World, accept: Accept, with_mtp: bool) -> Self {
+        let lookup = LookupConfig { capacity: 1 << 11, ..Default::default() };
+        let drafter = HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap();
+        Decoder { world, drafter, verifier: Verifier::new(V), accept, with_mtp, seen: Seen::default() }
+    }
+
+    /// The trunk's probability of `token` after `ctx`, as the sampler draws it.
+    fn probability(&mut self, ctx: &[TokenId], params: &SamplingParams, token: TokenId) -> f64 {
+        let (mut ids, mut probs) = ([0; V], [0.0; V]);
+        let n = self.verifier.kept_distribution(Row::Dense(&self.world.trunk[World::at(ctx)]), params, &mut ids, &mut probs).unwrap();
+        ids[..n].iter().position(|&i| i == token).map_or(0.0, |i| probs[i])
+    }
+
+    /// Decodes `n` tokens after `prompt`, window by window as an engine does.
+    fn decode(&mut self, prompt: &[TokenId], n: usize, params: &SamplingParams) -> Vec<TokenId> {
+        self.drafter.begin(prompt);
+        let mut ctx = prompt.to_vec();
+        let mut mtp: Vec<TokenId> = vec![];
+        while ctx.len() < prompt.len() + n {
+            let left = prompt.len() + n - ctx.len();
+            mtp.truncate(left - 1);
+            let mut out = [0; 7];
+            let beside = self.with_mtp.then_some(MtpBeside { at_hand: mtp.len(), most: 2.min(left.saturating_sub(2)) });
+            let k = self.drafter.propose(beside, &mut out[..7.min(left - 1)]);
+            let drafts = if k > 0 { out[..k].to_vec() } else { std::mem::take(&mut mtp) };
+            if k > 0 {
+                self.seen.first += 1;
+                self.seen.first_probability += self.probability(&ctx, params, drafts[0]);
+            }
+            let emitted = self.step(&ctx, &drafts, left, params);
+            let accepted = emitted.len() - 1;
+            if k > 0 {
+                self.seen.lookup_windows += 1;
+                self.seen.lookup_accepted += accepted as u64;
+                self.seen.first_accepted += (accepted > 0) as u64;
+                self.seen.deepest = self.seen.deepest.max(accepted);
+            } else if !drafts.is_empty() {
+                self.seen.mtp_windows += 1;
+                self.seen.mtp_accepted += accepted as u64;
+                self.drafter.observe_mtp(accepted, accepted < drafts.len());
+            }
+            self.drafter.extend(&emitted);
+            ctx.extend(&emitted);
+            if self.with_mtp {
+                let most = 2.min((prompt.len() + n).saturating_sub(ctx.len() + 1));
+                let made = if k > 0 { self.drafter.mtp_on_demand(most) } else { self.drafter.mtp_drafts(most) };
+                self.seen.on_demand += (k > 0 && made > 0) as u64;
+                mtp = self.world.mtp_drafts(&ctx, made);
+            }
+        }
+        ctx.split_off(prompt.len())
+    }
+
+    /// The tokens a window of `drafts` emits after `ctx`.
+    fn step(&mut self, ctx: &[TokenId], drafts: &[TokenId], left: usize, params: &SamplingParams) -> Vec<TokenId> {
+        let mut spelled = ctx.to_vec();
+        if self.accept == Accept::Likely {
+            for &d in drafts {
+                if self.probability(&spelled, params, d) < 0.4 {
+                    break;
+                }
+                spelled.push(d);
+            }
+            let row = Row::Dense(&self.world.trunk[World::at(&spelled)]);
+            spelled.push(self.verifier.sample_row(row, params, spelled.len() as u64).unwrap());
+            return spelled.split_off(ctx.len());
+        }
+        let mut data = self.world.trunk[World::at(ctx)].to_vec();
+        for &d in drafts {
+            spelled.push(d);
+            data.extend(self.world.trunk[World::at(&spelled)]);
+        }
+        let tree = DraftTree::chain(ctx[ctx.len() - 1], drafts).unwrap();
+        let input = VerifyInput {
+            params: *params,
+            rule: if self.accept == Accept::Equality { Rule::Equality } else { Rule::Residual(&Fixed) },
+            stop_ids: &[],
+            max_emit: left,
+            live: tree.all_rows(),
+            state: StepState { position: ctx.len() as u64 - 1, ring_base: 0, ring_entries: 9, checkpoint_grid: 64 },
+        };
+        self.verifier.verify(&tree, &DenseRows { data: &data, vocab: V }, &input).unwrap().emitted().to_vec()
+    }
+}
+
+/// The sequence K = 0 emits: one token per step, each sampled at its position.
+fn plain(world: &World, prompt: &[TokenId], n: usize, params: &SamplingParams) -> Vec<TokenId> {
+    let (mut ctx, mut v) = (prompt.to_vec(), Verifier::new(V));
+    for _ in 0..n {
+        let t = v.sample_row(Row::Dense(&world.trunk[World::at(&ctx)]), params, ctx.len() as u64).unwrap();
+        ctx.push(t);
+    }
+    ctx.split_off(prompt.len())
+}
+
+/// A prompt that repeats itself, so that its suffix has been seen before.
+const PROMPT: [TokenId; 14] = [0, 1, 2, 3, 4, 0, 2, 4, 1, 3, 0, 1, 2, 3];
+
+#[test]
+fn its_windows_emit_the_k0_sequence() {
+    let mut total = Seen::default();
+    for seed in 1..=6u64 {
+        let world = World::new(seed);
+        for (temperature, top_k, top_p, min_p) in [(0.0, 0, 1.0, 0.0), (0.35, 0, 1.0, 0.0), (0.7, 0, 0.9, 0.0), (1.3, 4, 0.95, 0.05)] {
+            for draw in [Draw::InverseCdf, Draw::GumbelMax] {
+                let params = SamplingParams { temperature, top_k, top_p, min_p, seed, draw };
+                let want = plain(&world, &PROMPT, 400, &params);
+                for with_mtp in [false, true] {
+                    let mut d = Decoder::new(&world, Accept::Equality, with_mtp);
+                    // A second request on the same drafter: what it learned moves windows, not tokens.
+                    for _ in 0..2 {
+                        assert_eq!(d.decode(&PROMPT, 400, &params), want, "seed {seed}, {params:?}, MTP {with_mtp}");
+                    }
+                    assert!(d.seen.lookup_windows > 0, "seed {seed}, {params:?}, MTP {with_mtp}: {:?}", d.seen);
+                    total.lookup_accepted += d.seen.lookup_accepted;
+                    total.mtp_accepted += d.seen.mtp_accepted;
+                    total.on_demand += d.seen.on_demand;
+                    total.deepest = total.deepest.max(d.seen.deepest);
+                }
+            }
+        }
+    }
+    assert!(total.lookup_accepted > 5_000 && total.mtp_accepted > 5_000 && total.on_demand > 500 && total.deepest == 7, "{total:?}");
+}
+
+/// The joint distribution of the first three tokens after the prompt: cell `x₀ + 5·x₁ + 25·x₂`.
+fn joint(world: &World, params: &SamplingParams) -> Vec<f64> {
+    let mut d = Decoder::new(world, Accept::Equality, false);
+    (0..V * V * V)
+        .map(|cell| {
+            let mut ctx = PROMPT.to_vec();
+            [cell % V, cell / V % V, cell / V / V].iter().fold(1.0, |p, &x| {
+                let q = d.probability(&ctx, params, x as TokenId);
+                ctx.push(x as TokenId);
+                p * q
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn rejection_sampling_of_its_drafts_is_exact() {
+    let world = World::new(3);
+    let trials = 120_000u64;
+    for (temperature, top_k, top_p, min_p) in [(1.0, 0, 1.0, 0.0), (0.7, 0, 0.9, 0.0), (1.3, 4, 0.95, 0.05)] {
+        let base = SamplingParams { temperature, top_k, top_p, min_p, ..Default::default() };
+        let want = joint(&world, &base);
+        assert!((want.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        for with_mtp in [false, true] {
+            let run = |accept| {
+                let mut d = Decoder::new(&world, accept, with_mtp);
+                let mut counts = vec![0u64; V * V * V];
+                for t in 0..trials {
+                    let params = SamplingParams { seed: t.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x51, ..base };
+                    let x = d.decode(&PROMPT, 3, &params);
+                    counts[x[0] as usize + V * x[1] as usize + V * V * x[2] as usize] += 1;
+                }
+                (fit(&counts, &want, 5.0), d.seen)
+            };
+            for accept in [Accept::Rejection, Accept::Equality] {
+                let (f, seen) = run(accept);
+                let at = format!("{accept:?}, {base:?}, MTP {with_mtp}: {f:?}, {seen:?}");
+                assert!(f.p > 1e-4 && f.tv < 0.02, "{at}");
+                assert!(seen.first + seen.mtp_windows > trials / 8 && seen.first > 1_000, "{at}: the drafts are there to be verified");
+                // Both rules accept a draft with the trunk's probability of its token.
+                let (n, p) = (seen.first as f64, seen.first_probability / seen.first as f64);
+                let rate = seen.first_accepted as f64 / n;
+                assert!((rate - p).abs() < 5.0 * (p * (1.0 - p) / n).sqrt() + 1e-9, "{at}: accepted {rate}, probability {p}");
+            }
+        }
+    }
+    // The test sees a rule that is wrong: the same drafts, taken outright where they are likely.
+    let base = SamplingParams { temperature: 1.0, ..Default::default() };
+    let mut d = Decoder::new(&world, Accept::Likely, true);
+    let mut counts = vec![0u64; V * V * V];
+    for t in 0..trials {
+        let x = d.decode(&PROMPT, 3, &SamplingParams { seed: t.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x51, ..base });
+        counts[x[0] as usize + V * x[1] as usize + V * V * x[2] as usize] += 1;
+    }
+    let f = fit(&counts, &joint(&world, &base), 5.0);
+    assert!(f.p < 1e-9 && f.tv > 0.03, "{f:?}");
+}

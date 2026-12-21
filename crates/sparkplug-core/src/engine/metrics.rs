@@ -23,6 +23,8 @@ pub struct EngineStats {
     pub host_draft_steps: u64,
     pub host_drafted: u64,
     pub host_accepted: u64,
+    /// Programs that made MTP drafts behind a step of host drafts (`HostDrafter::mtp_on_demand`).
+    pub mtp_on_demand: u64,
     /// Step programs captured as graphs (one per shape that ran), and step programs run as the
     /// replay of one; the others ran launch by launch. `graph_capture_us` is the time the captures
     /// took, failed ones included: what the first step of each shape paid on top of its launches.

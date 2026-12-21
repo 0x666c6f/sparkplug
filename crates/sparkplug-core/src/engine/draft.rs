@@ -10,9 +10,17 @@
 //!
 //! The engine builds one drafter per request it can hold active, once, and lends one to each
 //! admitted request: [`HostDrafter::begin`] with its prompt, [`HostDrafter::extend`] with every
-//! token it emits, [`HostDrafter::propose`] before each decode step and [`HostDrafter::observe`]
-//! after a step that ran the proposal. The calls take and fill borrowed slices; a drafter that
-//! allocates nothing in them keeps the decode loop's host turn free of allocation.
+//! token it emits, [`HostDrafter::propose_beside`] before each decode step and
+//! [`HostDrafter::observe`] after a step that ran the proposal. The calls take and fill borrowed
+//! slices; a drafter that allocates nothing in them keeps the decode loop's host turn free of
+//! allocation.
+//!
+//! **Beside the MTP drafter.** For a request that runs both, the host drafter is the one that
+//! sees the text, so the engine also asks it how deep the MTP drafter should draft
+//! ([`HostDrafter::mtp_drafts`]), whether it should make up drafts behind a step of host drafts,
+//! which made none ([`HostDrafter::mtp_on_demand`]), and tells it what came of them
+//! ([`HostDrafter::observe_mtp`]). The defaults leave the MTP drafter as it runs alone, except
+//! that a step after a host window has no MTP drafts to verify.
 use std::sync::Arc;
 
 use crate::arch::{ArchSpec, WindowLimits};
@@ -35,6 +43,41 @@ pub trait HostDrafter: Send {
     /// was tested and refused (it was not when the window ended, or a stop token ended the step,
     /// before it).
     fn observe(&mut self, drafted: usize, accepted: usize, refused: bool);
+    /// [`propose`](Self::propose) with what the step does if nothing is proposed: `mtp` is the MTP
+    /// drafter's window, `None` for a request that runs without the MTP drafter. This is what the
+    /// engine calls.
+    fn propose_beside(&mut self, mtp: Option<MtpWindow<'_>>, out: &mut [TokenId]) -> usize {
+        let _ = mtp;
+        self.propose(out)
+    }
+    /// How many drafts, at most `most`, the MTP drafter makes in the program that emits the first
+    /// token, or in a step without host drafts, for the step after it. 0 only keeps its KV rows.
+    fn mtp_drafts(&mut self, most: u8) -> u8 {
+        most
+    }
+    /// Behind a step of host drafts, after [`observe`](Self::observe) and with its tokens given
+    /// ([`extend`](Self::extend)): how many drafts, at most `most`, the MTP drafter makes for the
+    /// next step, in a program of its own. 0 makes none: a next step without a proposal then
+    /// emits one token.
+    fn mtp_on_demand(&mut self, most: u8) -> u8 {
+        let _ = most;
+        0
+    }
+    /// What verification made of a window of `drafted` MTP drafts, as [`observe`](Self::observe)
+    /// says it of the host's; before the step's tokens are given.
+    fn observe_mtp(&mut self, drafted: usize, accepted: usize, refused: bool) {
+        let _ = (drafted, accepted, refused);
+    }
+}
+
+/// The MTP drafter's side of a step the host may take from it ([`HostDrafter::propose_beside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MtpWindow<'a> {
+    /// The drafts the step verifies when the host proposes none: those the last program left,
+    /// within the request's K, its tokens left and its room. Empty when there are none.
+    pub drafts: &'a [TokenId],
+    /// The most drafts the MTP drafter would make in that step for the next one.
+    pub most: u8,
 }
 
 /// Builds the host drafters of an engine (`Engine::open_with_drafter`).

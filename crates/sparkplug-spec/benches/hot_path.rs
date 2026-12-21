@@ -10,7 +10,7 @@ use sparkplug_spec::replay::synth;
 use sparkplug_spec::rng::SplitMix64;
 use sparkplug_spec::tree::{DraftTree, Sources, SpkTreeWindow, TreeBuilder};
 use sparkplug_spec::verify::{gumbel_top_k, sample_children, DraftDists, Row, Rule, SamplingParams, SparseRows, StepState, Verifier, VerifyInput};
-use sparkplug_spec::{TokenId, MAX_ROWS};
+use sparkplug_spec::{HybridConfig, HybridDrafter, MtpBeside, TokenId, MAX_ROWS};
 
 const EXPERTS: usize = 512;
 const TOP_K: usize = 10;
@@ -74,6 +74,43 @@ fn fresh_index(prompt: &[TokenId]) -> LookupIndex {
     ix
 }
 
+/// A request on the hybrid drafter, step after step as the engine runs it: `text` is its prompt
+/// and then the tokens it emits, and MTP windows hold their first draft every other time.
+struct Turns<'a> {
+    drafter: HybridDrafter,
+    text: &'a [TokenId],
+    at: usize,
+    at_hand: usize,
+    lookup_steps: u64,
+    tokens: u64,
+}
+
+impl<'a> Turns<'a> {
+    fn new(text: &'a [TokenId], prompt: usize) -> Self {
+        let mut drafter = HybridDrafter::new(HybridConfig::default()).unwrap();
+        drafter.begin(&text[..prompt]);
+        Turns { drafter, text, at: prompt, at_hand: 2, lookup_steps: 0, tokens: 0 }
+    }
+
+    /// Everything the host does for the drafter in one step.
+    fn step(&mut self) {
+        let mut out = [0; 7];
+        let n = self.drafter.propose(Some(MtpBeside { at_hand: self.at_hand, most: 2 }), &mut out);
+        let accepted = if n > 0 {
+            out[..n].iter().zip(&self.text[self.at..]).take_while(|(a, b)| a == b).count()
+        } else {
+            let held = (self.at & 1).min(self.at_hand);
+            self.drafter.observe_mtp(held, held < self.at_hand);
+            held
+        };
+        self.drafter.extend(&self.text[self.at..self.at + accepted + 1]);
+        self.at_hand = if n > 0 { self.drafter.mtp_on_demand(2) } else { self.drafter.mtp_drafts(2) };
+        self.at += accepted + 1;
+        self.lookup_steps += (n > 0) as u64;
+        self.tokens += accepted as u64 + 1;
+    }
+}
+
 fn main() {
     println!("{:<62} {:>11} {:>11}", "ns per call", "median", "best");
 
@@ -114,6 +151,18 @@ fn main() {
         100.0 * s.hits as f64 / s.queries as f64,
         s.chain_steps as f64 / s.queries as f64
     );
+
+    // The hybrid drafter's whole turn, per step.
+    for (name, text, prompt) in [("quoted text", &quoted, prompt), ("records", &records, 2_000), ("code", &code, 20_000)] {
+        // Every step emits at most 8 tokens: these many stay inside the text.
+        let steps = ((text.len() - prompt - 8) / 8) as u64;
+        let (_, t) = bench(&format!("hybrid: a step's turn, {name}"), steps, || Turns::new(text, prompt), |t, _| t.step());
+        println!(
+            "    {:.0} % of the steps ran lookup drafts, {:.2} tokens per step",
+            100.0 * t.lookup_steps as f64 / steps as f64,
+            t.tokens as f64 / steps as f64
+        );
+    }
 
     // The window: seven lookup drafts, two drafts of another drafter and two alternatives, merged,
     // ranked and laid out; then the record a device reads. The index stands inside a quote.

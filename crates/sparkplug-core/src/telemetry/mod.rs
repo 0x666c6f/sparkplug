@@ -279,8 +279,16 @@ pub fn span_json(s: &Span) -> String {
             let w = StepShapeWord::unpack(a[1]);
             write!(
                 o,
-                ",\"position\":{},\"batch\":{},\"graph_batch\":{},\"k\":{},\"rows\":{},\"n_emit\":{},\"n_acc\":{},\"candidates\":{}",
-                a[0], w.batch, w.graph_batch, w.k, w.rows, w.n_emit, w.n_acc, a[2]
+                ",\"position\":{},\"batch\":{},\"graph_batch\":{},\"k\":{},\"rows\":{},\"n_emit\":{},\"n_acc\":{},\"candidates\":{}{}",
+                a[0],
+                w.batch,
+                w.graph_batch,
+                w.k,
+                w.rows,
+                w.n_emit,
+                w.n_acc,
+                a[2],
+                if w.host { ",\"host_drafts\":true" } else { "" }
             )
         }
         SpanKind::BatchStep => write!(o, ",\"batch\":{},\"graph_batch\":{},\"k\":{}", a[0], a[1], a[2]),
@@ -486,7 +494,8 @@ impl Telemetry {
         self.decode_steps.fetch_add(1, Relaxed);
         self.committed_tokens.fetch_add(1 + shape.n_acc as u64, Relaxed);
         self.head_candidates.fetch_add(candidates, Relaxed);
-        let (d, a) = mtp_observe(shape.k, shape.n_acc);
+        // The MTP drafter's acceptance counts its own drafts only.
+        let (d, a) = mtp_observe(if shape.host { 0 } else { shape.k }, shape.n_acc);
         for p in 0..MTP_POSITIONS {
             self.mtp_drafted[p].fetch_add(d[p] as u64, Relaxed);
             self.mtp_accepted[p].fetch_add(a[p] as u64, Relaxed);
@@ -850,13 +859,17 @@ mod tests {
     fn steps_feed_mean_a_and_the_mtp_counters() {
         let t = Telemetry::default();
         let now = Instant::now();
-        let shape = |k, n_acc| StepShapeWord { batch: 1, graph_batch: 1, k, rows: 1 + k, n_emit: 1 + n_acc, n_acc };
-        t.step(Mode::Speculative, 1, 0, now, Duration::from_micros(9_000), 10, shape(2, 2), 5);
-        t.step(Mode::Speculative, 1, 0, now, Duration::from_micros(9_000), 13, shape(2, 0), 0);
+        let shape = |k, n_acc, host| StepShapeWord { batch: 1, graph_batch: 1, k, rows: 1 + k, n_emit: 1 + n_acc, n_acc, host };
+        t.step(Mode::Speculative, 1, 0, now, Duration::from_micros(9_000), 10, shape(2, 2, false), 5);
+        t.step(Mode::Speculative, 1, 0, now, Duration::from_micros(9_000), 13, shape(2, 0, false), 0);
         assert_eq!(t.mean_accepted_tokens(), 2.0, "(3 + 1) / 2");
         assert_eq!((t.mtp_drafted(0), t.mtp_drafted(1), t.mtp_accepted(0), t.mtp_accepted(1)), (2, 2, 1, 1));
         assert_eq!(t.decode_step.snapshot().count, 2);
         assert_eq!(t.ring.written(), 2);
+        // A host drafter's window commits tokens and says nothing about the MTP drafter.
+        t.step(Mode::Speculative, 1, 0, now, Duration::from_micros(9_000), 14, shape(7, 4, true), 0);
+        assert_eq!(t.mean_accepted_tokens(), 3.0, "(3 + 1 + 5) / 3");
+        assert_eq!((t.mtp_drafted(0), t.mtp_drafted(1), t.mtp_accepted(0), t.mtp_accepted(1)), (2, 2, 1, 1));
     }
 
     #[test]
@@ -895,8 +908,18 @@ mod tests {
 
     #[test]
     fn spans_are_json_with_kind_specific_fields() {
-        let w = StepShapeWord { batch: 2, graph_batch: 2, k: 0, rows: 1, n_emit: 1, n_acc: 0 }.pack();
-        let s = Span { kind: SpanKind::DecodeStep, mode: 0, slot: 1, request: 3, start_us: 100, dur_us: 9, args: [42, w, 0, 0] };
+        let w = StepShapeWord { batch: 2, graph_batch: 2, k: 0, rows: 1, n_emit: 1, n_acc: 0, host: false };
+        let host = Span {
+            kind: SpanKind::DecodeStep,
+            mode: 1,
+            slot: 0,
+            request: 3,
+            start_us: 0,
+            dur_us: 0,
+            args: [0, StepShapeWord { host: true, ..w }.pack(), 0, 0],
+        };
+        assert!(span_json(&host).ends_with("\"candidates\":0,\"host_drafts\":true}"), "{}", span_json(&host));
+        let s = Span { kind: SpanKind::DecodeStep, mode: 0, slot: 1, request: 3, start_us: 100, dur_us: 9, args: [42, w.pack(), 0, 0] };
         assert_eq!(
             span_json(&s),
             "{\"type\":\"span\",\"kind\":\"decode_step\",\"t_us\":100,\"dur_us\":9,\"request\":3,\"slot\":1,\"mode\":\"lossless_k0\",\"position\":42,\"batch\":2,\"graph_batch\":2,\"k\":0,\"rows\":1,\"n_emit\":1,\"n_acc\":0,\"candidates\":0}"

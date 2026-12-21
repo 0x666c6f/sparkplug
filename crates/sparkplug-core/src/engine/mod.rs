@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use batch::{BatchPlan, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY};
-pub use draft::{host_k_for_batch, HostDraftConfig, HostDrafter, HostDrafterFactory};
+pub use draft::{host_k_for_batch, HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::DEFAULT_PREFILL_CHUNK_ROWS;
 pub use request::*;
