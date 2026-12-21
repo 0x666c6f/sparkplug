@@ -24,6 +24,7 @@
 //! `Off`, or `Track` while the request keeps its MTP block's KV rows). Verification and the
 //! commit are those of every window.
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -90,6 +91,18 @@ struct Runner {
     _weights: Arc<dyn WeightStore>,
 }
 
+/// On the engine thread's stack from its first statement to its last. However the thread ends, an
+/// engine nobody stopped does not go on looking alive.
+pub(super) struct Ended(pub Arc<Shared>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if std::thread::panicking() || !self.0.stopping.load(Ordering::SeqCst) {
+            self.0.fail(&EngineError::Device("the engine thread ended".into()));
+        }
+    }
+}
+
 pub(crate) fn engine_thread(
     cfg: EngineConfig,
     parts: EngineParts,
@@ -98,91 +111,53 @@ pub(crate) fn engine_thread(
     sh: Arc<Shared>,
     ready: Sender<Result<(), EngineError>>,
 ) {
+    let _ended = Ended(sh.clone());
     let mut runner = match Runner::start(cfg, parts, runtime_profile, drafter) {
         Ok(r) => r,
         Err(e) => {
-            sh.set_health(Health::Failed);
+            sh.fail(&e);
             let _ = ready.send(Err(e));
             return;
         }
     };
+    runner.publish_state(&sh);
     sh.set_health(Health::Ready);
     let _ = ready.send(Ok(()));
-    runner.publish_state(&sh);
     let mut active: Vec<Active> = Vec::new();
-    let mut closed = false;
-    loop {
-        if active.is_empty() && sh.health() == Health::Busy {
-            sh.set_health(Health::Ready);
-        }
-        // Admission, in arrival order, while a slot is free. Blocks only when nothing is active.
-        let mut fatal = None;
-        while !closed && active.len() < runner.cap {
-            // Idle is Ready before the engine waits for work — also when the request just taken
-            // ended inside its admission (a client gone before its slot was leased).
-            if active.is_empty() && sh.health() == Health::Busy {
-                sh.set_health(Health::Ready);
-            }
-            let next = if active.is_empty() { Some(sh.fifo.pop()) } else { sh.fifo.try_pop() };
-            let q = match next {
-                None => break,
-                Some(Next::Stop) => {
-                    closed = true;
-                    break;
-                }
-                Some(Next::Request(q)) => *q,
-            };
-            if q.cancelled() {
-                finish_unrun(&sh, q, FinishReason::Cancelled);
-                continue;
-            }
-            if sh.health() == Health::Ready {
-                sh.set_health(Health::Busy);
-            }
-            let (a, r) = runner.admit(&sh, q);
-            match r {
-                Ok(()) => active.push(a),
-                Err(stop) => {
-                    if let Err(e) = runner.finalize(&sh, a, Err(stop)) {
-                        fatal = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
-        if fatal.is_none() {
-            if active.is_empty() {
-                if closed {
-                    break;
-                }
-                continue;
-            }
-            fatal = runner.tick(&sh, &mut active).err();
-        }
-        if let Some(e) = fatal {
-            sh.set_health(Health::Failed);
-            for a in active.drain(..) {
-                let _ = runner.finalize(&sh, a, Err(Stop::Fatal(e.clone())));
-            }
-            for q in sh.fifo.close() {
-                fail_unrun(&sh, q, e.clone());
-            }
-            break;
+    // A panic is a fault like a device error: it ends the engine, and nobody is left waiting. The
+    // panic hook has printed what and where; clients learn only that it happened.
+    let served = catch_unwind(AssertUnwindSafe(|| runner.serve(&sh, &mut active)));
+    let fault = match served {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e,
+        Err(_) => EngineError::Device("the engine thread panicked".into()),
+    };
+    sh.fail(&fault);
+    for a in &active {
+        runner.fail(&sh, a, &fault);
+    }
+    // Everyone has their last event. Now the pool forgets what the faulted requests left in their
+    // slots — last, because the pool may be what panicked.
+    for a in active {
+        if let Some(lease) = a.lease {
+            runner.pool.release(lease, Outcome::Faulted);
         }
     }
+    runner.publish_state(&sh);
 }
 
 /// Finishes a request that never ran (queued at shutdown).
 pub(crate) fn finish_unrun(sh: &Shared, q: Queued, reason: FinishReason) {
-    let _ = q.tx.try_send(Event::Finished { reason, usage: Usage::default(), timings: Timings::default() });
-    sh.transition(q.id, RequestState::Done(DoneReason::Cancelled));
     sh.stat(|s| s.cancelled += 1);
+    sh.transition(q.id, RequestState::Done(DoneReason::Cancelled));
+    let _ = q.tx.try_send(Event::Finished { reason, usage: Usage::default(), timings: Timings::default() });
 }
 
-fn fail_unrun(sh: &Shared, q: Queued, e: EngineError) {
-    let _ = q.tx.try_send(Event::Failed(e));
-    sh.transition(q.id, RequestState::Done(DoneReason::Failed));
+/// Fails a request that never ran (queued when the engine failed).
+pub(crate) fn fail_unrun(sh: &Shared, q: Queued, e: EngineError) {
     sh.stat(|s| s.failed += 1);
+    sh.transition(q.id, RequestState::Done(DoneReason::Failed));
+    let _ = q.tx.try_send(Event::Failed(e));
 }
 
 /// What ended a request early.
@@ -275,7 +250,7 @@ impl Active {
             return true;
         }
         if sh.stopping.load(Ordering::SeqCst) {
-            if let Some(d) = *sh.deadline.lock().unwrap() {
+            if let Some(d) = *locked(&sh.deadline) {
                 return Instant::now() >= d;
             }
         }
@@ -405,6 +380,49 @@ impl Runner {
         })
     }
 
+    /// The engine's life while nothing is wrong with it: admission and ticks, until the queue is
+    /// closed and the last active request has ended. An error ends the engine; the requests it
+    /// leaves in `active`, the one it happened in among them, are the caller's to fail.
+    fn serve(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
+        let mut closed = false;
+        loop {
+            // Admission, in arrival order, while a slot is free. Blocks only when nothing is active.
+            while !closed && active.len() < self.cap {
+                let next = if active.is_empty() {
+                    // Idle is Ready before the engine waits for work.
+                    sh.turn(Health::Busy, Health::Ready);
+                    Some(sh.fifo.pop())
+                } else {
+                    sh.fifo.try_pop()
+                };
+                let q = match next {
+                    None => break,
+                    Some(Next::Stop) => {
+                        closed = true;
+                        break;
+                    }
+                    Some(Next::Request(q)) => *q,
+                };
+                if q.cancelled() {
+                    finish_unrun(sh, q, FinishReason::Cancelled);
+                    continue;
+                }
+                sh.turn(Health::Ready, Health::Busy);
+                active.push(self.admit(sh, q));
+                let last = active.len() - 1;
+                match self.restore(sh, &mut active[last]) {
+                    Ok(()) => {}
+                    Err(Stop::Cancelled) => self.finalize(sh, active.remove(last), FinishReason::Cancelled),
+                    Err(Stop::Fatal(e)) => return Err(e),
+                }
+            }
+            if active.is_empty() {
+                return Ok(());
+            }
+            self.tick(sh, active)?;
+        }
+    }
+
     /// Enqueues the step program of `shape`: the replay of its graph, captured the first time
     /// the shape runs (ARCHITECTURE.md §9.3), or the same launch list one launch at a time —
     /// with `Precapture::None`, and for a shape the backend did not capture.
@@ -529,9 +547,8 @@ impl Runner {
         });
     }
 
-    /// Admitted → Restoring → Prefilling: configures the control block and the sampler, leases a
-    /// slot and restores the longest cached prefix. Prefill runs in later ticks.
-    fn admit(&mut self, sh: &Shared, q: Queued) -> (Active, Result<(), Stop>) {
+    /// Admitted: configures the control block and the sampler, and lends the request a host drafter.
+    fn admit(&mut self, sh: &Shared, q: Queued) -> Active {
         let t_admit = Instant::now();
         // K14 samples what it supports (ARCHITECTURE.md §3.5): greedy, and on a device whose K14
         // draws, temperature > 0 — from the screen's candidates or from the full logits.
@@ -554,11 +571,8 @@ impl Runner {
         // Host drafts, as many as the engine allows and the request's K, when it names one: a
         // request at K = 0 runs none.
         let host_k = self.host_k_max.min(q.req.k.unwrap_or(u8::MAX));
-        let mut host = if host_k > 0 { self.drafters.pop() } else { None };
-        if let Some(h) = host.as_mut() {
-            h.begin(&q.req.prompt);
-        }
-        let mut a = Active {
+        let host = if host_k > 0 { self.drafters.pop() } else { None };
+        let a = Active {
             sampler,
             screened: in_graph && self.screen,
             speculates: k_requested.min(self.k_max) > 0,
@@ -589,13 +603,17 @@ impl Runner {
         });
         let mode = a.mode(self.lossy);
         sh.tel.span(SpanKind::QueueWait, mode, a.q.id.0, 0, a.q.enqueued, a.timings.queue_wait, [a.q.req.prompt.len() as u64, 0, 0, 0]);
-        let r = self.restore(sh, &mut a);
-        (a, r)
+        a
     }
 
+    /// Restoring → Prefilling: hands the prompt to the host drafter, leases a slot and restores the
+    /// longest cached prefix. Prefill runs in later ticks.
     fn restore(&mut self, sh: &Shared, a: &mut Active) -> Result<(), Stop> {
         a.check(sh)?;
         a.state(sh, RequestState::Restoring);
+        if let Some(h) = a.host.as_mut() {
+            h.begin(&a.q.req.prompt);
+        }
         let t = Instant::now();
         let lease = self.pool.acquire(&a.q.req.prompt, a.q.req.cache, self.backend.as_mut())?;
         a.slot = lease.slot;
@@ -624,7 +642,8 @@ impl Runner {
         Ok(())
     }
 
-    /// One engine tick: one unit of work for every active request; finished ones are finalized.
+    /// One engine tick: one unit of work for every active request; the ones that end are finalized.
+    /// A fault leaves the request it happened in where it is: they all end together.
     fn tick(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
         let decoding: SmallVec<[SlotId; 16]> = active.iter().filter(|a| a.phase == Phase::Decode).map(|a| a.slot).collect();
         let k_req = active.iter().filter(|a| a.phase == Phase::Decode).map(|a| a.k_requested).max().unwrap_or(0);
@@ -638,8 +657,9 @@ impl Runner {
             };
             match r {
                 Ok(None) => i += 1,
-                Ok(Some(reason)) => self.finalize(sh, active.remove(i), Ok(reason))?,
-                Err(stop) => self.finalize(sh, active.remove(i), Err(stop))?,
+                Ok(Some(reason)) => self.finalize(sh, active.remove(i), reason),
+                Err(Stop::Cancelled) => self.finalize(sh, active.remove(i), FinishReason::Cancelled),
+                Err(Stop::Fatal(e)) => return Err(e),
             }
         }
         sh.tel.batch(t0, t0.elapsed(), plan.batch_size(), plan.graph_batch, plan.k);
@@ -669,6 +689,10 @@ impl Runner {
         let rows = PrefillRows { start, len, want_logits: last, checkpoints: bitmap, ring_in: a.base, ring_out, mtp: a.speculates };
         self.bound.emit_prefill(rows, self.backend.as_mut())?;
         self.backend.sync()?;
+        if last {
+            // The head ran: a fault it raised ends the request before a token is sampled from it.
+            self.ctl_after()?;
+        }
         self.pool.absorb_checkpoints(lease, &bitmap.positions(start), self.backend.as_mut())?;
         self.pool.commit(lease, &a.q.req.prompt[start as usize..end], end as Position);
         sh.stat(|s| s.prefill_passes += 1);
@@ -1046,14 +1070,9 @@ impl Runner {
         }
     }
 
-    /// Finalizing → Done: releases the slot, folds the request into telemetry, sends the last
-    /// event. A fatal stop fails the engine and is returned.
-    fn finalize(&mut self, sh: &Shared, mut a: Active, result: Result<FinishReason, Stop>) -> Result<(), EngineError> {
-        let (reason, outcome, fatal) = match result {
-            Ok(r) => (Some(r), Outcome::Ok, None),
-            Err(Stop::Cancelled) => (Some(FinishReason::Cancelled), Outcome::Cancelled, None),
-            Err(Stop::Fatal(e)) => (None, Outcome::Faulted, Some(e)),
-        };
+    /// Finalizing → Done: releases the slot, folds the request into telemetry and the counters, and
+    /// only then sends the last event: whoever reads them because the request ended finds it there.
+    fn finalize(&mut self, sh: &Shared, mut a: Active, reason: FinishReason) {
         a.state(sh, RequestState::Finalizing);
         if self.resident == Some(a.q.id) {
             self.resident = None;
@@ -1061,51 +1080,51 @@ impl Runner {
         if let Some(h) = a.host.take() {
             self.drafters.push(h);
         }
+        let cancelled = reason == FinishReason::Cancelled;
         if let Some(lease) = a.lease.take() {
-            self.pool.release(lease, outcome);
+            self.pool.release(lease, if cancelled { Outcome::Cancelled } else { Outcome::Ok });
         }
+        self.publish_state(sh);
+        a.usage.completion_tokens = a.emitted.len() as u32;
+        a.timings.decode = a.t_admit.elapsed().saturating_sub(a.timings.ttft);
+        let (finish, done) = match reason {
+            FinishReason::Stop => ("stop", DoneReason::Stop),
+            FinishReason::Length => ("length", DoneReason::Length),
+            FinishReason::Cancelled => ("cancelled", DoneReason::Cancelled),
+        };
+        let rec = self.record(&a, finish);
+        a.timings.mode = rec.mode;
+        a.timings.mean_a = rec.mean_a;
+        a.timings.itl = rec.itl_us;
+        a.timings.cache = rec.cache;
+        a.timings.max_batch = rec.max_batch;
+        sh.tel.finish_request(rec);
         sh.stat(|s| {
             s.active -= 1;
             s.generated_tokens += a.emitted.len() as u64;
+            if cancelled {
+                s.cancelled += 1;
+            } else {
+                s.completed += 1;
+            }
         });
-        self.publish_state(sh);
-        match (reason, fatal) {
-            (Some(reason), _) => {
-                a.usage.completion_tokens = a.emitted.len() as u32;
-                a.timings.decode = a.t_admit.elapsed().saturating_sub(a.timings.ttft);
-                let finish = match reason {
-                    FinishReason::Stop => "stop",
-                    FinishReason::Length => "length",
-                    FinishReason::Cancelled => "cancelled",
-                };
-                let rec = self.record(&a, finish);
-                a.timings.mode = rec.mode;
-                a.timings.mean_a = rec.mean_a;
-                a.timings.itl = rec.itl_us;
-                a.timings.cache = rec.cache;
-                a.timings.max_batch = rec.max_batch;
-                // The record reaches the flight recorder before the client sees the end of the stream.
-                sh.tel.finish_request(rec);
-                let _ = a.send(Event::Finished { reason, usage: a.usage, timings: a.timings });
-                let done = match reason {
-                    FinishReason::Stop => DoneReason::Stop,
-                    FinishReason::Length => DoneReason::Length,
-                    FinishReason::Cancelled => DoneReason::Cancelled,
-                };
-                a.state(sh, RequestState::Done(done));
-                sh.stat(|s| if reason == FinishReason::Cancelled { s.cancelled += 1 } else { s.completed += 1 });
-                Ok(())
-            }
-            (None, Some(e)) => {
-                sh.set_health(Health::Failed);
-                sh.tel.finish_request(self.record(&a, "failed"));
-                let _ = a.q.tx.blocking_send(Event::Failed(e.clone()));
-                a.state(sh, RequestState::Done(DoneReason::Failed));
-                sh.stat(|s| s.failed += 1);
-                Err(e)
-            }
-            (None, None) => unreachable!(),
-        }
+        a.state(sh, RequestState::Done(done));
+        let _ = a.send(Event::Finished { reason, usage: a.usage, timings: a.timings });
+    }
+
+    /// Finalizing → Done for a request the engine's fault ends: recorded, counted and told. Asks
+    /// nothing of the pool or the backend, either of which may be what broke, and does not wait for
+    /// a client that is slow to read.
+    fn fail(&self, sh: &Shared, a: &Active, e: &EngineError) {
+        a.state(sh, RequestState::Finalizing);
+        sh.tel.finish_request(self.record(a, "failed"));
+        sh.stat(|s| {
+            s.active -= 1;
+            s.generated_tokens += a.emitted.len() as u64;
+            s.failed += 1;
+        });
+        a.state(sh, RequestState::Done(DoneReason::Failed));
+        let _ = a.q.tx.try_send(Event::Failed(e.clone()));
     }
 }
 

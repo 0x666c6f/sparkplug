@@ -2,6 +2,7 @@
 //! the tiny fixture: `/healthz`, `/v1/models`, `/metrics`, authentication, the error format.
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,8 +10,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
 use serde_json::Value;
-use sparkplug_core::Health;
-use sparkplug_server::{AppState, ServerConfig};
+use sparkplug_core::backend::KernelCall;
+use sparkplug_core::ids::TokenId;
+use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected};
+use sparkplug_server::{router, AppState, ServerConfig, TokenSource};
 
 fn app(api_key: Option<&str>) -> axum::Router {
     let cfg = ServerConfig { api_key: api_key.map(Into::into), artifact_uuid: "3f9a1c2e".into(), max_body_bytes: 4096, ..server_config() };
@@ -86,6 +89,107 @@ async fn a_device_fault_fails_the_request_and_then_the_health_check() {
     assert_eq!(first["choices"][0]["delta"]["role"], "assistant");
     let SseEvent::Data(last) = events.last().unwrap() else { panic!("{events:?}") };
     assert_eq!(error_code(last), "device_fault");
+}
+
+/// §6.7: an engine whose thread panicked is as failed as one whose device did. The request it was
+/// working on and the one waiting behind it are answered, both health paths say `failed`, and
+/// `/metrics` still tells what happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_on_the_engine_thread_fails_the_requests_and_the_health_check() {
+    let (hold, bang) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let (h, b) = (hold.clone(), bang.clone());
+    let (mut at, mut then) = (decode_start(), decode_start());
+    let rig = real(
+        server_config(),
+        EngineOptions {
+            slots: 1,
+            max_concurrency: 1,
+            pause_on: Some(Box::new(move |c: &KernelCall<'_>| h.load(Ordering::SeqCst) && at(c))),
+            fail_on: Some(Box::new(move |c: &KernelCall<'_>| {
+                assert!(!(b.load(Ordering::SeqCst) && then(c)), "injected");
+                false
+            })),
+            ..Default::default()
+        },
+    );
+    let ask = r#"{"model": "spark", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 9, "temperature": 0}"#;
+    let post = |app: axum::Router| async move { tokio::time::timeout(Duration::from_secs(20), call(&app, chat(ask))).await.expect("a request hangs") };
+    let running = tokio::spawn(post(rig.app.clone()));
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    let waiting = tokio::spawn(post(rig.app.clone()));
+    while rig.engine.stats().queued == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for path in ["/healthz", "/health"] {
+        assert_eq!(call(&rig.app, get(path)).await.0, StatusCode::OK, "nothing is wrong yet");
+    }
+    hold.store(false, Ordering::SeqCst);
+    bang.store(true, Ordering::SeqCst);
+    rig.gate.release();
+    for request in [running, waiting] {
+        let (status, _, body) = request.await.unwrap();
+        assert_eq!((status, code(&body).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"), "{body}");
+    }
+    for path in ["/healthz", "/health"] {
+        let (status, _, body) = call(&rig.app, get(path)).await;
+        let health: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((status, health["status"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("failed")), "{path}: {body}");
+    }
+    let (status, _, body) = post(rig.app.clone()).await;
+    assert_eq!((status, code(&body).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"), "a failed engine takes no request: {body}");
+    let m = rig.metrics().await;
+    for line in ["sparkplug_engine_state{state=\"failed\"} 1\n", "sparkplug_requests_total{outcome=\"failed\"} 2\n", "sparkplug_device_errors_total 2\n"] {
+        assert!(m.contains(line), "missing {line:?} in\n{m}");
+    }
+}
+
+/// A source behind which the engine fails while a request is on its way to it.
+struct FailsMeanwhile(Arc<Engine>, Vec<TokenId>);
+
+impl TokenSource for FailsMeanwhile {
+    fn submit(&self, _: GenerateRequest) -> Result<Generation, Rejected> {
+        let _own = self.0.submit(GenerateRequest::greedy(self.1.clone(), 1))?;
+        while self.0.health() != Health::Failed {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.0.submit(GenerateRequest::greedy(self.1.clone(), 1))
+    }
+}
+
+/// Two ways a request can miss the engine's own word on a fault: its events ended without a last
+/// one, or it was refused between the look at the engine's health and its submission. Both are the
+/// fault's, not an unknown error's nor a shutdown's.
+#[tokio::test]
+async fn a_request_the_failure_overtakes_is_a_device_fault() {
+    let ask = r#"{"model": "spark", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}"#;
+    let rig = scripted_over(server_config(), EngineOptions { fail_on: Some(prefill_start()), ..Default::default() });
+    rig.source.manual();
+    let app = rig.app.clone();
+    let overtaken = tokio::spawn(async move { call(&app, chat(ask)).await });
+    let feed = rig.source.feed(0).await;
+    // The engine behind the server fails, on a request of its own.
+    let own = rig.engine.submit(GenerateRequest::greedy(rig.prompt(&["<s>", "x"]), 1)).unwrap();
+    let ended = tokio::task::spawn_blocking(move || own.collect_blocking()).await.unwrap();
+    assert!(matches!(ended.last(), Some(Event::Failed(_))), "{ended:?}");
+    drop((feed, rig.source.held.lock().unwrap().drain(..).collect::<Vec<_>>()));
+    let (status, _, body) = overtaken.await.unwrap();
+    assert_eq!((status, code(&body).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"), "{body}");
+
+    let rig = scripted_over(server_config(), EngineOptions { fail_on: Some(prefill_start()), ..Default::default() });
+    let source = Arc::new(FailsMeanwhile(rig.engine.clone(), rig.prompt(&["<s>", "x"])));
+    let app = router(AppState::with_source(rig.engine.clone(), source, Arc::new(rig.tok.clone()), server_config()));
+    let (status, _, body) = call(&app, chat(ask)).await;
+    assert_eq!((status, code(&body).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"), "{body}");
+
+    // With an engine in good health the first ending is an error of the server's own.
+    let rig = scripted(server_config());
+    rig.source.manual();
+    let app = rig.app.clone();
+    let dropped = tokio::spawn(async move { call(&app, chat(ask)).await });
+    drop((rig.source.feed(0).await, rig.source.held.lock().unwrap().drain(..).collect::<Vec<_>>()));
+    let (status, _, body) = dropped.await.unwrap();
+    assert_eq!((status, code(&body).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"), "{body}");
 }
 
 #[tokio::test]

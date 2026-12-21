@@ -44,7 +44,7 @@ the command line a boolean flag takes no value. Sizes accept a plain byte count 
 | 6 | I/O error |
 | 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares) |
 | 8 | verification or gate failed (`convert --verify`, `bench --gate`) |
-| 9 | device fault during serving |
+| 9 | device fault during serving: a device error, a non-finite logit or a crash of the engine, while answering requests, while draining, or in the `--warmup` step |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
 The first SIGINT or SIGTERM starts a graceful drain (`serve`: stop admitting, finish the active request
@@ -521,7 +521,7 @@ profile the engine runs, `runtime_profile_requested` what `--profile` asked for
 | `Starting` | 503 | `{"status":"starting","stage":"register"}` |
 | `Ready`, `Busy` | 200 | `{"status":"ready","state":"Ready","queue_depth":0,"active":0,"max_concurrency":8,"uptime_s":12.3}` |
 | `Draining` | 503 | `{"status":"draining"}` |
-| `Failed` | 503 | `{"status":"failed","error":"…"}` |
+| `Failed` | 503 | `{"status":"failed","error":"…"}`, for the moment until the server exits with code 9 |
 
 The first 200 defines the end of a **cold start**.
 

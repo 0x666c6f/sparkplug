@@ -13,6 +13,7 @@ use sparkplug_core::engine::{
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
+use sparkplug_core::weights::{TensorRole, WeightStore};
 use sparkplug_core::{HostStatePool, PoolConfig, RuntimeProfile};
 use sparkplug_format::fixture::dense::Variant;
 use sparkplug_format::{MemStore, Tekken};
@@ -45,6 +46,8 @@ pub struct RigOptions {
     pub recipe: RecipeId,
     /// The tiny dense artifact of this variant instead of the hybrid fixture of `recipe`.
     pub dense: Option<Variant>,
+    /// Not-a-number in the artifact's final norm: no pass computes a finite logit.
+    pub nan_norm: bool,
     /// `EngineConfig::runtime_profile` (default `auto`).
     pub runtime_profile: RuntimeProfile,
     pub max_prefill_rows: u32,
@@ -87,6 +90,7 @@ impl Default for RigOptions {
         RigOptions {
             recipe: RecipeId::W25_INT4_MXFP8,
             dense: None,
+            nan_norm: false,
             runtime_profile: RuntimeProfile::Auto,
             max_prefill_rows: 8_192,
             slots: 1,
@@ -127,10 +131,15 @@ pub fn rig() -> Rig {
 }
 
 pub fn rig_with(o: RigOptions) -> Rig {
-    let store = Arc::new(match o.dense {
-        Some(v) => MemStore::from_bytes(&dense_artifact(v)).unwrap(),
-        None => MemStore::from_bytes(artifact(o.recipe)).unwrap(),
-    });
+    let mut bytes = match o.dense {
+        Some(v) => dense_artifact(v),
+        None => artifact(o.recipe).to_vec(),
+    };
+    if o.nan_norm {
+        let at = MemStore::from_bytes(&bytes).unwrap().tensor(TensorRole::FinalNorm, None).unwrap().desc.offset as usize;
+        bytes[at..at + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+    }
+    let store = Arc::new(MemStore::from_bytes(&bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
     // Windows other than the artifact's are the hybrid's (`HybridArch::with_window`); otherwise
     // the program the artifact names, hybrid or dense.

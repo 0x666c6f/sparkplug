@@ -763,13 +763,23 @@ Rules:
      │ fatal             │  └───────────────────────────────────┘
      ▼                   │ shutdown()                           │ shutdown()
   Failed ◄───────────────┴──────────────► Draining ◄────────────┘
-  (any CUDA fault)                           │ active request done or deadline
+  (any fault)                                │ active request done or deadline
                                              ▼
                                           Stopped
 ```
 
 `/healthz` is 200 only in `Ready` and `Busy`. `Failed` is terminal: the process exits non-zero after
 flushing error responses; there is no in-process recovery from a CUDA fault.
+
+A *fault* is a device error, a numeric fault (§9.4) or a panic on the engine thread; the engine does not
+tell them apart. The thread has one way out for all of them: it moves the engine to `Failed`, which no
+later transition replaces (a drain included), closes the queue, and gives every request — active,
+waiting, or halfway through its admission — its `Failed` event. A thread that ended in any other way
+without being asked to leaves the engine `Failed` too, so `/healthz` never reports an engine nobody runs.
+`Engine::failed()` resolves at that moment, and `Engine::drain` of a failed engine returns the fault.
+`serve` waits for the first and checks the second: it closes the listener, gives the connections 2 s to
+flush, writes the flight record and exits with code 9 ([API_AND_CLI.md](API_AND_CLI.md) §1.3), 10 s after
+the fault at the latest if the device no longer answers its own teardown.
 
 ### 7.2 Request state machine
 
@@ -1061,7 +1071,9 @@ keep — the definition under which the restriction is exact bit for bit
 ### 9.4 Faults
 
 Any non-zero `SpkStatus`, or `NUMERIC_FAULT` (a kernel saw a non-finite value in logits or state), fails
-every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`. A
+every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`
+(§7.1). The head a prefill ends with raises it as a step's does, so no request — the one-token warm-up of
+`serve --warmup` among them — is given a token sampled from logits that are not numbers. A
 failed capture (`SPK_E_CAPTURE`) for a non-default graph degrades that shape to eager mode and logs a
 warning; a failed capture of the default graph is fatal at start-up unless `--allow-eager` is given.
 

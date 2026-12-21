@@ -13,8 +13,8 @@ mod prefill;
 pub mod request;
 mod step;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -201,7 +201,8 @@ impl ModelInfo {
     }
 }
 
-/// Engine lifecycle (ARCHITECTURE.md §7.1).
+/// Engine lifecycle (ARCHITECTURE.md §7.1). `Failed` is terminal: a device error, a numeric fault or
+/// a panic on the engine thread ends the engine, and only a new process brings it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
     Starting,
@@ -221,9 +222,20 @@ impl Health {
     }
 }
 
+/// Locks `m` even if a thread panicked while it held the lock: what the engine shares behind one —
+/// counters, the transition log, the queue — is whole between any two statements, and `/healthz` and
+/// `/metrics` have to answer after a panic too.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(crate) struct Shared {
     pub fifo: Fifo,
-    pub health: std::sync::atomic::AtomicU8,
+    health: AtomicU8,
+    /// What moved the engine to `Failed`: set before the health says so, once.
+    fault: OnceLock<EngineError>,
+    /// Notified when it does ([`Engine::failed`]).
+    failure: tokio::sync::Notify,
     pub stats: Mutex<EngineStats>,
     pub log: Mutex<TransitionLog>,
     pub next_id: AtomicU64,
@@ -234,17 +246,62 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub fn set_health(&self, h: Health) {
-        self.health.store(h.code(), Ordering::SeqCst);
+    fn new(queue_capacity: usize, tel: Telemetry) -> Shared {
+        Shared {
+            fifo: Fifo::new(queue_capacity),
+            health: AtomicU8::new(Health::Starting.code()),
+            fault: OnceLock::new(),
+            failure: tokio::sync::Notify::new(),
+            stats: Mutex::new(EngineStats::default()),
+            log: Mutex::new(TransitionLog::default()),
+            next_id: AtomicU64::new(1),
+            deadline: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+            tel: Arc::new(tel),
+        }
     }
     pub fn health(&self) -> Health {
         Health::from_code(self.health.load(Ordering::SeqCst))
     }
+    /// Moves the lifecycle on, from any state but `Failed`, which nothing replaces.
+    pub fn set_health(&self, h: Health) {
+        let mut now = self.health();
+        while now != Health::Failed {
+            match self.health.compare_exchange(now.code(), h.code(), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(other) => now = Health::from_code(other),
+            }
+        }
+    }
+    /// `from` → `to` if the engine is still in `from`: a drain or a failure that began meanwhile stands.
+    pub fn turn(&self, from: Health, to: Health) {
+        let _ = self.health.compare_exchange(from.code(), to.code(), Ordering::SeqCst, Ordering::SeqCst);
+    }
+    /// The engine has failed, by `e` or by the fault before it: it takes nothing from here on, and
+    /// the requests still waiting fail with it. The active ones are the engine thread's to fail.
+    pub fn fail(&self, e: &EngineError) {
+        let _ = self.fault.set(e.clone());
+        self.set_health(Health::Failed);
+        for q in self.fifo.close() {
+            step::fail_unrun(self, q, e.clone());
+        }
+        self.failure.notify_waiters();
+    }
+    async fn failed(&self) -> EngineError {
+        loop {
+            // Registered before the look, so a failure between the two still wakes this.
+            let woken = self.failure.notified();
+            if let Some(e) = self.fault.get() {
+                return e.clone();
+            }
+            woken.await;
+        }
+    }
     pub fn transition(&self, id: RequestId, s: RequestState) {
-        self.log.lock().unwrap().push(id, s);
+        locked(&self.log).push(id, s);
     }
     pub fn stat(&self, f: impl FnOnce(&mut EngineStats)) {
-        f(&mut self.stats.lock().unwrap());
+        f(&mut locked(&self.stats));
     }
 }
 
@@ -298,16 +355,7 @@ impl Engine {
             max_host_k: if verifies && drafter.is_some() { cfg.host_drafts.max_k.min(spec.max_window_k) } else { 0 },
             runtime_profile,
         };
-        let shared = Arc::new(Shared {
-            fifo: Fifo::new(cfg.queue_capacity),
-            health: std::sync::atomic::AtomicU8::new(Health::Starting.code()),
-            stats: Mutex::new(EngineStats::default()),
-            log: Mutex::new(TransitionLog::default()),
-            next_id: AtomicU64::new(1),
-            deadline: Mutex::new(None),
-            stopping: AtomicBool::new(false),
-            tel: Arc::new(Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile)),
-        });
+        let shared = Arc::new(Shared::new(cfg.queue_capacity, Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile)));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let sh = shared.clone();
         let c = cfg.clone();
@@ -381,24 +429,32 @@ impl Engine {
         self.shared.health()
     }
 
+    /// Resolves with the fault once the engine has failed, at once if it already has. `Failed` is
+    /// terminal: a server that waits here ends its process, and whoever supervises it starts a new
+    /// one (API_AND_CLI.md §1.3, exit code 9).
+    pub async fn failed(&self) -> EngineError {
+        self.shared.failed().await
+    }
+
     /// The engine's telemetry (default on): histograms, counters, the span ring.
     pub fn telemetry(&self) -> &Arc<Telemetry> {
         &self.shared.tel
     }
 
     pub fn stats(&self) -> EngineStats {
-        let mut s = self.shared.stats.lock().unwrap().clone();
+        let mut s = locked(&self.shared.stats).clone();
         s.queued = self.shared.fifo.len() as u32;
         s
     }
 
     /// The state transitions recorded for a request.
     pub fn request_log(&self, id: RequestId) -> Vec<RequestState> {
-        self.shared.log.lock().unwrap().of(id)
+        locked(&self.shared.log).of(id)
     }
 
     /// Stops admitting, lets the active requests finish until `deadline`, then cancels them; queued
-    /// requests are cancelled. Returns once the engine thread has stopped.
+    /// requests are cancelled. Returns once the engine thread has stopped, with the fault if the
+    /// engine had failed or failed on the way.
     pub fn shutdown(self, deadline: Duration) -> Result<(), EngineError> {
         self.stop(deadline)
     }
@@ -414,20 +470,20 @@ impl Engine {
     }
 
     fn stop(&self, deadline: Duration) -> Result<(), EngineError> {
-        if self.health() != Health::Failed {
-            self.shared.set_health(Health::Draining);
-        }
-        *self.shared.deadline.lock().unwrap() = Some(Instant::now() + deadline);
+        self.shared.set_health(Health::Draining);
+        *locked(&self.shared.deadline) = Some(Instant::now() + deadline);
         self.shared.stopping.store(true, Ordering::SeqCst);
         for q in self.shared.fifo.close() {
             step::finish_unrun(&self.shared, q, FinishReason::Cancelled);
         }
-        if let Some(t) = self.thread.lock().unwrap().take() {
-            t.join().map_err(|_| EngineError::Stopped)?;
+        if let Some(t) = locked(&self.thread).take() {
+            // A thread that ended in a panic has failed the engine itself.
+            let _ = t.join();
         }
-        if self.health() != Health::Failed {
-            self.shared.set_health(Health::Stopped);
+        if let Some(e) = self.shared.fault.get() {
+            return Err(e.clone());
         }
+        self.shared.set_health(Health::Stopped);
         Ok(())
     }
 }
@@ -448,6 +504,95 @@ mod tests {
         assert_eq!((c.max_concurrency, c.max_prefill_rows), (8, 8_192));
         assert!(c.telemetry.enabled);
         assert!(!c.is_lossy());
+    }
+
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared::new(2, Telemetry::new(TelemetryConfig::default())))
+    }
+
+    fn fault(m: &str) -> EngineError {
+        EngineError::Device(m.into())
+    }
+
+    #[test]
+    fn failed_is_terminal_and_the_first_fault_stands() {
+        let sh = shared();
+        assert_eq!(sh.health(), Health::Starting);
+        sh.set_health(Health::Ready);
+        sh.turn(Health::Busy, Health::Ready);
+        sh.turn(Health::Ready, Health::Busy);
+        assert_eq!(sh.health(), Health::Busy);
+        // A drain that began meanwhile is not undone by the engine going on with its work.
+        sh.set_health(Health::Draining);
+        sh.turn(Health::Ready, Health::Busy);
+        sh.turn(Health::Busy, Health::Ready);
+        assert_eq!(sh.health(), Health::Draining);
+        sh.fail(&fault("the first"));
+        sh.fail(&fault("the second"));
+        for h in [Health::Ready, Health::Busy, Health::Draining, Health::Stopped] {
+            sh.set_health(h);
+            sh.turn(h, Health::Ready);
+        }
+        assert_eq!((sh.health(), sh.fault.get()), (Health::Failed, Some(&fault("the first"))));
+    }
+
+    #[test]
+    fn an_engine_thread_that_ends_unasked_has_failed_and_one_that_was_stopped_has_not() {
+        let end = |sh: &Arc<Shared>| {
+            let ended = step::Ended(sh.clone());
+            std::thread::spawn(move || drop(ended)).join().unwrap();
+        };
+        let sh = shared();
+        sh.set_health(Health::Busy);
+        end(&sh);
+        assert_eq!(sh.health(), Health::Failed, "nobody asked it to end");
+        assert!(matches!(sh.fifo.pop(), fifo::Next::Stop), "and it takes no more requests");
+        let sh = shared();
+        sh.set_health(Health::Draining);
+        sh.stopping.store(true, Ordering::SeqCst);
+        end(&sh);
+        assert_eq!((sh.health(), sh.fault.get()), (Health::Draining, None));
+        // Stopping, it may still panic: in the teardown of a device, say.
+        let ended = step::Ended(sh.clone());
+        let panicked = std::thread::spawn(move || {
+            let _ended = ended;
+            panic!("injected");
+        });
+        assert!(panicked.join().is_err());
+        assert_eq!(sh.health(), Health::Failed);
+    }
+
+    #[test]
+    fn a_panic_under_a_lock_leaves_the_counters_and_the_queue_usable() {
+        let sh = shared();
+        let held = sh.clone();
+        let panicked = std::thread::spawn(move || {
+            let (_stats, _log, _deadline) = (held.stats.lock().unwrap(), held.log.lock().unwrap(), held.deadline.lock().unwrap());
+            panic!("injected");
+        });
+        assert!(panicked.join().is_err());
+        assert!(sh.stats.is_poisoned() && sh.log.is_poisoned() && sh.deadline.is_poisoned());
+        sh.stat(|s| s.failed += 1);
+        sh.transition(RequestId(7), RequestState::Queued);
+        assert_eq!((locked(&sh.stats).failed, locked(&sh.log).of(RequestId(7)).len(), *locked(&sh.deadline)), (1, 1, None));
+    }
+
+    #[test]
+    fn a_failure_wakes_whoever_waits_for_it_and_answers_whoever_asks_later() {
+        let sh = shared();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let early = sh.clone();
+            let early = tokio::spawn(async move { early.failed().await });
+            // The waiter runs up to its wait; the failure comes from another thread, as the engine's does.
+            tokio::task::yield_now().await;
+            assert!(!early.is_finished());
+            let engine = sh.clone();
+            std::thread::spawn(move || engine.fail(&fault("injected"))).join().unwrap();
+            let within = Duration::from_secs(10);
+            assert_eq!(tokio::time::timeout(within, early).await.expect("the waiter was not woken").unwrap(), fault("injected"));
+            assert_eq!(tokio::time::timeout(within, sh.failed()).await, Ok(fault("injected")));
+        });
     }
 
     #[test]

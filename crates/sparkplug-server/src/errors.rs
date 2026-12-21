@@ -4,6 +4,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+/// What `/healthz` and every later request say of an engine that has failed; the reason is in the log.
+pub(crate) const ENGINE_FAILED: &str = "the engine failed; see the server log";
+
 /// One row of the error table: HTTP status, `type`, `code`, and the offending field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiError {
@@ -94,6 +97,11 @@ impl ApiError {
     /// 500: a CUDA or numeric fault.
     pub fn device_fault(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "device_fault", message)
+    }
+
+    /// The `device_fault` of a request that finds the engine already failed, by another's fault.
+    pub fn engine_failed() -> ApiError {
+        ApiError::device_fault(ENGINE_FAILED)
     }
 
     /// 503: the engine is starting.

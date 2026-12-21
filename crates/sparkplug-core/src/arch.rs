@@ -178,7 +178,8 @@ impl GridBitmap {
 pub struct PrefillRows {
     pub start: Position,
     pub len: u32,
-    /// Produce logits for the last row of the pass.
+    /// Produce logits for the last row of the pass: the prompt's last, whose logits the first token
+    /// is sampled from. One that is not finite raises NUMERIC_FAULT in the control block, as in a step.
     pub want_logits: bool,
     pub checkpoints: GridBitmap,
     /// Ring entry holding the state before the pass, and the entry receiving the state after it.

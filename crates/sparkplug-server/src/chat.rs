@@ -413,7 +413,15 @@ impl Run {
                 };
                 Some(Err(self.fail(Outcome::Failed, error)))
             }
-            None => Some(Err(self.fail(Outcome::Failed, ApiError::internal("the engine dropped the request")))),
+            // Every request the engine takes ends with an event; one it failed misses it only if its
+            // reader was a channel's length behind.
+            None => {
+                let error = match self.s.engine().health() {
+                    Health::Failed => ApiError::engine_failed(),
+                    _ => ApiError::internal("the engine dropped the request"),
+                };
+                Some(Err(self.fail(Outcome::Failed, error)))
+            }
         }
     }
 
@@ -519,7 +527,7 @@ fn start(s: &AppState, body: &[u8]) -> Result<(Run, Vec<Piece>), ApiError> {
         Health::Ready | Health::Busy => {}
         Health::Starting => return Err(ApiError::not_ready()),
         Health::Draining | Health::Stopped => return Err(ApiError::shutting_down()),
-        Health::Failed => return Err(ApiError::device_fault("the engine failed; see the server log")),
+        Health::Failed => return Err(ApiError::engine_failed()),
     }
     let (cfg, info) = (s.config(), e.info());
     let mut req = ChatRequest::parse(body, &Limits { served: &cfg.served_model_names, strict: cfg.strict_requests, vocab_size: info.vocab_size })?;
@@ -554,6 +562,8 @@ fn start(s: &AppState, body: &[u8]) -> Result<(Run, Vec<Piece>), ApiError> {
     let generation = s.source().submit(generate).map_err(|r| {
         let error = match r {
             Rejected::QueueFull => ApiError::queue_full(),
+            // It failed after the look above, or a drain began.
+            Rejected::NotAccepting if e.health() == Health::Failed => ApiError::engine_failed(),
             Rejected::NotAccepting => ApiError::shutting_down(),
             Rejected::TooLong { prompt, max_context } => return ApiError::context_length_exceeded(prompt, max_context),
             Rejected::Invalid(m) => return ApiError { param: None, ..ApiError::invalid_value("", m) },

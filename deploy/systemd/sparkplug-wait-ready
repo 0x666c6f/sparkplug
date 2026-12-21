@@ -3,8 +3,9 @@
 # unit turns active only when the server is ready (serve has no sd_notify).
 #
 # Usage: sparkplug-wait-ready [SECONDS]   (default 290; the unit's TimeoutStartSec bounds it as well)
-# Reads SPARKPLUG_HOST and SPARKPLUG_PORT from the unit's environment. Exits 0 when ready, 1 when the
-# server reports `failed` or the time is up. /healthz needs no API key.
+# Reads SPARKPLUG_HOST and SPARKPLUG_PORT from the unit's environment, and the server's process id from
+# MAINPID, which systemd sets. Exits 0 when ready; 1 when the server has exited or reports `failed`, or
+# when the time is up. /healthz needs no API key.
 set -u
 
 limit=${1:-290}
@@ -25,6 +26,11 @@ fi
 
 start=$(date +%s)
 while :; do
+    # A server that is gone will not get ready, and systemd restarts it only once this script ends.
+    if [ -n "${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
+        echo "sparkplug-wait-ready: the server (pid $MAINPID) exited before it was ready" >&2
+        exit 1
+    fi
     # The body, then the status code on a line of its own.
     reply=$(curl -s --max-time 2 -w '\n%{http_code}' "$url" 2>/dev/null) || reply=''
     code=$(printf '%s\n' "$reply" | tail -n 1)

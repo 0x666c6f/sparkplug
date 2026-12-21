@@ -1,12 +1,15 @@
 //! `sparkplug serve` (API_AND_CLI.md §2): start-up against the cold-start budget, the HTTP
 //! contract, and the lifecycle of API_AND_CLI.md §1.3 — the first SIGINT or SIGTERM drains (no new
 //! request is admitted, the active ones get `--shutdown-grace` seconds, then are cancelled), the
-//! second exits at once with 130 or 143.
+//! second exits at once with 130 or 143. A fault of the engine ends the process with exit code 9 as
+//! soon as the requests it failed are answered: there is no recovery inside the process
+//! (ARCHITECTURE.md §7.1), so whatever supervises it has to see it end.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::engine::{Event, GenerateRequest};
 use sparkplug_core::tokenizer::Tokenizer;
+use sparkplug_core::EngineError;
 use sparkplug_server::{ReasoningEffort, ReasoningField, StreamGranularity};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
@@ -17,9 +20,28 @@ use crate::model::{self, Loaded, PoolArgs};
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 
-/// After the engine has drained, every stream has had its last event; connections get this long
-/// to flush and close before the process exits anyway.
+/// After the engine has drained or failed, every stream has had its last event; connections get this
+/// long to flush and close before the process exits anyway.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// A process whose engine has failed ends within this time, whatever state the device is in.
+const FAULT_EXIT: Duration = Duration::from_secs(10);
+
+/// The end of a server whose engine has failed: exit code 9, which a supervisor restarts. Starts the
+/// clock on [`FAULT_EXIT`] as well: closing connections, the flight record and the device's own
+/// teardown are done long before it, unless the device that faulted no longer answers.
+fn engine_failed(context: &str, e: &EngineError) -> Fail {
+    std::thread::spawn(|| {
+        std::thread::sleep(FAULT_EXIT);
+        eprintln!("sparkplug: the device did not shut down within {} s of its fault", FAULT_EXIT.as_secs());
+        std::process::exit(DEVICE_FAULT.into());
+    });
+    let reason = match e {
+        EngineError::Device(m) => m.clone(),
+        other => other.to_string(),
+    };
+    Fail::new(DEVICE_FAULT, format!("{context}: {reason}"))
+}
 
 /// `--warmup`: one decode step before ready, so that the first request does not pay for what the
 /// device loads lazily. The prompt is one token no request starts with (requests start with
@@ -30,12 +52,14 @@ fn warm_up(m: &Loaded) -> Result<()> {
     let id = ["<pad>", "</s>", "<unk>"].iter().filter_map(|s| t.special(s)).find(|&id| id != bos).unwrap_or(0);
     let req = GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(vec![id], 1) };
     let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, format!("warm-up step: {e}")))?;
-    while let Some(ev) = g.next_blocking() {
-        if let Event::Failed(e) = ev {
-            return Err(Fail::new(DEVICE_FAULT, format!("warm-up step: {e}")));
+    loop {
+        match g.next_blocking() {
+            Some(Event::Finished { .. }) => return Ok(()),
+            Some(Event::Failed(e)) => return Err(engine_failed("warm-up step", &e)),
+            Some(_) => {}
+            None => return Err(engine_failed("warm-up step", &EngineError::Stopped)),
         }
     }
-    Ok(())
 }
 
 async fn next_signal(int: &mut Signal, term: &mut Signal) -> i32 {
@@ -96,7 +120,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     let state = sparkplug_server::AppState::new(m.engine.clone(), Arc::new(m.tokenizer.clone()), cfg);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| Fail::new(UNCLASSIFIED, format!("tokio runtime: {e}")))?;
     let grace = Duration::from_secs(a.shutdown_grace);
-    let code = rt.block_on(async {
+    let ended = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind((a.host.as_str(), a.port)).await.map_err(|e| Fail::new(IO, format!("bind {}:{}: {e}", a.host, a.port)))?;
         let addr = listener.local_addr().map_err(|e| Fail::new(IO, e.to_string()))?;
         let sig = |kind| signal(kind).map_err(|e| Fail::new(UNCLASSIFIED, format!("signal handler: {e}")));
@@ -113,6 +137,13 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         tokio::select! {
             r = &mut server => return r.map(|()| OK).map_err(|e| Fail::new(IO, format!("server: {e}"))),
             _ = next_signal(&mut int, &mut term) => {}
+            fault = m.engine.failed() => {
+                // The requests it had are getting their errors: let the responses out, then go.
+                let failed = engine_failed("the engine failed", &fault);
+                let _ = stop.send(());
+                let _ = tokio::time::timeout(CLOSE_GRACE, &mut server).await;
+                return Err(failed);
+            }
         }
         eprintln!("draining (up to {} s; a second signal exits at once)", grace.as_secs());
         let _ = stop.send(());
@@ -130,12 +161,16 @@ pub fn run(a: ServeArgs) -> Result<u8> {
             }
             d = finish => match d {
                 Ok(Ok(())) => Ok(OK),
-                Ok(Err(e)) => Err(Fail::new(UNCLASSIFIED, format!("drain: {e}"))),
+                Ok(Err(fault)) => Err(engine_failed("the engine failed while draining", &fault)),
                 Err(e) => Err(Fail::new(UNCLASSIFIED, format!("drain: {e}"))),
             },
         }
-    })?;
-    m.finish_trace()?;
+    });
+    // The flight record is complete however the server ended; the fault matters more than a record
+    // that could not be written.
+    let traced = m.finish_trace();
+    let code = ended?;
+    traced?;
     eprintln!("stopped");
     Ok(code)
 }

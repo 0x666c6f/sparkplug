@@ -1529,8 +1529,9 @@ impl BoundArch for BoundHybrid {
         let pass = Pass::Prefill(rows);
         self.trunk(pass, sink)?;
         if rows.want_logits {
-            // The last pass: its drafter rows wait for the first token (`emit_first`).
-            return self.head(sink, HeadMode::Full, self.bufs.fin + bf16_rows(rows.len - 1, self.dims.d_model), 1, 0);
+            // The last pass: its drafter rows wait for the first token (`emit_first`). The control
+            // block is where K13 raises NUMERIC_FAULT.
+            return self.head(sink, HeadMode::Full, self.bufs.fin + bf16_rows(rows.len - 1, self.dims.d_model), 1, self.control.ctl);
         }
         if rows.mtp {
             let Some(m) = &self.mtp else { return Err(ArchError::Unsupported("the artifact has no MTP drafter".into())) };

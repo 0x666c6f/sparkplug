@@ -1,9 +1,10 @@
 //! The bounded FIFO queue: admission order for the multi-slot engine (ARCHITECTURE.md §7.3, ADR-003).
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
+use super::locked;
 use super::request::{Event, GenerateRequest};
 use crate::error::Rejected;
 use crate::ids::RequestId;
@@ -48,7 +49,7 @@ impl Fifo {
     /// recorded before the engine can admit it). Cancelled entries are removed to make room and
     /// handed back for the caller to finish; a rejected request is handed back with the reason.
     pub fn push(&self, q: Queued, on_queued: impl FnOnce(&Queued)) -> Result<Vec<Queued>, Box<(Rejected, Queued)>> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = locked(&self.inner);
         if !g.open {
             return Err(Box::new((Rejected::NotAccepting, q)));
         }
@@ -66,7 +67,7 @@ impl Fifo {
 
     /// Blocks for the next request; `Stop` once closed and drained by `close`.
     pub fn pop(&self) -> Next {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = locked(&self.inner);
         loop {
             // Cancelled entries are handed out too: the engine records them as done without running them.
             if let Some(q) = g.items.pop_front() {
@@ -75,13 +76,13 @@ impl Fifo {
             if !g.open {
                 return Next::Stop;
             }
-            g = self.cv.wait(g).unwrap();
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
     /// The next request without blocking: `None` if the queue is empty and open.
     pub fn try_pop(&self) -> Option<Next> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = locked(&self.inner);
         match g.items.pop_front() {
             Some(q) => Some(Next::Request(Box::new(q))),
             None if !g.open => Some(Next::Stop),
@@ -91,7 +92,7 @@ impl Fifo {
 
     /// Stops admitting; returns the requests still queued.
     pub fn close(&self) -> Vec<Queued> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = locked(&self.inner);
         g.open = false;
         self.cv.notify_all();
         g.items.drain(..).collect()
@@ -99,7 +100,7 @@ impl Fifo {
 
     pub fn len(&self) -> usize {
         // Cancelled entries stay queued until the engine pops and finishes them (I2).
-        let g = self.inner.lock().unwrap();
+        let g = locked(&self.inner);
         g.items.iter().filter(|x| !x.cancelled()).count()
     }
 }

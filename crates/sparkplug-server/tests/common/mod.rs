@@ -255,7 +255,12 @@ pub struct Rig {
 
 /// A server whose chat completions come from scripts.
 pub fn scripted(cfg: ServerConfig) -> Rig {
-    let (engine, tok, gate) = engine(EngineOptions::default());
+    scripted_over(cfg, EngineOptions::default())
+}
+
+/// [`scripted`] with a choice of the engine behind it, whose health the server reports.
+pub fn scripted_over(cfg: ServerConfig, o: EngineOptions) -> Rig {
+    let (engine, tok, gate) = engine(o);
     let info = engine.info();
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
     let state = AppState::with_source(engine.clone(), source.clone(), Arc::new(tok.clone()), cfg);

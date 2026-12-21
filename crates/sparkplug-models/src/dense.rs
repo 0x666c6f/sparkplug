@@ -601,7 +601,8 @@ impl BoundArch for BoundDense {
         if rows.want_logits {
             let last = self.bufs.x + bf16_rows(rows.len - 1, self.dims.d_model);
             self.norm(sink, 1, last, self.final_norm, self.bufs.fin)?;
-            return self.head(sink, HeadMode::Full, self.bufs.fin, 1, 0);
+            // The control block is where K13 raises NUMERIC_FAULT.
+            return self.head(sink, HeadMode::Full, self.bufs.fin, 1, self.control.ctl);
         }
         Ok(())
     }

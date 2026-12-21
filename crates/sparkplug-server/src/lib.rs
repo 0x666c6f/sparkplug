@@ -285,7 +285,7 @@ async fn healthz(State(s): State<AppState>) -> Response {
                    "max_concurrency": s.0.cfg.max_concurrency, "uptime_s": s.0.started.elapsed().as_secs_f64()}),
         ),
         Health::Draining | Health::Stopped => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "draining"})),
-        Health::Failed => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "failed", "error": "the engine failed; see the server log"})),
+        Health::Failed => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "failed", "error": errors::ENGINE_FAILED})),
     };
     (code, axum::Json(body)).into_response()
 }

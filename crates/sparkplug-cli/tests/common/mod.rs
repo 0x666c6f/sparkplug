@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use sparkplug_core::weights::TensorRole;
 use sparkplug_format::fixture::{self, TinyPaths};
 
 pub fn bin() -> Command {
@@ -69,6 +70,21 @@ pub fn fixture() -> &'static Fixture {
         assert_eq!(code(&o), 0, "{}", stderr(&o));
         Fixture { convert_output: stdout(&o), dir, paths, artifact }
     })
+}
+
+/// The tiny artifact with not-a-number in its final norm, written to `dir`: whatever the model reads,
+/// its logits are not finite, which is a numeric fault. The payload is not checked at a normal
+/// start, so the server comes up and the first forward pass finds it.
+pub fn faulty_artifact(dir: &Path) -> PathBuf {
+    let source = &fixture().artifact;
+    let (index, _) = sparkplug_format::Artifact::open(source).unwrap();
+    let norm = index.tensors.iter().find(|t| t.role() == Some(TensorRole::FinalNorm)).expect("a final norm");
+    let mut bytes = std::fs::read(source).unwrap();
+    // All ones is not a number in every float format.
+    bytes[norm.offset as usize..][..4].fill(0xff);
+    let path = dir.join("faulty.splug");
+    std::fs::write(&path, bytes).unwrap();
+    path
 }
 
 /// The tiny dense checkpoint (consolidated layout) and the artifact the CLI converted from it

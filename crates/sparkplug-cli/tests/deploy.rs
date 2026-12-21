@@ -6,9 +6,9 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::{bin, code, fixture, http_get_with, metric, s, stderr, stdout, Server};
+use common::{bin, code, faulty_artifact, fixture, http_get_with, metric, s, stderr, stdout, Server};
 
 const UNIT: &str = include_str!("../../../deploy/systemd/sparkplug.service");
 const ENV_EXAMPLE: &str = include_str!("../../../deploy/systemd/sparkplug.env.example");
@@ -170,6 +170,44 @@ fn the_unit_restarts_a_faulted_server_and_not_a_misconfigured_one() {
         assert_eq!(code(&o), exit, "{variable}={value}: {}", stderr(&o));
         assert!(stay_down.contains(&code(&o)));
     }
+    // A device that faults is worth another start: here in the warm-up step the unit asks for.
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = here(shipped_environment());
+    env.insert("SPARKPLUG_MODEL".into(), s(&faulty_artifact(dir.path())).into());
+    let o = unit_command(&env).output().unwrap();
+    assert_eq!(code(&o), 9, "{}", stderr(&o));
+    assert!(!stay_down.contains(&code(&o)));
+}
+
+/// The probe watches the process it waits for (systemd names it in `$MAINPID`): when a start fails
+/// after the server ran — a fault in the warm-up step — the probe ends with it, instead of
+/// holding the restart back until its own limit. That limit is so long that three failed starts would never
+/// fall inside the interval that bounds them.
+#[test]
+fn the_probe_gives_up_when_the_server_is_gone() {
+    let env = here(shipped_environment());
+    let probe = |pid: u32, seconds: &str| {
+        // A port nobody listens on: the server is not up yet, or not any more.
+        let mut c = Command::new(WAIT_READY);
+        c.arg(seconds).envs(&env).env("SPARKPLUG_PORT", "1").env("MAINPID", pid.to_string()).stdin(Stdio::null());
+        let t = Instant::now();
+        let o = c.output().unwrap();
+        (code(&o), stderr(&o), t.elapsed())
+    };
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let (exit, said, took) = probe(gone.id(), "60");
+    assert_eq!(exit, 1, "{said}");
+    assert!(said.contains("exited"), "{said}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    // While the process lives, the probe waits for as long as it was told.
+    let (exit, said, took) = probe(std::process::id(), "2");
+    assert_eq!(exit, 1, "{said}");
+    assert!(said.contains("not ready after 2 s"), "{said}");
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    // The bound the unit promises holds with room to spare: three such starts, each with the pause before it.
+    let seconds = |section: &str, key: &str| directives(section, key).last().unwrap().parse::<u64>().unwrap();
+    assert!(seconds("Unit", "StartLimitBurst") * (seconds("Service", "RestartSec") + 30) < seconds("Unit", "StartLimitIntervalSec"));
 }
 
 /// The unit's time limits leave room for what they bound: the drain (the grace, then two seconds

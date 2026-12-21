@@ -7,10 +7,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use common::{code, fixture, metric, run, s, stderr, Server};
+use common::{code, faulty_artifact, fixture, http_post, metric, run, s, stderr, Server};
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
+const SIGSTOP: i32 = 19;
+const SIGCONT: i32 = 18;
 const C8: [&str; 2] = ["--max-concurrency", "8"];
 
 /// A request the client never finishes: the headers without the blank line that ends them.
@@ -108,6 +110,73 @@ fn a_request_never_finished_does_not_hold_the_drain_past_its_grace() {
     // The engine drained at once; the connection got its two seconds to close, and no more.
     assert!(t.elapsed() > Duration::from_millis(1500) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     assert!(srv.log.iter().any(|l| l == "stopped"), "{}", srv.log.join("\n"));
+}
+
+/// A chat request with a prompt of about `words` words.
+fn ask(words: usize) -> String {
+    format!("{{\"model\":\"nemochonk-nano\",\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}", "hello ".repeat(words))
+}
+
+/// API_AND_CLI.md §1.3, exit code 9: the request the fault happened in is answered, and then the
+/// process ends — by itself, where it used to answer 500 until somebody restarted it.
+#[test]
+fn a_device_fault_ends_the_server_with_exit_code_9() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bad, trace) = (faulty_artifact(dir.path()), dir.path().join("trace.jsonl"));
+    let mut srv = Server::try_start_on(&bad, &["--trace-out", s(&trace)]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(srv.get("/healthz").0, 200, "nothing has run yet");
+    // A connection in the middle of a request does not keep a failed server alive.
+    let _held = half_sent_request(&srv.addr);
+    let t = Instant::now();
+    let (status, body) = http_post(&srv.addr, "/v1/chat/completions", &ask(1));
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("\"device_fault\"") && body.contains("non-finite logits"), "{body}");
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(9), "{}", srv.log.join("\n"));
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    let log = srv.log.join("\n");
+    assert!(log.contains("sparkplug: the engine failed: ") && log.contains("non-finite logits"), "{log}");
+    assert!(!log.contains("\nstopped"), "it did not stop, it failed: {log}");
+    assert!(TcpStream::connect(&srv.addr).is_err(), "the socket is closed");
+    // The flight recorder is flushed on this way out too: it is what one looks at next.
+    let trace = std::fs::read_to_string(&trace).unwrap();
+    assert!(trace.lines().any(|l| l.contains("\"failed\"")), "{trace}");
+}
+
+/// A drain that ends in a fault did not end well: exit 9, not 0. The request runs while the signal
+/// arrives, so the fault comes before it, during the drain, or as it begins.
+#[test]
+fn a_fault_while_draining_is_exit_code_9_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut srv = Server::try_start_on(&faulty_artifact(dir.path()), &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let addr = srv.addr.clone();
+    let request = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &ask(150)));
+    // Stopped as soon as the request is in the engine, it has the signal pending when it goes on.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, health) = srv.get("/healthz");
+        if status != 200 || health.contains("\"active\":1") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the request never ran: {health}");
+    }
+    for signal in [SIGSTOP, SIGTERM, SIGCONT] {
+        srv.signal(signal);
+    }
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(9), "{}", srv.log.join("\n"));
+    let log = srv.log.join("\n");
+    assert!(log.contains("sparkplug: the engine failed"), "{log}");
+    let (status, body) = request.join().unwrap();
+    assert_eq!(status, 500, "{body}");
+}
+
+/// The warm-up step is the first forward pass of a server started with `--warmup`: if the device
+/// cannot run it, the server never listens.
+#[test]
+fn a_fault_in_the_warm_up_step_is_exit_code_9_before_the_socket_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (exit, log) = Server::try_start_on(&faulty_artifact(dir.path()), &["--warmup"]).err().expect("a server that cannot run a step");
+    assert_eq!(exit, Some(9), "{log}");
+    assert!(log.contains("sparkplug: warm-up step: ") && log.contains("non-finite logits"), "{log}");
 }
 
 #[test]
