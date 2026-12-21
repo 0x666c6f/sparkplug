@@ -11,9 +11,13 @@ use sparkplug_core::engine::{
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
+use sparkplug_core::{HostStatePool, PoolConfig, RuntimeProfile};
+use sparkplug_format::fixture::dense::Variant;
 use sparkplug_format::{MemStore, Tekken};
-use sparkplug_models::arch_from_store;
+use sparkplug_models::model_from_store;
+
+/// The seed of the dense fixture every test converts.
+pub const DENSE_SEED: u64 = 7;
 
 /// The bytes of a tiny artifact, converted once per test binary.
 pub fn artifact(recipe: RecipeId) -> &'static [u8] {
@@ -27,8 +31,20 @@ pub fn artifact(recipe: RecipeId) -> &'static [u8] {
     })
 }
 
+/// The bytes of the tiny dense artifact of `variant` (converted on each call: it takes
+/// milliseconds).
+pub fn dense_artifact(variant: Variant) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, report) = sparkplug_format::fixture::dense::build_artifact(dir.path(), DENSE_SEED, variant).unwrap();
+    std::fs::read(&report.output).unwrap()
+}
+
 pub struct RigOptions {
     pub recipe: RecipeId,
+    /// The tiny dense artifact of this variant instead of the hybrid fixture of `recipe`.
+    pub dense: Option<Variant>,
+    /// `EngineConfig::runtime_profile` (default `auto`).
+    pub runtime_profile: RuntimeProfile,
     pub max_prefill_rows: u32,
     pub slots: u32,
     /// `EngineConfig::max_concurrency`; `None` keeps the default (8, clamped to `slots`).
@@ -55,6 +71,8 @@ impl Default for RigOptions {
     fn default() -> Self {
         RigOptions {
             recipe: RecipeId::W25_INT4_MXFP8,
+            dense: None,
+            runtime_profile: RuntimeProfile::Auto,
             max_prefill_rows: 8_192,
             slots: 1,
             max_concurrency: None,
@@ -87,9 +105,12 @@ pub fn rig() -> Rig {
 }
 
 pub fn rig_with(o: RigOptions) -> Rig {
-    let store = Arc::new(MemStore::from_bytes(artifact(o.recipe)).unwrap());
+    let store = Arc::new(match o.dense {
+        Some(v) => MemStore::from_bytes(&dense_artifact(v)).unwrap(),
+        None => MemStore::from_bytes(artifact(o.recipe)).unwrap(),
+    });
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-    let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+    let arch = model_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
     let geom = arch.state_geometry();
     let mut shared = SharedBackend::new();
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
@@ -112,6 +133,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         queue_capacity: 8,
         default_k: o.default_k,
         head: o.head,
+        runtime_profile: o.runtime_profile,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {

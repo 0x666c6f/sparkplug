@@ -1467,7 +1467,7 @@ pub fn arch_from_store(store: &dyn WeightStore, router: &RouterConfig) -> Result
     let routing = match store.arch_id() {
         ArchId::NEMOCHONK_NANO => Routing::from_config(router),
         ArchId::TINY_FIXTURE => Routing::unpruned(),
-        other => return Err(ArchError::Unsupported(format!("architecture id {:#x}", other.0))),
+        other => return Err(ArchError::Unsupported(format!("architecture id {:#x} is not a hybrid (see `model_from_store`)", other.0))),
     };
     Ok(Arc::new(HybridArch::from_store(store, routing)?))
 }

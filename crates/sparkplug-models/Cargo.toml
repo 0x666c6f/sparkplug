@@ -1,6 +1,6 @@
 [package]
 name = "sparkplug-models"
-description = "sparkplug architecture adapters: NemoChonkNano and TinyFixture"
+description = "sparkplug architecture adapters: the hybrid (NemoChonkNano, TinyFixture) and dense GQA (DenseGqa, TinyDense) programs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
