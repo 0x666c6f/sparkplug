@@ -1,0 +1,362 @@
+//! What a suite measures — the in-process engine or a server behind `--url` — and one generation
+//! against it, timed the same way on both: wall time from the request to its end, time to the
+//! first token, and the gap between consecutive events as the client sees them.
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sparkplug_core::engine::{Event, FinishReason, GenerateRequest};
+use sparkplug_core::ids::TokenId;
+use sparkplug_core::telemetry::{GapTracker, Quantiles};
+use sparkplug_core::SamplingParams;
+
+use super::http::{Endpoint, HttpError, SseEnd};
+use super::report::TargetInfo;
+use crate::cli::BenchArgs;
+use crate::fail::{Fail, Result, DEVICE_FAULT, IO, UNCLASSIFIED, USAGE};
+use crate::model::Loaded;
+
+/// The default user message of the decode suite.
+pub const BENCH_PROMPT: &str = "Write a detailed, step-by-step explanation of how a hybrid state-space and attention language model \
+generates text one token at a time, including what is cached between steps and why.";
+
+/// The model card's `min_p`, applied when a suite samples.
+pub const DEFAULT_MIN_P: f32 = 0.005;
+
+/// The benchmark prompt and where it came from: `--prompt`, `--prompt-file`, or the built-in text.
+pub fn bench_prompt(a: &BenchArgs) -> Result<(String, String)> {
+    match (&a.prompt, &a.prompt_file) {
+        (Some(p), _) => Ok((p.clone(), "flag".into())),
+        (None, Some(f)) => {
+            let text = std::fs::read_to_string(f).map_err(|e| Fail::new(IO, format!("--prompt-file {}: {e}", f.display())))?;
+            Ok((text, format!("file:{}", f.display())))
+        }
+        (None, None) => Ok((BENCH_PROMPT.to_string(), "builtin".into())),
+    }
+}
+
+/// The first 16 hex digits of a text's BLAKE3: two reports name the same prompt or visibly do not.
+pub fn fingerprint(text: &str) -> String {
+    sparkplug_format::checksum::hex(&sparkplug_format::checksum::blake3(text.as_bytes())[..8])
+}
+
+pub fn local_info(m: &Loaded, artifact: &Path) -> TargetInfo {
+    let backend = m.engine.info().backend.clone();
+    TargetInfo {
+        kind: "local",
+        judged: !backend.starts_with("reference"),
+        backend,
+        residency: Some(m.residency.to_string()),
+        artifact_path: Some(artifact.display().to_string()),
+        artifact_uuid: Some(m.uuid_hex.clone()),
+        arch: Some(m.artifact_kind.0.to_string()),
+        recipe: Some(m.artifact_kind.1.clone()),
+        url: None,
+        model: None,
+    }
+}
+
+/// A server behind `--url`.
+pub struct Remote {
+    pub ep: Endpoint,
+    pub model: String,
+    pub info: TargetInfo,
+    /// `max_model_len`, when the server says.
+    pub max_context: Option<u64>,
+    /// `x_sparkplug.mtp_k`: the K a sparkplug server runs. `None` for any other server.
+    pub k: Option<u8>,
+    /// How long one request may stay silent.
+    pub timeout: Duration,
+}
+
+fn remote_fail(url: &str, e: HttpError) -> Fail {
+    let code = match &e {
+        HttpError::Connect(_) | HttpError::Io(_) => IO,
+        HttpError::Status { status: 401, .. } => USAGE,
+        _ => UNCLASSIFIED,
+    };
+    Fail::new(code, format!("bench --url {url}: {e}"))
+}
+
+impl Remote {
+    /// Asks `/v1/models` which model to measure and, of a sparkplug server, what it runs.
+    pub fn connect(a: &BenchArgs) -> Result<Remote> {
+        let url = a.url.as_deref().ok_or_else(|| Fail::usage("bench needs --url here"))?;
+        let ep = Endpoint::parse(url, a.api_key.clone()).map_err(|e| Fail::usage(format!("--url {e}")))?;
+        let r = ep.get("/v1/models", Duration::from_secs(10)).map_err(|e| remote_fail(&ep.url(), e))?;
+        if r.status != 200 {
+            return Err(remote_fail(&ep.url(), HttpError::Status { status: r.status, body: r.text() }));
+        }
+        let v: Value =
+            serde_json::from_slice(&r.body).map_err(|e| Fail::new(UNCLASSIFIED, format!("bench --url {}: /v1/models is not JSON: {e}", ep.url())))?;
+        let empty = vec![];
+        let data = v["data"].as_array().unwrap_or(&empty);
+        let names: Vec<&str> = data.iter().filter_map(|d| d["id"].as_str()).collect();
+        let entry = match &a.model {
+            Some(name) => {
+                data.iter().find(|d| d["id"] == name.as_str()).ok_or_else(|| Fail::usage(format!("--model {name}: {} serves {names:?}", ep.url())))?
+            }
+            None => data.first().ok_or_else(|| Fail::new(UNCLASSIFIED, format!("bench --url {}: /v1/models lists no model", ep.url())))?,
+        };
+        let model = entry["id"].as_str().unwrap_or_default().to_string();
+        let x = &entry["x_sparkplug"];
+        let text = |k: &str| x[k].as_str().map(str::to_string);
+        let residency = text("residency");
+        // The reference backend has one residency, and no other backend has it.
+        let reference = residency.as_deref() == Some("host");
+        let backend = match (x.is_object(), reference) {
+            (true, true) => "reference (CPU FP32), over HTTP",
+            (true, false) => "sparkplug, over HTTP",
+            (false, _) => "external server, over HTTP",
+        };
+        let info = TargetInfo {
+            kind: "url",
+            backend: backend.into(),
+            residency,
+            artifact_path: None,
+            artifact_uuid: text("artifact_uuid"),
+            arch: text("arch"),
+            recipe: text("recipe"),
+            url: Some(ep.url()),
+            model: Some(model.clone()),
+            judged: !reference,
+        };
+        Ok(Remote { ep, model, info, max_context: entry["max_model_len"].as_u64(), k: x["mtp_k"].as_u64().map(|k| k as u8), timeout: Duration::from_secs(600) })
+    }
+
+    /// The Prometheus exposition, if the server has one.
+    pub fn metrics(&self) -> Option<String> {
+        self.ep.get("/metrics", Duration::from_secs(10)).ok().filter(|r| r.status == 200).map(|r| r.text())
+    }
+
+    pub fn fail(&self, e: HttpError) -> Fail {
+        remote_fail(&self.ep.url(), e)
+    }
+}
+
+/// The value of one series (name and labels as exposed) in a Prometheus exposition.
+pub fn metric(text: &str, series: &str) -> Option<f64> {
+    text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.trim().parse().ok())
+}
+
+/// The mode tag of the requests a server finished between two scrapes of its `/metrics`:
+/// `external` for a server that does not count requests by mode.
+pub fn mode_between(before: Option<&str>, after: Option<&str>) -> String {
+    let (Some(b), Some(a)) = (before, after) else { return "external".into() };
+    let ran: Vec<&str> = ["lossless_k0", "speculative", "lossy"]
+        .into_iter()
+        .filter(|m| {
+            let series = format!("sparkplug_requests_by_mode_total{{mode=\"{m}\"}}");
+            metric(a, &series).unwrap_or(0.0) > metric(b, &series).unwrap_or(0.0)
+        })
+        .collect();
+    match ran.as_slice() {
+        [] => "external".into(),
+        [one] => one.to_string(),
+        _ => "mixed".into(),
+    }
+}
+
+/// One generation, as the client timed it and as the target described it.
+#[derive(Debug, Clone, Default)]
+pub struct Pass {
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub ttft_s: f64,
+    pub total_s: f64,
+    /// Client-side gap between consecutive token events, µs.
+    pub gap: Quantiles,
+    /// Engine-side inter-token latency, µs (in-process only).
+    pub itl: Option<Quantiles>,
+    pub mode: Option<String>,
+    pub mean_a: Option<f64>,
+    pub cache: Option<String>,
+    pub finish: String,
+    /// Engine-side prefill and queue wait, seconds (in-process only).
+    pub prefill_s: Option<f64>,
+    pub queue_wait_s: Option<f64>,
+    /// False when a server sent no usage: the token counts are then the events seen.
+    pub counted: bool,
+}
+
+impl Pass {
+    /// Tokens ÷ wall time, as the baseline's harness computes it.
+    pub fn tok_s_incl_ttft(&self) -> f64 {
+        if self.total_s > 0.0 {
+            self.completion_tokens as f64 / self.total_s
+        } else {
+            0.0
+        }
+    }
+
+    /// Tokens after the first ÷ time after the first.
+    pub fn decode_tok_s(&self) -> f64 {
+        let decode_s = self.total_s - self.ttft_s;
+        if decode_s > 0.0 {
+            self.completion_tokens.saturating_sub(1) as f64 / decode_s
+        } else {
+            0.0
+        }
+    }
+}
+
+pub fn quantiles_json(q: &Quantiles) -> Value {
+    json!({"count": q.count, "p50": q.p50, "p95": q.p95, "p99": q.p99, "max": q.max, "mean": q.mean})
+}
+
+/// Greedy at temperature 0; otherwise the model card's sampling with the given seed.
+pub fn sampling(temperature: f32, seed: u64) -> SamplingParams {
+    if temperature > 0.0 {
+        SamplingParams { temperature, min_p: DEFAULT_MIN_P, seed, ..SamplingParams::greedy() }
+    } else {
+        SamplingParams::greedy()
+    }
+}
+
+/// One request through the in-process engine. `ignore_eos`: every pass emits exactly `max_tokens`.
+pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperature: f32, seed: u64) -> Result<Pass> {
+    let req = GenerateRequest { ignore_eos: true, sampling: sampling(temperature, seed), ..GenerateRequest::greedy(prompt.to_vec(), max_tokens) };
+    let t0 = Instant::now();
+    let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
+    let (mut gaps, mut ttft, mut n, mut cached, mut fin) = (GapTracker::new(), None, 0u64, 0u32, None);
+    while let Some(ev) = g.next_blocking() {
+        match ev {
+            Event::Started { cached_tokens, .. } => cached = cached_tokens,
+            Event::Tokens { ids, .. } => {
+                gaps.event();
+                ttft.get_or_insert_with(|| t0.elapsed());
+                n += ids.len() as u64;
+            }
+            Event::Finished { reason, timings, .. } => fin = Some((reason, timings)),
+            Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, e.to_string())),
+        }
+    }
+    let total_s = t0.elapsed().as_secs_f64();
+    let (reason, t) = fin.ok_or_else(|| Fail::new(DEVICE_FAULT, "the generation ended without a finish event"))?;
+    Ok(Pass {
+        prompt_tokens: prompt.len() as u64,
+        cached_tokens: cached as u64,
+        completion_tokens: n,
+        ttft_s: ttft.map_or(total_s, |d| d.as_secs_f64()),
+        total_s,
+        gap: gaps.summary(),
+        itl: Some(t.itl),
+        mode: Some(t.mode.name().to_string()),
+        mean_a: Some(t.mean_a),
+        cache: Some(t.cache.name().to_string()),
+        finish: match reason {
+            FinishReason::Stop => "stop",
+            FinishReason::Length => "length",
+            FinishReason::Cancelled => "cancelled",
+        }
+        .into(),
+        prefill_s: Some(t.prefill.as_secs_f64()),
+        queue_wait_s: Some(t.queue_wait.as_secs_f64()),
+        counted: true,
+    })
+}
+
+/// Whether a streamed delta carries generated text: content, reasoning or a tool call. The role
+/// chunk does not — some servers send it before the first token exists.
+pub fn delta_has_text(delta: &Value) -> bool {
+    ["content", "reasoning", "reasoning_content"].iter().any(|k| delta[*k].as_str().is_some_and(|s| !s.is_empty()))
+        || delta["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
+}
+
+/// One streamed chat completion over HTTP, with usage.
+pub fn generate_remote(r: &Remote, user: &str, max_tokens: u32, temperature: f32, seed: u64) -> Result<Pass> {
+    let body = json!({
+        "model": r.model, "messages": [{"role": "user", "content": user}], "max_tokens": max_tokens, "temperature": temperature,
+        "seed": seed, "stream": true, "stream_options": {"include_usage": true},
+    });
+    let (mut gaps, mut ttft, mut events, mut usage, mut finish, mut bad) = (GapTracker::new(), None, 0u64, None, None, None);
+    let t0 = Instant::now();
+    let end =
+        r.ep.post_sse("/v1/chat/completions", &body.to_string(), r.timeout, &mut |data, at| {
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                bad = Some(format!("an event that is not JSON: {}", data.chars().take(120).collect::<String>()));
+                return false;
+            };
+            if let Some(e) = v.get("error") {
+                bad = Some(format!("the stream carried an error: {e}"));
+                return false;
+            }
+            if v["usage"].is_object() {
+                usage = Some(v["usage"].clone());
+            }
+            if let Some(c) = v["choices"].get(0) {
+                if delta_has_text(&c["delta"]) {
+                    gaps.event_at(at);
+                    ttft.get_or_insert_with(|| at.duration_since(t0));
+                    events += 1;
+                }
+                if let Some(f) = c["finish_reason"].as_str() {
+                    finish = Some(f.to_string());
+                }
+            }
+            true
+        })
+        .map_err(|e| r.fail(e))?;
+    let total_s = t0.elapsed().as_secs_f64();
+    if let Some(b) = bad {
+        return Err(Fail::new(UNCLASSIFIED, format!("bench --url {}: {b}", r.ep.url())));
+    }
+    if end != SseEnd::Done {
+        return Err(Fail::new(UNCLASSIFIED, format!("bench --url {}: the stream ended without [DONE]", r.ep.url())));
+    }
+    let u = usage.unwrap_or(Value::Null);
+    Ok(Pass {
+        prompt_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
+        cached_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+        completion_tokens: u["completion_tokens"].as_u64().unwrap_or(events),
+        ttft_s: ttft.map_or(total_s, |d: Duration| d.as_secs_f64()),
+        total_s,
+        gap: gaps.summary(),
+        finish: finish.unwrap_or_else(|| "unknown".into()),
+        counted: u.is_object(),
+        ..Pass::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mode_of_a_remote_run_is_read_from_the_request_counters() {
+        let scrape = |k0: u64, spec: u64| {
+            format!(
+                "# TYPE sparkplug_requests_by_mode_total counter\nsparkplug_requests_by_mode_total{{mode=\"lossless_k0\"}} {k0}\n\
+                 sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {spec}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} 0\n"
+            )
+        };
+        assert_eq!(metric(&scrape(3, 0), "sparkplug_requests_by_mode_total{mode=\"lossless_k0\"}"), Some(3.0));
+        assert_eq!(metric(&scrape(3, 0), "sparkplug_requests_by_mode_total"), None, "a series is named with its labels");
+        assert_eq!(mode_between(Some(&scrape(3, 0)), Some(&scrape(9, 0))), "lossless_k0");
+        assert_eq!(mode_between(Some(&scrape(3, 1)), Some(&scrape(3, 7))), "speculative");
+        assert_eq!(mode_between(Some(&scrape(3, 1)), Some(&scrape(4, 7))), "mixed");
+        assert_eq!(mode_between(Some(&scrape(3, 1)), Some(&scrape(3, 1))), "external", "nothing counted: not a server that says");
+        assert_eq!(mode_between(None, Some(&scrape(1, 1))), "external");
+    }
+
+    #[test]
+    fn a_role_chunk_is_not_a_token() {
+        assert!(!delta_has_text(&json!({"role": "assistant", "content": ""})));
+        assert!(!delta_has_text(&json!({})));
+        assert!(delta_has_text(&json!({"content": "The"})));
+        assert!(delta_has_text(&json!({"reasoning": "Let me"})));
+        assert!(delta_has_text(&json!({"reasoning_content": "Let me"})));
+        assert!(delta_has_text(&json!({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]})));
+    }
+
+    #[test]
+    fn rates_follow_the_baseline_harness() {
+        let p = Pass { completion_tokens: 256, ttft_s: 0.5, total_s: 2.5, ..Pass::default() };
+        assert_eq!(p.tok_s_incl_ttft(), 102.4);
+        assert_eq!(p.decode_tok_s(), 127.5);
+        assert_eq!(Pass::default().decode_tok_s(), 0.0);
+        assert_eq!(fingerprint("abc").len(), 16);
+        assert_ne!(fingerprint("abc"), fingerprint("abd"));
+    }
+}
