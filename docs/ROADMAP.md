@@ -356,7 +356,8 @@ Needle at 32K `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md and evi
 ## 10. After version 1
 
 Not planned, not estimated; listed so that version 1 does not close them off
-([SPEC.md](SPEC.md) §11).
+([SPEC.md](SPEC.md) §11). [V2_IDEAS.md](V2_IDEAS.md) ranks them, together with the tracks of §11, by tok/s
+and utility on the two Sparks.
 
 - Pre-emption, priorities and more than 16 concurrent requests: the slot table and the FIFO are the only
   scheduler in version 1 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
@@ -378,7 +379,8 @@ them changes a version 1 interface.
    round trip. `libnccl` and `libibverbs` are loaded with `dlopen` at run time — the single-node build
    keeps no link-time dependency on them. The TP = 2 step is captured as one CUDA Graph per batch size,
    like the TP = 1 graphs. Gate to define: tok/s at c1 and c8 against TP = 1, with the same
-   `lossless_k0`/`speculative` mode tags.
+   `lossless_k0`/`speculative` mode tags. → [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) (proposed);
+   prototype of the transport seam: `crates/sparkplug-tp`.
 2. **Crash-safe persistent SSD prefix cache** (`--ssd-cache DIR`). The 64-token prefix grid and its GDP
    checkpoints spill to a radix tree on SSD, keyed by the SHA-256 of the token prefix (and the artifact
    UUID), written append-only with checksums and an fsync'd index so a crash loses at most the last
@@ -388,3 +390,5 @@ them changes a version 1 interface.
    fractional bit rates (≈ 0.5-bit steps), as an alternative recipe next to W25/INT4-g32/MXFP8. Optional,
    behind the same quality gates as L6–L8 (G-Q1, G-Q2); attention and latent projections stay at their
    protected precision ([ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md), Track 3).
+   → [ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md) (proposed); prototype of the quantizer:
+   `crates/sparkplug-exl3`.
