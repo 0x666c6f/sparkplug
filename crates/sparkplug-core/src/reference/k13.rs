@@ -41,6 +41,8 @@ pub fn head(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
         let approx_w = q2_decode(&codes, &params, v, d);
         let cap = a.cap as usize;
         let mut ctl = read_ctl(m, a.ctl)?;
+        // The flag describes this step's screen: set or cleared here, kept by K14's verify.
+        ctl.flags_out &= !CTL_SCREEN_OVERFLOW;
         for &r in &rows {
             let x = m.bf16(a.x + (r * d * 2) as u64, d)?;
             let approx: Vec<f32> = (0..v).map(|i| approx_w[i * d..(i + 1) * d].iter().zip(&x).map(|(p, q)| p * q).sum()).collect();

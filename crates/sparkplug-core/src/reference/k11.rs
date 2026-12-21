@@ -1,7 +1,7 @@
 //! K11 `dsa_index`: KV-row and indexer-key append; indexer scoring and top-k (CUDA_KERNELS.md K11).
 use super::common::{fp8_dequant, fp8_quant, invalid, layer_norm, read_ctl, selected_rows, Matrix};
 use super::Mem;
-use crate::backend::{SpkDsaIndexArgs, SpkSlotView, SPK_DSA_APPEND, SPK_DSA_TOPK};
+use crate::backend::{SpkDsaIndexArgs, SpkSlotView, SPK_DSA_APPEND, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK};
 use crate::error::BackendError;
 use crate::geometry::{index_key_bytes, kv_row_bytes};
 
@@ -54,7 +54,8 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
     let d = a.wk_wp.k as usize;
     let kvb = kv_row_bytes(a.head_dim) as u64;
     let ikb = index_key_bytes(a.idx_dim) as u64;
-    let base = if a.from_ctl != 0 { read_ctl(m, a.ctl)?.position } else { a.start_position };
+    // From the control block, `start_position` is an offset (0 in the trunk; `j − 1` in draft pass j).
+    let base = if a.from_ctl != 0 { read_ctl(m, a.ctl)?.position + a.start_position } else { a.start_position };
     let rows = selected_rows(m, a.rows, a.row_sel, a.ctl)?;
     let qkv_w = qh * hd + 2 * hd;
     if a.ops & SPK_DSA_APPEND != 0 {
@@ -62,8 +63,11 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
         if wkp.n() != idim + ih {
             return invalid("wk_wp must have idx_dim + idx_heads rows");
         }
-        let qn = m.bf16(a.q_norm, 2 * d)?;
-        let kn = m.bf16(a.k_norm, 2 * idim)?;
+        // Weight then bias: contiguous per norm in the trunk, `d + idim` apart in the MTP block's tensor.
+        let packed = a.ops & SPK_DSA_PACKED_NORMS != 0;
+        let (qb, kb) = if packed { (d + idim, d + idim) } else { (d, idim) };
+        let (qn_w, qn_b) = (m.bf16(a.q_norm, d)?, m.bf16(a.q_norm + 2 * qb as u64, d)?);
+        let (kn_w, kn_b) = (m.bf16(a.k_norm, idim)?, m.bf16(a.k_norm + 2 * kb as u64, idim)?);
         for &r in &rows {
             let p = base + r as u64;
             if p >= sv.capacity_tokens {
@@ -75,7 +79,7 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
             let x = m.bf16(a.x + (r * d * 2) as u64, d)?;
             let mut kw = vec![0.0; idim + ih];
             wkp.matvec_lanes64(&x, &mut kw);
-            let key = layer_norm(&kw[..idim], &kn[..idim], &kn[idim..], 1e-6);
+            let key = layer_norm(&kw[..idim], &kn_w, &kn_b, 1e-6);
             let (codes, s) = fp8_quant(&key);
             let mut rec = codes;
             rec.extend(s.to_le_bytes());
@@ -83,7 +87,7 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
             let hs = 1.0 / ((idim as f32).sqrt() * (ih as f32).sqrt());
             let hw: Vec<f32> = kw[idim..].iter().map(|v| v * hs).collect();
             m.put_f32(a.head_w + (r * ih * 4) as u64, &hw)?;
-            m.put_bf16(a.x_ln + (r * d * 2) as u64, &layer_norm(&x, &qn[..d], &qn[d..], 1e-6))?;
+            m.put_bf16(a.x_ln + (r * d * 2) as u64, &layer_norm(&x, &qn_w, &qn_b, 1e-6))?;
         }
     }
     if a.ops & SPK_DSA_TOPK != 0 {

@@ -3,7 +3,7 @@
 //! same distribution and seed.
 use smallvec::SmallVec;
 
-use crate::backend::{SpkStepCtl, CTL_NUMERIC_FAULT, CTL_STOP_HIT};
+use crate::backend::{SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, TokenId};
 use crate::numerics::uniform_at;
 
@@ -174,7 +174,8 @@ pub fn verify_commit(ctl: &mut SpkStepCtl, sampled: &[TokenId], ring_entries: u3
     ctl.emit_ids = [0; 8];
     ctl.emit_ids[..n_emit].copy_from_slice(&sampled[..n_emit]);
     ctl.commit_row = commit as u32;
-    ctl.flags_out = flags | (ctl.flags_out & CTL_NUMERIC_FAULT);
+    // The head's flags of this step stand: a fault is fatal, an overflow makes the host redo the head.
+    ctl.flags_out = flags | (ctl.flags_out & (CTL_NUMERIC_FAULT | CTL_SCREEN_OVERFLOW));
     ctl.prev_position = ctl.position;
     ctl.prev_ring_base = ctl.ring_base;
     ctl.context_len = ctl.position + n_emit as u64;

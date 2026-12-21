@@ -44,6 +44,10 @@ pub const SPK_RN_WRITE: u32 = 1;
 pub const SPK_RN_READ_A: u32 = 2;
 pub const SPK_RN_READ_B: u32 = 4;
 pub const SPK_RN_PLAIN: u32 = 8;
+/// M2, with `SPK_RN_PLAIN`: a second plain input (`update`) is normed with `weight_b` and the two
+/// normed rows are stored side by side, `out_a[r] = [norm_a(plain_in[r]) ‖ norm_b(update[r])]`
+/// (`2 · d_model` values per row): the input of the drafter's `eagle` projection in one launch.
+pub const SPK_RN_PAIR: u32 = 16;
 
 pub const SPK_EPI_NONE: u32 = 0;
 pub const SPK_EPI_CLAMPED_RELU2_BF16: u32 = 1;
@@ -55,6 +59,10 @@ pub const SPK_EPI_HALF: u32 = 5;
 
 pub const SPK_DSA_APPEND: u32 = 1;
 pub const SPK_DSA_TOPK: u32 = 2;
+/// M2, with `SPK_DSA_APPEND`: the two indexer norms are the rows of one `[2, d_model + idx_dim]`
+/// tensor (`MTP_IDX_NORMS`: the weights `q ‖ k`, then the biases `q ‖ k`). `q_norm` points at it
+/// and `k_norm` at its element `d_model`; each bias is `d_model + idx_dim` values after its weight.
+pub const SPK_DSA_PACKED_NORMS: u32 = 4;
 
 pub const SPK_HEAD_SCREEN: u32 = 1;
 pub const SPK_HEAD_RESCORE: u32 = 2;
@@ -189,6 +197,14 @@ impl Default for SpkStepCtl {
 
 impl SpkStepCtl {
     pub const BYTES: usize = 512;
+    /// Byte offset of `commit_row`: where a launch reads the commit row as a row index (K01).
+    pub const COMMIT_ROW_OFFSET: u64 = std::mem::offset_of!(SpkStepCtl, commit_row) as u64;
+
+    /// Byte offset of `window_ids[i]`: where the draft head writes draft `i` (`i ≥ 1`) and where
+    /// the next draft pass reads it.
+    pub const fn window_id_offset(i: usize) -> u64 {
+        (std::mem::offset_of!(SpkStepCtl, window_ids) + 4 * i) as u64
+    }
 
     pub fn to_bytes(&self) -> [u8; 512] {
         let mut out = [0u8; 512];
@@ -595,6 +611,8 @@ pub struct SpkDsaIndexArgs {
     pub sel: Dev,
     pub ctl: Dev,
     pub slot: Dev,
+    /// Position of row 0 (`from_ctl == 0`). M2: with `from_ctl != 0` it is an offset added to
+    /// `ctl->position` (draft pass `j ≥ 1` runs at `position + j − 1`); the trunk passes 0.
     pub start_position: u64,
     pub ops: u32,
     pub rows: u32,
