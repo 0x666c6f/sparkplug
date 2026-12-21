@@ -1,4 +1,4 @@
-//! X-1…X-15: speculation at seam S1 on the tiny fixture and the reference backend — windows of
+//! X-1…X-16: speculation at seam S1 on the tiny fixture and the reference backend — windows of
 //! `1 + K` rows, verification by equality, commit and rollback (ARCHITECTURE.md §9.3).
 //!
 //! The reference for every test is the same request at K = 0: speculation changes how many
@@ -495,4 +495,52 @@ fn x15_gx1_32_prompts_of_256_tokens() {
         tokens += want.len();
     }
     assert!(steps * 3 < tokens * 2, "windows committed more than one token on average: {steps} steps for {tokens} tokens");
+}
+
+/// X-16: what the drafter adds to a program, in launcher calls — 21 for the first draft (its rows
+/// of the window, attention, the two gathers of the commit row, the FFN and the draft head), 19
+/// for each further one, 6 to keep its KV rows only — and K14 is launched twice, sampling before
+/// the drafter's rows and verification after them, whenever a drafter runs. Without one a program
+/// is launch for launch what it is at K = 0.
+#[test]
+fn x16_the_drafter_adds_a_known_number_of_launches() {
+    // Launcher calls per program: a program of the trunk starts with K01 into the wide residual.
+    let counted = |k: u8| {
+        let programs = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let p2 = programs.clone();
+        let count: CallFilter = Box::new(move |c: &KernelCall<'_>| {
+            let mut p = p2.lock().unwrap();
+            if matches!(c, KernelCall::EmbedGather(a) if a.streams != 0) {
+                p.push(0);
+            }
+            *p.last_mut().unwrap() += 1;
+            false
+        });
+        let (r, script) = scripted_rig(k, RigOptions { pause_on: Some(count), ..Default::default() });
+        (r, script, programs)
+    };
+    let (base, _, k0) = counted(0);
+    let prompt = long_prompt(&base, 20);
+    let want = emitted_tokens(&base.run(fixed(&prompt, 9)));
+    let k0 = k0.lock().unwrap().clone();
+    let (first, step) = (k0[0], k0[1]);
+    assert_eq!(k0, [vec![first], vec![step; 8]].concat(), "one program per token at K = 0");
+
+    // Every draft wrong: one token per program at K = 2 too, so the programs line up.
+    let (r, script, k2) = counted(2);
+    script.set(prompt.len(), &want, ALL_WRONG);
+    assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 9))), want);
+    let (draft0, draft, track, k14) = (21, 19, 6, 1);
+    let want_calls = [
+        // The first token: the drafter's rows of the prefill pass, then two drafts from its last
+        // row, which needs no gather.
+        vec![first + k14 + (draft0 - 2) + draft],
+        // Two drafts while the step after next can still verify them.
+        vec![step + k14 + draft0 + draft; 5],
+        // Three tokens left: one draft. Then none: the drafter only keeps its KV rows.
+        vec![step + k14 + draft0],
+        vec![step + k14 + track; 2],
+    ]
+    .concat();
+    assert_eq!(*k2.lock().unwrap(), want_calls);
 }

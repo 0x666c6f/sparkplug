@@ -87,7 +87,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--no-router-pruning` | off | keep all 10 routes everywhere |
 | `--head-margin F` | `10.0` | Q2 screen margin |
 | `--head-cap N` | `512` | Q2 screen candidate cap |
-| `--head-audit N` | `0` | re-score every N-th step with the full head and record disagreements |
+| `--head-audit N` | `0` | re-score every N-th screened step with the full head and record disagreements; as built, a disagreeing step is also finished from the full head ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.7) |
 | `--no-head-screen` | off | always use the full INT4-g32 head |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`) |
 | `--default-top-p F` | `1.0` | |
@@ -543,8 +543,9 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `router_routes_total`, `router_rows_total` | counter | | mean active k = routes ÷ rows |
 | `head_steps_total` | counter | `mode` (`screen`, `full`) | |
 | `head_rescore_candidates_total` | counter | | candidates sent to the exact rescore |
-| `head_screen_fallback_total` | counter | `reason` (`overflow`) | |
-| `head_audit_disagreements_total` | counter | | |
+| `head_screen_fallback_total` | counter | `reason` (`overflow`, `audit`) | screened steps finished from the full head |
+| `head_audits_total` | counter | | screened steps checked against the full head (`--head-audit`) |
+| `head_audit_disagreements_total` | counter | | audited steps whose tokens the full head does not sample |
 | `sampler_steps_total` | counter | `site` (`graph`, `host`) | |
 | `prefix_cache_lookups_total` | counter | `result` (`miss`, `repeat`, `continuation`) | |
 | `prefix_cache_hit_ratio`, `prefix_cache_token_hit_ratio` | gauge | | lookups that restored ÷ lookups; cached ÷ prompt tokens |

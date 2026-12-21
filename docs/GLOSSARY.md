@@ -237,6 +237,12 @@ _Avoid_: Q2 head, approximate head
 **Rescore**:
 Recomputing the exact INT4-g32 logits of the rows the Q2 screen kept.
 
+**Candidate**:
+A token the Q2 screen kept for a row: its exact logit is rescored and the token can be sampled.
+
+**Audit** (of the Q2 screen):
+Checking a screened step against the full LM head: whether the tokens emitted from the candidates are the tokens the full logits give.
+
 **Artifact**:
 One `.splug` file: a complete, self-describing, memory-mappable model for one architecture and one recipe.
 _Avoid_: checkpoint (that is the upstream SafeTensors input), model file, weights file, bundle
@@ -315,6 +321,9 @@ _Avoid_: speculative token, guess
 
 **Verification**:
 Deciding, row by row, whether the token sampled from the trunk's distribution equals the draft that was fed to the next row.
+
+**Commit row**:
+The last row of a window that verification keeps: the row whose sampled token is the step's last emitted token.
 
 **Acceptance rate**:
 Accepted drafts divided by proposed drafts.
