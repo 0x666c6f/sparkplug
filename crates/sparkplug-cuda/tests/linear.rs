@@ -257,6 +257,66 @@ fn a_window_of_rows_is_bit_for_bit_its_rows_alone() {
     }
 }
 
+/// The two orders of a MoE block's tail store the same bits: `shared_w2` with `lat_up` as its
+/// addend (`SPK_EPI_ADD_BF16`) and K02 writing the result, or `shared_w2` in f32 beside the routed
+/// experts and K02 adding `lat_up` (`SPK_RN_SUM`, the dual-stream order). One K02 grid reads and
+/// writes both ways, on the device and on the reference.
+#[test]
+fn the_late_add_of_k02_stores_what_the_epilogue_of_k03_stores() {
+    fn tail<B: Backend>(b: &mut B, t: &[u8], n: usize, k: usize, x: &[u8], rows: usize, late: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let w = weight(b, t, n, k);
+        let x = put(b, x, MemClass::Scratch);
+        let addend: Vec<f32> = (0..rows * n).map(|i| noise(i + 99) * 0.3).collect();
+        let add = put(b, &f32_to_bf16_bytes(&addend), MemClass::Scratch);
+        let y = put(b, &vec![0u8; rows * n * 4], MemClass::Scratch);
+        let epilogue = if late { SPK_EPI_F32 } else { SPK_EPI_ADD_BF16 };
+        let ctl = put(b, &SpkStepCtl::default().to_bytes(), MemClass::Control);
+        b.launch(&KernelCall::LinearDecode(&SpkLinearArgs { w, x, y, add, ctl, epilogue, rows: rows as u32, row_sel: SPK_ROWS_ALL, ..Default::default() }))
+            .unwrap();
+        let streams = put(b, &f32_to_bf16_bytes(&(0..rows * 3 * n).map(|i| noise(i + 7) * 2.0).collect::<Vec<_>>()), MemClass::Scratch);
+        let norms = put(b, &f32_to_bf16_bytes(&(0..2 * n).map(|i| 1.0 + noise(i + 3) * 0.2).collect::<Vec<_>>()), MemClass::Scratch);
+        let out = put(b, &vec![0u8; 2 * rows * n * 2], MemClass::Scratch);
+        b.launch(&KernelCall::ResidNorm(&SpkResidNormArgs {
+            streams,
+            plain_in: if late { y } else { 0 },
+            update: if late { add } else { y },
+            out_a: out,
+            out_b: out + (rows * n * 2) as u64,
+            write_gain: [0.7, 0.2, 0.05],
+            retain: [0.95, 0.8, 1.0],
+            read_a: [0.5, 0.3, 0.2],
+            read_b: [0.1, 0.2, 0.7],
+            weight_a: norms,
+            weight_b: norms + (n * 2) as u64,
+            eps: 1e-6,
+            ops: SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B | if late { SPK_RN_SUM } else { 0 },
+            rows: rows as u32,
+            d_model: n as u32,
+        }))
+        .unwrap();
+        b.sync().unwrap();
+        let read = |b: &mut B, at: Dev, bytes: usize| {
+            let mut v = vec![0u8; bytes];
+            b.read(at, &mut v).unwrap();
+            v
+        };
+        (read(b, streams, rows * 3 * n * 2), read(b, out, 2 * rows * n * 2), read(b, y, rows * n * 2))
+    }
+    let (n, k) = (3072usize, 4096usize);
+    let t = tiles(n, k);
+    for rows in [1usize, 3] {
+        let x = activations(rows, k, 11 + rows);
+        let mut cuda = CudaBackend::new().unwrap();
+        let (streams, out, _) = tail(&mut cuda, &t, n, k, &x, rows, false);
+        let (s, o, _) = tail(&mut cuda, &t, n, k, &x, rows, true);
+        assert!(streams == s && out == o, "{rows} rows: the late add differs from the epilogue's on the device");
+        let mut refb = ReferenceBackend::new();
+        let (streams, out, _) = tail(&mut refb, &t, n, k, &x, rows, false);
+        let (s, o, _) = tail(&mut refb, &t, n, k, &x, rows, true);
+        assert!(streams == s && out == o, "{rows} rows: the late add differs from the epilogue's on the reference");
+    }
+}
+
 /// Rows of a window are staged apart: each has its own fixed point per group, and a non-finite
 /// activation poisons its own row only.
 #[test]

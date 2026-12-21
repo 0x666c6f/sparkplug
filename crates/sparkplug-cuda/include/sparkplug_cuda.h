@@ -191,8 +191,10 @@ typedef struct SpkEmbedGatherArgs {
 
 /* M2: SPK_RN_PAIR goes with SPK_RN_PLAIN only. A second plain input (`update`) is normed with
  * `weight_b` and the two normed rows are stored side by side: out_a[r] = [norm_a(plain_in[r]) ‖
- * norm_b(update[r])], 2 · d_model values per row (the input of the drafter's `eagle`). */
-enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8, SPK_RN_PAIR = 16 };
+ * norm_b(update[r])], 2 · d_model values per row (the input of the drafter's `eagle`).
+ * SPK_RN_SUM goes with SPK_RN_WRITE: the update of row r is BF16(plain_in[r] + update[r]), with
+ * plain_in f32 rows, added in f32 and rounded once (what SPK_EPI_ADD_BF16 stores). */
+enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8, SPK_RN_PAIR = 16, SPK_RN_SUM = 32 };
 typedef struct SpkResidNormArgs {
   void* streams;  const void* update;  void* out_a;  void* out_b;
   const void* plain_in;

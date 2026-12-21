@@ -79,6 +79,46 @@ fn k02_writes_then_reads_the_wide_residual() {
 }
 
 #[test]
+fn k02_sum_writes_what_add_bf16_would_have_stored() {
+    let mut b = ReferenceBackend::new();
+    // The f32 half of the update lies between two BF16 values: added first and rounded once, as
+    // SPK_EPI_ADD_BF16 does, 1 + 2⁻⁸ − 1 is 2⁻⁸; rounded before the sum it would be 0.
+    let split = [1.0f32 + 1.0 / 256.0, -2.0];
+    let half = [-1.0f32, 0.5];
+    let whole: Vec<f32> = split.iter().zip(&half).map(|(v, u)| crate::numerics::round_bf16(v + u)).collect();
+    assert_eq!(whole, [1.0 / 256.0, -1.5]);
+    let run = |b: &mut ReferenceBackend, sum: bool| {
+        let streams = bf16_buf(b, &[1., 1., 2., 2., 0., 0.]);
+        let plain_in = buf(b, 8);
+        b.mem_mut().put_f32(plain_in, &split).unwrap();
+        let update = if sum { bf16_buf(b, &half) } else { bf16_buf(b, &whole) };
+        let (w, out) = (bf16_buf(b, &[1., 2.]), buf(b, 4));
+        let a = SpkResidNormArgs {
+            streams,
+            plain_in: if sum { plain_in } else { 0 },
+            update,
+            out_a: out,
+            write_gain: [1.0, 0.25, 0.5],
+            retain: [1.0, 0.5, 1.0],
+            read_a: [0.5, 0.25, 0.25],
+            weight_a: w,
+            eps: 1e-6,
+            ops: SPK_RN_WRITE | SPK_RN_READ_A | if sum { SPK_RN_SUM } else { 0 },
+            rows: 1,
+            d_model: 2,
+            ..Default::default()
+        };
+        b.launch(&KernelCall::ResidNorm(&a)).unwrap();
+        (b.mem().bf16(streams, 6).unwrap(), b.mem().bf16(out, 2).unwrap(), a)
+    };
+    let (streams, out, _) = run(&mut b, false);
+    let (s, o, a) = run(&mut b, true);
+    assert_eq!((s, o), (streams, out));
+    // SUM is a mode of the write.
+    assert!(b.launch(&KernelCall::ResidNorm(&SpkResidNormArgs { ops: SPK_RN_SUM | SPK_RN_READ_A, ..a })).is_err());
+}
+
+#[test]
 fn k03_linear_epilogues() {
     let mut b = ReferenceBackend::new();
     // W = [[1, 2], [3, 4]], x = [1, 1] → y = [3, 7].

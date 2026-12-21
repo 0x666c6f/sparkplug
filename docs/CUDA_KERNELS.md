@@ -209,6 +209,11 @@ two pairs: `[norm_e(embedding) ‖ norm_h(hidden)]`, the input of `eagle`, and
 `[ffn_norm(residual after attention) ‖ shortcut_moe_pre_norm(block input)]`, the two reads of its FFN.
 The M1 device kernel does not have it and ignores the bit ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5).
 
+**As built (M2, dual stream).** A sixth operation, `SUM` (`SPK_RN_SUM = 32`, with `WRITE`): the update of
+row r is `BF16(plain_in[r] + update[r])`, `plain_in` an f32 row, added in FP32 and rounded once. That is
+what K03's `ADD_BF16` epilogue stores, bit for bit, so a MoE block's two outputs can come from two lanes:
+`shared.w2` stores f32 beside the routed experts, and the next K02 adds `lat_up` after the join.
+
 ### K03 `linear_decode`
 
 The workhorse of decode: 2,086.6 MB of the 2,204.4 MB dense trunk pass through it every step.
@@ -258,6 +263,12 @@ from 202 GB/s (`gdp.wqkv_gate`) down to 80 GB/s (`dsa.indexer.wq_b`), the small 
 fixed cost of a launch ([M1_NOTES.md](M1_NOTES.md) §3, §5.3). The parity note holds with one change: on
 the integer path the per-group sum is exact, so the only differences from the reference are the FP32
 order of the sum over groups and BF16 rounding of the result.
+
+**As built (M2, the window's grid).** `k_linear_u4_rows` (2 … 4 rows, one block per SM) runs in as few
+rounds as 48 blocks of 24 warps hold the matrix in, and every round is as full as the others: with the
+earlier 32-warp blocks a matrix whose tiles did not divide the grid ended in a round of a few SMs. A warp
+requests its first round's code lines into L2 before it waits for the kernel ahead (PDL). Tiles, column
+ranges and sums are unchanged, so rows stay bit for bit the rows alone.
 
 ### K04 `linear_prefill`
 
@@ -354,7 +365,15 @@ for W2. Each warp keeps two code lines in flight. Measured with a sync per launc
 - K = 0, the bench prompt: 91.7 µs and 158.7 GB/s a call;
 - K = 2, the baseline's c1 prompt, three rows: 201.2 µs and 169.5 GB/s.
 
-MXFP4 (K08, the drafter) still takes `k_expert`.
+MXFP4 (K08, the drafter) takes the same kernel since a011a9b.
+
+**As built (M2, two lines an MMA).** `mma.m16n8k16` has sixteen A rows, and one code line fills eight. The
+other eight now hold the line with the same columns of a row further down (the next row, or the second
+next in W25's W1, whose rows are one and a half lines). Both lines share the four MMAs and the B loads
+from shared memory; the second line's group sums are the diagonal of the lower half. A warp holds the
+scale lines of all its rows in registers (at most four). Each row keeps its order of sums, so rows are bit
+for bit what they were. In the c1 step (K = 2) the line stages were the longest work of a MoE block; this
+is worth 0.45 ms of the 19.5 ms step.
 
 ### K07 `w25_prefill`
 
@@ -521,6 +540,13 @@ positions at a time; their key records are contiguous (33,792 B) and are copied 
 264 whole lines before each thread scores its position from there, in the same order as before:
 41 µs per launch at 6,000 positions where word loads per lane took 55 µs, and 0.30 s instead of 0.39 s
 for the scans of a 5,961-row prefill.
+
+**As built (M2, round trips).** A decode row's launches were chains of dependent loads, not bandwidth.
+The append loads its row of `x` once; the scan copies eight key lines a warp at a time; the select runs
+16 warps with eight scores in flight each, and finds the threshold's bucket with one warp over the 256
+counts instead of one thread; K12's merge loads sixteen partial sums at a time. Every sum keeps its order,
+so keys, KV rows, scores and selections stay bit-exact. One-stream profile at 5,000 positions, three
+rows: append 11.7 → 8.7 µs, scan 27.4 → 17.0, select 27 → 11.4, K12's first stage 22.8 → 18.2.
 
 **As built (M2, reference backend).** Two additions for the MTP block. (1) With `from_ctl != 0`,
 `start_position` is an offset added to `ctl->position`: the trunk passes 0, and the pass that makes draft

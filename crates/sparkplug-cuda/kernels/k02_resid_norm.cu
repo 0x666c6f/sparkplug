@@ -85,10 +85,12 @@ __global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ stre
   } else {
     uint32_t* st = streams + (uint64_t)r * 3u * hw;
     const uint32_t* u = update + (uint64_t)r * hw;
+    const float* v = (const float*)plain_in + (uint64_t)r * p.d;   /* SUM: f32 rows */
     for (uint32_t i = tid; i < hw; i += blockDim.x, n += 2) {
       uint32_t w0 = st[i], w1 = st[hw + i], w2 = st[2u * hw + i];
       if (p.ops & SPK_RN_WRITE) {
-        const uint32_t uw = u[i];
+        uint32_t uw = u[i];
+        if (p.ops & SPK_RN_SUM) uw = bf16_word(__fadd_rn(v[2u * i], bf16_half(uw, 0)), __fadd_rn(v[2u * i + 1u], bf16_half(uw, 1)));
         w0 = resid_write(w0, uw, p.retain[0], p.write_gain[0]);
         w1 = resid_write(w1, uw, p.retain[1], p.write_gain[1]);
         w2 = resid_write(w2, uw, p.retain[2], p.write_gain[2]);
@@ -176,10 +178,11 @@ extern "C" SpkStatus spk_k_resid_norm(SpkRt* rt, const SpkResidNormArgs* a) {
     p.ops = SPK_RN_PLAIN;
     SPK_REQUIRE(rt, a->plain_in && a->out_a && a->weight_a, "K02: PLAIN needs plain_in, out_a and weight_a");
   } else {
-    p.ops = a->ops & (SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B);
+    p.ops = a->ops & (SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B | SPK_RN_SUM);
     SPK_REQUIRE(rt, p.ops != 0, "K02: no operation");
     SPK_REQUIRE(rt, a->streams, "K02: null streams");
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_WRITE) || a->update, "K02: WRITE needs an update");
+    SPK_REQUIRE(rt, !(p.ops & SPK_RN_SUM) || ((p.ops & SPK_RN_WRITE) && a->plain_in), "K02: SUM goes with WRITE and needs plain_in");
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_A) || (a->out_a && a->weight_a), "K02: READ_A needs out_a and weight_a");
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_B) || (a->out_b && a->weight_b), "K02: READ_B needs out_b and weight_b");
   }

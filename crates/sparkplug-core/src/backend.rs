@@ -48,6 +48,10 @@ pub const SPK_RN_PLAIN: u32 = 8;
 /// normed rows are stored side by side, `out_a[r] = [norm_a(plain_in[r]) ‖ norm_b(update[r])]`
 /// (`2 · d_model` values per row): the input of the drafter's `eagle` projection in one launch.
 pub const SPK_RN_PAIR: u32 = 16;
+/// With `SPK_RN_WRITE`: the update of row r is `BF16(plain_in[r] + update[r])`, `plain_in` an f32
+/// row (`SPK_EPI_F32`) and `update` a BF16 one, added in f32 and rounded once — what a K03 launch
+/// with `SPK_EPI_ADD_BF16` would have stored. The two addends may come from different lanes.
+pub const SPK_RN_SUM: u32 = 32;
 
 pub const SPK_EPI_NONE: u32 = 0;
 pub const SPK_EPI_CLAMPED_RELU2_BF16: u32 = 1;

@@ -596,7 +596,7 @@ fn x17_the_draft_head_screen_drafts_what_the_full_draft_head_drafts() {
 /// X-18 (dual stream, ADR-013 §3): in the dual-stream order a step forks once per MoE block of the
 /// trunk and puts exactly the block's routed half on the side lane — K05, `latent_down` (K03), the
 /// experts (K06 or K08), `latent_up` (K03) — beside the mixer, the FFN read and the shared
-/// expert's first matrix, and joins before its second. The drafter forks once a draft: its side
+/// expert, and joins before the K02 that adds the two outputs. The drafter forks once a draft: its side
 /// lane runs the routed experts from their input norm — K02, K05, K03, K08 — beside the pass's
 /// attention (none at draft 0), the FFN read and the shared expert's first matrix; `latent_up`
 /// and the second matrix follow the join. Prefill never forks. On the reference, which runs the
@@ -629,21 +629,22 @@ fn x18_the_dual_stream_order_forks_the_routed_experts_and_keeps_the_tokens() {
                 let region = &log[i + 1..end];
                 let side: Vec<&str> =
                     region.iter().filter_map(|e| if let LaneEvent::Launch { side: true, family } = e { Some(*family) } else { None }).collect();
-                // The origin's share ends with the FFN read (K02) and the shared expert's first
-                // matrix (K03); the second matrix follows the join.
+                // The origin's share ends with the FFN read (K02) and the shared expert: both of
+                // its matrices (K03) in the trunk, the first in the drafter.
                 let origin: Vec<&str> =
                     region.iter().filter_map(|e| if let LaneEvent::Launch { side: false, family } = e { Some(*family) } else { None }).collect();
-                assert!(origin.len() >= 2 && origin[origin.len() - 2..] == ["K02", "K03"], "the origin lane of fork {forks}: {origin:?}");
                 if side.first() == Some(&"K02") {
                     // The drafter: `latent_up`, which adds the residual, and the second matrix
                     // follow the join.
                     drafter_forks += 1;
                     assert_eq!(side, ["K02", "K05", "K03", "K08"], "the side lane of fork {forks}");
+                    assert!(origin.ends_with(&["K02", "K03"]), "the origin lane of fork {forks}: {origin:?}");
                     assert_eq!(log[end + 1..end + 3], [k03, k03], "latent_up and the shared expert's second matrix after the join");
                 } else {
                     assert_eq!(side, ["K05", "K03", expert, "K03"], "the side lane of fork {forks}");
-                    assert!(origin.len() >= 3, "the origin lane of fork {forks}: {origin:?}");
-                    assert_eq!(log.get(end + 1), Some(&k03), "the shared expert's second matrix after the join");
+                    assert!(origin.len() >= 4 && origin.ends_with(&["K02", "K03", "K03"]), "the origin lane of fork {forks}: {origin:?}");
+                    let k02 = LaneEvent::Launch { side: false, family: "K02" };
+                    assert_eq!(log.get(end + 1), Some(&k02), "the write of both outputs after the join");
                 }
                 i = end + 1;
             }

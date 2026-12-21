@@ -421,6 +421,10 @@ impl ModelArch for HybridArch {
             add("shared_h", m * d.expert_hidden as u64 * BF16);
         }
         let step_rows = limits.max_step_rows.max(1) as u64;
+        if self.has_ffn(FfnKind::Moe) {
+            // Dual stream: the shared expert's output before `latent_up`'s joins it (K02, SUM).
+            add("shared_y", step_rows * dm * F32);
+        }
         add("logits", step_rows * d.vocab as u64 * F32);
         add("sampled", 8 * 4);
         if self.screen {
@@ -594,6 +598,7 @@ impl ModelArch for HybridArch {
             lat_out: opt("lat_out"),
             lat_up: opt("lat_up"),
             shared_h: opt("shared_h"),
+            shared_y: opt("shared_y"),
             logits: s("logits")?,
             sampled: s("sampled")?,
             cand_ids: opt("cand_ids"),
@@ -657,6 +662,14 @@ struct Gains {
     read: [f32; 3],
     write: [f32; 3],
     retain: [f32; 3],
+}
+
+/// What a sublayer adds to the streams: `upd`, or — after a dual-stream MoE block — the shared
+/// expert's f32 output and `lat_up`, which K02 adds and rounds once.
+#[derive(Debug, Clone, Copy)]
+enum Update {
+    Whole(Gains),
+    Split(Gains),
 }
 
 impl Gains {
@@ -765,6 +778,8 @@ struct Bufs {
     lat_out: Dev,
     lat_up: Dev,
     shared_h: Dev,
+    /// The shared expert's output of a dual-stream step in f32, before `lat_up` joins it.
+    shared_y: Dev,
     logits: Dev,
     sampled: Dev,
     cand_ids: Dev,
@@ -818,6 +833,7 @@ enum Epi {
     Add(Dev),
     Wht64Half(u64),
     Half,
+    F32,
 }
 
 /// How one pass is run: a prefill window, or the rows of a decode step.
@@ -905,6 +921,7 @@ impl BoundHybrid {
             Epi::Add(add) => (SPK_EPI_ADD_BF16, add, 0),
             Epi::Wht64Half(mask) => (SPK_EPI_WHT64_HALF, 0, mask),
             Epi::Half => (SPK_EPI_HALF, 0, 0),
+            Epi::F32 => (SPK_EPI_F32, 0, 0),
         };
         let a = SpkLinearArgs {
             w,
@@ -933,7 +950,7 @@ impl BoundHybrid {
         &self,
         sink: &mut dyn Backend,
         rows: u32,
-        write: Option<Gains>,
+        write: Option<Update>,
         read_a: ([f32; 3], Dev, Dev),
         read_b: Option<([f32; 3], Dev, Dev)>,
     ) -> Result<(), ArchError> {
@@ -947,8 +964,16 @@ impl BoundHybrid {
             ops: SPK_RN_READ_A,
             ..Default::default()
         };
-        if let Some(g) = write {
+        if let Some(u) = write {
             a.ops |= SPK_RN_WRITE;
+            let g = match u {
+                Update::Whole(g) => g,
+                Update::Split(g) => {
+                    a.ops |= SPK_RN_SUM;
+                    (a.plain_in, a.update) = (b.shared_y, b.lat_up);
+                    g
+                }
+            };
             a.write_gain = g.write;
             a.retain = g.retain;
         }
@@ -1017,7 +1042,7 @@ impl BoundHybrid {
             d_model: dm.d_model,
         };
         sink.launch(&KernelCall::EmbedGather(&embed))?;
-        let mut pending: Option<Gains> = None;
+        let mut pending: Option<Update> = None;
         for blk in &self.blocks {
             let shortcut = match &blk.ffn {
                 FfnW::Moe(m) => Some((m.shortcut_read, m.shortcut_norm, b.xb)),
@@ -1026,23 +1051,23 @@ impl BoundHybrid {
             self.resid(sink, rows, pending.take(), (blk.mixer_gains.read, blk.mixer_norm, b.xa), shortcut)?;
             if let (true, Pass::Step { .. }, FfnW::Moe(m), Some((norm, g))) = (self.dual, pass, &blk.ffn, blk.ffn_rn) {
                 // The routed experts read the shortcut (`xb`) alone, which the read above wrote:
-                // they run on the side lane beside the mixer, the FFN read and the shared
-                // expert's first matrix, and touch none of their buffers (`moe_routed`). The
-                // shared expert's second matrix adds their output, after the join.
+                // they run on the side lane beside the mixer, the FFN read and the whole shared
+                // expert, and touch none of their buffers (`moe_routed`). Neither lane waits for
+                // the other's output: the next K02 adds the two (`Update::Split`), after the join.
                 sink.fork()?;
                 sink.lane(true)?;
                 self.moe_routed(m, pass, MoeIo { routed_x: b.xb, shared_x: b.xa, resid: None, out: b.upd, ctl: pass.ctl(c) }, sink)?;
                 sink.lane(false)?;
                 self.mixer(blk, pass, sink)?;
-                self.resid(sink, rows, Some(blk.mixer_gains), (g.read, norm, b.xa), None)?;
+                self.resid(sink, rows, Some(Update::Whole(blk.mixer_gains)), (g.read, norm, b.xa), None)?;
                 self.linear(sink, pass, m.shared_w1, b.xa, b.shared_h, Epi::ClampedRelu2)?;
+                self.linear(sink, pass, m.shared_w2, b.shared_h, b.shared_y, Epi::F32)?;
                 sink.join()?;
-                self.linear(sink, pass, m.shared_w2, b.shared_h, b.upd, Epi::Add(b.lat_up))?;
-                pending = Some(g);
+                pending = Some(Update::Split(g));
                 continue;
             }
             self.mixer(blk, pass, sink)?;
-            pending = Some(blk.mixer_gains);
+            pending = Some(Update::Whole(blk.mixer_gains));
             let Some((norm, g)) = blk.ffn_rn else { continue };
             self.resid(sink, rows, pending.take(), (g.read, norm, b.xa), None)?;
             match &blk.ffn {
@@ -1053,7 +1078,7 @@ impl BoundHybrid {
                 }
                 FfnW::Moe(m) => self.moe(m, pass, MoeIo { routed_x: b.xb, shared_x: b.xa, resid: None, out: b.upd, ctl: pass.ctl(c) }, sink)?,
             }
-            pending = Some(g);
+            pending = Some(Update::Whole(g));
         }
         self.resid(sink, rows, pending, (self.readout, self.final_norm, b.fin), None)
     }

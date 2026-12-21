@@ -1,7 +1,7 @@
 //! K02 `resid_norm`: wide-residual write, read mix and RMSNorm, fused (CUDA_KERNELS.md K02).
 use super::common::{invalid, rms_norm};
 use super::Mem;
-use crate::backend::{SpkResidNormArgs, SPK_RN_PAIR, SPK_RN_PLAIN, SPK_RN_READ_A, SPK_RN_READ_B, SPK_RN_WRITE};
+use crate::backend::{SpkResidNormArgs, SPK_RN_PAIR, SPK_RN_PLAIN, SPK_RN_READ_A, SPK_RN_READ_B, SPK_RN_SUM, SPK_RN_WRITE};
 use crate::error::BackendError;
 use crate::numerics::round_bf16;
 
@@ -32,13 +32,20 @@ pub fn resid_norm(m: &mut Mem, a: &SpkResidNormArgs) -> Result<(), BackendError>
     if a.ops & (SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B) == 0 {
         return invalid("resid_norm with no operation");
     }
+    if a.ops & SPK_RN_SUM != 0 && a.ops & SPK_RN_WRITE == 0 {
+        return invalid("resid_norm: SUM goes with WRITE only");
+    }
     let wa = if a.ops & SPK_RN_READ_A != 0 { m.bf16(a.weight_a, d)? } else { vec![] };
     let wb = if a.ops & SPK_RN_READ_B != 0 { m.bf16(a.weight_b, d)? } else { vec![] };
     for r in 0..rows as u64 {
         let base = a.streams + r * 3 * rb;
         let mut st = m.bf16(base, 3 * d)?;
         if a.ops & SPK_RN_WRITE != 0 {
-            let u = m.bf16(a.update + r * rb, d)?;
+            let mut u = m.bf16(a.update + r * rb, d)?;
+            if a.ops & SPK_RN_SUM != 0 {
+                let v = m.f32s(a.plain_in + r * 2 * rb, d)?;
+                u.iter_mut().zip(&v).for_each(|(u, v)| *u = round_bf16(v + *u));
+            }
             for s in 0..3 {
                 for i in 0..d {
                     st[s * d + i] = round_bf16(st[s * d + i] * a.retain[s] + a.write_gain[s] * u[i]);
