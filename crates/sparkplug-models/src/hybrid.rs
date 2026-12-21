@@ -1531,10 +1531,6 @@ impl BoundArch for BoundHybrid {
         }
         let pass = Pass::Prefill(rows);
         self.trunk(pass, sink)?;
-        if rows.want_logits {
-            // The last pass: its drafter rows wait for the first token (`emit_first`).
-            return self.head(sink, HeadMode::Full, self.bufs.fin + bf16_rows(rows.len - 1, self.dims.d_model), 1, 0);
-        }
         if rows.mtp {
             let Some(m) = &self.mtp else { return Err(ArchError::Unsupported("the artifact has no MTP drafter".into())) };
             // Row r pairs with the token after it: the id buffer, one id on.
@@ -1568,34 +1564,6 @@ impl BoundArch for BoundHybrid {
                 self.after_sampling(rows, shape.drafter, sink)
             }
         }
-    }
-
-    fn emit_first(&self, rows: PrefillRows, first: FirstToken, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
-        let Some((m, drafts)) = self.drafter(first.drafter)? else {
-            if first.sample {
-                self.sample_verify(sink, SPK_SV_SAMPLE | SPK_SV_VERIFY, 1, b.sampled, false)?;
-            }
-            return Ok(());
-        };
-        if rows.len == 0 || !rows.mtp {
-            return Err(ArchError::Unsupported("the first token's drafter needs the last prefill pass with its MTP rows".into()));
-        }
-        // The first token goes behind the pass's ids, where the pass's last row pairs with it.
-        let token = c.ids + 4 * rows.len as u64;
-        if first.sample {
-            self.sample_verify(sink, SPK_SV_SAMPLE, 1, token, false)?;
-        }
-        let pass = Pass::Prefill(rows);
-        self.mtp_append(m, pass, pass.at(), c.ids + 4, b.fin, sink)?;
-        self.sample_verify(sink, SPK_SV_VERIFY, 1, token, false)?;
-        if drafts > 0 {
-            let last = rows.len - 1;
-            self.mtp_attend(m, Pass::Step { rows: 1 }, KvAt::Absolute(rows.start + last as Position), last, sink)?;
-            self.mtp_draft(m, b.xb, b.upd + bf16_rows(last, dm.d_model), 0, sink)?;
-            self.mtp_more_drafts(m, drafts, sink)?;
-        }
-        Ok(())
     }
 
     fn outputs(&self) -> ProgramOutputs {

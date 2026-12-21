@@ -28,7 +28,7 @@ use super::batch::{mtp_k_for_batch, BatchPlan};
 use super::fifo::{Next, Queued};
 use super::prefill::passes_with;
 use super::*;
-use crate::arch::{BoundArch, ControlAddrs, Drafter, FirstToken, HeadMode, Limits, PrefillRows, ProgramOutputs, ScratchMap, StepPart, StepShape};
+use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PrefillRows, ProgramOutputs, ScratchMap, StepPart, StepShape};
 use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
 use crate::sampler::{sample_logits, verify_commit, GraphSampler, History, HostSampler, LogitRows, Sampler, SamplerSite};
@@ -541,8 +541,9 @@ impl Runner {
         a.base = lease.ring_base;
         a.tr.shared_prefix = lease.shared_prefix;
         a.tr.cache = CacheOutcome::classify(restored, lease.shared_prefix, l);
-        // The tail recompute `[restore point, prompt end)`; the pool bounds the checkpoints per pass.
-        a.plan = passes_with(restored, l, self.cfg.max_prefill_rows, |start, max| self.pool.prefill_pass_rows(&lease, start, max));
+        // The recompute `[restore point, L − 1)`: the prompt's last token is the first step's. The
+        // pool bounds the checkpoints per pass.
+        a.plan = passes_with(restored, l - 1, self.cfg.max_prefill_rows, |start, max| self.pool.prefill_pass_rows(&lease, start, max));
         a.lease = Some(lease);
         a.usage.cached_tokens = restored as u32;
         sh.stat(|s| {
@@ -555,6 +556,9 @@ impl Runner {
         self.publish_state(sh);
         a.check(sh)?;
         a.state(sh, RequestState::Prefilling);
+        if a.plan.is_empty() {
+            self.prefilled(a)?;
+        }
         Ok(())
     }
 
@@ -567,7 +571,7 @@ impl Runner {
         let mut i = 0;
         while i < active.len() {
             let r = match active[i].phase {
-                Phase::Prefill => self.prefill_unit(sh, &mut active[i], plan.batch_size()),
+                Phase::Prefill => self.prefill_unit(sh, &mut active[i]).map(|()| None),
                 Phase::Decode => self.decode_step(sh, &mut active[i], &plan),
             };
             match r {
@@ -580,27 +584,23 @@ impl Runner {
         Ok(())
     }
 
-    /// One eager prefill pass; after the last one, the first token. `decoding` is the number of
-    /// requests decoding in this tick.
-    fn prefill_unit(&mut self, sh: &Shared, a: &mut Active, decoding: u32) -> Result<Option<FinishReason>, Stop> {
+    /// One eager prefill pass; after the last one the request decodes ([`Self::prefilled`]).
+    fn prefill_unit(&mut self, sh: &Shared, a: &mut Active) -> Result<(), Stop> {
         a.check(sh)?;
         self.ensure_resident(a)?;
         let i = a.next_pass;
         let (start, len) = a.plan[i];
-        let last = i + 1 == a.plan.len();
         let t = Instant::now();
-        let entries = self.ring_entries;
-        // With the drafter, each row pairs with the token after it: one id more. Behind the last
-        // pass that id is the first emitted token, which `first_token` puts there.
+        // With the drafter, each row pairs with the token after it: one id more.
         let end = start as usize + len as usize;
-        let ids_end = if a.speculates && !last { end + 1 } else { end };
+        let ids_end = if a.speculates { end + 1 } else { end };
         let ids: Vec<u8> = a.q.req.prompt[start as usize..ids_end].iter().flat_map(|t| t.to_le_bytes()).collect();
         self.backend.write(self.control.ids, &ids)?;
         let lease = a.lease.as_mut().unwrap();
         let bitmap = self.pool.wanted_checkpoints(lease, start, len);
         self.backend.write(self.control.checkpoint_bitmap, &bitmap.0.to_le_bytes())?;
-        let ring_out = (a.base + 1) % entries;
-        let rows = PrefillRows { start, len, want_logits: last, checkpoints: bitmap, ring_in: a.base, ring_out, mtp: a.speculates };
+        let ring_out = (a.base + 1) % self.ring_entries;
+        let rows = PrefillRows { start, len, checkpoints: bitmap, ring_in: a.base, ring_out, mtp: a.speculates };
         self.bound.emit_prefill(rows, self.backend.as_mut())?;
         self.backend.sync()?;
         self.pool.absorb_checkpoints(lease, &bitmap.positions(start), self.backend.as_mut())?;
@@ -615,11 +615,34 @@ impl Runner {
             sh.tel.prefill_chunk.observe(us);
         }
         sh.tel.span(SpanKind::PrefillChunk, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [start, len as u64, i as u64, 0]);
-        if !last {
-            return Ok(None);
+        if a.next_pass == a.plan.len() {
+            self.prefilled(a)?;
+        }
+        Ok(())
+    }
+
+    /// The slot holds the prompt but for its last token: the request decodes from here on. That
+    /// token is the input of its first step — a window of one row at position L − 1, like any other
+    /// step — whose sample is the first token.
+    ///
+    /// The state at L − 1 is worth a checkpoint of its own, off the grid: a repeat of the prompt
+    /// resumes there and starts with that step, instead of the up to 63 rows from the last grid
+    /// position, which cost a prefill pass (ADR-006).
+    fn prefilled(&mut self, a: &mut Active) -> Result<(), Stop> {
+        let end = a.q.req.prompt.len() as Position - 1;
+        let lease = a.lease.as_mut().unwrap();
+        if lease.restored_to < end {
+            self.pool.store_checkpoint(lease, end, CheckpointKind::Turn, a.base as u8, self.backend.as_mut())?;
+        }
+        (a.ctl.position, a.ctl.context_len, a.ctl.ring_base) = (end, end, a.base);
+        a.ctl.window_ids[0] = a.q.req.prompt[end as usize];
+        (a.ctl.rows, a.ctl.k_drafts) = (1, 0);
+        if self.resident == Some(a.q.id) {
+            self.write_ctl(&a.ctl)?;
         }
         a.timings.prefill = a.t_admit.elapsed();
-        self.first_token(sh, a, rows, decoding)
+        a.phase = Phase::Decode;
+        Ok(())
     }
 
     /// Tokens the request may still emit.
@@ -655,69 +678,6 @@ impl Runner {
         }
     }
 
-    /// The first token: the last prompt row as row 0 of a K = 0 window at position L − 1, sampled
-    /// from the logits the last prefill pass `rows` left.
-    fn first_token(&mut self, sh: &Shared, a: &mut Active, rows: PrefillRows, decoding: u32) -> Result<Option<FinishReason>, Stop> {
-        let l = a.q.req.prompt.len() as Position;
-        let entries = self.ring_entries;
-        a.ctl.position = l - 1;
-        a.ctl.context_len = l - 1;
-        a.ctl.ring_base = (a.base + entries - 1) % entries;
-        a.ctl.window_ids[0] = a.q.req.prompt[l as usize - 1];
-        (a.ctl.rows, a.ctl.k_drafts) = (1, 0);
-        self.write_ctl(&a.ctl)?;
-        let t = Instant::now();
-        // This request joins the decoding ones in the next tick.
-        let drafter = self.drafter_for(a, self.k_of(a, decoding + 1), Self::tokens_left(a), l - 1);
-        // K14 samples the first token as it samples any other, from the full head's logits
-        // (CUDA_KERNELS.md K14). A draw that does not fit its working set is the host's, as is
-        // every token of a request the host samples.
-        let mut host = a.sampler.site() == SamplerSite::Host;
-        if !host {
-            self.bound.emit_first(rows, FirstToken { sample: true, drafter }, self.backend.as_mut())?;
-            self.backend.sync()?;
-            if self.ctl_after()?.flags_out & CTL_SCREEN_OVERFLOW != 0 {
-                // The control block as the program found it; the logits are still the head's.
-                sh.tel.head_fallback(HeadFallback::Overflow);
-                self.write_ctl(&a.ctl)?;
-                host = true;
-            }
-        }
-        let mut logprobs = None;
-        if host {
-            sh.stat(|s| s.host_sampler_steps += 1);
-            let logits = self.read_logits(1)?;
-            let logits = LogitRows { data: &logits, vocab: self.vocab };
-            let token = self.sample_on_host(a, logits, l)[0];
-            logprobs = a.q.req.logprobs.map(|n| vec![top_logprobs(logits.row(0), token, n as usize)]);
-            if drafter == Drafter::Off {
-                verify_commit(&mut a.ctl, &[token], entries);
-                self.write_ctl(&a.ctl)?;
-            } else {
-                // Behind the pass's ids, where the drafter pairs the last row with it and K14 verifies it.
-                self.backend.write(self.control.ids + 4 * rows.len as u64, &token.to_le_bytes())?;
-                self.bound.emit_first(rows, FirstToken { sample: false, drafter }, self.backend.as_mut())?;
-                self.backend.sync()?;
-            }
-        }
-        a.ctl = self.ctl_after()?;
-        a.drafts = drafter.drafts();
-        sh.tel.sampler_step(host);
-        sh.tel.head_step(false);
-        sh.tel.span(SpanKind::FirstToken, a.mode(self.lossy), a.q.id.0, a.slot, t, t.elapsed(), [l - 1, 0, 0, 0]);
-        a.timings.ttft = a.t_admit.elapsed() + a.timings.queue_wait;
-        a.send(Event::Started { prompt_tokens: l as u32, cached_tokens: a.usage.cached_tokens, queue_wait: a.timings.queue_wait })?;
-        let first = a.ctl.emit_ids[0];
-        a.emitted.push(first);
-        a.emit(sh, SmallVec::from_slice(&[first]), logprobs)?;
-        if a.ctl.flags_out & CTL_STOP_HIT != 0 {
-            return Ok(Some(FinishReason::Stop));
-        }
-        a.state(sh, RequestState::Decoding);
-        a.phase = Phase::Decode;
-        Ok(self.budget_left(a))
-    }
-
     fn budget_left(&self, a: &Active) -> Option<FinishReason> {
         if Self::tokens_left(a) == 0 || a.ctl.position >= self.capacity {
             Some(FinishReason::Length)
@@ -726,7 +686,8 @@ impl Runner {
         }
     }
 
-    /// One decode step of `a`'s slot as part of the batch step `plan`.
+    /// One decode step of `a`'s slot as part of the batch step `plan`. The first one samples the
+    /// first token, from the prompt's last ([`Self::prefilled`]).
     fn decode_step(&mut self, sh: &Shared, a: &mut Active, plan: &BatchPlan) -> Result<Option<FinishReason>, Stop> {
         if let Some(r) = self.budget_left(a) {
             return Ok(Some(r));
@@ -808,7 +769,6 @@ impl Runner {
         let dur = t.elapsed();
         a.ctl = ctl;
         a.drafts = drafter.drafts();
-        a.timings.steps += 1;
         let n_emit = ctl.n_emit as usize;
         // Commit: the tokens fed to the kept rows — the input and the accepted drafts before the
         // commit row — are final. Rows after the commit row are rolled back by `context_len` and
@@ -823,7 +783,29 @@ impl Runner {
             self.pool.store_checkpoint(lease, grid, CheckpointKind::Tail, entry as u8, self.backend.as_mut())?;
         }
         let ids: SmallVec<[TokenId; 4]> = ctl.emit_ids[..n_emit].iter().copied().collect();
+        let first = a.emitted.is_empty();
         a.emitted.extend_from_slice(&ids);
+        let screened = head != HeadMode::Full;
+        let candidates: u64 = if screened { ctl.cand_count[..rows as usize].iter().map(|&c| c as u64).sum() } else { 0 };
+        a.tr.candidates += candidates;
+        sh.tel.sampler_step(host);
+        sh.tel.head_step(screened, candidates);
+        let stopped = ctl.flags_out & CTL_STOP_HIT != 0;
+        if first {
+            // Its time is the first token's, not a decode step's: `steps` and what is averaged
+            // over it begin with the next one.
+            sh.tel.span(SpanKind::FirstToken, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [pre.position, 0, 0, 0]);
+            a.timings.ttft = a.t_admit.elapsed() + a.timings.queue_wait;
+            let prompt_tokens = a.q.req.prompt.len() as u32;
+            a.send(Event::Started { prompt_tokens, cached_tokens: a.usage.cached_tokens, queue_wait: a.timings.queue_wait })?;
+            a.emit(sh, ids, logprobs)?;
+            if stopped {
+                return Ok(Some(FinishReason::Stop));
+            }
+            a.state(sh, RequestState::Decoding);
+            return Ok(self.budget_left(a));
+        }
+        a.timings.steps += 1;
         sh.stat(|s| {
             s.steps += 1;
             s.step_time_total_s += dur.as_secs_f64();
@@ -832,8 +814,6 @@ impl Runner {
         let b = plan.batch_size().max(1);
         a.tr.k_max = a.tr.k_max.max(k);
         a.tr.max_batch = a.tr.max_batch.max(b);
-        let screened = head != HeadMode::Full;
-        let candidates: u64 = if screened { ctl.cand_count[..rows as usize].iter().map(|&c| c as u64).sum() } else { 0 };
         let n_acc = ctl.n_acc.min(k as u32) as u8;
         let shape = StepShapeWord { batch: b as u8, graph_batch: plan.graph_batch as u8, k, rows: rows as u8, n_emit: n_emit as u8, n_acc };
         let (d, acc) = mtp_observe(k, n_acc);
@@ -842,13 +822,10 @@ impl Runner {
             a.tr.accepted[p] += acc[p];
         }
         a.tr.committed += 1 + n_acc as u64;
-        a.tr.candidates += candidates;
         a.tr.step_us.push(dur.as_micros() as u64);
-        sh.tel.sampler_step(host);
-        sh.tel.head_step(screened);
         sh.tel.step(a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
         a.emit(sh, ids, logprobs)?;
-        if ctl.flags_out & CTL_STOP_HIT != 0 {
+        if stopped {
             return Ok(Some(FinishReason::Stop));
         }
         Ok(self.budget_left(a))

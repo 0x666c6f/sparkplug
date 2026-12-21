@@ -696,7 +696,8 @@ as `NUMERIC_FAULT` in `flags_out`. The M1 device kernel keeps only the latter
 
 **As built (M2, device).** K14 draws on the device, from the candidates and from the full logits
 (`DeviceCaps.in_graph_stochastic` is true on CUDA), so the last row of the table above shrinks to:
-logprobs, logit bias, penalties, temperature > 1 and `min_p < 0.005`. The first token is K14's too.
+logprobs, logit bias, penalties, temperature > 1 and `min_p < 0.005`. The first token is a decode step's,
+so it is K14's like any other.
 What makes that exact, not approximately equal to the host sampler ([M2_NOTES.md](M2_NOTES.md) §4):
 
 - *One `exp`.* The weights are `exp64(logit/T − best/T)`: the quotient and the difference in single

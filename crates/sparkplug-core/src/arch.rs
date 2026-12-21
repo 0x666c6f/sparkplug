@@ -97,14 +97,6 @@ pub struct StepShape {
     pub drafter: Drafter,
 }
 
-/// How the first token is produced, after the last prefill pass left the logits of its last row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FirstToken {
-    /// K14 samples the token; otherwise the host wrote it (see [`BoundArch::emit_first`]).
-    pub sample: bool,
-    pub drafter: Drafter,
-}
-
 /// Grid positions (multiples of 64) inside one prefill pass at which a GDP checkpoint is wanted.
 /// 128 bits cover the 8,192 rows of the largest pass. Bit `i` ↔ position `first_grid + 64·i`, where `first_grid` is the first multiple of 64 strictly
 /// greater than the pass start. The checkpoint at `P` is the state after tokens `[0, P)`.
@@ -124,21 +116,19 @@ impl GridBitmap {
     }
 }
 
-/// One prefill pass over `len` positions starting at `start`.
+/// One prefill pass over `len` positions starting at `start`. Prefill ends before the prompt's last
+/// token: that token is row 0 of the request's first decode step, which samples the first token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillRows {
     pub start: Position,
     pub len: u32,
-    /// Produce logits for the last row of the pass.
-    pub want_logits: bool,
     pub checkpoints: GridBitmap,
     /// Ring entry holding the state before the pass, and the entry receiving the state after it.
     pub ring_in: u32,
     pub ring_out: u32,
     /// Also write the MTP block's KV rows and indexer keys of the pass (a request that
     /// speculates). Row `r` pairs the final hidden vector of its position with the token after
-    /// it, so the id buffer then holds `len + 1` ids. For the last pass the extra id is the first
-    /// emitted token, and its rows are written by [`BoundArch::emit_first`] once that token exists.
+    /// it, so the id buffer then holds `len + 1` ids.
     pub mtp: bool,
 }
 
@@ -220,12 +210,6 @@ pub trait ModelArch: Send + Sync + 'static {
 pub trait BoundArch: Send {
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
-    /// The first token, after the last prefill pass `rows` (M0 addition, extended in M2): K14
-    /// takes it from the logits of the pass's last row (their argmax) — or, with `first.sample`
-    /// unset, the host sampled it and wrote it to the id buffer at index `rows.len` — then the
-    /// drafter's pass over the rows (`rows.mtp`), K14 verification of the one row, and the first
-    /// drafts.
-    fn emit_first(&self, rows: PrefillRows, first: FirstToken, sink: &mut dyn Backend) -> Result<(), ArchError>;
     fn outputs(&self) -> ProgramOutputs;
     /// Turns the Q2 screen on for later `HeadMode::Screen` steps, with its margin and candidate
     /// cap. False when the artifact has no screen or scratch has no room for `cap` candidates.

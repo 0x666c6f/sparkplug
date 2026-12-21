@@ -214,9 +214,6 @@ pub trait BoundArch: Send {
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// One decode step, or one part of it when the sampler runs on the host.
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
-    /// The first token, after the last prefill pass `rows`: K14 on the pass's logits (or the token the
-    /// host sampled), the drafter's rows of the pass, verification of the one row, the first drafts.
-    fn emit_first(&self, rows: PrefillRows, first: FirstToken, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// Where a program leaves the full head's logits and the sampled tokens.
     fn outputs(&self) -> ProgramOutputs;
     /// Turns the Q2 screen on for `Screen` and `Audit` steps; false when the artifact has none.
@@ -247,9 +244,7 @@ pub struct StepShape { pub k: u8, pub head: HeadMode, pub part: StepPart, pub dr
 pub enum HeadMode { Screen, Full, Audit }               // Audit = Screen plus the full logits, for the host to compare
 pub enum StepPart { Whole, TargetOnly, DraftOnly, HeadOnly }   // Whole = single fused step graph
 pub enum Drafter { Off, Track, Draft(u8) }              // nothing; the MTP block's KV rows only; then n drafts
-pub struct FirstToken { pub sample: bool, pub drafter: Drafter }
-pub struct PrefillRows { pub start: Position, pub len: u32, pub want_logits: bool, pub checkpoints: GridBitmap,
-                         pub ring_in: u32, pub ring_out: u32, pub mtp: bool }
+pub struct PrefillRows { pub start: Position, pub len: u32, pub checkpoints: GridBitmap, pub ring_in: u32, pub ring_out: u32, pub mtp: bool }
 ```
 
 `StepPart` names the pieces a step is cut into when the host has to act in the middle: `TargetOnly` is
@@ -342,8 +337,7 @@ Both draw the uniform variate for position `p` from Philox4x32-10 keyed by the r
 
 As built (M2): the engine picks `GraphSampler` when it `supports` the request and either the request
 is greedy or the backend's K14 draws (`DeviceCaps.in_graph_stochastic`: the reference backend and,
-since M2, CUDA). K14 draws from the screen's candidates or from the full logits, the first token
-included, so one thing is the host's for a request K14 samples: a step whose screen overflowed in a
+since M2, CUDA). K14 draws from the screen's candidates or from the full logits, so one thing is the host's for a request K14 samples: a step whose screen overflowed in a
 row the step emits (rows `0 ..= commit_row`: a row after the first rejected draft emits nothing; on the
 device, [M2_NOTES.md](M2_NOTES.md) §8) or failed its audit, or whose draw kept more tokens than K14's
 working set holds
@@ -786,7 +780,7 @@ flushing error responses; there is no in-process recovery from a CUDA fault.
 | `Queued` | waits in the FIFO queue | it reaches the head and fewer than `min(max_concurrency, slots)` requests are active |
 | `Admitted` | `Started` not yet sent; step control block and sampler configured | immediately |
 | `Restoring` | `StatePool::acquire`: longest-common-prefix match, restore point, GDP checkpoint copied into the ring, the slot's `SpkSlotView` written | restore copy enqueued |
-| `Prefilling` | eager passes of ≤ 8,192 rows over `[restore point, prompt end)`; the last pass produces logits for the last prompt token; the first token is sampled | the first token is emitted (`Started`, then the first `Tokens`) |
+| `Prefilling` | eager passes of ≤ 8,192 rows over `[restore point, L − 1)`, `L` the prompt's length — none when the restore point is `L − 1`; a checkpoint at `L − 1`; then the first decode step, a window of one row holding the prompt's last token, which samples the first token | the first token is emitted (`Started`, then the first `Tokens`) |
 | `Decoding` | one decode step per tick, batched with the other decoding requests (§9) | stop token, `max_new_tokens`, context full, or cancellation |
 | `Finalizing` | commit, store the turn checkpoint, `StatePool::release` | done |
 
@@ -801,7 +795,7 @@ flushing error responses; there is no in-process recovery from a CUDA fault.
   `floor64(context_len)` unless `context_len < 64`.
 - **I5** A cancelled request leaves its slot valid at its last commit.
 - **I6** KV rows and indexer keys at positions `< context_len` are never rewritten.
-- **I7** A GDP checkpoint at grid position `P` equals the GDP state after exactly tokens `[0, P)` of the
+- **I7** A GDP checkpoint at position `P` equals the GDP state after exactly tokens `[0, P)` of the
   slot's token history.
 - **I8** The token emitted at a position depends only on the prompt, the sampling parameters and the
   seed — not on K, not on which drafts were accepted (at temperature 0 this holds up to the documented
@@ -837,7 +831,7 @@ at the next tick and its slot released.
 | KV rows | position × 9 KV layers | 528 B |
 | Indexer keys | position × 9 KV layers | 132 B |
 | Token history | position | 4 B |
-| GDP checkpoints | retained grid positions | 28,409,856 B each |
+| GDP checkpoints | retained positions | 28,409,856 B each |
 
 KV rows are *positional*: the rows of a prefix are valid for any continuation of that prefix. GDP state is
 *cumulative*: it is valid at exactly one position. A prefix can therefore be resumed only at a position
@@ -846,14 +840,14 @@ hits land on 1,344-token blocks `[STUDY §4.3]`.
 
 ### 8.2 The checkpoint grid and retention
 
-GDP checkpoints exist only at multiples of **64 tokens** (the grid on which the baseline's GDP prefill
-already emits `[STUDY §4.3]`). Keeping every grid checkpoint would cost 28,409,856 ÷ 64 = 443,904 B per
+GDP checkpoints exist at multiples of **64 tokens** (the grid on which the baseline's GDP prefill
+already emits `[STUDY §4.3]`), and one per request at its prompt's last token. Keeping every grid checkpoint would cost 28,409,856 ÷ 64 = 443,904 B per
 token — 75 times the KV arena's 5,940 B per token — so retention is sparse and policy-driven:
 
 | Kind | Where | Kept | Purpose |
 |---|---|---|---|
 | **Tail** | the two most recent grid positions reached during decode | while the slot lives | continue the same conversation: the next turn's prompt extends this response |
-| **Turn** | `floor64(prompt end)` and `floor64(response end)` of each request | last `turn_keep` (8) turns per slot | regenerate, edit the last message, branch |
+| **Turn** | `L − 1` and `floor64(prompt end)` of each request, `L` its prompt's length | last `turn_keep` (8) turns per slot | regenerate (`L − 1`: the repeat starts with a decode step, no prefill pass), edit the last message, branch |
 | **Anchor** | every `anchor_interval` (4,096) tokens | within budget | deep rewind without recomputing from 0 |
 
 All checkpoints share one byte budget (`checkpoint_budget`, default 4 GiB). Eviction order: turn

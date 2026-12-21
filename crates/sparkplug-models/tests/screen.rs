@@ -57,14 +57,13 @@ fn q1_the_screen_emits_the_tokens_of_the_full_head() {
             let ev = r.run(fixed(&prompt, 300));
             assert_eq!(emitted_tokens(&ev), want, "{recipe:?}, prompt of {len}");
             assert_eq!(mode_of(&ev), Mode::LosslessK0, "the recipe's screen is not an approximation");
-            steps += 299;
+            steps += 300;
         }
         let tel = r.engine.telemetry();
-        // The first token of each request comes from the prefill's full head.
-        assert_eq!((tel.head_steps(true), tel.head_steps(false)), (steps, 4));
+        assert_eq!((tel.head_steps(true), tel.head_steps(false)), (steps, 0), "the first token's step included");
         assert_eq!((tel.head_fallbacks(HeadFallback::Overflow), tel.head_fallbacks(HeadFallback::Audit)), (0, 0));
         assert_eq!(tel.head_candidates(), steps * 512, "margin 10 keeps the tiny fixture's whole vocabulary");
-        assert_eq!(tel.sampler_steps(false), steps + 4);
+        assert_eq!(tel.sampler_steps(false), steps);
         assert_eq!(full.engine.telemetry().head_steps(true), 0);
     }
 }
@@ -82,9 +81,9 @@ fn q2_a_screen_of_few_candidates_is_audited_exact() {
         assert_eq!(emitted_tokens(&ev), want);
         assert_eq!(mode_of(&ev), Mode::Lossy, "a margin below the recipe's is tagged");
         let tel = r.engine.telemetry();
-        assert_eq!(tel.head_audits(), (199, 0), "every step audited, none disagreed");
-        assert_eq!((tel.head_steps(true), tel.head_fallbacks(HeadFallback::Audit)), (199, 0));
-        let per_step = tel.head_candidates() / 199;
+        assert_eq!(tel.head_audits(), (200, 0), "every step audited, none disagreed");
+        assert_eq!((tel.head_steps(true), tel.head_fallbacks(HeadFallback::Audit)), (200, 0));
+        let per_step = tel.head_candidates() / 200;
         assert!((16..200).contains(&per_step), "{per_step} candidates per step");
     }
 }
@@ -107,7 +106,7 @@ fn q3_sampling_from_the_candidates_is_sampling_from_the_logits() {
             assert_eq!(emitted_tokens(&r.run(warm(&prompt, 120, seed))), want, "seed {seed}, {head:?}");
             let tel = r.engine.telemetry();
             assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (120, 0), "K14 sampled every token");
-            assert_eq!(tel.head_steps(true), 119, "the first token comes from the prefill's full head");
+            assert_eq!(tel.head_steps(true), 120);
             assert_eq!(tel.head_audits().1, 0);
         }
     }
@@ -129,24 +128,24 @@ fn q4_an_overflowing_screen_falls_back_to_the_full_head() {
     let ev = r.run(fixed(&prompt, 50));
     assert_eq!(emitted_tokens(&ev), want);
     let tel = r.engine.telemetry();
-    assert_eq!(tel.head_fallbacks(HeadFallback::Overflow), 49);
+    assert_eq!(tel.head_fallbacks(HeadFallback::Overflow), 50);
     assert_eq!((tel.head_steps(true), tel.head_steps(false)), (0, 50), "no step was served by the screen");
     assert_eq!(tel.head_candidates(), 0);
-    // The fallback's tokens are the host's, from the full logits: K14 sampled the first token only.
-    assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (1, 49));
+    // The fallback's tokens are the host's, from the full logits.
+    assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (0, 50));
     // A request K14 would draw for: the fallback draws from the full logits with the same
-    // variate. K14 drew its first token, from the prefill's logits.
+    // variate.
     let host = emitted_tokens(&full.run(warm(&prompt, 50, 5)));
     assert_eq!(emitted_tokens(&r.run(warm(&prompt, 50, 5))), host);
-    assert_eq!(tel.head_fallbacks(HeadFallback::Overflow), 98);
-    assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (2, 98));
+    assert_eq!(tel.head_fallbacks(HeadFallback::Overflow), 100);
+    assert_eq!((tel.sampler_steps(false), tel.sampler_steps(true)), (0, 100));
     // Under speculation the fallback redoes verification and the drafts as well.
     let (k2, script) = scripted_rig(2, RigOptions { head: screen(10.0, 64, 0), ..Default::default() });
     script.set(prompt.len(), &want, ALL_RIGHT);
     let ev = k2.run(fixed(&prompt, 50));
     assert_eq!(emitted_tokens(&ev), want);
     assert_eq!(steps_of(&ev), [vec![1], vec![3; 16], vec![1]].concat());
-    assert_eq!(k2.engine.telemetry().head_fallbacks(HeadFallback::Overflow), 17);
+    assert_eq!(k2.engine.telemetry().head_fallbacks(HeadFallback::Overflow), 18);
     // A margin that keeps few candidates does not overflow the same cap.
     let tight = screened(RecipeId::W25_INT4_MXFP8, screen(1.0, 64, 1));
     assert_eq!(emitted_tokens(&tight.run(fixed(&prompt, 50))), want);
@@ -217,16 +216,16 @@ fn q5_the_audit_finds_and_repairs_a_lossy_screen() {
         assert_ne!(emitted_tokens(&ev), want, "{recipe:?}: 16 candidates are too few to be exact");
         assert_eq!(mode_of(&ev), Mode::Lossy);
         assert_eq!(lossy.engine.telemetry().head_audits(), (0, 0));
-        assert_eq!(lossy.engine.telemetry().head_candidates(), 199 * 16);
+        assert_eq!(lossy.engine.telemetry().head_candidates(), 200 * 16);
         // Audited at every step.
         let r = screened(recipe, screen(0.0, 512, 1));
         assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 200))), want, "{recipe:?}");
         let tel = r.engine.telemetry();
         let (audits, disagreements) = tel.head_audits();
-        assert_eq!(audits, 199);
+        assert_eq!(audits, 200);
         assert!(disagreements > 0, "{recipe:?}");
         assert_eq!(tel.head_fallbacks(HeadFallback::Audit), disagreements);
-        assert_eq!((tel.head_steps(true), tel.head_steps(false)), (199 - disagreements, 1 + disagreements));
+        assert_eq!((tel.head_steps(true), tel.head_steps(false)), (200 - disagreements, disagreements));
     }
 }
 
@@ -236,14 +235,14 @@ fn q6_the_audit_runs_every_nth_screened_step() {
     let full = rig();
     let prompt = long_prompt(&full, 40);
     let want = emitted_tokens(&full.run(fixed(&prompt, 100)));
-    for (every, audits) in [(4, 24 + 25), (7, 14 + 14), (1000, 0)] {
+    for (every, audits) in [(4, 50), (7, 28), (1000, 0)] {
         let r = screened(RecipeId::W25_INT4_MXFP8, HeadConfig { audit_every: every, ..Default::default() });
-        // Two requests of 99 screened steps each: the count runs across them.
+        // Two requests of 100 screened steps each: the count runs across them.
         assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 100))), want);
         assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 100))), want);
         let tel = r.engine.telemetry();
         assert_eq!(tel.head_audits(), (audits, 0), "every {every}");
-        assert_eq!(tel.head_steps(true), 198);
+        assert_eq!(tel.head_steps(true), 200);
     }
 }
 
@@ -273,7 +272,7 @@ fn q7_screened_windows_commit_what_the_full_head_commits() {
     // The recipe's screen: every row of every window screened.
     let (got, steps, candidates, ..) = state(HeadConfig::default(), ALL_RIGHT);
     assert_eq!(steps, [vec![1], vec![3; 20]].concat());
-    assert_eq!(candidates, 20 * 3 * 512);
+    assert_eq!(candidates, (1 + 20 * 3) * 512);
     assert!(got == reference);
     // A lossy screen, audited: steps are redone from the head on, with their verification and drafts.
     for pattern in [ALL_RIGHT, MIXED] {

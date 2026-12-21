@@ -51,7 +51,7 @@ fn t2_cache_outcomes_split_ttft() {
         assert_eq!(tel.ttft(o).snapshot().count, 1, "{o:?}");
         assert_eq!(tel.lookups(o), 1, "{o:?}");
     }
-    assert_eq!(tel.cached_tokens_total(), 128 + 128);
+    assert_eq!(tel.cached_tokens_total(), 149 + 149, "both resume at the first prompt's last token");
     assert!((tel.lookup_hit_ratio() - 2.0 / 3.0).abs() < 1e-9);
 }
 
@@ -74,7 +74,8 @@ fn t3_flight_recorder_writes_jsonl() {
     let kinds = |k: &str| v.iter().filter(|x| x["type"] == "span" && x["kind"] == k).count();
     assert_eq!(kinds("queue_wait"), 1);
     assert_eq!(kinds("restore"), 1);
-    assert_eq!(kinds("prefill_chunk"), 3, "150 rows in passes of 64");
+    assert_eq!(kinds("prefill_chunk"), 3, "the 149 rows before the last token in passes of 64");
+    assert_eq!(kinds("first_token"), 1);
     assert_eq!(kinds("decode_step"), 4);
     let req: Vec<&Value> = v.iter().filter(|x| x["type"] == "request").collect();
     assert_eq!(req.len(), 1);
@@ -86,7 +87,7 @@ fn t3_flight_recorder_writes_jsonl() {
     assert_eq!(q["cache"], "miss");
     assert_eq!(q["completion_tokens"], 5);
     assert_eq!(q["prefill_chunks"].as_array().unwrap().len(), 3);
-    assert_eq!(q["prefill_chunks"][2]["rows"], 22);
+    assert_eq!(q["prefill_chunks"][2]["rows"], 21);
     assert_eq!(q["mtp"]["drafted"], serde_json::json!([0, 0]));
     for k in ["p50", "p95", "p99", "max"] {
         assert!(q["itl_us"][k].is_u64(), "{k}: {q}");

@@ -1,6 +1,6 @@
 # ADR-006: Prefix cache for a hybrid model — position-indexed KV arenas plus sparse GDP checkpoints on a 64-token grid
 
-**Status:** accepted (2026-12-20)
+**Status:** accepted (2026-12-20), amended (2026-12-22: one checkpoint per request off the grid, at its prompt's last token)
 
 Each slot keeps contiguous, position-indexed KV rows and indexer keys for every position, and GDP
 checkpoints only at selected multiples of 64 tokens: the two most recent (tail), the ends of recent
@@ -33,7 +33,7 @@ a previous one.
 | No prefix cache | Every turn would prefill its whole history: 8,139 tokens cost 2.485 s in the baseline `[STUDY §1.4]`. |
 | Block-paged hybrid state as in the baseline | 672 tokens recomputed per turn on average; block tables and paging exist to share a pool among many sequences, which a single user does not need. |
 | A GDP checkpoint at every grid position | 443,904 B per token `[ESTIMATE: 28,409,856 ÷ 64]`, 75 times the KV rows; 58.2 GB for one 131,072-token context `[ESTIMATE: 2,048 × 28,409,856 B]`. |
-| A finer grid (every token, or 16) | Multiplies checkpoint production during prefill; saves at most 63 tokens of recompute, about 18 ms at 3,500 tok/s `[ESTIMATE: 63 ÷ 3,500]`. |
+| A finer grid (every token, or 16) | Multiplies checkpoint production during prefill. It would save at most 63 tokens of recompute; what those cost is a prefill pass, not 63 ÷ 3,500 s — see the amendment. |
 | Recompute only the GDP mixers from the last anchor, reusing KV rows | Not possible: each block's input depends on all blocks before it, so GDP state cannot be rebuilt without the full forward pass. |
 | **Positional KV for everything, GDP checkpoints sparse on a 64-token grid** | Chosen. |
 
@@ -76,3 +76,22 @@ a previous one.
 - **Measured (Spark A Track 1, GO):** 64-token sub-block reuse cut repeat TTFT by 36 % (369 → 234 ms).
   Telemetry ([ADR-007](ADR-007-telemetry.md)) tracks the exact cached tokens, the hit rate and TTFT per
   cache outcome (`miss`, `repeat`, `continuation`) so the result is re-checked on every run.
+
+## Amendment (2026-12-22): a checkpoint at the prompt's last token
+
+The table above priced the recompute of a repeat at `63 ÷ 3,500 tok/s`, 18 ms. That was wrong: a prefill
+pass costs its launches and one trip through all weights whatever its length, so the 33 rows between the
+grid and the end of the c1 bench prompt (4,961 tokens) took 73 ms of TTFT `[MEASURED, M2_NOTES.md §9]`.
+
+So prefill now ends *before* the prompt's last token. That token is the input of the request's first
+decode step, a window of one row like any other, whose sample is the first token; and the state at `L − 1`,
+which prefill leaves in the ring, is stored as a turn checkpoint off the grid. A repeat of the prompt
+resumes at `L − 1` and starts with that step: no prefill pass, 17 ms of TTFT `[MEASURED]`. Three things
+follow:
+
+- A repeat is bit for bit its cold run: both compute the last prompt row with the decode kernels from the
+  same state. Before, a repeat recomputed the tail in a pass of other rows than the cold run's.
+- The first token is an ordinary step, so it can share a batch step with other requests' tokens (ADR-003).
+- One checkpoint more per turn, under the same retention and budget. Everything else — the grid of 64 for
+  tails and anchors, the restore rule, the fork — is unchanged: `StatePool` never needed positions to be on
+  the grid, only the prefill scan does.

@@ -94,12 +94,14 @@ fn e3_slot_history_tracks_every_step() {
     let n = 6;
     let mut g = r.engine.submit(GenerateRequest::greedy(prompt.clone(), n)).unwrap();
     let mut seen = vec![];
-    for step in 1..n as usize {
+    // Step 0 is fed the prompt's last token, and samples the first one.
+    for step in 0..n as usize {
         r.gate.wait_paused();
         seen.extend(tokens_so_far(&mut g));
         assert_eq!(seen.len(), step, "tokens before decode step {step}");
         let mut want = prompt.clone();
-        want.extend_from_slice(&seen[..step - 1]);
+        want.extend_from_slice(&seen);
+        want.pop();
         assert_eq!(r.pool.history(0), want, "history before decode step {step}");
         if step + 1 == n as usize {
             on.store(false, Ordering::SeqCst);
@@ -158,7 +160,7 @@ fn e5_cancel_during_decode_leaves_a_valid_slot() {
     let r = rig_with(RigOptions { pause_on: Some(armed(&on, decode_start())), ..Default::default() });
     let prompt = long_prompt(&r, 70);
     let g = r.engine.submit(GenerateRequest::greedy(prompt.clone(), 30)).unwrap();
-    for _ in 0..2 {
+    for _ in 0..3 {
         r.gate.wait_paused();
         r.gate.release();
     }
@@ -169,7 +171,7 @@ fn e5_cancel_during_decode_leaves_a_valid_slot() {
     let ev = g.collect_blocking();
     assert_eq!(finish_reason(&ev), Some(FinishReason::Cancelled));
     let out = emitted_tokens(&ev);
-    assert_eq!(out.len(), 4, "the first token and three steps");
+    assert_eq!(out.len(), 4, "one token per step");
     let mut committed = prompt.clone();
     committed.extend_from_slice(&out[..3]);
     assert_eq!(r.pool.history(0), committed);
@@ -242,7 +244,7 @@ fn e6_kv_rows_below_the_context_are_never_rewritten() {
         Event::Started { cached_tokens, .. } => cached_tokens as usize,
         ref e => panic!("{e:?}"),
     };
-    assert_eq!(cached, 64);
+    assert_eq!(cached, 99, "the end of the first prompt, but for its last token");
     assert!(appends.lock().unwrap().iter().all(|&p| p >= cached as Position), "{:?}", appends.lock().unwrap());
     let after = r.backend.read_bytes(view.kv_rows[0], 119 * row);
     assert_eq!(after[..cached * row], before[..cached * row]);
@@ -280,7 +282,7 @@ fn e8_tokens_depend_only_on_prompt_params_and_seed() {
     a.greedy(&a.prompt("an unrelated request first"), 5);
     let first = emitted_tokens(&a.run(sampled(42)(prompt.clone())));
     let again = a.run(sampled(42)(prompt.clone()));
-    assert!(matches!(again[0], Event::Started { cached_tokens: 64, .. }), "the repeat restores from the cache");
+    assert!(matches!(again[0], Event::Started { cached_tokens: 79, .. }), "the repeat restores from the cache");
     assert_eq!(emitted_tokens(&again), first);
     assert_eq!(emitted_tokens(&rig().run(sampled(42)(prompt.clone()))), first);
     assert_ne!(emitted_tokens(&a.run(sampled(43)(prompt.clone()))), first);

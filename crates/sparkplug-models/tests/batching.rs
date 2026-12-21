@@ -89,7 +89,7 @@ fn b3_max_concurrency_one_runs_one_request_at_a_time() {
     assert_eq!(r.engine.stats().max_active, 1);
 }
 
-/// B-4: a 64-token-grid prefix held by a slot that is busy is shared by forking it into a free slot
+/// B-4: a checkpointed prefix held by a slot that is busy is shared by forking it into a free slot
 /// (KV rows copied, GDP checkpoint restored), and the fork generates what an uncached run generates.
 #[test]
 fn b4_a_busy_slots_prefix_is_shared_by_fork() {
@@ -110,8 +110,8 @@ fn b4_a_busy_slots_prefix_is_shared_by_fork() {
     on.store(false, Ordering::SeqCst);
     r.gate.release();
     let (eb, ec) = (gb.collect_blocking(), gc.collect_blocking());
-    assert_eq!(cached(&eb), 128);
-    assert_eq!(cached(&ec), 128, "the fork restores the shared 64-token-grid prefix");
+    assert_eq!(cached(&eb), 139);
+    assert_eq!(cached(&ec), 139, "the fork restores the shared prefix from the checkpoint at the first prompt's end");
     let fresh = rig();
     assert_eq!(emitted_tokens(&eb), fresh.greedy(&pb, 20));
     assert_eq!(emitted_tokens(&ec), fresh.greedy(&pc, 6));

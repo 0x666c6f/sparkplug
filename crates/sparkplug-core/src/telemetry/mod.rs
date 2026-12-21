@@ -465,7 +465,6 @@ impl Telemetry {
         self.decode_step.observe(dur.as_micros() as u64);
         self.decode_steps.fetch_add(1, Relaxed);
         self.committed_tokens.fetch_add(1 + shape.n_acc as u64, Relaxed);
-        self.head_candidates.fetch_add(candidates, Relaxed);
         let (d, a) = mtp_observe(shape.k, shape.n_acc);
         for p in 0..MTP_POSITIONS {
             self.mtp_drafted[p].fetch_add(d[p] as u64, Relaxed);
@@ -473,11 +472,12 @@ impl Telemetry {
         }
     }
 
-    /// The head that produced the tokens of a step (or the first token): the Q2 screen with its
-    /// exact rescore, or the full head.
-    pub fn head_step(&self, screened: bool) {
+    /// The head that produced the tokens of a step, the first token's included: the Q2 screen with
+    /// the exact rescore of its `candidates`, or the full head.
+    pub fn head_step(&self, screened: bool, candidates: u64) {
         if self.enabled {
             self.head_steps[!screened as usize].fetch_add(1, Relaxed);
+            self.head_candidates.fetch_add(candidates, Relaxed);
         }
     }
 

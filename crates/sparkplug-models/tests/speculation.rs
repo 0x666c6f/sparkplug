@@ -120,9 +120,10 @@ fn x3_slot_history_follows_every_commit() {
                 seen.extend_from_slice(&ids);
             }
         }
-        // Before a step: everything emitted but the last token has been fed and committed.
-        let mut history = prompt.clone();
-        history.extend_from_slice(&seen[..seen.len() - 1]);
+        // Before a step: everything has been fed and committed but the last token, the prompt's own
+        // before the first step.
+        let mut history = [&prompt[..], &seen[..]].concat();
+        history.pop();
         assert_eq!(r.pool.history(0), history, "before the step after {} tokens", seen.len());
         if seen.len() + 3 >= want.len() {
             on.store(false, Ordering::SeqCst);
@@ -315,11 +316,11 @@ fn x10_cancel_between_windows_leaves_a_valid_slot() {
     let (r, script) = scripted_rig(2, RigOptions { pause_on: Some(pause), ..Default::default() });
     script.set(prompt.len(), &truth, MIXED);
     let g = r.engine.submit(GenerateRequest::greedy(prompt.clone(), 24)).unwrap();
-    for _ in 0..2 {
+    for _ in 0..3 {
         r.gate.wait_paused();
         r.gate.release();
     }
-    // Paused at the start of the third step: it runs to its commit, then the cancel is seen.
+    // Paused at the start of the fourth step: it runs to its commit, then the cancel is seen.
     r.gate.wait_paused();
     g.cancel();
     on.store(false, Ordering::SeqCst);
@@ -336,7 +337,7 @@ fn x10_cancel_between_windows_leaves_a_valid_slot() {
     // The next turn restores the slot's prefix and speculates on.
     script.set(committed.len(), &truth[6..], ALL_RIGHT);
     let ev = r.run(GenerateRequest::greedy(committed.clone(), 18));
-    assert!(matches!(ev[0], Event::Started { cached_tokens: 64, .. }), "{:?}", ev[0]);
+    assert!(matches!(ev[0], Event::Started { cached_tokens: 69, .. }), "{:?}", ev[0]);
     assert_eq!(emitted_tokens(&ev), truth[6..]);
 }
 
@@ -350,10 +351,11 @@ fn x11_speculation_and_the_prefix_cache_compose() {
     let (r, script) = scripted_rig(2, RigOptions { max_prefill_rows: 64, ..Default::default() });
     script.set(prompt.len(), &truth, MIXED);
     assert_eq!(r.greedy(&prompt, 20), truth);
-    // The same prompt again: restored from the grid, speculating from the first token on.
+    // The same prompt again: restored at its last token, speculating from the first one on.
     script.set(prompt.len(), &truth, ALL_RIGHT);
     let ev = r.run(GenerateRequest::greedy(prompt.clone(), 20));
-    assert!(matches!(ev[0], Event::Started { cached_tokens: 128, .. }), "{:?}", ev[0]);
+    assert!(matches!(ev[0], Event::Started { cached_tokens: 149, .. }), "{:?}", ev[0]);
+    assert_eq!(token_events(&ev), [vec![1], vec![3; 6], vec![1]].concat());
     assert_eq!(emitted_tokens(&ev), truth);
     // The next turn: the conversation so far and more text.
     let mut next = prompt.clone();
@@ -364,7 +366,7 @@ fn x11_speculation_and_the_prefix_cache_compose() {
     let want = emitted_tokens(&k0().run(fresh));
     script.set(next.len(), &want, MIXED);
     let ev = r.run(GenerateRequest::greedy(next, 15));
-    assert!(matches!(ev[0], Event::Started { cached_tokens: 128, .. }), "{:?}", ev[0]);
+    assert!(matches!(ev[0], Event::Started { cached_tokens: 149, .. }), "{:?}", ev[0]);
     assert_eq!(emitted_tokens(&ev), want);
 }
 
@@ -439,8 +441,8 @@ fn x14_beyond_two_slots_the_drafter_only_keeps_its_context() {
     for i in 0..3 {
         script.set_slot(i as u32, prompts[i].len(), &truths[i], ALL_RIGHT);
     }
-    // The first request is held in its prefill until the other two are queued: from the third
-    // tick on, three slots decode.
+    // The first request is held in its prefill until the other two are queued: it samples its
+    // first token while they prefill, and from the third tick on three slots decode.
     let ga = r.engine.submit(fixed(&prompts[0], budgets[0])).unwrap();
     r.gate.wait_paused();
     let gb = r.engine.submit(fixed(&prompts[1], budgets[1])).unwrap();
@@ -454,10 +456,9 @@ fn x14_beyond_two_slots_the_drafter_only_keeps_its_context() {
     }
     // The third request decoded among three all along: one token per step.
     assert_eq!(token_events(&evs[2]), vec![1; 8]);
-    // The first: its first token, a window of three while it decoded alone, single rows while
-    // three decoded (seven ticks) and for the step that drafts again, then windows of three up
-    // to the last token.
-    assert_eq!(token_events(&evs[0]), [vec![1, 3], vec![1; 8], vec![3; 9], vec![1]].concat());
+    // The first: its first token alone, single rows while three decoded (eight ticks) and for
+    // the step that drafts again, then windows of three up to the last token.
+    assert_eq!(token_events(&evs[0]), [vec![1; 10], vec![3; 10]].concat());
     assert_eq!(token_events(&evs[1]), [vec![1; 9], vec![3; 10], vec![1]].concat());
     // The drafter's rows of every slot — windows, single rows that only tracked, and all — are
     // those one prefill of the conversation writes.
@@ -529,8 +530,8 @@ fn x16_launches(dual_stream: bool) {
     let prompt = long_prompt(&base, 20);
     let want = emitted_tokens(&base.run(fixed(&prompt, 9)));
     let k0 = k0.lock().unwrap().clone();
-    let (first, step) = (k0[0], k0[1]);
-    assert_eq!(k0, [vec![first], vec![step; 8]].concat(), "one program per token at K = 0");
+    let (prefill, step) = (k0[0], k0[1]);
+    assert_eq!(k0, [vec![prefill], vec![step; 9]].concat(), "the prefill pass, then one program per token at K = 0");
 
     // Every draft wrong: one token per program at K = 2 too, so the programs line up.
     let (r, script, k2) = counted(2);
@@ -538,11 +539,10 @@ fn x16_launches(dual_stream: bool) {
     assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 9))), want);
     let (draft0, draft, track, k14) = if dual_stream { (22, 20, 6, 1) } else { (21, 19, 6, 1) };
     let want_calls = [
-        // The first token: the drafter's rows of the prefill pass, then two drafts from its last
-        // row, which needs no gather.
-        vec![first + k14 + (draft0 - 2) + draft],
-        // Two drafts while the step after next can still verify them.
-        vec![step + k14 + draft0 + draft; 5],
+        // The prefill pass keeps the drafter's KV rows too.
+        vec![prefill + track],
+        // Two drafts from the first token on, while the step after next can still verify them.
+        vec![step + k14 + draft0 + draft; 6],
         // Three tokens left: one draft. Then none: the drafter only keeps its KV rows.
         vec![step + k14 + draft0],
         vec![step + k14 + track; 2],

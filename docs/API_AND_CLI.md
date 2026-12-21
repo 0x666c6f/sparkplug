@@ -360,7 +360,7 @@ data: {"id":"chatcmpl-…",…,"choices":[],"usage":{"prompt_tokens":…,"comple
 data: [DONE]
 ```
 
-- The first chunk (role) is sent when the request is admitted and prefill has produced the first token.
+- The first chunk (role) is sent when the request is admitted and its first decode step has produced the first token.
 - With `--stream-granularity step` (default) one chunk carries all text of one step (1 to 1 + K tokens);
   a step whose tokens span reasoning and content yields two chunks.
 - Text is flushed only at complete UTF-8 sequences; a stop-string match holds back at most

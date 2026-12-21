@@ -361,7 +361,7 @@ impl HostStatePool {
     /// The turn and anchor roles of a checkpoint at grid position `p` under this lease.
     fn roles_at(&self, lease: &SlotLease, p: Position) -> u8 {
         let l = lease.prompt_len;
-        let turn = p == floor64(l) || p == floor64(l.saturating_sub(1)) || p == lease.branch;
+        let turn = p == floor64(l) || p == floor64(l.saturating_sub(1)) || p + 1 == l || p == lease.branch;
         self.anchor_role(p) | if turn { TURN } else { 0 }
     }
 

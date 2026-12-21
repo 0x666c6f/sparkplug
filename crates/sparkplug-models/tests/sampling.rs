@@ -195,7 +195,7 @@ fn h6_temperature_above_one_samples_on_the_host_by_seed() {
 
 /// H-7: where a request is sampled, by its parameters: K14 takes greedy requests and low
 /// temperatures with `min_p`, from the screen's candidates or from the full head's logits — the
-/// first token included, which comes from the prefill's full head; the host takes the rest.
+/// first token included, which is a decode step's like any other; the host takes the rest.
 #[test]
 fn h7_the_sampler_site_follows_the_parameters() {
     let prompt = |r: &Rig| long_prompt(r, 20);
@@ -218,13 +218,13 @@ fn h7_the_sampler_site_follows_the_parameters() {
     let (host, greedy_full, screened) = site(false, &greedy);
     assert_eq!((host, screened), (0, 0));
     let (host, greedy_screened, screened) = site(true, &greedy);
-    assert_eq!((host, screened), (0, 9), "every step but the first token, which the prefill's full head serves");
+    assert_eq!((host, screened), (0, 10), "every step, the first token's included");
     assert_eq!(greedy_screened, greedy_full);
     // Non-greedy sampling runs in the graph from either head.
     let (host, warm_full, screened) = site(false, &warm);
     assert_eq!((host, screened), (0, 0), "K14 draws from the full head's logits");
     let (host, warm_graph, screened) = site(true, &warm);
-    assert_eq!((host, screened), (0, 9), "K14 draws from the candidates, and the first token from the prefill's logits");
+    assert_eq!((host, screened), (0, 10), "K14 draws from the candidates");
     assert_eq!(warm_graph, warm_full);
     // The same parameters on the host (logprobs put them there): the same tokens.
     let (host, warm_host, screened) = site(true, &warm_with_logprobs);

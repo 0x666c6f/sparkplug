@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
 use serde_json::Value;
+use sparkplug_core::backend::KernelCall;
 use sparkplug_core::Health;
 use sparkplug_server::{AppState, ServerConfig};
 
@@ -57,7 +58,7 @@ async fn healthz_reports_ready_with_queue_depth() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_fault_fails_the_request_and_then_the_health_check() {
     let ask = r#"{"model": "spark", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "temperature": 0}"#;
-    // The first decode step fails: the first token (sampled from the prefill) was already out.
+    // The first decode step fails: no token was out yet.
     let rig = real(server_config(), EngineOptions { fail_on: Some(decode_start()), ..Default::default() });
     let (status, v) = rig.post(ask).await;
     assert_eq!((status, error_code(&v).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"), "{v}");
@@ -78,8 +79,14 @@ async fn a_device_fault_fails_the_request_and_then_the_health_check() {
         assert!(m.contains(line), "missing {line:?} in\n{m}");
     }
 
-    // In a stream the fault arrives after the first chunks: an error event, and no [DONE].
-    let rig = real(server_config(), EngineOptions { fail_on: Some(decode_start()), ..Default::default() });
+    // In a stream the fault of the second step arrives after the first chunks: an error event,
+    // and no [DONE].
+    let (mut step, mut steps) = (decode_start(), 0);
+    let second = Box::new(move |c: &KernelCall<'_>| {
+        steps += u32::from(step(c));
+        steps == 2
+    });
+    let rig = real(server_config(), EngineOptions { fail_on: Some(second), ..Default::default() });
     let events = rig.stream(&ask.replace("\"max_tokens\"", "\"stream\": true, \"max_tokens\"")).await;
     assert!(!events.contains(&SseEvent::Done), "{events:?}");
     let SseEvent::Data(first) = &events[0] else { panic!("{events:?}") };
@@ -278,7 +285,7 @@ async fn metrics_follow_the_tokens_and_the_prefix_cache() {
     let usage = |v: &Value, path: &str| v["usage"][path].as_u64().unwrap();
     let cached = second["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
     assert_eq!(first["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
-    assert!(cached >= 64 && cached % 64 == 0, "the second prompt shares a long prefix with the first: {cached}");
+    assert_eq!(cached, usage(&first, "prompt_tokens") - 1, "the second prompt continues the first one's text");
     let m = rig.metrics().await;
     let prompt = usage(&first, "prompt_tokens") + usage(&second, "prompt_tokens");
     assert_eq!(value(&m, "sparkplug_prompt_tokens_total") as u64, prompt);
