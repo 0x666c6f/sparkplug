@@ -136,9 +136,9 @@ pub struct PrefillRows {
     pub ring_in: u32,
     pub ring_out: u32,
     /// Also write the MTP block's KV rows and indexer keys of the pass (a request that
-    /// speculates). Row `r` pairs the hidden state of its position with the token after it, so the
-    /// id buffer then holds `len + 1` ids. For the last pass the extra id is the first generated
-    /// token, and its rows are written by [`BoundArch::emit_first`] once that token exists.
+    /// speculates). Row `r` pairs the final hidden vector of its position with the token after
+    /// it, so the id buffer then holds `len + 1` ids. For the last pass the extra id is the first
+    /// emitted token, and its rows are written by [`BoundArch::emit_first`] once that token exists.
     pub mtp: bool,
 }
 
@@ -221,9 +221,10 @@ pub trait BoundArch: Send {
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// The first token, after the last prefill pass `rows` (M0 addition, extended in M2): K14
-    /// samples it from the logits of the pass's last row — or, with `first.sample` unset, the
-    /// host sampled it and wrote it to the id buffer at index `rows.len` — then the drafter's
-    /// pass over the rows (`rows.mtp`), K14 verification of the one row, and the first drafts.
+    /// takes it from the logits of the pass's last row (their argmax) — or, with `first.sample`
+    /// unset, the host sampled it and wrote it to the id buffer at index `rows.len` — then the
+    /// drafter's pass over the rows (`rows.mtp`), K14 verification of the one row, and the first
+    /// drafts.
     fn emit_first(&self, rows: PrefillRows, first: FirstToken, sink: &mut dyn Backend) -> Result<(), ArchError>;
     fn outputs(&self) -> ProgramOutputs;
     /// Turns the Q2 screen on for later `HeadMode::Screen` steps, with its margin and candidate

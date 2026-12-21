@@ -55,7 +55,7 @@ pub struct BlockPlan {
 }
 
 /// The MTP drafter of an artifact: one block (DSA attention, then a latent MoE that is never
-/// pruned) fed by the `eagle` projection of a token embedding and a hidden state, and a draft head
+/// pruned) fed by the `eagle` projection of a token embedding and a hidden vector, and a draft head
 /// over a shortlist of the vocabulary.
 ///
 /// The row at position `q` pairs the trunk's final readout at `q` with the embedding of the token
@@ -689,7 +689,7 @@ struct BoundBlock {
 /// The drafter's weights. Its norms are plain RMSNorm weights (no wide residual, no gains).
 struct MtpW {
     kv_layer: u32,
-    /// Of the paired token's embedding and of the hidden state, before `eagle`.
+    /// Of the paired token's embedding and of the hidden vector, before `eagle`.
     norm_e: Dev,
     norm_h: Dev,
     attn_norm: Dev,
@@ -839,7 +839,7 @@ impl KvAt {
 struct MoeIo {
     /// The routed experts' input (the shortcut read).
     routed_x: Dev,
-    /// The shared experts' input (the FFN read).
+    /// The shared expert's input (the FFN read).
     shared_x: Dev,
     /// Added to the result: the drafter's residual. The trunk's write is K02's.
     resid: Option<Dev>,
@@ -1124,7 +1124,7 @@ impl BoundHybrid {
         Ok(())
     }
 
-    /// Routed experts on `io.routed_x`, shared experts on `io.shared_x`; their sum, plus
+    /// Routed experts on `io.routed_x`, the shared expert on `io.shared_x`; their sum, plus
     /// `io.resid` if any, goes to `io.out`.
     fn moe(&self, m: &MoeW, pass: Pass, io: MoeIo, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, dm) = (&self.bufs, &self.dims);
@@ -1233,7 +1233,7 @@ impl BoundHybrid {
     }
 
     /// The drafter's rows for `pass`: the embeddings of the `pass.rows()` ids at `ids` (the token
-    /// after each row) paired with the hidden states at `hidden`, through `eagle` into the block's
+    /// after each row) paired with the hidden vectors at `hidden`, through `eagle` into the block's
     /// input (`upd`), then the block's KV rows and indexer keys at `at`. Leaves `qkv`, `head_w`
     /// and `x_ln` for [`Self::mtp_attend`].
     fn mtp_append(&self, m: &MtpW, pass: Pass, at: KvAt, ids: Dev, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
@@ -1285,7 +1285,7 @@ impl BoundHybrid {
     }
 
     /// The rest of the drafter's block for one row, and draft `j`: from the residual after
-    /// attention `r1` and the block's input `h`, the latent MoE (shared experts on the normed
+    /// attention `r1` and the block's input `h`, the latent MoE (the shared expert on the normed
     /// residual, routed experts on the normed input), the block's output (kept for the next
     /// pass), and the draft head's choice into `ctl->window_ids[1 + j]`.
     fn mtp_draft(&self, m: &MtpW, r1: Dev, h: Dev, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {

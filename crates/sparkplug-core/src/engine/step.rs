@@ -506,7 +506,7 @@ impl Runner {
         let t = Instant::now();
         let entries = self.ring_entries;
         // With the drafter, each row pairs with the token after it: one id more. Behind the last
-        // pass that id is the first generated token, which `first_token` puts there.
+        // pass that id is the first emitted token, which `first_token` puts there.
         let end = start as usize + len as usize;
         let ids_end = if a.speculates && !last { end + 1 } else { end };
         let ids: Vec<u8> = a.q.req.prompt[start as usize..ids_end].iter().flat_map(|t| t.to_le_bytes()).collect();
@@ -779,7 +779,7 @@ impl Runner {
     fn sample_on_host(&self, a: &mut Active, logits: LogitRows<'_>, first: Position) -> SmallVec<[TokenId; 4]> {
         let positions: SmallVec<[Position; 4]> = (0..logits.rows() as Position).map(|r| first + r).collect();
         if a.sampler.site() == SamplerSite::Host {
-            let history = History { prompt: &a.q.req.prompt, output: &a.emitted };
+            let history = History { prompt: &a.q.req.prompt, emitted: &a.emitted };
             return a.sampler.sample(logits, &positions, history).iter().map(|s| s.token).collect();
         }
         let p = &a.q.req.sampling;

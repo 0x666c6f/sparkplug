@@ -486,7 +486,7 @@ fn graphs_record_without_executing_and_replay_on_demand() {
 #[test]
 fn k02_pair_norms_two_plain_rows_side_by_side() {
     let mut b = ReferenceBackend::new();
-    // Two rows of d = 2: embeddings e, hidden states h, each with its own RMSNorm weight.
+    // Two rows of d = 2: embeddings e, hidden vectors h, each with its own RMSNorm weight.
     let e = bf16_buf(&mut b, &[3., 4., 1., 0.]);
     let h = bf16_buf(&mut b, &[0., 2., 6., 8.]);
     let (we, wh) = (bf16_buf(&mut b, &[1., 2.]), bf16_buf(&mut b, &[0.5, 1.]));

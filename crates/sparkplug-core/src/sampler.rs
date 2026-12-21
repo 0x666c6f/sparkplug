@@ -22,12 +22,12 @@ pub struct SamplingParams {
     pub top_k: u32,
     pub min_p: f32,
     pub seed: u64,
-    /// Subtracted once from the logit of every token generated so far (OpenAI).
+    /// Subtracted once from the logit of every token emitted so far (OpenAI).
     pub presence_penalty: f32,
-    /// Subtracted from the logit of a token once per time it was generated so far (OpenAI).
+    /// Subtracted from the logit of a token once per time it was emitted so far (OpenAI).
     pub frequency_penalty: f32,
     /// Divides the positive logits (multiplies the others) of every token of the prompt or
-    /// generated so far; 1 is off.
+    /// emitted so far; 1 is off.
     pub repetition_penalty: f32,
     pub logit_bias: Vec<(TokenId, f32)>,
 }
@@ -121,8 +121,8 @@ impl<'a> LogitRows<'a> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct History<'a> {
     pub prompt: &'a [TokenId],
-    /// The tokens generated so far (the input token of row 0 is the last one).
-    pub output: &'a [TokenId],
+    /// The tokens emitted so far (the input token of row 0 is the last one).
+    pub emitted: &'a [TokenId],
 }
 
 pub trait Sampler: Send {
@@ -131,7 +131,7 @@ pub trait Sampler: Send {
     /// Writes the per-request fields of the step control block.
     fn configure(&mut self, p: &SamplingParams, ctl: &mut SpkStepCtl);
     /// Host site only: one token per row. The rows are consecutive positions of one window, so
-    /// row `r` is sampled as if the tokens sampled for the rows before it had been generated —
+    /// row `r` is sampled as if the tokens sampled for the rows before it had been emitted —
     /// which is the case whenever verification keeps row `r` at all.
     fn sample(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>) -> SmallVec<[Sampled; 4]>;
 }
@@ -284,39 +284,39 @@ impl Sampler for GraphSampler {
 
 /// The host sampler: everything, including logit bias, penalties, temperature > 1 and logprobs.
 ///
-/// Order: logit bias; repetition penalty over the tokens of the prompt and of the output;
-/// frequency and presence penalties over the output's tokens; then temperature, `min_p`, `top_k`,
+/// Order: logit bias; repetition penalty over the prompt's tokens and the emitted ones;
+/// frequency and presence penalties over the emitted tokens; then temperature, `min_p`, `top_k`,
 /// `top_p` and the draw of [`sample_candidates`]. Log-probabilities are the model's (the raw
 /// logits), not those of the distribution these parameters shape.
 #[derive(Debug, Default)]
 pub struct HostSampler {
     params: SamplingParams,
-    /// Per token: whether it is in the prompt, and how often it was generated. Kept across steps
+    /// Per token: whether it is in the prompt, and how often it was emitted. Kept across steps
     /// (a request's history only grows) so a step costs its new tokens, not the whole context.
     seen: HashMap<TokenId, Seen>,
     prompt_len: usize,
-    output_len: usize,
+    emitted_len: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Seen {
     in_prompt: bool,
-    generated: u32,
+    emitted: u32,
 }
 
 impl HostSampler {
     fn sync(&mut self, h: History<'_>) {
-        if h.prompt.len() != self.prompt_len || h.output.len() < self.output_len || (self.prompt_len == 0 && self.output_len == 0) {
+        if h.prompt.len() != self.prompt_len || h.emitted.len() < self.emitted_len || (self.prompt_len == 0 && self.emitted_len == 0) {
             self.seen.clear();
             for &t in h.prompt {
                 self.seen.entry(t).or_default().in_prompt = true;
             }
-            (self.prompt_len, self.output_len) = (h.prompt.len(), 0);
+            (self.prompt_len, self.emitted_len) = (h.prompt.len(), 0);
         }
-        for &t in &h.output[self.output_len..] {
-            self.seen.entry(t).or_default().generated += 1;
+        for &t in &h.emitted[self.emitted_len..] {
+            self.seen.entry(t).or_default().emitted += 1;
         }
-        self.output_len = h.output.len();
+        self.emitted_len = h.emitted.len();
     }
 
     fn penalise(&self, row: &mut [f32]) {
@@ -326,8 +326,8 @@ impl HostSampler {
             if p.repetition_penalty != 1.0 {
                 *v = if *v > 0.0 { *v / p.repetition_penalty } else { *v * p.repetition_penalty };
             }
-            if s.generated > 0 {
-                *v -= p.presence_penalty + p.frequency_penalty * s.generated as f32;
+            if s.emitted > 0 {
+                *v -= p.presence_penalty + p.frequency_penalty * s.emitted as f32;
             }
         }
     }
@@ -363,17 +363,17 @@ impl Sampler for HostSampler {
             }
             let s = sample_logits(&row, p.temperature, p.top_k, p.top_p, p.min_p, p.seed, pos);
             out.push(s);
-            // The next row of the window sees this token as generated.
+            // The next row of the window sees this token as emitted.
             if penalties {
-                self.seen.entry(s.token).or_default().generated += 1;
+                self.seen.entry(s.token).or_default().emitted += 1;
             }
         }
         // Only what the engine commits stays counted: it comes back in the next history.
         if penalties {
             for s in &out {
                 if let Some(e) = self.seen.get_mut(&s.token) {
-                    e.generated -= 1;
-                    if e.generated == 0 && !e.in_prompt {
+                    e.emitted -= 1;
+                    if e.emitted == 0 && !e.in_prompt {
                         self.seen.remove(&s.token);
                     }
                 }
@@ -457,9 +457,9 @@ mod tests {
     }
 
     /// The tokens a host sampler picks for rows of `vocab` logits each.
-    fn pick(s: &mut HostSampler, data: &[f32], vocab: usize, prompt: &[TokenId], output: &[TokenId]) -> Vec<TokenId> {
+    fn pick(s: &mut HostSampler, data: &[f32], vocab: usize, prompt: &[TokenId], emitted: &[TokenId]) -> Vec<TokenId> {
         let positions: Vec<Position> = (0..(data.len() / vocab) as Position).collect();
-        s.sample(LogitRows { data, vocab }, &positions, History { prompt, output }).iter().map(|x| x.token).collect()
+        s.sample(LogitRows { data, vocab }, &positions, History { prompt, emitted }).iter().map(|x| x.token).collect()
     }
 
     /// Logits in [−8, 8), a function of `(seed, i)`.
@@ -539,10 +539,10 @@ mod tests {
 
     #[test]
     fn repetition_penalty_scales_the_logits_of_every_token_seen() {
-        let greedy = |rep: f32, logits: &[f32], prompt: &[TokenId], output: &[TokenId]| {
-            pick(&mut host(SamplingParams { repetition_penalty: rep, ..Default::default() }), logits, logits.len(), prompt, output)[0]
+        let greedy = |rep: f32, logits: &[f32], prompt: &[TokenId], emitted: &[TokenId]| {
+            pick(&mut host(SamplingParams { repetition_penalty: rep, ..Default::default() }), logits, logits.len(), prompt, emitted)[0]
         };
-        // A positive logit is divided: 2.0 → 1.0, below token 1's 1.5 — from the prompt or the output.
+        // A positive logit is divided: 2.0 → 1.0, below token 1's 1.5 — a token of the prompt or an emitted one.
         assert_eq!(greedy(1.0, &[2.0, 1.5, -1.0], &[0], &[]), 0);
         assert_eq!(greedy(2.0, &[2.0, 1.5, -1.0], &[0], &[]), 1);
         assert_eq!(greedy(2.0, &[2.0, 1.5, -1.0], &[7], &[0]), 1);
@@ -556,15 +556,15 @@ mod tests {
     }
 
     #[test]
-    fn presence_and_frequency_penalties_count_the_output_only() {
-        let greedy = |presence: f32, frequency: f32, logits: &[f32], prompt: &[TokenId], output: &[TokenId]| {
+    fn presence_and_frequency_penalties_count_the_emitted_tokens_only() {
+        let greedy = |presence: f32, frequency: f32, logits: &[f32], prompt: &[TokenId], emitted: &[TokenId]| {
             let p = SamplingParams { presence_penalty: presence, frequency_penalty: frequency, ..Default::default() };
-            pick(&mut host(p), logits, logits.len(), prompt, output)[0]
+            pick(&mut host(p), logits, logits.len(), prompt, emitted)[0]
         };
         let logits = [3.0, 2.5, 0.0];
         // The prompt's tokens are not penalised, however often they occur.
         assert_eq!(greedy(1.0, 1.0, &logits, &[0, 0, 0], &[]), 0);
-        // Presence: once, however often the token was generated.
+        // Presence: once, however often the token was emitted.
         assert_eq!(greedy(0.4, 0.0, &logits, &[], &[0, 0, 0]), 0, "3.0 − 0.4");
         assert_eq!(greedy(0.6, 0.0, &logits, &[], &[0]), 1, "3.0 − 0.6");
         // Frequency: once per time.
@@ -573,7 +573,7 @@ mod tests {
         // Both add up, per token.
         assert_eq!(greedy(0.3, 0.1, &logits, &[], &[0, 0, 1]), 0, "3.0 − 0.5 against 2.5 − 0.4");
         assert_eq!(greedy(0.3, 0.15, &logits, &[], &[0, 0, 0, 2]), 1, "3.0 − 0.75 against 2.5");
-        // Negative penalties favour what was generated.
+        // Negative penalties favour what was emitted.
         assert_eq!(greedy(-1.0, 0.0, &logits, &[], &[1]), 1);
     }
 
@@ -601,21 +601,21 @@ mod tests {
         let p = SamplingParams { temperature: 0.9, seed: 5, presence_penalty: 0.7, frequency_penalty: 0.4, repetition_penalty: 1.3, ..Default::default() };
         let prompt: Vec<TokenId> = (0..40).map(|i| (i * 7) % 24).collect();
         let mut kept = host(p.clone());
-        let mut output: Vec<TokenId> = vec![];
+        let mut emitted: Vec<TokenId> = vec![];
         for step in 0..60u64 {
             // Windows of one to three rows, of which a varying number is committed.
             let rows = 1 + (step % 3) as usize;
             let logits = noise(100 + step, rows * 24);
-            let positions: Vec<Position> = (0..rows as Position).map(|r| output.len() as Position + r).collect();
-            let h = History { prompt: &prompt, output: &output };
+            let positions: Vec<Position> = (0..rows as Position).map(|r| emitted.len() as Position + r).collect();
+            let h = History { prompt: &prompt, emitted: &emitted };
             let a = kept.sample(LogitRows { data: &logits, vocab: 24 }, &positions, h);
             // A sampler that has seen nothing before this step counts the same history.
             let b = host(p.clone()).sample(LogitRows { data: &logits, vocab: 24 }, &positions, h);
             assert_eq!(a, b, "step {step}");
             let commit = 1 + (step as usize * 5) % rows;
-            output.extend(a[..commit].iter().map(|s| s.token));
+            emitted.extend(a[..commit].iter().map(|s| s.token));
         }
-        assert!(output.len() > 60);
+        assert!(emitted.len() > 60);
     }
 
     #[test]

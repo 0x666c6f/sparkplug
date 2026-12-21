@@ -149,7 +149,7 @@ fn h4_penalties_are_the_same_at_every_k() {
 }
 
 /// H-5: a presence penalty larger than any logit difference makes every emitted token new; the
-/// prompt's tokens stay free (presence counts the output), unless the repetition penalty, which
+/// prompt's tokens stay free (presence counts the emitted tokens), unless the repetition penalty, which
 /// counts the prompt too, is what is asked for.
 #[test]
 fn h5_a_large_presence_penalty_never_repeats_a_token() {
@@ -160,7 +160,7 @@ fn h5_a_large_presence_penalty_never_repeats_a_token() {
     let p = SamplingParams { presence_penalty: 100.0, ..SamplingParams::greedy() };
     let want = emitted_tokens(&rig().run(sampled(&prompt, 60, p.clone())));
     assert_eq!(want.iter().collect::<HashSet<_>>().len(), 60);
-    // The first token is the unpenalised one: nothing was generated before it.
+    // The first token is the unpenalised one: nothing was emitted before it.
     assert_eq!(want[0], plain[0]);
     let (r, script) = scripted_rig(2, RigOptions::default());
     script.set(prompt.len(), &want, ALL_RIGHT);
