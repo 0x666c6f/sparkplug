@@ -119,8 +119,9 @@ const EPILOGUES: [(u32, &str); 5] =
 fn single_row_int4_decode_meets_the_reference_at_model_shapes() {
     let mut cuda = CudaBackend::new().unwrap();
     let mut refb = ReferenceBackend::new();
-    // [N, K]: the model's INT4 shapes that reach the 4-bit path — column splits 6, 3, 8, 2 —
-    // and one with more tiles than a round holds (split 1, two rounds).
+    // [N, K]: the model's INT4 shapes that reach the 4-bit path — column splits 8, 12, 12, 2, with
+    // ranges that start inside a scale or zero-point line — and one with more tiles than a round
+    // holds (split 1, two rounds).
     for (n, k) in [(4096usize, 3072usize), (3072, 1536), (3072, 4096), (18432, 3072), (40960, 3072)] {
         let t = tiles(n, k);
         let x = activations(1, k, n);
@@ -156,9 +157,10 @@ fn the_commit_row_selects_the_activation_and_output_row() {
     }
 }
 
-/// The staging is fixed point relative to the row's largest exponent: check both ends of the
-/// exponent range, a row spanning more binades than the 30 bits hold, zeros, and that a
-/// non-finite activation still poisons every output (the head's NUMERIC_FAULT check relies on it).
+/// The staging is fixed point relative to the largest exponent of each 32-column group: check
+/// both ends of the exponent range (subnormal results included), a row whose groups span more
+/// binades than the 30 bits hold, zeros, and that a non-finite activation still poisons every
+/// output (the head's NUMERIC_FAULT check relies on it).
 #[test]
 fn fixed_point_staging_holds_at_the_edges_of_the_exponent_range() {
     let mut cuda = CudaBackend::new().unwrap();

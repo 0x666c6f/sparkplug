@@ -16,10 +16,12 @@
  * Decode of one row over INT4 (the c1 hot path: 1.7 GB of the 3.07 GB a step streams, and the full
  * head) goes through the 4-bit integer tensor core instead, `k_linear_u4`: a lane's weight word is
  * its A operand as stored — no table, no dequantisation — and the activations are the B operand as
- * eight balanced base-16 digits of a 30-bit fixed-point value, so the integer dot products are exact.
- * What bounds that kernel is the memory system, which serves a warp one 128-byte line per ~190 ns
- * whatever the load width and charges a partial line like a full one (M1_NOTES.md, "what a warp can
- * stream"): it reads full lines only and splits tiles into column ranges until ~2,300 warps stream.
+ * eight balanced base-16 digits of a 30-bit fixed-point value per 32-column group, so the integer
+ * dot products are exact. What bounds that kernel is the memory system, which serves a warp one
+ * 128-byte line per ~190 ns whatever the load width and charges a partial line like a full one
+ * (M1_NOTES.md, "what a warp can stream"): it reads full lines only, splits tiles into column
+ * ranges until ~2,300 warps stream, and stages the activations in less time than its first lines
+ * take to arrive.
  *
  * Prefill (M > 8): a block owns 4 tiles × 64 activation rows; each warp keeps 4 × (16 × 8)
  * accumulators (32 activation rows) and re-uses one dequantised A fragment for four MMAs. The
@@ -287,10 +289,10 @@ __device__ __forceinline__ void mma_m16n8k64_u4s4(int d[4], uint32_t a0, uint32_
 }
 
 /* A BF16 activation as fixed point: the eight balanced base-16 digits (−8 … 7, as s4 nibbles) of
- * `xi = round(x · 2^(156 − emax))`, where `emax` is the largest biased exponent of the row. The
- * largest value keeps its 8-bit significand in bits 22 … 29, so every value within 2^22 of it is
- * exact and smaller ones round at 2^-30 of it; `|xi| < 2^30` keeps `xi + 0x88888888` inside 32 bits,
- * and the nibbles of that sum, each less 8, are the digits. */
+ * `xi = round(x · 2^(156 − emax))`, where `emax` is the largest biased exponent of the value's
+ * 32-column group. The largest value keeps its 8-bit significand in bits 22 … 29, so every value
+ * within 2^22 of it is exact and smaller ones round at 2^-30 of it; `|xi| < 2^30` keeps
+ * `xi + 0x88888888` inside 32 bits, and the nibbles of that sum, each less 8, are the digits. */
 __device__ __forceinline__ uint32_t fixed_digits(uint32_t bf16, uint32_t emax) {
   const uint32_t a = bf16 & 0x7FFFu, e = a >> 7;
   const uint32_t m = (a & 0x7Fu) | (e ? 0x80u : 0u);
@@ -299,6 +301,11 @@ __device__ __forceinline__ uint32_t fixed_digits(uint32_t bf16, uint32_t emax) {
   v = sh >= 31u ? 0u : (sh ? ((v >> (sh - 1u)) + 1u) >> 1 : v);
   const int xi = (bf16 & 0x8000u) ? -(int)v : (int)v;
   return ((uint32_t)xi + 0x88888888u) ^ 0x88888888u;
+}
+
+/* digit 2t + 16 · digit 2t+1 of a value's digits. */
+__device__ __forceinline__ int digit_pair(uint32_t u, uint32_t t) {
+  return ((int)(u << (28u - 8u * t)) >> 28) + 16 * ((int)(u << (24u - 8u * t)) >> 28);
 }
 
 constexpr uint32_t kU4Warps = 24;          /* per block; two blocks per SM */
@@ -314,29 +321,40 @@ constexpr uint32_t kU4Blocks = 96;
  * (16 rows × 32 columns) against the 8 digits: lane (g, t) receives the dot products with digits
  * 2t and 2t + 1 for rows g and g + 8.
  *
- * Zero points fold out as Σ (code − zp)·x = Σ code·x − zp·Σ x, per digit pair, in exact integers;
- * the Σ x of a group come from one MMA against a row of ones. Per group and lane the scaled
- * integer joins an FP32 total; the four digit pairs of a row meet once per tile.
+ * Zero points fold out as Σ (code − zp)·x = Σ code·x − zp·Σ x, per digit pair, in exact integers.
+ * Per group and lane the scaled integer joins an FP32 total; the four digit pairs of a row meet
+ * once per tile.
+ *
+ * The fixed point is per 32-column group: a group's digits, its Σ x per digit pair and its
+ * exponent depend on its own 32 activations only, so the eight threads that own a group stage it
+ * between themselves and the block needs one barrier before the first MMA. The staging takes
+ * less time than the warp's first weight lines, which are requested before it starts (M1_NOTES.md
+ * §5.2.9). The group's exponent is applied in two factors, either of which is a normal number for
+ * every exponent: one to the scale, the other (with the weight 256^t of the lane's digit pair) to
+ * the integer, so that a group's term has its true magnitude before it is added and results in
+ * the subnormal range lose nothing early. A non-finite activation makes its group, and so every
+ * output, NaN, as it does in FP32.
  *
  * A block owns `W / KS` tiles per round, each cut into KS column ranges, one warp per range; the
  * ranges of a tile are summed in shared memory. Every global load is a full 128-byte line: a
  * warp's code words of a k-step, the scales of 4 groups, the zero points of 16 — the last two
- * reach their lanes through a per-warp scratch.
+ * reach their lanes through a per-warp scratch. A range may start inside a scale or zero-point
+ * line; the warp then reads that line with its neighbour.
  *
- * Shared memory, in 4-byte words: bst[G·64] | sd[G·4] | wmax[32] | scr[W·64] | part[W·16]. */
+ * Shared memory, in 4-byte words: bst[G·64] | sd[G·4] | fe[G·2] | scr[W·64] | part[W·16]. */
 __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
   extern __shared__ uint32_t smem[];
   const uint32_t G = p.k / 32u, KS = p.ksplit, nthreads = blockDim.x, W = nthreads >> 5;
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, gid = lane >> 2, t = lane & 3u;
   uint32_t* bst = smem;
   int* sd = (int*)(bst + G * 64u);
-  uint32_t* wmax = (uint32_t*)(sd + G * 4u);
-  uint32_t* scr = wmax + 32 + warp * 64u;       /* [0, 32): a line of scales; [32, 64): a line of zero points */
-  float* part = (float*)(wmax + 32 + W * 64u);
+  float* fe = (float*)(sd + G * 4u);
+  uint32_t* scr = (uint32_t*)(fe + G * 2u) + warp * 64u;   /* [0, 32): a line of scales; [32, 64): a line of zero points */
+  float* part = (float*)(fe + G * 2u) + W * 64u;
   const uint32_t row0 = first_row(p);
   const uint16_t* x = p.x + (uint64_t)row0 * p.k;
   const uint32_t tiles = p.n / 16u, TPR = W / KS, tloc = warp / KS;
-  const uint32_t g0 = (warp % KS) * (G / KS), g1 = g0 + G / KS;
+  const uint32_t g0 = ((warp % KS) * G) / KS, g1 = ((warp % KS + 1u) * G) / KS;
   const uint32_t per_round = gridDim.x * TPR;
 
   /* The warp's first lines are on their way while the block stages the activations. */
@@ -352,42 +370,52 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
   }
   U4_PRELOAD();
 
-  /* The row's largest exponent. */
-  uint32_t mx = 0;
-  for (uint32_t i = tid; i < p.k; i += nthreads) mx = max(mx, (uint32_t)x[i] & 0x7FFFu);
-  for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
-  if (lane == 0) wmax[warp] = mx;
-  __syncthreads();
-  for (uint32_t w = 0; w < W; w++) mx = max(mx, wmax[w]);
-  const uint32_t emax = max(mx >> 7, 1u);
-  /* The B operands: for k-step S and lane (d, t), digit d of columns 2t, 2t+1, 8+2t, 9+2t of the
-   * k-step in nibbles 0, 1, 4, 5. */
+  /* Staging. Thread i owns columns 2tt, 2tt+1, 8+2tt, 9+2tt of k-step S = i / 4; the eight
+   * threads of a group are neighbours in a warp (the block size is a multiple of 8). The B
+   * operand of k-step S and lane (d, tt) is digit d of those four columns in nibbles 0, 1, 4, 5. */
   for (uint32_t i = tid; i < 8u * G; i += nthreads) {
-    const uint32_t S = i >> 2, tt = i & 3u;
-    const uint16_t* xs = x + S * 16u + 2u * tt;
-    const uint32_t u0 = fixed_digits(xs[0], emax), u1 = fixed_digits(xs[1], emax), u2 = fixed_digits(xs[8], emax), u3 = fixed_digits(xs[9], emax);
+    const uint32_t S = i >> 2, tt = i & 3u, g = S >> 1;
+    const uint32_t* xw = (const uint32_t*)(x + S * 16u) + tt;
+    const uint32_t p0 = xw[0], p1 = xw[4];
+    uint32_t mx = max(max(p0 & 0x7FFFu, (p0 >> 16) & 0x7FFFu), max(p1 & 0x7FFFu, (p1 >> 16) & 0x7FFFu));
+    for (int o = 1; o < 8; o <<= 1) mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+    const uint32_t emax = max(mx >> 7, 1u);
+    const uint32_t u0 = fixed_digits(p0 & 0xFFFFu, emax), u1 = fixed_digits(p0 >> 16, emax);
+    const uint32_t u2 = fixed_digits(p1 & 0xFFFFu, emax), u3 = fixed_digits(p1 >> 16, emax);
     for (uint32_t d = 0; d < 8u; d++) {
       const uint32_t s = 4u * d;
       bst[S * 32u + 4u * d + tt] = ((u0 >> s) & 15u) | (((u1 >> s) & 15u) << 4) | (((u2 >> s) & 15u) << 16) | (((u3 >> s) & 15u) << 20);
     }
-  }
-  __syncthreads();
-  /* sd[g][t] = Σ over the group's columns of (digit 2t + 16 · digit 2t+1). */
-  for (uint32_t g = warp; g < G; g += W) {
-    int c[4];
-    mma_m16n8k64_u4s4(c, 0x00110011u, 0u, 0x00110011u, 0u, bst[(2u * g) * 32u + lane], bst[(2u * g + 1u) * 32u + lane]);
-    if (gid == 0) sd[g * 4u + t] = c[0] + 16 * c[1];
+    /* sd[g][j] = Σ over the group's columns of (digit 2j + 16 · digit 2j+1): |pair| ≤ 136, so the
+     * sum of 32 fits a 16-bit field biased by 8,192 (1,024 per thread). */
+    uint32_t a01, a23;
+    {
+      const int s0 = digit_pair(u0, 0) + digit_pair(u1, 0) + digit_pair(u2, 0) + digit_pair(u3, 0);
+      const int s1 = digit_pair(u0, 1) + digit_pair(u1, 1) + digit_pair(u2, 1) + digit_pair(u3, 1);
+      const int s2 = digit_pair(u0, 2) + digit_pair(u1, 2) + digit_pair(u2, 2) + digit_pair(u3, 2);
+      const int s3 = digit_pair(u0, 3) + digit_pair(u1, 3) + digit_pair(u2, 3) + digit_pair(u3, 3);
+      a01 = (uint32_t)(s0 + 1024) | ((uint32_t)(s1 + 1024) << 16);
+      a23 = (uint32_t)(s2 + 1024) | ((uint32_t)(s3 + 1024) << 16);
+    }
+    for (int o = 1; o < 8; o <<= 1) {
+      a01 += __shfl_xor_sync(0xFFFFFFFFu, a01, o);
+      a23 += __shfl_xor_sync(0xFFFFFFFFu, a23, o);
+    }
+    if ((i & 7u) == 0u) {
+      sd[g * 4u] = (int)(a01 & 0xFFFFu) - 8192;
+      sd[g * 4u + 1u] = (int)(a01 >> 16) - 8192;
+      sd[g * 4u + 2u] = (int)(a23 & 0xFFFFu) - 8192;
+      sd[g * 4u + 3u] = (int)(a23 >> 16) - 8192;
+      /* x = xi · 2^(emax − 156), in two factors. */
+      const int ea = ((int)emax - 156) / 2, eb = ((int)emax - 156) - ea;
+      fe[g * 2u] = (mx >> 7) == 255u ? __uint_as_float(0x7FC00000u) : __uint_as_float((uint32_t)(127 + ea) << 23);
+      fe[g * 2u + 1u] = __uint_as_float((uint32_t)(127 + eb) << 23);
+    }
   }
   __syncthreads();
 
-  /* x = xi · 2^(emax − 156): digit pair t weighs 256^t; the row's exponent is applied in two
-   * factors, either of which is a normal number for every emax. A non-finite activation makes
-   * every output NaN, as it does in FP32. */
   const uint32_t zsh = 4u * gid;
-  const float ft = __uint_as_float((127u + 8u * t) << 23);
-  const int ea = ((int)emax - 156) / 2, eb = ((int)emax - 156) - ea;
-  const float fa = (mx >> 7) == 255u ? __uint_as_float(0x7FC00000u) : __uint_as_float((uint32_t)(127 + ea) << 23);
-  const float fb = __uint_as_float((uint32_t)(127 + eb) << 23);
+  const uint32_t tbits = t << 26;                                /* digit pair t weighs 256^t = 2^(8t) */
   const uint16_t* scl = (const uint16_t*)scr + gid;
 
   for (uint32_t r = 0; r < p.rounds; r++) {
@@ -395,13 +423,15 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
       const uint32_t* tw = (const uint32_t*)(p.w + (uint64_t)tile * p.stride) + lane;
       float tl = 0.0f, th = 0.0f;
       for (uint32_t g = g0; g < g1; g++) {
-        if ((g & 3u) == 0u) {
+        if (g == g0 || (g & 3u) == 0u) {
           scr[lane] = nsc;
-          if (g + 4u < g1) nsc = __ldg(tw + G * 64u + ((g + 4u) >> 2) * 32u);
-          if ((g & 15u) == 0u) {
-            scr[32u + lane] = nzp;
-            if (g + 16u < g1) nzp = __ldg(tw + G * 72u + ((g + 16u) >> 4) * 32u);
-          }
+          const uint32_t nl = (g >> 2) + 1u;
+          if (nl * 4u < g1) nsc = __ldg(tw + G * 64u + nl * 32u);
+        }
+        if (g == g0 || (g & 15u) == 0u) {
+          scr[32u + lane] = nzp;
+          const uint32_t nl = (g >> 4) + 1u;
+          if (nl * 16u < g1) nzp = __ldg(tw + G * 72u + nl * 32u);
         }
         const uint32_t w0 = n0, w1 = n1;
         if (g + 1u < g1) {
@@ -413,13 +443,12 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
         const uint32_t* zw = scr + 32u + (g & 15u) * 2u;
         const int zl = (int)((zw[0] >> zsh) & 15u), zh = (int)((zw[1] >> zsh) & 15u);
         const int s = sd[g * 4u + t];
+        const float fa = fe[g * 2u], fb = __uint_as_float(__float_as_uint(fe[g * 2u + 1u]) + tbits);
         const int il = d[0] + 16 * d[1] - zl * s, ih = d[2] + 16 * d[3] - zh * s;
         const float sl = bf16_to_f32(scl[(g & 3u) * 16u]), sh = bf16_to_f32(scl[(g & 3u) * 16u + 8u]);
-        tl = fmaf(sl, (float)il, tl);
-        th = fmaf(sh, (float)ih, th);
+        tl = fmaf(sl * fa, (float)il * fb, tl);
+        th = fmaf(sh * fa, (float)ih * fb, th);
       }
-      tl *= ft;
-      th *= ft;
       tl += __shfl_xor_sync(0xFFFFFFFFu, tl, 1);
       th += __shfl_xor_sync(0xFFFFFFFFu, th, 1);
       tl += __shfl_xor_sync(0xFFFFFFFFu, tl, 2);
@@ -438,7 +467,7 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
       if (tile2 < tiles) {
         float v = 0.0f;
         for (uint32_t k = 0; k < KS; k++) v += part[(tl2 * KS + k) * 16u + row];
-        store_out(p, row0, tile2 * 16u + row, v * fa * fb);
+        store_out(p, row0, tile2 * 16u + row, v);
       }
     }
     __syncthreads();
@@ -593,25 +622,26 @@ SpkStatus allow_smem(SpkRt* rt) {
   return SPK_OK;
 }
 
-uint32_t u4_smem(uint32_t groups) { return 4u * (groups * 68u + 32u + kU4Warps * 80u); }
+uint32_t u4_smem(uint32_t groups) { return 4u * (groups * 70u + kU4Warps * 80u); }
 
-/* One activation row over INT4 whose groups come in whole zero-point lines: the 4-bit path.
- * Column ranges per tile: as many as keep one round under 2,304 warps and whole zero-point lines. */
+/* One activation row over INT4 whose scale and zero-point arrays are whole lines: the 4-bit path. */
 bool u4_applies(const LinP& p, uint32_t rows, bool commit) {
   const uint32_t groups = p.k / 32u;
   return (commit || rows == 1u) && groups % 16u == 0u && p.epilogue != SPK_EPI_WHT64_HALF && u4_smem(groups) <= kSmemLimit;
 }
 
+/* Column ranges per tile: as many as keep one round within the 2,304 warps the device holds, so
+ * that a matrix with few rows still has every warp streaming (M1_NOTES.md §5.2.3). */
 SpkStatus launch_u4(SpkRt* rt, LinP p) {
   static bool allowed = false;
   if (!allowed) {
     SPK_CUDA(rt, cudaFuncSetAttribute(k_linear_u4, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemLimit));
     allowed = true;
   }
-  const uint32_t tiles = p.n / 16u, groups = p.k / 32u, lines = groups / 16u;
+  const uint32_t tiles = p.n / 16u, groups = p.k / 32u;
   uint32_t ks = 1;
-  for (uint32_t c : {8u, 6u, 4u, 3u, 2u}) {
-    if (lines % c == 0u && tiles * c <= kU4Blocks * kU4Warps) {
+  for (uint32_t c : {12u, 8u, 6u, 4u, 3u, 2u}) {
+    if (c * 4u <= groups && tiles * c <= kU4Blocks * kU4Warps) {
       ks = c;
       break;
     }
