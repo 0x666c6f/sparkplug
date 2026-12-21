@@ -11,17 +11,18 @@ Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`, `[TOOL]`, `[EST
 | Milestone | State | Gates | Notes |
 |---|---|---|---|
 | M0 | done | G-F2 pass; G-F1 pass with CV-4 read as "INT4 equal except in exact-tie cells" (accepted for now, decision of 2026-12-21); G-C0 pass by re-plan (device tier, weights load in 1.35–1.45 s) | [M0_NOTES.md](M0_NOTES.md) |
-| M1 | in progress | G-N1 pass (P-11 read at kernel level, decision of 2026-12-21); G-N2 owed (no baseline dumps); G-D0 pass on tok/s (66.07 against 60 on 390dc3a; 60.9 at M1), its bandwidth clause not met (K03 188.8 GB/s, K06 158.7, K13 212.1 in the profile); G-P1 pass (1.615 s against 1.703 s on 390dc3a; 1.692–1.698 s at M1); G-P2 pass (2.226 s against 2.325 s; 2.314–2.319 s at M1) | [M1_NOTES.md](M1_NOTES.md) |
-| M2 | in progress | G-X1 pass (32 of 32 prompts identical); G-D1 fail (95.09 tok/s against 110 on the baseline's c1 prompt; baseline 92.94); G-D2 pass (89.04 against 79.74); G-Q1 and G-Q2 not run — all on 390dc3a | [M2_NOTES.md](M2_NOTES.md) (device), [M2_CPU_NOTES.md](M2_CPU_NOTES.md), [M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md); L1–L4 built, not in the step |
-| M3 | in progress | — | the server, its OpenAI contract and the prefix cache, built and tested on the reference backend ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md)); not measured on the device |
+| M1 | in progress | G-N1 pass (P-11 read at kernel level, decision of 2026-12-21); G-N2 owed (no baseline dumps); G-D0 pass on tok/s (70.0 against 60 on a011a9b; 66.07 on 390dc3a, 60.9 at M1), its bandwidth clause not met (K03 187.3 GB/s, K06 161.8, K13 208.7 in the profile); G-P1 pass (1.648 s against 1.703 s on a011a9b; 1.692–1.698 s at M1); G-P2 pass (2.276 s against 2.325 s on a011a9b, a 2% margin that a busy host loses: 2.343 s at load 4–7; 2.314–2.319 s at M1) | [M1_NOTES.md](M1_NOTES.md), [M2_NOTES.md](M2_NOTES.md) §1 |
+| M2 | in progress | G-X1 pass (32 of 32 prompts identical); G-D1 fail (108.1 tok/s incl. TTFT against 110 on the baseline's c1 prompt, decode 111.1; baseline 92.94); G-D2 pass (101.8 against 79.74) — on a011a9b; G-Q1 pass (290 of 300, exact McNemar p = 1.0 against the baseline's 289, through the server on 4c5d14a); G-Q2 not run (the baseline's three `spark-real-bench` runs do not exist, §8) | [M2_NOTES.md](M2_NOTES.md) (device), [M2_CPU_NOTES.md](M2_CPU_NOTES.md), [M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md); L1 in the step (c1c672a), routed experts on a second stream (b3b8fd6, 7a06dff), K08 as lines (a011a9b); L2–L4 built, not in the step |
+| M3 | in progress | G-A2 pass (Needle at 32K, 3 of 3, through the server on 4c5d14a) | the server, its OpenAI contract and the prefix cache, built and tested on the reference backend ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md)). On the device through prod-bench (a011a9b): c1 103.99 tok/s incl. TTFT on its bench prompt; c4 and c8 about 67 tok/s aggregate, one B = 1 step per slot ([M2_NOTES.md](M2_NOTES.md) §10) |
 
 M1 work items: 1–13, 15 and 17 are built and pass kernel parity on the real artifact; 14 runs on the
 device, the Q2 screen and rescore included (f39ed4a); 19 has `decode`, `prefill`, `exactness`,
 `kernels` and the kernel half of `parity` (plus `residency`); 20 is under way (K = 0 profile on
 390dc3a: K13 212.1 GB/s, K03 188.8, K06 158.7); 21 is done to the gate with 88–99 ms to spare; 16, 18 and 22 are not started (a per-kernel trace and profile
 exist in place of NVTX); 23 exists as a memory class but token readback goes through `spk_rt_copy`; 24: the kernels index rows through the
-slot records and decode windows of up to 8 rows are tested, but B > 1 has not been run end to end on
-the device.
+slot records and decode windows of up to 8 rows are tested. Through the server, B > 1 runs end to end
+on the device as one B = 1 step per decoding slot a tick; the per-batch-size graphs (M2 item 3b) are
+not built.
 
 ---
 

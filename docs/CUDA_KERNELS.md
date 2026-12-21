@@ -388,6 +388,20 @@ The baseline also keeps a sparse-W2 copy of the drafter's experts (855.6 MB) tha
 160.8 MB `[STUDY §2.1, §3.1]`; sparkplug's dense-W2 draft step is 176.5 MB `[TOOL]`. Adopting the sparse
 copy is lever L2 in [SPEC.md](SPEC.md) §4.
 
+**As built (M2, device, a011a9b).** A decode window of up to four rows runs K06's line kernel,
+`k_expert_line<X_MXFP4>`, when the records are line-aligned and a warp's rows end on a scale line
+(`lines_fit<FMT>`). Otherwise it runs the general `k_expert`.
+
+- An MXFP4 code line is 32 words of eight E2M1 codes. Four words make one 32-column group with an E8M0
+  scale, and a scale line serves sixteen code lines.
+- Two MMAs walk a word. `fp4_pair` builds a byte's FP16 pair with one `__byte_perm`, bit for bit the
+  table's.
+- Every route keeps its own MMAs and sums, so a window's row is the row alone, bit for bit.
+- The sums run in another order than `k_expert`'s, so a row is not bit for bit `k_expert`'s; both are
+  held to the reference (`tests/experts.rs`).
+- One token, ten routes: 185.6 µs (180.1 GB/s) against 306.5 µs (109.0 GB/s) on `k_expert`
+  ([M2_NOTES.md](M2_NOTES.md) §9).
+
 ### K09 `gdp_decode`
 
 One launch per GDP mixer per step. Math transcribed from

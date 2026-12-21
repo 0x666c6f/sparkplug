@@ -169,6 +169,21 @@ inside a capture; the speed of `k_q2_screen` (about 160 µs for 43 MB is the tar
 may balance badly); and the rescore at large candidate counts (the worst case, cap 512 × 4 rows, reads
 about 58 MB).
 
+**In the engine's step** (c1c672a; measured in [M2_NOTES.md](M2_NOTES.md) §9). The step runs L1 for
+every draft. It does not use this scaffold's `StepGraphs`: it uses the engine's own step graphs.
+
+- **The Q2 copy.** The draft head is the LM head's rows at the shortlist's ids, so its Q2 copy is the
+  LM head's Q2 copy gathered at those ids (`layouts::q2_gather_rows`). It is gathered once at start-up
+  (`BoundArch::enable_draft_screen`), instead of being searched again with `build_q2`.
+- **The call.** `mtp_head` launches K13 tagged `SPK_M2_HEAD_DRAFT`, and the CUDA backend routes it to
+  `spk_m2_draft_head_screen`.
+- **Speed.** Measured with `tests/m2_l1.rs`'s timing aid:
+  - one row: 226–236 µs a call, against 378–399 µs for the full draft head and the 160 µs target;
+  - three rows: 274–291 µs.
+
+  The copy streams at about 205 GB/s. A grid of 48 blocks measured the same as 64.
+- **Tokens.** G-X1 passes: 32 of 32 prompts identical, 1.959 tokens a step.
+
 ## 4. L2: sparse-W2 copy of the drafter's experts (item 8)
 
 An MXFP4 expert's mid activations `h = clamped_relu2(W1·a)/4` are mostly zero, and `W2·h` only needs
