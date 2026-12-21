@@ -994,6 +994,11 @@ pub struct DeviceCaps {
     /// K14 can sample at temperature > 0 on the device. When false the engine samples such
     /// requests on the host from the full logits (M1: the CUDA K14 is greedy + verify).
     pub in_graph_stochastic: bool,
+    /// The kernels run the MTP drafter's program (K02 `PAIR`, K11 with packed norms and a
+    /// position offset from the control block): steps may verify drafts (K > 0).
+    pub mtp_drafter: bool,
+    /// K13 screens with the Q2 head and rescores its candidates (`SPK_HEAD_SCREEN | SPK_HEAD_RESCORE`).
+    pub head_screen: bool,
 }
 
 /// The result of one streaming read of the residency probe (WEIGHT_FORMAT.md §7.3).

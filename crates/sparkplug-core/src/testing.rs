@@ -113,7 +113,14 @@ impl<B: Backend> InterposedBackend<B> {
 impl Backend for SharedBackend {
     fn caps(&self) -> &DeviceCaps {
         static CAPS: std::sync::OnceLock<DeviceCaps> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| DeviceCaps { name: "reference (CPU FP32, shared)".into(), is_reference: true, sm_count: 0, in_graph_stochastic: true })
+        CAPS.get_or_init(|| DeviceCaps {
+            name: "reference (CPU FP32, shared)".into(),
+            is_reference: true,
+            sm_count: 0,
+            in_graph_stochastic: true,
+            mtp_drafter: true,
+            head_screen: true,
+        })
     }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
         self.0.lock().unwrap().alloc(bytes, class)

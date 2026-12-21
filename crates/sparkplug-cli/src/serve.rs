@@ -69,7 +69,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         max_body_bytes: a.max_body_bytes as usize,
         artifact_uuid: m.uuid_hex.clone(),
         residency: m.residency.into(),
-        mtp_k: 0,
+        mtp_k: m.engine.info().effective_k(a.engine.mtp_k),
         tcp_nodelay: !a.no_tcp_nodelay,
         max_concurrency: a.max_concurrency,
         default_temperature: a.default_temperature,

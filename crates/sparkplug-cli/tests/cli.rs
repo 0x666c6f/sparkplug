@@ -237,7 +237,22 @@ fn run_trace_out_writes_a_jsonl_flight_record() {
     let f = fixture();
     let dir = tempfile::tempdir().unwrap();
     let trace = dir.path().join("run.jsonl");
-    let o = run(&["run", s(&f.artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "4", "--json", "--trace-out", s(&trace)]);
+    let o = run(&[
+        "run",
+        s(&f.artifact),
+        "--raw",
+        "-p",
+        "The quick brown fox",
+        "--temperature",
+        "0",
+        "--max-tokens",
+        "4",
+        "--mtp-k",
+        "0",
+        "--json",
+        "--trace-out",
+        s(&trace),
+    ]);
     assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["timings"]["mode"], "lossless_k0");
@@ -248,6 +263,29 @@ fn run_trace_out_writes_a_jsonl_flight_record() {
     assert_eq!(req["mode"], "lossless_k0");
     assert_eq!(req["completion_tokens"], 4);
     assert_eq!(lines.iter().filter(|l| l["kind"] == "decode_step").count(), 3);
+}
+
+/// `--mtp-k` is the K a request runs at unless it asks otherwise: 2 by default, and at temperature
+/// 0 the tokens are those of K = 0 (G-X1), whatever the drafter proposed.
+#[test]
+fn run_speculates_by_default_and_emits_the_tokens_of_k0() {
+    let f = fixture();
+    let gen = |k: Option<&str>| {
+        let mut args = vec!["run", s(&f.artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "24", "--json"];
+        if let Some(k) = k {
+            args.extend(["--mtp-k", k]);
+        }
+        let o = run(&args);
+        assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    let (default, exact, one) = (gen(None), gen(Some("0")), gen(Some("1")));
+    assert_eq!(default["timings"]["mode"], "speculative");
+    assert_eq!(exact["timings"]["mode"], "lossless_k0");
+    assert_eq!(exact["timings"]["mean_a"], 1.0);
+    assert_eq!(default["token_ids"].as_array().unwrap().len(), 24);
+    assert_eq!(default["token_ids"], exact["token_ids"]);
+    assert_eq!(one["token_ids"], exact["token_ids"]);
 }
 
 #[test]

@@ -96,7 +96,8 @@ fn local(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
         pmd as f64 / (1u64 << 30) as f64,
         payload as f64 / (1u64 << 30) as f64
     )];
-    Ok(Measured { info: target::local_info(&m, artifact), passes, prompt_tokens: prompt.len() as u64, k: Some(0), mode: None, extra, notes })
+    let k = m.engine.info().effective_k(a.engine.mtp_k);
+    Ok(Measured { info: target::local_info(&m, artifact), passes, prompt_tokens: prompt.len() as u64, k: Some(k), mode: None, extra, notes })
 }
 
 fn remote(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {

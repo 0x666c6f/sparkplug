@@ -4,12 +4,14 @@
 //! exit code of `--gate`.
 //!
 //! `decode`, `prefill` and `soak` run through the in-process engine or, with `--url`, over HTTP
-//! against any OpenAI-compatible server. `cold-start` spawns `sparkplug serve`. `kernels`,
-//! `parity` and `residency` measure the device itself and exist in builds with the CUDA backend.
+//! against any OpenAI-compatible server. `cold-start` spawns `sparkplug serve`. `exactness` (G-X1)
+//! compares two runs of one in-process engine. `kernels`, `parity` and `residency` measure the
+//! device itself and exist in builds with the CUDA backend.
 mod coldstart;
 mod decode;
 #[cfg(feature = "cuda")]
 mod device;
+mod exactness;
 pub mod http;
 mod prefill;
 #[cfg(test)]
@@ -143,6 +145,14 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
         Suite::Prefill => emit(prefill::run(&a)?),
         Suite::ColdStart => emit(coldstart::run(&a)?),
         Suite::Soak => emit(soak::run(&a)?),
+        Suite::Exactness => {
+            if a.url.is_some() {
+                return Err(Fail::new(USAGE, "bench --suite exactness is local only: it compares K = 0 and K = 2 on one engine"));
+            }
+            // The gate's protocol: the full head.
+            a.engine.no_head_screen = true;
+            emit(exactness::run(&a)?)
+        }
         _ => {
             emit(decode::run(&a, a.temperature, "decode")?);
             // One trace file holds one engine's run: the first decode suite's.

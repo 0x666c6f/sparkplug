@@ -95,7 +95,7 @@ K14 VERIFY                                  (advances the control block; sets co
 K01 ×2  gather row commit_row of r1 and of h into one-row scratch
 mtp_draft → draft 0
 for j in 1 … n − 1:  mtp_append, mtp_attend, mtp_draft on one row at ctl->position + j − 1,
-                     pairing the previous pass's `out` with the embedding of draft j − 1
+                     pairing the previous pass's normed output with the embedding of draft j − 1
 ```
 
 `Drafter::Off` leaves the step exactly as in M1 (one K14 launch, SAMPLE | VERIFY). `Drafter::Track`
@@ -258,8 +258,11 @@ marked **decision wanted** change what a user or the CUDA work sees.
    - the row at position `q` pairs the hidden vector at `q` with the token at `q + 1` (the token
      sampled from that row), and the hidden vector is the trunk's final one — what the LM head reads,
      after the final norm;
-   - a draft pass `j ≥ 1` pairs the previous pass's block output, before `mtp_norm`, with the
-     embedding of draft `j − 1`, and appends its own KV row before attending;
+   - a draft pass `j ≥ 1` pairs the previous pass's block output with the embedding of draft
+     `j − 1`, and appends its own KV row before attending. As first built the output was paired
+     before `mtp_norm`; the first device runs (M2_NOTES.md §3) measured both on the real model and
+     the output after `mtp_norm` — what the draft head read — is accepted more often at the second
+     position on every one of 18 prompts, so that is what the program pairs now;
    - `attention_norm`, `ffn_norm` and `shortcut_moe_pre_norm` are the baseline's `input_layernorm`,
      `post_attention_layernorm` (on attention + block input) and `shortcut_norm` (on the block input),
      as WEIGHT_FORMAT §4.1 infers from the names;

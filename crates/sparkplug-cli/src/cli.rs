@@ -146,7 +146,7 @@ pub struct EngineArgs {
     /// Tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64.
     #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072)]
     pub max_context: u32,
-    /// Default K (draft tokens per step). M0 runs K = 0.
+    /// Default K (draft tokens per step); 0 is exact decode without the drafter.
     #[arg(long, env = "SPARKPLUG_MTP_K", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=2))]
     pub mtp_k: u8,
     #[arg(long, env = "SPARKPLUG_RESIDENCY", default_value = "auto")]
@@ -385,6 +385,8 @@ pub enum Suite {
     /// Load time and streaming bandwidth of every residency tier (gate G-C0).
     Residency,
     Soak,
+    /// K = 2 against K = 0, token for token, at temperature 0 with the full head (gate G-X1).
+    Exactness,
     All,
 }
 

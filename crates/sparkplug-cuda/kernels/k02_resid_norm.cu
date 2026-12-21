@@ -11,6 +11,10 @@
  * the stored streams are bit-identical to the reference backend's; only the order of the mean's
  * summation differs (≤ 1 BF16 ulp on the normalised outputs). The order depends on d alone, not on
  * the number of rows, so decode and prefill agree bit for bit.
+ *
+ * PLAIN norms rows that are not a wide residual; PLAIN | PAIR (M2) norms two sets of plain rows,
+ * each with its own weight, and stores them side by side in rows of 2 · d (the drafter's `eagle`
+ * input and the two reads of its FFN): one launch where two would each wait for the other.
  */
 #include "common.cuh"
 
@@ -66,6 +70,18 @@ __global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ stre
       sa += ma[n] * ma[n];
       sa += ma[n + 1] * ma[n + 1];
     }
+    if (p.ops & SPK_RN_PAIR) {
+      /* The second plain input: the same sums, in the same order, with its own norm. */
+      const uint32_t* u = update + (uint64_t)r * hw;
+      n = 0;
+      for (uint32_t i = tid; i < hw; i += blockDim.x, n += 2) {
+        const uint32_t w = u[i];
+        mb[n] = bf16_half(w, 0);
+        mb[n + 1] = bf16_half(w, 1);
+        sb += mb[n] * mb[n];
+        sb += mb[n + 1] * mb[n + 1];
+      }
+    }
   } else {
     uint32_t* st = streams + (uint64_t)r * 3u * hw;
     const uint32_t* u = update + (uint64_t)r * hw;
@@ -119,6 +135,13 @@ __global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ stre
     }
   }
   __syncthreads();
+  if (p.ops & SPK_RN_PAIR) {
+    /* Rows of 2 · d: the first input's norm, then the second's. */
+    uint32_t* o = out_a + (uint64_t)r * 2u * hw;
+    resid_store(o, weight_a, ma, 1.0f / sqrtf(tot[0] / (float)p.d + p.eps), hw);
+    resid_store(o + hw, weight_b, mb, 1.0f / sqrtf(tot[1] / (float)p.d + p.eps), hw);
+    return;
+  }
   if (p.ops & (SPK_RN_READ_A | SPK_RN_PLAIN)) resid_store(out_a + (uint64_t)r * hw, weight_a, ma, 1.0f / sqrtf(tot[0] / (float)p.d + p.eps), hw);
   if (p.ops & SPK_RN_READ_B) resid_store(out_b + (uint64_t)r * hw, weight_b, mb, 1.0f / sqrtf(tot[1] / (float)p.d + p.eps), hw);
 }
@@ -145,7 +168,11 @@ extern "C" SpkStatus spk_k_resid_norm(SpkRt* rt, const SpkResidNormArgs* a) {
   }
   p.eps = a->eps;
   p.d = a->d_model;
-  if (a->ops & SPK_RN_PLAIN) {
+  if (a->ops & SPK_RN_PAIR) {
+    SPK_REQUIRE(rt, a->ops == (SPK_RN_PLAIN | SPK_RN_PAIR), "K02: PAIR goes with PLAIN only");
+    SPK_REQUIRE(rt, a->plain_in && a->update && a->out_a && a->weight_a && a->weight_b, "K02: PAIR needs plain_in, update, out_a and both weights");
+    p.ops = SPK_RN_PLAIN | SPK_RN_PAIR;
+  } else if (a->ops & SPK_RN_PLAIN) {
     p.ops = SPK_RN_PLAIN;
     SPK_REQUIRE(rt, a->plain_in && a->out_a && a->weight_a, "K02: PLAIN needs plain_in, out_a and weight_a");
   } else {

@@ -156,6 +156,16 @@ pub struct ModelInfo {
     pub bos: u32,
     pub eos: u32,
     pub backend: String,
+    /// The largest K a step runs with: the architecture's, or 0 when the artifact has no drafter
+    /// or the backend's kernels do not run its program.
+    pub max_k: u8,
+}
+
+impl ModelInfo {
+    /// The K a request runs at when it asks for `k`.
+    pub fn effective_k(&self, k: u8) -> u8 {
+        k.min(self.max_k)
+    }
 }
 
 /// Engine lifecycle (ARCHITECTURE.md §7.1).
@@ -238,6 +248,7 @@ impl Engine {
             bos: spec.bos,
             eos: spec.eos,
             backend: parts.backend.caps().name.clone(),
+            max_k: if parts.backend.caps().mtp_drafter { spec.max_k } else { 0 },
         };
         let shared = Arc::new(Shared {
             fifo: Fifo::new(cfg.queue_capacity),

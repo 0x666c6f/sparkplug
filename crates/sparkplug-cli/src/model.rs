@@ -268,9 +268,6 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let origin = startup::origin();
     let args_s = origin.elapsed().as_secs_f64();
     let arch_id = peek_arch(path)?;
-    if e.mtp_k != 0 {
-        tracing::info!("--mtp-k {}: this build runs K = 0 (exact decode; the drafter is M2)", e.mtp_k);
-    }
     if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO) {
         return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
     }
@@ -331,7 +328,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         queue_capacity: p.queue_capacity,
         max_prefill_rows: p.max_prefill_rows,
         max_concurrency: p.max_concurrency,
-        default_k: 0,
+        default_k: e.mtp_k,
         router,
         ..Default::default()
     };
@@ -340,6 +337,10 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let uuid_hex = sparkplug_format::checksum::hex(&art.header.uuid);
     let t = Instant::now();
     let engine = Engine::open(cfg, EngineParts { arch, weights: store.clone(), backend, pool: Box::new(pool) })?;
+    let k = engine.info().effective_k(e.mtp_k);
+    if k != e.mtp_k {
+        tracing::info!("--mtp-k {}: this artifact and backend run K = {k}", e.mtp_k);
+    }
     // Binding and the engine's own start; the step graphs of M2 are captured in this stage.
     st.add("graph", bind_s + t.elapsed().as_secs_f64());
     let ready_s = origin.elapsed().as_secs_f64();

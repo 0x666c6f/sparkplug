@@ -27,10 +27,13 @@
  * different rows per lane and 16-column block and its B fragments from 8 rows of global memory per
  * MMA, which the memory system charges per request.
  *
- * W25 with one token in the window (decode at c1) takes `k_expert_line` instead: there every lane
- * of the template above reads one word of a different row per MMA, and the memory system charges
- * per request (M1_NOTES.md §5.2). The line kernel reads each code line once, as one coalesced
- * load, and no code moves between lanes — see its comment for how the tensor core is used.
+ * W25 over a decode window (at most kLineRows tokens: the sampled row and its drafts at c1) takes
+ * `k_expert_line` instead: there every lane of the template above reads one word of a different
+ * row per MMA, and the memory system charges per request (M1_NOTES.md §5.2). The line kernel reads
+ * each code line once, as one coalesced load, and no code moves between lanes — see its comment
+ * for how the tensor core is used. It works route by route, so a row of a window comes out bit
+ * for bit as it does alone: what makes K = 2 and K = 0 emit the same tokens (G-X1). An expert two
+ * rows of the window share is streamed once per route.
  */
 #include "common.cuh"
 
@@ -39,6 +42,7 @@ namespace {
 enum { X_W25 = 0, X_MXFP4 = 1 };
 
 constexpr uint32_t kAbsent = 0x7FC5A17Eu; /* a NaN payload no computation produces */
+constexpr uint32_t kLineRows = 4;         /* rows of a window `k_expert_line` takes: 1 + K */
 
 struct ExpP {
   const uint8_t* rec;      /* expert records */
@@ -550,7 +554,7 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
-/* W25, one token: a stage of an expert as whole lines.
+/* W25, a decode window: a stage of an expert as whole lines, one route at a time.
  *
  * A code line is 32 words; a word is 16 two-bit codes of one row, and four consecutive words are
  * one 64-column scale group, so a line is eight groups ("quads") in row-major order and lanes
@@ -854,7 +858,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what) {
   ExpP p1 = p, p2 = p;
   p1.n = nm, p1.k = kl, p1.off_codes = so[0], p1.off_scales = so[1], p1.x = (const uint16_t*)a->a;
   p2.n = kl, p2.k = nm, p2.off_codes = so[2], p2.off_scales = so[3], p2.x = (const uint16_t*)a->h;
-  if (FMT == X_W25 && a->rows == 1u && w25_lines_fit((uintptr_t)w.dev, record, so, nm, kl)) {
+  if (FMT == X_W25 && a->rows <= kLineRows && w25_lines_fit((uintptr_t)w.dev, record, so, nm, kl)) {
     SPK_TRY(launch_line<1>(rt, p1));
     SPK_TRY(launch_line<2>(rt, p2));
   } else if (a->rows <= 8u) {

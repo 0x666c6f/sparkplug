@@ -42,12 +42,8 @@ pub struct Rig {
 }
 
 pub fn rig(which: Which, recipe: RecipeId, max_prefill_rows: u32) -> Rig {
-    let store = Arc::new(MemStore::from_bytes(artifact(recipe)).unwrap());
-    let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-    let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
-    let geom = arch.state_geometry();
     let mut parity = None;
-    let mut backend: Box<dyn Backend> = match which {
+    let backend: Box<dyn Backend> = match which {
         Which::Reference => Box::new(ReferenceBackend::new()),
         Which::Cuda => Box::new(CudaBackend::new().expect("CUDA backend")),
         Which::Shadow => {
@@ -56,12 +52,21 @@ pub fn rig(which: Which, recipe: RecipeId, max_prefill_rows: u32) -> Rig {
             Box::new(b)
         }
     };
+    Rig { parity, ..rig_on(backend, recipe, max_prefill_rows) }
+}
+
+/// The rig over a backend the test built (an interposed one, say).
+pub fn rig_on(mut backend: Box<dyn Backend>, recipe: RecipeId, max_prefill_rows: u32) -> Rig {
+    let store = Arc::new(MemStore::from_bytes(artifact(recipe)).unwrap());
+    let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
+    let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+    let geom = arch.state_geometry();
     let pool_cfg = PoolConfig { slots: 1, capacity_tokens: 1024, checkpoint_budget: 64 << 20, turn_keep: 8 };
     let pool = HostStatePool::new(geom, pool_cfg, backend.as_mut()).unwrap();
     let cfg = EngineConfig { max_context: 1024, max_prefill_rows, queue_capacity: 8, ..Default::default() };
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool) };
     let engine = Engine::open(cfg, parts).unwrap();
-    Rig { engine, tokenizer, parity }
+    Rig { engine, tokenizer, parity: None }
 }
 
 impl Rig {

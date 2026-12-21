@@ -309,8 +309,17 @@ fn one_row_on_the_tensor_core_path() {
 }
 
 #[test]
-fn four_rows_on_the_tensor_core_path() {
+fn four_rows_on_the_integer_path() {
+    // A decode window of a matrix whose single row takes k_linear_u4: every row has that kernel's
+    // numbers (k_linear_u4_rows), and so does every row's rescore.
     let seen = check(&Case::new(1024, 1024, 4, 64, 2.0, 14));
+    assert!(seen.candidates.iter().all(|n| (1..=64).contains(n)), "{:?}", seen.candidates);
+}
+
+#[test]
+fn four_rows_on_the_tensor_core_path() {
+    // D/32 = 18: k_linear_decode<INT4> for the four rows in one pass, each in its own B column.
+    let seen = check(&Case::new(1024, 576, 4, 64, 2.0, 16));
     assert!(seen.candidates.iter().all(|n| (1..=64).contains(n)), "{:?}", seen.candidates);
 }
 

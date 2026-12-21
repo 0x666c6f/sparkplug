@@ -55,7 +55,8 @@ __global__ void __launch_bounds__(1024) k_sample_verify(SpkStepCtl* ctl, const u
     ctl->n_emit = n_emit;
     for (uint32_t i = 0; i < 8u; i++) ctl->emit_ids[i] = i < n_emit ? sampled[i] : 0u;
     ctl->commit_row = commit;
-    ctl->flags_out = flags | (ctl->flags_out & SPK_CTL_NUMERIC_FAULT) | fault;
+    /* The head's flags of this step stand (sampler::verify_commit). */
+    ctl->flags_out = flags | (ctl->flags_out & (SPK_CTL_NUMERIC_FAULT | SPK_CTL_SCREEN_OVERFLOW)) | fault;
     ctl->prev_position = ctl->position;
     ctl->prev_ring_base = ctl->ring_base;
     ctl->context_len = ctl->position + n_emit;

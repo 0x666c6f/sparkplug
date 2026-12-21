@@ -301,7 +301,9 @@ impl ShadowBackend {
                 // §6.1: rel ≤ 1e-5 before the BF16 store, stored within 1 ulp.
                 let norm = Check::Stored { pre: 1e-5, ulp: 1 };
                 if a.ops & SPK_RN_PLAIN != 0 {
-                    o.push(Out { label: "out_a", dev: a.out_a, bytes: a.rows as u64 * row, check: norm });
+                    // PAIR stores both norms side by side: rows of 2 · d.
+                    let width = if a.ops & SPK_RN_PAIR != 0 { 2 * row } else { row };
+                    o.push(Out { label: "out_a", dev: a.out_a, bytes: a.rows as u64 * width, check: norm });
                 } else {
                     if a.ops & SPK_RN_WRITE != 0 {
                         o.push(Out { label: "streams", dev: a.streams, bytes: a.rows as u64 * 3 * row, check: norm });
@@ -422,7 +424,8 @@ impl ShadowBackend {
             KernelCall::DsaIndex(a) => {
                 let sv = self.slot(a.slot)?;
                 let (first, count) = self.rows(a.rows, a.row_sel, a.ctl)?;
-                let base = if a.from_ctl != 0 { self.ctl(a.ctl)?.position } else { a.start_position };
+                // From the control block, `start_position` is an offset (draft pass j: j − 1).
+                let base = if a.from_ctl != 0 { self.ctl(a.ctl)?.position + a.start_position } else { a.start_position };
                 let l = a.kv_layer as usize;
                 if a.ops & SPK_DSA_APPEND != 0 {
                     // State is bit-exact; x_ln is scratch whose LayerNorm sums are trees on the

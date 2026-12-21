@@ -184,7 +184,10 @@ typedef struct SpkEmbedGatherArgs {
   uint32_t rows, d_model;
 } SpkEmbedGatherArgs;
 
-enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8 };
+/* M2: SPK_RN_PAIR goes with SPK_RN_PLAIN only. A second plain input (`update`) is normed with
+ * `weight_b` and the two normed rows are stored side by side: out_a[r] = [norm_a(plain_in[r]) ‖
+ * norm_b(update[r])], 2 · d_model values per row (the input of the drafter's `eagle`). */
+enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8, SPK_RN_PAIR = 16 };
 typedef struct SpkResidNormArgs {
   void* streams;  const void* update;  void* out_a;  void* out_b;
   const void* plain_in;
@@ -244,7 +247,12 @@ typedef struct SpkGdpPrefillArgs {
   uint32_t d_model;                                   /* M0: the former `reserved` */
 } SpkGdpPrefillArgs;
 
-enum { SPK_DSA_APPEND = 1, SPK_DSA_TOPK = 2 };
+/* M2: SPK_DSA_PACKED_NORMS goes with SPK_DSA_APPEND. The two indexer norms are the rows of one
+ * [2, d_model + idx_dim] tensor (the weights q ‖ k, then the biases q ‖ k): q_norm points at it,
+ * k_norm at its element d_model, and each bias is d_model + idx_dim values after its weight.
+ * M2: with from_ctl != 0, start_position is an offset added to ctl->position (0 in the trunk,
+ * j − 1 in draft pass j). */
+enum { SPK_DSA_APPEND = 1, SPK_DSA_TOPK = 2, SPK_DSA_PACKED_NORMS = 4 };
 typedef struct SpkDsaIndexArgs {
   const void* qkv;  const void* x;  const void* q_idx;
   SpkWeight wk_wp;  const void* q_norm;  const void* k_norm;

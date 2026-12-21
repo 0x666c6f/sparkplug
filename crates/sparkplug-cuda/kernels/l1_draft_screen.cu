@@ -39,7 +39,8 @@
  * k03_linear.cu) on the same call (the same `rows`), as CUDA_KERNELS.md §6.1 requires of K13's
  * rescore. K03 takes one of two paths and this file reproduces whichever it would take:
  *
- *   rows = 1 and (D/32) % 16 = 0 → k_linear_u4. The fixed point is per 32-column group: its
+ *   rows ≤ 4 and (D/32) % 16 = 0 → k_linear_u4, or for a window of 2 … 4 rows k_linear_u4_rows,
+ *       which gives every row the one-row kernel's bits. The fixed point is per 32-column group: its
  *       digits (fixed_digits, copied) and its two exponent factors fa, fb come from the largest
  *       exponent of the group's own activations. Per group the integer Σ (code − zp) · pair_t(x)
  *       over the eight base-16 digits is an exact integer whatever the order, so it is computed
@@ -84,6 +85,7 @@ constexpr uint32_t kRescoreGrid = 128;              /* blocks per activation row
 constexpr uint32_t kMaxGroups = SPK_M2_SCREEN_MAX_D / 32u;
 constexpr uint32_t kK03SmemLimit = 98304;           /* k03_linear.cu kSmemLimit */
 constexpr uint32_t kU4Warps = 24, kU4Blocks = 96;   /* k03_linear.cu launch_u4 */
+constexpr uint32_t kU4MaxRows = 4;                  /* k03_linear.cu: rows of a window on the 4-bit path */
 constexpr uint32_t kU4MaxKs = 12;                   /* its largest column split */
 
 static_assert(kBlocks == 64 && kLevels == 6, "the screen's block maxima and levels");
@@ -624,7 +626,7 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
     rp.logits[m] = lr[m];
   }
   const dim3 grid(cap < kRescoreGrid ? cap : kRescoreGrid, rows);
-  const bool u4 = rows == 1u && groups32 % 16u == 0u && k03_u4_smem(groups32) <= kK03SmemLimit;
+  const bool u4 = rows <= kU4MaxRows && groups32 % 16u == 0u && k03_u4_smem(groups32) <= kK03SmemLimit;
   if (u4) {
     rp.ks = 1;
     for (uint32_t c : {12u, 8u, 6u, 4u, 3u, 2u}) {

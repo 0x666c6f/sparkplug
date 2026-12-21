@@ -1,8 +1,9 @@
 //! K03 on the device at NemoChonk-Nano's matrix shapes: the single-row INT4 decode path
 //! (`k_linear_u4`, the 4-bit tensor core) against the reference backend, for every epilogue it
 //! serves, every column split its launch plan picks, several rounds, the commit-row selector, and
-//! activations at the edges of its fixed-point staging. The tiny fixture cannot reach this path:
-//! its matrices have fewer than 16 groups. Needs a CUDA device (feature `cuda`).
+//! activations at the edges of its fixed-point staging; and the decode window of 2 … 4 rows
+//! (`k_linear_u4_rows`), bit for bit against its rows alone. The tiny fixture cannot reach these
+//! paths: its matrices have fewer than 16 groups. Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
 
 use sparkplug_core::backend::*;
@@ -193,6 +194,88 @@ fn fixed_point_staging_holds_at_the_edges_of_the_exponent_range() {
         let (y, r) = (f32_slice(&run(&mut cuda, &c)), f32_slice(&run(&mut refb, &c)));
         assert!(r.iter().all(|v| !v.is_finite()), "{bad}: the reference keeps finite outputs");
         assert!(y.iter().all(|v| !v.is_finite()), "{bad}: the device laundered a non-finite activation");
+    }
+}
+
+/// K03 over `rows` rows of `x` (a decode window), every stored row; the addend of row `r` is the
+/// one row `first + r` has in any other window, so a row can be run alone.
+fn run_window<B: Backend>(b: &mut B, w: &SpkWeight, x: &[u8], rows: usize, first: usize, epilogue: u32) -> Vec<u8> {
+    let n = w.n as usize;
+    let width = if epilogue == SPK_EPI_F32 { 4 } else { 2 };
+    let add: Vec<f32> = (0..rows * n).map(|i| noise(i + first * n + 99) * 3.0).collect();
+    let y = put(b, &vec![0u8; rows * n * width], MemClass::Scratch);
+    let a = SpkLinearArgs {
+        w: *w,
+        x: put(b, x, MemClass::Scratch),
+        y,
+        add: put(b, &f32_to_bf16_bytes(&add), MemClass::Scratch),
+        ctl: put(b, &SpkStepCtl::default().to_bytes(), MemClass::Control),
+        epilogue,
+        rows: rows as u32,
+        row_sel: SPK_ROWS_ALL,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::LinearDecode(&a)).unwrap();
+    b.sync().unwrap();
+    let mut out = vec![0u8; rows * n * width];
+    b.read(y, &mut out).unwrap();
+    out
+}
+
+/// A decode window — the sampled row and its drafts — gives every row the bits it has alone
+/// (`k_linear_u4_rows` against `k_linear_u4`): what lets K = 2 verify drafts against the tokens
+/// K = 0 emits (G-X1). Shapes: every column split of the model's INT4 matrices (8, 12, 12, 3, 2,
+/// 1 with two rounds), blocks that leave warps idle, and one whose staging holds two rows per
+/// launch only ([3072 × 6144]). The window also meets the reference.
+#[test]
+fn a_window_of_rows_is_bit_for_bit_its_rows_alone() {
+    let mut cuda = CudaBackend::new().unwrap();
+    let mut refb = ReferenceBackend::new();
+    for (n, k) in [(4096usize, 3072usize), (3072, 1536), (3072, 4096), (12288, 3072), (18432, 3072), (40960, 3072), (3072, 6144)] {
+        let t = tiles(n, k);
+        let (wc, wr) = (weight(&mut cuda, &t, n, k), weight(&mut refb, &t, n, k));
+        for rows in 2..=4usize {
+            let x = activations(rows, k, n + rows);
+            for (epilogue, name) in EPILOGUES {
+                if n > 20000 && epilogue != SPK_EPI_F32 {
+                    continue;
+                }
+                let width = if epilogue == SPK_EPI_F32 { 4 } else { 2 };
+                let window = run_window(&mut cuda, &wc, &x, rows, 0, epilogue);
+                for r in 0..rows {
+                    let alone = run_window(&mut cuda, &wc, &x[r * k * 2..(r + 1) * k * 2], 1, r, epilogue);
+                    let got = &window[r * n * width..(r + 1) * n * width];
+                    let differing = got.chunks_exact(width).zip(alone.chunks_exact(width)).filter(|(a, b)| a != b).count();
+                    assert_eq!(differing, 0, "[{n}x{k}] {name}: row {r} of a window of {rows} differs from the row alone in {differing} of {n} values");
+                }
+                let reference = run_window(&mut refb, &wr, &x, rows, 0, epilogue);
+                let e = rel(&values(&window, epilogue), &values(&reference, epilogue));
+                let bound = if epilogue == SPK_EPI_F32 { 1e-5 } else { 2e-3 };
+                assert!(e <= bound, "[{n}x{k}] {name}, {rows} rows: rel {e:.3e} > {bound:e}");
+            }
+        }
+    }
+}
+
+/// Rows of a window are staged apart: each has its own fixed point per group, and a non-finite
+/// activation poisons its own row only.
+#[test]
+fn rows_of_a_window_do_not_leak_into_each_other() {
+    let mut cuda = CudaBackend::new().unwrap();
+    let (n, k) = (3072usize, 1536usize);
+    let t = tiles(n, k);
+    let w = weight(&mut cuda, &t, n, k);
+    let base: Vec<f32> = (0..k).map(|i| noise(i + 31)).collect();
+    let mut rows: Vec<Vec<f32>> = vec![base.iter().map(|v| v * 1.3e30).collect(), base.clone(), base.iter().map(|v| v * 7.9e-31).collect()];
+    rows[1][k / 2] = f32::NAN;
+    let x = f32_to_bf16_bytes(&rows.concat());
+    let window = f32_slice(&run_window(&mut cuda, &w, &x, 3, 0, SPK_EPI_F32));
+    assert!(window[n..2 * n].iter().all(|v| !v.is_finite()), "the row with a NaN activation must be non-finite throughout");
+    for r in [0usize, 2] {
+        let alone = f32_slice(&run_window(&mut cuda, &w, &x[r * k * 2..(r + 1) * k * 2], 1, r, SPK_EPI_F32));
+        let got = &window[r * n..(r + 1) * n];
+        assert!(got.iter().all(|v| v.is_finite()) && got.iter().any(|v| *v != 0.0), "row {r}: degenerate output");
+        assert!(got.iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits()), "row {r} of the window differs from the row alone");
     }
 }
 

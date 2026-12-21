@@ -57,7 +57,9 @@ impl Device {
         // SAFETY: `rt` is a valid out pointer.
         status(unsafe { ffi::spk_rt_create(0, &mut rt) }, "spk_rt_create")?;
         let name = String::from_utf8_lossy(&info.name).trim_end_matches('\0').to_string();
-        let caps = DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: false };
+        // The drafter's program runs on the device (K02 PAIR, K11 packed norms and offsets); the Q2
+        // screen of K13 and K14's draws do not yet.
+        let caps = DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: false, mtp_drafter: true, head_screen: false };
         Ok(Device { rt, caps, info, graphs: vec![], adopted: vec![], host_of: BTreeMap::new(), probe_blocks: 0, host_visible: false })
     }
 

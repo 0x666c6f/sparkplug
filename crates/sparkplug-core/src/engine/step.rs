@@ -57,8 +57,8 @@ struct Runner {
     resident: Option<RequestId>,
     /// `DeviceCaps::in_graph_stochastic` of the backend.
     stochastic_in_graph: bool,
-    /// The largest K a step runs with: the architecture's on the reference backend, 0 on a device
-    /// whose kernels do not run the drafter's program yet.
+    /// The largest K a step runs with: the architecture's, or 0 on a backend whose kernels do
+    /// not run the drafter's program (`DeviceCaps::mtp_drafter`).
     k_max: u8,
     /// The Q2 screen serves the steps of eligible requests.
     screen: bool,
@@ -308,12 +308,11 @@ impl Runner {
         let outputs = bound.outputs();
         let cap = cfg.max_concurrency.min(pool.stats().slots).max(1) as usize;
         let stochastic_in_graph = backend.caps().in_graph_stochastic;
-        // The drafter's program and the screened head use kernel operations only the reference
-        // backend has so far (docs/M2_CPU_NOTES.md): a device runs the M1 program, K = 0 and the
-        // full head.
-        let m2 = backend.caps().is_reference;
-        let k_max = if m2 { spec.max_k } else { 0 };
-        let screen = m2 && cfg.head.screen && bound.enable_screen(cfg.head.margin, cfg.head.cap);
+        // The drafter's program and the screened head use kernel operations a backend may lack
+        // (docs/M2_NOTES.md): without them a device runs K = 0, or the full head.
+        let (drafter, head_screen) = (backend.caps().mtp_drafter, backend.caps().head_screen);
+        let k_max = if drafter { spec.max_k } else { 0 };
+        let screen = head_screen && cfg.head.screen && bound.enable_screen(cfg.head.margin, cfg.head.cap);
         Ok(Runner {
             capacity: cfg.max_context.min(spec.max_context) as Position,
             cap,

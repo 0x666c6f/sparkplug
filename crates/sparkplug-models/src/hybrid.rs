@@ -59,8 +59,10 @@ pub struct BlockPlan {
 /// over a shortlist of the vocabulary.
 ///
 /// The row at position `q` pairs the trunk's final readout at `q` with the embedding of the token
-/// at `q + 1`, and its draft is the token at `q + 2`. A further draft pairs the block's output of
-/// the previous pass with the embedding of the previous draft, one position later.
+/// at `q + 1`, and its draft is the token at `q + 2`. A further draft pairs the previous pass's
+/// output after `mtp_norm` — what the draft head read, as the first pass pairs what the LM head
+/// read — with the embedding of the previous draft, one position later (M2_NOTES.md §3: measured
+/// against pairing the output before the norm).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MtpPlan {
     /// The `layer` value of its tensors: the number of trunk blocks.
@@ -1295,8 +1297,9 @@ impl BoundHybrid {
 
     /// The rest of the drafter's block for one row, and draft `j`: from the residual after
     /// attention `r1` and the block's input `h`, the latent MoE (the shared expert on the normed
-    /// residual, routed experts on the normed input), the block's output (kept for the next
-    /// pass), and the draft head's choice into `ctl->window_ids[1 + j]`.
+    /// residual, routed experts on the normed input), the block's output, its norm in `xa` (what
+    /// the draft head reads and the next pass pairs), and the draft head's choice into
+    /// `ctl->window_ids[1 + j]`.
     fn mtp_draft(&self, m: &MtpW, r1: Dev, h: Dev, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
         let one = Pass::Step { rows: 1 };
@@ -1326,16 +1329,15 @@ impl BoundHybrid {
     }
 
     /// Drafts `1 … n − 1`, after K14 advanced the control block: pass `j` pairs the previous
-    /// pass's output with the embedding of draft `j − 1` (`window_ids[j]`) at position
+    /// pass's normed output (`xa`) with the embedding of draft `j − 1` (`window_ids[j]`) at position
     /// `ctl->position + j − 1`. The KV rows it writes are beyond the context: the next window's
     /// pass writes them again from what was sampled.
     fn mtp_more_drafts(&self, m: &MtpW, n: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        let (b, c) = (&self.bufs, &self.control);
         let one = Pass::Step { rows: 1 };
-        let out = b.mtp_row + bf16_rows(2, dm.d_model);
         for j in 1..n {
             let at = KvAt::FromCtl(j as u64 - 1);
-            self.mtp_append(m, one, at, c.ctl + SpkStepCtl::window_id_offset(j as usize), out, sink)?;
+            self.mtp_append(m, one, at, c.ctl + SpkStepCtl::window_id_offset(j as usize), b.xa, sink)?;
             self.mtp_attend(m, one, at, 0, sink)?;
             self.mtp_draft(m, b.xb, b.upd, j, sink)?;
         }
