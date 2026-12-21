@@ -94,7 +94,7 @@ fn launch<B: Backend>(b: &mut B, c: &Case) -> (Vec<u32>, Ctl) {
         cap: c.cap,
         vocab: c.vocab as u32,
         ring_entries: 8,
-        reserved: 0,
+        entry_rows: 0,
     };
     b.launch(&KernelCall::SampleVerify(&a)).unwrap();
     b.sync().unwrap();

@@ -4,11 +4,38 @@ use std::fmt;
 
 use sparkplug_core::arch::{Drafter, HeadMode, StepPart, StepShape};
 use sparkplug_core::backend::{SPK_MAX_BATCH, SPK_MTP_MAX_BATCH};
-use sparkplug_core::engine::batch::{graph_batch, graph_launches, mtp_k_for_batch, GRAPH_BATCHES};
 use sparkplug_core::engine::Precapture;
 
 use super::glue::{MAX_DRAFTS, SPK_SG_ADVANCE, SPK_SG_PUBLISH};
 use crate::levers::Levers;
+
+/// Batch sizes with a captured step graph.
+pub const GRAPH_BATCHES: [u32; 4] = [1, 2, 4, 8];
+
+/// K under this module's MTP policy: the requested K for B ≤ 2, otherwise 0.
+pub fn mtp_k_for_batch(requested: u8, batch: u32) -> u8 {
+    if batch <= SPK_MTP_MAX_BATCH {
+        requested
+    } else {
+        0
+    }
+}
+
+/// The smallest captured graph batch that holds `b` slots (8 for any `b > 8`; see [`graph_launches`]).
+pub fn graph_batch(b: u32) -> u32 {
+    GRAPH_BATCHES.iter().copied().find(|&g| g >= b).unwrap_or(8)
+}
+
+/// The graph launches of one batch step: one launch for `b ≤ 8`; above, launches of the B = 8 graph
+/// and one for the remainder.
+pub fn graph_launches(b: u32) -> Vec<u32> {
+    let mut out = vec![8; (b.saturating_sub(1) / 8) as usize];
+    let left = b - 8 * out.len() as u32;
+    if left > 0 {
+        out.push(graph_batch(left));
+    }
+    out
+}
 
 /// The shape of one captured step graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +79,7 @@ impl GraphKey {
     /// and its drafter proposes K drafts for the next step — or does nothing when K = 0.
     pub fn shape(&self) -> StepShape {
         let drafter = if self.k > 0 { Drafter::Draft(self.k) } else { Drafter::Off };
-        StepShape { k: self.verify, head: self.head, part: self.part, drafter }
+        StepShape { entries: 1, k: self.verify, head: self.head, part: self.part, drafter }
     }
 
     /// A batched graph starts with `spk_sg_begin`.
@@ -258,6 +285,19 @@ mod tests {
     }
 
     #[test]
+    fn batches_round_up_to_a_captured_graph() {
+        let got: Vec<u32> = (1..=8).map(graph_batch).collect();
+        assert_eq!(got, vec![1, 2, 4, 4, 8, 8, 8, 8]);
+        assert_eq!(graph_launches(1), vec![1]);
+        assert_eq!(graph_launches(5), vec![8]);
+        assert_eq!(graph_launches(8), vec![8]);
+        assert_eq!(graph_launches(11), vec![8, 4]);
+        assert_eq!(graph_launches(16), vec![8, 8]);
+        assert!(graph_launches(0).is_empty());
+        assert_eq!([mtp_k_for_batch(2, 2), mtp_k_for_batch(2, 3), mtp_k_for_batch(1, 8), mtp_k_for_batch(0, 1)], [2, 0, 0, 0]);
+    }
+
+    #[test]
     fn keys_know_their_glue() {
         let fast = GraphKey::fast(2, 1, HeadMode::Screen);
         assert_eq!((fast.rows(), fast.is_batched(), fast.has_begin(), fast.has_end()), (2, false, false, true));
@@ -270,7 +310,7 @@ mod tests {
         assert_eq!(b2.end_flags(true), 0, "a batched TargetOnly only stores the working records back");
         assert_eq!(fast.with_part(StepPart::DraftOnly).end_flags(true), SPK_SG_ADVANCE | SPK_SG_PUBLISH);
         // L = 1 drafts verified, K = 2 proposed; K = 0 has no drafter.
-        assert_eq!(fast.shape(), StepShape { k: 1, head: HeadMode::Screen, part: StepPart::Whole, drafter: Drafter::Draft(2) });
+        assert_eq!(fast.shape(), StepShape { entries: 1, k: 1, head: HeadMode::Screen, part: StepPart::Whole, drafter: Drafter::Draft(2) });
         assert_eq!(GraphKey::fast(0, 0, HeadMode::Full).shape().drafter, Drafter::Off);
         let head_only = fast.with_part(StepPart::HeadOnly);
         assert!(!head_only.has_end() && head_only.end_flags(true) == 0, "HeadOnly leaves the block to the host sampler");

@@ -90,7 +90,11 @@ impl Drafter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StepShape {
-    /// Drafts verified by this step: the window has `1 + k` rows.
+    /// Entries of the program: the decoding slots it advances together, entry `b` through control
+    /// block and slot record `b` of `ControlAddrs`. Its rows are `entries` windows, one after the
+    /// other.
+    pub entries: u8,
+    /// Drafts verified by this step: an entry's window has `1 + k` rows.
     pub k: u8,
     pub head: HeadMode,
     pub part: StepPart,
@@ -145,7 +149,10 @@ pub struct TensorReq {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub max_prefill_rows: u32,
+    /// Rows of one entry's window.
     pub max_step_rows: u32,
+    /// Entries of a step program.
+    pub max_step_entries: u32,
     pub max_context: u32,
 }
 
@@ -164,9 +171,9 @@ impl ScratchPlan {
 /// Engine-owned control addresses every program needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ControlAddrs {
-    /// The step control block (`SpkStepCtl`).
+    /// The step control blocks (`SpkStepCtl`), one per entry of a step program.
     pub ctl: Dev,
-    /// The active-slot record (`SpkSlotView`).
+    /// The slot records (`SpkSlotView`), one per entry; prefill runs on the first.
     pub slot: Dev,
     /// u32 token ids of the current prefill pass.
     pub ids: Dev,
@@ -192,7 +199,7 @@ impl ScratchMap {
 /// Where a bound program leaves its results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgramOutputs {
-    /// f32 `[rows, vocab]` logits of the last full-head evaluation.
+    /// f32 `[rows, vocab]` logits of the last full-head evaluation, over the rows of all entries.
     pub logits: Dev,
     /// u32 `[rows]` tokens sampled by K14 — or written by the host before a `DraftOnly` part.
     pub sampled: Dev,

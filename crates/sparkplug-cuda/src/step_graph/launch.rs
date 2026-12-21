@@ -6,74 +6,11 @@
 //! ([`M2Call`]) and their own trait ([`M2Backend`]) next to the seam instead of new variants
 //! inside it: nothing in `sparkplug-core` changes, and a backend that implements only `Backend`
 //! still runs every program of M1.
+pub use sparkplug_core::backend::OwnedCall;
 use sparkplug_core::backend::*;
 use sparkplug_core::error::BackendError;
 
 use super::glue::SpkSgArgs;
-
-/// One launcher call with its arguments by value.
-#[derive(Debug, Clone, Copy)]
-pub enum OwnedCall {
-    EmbedGather(SpkEmbedGatherArgs),
-    ResidNorm(SpkResidNormArgs),
-    LinearDecode(SpkLinearArgs),
-    LinearPrefill(SpkLinearArgs),
-    RouterTopk(SpkRouterArgs),
-    W25Decode(SpkExpertArgs),
-    W25Prefill(SpkExpertArgs),
-    Mxfp4Moe(SpkExpertArgs),
-    GdpDecode(SpkGdpDecodeArgs),
-    GdpPrefill(SpkGdpPrefillArgs),
-    DsaIndex(SpkDsaIndexArgs),
-    SmqaAttend(SpkSmqaArgs),
-    HeadScreen(SpkHeadArgs),
-    SampleVerify(SpkSampleArgs),
-}
-
-impl OwnedCall {
-    pub fn of(c: &KernelCall<'_>) -> OwnedCall {
-        match *c {
-            KernelCall::EmbedGather(a) => OwnedCall::EmbedGather(*a),
-            KernelCall::ResidNorm(a) => OwnedCall::ResidNorm(*a),
-            KernelCall::LinearDecode(a) => OwnedCall::LinearDecode(*a),
-            KernelCall::LinearPrefill(a) => OwnedCall::LinearPrefill(*a),
-            KernelCall::RouterTopk(a) => OwnedCall::RouterTopk(*a),
-            KernelCall::W25Decode(a) => OwnedCall::W25Decode(*a),
-            KernelCall::W25Prefill(a) => OwnedCall::W25Prefill(*a),
-            KernelCall::Mxfp4Moe(a) => OwnedCall::Mxfp4Moe(*a),
-            KernelCall::GdpDecode(a) => OwnedCall::GdpDecode(*a),
-            KernelCall::GdpPrefill(a) => OwnedCall::GdpPrefill(*a),
-            KernelCall::DsaIndex(a) => OwnedCall::DsaIndex(*a),
-            KernelCall::SmqaAttend(a) => OwnedCall::SmqaAttend(*a),
-            KernelCall::HeadScreen(a) => OwnedCall::HeadScreen(*a),
-            KernelCall::SampleVerify(a) => OwnedCall::SampleVerify(*a),
-        }
-    }
-
-    pub fn as_call(&self) -> KernelCall<'_> {
-        match self {
-            OwnedCall::EmbedGather(a) => KernelCall::EmbedGather(a),
-            OwnedCall::ResidNorm(a) => KernelCall::ResidNorm(a),
-            OwnedCall::LinearDecode(a) => KernelCall::LinearDecode(a),
-            OwnedCall::LinearPrefill(a) => KernelCall::LinearPrefill(a),
-            OwnedCall::RouterTopk(a) => KernelCall::RouterTopk(a),
-            OwnedCall::W25Decode(a) => KernelCall::W25Decode(a),
-            OwnedCall::W25Prefill(a) => KernelCall::W25Prefill(a),
-            OwnedCall::Mxfp4Moe(a) => KernelCall::Mxfp4Moe(a),
-            OwnedCall::GdpDecode(a) => KernelCall::GdpDecode(a),
-            OwnedCall::GdpPrefill(a) => KernelCall::GdpPrefill(a),
-            OwnedCall::DsaIndex(a) => KernelCall::DsaIndex(a),
-            OwnedCall::SmqaAttend(a) => KernelCall::SmqaAttend(a),
-            OwnedCall::HeadScreen(a) => KernelCall::HeadScreen(a),
-            OwnedCall::SampleVerify(a) => KernelCall::SampleVerify(a),
-        }
-    }
-
-    /// The kernel family id, K01…K14.
-    pub fn family(&self) -> &'static str {
-        self.as_call().family()
-    }
-}
 
 /// One call of an M2 entry point (`spk_sg_*`, `spk_m2_*`), arguments by value.
 // The variants differ in size by design (one or two argument structs); calls are built on the

@@ -286,6 +286,12 @@ impl ShadowBackend {
     /// family has no parity description yet, which is an error once its kernel exists.
     fn outputs(&self, call: &KernelCall<'_>) -> Result<Option<Vec<Out>>, BackendError> {
         let mut o = vec![];
+        if let Some(entries) = call.split_entries() {
+            for e in &entries {
+                o.extend(self.outputs(&e.as_call())?.unwrap_or_default());
+            }
+            return Ok(Some(o));
+        }
         match *call {
             KernelCall::EmbedGather(a) => {
                 let row = a.d_model as u64 * 2;
@@ -339,7 +345,8 @@ impl ShadowBackend {
                     o.push(Out { label: "groups", dev: a.groups, bytes: GroupsLayout::new(a.gate.n, a.rows, a.top_k).bytes(), check: Check::Opaque });
                 }
                 if a.ctl != 0 {
-                    o.push(Out { label: "ctl", dev: a.ctl, bytes: SpkStepCtl::BYTES as u64, check: Check::Exact });
+                    let entries = entry_count(a.rows, a.entry_rows)? as u64;
+                    o.push(Out { label: "ctl", dev: a.ctl, bytes: entries * SpkStepCtl::BYTES as u64, check: Check::Exact });
                 }
             }
             KernelCall::W25Decode(a) | KernelCall::W25Prefill(a) | KernelCall::Mxfp4Moe(a) => {

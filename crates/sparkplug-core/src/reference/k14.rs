@@ -54,8 +54,9 @@ pub fn sample_verify(m: &mut Mem, a: &SpkSampleArgs) -> Result<(), BackendError>
     }
     if a.ops & SPK_SV_VERIFY != 0 {
         let sampled = m.u32s(a.sampled, rows)?;
-        if ctl.k_drafts as usize + 1 != rows {
-            return invalid("verify needs rows = 1 + k_drafts");
+        // Fewer drafts than rows: the last rows pad the window to those of the program's others.
+        if ctl.k_drafts as usize + 1 > rows {
+            return invalid("verify needs a row for every draft");
         }
         verify_commit(&mut ctl, &sampled, a.ring_entries);
         write_ctl(m, a.ctl, &ctl)?;

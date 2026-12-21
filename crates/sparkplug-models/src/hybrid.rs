@@ -6,8 +6,10 @@
 //! `params.json`, so both architectures run the same program.
 //!
 //! M2 adds the windows of `1 + K` rows, the MTP drafter ([`MtpPlan`]: one DSA + latent-MoE block
-//! behind the trunk, with its own KV layer and a draft head over a shortlist) and the Q2 screen of
-//! the LM head.
+//! behind the trunk, with its own KV layer and a draft head over a shortlist), the Q2 screen of
+//! the LM head, and step programs over several decoding slots: the windows of all entries go
+//! through the weights together, and the kernels that touch a slot's state find it by entry
+//! (`SPK_MAX_ENTRIES`).
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -260,8 +262,11 @@ impl HybridArch {
 /// Rows of the indexer-score scratch (`idx_scores`).
 const SCORE_ROWS: u32 = 256;
 /// Rows the attention scratch (`attn_parts`) lets K12 split over one block per 32 selected
-/// positions: the rows of a decode step. A pass of more rows gets fewer blocks per row.
+/// positions, at least: it holds the rows of every step program. A pass of more rows gets fewer
+/// blocks per row.
 const PART_ROWS: u32 = 4;
+/// Rows per entry of `mtp_row`.
+const MTP_ROWS: u32 = 5;
 const BF16: u64 = 2;
 const F32: u64 = 4;
 
@@ -374,7 +379,10 @@ impl ModelArch for HybridArch {
 
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan {
         let d = &self.dims;
-        let m = limits.max_prefill_rows.max(limits.max_step_rows).max(1) as u64;
+        let entries = limits.max_step_entries.max(1);
+        // The rows of the largest step program: every entry's window.
+        let all_rows = entries * limits.max_step_rows.max(1);
+        let m = limits.max_prefill_rows.max(all_rows) as u64;
         let dm = d.d_model as u64;
         let mut b: Vec<(String, u64)> = vec![];
         let mut add = |name: &str, bytes: u64| b.push((name.to_string(), bytes.max(16)));
@@ -401,7 +409,7 @@ impl ModelArch for HybridArch {
             add("idx_scores", SCORE_ROWS as u64 * limits.max_context.max(1) as u64 * F32);
             // Partial sums of the CUDA attention (K12), which splits a row's selected positions
             // over blocks of 32 when there are few rows.
-            add("attn_parts", smqa_parts_floats(PART_ROWS, d.idx_topk.div_ceil(32), d.attn_heads, d.head_dim) * F32);
+            add("attn_parts", smqa_parts_floats(all_rows.max(PART_ROWS), d.idx_topk.div_ceil(32), d.attn_heads, d.head_dim) * F32);
         }
         if self.has_ffn(FfnKind::Dense) {
             add("mlp_h", m * d.hidden as u64 * BF16);
@@ -420,13 +428,13 @@ impl ModelArch for HybridArch {
             add("lat_up", m * dm * BF16);
             add("shared_h", m * d.expert_hidden as u64 * BF16);
         }
-        let step_rows = limits.max_step_rows.max(1) as u64;
+        let step_rows = all_rows as u64;
         if self.has_ffn(FfnKind::Moe) {
             // Dual stream: the shared expert's output before `latent_up`'s joins it (K02, SUM).
             add("shared_y", step_rows * dm * F32);
         }
         add("logits", step_rows * d.vocab as u64 * F32);
-        add("sampled", 8 * 4);
+        add("sampled", step_rows.max(8) * 4);
         if self.screen {
             add("cand_ids", step_rows * SCREEN_CAP as u64 * 4);
             add("cand_logits", step_rows * SCREEN_CAP as u64 * F32);
@@ -434,17 +442,18 @@ impl ModelArch for HybridArch {
             add("approx", step_rows * d.vocab as u64 * F32);
         }
         if let Some(mtp) = self.mtp {
-            // One row each: the commit row's residual and block input, a draft pass's output, and
-            // the two normed inputs of the drafter's FFN. Everything else the drafter writes goes
-            // to trunk scratch that is free by then.
-            add("mtp_row", 5 * dm * BF16);
-            add("mtp_logits", mtp.shortlist as u64 * F32);
+            // One row per entry each: the commit row's residual and block input, a draft pass's
+            // output, and the two normed inputs of the drafter's FFN. Everything else the drafter
+            // writes goes to trunk scratch that is free by then.
+            let e = entries as u64;
+            add("mtp_row", e * MTP_ROWS as u64 * dm * BF16);
+            add("mtp_logits", e * mtp.shortlist as u64 * F32);
             if self.screen {
-                // The draft head's own screen (lever L1, `enable_draft_screen`): one row of
+                // The draft head's own screen (lever L1, `enable_draft_screen`): a row of
                 // approximate logits with the device's block maxima behind it, and its candidates.
-                add("mtp_approx", (mtp.shortlist + DRAFT_SCREEN_BLOCKS) as u64 * F32);
-                add("mtp_cand_ids", DRAFT_SCREEN_CAP as u64 * 4);
-                add("mtp_cand_logits", DRAFT_SCREEN_CAP as u64 * F32);
+                add("mtp_approx", e * (mtp.shortlist + DRAFT_SCREEN_BLOCKS) as u64 * F32);
+                add("mtp_cand_ids", e * DRAFT_SCREEN_CAP as u64 * 4);
+                add("mtp_cand_logits", e * DRAFT_SCREEN_CAP as u64 * F32);
             }
         }
         ScratchPlan { buffers: b }
@@ -786,13 +795,13 @@ struct Bufs {
     cand_logits: Dev,
     /// The screen's approximate logits, `[step_rows, vocab]` f32.
     approx: Dev,
-    /// Rows `logits` and the candidate buffers hold: the largest window.
+    /// Rows `logits` and the candidate buffers hold: those of the largest step program.
     step_rows: u32,
-    /// Five rows: the commit row's residual after attention, its block input, a draft pass's
-    /// output, and the two normed inputs of the drafter's FFN side by side.
+    /// Five blocks of one row per entry: the commit row's residual after attention, its block
+    /// input, a draft pass's output, and the two normed inputs of the drafter's FFN.
     mtp_row: Dev,
     mtp_logits: Dev,
-    /// The draft screen's approximate logits (one row at the device's pitch) and candidates.
+    /// The draft screen's approximate logits (rows at the device's pitch) and candidates.
     mtp_approx: Dev,
     mtp_cand_ids: Dev,
     mtp_cand_logits: Dev,
@@ -836,21 +845,39 @@ enum Epi {
     F32,
 }
 
-/// How one pass is run: a prefill window, or the rows of a decode step.
+/// How one pass is run: a prefill window, or the windows of a decode step's entries, one after
+/// the other.
 #[derive(Clone, Copy)]
 enum Pass {
     Prefill(PrefillRows),
-    Step { rows: u32 },
+    Step { entries: u32, window: u32 },
 }
 
 impl Pass {
     fn rows(self) -> u32 {
         match self {
             Pass::Prefill(p) => p.len,
-            Pass::Step { rows } => rows,
+            Pass::Step { entries, window } => entries * window,
         }
     }
-    /// The control block for kernels that may read it: prefill kernels run without one.
+    fn entries(self) -> u32 {
+        match self {
+            Pass::Prefill(_) => 1,
+            Pass::Step { entries, .. } => entries,
+        }
+    }
+    /// `entry_rows` of the kernels that find a row's slot by its entry: 0 with one entry.
+    fn entry_rows(self) -> u32 {
+        match self {
+            Pass::Step { entries, window } if entries > 1 => window,
+            _ => 0,
+        }
+    }
+    /// One row per entry of this step.
+    fn single(self) -> Pass {
+        Pass::Step { entries: self.entries(), window: 1 }
+    }
+    /// The control blocks for kernels that may read them: prefill kernels run without one.
     fn ctl(self, c: &ControlAddrs) -> Dev {
         match self {
             Pass::Prefill(_) => 0,
@@ -896,6 +923,21 @@ struct MoeIo {
     out: Dev,
     /// Where K05 counts the active routes; null leaves the count to the trunk's blocks.
     ctl: Dev,
+}
+
+/// Where K01 finds the id of each row: `u32` values `stride` bytes apart (0: consecutive), plus
+/// `step` per row.
+#[derive(Clone, Copy)]
+struct Ids {
+    at: Dev,
+    stride: u32,
+    step: u32,
+}
+
+impl Ids {
+    fn consecutive(at: Dev) -> Ids {
+        Ids { at, stride: 0, step: 0 }
+    }
 }
 
 /// The DSA weights and scratch rows of one attention launch group.
@@ -1021,9 +1063,20 @@ impl BoundHybrid {
         Ok(())
     }
 
-    /// K01 into plain rows: the embeddings of `rows` ids at `ids`.
-    fn embed_plain(&self, sink: &mut dyn Backend, ids: Dev, table: SpkWeight, out: Dev, rows: u32) -> Result<(), ArchError> {
-        let a = SpkEmbedGatherArgs { ctl: self.control.ctl, ids, table, streams: 0, plain: out, rows, d_model: self.dims.d_model };
+    /// K01 into plain rows: the embeddings of `rows` ids.
+    fn embed_plain(&self, sink: &mut dyn Backend, ids: Ids, table: SpkWeight, out: Dev, rows: u32) -> Result<(), ArchError> {
+        let a = SpkEmbedGatherArgs {
+            ctl: self.control.ctl,
+            ids: ids.at,
+            table,
+            streams: 0,
+            plain: out,
+            rows,
+            d_model: self.dims.d_model,
+            ids_stride: ids.stride,
+            id_step: ids.step,
+            ..Default::default()
+        };
         sink.launch(&KernelCall::EmbedGather(&a))?;
         Ok(())
     }
@@ -1040,6 +1093,8 @@ impl BoundHybrid {
             plain: 0,
             rows,
             d_model: dm.d_model,
+            entry_rows: pass.entry_rows(),
+            ..Default::default()
         };
         sink.launch(&KernelCall::EmbedGather(&embed))?;
         let mut pending: Option<Update> = None;
@@ -1136,8 +1191,9 @@ impl BoundHybrid {
                             householder: g.householder,
                             flags: 0,
                             d_model: dm.d_model,
-                            reserved: 0,
                             records: b.gdp_rec,
+                            entry_rows: pass.entry_rows(),
+                            ..Default::default()
                         };
                         sink.launch(&KernelCall::GdpDecode(&a))?;
                     }
@@ -1147,10 +1203,10 @@ impl BoundHybrid {
             MixerW::Dsa { kv_layer, qkv, o_proj, wq_b, wk_wp, q_norm, k_norm } => {
                 let attn = Attn { kv_layer: *kv_layer, wk_wp: *wk_wp, q_norm: *q_norm, k_norm: *k_norm, norm_ops: 0 };
                 self.linear(sink, pass, *qkv, b.xa, b.qkv, Epi::None)?;
-                self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_APPEND, 0)?;
+                self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_APPEND)?;
                 self.linear(sink, pass, *wq_b, b.x_ln, b.q_idx, Epi::None)?;
-                self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_TOPK, 0)?;
-                self.attend(sink, pass, *kv_layer, 0)?;
+                self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_TOPK)?;
+                self.attend(sink, pass, *kv_layer)?;
                 self.linear(sink, pass, *o_proj, b.attn, b.upd, Epi::None)
             }
         }
@@ -1158,21 +1214,19 @@ impl BoundHybrid {
 
     /// K11 over `pass.rows()` rows. `ops` is the append (KV rows and indexer keys from `qkv` and
     /// `xa`, leaving `head_w` and `x_ln`) or the top-k (from `q_idx` and `head_w` into `sel`).
-    /// The rows read start at row `first` of the buffers the append wrote; what the top-k writes
-    /// starts at row 0.
-    fn dsa_index(&self, sink: &mut dyn Backend, pass: Pass, at: KvAt, w: &Attn, ops: u32, first: u32) -> Result<(), ArchError> {
+    fn dsa_index(&self, sink: &mut dyn Backend, pass: Pass, at: KvAt, w: &Attn, ops: u32) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
         let (start_position, from_ctl) = at.args();
         let append = ops & SPK_DSA_APPEND != 0;
         let idx = SpkDsaIndexArgs {
-            qkv: b.qkv + bf16_rows(first, (dm.attn_heads + 2) * dm.head_dim),
-            x: b.xa + bf16_rows(first, dm.d_model),
+            qkv: b.qkv,
+            x: b.xa,
             q_idx: b.q_idx,
             wk_wp: w.wk_wp,
             q_norm: w.q_norm,
             k_norm: w.k_norm,
-            head_w: b.head_w + first as u64 * dm.idx_heads as u64 * F32,
-            x_ln: b.x_ln + bf16_rows(first, dm.d_model),
+            head_w: b.head_w,
+            x_ln: b.x_ln,
             sel: b.sel,
             ctl: pass.ctl(c),
             slot: c.slot,
@@ -1190,17 +1244,19 @@ impl BoundHybrid {
             scores: b.idx_scores,
             scores_stride: b.score_stride,
             scores_rows: SCORE_ROWS,
+            entry_rows: pass.entry_rows(),
+            reserved: 0,
         };
         sink.launch(&KernelCall::DsaIndex(&idx))?;
         Ok(())
     }
 
-    /// K12 over `pass.rows()` rows: the queries from row `first` of `qkv`, the selection from
-    /// `sel`, the result into `attn`.
-    fn attend(&self, sink: &mut dyn Backend, pass: Pass, kv_layer: u32, first: u32) -> Result<(), ArchError> {
+    /// K12 over `pass.rows()` rows: the queries from `qkv`, the selection from `sel`, the result
+    /// into `attn`.
+    fn attend(&self, sink: &mut dyn Backend, pass: Pass, kv_layer: u32) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
         let att = SpkSmqaArgs {
-            qkv: b.qkv + bf16_rows(first, (dm.attn_heads + 2) * dm.head_dim),
+            qkv: b.qkv,
             sel: b.sel,
             out: b.attn,
             ctl: pass.ctl(c),
@@ -1213,7 +1269,7 @@ impl BoundHybrid {
             row_sel: SPK_ROWS_ALL,
             parts: b.attn_parts,
             parts_floats: b.attn_parts_floats,
-            reserved: 0,
+            entry_rows: pass.entry_rows(),
         };
         sink.launch(&KernelCall::SmqaAttend(&att))?;
         Ok(())
@@ -1260,6 +1316,8 @@ impl BoundHybrid {
             rows,
             row_sel: SPK_ROWS_ALL,
             group_width: 16,
+            entry_rows: pass.entry_rows(),
+            reserved: 0,
         };
         sink.launch(&KernelCall::RouterTopk(&router))?;
         // W25 experts take the latent rotated (WHT64 with the file's sign mask); MXFP4 plain FP16.
@@ -1289,11 +1347,19 @@ impl BoundHybrid {
         Ok(())
     }
 
-    /// K13 over `rows` rows at `x`: the full INT4 head into `logits`, the Q2 screen and its exact
-    /// rescore into the candidate buffers, or both (`Audit`).
-    fn head(&self, sink: &mut dyn Backend, mode: HeadMode, x: Dev, rows: u32, ctl: Dev) -> Result<(), ArchError> {
+    /// K13 over the rows of `pass`, from the trunk's readout: the full INT4 head into `logits`, the
+    /// Q2 screen and its exact rescore into the candidate buffers, or both (`Audit`).
+    fn head(&self, sink: &mut dyn Backend, mode: HeadMode, pass: Pass) -> Result<(), ArchError> {
         let b = &self.bufs;
-        let mut a = SpkHeadArgs { head: self.head, x, ctl, rows, row_sel: SPK_ROWS_ALL, ..Default::default() };
+        let mut a = SpkHeadArgs {
+            head: self.head,
+            x: b.fin,
+            ctl: pass.ctl(&self.control),
+            rows: pass.rows(),
+            row_sel: SPK_ROWS_ALL,
+            entry_rows: pass.entry_rows(),
+            ..Default::default()
+        };
         if mode != HeadMode::Screen {
             a.ops |= SPK_HEAD_FULL;
             a.logits = b.logits;
@@ -1310,9 +1376,9 @@ impl BoundHybrid {
         Ok(())
     }
 
-    /// K14 over `rows` rows: sampling (from the candidates of a screened head, or the logits) into
-    /// `sampled`, verification of `sampled` against the window's drafts, or both.
-    fn sample_verify(&self, sink: &mut dyn Backend, ops: u32, rows: u32, sampled: Dev, candidates: bool) -> Result<(), ArchError> {
+    /// K14 over the rows of `pass`: sampling (from the candidates of a screened head, or the
+    /// logits) into `sampled`, verification of `sampled` against each window's drafts, or both.
+    fn sample_verify(&self, sink: &mut dyn Backend, ops: u32, pass: Pass, candidates: bool) -> Result<(), ArchError> {
         let b = &self.bufs;
         let cap = self.screen.filter(|_| candidates).map_or(0, |s| s.cap);
         let a = SpkSampleArgs {
@@ -1320,13 +1386,13 @@ impl BoundHybrid {
             cand_ids: if candidates { b.cand_ids } else { 0 },
             cand_logits: if candidates { b.cand_logits } else { 0 },
             logits: b.logits,
-            sampled,
+            sampled: b.sampled,
             ops,
-            rows,
+            rows: pass.rows(),
             cap,
             vocab: self.dims.vocab,
             ring_entries: self.ring_entries,
-            reserved: 0,
+            entry_rows: pass.entry_rows(),
         };
         sink.launch(&KernelCall::SampleVerify(&a))?;
         Ok(())
@@ -1347,14 +1413,14 @@ impl BoundHybrid {
     /// after each row) paired with the hidden vectors at `hidden`, through `eagle` into the block's
     /// input (`upd`), then the block's KV rows and indexer keys at `at`. Leaves `qkv`, `head_w`
     /// and `x_ln` for [`Self::mtp_attend`].
-    fn mtp_append(&self, m: &MtpW, pass: Pass, at: KvAt, ids: Dev, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
+    fn mtp_append(&self, m: &MtpW, pass: Pass, at: KvAt, ids: Ids, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
         self.mtp_input(m, pass, ids, hidden, sink)?;
         self.mtp_kv(m, pass, at, sink)
     }
 
     /// The drafter's block input (`upd`) for `pass.rows()` rows: the embeddings of the ids at
     /// `ids` paired with the hidden vectors at `hidden`, through `eagle`.
-    fn mtp_input(&self, m: &MtpW, pass: Pass, ids: Dev, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
+    fn mtp_input(&self, m: &MtpW, pass: Pass, ids: Ids, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, dm) = (&self.bufs, &self.dims);
         let rows = pass.rows();
         // The trunk is done with its wide residual: its three rows per row hold the embeddings and
@@ -1370,7 +1436,7 @@ impl BoundHybrid {
         let b = &self.bufs;
         self.norm(sink, pass.rows(), b.upd, m.attn_norm, b.xa)?;
         self.linear(sink, pass, m.qkv, b.xa, b.qkv, Epi::None)?;
-        self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_APPEND, 0)
+        self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_APPEND)
     }
 
     fn mtp_attn(&self, m: &MtpW) -> Attn {
@@ -1383,30 +1449,23 @@ impl BoundHybrid {
         }
     }
 
-    /// The drafter's attention for `pass.rows()` rows starting at row `first` of what
-    /// [`Self::mtp_append`] left, row 0 of them at `at`: the residual after attention
-    /// (`o_proj · attention + block input`) goes to `xb`, from row 0.
-    fn mtp_attend(&self, m: &MtpW, pass: Pass, at: KvAt, first: u32, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let (b, dm) = (&self.bufs, &self.dims);
-        let off = bf16_rows(first, dm.d_model);
-        self.linear(sink, pass, m.wq_b, b.x_ln + off, b.q_idx, Epi::None)?;
-        self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_TOPK, first)?;
-        self.attend(sink, pass, m.kv_layer, first)?;
-        self.linear(sink, pass, m.o_proj, b.attn, b.xb, Epi::Add(b.upd + off))
+    /// The drafter's attention for the rows [`Self::mtp_append`] left, row 0 of them at `at`: the
+    /// residual after attention (`o_proj · attention + block input`) goes to `xb`.
+    fn mtp_attend(&self, m: &MtpW, pass: Pass, at: KvAt, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let b = &self.bufs;
+        self.linear(sink, pass, m.wq_b, b.x_ln, b.q_idx, Epi::None)?;
+        self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_TOPK)?;
+        self.attend(sink, pass, m.kv_layer)?;
+        self.linear(sink, pass, m.o_proj, b.attn, b.xb, Epi::Add(b.upd))
     }
 
-    /// The rest of the drafter's block for one row, and draft `j`: from the residual after
-    /// attention `r1` and the block's input `h`, the latent MoE (the shared expert on the normed
-    /// residual, routed experts on the normed input), the block's output, its norm in `xa` (what
-    /// the draft head reads and the next pass pairs), and the draft head's choice into
-    /// `ctl->window_ids[1 + j]`.
-    fn mtp_draft(&self, m: &MtpW, r1: Dev, h: Dev, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        self.mtp_ffn(m, r1, h, &|_| Ok(()), sink)?;
-        self.mtp_head(m, j, sink)
+    /// Block `i` of `mtp_row`: a row per entry of `one`.
+    fn mtp_rows(&self, one: Pass, i: u32) -> Dev {
+        self.bufs.mtp_row + bf16_rows(i * one.entries(), self.dims.d_model)
     }
 
-    /// The drafter's latent MoE for one row, from the residual after attention `r1` and the
-    /// block's input `h`, into the block's output: the shared expert on the normed residual,
+    /// The drafter's latent MoE for one row per entry, from the residual after attention `r1` and
+    /// the block's input `h`, into the block's output: the shared expert on the normed residual,
     /// the routed experts on the normed input, `r1` added. `beside` is what computes `r1` (the
     /// attention of a pass j ≥ 1; nothing at j = 0), launched first.
     ///
@@ -1414,27 +1473,38 @@ impl BoundHybrid {
     /// from their input norm to the experts' output, beside `beside`, the FFN read and the shared
     /// expert's first matrix. `latent_up`, which adds `r1`, and the second matrix follow the
     /// join. Every launch computes what it computes in one stream, so the draft is the same.
-    fn mtp_ffn(&self, m: &MtpW, r1: Dev, h: Dev, beside: &dyn Fn(&mut dyn Backend) -> Result<(), ArchError>, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let (b, dm) = (&self.bufs, &self.dims);
-        let one = Pass::Step { rows: 1 };
-        let out = b.mtp_row + bf16_rows(2, dm.d_model);
-        let (shared_x, routed_x) = (b.mtp_row + bf16_rows(3, dm.d_model), b.mtp_row + bf16_rows(4, dm.d_model));
+    fn mtp_ffn(
+        &self,
+        m: &MtpW,
+        one: Pass,
+        r1: Dev,
+        h: Dev,
+        beside: &dyn Fn(&mut dyn Backend) -> Result<(), ArchError>,
+        sink: &mut dyn Backend,
+    ) -> Result<(), ArchError> {
+        let (b, rows) = (&self.bufs, one.rows());
+        let (out, shared_x, routed_x) = (self.mtp_rows(one, 2), self.mtp_rows(one, 3), self.mtp_rows(one, 4));
         let io = MoeIo { routed_x, shared_x, resid: Some(r1), out, ctl: 0 };
         if !self.dual {
             beside(sink)?;
-            // One launch for both reads of the FFN: the normed residual (the shared expert's
-            // input) and, beside it, the normed block input (the shortcut: router and routed
-            // experts). Each half is the single norm's, bit for bit.
-            self.norm_pair(sink, 1, (r1, m.ffn_norm), (h, m.moe.shortcut_norm), shared_x)?;
+            if rows == 1 {
+                // One launch for both reads of the FFN: the normed residual (the shared expert's
+                // input) and, beside it, the normed block input (the shortcut: router and routed
+                // experts). Each half is the single norm's, bit for bit.
+                self.norm_pair(sink, 1, (r1, m.ffn_norm), (h, m.moe.shortcut_norm), shared_x)?;
+            } else {
+                self.norm(sink, rows, r1, m.ffn_norm, shared_x)?;
+                self.norm(sink, rows, h, m.moe.shortcut_norm, routed_x)?;
+            }
             return self.moe(&m.moe, one, io, sink);
         }
         sink.fork()?;
         sink.lane(true)?;
-        self.norm(sink, 1, h, m.moe.shortcut_norm, routed_x)?;
+        self.norm(sink, rows, h, m.moe.shortcut_norm, routed_x)?;
         self.moe_experts(&m.moe, one, io, sink)?;
         sink.lane(false)?;
         beside(sink)?;
-        self.norm(sink, 1, r1, m.ffn_norm, shared_x)?;
+        self.norm(sink, rows, r1, m.ffn_norm, shared_x)?;
         self.linear(sink, one, m.moe.shared_w1, shared_x, b.shared_h, Epi::ClampedRelu2)?;
         sink.join()?;
         self.linear(sink, one, m.moe.latent_up, b.lat_out, b.lat_up, Epi::Add(r1))?;
@@ -1442,11 +1512,10 @@ impl BoundHybrid {
     }
 
     /// The drafter block's output norm into `xa` (what the draft head reads and the next pass
-    /// pairs), and the draft head's choice into `ctl->window_ids[1 + j]`.
-    fn mtp_head(&self, m: &MtpW, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
-        let out = b.mtp_row + bf16_rows(2, dm.d_model);
-        self.norm(sink, 1, out, m.out_norm, b.xa)?;
+    /// pairs), and the draft head's choice for each entry into its `ctl->window_ids[1 + j]`.
+    fn mtp_head(&self, m: &MtpW, one: Pass, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, c) = (&self.bufs, &self.control);
+        self.norm(sink, one.rows(), self.mtp_rows(one, 2), m.out_norm, b.xa)?;
         // No control block: what the drafter computes is never a fault of the step, and a draft
         // that is not a number's argmax is just a draft that verification rejects.
         let mut a = SpkHeadArgs {
@@ -1455,10 +1524,12 @@ impl BoundHybrid {
             x: b.xa,
             logits: b.mtp_logits,
             argmax_out: c.ctl + SpkStepCtl::window_id_offset(1 + j as usize),
+            argmax_stride: SpkStepCtl::BYTES as u32,
             ctl: 0,
             ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX,
-            rows: 1,
+            rows: one.rows(),
             row_sel: SPK_ROWS_ALL,
+            entry_rows: one.entry_rows(),
             ..Default::default()
         };
         if let (Some(s), Some((codes, params))) = (self.draft_screen, m.draft_q2) {
@@ -1475,50 +1546,58 @@ impl BoundHybrid {
     /// pass's normed output (`xa`) with the embedding of draft `j − 1` (`window_ids[j]`) at position
     /// `ctl->position + j − 1`. The KV rows it writes are beyond the context: the next window's
     /// pass writes them again from what was sampled.
-    fn mtp_more_drafts(&self, m: &MtpW, n: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let (b, c) = (&self.bufs, &self.control);
-        let one = Pass::Step { rows: 1 };
+    fn mtp_more_drafts(&self, m: &MtpW, one: Pass, n: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let b = &self.bufs;
         for j in 1..n {
             let at = KvAt::FromCtl(j as u64 - 1);
-            self.mtp_input(m, one, c.ctl + SpkStepCtl::window_id_offset(j as usize), b.xa, sink)?;
+            self.mtp_input(m, one, self.ctl_field(SpkStepCtl::window_id_offset(j as usize)), b.xa, sink)?;
             let attention = |sink: &mut dyn Backend| -> Result<(), ArchError> {
                 self.mtp_kv(m, one, at, sink)?;
-                self.mtp_attend(m, one, at, 0, sink)
+                self.mtp_attend(m, one, at, sink)
             };
-            self.mtp_ffn(m, b.xb, b.upd, &attention, sink)?;
-            self.mtp_head(m, j, sink)?;
+            self.mtp_ffn(m, one, b.xb, b.upd, &attention, sink)?;
+            self.mtp_head(m, one, j, sink)?;
         }
         Ok(())
     }
 
-    /// K01 as a gather: row `ctl->commit_row` of the `rows` rows at `table`, into `out`.
-    fn commit_row(&self, sink: &mut dyn Backend, table: Dev, rows: u32, out: Dev) -> Result<(), ArchError> {
-        let d = self.dims.d_model;
-        let t = SpkWeight { dev: table, bytes: bf16_rows(rows, d), format: TensorFormat::RawBf16 as u32, n: rows, k: d, ..Default::default() };
-        self.embed_plain(sink, self.control.ctl + SpkStepCtl::COMMIT_ROW_OFFSET, t, out, 1)
+    /// One 32-bit field of every entry's control block, as K01 reads ids.
+    fn ctl_field(&self, offset: u64) -> Ids {
+        Ids { at: self.control.ctl + offset, stride: SpkStepCtl::BYTES as u32, step: 0 }
     }
 
-    /// Everything of a step after its sampling: the drafter's rows for the window, K14's
+    /// K01 as a gather: for each entry of `pass`, row `commit_row` of its window among the rows at
+    /// `table`, into `out`.
+    fn commit_rows(&self, sink: &mut dyn Backend, table: Dev, pass: Pass, out: Dev) -> Result<(), ArchError> {
+        let (d, rows, entries) = (self.dims.d_model, pass.rows(), pass.entries());
+        let t = SpkWeight { dev: table, bytes: bf16_rows(rows, d), format: TensorFormat::RawBf16 as u32, n: rows, k: d, ..Default::default() };
+        let ids = Ids { step: rows / entries, ..self.ctl_field(SpkStepCtl::COMMIT_ROW_OFFSET) };
+        self.embed_plain(sink, ids, t, out, entries)
+    }
+
+    /// Everything of a step after its sampling: the drafter's rows for the windows, K14's
     /// verification, and the drafts for the next step.
-    fn after_sampling(&self, rows: u32, drafter: Drafter, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let (b, dm) = (&self.bufs, &self.dims);
+    fn after_sampling(&self, pass: Pass, drafter: Drafter, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let b = &self.bufs;
         let Some((m, drafts)) = self.drafter(drafter)? else {
-            return self.sample_verify(sink, SPK_SV_VERIFY, rows, b.sampled, false);
+            return self.sample_verify(sink, SPK_SV_VERIFY, pass, false);
         };
-        // Before verification moves the control block: row r is at `position + r`, and pairs the
-        // trunk's readout of its row with the token sampled from it.
-        let pass = Pass::Step { rows };
-        self.mtp_append(m, pass, KvAt::FromCtl(0), b.sampled, b.fin, sink)?;
+        // Before verification moves the control blocks: row r of a window is at `position + r`, and
+        // pairs the trunk's readout of its row with the token sampled from it.
+        self.mtp_append(m, pass, KvAt::FromCtl(0), Ids::consecutive(b.sampled), b.fin, sink)?;
         if drafts > 0 {
-            self.mtp_attend(m, pass, KvAt::FromCtl(0), 0, sink)?;
+            self.mtp_attend(m, pass, KvAt::FromCtl(0), sink)?;
         }
-        self.sample_verify(sink, SPK_SV_VERIFY, rows, b.sampled, false)?;
+        self.sample_verify(sink, SPK_SV_VERIFY, pass, false)?;
         if drafts > 0 {
-            let (r1, h) = (b.mtp_row, b.mtp_row + bf16_rows(1, dm.d_model));
-            self.commit_row(sink, b.xb, rows, r1)?;
-            self.commit_row(sink, b.upd, rows, h)?;
-            self.mtp_draft(m, r1, h, 0, sink)?;
-            self.mtp_more_drafts(m, drafts, sink)?;
+            let one = pass.single();
+            let (r1, h) = (self.mtp_rows(one, 0), self.mtp_rows(one, 1));
+            self.commit_rows(sink, b.xb, pass, r1)?;
+            self.commit_rows(sink, b.upd, pass, h)?;
+            // Draft 0 of each entry, from its commit row.
+            self.mtp_ffn(m, one, r1, h, &|_| Ok(()), sink)?;
+            self.mtp_head(m, one, 0, sink)?;
+            self.mtp_more_drafts(m, one, drafts, sink)?;
         }
         Ok(())
     }
@@ -1534,34 +1613,36 @@ impl BoundArch for BoundHybrid {
         if rows.mtp {
             let Some(m) = &self.mtp else { return Err(ArchError::Unsupported("the artifact has no MTP drafter".into())) };
             // Row r pairs with the token after it: the id buffer, one id on.
-            self.mtp_append(m, pass, pass.at(), self.control.ids + 4, self.bufs.fin, sink)?;
+            self.mtp_append(m, pass, pass.at(), Ids::consecutive(self.control.ids + 4), self.bufs.fin, sink)?;
         }
         Ok(())
     }
 
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        let b = &self.bufs;
-        let rows = 1 + shape.k as u32;
-        if rows + 1 > self.ring_entries || rows > b.step_rows {
-            return Err(ArchError::Unsupported(format!("K = {} (at most {})", shape.k, (self.ring_entries - 2).min(b.step_rows - 1))));
+        let (entries, window) = (shape.entries as u32, 1 + shape.k as u32);
+        if window + 1 > self.ring_entries {
+            return Err(ArchError::Unsupported(format!("K = {} (at most {})", shape.k, self.ring_entries - 2)));
         }
-        let pass = Pass::Step { rows };
+        if entries == 0 || entries * window > self.bufs.step_rows {
+            return Err(ArchError::Unsupported(format!("{entries} entries of {window} rows (scratch holds {} rows)", self.bufs.step_rows)));
+        }
+        let pass = Pass::Step { entries, window };
         if matches!(shape.part, StepPart::Whole | StepPart::TargetOnly) {
             self.trunk(pass, sink)?;
         }
         if shape.part != StepPart::DraftOnly {
-            self.head(sink, shape.head, b.fin, rows, self.control.ctl)?;
+            self.head(sink, shape.head, pass)?;
         }
         match shape.part {
             StepPart::TargetOnly | StepPart::HeadOnly => Ok(()),
-            StepPart::DraftOnly => self.after_sampling(rows, shape.drafter, sink),
+            StepPart::DraftOnly => self.after_sampling(pass, shape.drafter, sink),
             StepPart::Whole => {
                 let candidates = shape.head != HeadMode::Full;
                 if shape.drafter == Drafter::Off {
-                    return self.sample_verify(sink, SPK_SV_SAMPLE | SPK_SV_VERIFY, rows, b.sampled, candidates);
+                    return self.sample_verify(sink, SPK_SV_SAMPLE | SPK_SV_VERIFY, pass, candidates);
                 }
-                self.sample_verify(sink, SPK_SV_SAMPLE, rows, b.sampled, candidates)?;
-                self.after_sampling(rows, shape.drafter, sink)
+                self.sample_verify(sink, SPK_SV_SAMPLE, pass, candidates)?;
+                self.after_sampling(pass, shape.drafter, sink)
             }
         }
     }

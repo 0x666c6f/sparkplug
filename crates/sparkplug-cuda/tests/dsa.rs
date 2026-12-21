@@ -113,6 +113,7 @@ fn run<B: Backend>(b: &mut B) -> Run {
         scores,
         scores_stride: CAPACITY as u32,
         scores_rows: SCORE_ROWS,
+        ..Default::default()
     };
     b.launch(&KernelCall::DsaIndex(&idx)).unwrap();
     b.launch(&KernelCall::DsaIndex(&SpkDsaIndexArgs { ops: SPK_DSA_TOPK, ..idx })).unwrap();

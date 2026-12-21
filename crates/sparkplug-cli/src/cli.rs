@@ -186,6 +186,10 @@ pub struct EngineArgs {
     /// second stream (ADR-013 §3). The tokens are the same either way.
     #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM")]
     pub no_dual_stream: bool,
+    /// The most decoding slots one step program advances together; 1 runs a program per slot, one
+    /// after the other. The tokens are the same either way.
+    #[arg(long, env = "SPARKPLUG_STEP_BATCH", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=8))]
+    pub step_batch: u32,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is
     /// finished from the full logits and counted as a host step.
     #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = 0)]

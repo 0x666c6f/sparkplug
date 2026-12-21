@@ -53,6 +53,8 @@ pub struct RigOptions {
     pub turn_keep: u32,
     pub anchor_interval: u32,
     pub fork_threshold: f32,
+    /// `EngineConfig::step_batch`: the most slots one step program advances.
+    pub step_batch: u32,
     /// `EngineConfig::dual_stream`, and where the backend logs its lanes (`log_lanes`).
     pub dual_stream: bool,
     pub lanes: Option<LaneLog>,
@@ -78,6 +80,7 @@ impl Default for RigOptions {
             turn_keep: 8,
             anchor_interval: 4_096,
             fork_threshold: 0.5,
+            step_batch: EngineConfig::default().step_batch,
             dual_stream: EngineConfig::default().dual_stream,
             lanes: None,
         }
@@ -130,6 +133,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         default_k: o.default_k,
         head: o.head,
         precapture: o.precapture,
+        step_batch: o.step_batch,
         dual_stream: o.dual_stream,
         ..Default::default()
     };
@@ -192,6 +196,14 @@ pub fn decode_start() -> CallFilter {
     Box::new(|c: &KernelCall<'_>| matches!(c, KernelCall::EmbedGather(a) if a.ids == 0))
 }
 
+/// The entries of a decode step's program, if `call` is its first launch.
+pub fn step_entries(call: &KernelCall<'_>) -> Option<u32> {
+    match call {
+        KernelCall::EmbedGather(a) if a.ids == 0 && a.streams != 0 => Some(a.rows.checked_div(a.entry_rows).unwrap_or(1)),
+        _ => None,
+    }
+}
+
 /// What a test makes of one draft.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Draft {
@@ -221,6 +233,29 @@ struct ScriptState {
     views: HashMap<SlotId, SpkSlotView>,
     /// Drafts rewritten, by kind `[right, wrong]`.
     rewritten: [u64; 2],
+}
+
+impl ScriptState {
+    /// What the script makes of draft `j` of the slot `ctl` drives, after K14 advanced the block:
+    /// the token at `position + 1 + j`. `None` leaves the drafter's.
+    fn draft(&mut self, ctl: &SpkStepCtl, j: usize) -> Option<(Draft, TokenId)> {
+        let script = self.slots.get_mut(&ctl.slot_id)?;
+        if j == 0 {
+            script.programs += 1;
+        }
+        let n = script.pattern.len();
+        if n == 0 {
+            return None;
+        }
+        let kind = script.pattern[(script.programs - 1) % n][j.min(1)];
+        let at = (ctl.position as usize + 1 + j).checked_sub(script.prompt_len)?;
+        let truth = *script.truth.get(at)?;
+        match kind {
+            Draft::Natural => None,
+            Draft::Right => Some((kind, truth)),
+            Draft::Wrong => Some((kind, (truth + 1) % 512)),
+        }
+    }
 }
 
 /// Rewrites the drafter's drafts right after the draft head wrote them, so a test decides how
@@ -268,38 +303,27 @@ impl DraftScript {
             match call {
                 KernelCall::SampleVerify(a) => {
                     st.ctl = a.ctl;
-                    if st.slot != 0 {
+                    let slot = st.slot;
+                    let entries = if slot == 0 { 0 } else { a.rows.checked_div(a.entry_rows).unwrap_or(1) } as u64;
+                    for e in 0..entries {
                         let (mut c, mut v) = ([0u8; SpkStepCtl::BYTES], [0u8; SpkSlotView::BYTES]);
-                        backend.read(a.ctl, &mut c).unwrap();
-                        backend.read(st.slot, &mut v).unwrap();
+                        backend.read(a.ctl + e * SpkStepCtl::BYTES as u64, &mut c).unwrap();
+                        backend.read(slot + e * SpkSlotView::BYTES as u64, &mut v).unwrap();
                         st.views.insert(SpkStepCtl::from_bytes(&c).slot_id, SpkSlotView::from_bytes(&v));
                     }
                 }
                 KernelCall::DsaIndex(a) => st.slot = a.slot,
-                // The draft head: the shortlist's argmax into `ctl.window_ids[1 + j]`.
+                // The draft head: the shortlist's argmax for each entry, into its control block's
+                // `window_ids[1 + j]`.
                 KernelCall::HeadScreen(a) if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 => {
                     let j = ((a.argmax_out - st.ctl - SpkStepCtl::window_id_offset(1)) / 4) as usize;
-                    let mut bytes = [0u8; SpkStepCtl::BYTES];
-                    backend.read(st.ctl, &mut bytes).unwrap();
-                    let ctl = SpkStepCtl::from_bytes(&bytes);
-                    let Some(script) = st.slots.get_mut(&ctl.slot_id) else { return };
-                    if j == 0 {
-                        script.programs += 1;
+                    for e in 0..a.rows as u64 {
+                        let mut bytes = [0u8; SpkStepCtl::BYTES];
+                        backend.read(st.ctl + e * SpkStepCtl::BYTES as u64, &mut bytes).unwrap();
+                        let Some((kind, token)) = st.draft(&SpkStepCtl::from_bytes(&bytes), j) else { continue };
+                        backend.write(a.argmax_out + e * a.argmax_stride as u64, &token.to_le_bytes()).unwrap();
+                        st.rewritten[(kind == Draft::Wrong) as usize] += 1;
                     }
-                    if script.pattern.is_empty() {
-                        return;
-                    }
-                    // K14 has advanced the block: draft j is the token at `position + 1 + j`.
-                    let kind = script.pattern[(script.programs - 1) % script.pattern.len()][j.min(1)];
-                    let at = (ctl.position as usize + 1 + j).checked_sub(script.prompt_len);
-                    let Some(&truth) = at.and_then(|i| script.truth.get(i)) else { return };
-                    let token = match kind {
-                        Draft::Natural => return,
-                        Draft::Right => truth,
-                        Draft::Wrong => (truth + 1) % 512,
-                    };
-                    backend.write(a.argmax_out, &token.to_le_bytes()).unwrap();
-                    st.rewritten[(kind == Draft::Wrong) as usize] += 1;
                 }
                 _ => {}
             }

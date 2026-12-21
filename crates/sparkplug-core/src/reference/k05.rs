@@ -1,7 +1,7 @@
 //! K05 `router_topk`: router scores, top-k, adaptive pruning, weights and route grouping.
 use super::common::{invalid, read_ctl, selected_rows, write_ctl, Matrix};
 use super::Mem;
-use crate::backend::SpkRouterArgs;
+use crate::backend::{entry_count, SpkRouterArgs, SpkStepCtl};
 use crate::error::BackendError;
 use crate::geometry::GroupsLayout;
 use crate::numerics::sigmoid;
@@ -63,9 +63,15 @@ pub fn router_topk(m: &mut Mem, a: &SpkRouterArgs) -> Result<(), BackendError> {
         all.push((r, routes));
     }
     if a.ctl != 0 {
-        let mut c = read_ctl(m, a.ctl)?;
-        c.active_routes += all.iter().map(|(_, rt)| rt.iter().filter(|x| x.0 >= 0).count() as u32).sum::<u32>();
-        write_ctl(m, a.ctl, &c)?;
+        let entries = entry_count(a.rows, a.entry_rows)?;
+        let window = (a.rows / entries) as usize;
+        for b in 0..entries as usize {
+            let at = a.ctl + (b * SpkStepCtl::BYTES) as u64;
+            let mut c = read_ctl(m, at)?;
+            let routes = all.iter().filter(|(r, _)| r / window == b);
+            c.active_routes += routes.map(|(_, rt)| rt.iter().filter(|x| x.0 >= 0).count() as u32).sum::<u32>();
+            write_ctl(m, at, &c)?;
+        }
     }
     if a.groups != 0 {
         write_groups(m, a.groups, e, a.rows, k, &all)?;

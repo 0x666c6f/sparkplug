@@ -71,7 +71,8 @@ impl Device {
         let name = String::from_utf8_lossy(&info.name).trim_end_matches('\0').to_string();
         // The drafter's program runs on the device (K02 PAIR, K11 packed norms and offsets), K14
         // draws, and K13 screens the head through its Q2 copy (k13_screen.cu).
-        let caps = DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: true, mtp_drafter: true, head_screen: true };
+        let caps =
+            DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: true, mtp_drafter: true, head_screen: true, step_entries: 1 };
         Ok(Device {
             rt,
             caps,

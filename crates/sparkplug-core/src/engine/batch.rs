@@ -1,133 +1,167 @@
-//! Multi-slot continuous batching policy (ADR-003 revised): which graph runs a batch of B decoding
-//! slots, and the MTP concurrency rule (K > 0 only while B ≤ 2).
+//! Multi-slot continuous batching policy (ADR-003 revised): which decoding slots share a step
+//! program, and the window that program runs.
+//!
+//! The decoding slots of a tick run in as few programs as their needs allow. A program runs one
+//! window size and one drafter for all of its entries, so an entry with fewer drafts than the
+//! others verifies its own and pads the rest; what a program computes for an entry never depends
+//! on the others.
 use smallvec::SmallVec;
 
-use crate::backend::{Dev, SpkBatchView, SPK_MAX_BATCH, SPK_MTP_MAX_BATCH};
-use crate::ids::SlotId;
+use crate::arch::Drafter;
+use crate::backend::{SPK_MAX_BATCH, SPK_MAX_ENTRIES};
+use crate::ids::RequestId;
 
 /// `--max-concurrency` default.
 pub const DEFAULT_MAX_CONCURRENCY: u32 = 8;
 /// `--max-concurrency` maximum.
 pub const MAX_CONCURRENCY: u32 = SPK_MAX_BATCH;
-/// Batch sizes with a captured step graph.
-pub const GRAPH_BATCHES: [u32; 4] = [1, 2, 4, 8];
+/// `--step-batch` default and maximum: the entries of one step program.
+pub const MAX_STEP_BATCH: u32 = SPK_MAX_ENTRIES;
 
-/// K under the MTP concurrency policy: the requested K for B ≤ 2, otherwise 0 (at B > 2 the batch
-/// already fills the step with useful rows, and drafts would multiply the rows per step by 1 + K).
-pub fn mtp_k_for_batch(requested: u8, batch: u32) -> u8 {
-    if batch <= SPK_MTP_MAX_BATCH {
-        requested
-    } else {
-        0
-    }
+/// What two slots must have in common to decode in one program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepClass {
+    /// The host samples the step, from the full head's logits.
+    pub host: bool,
+    /// The Q2 screen serves the step.
+    pub screened: bool,
+    /// The drafter runs behind the step.
+    pub speculates: bool,
+    /// The slot has room for a window of drafts and for the drafts made after it. Without it the
+    /// padding of the others' windows would write past the slot's end.
+    pub room: bool,
 }
 
-/// The smallest captured graph batch that holds `b` slots (8 for any `b > 8`; see [`graph_launches`]).
-pub fn graph_batch(b: u32) -> u32 {
-    GRAPH_BATCHES.iter().copied().find(|&g| g >= b).unwrap_or(8)
+/// A decoding slot as the plan sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepEntry {
+    pub id: RequestId,
+    pub class: StepClass,
+    /// The request's K, within what the architecture and the backend run.
+    pub k: u8,
+    /// Drafts the slot's last step left in its window.
+    pub drafts: u8,
+    /// Tokens the request may still emit, at least 1.
+    pub left: u32,
 }
 
-/// The graph launches of one batch step: one launch for `b ≤ 8`; above, launches of the B = 8 graph
-/// and one for the remainder.
-pub fn graph_launches(b: u32) -> SmallVec<[u32; 2]> {
-    let mut out = SmallVec::new();
-    let mut left = b;
-    while left > 8 {
-        out.push(8);
-        left -= 8;
-    }
-    if left > 0 {
-        out.push(graph_batch(left));
-    }
-    out
-}
-
-/// One batch step: the decoding slots in engine order and the shape they run with.
+/// One step program: its entries, in admission order, and its shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchPlan {
-    pub slot_ids: SmallVec<[SlotId; 16]>,
-    pub graph_batch: u32,
-    pub launches: SmallVec<[u32; 2]>,
-    /// K of every slot this step.
+    pub class: StepClass,
+    pub ids: SmallVec<[RequestId; 8]>,
+    /// The drafts each entry verifies, at most `k`.
+    pub drafts: SmallVec<[u8; 8]>,
+    /// The program's windows have `1 + k` rows.
     pub k: u8,
+    /// What the drafter does once the rows are sampled.
+    pub drafter: Drafter,
 }
 
 impl BatchPlan {
-    /// `requested_k`: the largest K any decoding request asks for; `supported_k`: what the
-    /// architecture and the backend can run (0 without a drafter program).
-    pub fn new(slot_ids: &[SlotId], requested_k: u8, supported_k: u8) -> BatchPlan {
-        let b = slot_ids.len() as u32;
+    fn of(class: StepClass, entries: &[&StepEntry]) -> BatchPlan {
+        // An entry verifies the drafts at hand, unless the slot has no room for a window or the
+        // request fewer tokens left than a window emits.
+        let verifies = |e: &StepEntry| if class.room { e.drafts.min(e.k).min(bounded(e.left - 1)) } else { 0 };
+        // Drafts for the next step are worth making if that step can verify any: it emits at
+        // least one token itself.
+        let usable = entries.iter().map(|e| e.k.min(bounded(e.left.saturating_sub(2)))).max().unwrap_or(0);
+        let drafts: SmallVec<[u8; 8]> = entries.iter().map(|e| verifies(e)).collect();
         BatchPlan {
-            slot_ids: slot_ids.iter().copied().collect(),
-            graph_batch: graph_batch(b.max(1)),
-            launches: graph_launches(b),
-            k: mtp_k_for_batch(requested_k.min(supported_k), b),
+            class,
+            ids: entries.iter().map(|e| e.id).collect(),
+            k: drafts.iter().copied().max().unwrap_or(0),
+            drafts,
+            drafter: match class.speculates {
+                false => Drafter::Off,
+                true if class.room && usable > 0 => Drafter::Draft(usable),
+                // The KV rows that keep the drafter's context whole.
+                true => Drafter::Track,
+            },
         }
     }
 
-    pub fn batch_size(&self) -> u32 {
-        self.slot_ids.len() as u32
+    pub fn entries(&self) -> usize {
+        self.ids.len()
     }
 
-    /// B = 1 runs the dedicated single-slot path: one full-step graph, `ctl->batch == NULL`.
-    pub fn is_fast_path(&self) -> bool {
-        self.slot_ids.len() == 1
+    /// Rows of each entry's window.
+    pub fn window(&self) -> usize {
+        1 + self.k as usize
     }
+}
 
-    /// The batch view the kernels read for this step (B > 1).
-    pub fn view(&self, ctls: Dev, slot_table: Dev, staging: Dev) -> SpkBatchView {
-        let mut v = SpkBatchView {
-            batch_size: self.batch_size(),
-            graph_batch: self.graph_batch,
-            k_drafts: self.k as u32,
-            ctls,
-            slot_table,
-            staging,
-            ..Default::default()
-        };
-        for (i, &s) in self.slot_ids.iter().take(16).enumerate() {
-            v.slot_ids[i] = s;
+fn bounded(n: u32) -> u8 {
+    n.min(u8::MAX as u32) as u8
+}
+
+/// The programs of one tick: the decoding slots grouped by class in admission order, at most
+/// `max_entries` to a program.
+pub fn plan_steps(decoding: &[StepEntry], max_entries: usize) -> SmallVec<[BatchPlan; 2]> {
+    type Group<'a> = SmallVec<[&'a StepEntry; 8]>;
+    let mut groups: SmallVec<[(StepClass, Group<'_>); 2]> = SmallVec::new();
+    for e in decoding {
+        match groups.iter_mut().find(|(class, g)| *class == e.class && g.len() < max_entries.max(1)) {
+            Some((_, g)) => g.push(e),
+            None => groups.push((e.class, SmallVec::from_slice(&[e]))),
         }
-        v
     }
+    groups.iter().map(|(class, g)| BatchPlan::of(*class, g)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn mtp_runs_only_up_to_two_slots() {
-        assert_eq!(mtp_k_for_batch(2, 1), 2);
-        assert_eq!(mtp_k_for_batch(2, 2), 2);
-        assert_eq!(mtp_k_for_batch(2, 3), 0);
-        assert_eq!(mtp_k_for_batch(1, 8), 0);
-        assert_eq!(mtp_k_for_batch(0, 1), 0);
+    const SCREENED: StepClass = StepClass { host: false, screened: true, speculates: true, room: true };
+
+    fn entry(id: u64, k: u8, drafts: u8, left: u32) -> StepEntry {
+        StepEntry { id: RequestId(id), class: SCREENED, k, drafts, left }
     }
 
     #[test]
-    fn batches_round_up_to_a_captured_graph() {
-        let got: Vec<u32> = (1..=8).map(graph_batch).collect();
-        assert_eq!(got, vec![1, 2, 4, 4, 8, 8, 8, 8]);
-        assert_eq!(graph_launches(1).to_vec(), vec![1]);
-        assert_eq!(graph_launches(5).to_vec(), vec![8]);
-        assert_eq!(graph_launches(11).to_vec(), vec![8, 4]);
-        assert_eq!(graph_launches(16).to_vec(), vec![8, 8]);
-        assert!(graph_launches(0).is_empty());
+    fn slots_of_one_class_share_a_program() {
+        let e: Vec<StepEntry> = (0..5).map(|i| entry(i, 2, 2, 100)).collect();
+        let p = plan_steps(&e, 8);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].entries(), p[0].k, p[0].window(), p[0].drafter), (5, 2, 3, Drafter::Draft(2)));
+        assert_eq!(p[0].drafts[..], [2; 5]);
+        let sizes = |max| plan_steps(&e, max).iter().map(|p| p.entries()).collect::<Vec<_>>();
+        assert_eq!((sizes(4), sizes(1), sizes(0)), (vec![4, 1], vec![1; 5], vec![1; 5]));
+        assert!(plan_steps(&[], 8).is_empty());
+        assert_eq!((DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH), (8, 16, 8));
     }
 
     #[test]
-    fn a_plan_carries_the_real_slot_ids() {
-        let p = BatchPlan::new(&[3, 1, 6], 2, 2);
-        assert_eq!((p.batch_size(), p.graph_batch, p.k, p.is_fast_path()), (3, 4, 0, false));
-        let v = p.view(0x100, 0x200, 0x300);
-        assert_eq!(&v.slot_ids[..4], &[3, 1, 6, 0]);
-        assert_eq!((v.batch_size, v.graph_batch, v.k_drafts, v.ctls), (3, 4, 0, 0x100));
-        let one = BatchPlan::new(&[5], 2, 2);
-        assert!(one.is_fast_path());
-        assert_eq!((one.k, one.slot_ids[0]), (2, 5), "B = 1 keeps MTP and its own slot id");
-        assert_eq!(BatchPlan::new(&[5], 2, 0).k, 0, "a backend without the drafter's program runs K = 0");
-        assert_eq!(DEFAULT_MAX_CONCURRENCY, 8);
-        assert_eq!(MAX_CONCURRENCY, 16);
+    fn an_entry_verifies_its_own_drafts_and_pads_the_rest() {
+        // No drafts yet, one draft, two, and two of which the budget admits one, or none.
+        let p = &plan_steps(&[entry(0, 2, 0, 50), entry(1, 2, 1, 50), entry(2, 2, 2, 50), entry(3, 2, 2, 2), entry(4, 2, 2, 1)], 8)[0];
+        assert_eq!((p.k, &p.drafts[..]), (2, &[0, 1, 2, 1, 0][..]));
+        // K is the request's.
+        let p = &plan_steps(&[entry(0, 1, 2, 50), entry(1, 1, 0, 50)], 8)[0];
+        assert_eq!((p.k, p.drafter), (1, Drafter::Draft(1)));
+    }
+
+    #[test]
+    fn the_drafter_makes_what_the_next_step_can_verify() {
+        let drafter = |left: &[u32]| {
+            let e: Vec<StepEntry> = left.iter().enumerate().map(|(i, &l)| entry(i as u64, 2, 0, l)).collect();
+            plan_steps(&e, 8)[0].drafter
+        };
+        assert_eq!([drafter(&[4]), drafter(&[3]), drafter(&[2]), drafter(&[1])], [Drafter::Draft(2), Drafter::Draft(1), Drafter::Track, Drafter::Track]);
+        assert_eq!(drafter(&[1, 3, 2]), Drafter::Draft(1), "the entry that can use the most decides");
+    }
+
+    #[test]
+    fn slots_that_need_different_programs_do_not_share_one() {
+        let other = |id, class| StepEntry { class, ..entry(id, 2, 2, 50) };
+        let full = StepClass { room: false, ..SCREENED };
+        let host = StepClass { host: true, screened: false, ..SCREENED };
+        let plain = StepClass { speculates: false, ..SCREENED };
+        let p = plan_steps(&[entry(0, 2, 2, 50), other(1, full), other(2, host), entry(3, 2, 1, 50), other(4, plain)], 8);
+        let ids: Vec<Vec<u64>> = p.iter().map(|p| p.ids.iter().map(|i| i.0).collect()).collect();
+        assert_eq!(ids, [vec![0, 3], vec![1], vec![2], vec![4]]);
+        assert_eq!((p[1].k, p[1].drafter), (0, Drafter::Track), "no room for a window: one row, and the drafter keeps its context");
+        assert_eq!(p[3].drafter, Drafter::Off);
     }
 }

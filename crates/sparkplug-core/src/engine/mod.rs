@@ -2,9 +2,8 @@
 //!
 //! One OS thread owns the backend, the state pool and the bound architecture; the bounded FIFO
 //! queue is its command channel. Up to `min(max_concurrency, slots)` requests are active at once,
-//! each in its own slot, advanced one unit (a prefill pass, or a decode step) per engine tick —
-//! multi-slot continuous batching (ADR-003 revised). With one active request the loop is the
-//! dedicated B = 1 fast path. There is no lock around the model.
+//! each in its own slot; the decoding ones advance together, up to `step_batch` slots to a step
+//! program — multi-slot continuous batching (ADR-003 revised). There is no lock around the model.
 pub mod batch;
 mod fifo;
 mod metrics;
@@ -17,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use batch::{BatchPlan, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY};
+pub use batch::{DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::DEFAULT_PREFILL_CHUNK_ROWS;
 pub use request::*;
@@ -108,6 +107,9 @@ pub struct EngineConfig {
     pub default_k: u8,
     /// Requests active at once (`--max-concurrency`, 1 ..= 16, default 8), bounded by the slots.
     pub max_concurrency: u32,
+    /// The most decoding slots one step program advances (`--step-batch`, 1 ..= 8, default 8); 1
+    /// runs a program per slot. The tokens are the same either way.
+    pub step_batch: u32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
     pub precapture: Precapture,
@@ -134,6 +136,7 @@ impl Default for EngineConfig {
             max_context: 131_072,
             default_k: 2,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            step_batch: MAX_STEP_BATCH,
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             precapture: Precapture::Default,
@@ -242,6 +245,9 @@ impl Engine {
         }
         if cfg.max_concurrency == 0 || cfg.max_concurrency > MAX_CONCURRENCY {
             return Err(EngineError::Config(format!("max_concurrency must be in 1..={MAX_CONCURRENCY}")));
+        }
+        if cfg.step_batch == 0 || cfg.step_batch > MAX_STEP_BATCH {
+            return Err(EngineError::Config(format!("step_batch must be in 1..={MAX_STEP_BATCH}")));
         }
         if parts.weights.arch_id() != parts.arch.id() {
             return Err(EngineError::Config(format!("artifact is for {}, architecture is {}", parts.weights.arch_id().name(), parts.arch.id().name())));

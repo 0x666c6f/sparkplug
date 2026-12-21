@@ -11,7 +11,6 @@ use std::mem::offset_of;
 
 use sparkplug_core::arch::{HeadMode, StepPart};
 use sparkplug_core::backend::*;
-use sparkplug_core::engine::batch::graph_batch;
 use sparkplug_core::engine::Precapture;
 use sparkplug_core::error::{ArchError, BackendError};
 use sparkplug_core::sampler::verify_commit;
@@ -21,6 +20,7 @@ use super::*;
 use crate::levers::Levers;
 use crate::step_graph::control::StepControl;
 use crate::step_graph::glue::{SpkSgRecord, SPK_NO_DRAFT};
+use crate::step_graph::key::graph_batch;
 use crate::step_graph::reference::RefM2;
 
 const V: u32 = 16;
@@ -94,7 +94,7 @@ impl Toy {
 
     fn trunk(&self, key: &GraphKey, ctl: Dev, b: &EntryBufs, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let rows = key.rows();
-        let embed = SpkEmbedGatherArgs { ctl, ids: 0, table: self.table, streams: 0, plain: b.plain, rows, d_model: V };
+        let embed = SpkEmbedGatherArgs { ctl, ids: 0, table: self.table, streams: 0, plain: b.plain, rows, d_model: V, ..Default::default() };
         sink.launch(&KernelCall::EmbedGather(&embed))?;
         let head = SpkLinearArgs { w: self.head, x: b.plain, y: b.logits, epilogue: SPK_EPI_F32, rows, ..Default::default() };
         sink.launch(&KernelCall::LinearDecode(&head))?;
@@ -121,7 +121,7 @@ impl Toy {
         let drafts = ctl + offset_of!(SpkStepCtl, next_drafts) as u64;
         for i in 0..key.k as u64 {
             let ids = if i == 0 { 0 } else { b.raw + 4 * (i - 1) };
-            let embed = SpkEmbedGatherArgs { ctl, ids, table: self.table, streams: 0, plain: b.dplain, rows: 1, d_model: V };
+            let embed = SpkEmbedGatherArgs { ctl, ids, table: self.table, streams: 0, plain: b.dplain, rows: 1, d_model: V, ..Default::default() };
             sink.launch(&KernelCall::EmbedGather(&embed))?;
             let head = SpkHeadArgs { head: self.dhead, x: b.dplain, logits: b.dlogits, ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX, rows: 1, ..Default::default() };
             sink.launch(&KernelCall::HeadScreen(&SpkHeadArgs { argmax_out: b.raw + 4 * i, ..head }))?;

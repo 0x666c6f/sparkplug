@@ -40,13 +40,13 @@ fn k01_copies_the_embedding_row_into_all_three_streams() {
     let ctl = ctl_buf(&mut b, &c);
     let streams = buf(&mut b, 3 * 4 * 2);
     let plain = buf(&mut b, 8);
-    b.launch(&KernelCall::EmbedGather(&SpkEmbedGatherArgs { ctl, ids: 0, table: t, streams, plain, rows: 1, d_model: 4 })).unwrap();
+    b.launch(&KernelCall::EmbedGather(&SpkEmbedGatherArgs { ctl, ids: 0, table: t, streams, plain, rows: 1, d_model: 4, ..Default::default() })).unwrap();
     assert_eq!(b.mem().bf16(streams, 12).unwrap(), vec![8., 9., 10., 11., 8., 9., 10., 11., 8., 9., 10., 11.]);
     assert_eq!(b.mem().bf16(plain, 4).unwrap(), vec![8., 9., 10., 11.]);
     // Out-of-vocabulary ids are rejected, not read out of bounds.
     let ids = buf(&mut b, 4);
     b.mem_mut().put_u32(ids, &[3]).unwrap();
-    assert!(b.launch(&KernelCall::EmbedGather(&SpkEmbedGatherArgs { ctl, ids, table: t, streams, plain, rows: 1, d_model: 4 })).is_err());
+    assert!(b.launch(&KernelCall::EmbedGather(&SpkEmbedGatherArgs { ctl, ids, table: t, streams, plain, rows: 1, d_model: 4, ..Default::default() })).is_err());
 }
 
 #[test]
@@ -630,7 +630,8 @@ fn k01_gathers_the_commit_row_of_scratch_rows() {
     let rows = bf16_weight(&mut b, 3, 4, &(0..12).map(|i| i as f32).collect::<Vec<_>>());
     let ctl = ctl_buf(&mut b, &SpkStepCtl { commit_row: 2, ..Default::default() });
     let out = buf(&mut b, 8);
-    let a = SpkEmbedGatherArgs { ctl, ids: ctl + SpkStepCtl::COMMIT_ROW_OFFSET, table: rows, streams: 0, plain: out, rows: 1, d_model: 4 };
+    let a =
+        SpkEmbedGatherArgs { ctl, ids: ctl + SpkStepCtl::COMMIT_ROW_OFFSET, table: rows, streams: 0, plain: out, rows: 1, d_model: 4, ..Default::default() };
     b.launch(&KernelCall::EmbedGather(&a)).unwrap();
     assert_eq!(b.mem().bf16(out, 4).unwrap(), vec![8., 9., 10., 11.]);
     // A draft pass reads its token the same way, from the window the draft head wrote into.
@@ -777,4 +778,257 @@ fn k14_samples_a_window_then_verifies_it_in_a_later_launch() {
     assert_eq!((c.n_acc, c.n_emit, c.position, c.ring_base, &c.emit_ids[..3]), (2, 3, 23, 2, &[1u32, 2, 2][..]));
     // A window and its drafts have to agree.
     assert!(b.launch(&KernelCall::SampleVerify(&SpkSampleArgs { ops: SPK_SV_VERIFY, rows: 2, ..a })).is_err());
+}
+
+/// The control blocks of a step program's entries, one after the other.
+fn ctl_bufs(b: &mut ReferenceBackend, c: &[SpkStepCtl]) -> Dev {
+    let d = b.alloc((c.len() * SpkStepCtl::BYTES) as u64, MemClass::Control).unwrap().dev;
+    b.write(d, &c.iter().flat_map(|c| c.to_bytes()).collect::<Vec<u8>>()).unwrap();
+    d
+}
+fn read_ctl_of(b: &ReferenceBackend, d: Dev, entry: usize) -> SpkStepCtl {
+    read_ctl(b, d + (entry * SpkStepCtl::BYTES) as u64)
+}
+
+#[test]
+fn batched_k01_reads_the_window_and_the_fields_of_each_entry() {
+    let mut b = ReferenceBackend::new();
+    let table = bf16_weight(&mut b, 6, 2, &(0..12).map(|i| i as f32).collect::<Vec<_>>());
+    let entry = |window: [u32; 2], commit_row| SpkStepCtl { window_ids: [window[0], window[1], 0, 0, 0, 0, 0, 0], commit_row, ..Default::default() };
+    let ctl = ctl_bufs(&mut b, &[entry([5, 0], 1), entry([3, 4], 0), entry([1, 2], 1)]);
+    let out = buf(&mut b, 6 * 4);
+    let a = SpkEmbedGatherArgs { ctl, table, plain: out, rows: 6, d_model: 2, entry_rows: 2, ..Default::default() };
+    b.launch(&KernelCall::EmbedGather(&a)).unwrap();
+    assert_eq!(b.mem().bf16(out, 12).unwrap(), vec![10., 11., 0., 1., 6., 7., 8., 9., 2., 3., 4., 5.]);
+    // One field of every block, and a row of each entry's window among the rows of the program:
+    // commit rows 1, 0 and 1 of windows of two are rows 1, 2 and 5.
+    let ids = SpkEmbedGatherArgs { ids: ctl + SpkStepCtl::COMMIT_ROW_OFFSET, ids_stride: SpkStepCtl::BYTES as u32, id_step: 2, rows: 3, entry_rows: 0, ..a };
+    b.launch(&KernelCall::EmbedGather(&ids)).unwrap();
+    assert_eq!(b.mem().bf16(out, 6).unwrap(), vec![2., 3., 4., 5., 10., 11.]);
+    // Rows that are not whole entries.
+    assert!(b.launch(&KernelCall::EmbedGather(&SpkEmbedGatherArgs { rows: 5, ..a })).is_err());
+}
+
+#[test]
+fn batched_k05_counts_each_entrys_routes_and_groups_all_rows() {
+    let mut b = ReferenceBackend::new();
+    // Four rows over 4 experts, top 2. Pruned at a mass of 0.5, a row keeps its second route
+    // only when the first one has less than half of the two.
+    let (sure, torn) = ([4.0f32, -1.0, -4.0, -4.0], [-4.0f32, 1.0, 1.1, -4.0]);
+    let logits_in = f32_buf(&mut b, &[sure, sure, torn, sure].concat());
+    let bias = f32_buf(&mut b, &[0.0; 4]);
+    let (ids, weights) = (buf(&mut b, 32), buf(&mut b, 32));
+    let groups = buf(&mut b, GroupsLayout::new(4, 4, 2).bytes());
+    let ctl = ctl_bufs(&mut b, &[SpkStepCtl { active_routes: 10, ..Default::default() }, SpkStepCtl::default()]);
+    let a = SpkRouterArgs {
+        gate: SpkWeight { n: 4, ..Default::default() },
+        bias,
+        logits_in,
+        ids,
+        weights,
+        groups,
+        ctl,
+        routed_scale: 1.0,
+        cum_mass: 0.55,
+        top_k: 2,
+        min_k: 1,
+        prune: 1,
+        rows: 4,
+        entry_rows: 2,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::RouterTopk(&a)).unwrap();
+    assert_eq!(b.mem().i32s(ids, 8).unwrap(), vec![0, -1, 0, -1, 2, 1, 0, -1]);
+    assert_eq!((read_ctl_of(&b, ctl, 0).active_routes, read_ctl_of(&b, ctl, 1).active_routes), (10 + 2, 3));
+    let g = k05::read_groups(b.mem(), groups, 4, 4, 2).unwrap();
+    assert_eq!(g.iter().map(|x| (x.0, x.1.len())).collect::<Vec<_>>(), vec![(0, 3), (1, 1), (2, 1)], "expert 0 serves rows of both entries");
+}
+
+#[test]
+fn batched_k13_and_k14_keep_each_entrys_candidates_flags_and_commit() {
+    let mut b = ReferenceBackend::new();
+    // Two entries of two rows. The approximate logit of row r is `offsets[r] · Σx`: the rows of
+    // the second entry sum to 2 and 0, so their candidates are fewer and all.
+    let sums = [1.0f32, 1.0, 2.0, 0.0];
+    let x = bf16_buf(&mut b, &sums.iter().flat_map(|s| [s / 64.0; 64]).collect::<Vec<_>>());
+    let offsets: [f32; 16] = std::array::from_fn(|r| -(r as f32));
+    let (q2_codes, q2_params) = q2_constant_rows(&mut b, &offsets);
+    let head = bf16_weight(&mut b, 16, 64, &(0..16).flat_map(|r| vec![r as f32; 64]).collect::<Vec<_>>());
+    let cap = 8u32;
+    let (cand_ids, cand_logits) = (buf(&mut b, 4 * cap as u64 * 4), buf(&mut b, 4 * cap as u64 * 4));
+    let window = |ids: [u32; 2], k_drafts, position| SpkStepCtl {
+        window_ids: [ids[0], ids[1], 0, 0, 0, 0, 0, 0],
+        k_drafts,
+        position,
+        context_len: position,
+        rows: 2,
+        ..Default::default()
+    };
+    // The first entry drafted the token its row 0 samples; the second has no draft, and its last
+    // row is padding.
+    let ctl = ctl_bufs(&mut b, &[window([9, 2], 1, 40), window([9, 1], 0, 70)]);
+    let a = SpkHeadArgs {
+        head,
+        q2_codes,
+        q2_params,
+        x,
+        cand_ids,
+        cand_logits,
+        ctl,
+        margin: 2.5,
+        ops: SPK_HEAD_SCREEN | SPK_HEAD_RESCORE,
+        rows: 4,
+        cap,
+        entry_rows: 2,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::HeadScreen(&a)).unwrap();
+    let (first, second) = (read_ctl_of(&b, ctl, 0), read_ctl_of(&b, ctl, 1));
+    assert_eq!((&first.cand_count[..2], first.flags_out & CTL_SCREEN_OVERFLOW), (&[3, 3][..], 0));
+    assert_eq!((&second.cand_count[..2], second.flags_out & CTL_SCREEN_OVERFLOW), (&[2, cap][..], CTL_SCREEN_OVERFLOW), "a row of zeros keeps all 16");
+    let sampled = buf(&mut b, 16);
+    let s = SpkSampleArgs {
+        ctl,
+        cand_ids,
+        cand_logits,
+        sampled,
+        ops: SPK_SV_SAMPLE | SPK_SV_VERIFY,
+        rows: 4,
+        cap,
+        vocab: 16,
+        ring_entries: 4,
+        entry_rows: 2,
+        ..Default::default()
+    };
+    b.launch(&KernelCall::SampleVerify(&s)).unwrap();
+    let (first, second) = (read_ctl_of(&b, ctl, 0), read_ctl_of(&b, ctl, 1));
+    assert_eq!((first.n_emit, first.n_acc, first.position, first.commit_row, &first.emit_ids[..2]), (2, 1, 42, 1, &[2u32, 2][..]));
+    assert_eq!((second.n_emit, second.n_acc, second.position, second.commit_row, second.emit_ids[0]), (1, 0, 71, 0, 1));
+    // The draft head: one row per entry, each draft into its own block's window.
+    let shortlist = buf(&mut b, 64);
+    b.mem_mut().put_u32(shortlist, &(100..116).collect::<Vec<u32>>()).unwrap();
+    let falling = bf16_weight(&mut b, 16, 64, &(0..16).flat_map(|r| vec![-(r as f32); 64]).collect::<Vec<_>>());
+    for (head, want) in [(head, 115), (falling, 100)] {
+        let d = SpkHeadArgs {
+            head,
+            x,
+            shortlist,
+            argmax_out: ctl + SpkStepCtl::window_id_offset(1),
+            argmax_stride: SpkStepCtl::BYTES as u32,
+            ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX,
+            rows: 2,
+            entry_rows: 1,
+            ..Default::default()
+        };
+        b.launch(&KernelCall::HeadScreen(&d)).unwrap();
+        assert_eq!((read_ctl_of(&b, ctl, 0).window_ids[1], read_ctl_of(&b, ctl, 1).window_ids[1]), (want, want));
+    }
+}
+
+/// What a batched call of the per-entry families is defined as: entry b's call takes control
+/// block b, slot record b and rows `[b · E, (b + 1) · E)` of every array; a null pointer stays
+/// null, and scratch without rows (`scores`, `parts`) is every entry's in turn.
+#[test]
+fn a_batched_call_is_the_calls_of_its_entries() {
+    let (e, b) = (3u64, 2u64);
+    let split = |c: KernelCall<'_>| {
+        let calls = c.split_entries().expect("a per-entry family");
+        assert_eq!(calls.len(), 4);
+        calls[b as usize]
+    };
+    let (ctl, slot) = (0x1000 + b * 512, 0x9000 + b * 288);
+    let g = GdpGeom { heads: 2, key_dim: 16, value_dim: 8, householder: 3 };
+    let gdp = SpkGdpDecodeArgs {
+        u: 1 << 20,
+        x: 2 << 20,
+        out: 3 << 20,
+        ctl: 0x1000,
+        slot: 0x9000,
+        ring_offset: 77,
+        rows: 12,
+        entry_rows: 3,
+        heads: g.heads,
+        key_dim: g.key_dim,
+        value_dim: g.value_dim,
+        householder: g.householder,
+        d_model: 32,
+        ..Default::default()
+    };
+    let OwnedCall::GdpDecode(a) = split(KernelCall::GdpDecode(&gdp)) else { panic!() };
+    let width = (g.conv_channels() + g.o_dim()) as u64;
+    assert_eq!((a.u, a.x, a.out), ((1 << 20) + b * e * width * 2, (2 << 20) + b * e * 64, (3 << 20) + b * e * g.o_dim() as u64 * 2));
+    assert_eq!((a.ctl, a.slot, a.rows, a.entry_rows, a.records, a.ring_offset), (ctl, slot, 3, 0, 0, 77));
+    let dsa = SpkDsaIndexArgs {
+        qkv: 1 << 20,
+        x: 2 << 20,
+        q_idx: 3 << 20,
+        wk_wp: SpkWeight { k: 8, ..Default::default() },
+        head_w: 4 << 20,
+        x_ln: 5 << 20,
+        sel: 6 << 20,
+        scores: 7 << 20,
+        ctl: 0x1000,
+        slot: 0x9000,
+        rows: 12,
+        entry_rows: 3,
+        topk: 5,
+        q_heads: 2,
+        head_dim: 32,
+        idx_heads: 2,
+        idx_dim: 16,
+        ..Default::default()
+    };
+    let OwnedCall::DsaIndex(a) = split(KernelCall::DsaIndex(&dsa)) else { panic!() };
+    let row = b * e;
+    assert_eq!((a.qkv, a.x, a.q_idx), ((1 << 20) + row * 256, (2 << 20) + row * 16, (3 << 20) + row * 64));
+    assert_eq!((a.head_w, a.x_ln, a.sel, a.scores), ((4 << 20) + row * 8, (5 << 20) + row * 16, (6 << 20) + row * 20, 7 << 20));
+    assert_eq!((a.ctl, a.slot, a.rows, a.entry_rows), (ctl, slot, 3, 0));
+    let smqa = SpkSmqaArgs {
+        qkv: 1 << 20,
+        sel: 2 << 20,
+        out: 3 << 20,
+        parts: 4 << 20,
+        slot: 0x9000,
+        rows: 12,
+        entry_rows: 3,
+        heads: 2,
+        head_dim: 32,
+        topk: 5,
+        ..Default::default()
+    };
+    let OwnedCall::SmqaAttend(a) = split(KernelCall::SmqaAttend(&smqa)) else { panic!() };
+    assert_eq!((a.qkv, a.sel, a.out, a.parts), ((1 << 20) + row * 256, (2 << 20) + row * 20, (3 << 20) + row * 128, 4 << 20));
+    assert_eq!((a.ctl, a.slot, a.rows, a.entry_rows), (0, slot, 3, 0));
+    let mut head = SpkHeadArgs {
+        head: SpkWeight { n: 160, k: 64, ..Default::default() },
+        x: 1 << 20,
+        logits: 2 << 20,
+        approx: 3 << 20,
+        cand_ids: 4 << 20,
+        cand_logits: 5 << 20,
+        argmax_out: 0x1000 + 40,
+        argmax_stride: 512,
+        ctl: 0x1000,
+        ops: SPK_HEAD_SCREEN,
+        rows: 12,
+        entry_rows: 3,
+        cap: 7,
+        ..Default::default()
+    };
+    let OwnedCall::HeadScreen(a) = split(KernelCall::HeadScreen(&head)) else { panic!() };
+    assert_eq!((a.x, a.logits, a.approx), ((1 << 20) + row * 128, (2 << 20) + row * 640, (3 << 20) + row * 640));
+    assert_eq!((a.cand_ids, a.cand_logits, a.argmax_out), ((4 << 20) + row * 28, (5 << 20) + row * 28, 0x1000 + 40 + row * 512));
+    assert_eq!((a.ctl, a.rows, a.entry_rows), (ctl, 3, 0));
+    // The draft head's screen keeps its block maxima behind each row of approximate logits.
+    head.reserved = SPK_M2_HEAD_DRAFT;
+    let OwnedCall::HeadScreen(a) = split(KernelCall::HeadScreen(&head)) else { panic!() };
+    assert_eq!(a.approx, (3 << 20) + row * (640 + 256));
+    let sample =
+        SpkSampleArgs { ctl: 0x1000, cand_ids: 1 << 20, logits: 2 << 20, sampled: 3 << 20, rows: 12, entry_rows: 3, cap: 7, vocab: 160, ..Default::default() };
+    let OwnedCall::SampleVerify(a) = split(KernelCall::SampleVerify(&sample)) else { panic!() };
+    assert_eq!((a.cand_ids, a.cand_logits, a.logits, a.sampled), ((1 << 20) + row * 28, 0, (2 << 20) + row * 640, (3 << 20) + row * 4));
+    assert_eq!((a.ctl, a.rows, a.entry_rows), (ctl, 3, 0));
+    // One entry, and the families whose rows are independent, are not split.
+    assert!(KernelCall::SampleVerify(&SpkSampleArgs { entry_rows: 0, ..sample }).split_entries().is_none());
+    assert!(KernelCall::EmbedGather(&SpkEmbedGatherArgs { rows: 12, entry_rows: 3, ..Default::default() }).split_entries().is_none());
 }

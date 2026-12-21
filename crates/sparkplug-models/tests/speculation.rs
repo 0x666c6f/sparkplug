@@ -398,8 +398,8 @@ fn timings(ev: &[Event]) -> sparkplug_core::engine::Timings {
     }
 }
 
-/// X-13: two requests speculate side by side in two slots (the MTP concurrency policy keeps K
-/// while B ≤ 2); each emits what it emits alone at K = 0, with its own drafts and windows.
+/// X-13: two requests speculate side by side in two slots, in one program; each emits what it
+/// emits alone at K = 0, with its own drafts and windows.
 #[test]
 fn x13_two_slots_speculate_side_by_side() {
     let base = k0();
@@ -427,11 +427,10 @@ fn x13_two_slots_speculate_side_by_side() {
     assert_eq!((r.pool.history(0), r.pool.history(1)), ([pa, ta[..27].to_vec()].concat(), [pb, tb[..27].to_vec()].concat()));
 }
 
-/// X-14: beyond two decoding slots the windows are single rows (K = 0 at B > 2), and the drafter
-/// only keeps its context: when the batch shrinks, speculation resumes from KV rows that are
-/// those of a prefill of each conversation.
+/// X-14: K is the request's, whatever the number of decoding slots: three speculate as one
+/// would, and the KV rows each leaves are those of a prefill of its conversation.
 #[test]
-fn x14_beyond_two_slots_the_drafter_only_keeps_its_context() {
+fn x14_every_batch_size_speculates() {
     let base = k0();
     let prompts = [long_prompt(&base, 70), base.prompt("a completely different second request about foxes"), long_prompt(&base, 33)];
     let budgets = [40u32, 40, 8];
@@ -442,7 +441,8 @@ fn x14_beyond_two_slots_the_drafter_only_keeps_its_context() {
         script.set_slot(i as u32, prompts[i].len(), &truths[i], ALL_RIGHT);
     }
     // The first request is held in its prefill until the other two are queued: it samples its
-    // first token while they prefill, and from the third tick on three slots decode.
+    // first token while they prefill, and from the third tick on three slots decode until the
+    // third request ends.
     let ga = r.engine.submit(fixed(&prompts[0], budgets[0])).unwrap();
     r.gate.wait_paused();
     let gb = r.engine.submit(fixed(&prompts[1], budgets[1])).unwrap();
@@ -454,14 +454,12 @@ fn x14_beyond_two_slots_the_drafter_only_keeps_its_context() {
         assert_eq!(emitted_tokens(&evs[i]), truths[i], "request {i}");
         assert_eq!(timings(&evs[i]).max_batch, 3);
     }
-    // The third request decoded among three all along: one token per step.
-    assert_eq!(token_events(&evs[2]), vec![1; 8]);
-    // The first: its first token alone, single rows while three decoded (eight ticks) and for
-    // the step that drafts again, then windows of three up to the last token.
-    assert_eq!(token_events(&evs[0]), [vec![1; 10], vec![3; 10]].concat());
-    assert_eq!(token_events(&evs[1]), [vec![1; 9], vec![3; 10], vec![1]].concat());
-    // The drafter's rows of every slot — windows, single rows that only tracked, and all — are
-    // those one prefill of the conversation writes.
+    // Their drafts are all right: after the first token, windows of three up to the last token.
+    for ev in &evs[..2] {
+        assert_eq!(token_events(ev), [vec![1], vec![3; 13]].concat());
+    }
+    assert_eq!(token_events(&evs[2]), vec![1, 3, 3, 1], "its budget bounds the last window");
+    // The drafter's rows of every slot are those one prefill of the conversation writes.
     for i in 0..3 {
         let conversation = [prompts[i].clone(), truths[i].clone()].concat();
         let n = (conversation.len() - 1) as Position;

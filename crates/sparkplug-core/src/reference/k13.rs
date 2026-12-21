@@ -34,7 +34,7 @@ pub fn head(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
                     }
                 }
                 let id = shortlist.as_ref().map_or(best as u32, |s| s[best]);
-                m.put_u32(a.argmax_out + (r * 4) as u64, &[id])?;
+                m.put_u32(a.argmax_out + r as u64 * stride_or_4(a.argmax_stride), &[id])?;
             }
         }
     }
@@ -110,7 +110,7 @@ pub fn head(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
 pub const DRAFT_SCREEN_ROWS: u32 = 4;
 /// Blocks of the device's screen kernel, and floats of kernel scratch after each row of `approx`
 /// (`SPK_M2_SCREEN_BLOCKS`): row `r` of `approx` starts at `r · (v + DRAFT_SCREEN_BLOCKS)`.
-pub const DRAFT_SCREEN_BLOCKS: u32 = 64;
+pub const DRAFT_SCREEN_BLOCKS: u32 = SPK_M2_SCREEN_BLOCKS;
 /// Margin levels of the rule (`SPK_M2_SCREEN_LEVELS`).
 pub const DRAFT_SCREEN_LEVELS: usize = 6;
 /// Largest candidate cap (`SPK_M2_SCREEN_CAP`).
@@ -230,7 +230,7 @@ pub fn draft_screen(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
             ids.push(SPK_NO_DRAFT);
         }
         m.put_u32(a.cand_ids + (r * cap * 4) as u64, &ids)?;
-        m.put_u32(a.argmax_out + (r * 4) as u64, &[token])?;
+        m.put_u32(a.argmax_out + r as u64 * stride_or_4(a.argmax_stride), &[token])?;
     }
     if fault && a.ctl != 0 {
         let mut ctl = read_ctl(m, a.ctl)?;

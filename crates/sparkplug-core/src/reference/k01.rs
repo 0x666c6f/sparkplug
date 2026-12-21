@@ -1,7 +1,7 @@
 //! K01 `embed_gather`: token ids → embedding rows → the initial wide residual.
 use super::common::{invalid, read_ctl};
 use super::Mem;
-use crate::backend::SpkEmbedGatherArgs;
+use crate::backend::{entry_count, stride_or_4, SpkEmbedGatherArgs, SpkStepCtl};
 use crate::error::BackendError;
 use crate::weights::TensorFormat;
 
@@ -11,12 +11,19 @@ pub fn embed_gather(m: &mut Mem, a: &SpkEmbedGatherArgs) -> Result<(), BackendEr
         return invalid("embedding table must be RAW_BF16 [V, d_model]");
     }
     let ids: Vec<u32> = if a.ids != 0 {
-        m.u32s(a.ids, rows)?
+        let stride = stride_or_4(a.ids_stride);
+        (0..a.rows).map(|r| Ok(m.u32s(a.ids + r as u64 * stride, 1)?[0].wrapping_add(r * a.id_step))).collect::<Result<_, BackendError>>()?
     } else {
-        if rows > 8 {
+        let entries = entry_count(a.rows, a.entry_rows)?;
+        let window = rows / entries as usize;
+        if window > 8 {
             return invalid("window_ids holds at most 8 rows");
         }
-        read_ctl(m, a.ctl)?.window_ids[..rows].to_vec()
+        let mut ids = vec![];
+        for b in 0..entries as u64 {
+            ids.extend_from_slice(&read_ctl(m, a.ctl + b * SpkStepCtl::BYTES as u64)?.window_ids[..window]);
+        }
+        ids
     };
     let row_bytes = (d * 2) as u64;
     for (r, &id) in ids.iter().enumerate() {

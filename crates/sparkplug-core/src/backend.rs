@@ -5,6 +5,7 @@
 //! data on every 64-bit host and `Send`. Sizes and field offsets are asserted at compile time below
 //! and checked against the C header by `sparkplug-cuda`'s ABI test.
 use crate::error::BackendError;
+use crate::geometry::GdpGeom;
 use crate::weights::HostRegion;
 
 /// A device address (`void*` in the C header). 0 is NULL.
@@ -30,8 +31,14 @@ pub const SPK_MEM_CONTROL: u32 = 2;
 pub const SPK_MEM_STAGING: u32 = 3;
 pub const SPK_ADVISE_READ_MOSTLY: u32 = 1;
 
-/// Largest `--max-concurrency` (slots decoding in one batch step).
+/// Largest `--max-concurrency`.
 pub const SPK_MAX_BATCH: u32 = 16;
+/// The most entries (decoding slots) one step program runs. A program of B entries runs B · E
+/// rows, E per entry, entry by entry. The families that touch only rows (K02–K04, K06–K08) see a
+/// longer window. The others take `entry_rows` = E: row r is row `r % E` of the window of entry
+/// `r / E`, whose control block and slot record are elements `r / E` of the arrays at `ctl` and
+/// `slot`. `entry_rows` = 0 — a program of one entry — is every row of the one block and record.
+pub const SPK_MAX_ENTRIES: u32 = 8;
 /// MTP runs (K > 0) only while the batch has at most this many slots; above it K = 0.
 pub const SPK_MTP_MAX_BATCH: u32 = 2;
 /// Size of the pinned host staging buffer for zero-jitter token / output readback.
@@ -76,6 +83,9 @@ pub const SPK_HEAD_ARGMAX: u32 = 8;
 /// draft-head screen of lever L1 (`spk_m2_draft_head_screen` of sparkplug_m2.h on the device,
 /// [`crate::reference::k13::draft_screen`] on the CPU), not the LM head's screen.
 pub const SPK_M2_HEAD_DRAFT: u32 = 1;
+/// That screen's blocks on the device, and the f32 of scratch it keeps behind each row of
+/// `approx`: the rows are `vocab + SPK_M2_SCREEN_BLOCKS` values apart (sparkplug_m2.h).
+pub const SPK_M2_SCREEN_BLOCKS: u32 = 64;
 /// The id of no draft: what the draft screen proposes without a candidate, and the terminator of
 /// its candidate list (`SPK_NO_DRAFT` of sparkplug_m2.h).
 pub const SPK_NO_DRAFT: u32 = 0xFFFF_FFFF;
@@ -471,6 +481,15 @@ pub struct SpkEmbedGatherArgs {
     pub plain: Dev,
     pub rows: u32,
     pub d_model: u32,
+    /// Rows per entry (`SPK_MAX_ENTRIES`), for `ids == 0`.
+    pub entry_rows: u32,
+    /// Bytes from the id of a row to the next row's (0: 4, consecutive ids). With
+    /// `SpkStepCtl::BYTES`, `ids` names one field of every entry's control block.
+    pub ids_stride: u32,
+    /// Added r times to the id of row r: with the entry's rows it turns `commit_row`, a row of the
+    /// entry's window, into a row of the program.
+    pub id_step: u32,
+    pub reserved: u32,
 }
 
 /// K02 arguments.
@@ -534,6 +553,10 @@ pub struct SpkRouterArgs {
     pub rows: u32,
     pub row_sel: u32,
     pub group_width: u32,
+    /// Rows per entry (`SPK_MAX_ENTRIES`): whose `active_routes` a row's routes count in. The
+    /// groups are over all rows.
+    pub entry_rows: u32,
+    pub reserved: u32,
 }
 
 /// K06 / K07 / K08 arguments.
@@ -582,6 +605,9 @@ pub struct SpkGdpDecodeArgs {
     /// M1 addition: f32 scratch of `heads × rows × gdp_record_floats` (CUDA only; the reference
     /// backend ignores it).
     pub records: Dev,
+    /// Rows per entry (`SPK_MAX_ENTRIES`).
+    pub entry_rows: u32,
+    pub reserved2: u32,
 }
 
 /// K10 arguments.
@@ -647,6 +673,9 @@ pub struct SpkDsaIndexArgs {
     pub scores: Dev,
     pub scores_stride: u32,
     pub scores_rows: u32,
+    /// Rows per entry (`SPK_MAX_ENTRIES`).
+    pub entry_rows: u32,
+    pub reserved: u32,
 }
 
 /// K12 arguments.
@@ -669,7 +698,8 @@ pub struct SpkSmqaArgs {
     /// block per row. The reference backend ignores it.
     pub parts: Dev,
     pub parts_floats: u32,
-    pub reserved: u32,
+    /// Rows per entry (`SPK_MAX_ENTRIES`).
+    pub entry_rows: u32,
 }
 
 /// Floats of `SpkSmqaArgs::parts` that let each of `rows` rows be split over `blocks` blocks:
@@ -702,7 +732,11 @@ pub struct SpkHeadArgs {
     pub min_rank: u32,
     pub row_sel: u32,
     pub reserved: u32,
-    /// Explicit tail padding (M0).
+    /// Rows per entry (`SPK_MAX_ENTRIES`).
+    pub entry_rows: u32,
+    /// Bytes from a row's `argmax_out` to the next row's (0: 4). With `SpkStepCtl::BYTES` the
+    /// draft head writes one field of every entry's control block.
+    pub argmax_stride: u32,
     pub reserved2: u32,
 }
 
@@ -721,7 +755,10 @@ pub struct SpkSampleArgs {
     pub vocab: u32,
     /// M0 additions: ring size for `ring_base` advance in `verify_commit`.
     pub ring_entries: u32,
-    pub reserved: u32,
+    /// Rows per entry (`SPK_MAX_ENTRIES`). An entry with fewer drafts than the program's window
+    /// has rows for (`k_drafts + 1 < rows`) verifies its own; the rows after them are padding,
+    /// which a commit never reaches.
+    pub entry_rows: u32,
 }
 
 /// `(struct name, size, [(field, offset)])` for every C struct.
@@ -779,7 +816,7 @@ pub fn abi_layout() -> AbiLayout {
         layout!(SpkSlotView, "SpkSlotView", [kv_rows, index_keys, ring, capacity_tokens, kv_layers, ring_entries, recurrent_bytes]),
         layout!(SpkBatchView, "SpkBatchView", [batch_size, graph_batch, k_drafts, flags, slot_ids, ctls, slot_table, staging, pad]),
         layout!(SpkStagingView, "SpkStagingView", [host, dev, bytes, write_seq, read_seq, record_bytes, records, pad]),
-        layout!(SpkEmbedGatherArgs, "SpkEmbedGatherArgs", [ctl, ids, table, streams, plain, rows, d_model]),
+        layout!(SpkEmbedGatherArgs, "SpkEmbedGatherArgs", [ctl, ids, table, streams, plain, rows, d_model, entry_rows, ids_stride, id_step, reserved]),
         layout!(
             SpkResidNormArgs,
             "SpkResidNormArgs",
@@ -789,7 +826,27 @@ pub fn abi_layout() -> AbiLayout {
         layout!(
             SpkRouterArgs,
             "SpkRouterArgs",
-            [gate, bias, x, logits_in, logits, ids, weights, groups, ctl, routed_scale, cum_mass, top_k, min_k, prune, rows, row_sel, group_width]
+            [
+                gate,
+                bias,
+                x,
+                logits_in,
+                logits,
+                ids,
+                weights,
+                groups,
+                ctl,
+                routed_scale,
+                cum_mass,
+                top_k,
+                min_k,
+                prune,
+                rows,
+                row_sel,
+                group_width,
+                entry_rows,
+                reserved
+            ]
         ),
         layout!(SpkExpertArgs, "SpkExpertArgs", [experts, a, groups, h, y, out, latent_norm_weight, eps, clamp, rows, chunk_rows, flags, top_k]),
         layout!(
@@ -814,7 +871,9 @@ pub fn abi_layout() -> AbiLayout {
                 flags,
                 d_model,
                 reserved,
-                records
+                records,
+                entry_rows,
+                reserved2
             ]
         ),
         layout!(
@@ -872,10 +931,12 @@ pub fn abi_layout() -> AbiLayout {
                 idx_dim,
                 scores,
                 scores_stride,
-                scores_rows
+                scores_rows,
+                entry_rows,
+                reserved
             ]
         ),
-        layout!(SpkSmqaArgs, "SpkSmqaArgs", [qkv, sel, out, ctl, slot, rows, kv_layer, heads, head_dim, topk, row_sel, parts, parts_floats, reserved]),
+        layout!(SpkSmqaArgs, "SpkSmqaArgs", [qkv, sel, out, ctl, slot, rows, kv_layer, heads, head_dim, topk, row_sel, parts, parts_floats, entry_rows]),
         layout!(
             SpkHeadArgs,
             "SpkHeadArgs",
@@ -898,10 +959,12 @@ pub fn abi_layout() -> AbiLayout {
                 min_rank,
                 row_sel,
                 reserved,
+                entry_rows,
+                argmax_stride,
                 reserved2
             ]
         ),
-        layout!(SpkSampleArgs, "SpkSampleArgs", [ctl, cand_ids, cand_logits, logits, sampled, ops, rows, cap, vocab, ring_entries, reserved]),
+        layout!(SpkSampleArgs, "SpkSampleArgs", [ctl, cand_ids, cand_logits, logits, sampled, ops, rows, cap, vocab, ring_entries, entry_rows]),
     ]
 }
 
@@ -957,6 +1020,176 @@ impl KernelCall<'_> {
             KernelCall::HeadScreen(_) => "K13",
             KernelCall::SampleVerify(_) => "K14",
         }
+    }
+
+    /// The calls of one entry each that a batched call of a per-entry family (K09, K11–K14) stands
+    /// for, in entry order: what such a call computes is defined as what they compute. `None` for
+    /// any other call — one entry, or a family whose rows are independent of their entries (K01
+    /// and K05 look up an entry's control block themselves). `rows` must be a multiple of
+    /// `entry_rows` ([`entry_count`]).
+    pub fn split_entries(&self) -> Option<Vec<OwnedCall>> {
+        // Offsets of a null pointer stay null.
+        let at = |p: Dev, bytes: u64| if p == 0 { 0 } else { p + bytes };
+        let ctl = |p: Dev, b: u32| at(p, b as u64 * SpkStepCtl::BYTES as u64);
+        let slot = |p: Dev, b: u32| at(p, b as u64 * SpkSlotView::BYTES as u64);
+        let split = |rows: u32, e: u32, f: &dyn Fn(u32, u64) -> OwnedCall| (e > 0).then(|| (0..rows / e).map(|b| f(b, (b * e) as u64)).collect());
+        match *self {
+            KernelCall::GdpDecode(a) => split(a.rows, a.entry_rows, &|b, r| {
+                let g = GdpGeom { heads: a.heads, key_dim: a.key_dim, value_dim: a.value_dim, householder: a.householder };
+                OwnedCall::GdpDecode(SpkGdpDecodeArgs {
+                    u: at(a.u, r * (g.conv_channels() + g.o_dim()) as u64 * 2),
+                    x: at(a.x, r * a.d_model as u64 * 2),
+                    out: at(a.out, r * g.o_dim() as u64 * 2),
+                    ctl: ctl(a.ctl, b),
+                    slot: slot(a.slot, b),
+                    records: at(a.records, r * g.record_bytes()),
+                    rows: a.entry_rows,
+                    entry_rows: 0,
+                    ..*a
+                })
+            }),
+            KernelCall::DsaIndex(a) => split(a.rows, a.entry_rows, &|b, r| {
+                let d = a.wk_wp.k as u64;
+                OwnedCall::DsaIndex(SpkDsaIndexArgs {
+                    qkv: at(a.qkv, r * ((a.q_heads + 2) * a.head_dim) as u64 * 2),
+                    x: at(a.x, r * d * 2),
+                    q_idx: at(a.q_idx, r * (a.idx_heads * a.idx_dim) as u64 * 2),
+                    head_w: at(a.head_w, r * a.idx_heads as u64 * 4),
+                    x_ln: at(a.x_ln, r * d * 2),
+                    sel: at(a.sel, r * a.topk as u64 * 4),
+                    ctl: ctl(a.ctl, b),
+                    slot: slot(a.slot, b),
+                    rows: a.entry_rows,
+                    entry_rows: 0,
+                    ..*a
+                })
+            }),
+            KernelCall::SmqaAttend(a) => split(a.rows, a.entry_rows, &|b, r| {
+                OwnedCall::SmqaAttend(SpkSmqaArgs {
+                    qkv: at(a.qkv, r * ((a.heads + 2) * a.head_dim) as u64 * 2),
+                    sel: at(a.sel, r * a.topk as u64 * 4),
+                    out: at(a.out, r * (a.heads * a.head_dim) as u64 * 2),
+                    ctl: ctl(a.ctl, b),
+                    slot: slot(a.slot, b),
+                    rows: a.entry_rows,
+                    entry_rows: 0,
+                    ..*a
+                })
+            }),
+            KernelCall::HeadScreen(a) => split(a.rows, a.entry_rows, &|b, r| {
+                let v = a.head.n as u64;
+                let draft_screen = a.reserved == SPK_M2_HEAD_DRAFT && a.ops & SPK_HEAD_SCREEN != 0;
+                let approx = if draft_screen { v + SPK_M2_SCREEN_BLOCKS as u64 } else { v };
+                OwnedCall::HeadScreen(SpkHeadArgs {
+                    x: at(a.x, r * a.head.k as u64 * 2),
+                    logits: at(a.logits, r * v * 4),
+                    approx: at(a.approx, r * approx * 4),
+                    cand_ids: at(a.cand_ids, r * a.cap as u64 * 4),
+                    cand_logits: at(a.cand_logits, r * a.cap as u64 * 4),
+                    argmax_out: at(a.argmax_out, r * stride_or_4(a.argmax_stride)),
+                    ctl: ctl(a.ctl, b),
+                    rows: a.entry_rows,
+                    entry_rows: 0,
+                    ..*a
+                })
+            }),
+            KernelCall::SampleVerify(a) => split(a.rows, a.entry_rows, &|b, r| {
+                OwnedCall::SampleVerify(SpkSampleArgs {
+                    ctl: ctl(a.ctl, b),
+                    cand_ids: at(a.cand_ids, r * a.cap as u64 * 4),
+                    cand_logits: at(a.cand_logits, r * a.cap as u64 * 4),
+                    logits: at(a.logits, r * a.vocab as u64 * 4),
+                    sampled: at(a.sampled, r * 4),
+                    rows: a.entry_rows,
+                    entry_rows: 0,
+                    ..*a
+                })
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// `SpkEmbedGatherArgs::ids_stride` and `SpkHeadArgs::argmax_stride`: 0 stands for consecutive
+/// 4-byte values.
+pub fn stride_or_4(stride: u32) -> u64 {
+    if stride == 0 {
+        4
+    } else {
+        stride as u64
+    }
+}
+
+/// The entries of a call over `rows` rows, `entry_rows` per entry (0: one entry).
+pub fn entry_count(rows: u32, entry_rows: u32) -> Result<u32, BackendError> {
+    match entry_rows {
+        0 => Ok(1),
+        e if rows > 0 && rows % e == 0 => Ok(rows / e),
+        e => Err(BackendError::Invalid(format!("{rows} rows are not whole entries of {e}"))),
+    }
+}
+
+/// A launcher call with its arguments by value.
+#[derive(Debug, Clone, Copy)]
+pub enum OwnedCall {
+    EmbedGather(SpkEmbedGatherArgs),
+    ResidNorm(SpkResidNormArgs),
+    LinearDecode(SpkLinearArgs),
+    LinearPrefill(SpkLinearArgs),
+    RouterTopk(SpkRouterArgs),
+    W25Decode(SpkExpertArgs),
+    W25Prefill(SpkExpertArgs),
+    Mxfp4Moe(SpkExpertArgs),
+    GdpDecode(SpkGdpDecodeArgs),
+    GdpPrefill(SpkGdpPrefillArgs),
+    DsaIndex(SpkDsaIndexArgs),
+    SmqaAttend(SpkSmqaArgs),
+    HeadScreen(SpkHeadArgs),
+    SampleVerify(SpkSampleArgs),
+}
+
+impl OwnedCall {
+    pub fn of(c: &KernelCall<'_>) -> OwnedCall {
+        match *c {
+            KernelCall::EmbedGather(a) => OwnedCall::EmbedGather(*a),
+            KernelCall::ResidNorm(a) => OwnedCall::ResidNorm(*a),
+            KernelCall::LinearDecode(a) => OwnedCall::LinearDecode(*a),
+            KernelCall::LinearPrefill(a) => OwnedCall::LinearPrefill(*a),
+            KernelCall::RouterTopk(a) => OwnedCall::RouterTopk(*a),
+            KernelCall::W25Decode(a) => OwnedCall::W25Decode(*a),
+            KernelCall::W25Prefill(a) => OwnedCall::W25Prefill(*a),
+            KernelCall::Mxfp4Moe(a) => OwnedCall::Mxfp4Moe(*a),
+            KernelCall::GdpDecode(a) => OwnedCall::GdpDecode(*a),
+            KernelCall::GdpPrefill(a) => OwnedCall::GdpPrefill(*a),
+            KernelCall::DsaIndex(a) => OwnedCall::DsaIndex(*a),
+            KernelCall::SmqaAttend(a) => OwnedCall::SmqaAttend(*a),
+            KernelCall::HeadScreen(a) => OwnedCall::HeadScreen(*a),
+            KernelCall::SampleVerify(a) => OwnedCall::SampleVerify(*a),
+        }
+    }
+
+    pub fn as_call(&self) -> KernelCall<'_> {
+        match self {
+            OwnedCall::EmbedGather(a) => KernelCall::EmbedGather(a),
+            OwnedCall::ResidNorm(a) => KernelCall::ResidNorm(a),
+            OwnedCall::LinearDecode(a) => KernelCall::LinearDecode(a),
+            OwnedCall::LinearPrefill(a) => KernelCall::LinearPrefill(a),
+            OwnedCall::RouterTopk(a) => KernelCall::RouterTopk(a),
+            OwnedCall::W25Decode(a) => KernelCall::W25Decode(a),
+            OwnedCall::W25Prefill(a) => KernelCall::W25Prefill(a),
+            OwnedCall::Mxfp4Moe(a) => KernelCall::Mxfp4Moe(a),
+            OwnedCall::GdpDecode(a) => KernelCall::GdpDecode(a),
+            OwnedCall::GdpPrefill(a) => KernelCall::GdpPrefill(a),
+            OwnedCall::DsaIndex(a) => KernelCall::DsaIndex(a),
+            OwnedCall::SmqaAttend(a) => KernelCall::SmqaAttend(a),
+            OwnedCall::HeadScreen(a) => KernelCall::HeadScreen(a),
+            OwnedCall::SampleVerify(a) => KernelCall::SampleVerify(a),
+        }
+    }
+
+    /// The kernel family id, K01…K14.
+    pub fn family(&self) -> &'static str {
+        self.as_call().family()
     }
 }
 
@@ -1016,6 +1249,9 @@ pub struct DeviceCaps {
     pub mtp_drafter: bool,
     /// K13 screens with the Q2 head and rescores its candidates (`SPK_HEAD_SCREEN | SPK_HEAD_RESCORE`).
     pub head_screen: bool,
+    /// The most entries of a step program (`SPK_MAX_ENTRIES`): 1 on a backend whose kernels take
+    /// one control block, which then runs one program per decoding slot.
+    pub step_entries: u32,
 }
 
 /// The result of one streaming read of the residency probe (WEIGHT_FORMAT.md §7.3).

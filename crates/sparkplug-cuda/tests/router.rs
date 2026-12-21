@@ -73,6 +73,7 @@ fn setup<B: Backend>(b: &mut B, rows: u32, prune: bool, salt: u64, dup: bool) ->
         rows,
         row_sel: SPK_ROWS_ALL,
         group_width: 16,
+        ..Default::default()
     }
 }
 

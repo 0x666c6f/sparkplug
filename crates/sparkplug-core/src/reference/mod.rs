@@ -28,63 +28,6 @@ enum Op {
     Copy(BufSlice, BufSlice),
 }
 
-#[derive(Debug, Clone)]
-enum OwnedCall {
-    EmbedGather(SpkEmbedGatherArgs),
-    ResidNorm(SpkResidNormArgs),
-    LinearDecode(SpkLinearArgs),
-    LinearPrefill(SpkLinearArgs),
-    RouterTopk(SpkRouterArgs),
-    W25Decode(SpkExpertArgs),
-    W25Prefill(SpkExpertArgs),
-    Mxfp4Moe(SpkExpertArgs),
-    GdpDecode(SpkGdpDecodeArgs),
-    GdpPrefill(SpkGdpPrefillArgs),
-    DsaIndex(SpkDsaIndexArgs),
-    SmqaAttend(SpkSmqaArgs),
-    HeadScreen(SpkHeadArgs),
-    SampleVerify(SpkSampleArgs),
-}
-
-impl OwnedCall {
-    fn from(c: &KernelCall<'_>) -> OwnedCall {
-        match *c {
-            KernelCall::EmbedGather(a) => OwnedCall::EmbedGather(*a),
-            KernelCall::ResidNorm(a) => OwnedCall::ResidNorm(*a),
-            KernelCall::LinearDecode(a) => OwnedCall::LinearDecode(*a),
-            KernelCall::LinearPrefill(a) => OwnedCall::LinearPrefill(*a),
-            KernelCall::RouterTopk(a) => OwnedCall::RouterTopk(*a),
-            KernelCall::W25Decode(a) => OwnedCall::W25Decode(*a),
-            KernelCall::W25Prefill(a) => OwnedCall::W25Prefill(*a),
-            KernelCall::Mxfp4Moe(a) => OwnedCall::Mxfp4Moe(*a),
-            KernelCall::GdpDecode(a) => OwnedCall::GdpDecode(*a),
-            KernelCall::GdpPrefill(a) => OwnedCall::GdpPrefill(*a),
-            KernelCall::DsaIndex(a) => OwnedCall::DsaIndex(*a),
-            KernelCall::SmqaAttend(a) => OwnedCall::SmqaAttend(*a),
-            KernelCall::HeadScreen(a) => OwnedCall::HeadScreen(*a),
-            KernelCall::SampleVerify(a) => OwnedCall::SampleVerify(*a),
-        }
-    }
-    fn as_call(&self) -> KernelCall<'_> {
-        match self {
-            OwnedCall::EmbedGather(a) => KernelCall::EmbedGather(a),
-            OwnedCall::ResidNorm(a) => KernelCall::ResidNorm(a),
-            OwnedCall::LinearDecode(a) => KernelCall::LinearDecode(a),
-            OwnedCall::LinearPrefill(a) => KernelCall::LinearPrefill(a),
-            OwnedCall::RouterTopk(a) => KernelCall::RouterTopk(a),
-            OwnedCall::W25Decode(a) => KernelCall::W25Decode(a),
-            OwnedCall::W25Prefill(a) => KernelCall::W25Prefill(a),
-            OwnedCall::Mxfp4Moe(a) => KernelCall::Mxfp4Moe(a),
-            OwnedCall::GdpDecode(a) => KernelCall::GdpDecode(a),
-            OwnedCall::GdpPrefill(a) => KernelCall::GdpPrefill(a),
-            OwnedCall::DsaIndex(a) => KernelCall::DsaIndex(a),
-            OwnedCall::SmqaAttend(a) => KernelCall::SmqaAttend(a),
-            OwnedCall::HeadScreen(a) => KernelCall::HeadScreen(a),
-            OwnedCall::SampleVerify(a) => KernelCall::SampleVerify(a),
-        }
-    }
-}
-
 /// The CPU oracle.
 pub struct ReferenceBackend {
     mem: Mem,
@@ -111,6 +54,7 @@ impl ReferenceBackend {
                 in_graph_stochastic: true,
                 mtp_drafter: true,
                 head_screen: true,
+                step_entries: SPK_MAX_ENTRIES,
             },
             recording: None,
             graphs: vec![],
@@ -133,7 +77,15 @@ impl ReferenceBackend {
 
     fn execute(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
         *self.launches.entry(call.family()).or_default() += 1;
-        let m = &mut self.mem;
+        // A batched call is, by definition, the calls of its entries.
+        if let Some(entries) = call.split_entries() {
+            check_entries(call)?;
+            return entries.iter().try_for_each(|c| Self::run(&mut self.mem, &c.as_call()));
+        }
+        Self::run(&mut self.mem, call)
+    }
+
+    fn run(m: &mut Mem, call: &KernelCall<'_>) -> Result<(), BackendError> {
         match *call {
             KernelCall::EmbedGather(a) => k01::embed_gather(m, a),
             KernelCall::ResidNorm(a) => k02::resid_norm(m, a),
@@ -148,6 +100,18 @@ impl ReferenceBackend {
             KernelCall::HeadScreen(a) => k13::head(m, a),
             KernelCall::SampleVerify(a) => k14::sample_verify(m, a),
         }
+    }
+}
+
+/// Whether the rows of a batched per-entry call are whole entries.
+fn check_entries(call: &KernelCall<'_>) -> Result<u32, BackendError> {
+    match *call {
+        KernelCall::GdpDecode(a) => entry_count(a.rows, a.entry_rows),
+        KernelCall::DsaIndex(a) => entry_count(a.rows, a.entry_rows),
+        KernelCall::SmqaAttend(a) => entry_count(a.rows, a.entry_rows),
+        KernelCall::HeadScreen(a) => entry_count(a.rows, a.entry_rows),
+        KernelCall::SampleVerify(a) => entry_count(a.rows, a.entry_rows),
+        _ => Ok(1),
     }
 }
 
@@ -178,7 +142,7 @@ impl Backend for ReferenceBackend {
     }
     fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
         if let Some(rec) = &mut self.recording {
-            rec.push(Op::Call(Box::new(OwnedCall::from(call))));
+            rec.push(Op::Call(Box::new(OwnedCall::of(call))));
             return Ok(());
         }
         self.execute(call)

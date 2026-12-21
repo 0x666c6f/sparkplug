@@ -19,6 +19,15 @@
  *   path, so every launcher that takes a SpkStepCtl* reaches slot_ids[] / batch_size through it;
  *   SPK_MEM_STAGING + SpkStagingView: the 16 MiB pinned host staging buffer for token readback;
  *   SPK_MAX_BATCH, SPK_MTP_MAX_BATCH, SPK_STAGING_BYTES.
+ *
+ * Batched step programs (ADR-003, M2): one program advances B <= SPK_MAX_ENTRIES decoding slots.
+ * It runs B * E rows, E per entry, entry by entry. K02-K04 and K06-K08 see only rows. K01, K05,
+ * K09 and K11-K14 take `entry_rows` = E: row r is row r % E of the window of entry r / E, whose
+ * control block and slot record are elements r / E of the arrays at `ctl` and `slot`; 0 means one
+ * entry, every row of *ctl and *slot. A row computes the same bits in every batch.
+ *   SPK_MAX_ENTRIES; SpkEmbedGatherArgs.entry_rows / ids_stride / id_step; SpkRouterArgs,
+ *   SpkGdpDecodeArgs, SpkDsaIndexArgs.entry_rows (appended); SpkSmqaArgs, SpkSampleArgs.entry_rows
+ *   (the former `reserved`); SpkHeadArgs.entry_rows (the former `reserved2`) / argmax_stride.
  */
 #ifndef SPARKPLUG_CUDA_H
 #define SPARKPLUG_CUDA_H
@@ -76,6 +85,7 @@ enum { SPK_ADVISE_READ_MOSTLY = 1 };
 /* Concurrency (ADR-003 revised): up to SPK_MAX_BATCH slots decode in one step; MTP (K > 0) runs
  * only while B <= SPK_MTP_MAX_BATCH. Step graphs are captured per batch size B = 1, 2, 4, 8. */
 enum { SPK_MAX_BATCH = 16, SPK_MTP_MAX_BATCH = 2 };
+enum { SPK_MAX_ENTRIES = 8 };                           /* entries of one step program */
 #define SPK_STAGING_BYTES 16777216ull                   /* 16 MiB pinned readback staging */
 
 /* Runtime functions (16: the 15 of ARCHITECTURE.md §5.2 and the residency probe's streaming read). */
@@ -187,6 +197,10 @@ typedef struct SpkEmbedGatherArgs {
   SpkWeight table;
   void* streams;  void* plain;
   uint32_t rows, d_model;
+  uint32_t entry_rows;                                /* for ids == NULL */
+  uint32_t ids_stride;                                /* bytes from one row's id to the next (0: 4) */
+  uint32_t id_step;                                   /* added r times to the id of row r */
+  uint32_t reserved;
 } SpkEmbedGatherArgs;
 
 /* M2: SPK_RN_PAIR goes with SPK_RN_PLAIN only. A second plain input (`update`) is normed with
@@ -220,6 +234,7 @@ typedef struct SpkRouterArgs {
   void* logits;  void* ids;  void* weights;  void* groups;
   SpkStepCtl* ctl;
   float routed_scale, cum_mass;  uint32_t top_k, min_k, prune, rows, row_sel, group_width;
+  uint32_t entry_rows, reserved;                      /* whose active_routes a row counts in */
 } SpkRouterArgs;
 
 typedef struct SpkExpertArgs {                        /* K06, K07, K08 */
@@ -242,6 +257,7 @@ typedef struct SpkGdpDecodeArgs {
   uint32_t rows, heads, key_dim, value_dim, householder, flags;
   uint32_t d_model, reserved;                         /* M0 */
   void* records;                                      /* M1: see above */
+  uint32_t entry_rows, reserved2;
 } SpkGdpDecodeArgs;
 
 typedef struct SpkGdpPrefillArgs {
@@ -273,6 +289,7 @@ typedef struct SpkDsaIndexArgs {
    * passes the indexer projection through it, idx_dim + idx_heads floats per row, as many rows at
    * a time as it holds. The reference backend ignores it. */
   void* scores;  uint32_t scores_stride, scores_rows;
+  uint32_t entry_rows, reserved;
 } SpkDsaIndexArgs;
 
 typedef struct SpkSmqaArgs {
@@ -284,7 +301,7 @@ typedef struct SpkSmqaArgs {
    * when it is too small for two blocks per row) one block per row walks them all. Sized by the
    * caller: rows × (pad32(2·heads·B) + B·heads·pad32(head_dim)) floats let a row use B blocks.
    * The reference backend ignores it. */
-  void* parts;  uint32_t parts_floats, reserved;
+  void* parts;  uint32_t parts_floats, entry_rows;
 } SpkSmqaArgs;
 
 enum { SPK_HEAD_SCREEN = 1, SPK_HEAD_RESCORE = 2, SPK_HEAD_FULL = 4, SPK_HEAD_ARGMAX = 8 };
@@ -294,7 +311,9 @@ typedef struct SpkHeadArgs {
   uint32_t* cand_ids;  float* cand_logits;  uint32_t* argmax_out;
   SpkStepCtl* ctl;  float margin;
   uint32_t ops, rows, cap, min_rank, row_sel, reserved;
-  uint32_t reserved2;                                 /* M0: explicit tail padding */
+  uint32_t entry_rows;
+  uint32_t argmax_stride;                             /* bytes from one row's argmax_out to the next (0: 4) */
+  uint32_t reserved2;
 } SpkHeadArgs;
 
 /* M2: K14 draws at a temperature in (0, 1] with min_p in [0.005, 1] (anything else it is asked to
@@ -307,7 +326,8 @@ enum { SPK_SV_KEEP_MAX = 2048 };
 typedef struct SpkSampleArgs {
   SpkStepCtl* ctl;  const uint32_t* cand_ids;  const float* cand_logits;  const void* logits;
   uint32_t* sampled;  uint32_t ops, rows, cap, vocab;
-  uint32_t ring_entries, reserved;                    /* M0 */
+  uint32_t ring_entries;                              /* M0 */
+  uint32_t entry_rows;                                /* an entry may hold fewer drafts than rows - 1 */
 } SpkSampleArgs;
 
 /* Launchers (14). */

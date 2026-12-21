@@ -1,6 +1,7 @@
-//! B-1…B-6: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
+//! B-1…B-12: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
 //! `min(max_concurrency, slots)` requests between `Admitted` and `Finalizing`, each in its own
-//! slot with its own GDP ring, interleaved step by step, with outputs identical to isolated runs.
+//! slot with its own GDP ring, decoding side by side in shared step programs, with outputs
+//! identical to isolated runs.
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,15 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use sparkplug_core::backend::{KernelCall, SpkStepCtl};
-use sparkplug_core::engine::{emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, RequestState as S};
-use sparkplug_core::telemetry::Mode;
-use sparkplug_core::testing::CallFilter;
-use sparkplug_core::{CachePolicy, Engine, StatePool};
-
-fn armed(flag: &Arc<AtomicBool>, mut f: CallFilter) -> CallFilter {
-    let flag = flag.clone();
-    Box::new(move |c: &KernelCall<'_>| flag.load(Ordering::SeqCst) && f(c))
-}
+use sparkplug_core::engine::{emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RequestState as S};
+use sparkplug_core::ids::TokenId;
+use sparkplug_core::telemetry::{HeadFallback, Mode};
+use sparkplug_core::{CachePolicy, Engine, SamplingParams, StatePool};
 
 fn cached(ev: &[Event]) -> u32 {
     match ev[0] {
@@ -166,11 +162,227 @@ fn b6_batch_sizes_and_the_mode_are_recorded() {
     assert_eq!(t.requests_by_mode(Mode::LosslessK0), 2);
 }
 
-/// `max_concurrency` outside 1..=16 is a configuration error.
-#[test]
-fn max_concurrency_is_validated() {
+/// Eight requests that differ in what a step could confuse: the prompt and its length, the
+/// budget, the sampling parameters, and who samples (`logprobs` put a request on the host).
+fn mixed(r: &Rig) -> Vec<GenerateRequest> {
+    let warm = |seed| SamplingParams { temperature: 0.8, min_p: 0.05, seed, ..SamplingParams::greedy() };
+    vec![
+        fixed(&long_prompt(r, 90), 40),
+        fixed(&r.prompt("a completely different second request about foxes"), 47),
+        GenerateRequest { sampling: warm(3), ..fixed(&long_prompt(r, 33), 44) },
+        fixed(&long_prompt(r, 1), 52),
+        GenerateRequest { logprobs: Some(2), ..fixed(&long_prompt(r, 17), 30) },
+        GenerateRequest { sampling: warm(4), ..fixed(&long_prompt(r, 64), 41) },
+        GenerateRequest { sampling: warm(5), logprobs: Some(1), ..fixed(&long_prompt(r, 65), 36) },
+        fixed(&long_prompt(r, 130), 38),
+    ]
+}
+
+/// What each request emits alone, at K = 0 with the full head.
+fn alone(requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
     let r = rig();
-    for bad in [0, 17] {
+    requests.iter().map(|q| emitted_tokens(&r.run(q.clone()))).collect()
+}
+
+/// Submits all `requests` at once and collects what each emits.
+fn together(r: &Rig, requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
+    let running: Vec<_> = requests.iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
+    running.into_iter().map(|g| emitted_tokens(&g.collect_blocking())).collect()
+}
+
+/// Like [`together`], but the first request's prefill waits until all are queued: they decode
+/// side by side from the first ticks on. `r` pauses at `prefill_start` while `on` is set.
+fn side_by_side(r: &Rig, on: &AtomicBool, requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
+    let first = r.engine.submit(requests[0].clone()).unwrap();
+    r.gate.wait_paused();
+    let rest: Vec<_> = requests[1..].iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    std::iter::once(first).chain(rest).map(|g| emitted_tokens(&g.collect_blocking())).collect()
+}
+
+/// B-7: slots that share a step program emit what each emits alone — greedy and sampled, drawn
+/// by K14 and by the host, at K = 0, 1 and 2, from the full head and the screened and audited
+/// one, launched and replayed as graphs.
+#[test]
+fn b7_batched_steps_emit_what_each_request_emits_alone() {
+    let requests = mixed(&rig());
+    let want = alone(&requests);
+    let full = HeadConfig { screen: false, ..Default::default() };
+    for (k, head) in [
+        (0u8, full.clone()),
+        (1, full.clone()),
+        (2, full),
+        (0, HeadConfig::default()),
+        (2, HeadConfig::default()),
+        (2, HeadConfig { audit_every: 3, ..Default::default() }),
+    ] {
+        for dual_stream in [true, false] {
+            let r = rig_with(RigOptions { slots: 8, default_k: k, head: head.clone(), dual_stream, ..Default::default() });
+            let got = together(&r, &requests);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g, w, "K = {k}, {head:?}, request {i}");
+            }
+            let (s, t) = (r.engine.stats(), r.engine.telemetry());
+            assert!(s.graph_programs < s.steps, "K = {k}: {} programs for {} steps", s.graph_programs, s.steps);
+            assert_eq!(t.batch_size.snapshot().max, 8, "all eight decode at once for a while");
+            assert_eq!(t.head_fallbacks(HeadFallback::Audit), 0);
+            // Both slots and rings hold their own conversation: the next turn of each continues it.
+            for (i, q) in requests.iter().enumerate() {
+                let history = r.pool.history(i as u32);
+                assert!(history.starts_with(&q.prompt) && history[q.prompt.len()..] == want[i][..want[i].len() - 1], "slot {i}");
+            }
+        }
+    }
+}
+
+/// B-8: a program advances every decoding slot of a kind, up to `step_batch` of them; the tokens
+/// do not depend on it. With 1, every slot has its own programs.
+#[test]
+fn b8_step_batch_bounds_the_entries_of_a_program() {
+    let r = rig();
+    let requests: Vec<GenerateRequest> = [90, 20, 33, 64, 7].iter().map(|&n| fixed(&long_prompt(&r, n), 24)).collect();
+    let want = alone(&requests);
+    for (step_batch, k, sizes) in [(8, 2, vec![5]), (8, 0, vec![5]), (3, 2, vec![2, 3]), (1, 2, vec![1]), (2, 0, vec![1, 2])] {
+        let on = Arc::new(AtomicBool::new(true));
+        let seen = Arc::new(Mutex::new(vec![]));
+        let log = seen.clone();
+        let r = rig_with(RigOptions {
+            slots: 5,
+            default_k: k,
+            step_batch,
+            pause_on: Some(armed(&on, prefill_start())),
+            after: Some(Box::new(move |c, _| log.lock().unwrap().extend(step_entries(c)))),
+            ..Default::default()
+        });
+        assert_eq!(side_by_side(&r, &on, &requests), want, "step_batch = {step_batch}, K = {k}");
+        // Once all five decode, ticks of these programs: 5, or 3 + 2, or one each.
+        let seen = seen.lock().unwrap();
+        for n in sizes {
+            assert!(seen.contains(&n), "step_batch = {step_batch}: no program of {n} entries in {seen:?}");
+        }
+        assert_eq!(*seen.iter().max().unwrap(), step_batch.min(5), "step_batch = {step_batch}");
+    }
+}
+
+/// B-9: the fallbacks of a screened step are an entry's own. A screen whose cap some rows
+/// exceed, and one that loses the full head's token now and then under an audit, redo the
+/// entries they do not serve from the full head; the others keep what K14 drew. Every request
+/// emits the full head's tokens.
+#[test]
+fn b9_an_entry_falls_back_without_the_others() {
+    let r = rig();
+    let requests: Vec<GenerateRequest> = [90, 20, 33, 64, 7, 41].iter().map(|&n| fixed(&long_prompt(&r, n), 60)).collect();
+    let want = alone(&requests);
+    let head = |margin, cap, audit_every| HeadConfig { screen: true, margin, cap, audit_every, ..Default::default() };
+    for k in [0, 2] {
+        // The number of entries redone, at least: the 16 best approximate logits seldom miss.
+        for (reason, head, least) in [(HeadFallback::Overflow, head(2.0, 90, 0), 40), (HeadFallback::Audit, head(0.0, 512, 1), 1)] {
+            let r = rig_with(RigOptions { slots: 6, default_k: k, head, ..Default::default() });
+            assert_eq!(together(&r, &requests), want, "K = {k}, {reason:?}");
+            let t = r.engine.telemetry();
+            let (served, redone) = (t.head_steps(true), t.head_steps(false));
+            assert_eq!(redone, t.head_fallbacks(reason), "K = {k}");
+            assert!(served >= 40 && redone >= least, "K = {k}, {reason:?}: {served} entries served, {redone} redone");
+        }
+    }
+}
+
+/// B-10: a client that goes away leaves its batch; the others' tokens do not change.
+#[test]
+fn b10_a_cancelled_entry_leaves_the_batch() {
+    let requests: Vec<GenerateRequest> = mixed(&rig()).into_iter().take(4).collect();
+    let want = alone(&requests);
+    for k in [0, 2] {
+        let on = Arc::new(AtomicBool::new(true));
+        let r = rig_with(RigOptions { slots: 4, default_k: k, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+        let first = r.engine.submit(requests[0].clone()).unwrap();
+        r.gate.wait_paused();
+        let mut gone = r.engine.submit(requests[1].clone()).unwrap();
+        let rest: Vec<_> = requests[2..].iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
+        on.store(false, Ordering::SeqCst);
+        r.gate.release();
+        // Its prompt is done and it has decoded with the others for a few steps.
+        let mut seen: Vec<TokenId> = vec![];
+        while seen.len() < 6 {
+            if let Some(Event::Tokens { ids, .. }) = gone.events.blocking_recv() {
+                seen.extend_from_slice(&ids);
+            }
+        }
+        assert_eq!(seen[..], want[1][..seen.len()]);
+        drop(gone);
+        let got: Vec<Vec<TokenId>> = std::iter::once(first).chain(rest).map(|g| emitted_tokens(&g.collect_blocking())).collect();
+        assert_eq!(got, [&want[0], &want[2], &want[3]].map(|w| w.clone()), "K = {k}");
+    }
+}
+
+/// B-11: a tick runs one prefill pass, for the prompt that has had the fewest: a decoding slot
+/// takes a step between any two passes, and a short prompt behind a long one waits for one pass.
+#[test]
+fn b11_a_tick_runs_one_prefill_pass_between_two_steps() {
+    let on = Arc::new(AtomicBool::new(true));
+    // The rows of each prefill pass, 0 for a step program.
+    let log = Arc::new(Mutex::new(vec![]));
+    let l = log.clone();
+    let mut pass = prefill_start();
+    let r = rig_with(RigOptions {
+        slots: 3,
+        max_prefill_rows: 64,
+        pause_on: Some(armed(&on, prefill_start())),
+        after: Some(Box::new(move |c, _| match c {
+            KernelCall::EmbedGather(a) if pass(c) => l.lock().unwrap().push(a.rows),
+            _ if step_entries(c).is_some() => l.lock().unwrap().push(0),
+            _ => {}
+        })),
+        ..Default::default()
+    });
+    let prompts = [r.prompt("a first one"), long_prompt(&r, 400), r.prompt("some short request")];
+    let requests = [fixed(&prompts[0], 30), fixed(&prompts[1], 10), fixed(&prompts[2], 10)];
+    let want = alone(&requests);
+    assert_eq!(side_by_side(&r, &on, &requests), want);
+    let log = log.lock().unwrap();
+    // The short prompt, queued behind the long one, has its pass after the long one's first.
+    let (first, short) = (prompts[0].len() as u32 - 1, prompts[2].len() as u32 - 1);
+    let passes: Vec<u32> = log.iter().copied().filter(|&rows| rows > 0).collect();
+    assert_eq!(passes, [first, 64, short, 64, 64, 64, 64, 64, 15]);
+    assert!(!log.windows(2).any(|w| w[0] > 0 && w[1] > 0), "two passes without a step between them: {log:?}");
+}
+
+/// B-12: an entry with fewer drafts than the program's windows hold — a first step among later
+/// ones, a request near its budget, a request that asked for K = 1 — commits what it would alone.
+#[test]
+fn b12_entries_of_one_program_verify_different_numbers_of_drafts() {
+    let base = rig();
+    let prompts = [long_prompt(&base, 70), long_prompt(&base, 9), base.prompt("a completely different request about foxes")];
+    let ks = [None, Some(1), None];
+    let budgets = [31, 24, 11];
+    let request = |i: usize| GenerateRequest { k: ks[i], ..fixed(&prompts[i], budgets[i]) };
+    let requests: Vec<GenerateRequest> = (0..3).map(request).collect();
+    let want = alone(&requests);
+    let on = Arc::new(AtomicBool::new(true));
+    let (r, script) = scripted_rig(2, RigOptions { slots: 3, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+    for i in 0..3 {
+        script.set_slot(i as u32, prompts[i].len(), &want[i], &[[Draft::Right, Draft::Right]]);
+    }
+    let first = r.engine.submit(requests[0].clone()).unwrap();
+    r.gate.wait_paused();
+    let rest: Vec<_> = requests[1..].iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    let events: Vec<Vec<Event>> = std::iter::once(first).chain(rest).map(|g| g.collect_blocking()).collect();
+    let sizes = |ev: &[Event]| -> Vec<usize> { ev.iter().filter_map(|e| if let Event::Tokens { ids, .. } = e { Some(ids.len()) } else { None }).collect() };
+    for i in 0..3 {
+        assert_eq!(emitted_tokens(&events[i]), want[i], "request {i}");
+    }
+    assert_eq!(sizes(&events[0]), [vec![1], vec![3; 10]].concat());
+    assert_eq!(sizes(&events[1]), [vec![1], vec![2; 11], vec![1]].concat(), "K = 1 in windows of three rows");
+    assert_eq!(sizes(&events[2]), [vec![1], vec![3; 3], vec![1]].concat());
+}
+
+/// `max_concurrency` outside 1..=16 and `step_batch` outside 1..=8 are configuration errors.
+#[test]
+fn max_concurrency_and_step_batch_are_validated() {
+    for (max_concurrency, step_batch) in [(0, 8), (17, 8), (8, 0), (8, 9)] {
         let store = Arc::new(sparkplug_format::MemStore::from_bytes(artifact(sparkplug_core::ids::RecipeId::W25_INT4_MXFP8)).unwrap());
         let arch = sparkplug_models::arch_from_store(store.as_ref(), &Default::default()).unwrap();
         let mut b = sparkplug_core::reference::ReferenceBackend::new();
@@ -180,10 +392,9 @@ fn max_concurrency_is_validated() {
             &mut b,
         )
         .unwrap();
-        let cfg = EngineConfig { max_context: 1024, max_concurrency: bad, ..Default::default() };
+        let cfg = EngineConfig { max_context: 1024, max_concurrency, step_batch, ..Default::default() };
         let e = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(b), pool: Box::new(pool) });
-        assert!(e.is_err(), "max_concurrency {bad} accepted");
+        assert!(e.is_err(), "max_concurrency {max_concurrency}, step_batch {step_batch} accepted");
     }
-    assert_eq!(EngineConfig::default().max_concurrency, 8);
-    drop(r);
+    assert_eq!((EngineConfig::default().max_concurrency, EngineConfig::default().step_batch), (8, 8));
 }
