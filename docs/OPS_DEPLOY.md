@@ -7,10 +7,12 @@ it, and benchmarking it against the vLLM W25 v3 baseline with
 
 > **Status: written, not yet run on a GPU.**
 >
-> - The unit passes `systemd-analyze verify` (systemd 255). The readiness probe was tested against
->   prod-bench's mock server and against a server that reports `failed`.
-> - `sparkplug serve` itself has been tested on the reference backend only: no CUDA test and no GPU
->   benchmark has been run of it ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §4).
+> - The unit passes `systemd-analyze verify` (systemd 255).
+> - `cargo test -p sparkplug-cli --test deploy` reads the unit and the environment example as systemd
+>   does and runs the real binary with them, on the reference backend and a tiny model: the server
+>   starts, `sparkplug-wait-ready` sees it, SIGTERM drains it, and the restart rules match the exit
+>   codes. systemd itself has never run the unit.
+> - `sparkplug serve` has run on the GPU by hand ([M2_NOTES.md](M2_NOTES.md) §10), never as this service.
 > - The first deployment on a Spark is therefore also the first test of this document.
 > - Every number below is tagged with its source. This document makes no performance claim of its
 >   own.
@@ -85,8 +87,10 @@ The configuration lives in `/etc/sparkplug/sparkplug.env`, edited with `sudoedit
 documents every entry. In short:
 
 - **Variables.** Every flag of `sparkplug serve` has a `SPARKPLUG_*` variable (`sparkplug serve
-  --help`), and the artifact is `SPARKPLUG_MODEL`. Booleans take 1 or 0. One `KEY=VALUE` a line,
-  with no comment after a value.
+  --help`), and the artifact is `SPARKPLUG_MODEL`. Booleans take 1 or 0 (or true/false). One
+  `KEY=VALUE` a line, with no comment after a value. To unset a variable, comment its line out. An
+  empty value is an error, except for the host, the API key and the served name, which take it as it
+  is: with an empty API key every `/v1` request gets 401.
 - **Defaults.** The unit sets `SPARKPLUG_HOST=127.0.0.1`, `SPARKPLUG_PORT=8000`, JSON logs,
   `SPARKPLUG_WARMUP=1` and a 30 s shutdown grace. The env file overrides any of them.
 - **Address.** There is no TLS. Keep `127.0.0.1` unless a TLS proxy or a trusted network is in

@@ -15,8 +15,10 @@ One binary, `sparkplug`, with four subcommands: `serve`, `run`, `bench`, `conver
 `command-line flag` > `environment variable` > `--config FILE` (TOML) > built-in default.
 
 Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG` and the TOML key
-`some_flag` (under a table named after the subcommand, e.g. `[serve]`). Booleans accept `1/0`,
-`true/false`. Sizes accept a plain byte count or the suffixes `KiB`, `MiB`, `GiB`.
+`some_flag` (under a table named after the subcommand, e.g. `[serve]`). Boolean variables accept
+`1/0`, `true/false`, `yes/no` and `on/off`; anything else, an empty value included, is a usage error. On
+the command line a boolean flag takes no value. Sizes accept a plain byte count or the suffixes `KiB`,
+`MiB`, `GiB`.
 
 ### 1.2 Global flags
 
@@ -80,6 +82,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixtures and for a dense GQA artifact (its attention kernels K15 and K16 have no CUDA build: `cuda` and `shadow` exit 4 on one). `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
+| `--warmup` | off | run one decode step before reporting ready, so that the first request does not pay for what the device loads lazily; the systemd unit sets it |
 | `--precapture default\|all\|none` | `default` | which step graphs to capture at start. As built (M2): `default` and `all` capture the program of a step shape as a CUDA graph the first time the shape runs and replay it afterwards; `none` launches every step kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3). Also `SPARKPLUG_PRECAPTURE`, and on `run` and `bench` |
 | `--allow-eager` | off | start even if the default step graph cannot be captured. As built (M2): not a flag — nothing is captured at start, and a shape that cannot be captured runs kernel by kernel |
 | `--router-min-k N` | `6` | adaptive pruning: routes always kept |
@@ -90,6 +93,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--head-cap N` | `512` | Q2 screen candidate cap |
 | `--head-audit N` | `0` | re-score every N-th screened step with the full head and record disagreements; as built, a disagreeing step is also finished from the full head ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.7) |
 | `--no-head-screen` | off | always use the full INT4-g32 head |
+| `--no-draft-screen` | off | the drafter reads its whole head instead of its Q2 screen (lever L1); the drafts may differ, the emitted tokens do not |
+| `--no-dual-stream` | off | run a step's routed experts on the mixer's stream instead of a second one ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3); the tokens are the same either way |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`) |
 | `--default-top-p F` | `1.0` | |
 | `--default-min-p F` | `0.005` | |

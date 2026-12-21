@@ -177,6 +177,13 @@ impl From<ProfileChoice> for sparkplug_core::RuntimeProfile {
     }
 }
 
+/// How a boolean flag reads its variable: `1`/`0` as well as `true`/`false` (API_AND_CLI.md §1.1),
+/// `yes`/`no` and `on`/`off`. Every boolean with an `env` needs it: clap's own parser for a plain
+/// `bool` knows `true` and `false` alone, and exits 2 on the `1` of an environment file.
+fn boolean() -> clap::builder::BoolishValueParser {
+    clap::builder::BoolishValueParser::new()
+}
+
 /// Engine and model flags shared by `serve`, `run` and `bench`.
 #[derive(Debug, Clone, Args)]
 pub struct EngineArgs {
@@ -197,7 +204,7 @@ pub struct EngineArgs {
     #[arg(long, env = "SPARKPLUG_MLOCK", default_value = "auto")]
     pub mlock: Mlock,
     /// Prepare the artifact after the device context instead of beside it (to compare start-up times).
-    #[arg(long, env = "SPARKPLUG_SERIAL_START", hide = true)]
+    #[arg(long, env = "SPARKPLUG_SERIAL_START", value_parser = boolean(), hide = true)]
     pub serial_start: bool,
     #[arg(long, env = "SPARKPLUG_ROUTER_MIN_K", default_value_t = 6)]
     pub router_min_k: u32,
@@ -205,17 +212,17 @@ pub struct EngineArgs {
     pub router_cum_mass: f32,
     #[arg(long, env = "SPARKPLUG_ROUTER_UNPRUNED_BLOCKS", value_delimiter = ',', default_value = "27")]
     pub router_unpruned_blocks: Vec<u16>,
-    #[arg(long, env = "SPARKPLUG_NO_ROUTER_PRUNING")]
+    #[arg(long, env = "SPARKPLUG_NO_ROUTER_PRUNING", value_parser = boolean())]
     pub no_router_pruning: bool,
-    #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN")]
+    #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN", value_parser = boolean())]
     pub no_head_screen: bool,
     /// Draft from the full draft head instead of its Q2 screen (lever L1). The drafts may differ,
     /// the emitted tokens do not.
-    #[arg(long, env = "SPARKPLUG_NO_DRAFT_SCREEN")]
+    #[arg(long, env = "SPARKPLUG_NO_DRAFT_SCREEN", value_parser = boolean())]
     pub no_draft_screen: bool,
     /// Run every step on one stream instead of running its routed experts beside the mixer on a
     /// second stream (ADR-013 §3). The tokens are the same either way.
-    #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM")]
+    #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM", value_parser = boolean())]
     pub no_dual_stream: bool,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is
     /// finished from the full logits and counted as a host step.
@@ -225,7 +232,7 @@ pub struct EngineArgs {
     #[arg(long, env = "SPARKPLUG_PRECAPTURE", default_value = "default")]
     pub precapture: PrecaptureArg,
     /// Turn off the default-on telemetry (histograms, span ring, /metrics series of ADR-007).
-    #[arg(long, env = "SPARKPLUG_NO_TELEMETRY")]
+    #[arg(long, env = "SPARKPLUG_NO_TELEMETRY", value_parser = boolean())]
     pub no_telemetry: bool,
     /// JSONL flight recorder: one JSON object per span and per request (ADR-007).
     #[arg(long, env = "SPARKPLUG_TRACE_OUT", value_name = "FILE.jsonl")]
@@ -272,13 +279,13 @@ pub struct ServeArgs {
     #[arg(long, env = "SPARKPLUG_SHUTDOWN_GRACE", default_value_t = 30)]
     pub shutdown_grace: u64,
     /// Verify every payload checksum at start (slow; breaks the cold-start gate by design).
-    #[arg(long, env = "SPARKPLUG_VERIFY_PAYLOAD")]
+    #[arg(long, env = "SPARKPLUG_VERIFY_PAYLOAD", value_parser = boolean())]
     pub verify_payload: bool,
     /// Run one decode step before reporting ready (the warm-up step of the cold-start budget).
-    #[arg(long, env = "SPARKPLUG_WARMUP")]
+    #[arg(long, env = "SPARKPLUG_WARMUP", value_parser = boolean())]
     pub warmup: bool,
     /// Leave Nagle's algorithm on for accepted sockets (TCP_NODELAY is on by default).
-    #[arg(long, env = "SPARKPLUG_NO_TCP_NODELAY")]
+    #[arg(long, env = "SPARKPLUG_NO_TCP_NODELAY", value_parser = boolean())]
     pub no_tcp_nodelay: bool,
     /// Applied when a request omits `temperature` (model card: 1.0).
     #[arg(long, env = "SPARKPLUG_DEFAULT_TEMPERATURE", default_value_t = 1.0)]
@@ -297,7 +304,7 @@ pub struct ServeArgs {
     #[arg(long, env = "SPARKPLUG_STREAM_GRANULARITY", default_value = "step")]
     pub stream_granularity: StreamGranularityArg,
     /// Reject unknown request fields instead of ignoring them.
-    #[arg(long, env = "SPARKPLUG_STRICT_REQUESTS")]
+    #[arg(long, env = "SPARKPLUG_STRICT_REQUESTS", value_parser = boolean())]
     pub strict_requests: bool,
     #[command(flatten)]
     pub engine: EngineArgs,
@@ -536,6 +543,51 @@ mod tests {
     fn clap_definition_is_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// The flags of every subcommand, and the global ones, with the variable each reads.
+    fn flags_with_variables() -> Vec<(String, clap::Arg)> {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let args = cli.get_arguments().chain(cli.get_subcommands().flat_map(|c| c.get_arguments()));
+        args.filter_map(|a| Some((a.get_env()?.to_str().unwrap().to_string(), a.clone()))).collect()
+    }
+
+    /// Booleans take `1`/`0` and `true`/`false` from their variable (API_AND_CLI.md §1.1): units and
+    /// environment files write `1`, which clap's parser for a plain `bool` refuses. The list is
+    /// clap's own, so a flag added without the parser fails here.
+    #[test]
+    fn every_boolean_variable_takes_1_0_true_and_false() {
+        use clap::{Arg, ArgAction};
+        let mut booleans = std::collections::BTreeSet::new();
+        for (name, flag) in flags_with_variables().into_iter().filter(|(_, a)| matches!(a.get_action(), ArgAction::SetTrue | ArgAction::SetFalse)) {
+            // The flag's own parser behind an option that takes a value, which is how clap reads a variable.
+            let option = Arg::new("v").long("v").action(ArgAction::Set).value_parser(flag.get_value_parser().clone());
+            let read = |text: &str| clap::Command::new("probe").arg(option.clone()).try_get_matches_from(["probe", "--v", text]);
+            for (text, want) in [("1", true), ("0", false), ("true", true), ("false", false)] {
+                let got = read(text).unwrap_or_else(|e| panic!("{name}={text}: {e}"));
+                assert_eq!(got.get_one::<bool>("v"), Some(&want), "{name}={text}");
+            }
+            assert!(read("maybe").is_err(), "{name}: a value that is neither is an error, not a guess");
+            booleans.insert(name);
+        }
+        for name in ["SPARKPLUG_WARMUP", "SPARKPLUG_STRICT_REQUESTS", "SPARKPLUG_NO_TELEMETRY", "SPARKPLUG_NO_DUAL_STREAM"] {
+            assert!(booleans.contains(name), "{name} is not among {booleans:?}");
+        }
+    }
+
+    /// Every long flag of `serve` has its variable, `--some-flag` as `SPARKPLUG_SOME_FLAG`: the unit,
+    /// its environment example and API_AND_CLI.md §1.1 all promise it.
+    #[test]
+    fn every_flag_of_serve_reads_the_variable_named_after_it() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let serve = cli.find_subcommand("serve").unwrap();
+        for flag in serve.get_arguments().chain(cli.get_arguments()) {
+            let Some(long) = flag.get_long() else { continue };
+            let want = format!("SPARKPLUG_{}", long.replace('-', "_").to_uppercase());
+            assert_eq!(flag.get_env().and_then(|e| e.to_str()), Some(want.as_str()), "--{long}");
+        }
     }
 
     fn engine_args(argv: &[&str]) -> EngineArgs {

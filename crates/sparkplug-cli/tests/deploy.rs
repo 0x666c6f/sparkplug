@@ -1,0 +1,188 @@
+//! The shipped deployment (`deploy/systemd/`) against the real binary. Nothing here repeats the
+//! unit's settings: the tests read the unit and the environment example as systemd does and hand
+//! what they say to `sparkplug serve`, so a flag, a value or an exit code that changes on one side
+//! only fails here and not on a Spark.
+mod common;
+
+use std::collections::BTreeMap;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use common::{bin, code, fixture, http_get_with, metric, s, stderr, stdout, Server};
+
+const UNIT: &str = include_str!("../../../deploy/systemd/sparkplug.service");
+const ENV_EXAMPLE: &str = include_str!("../../../deploy/systemd/sparkplug.env.example");
+const WAIT_READY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/systemd/sparkplug-wait-ready");
+
+type Env = BTreeMap<String, String>;
+
+/// The values of `key=` in one section of the unit, in file order.
+fn directives(section: &str, key: &str) -> Vec<&'static str> {
+    let mut inside = false;
+    let mut found = vec![];
+    for line in UNIT.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line == format!("[{section}]");
+        } else if let Some(value) = line.strip_prefix(key).and_then(|l| l.strip_prefix('=')) {
+            if inside {
+                found.push(value);
+            }
+        }
+    }
+    found
+}
+
+/// The one value of `key=` in `[Service]`.
+fn service(key: &str) -> &'static str {
+    match directives("Service", key)[..] {
+        [one] => one,
+        ref other => panic!("{key}= appears {} times in [Service]", other.len()),
+    }
+}
+
+/// `KEY=VALUE`, with the quotes systemd takes off a value.
+fn assignment(line: &str) -> (String, String) {
+    let (key, value) = line.split_once('=').unwrap_or_else(|| panic!("not an assignment: {line:?}"));
+    let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+    (key.to_string(), value.to_string())
+}
+
+/// What the example leaves commented out, for an operator to turn on: its `#SPARKPLUG_…=…` lines.
+fn commented_examples() -> Vec<(String, String)> {
+    ENV_EXAMPLE.lines().filter_map(|l| l.strip_prefix('#')).filter(|l| l.starts_with("SPARKPLUG_")).map(assignment).collect()
+}
+
+/// The environment of the service: the unit's `Environment=`, overridden by the environment file.
+fn shipped_environment() -> Env {
+    let mut env: Env = directives("Service", "Environment").into_iter().map(assignment).collect();
+    env.extend(ENV_EXAMPLE.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(assignment));
+    env
+}
+
+/// `ExecStart=` without its program, split as systemd splits it: a word `$VAR` becomes the words of
+/// the variable's value, none if it is empty.
+fn exec_start_args(env: &Env) -> Vec<String> {
+    let mut words = service("ExecStart").split_whitespace();
+    assert_eq!(words.next(), Some("/opt/sparkplug/bin/sparkplug"));
+    words
+        .flat_map(|w| match w.strip_prefix('$') {
+            Some(var) => env[var].split_whitespace().map(str::to_string).collect(),
+            None => vec![w.to_string()],
+        })
+        .collect()
+}
+
+/// `serve` as the unit runs it in `env`.
+fn unit_command(env: &Env) -> Command {
+    let mut c = bin();
+    c.args(exec_start_args(env)).envs(env);
+    c
+}
+
+/// `env` on this machine: the tiny artifact, and a port of the kernel's choosing.
+fn here(mut env: Env) -> Env {
+    env.insert("SPARKPLUG_MODEL".into(), s(&fixture().artifact).into());
+    env.insert("SPARKPLUG_PORT".into(), "0".into());
+    env
+}
+
+/// The unit's own readiness probe against `srv`, as `ExecStartPost=` runs it.
+fn wait_ready(srv: &Server, env: &Env, seconds: &str) -> (i32, String) {
+    let port = srv.addr.rsplit(':').next().unwrap();
+    let o = Command::new(WAIT_READY).arg(seconds).envs(env).env("SPARKPLUG_PORT", port).stdin(Stdio::null()).output().unwrap();
+    (code(&o), format!("{}{}", stdout(&o), stderr(&o)))
+}
+
+/// The point of this file: `systemctl start sparkplug` with the files as shipped. The server comes
+/// up, the probe the unit waits on says so, the warm-up step has run, and `systemctl stop` ends in
+/// exit 0.
+#[test]
+fn the_unit_as_shipped_starts_the_server_and_stops_it_cleanly() {
+    let env = here(shipped_environment());
+    let mut srv = Server::try_start(unit_command(&env)).unwrap_or_else(|(code, log)| panic!("the unit's command exits with {code:?}:\n{log}"));
+    assert_eq!(srv.get("/healthz").0, 200);
+    let (exit, said) = wait_ready(&srv, &env, "10");
+    assert_eq!(exit, 0, "{said}");
+    assert_eq!(metric(&srv.get("/metrics").1, "sparkplug_generation_tokens_total"), Some(1.0), "SPARKPLUG_WARMUP runs one decode step before ready");
+    assert_eq!(service("KillSignal"), "SIGTERM");
+    srv.signal(libc::SIGTERM);
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "{}", srv.log.join("\n"));
+}
+
+/// Every line of the example an operator may uncomment, all at once: the server starts with them
+/// and does what they say.
+#[test]
+fn every_commented_example_works_when_it_is_uncommented() {
+    let trace = tempfile::tempdir().unwrap();
+    let mut env = here(shipped_environment());
+    let examples = commented_examples();
+    assert!(examples.len() >= 8, "{examples:?}");
+    env.extend(examples);
+    // What only the operator can fill in, and a directory the unit creates (`LogsDirectory=`).
+    assert_eq!(env.insert("SPARKPLUG_API_KEY".into(), "s3cret".into()).as_deref(), Some(""));
+    let trace_out = trace.path().join("trace.jsonl");
+    env.insert("SPARKPLUG_TRACE_OUT".into(), s(&trace_out).into());
+
+    let srv = Server::try_start(unit_command(&env)).unwrap_or_else(|(code, log)| panic!("serve exits with {code:?}:\n{log}"));
+    assert_eq!(srv.get("/v1/models").0, 401, "the API key is on");
+    let (status, models) = http_get_with(&srv.addr, "/v1/models", "Authorization: Bearer s3cret\r\n");
+    assert_eq!(status, 200, "{models}");
+    for name in ["nemochonk-nano", "spark"] {
+        assert!(models.contains(&format!("\"id\":\"{name}\"")), "SPARKPLUG_EXTRA_ARGS serves both names: {models}");
+    }
+    assert!(trace_out.exists(), "SPARKPLUG_TRACE_OUT is written");
+}
+
+/// A variable `serve` does not read is ignored without a word, so a renamed flag would silently
+/// drop its setting: each one the deployment names has to be in `sparkplug serve --help`, where the
+/// unit and the example send their reader.
+#[test]
+fn every_variable_of_the_deployment_is_one_serve_reads() {
+    let o = bin().args(["serve", "--help"]).output().unwrap();
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let help = stdout(&o);
+    let mut names: Vec<String> = shipped_environment().into_keys().chain(commented_examples().into_iter().map(|e| e.0)).collect();
+    names.retain(|n| n.starts_with("SPARKPLUG_"));
+    assert!(names.iter().any(|n| n == "SPARKPLUG_WARMUP") && names.iter().any(|n| n == "SPARKPLUG_STRICT_REQUESTS"), "{names:?}");
+    for name in names {
+        // Not a flag's: the unit expands it on its command line.
+        if name == "SPARKPLUG_EXTRA_ARGS" {
+            assert!(service("ExecStart").split_whitespace().any(|w| w == "$SPARKPLUG_EXTRA_ARGS"));
+            continue;
+        }
+        assert!(help.contains(&format!("[env: {name}=")) || help.contains(&format!("[env: {name}]")), "serve reads no {name}:\n{help}");
+    }
+}
+
+/// The unit's restart rules against the exit codes of API_AND_CLI.md §1.3: what a restart cannot
+/// fix stays down, a device fault (9) and an unclassified failure (1) come back.
+#[test]
+fn the_unit_restarts_a_faulted_server_and_not_a_misconfigured_one() {
+    assert_eq!(service("Restart"), "on-failure");
+    let stay_down: Vec<i32> = service("RestartPreventExitStatus").split_whitespace().map(|c| c.parse().unwrap()).collect();
+    assert_eq!(stay_down, [2, 3, 4, 5, 6, 7], "usage, artifact, device unsupported, memory, I/O, source mismatch");
+    // Two of them as the binary really exits, from the unit's own command line.
+    let missing = fixture().dir.path().join("missing.splug");
+    for (variable, value, exit) in [("SPARKPLUG_MODEL", s(&missing), 6), ("SPARKPLUG_WARMUP", "maybe", 2), ("SPARKPLUG_EXTRA_ARGS", "--no-such-flag", 2)] {
+        let mut env = here(shipped_environment());
+        env.insert(variable.into(), value.into());
+        let o = unit_command(&env).output().unwrap();
+        assert_eq!(code(&o), exit, "{variable}={value}: {}", stderr(&o));
+        assert!(stay_down.contains(&code(&o)));
+    }
+}
+
+/// The unit's time limits leave room for what they bound: the drain (the grace, then two seconds
+/// for the connections) before SIGKILL, and the readiness probe before the start times out.
+#[test]
+fn the_units_time_limits_leave_room_for_what_they_bound() {
+    let seconds = |v: &str| v.parse::<u64>().unwrap_or_else(|_| panic!("{v:?} is not a number of seconds"));
+    let unit_only: Env = directives("Service", "Environment").into_iter().map(assignment).collect();
+    for env in [unit_only, shipped_environment()] {
+        let grace = seconds(&env["SPARKPLUG_SHUTDOWN_GRACE"]);
+        assert!(seconds(service("TimeoutStopSec")) > grace + 2, "a drain of {grace} s is cut short");
+    }
+    let mut probe = service("ExecStartPost").split_whitespace();
+    assert_eq!(probe.next(), Some("/opt/sparkplug/bin/sparkplug-wait-ready"));
+    assert!(seconds(probe.next().unwrap()) < seconds(service("TimeoutStartSec")));
+}

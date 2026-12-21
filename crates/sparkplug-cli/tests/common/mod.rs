@@ -106,9 +106,14 @@ pub fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
 
 /// One GET on a fresh connection: status and body.
 pub fn http_get(addr: &str, path: &str) -> (u16, String) {
+    http_get_with(addr, path, "")
+}
+
+/// [`http_get`] with more header lines, each ending in `\r\n`.
+pub fn http_get_with(addr: &str, path: &str, headers: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\n\r\n").unwrap();
     let mut r = String::new();
     s.read_to_string(&mut r).unwrap();
     let status = r.split_whitespace().nth(1).unwrap().parse().unwrap();
@@ -120,7 +125,7 @@ pub fn metric(text: &str, series: &str) -> Option<f64> {
     text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.trim().parse().ok())
 }
 
-/// A running `sparkplug serve` on the tiny fixture; killed when dropped.
+/// A running `sparkplug serve`; killed when dropped.
 pub struct Server {
     pub child: Child,
     pub addr: String,
@@ -134,15 +139,14 @@ impl Server {
     /// plus `extra`; returns once it listens. `Err` carries the exit code and stderr of a start
     /// that failed.
     pub fn try_start_on(artifact: &Path, extra: &[&str]) -> Result<Server, (Option<i32>, String)> {
-        let mut child = bin()
-            .args(["serve", s(artifact), "--port", "0", "--max-context", "1024", "--checkpoint-budget", "64MiB"])
-            .args(extra)
-            .env("SPARKPLUG_LOG_LEVEL", "info")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut c = bin();
+        c.args(["serve", s(artifact), "--port", "0", "--max-context", "1024", "--checkpoint-budget", "64MiB"]).args(extra).env("SPARKPLUG_LOG_LEVEL", "info");
+        Server::try_start(c)
+    }
+
+    /// Runs a `serve` command line as it is; returns as [`Server::try_start_on`] does.
+    pub fn try_start(mut command: Command) -> Result<Server, (Option<i32>, String)> {
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
         let err = child.stderr.take().unwrap();
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
