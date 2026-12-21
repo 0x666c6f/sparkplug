@@ -20,6 +20,7 @@ pub struct PoolArgs {
     pub turn_keep: u32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
+    pub max_concurrency: u32,
 }
 
 pub struct Loaded {
@@ -27,6 +28,7 @@ pub struct Loaded {
     pub tokenizer: Tekken,
     pub uuid_hex: String,
     pub residency: &'static str,
+    pub recorder: Option<sparkplug_core::telemetry::FlightRecorder>,
 }
 
 /// Reads only the 256-byte header: which architecture and recipe the file declares.
@@ -73,11 +75,37 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, &mut backend)?;
     tracing::info!(stage = "state", elapsed_s = t0.elapsed().as_secs_f64(), "state pool allocated");
-    let mut cfg =
-        EngineConfig { max_context, queue_capacity: p.queue_capacity, max_prefill_rows: p.max_prefill_rows, default_k: 0, router, ..Default::default() };
+    let mut cfg = EngineConfig {
+        max_context,
+        queue_capacity: p.queue_capacity,
+        max_prefill_rows: p.max_prefill_rows,
+        max_concurrency: p.max_concurrency,
+        default_k: 0,
+        router,
+        ..Default::default()
+    };
     cfg.head.screen = !e.no_head_screen;
+    cfg.telemetry.enabled = !e.no_telemetry;
     let uuid_hex = sparkplug_format::checksum::hex(&store.artifact().header.uuid);
     let engine = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(backend), pool: Box::new(pool) })?;
     tracing::info!("ready in {:.3} s (reference backend, residency host)", t0.elapsed().as_secs_f64());
-    Ok(Loaded { engine: Arc::new(engine), tokenizer, uuid_hex, residency: "host" })
+    let engine = Arc::new(engine);
+    let recorder = match &e.trace_out {
+        Some(path) => Some(
+            sparkplug_core::telemetry::FlightRecorder::start(engine.telemetry().clone(), path)
+                .map_err(|err| Fail::new(crate::fail::IO, format!("--trace-out {}: {err}", path.display())))?,
+        ),
+        None => None,
+    };
+    Ok(Loaded { engine, tokenizer, uuid_hex, residency: "host", recorder })
+}
+
+impl Loaded {
+    /// Drains and closes the flight recorder, if one was requested.
+    pub fn finish_trace(&mut self) -> Result<()> {
+        if let Some(r) = self.recorder.take() {
+            r.finish().map_err(|e| Fail::new(crate::fail::IO, format!("--trace-out: {e}")))?;
+        }
+        Ok(())
+    }
 }

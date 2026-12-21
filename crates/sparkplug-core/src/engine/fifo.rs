@@ -1,4 +1,4 @@
-//! The bounded FIFO queue — the entire "scheduler" (ARCHITECTURE.md §7.3, ADR-003).
+//! The bounded FIFO queue: admission order for the multi-slot engine (ARCHITECTURE.md §7.3, ADR-003).
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -76,6 +76,16 @@ impl Fifo {
                 return Next::Stop;
             }
             g = self.cv.wait(g).unwrap();
+        }
+    }
+
+    /// The next request without blocking: `None` if the queue is empty and open.
+    pub fn try_pop(&self) -> Option<Next> {
+        let mut g = self.inner.lock().unwrap();
+        match g.items.pop_front() {
+            Some(q) => Some(Next::Request(Box::new(q))),
+            None if !g.open => Some(Next::Stop),
+            None => None,
         }
     }
 

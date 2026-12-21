@@ -46,6 +46,9 @@ mod tests {
         assert!(sizes.contains(&("SpkStepCtl", 512)));
         assert!(sizes.contains(&("SpkSlotView", 288)));
         assert!(sizes.contains(&("SpkWeight", 88)));
+        // ADR-003 (revised): the batch view and the 16 MiB staging buffer's record.
+        assert!(sizes.contains(&("SpkBatchView", 256)));
+        assert!(sizes.contains(&("SpkStagingView", 64)));
         assert_eq!(c_layout()[0], 152, "SpkDeviceInfo");
     }
 }

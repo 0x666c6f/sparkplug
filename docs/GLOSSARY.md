@@ -78,8 +78,22 @@ _Avoid_: token latency (a chunk can carry up to 1 + K tokens)
 A benchmark repetition of a prompt whose prefix is already in the prefix cache.
 
 **c1**:
-Exactly one request being generated at any instant. `c2` is two. Version 1 of sparkplug is strictly c1.
+Exactly one request being generated at any instant; `c8` is eight. The decode gates are measured at c1 (the
+B = 1 fast path); version 1 serves up to `--max-concurrency` (default 8) requests at once.
 _Avoid_: single-threaded, batch size 1, concurrency level
+
+**Mode tag**:
+The label every telemetry record and `bench` report carries: `lossless_k0` (K = 0, default router and head),
+`speculative` (K > 0, distribution-preserving) or `lossy` (a router or head setting more aggressive than the
+defaults). Numbers with different mode tags are not comparable.
+
+**mean_a**:
+Tokens committed per decode step of a request, `Σ(1 + accepted) ÷ steps`; 1.0 at K = 0.
+_Avoid_: acceptance rate (that is accepted ÷ drafted)
+
+**Event gap**:
+The client-observed time between consecutive streamed events (SSE chunks over HTTP), reported as
+p50/p95/p99/max next to the engine-side ITL.
 
 ---
 
@@ -267,12 +281,22 @@ Running the trunk over prompt tokens that are not yet in state, producing state 
 _Avoid_: prompt processing, encode
 
 **Step**:
-One trunk pass during decode over a window, followed by head, sampling, verification and drafting. One step emits 1 to 1 + K tokens.
+One trunk pass during decode over a window, followed by head, sampling, verification and drafting. One step emits 1 to 1 + K tokens per slot.
 _Avoid_: iteration, forward, tick
 
+**Tick**:
+One round of the engine thread in which every active request advances by one unit — a prefill pass or a decode step; the decode steps of a tick form one batch.
+
+**Batch**:
+The decoding slots of one tick, B of them, run by the step graph captured for the next size in {1, 2, 4, 8}; MTP runs only at B ≤ 2.
+_Avoid_: batch (for the rows of one slot's window)
+
+**B = 1 fast path**:
+A batch of one slot: the default full-step graph with K = 2, the configuration of the decode gates.
+
 **Row**:
-One token position's vector travelling through a pass. A decode step has 1 + K rows.
-_Avoid_: batch element, sequence (rows of a c1 step all belong to one sequence)
+One token position's vector travelling through a pass. A decode step has B × (1 + K) rows; `slot_of_row` names each row's slot.
+_Avoid_: batch element, sequence
 
 **Window**:
 The rows of one decode step: the last emitted token followed by the K draft tokens.

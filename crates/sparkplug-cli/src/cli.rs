@@ -107,6 +107,12 @@ pub struct EngineArgs {
     pub no_router_pruning: bool,
     #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN")]
     pub no_head_screen: bool,
+    /// Turn off the default-on telemetry (histograms, span ring, /metrics series of ADR-007).
+    #[arg(long, env = "SPARKPLUG_NO_TELEMETRY")]
+    pub no_telemetry: bool,
+    /// JSONL flight recorder: one JSON object per span and per request (ADR-007).
+    #[arg(long, env = "SPARKPLUG_TRACE_OUT", value_name = "FILE.jsonl")]
+    pub trace_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -123,8 +129,12 @@ pub struct ServeArgs {
     pub served_model_name: Vec<String>,
     #[arg(long, env = "SPARKPLUG_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
-    #[arg(long, env = "SPARKPLUG_SLOTS", default_value_t = 4)]
-    pub slots: u32,
+    /// Requests decoding at once (multi-slot continuous batching); 1 is the strict FIFO.
+    #[arg(long, env = "SPARKPLUG_MAX_CONCURRENCY", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub max_concurrency: u32,
+    /// State slots; default = --max-concurrency.
+    #[arg(long, env = "SPARKPLUG_SLOTS")]
+    pub slots: Option<u32>,
     #[arg(long, env = "SPARKPLUG_CHECKPOINT_BUDGET", default_value = "4GiB", value_parser = parse_size)]
     pub checkpoint_budget: u64,
     #[arg(long, env = "SPARKPLUG_TURN_KEEP", default_value_t = 8)]
@@ -137,6 +147,9 @@ pub struct ServeArgs {
     pub max_body_bytes: u64,
     #[arg(long, env = "SPARKPLUG_SHUTDOWN_GRACE", default_value_t = 30)]
     pub shutdown_grace: u64,
+    /// Leave Nagle's algorithm on for accepted sockets (TCP_NODELAY is on by default).
+    #[arg(long, env = "SPARKPLUG_NO_TCP_NODELAY")]
+    pub no_tcp_nodelay: bool,
     #[command(flatten)]
     pub engine: EngineArgs,
 }
@@ -213,6 +226,16 @@ pub struct BenchArgs {
     pub gate: bool,
     #[arg(long, value_name = "FILE.json")]
     pub report: Option<PathBuf>,
+    /// The user message of the decode suite (default: a fixed bench text).
+    #[arg(long)]
+    pub prompt: Option<String>,
+    #[arg(long, default_value_t = 256)]
+    pub max_tokens: u32,
+    /// Warm passes after the cold one.
+    #[arg(long, visible_alias = "passes", default_value_t = 5)]
+    pub warm_passes: u32,
+    #[command(flatten)]
+    pub engine: EngineArgs,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

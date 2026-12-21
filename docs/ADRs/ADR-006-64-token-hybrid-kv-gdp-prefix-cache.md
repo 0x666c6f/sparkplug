@@ -70,4 +70,9 @@ a previous one.
   ([SPEC.md](../SPEC.md) §4.4).
 - The design fixes the grid at 64 in the artifact's architecture geometry; changing it is an
   architecture-adapter change, not an engine change.
-- Slots are independent, which is what leaves c2 open ([ADR-003](ADR-003-strict-c1-v1-fifo.md)).
+- Slots are independent, which is what makes multi-slot batching possible: a prompt sharing a prefix with
+  a busy slot forks that prefix into a free slot, so the 64-token cache is shared across slots without
+  aliasing ([ADR-003](ADR-003-strict-c1-v1-fifo.md), revised).
+- **Measured (Spark A Track 1, GO):** 64-token sub-block reuse cut repeat TTFT by 36 % (369 → 234 ms).
+  Telemetry ([ADR-007](ADR-007-telemetry.md)) tracks the exact cached tokens, the hit rate and TTFT per
+  cache outcome (`miss`, `repeat`, `continuation`) so the result is re-checked on every run.

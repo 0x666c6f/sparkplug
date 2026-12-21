@@ -25,7 +25,17 @@ pub const SPK_REG_READ_ONLY: u32 = 2;
 pub const SPK_MEM_STATE: u32 = 0;
 pub const SPK_MEM_SCRATCH: u32 = 1;
 pub const SPK_MEM_CONTROL: u32 = 2;
+/// Pinned host memory with a device alias (`cudaHostAlloc(cudaHostAllocMapped)`): the token /
+/// output readback staging buffer (ARCHITECTURE.md §5.3).
+pub const SPK_MEM_STAGING: u32 = 3;
 pub const SPK_ADVISE_READ_MOSTLY: u32 = 1;
+
+/// Largest `--max-concurrency` (slots decoding in one batch step).
+pub const SPK_MAX_BATCH: u32 = 16;
+/// MTP runs (K > 0) only while the batch has at most this many slots; above it K = 0.
+pub const SPK_MTP_MAX_BATCH: u32 = 2;
+/// Size of the pinned host staging buffer for zero-jitter token / output readback.
+pub const SPK_STAGING_BYTES: u64 = 16 << 20;
 
 pub const SPK_ROWS_ALL: u32 = 0;
 pub const SPK_ROWS_COMMIT: u32 = 1;
@@ -119,7 +129,13 @@ pub struct SpkStepCtl {
     pub context_len: u64,
     pub ring_base: u32,
     pub flags_in: u32,
-    pub pad0: [u8; 64],
+    /// The slot this block drives (never implicitly 0).
+    pub slot_id: u32,
+    /// Entry of this block in the batch view; 0 on the B = 1 fast path.
+    pub batch_index: u32,
+    /// Device address of the `SpkBatchView` of a multi-slot step; 0 (NULL) = the B = 1 fast path.
+    pub batch: Dev,
+    pub pad0: [u8; 48],
     pub n_emit: u32,
     pub n_acc: u32,
     pub emit_ids: [u32; 8],
@@ -152,7 +168,10 @@ impl Default for SpkStepCtl {
             context_len: 0,
             ring_base: 0,
             flags_in: 0,
-            pad0: [0; 64],
+            slot_id: 0,
+            batch_index: 0,
+            batch: 0,
+            pad0: [0; 48],
             n_emit: 0,
             n_acc: 0,
             emit_ids: [0; 8],
@@ -190,7 +209,10 @@ impl SpkStepCtl {
         w.u64(self.context_len);
         w.u32(self.ring_base);
         w.u32(self.flags_in);
-        w.at += 64;
+        w.u32(self.slot_id);
+        w.u32(self.batch_index);
+        w.u64(self.batch);
+        w.at += 48;
         w.u32(self.n_emit);
         w.u32(self.n_acc);
         self.emit_ids.iter().for_each(|&v| w.u32(v));
@@ -221,7 +243,10 @@ impl SpkStepCtl {
         c.context_len = r.u64();
         c.ring_base = r.u32();
         c.flags_in = r.u32();
-        r.at += 64;
+        c.slot_id = r.u32();
+        c.batch_index = r.u32();
+        c.batch = r.u64();
+        r.at += 48;
         c.n_emit = r.u32();
         c.n_acc = r.u32();
         c.emit_ids.iter_mut().for_each(|v| *v = r.u32());
@@ -314,6 +339,90 @@ impl SpkSlotView {
         s.recurrent_bytes = r.u64();
         s
     }
+}
+
+/// The slots of one multi-slot decode step (ARCHITECTURE.md §5.3, ADR-003). Lives in
+/// `SPK_MEM_CONTROL` at an engine-lifetime address that every per-batch-size step graph bakes in;
+/// the host rewrites it when the batch composition changes. Entry `b` drives slot `slot_ids[b]`
+/// through `ctls[b]`; entries `≥ batch_size` up to `graph_batch` are padding the graph skips.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpkBatchView {
+    /// B: decoding slots this step, 1 ..= `SPK_MAX_BATCH`.
+    pub batch_size: u32,
+    /// B of the captured graph that runs the step: 1, 2, 4 or 8 (B > 8 runs as several launches).
+    pub graph_batch: u32,
+    /// K for every slot of the step: 0 when `batch_size > SPK_MTP_MAX_BATCH`.
+    pub k_drafts: u32,
+    pub flags: u32,
+    pub slot_ids: [u32; 16],
+    /// `SpkStepCtl[SPK_MAX_BATCH]`, entry `b` for slot `slot_ids[b]`.
+    pub ctls: Dev,
+    /// `SpkSlotView[slots]`, indexed by slot id.
+    pub slot_table: Dev,
+    /// The `SpkStagingView` of the readback buffer.
+    pub staging: Dev,
+    pub pad: [u8; 152],
+}
+
+impl Default for SpkBatchView {
+    fn default() -> Self {
+        SpkBatchView { batch_size: 0, graph_batch: 0, k_drafts: 0, flags: 0, slot_ids: [0; 16], ctls: 0, slot_table: 0, staging: 0, pad: [0; 152] }
+    }
+}
+
+impl SpkBatchView {
+    pub const BYTES: usize = 256;
+
+    pub fn to_bytes(&self) -> [u8; 256] {
+        let mut out = [0u8; 256];
+        let mut w = Writer { buf: &mut out, at: 0 };
+        w.u32(self.batch_size);
+        w.u32(self.graph_batch);
+        w.u32(self.k_drafts);
+        w.u32(self.flags);
+        self.slot_ids.iter().for_each(|&v| w.u32(v));
+        w.u64(self.ctls);
+        w.u64(self.slot_table);
+        w.u64(self.staging);
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> SpkBatchView {
+        let mut r = Reader { buf: b, at: 0 };
+        let mut v = SpkBatchView { batch_size: r.u32(), graph_batch: r.u32(), k_drafts: r.u32(), flags: r.u32(), ..Default::default() };
+        v.slot_ids.iter_mut().for_each(|x| *x = r.u32());
+        v.ctls = r.u64();
+        v.slot_table = r.u64();
+        v.staging = r.u64();
+        v
+    }
+}
+
+/// The 16 MiB pinned host staging buffer (`SPK_MEM_STAGING`): the device appends one fixed-size
+/// record per step (emitted ids, `n_emit`, flags per batch entry) and the host consumes them in
+/// order, so token readback never waits on a pageable copy or a page fault.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpkStagingView {
+    /// Pinned host address.
+    pub host: Dev,
+    /// Device alias of `host`.
+    pub dev: Dev,
+    /// `SPK_STAGING_BYTES`.
+    pub bytes: u64,
+    /// Records written (device).
+    pub write_seq: u64,
+    /// Records consumed (host).
+    pub read_seq: u64,
+    pub record_bytes: u32,
+    /// `bytes / record_bytes`.
+    pub records: u32,
+    pub pad: [u8; 16],
+}
+
+impl SpkStagingView {
+    pub const BYTES: usize = 64;
 }
 
 /// K01 arguments.
@@ -593,6 +702,9 @@ pub fn abi_layout() -> AbiLayout {
                 context_len,
                 ring_base,
                 flags_in,
+                slot_id,
+                batch_index,
+                batch,
                 pad0,
                 n_emit,
                 n_acc,
@@ -608,6 +720,8 @@ pub fn abi_layout() -> AbiLayout {
             ]
         ),
         layout!(SpkSlotView, "SpkSlotView", [kv_rows, index_keys, ring, capacity_tokens, kv_layers, ring_entries, recurrent_bytes]),
+        layout!(SpkBatchView, "SpkBatchView", [batch_size, graph_batch, k_drafts, flags, slot_ids, ctls, slot_table, staging, pad]),
+        layout!(SpkStagingView, "SpkStagingView", [host, dev, bytes, write_seq, read_seq, record_bytes, records, pad]),
         layout!(SpkEmbedGatherArgs, "SpkEmbedGatherArgs", [ctl, ids, table, streams, plain, rows, d_model]),
         layout!(
             SpkResidNormArgs,
@@ -736,6 +850,11 @@ const _: () = assert!(std::mem::offset_of!(SpkStepCtl, n_emit) == 256);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, context_len) == 176);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, prev_ring_base) == 380);
 const _: () = assert!(std::mem::size_of::<SpkSlotView>() == 288);
+const _: () = assert!(std::mem::offset_of!(SpkStepCtl, slot_id) == 192);
+const _: () = assert!(std::mem::offset_of!(SpkStepCtl, batch) == 200);
+const _: () = assert!(std::mem::size_of::<SpkBatchView>() == 256);
+const _: () = assert!(std::mem::offset_of!(SpkBatchView, ctls) == 80);
+const _: () = assert!(std::mem::size_of::<SpkStagingView>() == 64);
 const _: () = assert!(std::mem::size_of::<SpkWeight>() == 88);
 const _: () = assert!(std::mem::size_of::<SpkDeviceInfo>() == 152);
 
@@ -785,8 +904,10 @@ impl KernelCall<'_> {
 pub enum MemClass {
     State,
     Scratch,
-    /// Host- and device-visible (step control block, active-slot record).
+    /// Host- and device-visible (step control block, active-slot record, batch view).
     Control,
+    /// Pinned host memory with a device alias: the readback staging buffer.
+    Staging,
 }
 
 /// An allocation made by a backend.
@@ -864,6 +985,32 @@ mod tests {
         assert_eq!(u32::from_le_bytes(b[380..384].try_into().unwrap()), 9);
         let back = SpkStepCtl::from_bytes(&b);
         assert_eq!(back.to_bytes(), b);
+    }
+
+    #[test]
+    fn step_ctl_carries_the_slot_and_batch_in_former_padding() {
+        let c = SpkStepCtl { slot_id: 5, batch_index: 3, batch: 0xBEEF_0000, ..Default::default() };
+        let b = c.to_bytes();
+        assert_eq!(u32::from_le_bytes(b[192..196].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(b[196..200].try_into().unwrap()), 3);
+        assert_eq!(u64::from_le_bytes(b[200..208].try_into().unwrap()), 0xBEEF_0000);
+        assert!(b[208..256].iter().all(|&x| x == 0));
+        let back = SpkStepCtl::from_bytes(&b);
+        assert_eq!((back.slot_id, back.batch_index, back.batch), (5, 3, 0xBEEF_0000));
+    }
+
+    #[test]
+    fn batch_view_round_trips_at_its_c_offsets() {
+        let mut v = SpkBatchView { batch_size: 3, graph_batch: 4, k_drafts: 0, ctls: 0x1000, slot_table: 0x2000, staging: 0x3000, ..Default::default() };
+        v.slot_ids[..3].copy_from_slice(&[2, 0, 7]);
+        let b = v.to_bytes();
+        assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 7);
+        assert_eq!(u64::from_le_bytes(b[80..88].try_into().unwrap()), 0x1000);
+        assert_eq!(u64::from_le_bytes(b[96..104].try_into().unwrap()), 0x3000);
+        assert_eq!(SpkBatchView::from_bytes(&b), v);
+        assert_eq!(SPK_STAGING_BYTES, 16 * 1024 * 1024);
+        const { assert!(SPK_MTP_MAX_BATCH < SPK_MAX_BATCH) };
     }
 
     #[test]

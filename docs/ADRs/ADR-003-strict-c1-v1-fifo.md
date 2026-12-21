@@ -1,47 +1,107 @@
-# ADR-003: Strictly one active request in version 1, with a FIFO queue
+# ADR-003 (revised): Multi-slot continuous batching with a dedicated B = 1 fast path
 
-**Status:** accepted (2026-12-20)
+**Status:** accepted (2026-12-20) as "strictly one active request in version 1, with a FIFO queue";
+**revised 2026-12-21** — the strict-c1 lock-in is superseded by multi-slot continuous batching. The
+filename is kept so that every existing link resolves; the original decision is summarised under
+[History](#history).
 
-Version 1 generates for exactly one request at a time (c1). Other accepted requests wait in a bounded
-first-in-first-out queue; there is no batching, scheduler, pre-emption, priority or time slicing. State
-is laid out so that a second concurrent request (c2) can be added later without changing existing
-structures.
+Version 1 generates for up to `--max-concurrency` requests at once (default **8**, configurable
+**1 … 16**), each in its own state slot, advanced together by one engine thread: **continuous
+batching**. A request arriving while others decode is admitted at the next engine tick if a slot is
+free; otherwise it waits in the bounded FIFO queue. A single active request runs a **dedicated
+zero-overhead B = 1 fast path** — the full-step CUDA graph with MTP K = 2 — so the c1 headline number
+of [SPEC.md](../SPEC.md) §10 (G-D1) is unaffected by the batching machinery.
 
 ## Context
 
-sparkplug serves a single user. The baseline is built for 16 concurrent sequences: it captures 65 CUDA
-graphs for different batch shapes, pages a 12 GiB KV pool in 1,344-token blocks, and runs a scheduler and
-a batch-aware sampler on every step `[STUDY §4.2, §4.4]`. At c1 that machinery is pure cost: 5.83 ms of
-a 23.06 ms step is not memory traffic `[STUDY §1.7]`. Its throughput at higher concurrency (180.69 tok/s
-at c4, 237.96 at c8 `[STUDY §1.5]`) is real, and is knowingly given up.
+The original decision gave up concurrent throughput (the baseline reaches 180.69 tok/s at c4 and
+237.96 at c8 `[STUDY §1.5]`) to keep every number a c1 number. Three things changed:
+
+- **Users are not one stream.** Agents fan out sub-requests; chat front-ends issue title and summary
+  requests next to the main turn. Under strict c1 each waits a full generation in the queue.
+- **The state layout was already c2-ready** (self-contained, position-indexed slots addressed through a
+  slot record; `slot_of_row[8]` in the step control block; decode kernels written for up to 8 rows), so
+  batching is additions, not changes.
+- **The MTP trade-off flips with concurrency.** The `oMLX` finding: drafts pay off while the step is
+  bandwidth-bound by weights; once a batch of B > 2 sequences fills the step with useful rows, `1 + K`
+  rows per sequence add compute and verification cost without adding bandwidth headroom, and MTP becomes
+  a net loss. The baseline's own c4/c8 numbers are consistent with that.
+
+What must not change: the c1 step. Its budget leaves 0.17 ms for overhead at the best measured
+acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat it.
 
 ## Considered options
 
 | Option | Why not |
 |---|---|
-| Continuous batching from the start | Requires a scheduler, shape-polymorphic graphs or many captured shapes, paged state and per-row sampling parameters: the baseline's overheads, rebuilt. |
-| c2 from the start | Doubles the graph shapes and the state ring, and makes every latency number depend on whether a second request is present, while the stated user is one person. |
-| Reject concurrent requests outright | Breaks ordinary clients that open a second connection (a title generator, a retry). A queue costs a bounded channel. |
-| **c1 with a FIFO queue, c2-ready state** | Chosen. |
+| Keep strict c1 (the original decision) | Parallel sub-requests and side requests serialise behind each other; the machine idles at a fraction of its throughput under any concurrent load. |
+| The baseline's design: paged KV pool, 65 captured graphs, a general scheduler on every step | 5.83 ms of residual per 23.06 ms c1 step `[STUDY §1.7]`: exactly the overhead the c1 gate cannot afford. |
+| Batching with one shape-polymorphic graph | Polymorphic graphs on `sm_121a` either re-capture or run eager; both cost the c1 step. |
+| **Multi-slot continuous batching: per-batch-size graphs, MTP only for B ≤ 2, a B = 1 fast path that is the M2 step graph unchanged** | Chosen. |
 
 ## Decision details
 
-- The queue is the bounded command channel into the single engine thread (default capacity 8). A full
-  queue returns HTTP 429 with `Retry-After`. A client that disconnects while queued is removed.
-- The decode window is the rows of one sequence: `1 + K ≤ 3`. One fused step graph covers the default
-  shape; no shape polymorphism.
-- What keeps c2 open: slots are self-contained and position-indexed; kernels address state through an
-  active-slot record rather than baked pointers; the step control block reserves `slot_of_row[8]`; decode
-  kernels are written for up to 8 rows (one `n8` tensor-core operand); sampling parameters are per
-  control block.
-- What c2 would add: a second state ring and active-slot record, step graphs for `2 × (1 + K)` rows, and
-  an admission rule. Nothing existing would change shape.
+- **Admission.** At most `min(--max-concurrency, --slots)` requests are between `Admitted` and
+  `Finalizing` (invariant I1, revised). Requests are admitted in arrival order (I2 unchanged); the
+  bounded FIFO queue (`--queue-capacity`, default 8) holds the rest and answers HTTP 429 with
+  `Retry-After` when full. `--max-concurrency 1` is the original strict-c1 FIFO.
+- **The engine tick.** One engine thread advances every active request by one unit per tick, in
+  admission order: one prefill pass (≤ 8,192 rows, the Track 2 chunk) or one decode step. Long prefills
+  are therefore chunked and interleaved with the other slots' decode steps instead of stalling them.
+- **The batch step.** The decoding slots of a tick form one batch step of size B. Its slots, graph
+  batch and K are described by `SpkBatchView` (`batch_size`, `graph_batch`, `k_drafts`,
+  `slot_ids[16]`, the per-slot step control blocks and the slot table); every launcher that takes a
+  `SpkStepCtl*` reaches it through `ctl->batch`, and `ctl->batch == NULL` is the B = 1 fast path. No
+  kernel or FFI entry point assumes slot 0 or B = 1: the step control block carries its `slot_id`, and
+  `slot_of_row[]` the slot of each row.
+- **Per-batch-size CUDA graphs** for **B = 1, 2, 4, 8**: a batch runs on the smallest captured B that
+  holds it (padding entries are skipped by the kernels); B = 9 … 16 runs as one B = 8 launch plus one
+  for the remainder. Graph addresses (control blocks, batch view, slot table, scratch) are
+  engine-lifetime constants, so changing the batch composition rewrites data, never a graph.
+- **MTP concurrency policy.** K = `--mtp-k` (2) while **B ≤ 2**; **K = 0 for B > 2**
+  (`SPK_MTP_MAX_BATCH = 2`). The policy is evaluated per batch step and recorded per step and per
+  request (`k_effective_max`), and the telemetry mode tag keeps speculative and K = 0 numbers apart
+  ([ADR-007](ADR-007-telemetry.md)).
+- **The B = 1 fast path** is the M2 full-step graph with MTP K = 2 exactly as specified before this
+  revision: one graph launch per step, the device advances position, window and ring base itself, and
+  the host writes nothing between steps (the slot record and control block are swapped only when the
+  resident slot changes, which never happens with one active request).
+- **State.** Each slot owns its KV arena *and its own GDP state ring* (`ring_entries × 28,409,856 B`).
+  Slots share one 64-token-grid prefix cache: a prompt whose longest cached prefix lives in a slot that
+  another active request holds is **forked** into a free slot — the KV rows `[0, R)` copied and the GDP
+  checkpoint at `R` restored into the new slot's ring — so concurrent conversations sharing a system
+  prompt or a conversation history never recompute it ([ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)).
+- **Readback.** Per-step outputs of every batch entry (emitted ids, `n_emit`, flags) are appended by the
+  device to a **16 MiB pinned host staging buffer** (`SPK_MEM_STAGING`, `SpkStagingView`), so token
+  readback never waits on a pageable copy or a page fault (ARCHITECTURE.md §5.3).
+- **Sampling parameters are per control block**, so every slot keeps its own temperature, seed and
+  stop ids; I8 (tokens depend only on prompt, parameters and seed) holds per slot.
+
+What M0 implements on the CPU reference backend: the slot table with exclusive leases and per-slot
+rings, prefix forking, admission up to `min(max_concurrency, slots)`, the interleaved tick, the batch
+plan and MTP policy, the ABI (`SpkBatchView`, `SpkStagingView`, `slot_id`, `batch`), and per-step
+telemetry. The reference backend executes a batch step as one B = 1 program per slot behind the same
+control addresses; the batched kernels and per-batch-size graphs are M1–M2 work (ROADMAP.md).
 
 ## Consequences
 
-- Throughput under concurrent load is far below the baseline's: two simultaneous clients each see half
-  the machine in turn, not a batch.
-- Every performance number is a c1 number, which makes gates unambiguous.
-- No fairness or starvation questions exist beyond arrival order.
-- The engine thread owns all GPU objects; there are no locks around the model.
-- Agents that issue parallel sub-requests will queue; this is documented in the API contract.
+- Concurrent clients share the machine as a batch instead of queuing behind each other; aggregate
+  throughput under load approaches the baseline's batched numbers instead of staying at c1.
+- The c1 gate is measured exactly as before (`bench --suite decode`, one client): with one active
+  request the engine runs the B = 1 fast path, so batching costs the c1 step nothing.
+- Every step and every request records its batch size and effective K; numbers measured at B > 1 are
+  never reported as c1 numbers, and `lossless_k0` numbers are never mixed with speculative ones.
+- Fairness is per tick and in arrival order; there is no priority or pre-emption. A long prefill is
+  chunked at 8,192 rows and interleaved, so it delays the other slots by one chunk per tick, not by the
+  whole prompt.
+- The engine thread still owns all GPU objects; there are no locks around the model.
+- Memory: one KV arena and one GDP ring per slot. With the defaults (8 slots, 131,072 tokens) the arenas
+  reserve 6,228,541,440 B, touched lazily, and the rings 909,115,392 B (ARCHITECTURE.md §6).
+
+## History
+
+The original decision (2026-12-20): exactly one request generated at a time (c1); others wait in a
+bounded FIFO queue; no batching, scheduler, pre-emption, priority or time slicing; state laid out so
+that c2 could be added later without changing existing structures. Its c2-readiness provisions —
+self-contained slots, the slot record, `slot_of_row[8]`, 8-row decode kernels, per-control-block
+sampling parameters — are exactly what this revision builds on.

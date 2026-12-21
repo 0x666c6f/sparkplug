@@ -155,3 +155,64 @@ async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     let (s, _, body) = call(&app, chat(&big)).await;
     assert_eq!((s, error_code(&body).as_str()), (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"));
 }
+
+#[tokio::test]
+async fn metrics_include_default_on_telemetry_with_sub_ms_buckets() {
+    let (_, _, body) = call(&app(None), get("/metrics")).await;
+    for needle in [
+        "sparkplug_telemetry_enabled 1\n",
+        "# TYPE sparkplug_itl_seconds histogram\n",
+        "sparkplug_itl_seconds_bucket{le=\"0.0005\"} 0\n",
+        "sparkplug_decode_step_seconds_bucket{le=\"0.0001\"} 0\n",
+        "# TYPE sparkplug_sse_event_gap_seconds histogram\n",
+        "sparkplug_requests_by_mode_total{mode=\"lossless_k0\"} 0\n",
+        "sparkplug_requests_by_mode_total{mode=\"speculative\"} 0\n",
+        "sparkplug_requests_by_mode_total{mode=\"lossy\"} 0\n",
+        "sparkplug_http_connections_total",
+    ] {
+        assert!(body.contains(needle), "missing {needle:?} in\n{body}");
+    }
+    for line in body.lines().filter(|l| !l.starts_with('#')) {
+        assert!(line.starts_with("sparkplug_"), "{line}");
+    }
+}
+
+#[test]
+fn tcp_nodelay_is_on_by_default() {
+    assert!(ServerConfig::default().tcp_nodelay);
+}
+
+/// Every accepted socket gets TCP_NODELAY (SSE token events must not wait for Nagle's algorithm).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_sockets_get_tcp_nodelay() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let store = Arc::new(MemStore::from_bytes(artifact()).unwrap());
+    let arch = sparkplug_models::arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+    let mut backend = ReferenceBackend::new();
+    let pool =
+        HostStatePool::new(arch.state_geometry(), PoolConfig { slots: 1, capacity_tokens: 1024, checkpoint_budget: 1 << 20, turn_keep: 4 }, &mut backend)
+            .unwrap();
+    let engine = Engine::open(
+        EngineConfig { max_context: 1024, ..Default::default() },
+        EngineParts { arch, weights: store, backend: Box::new(backend), pool: Box::new(pool) },
+    )
+    .unwrap();
+    let state = AppState::new(Arc::new(engine), ServerConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(sparkplug_server::serve(listener, state, async move {
+        let _ = rx.await;
+    }));
+    let mut last = String::new();
+    for _ in 0..2 {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        last.clear();
+        s.read_to_string(&mut last).await.unwrap();
+    }
+    let _ = tx.send(());
+    server.await.unwrap().unwrap();
+    assert!(last.contains("sparkplug_http_connections_total 2\n"), "{last}");
+    assert!(last.contains("sparkplug_http_connections_nodelay_total 2\n"), "{last}");
+}

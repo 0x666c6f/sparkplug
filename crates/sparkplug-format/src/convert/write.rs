@@ -170,6 +170,7 @@ fn hash_range(file: &File, path: &Path, off: u64, len: u64) -> Result<[u8; 32], 
         let n = (len - pos).min(buf.len() as u64) as usize;
         file.read_exact_at(&mut buf[..n], off + pos).map_err(io(path))?;
         h.update(&buf[..n]);
+        crate::pagecache::drop_range(file, off + pos, n as u64);
         pos += n as u64;
     }
     Ok(*h.finalize().as_bytes())
@@ -423,5 +424,7 @@ fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], f
     file.sync_all().map_err(io(path))?;
     file.write_all_at(&hb, 0).map_err(io(path))?;
     file.sync_all().map_err(io(path))?;
+    // Written and synced: the converter's ~32 GB of output need not stay resident.
+    crate::pagecache::drop_file(file);
     Ok(payload_blake3)
 }

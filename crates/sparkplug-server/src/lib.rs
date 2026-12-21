@@ -1,10 +1,13 @@
 //! sparkplug-server: the OpenAI-compatible HTTP surface of API_AND_CLI.md §6.
 //!
 //! M0 skeleton: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models`,
-//! `/metrics`, the error format of §6.9, and request validation for `/v1/chat/completions`.
+//! `/metrics` (engine counters plus the default-on telemetry of ADR-007), the error format of
+//! §6.9, and request validation for `/v1/chat/completions`. Every accepted socket gets
+//! `TCP_NODELAY` (on by default) so SSE token events leave as soon as they are written.
 //! Generation over HTTP (Tekken v15 rendering §6.4, output parsing §6.5, SSE §6.3) arrives in M1;
 //! until then a valid chat request is answered with 501 `not_implemented`.
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +18,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use sparkplug_core::engine::Engine;
@@ -33,6 +37,10 @@ pub struct ServerConfig {
     pub artifact_uuid: String,
     pub residency: String,
     pub mtp_k: u8,
+    /// `TCP_NODELAY` on every accepted connection (default on; `--no-tcp-nodelay` turns it off).
+    pub tcp_nodelay: bool,
+    /// `--max-concurrency` as configured (reported by `/healthz` and `/v1/models`).
+    pub max_concurrency: u32,
 }
 
 impl Default for ServerConfig {
@@ -44,6 +52,8 @@ impl Default for ServerConfig {
             artifact_uuid: String::new(),
             residency: "host".into(),
             mtp_k: 0,
+            tcp_nodelay: true,
+            max_concurrency: sparkplug_core::engine::DEFAULT_MAX_CONCURRENCY,
         }
     }
 }
@@ -52,6 +62,28 @@ struct Inner {
     engine: Arc<Engine>,
     cfg: ServerConfig,
     started: Instant,
+    conn: Arc<ConnCounters>,
+}
+
+/// Accepted connections, and how many got `TCP_NODELAY`.
+#[derive(Debug, Default)]
+pub struct ConnCounters {
+    pub accepted: AtomicU64,
+    pub nodelay: AtomicU64,
+}
+
+/// Applies the socket options of `cfg` to an accepted connection.
+pub fn configure_socket(tcp: &tokio::net::TcpStream, cfg: &ServerConfig, counters: &ConnCounters) {
+    counters.accepted.fetch_add(1, Ordering::Relaxed);
+    if cfg.tcp_nodelay {
+        match tcp.set_nodelay(true).and_then(|_| tcp.nodelay()) {
+            Ok(true) => {
+                counters.nodelay.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => tracing::warn!("TCP_NODELAY did not stick on an accepted connection"),
+            Err(e) => tracing::warn!("cannot set TCP_NODELAY: {e}"),
+        }
+    }
 }
 
 /// Shared server state.
@@ -60,7 +92,11 @@ pub struct AppState(Arc<Inner>);
 
 impl AppState {
     pub fn new(engine: Arc<Engine>, cfg: ServerConfig) -> AppState {
-        AppState(Arc::new(Inner { engine, cfg, started: Instant::now() }))
+        AppState(Arc::new(Inner { engine, cfg, started: Instant::now(), conn: Arc::default() }))
+    }
+
+    pub fn connections(&self) -> &ConnCounters {
+        &self.0.conn
     }
 }
 
@@ -111,12 +147,15 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Serves `router(state)` on `listener` until `shutdown` resolves.
+/// Serves `router(state)` on `listener` until `shutdown` resolves. Accepted sockets get the
+/// options of [`configure_socket`] (`TCP_NODELAY` by default).
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let (cfg, counters) = (state.0.cfg.clone(), state.0.conn.clone());
+    let listener = listener.tap_io(move |tcp| configure_socket(tcp, &cfg, &counters));
     axum::serve(listener, router(state)).with_graceful_shutdown(shutdown).await
 }
 
@@ -144,7 +183,8 @@ async fn healthz(State(s): State<AppState>) -> Response {
         Health::Starting => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "starting"})),
         h @ (Health::Ready | Health::Busy) => (
             StatusCode::OK,
-            json!({"status": "ready", "state": format!("{h:?}"), "queue_depth": e.stats().queued, "uptime_s": s.0.started.elapsed().as_secs_f64()}),
+            json!({"status": "ready", "state": format!("{h:?}"), "queue_depth": e.stats().queued, "active": e.stats().active,
+                   "max_concurrency": s.0.cfg.max_concurrency, "uptime_s": s.0.started.elapsed().as_secs_f64()}),
         ),
         Health::Draining | Health::Stopped => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "draining"})),
         Health::Failed => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "failed", "error": "the engine failed; see the server log"})),
@@ -167,7 +207,7 @@ async fn models(State(s): State<AppState>) -> Json<Value> {
                 "id": name, "object": "model", "created": created_unix(), "owned_by": "sparkplug",
                 "max_model_len": info.max_context,
                 "x_sparkplug": {"arch": info.arch.name(), "recipe": info.recipe.name(), "artifact_uuid": cfg.artifact_uuid,
-                                "mtp_k": cfg.mtp_k, "residency": cfg.residency}
+                                "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency}
             })
         })
         .collect();
@@ -221,6 +261,12 @@ async fn metrics(State(s): State<AppState>) -> Response {
     series("generation_tokens_total", "counter", &[(String::new(), st.generated_tokens as f64)]);
     let graph = st.steps.saturating_sub(st.host_sampler_steps);
     series("sampler_steps_total", "counter", &[("{site=\"graph\"}".into(), graph as f64), ("{site=\"host\"}".into(), st.host_sampler_steps as f64)]);
+    series("active_requests", "gauge", &[(String::new(), st.active as f64)]);
+    series("max_concurrency", "gauge", &[(String::new(), s.0.cfg.max_concurrency as f64)]);
+    let c = &s.0.conn;
+    series("http_connections_total", "counter", &[(String::new(), c.accepted.load(Ordering::Relaxed) as f64)]);
+    series("http_connections_nodelay_total", "counter", &[(String::new(), c.nodelay.load(Ordering::Relaxed) as f64)]);
+    e.telemetry().render_prometheus(&mut m);
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], m).into_response()
 }
 

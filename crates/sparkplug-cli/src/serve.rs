@@ -5,13 +5,14 @@ use crate::model::{self, PoolArgs};
 
 pub fn run(a: ServeArgs) -> Result<u8> {
     let pool = PoolArgs {
-        slots: a.slots,
+        slots: a.slots.unwrap_or(a.max_concurrency),
+        max_concurrency: a.max_concurrency,
         checkpoint_budget: a.checkpoint_budget,
         turn_keep: a.turn_keep,
         queue_capacity: a.queue_capacity,
         max_prefill_rows: a.max_prefill_rows,
     };
-    let m = model::open(&a.artifact, &a.engine, &pool)?;
+    let mut m = model::open(&a.artifact, &a.engine, &pool)?;
     let cfg = sparkplug_server::ServerConfig {
         served_model_names: a.served_model_name.clone(),
         api_key: a.api_key.clone(),
@@ -19,6 +20,8 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         artifact_uuid: m.uuid_hex.clone(),
         residency: m.residency.into(),
         mtp_k: 0,
+        tcp_nodelay: !a.no_tcp_nodelay,
+        max_concurrency: a.max_concurrency,
     };
     let state = sparkplug_server::AppState::new(m.engine.clone(), cfg);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| Fail::new(UNCLASSIFIED, format!("tokio runtime: {e}")))?;
@@ -36,5 +39,6 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         };
         sparkplug_server::serve(listener, state, shutdown).await.map_err(|e| Fail::new(IO, format!("server: {e}")))
     })?;
+    m.finish_trace()?;
     Ok(OK)
 }

@@ -236,7 +236,7 @@ fn artifacts_that_cannot_run_here_map_to_their_exit_codes() {
     let o = run(&["run", s(&nano), "-p", "x"]);
     assert_eq!(code(&o), 4, "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(code(&run(&["serve", s(&nano), "--port", "0"])), 4);
-    assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "decode"])), 4);
+    assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "kernels"])), 4);
     assert_eq!(code(&run(&["run", s(&f.artifact), "-p", "x", "--residency", "registered"])), 4);
 }
 
@@ -272,4 +272,67 @@ fn serve_answers_health_and_models_over_tcp() {
     assert!(body.contains("\"status\":\"ready\""), "{body}");
     assert_eq!(mst, 200);
     assert!(models.contains("\"id\":\"spark\"") && models.contains("\"id\":\"nemochonk-nano\"") && models.contains("\"max_model_len\":1024"), "{models}");
+}
+
+#[test]
+fn run_trace_out_writes_a_jsonl_flight_record() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("run.jsonl");
+    let o = run(&["run", s(&f.artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "4", "--json", "--trace-out", s(&trace)]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["timings"]["mode"], "lossless_k0");
+    assert_eq!(v["timings"]["mean_a"], 1.0);
+    let lines: Vec<Value> = std::fs::read_to_string(&trace).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[0]["type"], "meta");
+    let req = lines.iter().find(|l| l["type"] == "request").expect("a request record");
+    assert_eq!(req["mode"], "lossless_k0");
+    assert_eq!(req["completion_tokens"], 4);
+    assert_eq!(lines.iter().filter(|l| l["kind"] == "decode_step").count(), 3);
+}
+
+#[test]
+fn bench_decode_reports_mode_mean_a_and_event_gaps() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("bench.json");
+    let trace = dir.path().join("bench.jsonl");
+    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "6", "--warm-passes", "2", "--report", s(&report), "--trace-out", s(&trace)]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let out = stdout(&o);
+    for needle in ["mode lossless_k0", "backend reference", "mean_a", "itl_p99_ms", "gap_p50_ms", "gap_p95_ms", "gap_p99_ms", "gap_max_ms", "not judged"] {
+        assert!(out.contains(needle), "missing {needle:?} in\n{out}");
+    }
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(r["suite"], "decode");
+    assert_eq!(r["mode"], "lossless_k0");
+    assert_eq!(r["k"], 0);
+    let passes = r["passes"].as_array().unwrap();
+    assert_eq!(passes.len(), 3, "one cold and two warm passes");
+    assert_eq!(passes[0]["kind"], "cold");
+    assert_eq!(passes[1]["kind"], "warm");
+    for p in passes {
+        assert_eq!(p["mode"], "lossless_k0");
+        assert_eq!(p["mean_a"], 1.0);
+        assert_eq!(p["completion_tokens"], 6);
+        for k in ["p50", "p95", "p99", "max"] {
+            assert!(p["event_gap_us"][k].is_u64(), "{p}");
+        }
+        assert_eq!(p["event_gap_us"]["count"], 5);
+    }
+    assert!(passes[1]["cached_tokens"].as_u64().unwrap() > 0 || passes[1]["prompt_tokens"].as_u64().unwrap() < 64);
+    assert!(std::fs::read_to_string(&trace).unwrap().lines().filter(|l| l.contains("\"type\":\"request\"")).count() == 3);
+    // The gates are judged only on the CUDA backend.
+    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "2", "--warm-passes", "1", "--gate"]);
+    assert_eq!(code(&o), 4, "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn serve_validates_max_concurrency() {
+    let f = fixture();
+    for bad in ["0", "17"] {
+        let o = run(&["serve", s(&f.artifact), "--port", "0", "--max-concurrency", bad]);
+        assert_eq!(code(&o), 2, "--max-concurrency {bad}: {}", String::from_utf8_lossy(&o.stderr));
+    }
 }

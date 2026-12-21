@@ -69,6 +69,7 @@ impl Device {
             MemClass::State => SPK_MEM_STATE,
             MemClass::Scratch => SPK_MEM_SCRATCH,
             MemClass::Control => SPK_MEM_CONTROL,
+            MemClass::Staging => SPK_MEM_STAGING,
         };
         let (mut host, mut dev) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: valid out pointers; `rt` is live.
@@ -84,6 +85,7 @@ impl Device {
             MemClass::State => SPK_MEM_STATE,
             MemClass::Scratch => SPK_MEM_SCRATCH,
             MemClass::Control => SPK_MEM_CONTROL,
+            MemClass::Staging => SPK_MEM_STAGING,
         };
         self.host_of.remove(&buf.dev);
         // SAFETY: `buf` came from `alloc` on this runtime.

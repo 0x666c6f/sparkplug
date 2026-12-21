@@ -50,7 +50,8 @@ workload that are completely specific.
 ## 2. Solution
 
 **sparkplug** is a single-purpose inference engine: a Rust host and fourteen CUDA kernel families, built
-for the GB10 and nothing else, serving one request at a time.
+for the GB10 and nothing else, serving one user's requests with multi-slot continuous batching (up to
+16 concurrent requests, default 8) behind a dedicated zero-overhead single-request fast path.
 
 - **A file that is the model.** The **artifact** (`.splug`) stores every tensor in the byte order its
   kernel reads, aligned for the GB10, memory-mapped and handed to the GPU without a copy
@@ -218,12 +219,18 @@ Each is an `[ESTIMATE]`; time deltas are at 225 GB/s.
 | L5 | Small-M W25 kernels | — | (assumed) | no | already assumed by using 225 GB/s for K06; without it +0.40 ms |
 | | **L1–L4 together** | −146 MB | **−0.83 ms** | no | step 18.48 ms → **116.0 tok/s** at 57.14%, **111.1** at 52.71% |
 | L6 | Router mean active k 8.46 → 7.0 | −170 MB | −0.75 ms | **yes** | `[STUDY §1.7, §3.6]` |
-| L7 | "Option A": DSA and latent projections to INT4-g32 | −171.8 MB | −0.76 ms | **yes** (GSM8K 287 vs 291 on the older stack, p = 0.125) | `[STUDY §2.4]` |
+| L7 | "Option A": DSA and latent projections to INT4-g32 | −171.8 MB | −0.76 ms | **yes** (GSM8K 287 vs 291 on the older stack, p = 0.125; **Spark A Track 3 NO-GO: GSM8K@2048 295 → 292**) | `[STUDY §2.4]`; `[MEASURED: Spark A trio, Track 3]` — **closed for version 1** |
 | L8 | Shared experts and dense MLP at 2.25 bpw | −298.9 MB | −1.33 ms | **yes**, high risk | `[STUDY §1.7, §5 Rank 5]` |
 
 L1–L4 preserve the emitted distribution and are in scope for M2. L6–L8 change model outputs; they are
 **not** part of version 1's default and may be enabled only through the quality gates of §10. With L6 and
 L7 on top of L1–L4 the step would be 16.97 ms, 126.3 tok/s at 57.14% acceptance `[ESTIMATE]`.
+
+**Attention and latent precision stay protected.** Spark A Track 3 re-ran L7 ("Option A") on the current
+stack: GSM8K with a 2,048-token budget went from 295 to 292 correct (−3 answers), a NO-GO. sparkplug does
+not drop the precision of the DSA / sparse-MQA or latent-MoE projections below the recipe (INT4-g32 /
+MXFP8, BF16 norms and indexer weights) in version 1; L7 is closed, and any later attempt runs under the
+`lossy` telemetry mode tag and G-Q1 ([ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md)).
 
 ### 4.6 Long contexts
 
@@ -442,8 +449,12 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 1. Version 1 targets exactly one architecture (NemoChonk-Nano) on exactly one device family (GB10,
    `sm_121a`), behind an architecture trait with a second, tiny adapter so the trait is exercised from day one.
 2. Version 1 is text-only. The vision encoder is not converted, stored or served.
-3. One request is active at a time; others wait in a bounded FIFO queue. No scheduler, batching,
-   pre-emption or priority ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)).
+3. Multi-slot continuous batching: up to `--max-concurrency` requests (default 8, 1 … 16) are active at
+   once, one slot each, admitted in arrival order from a bounded FIFO queue; one engine thread advances
+   every active request by one prefill pass or one decode step per tick. Decode runs per-batch-size CUDA
+   graphs (B = 1, 2, 4, 8); MTP is active for B ≤ 2 and off (K = 0) for B > 2; a single active request
+   runs the dedicated B = 1 fast path (the full-step graph with K = 2). No pre-emption or priority
+   ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
 4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a 29-function
    C interface ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).
 5. The engine is token-in, token-out; chat templates, parsers and stop strings live in the server crate.
@@ -494,12 +505,26 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 25. A prefix hit resumes at the latest checkpoint not beyond the shared prefix; conversations that share
     only a short prefix are forked rather than overwritten.
 26. All memory is allocated at start-up; the serving path does not allocate.
-27. Slots, the active-slot record and per-row slot fields are laid out so that a second active request is
-    an addition.
+27. Every slot owns its own GDP state ring; the step control block names its slot (`slot_id`,
+    `slot_of_row[]`) and reaches the batch's `SpkBatchView` (`slot_ids[]`, `batch_size`) through
+    `ctl->batch`; no kernel or FFI entry point assumes slot 0 or B = 1. A cached prefix held by a busy
+    slot is forked into a free one, so all concurrent slots share one 64-token-grid prefix cache.
+27a. Per-step outputs are read back through a 16 MiB pinned host staging buffer (`SPK_MEM_STAGING`).
+27b. Converter and verifier streams drop their pages with `posix_fadvise(DONTNEED)`; prefill passes
+    default to 8,192 rows (Spark A Track 2).
+
+**Observability**
+
+27c. Telemetry is on by default from M0: µs span records in a lock-free ring off the hot path, exact
+    per-request records (queue wait, restore, cache outcome, prefill chunks, TTFT, ITL/TPOT quantiles,
+    MTP per position, `mean_a`), sub-millisecond histograms, Prometheus `/metrics`, a JSONL flight
+    recorder (`--trace-out`), OTLP export (M1), NVTX and `--profile-kernels` (M1–M3). Every number
+    carries a mode tag — `lossless_k0`, `speculative`, `lossy` ([ADR-007](ADRs/ADR-007-telemetry.md)).
 
 **Surface**
 
-28. HTTP: chat completions (streaming and not), models, health, metrics. Nothing else.
+28. HTTP: chat completions (streaming and not), models, health, metrics. Nothing else. Every accepted
+    socket gets `TCP_NODELAY` (default on), so SSE token events are not held back by Nagle's algorithm.
 29. Prompt rendering reproduces `mistral_common` v15 exactly; a golden corpus is the arbiter.
 30. Reasoning and tool calls are parsed from token ids by a five-state machine.
 31. Forced tool choice is implemented by prompt prefix; grammar-constrained decoding is out of scope.
@@ -561,6 +586,8 @@ Plan, verification seams and effort: [ROADMAP.md](ROADMAP.md).
 | CV-6 | S3 | determinism: two conversions are byte-identical; an interrupted one leaves no valid file | no |
 | T-TOK | server | golden corpus: rendered token ids equal `mistral_common`'s for every case | no |
 | E-1…E-8 | S1 | invariants I1–I8 of the request state machine, including cancellation at every state | no |
+| B-1…B-6 | S1 | multi-slot batching: interleaved requests equal isolated runs, admission bounded by slots, `max_concurrency = 1` is strict FIFO, prefix fork from a busy slot, slot id in the control block, batch size and mode recorded | no |
+| T-1…T-5 | S1 | telemetry: mode / `mean_a` / ITL per request, cache outcomes split TTFT, JSONL flight record, sub-ms Prometheus buckets, off switch | no |
 | E-9 | S1 | prefix cache: restore point, tail recompute, fork vs in-place, eviction order, budget | no |
 | E-10 | S1 | resumed generation is token-identical to uninterrupted generation | no (and yes, repeated on GPU) |
 | KP-01…KP-14 | S2 | kernel parity of each family against the reference backend ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1), on the tiny fixture and on real tensors | yes |
@@ -638,7 +665,8 @@ G-Q1 and G-Q2 still pass with it.
 
 | Out of scope for version 1 | Note |
 |---|---|
-| More than one active request (c2 and above), batching, a scheduler | the state layout keeps c2 possible ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)) |
+| Pre-emption, priorities, per-tenant fairness; more than 16 concurrent requests | multi-slot continuous batching up to 16 is in scope ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised) |
+| Tensor parallelism across two GB10s, a persistent SSD prefix cache, EXL3 quantization | version 2 tracks ([ROADMAP.md](ROADMAP.md) §11) |
 | Any device other than the GB10; multi-GPU; CPU inference as a serving path | the reference backend is a test oracle only |
 | Architectures other than NemoChonk-Nano | the trait and a tiny second adapter exist; Qwen3-MoE and Llama are version 2 |
 | Vision and audio input | 3,339.2 MB of vision encoder are not converted `[STUDY §2.1]` |
@@ -663,7 +691,7 @@ G-Q1 and G-Q2 still pass with it.
 | | Risk | Why it is real | Mitigation | Decided at |
 |---|---|---|---|---|
 | **R-1** | Zero-copy loading does not work, or is slow, on the GB10 | host registration of a read-only file mapping, pageable access and the cost of populating 7.75 M pages are all `[UNVERIFIED]`; spark.cu documents registration but does not do it `[SCU]` | four residency tiers; measure in M0 before kernels (G-C0); fallback floor is a 31.8 GB copy | M0 |
-| **R-2** | 110 tok/s has almost no margin | §4.3: on the gate with no lever; needs a 4× cut in non-streaming time and 225 GB/s everywhere | levers L1–L4 planned from the start; per-step trace; G-D0 gives an early bandwidth reading; L6–L7 exist behind quality gates | M2 |
+| **R-2** | 110 tok/s has almost no margin | §4.3: on the gate with no lever; needs a 4× cut in non-streaming time and 225 GB/s everywhere | levers L1–L4 planned from the start; per-step trace; G-D0 gives an early bandwidth reading; default-on telemetry decomposes every step from M0 (ADR-007); L6 exists behind quality gates (L7 closed by Track 3) | M2 |
 | **R-3** | 3,500 tok/s prefill is not reached | needs +6.4% over a baseline that already uses tensor cores; K04 and K10 are unmeasured | single-chunk W25 has a measured basis; chunked GDP fallback; register-resident expert kernel (P2) | M1 |
 | **R-4** | Model parity cannot be met | sparkplug's GDP prefill and INT4 arithmetic differ numerically from the baseline's; 40 blocks compound | calibration against the baseline's self-noise; bisection by buffer dumps in eager mode; quality gates are the binding ones | M1 |
 | **R-5** | Quality regresses within noise but visibly | the baseline is already 2 below production on GSM8K (289 vs 291) and headroom is thin `[STUDY §2.5]` | same weights and router as the baseline by default; no quality-changing lever on by default | M2 |
@@ -704,6 +732,15 @@ top-2,048 selection cost at 524,288 positions (M3).
 
 ## 13. Further notes
 
+- **Spark A trio benchmarks (2026-12).** Three tracks were measured on Spark A against the baseline and
+  carried into this specification: **Track 1 GO** — 64-token sub-block prefix-cache reuse cut repeat TTFT
+  by 36 % (369 → 234 ms); the prefix-cache planner and the telemetry record exact cached tokens, hit rate
+  and repeat versus continuation TTFT ([ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md),
+  [ADR-007](ADRs/ADR-007-telemetry.md)). **Track 2 provisional GO** — `posix_fadvise(DONTNEED)` on
+  streamed files and 8,192-row prefill chunks: −22.06 GiB of resident page cache on the 128 GB unified
+  memory and +4.25 % on an 8K prefill; the converter and verifier drop streamed pages and the prefill
+  planner defaults to 8,192 rows. **Track 3 NO-GO** — Option A (attention / latent projections to
+  INT4-g32): GSM8K@2048 295 → 292; attention and latent precision stay protected (§4.5, ADR-004).
 - **Reproducing the byte budget.** `tools/ckpt_inventory.py` and `tools/byte_budget.py` are CPU-only,
   standard-library-only scripts that read SafeTensors headers, `params.json`, `tekken.json` and 1,856
   bytes of the W25 file. They are the source of every `[TOOL]` number and the reference for the

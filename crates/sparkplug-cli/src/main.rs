@@ -1,4 +1,5 @@
 //! The `sparkplug` binary: serve, run, bench, convert (API_AND_CLI.md).
+mod bench;
 mod chat;
 mod cli;
 mod convert;
@@ -37,12 +38,13 @@ fn dispatch(cli: Cli) -> fail::Result<u8> {
         Command::Convert(a) => convert::run(a),
         Command::Run(a) => run::run(a),
         Command::Serve(a) => serve::run(a),
-        Command::Bench(a) => match a.url {
+        Command::Bench(a) => match &a.url {
             Some(url) => Err(Fail::new(UNCLASSIFIED, format!("bench --url {url}: the HTTP driver arrives in M1"))),
+            None if matches!(a.suite, cli::Suite::Decode) => bench::decode(a),
             None => Err(Fail::new(
                 DEVICE_UNSUPPORTED,
                 format!(
-                    "bench --suite {:?}: every local suite measures the CUDA backend (M1/M2); this build has cuda={}",
+                    "bench --suite {:?}: this suite measures the CUDA backend (M1/M2); this build has cuda={}",
                     a.suite,
                     if sparkplug_cuda::compiled_with_cuda() { "on" } else { "off" }
                 ),

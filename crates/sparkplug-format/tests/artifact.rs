@@ -347,3 +347,15 @@ fn cv1_real_checkpoint_dry_run_if_present() {
     o.w25 = None;
     assert_eq!(dry_run(&o).unwrap().file_bytes, 54_343_503_872);
 }
+
+/// Track 2 (zero page-cache bloat): converting streams the checkpoint and the written artifact out
+/// of the page cache with `posix_fadvise(DONTNEED)`.
+#[cfg(target_os = "linux")]
+#[test]
+fn conversion_drops_streamed_pages_from_the_page_cache() {
+    let before = sparkplug_format::pagecache::dropped_bytes();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, report) = sparkplug_format::fixture::build_artifact(dir.path(), 11, sparkplug_core::ids::RecipeId::W25_INT4_MXFP8).unwrap();
+    let size = std::fs::metadata(&report.output).unwrap().len();
+    assert!(sparkplug_format::pagecache::dropped_bytes() - before >= size, "the sealed artifact is dropped as a whole");
+}

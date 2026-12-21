@@ -6,6 +6,7 @@ pub mod fixture;
 pub mod formats;
 pub mod header;
 pub mod memstore;
+pub mod pagecache;
 pub mod reader;
 pub mod tables;
 pub mod tekken;

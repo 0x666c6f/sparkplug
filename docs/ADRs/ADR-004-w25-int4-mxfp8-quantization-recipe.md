@@ -36,7 +36,7 @@ secondary recipe cannot meet the decode gate; it exists for comparison and as a 
 |---|---:|---|---|
 | **Baseline recipe (W25 + INT4-g32 + MXFP8)** | 3,907.9 MB of weights | measured in production-like use | **default** |
 | MXFP4 experts, same trunk | +976.8 MB | the upstream format | secondary recipe |
-| "Option A": DSA and latent projections to INT4-g32 | −171.8 MB | GSM8K 287 vs 291 on the older stack, p = 0.125; all four losses were length cut-offs `[STUDY §2.4]` | not default; lever L7 behind quality gates |
+| "Option A": DSA and latent projections to INT4-g32 | −171.8 MB | GSM8K 287 vs 291 on the older stack, p = 0.125; all four losses were length cut-offs `[STUDY §2.4]`; **Spark A Track 3: NO-GO** — GSM8K@2048 295 → 292 (−3 answers) on the current stack `[MEASURED: Spark A trio, Track 3]` | **rejected for version 1**: attention and latent precision stay protected (see below) |
 | Shared experts and dense MLP at 2.25 bpw | −298.9 MB | none; they act on every token, so error does not average across experts `[STUDY §5 Rank 5]` | not in version 1 |
 | NVFP4 W4A4 for the trunk | same saving as Option A | study's verdict: not worth a benchmark slot `[STUDY §2.4]` | rejected |
 | BF16 or MXFP8 everywhere in the trunk | far more | — | rejected: off the roofline |
@@ -55,6 +55,14 @@ secondary recipe cannot meet the decode gate; it exists for comparison and as a 
 - **The MTP drafter keeps MXFP4 experts** in both recipes, as in the baseline ("MTP uses its original
   weights" `[STUDY §3.2]`).
 - **The LM head** is INT4-g32 with a 2.5 bpw Q2 screen in front of it, as in the baseline.
+- **Attention and latent precision are protected** (added 2026-12-21). The DSA/sparse-MQA projections
+  and the latent-MoE projections stay at the recipe's precision (INT4-g32 / MXFP8 as listed above, BF16
+  norms and indexer weights); sparkplug does **not** aggressively drop them to save bytes. Evidence:
+  Spark A Track 3 ("Option A", DSA and latent projections to INT4-g32) was a **NO-GO** on GSM8K with a
+  2,048-token budget — 295 → 292 correct (−3 answers) — on top of the older 291 → 287 result. Byte
+  savings are sought elsewhere (L1–L5 of [SPEC.md](../SPEC.md) §4.5; routed experts are already W25);
+  any future precision drop on attention or latent paths must pass G-Q1 *and* run with the `lossy`
+  telemetry mode tag ([ADR-007](ADR-007-telemetry.md)).
 
 ## Consequences
 
@@ -63,7 +71,8 @@ secondary recipe cannot meet the decode gate; it exists for comparison and as a 
 - The project depends on a W25 file produced elsewhere. A user without one can only build the `mxfp4`
   recipe.
 - The trunk stays at 2,204.4 MB per step — 56% of the weight bytes of a c1 step `[TOOL]`. The remaining
-  byte reductions (L6–L8) all change model outputs and stay opt-in behind G-Q1 and G-Q2.
+  byte reductions (L6–L8) all change model outputs and stay opt-in behind G-Q1 and G-Q2; L7 (Option A)
+  is closed for version 1 by the Track 3 NO-GO.
 - Two expert formats mean two expert kernel families (K06/K07 and K08); K08 is needed anyway for the
   drafter.
 - Reproducing the baseline's quantizers exactly is a converter obligation with its own test (CV-4).

@@ -23,6 +23,14 @@ code that carries it so a reviewer can check or revert it.
 | — | HTTP skeleton: `/healthz`, `/health`, `/v1/models`, `/metrics`, auth, §6.9 errors, chat validation | `sparkplug-server` | `tests/http.rs` (tower `oneshot`, real engine) |
 | — | CLI: `convert` (+ `--dry-run`, `--verify`, `--inspect`), `run`, `serve`, `bench`, exit codes §1.3 | `sparkplug-cli` | `tests/cli.rs` (the built binary) |
 
+### Pass 2
+
+| Item | What | Where | Tests |
+|---|---|---|---|
+| 14 | Default-on telemetry ([ADR-007](ADRs/ADR-007-telemetry.md)): seqlock span ring, sub-ms atomic histograms, exact quantiles, mode tag, `mean_a`, MTP per position, prefix-cache outcome and exact cached tokens, state and `/proc/meminfo` gauges; Prometheus series; JSONL flight recorder | `sparkplug-core::telemetry`, `engine::step`, `sparkplug-server`, `--trace-out` | unit tests (incl. concurrent producers and a per-record overhead bound), T-1…T-5 (`sparkplug-models/tests/telemetry.rs`), `tests/http.rs`, `tests/cli.rs` |
+| 15 | Multi-slot continuous batching ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised): `--max-concurrency` (default 8, 1..16), per-slot GDP rings, exclusive leases, prefix fork from busy slots, interleaved tick, `BatchPlan` (graphs 1/2/4/8, K = 2 at B ≤ 2), ABI `slot_id`/`batch_index`/`batch`, `SpkBatchView`, `SpkStagingView` | `engine::{batch, step}`, `state`, `backend`, `sparkplug_cuda.h` | B-1…B-6 (`sparkplug-models/tests/batching.rs`), state-pool unit tests, ABI asserts |
+| 16 | Trio findings: `posix_fadvise(DONTNEED)` on converter reads, hashing, verify and the sealed output; prefill chunk 8,192 rows; `TCP_NODELAY` default; `bench --suite decode` (reference backend, `not judged`) | `sparkplug-format::pagecache`, `engine::prefill`, `sparkplug-server::serve`, `sparkplug-cli::bench` | `tests/artifact.rs`, `tests/http.rs`, `tests/cli.rs` |
+
 ## 2. Not done in M0 (needs the GPU or the real 31.8 GB conversion)
 
 - **Item 12, residency spike (G-C0).** Needs CUDA on the GB10; not run. `sparkplug-cuda` provides the
@@ -79,3 +87,12 @@ code that carries it so a reviewer can check or revert it.
 14. **HTTP**: valid chat requests get 501 `not_implemented` (a code not in §6.9) until generation over
     HTTP exists; `/metrics` exports the counters the engine has today (build info, engine state, request
     outcomes, queue depth, token counters, sampler sites).
+15. **Pass 2 decisions.** (a) The ABI version stays 1: `slot_id`, `batch_index` and `batch` occupy the
+    first 16 bytes of the former `pad0[64]` of `SpkStepCtl`; every size and offset is still asserted.
+    (b) The default slot count follows `--max-concurrency` (8), so the default memory plan grows by four
+    KV arenas and four rings (ARCHITECTURE §6). (c) On the reference backend each tick runs the decoding
+    slots one after another; `BatchPlan` is computed and recorded (batch-size histogram, step spans) so
+    the GPU path inherits a tested plan. (d) `GenerateRequest::ignore_eos` exists for benches only.
+    (e) `sparkplug_sse_event_gap_seconds` is exported but stays empty until chat streaming lands (M1);
+    `bench` measures the client-side gap already. (f) Lossy = a router more aggressive than min_k 6 /
+    cum_mass 0.90, or a head screen with margin < 10 or cap < 512.

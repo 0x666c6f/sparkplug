@@ -1,8 +1,10 @@
 //! `StatePool`: slots, the GDP state ring and GDP checkpoints (ARCHITECTURE.md §3.4, §8).
 //!
 //! The retention and matching policy is shared code; adapters only provide memory. M0 implements
-//! cold leases, in-place prefix reuse from a retained checkpoint, tail and turn checkpoints, and
-//! budget-bounded storage. Forking a shared prefix into a fresh slot and anchor checkpoints are M3.
+//! cold leases, in-place prefix reuse from a retained checkpoint, tail and turn checkpoints,
+//! budget-bounded storage, and — for multi-slot continuous batching (ADR-003 revised) — one GDP
+//! ring per slot, exclusive leases, and forking a 64-token-grid prefix out of a slot that another
+//! active request holds. The `fork_threshold` rule for idle slots and anchor checkpoints are M3.
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::{Backend, Buf, BufSlice, Dev, MemClass, SpkSlotView};
 use crate::error::StateError;
@@ -54,6 +56,16 @@ pub struct PoolStats {
     pub checkpoint_capacity: u32,
     pub checkpoints_dropped: u64,
     pub restored_tokens: u64,
+    /// Slots currently leased to active requests.
+    pub slots_leased: u32,
+    /// Prefixes copied out of a leased slot into a free one.
+    pub forks: u64,
+    /// KV arena bytes holding committed positions (KV rows + indexer keys, all layers, all slots).
+    pub kv_bytes_used: u64,
+    pub kv_bytes_reserved: u64,
+    /// GDP state rings (one per slot).
+    pub ring_bytes: u64,
+    pub checkpoint_bytes: u64,
 }
 
 /// At most this many prefill checkpoints per pass (staging records).
@@ -91,15 +103,18 @@ pub struct PoolConfig {
 
 impl Default for PoolConfig {
     fn default() -> Self {
-        PoolConfig { slots: 4, capacity_tokens: 131_072, checkpoint_budget: 4 << 30, turn_keep: 8 }
+        PoolConfig { slots: 8, capacity_tokens: 131_072, checkpoint_budget: 4 << 30, turn_keep: 8 }
     }
 }
 
 struct Slot {
     kv: Vec<Buf>,
     keys: Vec<Buf>,
+    /// `ring_entries × recurrent_bytes`: this slot's own GDP state ring.
+    ring: Buf,
     history: Vec<TokenId>,
     last_used: u64,
+    leased: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -113,7 +128,6 @@ pub struct HostStatePool {
     geom: StateGeometry,
     cfg: PoolConfig,
     slots: Vec<Slot>,
-    ring: Buf,
     records: Vec<Record>,
     staging: Option<Buf>,
     clock: u64,
@@ -127,6 +141,7 @@ impl HostStatePool {
             return Err(StateError::Exhausted("at most 16 KV layers".into()));
         }
         let mut slots = vec![];
+        let rb = geom.recurrent_bytes.max(1);
         for _ in 0..cfg.slots.max(1) {
             let mut kv = vec![];
             let mut keys = vec![];
@@ -134,10 +149,9 @@ impl HostStatePool {
                 kv.push(backend.alloc(cfg.capacity_tokens * geom.kv_row_bytes as u64, MemClass::State)?);
                 keys.push(backend.alloc(cfg.capacity_tokens * geom.index_key_bytes as u64, MemClass::State)?);
             }
-            slots.push(Slot { kv, keys, history: vec![], last_used: 0 });
+            let ring = backend.alloc(geom.ring_entries.max(1) as u64 * rb, MemClass::State)?;
+            slots.push(Slot { kv, keys, ring, history: vec![], last_used: 0, leased: false });
         }
-        let rb = geom.recurrent_bytes.max(1);
-        let ring = backend.alloc(geom.ring_entries.max(1) as u64 * rb, MemClass::State)?;
         let mut records = vec![];
         let staging = if geom.recurrent_bytes > 0 {
             let n = (cfg.checkpoint_budget / rb).max(4) as usize;
@@ -149,11 +163,40 @@ impl HostStatePool {
             None
         };
         let stats = PoolStats { slots: slots.len() as u32, checkpoint_capacity: records.len() as u32, ..Default::default() };
-        Ok(HostStatePool { geom, cfg, slots, ring, records, staging, clock: 0, stats })
+        Ok(HostStatePool { geom, cfg, slots, records, staging, clock: 0, stats })
     }
 
-    fn ring_entry(&self, e: u32) -> BufSlice {
-        self.ring.slice(e as u64 * self.geom.recurrent_bytes, self.geom.recurrent_bytes)
+    fn ring_entry(&self, slot: SlotId, e: u32) -> BufSlice {
+        self.slots[slot as usize].ring.slice(e as u64 * self.geom.recurrent_bytes, self.geom.recurrent_bytes)
+    }
+
+    /// The least recently used slot no request holds.
+    fn free_slot(&self) -> Result<SlotId, StateError> {
+        (0..self.slots.len())
+            .filter(|&i| !self.slots[i].leased)
+            .min_by_key(|&i| self.slots[i].last_used)
+            .map(|i| i as SlotId)
+            .ok_or_else(|| StateError::Exhausted(format!("all {} slots are leased", self.slots.len())))
+    }
+
+    /// Copies positions `[0, upto)` of `src`'s KV arena into `dst` and its checkpoint at `upto`
+    /// into `dst`'s ring entry 0.
+    fn fork(&mut self, src: SlotId, dst: SlotId, upto: Position, sink: &mut dyn Backend) -> Result<(), StateError> {
+        let (kv_row, key_row) = (self.geom.kv_row_bytes as u64, self.geom.index_key_bytes as u64);
+        if upto > 0 {
+            for l in 0..self.geom.kv_layers as usize {
+                let (s, d) = (&self.slots[src as usize], &self.slots[dst as usize]);
+                sink.copy(d.kv[l].slice(0, upto * kv_row), s.kv[l].slice(0, upto * kv_row))?;
+                sink.copy(d.keys[l].slice(0, upto * key_row), s.keys[l].slice(0, upto * key_row))?;
+            }
+        }
+        let rec = self.records[self.find(src, upto).expect("the restore point is a retained checkpoint")].buf.all();
+        sink.copy(self.ring_entry(dst, 0), rec)?;
+        let prefix = self.slots[src as usize].history[..upto as usize].to_vec();
+        self.drop_checkpoints(dst, None);
+        self.slots[dst as usize].history = prefix;
+        self.stats.forks += 1;
+        Ok(())
     }
 
     fn drop_checkpoints(&mut self, slot: SlotId, above: Option<Position>) {
@@ -243,8 +286,9 @@ impl StatePool for HostStatePool {
         self.clock += 1;
         let l = prompt.len() as Position;
         let store = policy == CachePolicy::UseAndStore;
-        // Longest common prefix per slot, and the best restore point at or below it.
-        let mut best: Option<(SlotId, Position, Position)> = None;
+        // Longest common prefix per slot (leased slots included: their committed prefix is shared by
+        // forking), and the best restore point at or below it; ties prefer a free slot.
+        let mut best: Option<(SlotId, Position, Position, bool)> = None;
         if policy != CachePolicy::Bypass && self.geom.recurrent_bytes > 0 {
             for (i, s) in self.slots.iter().enumerate() {
                 let h = s.history.iter().zip(prompt).take_while(|(a, b)| a == b).count() as Position;
@@ -254,30 +298,46 @@ impl StatePool for HostStatePool {
                 let limit = h.min(l.saturating_sub(1));
                 let r = self.checkpoints(i as SlotId).iter().map(|c| c.0).filter(|&p| p <= limit).max();
                 if let Some(r) = r {
-                    if best.is_none_or(|b| r > b.2) {
-                        best = Some((i as SlotId, h, r));
+                    if best.is_none_or(|b| (r, !s.leased) > (b.2, !b.3)) {
+                        best = Some((i as SlotId, h, r, s.leased));
                     }
                 }
             }
         }
+        // A busy slot's prefix is forked into a free slot, if there is one; otherwise start cold.
+        let best = match best {
+            Some((src, h, r, true)) => match self.free_slot() {
+                Ok(dst) => {
+                    self.fork(src, dst, r, sink)?;
+                    Some((dst, h, r))
+                }
+                Err(_) => None,
+            },
+            Some((slot, h, r, false)) => {
+                let src = self.records[self.find(slot, r).unwrap()].buf.all();
+                sink.copy(self.ring_entry(slot, 0), src)?;
+                self.slots[slot as usize].history.truncate(r as usize);
+                self.drop_checkpoints(slot, Some(r));
+                Some((slot, h, r))
+            }
+            None => None,
+        };
         if let Some((slot, h, r)) = best {
-            let src = self.records[self.find(slot, r).unwrap()].buf.all();
-            sink.copy(self.ring_entry(0), src)?;
             let s = &mut self.slots[slot as usize];
-            s.history.truncate(r as usize);
             s.last_used = self.clock;
-            self.drop_checkpoints(slot, Some(r));
+            s.leased = true;
             self.stats.restored_tokens += r;
             return Ok(SlotLease { slot, restored_to: r, shared_prefix: h, ring_base: 0, prompt_len: l, store });
         }
-        // Cold: the least recently used slot, zero state.
-        let slot = (0..self.slots.len()).min_by_key(|&i| self.slots[i].last_used).unwrap() as SlotId;
+        // Cold: the least recently used free slot, zero state.
+        let slot = self.free_slot()?;
         self.drop_checkpoints(slot, None);
         let s = &mut self.slots[slot as usize];
         s.history.clear();
         s.last_used = self.clock;
+        s.leased = true;
         if self.geom.recurrent_bytes > 0 {
-            sink.write(self.ring_entry(0).dev, &vec![0u8; self.geom.recurrent_bytes as usize])?;
+            sink.write(self.ring_entry(slot, 0).dev, &vec![0u8; self.geom.recurrent_bytes as usize])?;
         }
         Ok(SlotLease { slot, restored_to: 0, shared_prefix: 0, ring_base: 0, prompt_len: l, store })
     }
@@ -324,7 +384,7 @@ impl StatePool for HostStatePool {
         if self.geom.recurrent_bytes == 0 || !lease.store {
             return Ok(());
         }
-        let src = self.ring_entry(ring_entry as u32);
+        let src = self.ring_entry(lease.slot, ring_entry as u32);
         self.put(lease.slot, at, kind, src, sink)
     }
 
@@ -344,6 +404,7 @@ impl StatePool for HostStatePool {
     }
 
     fn release(&mut self, lease: SlotLease, outcome: Outcome) {
+        self.slots[lease.slot as usize].leased = false;
         if outcome == Outcome::Faulted {
             self.drop_checkpoints(lease.slot, None);
             let s = &mut self.slots[lease.slot as usize];
@@ -355,7 +416,7 @@ impl StatePool for HostStatePool {
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
         let s = &self.slots[lease.slot as usize];
         let mut v = SpkSlotView {
-            ring: self.ring.dev,
+            ring: s.ring.dev,
             capacity_tokens: self.cfg.capacity_tokens,
             kv_layers: self.geom.kv_layers as u32,
             ring_entries: self.geom.ring_entries as u32,
@@ -373,6 +434,12 @@ impl StatePool for HostStatePool {
         let mut s = self.stats.clone();
         s.checkpoints = self.records.iter().filter(|r| r.owner.is_some()).count() as u32;
         s.slots_used = self.slots.iter().filter(|s| !s.history.is_empty()).count() as u32;
+        s.slots_leased = self.slots.iter().filter(|s| s.leased).count() as u32;
+        let per_pos = self.geom.kv_layers as u64 * (self.geom.kv_row_bytes + self.geom.index_key_bytes) as u64;
+        s.kv_bytes_used = self.slots.iter().map(|x| x.history.len() as u64).sum::<u64>() * per_pos;
+        s.kv_bytes_reserved = self.slots.len() as u64 * self.cfg.capacity_tokens * per_pos;
+        s.ring_bytes = self.slots.iter().map(|x| x.ring.bytes).sum();
+        s.checkpoint_bytes = s.checkpoints as u64 * self.geom.recurrent_bytes;
         s
     }
 
@@ -428,7 +495,7 @@ mod tests {
         let mut lease = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
         assert_eq!(lease.restored_to, 0);
         // Pretend prefill left a recognisable state in ring entry 1 and commit the prompt.
-        let ring1 = p.ring_entry(1);
+        let ring1 = p.ring_entry(lease.slot, 1);
         b.write(ring1.dev, &[7u8; 256]).unwrap();
         p.store_checkpoint(&mut lease, 64, CheckpointKind::Tail, 1, &mut b).unwrap();
         p.commit(&mut lease, &prompt, 100);
@@ -439,11 +506,51 @@ mod tests {
         longer.extend(500..520);
         let l2 = p.acquire(&longer, CachePolicy::UseAndStore, &mut b).unwrap();
         assert_eq!((l2.slot, l2.restored_to, l2.shared_prefix), (slot, 64, 100));
-        assert_eq!(b.mem().read(p.ring_entry(0).dev, 256).unwrap(), vec![7u8; 256]);
+        assert_eq!(b.mem().read(p.ring_entry(slot, 0).dev, 256).unwrap(), vec![7u8; 256]);
         assert_eq!(p.history(slot).len(), 64);
         // A faulted lease evicts the slot.
         p.release(l2, Outcome::Faulted);
         assert!(p.history(slot).is_empty() && p.checkpoints(slot).is_empty());
+    }
+
+    #[test]
+    fn leased_slots_are_never_handed_out_twice() {
+        let mut b = ReferenceBackend::new();
+        let mut p = pool(&mut b, 8);
+        let a = p.acquire(&[1; 10], CachePolicy::Bypass, &mut b).unwrap();
+        let c = p.acquire(&[1; 10], CachePolicy::Bypass, &mut b).unwrap();
+        assert_ne!(a.slot, c.slot);
+        assert_eq!(p.stats().slots_leased, 2);
+        assert!(matches!(p.acquire(&[1; 10], CachePolicy::Bypass, &mut b), Err(StateError::Exhausted(_))));
+        assert_ne!(p.slot_view(&a).ring, p.slot_view(&c).ring, "each slot has its own GDP ring");
+        p.release(a, Outcome::Ok);
+        assert_eq!(p.stats().slots_leased, 1);
+        assert!(p.acquire(&[1; 10], CachePolicy::Bypass, &mut b).is_ok());
+    }
+
+    #[test]
+    fn a_busy_slots_prefix_is_forked_with_its_kv_rows_and_checkpoint() {
+        let mut b = ReferenceBackend::new();
+        let mut p = pool(&mut b, 8);
+        let prompt: Vec<u32> = (0..100).collect();
+        let mut a = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
+        let va = p.slot_view(&a);
+        b.write(va.kv_rows[0], &[9u8; 64 * 72]).unwrap();
+        b.write(p.ring_entry(a.slot, 1).dev, &[5u8; 256]).unwrap();
+        p.store_checkpoint(&mut a, 64, CheckpointKind::Tail, 1, &mut b).unwrap();
+        p.commit(&mut a, &prompt, 100);
+        // `a` is still leased: a second request with the same prefix forks it.
+        let mut longer = prompt.clone();
+        longer.extend(200..210);
+        let f = p.acquire(&longer, CachePolicy::UseAndStore, &mut b).unwrap();
+        assert_ne!(f.slot, a.slot);
+        assert_eq!((f.restored_to, f.shared_prefix), (64, 100));
+        let vf = p.slot_view(&f);
+        assert_eq!(b.mem().read(vf.kv_rows[0], 64 * 72).unwrap(), vec![9u8; 64 * 72]);
+        assert_eq!(b.mem().read(p.ring_entry(f.slot, 0).dev, 256).unwrap(), vec![5u8; 256]);
+        assert_eq!(p.history(f.slot), prompt[..64].to_vec());
+        assert_eq!(p.history(a.slot), prompt, "the source keeps its history");
+        assert_eq!(p.stats().forks, 1);
     }
 
     #[test]

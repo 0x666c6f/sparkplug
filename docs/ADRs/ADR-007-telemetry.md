@@ -1,0 +1,97 @@
+# ADR-007: High-precision telemetry, on by default from M0
+
+**Status:** accepted (2026-12-21)
+
+sparkplug measures itself all the time, not only in a profiling build: every request and every step
+is recorded with microsecond timestamps into a lock-free ring off the engine's hot path, aggregated
+into fine-grained histograms, exported as Prometheus `/metrics`, and optionally written as a JSONL
+flight record (`--trace-out`) or to an OTLP collector. Telemetry is **enabled by default from M0/M1**;
+the earlier plan deferred it to M3. Every number carries a **mode tag** — `lossless_k0`,
+`speculative` or `lossy` — so that K = 0 lossless numbers are never mixed with speculative or lossy
+ones.
+
+## Context
+
+- The gates are throughput and latency numbers ([SPEC.md](../SPEC.md) §10), and the plan's risks are
+  numbers too: the 0.17 ms of step headroom at the best acceptance (§4.3), the 5.83 ms step residual of
+  the baseline that nobody could decompose for lack of a per-step instrument `[STUDY §5]`.
+- Spark A's trio benchmarks (Tracks 1–3) were decided on exact per-request figures — repeat versus
+  continuation TTFT (369 → 234 ms), resident page cache (−22.06 GiB), 8K prefill time (+4.25 %), GSM8K
+  answers (295 → 292) — that had to be re-derived by hand from logs.
+- Multi-slot batching ([ADR-003](ADR-003-strict-c1-v1-fifo.md), revised) and the MTP concurrency
+  policy make "what was measured" ambiguous unless every record says its batch size, its effective K
+  and whether the configuration was exact.
+- Streaming smoothness is a user-visible property that server-side means hide: one 50 ms stall in a
+  stream of 9 ms gaps barely moves the mean but is the p99.
+
+## Considered options
+
+| Option | Why not |
+|---|---|
+| Telemetry as an M3 feature, a profiling build before that | M1/M2 tuning decisions would be made blind; a separate build measures a different binary. |
+| `tracing` spans on the hot path | Allocation, formatting and subscriber dispatch per step; microseconds of jitter on a 9 ms step. |
+| A mutex-protected metrics registry | A lock the engine thread can block on behind a scrape. |
+| **Atomics + a lock-free span ring written by the engine thread; all formatting on reader threads** | Chosen. |
+
+## Decision details
+
+- **Clock and record.** `u64` microseconds since engine start. The engine thread pushes fixed 64-byte
+  span records into `SpanRing` — a power-of-two ring with a per-entry sequence lock: one `fetch_add`
+  and ten stores per record, never a lock, an allocation or a syscall. A slow reader loses the oldest
+  records and counts them; the engine never waits. Budget: **< 0.5 % of a step** (45 µs of a 9 ms
+  step); a record costs well under 1 µs (unit-tested bound: 5 µs).
+- **Spans:** `queue_wait`, `restore` (prefix-cache lookup and restore), `prefill_chunk` (every pass:
+  start, rows), `first_token`, `decode_step` (position, batch size, graph batch, K, rows, `n_emit`,
+  `n_acc`, head rescore candidates, mode), `batch_step` (one engine tick: B, graph batch, K).
+- **Exact per-request record** (`RequestRecord`, one per request, handed to the recorder over a channel
+  before the client sees the end of its stream): queue wait; restore time; exact cached tokens, shared
+  prefix and **cache outcome** (`miss`, `repeat` = the whole prompt was cached, `continuation` = a
+  cached conversation is extended); every prefill chunk; TTFT; completion tokens; decode steps; step
+  time and **ITL/TPOT p50/p95/p99/max** from exact order statistics (not buckets); MTP drafted and
+  accepted per draft position (`pos=0`, `pos=1`); **`mean_a`** = tokens committed per decode step
+  = `1 + mean accepted drafts` (exactly 1.0 at K = 0); head rescore candidates; KV bytes held; largest
+  batch and effective K; the mode tag.
+- **Mode tag.** `lossless_k0`: K = 0 with the recipe's reference numerics (the parity configuration).
+  `speculative`: at least one step ran with K > 0 (exact verification: the distribution is unchanged,
+  the speed is not). `lossy`: an approximation beyond the recipe is enabled — router pruning more
+  aggressive than `min_k 6 / cum_mass 0.90`, or a head screen with a margin below 10 or a cap below 512
+  — and outputs may differ from the parity reference. Lossy dominates. The tag is in every span, every
+  request record, `Event::Finished` timings, `run --json`, every `bench` pass and report, and the
+  `sparkplug_requests_by_mode_total{mode}` counter.
+- **Histograms** are fixed-bucket atomics. Step, ITL, TPOT and SSE-gap buckets have **100 µs
+  resolution below 1 ms and 500 µs from 1 to 15 ms** (`STEP_BUCKETS_US`); request-scale latencies use
+  `LATENCY_BUCKETS_US`, whose bounds include the Track 1 TTFTs (234 ms, 369 ms). TTFT is split by cache
+  outcome.
+- **Client-side smoothness.** `GapTracker` records the gap between consecutive events of one stream —
+  SSE events over HTTP, or `Tokens` events in-process — and reports p50/p95/p99/max. `sparkplug bench`
+  reports it per pass next to engine-side ITL; the server exports `sparkplug_sse_event_gap_seconds`.
+- **Prometheus `/metrics`**, on by default, carries every histogram and counter, state-pool gauges
+  (KV used / reserved, GDP rings, checkpoints, leased slots), unified-memory figures from
+  `/proc/meminfo` (total, available, page cache, dirty) and the HTTP connection counters
+  (`TCP_NODELAY` applied). Names: [API_AND_CLI.md](../API_AND_CLI.md) §6.8.
+- **JSONL flight recorder** (`--trace-out FILE` on `run`, `serve` and `bench`): a reader thread drains
+  the ring every 2 ms and writes one JSON object per line — a `meta` header (clock, epoch), `span`
+  lines, `request` lines and an `end` trailer with lost/dropped counts. The engine never formats or
+  writes.
+- **OTLP export** (M1): the same records as OTLP/gRPC to a collector, by default `127.0.0.1:4317`
+  (`--otlp-endpoint`): each request is a trace whose child spans are the span kinds above; histograms
+  and counters are OTLP metrics with the Prometheus names. The exporter is a reader of the ring like the
+  JSONL recorder; a missing collector drops data, never blocks.
+- **GPU and kernel instrumentation (M1–M3).** NVTX ranges are compiled in by default around every
+  launcher (`K01`–`K14`), every graph launch and every engine phase; with no profiler attached NVTX
+  calls are no-ops (zero overhead when detached). `--profile-kernels` records CUDA events around each
+  launch in eager mode — and around per-kernel-family subgraphs of a profiling capture in graph mode —
+  and reports a µs breakdown per kernel family `K01`–`K14` and per layer, into the same records.
+- **Off switch.** `--no-telemetry` disables recording (the histograms stay empty, the ring is not
+  written); it exists for A/B overhead measurement, not as a recommended setting.
+
+## Consequences
+
+- Every gate number can be re-derived from the flight record of the run that produced it, with its
+  mode, batch size and cache outcome.
+- The overhead is bounded and tested; a regression shows up as a failing unit test before it shows up
+  as a slower step.
+- Quantiles in `/metrics` are histogram estimates; exact quantiles are per request (records, `bench`).
+- Records lost by a slow reader are counted, not hidden.
+- M0 implements the core (`sparkplug-core::telemetry`), the engine wiring, `/metrics`, `--trace-out`
+  and `bench --suite decode` on the reference backend; OTLP, NVTX and `--profile-kernels` are M1.

@@ -13,6 +13,7 @@ pub mod numerics;
 pub mod reference;
 pub mod sampler;
 pub mod state;
+pub mod telemetry;
 pub mod testing;
 pub mod tokenizer;
 pub mod weights;

@@ -123,6 +123,8 @@ impl Checkpoint {
         let mut buf = vec![0u8; e.len as usize];
         let sh = &self.shards[e.shard];
         sh.file.read_exact_at(&mut buf, e.start).map_err(|err| FormatError::io(sh.path.display(), err))?;
+        // Each source tensor is streamed once: keep its pages out of the page cache.
+        crate::pagecache::drop_range(&sh.file, e.start, e.len);
         Ok(buf)
     }
 
@@ -133,6 +135,7 @@ impl Checkpoint {
         let mut buf = vec![0u8; (rows * row) as usize];
         let sh = &self.shards[e.shard];
         sh.file.read_exact_at(&mut buf, e.start + r0 * row).map_err(|err| FormatError::io(sh.path.display(), err))?;
+        crate::pagecache::drop_range(&sh.file, e.start + r0 * row, rows * row);
         Ok(buf)
     }
 

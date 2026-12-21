@@ -28,13 +28,25 @@ pub struct RigOptions {
     pub recipe: RecipeId,
     pub max_prefill_rows: u32,
     pub slots: u32,
+    /// `EngineConfig::max_concurrency`; `None` keeps the default (8, clamped to `slots`).
+    pub max_concurrency: Option<u32>,
+    /// `EngineConfig::telemetry.enabled` (default on).
+    pub telemetry: bool,
     pub pause_on: Option<CallFilter>,
     pub fail_on: Option<CallFilter>,
 }
 
 impl Default for RigOptions {
     fn default() -> Self {
-        RigOptions { recipe: RecipeId::W25_INT4_MXFP8, max_prefill_rows: 8_192, slots: 1, pause_on: None, fail_on: None }
+        RigOptions {
+            recipe: RecipeId::W25_INT4_MXFP8,
+            max_prefill_rows: 8_192,
+            slots: 1,
+            max_concurrency: None,
+            telemetry: true,
+            pause_on: None,
+            fail_on: None,
+        }
     }
 }
 
@@ -68,7 +80,11 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     let gate = ib.gate.clone();
     let backend: Box<dyn Backend> = Box::new(ib);
-    let cfg = EngineConfig { max_context: 1024, max_prefill_rows: o.max_prefill_rows, queue_capacity: 8, ..Default::default() };
+    let mut cfg = EngineConfig { max_context: 1024, max_prefill_rows: o.max_prefill_rows, queue_capacity: 8, ..Default::default() };
+    if let Some(c) = o.max_concurrency {
+        cfg.max_concurrency = c;
+    }
+    cfg.telemetry.enabled = o.telemetry;
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool.clone()) };
     let engine = Engine::open(cfg, parts).unwrap();
     Rig { engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes }

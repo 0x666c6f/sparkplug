@@ -59,6 +59,7 @@ impl Reader<'_> {
             let n = (len - pos).min(8 << 20);
             let b = self.at(off + pos, n)?;
             f(&b);
+            crate::pagecache::drop_range(self.f, off + pos, n);
             pos += n;
         }
         Ok(())

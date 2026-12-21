@@ -9,6 +9,7 @@ use crate::error::EngineError;
 use crate::ids::{RequestId, TokenId};
 use crate::sampler::SamplingParams;
 use crate::state::CachePolicy;
+use crate::telemetry::{CacheOutcome, Mode, Quantiles};
 
 /// A fully rendered token prompt and how to continue it.
 #[derive(Debug, Clone)]
@@ -23,6 +24,8 @@ pub struct GenerateRequest {
     /// Top-N logprobs per emitted token; forces the host sampler.
     pub logprobs: Option<u8>,
     pub cache: CachePolicy,
+    /// Do not stop at the architecture's EOS (fixed-budget benchmarks; `stop_token_ids` still apply).
+    pub ignore_eos: bool,
 }
 
 impl GenerateRequest {
@@ -35,6 +38,7 @@ impl GenerateRequest {
             k: None,
             logprobs: None,
             cache: CachePolicy::UseAndStore,
+            ignore_eos: false,
         }
     }
 }
@@ -67,6 +71,15 @@ pub struct Timings {
     pub ttft: Duration,
     pub decode: Duration,
     pub steps: u32,
+    /// What these numbers were measured under (ADR-007): never mix `lossless_k0` with the others.
+    pub mode: Mode,
+    /// Mean tokens committed per decode step (1 + mean accepted drafts; 1.0 at K = 0).
+    pub mean_a: f64,
+    /// Engine-side inter-token latency, µs (exact quantiles over this request).
+    pub itl: Quantiles,
+    pub cache: CacheOutcome,
+    /// The largest batch any of the request's decode steps ran in.
+    pub max_batch: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]

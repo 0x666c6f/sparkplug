@@ -91,3 +91,18 @@ fn host_sampler_agrees_with_the_graph_sampler() {
         }
     }
 }
+
+/// `ignore_eos` runs to the token budget (fixed-budget benchmarks); other stop ids still stop.
+#[test]
+fn ignore_eos_runs_to_the_budget() {
+    use sparkplug_core::engine::{emitted_tokens, finish_reason, FinishReason, GenerateRequest};
+    let r = common::rig();
+    let p = r.prompt("The quick brown fox");
+    let base = r.run(GenerateRequest::greedy(p.clone(), 40));
+    let eos_hit = finish_reason(&base) == Some(FinishReason::Stop);
+    let ev = r.run(GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(p, 40) });
+    assert_eq!(finish_reason(&ev), Some(FinishReason::Length));
+    assert_eq!(emitted_tokens(&ev).len(), 40);
+    let b = emitted_tokens(&base);
+    assert_eq!(&emitted_tokens(&ev)[..b.len().min(40)], &b[..b.len().min(40)], "same tokens up to where EOS stopped (eos hit: {eos_hit})");
+}

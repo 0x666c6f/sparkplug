@@ -35,7 +35,14 @@ entry points.**
    family's entry points on the runtime's stream and returns. The same call is used in eager mode, under graph
    capture and by the reference backend.
 3. **Weight-stationary decode.** A decode kernel reads each weight byte once and applies it to all rows
-   of the window (at most 8) in the same pass. This is why K = 2 costs the dense trunk once, not three times.
+   of the window (at most 8) in the same pass. This is why K = 2 costs the dense trunk once, not three times,
+   and why a batch of B slots costs the weights once per launch, not B times.
+8. **Slot-indexed state.** Per-row state — KV rows, indexer keys, GDP ring entries, positions — is
+   addressed through the row's slot (`slot_of_row[]`, the slot's `SpkSlotView`); weights and scratch are
+   shared by all rows. Slot ids and the batch size are *data* in the batch view, never baked into a graph.
+9. **NVTX ranges.** Every launcher opens an NVTX range named after its family and layer (`K03.L17`) when
+   compiled with NVTX (always, in release builds); with no profiler attached an NVTX call is a branch on a
+   null callback, so the cost is nil `[ASSUMPTION, to be checked by the M1 step trace]`.
 4. **Dtype placement mirrors the baseline** so that parity differences come only from summation order and
    tensor-core operand conversion: residual streams and inter-kernel activations are BF16; accumulation is
    FP32; router logits, GDP gates and recurrent state, attention scores and LM-head logits are FP32
@@ -62,6 +69,22 @@ Check against a second measured point: M = 3 is 150.18 µs at 208 GB/s effective
 gives 31.2 MB ÷ 225 GB/s + 5 × 2.5 µs = 151.3 µs (+0.7%). Every time projection below uses
 `time = streamed bytes ÷ bandwidth + 2.5 µs × launches`.
 
+### 1.4 Graphs, staging and kernel profiling
+
+- **Per-batch-size step graphs.** The full step is captured for B = 1, 2, 4, 8. B = 1 with K = 2 is the
+  default graph (the fast path); B = 2 also runs K = 2; B ≥ 3 runs K = 0 (MTP verify rows cost more than
+  they return above B = 2 — the oMLX finding). Padding rows repeat entry 0 and their outputs are ignored.
+- **MTP verification graph per draft length L.** For L = 0, 1, 2 a verification graph over `1 + L` rows
+  is captured as a continuation of the full-step K = 2 graph; the step launches the one matching the draft
+  just produced, so short drafts do not pay for unused rows ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3).
+- **Pinned staging buffer.** One 16 MiB `SPK_MEM_STAGING` buffer (`SPK_STAGING_BYTES`, `SpkStagingView`)
+  receives a per-step record from K14 (`emit_ids`, `n_emit`, `n_acc`, flags, per slot) and host-sampler
+  logits (16 rows × 262,144 × 4 B = 16 MiB); the host streams from it without a pageable copy.
+- **`--profile-kernels` (M1–M3).** A diagnostic mode that brackets every launcher with CUDA events and
+  reports the µs per family K01–K14 and per layer, plus the gap between launches. It replays the step
+  eagerly (events inside a graph would perturb what they measure) and is therefore never the measured
+  configuration of a gate; the graph's own residual comes from the step trace (ROADMAP M2 item 6).
+
 ---
 
 ## 2. Inventory
@@ -85,8 +108,11 @@ gives 31.2 MB ÷ 225 GB/s + 5 × 2.5 µs = 151.3 µs (+0.7%). Every time project
 
 Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 
-Row counts: `M` is the number of rows in a pass. In a decode step `M = 1 + K ≤ 3` in version 1; decode
-kernels are written for `M ≤ 8` (one `n8` tensor-core operand) so that future c2 fits without new kernels.
+Row counts: `M` is the number of rows in a pass. In a decode step `M = B × (1 + K)` for a batch of B
+slots: B = 1, K = 2 → 3 (the fast path); B = 2, K = 2 → 6; B = 3…8 at K = 0 → B (padded to the captured
+size 4 or 8). Decode kernels are written for `M ≤ 8` per launch (one `n8` tensor-core operand); a batch
+of 9–16 runs as two launches of ≤ 8 rows ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). Row
+`r` belongs to slot `slot_of_row[r]` (from `SpkBatchView.slot_ids[]`); no kernel assumes slot 0 or B = 1.
 In prefill `M ≤ 8,192` (`max_prefill_rows`, the baseline's `--max-num-batched-tokens 8192` `[STUDY §4.4]`).
 
 ---
@@ -441,6 +467,10 @@ that follow read the commit row from there.
 ---
 
 ## 4. The decode step as a kernel program (c1)
+
+This section is the B = 1 fast path, the configuration of the decode gates. A batch of B ≤ 8 runs
+the same launch list once (the weights are streamed once for all rows); only the per-row work —
+GDP state update, KV gather, sampling — grows with B.
 
 ### 4.1 Launch counts
 

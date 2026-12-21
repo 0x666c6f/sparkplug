@@ -1,7 +1,11 @@
 //! The engine: token prompt in, token events out (seam S1, ARCHITECTURE.md §3.1, §7).
 //!
 //! One OS thread owns the backend, the state pool and the bound architecture; the bounded FIFO
-//! queue is its command channel. There is no scheduler and no lock around the model.
+//! queue is its command channel. Up to `min(max_concurrency, slots)` requests are active at once,
+//! each in its own slot, advanced one unit (a prefill pass, or a decode step) per engine tick —
+//! multi-slot continuous batching (ADR-003 revised). With one active request the loop is the
+//! dedicated B = 1 fast path. There is no lock around the model.
+pub mod batch;
 mod fifo;
 mod metrics;
 mod prefill;
@@ -13,7 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub use batch::{BatchPlan, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY};
 pub use metrics::{EngineStats, TransitionLog};
+pub use prefill::DEFAULT_PREFILL_CHUNK_ROWS;
 pub use request::*;
 
 use crate::arch::ModelArch;
@@ -21,6 +27,7 @@ use crate::backend::Backend;
 use crate::error::{EngineError, Rejected};
 use crate::ids::{ArchId, RecipeId, RequestId};
 use crate::state::StatePool;
+use crate::telemetry::{Telemetry, TelemetryConfig};
 use crate::weights::WeightStore;
 use fifo::{Fifo, Queued};
 
@@ -46,6 +53,14 @@ impl Default for RouterConfig {
     }
 }
 
+impl RouterConfig {
+    /// Prunes more routes than the recipe's reference router (min_k 6, cum_mass 0.90).
+    pub fn is_lossy(&self) -> bool {
+        let r = RouterConfig::default();
+        self.pruning && (self.min_k < r.min_k || self.cum_mass < r.cum_mass)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadConfig {
     pub margin: f32,
@@ -60,6 +75,15 @@ impl Default for HeadConfig {
     }
 }
 
+impl HeadConfig {
+    /// Screens with a tighter margin or a smaller candidate cap than the exactness argument of
+    /// ARCHITECTURE.md §9.3 assumes.
+    pub fn is_lossy(&self) -> bool {
+        let r = HeadConfig::default();
+        self.screen && (self.margin < r.margin || self.cap < r.cap)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheConfig {
     pub slots: u32,
@@ -71,7 +95,7 @@ pub struct CacheConfig {
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        CacheConfig { slots: 4, checkpoint_budget: 4 << 30, anchor_interval: 4096, turn_keep: 8, fork_threshold: 0.5 }
+        CacheConfig { slots: 8, checkpoint_budget: 4 << 30, anchor_interval: 4096, turn_keep: 8, fork_threshold: 0.5 }
     }
 }
 
@@ -79,12 +103,22 @@ impl Default for CacheConfig {
 pub struct EngineConfig {
     pub max_context: u32,
     pub default_k: u8,
+    /// Requests active at once (`--max-concurrency`, 1 ..= 16, default 8), bounded by the slots.
+    pub max_concurrency: u32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
     pub precapture: Precapture,
     pub router: RouterConfig,
     pub head: HeadConfig,
     pub cache: CacheConfig,
+    pub telemetry: TelemetryConfig,
+}
+
+impl EngineConfig {
+    /// Whether numbers measured under this configuration carry the `lossy` mode tag.
+    pub fn is_lossy(&self) -> bool {
+        self.router.is_lossy() || self.head.is_lossy()
+    }
 }
 
 impl Default for EngineConfig {
@@ -92,12 +126,14 @@ impl Default for EngineConfig {
         EngineConfig {
             max_context: 131_072,
             default_k: 2,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
             queue_capacity: 8,
-            max_prefill_rows: 8_192,
+            max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             precapture: Precapture::Default,
             router: RouterConfig::default(),
             head: HeadConfig::default(),
             cache: CacheConfig::default(),
+            telemetry: TelemetryConfig::default(),
         }
     }
 }
@@ -151,6 +187,7 @@ pub(crate) struct Shared {
     /// Set by `shutdown`: the deadline after which the active request is cancelled.
     pub deadline: Mutex<Option<Instant>>,
     pub stopping: AtomicBool,
+    pub tel: Arc<Telemetry>,
 }
 
 impl Shared {
@@ -185,6 +222,9 @@ impl Engine {
         if cfg.queue_capacity == 0 || cfg.max_prefill_rows == 0 || cfg.max_prefill_rows > 8192 {
             return Err(EngineError::Config("queue_capacity ≥ 1 and max_prefill_rows in 1..=8192".into()));
         }
+        if cfg.max_concurrency == 0 || cfg.max_concurrency > MAX_CONCURRENCY {
+            return Err(EngineError::Config(format!("max_concurrency must be in 1..={MAX_CONCURRENCY}")));
+        }
         if parts.weights.arch_id() != parts.arch.id() {
             return Err(EngineError::Config(format!("artifact is for {}, architecture is {}", parts.weights.arch_id().name(), parts.arch.id().name())));
         }
@@ -207,6 +247,7 @@ impl Engine {
             next_id: AtomicU64::new(1),
             deadline: Mutex::new(None),
             stopping: AtomicBool::new(false),
+            tel: Arc::new(Telemetry::new(cfg.telemetry)),
         });
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let sh = shared.clone();
@@ -281,6 +322,11 @@ impl Engine {
         self.shared.health()
     }
 
+    /// The engine's telemetry (default on): histograms, counters, the span ring.
+    pub fn telemetry(&self) -> &Arc<Telemetry> {
+        &self.shared.tel
+    }
+
     pub fn stats(&self) -> EngineStats {
         let mut s = self.shared.stats.lock().unwrap().clone();
         s.queued = self.shared.fifo.len() as u32;
@@ -292,7 +338,7 @@ impl Engine {
         self.shared.log.lock().unwrap().of(id)
     }
 
-    /// Stops admitting, lets the active request finish until `deadline`, then cancels it; queued
+    /// Stops admitting, lets the active requests finish until `deadline`, then cancels them; queued
     /// requests are cancelled. Returns once the engine thread has stopped.
     pub fn shutdown(self, deadline: Duration) -> Result<(), EngineError> {
         self.stop(deadline)
@@ -320,5 +366,36 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.stop(Duration::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_lossless_multi_slot_with_telemetry_on() {
+        let c = EngineConfig::default();
+        assert_eq!((c.max_concurrency, c.max_prefill_rows), (8, 8_192));
+        assert!(c.telemetry.enabled);
+        assert!(!c.is_lossy());
+    }
+
+    #[test]
+    fn approximations_beyond_the_recipe_are_lossy() {
+        let mut c = EngineConfig::default();
+        c.router.cum_mass = 0.8;
+        assert!(c.is_lossy());
+        c.router.pruning = false;
+        assert!(!c.is_lossy(), "no pruning at all is exact");
+        let mut c = EngineConfig::default();
+        c.head.margin = 4.0;
+        assert!(c.is_lossy());
+        c.head.screen = false;
+        assert!(!c.is_lossy(), "the full head is exact");
+        let mut c = EngineConfig::default();
+        c.router.min_k = 8;
+        c.router.cum_mass = 0.95;
+        assert!(!c.is_lossy(), "keeping more routes than the recipe is not lossy");
     }
 }

@@ -31,7 +31,7 @@ fn main() {
         }
     }
     use sparkplug_core::backend as b;
-    let constants: [(&str, i64); 34] = [
+    let constants: [(&str, i64); 38] = [
         ("SPK_ABI_VERSION", b::SPK_ABI_VERSION as i64),
         ("SPK_OK", b::SPK_OK as i64),
         ("SPK_E_CUDA", b::SPK_E_CUDA as i64),
@@ -45,6 +45,10 @@ fn main() {
         ("SPK_MEM_STATE", b::SPK_MEM_STATE as i64),
         ("SPK_MEM_SCRATCH", b::SPK_MEM_SCRATCH as i64),
         ("SPK_MEM_CONTROL", b::SPK_MEM_CONTROL as i64),
+        ("SPK_MEM_STAGING", b::SPK_MEM_STAGING as i64),
+        ("SPK_MAX_BATCH", b::SPK_MAX_BATCH as i64),
+        ("SPK_MTP_MAX_BATCH", b::SPK_MTP_MAX_BATCH as i64),
+        ("SPK_STAGING_BYTES", b::SPK_STAGING_BYTES as i64),
         ("SPK_ADVISE_READ_MOSTLY", b::SPK_ADVISE_READ_MOSTLY as i64),
         ("SPK_ROWS_ALL", b::SPK_ROWS_ALL as i64),
         ("SPK_ROWS_COMMIT", b::SPK_ROWS_COMMIT as i64),

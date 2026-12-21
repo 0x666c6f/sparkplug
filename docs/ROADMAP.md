@@ -3,7 +3,7 @@
 Four milestones. Each one ends on gates defined in [SPEC.md](SPEC.md) §10 and is verified at the seams
 of [SPEC.md](SPEC.md) §6.2 (S1 engine, S2 kernel call, S3 artifact, and the HTTP surface).
 
-Nothing below has been built or measured. Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`,
+Apart from M0 on the CPU ([M0_NOTES.md](M0_NOTES.md)), nothing below has been built or measured. Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`,
 `[TOOL]`, `[ESTIMATE: derivation]`, `[ASSUMPTION]`, `[UNVERIFIED]`, `[GATE]`.
 
 ---
@@ -12,22 +12,22 @@ Nothing below has been built or measured. Tags as in [SPEC.md](SPEC.md): `[MEASU
 
 | | Outcome | GPU needed | Exit gates | Effort `[ESTIMATE]` (§7) |
 |---|---|---|---|---|
-| **M0** | Scaffolding, `.splug` format, converter, reference backend, tiny fixture, residency spike | only the spike | G-F1, G-F2, G-C0 | 6–16 weeks, midpoint 11 |
-| **M1** | All 14 kernel families, exact c1 decode (K = 0, eager), kernel and model parity, cold prefill | yes | G-N1, G-N2, G-D0, G-P1, G-P2 | 12–33 weeks, midpoint 23 |
-| **M2** | MTP K = 2, fused step graph, levers L1–L4, **≥ 110 tok/s**, quality parity | yes | G-X1, G-D1, G-D2, G-Q1, G-Q2 | 7–17 weeks, midpoint 12 |
-| **M3** | Full OpenAI contract, prefix cache, cold start, soak, release | yes | G-A1, G-A2, G-C3, G-K1, G-S1 | 5–13 weeks, midpoint 9 |
+| **M0** | Scaffolding, `.splug` format, converter, reference backend, tiny fixture, default-on telemetry, multi-slot engine, residency spike | only the spike | G-F1, G-F2, G-C0 | 7–18 weeks, midpoint 13 |
+| **M1** | All 14 kernel families, exact c1 decode (K = 0, eager), kernel and model parity, cold prefill | yes | G-N1, G-N2, G-D0, G-P1, G-P2 | 13–36 weeks, midpoint 24 |
+| **M2** | MTP K = 2, fused step graph, levers L1–L4, **≥ 110 tok/s**, quality parity | yes | G-X1, G-D1, G-D2, G-Q1, G-Q2 | 7–19 weeks, midpoint 13 |
+| **M3** | Full OpenAI contract, prefix cache, cold start, soak, release | yes | G-A1, G-A2, G-C3, G-K1, G-S1 | 5–12 weeks, midpoint 9 |
 
 Weeks are single-engineer working weeks; the ranges are sums of per-item ranges, not confidence
 intervals. Method and arithmetic: §7.
 
 ```
-M0  format ─ converter ─ reference backend ─ engine (K=0, tiny fixture)
+M0  format ─ converter ─ reference backend ─ engine (K=0, tiny fixture, 8 slots) ─ telemetry
      │                                   └── residency spike (GPU) ── G-C0
      ▼
-M1  runtime shim ─ K01…K14 + kernel parity ─ NemoChonk-Nano program ─ exact decode ─ model parity
+M1  runtime shim ─ K01…K14 + kernel parity (NVTX, --profile-kernels) ─ NemoChonk-Nano program ─ exact decode ─ model parity
      │                                                             └── cold prefill ── G-P1, G-P2
      ▼
-M2  drafter ─ verification ─ step graph ─ trace ─ L1…L4 ─ G-D1 (≥ 110 tok/s)
+M2  drafter ─ verification graphs per L ─ step graphs B=1,2,4,8 ─ trace ─ L1…L4 ─ G-D1 (≥ 110 tok/s)
      │        chat-completions slice ─ GSM8K-300, spark-real-bench ── G-Q1, G-Q2
      ▼
 M3  full HTTP contract ─ prefix cache ─ long context ─ cold start ─ soak ─ release
@@ -75,6 +75,13 @@ memory-mapped file from a kernel without a copy".
 | 11 | Engine at K = 0 on the reference backend: FIFO queue, request state machine, slots, cancellation | S1; E-1…E-8 | H |
 | 12 | Residency spike: the runtime functions needed to probe, register, allocate and copy, plus one streaming-read kernel; every tier of [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3 timed on the real artifact | G-C0 | M |
 | 13 | Converter end to end on the real inputs: determinism, atomic write, `--verify`, `--inspect` | S3; CV-2, CV-6; G-F1 | M |
+| 14 | **Telemetry, default on** ([ADR-007](ADRs/ADR-007-telemetry.md)): `sparkplug-core::telemetry` (lock-free span ring, sub-ms histograms, exact quantiles, mode tag, `mean_a`, per-position MTP counters, prefix-cache outcome and exact cached tokens, KV and unified-memory gauges), Prometheus `/metrics`, `--trace-out` JSONL flight recorder on `run`/`serve`/`bench`, `bench --suite decode` with client-side event gaps | S1, HTTP; T-1…T-5 | M |
+| 15 | **Multi-slot continuous batching** ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised): `--max-concurrency` 1..16 (default 8), slot leases and prefix fork from busy slots, per-slot GDP rings, `BatchPlan` with graph sizes 1, 2, 4, 8 and the MTP policy (K = 2 at B ≤ 2, K = 0 above), `slot_ids[]`/`batch_size` in the C ABI and `SpkBatchView`/`SpkStagingView`; the B = 1 fast path unchanged | S1, S2; B-1…B-6 | M |
+| 16 | Spark A trio carried in: `posix_fadvise(DONTNEED)` on every streamed converter read and on the sealed output (Track 2, −22.06 GiB page cache), prefill chunk default 8,192 rows (Track 2, +4.25 % at 8K), `TCP_NODELAY` on by default | S3, HTTP | L |
+
+Items 14–16 were added in M0 pass 2. They put the instruments in place *before* the first GPU number,
+so that every M1–M3 measurement arrives already decomposed (queue wait, restore, per-chunk prefill,
+per-step decode, ITL percentiles, client-visible gaps) and tagged with its mode.
 
 **Exit gates.**
 
@@ -128,6 +135,10 @@ thresholds; cold prefill meets its gate.
 | 19 | `bench` suites `kernels`, `parity`, `prefill`, `decode` (local) | bench | M |
 | 20 | Decode bandwidth tuning until K03, K06 and K13 stream at ≥ 200 GB/s | G-D0 | M |
 | 21 | Prefill tuning to the gate (R-3) | G-P1, G-P2 | H |
+| 22 | GPU instrumentation: NVTX ranges compiled into every launcher (per kernel family and layer; zero overhead with no profiler attached); `--profile-kernels`: CUDA-event µs breakdown per family K01–K14 and per layer, reported by `run --stats`, `bench` and `--trace-out` | bench | M |
+| 23 | 16 MiB pinned host staging buffer (`SPK_MEM_STAGING`, `SpkStagingView`): per-step token records for the streamer, host-sampler logits | S2 | L |
+| 24 | Batched decode kernels: every per-row access through `slot_of_row[]` / `SpkBatchView.slot_ids[]`, eager runs at B = 1…16; KP tests at B = 1, 2, 4, 8 | KP-03, KP-09, KP-12, KP-14 | M |
+| 25 | OTLP exporter (`--otlp-endpoint`, default `127.0.0.1:4317`): the telemetry spans as OTLP/gRPC traces | — | L |
 
 **Exit gates.**
 
@@ -159,10 +170,12 @@ the prefill gate.
 |---|---|---|---|
 | 1 | Drafter program: the MTP block, its input pairing and norm pairing transcribed from the baseline | S1; P-12 | M |
 | 2 | Speculation in the engine: windows of 1 + K rows, verification by equality, state-ring commit and rollback, position-keyed randomness; first on the reference backend | S1; G-X1 logic on the tiny fixture | M |
-| 3 | Step graph: capture and replay, step control block, active-slot record, fused and split shapes, start-up capture, eager fallback | S2, S1 | H |
+| 3 | Step graph: capture and replay, step control block, slot records and batch views, fused and split shapes, start-up capture, eager fallback; the **B = 1 full-step graph with K = 2** is the default | S2, S1 | H |
+| 3a | **MTP verification graph per draft length L** (L = 0, 1, 2), captured as a continuation of the full-step K = 2 graph, so a short draft does not pay for unused verify rows | S2; G-X1 | M |
+| 3b | **Per-batch-size step graphs** B = 1, 2, 4, 8 (B = 2 with K = 2; B ≥ 3 with K = 0, the oMLX finding), padding to the next captured size, two launches above 8 | S2, S1; B-tests on GPU | M |
 | 4 | Q2 screen in the step, with its audit | P-13 | M |
 | 5 | Host sampler: logprobs, logit bias, penalties, temperature above 1 | S1 | M |
-| 6 | Step trace: time per kernel family, per-launch cost inside a graph, attribution of the residual | bench | M |
+| 6 | Step trace: time per kernel family, per-launch cost inside a graph, attribution of the residual — built on the M0 telemetry and the M1 `--profile-kernels` / NVTX instruments | bench | M |
 | 7 | Lever L1: Q2 screen for the draft head (−0.32 ms) | P-13 variant | M |
 | 8 | Lever L2: sparse-W2 copy of the drafter's experts (−0.13 ms, +855.6 MB) | KP-08 | M |
 | 9 | Lever L3: factor commit of the GDP state ring (−0.19 ms) | KP-09, bit-identical | M |
@@ -193,7 +206,8 @@ Lever deltas are the `[ESTIMATE]`s of [SPEC.md](SPEC.md) §4.5 at 225 GB/s.
 | G-Q2 | `spark-real-bench`: ≥ the baseline's median of three runs − 2, and McNemar p ≥ 0.05 |
 
 **Notes on the quality runs.** The GSM8K harness posts non-streaming chat completions and defaults to 16
-concurrent requests; sparkplug serves one and queues 8, so the run uses `--concurrency 1`. The baseline
+concurrent requests; sparkplug serves up to 8 at once, but the gated runs use `--concurrency 1` so that
+every item runs on the B = 1 fast path with MTP K = 2, the configuration the gate measures. The baseline
 generated 92,777 tokens on this set `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md:14]`; at
 110 tok/s that is about 14 minutes of decode `[ESTIMATE: 92,777 ÷ 110 = 843 s]`. `spark-real-bench`
 streams and already defaults to concurrency 1.
@@ -221,12 +235,12 @@ reference backend.
 | 1 | Full request contract: every field, every error, stop strings, usage, `/v1/models`, `/healthz` | HTTP; A-tests | M |
 | 2 | Tool calling: tool rendering, tool-call parser, forced tool choice by prompt prefix; the rest of the golden corpus | T-TOK (100%); A-tests | M |
 | 3 | Reasoning parser across stream boundaries, all five states | A-tests | M |
-| 4 | Prefix cache: checkpoint retention (tail, turn, anchor), longest-common-prefix matching, fork or in-place, eviction under budget | S1; E-9, E-10 | H |
+| 4 | Prefix cache: checkpoint retention (tail, turn, anchor), longest-common-prefix matching at 64-token sub-block granularity (Spark A Track 1: repeat TTFT 369 → 234 ms), fork or in-place, eviction under budget, shared across slots | S1; E-9, E-10 | H |
 | 5 | Long contexts up to 524,288 tokens: slot sizing, indexer selection at length, Needle at 32K | G-A2 | M |
-| 6 | `/metrics`, logs, per-request timings | HTTP | M |
+| 6 | Structured logs; `/metrics` and per-request timings exist from M0 (item 14) — M3 audits the series against the GPU build and adds the release dashboards | HTTP | L |
 | 7 | `run` (interactive) and the remaining `bench` suites (`cold-start`, `soak`, `--url`, `--gate`, reports) | bench | M |
 | 8 | Cold-start work: the start-up sequence of [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.4 against its budget | G-C3 | H |
-| 9 | Faults and lifecycle under load: cancellation, disconnects, drain, soak | E-tests on GPU; G-S1 | M |
+| 9 | Faults and lifecycle under load at `--max-concurrency 8`: cancellation, disconnects, drain, soak | E-tests on GPU; G-S1 | M |
 | 10 | Release: documentation with measured numbers, NOTICE, tag | — | L |
 
 **Exit gates.**
@@ -269,11 +283,11 @@ that is new, numerically delicate or open-ended tuning is H.
 
 | | L | M | H | Low (days) | High (days) | Midpoint (days) | Weeks low–high (midpoint) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| M0 | 1 | 10 | 2 | 0.5 + 20 + 10 = 30.5 | 1 + 50 + 30 = 81 | 0.75 + 35 + 20 = 55.75 | 6.1–16.2 (11.2) |
-| M1 | 2 | 12 | 7 | 1 + 24 + 35 = 60 | 2 + 60 + 105 = 167 | 1.5 + 42 + 70 = 113.5 | 12.0–33.4 (22.7) |
-| M2 | 1 | 11 | 2 | 0.5 + 22 + 10 = 32.5 | 1 + 55 + 30 = 86 | 0.75 + 38.5 + 20 = 59.25 | 6.5–17.2 (11.9) |
-| M3 | 1 | 7 | 2 | 0.5 + 14 + 10 = 24.5 | 1 + 35 + 30 = 66 | 0.75 + 24.5 + 20 = 45.25 | 4.9–13.2 (9.1) |
-| **Total** | 5 | 40 | 13 | 147.5 | 400 | 273.75 | 29.5–80.0 (54.8) |
+| M0 | 2 | 12 | 2 | 1 + 24 + 10 = 35 | 2 + 60 + 30 = 92 | 1.5 + 42 + 20 = 63.5 | 7.0–18.4 (12.7) |
+| M1 | 4 | 14 | 7 | 2 + 28 + 35 = 65 | 4 + 70 + 105 = 179 | 3 + 49 + 70 = 122 | 13.0–35.8 (24.4) |
+| M2 | 1 | 13 | 2 | 0.5 + 26 + 10 = 36.5 | 1 + 65 + 30 = 96 | 0.75 + 45.5 + 20 = 66.25 | 7.3–19.2 (13.3) |
+| M3 | 2 | 6 | 2 | 1 + 12 + 10 = 23 | 2 + 30 + 30 = 62 | 1.5 + 21 + 20 = 42.5 | 4.6–12.4 (8.5) |
+| **Total** | 9 | 45 | 13 | 159.5 | 429 | 294.25 | 31.9–85.8 (58.9) |
 
 **How to read it.**
 
@@ -281,11 +295,13 @@ that is new, numerically delicate or open-ended tuning is H.
   midpoint is the planning figure.
 - The study's classes describe changes to existing code by someone who knows it. Here most items are new
   code, so the H midpoint is more likely low than high, particularly for M1 items 4, 5, 10 and 11.
-- M1 is 41% of the midpoint total `[ESTIMATE: 113.5 ÷ 273.75]` and the only milestone that parallelises
+- M1 is 41% of the midpoint total `[ESTIMATE: 122 ÷ 294.25]` and the only milestone that parallelises
   cleanly: the kernel families are independent behind the S2 seam, each with its own parity test.
 - The estimate counts engineering days, not waiting for the GPU. Spark A's availability (R-10) adds
   calendar time to M1 and M2 and none to most of M0.
-- No item has been started; none of these figures is a measurement of progress.
+- M0 items 1–11 and 13–16 are built on the CPU ([M0_NOTES.md](M0_NOTES.md)); the table keeps the
+  estimates as planned and is not a measurement of progress. Items 14–16 (telemetry, multi-slot
+  batching, trio findings) and M1 items 22–25, M2 items 3a/3b were added by M0 pass 2.
 
 ---
 
@@ -326,8 +342,33 @@ Needle at 32K `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md and evi
 Not planned, not estimated; listed so that version 1 does not close them off
 ([SPEC.md](SPEC.md) §11).
 
-- Two active requests (c2): slots are already independent ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)).
+- Pre-emption, priorities and more than 16 concurrent requests: the slot table and the FIFO are the only
+  scheduler in version 1 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
 - Further architectures behind `ModelArch`: Qwen3 MoE, Llama.
 - Quality-gated byte reductions: L6, L7, L8.
 - A coarser indexer for very long contexts (R-11).
 - Vision input.
+
+---
+
+## 11. Version 2 tracks
+
+Directions decided enough to name, not yet estimated. Each needs its own ADR before work starts; none of
+them changes a version 1 interface.
+
+1. **TP = 2 over ConnectX-7 (two GB10s).** Tensor parallelism across Spark A and Spark B on the 200 Gb/s
+   ConnectX-7 link with RoCE, **GPU-driven RDMA**: kernels publish partial sums with `st.release.sys` and
+   wait on peers with `ld.acquire.sys` flags in registered memory, so a layer's all-reduce needs no host
+   round trip. `libnccl` and `libibverbs` are loaded with `dlopen` at run time — the single-node build
+   keeps no link-time dependency on them. The TP = 2 step is captured as one CUDA Graph per batch size,
+   like the TP = 1 graphs. Gate to define: tok/s at c1 and c8 against TP = 1, with the same
+   `lossless_k0`/`speculative` mode tags.
+2. **Crash-safe persistent SSD prefix cache** (`--ssd-cache DIR`). The 64-token prefix grid and its GDP
+   checkpoints spill to a radix tree on SSD, keyed by the SHA-256 of the token prefix (and the artifact
+   UUID), written append-only with checksums and an fsync'd index so a crash loses at most the last
+   unsynced entries and never yields a wrong restore. A restart then serves repeat prompts at repeat TTFT
+   instead of cold prefill.
+3. **Optional EXL3 half-bit quantization.** An EXL3-style trellis quantizer for the routed experts at
+   fractional bit rates (≈ 0.5-bit steps), as an alternative recipe next to W25/INT4-g32/MXFP8. Optional,
+   behind the same quality gates as L6–L8 (G-Q1, G-Q2); attention and latent projections stay at their
+   protected precision ([ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md), Track 3).

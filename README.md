@@ -5,9 +5,10 @@ one binary, one file.**
 
 sparkplug runs one model for one person as fast as a GB10's memory bus allows. It targets
 `NemoChonk-Nano-95B-A7B` on the DGX Spark (GB10, `sm_121a`, 128 GB LPDDR5X unified memory) and nothing
-else: no batching scheduler, no Python, no framework — a memory-mapped weight file whose bytes are
-already in the order the kernels read them, a decode step that is a single CUDA Graph, and an
-OpenAI-compatible HTTP server in front.
+else: no general-purpose scheduler, no Python, no framework — a memory-mapped weight file whose bytes
+are already in the order the kernels read them, a decode step that is a single CUDA Graph, multi-slot
+continuous batching for a single user's concurrent requests, and an OpenAI-compatible HTTP server in
+front.
 
 > **Status: specification only.** This repository currently contains the complete design — format,
 > kernels, FFI, CLI and HTTP contract, test plan, roadmap — and two small CPU-only tools. **No engine
@@ -92,9 +93,16 @@ possible.
   recurrent state on a 64-token grid: a follow-up turn recomputes at most 63 tokens plus what is new.
   Context up to 524,288 tokens, 131,072 by default.
   → [ADR-006](docs/ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)
-- **Strictly one request at a time.** A FIFO queue in front of one active request; the state layout
-  leaves two concurrent requests possible later.
-  → [ADR-003](docs/ADRs/ADR-003-strict-c1-v1-fifo.md)
+- **Multi-slot continuous batching with a B = 1 fast path.** Up to `--max-concurrency` requests
+  (default 8, 1 … 16) decode together, one slot each, through per-batch-size CUDA graphs (B = 1, 2, 4, 8);
+  MTP runs for B ≤ 2 and is switched off above; concurrent slots share one 64-token prefix cache. A lone
+  request runs the dedicated full-step graph with K = 2, so the c1 number pays nothing for batching.
+  → [ADR-003](docs/ADRs/ADR-003-strict-c1-v1-fifo.md) (revised)
+- **Telemetry on by default, from M0.** µs span records in a lock-free ring off the hot path, exact
+  per-request records (TTFT by cache outcome, ITL/TPOT p50/p95/p99, MTP acceptance by position,
+  `mean_a`), sub-millisecond Prometheus histograms, a JSONL flight recorder (`--trace-out`), and a mode
+  tag (`lossless_k0` / `speculative` / `lossy`) on every number.
+  → [ADR-007](docs/ADRs/ADR-007-telemetry.md)
 
 ## Architecture
 
@@ -102,7 +110,7 @@ possible.
   HTTP clients ──►  sparkplug-server   OpenAI schema · chat template · parsers · SSE
   terminal     ──►  sparkplug-cli      serve · run · bench · convert
                           │  Engine: token prompt in, token events out            seam S1
-                    sparkplug-core     engine · FIFO · step loop · prefix cache
+                    sparkplug-core     engine · slots · batch step · prefix cache · telemetry
                                        traits · reference backend (CPU oracle)
             ┌─────────────┼──────────────────────┐
      sparkplug-models   sparkplug-format      sparkplug-cuda                      seam S2
@@ -182,16 +190,17 @@ Decision records:
 |---|---|
 | [ADR-001](docs/ADRs/ADR-001-rust-host-cuda-ffi.md) | Rust host, CUDA kernels behind a small C interface |
 | [ADR-002](docs/ADRs/ADR-002-gb10-unified-memory-mmap-format.md) | A dedicated memory-mapped format for unified memory |
-| [ADR-003](docs/ADRs/ADR-003-strict-c1-v1-fifo.md) | Strictly one active request in version 1, FIFO queue |
+| [ADR-003](docs/ADRs/ADR-003-strict-c1-v1-fifo.md) | Multi-slot continuous batching with a dedicated B = 1 fast path (revised; was strict c1) |
 | [ADR-004](docs/ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md) | Default recipe: W25 experts, INT4-g32 and MXFP8 trunk |
 | [ADR-005](docs/ADRs/ADR-005-two-milestone-m1-m2-mtp-cuda-graph.md) | Exact decode first (M1), then MTP and the step graph (M2) |
 | [ADR-006](docs/ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md) | Prefix cache: positional KV plus GDP checkpoints on a 64-token grid |
+| [ADR-007](docs/ADRs/ADR-007-telemetry.md) | High-precision telemetry, on by default from M0, with a mode tag on every number |
 
 ## Roadmap
 
 | | Outcome | Exit gates |
 |---|---|---|
-| **M0** | Workspace, `.splug` format, converter, reference backend, residency measurement | G-F1, G-F2, G-C0 |
+| **M0** | Workspace, `.splug` format, converter, reference backend, residency measurement, telemetry core, multi-slot seams | G-F1, G-F2, G-C0 |
 | **M1** | All kernel families, exact c1 decode, numerical parity, cold prefill | G-N1, G-N2, G-D0, G-P1, G-P2 |
 | **M2** | MTP K = 2, full-step CUDA Graph, ≥ 110 tok/s, quality parity | G-X1, G-D1, G-D2, G-Q1, G-Q2 |
 | **M3** | OpenAI-compatible server, prefix cache, cold start, release | G-A1, G-A2, G-C3, G-K1, G-S1 |
@@ -200,7 +209,9 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Not in version 1
 
-More than one active request; any device other than the GB10; architectures other than NemoChonk-Nano
+More than 16 concurrent requests, pre-emption or priorities; tensor parallelism across two Sparks, a
+persistent SSD prefix cache and EXL3 quantization (version 2 tracks); any device other than the GB10;
+architectures other than NemoChonk-Nano
 (the `ModelArch` trait is there for Qwen3 MoE and Llama later); vision input; a web UI; endpoints beyond
 chat completions, models, health and metrics. Full list: [SPEC §11](docs/SPEC.md).
 

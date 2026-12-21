@@ -10,6 +10,15 @@
  *   SpkGdpPrefillArgs.reserved is used as d_model; SpkDsaIndexArgs.q_heads/head_dim/idx_heads/idx_dim;
  *   SpkLinearArgs.reserved, SpkHeadArgs.reserved2 (explicit tail padding);
  *   SpkSampleArgs.ring_entries + reserved.
+ *
+ * Multi-slot continuous batching (ADR-003 revised), layout-compatible with ABI 1: every existing
+ * size and offset is unchanged.
+ *   SpkStepCtl.slot_id / batch_index / batch are carved out of pad0 (192..208); slot_of_row[] now
+ *   carries the slot of each row instead of being reserved;
+ *   SpkBatchView (256 B) lists the slots of one decode step; ctl->batch == NULL is the B = 1 fast
+ *   path, so every launcher that takes a SpkStepCtl* reaches slot_ids[] / batch_size through it;
+ *   SPK_MEM_STAGING + SpkStagingView: the 16 MiB pinned host staging buffer for token readback;
+ *   SPK_MAX_BATCH, SPK_MTP_MAX_BATCH, SPK_STAGING_BYTES.
  */
 #ifndef SPARKPLUG_CUDA_H
 #define SPARKPLUG_CUDA_H
@@ -52,8 +61,14 @@ typedef struct SpkWeight {
 } SpkWeight;
 
 enum { SPK_REG_MAPPED = 1u, SPK_REG_READ_ONLY = 2u };
-enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2 };   /* CONTROL: host- and device-visible */
+enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2,    /* CONTROL: host- and device-visible */
+       SPK_MEM_STAGING = 3 };                                          /* pinned host + device alias */
 enum { SPK_ADVISE_READ_MOSTLY = 1 };
+
+/* Concurrency (ADR-003 revised): up to SPK_MAX_BATCH slots decode in one step; MTP (K > 0) runs
+ * only while B <= SPK_MTP_MAX_BATCH. Step graphs are captured per batch size B = 1, 2, 4, 8. */
+enum { SPK_MAX_BATCH = 16, SPK_MTP_MAX_BATCH = 2 };
+#define SPK_STAGING_BYTES 16777216ull                   /* 16 MiB pinned readback staging */
 
 /* Runtime functions (15). */
 SpkStatus   spk_rt_probe(SpkDeviceInfo* out);
@@ -79,7 +94,7 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   uint32_t rows;                /*  16  M = 1 + K */
   uint32_t k_drafts;            /*  20 */
   uint32_t window_ids[8];       /*  24  [last emitted token, d1, …] */
-  uint32_t slot_of_row[8];      /*  56  reserved for c2; all 0 in v1 */
+  uint32_t slot_of_row[8];      /*  56  slot of each row (all = slot_id for one slot's 1 + K rows) */
   float    temperature;         /*  88 */
   float    top_p;               /*  92 */
   float    min_p;               /*  96 */
@@ -90,7 +105,10 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   uint64_t context_len;         /* 176  positions with committed KV rows */
   uint32_t ring_base;           /* 184  ring entry holding the committed GDP state */
   uint32_t flags_in;            /* 188  bit 0 HEAD_AUDIT */
-  uint8_t  pad0[64];            /* 192 */
+  uint32_t slot_id;             /* 192  the slot this block drives; never implicitly 0 */
+  uint32_t batch_index;         /* 196  entry in the batch view; 0 on the B = 1 fast path */
+  const struct SpkBatchView* batch; /* 200  NULL = B = 1 fast path */
+  uint8_t  pad0[48];            /* 208 */
   uint32_t n_emit;              /* 256  1 + n_acc, truncated at a stop token */
   uint32_t n_acc;               /* 260 */
   uint32_t emit_ids[8];         /* 264 */
@@ -112,6 +130,34 @@ typedef struct SpkSlotView {
   uint32_t kv_layers, ring_entries;
   uint64_t recurrent_bytes;
 } SpkSlotView;
+
+/* The slots of one multi-slot decode step (SPK_MEM_CONTROL, engine-lifetime address baked into the
+ * per-batch-size graphs). Entry b drives slot slot_ids[b] through ctls[b]; entries in
+ * [batch_size, graph_batch) are padding. */
+typedef struct SpkBatchView {               /* 256 bytes */
+  uint32_t batch_size;          /*   0  B, 1..SPK_MAX_BATCH */
+  uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8 */
+  uint32_t k_drafts;            /*   8  K of every slot this step; 0 when B > SPK_MTP_MAX_BATCH */
+  uint32_t flags;               /*  12 */
+  uint32_t slot_ids[16];        /*  16 */
+  SpkStepCtl* ctls;             /*  80  SpkStepCtl[SPK_MAX_BATCH] */
+  const SpkSlotView* slot_table; /* 88  SpkSlotView[slots], indexed by slot id */
+  struct SpkStagingView* staging; /* 96 */
+  uint8_t  pad[152];            /* 104 */
+} SpkBatchView;
+
+/* The pinned host staging buffer (SPK_MEM_STAGING, SPK_STAGING_BYTES): one record per step,
+ * written by the device, consumed in order by the host. */
+typedef struct SpkStagingView {             /* 64 bytes */
+  void*    host;                /*   0  pinned host address */
+  void*    dev;                 /*   8  device alias */
+  uint64_t bytes;               /*  16 */
+  uint64_t write_seq;           /*  24  device: records written */
+  uint64_t read_seq;            /*  32  host: records consumed */
+  uint32_t record_bytes;        /*  40 */
+  uint32_t records;             /*  44 */
+  uint8_t  pad[16];             /*  48 */
+} SpkStagingView;
 
 /* Launcher arguments (§5.4). */
 enum { SPK_ROWS_ALL = 0, SPK_ROWS_COMMIT = 1 };

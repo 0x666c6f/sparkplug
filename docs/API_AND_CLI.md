@@ -67,13 +67,14 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--api-key KEY` | none | if set, requests need `Authorization: Bearer KEY` |
 | `--max-context N` | `131072` | tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64 |
 | `--mtp-k 0\|1\|2` | `2` | default K |
-| `--slots N` | `4` | slots in the prefix cache (including the active one) |
+| `--max-concurrency N` | `8` | requests decoded at once, 1 ≤ N ≤ 16 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised); 1 = the B = 1 fast path only |
+| `--slots N` | `--max-concurrency` | slots in the prefix cache, including the ones active requests hold; active requests ≤ min(max-concurrency, slots) |
 | `--checkpoint-budget SIZE` | `4GiB` | bytes for GDP checkpoints |
 | `--anchor-interval N` | `4096` | tokens between anchors; multiple of 64; 0 disables anchors |
 | `--turn-keep N` | `8` | turn checkpoints kept per slot |
 | `--fork-threshold F` | `0.5` | reuse a slot in place if the shared prefix is at least this fraction of it |
-| `--queue-capacity N` | `8` | FIFO queue length; beyond it requests get 429 |
-| `--max-prefill-rows N` | `8192` | rows per prefill pass |
+| `--queue-capacity N` | `8` | FIFO admission queue length (waiting requests, not active ones); beyond it requests get 429 |
+| `--max-prefill-rows N` | `8192` | rows per prefill pass (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
 | `--residency auto\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3) |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
@@ -96,7 +97,11 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--engine-cpu N` | unpinned | pin the engine thread to a CPU |
 | `--max-body-bytes SIZE` | `32MiB` | request body limit |
 | `--shutdown-grace SECS` | `30` | drain deadline |
-| `--trace-steps FILE` | none | binary per-step trace |
+| `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
+| `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
+| `--otlp-endpoint ADDR` | none (M1; `127.0.0.1:4317` when given without a value) | export spans as OTLP/gRPC traces |
+| `--profile-kernels` | off (M1) | CUDA-event µs breakdown per kernel family K01–K14 and layer; disables graph replay, diagnostic only |
+| `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
 Start-up prints one line per cold-start stage with its duration, the residency tier chosen and why, the
@@ -131,8 +136,10 @@ as the server.
 | `--mtp-k 0\|1\|2` | `2` | |
 | `--reasoning-effort none\|low\|high\|max` | `high` | |
 | `--show-reasoning` | off | print reasoning (dimmed) before the answer |
-| `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` |
-| `--stats` | off | print TTFT, decode tok/s, acceptance rate and cached tokens to stderr |
+| `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `mean_a`, `cache`, `itl_us`) |
+| `--stats` | off | print TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
+| `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
+| `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, router flags | as `serve` | |
 
 Output text goes to stdout as it is generated. Exit code 0 on a normal stop or length stop.
@@ -157,8 +164,9 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 |---|---|---|
 | `--suite decode\|prefill\|cold-start\|kernels\|parity\|soak\|all` | required | |
 | `--url URL`, `--model NAME`, `--api-key KEY` | | measure an external server (suites `decode`, `prefill`, `soak`) |
-| `--prompt-file FILE` | required for `decode` | the benchmark prompt (the study's prompt is 5,633 tokens `[STUDY §4.3]`) |
-| `--passes N` | `5` | warm passes |
+| `--prompt-file FILE` | required for `decode` unless `--prompt` | the benchmark prompt (the study's prompt is 5,633 tokens `[STUDY §4.3]`) |
+| `--warm-passes N` (alias `--passes`) | `5` | warm passes after the cold one |
+| `--prompt TEXT` | | inline benchmark prompt instead of `--prompt-file` |
 | `--seeds LIST` | `42,43,44,45,46` | one seed per pass |
 | `--max-tokens N` | `256` | |
 | `--temperature F` | `0` | also run with `0.6` when `--suite all` |
@@ -167,17 +175,30 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--duration SECS` | `1800` | soak length |
 | `--ref-dir DIR` | | reference logits for `parity` |
 | `--report FILE.json` | none | machine-readable results |
+| `--trace-out FILE.jsonl` | none | JSONL flight record of the run, as `serve` |
 | `--compare FILE.json` | none | print deltas against a saved report |
-| `--gate` | off | exit 8 if any gate of the selected suites fails |
+| `--gate` | off | exit 8 if any gate of the selected suites fails; exit 4 when the backend cannot be judged (the reference backend) |
 
 | Suite | Protocol | Reports |
 |---|---|---|
-| `decode` | one cold pass, then N warm passes of the prompt at c1, `max_tokens` 256, seeds as given — the study's protocol `[STUDY §5, common protocol]` | per pass and mean: tok/s **including TTFT** (tokens ÷ wall time, as the baseline's harness computes it `[STUDY §1.7]`), decode-only tok/s, TTFT, ITL p50/p99, acceptance by position, mean active k, cached tokens |
+| `decode` | one cold pass, then N warm passes of the prompt at c1, `max_tokens` 256, seeds as given — the study's protocol `[STUDY §5, common protocol]` | per pass and warm mean: tok/s **including TTFT** (tokens ÷ wall time, as the baseline's harness computes it `[STUDY §1.7]`), decode-only tok/s, TTFT, engine ITL p50/p95/p99, client-side event gap p50/p95/p99/max, `mean_a`, acceptance by position, mean active k, cached tokens, and the **mode tag** |
 | `prefill` | for each probe length: a never-seen prompt of exactly that many tokens, `max_tokens` 1 | TTFT, tok/s = prompt tokens ÷ TTFT |
 | `cold-start` | (local only) spawns `sparkplug serve` 5 times with the artifact in the page cache, measures `exec` → first 200 from `/healthz`; then once after `posix_fadvise(DONTNEED)` on the artifact for the cold-disk figure | per-stage timings, min/median/max |
 | `kernels` | (local only) each kernel family in isolation on real tensors | bytes, wall time, effective bandwidth per family and per tensor |
 | `parity` | (local only) kernel parity against the reference backend; model parity against `--ref-dir` | the metrics and verdicts of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6 |
 | `soak` | continuous mixed traffic for `--duration` (short and long prompts, tools, stop strings, cancellations) | errors, state-invariant violations, memory growth, tok/s drift |
+
+Every `bench` header and report carries the **mode tag** — `lossless_k0` (K = 0, exact head, default
+router), `speculative` (MTP K > 0, distribution-preserving) or `lossy` (a router or head setting more
+aggressive than the defaults) — so a number measured under a lossy setting is never compared with a
+lossless one by accident ([ADR-007](ADRs/ADR-007-telemetry.md)). Requests use `ignore_eos` so every pass
+emits exactly `--max-tokens` tokens. In M0 only `decode` runs, in-process on the reference backend; its
+gate line reads `not judged` because the CPU oracle's speed is not a sparkplug number.
+
+```
+sparkplug bench · suite decode · backend reference (CPU FP32) · mode lossless_k0 · k 0 · concurrency 1 · …
+pass  kind  cache   ttft_ms  tok/s  itl_p50/p95/p99_ms  gap_p50/p95/p99/max_ms  mean_a  cached  tokens
+```
 
 Everything `bench` prints is also in the JSON report, with the artifact UUID, the git sha, the residency
 tier and the full configuration, so that two reports are comparable or visibly not.
@@ -338,6 +359,10 @@ data: [DONE]
 - An error after streaming has begun is sent as `data: {"error":{…}}` and the connection is closed
   without `[DONE]`.
 - Client disconnect cancels the request; its slot stays valid at the last committed step.
+- Every accepted socket has `TCP_NODELAY` set (default; `--no-tcp-nodelay` to disable), so a one-step
+  chunk is never held back by Nagle's algorithm waiting for the previous segment's ACK. The server records
+  the gap between consecutive SSE events in `sparkplug_sse_event_gap_seconds` (populated from M1, when
+  chat streaming lands; `bench` measures the same gap client-side from M0).
 
 ### 6.4 Prompt rendering — Tekken v15
 
@@ -446,7 +471,8 @@ second `[TOOL_CALLS]` is emitted.
   "id": "nemochonk-nano", "object": "model", "created": 1797724800, "owned_by": "sparkplug",
   "max_model_len": 131072,
   "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8",
-                  "artifact_uuid": "3f9a1c2e-…", "mtp_k": 2, "residency": "registered"}
+                  "artifact_uuid": "3f9a1c2e-…", "mtp_k": 2, "residency": "registered",
+                  "max_concurrency": 8}
 }]}
 ```
 
@@ -457,7 +483,7 @@ One entry per served model name; all entries describe the same artifact.
 | Engine state | Status | Body |
 |---|---:|---|
 | `Starting` | 503 | `{"status":"starting","stage":"register"}` |
-| `Ready`, `Busy` | 200 | `{"status":"ready","state":"Ready","queue_depth":0,"uptime_s":12.3}` |
+| `Ready`, `Busy` | 200 | `{"status":"ready","state":"Ready","queue_depth":0,"active":0,"max_concurrency":8,"uptime_s":12.3}` |
 | `Draining` | 503 | `{"status":"draining"}` |
 | `Failed` | 503 | `{"status":"failed","error":"…"}` |
 
@@ -473,38 +499,56 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `engine_state` | gauge (0/1) | `state` | one series per state |
 | `cold_start_seconds` | gauge | `stage` (`total`, `verify`, `context`, `map`, `register`, `state`, `tokenizer`, `graph`, `warmup`) | |
 | `weights_bytes` | gauge | `residency` | |
-| `state_bytes` | gauge | `kind` (`kv`, `gdp_checkpoint`, `ring`, `scratch`) | committed bytes |
-| `slots` | gauge | `state` (`active`, `cached`, `free`) | |
+| `state_bytes` | gauge | `kind` (`kv_used`, `kv_reserved`, `gdp_ring`, `checkpoints`) | |
+| `slots_leased` | gauge | | slots held by active requests |
+| `unified_memory_bytes` | gauge | `kind` (`total`, `available`, `page_cache`, `dirty`) | from `/proc/meminfo` |
 | `checkpoints` | gauge | `kind` (`tail`, `turn`, `anchor`) | |
-| `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`) | |
+| `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`; M0 reports `completed` for stop + length) | |
 | `queue_depth` | gauge | | |
+| `active_requests` | gauge | | requests between admission and finish |
+| `max_concurrency` | gauge | | configured `--max-concurrency` |
+| `batch_size` | histogram | | decoding slots per engine tick; buckets 1, 2, 4, 8, 16 |
 | `queue_wait_seconds` | histogram | | |
+| `restore_seconds` | histogram | | prefix-cache lookup and restore |
+| `prefill_chunk_seconds`, `prefill_seconds` | histogram | | one prefill pass; all passes of a request |
+| `requests_by_mode_total` | counter | `mode` (`lossless_k0`, `speculative`, `lossy`) | |
+| `telemetry_enabled` | gauge (0/1) | | |
+| `telemetry_spans_total`, `telemetry_records_dropped_total` | counter | | flight-recorder ring health |
+| `http_connections_total`, `http_connections_nodelay_total` | counter | | accepted sockets; those with `TCP_NODELAY` |
 | `prompt_tokens_total` | counter | | |
 | `prompt_tokens_cached_total` | counter | | |
 | `generation_tokens_total` | counter | | emitted tokens |
-| `ttft_seconds` | histogram | | |
-| `inter_chunk_latency_seconds` | histogram | | ITL |
+| `ttft_seconds` | histogram | `cache` (`miss`, `repeat`, `continuation`) | repeat vs continuation TTFT |
+| `itl_seconds` | histogram | | engine-side ITL |
+| `tpot_seconds` | histogram | | per-request mean time per output token after the first |
+| `sse_event_gap_seconds` | histogram | | server-side gap between SSE events (M1) |
 | `request_seconds` | histogram | | admission to finish |
-| `step_seconds` | histogram | `phase` (`decode`, `prefill`) | |
+| `decode_step_seconds`, `batch_step_seconds` | histogram | | one slot's decode step; one tick over all decoding slots |
 | `decode_tokens_per_second` | gauge | | last finished request, decode only |
 | `prefill_tokens_per_second` | gauge | | last finished request |
-| `mtp_drafted_total` | counter | | |
+| `mtp_drafted_total` | counter | `position` (`0`, `1`) | |
 | `mtp_accepted_total` | counter | `position` (`0`, `1`) | |
+| `mean_accepted_tokens` | gauge | | `mean_a`: tokens committed per decode step (1 at K = 0) |
 | `router_routes_total`, `router_rows_total` | counter | | mean active k = routes ÷ rows |
 | `head_steps_total` | counter | `mode` (`screen`, `full`) | |
-| `head_rescore_candidates` | histogram | | candidates per row |
+| `head_rescore_candidates_total` | counter | | candidates sent to the exact rescore |
 | `head_screen_fallback_total` | counter | `reason` (`overflow`) | |
 | `head_audit_disagreements_total` | counter | | |
 | `sampler_steps_total` | counter | `site` (`graph`, `host`) | |
-| `prefix_cache_lookups_total` | counter | `result` (`hit`, `fork`, `miss`) | |
+| `prefix_cache_lookups_total` | counter | `result` (`miss`, `repeat`, `continuation`) | |
+| `prefix_cache_hit_ratio`, `prefix_cache_token_hit_ratio` | gauge | | lookups that restored ÷ lookups; cached ÷ prompt tokens |
 | `prefix_cache_restored_tokens_total` | counter | | |
 | `prefix_cache_recomputed_tokens_total` | counter | | tail recompute |
 | `tool_call_invalid_json_total` | counter | | |
 | `device_errors_total` | counter | | |
 
-Histogram buckets (seconds): `ttft` and `request`: 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60,
-120; `inter_chunk_latency` and `step{phase="decode"}`: 0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05,
-0.1, 0.25; `queue_wait`: 0.001, 0.01, 0.1, 1, 10, 60.
+Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `batch_step`,
+`sse_event_gap`): 0.00005 s, then 100 µs resolution to 0.001 s, 500 µs to 0.015 s, then coarser up to
+1 s — sub-millisecond, because a decode step is ≈ 10–25 ms and a regression of 0.5 ms must be visible.
+**Latency-class** (`ttft`, `queue_wait`, `restore`, `prefill_chunk`, `prefill`): 100 µs to 60 s, with 0.234 and 0.369 s as
+explicit bounds (the Spark A Track 1 repeat-TTFT figures). Exact bounds are in
+`sparkplug-core::telemetry::hist`; p50/p95/p99 reported by `bench` and `run --stats` are exact
+nearest-rank quantiles of the recorded samples, not bucket interpolations.
 
 The acceptance rate (`mtp_accepted_total ÷ mtp_drafted_total`), the mean active k and the cached-token
 ratio are the three numbers the study had to dig out of the baseline's counters to explain its
@@ -543,7 +587,7 @@ throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
 | Served names | `spark`, `nemochonk-nano` | `--served-model-name spark nemochonk-nano` |
 | Port | 18001 | `--port 18001` |
 | Context | `MAX_MODEL_LEN=524288` | `--max-context 524288` (default 131,072) |
-| Concurrency | `MAX_NUM_SEQS=16` | 1 active, FIFO of 8 |
+| Concurrency | `MAX_NUM_SEQS=16` | up to 8 active (`--max-concurrency`, max 16) + FIFO of 8; MTP only at B ≤ 2 |
 | K | 2 | 2 |
 | Reasoning field | `reasoning` | `reasoning` (`--reasoning-field`) |
 | Tool calls | Mistral parser, auto tool choice | §6.5 |
