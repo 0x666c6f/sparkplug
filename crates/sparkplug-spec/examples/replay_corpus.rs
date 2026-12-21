@@ -16,7 +16,9 @@
 //! - `[MEASURED-CPU-REPLAY]`: what the text accepts of lookup drafts. Counted, not modelled.
 //! - `[ESTIMATE]`: everything in ms or tokens per second (the step model of docs/V2_SPEC_TREE.md
 //!   §2), and everything that depends on the MTP drafter, which only the model can run:
-//!   [`SimulatedMtp`] stands in for it at the acceptance `--mtp` gives.
+//!   [`SimulatedMtp`] stands in for it at the acceptance `--mtp A1,A2` gives: `A1` of the first
+//!   drafts, and `A2` of the second drafts behind a first one that is right. A rate counted over
+//!   every second draft made is `A1 × A2`.
 //!
 //! Two bounds on a window run over each scenario: `--k` drafts, and 3, which is what the device's
 //! kernels compute exactly today and what a batch of two leaves a slot. Each drafter serves the
@@ -65,7 +67,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--mtp" => {
                 let v = value("--mtp")?;
                 let rates: Option<Vec<f32>> = v.split(',').map(|a| a.parse().ok().filter(|a| (0.0..=1.0).contains(a))).collect();
-                a.mtp.acceptance = rates.and_then(|r| r.try_into().ok()).ok_or("--mtp takes the acceptance of the first and of the second draft: 0.65,0.62")?;
+                a.mtp.acceptance = rates
+                    .and_then(|r| r.try_into().ok())
+                    .ok_or("--mtp takes the acceptance of the first draft, and of the second where the first is right: 0.65,0.62")?;
             }
             "--conversations" => a.conversations = value("--conversations")?.parse().map_err(|_| "--conversations takes a number")?,
             "-h" | "--help" => return Err(String::new()),
