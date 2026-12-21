@@ -1,0 +1,47 @@
+//! sparkplug-tp: the transport seam of tensor parallelism over two DGX Sparks (ROADMAP.md §11
+//! track 1, ADR-009).
+//!
+//! Three things live here, and nothing in the engine depends on any of them yet:
+//!
+//! - [`dl`] and [`provider`]: `libibverbs` and `libnccl` are found with `dlopen` at run time.
+//!   The crate links neither; a machine without them, or without an RDMA device, gets a
+//!   [`provider::Plan::Tp1`] and a reason.
+//! - [`transport`]: the [`Transport`] trait — put a partial result into a peer's registered
+//!   memory and raise a sequence flag; spin on the own flag — with an in-process fabric that
+//!   stands in for the ConnectX-7 link. The flag is an `AtomicU64` stored with `Release` and
+//!   loaded with `Acquire`: the host analogue of `st.release.sys` and `ld.acquire.sys`.
+//! - [`allreduce`], [`session`] and [`projection`]: the one-shot and ring all-reduce, a toy
+//!   rank-split decode loop that falls back to one rank after a fault, and the step-time model
+//!   behind the figures of ADR-009.
+pub mod allreduce;
+pub mod dl;
+pub mod projection;
+pub mod provider;
+pub mod session;
+pub mod transport;
+
+pub use allreduce::{all_reduce, Algorithm};
+pub use transport::{Fabric, Link, Loopback, MockEndpoint, Transport};
+
+use std::fmt;
+use std::time::Duration;
+
+/// Errors of a transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TpError {
+    /// The flag of `(src, channel)` did not reach `seq` in time.
+    Timeout { src: usize, channel: usize, seq: u64, waited: Duration },
+    /// The sticky abort flag is up: the session has left TP = 2.
+    Aborted,
+    /// A sequence number or a size broke the exchange protocol.
+    Protocol(String),
+    /// No provider, no device or no peer.
+    Unavailable(String),
+}
+
+impl fmt::Display for TpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+impl std::error::Error for TpError {}

@@ -209,6 +209,7 @@ python3 -I tools/byte_budget.py <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin>
 | [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | `serve`, `run`, `bench`, `convert`; the HTTP contract; prompt rendering; metrics; errors |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | The project's vocabulary |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Milestones M0–M3, work items, exit gates, effort estimate |
+| [docs/V2_IDEAS.md](docs/V2_IDEAS.md) | What could follow version 1, ranked by tok/s and utility on two DGX Sparks |
 | [docs/M0_NOTES.md](docs/M0_NOTES.md), [docs/M1_NOTES.md](docs/M1_NOTES.md) | What was built, what was measured, every deviation from the documents above |
 
 Decision records:
@@ -222,6 +223,8 @@ Decision records:
 | [ADR-005](docs/ADRs/ADR-005-two-milestone-m1-m2-mtp-cuda-graph.md) | Exact decode first (M1), then MTP and the step graph (M2) |
 | [ADR-006](docs/ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md) | Prefix cache: positional KV plus GDP checkpoints on a 64-token grid |
 | [ADR-007](docs/ADRs/ADR-007-telemetry.md) | High-precision telemetry, on by default from M0, with a mode tag on every number |
+| [ADR-009](docs/ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) | Version 2, proposed: TP = 2 over ConnectX-7 — rank views of one artifact, all-reduce inside the step graph, fallback to TP = 1 |
+| [ADR-010](docs/ADRs/ADR-010-exl3-trellis-quantization.md) | Version 2, proposed: optional trellis recipes for routed experts, in half-bit steps |
 
 ## Roadmap
 

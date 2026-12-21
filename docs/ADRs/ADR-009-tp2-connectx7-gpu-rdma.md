@@ -1,0 +1,294 @@
+# ADR-009: TP = 2 over ConnectX-7 — rank views of one artifact, flag-synchronised all-reduce inside the step graph
+
+**Status:** proposed (2026-12-21). Version 2, [ROADMAP.md](../ROADMAP.md) §11 track 1. No version 1
+interface changes, and no work on it starts before G-D1 passes (grill question 8 says why). Tags as in
+[SPEC.md](../SPEC.md), plus `[PUBLISHED: source]`: read from a public document, not checked on Spark A.
+
+Two DGX Sparks run one decode step together. Both map the **same, complete** `.splug` artifact; each
+computes the half of every sublayer that its **rank view** selects, and the halves meet in a **one-shot
+all-reduce**: each rank writes its FP32 partial sum into memory the peer has registered with the network
+adapter (an RDMA WRITE over RoCE), then a sequence number into a flag word, and the kernel that needs the
+sum spins on its own flag. The flag is written with `st.release.sys` and read with `ld.acquire.sys`; the
+wait sits in the prologue of a kernel the step graph already contains, so the 526 launches of a K = 2
+step stay 526 and the host is never called. `libibverbs` and `libnccl` are found with `dlopen` at run
+time and linked by nothing. A missing library, a missing device, a mismatching peer or a link that dies
+in the middle of a generation all end in the same place: **TP = 1 on rank 0**, with the request kept
+alive.
+
+Projection at 225 GB/s `[ESTIMATE: crates/sparkplug-tp/src/projection.rs, pinned by its tests]`:
+c1 `speculative` **111.0 → 175.9 tok/s** (step 19.31 → 12.18 ms, × 1.585); c1 `lossless_k0`
+66.1 → 103.3 tok/s; c8 `lossless_k0` 308.5 → 504.5 tok/s (× 1.635).
+
+The transport seam, a mock of the link and the all-reduce verifier exist as `crates/sparkplug-tp`
+(CPU only, 29 tests); nothing in the engine depends on that crate.
+
+## Context
+
+**What a step costs.** A decode step is bandwidth-bound: `step = streamed bytes ÷ bandwidth + launches ×
+2.5 µs` ([SPEC.md](../SPEC.md) §4.1). A second machine helps only by halving the bytes each machine
+streams. Tensors split three ways: by output rows (whole 16-row tiles), by input columns (whole 128-byte
+lines of each tile, as `ksplit` of K03 already does), or not at all.
+
+| Per K = 2 step at c1 | MB | A rank streams | Source |
+|---|---:|---:|---|
+| Tensors and state a rank reads half of | 3,804.0 | 1,902.0 | `[ESTIMATE]` from [SPEC.md](../SPEC.md) §4.2 and [WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §8.4 |
+| Read in full by both ranks: router gates 88.1, `moe.latent_down` 68.1, k and v rows of `dsa.qkv_proj` 13.0, `dsa.indexer.wq_b` 13.0, indexer key projection 6.5, KV gather 30.3, indexer scan 7.4, drafter 19.3 | 245.7 | 245.7 | same |
+| **Streamed bytes** | **4,049.7** | **2,147.7** (53.0%) | |
+
+**What the link is.** Facts reported by owners of Spark pairs, none verified here:
+
+- One QSFP cage appears as two RDMA devices (`rocep1s0f0`, `roceP2p1s0f0`), each behind its own PCIe
+  Gen5 x4 link, because the GB10 offers no wider link. One device ("rail") carries 92–98 Gb/s in
+  `ib_write_bw`; both carry 196 Gb/s; a second cable adds nothing
+  `[UNVERIFIED: forums.developer.nvidia.com/t/350417, /t/376298, /t/363461]`.
+- A pair can negotiate 200 G and carry 13 Gb/s until both ends reboot with the cable in place; the state
+  returns after a hot-plug `[UNVERIFIED: forums.developer.nvidia.com/t/363461,
+  dataiku.com/tech-blog/two-nvidia-dgx-sparks-one-cluster]`.
+- "GPU Direct RDMA is not implemented on Spark" `[UNVERIFIED: forums.developer.nvidia.com/t/350417, post
+  20]`; a user registered `cudaHostAlloc` memory with `ibv_reg_mr` and measured 105–108 Gb/s
+  `[UNVERIFIED: forums.developer.nvidia.com/t/363461, post 4]`.
+- No latency measurement of the link exists in those threads. The only published figure for GPU-initiated
+  small messages is NCCL's: a ping-pong round trip of 16.7 µs with the GPU ringing the doorbell and
+  18.0 µs through a host proxy thread, on H100s over InfiniBand `[PUBLISHED: arXiv 2511.15076]`.
+
+**What Spark A has today** `[MEASURED: cargo test -p sparkplug-tp --test no_link_dependency, 2026-12-21]`:
+`libibverbs.so.1` loads and exports every function of the data plane, `ibv_reg_dmabuf_mr` included; it
+lists **no RDMA device**; `libnccl` is not installed. The PCI bus shows no ConnectX function behind
+either Gen5 x4 root port `[MEASURED: sysfs, read-only]`. The probe therefore plans `Tp1(NoRdmaDevice)`.
+Bring-up of the link is the first task of this track, and the fallback is what runs until then.
+
+**What the flags are.** TensorRT-LLM's custom all-reduce synchronises GPUs of one machine with
+`st.global.release.sys.b32` and `ld.global.acquire.sys.b32` on a flag per rank, for `__CUDA_ARCH__ ≥ 700`
+`[PUBLISHED: apache.googlesource.com/tvm, 3rdparty/tensorrt_llm/custom_allreduce_kernels.cu]`, and
+NVIDIA's atomics ABI maps C++ release stores and acquire loads to `st.release.<scope>` and
+`ld.acquire.<scope>` `[PUBLISHED:
+docs.nvidia.com/cuda/ptx-writers-guide-to-interoperability/atomic-abi.html]`. There the writer is another
+GPU. Here the writer of a received flag is a network adapter; grill question 3 is about that difference.
+
+## Considered options
+
+| Option | Why not |
+|---|---|
+| **Rank views of one artifact; one-shot all-reduce fused into the producing and consuming kernels; flags in registered memory; providers by `dlopen`; fallback to TP = 1** | **chosen** |
+| Host-initiated `ncclAllReduce` at each exchange | 111 host round trips per step, each a stream synchronisation and a library call: at 30–50 µs each `[ASSUMPTION]` they cost 3.3–5.6 ms of the 8.45 ms of streaming TP saves, and the step is no longer one graph |
+| Pipeline parallelism: blocks 0–19 on A, 20–39 on B | one hand-off per step, but every token still streams every byte once: c1 does not move. It doubles throughput only with two requests in flight, which two independent engines also do |
+| Two independent engines behind a balancer | the baseline to beat, not a design: 0% at c1; at eight requests 391.0 tok/s against 504.5 for TP = 2 `[ESTIMATE]`, because TP = 2 streams the dense trunk once per step instead of once per machine |
+| Half the weights on each machine | no fallback (neither machine can serve alone), a new artifact layout, and nothing gained: 31.8 GB fits each Spark four times |
+| Routed experts split by expert id | the 22 experts of a step fall unevenly on two ranks (binomial: about 17% mean imbalance `[ESTIMATE: √(2 ÷ (π · 22.18))]`) and the slower rank sets the pace; a split along the hidden dimension is exact |
+| Ring all-reduce | the same bits at two ranks, two writes in sequence instead of one round `[MEASURED: crates/sparkplug-tp allreduce tests]` |
+| NVSHMEM or MPI with UCX | the same operation (put and signal) behind more libraries; NCCL's device-side interface is NVIDIA's supported route to a GPU-rung doorbell and is used when present |
+| TP-style prefill (all-reduce at prefill) | 101 exchanges of `[8,192, 3,072]` FP32 are 10.2 GB per pass: 0.83 s of one rail against a 2.3 s prefill `[ESTIMATE]`. Prefill is split by position instead |
+
+## Decision details
+
+**Ranks and artifact.**
+
+- Rank 0 is the **leader**: HTTP server, tokenizer, sampler, prefix cache. Rank 1 is the **follower**: it
+  runs the same graphs on its rank view and holds no request state that the leader could not rebuild.
+- Both ranks map the same file. The handshake compares `payload_blake3`, the engine version and the
+  kernel build hash; any difference is a fallback, not a warning.
+- A **rank view** is a function of geometry, not a property of the file: for a row split, tiles
+  `[0, n/2)` or `[n/2, n)`; for a column split, the first or second half of each tile's 128-byte lines.
+  [WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) does not change.
+
+**The split.** Exchanges are all-reduces of FP32 partial sums unless noted.
+
+| Sublayer | A rank computes | Both ranks compute | Exchanges |
+|---|---|---|---:|
+| GDP mixer (32) | its 12 of 24 heads: rows of `wqkv_gate`, their state, their 64-value norm, its columns of `o_proj` | K02 | 1 × `[M, 3072]` |
+| DSA mixer (8) | its 8 of 16 query heads: q rows of `qkv_proj`, attention, its columns of `o_proj` | k and v rows, the KV arena, the indexer and its top-2,048 selection | 1 × `[M, 3072]` |
+| Latent MoE (28) | 2,048 of the 4,096 hidden units of every routed expert and of the shared expert (rows of W1, columns of W2); its columns of `latent_up` | router gate and selection, `latent_down`, the latent norm | 2: `[M, 768]` before the latent norm, `[M, 3072]` at the end |
+| Dense MLP (4) | 6,144 of 12,288 hidden units | K02 | 1 × `[M, 3072]` |
+| Head | half of the vocabulary: Q2 screen and rescore, or half of the full head | sampling and verification | 1 merge of candidates |
+| Draft step (K) | as above, with the Eagle fusion split by columns | as above | 5 |
+
+- A K = 0 step has **101** exchanges, a K = 2 step **111**. One rank sends 2,994,688 B per K = 2 step at
+  c1 `[ESTIMATE: 72 × 36,864 + 28 × 9,216 + 1,536 + 2 × 40,448 B]`.
+- Both ranks add in rank order, `p0 + p1`, once, in FP32; the consuming K02 rounds to BF16. Both ranks
+  therefore continue from identical bits, which the duplicated router, indexer and sampler rely on.
+- TP = 2 equals TP = 1 **within the kernel tolerances of [CUDA_KERNELS.md](../CUDA_KERNELS.md) §6**, not
+  bit for bit: two half sums added at the end are not one sum
+  `[MEASURED: session test "tp_equals_one_rank_within_a_tolerance_not_bit_for_bit"]`.
+
+**Exchange protocol.**
+
+- Each rank owns an **exchange window**: page-locked host memory, registered once with `ibv_reg_mr` and
+  once with `cudaHostRegister`. It holds, per exchange point, a receive area and an 8-byte flag; one abort
+  word; one fault word.
+- Send: the producing kernel's epilogue leaves the partial in the send area and stores the sequence
+  number `step · 128 + point + 1` in a local flag with `st.release.sys`. A write of the payload and then a
+  write of the flag reach the peer on **one reliable queue pair**, whose in-order delivery makes the flag
+  the publication of the payload.
+- Who posts the two writes is a **data plane**, chosen at start: a host **proxy** thread pinned to one
+  core that spins on the local flags (default; needs `libibverbs` only), or the device itself through
+  NCCL's GPU-initiated networking (only if `libnccl` ≥ 2.28.7 is found and measures faster).
+- Receive: the consuming kernel's prologue spins on its receive flag with `ld.acquire.sys` until it
+  equals the sequence number, checking the abort word and an iteration budget.
+- **Reuse rule.** A mailbox holds one message and nothing acknowledges it. That is safe because the ranks
+  move in lock-step: a rank cannot come back to an exchange point before its peer consumed what it left
+  there, since another exchange point lies in between that it cannot pass alone. The verifier found the
+  rule by breaking it — a loop over a single one-shot exchange point overwrites an unread partial
+  `[MEASURED: allreduce test "a_reused_one_shot_mailbox_is_reported_not_summed"]`. The step has 111.
+- One step graph per batch size, as at TP = 1; the TP graphs differ in the rank view constants and in
+  the prologues and epilogues, not in the launch list.
+
+**Providers.**
+
+- `dlopen("libibverbs.so.1")`, then `"libibverbs.so"`; `dlopen("libnccl.so.2")`, then `"libnccl.so"`;
+  `RTLD_NOW | RTLD_LOCAL`; never closed. The one-Spark build has no reference to either
+  `[MEASURED: the test binary maps neither before the probe]`.
+- `ibv_post_send` and `ibv_poll_cq` are inline functions of `verbs.h` that call through the function
+  table of the opened context; the engine carries its own declaration of that table and proves it at
+  start by posting one write to itself `[UNVERIFIED: offsets to be pinned at bring-up]`.
+- `plan(ranks, probe)` gives `Tp2 { devices, data_plane }` or `Tp1(reason)`: `Requested`,
+  `VerbsMissing`, `VerbsIncomplete`, `NoRdmaDevice`, `UnsupportedWorld`.
+- Proposed flags: `--tp 2 --tp-peer ADDR`; `--tp-strict` turns every fallback at start into an error.
+
+**Fallback to TP = 1.**
+
+- *At start:* the plan above, a failed handshake, or a link below 90 Gb/s per rail in the bring-up check.
+- *In a step:* a wait that exhausts its budget (2 ms, about 170 mean exchanges) sets the fault word and
+  falls through with zeros; the abort word is sticky, so every later wait of the graph returns at once and
+  the graph ends in bounded time. The host discards the step — rollback is two integers, as for a
+  rejected draft.
+- *State:* the follower's half of the GDP state (12.6 MB per slot) is mirrored to the leader on the
+  64-token grid, over the second rail, into two alternating regions; 1.03 ms of one rail per GDP checkpoint
+  `[ESTIMATE: 12,582,912 B at 98 Gb/s]`. The KV arenas and the indexer are on both ranks already.
+- *Recovery:* the leader restores both halves at the newest GDP checkpoint the follower delivered,
+  replays at most 63 tokens (127 if the last one was still in flight) with the prefill kernels — the
+  path of a prefix-cache restore — and continues the request at TP = 1. In the mock the emitted values
+  are unchanged bit for bit, for a fault before any exchange of a step and with a lost GDP checkpoint
+  `[MEASURED: session tests, 6 fault positions, 2 algorithms, 2 and 3 ranks]`.
+- TP = 2 is re-armed only between requests and only by a passed bring-up check; there is no flapping.
+- If rank 0 fails, serving stops, as at TP = 1. This design adds speed, not availability.
+
+**Prefill** is split by position, not by tensor: rank 0 takes rows `[0, n/2)`, rank 1 rows `[n/2, n)`,
+one mixer behind, because it needs rank 0's GDP state and KV rows at the split position (0.8 MB and 2.7
+MB per mixer). Speed-up `2 ÷ (1 + 1/40)` = **1.95** `[ESTIMATE]`: the G-P1 probe would go from 1.703 s to
+about 0.87 s. Possible only because both ranks hold all weights.
+
+**Projections** `[ESTIMATE]`. Link model: 8.7 µs one-way for a small write and its flag (half the
+published proxy round trip), 98 Gb/s on one rail, 1 µs of lock-step skew — a mean of **11.9 µs per
+exchange, 1.32 ms per K = 2 step**. All three are `[ASSUMPTION]` until G-T1.
+
+| Step | TP = 1 ms | TP = 1 tok/s | TP = 2 ms | TP = 2 tok/s | × |
+|---|---:|---:|---:|---:|---:|
+| c1, K = 2, `speculative`, 225 GB/s, 57.14% acceptance | 19.31 | 111.0 | 12.18 | **175.9** | 1.585 |
+| same at the live acceptance of 52.71% | 19.31 | 106.4 | 12.18 | 168.6 | 1.585 |
+| same at 273 GB/s | 16.15 | 132.7 | 10.50 | 204.0 | 1.537 |
+| c1, K = 0, `lossless_k0`, 225 GB/s | 15.14 | 66.1 | 9.68 | **103.3** | 1.564 |
+| c8, K = 0, `lossless_k0`, 225 GB/s | 25.93 | 308.5 | 15.86 | **504.5** | 1.635 |
+
+| If… | c1, K = 2 at 225 GB/s |
+|---|---|
+| the exchange base is 4.4 µs and both rails carry payload | 185.9 tok/s |
+| the exchange base is 26 µs (three times the assumption) | 149.6 tok/s |
+| an exchange costs 76.2 µs in total | 111.0 tok/s: break-even with TP = 1 |
+| the leader runs both rank views alone (never planned; the bound of a degraded graph) | 20.41 ms, 105.0 tok/s |
+| the build is today's M1 (19.2 ms per K = 0 step, 12.7 ms of it at the bound, [M1_NOTES.md](../M1_NOTES.md)) | 52.1 → 69.8 tok/s, × 1.34 |
+
+**Gates** `[GATE]`, proposed, each with the same mode tags on both sides:
+
+| Gate | Passes when |
+|---|---|
+| **G-T0** link | both rails ≥ 92 Gb/s in `ib_write_bw`; 10⁹ checksummed flag exchanges without a stale or torn read |
+| **G-T1** exchange | one-shot all-reduce of 36,864 B inside a graph: median ≤ 15 µs, p99.9 ≤ 40 µs |
+| **G-T2** parity | TP = 2 against TP = 1 within the tolerances of [CUDA_KERNELS.md](../CUDA_KERNELS.md) §6; G-X1's 32 prompts emit the same tokens at temperature 0 |
+| **G-T3** c1 | `speculative` ≥ 165 tok/s and `lossless_k0` ≥ 90 tok/s (1.5 × G-D1 and G-D0) |
+| **G-T4** c8 | ≥ 1.5 × TP = 1 at c8 **and** ≥ 1.15 × two independent engines at c4 each |
+| **G-T5** fault | the cable pulled during a generation: the response continues, stalls ≤ 0.5 s, and passes G-T2 against a TP = 1 run |
+
+## Consequences
+
+- TP = 2 is a second set of graphs and one registered exchange window in the CUDA backend; none of the
+  six traits and no section of the artifact changes. Telemetry gains `tp` (1 or 2), `tp_fault_total`, the
+  exchange time per step and the data plane.
+- Each machine needs the whole artifact resident: 31.8 GB twice. The pair's 256 GB buy speed, not a
+  larger model.
+- A proxy data plane spends one of 20 cores spinning.
+- Every projection above is at the 5,633-token bench prompt. The indexer scan is read in full by both
+  ranks, so a long context costs TP = 2 the milliseconds it costs TP = 1: 165.9 tok/s at 131,072 tokens
+  and 140.8 at 524,288 `[ESTIMATE]`. Splitting the scan by position is listed in [V2_IDEAS.md](../V2_IDEAS.md) §4.
+- The follower holds nothing that cannot be rebuilt: it can be restarted, re-handshaken and re-armed
+  between requests.
+- `crates/sparkplug-tp` stays out of the engine until G-T0; its `Transport` trait is where the verbs data
+  plane will go, and its mock fabric remains the test double of the fallback logic.
+- Unverified today and first on the bring-up list: the ConnectX-7 is not enumerated on Spark A; no latency
+  figure exists for the link; visibility of an adapter-written flag to `ld.acquire.sys` (question 3); the
+  function-table offsets of rdma-core; whether NCCL's GPU-rung doorbell works on a GB10 at all.
+
+## Adversarial grill-me Q&A
+
+**1. A step is bandwidth-bound and an exchange costs microseconds 111 times. Why would two machines beat
+one?** Because the bytes fall faster than the exchanges add. A rank streams 2,147.7 MB instead of
+4,049.7: 8.45 ms saved at 225 GB/s. The exchanges cost 1.32 ms at 11.9 µs each. TP = 2 breaks even at
+**76.2 µs per exchange**, six times the assumption. What does not shrink is the 245.7 MB both ranks read
+and the 1.32 ms of launches, which is why the factor is 1.585 and not 2.
+
+**2. "Zero link-time dependency." Prove it, and say what it costs.** The proof is a test:
+`tests/no_link_dependency.rs` reads `/proc/self/maps` before the first probe and finds neither library,
+then finds `libibverbs` after it. The crate's only dependency is `libc`. The cost is that the engine
+carries its own declarations of the 15 verbs it resolves and of the context's function table, and must
+check them at start instead of trusting a header. NCCL's device-side interface is C++ headers compiled into
+kernels, so the GPU-rung doorbell would be a **build-time** option of the kernel library — still nothing
+at link time, and not the default.
+
+**3. `st.release.sys` and `ld.acquire.sys` order threads of one program. The flag you wait for is written
+by a network adapter. Is that even defined?** No, and the ADR does not pretend it is. Three things carry it.
+The adapter writes into page-locked host memory, which on the GB10 is the same DRAM the device reads;
+kernels already read host-registered memory (`HostRegisterSupported` 1, a device atomic on pinned memory
+costs 0.4 µs `[MEASURED: M0_NOTES.md]`). The reliable queue pair delivers the payload before the flag.
+And `ld.acquire.sys` keeps the load in the spin loop from being hoisted and orders the payload reads
+after it. The device-to-proxy direction *is* covered: release store on the device, acquire load on the
+host thread. The adapter-to-device direction is G-T0: 10⁹ checksummed exchanges. If one read is stale, the
+receive side moves to `.mmio` loads or to NCCL's signals, which exist for this, and the rest stands.
+
+**4. Ring or one-shot? TensorRT-LLM has a selector with three strategies.** One-shot. At two ranks the
+two give the same bits; the ring needs two writes in sequence, one-shot one round of two concurrent
+writes `[MEASURED: Algorithm::depth, allreduce tests]`. TensorRT-LLM's own selector picks one-shot for
+every message up to its workspace when the world is two `[PUBLISHED: custom_allreduce_kernels.h,
+SelectImplementation]`. The payload is 36,864 B at c1 and 98,304 B at c8. The ring stays in the crate as
+the reference the one-shot is checked against, and for a world this design does not plan.
+
+**5. A kernel that spins on a flag inside a CUDA Graph can hang the graph, the stream and the process.
+What bounds it?** Three things, none of them a host call in the step. An iteration budget in every wait
+(2 ms). A sticky abort word in the exchange window that the proxy thread, the watchdog of the control
+connection or a faulting kernel can raise, and that every wait checks. And fall-through: a wait that
+gives up writes the fault word and continues with zeros, so the graph always ends; the host then
+discards the step. The mock has the same three and its tests cut the link at six positions of a step.
+
+**6. The cable is pulled at token 700 of a generation. Rank 1 held half of the GDP state. What does the
+user see?** A pause, then the rest of the answer at TP = 1 speed. The leader has its own half up to date,
+the follower's half as of the last GDP checkpoint, both KV arenas and the tokens. It restores,
+replays at most 63 tokens (127 in the worst case) through the prefill kernels, and continues:
+`[ESTIMATE]` 0.05–0.2 s, bounded by G-T5 at 0.5 s. Telemetry shows `tp` going from 2 to 1 and one
+`tp_fault`. In the mock the replayed outputs are compared with what was emitted before the fault:
+zero mismatches. In the engine the replay runs TP = 1 kernels, so the continuation equals an unbroken
+run within tolerance, not bit for bit.
+
+**7. Why not two independent engines and a load balancer? It works today.** At one request it gives
+nothing, and c1 is what this project is measured on. At eight requests the model gives 391.0 tok/s for
+two engines with four slots each and 504.5 for TP = 2 (× 1.29): a TP = 2 step streams the 2,204.4 MB
+dense trunk once for eight rows; two engines stream it twice. Replication remains what ships if G-T4
+fails, and G-T4 is defined against it for that reason.
+
+**8. 175.9 tok/s rests on an exchange nobody has measured on this hardware.** Yes. The published figure
+is from H100s and InfiniBand; Spark threads report throughput only. So the table carries the sensitivity:
+three times the assumed base still gives 149.6 tok/s, and break-even is at 76.2 µs. The larger risk is
+not the link but the build: TP divides only time spent streaming at the bound. Today's M1 step has 6.5 ms
+that is not, so TP = 2 would turn 52.1 tok/s into 69.8 — a second machine to pass a gate one machine is
+meant to pass. Hence the rule in the status line: G-D1 first.
+
+**9. GPUDirect RDMA is reported as not implemented on Spark. Does that not end "GPU-driven RDMA"?** It
+ends one reading of it. A GB10 has one pool of unified memory and nothing else, so the exchange window
+is host memory registered twice, and no peer-memory module is involved; a Spark owner has registered
+`cudaHostAlloc` memory with `ibv_reg_mr` and run the link at full rate. "GPU-driven" then means that
+kernels drive the protocol and no host code runs per exchange *in the step*: with the proxy, a host
+thread posts writes that kernels asked for; with NCCL's doorbell, not even that. The published cost of
+the proxy against the doorbell is 18.0 against 16.7 µs per round trip.
+
+**10. Does this change a version 1 interface, the artifact, or what `lossless_k0` promises?** No
+interface and no byte of the artifact. `lossless_k0` promises parity with the reference backend within
+stated tolerances; TP = 2 is held to the same tolerances by G-T2 and reports `tp = 2` next to the mode
+tag. What it cannot promise is the token stream of a TP = 1 run at a near-tie: that is true between any
+two orders of summation, and G-T2 measures it on G-X1's prompts instead of assuming it.

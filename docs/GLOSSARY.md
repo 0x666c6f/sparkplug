@@ -17,6 +17,10 @@ redefined here. We do not say "component", "service", "API" (for a module's surf
 The single NVIDIA DGX Spark machine this project targets and on which every measured number in these documents was taken.
 _Avoid_: the box, the server, the node
 
+**Spark B**:
+The second DGX Spark, cabled to Spark A through their ConnectX-7 ports; used only as rank 1 of TP = 2 (version 2).
+_Avoid_: the other box, the peer node
+
 **GB10**:
 The system-on-chip inside a DGX Spark: a Blackwell-generation GPU with compute capability `sm_121a` sharing one pool of LPDDR5X memory with a 20-core Arm CPU.
 _Avoid_: the card, the GPU board, DGX
@@ -475,6 +479,48 @@ A fact relied upon but read from no source and not yet measured.
 **`[UNVERIFIED]`**:
 A behaviour of the GB10 or CUDA that the design depends on and that could not be probed while this specification was written, because the GPU was busy.
 
+**`[PUBLISHED]`**:
+A fact read from a public document outside the project — a paper, vendor documentation, a public repository — and not checked on Spark A; always followed by its source.
+
+---
+
+## Version 2 (proposed)
+
+Terms of [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) and
+[ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md). They bind once those records are accepted.
+
+**TP = 2**:
+Tensor parallelism over two ranks: Spark A and Spark B each compute half of every sublayer of one step and combine the halves at exchange points.
+_Avoid_: cluster mode, distributed mode, multi-node
+
+**Rank**:
+One of the two engines of TP = 2. Rank 0, the leader, owns the HTTP server, the sampler and the prefix cache; rank 1, the follower, holds no request state the leader could not rebuild.
+_Avoid_: node, worker, replica
+
+**Rank view**:
+The half of each tensor a rank reads, selected by geometry alone: a range of tiles for a row split, half of each tile's lines for a column split. Both ranks map the same artifact.
+_Avoid_: shard, partition, half model
+
+**Exchange point**:
+A place in a step where the ranks combine their halves: an all-reduce of FP32 partial sums or a merge of candidates. A K = 2 step has 111.
+_Avoid_: sync point, barrier
+
+**Exchange window**:
+The page-locked host memory of a rank that holds the receive area and the flag of every exchange point, registered once with the network adapter and once with CUDA.
+_Avoid_: shared buffer
+
+**One-shot all-reduce**:
+An all-reduce in which every rank writes its partial sum to every peer in one round and all ranks add in rank order.
+_Avoid_: broadcast
+
+**Trellis sequence**:
+The 256 weights of one 16 × 16 sub-tile coded as one circular bit stream; each weight is read from a 16-bit window of it.
+_Avoid_: sequence (alone), block, group
+
+**Half-bit rate**:
+The rate `h` of a trellis recipe in half-bits per weight: `exl3-2.5` is `h` = 5. The stored bpw is higher by the scales.
+_Avoid_: bit width, precision
+
 ---
 
 ## Flagged ambiguities
@@ -484,4 +530,5 @@ A behaviour of the GB10 or CUDA that the design depends on and that could not be
 - "Q2" always refers to the LM-head screen format; the 2-bit codes of W25 are "W25 codes".
 - "cache" alone is banned: say **prefix cache**, **KV arena**, **page cache** or **L2 cache**.
 - "stream" alone means a CUDA stream in runtime text and a residual stream in model text; qualify it wherever both appear.
+- "sequence" alone is a sequence of tokens; the unit of a trellis code is a **trellis sequence**, and its bits are a **bit stream**.
 - "depth" is never used for K: `params.json` has `mtp.depth = 3` while the baseline and sparkplug run K = 2.
