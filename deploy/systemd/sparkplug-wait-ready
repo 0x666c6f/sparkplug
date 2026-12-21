@@ -1,0 +1,48 @@
+#!/bin/sh
+# ExecStartPost of sparkplug.service: waits until `sparkplug serve` answers 200 on /healthz, so that the
+# unit turns active only when the server is ready (serve has no sd_notify).
+#
+# Usage: sparkplug-wait-ready [SECONDS]   (default 290; the unit's TimeoutStartSec bounds it as well)
+# Reads SPARKPLUG_HOST and SPARKPLUG_PORT from the unit's environment. Exits 0 when ready, 1 when the
+# server reports `failed` or the time is up. /healthz needs no API key.
+set -u
+
+limit=${1:-290}
+host=${SPARKPLUG_HOST:-127.0.0.1}
+port=${SPARKPLUG_PORT:-8000}
+case "$host" in
+    ''|0.0.0.0) host=127.0.0.1 ;;
+    ::|'[::]') host='[::1]' ;;
+    '['*) ;;
+    *:*) host="[$host]" ;;
+esac
+url="http://$host:$port/healthz"
+
+if ! command -v curl >/dev/null 2>&1; then
+    echo "sparkplug-wait-ready: curl is not installed" >&2
+    exit 1
+fi
+
+start=$(date +%s)
+while :; do
+    # The body, then the status code on a line of its own.
+    reply=$(curl -s --max-time 2 -w '\n%{http_code}' "$url" 2>/dev/null) || reply=''
+    code=$(printf '%s\n' "$reply" | tail -n 1)
+    case "$code" in
+        200)
+            echo "sparkplug-wait-ready: ready after $(( $(date +%s) - start )) s ($url)"
+            exit 0
+            ;;
+    esac
+    case "$reply" in
+        *'"failed"'*)
+            echo "sparkplug-wait-ready: the server failed to start: $(printf '%s\n' "$reply" | head -n 1)" >&2
+            exit 1
+            ;;
+    esac
+    if [ $(( $(date +%s) - start )) -ge "$limit" ]; then
+        echo "sparkplug-wait-ready: not ready after $limit s (last status: ${code:-none}, $url)" >&2
+        exit 1
+    fi
+    sleep 1
+done
