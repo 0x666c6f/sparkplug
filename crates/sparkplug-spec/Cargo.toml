@@ -18,6 +18,9 @@ engine = ["dep:sparkplug-core"]
 [dev-dependencies]
 # Parity only: the sampler of K14 and the router of K05, as the reference backend computes them.
 sparkplug-core = { workspace = true }
+# examples/replay_corpus: the Tekken split pattern and tokenizers.
+sparkplug-format = { workspace = true }
+fancy-regex = { workspace = true }
 
 [[bench]]
 name = "hot_path"

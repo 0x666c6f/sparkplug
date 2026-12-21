@@ -5,8 +5,9 @@ GB10, and how such a window is verified, rolled back and routed. `crates/sparkpl
 reference of all of it: a pure-Rust library without dependencies and without `unsafe`, which allocates
 nothing after construction. This document is its specification and the seam to the device (§7).
 
-Nothing here is scheduled, nothing changes a version 1 interface, and nothing in the engine depends on
-the crate. It is sized against a target of **200 tok/s at c1**, which no gate states: M2 asks for
+Nothing here is scheduled. The engine's seam for chains of lookup drafts (§7.1) is built on the CPU
+reference backend. Nothing in the engine depends on the crate: its `engine` feature implements the
+engine's `HostDrafter`. It is sized against a target of **200 tok/s at c1**, which no gate states: M2 asks for
 ≥ 110 tok/s ([ROADMAP.md](ROADMAP.md) §5), and the version 2 tracks are in [ROADMAP.md](ROADMAP.md) §11
 and [V2_IDEAS.md](V2_IDEAS.md).
 
@@ -620,8 +621,29 @@ record of the ABI changes. What the engine needs:
 | Nothing else | no weight, no artifact section, no kernel arithmetic, no ABI field. |
 
 Scope: the B = 1 fast path. In a batch the rows of all slots share the 8 rows of a launch, so B = 2
-leaves K ≤ 3. As built, `emit_step` runs K = 0 only: steps of several rows are M2's work
-([ROADMAP.md](ROADMAP.md) §5), and this section adds to M2's step, not to M1's.
+leaves K ≤ 3. This section adds to M2's step, not to M1's.
+
+**As built**, on the CPU reference backend. The tests are `crates/sparkplug-models/tests/lookup.rs`
+(H-1…H-13) and `tests/lookup_alloc.rs` (H-14). Measured acceptance on real text:
+[V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md).
+
+| Need | As built |
+|---|---|
+| A step part without draft steps | M2's step shapes already carry it, with no new `StepPart`. A `Whole` step of `1 + K` rows whose drafter program is `Off` runs the trunk, the head and K14's sampling and verification, and no drafter kernel. `Track` adds the MTP block's KV rows for the window. One graph per step shape, as in M2. |
+| A host turn between steps | `sparkplug_core::engine::HostDrafter`: `begin` with the prompt, `extend` with every emitted token, `propose` before a step, `observe` after one. `Engine::open_with_drafter` takes a factory, and `sparkplug_spec::engine::factory` builds `LookupDrafter`s. A non-empty proposal becomes the window, and the engine writes the control block for it. Outside the backend's launches the turn allocates nothing (H-14), and neither does a K = 0 step any more: the reference backend reads the control block into a buffer (`reference::mem::Mem::read_into`). |
+| The KV rows of the MTP block | `Track` for a request that speculates with MTP. Its MTP KV rows equal those of a prefill of the same tokens (H-4). Their cost on the device is still `[UNVERIFIED]`. |
+| The MTP drafter on demand | **Not built.** A step without a proposal right after a host window has no MTP drafts at hand, so it runs K = 0 with the MTP draft steps. That costs 0.7 to 10.6 percentage points of the gains against the MTP drafter alone in [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4 `[ESTIMATE]`. |
+| A longer state ring | `WindowLimits { max_k, ring_entries }`: up to 8 rows, at least one ring entry more than rows. `sparkplug_models::arch_with_window` builds such an architecture. `ArchSpec::max_window_k` bounds every window, and `ArchSpec::max_k` stays the MTP drafter's (2). H-1 tests windows of 1 to 7 drafts over rings of 4 to 16 entries. |
+| One index per slot | One drafter per request the engine can hold active, built at start and lent at admission (H-11). Host K is the smallest of `EngineConfig::host_drafts.max_k` (default 7), `max_window_k`, the request's K, the batch bound (`host_k_for_batch`: 7 at B = 1, 3 at B = 2, none above `SPK_MTP_MAX_BATCH`), the tokens left and the capacity. |
+| Parity with K = 0 | With host windows a request emits the tokens, finish reason and logprobs of K = 0, and leaves the slot the same history and state (H-1…H-13). This covers right, wrong and mixed drafts, the real lookup drafter, rollback and checkpoints, MTP beside it, seeded sampling and logprobs, stop tokens, budget and capacity, the Q2 screen, two slots, the prefix cache, the request's K, and the version 1 window. |
+
+Still open, besides the MTP drafter on demand:
+
+- **Host windows on CUDA.** Not run: this work is CPU-only. Steps of `Off` or `Track` with drafts,
+  windows of more than 3 rows and the capture time of 8 shapes are `[UNVERIFIED]`.
+- **Telemetry.** Host drafts appear only in `EngineStats` (`host_draft_steps`, `host_drafted`,
+  `host_accepted`); per-request counts in `RequestRecord` are not built.
+- **A gate that charges resumes** ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §5).
 
 The host turn gives up one thing: launching step n + 1 before reading step n
 ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3), an optimisation version 1 leaves open and M2 does not need.
@@ -746,7 +768,9 @@ and its first draft is the next token 0.972 of the time; records 0.769 and 0.797
 - **The lookup drafter pays where copies are long**: +156.4 to +163.7 tok/s on quoted text, +59.6 to
   +63.1 with one token in ten changed, +50.6 to +54.3 on records, against the MTP drafter alone.
 - **These sequences are synthetic.** They exercise the index and the replay and say nothing about what
-  a served workload repeats. The acceptance of real transcripts is the first measurement owed (§10.3).
+  a served workload repeats. [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) replays this
+  repository's own text (`examples/replay_corpus.rs`); transcripts of served requests are still owed
+  (§10.3).
 
 ## 9. Host cost and memory
 
@@ -807,7 +831,9 @@ paths: zero allocations in each stage. Errors carry a static description (`SpecE
 | `verify` | `SamplingParams`, `Draw`, `Row`, `TargetRows`, `DenseRows`, `SparseRows`, `Rule`, `DraftDists`, `StepState`, `VerifyInput`, `Outcome`, `Rollback`, `KvMove`, `Checkpoint`, `Verifier` | `Verifier::{new, verify, sample_row, sample_rows, commit, kept_distribution, coupled_drafts}`; `gumbel_top_k`, `sample_children` |
 | `coroute` | `RouterConfig`, `ExpertFormat`, `CoRoutePolicy`, `ByteReport`, `CoRouter` | `route`, `set_routes`, `plan`, `live_out`, `altered`, `union`, `entries`, `gather`, `planned_routes`, `groups_bytes`, `write_groups`, `report` |
 | `projection` | `ModelShape`, `StepModel`, `Window`, `Drafter`, `Head`, `StepCost`, `Link` | `cost`, `step_mb`, `step_ms`, `tok_s`, `tp2_step_ms`, `experts_per_token`, `best_prefix`, `best_ranked_prefix`, `chain_tokens_per_step` |
-| `replay` | `ReplayConfig`, `DraftPolicy`, `ReplayReport` | `replay`, `next_token_hits`, `ReplayConfig::{step_ms, draft_step_ms}`, `ReplayReport::{tok_s, blended_tok_s}`, `synth::{quoting, records, code, prose}` |
+| `drafter` | `LookupDrafter`, `DraftPolicy` | `new`, `economic`, `economic_over`, `begin`, `extend`, `propose`, `observe`, `index` |
+| `engine` (feature `engine`) | `impl HostDrafter for LookupDrafter` | `factory` |
+| `replay` | `ReplayConfig`, `ReplayReport` (and `DraftPolicy`, re-exported) | `replay`, `replay_with`, `next_token_hits`, `ReplayConfig::{drafter, step_ms, draft_step_ms}`, `ReplayReport::{tok_s, blended_tok_s, blended_tok_s_as_built}`, `synth::{quoting, records, code, prose}` |
 | `rng` | `SplitMix64` | `philox4x32_10`, `uniform_at`, `uniform53`, `gumbel`; the variate streams of the generator: `STREAM_SAMPLE` (K14's own), `STREAM_ACCEPT`, `STREAM_RESIDUAL`, `STREAM_DRAFT`, `STREAM_GUMBEL` |
 | `stats` | `Fit` | `chi_square`, `chi_square_p`, `total_variation`, `fit`, `gamma_q`, `ln_gamma` |
 
@@ -832,7 +858,8 @@ lookup.extend(out.emitted());                                     // out.rollbac
 
 ### 10.2 Tests and what they establish
 
-`cargo test -p sparkplug-spec`: 56 unit tests and 26 integration tests, CPU only.
+`cargo test -p sparkplug-spec`: 62 unit tests and 28 integration tests, CPU only. The engine's host
+windows are tested in `sparkplug-models` (§7.1).
 
 | File | Establishes | Size |
 |---|---|---|
@@ -848,8 +875,13 @@ lookup.extend(out.emitted());                                     // out.rollbac
 ### 10.3 Measurements owed and open questions
 
 1. **Lookup acceptance on real transcripts.** Token ids of served requests (code edits, tool calls,
-   answers over retrieved text) through the replay of §8. It decides whether §7.1 is worth building, and
-   needs no device.
+   answers over retrieved text) through the replay of §8. Needs no device. Replayed on this
+   repository's text instead ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md)):
+   - with the MTP drafter on demand, +134.9 % to +176.1 % against the MTP drafter alone where the
+     output copies its prompt, and +4.9 % on new code `[ESTIMATE]`;
+   - as built, +130.2 % to +173.5 %, and +1.7 % on new code.
+
+   Still owed: served transcripts, and the checkpoint's own tokenizer.
 2. **What the KV rows of the MTP block cost in a step without draft steps** (§7.1): bytes and
    launches of the append, bounded here by one draft step. With item 1 it decides whether a request
    keeps the MTP drafter beside the lookup drafter: the range of the last column of §8.

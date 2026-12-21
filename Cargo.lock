@@ -872,7 +872,9 @@ dependencies = [
 name = "sparkplug-spec"
 version = "0.1.0"
 dependencies = [
+ "fancy-regex",
  "sparkplug-core",
+ "sparkplug-format",
 ]
 
 [[package]]
