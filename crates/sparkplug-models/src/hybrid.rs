@@ -22,9 +22,10 @@ use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, We
 
 /// The largest context any hybrid model is served at in M0.
 pub const MAX_CONTEXT_CAP: u32 = 524_288;
-/// Ring entries per slot: the state before a step, and the state after each of the `1 + K` rows
-/// of its window (K ≤ 2).
-pub const RING_ENTRIES: u8 = 4;
+/// Ring entries per slot of the default windows (version 1's): the state before a step, and the
+/// state after each of the `1 + K` rows of its window (K ≤ 2). [`HybridArch::with_window`] sets
+/// longer windows over a longer ring.
+pub const RING_ENTRIES: u8 = WindowLimits::V1.ring_entries;
 /// The most candidates per row the Q2 screen hands to the exact rescore (scratch is sized for it).
 pub const SCREEN_CAP: u32 = 512;
 /// Candidates the screen keeps whatever the margin (CUDA_KERNELS.md K13).
@@ -177,6 +178,8 @@ pub struct HybridArch {
     pub mtp: Option<MtpPlan>,
     /// The artifact carries the Q2 screen of the LM head.
     pub screen: bool,
+    /// The windows a step runs and the state ring they need.
+    window: WindowLimits,
 }
 
 impl HybridArch {
@@ -226,18 +229,37 @@ impl HybridArch {
         };
         let screen = store.tensor(TensorRole::HeadQ2Codes, None).is_ok() && store.tensor(TensorRole::HeadQ2Params, None).is_ok();
         let id = store.arch_id();
+        // Version 1's windows: the MTP drafter's two drafts, or row 0 alone without it.
+        let window = WindowLimits { max_k: if mtp.is_some() { WindowLimits::V1.max_k } else { 0 }, ..WindowLimits::V1 };
         let spec = ArchSpec {
             name: id.name(),
             vocab_size: dims.vocab,
             d_model: dims.d_model,
             n_blocks: blocks.len() as u16,
             max_context: dims.max_context,
-            max_k: if mtp.is_some() { RING_ENTRIES - 2 } else { 0 },
+            max_k: window.max_k,
+            max_window_k: window.max_k,
             bos: 1,
             eos: 2,
             dialect: ChatDialect::MistralV15,
         };
-        Ok(HybridArch { id, spec, dims, blocks, routing, mtp, screen })
+        Ok(HybridArch { id, spec, dims, blocks, routing, mtp, screen, window })
+    }
+
+    /// The architecture with windows of up to `w.max_k` drafts over a state ring of
+    /// `w.ring_entries` entries (docs/V2_SPEC_TREE.md §7.1): room for the host's drafts
+    /// (`engine::HostDrafter`), with or without an MTP drafter. The MTP drafter keeps version 1's
+    /// depth, two drafts, within the window.
+    pub fn with_window(mut self, w: WindowLimits) -> HybridArch {
+        self.spec.max_k = if self.mtp.is_some() { WindowLimits::V1.max_k.min(w.max_k) } else { 0 };
+        self.spec.max_window_k = w.max_k;
+        self.window = w;
+        self
+    }
+
+    /// The windows a step runs and the state ring they need.
+    pub fn window(&self) -> WindowLimits {
+        self.window
     }
 
     fn n_gdp(&self) -> u32 {
@@ -366,7 +388,7 @@ impl ModelArch for HybridArch {
             index_key_bytes: index_key_bytes(self.dims.idx_dim),
             recurrent_bytes: self.n_gdp() as u64 * self.dims.gdp.state_bytes(),
             checkpoint_grid: 64,
-            ring_entries: RING_ENTRIES,
+            ring_entries: self.window.ring_entries,
         }
     }
 
@@ -592,7 +614,7 @@ impl ModelArch for HybridArch {
         };
         Ok(Box::new(BoundHybrid {
             dims: self.dims.clone(),
-            ring_entries: RING_ENTRIES as u32,
+            ring_entries: self.window.ring_entries as u32,
             embed: w(TensorRole::EmbedTok, None)?,
             head: w(TensorRole::HeadInt4, None)?,
             final_norm: addr(TensorRole::FinalNorm, None)?,
@@ -1466,12 +1488,21 @@ impl BoundArch for BoundHybrid {
 
 /// The architecture an artifact declares, with the routing the engine configures.
 pub fn arch_from_store(store: &dyn WeightStore, router: &RouterConfig) -> Result<Arc<HybridArch>, ArchError> {
-    let routing = match store.arch_id() {
-        ArchId::NEMOCHONK_NANO => Routing::from_config(router),
-        ArchId::TINY_FIXTURE => Routing::unpruned(),
-        other => return Err(ArchError::Unsupported(format!("architecture id {:#x}", other.0))),
-    };
-    Ok(Arc::new(HybridArch::from_store(store, routing)?))
+    Ok(Arc::new(HybridArch::from_store(store, routing_of(store, router)?)?))
+}
+
+/// [`arch_from_store`] with the windows `window` and the state ring they need
+/// ([`HybridArch::with_window`]).
+pub fn arch_with_window(store: &dyn WeightStore, router: &RouterConfig, window: WindowLimits) -> Result<Arc<HybridArch>, ArchError> {
+    Ok(Arc::new(HybridArch::from_store(store, routing_of(store, router)?)?.with_window(window)))
+}
+
+fn routing_of(store: &dyn WeightStore, router: &RouterConfig) -> Result<Routing, ArchError> {
+    match store.arch_id() {
+        ArchId::NEMOCHONK_NANO => Ok(Routing::from_config(router)),
+        ArchId::TINY_FIXTURE => Ok(Routing::unpruned()),
+        other => Err(ArchError::Unsupported(format!("architecture id {:#x}", other.0))),
+    }
 }
 
 /// The ids of the special tokens every hybrid model shares.

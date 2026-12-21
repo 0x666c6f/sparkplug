@@ -215,9 +215,7 @@ impl Backend for ReferenceBackend {
         self.mem.write(dst, data)
     }
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
-        let v = self.mem.read(src, out.len())?;
-        out.copy_from_slice(&v);
-        Ok(())
+        self.mem.read_into(src, out)
     }
 }
 

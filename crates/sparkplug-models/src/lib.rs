@@ -4,7 +4,7 @@
 //! dimensions; the block structure comes from the artifact's inventory.
 pub mod hybrid;
 
-pub use hybrid::{arch_from_store, BlockPlan, FfnKind, HybridArch, HybridDims, MixerKind, Routing};
+pub use hybrid::{arch_from_store, arch_with_window, BlockPlan, FfnKind, HybridArch, HybridDims, MixerKind, Routing};
 
 /// The tiny test architecture: two blocks (GDP + dense MLP, DSA + latent MoE), D = 64, V = 512.
 pub mod tiny_fixture {
