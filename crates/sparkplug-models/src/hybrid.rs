@@ -424,9 +424,10 @@ impl ModelArch for HybridArch {
             add("cand_logits", step_rows * SCREEN_CAP as u64 * F32);
         }
         if let Some(mtp) = self.mtp {
-            // One row each: the commit row's residual and block input, and a draft pass's output.
-            // Everything else the drafter writes goes to trunk scratch that is free by then.
-            add("mtp_row", 3 * dm * BF16);
+            // One row each: the commit row's residual and block input, a draft pass's output, and
+            // the two normed inputs of the drafter's FFN. Everything else the drafter writes goes
+            // to trunk scratch that is free by then.
+            add("mtp_row", 5 * dm * BF16);
             add("mtp_logits", mtp.shortlist as u64 * F32);
         }
         ScratchPlan { buffers: b }
@@ -748,7 +749,8 @@ struct Bufs {
     cand_logits: Dev,
     /// Rows `logits` and the candidate buffers hold: the largest window.
     step_rows: u32,
-    /// Three rows: the commit row's residual after attention, its block input, a draft pass's output.
+    /// Five rows: the commit row's residual after attention, its block input, a draft pass's
+    /// output, and the two normed inputs of the drafter's FFN side by side.
     mtp_row: Dev,
     mtp_logits: Dev,
 }
@@ -940,6 +942,25 @@ impl BoundHybrid {
             ..Default::default()
         };
         sink.launch(&KernelCall::ResidNorm(&a))?;
+        Ok(())
+    }
+
+    /// K02 on two sets of plain rows, each `(rows, norm weight)`: row r of `out` is
+    /// `[rms_norm(a[r]) · weight_a ‖ rms_norm(b[r]) · weight_b]`, `2 · d_model` wide.
+    fn norm_pair(&self, sink: &mut dyn Backend, rows: u32, a: (Dev, Dev), b: (Dev, Dev), out: Dev) -> Result<(), ArchError> {
+        let args = SpkResidNormArgs {
+            plain_in: a.0,
+            weight_a: a.1,
+            update: b.0,
+            weight_b: b.1,
+            out_a: out,
+            eps: self.dims.eps,
+            ops: SPK_RN_PLAIN | SPK_RN_PAIR,
+            rows,
+            d_model: self.dims.d_model,
+            ..Default::default()
+        };
+        sink.launch(&KernelCall::ResidNorm(&args))?;
         Ok(())
     }
 
@@ -1243,19 +1264,7 @@ impl BoundHybrid {
         // the pair.
         let (emb, pair) = (b.streams, b.streams + bf16_rows(rows, dm.d_model));
         self.embed_plain(sink, ids, self.embed, emb, rows)?;
-        let a = SpkResidNormArgs {
-            plain_in: emb,
-            update: hidden,
-            weight_a: m.norm_e,
-            weight_b: m.norm_h,
-            out_a: pair,
-            eps: dm.eps,
-            ops: SPK_RN_PLAIN | SPK_RN_PAIR,
-            rows,
-            d_model: dm.d_model,
-            ..Default::default()
-        };
-        sink.launch(&KernelCall::ResidNorm(&a))?;
+        self.norm_pair(sink, rows, (emb, m.norm_e), (hidden, m.norm_h), pair)?;
         self.linear(sink, pass, m.eagle, pair, b.upd, Epi::None)?;
         self.norm(sink, rows, b.upd, m.attn_norm, b.xa)?;
         self.linear(sink, pass, m.qkv, b.xa, b.qkv, Epi::None)?;
@@ -1292,9 +1301,11 @@ impl BoundHybrid {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
         let one = Pass::Step { rows: 1 };
         let out = b.mtp_row + bf16_rows(2, dm.d_model);
-        self.norm(sink, 1, r1, m.ffn_norm, b.xa)?;
-        self.norm(sink, 1, h, m.moe.shortcut_norm, b.x_ln)?;
-        self.moe(&m.moe, one, MoeIo { routed_x: b.x_ln, shared_x: b.xa, resid: Some(r1), out, ctl: 0 }, sink)?;
+        // One launch for both reads of the FFN: the normed residual (the shared expert's input)
+        // and, beside it, the normed block input (the shortcut: router and routed experts).
+        let (shared_x, routed_x) = (b.mtp_row + bf16_rows(3, dm.d_model), b.mtp_row + bf16_rows(4, dm.d_model));
+        self.norm_pair(sink, 1, (r1, m.ffn_norm), (h, m.moe.shortcut_norm), shared_x)?;
+        self.moe(&m.moe, one, MoeIo { routed_x, shared_x, resid: Some(r1), out, ctl: 0 }, sink)?;
         self.norm(sink, 1, out, m.out_norm, b.xa)?;
         // No control block: what the drafter computes is never a fault of the step, and a draft
         // that is not a number's argmax is just a draft that verification rejects.
