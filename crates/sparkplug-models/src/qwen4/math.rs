@@ -54,3 +54,29 @@ impl Rotation {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// K15 turns element `i` with `i + hd / 2` by a table of `hd / 2` frequencies. Rotating a part of
+    /// a head is that, bit for bit, on a head whose elements were put in another order and with zeros
+    /// for the frequencies of those that do not turn (docs/ADR-014-MUSE-QWEN4.md §5).
+    #[test]
+    fn a_partial_rotation_is_a_whole_one_in_another_order() {
+        let (hd, turned) = (128, 64);
+        let part = Rotation::new(1e7, turned);
+        let n = turned / 2;
+        let rest = |r: std::ops::Range<usize>| r.map(|i| turned + i);
+        let order: Vec<usize> = (0..n).chain(rest(0..hd / 2 - n)).chain(n..turned).chain(rest(hd / 2 - n..hd - turned)).collect();
+        assert_eq!(order.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), hd);
+        let whole = Rotation(part.0.iter().copied().chain(std::iter::repeat(0.0)).take(hd / 2).collect());
+        let mut x: Vec<f32> = (0..hd).map(|i| ((i * 37 + 11) % 101) as f32 / 50.0 - 1.0).collect();
+        for position in [0, 1, 77, 1_048_575] {
+            let mut y: Vec<f32> = order.iter().map(|&i| x[i]).collect();
+            part.apply(&mut x, position);
+            whole.apply(&mut y, position);
+            assert_eq!(y, order.iter().map(|&i| x[i]).collect::<Vec<_>>());
+        }
+    }
+}

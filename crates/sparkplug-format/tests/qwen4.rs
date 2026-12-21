@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+use sparkplug_core::layouts::int4_stride;
 use sparkplug_core::numerics::{bf16_slice_to_f32, e4m3_to_f32, f32_slice};
 use sparkplug_format::convert::default_recipe;
 use sparkplug_format::convert::qwen4::{check, inventory, Config, Form, Mixer, Part, Source, Wanted};
@@ -143,6 +144,30 @@ fn what_the_released_model_weighs() {
     assert_eq!(fp8[&Part::NgramTable].1, 20_480_458_754);
     let total = |m: &BTreeMap<Part, (u64, u64)>| m.values().map(|v| v.1).sum::<u64>();
     assert_eq!((total(&bf16), total(&fp8)), (112_753_381_120, 59_263_422_210));
+}
+
+/// What a decoded token reads of the target's weights: the experts it routes to, and everything else
+/// but the embeddings and the n-gram table whole.
+#[test]
+fn what_a_token_of_the_released_model_reads() {
+    let r = released(FP8);
+    let c = read(&r["config"], &r["generation_config"]).unwrap();
+    // The projections as INT4G32_T16; tiles of 16 rows are filled up.
+    let int4 = |t: &Wanted| match t.shape[..] {
+        [n, k] if !["in_proj_a.weight", "in_proj_b.weight", "mlp.gate.weight", "shared_expert_gate.weight"].iter().any(|s| t.name.ends_with(s)) => {
+            n.div_ceil(16) * int4_stride(k)
+        }
+        _ => t.bytes(),
+    };
+    let list = inventory(&c, Form::Fp8);
+    let sum = |parts: &[Part], bytes: &dyn Fn(&Wanted) -> u64| list.iter().filter(|t| parts.contains(&t.part) && t.dtype != "I64").map(bytes).sum::<u64>();
+    let whole = [Part::Head, Part::Residual, Part::DeltaNet, Part::SparseAttention, Part::Router, Part::Ngram];
+    let experts = |bytes: &dyn Fn(&Wanted) -> u64| sum(&[Part::Experts], bytes) * c.moe.top_k / c.moe.experts;
+    let int4_experts = |t: &Wanted| if t.dtype == "F32" { 0 } else { int4(t) };
+    assert_eq!((sum(&whole, &Wanted::bytes), sum(&whole, &int4)), (4_633_585_920, 1_384_564_992));
+    assert_eq!((experts(&Wanted::bytes), experts(&int4_experts)), (1_006_878_720, 581_959_680));
+    let by_part: Vec<u64> = whole.iter().map(|p| sum(&[*p], &int4)).collect();
+    assert_eq!(by_part, [294_010_880, 206_454_784, 591_801_600, 165_207_040, 114_851_840, 12_238_848]);
 }
 
 /// A key that is missing means what it means to the reference class.
