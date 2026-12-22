@@ -17,6 +17,7 @@ cuda = ["sparkplug-cuda/cuda"]
 
 [dependencies]
 sparkplug-core = { workspace = true }
+sparkplug-diag = { workspace = true }
 sparkplug-format = { workspace = true }
 sparkplug-models = { workspace = true }
 sparkplug-cuda = { workspace = true }

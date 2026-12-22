@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use common::{bin, code, dense_fixture, fixture, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact};
 use serde_json::Value;
 use sparkplug_core::ids::ArchId;
+use sparkplug_core::telemetry::Telemetry;
+use sparkplug_diag::{Meta, Reason, Redactor};
 use sparkplug_format::header::FileHeader;
 
 fn doctor(args: &[&str]) -> (i32, Value) {
@@ -201,4 +203,38 @@ fn a_three_tap_drafter_is_a_finding() {
     let a = check(&v, "artifact");
     assert_eq!((exit, a["status"].as_str(), a["data"]["unfused_drafter"].as_bool()), (0, Some("warn"), Some(true)), "{v}");
     assert!(a["detail"].as_str().unwrap().contains("3-tap"), "{a}");
+}
+
+/// A server's bundle says what was wrong with it, to a person and to a program. The machine at hand, the variables of
+/// a server on it and the exit code have nothing to do with that.
+#[test]
+fn a_bundle_is_read_instead_of_this_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparkplug-bundle-of-a-fault.tar.gz");
+    let tel = Telemetry::default();
+    let parts = [sparkplug_diag::trace(&tel, &[]), sparkplug_diag::fault("the device does not answer", &tel)];
+    let reason = Reason::Fault { message: "the device does not answer".into() };
+    let mut bytes = vec![];
+    sparkplug_diag::write(&parts, &Meta::now(reason, "0.1.0", "6d795e7"), &Redactor::new(), &mut bytes).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+
+    let o = bin().args(["doctor", "--bundle", s(&path)]).env("SPARKPLUG_MODEL", "/no/such.splug").output().unwrap();
+    let text = stdout(&o);
+    assert_eq!((code(&o), stderr(&o).as_str()), (0, ""), "{text}");
+    assert!(text.starts_with("bundle ") && text.contains("\nversion  sparkplug 0.1.0, commit 6d795e7\n"), "{text}");
+    assert!(text.contains("\ncritical engine_failed      the engine failed: the device does not answer\n"), "{text}");
+    let o = run(&["doctor", "--json", "--bundle", s(&path)]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((code(&o), &v["findings"][0]["kind"], &v["bundle"]["git_sha"]), (0, &"engine_failed".into(), &"6d795e7".into()), "{v}");
+
+    // A file that is not whole, one that is something else, and one that is not there.
+    std::fs::write(&path, &bytes[..bytes.len() - 100]).unwrap();
+    let o = run(&["doctor", "--bundle", s(&path)]);
+    assert_eq!((code(&o), stdout(&o).as_str()), (3, ""));
+    assert!(stderr(&o).contains("sparkplug-bundle-of-a-fault.tar.gz: damaged: "), "{}", stderr(&o));
+    std::fs::write(&path, "{}").unwrap();
+    let o = run(&["doctor", "--bundle", s(&path)]);
+    assert_eq!((code(&o), stdout(&o).as_str()), (3, ""), "{}", stderr(&o));
+    let o = run(&["doctor", "--bundle", s(&dir.path().join("nothing"))]);
+    assert_eq!((code(&o), stdout(&o).as_str()), (6, ""), "{}", stderr(&o));
 }

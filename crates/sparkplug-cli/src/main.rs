@@ -53,6 +53,7 @@ fn init_logging(level: LogLevel, format: LogFormat, ansi: bool) {
 fn dispatch(cli: Cli, colour: bool) -> fail::Result<u8> {
     match cli.command {
         Command::Convert(a) => convert::run(a),
+        Command::Doctor(cli::DoctorArgs { bundle: Some(file), json, .. }) => doctor::bundle(&file, json),
         Command::Doctor(a) => doctor::run(a),
         Command::Run(a) => run::run(a, colour),
         Command::Serve(a) => serve::run(a),

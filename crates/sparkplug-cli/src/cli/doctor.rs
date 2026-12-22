@@ -1,4 +1,6 @@
 //! `sparkplug doctor`.
+use std::path::PathBuf;
+
 use clap::Args;
 
 use super::ServeArgs;
@@ -10,6 +12,9 @@ pub struct DoctorArgs {
     /// Print one JSON object instead of text.
     #[arg(long)]
     pub json: bool,
+    /// Read a diagnostic bundle instead, and say what was wrong with the server it is from.
+    #[arg(long, value_name = "FILE.tar.gz")]
+    pub bundle: Option<PathBuf>,
     #[command(flatten)]
     pub serve: ServeArgs,
 }

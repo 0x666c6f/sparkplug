@@ -4,6 +4,8 @@
 //!
 //! The checks come in the order in which `serve` meets what they look at, and the exit code is that
 //! of the first one that fails: the code `serve` would end with (API_AND_CLI.md §1.3).
+//!
+//! With `--bundle` it looks at a file that a server has written, on whatever machine that was.
 use std::ffi::CString;
 use std::io::Write;
 use std::net::TcpListener;
@@ -606,6 +608,20 @@ fn to_json(checks: &[Check]) -> Value {
     let checks: Vec<Value> =
         checks.iter().map(|c| json!({"check": c.name, "status": c.status.name(), "detail": c.detail, "advice": c.advice, "data": c.data})).collect();
     json!({"ok": code == OK, "exit_code": code, "version": env!("CARGO_PKG_VERSION"), "git_sha": env!("SPARKPLUG_GIT_SHA"), "checks": checks})
+}
+
+/// What a bundle says. The exit code is about the file: a server that failed is no failure to read about it.
+pub fn bundle(path: &Path, as_json: bool) -> Result<u8> {
+    let fail = |code, e: &dyn std::fmt::Display| Fail::new(code, format!("{}: {e}", path.display()));
+    let file = std::fs::File::open(path).map_err(|e| fail(IO, &e))?;
+    let bundle = sparkplug_diag::read(file).map_err(|e| match e {
+        sparkplug_diag::ReadError::Io(e) => fail(IO, &e),
+        e => fail(INVALID_ARTIFACT, &e),
+    })?;
+    let report = sparkplug_diag::Report::of(&bundle);
+    let out = if as_json { format!("{}\n", report.to_json()) } else { report.to_string() };
+    let _ = std::io::stdout().write_all(out.as_bytes());
+    Ok(OK)
 }
 
 pub fn run(a: DoctorArgs) -> Result<u8> {

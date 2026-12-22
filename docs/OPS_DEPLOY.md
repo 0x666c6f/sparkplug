@@ -143,6 +143,12 @@ Every finding comes with one line of advice. The exit code is the one `serve` wo
 if it would start. `--json` prints the same for a program. While the service runs, the doctor finds
 its port taken and its memory in use.
 
+`sparkplug doctor --bundle FILE.tar.gz [--json]` reads a diagnostic bundle instead, on any machine: the
+state of the server it is from, what was wrong with it, and how long its last steps took. The exit
+code is about the file: 0 if it can be read, whatever it says, 3 if it is damaged or no bundle, 6 if it
+cannot be opened. `tar -xzf` opens a bundle too. No key, no text of a request, no home directory and
+no host name is in it. An IP address may be, such as that of `--host`.
+
 Then start the service:
 
 ```sh
