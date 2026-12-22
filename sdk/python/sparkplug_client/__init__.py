@@ -1,0 +1,60 @@
+"""A client for a sparkplug server, with nothing but the standard library.
+
+    from sparkplug_client import Client
+
+    client = Client("http://127.0.0.1:8000")
+    print(client.chat("Why is the sky blue?").text)
+
+docs/SDK.md shows the rest.
+"""
+from ._answers import ChatAnswer, ChatChoice, Chunk, Completion, CompletionChoice, Response, ResponseEvent, Usage
+from ._client import AsyncClient, AsyncStream, Client, Model, Stream, Tokens
+from ._core import VERSION as __version__
+from ._errors import (
+    ApiError,
+    AuthenticationError,
+    BadRequestError,
+    ContextLengthError,
+    NotFoundError,
+    QueueFullError,
+    RequestTooLargeError,
+    ServerError,
+    SparkplugError,
+    TimedOut,
+    TransportError,
+    UnavailableError,
+    UnsupportedError,
+)
+from ._tools import ToolCall, function_tool
+
+__all__ = [
+    "ApiError",
+    "AsyncClient",
+    "AsyncStream",
+    "AuthenticationError",
+    "BadRequestError",
+    "ChatAnswer",
+    "ChatChoice",
+    "Chunk",
+    "Client",
+    "Completion",
+    "CompletionChoice",
+    "ContextLengthError",
+    "Model",
+    "NotFoundError",
+    "QueueFullError",
+    "RequestTooLargeError",
+    "Response",
+    "ResponseEvent",
+    "ServerError",
+    "SparkplugError",
+    "Stream",
+    "TimedOut",
+    "Tokens",
+    "ToolCall",
+    "TransportError",
+    "UnavailableError",
+    "UnsupportedError",
+    "Usage",
+    "function_tool",
+]
