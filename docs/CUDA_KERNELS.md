@@ -317,6 +317,10 @@ and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, 
   launch, when there is nothing left to ask for and the memory stands still. Asking for 4 or 8 groups before the
   wait instead of 16 loses part of the gain again, because the time under the norm and the staging is free.
 - `k_linear_fp16_batch` is for MXFP8, and for `[3072 × 12288]`, which has too many columns for that path.
+- The stream's first matrix behind a fork, a mixer's in-projection or its `q ‖ k ‖ v`, runs on 36 blocks. The
+  other 12 SMs are for the router, which starts at the same time on the side (K05, "the start of a block").
+  While both lanes run, `k_linear_parts` is not a dependent launch: its blocks would take those SMs early and
+  only wait there.
 - A window that `k_linear_u4_rows` cannot stage takes `k_linear_u4_batch` as well: the drafter's `eagle`
   `[3072 × 6144]`, which would need 120 KB at three rows. It used to be streamed twice (two rows, then
   one). In one pass its share of a K = 2 step went from 102 to 53 µs (nsys).
@@ -383,6 +387,19 @@ chains of such loads: twelve in the gate, sixteen in the select.
 
 At three rows beside an attention mixer (nsys): gate 72 → 58 µs, select 31 → 16 µs. A whole step at c1 is
 0.2 ms shorter ([M2_NOTES.md](M2_NOTES.md) §9).
+
+**As built (M2, the start of a block of several slots).** The router is the head of the experts' chain, and in a
+batch that chain started late. The mixer's in-projection had a block on every SM, so gate, select, fill and
+`latent_down` each waited for blocks of it to end, and at 16 rows the experts started 283 µs into a GDP block
+of 980. Three things together bring that to 132 µs (nsys, c8):
+
+- the in-projection leaves 12 SMs free (K03);
+- nothing is placed on them early only to wait there: `k_linear_parts` and K09 behind the in-projection are
+  not dependent launches;
+- `k_router_gate_rows` zeroes the counters that the select adds to. A `cudaMemsetAsync` between the two did
+  that before; it is a node of its own in the graph, and the chain stood still for about 17 µs around it.
+
+What it does for a step is in [M2_NOTES.md](M2_NOTES.md) §14.
 
 ### K06 `w25_decode`
 
