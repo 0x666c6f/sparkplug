@@ -22,8 +22,18 @@ impl<'a> Request<'a> {
     }
 }
 
+/// A request that ended in a batch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Served {
+    /// Its place among those that were replayed.
+    pub request: usize,
+    /// What it emitted behind its first token, and the time from that one to the last `[ESTIMATE]`.
+    pub tokens: u64,
+    pub ms: f64,
+}
+
 /// What [`replay_batch`] counted.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct BatchReport {
     /// Steps of the batch, the programs they took, and the rows of those, padding included.
     pub steps: u64,
@@ -42,6 +52,8 @@ pub struct BatchReport {
     pub predicted: Predicted,
     /// Modelled time of the programs.
     pub ms: f64,
+    /// The requests that ended, one after the other.
+    pub served: Vec<Served>,
 }
 
 impl BatchReport {
@@ -75,6 +87,8 @@ struct Running {
     /// MTP drafts made for it.
     at_hand: usize,
     simulated: Option<SimulatedDrafts>,
+    /// The time when it began.
+    since: f64,
 }
 
 /// What a program of MTP drafts takes besides them: `hybrid::StepCosts::on_demand_ms`.
@@ -120,7 +134,7 @@ pub fn replay_batch(
             let at = r.prompt_tokens + 1;
             let at_hand = if mtp.is_some() { most(r.tokens.len() - at) } else { 0 };
             let simulated = mtp.map(|m| m.of_request(request).over(r.tokens, r.prompt_tokens));
-            running.push(Running { request, lease, at, at_hand, simulated });
+            running.push(Running { request, lease, at, at_hand, simulated, since: report.ms });
         }
         let mut drafts = vec![[0 as TokenId; MAX_WINDOW_DRAFTS]; streams];
         let mut asks = Vec::with_capacity(streams);
@@ -176,6 +190,8 @@ pub fn replay_batch(
             let came = coordinator.pool().get(r.lease)?.copies().trace().predicted();
             report.predicted.accepted += came.accepted;
             report.predicted.rejected += came.rejected;
+            let tokens = (r.at - requests[r.request].prompt_tokens - 1) as u64;
+            report.served.push(Served { request: r.request, tokens, ms: report.ms - r.since });
             coordinator.pool_mut().release(r.lease)?;
         }
         running.retain(|r| !ended(r));

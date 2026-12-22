@@ -4,15 +4,16 @@
 //! what the engine picks the depth of its windows by from a file.
 use std::sync::Arc;
 
-use sparkplug_core::engine::{HostDrafter, HostDrafterFactory, MtpWindow, Predicted, ShapeCosts, StepCosts, TimedStep};
+use sparkplug_core::engine::{HostDrafter, HostDrafterFactory, Predicted, Proposal, ShapeCosts, StepCosts, TimedStep, MAX_PROPOSALS};
 
 use crate::drafter::LookupDrafter;
-use crate::hybrid::{HybridDrafter, MtpDrafts, MAX_WINDOW_DRAFTS};
+use crate::hybrid::{HybridDrafter, MAX_WINDOW_DRAFTS};
 use crate::json::Json;
+use crate::offer::MAX_CHAINS;
 use crate::TokenId;
 
-// The hybrid drafter's deepest window is the engine's.
-const _: () = assert!(MAX_WINDOW_DRAFTS + 1 == sparkplug_core::arch::WindowLimits::MAX_ROWS as usize);
+// The hybrid drafter's deepest window is the engine's, which takes every chain that it can offer.
+const _: () = assert!(MAX_WINDOW_DRAFTS + 1 == sparkplug_core::arch::WindowLimits::MAX_ROWS as usize && MAX_CHAINS <= MAX_PROPOSALS);
 
 impl HostDrafter for LookupDrafter {
     fn begin(&mut self, prompt: &[TokenId]) {
@@ -58,50 +59,30 @@ impl HostDrafter for HybridDrafter {
         HybridDrafter::propose(self, None, out)
     }
 
-    fn propose_beside(&mut self, mtp: Option<MtpWindow<'_>>, out: &mut [TokenId]) -> usize {
-        HybridDrafter::propose_chain(self, mtp.map(|m| MtpDrafts { tokens: m.drafts, most: m.most as usize }), out)
-    }
-
-    /// Nothing: [`HybridDrafter::extend`] compares the drafts with the tokens emitted, those of
-    /// steps that did not run them included, and the MTP drafts of a window that held some.
-    fn observe(&mut self, _drafted: usize, _accepted: usize, _refused: bool) {}
-
-    /// Unless the window is joined from several chains.
-    fn chances(&mut self, out: &mut [f32]) -> bool {
-        let chain = self.proposal();
-        let mut path = 1.0;
-        for (chance, given) in out.iter_mut().zip(&chain.given[..chain.drafts]) {
-            path *= given;
-            *chance = path as f32;
+    /// Every chain that the text offers, and how likely each of its drafts is right. Which of them run, and
+    /// how many, is the engine's to say, who knows what the rows of a program cost at the moment: the drafter's own
+    /// prices ([`HybridConfig::costs`](crate::HybridConfig::costs)) are for whoever asks it for windows.
+    fn proposals(&mut self, most: usize, out: &mut [Proposal; MAX_PROPOSALS]) -> usize {
+        let chains = self.offer();
+        for (p, c) in out.iter_mut().zip(chains) {
+            *p = Proposal { tokens: c.tokens, drafts: c.drafts.min(most), given: Some(c.given.map(|given| given as f32)), predicted: c.predicted };
         }
-        chain.drafts == out.len()
+        chains.len()
     }
 
-    fn from_prediction(&self) -> bool {
-        self.proposal().predicted
-    }
-
-    fn mtp_drafts(&mut self, most: u8) -> u8 {
-        HybridDrafter::mtp_drafts(self, most as usize) as u8
-    }
-
-    fn mtp_on_demand(&mut self, most: u8) -> u8 {
-        HybridDrafter::mtp_on_demand(self, most as usize) as u8
-    }
-
-    fn observe_mtp(&mut self, _drafted: usize, accepted: usize, refused: bool) {
-        HybridDrafter::observe_mtp(self, accepted, refused);
-    }
+    /// Nothing: [`HybridDrafter::extend`] compares every chain that was on offer with the tokens emitted, the
+    /// drafts that did not run included.
+    fn observe(&mut self, _drafted: usize, _accepted: usize, _refused: bool) {}
 }
 
 /// Builds copies of `proto` for the engine, one per request it can hold active: an index each,
 /// of `proto`'s size, with its policy and calibration.
 ///
-/// [`HybridDrafter`] is the one to run beside the MTP drafter. A [`LookupDrafter`] proposal takes
-/// its step from the MTP drafter too, but knows nothing of it: for requests that speculate with
-/// both it should be [`LookupDrafter::economic_over`] the MTP drafter's rate, because on new code
-/// and prose, drafting whenever there is a match runs below the MTP drafter alone
-/// (docs/V2_LOOKUP_ACCEPTANCE.md).
+/// [`HybridDrafter`] is the one to run beside the MTP drafter: it says of each draft how likely it is right,
+/// so that the engine can tell which of the two has more to offer for the next window. A [`LookupDrafter`]
+/// cannot say, and is taken to be right as often as copies are on average and as its drafts were for the request
+/// so far, although a match of two tokens in new prose is right far less often than one of twenty in a
+/// quotation (docs/V2_LOOKUP_ACCEPTANCE.md).
 pub fn factory<D: HostDrafter + Clone + Sync + 'static>(proto: D) -> HostDrafterFactory {
     Arc::new(move || Box::new(proto.clone()))
 }
@@ -151,39 +132,37 @@ pub fn step_costs(file: &str) -> Result<StepCosts, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hybrid::{self, HybridConfig};
+    use crate::hybrid::HybridConfig;
     use crate::lookup::LookupConfig;
-    use crate::projection::{Head, StepModel};
-    use crate::shape::Shape;
     use sparkplug_core::arch::Drafter;
     use sparkplug_core::engine::CostLine;
 
     #[test]
-    fn a_joined_window_holds_the_mtp_drafts_the_engine_hands_over() {
-        // At the prices of the step model. By the line a third draft pays behind no match this short, and
-        // behind a longer one the copy needs no MTP drafts to be worth the step.
-        let costs = hybrid::StepCosts::of(&StepModel::REFERENCE, Head::Screen);
-        let propose = |shape, mtp: &[TokenId]| {
-            let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
-            let mut d = HybridDrafter::new(HybridConfig { lookup, shape, costs, ..Default::default() }).unwrap();
-            HostDrafter::begin(&mut d, &[7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 7, 8]);
-            let mut out = [0; MAX_WINDOW_DRAFTS];
-            let n = d.propose_beside(Some(MtpWindow { drafts: mtp, most: 2 }), &mut out);
-            (d, out[..n].to_vec())
-        };
-        // Behind a match of two tokens lookup drafts are not worth the step of two MTP drafts.
-        assert_eq!(propose(Shape::Chain, &[9, 10]).1, []);
-        assert_eq!(propose(Shape::Joined, &[30, 31]).1, []);
-        // Where these say the same they are, and the window goes on where the MTP drafts end.
-        let (mut d, window) = propose(Shape::Joined, &[9, 10]);
-        assert!(window.len() > 2 && [9, 10, 11, 12, 13, 14, 15].starts_with(&window), "{window:?}");
-        // What became of the MTP drafts in it is seen from the tokens, once.
-        let acceptance = |d: &HybridDrafter| [0, 1].map(|i| d.mtp_acceptance(i));
-        let before = acceptance(&d);
-        HostDrafter::observe(&mut d, window.len(), 2, true);
-        assert_eq!(acceptance(&d), before);
-        HostDrafter::extend(&mut d, &[9, 50]);
-        assert!(acceptance(&d)[0] > before[0] && acceptance(&d)[1] < before[1]);
+    fn the_engine_gets_every_chain_on_offer_and_how_sure_the_drafter_is_of_it() {
+        let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
+        let mut d = HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap();
+        let mut out = [Proposal::default(); MAX_PROPOSALS];
+        HostDrafter::begin(&mut d, &[7, 8, 9]);
+        assert_eq!(d.proposals(7, &mut out), 0, "nothing comes again");
+        // A copy that went on is surer than one that has just begun, and no price keeps it back.
+        HostDrafter::extend(&mut d, &[10, 11, 12, 13, 14, 15, 1, 2, 7, 8]);
+        assert_eq!((d.proposals(7, &mut out), out[0].drafts, out[0].tokens), (1, 7, [9, 10, 11, 12, 13, 14, 15]));
+        let begun = out[0].given.unwrap();
+        HostDrafter::extend(&mut d, &[9, 10, 11]);
+        assert_eq!((d.proposals(3, &mut out), out[0].drafts, &out[0].tokens[..3]), (1, 3, &[12, 13, 14][..]), "within the room there is");
+        assert!(out[0].given.unwrap()[0] > begun[0] && !out[0].predicted);
+        // It learns from the tokens, whatever ran of the drafts.
+        let before = d.copies().acceptance().clone();
+        HostDrafter::observe(&mut d, 3, 3, false);
+        assert_eq!(d.copies().acceptance(), &before);
+        HostDrafter::extend(&mut d, &[12, 13]);
+        assert_ne!(d.copies().acceptance(), &before);
+        // What the request said it would answer says so.
+        HostDrafter::predict(&mut d, &[40, 41, 42]);
+        let n = d.proposals(7, &mut out);
+        assert!(out[..n].iter().any(|p| p.predicted && p.drafts >= 3 && p.tokens[..3] == [40, 41, 42]), "{:?}", &out[..n]);
+        HostDrafter::extend(&mut d, &[40, 41]);
+        assert_eq!(HostDrafter::predicted(&d), Predicted { accepted: 2, rejected: 1 });
     }
 
     /// A file as `tools/step_sim --json` writes it, of steps that take what the line of ADR-003 has for them.

@@ -1,9 +1,9 @@
 //! HD-1…HD-6, HD-9 and HD-12…HD-14: a host drafter beside the MTP drafter (docs/V2_SPEC_TREE.md §7.4),
-//! at seam S1 on the tiny fixture and the reference backend. The host drafter takes a step with a
-//! window of its own, or leaves it to the MTP drafter and says how deep that one drafts; behind a step
-//! of its own it may ask for MTP drafts, which a program of their own then makes. (`lookup_alloc` has
-//! HD-10; HD-7, HD-8, HD-11, HD-15 and HD-16, in `shipped`, are about the drafter of `sparkplug-spec`.) C-6:
-//! requests under constraints beside others.
+//! at seam S1 on the tiny fixture and the reference backend. A window holds the drafts of one of the two,
+//! whichever are expected to emit more. Behind a program whose windows were all copies the MTP drafts are made
+//! by a program of their own, if a slot has nothing better for its next step. (`lookup_alloc` has HD-10;
+//! HD-7, HD-8, HD-11, HD-15 and HD-16, in `shipped`, are about the drafter of `sparkplug-spec`.) C-6: requests
+//! under constraints beside others.
 //!
 //! The reference for every test is the same request at K = 0. The host drafter is scripted
 //! ([`directed`]) and so are the MTP drafts ([`DraftScript`]), so every order of windows and every
@@ -17,22 +17,33 @@ use std::sync::{Arc, Mutex};
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_SV_SAMPLE};
+use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_SV_SAMPLE, SPK_SV_VERIFY};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, CostLine, Event, FinishReason, GenerateRequest, HeadConfig, HostDrafterFactory, KPolicy};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
 use sparkplug_core::telemetry::DraftSource;
 use sparkplug_core::testing::AfterLaunch;
 use sparkplug_core::{CachePolicy, Health, SamplingParams, StatePool};
 
-/// Windows of both drafters in every order and with every outcome.
+/// Proposals of every length and with every outcome, and steps without one.
 const MIXED: &[(usize, usize)] =
     &[(2, 2), (0, 0), (2, 1), (0, 0), (0, 0), (2, 0), (1, 1), (0, 0), (1, 0), (2, 1), (0, 0), (0, 0), (0, 0), (2, 2), (1, 1), (0, 0)];
 
-const fn plan(in_step: &'static [u8], behind: &'static [u8]) -> HostPlan {
-    HostPlan { windows: MIXED, in_step, behind, sure: None }
+const fn plan(sure: Option<f32>) -> HostPlan {
+    HostPlan { windows: MIXED, sure }
 }
 
-const PLANS: &[HostPlan] = &[plan(&[2], &[2]), plan(&[1], &[1]), plan(&[2, 1, 0, 9], &[0, 2, 1, 9]), plan(&[0], &[2])];
+/// Of a drafter that is certain of them, of one that is about as sure as the MTP drafter, of one that cannot tell,
+/// and of one that hardly believes in them. So the windows of the two come in every order.
+const PLANS: &[HostPlan] = &[plan(Some(1.0)), plan(Some(0.75)), plan(None), plan(Some(0.4))];
+
+/// For the messages of a test: a policy's costs are a long list.
+fn who_picks(k_policy: &KPolicy) -> &'static str {
+    if *k_policy == KPolicy::Fixed {
+        "a fixed K"
+    } else {
+        "the engine's K"
+    }
+}
 
 /// Both drafters, at two drafts each.
 fn both_rig(host: HostDrafterFactory, o: RigOptions) -> Rig {
@@ -44,9 +55,9 @@ fn screen(on: bool) -> HeadConfig {
 }
 
 /// HD-1: whatever the windows are and whoever drafted them, a request emits the tokens of K = 0 and
-/// leaves its slot as K = 0 does: for both recipes, under the full head and the screen, with MTP drafts
-/// that are right, half right, wrong and the fixture's own. The MTP block's KV rows are those one prefill
-/// of the conversation writes, after any number of drafts made on demand.
+/// leaves its slot as K = 0 does: for both recipes, under the full head and the screen, at a fixed K and at the
+/// engine's, with MTP drafts that are right, half right, wrong and the fixture's own. The MTP block's KV rows are
+/// those one prefill of the conversation writes, after any number of drafts made on demand.
 #[test]
 fn hd1_windows_of_both_drafters_emit_the_tokens_of_k0() {
     for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
@@ -60,25 +71,23 @@ fn hd1_windows_of_both_drafters_emit_the_tokens_of_k0() {
         prefilled.greedy(&truth, 1);
         let mtp_rows = prefilled.kv(&prefilled.slot_view(&pscript), 1, n);
         for (i, &plan) in PLANS.iter().enumerate() {
-            let at = format!("recipe {recipe:?}, {plan:?}");
+            let k_policy = if i % 3 == 0 { KPolicy::Fixed } else { KPolicy::default() };
+            let at = format!("recipe {recipe:?}, {plan:?}, {}", who_picks(&k_policy));
             let script = DraftScript::default();
             script.set(prompt.len(), &want, &[[Right, Right], [Right, Wrong], [Wrong, Right], [Natural, Natural]]);
             let (host, log) = directed(std::slice::from_ref(&truth), plan);
-            let r = both_rig(host, RigOptions { recipe, head: screen(i % 2 == 0), after: Some(script.hook()), ..Default::default() });
+            let r = both_rig(host, RigOptions { recipe, k_policy, head: screen(i % 2 == 0), after: Some(script.hook()), ..Default::default() });
             let ev = r.run(fixed(&prompt, 90));
             assert_eq!(emitted_tokens(&ev), want, "{at}");
             assert_eq!(finish_reason(&ev), Some(FinishReason::Length));
-            // What ran is what was asked for.
-            let (s, tel, (programs, drafts)) = (r.engine.stats(), r.engine.telemetry(), log.on_demand());
-            assert_eq!(s.mtp_on_demand, programs, "{at}");
-            assert!(programs >= 5 && drafts >= programs, "{at}: {programs} programs, {drafts} drafts");
+            // What ran is what is counted, and the step series tell the two drafters apart.
+            let (s, tel, behind) = (r.engine.stats(), r.engine.telemetry(), script.on_demand());
+            assert_eq!((s.mtp_on_demand, behind.iter().all(|&slots| slots == 1)), (behind.len() as u64, true), "{at}");
             assert_eq!(log.observed(), (s.host_drafted, s.host_accepted), "{at}");
             let mtp = (tel.mtp_drafted(0) + tel.mtp_drafted(1), tel.mtp_accepted(0) + tel.mtp_accepted(1));
-            assert_eq!(log.observed_mtp(), mtp, "{at}");
-            assert!(mtp.1 >= if i == 0 { 5 } else { 1 }, "{at}: {} MTP drafts, made in the step or behind it, held", mtp.1);
-            // The step series tell the two drafters apart.
             let by = [DraftSource::Lookup, DraftSource::Mtp, DraftSource::Forced].map(|source| drafts_by(&r, source));
             assert_eq!(by, [log.observed(), mtp, (0, 0)], "{at}");
+            assert!(behind.len() >= 5 && s.host_accepted >= 5 && mtp.1 >= 5, "{at}: {} programs behind a step, {s:?}, {mtp:?}", behind.len());
             // The slot.
             let got = slot_state(&r, &script);
             assert_eq!((got.context_len, r.pool.history(0)), (n, truth[..n as usize].to_vec()), "{at}");
@@ -92,12 +101,13 @@ fn hd1_windows_of_both_drafters_emit_the_tokens_of_k0() {
 /// The draft head's choices by the position of the token they follow and their depth.
 type Drafts = Arc<Mutex<HashMap<(Position, usize), TokenId>>>;
 
-/// Records every draft the draft head chose for a lone slot.
-fn recording(drafts: &Drafts) -> AfterLaunch {
-    let (drafts, mut ctl_at) = (drafts.clone(), 0);
+/// Records the drafts the draft head chose for a lone slot: all of them, or those made behind a step.
+fn recording(drafts: &Drafts, on_demand: bool) -> AfterLaunch {
+    let (drafts, mut ctl_at, mut trunk_ran, mut behind) = (drafts.clone(), 0, false, false);
     Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| match call {
-        KernelCall::SampleVerify(a) => ctl_at = a.ctl,
-        KernelCall::HeadScreen(a) if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 => {
+        KernelCall::EmbedGather(a) if runs_trunk(a) => trunk_ran = true,
+        KernelCall::SampleVerify(a) if a.ops & SPK_SV_VERIFY != 0 => (ctl_at, behind, trunk_ran) = (a.ctl, !trunk_ran, false),
+        KernelCall::HeadScreen(a) if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 && (behind || !on_demand) => {
             let mut b = [0u8; SpkStepCtl::BYTES];
             backend.read(ctl_at, &mut b).unwrap();
             let ctl = SpkStepCtl::from_bytes(&b);
@@ -110,96 +120,84 @@ fn recording(drafts: &Drafts) -> AfterLaunch {
 }
 
 /// HD-2: drafts made behind a step are those the step's own program would have made. The MTP drafter
-/// alone drafts at nearly every position (the fixture's drafts seldom hold); with host windows in the way
-/// and its own passes only on demand, it chooses the same tokens at every position both runs draft at.
+/// alone drafts at nearly every position (the fixture's drafts seldom hold); made on demand behind windows of
+/// the host's, they are the same tokens at every position both runs draft at.
 #[test]
 fn hd2_drafts_on_demand_are_the_step_s_own() {
     let base = rig();
     let prompt = long_prompt(&base, 45);
     let want = emitted_tokens(&base.run(fixed(&prompt, 160)));
     let (alone, behind) = (Drafts::default(), Drafts::default());
-    let r = rig_with(RigOptions { default_k: 2, after: Some(recording(&alone)), ..Default::default() });
+    let r = rig_with(RigOptions { default_k: 2, after: Some(recording(&alone, false)), ..Default::default() });
     assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 160))), want);
-    // No draft step inside any program: what is recorded was made on demand.
-    let (host, log) = directed(&[[prompt.clone(), want.clone()].concat()], plan(&[0], &[2, 1, 2]));
-    let r = both_rig(host, RigOptions { after: Some(recording(&behind)), ..Default::default() });
+    // A copy that breaks, then a step with nothing to copy.
+    let (host, _) = directed(&[[prompt.clone(), want.clone()].concat()], proposals(&[(2, 1), (0, 0), (2, 0), (0, 0)]));
+    let r = both_rig(host, RigOptions { after: Some(recording(&behind, true)), ..Default::default() });
     assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 160))), want);
     let (alone, behind) = (alone.lock().unwrap(), behind.lock().unwrap());
-    let (programs, drafts) = log.on_demand();
-    assert_eq!((r.engine.stats().mtp_on_demand, behind.len() as u64), (programs, drafts));
+    assert_eq!(r.engine.stats().mtp_on_demand, behind.keys().filter(|(_, depth)| *depth == 0).count() as u64);
     let both: Vec<_> = behind.iter().filter(|(at, _)| alone.contains_key(at)).collect();
-    assert!(both.len() >= 20 && both.len() * 10 >= behind.len() * 8, "{} of {} positions in both runs", both.len(), behind.len());
+    assert!(both.len() >= 40 && both.len() * 10 >= behind.len() * 8, "{} of {} positions in both runs", both.len(), behind.len());
     for (at, token) in both {
         assert_eq!(alone[at], *token, "the draft of depth {} behind position {}", at.1, at.0);
     }
 }
 
-/// HD-3: the seam, call by call. A step is asked for with the MTP drafts at hand and is told of once, by
-/// the drafter whose window ran; the MTP drafter's depth is asked for in a step without host drafts, and
-/// behind a step with them once its tokens are given; the drafts it then made are the ones the next step
-/// is offered.
+/// HD-3: the seam, call by call. A drafter gets the prompt, and then in every step: once it is asked for what
+/// it has, if there is room for a draft; if its drafts ran it is told what became of them; and it gets the
+/// tokens. Nothing else, whatever the MTP drafter does.
 #[test]
 fn hd3_the_calls_of_the_seam_come_in_order() {
     let base = rig();
     let prompt = long_prompt(&base, 30);
     let want = emitted_tokens(&base.run(fixed(&prompt, 80)));
     let whole = [[prompt.clone(), want.clone()].concat()];
+    // Every proposal and what was kept of it, if it ran.
+    let steps = |log: &[Call]| {
+        let mut calls = log.iter();
+        assert_eq!(calls.next(), Some(&Call::Begin));
+        // Nobody is asked for drafts for the first token.
+        assert_eq!(calls.next(), Some(&Call::Extend(want[..1].to_vec())));
+        let (mut emitted, mut steps) = (1, vec![]);
+        while emitted < want.len() {
+            let left = want.len() - emitted;
+            let mut next = || calls.next().unwrap_or_else(|| panic!("{left} tokens left: {log:?}"));
+            let mut call = next();
+            let mut proposed = 0;
+            if left > 1 {
+                let Call::Propose { room, proposed: n } = call else { panic!("{call:?} with {left} tokens left") };
+                assert_eq!(*room, 2.min(left - 1));
+                (proposed, call) = (*n, next());
+            }
+            let mut kept = None;
+            if let Call::Observe { drafted, accepted, refused } = call {
+                assert_eq!((*drafted, *refused), (proposed, accepted < drafted), "a fixed K runs all of them");
+                (kept, call) = (Some(*accepted), next());
+            }
+            let Call::Extend(ids) = call else { panic!("{call:?} with {left} tokens left") };
+            assert!(ids[..] == want[emitted..emitted + ids.len()] && kept.is_none_or(|kept| ids.len() == kept + 1), "{ids:?}, {kept:?} kept");
+            emitted += ids.len();
+            steps.push((proposed, kept));
+        }
+        assert_eq!(calls.next(), None);
+        steps
+    };
     for plan in PLANS {
         let script = DraftScript::default();
         script.set(prompt.len(), &want, &[[Right, Right], [Wrong, Right]]);
         let (host, log) = directed(&whole, *plan);
         let r = both_rig(host, RigOptions { after: Some(script.hook()), ..Default::default() });
         assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 80))), want);
-        let log = log.of(0);
-        let mut calls = log.iter().peekable();
-        assert_eq!(calls.next(), Some(&Call::Begin));
-        // The program of the first token drafts as a step does.
-        let Some(Call::InStep { most: 2, asked }) = calls.next() else { panic!("{log:?}") };
-        let mut made = (*asked).min(2) as usize;
-        assert_eq!(calls.next(), Some(&Call::Extend(want[..1].to_vec())));
-        let mut emitted = 1;
-        while want.len() - emitted > 1 {
-            let left = want.len() - emitted;
-            let Some(Call::Propose { mtp: Some((at_hand, most)), room, proposed }) = calls.next() else { panic!("{left} tokens left: {log:?}") };
-            assert_eq!((*room, *most as usize), (2.min(left - 1), 2.min(left - 2)));
-            assert_eq!(at_hand.len(), made.min(left - 1), "the drafts of the last program");
-            made = 0;
-            let mut accepted = 0;
-            if *proposed == 0 {
-                if let Some(Call::InStep { most: m, asked }) = calls.next_if(|c| matches!(c, Call::InStep { .. })) {
-                    assert_eq!(m, most);
-                    made = (*asked).min(*m) as usize;
-                }
-            }
-            match calls.next_if(|c| !matches!(c, Call::Extend(_))) {
-                Some(Call::Observe { drafted, accepted: a, refused }) => {
-                    assert_eq!((*drafted, *refused), (*proposed, a < proposed));
-                    accepted = *a;
-                }
-                Some(Call::ObserveMtp { drafted, accepted: a, refused }) => {
-                    assert_eq!((*proposed, *drafted, *refused), (0, at_hand.len(), *a < at_hand.len()));
-                    assert_eq!(at_hand[..*a], want[emitted..emitted + a], "the drafts offered are the ones that ran");
-                    accepted = *a;
-                }
-                None => assert_eq!((*proposed, at_hand.len()), (0, 0), "a window of drafts nobody was told of"),
-                other => panic!("{other:?} with {left} tokens left"),
-            }
-            assert_eq!(calls.next(), Some(&Call::Extend(want[emitted..emitted + accepted + 1].to_vec())));
-            emitted += accepted + 1;
-            if let Some(Call::Behind { most, asked }) = calls.next_if(|c| matches!(c, Call::Behind { .. })) {
-                assert!(*proposed > 0, "only behind a step of host drafts");
-                assert_eq!(*most as usize, 2.min(want.len() - emitted - 1), "what the next window can verify");
-                made = (*asked).min(*most) as usize;
-            } else if *proposed > 0 {
-                assert!(want.len() - emitted < 2, "asked behind every host window that leaves room for a draft");
-            }
-        }
-        // The last token needs no window: there is no room for a draft to ask about.
-        let rest: Vec<_> = calls.collect();
-        assert_eq!(rest, want[emitted..].iter().map(|t| Call::Extend(vec![*t])).collect::<Vec<_>>().iter().collect::<Vec<_>>());
+        let steps = steps(&log.of(0));
+        let (ran, left): (Vec<_>, Vec<_>) = steps.iter().copied().filter(|s| s.0 > 0).partition(|s| s.1.is_some());
+        // One that hardly believes in its drafts gets a window only where the MTP drafts say the same, or where there are
+        // none.
+        let least = if plan.sure == Some(0.4) { 2 } else { 5 };
+        assert!(ran.len() >= least && steps.len() as u64 == r.engine.stats().steps, "{plan:?}: {steps:?}");
+        // A certain draft beside two likely ones stays, and so do those of a drafter that is not sure of them.
+        assert!(left.len() >= 2, "{plan:?}: {steps:?}");
     }
-    // A request at K = 0 is lent no drafter, and one that runs without the MTP drafter is asked for host
-    // drafts alone.
+    // A request at K = 0 is lent no drafter. Without the MTP drafter all that is proposed runs.
     let (host, log) = directed(&whole, PLANS[0]);
     let r = both_rig(host, RigOptions::default());
     assert_eq!(emitted_tokens(&r.run(GenerateRequest { k: Some(0), ..fixed(&prompt, 80) })), want);
@@ -207,8 +205,7 @@ fn hd3_the_calls_of_the_seam_come_in_order() {
     let (host, log) = directed(&whole, PLANS[0]);
     let r = rig_with(RigOptions { host: Some(host), ..Default::default() });
     assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 80))), want);
-    let log = log.of(0);
-    assert!(log.iter().all(|c| matches!(c, Call::Begin | Call::Extend(_) | Call::Observe { .. } | Call::Propose { mtp: None, .. })), "{log:?}");
+    assert!(steps(&log.of(0)).iter().all(|(proposed, kept)| (*proposed > 0) == kept.is_some()));
     assert_eq!(r.engine.stats().mtp_on_demand, 0);
 }
 
@@ -244,14 +241,14 @@ fn hd4_seeded_sampling_does_not_see_the_drafters() {
     }
 }
 
-/// HD-5: a stop token, the token budget and the slot's capacity end a request where they end it at K = 0;
-/// nothing is drafted behind its last step, and never more than the next one can verify.
+/// HD-5: a stop token, the token budget and the slot's capacity end a request where they end it at K = 0,
+/// and nobody is asked for drafts behind its last step.
 #[test]
 fn hd5_nothing_is_drafted_for_a_request_that_ends() {
     let base = rig();
     let prompt = long_prompt(&base, 33);
     let truth = base.greedy(&prompt, 40);
-    let all = HostPlan { windows: &[(1, 1), (2, 2), (0, 0), (2, 1)], ..PLANS[0] };
+    let all = proposals(&[(1, 1), (2, 2), (0, 0), (2, 1)]);
     let history = [prompt.clone(), truth.clone()].concat();
     let rig_of = || {
         let script = DraftScript::default();
@@ -273,7 +270,7 @@ fn hd5_nothing_is_drafted_for_a_request_that_ends() {
         let (r, log) = rig_of();
         let ev = r.run(fixed(&prompt, budget));
         assert_eq!(emitted_tokens(&ev), truth[..budget as usize], "budget {budget}");
-        assert!(!matches!(log.of(0).last(), Some(Call::Behind { .. })), "budget {budget}: a window follows every draft");
+        assert!(matches!(log.of(0).last(), Some(Call::Extend(_))), "budget {budget}: nothing asked behind it");
     }
     // A slot of 256 positions.
     let small = rig_with(RigOptions { max_context: 256, ..Default::default() });
@@ -324,7 +321,7 @@ fn hd9_a_window_that_verifies_differently_the_second_time_fails_the_engine() {
     let want = emitted_tokens(&base.run(fixed(&prompt, 40)));
     let mut trunk_ran = true;
     let after: AfterLaunch = Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| match call {
-        KernelCall::EmbedGather(a) if a.ids == 0 || a.streams != 0 => trunk_ran = true,
+        KernelCall::EmbedGather(a) if runs_trunk(a) => trunk_ran = true,
         KernelCall::SampleVerify(a) if a.ops & SPK_SV_SAMPLE == 0 => {
             if !trunk_ran {
                 let mut b = [0u8; SpkStepCtl::BYTES];
@@ -337,11 +334,12 @@ fn hd9_a_window_that_verifies_differently_the_second_time_fails_the_engine() {
         }
         _ => {}
     });
-    let (host, _) = directed(&[[prompt.clone(), want.clone()].concat()], HostPlan { windows: &[(2, 2)], ..plan(&[2], &[0, 2]) });
+    // Behind the first copy comes another one, and behind that nothing: there the MTP drafts are made.
+    let (host, _) = directed(&[[prompt.clone(), want.clone()].concat()], proposals(&[(2, 2), (2, 2), (0, 0)]));
     let r = both_rig(host, RigOptions { after: Some(after), ..Default::default() });
     let ev = r.run(fixed(&prompt, 40));
     assert!(matches!(ev.last(), Some(Event::Failed(e)) if e.to_string().contains("differently")), "{:?}", ev.last());
-    assert_eq!(emitted_tokens(&ev), want[..4], "the first token and the step before the one it was asked behind");
+    assert_eq!(emitted_tokens(&ev), want[..4], "the first token and the first copy");
     assert_eq!(r.engine.health(), Health::Failed);
 }
 
@@ -400,14 +398,14 @@ fn hd12_slots_of_every_kind_share_a_program() {
     let base = rig();
     let want: Vec<_> = requests.iter().map(|q| emitted_tokens(&base.run(q.clone()))).collect();
     let whole: Vec<_> = requests.iter().zip(&want).map(|(q, w)| [q.prompt.clone(), w.clone()].concat()).collect();
-    for (plan, k_policy) in [(PLANS[0], KPolicy::Fixed), (PLANS[2], KPolicy::Fixed), (PLANS[0], KPolicy::default()), (PLANS[3], KPolicy::default())] {
+    for (plan, k_policy) in [(PLANS[0], KPolicy::Fixed), (PLANS[2], KPolicy::Fixed), (PLANS[0], KPolicy::default()), (PLANS[1], KPolicy::default())] {
+        let at = format!("{plan:?}, {}", who_picks(&k_policy));
         let (host, log) = directed(&whole, plan);
-        let (r, script) =
-            beside_one_another(&requests, &want, host, &[[Right, Right], [Right, Wrong]], RigOptions { k_policy: k_policy.clone(), ..Default::default() });
+        let (r, script) = beside_one_another(&requests, &want, host, &[[Right, Right], [Right, Wrong]], RigOptions { k_policy, ..Default::default() });
         let s = r.engine.stats();
-        assert_eq!(((s.host_drafted, s.host_accepted), log.of(2)), (log.observed(), vec![]), "{plan:?}: {k_policy:?}");
-        assert!(s.host_accepted > 0 && r.engine.telemetry().mtp_accepted(0) > 0, "{plan:?}, {k_policy:?}: {s:?}");
-        assert_slots_hold(&r, &script, &whole, &[2], &format!("{plan:?}, {k_policy:?}"));
+        assert_eq!(((s.host_drafted, s.host_accepted), log.of(2)), (log.observed(), vec![]), "{at}");
+        assert!(s.host_accepted > 0 && r.engine.telemetry().mtp_accepted(0) > 0, "{at}: {s:?}");
+        assert_slots_hold(&r, &script, &whole, &[2], &at);
     }
 }
 
@@ -442,10 +440,10 @@ fn c6_slots_with_and_without_constraints_share_a_program() {
         (PLANS[0], KPolicy::Fixed, short, true),
         (PLANS[2], KPolicy::Fixed, long, false),
         (PLANS[0], KPolicy::default(), long, true),
-        (PLANS[3], KPolicy::default(), short, false),
+        (PLANS[1], KPolicy::default(), short, false),
     ];
     for (plan, k_policy, window, on) in cases {
-        let at = format!("{plan:?}, {k_policy:?}, {window:?}, screen {on}");
+        let at = format!("{plan:?}, {}, {window:?}, screen {on}", who_picks(&k_policy));
         let (host, log) = directed(&whole, plan);
         let o = RigOptions { k_policy, window, head: screen(on), ..Default::default() };
         let (r, script) = beside_one_another(&requests, &want, host, &[[Right, Right], [Right, Wrong]], o);
@@ -456,47 +454,45 @@ fn c6_slots_with_and_without_constraints_share_a_program() {
     }
 }
 
-/// HD-13: behind a program of host windows the MTP drafts its slots ask for are made for all of them at
-/// once, if they pay there. Every slot's next window then has them.
+/// HD-13: behind a program of copies the MTP drafts are made for all of its slots at once, if they pay there.
+/// Every slot's next window then has them.
 #[test]
 fn hd13_drafts_on_demand_are_made_for_the_slots_of_a_program_together() {
     let (requests, want, whole) = conversations(4, 60);
-    // A host window, then one of the MTP drafts that were asked for behind it, and so on.
-    let plan = HostPlan { windows: &[(2, 2), (0, 0)], in_step: &[0], behind: &[2], sure: Some(0.9) };
-    for k_policy in [KPolicy::Fixed, KPolicy::default()] {
-        let (host, log) = directed(&whole, plan);
-        let (r, _) = beside_one_another(&requests, &want, host, &[[Right, Right]], RigOptions { k_policy: k_policy.clone(), ..Default::default() });
-        // How many slots of each program asked. The first request is a step ahead of the other three.
-        let calls = log.all();
-        let asked = calls.split(|(_, c)| !matches!(c, Call::Behind { .. })).map(<[_]>::len).filter(|&n| n > 0);
-        let (one, most) = asked.fold((0, 0), |(one, most), n| if n >= 3 { (one, most + 1) } else { (one + 1, most) });
-        let made = r.engine.stats().mtp_on_demand;
-        assert!(most >= 8 && (most..=most + one).contains(&made), "{k_policy:?}: {made} programs, {most} of them for most slots, {one} for one or two");
-        assert!(k_policy != KPolicy::Fixed || made == most + one, "a fixed K has its drafts whatever they cost");
-        assert!(r.engine.telemetry().mtp_accepted(0) >= 3 * 8, "{k_policy:?}: the drafts were not used");
+    // A copy, then a step with nothing to copy, and so on. The first request is a step ahead of the other three.
+    let (first, others) = (proposals(&[(0, 0), (2, 2)]), proposals(&[(2, 2), (0, 0)]));
+    let plan = |i: usize, sure| HostPlan { sure: Some(sure), ..if i == 0 { first } else { others } };
+    let plans = |sure| whole.iter().enumerate().map(|(i, c)| (c.clone(), plan(i, sure))).collect();
+    for (k_policy, steps) in [(KPolicy::Fixed, 80..=80), (KPolicy::default(), 80..=90)] {
+        let at = who_picks(&k_policy);
+        let (host, _) = directed_each(plans(1.0));
+        let (r, script) = beside_one_another(&requests, &want, host, &[[Right, Right]], RigOptions { k_policy, ..Default::default() });
+        let (s, behind) = (r.engine.stats(), script.on_demand());
+        let together = behind.iter().filter(|&&slots| slots == 4).count();
+        assert!(together >= 8 && behind.len() <= together + 2 && s.mtp_on_demand == behind.len() as u64, "{at}: {behind:?}");
+        assert!(steps.contains(&s.steps), "{at}: {} steps, of three tokens nearly every one", s.steps);
     }
-    // Where no row is worth its time, neither are the drafts it would verify.
+    // Where rows are all that counts, a draft that is certain costs no more than any other token. One that is less
+    // sure is not worth its row, and so nobody makes MTP drafts.
     let costs = CostLine { row_ms: 1_000.0, ..Default::default() }.costs().unwrap();
-    let (host, log) = directed(&whole, plan);
-    let (r, _) = beside_one_another(&requests, &want, host, &[[Right, Right]], RigOptions { k_policy: KPolicy::Priced(costs), ..Default::default() });
-    assert_eq!((r.engine.stats().mtp_on_demand, r.engine.stats().host_drafted, log.on_demand().0), (0, 0, 0));
+    for (sure, run) in [(1.0, true), (0.9, false)] {
+        let (host, _) = directed_each(plans(sure));
+        let o = RigOptions { k_policy: KPolicy::Priced(costs.clone()), ..Default::default() };
+        let (r, script) = beside_one_another(&requests, &want, host, &[[Right, Right]], o);
+        assert_eq!((r.engine.stats().host_drafted > 0, script.on_demand(), script.rewritten()), (run, vec![], (0, 0)), "copies as sure as {sure}");
+    }
 }
 
-/// HD-14: a program that makes MTP drafts for one slot makes them for all of its slots, those with host
-/// windows included. They are at hand in the next step, and the host drafter is shown them.
+/// HD-14: a program that makes MTP drafts for one slot makes them for all of its slots, those that copied
+/// included. They have them for the next step, and nobody makes any behind it.
 #[test]
 fn hd14_drafts_made_for_a_neighbour_are_a_slot_s_to_use() {
     let (requests, want, whole) = conversations(2, 40);
-    let hosts = HostPlan { windows: &[(1, 1)], in_step: &[2], behind: &[0], sure: None };
-    let mtps = HostPlan { windows: &[(0, 0)], ..hosts };
-    // Alone, the slot has MTP drafts only behind its first step, which is not the host's.
-    for (n, shown) in [(1, 1..2), (2, 10..20)] {
-        let (host, log) = directed_each(vec![(whole[0].clone(), hosts), (whole[1].clone(), mtps)]);
-        let (r, _) = beside_one_another(&requests[..n], &want[..n], host, &[[Right, Right]], RigOptions::default());
-        let shows = |c: &&Call| matches!(c, Call::Propose { mtp: Some((drafts, _)), .. } if !drafts.is_empty());
-        let times = log.of(0).iter().filter(shows).count();
-        assert!(shown.contains(&times), "beside {} others: {times} times", n - 1);
-        assert_eq!(r.engine.stats().mtp_on_demand, 0);
+    for (n, behind) in [(1, 6..=7), (2, 0..=1)] {
+        let (host, _) = directed_each(vec![(whole[0].clone(), proposals(&[(2, 2), (0, 0)])), (whole[1].clone(), proposals(&[(0, 0)]))]);
+        let (r, script) = beside_one_another(&requests[..n], &want[..n], host, &[[Right, Right]], RigOptions::default());
+        assert!(behind.contains(&script.on_demand().len()), "beside {} others: {:?}", n - 1, script.on_demand());
+        assert_eq!(r.engine.stats().steps, 13 * n as u64, "beside {} others: three tokens in every step", n - 1);
     }
 }
 
@@ -505,8 +501,9 @@ fn hd14_drafts_made_for_a_neighbour_are_a_slot_s_to_use() {
 mod shipped {
     use super::*;
     use sparkplug_core::engine::HostDraftConfig;
-    use sparkplug_spec::replay::{replay_hybrid, replay_mtp, HybridReport, SimulatedMtp};
-    use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig, LookupDrafter, StepCosts};
+    use sparkplug_core::engine::StepCosts;
+    use sparkplug_spec::replay::{replay_engine, Request, SimulatedMtp, StandIn, Steps};
+    use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig, LookupDrafter};
 
     /// Windows of up to 7 host drafts, the MTP drafter at its two, and `host`.
     fn both_rig(host: HostDrafterFactory, o: RigOptions) -> Rig {
@@ -518,8 +515,8 @@ mod shipped {
         answer.iter().enumerate().map(|(i, &t)| if i % (quoted + new) < quoted { t } else { (t + 1 + i as u32 % 7) % 512 }).collect()
     }
 
-    /// HD-7: the drafter that ships. On answers that quote a document of the prompt in stretches it
-    /// runs deep lookup windows inside a quote, asks for MTP drafts where the quote ends, leaves new
+    /// HD-7: the drafter that ships. On answers that quote a document of the prompt in stretches the engine
+    /// runs its deep windows inside a quote, has MTP drafts made where the quote ends, leaves new
     /// text to the MTP drafter, and emits the tokens of K = 0: for both recipes, at temperature 0 and
     /// with a seed, with windows of up to 8 rows and of the 4 a device takes today.
     #[test]
@@ -542,7 +539,8 @@ mod shipped {
                     assert_eq!(emitted_tokens(&ev), want, "{at}");
                     let (s, tel) = (r.engine.stats(), r.engine.telemetry());
                     assert!(s.host_accepted > 40 && s.host_accepted * 10 >= s.host_drafted * 6, "{at}: {s:?}");
-                    assert!((1..=8).contains(&s.mtp_on_demand), "{at}: four quotes end, {} times drafts were made up for", s.mtp_on_demand);
+                    // Four quotes end, and a match of a few tokens may turn out to be none.
+                    assert!((1..=12).contains(&s.mtp_on_demand), "{at}: {} times drafts were made up for", s.mtp_on_demand);
                     assert!(tel.mtp_accepted(0) >= 8, "{at}: the text between the quotes is the MTP drafter's");
                     assert!(token_events(&ev).contains(&(1 + max_k as usize)), "{at}: windows that commit every row");
                 }
@@ -556,10 +554,10 @@ mod shipped {
         assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 60))), want);
     }
 
-    /// HD-8: the MTP drafter's depth follows its acceptance. Second drafts that never hold are soon
-    /// not made any more, and are again once they do.
+    /// HD-8: beside a drafter with nothing to offer the MTP drafter's depth follows its acceptance. Second drafts
+    /// that never hold are soon not made any more, and are again once they do.
     #[test]
-    fn hd8_the_hybrid_drafter_sets_the_mtp_depth() {
+    fn hd8_the_mtp_depth_follows_the_text() {
         let base = rig();
         let prompt = long_prompt(&base, 25);
         let want = emitted_tokens(&base.run(fixed(&prompt, 700)));
@@ -584,14 +582,14 @@ mod shipped {
         // A capacity of 16 tokens and orders no suffix of the answer reaches: MTP windows only.
         let lookup = LookupConfig { capacity: 64, orders: [32, 0, 0, 0], ..Default::default() };
         let host = sparkplug_spec::engine::factory(HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap());
-        let r = both_rig(host, RigOptions { after: Some(after), ..Default::default() });
+        let r = both_rig(host, RigOptions { k_policy: KPolicy::default(), after: Some(after), ..Default::default() });
         assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 700))), want);
         let calls = calls.lock().unwrap();
         let share = |from: usize, to: usize| {
             let of = |j: usize| calls.iter().filter(|c| c.1 == j && (from..to).contains(&(c.0 - j))).count();
             of(1) as f64 / of(0) as f64
         };
-        assert!(share(0, 12) > 0.9, "it starts at the published acceptance: two drafts, {}", share(0, 12));
+        assert!(share(0, 3) > 0.9, "it starts as good as it is on average: two drafts, {}", share(0, 3));
         assert!(share(150, 350) < 0.4, "second drafts that never hold: {}", share(150, 350));
         assert!(share(450, 690) > 0.9, "and that always do: {}", share(450, 690));
     }
@@ -608,7 +606,8 @@ mod shipped {
                 // K14 has advanced the block: the drafts are for the tokens behind `position`.
                 let from = SpkStepCtl::from_bytes(&b).position + 1;
                 if let Some(t) = truth.get(from as usize + j) {
-                    let draft = if mtp.right(from, 2) > j { *t } else { (t + 1) % 512 };
+                    // One that is wrong is not what `document` has there.
+                    let draft = if mtp.right(from, 2) > j { *t } else { (t + 100) % 512 };
                     backend.write(a.argmax_out, &draft.to_le_bytes()).unwrap();
                 }
             }
@@ -616,58 +615,48 @@ mod shipped {
         })
     }
 
-    /// HD-11: `replay_hybrid`, which docs/V2_LOOKUP_ACCEPTANCE.md measures with, is the engine's loop.
-    /// On the tokens a request emitted, with the same MTP drafts, it counts the steps the engine ran:
-    /// those of either drafter, their drafts and what was accepted, and the drafts made on demand. So
-    /// does `replay_mtp`, which it is compared with there, for an engine without a host drafter.
+    /// HD-11: `replay_engine`, which ADR-003 compares policies with, is the engine's loop. On the tokens
+    /// a request emitted, with the same MTP drafts, it counts the steps the engine ran: those of either drafter,
+    /// their drafts and what was accepted, and the drafts made on demand; at a fixed K and at the one that pays,
+    /// with both drafters and with either alone.
     #[test]
     fn hd11_a_replay_counts_the_engine_s_steps() {
         let base = rig();
         let prompt = long_prompt(&base, 30);
-        let (mut lookup, mut mtp_steps, mut behind) = (0, 0, 0);
+        let mtps = [([0.6501, 0.6214], 0), ([0.9, 0.1], 1), ([0.2, 0.5], 2)].map(|(acceptance, seed)| SimulatedMtp { acceptance, seed });
+        let (mut copies, mut mtp_steps, mut behind) = (0, 0, 0);
         for (max_tokens, quoted, new) in [(200, 24, 5), (170, 9, 9), (120, 40, 1), (7, 5, 1), (2, 1, 1), (1, 1, 1)] {
             let want = emitted_tokens(&base.run(fixed(&prompt, max_tokens)));
-            let (truth, doc) = ([prompt.clone(), want.clone()].concat(), document(&want, quoted, new));
-            for mtp in
-                [Some(SimulatedMtp::LIVE), Some(SimulatedMtp { acceptance: [0.9, 0.1], seed: 1 }), Some(SimulatedMtp { acceptance: [0.2, 0.5], seed: 2 }), None]
-            {
-                let at = format!("{max_tokens} tokens, {quoted} of {} quoted, {mtp:?}", quoted + new);
-                let host = quoting(doc.clone(), hybrid());
-                let r = match mtp {
-                    Some(m) => both_rig(host, RigOptions { after: Some(simulated(m, truth.clone())), ..Default::default() }),
-                    // The host's drafts alone.
-                    None => rig_with(RigOptions { window: WindowLimits::for_k(7).unwrap(), host: Some(host), ..Default::default() }),
-                };
+            let truth = [prompt.clone(), want.clone()].concat();
+            let host = quoting(document(&want, quoted, new), hybrid());
+            let drafters = mtps.iter().flat_map(|&m| [(Some(m), Some(&host)), (Some(m), None)]).chain([(None, Some(&host))]);
+            for ((mtp, host), k_policy) in drafters.flat_map(|d| [(d, KPolicy::Fixed), (d, KPolicy::default())]) {
+                let at = format!("{max_tokens} tokens, {quoted} of {} quoted, {mtp:?}, host: {}, {}", quoted + new, host.is_some(), who_picks(&k_policy));
+                let stand_in = StandIn::from(mtp.unwrap_or(SimulatedMtp::LIVE));
+                let steps = Steps { mtp_k: if mtp.is_some() { 2 } else { 0 }, policy: k_policy.clone(), ..Steps::new(1, host, StepCosts::default()) };
+                let rep = replay_engine(&steps, &[Request::new(&truth, prompt.len())], stand_in).unwrap();
+                let r = rig_with(RigOptions {
+                    default_k: steps.mtp_k,
+                    host: host.cloned(),
+                    k_policy,
+                    window: WindowLimits::for_k(7).unwrap(),
+                    program_rows: Some(steps.step_rows as u32),
+                    after: mtp.map(|_| simulated(stand_in.of_request(0).mtp, truth.clone())),
+                    ..Default::default()
+                });
                 assert_eq!(emitted_tokens(&r.run(fixed(&prompt, max_tokens))), want, "{at}");
-                let (mut drafter, mut rep) = (hybrid(), HybridReport::default());
-                drafter.begin(&doc);
-                drafter.extend(&prompt);
-                replay_hybrid(&mut drafter, &truth, prompt.len(), mtp, &mut rep).unwrap();
                 let (s, tel) = (r.engine.stats(), r.engine.telemetry());
                 assert_eq!(
-                    [rep.steps(), rep.lookup.steps, rep.lookup.drafted, rep.lookup.accepted, rep.on_demand],
+                    [rep.steps, rep.lookup.steps, rep.lookup.drafted, rep.lookup.accepted, rep.on_demand],
                     [s.steps, s.host_draft_steps, s.host_drafted, s.host_accepted, s.mtp_on_demand],
                     "{at}"
                 );
-                assert_eq!([rep.mtp.drafted, rep.mtp.accepted], [tel.mtp_drafted(0) + tel.mtp_drafted(1), tel.mtp_accepted(0) + tel.mtp_accepted(1)], "{at}");
-                (lookup, mtp_steps, behind) = (lookup + rep.lookup.steps, mtp_steps + rep.mtp.steps, behind + rep.on_demand);
-                // The stock engine: the MTP drafter alone.
-                if let Some(m) = mtp {
-                    let r = rig_with(RigOptions { default_k: 2, after: Some(simulated(m, truth.clone())), ..Default::default() });
-                    assert_eq!(emitted_tokens(&r.run(fixed(&prompt, max_tokens))), want, "{at}");
-                    let mut rep = HybridReport::default();
-                    replay_mtp(&truth, prompt.len(), m, &StepCosts::default(), &mut rep).unwrap();
-                    let (s, tel) = (r.engine.stats(), r.engine.telemetry());
-                    assert_eq!([rep.steps(), rep.mtp.steps + rep.plain], [s.steps; 2], "{at}");
-                    assert_eq!(
-                        [rep.mtp.drafted, rep.mtp.accepted],
-                        [tel.mtp_drafted(0) + tel.mtp_drafted(1), tel.mtp_accepted(0) + tel.mtp_accepted(1)],
-                        "{at}"
-                    );
-                }
+                let mtp = [tel.mtp_drafted(0) + tel.mtp_drafted(1), tel.mtp_accepted(0) + tel.mtp_accepted(1)];
+                assert_eq!([rep.mtp.drafted, rep.mtp.accepted], mtp, "{at}");
+                (copies, mtp_steps, behind) = (copies + rep.lookup.steps, mtp_steps + rep.mtp.steps, behind + rep.on_demand);
             }
         }
-        assert!(lookup > 100 && mtp_steps > 100 && behind > 20, "{lookup} lookup steps, {mtp_steps} MTP steps, {behind} programs behind one");
+        assert!(copies > 200 && mtp_steps > 400 && behind > 40, "{copies} copies, {mtp_steps} MTP windows, {behind} programs behind a step");
     }
 
     /// HD-15: a request may say what its answer probably is. Beside the MTP drafter the drafters that ship

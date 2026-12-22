@@ -241,7 +241,7 @@ fn c7_a_text_that_cannot_go_on_fails_its_request_alone() {
         {
             let why = format!("nothing after {at} tokens, K = {k}, logprobs {logprobs:?}");
             let on = Arc::new(AtomicBool::new(true));
-            let (host, log) = directed(&conversations, HostPlan { windows: &[(0, 0), (0, 0), (2, 2)], ..proposals(&[]) });
+            let (host, log) = directed(&conversations, proposals(&[(0, 0), (0, 0), (2, 2)]));
             let script = DraftScript::default();
             script.set(prompt.len(), &whole, &[[Right, Right]]);
             let o = RigOptions {

@@ -128,11 +128,6 @@ impl StepCosts {
     pub fn program_ms(&self, slots: usize, window: usize, drafter: Drafter) -> f64 {
         self.ms[slots.clamp(1, SLOTS) - 1][window.clamp(1, WINDOWS) - 1][column(drafter)]
     }
-
-    /// What the last row of every window adds to a program.
-    pub fn row_ms(&self, slots: usize, window: usize) -> f64 {
-        self.program_ms(slots, window, Drafter::Off) - self.program_ms(slots, window - 1, Drafter::Off)
-    }
 }
 
 /// Scales the times by how far off they are at the steps `timed`.
@@ -336,7 +331,7 @@ mod tests {
                     let of = |drafter| c.program_ms(slots, window, drafter);
                     assert!(of(Drafter::Off) <= of(Drafter::Track) && of(Drafter::Track) <= of(Drafter::Draft(1)), "{slots} × {window}");
                     assert!((1..MAX_DRAFTS as u8).all(|n| of(Drafter::Draft(n)) < of(Drafter::Draft(n + 1))), "{slots} × {window}");
-                    assert!(window == 1 || c.row_ms(slots, window) > 0.0, "{slots} × {window}: {}", c.row_ms(slots, window));
+                    assert!(window == 1 || c.program_ms(slots, window - 1, Drafter::Off) < of(Drafter::Off), "{slots} × {window}");
                 }
             }
             for (slots, window) in on_the_device().filter(|&(slots, _)| slots > 1) {

@@ -658,7 +658,8 @@ fn conversations(n: usize, tokens: u32) -> Vec<GenerateRequest> {
 
 /// X-19 (ADR-003): a request that names no K has as many drafts as pay, up to `default_k`. Eight slots
 /// start with one; where the drafter turns out to be always right they get two, and where it is
-/// always wrong none. The tokens are those of K = 0 all the same.
+/// always wrong none, but for a probe's, of which it is not known yet that they never pay. The tokens are those of
+/// K = 0 all the same.
 #[test]
 fn x19_the_engine_picks_the_k_that_pays() {
     let priced = || RigOptions { k_policy: KPolicy::default(), ..Default::default() };
@@ -670,7 +671,8 @@ fn x19_the_engine_picks_the_k_that_pays() {
             let ks = &ks[2..ks.len() - 2];
             let turn = ks.iter().position(|&k| k != start).expect("the engine never changed its mind");
             assert!((1..16).contains(&turn), "request {i}, {pattern:?}: {ks:?}");
-            assert!(ks[turn..].iter().all(|&k| k == end), "request {i}, {pattern:?}: {ks:?}");
+            let others = ks[turn..].iter().filter(|&&k| k != end).count();
+            assert!(others <= if pattern == ALL_WRONG { ks.len() / 17 } else { 0 }, "request {i}, {pattern:?}: {ks:?}");
         }
         if pattern == ALL_WRONG {
             // It goes on to look now and then: one program in 17 drafts, for its eight slots.
@@ -709,21 +711,26 @@ fn x20_a_request_whose_drafts_never_pay_keeps_the_drafters_rows() {
     assert_eq!([Mode::Speculative, Mode::LosslessK0].map(|m| t.requests_by_mode(m)), [1, 2]);
 }
 
-/// X-21: a request with a K of its own has it in every step, whoever is beside it. The windows of the
-/// program are as long for the others, who use them; once it has left, they go by what pays.
+/// X-21: a request with a K of its own has it in every step, whoever is beside it. Where another pass over the
+/// weights costs more than its rows, the others share its program: their windows are as long, and they use them;
+/// once it has left, they go by what pays. Where the rows cost more they leave it alone, and none of its drafts
+/// makes a row for them.
 #[test]
 fn x21_a_request_that_names_its_k_has_it_beside_others() {
-    let costs = CostLine { row_ms: 100.0, ..Default::default() }.costs().unwrap();
     let mut requests = conversations(4, 48);
     requests[0] = GenerateRequest { k: Some(2), max_new_tokens: 24, ..requests[0].clone() };
-    for (full_k_batch, own) in [(8, 2), (3, 1)] {
-        let o = RigOptions { k_policy: KPolicy::Priced(costs.clone()), full_k_batch, ..Default::default() };
+    for (pass_ms, full_k_batch, own, beside) in [(1_000.0, 8, 2, 2), (1_000.0, 3, 1, 1), (10.0, 8, 2, 0), (10.0, 3, 2, 0)] {
+        let at = format!("a pass of {pass_ms} ms, full_k_batch = {full_k_batch}");
+        let costs = CostLine { pass_ms, row_ms: 100.0, ..Default::default() }.costs().unwrap();
+        let o = RigOptions { k_policy: KPolicy::Priced(costs), full_k_batch, ..Default::default() };
         let (_, _, ks) = picked_ks(&requests, ALL_WRONG, o);
         let named = &ks[0];
-        assert!(named[3..named.len() - 2].iter().all(|&k| k == own), "full_k_batch = {full_k_batch}: {named:?}");
+        assert!(named[3..named.len() - 2].iter().all(|&k| k == own), "{at}: {named:?}");
         for ks in &ks[1..] {
-            assert!(ks[4..16].iter().all(|&k| k == own), "beside it: {ks:?}");
-            assert!(ks[25..].iter().all(|&k| k == 0), "without it: {ks:?}");
+            // One draft of a probe may run as long as nothing is known of them.
+            let others = ks[4..16].iter().filter(|&&k| k != beside).count();
+            assert!(others <= (beside == 0) as usize, "{at}, beside it: {ks:?}");
+            assert!(ks[25..].iter().all(|&k| k == 0), "{at}, without it: {ks:?}");
         }
     }
 }

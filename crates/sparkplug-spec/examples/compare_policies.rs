@@ -1,6 +1,7 @@
-//! The two rules that pick the windows of a batch, over the same requests and at the same step times
-//! (ADR-003): the engine's (`sparkplug_core::engine::k`), whose own code runs here, and the coordinator's
-//! ([`sparkplug_spec::batch`]). MTP drafts alone are what either has to beat.
+//! The two planners that pick the windows of a batch, over the same requests and at the same step times
+//! (ADR-003): the engine's (`sparkplug_core::engine::batch`), whose own code runs here, and the coordinator
+//! ([`sparkplug_spec::batch`]), whose search the engine has taken over. MTP drafts alone are what either has
+//! to beat.
 //!
 //! ```text
 //! cargo run --release -p sparkplug-spec --features engine --example compare_policies -- --rev d2bea75 --tekken path/to/tekken.json
@@ -17,11 +18,11 @@ mod corpus;
 #[cfg(feature = "engine")]
 mod compared {
     use sparkplug_core::arch::Drafter;
-    use sparkplug_core::engine::{CostLine, HostDrafter, HostDrafterFactory, MtpWindow, StepCosts};
+    use sparkplug_core::engine::{CostLine, HostDrafterFactory, KPolicy, StepCosts};
     use sparkplug_spec::batch::{BatchConfig, BatchCosts, Coordinator, Depth, ProgramTimes};
     use sparkplug_spec::engine::{factory, step_costs};
     use sparkplug_spec::replay::{replay_batch, replay_engine, BatchReport, Request, StandIn, Steps};
-    use sparkplug_spec::{hybrid, DrafterPool, HybridConfig, HybridDrafter, TokenId};
+    use sparkplug_spec::{hybrid, DrafterPool, HybridConfig, HybridDrafter};
 
     use super::corpus::{each, table, traffic, Input, Scenario};
 
@@ -29,32 +30,14 @@ mod compared {
     const BUDGET: usize = 384;
     const STREAMS: [usize; 4] = [1, 4, 8, 16];
 
-    /// What the rows of a program have to be worth at least.
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Worth {
-        /// What its slots do in the next steps: a token a step while they copy.
-        Next,
-        /// What the last programs brought, a program counting so much once the next one is through.
-        Last(f64),
-        /// What its slots would do with the MTP drafter alone.
-        Mtp,
-    }
-
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Policy {
         /// MTP drafts alone: two a slot up to three slots and one above, or as many as pay.
         Fixed,
         Alone,
-        /// The engine's rule beside the hybrid drafter, which goes by the line of its own or by the table, and
-        /// says how sure it is of its drafts or leaves that to the engine's averages.
+        /// The engine beside the hybrid drafter. `kept`: a request gets the drafter of one that has ended, as the
+        /// engine lends them, and not a new one.
         Engine {
-            own_line: bool,
-            sure: bool,
-            /// Above eight streams, those with the most use for deep windows share a program, or those that
-            /// waited longest.
-            by_depth: bool,
-            worth: Worth,
-            /// A request gets the drafter of one that has ended, as the engine lends them.
             kept: bool,
         },
         /// The coordinator: with its search or by the price of a row, and with MTP drafts on demand.
@@ -64,26 +47,13 @@ mod compared {
         },
     }
 
-    const fn sure(by_depth: bool, worth: Worth, kept: bool) -> Policy {
-        Policy::Engine { own_line: false, sure: true, by_depth, worth, kept }
-    }
-
-    const POLICIES: [(&str, Policy); 16] = [
+    const POLICIES: [(&str, Policy); 7] = [
         ("MTP, fixed K", Policy::Fixed),
         ("MTP, engine", Policy::Alone),
-        ("engine, as it is", Policy::Engine { own_line: true, sure: false, by_depth: false, worth: Worth::Next, kept: false }),
-        ("one table", Policy::Engine { own_line: false, sure: false, by_depth: false, worth: Worth::Next, kept: false }),
-        ("and chances", sure(false, Worth::Next, false)),
-        ("drafters kept", sure(false, Worth::Next, true)),
-        ("worth: last 10", sure(false, Worth::Last(0.9), false)),
-        ("worth: last 33", sure(false, Worth::Last(0.97), false)),
-        ("worth: last 100", sure(false, Worth::Last(0.99), false)),
-        ("worth: MTP", sure(false, Worth::Mtp, false)),
-        ("by depth", sure(true, Worth::Next, false)),
-        ("by depth, last 10", sure(true, Worth::Last(0.9), false)),
-        ("by depth, MTP", sure(true, Worth::Mtp, false)),
-        ("coordinator, rows", Policy::Coordinator { depth: Depth::Priced, on_demand: false }),
-        ("coordinator, search", Policy::Coordinator { depth: Depth::Searched, on_demand: false }),
+        ("engine", Policy::Engine { kept: true }),
+        ("fresh drafters", Policy::Engine { kept: false }),
+        ("coordinator, price of a row", Policy::Coordinator { depth: Depth::Priced, on_demand: false }),
+        ("search", Policy::Coordinator { depth: Depth::Searched, on_demand: false }),
         ("search, on demand", Policy::Coordinator { depth: Depth::Searched, on_demand: true }),
     ];
 
@@ -113,37 +83,6 @@ mod compared {
         }
     }
 
-    /// One that does not say how sure it is of its drafts.
-    #[derive(Clone)]
-    struct Unsure(HybridDrafter);
-
-    impl HostDrafter for Unsure {
-        fn begin(&mut self, prompt: &[TokenId]) {
-            HostDrafter::begin(&mut self.0, prompt);
-        }
-        fn extend(&mut self, emitted: &[TokenId]) {
-            HostDrafter::extend(&mut self.0, emitted);
-        }
-        fn propose(&mut self, out: &mut [TokenId]) -> usize {
-            HostDrafter::propose(&mut self.0, out)
-        }
-        fn propose_beside(&mut self, mtp: Option<MtpWindow<'_>>, out: &mut [TokenId]) -> usize {
-            self.0.propose_beside(mtp, out)
-        }
-        fn mtp_drafts(&mut self, most: u8) -> u8 {
-            HostDrafter::mtp_drafts(&mut self.0, most)
-        }
-        fn mtp_on_demand(&mut self, most: u8) -> u8 {
-            HostDrafter::mtp_on_demand(&mut self.0, most)
-        }
-        fn observe(&mut self, drafted: usize, accepted: usize, refused: bool) {
-            HostDrafter::observe(&mut self.0, drafted, accepted, refused);
-        }
-        fn observe_mtp(&mut self, drafted: usize, accepted: usize, refused: bool) {
-            HostDrafter::observe_mtp(&mut self.0, drafted, accepted, refused);
-        }
-    }
-
     #[derive(Clone, Copy)]
     struct Run {
         traffic: usize,
@@ -153,34 +92,17 @@ mod compared {
 
     fn measure(run: &Run, traffic: &[Vec<Request<'_>>], mtp: StandIn, costs: &StepCosts, times: &'static ProgramTimes) -> BatchReport {
         let requests = &traffic[run.traffic];
-        let hybrid = HybridConfig { costs: alone(costs), ..HybridConfig::default() };
-        let engine = |host: Option<HostDrafterFactory>, goes_by: Option<StepCosts>, by_depth: bool, worth: Worth, kept: bool| {
-            let steps = Steps {
-                streams: run.streams,
-                step_batch: 8,
-                step_rows: 24,
-                mtp_k: 2,
-                host_k: if host.is_some() { 7 } else { 2 },
-                goes_by,
-                full_k: 3,
-                by_depth,
-                floor: if let Worth::Last(memory) = worth { memory } else { 0.0 },
-                beside_mtp: worth == Worth::Mtp,
-                kept,
-                host: host.as_ref(),
-                costs: costs.clone(),
-            };
+        let engine = |host: Option<HostDrafterFactory>, policy: KPolicy, kept: bool| {
+            let steps = Steps { policy, kept, ..Steps::new(run.streams, host.as_ref(), costs.clone()) };
             replay_engine(&steps, requests, mtp).unwrap()
         };
+        let priced = KPolicy::Priced(costs.clone());
         match run.policy {
-            Policy::Fixed => engine(None, None, false, Worth::Next, false),
-            Policy::Alone => engine(None, Some(costs.clone()), false, Worth::Next, false),
-            Policy::Engine { own_line, sure, by_depth, worth, kept } => {
-                let proto = HybridDrafter::new(if own_line { HybridConfig::default() } else { hybrid }).unwrap();
-                let host = if sure { factory(proto) } else { factory(Unsure(proto)) };
-                engine(Some(host), Some(costs.clone()), by_depth, worth, kept)
-            }
+            Policy::Fixed => engine(None, KPolicy::Fixed, true),
+            Policy::Alone => engine(None, priced, true),
+            Policy::Engine { kept } => engine(Some(factory(HybridDrafter::new(HybridConfig::default()).unwrap())), priced, kept),
             Policy::Coordinator { depth, on_demand } => {
+                let hybrid = HybridConfig { costs: alone(costs), ..HybridConfig::default() };
                 let costs = BatchCosts { times: Some(times), ..BatchCosts::device() };
                 let cfg = BatchConfig { depth, on_demand, costs, ..BatchConfig::new(run.streams) };
                 let mut c = Coordinator::new(DrafterPool::new(run.streams, hybrid).unwrap(), cfg).unwrap();
@@ -193,6 +115,8 @@ mod compared {
         let mut kinds: Vec<&str> = all.iter().map(|s| s.kind).collect();
         kinds.dedup();
         let mut requests = vec![traffic(&all.iter().collect::<Vec<_>>(), 400, BUDGET)];
+        // The mixed traffic has one of every scenario in turn.
+        let kind_of: Vec<&str> = (0..requests[0].len()).map(|i| all[i % all.len()].kind).collect();
         requests.extend(kinds.iter().map(|k| traffic(&all.iter().filter(|s| s.kind == *k).collect::<Vec<_>>(), 160, BUDGET)));
         let mut runs = vec![];
         for traffic in 0..requests.len() {
@@ -211,6 +135,19 @@ mod compared {
                 // Beside MTP drafts as the engine makes them today.
                 let cell = |x: &BatchReport| format!("{:.1} ({:+.1} %)", x.tok_s(), 100.0 * (x.tok_s() / r[1].tok_s() - 1.0));
                 println!("| c{streams} | {} |", r.iter().map(cell).collect::<Vec<_>>().join(" | "));
+            }
+        }
+        for streams in STREAMS.iter().filter(|s| **s > 1) {
+            let r = &reports[STREAMS.iter().position(|s| s == streams).unwrap() * POLICIES.len()..][..POLICIES.len()];
+            table(&format!("Tokens per second of a stream among {streams} of all kinds [ESTIMATE]"), &columns);
+            for kind in &kinds {
+                let rate = |x: &BatchReport| {
+                    let of = x.served.iter().filter(|s| kind_of[s.request] == *kind);
+                    let (tokens, ms) = of.fold((0, 0.0), |(tokens, ms), s| (tokens + s.tokens, ms + s.ms));
+                    tokens as f64 * 1e3 / ms
+                };
+                let cell = |x: &BatchReport| format!("{:.1} ({:+.1} %)", rate(x), 100.0 * (rate(x) / rate(&r[1]) - 1.0));
+                println!("| {kind} | {} |", r.iter().map(cell).collect::<Vec<_>>().join(" | "));
             }
         }
         table(

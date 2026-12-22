@@ -1,15 +1,35 @@
 //! Multi-slot continuous batching policy (ADR-003 revised): which decoding slots share a step
 //! program, and the window that program runs.
 //!
-//! The decoding slots of a round run in as few programs as their needs allow. A program runs one
-//! window size and one drafter for all of its entries, so an entry with fewer drafts than the
-//! others verifies its own and pads the rest; what a program computes for an entry never depends
-//! on the others. How many drafts its windows hold is picked for each program, by what they are worth
-//! to its slots (`k`); slots whose requests name their K have it, or one draft in a program over many
-//! ([`drafts_for_batch`]).
+//! Every decoding slot is in one program of the round. A program runs one window size and one drafter for
+//! all of its entries, so an entry with fewer drafts than the others verifies its own and pads the rest;
+//! what a program computes for an entry never depends on the others.
+//!
+//! A program reads the trunk's weights once for all of its rows, so in a batch it is rows that streams
+//! compete for. A draft that pays for a slot alone, whose step takes 14 ms before the first one, need not
+//! pay in a step that seven others share. So [`plan_steps`] picks the programs and their windows out of what
+//! all slots have on hand:
+//!
+//! **What it goes for** is the time that all streams take together, and not the most tokens per ms in this
+//! round. A copy has only so many tokens to give, and they come cheap in any step: hurrying through them is
+//! worth little. So the tokens of a slot are measured by the time they take it at its best, the least ms per
+//! token of a program of slots like it, and the plan is the one that gets the most of such work done per
+//! ms.
+//!
+//! **How it finds it.** The slots of a class stand in the order of what depth is worth to them, and programs
+//! are stretches of that order. For work `w` and programs that take `t` ms the stretches that are best in
+//! `w − r × t` are found exactly; then `r` is their `w ÷ t`, and so on until it no longer grows, which is the
+//! most there is. It takes a few rounds and some microseconds. Only the order is a guess: of all the ways to put
+//! random slots into programs, the best one gets 0.04 % more done on average, and 3 % at worst
+//! `[MEASURED-CPU]`.
+//!
+//! Slots whose requests name their K have it, or one draft in a program over many ([`drafts_for_batch`]);
+//! where all of them do, they take turns, and the same requests run the same programs every time.
+use std::ops::Range;
+
 use smallvec::SmallVec;
 
-use super::k::{Drafts, KRule, MAX_DRAFTS};
+use super::k::{KRule, Need, Window, Windows, MAX_DRAFTS};
 use crate::arch::Drafter;
 use crate::backend::{SPK_MAX_BATCH, SPK_MAX_ENTRIES};
 use crate::ids::RequestId;
@@ -48,7 +68,7 @@ pub fn drafts_for_rows(entries: usize, rows: usize) -> u8 {
 }
 
 /// What two slots must have in common to decode in one program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StepClass {
     /// The host samples the step, from the full head's logits.
     pub host: bool,
@@ -66,12 +86,14 @@ pub struct StepClass {
 pub struct StepEntry {
     pub id: RequestId,
     pub class: StepClass,
-    /// The drafts its window can verify now.
-    pub at_hand: Drafts,
-    /// The host wrote them, and did not know how many slots would share the program.
-    pub written: bool,
-    /// The drafts the MTP drafter could make for the step after it.
-    pub next: Drafts,
+    /// What its next window can hold.
+    pub windows: Windows,
+    /// The drafts that the MTP drafter could make for the step after it: how likely the first is right, the
+    /// first two are, and so on.
+    pub next: [f64; MAX_DRAFTS],
+    /// Its request has a K of its own, and `windows` and `next` are what goes with it: it has them whatever
+    /// they cost.
+    pub fixed: bool,
     /// When the slot had its last step: the number of its program.
     pub stepped: u64,
 }
@@ -90,36 +112,6 @@ pub struct BatchPlan {
 }
 
 impl BatchPlan {
-    /// `probe`: make a draft more than pays (`KRule::PROBE_EVERY`).
-    fn of(class: StepClass, entries: &[&StepEntry], rule: &KRule, probe: bool) -> BatchPlan {
-        let n = entries.len();
-        // Without room for a window none is written, whatever there is at hand.
-        let within = |d: Drafts| if class.room { d } else { Drafts { most: 0, ..d } };
-        let at_hand = |e: &&StepEntry| {
-            let d = within(e.at_hand);
-            // The MTP drafter's were made by the rule for the last program.
-            let most = if e.written && d.fixed { drafts_for_batch(d.most, n, rule.full) } else { d.most };
-            Drafts { most, ..d }
-        };
-        let at_hand: SmallVec<[Drafts; 8]> = entries.iter().map(at_hand).collect();
-        let next: SmallVec<[Drafts; 8]> = entries.iter().map(|e| within(e.next)).collect();
-        let (make, rate) = rule.make(&next, probe);
-        let k = rule.verify(&at_hand, rate);
-        BatchPlan {
-            class,
-            ids: entries.iter().map(|e| e.id).collect(),
-            k,
-            // Rows that run for others are an entry's to use.
-            drafts: at_hand.iter().map(|d| d.most.min(k)).collect(),
-            drafter: match class.speculates {
-                false => Drafter::Off,
-                true if make > 0 => Drafter::Draft(make),
-                // The KV rows that keep the drafter's context whole.
-                true => Drafter::Track,
-            },
-        }
-    }
-
     pub fn entries(&self) -> usize {
         self.ids.len()
     }
@@ -130,67 +122,295 @@ impl BatchPlan {
     }
 }
 
-/// The programs of one round: the decoding slots grouped by class, at most `max_entries` to a
-/// program, and each slot in one of them, with as many drafts as `rule` has for the program.
-///
-/// The slots that have waited longest are in the first program. By that order the programs keep
-/// their slots from round to round, those of one that has lost a slot move up, and a new stream
-/// comes last — so a slot never waits for more programs than there are others, whoever comes or
-/// goes in between.
-pub fn plan_steps(decoding: &[StepEntry], max_entries: usize, rule: &KRule) -> SmallVec<[BatchPlan; 2]> {
-    let mut waited: SmallVec<[usize; 16]> = (0..decoding.len()).collect();
-    waited.sort_by_key(|&i| decoding[i].stepped);
-    let mut groups: SmallVec<[(StepClass, SmallVec<[usize; 8]>); 2]> = SmallVec::new();
-    for i in waited {
-        let class = decoding[i].class;
-        match groups.iter_mut().find(|(c, g)| *c == class && g.len() < max_entries.max(1)) {
-            Some((_, g)) => g.push(i),
-            None => groups.push((class, SmallVec::from_slice(&[i]))),
+/// The depths of a window: 0 to 7 drafts.
+const DEPTHS: usize = MAX_DRAFTS + 1;
+
+/// Slots that share a program: a stretch of the order, and the drafts their windows have rows for.
+#[derive(Debug, Clone, PartialEq)]
+struct Group {
+    of: Range<usize>,
+    k: usize,
+}
+
+/// The programs of a round while they are looked for. The first ones, at a rate of nothing, are one for each slot.
+type Groups = SmallVec<[Group; MAX_CONCURRENCY as usize]>;
+
+/// The programs of a round: one or two, or for sixteen slots with nothing but copies six of three.
+pub type Plans = SmallVec<[BatchPlan; 8]>;
+
+/// Slots of one class: a stretch of the order. If their requests all name their K, they take turns.
+struct Class {
+    of: Range<usize>,
+    turns: bool,
+    /// Whether the drafter runs behind their steps.
+    speculates: bool,
+}
+
+/// The best programs for the first slots of a class: the last of them has those from `from` on.
+struct Cut {
+    value: f64,
+    from: usize,
+    k: usize,
+}
+
+/// The least drafts of a program whose slots have a K of their own.
+#[derive(Default)]
+struct Own {
+    /// Of the MTP drafter: made for a program of this size already.
+    made: usize,
+    /// Of the host, who did not know how many slots would share the program.
+    written: usize,
+}
+
+impl Own {
+    fn add(&mut self, slot: &StepEntry) {
+        let Window { drafts, written, .. } = slot.windows[MAX_DRAFTS];
+        if slot.fixed {
+            let of = if written { &mut self.written } else { &mut self.made };
+            *of = drafts.max(*of);
         }
     }
-    let plan = |(i, (class, mut g)): (usize, (StepClass, SmallVec<[usize; 8]>))| {
-        g.sort_unstable();
-        BatchPlan::of(class, &g.iter().map(|&i| &decoding[i]).collect::<SmallVec<[_; 8]>>(), rule, rule.probes(i))
-    };
-    groups.into_iter().enumerate().map(plan).collect()
+
+    fn least(&self, slots: usize, rule: &KRule) -> usize {
+        self.made.max(drafts_for_batch(self.written as u8, slots, rule.full) as usize).min(rule.deepest(slots))
+    }
+}
+
+/// The slots of a round, in the order in which programs are cut out of them.
+struct Search<'a> {
+    slots: &'a [StepEntry],
+    rule: &'a KRule,
+    /// The most slots of a program.
+    most: usize,
+    order: SmallVec<[usize; 16]>,
+    classes: SmallVec<[Class; 4]>,
+    /// The work that the slots before one of the order get done, by the drafts there are rows for.
+    before: SmallVec<[[f64; DEPTHS]; 17]>,
+}
+
+impl<'a> Search<'a> {
+    fn new(slots: &'a [StepEntry], max_entries: usize, rule: &'a KRule) -> Self {
+        let most = max_entries.clamp(1, rule.rows.max(1));
+        let work: SmallVec<[[f64; DEPTHS]; 16]> = slots
+            .iter()
+            .map(|s| {
+                // The time of a token in a program of slots like it, as many as there are and have the rows.
+                let like_it = |k: usize| match slots.len().min(most).min(rule.rows / (1 + k)) {
+                    0 => f64::INFINITY,
+                    entries => ms(rule, entries, k, s.class.speculates) / (entries as f64 * s.windows[k].tokens),
+                };
+                let token_ms = (0..DEPTHS).map(like_it).fold(f64::INFINITY, f64::min);
+                s.windows.map(|w| w.tokens * token_ms)
+            })
+            .collect();
+        let mut order: SmallVec<[usize; 16]> = (0..slots.len()).collect();
+        order.sort_unstable_by_key(|&i| (slots[i].class, i));
+        let mut classes = SmallVec::new();
+        let mut from = 0;
+        while from < order.len() {
+            let class = slots[order[from]].class;
+            let of = from..from + order[from..].iter().take_while(|&&i| slots[i].class == class).count();
+            let turns = order[of.clone()].iter().all(|&i| slots[i].fixed);
+            if turns {
+                order[of.clone()].sort_unstable_by_key(|&i| (slots[i].stepped, i));
+            } else {
+                // Slots that go deep are beside their like.
+                let depth = |i: usize| work[i][MAX_DRAFTS] - work[i][0];
+                order[of.clone()].sort_unstable_by(|&a, &b| depth(b).total_cmp(&depth(a)).then(a.cmp(&b)));
+            }
+            from = of.end;
+            classes.push(Class { of, turns, speculates: class.speculates });
+        }
+        let mut before: SmallVec<[[f64; DEPTHS]; 17]> = SmallVec::from_elem([0.0; DEPTHS], 1);
+        for (j, &i) in order.iter().enumerate() {
+            before.push(std::array::from_fn(|k| before[j][k] + work[i][k]));
+        }
+        Search { slots, rule, most, order, classes, before }
+    }
+
+    /// The programs that get the most done per ms.
+    fn best(&self) -> Groups {
+        let mut groups = Groups::new();
+        let mut rate = 0.0;
+        loop {
+            groups.clear();
+            for class in &self.classes {
+                if class.turns {
+                    self.take_turns(class, &mut groups);
+                } else {
+                    self.cut(class, rate, &mut groups);
+                }
+            }
+            let speculates = |g: &Group| self.slots[self.order[g.of.start]].class.speculates;
+            let work: f64 = groups.iter().map(|g| self.work(g.of.clone(), g.k)).sum();
+            let ms: f64 = groups.iter().map(|g| ms(self.rule, g.of.len(), g.k, speculates(g))).sum();
+            // Each round's programs do more per ms than the last one's, until there are no better ones.
+            if work <= rate * ms * (1.0 + 1e-9) {
+                return groups;
+            }
+            rate = work / ms;
+        }
+    }
+
+    fn work(&self, of: Range<usize>, k: usize) -> f64 {
+        self.before[of.end][k] - self.before[of.start][k]
+    }
+
+    /// Programs of slots whose requests name their K: those that have waited longest are in the first one. By
+    /// that order the programs keep their slots from round to round, those of one that has lost a slot move
+    /// up, and a new stream comes last.
+    fn take_turns(&self, class: &Class, groups: &mut Groups) {
+        for from in class.of.clone().step_by(self.most) {
+            let of = from..(from + self.most).min(class.of.end);
+            let mut own = Own::default();
+            self.order[of.clone()].iter().for_each(|&i| own.add(&self.slots[i]));
+            groups.push(Group { k: own.least(of.len(), self.rule), of });
+        }
+    }
+
+    /// The programs for the slots of a class that are worth the most, where a ms is worth `rate`.
+    fn cut(&self, class: &Class, rate: f64, groups: &mut Groups) {
+        let start = class.of.start;
+        let mut cuts: SmallVec<[Cut; 17]> = SmallVec::new();
+        cuts.push(Cut { value: 0.0, from: start, k: 0 });
+        for to in start + 1..=class.of.end {
+            let mut best = Cut { value: f64::NEG_INFINITY, from: start, k: 0 };
+            let mut own = Own::default();
+            for from in (start.max(to.saturating_sub(self.most))..to).rev() {
+                own.add(&self.slots[self.order[from]]);
+                let entries = to - from;
+                for k in own.least(entries, self.rule)..=self.rule.deepest(entries) {
+                    let value = cuts[from - start].value + self.work(from..to, k) - rate * ms(self.rule, entries, k, class.speculates);
+                    if value > best.value {
+                        best = Cut { value, from, k };
+                    }
+                }
+            }
+            cuts.push(best);
+        }
+        let mut to = class.of.end;
+        while to > start {
+            let Cut { from, k, .. } = cuts[to - start];
+            groups.push(Group { of: from..to, k });
+            to = from;
+        }
+    }
+}
+
+/// The time of a program whose windows hold `k` drafts, as far as the search can know it: how many the MTP
+/// drafter makes behind it is picked afterwards.
+fn ms(rule: &KRule, entries: usize, k: usize, speculates: bool) -> f64 {
+    rule.costs.program_ms(entries, 1 + k, if speculates { Drafter::Draft(1) } else { Drafter::Off })
+}
+
+/// The programs of one round, at most `max_entries` slots of one class to each, and each slot in one of
+/// them.
+///
+/// The first program is the one with the slot that has waited longest, and so on. So a slot never waits for
+/// more programs than there are others, whoever comes or goes in between: before its next step come only
+/// those with a slot that has waited as long, and behind its last one came the others.
+pub fn plan_steps(decoding: &[StepEntry], max_entries: usize, rule: &KRule) -> Plans {
+    let search = Search::new(decoding, max_entries, rule);
+    let groups = search.best();
+    let waited = |g: &Group| search.order[g.of.clone()].iter().map(|&i| (decoding[i].stepped, i)).min();
+    let mut turns: SmallVec<[usize; 16]> = (0..groups.len()).collect();
+    turns.sort_unstable_by_key(|&g| waited(&groups[g]));
+    let mut plans = Plans::new();
+    for g in turns {
+        let Group { of, k } = groups[g].clone();
+        let mut entries: SmallVec<[usize; 8]> = search.order[of].into();
+        // In admission order, a set of slots that stays together keeps its places.
+        entries.sort_unstable();
+        let class = decoding[entries[0]].class;
+        plans.push(BatchPlan {
+            class,
+            ids: entries.iter().map(|&i| decoding[i].id).collect(),
+            drafts: entries.iter().map(|&i| decoding[i].windows[k].drafts as u8).collect(),
+            k: k as u8,
+            drafter: if class.speculates { Drafter::Track } else { Drafter::Off },
+        });
+    }
+    for (i, p) in plans.iter_mut().enumerate() {
+        let needs = decoding.iter().filter(|e| p.ids.contains(&e.id)).map(|e| Need::before(e.windows[p.k as usize].needs, e.next, e.fixed));
+        let needs: SmallVec<[Need; 8]> = needs.collect();
+        // Where every slot may go on without them, it is known behind the step who needs some
+        // (`Runner::draft_on_demand`), and otherwise the drafter only keeps its KV rows.
+        if p.class.speculates && needs.iter().any(|n| n.chance == 1.0) {
+            let made = rule.make(&needs, rule.probes(i));
+            p.drafter = if made > 0 { Drafter::Draft(made) } else { Drafter::Track };
+        }
+    }
+    plans
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::costs::CostLine;
-    use super::super::k::{Acceptance, Average, Chances};
+    use super::super::costs::{CostLine, StepCosts};
+    use super::super::k::{Acceptance, Average};
     use super::*;
 
     const SCREENED: StepClass = StepClass { host: false, screened: true, speculates: true, room: true };
     /// The rows of a step program on the device.
     const ROWS: usize = crate::backend::SPK_STEP_ROWS as usize;
 
-    /// A slot whose request names its K, with so many drafts at hand, and a use for so many in the step
-    /// after.
-    fn entry(id: u64, at_hand: u8, next: u8) -> StepEntry {
-        let drafts = |most| Drafts { most, chances: Acceptance::of(Average::MTP).chances(), fixed: true };
-        StepEntry { id: RequestId(id), class: SCREENED, at_hand: drafts(at_hand), written: false, next: drafts(next), stepped: 0 }
+    /// How often the first draft of the MTP drafter is right, and the first two: on average, and for a text
+    /// that it is good at or bad at.
+    const USUAL: [f64; 2] = [0.71, 0.40];
+    const EASY: [f64; 2] = [0.95, 0.90];
+    const HARD: [f64; 2] = [0.20, 0.05];
+
+    /// A slot with drafts at hand of which the first is right so often, the first two, and so on; and the same
+    /// of those that the MTP drafter could make for the step after.
+    fn slot(id: u64, at_hand: &[f64], next: &[f64]) -> StepEntry {
+        let windows = std::array::from_fn(|k| {
+            let right = &at_hand[..k.min(at_hand.len())];
+            Window { drafts: right.len(), tokens: 1.0 + right.iter().sum::<f64>(), ..Window::PLAIN }
+        });
+        let mut likely = [0.0; MAX_DRAFTS];
+        likely[..next.len()].copy_from_slice(next);
+        StepEntry { id: RequestId(id), class: SCREENED, windows, next: likely, fixed: false, stepped: 0 }
     }
 
-    /// One that leaves it to the engine, with drafts that are right so often.
-    fn free(id: u64, at_hand: u8, next: u8, right: [f32; 2]) -> StepEntry {
-        let mut chances = Chances::default();
-        chances[..2].copy_from_slice(&right);
-        let drafts = |most| Drafts { most, chances, fixed: false };
-        StepEntry { at_hand: drafts(at_hand), next: drafts(next), ..entry(id, 0, 0) }
+    /// One that copies, `drafts` ahead: each is right so often behind the ones before it.
+    fn copy(id: u64, drafts: usize, sure: f64) -> StepEntry {
+        let right: Vec<f64> = (1..=drafts as i32).map(|n| sure.powi(n)).collect();
+        let mut e = slot(id, &right, &USUAL);
+        for w in e.windows.iter_mut().filter(|w| w.drafts > 0) {
+            (w.written, w.needs) = (true, 1.0 - right[w.drafts - 1]);
+        }
+        e
+    }
+
+    /// One whose request names its K, with so many drafts at hand, and a use for so many in the step after.
+    fn own(id: u64, at_hand: usize, next: usize) -> StepEntry {
+        let right = Acceptance::of(Average::MTP).right(MAX_DRAFTS);
+        StepEntry { fixed: true, ..slot(id, &right[..at_hand], &right[..next]) }
+    }
+
+    fn written(e: StepEntry) -> StepEntry {
+        StepEntry { windows: e.windows.map(|w| Window { written: w.drafts > 0, ..w }), ..e }
     }
 
     fn rule(full: usize, programs: u64) -> KRule {
-        KRule { full, rows: ROWS, costs: CostLine::default().costs().unwrap(), programs, floor: 0.0, mtp: 0 }
+        KRule { full, rows: ROWS, costs: StepCosts::default(), programs }
     }
 
-    fn planned(decoding: &[StepEntry], max_entries: usize, full: usize) -> SmallVec<[BatchPlan; 2]> {
+    fn planned(decoding: &[StepEntry], max_entries: usize, full: usize) -> Plans {
         plan_steps(decoding, max_entries, &rule(full, 0))
+    }
+
+    fn all(n: u64, of: impl Fn(u64) -> StepEntry) -> Vec<StepEntry> {
+        (0..n).map(of).collect()
+    }
+
+    /// Who shares a program, and the drafts of its windows.
+    fn cut(plans: &[BatchPlan]) -> Vec<(Vec<u64>, u8)> {
+        plans.iter().map(|p| (p.ids.iter().map(|i| i.0).collect(), p.k)).collect()
     }
 
     #[test]
     fn slots_of_one_class_share_a_program() {
-        let e: Vec<StepEntry> = (0..5).map(|i| entry(i, 2, 2)).collect();
+        let e = all(5, |i| own(i, 2, 2));
         let p = planned(&e, 8, 8);
         assert_eq!(p.len(), 1);
         assert_eq!((p[0].entries(), p[0].k, p[0].window(), p[0].drafter), (5, 2, 3, Drafter::Draft(2)));
@@ -204,16 +424,16 @@ mod tests {
 
     #[test]
     fn an_entry_verifies_its_own_drafts_and_pads_the_rest() {
-        let p = &planned(&[entry(0, 0, 2), entry(1, 1, 2), entry(2, 2, 2), entry(3, 1, 0), entry(4, 0, 0)], 8, 8)[0];
+        let p = &planned(&[own(0, 0, 2), own(1, 1, 2), own(2, 2, 2), own(3, 1, 0), own(4, 0, 0)], 8, 8)[0];
         assert_eq!((p.k, &p.drafts[..]), (2, &[0, 1, 2, 1, 0][..]));
-        let p = &planned(&[entry(0, 1, 1), entry(1, 0, 1)], 8, 8)[0];
+        let p = &planned(&[own(0, 1, 1), own(1, 0, 1)], 8, 8)[0];
         assert_eq!((p.k, p.drafter), (1, Drafter::Draft(1)));
     }
 
     #[test]
     fn the_drafter_makes_what_the_next_step_can_verify() {
-        let drafter = |next: &[u8]| {
-            let e: Vec<StepEntry> = next.iter().enumerate().map(|(i, &n)| entry(i as u64, 0, n)).collect();
+        let drafter = |next: &[usize]| {
+            let e: Vec<StepEntry> = next.iter().enumerate().map(|(i, &n)| own(i as u64, 0, n)).collect();
             planned(&e, 8, 8)[0].drafter
         };
         assert_eq!([drafter(&[2]), drafter(&[1]), drafter(&[0])], [Drafter::Draft(2), Drafter::Draft(1), Drafter::Track]);
@@ -222,35 +442,29 @@ mod tests {
 
     #[test]
     fn a_large_batch_makes_one_draft_a_slot() {
-        let drafter = |n: u64, k: u8, full: usize| {
-            let e: Vec<StepEntry> = (0..n).map(|i| entry(i, k, k)).collect();
-            let p = &planned(&e, 8, full)[0];
-            assert_eq!(p.k, k, "the drafts at hand are verified whatever the batch");
+        let drafter = |n: u64, k: usize, full: usize| {
+            let p = &planned(&all(n, |i| own(i, k, k)), 8, full)[0];
+            assert_eq!(p.k, k as u8, "the drafts at hand are verified whatever the batch");
             p.drafter
         };
         assert_eq!([1, 3, 4, 8].map(|n| drafter(n, 2, 3)), [Drafter::Draft(2), Drafter::Draft(2), Drafter::Draft(1), Drafter::Draft(1)]);
         assert_eq!([drafter(8, 2, 8), drafter(1, 2, 0), drafter(8, 1, 3)], [Drafter::Draft(2), Drafter::Draft(1), Drafter::Draft(1)]);
         assert_eq!([(2, 3), (2, 4), (1, 4), (0, 4), (0, 1)].map(|(k, n)| drafts_for_batch(k, n, 3)), [2, 1, 1, 0, 0]);
         // Slots that cannot share a program are counted program by program.
-        let e: Vec<StepEntry> = (0..6).map(|i| entry(i, 2, 2)).collect();
-        assert_eq!(planned(&e, 3, 3).iter().map(|p| p.drafter).collect::<Vec<_>>(), [Drafter::Draft(2); 2]);
+        assert_eq!(planned(&all(6, |i| own(i, 2, 2)), 3, 3).iter().map(|p| p.drafter).collect::<Vec<_>>(), [Drafter::Draft(2); 2]);
     }
 
     #[test]
     fn drafts_the_host_wrote_are_cut_as_the_drafters_are_made() {
-        let written = |e: StepEntry| StepEntry { written: true, ..e };
         // Where the K is the request's own: one draft in a program over many slots.
         let k = |n: u64| {
-            let e: Vec<StepEntry> = (0..n).map(|i| written(entry(i, 2, 0))).collect();
-            (planned(&e, 8, 3)[0].k, planned(&e, 8, 3)[0].drafter)
+            let p = &planned(&all(n, |i| written(own(i, 2, 0))), 8, 3)[0];
+            (p.k, p.drafter)
         };
         assert_eq!([1, 3, 4, 8].map(k), [(2, Drafter::Track), (2, Drafter::Track), (1, Drafter::Track), (1, Drafter::Track)]);
-        // The drafter's were made for a program of this size already.
-        let e: Vec<StepEntry> = (0..4).map(|i| if i == 0 { written(entry(i, 2, 0)) } else { entry(i, 2, 2) }).collect();
-        assert_eq!((planned(&e, 8, 3)[0].k, &planned(&e, 8, 3)[0].drafts[..]), (2, &[1, 2, 2, 2][..]));
-        // Where the engine picks it, by what they are worth: eight copies of a text are, one is not.
-        let copies = |n: u64| -> Vec<StepEntry> { (0..8).map(|i| if i < n { written(free(i, 2, 0, [0.95, 0.90])) } else { free(i, 0, 2, USUAL) }).collect() };
-        assert_eq!((planned(&copies(8), 8, 3)[0].k, planned(&copies(1), 8, 3)[0].k), (2, 0));
+        // The drafter's were made for a program of this size already, and a row that is there is used.
+        let p = &planned(&all(4, |i| if i == 0 { written(own(i, 2, 0)) } else { own(i, 2, 2) }), 8, 3)[0];
+        assert_eq!((p.k, &p.drafts[..]), (2, &[2, 2, 2, 2][..]));
     }
 
     #[test]
@@ -258,131 +472,267 @@ mod tests {
         let deepest = [7, 7, 7, 5, 3, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0];
         assert_eq!(std::array::from_fn(|i| drafts_for_rows(i + 1, ROWS)), deepest);
         for (n, k) in (1..=16u64).zip(deepest) {
-            // Seven drafts at hand, and room to make seven more, at every size: the requests' own, those of
-            // drafters that are nearly always right, and drafts the host wrote.
-            let sure = |e: StepEntry| {
-                let drafts = Drafts { most: 7, chances: [0.99; 7], fixed: false };
-                StepEntry { at_hand: drafts, next: drafts, ..e }
-            };
-            let own = |i| entry(i, 7, 7);
-            let kinds: [&dyn Fn(u64) -> StepEntry; 3] = [&own, &|i| sure(own(i)), &|i| StepEntry { written: true, ..sure(own(i)) }];
-            for of in kinds {
-                let e: Vec<StepEntry> = (0..n).map(of).collect();
-                let p = &planned(&e, 16, 16)[0];
+            // Seven drafts at hand, and room to make seven more, at every size: the requests' own, and those of
+            // drafters that are nearly always right.
+            for of in [&|i| own(i, 7, 7), &|i| written(own(i, 7, 7))] as [&dyn Fn(u64) -> StepEntry; 2] {
+                let p = &planned(&all(n, of), 16, 16)[0];
                 let drafter = if k > 0 { Drafter::Draft(k) } else { Drafter::Track };
                 assert_eq!((p.k, &p.drafts[..], p.drafter), (k, &vec![k; n as usize][..], drafter), "{n} slots");
-                assert!(p.entries() * p.window() <= ROWS, "{n} slots");
+            }
+            for of in [&|i| slot(i, &[0.99; 7], &[0.99; 7]), &|i| copy(i, 7, 0.99)] as [&dyn Fn(u64) -> StepEntry; 2] {
+                let p = planned(&all(n, of), 16, 16);
+                assert!(p.iter().all(|p| p.entries() * p.window() <= ROWS && p.entries() * (1 + p.drafter.drafts() as usize) <= ROWS), "{n} slots");
+                assert_eq!(p.iter().map(|p| p.entries()).sum::<usize>(), n as usize);
             }
         }
         // Version 1's windows fit a program of eight.
-        let e: Vec<StepEntry> = (0..8).map(|i| entry(i, 2, 2)).collect();
-        assert_eq!((planned(&e, 8, 8)[0].k, planned(&e, 8, 8)[0].drafter), (2, Drafter::Draft(2)));
+        let p = &planned(&all(8, |i| own(i, 2, 2)), 8, 8)[0];
+        assert_eq!((p.k, p.drafter), (2, Drafter::Draft(2)));
     }
 
     #[test]
     fn the_slot_that_has_waited_longest_is_in_the_first_program() {
         let host = StepClass { host: true, screened: false, ..SCREENED };
-        let e = |id, class, stepped| StepEntry { class, stepped, ..entry(id, 0, 0) };
-        let order = |entries: &[StepEntry], max| -> Vec<Vec<u64>> { planned(entries, max, 8).iter().map(|p| p.ids.iter().map(|i| i.0).collect()).collect() };
+        let e = |id, class, stepped| StepEntry { class, stepped, ..own(id, 0, 0) };
+        let order = |entries: &[StepEntry], max| -> Vec<Vec<u64>> { cut(&planned(entries, max, 8)).into_iter().map(|(ids, _)| ids).collect() };
         // Request 1 was in the first program of the last round, and 2 and 3 in the second. With
         // request 0 gone, 2 is the first in admission order.
         assert_eq!(order(&[e(2, host, 7), e(3, host, 7), e(1, SCREENED, 6)], 8), [vec![1], vec![2, 3]]);
         // Sixteen slots in programs of eight; the first one of them ends.
-        let all: Vec<StepEntry> = (0..16).map(|i| e(i, SCREENED, 1 + i / 8)).collect();
-        assert_eq!(order(&all, 8), [(0..8).collect::<Vec<_>>(), (8..16).collect()]);
-        assert_eq!(order(&all[1..], 8), [(1..9).collect::<Vec<_>>(), (9..16).collect()]);
+        let sixteen = all(16, |i| e(i, SCREENED, 1 + i / 8));
+        assert_eq!(order(&sixteen, 8), [(0..8).collect::<Vec<_>>(), (8..16).collect()]);
+        assert_eq!(order(&sixteen[1..], 8), [(1..9).collect::<Vec<_>>(), (9..16).collect()]);
         // One that starts now goes last, though it came before most of the others.
-        let late = [&[e(0, SCREENED, 1), e(20, SCREENED, 3)], &all[1..10]].concat();
+        let late = [&[e(0, SCREENED, 1), e(20, SCREENED, 3)], &sixteen[1..10]].concat();
         assert_eq!(order(&late, 8), [(0..8).collect::<Vec<_>>(), vec![20, 8, 9]]);
+        // Where the engine picks the programs, those with drafts to run are beside each other; the turns are the same.
+        let mixed = |first: u64| {
+            all(11, |i| StepEntry { stepped: if i == first { 1 } else { 2 }, ..if i % 4 == 1 { copy(i, 7, 0.98) } else { slot(i, &HARD, &HARD) } })
+        };
+        assert_eq!(cut(&planned(&mixed(9), 8, 3))[0], (vec![1, 5, 9], 7));
+        let p = cut(&planned(&mixed(4), 8, 3));
+        assert_eq!((p[0].1, p[0].0.contains(&4), p[1].clone()), (0, true, (vec![1, 5, 9], 7)), "{p:?}");
     }
 
     #[test]
     fn slots_that_need_different_programs_do_not_share_one() {
-        let other = |id, class| StepEntry { class, ..entry(id, 2, 2) };
+        let other = |id, class| StepEntry { class, ..own(id, 2, 2) };
         let full = StepClass { room: false, ..SCREENED };
         let host = StepClass { host: true, screened: false, ..SCREENED };
         let plain = StepClass { speculates: false, ..SCREENED };
-        let p = planned(&[entry(0, 2, 2), other(1, full), other(2, host), entry(3, 1, 2), other(4, plain)], 8, 8);
-        let ids: Vec<Vec<u64>> = p.iter().map(|p| p.ids.iter().map(|i| i.0).collect()).collect();
-        assert_eq!(ids, [vec![0, 3], vec![1], vec![2], vec![4]]);
-        assert_eq!((p[1].k, p[1].drafter), (0, Drafter::Track), "no room for a window: one row, and the drafter keeps its context");
-        assert_eq!(p[3].drafter, Drafter::Off);
+        for fixed in [true, false] {
+            // What a slot without room can run is one row.
+            let cramped = StepEntry { class: full, ..own(1, 0, 0) };
+            let e = [own(0, 2, 2), cramped, other(2, host), own(3, 1, 2), other(4, plain)].map(|e| StepEntry { fixed, ..e });
+            let p = planned(&e, 8, 8);
+            assert_eq!(cut(&p).into_iter().map(|(ids, _)| ids).collect::<Vec<_>>(), [vec![0, 3], vec![1], vec![2], vec![4]]);
+            assert_eq!((p[1].k, p[1].drafter), (0, Drafter::Track), "no room for a window: one row, and the drafter keeps its context");
+            assert_eq!(p[3].drafter, Drafter::Off);
+        }
     }
-
-    const USUAL: [f32; 2] = [0.71, 0.40];
 
     #[test]
     fn the_engine_picks_what_pays_for_the_slots_of_a_program() {
-        let plan = |right: &[[f32; 2]]| {
-            let e: Vec<StepEntry> = right.iter().enumerate().map(|(i, &r)| free(i as u64, 2, 2, r)).collect();
-            let p = &planned(&e, 8, 3)[0];
-            assert!(p.drafts.iter().all(|&d| d == p.k), "every slot has two drafts at hand");
-            (p.k, p.drafter)
+        let plan = |right: &[[f64; 2]]| {
+            let e: Vec<StepEntry> = right.iter().enumerate().map(|(i, r)| slot(i as u64, r, r)).collect();
+            let p = planned(&e, 8, 3);
+            assert!(p.iter().all(|p| p.drafts.iter().all(|&d| d == p.k)), "every slot has two drafts at hand");
+            p.iter().map(|p| (p.entries(), p.k, p.drafter.drafts())).collect::<Vec<_>>()
         };
-        // With the usual drafts it makes what the fixed rule does. In a program over five slots a second
-        // draft is not worth making, but one that is there is worth its row.
-        assert_eq!([1, 3, 5, 8].map(|n| plan(&vec![USUAL; n])), [(2, 2), (2, 2), (2, 1), (1, 1)].map(|(k, make)| (k, Drafter::Draft(make))));
+        // With the usual drafts it makes what the fixed rule does. Two that are there already pay for five slots.
+        assert_eq!([1, 3, 5, 8].map(|n| plan(&vec![USUAL; n])), [(1, 2, 2), (3, 2, 2), (5, 2, 1), (8, 1, 1)].map(|p| vec![p]));
         // Slots for whom the drafter is nearly always right, and slots for whom it seldom is.
-        let (easy, hard) = ([0.95, 0.90], [0.20, 0.05]);
-        assert_eq!((plan(&[easy; 8]), plan(&[hard; 8])), ((2, Drafter::Draft(2)), (0, Drafter::Track)));
+        assert_eq!((plan(&[EASY; 8]), plan(&[HARD; 8])), (vec![(8, 2, 2)], vec![(8, 0, 0)]));
         // It is the sum over the slots of a program that counts.
-        assert_eq!(plan(&[easy, easy, easy, easy, easy, easy, USUAL, USUAL]).0, 2);
-        assert_eq!(plan(&[easy, easy, easy, hard, hard, hard, hard, hard]).0, 1);
-        // And how it is packed: two programs of four, each by what its slots are like.
-        let mixed: Vec<StepEntry> = (0..8).map(|i| free(i, 2, 2, if i < 4 { easy } else { hard })).collect();
-        assert_eq!(planned(&mixed, 4, 3).iter().map(|p| p.k).collect::<Vec<_>>(), [2, 0]);
+        assert_eq!(plan(&[EASY, EASY, EASY, EASY, EASY, EASY, USUAL, USUAL]), [(8, 2, 2)]);
+        // Of the second draft that is made for three of eight only the next plan can say that it has no row.
+        assert_eq!(plan(&[EASY, EASY, EASY, HARD, HARD, HARD, HARD, HARD]), [(8, 1, 2)]);
+        // And how it is packed: of slots that cannot all share a program, those that are alike do.
+        let mixed = all(8, |i| if i % 2 == 0 { slot(i, &EASY, &EASY) } else { slot(i, &HARD, &HARD) });
+        assert_eq!(cut(&planned(&mixed, 4, 3)), [(vec![0, 2, 4, 6], 2), (vec![1, 3, 5, 7], 0)]);
+    }
+
+    #[test]
+    fn a_draft_that_pays_alone_need_not_pay_beside_others() {
+        let new = |i| slot(i, &USUAL, &USUAL);
+        let plan = |copies: u64, others: u64| cut(&planned(&all(copies + others, |i| if i < copies { copy(i, 7, 0.97) } else { new(i) }), 8, 3));
+        // A copy runs to the end of the window, alone or among its like: three of them fill a program that way.
+        assert_eq!([plan(1, 0), plan(3, 0)], [vec![(vec![0], 7)], vec![(vec![0, 1, 2], 7)]]);
+        // Beside others its depth costs a row of each: no more than pay for them too.
+        let (ids, k) = plan(1, 7).swap_remove(0);
+        assert!(ids == (0..8).collect::<Vec<_>>() && k <= 2, "{ids:?} {k}");
+        // Another program for three that copy would cost all of them a pass over the weights. Where there has to be
+        // another one, it is theirs.
+        assert_eq!((plan(3, 5), plan(3, 8)), (vec![((0..8).collect(), 2)], vec![(vec![0, 1, 2], 7), ((3..11).collect(), 1)]));
+    }
+
+    /// Random numbers from a seed: SplitMix64.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+        /// A slot with drafts of any kind: most are short of certain.
+        fn slot(&mut self, id: u64, classes: u64) -> StepEntry {
+            let class = StepClass { screened: self.below(classes) == 0, speculates: self.below(4 * classes) < 4, ..SCREENED };
+            let (drafts, copies) = (self.below(MAX_DRAFTS as u64 + 1) as usize, self.below(2) == 0);
+            let sure = self.unit();
+            let mut right = |n: usize| {
+                let mut path = 1.0;
+                let mut next = || {
+                    path *= 1.0 - (1.0 - sure) * self.unit();
+                    path
+                };
+                (0..n).map(|_| next()).collect::<Vec<f64>>()
+            };
+            let (at_hand, next) = (right(if copies { drafts } else { drafts.min(2) }), right(2));
+            let e = StepEntry { class, stepped: self.below(4), ..slot(id, &at_hand, &next[..if class.speculates { 2 } else { 0 }]) };
+            if copies {
+                written(e)
+            } else {
+                e
+            }
+        }
+    }
+
+    /// Work and ms of every way to put `left` into programs of up to `most` slots.
+    fn every_plan(s: &Search<'_>, most: usize, left: &[usize], done: (f64, f64), each: &mut impl FnMut(f64, f64)) {
+        let Some((&first, rest)) = left.split_first() else { return each(done.0, done.1) };
+        // The first slot's program: with any of the others.
+        for with in 0..1u32 << rest.len() {
+            let (mine, others): (Vec<_>, Vec<_>) = rest.iter().enumerate().partition(|(i, _)| with >> i & 1 == 1);
+            let of = |slots: Vec<(usize, &usize)>| slots.into_iter().map(|(_, &j)| j).collect::<Vec<_>>();
+            let (group, others) = ([vec![first], of(mine)].concat(), of(others));
+            let class = |j: usize| s.slots[s.order[j]].class;
+            if group.len() > most || group.iter().any(|&j| class(j) != class(first)) {
+                continue;
+            }
+            for k in 0..=s.rule.deepest(group.len()) {
+                let work: f64 = group.iter().map(|&j| s.work(j..j + 1, k)).sum();
+                every_plan(s, most, &others, (done.0 + work, done.1 + ms(s.rule, group.len(), k, class(first).speculates)), each);
+            }
+        }
+    }
+
+    #[test]
+    fn hardly_another_plan_gets_more_done_per_ms() {
+        let mut rng = Rng(77);
+        // The last costs make another pass over the weights free, so that slots of one class part.
+        let free_pass = CostLine { pass_ms: 0.0, batch_ms: 0.0, ..CostLine::default() }.costs().unwrap();
+        for (costs, parts) in [(StepCosts::default(), 0), (CostLine::default().costs().unwrap(), 0), (free_pass, 15)] {
+            for rows in [40, 24, 11] {
+                let rule = KRule { rows, costs: costs.clone(), ..rule(3, 0) };
+                let (mut parted, mut short, trials) = (0, 0.0, 300);
+                for trial in 0..trials {
+                    let slots: Vec<StepEntry> = (0..1 + rng.below(5)).map(|i| rng.slot(i, 1 + trial % 2)).collect();
+                    let s = Search::new(&slots, 5, &rule);
+                    let groups = s.best();
+                    let speculates = |g: &Group| slots[s.order[g.of.start]].class.speculates;
+                    let work: f64 = groups.iter().map(|g| s.work(g.of.clone(), g.k)).sum();
+                    let time: f64 = groups.iter().map(|g| ms(&rule, g.of.len(), g.k, speculates(g))).sum();
+                    let mut best = 0.0f64;
+                    every_plan(&s, 5, &(0..slots.len()).collect::<Vec<_>>(), (0.0, 0.0), &mut |work, ms| best = best.max(work / ms));
+                    // The order that slots part in is a guess.
+                    let of = work / time / best;
+                    assert!(of <= 1.0 + 1e-9 && of > 0.96, "trial {trial}: {of} of the best plan");
+                    short += 1.0 - of;
+                    parted += usize::from(groups.len() > s.classes.len());
+                }
+                assert!(short < 1e-3 * trials as f64, "{rows} rows: {short} plans' worth is lost in {trials}");
+                assert!(parted >= parts, "{rows} rows: {parted} of {trials} part by choice");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plan_has_every_slot_once_and_no_window_it_cannot_run() {
+        let mut rng = Rng(5);
+        let mut parted = 0;
+        for trial in 0..2_000 {
+            let slots: Vec<StepEntry> = (0..rng.below(17)).map(|i| StepEntry { fixed: rng.below(3) == 0, ..rng.slot(i, 2) }).collect();
+            let (max_entries, rows) = (1 + rng.below(16) as usize, 1 + rng.below(40) as usize);
+            let plans = plan_steps(&slots, max_entries, &KRule { rows, ..rule(3, trial) });
+            let mut seen: Vec<u64> = plans.iter().flat_map(|p| p.ids.iter().map(|id| id.0)).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..slots.len() as u64).collect::<Vec<_>>(), "trial {trial}");
+            for p in &plans {
+                let of: Vec<&StepEntry> = p.ids.iter().map(|id| &slots[id.0 as usize]).collect();
+                assert!(p.entries() <= max_entries && p.entries() * p.window() <= rows.max(1) && p.ids.windows(2).all(|w| w[0].0 < w[1].0));
+                assert!(of.iter().zip(&p.drafts).all(|(e, &d)| e.class == p.class && d <= p.k && d as usize == e.windows[p.k as usize].drafts));
+                // No row that nobody uses, and no drafts that nobody may have.
+                assert_eq!(p.drafts.iter().max(), Some(&p.k), "trial {trial}: {p:?}");
+                let most = of.iter().map(|e| e.next.iter().filter(|p| **p > 0.0).count()).max().unwrap();
+                assert!(p.drafter.drafts() as usize <= most && (p.drafter == Drafter::Off) == !p.class.speculates, "trial {trial}: {p:?}");
+            }
+            // The first program is that of the slot that has waited longest, and so on.
+            let waited: Vec<(u64, u64)> = plans.iter().map(|p| p.ids.iter().map(|id| (slots[id.0 as usize].stepped, id.0)).min().unwrap()).collect();
+            assert!(waited.windows(2).all(|w| w[0] < w[1]), "trial {trial}: {waited:?}");
+            parted += usize::from(plans.len() > 1);
+        }
+        assert!(parted > 500, "{parted}");
     }
 
     #[test]
     fn slots_that_cannot_use_a_draft_do_not_pay_for_one() {
         // Eight slots of which one has two drafts at hand: they are not worth a row in every window.
-        let e: Vec<StepEntry> = (0..8).map(|i| free(i, if i == 3 { 2 } else { 0 }, 2, USUAL)).collect();
-        let p = &planned(&e, 8, 3)[0];
+        let p = &planned(&all(8, |i| slot(i, if i == 3 { &USUAL } else { &[] }, &USUAL)), 8, 3)[0];
         assert_eq!((p.k, &p.drafts[..], p.drafter), (0, &[0; 8][..], Drafter::Draft(1)));
         // Seven that emit their last token now leave the drafts of the next step to one: a program over
         // eight slots makes none for it alone.
-        let e: Vec<StepEntry> = (0..8).map(|i| if i == 0 { free(i, 2, 2, USUAL) } else { free(i, 0, 0, USUAL) }).collect();
-        let p = &planned(&e, 8, 3)[0];
+        let p = &planned(&all(8, |i| if i == 0 { slot(i, &USUAL, &USUAL) } else { slot(i, &[], &[]) }), 8, 3)[0];
         assert_eq!((p.k, p.drafter), (0, Drafter::Track));
         // Alone it has two, or as many as it has a use for.
         let alone = |at_hand, next| {
-            let p = &planned(&[free(0, at_hand, next, USUAL)], 8, 3)[0];
+            let p = &planned(&[slot(0, &USUAL[..at_hand], &USUAL[..next])], 8, 3)[0];
             (p.k, p.drafter.drafts())
         };
         assert_eq!([alone(0, 0), alone(1, 0), alone(2, 1), alone(2, 2)], [(0, 0), (1, 0), (2, 1), (2, 2)]);
-        // No room for a window: one row, and no drafts.
-        let full = StepEntry { class: StepClass { room: false, ..SCREENED }, ..free(0, 2, 2, USUAL) };
-        assert_eq!((planned(&[full], 8, 3)[0].k, planned(&[full], 8, 3)[0].drafter), (0, Drafter::Track));
+    }
+
+    #[test]
+    fn a_program_of_copies_leaves_the_drafts_until_it_is_known_who_needs_them() {
+        let drafter = |e: &[StepEntry]| planned(e, 8, 3).iter().map(|p| p.drafter).collect::<Vec<_>>();
+        assert_eq!(drafter(&all(3, |i| copy(i, 7, 0.9))), [Drafter::Track]);
+        // One that has none for the step needs some for the next one, and then all have them.
+        assert!(drafter(&[copy(0, 7, 0.9), slot(1, &[], &USUAL)]).iter().all(|d| d.drafts() > 0));
+        // The same for requests that name their K.
+        let own_copy = |i| StepEntry { fixed: true, ..copy(i, 2, 0.9) };
+        assert_eq!((drafter(&all(3, own_copy)), drafter(&[own_copy(0), own(1, 0, 2)])), (vec![Drafter::Track], vec![Drafter::Draft(2)]));
     }
 
     #[test]
     fn a_slot_with_a_k_of_its_own_has_it_beside_the_others() {
-        let hard = [0.20, 0.05];
         // Its two rows run in every window, so the others verify what they have, and get two drafts.
-        let e: Vec<StepEntry> = (0..8).map(|i| if i == 5 { entry(5, 2, 2) } else { free(i, i as u8 % 3, 2, hard) }).collect();
-        let p = &planned(&e, 8, 8)[0];
+        let p = &planned(&all(8, |i| if i == 5 { own(5, 2, 2) } else { slot(i, &HARD[..i as usize % 3], &HARD) }), 8, 8)[0];
         assert_eq!((p.k, &p.drafts[..], p.drafter), (2, &[0, 1, 2, 0, 1, 2, 0, 1][..], Drafter::Draft(2)));
         // K = 0 is a K of its own, too, and holds nobody back. A draft beside it costs two rows, though: a
         // second one that would pay for a lone slot does not.
         let beside = |e: &[StepEntry]| planned(e, 8, 3)[0].drafts.to_vec();
-        let other = free(1, 2, 2, [0.71, 0.30]);
-        assert_eq!((beside(&[other]), beside(&[entry(0, 0, 0), other])), (vec![2], vec![0, 1]));
+        let other = slot(1, &[0.71, 0.33], &USUAL);
+        assert_eq!((beside(&[other]), beside(&[own(0, 0, 0), other])), (vec![2], vec![0, 1]));
     }
 
     #[test]
     fn now_and_then_a_program_makes_a_draft_more_than_pays() {
-        let drafts = |right, programs| {
-            let e: Vec<StepEntry> = (0..8).map(|i| free(i, 2, 2, right)).collect();
-            let p = &plan_steps(&e, 8, &rule(3, programs))[0];
+        let drafts = |right: [f64; 2], programs| {
+            let p = &plan_steps(&all(8, |i| slot(i, &right, &right)), 8, &rule(3, programs))[0];
             (p.k, p.drafter)
         };
-        let (hard, easy) = ([0.20, 0.05], [0.95, 0.90]);
         // The seventeenth program: nobody verifies more for it.
-        assert_eq!((drafts(hard, 15), drafts(hard, 16), drafts(hard, 17)), ((0, Drafter::Track), (0, Drafter::Draft(1)), (0, Drafter::Track)));
+        assert_eq!((drafts(HARD, 15), drafts(HARD, 16), drafts(HARD, 17)), ((0, Drafter::Track), (0, Drafter::Draft(1)), (0, Drafter::Track)));
         assert_eq!((drafts(USUAL, 15), drafts(USUAL, 16)), ((1, Drafter::Draft(1)), (1, Drafter::Draft(2))));
-        assert_eq!(drafts(easy, 16), (2, Drafter::Draft(2)), "not more than the most");
+        assert_eq!(drafts(EASY, 16), (2, Drafter::Draft(2)), "not more than the most");
         // A program whose slots all have a K of their own does not.
-        let e: Vec<StepEntry> = (0..8).map(|i| entry(i, 1, 2)).collect();
-        assert_eq!(plan_steps(&e, 8, &rule(3, 16))[0].drafter, Drafter::Draft(1));
+        assert_eq!(plan_steps(&all(8, |i| own(i, 1, 2)), 8, &rule(3, 16))[0].drafter, Drafter::Draft(1));
     }
 }

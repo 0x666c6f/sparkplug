@@ -13,10 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::backend::{Backend, Dev, ExpertRing, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_HEAD_FULL};
+use sparkplug_core::backend::{
+    Backend, Dev, ExpertRing, KernelCall, SpkEmbedGatherArgs, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_HEAD_FULL, SPK_SV_VERIFY,
+};
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Constraint, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig,
-    HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy, MtpWindow, Precapture, Predicted, RouterConfig, Timings, Usage,
+    HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy, Precapture, Predicted, Proposal, RouterConfig, Timings, Usage, MAX_PROPOSALS,
 };
 use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
@@ -348,6 +350,12 @@ pub fn decode_start() -> CallFilter {
     Box::new(|c: &KernelCall<'_>| matches!(c, KernelCall::EmbedGather(a) if a.ids == 0))
 }
 
+/// Whether the rows are for the trunk, of a prefill pass or a step: the drafter's launches read ids and write
+/// plain rows.
+pub fn runs_trunk(a: &SpkEmbedGatherArgs) -> bool {
+    a.ids == 0 || a.streams != 0
+}
+
 /// The entries of a decode step's program, if `call` is its first launch.
 pub fn step_entries(call: &KernelCall<'_>) -> Option<u32> {
     match call {
@@ -386,6 +394,10 @@ struct ScriptState {
     views: HashMap<SlotId, SpkSlotView>,
     /// Drafts rewritten, by kind `[right, wrong]`.
     rewritten: [u64; 2],
+    /// The trunk ran, and nothing has verified its rows yet.
+    trunk_ran: bool,
+    /// The slots of each program that made drafts behind a step.
+    on_demand: Vec<usize>,
 }
 
 impl ScriptState {
@@ -441,6 +453,11 @@ impl DraftScript {
         (s.rewritten[0], s.rewritten[1])
     }
 
+    /// How many slots each program had that made drafts behind a step: it verifies the step's windows again.
+    pub fn on_demand(&self) -> Vec<usize> {
+        self.0.lock().unwrap().on_demand.clone()
+    }
+
     /// The address of the step control block, once a program has sampled.
     pub fn ctl_addr(&self) -> Dev {
         self.0.lock().unwrap().ctl
@@ -461,11 +478,15 @@ impl DraftScript {
         Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| {
             let mut st = state.lock().unwrap();
             match call {
+                KernelCall::EmbedGather(a) if runs_trunk(a) => st.trunk_ran = true,
                 KernelCall::SampleVerify(a) => {
                     st.ctl = a.ctl;
-                    let slot = st.slot;
-                    let entries = if slot == 0 { 0 } else { a.rows.checked_div(a.entry_rows).unwrap_or(1) } as u64;
-                    for e in 0..entries {
+                    let (slot, entries) = (st.slot, a.rows.checked_div(a.entry_rows).unwrap_or(1) as u64);
+                    // A program that drafts samples and verifies in two launches.
+                    if a.ops & SPK_SV_VERIFY != 0 && !std::mem::take(&mut st.trunk_ran) {
+                        st.on_demand.push(entries as usize);
+                    }
+                    for e in 0..if slot == 0 { 0 } else { entries } {
                         let (mut c, mut v) = ([0u8; SpkStepCtl::BYTES], [0u8; SpkSlotView::BYTES]);
                         backend.read(a.ctl + e * SpkStepCtl::BYTES as u64, &mut c).unwrap();
                         backend.read(slot + e * SpkSlotView::BYTES as u64, &mut v).unwrap();
@@ -584,22 +605,21 @@ impl Rig {
     }
 }
 
-/// What a [`Directed`] host drafter decides. Each list is cycled over the steps of a request.
+/// What a [`Directed`] host drafter proposes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HostPlan {
-    /// Its proposals `(drafts, right)`: so many drafts, as far as there is room, of which the first
-    /// `right` are the tokens the request emits at K = 0 and the others are not.
+    /// Its proposals `(drafts, right)`, one for each step, and again from the first: so many drafts, as far
+    /// as there is room, of which the first `right` are the tokens the request emits at K = 0 and the others
+    /// are not.
     pub windows: &'static [(usize, usize)],
-    /// The drafts the MTP drafter makes in a step without a proposal, and behind a step with one.
-    pub in_step: &'static [u8],
-    pub behind: &'static [u8],
-    /// How likely it says each draft of a proposal is, behind the ones before it.
+    /// How likely it says each draft is right behind the ones before it. `None`: it cannot tell.
     pub sure: Option<f32>,
 }
 
-/// Proposals alone: the MTP drafter runs as it does without a host drafter.
+/// Proposals that are certain, whatever becomes of them: a window holds them unless there are more MTP
+/// drafts for it.
 pub const fn proposals(windows: &'static [(usize, usize)]) -> HostPlan {
-    HostPlan { windows, in_step: &[u8::MAX], behind: &[0], sure: None }
+    HostPlan { windows, sure: Some(1.0) }
 }
 
 /// What the engine asked and told a [`Directed`] drafter.
@@ -607,30 +627,16 @@ pub const fn proposals(windows: &'static [(usize, usize)]) -> HostPlan {
 pub enum Call {
     Begin,
     Extend(Vec<TokenId>),
-    /// Before a step: the MTP window it was offered (its drafts and the most of the next), the room,
-    /// and how many drafts it proposed.
+    /// Before a step, or behind the one before: the room there is, and how many drafts it proposed.
     Propose {
-        mtp: Option<(Vec<TokenId>, u8)>,
         room: usize,
         proposed: usize,
     },
+    /// After a step that ran drafts of its.
     Observe {
         drafted: usize,
         accepted: usize,
         refused: bool,
-    },
-    ObserveMtp {
-        drafted: usize,
-        accepted: usize,
-        refused: bool,
-    },
-    InStep {
-        most: u8,
-        asked: u8,
-    },
-    Behind {
-        most: u8,
-        asked: u8,
     },
 }
 
@@ -657,16 +663,6 @@ impl CallLog {
     pub fn observed(&self) -> (u64, u64) {
         self.sum(|c| if let Call::Observe { drafted, accepted, .. } = c { (*drafted as u64, *accepted as u64) } else { (0, 0) })
     }
-
-    /// MTP drafts that ran, and those kept.
-    pub fn observed_mtp(&self) -> (u64, u64) {
-        self.sum(|c| if let Call::ObserveMtp { drafted, accepted, .. } = c { (*drafted as u64, *accepted as u64) } else { (0, 0) })
-    }
-
-    /// The times MTP drafts were asked for behind a host window, and how many could be used.
-    pub fn on_demand(&self) -> (u64, u64) {
-        self.sum(|c| if let Call::Behind { most, asked: asked @ 1.. } = c { (1, *asked.min(most) as u64) } else { (0, 0) })
-    }
 }
 
 /// A host drafter that knows what its request will emit: it drafts right or wrong tokens as its plan
@@ -675,7 +671,7 @@ struct Directed {
     conversations: Arc<Vec<(Vec<TokenId>, HostPlan)>>,
     request: usize,
     at: usize,
-    turns: [usize; 3],
+    asked: usize,
     log: CallLog,
 }
 
@@ -683,21 +679,12 @@ impl Directed {
     fn note(&self, c: Call) {
         self.log.0.lock().unwrap().push((self.request, c));
     }
-
-    fn plan(&self) -> HostPlan {
-        self.conversations[self.request].1
-    }
-
-    fn turn<T: Copy>(&mut self, which: usize, of: &[T]) -> T {
-        self.turns[which] += 1;
-        of[(self.turns[which] - 1) % of.len()]
-    }
 }
 
 impl HostDrafter for Directed {
     fn begin(&mut self, prompt: &[TokenId]) {
         self.request = self.conversations.iter().position(|(c, _)| c.starts_with(prompt)).expect("a prompt of one of the conversations");
-        (self.at, self.turns) = (prompt.len(), [0; 3]);
+        (self.at, self.asked) = (prompt.len(), 0);
         self.note(Call::Begin);
     }
     fn extend(&mut self, emitted: &[TokenId]) {
@@ -707,42 +694,23 @@ impl HostDrafter for Directed {
         self.note(Call::Extend(emitted.to_vec()));
     }
     fn propose(&mut self, _: &mut [TokenId]) -> usize {
-        panic!("the engine asks with the MTP window beside")
+        panic!("the engine asks for all there is")
     }
-    fn propose_beside(&mut self, mtp: Option<MtpWindow<'_>>, out: &mut [TokenId]) -> usize {
-        let (drafts, right) = self.turn(0, self.plan().windows);
-        let ahead = &self.conversations[self.request].0[self.at..];
-        let n = drafts.min(out.len()).min(ahead.len());
-        for (j, (o, &t)) in out[..n].iter_mut().zip(ahead).enumerate() {
+    fn proposals(&mut self, most: usize, out: &mut [Proposal; MAX_PROPOSALS]) -> usize {
+        let (conversation, plan) = &self.conversations[self.request];
+        let (drafts, right) = plan.windows[self.asked % plan.windows.len()];
+        let ahead = &conversation[self.at..];
+        let n = drafts.min(most).min(ahead.len());
+        out[0] = Proposal { drafts: n, given: plan.sure.map(|p| [p; 7]), ..Default::default() };
+        for (j, (o, &t)) in out[0].tokens[..n].iter_mut().zip(ahead).enumerate() {
             *o = if j < right { t } else { (t + 1) % 512 };
         }
-        self.note(Call::Propose { mtp: mtp.map(|m| (m.drafts.to_vec(), m.most)), room: out.len(), proposed: n });
-        n
-    }
-    fn chances(&mut self, out: &mut [f32]) -> bool {
-        let Some(sure) = self.plan().sure else { return false };
-        out.iter_mut().fold(1.0, |before, c| {
-            *c = before * sure;
-            *c
-        });
-        true
+        self.asked += 1;
+        self.note(Call::Propose { room: most, proposed: n });
+        (n > 0) as usize
     }
     fn observe(&mut self, drafted: usize, accepted: usize, refused: bool) {
         self.note(Call::Observe { drafted, accepted, refused });
-    }
-    fn mtp_drafts(&mut self, most: u8) -> u8 {
-        // More than `most` now and then: the engine holds it to what the next step can verify.
-        let asked = self.turn(1, self.plan().in_step);
-        self.note(Call::InStep { most, asked });
-        asked
-    }
-    fn mtp_on_demand(&mut self, most: u8) -> u8 {
-        let asked = self.turn(2, self.plan().behind);
-        self.note(Call::Behind { most, asked });
-        asked
-    }
-    fn observe_mtp(&mut self, drafted: usize, accepted: usize, refused: bool) {
-        self.note(Call::ObserveMtp { drafted, accepted, refused });
     }
 }
 
@@ -756,28 +724,27 @@ pub fn directed(conversations: &[Vec<TokenId>], plan: HostPlan) -> (HostDrafterF
 pub fn directed_each(conversations: Vec<(Vec<TokenId>, HostPlan)>) -> (HostDrafterFactory, CallLog) {
     let (log, conversations) = (CallLog::default(), Arc::new(conversations));
     let l = log.clone();
-    let new = move || Box::new(Directed { conversations: conversations.clone(), request: 0, at: 0, turns: [0; 3], log: l.clone() }) as Box<dyn HostDrafter>;
+    let new = move || Box::new(Directed { conversations: conversations.clone(), request: 0, at: 0, asked: 0, log: l.clone() }) as Box<dyn HostDrafter>;
     (Arc::new(new), log)
 }
 
 /// Goes on as the text did after the last place that had the same two tokens: a lookup drafter at its
-/// simplest. The text is a document, the prompt and what was emitted; the drafter allocates nothing for
-/// as much as fits into 4,096 tokens. Behind its windows it asks for `behind` MTP drafts.
+/// simplest, which cannot tell how likely it is right. The text is a document, the prompt and what was
+/// emitted; the drafter allocates nothing for as much as fits into 4,096 tokens.
 pub struct Copying {
     doc: usize,
     text: Vec<TokenId>,
-    behind: u8,
 }
 
 impl Copying {
-    pub fn new(doc: &[TokenId], behind: u8) -> Copying {
+    pub fn new(doc: &[TokenId]) -> Copying {
         let mut text = Vec::with_capacity(4_096.max(doc.len()));
         text.extend_from_slice(doc);
-        Copying { doc: doc.len(), text, behind }
+        Copying { doc: doc.len(), text }
     }
 
-    pub fn factory(doc: Vec<TokenId>, behind: u8) -> HostDrafterFactory {
-        Arc::new(move || Box::new(Copying::new(&doc, behind)))
+    pub fn factory(doc: Vec<TokenId>) -> HostDrafterFactory {
+        Arc::new(move || Box::new(Copying::new(&doc)))
     }
 }
 
@@ -799,9 +766,6 @@ impl HostDrafter for Copying {
     fn observe(&mut self, drafted: usize, accepted: usize, refused: bool) {
         // A stop token may have ended the step before the next draft was looked at.
         assert!(drafted > 0 && accepted <= drafted && (accepted < drafted || !refused));
-    }
-    fn mtp_on_demand(&mut self, most: u8) -> u8 {
-        self.behind.min(most)
     }
 }
 
@@ -829,26 +793,11 @@ impl<D: HostDrafter> HostDrafter for Quoting<D> {
     fn propose(&mut self, out: &mut [TokenId]) -> usize {
         self.inner.propose(out)
     }
-    fn chances(&mut self, out: &mut [f32]) -> bool {
-        self.inner.chances(out)
-    }
-    fn from_prediction(&self) -> bool {
-        self.inner.from_prediction()
-    }
-    fn propose_beside(&mut self, mtp: Option<MtpWindow<'_>>, out: &mut [TokenId]) -> usize {
-        self.inner.propose_beside(mtp, out)
+    fn proposals(&mut self, most: usize, out: &mut [Proposal; MAX_PROPOSALS]) -> usize {
+        self.inner.proposals(most, out)
     }
     fn observe(&mut self, drafted: usize, accepted: usize, refused: bool) {
         self.inner.observe(drafted, accepted, refused);
-    }
-    fn mtp_drafts(&mut self, most: u8) -> u8 {
-        self.inner.mtp_drafts(most)
-    }
-    fn mtp_on_demand(&mut self, most: u8) -> u8 {
-        self.inner.mtp_on_demand(most)
-    }
-    fn observe_mtp(&mut self, drafted: usize, accepted: usize, refused: bool) {
-        self.inner.observe_mtp(drafted, accepted, refused);
     }
 }
 

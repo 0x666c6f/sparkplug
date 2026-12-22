@@ -33,8 +33,8 @@ pub struct EngineStats {
     /// themselves: nearly all are kept, which says nothing of the drafters.
     pub forced_drafted: u64,
     pub forced_accepted: u64,
-    /// Programs that made MTP drafts behind a step of host drafts
-    /// ([`HostDrafter::mtp_on_demand`](super::HostDrafter::mtp_on_demand)).
+    /// Programs that made MTP drafts behind a step whose windows were all copies, for the slots that then
+    /// had nothing better for the next one.
     pub mtp_on_demand: u64,
     /// Step programs captured as graphs (one per shape that ran), and step programs run as the
     /// replay of one; the others ran launch by launch. `graph_capture_us` is the time the captures

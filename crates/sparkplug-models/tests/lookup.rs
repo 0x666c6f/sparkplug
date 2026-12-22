@@ -94,13 +94,13 @@ fn h2_a_drafter_that_copies_emits_the_tokens_of_k0() {
             let prompt = long_prompt(&base, len);
             let want = base.greedy(&prompt, 60);
             let doc = want.iter().enumerate().map(|(i, &t)| if i % 9 == 8 { (t + 1) % 512 } else { t }).collect();
-            let r = rig_with(RigOptions { recipe, host: Some(Copying::factory(doc, 0)), ..Default::default() });
+            let r = rig_with(RigOptions { recipe, host: Some(Copying::factory(doc)), ..Default::default() });
             let ev = r.run(GenerateRequest::greedy(prompt.clone(), 60));
             assert_eq!(emitted_tokens(&ev), want, "recipe {recipe:?}, prompt of {len}");
             let s = r.engine.stats();
             assert!(s.host_accepted > 15 && s.host_drafted > s.host_accepted, "recipe {recipe:?}, prompt of {len}: {s:?}");
             // Its own output is all it can match.
-            let r = rig_with(RigOptions { recipe, host: Some(Copying::factory(vec![], 0)), ..Default::default() });
+            let r = rig_with(RigOptions { recipe, host: Some(Copying::factory(vec![])), ..Default::default() });
             assert_eq!(r.greedy(&prompt, 60), want, "recipe {recipe:?}, prompt of {len}, no document");
         }
     }
@@ -379,9 +379,9 @@ fn h13_the_architecture_bounds_the_host_windows() {
 /// hears of the drafts that ran, and of every token.
 #[test]
 fn h15_host_drafts_run_where_they_pay() {
-    let (requests, want, whole) = conversations(8, 40);
+    let (requests, want, whole) = conversations(8, 64);
     // Nearly certain, a guess, and hopeless: the drafts each step of a lone slot and of eight has.
-    for (sure, alone, together) in [(0.97, 2, 2), (0.3, 2, 0), (0.05, 0, 0)] {
+    for (sure, alone, together) in [(0.97, 2, 2), (0.2, 1, 0), (0.02, 0, 0)] {
         for (n, drafts) in [(1, alone), (8, together)] {
             let on = Arc::new(AtomicBool::new(true));
             let (host, log) = directed(&whole, HostPlan { sure: Some(sure), ..proposals(ALL_RIGHT) });
@@ -397,10 +397,11 @@ fn h15_host_drafts_run_where_they_pay() {
             for (i, g) in start_together(&r, &on, &requests[..n]).into_iter().enumerate() {
                 let ev = g.collect_blocking();
                 assert_eq!(emitted_tokens(&ev), want[i], "request {i} of {n}, {sure} sure");
-                // The first ones ran while the others were read, and the last ones have little left to draft.
+                // The MTP drafter of this model is always wrong, and is taken for the better one until that shows. The
+                // last steps have little left to draft.
                 let steps = token_events(&ev);
-                let whole_windows = steps[4..steps.len() - 2].iter().filter(|&&k| k == 1 + drafts).count();
-                assert!(whole_windows + 2 >= steps.len() - 6, "request {i} of {n}, {sure} sure: {steps:?}");
+                let settled = &steps[steps.len() - 14..steps.len() - 2];
+                assert!(settled.iter().all(|&k| k == 1 + drafts), "request {i} of {n}, {sure} sure: {steps:?}");
                 let told: Vec<TokenId> = log.of(i).into_iter().filter_map(|c| if let Call::Extend(t) = c { Some(t) } else { None }).flatten().collect();
                 assert_eq!(told, want[i]);
             }
@@ -435,7 +436,7 @@ fn c5_certain_text_is_drafted_and_a_refused_draft_leaves_no_trace() {
     ];
     let guessed = [(short, None, None), (long, None, None), (long, Some(1), None), (long, Some(4), None)];
     for (window, k, steps) in certain.into_iter().chain(guessed) {
-        for host in [None, Some(Copying::factory(want.clone(), 0))] {
+        for host in [None, Some(Copying::factory(want.clone()))] {
             let script = DraftScript::default();
             let at = format!("{window:?}, K = {k:?}, certain {}, a host drafter {}", steps.is_some(), host.is_some());
             let copies = host.is_some();
@@ -445,8 +446,9 @@ fn c5_certain_text_is_drafted_and_a_refused_draft_leaves_no_trace() {
             assert_eq!((emitted_tokens(&ev), finish_reason(&ev), mode_of(&ev)), (want.clone(), Some(FinishReason::Stop), Mode::Speculative), "{at}");
             let s = r.engine.stats();
             match &steps {
-                // The drafter copies the whole text.
-                _ if copies => assert!(s.host_accepted > 10 && s.forced_accepted <= s.forced_drafted, "{at}: {s:?}"),
+                // The drafter copies the whole text, but it cannot tell how sure it is: what the constraint guesses counts
+                // for more.
+                _ if copies => assert!(s.host_accepted > 5 && s.forced_accepted <= s.forced_drafted, "{at}: {s:?}"),
                 Some(steps) => assert_eq!((&token_events(&ev), s.forced_accepted), (steps, s.forced_drafted), "{at}"),
                 None => assert!(s.forced_accepted > 10 && s.forced_drafted > s.forced_accepted + 5, "{at}: {s:?}"),
             }

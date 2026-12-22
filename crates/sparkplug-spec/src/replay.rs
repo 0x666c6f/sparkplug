@@ -33,7 +33,7 @@ use crate::{Position, SpecError, TokenId, MAX_ROWS};
 mod batch;
 #[cfg(feature = "engine")]
 mod engine;
-pub use batch::{replay_batch, BatchReport, Request};
+pub use batch::{replay_batch, BatchReport, Request, Served};
 #[cfg(feature = "engine")]
 pub use engine::{replay_engine, Steps};
 

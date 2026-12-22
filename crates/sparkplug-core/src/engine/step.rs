@@ -5,9 +5,9 @@
 //! A round is one prefill pass, for a prompt that is not read yet, or a few short ones, and then one
 //! step of every request that decodes: continuous batching with chunked prefill interleaved with
 //! decode (ADR-003 revised). So every stream has as many steps as any other, however many programs a
-//! round takes, and waits for no more than one pass between two of them. The decoding slots run in
-//! as few step programs as their needs allow ([`plan_steps`]), each a program over up to
-//! `step_batch` entries — sixteen streams take two of eight: the windows
+//! round takes, and waits for no more than one pass between two of them. Which decoding slots share a
+//! step program, and how long its windows are, is [`plan_steps`]' to say: a program has up to
+//! `step_batch` entries, so sixteen streams take two of eight at least. The windows
 //! of all its slots go through the weights together, and every slot's state is reached through its
 //! own step control block and slot record, entry by entry behind the control addresses. A block is
 //! written only when the host changed it or another request was there, so a stable set of slots
@@ -35,9 +35,9 @@ use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry};
 use super::draft::window_ks;
 use super::fifo::{Next, Queued};
 use super::host::{numeric_fault, HostHead, Path};
-use super::k::{Drafts, KRule};
+use super::k::{KRule, Need};
 use super::prefill::Turns;
-use super::window::{Drafting, Kept};
+use super::window::Drafting;
 use super::*;
 use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PackedScales, ProgramOutputs, ScratchMap, StepPart, StepShape, WindowLimits};
 use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
@@ -757,7 +757,7 @@ impl Runner {
         Ok(())
     }
 
-    /// One step for every request that decodes, in as few programs as that takes. Returns whether
+    /// One step for every request that decodes, in the programs that get the most done. Returns whether
     /// there was one.
     fn step_streams(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<bool, EngineError> {
         let decoding: SmallVec<[StepEntry; 16]> = active.iter_mut().filter(|a| a.phase == Phase::Decode && a.heard()).map(|a| self.step_entry(a)).collect();
@@ -807,7 +807,7 @@ impl Runner {
 
     /// What the K of the next programs goes by.
     fn rule(&self) -> KRule {
-        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.clone().unwrap_or_default(), programs: self.programs, floor: 0.0, mtp: 0 }
+        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.clone().unwrap_or_default(), programs: self.programs }
     }
 
     /// Gives the request a host drafter, if the engine has them and the request takes what they draft. It
@@ -830,15 +830,9 @@ impl Runner {
         let host = a.sampler.site() == SamplerSite::Host;
         let room = self.room_to_speculate(a.ctl.position);
         let first = a.emitted.is_empty() && a.q.req.prediction.is_empty();
-        let (at_hand, written, next) = a.drafting.look(Self::tokens_left(a), room, first);
-        StepEntry {
-            id: a.q.id,
-            class: StepClass { host, screened: a.screened, speculates: a.speculates, room },
-            at_hand: Drafts { fixed: a.fixed_k, ..at_hand },
-            written,
-            next: Drafts { fixed: a.fixed_k, ..next },
-            stepped: a.stepped,
-        }
+        let (windows, next) = a.drafting.look(Self::tokens_left(a), room, first);
+        let class = StepClass { host, screened: a.screened, speculates: a.speculates, room };
+        StepEntry { id: a.q.id, class, windows, next, fixed: a.fixed_k, stepped: a.stepped }
     }
 
     fn budget_left(&self, a: &Active) -> Option<FinishReason> {
@@ -912,9 +906,9 @@ impl Runner {
         Ok(out)
     }
 
-    /// MTP drafts behind a program that made none, for the slots whose windows were a host drafter's: as
-    /// many as it asks for now ([`HostDrafter::mtp_on_demand`]), if they pay for the slots of the
-    /// program. Returns how many there are.
+    /// MTP drafts behind a program that made none: its windows were copies, and only now it is known which
+    /// of them go on and who has nothing better for the next step. As many as pay for the slots of the
+    /// program; returns how many there are.
     ///
     /// The drafter reads the readout of the windows' rows and the tokens sampled for them, which the
     /// program left and nothing has overwritten: what runs is the drafter's half of a step's own program,
@@ -922,14 +916,16 @@ impl Runner {
     /// windows again, with the same values, and verifies the windows again, with the same result; the
     /// drafts follow the token each slot emitted last.
     fn draft_on_demand(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], sampled: &mut [Sampled], plan: &BatchPlan) -> Result<u8, Stop> {
-        let asked = |(b, (a, e)): (usize, (&mut &mut Active, &Sampled))| {
+        let need = |(a, e): (&mut &mut Active, &Sampled)| {
+            if e.stopped() || e.dead_end.is_some() {
+                return Need::none(a.fixed_k);
+            }
             let left = Self::tokens_left(a).saturating_sub(e.ctl.n_emit);
-            let goes_on = !e.stopped() && e.dead_end.is_none() && self.room_to_speculate(e.ctl.position);
-            let drafts = if goes_on { a.drafting.on_demand(plan.drafts[b] as usize, left) } else { Drafts::default() };
-            Drafts { fixed: a.fixed_k, ..drafts }
+            let (windows, right) = a.drafting.behind(left, self.room_to_speculate(e.ctl.position));
+            Need::behind(&windows, right, a.fixed_k)
         };
-        let asked: SmallVec<[Drafts; 8]> = run.iter_mut().zip(&*sampled).enumerate().map(asked).collect();
-        let (n, _) = self.rule().make(&asked, false);
+        let needs: SmallVec<[Need; 8]> = run.iter_mut().zip(&*sampled).map(need).collect();
+        let n = self.rule().make(&needs, false);
         if n == 0 {
             return Ok(0);
         }
@@ -985,18 +981,17 @@ impl Runner {
         sh.tel.sampler_step(host);
         sh.tel.head_step(screened, candidates);
         a.tr.k_max = a.tr.k_max.max(k);
-        let (hosts, forced) = a.drafting.shares(k as usize, kept);
-        let predicted = if a.drafting.from_prediction() { hosts } else { Kept::default() };
+        let ran = a.drafting.ran();
         sh.stat(|s| {
             s.steps += !first as u64;
             s.step_time_total_s += if first { 0.0 } else { dur.as_secs_f64() };
-            s.host_draft_steps += (hosts.ran > 0) as u64;
-            s.host_drafted += hosts.ran as u64;
-            s.host_accepted += hosts.kept as u64;
-            s.predicted_drafted += predicted.ran as u64;
-            s.predicted_accepted += predicted.kept as u64;
-            s.forced_drafted += forced.ran as u64;
-            s.forced_accepted += forced.kept as u64;
+            s.host_draft_steps += (ran.host.ran > 0) as u64;
+            s.host_drafted += ran.host.ran as u64;
+            s.host_accepted += ran.host.kept as u64;
+            s.predicted_drafted += ran.predicted.ran as u64;
+            s.predicted_accepted += ran.predicted.kept as u64;
+            s.forced_drafted += ran.forced.ran as u64;
+            s.forced_accepted += ran.forced.kept as u64;
         });
         if first {
             // Its time is the first token's, not a decode step's: `steps` and what is averaged
@@ -1016,9 +1011,8 @@ impl Runner {
         // Telemetry: one decode-step record, exact per-request samples.
         a.tr.max_batch = a.tr.max_batch.max(shape.batch as u32);
         (shape.n_emit, shape.n_acc) = (n_emit as u8, kept as u8);
-        let source = a.drafting.source(k as usize);
         // How often the MTP drafter is right, place by place, is counted over its own windows.
-        if source == DraftSource::Mtp {
+        if ran.source == DraftSource::Mtp {
             let (d, acc) = mtp_observe(k, kept as u8);
             for p in 0..MTP_POSITIONS {
                 a.tr.drafted[p] += d[p];
@@ -1027,7 +1021,7 @@ impl Runner {
         }
         a.tr.committed += 1 + kept as u64;
         a.tr.step_us.push(dur.as_micros() as u64);
-        sh.tel.step_from(source, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
+        sh.tel.step_from(ran.source, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
         a.emit(sh, ids, logprobs)?;
         if stopped {
             return Ok(Some(FinishReason::Stop));

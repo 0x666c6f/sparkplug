@@ -15,9 +15,9 @@
 //! **Who picks the windows.** In ISO-1 to ISO-6 the requests do. Every program drafts at their K
 //! (`KPolicy::Fixed`), a request takes the same steps alone and together, and they are compared step by
 //! step. In ISO-7 to ISO-11 the engine does, as it is meant to run: each program has as many drafts as
-//! pay for its slots (`KPolicy::Priced`), host drafters propose windows of their own and say how many
-//! drafts the MTP drafter makes, some requests say what they expect to answer, which is drafted from the
-//! first token on, and constraints cut the drafts and go on with text that is certain. How the
+//! pay for its slots (`KPolicy::Priced`), host drafters propose windows of their own, some requests say what
+//! they expect to answer, which is drafted from the first token on, and constraints cut the drafts and go on with
+//! text that is certain. How the
 //! tokens of a request fall into steps then depends on who runs beside it. What each *position* of its
 //! conversation has does not, and that is compared: with the request alone at K = 0, and, for the
 //! drafter, alone at a K of its own.
@@ -114,14 +114,14 @@ struct Ask {
     stays: usize,
 }
 
-/// What host drafters do: leave it to the MTP drafter, or draft windows of any length, right and wrong
-/// ones, sure of them or not, and have MTP drafts made in the step, behind it, or neither.
+/// What host drafters do: leave it to the MTP drafter, or propose windows of any length, right and wrong
+/// ones, certain of them, fairly sure, in doubt, or not able to tell.
 const PLANS: [HostPlan; 5] = [
     proposals(&[(0, 0)]),
     proposals(&[(7, 7), (0, 0), (3, 2), (0, 0), (0, 0)]),
-    HostPlan { windows: &[(2, 1), (5, 5), (0, 0), (0, 0)], in_step: &[2, 1, 0], behind: &[1, 2], sure: Some(0.9) },
-    HostPlan { windows: &[(1, 0), (4, 4), (7, 3)], in_step: &[0, 3], behind: &[0, 5], sure: Some(0.5) },
-    HostPlan { windows: &[(0, 0), (0, 0), (2, 2)], in_step: &[u8::MAX], behind: &[2], sure: None },
+    HostPlan { windows: &[(2, 1), (5, 5), (0, 0), (0, 0)], sure: Some(0.9) },
+    HostPlan { windows: &[(1, 0), (4, 4), (7, 3)], sure: Some(0.6) },
+    HostPlan { windows: &[(0, 0), (0, 0), (2, 2)], sure: None },
 ];
 
 impl Ask {
@@ -1152,8 +1152,9 @@ fn hold(slots: u32, cases: usize, named: bool) {
         ran.into_iter().for_each(|(what, n)| *seen.entry(what).or_default() += n);
     }
     println!("{slots} slots: {seen:?}");
-    // A lone slot has no neighbour that pads its windows, forks from it or reads for it.
-    let of_others = ["rows no entry verifies", "prefixes forked", "documents read by another request"];
+    // A lone slot has no neighbour that pads its windows, forks from it or reads for it, and its few requests leave
+    // room for their checkpoints.
+    let of_others = ["rows no entry verifies", "prefixes forked", "documents read by another request", "checkpoints evicted"];
     let missing: Vec<_> = seen.iter().filter(|(what, n)| **n == 0 && (slots > 1 || !of_others.contains(what))).collect();
     assert!(missing.is_empty(), "{slots} slots: the cases have no {missing:?}");
 }

@@ -8,28 +8,38 @@
 //!
 //! The engine builds one drafter for every request that can be active, once, and lends one to each
 //! request it admits: [`HostDrafter::begin`] with its prompt, [`HostDrafter::extend`] with every token it
-//! emits, [`HostDrafter::propose_beside`] before each step, and [`HostDrafter::observe`] after a step that
-//! ran the proposal. The step that emits the first token has no drafts, and nobody is asked for any, unless
+//! emits, [`HostDrafter::proposals`] for each step, and [`HostDrafter::observe`] after a step that ran one of
+//! them. The step that emits the first token has no drafts, and nobody is asked for any, unless
 //! the request says what it expects to answer ([`HostDrafter::predict`]). The calls take and fill borrowed
 //! slices: with a drafter that allocates nothing in them, nothing is allocated between two launches.
 //!
-//! **In a program over several slots.** A draft has a row in the window of every slot, so the engine runs
-//! as many of a proposal's drafts as pay there (`k`), and that can be none. What the drafter hears of is
-//! what ran; the tokens tell it of the others. If it knows how likely its drafts are right it says so
-//! ([`HostDrafter::chances`]).
-//!
-//! **Beside the MTP drafter.** For a request that runs both, the host drafter is the one that sees the
-//! text, so the engine also asks it how deep the MTP drafter should draft ([`HostDrafter::mtp_drafts`]),
-//! whether it should make up drafts behind a step of host drafts, which made none
-//! ([`HostDrafter::mtp_on_demand`]), and tells it what came of them ([`HostDrafter::observe_mtp`]). The
-//! defaults leave the MTP drafter as it runs alone, except that a step after a host window has no MTP
-//! drafts to verify, unless other slots of the program had some made.
+//! **A drafter proposes, the engine decides** (`window`, `batch`). A draft takes a row in the window of
+//! every slot of a program, and a window that holds host drafts holds no others. So whether a proposal runs,
+//! how deep, and what the MTP drafter makes behind it hangs on what the other slots have and on what the
+//! rows cost; a drafter knows neither. What it does know is how likely its drafts are right, and it says so
+//! ([`Proposal::given`]). It hears of the drafts that ran; the tokens tell it of the others.
 use std::sync::Arc;
 
-use super::k::MAX_DRAFTS;
+use super::k::{Chances, MAX_DRAFTS};
 use crate::arch::ArchSpec;
 use crate::backend::Backend;
 use crate::ids::TokenId;
+
+/// The most proposals of a drafter for one window.
+pub const MAX_PROPOSALS: usize = 2;
+
+/// Drafts for the tokens after the last one, one behind the other.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Proposal {
+    pub tokens: [TokenId; MAX_DRAFTS],
+    /// How many of them there are.
+    pub drafts: usize,
+    /// How likely each of them is right if the ones before it are. `None` if the drafter cannot tell: then the
+    /// engine goes by how often its drafts for the request were right so far.
+    pub given: Option<Chances>,
+    /// They are copied from the request's prediction: for the counters.
+    pub predicted: bool,
+}
 
 /// What came of the tokens of a request's prediction: the answer said them too, or it did not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,60 +66,20 @@ pub trait HostDrafter: Send {
     /// Tokens the request emitted, in order: each step's, the first token's among them.
     fn extend(&mut self, emitted: &[TokenId]);
     /// Up to `out.len()` drafts for the tokens after the last one given; returns how many were written.
-    /// With none, the step's window is the MTP drafter's (its drafts at hand), or one row. A proposal
-    /// takes the step from the MTP drafter, so beside it a drafter should propose only what beats an
-    /// MTP step (docs/V2_LOOKUP_ACCEPTANCE.md).
     fn propose(&mut self, out: &mut [TokenId]) -> usize;
-    /// What verification made of the last proposal, whose first `drafted` drafts ran: the leading
+    /// All there is for the next window, one proposal beside the other, each of up to `most` drafts; returns
+    /// how many there are. Of these and the MTP drafts the engine runs whichever is expected to emit the most.
+    /// It asks once for every step, and calls nothing but this. The default is the one of
+    /// [`propose`](Self::propose), from a drafter that cannot tell how likely it is right.
+    fn proposals(&mut self, most: usize, out: &mut [Proposal; MAX_PROPOSALS]) -> usize {
+        out[0] = Proposal::default();
+        out[0].drafts = self.propose(&mut out[0].tokens[..most]).min(most);
+        (out[0].drafts > 0) as usize
+    }
+    /// What verification made of a proposal whose first `drafted` drafts ran: the leading
     /// `accepted` were the tokens sampled for their rows, and `refused` tells whether the next one was
     /// tested and refused (it was not if the window ended, or a stop token ended the step, before it).
     fn observe(&mut self, drafted: usize, accepted: usize, refused: bool);
-    /// [`propose`](Self::propose) with what the step does if nothing is proposed: `mtp` is the MTP
-    /// drafter's window, `None` for a request that runs without the MTP drafter. This is what the engine
-    /// calls.
-    fn propose_beside(&mut self, mtp: Option<MtpWindow<'_>>, out: &mut [TokenId]) -> usize {
-        let _ = mtp;
-        self.propose(out)
-    }
-    /// How likely the drafts of the last proposal are right: the first, the first two, and so on, into
-    /// `out`, which is as long as the proposal. False if the drafter cannot tell: then the engine goes by
-    /// how often its drafts for the request were right so far.
-    fn chances(&mut self, out: &mut [f32]) -> bool {
-        let _ = out;
-        false
-    }
-    /// Whether the last proposal is copied from the request's prediction: for the counters.
-    fn from_prediction(&self) -> bool {
-        false
-    }
-    /// How many drafts, at most `most`, the MTP drafter makes in the step that emits the first token, or
-    /// in one the drafter proposed nothing for, for the step after it. 0 only keeps its KV rows. A
-    /// program over several slots may make more, for another one.
-    fn mtp_drafts(&mut self, most: u8) -> u8 {
-        most
-    }
-    /// Behind a step of host drafts, after [`observe`](Self::observe) and with its tokens given
-    /// ([`extend`](Self::extend)): how many drafts, at most `most`, the MTP drafter makes for the next
-    /// step, in a program of its own. 0 makes none: a next step without a proposal then emits one token.
-    fn mtp_on_demand(&mut self, most: u8) -> u8 {
-        let _ = most;
-        0
-    }
-    /// What verification made of a window of `drafted` MTP drafts, as [`observe`](Self::observe) says it
-    /// of the host's; before the step's tokens are given.
-    fn observe_mtp(&mut self, drafted: usize, accepted: usize, refused: bool) {
-        let _ = (drafted, accepted, refused);
-    }
-}
-
-/// The MTP drafter's side of a step the host may take from it ([`HostDrafter::propose_beside`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MtpWindow<'a> {
-    /// The drafts the step can verify if the host proposes none: those the last program left, within the
-    /// request's K, its tokens left and its room. Empty when there are none.
-    pub drafts: &'a [TokenId],
-    /// The most drafts the MTP drafter would make in that step for the next one.
-    pub most: u8,
 }
 
 /// Builds the host drafters of an engine (`Engine::open_with_drafter`).
