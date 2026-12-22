@@ -1,0 +1,88 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+Nothing yet.
+
+## [0.1.0] - 2026-12-22
+
+First public version.
+
+### Added
+
+Engine:
+
+- The `sparkplug` binary with the commands `serve`, `run`, `bench`, `convert` and `doctor` (`sparkplug-cli`).
+- An engine with continuous batching for up to 16 concurrent requests, an in-memory prefix cache and a scalar
+  reference backend that needs no GPU (`sparkplug-core`).
+- CUDA kernels for the GB10 (`sm_121a`) behind a C interface, with decode steps captured as CUDA Graphs
+  (`sparkplug-cuda`).
+- Speculative decoding that leaves the output unchanged: Multi-Token Prediction with `--mtp-k` from 0 to 7, a draft
+  count chosen per step with `--k-policy auto`, and an optional host drafter, `--host-drafter hybrid`
+  (`sparkplug-spec`).
+- Optional prefix-cache tiers in RAM (`--ram-tier`) and on an SSD, where they outlive a restart (`--ssd-cache`,
+  `sparkplug-ssd-cache`).
+
+Artifacts and models:
+
+- The single-file `.splug` format with checksums, its converter from SafeTensors, and the Tekken tokenizer
+  (`sparkplug-format`). Recipes: `w25-int4-mxfp8`, `mxfp4`, `int4`, `fp8` and `int4-fp8`.
+- NemoChonk-Nano on the GPU; dense GQA and Qwen4 MoE programs on the reference backend (`sparkplug-models`).
+- `sparkplug convert --eagle3`, which grafts an EAGLE-3 drafter onto an artifact (`sparkplug-eagle3`,
+  `sparkplug-mxfp4s2`).
+
+Server and client:
+
+- An OpenAI-compatible HTTP server (`sparkplug-server`): chat completions with SSE streaming, reasoning and tool
+  calls, completions, responses, models, tokenizer utilities, health checks and an OpenAPI description.
+- Prometheus metrics, request traces over OTLP (`sparkplug-otlp`) and a self-check of the running engine.
+- A Python client that needs only the standard library (`sdk/python`).
+
+Tools:
+
+- `prod-bench`, which measures speed and quality gates against any OpenAI-compatible server (`tools/prod_bench`).
+- An evaluation harness for the answers before and after a change (`tools/sparkplug-eval`), and the Kernel Lab for
+  launch plans and register budgets of the CUDA kernels (`tools/kernel_lab`).
+- A systemd unit, Prometheus rules and a Grafana dashboard (`deploy/`).
+
+Libraries and prototypes that `sparkplug serve` does not offer yet:
+
+- Constrained decoding for JSON and JSON Schema (`sparkplug-grammar`).
+- A live dashboard, live metrics and diagnostic bundles (`sparkplug-dashboard`, `sparkplug-live`, `sparkplug-diag`).
+- Tensor parallelism over two machines (`sparkplug-tp`), trellis quantization of experts (`sparkplug-exl3`), pruning
+  of dead neurons (`sparkplug-prune`), a certified two-stage LM head (`sparkplug-shortlist`) and checked dual-stream
+  step programs (`sparkplug-dualstream`).
+
+### Measured
+
+`[MEASURED]` on one calm NVIDIA DGX Spark (GB10, `sm_121a`) with stock `NemoChonk-Nano-95B-A7B`, CUDA 13.0.88, commit
+`83323cb`. Throughput is the total over all streams.
+
+| Workload | Configuration | Throughput | ITL p50 |
+|---|---|---:|---:|
+| Decode, 1 stream | K = 2 | 118.02 tok/s | 17.96 ms |
+| Decode, 1 stream | K = 4 | 118.45 tok/s | |
+| Decode, 1 stream | K = 7 | 98.10 tok/s | |
+| Decode, 4 streams | K = 1, T = 0 | 258.7 tok/s | 25.97 ms |
+| Decode, 8 streams | K = 1, T = 0 | 362.5 tok/s | 37.18 ms |
+| Decode, 8 streams | 24 rows, `--mtp-full-batch 8` | 347.8 tok/s | |
+| Decode, 16 streams | distinct prompts, K = 1, T = 0 | 366.5 tok/s | 74.37 ms |
+| `prod-bench`, 8 streams | one prompt shared by all streams | 505 tok/s | |
+
+On the same commit:
+
+- Numerical parity: 5,542 of 5,542 comparisons passed.
+- Needle in a haystack at 32K tokens: 3 of 3 found.
+- Determinism: 1,768 generated texts were identical across K, batch sizes and 7 builds.
+- Tests: 727 on the CPU and 156 on the GPU passed.
+
+### Known limitations
+
+- GPU inference has been verified with NemoChonk-Nano on a DGX Spark only.
+- `sparkplug serve` refuses every `response_format` but `text`.
+- The quality gate G-Q2 (`spark-real-bench`) has not been run.
+- The server has no TLS and listens on `127.0.0.1` by default ([SECURITY.md](SECURITY.md)).

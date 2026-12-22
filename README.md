@@ -312,11 +312,13 @@ Available `--suite` values: `decode`, `prefill`, `cold-start`, `kernels`, `parit
 
 ## Contributing
 
-Bug reports, benchmarks on DGX Spark hardware, and pull requests are welcome. Before opening a PR:
+Bug reports, benchmarks on DGX Spark hardware, and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers the workflow, the stock-model and zero-KL policy, and how to report benchmarks. Before opening a PR:
 
 1. Run `cargo test --workspace` (CPU tests pass without a GPU).
 2. Run `cargo clippy --workspace --all-targets` and `cargo fmt --check`.
 3. Keep engine optimizations **zero-KL** (verified against the scalar reference / `K = 0` exactness gate) and include hardware/commit details for any benchmark claims.
+
+Participation is covered by the [Code of Conduct](CODE_OF_CONDUCT.md). Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
