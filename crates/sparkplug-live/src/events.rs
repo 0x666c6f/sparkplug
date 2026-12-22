@@ -48,10 +48,10 @@ pub(crate) struct Step {
     pub streams: u32,
     /// Rows of the program's window: one, and one for every draft that any of its streams had.
     pub rows: u32,
-    /// Drafts of this stream.
+    /// Drafts of this stream, and those of them that were right. An engine that does not name who drafted counts none of either.
     pub drafted: u32,
-    pub emitted: u32,
     pub accepted: u32,
+    pub emitted: u32,
     pub source: DraftSource,
 }
 
@@ -76,8 +76,9 @@ pub(crate) fn event(s: &Span) -> Option<Event> {
                 streams: w.batch as u32,
                 rows: w.rows as u32,
                 drafted: w.k as u32,
+                // A window that the host or a constraint wrote may be of K = 0 and still say how many of its drafts were kept.
+                accepted: w.n_acc.min(w.k) as u32,
                 emitted: w.n_emit as u32,
-                accepted: w.n_acc as u32,
                 source: DraftSource::ALL.get(a[3] as usize).copied().unwrap_or_default(),
             })
         }
@@ -131,12 +132,20 @@ mod tests {
         assert_eq!(of(SpanKind::PrefillChunk, [640, 259, 0, 0]), What::Prefilled { reached: 899, rows: 259 });
         assert_eq!(of(SpanKind::FirstToken, [899, 0, 0, 0]), What::First { positions: 900 });
         let word = StepShapeWord { batch: 8, graph_batch: 4, k: 2, rows: 3, n_emit: 2, n_acc: 1 }.pack();
-        let step = Step { position: 1000, streams: 8, rows: 3, drafted: 2, emitted: 2, accepted: 1, source: DraftSource::Lookup };
+        let step = Step { position: 1000, streams: 8, rows: 3, drafted: 2, accepted: 1, emitted: 2, source: DraftSource::Lookup };
         assert_eq!(of(SpanKind::DecodeStep, [1000, word, 40, 2]), What::Step(step));
         assert_eq!(of(SpanKind::BatchStep, [8, 4, 2, 0]), What::Tick);
         assert_eq!(event(&span(SpanKind::TraceParent, [1, 2, 3, 1])), None);
         let e = event(&span(SpanKind::BatchStep, [0; 4])).unwrap();
         assert_eq!((e.request, e.slot, e.mode, e.start, e.end), (9, 3, Mode::Speculative, 100, 125));
+    }
+
+    /// More right than there were would be an acceptance above one.
+    #[test]
+    fn drafts_that_nobody_is_named_for_do_not_count() {
+        let word = StepShapeWord { batch: 1, graph_batch: 1, k: 0, rows: 5, n_emit: 5, n_acc: 4 }.pack();
+        let step = Step { position: 70, streams: 1, rows: 5, drafted: 0, accepted: 0, emitted: 5, source: DraftSource::None };
+        assert_eq!(event(&span(SpanKind::DecodeStep, [70, word, 0, 0])).unwrap().what, What::Step(step));
     }
 
     #[test]
