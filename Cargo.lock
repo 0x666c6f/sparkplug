@@ -910,6 +910,7 @@ dependencies = [
  "http-body-util",
  "serde",
  "serde_json",
+ "socket2",
  "sparkplug-core",
  "sparkplug-format",
  "sparkplug-models",

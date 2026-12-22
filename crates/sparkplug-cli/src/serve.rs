@@ -116,6 +116,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
             StreamGranularityArg::Token => StreamGranularity::Token,
         },
         strict_requests: a.strict_requests,
+        client_timeout: (a.client_timeout > 0).then(|| Duration::from_secs(a.client_timeout)),
         ..sparkplug_server::ServerConfig::default()
     };
     let state = sparkplug_server::AppState::new(m.engine.clone(), Arc::new(m.tokenizer.clone()), cfg);

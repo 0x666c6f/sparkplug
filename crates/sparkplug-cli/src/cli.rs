@@ -281,6 +281,10 @@ pub struct ServeArgs {
     pub interleaved_prefill_rows: u32,
     #[arg(long, env = "SPARKPLUG_MAX_BODY_BYTES", default_value = "32MiB", value_parser = parse_size)]
     pub max_body_bytes: u64,
+    /// Seconds a client may take nothing of what is there for it, or be out of reach, before its
+    /// request is cancelled; 0 waits for ever.
+    #[arg(long, env = "SPARKPLUG_CLIENT_TIMEOUT", default_value_t = 30, value_name = "SECS")]
+    pub client_timeout: u64,
     /// Seconds the active requests get to finish after the first SIGINT or SIGTERM.
     #[arg(long, env = "SPARKPLUG_SHUTDOWN_GRACE", default_value_t = 30)]
     pub shutdown_grace: u64,

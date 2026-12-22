@@ -104,6 +104,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--stream-granularity step\|token` | `step` | one SSE chunk per step, or one per token |
 | `--engine-cpu N` | unpinned | pin the engine thread to a CPU |
 | `--max-body-bytes SIZE` | `32MiB` | request body limit |
+| `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
 | `--shutdown-grace SECS` | `30` | drain deadline |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
@@ -383,7 +384,11 @@ data: [DONE]
 - While a request is queued or prefilling, a comment line `: keep-alive` is sent every 15 s.
 - An error after streaming has begun is sent as `data: {"error":{…}}` and the connection is closed
   without `[DONE]`.
-- Client disconnect cancels the request; its slot stays valid at the last committed step.
+- Client disconnect cancels the request, streamed or not; its slot stays valid at the last committed step.
+- A client that stops reading gives up its request too: when it has taken nothing for
+  `--client-timeout` seconds with something there to take, or is 8 MiB behind, the request is cancelled
+  and the connection reset. A client that reads slowly gets the whole stream. Neither holds up the
+  engine or another stream.
 - Every accepted socket has `TCP_NODELAY` set (default; `--no-tcp-nodelay` to disable), so a one-step
   chunk is never held back by Nagle's algorithm waiting for the previous segment's ACK. The server records
   the gap between consecutive SSE events in `sparkplug_sse_event_gap_seconds` (populated from M1, when
@@ -542,6 +547,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `unified_memory_bytes` | gauge | `kind` (`total`, `available`, `page_cache`, `dirty`) | from `/proc/meminfo` |
 | `checkpoints` | gauge | `kind` (`tail`, `turn`, `anchor`) | |
 | `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`; M0 reports `completed` for stop + length) | |
+| `streams_stalled_total` | counter | | streams broken off because the client did not read them (§6.3) |
 | `queue_depth` | gauge | | requests not admitted yet, those on their way into a free slot included |
 | `active_requests` | gauge | | requests between admission and finish |
 | `max_concurrency` | gauge | | configured `--max-concurrency` |

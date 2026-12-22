@@ -1,26 +1,25 @@
 //! `POST /v1/chat/completions` (API_AND_CLI.md §6.1–§6.5): the request is validated and rendered,
 //! the engine generates token ids, and the output parser's pieces become one JSON body or a
 //! stream of SSE events. Both answers are built from the same [`Run`].
-use std::convert::Infallible;
-use std::pin::Pin;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Generation, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{EngineError, Health, Rejected, SamplingParams, Tokenizer};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+use crate::conn::Conn;
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
+use crate::outbox::{outbox, Gone, Outbox};
 use crate::parser::{push_piece, random_alphanumeric, Flow, Parser, Piece, State as ParserState};
 use crate::prompt::{control_token_name, Prompt, Specials, Start};
 use crate::schema::{ChatRequest, Limits};
@@ -488,35 +487,33 @@ impl Run {
         );
         error
     }
+
+    /// Nobody is there for the answer any more: gives the slot back, unless the run is over anyway.
+    fn cancel(&mut self, why: Gone) {
+        if self.counted {
+            return;
+        }
+        // Dropping the generation cancels the request in the engine.
+        self.generation = None;
+        self.s.metrics().count(Outcome::Cancelled);
+        self.counted = true;
+        tracing::info!(
+            target: "sparkplug::request",
+            id = %self.meta.id,
+            model = %self.meta.model,
+            stream = self.stream,
+            outcome = "cancelled",
+            completion_tokens = self.turn.consumed,
+            total_ms = self.t_submit.elapsed().as_secs_f64() * 1e3,
+            "chat completion cancelled: {why}"
+        );
+    }
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
         // Dropped mid-flight: the client went away (the handler's future, or the stream's reader).
-        // Dropping the generation cancels the request in the engine.
-        if !self.counted {
-            self.s.metrics().count(Outcome::Cancelled);
-            tracing::info!(
-                target: "sparkplug::request",
-                id = %self.meta.id,
-                model = %self.meta.model,
-                stream = self.stream,
-                outcome = "cancelled",
-                completion_tokens = self.turn.consumed,
-                total_ms = self.t_submit.elapsed().as_secs_f64() * 1e3,
-                "chat completion cancelled: the client disconnected"
-            );
-        }
-    }
-}
-
-/// The body of an SSE response: frames from the task that drives the request.
-struct Frames(UnboundedReceiver<Bytes>);
-
-impl futures_core::Stream for Frames {
-    type Item = Result<Bytes, Infallible>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx).map(|frame| frame.map(Ok))
+        self.cancel(Gone::Left);
     }
 }
 
@@ -590,7 +587,16 @@ fn start(s: &AppState, body: &[u8]) -> Result<(Run, Vec<Piece>), ApiError> {
     Ok((run, first))
 }
 
-pub(crate) async fn chat_completions(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
+/// Resolves once the client of `conn` has left; never without a connection to watch.
+async fn left(conn: Option<&Conn>) {
+    match conn {
+        Some(conn) => conn.left().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) async fn chat_completions(State(s): State<AppState>, conn: Option<Extension<ConnectInfo<Conn>>>, body: Result<Bytes, BytesRejection>) -> Response {
+    let conn = conn.map(|Extension(ConnectInfo(conn))| conn);
     let body = match body {
         Ok(b) => b,
         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return ApiError::request_too_large(s.config().max_body_bytes).into_response(),
@@ -601,18 +607,23 @@ pub(crate) async fn chat_completions(State(s): State<AppState>, body: Result<Byt
         Err(e) => return e.into_response(),
     };
     if run.stream {
-        streaming(run, first)
+        streaming(run, first, conn)
     } else {
-        blocking(run).await
+        blocking(run, conn).await
     }
 }
 
-/// `stream: false`: one JSON body when the generation ends. If the client disconnects, this
-/// future is dropped, and the run with it.
-async fn blocking(mut run: Run) -> Response {
+/// `stream: false`: one JSON body when the generation ends. If the client disconnects, hyper drops
+/// this future, and the run with it, or this notices by itself (see [`crate::conn`]).
+async fn blocking(mut run: Run, conn: Option<Conn>) -> Response {
+    let mut left = pin!(left(conn.as_ref()));
     let mut pieces = vec![];
     let finished = loop {
-        let event = run.next_event().await;
+        let event = tokio::select! {
+            event = run.next_event() => event,
+            // The status nginx logs for this; nobody is there to read it.
+            _ = &mut left => return StatusCode::from_u16(499).expect("a valid status").into_response(),
+        };
         pieces.clear();
         if let Some(end) = run.on_event(event, &mut pieces) {
             break end;
@@ -628,18 +639,39 @@ async fn blocking(mut run: Run) -> Response {
 }
 
 /// `stream: true`: the response starts at once; a task drives the request and writes the events.
-fn streaming(run: Run, first: Vec<Piece>) -> Response {
-    let (tx, rx) = unbounded_channel();
-    tokio::spawn(drive_stream(run, first, tx));
+fn streaming(run: Run, first: Vec<Piece>, conn: Option<Conn>) -> Response {
+    let cfg = run.s.config();
+    let (out, frames) = outbox(cfg.max_stream_backlog_bytes, cfg.client_timeout);
+    tokio::spawn(drive_stream(run, first, out, conn));
     let headers = [
         (header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8")),
         (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
         (header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no")),
     ];
-    (headers, Body::from_stream(Frames(rx))).into_response()
+    (headers, Body::from_stream(frames)).into_response()
 }
 
-async fn drive_stream(mut run: Run, first: Vec<Piece>, tx: UnboundedSender<Bytes>) {
+/// Runs a stream to its end, or until its client is gone.
+async fn drive_stream(mut run: Run, first: Vec<Piece>, mut out: Outbox, conn: Option<Conn>) {
+    let Err(gone) = deliver(&mut run, first, &mut out, conn.as_ref()).await else { return };
+    let generated = run.counted;
+    run.cancel(gone);
+    if gone != Gone::Left {
+        // It is still there. What it left unread is worth nothing now, and would keep the
+        // connection, and what the kernel holds for it, for as long as it likes.
+        run.s.metrics().stream_stalled();
+        if generated {
+            tracing::info!(id = %run.meta.id, "the answer was complete, its stream is broken off: {gone}");
+        }
+        out.break_off();
+        if let Some(conn) = conn {
+            conn.abort();
+        }
+    }
+}
+
+async fn deliver(run: &mut Run, first: Vec<Piece>, out: &mut Outbox, conn: Option<&Conn>) -> Result<(), Gone> {
+    let mut left = pin!(left(conn));
     let cfg = run.s.config().clone();
     let field = cfg.reasoning_field;
     let telemetry = run.s.engine().telemetry().clone();
@@ -648,15 +680,17 @@ async fn drive_stream(mut run: Run, first: Vec<Piece>, tx: UnboundedSender<Bytes
     let mut first = Some(first);
     let mut last_delta: Option<Instant> = None;
     let mut pieces = vec![];
-    // A failed send means the reader is gone: returning drops the run, which cancels the request.
+    // The engine's events are taken as they come, whatever the client does with them.
     loop {
         let waiting = !run.started();
         let event = tokio::select! {
             event = run.next_event() => event,
-            _ = tx.closed() => return,
+            gone = out.gone() => return Err(gone),
+            _ = &mut left => return Err(Gone::Left),
             _ = keep_alive.tick(), if waiting => {
-                if tx.send(Bytes::from_static(SSE_KEEP_ALIVE)).is_err() {
-                    return;
+                // Not for a client that has not taken the last ones.
+                if out.is_clear() {
+                    out.push(Bytes::from_static(SSE_KEEP_ALIVE))?;
                 }
                 continue;
             }
@@ -666,9 +700,7 @@ async fn drive_stream(mut run: Run, first: Vec<Piece>, tx: UnboundedSender<Bytes
         if waiting && run.started() {
             // The role chunk: prefill has produced the first token.
             let role = Json::object([("role", "assistant".into()), ("content", "".into())]);
-            if tx.send(sse(&chunk_json(&run.meta, role, None, None))).is_err() {
-                return;
-            }
+            out.push(sse(&chunk_json(&run.meta, role, None, None)))?;
             pieces.splice(0..0, first.take().unwrap_or_default());
         }
         if !pieces.is_empty() {
@@ -680,31 +712,30 @@ async fn drive_stream(mut run: Run, first: Vec<Piece>, tx: UnboundedSender<Bytes
         }
         for (i, piece) in pieces.iter().enumerate() {
             let logprobs = if i == 0 { run.turn.take_logprobs() } else { None };
-            if tx.send(sse(&chunk_json(&run.meta, delta_json(piece, field), logprobs, None))).is_err() {
-                return;
-            }
+            out.push(sse(&chunk_json(&run.meta, delta_json(piece, field), logprobs, None)))?;
         }
         match end {
-            None => {}
+            None => continue,
             Some(Ok(f)) => {
                 // Log-probabilities of tokens that produced no text (the EOS) travel with the last chunk.
                 let logprobs = run.turn.take_logprobs().filter(|lp| lp.get("content").and_then(Json::as_array).is_some_and(|a| !a.is_empty()));
-                let _ = tx.send(sse(&chunk_json(&run.meta, Json::Object(vec![]), logprobs, Some(f.finish))));
+                out.push(sse(&chunk_json(&run.meta, Json::Object(vec![]), logprobs, Some(f.finish))))?;
                 if run.include_usage {
                     let mut usage = run.meta.envelope("chat.completion.chunk");
                     usage.insert("choices", Json::Array(vec![]));
                     usage.insert("usage", f.usage.json());
-                    let _ = tx.send(sse(&usage));
+                    out.push(sse(&usage))?;
                 }
-                let _ = tx.send(Bytes::from_static(SSE_DONE));
-                return;
+                out.push(Bytes::from_static(SSE_DONE))?;
             }
-            Some(Err(e)) => {
-                // An error after the stream began: the error event, then the end without [DONE].
-                let _ = tx.send(Bytes::from(format!("data: {}\n\n", e.body())));
-                return;
-            }
+            // An error after the stream began: the error event, then the end without [DONE].
+            Some(Err(e)) => out.push(Bytes::from(format!("data: {}\n\n", e.body())))?,
         }
+        // The request is over and its slot free; the client still gets what it has not taken yet.
+        return tokio::select! {
+            cleared = out.clear() => cleared,
+            _ = &mut left => Err(Gone::Left),
+        };
     }
 }
 

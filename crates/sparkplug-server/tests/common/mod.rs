@@ -371,6 +371,26 @@ pub fn chat(body: &str) -> Request<Body> {
     Request::post("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
 }
 
+/// Raw HTTP over a real socket, for the tests that need a client that goes away.
+pub async fn serve_rig(rig: &Rig) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(sparkplug_server::serve(listener, rig.state.clone(), async move {
+        let _ = rx.await;
+    }));
+    (addr, tx, server)
+}
+
+pub async fn send_chat(addr: std::net::SocketAddr, body: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request =
+        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    s.write_all(request.as_bytes()).await.unwrap();
+    s
+}
+
 /// The `error.code` of an error body, after checking its shape (§6.9).
 pub fn error_code(v: &Value) -> String {
     let e = &v["error"];

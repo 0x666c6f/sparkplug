@@ -896,26 +896,6 @@ async fn a39_an_error_after_the_stream_began_is_an_error_event_without_done() {
     assert_eq!(error_code(only), "shutting_down");
 }
 
-/// Raw HTTP over a real socket, for the tests that need a client that goes away.
-async fn serve_rig(rig: &Rig) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<std::io::Result<()>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(sparkplug_server::serve(listener, rig.state.clone(), async move {
-        let _ = rx.await;
-    }));
-    (addr, tx, server)
-}
-
-async fn send_chat(addr: std::net::SocketAddr, body: &str) -> tokio::net::TcpStream {
-    use tokio::io::AsyncWriteExt;
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let request =
-        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    s.write_all(request.as_bytes()).await.unwrap();
-    s
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a40_a_client_that_leaves_a_stream_cancels_the_request() {
     use tokio::io::AsyncReadExt;

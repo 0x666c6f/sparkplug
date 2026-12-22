@@ -312,6 +312,7 @@ async fn metrics_expose_the_series_of_the_contract() {
         ("unified_memory_bytes", "gauge"),
         ("checkpoints", "gauge"),
         ("requests_total", "counter"),
+        ("streams_stalled_total", "counter"),
         ("queue_depth", "gauge"),
         ("active_requests", "gauge"),
         ("max_concurrency", "gauge"),

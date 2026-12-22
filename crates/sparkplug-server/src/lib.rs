@@ -5,12 +5,14 @@
 //! - [`prompt`]: the server's use of it — default reasoning effort, where the answer starts;
 //! - [`parser`]: the output parser over token ids (§6.5) — reasoning, content, tool calls;
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
+//! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
+//!   that left or stopped reading is noticed;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
 //! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models`.
 //!
 //! Every accepted socket gets `TCP_NODELAY` (on by default) so an SSE event leaves as soon as it
 //! is written.
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,22 +21,24 @@ use axum::http::{header, HeaderMap};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::serve::ListenerExt;
 use axum::Router;
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Engine, GenerateRequest, Generation};
 use sparkplug_core::{ChatDialect, Health, Rejected, Tokenizer};
 
 mod chat;
+mod conn;
 pub mod errors;
 pub mod json;
 pub mod metrics;
+mod outbox;
 pub mod parser;
 pub mod prompt;
 pub mod schema;
 pub mod stop;
 pub mod template;
 
+pub use conn::configure_socket;
 pub use errors::ApiError;
 pub use metrics::{Outcome, ServerMetrics};
 pub use prompt::{Renderer, Specials};
@@ -99,6 +103,11 @@ pub struct ServerConfig {
     pub strict_requests: bool,
     /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling.
     pub keep_alive: Duration,
+    /// `--client-timeout`: a client that takes nothing for this long while there is something for
+    /// it, or that has vanished for this long, has given up its request. `None`: never.
+    pub client_timeout: Option<Duration>,
+    /// The most a stream may hold for a client that reads more slowly than the model writes.
+    pub max_stream_backlog_bytes: usize,
     /// The architecture's prompt dialect.
     pub dialect: ChatDialect,
 }
@@ -122,6 +131,8 @@ impl Default for ServerConfig {
             stream_granularity: StreamGranularity::Step,
             strict_requests: false,
             keep_alive: Duration::from_secs(15),
+            client_timeout: Some(Duration::from_secs(30)),
+            max_stream_backlog_bytes: 8 << 20,
             dialect: ChatDialect::MistralV15,
         }
     }
@@ -156,20 +167,6 @@ struct Inner {
 pub struct ConnCounters {
     pub accepted: AtomicU64,
     pub nodelay: AtomicU64,
-}
-
-/// Applies the socket options of `cfg` to an accepted connection.
-pub fn configure_socket(tcp: &tokio::net::TcpStream, cfg: &ServerConfig, counters: &ConnCounters) {
-    counters.accepted.fetch_add(1, Ordering::Relaxed);
-    if cfg.tcp_nodelay {
-        match tcp.set_nodelay(true).and_then(|_| tcp.nodelay()) {
-            Ok(true) => {
-                counters.nodelay.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(false) => tracing::warn!("TCP_NODELAY did not stick on an accepted connection"),
-            Err(e) => tracing::warn!("cannot set TCP_NODELAY: {e}"),
-        }
-    }
 }
 
 /// Shared server state.
@@ -245,15 +242,14 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Serves `router(state)` on `listener` until `shutdown` resolves. Accepted sockets get the
-/// options of [`configure_socket`] (`TCP_NODELAY` by default).
+/// options of [`configure_socket`] (`TCP_NODELAY` by default, and the client timeout).
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let (cfg, counters) = (state.0.cfg.clone(), state.0.conn.clone());
-    let listener = listener.tap_io(move |tcp| configure_socket(tcp, &cfg, &counters));
-    axum::serve(listener, router(state)).with_graceful_shutdown(shutdown).await
+    let listener = conn::Accept { listener, cfg: state.0.cfg.clone(), counters: state.0.conn.clone() };
+    axum::serve(listener, router(state).into_make_service_with_connect_info::<conn::Conn>()).with_graceful_shutdown(shutdown).await
 }
 
 async fn authenticate(State(s): State<AppState>, headers: HeaderMap, req: Request, next: Next) -> Response {

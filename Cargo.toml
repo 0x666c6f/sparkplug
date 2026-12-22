@@ -45,6 +45,7 @@ rayon = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 smallvec = "1"
+socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
 base64 = "0.22"
 tempfile = "3"
