@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""Runs `sparkplug serve` under mixed traffic while things go wrong around it, and holds it to gate G-S1
+(docs/SPEC.md): no error, no broken invariant, no memory beyond the start-up plan, no loss of speed.
+
+    deploy/soak/soak.py ARTIFACT.splug [--minutes 30] [--out DIR] [--disk DIR] [-- FLAGS-OF-SERVE]
+
+First the steady part, --minutes long, on one server. Its clients are those of `sparkplug bench --suite soak`, which
+check every answer; beside them others leave in the middle of a request or stop reading. Meanwhile the trace
+collector is out of reach, hangs, refuses and recovers.
+
+Then what needs a pause, about a minute: the disk of the SSD prefix cache takes no more bytes when a conversation is to
+be saved (the engine saves only while it has nothing else to do); a drain with a conversation in every slot, half of
+them in the middle of an answer; and a kill. The next server has to know the conversations.
+
+The exit code is 0 if everything held, 1 if something did not, and 2 if there was no soak. The logs, the samples of
+/metrics and the result (soak.json) are in DIR. docs/OPS_DEPLOY.md says how to read them.
+"""
+import argparse
+import http.client
+import json
+import os
+import random
+import re
+import resource
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+MIB = 1 << 20
+GIB = 1 << 30
+
+GRACE = 3  # --shutdown-grace of the servers, in seconds: not enough for an answer that fills the context
+DRAIN_MARGIN = 20  # what a drain may take beyond it: 10 s to save, 5 for the self-check, 5 for connections and traces
+READY = 300  # until a server listens, as TimeoutStartSec of the unit
+SAVED = 180  # until an idle server has saved what is in its slots, at the rate it keeps to
+STUCK = 120  # until a request counts as lost
+
+# What a process may take that the plan does not name: stacks and heaps of its threads, buffers of connections.
+COMMITTED_SLACK = 256 * MIB
+# The same over the second half, when everything has been used once: what still grows then is a leak.
+LATE_SLACK = 64 * MIB
+# How far the machine's available memory may move over the second half. A leak on the device shows nowhere else.
+MACHINE_SLACK = 512 * MIB
+DRIFT_PERCENT = 2.0
+# The SSD prefix cache writes nothing while less than this is free on its file system (ADR-008).
+CACHE_RESERVE = 16 * GIB
+
+WORDS = """harbour ledger salt winter engine copper letter market orchard signal bridge kettle island paper candle river
+station velvet garden thunder pocket mirror ladder compass meadow anchor basket lantern quarry timber""".split()
+
+
+class Stop(Exception):
+    """The soak cannot go on."""
+
+
+# ---- the server ------------------------------------------------------------------------------
+
+
+class Server:
+    """One `sparkplug serve`. Its log comes through this process, so that it is there however the server ends."""
+
+    count = 0
+
+    def __init__(self, command, out):
+        Server.count += 1
+        self.name = f"server {Server.count}"
+        self.address = None
+        self.lines = []
+        self.listening = threading.Event()
+        self.started = time.monotonic()
+        # Without its own SPARKPLUG_* variables: the soak is what its command line says.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SPARKPLUG_")}
+        # Python ignores SIGXFSZ, and with restore_signals off so does the server: `Disk` needs that.
+        self.process = subprocess.Popen(
+            command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", restore_signals=False
+        )
+        self.reader = threading.Thread(target=self.read, args=(out / f"server-{Server.count}.log",), daemon=True)
+        self.reader.start()
+
+    def read(self, file):
+        with open(file, "w") as log:
+            for line in self.process.stderr:
+                self.lines.append(line.rstrip("\n"))
+                log.write(line)
+                log.flush()
+                if found := re.match(r"listening on (.+):(\d+)$", line):
+                    self.address = (found[1], int(found[2]))
+                    self.listening.set()
+        self.listening.set()
+
+    def wait_ready(self):
+        """Seconds from its start until it listens."""
+        self.listening.wait(READY)
+        if not self.address:
+            raise Stop(f"{self.name} does not start (exit code {self.process.poll()}):\n" + "\n".join(self.lines[-15:]))
+        took = time.monotonic() - self.started
+        self.model = self.call("GET", "/v1/models")[1]["data"][0]
+        self.letter = self.call("POST", "/tokenize", {"prompt": "a", "add_special_tokens": False})[1]["tokens"][0]
+        return took
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def said(self, text):
+        return [line for line in self.lines if text in line]
+
+    def end(self, signum, limit):
+        """Sends the signal and returns the exit code, and the seconds it took; None if it is still there after `limit`."""
+        began = time.monotonic()
+        self.process.send_signal(signum)
+        try:
+            code = self.process.wait(limit)
+        except subprocess.TimeoutExpired:
+            code = None
+            self.process.kill()
+            self.process.wait()
+        took = time.monotonic() - began
+        self.reader.join(10)
+        return code, took
+
+    # ---- what it says
+
+    def call(self, method, path, body=None, timeout=STUCK):
+        """One request on a connection of its own: the status, and the JSON or the text that came."""
+        connection = http.client.HTTPConnection(*self.address, timeout=timeout)
+        try:
+            data = None if body is None else json.dumps(body)
+            connection.request(method, path, data, {"Content-Type": "application/json", "Connection": "close"})
+            response = connection.getresponse()
+            text = response.read().decode("utf-8", "replace")
+        finally:
+            connection.close()
+        try:
+            return response.status, json.loads(text)
+        except ValueError:
+            return response.status, text
+
+    def metrics(self):
+        _, text = self.call("GET", "/metrics", timeout=30)
+        values = {}
+        for line in text.splitlines():
+            if line and not line.startswith("#"):
+                series, _, value = line.rpartition(" ")
+                values[series] = float(value)
+        return values
+
+    def chat(self, messages, tokens=None, **more):
+        """The body of a chat request. Without a number of `tokens` the answer fills the context: there is one letter it
+        may say, so that nothing ends it before."""
+        length = {"logit_bias": {str(self.letter): 100}} if tokens is None else {"max_tokens": tokens}
+        return {"model": self.model["id"], "messages": messages, "temperature": 0, **length, **more}
+
+    def ask(self, messages, tokens):
+        """The answer to a chat request, all of it, and its usage."""
+        status, answer = self.call("POST", "/v1/chat/completions", self.chat(messages, tokens))
+        if status != 200:
+            raise Stop(f"{self.name} answers a request with {status}: {answer}")
+        message, usage = answer["choices"][0]["message"], answer["usage"]
+        return (message.get("reasoning") or message.get("reasoning_content") or "", message.get("content") or ""), usage
+
+
+def text(seed, words):
+    draw = random.Random(seed)
+    return " ".join(draw.choice(WORDS) for _ in range(words))
+
+
+def talk(server, seed):
+    """A conversation, long enough to be worth saving."""
+    return [{"role": "user", "content": text(seed, max(20, min(2000, server.model["max_model_len"] // 64)))}]
+
+
+def becomes(so, limit):
+    """Looks until it is so, or until `limit` seconds are over: whether it is so."""
+    until = time.monotonic() + limit
+    while not so():
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+class Stream(threading.Thread):
+    """A streamed answer, read to its end."""
+
+    def __init__(self, server, messages, tokens=None):
+        super().__init__(daemon=True)
+        self.server, self.body = server, server.chat(messages, tokens, stream=True)
+        self.begun = threading.Event()
+        self.status = self.finish = self.error = self.broke = None
+        self.done = False
+        self.start()
+
+    def run(self):
+        connection = http.client.HTTPConnection(*self.server.address, timeout=STUCK)
+        try:
+            connection.request("POST", "/v1/chat/completions", json.dumps(self.body), {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            self.status = response.status
+            if self.status != 200:
+                self.error = json.loads(response.read())["error"]["code"]
+                return
+            for line in response:
+                data = line.decode("utf-8", "replace").strip().removeprefix("data: ")
+                if data == "[DONE]":
+                    self.done = True
+                elif data.startswith("{"):
+                    event = json.loads(data)
+                    if "error" in event:
+                        self.error = event["error"]["code"]
+                    elif event["choices"]:
+                        self.finish = event["choices"][0].get("finish_reason") or self.finish
+                        self.begun.set()
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            self.broke = repr(e)
+        finally:
+            connection.close()
+            self.begun.set()
+
+    def told(self):
+        """Whether the client knows how its answer ended: it is complete, or the server has said why it is not."""
+        return not self.broke and ((self.done and self.finish is not None) or self.error is not None)
+
+
+# ---- what goes wrong ---------------------------------------------------------------------------
+
+
+class Rude(threading.Thread):
+    """Clients that do not keep to the rules, one after the other. What they get is nobody's concern: the server has
+    to live with them, and to serve the others."""
+
+    def __init__(self, server):
+        super().__init__(daemon=True)
+        self.server, self.over, self.count = server, threading.Event(), 0
+        self.start()
+
+    def run(self):
+        body = json.dumps(self.server.chat([{"role": "user", "content": text(1, 12)}], 200, stream=True)).encode()
+        whole = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%b" % (len(body), body)
+        # What is sent, and for how many seconds nothing is read of the answer before the connection is gone.
+        ways = [
+            (b"", 0),
+            (b"GET /heal", 0),
+            (b"GET /healthz HTTP/1.1\r\nHost: x\r\n", 1),
+            (whole[:-20], 0.2),
+            (b"\xff\x00\x137\r\n\r\n", 0),
+            (whole, 0),
+            (whole, 0.3),
+            (whole, 2),
+        ]
+        while not self.over.is_set():
+            send, wait = ways[self.count % len(ways)]
+            self.count += 1
+            try:
+                with socket.create_connection(self.server.address, timeout=5) as s:
+                    if self.count % 3 == 0:
+                        # Closed with a reset, as a client that was killed.
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    s.sendall(send)
+                    self.over.wait(wait)
+            except OSError:
+                pass
+            self.over.wait(0.1)
+
+
+class Collector:
+    """The trace collector of the servers, on a port of its own: `refuse` (nobody listens), `hang` (it takes
+    connections and never answers), or the HTTP status it answers with."""
+
+    def __init__(self):
+        self.behaviour, self.answered = "refuse", 0
+        self.socket = socket.socket()
+        self.socket.bind(("127.0.0.1", 0))
+        self.address = "127.0.0.1:%d" % self.socket.getsockname()[1]
+
+    def become(self, behaviour):
+        if self.behaviour == "refuse":
+            self.socket.listen(16)
+        if behaviour != "hang" and self.behaviour in ("refuse", "hang"):
+            threading.Thread(target=self.serve, daemon=True).start()
+        self.behaviour = behaviour
+
+    def serve(self):
+        while True:
+            connection, _ = self.socket.accept()
+            threading.Thread(target=self.answer, args=(connection,), daemon=True).start()
+
+    def answer(self, connection):
+        try:
+            with connection, connection.makefile("rb") as request:
+                connection.settimeout(30)
+                while request.readline().strip():
+                    length = 0
+                    while header := request.readline().strip():
+                        name, _, value = header.partition(b":")
+                        length = int(value) if name.lower() == b"content-length" else length
+                    request.read(length)
+                    connection.sendall(b"HTTP/1.1 %d x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}" % self.behaviour)
+                    self.answered += self.behaviour == 200
+        except OSError:
+            pass
+
+
+class Disk:
+    """The disk that takes no more bytes. With a file system of its own the soak fills it. Without one the server's
+    files get a size limit of nothing, so that every write to them fails (with EFBIG, where a full disk has ENOSPC)."""
+
+    def __init__(self, directory):
+        self.filling = directory and directory / "filling"
+
+    def how(self):
+        return f"{self.filling} takes what is left" if self.filling else "every write to a file fails"
+
+    def full(self, server):
+        if not self.filling:
+            _, hard = resource.prlimit(server.process.pid, resource.RLIMIT_FSIZE)
+            resource.prlimit(server.process.pid, resource.RLIMIT_FSIZE, (0, hard))
+            return
+        with open(self.filling, "wb") as file:
+            piece = 1 << 40
+            while piece >= 4096:
+                try:
+                    os.posix_fallocate(file.fileno(), os.fstat(file.fileno()).st_size, piece)
+                except OSError:
+                    piece //= 2
+
+    def relieved(self, server):
+        if self.filling:
+            self.filling.unlink()
+        elif server.alive():
+            _, hard = resource.prlimit(server.process.pid, resource.RLIMIT_FSIZE)
+            resource.prlimit(server.process.pid, resource.RLIMIT_FSIZE, (hard, hard))
+
+
+# ---- the soak ----------------------------------------------------------------------------------
+
+
+class Result:
+    """What was looked at, and what came of it."""
+
+    def __init__(self, out):
+        self.out, self.checks, self.facts, self.began = out, [], {}, time.monotonic()
+
+    def say(self, line):
+        print(f"{time.monotonic() - self.began:7.1f} s  {line}", flush=True)
+
+    def add(self, verdict, name, detail):
+        self.checks.append({"check": name, "verdict": verdict, "detail": detail})
+        self.say(f"{verdict:4}  {name}: {detail}")
+
+    def check(self, name, held, detail):
+        self.add("ok" if held else "FAIL", name, detail)
+
+    def close(self):
+        failed = [c["check"] for c in self.checks if c["verdict"] == "FAIL"]
+        (self.out / "soak.json").write_text(json.dumps({"ok": not failed, "checks": self.checks, **self.facts}, indent=1) + "\n")
+        self.say(f"FAILED: {', '.join(failed)}" if failed else "everything held")
+        self.say(f"logs, samples and soak.json: {self.out}")
+        return 1 if failed else 0
+
+
+class Sampler(threading.Thread):
+    """Reads /healthz and /metrics as Prometheus would, and keeps the pages."""
+
+    KEPT = re.compile(r"sparkplug_((process_memory|unified_memory|state|memory_plan)_bytes|self_check|ssd_prefix_cache|trace_export|requests_total)")
+
+    def __init__(self, server, out, every):
+        super().__init__(daemon=True)
+        self.server, self.every, self.over = server, every, threading.Event()
+        self.samples, self.problems = [], []
+        self.file = open(out / "samples.jsonl", "w")
+        self.take()
+        self.start()
+
+    def take(self):
+        page = self.server.metrics()
+        self.samples.append((time.monotonic(), page))
+        kept = {series: value for series, value in page.items() if self.KEPT.match(series)}
+        self.file.write(json.dumps({"t": round(time.monotonic() - self.server.started, 1), **kept}) + "\n")
+        self.file.flush()
+
+    def run(self):
+        while not self.over.wait(self.every):
+            try:
+                status, health = self.server.call("GET", "/healthz", timeout=30)
+                if status != 200:
+                    self.problems.append(f"/healthz: {status} {health}")
+                self.take()
+            except (OSError, http.client.HTTPException) as e:
+                if self.server.alive() and not self.over.is_set():
+                    self.problems.append(f"/healthz or /metrics: {e!r}")
+
+    def finish(self):
+        self.over.set()
+        self.join(60)
+        self.take()
+        return self.samples
+
+
+def value(page, series):
+    return page.get(f"sparkplug_{series}", 0.0)
+
+
+def steady(o, result, server, collector):
+    """The long part, on one server."""
+    seconds = max(6, round(o.minutes * 60))
+    first = server.metrics()
+    sampler = Sampler(server, o.out, min(15, max(0.5, seconds / 200)))
+    rude = Rude(server)
+    url = "http://%s:%d" % server.address
+    bench = [o.sparkplug, "bench", "--suite", "soak", "--url", url, "--duration", str(seconds), "--max-concurrency", str(o.clients)]
+    with open(o.out / "bench.log", "w") as log:
+        clients = subprocess.Popen([*bench, "--report", o.out / "bench.json"], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    began = time.monotonic()
+
+    def until(moment):
+        while (left := moment - time.monotonic()) > 0:
+            if not server.alive() or clients.poll() is not None:
+                return
+            time.sleep(min(left, 0.2))
+
+    def asked():
+        status, answer = server.call("POST", "/selfcheck")
+        result.check("self-check on request", status == 200, f"{status} {json.dumps(answer)}")
+
+    # The first and the last sixth are the windows whose speed is compared. Nothing changes in them.
+    for at, what, act in [
+        (0.20, "the trace collector takes connections and never answers", lambda: collector.become("hang")),
+        (0.40, "somebody asks for a self-check", asked),
+        (0.50, "the trace collector answers 503", lambda: collector.become(503)),
+        (0.60, "the trace collector is back", lambda: collector.become(200)),
+    ]:
+        until(began + at * seconds)
+        if not server.alive() or clients.poll() is not None:
+            break
+        result.say(what)
+        act()
+    try:
+        code = clients.wait(began + seconds + 180 - time.monotonic())
+    except subprocess.TimeoutExpired:
+        clients.kill()
+        code = "none: it did not end"
+    rude.over.set()
+    rude.join(10)
+    if not server.alive():
+        result.check("the server lives", False, f"exit code {server.process.poll()}: {(server.said('sparkplug: ') or ['no reason given'])[-1]}")
+        raise Stop("there is nothing left to look at")
+    samples = sampler.finish()
+    last = samples[-1][1]
+
+    if code != 0:
+        raise Stop(f"the clients did not come to an end (exit code {code}): see bench.log")
+    soak = json.loads((o.out / "bench.json").read_text())
+    result.facts["clients"] = {k: soak.get(k) for k in ("requests", "tokens", "errors", "invariant_checks", "invariant_violations", "drift_pct", "scenarios")}
+    lines = (soak["error_lines"] + soak["violation_lines"])[:3]
+    detail = f"{soak['requests']} requests, {soak['tokens']} tokens, {rude.count} rude clients"
+    result.check("errors", soak["errors"] == 0, f"{soak['errors']} in {detail}" + "".join(f"\n{'':18}{line}" for line in lines))
+    result.check("invariants", soak["invariant_violations"] == 0, f"{soak['invariant_violations']} broken in {soak['invariant_checks']} checks")
+    failed = value(last, 'requests_total{outcome="failed"}')
+    detail = f"{failed:.0f} requests failed; /healthz and /metrics gave no answer {len(sampler.problems)} times {sampler.problems[:2]}"
+    result.check("the server's own count", failed == 0 and not sampler.problems, detail)
+
+    memory(o, result, server, samples, first)
+
+    drift = soak["drift_pct"]
+    speed = "no figure" if drift is None else f"{drift:+.2f} % from the first sixth to the last"
+    if o.reference or o.minutes < 30:
+        result.add("note", "speed", f"{speed}; judged on a device, after 30 minutes")
+    else:
+        result.check("speed", drift is not None and abs(drift) <= DRIFT_PERCENT, f"{speed}, {DRIFT_PERCENT} % at most")
+
+    passed, wrong = (value(last, f'self_checks_total{{result="{r}"}}') for r in ("passed", "wrong"))
+    result.check("self-checks", passed >= 3 and wrong == 0, f"{passed:.0f} passed, {wrong:.0f} wrong")
+
+    accepted, failures = value(last, 'trace_export_spans_total{result="accepted"}'), value(last, "trace_export_failures_total")
+    dropped = value(last, 'trace_export_spans_total{result="dropped"}')
+    detail = f"{failures:.0f} failed attempts, then {accepted:.0f} spans accepted; {dropped:.0f} dropped meanwhile"
+    result.check("trace collector", failures > 0 and accepted > 0 and collector.answered > 0, detail)
+
+
+def memory(o, result, server, samples, first):
+    """G-S1: "no growth of committed memory beyond the start-up plan"."""
+    of = lambda page, kind: value(page, f'process_memory_bytes{{kind="{kind}"}}')  # noqa: E731
+    plan = {part: value(first, f'memory_plan_bytes{{part="{part}"}}') for part in ("weights", "slots", "checkpoints", "ram_tier", "scratch")}
+    half = samples[len(samples) // 2][1]
+    last = samples[-1][1]
+    peak = {kind: max(of(page, kind) for _, page in samples) - of(first, kind) for kind in ("committed", "anonymous")}
+    late = of(last, "anonymous") - of(half, "anonymous")
+    available = value(half, 'unified_memory_bytes{kind="available"}') - value(last, 'unified_memory_bytes{kind="available"}')
+    result.facts["memory"] = {"plan": plan, "growth": peak, "anonymous_second_half": late, "available_second_half": -available}
+    # Everything is allocated before the first request. On a device that is all there is to it; the reference
+    # backend's memory is allocated as well, and its pages come when they are first written to.
+    grown = f"{mib(peak['committed'])} since the first request, {mib(COMMITTED_SLACK)} at most"
+    result.check("committed memory", peak["committed"] <= COMMITTED_SLACK, grown)
+    planned = sum(plan[part] for part in ("slots", "checkpoints", "ram_tier", "scratch")) if o.reference else 0
+    limit = planned + COMMITTED_SLACK
+    result.check("anonymous memory", peak["anonymous"] <= limit, f"{mib(peak['anonymous'])} since the first request, {mib(limit)} at most")
+    if o.minutes >= 4 or not o.reference:
+        result.check("anonymous memory, second half", late <= LATE_SLACK, f"{mib(late)}, {mib(LATE_SLACK)} at most")
+    detail = f"{mib(-available)} available over the second half"
+    if o.reference or available <= MACHINE_SLACK:
+        result.add("note", "the machine", detail)
+    else:
+        result.check("the machine", False, f"{detail}: a leak on the device, or another process")
+
+
+def mib(size):
+    return f"{size / MIB:+.1f} MiB"
+
+
+def full_disk(o, result, server, disk):
+    """The disk takes no more bytes when conversations are to be saved. They are answered all the same."""
+    cache = lambda series: value(server.metrics(), f"ssd_prefix_cache_{series}")  # noqa: E731
+    saved = becomes(lambda: cache("unsaved_slots") == 0, SAVED)
+    if o.cache_has_room:
+        detail = f"{cache('unsaved_slots'):.0f} slots unsaved, {cache('live_checkpoints'):.0f} restore points on the drive"
+        result.check("the server saves when it is idle", saved and cache("live_checkpoints") > 0, detail)
+    result.say(f"the disk is full: {disk.how()}")
+    signs = ("write_errors_total", "txns_refused_total", "writes_disabled")
+    before = {sign: cache(sign) for sign in signs}
+    disk.full(server)
+    try:
+        for i in range(3):
+            server.ask(talk(server, 100 + i), 24)
+        noticed = becomes(lambda: any(cache(sign) > before[sign] for sign in signs), SAVED if o.cache_has_room else 1)
+        server.ask(talk(server, 100), 24)
+        status, _ = server.call("GET", "/healthz")
+    finally:
+        disk.relieved(server)
+    seen = ", ".join(f"{sign} +{n:.0f}" for sign in signs if (n := cache(sign) - before[sign]) > 0)
+    if noticed:
+        result.check("full disk", status == 200, f"{seen}; 4 requests answered, /healthz {status}")
+    else:
+        result.add("FAIL" if o.cache_has_room else "note", "full disk", "the SSD prefix cache wrote nothing in that time")
+
+
+def restarts(o, result, server, start):
+    """A server is stopped, starts again, and nobody loses more than the answer that was cut off."""
+    code, took = server.end(signal.SIGTERM, GRACE + DRAIN_MARGIN)
+    result.check("drain of an idle server", code == 0, f"exit code {code} after {took:.1f} s")
+
+    # A conversation in every slot. The answers of one half are complete, the others go on until they are cut off.
+    server = start()
+    talks = [talk(server, 200 + i) for i in range(o.clients)]
+    half = (o.clients + 1) // 2
+    before = [server.ask(messages, 24)[0] for messages in talks[:half]]
+    streams = [Stream(server, messages) for messages in talks[half:]]
+    for s in streams:
+        s.begun.wait(STUCK)
+    hello = server.chat([{"role": "user", "content": "hello"}], 1)
+    ended, late = [], []
+    ending = threading.Thread(target=lambda: ended.append(server.end(signal.SIGTERM, GRACE + DRAIN_MARGIN)))
+    ending.start()
+    while ending.is_alive():
+        try:
+            # Not before the signal has arrived: a request that is answered takes a slot from a conversation.
+            if late or server.call("GET", "/healthz", timeout=30)[0] == 503:
+                status, answer = server.call("POST", "/v1/chat/completions", hello, timeout=GRACE + DRAIN_MARGIN)
+                late.append((status, answer["error"]["code"] if status != 200 else "answered"))
+        except (OSError, http.client.HTTPException):
+            break  # it has closed its socket
+        time.sleep(0.05)
+    ending.join()
+    code, took = ended[0]
+    for s in streams:
+        s.join(STUCK)
+    result.check("drain", code == 0, f"exit code {code} after {took:.1f} s, with {len(streams)} streams open and {GRACE} s for them")
+    ends = [str(s.broke or s.error or s.finish) for s in streams]
+    detail = ", ".join(f"{ends.count(end)} times {end}" for end in sorted(set(ends)))
+    result.check("streams in a drain", all(s.told() for s in streams), detail)
+    result.check("whoever comes in a drain", set(late) == {(503, "shutting_down")}, f"{len(late)} times {sorted(set(late))}")
+
+    server = start()
+    resumed(o, result, server, "after a restart", talks, before)
+
+    streams = [Stream(server, talk(server, 300 + i)) for i in range(o.clients)]
+    for s in streams:
+        s.begun.wait(STUCK)
+    server.end(signal.SIGKILL, 30)
+    server = start()
+    resumed(o, result, server, "after a kill", talks, before)
+    code, took = server.end(signal.SIGTERM, GRACE + DRAIN_MARGIN)
+    result.check("last drain", code == 0, f"exit code {code} after {took:.1f} s")
+
+
+def resumed(o, result, server, when, talks, before):
+    """The conversations go on where they were: with the same answers, and without computing their prompts again."""
+    answers = [server.ask(messages, 24) for messages in talks]
+    same = sum(answer == old for (answer, _), old in zip(answers, before))
+    result.check(f"answers {when}", same == len(before), f"{same} of {len(before)} are the same")
+    cached = [(usage["prompt_tokens_details"]["cached_tokens"], usage["prompt_tokens"]) for _, usage in answers]
+    detail = ", ".join(f"{c} of {n}" for c, n in cached) + " prompt tokens"
+    if o.cache_has_room:
+        result.check(f"prefix cache {when}", all(c >= n / 2 for c, n in cached), detail)
+    else:
+        result.add("note", f"prefix cache {when}", f"{detail}; the SSD prefix cache writes nothing where less than 16 GiB are free")
+
+
+def options():
+    own, flags = sys.argv[1:], []
+    if "--" in own:
+        at = own.index("--")
+        own, flags = own[:at], own[at + 1 :]
+    usage = "%(prog)s ARTIFACT.splug [options] [-- FLAGS-OF-SERVE]"
+    p = argparse.ArgumentParser(usage=usage, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("artifact", type=Path)
+    p.add_argument("--sparkplug", metavar="BIN", help="the binary (default: target/release/sparkplug of this repository, or the one on PATH)")
+    p.add_argument("--minutes", type=float, default=30, help="how long the steady part takes; G-S1 asks for 30")
+    p.add_argument("--clients", type=int, default=8, help="clients at a time, and slots of the server")
+    p.add_argument("--out", type=Path, metavar="DIR", help="where the logs go (default: a new directory for temporary files)")
+    disk = "the root of a file system that nobody else uses: the SSD prefix cache goes there, and the soak fills it to the last byte"
+    p.add_argument("--disk", type=Path, metavar="DIR", help=disk)
+    o = p.parse_args(own)
+    o.flags = flags
+    built = Path(__file__).resolve().parents[2] / "target/release/sparkplug"
+    o.sparkplug = o.sparkplug or (str(built) if built.exists() else shutil.which("sparkplug"))
+    if not o.sparkplug or not o.artifact.exists():
+        p.error("there is no such artifact" if o.sparkplug else "there is no sparkplug binary: name it with --sparkplug")
+    if o.disk and not os.path.ismount(o.disk):
+        p.error(f"--disk {o.disk}: not a file system of its own. The soak would fill the disk for everybody")
+    o.out = o.out or Path(tempfile.mkdtemp(prefix="sparkplug-soak-"))
+    o.out.mkdir(parents=True, exist_ok=True)
+    return o
+
+
+def main():
+    o = options()
+    result = Result(o.out)
+    collector, disk = Collector(), Disk(o.disk)
+    servers = []
+    cache = (o.disk or o.out) / "prefixes"
+    answers = o.out / "answers.json"
+    command = [o.sparkplug, "serve", str(o.artifact), *o.flags, "--self-check", str(answers)]
+    try:
+        # What this machine says now is what it has to say after the soak. The artifact's own answers are better.
+        beside = o.artifact.with_suffix(".selfcheck.json")
+        if beside.exists():
+            shutil.copy(beside, answers)
+        else:
+            recorded = subprocess.run([*command, "--self-check-record"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if recorded.returncode != 0:
+                raise Stop(f"the answers for the self-check could not be recorded (exit code {recorded.returncode}):\n{recorded.stderr[-2000:]}")
+        interval = str(max(1, round(o.minutes * 60 / 12)))
+        command += ["--host", "127.0.0.1", "--port", "0", "--log-level", "info", "--max-concurrency", str(o.clients)]
+        command += ["--shutdown-grace", str(GRACE), "--self-check-interval", interval, "--ssd-cache", str(cache), "--otlp-endpoint", collector.address]
+
+        def start():
+            server = Server(command, o.out)
+            servers.append(server)
+            took = server.wait_ready()
+            result.say(f"{server.name} is ready after {took:.2f} s")
+            result.facts.setdefault("ready_s", []).append(round(took, 3))
+            return server
+
+        server = start()
+        o.reference = bool(server.said("backend reference"))
+        free = os.statvfs(cache)
+        o.cache_has_room = free.f_bavail * free.f_frsize > CACHE_RESERVE + GIB
+        steady(o, result, server, collector)
+        full_disk(o, result, server, disk)
+        restarts(o, result, server, start)
+        for s in servers:
+            result.check(f"log of {s.name}", not s.said("panicked"), f"{len(s.lines)} lines, {len(s.said('panicked'))} panics")
+    except Stop as e:
+        if not result.checks:
+            print(e, file=sys.stderr)
+            return 2
+        result.check("the soak came to its end", False, str(e))
+    finally:
+        for s in servers:
+            if s.alive():
+                s.process.kill()
+                s.process.wait()
+    return result.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
