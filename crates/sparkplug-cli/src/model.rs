@@ -540,6 +540,11 @@ impl Loaded {
         self.store.pmd_mapped_bytes()
     }
 
+    /// The artifact, for what it says about its model besides the weights.
+    pub fn artifact(&self) -> &dyn WeightStore {
+        self.store.as_ref()
+    }
+
     /// Payload bytes of the artifact (what `pmd_mapped_bytes` is a part of).
     pub fn payload_bytes(&self) -> u64 {
         self.store.artifact().payload_span()

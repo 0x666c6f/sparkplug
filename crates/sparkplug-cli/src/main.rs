@@ -1,6 +1,7 @@
 //! The `sparkplug` binary: serve, run, bench, convert, doctor (API_AND_CLI.md).
 mod bench;
 mod chat;
+mod chat_format;
 mod cli;
 mod config;
 mod convert;

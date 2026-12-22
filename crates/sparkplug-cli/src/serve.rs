@@ -16,6 +16,7 @@ use sparkplug_server::{ReasoningEffort, ReasoningField, ServerConfig, StreamGran
 use tokio::net::TcpSocket;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
+use crate::chat_format;
 use crate::cli::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED, USAGE};
 use crate::model::{self, Loaded, PoolArgs};
@@ -159,8 +160,14 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     if a.warmup {
         warm_up(&m)?;
     }
-    let mtp_k = stated_k(m.engine.config(), m.engine.info().effective_k(a.engine.mtp_k));
-    let cfg = ServerConfig { artifact_uuid: m.uuid_hex.clone(), residency: m.residency.into(), mtp_k, ..cfg };
+    let cfg = ServerConfig {
+        artifact_uuid: m.uuid_hex.clone(),
+        residency: m.residency.into(),
+        mtp_k: stated_k(m.engine.config(), m.engine.info().effective_k(a.engine.mtp_k)),
+        format: chat_format::of(m.artifact()),
+        end_tokens: chat_format::end_tokens(m.artifact()),
+        ..cfg
+    };
     let state = sparkplug_server::AppState::new(m.engine.clone(), Arc::new(m.tokenizer.clone()), cfg);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| Fail::new(UNCLASSIFIED, format!("tokio runtime: {e}")))?;
     let grace = Duration::from_secs(a.shutdown_grace);

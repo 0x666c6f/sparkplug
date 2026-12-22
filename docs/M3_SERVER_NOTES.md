@@ -369,8 +369,6 @@ Since W6:
 
 - **What came of a `prediction`.** The usage fields `accepted_prediction_tokens` and `rejected_prediction_tokens`
   need numbers from the engine.
-- **The renderers of Qwen4 and Muse-Glimmer in `serve`.** They are on `feat/w5-models-tokenizer-qwen4-muse`;
-  the command has to put them into `ServerConfig::format`, and `eos_token_ids` into `end_tokens`.
 - **`echo` with `logprobs`**, which evaluation harnesses use to score a text, needs the log-probabilities of
   the prompt's tokens from the engine.
 - **JSON output** (`response_format`, `text.format`) and `strict` tools need constrained decoding.

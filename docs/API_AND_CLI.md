@@ -541,9 +541,9 @@ reasoning keeps its trailing spaces ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §7).
 
 The two stock models of [ADR-014](ADRs/ADR-014-muse-qwen4.md) have chat formats of their own, which
 `sparkplug_format::chat` renders: `ChatFormat::of` says which one an artifact's model speaks,
-`Request::from_json` reads the fields of §6.1 that a prompt is made of. **The server and the CLI do not call it
-yet:** for such a model the server puts the messages' bare text one after the other (`ChatDialect::Raw`), and
-`sparkplug run` starts a prompt with token 1 where the tokenizer has no `<s>`.
+`Request::from_json` reads the fields of §6.1 that a prompt is made of. `sparkplug serve` lays its chats out with
+it, whether they come in as messages or as the items of `/v1/responses`. **`sparkplug run` does not call it yet:** it
+starts a prompt with token 1 where the tokenizer has no `<s>`.
 
 ```
 Muse-Glimmer  <|begin_of_text|><|start|>system<|message|>S<|eot|>
@@ -569,8 +569,8 @@ Qwen4         <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n  
 same segments, the same ids with the released tokenizers, and a refusal where the arbiter refuses `[TEST]`. Whatever a
 client spells, its text makes no control token; Muse-Glimmer's template also breaks `<|` in it into `< |`, and so does
 this one, since that is the prompt the model knows. **Refused by name:** images, audio and video (the artifacts hold
-the text models), unknown roles, and Muse-Glimmer's tool namespaces, deferred tools and message timestamps. The parser
-of the models' output (§6.5) is not written for either.
+the text models), unknown roles, and Muse-Glimmer's tool namespaces, deferred tools and message timestamps. The
+server reads the models' answers with a parser for each (§6.5), and ends an answer on either token of the last row.
 
 ### 6.5 Parsing the model's output
 

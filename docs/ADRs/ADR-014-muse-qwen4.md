@@ -535,8 +535,8 @@ artifact, undoes them and has the checkpoint's order back `[TEST]`.
 - **A chat with either model needs two things from its server:** the other ids of `eos_token_ids` as stop tokens
   of the request (the engine stops by itself on the first one only; a Muse turn ends on 200008, which is the
   second), and the model's chat format. `sparkplug_format::chat` renders both formats, held to the models' own
-  renderers `[TEST]` ([API_AND_CLI.md](../API_AND_CLI.md) §6.4). The server and the CLI do not call it yet, and
-  nobody has written the parsers of the models' output.
+  renderers `[TEST]` ([API_AND_CLI.md](../API_AND_CLI.md) §6.4). `sparkplug serve` gives its models both, and reads
+  their answers with parsers of its own; `sparkplug run` does not yet.
 - **On any backend but the reference one, both models are refused**, by the names of the missing kernels.
 - **An engine runs Qwen4 from an `fp8` artifact on the reference backend** `[TEST]`. That is for fixtures and for
   comparing kernels: two blocks at the released widths take about 0.4 s a token in cargo's test profile, and 7 s in
