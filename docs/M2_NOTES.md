@@ -813,3 +813,41 @@ a stream at temperature 0. Medians:
 
 K13's full head used to run 5 … 8 rows as a prefill launch, whose sums run in another order. No window had
 that many rows before, so no text was affected.
+
+## 13. Several slots: experts read once, and block shapes
+
+A step of eight slots has 16 rows (K = 1), one of four slots 8. By the study's occupancy model 16 rows take 135
+routes a block to about 71 different experts. The line kernel worked route by route: it read W2 of an
+expert once for each of its routes, and W1 once for every three.
+
+**One read for up to eight routes** (K06, `k06_batch.cu`; the design is in [CUDA_KERNELS.md](CUDA_KERNELS.md)).
+A call of 16 rows alone went from 609–635 to 572–573 µs, one of 24 rows from 823–851 to 648–651 µs. A step
+of up to four rows keeps the line kernel, whose machine code did not change, and so does the drafter
+(MXFP4).
+
+**Every row has the bits it has alone**, at every number of rows from 1 to 24 (`tests/experts.rs`: `h`, `y` and the
+output, with activations of like size and of sizes from 2^-14 to 2^3). Three kernels made wrong on purpose fail
+that test at five rows: the closing sums in another order, the scale fused into the sum, the rotation's
+additions in another order.
+
+**In the server and at c1**, f24d4d4 against this change, runs in turn, medians. The rows with streams are
+decode tok/s with distinct prompts, 128 tokens a stream, at temperature 0. Up to eight of them are the
+suite's; for sixteen, eight more were built by the suite's rule. The c1 row is the G-D1 protocol, tok/s
+including TTFT. No kernel that ran there changed.
+
+| | f24d4d4 | experts read once | Runs, load |
+|---|---:|---:|---|
+| c1, K = 2 (3 rows) | 115.6 | 115.7 | 4 each, 3–4 |
+| c4 (8 rows) | 239.3 | 247.1 | 3 each, 9–11 |
+| c8 (16 rows) | 318.3 | 337.5 | 3 each, 4–31 |
+| c8 with `--mtp-full-batch 8` (24 rows) | 288.4 | 326.5 | 3 each, 9–25 |
+| c16, two programs of eight | 306.1 | 345.7 | 3 each, 5–26 |
+
+Two streams that send the same prompt at temperature 0 choose the same experts row by row. With each of
+the eight suite prompts sent twice, c16 made 375–382 tok/s in two of the runs. Such a figure says more
+about the prompts than about the engine.
+
+**How many blocks an SM gets matters more in the step than alone.** An SM holds five blocks of W1 and two of
+W2. Alone, one W2 block is as fast as two (603–611 against 605–620 µs a call at 16 rows). In the step the
+mixer's kernels run beside them. With four blocks of W1 and one of W2 a step of 16 rows took 37.6 ms (nsys,
+one run each); with five of W1 it took 38.3, with three 40.0, with two 40.7.

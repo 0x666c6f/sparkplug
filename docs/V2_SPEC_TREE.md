@@ -773,7 +773,7 @@ rests on (finding P1-6 of the version 1 review):
 |---|---|---|---|
 | K13 screen, and the draft head's screen | `SPK_M2_SCREEN_ROWS` | a refusal: the engine went to `Failed` | the batch screen: up to 24 rows (`SPK_STEP_ROWS`), 8 to a window |
 | K03 `linear_decode`, INT4 | `kU4MaxRows` | the FP16 path, which rounds differently | `k03_batch.cu`: 5 to 24 rows, each bit for bit as alone |
-| K06 `w25_decode` | `kLineRows` | a kernel that sums in another order | the line kernel: 32 rows (`kStepRows`) |
+| K06 `w25_decode` | `kLineRows` | a kernel that sums in another order | `k06_batch.cu`: 5 to 24 rows, each bit for bit as alone (`kStepRows` would allow 32) |
 | K09 `gdp_decode` | `kMaxRows`, `kMaxChain` | shared memory for 4 rows | a layout by the number of rows, up to 8 |
 | K12 `smqa_attend` | `kSmqaDecodeRows` | a row's sum split over fewer blocks | the rows of a whole window split as one is |
 
