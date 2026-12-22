@@ -125,6 +125,22 @@ fn a_checkpoint_value_that_is_not_finite_is_refused_by_name() {
     t.convert().expect("every value was put back");
 }
 
+/// P2-16: a checkpoint that was trained further and kept its old scales. Divided by 64, they stored most
+/// of the weights at less than half their size.
+#[test]
+fn checkpoint_scales_that_do_not_fit_the_weights_are_refused() {
+    let t = Tiny::new();
+    let name = "layers.2.attention.wk.qscale_weight";
+    let ck = Checkpoint::open(&t.paths.checkpoint).unwrap();
+    let stale: Vec<u8> = ck.read_f32(name).unwrap().iter().flat_map(|s| (s / 64.0).to_le_bytes()).collect();
+    let good = t.poke(name, 0, &stale);
+    let e = t.convert().map(|_| ()).unwrap_err();
+    assert!(matches!(&e, FormatError::Inventory(m) if m.starts_with("blk.1.dsa.qkv_proj: ") && m.contains("does not fit its weights")), "{e}");
+    assert_eq!(t.artifacts(), Vec::<String>::new());
+    t.poke(name, 0, &good);
+    t.convert().expect("the scales were put back");
+}
+
 /// The scales of a W25 file do not come from the checkpoint. The converter looks at those too.
 #[test]
 fn a_w25_scale_that_is_not_finite_is_refused() {

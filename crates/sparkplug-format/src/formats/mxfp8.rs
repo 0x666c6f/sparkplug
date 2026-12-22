@@ -75,8 +75,15 @@ fn finish(w: &[f32], n: usize, k: usize, scales: &[f32], e8m0: Vec<u8>) -> Mxfp8
     Mxfp8Matrix { n, k, codes, e8m0, lossless, max_abs_err }
 }
 
+/// How far a stored weight may lie from its source, as a part of the largest weight of its group. With
+/// the scale that group should have, its largest weight is stored in (224, 448], where E4M3 steps by
+/// 16 or 32: no weight is off by more than 1/17.
+const MAX_GROUP_ERROR: f32 = 1.0 / 16.0;
+
 /// Converts a BF16 weight with the checkpoint's F32 per-(row, 32-column) scales
-/// (`quantize_weight_to_mxfp8`): every scale must be an exact power of two.
+/// (`quantize_weight_to_mxfp8`): every scale must be an exact power of two, and fit its group. A
+/// checkpoint whose weights changed after its scales were computed clamps the large weights
+/// (scale too small) or rounds them to nothing (scale too large).
 pub fn from_checkpoint(w: &[f32], qscale: &[f32], n: usize, k: usize) -> Result<Mxfp8Matrix, FormatError> {
     assert_eq!(w.len(), n * k);
     if k % 32 != 0 || qscale.len() != n * (k / 32) {
@@ -86,7 +93,15 @@ pub fn from_checkpoint(w: &[f32], qscale: &[f32], n: usize, k: usize) -> Result<
     for (i, &s) in qscale.iter().enumerate() {
         e8m0.push(pow2_e8m0(s).ok_or_else(|| FormatError::Inventory(format!("qscale[{i}] = {s} is not a power of two")))?);
     }
-    Ok(finish(w, n, k, qscale, e8m0))
+    let m = finish(w, n, k, qscale, e8m0);
+    for (i, (&s, (x, q))) in qscale.iter().zip(w.chunks(32).zip(m.codes.chunks(32))).enumerate() {
+        let amax = x.iter().fold(0f32, |a, x| a.max(x.abs()));
+        let err = x.iter().zip(q).fold(0f32, |a, (x, &q)| a.max((e4m3_to_f32(q) * s - x).abs()));
+        if err > amax * MAX_GROUP_ERROR {
+            return Err(FormatError::Inventory(format!("qscale[{i}] = {s} does not fit its weights: the largest is {amax}, and one is off by {err}")));
+        }
+    }
+    Ok(m)
 }
 
 /// The online scale of the baseline's MXFP8 linear method for tensors without checkpoint scales:
@@ -197,6 +212,35 @@ mod tests {
         let m2 = from_checkpoint(&w2, &vec![0.25; n], n, k).unwrap();
         assert!(!m2.lossless);
         assert!(from_checkpoint(&w, &vec![0.3; n], n, k).is_err());
+    }
+
+    /// P2-16: scales that belong to other weights than these.
+    #[test]
+    fn a_checkpoint_scale_must_fit_its_weights() {
+        let (n, k) = (16, 64);
+        // Every group has another largest weight, over the whole range that one scale covers.
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 37 % 101) as f32 / 50.0 - 1.0) * (1.0 + (i / 32) as f32 / 32.0)).collect();
+        let fit: Vec<f32> = w.chunks(32).map(|g| pow2(online_exponent(g.iter().fold(0f32, |a, x| a.max(x.abs()))))).collect();
+        let with = |f: f32| from_checkpoint(&w, &fit.iter().map(|s| s * f).collect::<Vec<_>>(), n, k);
+        assert_eq!(with(1.0).unwrap(), online(&w, n, k));
+        // Too large costs the range below the smallest weights first, which E4M3 has to spare.
+        for f in [2.0, 64.0, 4096.0] {
+            with(f).unwrap_or_else(|e| panic!("× {f}: {e}"));
+        }
+        for f in [0.5, 1.0 / 64.0, 65536.0] {
+            assert!(matches!(with(f), Err(FormatError::Inventory(m)) if m.contains("does not fit its weights")), "× {f}");
+        }
+        // One group in the middle is enough, and is named.
+        let mut one = fit.clone();
+        one[13] /= 64.0;
+        let e = from_checkpoint(&w, &one, n, k).unwrap_err();
+        assert!(matches!(&e, FormatError::Inventory(m) if m.starts_with(&format!("qscale[13] = {} does not fit", one[13]))), "{e}");
+
+        // The worst a fitting scale does: 272 lies half-way between 256 and 288. A group of zeros fits any.
+        let mut w = vec![0f32; 2 * 32];
+        w[32] = 272.0;
+        let m = from_checkpoint(&w, &[4.0, 1.0], 2, 32).unwrap();
+        assert_eq!(m.max_abs_err / 272.0, 1.0 / 17.0);
     }
 
     #[test]

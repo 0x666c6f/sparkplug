@@ -482,10 +482,14 @@ reference model.
 - *Tensors with a checkpoint `qscale_weight`* (DSA `wq/wk/wv/wo`, indexer `wq_b`) `[CKPT]`: the checkpoint
   stores a BF16 `weight` and an F32 per-(row, 32-column) scale. The converter asserts every scale is an
   exact power of two, stores `log2(scale) + 127` as E8M0, divides the weight by the scale in FP32, clamps
-  to ±448 and rounds to E4M3 — the baseline's `quantize_weight_to_mxfp8`. It records in
-  `META_PROVENANCE` whether the result reproduces the BF16 weight exactly. Nothing in the baseline asserts
-  that checkpoint weights lie on the E4M3 grid, so `LOSSLESS_FROM_SOURCE` is *measured by the converter*,
-  not assumed.
+  to ±448 and rounds to E4M3 — the baseline's `quantize_weight_to_mxfp8`. A scale must also fit its 32
+  weights: when one of them would be stored with an error above 1/16 of the largest, the scale belongs to
+  other weights (a checkpoint trained further that kept its old scales) and the conversion stops (exit 7).
+  The scale of the online rule below gives at most 1/17, and all 7,962,624 scales of the reference
+  checkpoint are that scale `[MEASURED: scan of the DSA and MTP tensors, 2026-12-22]`. The converter
+  records in `META_PROVENANCE` whether the result reproduces the BF16 weight exactly. Nothing in the
+  baseline asserts that checkpoint weights lie on the E4M3 grid, so `LOSSLESS_FROM_SOURCE` is *measured by
+  the converter*, not assumed.
 - *Latent projections* (`routed_expert_down_proj`, `routed_expert_up_proj`): the checkpoint has no scales
   for them `[CKPT]`; the baseline, with `VLLM_ML5_KEEP_LATENT=1`, builds its MXFP8 linear method for them
   online `[WT:…/nvidia/mxfp4_routed_experts.py:544-546]`. The converter transcribes that method's scale
