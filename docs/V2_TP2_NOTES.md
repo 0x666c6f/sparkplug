@@ -455,8 +455,9 @@ reference backend: 51 tensors, and the tokens, the logits and the drafts of 80 g
 the 32 prompts of G-X1 at K = 0 and at K = 2, and 16 with scripted drafts, of which most are right. With the
 sums as built (`Sums::AsBuilt`) one rank gives every digest `[MEASURED-CPU:
 "one_rank_as_built_is_the_engine"]`. The test that writes this file and compares it with the live engine
-belongs in `crates/sparkplug-models` and is not on this branch; it is handed over as a patch. **Until it is
-merged, nothing notices when the engine's arithmetic changes and the file goes stale.**
+belongs in `crates/sparkplug-models` and is not on this branch; it is handed over as a patch. It passes on this
+branch's base (d2bea75) and on `main` at 314c9ad, whose engine has moved on since `[MEASURED-CPU: 2026-12-22]`.
+**Until it is merged, nothing notices when the engine's arithmetic changes and the file goes stale.**
 
 **Two ranks are one rank.** Against one rank that adds in rank-root order they agree in every bit of every
 exchanged sum, every hidden state, their own halves of the logits, all KV rows and their own heads of the
