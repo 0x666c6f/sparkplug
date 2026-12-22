@@ -1,0 +1,31 @@
+# The stages of tools/ci/ci.sh, one job each. See tools/ci/README.md.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    name: ${{ matrix.stage }}
+    runs-on: ubuntu-24.04-arm # aarch64, like the GB10
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [fmt, clippy, cuda, test]
+    env:
+      RUST: 1.100.1
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt && rustup default "$RUST"
+      # A hosted runner has no model: the seven tests that read its files may skip there, and no others.
+      - run: tools/ci/ci.sh --no-model-files ${{ matrix.stage }}
