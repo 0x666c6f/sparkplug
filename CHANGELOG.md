@@ -89,6 +89,9 @@ All notable changes to this project are documented in this file. The format is b
   A request at K = 0 writes none, and nothing said so of the prefix that it left in a slot, in the RAM tier or on the
   SSD. A request with drafts went on from there, and its drafter attended to rows that nobody had written. That can cost
   accepted drafts, and so speed; no token was wrong.
+- `prod-bench decode --k 0,…` runs its reference at K = 0 outside the prefix cache, and ends with exit code 1 if the
+  server resumes a setting with drafts from what only K = 0 has computed. Sweeps with K = 0 first may show too few
+  accepted drafts, and too low a rate, for the other K where the server is an earlier one.
 
 ## [0.1.0] - 2026-12-22
 
