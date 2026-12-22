@@ -473,13 +473,14 @@ fn hd13_drafts_on_demand_are_made_for_the_slots_of_a_program_together() {
         assert!(steps.contains(&s.steps), "{at}: {} steps, of three tokens nearly every one", s.steps);
     }
     // Where rows are all that counts, a draft that is certain costs no more than any other token. One that is less
-    // sure is not worth its row, and so nobody makes MTP drafts.
+    // sure is not worth its row, and nor is an MTP draft: three of the 60 programs make one for each slot all the
+    // same, one in 17, to see how often it is right.
     let costs = CostLine { row_ms: 1_000.0, ..Default::default() }.costs().unwrap();
-    for (sure, run) in [(1.0, true), (0.9, false)] {
+    for (sure, run, seen) in [(1.0, true, 0), (0.9, false, 3 * 4)] {
         let (host, _) = directed_each(plans(sure));
-        let o = RigOptions { k_policy: KPolicy::Priced(costs.clone()), ..Default::default() };
+        let o = RigOptions { k_policy: KPolicy::Priced(costs), ..Default::default() };
         let (r, script) = beside_one_another(&requests, &want, host, &[[Right, Right]], o);
-        assert_eq!((r.engine.stats().host_drafted > 0, script.on_demand(), script.rewritten()), (run, vec![], (0, 0)), "copies as sure as {sure}");
+        assert_eq!((r.engine.stats().host_drafted > 0, script.on_demand(), script.rewritten()), (run, vec![], (seen, 0)), "copies as sure as {sure}");
     }
 }
 
@@ -633,7 +634,7 @@ mod shipped {
             for ((mtp, host), k_policy) in drafters.flat_map(|d| [(d, KPolicy::Fixed), (d, KPolicy::default())]) {
                 let at = format!("{max_tokens} tokens, {quoted} of {} quoted, {mtp:?}, host: {}, {}", quoted + new, host.is_some(), who_picks(&k_policy));
                 let stand_in = StandIn::from(mtp.unwrap_or(SimulatedMtp::LIVE));
-                let steps = Steps { mtp_k: if mtp.is_some() { 2 } else { 0 }, policy: k_policy.clone(), ..Steps::new(1, host, StepCosts::default()) };
+                let steps = Steps { mtp_k: if mtp.is_some() { 2 } else { 0 }, policy: k_policy, ..Steps::new(1, host, StepCosts::default()) };
                 let rep = replay_engine(&steps, &[Request::new(&truth, prompt.len())], stand_in).unwrap();
                 let r = rig_with(RigOptions {
                     default_k: steps.mtp_k,

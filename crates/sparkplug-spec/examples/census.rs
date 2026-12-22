@@ -18,8 +18,7 @@ use std::error::Error;
 
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_format::{Tekken, TokTab};
-use sparkplug_spec::batch::BatchCosts;
-use sparkplug_spec::census::{sibling_ms, AtCopies, Census, Interval, Mean, Output, Verdict, RANKS};
+use sparkplug_spec::census::{sibling_ms, AtCopies, BatchCosts, Census, Interval, Mean, Output, Verdict, RANKS};
 use sparkplug_spec::json::Json;
 use sparkplug_spec::replay::copied_tokens;
 

@@ -6,12 +6,12 @@
 //! verification keeps a draft only if it is the token sampled for its row, so a host drafter changes how
 //! many tokens a step emits and never which.
 //!
-//! The engine builds one drafter for every request that can be active, once, and lends one to each
-//! request it admits: [`HostDrafter::begin`] with its prompt, [`HostDrafter::extend`] with every token it
-//! emits, [`HostDrafter::proposals`] for each step, and [`HostDrafter::observe`] after a step that ran one of
-//! them. The step that emits the first token has no drafts, and nobody is asked for any, unless
-//! the request says what it expects to answer ([`HostDrafter::predict`]). The calls take and fill borrowed
-//! slices: with a drafter that allocates nothing in them, nothing is allocated between two launches.
+//! The engine builds one drafter for every request that can be active, once, and lends one to each request
+//! it admits: [`HostDrafter::begin`] with its prompt, [`HostDrafter::extend`] with every token it emits,
+//! [`HostDrafter::proposals`] for each step, and [`HostDrafter::observe`] after a step that ran one of
+//! them. The step that emits the first token has no drafts, and nobody is asked for any, unless the request
+//! says what it expects to answer ([`HostDrafter::predict`]). The calls take and fill borrowed slices: with
+//! a drafter that allocates nothing in them, nothing is allocated between two launches.
 //!
 //! **A drafter proposes, the engine decides** (`window`, `batch`). A draft takes a row in the window of
 //! every slot of a program, and a window that holds host drafts holds no others. So whether a proposal runs,

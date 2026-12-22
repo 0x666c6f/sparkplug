@@ -19,8 +19,8 @@
 //! model: [`SimulatedMtp`] stands in for it, right as often on a copy as anywhere or, as a
 //! [`StandIn`], more often, and what depends on it is `[ESTIMATE]` too.
 //! [`replay_mtp`] is the MTP drafter alone, to compare with, and [`replay_trees`] the same drafter
-//! with windows that may branch. [`replay_batch`] runs requests side by side on the streams of a
-//! batch.
+//! with windows that may branch. With feature `engine`, `replay_engine` runs requests side by side on the
+//! streams of an engine, whose own code picks the windows.
 pub use crate::drafter::DraftPolicy;
 use crate::drafter::{LookupDrafter, MIN_MATCH};
 use crate::hybrid::{HybridDrafter, MtpBeside, MtpDrafts, StepCosts, MAX_WINDOW_DRAFTS};
@@ -33,7 +33,7 @@ use crate::{Position, SpecError, TokenId, MAX_ROWS};
 mod batch;
 #[cfg(feature = "engine")]
 mod engine;
-pub use batch::{replay_batch, BatchReport, Request, Served};
+pub use batch::{BatchReport, Request, Served};
 #[cfg(feature = "engine")]
 pub use engine::{replay_engine, Steps};
 

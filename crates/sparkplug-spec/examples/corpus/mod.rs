@@ -804,6 +804,32 @@ impl Input {
     }
 }
 
+/// What the steps of a replay on the engine take: its own table, or another.
+#[cfg(feature = "engine")]
+#[derive(Default)]
+pub struct Costs {
+    pub of: sparkplug_core::engine::StepCosts,
+}
+
+#[cfg(feature = "engine")]
+impl Costs {
+    pub const USAGE: &str = "[--line | --step-costs FILE]";
+
+    /// Whether `flag` is one of these; then `value` is taken for it, if it has one.
+    pub fn take(&mut self, flag: &str, value: &mut dyn FnMut() -> Result<String, String>) -> Result<bool, String> {
+        self.of = match flag {
+            "--line" => sparkplug_core::engine::CostLine::default().costs()?,
+            "--step-costs" => {
+                let path = value()?;
+                let file = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+                sparkplug_spec::engine::step_costs(&file).map_err(|e| format!("{path}: {e}"))?
+            }
+            _ => return Ok(false),
+        };
+        Ok(true)
+    }
+}
+
 /// `f` of every one of `of` on `threads` threads, those of the most `work` first, in their order.
 pub fn each<T: Sync, R: Send>(of: &[T], threads: usize, work: impl Fn(&T) -> usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let mut largest_first: Vec<usize> = (0..of.len()).collect();

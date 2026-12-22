@@ -40,7 +40,7 @@
 //! `tekken.json` of the real vocabulary instead of both.
 use std::process::ExitCode;
 
-use sparkplug_spec::batch::BatchCosts;
+use sparkplug_spec::census::BatchCosts;
 use sparkplug_spec::lookup::{LookupConfig, LEN_BUCKETS};
 use sparkplug_spec::projection::{Head, StepModel};
 use sparkplug_spec::replay::{next_token_hits, replay_hybrid_at, replay_mtp, replay_with, HybridReport, ReplayConfig, ReplayReport, SimulatedMtp, StandIn};

@@ -8,14 +8,15 @@
 //!   the log of a server and the texts it wrote meanwhile.
 //!
 //! It is for tools: it allocates.
-use crate::batch::BatchCosts;
 use crate::json::Json;
 use crate::offer::MAX_WINDOW_DRAFTS;
 use crate::projection::StepModel;
 use crate::SpecError;
 
 mod copies;
+mod costs;
 pub use copies::{AtCopies, Interval, Output};
+pub use costs::BatchCosts;
 
 /// The candidates of the drafter that a census tells apart.
 pub const RANKS: usize = 8;
@@ -210,7 +211,8 @@ struct Prices {
 impl Prices {
     fn new(shared: f64, streams: usize, costs: &BatchCosts) -> Self {
         let sibling = sibling_ms(shared, streams, costs);
-        let chain: [f64; MAX_WINDOW_DRAFTS] = std::array::from_fn(|p| costs.row_price(streams, p + 1, 1.0));
+        let row_ms = |drafts: usize| (costs.rows_ms[streams * (1 + drafts)] - costs.rows_ms[streams * drafts]) / streams as f64;
+        let chain: [f64; MAX_WINDOW_DRAFTS] = std::array::from_fn(|p| row_ms(p + 1));
         let least = chain.iter().fold(sibling, |least, &ms| least.min(ms));
         let each = streams as f64;
         Prices { first: costs.program_ms(streams, streams, Some(1)) / each, chain, sibling, draft: costs.draft_ms[streams] / each, least }

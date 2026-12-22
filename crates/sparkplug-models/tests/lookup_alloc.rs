@@ -234,9 +234,11 @@ fn hd10_nor_do_drafts_on_demand_and_the_drafters_that_ship() {
         answers.iter().enumerate().map(|(i, &t)| if i % 32 >= 24 { (t + 1 + i as u32 % 5) % 512 } else { t }).collect()
     };
     let lookup = LookupDrafter::new(LookupConfig { capacity: 1 << 12, ..Default::default() }, 7).unwrap();
-    let shipped: [(&str, &dyn Fn(&[TokenId]) -> HostDrafterFactory); 2] =
-        [("lookup", &|answers| quoting(quoted(answers), lookup.clone())), ("hybrid", &|answers| quoting(quoted(answers), hybrid()))];
-    for (name, of) in shipped {
+    for name in ["lookup", "hybrid"] {
+        let of = |answers: &[TokenId]| match name {
+            "lookup" => quoting(quoted(answers), lookup.clone()),
+            _ => quoting(quoted(answers), hybrid()),
+        };
         // The windows of several slots are seldom all copies: then the step itself makes the drafts.
         let mut together = 0;
         for n in [1, 4, 8, 16] {
@@ -248,7 +250,7 @@ fn hd10_nor_do_drafts_on_demand_and_the_drafters_that_ship() {
                 k_policy: KPolicy::default(),
                 ..Default::default()
             };
-            let behind = a_warm_step_allocates_nothing(n, of, o, &format!("{name}, {n} slots"));
+            let behind = a_warm_step_allocates_nothing(n, &of, o, &format!("{name}, {n} slots"));
             assert!(n > 1 || behind >= 5, "{name}: {behind} programs behind the steps of a lone slot");
             together += if n > 1 { behind } else { 0 };
         }

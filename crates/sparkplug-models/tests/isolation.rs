@@ -13,14 +13,13 @@
 //! - what it leaves in its slot: the state above and the checkpoints.
 //!
 //! **Who picks the windows.** In ISO-1 to ISO-6 the requests do. Every program drafts at their K
-//! (`KPolicy::Fixed`), a request takes the same steps alone and together, and they are compared step by
-//! step. In ISO-7 to ISO-11 the engine does, as it is meant to run: each program has as many drafts as
-//! pay for its slots (`KPolicy::Priced`), host drafters propose windows of their own, some requests say what
-//! they expect to answer, which is drafted from the first token on, and constraints cut the drafts and go on with
-//! text that is certain. How the
-//! tokens of a request fall into steps then depends on who runs beside it. What each *position* of its
-//! conversation has does not, and that is compared: with the request alone at K = 0, and, for the
-//! drafter, alone at a K of its own.
+//! (`KPolicy::Fixed`), a request takes the same steps alone and together, and they are compared step by step.
+//! In ISO-7 to ISO-11 the engine does, as it is meant to run: each program has as many drafts as pay for its
+//! slots (`KPolicy::Priced`), host drafters propose windows of their own, some requests say what they expect to
+//! answer, which is drafted from the first token on, and constraints cut the drafts and go on with text that is
+//! certain. How the tokens of a request fall into steps then depends on who runs beside it. What each
+//! *position* of its conversation has does not, and that is compared: with the request alone at K = 0, and, for
+//! the drafter, alone at a K of its own.
 //!
 //! A program that reaches the wrong slot, block or row computes with another conversation's
 //! numbers, or leaves its own state unwritten. Either differs in that step or in the next one, also
@@ -586,7 +585,7 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         max_concurrency: s.slots,
         step_batch: s.step_batch.min(MAX_STEP_BATCH),
         default_k: s.default_k,
-        k_policy: s.policy.clone(),
+        k_policy: s.policy,
         full_k_batch: MAX_STEP_BATCH,
         queue_capacity: asks.len(),
         max_prefill_rows: s.max_prefill_rows,

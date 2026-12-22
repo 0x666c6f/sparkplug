@@ -3,16 +3,15 @@
 //! first step.)
 //!
 //! A round is one prefill pass, for a prompt that is not read yet, or a few short ones, and then one
-//! step of every request that decodes: continuous batching with chunked prefill interleaved with
-//! decode (ADR-003 revised). So every stream has as many steps as any other, however many programs a
-//! round takes, and waits for no more than one pass between two of them. Which decoding slots share a
-//! step program, and how long its windows are, is [`plan_steps`]' to say: a program has up to
-//! `step_batch` entries, so sixteen streams take two of eight at least. The windows
-//! of all its slots go through the weights together, and every slot's state is reached through its
-//! own step control block and slot record, entry by entry behind the control addresses. A block is
-//! written only when the host changed it or another request was there, so a stable set of slots
-//! writes nothing between steps. What a program computes for a slot does not depend on the
-//! others: a request emits what it emits alone.
+//! step of every request that decodes: continuous batching with chunked prefill interleaved with decode
+//! (ADR-003 revised). So every stream has as many steps as any other, however many programs a round
+//! takes, and waits for no more than one pass between two of them. Which decoding slots share a step
+//! program, and how long its windows are, is [`plan_steps`]' to say: a program has up to `step_batch`
+//! entries, so sixteen streams take two of eight at least. The windows of all its slots go through the
+//! weights together, and every slot's state is reached through its own step control block and slot
+//! record, entry by entry behind the control addresses. A block is written only when the host changed
+//! it or another request was there, so a stable set of slots writes nothing between steps. What a
+//! program computes for a slot does not depend on the others: a request emits what it emits alone.
 //!
 //! A step is a window of `1 + K` rows (ARCHITECTURE.md §9.3): the request's last token and K drafts,
 //! which the previous step left or the host wrote (`window`). Verification keeps the leading rows whose
@@ -481,9 +480,9 @@ impl Runner {
             step_batch: entries as usize,
             step_rows: step_rows as usize,
             full_k: cfg.full_k_batch as usize,
-            costs: match &cfg.k_policy {
+            costs: match cfg.k_policy {
                 KPolicy::Fixed => None,
-                KPolicy::Priced(costs) => Some(costs.clone()),
+                KPolicy::Priced(costs) => Some(costs),
             },
             programs: 0,
             residents: vec![None; entries as usize],
@@ -807,7 +806,7 @@ impl Runner {
 
     /// What the K of the next programs goes by.
     fn rule(&self) -> KRule {
-        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.clone().unwrap_or_default(), programs: self.programs }
+        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.unwrap_or_default(), programs: self.programs }
     }
 
     /// Gives the request a host drafter, if the engine has them and the request takes what they draft. It

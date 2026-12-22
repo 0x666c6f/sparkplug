@@ -12,7 +12,7 @@ use crate::fail::{Fail, Result};
 /// `--k-policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum KPolicyArg {
-    /// A draft gets a row in a step where it is right more often than the row costs.
+    /// The engine, for each step program, by what a row brings and costs.
     Auto,
     /// Every step makes `--mtp-k` drafts a slot, or one over more than `--mtp-full-batch` slots.
     Fixed,
@@ -98,7 +98,7 @@ impl DraftArgs {
     }
 
     fn costs(&self) -> StepCosts {
-        self.step_costs.as_ref().map(|c| c.costs.clone()).unwrap_or_default()
+        self.step_costs.as_ref().map(|c| c.costs).unwrap_or_default()
     }
 
     /// What `Engine::open_with_drafter` builds the host drafters with, one for every active request.

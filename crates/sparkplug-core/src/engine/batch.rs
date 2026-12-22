@@ -636,7 +636,7 @@ mod tests {
         let free_pass = CostLine { pass_ms: 0.0, batch_ms: 0.0, ..CostLine::default() }.costs().unwrap();
         for (costs, parts) in [(StepCosts::default(), 0), (CostLine::default().costs().unwrap(), 0), (free_pass, 15)] {
             for rows in [40, 24, 11] {
-                let rule = KRule { rows, costs: costs.clone(), ..rule(3, 0) };
+                let rule = KRule { rows, costs, ..rule(3, 0) };
                 let (mut parted, mut short, trials) = (0, 0.0, 300);
                 for trial in 0..trials {
                     let slots: Vec<StepEntry> = (0..1 + rng.below(5)).map(|i| rng.slot(i, 1 + trial % 2)).collect();

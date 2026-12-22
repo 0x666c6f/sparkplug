@@ -1,10 +1,13 @@
 //! The figures of docs/V2_SPEC_TREE.md, table by table, as the document prints them. A number
 //! there that was not measured on a machine is computed here; change the model and these fail.
-use sparkplug_spec::census::{sibling_ms, Census, Verdict, RANKS};
+use sparkplug_core::arch::Drafter as Mtp;
+use sparkplug_core::engine;
+use sparkplug_core::ids::RequestId;
+use sparkplug_spec::census::{sibling_ms, BatchCosts, Census, Verdict, RANKS};
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, Link, ModelShape, StepModel, Window, LINK, NEMOCHONK};
 use sparkplug_spec::replay::{next_token_hits, replay, synth, DraftPolicy, ReplayConfig};
 use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
-use sparkplug_spec::{BatchConfig, BatchCosts, CoRouter, LookupConfig, StepCosts};
+use sparkplug_spec::{CoRouter, LookupConfig, StepCosts};
 
 const M: StepModel = StepModel::REFERENCE;
 const LOOKUP: Drafter = Drafter::None;
@@ -394,74 +397,66 @@ fn section_7_what_the_seam_costs() {
 }
 
 #[test]
-fn section_7_6_what_a_program_costs() {
-    let models = [BatchCosts::of(&M, Head::Screen), BatchCosts::device()];
-    // Streams, drafts per window, MTP drafts made behind it; its rows, and its ms under both.
+fn section_7_6_what_a_program_takes() {
+    let costs = engine::StepCosts::default();
+    // Streams, drafts per window, and what the MTP drafter does behind it; the rows, and the ms by the engine's table.
     let want = [
-        (1, 2, Some(2), 3, ["19.31", "18.46"]),
-        (1, 7, Some(0), 8, ["24.90", "26.31"]),
-        (3, 7, Some(0), 24, ["35.42", "56.80"]),
-        (4, 2, Some(2), 12, ["30.57", "37.43"]),
-        (4, 3, Some(0), 16, ["32.01", "43.14"]),
-        (8, 0, None, 8, ["25.02", "28.53"]),
-        (8, 1, Some(1), 16, ["32.94", "44.06"]),
-        (8, 2, Some(2), 24, ["38.22", "59.60"]),
+        (1, 2, Mtp::Draft(2), 3, "18.2"),
+        (1, 7, Mtp::Track, 8, "24.7"),
+        (3, 7, Mtp::Track, 24, "42.0"),
+        (4, 2, Mtp::Draft(2), 12, "33.9"),
+        (4, 3, Mtp::Track, 16, "35.4"),
+        (8, 0, Mtp::Off, 8, "27.6"),
+        (8, 1, Mtp::Draft(1), 16, "38.7"),
+        (8, 2, Mtp::Draft(2), 24, "50.1"),
     ];
-    let c = BatchConfig::new(16);
+    // The device's programs: 8 entries and 24 rows.
+    let entries = |k: usize| 8.min(24 / (1 + k));
     for (streams, k, mtp, rows, ms) in want {
         assert_eq!(streams * (1 + k), rows);
-        assert!(streams <= c.entries(k), "{streams} windows of {k} drafts in one program");
-        assert_eq!(models.map(|m| fig(m.program_ms(rows, streams, mtp), 2)), ms, "{streams} streams, {k} drafts");
+        assert!(streams <= entries(k), "{streams} windows of {k} drafts in one program");
+        assert_eq!(fig(costs.program_ms(streams, 1 + k, mtp), 1), ms, "{streams} streams, {k} drafts");
     }
-    // What a row adds: to a program of one, of 11, and of 23. The 25th opens another pass.
-    let row = |m: &BatchCosts, r: usize| fig(m.rows_ms[r] - m.rows_ms[r - 1], 2);
-    assert_eq!([2, 12, 24, 25].map(|r| row(&models[0], r)), ["1.78", "0.80", "0.37", "21.93"]);
-    assert_eq!([2, 12, 24, 25].map(|r| row(&models[1], r)), ["1.74", "1.74", "1.74", "13.14"]);
-    // The entries a program of 24 rows holds, and with that the shapes of uniform programs.
-    let entries: Vec<usize> = (0..8).map(|k| c.entries(k)).collect();
+    // The entries a program of 24 rows holds, and with that the shapes of programs.
+    let entries: Vec<usize> = (0..8).map(entries).collect();
     assert_eq!(entries, [8, 8, 8, 6, 4, 4, 3, 3]);
     assert_eq!((entries.iter().sum::<usize>(), entries[..4].iter().sum::<usize>()), (44, 30));
 }
 
-#[test]
-fn section_7_7_what_a_row_has_to_bring_in() {
-    let fits = [BatchCosts::device(), BatchCosts::measured()];
-    let both = |f: &dyn Fn(&BatchCosts) -> String| fits.map(|c| f(&c)).join(" / ");
-    // What the baseline's MTP drafter had at T = 0, by path. What a ms is worth goes by it.
-    let mtp = |c: &BatchCosts, streams: usize| c.mtp_cycle(streams, 2, |k| streams as f64 * [0.676, 0.676 * 0.596][k - 1]);
-    // Streams; the drafts that drafter does best with alone, the tokens per second of all streams then,
-    // and how often a draft has to be accepted for its row to pay. Under both fits.
-    let want = [
-        (1, ["2 / 2", "112.6 / 112.4", "0.20 / 0.22"]),
-        (2, ["2 / 2", "158.6 / 171.6", "0.28 / 0.33"]),
-        (3, ["1 / 2", "197.3 / 208.1", "0.34 / 0.40"]),
-        (4, ["1 / 1", "229.4 / 239.0", "0.40 / 0.46"]),
-        (6, ["1 / 1", "274.3 / 281.6", "0.48 / 0.54"]),
-        (8, ["1 / 1", "304.3 / 309.2", "0.53 / 0.59"]),
-    ];
-    for (streams, want) in want {
-        let got = [
-            both(&|c| mtp(c, streams).0.to_string()),
-            both(&|c| fig(1e3 * mtp(c, streams).1, 1)),
-            both(&|c| fig(c.row_price(streams, 2, mtp(c, streams).1), 2)),
-        ];
-        assert_eq!(got, want, "{streams} streams");
+/// The programs of `streams` streams that all copy, where a draft behind right ones is right with probability
+/// `goes_on`: the drafts of their windows, and how many streams share each if there are several.
+fn programs_of_copies(streams: u64, goes_on: f64) -> String {
+    let mut windows = [engine::k::Window::PLAIN; 8];
+    for (k, w) in windows.iter_mut().enumerate().skip(1) {
+        let right = |k: usize| goes_on.powi(k as i32);
+        (w.drafts, w.tokens, w.needs, w.written) = (k, 1.0 + (1..=k).map(right).sum::<f64>(), 1.0 - right(k), true);
     }
-    // The drafts that pay when every stream copies, and each copy goes on with this probability a token:
-    // 1, 2, 3, 4, 6 and 8 streams to a program of 24 rows.
+    let class = engine::batch::StepClass { host: false, screened: true, speculates: true, room: true };
+    // The MTP drafter's averages (ADR-003).
+    let next = [0.71, 0.71 * 0.56, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let slot = |i| engine::batch::StepEntry { id: RequestId(i), class, windows, next, fixed: false, stepped: 0 };
+    let rule = engine::k::KRule { full: 3, rows: 24, costs: engine::StepCosts::default(), programs: 0 };
+    let plans = engine::batch::plan_steps(&(0..streams).map(slot).collect::<Vec<_>>(), 8, &rule);
+    let mut drafts: Vec<_> = plans.iter().map(|p| p.k.to_string()).collect();
+    drafts.dedup();
+    let shares: Vec<_> = plans.iter().map(|p| p.entries().to_string()).collect();
+    drafts.join(" and ") + &if plans.len() > 1 { format!(" ({})", shares.join(" + ")) } else { String::new() }
+}
+
+#[test]
+fn section_7_7_how_deep_copies_go() {
+    // How often a draft is right behind right ones; for 1, 2, 4, 6, 8 and 16 streams.
     let want = [
-        (0.6, ["3 / 3", "2 / 2", "2 / 1", "1 / 1", "1 / 1", "1 / 1"]),
-        (0.7, ["4 / 4", "3 / 3", "2 / 2", "2 / 2", "2 / 1", "1 / 1"]),
-        (0.8, ["7 / 6", "5 / 4", "4 / 4", "4 / 3", "3 / 2", "2 / 2"]),
-        (0.9, ["7 / 7", "7 / 7", "7 / 7", "5 / 5", "3 / 3", "2 / 2"]),
-        (1.0f64, ["7 / 7", "7 / 7", "7 / 7", "5 / 5", "3 / 3", "2 / 2"]),
+        (0.3, ["1", "1", "1", "1", "0", "0 (8 + 8)"]),
+        (0.5, ["2", "2", "1", "1", "1", "1 (8 + 8)"]),
+        (0.6, ["2", "3", "2", "1", "1", "1 (8 + 8)"]),
+        (0.7, ["4", "3", "3", "3", "2", "2 (8 + 8)"]),
+        (0.8, ["7", "7", "5", "3", "2", "2 (8 + 8)"]),
+        (0.9, ["7", "7", "5", "3", "2", "2 (8 + 8)"]),
+        (1.0, ["7", "7", "5", "7 (3 + 3)", "5 (4 + 4)", "7 and 5 (3 + 3 + 3 + 3 + 4)"]),
     ];
     for (goes_on, want) in want {
-        let depth = |c: &BatchCosts, streams: usize| {
-            let most = 7.min(24 / streams - 1);
-            c.depth(streams, most, mtp(c, streams).1, |k| streams as f64 * goes_on.powi(k as i32))
-        };
-        assert_eq!([1, 2, 3, 4, 6, 8].map(|streams| both(&|c| depth(c, streams).to_string())), want, "{goes_on}");
+        assert_eq!([1, 2, 4, 6, 8, 16].map(|n| programs_of_copies(n, goes_on)), want, "{goes_on}");
     }
 }
 

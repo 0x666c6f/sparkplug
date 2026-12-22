@@ -408,10 +408,10 @@ fn c3_a_constrained_text_is_the_same_at_every_k() {
         assert_eq!(want.len(), form_len(4, 9));
         for (i, pattern) in [ALL_RIGHT, MIXED, ALL_WRONG].into_iter().enumerate() {
             for (j, (k, window)) in [(1, WindowLimits::V1), (2, WindowLimits::V1), (7, WindowLimits::for_k(7).unwrap())].into_iter().enumerate() {
-                let (screen, k_policy) = ((case + i + j) % 2 == 0, [KPolicy::Fixed, KPolicy::default()][(i + j) % 2].clone());
+                let (screen, k_policy) = ((case + i + j) % 2 == 0, [KPolicy::Fixed, KPolicy::default()][(i + j) % 2]);
                 let at = format!("K = {k}, {pattern:?}, {k_policy:?}, screen {screen}, {sampling:?}");
                 let head = HeadConfig { screen, ..Default::default() };
-                let (r, script) = scripted_rig(k, RigOptions { window, head, k_policy: k_policy.clone(), ..Default::default() });
+                let (r, script) = scripted_rig(k, RigOptions { window, head, k_policy, ..Default::default() });
                 script.set(prompt.len(), &want, pattern);
                 let ev = r.run(request());
                 assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), (want.clone(), Some(FinishReason::Stop)), "{at}");

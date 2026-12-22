@@ -33,8 +33,9 @@
 //! them, and [`shape`] makes one window of several chains, joined or branching. [`automaton`] is
 //! the index's rival, a suffix automaton: the tests and the replay hold the index to it.
 //!
-//! For several streams in one step, [`pool`] lends every stream a hybrid drafter of its own and
-//! [`batch`] picks the windows of all of them together, and the programs they share.
+//! In the engine it is the engine that picks the windows, for all of its streams together
+//! (`sparkplug_core::engine::batch`, ADR-003). It lends every request a drafter, which says what there is to
+//! copy and how likely it is right.
 //!
 //! [`replay`] measures what any of these would have drafted on recorded token sequences, without a
 //! model. [`projection`] is the step model of SPEC.md §4 with the window as a parameter, [`rng`] is
@@ -48,7 +49,6 @@
 
 pub mod acceptance;
 pub mod automaton;
-pub mod batch;
 pub mod census;
 pub mod coroute;
 pub mod drafter;
@@ -58,7 +58,6 @@ pub mod hybrid;
 pub mod json;
 pub mod lookup;
 pub mod offer;
-pub mod pool;
 pub mod projection;
 pub mod replay;
 pub mod rng;
@@ -71,12 +70,10 @@ pub mod verify;
 mod frontier;
 
 pub use automaton::SuffixAutomaton;
-pub use batch::{Ask, BatchConfig, BatchCosts, Coordinator, Depth, Packing, Plan};
 pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 pub use drafter::{DraftPolicy, LookupDrafter};
 pub use hybrid::{HybridConfig, HybridDrafter, MtpBeside, MtpDrafts, StepCosts};
 pub use lookup::{LookupConfig, LookupIndex, LookupMatch};
-pub use pool::{DrafterPool, Lease};
 pub use shape::Shape;
 pub use tree::{DraftTree, NodeId, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
 pub use verify::{Draw, Outcome, Rollback, Row, Rule, SamplingParams, StepState, TargetRows, Verifier, VerifyInput};
@@ -106,8 +103,6 @@ pub enum SpecError {
     Draft(&'static str),
     /// A state ring too small for the window.
     Ring(&'static str),
-    /// A drafter of a pool that is no longer the stream's.
-    Lease(&'static str),
 }
 
 impl fmt::Display for SpecError {

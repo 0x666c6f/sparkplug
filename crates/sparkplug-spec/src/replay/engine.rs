@@ -28,9 +28,6 @@ pub struct Steps<'a> {
     pub policy: KPolicy,
     pub full_k: usize,
     pub host: Option<&'a HostDrafterFactory>,
-    /// A request gets the drafter of one that has ended, with what that one's text taught it, instead of a
-    /// new one.
-    pub kept: bool,
     /// What the steps take.
     pub costs: StepCosts,
 }
@@ -43,7 +40,7 @@ impl<'a> Steps<'a> {
     /// from the drafters of `host`, and of either as many as pay at `costs`, which is what the steps take.
     pub fn new(streams: usize, host: Option<&'a HostDrafterFactory>, costs: StepCosts) -> Self {
         let (step_batch, step_rows) = (SPK_MAX_ENTRIES as usize, SPK_STEP_ROWS as usize);
-        Steps { streams, step_batch, step_rows, mtp_k: 2, host_k: 7, policy: KPolicy::Priced(costs.clone()), full_k: 3, host, kept: true, costs }
+        Steps { streams, step_batch, step_rows, mtp_k: 2, host_k: 7, policy: KPolicy::Priced(costs), full_k: 3, host, costs }
     }
 }
 
@@ -83,12 +80,13 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
         return Err(SpecError::Config("a prompt no longer than its request"));
     }
     let class = StepClass { host: false, screened: true, speculates: e.mtp_k > 0, room: true };
-    let (fixed, goes_by) = match &e.policy {
+    let (fixed, goes_by) = match e.policy {
         KPolicy::Fixed => (true, StepCosts::default()),
-        KPolicy::Priced(costs) => (false, costs.clone()),
+        KPolicy::Priced(costs) => (false, costs),
     };
     let mut waiting = (0..requests.len()).filter(|&r| requests[r].tokens.len() > requests[r].prompt_tokens + 1);
     let mut running: Vec<Running> = vec![];
+    // A request gets the drafter of one that has ended, with what that one's text taught it.
     let mut idle: Vec<Box<dyn HostDrafter>> = vec![];
     let mut report = BatchReport::default();
     let mut programs = 0;
@@ -118,7 +116,7 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
             StepEntry { id: RequestId(r.request as u64), class, windows, next, fixed, stepped: r.stepped }
         };
         let decoding: Vec<StepEntry> = running.iter_mut().map(look).collect();
-        let rule = KRule { full: e.full_k, rows: e.step_rows, costs: goes_by.clone(), programs };
+        let rule = KRule { full: e.full_k, rows: e.step_rows, costs: goes_by, programs };
         report.steps += 1;
         for plan in &plan_steps(&decoding, e.step_batch, &rule) {
             programs += 1;
@@ -163,7 +161,7 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
             let came = h.predicted();
             report.predicted.accepted += u64::from(came.accepted);
             report.predicted.rejected += u64::from(came.rejected);
-            idle.extend(Some(h).filter(|_| e.kept));
+            idle.push(h);
         }
         running.retain(|r| !over(r));
     }

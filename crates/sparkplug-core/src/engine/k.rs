@@ -119,7 +119,7 @@ impl Default for KPolicy {
 }
 
 /// What the programs of a round go by.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KRule {
     /// Where a slot has a K of its own: the most slots of a program that makes so many drafts for it
     /// (`EngineConfig::full_k_batch`).
@@ -289,13 +289,13 @@ mod tests {
 
     /// The drafts that `slots` slots make in every step to emit the most, out of drafts that are right so often.
     fn best(costs: &StepCosts, slots: usize, right: &[f64; MAX_DRAFTS]) -> usize {
-        let deepest = rule(costs.clone()).deepest(slots);
+        let deepest = rule(*costs).deepest(slots);
         (0..=deepest).max_by(|&a, &b| speed(costs, slots, &right[..a]).total_cmp(&speed(costs, slots, &right[..b]))).unwrap()
     }
 
     /// How many drafts are made for so many slots alike.
     fn made(costs: &StepCosts, slots: usize, right: [f64; MAX_DRAFTS]) -> usize {
-        rule(costs.clone()).make(&vec![Need::before(1.0, right, false); slots], false) as usize
+        rule(*costs).make(&vec![Need::before(1.0, right, false); slots], false) as usize
     }
 
     fn two(first: f64, second: f64) -> [f64; MAX_DRAFTS] {

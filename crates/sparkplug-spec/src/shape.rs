@@ -27,7 +27,8 @@ pub enum Shape {
     Chain,
     /// One chain, of all that the drafts at hand agree on: where two chains say the same it takes the
     /// surer one's word, and where one ends the other goes on. So it can start with the MTP drafts and
-    /// go on with lookup drafts. It runs on any backend: the engine tells the drafter the MTP drafts.
+    /// go on with lookup drafts. It runs on any backend, but somebody has to show the drafter the MTP drafts
+    /// ([`propose_chain`](crate::HybridDrafter::propose_chain)), which the engine does not.
     Joined,
     /// Branches too: for a backend that runs trees (docs/V2_SPEC_TREE.md §7.5).
     Tree,

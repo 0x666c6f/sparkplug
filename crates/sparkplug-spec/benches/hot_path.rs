@@ -5,14 +5,13 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use sparkplug_spec::automaton::{Occurrence, SuffixAutomaton};
-use sparkplug_spec::batch::MAX_ENTRIES;
 use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 use sparkplug_spec::lookup::{LookupConfig, LookupIndex};
 use sparkplug_spec::replay::synth;
 use sparkplug_spec::rng::SplitMix64;
 use sparkplug_spec::tree::{DraftTree, Sources, SpkTreeWindow, TreeBuilder};
 use sparkplug_spec::verify::{gumbel_top_k, sample_children, DraftDists, Row, Rule, SamplingParams, SparseRows, StepState, Verifier, VerifyInput};
-use sparkplug_spec::{Ask, BatchConfig, Coordinator, DrafterPool, HybridConfig, HybridDrafter, Lease, MtpDrafts, Packing, Plan, Shape, TokenId, MAX_ROWS};
+use sparkplug_spec::{HybridConfig, HybridDrafter, MtpDrafts, Shape, TokenId, MAX_ROWS};
 
 const EXPERTS: usize = 512;
 const TOP_K: usize = 10;
@@ -81,8 +80,8 @@ fn mtp_drafts(ahead: &[TokenId], at: usize) -> [TokenId; 2] {
     [if at & 1 == 1 { ahead[0] } else { TokenId::MAX }, TokenId::MAX]
 }
 
-/// A request on the hybrid drafter, step after step as the engine runs it: `text` is its prompt
-/// and then the tokens it emits.
+/// A request on the hybrid drafter, step after step, where the drafter picks the windows itself: `text` is its
+/// prompt and then the tokens it emits. What the engine asks of it instead is in [`batches`].
 struct Turns<'a> {
     drafter: HybridDrafter,
     text: &'a [TokenId],
@@ -129,56 +128,48 @@ impl<'a> Turns<'a> {
     }
 }
 
-/// The streams of a batch, each with a text of its own, step after step.
-struct Batch<'a> {
-    coordinator: Coordinator,
-    plan: Plan,
-    texts: &'a [Vec<TokenId>],
-    leases: Vec<Lease>,
-    at: [usize; MAX_ENTRIES],
-    at_hand: usize,
-    lookup_windows: u64,
-    tokens: u64,
+/// The engine's plan for the steps of a batch: what its host does for the drafts of all streams, the drafters
+/// included (`sparkplug_core::engine::window`, `sparkplug_core::engine::batch`). A quarter of the requests is
+/// of every kind of text.
+#[cfg(feature = "engine")]
+fn batches() {
+    use sparkplug_core::engine::StepCosts;
+    use sparkplug_spec::replay::{replay_engine, Request, StandIn, Steps};
+
+    const REQUESTS: u64 = 32;
+    let texts: Vec<_> = (0..REQUESTS)
+        .map(|i| match i % 4 {
+            0 => synth::records(i, 200, 8),
+            1 => synth::quoting(i, 2_000, 40, 48, 0.02),
+            2 => synth::code(i, 1_000),
+            _ => synth::prose(i, 2_500),
+        })
+        .collect();
+    let requests: Vec<Request<'_>> = texts.iter().map(|(tokens, prompt)| Request::new(tokens, *prompt)).collect();
+    // Drafters that are there already, as the engine's are: a new one costs its tables.
+    let proto = HybridDrafter::new(HybridConfig::default()).unwrap();
+    let hybrid = sparkplug_spec::engine::factory(proto);
+    for streams in [1, 4, 8, 16] {
+        for (name, host) in [("the MTP drafter", None), ("the hybrid drafter", Some(&hybrid))] {
+            let engine = Steps::new(streams, host, StepCosts::default());
+            let mut steps = 0;
+            // The prompts and the stand-in for the MTP drafter are in it, too.
+            let (ns, _) = bench(
+                &format!("batch: {REQUESTS} requests, {streams} streams, {name}"),
+                1,
+                || (),
+                |_, _| {
+                    steps = black_box(replay_engine(&engine, &requests, StandIn::LIVE).unwrap()).steps;
+                },
+            );
+            println!("    {:.0} ns per step, {:.0} per stream", ns / steps as f64, ns / (steps * streams as u64) as f64);
+        }
+    }
 }
 
-impl<'a> Batch<'a> {
-    const PROMPT: usize = 2_000;
-
-    fn new(texts: &'a [Vec<TokenId>], packing: Packing) -> Self {
-        let mut pool = DrafterPool::new(texts.len(), HybridConfig::default()).unwrap();
-        let leases = texts.iter().map(|t| pool.admit(&t[..Self::PROMPT]).unwrap()).collect();
-        let coordinator = Coordinator::new(pool, BatchConfig { packing, ..BatchConfig::new(texts.len()) }).unwrap();
-        let plan = Plan::new(texts.len());
-        Batch { coordinator, plan, texts, leases, at: [Self::PROMPT; MAX_ENTRIES], at_hand: 2, lookup_windows: 0, tokens: 0 }
-    }
-
-    /// What the step of all streams runs.
-    fn plan(&mut self) {
-        let mut drafts = [[0; 2]; MAX_ENTRIES];
-        for ((drafts, text), &at) in drafts.iter_mut().zip(self.texts).zip(&self.at) {
-            *drafts = mtp_drafts(&text[at..], at);
-        }
-        let ask =
-            |i: usize| Ask { lease: self.leases.get(i).copied(), class: 0, room: 7, mtp: Some(MtpDrafts { tokens: &drafts[i][..self.at_hand], most: 2 }) };
-        let asks: [Ask<'_>; MAX_ENTRIES] = std::array::from_fn(ask);
-        self.coordinator.plan(&asks[..self.texts.len()], &mut self.plan).unwrap();
-    }
-
-    /// Everything the host does for the drafters of all streams in one step.
-    fn step(&mut self) {
-        self.plan();
-        for p in self.plan.programs() {
-            for e in self.plan.entries(p) {
-                let ahead = &self.texts[e.ask][self.at[e.ask]..];
-                let accepted = e.window.tokens[..e.window.drafts].iter().zip(ahead).take_while(|(a, b)| a == b).count();
-                self.coordinator.extend(self.leases[e.ask], &ahead[..=accepted]).unwrap();
-                self.at[e.ask] += accepted + 1;
-                self.lookup_windows += e.copies() as u64;
-                self.tokens += accepted as u64 + 1;
-            }
-            self.at_hand = p.mtp.unwrap_or(0);
-        }
-    }
+#[cfg(not(feature = "engine"))]
+fn batches() {
+    println!("batch: the engine's plan, with `--features engine`");
 }
 
 fn main() {
@@ -281,36 +272,8 @@ fn main() {
     };
     bench("hybrid: a step's turn, code, behind a wrong prediction, Chain", steps, wrong, |t, _| t.step());
 
-    // The coordinator's, for all streams of a batch: a quarter of them of every kind of text.
-    let texts: Vec<Vec<TokenId>> = (0..MAX_ENTRIES as u64)
-        .map(|i| match i % 4 {
-            0 => synth::records(i, 1_200, 8).0,
-            1 => synth::quoting(i, 8_000, 400, 48, 0.02).0,
-            2 => synth::code(i, 6_000).0,
-            _ => synth::prose(i, 9_000).0,
-        })
-        .collect();
-    let steps = texts.iter().map(|t| (t.len() - Batch::PROMPT - 8) / 8).min().unwrap() as u64;
-    for packing in [Packing::Uniform, Packing::Ragged] {
-        for streams in [1, 4, 8, 16] {
-            let texts = &texts[..streams];
-            let (ns, b) = bench(&format!("batch: a step of {streams} streams, {packing:?}"), steps, || Batch::new(texts, packing), |b, _| b.step());
-            println!(
-                "    {:.0} ns per stream; {:.0} % of the windows held lookup drafts, {:.2} tokens per stream",
-                ns / streams as f64,
-                100.0 * b.lookup_windows as f64 / (steps * streams as u64) as f64,
-                b.tokens as f64 / (steps * streams as u64) as f64
-            );
-            // With every drafter's offer known, what is left is the choice of windows and programs.
-            let known = || {
-                let mut b = Batch::new(texts, packing);
-                (0..steps / 2).for_each(|_| b.step());
-                b.plan();
-                b
-            };
-            bench(&format!("batch: the plan alone, {streams} streams, {packing:?}"), 2_000, known, |b, _| b.plan());
-        }
-    }
+    // A step of all streams of a batch.
+    batches();
 
     // The window: seven lookup drafts, two drafts of another drafter and two alternatives, merged,
     // ranked and laid out; then the record a device reads. The index stands inside a quote.

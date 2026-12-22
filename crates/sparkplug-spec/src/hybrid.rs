@@ -2,6 +2,11 @@
 //! index where the sequence repeats itself and by the stock MTP drafter where it does not, each as
 //! deep as its acceptance pays for.
 //!
+//! **In the engine it offers, and the engine decides.** The drafter says which drafts the text has for the next
+//! window and how likely each is right. Which of them run is up to the engine, who knows which streams share
+//! the program and what its rows cost (ADR-003). What follows, up to what it learns, is for whoever asks it
+//! for a window and has no such plan, like the replays of one stream: it takes the stream to be alone.
+//!
 //! **What it decides.** Before a step, whether the window holds lookup drafts and how many
 //! ([`HybridDrafter::propose`]). After it, how many drafts the MTP drafter makes for the next one:
 //! inside the program of a step that ran no lookup drafts ([`HybridDrafter::mtp_drafts`]), or in a
@@ -66,7 +71,7 @@ impl StepCosts {
     /// §2.6). It was fitted to the steps timed at K = 2 with 1, 4 and 8 streams, and is within 3 % of
     /// those timed along with them for that many at K = 0 and 1. A row in it has the time of its MTP
     /// draft, which a lookup draft does not take. So the 28.05 ms it has for 7 lookup drafts are the
-    /// dearest `[ESTIMATE]` there is: [`BatchCosts::alone`](crate::batch::BatchCosts::alone) and
+    /// dearest `[ESTIMATE]` there is: [`BatchCosts::alone`](crate::census::BatchCosts::alone) and
     /// [`of`](Self::of) have less. The drafter does best by the line even where one of those holds
     /// (docs/V2_LOOKUP_ACCEPTANCE.md §4.6).
     pub fn measured() -> Self {
@@ -122,8 +127,8 @@ pub struct HybridConfig {
     /// What the MTP drafter's draft of each depth is taken to be accepted with, given the one
     /// before it, until its windows have shown it.
     pub mtp_acceptance: [f32; MAX_WINDOW_DRAFTS],
-    /// What a window may be: a chain of lookup drafts, unless the engine is told otherwise. What the
-    /// other shapes are worth is in docs/V2_LOOKUP_ACCEPTANCE.md §6.
+    /// What a window may be that the drafter is asked for: a chain of lookup drafts, unless it is told otherwise.
+    /// What the other shapes are worth is in docs/V2_LOOKUP_ACCEPTANCE.md §6.
     pub shape: Shape,
 }
 
@@ -210,8 +215,7 @@ pub struct HybridDrafter {
     proposal: Chain,
     mtp: [Cell; MAX_WINDOW_DRAFTS],
     shapes: Option<Shapes>,
-    /// The MTP drafts whose outcome the next tokens tell: those the window proposed last could hold,
-    /// or those of a stream of a batch.
+    /// The MTP drafts whose outcome the next tokens tell: those the window proposed last could hold.
     beside: Option<Chain>,
 }
 
@@ -435,15 +439,13 @@ impl HybridDrafter {
         best_of(self.copies.offer(), room, &costs, cycle)
     }
 
-    /// The MTP drafts as a chain.
-    pub(crate) fn mtp_chain(&self, tokens: &[TokenId]) -> Option<Chain> {
-        mtp_chain(tokens, |i| self.mtp_acceptance(i))
-    }
-
-    /// The MTP drafts at hand for the next tokens: [`extend`](Self::extend) tells what became of
-    /// them, whether or not they ran.
-    pub(crate) fn expect(&mut self, mtp: &[TokenId]) {
-        self.beside = self.mtp_chain(mtp);
+    /// The MTP drafts as a chain. `None` for none.
+    fn mtp_chain(&self, tokens: &[TokenId]) -> Option<Chain> {
+        let mut chain = Chain { source: Source::Mtp, len: 1, drafts: tokens.len().min(MAX_WINDOW_DRAFTS), ..Chain::NONE };
+        for (i, &token) in tokens.iter().take(chain.drafts).enumerate() {
+            (chain.tokens[i], chain.given[i]) = (token, self.mtp_acceptance(i));
+        }
+        (chain.drafts > 0).then_some(chain)
     }
 
     /// Ranks the drafts of all there is to go on with, and returns the best window of them: its
@@ -501,15 +503,6 @@ impl HybridDrafter {
         }
         best
     }
-}
-
-/// The MTP drafts `tokens`, draft `i` accepted with `acceptance(i)`, as a chain. `None` for none.
-pub(crate) fn mtp_chain(tokens: &[TokenId], acceptance: impl Fn(usize) -> f64) -> Option<Chain> {
-    let mut chain = Chain { source: Source::Mtp, len: 1, drafts: tokens.len().min(MAX_WINDOW_DRAFTS), ..Chain::NONE };
-    for (i, &token) in tokens.iter().take(chain.drafts).enumerate() {
-        (chain.tokens[i], chain.given[i]) = (token, acceptance(i));
-    }
-    (chain.drafts > 0).then_some(chain)
 }
 
 /// The best of `chains`, cut where it is worth most, at `room` drafts at the latest.
