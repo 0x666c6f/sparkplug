@@ -113,6 +113,15 @@ pub(crate) fn peek_arch(path: &Path) -> Result<ArchId> {
     Ok(ArchId(h.arch_id))
 }
 
+/// [`peek_arch`], for an architecture that this build has a program for.
+pub fn declared_arch(path: &Path) -> Result<ArchId> {
+    let arch_id = peek_arch(path)?;
+    if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO | ArchId::TINY_DENSE | ArchId::DENSE_GQA) {
+        return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
+    }
+    Ok(arch_id)
+}
+
 /// The artifact as a helper thread leaves it: steps 1–4 of the load, then the tokenizer table,
 /// which needs only the mapping.
 struct Prepared {
@@ -167,11 +176,58 @@ struct Opened {
     profile: Option<ProfileHandle>,
 }
 
-fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Result<Opened> {
-    let policy = match e.residency {
+/// `--residency` as the loader names it.
+pub fn residency_policy(e: &EngineArgs) -> ResidencyPolicy {
+    match e.residency {
         Residency::Auto => ResidencyPolicy::Auto,
         other => ResidencyPolicy::from_name(other.name()).unwrap_or(ResidencyPolicy::Auto),
-    };
+    }
+}
+
+/// The backend that `--backend` means for an artifact of this architecture: never `auto`, which runs a
+/// dense artifact on the reference backend.
+pub fn choose_backend(e: &EngineArgs, arch_id: ArchId) -> BackendChoice {
+    match (e.backend, arch_id) {
+        (BackendChoice::Auto, id) if id.is_test_fixture() || id.is_dense() => BackendChoice::Reference,
+        (BackendChoice::Auto, _) => BackendChoice::Cuda,
+        (other, _) => other,
+    }
+}
+
+/// Why this architecture cannot run on that backend, known before a device is opened: the dense GQA
+/// program's attention families (K15, K16) exist on the reference backend only.
+pub fn no_kernels_for(choice: BackendChoice, arch_id: ArchId) -> Option<String> {
+    (choice != BackendChoice::Reference && arch_id.is_dense())
+        .then(|| format!("{} needs the dense GQA kernels (K15, K16), which have no CUDA build yet: use --backend reference (or auto)", arch_id.name()))
+}
+
+/// The architecture of an artifact with the router as the flags set it, the runtime profile it runs
+/// under, and the tokens a slot holds: what the flag asks for, as far as the architecture goes, on
+/// the 64-token grid.
+pub fn architecture(store: &MmapStore, e: &EngineArgs) -> Result<(Arc<dyn ModelArch>, RouterConfig, RuntimeProfile, u32)> {
+    let router =
+        RouterConfig { min_k: e.router_min_k, cum_mass: e.router_cum_mass, unpruned_blocks: e.router_unpruned_blocks.clone(), pruning: !e.no_router_pruning };
+    // The runtime profile (ADR-011) is settled here, from the tensor table alone: a profile this
+    // artifact cannot run under is a usage error before the architecture is bound and before the
+    // state pool or the engine exist. `Engine::open` resolves it again from the same inputs and
+    // is the authority.
+    let runtime_profile = RuntimeProfile::from(e.runtime_profile);
+    let resolution = resolve_runtime_profile(runtime_profile, &router, store.tensors())
+        .map_err(|err| Fail::usage(format!("--profile {}: {err}", e.runtime_profile.name())))?;
+    if resolution.overrides_inference() {
+        tracing::warn!(
+            "--profile {}: this artifact holds no routed experts (auto resolves to {}); the router path runs idle — a control arm, not a serving configuration",
+            e.runtime_profile.name(),
+            resolution.evidence.inferred().name()
+        );
+    }
+    let arch = sparkplug_models::model_from_store(store, &router)?;
+    let max_context = e.max_context.min(arch.spec().max_context);
+    Ok((arch, router, runtime_profile, max_context - max_context % 64))
+}
+
+fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Result<Opened> {
+    let policy = residency_policy(e);
     let mlock = match e.mlock {
         Mlock::Auto => MlockPolicy::Auto,
         Mlock::On => MlockPolicy::On,
@@ -179,23 +235,10 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
     };
     // `FilePmdMapped` is read after ready ([`Loaded::pmd_mapped_bytes`]), not on the way there.
     let opts = OpenOptions { residency: policy, mlock, verify_payload: p.verify_payload, measure_pmd: false, ..OpenOptions::default() };
-    // The dense GQA program's attention families (K15, K16) exist on the reference backend only:
-    // `auto` runs a dense artifact there, and a device backend is refused before it is opened.
-    let choice = match (e.backend, arch_id) {
-        (BackendChoice::Auto, id) if id.is_test_fixture() || id.is_dense() => BackendChoice::Reference,
-        (BackendChoice::Auto, _) => BackendChoice::Cuda,
-        (BackendChoice::Cuda | BackendChoice::Shadow, id) if id.is_dense() => {
-            return Err(Fail::new(
-                DEVICE_UNSUPPORTED,
-                format!(
-                    "{}: {} needs the dense GQA kernels (K15, K16), which have no CUDA build yet: use --backend reference (or auto)",
-                    path.display(),
-                    id.name()
-                ),
-            ))
-        }
-        (other, _) => other,
-    };
+    let choice = choose_backend(e, arch_id);
+    if let Some(why) = no_kernels_for(choice, arch_id) {
+        return Err(Fail::new(DEVICE_UNSUPPORTED, format!("{}: {why}", path.display())));
+    }
     let no_device =
         |err: sparkplug_core::error::BackendError| Fail::new(DEVICE_UNSUPPORTED, format!("{}: the CUDA backend is not available: {err}", path.display()));
     match choice {
@@ -306,10 +349,7 @@ fn head_config(e: &EngineArgs) -> HeadConfig {
 pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let origin = startup::origin();
     let args_s = origin.elapsed().as_secs_f64();
-    let arch_id = peek_arch(path)?;
-    if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO | ArchId::TINY_DENSE | ArchId::DENSE_GQA) {
-        return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
-    }
+    let arch_id = declared_arch(path)?;
     let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p)?;
     let mut st = Startup::default();
     // §7.5 budgets process start and argument parsing with the header, footer and index checks.
@@ -331,27 +371,9 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         copy_s = load.copy_s,
         "artifact loaded"
     );
-    let router =
-        RouterConfig { min_k: e.router_min_k, cum_mass: e.router_cum_mass, unpruned_blocks: e.router_unpruned_blocks.clone(), pruning: !e.no_router_pruning };
-    // The runtime profile (ADR-011) is settled here, from the tensor table alone: a profile this
-    // artifact cannot run under is a usage error before the architecture is bound and before the
-    // state pool or the engine exist. `Engine::open` resolves it again from the same inputs and
-    // is the authority.
-    let runtime_profile = RuntimeProfile::from(e.runtime_profile);
-    let resolution = resolve_runtime_profile(runtime_profile, &router, store.tensors())
-        .map_err(|err| Fail::usage(format!("--profile {}: {err}", e.runtime_profile.name())))?;
-    if resolution.overrides_inference() {
-        tracing::warn!(
-            "--profile {}: this artifact holds no routed experts (auto resolves to {}); the router path runs idle — a control arm, not a serving configuration",
-            e.runtime_profile.name(),
-            resolution.evidence.inferred().name()
-        );
-    }
     let t = Instant::now();
-    let arch = sparkplug_models::model_from_store(store.as_ref(), &router)?;
+    let (arch, router, runtime_profile, max_context) = architecture(&store, e)?;
     let bind_s = t.elapsed().as_secs_f64();
-    let max_context = e.max_context.min(arch.spec().max_context);
-    let max_context = max_context - max_context % 64;
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let t = Instant::now();
     let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);

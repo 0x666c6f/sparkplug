@@ -76,7 +76,7 @@ async fn next_signal(int: &mut Signal, term: &mut Signal) -> i32 {
 }
 
 /// What the flags say about the HTTP surface; what the model adds to it is known once it is open.
-fn server_config(a: &ServeArgs) -> ServerConfig {
+pub fn server_config(a: &ServeArgs) -> ServerConfig {
     ServerConfig {
         served_model_names: a.served_model_name.clone(),
         api_key: a.api_key.clone(),
@@ -151,7 +151,8 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     }
     let bind_failed = |e: std::io::Error| Fail::new(IO, format!("bind {}:{}: {e}", a.host, a.port));
     let socket = take_port(&a.host, a.port).map_err(bind_failed)?;
-    let mut m = model::open(&a.artifact, &a.engine, &pool)?;
+    let artifact = a.artifact.as_deref().expect("clap requires it of serve");
+    let mut m = model::open(artifact, &a.engine, &pool)?;
     let t_warm = Instant::now();
     if a.warmup {
         warm_up(&m)?;

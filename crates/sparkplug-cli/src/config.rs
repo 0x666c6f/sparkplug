@@ -742,6 +742,10 @@ mod tests {
         }
     }
 
+    fn artifact(a: &ServeArgs) -> Option<&str> {
+        a.artifact.as_deref()?.to_str()
+    }
+
     fn run(argv: &[&str], file: &str) -> RunArgs {
         let argv: Vec<&str> = ["sparkplug", "run"].iter().chain(argv).copied().collect();
         match with_file(&argv, file).unwrap_or_else(|e| panic!("{e}")).cli.command {
@@ -771,7 +775,7 @@ mod tests {
             warmup = false
         "#;
         let a = serve(&[], file);
-        assert_eq!(a.artifact.to_str(), Some("/models/m.splug"));
+        assert_eq!(artifact(&a), Some("/models/m.splug"));
         assert_eq!((a.port, a.checkpoint_budget, a.fork_threshold), (9000, 2 << 30, 0.25));
         assert_eq!(a.served_model_name, ["spark", "nemochonk-nano"]);
         assert_eq!((a.engine.max_context, a.engine.residency), (65_536, Residency::Hybrid));
@@ -785,16 +789,16 @@ mod tests {
     fn a_typed_flag_wins_over_the_file() {
         let file = "[serve]\nport = 9000\nserved_model_name = [\"a\", \"b\"]\nartifact = \"file.splug\"\nmax_context = 128\n";
         let a = serve(&["typed.splug", "--port", "1234", "--served-model-name", "c"], file);
-        assert_eq!((a.artifact.to_str(), a.port), (Some("typed.splug"), 1234));
+        assert_eq!((artifact(&a), a.port), (Some("typed.splug"), 1234));
         assert_eq!(a.served_model_name, ["c"], "a typed list replaces the file's, it does not grow it");
         assert_eq!(a.engine.max_context, 128);
         // Wherever the flags stand, and whatever stands between them.
         let a = serve(&["--served-model-name", "c", "--port=1", "typed.splug"], file);
-        assert_eq!((a.artifact.to_str(), a.port, a.served_model_name.len()), (Some("typed.splug"), 1, 1));
+        assert_eq!((artifact(&a), a.port, a.served_model_name.len()), (Some("typed.splug"), 1, 1));
         let a = serve(&["typed.splug"], file);
-        assert_eq!((a.artifact.to_str(), a.served_model_name.len()), (Some("typed.splug"), 2), "the file's list does not swallow what follows it");
+        assert_eq!((artifact(&a), a.served_model_name.len()), (Some("typed.splug"), 2), "the file's list does not swallow what follows it");
         let a = serve(&["--served-model-name", "c", "d"], file);
-        assert_eq!((a.artifact.to_str(), a.served_model_name.len()), (Some("file.splug"), 2));
+        assert_eq!((artifact(&a), a.served_model_name.len()), (Some("file.splug"), 2));
     }
 
     #[test]

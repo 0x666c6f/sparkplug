@@ -1,0 +1,153 @@
+//! `sparkplug doctor` with the real binary, held against `sparkplug serve` with the same flags. The
+//! checks themselves are tested on made-up machines in `src/doctor.rs`.
+mod common;
+
+use std::net::TcpListener;
+use std::path::PathBuf;
+
+use common::{bin, code, dense_fixture, fixture, run, s, stderr, stdout, three_tap_artifact};
+use serde_json::Value;
+use sparkplug_core::ids::ArchId;
+use sparkplug_format::header::FileHeader;
+
+fn doctor(args: &[&str]) -> (i32, Value) {
+    let o = run(&[&["doctor", "--json"], args].concat());
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}\n{}", stdout(&o), stderr(&o)));
+    assert_eq!(v["exit_code"], code(&o), "{v}");
+    assert_eq!(v["ok"], code(&o) == 0, "{v}");
+    for c in v["checks"].as_array().unwrap() {
+        let finding = matches!(c["status"].as_str().unwrap(), "warn" | "fail");
+        assert!(!finding || c["advice"].is_string(), "a finding without advice: {c}");
+    }
+    (code(&o), v)
+}
+
+fn check<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["checks"].as_array().unwrap().iter().find(|c| c["check"] == name).unwrap_or_else(|| panic!("no check {name}: {v}"))
+}
+
+const CHECKS: [&str; 7] = ["port", "driver", "artifact", "page_cache", "huge_pages", "memlock", "memory"];
+
+#[test]
+fn a_setup_that_works_passes_every_check() {
+    let artifact = s(&fixture().artifact);
+    let (exit, v) = doctor(&[artifact, "--port", "0"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["checks"].as_array().unwrap().iter().map(|c| c["check"].as_str().unwrap()).collect::<Vec<_>>(), CHECKS);
+    let a = check(&v, "artifact");
+    assert_eq!((a["status"].as_str(), a["data"]["arch"].as_str()), (Some("ok"), Some("tiny_fixture")));
+    assert_eq!(check(&v, "driver")["status"], "skipped", "the reference backend needs none");
+    let m = &check(&v, "memory")["data"];
+    let parts = ["weights_bytes", "slots_bytes", "checkpoints_bytes", "scratch_bytes"].map(|p| m[p].as_u64().unwrap());
+    assert_eq!(m["needed_bytes"].as_u64(), Some(parts.iter().sum()));
+    // The same as text: a line per check, then the verdict.
+    let o = run(&["doctor", artifact, "--port", "0"]);
+    let text = stdout(&o);
+    for name in CHECKS {
+        assert_eq!(text.lines().filter(|l| l.split_whitespace().nth(1) == Some(name)).count(), 1, "{name}:\n{text}");
+    }
+    assert!(text.ends_with("serve would start\n"), "{text}");
+}
+
+/// Nothing but the machine: no artifact, and in a build without CUDA no GPU either.
+#[test]
+fn doctor_runs_without_an_artifact() {
+    let (_, v) = doctor(&["--port", "0"]);
+    assert_eq!(v["checks"].as_array().unwrap().len(), CHECKS.len());
+    for name in ["artifact", "page_cache", "memory"] {
+        assert_eq!(check(&v, name)["status"], "skipped", "{v}");
+    }
+    let (exit, v) = doctor(&["--backend", "reference", "--port", "0"]);
+    assert_eq!(exit, 0, "{v}");
+}
+
+/// The claim of the exit code: each of these setups stops `serve`, and `doctor` ends with the same
+/// code without starting it.
+#[test]
+fn doctor_ends_with_the_exit_code_of_serve() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let good = std::fs::read(&f.artifact).unwrap();
+    let write = |name: &str, change: &dyn Fn(&mut Vec<u8>)| -> PathBuf {
+        let mut bytes = good.clone();
+        change(&mut bytes);
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let arch = |id: u32| {
+        move |b: &mut Vec<u8>| {
+            let mut h = FileHeader::decode(&b[..256]).unwrap();
+            h.arch_id = id;
+            b[..256].copy_from_slice(&h.encode());
+        }
+    };
+    let payload = FileHeader::decode(&good[..256]).unwrap().payload_offset as usize;
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let (missing, junk) = (dir.path().join("missing.splug"), write("junk.splug", &|b| b.fill(0x42)));
+    let (cut, index) = (write("cut.splug", &|b| b.truncate(b.len() / 2)), write("index.splug", &|b| b[5000] ^= 1));
+    let (weights, unknown) = (write("weights.splug", &|b| b[payload + 100] ^= 1), write("unknown.splug", &arch(0x7777)));
+    let good = &f.artifact;
+    let mut cases = vec![
+        (vec![s(&missing)], 6, "artifact"),
+        (vec![s(dir.path())], 3, "artifact"),
+        (vec![s(&junk)], 3, "artifact"),
+        (vec![s(&cut)], 3, "artifact"),
+        (vec![s(&index)], 3, "artifact"),
+        (vec![s(&unknown)], 3, "artifact"),
+        (vec![s(&weights), "--verify-payload"], 3, "artifact"),
+        (vec![s(good), "--profile", "dense"], 2, "artifact"),
+        (vec![s(good), "--residency", "hybrid"], 4, "driver"),
+        (vec![s(&dense_fixture().artifact), "--backend", "cuda"], 4, "driver"),
+        (vec![s(&junk), "--port", &port], 6, "port"),
+        (vec![s(good), "--port", &port], 6, "port"),
+        (vec![s(good), "--host", "203.0.113.7"], 6, "port"),
+    ];
+    // Two faults in one: the footer no longer matches the header, and there is no GPU for it.
+    let nano = write("nano.splug", &arch(ArchId::NEMOCHONK_NANO.0));
+    if !cfg!(feature = "cuda") {
+        cases.extend([(vec![s(&nano)], 4, "driver"), (vec![s(good), "--backend", "cuda"], 4, "driver"), (vec![s(good), "--backend", "shadow"], 4, "driver")]);
+    }
+    for (args, want, failing) in cases {
+        let (exit, v) = doctor(&args);
+        let serve = run(&[&["serve", "--checkpoint-budget", "1MiB"], &args[..]].concat());
+        assert_eq!((exit, code(&serve)), (want, want), "{args:?}\ndoctor: {v}\nserve: {}", stderr(&serve));
+        let first = v["checks"].as_array().unwrap().iter().find(|c| c["status"] == "fail").unwrap();
+        assert_eq!(first["check"], failing, "{args:?}: {v}");
+    }
+    for flags in [["--max-concurrency", "17"], ["--served-model-name", "two words"]] {
+        for command in ["doctor", "serve"] {
+            assert_eq!(code(&run(&[&[command, s(good)], &flags[..]].concat())), 2, "{command} {flags:?}: the flags are serve's, with their ranges");
+        }
+    }
+}
+
+/// More than any machine has: said, and not tried.
+#[test]
+fn memory_that_is_not_there_fails_with_5() {
+    let (exit, v) = doctor(&[s(&fixture().artifact), "--port", "0", "--checkpoint-budget", "1048576GiB"]);
+    assert_eq!((exit, check(&v, "memory")["status"].as_str()), (5, Some("fail")), "{v}");
+}
+
+#[test]
+fn doctor_reads_the_flags_where_serve_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sparkplug.toml");
+    std::fs::write(&file, format!("[serve]\nartifact = {:?}\nport = 0\nmax_context = 256\nslots = 3\n", fixture().artifact)).unwrap();
+    let o = bin().env("SPARKPLUG_SLOTS", "2").args(["doctor", "--json", "--config", s(&file), "--max-context", "128"]).output().unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&o)));
+    let m = &check(&v, "memory")["data"];
+    assert_eq!((m["slots"].as_u64(), m["max_context"].as_u64()), (Some(2), Some(128)), "variable over file, flag over file: {v}");
+    assert_eq!(check(&v, "port")["data"]["port"], 0, "the file's");
+    assert_eq!(code(&o), 0);
+}
+
+#[test]
+fn a_three_tap_drafter_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (exit, v) = doctor(&[s(&three_tap_artifact(dir.path())), "--port", "0"]);
+    let a = check(&v, "artifact");
+    assert_eq!((exit, a["status"].as_str(), a["data"]["unfused_drafter"].as_bool()), (0, Some("warn"), Some(true)), "{v}");
+    assert!(a["detail"].as_str().unwrap().contains("3-tap"), "{a}");
+}

@@ -4,6 +4,7 @@ mod chat;
 mod cli;
 mod config;
 mod convert;
+mod doctor;
 mod fail;
 mod model;
 #[cfg(feature = "cuda")]
@@ -43,6 +44,7 @@ fn init_logging(level: LogLevel, format: LogFormat, color: Color) {
 fn dispatch(cli: Cli) -> fail::Result<u8> {
     match cli.command {
         Command::Convert(a) => convert::run(a),
+        Command::Doctor(a) => doctor::run(a),
         Command::Run(a) => run::run(a),
         Command::Serve(a) => serve::run(a),
         Command::Bench(a) => bench::run(a),

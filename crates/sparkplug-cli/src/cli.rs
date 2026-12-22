@@ -89,6 +89,11 @@ pub enum Command {
     Bench(BenchArgs),
     /// Convert a checkpoint into a .splug artifact, or verify / inspect one.
     Convert(ConvertArgs),
+    /// Say what would stop or slow `serve` on this machine, without starting it.
+    ///
+    /// Takes the flags of `serve`. Loads no weights and needs no GPU; the exit code is the one `serve`
+    /// would end with.
+    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -244,9 +249,9 @@ pub struct EngineArgs {
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// The artifact to serve.
-    #[arg(env = "SPARKPLUG_MODEL", value_name = "ARTIFACT.splug")]
-    pub artifact: PathBuf,
+    /// The artifact to serve. (`doctor` can do without one.)
+    #[arg(env = "SPARKPLUG_MODEL", value_name = "ARTIFACT.splug", required = true)]
+    pub artifact: Option<PathBuf>,
     #[arg(long, env = "SPARKPLUG_HOST", default_value = "127.0.0.1", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub host: String,
     #[arg(long, env = "SPARKPLUG_PORT", default_value_t = 8000)]
@@ -321,6 +326,17 @@ pub struct ServeArgs {
     pub strict_requests: bool,
     #[command(flatten)]
     pub engine: EngineArgs,
+}
+
+/// The command line of `serve`, looked at instead of run.
+#[derive(Debug, Args)]
+#[command(mut_arg("artifact", |a| a.required(false).help("The artifact to check; without one, the machine alone is looked at")))]
+pub struct DoctorArgs {
+    /// Print one JSON object instead of text.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub serve: ServeArgs,
 }
 
 #[derive(Debug, Args)]
@@ -610,6 +626,7 @@ mod tests {
             Command::Run(a) => a.engine,
             Command::Bench(a) => a.engine,
             Command::Convert(_) => panic!("convert has no engine flags"),
+            Command::Doctor(a) => a.serve.engine,
         }
     }
 
