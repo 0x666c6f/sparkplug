@@ -100,6 +100,7 @@ SpkStatus   spk_rt_free(SpkRt* rt, void* dev, uint32_t mem_class);
 SpkStatus   spk_rt_copy(SpkRt* rt, void* dst, const void* src, uint64_t bytes);
 SpkStatus   spk_rt_advise(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t advice);
 SpkStatus   spk_rt_graph_begin(SpkRt* rt);
+/* A NULL out ends and discards an interrupted capture without instantiating it. */
 SpkStatus   spk_rt_graph_end(SpkRt* rt, SpkGraph** out);
 SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);

@@ -217,6 +217,9 @@ impl Backend for ReferenceBackend {
         self.graphs.push(ops);
         Ok(GraphId(self.graphs.len() as u32 - 1))
     }
+    fn abort_graph(&mut self) {
+        self.recording = None;
+    }
     fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
         let ops = self.graphs.get(g.0 as usize).cloned().ok_or_else(|| BackendError::Invalid(format!("no graph {g:?}")))?;
         for op in &ops {
