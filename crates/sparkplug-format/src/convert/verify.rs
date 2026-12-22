@@ -18,7 +18,7 @@ use crate::checksum::{blake3, crc32c_append};
 use crate::finite::Scan;
 use crate::formats::int4;
 use crate::formats::w25::W25File;
-use crate::formats::{fp8, mxfp4, mxfp8, not_finite, q2, raw};
+use crate::formats::{fp8, mxfp4, mxfp8, q2, raw};
 use crate::header::{FLAG_HAS_Q2_SCREEN, FOOTER_BYTES};
 use crate::reader::Artifact;
 use crate::tables::SectionKind;
@@ -133,20 +133,6 @@ fn first_rows(ck: &Checkpoint, parts: &[String]) -> Result<Vec<usize>, FormatErr
         Ok(end - rows)
     };
     parts.iter().map(first).collect()
-}
-
-/// The first value that is not finite in `b`, the bytes of `t` from its byte `at` on, by its place in
-/// the tensor. `None` too in the formats whose groups share a scale: there a [`Scan`] says which byte.
-fn poison(t: &TensorDesc, dims: &Dims, at: u64, b: &[u8]) -> Option<String> {
-    let shape: Vec<u64> = t.dims().iter().map(|&x| x as u64).collect();
-    let at_element = |width: usize, (i, v): (usize, f32)| not_finite(&t.name, &shape, at as usize / width + i, v);
-    match t.format()? {
-        TensorFormat::RawBf16 => raw::first_non_finite(b, 2).map(|found| at_element(2, found)),
-        TensorFormat::RawF32 => raw::first_non_finite(b, 4).map(|found| at_element(4, found)),
-        TensorFormat::RawE4M3 => fp8::first_nan(b).map(|i| at_element(1, (i, f32::NAN))),
-        TensorFormat::Fp8B128 => fp8::first_not_finite(&t.name, dims.expert_geom(), t.stride_bytes, at, b),
-        _ => None,
-    }
 }
 
 /// An artifact cannot show that its parameters were misread when it was written: its frequencies
@@ -300,22 +286,18 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
                 }
                 hasher.update(&gap);
             }
-            let (mut crc, mut done, mut found) = (0u32, 0, None);
+            let mut crc = 0u32;
             let mut scan = Scan::new(t.format(), t.bytes, t.stride_bytes, &t.sub_offsets);
             r.stream(t.offset, t.bytes, &mut |b| {
                 crc = crc32c_append(crc, b);
                 hasher.update(b);
                 scan.feed(b);
-                if let (None, Some(what)) = (&found, scan.found()) {
-                    found = poison(t, &dims, done, b).or_else(|| Some(format!("{}: {what}", t.name)));
-                }
-                done += b.len() as u64;
             })?;
             if crc != t.crc32c {
                 return Err(bad(format!("tensor {} CRC32C", t.name)));
             }
-            if let Some(why) = found {
-                return Err(FormatError::Invalid(why));
+            if let Some(what) = scan.found() {
+                return Err(FormatError::Invalid(format!("{}: {what}", t.name)));
             }
             cur = t.offset + t.bytes;
         }

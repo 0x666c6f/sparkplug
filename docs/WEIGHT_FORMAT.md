@@ -969,8 +969,8 @@ edge may be smaller. The record of an expert of Qwen4-35B-A3B (hidden 512, width
 3,146,496 B. Every plane starts at a multiple of 128 B, and the record is padded with zeros to whole pages:
 `stride_bytes` is 3,149,824 (769 pages), and one MoE is 256 × 3,149,824 = 806,354,944 B. `shape` is
 `[experts, hidden, width]`. A 128-byte load of a row has exactly one scale. E4M3 has NaN codes (`0x7F`, `0xFF`) and no
-infinities; the converter and `--verify` refuse a record with either code, or with a scale that is not finite, by the
-expert, the plane and the position.
+infinities; the converter refuses either code, and a scale that is not finite, by the checkpoint's tensor and the
+position in it, and `--verify` by the byte of the artifact's tensor.
 
 ---
 

@@ -399,35 +399,27 @@ fn a_weight_too_large_for_its_format_is_refused() {
 #[test]
 fn verify_finds_a_raw_value_that_is_not_finite() {
     let dir = tempfile::tempdir().unwrap();
-    let good = Parts::of(&std::fs::read(fixture::build_artifact(dir.path(), 7, RecipeId::MXFP4).unwrap().1.output).unwrap()).unwrap();
-    for (name, at, bytes, place) in [
-        ("embed.tok", 2 * (5 * 64 + 9), &0x7FC0u16.to_le_bytes()[..], "[5, 9] is NaN"),
-        ("blk.1.moe.router_biases", 12, &f32::INFINITY.to_le_bytes()[..], "[3] is inf"),
-    ] {
+    let artifact = |path: PathBuf| Parts::of(&std::fs::read(path).unwrap()).unwrap();
+    let finds = |good: &Parts, name: &str, at: usize, bytes: &[u8], what: &str| {
         let mut p = good.clone();
         p.tensor(name).1[at..at + bytes.len()].copy_from_slice(bytes);
-        let m = refusal(dir.path(), &p);
-        assert!(m.contains(&format!("{name}{place}")), "{m}");
-    }
+        assert_eq!(refusal(dir.path(), &p), format!("{name}: non-finite values: 1, the first {what} at byte {at}"));
+    };
+    let good = artifact(fixture::build_artifact(dir.path(), 7, RecipeId::MXFP4).unwrap().1.output);
+    finds(&good, "embed.tok", 2 * (5 * 64 + 9), &0x7FC0u16.to_le_bytes(), "NaN");
+    finds(&good, "blk.1.moe.router_biases", 12, &f32::INFINITY.to_le_bytes(), "inf");
     // The FP8 formats: a code has no infinity and one NaN, a scale has both. And what a stock artifact
     // has beside them: matrices in BF16, factors of norms in FP32.
-    let good = Parts::of(&std::fs::read(qwen4::build_artifact(dir.path(), 7, RecipeId::FP8).unwrap().1.output).unwrap()).unwrap();
+    let good = artifact(qwen4::build_artifact(dir.path(), 7, RecipeId::FP8).unwrap().1.output);
     let (planes, _) = ExpertGeom { n_mid: qwen4::HIDDEN, k_lat: qwen4::D }.fp8_sub_offsets();
     let stride = good.clone().tensor("blk.2.moe.experts").0.stride_bytes as usize;
-    for (name, at, bytes, place) in [
-        ("blk.1.ngram.table", 16 * 700 + 3, vec![0x7F], "[700, 3] is NaN"),
-        ("blk.2.moe.experts", 5 * stride + 150 * qwen4::D + 9, vec![0xFF], "[5].W1[150, 9] is NaN"),
-        ("blk.2.moe.experts", 7 * stride + planes[1] as usize + 12, f32::INFINITY.to_le_bytes().to_vec(), "[7].S1[3] is inf"),
-        ("mtp.moe.experts", planes[2] as usize, vec![0x7F], "[0].W2[0, 0] is NaN"),
-        ("blk.3.gdp.wqkv_gate", 2 * (2 * qwen4::D + 7), 0xFF80u16.to_le_bytes().to_vec(), "[2, 7] is -inf"),
-        ("head.lm", 2 * (3 * qwen4::D), 0x7FC0u16.to_le_bytes().to_vec(), "[3, 0] is NaN"),
-        ("blk.4.ffn_norm", 4 * 700, f32::NAN.to_le_bytes().to_vec(), "[700] is NaN"),
-    ] {
-        let mut p = good.clone();
-        p.tensor(name).1[at..at + bytes.len()].copy_from_slice(&bytes);
-        let m = refusal(dir.path(), &p);
-        assert!(m.contains(&format!("{name}{place}")), "{m}");
-    }
+    finds(&good, "blk.1.ngram.table", 16 * 700 + 3, &[0x7F], "NaN");
+    finds(&good, "blk.2.moe.experts", 5 * stride + 150 * qwen4::D + 9, &[0xFF], "NaN");
+    finds(&good, "blk.2.moe.experts", 7 * stride + planes[1] as usize + 12, &f32::INFINITY.to_le_bytes(), "inf");
+    finds(&good, "mtp.moe.experts", planes[2] as usize, &[0x7F], "NaN");
+    finds(&good, "blk.3.gdp.wqkv_gate", 2 * (2 * qwen4::D + 7), &0xFF80u16.to_le_bytes(), "-inf");
+    finds(&good, "head.lm", 2 * (3 * qwen4::D), &0x7FC0u16.to_le_bytes(), "NaN");
+    finds(&good, "blk.4.ffn_norm", 4 * 700, &f32::NAN.to_le_bytes(), "NaN");
     // The one scale of the table is in its descriptor, and the reader looks at it.
     for scale in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
         let mut p = good.clone();
