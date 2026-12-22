@@ -18,7 +18,7 @@
 //! needs the model: [`SimulatedMtp`] stands in for it, and what depends on it is `[ESTIMATE]` too.
 //! [`replay_mtp`] is the MTP drafter alone, to compare with.
 pub use crate::drafter::DraftPolicy;
-use crate::drafter::LookupDrafter;
+use crate::drafter::{LookupDrafter, MIN_MATCH};
 use crate::hybrid::{HybridDrafter, MtpBeside, StepCosts, MAX_WINDOW_DRAFTS};
 use crate::lookup::{LookupConfig, LookupIndex, LEN_BUCKETS};
 use crate::projection::{Drafter, Head, Link, StepModel, Window};
@@ -33,6 +33,8 @@ pub struct ReplayConfig {
     pub max_drafts: usize,
     pub policy: DraftPolicy,
     pub lookup: LookupConfig,
+    /// The shortest match drafted from ([`LookupDrafter::with_min_match`]).
+    pub min_match: u32,
     pub model: StepModel,
     pub head: Head,
     /// `Some`: the steps are timed at TP = 2 over this link ([`StepModel::tp2_step_ms`]).
@@ -48,6 +50,7 @@ impl ReplayConfig {
             max_drafts: 7,
             policy: DraftPolicy::Fixed,
             lookup: LookupConfig::default(),
+            min_match: MIN_MATCH,
             model: StepModel::REFERENCE,
             head: Head::Screen,
             link: None,
@@ -156,7 +159,7 @@ impl ReplayConfig {
     /// The drafter this configuration replays: a fresh index, `max_drafts`, the policy over the
     /// step model's times.
     pub fn drafter(&self) -> Result<LookupDrafter, SpecError> {
-        let d = LookupDrafter::new(self.lookup, self.max_drafts)?;
+        let d = LookupDrafter::new(self.lookup, self.max_drafts)?.with_min_match(self.min_match);
         match self.policy {
             DraftPolicy::Fixed => Ok(d),
             DraftPolicy::Economic => {
@@ -613,6 +616,10 @@ mod tests {
         check_accounts(&rep, &s);
         // Random tokens of a 50,000-token vocabulary: a bigram repeats by chance a few times.
         assert!(rep.coverage() < 0.01 && rep.mean_a() < 1.01, "{rep:?}");
+        // Behind single tokens, which repeat by chance one time in twenty, nothing is accepted.
+        let one = replay(&s.0, &ReplayConfig { min_match: 1, ..ReplayConfig::new(s.1) }).unwrap();
+        check_accounts(&one, &s);
+        assert!(one.coverage() > 0.04 && one.accepted == rep.accepted && one.tok_s() < 0.98 * rep.tok_s(), "{one:?}");
         // Then the step is the K = 0 step and the rate its rate.
         let k0 = StepModel::REFERENCE.tok_s(&Window::chain(0), Drafter::None, Head::Screen, 1.0);
         assert!((rep.tok_s() - k0).abs() < 1.0, "{} against {k0}", rep.tok_s());

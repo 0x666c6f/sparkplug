@@ -59,9 +59,10 @@ pub struct LookupConfig {
 }
 
 impl Default for LookupConfig {
-    /// 65,536 tokens, orders 2, 4 and 8: 2,621,440 B.
+    /// 65,536 tokens, orders 1, 2, 4 and 8: 3,407,872 B. The other values are where the acceptance
+    /// of the replay corpus stops rising (docs/V2_LOOKUP_ACCEPTANCE.md §5).
     fn default() -> Self {
-        LookupConfig { capacity: 1 << 16, orders: [2, 4, 8, 0], heads_per_token: 2, max_chain: 32, max_match: 64 }
+        LookupConfig { capacity: 1 << 16, orders: [1, 2, 4, 8], heads_per_token: 2, max_chain: 32, max_match: 64 }
     }
 }
 
@@ -441,17 +442,18 @@ impl LookupIndex {
     /// A match that runs keeps its occurrence: among matches that have reached `max_match` it
     /// need not be the most recent.
     pub fn longest_match(&mut self) -> Option<LookupMatch> {
+        let m = self.current_match();
         self.stats.queries += 1;
+        self.stats.hits += u64::from(m.is_some());
+        m
+    }
+
+    /// [`longest_match`](Self::longest_match), not counted as a query.
+    pub(crate) fn current_match(&mut self) -> Option<LookupMatch> {
         if self.cur == Cursor::Unknown {
             self.cur = self.search();
         }
-        match self.cur {
-            Cursor::At { end, len } => {
-                self.stats.hits += 1;
-                Some(LookupMatch { source: end + 1, len, distance: self.len - 1 - end })
-            }
-            _ => None,
-        }
+        self.current()
     }
 
     /// The tokens that followed a match: `out[k]` is the draft of depth `k + 1`. A copy that
@@ -571,17 +573,19 @@ impl LookupIndex {
         (a.len, a.count, a.source) > (b.len, b.count, b.source)
     }
 
-    /// What followed the earlier occurrences of the current suffix over the smallest indexed
-    /// order, among the `max_chain` most recent: `(those followed by token, all of them)`. How far
-    /// they agree says how much the continuation of the longest one is worth. Nothing is ranked
-    /// or collected, so it costs one walk of one chain.
-    pub fn followed_by(&self, token: TokenId) -> (u32, u32) {
-        let order = self.orders[0];
+    /// What followed the earlier occurrences of the last two tokens, or of the last one behind a
+    /// match of one (`len`), among the `max_chain` most recent: `(those followed by token, all of
+    /// them)`. Where these orders are not indexed, of the smallest that is. How far they agree says
+    /// how much the continuation of the longest match is worth. Nothing is ranked or collected, so
+    /// it costs one walk of one chain.
+    pub fn followed_by(&self, token: TokenId, len: u32) -> (u32, u32) {
+        let j = self.orders[..self.n_orders].iter().rposition(|&o| o <= len.min(2)).unwrap_or(0);
+        let order = self.orders[j];
         if self.len < order as u64 || self.len - 1 < self.floor {
             return (0, 0);
         }
         let (mut same, mut all) = (0, 0);
-        self.walk(0, |pos, len| {
+        self.walk(j, |pos, len| {
             if len >= order {
                 all += 1;
                 same += (self.tok(pos + 1) == token) as u32;
@@ -691,9 +695,10 @@ mod tests {
     #[test]
     fn the_longest_match_is_the_longest_there_is() {
         // Small alphabets repeat a lot; a 64-token ring wraps many times over 3,000 pushes.
-        for (seed, alphabet, capacity) in [(1u64, 3u64, 64usize), (2, 6, 64), (3, 12, 256), (4, 4, 4096)] {
+        let (pairs, one) = ([2, 4, 8, 0], [1, 2, 4, 8]);
+        for (seed, alphabet, capacity, orders) in [(1u64, 3u64, 64usize, pairs), (2, 6, 64, one), (3, 12, 256, pairs), (4, 4, 4096, pairs), (5, 40, 256, one)] {
             let mut rng = SplitMix64(seed);
-            let mut ix = index(capacity, [2, 4, 8, 0]);
+            let mut ix = index(capacity, orders);
             let mut seq: Vec<TokenId> = vec![];
             let mut copy = (0usize, 0usize);
             while seq.len() < 3000 {
@@ -711,7 +716,7 @@ mod tests {
                 ix.push(t);
                 let floor = seq.len().saturating_sub(capacity);
                 assert_eq!(ix.floor() as usize, floor);
-                let want = oracle(&seq, floor, 2, 24);
+                let want = oracle(&seq, floor, orders[0] as u32, 24);
                 let got = ix.longest_match();
                 assert_eq!(got.map(|m| m.len), want, "at {} tokens, seed {seed}", seq.len());
                 if let Some(m) = got {
@@ -728,18 +733,25 @@ mod tests {
         let mut ix = index(64, [2, 4, 8, 0]);
         let mut near = LookupIndex::new(LookupConfig { capacity: 64, max_chain: 3, max_match: 24, ..Default::default() }).unwrap();
         let mut seq: Vec<TokenId> = vec![];
-        assert_eq!(ix.followed_by(0), (0, 0), "nothing pushed");
+        assert_eq!(ix.followed_by(0, 2), (0, 0), "nothing pushed");
         for _ in 0..1500 {
             seq.push(rng.below(4) as TokenId);
             ix.push(seq[seq.len() - 1]);
             near.push(seq[seq.len() - 1]);
-            // By comparing every pair of tokens the ring still holds, the most recent first.
+            // By comparing every token and every pair the ring still holds, the most recent first.
             let (e, floor) = (seq.len() - 1, seq.len().saturating_sub(64));
-            let after: Vec<TokenId> = (floor + 1..e).rev().filter(|&p| seq[p] == seq[e] && seq[p - 1] == seq[e - 1]).map(|p| seq[p + 1]).collect();
+            let after = |order: usize| -> Vec<TokenId> {
+                (floor + order - 1..e).rev().filter(|&p| (0..order).all(|k| seq[p - k] == seq[e - k])).map(|p| seq[p + 1]).collect()
+            };
+            let (one, two) = (after(1), if e > 0 { after(2) } else { vec![] });
             let count = |of: &[TokenId], t| (of.iter().filter(|&&a| a == t).count() as u32, of.len() as u32);
+            let at = seq.len();
             for t in 0..4 {
-                assert_eq!(ix.followed_by(t), count(&after, t), "at {} tokens", seq.len());
-                assert_eq!(near.followed_by(t), count(&after[..after.len().min(3)], t), "the 3 most recent, at {} tokens", seq.len());
+                assert_eq!(ix.followed_by(t, 2), count(&two, t), "at {at} tokens");
+                assert_eq!(ix.followed_by(t, 1), count(&two, t), "single tokens are not indexed, at {at} tokens");
+                // The 3 most recent: of the pair behind a match of any length but one.
+                assert_eq!(near.followed_by(t, 9), count(&two[..two.len().min(3)], t), "at {at} tokens");
+                assert_eq!(near.followed_by(t, 1), count(&one[..one.len().min(3)], t), "at {at} tokens");
             }
         }
     }
@@ -826,15 +838,15 @@ mod tests {
     fn memory_is_fixed_and_old_tokens_are_forgotten() {
         let cfg = LookupConfig::default();
         let mut ix = LookupIndex::new(cfg).unwrap();
-        // 4 B × (65,536 tokens + 3 orders × (131,072 heads + 65,536 links)).
-        assert_eq!(ix.memory_bytes(), 2_621_440);
+        // 4 B × (65,536 tokens + 4 orders × (131,072 heads + 65,536 links)).
+        assert_eq!(ix.memory_bytes(), 3_407_872);
         let mut rng = SplitMix64(5);
         let marker: Vec<TokenId> = (0..16).map(|i| 900_000 + i).collect();
         ix.extend(&marker);
         for _ in 0..300_000 {
             ix.push(rng.below(50_000) as TokenId);
         }
-        assert_eq!(ix.memory_bytes(), 2_621_440, "four and a half times the ring later");
+        assert_eq!(ix.memory_bytes(), 3_407_872, "four and a half times the ring later");
         assert_eq!((ix.len(), ix.floor()), (300_016, 300_016 - 65_536));
         // The marker left the ring: repeating it matches nothing but itself.
         ix.extend(&marker[..8]);

@@ -118,7 +118,7 @@ fn main() {
     let (records, _) = synth::records(1, 4_000, 8);
     let (quoted, prompt) = synth::quoting(2, 8_000, 400, 48, 0.02);
     let (code, _) = synth::code(3, 20_000);
-    bench("lookup: push (orders 2, 4, 8)", records.len() as u64, || fresh_index(&[]), |ix, i| ix.push(records[i as usize]));
+    bench("lookup: push (orders 1, 2, 4, 8)", records.len() as u64, || fresh_index(&[]), |ix, i| ix.push(records[i as usize]));
     let mut chain = [(0, 0.0f32); 7];
     let (per_token, ix) = bench(
         "lookup: push and a 7-draft query, quoted text",

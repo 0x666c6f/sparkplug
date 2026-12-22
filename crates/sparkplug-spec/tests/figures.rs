@@ -393,7 +393,7 @@ fn section_8_replays_of_the_synthetic_sequences() {
     }
     // How often the suffix has a match, and how often its first draft is the next token.
     for (seq, want) in
-        [(synth::quoting(1, 2_000, 40, 48, 0.0), ["0.915", "0.972"]), (synth::records(2, 60, 8), ["0.769", "0.797"]), (synth::code(3, 600), ["0.926", "0.549"])]
+        [(synth::quoting(1, 2_000, 40, 48, 0.0), ["0.937", "0.970"]), (synth::records(2, 60, 8), ["0.843", "0.777"]), (synth::code(3, 600), ["0.998", "0.525"])]
     {
         let (matched, right, positions) = next_token_hits(&seq.0, seq.1, LookupConfig::default()).unwrap();
         assert_eq!([fig(matched as f64 / positions as f64, 3), fig(right as f64 / matched as f64, 3)], want);

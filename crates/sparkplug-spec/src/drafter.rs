@@ -12,6 +12,13 @@
 use crate::lookup::{LookupConfig, LookupIndex, LookupMatch};
 use crate::{SpecError, TokenId, MAX_ROWS};
 
+/// The shortest match [`LookupDrafter`] drafts from. Behind a single token two drafts in three are
+/// wrong, which a policy that does not weigh them pays for: over the replay corpus, beside the MTP
+/// drafter and 7 drafts deep, every match of two tokens or more makes 133.6 tok/s, and every match
+/// 117.1 `[ESTIMATE]` (docs/V2_LOOKUP_ACCEPTANCE.md §5.2). [`crate::HybridDrafter`] does weigh
+/// them, and drafts behind single tokens where they hold.
+pub const MIN_MATCH: u32 = 2;
+
 /// How many drafts a step takes from a match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraftPolicy {
@@ -28,6 +35,7 @@ pub struct LookupDrafter {
     index: LookupIndex,
     policy: DraftPolicy,
     max_drafts: usize,
+    min_match: u32,
     /// `step_ms[k]`: the time of a step of `k` drafts, for the economic policy.
     step_ms: [f64; MAX_ROWS],
     /// The tokens per second a proposal has to beat, for the economic policy.
@@ -47,6 +55,7 @@ impl LookupDrafter {
             index: LookupIndex::new(lookup)?,
             policy: DraftPolicy::Fixed,
             max_drafts,
+            min_match: MIN_MATCH,
             step_ms: [1.0; MAX_ROWS],
             floor_tok_s: 0.0,
             matched: None,
@@ -78,6 +87,12 @@ impl LookupDrafter {
         self.floor_tok_s = floor_tok_s;
         self.policy = DraftPolicy::Economic;
         Ok(self)
+    }
+
+    /// Drafts from matches of `tokens` or more, instead of [`MIN_MATCH`]. The index finds none
+    /// shorter than its smallest order.
+    pub fn with_min_match(self, tokens: u32) -> Self {
+        LookupDrafter { min_match: tokens, ..self }
     }
 
     pub fn policy(&self) -> DraftPolicy {
@@ -113,7 +128,7 @@ impl LookupDrafter {
         if room == 0 {
             return 0;
         }
-        let Some(m) = self.index.longest_match() else { return 0 };
+        let Some(m) = self.index.longest_match().filter(|m| m.len >= self.min_match) else { return 0 };
         let mut chain = [(0 as TokenId, 0.0f32); MAX_ROWS];
         let mut n = self.index.chain(&m, &mut chain[..room]);
         if self.policy == DraftPolicy::Economic && n > 0 {
@@ -191,6 +206,22 @@ mod tests {
         assert_eq!(d.propose(&mut out[..0]), 0);
         assert_eq!(d.index().stats().queries, queries);
         d.observe(0, false);
+    }
+
+    #[test]
+    fn a_single_token_is_no_match_unless_asked_for() {
+        let mut out = [0; 7];
+        for (min_match, drafts) in [(1, 7), (2, 0)] {
+            let mut d = drafter().with_min_match(min_match);
+            d.begin(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 3]);
+            assert_eq!(d.propose(&mut out), drafts, "matches of {min_match}");
+            d.observe(1, true);
+            d.extend(&[4]);
+            assert_eq!((d.propose(&mut out), out[0]), (7, 5));
+        }
+        let mut d = drafter();
+        d.begin(&[1, 2, 1]);
+        assert_eq!((d.propose(&mut out), d.index().stats().hits), (0, 1), "found, and not drafted from");
     }
 
     #[test]

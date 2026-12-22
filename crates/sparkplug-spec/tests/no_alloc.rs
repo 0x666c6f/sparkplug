@@ -86,7 +86,7 @@ fn the_counter_sees_an_allocation() {
 #[test]
 fn a_structure_holds_the_bytes_it_reports() {
     let (_, bytes, lookup) = measured(|| LookupIndex::new(LookupConfig::default()).unwrap());
-    assert_eq!((bytes, lookup.memory_bytes()), (2_621_440, 2_621_440), "65,536 tokens, three orders, two heads per token");
+    assert_eq!((bytes, lookup.memory_bytes()), (3_407_872, 3_407_872), "65,536 tokens, four orders, two heads per token");
     let (_, bytes, builder) = measured(|| TreeBuilder::new(256));
     assert_eq!((bytes, builder.memory_bytes()), (12_716, 12_716), "256 proposals per step");
     let (_, bytes, router) = measured(|| CoRouter::new(512, 10, MAX_ROWS, 16).unwrap());

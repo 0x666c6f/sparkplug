@@ -354,7 +354,7 @@ impl HybridDrafter {
         let Some(m) = self.index.longest_match() else { return };
         self.chain.drafts = self.index.continuation(&m, &mut self.chain.tokens);
         self.chain.len = m.len;
-        self.chain.agreement = Agreement::of(self.index.followed_by(self.chain.tokens[0]));
+        self.chain.agreement = Agreement::of(self.index.followed_by(self.chain.tokens[0], m.len));
     }
 
     /// The best prefix of the chain within the room, and what it is worth: `(0, _)` without one.
