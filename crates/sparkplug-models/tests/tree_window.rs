@@ -175,7 +175,13 @@ impl Seam {
             checkpoint_out: 0,
         };
         let record = alloc(SpkTreeWindow::BYTES as u64, MemClass::Control);
-        let limits = Limits { max_prefill_rows: CAPACITY as u32, max_step_rows: WindowLimits::MAX_ROWS, max_step_entries: 1, max_context: CAPACITY as u32 };
+        let limits = Limits {
+            max_prefill_rows: CAPACITY as u32,
+            max_step_rows: WindowLimits::MAX_ROWS,
+            max_step_entries: 1,
+            max_program_rows: SPK_STEP_ROWS,
+            max_context: CAPACITY as u32,
+        };
         let mut scratch = ScratchMap { control, ..Default::default() };
         for (name, bytes) in arch.scratch_plan(&limits).buffers {
             let class = MemClass::Scratch;

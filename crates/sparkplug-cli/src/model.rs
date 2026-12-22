@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, DeviceCaps};
 use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, RouterConfig};
 use sparkplug_core::ids::ArchId;
@@ -349,7 +350,9 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         );
     }
     let t = Instant::now();
-    let arch = sparkplug_models::model_from_store(store.as_ref(), &router)?;
+    // A request may ask for the default windows whatever `--mtp-k` says.
+    let window = WindowLimits::for_k(e.mtp_k.max(WindowLimits::V1.max_k))?;
+    let arch = sparkplug_models::model_with_window(store.as_ref(), &router, window)?;
     let bind_s = t.elapsed().as_secs_f64();
     let max_context = e.max_context.min(arch.spec().max_context);
     let max_context = max_context - max_context % 64;

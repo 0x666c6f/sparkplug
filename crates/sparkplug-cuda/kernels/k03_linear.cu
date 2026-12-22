@@ -1042,7 +1042,7 @@ SpkStatus launch_bf16(SpkRt* rt, LinP p, bool commit) {
 
 }  // namespace
 
-static SpkStatus linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps) {
+SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps) {
   const SpkWeight& w = a->w;
   SPK_REQUIRE(rt, w.dev && a->x && a->y, "%s: null weight, input or output", what);
   SPK_REQUIRE(rt, w.n > 0 && w.k > 0 && a->rows > 0, "%s: empty shape", what);
@@ -1073,15 +1073,12 @@ static SpkStatus linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* wh
   }
 }
 
-/* Shared by K04, the router gate of prefill and the full head of K13. */
-SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what) { return linear_launch(rt, a, what, false); }
-
 extern "C" SpkStatus spk_k_linear_decode(SpkRt* rt, const SpkLinearArgs* a) {
   SPK_ARGS(rt, a, "K03");
-  return linear_launch(rt, a, "K03", true);
+  return spk_linear_launch(rt, a, "K03", true);
 }
 
 extern "C" SpkStatus spk_k_linear_prefill(SpkRt* rt, const SpkLinearArgs* a) {
   SPK_ARGS(rt, a, "K04");
-  return spk_linear_launch(rt, a, "K04");
+  return spk_linear_launch(rt, a, "K04", false);
 }

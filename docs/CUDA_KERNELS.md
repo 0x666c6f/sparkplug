@@ -115,7 +115,8 @@ the projections below and what M1 measures.
 - **The rows of several slots: `entry_rows`.** The kernels that touch a slot's state (K01, K05, K09,
   K11–K14) take `entry_rows` = E. Row r of the call is then row `r mod E` of the window of entry `r div E`,
   and uses that entry's control block `ctl[r div E]` and slot record `slot[r div E]`. E = 0 is a call of
-  one entry. K02–K04 and K06–K08 know no slots; they see more rows, at most 8 entries × 3 rows = 24.
+  one entry. K02–K04 and K06–K08 know no slots; they see more rows, at most 24 (`SPK_STEP_ROWS`): eight
+  entries of three rows, or three of eight.
   - What a batched call computes is defined as what the calls of its entries compute
     (`KernelCall::split_entries`), and the reference backend runs it that way.
   - Every row has the bits it has alone (`tests/batch.rs`), so a slot's tokens do not depend on the
@@ -170,8 +171,9 @@ K03 refuses it as an unknown epilogue.
 
 Row counts: `M` is the number of rows in a pass. In a decode step `M = B × (1 + K)` for a batch of B
 slots: B = 1, K = 2 → 3 (the fast path); B = 2 and 3, K = 2 → 6 and 9; B = 4 … 8, K = 1 → 8 … 16. The
-launchers accept 24 rows, eight entries at K = 2. Row `r` belongs to entry `r div E` (§1.4); no kernel
-assumes slot 0 or B = 1.
+launchers accept 24 rows (`SPK_STEP_ROWS`) in windows of up to 8 (`SpkStepCtl::window_ids`): `--mtp-k` goes
+to 7, and a program of B entries makes at most 24 ÷ B − 1 drafts for each. Row `r` belongs to entry
+`r div E` (§1.4); no kernel assumes slot 0 or B = 1.
 In prefill `M ≤ 8,192` (`max_prefill_rows`, the baseline's `--max-num-batched-tokens 8192` `[STUDY §4.4]`).
 
 ---
@@ -320,6 +322,9 @@ and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, 
 - A window that `k_linear_u4_rows` cannot stage takes `k_linear_u4_batch` as well: the drafter's `eagle`
   `[3072 × 6144]`, which would need 120 KB at three rows. It used to be streamed twice (two rows, then
   one). In one pass its share of a K = 2 step went from 102 to 53 µs (nsys).
+- One window of 5 … 8 rows is a batch to K03 and runs here too. K13's full head asks for the same promise,
+  that every row has the bits it has alone (`spk_linear_launch(…, steps)`). As a prefill launch, which it
+  used to be, 5 … 8 rows took the FP16 kernel, and a rescored logit then differed from the full head's.
 
 ### K04 `linear_prefill`
 
@@ -567,6 +572,22 @@ engine copies out of the ring is ever in factors (`SpkStepCtl::stores_full`).
 Measured: K09 took 29–32 µs a layer at one slot and takes 25; at eight slots 150–158 → 97 µs. Factor commit
 alone took 0.3 ms off a c1 step ([M2_NOTES.md](M2_NOTES.md) §9).
 
+**As built (M2, windows of up to eight rows).** A block stages its head's inputs once, whatever the rows, and
+the launcher (`lay_out`) takes the first layout that fits the 101,376 B of shared memory:
+
+| Rows | Layout | Shared memory |
+|---|---|---:|
+| 1 … 3 | every array has its own place | 94,672 B at 3 rows |
+| 4 … 6 | the gates' segments, the conv records and their norms lie over the gates' weights and `x`, which nothing reads any more when the first of them is stored | 96,880 B at 6 rows |
+| 7, 8 | also the factor records lie where `x` will: they are replayed before `x` is staged, as many at a time as fit | 96,000 B at 8 rows |
+
+- The overlay needs a warp for every segment (32 warps, 4 gates × 8 segments), so that all segments are in
+  registers when the first is stored. A smaller block refuses the window (`SPK_E_UNSUPPORTED`).
+- A chain is up to 7 records long (`kMaxChain`), and the ring has at least K + 2 entries (`WindowLimits`).
+- Staging the operands in four quarters instead was built and measured too. At 8 rows it took 36.0 µs a
+  launch without records and 39.5 µs with seven, against 29.6 and 31.1 µs for the layout above: every
+  quarter is one more round trip to memory. It was not kept.
+
 ### K10 `gdp_prefill`
 
 | Entry point | Does | Grid / block |
@@ -648,7 +669,7 @@ A row finds its entry's control block, slot record, position, KV rows and keys t
 stages a span of an entry's keys once for up to three (without entries, four) of its rows, and hands out
 as many items to every entry as the one furthest on needs; items past an entry's own keys are skipped. K12
 splits a row's selected positions as its entry alone would, because that split is the order of the row's
-sums.
+sums. A pass of up to 8 rows (`kSmqaDecodeRows`, the longest window) is split as one row is; it was 4.
 
 **As built (M2, reference backend).** Two additions for the MTP block. (1) With `from_ctl != 0`,
 `start_position` is an offset added to `ctl->position`: the trunk passes 0, and the pass that makes draft
@@ -756,7 +777,8 @@ was in row 2 of a window whose commit row was 1, so the rule removed every fallb
 **As built (M2, the rows of several slots).** `k_head_screen_rows` screens up to 24 rows in one pass over
 the Q2 copy, with the sums of `k_head_screen` in its order. Collect, order and rescore take rows of many
 entries, and counts and flags go to each entry's own control block. The draft head's screen
-(`l1_draft_screen.cu`) takes up to eight rows, one per entry. At 16 rows the main head's screen is no longer
+(`l1_draft_screen.cu`) takes up to eight rows, one per entry. An entry's window has up to eight rows, one
+`cand_count` each. At 16 rows the main head's screen is no longer
 bound by the stream of codes but by its FP32 sums: 2.0 ms against 1.2–1.3 ms for one to three rows (nsys).
 
 ### K14 `sample_verify`

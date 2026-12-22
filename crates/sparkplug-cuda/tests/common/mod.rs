@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 use std::sync::{Arc, OnceLock};
 
+use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::Backend;
 use sparkplug_core::engine::{emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, RouterConfig};
 use sparkplug_core::ids::{RecipeId, TokenId};
@@ -13,7 +14,7 @@ use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
 use sparkplug_cuda::shadow::{ParityHandle, ShadowBackend};
 use sparkplug_cuda::CudaBackend;
 use sparkplug_format::{MemStore, Tekken};
-use sparkplug_models::arch_from_store;
+use sparkplug_models::arch_with_window;
 
 /// The bytes of a tiny artifact, converted once per test binary.
 pub fn artifact(recipe: RecipeId) -> &'static [u8] {
@@ -61,10 +62,15 @@ pub fn rig_on(backend: Box<dyn Backend>, recipe: RecipeId, max_prefill_rows: u32
 }
 
 /// The rig with the engine configured by `cfg` (its context length and queue are the rig's).
-pub fn rig_cfg(mut backend: Box<dyn Backend>, recipe: RecipeId, cfg: EngineConfig) -> Rig {
+pub fn rig_cfg(backend: Box<dyn Backend>, recipe: RecipeId, cfg: EngineConfig) -> Rig {
+    rig_window(backend, recipe, WindowLimits::V1, cfg)
+}
+
+/// [`rig_cfg`] with windows of `window` over the state ring they need.
+pub fn rig_window(mut backend: Box<dyn Backend>, recipe: RecipeId, window: WindowLimits, cfg: EngineConfig) -> Rig {
     let store = Arc::new(MemStore::from_bytes(artifact(recipe)).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-    let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+    let arch = arch_with_window(store.as_ref(), &RouterConfig::default(), window).unwrap();
     let geom = arch.state_geometry();
     let pool_cfg = PoolConfig { slots: 1, capacity_tokens: 1024, checkpoint_budget: 64 << 20, turn_keep: 8 };
     let pool = HostStatePool::new(geom, pool_cfg, backend.as_mut()).unwrap();

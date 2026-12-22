@@ -5,7 +5,7 @@
 //! window size and one drafter for all of its entries, so an entry with fewer drafts than the
 //! others verifies its own and pads the rest; what a program computes for an entry never depends
 //! on the others. A program over many entries makes fewer drafts for each ([`drafts_for_batch`]),
-//! and none has more rows than the backend's kernels take (`Backend::max_program_rows`).
+//! and none has more rows than the backend's kernels take ([`drafts_for_rows`]).
 //!
 //! Slots whose windows hold drafts of the host ([`HostDrafter`](super::HostDrafter)) have programs of
 //! their own: those verify more drafts than the MTP drafter makes, and make none.
@@ -14,6 +14,7 @@ use smallvec::SmallVec;
 use crate::arch::Drafter;
 use crate::backend::{SPK_MAX_BATCH, SPK_MAX_ENTRIES};
 use crate::ids::RequestId;
+use crate::speculation::k_for_batch;
 
 /// `--max-concurrency` default.
 pub const DEFAULT_MAX_CONCURRENCY: u32 = 8;
@@ -38,6 +39,13 @@ pub fn drafts_for_batch(k: u8, entries: usize, full: usize) -> u8 {
     } else {
         k.min(1)
     }
+}
+
+/// The most drafts a window of a program over `entries` slots has: the windows of a program are
+/// equally long and have `rows` rows together at most (`Backend::max_program_rows`), whatever the
+/// requests ask for.
+pub fn drafts_for_rows(entries: usize, rows: usize) -> u8 {
+    k_for_batch(u8::MAX, entries as u32, rows as u32)
 }
 
 /// What two slots must have in common to decode in one program, beside who drafted their windows
@@ -119,20 +127,23 @@ pub struct BatchPlan {
 }
 
 impl BatchPlan {
-    fn of(decoding: &[StepEntry], group: &Group, full: usize) -> BatchPlan {
+    fn of(decoding: &[StepEntry], group: &Group, max_rows: usize, full: usize) -> BatchPlan {
         let (class, entries) = (group.class, || group.entries.iter().map(|&i| &decoding[i]));
+        // Slots that drafted in a smaller company may have more drafts at hand than this program
+        // has rows for: it verifies the first ones.
+        let most = drafts_for_rows(group.entries.len(), max_rows);
         let made = match group.proposed {
             // A step of host drafts makes none; the host drafter asks for some behind it if it wants
             // any (`HostDrafter::mtp_on_demand`).
             true => 0,
-            false => entries().map(|e| e.usable(group.entries.len(), full).min(e.depth)).max().unwrap_or(0),
+            false => entries().map(|e| e.usable(group.entries.len(), full).min(e.depth)).max().unwrap_or(0).min(most),
         };
         BatchPlan {
             class,
             proposed: group.proposed,
             ids: entries().map(|e| e.id).collect(),
-            drafts: entries().map(|e| e.verifies()).collect(),
-            k: group.k,
+            drafts: entries().map(|e| e.verifies().min(most)).collect(),
+            k: group.k.min(most),
             drafter: match class.speculates {
                 false => Drafter::Off,
                 true if made > 0 => Drafter::Draft(made),
@@ -173,7 +184,8 @@ struct Group {
     proposed: bool,
     /// Which of the decoding slots they are.
     entries: SmallVec<[usize; 8]>,
-    /// The most drafts of an entry, and the most that all of them have room for.
+    /// The most drafts of an entry, and the most that all of them have room for. The program may have
+    /// rows for fewer.
     k: u8,
     fits: u8,
 }
@@ -184,11 +196,13 @@ impl Group {
     }
 
     /// Adds `e`, slot `i`, unless the program would do for `e` what it does not need, or grow past
-    /// `max_entries`, `max_rows` or the end of a slot.
+    /// `max_entries`, `max_rows` or the end of a slot. For one slot more it has shorter windows of the
+    /// MTP drafter's drafts, but not of the host's: those were proposed for the rows there are.
     fn take(&mut self, i: usize, e: &StepEntry, max_entries: usize, max_rows: usize) -> bool {
         let (n, k, fits) = (self.entries.len() + 1, self.k.max(e.verifies()), self.fits.min(e.fits));
         let alike = self.class == e.class && self.proposed == (e.proposed > 0);
-        if !alike || n > max_entries || n * (1 + k as usize) > max_rows || k > fits {
+        let most = drafts_for_rows(n, max_rows);
+        if !alike || n > max_entries || n > max_rows || (self.proposed && k > most) || k.min(most) > fits {
             return false;
         }
         self.entries.push(i);
@@ -216,7 +230,7 @@ pub fn plan_steps(decoding: &[StepEntry], max_entries: usize, max_rows: usize, f
     }
     let plan = |mut g: Group| {
         g.entries.sort_unstable();
-        BatchPlan::of(decoding, &g, full)
+        BatchPlan::of(decoding, &g, max_rows, full)
     };
     groups.into_iter().map(plan).collect()
 }
@@ -320,6 +334,22 @@ mod tests {
     }
 
     #[test]
+    fn a_program_has_at_most_24_rows() {
+        assert_eq!([1, 2, 3, 4, 5, 6, 7, 8].map(|n| drafts_for_rows(n, ROWS)), [23, 11, 7, 5, 3, 3, 2, 2]);
+        for n in 1..=8u64 {
+            // Seven drafts at hand, and room to make seven more at every size.
+            let e: Vec<StepEntry> = (0..n).map(|i| entry(i, 7, 7, 50)).collect();
+            let p = &plan_steps(&e, 8, ROWS, 8)[0];
+            let k = drafts_for_rows(n as usize, ROWS).min(7);
+            assert_eq!((p.k, &p.drafts[..], p.drafter), (k, &vec![k; n as usize][..], Drafter::Draft(k)), "{n} slots");
+            assert!(p.entries() * p.window() <= ROWS, "{n} slots");
+            // Version 1's windows fit whatever the batch.
+            let e: Vec<StepEntry> = (0..n).map(|i| entry(i, 2, 2, 50)).collect();
+            assert_eq!((plan_steps(&e, 8, ROWS, 8)[0].k, plan_steps(&e, 8, ROWS, 8)[0].drafter), (2, Drafter::Draft(2)));
+        }
+    }
+
+    #[test]
     fn slots_that_need_different_programs_do_not_share_one() {
         let other = |id, class| StepEntry { class, ..entry(id, 2, 2, 50) };
         let full = StepClass { room: false, ..SCREENED };
@@ -349,9 +379,12 @@ mod tests {
     #[test]
     fn no_program_has_more_rows_than_the_kernels_take() {
         let sizes = |e: &[StepEntry], rows| plan_steps(e, 8, rows, 8).iter().map(|p| (p.entries(), p.window())).collect::<Vec<_>>();
+        // The MTP drafter's windows are cut to the rows there are, and the slots stay together: what a
+        // second program costs is worth more than the drafts.
         let eight: Vec<StepEntry> = (0..8).map(|i| entry(i, 2, 2, 50)).collect();
-        assert_eq!((sizes(&eight, ROWS), sizes(&eight, 12)), (vec![(8, 3)], vec![(4, 3); 2]));
-        // Three windows of eight rows fill a program; a shorter one would have eight rows there too.
+        assert_eq!([ROWS, 16, 12, 7].map(|rows| sizes(&eight, rows)), [vec![(8, 3)], vec![(8, 2)], vec![(8, 1)], vec![(7, 1), (1, 3)]]);
+        // The host's are not. Three windows of eight rows fill a program; a shorter one would have eight
+        // rows there too.
         let host: Vec<StepEntry> = [7, 7, 7, 1, 7, 2].iter().enumerate().map(|(i, &n)| proposes(i as u64, n)).collect();
         assert_eq!(sizes(&host, ROWS), [(3, 8), (3, 8)]);
         for rows in 8..=64 {

@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
 
-use super::batch::{bounded, plan_steps, BatchPlan, StepClass, StepEntry};
+use super::batch::{bounded, drafts_for_rows, plan_steps, BatchPlan, StepClass, StepEntry};
 use super::draft::{window_ks, HostDrafter, HostDrafterFactory, MtpWindow};
 use super::fifo::{Next, Queued};
 use super::prefill::{pass_rows, Turns};
@@ -46,7 +46,7 @@ use crate::backend::{Backend, Dev, GraphId, MemClass, SpkSlotView, SpkStepCtl, C
 use crate::ids::{Position, SlotId, TokenId};
 use crate::profile::ResolvedProfile;
 use crate::sampler::{sample_logits, verify_commit, GraphSampler, History, HostSampler, LogitRows, Sampler, SamplerSite};
-use crate::speculation::{k_for_batch, program_rows, Operands};
+use crate::speculation::{program_rows, Operands};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
     mtp_observe, CacheOutcome, ChunkRecord, HeadFallback, Mode, Quantiles, RequestRecord, SpanKind, StateGauges, StepShapeWord, MTP_POSITIONS,
@@ -75,7 +75,7 @@ struct Runner {
     /// the architecture's program take and what can be active.
     step_batch: usize,
     /// The most rows of a step program, over the windows of all its entries ([`program_rows`]).
-    step_rows: u32,
+    step_rows: usize,
     /// `EngineConfig::full_k_batch`.
     full_k: usize,
     /// Step programs run so far.
@@ -357,11 +357,18 @@ impl Runner {
                 spec.max_window_k, spec.max_k, geom.ring_entries
             )));
         }
-        // The largest window: the MTP drafter's or the host's, within the rows the backend computes
-        // exactly. The architecture's program refuses a step of more rows than it has scratch for, so
-        // no window the kernels would compute differently can run, whoever asks for it.
-        let max_step_rows = (1 + spec.max_window_k as u32).min(backend.max_window_rows()).max(1);
-        let limits = Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows, max_step_entries: entries, max_context: cfg.max_context };
+        let (k_max, host_k_max) = window_ks(&spec, backend.as_ref(), host.is_some().then_some(cfg.host_drafts.max_k));
+        let step_rows = program_rows(runtime_profile, backend.max_program_rows(), Operands::One);
+        // The architecture's program refuses a step of more rows than it has scratch for, so no window
+        // the kernels would compute differently can run, whoever asks for it.
+        let limits = Limits {
+            max_prefill_rows: cfg.max_prefill_rows,
+            // The largest window, the MTP drafter's or the host's.
+            max_step_rows: 1 + k_max.max(host_k_max) as u32,
+            max_step_entries: entries,
+            max_program_rows: step_rows,
+            max_context: cfg.max_context,
+        };
         let mut scratch = ScratchMap { control, ..Default::default() };
         for (name, bytes) in arch.scratch_plan(&limits).buffers {
             scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch)?);
@@ -372,7 +379,6 @@ impl Runner {
         // The drafter's program and the screened head use kernel operations a backend may lack
         // (docs/M2_NOTES.md): without them a device runs K = 0, or the full head.
         let head_screen = backend.caps().head_screen;
-        let (k_max, host_k_max) = window_ks(&spec, backend.as_ref(), host.is_some().then_some(cfg.host_drafts.max_k));
         let drafters = match &host {
             Some(build) if host_k_max > 0 => (0..slots).map(|_| build()).collect(),
             _ => vec![],
@@ -392,7 +398,7 @@ impl Runner {
             runtime_profile,
             kv_per_pos: geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64,
             step_batch: entries as usize,
-            step_rows: program_rows(runtime_profile, backend.max_program_rows(), Operands::One),
+            step_rows: step_rows as usize,
             full_k: cfg.full_k_batch as usize,
             programs: 0,
             residents: vec![None; entries as usize],
@@ -781,7 +787,7 @@ impl Runner {
         let t0 = Instant::now();
         let share = batch.min(self.step_batch);
         let decoding: SmallVec<[StepEntry; 16]> = active.iter_mut().filter(|a| a.phase == Phase::Decode).map(|a| self.step_entry(a, share)).collect();
-        let plans = plan_steps(&decoding, self.step_batch, self.step_rows as usize, self.full_k);
+        let plans = plan_steps(&decoding, self.step_batch, self.step_rows, self.full_k);
         for plan in &plans {
             let mut run: SmallVec<[&mut Active; 8]> = active.iter_mut().filter(|a| plan.ids.contains(&a.q.id)).collect();
             // A program that failed fails the engine, and with it every active request.
@@ -891,13 +897,14 @@ impl Runner {
             stepped: a.stepped,
         };
         let Some(h) = a.host.as_mut() else { return e };
-        let most = e.usable(slots, self.full_k);
+        let rows = drafts_for_rows(slots, self.step_rows);
+        let most = e.usable(slots, self.full_k).min(rows);
         // A window of 1 + K rows emits up to 1 + K tokens. The first token's has one row, whose input
         // is the prompt's last.
-        let room = if a.emitted.is_empty() { 0 } else { k_for_batch(a.host_k, slots as u32, self.step_rows).min(bounded(e.left - 1)).min(e.fits) };
+        let room = if a.emitted.is_empty() { 0 } else { a.host_k.min(rows).min(bounded(e.left - 1)).min(e.fits) };
         if room > 0 {
             let mut proposal = [0 as TokenId; WindowLimits::MAX_ROWS as usize - 1];
-            let mtp = a.speculates.then(|| MtpWindow { drafts: &a.ctl.window_ids[1..=e.verifies() as usize], most });
+            let mtp = a.speculates.then(|| MtpWindow { drafts: &a.ctl.window_ids[1..=e.verifies().min(rows) as usize], most });
             let n = h.propose_beside(mtp, &mut proposal[..room as usize]).min(room as usize);
             a.ctl.window_ids[1..=n].copy_from_slice(&proposal[..n]);
             e.proposed = n as u8;
@@ -1021,7 +1028,7 @@ impl Runner {
         let mut n = 0;
         for a in run.iter_mut().filter(|a| a.ctl.flags_out & CTL_STOP_HIT == 0) {
             let next = a.k_requested.min(self.k_max).min(bounded(Self::tokens_left(a).saturating_sub(1)));
-            let most = drafts_for_batch(next, plan.entries(), self.full_k);
+            let most = drafts_for_batch(next, plan.entries(), self.full_k).min(drafts_for_rows(plan.entries(), self.step_rows));
             match a.host.as_mut() {
                 Some(h) if most > 0 => n = n.max(h.mtp_on_demand(most).min(most)),
                 _ => {}

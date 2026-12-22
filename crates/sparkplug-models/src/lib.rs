@@ -13,7 +13,7 @@ pub mod rope;
 
 use std::sync::Arc;
 
-use sparkplug_core::arch::ModelArch;
+use sparkplug_core::arch::{ModelArch, WindowLimits};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::weights::WeightStore;
@@ -25,6 +25,13 @@ pub use rope::{RopeParams, RopeScaling};
 /// The architecture an artifact declares: the hybrid program (with the routing the engine
 /// configures) or the dense one.
 pub fn model_from_store(store: &dyn WeightStore, router: &RouterConfig) -> Result<Arc<dyn ModelArch>, ArchError> {
+    model_with_window(store, router, WindowLimits::V1)
+}
+
+/// [`model_from_store`] with the windows `window` and the state ring they need, for the hybrid
+/// program ([`arch_with_window`]). The dense one has no recurrent state, and the engine gives it no
+/// drafts.
+pub fn model_with_window(store: &dyn WeightStore, router: &RouterConfig, window: WindowLimits) -> Result<Arc<dyn ModelArch>, ArchError> {
     if store.arch_id().is_dense() {
         return Ok(dense::dense_from_store(store)?);
     }
@@ -32,7 +39,7 @@ pub fn model_from_store(store: &dyn WeightStore, router: &RouterConfig) -> Resul
         let why = "the engine has no program for Qwen4 MoE yet; `sparkplug_models::qwen4` is its CPU reference";
         return Err(ArchError::Unsupported(format!("{}: {why}", store.arch_id().name())));
     }
-    Ok(arch_from_store(store, router)?)
+    Ok(arch_with_window(store, router, window)?)
 }
 
 /// Every tensor `arch` needs is in `store`, in the format and shape its program reads. Opening a

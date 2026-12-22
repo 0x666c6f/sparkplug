@@ -87,7 +87,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--served-model-name NAME…` | `nemochonk-nano` | names accepted in the `model` field and listed by `/v1/models`, one word each; repeatable (the baseline serves `spark` and `nemochonk-nano`) |
 | `--api-key KEY` | none | if set, requests need `Authorization: Bearer KEY`; visible ASCII, not empty |
 | `--max-context N` | `131072` | tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64 |
-| `--mtp-k 0\|1\|2` | `2` | default K |
+| `--mtp-k N` | `2` | default K, 0 ≤ N ≤ 7; 0 is exact decode without the drafter. The tokens are the same at every K. Above 2 every slot keeps a state ring of N + 2 entries of 28.4 MB instead of 4, and a program of B slots makes at most 24 ÷ B − 1 drafts for each. The MTP drafter is fastest at 2 ([M2_NOTES.md](M2_NOTES.md) §12) |
 | `--max-concurrency N` | `8` | requests decoded at once, 1 ≤ N ≤ 16 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised); 1 = the B = 1 fast path only |
 | `--step-batch N` | `8` | the most decoding slots one step program advances together, 1 ≤ N ≤ 8; 1 = a program per slot, one after the other. The tokens are the same either way. Also on `run` and `bench` |
 | `--mtp-full-batch N` | `3` | the most slots of a step program that makes `--mtp-k` drafts for each, 0 ≤ N ≤ 8; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are the same either way. Also on `run` and `bench` |
@@ -166,7 +166,7 @@ One-shot generation in the terminal, through the same engine and the same chat t
 | `--raw` | off | no chat template: `<s>` followed by the tokenised text |
 | `--max-tokens N` | `512` | |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed` | server defaults; seed random | sampling |
-| `--mtp-k 0\|1\|2` | `2` | |
+| `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
 | `--reasoning-effort none\|low\|high\|max` | `high` | |
 | `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `runtime_profile`, `mean_a`, `cache`, `itl_us`) |
 | `--stats` | off | print the runtime profile, TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
@@ -203,7 +203,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--seeds LIST` | `42,43,44,45,46` | one seed per pass |
 | `--max-tokens N` | `256` | |
 | `--temperature F` | `0` | also run with `0.6` when `--suite all` |
-| `--mtp-k 0\|1\|2` | `2` | |
+| `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
 | `--profile auto\|moe\|dense` | `auto` | runtime profile, as `serve`: of the engine a local run opens, and of the `serve` that `cold-start` spawns. With `--url` the flag has no effect and the report names the profile the server's `/v1/models` gives, if any |
 | `--prefill-tokens LIST` | `5960,8139` | cold prefill probe lengths, the baseline's probes `[STUDY]` |
 | `--duration SECS` | `1800` | soak length |

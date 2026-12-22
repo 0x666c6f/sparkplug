@@ -22,9 +22,9 @@
 //!   drafter alone over the same draws, so that the luck of the draws is in neither. `--seed N`
 //!   makes other draws.
 //!
-//! Two bounds on a window run over each scenario: `--k` drafts, and at most 3 of them, which is what
-//! the device's kernels compute exactly today and what a batch of two leaves a slot. Each drafter
-//! serves the scenario's sequences in turn, as an engine slot serves its requests.
+//! Two bounds on a window run over each scenario: `--k` drafts, and at most 3 of them, one more than
+//! version 1's state ring holds. Each drafter serves the scenario's sequences in turn, as an engine slot
+//! serves its requests.
 //!
 //! Tokenizers: `pieces` interns each piece of the Tekken v15 split pattern as one token (no piece
 //! is ever two tokens, as in a vocabulary that holds every piece); `tiny` is the 512-token BPE of
@@ -41,10 +41,10 @@ use corpus::{build, geomean, load, tokenizers, File, Seq, SCENARIOS};
 
 const USAGE: &str = "usage: replay_corpus [--rev REV] [--tekken PATH] [--k 1..7] [--mtp A1,A2] [--seed N] [--only SCENARIO] [--conversations N]";
 
-/// The windows the device's kernels compute exactly today, and those of a batch of two.
+/// The drafts of a window over a state ring one entry longer than version 1's.
 const K_DEVICE: usize = 3;
 
-/// The device's bound beside a bound of `k` drafts.
+/// The short window beside one of `k` drafts.
 fn on_device(k: usize) -> usize {
     k.min(K_DEVICE)
 }

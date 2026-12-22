@@ -40,13 +40,13 @@ pub const SPK_MAX_BATCH: u32 = 16;
 /// `r / E`, whose control block and slot record are elements `r / E` of the arrays at `ctl` and
 /// `slot`. `entry_rows` = 0 — a program of one entry — is every row of the one block and record.
 pub const SPK_MAX_ENTRIES: u32 = 8;
+/// The most rows of one step program, all entries' windows together: what the kernels of a batch
+/// stage. Eight entries of three rows, or three of eight (`engine::plan_steps` keeps to it, or to
+/// what another backend says: [`Backend::max_program_rows`]).
+pub const SPK_STEP_ROWS: u32 = 24;
 /// The most entries of a step program that drafts at the requests' K. In a larger one the rows of a
 /// second draft cost more than its tokens bring (ADR-003), and every entry gets one draft.
 pub const SPK_FULL_K_ENTRIES: u32 = 3;
-/// The most rows of one step program on the device, over all of its entries: `SPK_MAX_ENTRIES`
-/// windows of two drafts (`SPK_STEP_ROWS` of `sparkplug-cuda/shim/rt_internal.h`). Fewer entries
-/// may have longer windows ([`Backend::max_program_rows`]).
-pub const SPK_STEP_ROWS: u32 = 24;
 /// Size of the pinned host staging buffer for zero-jitter token / output readback.
 pub const SPK_STAGING_BYTES: u64 = 16 << 20;
 
@@ -1426,11 +1426,8 @@ pub fn stream_checksum(bytes: &[u8]) -> u64 {
     x as u64 | (s as u64) << 32
 }
 
-/// Rows of one entry's window for which the CUDA window kernels compute each row as a launch of
-/// that row alone computes it: the sampled row and three drafts. In a longer window K12 splits the
-/// sum of a row over fewer blocks and rounds in another order (`kSmqaDecodeRows` of
-/// `sparkplug-cuda`), and K13 refuses the window of a lone entry (`SPK_M2_SCREEN_ROWS`). The other
-/// families take the windows of a whole program ([`SPK_STEP_ROWS`]).
+/// Rows of one decode launch a backend is held to that does not say how many it computes exactly
+/// ([`Backend::max_window_rows`]): the sampled row and three drafts.
 pub const EXACT_WINDOW_ROWS: u32 = 4;
 
 /// Who executes kernel calls: the CUDA backend or the CPU reference backend.
@@ -1504,6 +1501,16 @@ pub trait Backend: Send {
         let _ = (dst, src, bytes);
         Ok(None)
     }
+    /// The most rows the window of one entry may have for the kernels to compute, for each of them,
+    /// what a launch of that row alone computes. The engine keeps its windows within it, the MTP
+    /// drafter's and the host's: a longer window could fail on the device, or emit other tokens than
+    /// K = 0.
+    ///
+    /// A backend whose kernels are exact over more rows than the default says so; nothing else has
+    /// to change for longer windows.
+    fn max_window_rows(&self) -> u32 {
+        EXACT_WINDOW_ROWS
+    }
     /// CRC32C of the `bytes` bytes of backend memory at `dev`, 16-byte aligned, as a kernel reads
     /// them: the loader holds its copies against the artifact's checksums. `None` when the backend
     /// has no such kernel.
@@ -1520,16 +1527,6 @@ pub trait Backend: Send {
     /// [`Backend::launch`].
     fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
         Err(BackendError::Unsupported(format!("{} {} (dense GQA) on {}", call.family(), call.name(), self.caps().name)))
-    }
-    /// The most rows the window of one entry may have for the kernels to compute, for each of them,
-    /// what a launch of that row alone computes. The engine keeps its windows within it, the MTP
-    /// drafter's and the host's: a longer window could fail on the device, or emit other tokens than
-    /// K = 0.
-    ///
-    /// The default is what the CUDA window kernels take ([`EXACT_WINDOW_ROWS`]). A backend whose
-    /// kernels are exact over more rows says so; nothing else has to change for longer windows.
-    fn max_window_rows(&self) -> u32 {
-        EXACT_WINDOW_ROWS
     }
     /// The most rows of a step program, over the windows of all its entries, that the kernels take
     /// and compute exactly. All windows of a program have as many rows, so this bounds their drafts

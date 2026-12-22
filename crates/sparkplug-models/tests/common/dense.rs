@@ -83,7 +83,13 @@ impl Seam {
         let slot = b.alloc(SpkSlotView::BYTES as u64, MemClass::Control).unwrap();
         let ids = b.alloc(4 * CAPACITY, MemClass::Scratch).unwrap();
         let control = ControlAddrs { ctl: ctl.dev, slot: slot.dev, ids: ids.dev, checkpoint_bitmap: 0, checkpoint_out: 0 };
-        let limits = Limits { max_prefill_rows: CAPACITY as u32, max_step_rows: SPK_MAX_WINDOW_ROWS, max_step_entries: 1, max_context: CAPACITY as u32 };
+        let limits = Limits {
+            max_prefill_rows: CAPACITY as u32,
+            max_step_rows: SPK_MAX_WINDOW_ROWS,
+            max_step_entries: 1,
+            max_program_rows: SPK_MAX_WINDOW_ROWS,
+            max_context: CAPACITY as u32,
+        };
         let mut scratch = ScratchMap { control, ..Default::default() };
         for (name, bytes) in arch.scratch_plan(&limits).buffers {
             scratch.buffers.insert(name, b.alloc(bytes, MemClass::Scratch).unwrap());

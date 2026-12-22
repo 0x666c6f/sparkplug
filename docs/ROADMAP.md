@@ -403,8 +403,8 @@ them changes a version 1 interface.
    the dense path, where a row costs no weight bytes and the activation operand is filled.
    `--profile auto|moe|dense` on `serve`, `run` and `bench`; `auto` follows the tensor table. The profile
    type, its resolution, the validation and the telemetry label are built (CPU side, additive); what a
-   profile does differently on the device is specified and waits for the gates of track 5. No dense
-   architecture exists yet.
+   profile does differently on the device is specified and waits for the gates of track 5. The dense
+   architecture runs on the reference backend only: the device has no kernels for its attention (K15, K16).
 5. **200 tok/s at c1: roofline and R&D plan**
    ([ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md), gate G-200). One calculator
    (`tools/roofline_200tps.py`) for one Spark, TP = 2 and dense models. With the shipped MTP block one

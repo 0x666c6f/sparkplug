@@ -21,8 +21,9 @@ Two tags keep what was counted apart from what was modelled:
 The checkpoint's own vocabulary, 17 scenarios, five kinds of text; each cell is the lowest and the highest of
 its scenarios. "Every match" drafts whenever the text repeats two tokens or more. "Hybrid" is the hybrid drafter
 beside the simulated MTP drafter, which alone makes 2.054 tokens per step and 106.4 tok/s. K counts the drafts of
-a window of lookup drafts. Tokens per step count the accepted drafts and the token the trunk adds. K ≤ 3 is what
-the device's kernels compute exactly today; K ≤ 7 is what the control block holds.
+a window of lookup drafts. Tokens per step count the accepted drafts and the token the trunk adds. K ≤ 3 takes
+one more entry of the state ring than version 1 has; K ≤ 7 is what the control block holds and the device's
+kernels take.
 
 | Kind of text | Scenarios | Every match, K ≤ 3: tokens per step `[MEASURED-CPU-REPLAY]` | K ≤ 7 | Hybrid, K ≤ 3: tokens per step `[ESTIMATE]` | K ≤ 7 | Hybrid, K ≤ 3: tok/s `[ESTIMATE]` | K ≤ 7 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -265,8 +266,8 @@ is 106.4 tok/s but for the luck of its draws. "Gate" and "every match" are in to
 
 Tokens per step and tok/s of the hybrid drafter by the most lookup drafts a window may hold. K ≤ 2 is the
 default architecture, with version 1's windows and its four ring entries. K ≤ 3 is `WindowLimits::for_k(3)`: one
-more GDP state per slot, 28.4 MB, and no new kernel. K ≤ 7 waits for kernels that compute 8 rows of one window
-exactly; on main K12 is the one that is left ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
+more GDP state per slot, 28.4 MB. K ≤ 7 is `for_k(7)`: five more, 142 MB. Neither needs a new kernel
+([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
 
 | Kind of text | K ≤ 2: tokens per step | tok/s | K ≤ 3: tokens per step | tok/s | K ≤ 7: tokens per step | tok/s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -517,7 +518,7 @@ of one kind of text. A drafter starts over with every request, as the pool gives
 | Uniform | The coordinator, with programs whose windows are all as deep, as main builds them. |
 | Ragged | The coordinator, with programs that hold the rows their windows ask for and no padding. No kernel does this today. |
 
-Programs hold up to 8 entries and 24 rows, main's bounds, and windows of up to 8 rows, where main has 3 (§7.4). A
+Programs hold up to 8 entries and 24 rows, and windows up to 8 rows, the bounds of the device's kernels (§7.4). A
 step's time is that of one of two models `[ESTIMATE]`:
 
 - **The step model** of §2.2, with rows of other streams for those of one window. A program reads the trunk's
@@ -605,8 +606,8 @@ Eight streams, all of one kind, against the better of the two MTP columns `[ESTI
 ### 7.4 What the backend's bounds are worth
 
 **The rows of a window**, in uniform programs: tokens per second, with the difference from the better of the two
-MTP columns of §7.2 `[ESTIMATE]`. Main runs windows of 3 rows today. Windows of 4 take a longer state ring and
-device tests, windows of 8 a kernel as well ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
+MTP columns of §7.2 `[ESTIMATE]`. The engine's default is windows of 3 rows. Longer ones take a longer state ring
+([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
 
 | Streams | Step model: windows of 3 rows | 4 rows | 8 rows | Device's line: windows of 3 rows | 4 rows | 8 rows |
 |---|---:|---:|---:|---:|---:|---:|
@@ -675,8 +676,8 @@ device tests, windows of 8 a kernel as well ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) 
   [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md).
 - **No step with lookup drafts has been timed.** The times of one stream (§4 to §6) are the step model's, which has
   19.31 ms for the step with two MTP drafts where main takes 18.45 (`b809f2a`). The device's line of §7 is fitted
-  to fourteen steps of main's, none with more than 3 rows a stream, and drawn out from there. Windows of 4 rows,
-  the MTP block's KV rows in a step of lookup drafts and MTP drafts on demand have not run on a device.
+  to fourteen steps of main's, none with more than 3 rows a stream, and drawn out from there. Windows of lookup
+  drafts, the MTP block's KV rows in their steps and MTP drafts on demand have not run on a device.
 - **One repository.** 95 of its 96 non-merge commits are co-authored by a coding model, over two days, in one
   style. Another code base may repeat less.
 - **The chat turns are templated.** Their framing sentences and the edits they ask for are fixed forms, which

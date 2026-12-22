@@ -261,11 +261,11 @@ impl HybridArch {
     }
 
     /// The architecture with windows of up to `w.max_k` drafts over a state ring of
-    /// `w.ring_entries` entries (docs/V2_SPEC_TREE.md §7.1): room for the host's drafts
-    /// (`engine::HostDrafter`), with or without an MTP drafter. The MTP drafter keeps version 1's
-    /// depth, two drafts, within the window.
+    /// `w.ring_entries` entries, for the drafts of the MTP drafter and for the host's
+    /// (`engine::HostDrafter`, docs/V2_SPEC_TREE.md §7.1). Without an MTP drafter only the host
+    /// fills them, and K stays 0.
     pub fn with_window(mut self, w: WindowLimits) -> HybridArch {
-        self.spec.max_k = if self.mtp.is_some() { WindowLimits::V1.max_k.min(w.max_k) } else { 0 };
+        self.spec.max_k = if self.mtp.is_some() { w.max_k } else { 0 };
         self.spec.max_window_k = w.max_k;
         self.window = w;
         self
@@ -294,9 +294,9 @@ impl HybridArch {
 /// Rows of the indexer-score scratch (`idx_scores`).
 const SCORE_ROWS: u32 = 256;
 /// Rows the attention scratch (`attn_parts`) lets K12 split over one block per 32 selected
-/// positions, at least: it holds the rows of every step program. A pass of more rows gets fewer
-/// blocks per row.
-const PART_ROWS: u32 = 4;
+/// positions, at least: a whole window, whose rows K12 sums as it sums one alone. A pass of more
+/// rows gets fewer blocks per row.
+const PART_ROWS: u32 = WindowLimits::MAX_ROWS;
 /// Rows per entry of `mtp_row`.
 const MTP_ROWS: u32 = 5;
 const BF16: u64 = 2;
@@ -412,8 +412,10 @@ impl ModelArch for HybridArch {
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan {
         let d = &self.dims;
         let entries = limits.max_step_entries.max(1);
-        // The rows of the largest step program: every entry's window.
-        let all_rows = entries * limits.max_step_rows.max(1);
+        // The rows of the largest step program: every entry's window, or as many rows of long ones
+        // as a program has.
+        let window = limits.max_step_rows.max(1);
+        let all_rows = (entries * window).min(limits.max_program_rows.max(window));
         let m = limits.max_prefill_rows.max(all_rows) as u64;
         let dm = d.d_model as u64;
         let mut b: Vec<(String, u64)> = vec![];

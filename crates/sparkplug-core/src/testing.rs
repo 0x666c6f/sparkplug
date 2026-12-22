@@ -132,11 +132,34 @@ pub struct InterposedBackend<B: Backend> {
     rewrite_sample: Option<SampleRewrite>,
     lanes: Option<LaneLog>,
     side: bool,
+    window_rows: Option<u32>,
+    program_rows: Option<u32>,
 }
 
 impl<B: Backend> InterposedBackend<B> {
     pub fn new(inner: B) -> Self {
-        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None, after: None, rewrite_sample: None, lanes: None, side: false }
+        InterposedBackend {
+            inner,
+            gate: Gate::default(),
+            pause_on: None,
+            fail_on: None,
+            after: None,
+            rewrite_sample: None,
+            lanes: None,
+            side: false,
+            window_rows: None,
+            program_rows: None,
+        }
+    }
+    /// Says that the kernels compute windows of up to `rows` rows exactly, whatever `inner` says.
+    pub fn window_rows(mut self, rows: u32) -> Self {
+        self.window_rows = Some(rows);
+        self
+    }
+    /// Says that a step program takes `rows` rows at most, whatever `inner` says.
+    pub fn program_rows(mut self, rows: u32) -> Self {
+        self.program_rows = Some(rows);
+        self
     }
     /// Records forks, joins and each launch's lane into `log` (no hook: graphs still capture,
     /// so a replay is not seen).
@@ -184,6 +207,9 @@ impl Backend for SharedBackend {
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         self.0.lock().unwrap().adopt(region, read_only)
     }
+    fn max_window_rows(&self) -> u32 {
+        self.0.lock().unwrap().max_window_rows()
+    }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.0.lock().unwrap().copy(dst, src)
     }
@@ -214,9 +240,6 @@ impl Backend for SharedBackend {
     fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
         self.0.lock().unwrap().launch_dense(call)
     }
-    fn max_window_rows(&self) -> u32 {
-        self.0.lock().unwrap().max_window_rows()
-    }
     fn max_program_rows(&self) -> u32 {
         self.0.lock().unwrap().max_program_rows()
     }
@@ -240,6 +263,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         self.inner.adopt(region, read_only)
+    }
+    fn max_window_rows(&self) -> u32 {
+        self.window_rows.unwrap_or_else(|| self.inner.max_window_rows())
     }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.inner.copy(dst, src)
@@ -339,11 +365,8 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
         self.inner.launch_dense(call)
     }
-    fn max_window_rows(&self) -> u32 {
-        self.inner.max_window_rows()
-    }
     fn max_program_rows(&self) -> u32 {
-        self.inner.max_program_rows()
+        self.program_rows.unwrap_or_else(|| self.inner.max_program_rows())
     }
     fn has_tree_kernels(&self) -> bool {
         self.inner.has_tree_kernels()

@@ -91,7 +91,8 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   no padding entries. Graph addresses (control blocks, slot records, scratch) are engine-lifetime
   constants, so changing the batch composition rewrites data, never a graph.
 - **MTP concurrency policy.** Programs of up to **three** entries make K = `--mtp-k` (2) drafts a slot,
-  larger ones **one** (`SPK_FULL_K_ENTRIES`, `--mtp-full-batch`). The policy is evaluated per batch step
+  larger ones **one** (`SPK_FULL_K_ENTRIES`, `--mtp-full-batch`). Whatever K is, a program has at most 24 rows
+  (`SPK_STEP_ROWS`), so B entries make at most 24 ÷ B − 1 drafts each. The policy is evaluated per batch step
   and recorded per step and per request (`k_effective_max`), and the telemetry mode tag keeps
   speculative and K = 0 numbers apart ([ADR-007](ADR-007-telemetry.md)). Slots whose windows hold drafts of
   a host drafter ([V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7) run in programs of their own, which make no

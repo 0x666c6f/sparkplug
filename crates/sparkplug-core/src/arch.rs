@@ -202,6 +202,8 @@ pub struct Limits {
     pub max_step_rows: u32,
     /// Entries of a step program.
     pub max_step_entries: u32,
+    /// Rows of a step program, the windows of all its entries together (`Backend::max_program_rows`).
+    pub max_program_rows: u32,
     pub max_context: u32,
 }
 

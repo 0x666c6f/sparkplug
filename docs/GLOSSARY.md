@@ -303,7 +303,7 @@ One trunk pass during decode over a window, followed by head, sampling, verifica
 _Avoid_: iteration, forward, tick
 
 **Tick**:
-One round of the engine thread: a decode step for every decoding request — together they form one batch — then one prefill pass for one request that still has prompt to read, or for a few that have little.
+One round of the engine thread: one prefill pass for one request that still has prompt to read, or for a few that have little, then a decode step for every decoding request — together they form one batch.
 
 **Batch**:
 The decoding slots of one tick that share a step program, B of them (at most 8), run by the step graph captured for that B; K = 2 up to B = 3, K = 1 above.

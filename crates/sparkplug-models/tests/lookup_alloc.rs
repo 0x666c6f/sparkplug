@@ -179,7 +179,7 @@ fn quote<D: HostDrafter + Clone + Sync + 'static>(proto: D, doc: &Arc<Vec<TokenI
         default_k,
         pause_on: Some(before),
         after: Some(after),
-        window: Some(WindowLimits::for_k(7).unwrap()),
+        window: WindowLimits::for_k(7).unwrap(),
         host: Some(host),
         ..Default::default()
     });

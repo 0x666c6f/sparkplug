@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use batch::{drafts_for_batch, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use batch::{drafts_for_batch, drafts_for_rows, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
 pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
@@ -201,8 +201,9 @@ pub struct ModelInfo {
     pub bos: u32,
     pub eos: u32,
     pub backend: String,
-    /// The largest K a step runs with: the architecture's, or 0 when the artifact has no drafter
-    /// or the backend's kernels do not run its program.
+    /// The largest K a step runs with: the architecture's, within the rows the backend computes
+    /// exactly ([`Backend::max_window_rows`]), or 0 when the artifact has no drafter or the
+    /// backend's kernels do not run its program.
     pub max_k: u8,
     /// The most host drafts a window holds: 0 for an engine without a host drafter, or on a
     /// backend whose kernels cannot verify drafts.

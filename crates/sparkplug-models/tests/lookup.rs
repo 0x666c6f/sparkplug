@@ -160,7 +160,7 @@ fn k0() -> Rig {
 /// A rig with windows of up to `max_k` drafts over `ring` ring entries and the host drafter `host`.
 fn host_rig(max_k: u8, ring: u8, host: HostDrafterFactory, o: RigOptions) -> Rig {
     let window = WindowLimits::with_ring(max_k, ring).unwrap();
-    rig_with(RigOptions { window: Some(window), host: Some(host), ..o })
+    rig_with(RigOptions { window, host: Some(host), ..o })
 }
 
 /// The steps a finished event list took: one `Tokens` event per program, the first token included.
@@ -312,7 +312,8 @@ fn h4_host_windows_keep_the_mtp_blocks_rows() {
     let script = DraftScript::default();
     let (host, log) = scripted(truth.clone(), MIXED);
     let r = host_rig(7, 9, host, RigOptions { default_k: 2, after: Some(script.hook()), ..Default::default() });
-    assert_eq!(r.engine.info().max_k, 2, "the MTP drafter keeps version 1's depth");
+    let info = r.engine.info();
+    assert_eq!((info.max_k, info.max_host_k), (7, 7), "the ring bounds the drafts of both; the MTP drafter makes the default K, two");
     let ev = r.run(GenerateRequest::greedy(prompt.clone(), 50));
     assert_eq!(emitted_tokens(&ev), want);
     let tel = r.engine.telemetry();

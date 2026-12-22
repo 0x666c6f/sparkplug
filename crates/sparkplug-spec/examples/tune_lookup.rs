@@ -24,7 +24,7 @@ mod corpus;
 use corpus::{each, geomean, load, scenarios, tokenizers, Scenario};
 
 const USAGE: &str = "usage: tune_lookup [--rev REV] [--tekken PATH] [--threads N]";
-/// The bounds on a window: what the device's kernels compute exactly today, and the control block's.
+/// The bounds on a window: one more entry in the state ring than version 1 has, and the control block's 8 rows.
 const ROOMS: [usize; 2] = [3, 7];
 
 /// Something that says what followed an earlier occurrence of the current suffix.

@@ -2,15 +2,16 @@
 //! (`Backend::max_window_rows`; finding P1-6 of the version 1 review), and the rows of a step program
 //! against those its kernels take (`Backend::max_program_rows`).
 //!
-//! The reference backend computes every row on its own, so it hides what the CUDA kernels do with
-//! a window of 5 to 8 rows: K13's screens refuse the call, and K03, K06 and K12 hand it to kernels
-//! that round or sum in another order. [`RowLimited`] is the reference backend with a device's
-//! limits: a decode launch with more rows of an entry than it computes exactly, or more in all than
-//! it takes, is an error, whatever its family. An engine on it has to keep every window inside the
-//! limits, the MTP drafter's and the host's, and to emit the tokens of K = 0.
+//! The reference backend computes every row on its own, so it hides what device kernels do with more
+//! rows than they were written for: they refuse the call, or hand it to kernels that round or sum in
+//! another order. [`RowLimited`] is the reference backend with a device's limits: a decode launch with
+//! more rows of an entry than it computes exactly, or more in all than it takes, is an error, whatever
+//! its family. An engine on it has to keep every window inside the limits, the MTP drafter's and the
+//! host's, and to emit the tokens of K = 0.
 mod common;
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use common::*;
@@ -32,8 +33,8 @@ use sparkplug_models::arch_with_window;
 struct RowLimited {
     inner: SharedBackend,
     exact: u32,
-    /// What it says of itself; `None` leaves the trait's default, as the CUDA backend does. What it
-    /// says of whole programs is the default always.
+    /// What it says of itself; `None` leaves the trait's default. What it says of whole programs is the
+    /// default always, as the CUDA backend does.
     claims: Option<u32>,
     windows: Windows,
 }
@@ -208,7 +209,7 @@ fn w1_host_windows_stay_inside_the_rows_the_backend_computes_exactly() {
         for (screened, default_k) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
             let at = format!("recipe {recipe:?}, screen {screened}, K = {default_k}");
             let (e, windows, _) = open(Setup { recipe, exact: 4, claims: Some(4), default_k, head: screen(screened), slots: 1, truths: vec![truth.clone()] });
-            assert_eq!((e.info().max_k, e.info().max_host_k), (2, 3), "{at}: what the engine says it runs");
+            assert_eq!((e.info().max_k, e.info().max_host_k), (3, 3), "{at}: what the engine says it runs");
             let ev = run(&e, &prompt, 41);
             assert_eq!(finish_reason(&ev), Some(FinishReason::Length), "{at}: {:?}", ev.last());
             assert_eq!(emitted_tokens(&ev), want, "{at}");
@@ -236,8 +237,7 @@ fn w2_without_the_limit_the_first_wide_window_fails_the_engine() {
     assert_eq!((token_events(&ev), windows.all()), (vec![1], vec![(1, 1), (1, 8)]), "the first token, then a window of 8 rows");
 }
 
-/// W-3: a backend that does not say how many rows its kernels compute exactly — the CUDA backend
-/// is one — is held to the four its window kernels were written for.
+/// W-3: a backend that does not say how many rows its kernels compute exactly is held to four.
 #[test]
 fn w3_a_backend_that_says_nothing_gets_four_rows() {
     let base = rig();
@@ -246,7 +246,7 @@ fn w3_a_backend_that_says_nothing_gets_four_rows() {
     let truth = [prompt.clone(), want.clone()].concat();
     let (e, windows, _) =
         open(Setup { recipe: RecipeId::W25_INT4_MXFP8, exact: 4, claims: None, default_k: 2, head: screen(true), slots: 1, truths: vec![truth] });
-    assert_eq!((e.info().max_k, e.info().max_host_k), (2, 3));
+    assert_eq!((e.info().max_k, e.info().max_host_k), (3, 3));
     assert_eq!(emitted_tokens(&run(&e, &prompt, 30)), want);
     assert_eq!(windows.widest(), 4);
 }
@@ -281,7 +281,7 @@ fn w5_the_program_refuses_a_window_it_has_no_scratch_for() {
     let store = MemStore::from_bytes(artifact(RecipeId::W25_INT4_MXFP8)).unwrap();
     let arch = arch_with_window(&store, &RouterConfig::default(), WindowLimits::for_k(7).unwrap()).unwrap();
     let mut backend = SharedBackend::new();
-    let limits = Limits { max_prefill_rows: 64, max_step_rows: EXACT_WINDOW_ROWS, max_step_entries: 1, max_context: 1024 };
+    let limits = Limits { max_prefill_rows: 64, max_step_rows: EXACT_WINDOW_ROWS, max_step_entries: 1, max_program_rows: SPK_STEP_ROWS, max_context: 1024 };
     let mut scratch = ScratchMap { control: ControlAddrs::default(), ..Default::default() };
     for (name, bytes) in arch.scratch_plan(&limits).buffers {
         scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch).unwrap());
@@ -325,35 +325,55 @@ fn w6_the_slots_of_a_program_share_its_rows() {
     }
 }
 
-/// The rows of a program the engine plans with are those the device's runtime is built for.
-#[test]
-fn the_rows_of_a_program_are_the_device_runtime_s() {
-    let header = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkplug-cuda/shim/rt_internal.h");
-    let text = std::fs::read_to_string(header).unwrap();
-    let define = text.lines().find_map(|l| l.strip_prefix("#define SPK_STEP_ROWS ")).expect("the runtime's bound");
-    assert_eq!(define.trim().parse(), Ok(SPK_STEP_ROWS));
+/// A number a source file of the CUDA backend gives a name, there or in its header: `kRows = 4;`,
+/// `kRows = SPK_STEP_ROWS;` or `kRows = kMore - 1;`.
+fn named(file: &str, name: &str) -> u32 {
+    let of = |file: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkplug-cuda").join(file);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let from = text.find(&format!("{name} = "))? + name.len() + 3;
+        Some(text[from..].split([';', ',', '}', '\n']).next().unwrap_or_default().trim().to_owned())
+    };
+    let value = of(file).or_else(|| of("include/sparkplug_cuda.h"));
+    let value = value.unwrap_or_else(|| panic!("{file} has no {name:?} any more: check what bounds the rows there"));
+    let (what, less) = value.split_once(" - ").unwrap_or((&value, "0"));
+    let number = |s: &str| s.trim_end_matches('u').parse::<u32>().ok();
+    let less = number(less).unwrap_or_else(|| panic!("{file}: {name} = {value:?}"));
+    number(what).unwrap_or_else(|| named(file, what)) - less
 }
 
-/// The limit the engine assumes against the kernels as they are written: every bound on the rows
-/// of a window they name is at least the trait's default. A kernel that takes fewer rows has to
-/// lower it; kernels that take more leave this test passing until the backend claims them.
+/// The bounds the engine keeps to, against the kernels as they are written: every bound on the rows of a
+/// window or of a program that they name is at least what the engine makes. A kernel that takes fewer has
+/// to lower the engine's bound; kernels that take more leave this test passing until the engine uses it.
 #[test]
-fn the_default_is_within_the_bounds_the_cuda_kernels_name() {
-    let cuda = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkplug-cuda");
+fn the_bounds_of_a_window_are_within_those_the_cuda_kernels_name() {
+    // What the CUDA backend says it computes exactly (`Backend::max_window_rows`): a whole control block.
+    let lib = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkplug-cuda/src/lib.rs")).unwrap();
+    let says = lib.split("fn max_window_rows(&self) -> u32 {").nth(1).and_then(|body| body.split('}').next()).map(str::trim);
+    let device = match says {
+        None => EXACT_WINDOW_ROWS,
+        Some("sparkplug_core::arch::WindowLimits::MAX_ROWS") => WindowLimits::MAX_ROWS,
+        Some(other) => panic!("the CUDA backend says it takes windows of {other:?} rows: tell this test how many these are"),
+    };
+    assert!(device >= EXACT_WINDOW_ROWS, "fewer than the engine makes for a backend that says nothing");
     let bounds = [
-        ("include/sparkplug_m2.h", "SPK_M2_SCREEN_ROWS = "),
-        ("kernels/k03_linear.cu", "kU4MaxRows = "),
-        ("kernels/k06_experts.cu", "kLineRows = "),
-        ("kernels/k11_dsa.cu", "kSmqaDecodeRows = "),
+        // The kernels that take the rows of a window in one launch, which is what a backend that says
+        // nothing is held to. More rows go to their batch kernels.
+        ("include/sparkplug_m2.h", "SPK_M2_SCREEN_ROWS", EXACT_WINDOW_ROWS),
+        ("kernels/k03_linear.cu", "kU4MaxRows", EXACT_WINDOW_ROWS),
+        ("kernels/k06_experts.cu", "kLineRows", EXACT_WINDOW_ROWS),
+        ("kernels/k11_dsa.cu", "kSmqaDecodeRows", device),
+        ("kernels/k09_decode.cu", "kMaxRows", device),
+        // K09 stores the state after a window's first row, and of the rows behind it only what changed.
+        // The next step replays these up to the last row kept: a window has as many as rows, less one.
+        ("kernels/k09_decode.cu", "kMaxChain", device - 1),
+        ("include/sparkplug_cuda.h", "SPK_STEP_ROWS", SPK_STEP_ROWS),
+        ("kernels/k03_batch.cu", "kBatchRows", SPK_STEP_ROWS),
+        ("kernels/k06_experts.cu", "kStepRows", SPK_STEP_ROWS),
+        ("kernels/k13_screen.cu", "kMaxRows", SPK_STEP_ROWS),
     ];
-    let mut found = 0;
-    for (file, name) in bounds {
-        let Ok(text) = std::fs::read_to_string(cuda.join(file)) else { continue };
-        let Some(at) = text.find(name) else { continue };
-        let digits: String = text[at + name.len()..].chars().take_while(char::is_ascii_digit).collect();
-        let rows: u32 = digits.parse().unwrap_or_else(|_| panic!("{file}: {name}{digits:?}"));
-        assert!(rows >= EXACT_WINDOW_ROWS, "{file}: {name}{rows}, below the default of {EXACT_WINDOW_ROWS} rows");
-        found += 1;
+    for (file, name, least) in bounds {
+        let rows = named(file, name);
+        assert!(rows >= least, "{file}: {name} is {rows}, and the engine makes {least}");
     }
-    assert!(found > 0, "none of the bounds is where it was: check EXACT_WINDOW_ROWS against the kernels");
 }

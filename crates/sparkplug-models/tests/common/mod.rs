@@ -6,7 +6,7 @@ pub mod dense;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sparkplug_core::arch::{ModelArch, WindowLimits};
+use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX};
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, HostDraftConfig, HostDrafterFactory,
@@ -21,7 +21,7 @@ use sparkplug_core::weights::{TensorRole, WeightStore};
 use sparkplug_core::{HostStatePool, PoolConfig, RuntimeProfile};
 use sparkplug_format::fixture::dense::Variant;
 use sparkplug_format::{MemStore, Tekken};
-use sparkplug_models::{arch_with_window, model_from_store};
+use sparkplug_models::model_with_window;
 
 /// The seed of the dense fixture every test converts.
 pub const DENSE_SEED: u64 = 7;
@@ -87,9 +87,6 @@ pub struct RigOptions {
     /// `EngineConfig::full_k_batch`: the most slots of a program that makes `default_k` drafts
     /// for each; every one here, so that a test decides K by itself.
     pub full_k_batch: u32,
-    /// The architecture's windows and state ring (`HybridArch::with_window`); `None` keeps the
-    /// artifact's (version 1's).
-    pub window: Option<WindowLimits>,
     /// A host drafter (`Engine::open_with_drafter`) and `EngineConfig::host_drafts`.
     pub host: Option<HostDrafterFactory>,
     pub host_drafts: HostDraftConfig,
@@ -98,6 +95,13 @@ pub struct RigOptions {
     pub lanes: Option<LaneLog>,
     /// What the pool does in the engine's idle time; `None` keeps the pool's own work, which is none.
     pub on_idle: Option<IdleWork<HostStatePool>>,
+    /// The architecture's windows (version 1's), and the rows of one the backend says it computes
+    /// exactly (`None`: what the reference backend says).
+    pub window: WindowLimits,
+    pub window_rows: Option<u32>,
+    /// The rows of a step program the backend says it takes; `None`: as many as the reference backend
+    /// does, which is more than the device (`SPK_STEP_ROWS`).
+    pub program_rows: Option<u32>,
 }
 
 impl Default for RigOptions {
@@ -127,12 +131,14 @@ impl Default for RigOptions {
             fork_threshold: 0.5,
             step_batch: EngineConfig::default().step_batch,
             full_k_batch: 8,
-            window: None,
             host: None,
             host_drafts: HostDraftConfig::default(),
             dual_stream: EngineConfig::default().dual_stream,
             lanes: None,
             on_idle: None,
+            window: WindowLimits::V1,
+            window_rows: None,
+            program_rows: None,
         }
     }
 }
@@ -163,12 +169,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     let store = Arc::new(MemStore::from_bytes(&bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-    // Windows other than the artifact's are the hybrid's (`HybridArch::with_window`); otherwise
-    // the program the artifact names, hybrid or dense.
-    let arch: Arc<dyn ModelArch> = match o.window {
-        Some(w) => arch_with_window(store.as_ref(), &RouterConfig::default(), w).unwrap(),
-        None => model_from_store(store.as_ref(), &RouterConfig::default()).unwrap(),
-    };
+    let arch = model_with_window(store.as_ref(), &RouterConfig::default(), o.window).unwrap();
     let geom = arch.state_geometry();
     let mut shared = SharedBackend::new();
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
@@ -192,6 +193,12 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     if let Some(log) = o.lanes {
         ib = ib.log_lanes(log);
+    }
+    if let Some(rows) = o.window_rows {
+        ib = ib.window_rows(rows);
+    }
+    if let Some(rows) = o.program_rows {
+        ib = ib.program_rows(rows);
     }
     let gate = ib.gate.clone();
     let backend: Box<dyn Backend> = Box::new(ib);
@@ -294,8 +301,9 @@ pub enum Draft {
 struct SlotScript {
     prompt_len: usize,
     truth: Vec<TokenId>,
-    /// Per program that drafts (the first token, then each step), its two drafts; cycled.
-    pattern: Vec<[Draft; 2]>,
+    /// Per program that drafts (the first token, then each step), its drafts, the last of which
+    /// goes for those after it; cycled.
+    pattern: Vec<Vec<Draft>>,
     programs: usize,
 }
 
@@ -322,7 +330,8 @@ impl ScriptState {
         if n == 0 {
             return None;
         }
-        let kind = script.pattern[(script.programs - 1) % n][j.min(1)];
+        let drafts = &script.pattern[(script.programs - 1) % n];
+        let kind = drafts[j.min(drafts.len() - 1)];
         let at = (ctl.position as usize + 1 + j).checked_sub(script.prompt_len)?;
         let truth = *script.truth.get(at)?;
         match kind {
@@ -342,12 +351,13 @@ pub struct DraftScript(Arc<Mutex<ScriptState>>);
 impl DraftScript {
     /// Scripts the request in slot 0: `truth` are the tokens it emits after a prompt of
     /// `prompt_len` tokens (from a run without drafts).
-    pub fn set(&self, prompt_len: usize, truth: &[TokenId], pattern: &[[Draft; 2]]) {
+    pub fn set(&self, prompt_len: usize, truth: &[TokenId], pattern: &[impl AsRef<[Draft]>]) {
         self.set_slot(0, prompt_len, truth, pattern);
     }
 
-    pub fn set_slot(&self, slot: SlotId, prompt_len: usize, truth: &[TokenId], pattern: &[[Draft; 2]]) {
-        self.0.lock().unwrap().slots.insert(slot, SlotScript { prompt_len, truth: truth.to_vec(), pattern: pattern.to_vec(), programs: 0 });
+    pub fn set_slot(&self, slot: SlotId, prompt_len: usize, truth: &[TokenId], pattern: &[impl AsRef<[Draft]>]) {
+        let pattern = pattern.iter().map(|drafts| drafts.as_ref().to_vec()).collect();
+        self.0.lock().unwrap().slots.insert(slot, SlotScript { prompt_len, truth: truth.to_vec(), pattern, programs: 0 });
     }
 
     /// The programs that drafted for `slot` since it was scripted; an empty pattern only counts them.

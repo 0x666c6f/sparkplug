@@ -205,7 +205,7 @@ fn quoting(doc: Vec<TokenId>) -> HostDrafterFactory {
 
 /// Windows of up to 7 host drafts, the MTP drafter at its two, and `host`.
 fn both_rig(host: HostDrafterFactory, o: RigOptions) -> Rig {
-    rig_with(RigOptions { window: Some(WindowLimits::for_k(7).unwrap()), default_k: 2, host: Some(host), ..o })
+    rig_with(RigOptions { window: WindowLimits::for_k(7).unwrap(), default_k: 2, host: Some(host), ..o })
 }
 
 fn screen(on: bool) -> HeadConfig {
@@ -402,7 +402,7 @@ fn hd3_the_calls_of_the_seam_come_in_order() {
     assert_eq!(emitted_tokens(&r.run(r0)), want);
     assert!(log.lock().unwrap().is_empty(), "K = 0 lends no drafter");
     let (host, log) = directed([prompt.clone(), want.clone()].concat(), PLANS[0]);
-    let r = rig_with(RigOptions { window: Some(WindowLimits::for_k(7).unwrap()), host: Some(host), ..Default::default() });
+    let r = rig_with(RigOptions { window: WindowLimits::for_k(7).unwrap(), host: Some(host), ..Default::default() });
     assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 80))), want);
     let log = log.lock().unwrap();
     assert!(log.iter().all(|c| matches!(c, Call::Begin | Call::Extend(_) | Call::Observe { .. } | Call::Propose { mtp: None, .. })), "{log:?}");
@@ -714,7 +714,7 @@ fn hd11_a_replay_counts_the_engine_s_steps() {
             let r = match mtp {
                 Some(m) => both_rig(host, RigOptions { after: Some(simulated(m, truth.clone())), ..Default::default() }),
                 // The host's drafts alone.
-                None => rig_with(RigOptions { window: Some(WindowLimits::for_k(7).unwrap()), host: Some(host), ..Default::default() }),
+                None => rig_with(RigOptions { window: WindowLimits::for_k(7).unwrap(), host: Some(host), ..Default::default() }),
             };
             assert_eq!(emitted_tokens(&r.run(fixed(&prompt, max_tokens))), want, "{at}");
             let (mut drafter, mut rep) = (hybrid(), HybridReport::default());

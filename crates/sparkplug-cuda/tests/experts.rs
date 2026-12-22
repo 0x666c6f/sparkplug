@@ -282,7 +282,9 @@ fn a_window_whose_rows_share_experts_gives_every_row_the_bits_it_has_alone() {
 }
 
 fn window_rows_have_their_bits_alone(fmt: Fmt) {
-    for rows in [2u32, 3, 4] {
+    // Every window (1 + K rows, at most eight), and for K06 the step programs over several slots.
+    let programs: &[u32] = if fmt == Fmt::W25 { &[12, 16, 24] } else { &[] };
+    for rows in (2..=8).chain(programs.iter().copied()) {
         let r = rows as usize;
         let routes = shared_routes(rows);
         let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(313 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();

@@ -90,9 +90,9 @@ lets any accepted path, not only a prefix of the window, become the committed st
 - **Both stock drafters serve one request** (§7.4). The hybrid drafter gives a step to lookup drafts only
   where they beat the MTP drafter's window, sets how deep each of the two drafts, and has MTP drafts made
   on demand when a copy ends. On this repository's text, beside an MTP drafter simulated at its published
-  acceptance (106.4 tok/s alone), windows of up to 3 lookup drafts, the most the device's kernels take
-  today, give 106.3 tok/s (commit messages) to 194.4 (a revised answer); windows of up to 7 give 106.3 to
-  299.3 `[ESTIMATE]` ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4).
+  acceptance (106.4 tok/s alone), windows of up to 3 lookup drafts give 106.3 tok/s (commit messages) to
+  194.4 (a revised answer); windows of up to 7, the most a control block holds and the device's kernels
+  take, give 106.3 to 299.3 `[ESTIMATE]` ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4).
 - **The depth and the shape of a window are picked anew every step** (§4.5): by what is known of each draft
   before it is verified, and by what its row costs. Chains that join the drafts of both drafters gain 0.3 %
   with windows of up to 3 drafts and 0.5 % with up to 7, trees 0.4 % and 0.8 % `[ESTIMATE]`
@@ -114,12 +114,10 @@ lets any accepted path, not only a prefix of the window, become the committed st
 - **The co-routing planner emits the `Groups` record of K05 byte for byte** (§6), counts the bytes a
   window streams, and holds the expert union under a budget without touching any distribution, by
   dropping whole rows.
-- **A chain of up to 3 lookup drafts needs no new kernel, and one of up to 7 no new ABI record**
-  (§7.1): a step part without draft steps, a host turn between steps and a longer state ring. The CUDA
-  window kernels of this branch compute 4 rows exactly, so the engine holds windows to 4 rows on them
-  (`Backend::max_window_rows`). Of the four kernels behind that bound main has widened three since; K12 is
-  left. A request that keeps the MTP drafter as well owes the MTP block its KV rows in every step, at most
-  0.85 ms.
+- **A chain of up to 7 lookup drafts needs no new kernel and no new ABI record** (§7.1): a step part
+  without draft steps, a host turn between steps and a longer state ring. The CUDA kernels compute all 8
+  rows of such a window as they compute a row alone (`Backend::max_window_rows`). A request that keeps the
+  MTP drafter as well owes the MTP block its KV rows in every step, at most 0.85 ms.
 - **Trees need a tree form of K09, of K11's selection and of K14, and a small copy behind K14** (§7.2). The
   reference backend has all four, with tests that hold a row of a tree to the bits of a chain (§7.5). A
   budget changes K05 as well.
@@ -134,12 +132,11 @@ lets any accepted path, not only a prefix of the window, become the committed st
 ## 2. What a row costs
 
 `projection::StepModel` is the step model of [SPEC.md](SPEC.md) §4 with the streamed bytes written as a
-function of the window. A **pass** is one run of the decode kernels: they are designed for at most 8
-rows per launch ([CUDA_KERNELS.md](CUDA_KERNELS.md) §2; as written they are exact up to 4, §7.1), so a
-window of more rows is `ceil(rows ÷ 8)` passes (`rows_per_launch`), each streaming the dense trunk again.
-Main's batch kernels serve 24 rows in a pass, for the entries of several streams (38a3be6, 20abb17). A
-window still has 8 at most, the rows of the step control block, so this section holds for it as it stands;
-the programs of a batch are in §7.6.
+function of the window. A **pass** is one run of the decode kernels: they take windows of at most 8 rows
+([CUDA_KERNELS.md](CUDA_KERNELS.md) §2, §7.1 here), so a window of more rows is `ceil(rows ÷ 8)` passes
+(`rows_per_launch`), each streaming the dense trunk again. The batch kernels serve 24 rows in a pass, for
+the entries of several streams (38a3be6, 20abb17). A window still has 8 at most, the rows of the step
+control block, so this section holds for it as it stands; the programs of a batch are in §7.6.
 
 | Part | Streamed | MB | Source |
 |---|---|---:|---|
@@ -758,7 +755,7 @@ with the rows above them.
 
 ## 7. The seam to the device
 
-### 7.1 Chains of lookup drafts: no new kernel up to 4 rows
+### 7.1 Chains of lookup drafts: no new kernel
 
 A window of row 0 and up to 7 lookup drafts fits the records of version 1: `window_ids[8]`,
 `emit_ids[8]` and `cand_count[8]` of the step control block, K09's rows in order with one ring entry per
@@ -766,36 +763,36 @@ row, and a `verify_commit` that counts leading matches whatever K is. The verifi
 the reference backend's `verify_commit` for K = 0…7 (`tests/seam.rs`). No kernel entry point and no
 record of the ABI changes.
 
-**The kernels as written take 4 rows of a window.** Beyond 4 rows a window either fails on the device or is
-computed in another arithmetic than K = 0, which breaks the parity this document rests on (finding P1-6 of the
-version 1 review). Main has widened three of the four kernels since. Read from the sources of this branch and of
-main 4546809, nothing run:
+**The kernels take all 8 rows of a window** since f24d4d4: a row has the bits that it has alone, which the
+device tests hold every kernel to. With 7 MTP drafts to a window, 32 of 32 prompts gave the tokens of K = 0
+over 256 tokens each `[MEASURED]` ([M2_NOTES.md](M2_NOTES.md) §12). Before that they took 4. A longer window
+failed on the device or was computed in another arithmetic than K = 0, which breaks the parity this document
+rests on (finding P1-6 of the version 1 review):
 
-| Kernel | Bound on this branch | A window of 5 to 8 rows here | On main |
+| Kernel | Bound of a window's kernel | What a window of 5 to 8 rows met before | What takes it now |
 |---|---|---|---|
-| K13 screen, and the draft head's screen | `SPK_M2_SCREEN_ROWS` | refused: the engine goes to `Failed` | up to 24 rows (`SPK_STEP_ROWS`), where the call states `entry_rows`; 4 where it does not |
-| K03 `linear_decode`, INT4 | `kU4MaxRows` | leaves the exact window kernel for the FP16 path, which rounds differently | `spk_linear_batch` serves 5 to 24 rows, each bit for bit as alone |
-| K06 `w25_decode` | `kLineRows` | leaves the line kernel for one that sums in another order | the line kernel takes 32 rows (`kStepRows`) |
-| K12 `smqa_attend` | `kSmqaDecodeRows` | splits a row's sum over fewer blocks | **the same**, for every entry of more than 4 rows |
+| K13 screen, and the draft head's screen | `SPK_M2_SCREEN_ROWS` | a refusal: the engine went to `Failed` | the batch screen: up to 24 rows (`SPK_STEP_ROWS`), 8 to a window |
+| K03 `linear_decode`, INT4 | `kU4MaxRows` | the FP16 path, which rounds differently | `k03_batch.cu`: 5 to 24 rows, each bit for bit as alone |
+| K06 `w25_decode` | `kLineRows` | a kernel that sums in another order | the line kernel: 32 rows (`kStepRows`) |
+| K09 `gdp_decode` | `kMaxRows`, `kMaxChain` | shared memory for 4 rows | a layout by the number of rows, up to 8 |
+| K12 `smqa_attend` | `kSmqaDecodeRows` | a row's sum split over fewer blocks | the rows of a whole window split as one is |
 
-`Backend::max_window_rows` states the bound. Its default is 4 (`EXACT_WINDOW_ROWS`), which is what the
-CUDA backend reports; the reference backend, which computes every row on its own, reports 8. The engine
+`Backend::max_window_rows` states the bound: 8 for the CUDA backend and for the reference backend, which
+computes every row on its own, and 4 (`EXACT_WINDOW_ROWS`) for a backend that does not say. The engine
 clamps the K of its MTP and host windows to it and sizes the scratch of the step program with it, so a
-longer window is refused before a launch (`sparkplug-models/tests/window_rows.rs`, W-1…W-5). **On the
-device a lookup window therefore holds at most 3 drafts**, whatever `host_drafts.max_k` says.
+longer window is refused before a launch (`sparkplug-models/tests/window_rows.rs`, W-1…W-6). The last test
+of that file holds the bounds that the kernels' sources name against what the engine asks of them.
 
-**What windows of 8 rows take after the merge with main:**
+**Two bounds on K.** `ArchSpec::max_window_k` is the architecture's window, for whoever drafts, and
+`ArchSpec::max_k` what the MTP drafter may fill of it: all of it. How many drafts it makes is the
+request's K, or `EngineConfig::default_k` (`--mtp-k`) for a request that names none. Two stay the fastest at
+c1, 116.6 tok/s against 114.8, 111.8, 98.7 and 89.5 at K = 3, 4, 5 and 7 `[MEASURED]`, so an engine with
+windows of 8 rows keeps a default of 2 and leaves the rest to lookup drafts.
 
-1. K12 splits an entry of up to 8 rows as it splits one row. The scratch for that is there: main plans
-   `attn_parts` for the full split of every row of a program.
-2. The step program states `entry_rows` for a window of more than 4 rows with one entry too. Main passes 0 there
-   (`sparkplug-models/src/hybrid.rs`), and K13 then refuses the call.
-3. The device tests of main (`sparkplug-cuda/tests/batch.rs`) hold entries of 1 to 3 rows to their bits alone.
-   They have to do so for 4 rows before a window of 3 lookup drafts runs, and for 8 before one of 7 does.
-4. The CUDA backend overrides `max_window_rows`.
-
-**The rows of a program are a second bound.** Here a program runs one slot. On main it runs up to 8, whose windows
-are entries × (1 + K) rows, and the kernels take 24 at most. What this means for the windows of a batch: §7.6.
+**The rows of a program are a second bound.** A program runs up to 8 slots, whose windows are entries × (1 + K)
+rows, and the kernels take 24 at most (`Backend::max_program_rows`). `drafts_for_rows` leaves each of B slots
+24 ÷ B − 1 drafts. MTP windows are cut to that, so that the slots stay in one program; host windows are
+proposed within it. What this means for the windows of a batch: §7.6.
 
 What the engine needs:
 
@@ -823,15 +820,15 @@ this section adds to M2's step, not to M1's.
 | A host turn between steps | `sparkplug_core::engine::HostDrafter`: `begin` with the prompt, `extend` with every emitted token, `propose` before a step, `observe` after one, and four calls with defaults for a drafter that runs beside the MTP drafter (§7.4). `Engine::open_with_drafter` takes a factory, and `sparkplug_spec::engine::factory` builds one from a `LookupDrafter` or a `HybridDrafter`. A non-empty proposal becomes the window, and the engine writes the control block for it. Outside the backend's launches the turn allocates nothing (H-14), and neither does a K = 0 step any more: the reference backend reads the control block into a buffer (`reference::mem::Mem::read_into`). |
 | The KV rows of the MTP block | `Track` for a request that speculates with MTP. Its MTP KV rows equal those of a prefill of the same tokens (H-4). Their cost on the device is still `[UNVERIFIED]`. |
 | The MTP drafter on demand | `HostDrafter::mtp_on_demand` asks for it behind a step of host drafts, and `HybridDrafter` does where a copy ends (§7.4). `LookupDrafter` never asks: with it, a step without a proposal right after a host window has no MTP drafts at hand and runs K = 0 with the MTP draft steps. |
-| A longer state ring | `WindowLimits { max_k, ring_entries }`: up to 8 rows, at least one ring entry more than rows. `sparkplug_models::arch_with_window` builds such an architecture. `ArchSpec::max_window_k` bounds every window, and `ArchSpec::max_k` stays the MTP drafter's (2). H-1 tests windows of 1 to 7 drafts over rings of 4 to 16 entries. |
-| One index per slot | One drafter per request the engine can hold active, built at start and lent at admission (H-11). Host K is the smallest of `EngineConfig::host_drafts.max_k` (default 7), `max_window_k`, the backend's exact rows less one (`max_window_rows`), the request's K, the rows of a program over its slots (`k_for_batch`: with the 24 of a device 7 drafts for each of up to three slots, 5 for four and 2 for eight), the tokens left and the capacity. |
+| A longer state ring | `WindowLimits { max_k, ring_entries }`: up to 8 rows, at least one ring entry more than rows. `sparkplug_models::arch_with_window` builds such an architecture. `ArchSpec::max_window_k` bounds every window, and `ArchSpec::max_k` the MTP drafter's. H-1 tests windows of 1 to 7 drafts over rings of 4 to 16 entries. |
+| One index per slot | One drafter per request the engine can hold active, built at start and lent at admission (H-11). Host K is the smallest of `EngineConfig::host_drafts.max_k` (default 7), `max_window_k`, the backend's exact rows less one (`max_window_rows`), the request's K, the rows of a program over its slots (`drafts_for_rows`: with the 24 of a device 7 drafts for each of up to three slots, 5 for four and 2 for eight), the tokens left and the capacity. |
 | Parity with K = 0 | With host windows a request emits the tokens, finish reason and logprobs of K = 0, and leaves the slot the same history and state (H-1…H-13). This covers right, wrong and mixed drafts, the real lookup drafter, rollback and checkpoints, MTP beside it, seeded sampling and logprobs, stop tokens, budget and capacity, the Q2 screen, two slots, the prefix cache, the request's K, and the version 1 window. |
 
 Still open:
 
-- **Host windows on CUDA.** Not run: this work is CPU-only. Steps of `Off` or `Track` with drafts,
-  windows of 4 rows and the capture time of the added shapes are `[UNVERIFIED]`; windows of 5 rows and
-  more are refused (above).
+- **Host windows on CUDA.** Not run: this work is CPU-only. Windows of up to 8 rows have run there with
+  MTP drafts (above). Steps of `Off` or `Track` with drafts of the host and the capture time of the added
+  shapes are `[UNVERIFIED]`.
 - **An option that turns them on.** `sparkplug serve` and `sparkplug bench` open the engine without a
   host drafter.
 - **Host windows for several slots, picked together.** The engine asks every drafter for itself (§7.4). The
@@ -871,8 +868,7 @@ loop {
 
 ### 7.2 Trees: what each kernel family needs
 
-The bound of §7.1 holds for trees as for chains: as written here the window kernels are exact up to 4 rows,
-and on main K12 is.
+The bound of §7.1 holds for trees as for chains: the window kernels are exact up to 8 rows.
 
 | Kernel family | Version 1 | For a draft tree | Reads from `SpkTreeWindow` |
 |---|---|---|---|
@@ -928,7 +924,7 @@ acceptance pays for. It needs nothing beyond §7.1: no weight, no kernel, no fie
 
 | The step verifies | Its drafter program | MTP drafts at hand for the next step |
 |---|---|---|
-| lookup drafts: up to 7, and up to 3 on the kernels as written (§7.1) | `Track`: the MTP block writes its KV rows and drafts nothing | none, unless they are made on demand |
+| lookup drafts: up to 7 (§7.1) | `Track`: the MTP block writes its KV rows and drafts nothing | none, unless they are made on demand |
 | the MTP drafts at hand: 0 to 2 | `Draft(n)`, n = 1 or 2 | n |
 
 **What a window is worth.** Time is priced at the MTP drafter's own rate `r`: the tokens per ms of its best
@@ -1013,12 +1009,11 @@ in it. The tests below run chains of lookup drafts. Joined windows went through 
 hand: they emitted the tokens of K = 0, in the steps that `replay_trees` counts. A tree takes a call of its own
 (§7.5).
 
-**To run it** on a device as its kernels are, with windows of 4 rows and a ring of 5 entries, one GDP state
-(28.4 MB) per slot more than version 1. The default architecture has version 1's windows and holds lookup
-drafts to 2:
+**To run it** on a device, with windows of up to 8 rows over a ring of 9 entries, five GDP states (142 MB) per
+slot more than version 1. The default architecture has version 1's windows and holds lookup drafts to 2:
 
 ```rust
-let arch = arch_with_window(store.as_ref(), &router, WindowLimits::for_k(3)?)?;
+let arch = arch_with_window(store.as_ref(), &router, WindowLimits::for_k(7)?)?;
 let drafter = HybridDrafter::new(HybridConfig::default())?;
 let engine = Engine::open_with_drafter(cfg, parts, Some(sparkplug_spec::engine::factory(drafter)))?;
 ```
@@ -1034,14 +1029,14 @@ follows:
 | Part of the turn | Where |
 |---|---|
 | The proposal | In `step_entry`, before `plan_steps`, which fixes one K and one drafter program for all entries of a program. `StepEntry::proposed` says how many drafts the host brings. Slots with host windows have programs of their own (`BatchPlan::proposed`), with `Track`, or `Off` for requests without the MTP drafter. For several slots, drafters that each propose alone lose to MTP drafts. The coordinator that would take the place of `plan_steps` is not wired up (§7.6). |
-| K in a batch | `k_for_batch`: each of B slots has the rows of a program divided by B, less the row of its input. |
+| K in a batch | `drafts_for_rows`: each of B slots has the rows of a program divided by B, less the row of its input. The MTP drafter's windows are cut to that by `plan_steps`. |
 | The window | The drafts go into the entry's control block. `place` writes the blocks before every program of host windows, also where rows and K are those of the step before. |
 | `mtp_drafts` | `StepEntry::depth`. It bounds what the entry adds to the drafts that its program makes, not what the entry verifies. The program drafts as deep as the entry that asks for most. |
 | `observe`, `observe_mtp`, `extend` | In `commit_step`, with the entry's own K. |
 | Drafts on demand | `draft_on_demand`, behind the last commit of the program and before another program overwrites its readouts. The `DraftOnly` half runs once over all entries, from the control blocks they started the program with, as deep as the entry that asks for most. An entry that did not ask gets drafts too, which changes no token (HD-12). The clients get the tokens of the step behind it. |
 | The first token | Its step asks for `mtp_drafts` and not for a proposal: its window is the last token of the prompt. |
 | No allocation | From the proposal to the first launch of its step nothing is allocated (H-14, HD-10). |
-| Rows | `Limits::max_step_rows` is one entry's window: the wider of the MTP drafter's and the host's, within `max_window_rows`. A program has `Backend::max_program_rows` rows at most: 24 on the device (`SPK_STEP_ROWS`), 128 on the reference backend. |
+| Rows | `Limits::max_step_rows` is one entry's window: the wider of the MTP drafter's and the host's, within `max_window_rows`. A program has `Backend::max_program_rows` rows at most (`Limits::max_program_rows`): 24 on the device (`SPK_STEP_ROWS`), 128 on the reference backend. |
 
 **Tests**, in `crates/sparkplug-models/tests/hybrid_drafter.rs` (HD-10 in `lookup_alloc.rs`), on the tiny
 fixture and the reference backend:
@@ -1262,8 +1257,7 @@ simulated MTP drafter, with the difference from the better of one and two MTP dr
 | 8 | 429.1 | 280.5 | 493.6 (+15.0 %) | 553.9 (+29.1 %) | 299.4 | 203.9 | 327.5 (+9.4 %) | 356.9 (+19.2 %) |
 | 16 | 429.2 | 280.8 | 506.1 (+17.9 %) | 549.8 (+28.1 %) | 299.4 | 204.6 | 339.1 (+13.3 %) | 356.3 (+19.0 %) |
 
-These are windows of up to 8 rows. With 3, which is what main's state ring holds and its device tests cover,
-uniform programs gain 19 %, 13 %, 9 % and 14 % at 1, 4, 8 and 16 streams on the device's line, and 19 %, 15 %, 15 %
+These are windows of up to 8 rows. With 3, which is what version 1's state ring holds, uniform programs gain 19 %, 13 %, 9 % and 14 % at 1, 4, 8 and 16 streams on the device's line, and 19 %, 15 %, 15 %
 and 18 % on the step model.
 
 **The seam to the engine's step loop**, not built. The coordinator takes the place
@@ -1292,7 +1286,7 @@ the same one for themselves.
 2. **Costs from measured steps**, in `BatchCosts::rows_ms` for programs of 1 to 24 rows, `entry_ms`, `batch_ms` and
    `draft_ms`. The plans are as good as these times are. The line knows steps with MTP drafts and without any, of
    up to 3 rows a stream. Those with `Track` and those with 4 rows a stream have not been timed.
-3. **Windows of 4 rows**: a state ring of 5 entries, and the device tests of §7.1. They bring 7 % to 8 % more than
+3. **Windows of 4 rows**: a state ring of 5 entries. They bring 7 % to 8 % more than
    windows of 3 to a stream alone, 5 % (step model) or 1 % (line) to four, and nothing to eight `[ESTIMATE]`.
 4. **More step graphs.** Uniform programs of up to 24 rows come in 44 combinations of entries and depth, or 30 with
    windows of up to 4 rows, where K ≤ 2 has 24; each of them with `Track`, `Draft(1)` and `Draft(2)`. A shape is
@@ -1527,13 +1521,12 @@ are tested in `sparkplug-models` (§7.1, §7.4, §7.5).
    ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md)).
 2. **The hybrid drafter on the device**: E-S2 of
    [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md), GO at ≥ +10% on the grounded set and
-   ≥ −1% on the bench prompt. It takes an option that opens the engine with the drafter and windows of 4
-   rows (§7.4), and the measured time of each step shape in `StepCosts`: windows of 1 to 4 rows with
+   ≥ −1% on the bench prompt. It takes an option that opens the engine with the drafter and longer windows
+   (§7.4), and the measured time of each step shape in `StepCosts`: windows of 1 to 4 rows with
    `Track`, a draft step, and MTP drafts on demand. The first of these also answers what the KV rows of
    the MTP block cost in a step without draft steps, bounded here by one draft step (§7.1).
-3. **Windows of 5 to 8 rows on the device**: on main K12 exact over 8 rows, on this branch K03, K06 and K13 as
-   well, then `max_window_rows` (§7.1). [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4 has what they are
-   worth beside windows of 4.
+3. **Windows of 5 to 8 rows of lookup drafts on the device.** The kernels take them (§7.1).
+   [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4 has what they are worth beside windows of 4.
 4. **Speculation in a batch** (§7.6): the coordinator in main's step loop, and the time of programs with lookup
    drafts for `BatchCosts`. Main's steps put a row at 1.74 ms, the step model the 24th at 0.37. The step model
    charges every row at the practical bandwidth, while K06 as built was compute-bound at one row, 140 GB/s

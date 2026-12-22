@@ -91,8 +91,8 @@ pub type HostDrafterFactory = Arc<dyn Fn() -> Box<dyn HostDrafter> + Send + Sync
 pub struct HostDraftConfig {
     /// The most host drafts a window holds, 1 ..= 7. The architecture's windows
     /// (`ArchSpec::max_window_k`), the rows the backend computes exactly
-    /// (`Backend::max_window_rows`: 3 drafts on the CUDA kernels), the rows of a program
-    /// (`Backend::max_program_rows`) and the request's K bound it as well.
+    /// (`Backend::max_window_rows`), the rows of a program (`Backend::max_program_rows`) and the
+    /// request's K bound it as well.
     pub max_k: u8,
 }
 
