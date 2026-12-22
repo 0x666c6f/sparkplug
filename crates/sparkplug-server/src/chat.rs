@@ -25,6 +25,7 @@ use crate::errors::ApiError;
 use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
 use crate::outbox::{outbox, Gone, Outbox};
+use crate::panics::{bug, caught};
 use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Markup, Piece, Reader};
 use crate::prompt::{token_text, Conversation, Prompt, Start};
 use crate::schema::{ChatRequest, Common};
@@ -819,10 +820,13 @@ impl Run {
         self.counted = true;
     }
 
-    /// The request ended without an answer.
+    /// The request ended without an answer, or with one that did not get out.
     fn fail(&mut self, outcome: Outcome, error: ApiError) -> ApiError {
+        let counted = self.counted;
         self.let_go();
-        self.s.metrics().count(outcome);
+        if !counted {
+            self.s.metrics().count(outcome);
+        }
         tracing::warn!(
             target: "sparkplug::request",
             id = %self.meta.id,
@@ -862,6 +866,9 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
+        if std::thread::panicking() && !self.counted {
+            self.fail(Outcome::Failed, ApiError::internal("a bug; the panic is in the log"));
+        }
         // Dropped mid-flight: the client went away (the handler's future, or the stream's reader).
         self.cancel(Gone::Left);
     }
@@ -910,7 +917,7 @@ pub(crate) async fn read<T: Send + 'static>(s: &AppState, body: Bytes, ask: fn(&
         drop((body, permit));
         asked
     });
-    read.await.unwrap_or_else(|e| Err(ApiError::internal(format!("reading the request: {e}"))))
+    read.await.unwrap_or_else(|e| Err(e.try_into_panic().map_or_else(|e| ApiError::internal(format!("reading the request: {e}")), bug)))
 }
 
 /// Submits a request; `Err` is the response of one that never ran.
@@ -1037,7 +1044,17 @@ fn streaming<S: Shape>(run: Run, shape: S, conn: Option<Conn>) -> Response {
 
 /// Runs a stream to its end, or until its client is gone.
 async fn drive_stream<S: Shape>(mut run: Run, mut shape: S, mut out: Outbox, conn: Option<Conn>) {
-    let Err(mut gone) = deliver(&mut run, &mut shape, &mut out, conn.as_ref()).await else { return };
+    let delivered = match caught(deliver(&mut run, &mut shape, &mut out, conn.as_ref())).await {
+        Ok(delivered) => delivered,
+        // What was sent stands, and the client is told that no more comes.
+        Err(bug) => {
+            let error = run.fail(Outcome::Failed, bug);
+            let mut frames = vec![];
+            shape.fail(&mut run, &error, &mut frames);
+            hand_over(&mut out, frames, conn.as_ref()).await
+        }
+    };
+    let Err(mut gone) = delivered else { return out.finish() };
     // The kernel gives a client up after the same time as the outbox, and at the pace of a model before
     // it: it counts from when the client had no room, the outbox from when the kernel had none either.
     if let (Gone::Left, Some(limit)) = (gone, run.s.config().client_timeout) {
@@ -1054,7 +1071,7 @@ async fn drive_stream<S: Shape>(mut run: Run, mut shape: S, mut out: Outbox, con
         if generated {
             tracing::info!(id = %run.meta.id, "the answer was complete, its stream is broken off: {gone}");
         }
-        out.break_off();
+        drop(out);
         if let Some(conn) = conn {
             conn.abort();
         }
@@ -1112,14 +1129,19 @@ async fn deliver<S: Shape>(run: &mut Run, shape: &mut S, out: &mut Outbox, conn:
             }
             Err(e) => shape.fail(run, &e, &mut frames),
         }
-        for frame in frames.drain(..) {
-            out.push_last(frame)?;
-        }
-        // The request is over and its slots free; the client still gets what it has not taken yet.
-        return tokio::select! {
-            cleared = out.clear() => cleared,
-            _ = &mut left => Err(Gone::Left),
-        };
+        return hand_over(out, frames, conn).await;
+    }
+}
+
+/// Hands over the end of a stream. The request is over and its slots free; the client still gets what it
+/// has not taken yet.
+async fn hand_over(out: &mut Outbox, frames: Vec<Bytes>, conn: Option<&Conn>) -> Result<(), Gone> {
+    for frame in frames {
+        out.push_last(frame)?;
+    }
+    tokio::select! {
+        cleared = out.clear() => cleared,
+        _ = left(conn) => Err(Gone::Left),
     }
 }
 

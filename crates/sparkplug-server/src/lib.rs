@@ -8,7 +8,7 @@
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
 //! - `completions`: `/v1/completions`; `responses`: `/v1/responses`; `tokenize`: `/tokenize` and `/detokenize`;
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
-//!   that left or stopped reading is noticed;
+//!   that left or stopped reading is noticed; `panics`: what a bug costs, and whom;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
 //! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models` and
 //!   `/v1/models/{id}`.
@@ -38,6 +38,7 @@ pub mod errors;
 pub mod json;
 pub mod metrics;
 mod outbox;
+mod panics;
 pub mod parser;
 pub mod prompt;
 mod responses;
@@ -336,6 +337,7 @@ pub fn router(state: AppState) -> Router {
         .merge(api)
         .fallback(|| async { ApiError::not_found() })
         .layer(axum::extract::DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn(own_up))
         .layer(middleware::from_fn_with_state(state.clone(), say_goodbye))
         .with_state(state)
 }
@@ -365,6 +367,11 @@ async fn say_goodbye(State(s): State<AppState>, req: Request, next: Next) -> Res
         answer.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     answer
+}
+
+/// Answers a request whose handler panicked. The task of a stream sees to that itself.
+async fn own_up(req: Request, next: Next) -> Response {
+    panics::caught(next.run(req)).await.unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn authenticate(State(s): State<AppState>, headers: HeaderMap, req: Request, next: Next) -> Response {

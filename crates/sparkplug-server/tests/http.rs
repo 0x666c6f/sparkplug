@@ -11,9 +11,12 @@ use axum::http::{Request, StatusCode};
 use common::*;
 use serde_json::{json, Value};
 use sparkplug_core::backend::KernelCall;
+use sparkplug_core::engine::request::Usage;
+use sparkplug_core::engine::{FinishReason, Timings};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::CallFilter;
-use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected};
+use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected, StreamDecoder, Tokenizer};
+use sparkplug_format::Tekken;
 use sparkplug_server::{router, AppState, Grammar, Outcome, ServerConfig, TokenSource};
 
 /// The endpoints that take a body.
@@ -146,6 +149,110 @@ async fn a_panic_on_the_engine_thread_fails_the_requests_and_the_health_check() 
     for line in ["sparkplug_engine_state{state=\"failed\"} 1\n", "sparkplug_requests_total{outcome=\"failed\"} 2\n", "sparkplug_device_errors_total 2\n"] {
         assert!(m.contains(line), "missing {line:?} in\n{m}");
     }
+}
+
+/// The rig's tokenizer with two bugs: it panics over a text with `BUG` in it, and over this token in an answer.
+struct Trap(Tekken, TokenId);
+
+struct TrapStream(Box<dyn StreamDecoder>, TokenId);
+
+impl StreamDecoder for TrapStream {
+    fn push(&mut self, id: TokenId) -> String {
+        assert_ne!(id, self.1, "a secret of the server");
+        self.0.push(id)
+    }
+    fn finish(&mut self) -> String {
+        self.0.finish()
+    }
+}
+
+impl Tokenizer for Trap {
+    fn encode(&self, text: &str, out: &mut Vec<TokenId>) {
+        assert!(!text.contains("BUG"), "a secret of the server");
+        self.0.encode(text, out)
+    }
+    fn special(&self, name: &str) -> Option<TokenId> {
+        self.0.special(name)
+    }
+    fn decode_stream(&self) -> Box<dyn StreamDecoder> {
+        Box::new(TrapStream(self.0.decode_stream(), self.1))
+    }
+    fn is_special(&self, id: TokenId) -> bool {
+        self.0.is_special(id)
+    }
+    fn vocab_size(&self) -> u32 {
+        self.0.vocab_size()
+    }
+    fn token_bytes(&self, id: TokenId) -> Vec<u8> {
+        self.0.token_bytes(id)
+    }
+}
+
+/// §6.9: a panic is a bug, and costs the request it happens in. Its client is told, whatever it has got by
+/// then; its slot is given back; it counts as failed; and everybody else goes on.
+#[tokio::test]
+async fn a_panic_costs_one_request_whose_client_is_told() {
+    let mut rig = scripted_over(server_config(), EngineOptions { max_context: 8192, ..Default::default() });
+    let trap = Trap(rig.tok.clone(), rig.byte(b'!'));
+    rig.state = AppState::with_source(rig.engine.clone(), rig.source.clone(), Arc::new(trap), server_config());
+    rig.app = router(rig.state.clone());
+    rig.source.manual();
+    let is_a_bug = |v: &Value, code: &str| {
+        assert_eq!(v["code"], code, "{v}");
+        let message = v["message"].as_str().unwrap();
+        assert!(message.contains("bug") && !message.contains("secret"), "{message}");
+    };
+    let asks =
+        [(POSTED[0], json!({"messages": [{"role": "user", "content": "hi"}]})), (POSTED[1], json!({"prompt": "hi"})), (POSTED[2], json!({"input": "hi"}))];
+    let mut i = 0;
+    for (path, ask) in &asks {
+        for stream in [false, true] {
+            let mut ask = ask.clone();
+            ask["stream"] = stream.into();
+            let (app, request) = (rig.app.clone(), to(path, &body(ask)));
+            let asked = tokio::spawn(async move { call(&app, request).await });
+            let feed = rig.source.feed(i).await;
+            feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+            for text in ["Hello", "!"] {
+                feed.send(Event::Tokens { ids: rig.ids(&[text]).into_iter().collect(), logprobs: None }).await.unwrap();
+            }
+            let (status, _, text) = asked.await.unwrap();
+            assert!(rig.source.cancelled(i).await, "{path}, stream: {stream}: its slot is still taken");
+            i += 1;
+            if !stream {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {text}");
+                is_a_bug(&serde_json::from_str::<Value>(&text).unwrap()["error"], "internal_error");
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK);
+            assert!(text.contains("Hello") && !text.contains("[DONE]"), "{path}: {text}");
+            let last = text.trim_end().rsplit("\n\n").next().unwrap();
+            let last: Value = serde_json::from_str(last.split_once("data: ").unwrap().1).unwrap();
+            if *path == POSTED[2] {
+                assert_eq!((&last["type"], &last["response"]["status"]), (&json!("response.failed"), &json!("failed")));
+                is_a_bug(&last["response"]["error"], "server_error");
+            } else {
+                is_a_bug(&last["error"], "internal_error");
+            }
+        }
+    }
+    // Before the engine is asked: by the worker of the runtime, and in a body large enough to be read elsewhere.
+    for (path, field) in [(POSTED[1], "prompt"), (POSTED[2], "input"), (POSTED[3], "prompt")] {
+        for fill in [0, 20 << 10] {
+            let (status, v) = rig.post_to(path, &body(json!({ field: "BUG", "user": "x".repeat(fill) }))).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {v}");
+            is_a_bug(&v["error"], "internal_error");
+        }
+    }
+    let m = rig.state.metrics();
+    assert_eq!((m.outcome(Outcome::Failed), m.outcome(Outcome::Cancelled)), (6, 0), "nobody left");
+    // The next one is answered.
+    let app = rig.app.clone();
+    let next = tokio::spawn(async move { call(&app, chat(&body(json!({"messages": [{"role": "user", "content": "hi"}]})))).await });
+    let feed = rig.source.feed(i).await;
+    feed.send(Event::Tokens { ids: rig.ids(&["Hello", "</s>"]).into_iter().collect(), logprobs: None }).await.unwrap();
+    feed.send(Event::Finished { reason: FinishReason::Stop, usage: Usage::default(), timings: Timings::default() }).await.unwrap();
+    assert_eq!(next.await.unwrap().0, StatusCode::OK);
 }
 
 /// The defaults of `serve`, eight slots and a queue of eight, and sixteen requests at once that find
