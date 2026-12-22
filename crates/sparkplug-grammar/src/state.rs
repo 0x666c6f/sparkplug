@@ -21,7 +21,7 @@ pub struct GrammarState {
     pub(crate) grammar: Arc<Grammar>,
     pub(crate) heap: Vec<u32>,
     pub(crate) cursor: Cursor,
-    id: u64,
+    pub(crate) id: u64,
     /// The checkpoints that can still be rolled back to, by serial number, the oldest first.
     marks: Vec<u64>,
     serial: u64,

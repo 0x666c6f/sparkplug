@@ -15,6 +15,7 @@ use documents::*;
 use rng::Rng;
 use sparkplug_grammar::*;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -57,6 +58,45 @@ fn a_step_of_a_decoder_allocates_nothing() {
         });
         assert_eq!(counted.allocations, 0, "{document}");
     }
+}
+
+#[test]
+fn a_step_of_sixteen_streams_allocates_nothing() {
+    let vocab = bpe::vocabulary(20_000);
+    let tokenizer = bpe::Tokenizer::new(&vocab);
+    let index = Arc::new(VocabMaskIndex::new(&vocab));
+    let schemas = [(WEATHER_TOOL, WEATHER), (SEARCH_TOOL, SEARCH), (REPORT_SCHEMA, REPORT)];
+    let grammars = schemas.map(|(s, _)| Arc::new(Grammar::json_schema(s, &GrammarOptions::canonical()).unwrap()));
+    let mut streams: Vec<_> = (0..MAX_STREAMS)
+        .map(|i| {
+            let mut tokens = tokenizer.encode(schemas[i % 3].1.as_bytes());
+            tokens.push(2);
+            (SpecGrammarSession::new(&grammars[i % 3], &index, &[2]), tokens, 0)
+        })
+        .collect();
+    let mut masks = StepMasks::new(&index, MAX_STREAMS, 8);
+    let long = Duration::from_secs(3600);
+    while streams.iter().any(|(_, tokens, at)| *at < tokens.len()) {
+        let ((), counted) = measured(|| {
+            // More than once: what a mask needs is given back.
+            for _ in 0..40 {
+                let windows = streams.iter_mut().enumerate();
+                let windows = windows.map(|(stream, (session, tokens, at))| StepWindow { stream, session, drafts: &tokens[*at..tokens.len().min(*at + 7)] });
+                assert!(masks.prepare(windows, long));
+            }
+            for (i, (session, tokens, at)) in streams.iter_mut().enumerate() {
+                let next = tokens.len().min(*at + 7);
+                for row in *at..next {
+                    let (mask, _) = masks.row(i, session, &tokens[*at..row]).expect("a row");
+                    assert!(mask_has(mask, tokens[row]));
+                }
+                assert!(session.commit(&tokens[*at..next]));
+                *at = next;
+            }
+        });
+        assert_eq!(counted.allocations, 0);
+    }
+    assert_eq!(masks.late(), 0);
 }
 
 #[test]

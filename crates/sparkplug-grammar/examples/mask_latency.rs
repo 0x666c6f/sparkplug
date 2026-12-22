@@ -68,14 +68,6 @@ fn cases() -> Vec<Case> {
     let codes = format!(
         r#"{{"properties": {{"code": {{"enum": {codes:?}}}, "note": {{"type": ["string", "null"]}}}}, "required": ["code", "note"], "type": "object"}}"#
     );
-    // Types that contain each other, each named by its last member: until that is written, a value
-    // may be of any of them.
-    let kind = |i: usize| {
-        let parts = r##""parts": {"type": "array", "items": {"$ref": "#"}}"##;
-        format!(r#"{{"type": "object", "properties": {{{parts}, "kind": {{"const": "k{i}"}}}}, "required": ["kind"]}}"#)
-    };
-    let union = format!(r#"{{"oneOf": [{}]}}"#, (0..150).map(kind).collect::<Vec<_>>().join(", "));
-    let nested = r#"{"parts": [{"parts": [{"kind": "k101"}, {"parts": [], "kind": "k7"}], "kind": "k149"}, {"kind": "k0"}], "kind": "k33"}"#;
     vec![
         case("json_object", &canonical, None, &[WEATHER, SEARCH, REPORT]),
         case("json_object, any whitespace", &GrammarOptions::complete(), None, &[WEATHER, SEARCH, REPORT]),
@@ -83,7 +75,7 @@ fn cases() -> Vec<Case> {
         case("tool: search", &canonical, Some(SEARCH_TOOL), &[SEARCH]),
         case("schema: report", &canonical, Some(REPORT_SCHEMA), &[REPORT]),
         case("enum of 1,000", &canonical, Some(&codes), &[&code]),
-        case("union of 150 types", &canonical, Some(&union), &[nested]),
+        case("union of 150 types", &canonical, Some(&union(150)), &[NESTED]),
     ]
 }
 
