@@ -119,6 +119,9 @@ pub struct ServerConfig {
     /// it, that stops for this long in the middle of a request, or that has vanished for this long,
     /// has given up its request. `None`: never.
     pub client_timeout: Option<Duration>,
+    /// How long a request may wait for a slot before it is refused after all. `None`, the default: until
+    /// it gets one, or its client leaves. The queue is short, but each answer before it can take minutes.
+    pub queue_timeout: Option<Duration>,
     /// The most a stream may hold for a client that reads more slowly than the model writes.
     pub max_stream_backlog_bytes: usize,
     /// The architecture's prompt dialect.
@@ -150,6 +153,7 @@ impl Default for ServerConfig {
             strict_requests: false,
             keep_alive: Duration::from_secs(15),
             client_timeout: Some(Duration::from_secs(30)),
+            queue_timeout: None,
             max_stream_backlog_bytes: 8 << 20,
             dialect: ChatDialect::MistralV15,
             format: None,

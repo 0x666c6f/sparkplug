@@ -16,6 +16,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Request};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use sparkplug_core::engine::request::RequestState;
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Generation, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
@@ -613,6 +614,8 @@ pub(crate) struct Run {
     /// The engine had no room for a further choice; when to ask again.
     ask_again: Option<Instant>,
     queue_wait: Duration,
+    /// By when it must have a slot ([`crate::ServerConfig::queue_timeout`]). `None` once it has.
+    slot_by: Option<Instant>,
     t_submit: Instant,
     t_first: Option<Instant>,
     /// Set once the request was counted; a run dropped before that was cancelled by the client.
@@ -673,18 +676,35 @@ impl Run {
         None
     }
 
-    /// The next event of any choice, and which one's it is. May be dropped and called again at any point.
-    async fn next_event(&mut self) -> (usize, Option<Event>) {
+    /// The next event of any choice, and which one's it is. `Err`: the request has failed without one. May
+    /// be dropped and called again at any point.
+    async fn next_event(&mut self) -> Result<(usize, Option<Event>), ApiError> {
         loop {
             if let Some(refused) = self.ask_for_more() {
-                return refused;
+                return Ok(refused);
             }
-            let ask_again = self.ask_again;
+            let (ask_again, slot_by) = (self.ask_again, self.slot_by);
+            let at = |time: Option<Instant>| tokio::time::sleep_until(time.unwrap_or_else(Instant::now).into());
             tokio::select! {
-                next = std::future::poll_fn(|cx| self.poll_event(cx)) => return next,
-                _ = tokio::time::sleep_until(ask_again.unwrap_or_else(Instant::now).into()), if ask_again.is_some() => self.ask_again = None,
+                next = std::future::poll_fn(|cx| self.poll_event(cx)) => return Ok(next),
+                _ = at(ask_again), if ask_again.is_some() => self.ask_again = None,
+                _ = at(slot_by), if slot_by.is_some() => {
+                    self.slot_by = None;
+                    if !self.has_a_slot() {
+                        return Err(self.fail(Outcome::Cancelled, ApiError::queue_timeout()));
+                    }
+                }
             }
         }
+    }
+
+    /// Whether any of the generations is not in the queue any more. The engine's first event comes later,
+    /// when the prompt has been read.
+    fn has_a_slot(&self) -> bool {
+        self.live.iter().any(|&i| match &self.choices[i].stage {
+            Stage::Generating(generation) => self.s.engine().request_log(generation.id) != [RequestState::Queued],
+            _ => false,
+        })
     }
 
     /// The choices take turns, so that none waits for another that has always something to say.
@@ -709,7 +729,7 @@ impl Run {
                 (choice.prompt_tokens, choice.cached_tokens, choice.begun) = (prompt_tokens, cached_tokens, true);
                 out.append(&mut choice.first);
                 if self.t_first.is_none() {
-                    self.t_first = Some(Instant::now());
+                    (self.t_first, self.slot_by) = (Some(Instant::now()), None);
                     self.queue_wait += queue_wait;
                 }
                 Ok(Step::Begun)
@@ -981,6 +1001,7 @@ async fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiE
         Choice { turn, first, stage: Stage::Waiting, begun: false, prompt_tokens, cached_tokens: 0, finish: None, cut_short: false, last_delta: None }
     };
     let choices: Vec<Choice> = prompts.iter().flat_map(|p| std::iter::repeat_n(p, n)).map(|p| choice(p, next_random(&mut ids))).collect();
+    let t_submit = Instant::now();
     let mut run = Run {
         s: s.clone(),
         meta,
@@ -998,7 +1019,8 @@ async fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiE
         turn_of: 0,
         ask_again: None,
         queue_wait: Duration::ZERO,
-        t_submit: Instant::now(),
+        slot_by: s.config().queue_timeout.and_then(|limit| t_submit.checked_add(limit)),
+        t_submit,
         t_first: None,
         counted: false,
     };
@@ -1066,7 +1088,7 @@ pub(crate) fn json_response(body: &Json) -> Response {
 async fn blocking<S: Shape>(mut run: Run, mut shape: S) -> Result<Response, ApiError> {
     let mut pieces = vec![];
     loop {
-        let (i, event) = run.next_event().await;
+        let (i, event) = run.next_event().await?;
         pieces.clear();
         if let Step::Ended { last: true } = run.on_event(i, event, &mut pieces)? {
             return Ok(json_response(&shape.body(&mut run)));
@@ -1139,7 +1161,7 @@ async fn deliver<S: Shape>(run: &mut Run, shape: &mut S, out: &mut Outbox, conn:
             out.push(frame)?;
         }
         let waiting = !run.generating();
-        let (i, event) = tokio::select! {
+        let next = tokio::select! {
             next = run.next_event() => next,
             gone = out.gone() => return Err(gone),
             _ = &mut left => return Err(Gone::Left),
@@ -1152,7 +1174,10 @@ async fn deliver<S: Shape>(run: &mut Run, shape: &mut S, out: &mut Outbox, conn:
             }
         };
         pieces.clear();
-        let step = run.on_event(i, event, &mut pieces);
+        let (i, step) = match next {
+            Ok((i, event)) => (i, run.on_event(i, event, &mut pieces)),
+            Err(e) => (0, Err(e)),
+        };
         if let Ok(Step::Begun) = step {
             shape.begin(run, i, &mut frames);
         }

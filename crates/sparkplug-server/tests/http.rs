@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -300,6 +300,45 @@ async fn a_burst_of_slots_plus_queue_is_answered_and_one_more_gets_429() {
     // offered it a tool, so that answer ends there.
     let ended = |o| rig.state.metrics().outcome(o);
     assert_eq!(ended(Outcome::Length) + ended(Outcome::Stop), 17, "{m}");
+}
+
+/// With a limit on the wait for a slot, a request that has none by then is told so, in the way of its
+/// kind. One that has a slot is not concerned, however long its prompt takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_waits_for_a_slot_no_longer_than_it_may() {
+    const LIMIT: Duration = Duration::from_millis(300);
+    let cfg = ServerConfig { queue_timeout: Some(LIMIT), ..server_config() };
+    let rig = real(cfg, EngineOptions { slots: 1, max_concurrency: 1, queue_capacity: 8, pause_on: Some(prefill_start()), ..Default::default() });
+    let post = |path: &'static str, fields: Value| {
+        let (app, body) = (rig.app.clone(), body(fields));
+        tokio::spawn(async move { call(&app, to(path, &body)).await })
+    };
+    let ask = json!([{"role": "user", "content": "hi"}]);
+    let first = post(CHAT, json!({"messages": ask, "max_tokens": 2}));
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    let since = Instant::now();
+    let mut waiting = vec![];
+    for stream in [false, true] {
+        waiting.push((stream, post(CHAT, json!({"messages": ask, "max_tokens": 2, "n": 2, "stream": stream}))));
+        waiting.push((stream, post("/v1/completions", json!({"prompt": ["a", "b"], "max_tokens": 2, "stream": stream}))));
+        waiting.push((stream, post("/v1/responses", json!({"input": "hi", "max_output_tokens": 2, "stream": stream}))));
+    }
+    let told = waiting.len() as u64;
+    for (stream, answer) in waiting {
+        let (status, _, body) = answer.await.unwrap();
+        assert_eq!(status, if stream { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, "{body}");
+        // The stream of a response has codes of its own.
+        let coded = body.contains(r#""code":"queue_timeout""#) || body.contains("event: response.failed");
+        assert!(coded && body.contains("the request waited too long for its turn") && !body.contains("[DONE]"), "{body}");
+    }
+    assert!(since.elapsed() >= LIMIT, "{:?}", since.elapsed());
+    assert!(!first.is_finished());
+    rig.gate.open();
+    assert_eq!(first.await.unwrap().0, StatusCode::OK, "it had its slot");
+    assert_eq!(post(CHAT, json!({"messages": ask, "max_tokens": 2})).await.unwrap().0, StatusCode::OK);
+    until("the queue is empty", || rig.engine.stats().queued == 0).await;
+    assert_eq!((rig.state.metrics().outcome(Outcome::Cancelled), rig.engine.stats().cancelled), (told, told));
 }
 
 /// A source behind which the engine fails while a request is on its way to it.

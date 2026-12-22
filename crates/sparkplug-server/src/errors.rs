@@ -104,6 +104,11 @@ impl ApiError {
         ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "queue_full", "the request queue is full; retry shortly")
     }
 
+    /// 503: no slot was free for as long as the request may wait for one.
+    pub fn queue_timeout() -> ApiError {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", "queue_timeout", "the request waited too long for its turn; retry later")
+    }
+
     /// 500: a bug.
     pub fn internal(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal_error", message)
@@ -155,7 +160,7 @@ mod tests {
 
     #[test]
     fn every_row_of_the_error_table_has_its_status_type_and_code() {
-        let rows: [(ApiError, u16, &str, &str); 15] = [
+        let rows: [(ApiError, u16, &str, &str); 16] = [
             (ApiError::invalid_json("x"), 400, "invalid_request_error", "invalid_json"),
             (ApiError::invalid_value("temperature", "x"), 400, "invalid_request_error", "invalid_value"),
             (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
@@ -171,6 +176,7 @@ mod tests {
             (ApiError::internal("x"), 500, "server_error", "internal_error"),
             (ApiError::device_fault("x"), 500, "server_error", "device_fault"),
             (ApiError::not_ready(), 503, "server_error", "not_ready"),
+            (ApiError::queue_timeout(), 503, "server_error", "queue_timeout"),
         ];
         for (e, status, kind, code) in rows {
             assert_eq!((e.status.as_u16(), e.kind, e.code), (status, kind, code));
