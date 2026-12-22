@@ -201,13 +201,27 @@ pub struct Seq {
     pub prompt: usize,
     /// Bytes of the text the tokens encode.
     pub bytes: usize,
+    /// What a client may have expected the answer to be, where it has something to go by.
+    pub prediction: Vec<TokenId>,
 }
 
 fn seq(tok: &mut Tok, prompt: &str, answer: &str) -> Seq {
     let mut tokens = tok.encode(prompt);
     let prompt_tokens = tokens.len();
     tokens.extend(tok.encode(answer));
-    Seq { tokens, prompt: prompt_tokens, bytes: prompt.len() + answer.len() }
+    Seq { tokens, prompt: prompt_tokens, bytes: prompt.len() + answer.len(), prediction: vec![] }
+}
+
+/// [`seq`] with the answer the client expects.
+fn predicted(tok: &mut Tok, prompt: &str, answer: &str, prediction: &str) -> Seq {
+    Seq { prediction: tok.encode(prediction), ..seq(tok, prompt, answer) }
+}
+
+impl Seq {
+    /// Its tokens to where it has emitted `budget` of them.
+    pub fn cut(&self, budget: usize) -> &[TokenId] {
+        &self.tokens[..self.tokens.len().min(self.prompt.saturating_add(budget))]
+    }
 }
 
 /// Each file after its first quarter, from that quarter: what a model writing the file emits.
@@ -216,7 +230,7 @@ fn continuation(files: &[File], tok: &mut Tok) -> Vec<Seq> {
         .iter()
         .filter_map(|f| {
             let tokens = tok.encode(&f.text);
-            (tokens.len() >= 64).then(|| Seq { prompt: (tokens.len() / 4).max(16), tokens, bytes: f.text.len() })
+            (tokens.len() >= 64).then(|| Seq { prompt: (tokens.len() / 4).max(16), tokens, bytes: f.text.len(), prediction: vec![] })
         })
         .collect()
 }
@@ -243,18 +257,28 @@ fn continuation_in_dir(files: &[File], tok: &mut Tok) -> Vec<Seq> {
             }
             let prompt = tokens.len() + (file.len() / 4).max(16);
             tokens.extend(file);
-            Some(Seq { tokens, prompt, bytes: context.len() + text.len() })
+            Some(Seq { tokens, prompt, bytes: context.len() + text.len(), prediction: vec![] })
         })
         .collect()
 }
 
 /// Each edit of the history as a rewrite of the whole file, with the file before it in the
-/// prompt and the commit's subject as the instruction.
+/// prompt and the commit's subject as the instruction. The client expects the file as it was.
 fn rewrites(edits: &[Edit], rs: bool, tok: &mut Tok) -> Vec<Seq> {
     edits
         .iter()
         .filter(|e| e.path.ends_with(".rs") == rs)
-        .map(|e| seq(tok, &format!("[INST] {}:\n\n{}\n\n{} [/INST]", e.path, e.old, e.subject), &e.new))
+        .map(|e| predicted(tok, &format!("[INST] {}:\n\n{}\n\n{} [/INST]", e.path, e.old, e.subject), &e.new, &e.old))
+        .collect()
+}
+
+/// [`rewrites`] without the file in the prompt: a text that is generated again, whose last version only
+/// the client has.
+fn regenerated(edits: &[Edit], rs: bool, tok: &mut Tok) -> Vec<Seq> {
+    edits
+        .iter()
+        .filter(|e| e.path.ends_with(".rs") == rs)
+        .map(|e| predicted(tok, &format!("[INST] Write {} for a repository of which you know the rest. {} [/INST]", e.path, e.subject), &e.new, &e.old))
         .collect()
 }
 
@@ -402,7 +426,7 @@ fn renaming(rs: &[File], n: usize, tok: &mut Tok) -> Vec<Seq> {
         let to = format!("{from}_next");
         let prompt = format!("[INST] In this part of {path}, rename `{from}` to `{to}` and show the result.\n\n```rust\n{code}\n```\n[/INST]");
         let answer = format!("Here is the code with `{from}` renamed:\n\n```rust\n{}\n```\n\nNothing else changed.\n", rename(&code, from, &to));
-        out.push(seq(tok, &prompt, &answer));
+        out.push(predicted(tok, &prompt, &answer, &code));
     }
     out
 }
@@ -429,7 +453,7 @@ fn follow_up(rs: &[File], n: usize, tok: &mut Tok) -> Vec<Seq> {
             let prompt = format!(
                 "[INST] Show me a part of {path}. [/INST]Here it is:\n\n```rust\n{code}\n```\n[INST] Make its functions public and give each a doc comment. [/INST]"
             );
-            seq(tok, &prompt, &format!("Done:\n\n```rust\n{revised}```\n"))
+            predicted(tok, &prompt, &format!("Done:\n\n```rust\n{revised}```\n"), &code)
         })
         .collect()
 }
@@ -629,6 +653,19 @@ pub const SCENARIOS: [(&str, &str, &str); 17] = [
     ("blocks-md", "prose edited", "every edit of a `.md` file as search and replace blocks of its hunks"),
 ];
 
+/// The scenarios in which a client may know most of the answer beforehand: name, kind of text, and what it
+/// goes by.
+pub const PREDICTED: [(&str, &str, &str); 8] = [
+    ("edit-rs", "code", "a `.rs` file rewritten whole: the file before, which is in the prompt too"),
+    ("edit-md", "prose edited", "a `.md` file rewritten whole, likewise"),
+    ("chat-rename", "code", "a chunk of code with one identifier renamed: the chunk, which is in the prompt too"),
+    ("chat-follow-up", "code", "a second turn that revises the first: the code of the first"),
+    ("again-rs", "code", "a `.rs` file generated again: its last version, which the prompt does not have"),
+    ("again-md", "prose edited", "a `.md` file generated again, likewise"),
+    ("again-task", "JSON", "a task of a quality run: what the model answered in an earlier run"),
+    ("again-math", "math", "a question of GSM8K, likewise"),
+];
+
 fn build(name: &str, c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Seq> {
     match name {
         "file-rs" => continuation(&c.rs, tok),
@@ -637,6 +674,8 @@ fn build(name: &str, c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Seq> {
         "prose-md" => prose(&c.md, tok),
         "edit-rs" => rewrites(&c.edits, true, tok),
         "edit-md" => rewrites(&c.edits, false, tok),
+        "again-rs" => regenerated(&c.edits, true, tok),
+        "again-md" => regenerated(&c.edits, false, tok),
         "blocks-rs" => blocks(&c.edits, true, tok),
         "blocks-md" => blocks(&c.edits, false, tok),
         "chat-quote" => quoting(&c.md, n, tok),
@@ -683,6 +722,22 @@ impl Source {
         for s in &mut all {
             s.seqs.retain(|q| q.prompt > 0 && q.prompt < q.tokens.len());
         }
+        all.retain(|s| !s.seqs.is_empty());
+        all
+    }
+
+    /// Those of [`PREDICTED`] that it has, every sequence with a prediction.
+    pub fn predicted(&self, n: usize, tok: &mut Tok) -> Vec<Scenario> {
+        let of = |&(name, kind, _): &(&'static str, &'static str, &str)| {
+            let seqs = match self {
+                Source::Repository(_) if matches!(name, "again-task" | "again-math") => vec![],
+                Source::Repository(c) => build(name, c, n, tok),
+                Source::Written(texts) => texts.twice(name, tok),
+            };
+            Scenario { name, kind, seqs }
+        };
+        let mut all: Vec<Scenario> = PREDICTED.iter().map(of).collect();
+        all.iter_mut().for_each(|s| s.seqs.retain(|q| q.prompt < q.tokens.len() && !q.prediction.is_empty()));
         all.retain(|s| !s.seqs.is_empty());
         all
     }
@@ -778,7 +833,7 @@ pub fn traffic<'a>(of: &[&'a Scenario], n: usize, budget: usize) -> Vec<Request<
         for s in of {
             // A stride that shares no factor with the number of sequences goes through all of them.
             let q = &s.seqs[i * 7_919 % s.seqs.len()];
-            out.push(Request { tokens: &q.tokens[..q.tokens.len().min(q.prompt.saturating_add(budget))], prompt_tokens: q.prompt });
+            out.push(Request::new(q.cut(budget), q.prompt));
         }
     }
     out
