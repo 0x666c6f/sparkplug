@@ -1395,7 +1395,8 @@ async fn a56_a_failure_or_a_client_that_leaves_ends_every_choice() {
     answer.abort();
     assert!(rig.source.cancelled(3).await && rig.source.cancelled(4).await);
     let m = rig.metrics().await;
-    assert!(m.contains("sparkplug_requests_total{outcome=\"failed\"} 2\n") && m.contains("sparkplug_requests_total{outcome=\"cancelled\"} 1\n"), "{m}");
+    // A drain is no fault, whether it ends a choice or does not begin one.
+    assert!(m.contains("sparkplug_requests_total{outcome=\"failed\"} 1\n") && m.contains("sparkplug_requests_total{outcome=\"cancelled\"} 2\n"), "{m}");
 }
 
 /// Stop strings, budgets and log-probabilities are each choice's own.

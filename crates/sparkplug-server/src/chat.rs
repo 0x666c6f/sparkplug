@@ -710,12 +710,13 @@ impl Run {
                 Ok(self.end(i, Some(reason)))
             }
             Some(Event::Failed(e)) => {
-                let error = match e {
-                    EngineError::Device(m) => ApiError::device_fault(m),
-                    EngineError::Stopped => ApiError::shutting_down(),
-                    other => ApiError::internal(other.to_string()),
+                let (outcome, error) = match e {
+                    EngineError::Device(m) => (Outcome::Failed, ApiError::device_fault(m)),
+                    // No fault: it drains, and does not take a further choice.
+                    EngineError::Stopped => (Outcome::Cancelled, ApiError::shutting_down()),
+                    other => (Outcome::Failed, ApiError::internal(other.to_string())),
                 };
-                Err(self.fail(Outcome::Failed, error))
+                Err(self.fail(outcome, error))
             }
             // Every request the engine takes ends with an event; one it failed misses it only if its
             // reader was a channel's length behind.
