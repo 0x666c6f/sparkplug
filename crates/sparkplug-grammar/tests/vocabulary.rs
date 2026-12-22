@@ -221,6 +221,7 @@ fn forced_text_is_the_only_text_there_is() {
             assert!(state.advance(&[*rng.pick(&next)]));
         }
     }
+    println!("{forced} bytes were forced");
     assert!(forced > 10_000, "{forced} bytes were forced");
 }
 

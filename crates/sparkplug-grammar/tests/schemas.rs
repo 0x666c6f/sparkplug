@@ -442,5 +442,10 @@ fn a_union_of_many_types_is_judged_like_a_small_one() {
             taken += accepted as usize;
         }
         assert!((50..350).contains(&taken), "{taken} of 400 accepted");
+
+        // A type is one alternative of a level, however many of those around it may contain it.
+        let deep = [r#"{"parts": ["#.repeat(60), r#"{"kind": "k3"}"#.into(), r#"], "kind": "k79"}"#.repeat(60)].concat();
+        assert!(accepts(&GrammarState::new(&grammar), deep.as_bytes()));
+        assert!(!accepts(&GrammarState::new(&grammar), deep.replacen("k3", "k80", 1).as_bytes()));
     }
 }

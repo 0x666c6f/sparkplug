@@ -118,6 +118,7 @@ fn a_state_is_what_its_text_makes_it_whatever_happened_before() {
             assert_eq!(view(&mut state), view(&mut fresh));
         }
     }
+    println!("{rollbacks} rollbacks, {commits} commits, {forks} forks");
     assert!(rollbacks > 300 && commits > 300 && forks > 300, "{rollbacks} rollbacks, {commits} commits, {forks} forks");
 }
 
@@ -379,6 +380,7 @@ fn the_mask_of_a_row_is_that_of_a_decoder_that_went_there() {
             assert!(session.commit(&committed[committed.len() - 1..]));
         }
     }
+    println!("{live_rows} of {rows_seen} rows follow the grammar");
     assert!(live_rows > 3000 && live_rows < rows_seen - 500, "{live_rows} of {rows_seen} rows follow the grammar");
 }
 

@@ -60,6 +60,7 @@ fn a_text_is_accepted_if_and_only_if_its_value_conforms() {
             }
         }
     }
+    println!("{accepted} texts accepted, {refused} refused");
     assert!(accepted > 20_000 && refused > 20_000, "accepted {accepted}, refused {refused}");
 }
 
@@ -388,5 +389,6 @@ fn whatever_the_grammar_allows_ends_in_a_conforming_value() {
             }
         }
     }
+    println!("{walks} texts written by the grammar, {stuck} that could not be ended");
     assert!(walks > 8000 && stuck < walks / 50, "{walks} walks, {stuck} stuck");
 }
