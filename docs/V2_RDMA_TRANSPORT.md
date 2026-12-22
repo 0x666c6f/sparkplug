@@ -60,6 +60,7 @@ processes on one machine. The crate still depends on `libc` alone and links neit
 | `src/verbs/mock.rs` (feature `rdma`) | `Net`: a verbs provider inside the process |
 | `tests/verbs_layout.rs` (feature `rdma`) | 241 `_Static_assert`s against the installed header, and a check that a wrong number fails |
 | `tests/rdma_mock.rs` (feature `rdma`) | 26 tests of the data plane, two ranks on mock adapters |
+| `tests/fixture_step.rs` | the decode step of the engine's tiny fixture on two ranks: over the mock fabric, over TCP in threads and in two processes, and with the feature `rdma` over the data plane on mock adapters ([V2_TP2_NOTES.md](V2_TP2_NOTES.md) §4.5) |
 | `src/bench.rs` | `Case`, `Pattern`, `run`, `Summary`: the measurement, over any `Transport` |
 | `src/histogram.rs` | `Histogram`: the samples of a run of any length in 114 KiB |
 | `src/bin/sparkplug-tp-bench.rs` | the binary: one command for two processes, or `--listen` / `--connect` for two machines |
@@ -313,7 +314,10 @@ per mailbox   send area      [ descriptor line ][ payload, padded to a line ]
 - The descriptor holds the sequence number and the number of FP32 values.
 - For the step graph's 222 mailboxes (111 exchange points, two banks) and the default deployment the window
   is 62.9 MB: 0.13% more than the plan accounts for, which counts no descriptors `[MEASURED:
-  "the_window_of_the_step_graph_has_the_size_the_plan_accounts_for"]`.
+  "the_window_of_the_step_graph_has_the_size_the_plan_accounts_for"]`. That is with the exchanges as ADR-009
+  first had them. A step that rounds like the engine carries two sums behind every latent MoE
+  ([V2_TP2_NOTES.md](V2_TP2_NOTES.md) §4.5), and the plan then accounts for 86.4 MB, or 88.3 MB when all eight
+  slots draft. The capacity of a mailbox is a number in `RdmaOptions`; no code depends on it.
 
 **Sending** is three steps in the sender's own memory: payload, descriptor, then the doorbell with `Release`.
 A kernel's epilogue does the same with `st.release.sys` and needs no call into the library `[MEASURED:
@@ -397,7 +401,7 @@ the peer's goodbye for a loss.
 - that a flag written by the adapter becomes visible to a CPU's `Acquire` load and to a GPU's `ld.acquire.sys`
   after its payload (ADR-009, grill question 3). The mock's writes are ordered by construction;
 - that a completion comes before, or after, the data is visible at the far side: the mock has no such gap;
-- registration of 62.9 MB under the machine's limit on locked memory, and of the same pages with CUDA;
+- registration of up to 88 MB under the machine's limit on locked memory, and of the same pages with CUDA;
 - the firmware's reading of the timeouts, congestion, PCIe limits, and every latency and rate.
 
 ### 3.6 First steps with a cable
@@ -568,8 +572,9 @@ cluster that the busy process was on `[MEASURED]`:
 So the fast path exists in blocking mode, and in these runs most exchanges missed it. The regime belongs to
 the connection, not to the size: in an earlier check (before the last change to the abort path, which the
 receive path does not touch), each of three blocking configurations ran three times at 262,144 B. In each,
-two runs had p50 30.8–35.5 µs and the third 88.4–102.1 µs. One blocking case of 147,456 B had p50 96.4 µs where the others had 19–23 µs. Whether the cause is
-the receive window, the acknowledgements, or the wake-ups of `MSG_WAITALL` is not investigated.
+two runs had p50 30.8–35.5 µs and the third 88.4–102.1 µs. One blocking case of 147,456 B had p50 96.4 µs where
+the others had 19–23 µs. Whether the cause is the receive window, the acknowledgements, or the wake-ups of
+`MSG_WAITALL` is not investigated.
 
 **The software path of the RDMA data plane.** On mock adapters a write is two memory copies, so what is left at
 4 B is the code of `RdmaTransport` around it. Ping-pong of 4 B, one way at p50, both ranks in one process, pinned
@@ -615,12 +620,12 @@ to CPUs 16–19 on a machine with a load average of 21 `[MEASURED-CPU: 2026-12-2
 - **The link model.** ADR-009 gives the RDMA link with its proxy 8.7 µs one way plus 3.0 µs of rail time
   for a 36,864 B write: 11.7 µs `[ESTIMATE from ADR-009's ASSUMPTIONS]`. Loopback TCP, with no adapter, no
   wire and no PCIe, takes 6.8 µs one way for that message. A TCP fallback across the cable adds the adapter,
-  the wire and the far kernel to that. Whether it stays under ADR-009's break-even of 76.2 µs per exchange is
-  unmeasured: it needs Spark B.
+  the wire and the far kernel to that. Whether it stays under ADR-009's break-even, a base time of 72 to 114 µs
+  for the message and its flag, is unmeasured: it needs Spark B.
 - **Not G-T1.** For scale only: on loopback, block receive meets G-T1's numbers (median 10.3 µs ≤ 15,
-  p99.9 13.5 µs ≤ 40), and polling receive meets the median but not the tail. The gate asks for a one-shot all-reduce **over RDMA, inside a CUDA Graph, between two
-  Sparks**, with a GPU at each end. None of those took part here, and a host TCP path adds host round trips
-  that ADR-009's design avoids.
+  p99.9 13.5 µs ≤ 40), and polling receive meets the median but not the tail. The gate asks for a one-shot
+  all-reduce **over RDMA, inside a CUDA Graph, between two Sparks**, with a GPU at each end. None of those took
+  part here, and a host TCP path adds host round trips that ADR-009's design avoids.
 - **Payload rate.** One loopback direction carries 73–75 Gb/s at 1 MiB and 43–44 Gb/s at 4 MiB. A 4 MiB
   frame is larger than the largest send buffer that `tcp_wmem` allows; that this causes the drop is not
   verified. The mock, two copies in sequence by two threads, carries 58–61 Gb/s at these sizes. Large
@@ -636,6 +641,7 @@ to CPUs 16–19 on a machine with a load average of 21 `[MEASURED-CPU: 2026-12-2
 | `src/bench.rs` | 4 | the summary, the values, both patterns on the mock, a wrong echo is an error that names the fault |
 | `src/histogram.rs` | 5 | the buckets partition the range; percentiles against sorted samples of three distributions; a run in parts; 10⁹ samples |
 | `src/verbs/*`, `tests/verbs_layout.rs` (feature `rdma`) | 15 | sizes, offsets and constants against the header; discovery over a fake sysfs tree; models, rates and the choice of the GID; agreement with the provider probe; the window's areas, its size against the plan, a message through it, a child that does not inherit it; the names and ends of rails; the proxy gives its core back |
+| `tests/fixture_step.rs` | 8 | the engine's decode step on two ranks, 80 generations of 256 tokens over the mock fabric and four of them over TCP, between two processes and over the data plane on mock adapters, posted by the caller and by the proxy: every bit of one rank, and the engine's tokens |
 | `tests/rdma_mock.rs` (feature `rdma`) | 26 | messages of every size on every mailbox, both ways of posting; the protocol checks; the collectives bit for bit; thousands of rounds of one exchange point; a message packet by packet; overwritten and overtaken messages; peek against a writer that does not wait; reuse of a send area; aborts, a cut cable, a lost peer, a goodbye; the fallback of the toy session; two rails; a kernel's use of the window; every refusal at start; MTU and GID; all 222 mailboxes in flight |
 
 Repeated runs with no failure `[MEASURED]`, each a test binary run on its own while other workers loaded the
@@ -646,7 +652,8 @@ machine. Of the TCP transport, 2026-12-21, load average 3–4:
 - 20 runs of `bench_binary`.
 
 Of the RDMA data plane, 2026-12-22: 162 runs of `rdma_mock`, three at a time, one of the three squeezed onto two
-A725 cores. The first runs under that load found the `close` bug of §3.5; the 162 are of the code after it.
+A725 cores. The first runs under that load found the `close` bug of §3.5; the 162 are of the code after it. And 7
+runs of `fixture_step` with the feature `rdma`, in the same way, at a load average of 40 to 47.
 
 Two bugs of the TCP transport were found while its tests were written, and fixed before the first commit:
 
