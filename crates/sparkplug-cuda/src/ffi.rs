@@ -1,5 +1,5 @@
-//! The 30 functions of `include/sparkplug_cuda.h` (16 runtime + 14 launchers), and the one of
-//! `include/sparkplug_s2.h`.
+//! CUDA runtime and kernel entry points from `include/sparkplug_cuda.h`,
+//! including the EAGLE-3 specializations, and the scale packer from `include/sparkplug_s2.h`.
 #![allow(non_camel_case_types)]
 use std::ffi::{c_char, c_void};
 
@@ -49,6 +49,8 @@ unsafe extern "C" {
     pub fn spk_rt_s2_pack(rt: *mut SpkRt, experts: *const SpkWeight, image: *mut c_void, install: u32, out: *mut SpkS2Stats) -> SpkStatus;
 
     pub fn spk_k_embed_gather(rt: *mut SpkRt, a: *const SpkEmbedGatherArgs) -> SpkStatus;
+    pub fn spk_k_eagle3_tap(rt: *mut SpkRt, a: *const SpkResidNormArgs) -> SpkStatus;
+    pub fn spk_k_eagle3_fuse(rt: *mut SpkRt, a: *const SpkLinearArgs) -> SpkStatus;
     pub fn spk_k_resid_norm(rt: *mut SpkRt, a: *const SpkResidNormArgs) -> SpkStatus;
     pub fn spk_k_linear_decode(rt: *mut SpkRt, a: *const SpkLinearArgs) -> SpkStatus;
     pub fn spk_k_linear_prefill(rt: *mut SpkRt, a: *const SpkLinearArgs) -> SpkStatus;

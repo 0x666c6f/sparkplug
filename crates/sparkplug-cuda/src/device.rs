@@ -196,6 +196,9 @@ impl Device {
         let s = unsafe {
             match *call {
                 KernelCall::EmbedGather(a) => ffi::spk_k_embed_gather(rt, a),
+                // Keep capture/replay on the ordinary owned K02/K03/K04 calls.
+                KernelCall::ResidNorm(a) if a.ops & SPK_RN_TAP != 0 => ffi::spk_k_eagle3_tap(rt, a),
+                KernelCall::LinearDecode(a) | KernelCall::LinearPrefill(a) if a.epilogue == SPK_EPI_ADD_ROUNDED_BF16 => ffi::spk_k_eagle3_fuse(rt, a),
                 KernelCall::ResidNorm(a) => ffi::spk_k_resid_norm(rt, a),
                 KernelCall::LinearDecode(a) => ffi::spk_k_linear_decode(rt, a),
                 KernelCall::LinearPrefill(a) => ffi::spk_k_linear_prefill(rt, a),
