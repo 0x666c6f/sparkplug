@@ -13,8 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use sparkplug_core::backend::{SpkSlotView, SpkStepCtl};
+use sparkplug_core::backend::{Backend, SpkSlotView, SpkStepCtl, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
+use sparkplug_core::engine::resolve_runtime_profile;
 use sparkplug_core::ids::ArchId;
+use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::speculation::{program_rows, Operands};
 use sparkplug_core::state::MAX_PASS_CHECKPOINTS;
 use sparkplug_core::telemetry::MemInfo;
 use sparkplug_core::{Limits, ModelArch};
@@ -128,6 +131,8 @@ struct Model {
     id: ArchId,
     arch: Arc<dyn ModelArch>,
     max_context: u32,
+    /// The entries and the rows of a step program at most, on the backend that `serve` would take.
+    step: (u32, u32),
 }
 
 impl Model {
@@ -135,8 +140,17 @@ impl Model {
         let id = model::declared_arch(path)?;
         let opts = OpenOptions { verify_payload: a.verify_payload, ..OpenOptions::default() };
         let (store, _) = MmapStore::prepare(path, &opts)?;
-        let (arch, _, _, max_context) = model::architecture(&store, &a.engine)?;
-        Ok(Model { path: path.into(), store, id, arch, max_context })
+        let (arch, router, profile, max_context) = model::architecture(&store, &a.engine)?;
+        let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|e| Fail::usage(e.to_string()))?.resolved;
+        let (entries, rows) = match model::choose_backend(&a.engine, id) {
+            BackendChoice::Reference => {
+                let backend = ReferenceBackend::new();
+                (backend.caps().step_entries, backend.max_program_rows())
+            }
+            _ => (SPK_MAX_ENTRIES, SPK_STEP_ROWS),
+        };
+        let step = (entries.min(arch.max_step_entries()), program_rows(profile, rows, Operands::One));
+        Ok(Model { path: path.into(), store, id, arch, max_context, step })
     }
 
     /// The mapped bytes of the weights.
@@ -402,8 +416,11 @@ impl Plan {
         let kv = geometry.kv_layers as u64 * max_context as u64 * (geometry.kv_row_bytes + geometry.index_key_bytes) as u64;
         // The records of the budget, those a prefill pass writes, and the empty one.
         let records = (a.checkpoint_budget / record).max(4) + MAX_PASS_CHECKPOINTS as u64 + 1;
-        let limits = Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows: 1 + spec.max_k as u32, max_context };
-        let control = (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (a.max_prefill_rows as u64 + 1) * 4 + 16;
+        let (entries, max_program_rows) = m.step;
+        let entries = a.engine.step_batch.min(entries).clamp(1, a.max_concurrency.min(slots).max(1));
+        let limits =
+            Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows: 1 + spec.max_k as u32, max_step_entries: entries, max_program_rows, max_context };
+        let control = entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (a.max_prefill_rows as u64 + 1) * 4 + 16;
         Plan {
             weights: m.store.artifact().payload_span(),
             slots: slots as u64 * (kv + geometry.ring_entries.max(1) as u64 * record),
@@ -631,8 +648,10 @@ mod tests {
         for flags in [
             &["--max-context", "4096"][..],
             &["--max-context", "64", "--max-concurrency", "1", "--checkpoint-budget", "0"],
-            &["--max-context", "1000", "--slots", "3", "--max-prefill-rows", "100", "--checkpoint-budget", "1MiB"],
+            &["--max-context", "1000", "--slots", "3", "--step-batch", "2", "--max-prefill-rows", "100", "--checkpoint-budget", "1MiB"],
             &["--max-concurrency", "16", "--checkpoint-budget", "64MiB"],
+            &["--mtp-k", "7", "--max-context", "1024"],
+            &["--mtp-k", "7", "--max-context", "1024", "--max-concurrency", "16", "--step-batch", "16", "--max-prefill-rows", "64"],
         ] {
             let (a, m) = tiny(dir.path(), flags);
             let slots = a.slots.unwrap_or(a.max_concurrency);
@@ -648,6 +667,7 @@ mod tests {
                 max_context,
                 max_prefill_rows: a.max_prefill_rows,
                 max_concurrency: a.max_concurrency,
+                step_batch: a.engine.step_batch,
                 head: HeadConfig { draft_screen: false, ..Default::default() },
                 router,
                 ..Default::default()
