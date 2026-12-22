@@ -59,7 +59,7 @@ impl Server {
         self.more += &format!("{line}\n");
     }
 
-    /// The first and the last span of a request, which come with `feat/w7-live`. The first one is written by a
+    /// The first and the last span of a request, which the live page needs. The first one is written by a
     /// handler, and so is the last one of a request that never ran.
     fn came(&mut self, request: u64, at: u64) {
         self.noted(request, at);
