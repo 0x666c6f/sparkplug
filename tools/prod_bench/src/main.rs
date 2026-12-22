@@ -11,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
 
-use prod_bench::decode::{self, DecodeConfig, PromptSet};
+use prod_bench::decode::{self, DecodeConfig, ExpectTokens, PromptSet};
 use prod_bench::gsm8k::{self, GsmConfig};
+use prod_bench::long::{self, LongConfig};
 use prod_bench::mock::{Flavor, MockConfig, MockServer};
 use prod_bench::needle::{self, NeedleConfig};
 use prod_bench::openai::{self, Target};
@@ -44,6 +45,8 @@ enum Command {
     Gsm8k(Gsm8kArgs),
     /// Needle at 32K: depths 0.1, 0.5 and 0.9 (gate G-A2).
     Needle(NeedleArgs),
+    /// Needle and decode in a context of 524,288 tokens (gate G-L512) or 131,072 (gate G-L128).
+    Long(LongArgs),
     /// Decode, a batch sweep, Needle and GSM8K in sequence, every result and a report in one directory.
     Suite(SuiteArgs),
     /// Render saved results as Markdown and judge their gates.
@@ -115,7 +118,8 @@ struct DecodeOpts {
     /// A prompt file instead of the bench prompt (with --prompts same).
     #[arg(long, value_name = "FILE")]
     prompt_file: Option<PathBuf>,
-    /// usage.prompt_tokens every stream must report; 0 turns the check off. Default: 5633 with the bench prompt.
+    /// usage.prompt_tokens every stream must report; 0 turns the check off. Default: what its built-in prompt counts as
+    /// (the bench prompt: 5633).
     #[arg(long, value_name = "N")]
     expect_prompt_tokens: Option<u64>,
     /// Do not scrape /metrics around each pass (no MTP acceptance, no mode tag).
@@ -184,6 +188,26 @@ struct NeedleArgs {
     target: TargetArgs,
     #[arg(long, default_value_t = 256)]
     max_tokens: u64,
+    #[command(flatten)]
+    outputs: Outputs,
+}
+
+#[derive(Args)]
+struct LongArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    /// The context to fill, 131072 or 524288 tokens. The server must allow it (sparkplug serve --max-context).
+    #[arg(long, default_value_t = 524_288, value_name = "TOKENS")]
+    context: u64,
+    /// Decode passes of 256 tokens on the same archives, after the three questions.
+    #[arg(long, default_value_t = 3)]
+    decode_passes: usize,
+    /// Leave `ignore_eos` out of the decode passes (for a server that rejects unknown fields).
+    #[arg(long)]
+    no_ignore_eos: bool,
+    /// Do not scrape /metrics around the decode passes.
+    #[arg(long)]
+    no_metrics: bool,
     #[command(flatten)]
     outputs: Outputs,
 }
@@ -286,6 +310,11 @@ struct MockArgs {
     no_ignore_eos: bool,
     #[arg(long, default_value_t = 64)]
     natural_tokens: u64,
+    /// What the server says it runs at once, and the context it says it takes.
+    #[arg(long, default_value_t = 16)]
+    max_concurrency: u64,
+    #[arg(long, default_value_t = 524_288)]
+    max_model_len: u64,
     #[arg(long, env = "PROD_BENCH_MOCK_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 }
@@ -407,14 +436,13 @@ fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConf
         Some(f) => Some((std::fs::read_to_string(f).map_err(|e| usage(format!("--prompt-file {}: {e}", f.display())))?, format!("file:{}", f.display()))),
         None => None,
     };
-    let builtin_same = prompts == PromptSet::Same && prompt_text.is_none();
     if prompt_text.is_some() && prompts == PromptSet::Suite {
         return Err(usage("--prompt-file goes with --prompts same"));
     }
-    let expect_prompt_tokens = match o.expect_prompt_tokens {
-        Some(0) => None,
-        Some(n) => Some(n),
-        None => builtin_same.then_some(prompts::BENCH_PROMPT_TOKENS),
+    let expect_tokens = match o.expect_prompt_tokens {
+        Some(0) => ExpectTokens::Unchecked,
+        Some(n) => ExpectTokens::Exactly(n),
+        None => ExpectTokens::Protocol,
     };
     Ok(DecodeConfig {
         concurrency,
@@ -426,7 +454,7 @@ fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConf
         ignore_eos: !o.no_ignore_eos,
         prompts,
         prompt_text,
-        expect_prompt_tokens,
+        expect_tokens,
         extra_body: extra,
         scrape_metrics: !o.no_metrics,
     })
@@ -538,6 +566,27 @@ fn run(cli: Cli) -> Result<u8> {
             let e = run_needle(&t, &label(&a.target, &t), &cfg);
             emit(&[e], &a.outputs)
         }
+        Command::Long(a) => {
+            let windows = prompts::LONG.map(|l| l.window);
+            let Some(long) = prompts::LONG.iter().find(|l| l.window == a.context) else {
+                return Err(usage(format!("--context {}: one of {windows:?}", a.context)));
+            };
+            let cfg = LongConfig {
+                long,
+                decode_passes: a.decode_passes,
+                ignore_eos: !a.no_ignore_eos,
+                extra_body: extra_body(&a.target)?,
+                scrape_metrics: !a.no_metrics,
+            };
+            let t = connect(&a.target)?;
+            if let Some(max) = t.entry["max_model_len"].as_u64().filter(|max| *max < long.window) {
+                return Err(usage(format!("--context {}: the server takes {max} tokens (sparkplug serve --max-context {})", long.window, long.window)));
+            }
+            let (started, t0) = (now_unix(), Instant::now());
+            let results = long::run(&t, &cfg, &mut log);
+            let e = report::envelope("long", &label(&a.target, &t), t.describe(), cfg.json(), results, started, t0.elapsed().as_secs_f64());
+            emit(&[e], &a.outputs)
+        }
         Command::Suite(a) => {
             let extra = extra_body(&a.target)?;
             let cfg = decode_config(&a.opts, extra.clone())?;
@@ -547,7 +596,7 @@ fn run(cli: Cli) -> Result<u8> {
                 temperatures: vec![0.0],
                 prompts: PromptSet::Suite,
                 prompt_text: None,
-                expect_prompt_tokens: None,
+                expect_tokens: ExpectTokens::Protocol,
                 ..cfg.clone()
             };
             let skip_batch = a.skip_batch || (cfg.prompts == PromptSet::Suite && !a.skip_decode);
@@ -641,6 +690,8 @@ fn run(cli: Cli) -> Result<u8> {
                 tokens_per_chunk: a.tokens_per_chunk,
                 honor_ignore_eos: !a.no_ignore_eos,
                 natural_tokens: a.natural_tokens,
+                max_concurrency: a.max_concurrency,
+                max_model_len: a.max_model_len,
                 api_key: a.api_key,
                 ..MockConfig::default()
             };

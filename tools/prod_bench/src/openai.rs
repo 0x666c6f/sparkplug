@@ -290,10 +290,10 @@ pub fn delta_has_text(delta: &Value) -> bool {
         || delta["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
 }
 
-/// The generated text of a delta: its reasoning, under whichever name (some servers send both), then its content.
-pub fn delta_text(delta: &Value) -> String {
+/// The generated text of a delta: its reasoning, under whichever name (some servers send both), and its content.
+pub fn delta_text(delta: &Value) -> (&str, &str) {
     let reasoning = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()).or(delta["reasoning"].as_str());
-    [reasoning, delta["content"].as_str()].into_iter().flatten().collect()
+    (reasoning.unwrap_or_default(), delta["content"].as_str().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -376,8 +376,8 @@ mod tests {
         assert!(delta_has_text(&json!({"reasoning": "Let me"})));
         assert!(delta_has_text(&json!({"reasoning_content": "Let me"})));
         assert!(delta_has_text(&json!({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]})));
-        assert_eq!(delta_text(&json!({"reasoning": "abc", "reasoning_content": "abc"})), "abc", "a server that sends both is read once");
-        assert_eq!(delta_text(&json!({"reasoning": "ab", "content": "é!"})), "abé!");
-        assert_eq!(delta_text(&json!({"role": "assistant"})), "");
+        assert_eq!(delta_text(&json!({"reasoning": "abc", "reasoning_content": "abc"})), ("abc", ""), "a server that sends both is read once");
+        assert_eq!(delta_text(&json!({"reasoning": "ab", "content": "é!"})), ("ab", "é!"));
+        assert_eq!(delta_text(&json!({"role": "assistant"})), ("", ""));
     }
 }

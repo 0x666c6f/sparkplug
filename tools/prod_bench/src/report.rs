@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::gsm8k::{self, Paired};
+use crate::long;
 use crate::prompts;
 use crate::stats::{self, Difference, Dist};
 
@@ -35,8 +36,6 @@ pub const GATE_RECIPE: &str = "w25-int4-mxfp8";
 /// against the baseline's rates in the study's table. The baseline was never measured at c16: until
 /// it is, sixteen streams must reach what it gave eight.
 pub const G_B: [(&str, usize, f64); 3] = [("G-B4", 4, 180.69), ("G-B8", 8, 237.96), ("G-B16", 16, 237.96)];
-/// Below the shortest suite prompt as the study's server counted it (prompt 0: 4,961 tokens).
-pub const G_B_MIN_PROMPT_TOKENS: u64 = 4_800;
 pub const G_A2_CASES: usize = 3;
 /// A server that counts fewer prompt tokens did not read a 32K context (the study's counted 31,729 and 31,730).
 pub const G_A2_MIN_PROMPT_TOKENS: u64 = 31_000;
@@ -79,7 +78,7 @@ pub struct Gate {
 }
 
 impl Gate {
-    fn new(id: &'static str, criterion: impl Into<String>, value: impl Into<String>, verdict: Verdict, reason: Option<String>) -> Gate {
+    pub(crate) fn new(id: &'static str, criterion: impl Into<String>, value: impl Into<String>, verdict: Verdict, reason: Option<String>) -> Gate {
         Gate { id, criterion: criterion.into(), value: value.into(), verdict, reason }
     }
 
@@ -106,6 +105,7 @@ pub fn gates(e: &Value) -> Vec<Gate> {
         Some("decode") => decode_gates(e),
         Some("gsm8k") => gsm8k_gates(e),
         Some("needle") => needle_gates(e),
+        Some("long") => long::gates(e),
         _ => vec![],
     }
 }
@@ -119,7 +119,7 @@ fn find_setting(e: &Value, c: usize, temperature: f64) -> Option<&Value> {
 }
 
 /// Why a result's server is not what the gates are defined on. Only sparkplug says what it runs.
-fn off_model(e: &Value) -> Option<String> {
+pub(crate) fn off_model(e: &Value) -> Option<String> {
     let t = &e["target"];
     if t["server"] != "sparkplug" {
         return None;
@@ -163,7 +163,7 @@ fn off_mode(e: &Value, setting: &Value) -> Option<String> {
 /// `--extra-body` fields that change what a request measures. Harmless are a per-request K (checked
 /// on its own), a floor on the tokens of a stream that must emit all of them anyway (`streams`),
 /// sampling fields at temperature 0, and at any temperature the values sparkplug applies by default.
-fn off_fields(e: &Value, temperature: f64, streams: bool) -> Option<String> {
+pub(crate) fn off_fields(e: &Value, temperature: f64, streams: bool) -> Option<String> {
     let extra = e["config"]["extra_body"].as_object()?;
     let odd: Vec<String> = extra
         .iter()
@@ -247,11 +247,10 @@ fn decode_gates(e: &Value) -> Vec<Gate> {
 /// What keeps a setting from being the batch its gate is defined on.
 fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
     let mut why = vec![];
-    let tokens = setting["summary"]["conformance"]["prompt_tokens"].as_array().into_iter().flatten().filter_map(Value::as_u64).min();
     if setting["prompts_blake3_16"] != json!(prompts::SUITE_BLAKE3_16[..c]) {
         why.push(format!("the gate is measured on suite prompts 0 to {}, one a stream; this run sent others", c - 1));
-    } else if let Some(n) = tokens.filter(|n| *n < G_B_MIN_PROMPT_TOKENS) {
-        why.push(format!("the server counted {n} tokens in a prompt of at least {G_B_MIN_PROMPT_TOKENS}"));
+    } else if setting["summary"]["conformance"]["prompt_tokens_ok"] != true {
+        why.push("the server is not known to have counted the prompts' own tokens".into());
     }
     if e["target"]["server"] == "sparkplug" {
         match e["target"]["x_sparkplug"]["max_concurrency"].as_u64() {
@@ -518,11 +517,11 @@ fn gsm8k_rows_envelope(p: &Path) -> Result<Value, String> {
 // ---------------------------------------------------------------------------------------------
 // Markdown.
 
-fn num(x: Option<f64>, decimals: usize) -> String {
+pub(crate) fn num(x: Option<f64>, decimals: usize) -> String {
     x.filter(|v| v.is_finite()).map_or("—".into(), |v| format!("{v:.decimals$}"))
 }
 
-fn pm(series: &Value, decimals: usize) -> String {
+pub(crate) fn pm(series: &Value, decimals: usize) -> String {
     match (series["mean"].as_f64(), series["sd"].as_f64()) {
         (Some(m), Some(sd)) => format!("{m:.decimals$} ± {sd:.decimals$}"),
         (Some(m), None) => format!("{m:.decimals$}"),
@@ -530,19 +529,19 @@ fn pm(series: &Value, decimals: usize) -> String {
     }
 }
 
-fn pct(x: Option<f64>) -> String {
+pub(crate) fn pct(x: Option<f64>) -> String {
     x.map_or("—".into(), |v| format!("{:.2} %", 100.0 * v))
 }
 
 /// Text that is safe in a Markdown table cell.
-fn cell(s: &str, max: usize) -> String {
+pub(crate) fn cell(s: &str, max: usize) -> String {
     let flat: String = s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
     let cut: String = flat.chars().take(max).collect();
     let cut = if flat.chars().count() > max { format!("{cut}…") } else { cut };
     cut.replace('|', "\\|")
 }
 
-fn target_line(e: &Value) -> String {
+pub(crate) fn target_line(e: &Value) -> String {
     let t = &e["target"];
     let mut s =
         format!("`{}` · model `{}` · server {}", t["url"].as_str().unwrap_or("?"), t["model"].as_str().unwrap_or("?"), t["server"].as_str().unwrap_or("?"));
@@ -771,6 +770,7 @@ pub fn markdown(results: &[Value]) -> String {
             Some("decode") => decode_markdown(e),
             Some("gsm8k") => gsm8k_markdown(e),
             Some("needle") => needle_markdown(e),
+            Some("long") => long::markdown(e),
             _ => continue,
         });
         md.push('\n');
@@ -798,11 +798,11 @@ fn of_kind<'a>(side: &'a [Value], kind: &str) -> Vec<&'a Value> {
     side.iter().filter(|e| e["kind"] == kind).collect()
 }
 
-fn values(series: &Value) -> Vec<f64> {
+pub(crate) fn values(series: &Value) -> Vec<f64> {
     series["values"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default()
 }
 
-fn diff_json(d: &Option<Difference>) -> Value {
+pub(crate) fn diff_json(d: &Option<Difference>) -> Value {
     match d {
         Some(d) => {
             json!({"control_mean": d.control_mean, "candidate_mean": d.candidate_mean, "diff": d.diff, "rel": d.rel, "se": d.se, "verdict": d.verdict.name()})
@@ -811,7 +811,7 @@ fn diff_json(d: &Option<Difference>) -> Value {
     }
 }
 
-fn diff_cells(d: &Option<Difference>) -> (String, String, String) {
+pub(crate) fn diff_cells(d: &Option<Difference>) -> (String, String, String) {
     match d {
         Some(d) => (format!("{:+.2} %", 100.0 * d.rel), format!("{:.2}", d.se), d.verdict.name().to_string()),
         None => ("—".into(), "—".into(), "needs ≥ 2 passes a side".into()),
@@ -961,6 +961,23 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         md.push('\n');
     }
 
+    // Long contexts, by window.
+    let mut longs = vec![];
+    for y in of_kind(candidate, "long") {
+        let Some(x) = of_kind(control, "long").into_iter().find(|x| x["config"]["window"] == y["config"]["window"]) else { continue };
+        if longs.is_empty() {
+            let _ = writeln!(md, "## Long contexts\n");
+            let _ = writeln!(md, "| tokens | answers control | candidate | first TTFT s ctl / cand | decode tok/s control | candidate | Δ | verdict |");
+            let _ = writeln!(md, "|---:|---|---|---:|---:|---:|---:|---|");
+        }
+        let (row, j) = long::comparison(x, y);
+        md.push_str(&row);
+        longs.push(j);
+    }
+    if !longs.is_empty() {
+        md.push('\n');
+    }
+
     let gates = all_gates(&judged);
     md.push_str(&gates_markdown(&gates).replace("## Gates", "## Gates of the candidate"));
     if !warnings.is_empty() {
@@ -973,7 +990,7 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         "tool": TOOL, "version": env!("CARGO_PKG_VERSION"), "git_sha": GIT_SHA, "kind": "comparison",
         "control": {"label": cl, "target": control.first().map(|e| e["target"].clone())},
         "candidate": {"label": dl, "target": candidate.first().map(|e| e["target"].clone())},
-        "decode": decode_rows, "gsm8k": gsm, "needle": needle,
+        "decode": decode_rows, "gsm8k": gsm, "needle": needle, "long": longs,
         "gates": gates.iter().map(Gate::json).collect::<Vec<_>>(), "warnings": warnings,
     });
     Comparison { json, markdown: md, gates }
@@ -1105,7 +1122,7 @@ mod tests {
             s["concurrency"] = json!(c);
             s["prompts_blake3_16"] = json!(prompts::SUITE_BLAKE3_16[..*c]);
             s["summary"]["tok_s_incl_ttft"] = json!({"values": [rate], "mean": rate, "sd": null});
-            s["summary"]["conformance"]["prompt_tokens"] = json!([4961, 5633]);
+            s["summary"]["conformance"]["prompt_tokens_ok"] = json!(true);
             s["summary"]["as_solo"] = json!({"streams": 6 * c, "differing": 0, "first": null});
             s
         });
@@ -1132,7 +1149,7 @@ mod tests {
         for (changed, value, reason) in [
             (c8("prompts_blake3_16"), json!(prompts::SUITE_BLAKE3_16[..7]), "suite prompts 0 to 7, one a stream; this run sent others"),
             (c8("prompts_blake3_16"), json!(vec![prompts::BENCH_PROMPT_BLAKE3_16; 8]), "this run sent others"),
-            (c8("summary/conformance/prompt_tokens"), json!([128, 5633]), "the server counted 128 tokens in a prompt"),
+            (c8("summary/conformance/prompt_tokens_ok"), Value::Null, "not known to have counted the prompts' own tokens"),
             (c8("summary/conformance/ok"), json!(false), "did not follow the protocol"),
             (c8("summary/drafts_per_step"), json!(0.0), "the server drafted 0.00 tokens a step"),
             (c8("summary/modes"), json!(["lossy"]), "in mode lossy"),

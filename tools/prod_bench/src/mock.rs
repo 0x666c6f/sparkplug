@@ -4,13 +4,13 @@
 //! counters and sparkplug's mode tag on `/metrics`, and `x_sparkplug` on `/v1/models`, in the
 //! dialect of sparkplug or of vLLM.
 //!
-//! A streamed answer depends on its prompt and nothing else, as greedy decoding does. Non-streaming
-//! replies have just enough of a brain for the quality runners: a GSM8K question is answered with
-//! `#### <its last integer>`, a Needle prompt with the identifier it hides.
+//! A streamed answer depends on its prompt and nothing else, as greedy decoding does. The mock has
+//! just enough of a brain for the quality runners: a GSM8K question is answered with
+//! `#### <its last integer>`, a Needle prompt with the identifier it asks for. A request that sets
+//! `ignore_eos` gets placeholder tokens whatever it asks. Its prefix cache never forgets a prompt.
 //!
 //! The mock says it runs the model `mock`, on which no gate is judged ([`crate::report`]): a dry
 //! run passes nothing. The tests give it the real model's name.
-use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -92,7 +92,7 @@ struct State {
     steps: AtomicU64,
     drafted: [AtomicU64; 2],
     accepted: [AtomicU64; 2],
-    seen_prompts: Mutex<HashSet<String>>,
+    seen_prompts: Mutex<Vec<String>>,
     bodies: Mutex<Vec<Value>>,
 }
 
@@ -279,17 +279,21 @@ fn prompt_text(body: &Value) -> String {
     body["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n")
 }
 
-/// Tokens of a prompt: the bench prompt's ratio, 5,633 tokens for its 13,892 characters.
+/// Tokens of a prompt: the real count of a protocol prompt, else the bench prompt's ratio of 5,633
+/// tokens to 13,892 characters.
 pub fn prompt_tokens(text: &str) -> u64 {
-    (text.chars().count() as f64 * 5633.0 / 13892.0).round() as u64
+    prompts::protocol_tokens(text).unwrap_or_else(|| (text.chars().count() as f64 * 5633.0 / 13892.0).round() as u64)
 }
 
 fn usage(cfg: &MockConfig, st: &State, prompt: &str, completion: u64) -> Value {
     let p = prompt_tokens(prompt);
-    let seen = !st.seen_prompts.lock().unwrap_or_else(|e| e.into_inner()).insert(prompt.to_string());
+    let mut seen = st.seen_prompts.lock().unwrap_or_else(|e| e.into_inner());
+    let common = |s: &String| s.bytes().zip(prompt.bytes()).take_while(|(a, b)| a == b).count();
+    let known = seen.iter().map(common).max().unwrap_or(0) as f64 / prompt.len().max(1) as f64;
+    seen.push(prompt.to_string());
     let details = match cfg.flavor {
-        // A prefix cache on a 64-token grid recomputes at least the last token.
-        Flavor::Sparkplug => json!({"cached_tokens": if seen { p.saturating_sub(1) } else { 0 }}),
+        // The last token is always computed.
+        Flavor::Sparkplug => json!({"cached_tokens": ((p as f64 * known) as u64).min(p.saturating_sub(1))}),
         Flavor::Vllm => Value::Null,
     };
     json!({"prompt_tokens": p, "completion_tokens": completion, "total_tokens": p + completion, "prompt_tokens_details": details})
@@ -303,7 +307,15 @@ fn sse(s: &mut TcpStream, event: &Value) -> io::Result<()> {
 
 fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::Result<()> {
     let max = body["max_tokens"].as_u64().or_else(|| body["max_completion_tokens"].as_u64()).unwrap_or(16);
-    let n = if body["ignore_eos"] == true && cfg.honor_ignore_eos { max } else { max.min(cfg.natural_tokens) };
+    let prompt = prompt_text(body);
+    // The tokens of an answer, if the prompt asks for one: a word each, the reasoning's first.
+    let words = |s: &str| s.split_inclusive(' ').map(String::from).collect::<Vec<_>>();
+    let reply = answer(cfg, &prompt).filter(|_| body["ignore_eos"] != true).map(|(r, c)| (words(&r), words(&c)));
+    let n = match &reply {
+        Some((r, c)) => max.min((r.len() + c.len()) as u64),
+        None if body["ignore_eos"] == true && cfg.honor_ignore_eos => max,
+        None => max.min(cfg.natural_tokens),
+    };
     let finish = if n == max { "length" } else { "stop" };
     let reasoning_field = match cfg.flavor {
         Flavor::Sparkplug => "reasoning",
@@ -314,15 +326,19 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::
     sse(s, &chunk(json!({"role": "assistant", "content": ""}), None))?;
     std::thread::sleep(Duration::from_millis(cfg.first_token_ms));
     let per = cfg.tokens_per_chunk.max(1);
-    let prompt = prompt_text(body);
     let tag = prompts::fingerprint(&prompt)[..4].to_string();
     let mut sent = 0u64;
     while sent < n {
-        // The first chunk is the prefill's one token; later chunks carry `per` tokens.
-        let k = if sent == 0 { 1 } else { per.min(n - sent) };
+        // The first chunk is the prefill's one token; later chunks carry `per` tokens, of one kind.
+        let reasoning = reply.as_ref().map_or(cfg.reasoning_tokens, |(r, _)| r.len() as u64);
+        let k = if sent == 0 { 1 } else { per.min(n - sent).min(if sent < reasoning { reasoning - sent } else { u64::MAX }) };
         let mixed = cfg.mixes_streams && sent > n / 2 && st.in_flight.load(Ordering::SeqCst) > 1;
-        let text: String = (sent..sent + k).map(|i| format!(" {tag}{}{i}", if mixed { '!' } else { '.' })).collect();
-        let field = if sent < cfg.reasoning_tokens { reasoning_field } else { "content" };
+        let token = |i: u64| match &reply {
+            Some((r, c)) => r.iter().chain(c).nth(i as usize).cloned().unwrap_or_default(),
+            None => format!(" {tag}{}{i}", if mixed { '!' } else { '.' }),
+        };
+        let text: String = (sent..sent + k).map(token).collect();
+        let field = if sent < reasoning { reasoning_field } else { "content" };
         sse(s, &chunk(json!({ field: text }), None))?;
         if sent > 0 {
             st.steps.fetch_add(1, Ordering::SeqCst);
@@ -347,8 +363,23 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::
     s.flush()
 }
 
-/// What precedes the code in a Needle prompt's hidden sentence.
-const NEEDLE_PHRASE: &str = "archival identifier for project Willow is ";
+/// The identifier a Needle prompt asks for: its last line names the project, one of its rows has the code.
+fn needle_code(prompt: &str) -> Option<String> {
+    let (ask, _) = prompts::NEEDLE_QUESTION.split_once(prompts::LONG_PROJECTS[0])?;
+    let project = prompt.lines().last()?.strip_prefix(ask)?.strip_suffix('.')?;
+    let sentence = format!("archival identifier for project {project} is ");
+    let at = prompt.find(&sentence)? + sentence.len();
+    Some(prompt[at..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect())
+}
+
+/// The reasoning and the answer to a prompt that asks for something the mock knows.
+fn answer(cfg: &MockConfig, prompt: &str) -> Option<(String, String)> {
+    if let Some(q) = prompt.strip_prefix(INSTRUCTION) {
+        return Some(("Add it up.".into(), format!("Working.\n\n#### {}", last_integer(q).unwrap_or("0"))));
+    }
+    let code = needle_code(prompt)?;
+    Some(("Searching the rows.".into(), if cfg.chatty_needle { format!("The identifier is {code}.") } else { format!("{code}\n") }))
+}
 
 /// The last run of ASCII digits in a text.
 fn last_integer(text: &str) -> Option<&str> {
@@ -361,14 +392,7 @@ fn last_integer(text: &str) -> Option<&str> {
 fn complete(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::Result<()> {
     let prompt = prompt_text(body);
     let max = body["max_tokens"].as_u64().unwrap_or(16);
-    let (reasoning, content) = if let Some(q) = prompt.strip_prefix(INSTRUCTION) {
-        ("Add it up.".to_string(), format!("Working.\n\n#### {}", last_integer(q).unwrap_or("0")))
-    } else if let Some(at) = prompt.find(NEEDLE_PHRASE) {
-        let code: String = prompt[at + NEEDLE_PHRASE.len()..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-        ("Searching the rows.".to_string(), if cfg.chatty_needle { format!("The identifier is {code}.") } else { format!("{code}\n") })
-    } else {
-        (String::new(), "A mock reply.".to_string())
-    };
+    let (reasoning, content) = answer(cfg, &prompt).unwrap_or_else(|| (String::new(), "A mock reply.".into()));
     let completion = (reasoning.split_whitespace().count() + content.split_whitespace().count()) as u64;
     let mut message = json!({"role": "assistant", "content": content});
     let field = match cfg.flavor {

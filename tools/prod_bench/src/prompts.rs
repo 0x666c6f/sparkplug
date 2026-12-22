@@ -47,10 +47,15 @@ pub const SUITE_BLAKE3_16: [&str; SUITE_PROMPTS] = [
     "81a939c55dc87649",
 ];
 
+/// The `usage.prompt_tokens` a server that renders them as the study's did must report: counted with
+/// the checkpoint's tokenizer and template, which also give the 5,633 tokens the study measured for
+/// prompt 2 and the 31,729 and 31,730 it measured for the Needle prompts.
+pub const SUITE_PROMPT_TOKENS: [u64; SUITE_PROMPTS] = [4973, 5295, 5633, 5954, 6272, 6626, 6932, 7254, 4972, 5293, 5632, 5953, 6269, 6626, 6933, 7258];
+
 /// The suite prompt that is the bench prompt.
 pub const BENCH_PROMPT_INDEX: usize = 2;
 /// Its `usage.prompt_tokens` on the study's server (NemoChonk-Nano, Tekken v15, `mistral_common` 2.0.0rc1).
-pub const BENCH_PROMPT_TOKENS: u64 = 5633;
+pub const BENCH_PROMPT_TOKENS: u64 = SUITE_PROMPT_TOKENS[BENCH_PROMPT_INDEX];
 /// Its [`fingerprint`]. The gates compare a result's prompt with this constant, not with what the
 /// build at hand generates, so that a change of the generator cannot move a gate unnoticed.
 pub const BENCH_PROMPT_BLAKE3_16: &str = "06ea69f672cd1121";
@@ -118,6 +123,7 @@ pub const NEEDLE_DEPTHS: [f64; 3] = [0.1, 0.5, 0.9];
 pub const NEEDLE_CODES: [&str; 3] = ["b124f029ac77", "319acb94ff18", "e88b231d90ac"];
 /// The fingerprints of the three prompts, pinned as [`BENCH_PROMPT_BLAKE3_16`] is.
 pub const NEEDLE_BLAKE3_16: [&str; 3] = ["dd3d9ff2d2ea746c", "8885d6fccf2a4a3f", "732b4ceeafcbf5ab"];
+pub const NEEDLE_PROMPT_TOKENS: [u64; 3] = [31_729, 31_730, 31_730];
 /// The question at the end of every Needle prompt.
 pub const NEEDLE_QUESTION: &str = "Return only the archival identifier for project Willow.";
 
@@ -144,6 +150,63 @@ pub fn needle_case(i: usize) -> NeedleCase {
     rows.insert(position, format!("The archival identifier for project Willow is {code}."));
     let text = format!("Read these delivery archives.\n{}\n{NEEDLE_QUESTION}", rows.join("\n"));
     NeedleCase { depth, code, position, rows: rows.len(), text }
+}
+
+/// The projects whose identifiers a long context hides, at the depths and with the codes of the Needle cases.
+pub const LONG_PROJECTS: [&str; 3] = ["Willow", "Aspen", "Linden"];
+
+/// Delivery archives of `rows` rows with three needles in them, up to and including the last line
+/// break. Every prompt over them is this text and one more line, so a server with a prefix cache
+/// prefills them once. The shipments are no suite prompt's: nothing measured before warms them.
+pub fn long_context(rows: usize) -> String {
+    let mut lines: Vec<String> = (0..rows).map(|j| row(SUITE_PROMPTS, j)).collect();
+    // From the deepest, so that no insertion moves the place of the next.
+    for i in (0..NEEDLE_DEPTHS.len()).rev() {
+        let at = (rows as f64 * NEEDLE_DEPTHS[i]).round_ties_even() as usize;
+        lines.insert(at, format!("The archival identifier for project {} is {}.", LONG_PROJECTS[i], NEEDLE_CODES[i]));
+    }
+    format!("Read these delivery archives.\n{}\n", lines.join("\n"))
+}
+
+/// The last lines of a long context's prompts: a question for each project, then the bench prompt's
+/// task, for a decode at that length.
+pub fn long_endings() -> [String; 4] {
+    let ask = |project: &str| NEEDLE_QUESTION.replace(LONG_PROJECTS[0], project);
+    [ask(LONG_PROJECTS[0]), ask(LONG_PROJECTS[1]), ask(LONG_PROJECTS[2]), TASKS[BENCH_PROMPT_INDEX].1.to_string()]
+}
+
+/// A context window and the archives that fill it but for 1,024 tokens.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Long {
+    pub gate: &'static str,
+    pub window: u64,
+    pub rows: usize,
+    /// The fingerprint and the tokens of each prompt, in the order of [`long_endings`].
+    pub prompts: [(&'static str, u64); 4],
+}
+
+/// sparkplug's default context, and the longest one either server takes.
+pub const LONG: [Long; 2] = [
+    Long {
+        gate: "G-L128",
+        window: 131_072,
+        rows: 2387,
+        prompts: [("235f84301d8e2f18", 130_015), ("be52565795dcbc76", 130_015), ("f7f304932f6b7152", 130_014), ("9a937cff0b198e35", 130_028)],
+    },
+    Long {
+        gate: "G-L512",
+        window: 524_288,
+        rows: 9610,
+        prompts: [("377b06cba0c3bf1d", 523_208), ("e0c1b3afcba549cf", 523_208), ("986eef16fe914b00", 523_207), ("d27d584e6710cd9f", 523_221)],
+    },
+];
+
+/// The `usage.prompt_tokens` of the study's server for a prompt of the protocol.
+pub fn protocol_tokens(text: &str) -> Option<u64> {
+    let fp = fingerprint(text);
+    let suite = SUITE_BLAKE3_16.into_iter().zip(SUITE_PROMPT_TOKENS);
+    let needles = NEEDLE_BLAKE3_16.into_iter().zip(NEEDLE_PROMPT_TOKENS);
+    suite.chain(needles).chain(LONG.iter().flat_map(|l| l.prompts)).find(|(pin, _)| *pin == fp).map(|(_, tokens)| tokens)
 }
 
 /// The first 16 hex digits of a text's BLAKE3, the fingerprint `sparkplug bench` also prints:
@@ -211,6 +274,26 @@ mod tests {
             assert!(c.text.contains(&format!("project Willow is {}.", c.code)));
             assert!(c.text.ends_with(NEEDLE_QUESTION));
         }
+    }
+
+    #[test]
+    fn long_contexts_are_pinned() {
+        // Bytes, characters and FNV of the archives, computed by Python's `json.dumps` over the same formulas.
+        let pins = [(326_720, 321_354, 0xb65c_7b62_3922_ca3d), (1_317_774, 1_296_177, 0x526c_56e0_c2e4_be5a)];
+        for (l, (bytes, chars, fnv)) in LONG.iter().zip(pins) {
+            let archives = long_context(l.rows);
+            assert_eq!((archives.len(), archives.chars().count(), fnv1a64(archives.as_bytes())), (bytes, chars, fnv), "{}", l.gate);
+            for (ending, (pin, tokens)) in long_endings().iter().zip(l.prompts) {
+                let prompt = format!("{archives}{ending}");
+                assert_eq!((fingerprint(&prompt).as_str(), protocol_tokens(&prompt)), (pin, Some(tokens)), "{} … {ending}", l.gate);
+                assert!(tokens + 1024 <= l.window, "room for the answer");
+            }
+            for (project, code) in LONG_PROJECTS.iter().zip(NEEDLE_CODES) {
+                assert_eq!(archives.matches(&format!("\nThe archival identifier for project {project} is {code}.\n")).count(), 1);
+            }
+        }
+        assert_eq!(long_endings()[0], NEEDLE_QUESTION);
+        assert_eq!((protocol_tokens(&bench_prompt()), protocol_tokens("hi")), (Some(BENCH_PROMPT_TOKENS), None));
     }
 
     #[test]

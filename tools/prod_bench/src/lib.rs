@@ -7,6 +7,7 @@
 //!   G-D2); or c4/c8/c16 with a prompt of its own for each stream (G-B4, G-B8, G-B16, G-X2).
 //! - [`gsm8k`]: GSM8K-300 with the baseline harness's prompt, extraction and paired McNemar (G-Q1).
 //! - [`needle`]: Needle at 32K, three depths (G-A2).
+//! - [`long`]: Needle and decode in a context of 131,072 or 524,288 tokens (G-L128, G-L512).
 //! - [`report`]: JSON envelopes, Markdown, gates, and the comparison of a candidate with a control.
 //! - [`mock`]: a CPU-only stand-in server for the tests and for dry runs.
 //!
@@ -14,6 +15,7 @@
 pub mod decode;
 pub mod gsm8k;
 pub mod http;
+pub mod long;
 pub mod mock;
 pub mod needle;
 pub mod openai;

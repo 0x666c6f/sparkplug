@@ -258,7 +258,7 @@ fn vllm_dialect_suite_prompts_and_extra_fields() {
     let sum = &e["results"]["settings"][0]["summary"];
     assert_eq!(sum["conformance"]["ok"], true, "{sum}");
     assert!(sum["conformance"]["min_cached_ratio"].is_null(), "vLLM reports no cached tokens here: {sum}");
-    assert!(sum["conformance"]["prompt_tokens_ok"].is_null(), "no expected length off the bench prompt");
+    assert_eq!((&sum["conformance"]["prompt_tokens_ok"], &sum["conformance"]["prompt_tokens"]), (&json!(true), &json!([4973, 5295])));
     // 16 tokens: 1, then 7 chunks of 2 and one of 1; vLLM's counters sum both draft positions.
     assert!((sum["acceptance"].as_f64().unwrap() - 7.0 / 16.0).abs() < 1e-9, "{sum}");
     assert_eq!((sum["drafts_per_step"].as_f64(), &sum["modes"]), (Some(2.0), &json!([])), "vLLM says which K it runs in its counters only");
@@ -500,6 +500,52 @@ fn needle_passes_on_the_bare_identifier_only() {
     let o = run(&["needle", "--url", &chatty.url(), "--gate"]);
     assert_eq!(code(&o), 8, "{}", stderr(&o));
     assert!(stderr(&o).contains("G-A2 fail: 0 / 3"), "{}", stderr(&o));
+}
+
+#[test]
+fn a_long_context_is_prefilled_once_and_asked_three_times() {
+    let long = |cfg: MockConfig, more: &[&str]| {
+        let m = MockServer::start(MockConfig { max_model_len: 524_288, tokens_per_chunk: 3, ..cfg }, 0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("long.json");
+        let o = run(&[&["long", "--url", &m.url(), "--out", path(&out), "--gate"], more].concat());
+        (code(&o), read_json(&out), stderr(&o), stdout(&o), m.bodies())
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let (code, e, err, out, bodies) = long(quick(), &[]);
+            assert_eq!(code, 0, "{err}");
+            assert_eq!((&e["gates"][0]["id"], &e["gates"][0]["verdict"]), (&json!("G-L512"), &json!("pass")));
+            let cases = e["results"]["cases"].as_array().unwrap();
+            assert_eq!(cases.iter().map(|c| c["answer"].as_str().unwrap().trim()).collect::<Vec<_>>(), prompts::NEEDLE_CODES);
+            assert_eq!((&cases[0]["prompt_tokens"], &cases[0]["cached_tokens"]), (&json!(523_208), &json!(0)), "the first question is the cold one");
+            assert!(cases[1]["cached_tokens"].as_u64().unwrap() > 523_000, "the archives are prefilled once: {}", cases[1]);
+            let decode = &e["results"]["decode"]["summary"];
+            assert_eq!(
+                (&decode["warm_passes"], &decode["conformance"]["ok"], &decode["conformance"]["prompt_tokens"]),
+                (&json!(3), &json!(true), &json!([523_221]))
+            );
+            assert!(out.contains("## Long context — 524288 tokens") && out.contains("Decode on the same archives: "), "{out}");
+            let archives = prompts::long_context(9610);
+            assert!(bodies.iter().all(|b| b["messages"][0]["content"].as_str().unwrap().starts_with(&archives)));
+            let sent: Vec<_> =
+                bodies.iter().map(|b| (b["max_tokens"].as_u64().unwrap(), b["ignore_eos"].is_null(), b["temperature"].as_f64().unwrap())).collect();
+            assert_eq!(sent, [vec![(1024, true, 0.0); 3], vec![(256, false, 0.0); 3]].concat());
+        });
+        s.spawn(|| {
+            let (code, e, err, ..) = long(MockConfig { chatty_needle: true, ..quick() }, &["--context", "131072", "--decode-passes", "0"]);
+            assert_eq!(code, 8, "{err}");
+            assert_eq!((&e["gates"][0]["id"], &e["gates"][0]["value"]), (&json!("G-L128"), &json!("0 / 3")));
+            assert!(e["results"]["decode"].is_null());
+        });
+        s.spawn(|| {
+            let m = MockServer::start(quick(), 0).unwrap();
+            let o = run(&["long", "--url", &m.url()]);
+            assert_eq!((code(&o), m.requests()), (2, 0), "a window the server does not take is refused before minutes of prefill");
+            assert!(stderr(&o).contains("the server takes 131072 tokens (sparkplug serve --max-context 524288)"), "{}", stderr(&o));
+            assert_eq!(code(&run(&["long", "--url", &m.url(), "--context", "65536"])), 2);
+        });
+    });
 }
 
 #[test]

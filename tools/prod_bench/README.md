@@ -14,6 +14,8 @@ results carry the gates of [SPEC §10](../../docs/SPEC.md) and [those it doesn't
 - **GSM8K-300**: the baseline harness's prompt and answer extraction, per-item rows in its schema,
   exact McNemar test against the baseline's per-item results (gate G-Q1).
 - **Needle at 32K**: three depths, exact-match answers (gate G-A2).
+- **Long contexts**: Needle, cold prefill and decode in 131,072 or 524,288 tokens (gates G-L128 and
+  G-L512).
 - **Report and compare**: JSON and Markdown, and the study's win/parity/regression verdicts.
 
 It is standalone: it doesn't depend on any sparkplug crate and never touches a GPU. It builds in
@@ -65,11 +67,12 @@ prod-bench compare --baseline results/vllm-w25v3 --candidate results/sparkplug \
 | `decode` | the decode sweep; `--out FILE.json`, `--out-md FILE.md`. With `--prompts suite`, the [batch sweep](#batches) |
 | `gsm8k` | GSM8K; `--dataset`, `--gsm8k-baseline`, `--out-jsonl` (per-item rows as they finish) |
 | `needle` | Needle at 32K |
-| `suite` | decode, the batch sweep, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `batch.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-batch`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag. `--batch-concurrency 4,8` leaves out c16 |
+| `long` | [Needle and decode in a long context](#long-contexts): `--context 524288` (the default) or `131072`, `--decode-passes` |
+| `suite` | decode, the batch sweep, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `batch.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-batch`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag. `--batch-concurrency 4,8` leaves out c16. `long` isn't part of it: it needs a server with a larger context |
 | `report PATHS…` | renders saved results (files or directories) as Markdown and judges their gates |
 | `compare --baseline PATHS… --candidate PATHS…` | candidate against control: decode verdicts, paired GSM8K, Needle, the candidate's gates |
 | `prompt` | prints the bench prompt (`--suite N`, `--needle N`; `--info` for size and BLAKE3) |
-| `mock-serve` | the CPU-only mock server (`--flavor sparkplug\|vllm`, timing flags) |
+| `mock-serve` | the CPU-only mock server (`--flavor sparkplug\|vllm`, timing flags, the limits it announces) |
 
 Options shared by every runner:
 
@@ -133,9 +136,9 @@ A setting reports the mean ± sample SD of its warm passes. TTFT, ITL and TPOT p
 every warm pass. Percentiles interpolate linearly, as numpy's default does.
 
 **Conformance.** A setting is *ok* only if every warm stream emitted exactly `max_tokens` tokens
-and, with the bench prompt, reported 5,633 prompt tokens. Otherwise the report marks it **not
+and reported its prompt's own number of tokens: 5,633 for the bench prompt. Otherwise the report marks it **not
 comparable** and no gate is judged on it. `--expect-prompt-tokens N` changes the expected count,
-and 0 turns the check off. `--prompt-file` replaces the bench prompt.
+and 0 turns the check off. `--prompt-file` replaces the bench prompt, and its tokens aren't checked.
 
 ### Batches
 
@@ -221,20 +224,41 @@ The study's construction, rebuilt byte for byte:
 
 The study measured 31,729 to 31,730 prompt tokens per case and passed 3 / 3.
 
+## Long contexts
+
+`prod-bench long` fills a context of 524,288 tokens but for 1,024, against a server that takes one
+(`sparkplug serve --max-context 524288`); `--context 131072` does the same at sparkplug's default.
+
+- **Archives.** 9,610 delivery rows (2,387 for 131,072 tokens) that no other prompt contains, with
+  the identifiers of projects Willow, Aspen and Linden after 10 %, 50 % and 90 % of them.
+- **Questions.** "Return only the archival identifier for project …", once for each project:
+  streamed, temperature 0, `max_tokens 1024`. The stripped content must equal the code.
+- **Decode.** Then 3 passes of 256 tokens on the same archives, with the bench prompt's task as the
+  last line. Decode tok/s, acceptance and TTFT are measured as in the decode protocol.
+- **One text, not three.** A cold prefill of 524,288 tokens takes minutes. The first question pays
+  for it: its TTFT is the cold prefill. The later requests find the archives in the prefix cache, if
+  the server keeps one that long, and the report shows how many tokens it found.
+
+The prompts are pinned by fingerprint and by token count (523,208 for the first question). The counts
+come from the checkpoint's own tokenizer and template, which also reproduce every count the study
+measured. A server that takes a shorter context is refused before the first request. The first request
+that fails ends the run and fails the gate.
+
 ## Gates
 
 | gate | criterion | judged only when |
 |---|---|---|
 | G-D1 | c1, T = 0: tok/s incl. TTFT, mean of 5 warm passes of 256 tokens ≥ 110 | the run followed the decode protocol to the letter (below) on the bench prompt, BLAKE3 `06ea69f672cd1121`, counted as 5,633 tokens |
 | G-D2 | the same at T = 0.6, ≥ 79.74 | as G-D1, with `--temperatures` including 0.6 |
-| G-B4, G-B8 | c4 and c8 on suite prompts, T = 0: aggregate tok/s incl. TTFT, mean of 5 warm passes ≥ 180.69 and ≥ 237.96, the baseline's historical rates | the run followed the decode protocol on suite prompts 0 to c − 1, by fingerprint, each counted as 4,800 tokens or more, and a sparkplug server runs at least c sequences at once |
+| G-B4, G-B8 | c4 and c8 on suite prompts, T = 0: aggregate tok/s incl. TTFT, mean of 5 warm passes ≥ 180.69 and ≥ 237.96, the baseline's historical rates | the run followed the decode protocol on suite prompts 0 to c − 1, by fingerprint, each counted as its own number of tokens, and a sparkplug server runs at least c sequences at once |
 | G-B16 | the same at c16, ≥ 237.96. Provisional: the baseline was never measured at c16, so its c8 rate stands in | as G-B4 |
 | G-X2 | c4, c8 and c16, T = 0: every stream, warm-up included, emits the text its prompt gets alone | all three batches qualify for their own gate. Only sparkplug servers: the baseline rounds differently in a batch and claims nothing |
 | G-Q1 | GSM8K-300: ≥ 285 correct and exact McNemar p ≥ 0.05 against the baseline's per-item rows | 300 items at concurrency 1, `max_tokens 1024`, paired with a baseline over the same items of which no request failed, and which isn't itself a sparkplug server. A request the candidate fails fails the gate, and so does a count below 285 without any pairing. |
 | G-A2 | Needle at 32K: 3 / 3 | the study's three prompts, by fingerprint, each counted as 31,000 tokens or more; `max_tokens 256`, T = 0. A failed request fails the gate. |
+| G-L128, G-L512 | a context of 131,072 or 524,288 tokens: the three identifiers, 3 / 3, and no failed request. Provisional: the baseline was never asked at these lengths. TTFT and decode tok/s are reported, not gated (SPEC §4.6) | the pinned prompts, each counted as its own number of tokens |
 
-G-D1, G-D2, G-Q1 and G-A2 are SPEC §10's. G-B4, G-B8, G-B16 and G-X2 are this harness's own: the
-specification has no gate above one stream yet.
+G-D1, G-D2, G-Q1 and G-A2 are SPEC §10's. The others are this harness's own: the specification has no
+gate yet above one stream or above 32K tokens.
 
 A gate that cannot be judged says why. With `--gate` the command exits 4 if any gate wasn't
 judged (or none applies) and 8 if one failed.
@@ -279,7 +303,7 @@ of about 0.8–1.3 %. Gains under 2 % need more passes (`--warm-passes 10 --seed
 Every result is a JSON envelope with these fields:
 
 - `tool`, `version`, `git_sha`: prod-bench's own revision;
-- `kind`: `decode`, `gsm8k` or `needle`;
+- `kind`: `decode`, `gsm8k`, `needle` or `long`;
 - `label`, `started_unix`, `elapsed_s`;
 - `target`: URL, model, server kind, `max_model_len`, `mtp_k`, sparkplug's `x_sparkplug` and
   `sparkplug_build_info`. Never the key.
