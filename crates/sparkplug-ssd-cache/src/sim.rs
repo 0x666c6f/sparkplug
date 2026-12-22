@@ -11,7 +11,7 @@
 //! A [`Fault`] makes one chosen operation fail instead of happening: a write or a flush, but also a
 //! read, an open, a stat or a listing. Those only look, so they are no crash points. After a flush that
 //! failed, everybody still reads what was written, and no later flush brings it to the drive: Linux takes
-//! such pages for written.
+//! such pages for written. Only direct I/O shows what the drive has.
 //!
 //! Direct handles check what `O_DIRECT` demands (block-aligned offset, length and buffer), so the
 //! simulation also catches I/O the real drive would refuse.
@@ -94,6 +94,9 @@ struct FileObj {
     /// The blocks that a flush that failed has left in memory only. They get to the drive when somebody writes
     /// them once more.
     stranded: BTreeSet<usize>,
+    /// The blocks written since the last flush: the drive may be at any of them when the power goes, also at one
+    /// that says the same as before.
+    written: BTreeSet<usize>,
     modified: u64,
 }
 
@@ -113,6 +116,7 @@ impl FileObj {
             }
         }
         self.durable = flushed;
+        self.written.clear();
     }
 
     fn allocated(&self) -> u64 {
@@ -184,6 +188,7 @@ struct Inner {
     faults: Vec<Fault>,
     capacity: Option<u64>,
     punch_supported: bool,
+    direct_supported: bool,
     clock: u64,
 }
 
@@ -242,7 +247,7 @@ impl CrashImage {
                 Unsynced::Noise(seed) => tear(f, &mut Rng::new(seed ^ (id as u64) << 32), true),
             };
             let alloc = content.chunks(B).map(|b| b.iter().any(|&x| x != 0)).collect();
-            files.push(FileObj { durable: content.clone(), data: content, alloc, stranded: BTreeSet::new(), modified: f.modified });
+            files.push(FileObj { durable: content.clone(), data: content, alloc, stranded: BTreeSet::new(), written: BTreeSet::new(), modified: f.modified });
         }
         let tree = Tree { files, durable_names: names.clone(), names, dirs: self.tree.dirs.clone(), journal: vec![] };
         SimFs::from_tree(tree)
@@ -287,7 +292,7 @@ fn tear(f: &FileObj, rng: &mut Rng, noise: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     for i in 0..len.div_ceil(B) {
         let (o, n) = (block(old, i), block(new, i));
-        let pick = if o == n {
+        let pick = if o == n && !(noise && f.written.contains(&i)) {
             o
         } else {
             match rng.below(if noise { 3 } else { 2 }) {
@@ -346,6 +351,7 @@ impl SimFs {
             faults: vec![],
             capacity: None,
             punch_supported: true,
+            direct_supported: true,
             clock: 1,
         };
         SimFs { inner: Arc::new(Mutex::new(inner)) }
@@ -432,6 +438,11 @@ impl SimFs {
         self.inner.lock().unwrap().punch_supported = yes;
     }
 
+    /// Whether there is direct I/O. Without it every handle is a buffered one, and nobody can tell what the drive has.
+    pub fn set_direct_supported(&self, yes: bool) {
+        self.inner.lock().unwrap().direct_supported = yes;
+    }
+
     /// The current bytes of a file (tests corrupt and inspect files through this and [`SimFs::overwrite`]).
     pub fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
         let g = self.inner.lock().unwrap();
@@ -447,6 +458,7 @@ impl SimFs {
         f.durable = bytes.clone();
         f.data = bytes;
         f.stranded.clear();
+        f.written.clear();
     }
 
     /// Storage occupied by every file under `dir`.
@@ -568,7 +580,7 @@ impl Vfs for SimFs {
                 g.begin(OpKind::Create, path)?;
                 let id = g.tree.files.len();
                 let modified = g.clock;
-                g.tree.files.push(FileObj { data: vec![], durable: vec![], alloc: vec![], stranded: BTreeSet::new(), modified });
+                g.tree.files.push(FileObj { data: vec![], durable: vec![], alloc: vec![], stranded: BTreeSet::new(), written: BTreeSet::new(), modified });
                 g.tree.names.insert(path.to_path_buf(), id);
                 g.tree.journal.push(DirOp::Create(path.to_path_buf(), id));
                 id
@@ -577,7 +589,19 @@ impl Vfs for SimFs {
         };
         let handle = g.next_handle;
         g.next_handle += 1;
-        Ok(Arc::new(SimFile { fs: self.inner.clone(), id, handle, direct: opts.direct, writable: opts.write }))
+        let direct = opts.direct && g.direct_supported;
+        Ok(Arc::new(SimFile { fs: self.inner.clone(), id, handle, direct, writable: opts.write }))
+    }
+
+    fn on_drive(&self, path: &Path, offset: u64, bytes: &[u8]) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.look(OpKind::Read, |_| path.to_path_buf()).is_err() || !g.direct_supported {
+            return false;
+        }
+        let Some(&id) = g.tree.names.get(path) else { return false };
+        let f = &g.tree.files[id];
+        let there = |at: usize| if f.stranded.contains(&(at / B)) { f.durable.get(at) } else { f.data.get(at) };
+        bytes.iter().enumerate().all(|(i, byte)| there(offset as usize + i) == Some(byte))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -691,6 +715,7 @@ impl VFile for SimFile {
             f.data[start..done].copy_from_slice(&data[..done - start]);
             f.allocate(start / B..done.div_ceil(B));
             f.stranded.retain(|i| !(start / B..done.div_ceil(B)).contains(i));
+            f.written.extend(start / B..done.div_ceil(B));
             f.modified = clock;
         }
         match full {
@@ -1000,6 +1025,51 @@ mod tests {
         f.write_at(3 * BLOCK, &[4; B]).unwrap();
         f.sync_data().unwrap();
         assert_eq!(on_the_drive(&next), [(1, 1), (3, 2), (0, 0), (4, 4)]);
+    }
+
+    #[test]
+    fn direct_io_shows_what_the_drive_has() {
+        let (fs, dir) = fs_with_dir();
+        let path = dir.join("m");
+        let f = fs.open(&path, OpenOpts::CREATE).unwrap();
+        f.write_at(0, &[1; B + 10]).unwrap();
+        f.sync_data().unwrap();
+        f.write_at(BLOCK, &[2; B]).unwrap();
+        let has = |offset: u64, bytes: &[u8]| fs.on_drive(&path, offset, bytes);
+        assert!(has(BLOCK, &[2; B]), "whoever asks has it written first");
+        fs.inject(Fault { kind: OpKind::Sync, path_contains: "m".into(), nth: 0, error: io::ErrorKind::Other });
+        assert!(f.sync_data().is_err());
+        assert_eq!(fs.read_file(&path).unwrap()[B..], [2; B]);
+        assert_eq!((has(BLOCK, &[2; B]), has(BLOCK, &[1; 10]), has(0, &[1; B])), (false, true, true));
+        f.write_at(BLOCK, &[2; B]).unwrap();
+        assert_eq!((has(BLOCK, &[2; B]), has(BLOCK, &[2; B + 1])), (true, false));
+        assert!(!fs.on_drive(&dir.join("another"), 0, &[1]));
+        // Nobody can tell when the read fails, nor without direct I/O.
+        fs.inject(Fault { kind: OpKind::Read, path_contains: "m".into(), nth: 0, error: io::ErrorKind::Other });
+        assert_eq!((has(0, &[1; B]), has(0, &[1; B])), (false, true));
+        fs.set_direct_supported(false);
+        assert!(!has(0, &[1; B]));
+        assert!(!fs.open(&path, OpenOpts::READ.direct(true)).unwrap().is_direct());
+    }
+
+    /// The drive does not look at what it writes: a block that says the same as before is lost like any other.
+    #[test]
+    fn a_block_that_is_written_again_is_at_risk_until_the_next_flush() {
+        let (fs, dir) = fs_with_dir();
+        let path = dir.join("m");
+        let f = fs.open(&path, OpenOpts::CREATE).unwrap();
+        f.write_at(0, &[1; 2 * B]).unwrap();
+        f.sync_data().unwrap();
+        let lost = || {
+            let after = |seed| fs.image().materialize(Unsynced::Noise(seed), DirOps::Kept).read_file(&path).unwrap();
+            [0, 1].map(|i| (0..50).any(|seed| after(seed)[i * B..][..B] != [1; B]))
+        };
+        assert_eq!(lost(), [false, false]);
+        f.write_at(BLOCK, &[1; B]).unwrap();
+        assert_eq!(lost(), [false, true]);
+        assert_eq!(fs.image().materialize(Unsynced::Torn(1), DirOps::Kept).read_file(&path).unwrap(), [1; 2 * B], "half of it is as good as all");
+        f.sync_data().unwrap();
+        assert_eq!(lost(), [false, false]);
     }
 
     #[test]

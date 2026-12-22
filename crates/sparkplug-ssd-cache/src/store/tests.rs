@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::*;
 use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE, TMP_SUFFIX};
 use crate::key::{chain, key_of};
-use crate::sim::{DirOps, Fault, OpKind, SimFs, Unsynced};
+use crate::sim::{CrashImage, DirOps, Fault, OpKind, SimFs, Unsynced};
 use crate::testing::{audit, exact, fill_node, prompt, restore, spill, Collected};
 use crate::vfs::{OpenOpts, Vfs};
 use crate::NamespaceBuilder;
@@ -1445,8 +1445,9 @@ fn what_an_open_on_a_full_filesystem_goes_on_with_is_on_the_drive_first() {
     let (rig, config) = left_full(Left::Whole);
     let (image, seeds) = (rig.sim.image(), 1..10);
     let there = |cache: &SsdPrefixCache| seeds.clone().map(|seed| restored(cache, &path(seed, 4))).collect::<Vec<_>>();
-    let goes_on = |sim: SimFs, state: String| {
-        let rig = Rig { sim, ..Rig::new() };
+    let goes_on_with = |image: &CrashImage, direct: bool, state: &str| {
+        let rig = Rig { sim: SimFs::resume(image), ..Rig::new() };
+        rig.sim.set_direct_supported(direct);
         rig.sim.fill();
         // It gives up older restore points at once, and more for the new one.
         let config = SsdCacheConfig { min_free_bytes: 64 << 10, ..config.clone() };
@@ -1467,13 +1468,18 @@ fn what_an_open_on_a_full_filesystem_goes_on_with_is_on_the_drive_first() {
         assert_eq!((there(&cache)[8], cache.stats().write_errors), (Some(32), 0), "{state}");
         (report.generation, saved)
     };
+    let goes_on = |image: &CrashImage, state: String| {
+        let outcome = goes_on_with(image, true, &state);
+        assert_eq!(goes_on_with(image, false, &format!("{state}, no direct I/O")), outcome, "{state}");
+        outcome
+    };
     let mut outcomes = vec![];
     for op in 0.. {
         let rig = Rig { sim: SimFs::resume(&image), ..Rig::new() };
         rig.sim.crash_at(op);
         drop(rig.try_open(config.clone()));
         let Some(cut) = rig.sim.crash_image() else { break };
-        outcomes.push(goes_on(SimFs::resume(&cut), format!("the open before was killed before operation {op} ({:?})", cut.interrupted)));
+        outcomes.push(goes_on(&cut, format!("the open before was killed before operation {op} ({:?})", cut.interrupted)));
     }
     // Between the removal of the old manifest and the reservation for the new one there is a moment with neither, and
     // then nothing can be recorded. Everything else goes on.
@@ -1488,8 +1494,40 @@ fn what_an_open_on_a_full_filesystem_goes_on_with_is_on_the_drive_first() {
         }
         assert!(cache.stats().writes_disabled);
         drop(cache);
-        assert_eq!(goes_on(SimFs::resume(&rig.sim.image()), format!("flush {nth} of the manifest failed")), (2, true));
+        assert_eq!(goes_on(&rig.sim.image(), format!("flush {nth} of the manifest failed")), (2, true));
     }
+}
+
+/// The last frame may be a restore point that somebody was told is saved. If the drive has it, an open on a full
+/// filesystem does not write it again: a drive can lose the block that it is writing when the power goes.
+#[test]
+fn an_open_on_a_full_filesystem_leaves_alone_what_is_safe() {
+    let rig = Rig::new();
+    let config = SsdCacheConfig { manifest_slack_bytes: 1 << 20, ..cfg(1 << 20) };
+    let (cache, _) = rig.open(config.clone());
+    spill(&cache, &path(1, 4), &[32]);
+    // Killed here: a stop would write one more, with the order of use.
+    let image = rig.sim.image();
+    drop(cache);
+    let mut cuts = vec![];
+    for op in 0.. {
+        let rig = Rig { sim: SimFs::resume(&image), ..Rig::new() };
+        rig.sim.fill();
+        rig.sim.crash_at(op);
+        let opened = rig.try_open(config.clone()).map(|(_, report)| report.generation);
+        let Some(cut) = rig.sim.crash_image() else {
+            assert_eq!(opened.unwrap(), 1, "it goes on with the manifest that is there");
+            break;
+        };
+        for seed in 0..20 {
+            let rig = Rig { sim: cut.materialize(Unsynced::Noise(seed), DirOps::Kept), ..Rig::new() };
+            let (cache, _) = rig.open(config.clone());
+            assert_eq!(restored(&cache, &path(1, 4)), Some(32), "a power cut before operation {op} of the open ({:?})", cut.interrupted);
+        }
+        cuts.extend(cut.interrupted);
+    }
+    let last = manifest_file_name(1);
+    assert!(cuts.iter().any(|(kind, path)| *kind == OpKind::Sync && path.ends_with(&last)), "{cuts:?}");
 }
 
 /// The manifest of a server from before it held storage, on a filesystem that is full: a deletion cannot be recorded.

@@ -7,7 +7,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
+use crate::format::{align_up, BLOCK};
+use crate::vfs::{AlignedBuf, DirEntry, OpenOpts, VFile, Vfs};
 
 /// The operating system's filesystem.
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,6 +69,27 @@ impl Vfs for OsVfs {
             }
         }
         Ok(Arc::new(OsFile { file: open_with(path, opts, false)?, direct: false }))
+    }
+
+    fn on_drive(&self, path: &Path, offset: u64, bytes: &[u8]) -> bool {
+        if cfg!(not(target_os = "linux")) {
+            return false;
+        }
+        let Ok(file) = open_with(path, OpenOpts::READ, true) else { return false };
+        let start = offset / BLOCK * BLOCK;
+        let mut buf = AlignedBuf::new((align_up(offset + bytes.len() as u64, BLOCK) - start) as usize);
+        let mut n = 0;
+        // Pages that wait to be written are written first. One whose write has failed waits no more: it is left out,
+        // and the read finds what the drive has instead, or reports the error of that write.
+        while n as u64 % BLOCK == 0 {
+            match file.read_at(&mut buf[n..], start + n as u64) {
+                Ok(0) => break,
+                // Less than a block is the end of the file.
+                Ok(got) => n += got,
+                Err(_) => return false,
+            }
+        }
+        buf[..n].get((offset - start) as usize..).is_some_and(|there| there.starts_with(bytes))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -204,8 +226,6 @@ impl VFile for OsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::BLOCK;
-    use crate::vfs::AlignedBuf;
 
     #[test]
     fn direct_files_round_trip_aligned_blocks_and_report_their_length() {
@@ -259,6 +279,37 @@ mod tests {
         assert!(r[40 * BLOCK as usize..].iter().all(|&b| b == 0xA5));
         // Punching the same range again is harmless.
         assert!(f.punch(8 * BLOCK, 32 * BLOCK).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_drive_is_asked_for_the_very_bytes() {
+        const B: usize = BLOCK as usize;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest");
+        let f = OsVfs.open(&path, OpenOpts::CREATE).unwrap();
+        let mut bytes: Vec<u8> = (0..3 * B + 100).map(|i| (i % 251) as u8).collect();
+        f.write_at(0, &bytes).unwrap();
+        f.sync_data().unwrap();
+        // Where there is no direct I/O the answer is always no.
+        let can_tell = open_with(&path, OpenOpts::READ, true).is_ok();
+        for (from, to) in [(0, bytes.len()), (B, 2 * B), (5, 15), (B - 3, 2 * B + 3), (3 * B, bytes.len()), (bytes.len() - 1, bytes.len())] {
+            assert_eq!(OsVfs.on_drive(&path, from as u64, &bytes[from..to]), can_tell, "{from}..{to}");
+            let mut others = bytes[from..to].to_vec();
+            *others.last_mut().unwrap() ^= 1;
+            assert!(!OsVfs.on_drive(&path, from as u64, &others), "{from}..{to}");
+        }
+        // The file ends where it ends, also in the middle of a block.
+        for past in [bytes.len(), 4 * B, 9 * B + 1] {
+            assert!(!OsVfs.on_drive(&path, past as u64, &[0]), "{past}");
+        }
+        bytes.push(0);
+        assert!(!OsVfs.on_drive(&path, 3 * BLOCK, &bytes[3 * B..]));
+        // What was written and not flushed gets there first.
+        bytes[B..2 * B].fill(7);
+        f.write_at(BLOCK, &bytes[B..2 * B]).unwrap();
+        assert_eq!(OsVfs.on_drive(&path, BLOCK, &bytes[B..2 * B]), can_tell);
+        assert!(!OsVfs.on_drive(&dir.path().join("another"), 0, &[1]));
     }
 
     #[test]

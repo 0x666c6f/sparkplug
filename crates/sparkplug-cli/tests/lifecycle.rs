@@ -699,8 +699,9 @@ fn a_directory_that_cannot_be_used_fails_the_start_with_exit_code_6() {
 }
 
 /// A drive that is full is nobody's mistake, and it may be so at any restart: a server that can save nothing serves
-/// all the same. A process that may write no byte to any file stands in for the drive, and is worse than one: there
-/// a file can still be written where it has storage, and the cache goes on (`store::tests` in sparkplug-ssd-cache).
+/// all the same, and what was saved before is still there for it. A process that may write no byte to any file stands
+/// in for the drive, and is worse than one: there a file can still be written where it has storage (`store::tests` in
+/// sparkplug-ssd-cache).
 #[test]
 fn a_full_drive_does_not_keep_a_server_from_starting() {
     let dir = tempfile::tempdir().unwrap();
@@ -721,12 +722,14 @@ fn a_full_drive_does_not_keep_a_server_from_starting() {
     let srv = Server::start(&["--ssd-cache", s(&used)]);
     let (answer, prompt, _) = chat(&srv, &text);
     stopped(srv);
-    for cache in [&used, &new] {
+    // A new directory takes a few blocks, so there the server goes on without the cache.
+    let (goes_on, without) = (("WARN", "going on with the manifest that is there"), ("ERROR", "no room: "));
+    for (cache, cached, off, (level, why)) in [(&used, prompt - 1, 0.0, goes_on), (&new, 0, 1.0, without)] {
         let srv = on_a_full_drive(cache);
-        assert_eq!(chat(&srv, &text), (answer.clone(), prompt, 0));
-        assert_eq!((ssd(&srv, "writes_disabled"), ssd(&srv, "budget_bytes")), (Some(1.0), Some((64u64 << 30) as f64)));
+        assert_eq!(chat(&srv, &text), (answer.clone(), prompt, cached));
+        assert_eq!((ssd(&srv, "writes_disabled"), ssd(&srv, "budget_bytes")), (Some(off), Some((64u64 << 30) as f64)));
         let log = stopped(srv);
-        assert!(log.contains("ERROR") && log.contains("no room: ") && log.contains(s(cache)), "{log}");
+        assert!(log.lines().any(|line| [level, why, s(cache)].iter().all(|part| line.contains(part))), "{log}");
     }
     // With room again both are caches like any other, and what was saved is there.
     for (cache, cached) in [(&used, prompt - 1), (&new, 0), (&new, prompt - 1)] {

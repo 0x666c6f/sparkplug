@@ -135,6 +135,9 @@ impl Vfs for Metered {
         let file = self.time("open", 0, || OsVfs.open(path, opts))?;
         Ok(Arc::new(MeteredFile { file, log: self.clone() }))
     }
+    fn on_drive(&self, path: &Path, offset: u64, bytes: &[u8]) -> bool {
+        OsVfs.on_drive(path, offset, bytes)
+    }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         OsVfs.rename(from, to)
     }

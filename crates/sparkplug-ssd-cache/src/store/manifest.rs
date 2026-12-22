@@ -176,14 +176,21 @@ pub(crate) fn write_generation(
 /// A torn tail stays until the next frame is written over it: to cut it off would give away the storage that the
 /// last process held behind it.
 pub(crate) fn resume_generation(vfs: &Arc<dyn Vfs>, dir: &Path, old: &Replayed, gone: &[Removed], next_seq: u64, next_segment: u32) -> io::Result<Manifest> {
-    let file = vfs.open(&dir.join(manifest_file_name(old.header.generation)), OpenOpts::WRITE)?;
+    let path = dir.join(manifest_file_name(old.header.generation));
+    let file = vfs.open(&path, OpenOpts::WRITE)?;
     // What was read is not all on the drive if the last process was killed before a flush, or if one failed: then
     // the frame stays in memory, and no later flush takes it along. That can be the last frame only, and it lies
     // in blocks of its own. The snapshot was flushed before it got its name.
     let mut scratch = vec![];
     if let Some(last) = old.frames[old.header.snapshot_frames as usize..].last() {
         last.encode(&mut scratch);
-        file.write_at(old.end - scratch.len() as u64, &scratch)?;
+        let at = old.end - scratch.len() as u64;
+        // A frame that the drive has is left alone. Somebody may have been told of it, and a drive can lose the
+        // block that it is writing when the power goes. Where nobody can say, that is the smaller risk: it lasts
+        // for one flush, and a frame that never gets there would take every later one with it.
+        if !vfs.on_drive(&path, at, &scratch) {
+            file.write_at(at, &scratch)?;
+        }
     }
     file.sync_data()?;
     vfs.sync_dir(dir)?;

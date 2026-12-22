@@ -298,15 +298,17 @@ is as it was. What is new:
 - **An open goes on with the old generation** if there is no room for a new one, provided its snapshot is whole. Then
   what it has read must be on the drive before anything builds on it, and the last frame may be in the page cache only:
   the process before was killed ahead of its flush, or that flush failed, and after a flush that failed Linux takes the
-  pages for written. So the open writes that frame once more, in place, which needs no room, and flushes the file and
-  the directory. What it found to be lost it appends as `Del`s.
+  pages for written. So the open reads that frame past the page cache, with direct I/O. If the drive has it, it stays
+  untouched: somebody may have been told of it, and a drive can lose the block that it is writing when the power goes.
+  If not, or if nobody can tell because there is no direct I/O, the open writes it once more, in place, which needs no
+  room. Then it flushes the file and the directory. What it found to be lost it appends as `Del`s.
 - **A rewrite that finds no room is put off** until the manifest has grown by another 1 MiB. The LRU ticks that it would
   have taken along are kept for the next frame.
 - **What was refused is tried again**, by `serve` every 30 s and once more when it stops: `SsdMonitor::retry_every` and
   `retry_now`. A command that ends by itself does not wait for room.
 - **An open that lacks its last few blocks** (a new directory; a loss that must be recorded where no storage is held; a
-  filesystem that writes nothing in place) fails with `SsdCacheError::Full`. The program goes on without the SSD
-  prefix cache, says so at level ERROR, and `/metrics` has `writes_disabled 1`.
+  last frame to write again on a filesystem that writes nothing in place) fails with `SsdCacheError::Full`. The program
+  goes on without the SSD prefix cache, says so at level ERROR, and `/metrics` has `writes_disabled 1`.
 
 On a filesystem that cannot hold storage for a file the first deletion that finds no room still ends the writing, as any
 write or flush does that fails otherwise (Q10).
@@ -425,7 +427,7 @@ one to two orders above a RAM hit's).
 
 | Gate | Criterion | Needs the GPU |
 |---|---|---|
-| **G-K2** | Crash matrix: the reference workload (spills, evictions, a manifest rewrite) is crashed at *every* file operation; the unsynced bytes of every file are then, in turn, kept, dropped, torn and overwritten with noise, and unsynced directory operations undone. Each of those states reopens; every entry it returns is byte-identical to what was spilled; every acknowledged transaction is present unless evicted; the tree invariants and the budget hold; the store accepts and returns new spills. The same after every step of random histories (spills, evictions, several namespaces, kills, power cuts, failing calls, and for the store a filesystem that others fill), of the store and of `SsdStatePool`. A flush that fails leaves what it was to write in memory for good, as on Linux; and a full filesystem alone never ends the writing. | no |
+| **G-K2** | Crash matrix: the reference workload (spills, evictions, a manifest rewrite) is crashed at *every* file operation; the unsynced bytes of every file are then, in turn, kept, dropped, torn and overwritten with noise, and unsynced directory operations undone. Each of those states reopens; every entry it returns is byte-identical to what was spilled; every acknowledged transaction is present unless evicted; the tree invariants and the budget hold; the store accepts and returns new spills. The same after every step of random histories (spills, evictions, several namespaces, kills, power cuts, failing calls, and for the store a filesystem that others fill), of the store and of `SsdStatePool`. A flush that fails leaves what it was to write in memory for good, as on Linux; a block that is written again is at risk until the next flush, also if it says the same as before; and a full filesystem alone never ends the writing. | no |
 | **G-K3** | Restart ≡ uninterrupted, at seam S1 on the tiny fixture: generate; drop the engine; open a new engine on the same `DIR`; the same prompt and a continuation both report `cached_tokens` > 0 and emit exactly the tokens of an engine that never stopped. | no |
 | **G-K4** | Lookup: a miss ≤ 10 µs and the full walk of a 131,072-token prompt ≤ 1 ms, both p99 `[GATE]`, in CPU time and with cold caches. Spill: ≥ 1.5 GB/s from a filled chunk to the durable commit on a drive that writes 3.2 GB/s `[GATE: half of the raw rate measured on 2026-12-21]`: for the 91.9 MB of the bench conversation, everything but the drive's own time takes ≤ 32.5 ms `[ESTIMATE: 91.87 MB ÷ 1.5 GB/s − 91.87 MB ÷ 3.2 GB/s]`. | no |
 | **G-K5** | No tax: `bench --suite decode` with and without `--ssd-cache` — decode tok/s and warm TTFT within 0.5 % `[GATE]`. | yes — owed |
@@ -506,9 +508,10 @@ checkpoint appear together or not at all, and the tree invariants hold in every 
 dangling entry on an honest drive*: data is durable before its name is. *No wrong byte on a dishonest
 one*: a record must match the index in key, parent, position, sequence number, segment and offset, its
 payload must match its BLAKE3, and its token ids must match the prompt, before one byte reaches a slot —
-so a lost, torn, misdirected or rotted write is a miss. A manifest is never modified in place by a
-process that did not write it, and appends after a restart go to a new log segment, so garbage is never
-built upon. This is gate G-K2: a crash injected at every file operation of a workload with spills,
+so a lost, torn, misdirected or rotted write is a miss. Nobody changes what a manifest says: an open
+writes a new one, or adds to the one that is there if there is no room ([A full
+filesystem](#a-full-filesystem)), and appends after a restart go to a new log segment, so garbage is
+never built upon. This is gate G-K2: a crash injected at every file operation of a workload with spills,
 evictions and a manifest rewrite, each followed by the unsynced bytes being kept, dropped, torn and
 replaced with noise.
 
