@@ -11,6 +11,7 @@
 //! shows in the time to write 64 MB, which is printed with the others.
 #[path = "../tests/common/bpe.rs"]
 mod bpe;
+mod common;
 #[path = "../tests/common/counting.rs"]
 mod counting;
 #[path = "../tests/common/documents.rs"]
@@ -19,10 +20,10 @@ mod documents;
 mod rng;
 
 use bpe::Tokenizer;
+use common::*;
 use counting::{measured, Counting};
 use documents::*;
 use rng::Rng;
-use serde_json::Value;
 use sparkplug_grammar::*;
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -67,14 +68,6 @@ fn cases() -> Vec<Case> {
     let codes = format!(
         r#"{{"properties": {{"code": {{"enum": {codes:?}}}, "note": {{"type": ["string", "null"]}}}}, "required": ["code", "note"], "type": "object"}}"#
     );
-    // Types that contain each other, each named by its last member: until that is written, a value
-    // may be of any of them.
-    let kind = |i: usize| {
-        let parts = r##""parts": {"type": "array", "items": {"$ref": "#"}}"##;
-        format!(r#"{{"type": "object", "properties": {{{parts}, "kind": {{"const": "k{i}"}}}}, "required": ["kind"]}}"#)
-    };
-    let union = format!(r#"{{"oneOf": [{}]}}"#, (0..150).map(kind).collect::<Vec<_>>().join(", "));
-    let nested = r#"{"parts": [{"parts": [{"kind": "k101"}, {"parts": [], "kind": "k7"}], "kind": "k149"}, {"kind": "k0"}], "kind": "k33"}"#;
     vec![
         case("json_object", &canonical, None, &[WEATHER, SEARCH, REPORT]),
         case("json_object, any whitespace", &GrammarOptions::complete(), None, &[WEATHER, SEARCH, REPORT]),
@@ -82,54 +75,8 @@ fn cases() -> Vec<Case> {
         case("tool: search", &canonical, Some(SEARCH_TOOL), &[SEARCH]),
         case("schema: report", &canonical, Some(REPORT_SCHEMA), &[REPORT]),
         case("enum of 1,000", &canonical, Some(&codes), &[&code]),
-        case("union of 150 types", &canonical, Some(&union), &[nested]),
+        case("union of 150 types", &canonical, Some(&union(150)), &[NESTED]),
     ]
-}
-
-/// Where a JSON text stops.
-fn place(text: &[u8]) -> &'static str {
-    let (mut string, mut escaped, mut name, mut last) = (false, false, false, b' ');
-    let mut open = vec![];
-    for b in text {
-        if string {
-            string = escaped || *b != b'"';
-            escaped = !escaped && *b == b'\\';
-        } else {
-            match b {
-                b'"' => (string, name) = (true, open.last() == Some(&b'{') && matches!(last, b'{' | b',')),
-                b'{' | b'[' => open.push(*b),
-                b'}' | b']' => drop(open.pop()),
-                _ => {}
-            }
-        }
-        if *b != b' ' {
-            last = *b;
-        }
-    }
-    match text.last() {
-        _ if string && name => "in a name",
-        _ if string => "in a string",
-        Some(b'0'..=b'9' | b'-' | b'.') => "in a number",
-        _ => "between",
-    }
-}
-
-/// Like the synthetic one, a vocabulary by number: Mistral's Tekken, whose control tokens come first.
-fn tekken(path: &str) -> Vec<Vec<u8>> {
-    let file: Value = serde_json::from_slice(&std::fs::read(path).expect("a file")).expect("JSON");
-    let config = |name: &str| file["config"][name].as_u64().expect("a number") as usize;
-    let control = config("default_num_special_tokens");
-    let decode = |text: &str| {
-        let digit = |b: u8| b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().position(|d| *d == b).expect("base64") as u32;
-        let mut bytes = vec![];
-        for four in text.trim_end_matches('=').as_bytes().chunks(4) {
-            let bits = four.iter().fold(0, |bits, b| bits << 6 | digit(*b)) << (6 * (4 - four.len()));
-            bytes.extend(&bits.to_be_bytes()[1..four.len()]);
-        }
-        bytes
-    };
-    let regular = file["vocab"].as_array().expect("a list").iter().take(config("default_vocab_size") - control);
-    vec![vec![]; control].into_iter().chain(regular.map(|t| decode(t["token_bytes"].as_str().expect("text")))).collect()
 }
 
 /// What was measured at one kind of place.
@@ -138,30 +85,6 @@ struct Found {
     warm: Vec<f64>,
     cold: Vec<f64>,
     allowed: Vec<usize>,
-}
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
-}
-
-/// The median of a few batches, in microseconds per call.
-fn time(mut call: impl FnMut()) -> f64 {
-    let mut batches = [0.0; 7];
-    for batch in &mut batches {
-        let start = Instant::now();
-        (0..8).for_each(|_| call());
-        *batch = start.elapsed().as_secs_f64() * 1e6 / 8.0;
-    }
-    batches.sort_by(f64::total_cmp);
-    batches[batches.len() / 2]
-}
-
-/// Fills the caches with other data, as a step of the model does, and returns the milliseconds.
-fn disturb(others: &mut [u64]) -> f64 {
-    let start = Instant::now();
-    others.iter_mut().for_each(|w| *w = w.wrapping_add(1));
-    black_box(others);
-    start.elapsed().as_secs_f64() * 1e3
 }
 
 /// The drafts of a window, each with others that may stand in its place: tokens and parents of the
@@ -185,22 +108,17 @@ fn tree(drafts: &[u32], masks: &[u64], words: usize, rng: &mut Rng) -> (Vec<u32>
 }
 
 fn main() {
-    let argument = std::env::args().nth(1);
-    let vocab = match argument.as_deref() {
-        Some(path) if path.ends_with(".json") => tekken(path),
-        size => bpe::vocabulary(size.map_or(131_072, |n| n.parse().expect("a number of tokens or a .json file"))),
-    };
+    let vocab = vocabulary(131_072);
     let quotes = vocab.iter().filter(|t| t.contains(&b'"')).count();
     let mean = vocab.iter().map(Vec::len).sum::<usize>() as f64 / vocab.iter().filter(|t| !t.is_empty()).count() as f64;
-    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
-    println!("{} tokens, {quotes} with a quote, {mean:.1} bytes on average; load of the machine {}", vocab.len(), load.split(' ').next().unwrap_or("?"));
+    println!("{} tokens, {quotes} with a quote, {mean:.1} bytes on average; load of the machine {}", vocab.len(), load());
 
     let start = Instant::now();
     let (index, made) = measured(|| Arc::new(VocabMaskIndex::new(&vocab)));
     println!("index: {:.0} ms, {:.1} MB", start.elapsed().as_secs_f64() * 1e3, made.held as f64 / 1e6);
     let tokenizer = Tokenizer::new(&vocab);
     let mut mask = vec![0u64; index.words()];
-    let mut others = vec![0u64; 8 << 20];
+    let mut others = others();
     let mut rng = Rng(1);
 
     println!("\n| grammar | place | states | p50 µs | p99 µs | max µs | cold p50 µs | cold p99 µs | tokens allowed, median |");

@@ -20,17 +20,6 @@ fn agreed(start: &GrammarState, text: &[u8]) -> bool {
     is_json
 }
 
-/// Calls `f` with every list of `len` of the `parts`.
-fn every_list<'p>(parts: &[&'p [u8]], len: usize, f: &mut impl FnMut(&[&'p [u8]])) {
-    let mut at = vec![0; len];
-    loop {
-        f(&at.iter().map(|i| parts[*i]).collect::<Vec<_>>());
-        let Some(last) = at.iter().rposition(|i| i + 1 < parts.len()) else { return };
-        at[last] += 1;
-        at[last + 1..].fill(0);
-    }
-}
-
 #[test]
 fn every_text_of_a_few_tokens() {
     let parts: [&[u8]; 9] = [b"{", b"}", b"[", b"]", b",", b":", b"\"a\"", b"1", b" "];

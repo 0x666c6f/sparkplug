@@ -27,6 +27,7 @@ pub struct SpecGrammarSession {
     terminators: Vec<u32>,
     /// Of the window that is looked at: the state after each row.
     rows: Vec<Cursor>,
+    commits: u64,
 }
 
 impl SpecGrammarSession {
@@ -34,7 +35,8 @@ impl SpecGrammarSession {
     /// is complete, such as the end of the turn; they are never part of it.
     pub fn new(grammar: &Arc<Grammar>, index: &Arc<VocabMaskIndex>, terminators: &[u32]) -> SpecGrammarSession {
         assert!(terminators.iter().all(|t| (*t as usize) < index.tokens()), "terminators are tokens of the vocabulary");
-        SpecGrammarSession { index: index.clone(), state: GrammarState::new(grammar), terminators: terminators.to_vec(), rows: Vec::with_capacity(MAX_ROWS) }
+        let (state, rows) = (GrammarState::new(grammar), Vec::with_capacity(MAX_ROWS));
+        SpecGrammarSession { index: index.clone(), state, terminators: terminators.to_vec(), rows, commits: 0 }
     }
 
     /// An independent session at the same place, as for a second answer to the same prompt.
@@ -51,14 +53,35 @@ impl SpecGrammarSession {
         &self.state
     }
 
+    pub(crate) fn terminators(&self) -> &[u32] {
+        &self.terminators
+    }
+
     /// Whether a terminator has been committed: nothing follows.
     pub fn is_ended(&self) -> bool {
         self.state.is_ended()
     }
 
+    /// Tells this place of this session from every other: what is known of one is good as long as
+    /// the number is the same.
+    pub(crate) fn place(&self) -> (u64, u64) {
+        (self.state.id, self.commits)
+    }
+
     /// The mask for the next token: a window without drafts.
     pub fn mask(&mut self, mask: &mut [u64]) -> Allowed {
         self.mask_of(self.state.cursor, mask)
+    }
+
+    /// The mask for the token after some drafts, which is that of one row of a window. There is no
+    /// such token if the drafts do not follow the grammar or if one of them ends the text; then the
+    /// mask is left as it was.
+    pub fn mask_after(&mut self, drafts: &[u32], mask: &mut [u64]) -> Option<Allowed> {
+        let len = self.state.heap.len();
+        let at = drafts.iter().try_fold(self.state.cursor, |at, token| self.after(at, *token));
+        let allowed = at.filter(|at| at.at != At::Ended).map(|at| self.mask_of(at, mask));
+        self.state.heap.truncate(len);
+        allowed
     }
 
     fn mask_of(&mut self, at: Cursor, mask: &mut [u64]) -> Allowed {
@@ -100,7 +123,36 @@ impl SpecGrammarSession {
         }
         self.state.cursor = at;
         self.state.commit();
+        self.commits += 1;
         true
+    }
+
+    /// Takes the beginning of the text, which is there already and need not be made of tokens. Returns
+    /// false and takes nothing if no text begins like that.
+    #[must_use]
+    pub(crate) fn resume(&mut self, beginning: &[u8]) -> bool {
+        let taken = self.state.advance(beginning);
+        self.state.commit();
+        self.commits += 1;
+        taken
+    }
+
+    /// Whether the text is complete after some drafts, and nothing can be added to it.
+    pub(crate) fn is_full(&mut self, drafts: &[u32]) -> bool {
+        let len = self.state.heap.len();
+        let at = drafts.iter().try_fold(self.state.cursor, |at, token| self.after(at, *token));
+        let GrammarState { grammar, heap, .. } = &mut self.state;
+        let is_full = at.is_some_and(|at| {
+            let stops = |b: u8| {
+                let len = heap.len();
+                let follows = grammar.step(heap, &mut at.clone(), b);
+                heap.truncate(len);
+                !follows
+            };
+            grammar.candidates(&at.at, stops) && grammar.can_end(heap, &at)
+        });
+        self.state.heap.truncate(len);
+        is_full
     }
 
     /// The states after the rows of a window, which share the heap: none of them goes back.

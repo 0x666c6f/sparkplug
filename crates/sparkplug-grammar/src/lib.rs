@@ -4,7 +4,8 @@
 //! A [`Grammar`] is compiled from a schema, once per request; a [`VocabMaskIndex`] is made from the
 //! vocabulary, once per model. A [`SpecGrammarSession`] follows one text through both: before a
 //! step it gives the masks for all rows of a window of drafts, and after it takes the tokens that
-//! were kept.
+//! were kept. Where JSON is only a part of what a model says, next to reasoning and calls of tools, an
+//! [`AnswerSession`] does the same for the whole answer.
 //!
 //! ```
 //! use sparkplug_grammar::{mask_tokens, Grammar, GrammarOptions, SpecGrammarSession, VocabMaskIndex};
@@ -44,7 +45,9 @@
 //! See `docs/V2_GRAMMAR_CONSTRAINED.md`.
 #![forbid(unsafe_code)]
 
+mod answer;
 mod automaton;
+mod candidates;
 mod compile;
 mod decimal;
 mod error;
@@ -55,9 +58,12 @@ mod options;
 mod schema;
 mod spec;
 mod state;
+mod step;
 mod text;
 mod vocab;
 
+pub use answer::{AnswerRules, AnswerSession, AnswerStart, Marks};
+pub use candidates::Candidates;
 pub use error::{Reason, SchemaError};
 pub use grammar::Grammar;
 pub use json::JsonError;
@@ -65,6 +71,7 @@ pub use options::{Escapes, GrammarOptions, MemberOrder, NumberForm, Undeclared, 
 pub use schema::Ignored;
 pub use spec::{SpecGrammarSession, MAX_ROWS};
 pub use state::{Checkpoint, GrammarState};
+pub use step::{Follower, StepMasks, StepWindow, MAX_STREAMS};
 pub use vocab::{mask_has, mask_tokens, Allowed, VocabMaskIndex};
 
 /// No index: no node, no leaf, no string.

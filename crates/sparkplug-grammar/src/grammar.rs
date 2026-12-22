@@ -130,7 +130,8 @@ impl Grammar {
     }
 
     /// The objects that conform to a Draft 7 schema: the arguments of a tool with these
-    /// `parameters`. A tool without parameters has the schema `{}`.
+    /// `parameters`. `{}` allows any object. A tool that takes nothing has
+    /// `{"additionalProperties": false}`, which allows only the empty one.
     pub fn tool_arguments(parameters: &str, options: &GrammarOptions) -> Result<Grammar, SchemaError> {
         crate::compile::compile(parameters, options, true)
     }

@@ -5,6 +5,8 @@ mod bpe;
 mod counting;
 #[path = "common/documents.rs"]
 mod documents;
+#[path = "common/logits.rs"]
+mod logits;
 #[path = "common/rng.rs"]
 mod rng;
 
@@ -13,6 +15,7 @@ use documents::*;
 use rng::Rng;
 use sparkplug_grammar::*;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -54,6 +57,100 @@ fn a_step_of_a_decoder_allocates_nothing() {
             assert!(session.commit(&[2]) && session.is_ended());
         });
         assert_eq!(counted.allocations, 0, "{document}");
+    }
+}
+
+#[test]
+fn a_step_of_sixteen_streams_allocates_nothing() {
+    let vocab = bpe::vocabulary(20_000);
+    let tokenizer = bpe::Tokenizer::new(&vocab);
+    let index = Arc::new(VocabMaskIndex::new(&vocab));
+    let schemas = [(WEATHER_TOOL, WEATHER), (SEARCH_TOOL, SEARCH), (REPORT_SCHEMA, REPORT)];
+    let grammars = schemas.map(|(s, _)| Arc::new(Grammar::json_schema(s, &GrammarOptions::canonical()).unwrap()));
+    let mut streams: Vec<_> = (0..MAX_STREAMS)
+        .map(|i| {
+            let mut tokens = tokenizer.encode(schemas[i % 3].1.as_bytes());
+            tokens.push(2);
+            (SpecGrammarSession::new(&grammars[i % 3], &index, &[2]), tokens, 0)
+        })
+        .collect();
+    let mut masks = StepMasks::new(&index, MAX_STREAMS, 8);
+    let long = Duration::from_secs(3600);
+    while streams.iter().any(|(_, tokens, at)| *at < tokens.len()) {
+        let ((), counted) = measured(|| {
+            // More than once: what a mask needs is given back.
+            for _ in 0..40 {
+                let windows = streams.iter_mut().enumerate();
+                let windows = windows.map(|(stream, (session, tokens, at))| StepWindow { stream, session, drafts: &tokens[*at..tokens.len().min(*at + 7)] });
+                assert!(masks.prepare(windows, long));
+            }
+            for (i, (session, tokens, at)) in streams.iter_mut().enumerate() {
+                let next = tokens.len().min(*at + 7);
+                for row in *at..next {
+                    let (mask, _) = masks.row(i, session, &tokens[*at..row]).expect("a row");
+                    assert!(mask_has(mask, tokens[row]));
+                }
+                assert!(session.commit(&tokens[*at..next]));
+                *at = next;
+            }
+        });
+        assert_eq!(counted.allocations, 0);
+    }
+    assert_eq!(masks.late(), 0);
+}
+
+#[test]
+fn an_answer_allocates_nothing_within_its_parts() {
+    let vocab = bpe::vocabulary(20_000);
+    let tokenizer = bpe::Tokenizer::new(&vocab);
+    let index = Arc::new(VocabMaskIndex::new(&vocab));
+    let words = index.words();
+    let grammar = |schema| Some(Arc::new(Grammar::json_schema(schema, &GrammarOptions::canonical()).unwrap()));
+    let marks = Marks { ends: vec![2], think: Some((34, 35)), call: Some((9, 32)) };
+    let rules = AnswerRules::new(&index, marks).text(grammar(REPORT_SCHEMA).unwrap());
+    let rules = Arc::new(rules.tool("search", grammar(SEARCH_TOOL)).tool("get_weather", grammar(WEATHER_TOOL)));
+    let encode = |text: &str| tokenizer.encode(text.as_bytes());
+    // Every part with the mark before it: a copy of the JSON is made at its beginning and its end.
+    let calls = [(9, encode("search")), (32, encode(SEARCH)), (9, encode("get_weather")), (32, encode(WEATHER))];
+    for parts in [&[(34, encode("Let me think about that for a moment.")), (35, encode(REPORT))][..], &calls] {
+        let mut answer = rules.begin(AnswerStart::Text).unwrap();
+        let mut masks = vec![0; 8 * words];
+        let mut step = StepMasks::new(&index, 1, 8);
+        for (mark, tokens) in parts {
+            assert!(answer.commit(&[*mark]) && answer.commit(&tokens[..1]));
+            let ((), counted) = measured(|| {
+                for (i, token) in tokens.iter().enumerate().skip(1) {
+                    let ahead = &tokens[i..tokens.len().min(i + 7)];
+                    assert!(answer.mask(&mut masks[..words]).tokens > 0 && mask_has(&masks, *token));
+                    assert_eq!(answer.check_chain(ahead), ahead.len());
+                    assert_eq!(answer.mask_chain(ahead, &mut masks[..(ahead.len() + 1) * words]), ahead.len());
+                    assert!(step.prepare([StepWindow { stream: 0, session: &mut answer, drafts: ahead }], Duration::from_secs(3600)));
+                    assert!(step.row(0, &mut answer, &ahead[..1]).is_some());
+                    if i + 8 < tokens.len() {
+                        assert!(answer.fast_forward(&mut [0; 8], 0) <= 8);
+                    }
+                    assert!(answer.commit(&[*token]));
+                }
+            });
+            assert_eq!(counted.allocations, 0, "after {mark}");
+        }
+        assert!(answer.commit(&[2]) && answer.is_ended());
+    }
+}
+
+#[test]
+fn candidates_are_found_without_allocating() {
+    let mut rng = Rng(2);
+    let (mut row, mask) = (vec![0.0; 20_000], vec![u64::MAX; 313]);
+    let mut found = Candidates::new();
+    // The first row makes room for all that come.
+    assert!(found.find(&row, &mask, 1.0, 0.0) && found.len() == row.len());
+    for sure_of in [None, Some(700)] {
+        logits::fill(&mut row, &mut rng, sure_of);
+        for (temperature, min_p) in [(0.0, 0.0), (1.0, 0.01), (1.0, 0.0)] {
+            let (any, counted) = measured(|| found.find(&row, &mask, temperature, min_p));
+            assert!(any && counted.allocations == 0);
+        }
     }
 }
 

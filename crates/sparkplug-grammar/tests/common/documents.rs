@@ -63,3 +63,14 @@ pub const REPORT_SCHEMA: &str = r##"{
         }
     }
 }"##;
+
+/// A hard one: so many types that contain each other, each named by its last member. Until that is
+/// written, a value may be of any of them.
+pub fn union(types: usize) -> String {
+    let kind = |i: usize| {
+        let parts = r##""parts": {"type": "array", "items": {"$ref": "#"}}"##;
+        format!(r#"{{"type": "object", "properties": {{{parts}, "kind": {{"const": "k{i}"}}}}, "required": ["kind"]}}"#)
+    };
+    format!(r#"{{"oneOf": [{}]}}"#, (0..types).map(kind).collect::<Vec<_>>().join(", "))
+}
+pub const NESTED: &str = r#"{"parts": [{"parts": [{"kind": "k101"}, {"parts": [], "kind": "k7"}], "kind": "k149"}, {"kind": "k0"}], "kind": "k33"}"#;
