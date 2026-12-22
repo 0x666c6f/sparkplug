@@ -5,8 +5,8 @@ mod common;
 use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
-use sparkplug_core::engine::{Event, FinishReason, Timings, TokenLogprobs, Usage};
-use sparkplug_core::{CachePolicy, Rejected};
+use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Timings, TokenLogprobs, Usage};
+use sparkplug_core::{CachePolicy, Rejected, Tokenizer};
 use sparkplug_server::{Grammar, ServerConfig, StreamGranularity};
 
 const PATH: &str = "/v1/completions";
@@ -213,6 +213,110 @@ async fn log_probabilities_come_in_columns() {
     assert_eq!(rig.source.last().logprobs, Some(0));
 }
 
+/// With `echo` the tokens of the prompt are listed before those of the answer. Nothing says how likely the
+/// first is. The others are what the engine is made to say behind it.
+#[tokio::test]
+async fn the_tokens_of_the_prompt_are_listed_too() {
+    let rig = scripted(server_config());
+    let byte = |b: u8| rig.byte(b);
+    let prompt = [rig.tok_id("[INST]"), byte(b'a'), byte(0xC3), byte(0xA9), rig.tok_id("[/INST]"), byte(b'b')];
+    // A step can bring the last tokens of the prompt and the first ones of the answer.
+    let steps = || vec![prompt[1..3].to_vec(), [&prompt[3..], &[byte(b'x')]].concat(), vec![byte(b'y'), rig.tok_id("</s>")]];
+    let names = json!(["[INST]", "a", "bytes:\\xc3", "bytes:\\xa9", "[/INST]", "b", "x", "y", "</s>"]);
+    let ask = |more: Value| {
+        let mut fields = json!({"prompt": prompt, "echo": true, "logprobs": 1, "max_tokens": 9});
+        fields.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        fields
+    };
+    rig.source.script(steps());
+    let v = rig.answer(PATH, &body(ask(json!({})))).await;
+    assert_eq!(texts(&v), ["[INST]a\u{e9}[/INST]bxy"]);
+    let l = &v["choices"][0]["logprobs"];
+    assert_eq!(l["tokens"], names);
+    assert_eq!(l["token_logprobs"], json!([null, -0.25, -0.5, -0.75, -1.0, -1.25, -1.5, -1.75, -2.0]));
+    assert_eq!(l["text_offset"], json!([0, 6, 7, 7, 8, 15, 16, 17, 18]));
+    assert_eq!((&l["top_logprobs"][0], &l["top_logprobs"][1], l["top_logprobs"].as_array().unwrap().len()), (&Value::Null, &json!({"a": -0.25}), 9));
+    assert_eq!((v["usage"]["prompt_tokens"].as_u64(), v["usage"]["completion_tokens"].as_u64()), (Some(6), Some(3)));
+    let asked = rig.source.last();
+    let mut said = [0; 8];
+    assert_eq!((asked.prompt, asked.max_new_tokens), (prompt[..1].to_vec(), 5 + 9));
+    assert_eq!((asked.constraint.unwrap().draft(&mut said, 0), &said[..5]), (5, &prompt[1..]));
+    // The engine's time for such a prompt is not that of reading one.
+    let m = rig.metrics().await;
+    assert!(m.contains("sparkplug_prefill_tokens_per_second 0\n") && m.contains("sparkplug_decode_tokens_per_second 0\n"), "{m}");
+
+    // No budget: the prompt, and no answer.
+    rig.source.script(steps());
+    let v = rig.answer(PATH, &body(ask(json!({"max_tokens": 0})))).await;
+    assert_eq!((texts(&v), &v["choices"][0]["finish_reason"]), (vec!["[INST]a\u{e9}[/INST]b"], &json!("length")));
+    assert_eq!(v["choices"][0]["logprobs"]["tokens"], json!(names.as_array().unwrap()[..6]));
+    assert_eq!((v["usage"]["completion_tokens"].as_u64(), rig.source.last().max_new_tokens), (Some(0), 5));
+
+    // The token in front of a text is listed, and is not in the text.
+    let text = [rig.tok_id("<s>"), byte(b'a'), byte(0xC3), byte(0xA9)];
+    assert_eq!(rig.prompt(&["<s>", "a\u{e9}"]), text);
+    rig.source.script(vec![[&text[1..], &[byte(b'x')]].concat()]);
+    let v = rig.answer(PATH, &body(ask(json!({"prompt": "a\u{e9}", "max_tokens": 1})))).await;
+    assert_eq!((texts(&v), &v["choices"][0]["logprobs"]["tokens"][0]), (vec!["a\u{e9}x"], &json!("<s>")));
+    assert_eq!(v["choices"][0]["logprobs"]["text_offset"], json!([0, 0, 1, 1, 2]));
+
+    // In a stream the prompt is still a chunk of its own; its tokens come behind it, some with a text of the answer.
+    for granularity in [StreamGranularity::Step, StreamGranularity::Token] {
+        let rig = scripted(ServerConfig { stream_granularity: granularity, ..server_config() });
+        rig.source.script(steps());
+        let c = chunks(&rig, ask(json!({"stream": true}))).await;
+        assert_eq!(assembled(&c, 1), [("[INST]a\u{e9}[/INST]bxy".to_string(), "stop".to_string())]);
+        assert_eq!((&c[0]["choices"][0]["text"], &c[0]["choices"][0]["logprobs"]), (&json!("[INST]a\u{e9}[/INST]b"), &Value::Null));
+        for column in ["text_offset", "token_logprobs", "tokens", "top_logprobs"] {
+            let own = c.iter().map(|c| &c["choices"][0]["logprobs"][column]).filter(|l| !l.is_null());
+            let joined: Vec<Value> = own.flat_map(|l| l.as_array().unwrap().clone()).collect();
+            assert_eq!(json!(joined), l[column], "{granularity:?} {column}");
+        }
+    }
+}
+
+/// The engine finds a text as likely in a prompt as it did when the text was its answer, and goes on behind
+/// it as it does behind a prompt that it has read.
+#[tokio::test]
+async fn a_text_is_as_likely_in_a_prompt_as_it_was_in_an_answer() {
+    let rig = real(server_config(), EngineOptions::default());
+    let ids = rig.prompt(&["<s>", "The quick brown fox"]);
+    let mut generation = rig.engine.submit(GenerateRequest { logprobs: Some(3), ignore_eos: true, ..GenerateRequest::greedy(ids.clone(), 40) }).unwrap();
+    let mut answer = vec![];
+    loop {
+        match generation.events.recv().await.expect("a request ends with an event") {
+            Event::Tokens { logprobs, .. } => answer.extend(logprobs.unwrap()),
+            Event::Finished { .. } => break,
+            _ => {}
+        }
+    }
+    answer.truncate(answer.iter().position(|l| rig.tok.is_special(l.token)).unwrap_or(answer.len()));
+    assert!(answer.len() > 8, "{answer:?}");
+    let all: Vec<u32> = ids.iter().copied().chain(answer.iter().map(|l| l.token)).collect();
+    let fields = |more: Value| {
+        let mut fields = json!({"prompt": all, "temperature": 0, "max_tokens": 12, "logprobs": 3});
+        fields.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        body(fields)
+    };
+    let plain = rig.answer(PATH, &fields(json!({}))).await;
+    for n in [1, 3] {
+        let v = rig.answer(PATH, &fields(json!({"echo": true, "n": n}))).await;
+        for choice in v["choices"].as_array().unwrap() {
+            let (l, own) = (&choice["logprobs"], &plain["choices"][0]["logprobs"]);
+            let row = |i: usize| l["token_logprobs"][i].as_f64().unwrap();
+            for (i, a) in answer.iter().enumerate() {
+                assert!((row(ids.len() + i) - a.logprob as f64).abs() < 1e-4, "token {i}: {} is not {}", row(ids.len() + i), a.logprob);
+            }
+            assert_eq!(choice["text"], format!("{}{}", rig.show(&all), plain["choices"][0]["text"].as_str().unwrap()));
+            assert_eq!(choice["finish_reason"], plain["choices"][0]["finish_reason"]);
+            assert_eq!(l["tokens"].as_array().unwrap()[all.len()..], own["tokens"].as_array().unwrap()[..]);
+            assert!((row(all.len()) - own["token_logprobs"][0].as_f64().unwrap()).abs() < 1e-4);
+        }
+        assert_eq!(v["usage"]["prompt_tokens"].as_u64(), Some(all.len() as u64));
+        assert_eq!(v["usage"]["completion_tokens"].as_u64().unwrap(), n * plain["usage"]["completion_tokens"].as_u64().unwrap());
+    }
+}
+
 /// The alternatives are an object, which has every name once; and a token that is not among the most
 /// likely ones is there all the same.
 #[tokio::test]
@@ -384,6 +488,14 @@ async fn a_request_that_is_wrong_says_what_is() {
         (json!({"suffix": 1}), "suffix"),
         (json!({"add_special_tokens": 1}), "add_special_tokens"),
         (json!({"temperature": 3}), "temperature"),
+        // No budget is for the log-probabilities of a prompt, which that of one token has none of.
+        (json!({"max_tokens": 0}), "max_tokens"),
+        (json!({"max_tokens": 0, "echo": true}), "max_tokens"),
+        (json!({"max_tokens": 0, "logprobs": 1}), "max_tokens"),
+        (json!({"max_tokens": -1, "echo": true, "logprobs": 1}), "max_tokens"),
+        (json!({"max_tokens": 0, "echo": true, "logprobs": 1, "prompt": [[300, 301], [300]]}), "max_tokens"),
+        // The engine stops at an end token.
+        (json!({"echo": true, "logprobs": 1, "prompt": [300, 2, 301]}), "prompt"),
         (json!({"stop": ["a", "b", "c", "d", "e"]}), "stop"),
         (json!({"stream_options": {"include_usage": 1}}), "stream_options.include_usage"),
         // 17 prompts with 128 answers each are more than 2,048.
@@ -395,7 +507,6 @@ async fn a_request_that_is_wrong_says_what_is() {
     }
     let unsupported = |param: &str| (400, "unsupported_parameter".to_string(), Some(param.to_string()));
     assert_eq!(rig.refusal(PATH, &body(json!({"prompt": "a", "suffix": "b"}))).await, unsupported("suffix"));
-    assert_eq!(rig.refusal(PATH, &body(json!({"prompt": "a", "echo": true, "logprobs": 1}))).await, unsupported("echo"));
     assert_eq!(rig.refusal(PATH, &body(json!({"prompt": "a", "messages": []}))).await, unsupported("messages"), "a field of another endpoint");
     let too_long = (400, "context_length_exceeded".to_string(), Some("prompt".to_string()));
     for prompt in [json!(long), json!(["a", long]), json!(vec![300; 1_024]), json!([[300], vec![300; 5_000]])] {

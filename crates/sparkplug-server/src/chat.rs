@@ -17,7 +17,7 @@ use axum::extract::{FromRequest, Request};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sparkplug_core::engine::request::RequestState;
-use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Generation, Predicted, TokenLogprobs};
+use sparkplug_core::engine::{Dictation, Event, FinishReason, GenerateRequest, Generation, Predicted, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::telemetry::TraceContext;
 use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
@@ -164,6 +164,10 @@ pub(crate) struct Turn {
     text_logprobs: Vec<TextLogprobs>,
     /// Characters of the text before the next token (`text_offset`).
     offset: usize,
+    /// [`Asked::listed`] for the prompt of this answer. Empty: its tokens are not listed.
+    prompt: Arc<[u32]>,
+    /// How many of them were.
+    listed: usize,
     /// The log-probabilities of all tokens consumed, added up, as far as the engine reports them.
     likelihood: f64,
 }
@@ -193,11 +197,27 @@ impl Turn {
             logprobs_pending: 0,
             text_logprobs: vec![],
             offset: 0,
+            prompt: Default::default(),
+            listed: 0,
             likelihood: 0.0,
         };
         let mut out = vec![];
         first.into_iter().for_each(|p| turn.emit(p, &mut out));
         (turn, out)
+    }
+
+    /// Lists the tokens of the prompt before those of the answer. Nothing says how likely the `first` is; the
+    /// others come from the engine ([`say`]).
+    fn list_prompt(&mut self, first: TokenId, prompt: Arc<[u32]>) {
+        self.write_row([0usize.into(), Json::Null, self.token_name(first).into(), Json::Null]);
+        self.prompt = prompt;
+        self.next_of_prompt();
+    }
+
+    /// The next token to list is the one behind.
+    fn next_of_prompt(&mut self) {
+        self.listed += 1;
+        self.offset = self.prompt[self.listed] as usize;
     }
 
     pub fn reasoning_tokens(&self) -> u32 {
@@ -268,8 +288,15 @@ impl Turn {
             if self.cut.is_some() || self.parser.over() && !self.to_the_end {
                 break;
             }
+            let logprobs = logprobs.and_then(|l| l.get(i));
+            // The last entry is where the answer begins.
+            if self.listed + 1 < self.prompt.len() {
+                logprobs.into_iter().for_each(|lp| self.list(lp));
+                self.next_of_prompt();
+                continue;
+            }
             self.consumed += 1;
-            if let Some(lp) = logprobs.and_then(|l| l.get(i)) {
+            if let Some(lp) = logprobs {
                 self.likelihood += reported(lp.logprob);
                 self.list(lp);
             }
@@ -323,12 +350,15 @@ impl Turn {
 
     /// Lists the log-probabilities of a token that is about to be read, if they were asked for.
     fn list(&mut self, lp: &TokenLogprobs) {
-        let row = match self.listing {
-            None => return,
-            Some(Listing::Texts) => return self.list_text(lp),
-            Some(Listing::Tokens) => vec![self.logprob_entry(lp)],
-            Some(Listing::Columns) => self.logprob_row(lp).into(),
-        };
+        match self.listing {
+            None => {}
+            Some(Listing::Texts) => self.list_text(lp),
+            Some(Listing::Tokens) => self.write_row([self.logprob_entry(lp)]),
+            Some(Listing::Columns) => self.write_row(self.logprob_row(lp)),
+        }
+    }
+
+    fn write_row(&mut self, row: impl IntoIterator<Item = Json>) {
         for (written, entry) in self.logprobs.iter_mut().zip(row) {
             if self.logprobs_pending > 0 {
                 written.push(',');
@@ -525,6 +555,9 @@ pub(crate) struct Asked<S> {
     pub stream: bool,
     /// One request to the engine per prompt, with the seed of its first choice.
     pub prompts: Vec<GenerateRequest>,
+    /// Per prompt, if its tokens are to be listed before those of the answer: where each begins in the text
+    /// that the answer begins with, in characters, and behind the last where the answer itself does.
+    pub listed: Vec<Arc<[u32]>>,
     /// The `logit_bias` of all of them, which they get as they are submitted: it can be as long as the
     /// vocabulary, and they are up to two thousand.
     pub logit_bias: Vec<(TokenId, f32)>,
@@ -759,7 +792,11 @@ impl Run {
         match event {
             Some(Event::Started { prompt_tokens, cached_tokens, queue_wait }) => {
                 let choice = &mut self.choices[i];
-                (choice.prompt_tokens, choice.cached_tokens, choice.begun) = (prompt_tokens, cached_tokens, true);
+                (choice.cached_tokens, choice.begun) = (cached_tokens, true);
+                // One whose tokens are said is a prompt of one token to the engine.
+                if choice.turn.prompt.is_empty() {
+                    choice.prompt_tokens = prompt_tokens;
+                }
                 if let Stage::Generating(_, further) = &mut choice.stage {
                     *further = None;
                 }
@@ -847,14 +884,16 @@ impl Run {
         let total = now - self.t_submit;
         let first = self.t_first.unwrap_or(now);
         let later = usage.completion.saturating_sub(self.choices.len() as u32);
+        let turns = || self.choices.iter().map(|c| &c.turn);
+        // A prompt whose tokens were said was not read, and took the time of an answer.
+        let read = turns().all(|turn| turn.prompt.is_empty());
         let rates = Rates {
             request: total.saturating_sub(self.queue_wait),
             // Prompts read side by side share the time to the first token.
-            prefill: (self.choices.len() == self.n)
+            prefill: (read && self.choices.len() == self.n)
                 .then(|| (usage.prompt.saturating_sub(usage.cached), (first - self.t_submit).saturating_sub(self.queue_wait))),
-            decode: (later > 0).then(|| (later, now - first)),
+            decode: (read && later > 0).then(|| (later, now - first)),
         };
-        let turns = || self.choices.iter().map(|c| &c.turn);
         let invalid_json = turns().map(Turn::invalid_json_calls).sum();
         let m = self.s.metrics();
         m.count(match finish {
@@ -1037,10 +1076,18 @@ pub(crate) async fn read<T: Send + 'static>(
     read.await.unwrap_or_else(|e| Err(e.try_into_panic().map_or_else(|e| ApiError::internal(format!("reading the request: {e}")), bug)))
 }
 
+/// Has the model say a prompt, token by token, instead of reading it: that is how each of its tokens gets a
+/// log-probability. The answer goes on behind it.
+fn say(request: &mut GenerateRequest) {
+    let rest = request.prompt.split_off(1);
+    request.max_new_tokens += rest.len() as u32;
+    request.constraint = Some(Box::new(Dictation::of(&rest)));
+}
+
 /// Submits a request; `Err` is the response of one that never ran. `caller` is the span of the
 /// client's trace that made the request.
 async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Asked<S>) -> Result<(Run, S), ApiError> {
-    let Asked { shape, model, stream, mut prompts, logit_bias, n, prediction, reading } = asked;
+    let Asked { shape, model, stream, mut prompts, listed, logit_bias, n, prediction, reading } = asked;
     prompts.iter_mut().for_each(|p| p.trace = caller);
     let mut ids = fresh_seed();
     let meta = Meta {
@@ -1050,9 +1097,13 @@ async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Aske
         fingerprint: system_fingerprint(&s.config().artifact_uuid),
         trace_id: caller.map(|c| format!("{:032x}", c.trace_id)),
     };
-    let choice = |prompt: &GenerateRequest, seed: u64| {
-        let (turn, first) = Turn::new(s, &reading, prompt, seed);
-        let prompt_tokens = prompt.prompt.len() as u32;
+    let choice = |at: usize, seed: u64| {
+        let (mut turn, first) = Turn::new(s, &reading, &prompts[at], seed);
+        let prompt = &prompts[at].prompt;
+        if let Some(listed) = listed.get(at) {
+            turn.list_prompt(prompt[0], listed.clone());
+        }
+        let prompt_tokens = prompt.len() as u32;
         let prediction = Predicted::default();
         Choice {
             turn,
@@ -1067,7 +1118,10 @@ async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Aske
             last_delta: None,
         }
     };
-    let choices: Vec<Choice> = prompts.iter().flat_map(|p| std::iter::repeat_n(p, n)).map(|p| choice(p, next_random(&mut ids))).collect();
+    let choices: Vec<Choice> = (0..prompts.len() * n).map(|i| choice(i / n, next_random(&mut ids))).collect();
+    if !listed.is_empty() {
+        prompts.iter_mut().for_each(say);
+    }
     let t_submit = Instant::now();
     let mut run = Run {
         s: s.clone(),
@@ -1438,7 +1492,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
     let Common { model, stream, stop, logit_bias, .. } = req.common;
     let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: req.logprobs.map(|_| Listing::Tokens) };
-    Ok(Asked { shape, model, stream, prompts, logit_bias, n: req.n, prediction, reading })
+    Ok(Asked { shape, model, stream, prompts, listed: vec![], logit_bias, n: req.n, prediction, reading })
 }
 
 pub(crate) async fn chat_completions(received: Received) -> Response {

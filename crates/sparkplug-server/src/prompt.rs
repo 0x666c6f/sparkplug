@@ -100,17 +100,24 @@ pub fn token_text(t: &dyn Tokenizer, id: TokenId) -> String {
 /// Token ids as a text to read, control tokens by name. Between them, characters can go over several
 /// tokens.
 pub fn text_of(t: &dyn Tokenizer, ids: &[TokenId]) -> String {
+    text_and_begins(t, ids).0
+}
+
+/// [`text_of`] and, in characters, where each token begins in it: where the first character does that has
+/// bytes of it. Behind the last of them, where the text ends.
+pub fn text_and_begins(t: &dyn Tokenizer, ids: &[TokenId]) -> (String, Vec<u32>) {
     let (mut text, mut decoder) = (String::new(), t.decode_stream());
+    let (mut begins, mut chars) = (Vec::with_capacity(ids.len() + 1), 0);
     for &id in ids {
-        if t.is_special(id) {
-            text.push_str(&decoder.finish());
-            text.push_str(&token_text(t, id));
-        } else {
-            text.push_str(&decoder.push(id));
-        }
+        begins.push(chars);
+        let new = if t.is_special(id) { decoder.finish() + &token_text(t, id) } else { decoder.push(id) };
+        chars += new.chars().count() as u32;
+        text.push_str(&new);
     }
-    text.push_str(&decoder.finish());
-    text
+    let rest = decoder.finish();
+    begins.push(chars + rest.chars().count() as u32);
+    text.push_str(&rest);
+    (text, begins)
 }
 
 /// The longest name of a control token that is looked for in a text.
@@ -241,18 +248,22 @@ impl Renderer {
         Ok(prompt)
     }
 
-    /// Tokenises a text that is no conversation (`prompt` of `/v1/completions`), with `special` behind the
-    /// token that every text of the model begins with, if there is one. It is held to the same limit.
+    /// The token that every text of the model begins with, if there is one.
+    pub fn first(&self, tokenizer: &dyn Tokenizer) -> Option<TokenId> {
+        match &self.format {
+            Some(format) => format.grammar.bos().and_then(|name| tokenizer.special(name)),
+            None => Some(tokenizer.special("<s>").unwrap_or(self.bos)),
+        }
+    }
+
+    /// Tokenises a text that is no conversation (`prompt` of `/v1/completions`), with `special` behind
+    /// [the token](Self::first) that every text of the model begins with. It is held to the same limit.
     ///
     /// It is read as the model's own tokenizer reads a text. That of a model with a format of its own
     /// takes the name of a control token for the token, which is how a prompt that a client has laid out
     /// itself gets them; `mistral_common` does not, and has such a client send token ids.
     pub fn text(&self, tokenizer: &dyn Tokenizer, text: &str, special: bool, max_context: u32) -> Result<Vec<TokenId>, ApiError> {
-        let first = match &self.format {
-            Some(format) => format.grammar.bos().and_then(|name| tokenizer.special(name)),
-            None => Some(tokenizer.special("<s>").unwrap_or(self.bos)),
-        };
-        let mut tokens: Vec<TokenId> = first.filter(|_| special).into_iter().collect();
+        let mut tokens: Vec<TokenId> = self.first(tokenizer).filter(|_| special).into_iter().collect();
         let pieces = if self.format.is_some() { at_names(tokenizer, text) } else { vec![(text, None)] };
         let at_least = |longest| pieces.iter().map(|(text, control)| text.len().div_ceil(longest) + control.iter().len()).sum::<usize>();
         self.can_fit("prompt", tokenizer, max_context, |longest| tokens.len() + at_least(longest))?;

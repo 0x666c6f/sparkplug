@@ -5,6 +5,7 @@
 //! prompt. What the model writes comes back as it is: no reasoning, no tool calls, control tokens left
 //! out. Everything else — sampling, stop strings, the cache, the accounting — is as in a chat.
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::response::Response;
@@ -14,7 +15,7 @@ use crate::chat::{answer, sse, usage_chunk, Asked, Choice, Listing, Reading, Rec
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::parser::{Markup, Piece};
-use crate::prompt::{check_length, text_of, Start};
+use crate::prompt::{check_length, text_and_begins, Start};
 use crate::schema::{article, choices, token_ids, Common, Fields, MOST_CHOICES};
 use crate::template::pyjson::Value;
 use crate::AppState;
@@ -115,12 +116,15 @@ struct Prompts {
     tokens: Vec<Vec<TokenId>>,
     /// Their texts, if the answers are to begin with them.
     echo: Vec<String>,
+    /// [`Asked::listed`].
+    listed: Vec<Arc<[u32]>>,
 }
 
 /// `prompt`: a text or a list of token ids, or a list of either. Ids are taken as they are, a text gets
 /// the token in front that every text of the model begins with. `answers`: how many each prompt will have,
-/// of which `n` are returned.
-fn prompts(s: &AppState, body: &Fields, n: usize, answers: usize) -> Result<Prompts, ApiError> {
+/// of which `n` are returned. `listed`: whether the tokens are listed as those of the answers are, with
+/// their log-probabilities.
+fn prompts(s: &AppState, body: &Fields, n: usize, answers: usize, listed: bool) -> Result<Prompts, ApiError> {
     let invalid = |message: String| Err(ApiError::invalid_value("prompt", message));
     let (t, limits, max_context) = (s.tokenizer().as_ref(), s.limits(), s.engine().info().max_context);
     let special = body.boolean("add_special_tokens")?.unwrap_or(true);
@@ -132,7 +136,7 @@ fn prompts(s: &AppState, body: &Fields, n: usize, answers: usize) -> Result<Prom
     if list.len() * answers > MOST_ANSWERS {
         return invalid(format!("{} prompts with {answers} answers each: a request can have {MOST_ANSWERS} answers", list.len()));
     }
-    let mut prompts = Prompts { tokens: vec![], echo: vec![] };
+    let mut prompts = Prompts { tokens: vec![], echo: vec![], listed: vec![] };
     let (mut echoed, most) = (0, s.config().max_body_bytes);
     for (i, v) in list.iter().enumerate() {
         let name = if several.is_some() { format!("prompt[{i}]") } else { "prompt".to_owned() };
@@ -148,9 +152,18 @@ fn prompts(s: &AppState, body: &Fields, n: usize, answers: usize) -> Result<Prom
         if tokens.is_empty() {
             return invalid(format!("`{name}` is empty: there is nothing to go on from"));
         }
+        if listed && tokens[1..].iter().any(|id| s.specials().ends.contains(id)) {
+            return invalid(format!("`{name}` goes on behind a token that ends a text: the model does not say how likely that is"));
+        }
         if echo {
+            // The token in front of a text is not in it.
+            let added = text.and_then(|_| s.renderer().first(t)).filter(|_| special).iter().len();
+            let (spelled, begins) = if text.is_none() || listed { text_and_begins(t, &tokens[added..]) } else { Default::default() };
+            if listed {
+                prompts.listed.push(std::iter::repeat_n(0, added).chain(begins).collect());
+            }
             // A text as it was sent, not as its tokens spell it.
-            let text = text.cloned().unwrap_or_else(|| text_of(t, &tokens));
+            let text = text.cloned().unwrap_or(spelled);
             // Many answers to a few long prompts would be gigabytes. One to each is no more than was sent.
             echoed += text.len() * n;
             if echoed > most {
@@ -181,23 +194,28 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
     let common = Common::read(&body, &s.limits(), &[COMPLETION_FIELDS])?;
     let n = choices(&body)?;
     let candidates = best_of(&body, n, common.stream)?;
-    let max_tokens = body.budget("max_tokens")?.unwrap_or(DEFAULT_MAX_TOKENS);
     let logprobs = body.alternatives("logprobs")?;
+    // How likely the prompts are, and with no budget nothing else.
+    let listed = logprobs.is_some() && body.boolean("echo")? == Some(true);
+    let max_tokens = match body.int("max_tokens")? {
+        Some(0) if listed => 0,
+        _ => body.budget("max_tokens")?.unwrap_or(DEFAULT_MAX_TOKENS),
+    };
     let include_usage = body.include_usage()?;
     if body.string("suffix")?.is_some_and(|suffix| !suffix.is_empty()) {
         return Err(ApiError::unsupported_parameter("suffix", "the model goes on with a text; it does not fill in what is missing before a `suffix`"));
     }
-    if logprobs.is_some() && body.boolean("echo")? == Some(true) {
-        return Err(ApiError::unsupported_parameter("echo", "`echo` with `logprobs` is not supported: the tokens of the prompt have no log-probabilities"));
+    let Prompts { tokens, echo, listed } = prompts(s, &body, n, candidates, listed)?;
+    if max_tokens == 0 && tokens.iter().any(|tokens| tokens.len() == 1) {
+        return Err(ApiError::invalid_value("max_tokens", "`max_tokens` must be at least 1 for a prompt of one token, which nothing says the likelihood of"));
     }
-    let Prompts { tokens, echo } = prompts(s, &body, n, candidates)?;
     // The likeliest cannot be told without the log-probabilities.
     let reported = logprobs.or((candidates > n).then_some(0));
     let prompts = tokens.into_iter().map(|tokens| s.generate(tokens, Some(max_tokens), reported, &common)).collect();
     let shape = Completions { echo, n, include_usage };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup: Markup::Plain, start: Start::Content, max_calls: 0, stop: stop.into(), logprobs: logprobs.map(|_| Listing::Columns) };
-    Ok(Asked { shape, model, stream, prompts, logit_bias, n: candidates, prediction: vec![], reading })
+    Ok(Asked { shape, model, stream, prompts, listed, logit_bias, n: candidates, prediction: vec![], reading })
 }
 
 pub(crate) async fn completions(received: Received) -> Response {

@@ -253,6 +253,7 @@ REQUESTS = {
 # Fields that need another one.
 NEEDS = {
     (CHAT, "top_logprobs"): {"logprobs": True},
+    (COMPLETIONS, "max_tokens"): {"echo": True, "logprobs": 1},
     (CHAT, "tool_choice"): {"tools": [{"function": {"name": "x"}}]},
     ("/tokenize", "tool_choice"): {"tools": [{"function": {"name": "x"}}]},
     (RESPONSES, "tool_choice"): {"tools": [{"type": "function", "name": "x"}]},
@@ -453,6 +454,7 @@ class Replies(unittest.TestCase):
         self.both_ways(tiny, CHAT, {"messages": [USER], **LONG, "stop": "aa"})
         self.both_ways(tiny, COMPLETIONS, {"prompt": "x", **LONG, "max_tokens": 3, "logprobs": 2})
         self.both_ways(tiny, COMPLETIONS, {"prompt": ["x", [1, 2]], **SHORT, "n": 2, "echo": True})
+        self.both_ways(tiny, COMPLETIONS, {"prompt": "xyz", **LONG, "max_tokens": 0, "echo": True, "logprobs": 1})
         tiny.ask(CHAT, {"messages": [USER], **LONG, "max_tokens": 3, "stream": True})
 
     def echoes(self) -> None:

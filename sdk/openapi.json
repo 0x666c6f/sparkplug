@@ -2347,8 +2347,8 @@
                   "integer",
                   "null"
                 ],
-                "minimum": 1,
-                "description": "The most tokens of an answer. Default: 16."
+                "minimum": 0,
+                "description": "The most tokens of an answer. Default: 16. None at all with `echo` and `logprobs` only: how likely the prompt is, and no answer."
               },
               "n": {
                 "type": [
@@ -2382,7 +2382,7 @@
                   "boolean",
                   "null"
                 ],
-                "description": "Whether the answer begins with the prompt. Not together with `logprobs`. All answers together repeat at most `--max-body-bytes` of their prompts."
+                "description": "Whether the answer begins with the prompt. With `logprobs` the tokens of the prompt are listed as well. All answers together repeat at most `--max-body-bytes` of their prompts."
               },
               "suffix": {
                 "type": [
@@ -2424,8 +2424,12 @@
           "token_logprobs": {
             "type": "array",
             "items": {
-              "type": "number"
-            }
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "description": "`null` for the first token of a prompt."
           },
           "tokens": {
             "type": "array",
@@ -2436,11 +2440,15 @@
           "top_logprobs": {
             "type": "array",
             "items": {
-              "type": "object",
+              "type": [
+                "object",
+                "null"
+              ],
               "additionalProperties": {
                 "type": "number"
               }
-            }
+            },
+            "description": "`null` for the first token of a prompt."
           }
         },
         "description": "Lists of the same length, one entry per token."

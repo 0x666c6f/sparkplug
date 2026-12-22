@@ -325,8 +325,9 @@ test fails if one more appears or one disappears. Behind them are these decision
     prompts times candidates. `best_of` goes up to 128 (OpenAI: 20), ranks by the mean log-probability of the
     tokens, and in a stream cannot be more than `n`. `text_offset` counts characters of the returned text,
     the sampled token is always among `top_logprobs`, and a token that is half a character is
-    `bytes:\xc3`. `suffix`, and `echo` together with `logprobs`, are refused: the engine has no
-    log-probabilities of a prompt.
+    `bytes:\xc3`. `suffix` is refused. With `echo` and `logprobs` together the tokens of the prompt are
+    listed too: the engine reads the first and is made to say the others (`engine::Dictation`), which takes
+    about as long as an answer of that length with every draft right.
 36. **Control tokens in a text prompt.** `mistral_common` never reads the name of a control token as the
     token, so for its models a prompt that has some is sent as token ids. The tokenizers of the other two
     formats do, and so does the server for them.
@@ -412,8 +413,6 @@ the decisions a client meets:
 
 Since W6:
 
-- **`echo` with `logprobs`**, which evaluation harnesses use to score a text, needs the log-probabilities of
-  the prompt's tokens from the engine.
 - **A drain while choices of a request still wait in the server** fails that request with `shutting_down`:
   the engine takes no more.
 - **`n > 1` with `x_cache: "use_only"` or `"bypass"`** reads the prompt once per choice, since nothing of it
@@ -432,3 +431,4 @@ Done since, and once on this list:
   which the engine counts (2e6e61a).
 - **What came of a `prediction`**: `usage` has `accepted_prediction_tokens` and `rejected_prediction_tokens`.
   The engine's host drafter counts them, so both are 0 without `--drafter hybrid`.
+- **`echo` with `logprobs`**, which evaluation harnesses use to score a text (item 35).

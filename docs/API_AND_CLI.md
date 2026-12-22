@@ -896,16 +896,21 @@ control tokens are left out of the text. The rest:
 | Field | Type | Notes |
 |---|---|---|
 | `prompt` | string, array of token ids, or an array of either | required, not empty. Each prompt gets `n` answers, in the order of the prompts |
-| `max_tokens` | integer | default 16, as at OpenAI |
+| `max_tokens` | integer | default 16, as at OpenAI. 0 with `echo` and `logprobs` only: how likely the prompt is, and no answer |
 | `n`, `best_of` | integer 1–128 | `best_of` answers are generated per prompt and the `n` likeliest per token returned; not more than `n` with `stream`. A request can have 2,048 answers |
 | `logprobs` | integer 0–20 | the columns `tokens`, `token_logprobs`, `top_logprobs`, `text_offset`. The sampled token is always among the alternatives, and one that is no text by itself is `bytes:\xc3` |
-| `echo` | boolean | the answers begin with the prompt; not together with `logprobs` |
+| `echo` | boolean | the answers begin with the prompt. With `logprobs` its tokens are listed as well, before those of the answer; the first one's `token_logprobs` and `top_logprobs` are `null` |
 | `add_special_tokens` | boolean | extension, default true: a text gets the token in front that every text of the model begins with |
 | `suffix` | string | refused unless empty |
 | `response_format` | object | refused unless `{"type":"text"}`: chats and responses can be held to a format (§6.5) |
 
 The answer is a `text_completion` with `choices[].{index, text, logprobs, finish_reason}` and `usage`; a
 stream is chunks of the same shape and ends with `data: [DONE]`.
+
+The log-probabilities of a prompt take about as long as an answer of its length with every draft right: the
+engine reads the first token and is made to say the others, in windows of its largest K, for each of the
+`n` answers anew. Nothing of such a prompt comes from the cache, and the penalties count its tokens as said.
+A prompt with a token inside that ends a text is refused.
 
 A control token spelled in a prompt is ordinary text to a Mistral model, as in `mistral_common`: send
 token ids. The tokenizers of Qwen4 and Muse-Glimmer take the names for the tokens, and so does the
