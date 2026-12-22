@@ -10,6 +10,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - Diagnostic bundles hold no IP address and no name given with `--host` any more: they become `address` and `host`. The
   addresses that every machine has stay, such as 127.0.0.1 and 0.0.0.0.
+- A bundle that is written after a fault has 6 s to get to the disk, not 2 s (`Shelf::FAULT_GRACE` in `sparkplug-diag`),
+  as the disk may be busy.
 
 ## [0.1.0] - 2026-12-22
 

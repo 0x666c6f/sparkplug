@@ -36,6 +36,12 @@ const DONE: u8 = 2;
 const GIVEN_UP: u8 = 3;
 
 impl Shelf {
+    /// How long a server waits for its bundle after a fault: the deadline of [`Shelf::put`], from the fault on. It is more
+    /// than the 2 s in which the connections close, as the disk may be busy. Beside builds, 15 of 60 bundles of 3 MB took
+    /// longer than those, the longest 5.7 s `[MEASURED-CPU]`. Nobody waits longer than the disk needs. The process ends
+    /// 10 s after a fault, so what else has to be done by then goes beside it and not behind it.
+    pub const FAULT_GRACE: Duration = Duration::from_secs(6);
+
     /// The newest five in `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Shelf {
         Shelf { dir: dir.into(), keep: 5 }
@@ -51,7 +57,7 @@ impl Shelf {
     /// Writes a bundle and takes the oldest ones away. `None` if that failed or the deadline came first: the
     /// log says why, and nothing is left behind.
     ///
-    /// The caller waits, so call it where that is allowed.
+    /// The caller waits, so call it where that is allowed: after a fault for [`Shelf::FAULT_GRACE`] at most.
     pub fn put(&self, parts: Vec<Part>, meta: &Meta, redactor: &Redactor, deadline: Instant) -> Option<PathBuf> {
         match self.try_put(parts, meta, redactor, deadline) {
             Ok(path) => {
@@ -242,6 +248,14 @@ mod tests {
             done.load(SeqCst) == 1
         };
         assert!((0..100).any(in_time));
+    }
+
+    #[test]
+    fn a_fault_leaves_time_for_a_busy_disk_and_the_process_still_ends_in_time() {
+        assert_eq!(Shelf::FAULT_GRACE, Duration::from_secs(6));
+        // The longest of 60 bundles beside builds, and `FAULT_EXIT` of `sparkplug serve`.
+        let (longest, end) = (Duration::from_millis(5700), Duration::from_secs(10));
+        assert!(longest < Shelf::FAULT_GRACE && Shelf::FAULT_GRACE + GRACE < end);
     }
 
     #[test]

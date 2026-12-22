@@ -6,10 +6,6 @@ use std::time::{Duration, Instant};
 use sparkplug_core::telemetry::{Mode, SpanKind, Telemetry};
 use sparkplug_diag::{count_panics, examine, fault, host_parts, part, read, trace, Meta, Part, Reason, Redactor, Shelf, Where};
 
-/// `CLOSE_GRACE` of a server: so long its connections have to close after a fault, and the bundle is written
-/// beside that. There it is 2 s. The disk of a machine that runs tests may be busy.
-const CLOSE_GRACE: Duration = Duration::from_secs(30);
-
 #[tokio::test]
 async fn a_server_whose_engine_fails_leaves_a_bundle() {
     // At the start, once. This runs within the panic: it counts, and neither waits nor panics. Where the engine counts
@@ -33,7 +29,8 @@ async fn a_server_whose_engine_fails_leaves_a_bundle() {
 
     // `engine.failed()` has given this.
     let error = "engine thread panicked with key-from-a-file".to_string();
-    let deadline = Instant::now() + CLOSE_GRACE;
+    // A server waits for `Shelf::FAULT_GRACE` itself. The disk of a machine that runs tests may be busier than its own.
+    let deadline = Instant::now() + 5 * Shelf::FAULT_GRACE;
     // Not on a thread of the runtime: it waits. With `tokio::join!` it goes on while the connections close.
     let bundle = tokio::task::spawn_blocking(move || {
         let mut metrics = String::new();
