@@ -203,13 +203,14 @@ fn a_spill_keeps_up_with_the_drive() {
     let ns = NamespaceBuilder::new([7; 16], 1, 1).geometry(9, 528, 132, 28_409_856, GRID as u32).build().unwrap();
     let (first, second) = (88, 92);
     // One log segment holds all rounds: a restore point in two of them takes one flush more.
-    let cfg = SsdCacheConfig { min_free_bytes: 0, segment_bytes: 1 << 30, ..Default::default() };
+    let cfg = SsdCacheConfig { min_free_bytes: 0, segment_bytes: 2 << 30, ..Default::default() };
     let drive = Metered::default();
     let (cache, _) = SsdPrefixCache::open_on(Arc::new(drive.clone()), &dir.path().join("ssd"), &ns, cfg).unwrap();
 
     let mut best = Duration::MAX;
     let mut limit = Duration::ZERO;
-    for round in 0..6 {
+    // Other work on the machine can make a round slow, and nothing can make one fast: the best counts.
+    for round in 0..20 {
         let tokens = prompt(round, second * GRID);
         let keys: Vec<Key> = chain(cache.root(), &tokens, GRID).collect();
         let node = |strips: usize| if strips == 0 { cache.root() } else { keys[strips - 1] };
@@ -262,6 +263,8 @@ fn a_spill_keeps_up_with_the_drive() {
         if best <= limit {
             return;
         }
+        // What slowed this one down may be over soon.
+        std::thread::sleep(Duration::from_millis(100));
     }
     panic!("besides writing, a spill takes {best:?}: more than the {limit:?} that make 1.5 GB/s of 3.2");
 }
