@@ -171,8 +171,8 @@ server passes the engine all it knows of as `stop_token_ids`: the engine's own, 
 from the text of a chat request to a prompt (`ServerConfig::format`). How the answers are read is here,
 because that is part of the stream. Without a `format` everything is as before.
 
-**`prediction`** is checked, turned into tokens and handed to `TokenSource::submit_predicted`. The engine's
-implementation of that leaves it unused until `GenerateRequest` has a field for it.
+**`prediction`** is checked, turned into tokens and handed to `TokenSource::submit_predicted`. The engine
+tells it to the host drafter it lends the request (`HostDrafter::predict`), if it was opened with one.
 
 Tests: `tests/{completions,responses}.rs`; A29, A50–A58, A60, A61 and A70–A75 in `tests/chat.rs`;
 `tests/http.rs` for `/v1/models/{id}`, the tokenizer's endpoints and the 405; answers of the two formats, and

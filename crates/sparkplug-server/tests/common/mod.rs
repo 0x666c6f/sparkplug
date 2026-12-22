@@ -14,7 +14,9 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, KernelCall};
 use sparkplug_core::engine::request::{TokenLogprobs, Usage};
-use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, RouterConfig, Timings};
+use sparkplug_core::engine::{
+    Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, HostDrafterFactory, RouterConfig, Timings,
+};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
@@ -41,11 +43,13 @@ pub struct EngineOptions {
     pub queue_capacity: usize,
     pub pause_on: Option<CallFilter>,
     pub fail_on: Option<CallFilter>,
+    /// A host drafter (`Engine::open_with_drafter`).
+    pub host: Option<HostDrafterFactory>,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        EngineOptions { slots: 2, max_context: 1024, max_concurrency: 2, queue_capacity: 8, pause_on: None, fail_on: None }
+        EngineOptions { slots: 2, max_context: 1024, max_concurrency: 2, queue_capacity: 8, pause_on: None, fail_on: None, host: None }
     }
 }
 
@@ -86,7 +90,7 @@ pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
         head: HeadConfig { screen: false, ..Default::default() },
         ..Default::default()
     };
-    let engine = Engine::open(cfg, EngineParts { arch, weights: store, backend, pool: Box::new(pool) }).unwrap();
+    let engine = Engine::open_with_drafter(cfg, EngineParts { arch, weights: store, backend, pool: Box::new(pool) }, o.host).unwrap();
     (Arc::new(engine), tokenizer, gate)
 }
 

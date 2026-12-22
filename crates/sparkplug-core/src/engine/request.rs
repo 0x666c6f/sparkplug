@@ -17,6 +17,10 @@ use crate::telemetry::{CacheOutcome, Mode, Quantiles};
 pub struct GenerateRequest {
     /// BOS included.
     pub prompt: Vec<TokenId>,
+    /// The answer the request expects, or a text it will repeat in large parts, such as the file it edits;
+    /// empty if there is none. It is for the host drafter (`HostDrafter::predict`), so it changes how many
+    /// tokens a step emits, never which.
+    pub prediction: Vec<TokenId>,
     pub max_new_tokens: u32,
     pub sampling: SamplingParams,
     pub stop_token_ids: SmallVec<[TokenId; 4]>,
@@ -42,6 +46,7 @@ impl GenerateRequest {
     pub fn greedy(prompt: Vec<TokenId>, max_new_tokens: u32) -> Self {
         GenerateRequest {
             prompt,
+            prediction: vec![],
             max_new_tokens,
             sampling: SamplingParams::greedy(),
             stop_token_ids: SmallVec::new(),

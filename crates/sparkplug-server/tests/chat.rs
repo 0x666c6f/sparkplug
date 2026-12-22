@@ -5,13 +5,14 @@
 //! chooses exactly what the model says and sees exactly what the engine was asked.
 mod common;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
 use sparkplug_core::engine::request::Usage;
-use sparkplug_core::engine::{Event, FinishReason, Timings};
+use sparkplug_core::engine::{Event, FinishReason, HostDrafter, HostDrafterFactory, Timings};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{CachePolicy, EngineError, Rejected};
 use sparkplug_server::{Grammar, ReasoningField, ServerConfig, StreamGranularity};
@@ -1511,7 +1512,7 @@ async fn a60_a_prediction_goes_to_the_drafter_and_nowhere_else() {
     assert_eq!(predictions(), [&nothing[..]]);
 }
 
-/// The engine has no use for it yet. It says what it would have said.
+/// Whatever a client predicts, the model says what it would have said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a61_a_prediction_changes_no_answer() {
     let rig = real(server_config(), EngineOptions::default());
@@ -1524,6 +1525,34 @@ async fn a61_a_prediction_changes_no_answer() {
             assert_eq!((message(&v), &v["usage"], finish(&v)), (message(&plain), &plain["usage"], finish(&plain)), "{sampling}");
         }
     }
+}
+
+/// What the engine's drafters are told to expect.
+struct Told(Arc<Mutex<Vec<Vec<TokenId>>>>);
+
+impl HostDrafter for Told {
+    fn begin(&mut self, _: &[TokenId]) {}
+    fn predict(&mut self, prediction: &[TokenId]) {
+        self.0.lock().unwrap().push(prediction.to_vec());
+    }
+    fn extend(&mut self, _: &[TokenId]) {}
+    fn propose(&mut self, _: &mut [TokenId]) -> usize {
+        0
+    }
+    fn observe(&mut self, _: usize, _: usize, _: bool) {}
+}
+
+/// The engine itself passes it on, for each choice: from the body of a request to its drafter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a62_the_engine_tells_its_drafter_what_a_request_predicts() {
+    let told = Arc::new(Mutex::new(vec![]));
+    let drafters = told.clone();
+    let host: HostDrafterFactory = Arc::new(move || Box::new(Told(drafters.clone())));
+    let rig = real(server_config(), EngineOptions { host: Some(host), ..Default::default() });
+    rig.complete(&body(r#""max_tokens": 2"#)).await;
+    assert!(told.lock().unwrap().is_empty(), "a request that predicts nothing");
+    rig.complete(&body(r#""max_tokens": 2, "n": 2, "prediction": {"type": "content", "content": "fn main() {}"}"#)).await;
+    assert_eq!(*told.lock().unwrap(), vec![rig.tok_text("fn main() {}"); 2]);
 }
 
 // ---------------------------------------------------------------------------------------------

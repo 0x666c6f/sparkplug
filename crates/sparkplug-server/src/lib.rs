@@ -208,7 +208,7 @@ pub trait TokenSource: Send + Sync {
 
     /// [`TokenSource::submit`] of a request whose client says what the answer probably is
     /// (`prediction`, §6.1), as tokens. It is a hint for the drafter and never changes the answer, so
-    /// a source may leave it: the engine does, until its request has a field for it.
+    /// a source may leave it.
     fn submit_predicted(&self, req: GenerateRequest, prediction: &[TokenId]) -> Result<Generation, Rejected> {
         let _ = prediction;
         self.submit(req)
@@ -226,6 +226,10 @@ pub trait TokenSource: Send + Sync {
 impl TokenSource for Engine {
     fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
         Engine::submit(self, req)
+    }
+
+    fn submit_predicted(&self, req: GenerateRequest, prediction: &[TokenId]) -> Result<Generation, Rejected> {
+        Engine::submit(self, GenerateRequest { prediction: prediction.to_vec(), ..req })
     }
 
     fn ends_what_is_cancelled(&self) -> bool {

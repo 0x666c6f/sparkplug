@@ -34,6 +34,12 @@ use crate::ids::TokenId;
 pub trait HostDrafter: Send {
     /// A new request: forgets the last one and takes its prompt.
     fn begin(&mut self, prompt: &[TokenId]);
+    /// The answer that a request expects behind the tokens given so far (`GenerateRequest::prediction`),
+    /// after [`begin`](Self::begin) if it has one. A drafter that copies from what came before takes it like
+    /// that; one that has no use for it leaves it out, as here.
+    fn predict(&mut self, prediction: &[TokenId]) {
+        let _ = prediction;
+    }
     /// Tokens the request emitted, in order: each step's, the first token's among them.
     fn extend(&mut self, emitted: &[TokenId]);
     /// Up to `out.len()` drafts for the tokens after the last one given; returns how many were written.

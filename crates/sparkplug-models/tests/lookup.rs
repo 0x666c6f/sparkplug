@@ -1,4 +1,4 @@
-//! H-1…H-13 and H-15: windows whose drafts the host wrote ([`HostDrafter`], docs/V2_SPEC_TREE.md
+//! H-1…H-13, H-15 and H-16: windows whose drafts the host wrote ([`HostDrafter`], docs/V2_SPEC_TREE.md
 //! §7.1), at seam S1 on the tiny fixture and the reference backend. (`lookup_alloc` has H-14,
 //! `hybrid_drafter` the host's windows between the MTP drafter's.) C-5: the windows a constraint writes.
 //!
@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use common::*;
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, HeadConfig, HostDraftConfig, HostDrafterFactory, KPolicy};
+use sparkplug_core::engine::{
+    emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, HeadConfig, HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy,
+};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
 use sparkplug_core::telemetry::Mode;
 use sparkplug_core::{CachePolicy, SamplingParams, StatePool};
@@ -458,4 +460,55 @@ fn c5_certain_text_is_drafted_and_a_refused_draft_leaves_no_trace() {
         let ev = r.run(GenerateRequest { max_new_tokens: budget, ..request(&rule, None) });
         assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), (want[..budget as usize].to_vec(), Some(FinishReason::Length)), "budget {budget}");
     }
+}
+
+/// H-16: a request's prediction reaches the drafter it is lent, behind its prompt, and no other request's.
+/// One that is right fills every window, one that is not costs nothing but rows, and the answer is that of
+/// K = 0 each time.
+#[test]
+fn h16_the_prediction_of_a_request_reaches_its_drafter() {
+    let base = rig();
+    let prompt = long_prompt(&base, 30);
+    let want = emitted_tokens(&base.run(fixed(&prompt, 57)));
+    let host: HostDrafterFactory = Arc::new(|| Box::new(Predicted::default()));
+    let r = rig_with(RigOptions { window: WindowLimits::for_k(7).unwrap(), host: Some(host), ..Default::default() });
+    let steps = |prediction: &[TokenId]| {
+        let ev = r.run(GenerateRequest { prediction: prediction.to_vec(), ..fixed(&prompt, 57) });
+        assert_eq!(emitted_tokens(&ev), want);
+        token_events(&ev)
+    };
+    assert_eq!(steps(&[]), [1; 57]);
+    // The first token is the prefill's.
+    assert_eq!(steps(&want), [1, 8, 8, 8, 8, 8, 8, 8]);
+    assert_eq!(steps(&[]), [1; 57], "the next request says itself what it expects");
+    let wrong: Vec<TokenId> = want.iter().map(|&t| (t + 1) % 512).collect();
+    assert_eq!(steps(&[&want[..9], &wrong[9..]].concat()), [vec![1, 8], vec![1; 48]].concat());
+}
+
+/// Drafts from the prediction alone, for as long as the answer is what it says.
+#[derive(Default)]
+struct Predicted {
+    begun: bool,
+    /// What is left of the prediction.
+    rest: Vec<TokenId>,
+}
+
+impl HostDrafter for Predicted {
+    fn begin(&mut self, _: &[TokenId]) {
+        (self.begun, self.rest) = (true, vec![]);
+    }
+    fn predict(&mut self, prediction: &[TokenId]) {
+        assert!(std::mem::take(&mut self.begun), "right behind the prompt, once");
+        self.rest = prediction.to_vec();
+    }
+    fn extend(&mut self, emitted: &[TokenId]) {
+        self.begun = false;
+        self.rest = self.rest.strip_prefix(emitted).unwrap_or_default().to_vec();
+    }
+    fn propose(&mut self, out: &mut [TokenId]) -> usize {
+        let n = out.len().min(self.rest.len());
+        out[..n].copy_from_slice(&self.rest[..n]);
+        n
+    }
+    fn observe(&mut self, _: usize, _: usize, _: bool) {}
 }

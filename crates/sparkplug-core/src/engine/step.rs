@@ -791,6 +791,9 @@ impl Runner {
             a.drafting.host = self.drafters.pop();
             if let Some(h) = a.drafting.host.as_mut() {
                 h.begin(&a.q.req.prompt);
+                if !a.q.req.prediction.is_empty() {
+                    h.predict(&a.q.req.prediction);
+                }
             }
         }
     }
