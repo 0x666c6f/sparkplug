@@ -4,8 +4,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+use crate::guard;
+
 /// What `/healthz` and every later request say of an engine that has failed; the reason is in the log.
 pub(crate) const ENGINE_FAILED: &str = "the engine failed; see the server log";
+
+/// The code of [`ApiError::memory_full`].
+const MEMORY_FULL: &str = "memory_full";
 
 /// One row of the error table: HTTP status, `type`, `code`, and the offending field.
 #[derive(Debug, Clone, PartialEq)]
@@ -99,9 +104,18 @@ impl ApiError {
         ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", "request_too_large", format!("the body exceeds {limit} bytes"))
     }
 
-    /// 429, with `Retry-After: 1`.
+    /// 429, with `Retry-After: 1`. While a request is refused for want of memory, that instead.
     pub fn queue_full() -> ApiError {
-        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "queue_full", "the request queue is full; retry shortly")
+        match guard::no_place() {
+            Some(short) => ApiError::memory_full(short.to_string()),
+            None => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "queue_full", "the request queue is full; retry shortly"),
+        }
+    }
+
+    /// 429, with `Retry-After: 5`: the machine has not the memory for the state of this request now.
+    pub fn memory_full(why: impl std::fmt::Display) -> ApiError {
+        let message = format!("not enough free memory for this request; retry later, or with a shorter prompt ({why})");
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", MEMORY_FULL, message)
     }
 
     /// 503: no slot was free for as long as the request may wait for one.
@@ -144,6 +158,8 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut r = (self.status, Json(self.body())).into_response();
         let (name, value) = match self.status {
+            // Memory comes back with the end of an answer, or when somebody else lets go of it.
+            StatusCode::TOO_MANY_REQUESTS if self.code == MEMORY_FULL => (header::RETRY_AFTER, "5"),
             StatusCode::TOO_MANY_REQUESTS => (header::RETRY_AFTER, "1"),
             // What is left of the request is not read, so the connection is of no use for another.
             StatusCode::REQUEST_TIMEOUT | StatusCode::PAYLOAD_TOO_LARGE => (header::CONNECTION, "close"),
@@ -160,7 +176,7 @@ mod tests {
 
     #[test]
     fn every_row_of_the_error_table_has_its_status_type_and_code() {
-        let rows: [(ApiError, u16, &str, &str); 16] = [
+        let rows: [(ApiError, u16, &str, &str); 17] = [
             (ApiError::invalid_json("x"), 400, "invalid_request_error", "invalid_json"),
             (ApiError::invalid_value("temperature", "x"), 400, "invalid_request_error", "invalid_value"),
             (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
@@ -173,6 +189,7 @@ mod tests {
             (ApiError::request_timeout(), 408, "invalid_request_error", "request_timeout"),
             (ApiError::request_too_large(10), 413, "invalid_request_error", "request_too_large"),
             (ApiError::queue_full(), 429, "rate_limit_error", "queue_full"),
+            (ApiError::memory_full("x"), 429, "rate_limit_error", "memory_full"),
             (ApiError::internal("x"), 500, "server_error", "internal_error"),
             (ApiError::device_fault("x"), 500, "server_error", "device_fault"),
             (ApiError::not_ready(), 503, "server_error", "not_ready"),
@@ -191,6 +208,7 @@ mod tests {
         }
         let header = |e: ApiError, name| e.into_response().headers().get(name).map(|v| v.to_str().unwrap().to_owned());
         assert_eq!(header(ApiError::queue_full(), header::RETRY_AFTER).as_deref(), Some("1"));
+        assert_eq!(header(ApiError::memory_full("x"), header::RETRY_AFTER).as_deref(), Some("5"));
         assert_eq!(header(ApiError::not_ready(), header::RETRY_AFTER), None);
         for (e, close) in [(ApiError::request_timeout(), Some("close")), (ApiError::request_too_large(1), Some("close")), (ApiError::queue_full(), None)] {
             assert_eq!(header(e, header::CONNECTION).as_deref(), close);

@@ -23,7 +23,7 @@ use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedB
 use sparkplug_core::{ByteTokenizer, HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
 use sparkplug_format::{MemStore, Tekken};
 use sparkplug_server::template::{Rendered, Segment};
-use sparkplug_server::{router, AppState, ChatFormat, Grammar, ServerConfig, TokenSource};
+use sparkplug_server::{router, AppState, ChatFormat, Grammar, Guard, ServerConfig, TokenSource};
 use tower::ServiceExt;
 
 /// The bytes of the tiny artifact, converted once per test binary.
@@ -424,10 +424,15 @@ pub const FORMATS: [Grammar; 2] = [Grammar::Qwen4, Grammar::MuseGlimmer];
 
 /// A server over the real engine.
 pub fn real(cfg: ServerConfig, o: EngineOptions) -> Rig {
+    guarded(cfg, o, |guard| guard)
+}
+
+/// [`real`] with a say in what stands between the server and the engine.
+pub fn guarded(cfg: ServerConfig, o: EngineOptions, with: impl FnOnce(Guard) -> Guard) -> Rig {
     let cfg = ServerConfig { max_concurrency: o.max_concurrency, ..cfg };
     let (engine, tok, gate) = engine(o);
     let info = engine.info();
-    let state = AppState::new(engine.clone(), Arc::new(tok.clone()), cfg);
+    let state = AppState::guarded(Arc::new(with(Guard::new(engine.clone()))), Arc::new(tok.clone()), cfg);
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
     let names = &sparkplug_format::fixture::SPECIALS;
     Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate, names }
