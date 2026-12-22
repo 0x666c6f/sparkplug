@@ -9,7 +9,7 @@ use super::*;
 use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE};
 use crate::key::{chain, key_of};
 use crate::sim::{DirOps, Fault, OpKind, SimFs, Unsynced};
-use crate::testing::{audit, exact, fill_payload, prompt, restore, spill, Collected};
+use crate::testing::{audit, exact, fill_node, prompt, restore, spill, Collected};
 use crate::NamespaceBuilder;
 
 const STRIDE: u64 = 8;
@@ -119,7 +119,7 @@ fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) -> bool {
     let mut chunk = cache.chunk().unwrap();
     for r in records {
         let payload = chunk.push(r.kind, r.key, r.parent, r.position).unwrap();
-        fill_payload(&cache.layout(), r.kind, &r.key, &r.tokens, payload);
+        fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, payload);
     }
     txn.submit(chunk);
     let receipt = txn.commit().unwrap();
@@ -433,7 +433,7 @@ fn a_receipt_says_what_became_of_a_transaction() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     for r in whole(&b) {
-        fill_payload(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+        fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     }
     txn.submit(chunk);
     let receipt = txn.commit().unwrap();
@@ -453,7 +453,7 @@ fn an_abandoned_transaction_leaves_no_bytes() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     for r in raw_path(&cache, &tokens, 4, true) {
-        fill_payload(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+        fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     }
     txn.submit(chunk);
     assert!(cache.flush(WAIT));
@@ -467,7 +467,7 @@ fn an_abandoned_transaction_leaves_no_bytes() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     let r = &raw_path(&cache, &tokens, 1, false)[0];
-    fill_payload(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     txn.submit(chunk);
     std::mem::forget(txn);
     assert_eq!(spill(&cache, &tokens, &[32]), 1);
@@ -823,7 +823,7 @@ fn no_single_failed_look_at_open_loses_an_entry() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     let r = &raw_path(&cache, &path(9, 1), 1, false)[0];
-    fill_payload(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     txn.submit(chunk);
     assert!(cache.flush(WAIT));
     let image = rig.sim.image();
@@ -1009,7 +1009,7 @@ fn without_hole_punching_dead_bytes_count_until_their_log_segment_goes() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     let r = &raw_path(&cache, &a, 1, false)[0];
-    fill_payload(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     txn.submit(chunk);
     drop(txn);
     assert!(cache.flush(WAIT));

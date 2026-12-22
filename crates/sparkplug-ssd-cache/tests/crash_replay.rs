@@ -587,7 +587,7 @@ impl<'a> History<'a> {
         let cache = self.cache();
         let key = chain(cache.root(), &tokens, STRIDE as usize).next().unwrap();
         let (Some(mut txn), Some(mut chunk)) = (cache.begin(cache.root()), cache.chunk()) else { return };
-        fill_payload(&cache.layout(), Kind::Kv, &key, &tokens, chunk.push(Kind::Kv, key, cache.root(), STRIDE).expect("a fresh chunk holds any record"));
+        fill_payload(Kind::Kv, &key, &tokens, chunk.push(Kind::Kv, key, cache.root(), STRIDE).expect("a fresh chunk holds any record"));
         txn.submit(chunk);
         self.orphan_txn = self.rng.one_in(2);
         note!(self, "a transaction is {}", if self.orphan_txn { "forgotten" } else { "aborted" });

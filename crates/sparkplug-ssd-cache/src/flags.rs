@@ -1,9 +1,10 @@
 //! `--ssd-cache` and `--ssd-cache-budget` (ADR-008, "Configuration"), as a group of arguments for a
 //! command that opens an engine.
 //!
-//! A stub: no command uses it yet. With the feature `flags` of this crate, a command takes both
-//! flags by one field, `#[command(flatten)] pub ssd_cache: SsdCacheFlags`, and gives what
-//! [`SsdCacheFlags::config`] returns to [`crate::SsdStatePool::open`].
+//! With the feature `flags` of this crate, a command takes both flags by one field,
+//! `#[command(flatten)] pub ssd_cache: SsdCacheFlags`, and gives what [`SsdCacheFlags::config`]
+//! returns to [`crate::SsdPrefixCache::open`], on a thread of its own while the weights load, or to
+//! [`crate::SsdStatePool::open`] for the pool at once.
 use std::path::{Path, PathBuf};
 
 use crate::SsdCacheConfig;

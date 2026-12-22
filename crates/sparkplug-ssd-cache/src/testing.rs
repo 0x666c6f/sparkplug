@@ -107,19 +107,30 @@ pub fn checkpoint_state(layout: &Layout, key: &Key) -> Vec<u8> {
     v
 }
 
-/// Writes the payload of the record of `kind` at the node `key`: for a KV strip, the ids of its
+/// Writes the payload of the record of `kind` at the node `key`: for a whole KV strip, the ids of its
 /// `tokens` and then its state; for a GDP checkpoint, the GDP state.
-pub fn fill_payload(layout: &Layout, kind: Kind, key: &Key, tokens: &[u32], payload: &mut [u8]) {
+pub fn fill_payload(kind: Kind, key: &Key, tokens: &[u32], payload: &mut [u8]) {
     match kind {
-        Kind::Kv => {
-            let (ids, state) = payload.split_at_mut(layout.token_bytes() as usize);
-            for (b, t) in ids.chunks_exact_mut(4).zip(tokens) {
-                b.copy_from_slice(&t.to_le_bytes());
-            }
-            fill(key, STRIP_SALT, state);
-        }
+        Kind::Kv => fill_strip(key, tokens, tokens.len() * 4, payload),
         Kind::Checkpoint => fill(key, CHECKPOINT_SALT, payload),
     }
+}
+
+/// [`fill_payload`], also for the strip at the end of a prompt, which has fewer `tokens` than the
+/// stride of `layout`.
+pub fn fill_node(layout: &Layout, kind: Kind, key: &Key, tokens: &[u32], payload: &mut [u8]) {
+    match kind {
+        Kind::Kv => fill_strip(key, tokens, layout.token_bytes() as usize, payload),
+        Kind::Checkpoint => fill_payload(kind, key, tokens, payload),
+    }
+}
+
+fn fill_strip(key: &Key, tokens: &[u32], token_bytes: usize, payload: &mut [u8]) {
+    let (ids, state) = payload.split_at_mut(token_bytes);
+    for (b, t) in ids.chunks_exact_mut(4).zip(tokens) {
+        b.copy_from_slice(&t.to_le_bytes());
+    }
+    fill(key, STRIP_SALT, state);
 }
 
 /// `len` token ids that depend on `seed` alone.
@@ -193,7 +204,7 @@ pub fn spill(cache: &SsdPrefixCache, tokens: &[u32], restore_points: &[u64]) -> 
             }
             let (from, to) = (i * stride, ((i + 1) * stride).min(p as usize));
             let payload = chunk.push(Kind::Kv, *key, above(i), to as u64).expect("a fresh chunk holds any record");
-            fill_payload(&layout, Kind::Kv, key, &tokens[from..to], payload);
+            fill_node(&layout, Kind::Kv, key, &tokens[from..to], payload);
         }
         if !chunk.fits(Kind::Checkpoint) {
             txn.submit(chunk);
@@ -201,7 +212,7 @@ pub fn spill(cache: &SsdPrefixCache, tokens: &[u32], restore_points: &[u64]) -> 
             chunk = next;
         }
         let parent = above(layout.strip_start(p) as usize / stride);
-        fill_payload(&layout, Kind::Checkpoint, &node, &[], chunk.push(Kind::Checkpoint, node, parent, p).expect("a fresh chunk holds any record"));
+        fill_payload(Kind::Checkpoint, &node, &[], chunk.push(Kind::Checkpoint, node, parent, p).expect("a fresh chunk holds any record"));
         txn.submit(chunk);
         txn.commit();
         sent += 1;
