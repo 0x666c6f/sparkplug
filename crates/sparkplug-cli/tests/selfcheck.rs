@@ -273,7 +273,7 @@ fn a_restart_costs_no_conversation() {
     assert_eq!(srv.wait(STUCK), Some(0), "{}", srv.log.join("\n"));
     let log = srv.log.join("\n");
     let last = log.split_once("draining").unwrap().1;
-    assert!(last.contains("self-check passed") && !last.contains("not everything is saved"), "{log}");
+    assert!(last.contains("self-check passed") && !last.contains("is not saved"), "{log}");
 
     let mut srv = serve(&t, &flags);
     for who in ["Ada", "Ben", "Cyd", "Dee"] {

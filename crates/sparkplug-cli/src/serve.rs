@@ -255,15 +255,17 @@ async fn save(m: &Loaded, guard: &Guard, a: &ServeArgs, grace_ends: Instant) {
     if !becomes(idle, grace_ends).await {
         guard.cut_off();
     }
-    let saved = becomes(|| idle() && !ssd.has_work(), grace_ends + SAVE_GRACE).await;
+    let tried = becomes(|| idle() && !ssd.has_work(), grace_ends + SAVE_GRACE).await;
     if !idle() {
         // It hangs, or takes its time. The drain finds out.
         return;
     }
-    if !saved {
-        tracing::warn!("--ssd-cache: not everything is saved: the drive did not take it in time");
+    let unsaved = ssd.stats().map_or(0, |stats| stats.unsaved_slots);
+    if unsaved > 0 {
+        let why = if tried { "the drive takes no more" } else { "the drive has not taken it in time" };
+        tracing::warn!("--ssd-cache: what {unsaved} of the slots hold is not saved: {why}");
     }
-    if guard.known_answers() == 0 || (saved && ssd.mark() == guard.trusted()) {
+    if guard.known_answers() == 0 || (tried && ssd.mark() == guard.trusted()) {
         return;
     }
     let check = guard.self_check(a.max_concurrency as usize);
