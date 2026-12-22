@@ -26,79 +26,6 @@ fn with(fields: &Value, more: Value) -> Value {
     all
 }
 
-/// The events of a stream, whose framing is checked: the name of each is there twice, and they are numbered.
-fn events(stream: &str) -> Vec<Value> {
-    assert!(stream.ends_with("\n\n"), "the stream ends inside a frame: {stream:?}");
-    let mut events = vec![];
-    for frame in stream.split_terminator("\n\n").filter(|frame| !frame.starts_with(':')) {
-        let (name, data) = frame.split_once('\n').unwrap_or_else(|| panic!("a name and data: {frame:?}"));
-        let data = data.strip_prefix("data: ").unwrap_or_else(|| panic!("no data: {frame:?}"));
-        let event: Value = serde_json::from_str(data).unwrap_or_else(|e| panic!("not JSON ({e}): {data}"));
-        assert_eq!((name.strip_prefix("event: "), event["sequence_number"].as_u64()), (event["type"].as_str(), Some(events.len() as u64)), "{frame}");
-        events.push(event);
-    }
-    events
-}
-
-/// The answer as a client puts it together from the events between the first two and the last. On the way
-/// it is checked that the items come one after the other, each with all of its events, and that what is
-/// said at the end of each is what had come.
-fn assembled(events: &[Value]) -> Vec<Value> {
-    let (first, rest) = events.split_at(2);
-    assert_eq!((&first[0]["type"], &first[1]["type"]), (&json!("response.created"), &json!("response.in_progress")));
-    let (last, rest) = rest.split_last().unwrap();
-    let mut items: Vec<Value> = vec![];
-    let mut open = false;
-    for e in rest {
-        let kind = e["type"].as_str().unwrap();
-        let at = e["output_index"].as_u64().unwrap() as usize;
-        if kind == "response.output_item.added" {
-            assert!(!open && at == items.len() && e["item"]["status"] == "in_progress", "{e}");
-            items.push(e["item"].clone());
-            open = true;
-            continue;
-        }
-        assert!(open && at + 1 == items.len(), "about the item that is open: {e}");
-        let item = &mut items[at];
-        if kind == "response.output_item.done" {
-            item["status"] = e["item"]["status"].clone();
-            assert_eq!(e["item"], *item);
-            open = false;
-            continue;
-        }
-        assert_eq!((&e["item_id"], e.get("content_index").cloned()), (&item["id"], item.get("content").map(|_| json!(0))), "{e}");
-        match kind {
-            "response.content_part.added" => item["content"].as_array_mut().unwrap().push(e["part"].clone()),
-            "response.output_text.delta" | "response.reasoning_text.delta" => {
-                let part = &mut item["content"][0];
-                assert_eq!(part["type"], kind.trim_start_matches("response.").trim_end_matches(".delta"));
-                assert_ne!(e["delta"], "", "nothing is no news");
-                part["text"] = json!(format!("{}{}", part["text"].as_str().unwrap(), e["delta"].as_str().unwrap()));
-                if let Some(new) = e.get("logprobs") {
-                    part["logprobs"].as_array_mut().unwrap().extend(new.as_array().unwrap().clone());
-                }
-            }
-            "response.output_text.done" | "response.reasoning_text.done" => {
-                let part = &mut item["content"][0];
-                assert_eq!(e["text"], part["text"]);
-                // Tokens that brought no text any more, those of a stop string, are here for the first time.
-                if let Some(all) = e.get("logprobs") {
-                    assert!(all.as_array().unwrap().starts_with(part["logprobs"].as_array().unwrap()), "{e}");
-                    part["logprobs"] = all.clone();
-                }
-            }
-            "response.content_part.done" => assert_eq!(e["part"], item["content"][0]),
-            "response.function_call_arguments.delta" => {
-                item["arguments"] = json!(format!("{}{}", item["arguments"].as_str().unwrap(), e["delta"].as_str().unwrap()));
-            }
-            "response.function_call_arguments.done" => assert_eq!((&e["arguments"], &e["name"]), (&item["arguments"], &item["name"])),
-            _ => panic!("no such event: {e}"),
-        }
-    }
-    assert!(!open || last["type"] == "response.failed", "every item ends");
-    items
-}
-
 /// A response without what differs from one to the next: ids by their kind, no times.
 fn comparable(response: &Value) -> Value {
     let mut r = response.clone();
@@ -117,11 +44,11 @@ fn comparable(response: &Value) -> Value {
 
 /// A stream that ends as it should: its events, and the response they end with, which is held to them.
 async fn streamed<T: Tokenizer>(rig: &Rig<T>, fields: &Value) -> (Vec<Value>, Value) {
-    let events = events(&rig.stream_of(PATH, &body(with(fields, json!({"stream": true})))).await);
+    let events = response_events(&rig.stream_of(PATH, &body(with(fields, json!({"stream": true})))).await);
     let last = events.last().unwrap();
     let response = &last["response"];
     assert_eq!(last["type"], json!(format!("response.{}", response["status"].as_str().unwrap())));
-    assert_eq!(json!(assembled(&events)), response["output"]);
+    assert_eq!(json!(assembled_items(&events)), response["output"]);
     // What the first two say is what the last one says, as far as it was known.
     for e in &events[..2] {
         let known = json!({"status": "in_progress", "completed_at": null, "incomplete_details": null, "output": [], "usage": null});
@@ -257,7 +184,7 @@ async fn a_stream_begins_before_the_answer_does() {
     for _ in 0..2 {
         text.push_str(std::str::from_utf8(&frames.frame().await.unwrap().unwrap().into_data().unwrap()).unwrap());
     }
-    let begun = events(&text);
+    let begun = response_events(&text);
     assert_eq!((&begun[1]["type"], &begun[1]["response"]["status"]), (&json!("response.in_progress"), &json!("in_progress")));
     // Whoever leaves takes the answer along.
     let feed = rig.source.feed(0).await;
@@ -840,13 +767,13 @@ async fn the_engine_can_refuse_and_fail() {
     for event in [begun.clone(), says(&["[THINK]", "Hm", "[/THINK]", "It"]), says(&[" is"]), lost()] {
         feed.send(event).await.unwrap();
     }
-    let got = events(&request.await.unwrap().2);
+    let got = response_events(&request.await.unwrap().2);
     let last = got.last().unwrap();
     let response = &last["response"];
     assert_eq!((&last["type"], &response["status"]), (&json!("response.failed"), &json!("failed")));
     assert_eq!(error(response), json!({"code": "server_error", "message": "lost"}));
     assert_eq!((&response["usage"], &response["completed_at"], &response["incomplete_details"]), (&Value::Null, &Value::Null, &Value::Null));
-    let mut items = assembled(&got);
+    let mut items = assembled_items(&got);
     assert_eq!(items[1]["status"], "in_progress", "nothing said that it was over");
     items[1]["status"] = json!("incomplete");
     assert_eq!((&response["output"], &items[1]["content"][0]["text"]), (&json!(items), &json!("It is")));
@@ -857,8 +784,8 @@ async fn the_engine_can_refuse_and_fail() {
     let app = rig.app.clone();
     let request = tokio::spawn(async move { call(&app, to(PATH, &forced)).await });
     rig.source.feed(1).await.send(Event::Failed(EngineError::Stopped)).await.unwrap();
-    let got = events(&request.await.unwrap().2);
-    assert_eq!((got.len(), &got[2]["response"]["output"], assembled(&got).len()), (3, &json!([]), 0));
+    let got = response_events(&request.await.unwrap().2);
+    assert_eq!((got.len(), &got[2]["response"]["output"], assembled_items(&got).len()), (3, &json!([]), 0));
     assert_eq!(error(&got[2]["response"])["message"], "the server is shutting down");
 
     // An answer in one piece fails with a status.
@@ -893,9 +820,9 @@ async fn the_last_events_are_not_a_client_that_falls_behind() {
     feed.send(Event::Finished { reason: FinishReason::Stop, usage: Usage::default(), timings: Timings::default() }).await.unwrap();
     until("the answer is complete", || rig.state.metrics().outcome(Outcome::Stop) == 1).await;
     let stream = String::from_utf8(r.into_body().collect().await.expect("not broken off").to_bytes().to_vec()).unwrap();
-    let got = events(&stream);
+    let got = response_events(&stream);
     assert_eq!(got.last().unwrap()["type"], "response.completed");
-    assert_eq!(assembled(&got)[0]["content"][0]["text"], json!(text + &".".repeat(16)));
+    assert_eq!(assembled_items(&got)[0]["content"][0]["text"], json!(text + &".".repeat(16)));
     assert!(stream.len() > 5 * 2_200, "the text is there five times over");
 }
 

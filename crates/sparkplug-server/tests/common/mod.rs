@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, KernelCall};
 use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, RouterConfig, Timings};
@@ -109,6 +109,7 @@ pub struct Scripted {
     eos: TokenId,
     vocab: u32,
     scripts: Mutex<VecDeque<Script>>,
+    usual: Mutex<Script>,
     /// Every request submitted, in order.
     pub requests: Mutex<Vec<GenerateRequest>>,
     /// What the client of each of them predicted, as tokens.
@@ -126,6 +127,7 @@ impl Scripted {
             eos,
             vocab,
             scripts: Mutex::default(),
+            usual: Mutex::new(Script { steps: vec![vec![eos]], cached_tokens: 0 }),
             requests: Mutex::default(),
             predictions: Mutex::default(),
             reject: Mutex::default(),
@@ -138,6 +140,11 @@ impl Scripted {
     /// Queues the script of the next request.
     pub fn script(&self, steps: Vec<Vec<TokenId>>) {
         self.scripts.lock().unwrap().push_back(Script { steps, cached_tokens: 0 });
+    }
+
+    /// The script of every request for which none is queued: without it the model says nothing.
+    pub fn usually(&self, steps: Vec<Vec<TokenId>>) {
+        self.usual.lock().unwrap().steps = steps;
     }
 
     pub fn script_cached(&self, steps: Vec<Vec<TokenId>>, cached_tokens: u32) {
@@ -246,7 +253,7 @@ impl TokenSource for Scripted {
         if *self.manual.lock().unwrap() {
             self.held.lock().unwrap().push(feed);
         } else {
-            let script = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| Script { steps: vec![vec![self.eos]], cached_tokens: 0 });
+            let script = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| self.usual.lock().unwrap().clone());
             self.play(&req, &script, &feed);
         }
         Ok(generation)
@@ -746,4 +753,78 @@ pub fn assemble(chunks: &[Value]) -> Assembled {
         }
     }
     a
+}
+
+/// The events of a stream of `/v1/responses`, whose framing is checked: the name of each is there twice, and
+/// they are numbered.
+pub fn response_events(stream: &str) -> Vec<Value> {
+    assert!(stream.ends_with("\n\n"), "the stream ends inside a frame: {stream:?}");
+    let mut events = vec![];
+    for frame in stream.split_terminator("\n\n").filter(|frame| !frame.starts_with(':')) {
+        let (name, data) = frame.split_once('\n').unwrap_or_else(|| panic!("a name and data: {frame:?}"));
+        let data = data.strip_prefix("data: ").unwrap_or_else(|| panic!("no data: {frame:?}"));
+        let event: Value = serde_json::from_str(data).unwrap_or_else(|e| panic!("not JSON ({e}): {data}"));
+        assert_eq!((name.strip_prefix("event: "), event["sequence_number"].as_u64()), (event["type"].as_str(), Some(events.len() as u64)), "{frame}");
+        events.push(event);
+    }
+    events
+}
+
+/// The items of a response as a client puts them together from the events between the first two and the last.
+/// On the way it is checked that the items come one after the other, each with all of its events, and that
+/// what is said at the end of each is what had come.
+pub fn assembled_items(events: &[Value]) -> Vec<Value> {
+    let (first, rest) = events.split_at(2);
+    assert_eq!((&first[0]["type"], &first[1]["type"]), (&json!("response.created"), &json!("response.in_progress")));
+    let (last, rest) = rest.split_last().unwrap();
+    let mut items: Vec<Value> = vec![];
+    let mut open = false;
+    for e in rest {
+        let kind = e["type"].as_str().unwrap();
+        let at = e["output_index"].as_u64().unwrap() as usize;
+        if kind == "response.output_item.added" {
+            assert!(!open && at == items.len() && e["item"]["status"] == "in_progress", "{e}");
+            items.push(e["item"].clone());
+            open = true;
+            continue;
+        }
+        assert!(open && at + 1 == items.len(), "about the item that is open: {e}");
+        let item = &mut items[at];
+        if kind == "response.output_item.done" {
+            item["status"] = e["item"]["status"].clone();
+            assert_eq!(e["item"], *item);
+            open = false;
+            continue;
+        }
+        assert_eq!((&e["item_id"], e.get("content_index").cloned()), (&item["id"], item.get("content").map(|_| json!(0))), "{e}");
+        match kind {
+            "response.content_part.added" => item["content"].as_array_mut().unwrap().push(e["part"].clone()),
+            "response.output_text.delta" | "response.reasoning_text.delta" => {
+                let part = &mut item["content"][0];
+                assert_eq!(part["type"], kind.trim_start_matches("response.").trim_end_matches(".delta"));
+                assert_ne!(e["delta"], "", "nothing is no news");
+                part["text"] = json!(format!("{}{}", part["text"].as_str().unwrap(), e["delta"].as_str().unwrap()));
+                if let Some(new) = e.get("logprobs") {
+                    part["logprobs"].as_array_mut().unwrap().extend(new.as_array().unwrap().clone());
+                }
+            }
+            "response.output_text.done" | "response.reasoning_text.done" => {
+                let part = &mut item["content"][0];
+                assert_eq!(e["text"], part["text"]);
+                // Tokens that brought no text any more, those of a stop string, are here for the first time.
+                if let Some(all) = e.get("logprobs") {
+                    assert!(all.as_array().unwrap().starts_with(part["logprobs"].as_array().unwrap()), "{e}");
+                    part["logprobs"] = all.clone();
+                }
+            }
+            "response.content_part.done" => assert_eq!(e["part"], item["content"][0]),
+            "response.function_call_arguments.delta" => {
+                item["arguments"] = json!(format!("{}{}", item["arguments"].as_str().unwrap(), e["delta"].as_str().unwrap()));
+            }
+            "response.function_call_arguments.done" => assert_eq!((&e["arguments"], &e["name"]), (&item["arguments"], &item["name"])),
+            _ => panic!("no such event: {e}"),
+        }
+    }
+    assert!(!open || last["type"] == "response.failed", "every item ends");
+    items
 }
