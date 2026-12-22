@@ -6,19 +6,18 @@ one binary, one file.**
 sparkplug runs one model for one person as fast as a GB10's memory bus allows. It targets
 `NemoChonk-Nano-95B-A7B` on the DGX Spark (GB10, `sm_121a`, 128 GB LPDDR5X unified memory) and nothing
 else: no general-purpose scheduler, no Python, no framework — a memory-mapped weight file whose bytes
-are already in the order the kernels read them, a decode step that is a single CUDA Graph, multi-slot
+are already in the order the kernels read them, a decode step replayed as CUDA graphs, multi-slot
 continuous batching for a single user's concurrent requests, and an OpenAI-compatible HTTP server in
 front.
 
-> **Status (2026-12-21): M0 done, M1 in progress, gates not met.** The format, converter, reference
-> backend, engine, CLI and server skeleton exist and are tested on the CPU
-> ([docs/M0_NOTES.md](docs/M0_NOTES.md)). All 14 CUDA kernel families run on a DGX Spark and agree with
-> the reference backend on the real 31.8 GB artifact, which loads in 1.9 s and generates text
-> ([docs/M1_NOTES.md](docs/M1_NOTES.md)). **Measured: exact decode (K = 0) at 52.1 tok/s against an M1
-> gate of 60; cold prefill 4.7 times slower than its gate; model parity against the baseline not yet
-> run.** No MTP, no CUDA graphs, no HTTP generation yet. Every other sparkplug figure below is still a
-> projection, tagged `[ESTIMATE]`, derived from measurements of the existing baseline. Start with
-> [docs/SPEC.md](docs/SPEC.md).
+> **Status (2026-12-21): M0 done; M1, M2 and M3 in progress.** The engine runs the real 31.8 GB artifact on
+> a DGX Spark, with MTP, step graphs and the prefix cache, and serves it over HTTP. **Measured
+> ([docs/M2_NOTES.md](docs/M2_NOTES.md) §1): 108.1 tok/s at c1 including TTFT, short of the gate of 110**
+> (baseline 92.94); exact decode (K = 0) at 70.0 tok/s against a gate of 60; cold prefill of 5,960 tokens
+> in 1.648 s against a gate of 1.703 s; GSM8K-300 at 290 of 300 against the baseline's 289.
+> `spark-real-bench` and the cold-start gate have not been run. The state of every gate is in
+> [docs/ROADMAP.md](docs/ROADMAP.md). The figures below tagged `[ESTIMATE]` are the design's projections
+> from measurements of the baseline. Start with [docs/SPEC.md](docs/SPEC.md).
 
 ---
 
@@ -72,17 +71,18 @@ All `[ESTIMATE]`; derivation, sensitivity and the levers L1–L4 are in [SPEC §
 
 The honest reading: **110 tok/s is feasible with a thin margin.** The design lands on the gate, not
 comfortably above it; it needs kernels that stream at 225 GB/s across the whole step and a non-streaming
-cost four times smaller than the baseline's. Cold prefill is plausible but undemonstrated, and the
-3-second cold start depends on zero-copy behaviour of the GB10 that has not been verified. The
-specification says so in each place and orders the work so that each unknown is measured as early as
-possible.
+cost four times smaller than the baseline's. Cold prefill has since met its gate. Zero-copy works on the
+GB10 but streams at about 162 GB/s, so the weights are copied into device memory at start-up and the engine
+is ready in 1.80–1.91 s ([M0_NOTES.md](docs/M0_NOTES.md) §4). The specification says what is unknown in each
+place and orders the work so that each unknown is measured as early as possible.
 
 ## How
 
 - **One file, already laid out.** `sparkplug convert` turns the upstream SafeTensors checkpoint, the W25
   expert file and the draft shortlist into one `.splug` artifact of 31,794,925,568 bytes: 2 MiB-aligned
   sections, 4 KiB-aligned tensors, weights pre-tiled in the order the kernels consume them. Loading is
-  `mmap` plus registration — no parsing, no quantizing, no copying if the device allows it.
+  `mmap` plus one copy into device memory — no parsing, no quantizing. The zero-copy tiers of `--residency`
+  skip the copy and stream slower.
   → [WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md), [ADR-002](docs/ADRs/ADR-002-gb10-unified-memory-mmap-format.md)
 - **The baseline's recipe, byte for byte.** W25 routed experts at 2.25 bpw, INT4-g32 and MXFP8 for the
   dense trunk and the head; pure MXFP4 as a secondary recipe.
@@ -99,9 +99,9 @@ possible.
   Context up to 524,288 tokens, 131,072 by default.
   → [ADR-006](docs/ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)
 - **Multi-slot continuous batching with a B = 1 fast path.** Up to `--max-concurrency` requests
-  (default 8, 1 … 16) decode together, one slot each, through per-batch-size CUDA graphs (B = 1, 2, 4, 8);
-  MTP runs for B ≤ 2 and is switched off above; concurrent slots share one 64-token prefix cache. A lone
-  request runs the dedicated full-step graph with K = 2, so the c1 number pays nothing for batching.
+  (default 8, 1 … 16) decode together, one slot each. A step advances up to 8 of them with MTP, through CUDA
+  graphs for that number of slots; concurrent slots share one 64-token prefix cache. A lone request runs the
+  graphs for one slot, so the c1 number pays nothing for batching.
   → [ADR-003](docs/ADRs/ADR-003-strict-c1-v1-fifo.md) (revised)
 - **Telemetry on by default, from M0.** µs span records in a lock-free ring off the hot path, exact
   per-request records (TTFT by cache outcome, ITL/TPOT p50/p95/p99, MTP acceptance by position,
@@ -124,15 +124,16 @@ possible.
                               │  .splug file                                      seam S3
 ```
 
-A Rust workspace of six crates. Everything above the C header builds and tests without a GPU, against a
-scalar reference backend and a tiny synthetic model; CUDA is confined to one crate.
+A Rust workspace: the six crates above, the version 2 tracks and the tools. Everything above the C headers
+builds and tests without a GPU, against a scalar reference backend and a tiny synthetic model; CUDA is
+confined to one crate.
 → [ARCHITECTURE.md](docs/ARCHITECTURE.md), [ADR-001](docs/ADRs/ADR-001-rust-host-cuda-ffi.md)
 
 ## Quickstart
 
-> The commands below are the **specified** interface ([API_AND_CLI.md](docs/API_AND_CLI.md)).
-> `convert`, `run` and `bench --suite decode|kernels|parity|residency` run today (see "What runs today");
-> HTTP generation, `--suite all` and `--url` do not yet.
+> The commands below run today, on a build with the `cuda` feature ("What runs today").
+> [API_AND_CLI.md](docs/API_AND_CLI.md) specifies the whole interface; its §1.4 lists the flags that are not
+> built.
 
 Convert once (CPU only):
 
@@ -183,13 +184,14 @@ On a DGX Spark (CUDA 13, `nvcc` on the path or `CUDA_HOME` set), with the kernel
 cargo build --release -p sparkplug-cli --features cuda
 cargo test --release -p sparkplug-cuda --features cuda          # kernel parity on the device
 target/release/sparkplug convert --from-safetensors <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin> \
-    --shortlist <shortlist_union_fr_44800.json> -o nemochonk-nano.splug --verify
+    --shortlist <shortlist_union_fr_44800.json> -o nemochonk-nano.splug     # verifies what it wrote
 target/release/sparkplug run nemochonk-nano.splug -p "Why is the sky blue?" --temperature 0 --stats
 target/release/sparkplug bench nemochonk-nano.splug --suite decode     # also: kernels, residency
 target/release/sparkplug bench nemochonk-nano.splug --suite parity --residency registered
 ```
 
-Measured numbers and what is still missing: [docs/M1_NOTES.md](docs/M1_NOTES.md).
+Measured numbers and what is still missing: [docs/M2_NOTES.md](docs/M2_NOTES.md), and for M1
+[docs/M1_NOTES.md](docs/M1_NOTES.md).
 
 Two CPU-only, standard-library-only scripts read file headers and reproduce every byte count in the
 specification, and a third checks the converter's quantizers against the baseline's own code (CV-4):
@@ -222,7 +224,7 @@ target/release/prod-bench suite --url http://127.0.0.1:8000 --gsm8k-dataset <tes
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | The project's vocabulary |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Milestones M0–M3, work items, exit gates, effort estimate |
 | [docs/V2_IDEAS.md](docs/V2_IDEAS.md) | What could follow version 1, ranked by tok/s and utility on two DGX Sparks |
-| [docs/M0_NOTES.md](docs/M0_NOTES.md), [docs/M1_NOTES.md](docs/M1_NOTES.md) | What was built, what was measured, every deviation from the documents above |
+| [docs/M0_NOTES.md](docs/M0_NOTES.md), [docs/M1_NOTES.md](docs/M1_NOTES.md), [docs/M2_NOTES.md](docs/M2_NOTES.md), [docs/M3_SERVER_NOTES.md](docs/M3_SERVER_NOTES.md) | What was built, what was measured, every deviation from the documents above |
 
 Decision records:
 
