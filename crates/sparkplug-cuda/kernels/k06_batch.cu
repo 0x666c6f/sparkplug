@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT
+ *
+ * Derived in part from spark.cu (https://github.com/andginja/spark.cu): decode of W25 experts.
+ * Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE. */
+
 /* k06_batch.cu — K06 over the rows of a step program (ADR-003): the weights of an expert are
  * streamed once for up to eight of the routes that chose it.
  *

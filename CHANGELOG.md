@@ -91,6 +91,8 @@ All notable changes to this project are documented in this file. The format is b
   alike therefore write files that differ there; the payload, its digest and the `uuid` are the same.
 - An error of the CUDA backend gives the shim's reason also for a call that is invalid or not supported. It had named
   the kernel alone.
+- The files derived from spark.cu carry its copyright and licence at their head, and NOTICE lists them. It also names the
+  projects whose prompts, tokens, numbers and file formats sparkplug reproduces.
 
 ## [0.1.0] - 2026-12-22
 

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+//
+// Derived in part from spark.cu (https://github.com/andginja/spark.cu): the fusion of the 3-tap drafter.
+// Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE.
+
 //! The CPU reference of the 3-tap drafter (ADR-013 §2.3): taps → fusion → the MTP block → the head.
 //!
 //! The fusion follows spark.cu v7's kernels (BF16 at every buffer, FP32 inside); the block follows

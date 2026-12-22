@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT
+ *
+ * Derived in part from spark.cu (https://github.com/andginja/spark.cu): the lookup of 2-bit codes.
+ * Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE. */
+
 /* k13_screen.cu — K13's Q2 screen of the head and its exact rescore: SPK_HEAD_SCREEN |
  * SPK_HEAD_RESCORE (CUDA_KERNELS.md K13; semantics: sparkplug-core/src/reference/k13.rs `head`,
  * reproduced bit for bit — approximate logits, candidate lists, control block; tests/head_screen.rs).

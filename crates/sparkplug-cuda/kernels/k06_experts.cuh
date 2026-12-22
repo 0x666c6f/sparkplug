@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT
+ *
+ * Derived in part from spark.cu (https://github.com/andginja/spark.cu): W25's codebook and the lookup in it.
+ * Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE. */
+
 /* k06_experts.cuh — what k06_experts.cu (K06, K07 and K08) and k06_batch.cu (K06 over the rows of
  * several slots) share: a stage's parameters, how the launchers read their arguments, and how W25
  * codes become FP16. */
