@@ -20,7 +20,7 @@ pub struct RunArgs {
     pub interactive: bool,
     #[arg(long)]
     pub system: Option<String>,
-    /// No chat template: `<s>` followed by the tokenised text.
+    /// No chat template: the token a text of this model starts with, then the tokenised text.
     #[arg(long)]
     pub raw: bool,
     /// The most tokens of an answer [default: 512, and what the context leaves with -i].
