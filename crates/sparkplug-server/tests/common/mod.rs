@@ -1,6 +1,7 @@
 //! The rig of the server's A-tests: a real engine on the tiny fixture (reference backend, CPU),
 //! the fixture's Tekken tokenizer, and — for tests that choose what the model says — a scripted
-//! token source behind the same HTTP layer.
+//! token source behind the same HTTP layer. [`native`] has the control tokens and the chat format of
+//! another model instead.
 #![allow(dead_code)]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,9 +18,10 @@ use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishRea
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
+use sparkplug_core::{ByteTokenizer, HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
 use sparkplug_format::{MemStore, Tekken};
-use sparkplug_server::{router, AppState, ServerConfig, TokenSource};
+use sparkplug_server::template::{Rendered, Segment};
+use sparkplug_server::{router, AppState, ChatFormat, Grammar, ServerConfig, TokenSource};
 use tower::ServiceExt;
 
 /// The bytes of the tiny artifact, converted once per test binary.
@@ -252,15 +254,17 @@ impl TokenSource for Scripted {
 }
 
 /// A server and what a test needs to talk to it and to look behind it.
-pub struct Rig {
+pub struct Rig<T = Tekken> {
     /// Dropped before the engine, which waits for its thread.
     _gate_opens: OpenOnDrop,
     pub app: axum::Router,
     pub state: AppState,
     pub engine: Arc<Engine>,
-    pub tok: Tekken,
+    pub tok: T,
     pub source: Arc<Scripted>,
     pub gate: Gate,
+    /// The special tokens by id.
+    names: &'static [&'static str],
 }
 
 /// A server whose chat completions come from scripts.
@@ -271,10 +275,85 @@ pub fn scripted(cfg: ServerConfig) -> Rig {
 /// [`scripted`] with a choice of the engine behind it, whose health the server reports.
 pub fn scripted_over(cfg: ServerConfig, o: EngineOptions) -> Rig {
     let (engine, tok, gate) = engine(o);
+    with_script(cfg, engine, tok, gate, &sparkplug_format::fixture::SPECIALS)
+}
+
+fn with_script<T: Tokenizer + Clone + 'static>(cfg: ServerConfig, engine: Arc<Engine>, tok: T, gate: Gate, names: &'static [&'static str]) -> Rig<T> {
     let info = engine.info();
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
     let state = AppState::with_source(engine.clone(), source.clone(), Arc::new(tok.clone()), cfg);
-    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate }
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate, names }
+}
+
+/// A server for a model with a chat format of its own, whose answers come from scripts. Its tokens are
+/// the control tokens of the format and the bytes.
+pub fn native(grammar: Grammar, cfg: ServerConfig) -> Rig<ByteTokenizer> {
+    // The engine's EOS is token 2.
+    let names: &[&str] = match grammar {
+        Grammar::Qwen4 => &["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>", "<think>", "</think>"],
+        Grammar::MuseGlimmer => &["<|begin_of_text|>", "<|end_of_text|>", "<|eot|>", "<|start|>", "<|message|>", "<|eom|>"],
+    };
+    let tok = ByteTokenizer { n_special: names.len() as u32, specials: names.iter().map(|s| s.to_string()).collect() };
+    let (engine, _, gate) = engine(EngineOptions::default());
+    with_script(ServerConfig { format: Some(small_format(grammar)), ..cfg }, engine, tok, gate, names)
+}
+
+/// The renderers of the native formats are in another crate and have their tests there. This one stands
+/// in for them: the marks around a message, the names of the tools, the end of the prompt, and refusals.
+fn small_format(grammar: Grammar) -> ChatFormat {
+    let (before, between, after): (&[&str], &str, &[&str]) = match grammar {
+        Grammar::Qwen4 => (&["<|im_start|>"], "\n", &["<|im_end|>"]),
+        Grammar::MuseGlimmer => (&["<|start|>"], "<|message|>", &["<|eot|>"]),
+    };
+    let marks = ["<|im_start|>", "<|im_end|>", "<|start|>", "<|message|>", "<|eot|>", "<think>", "</think>", "<|begin_of_text|>"];
+    ChatFormat::new(grammar, move |text| {
+        let request: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut segments = vec![];
+        let mut write = |item: &str| {
+            segments.push(marks.iter().find(|m| **m == item).map_or_else(|| Segment::Text(item.to_owned()), |m| Segment::Special(m)));
+        };
+        if grammar == Grammar::MuseGlimmer {
+            write("<|begin_of_text|>");
+        }
+        let mut message = |role: &str, text: &str| {
+            before.iter().for_each(|mark| write(mark));
+            write(role);
+            write(between);
+            write(text);
+            after.iter().for_each(|mark| write(mark));
+        };
+        if let Some(tools) = request["tools"].as_array() {
+            let names: Vec<&str> = tools.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+            if names.contains(&"unspeakable") {
+                return Err("a tool cannot be called that".into());
+            }
+            message("system", &format!("tools: {}", names.join(", ")));
+        }
+        for m in request["messages"].as_array().ok_or("no messages")? {
+            match (m["role"].as_str(), m["content"].as_str()) {
+                (Some(role @ ("system" | "user" | "assistant" | "tool")), Some(text)) => message(role, text),
+                _ => return Err(format!("no such message: {m}")),
+            }
+        }
+        let known = ["current_date", "add_generation_prompt"];
+        if let Some((name, _)) = request["chat_template_kwargs"].as_object().and_then(|all| all.iter().find(|(name, _)| !known.contains(&name.as_str()))) {
+            return Err(format!("no such switch: {name}"));
+        }
+        let effort = request["reasoning_effort"].as_str().unwrap_or("high");
+        if !["low", "high", "off"].contains(&effort) {
+            return Err(format!("no such effort: {effort}"));
+        }
+        before.iter().for_each(|mark| write(mark));
+        write("assistant");
+        if grammar == Grammar::Qwen4 {
+            write("\n");
+            write("<think>");
+            if effort == "off" {
+                write("</think>");
+            }
+        }
+        Ok(Rendered { segments })
+    })
 }
 
 /// A server over the real engine.
@@ -284,10 +363,11 @@ pub fn real(cfg: ServerConfig, o: EngineOptions) -> Rig {
     let info = engine.info();
     let state = AppState::new(engine.clone(), Arc::new(tok.clone()), cfg);
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
-    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate }
+    let names = &sparkplug_format::fixture::SPECIALS;
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate, names }
 }
 
-impl Rig {
+impl<T: Tokenizer> Rig<T> {
     /// Token ids of a script: an item that names a special token is that token, anything else is
     /// tokenised as text.
     pub fn ids(&self, items: &[&str]) -> Vec<TokenId> {
@@ -335,13 +415,12 @@ impl Rig {
 
     /// Token ids back to text, special tokens by name.
     pub fn show(&self, ids: &[TokenId]) -> String {
-        let names = sparkplug_format::fixture::SPECIALS;
         let mut out = String::new();
         let mut d = self.tok.decode_stream();
         for &id in ids {
             if self.tok.is_special(id) {
                 out.push_str(&d.finish());
-                out.push_str(names[id as usize]);
+                out.push_str(self.names[id as usize]);
             } else {
                 out.push_str(&d.push(id));
             }

@@ -1,4 +1,6 @@
 //! The output parser (API_AND_CLI.md §6.5): token ids in, reasoning, content and tool calls out.
+//! [`Reader`] is what the server asks of one; [`Parser`] reads the markup of Tekken v15. The models
+//! with a chat format of their own have theirs in [`crate::template`].
 //!
 //! ```text
 //!                  [THINK]                    [/THINK]
@@ -13,10 +15,13 @@
 //! It consumes ids, so text that merely looks like a marker cannot confuse it, and it works one
 //! token at a time, so a marker or a character split across steps or stream chunks is no special
 //! case. Special tokens never come back as text.
+use std::sync::Arc;
+
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::StreamDecoder;
+use sparkplug_core::{StreamDecoder, Tokenizer};
 
 use crate::prompt::{Specials, Start};
+use crate::template::{Grammar, Signatures};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -80,6 +85,70 @@ pub enum Flow {
     Enough,
 }
 
+/// What an answer is written in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Markup {
+    /// Nothing: it is a text, whatever is in it.
+    Plain,
+    /// The control tokens of Tekken v15.
+    Tekken,
+    /// The marks and tags of the model's own format, with the types its tools declare.
+    Native(Grammar, Arc<Signatures>),
+}
+
+impl Markup {
+    /// The reader of an answer that starts where the prompt left off, and what is known of the answer
+    /// before its first token. It has at most `max_calls` tool calls; `seed` feeds their ids.
+    pub fn reader(&self, t: &dyn Tokenizer, sp: &Specials, start: &Start, max_calls: usize, seed: u64) -> (Box<dyn Reader>, Vec<Piece>) {
+        let sp = match self {
+            Markup::Native(grammar, signatures) => return grammar.reader(t, &sp.ends, start, signatures.clone(), max_calls, seed),
+            Markup::Plain => sp.plain(),
+            Markup::Tekken => sp.clone(),
+        };
+        let (parser, first) = Parser::new(sp, t.decode_stream(), start, max_calls, seed);
+        (Box::new(parser), first)
+    }
+}
+
+/// Reads the tokens of one answer, in whatever markup the model writes.
+pub trait Reader: Send {
+    /// Feeds one generated token.
+    fn push(&mut self, id: TokenId, out: &mut Vec<Piece>) -> Flow;
+
+    /// The end of generation, unless [`Reader::push`] has said so. `complete` is false when the output
+    /// was cut (`max_tokens`, context, a stop string): what was still being written is then not passed
+    /// off as complete.
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>);
+
+    /// Whether the next text goes on with the content so far: only then is there anything to wait for
+    /// if that ends like the beginning of a stop string.
+    fn in_content(&self) -> bool;
+
+    /// Whether the answer is over: nothing that follows is part of it.
+    fn over(&self) -> bool;
+
+    /// Tokens of reasoning: its text and the markup around it.
+    fn reasoning_tokens(&self) -> u32;
+}
+
+impl Reader for Parser {
+    fn push(&mut self, id: TokenId, out: &mut Vec<Piece>) -> Flow {
+        Parser::push(self, id, out)
+    }
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
+        Parser::finish(self, complete, out)
+    }
+    fn in_content(&self) -> bool {
+        self.state == State::Content
+    }
+    fn over(&self) -> bool {
+        self.state == State::End
+    }
+    fn reasoning_tokens(&self) -> u32 {
+        self.reasoning_tokens
+    }
+}
+
 pub struct Parser {
     sp: Specials,
     decoder: Box<dyn StreamDecoder>,
@@ -98,7 +167,7 @@ impl Parser {
     /// `max_calls` tool calls: the model is then in the middle of a call it was not to make, and has
     /// nothing else to say. `seed` feeds the tool-call ids.
     pub fn new(sp: Specials, decoder: Box<dyn StreamDecoder>, start: &Start, max_calls: usize, seed: u64) -> (Parser, Vec<Piece>) {
-        let mut p = Parser { sp, decoder, state: State::Content, max_calls, name: String::new(), calls: 0, reasoning_tokens: 0, ids: IdSource(seed) };
+        let mut p = Parser { sp, decoder, state: State::Content, max_calls, name: String::new(), calls: 0, reasoning_tokens: 0, ids: IdSource::new(seed) };
         let mut first = vec![];
         match start {
             Start::Content => {}
@@ -240,10 +309,15 @@ impl Parser {
 }
 
 /// Tool-call ids: 9 alphanumeric characters, the format of the baseline's Mistral parser.
-struct IdSource(u64);
+#[derive(Debug)]
+pub(crate) struct IdSource(u64);
 
 impl IdSource {
-    fn next_id(&mut self) -> String {
+    pub fn new(seed: u64) -> IdSource {
+        IdSource(seed)
+    }
+
+    pub fn next_id(&mut self) -> String {
         random_alphanumeric(&mut self.0, 9)
     }
 }

@@ -14,7 +14,7 @@ use sparkplug_core::engine::request::Usage;
 use sparkplug_core::engine::{Event, FinishReason, Timings};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{CachePolicy, EngineError, Rejected};
-use sparkplug_server::{ReasoningField, ServerConfig, StreamGranularity};
+use sparkplug_server::{Grammar, ReasoningField, ServerConfig, StreamGranularity};
 
 const WEATHER: &str = r#""tools": [{"type": "function", "function": {"name": "get_weather", "description": "Weather in a city",
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]"#;
@@ -1522,5 +1522,286 @@ async fn a61_a_prediction_changes_no_answer() {
             let v = rig.complete(&ask(json!({"type": "content", "content": predicted}))).await;
             assert_eq!((message(&v), &v["usage"], finish(&v)), (message(&plain), &plain["usage"], finish(&plain)), "{sampling}");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Models with a chat format of their own (§6.4): Qwen4 and Muse-Glimmer.
+// ---------------------------------------------------------------------------------------------
+
+const EDIT: &str = r#""tools": [{"type": "function", "function": {"name": "edit", "parameters": {"type": "object",
+    "properties": {"path": {"type": "string"}, "line": {"type": "integer"}}}}}]"#;
+
+/// What a model says in its own format: an answer after some reasoning, and one with two calls.
+fn answers(grammar: Grammar) -> [Vec<Vec<&'static str>>; 2] {
+    match grammar {
+        Grammar::Qwen4 => [
+            vec![vec!["Two pl"], vec!["us two.", "</think>", "It is"], vec![" four.", "<|im_end|>"]],
+            vec![
+                vec!["I need it.", "</think>", "Let me see.", "<tool_call>", "\n<function=ed"],
+                vec!["it>\n<parameter=path>\n75"],
+                vec!["001\n</parameter>\n<parameter=line>\n1", "2\n</parameter>\n</function>\n", "</tool_call>", "\n", "<tool_call>"],
+                vec!["\n<function=now>\n</function>\n", "</tool_call>", "<|im_end|>"],
+            ],
+        ],
+        Grammar::MuseGlimmer => [
+            vec![
+                vec![" to=se"],
+                vec!["lf", "<|message|>", "Two plus two.", "<|eom|>", "<|start|>", "assistant to=user", "<|message|>", "It is"],
+                vec![" four.", "<|eot|>"],
+            ],
+            vec![
+                vec![" to=self", "<|message|>", "I need it.", "<|eom|>", "<|start|>", "assistant to=commentary", "<|message|>", "Let me see."],
+                vec!["<|eom|>", "<|start|>", "assistant to=edit", "<|message|>", "<atem:function_calls>\n<atem:invoke name=\"edit\">\n<atem:para"],
+                vec![
+                    "meter name=\"path\">75001</atem:parameter>\n<atem:parameter name=\"line\">1",
+                    "2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+                ],
+                vec![
+                    "<|eom|>",
+                    "<|start|>",
+                    "assistant to=now",
+                    "<|message|>",
+                    "<atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>",
+                    "<|eot|>",
+                ],
+            ],
+        ],
+    }
+}
+
+fn script<'a>(steps: &'a [Vec<&'static str>]) -> Vec<&'a [&'static str]> {
+    steps.iter().map(Vec::as_slice).collect()
+}
+
+const FORMATS: [Grammar; 2] = [Grammar::Qwen4, Grammar::MuseGlimmer];
+
+/// The prompt comes from the format's renderer, the answer is read in the format's marks, and the engine
+/// is told both tokens a turn can end with.
+#[tokio::test]
+async fn a70_a_model_is_served_in_its_own_chat_format() {
+    for grammar in FORMATS {
+        let rig = native(grammar, server_config());
+        let [thought, _] = answers(grammar);
+        // The reasoning with its marks: what Muse-Glimmer writes in the head of the message belongs to it.
+        let (prompt, ends, reasoning) = match grammar {
+            Grammar::Qwen4 => ("<|im_start|>user\nhi<|im_end|><|im_start|>assistant\n<think>", ["<|im_end|>", "<|endoftext|>"], "Two plus two.".len() + 1),
+            Grammar::MuseGlimmer => {
+                ("<|begin_of_text|><|start|>user<|message|>hi<|eot|><|start|>assistant", ["<|eot|>", "<|end_of_text|>"], " to=selfTwo plus two.".len() + 2)
+            }
+        };
+        rig.say(&script(&thought));
+        let v = rig.complete(&body("")).await;
+        let asked = rig.source.last();
+        assert_eq!(rig.show(&asked.prompt), prompt);
+        assert_eq!(asked.stop_token_ids.to_vec(), ends.map(|end| rig.tok_id(end)), "{grammar:?}");
+        assert_eq!(*message(&v), json!({"role": "assistant", "content": "It is four.", "reasoning": "Two plus two."}), "{grammar:?}");
+        assert_eq!(finish(&v), "stop");
+        let tokens: usize = rig.steps(&script(&thought)).iter().map(Vec::len).sum();
+        assert_eq!(
+            v["usage"],
+            json!({"prompt_tokens": asked.prompt.len(), "completion_tokens": tokens, "total_tokens": asked.prompt.len() + tokens,
+                   "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": reasoning}}),
+            "{grammar:?}"
+        );
+        // Either end token ends the answer: what comes after it is not part of it.
+        let head: &[&str] = if grammar == Grammar::Qwen4 { &["</think>"] } else { &[" to=user", "<|message|>"] };
+        for end in ends {
+            rig.say(&[&[head, &["Done.", end, "and more", ends[0]]].concat()]);
+            let v = rig.complete(&body("")).await;
+            assert_eq!((message(&v)["content"].as_str(), finish(&v)), (Some("Done."), "stop"), "{end}");
+        }
+    }
+    // Without reasoning, by the API's word for it: the prompt closes it, and the answer is content.
+    let rig = native(Grammar::Qwen4, server_config());
+    rig.say(&[&["It is four.", "<|im_end|>"]]);
+    let v = rig.complete(&body(r#""reasoning_effort": "none""#)).await;
+    assert!(rig.show(&rig.source.last().prompt).ends_with("assistant\n<think></think>"));
+    assert_eq!(
+        (message(&v), &v["usage"]["completion_tokens_details"]["reasoning_tokens"]),
+        (&json!({"role": "assistant", "content": "It is four."}), &json!(0))
+    );
+}
+
+/// The arguments of a call have the types its tool declares: 75001 is a string where one is declared.
+#[tokio::test]
+async fn a71_calls_of_either_format_come_back_as_json_with_the_declared_types() {
+    for grammar in FORMATS {
+        let rig = native(grammar, server_config());
+        let [_, calls] = answers(grammar);
+        rig.say(&script(&calls));
+        let v = rig.complete(&body(EDIT)).await;
+        assert!(rig.show(&rig.source.last().prompt).contains("tools: edit"));
+        let m = message(&v);
+        assert_eq!((m["reasoning"].as_str(), m["content"].as_str(), finish(&v)), (Some("I need it."), Some("Let me see."), "tool_calls"), "{grammar:?}");
+        let got: Vec<(&str, &str)> = m["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["function"]["name"].as_str().unwrap(), c["function"]["arguments"].as_str().unwrap()))
+            .collect();
+        assert_eq!(got, [("edit", r#"{"path": "75001", "line": 12}"#), ("now", "{}")], "{grammar:?}");
+        assert!(is_alphanumeric(m["tool_calls"][0]["id"].as_str().unwrap(), 9));
+
+        // Nobody can run a call the request did not allow: a second one, or any.
+        for (extra, allowed) in [(format!(r#"{EDIT}, "parallel_tool_calls": false"#), 1), (format!(r#"{EDIT}, "tool_choice": "none""#), 0), (String::new(), 0)]
+        {
+            rig.say(&script(&calls));
+            let v = rig.complete(&body(&extra)).await;
+            let m = message(&v);
+            assert_eq!(m.get("tool_calls").map_or(0, |c| c.as_array().unwrap().len()), allowed, "{extra}");
+            assert_eq!((m["content"].as_str(), finish(&v)), (Some("Let me see."), ["stop", "tool_calls"][allowed]), "{extra}");
+            let tokens: usize = rig.steps(&script(&calls)).iter().map(Vec::len).sum();
+            assert!(v["usage"]["completion_tokens"].as_u64().unwrap() < tokens as u64, "it ended before the call");
+            assert_eq!(rig.show(&rig.source.last().prompt).contains("tools: edit"), allowed > 0, "a tool that is not to be called is not shown");
+        }
+
+        // A call the budget cuts, in a value or before one, is not passed off as complete.
+        rig.say(&script(&calls[..2]));
+        let v = rig.complete(&body(EDIT)).await;
+        let cut = message(&v)["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
+        assert_eq!(cut, if grammar == Grammar::Qwen4 { r#"{"path": "75"# } else { "" });
+    }
+}
+
+/// However the steps cut it, a stream brings what the whole answer has.
+#[tokio::test]
+async fn a72_streams_of_either_format_bring_the_same_answer() {
+    for grammar in FORMATS {
+        for granularity in [StreamGranularity::Step, StreamGranularity::Token] {
+            let rig = native(grammar, ServerConfig { stream_granularity: granularity, ..server_config() });
+            for steps in answers(grammar) {
+                let request = body(&format!(r#"{EDIT}, "stream_options": {{"include_usage": true}}"#));
+                rig.say(&script(&steps));
+                let whole = rig.complete(&request).await;
+                let all: Vec<TokenId> = rig.steps(&script(&steps)).concat();
+                for size in [1, 2, 7, all.len()] {
+                    rig.source.script(all.chunks(size).map(<[TokenId]>::to_vec).collect());
+                    let chunks = chunks_of(&rig.stream(&request.replacen('{', r#"{"stream": true, "#, 1)).await);
+                    let a = assemble(&chunks);
+                    let m = message(&whole);
+                    assert_eq!((a.content.as_str(), a.reasoning.as_str()), (m["content"].as_str().unwrap(), m["reasoning"].as_str().unwrap()));
+                    let calls: Vec<(&str, &str)> = a.tool_calls.iter().map(|(_, name, arguments)| (name.as_str(), arguments.as_str())).collect();
+                    let whole_calls: Vec<(&str, &str)> = m["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|c| (c["function"]["name"].as_str().unwrap(), c["function"]["arguments"].as_str().unwrap()))
+                        .collect();
+                    assert_eq!(calls, whole_calls, "{grammar:?} in steps of {size}");
+                    assert_eq!((a.finish_reason.as_deref(), a.usage.as_ref()), (Some(finish(&whole)), Some(&whole["usage"])));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a73_a_forced_call_is_begun_for_the_model() {
+    let two = EDIT.replace("[{", r#"[{"type": "function", "function": {"name": "now"}}, {"#);
+    let named = r#""tool_choice": {"type": "function", "function": {"name": "edit"}}"#;
+    let line = |grammar| match grammar {
+        Grammar::Qwen4 => vec!["<parameter=line>\n3\n</parameter>\n</function>\n", "</tool_call>", "<|im_end|>"],
+        Grammar::MuseGlimmer => vec!["<atem:parameter name=\"line\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", "<|eot|>"],
+    };
+    for (grammar, end) in [
+        (Grammar::Qwen4, "<think></think><tool_call>\n<function=edit>\n"),
+        (Grammar::MuseGlimmer, "<|start|>assistant to=edit<|message|><atem:function_calls>\n<atem:invoke name=\"edit\">\n"),
+    ] {
+        let rig = native(grammar, server_config());
+        // By name, and because it is the only one there is.
+        for extra in [format!("{two}, {named}"), format!(r#"{EDIT}, "tool_choice": "required""#)] {
+            rig.say(&[&line(grammar)]);
+            let v = rig.complete(&body(&extra)).await;
+            assert!(rig.show(&rig.source.last().prompt).ends_with(end), "{}", rig.show(&rig.source.last().prompt));
+            let m = message(&v);
+            assert_eq!((&m["content"], finish(&v), m["tool_calls"].as_array().unwrap().len()), (&Value::Null, "tool_calls", 1));
+            assert_eq!(m["tool_calls"][0]["function"], json!({"name": "edit", "arguments": r#"{"line": 3}"#}));
+        }
+        // A stream announces it at once.
+        rig.say(&[&line(grammar)]);
+        let chunks = chunks_of(&rig.stream(&body(&format!(r#"{two}, {named}, "stream": true"#))).await);
+        assert_eq!(chunks[1]["choices"][0]["delta"]["tool_calls"][0]["function"], json!({"name": "edit", "arguments": ""}));
+        assert_eq!(assemble(&chunks).tool_calls[0].2, r#"{"line": 3}"#);
+    }
+    // Of several functions Qwen4 chooses one. Muse-Glimmer writes first whom it calls: it cannot be made to
+    // call any.
+    let any = body(&format!(r#"{two}, "tool_choice": "required""#));
+    let rig = native(Grammar::Qwen4, server_config());
+    rig.say(&[&[&["<function=edit>\n"][..], &line(Grammar::Qwen4)].concat()]);
+    let v = rig.complete(&any).await;
+    assert!(rig.show(&rig.source.last().prompt).ends_with("<think></think><tool_call>\n"));
+    assert_eq!(message(&v)["tool_calls"][0]["function"]["name"], "edit");
+    let (status, v) = native(Grammar::MuseGlimmer, server_config()).post(&any).await;
+    assert_eq!((status, error_code(&v).as_str(), &v["error"]["param"]), (StatusCode::BAD_REQUEST, "unsupported_parameter", &json!("tool_choice")));
+}
+
+/// What the renderer refuses is an error of the field it is about; so is what no renderer is asked.
+#[tokio::test]
+async fn a74_a_request_the_format_has_no_place_for_is_refused_by_field() {
+    let strict = ServerConfig { strict_requests: true, ..server_config() };
+    let messages = |list: &str| format!(r#"{{"model": "spark", "messages": {list}}}"#);
+    for grammar in FORMATS {
+        let rig = native(grammar, strict.clone());
+        for (request, code, param) in [
+            (messages(r#"[{"role": "narrator", "content": "x"}]"#), "invalid_value", "messages"),
+            (messages("[]"), "invalid_value", "messages"),
+            (messages(r#"[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]"#), "unsupported_content", "messages"),
+            (messages(r#"[{"role": "user", "content": "a"}, {"role": "assistant", "content": "b", "prefix": true}]"#), "unsupported_parameter", "messages"),
+            (body(r#""continue_final_message": true"#), "unsupported_parameter", "continue_final_message"),
+            (body(r#""continue_final_message": 1"#), "invalid_value", "continue_final_message"),
+            (body(r#""reasoning_effort": "extreme""#), "invalid_value", "reasoning_effort"),
+            (body(r#""reasoning_effort": 3"#), "invalid_value", "reasoning_effort"),
+            (body(r#""chat_template_kwargs": {"flavour": "sweet"}"#), "invalid_value", "chat_template_kwargs"),
+            (body(r#""chat_template_kwargs": {"add_generation_prompt": false}"#), "invalid_value", "chat_template_kwargs"),
+            (body(r#""chat_template_kwargs": ["current_date"]"#), "invalid_value", "chat_template_kwargs"),
+            (body(r#""tools": {}"#), "invalid_value", "tools"),
+            (body(r#""tools": [{"type": "function", "function": {}}]"#), "invalid_value", "tools"),
+            (body(r#""tools": [{"type": "function", "function": {"name": "unspeakable"}}]"#), "invalid_value", "tools"),
+            (body(r#""tool_choice": "required""#), "invalid_value", "tool_choice"),
+            (body(&format!(r#"{EDIT}, "tool_choice": "sometimes""#)), "invalid_value", "tool_choice"),
+            (body(&format!(r#"{EDIT}, "tool_choice": {{"type": "function", "function": {{"name": "now"}}}}"#)), "invalid_value", "tool_choice"),
+            (messages(&format!(r#"[{{"role": "user", "content": "{}"}}]"#, "x".repeat(1_024))), "context_length_exceeded", "messages"),
+            (messages(&format!(r#"[{{"role": "user", "content": "{}"}}]"#, "x".repeat(100_000))), "context_length_exceeded", "messages"),
+        ] {
+            let (status, v) = rig.post(&request).await;
+            assert_eq!((status, error_code(&v).as_str(), v["error"]["param"].as_str()), (StatusCode::BAD_REQUEST, code, Some(param)), "{request:.200} {v}");
+        }
+        assert!(rig.source.requests.lock().unwrap().is_empty(), "none of them reached the engine");
+        // What the template takes besides is part of the request of such a model, and of no other.
+        let switch = body(r#""chat_template_kwargs": {"current_date": "2026-12-22"}, "continue_final_message": false"#);
+        rig.complete(&switch).await;
+        let (status, v) = scripted(strict.clone()).post(&switch).await;
+        assert_eq!((status, v["error"]["param"].as_str()), (StatusCode::BAD_REQUEST, Some("chat_template_kwargs")));
+    }
+}
+
+/// Stop strings look at the content, log-probabilities at every token: a control token goes by its name.
+#[tokio::test]
+async fn a75_stop_strings_and_log_probabilities_of_a_native_format() {
+    let rig = native(Grammar::Qwen4, server_config());
+    // In the reasoning and in a call the string means nothing.
+    let [_, calls] = answers(Grammar::Qwen4);
+    rig.say(&script(&calls));
+    let v = rig.complete(&body(&format!(r#"{EDIT}, "stop": ["need", "75", "see. It"]"#))).await;
+    assert_eq!((message(&v)["content"].as_str(), finish(&v)), (Some("Let me see."), "tool_calls"), "what was held back came out before the call");
+    rig.say(&script(&calls));
+    let v = rig.complete(&body(&format!(r#"{EDIT}, "stop": "me""#))).await;
+    assert_eq!((message(&v)["content"].as_str(), finish(&v), message(&v).get("tool_calls")), (Some("Let "), "stop", None));
+
+    rig.say(&[&["H", "</think>", "!", "<|im_end|>"]]);
+    let v = rig.complete(&body(r#""logprobs": true, "top_logprobs": 1"#)).await;
+    let entries = v["choices"][0]["logprobs"]["content"].as_array().unwrap();
+    let shown: Vec<(&str, &Value)> = entries.iter().map(|e| (e["token"].as_str().unwrap(), &e["bytes"])).collect();
+    assert_eq!(shown, [("H", &json!([72])), ("</think>", &Value::Null), ("!", &json!([33])), ("<|im_end|>", &Value::Null)]);
+
+    // Several choices, each read by itself.
+    for grammar in FORMATS {
+        let rig = native(grammar, server_config());
+        let all = answers(grammar);
+        all.iter().for_each(|steps| rig.say(&script(steps)));
+        let v = rig.complete(&body(&format!(r#"{EDIT}, "n": 2"#))).await;
+        let ends: Vec<&str> = v["choices"].as_array().unwrap().iter().map(|c| c["finish_reason"].as_str().unwrap()).collect();
+        assert_eq!(ends, ["stop", "tool_calls"], "{grammar:?}");
     }
 }

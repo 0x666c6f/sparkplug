@@ -1,7 +1,8 @@
 //! sparkplug-server: the OpenAI-compatible HTTP surface of API_AND_CLI.md §6.
 //!
 //! - [`schema`]: the request of `POST /v1/chat/completions`, every field of §6.1 validated;
-//! - [`template`]: Tekken v15 prompt rendering (§6.4), held to the T-TOK golden corpus;
+//! - [`template`]: Tekken v15 prompt rendering (§6.4), held to the T-TOK golden corpus, and the chat
+//!   formats of the models that do not speak it;
 //! - [`prompt`]: the server's use of it — default reasoning effort, where the answer starts;
 //! - [`parser`]: the output parser over token ids (§6.5) — reasoning, content, tool calls;
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
@@ -46,6 +47,7 @@ pub use errors::ApiError;
 pub use metrics::{Outcome, ServerMetrics};
 pub use prompt::{Renderer, Specials};
 pub use schema::ReasoningEffort;
+pub use template::{ChatFormat, Grammar};
 
 /// `--reasoning-field`: the name of the reasoning text in responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -113,6 +115,8 @@ pub struct ServerConfig {
     pub max_stream_backlog_bytes: usize,
     /// The architecture's prompt dialect.
     pub dialect: ChatDialect,
+    /// The chat format of a model that has one of its own; it counts instead of the dialect.
+    pub format: Option<ChatFormat>,
     /// The model's end tokens (`eos_token_ids` of the artifact), when the engine knows only the first.
     /// Those the tokenizer has under a known name ([`prompt::END_TOKENS`]) need not be listed.
     pub end_tokens: Vec<TokenId>,
@@ -140,6 +144,7 @@ impl Default for ServerConfig {
             client_timeout: Some(Duration::from_secs(30)),
             max_stream_backlog_bytes: 8 << 20,
             dialect: ChatDialect::MistralV15,
+            format: None,
             end_tokens: vec![],
         }
     }
@@ -242,7 +247,7 @@ impl AppState {
         let info = engine.info();
         let ends: Vec<TokenId> = std::iter::once(info.eos).chain(cfg.end_tokens.iter().copied()).collect();
         let specials = Specials::of(tokenizer.as_ref(), &ends);
-        let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort);
+        let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort).with_format(cfg.format.clone());
         let (started, conn, metrics) = (Instant::now(), Arc::default(), ServerMetrics::default());
         let large_bodies = Arc::new(Semaphore::new(LARGE_BODIES));
         AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies }))
@@ -280,7 +285,9 @@ impl AppState {
 
     /// What a request is held to.
     pub(crate) fn limits(&self) -> schema::Limits<'_> {
-        schema::Limits { served: &self.0.cfg.served_model_names, strict: self.0.cfg.strict_requests, vocab_size: self.0.engine.info().vocab_size }
+        let cfg = &self.0.cfg;
+        let grammar = cfg.format.as_ref().map(|format| format.grammar);
+        schema::Limits { served: &cfg.served_model_names, strict: cfg.strict_requests, vocab_size: self.0.engine.info().vocab_size, grammar }
     }
 
     /// The engine's part of a request: a prompt that leaves room for a token, and a budget cut to that room.

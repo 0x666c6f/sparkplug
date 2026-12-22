@@ -25,11 +25,10 @@ use crate::errors::ApiError;
 use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
 use crate::outbox::{outbox, Gone, Outbox};
-use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Parser, Piece, State as ParserState};
+use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Markup, Piece, Reader};
 use crate::prompt::{control_token_name, Prompt, Start};
 use crate::schema::ChatRequest;
 use crate::stop::StopMatcher;
-use crate::template::ToolChoice;
 use crate::{AppState, ReasoningField, StreamGranularity};
 
 /// A fresh 64-bit value: request ids, tool-call ids, and the sampling seed of a request that
@@ -88,7 +87,7 @@ pub(crate) enum Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cut {
     StopString,
-    /// A `[TOOL_CALLS]` beyond the calls the request allows.
+    /// A tool call beyond the calls the request allows.
     ToolCall,
 }
 
@@ -104,6 +103,7 @@ impl Cut {
 /// How the output of a request is read.
 #[derive(Debug, Clone)]
 pub(crate) struct Reading {
+    pub markup: Markup,
     /// Where the prompt left off.
     pub start: Start,
     /// How many tool calls the answer may have.
@@ -116,7 +116,7 @@ pub(crate) struct Reading {
 /// One response being assembled: tokens go through the output parser, content through the stop
 /// strings, and every token is accounted for.
 pub(crate) struct Turn {
-    parser: Parser,
+    parser: Box<dyn Reader>,
     stop: StopMatcher,
     tok: Arc<dyn Tokenizer>,
     want_logprobs: bool,
@@ -136,7 +136,7 @@ impl Turn {
     /// The turn and the pieces known before the first token (a tool call forced by name).
     fn new(s: &AppState, reading: &Reading, seed: u64) -> (Turn, Vec<Piece>) {
         let tok = s.tokenizer().clone();
-        let (parser, first) = Parser::new(s.specials().clone(), tok.decode_stream(), &reading.start, reading.max_calls, seed);
+        let (parser, first) = reading.markup.reader(tok.as_ref(), s.specials(), &reading.start, reading.max_calls, seed);
         let mut turn = Turn {
             parser,
             stop: StopMatcher::new(&reading.stop),
@@ -208,7 +208,7 @@ impl Turn {
                 }
             }
         }
-        if self.parser.state() != ParserState::Content {
+        if !self.parser.in_content() {
             let held = self.stop.flush();
             self.emit(Piece::Content(held), out);
         }
@@ -219,7 +219,7 @@ impl Turn {
     fn feed(&mut self, ids: &[TokenId], logprobs: Option<&[TokenLogprobs]>, out: &mut Vec<Piece>) {
         let (mut parsed, mut step) = (vec![], vec![]);
         for (i, &id) in ids.iter().enumerate() {
-            if self.cut.is_some() || self.parser.state() == ParserState::End {
+            if self.cut.is_some() || self.parser.over() {
                 break;
             }
             self.consumed += 1;
@@ -993,8 +993,7 @@ pub(crate) const SSE_DONE: &[u8] = b"data: [DONE]\n\n";
 /// How many tool calls the answer may have: none with `tool_choice: "none"`, which is also what a
 /// request without tools means, and one with `parallel_tool_calls: false` (§6.5).
 fn max_tool_calls(req: &ChatRequest) -> usize {
-    let tools = req.prompt.tools.as_deref().unwrap_or_default();
-    if tools.is_empty() || req.prompt.tool_choice == ToolChoice::None {
+    if !req.prompt.has_tools() {
         0
     } else if req.parallel_tool_calls {
         usize::MAX
@@ -1130,8 +1129,8 @@ impl Shape for Chat {
 fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let (cfg, info) = (s.config(), s.engine().info());
     let mut req = ChatRequest::parse(body, &s.limits())?;
-    let Prompt { tokens, start } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, req.reasoning_effort, info.max_context)?;
-    let reading = Reading { start, max_calls: max_tool_calls(&req), stop: req.common.stop.clone(), logprobs: req.logprobs.is_some() };
+    let Prompt { tokens, start, markup } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
+    let reading = Reading { markup, start, max_calls: max_tool_calls(&req), stop: req.common.stop.clone(), logprobs: req.logprobs.is_some() };
     let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
     let generate = s.generate(tokens, req.max_tokens, req.logprobs, &req.common);
     // More than an answer can have is nothing to hold in memory.

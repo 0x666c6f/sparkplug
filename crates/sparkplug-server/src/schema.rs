@@ -5,15 +5,16 @@
 //! integers exact), into [`Fields`]. What the endpoints have in common is [`Common`]; the request of
 //! `POST /v1/chat/completions` is [`ChatRequest`]. The fields that decide its prompt — `messages`,
 //! `tools`, `tool_choice` — are converted by the template's request reader, which follows
-//! `mistral_common` and is held to the T-TOK golden corpus; everything else is the server's and is
-//! checked here.
+//! `mistral_common` and is held to the T-TOK golden corpus, or go to the renderer of the model's own
+//! chat format; everything else is the server's and is checked here.
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{CachePolicy, SamplingParams};
 
 use crate::chat::fresh_seed;
 use crate::errors::ApiError;
+use crate::prompt::Conversation;
 use crate::template::pyjson::{self, ParseError, Value};
-use crate::template::{self, ErrorKind, Message, ResponseFormat, TemplateError, ToolChoice};
+use crate::template::{self, ErrorKind, Grammar, Message, NativeRequest, ResponseFormat, TemplateError, ToolChoice};
 use crate::ServerConfig;
 
 /// What validation needs to know about the server.
@@ -24,6 +25,8 @@ pub struct Limits<'a> {
     /// `--strict-requests`: unknown fields are errors.
     pub strict: bool,
     pub vocab_size: u32,
+    /// The model's chat format, if it has one of its own.
+    pub grammar: Option<Grammar>,
 }
 
 /// The fields every generating endpoint has. `user`, `metadata` and `store` are accepted and have no
@@ -67,6 +70,9 @@ const CHAT_FIELDS: &[&str] = &[
     "prediction",
     "continue_final_message",
 ];
+
+/// What a chat format of a model's own has besides: the switches of its template, as vLLM takes them.
+const NATIVE_FIELDS: &[&str] = &["chat_template_kwargs"];
 
 /// `reasoning_effort` as the API takes it (§6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,11 +118,12 @@ const PENALTY: Range = Range { says: "in [-2, 2]", holds: |p| (-2.0..=2.0).conta
 const REPETITION_PENALTY: Range = Range { says: "greater than 0", holds: |p| p > 0.0 && p.is_finite() };
 
 /// A refusal of the template's reader or renderer as the API says it: a media part is
-/// `unsupported_content`, a control token the served tokenizer lacks is `unsupported_parameter`,
-/// anything else is an `invalid_value` of `param`.
+/// `unsupported_content`, a control token the served tokenizer lacks and a thing the model's format has
+/// no place for are `unsupported_parameter`, anything else is an `invalid_value` of `param`.
 pub(crate) fn template_error(param: &str, e: TemplateError) -> ApiError {
     match e.kind {
         ErrorKind::Unsupported => ApiError::unsupported_content(param, e.message),
+        ErrorKind::Unserved => ApiError::unsupported_parameter(param, e.message),
         ErrorKind::Tokenizer => {
             ApiError { param: None, ..ApiError::unsupported_parameter(param, format!("the served model cannot render this request: {}", e.message)) }
         }
@@ -258,9 +265,9 @@ pub struct Common {
 impl Common {
     /// Reads the fields the endpoints share, after a look at the names of all of them: `fields` are
     /// the endpoint's own.
-    pub(crate) fn read(body: &Fields, limits: &Limits<'_>, fields: &[&str]) -> Result<Common, ApiError> {
+    pub(crate) fn read(body: &Fields, limits: &Limits<'_>, fields: &[&[&str]]) -> Result<Common, ApiError> {
         let model = body.model(limits)?.ok_or_else(|| ApiError::invalid_value("model", "`model` is required"))?;
-        body.only(limits, &[COMMON_FIELDS, fields])?;
+        body.only(limits, &[&[COMMON_FIELDS][..], fields].concat())?;
         let top_k = match body.int("top_k")? {
             Some(k) if k >= 0 => Some(k.min(u32::MAX as i128) as u32),
             Some(_) => return Err(ApiError::invalid_value("top_k", "`top_k` must be an integer ≥ 0 (0 turns it off)")),
@@ -321,17 +328,14 @@ impl Common {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatRequest {
     pub common: Common,
-    /// What decides the prompt: the conversation, the tools and the tool choice. Its
-    /// `reasoning_effort` is left unset here: [`crate::prompt`] fills it from
-    /// [`ChatRequest::reasoning_effort`] and the server's default.
-    pub prompt: template::ChatRequest,
+    /// What decides the prompt: the conversation, the tools, the tool choice and the reasoning effort.
+    pub prompt: Conversation,
     /// How many answers to the conversation: 1 to [`MOST_CHOICES`].
     pub n: usize,
     /// `max_completion_tokens`, else `max_tokens`: the budget of each answer.
     pub max_tokens: Option<u32>,
     pub include_usage: bool,
     pub parallel_tool_calls: bool,
-    pub reasoning_effort: Option<ReasoningEffort>,
     /// `Some(n)`: return log-probabilities with the `n` most likely alternatives per token.
     pub logprobs: Option<u8>,
     /// `prediction`: what the answer probably is, for the most part. A hint for the drafter, which
@@ -343,7 +347,7 @@ impl ChatRequest {
     /// Parses and validates a request body.
     pub fn parse(body: &[u8], limits: &Limits<'_>) -> Result<ChatRequest, ApiError> {
         let mut body = Fields::read(body)?;
-        let common = Common::read(&body, limits, CHAT_FIELDS)?;
+        let common = Common::read(&body, limits, &[CHAT_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
         let n = choices(&body)?;
         if let Some(format) = body.get("response_format") {
             match format.get("type").and_then(Value::as_str) {
@@ -364,14 +368,6 @@ impl ChatRequest {
             // The deprecated name counts for nothing then, but is an integer still.
             Some(n) => body.int("max_tokens").map(|_| Some(n))?,
         };
-        let reasoning_effort = match body.get("reasoning_effort") {
-            None => None,
-            Some(e) => Some(
-                e.as_str()
-                    .and_then(ReasoningEffort::parse)
-                    .ok_or_else(|| ApiError::invalid_value("reasoning_effort", "`reasoning_effort` must be \"none\", \"low\", \"high\" or \"max\""))?,
-            ),
-        };
         let logprobs = match (body.boolean("logprobs")?.unwrap_or(false), body.alternatives("top_logprobs")?) {
             (true, n) => Some(n.unwrap_or(0)),
             (false, Some(_)) => return Err(ApiError::invalid_value("top_logprobs", "`top_logprobs` needs `logprobs: true`")),
@@ -380,8 +376,8 @@ impl ChatRequest {
         let include_usage = body.include_usage()?;
         let parallel_tool_calls = body.boolean("parallel_tool_calls")?.unwrap_or(true);
         let prediction = prediction(body.get("prediction"))?;
-        let prompt = conversation(&mut body)?;
-        Ok(ChatRequest { common, prompt, n, max_tokens, include_usage, parallel_tool_calls, reasoning_effort, logprobs, prediction })
+        let prompt = conversation(&mut body, limits)?;
+        Ok(ChatRequest { common, prompt, n, max_tokens, include_usage, parallel_tool_calls, logprobs, prediction })
     }
 }
 
@@ -486,50 +482,76 @@ fn prediction(v: Option<&Value>) -> Result<String, ApiError> {
     }
 }
 
-/// The fields that decide the prompt, read by the template's request reader. It is given one
-/// field at a time, so that a refusal names its field; the values are moved out of the body, not
-/// copied.
-pub(crate) fn conversation(body: &mut Fields) -> Result<template::ChatRequest, ApiError> {
-    let read = |members: Vec<(String, Value)>| template::ChatRequest::from_value(&Value::Object(members));
-    let no_messages = || ("messages".to_owned(), Value::Array(Vec::new()));
-
+/// The fields that decide the prompt: of a chat, and of whatever is turned into one.
+pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Conversation, ApiError> {
     let messages = match body.take("messages") {
         Some(Value::Array(list)) if !list.is_empty() => Value::Array(list),
         Some(Value::Array(_)) => return Err(ApiError::invalid_value("messages", "`messages` must not be empty")),
         Some(other) => return Err(ApiError::invalid_value("messages", format!("`messages` must be an array, not {}", article(&other)))),
         None => return Err(ApiError::invalid_value("messages", "`messages` is required")),
     };
-    let mut members = vec![("messages".to_owned(), messages)];
-    match body.take("continue_final_message") {
-        None => {}
-        Some(flag @ Value::Bool(_)) => members.push(("continue_final_message".to_owned(), flag)),
-        Some(other) => {
-            return Err(ApiError::invalid_value("continue_final_message", format!("`continue_final_message` must be a boolean, not {}", article(&other))))
+    match limits.grammar {
+        None => mistral(messages, body),
+        Some(grammar) => native(grammar, messages, body),
+    }
+}
+
+/// `tools`, if there are any to speak of.
+fn tools(body: &mut Fields) -> Result<Option<Value>, ApiError> {
+    match body.take("tools") {
+        Some(other) if other.as_array().is_none() => Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
+        tools => Ok(tools),
+    }
+}
+
+fn no_messages() -> (String, Value) {
+    ("messages".to_owned(), Value::Array(Vec::new()))
+}
+
+/// `tool_choice`. A forced call needs the tool it forces (§6.5): `declared` has its name.
+fn tool_choice(body: &mut Fields, declared: &[&str]) -> Result<ToolChoice, ApiError> {
+    let choice = match body.take("tool_choice") {
+        None => ToolChoice::Auto,
+        Some(choice) => {
+            let request = Value::Object(vec![no_messages(), ("tool_choice".to_owned(), choice)]);
+            template::ChatRequest::from_value(&request).map_err(|e| template_error("tool_choice", e))?.tool_choice
         }
+    };
+    match &choice {
+        ToolChoice::Required if declared.is_empty() => Err(ApiError::invalid_value("tool_choice", "`tool_choice: \"required\"` needs `tools`")),
+        ToolChoice::Named(name) if !declared.contains(&name.as_str()) => {
+            Err(ApiError::invalid_value("tool_choice", format!("`tool_choice` names the function {name:?}, which is not in `tools`")))
+        }
+        _ => Ok(choice),
+    }
+}
+
+/// A conversation for the template of this crate, read by its request reader. That is given one field
+/// at a time, so that a refusal names its field; the values are moved out of the body, not copied.
+fn mistral(messages: Value, body: &mut Fields) -> Result<Conversation, ApiError> {
+    let read = |members: Vec<(String, Value)>| template::ChatRequest::from_value(&Value::Object(members));
+    let effort = match body.get("reasoning_effort") {
+        None => None,
+        Some(e) => Some(
+            e.as_str()
+                .and_then(ReasoningEffort::parse)
+                .ok_or_else(|| ApiError::invalid_value("reasoning_effort", "`reasoning_effort` must be \"none\", \"low\", \"high\" or \"max\""))?,
+        ),
+    };
+    let mut members = vec![("messages".to_owned(), messages)];
+    if let Some(goes_on) = body.boolean("continue_final_message")? {
+        members.push(("continue_final_message".to_owned(), Value::Bool(goes_on)));
     }
     // Of the messages alone, only `continue_final_message` can be refused for their structure.
     let messages = read(members)
         .map_err(|e| template_error(if e.kind == ErrorKind::InvalidMessageStructure { "continue_final_message" } else { "messages" }, e))?
         .messages;
-
-    let tools = match body.take("tools") {
+    let tools = match tools(body)? {
         None => None,
-        Some(list @ Value::Array(_)) => read(vec![no_messages(), ("tools".to_owned(), list)]).map_err(|e| template_error("tools", e))?.tools,
-        Some(other) => return Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
+        Some(list) => read(vec![no_messages(), ("tools".to_owned(), list)]).map_err(|e| template_error("tools", e))?.tools,
     };
-    let tool_choice = match body.take("tool_choice") {
-        None => ToolChoice::Auto,
-        Some(choice) => read(vec![no_messages(), ("tool_choice".to_owned(), choice)]).map_err(|e| template_error("tool_choice", e))?.tool_choice,
-    };
-    // §6.5: a forced call needs the tool it forces.
-    let declared = tools.as_deref().unwrap_or(&[]);
-    match &tool_choice {
-        ToolChoice::Required if declared.is_empty() => return Err(ApiError::invalid_value("tool_choice", "`tool_choice: \"required\"` needs `tools`")),
-        ToolChoice::Named(name) if !declared.iter().any(|t| t.name == *name) => {
-            return Err(ApiError::invalid_value("tool_choice", format!("`tool_choice` names the function {name:?}, which is not in `tools`")))
-        }
-        _ => {}
-    }
+    let declared: Vec<&str> = tools.iter().flatten().map(|t| t.name.as_str()).collect();
+    let tool_choice = tool_choice(body, &declared)?;
     // What a response cannot be the continuation of: the parser would have no call to attach the
     // arguments to.
     if let Some(Message::Assistant { tool_calls: Some(calls), prefix: true, .. }) = messages.last() {
@@ -537,7 +559,44 @@ pub(crate) fn conversation(body: &mut Fields) -> Result<template::ChatRequest, A
             return Err(ApiError::invalid_value("messages", "a prefix message cannot have `tool_calls`"));
         }
     }
-    Ok(template::ChatRequest { messages, tools, tool_choice, reasoning_effort: None, response_format: ResponseFormat::Text })
+    let request = template::ChatRequest { messages, tools, tool_choice, reasoning_effort: None, response_format: ResponseFormat::Text };
+    Ok(Conversation::Mistral { request, effort })
+}
+
+/// A conversation for the renderer of the model's own format, which gets the fields as they are.
+fn native(grammar: Grammar, messages: Value, body: &mut Fields) -> Result<Conversation, ApiError> {
+    if body.boolean("continue_final_message")? == Some(true) {
+        let message = "the chat format of this model has no message that the model continues";
+        return Err(ApiError::unsupported_parameter("continue_final_message", message));
+    }
+    body.string("reasoning_effort")?;
+    match body.get("chat_template_kwargs") {
+        None => {}
+        // An answer needs a place to begin.
+        Some(kwargs @ Value::Object(_)) if kwargs.get("add_generation_prompt") == Some(&Value::Bool(false)) => {
+            return Err(ApiError::invalid_value("chat_template_kwargs", "`add_generation_prompt` cannot be false: an answer needs a place to begin"));
+        }
+        Some(Value::Object(_)) => {}
+        Some(other) => {
+            return Err(ApiError::invalid_value("chat_template_kwargs", format!("`chat_template_kwargs` must be an object, not {}", article(other))))
+        }
+    }
+    let mut fields = vec![("messages".to_owned(), messages)];
+    fields.extend(tools(body)?.map(|list| ("tools".to_owned(), list)));
+    for name in ["reasoning_effort", "chat_template_kwargs"] {
+        fields.extend(body.take(name).map(|value| (name.to_owned(), value)));
+    }
+    // The names are checked together with what is made of them, so the choice is read before them.
+    let declared: Vec<String> = fields[1..]
+        .iter()
+        .filter(|(name, _)| name == "tools")
+        .flat_map(|(_, list)| list.as_array().unwrap_or_default())
+        .filter_map(|tool| tool.get("function")?.get("name")?.as_str().map(str::to_owned))
+        .collect();
+    let tool_choice = tool_choice(body, &declared.iter().map(String::as_str).collect::<Vec<_>>());
+    // A tool that is wrong is the reason why it cannot be chosen.
+    let request = NativeRequest::new(grammar, fields, tool_choice.clone().unwrap_or_default()).map_err(|(field, e)| template_error(field, e))?;
+    tool_choice.map(|_| Conversation::Native(request))
 }
 
 #[cfg(test)]
@@ -551,7 +610,18 @@ mod tests {
 
     fn parse_with(body: &str, strict: bool) -> Result<ChatRequest, ApiError> {
         let served = served();
-        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict, vocab_size: 512 })
+        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict, vocab_size: 512, grammar: None })
+    }
+
+    /// What the template of this crate is given.
+    fn asked(r: &ChatRequest) -> &template::ChatRequest {
+        let Conversation::Mistral { request, .. } = &r.prompt else { panic!("{:?}", r.prompt) };
+        request
+    }
+
+    fn effort(r: &ChatRequest) -> Option<ReasoningEffort> {
+        let Conversation::Mistral { effort, .. } = &r.prompt else { panic!("{:?}", r.prompt) };
+        *effort
     }
 
     fn parse(body: &str) -> Result<ChatRequest, ApiError> {
@@ -579,10 +649,11 @@ mod tests {
     #[test]
     fn a_minimal_request_gets_the_documented_defaults() {
         let r = parse(r#"{"model": "nemochonk-nano", "messages": [{"role": "user", "content": "hi"}]}"#).unwrap();
-        assert_eq!(r.prompt.messages, vec![Message::User { content: text("hi") }]);
-        assert_eq!((r.prompt.tools.clone(), r.prompt.tool_choice.clone(), r.prompt.reasoning_effort.clone()), (None, ToolChoice::Auto, None));
-        assert_eq!(r.prompt.response_format, ResponseFormat::Text);
-        assert_eq!((r.n, r.max_tokens, r.include_usage, r.parallel_tool_calls, r.reasoning_effort, r.logprobs), (1, None, false, true, None, None));
+        let p = asked(&r);
+        assert_eq!(p.messages, vec![Message::User { content: text("hi") }]);
+        assert_eq!((p.tools.clone(), p.tool_choice.clone(), p.reasoning_effort.clone()), (None, ToolChoice::Auto, None));
+        assert_eq!(p.response_format, ResponseFormat::Text);
+        assert_eq!((r.n, r.max_tokens, r.include_usage, r.parallel_tool_calls, effort(&r), r.logprobs), (1, None, false, true, None, None));
         let c = &r.common;
         assert_eq!((c.temperature, c.top_p, c.top_k, c.min_p, c.seed), (None, None, None, None, None));
         assert!(c.stop.is_empty() && !c.stream && c.logit_bias.is_empty());
@@ -601,7 +672,7 @@ mod tests {
         assert_eq!(rejected(parse("[1, 2]")), (400, "invalid_json", None));
         assert_eq!(rejected(parse("")), (400, "invalid_json", None));
         let served = served();
-        let limits = Limits { served: &served, strict: false, vocab_size: 512 };
+        let limits = Limits { served: &served, strict: false, vocab_size: 512, grammar: None };
         assert_eq!(rejected(ChatRequest::parse(b"{\"model\": \"\xff\"}", &limits)), (400, "invalid_json", None));
         let deep = format!(r#"{{"model": "spark", "messages": {}{}}}"#, "[".repeat(300), "]".repeat(300));
         assert_eq!(rejected(parse(&deep)), (400, "invalid_json", None));
@@ -621,12 +692,12 @@ mod tests {
         .unwrap();
         let c = &r.common;
         assert_eq!((c.temperature, c.top_p, c.top_k, c.min_p, c.seed), (Some(0.7), Some(0.9), Some(40), Some(0.05), Some(42)));
-        assert_eq!((r.max_tokens, r.reasoning_effort, r.logprobs), (Some(9), Some(ReasoningEffort::Low), Some(5)));
+        assert_eq!((r.max_tokens, effort(&r), r.logprobs), (Some(9), Some(ReasoningEffort::Low), Some(5)));
         assert!(c.stream && r.include_usage && !r.parallel_tool_calls);
         assert_eq!(c.logit_bias, vec![(17, -100.0), (300, 2.5)]);
         assert_eq!((c.presence_penalty, c.frequency_penalty, c.repetition_penalty, c.mtp_k, c.cache), (0.5, -0.5, 1.1, Some(1), CachePolicy::UseOnly));
         // The effort reaches the prompt through the server's default, not here.
-        assert_eq!(r.prompt.reasoning_effort, None);
+        assert_eq!(asked(&r).reasoning_effort, None);
         // `max_completion_tokens` wins over the deprecated `max_tokens`.
         assert_eq!(with(r#""max_tokens": 9, "max_completion_tokens": 4"#).unwrap().max_tokens, Some(4));
         // `logprobs` alone asks for no alternatives; integral floats are integers.
@@ -785,7 +856,7 @@ mod tests {
                 {"role": "assistant", "content": "The answer", "prefix": true}]"#,
         )
         .unwrap();
-        let m = &r.prompt.messages;
+        let m = &asked(&r).messages;
         assert_eq!(m.len(), 5);
         assert_eq!(m[0], Message::System { content: text("be brief") });
         assert_eq!(m[1], Message::User { content: Content::Chunks(vec![Chunk::Text("a".into()), Chunk::Text("b".into())]) });
@@ -799,7 +870,7 @@ mod tests {
         let flagged = parse(
             r#"{"model": "spark", "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "The"}], "continue_final_message": true}"#,
         );
-        assert!(matches!(flagged.unwrap().prompt.messages[1], Message::Assistant { prefix: true, .. }));
+        assert!(matches!(asked(&flagged.unwrap()).messages[1], Message::Assistant { prefix: true, .. }));
     }
 
     #[test]
@@ -843,8 +914,8 @@ mod tests {
                           "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
                         {"type": "function", "function": {"name": "now"}}]"#;
         let r = with(tools).unwrap();
-        assert_eq!(r.prompt.tool_choice, ToolChoice::Auto);
-        let declared = r.prompt.tools.as_deref().unwrap();
+        assert_eq!(asked(&r).tool_choice, ToolChoice::Auto);
+        let declared = asked(&r).tools.as_deref().unwrap();
         assert_eq!((declared[0].name.as_str(), declared[0].description.as_str()), ("get_weather", "Weather"));
         assert_eq!(pyjson::dumps(&declared[0].parameters), r#"{"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}"#);
         assert_eq!(declared[1], Tool { name: "now".into(), description: String::new(), parameters: Value::Object(vec![]) });
@@ -855,11 +926,11 @@ mod tests {
             (r#""any""#, ToolChoice::Required),
             (r#"{"type": "function", "function": {"name": "now"}}"#, ToolChoice::Named("now".into())),
         ] {
-            assert_eq!(with(&format!("{tools}, \"tool_choice\": {choice}")).unwrap().prompt.tool_choice, want, "{choice}");
+            assert_eq!(asked(&with(&format!("{tools}, \"tool_choice\": {choice}")).unwrap()).tool_choice, want, "{choice}");
         }
         // Without tools there is nothing to choose, and nothing wrong with saying so.
         assert!(with(r#""tool_choice": "auto""#).is_ok() && with(r#""tool_choice": "none""#).is_ok());
-        assert_eq!(with(r#""tools": [], "tool_choice": "auto""#).unwrap().prompt.tools, Some(vec![]));
+        assert_eq!(asked(&with(r#""tools": [], "tool_choice": "auto""#).unwrap()).tools, Some(vec![]));
         for (bad, param) in [
             (r#""tools": {}"#, "tools"),
             (r#""tools": ["f"]"#, "tools"),
