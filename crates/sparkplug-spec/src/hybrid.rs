@@ -64,9 +64,9 @@ pub struct StepCosts {
 impl StepCosts {
     /// The device as main has it since b809f2a: the line 12.75 ms + 1.913 ms per row (docs/V2_SPEC_TREE.md
     /// §2.6). It was fitted to the steps timed at K = 2 with 1, 4 and 8 streams, and is within 3 % of
-    /// every step timed with that many, at K = 0 and 1 too. No window of one stream with more than 3 rows
-    /// has been timed: there the line is an `[ESTIMATE]`, 28.05 ms for 8 rows, and the dearer one of the
-    /// two there are. [`BatchCosts::alone`](crate::batch::BatchCosts::alone) is the other.
+    /// those timed along with them for that many at K = 0 and 1. No window of one stream with more than 3
+    /// rows has been timed: there the line is an `[ESTIMATE]`, 28.05 ms for 8 rows, and the dearest there
+    /// is. [`BatchCosts::alone`](crate::batch::BatchCosts::alone) and [`of`](Self::of) are the others.
     pub fn measured() -> Self {
         Self::line(12.75, 1.913)
     }

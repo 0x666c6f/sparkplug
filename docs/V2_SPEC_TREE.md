@@ -294,11 +294,13 @@ and 2. Two lines go through them, and they are what the drafters count with:
   entry, and 0.85 ms (1 stream) to 1.62 ms (8 streams) for every draft the MTP drafter makes. It was fitted to the
   steps of 2 to 8 streams at 4546809.
 
-ITL p50 `[MEASURED]`, from main's ADR-003 (4546809), but for one stream (b809f2a) and for 2 streams at K = 0 (one pass,
-`/tmp/sp-gpu2/ab/i1a-c2-k0.json`); the other columns are `[ESTIMATE]`:
+ITL p50 `[MEASURED]`, from main's ADR-003 (4546809), but for one stream (K = 0: 617613d, `/tmp/sp-gpu2/texts/solo-T0.6-*`;
+K = 2: b809f2a) and for 2 streams at K = 0 (one pass, `/tmp/sp-gpu2/ab/i1a-c2-k0.json`). The other columns are
+`[ESTIMATE]`:
 
 | Streams | K | Rows | Measured, ms | Step model | Line | Batch fit |
 |---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0 | 1 | 14.91 | 14.19 | 14.66 (−1.7 %) | 13.28 (−10.9 %) |
 | 1 | 2 | 3 | 18.45 | 19.31 | 18.49 (+0.2 %) | 18.46 (+0.1 %) |
 | 2 | 0 | 2 | 16.17 | 16.11 | 16.58 (+2.5 %) | 17.26 (+6.7 %) |
 | 2 | 1 | 4 | 22.4 | 20.25 | 20.40 (−8.9 %) | 21.73 (−3.0 %) |
@@ -323,12 +325,24 @@ ITL p50 `[MEASURED]`, from main's ADR-003 (4546809), but for one stream (b809f2a
   than it is, to the profit of every lookup window. `StepCosts::measured` has `draft_ms` and `track_ms` at 0. Only drafts
   made behind a step, in a program of their own, still cost 0.85 ms each: no timed step holds one.
 - **Which to use.** The line is within 3 % at 1, 4 and 8 streams, and up to 9 % low at 2, 3, 5 and 6. The batch fit is
-  within 3.4 % at any number of them, but for the one pass at K = 0. The step model is good for a stream alone and 35 % too
-  fast for 24 rows: rows do not share experts on the device as it has them share. It is still what there is for trees,
-  for TP = 2 and for kernels that do not exist.
+  within 3.4 % at any number of them, but for the two smallest steps without drafts: 11 % low at one stream and 7 % high at
+  two. The step model is good for a stream alone and 35 % too fast for 24 rows: it has the bytes of a step, and next to
+  nothing for what the kernels compute for every row. Of a step of 16 rows main's profile charges 12.7 ms to the kernels
+  of the experts, where the model has 15.6, and 29.8 to all the others `[MEASURED]` (110b3c2, [M2_NOTES.md](M2_NOTES.md)
+  §10), where it has 17.3. It is still what there is for the shape of trees, for TP = 2 and for kernels that do not exist.
+- **Main's latest sweep bears both out** `[MEASURED]`: 617613d, through its server, with a prompt of its own for every
+  stream and a host load of 15 to 23. ITL p50 was 19.18 ms for one stream with two drafts, 29.25 for four streams with one
+  draft and 45.55 for eight. The batch fit is 3.7, 0.1 and 3.3 % below that, and the line 3.6, 4.1 and 4.8 %. So the two
+  price lists stay as they are.
 - **Not timed: a window of one stream with more than 3 rows.** For 8 rows the step model has 24.05 ms, the batch fit 25.46,
   or 26.31 with the MTP block's KV rows, and the line 28.05. The hybrid drafter goes by the dearest of them, because a deep
   window that pays at that price pays at the others. One timed run of 8-row windows at c1 would settle it (§10.3).
+- **It is probably cheaper than the line has it.** Main ran eight prompts alone on one build, each without drafts and with
+  two: 14.91 and 19.06 ms in the mean `[MEASURED]` (617613d, T = 0.6). The line is within 3 % of both. So a row **with its MTP
+  draft** takes a lone stream 2.07 ms, and a lookup row needs no such draft. If one takes the step model's 0.85 ms, a row by
+  itself takes 1.22, and a window of 8 lookup rows 23.5, or 24.3 with the MTP block's KV rows `[ESTIMATE]`. What lookup
+  gains at each of the three price lists is in [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4.6: E-M2 reads the same
+  at all of them.
 - **A row pays** where its draft is accepted more often than 0.22 of the time at one stream, 0.44 at four and 0.54 at eight:
   1.913 ms at the 114.8, 229.3 and 283.5 tok/s that main made with two MTP drafts `[MEASURED]`. §7.7 makes the rule for K
   of it.

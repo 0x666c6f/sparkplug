@@ -195,10 +195,11 @@ fn section_2_4_windows_that_keep_the_mtp_drafter() {
 
 #[test]
 fn section_2_6_the_step_as_measured() {
-    // Streams, K, and ms of the step on main: ITL p50, ADR-003 there but for the step of a lone stream
-    // (b809f2a), 2 streams at K = 0 (one pass), and the middle of 28.0 to 28.5 for 8. Then its rows, the
+    // Streams, K, and ms of the step on main: ITL p50, ADR-003 there but for the steps of a lone stream
+    // (617613d and b809f2a), 2 streams at K = 0 (one pass), and the middle of 28.0 to 28.5 for 8. Then its rows, the
     // step model, the line and the batch fit, the last two with how far they are off in percent.
     let want = [
+        (1, 0, 14.91, ["1", "14.19", "14.66", "-1.7", "13.28", "-10.9"]),
         (1, 2, 18.45, ["3", "19.31", "18.49", "+0.2", "18.46", "+0.1"]),
         (2, 0, 16.17, ["2", "16.11", "16.58", "+2.5", "17.26", "+6.7"]),
         (2, 1, 22.4, ["4", "20.25", "20.40", "-8.9", "21.73", "-3.0"]),
@@ -237,14 +238,20 @@ fn section_2_6_the_step_as_measured() {
         }
         let at = if [1, 4, 8].contains(&streams) { 0 } else { 1 };
         worst[at] = worst[at].max(off(on_line).abs());
-        if (streams, k) != (2, 0) {
+        if ![(1, 0), (2, 0)].contains(&(streams, k)) {
             worst[2] = worst[2].max(off(fitted).abs());
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // The line at the numbers of streams it was fitted to, and at the others; the batch fit but for the
-    // step of a single pass.
+    // The line at the numbers of streams it was fitted to, and at the others; the batch fit but for the two
+    // smallest steps without drafts.
     assert_eq!(worst.map(|w| fig(w, 1)), ["2.9", "8.9", "3.4"]);
+    // Main's sweep at 617613d, a prompt of its own for every stream: how far off the batch fit and the line are.
+    let sweep = [(1, 2, 19.18), (4, 1, 29.25), (8, 1, 45.55)].map(|(streams, k, ms)| {
+        let rows = streams * (1 + k);
+        [fit.program_ms(rows, streams, Some(k)), line.window_ms[0] + (rows - 1) as f64 * row_ms].map(|x| format!("{:+.1}", 100.0 * (x / ms - 1.0)))
+    });
+    assert_eq!(sweep, [["-3.7", "-3.6"], ["-0.1", "-4.1"], ["-3.3", "-4.8"]]);
     // One stream's window of 8 rows, which nobody has timed: the step model, the batch fit without a
     // pass of the MTP block and with one, and the line.
     let eight = [StepCosts::of(&M, Head::Screen).window_ms[7], fit.alone().window_ms[7], fit.program_ms(8, 1, Some(0)), line.window_ms[7]];
@@ -255,6 +262,18 @@ fn section_2_6_the_step_as_measured() {
     let row = fit.rows_ms[2] - fit.rows_ms[1];
     assert_eq!([climb, row, climb - row, row_ms].map(|ms| fig(ms, 2)), ["1.96", "1.74", "0.22", "1.91"]);
     assert_eq!([fit.entry_ms, fit.draft_ms[1], fit.draft_ms[8]].map(|ms| fig(ms, 2)), ["0.14", "0.85", "1.62"]);
+    // A lone stream over eight prompts, without drafts and with two (617613d): a row and its MTP draft, a row by
+    // itself if a draft costs what the step model has for it, and 8 such rows, without and with the KV rows of
+    // the MTP block.
+    let (none, two) = (14.91, 19.06);
+    let row = (two - none) / 2.0 - line.behind_ms;
+    assert_eq!([(two - none) / 2.0, row].map(|ms| fig(ms, 2)), ["2.07", "1.22"]);
+    assert_eq!([none + 7.0 * row, none + 7.0 * row + line.behind_ms].map(|ms| fig(ms, 1)), ["23.5", "24.3"]);
+    assert_eq!([line.window_ms[0] / none, line.window_ms[2] / two].map(|x| format!("{:+.1}", 100.0 * (x - 1.0))), ["-1.7", "-3.0"]);
+    // Where the step model falls short: of the 16 rows of eight streams, the experts and all the rest. Main's
+    // profile charges the expert kernels 12.67 ms of 42.5 (110b3c2).
+    let (rows, experts) = (BatchCosts::of(&M, Head::Screen).program_ms(16, 8, Some(1)), M.distinct_experts(16.0) * BatchCosts::of(&M, Head::Screen).expert_ms);
+    assert_eq!([experts, rows - experts, 42.5 - 12.67].map(|ms| fig(ms, 1)), ["15.6", "17.3", "29.8"]);
     // The MTP drafter charged twice.
     let twice = line.window_ms[2] + 2.0 * line.behind_ms;
     assert_eq!([fig(twice, 2), fig(100.0 * (1.0 - line.window_ms[2] / twice), 0)], ["20.19", "8"]);

@@ -436,6 +436,9 @@ and the rates that explain all of them best are, first draft and second behind a
 - **Copies from the prompt are not among them**, since nobody kept the prompts. They count as "elsewhere".
 - **One request shows it directly**: its answer is one sentence over and over. In five runs of the baseline 75 of its 84
   first drafts were right, and all 75 second ones `[MEASURED]`.
+- **sparkplug's own MTP drafter is about as good.** In main's sweep at 617613d ([M2_NOTES.md](M2_NOTES.md) §10, T = 0) 65.8
+  to 68.1 % of the first drafts were right at four and eight streams. With two drafts at one stream, its two prompts made
+  2.05 and 2.13 tokens per step `[MEASURED]`, where 0.676 and 0.596 make 2.08.
 
 ### 4.6 What the model itself wrote, and E-M2
 
