@@ -3,8 +3,13 @@
 //! drain and faults in `lifecycle.rs`.
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::Stdio;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::FromRawFd;
+use std::process::{Child, Output, Stdio};
+use std::ptr::null_mut;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
 
 use common::{bin, code, dense_fixture, fixture, http_get, http_post, run, s, stderr, stdout, three_tap_artifact, Server};
 use serde_json::Value;
@@ -295,6 +300,153 @@ fn run_reads_the_prompt_from_stdin() {
     .unwrap();
     let from_stdin: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(from_stdin["token_ids"], from_flag["token_ids"]);
+}
+
+/// `run -i` with these messages on stdin.
+fn chat(args: &[&str], messages: &str) -> Output {
+    let mut c = bin();
+    c.args(["run", "-i", s(&fixture().artifact), "--temperature", "0", "--stats"]).args(args);
+    let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(messages.as_bytes()).unwrap();
+    c.wait_with_output().unwrap()
+}
+
+/// `(prompt, cached, generated)` tokens of every `--stats` line.
+fn token_counts(stats: &str) -> Vec<(u32, u32, u32)> {
+    let before = |line: &str, what: &str| line.split(what).next().unwrap().rsplit([' ', '(']).next().unwrap().parse().unwrap();
+    stats.lines().filter(|l| l.contains(" prompt tokens (")).map(|l| (before(l, " prompt tokens"), before(l, " cached"), before(l, " generated"))).collect()
+}
+
+#[test]
+fn a_chat_keeps_the_conversation_and_resumes_it_from_the_prefix_cache() {
+    const FIRST: &str = "Describe the bandwidth roofline of this machine in two sentences, please.";
+    let max = ["--max-tokens", "12"];
+    let o = chat(&max, &format!("{FIRST}\nAnd the latency?\n\"\"\"\nOne more\nquestion.\"\"\"\n/reset\n{FIRST}\n/exit\nnobody reads this\n"));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let counts = token_counts(&stderr(&o));
+    let [(p1, 0, g1), (p2, c2, g2), (p3, c3, _), (p4, c4, g4)] = counts[..] else { panic!("four answers, the first from an empty cache: {counts:?}") };
+    // Every prompt holds the one before it and its answer, and computes at most a checkpoint's distance of that again.
+    assert!(p2 > p1 + g1 && p3 > p2 + g2, "{counts:?}");
+    assert!(c2 + 64 >= p1 + g1 && c3 + 64 >= p2 + g2 && c3 >= 64, "{counts:?}");
+    // After /reset the first question is the first question.
+    assert_eq!((p4, c4, g4), (p1, p1 - 1, g1), "{counts:?}");
+    let out = stdout(&o);
+    let one = run(&[&["run", s(&fixture().artifact), "-p", FIRST, "--temperature", "0"], &max[..]].concat());
+    assert_eq!(code(&one), 0, "{}", stderr(&one));
+    let first = stdout(&one);
+    assert!(out.starts_with(&first) && out.ends_with(&first) && out.len() > 2 * first.len(), "{out:?} should begin and end with {first:?}");
+
+    // The message of --prompt comes first, and stdin goes on from there.
+    let o = chat(&[&["-p", FIRST], &max[..]].concat(), "And the latency?\n");
+    assert_eq!(token_counts(&stderr(&o)), counts[..2]);
+}
+
+/// Without --max-tokens an answer has what the context leaves; a conversation that has filled it takes
+/// no more messages.
+#[test]
+fn a_chat_ends_when_the_context_is_full() {
+    let o = chat(&["--max-context", "64"], "hello\nand again\n");
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    let (err, counts) = (stderr(&o), token_counts(&stderr(&o)));
+    assert!(counts.len() == 1 && counts[0].0 + counts[0].2 == 64, "{err}");
+    assert!(err.contains("(cut after ") && err.contains(": the context is full)"), "{err}");
+    assert!(err.contains("tokens long, and the context holds 64"), "{err}");
+}
+
+/// `run -i` with a person at the terminal, who is the test. The terminal is stdin alone, and a Ctrl-C is
+/// the signal that the terminal of a foreground job would send.
+struct Person {
+    chat: Child,
+    keyboard: File,
+    stdout: Receiver<String>,
+    stderr: Receiver<String>,
+    /// What came on stderr and was not asked for yet.
+    unread: String,
+}
+
+impl Person {
+    fn at_a_terminal(args: &[&str]) -> Person {
+        let (mut keyboard, mut stdin) = (0, 0);
+        // SAFETY: two places for descriptors, and null for everything `openpty` may be given beyond that.
+        let opened = unsafe { libc::openpty(&mut keyboard, &mut stdin, null_mut(), null_mut(), null_mut()) };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `openpty` succeeded, and nothing else owns the two descriptors.
+        let (keyboard, stdin) = unsafe { (File::from_raw_fd(keyboard), File::from_raw_fd(stdin)) };
+        let mut c = bin();
+        c.args(["run", "-i", s(&fixture().artifact), "--temperature", "0", "--stats"]).args(args);
+        let mut chat = c.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        fn texts(mut from: impl Read + Send + 'static) -> Receiver<String> {
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let mut b = [0; 4096];
+                while from.read(&mut b).is_ok_and(|n| n > 0 && tx.send(String::from_utf8_lossy(&b[..n]).into_owned()).is_ok()) {
+                    b.fill(0);
+                }
+            });
+            rx
+        }
+        let (stdout, stderr) = (texts(chat.stdout.take().unwrap()), texts(chat.stderr.take().unwrap()));
+        Person { chat, keyboard, stdout, stderr, unread: String::new() }
+    }
+
+    fn types(&mut self, keys: &str) {
+        self.keyboard.write_all(keys.as_bytes()).unwrap();
+    }
+
+    fn presses_ctrl_c(&self) {
+        // SAFETY: the process is our own child and not waited for yet.
+        assert_eq!(unsafe { libc::kill(self.chat.id() as libc::pid_t, libc::SIGINT) }, 0);
+    }
+
+    /// Waits for `what` on stderr, and returns what stood before it.
+    fn reads(&mut self, what: &str) -> String {
+        loop {
+            if let Some((before, after)) = self.unread.split_once(what) {
+                let (before, after) = (before.to_owned(), after.to_owned());
+                self.unread = after;
+                return before;
+            }
+            match self.stderr.recv_timeout(Duration::from_secs(60)) {
+                Ok(text) => self.unread += &text,
+                Err(e) => panic!("{e}: no {what:?} in {:?}", self.unread),
+            }
+        }
+    }
+}
+
+impl Drop for Person {
+    fn drop(&mut self) {
+        let _ = self.chat.kill();
+        let _ = self.chat.wait();
+    }
+}
+
+/// Ctrl-C ends the answer and not the program, and what there was of the answer is a part of the
+/// conversation.
+#[test]
+fn ctrl_c_stops_an_answer_and_twice_at_the_prompt_the_chat() {
+    let mut p = Person::at_a_terminal(&["--max-tokens", "1000"]);
+    p.reads("4096 tokens of context");
+    p.reads("> ");
+    // The answer to this has more than 1000 tokens: it is stopped at its first ones.
+    p.types("tell me more\n");
+    p.stdout.recv_timeout(Duration::from_secs(60)).expect("an answer");
+    p.presses_ctrl_c();
+    let first = token_counts(&(p.reads("finish cancelled") + "\n"));
+    p.reads("> ");
+    p.types("\"\"\"and\n");
+    p.reads("... ");
+    p.types("then\"\"\"\n");
+    // This one ends as it likes: what it answers to depends on when the first one was stopped.
+    let second = token_counts(&(p.reads(", finish ") + "\n"));
+    assert!(first[0].2 > 0 && second[0].0 > first[0].0 + first[0].2, "{first:?}, then {second:?}");
+
+    p.reads("> ");
+    p.presses_ctrl_c();
+    p.reads("Ctrl-C again leaves");
+    p.reads("> ");
+    p.presses_ctrl_c();
+    assert_eq!(p.chat.wait().unwrap().code(), Some(0));
 }
 
 #[test]

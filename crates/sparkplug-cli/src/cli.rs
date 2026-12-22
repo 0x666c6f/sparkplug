@@ -83,7 +83,7 @@ pub enum StreamGranularityArg {
 pub enum Command {
     /// Serve the OpenAI-compatible HTTP API.
     Serve(ServeArgs),
-    /// One-shot generation in the terminal.
+    /// One answer in the terminal, or with -i a chat.
     Run(RunArgs),
     /// Measure the gates of SPEC.md §10.
     Bench(BenchArgs),
@@ -348,13 +348,18 @@ pub struct RunArgs {
     pub prompt: Option<String>,
     #[arg(long, value_name = "FILE")]
     pub prompt_file: Option<PathBuf>,
+    /// A chat: every line of stdin is a message, after that of -p or --prompt-file if there is one.
+    /// /help lists the commands.
+    #[arg(short, long, conflicts_with_all = ["raw", "json"])]
+    pub interactive: bool,
     #[arg(long)]
     pub system: Option<String>,
     /// No chat template: `<s>` followed by the tokenised text.
     #[arg(long)]
     pub raw: bool,
-    #[arg(long, default_value_t = 512)]
-    pub max_tokens: u32,
+    /// The most tokens of an answer [default: 512, and what the context leaves with -i].
+    #[arg(long, value_name = "N")]
+    pub max_tokens: Option<u32>,
     #[arg(long, default_value_t = 1.0)]
     pub temperature: f32,
     #[arg(long, default_value_t = 1.0)]

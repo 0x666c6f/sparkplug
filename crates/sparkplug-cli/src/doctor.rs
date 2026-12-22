@@ -215,8 +215,9 @@ fn driver(machine: &Machine, e: &EngineArgs, declared: Option<&Result<ArchId>>) 
         }
         return match id {
             Some(id) if !id.is_test_fixture() => {
-                Check::new("driver", Status::Warn, "not used: the reference backend is a CPU oracle and takes seconds per token on this artifact")
-                    .advise(if id.is_dense() { "nothing to set: dense models have no GPU kernels yet (K15, K16)" } else { "leave --backend out to run on the GPU" })
+                Check::new("driver", Status::Warn, "not used: the reference backend is a CPU oracle and takes seconds per token on this artifact").advise(
+                    if id.is_dense() { "nothing to set: dense models have no GPU kernels yet (K15, K16)" } else { "leave --backend out to run on the GPU" },
+                )
             }
             _ => Check::new("driver", Status::Skipped, "not needed: the reference backend computes on the CPU"),
         };

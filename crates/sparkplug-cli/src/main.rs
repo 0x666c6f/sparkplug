@@ -1,4 +1,4 @@
-//! The `sparkplug` binary: serve, run, bench, convert (API_AND_CLI.md).
+//! The `sparkplug` binary: serve, run, bench, convert, doctor (API_AND_CLI.md).
 mod bench;
 mod chat;
 mod cli;
@@ -6,6 +6,7 @@ mod config;
 mod convert;
 mod doctor;
 mod fail;
+mod interactive;
 mod model;
 #[cfg(feature = "cuda")]
 mod residency;
@@ -19,7 +20,16 @@ use std::process::ExitCode;
 use cli::{Cli, Color, Command, LogFormat, LogLevel};
 use fail::Fail;
 
-fn init_logging(level: LogLevel, format: LogFormat, color: Color) {
+/// Escape codes belong only where they are read as colours: on a terminal, unless told otherwise.
+fn colours(color: Color) -> bool {
+    match color {
+        Color::Auto => std::io::stderr().is_terminal(),
+        Color::Always => true,
+        Color::Never => false,
+    }
+}
+
+fn init_logging(level: LogLevel, format: LogFormat, ansi: bool) {
     let level = match level {
         LogLevel::Error => "error",
         LogLevel::Warn => "warn",
@@ -28,12 +38,6 @@ fn init_logging(level: LogLevel, format: LogFormat, color: Color) {
         LogLevel::Trace => "trace",
     };
     let filter = tracing_subscriber::EnvFilter::new(level);
-    // Escape codes only where they are read as colours: a terminal, unless told otherwise.
-    let ansi = match color {
-        Color::Auto => std::io::stderr().is_terminal(),
-        Color::Always => true,
-        Color::Never => false,
-    };
     let b = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr);
     let _ = match format {
         LogFormat::Text => b.try_init(),
@@ -41,11 +45,11 @@ fn init_logging(level: LogLevel, format: LogFormat, color: Color) {
     };
 }
 
-fn dispatch(cli: Cli) -> fail::Result<u8> {
+fn dispatch(cli: Cli, colour: bool) -> fail::Result<u8> {
     match cli.command {
         Command::Convert(a) => convert::run(a),
         Command::Doctor(a) => doctor::run(a),
-        Command::Run(a) => run::run(a),
+        Command::Run(a) => run::run(a, colour),
         Command::Serve(a) => serve::run(a),
         Command::Bench(a) => bench::run(a),
     }
@@ -65,11 +69,12 @@ fn main() -> ExitCode {
     // The file is in the flags now. The servers `bench` starts get theirs from its command line, and
     // must not read the file a second time for the rest.
     std::env::remove_var("SPARKPLUG_CONFIG");
-    init_logging(cli.log_level, cli.log_format, cli.color);
+    let colour = colours(cli.color);
+    init_logging(cli.log_level, cli.log_format, colour);
     if let (Some(path), Some(applied)) = (&cli.config, &file) {
         tracing::info!("{}: {}", path.display(), applied.summary());
     }
-    match dispatch(cli) {
+    match dispatch(cli, colour) {
         Ok(code) => ExitCode::from(code),
         Err(f) => exit_with(f),
     }
