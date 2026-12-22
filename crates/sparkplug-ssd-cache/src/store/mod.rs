@@ -847,40 +847,50 @@ impl SsdPrefixCache {
         add(&sh.counters.lookups, 1);
         let mut st = sh.lock();
         let mut key = sh.ns.key();
-        let mut best: Option<(u64, Key)> = None;
         let mut position = 0u64;
-        for strip in tokens.chunks_exact(stride as usize) {
-            position += stride;
-            if position > limit {
+        // The records above the floor, down to where the prompt leaves the index. `best` is the
+        // deepest restore point so far: how many of them lead to it, and its GDP checkpoint.
+        let mut plan: Vec<Planned> = vec![];
+        let mut best: Option<(usize, Planned)> = None;
+        // The keys are made a few links ahead of the probes. In a large index every probe waits for
+        // memory, and probes that do not depend on each other wait at the same time. The first
+        // batch is one link: that is all a miss costs.
+        let mut keys = [key; 16];
+        let mut ahead = 1;
+        let mut strips = tokens[..limit.min(tokens.len() as u64) as usize].chunks_exact(stride as usize);
+        'walk: loop {
+            let mut n = 0;
+            for (k, strip) in keys[..ahead].iter_mut().zip(strips.by_ref()) {
+                key = child_key(&key, strip);
+                *k = key;
+                n += 1;
+            }
+            if n == 0 {
                 break;
             }
-            key = child_key(&key, strip);
-            let Some(node) = st.index.usable(&key) else { break };
-            if node.position != position {
-                break;
+            for k in &keys[..n] {
+                position += stride;
+                let Some(node) = st.index.usable(k).filter(|n| n.position == position) else { break 'walk };
+                let record = |kind, rec: Rec| {
+                    let file = st.segments.get(&rec.loc.segment)?.file.clone();
+                    Some(Planned { kind, key: *k, parent: node.parent, position, rec, file })
+                };
+                if position > floor {
+                    let Some(strip) = node.kv.and_then(|rec| record(Kind::Kv, rec)) else { break 'walk };
+                    plan.push(strip);
+                }
+                if position >= floor + min_gain.max(1) {
+                    if let Some(checkpoint) = node.ckpt.and_then(|c| record(Kind::Checkpoint, c.rec)) {
+                        best = Some((plan.len(), checkpoint));
+                    }
+                }
             }
-            if node.ckpt.is_some() && position >= floor + min_gain.max(1) {
-                best = Some((position, key));
-            }
+            ahead = (2 * ahead).min(keys.len());
         }
-        let (position, key) = best?;
-        // The path back up to the floor, then the GDP checkpoint.
-        let mut plan = Vec::with_capacity(((position - floor) / stride) as usize + 1);
-        let node = st.index.get(&key)?;
-        let ckpt = node.ckpt?;
-        let file = |st: &State, loc: &Loc| st.segments.get(&loc.segment).map(|s| s.file.clone());
-        plan.push(Planned { kind: Kind::Checkpoint, key, parent: node.parent, position, rec: ckpt.rec, file: file(&st, &ckpt.rec.loc)? });
-        let mut at = key;
-        loop {
-            let n = st.index.get(&at)?;
-            if n.position <= floor {
-                break;
-            }
-            let rec = n.kv?;
-            plan.push(Planned { kind: Kind::Kv, key: at, parent: n.parent, position: n.position, rec, file: file(&st, &rec.loc)? });
-            at = n.parent;
-        }
-        plan.reverse();
+        let (strips, checkpoint) = best?;
+        let (position, key) = (checkpoint.position, checkpoint.key);
+        plan.truncate(strips);
+        plan.push(checkpoint);
         if !st.index.pin(&key) {
             return None;
         }

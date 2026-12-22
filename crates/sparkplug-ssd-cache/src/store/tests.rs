@@ -188,6 +188,36 @@ fn a_spilled_path_restores_byte_for_byte_and_survives_a_reopen() {
     assert!(!rig.sim.list(&rig.dir()).unwrap().iter().any(|e| e.name == manifest_file_name(generation)), "the replayed generation is removed");
 }
 
+/// A lookup makes its keys in batches of 1, 2, 4, 8 and then 16. Where the prompt leaves the path,
+/// where the limit falls and where the restore points are must make no difference.
+#[test]
+fn a_lookup_finds_the_deepest_restore_point_wherever_it_has_to_stop() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 40);
+    let points = [1, 3, 4, 15, 16, 31, 40].map(|strips| strips * STRIDE);
+    spill(&cache, &tokens, &points);
+    let limits = (1..=41).flat_map(|strips| [strips * STRIDE - 1, strips * STRIDE]).chain([0, u64::MAX]);
+    let floors = [(0, 1), (0, 2 * STRIDE), (3 * STRIDE, 1), (15 * STRIDE, STRIDE), (15 * STRIDE + 1, 2 * STRIDE)];
+    for shared in 0..=40 {
+        let mut prompt = tokens.clone();
+        prompt[(shared * STRIDE) as usize] ^= 1;
+        for limit in limits.clone() {
+            for (floor, gain) in floors {
+                let from = floor - floor % STRIDE;
+                let want = points.into_iter().filter(|&p| p <= shared * STRIDE && p <= limit && p >= from + gain).max();
+                let found = cache.find(&prompt, floor, limit, gain);
+                let case = format!("{shared} strips shared, limit {limit}, floor {floor}, gain {gain}");
+                assert_eq!(found.as_ref().map(|f| f.position()), want, "{case}");
+                // The plan: every strip above the floor once, in order, then the GDP checkpoint.
+                let plan: Vec<_> = found.iter().flat_map(|f| f.plan.iter().map(|r| (r.kind, r.position))).collect();
+                let strips = want.into_iter().flat_map(|p| (from / STRIDE + 1..=p / STRIDE).map(|i| (Kind::Kv, i * STRIDE)));
+                assert_eq!(plan, strips.chain(want.map(|p| (Kind::Checkpoint, p))).collect::<Vec<_>>(), "{case}");
+            }
+        }
+    }
+}
+
 #[test]
 fn what_is_already_there_is_not_spilled_again() {
     let rig = Rig::new();
