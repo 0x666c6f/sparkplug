@@ -219,7 +219,7 @@ Lever deltas are the `[ESTIMATE]`s of [SPEC.md](SPEC.md) §4.5 at 225 GB/s. Meas
 | Gate | Criterion |
 |---|---|
 | G-X1 | temperature 0, full head: K = 2 and K = 0 emit identical tokens on 32 prompts × 256 tokens |
-| G-D1 | decode at c1 ≥ 110 tok/s on the baseline's protocol (temperature 0, K = 2, 256 tokens, seeds 42–46, mean of 5 warm passes, TTFT included); baseline 92.94 `[STUDY §1.7]` |
+| G-D1 | decode at c1 ≥ 110 tok/s on the baseline's protocol (temperature 0, K = 2 or the K the engine chooses, 256 tokens, seeds 42–46, mean of 5 warm passes, TTFT included); baseline 92.94 `[STUDY §1.7]` |
 | G-D2 | the same at temperature 0.6: ≥ 79.74 tok/s |
 | G-Q1 | GSM8K-300: McNemar p ≥ 0.05 against the baseline's per-item results and ≥ 285 correct |
 | G-Q2 | `spark-real-bench`: ≥ the baseline's median of three runs − 2, and McNemar p ≥ 0.05 |

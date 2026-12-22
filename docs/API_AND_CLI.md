@@ -63,7 +63,7 @@ warmup = true
 | 5 | insufficient memory for the requested configuration |
 | 6 | I/O error |
 | 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
-| 8 | verification or gate failed (`convert --verify`, `bench --gate`) |
+| 8 | verification failed (`convert --verify`), or a gate failed or was not established (`bench --gate`) |
 | 9 | device fault during serving: a device error, a non-finite logit or a crash of the engine, while answering requests, while draining, or in the `--warmup` step |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
@@ -263,6 +263,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--temperature F` | `0` | also run with `0.6` when `--suite all` |
 | `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
 | `--profile auto\|moe\|dense` | `auto` | runtime profile, as `serve`: of the engine a local run opens, and of the `serve` that `cold-start` spawns. With `--url` the flag has no effect and the report names the profile the server's `/v1/models` gives, if any |
+| `--k LIST` | none | K as an axis of `decode`, which then runs once for each K of the list, as sections `decode-k0`, `decode-k2` and so on; `auto` is the engine's own choice, refused where it makes none. One of them carries the gate: `auto`, else 2, else 0. Also `SPARKPLUG_BENCH_K` |
 | `--prefill-tokens LIST` | `5960,8139` | cold prefill probe lengths, the baseline's probes `[STUDY]` |
 | `--duration SECS` | `1800` | soak length |
 | `--max-concurrency N` | `8` | requests decoded at once in the soak and in the servers `cold-start` spawns; with `--url`, the client streams of the soak |
@@ -274,7 +275,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--report-md FILE.md` | none | the same results as Markdown |
 | `--trace-out FILE.jsonl` | none | JSONL flight record of the run, as `serve` |
 | `--compare FILE.json` | none | print deltas against a saved report |
-| `--gate` | off | exit 8 if any gate of the selected suites fails; exit 4 when the backend cannot be judged (the reference backend) |
+| `--gate` | off | exit 0 when at least one gate was judged and all of them passed; 8 when one failed or was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend) |
 | `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
@@ -294,9 +295,9 @@ and exit 4 without it. `all` runs `decode` (at `--temperature`, then at 0.6), `p
 generation with one sync per launch rather than each family in isolation: time, launches and weight
 bytes per family for prefill and decode, and per weight matrix for decode. `parity` is the kernel half
 only (the shadow backend on a short greedy generation); `--ref-dir` model parity is owed. `decode` judges
-G-D0 (K = 0, temperature 0), G-D1 (K = 2, temperature 0) or G-D2 (K = 2, temperature 0.6). Setting
-`SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync after every kernel launch and print
-time per kernel at exit (a debugging aid; it slows the run).
+G-D0 (K = 0, temperature 0) or, at K = 2 or the K the engine chooses, G-D1 (temperature 0) or G-D2
+(temperature 0.6). Setting `SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync after every
+kernel launch and print time per kernel at exit (a debugging aid; it slows the run).
 
 Every `bench` header and report carries the **mode tag** — `lossless_k0` (K = 0, exact head, default
 router), `speculative` (MTP K > 0, distribution-preserving) or `lossy` (a router or head setting more
@@ -437,7 +438,7 @@ Not provided in version 1: `/v1/embeddings`, Anthropic `/v1/messages` ([SPEC.md]
 | `prediction` | `{"type":"content","content":…}` | yes | a text the answer will probably repeat, such as the file it edits: a string, or an array of text parts. A hint for the host drafter, and without `--host-drafter` it has no effect; no answer changes |
 | `response_format` | object | only `{"type":"text"}` | `json_object` / `json_schema` → 400 `unsupported_parameter` |
 | `user`, `metadata`, `store` | | accepted, ignored | |
-| `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K |
+| `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K; without it the server's `mtp_k` (§6.6) |
 | `x_cache` | `"use_and_store"` \| `"use_only"` \| `"bypass"` | extension | prefix-cache policy |
 
 Requests whose sampling parameters the in-graph sampler supports (temperature 0, or 0 < temperature ≤ 1
@@ -710,6 +711,9 @@ One entry per served model name; all entries describe the same artifact. `mtp_k`
 names none: a number, or `"auto"` where the engine picks it for every step (`--k-policy`). `runtime_profile` is the
 profile the engine runs, `runtime_profile_requested` what `--profile` asked for
 ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)).
+
+`prod-bench` and `sparkplug bench --url` judge the speed gates at K = 2, or at the engine's choice where
+`mtp_k` is `"auto"`.
 
 ### 6.7 `GET /healthz`
 

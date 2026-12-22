@@ -641,6 +641,9 @@ default configuration unless stated. "Baseline" values are from §3.3.
 
 ### MTP, graph and the headline number (M2)
 
+Where the engine chooses K itself, these gates are judged at its choice instead of K = 2: they
+promise a rate, or the tokens of K = 0, and not a K.
+
 | Gate | Criterion |
 |---|---|
 | **G-X1** | At temperature 0 with the full head, K = 2 and K = 0 emit identical tokens on 32 prompts × 256 tokens. |
