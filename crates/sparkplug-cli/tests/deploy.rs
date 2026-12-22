@@ -214,6 +214,36 @@ fn the_probe_gives_up_when_the_server_is_gone() {
     assert!(seconds("Unit", "StartLimitBurst") * (seconds("Service", "RestartSec") + 30) < seconds("Unit", "StartLimitIntervalSec"));
 }
 
+/// The same while the probe is waiting: a server that reads its artifact for a while and then finds it
+/// bad. The artifact is a pipe, so that it is this test that says when.
+#[test]
+fn the_probe_gives_up_when_the_server_dies_while_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("slow.splug");
+    let path = std::ffi::CString::new(s(&pipe)).unwrap();
+    // SAFETY: the path is a string that lives until the call returns.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut env = here(shipped_environment());
+    env.insert("SPARKPLUG_MODEL".into(), s(&pipe).into());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    env.insert("SPARKPLUG_PORT".into(), port.to_string());
+    let mut server = unit_command(&env).stderr(Stdio::null()).spawn().unwrap();
+    let artifact = std::fs::File::options().write(true).open(&pipe).unwrap();
+    let mut probe = Command::new(WAIT_READY);
+    probe.arg("60").envs(&env).env("MAINPID", server.id().to_string()).stdin(Stdio::null()).stderr(Stdio::piped());
+    let mut probe = probe.spawn().unwrap();
+    // It has looked at least once, and found a server at work.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(probe.try_wait().unwrap().is_none(), "the server is still reading its artifact");
+    drop(artifact);
+    assert_eq!(server.wait().unwrap().code(), Some(3), "an empty artifact");
+    let t = Instant::now();
+    let o = probe.wait_with_output().unwrap();
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert!(stderr(&o).contains("exited before it was ready"), "{}", stderr(&o));
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+}
+
 /// The unit's time limits leave room for what they bound: the drain (the grace, then two seconds
 /// for the connections) before SIGKILL, and the readiness probe before the start times out.
 #[test]
