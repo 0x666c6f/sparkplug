@@ -44,7 +44,7 @@ pub fn full_ring() -> sparkplug_core::telemetry::Telemetry {
         let (start_us, dur_us) = (60_000_000 + tick * 41_000, 40_020);
         tel.ring.push(&match slot {
             8 => Span { kind: SpanKind::BatchStep, mode: 1, slot: 0, request: 0, start_us, dur_us, args: [8, 8, 2, 0] },
-            _ => Span { kind: SpanKind::DecodeStep, mode: 1, slot: slot as u32, request: 100 + slot, start_us, dur_us, args: [tick * 2, shape, 1200, 0] },
+            _ => Span { kind: SpanKind::DecodeStep, mode: 1, slot: slot as u32, request: 100 + slot, start_us, dur_us, args: [tick * 2, shape, 1200, 1] },
         });
     }
     tel

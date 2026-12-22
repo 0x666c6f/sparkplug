@@ -15,11 +15,11 @@ pub(crate) const SUFFIX: &str = ".tar.gz";
 const UNFINISHED: &str = ".sparkplug-bundle-";
 /// After this time nobody writes to an unfinished file any more: its server was killed.
 const FORGOTTEN: Duration = Duration::from_secs(60);
-/// How long a rename may take that has begun when the deadline comes.
-const RENAME: Duration = Duration::from_millis(100);
+/// How long the end of it may take when the deadline has come: a rename, or taking an unfinished file away.
+const GRACE: Duration = Duration::from_millis(100);
 
 /// Keeps the newest bundles in a directory. A bundle is there as a whole or not at all, and a disk that does
-/// not answer holds up nobody for longer than the deadline.
+/// not answer holds nobody up beyond the deadline and a tenth of a second.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shelf {
     pub dir: PathBuf,
@@ -27,10 +27,13 @@ pub struct Shelf {
     pub keep: usize,
 }
 
-/// Who has the last word about the unfinished file.
-const WRITING: u8 = 0;
-const DONE: u8 = 1;
-const GIVEN_UP: u8 = 2;
+/// How far a bundle is. There is no unfinished file yet,
+const BEGUN: u8 = 0;
+/// there is one,
+const OPEN: u8 = 1;
+/// or it is whole and gets its name. Until then the caller may say that it does not wait any more.
+const DONE: u8 = 2;
+const GIVEN_UP: u8 = 3;
 
 impl Shelf {
     /// The newest five in `dir`.
@@ -68,28 +71,26 @@ impl Shelf {
         if Instant::now() >= deadline {
             return Err(too_late());
         }
-        // For the user alone: it is all about their server.
-        DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
-        let unfinished = self.dir.join(format!("{UNFINISHED}{}-{}", std::process::id(), N.fetch_add(1, SeqCst)));
-        let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&unfinished)?;
-
-        let state = Arc::new(AtomicU8::new(WRITING));
+        // The time as well: in a container every server is process 1, and one that was killed may have left a file.
+        let unfinished = format!("{UNFINISHED}{}-{}-{}", meta.created_unix_ms, std::process::id(), N.fetch_add(1, SeqCst));
+        let unfinished = self.dir.join(unfinished);
+        let state = Arc::new(AtomicU8::new(BEGUN));
         let (tx, rx) = mpsc::channel();
-        let job = Job { shelf: self.clone(), unfinished: unfinished.clone(), file, state: state.clone() };
+        let job = Job { shelf: self.clone(), unfinished: unfinished.clone(), state: state.clone() };
         let (meta, redactor) = (meta.clone(), redactor.clone());
-        let work = move || job.run(&parts, &meta, &redactor, &tx);
-        if let Err(e) = std::thread::Builder::new().name("sparkplug-bundle".into()).spawn(work) {
-            let _ = fs::remove_file(&unfinished);
-            return Err(e);
-        }
+        // The thread of the caller never touches the disk.
+        thread(move || job.run(&parts, &meta, &redactor, &tx))?;
         let left = || deadline.saturating_duration_since(Instant::now());
         let mut done = rx.recv_timeout(left());
         if done.is_err() {
-            if state.compare_exchange(WRITING, GIVEN_UP, SeqCst, SeqCst).is_ok() {
-                // Here and not in the thread, which may be stuck and end with the process.
-                let _ = fs::remove_file(&unfinished);
-            } else {
-                done = rx.recv_timeout(RENAME);
+            // The other thread goes from BEGUN to OPEN to DONE, and never back.
+            let give_up = |from| state.compare_exchange(from, GIVEN_UP, SeqCst, SeqCst);
+            match give_up(BEGUN).or_else(|_| give_up(OPEN)) {
+                // Should it still come to have a file, it takes that away itself, and ends the channel.
+                Ok(BEGUN) => drop(rx.recv_timeout(GRACE)),
+                // Not left to the thread that writes: it may be stuck, and end with the process.
+                Ok(_) => briefly(move || drop(fs::remove_file(unfinished))),
+                Err(_) => done = rx.recv_timeout(GRACE),
             }
         }
         let path = match done {
@@ -129,6 +130,22 @@ impl Shelf {
     }
 }
 
+fn thread(work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new().name("sparkplug-bundle".into()).spawn(work).map(drop)
+}
+
+/// Does something on a disk that may not answer.
+fn briefly(work: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = mpsc::channel::<()>();
+    let work = move || {
+        work();
+        drop(tx);
+    };
+    if thread(work).is_ok() {
+        let _ = rx.recv_timeout(GRACE);
+    }
+}
+
 fn dir_of(state: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
     let set = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty());
     // A unit may have several, with a colon between them.
@@ -140,15 +157,15 @@ fn dir_of(state: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -
 struct Job {
     shelf: Shelf,
     unfinished: PathBuf,
-    file: File,
     state: Arc<AtomicU8>,
 }
 
 impl Job {
     fn run(self, parts: &[Part], meta: &Meta, redactor: &Redactor, tx: &mpsc::Sender<io::Result<PathBuf>>) {
         let written = self.write(parts, meta, redactor);
-        if self.state.compare_exchange(WRITING, DONE, SeqCst, SeqCst).is_err() {
-            // Nobody waits any more, and the file is gone.
+        if self.state.swap(DONE, SeqCst) == GIVEN_UP {
+            // Nobody waits any more.
+            let _ = fs::remove_file(&self.unfinished);
             return;
         }
         let path = self.free_name(meta);
@@ -167,10 +184,16 @@ impl Job {
     }
 
     fn write(&self, parts: &[Part], meta: &Meta, redactor: &Redactor) -> io::Result<()> {
-        let mut out = BufWriter::with_capacity(1 << 18, Until { file: &self.file, state: &self.state });
+        // For the user alone: it is all about their server.
+        DirBuilder::new().recursive(true).mode(0o700).create(&self.shelf.dir)?;
+        let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.unfinished)?;
+        if self.state.compare_exchange(BEGUN, OPEN, SeqCst, SeqCst).is_err() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut out = BufWriter::with_capacity(1 << 18, Until { file: &file, state: &self.state });
         write(parts, meta, redactor, &mut out)?;
         out.flush()?;
-        self.file.sync_all()
+        file.sync_all()
     }
 
     /// Two in the same millisecond, and the second one gets a number.
@@ -203,6 +226,19 @@ impl Write for Until<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_hangs_is_not_waited_for() {
+        let begin = Instant::now();
+        briefly(|| loop {
+            std::thread::park();
+        });
+        assert!((GRACE..Duration::from_secs(30)).contains(&begin.elapsed()), "{:?}", begin.elapsed());
+        // And what ends is over before it goes on.
+        let (tx, rx) = mpsc::channel();
+        briefly(move || tx.send(7).unwrap());
+        assert_eq!(rx.try_recv(), Ok(7));
+    }
 
     #[test]
     fn the_directory_is_that_of_the_unit_or_below_the_home() {

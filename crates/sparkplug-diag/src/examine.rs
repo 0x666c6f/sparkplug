@@ -79,10 +79,12 @@ pub(crate) fn plain(text: &str) -> String {
 
 /// `18.3 ms`, `2.4 s`, `3 h 12 min`.
 pub(crate) fn time(us: u64) -> String {
+    const TWO_MINUTES: u64 = 120 * SECOND;
+    const TWO_HOURS: u64 = 7200 * SECOND;
     match us {
-        0..10_000_000 if us < SECOND => format!("{:.1} ms", us as f64 / 1e3),
-        0..120_000_000 => format!("{:.1} s", us as f64 / 1e6),
-        _ if us < 7200 * SECOND => format!("{} min", us / (60 * SECOND)),
+        0..SECOND => format!("{:.1} ms", us as f64 / 1e3),
+        SECOND..TWO_MINUTES => format!("{:.1} s", us as f64 / 1e6),
+        TWO_MINUTES..TWO_HOURS => format!("{} min", us / (60 * SECOND)),
         _ => format!("{} h {} min", us / (3600 * SECOND), us / (60 * SECOND) % 60),
     }
 }
@@ -416,12 +418,10 @@ impl Trace {
         let mut work: Vec<(u64, u64)> = vec![];
         let mut open: HashMap<u64, (u64, u64)> = HashMap::new();
         for line in text.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-            let v: Value = match serde_json::from_slice(line) {
-                Ok(v) if line.len() <= MAX_LINE => v,
-                _ => {
-                    t.damaged = true;
-                    continue;
-                }
+            let v: Option<Value> = if line.len() <= MAX_LINE { serde_json::from_slice(line).ok() } else { None };
+            let Some(v) = v else {
+                t.damaged = true;
+                continue;
             };
             if let Some(epoch) = v["epoch_unix_us"].as_u64() {
                 t.epoch_unix_us = epoch;

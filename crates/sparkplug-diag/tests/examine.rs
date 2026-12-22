@@ -50,13 +50,13 @@ impl Server {
         self.now_us += dur_us + 20;
     }
 
-    /// `n` steps of 812 and, with two streams, of 813.
+    /// `n` steps of 812 and, with two streams, of 813. The last argument says that the MTP drafter proposed.
     fn steps(&mut self, streams: u8, n: u64, us: impl Fn(u64) -> u64) {
         for i in 0..n {
             let shape = StepShapeWord { batch: streams, graph_batch: streams, k: 2, rows: 3, n_emit: 2, n_acc: 1 }.pack();
             for slot in 0..streams as u32 {
                 let (request, start_us) = (812 + slot as u64, self.now_us);
-                self.tel.ring.push(&Span { kind: SpanKind::DecodeStep, mode: 1, slot, request, start_us, dur_us: us(i), args: [500 + 2 * i, shape, 900, 0] });
+                self.tel.ring.push(&Span { kind: SpanKind::DecodeStep, mode: 1, slot, request, start_us, dur_us: us(i), args: [500 + 2 * i, shape, 900, 1] });
             }
             self.now_us += us(i) + 40;
         }

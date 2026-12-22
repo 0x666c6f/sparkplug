@@ -64,6 +64,8 @@ const MAX_FILES: usize = 64;
 const MAX_FILE_BYTES: u64 = 32 << 20;
 const MAX_BYTES: u64 = 64 << 20;
 const MAX_MANIFEST_BYTES: u64 = 64 << 10;
+/// What the manifest has of the engine's error, in characters. All of it is in `fault.json`.
+const MAX_MESSAGE: usize = 4096;
 
 /// One file of a bundle. The path is relative, of at most 100 letters, digits, `.`, `_`, `-` and `/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,9 +111,10 @@ impl Meta {
     /// The manifest, written by hand so that it begins with what it is and has a line for each file.
     fn manifest(&self, message: &str, files: &[(&str, &[u8])]) -> String {
         let quoted = |s: &str| serde_json::Value::from(s).to_string();
+        let message: String = message.chars().take(MAX_MESSAGE).collect();
         let reason = match self.reason {
             Reason::Asked => "\"asked\"".into(),
-            Reason::Fault { .. } => format!("{{\"fault\":{{\"message\":{}}}}}", quoted(message)),
+            Reason::Fault { .. } => format!("{{\"fault\":{{\"message\":{}}}}}", quoted(&message)),
         };
         let files: Vec<String> = files
             .iter()
@@ -144,34 +147,37 @@ fn utc(unix_ms: u64, dash: &str) -> String {
     format!("{y:04}{dash}{m:02}{dash}{d:02}T{:02}{colon}{:02}{colon}{:02}.{:03}Z", s / 3600, s / 60 % 60, s % 60, ms % 1000)
 }
 
+/// Refuses files that no reader would take.
+fn check(files: &[(&str, &[u8])]) -> io::Result<()> {
+    let twice = |i: usize, path: &str| files[..i].iter().any(|(p, _)| *p == path);
+    let wrong = |i: usize, path: &str, bytes: &[u8]| !tar::is_path(path) || path == MANIFEST || twice(i, path) || bytes.len() as u64 > MAX_FILE_BYTES;
+    let why = match files.iter().enumerate().find(|(i, (path, bytes))| wrong(*i, path, bytes)) {
+        Some((_, (path, bytes))) => format!("a bundle cannot hold {path:?} of {} bytes", bytes.len()),
+        None if files.len() > MAX_FILES => format!("a bundle holds at most {MAX_FILES} files"),
+        None if files.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>() > MAX_BYTES => format!("a bundle holds at most {MAX_BYTES} bytes"),
+        None => return Ok(()),
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidInput, why))
+}
+
 /// Writes a bundle: the manifest, then the parts in their order, without what is private.
 ///
 /// `InvalidInput` is for parts that no reader would take: a path twice or outside of the archive, or too much
 /// of anything.
 pub fn write(parts: &[Part], meta: &Meta, redactor: &Redactor, out: &mut impl Write) -> io::Result<()> {
-    let bytes = |p: &Part| p.bytes.len() as u64;
-    let twice = |i: usize, p: &Part| parts[..i].iter().any(|q| q.path == p.path);
-    let wrong = parts.iter().enumerate().find(|(i, p)| !tar::is_path(p.path) || p.path == MANIFEST || twice(*i, p) || bytes(p) > MAX_FILE_BYTES);
-    let refused = match wrong {
-        Some((_, p)) => Some(format!("a bundle cannot hold {:?} of {} bytes", p.path, p.bytes.len())),
-        None if parts.len() > MAX_FILES => Some(format!("a bundle holds at most {MAX_FILES} files")),
-        None if parts.iter().map(bytes).sum::<u64>() > MAX_BYTES => Some(format!("a bundle holds at most {MAX_BYTES} bytes")),
-        None => None,
-    };
-    if let Some(why) = refused {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
-    }
-
+    let given: Vec<(&str, &[u8])> = parts.iter().map(|p| (p.path, p.bytes.as_slice())).collect();
+    check(&given)?;
     // The error of the engine may say as much as any part.
     let message = match &meta.reason {
         Reason::Fault { message } => message.as_bytes(),
         Reason::Asked => b"",
     };
-    let mut raw: Vec<&[u8]> = parts.iter().map(|p| p.bytes.as_slice()).collect();
-    raw.push(message);
+    let raw: Vec<&[u8]> = given.iter().map(|(_, bytes)| *bytes).chain([message]).collect();
     let mut clean = redactor.clean(&raw);
     let message = clean.pop().unwrap_or_default();
     let files: Vec<(&str, &[u8])> = parts.iter().zip(&clean).map(|(p, bytes)| (p.path, &**bytes)).collect();
+    // What stands in place of a value may be longer than the value was.
+    check(&files)?;
 
     let unix_s = meta.created_unix_ms / 1000;
     let mut gz = gzip::Writer::new(out)?;

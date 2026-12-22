@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::process::Command;
 
 use common::{meta, packed, part, Random};
-use sparkplug_diag::{read, write, Part, ReadError, Reason, Redactor};
+use sparkplug_diag::{examine, read, write, Part, ReadError, Reason, Redactor};
 
 /// Counts what the thread of a test has allocated: now, and at most.
 struct Counting;
@@ -121,6 +121,23 @@ fn a_bundle_without_parts_is_one() {
     let message = "device fault: \"Xid 79\"\n";
     write(&[], &meta(Reason::Fault { message: message.into() }), &Redactor::new(), &mut out).unwrap();
     assert_eq!(read(&out[..]).unwrap().manifest.reason, Reason::Fault { message: message.into() });
+}
+
+#[test]
+fn whatever_is_written_can_be_read_again() {
+    // An engine may say more than fits into a manifest, which then has the beginning.
+    let message = "\u{1}é".repeat(100_000);
+    let mut out = vec![];
+    write(&[], &meta(Reason::Fault { message: message.clone() }), &Redactor::new(), &mut out).unwrap();
+    assert_eq!(read(&out[..]).unwrap().manifest.reason, Reason::Fault { message: message.chars().take(4096).collect() });
+    // A part that gets longer when its key goes: up to the limit it is taken, and beyond it refused.
+    let limit = 32 << 20;
+    let with_key = |bytes: usize| part("config.json", format!("{{\"api_key\":\"k\",\"pad\":\"{}\"}}", "x".repeat(bytes - 24)));
+    let bundle = read(&packed(&[with_key(limit - 2)])[..]).unwrap();
+    assert_eq!(bundle.part("config.json").map(<[u8]>::len), Some(limit));
+    let mut out = vec![];
+    let e = write(&[with_key(limit)], &meta(Reason::Asked), &Redactor::new(), &mut out).unwrap_err();
+    assert!(e.kind() == ErrorKind::InvalidInput && out.is_empty(), "{e}");
 }
 
 #[test]
@@ -244,6 +261,16 @@ fn a_hostile_file_is_refused_within_the_limits() {
     })
     .contains("the manifest does not name doctor.json"));
     assert!(refused(&|t| t.extend([0; 512])).contains("goes on after its end"));
+}
+
+#[test]
+fn what_is_too_long_is_not_made_into_values() {
+    // These would take sixteen times the memory of the text.
+    let numbers = |n: usize| format!("{{\"type\":\"span\",\"a\":[{}0]}}\n", "0,".repeat(n));
+    let bundle = read(&packed(&[part("trace.jsonl", numbers(4 << 20)), part("snapshot.json", numbers(3 << 20))])[..]).unwrap();
+    let (findings, most) = peak(|| examine(&bundle));
+    assert_eq!(findings.iter().map(|f| f.kind.as_str()).collect::<Vec<_>>(), ["unreadable"; 2]);
+    assert!(most < 1 << 20, "{most} bytes of memory");
 }
 
 #[test]
