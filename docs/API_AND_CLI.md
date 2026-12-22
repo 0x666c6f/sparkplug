@@ -14,11 +14,17 @@ One binary, `sparkplug`, with five subcommands: `serve`, `run`, `bench`, `conver
 
 `command-line flag` > `environment variable` > `--config FILE` (TOML) > built-in default.
 
-Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG` and the TOML key
-`some_flag` (under a table named after the subcommand, e.g. `[serve]`). Boolean variables accept
-`1/0`, `true/false`, `yes/no` and `on/off`; anything else, an empty value included, is a usage error. On
-the command line a boolean flag takes no value. Sizes accept a plain byte count or the suffixes `KiB`,
-`MiB`, `GiB`.
+Every long flag `--some-flag` has the TOML key `some_flag` (under a table named after the subcommand, e.g.
+`[serve]`). The global flags and every flag of `serve` also have the environment variable
+`SPARKPLUG_SOME_FLAG`. So has a flag that another subcommand shares with `serve`, such as `run --mtp-k` or
+`bench --api-key`. Of the others only `bench --k` has one (`SPARKPLUG_BENCH_K`): the flags of `convert` have
+none, nor have `bench --max-concurrency` and `bench --checkpoint-budget`, which are about what `bench` starts.
+`SPARKPLUG_MODEL` is the artifact of `serve`, `run` and `doctor`; `bench` wants it typed. `--help` shows the
+variable of every flag that has one.
+
+Boolean variables accept `1/0`, `true/false`, `yes/no` and `on/off`; anything else, an empty value included,
+is a usage error. On the command line a boolean flag takes no value. Sizes accept a plain byte count or the
+suffixes `KiB`, `MiB`, `GiB`.
 
 A key of the file is a flag that nobody has to type, and takes the values that the flag takes:
 

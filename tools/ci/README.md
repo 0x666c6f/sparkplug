@@ -61,8 +61,8 @@ those has none of them.
 
 ## Where it runs
 
-- `.github/workflows/ci.yml` runs each stage as a job on a hosted aarch64 runner, with `--no-model-files`.
-  As of 2026-12-22 it has not run on GitHub yet.
+- `.github/workflows/ci.yml` runs each stage as a job on a hosted aarch64 runner, with `--no-model-files`: for
+  every pull request, and for every push to `main`.
 - On a Spark, where the model's files are, set the three variables above and run it without that option.
   While somebody measures on the same machine, keep it small: `CARGO_BUILD_JOBS=2 nice tools/ci/ci.sh`.
 
