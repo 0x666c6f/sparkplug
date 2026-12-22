@@ -2,7 +2,8 @@
 
 **Status:** proposed (2026-12-22). Version 3. **Built with this ADR, on the CPU:** Muse-Glimmer's text model
 as a `dense_gqa` artifact and program (§2), the reader of both models' `tokenizer.json`
-([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §5.2), and for Qwen4 a strict reader of both released checkpoint forms
+([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §5.2) and the renderers of their chat formats
+([API_AND_CLI.md](API_AND_CLI.md) §6.4), and for Qwen4 a strict reader of both released checkpoint forms
 and an f32 reference of the whole text model, its n-gram layer and its draft layer (§3). **Specified, not
 built:** the kernels both models need (§5) and the `.splug` form of Qwen4 (§4), whose ids belong to
 `sparkplug-core`. **Nothing here has run on a GPU, and nobody has run the released weights here.** Parameters,
@@ -487,8 +488,11 @@ the shared expert: they come first.
 
 - **`sparkplug convert` writes artifacts of Muse-Glimmer**, text only, with the checkpoint's own `tokenizer.json`.
   An image token has no meaning in them.
-- **A Muse chat needs two things from its server:** 200008 as a stop token of the request (the engine stops by
-  itself on the first id of `eos_token_ids` only), and the model's chat template, which is not rendered here.
+- **A chat with either model needs two things from its server:** the other ids of `eos_token_ids` as stop tokens
+  of the request (the engine stops by itself on the first one only; a Muse turn ends on 200008, which is the
+  second), and the model's chat format. `sparkplug_format::chat` renders both formats, held to the models' own
+  renderers `[TEST]` ([API_AND_CLI.md](API_AND_CLI.md) §6.4). The server and the CLI do not call it yet, and
+  nobody has written the parsers of the models' output.
 - **On any backend but the reference one, Muse is refused**, by the names of the missing kernels.
 - Qwen4 has a reader, a reference and golden numbers, and no program. The reference runs one token at a time and
   is for fixtures, not for the released model.

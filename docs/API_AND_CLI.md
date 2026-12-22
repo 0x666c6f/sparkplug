@@ -446,6 +446,41 @@ what this text leaves out. Consecutive user messages, and consecutive assistant 
 with `"\n\n"`. A system message right after an assistant message is refused. A prefix that carries
 reasoning keeps its trailing spaces ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §7).
 
+#### Muse-Glimmer and Qwen4
+
+The two stock models of [ADR-014](ADR-014-MUSE-QWEN4.md) have chat formats of their own, which
+`sparkplug_format::chat` renders: `ChatFormat::of` says which one an artifact's model speaks,
+`Request::from_json` reads the fields of §6.1 that a prompt is made of. **The server and the CLI do not call it
+yet:** for such a model the server puts the messages' bare text one after the other (`ChatDialect::Raw`), and
+`sparkplug run` starts a prompt with token 1 where the tokenizer has no `<s>`.
+
+```
+Muse-Glimmer  <|begin_of_text|><|start|>system<|message|>S<|eot|>
+              <|start|>user<|message|>…<|eot|>
+              <|start|>assistant to=self<|message|>reasoning<|eom|><|start|>assistant to=user<|message|>answer<|eot|>
+              <|start|>assistant to=NAME<|message|><atem:function_calls>…<|eot|><|start|>tool NAME<|message|>…<|eot|>
+              <|start|>assistant                                                    ← generation starts here
+Qwen4         <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n      ← tools go into this message
+              <|im_start|>user\n…<|im_end|>\n
+              <|im_start|>assistant\n<think>reasoning</think>answer<tool_call>\n…</tool_call><|im_end|>\n
+              <|im_start|>assistant\n<think>                                        ← generation starts here
+```
+
+| | Muse-Glimmer | Qwen4 |
+|---|---|---|
+| Arbiter | `chat_template.jinja` (`4bc2b405`), run by transformers 5.27.1 | `encoding_qwen4.py` (`c93e56b8`), the model's own encoder; its jinja template tokenises some texts otherwise |
+| `S`, or the first system message | the model's own preamble, the date if one is given, the client's instructions, the tools, a JSON schema for the answer, the reasoning strength, the valid recipients | the effort, then the tools; the client's instructions are a message of their own |
+| `reasoning_effort` | `low` 8, `medium` 32, `high` 256, `xhigh` 512 (default); left out if the instructions name a strength | `off`, `low`, `high` (default), `xhigh`; `enable_thinking: false` is `off` |
+| What a text is tokenised with | everything up to the next control token | nothing: what the client wrote is tokenised apart from the format's words |
+| A generation ends on | `<|eot|>`, `<|end_of_text|>`; `<|eom|>` only ends a message | `<|im_end|>`, `<|endoftext|>` |
+
+`tests/chat.rs` of `sparkplug-format` holds both to their arbiters on 57 requests, 81 prompts and 13 refusals: the
+same segments, the same ids with the released tokenizers, and a refusal where the arbiter refuses `[TEST]`. Whatever a client spells, its text
+makes no control token; Muse-Glimmer's template also breaks `<|` in it into `< |`, and so does this one, since that
+is the prompt the model knows. **Refused by name:** images, audio and video (the artifacts hold the text models),
+unknown roles, and Muse-Glimmer's tool namespaces, deferred tools and message timestamps. The parser of the models'
+output (§6.5) is not written for either.
+
 ### 6.5 Parsing the model's output
 
 The parser consumes **token ids**, not text, so content that merely looks like a marker cannot confuse it.

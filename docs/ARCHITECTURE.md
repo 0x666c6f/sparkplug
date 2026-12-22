@@ -74,7 +74,8 @@ sparkplug/
     │       ├── lib.rs  header.rs  tables.rs  checksum.rs
     │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs q2.rs
     │       ├── reader.rs            # MmapStore (residency tiers)     memstore.rs  # MemStore
-    │       ├── tekken.rs  toktab.rs # Tekken tokenizer over META_TOKTAB
+    │       ├── tekken.rs  toktab.rs # the tokenizer over META_TOKTAB  tokenizer_json.rs  # Hugging Face's file
+    │       ├── chat/                # muse.rs qwen4.rs: the prompts of the models without Mistral's format
     │       └── convert/             # safetensors.rs chw25.rs plan.rs write.rs verify.rs
     ├── sparkplug-cuda/
     │   ├── build.rs                 # nvcc -arch=sm_121a -O3 -std=c++17 → libsparkplug_kernels.a
