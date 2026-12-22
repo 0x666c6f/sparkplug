@@ -9,6 +9,8 @@
 //! protocol. A number is never turned into a verdict it cannot carry.
 use serde_json::{json, Map, Value};
 
+use super::k::K;
+
 pub const SCHEMA: &str = "sparkplug.bench/1";
 
 /// What the gates of SPEC.md §10 are measured on: every number is this artifact's.
@@ -384,7 +386,8 @@ pub struct Section {
     pub target: TargetInfo,
     /// `lossless_k0`, `speculative`, `lossy`, `mixed`, or `external` for a server that does not say.
     pub mode: String,
-    pub k: Option<u8>,
+    /// The K it ran at, or `auto` where the engine chose it.
+    pub k: Option<K>,
 }
 
 impl Section {
@@ -430,7 +433,7 @@ impl Section {
         b.insert("headline".into(), json!(self.headline));
         b.insert("notes".into(), json!(self.notes));
         b.insert("mode".into(), json!(self.mode));
-        b.insert("k".into(), json!(self.k));
+        b.insert("k".into(), json!(self.k.map(K::json)));
         for (k, v) in &self.body {
             b.insert(k.clone(), v.clone());
         }
@@ -493,7 +496,7 @@ fn common_mode(sections: &[Section]) -> String {
 }
 
 /// The K every section that names one ran at; `None` when they differ or none does.
-fn common_k(sections: &[Section]) -> Option<u8> {
+fn common_k(sections: &[Section]) -> Option<K> {
     let mut ks = sections.iter().filter_map(|s| s.k);
     let first = ks.next()?;
     ks.all(|k| k == first).then_some(first)
@@ -534,7 +537,7 @@ pub fn build(run: &Run, sections: &[Section]) -> Value {
     r.insert("backend".into(), json!(target.backend));
     r.insert("residency".into(), json!(target.residency));
     r.insert("mode".into(), json!(common_mode(sections)));
-    r.insert("k".into(), json!(common_k(sections)));
+    r.insert("k".into(), json!(common_k(sections).map(K::json)));
     r.insert("config".into(), run.config.clone());
     r.insert("gates".into(), json!(gates));
     r.insert("verdict".into(), json!(verdict));
@@ -571,7 +574,7 @@ pub fn markdown(report: &Value, sections: &[Section], comparison: Option<&Compar
     if a["uuid"].is_string() || a["path"].is_string() {
         head.push(vec!["artifact".into(), format!("{} · uuid {} · {} · {}", s(&a["path"]), s(&a["uuid"]), s(&a["arch"]), s(&a["recipe"]))]);
     }
-    let k = report["k"].as_u64().map_or("—".to_string(), |k| k.to_string());
+    let k = K::from_json(&report["k"]).map_or("—".to_string(), |k| k.to_string());
     head.push(vec!["mode".into(), format!("{} · k {k}", s(&report["mode"]))]);
     head.push(vec!["gates".into(), s(&report["verdict"])]);
     let mut out = format!("# sparkplug bench — suite `{}`\n\n{}\n", s(&report["suite"]), head.markdown());
@@ -727,7 +730,7 @@ mod tests {
     use super::*;
 
     fn section(name: &str, mode: &str, gates: Vec<Gate>) -> Section {
-        let mut s = Section { name: name.into(), headline: format!("suite {name}"), mode: mode.into(), k: Some(0), gates, ..Section::default() };
+        let mut s = Section { name: name.into(), headline: format!("suite {name}"), mode: mode.into(), k: Some(K::Fixed(0)), gates, ..Section::default() };
         s.target = TargetInfo { kind: "local", backend: "reference (CPU FP32)".into(), artifact_uuid: Some("ab".into()), ..TargetInfo::default() };
         s.body.insert("passes".into(), json!([1, 2]));
         s.metric("warm.decode_tok_s", 61.5);

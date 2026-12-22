@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use sparkplug_core::ids::RecipeId;
 
 use super::http::Endpoint;
+use super::k::K;
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo};
 use super::{min_median_max, off_default, target, DEFAULT_CHECKPOINT_BUDGET, DEFAULT_CONCURRENCY};
 use crate::cli::{BenchArgs, EngineArgs};
@@ -50,7 +51,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         "--max-context".into(),
         e.max_context.to_string(),
         "--mtp-k".into(),
-        e.mtp_k.to_string(),
+        K::of(e).to_string(),
         "--residency".into(),
         e.residency.name().into(),
         "--mlock".into(),

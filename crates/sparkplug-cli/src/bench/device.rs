@@ -7,6 +7,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, GenerateRequest};
 
+use super::k::K;
 use super::report::{Cmp, Criterion, Gate, Section, Why};
 use super::{decode, target};
 use crate::cli::BenchArgs;
@@ -100,10 +101,10 @@ pub fn parity(mut a: BenchArgs) -> Result<Gate> {
 /// first, on an engine of its own, and the gate is judged on both ([`decode::kernels_gate`]).
 pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench --suite kernels needs an artifact"))?;
-    let rate = if a.gate && a.engine.mtp_k == 0 && a.temperature == 0.0 {
+    let rate = if a.gate && K::of(&a.engine) == K::Fixed(0) && a.temperature == 0.0 {
         // One trace file holds one engine's run: the profile's.
         let trace = a.engine.trace_out.take();
-        let s = decode::run(&a, a.temperature, "decode");
+        let s = decode::run(&a, None, a.temperature, "decode");
         a.engine.trace_out = trace;
         let s = s?;
         println!("{}", Section { gates: vec![], ..s.clone() }.text());
@@ -116,7 +117,7 @@ pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
     let profile = m.profile.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "bench --suite kernels measures the CUDA backend"))?;
     let (text, source) = target::bench_prompt(&a)?;
     let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
-    let k = m.engine.info().effective_k(a.engine.mtp_k);
+    let k = K::of(&a.engine).on(m.engine.info());
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,
@@ -233,7 +234,7 @@ pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
     let gate = decode::kernels_gate(&a, &target::local_info(&m, &artifact), k, &fingerprint, &decode_gb_s, rate.as_ref());
     let _ = writeln!(out, "\n{}", gate.line());
     if let Some(path) = &a.report {
-        let r = json!({"suite": "kernels", "k": k, "temperature": a.temperature, "full_head": a.engine.no_head_screen, "prompt_source": source,
+        let r = json!({"suite": "kernels", "k": k.json(), "temperature": a.temperature, "full_head": a.engine.no_head_screen, "prompt_source": source,
                        "prompt_blake3_16": fingerprint, "prompt_tokens": prompt.len(), "max_tokens": a.max_tokens, "families": report,
                        "decode_by_matrix": shape_report, "gates": [gate.to_json("kernels")]});
         std::fs::write(path, serde_json::to_string_pretty(&r).unwrap_or_default()).map_err(|e| Fail::new(IO, format!("{}: {e}", path.display())))?;

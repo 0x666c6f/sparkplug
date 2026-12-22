@@ -317,6 +317,80 @@ fn bench_decode_speculates_by_default() {
     assert!(r["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", r["mtp"]);
 }
 
+/// `bench` with K as its axis: `SPARKPLUG_BENCH_K=0,1,2,auto`.
+fn bench_over_k(axis: &str, args: &[&str]) -> std::process::Output {
+    bin().arg("bench").args(args).env("SPARKPLUG_BENCH_K", axis).output().unwrap()
+}
+
+#[test]
+fn bench_decode_over_k_measures_each_on_an_engine_of_its_own() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let (report, trace) = (dir.path().join("k.json"), dir.path().join("k.jsonl"));
+    let mut args = vec![s(&f.artifact), "--suite", "decode", "--max-tokens", "8", "--passes", "1", "--gate"];
+    args.extend(SMALL);
+    let mut with_reports = args.clone();
+    with_reports.extend(["--report", s(&report), "--trace-out", s(&trace)]);
+    let o = bench_over_k("0,1,2", &with_reports);
+    assert_eq!(code(&o), 4, "{}\n{}", stdout(&o), stderr(&o));
+    // One gate is open, the one of the K its users get, and not that of K = 0 as well.
+    assert!(stderr(&o).contains("gate G-D1") && !stderr(&o).contains("gate G-D0"), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("suite decode over K, warm tok/s incl. TTFT: K = 0: ") && out.contains(" · K = 2: "), "{out}");
+    let r = json(&report);
+    assert_eq!((r["config"]["k"].to_string(), r["config"]["engine"]["mtp_k"].as_u64()), ("[0,1,2]".into(), Some(2)));
+    let suites = r["suites"].as_object().unwrap();
+    assert_eq!(suites.keys().map(String::as_str).collect::<Vec<_>>(), ["decode-k0", "decode-k1", "decode-k2"]);
+    for (k, x) in suites.values().enumerate() {
+        assert_eq!(x["k"], k, "{}", x["headline"]);
+        assert_eq!(x["mode"], if k == 0 { "lossless_k0" } else { "speculative" });
+        // The furthest draft of each engine's own steps; a step near the end of an answer makes fewer.
+        let drafted = |p: usize| x["mtp"]["drafted"][p].as_u64().unwrap() > 0;
+        assert_eq!((drafted(0), drafted(1)), (k > 0, k > 1), "{}", x["mtp"]);
+        assert!(r["metrics"][format!("decode-k{k}.warm.tok_s_incl_ttft")].as_f64().unwrap() > 0.0, "{}", r["metrics"]);
+    }
+    assert_eq!((r["k"].is_null(), r["mode"].as_str()), (true, Some("mixed")), "there is no one K to name at the top");
+    assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().filter(|l| l.contains("\"type\":\"request\"")).count(), 2, "the first engine's");
+
+    // What no engine here would run is refused before one is opened.
+    for (axis, suite, says) in [
+        ("auto", "decode", "this engine drafts at the K it is given and chooses none"),
+        ("2,3", "decode", "SPARKPLUG_BENCH_K=2,3: `3` is not one of 0 to 2, or auto"),
+        ("2,2", "all", "2 is there twice"),
+        ("0,2", "soak", "it goes with --suite decode or all, not soak"),
+    ] {
+        args[2] = suite;
+        let o = bench_over_k(axis, &args);
+        assert!(code(&o) == 2 && stderr(&o).contains(says) && stdout(&o).is_empty(), "{axis} {suite}: {}\n{}", stdout(&o), stderr(&o));
+    }
+}
+
+#[test]
+fn bench_over_http_asks_a_server_for_every_k() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("k.json");
+    // The real server, whose own K is 2: each request got the K it named, by the server's own counters.
+    let srv = Server::start(&[]);
+    let ask = |axis: &str| bench_over_k(axis, &["--url", &srv.addr, "--suite", "decode", "--max-tokens", "8", "--passes", "1", "--report", s(&report)]);
+    let o = ask("0,1,2");
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let r = json(&report);
+    for k in 0..3 {
+        let x = &r["suites"][format!("decode-k{k}")];
+        assert_eq!((x["k"].as_u64(), x["mode"].as_str()), (Some(k), Some(if k == 0 { "lossless_k0" } else { "speculative" })), "{}", x["mtp"]);
+    }
+    let o = ask("auto");
+    assert!(code(&o) == 2 && stderr(&o).contains("a request that names none runs at K = 2"), "{}", stderr(&o));
+    // One whose engine chooses its K: the gate is judged on that, and the report calls it `auto`.
+    let choosing = Stub::start(Options { mtp_k: None, ..Options::default() });
+    let o = bench_over_k("0,2,auto", &["--url", &choosing.url, "--suite", "decode", "--prompt-file", C1, "--gate", "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("gate G-D1 (decode at c1 ≥ 110 tok/s incl. TTFT, K = auto, temperature 0): PASS"), "{}", stdout(&o));
+    assert!(stderr(&o).contains("1 gate(s) judged, all passed"), "{}", stderr(&o));
+    let r = json(&report);
+    assert_eq!((r["suites"]["decode-kauto"]["k"].as_str(), r["config"]["k"].to_string()), (Some("auto"), "[0,2,\"auto\"]".into()));
+}
+
 /// `--suite exactness` (G-X1): K = 2 against K = 0, token for token, on prompts from a file.
 #[test]
 fn bench_exactness_compares_k2_with_k0_token_for_token() {

@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest};
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::telemetry::{GapTracker, Quantiles};
+use sparkplug_core::telemetry::{GapTracker, Quantiles, Telemetry};
 use sparkplug_core::SamplingParams;
 
 use super::http::{Endpoint, HttpError, SseEnd};
+use super::k::K;
 use super::report::TargetInfo;
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, UNCLASSIFIED, USAGE};
@@ -63,8 +64,9 @@ pub struct Remote {
     pub info: TargetInfo,
     /// `max_model_len`, when the server says.
     pub max_context: Option<u64>,
-    /// `x_sparkplug.mtp_k`: the K a sparkplug server runs. `None` for any other server.
-    pub k: Option<u8>,
+    /// `x_sparkplug.mtp_k`: the K a sparkplug server runs a request at that names none, or `auto` where
+    /// its engine chooses. `None` for any other server.
+    pub k: Option<K>,
     /// How long one request may stay silent.
     pub timeout: Duration,
 }
@@ -121,7 +123,17 @@ impl Remote {
             model: Some(model.clone()),
             judged: !reference,
         };
-        Ok(Remote { ep, model, info, max_context: entry["max_model_len"].as_u64(), k: x["mtp_k"].as_u64().map(|k| k as u8), timeout: Duration::from_secs(600) })
+        Ok(Remote { ep, model, info, max_context: entry["max_model_len"].as_u64(), k: K::from_json(&x["mtp_k"]), timeout: Duration::from_secs(600) })
+    }
+
+    /// Whether a request to this server can run at `k`.
+    pub fn takes(&self, k: K) -> Result<()> {
+        let why = match (k, self.k) {
+            (K::Fixed(_), Some(_)) | (K::Auto, Some(K::Auto)) => return Ok(()),
+            (K::Fixed(_), None) => "only a sparkplug server takes a K from a request".to_string(),
+            (K::Auto, own) => format!("the server does not choose K: a request that names none runs at K = {}", super::k::show(own)),
+        };
+        Err(Fail::usage(format!("{} on {}: {why}", super::k::AXIS, self.ep.url())))
     }
 
     /// The Prometheus exposition, if the server has one.
@@ -139,8 +151,8 @@ pub fn metric(text: &str, series: &str) -> Option<f64> {
     text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.trim().parse().ok())
 }
 
-/// The decode steps a server took between two scrapes of its `/metrics`, and the drafts it verified
-/// and accepted in them, by position in the step.
+/// The decode steps of a run, and the drafts verified and accepted in them, by position in the step: a
+/// server's between two scrapes of its `/metrics`, or an engine's since it opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Drafts {
     pub steps: u64,
@@ -149,6 +161,16 @@ pub struct Drafts {
 }
 
 impl Drafts {
+    /// `None` for an engine that took no step, or whose telemetry is off.
+    pub fn of(tel: &Telemetry) -> Option<Drafts> {
+        let steps = tel.decode_step.snapshot().count;
+        (steps > 0).then(|| Drafts { steps, drafted: [0, 1].map(|p| tel.mtp_drafted(p)), accepted: [0, 1].map(|p| tel.mtp_accepted(p)) })
+    }
+
+    pub fn per_step(&self) -> f64 {
+        self.drafted.iter().sum::<u64>() as f64 / self.steps as f64
+    }
+
     /// The K the steps ran at: the furthest position that was drafted.
     pub fn k(&self) -> u8 {
         self.drafted.iter().rposition(|n| *n > 0).map_or(0, |p| p as u8 + 1)
@@ -156,7 +178,8 @@ impl Drafts {
 
     pub fn to_json(self) -> Value {
         let rate = |p: usize| if self.drafted[p] > 0 { json!(self.accepted[p] as f64 / self.drafted[p] as f64) } else { Value::Null };
-        json!({"steps": self.steps, "drafted": self.drafted, "accepted": self.accepted, "acceptance_by_position": [rate(0), rate(1)]})
+        json!({"steps": self.steps, "drafted": self.drafted, "accepted": self.accepted, "acceptance_by_position": [rate(0), rate(1)],
+               "drafts_per_step": self.per_step()})
     }
 }
 
@@ -173,22 +196,29 @@ pub fn drafts_between(before: Option<&str>, after: Option<&str>) -> Option<Draft
     Some(Drafts { steps, drafted: both("drafted")?, accepted: both("accepted")? })
 }
 
-/// The mode tag of the requests a server finished between two scrapes of its `/metrics`:
-/// `external` for a server that does not count requests by mode.
-pub fn mode_between(before: Option<&str>, after: Option<&str>) -> String {
-    let (Some(b), Some(a)) = (before, after) else { return "external".into() };
-    let ran: Vec<&str> = ["lossless_k0", "speculative", "lossy"]
-        .into_iter()
-        .filter(|m| {
-            let series = format!("sparkplug_requests_by_mode_total{{mode=\"{m}\"}}");
-            metric(a, &series).unwrap_or(0.0) > metric(b, &series).unwrap_or(0.0)
-        })
-        .collect();
-    match ran.as_slice() {
+/// The modes of the requests a server finished between two scrapes of its `/metrics`, each once; none
+/// for a server that does not count requests by mode.
+pub fn modes_between(before: Option<&str>, after: Option<&str>) -> Vec<String> {
+    let (Some(b), Some(a)) = (before, after) else { return vec![] };
+    let ran = |m: &&str| {
+        let series = format!("sparkplug_requests_by_mode_total{{mode=\"{m}\"}}");
+        metric(a, &series).unwrap_or(0.0) > metric(b, &series).unwrap_or(0.0)
+    };
+    ["lossless_k0", "speculative", "lossy"].into_iter().filter(ran).map(String::from).collect()
+}
+
+/// The one tag of a run: its mode, `mixed` for several, `external` for a target that does not say.
+pub fn mode_of(modes: &[String]) -> String {
+    match modes {
         [] => "external".into(),
-        [one] => one.to_string(),
+        [one] => one.clone(),
         _ => "mixed".into(),
     }
+}
+
+/// [`mode_of`] the requests between two scrapes.
+pub fn mode_between(before: Option<&str>, after: Option<&str>) -> String {
+    mode_of(&modes_between(before, after))
 }
 
 /// One generation, as the client timed it and as the target described it.
@@ -309,12 +339,16 @@ pub fn delta_has_text(delta: &Value) -> bool {
         || delta["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
 }
 
-/// One streamed chat completion over HTTP, with usage.
-pub fn generate_remote(r: &Remote, user: &str, max_tokens: u32, temperature: f32, seed: u64) -> Result<Pass> {
-    let body = json!({
+/// One streamed chat completion over HTTP, with usage. It asks for `k`, where that is a number: the
+/// server's own K, or its engine's choice, is what a request gets that names none.
+pub fn generate_remote(r: &Remote, user: &str, max_tokens: u32, temperature: f32, seed: u64, k: Option<K>) -> Result<Pass> {
+    let mut body = json!({
         "model": r.model, "messages": [{"role": "user", "content": user}], "max_tokens": max_tokens, "temperature": temperature,
         "seed": seed, "stream": true, "stream_options": {"include_usage": true},
     });
+    if let Some(k) = k.and_then(K::field) {
+        body["x_mtp_k"] = json!(k);
+    }
     let (mut gaps, mut ttft, mut events, mut usage, mut finish, mut bad) = (GapTracker::new(), None, 0u64, None, None, None);
     let t0 = Instant::now();
     let end =
@@ -383,6 +417,7 @@ mod tests {
         assert_eq!(mode_between(Some(&scrape(3, 1)), Some(&scrape(4, 7))), "mixed");
         assert_eq!(mode_between(Some(&scrape(3, 1)), Some(&scrape(3, 1))), "external", "nothing counted: not a server that says");
         assert_eq!(mode_between(None, Some(&scrape(1, 1))), "external");
+        assert_eq!(modes_between(Some(&scrape(3, 1)), Some(&scrape(4, 7))), ["lossless_k0", "speculative"], "what is mixed is not lost");
     }
 
     #[test]
@@ -396,6 +431,7 @@ mod tests {
         let two = ran(&scrape(10, [10, 10], [7, 4]), &scrape(110, [110, 110], [77, 44])).unwrap();
         assert_eq!((two.k(), two.steps, two.drafted, two.accepted), (2, 100, [100, 100], [70, 40]));
         assert_eq!(two.to_json()["acceptance_by_position"], json!([0.7, 0.4]));
+        assert_eq!((two.per_step(), &two.to_json()["drafts_per_step"]), (2.0, &json!(2.0)));
         assert_eq!(ran(&scrape(10, [10, 10], [7, 4]), &scrape(110, [110, 10], [77, 4])).unwrap().k(), 1);
         // Drafts of earlier requests are not this run's.
         let none = ran(&scrape(10, [10, 10], [7, 4]), &scrape(90, [10, 10], [7, 4])).unwrap();
