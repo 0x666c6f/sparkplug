@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -17,13 +18,14 @@ from plan import Build, Prefill, Shape, Step  # noqa: E402
 
 TODAY = Build()
 # Exports of one stream do not show how a build takes a batch: they count as the nearest to today's.
-NO_FACTORS = Build(k09="step, no factors")
-OLD_K09 = Build(k09="prep + scan")
-ONE_LANE = Build(dual=False, k09="prep + scan")
-K11_BY_ENTRY = Build(k09="prep + scan", dsa_batch=False)
-HEADS_BY_ENTRY = Build(k09="prep + scan", dsa_batch=False, head_batch=False)
-K03_BY_WINDOW = Build(k09="prep + scan", dsa_batch=False, linear_batch=False, head_batch=False)
-B809F2A = Build(dsa_batch=False)  # main before 20abb17
+NO_QUEUE = Build(expert_queue=False)  # main before a738908
+B809F2A = replace(NO_QUEUE, dsa_batch=False)  # main before 20abb17
+NO_FACTORS = replace(NO_QUEUE, k09="step, no factors")
+OLD_K09 = replace(NO_QUEUE, k09="prep + scan")
+ONE_LANE = replace(OLD_K09, dual=False)
+K11_BY_ENTRY = replace(OLD_K09, dsa_batch=False)
+HEADS_BY_ENTRY = replace(K11_BY_ENTRY, head_batch=False)
+K03_BY_WINDOW = replace(HEADS_BY_ENTRY, linear_batch=False)
 
 # Kernels in the two graphs of the steps that ran, [MEASURED] in nsys exports of 2026-12-21 and -22.
 RECORDED = [
@@ -210,7 +212,7 @@ class AgainstAnExport(unittest.TestCase):
         self.assertIn("0 in steps cut off by the trace, 0 others", out)
 
     def test_an_earlier_build(self):
-        for build in B809F2A, ONE_LANE, K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
+        for build in NO_QUEUE, B809F2A, ONE_LANE, K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
             self.path.unlink(missing_ok=True)
             status, out = self.check(self.steps((1, 0, 2), (4, 2, 2), build=build))
             self.assertEqual(status, 0, out)
@@ -299,7 +301,7 @@ class CommandLine(unittest.TestCase):
 
 class Recorded(unittest.TestCase):
     def test_every_step_of_every_export(self):
-        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", OLD_K09), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW)]:
+        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", replace(OLD_K09, expert_queue=True)), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW)]:
             with self.subTest(name):
                 path = EXPORTS / f"{name}.sqlite"
                 if not path.is_file():
@@ -307,7 +309,8 @@ class Recorded(unittest.TestCase):
                 status, out = run("--check", path)
                 self.assertEqual(status, 0, out)
                 self.assertIn(f"build: {build}\n", out)
-                # k2-base is older than K03's and K06's blocks of today; the others match to the byte.
+                # k2-base is older than K03's and K06's blocks of today: only its kernels are compared, and it counts
+                # as the nearest build that has them. The others match to the byte.
                 self.assertEqual("not all their grids and blocks" in out, name == "k2-base", out)
 
     def test_exports_are_opened_read_only(self):

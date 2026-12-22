@@ -381,7 +381,9 @@ def gemm_words(tiles_per_warp):
     return 24 * tiles_per_warp * 16 * steps + 24 * tiles_per_warp * 8 * scales + routes * 128, routes
 
 
-def experts(g, fmt, rows, line_rows):
+def experts(g, fmt, rows, line_rows, queue=True):
+    """queue: k_expert_line's blocks take their items from a queue and hold the next one in a word of shared
+    memory. Before a738908 each block had its items from the start."""
     n_mid, k_lat, routes = g.expert_hidden, g.expert_latent, rows * g.top_k
     maxg = min(g.experts, routes)
     groups = 2 * (maxg + 1)
@@ -392,7 +394,7 @@ def experts(g, fmt, rows, line_rows):
             share = 3 if stage == 1 and rows > 1 else 1
             starts = 2 if (k // (64 if fmt == W25 else 32)) % 8 else 1
             kernel = f"k_expert_line<{fmt},{stage},{share},{starts}>"
-            smem = 4 * (share * (k // 2 + 2 * out_rows) + share + groups)
+            smem = 4 * (share * (k // 2 + 2 * out_rows) + share + int(queue) + groups)
             held = g.sm_count * max(blocks_per_sm(compiled(kernel)["registers"], 128, smem), 1)
             out.append(launch(kernel, min(routes * (n // out_rows), held), 128, smem))
     elif rows > 8 and fmt == W25 and n_mid % 128 == 0 and k_lat % 128 == 0 and 4 * (max(gemm_words(1)[0], gemm_words(2)[0]) + groups) <= LINEAR_SMEM:
@@ -410,16 +412,16 @@ def experts(g, fmt, rows, line_rows):
     return out
 
 
-def k06(g, rows):
-    return experts(g, W25, rows, LINE_ROWS["k06"])
+def k06(g, rows, queue=True):
+    return experts(g, W25, rows, LINE_ROWS["k06"], queue)
 
 
 def k07(g, rows):
     return experts(g, W25, rows, LINE_ROWS["k07"])
 
 
-def k08(g, rows):
-    return experts(g, MXFP4, rows, LINE_ROWS["k08"])
+def k08(g, rows, queue=True):
+    return experts(g, MXFP4, rows, LINE_ROWS["k08"], queue)
 
 
 # ---- K09, K10 ---------------------------------------------------------------------------------------

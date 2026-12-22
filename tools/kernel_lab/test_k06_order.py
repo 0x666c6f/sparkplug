@@ -186,7 +186,7 @@ class Numbers(unittest.TestCase):
 
 RUNNER = r"""
 // Runs k_expert_line on the CPU. The 128 threads of a block take turns; one stops where it has to wait for others:
-// at a barrier, a shuffle and an MMA. Blocks run one after the other.
+// at a barrier, a shuffle and an MMA. Blocks run one after the other, so the first takes every item of the queue.
 #include <algorithm>
 #include <cmath>
 #include <csetjmp>
@@ -239,6 +239,7 @@ template <int N> const Meeting& meet(const uint32_t (&mine)[N]) {
 template <class To, class From> To bits(From v) { To r; static_assert(sizeof r == sizeof v); memcpy(&r, &v, sizeof r); return r; }
 float __uint_as_float(uint32_t v) { return bits<float>(v); }
 int __popc(uint32_t v) { return __builtin_popcount(v); }
+uint32_t atomicAdd(uint32_t* at, uint32_t v) { *at += v; return *at - v; }
 uint32_t __byte_perm(uint32_t x, uint32_t y, uint32_t s) {
   uint32_t r = 0;
   for (int i = 0; i < 4; i++) r |= (uint32_t)(((uint64_t)y << 32 | x) >> (8 * (s >> (4 * i) & 7)) & 255) << (8 * i);
@@ -352,7 +353,10 @@ int main() {
 #define KERNEL(F, S, E, R) if (fmt == F && stage == S && ep == E && rg == R) kernel = body<F, S, E, R>;
     KERNEL(0, 1, 1, 2) KERNEL(0, 1, 3, 2) KERNEL(0, 2, 1, 1) KERNEL(1, 1, 1, 1) KERNEL(1, 1, 3, 1) KERNEL(1, 2, 1, 1)
     if (!kernel) return 4;
+    uint32_t queue[2] = {0, 1};  // the stage's, and the other stage's, which block 0 sets back
+    params.next = queue, params.other = queue + 1;
     launch(kernel, grid);
+    if (queue[1]) return 5;
     if (stage == 1) fwrite(hidden.data(), 2, hidden.size(), stdout);
     else fwrite(y.data(), 4, y.size(), stdout);
   }

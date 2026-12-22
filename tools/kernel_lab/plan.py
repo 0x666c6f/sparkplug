@@ -49,6 +49,7 @@ class Build:
 
     dual: bool = True  # the routed experts run on a side lane
     k09: str = "step"  # "step, no factors": before SPK_GDP_FACTOR_COMMIT; "prep + scan": two kernels per entry
+    expert_queue: bool = True  # the blocks of k_expert_line take their items from a queue
     dsa_batch: bool = True  # K11 and K12 take a batch in one call, and K05 reads its gate in one launch
     linear_batch: bool = True  # K03 reads a matrix once for all rows of a batch
     head_batch: bool = True  # K13 and L1 read their head once for all entries
@@ -58,6 +59,7 @@ class Build:
         said = [
             "" if self.dual else "one lane",
             "" if self.k09 == "step" else f"K09 as {self.k09}",
+            "" if self.expert_queue else "K06's items dealt out",
             "" if self.dsa_batch else "K11 and K12 by entry",
             "" if self.linear_batch else "K03 by window",
             "" if self.head_batch else "heads by entry",
@@ -251,7 +253,7 @@ class Step(Program):
     def moe_routed(self):
         self.router(self.rows, self.window)
         self.linear("latent_down")
-        self.experts(limits.k06(self.g, self.rows), self.rows, MEAN_ROUTES, W25_EXPERT)
+        self.experts(limits.k06(self.g, self.rows, self.build.expert_queue), self.rows, MEAN_ROUTES, W25_EXPERT)
         self.linear("latent_up")
 
     def router(self, rows, window):
@@ -345,7 +347,7 @@ class Step(Program):
     def mtp_experts(self):
         self.router(self.streams, 1)
         self.linear("mtp_latent_down", self.streams)
-        self.experts(limits.k08(self.g, self.streams), self.streams, self.g.top_k, MXFP4_EXPERT)
+        self.experts(limits.k08(self.g, self.streams, self.build.expert_queue), self.streams, self.g.top_k, MXFP4_EXPERT)
 
     def draft_head(self):
         if self.build.draft_screen:
@@ -415,8 +417,8 @@ K09_BUILDS = ("step", "step, no factors", "prep + scan")
 def builds():
     """Today's source, then the earlier builds, the nearest first."""
     yes_no = True, False
-    every = [Build(*b) for b in itertools.product(yes_no, K09_BUILDS, yes_no, yes_no, yes_no)]
-    return sorted(every, key=lambda b: (not b.dual) + K09_BUILDS.index(b.k09) + (not b.dsa_batch) + (not b.linear_batch) + (not b.head_batch))
+    every = [Build(*b) for b in itertools.product(yes_no, K09_BUILDS, yes_no, yes_no, yes_no, yes_no)]
+    return sorted(every, key=lambda b: (not b.dual) + K09_BUILDS.index(b.k09) + (not b.expert_queue) + (not b.dsa_batch) + (not b.linear_batch) + (not b.head_batch))
 
 
 def same_kernel(ran, planned):

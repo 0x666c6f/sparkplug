@@ -223,7 +223,7 @@ static SpkStatus call(SpkRt* rt, const char* op) {
 int main() {
   static SpkRt rt;
   rt.sm_count = (int)u();
-  rt.linear_parts[0] = mem(), rt.linear_parts[1] = mem(), rt.pick_parts = mem(), rt.screen_scratch = mem();
+  rt.linear_parts[0] = mem(), rt.linear_parts[1] = mem(), rt.pick_parts = mem(), rt.screen_scratch = mem(), rt.expert_next = mem();
   static char name[4096];
   for (uint32_t n = u(); n > 0; n--) {
     if (std::scanf("%4095s", name) != 1) return 4;

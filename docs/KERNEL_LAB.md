@@ -1,6 +1,6 @@
 # sparkplug — the Kernel Lab
 
-Status: as built. Date: 2026-12-22. It describes the kernels and the step of `main` at `4546809`.
+Status: as built. Date: 2026-12-22. It describes the kernels and the step of `main` at `a738908`.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels: [CUDA_KERNELS.md](CUDA_KERNELS.md). Dual stream, that is a
 step's main lane and side lane: [M2_NOTES.md](M2_NOTES.md) §9. Drafts per stream:
 [ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md).
@@ -136,10 +136,13 @@ the kernel. What a machine lacks is skipped, and the last line then says `OK (sk
 | what a launcher launches | `test_limits.py` fails and names the call. Repeat the change in `limits.py` |
 | the step program, or which calls `device.rs` splits by entry | Repeat it in `plan.py` (`Step`). Keep the old way as a field of `Build` while exports of it are of use |
 | the sums of `k_expert_line` | `test_k06_order.py` fails. Change `line_kernel` |
+| the CUDA built-ins `k_expert_line` uses | g++ names the missing one in `test_k06_order.py`. Add it to `RUNNER` |
 | any of these, once the GPU is free | Record an export and run `plan.py --check` on it |
 
-20abb17, which made K05, K11 and K12 serve a batch in one call, was the first such change. `--check` named three
-new kernels and three that had grown.
+Two such changes came while the lab was being built. 20abb17 made K05, K11 and K12 serve a batch in one call:
+`--check` named three new kernels and three that had grown. a738908 lets the blocks of `k_expert_line` take
+their items from a queue: `test_limits.py` named the call and its four bytes more a block, and
+`test_k06_order.py` named `atomicAdd`. No grid, register or sum changed.
 
 ## 3. Findings
 
@@ -181,7 +184,8 @@ an expert `[MEASURED: CPU model]`. R4 must keep:
 4. the rounding between a group's scale and its sum: `__fmul_rn`, then an addition. nvcc fuses `s += scale * c`;
 5. W1's rotation as 64 additions in order.
 
-It is free in the rest: which column of B a route takes, how activations are staged, which warp holds a sum.
+It is free in the rest: which column of B a route takes, how activations are staged, which warp holds a sum,
+which block runs an item.
 
 What a departure costs, as the share of sums whose bits change `[MEASURED: CPU model, 256 sums a cell, random
 weights]`. A range covers four models of how an MMA rounds inside, which NVIDIA does not document:
@@ -206,7 +210,7 @@ device test of R4 must therefore compare it with `k_expert_line` bit for bit.
 
 Since 4546809 a batch of four streams or more makes one draft a stream, so eight streams run 16 rows a step, not
 24. `plan.py` gives the experts' bytes `[ESTIMATE: occupancy fit of byte_budget.py]`; the times of
-`k_expert_line` are from the export `g4b-c8` `[MEASURED]`:
+`k_expert_line` are from the export `g4b-c8` `[MEASURED]`, of a build before its queue (a738908):
 
 | Step | Rows | Needed, MB | Loaded, MB | Saved at most, 225 GB/s | `k_expert_line` |
 |---|---:|---:|---:|---:|---:|
@@ -218,8 +222,8 @@ Since 4546809 a batch of four streams or more makes one draft a stream, so eight
 | 8 × 3 | 24 | 4,414 | 7,940 | 15.7 ms | 31.87 ms |
 
 - **R4** is to stop "if the expert lane does not fall below 25 ms at c8 (31 ms today)". That is the 24-row step.
-  At 16 rows today's kernel should take about 22 ms `[ESTIMATE: between 15 and 18 rows]`, so it would pass
-  without a change. Either compare at 8 × 3 rows (`--mtp-full-batch 8`), or set a limit for 8 × 2.
+  At 16 rows the kernel of that trace should take about 22 ms `[ESTIMATE: between 15 and 18 rows]`, so it
+  would pass without a change. Either compare at 8 × 3 rows (`--mtp-full-batch 8`), or set a limit for 8 × 2.
 - **R6** is to save 1.5 ms of the head screen. At 24 rows that is there: 3.09 ms, where 3 rows take 1.24 ms on
   the same 251.7 MB. Up to 16 rows another variant runs, which takes 1.71 ms at 15 rows `[MEASURED: g4b-c8,
   h2a-c1]`. Under the default about half a millisecond is left.
@@ -239,9 +243,9 @@ bytes and times are `[ESTIMATE]`s:
 
 - **The plan matches what ran.** Every kernel of the 1,121 steps in eight exports is where `plan.py` has it
   `[MEASURED]`. All are of earlier builds; no export of today's exists.
-- **Bytes predict time.** Over ADR-003's twelve cases (2 to 8 streams, K = 1 and 2), the bytes loaded, at
-  225 GB/s, are 86 to 94 % of the measured step. A straight line through them gives 5.1 ms per GB, off by 1.5 ms
-  at most.
+- **Bytes predict time.** Over ADR-003's twelve cases (2 to 8 streams, K = 1 and 2, measured before a738908),
+  the bytes loaded, at 225 GB/s, are 86 to 94 % of the measured step. A straight line through them gives 5.1 ms
+  per GB, off by 1.5 ms at most.
 - **Re-reads seem to cost full price.** Counting each expert once, the line is off by up to 4.3 ms. This is no
   proof: 1.9 ms a row fits as well, and in these steps bytes and rows grow together.
 - **Batching K05, K11 and K12** (20abb17) took an 8 × 3 step from 1,303 launches to 827.
@@ -249,7 +253,8 @@ bytes and times are `[ESTIMATE]`s:
 ### 3.5 Where a step's time goes
 
 `anatomy.py`, means over the steady steps `[MEASURED: exports of 2026-12-21 and -22]`. `g4b-c8` is of an older
-build that ran K09, K11 and K12 stream by stream, so those parts are smaller today.
+build that ran K09, K11 and K12 stream by stream, so those parts are smaller today. Neither has the queue of
+a738908.
 
 | | 1 × 3 rows, `h2a-c1` | 8 × 3 rows, `g4b-c8` |
 |---|---:|---:|
@@ -277,6 +282,10 @@ half to each:
 mixer's next kernel finds no room. The mixer then ends last, 7.5 ms later over a step's forks. M2_NOTES §9 tried
 to favour the main lane and lost, but at one stream, where the experts are far shorter. R4 would shorten this
 stretch by itself.
+
+a738908 mends the reverse, expert blocks that get their place late beside the mixer: the others now take over
+their items. By its commit message that took a step of one stream from 18.85 to 18.50 ms. It gives no figure
+for eight.
 
 ### 3.6 Kernels with little room left
 
@@ -307,8 +316,8 @@ Spills, bytes per thread, stores and loads `[MEASURED: nvcc 13.0.88]`. They say 
 
 ## 4. What is still open
 
-- **An export of today's build at eight streams.** It would confirm the plan of the batched K05, K11 and K12 and
-  of K09 with factor records, and give R4 its baseline at 16 rows.
+- **An export of today's build at eight streams.** It would confirm the plan of the batched K05, K11 and K12, of
+  K09 with factor records and of K06 with its queue, and give R4 its baseline at 16 rows.
 - **MMA rows.** §3.2's assumption needs the device.
 - **Experts per step.** Bytes rest on a fit: 8.46 routes a row over 92 equally likely experts a layer. The real
   routing of a prompt may share more or less.
