@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 
 use prod_bench::gsm8k::INSTRUCTION;
+use prod_bench::k::K;
 use prod_bench::mock::{Flavor, MockConfig, MockServer};
 use prod_bench::prompts;
 use prod_bench::report::{GATE_ARCH, GATE_RECIPE};
@@ -191,7 +192,7 @@ fn a_decode_gate_is_not_judged_on_another_model_k_mode_or_sampling() {
     std::thread::scope(|s| {
         let runs = [
             (MockConfig { arch: "mock".into(), ..quick() }, vec![], "the server runs mock / w25-int4-mxfp8"),
-            (MockConfig { mtp_k: 0, ..quick() }, vec![], "the server ran K = 0"),
+            (MockConfig { mtp_k: K::Fixed(0), ..quick() }, vec![], "the server ran K = 0"),
             (MockConfig { lossy: true, ..quick() }, vec![], "in mode lossy, not speculative"),
             (quick(), vec!["--no-metrics"], "/metrics was not read"),
             (quick(), vec!["--extra-body", r#"{"stop": ["x"]}"#], "--extra-body changes the requests"),
@@ -299,7 +300,7 @@ fn a_batch_gives_each_stream_its_own_prompt_and_expects_its_own_text() {
         s.spawn(|| {
             let (code, verdicts, e, err, at_once) = batch(sixteen(), &[]);
             assert_eq!((code, at_once), (0, 16), "{err}");
-            is(&verdicts, &[("G-B4", "pass"), ("G-B8", "pass"), ("G-B16", "pass"), ("G-X2", "pass")]);
+            is(&verdicts, &[("G-B4", "pass"), ("G-B8", "pass"), ("G-B16", "pass"), ("G-I1", "pass")]);
             let keys: Vec<&str> = e["results"]["settings"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect();
             assert_eq!(keys, ["c4_t0_suite", "c8_t0_suite", "c16_t0_suite"], "the batches the gates are defined on, by default");
             assert_eq!(e["results"]["solo"].as_array().unwrap().len(), 16);
@@ -309,14 +310,197 @@ fn a_batch_gives_each_stream_its_own_prompt_and_expects_its_own_text() {
         s.spawn(|| {
             let (code, verdicts, e, err, _) = batch(MockConfig { mixes_streams: true, ..sixteen() }, &[]);
             assert_eq!(code, 8, "a batch that is fast and wrong: {err}");
-            is(&verdicts, &[("G-B4", "pass"), ("G-B8", "pass"), ("G-B16", "pass"), ("G-X2", "fail")]);
+            is(&verdicts, &[("G-B4", "pass"), ("G-B8", "pass"), ("G-B16", "pass"), ("G-I1", "fail")]);
             assert!(e["gates"][3]["reason"].as_str().unwrap().starts_with("c4 pass 0 stream "), "{}", e["gates"][3]);
         });
         s.spawn(|| {
             let (code, verdicts, _, err, _) = batch(quick(), &["--concurrency", "8,16"]);
             assert_eq!(code, 4, "{err}");
-            is(&verdicts, &[("G-B8", "pass"), ("G-B16", "not judged"), ("G-X2", "not judged")]);
+            is(&verdicts, &[("G-B8", "pass"), ("G-B16", "not judged"), ("G-I1", "not judged")]);
             assert!(err.contains("the server runs at most 8 sequences at once, not 16"), "{err}");
+        });
+    });
+}
+
+/// The arguments of a decode run too short for any gate, before `more`.
+fn short<'a>(url: &'a str, more: &[&'a str]) -> Vec<&'a str> {
+    [&["decode", "--url", url, "--concurrency", "1", "--warm-passes", "1", "--seeds", "42", "--max-tokens", "9"], more].concat()
+}
+
+fn keys(e: &Value) -> Vec<&str> {
+    e["results"]["settings"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn every_setting_runs_at_each_k_asked_for() {
+    let m = MockServer::start(MockConfig { tokens_per_chunk: 3, ..quick() }, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("k.json");
+    let o = run(&short(&m.url(), &["--k", "0,1,2", "--out", path(&out)]));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let e = read_json(&out);
+    assert_eq!((keys(&e), &e["config"]["k"]), (vec!["c1_t0_k0", "c1_t0_k1", "c1_t0_k2"], &json!([0, 1, 2])));
+    let ran: Vec<_> =
+        e["results"]["settings"].as_array().unwrap().iter().map(|s| (s["summary"]["drafts_per_step"].as_f64(), &s["summary"]["modes"][0])).collect();
+    assert_eq!(ran, [(Some(0.0), &json!("lossless_k0")), (Some(1.0), &json!("speculative")), (Some(2.0), &json!("speculative"))]);
+    let asked: Vec<_> = m.bodies().iter().map(|b| b["x_mtp_k"].as_u64()).collect();
+    assert_eq!(asked, [0, 1, 2, 0, 1, 2].map(Some), "interleaved: every K in the warm-up pass, then every K again");
+    assert!(stdout(&o).contains(" · K 0, 1, 2 · "), "{}", stdout(&o));
+
+    // A server that takes the field and does something else is found out by its counters.
+    let deaf = MockServer::start(MockConfig { ignores_k: true, ..quick() }, 0).unwrap();
+    let args = ["decode", "--url", &deaf.url(), "--concurrency", "1", "--k", "2", "--gate"];
+    assert_eq!(code(&run(&args)), 0);
+    let deaf = MockServer::start(MockConfig { ignores_k: true, mtp_k: K::Fixed(1), ..quick() }, 0).unwrap();
+    let o = run(&["decode", "--url", &deaf.url(), "--concurrency", "1", "--k", "2", "--gate"]);
+    assert!(code(&o) == 4 && stderr(&o).contains("the server drafted 1.00 tokens a step, not 2"), "{}", stderr(&o));
+}
+
+#[test]
+fn the_engines_choice_is_measured_where_there_is_one() {
+    let auto = MockServer::start(MockConfig { mtp_k: K::Auto, tokens_per_chunk: 3, ..quick() }, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("auto.json");
+    let o = run(&["decode", "--url", &auto.url(), "--concurrency", "1", "--k", "auto", "--out", path(&out), "--gate"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let e = read_json(&out);
+    assert_eq!((keys(&e), &e["target"]["mtp_k"], &e["gates"][0]["verdict"]), (vec!["c1_t0_kauto"], &json!("auto"), &json!("pass")));
+    assert!(e["gates"][0]["value"].as_str().unwrap().ends_with("tok/s at K = auto, 2.00 drafts a step"), "{}", e["gates"][0]);
+    assert!(auto.bodies().iter().all(|b| b.get("x_mtp_k").is_none()), "a request gets the engine's choice by naming no K");
+    // Without --k as well: it is what the server's users get.
+    let o = run(&["decode", "--url", &auto.url(), "--concurrency", "1", "--gate"]);
+    assert!(code(&o) == 0 && stderr(&o).contains("(mtp_k auto)"), "{}", stderr(&o));
+
+    let (fixed, vllm) = (MockServer::start(quick(), 0).unwrap(), MockServer::start(MockConfig { flavor: Flavor::Vllm, ..quick() }, 0).unwrap());
+    for (m, more, why) in [
+        (&fixed, vec!["--k", "2,auto"], "this server runs K = 2 when a request names none"),
+        (&vllm, vec!["--k", "2"], "only a sparkplug server takes a K from a request"),
+        (&auto, vec!["--k", "0", "--extra-body", r#"{"x_mtp_k": 1}"#], "--extra-body names an `x_mtp_k`"),
+        (&fixed, vec!["--k", "1,2,1"], "each K once"),
+        (&fixed, vec!["--k", "3"], "one of 0 to 2, or auto"),
+    ] {
+        let before = m.requests();
+        let o = run(&short(&m.url(), &more));
+        assert!(code(&o) == 2 && stderr(&o).contains(why), "{more:?}: {}", stderr(&o));
+        assert_eq!(m.requests(), before, "{more:?} is refused before the first request");
+    }
+}
+
+#[test]
+fn five_kinds_of_text_are_measured_at_c1_and_shown() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("kinds.json");
+    let args = ["--warm-passes", "2", "--seeds", "42,43", "--max-tokens", "24", "--k", "0,2", "--out", path(&out)];
+    let o = run(&[&["decode", "--url", &m.url(), "--prompts", "kinds"], &args[..]].concat());
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let e = read_json(&out);
+    let names = prompts::KINDS.each_ref().map(|k| k.name);
+    assert_eq!(keys(&e), [0, 2].iter().flat_map(|k| names.map(|n| format!("c1_t0_{n}_k{k}"))).collect::<Vec<_>>());
+    let bodies = m.bodies();
+    assert_eq!(bodies.len(), 3 * 10);
+    for (b, kind) in bodies.iter().zip(prompts::KINDS.iter().cycle()) {
+        assert_eq!((b["messages"][0]["content"].as_str(), b["messages"][1]["content"].as_str()), (Some(kind.prompt()), Some(kind.start)));
+        assert_eq!((&b["continue_final_message"], &b["ignore_eos"], &b["max_tokens"]), (&json!(true), &json!(true), &json!(24)));
+    }
+    for s in e["results"]["settings"].as_array().unwrap() {
+        assert_eq!(s["summary"]["conformance"]["ok"], true, "{s}");
+        assert!(s["text"].as_str().is_some_and(|t| !t.is_empty()) && s["copied"].is_number() && s["repeated"].is_number(), "{s}");
+    }
+    let md = stdout(&o);
+    assert!(md.contains("## Decode — five kinds of text, one stream") && md.contains("What was written, in the last pass:"), "{md}");
+    assert!(md.contains("Aimed for on a whole-file edit, and not a gate: 200 tok/s incl. TTFT."), "{md}");
+    for (more, why) in [(["--concurrency", "1,4"], "at c1 only"), (["--prompt-file", "Cargo.toml"], "--prompt-file goes with --prompts same")] {
+        let o = run(&["decode", "--url", "http://127.0.0.1:9", "--prompts", "kinds", more[0], more[1]]);
+        assert!(code(&o) == 2 && stderr(&o).contains(why), "{more:?}: {}", stderr(&o));
+    }
+}
+
+#[test]
+fn the_matrix_is_held_against_a_reference_and_its_exit_code_says_what_got_worse() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let mock = |cfg: MockConfig| MockServer::start(MockConfig { max_concurrency: 16, tokens_per_chunk: 3, ..cfg }, 0).unwrap();
+    let matrix = |m: &MockServer, more: &[&str]| {
+        let before = m.requests();
+        let o = run(&[&["matrix", "--url", &m.url()], more].concat());
+        (code(&o), stdout(&o), stderr(&o), m.requests() - before)
+    };
+    // Far enough apart that no noise of this machine turns one into the other. A server for each user:
+    // the counters of one that runs two sweeps at once belong to neither.
+    let fast = || mock(MockConfig { chunk_ms: 0, ..quick() });
+    let slow = || mock(MockConfig { chunk_ms: 2, first_token_ms: 30, ..quick() });
+    let (quick_ref, slow_ref, empty, all) = (file("quick.json"), file("slow.json"), file("empty.json"), file("all.json"));
+    std::fs::write(&empty, r#"{"tool": "prod-bench", "kind": "decode", "config": {"prompts": "suite"}, "results": {"settings": []}}"#).unwrap();
+    let some = ["--concurrency", "1,2", "--k", "2"];
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // The first run of all: nothing to hold it against, until it is kept.
+            let (code, md, err, _) = matrix(&fast(), &["--reference", path(&empty), "--out", path(&all)]);
+            assert_eq!(code, 4, "{err}");
+            let e = read_json(&all);
+            let ks = |c: u64| (0..3).map(move |k| format!("c{c}_t0_suite_k{k}"));
+            assert_eq!(keys(&e).into_iter().map(String::from).collect::<std::collections::BTreeSet<_>>(), [1, 2, 4, 8, 16].into_iter().flat_map(ks).collect());
+            assert!(md.contains("| streams | K = 0 | K = 1 | K = 2 |") && md.contains("**No reference** for c1_t0_suite_k0, "), "{md}");
+            assert!(err.contains("G-I1") || md.contains("| G-I1 |"), "the gates of a batch are shown with it: {md}");
+        });
+        s.spawn(|| {
+            let kept = matrix(&fast(), &[&some[..], &["--reference", path(&empty), "--write-reference", path(&quick_ref)]].concat());
+            assert_eq!(kept.0, 0, "{}", kept.2);
+            // Slower: measured once more, and slower again.
+            let out = file("slower.json");
+            let (code, md, err, requests) =
+                matrix(&slow(), &[&some[..], &["--reference", path(&quick_ref), "--out", path(&out), "--out-md", path(&file("slower.md"))]].concat());
+            assert_eq!(code, 8, "{err}");
+            assert_eq!(requests, 2 * 2 + 2 * 6 * 3, "two prompts alone, then two measurements of 3 streams a pass");
+            assert!(err.contains("slower than the reference, so measured once more: c1_t0_suite_k2, c2_t0_suite_k2"), "{err}");
+            assert!(md.contains("### Worse") && md.contains("measured once more: "), "{md}");
+            let e = read_json(&out);
+            assert_eq!(e["results"]["again"].as_array().unwrap().len(), 2, "both measurements are kept");
+            assert_eq!(md.trim_end(), std::fs::read_to_string(file("slower.md")).unwrap().trim_end());
+            // `diff` finds the same in the files.
+            assert_eq!(self::code(&run(&["diff", "--gate", "--before", path(&quick_ref), "--after", path(&out)])), 8);
+        });
+        s.spawn(|| {
+            let fast = fast();
+            let kept = matrix(&slow(), &["--concurrency", "1", "--k", "2", "--reference", path(&empty), "--write-reference", path(&slow_ref)]);
+            assert_eq!(kept.0, 0, "{}", kept.2);
+            let (code, md, err, requests) = matrix(&fast, &["--concurrency", "1", "--k", "2", "--reference", path(&slow_ref)]);
+            assert_eq!((code, requests), (0, 6), "faster is not worse, and is not measured again: {err}");
+            assert!(md.contains("### Better") && !md.contains("### Worse"), "{md}");
+            // Off the protocol nothing is compared, and nothing is kept.
+            let (code, _, err, _) = matrix(&fast, &["--concurrency", "1", "--k", "2", "--max-tokens", "16", "--reference", path(&slow_ref)]);
+            assert_eq!(code, 4, "{err}");
+            let (code, _, err, _) = matrix(
+                &fast,
+                &["--concurrency", "1", "--k", "2", "--max-tokens", "16", "--reference", path(&empty), "--write-reference", path(&file("no.json"))],
+            );
+            assert!(
+                code == 4 && err.contains("this run is no reference: this run: 1 warm-up and 5 warm passes, max_tokens 16") && !file("no.json").exists(),
+                "{err}"
+            );
+            // A server that cannot run it, or runs something else, is told so before the first request.
+            let eight = MockServer::start(quick(), 0).unwrap();
+            let other = mock(MockConfig { arch: "mock".into(), ..quick() });
+            for (m, more, why) in [
+                (&eight, vec!["--reference", path(&empty)], "c16: the server runs at most 8 sequences at once"),
+                (
+                    &other,
+                    vec!["--concurrency", "1", "--reference", path(&slow_ref)],
+                    "the server runs mock / w25-int4-mxfp8, and the reference was measured on nemochonk_nano",
+                ),
+                (&other, vec!["--reference", "Cargo.toml"], "Cargo.toml: not JSON"),
+            ] {
+                let (code, _, err, requests) = matrix(m, &more);
+                assert!((code, requests) == (2, 0) && err.contains(why), "{why}: {err}");
+            }
+        });
+        s.spawn(|| {
+            // Where the engine chooses K, its choice is a column of its own.
+            let auto = mock(MockConfig { chunk_ms: 0, mtp_k: K::Auto, ..quick() });
+            let (code, md, err, _) = matrix(&auto, &["--concurrency", "1,8", "--reference", path(&empty), "--max-tokens", "16"]);
+            assert_eq!(code, 4, "{err}");
+            assert!(md.contains("| streams | K = 0 | K = 1 | K = 2 | K = auto | auto against the best fixed K |"), "{md}");
         });
     });
 }
@@ -805,6 +989,13 @@ fn prompts_and_usage_errors() {
     let o = run(&["prompt", "--needle", "2", "--info"]);
     assert!(stdout(&o).contains(&prompts::fingerprint(&prompts::needle_case(2).text)), "{}", stdout(&o));
     assert_eq!((code(&run(&["prompt", "--suite", "15", "--info"])), code(&run(&["prompt", "--suite", "16"]))), (0, 2));
+    for kind in &prompts::KINDS {
+        assert_eq!(stdout(&run(&["prompt", "--kind", kind.name])), kind.prompt());
+        let info = stdout(&run(&["prompt", "--kind", kind.name, "--info"]));
+        assert!(info.contains(kind.blake3_16) && info.contains(&format!("with the answer begun: {:?}", kind.start)), "{info}");
+    }
+    let o = run(&["prompt", "--kind", "poem"]);
+    assert!(code(&o) == 2 && stderr(&o).contains("one of edit, json, quote, prose, code"), "{}", stderr(&o));
     assert_eq!(code(&run(&["decode"])), 2, "--url is required");
     for extra in ["[1]", r#"{"max_tokens": 8}"#, r#"{"temperature": 1}"#, r#"{"max_completion_tokens": 8}"#] {
         for command in ["decode", "needle"] {

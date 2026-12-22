@@ -1,0 +1,337 @@
+//! The regression matrix: c1, c2, c4, c8 and c16 at every K in one command, held against a result kept
+//! in the repository (`tools/prod_bench/matrix.json`, built into the binary).
+//!
+//! It is `decode --prompts suite` over both axes at temperature 0, by the protocol of the gates, and its
+//! result is an ordinary decode result. The reference is one too, cut down to what [`crate::diff`] reads
+//! ([`reference_of`]), and the diff says what got worse.
+//!
+//! **Slower twice.** A matrix compares some twenty rates with a margin of two standard errors each. On a
+//! server whose passes vary by 1 %, noise alone puts one of them beyond it in every second run. So what
+//! came out slower is measured once more, and only what is slower both times counts: one run in nine
+//! then, and one in a thousand at 0.5 %, while a loss of 3 % is still found in 99 of 100 (simulated).
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use serde_json::{json, Map, Value};
+
+use crate::decode::{self, DecodeConfig, Sweep};
+use crate::diff::{self, Diff};
+use crate::k::{self, K};
+use crate::openai::Target;
+use crate::report;
+
+/// The rows.
+pub const CONCURRENCY: [usize; 5] = [1, 2, 4, 8, 16];
+
+/// The columns, unless the command names others: every fixed K, and the engine's choice where it makes one.
+pub fn columns(t: &Target) -> Vec<K> {
+    (0..=k::MAX).map(K::Fixed).chain(t.mtp_k().filter(|k| *k == K::Auto)).collect()
+}
+
+/// The reference this build carries.
+pub fn built_in() -> Value {
+    serde_json::from_str(include_str!("../matrix.json")).expect("a test reads this file")
+}
+
+/// A reference from a file: one [`reference_of`] made, or the whole result of an earlier matrix.
+pub fn load(path: &Path) -> Result<Value, String> {
+    let e = report::read_json(path)?;
+    if e["tool"] != report::TOOL || e["kind"] != "decode" || e["config"]["prompts"] != "suite" {
+        return Err(format!("{}: not the result of a matrix", path.display()));
+    }
+    Ok(e)
+}
+
+/// Leaves in a reference what a run of `cfg` measures: for a run that is not meant to cover the rest.
+pub fn narrow(reference: &mut Value, cfg: &DecodeConfig) {
+    let keys = cfg.keys();
+    if let Some(all) = reference["results"]["settings"].as_array_mut() {
+        all.retain(|s| keys.iter().any(|k| s["key"] == k.as_str()));
+    }
+}
+
+/// Why this server cannot run the matrix, or not against this reference: asked before the first request.
+pub fn check(t: &Target, cfg: &DecodeConfig, reference: &Value) -> Result<(), String> {
+    let most = cfg.concurrency.iter().copied().max().unwrap_or(0) as u64;
+    if let Some(n) = t.entry["x_sparkplug"]["max_concurrency"].as_u64().filter(|n| *n < most) {
+        return Err(format!(
+            "c{most}: the server runs at most {n} sequences at once. Start it with --max-concurrency {most}, or name the rows with --concurrency"
+        ));
+    }
+    let runs = |x: &Value| ["arch", "recipe"].map(|f| x["x_sparkplug"][f].as_str().unwrap_or("?").to_string()).join(" / ");
+    let (ours, theirs) = (runs(&t.entry), runs(&reference["target"]));
+    if !report::settings(reference).is_empty() && ours != theirs {
+        return Err(format!("the server runs {ours}, and the reference was measured on {theirs}: name another with --reference"));
+    }
+    Ok(())
+}
+
+/// Measures the matrix and holds it against the reference; what came out slower is measured once more.
+/// `envelope` makes the result of a sweep.
+pub fn run(
+    t: &Target,
+    cfg: &DecodeConfig,
+    reference: &Value,
+    envelope: &dyn Fn(&Sweep) -> Value,
+    log: &mut dyn FnMut(String),
+) -> Result<(Value, Diff), String> {
+    let held = |sweep: &Sweep| {
+        let e = envelope(sweep);
+        let d = diff::diff(std::slice::from_ref(reference), std::slice::from_ref(&e));
+        (e, d)
+    };
+    let mut sweep = decode::run(t, cfg, log)?;
+    let (e, d) = held(&sweep);
+    if d.slower.is_empty() {
+        return Ok((e, d));
+    }
+    log(format!("slower than the reference, so measured once more: {}", d.slower.join(", ")));
+    sweep.measure_again(t, cfg, &d.slower, log)?;
+    Ok(held(&sweep))
+}
+
+/// A result as the reference of later runs: what a diff reads, without the URL it was measured at.
+/// The error says why it cannot be one: a reference follows the protocol of the gates in every setting,
+/// and no stream of it leaves the text of its prompt.
+pub fn reference_of(e: &Value) -> Result<Value, String> {
+    let settings = report::settings(e);
+    // Each reason once, with the settings it holds for.
+    let mut why: Vec<(String, Vec<&str>)> = vec![];
+    for s in &settings {
+        let mut off = report::off_batch_protocol(e, s, s["concurrency"].as_u64().unwrap_or(0) as usize);
+        off.extend(s["summary"]["as_solo"]["first"].as_str().map(str::to_string));
+        for reason in off {
+            let key = s["key"].as_str().unwrap_or("?");
+            match why.iter_mut().find(|(r, _)| *r == reason) {
+                Some((_, keys)) => keys.push(key),
+                None => why.push((reason, vec![key])),
+            }
+        }
+    }
+    if why.is_empty() {
+        return Ok(slim(e));
+    }
+    let of = |keys: &[&str]| if keys.len() == settings.len() { String::new() } else { format!(" ({})", keys.join(", ")) };
+    Err(why.iter().map(|(reason, keys)| format!("{reason}{}", of(keys))).collect::<Vec<_>>().join("; "))
+}
+
+/// Numbers to four decimals: more than a verdict needs, and they read back as they were written.
+fn rounded(v: &Value) -> Value {
+    match v {
+        Value::Number(n) if n.is_f64() => json!((n.as_f64().unwrap_or(0.0) * 1e4).round() / 1e4),
+        Value::Array(a) => a.iter().map(rounded).collect(),
+        Value::Object(m) => Value::Object(m.iter().map(|(field, v)| (field.clone(), rounded(v))).collect()),
+        v => v.clone(),
+    }
+}
+
+fn slim(e: &Value) -> Value {
+    let keep = |v: &Value, fields: &[&str]| Value::Object(fields.iter().map(|f| (f.to_string(), v[*f].clone())).collect::<Map<_, _>>());
+    let pass = |p: &Value| {
+        let streams: Vec<Value> = p["streams"].as_array().into_iter().flatten().map(|s| keep(s, &["stream", "text_blake3_16"])).collect();
+        json!({"kind": p["kind"], "ttft_ms": keep(&p["ttft_ms"], &["p50"]), "itl_ms": keep(&p["itl_ms"], &["p50", "p99"]), "streams": streams})
+    };
+    let setting = |s: &Value| {
+        let mut slim = keep(s, &["key", "concurrency", "temperature", "k", "prompts_blake3_16"]);
+        let mut summary = keep(&s["summary"], &["warm_passes", "acceptance", "drafts_per_step", "modes", "as_solo", "conformance"]);
+        for rate in ["decode_tok_s", "tok_s_incl_ttft"] {
+            summary[rate] = keep(&s["summary"][rate], &["values", "mean", "sd"]);
+        }
+        slim["summary"] = summary;
+        slim["passes"] = s["passes"].as_array().into_iter().flatten().filter(|p| p["kind"] == "warm").map(pass).collect();
+        rounded(&slim)
+    };
+    let mut r = keep(e, &["tool", "version", "git_sha", "kind", "label", "started_unix", "target", "config"]);
+    if let Some(target) = r["target"].as_object_mut() {
+        target.remove("url");
+    }
+    r["results"] = json!({"settings": report::settings(e).into_iter().map(setting).collect::<Vec<_>>()});
+    r
+}
+
+/// A reference as its file: a line for each setting, so that a new one shows in a commit as the settings
+/// that changed.
+pub fn text(reference: &Value) -> String {
+    let mut out = String::from("{\n");
+    for (field, v) in reference.as_object().into_iter().flatten().filter(|(field, _)| *field != "results") {
+        let _ = writeln!(out, "  \"{field}\": {v},");
+    }
+    let settings: Vec<String> = report::settings(reference).into_iter().map(|s| format!("\n    {s}")).collect();
+    let _ = writeln!(out, "  \"results\": {{\"settings\": [{}\n  ]}}\n}}", settings.join(","));
+    out
+}
+
+/// Streams × K: the rate of each cell, and its change against the reference.
+fn grid(reference: &Value, e: &Value) -> String {
+    let rate = |s: &Value| s["summary"]["tok_s_incl_ttft"]["mean"].as_f64();
+    let was = |key: &Value| report::settings(reference).into_iter().find(|s| s["key"] == *key).and_then(rate);
+    let all: Vec<(u64, K, f64, Option<f64>)> =
+        report::settings(e).into_iter().filter_map(|s| Some((s["concurrency"].as_u64()?, K::from_json(&s["k"])?, rate(s)?, was(&s["key"])))).collect();
+    let (rows, ks): (BTreeSet<u64>, BTreeSet<K>) = (all.iter().map(|c| c.0).collect(), all.iter().map(|c| c.1).collect());
+    let chosen = ks.contains(&K::Auto) && ks.len() > 1;
+
+    let mut md = format!("| streams |{}", ks.iter().map(|k| format!(" K = {k} |")).collect::<String>());
+    let _ = writeln!(md, "{}", if chosen { " auto against the best fixed K |" } else { "" });
+    let _ = writeln!(md, "|---:|{}{}", "---:|".repeat(ks.len()), if chosen { "---|" } else { "" });
+    for c in rows {
+        let row: Vec<_> = all.iter().filter(|x| x.0 == c).collect();
+        let best = row.iter().map(|x| x.2).fold(0.0, f64::max);
+        let _ = write!(md, "| {c} |");
+        for k in &ks {
+            let shown = row.iter().find(|x| x.1 == *k).map_or("—".into(), |(_, _, now, was)| {
+                let bold = if *now == best { "**" } else { "" };
+                format!("{bold}{now:.2}{bold}{}", was.map(|was| format!(" ({:+.2} %)", 100.0 * (now / was - 1.0))).unwrap_or_default())
+            });
+            let _ = write!(md, " {shown} |");
+        }
+        let fixed = row.iter().filter(|x| x.1 != K::Auto).max_by(|a, b| a.2.total_cmp(&b.2));
+        if let (true, Some(auto), Some((_, k, fixed, _))) = (chosen, row.iter().find(|x| x.1 == K::Auto), fixed) {
+            let _ = write!(md, " {:+.2} % (K = {k}) |", 100.0 * (auto.2 / fixed - 1.0));
+        }
+        md.push('\n');
+    }
+    md
+}
+
+/// The settings the reference does not have, by key.
+pub fn without_reference(d: &Diff) -> Vec<&str> {
+    d.after_only.iter().map(|name| name.strip_prefix("decode ").unwrap_or(name)).collect()
+}
+
+/// The grid, what got worse, and the result itself.
+pub fn markdown(reference: &Value, e: &Value, d: &Diff) -> String {
+    let mut md = format!("# prod-bench matrix — {}\n\n", e["label"].as_str().unwrap_or("?"));
+    let _ = writeln!(
+        md,
+        "tok/s incl. TTFT at temperature 0, stream i on suite prompt i. In brackets the change against the reference; the fastest K of a row is bold.\n\n{}",
+        grid(reference, e)
+    );
+    if !d.after_only.is_empty() {
+        let _ = writeln!(md, "**No reference** for {}: record one with `--write-reference FILE`.\n", without_reference(d).join(", "));
+    }
+    let _ = write!(md, "{}\n{}\n", d.markdown.replacen("# ", "## ", 1).replace("\n## ", "\n### "), report::decode_markdown(e));
+    md.push_str(&report::gates_markdown(&report::gates(e)));
+    md
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::decode::PromptSet;
+    use crate::mock::{MockConfig, MockServer};
+    use crate::report::{GATE_ARCH, GATE_RECIPE};
+
+    fn target(m: &MockServer) -> Target {
+        Target::connect(&m.url(), None, None, Duration::from_secs(30)).unwrap()
+    }
+
+    fn sweep(concurrency: &[usize], k: &[K]) -> DecodeConfig {
+        DecodeConfig { concurrency: concurrency.to_vec(), k: k.to_vec(), prompts: PromptSet::Suite, warm_passes: 2, max_tokens: 12, ..DecodeConfig::protocol() }
+    }
+
+    fn measure(cfg: &DecodeConfig, mock: MockConfig) -> Value {
+        let m = MockServer::start(MockConfig { arch: GATE_ARCH.into(), recipe: GATE_RECIPE.into(), ..mock }, 0).unwrap();
+        let t = target(&m);
+        let sweep = decode::run(&t, cfg, &mut |_| ()).unwrap();
+        report::envelope("decode", "sparkplug", t.describe(), cfg.json(), sweep.json(cfg), 7200, 1.0)
+    }
+
+    #[test]
+    fn the_reference_of_the_repository_is_empty_or_the_whole_matrix_by_the_protocol() {
+        let r = built_in();
+        let settings = report::settings(&r);
+        if settings.is_empty() {
+            return;
+        }
+        reference_of(&r).unwrap();
+        let fixed: Vec<K> = (0..=k::MAX).map(K::Fixed).collect();
+        for key in sweep(&CONCURRENCY, &fixed).keys() {
+            assert!(settings.iter().any(|s| s["key"] == key.as_str()), "no {key}");
+        }
+        assert_eq!(text(&r), include_str!("../matrix.json"), "as --write-reference writes it");
+        assert!(r["target"]["url"].is_null(), "where it was measured is nobody's business");
+    }
+
+    #[test]
+    fn a_reference_reads_as_the_result_it_was_cut_from() {
+        let e = measure(&sweep(&[1, 4], &[K::Fixed(0), K::Fixed(2)]), MockConfig::default());
+        let r: Value = serde_json::from_str(&text(&slim(&e))).unwrap();
+        assert!(r == slim(&e) && text(&r) == text(&slim(&e)), "it reads back as it was written");
+        let rows = |before: &Value| {
+            let d = diff::diff(std::slice::from_ref(before), std::slice::from_ref(&e));
+            let row = |r: &Value| ["of", "metric", "verdict", "change", "note"].map(|f| r[f].as_str().unwrap_or("?").replace('-', "+"));
+            d.json["rows"].as_array().unwrap().iter().map(row).collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&r), rows(&e));
+        let d = diff::diff(std::slice::from_ref(&r), std::slice::from_ref(&e));
+        assert_eq!((d.worse, d.not_compared, d.compared > 0), (0, 0, true), "{}", d.markdown);
+        assert!(!d.markdown.contains("What changed besides"), "{}", d.markdown);
+        assert!(text(&r).len() * 4 < e.to_string().len(), "it is a fraction of the result");
+        assert!(!text(&r).contains("127.0.0.1"), "{}", text(&r));
+    }
+
+    #[test]
+    fn a_run_off_the_protocol_or_with_a_wrong_text_is_no_reference() {
+        let short = measure(&sweep(&[1, 2], &[K::Fixed(2)]), MockConfig::default());
+        assert_eq!(reference_of(&short).unwrap_err(), "this run: 1 warm-up and 2 warm passes, max_tokens 12", "once for both settings");
+        let mut full = short.clone();
+        full["config"]["max_tokens"] = json!(256);
+        for s in full["results"]["settings"].as_array_mut().unwrap() {
+            s["summary"]["warm_passes"] = json!(5);
+        }
+        assert!(reference_of(&full).is_ok(), "{:?}", reference_of(&full));
+        full["results"]["settings"][1]["summary"]["as_solo"] = json!({"streams": 12, "differing": 1, "first": "pass 2 stream 0 leaves the text"});
+        assert_eq!(reference_of(&full).unwrap_err(), "pass 2 stream 0 leaves the text (c2_t0_suite_k2)");
+    }
+
+    #[test]
+    fn a_server_is_asked_what_it_can_run_before_the_first_request() {
+        let m = MockServer::start(
+            MockConfig { arch: GATE_ARCH.into(), recipe: GATE_RECIPE.into(), mtp_k: K::Auto, max_concurrency: 8, ..MockConfig::default() },
+            0,
+        )
+        .unwrap();
+        let (t, none) = (target(&m), json!({"results": {"settings": []}}));
+        assert_eq!(columns(&t), [K::Fixed(0), K::Fixed(1), K::Fixed(2), K::Auto]);
+        assert_eq!(columns(&target(&MockServer::start(MockConfig::default(), 0).unwrap())), [K::Fixed(0), K::Fixed(1), K::Fixed(2)]);
+        assert!(check(&t, &sweep(&CONCURRENCY, &[]), &none).unwrap_err().starts_with("c16: the server runs at most 8 sequences at once"));
+        assert_eq!(check(&t, &sweep(&[1, 8], &[]), &none), Ok(()));
+        let of = |arch: &str| json!({"target": {"x_sparkplug": {"arch": arch, "recipe": GATE_RECIPE}}, "results": {"settings": [{"key": "c1_t0_suite_k0"}]}});
+        assert_eq!(check(&t, &sweep(&[1], &[]), &of(GATE_ARCH)), Ok(()));
+        assert!(check(&t, &sweep(&[1], &[]), &of("qwen4")).unwrap_err().contains("the reference was measured on qwen4 / "));
+        assert_eq!(m.requests(), 0);
+    }
+
+    #[test]
+    fn a_run_of_some_cells_is_held_against_those() {
+        let cell = |key: &str| json!({"key": key});
+        let mut r = json!({"results": {"settings": [cell("c1_t0_suite_k0"), cell("c1_t0_suite_k2"), cell("c4_t0_suite_k2")]}});
+        narrow(&mut r, &sweep(&[1, 8], &[K::Fixed(2)]));
+        assert_eq!(r["results"]["settings"], json!([cell("c1_t0_suite_k2")]));
+    }
+
+    #[test]
+    fn the_grid_shows_each_rate_its_change_and_the_best_k() {
+        let cell =
+            |c: u64, k: K, rate: f64| json!({"key": format!("c{c}_k{k}"), "concurrency": c, "k": k.json(), "summary": {"tok_s_incl_ttft": {"mean": rate}}});
+        let env = |settings: Vec<Value>| json!({"results": {"settings": settings}});
+        let reference = env(vec![cell(1, K::Fixed(2), 100.0), cell(4, K::Fixed(1), 250.0)]);
+        let now = env(vec![
+            cell(1, K::Fixed(1), 90.0),
+            cell(1, K::Fixed(2), 112.0),
+            cell(1, K::Auto, 111.0),
+            cell(4, K::Fixed(1), 245.0),
+            cell(4, K::Fixed(2), 230.0),
+            cell(4, K::Auto, 246.0),
+        ]);
+        let want = "| streams | K = 1 | K = 2 | K = auto | auto against the best fixed K |\n\
+                    |---:|---:|---:|---:|---|\n\
+                    | 1 | 90.00 | **112.00** (+12.00 %) | 111.00 | -0.89 % (K = 2) |\n\
+                    | 4 | 245.00 (-2.00 %) | 230.00 | **246.00** | +0.41 % (K = 1) |\n";
+        assert_eq!(grid(&reference, &now), want);
+        assert_eq!(grid(&reference, &reference).lines().next(), Some("| streams | K = 1 | K = 2 |"), "nothing to choose from");
+    }
+}

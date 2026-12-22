@@ -11,6 +11,9 @@
 //! The study stopped at eight streams. Prompts 8 to 15 give each stream of a c16 pass a prompt of
 //! its own: the tasks of prompts 0 to 7 over as many rows, with other shipments in them. Streams
 //! that share a prompt also share its tokens and the experts these route to, which is less work.
+//!
+//! [`KINDS`] are not the study's: five prompts of this harness's own, each for one kind of text.
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 /// `(category, task)` of each suite prompt, in the study's order.
@@ -201,12 +204,119 @@ pub const LONG: [Long; 2] = [
     },
 ];
 
+/// A kind of text to decode at c1.
+///
+/// With speculation the rate depends on what is written. Text that is in the prompt already can be
+/// drafted from it, several tokens at a time; new text cannot. One number at c1 therefore hides both
+/// what a drafter gains on an edit and what it costs on prose. These five prompts ask for one kind of
+/// text each, for far more than 256 tokens of it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Kind {
+    /// Its name in a setting's key (`c1_t0_edit`).
+    pub name: &'static str,
+    pub what: &'static str,
+    prompt: &'static str,
+    /// How the answer begins. The model goes on from there: left to itself it reasons first, and 256
+    /// tokens of reasoning are prose, whatever the question.
+    pub start: &'static str,
+    /// The fingerprint of the prompt and the start, one after the other.
+    pub blake3_16: &'static str,
+    /// Counted as [`SUITE_PROMPT_TOKENS`] are, the start included.
+    pub tokens: u64,
+}
+
+impl Kind {
+    pub fn prompt(&self) -> &'static str {
+        self.prompt.trim_end()
+    }
+}
+
+/// The kind of text called `name`.
+pub fn kind(name: &str) -> Result<&'static Kind, String> {
+    KINDS.iter().find(|k| k.name == name).ok_or_else(|| format!("one of {}", KINDS.each_ref().map(|k| k.name).join(", ")))
+}
+
+/// From the one with the most to copy to the one with nothing.
+pub const KINDS: [Kind; 5] = [
+    Kind {
+        name: "edit",
+        what: "a whole file with two names changed",
+        prompt: include_str!("kinds/edit.txt"),
+        start: "```python",
+        blake3_16: "897c4a0ddd4a2eb0",
+        tokens: 1074,
+    },
+    Kind {
+        name: "json",
+        what: "JSON records from a list of notes",
+        prompt: include_str!("kinds/json.txt"),
+        start: "[",
+        blake3_16: "74edacbe9d02b4ba",
+        tokens: 481,
+    },
+    Kind {
+        name: "quote",
+        what: "an answer that quotes a document",
+        prompt: include_str!("kinds/quote.txt"),
+        start: "\"",
+        blake3_16: "c8050aee44d077b5",
+        tokens: 554,
+    },
+    Kind { name: "prose", what: "new prose", prompt: include_str!("kinds/prose.txt"), start: "The", blake3_16: "6db6acbfb0a60e69", tokens: 96 },
+    Kind { name: "code", what: "new code", prompt: include_str!("kinds/code.txt"), start: "```python", blake3_16: "1863880b6b200484", tokens: 141 },
+];
+
+/// The rate the project aims for at c1, and can only reach where most of the text is a copy: on the
+/// first of [`KINDS`]. An aim, not a gate; tokens ÷ wall time including TTFT, as G-D1 counts.
+pub const EDIT_AIM_TOK_S: f64 = 200.0;
+
+/// The pieces of a text a copy is recognised by: words, and every other character that is not a space.
+fn pieces(text: &str) -> Vec<&str> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let (mut out, mut from) = (vec![], None);
+    for (i, c) in text.char_indices() {
+        match from {
+            Some(start) if !word(c) => {
+                out.push(&text[start..i]);
+                from = None;
+            }
+            None if word(c) => from = Some(i),
+            _ => {}
+        }
+        if !word(c) && !c.is_whitespace() {
+            out.push(&text[i..i + c.len_utf8()]);
+        }
+    }
+    out.extend(from.map(|start| &text[start..]));
+    out
+}
+
+/// Where a text is from: the share of it that is in the prompt, and the share that is not, but was
+/// already said in the text itself. Measured on every run of six pieces. The first tells whether an
+/// edit is one; the second finds a model that goes round in circles, which is fast and means nothing.
+pub fn origin(prompt: &str, text: &str) -> Option<(f64, f64)> {
+    const RUN: usize = 6;
+    let (from, said) = (pieces(prompt), pieces(text));
+    let given: HashSet<&[&str]> = from.windows(RUN).collect();
+    let (mut before, mut copied, mut repeated) = (HashSet::new(), 0, 0);
+    for run in said.windows(RUN) {
+        if given.contains(run) {
+            copied += 1;
+        } else if !before.insert(run) {
+            repeated += 1;
+        }
+    }
+    let runs = said.len().checked_sub(RUN - 1).filter(|n| *n > 0)? as f64;
+    Some((copied as f64 / runs, repeated as f64 / runs))
+}
+
 /// The `usage.prompt_tokens` of the study's server for a prompt of the protocol.
 pub fn protocol_tokens(text: &str) -> Option<u64> {
     let fp = fingerprint(text);
     let suite = SUITE_BLAKE3_16.into_iter().zip(SUITE_PROMPT_TOKENS);
     let needles = NEEDLE_BLAKE3_16.into_iter().zip(NEEDLE_PROMPT_TOKENS);
-    suite.chain(needles).chain(LONG.iter().flat_map(|l| l.prompts)).find(|(pin, _)| *pin == fp).map(|(_, tokens)| tokens)
+    let kinds = KINDS.iter().map(|k| (k.blake3_16, k.tokens));
+    suite.chain(needles).chain(kinds).chain(LONG.iter().flat_map(|l| l.prompts)).find(|(pin, _)| *pin == fp).map(|(_, tokens)| tokens)
 }
 
 /// The first 16 hex digits of a text's BLAKE3, the fingerprint `sparkplug bench` also prints:
@@ -294,6 +404,38 @@ mod tests {
         }
         assert_eq!(long_endings()[0], NEEDLE_QUESTION);
         assert_eq!((protocol_tokens(&bench_prompt()), protocol_tokens("hi")), (Some(BENCH_PROMPT_TOKENS), None));
+    }
+
+    #[test]
+    fn the_five_kinds_of_text_are_pinned() {
+        for k in &KINDS {
+            let sent = format!("{}{}", k.prompt(), k.start);
+            assert_eq!((fingerprint(&sent).as_str(), protocol_tokens(&sent)), (k.blake3_16, Some(k.tokens)), "{}", k.name);
+            assert!(!k.prompt().ends_with('\n') && !k.start.ends_with(' '), "{}: a server drops the spaces at the end of a start", k.name);
+        }
+        assert_eq!(KINDS.each_ref().map(|k| k.name), ["edit", "json", "quote", "prose", "code"]);
+        // The edit changes both names, and each is in the first 256 tokens of the answer: about 40 lines.
+        let edit = KINDS[0].prompt();
+        let head: Vec<&str> = edit.lines().skip_while(|l| !l.starts_with("```")).take(40).collect();
+        assert!(head.contains(&"class Shelf:") && head.iter().any(|l| l.contains("def take(")), "{head:?}");
+        assert!(edit.contains("Rename the class `Shelf` to `Rack` and its method `take` to `pick`"));
+    }
+
+    #[test]
+    fn a_text_is_told_from_a_copy_and_from_a_loop() {
+        assert_eq!(pieces("def f(x_1): é = 'ß'"), ["def", "f", "(", "x_1", ")", ":", "é", "=", "'", "ß", "'"]);
+        let share = |prompt: &str, text: &str| {
+            origin(prompt, text).map(|(copied, repeated)| (100.0 * copied).round() as u64 * 1000 + (100.0 * repeated).round() as u64)
+        };
+        let file = KINDS[0].prompt();
+        let edited = file.replace("Shelf", "Rack").replace("take(", "pick(");
+        let (copied, repeated) = origin(file, &edited).unwrap();
+        assert!(copied > 0.75 && repeated < 0.05, "an edit is mostly a copy: {copied} {repeated}");
+        let (copied, _) = origin(file, KINDS[3].prompt()).unwrap();
+        assert!(copied < 0.02, "and other text is not: {copied}");
+        assert_eq!(share("a b c d e f g", "a b c d e f g"), Some(100_000));
+        assert_eq!(share("", "1 2 3 4 5 6 1 2 3 4 5 6 1 2 3 4 5 6"), Some(54), "the 7 runs after the first 6 say nothing new");
+        assert_eq!((origin("a", "too short to tell"), origin("", "")), (None, None));
     }
 
     #[test]

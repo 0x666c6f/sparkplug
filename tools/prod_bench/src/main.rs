@@ -3,7 +3,8 @@
 //! Exit codes: 0 success; 1 a run failed (server unreachable, a request failed, a file could not
 //! be written); 2 usage; with `--gate`, 8 when a judged gate failed and 4 when a gate of what ran
 //! could not be judged (and none failed). `diff --gate`: 8 when something got worse, 4 when nothing
-//! did but not everything could be compared.
+//! did but not everything could be compared. `matrix` says the same of its reference, without a flag:
+//! it is what the command is for.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,10 +13,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
 
-use prod_bench::decode::{self, DecodeConfig, ExpectTokens, PromptSet};
-use prod_bench::diff;
+use prod_bench::decode::{self, DecodeConfig, ExpectTokens, PromptSet, Sweep};
+use prod_bench::diff::{self, Diff};
 use prod_bench::gsm8k::{self, GsmConfig};
+use prod_bench::k::K;
 use prod_bench::long::{self, LongConfig};
+use prod_bench::matrix;
 use prod_bench::mock::{Flavor, MockConfig, MockServer};
 use prod_bench::needle::{self, NeedleConfig};
 use prod_bench::openai::{self, Target};
@@ -42,8 +45,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Decode throughput: c1/c4/c8 on the cached 5,633-token bench prompt, 256 tokens, ignore_eos (gates G-D1, G-D2);
-    /// with --prompts suite, c4/c8/c16 on a prompt of its own for each stream (gates G-B4, G-B8, G-B16, G-X2).
+    /// with --prompts suite, c4/c8/c16 on a prompt of its own for each stream (gates G-B4, G-B8, G-B16, G-I1);
+    /// with --prompts kinds, one stream on each of five kinds of text.
     Decode(DecodeArgs),
+    /// c1, c2, c4, c8 and c16 at K = 0, 1, 2 (and auto), held against the result kept in the repository. Exits 8 if anything
+    /// got slower, twice in a row, or otherwise worse; 4 if something could not be compared.
+    Matrix(MatrixArgs),
     /// GSM8K-300 as the baseline's harness ran it, paired against a baseline's per-item rows (gate G-Q1).
     Gsm8k(Gsm8kArgs),
     /// Needle at 32K: depths 0.1, 0.5 and 0.9 (gate G-A2).
@@ -95,16 +102,21 @@ enum PromptsArg {
     Same,
     /// Stream i sends suite prompt i, one of 16: the study's sweep up to c8, and the gates of a batch.
     Suite,
+    /// One stream, on each of five kinds of text: a whole-file edit, JSON, a quoted answer, new prose, new code.
+    Kinds,
 }
 
+/// What the passes of `decode` and of `matrix` have in common.
 #[derive(Args, Clone)]
-struct DecodeOpts {
-    /// Concurrencies to measure. Default: 1,4,8, or 4,8,16 with --prompts suite.
+struct PassOpts {
+    /// Concurrencies to measure. Default: 1,4,8; with --prompts suite 4,8,16; in the matrix 1,2,4,8,16.
     #[arg(long, value_delimiter = ',', value_name = "LIST")]
     concurrency: Option<Vec<usize>>,
-    /// Temperatures to measure (the study reports 0.6 next to the gated 0).
-    #[arg(long, value_delimiter = ',', default_value = "0", value_name = "LIST")]
-    temperatures: Vec<f64>,
+    /// K, the drafts a step may verify, each measured in every setting: 0, 1, 2, or auto for the engine's own choice.
+    /// sparkplug only. Default: what the server runs a request at that names none; in the matrix 0,1,2, and auto where
+    /// the engine chooses.
+    #[arg(long, value_delimiter = ',', value_name = "LIST")]
+    k: Vec<K>,
     /// Discarded passes per setting before the measured ones (they fill the prefix cache).
     #[arg(long, default_value_t = 1)]
     warmup_passes: usize,
@@ -119,6 +131,18 @@ struct DecodeOpts {
     /// Leave `ignore_eos` out of the requests (for a server that rejects unknown fields).
     #[arg(long)]
     no_ignore_eos: bool,
+    /// Do not scrape /metrics around each pass (no MTP acceptance, no mode tag).
+    #[arg(long)]
+    no_metrics: bool,
+}
+
+#[derive(Args, Clone)]
+struct DecodeOpts {
+    #[command(flatten)]
+    passes: PassOpts,
+    /// Temperatures to measure (the study reports 0.6 next to the gated 0).
+    #[arg(long, value_delimiter = ',', default_value = "0", value_name = "LIST")]
+    temperatures: Vec<f64>,
     /// Which prompt each stream sends.
     #[arg(long, value_enum, default_value = "same")]
     prompts: PromptsArg,
@@ -129,9 +153,6 @@ struct DecodeOpts {
     /// (the bench prompt: 5633).
     #[arg(long, value_name = "N")]
     expect_prompt_tokens: Option<u64>,
-    /// Do not scrape /metrics around each pass (no MTP acceptance, no mode tag).
-    #[arg(long)]
-    no_metrics: bool,
 }
 
 #[derive(Args)]
@@ -155,6 +176,27 @@ struct DecodeArgs {
     opts: DecodeOpts,
     #[command(flatten)]
     outputs: Outputs,
+}
+
+#[derive(Args)]
+struct MatrixArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[command(flatten)]
+    passes: PassOpts,
+    /// The result to hold it against, instead of the one built in from tools/prod_bench/matrix.json. With --concurrency or
+    /// --k, only the settings of this run are.
+    #[arg(long, value_name = "FILE.json")]
+    reference: Option<PathBuf>,
+    /// Keep this run as the reference of later ones (tools/prod_bench/matrix.json in the repository; --label names the
+    /// machine). Exits 0 whatever changed, and 4 without writing if the run did not follow the protocol.
+    #[arg(long, value_name = "FILE.json")]
+    write_reference: Option<PathBuf>,
+    /// Write the whole result as JSON: a decode result like any other.
+    #[arg(long, value_name = "FILE.json")]
+    out: Option<PathBuf>,
+    #[arg(long, value_name = "FILE.md")]
+    out_md: Option<PathBuf>,
 }
 
 /// GSM8K options; prefixed so that `suite` can take them next to the decode options.
@@ -324,11 +366,14 @@ struct DiffArgs {
 #[derive(Args)]
 struct PromptArgs {
     /// Suite prompt 0–15 instead of the bench prompt (suite prompt 2); the study had 0–7.
-    #[arg(long, conflicts_with = "needle", value_name = "N")]
+    #[arg(long, conflicts_with_all = ["needle", "kind"], value_name = "N")]
     suite: Option<usize>,
     /// Needle case 0–2 (depths 0.1, 0.5, 0.9).
-    #[arg(long, value_name = "N")]
+    #[arg(long, conflicts_with = "kind", value_name = "N")]
     needle: Option<usize>,
+    /// The prompt of a kind of text: edit, json, quote, prose or code.
+    #[arg(long, value_parser = prompts::kind, value_name = "NAME")]
+    kind: Option<&'static prompts::Kind>,
     /// Print the prompt's size and fingerprint instead of its text.
     #[arg(long)]
     info: bool,
@@ -353,8 +398,12 @@ struct MockArgs {
     first_token_ms: u64,
     #[arg(long, default_value_t = 2)]
     chunk_ms: u64,
+    /// At most 1 + K of the request.
     #[arg(long, default_value_t = 1)]
     tokens_per_chunk: u64,
+    /// The K of a request that names none: 0, 1, 2, or auto (two drafts for up to four streams, one for more).
+    #[arg(long, default_value = "2", value_name = "K")]
+    mtp_k: K,
     /// Ignore `ignore_eos`: streams stop after --natural-tokens.
     #[arg(long)]
     no_ignore_eos: bool,
@@ -444,7 +493,7 @@ fn gate_code(gates: &[Gate], gate: bool) -> u8 {
         return 0;
     }
     if gates.is_empty() {
-        log("no gate applies to these results (G-D1 and G-D2 need c1 at temperature 0 and 0.6, the batch gates --prompts suite at c4, c8 and c16)".into());
+        log("no gate applies to these results (G-D1 and G-D2 need c1 on the bench prompt at temperature 0 and 0.6, the batch gates --prompts suite at c4, c8 and c16)".into());
         return NOT_JUDGED;
     }
     if gates.iter().any(|g| g.verdict == Verdict::Fail) {
@@ -461,17 +510,14 @@ fn batches() -> Vec<usize> {
     report::G_B.map(|(_, c, _)| c).to_vec()
 }
 
-fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConfig> {
-    let prompts = match o.prompts {
-        PromptsArg::Same => PromptSet::Same,
-        PromptsArg::Suite => PromptSet::Suite,
-    };
-    let concurrency = o.concurrency.clone().unwrap_or(if prompts == PromptSet::Suite { batches() } else { vec![1, 4, 8] });
+/// The passes of `prompts` at temperature 0; `concurrency` is the command's default.
+fn pass_config(o: &PassOpts, prompts: PromptSet, concurrency: Vec<usize>, extra: Map<String, Value>) -> Result<DecodeConfig> {
+    let concurrency = o.concurrency.clone().unwrap_or(concurrency);
     if concurrency.is_empty() || concurrency.contains(&0) {
         return Err(usage("--concurrency: one or more concurrencies of at least 1"));
     }
-    if o.temperatures.is_empty() || o.temperatures.iter().any(|t| !t.is_finite() || *t < 0.0) {
-        return Err(usage("--temperatures: one or more temperatures of at least 0"));
+    if o.k.iter().enumerate().any(|(i, k)| o.k[..i].contains(k)) {
+        return Err(usage("--k: each K once"));
     }
     if o.seeds.is_empty() || o.warm_passes == 0 {
         return Err(usage("decode needs at least one warm pass and one seed"));
@@ -482,11 +528,39 @@ fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConf
     if o.seeds.len() < o.warm_passes {
         log(format!("{} warm passes on {} seeds: the seeds repeat", o.warm_passes, o.seeds.len()));
     }
+    Ok(DecodeConfig {
+        concurrency,
+        k: o.k.clone(),
+        warmup_passes: o.warmup_passes,
+        warm_passes: o.warm_passes,
+        seeds: o.seeds.clone(),
+        max_tokens: o.max_tokens,
+        ignore_eos: !o.no_ignore_eos,
+        prompts,
+        extra_body: extra,
+        scrape_metrics: !o.no_metrics,
+        ..DecodeConfig::protocol()
+    })
+}
+
+fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConfig> {
+    let (prompts, concurrency) = match o.prompts {
+        PromptsArg::Same => (PromptSet::Same, vec![1, 4, 8]),
+        PromptsArg::Suite => (PromptSet::Suite, batches()),
+        PromptsArg::Kinds => (PromptSet::Kinds, vec![1]),
+    };
+    let passes = pass_config(&o.passes, prompts, concurrency, extra)?;
+    if passes.prompts == PromptSet::Kinds && passes.concurrency != [1] {
+        return Err(usage("--prompts kinds is measured at c1 only"));
+    }
+    if o.temperatures.is_empty() || o.temperatures.iter().any(|t| !t.is_finite() || *t < 0.0) {
+        return Err(usage("--temperatures: one or more temperatures of at least 0"));
+    }
     let prompt_text = match &o.prompt_file {
         Some(f) => Some((std::fs::read_to_string(f).map_err(|e| usage(format!("--prompt-file {}: {e}", f.display())))?, format!("file:{}", f.display()))),
         None => None,
     };
-    if prompt_text.is_some() && prompts == PromptSet::Suite {
+    if prompt_text.is_some() && passes.prompts != PromptSet::Same {
         return Err(usage("--prompt-file goes with --prompts same"));
     }
     let expect_tokens = match o.expect_prompt_tokens {
@@ -494,26 +568,83 @@ fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConf
         Some(n) => ExpectTokens::Exactly(n),
         None => ExpectTokens::Protocol,
     };
-    Ok(DecodeConfig {
-        concurrency,
-        temperatures: o.temperatures.clone(),
-        warmup_passes: o.warmup_passes,
-        warm_passes: o.warm_passes,
-        seeds: o.seeds.clone(),
-        max_tokens: o.max_tokens,
-        ignore_eos: !o.no_ignore_eos,
-        prompts,
-        prompt_text,
-        expect_tokens,
-        extra_body: extra,
-        scrape_metrics: !o.no_metrics,
-    })
+    Ok(DecodeConfig { temperatures: o.temperatures.clone(), prompt_text, expect_tokens, ..passes })
+}
+
+/// Whether the server takes the K of a sweep, asked before the first request.
+fn check_k(t: &Target, cfg: &DecodeConfig) -> Result<()> {
+    if !cfg.k.is_empty() && cfg.extra_body.contains_key("x_mtp_k") {
+        return Err(usage("--extra-body names an `x_mtp_k`, and each setting asks for a K of its own (--k)"));
+    }
+    t.takes(&cfg.k).map_err(|e| usage(format!("--k: {e}")))
+}
+
+/// Runs what gives a sweep, and makes its result of it.
+fn sweep_envelope<'a>(t: &'a Target, label: &'a str, cfg: &'a DecodeConfig) -> impl Fn(&Sweep) -> Value + 'a {
+    let (started, t0) = (now_unix(), Instant::now());
+    move |sweep| report::envelope("decode", label, t.describe(), cfg.json(), sweep.json(cfg), started, t0.elapsed().as_secs_f64())
 }
 
 fn run_decode(t: &Target, label: &str, cfg: &DecodeConfig) -> Result<Value> {
-    let (started, t0) = (now_unix(), Instant::now());
-    let sweep = decode::run(t, cfg, &mut log).map_err(failure)?;
-    Ok(report::envelope("decode", label, t.describe(), cfg.json(), sweep.json(cfg), started, t0.elapsed().as_secs_f64()))
+    let envelope = sweep_envelope(t, label, cfg);
+    Ok(envelope(&decode::run(t, cfg, &mut log).map_err(failure)?))
+}
+
+/// The exit code of a difference: something worse, something not compared, or neither.
+fn diff_code(d: &Diff) -> u8 {
+    log(format!("diff: {}", d.summary));
+    if d.worse > 0 {
+        GATE_FAILED
+    } else if d.not_compared > 0 || d.compared == 0 {
+        NOT_JUDGED
+    } else {
+        0
+    }
+}
+
+fn run_matrix(a: MatrixArgs) -> Result<u8> {
+    let mut cfg = pass_config(&a.passes, PromptSet::Suite, matrix::CONCURRENCY.to_vec(), extra_body(&a.target)?)?;
+    let mut reference = a.reference.as_deref().map(matrix::load).transpose().map_err(usage)?.unwrap_or_else(matrix::built_in);
+    let t = connect(&a.target)?;
+    let whole = a.passes.concurrency.is_none() && cfg.k.is_empty();
+    if cfg.k.is_empty() {
+        cfg.k = matrix::columns(&t);
+    }
+    check_k(&t, &cfg)?;
+    matrix::check(&t, &cfg, &reference).map_err(usage)?;
+    if !whole {
+        matrix::narrow(&mut reference, &cfg);
+    }
+
+    let name = label(&a.target, &t);
+    let (e, d) = matrix::run(&t, &cfg, &reference, &sweep_envelope(&t, &name, &cfg), &mut log).map_err(failure)?;
+    let md = matrix::markdown(&reference, &e, &d);
+    if let Some(p) = &a.out {
+        write_json(p, &e)?;
+    }
+    if let Some(p) = &a.out_md {
+        write_file(p, &md)?;
+    }
+    println!("{md}");
+    let code = diff_code(&d);
+    if let Some(p) = &a.write_reference {
+        return match matrix::reference_of(&e) {
+            Ok(r) => {
+                write_file(p, &matrix::text(&r))?;
+                log(format!("{} is the reference of later runs now", p.display()));
+                Ok(0)
+            }
+            Err(why) => {
+                log(format!("{} not written, this run is no reference: {why}", p.display()));
+                Ok(NOT_JUDGED)
+            }
+        };
+    }
+    if !d.after_only.is_empty() {
+        log(format!("no reference for {}: record one with --write-reference", matrix::without_reference(&d).join(", ")));
+        return Ok(code.max(NOT_JUDGED));
+    }
+    Ok(code)
 }
 
 fn run_needle(t: &Target, label: &str, cfg: &NeedleConfig) -> Value {
@@ -600,9 +731,11 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Decode(a) => {
             let cfg = decode_config(&a.opts, extra_body(&a.target)?)?;
             let t = connect(&a.target)?;
+            check_k(&t, &cfg)?;
             let e = run_decode(&t, &label(&a.target, &t), &cfg)?;
             emit(&[e], &a.outputs)
         }
+        Command::Matrix(a) => run_matrix(a),
         Command::Gsm8k(a) => {
             let extra = extra_body(&a.target)?;
             let plan = plan_gsm8k(&a.dataset, &a.opts)?;
@@ -693,6 +826,7 @@ fn run(cli: Cli) -> Result<u8> {
             // Every input is checked before the first request, not after the decode sweep.
             let plan = a.gsm8k_dataset.as_deref().map(|ds| plan_gsm8k(ds, &a.gsm)).transpose()?;
             let t = connect(&a.target)?;
+            check_k(&t, &cfg)?;
             let name = label(&a.target, &t);
             let dir = &a.out_dir;
             let mut results = vec![];
@@ -757,27 +891,24 @@ fn run(cli: Cli) -> Result<u8> {
                 write_json(p, &d.json)?;
             }
             println!("{}", d.markdown);
-            log(format!("diff: {}", d.summary));
-            Ok(if !a.gate {
-                0
-            } else if d.worse > 0 {
-                GATE_FAILED
-            } else if d.not_compared > 0 || d.compared == 0 {
-                NOT_JUDGED
-            } else {
-                0
-            })
+            let code = diff_code(&d);
+            Ok(if a.gate { code } else { 0 })
         }
         Command::Prompt(a) => {
-            let text = match (a.suite, a.needle) {
-                (Some(i), _) if i < prompts::SUITE_PROMPTS => prompts::suite_prompt(i),
-                (Some(i), _) => return Err(usage(format!("--suite {i}: there are {} suite prompts", prompts::SUITE_PROMPTS))),
-                (None, Some(i)) if i < prompts::NEEDLE_DEPTHS.len() => prompts::needle_case(i).text,
-                (None, Some(i)) => return Err(usage(format!("--needle {i}: there are {} needle cases", prompts::NEEDLE_DEPTHS.len()))),
-                (None, None) => prompts::bench_prompt(),
+            let text = match (a.suite, a.needle, a.kind) {
+                (Some(i), ..) if i < prompts::SUITE_PROMPTS => prompts::suite_prompt(i),
+                (Some(i), ..) => return Err(usage(format!("--suite {i}: there are {} suite prompts", prompts::SUITE_PROMPTS))),
+                (_, Some(i), _) if i < prompts::NEEDLE_DEPTHS.len() => prompts::needle_case(i).text,
+                (_, Some(i), _) => return Err(usage(format!("--needle {i}: there are {} needle cases", prompts::NEEDLE_DEPTHS.len()))),
+                (.., Some(kind)) => kind.prompt().into(),
+                (None, None, None) => prompts::bench_prompt(),
             };
             if a.info {
-                println!("bytes {} · chars {} · lines {} · blake3-16 {}", text.len(), text.chars().count(), text.lines().count(), prompts::fingerprint(&text));
+                let (pin, start) = match a.kind {
+                    Some(k) => (k.blake3_16.to_string(), format!(" · with the answer begun: {:?}", k.start)),
+                    None => (prompts::fingerprint(&text), String::new()),
+                };
+                println!("bytes {} · chars {} · lines {} · blake3-16 {pin}{start}", text.len(), text.chars().count(), text.lines().count());
             } else {
                 print!("{text}");
             }
@@ -793,6 +924,7 @@ fn run(cli: Cli) -> Result<u8> {
                 first_token_ms: a.first_token_ms,
                 chunk_ms: a.chunk_ms,
                 tokens_per_chunk: a.tokens_per_chunk,
+                mtp_k: a.mtp_k,
                 honor_ignore_eos: !a.no_ignore_eos,
                 natural_tokens: a.natural_tokens,
                 max_concurrency: a.max_concurrency,
