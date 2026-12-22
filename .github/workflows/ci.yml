@@ -27,5 +27,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt && rustup default "$RUST"
-      # A hosted runner has no model: the seven tests that read its files may skip there, and no others.
+      # The tests of sparkplug-tp's `rdma` feature hold its declarations against <infiniband/verbs.h>.
+      - if: matrix.stage == 'test'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libibverbs-dev
+      # A hosted runner has no model: the tests that read released model files may skip there, and are listed.
       - run: tools/ci/ci.sh --no-model-files ${{ matrix.stage }}

@@ -23,14 +23,32 @@ need the device.
 
 - **A test that cannot run prints a line with the word `skipped`, and why, before it returns.** One that
   returns without a word counts as passed here too.
-- Seven tests read the model's files. A machine that does not have them passes `--no-model-files`: those
-  seven may then skip, and are listed. No other test may. The list is `NEED_MODEL_FILES` in
-  `cpu_suite.py`.
+- **A crate with opt-in features is tested twice**: with the workspace, then by itself with all its features
+  but `cuda`. A file or a test that needs one of them may be left out of the first run, and is judged in the
+  second. `rdma` of `sparkplug-tp` needs a C compiler and the header `<infiniband/verbs.h>`
+  (`apt install libibverbs-dev`), and no adapter.
+- Some tests read files that were released with a model: `NEED_MODEL_FILES` in `cpu_suite.py`. A machine
+  without them passes `--no-model-files`; those tests may then skip, and are listed.
+- Eight tests need what no CI machine is given: `WAIVED` in `cpu_suite.py`. They are listed in every run, and
+  run by hand ([below](#waived-tests)).
+- No other test may skip. A test that is waived or needs a file is named, never a whole file or crate.
 - The judge has its own tests, [test_cpu_suite.py](test_cpu_suite.py). The `test` stage runs them first.
+
+### Waived tests
+
+They came with the EAGLE-3 and dual-stream crates; a tree without those has none of them.
+
+| Tests | Need | Run by hand |
+|---|---|---|
+| Four in `sparkplug-eagle3/tests/real_checkpoint.rs` | the published 220 MB drafter; one also `SPARKPLUG_NEMOCHONK_DIR`, the checkpoint | `cargo test --release -p sparkplug-eagle3 --test real_checkpoint -- --ignored` |
+| One in `sparkplug-cli/tests/eagle3_graft.rs` | the same drafter | `cargo test --release -p sparkplug-cli --test eagle3_graft -- --ignored` |
+| `the_real_headers_match_when_given` | a directory with the JSON header of each published drafter file, as `<name>.header.json` | `SPARKPLUG_EAGLE3_HF_HEADERS=<dir> cargo test -p sparkplug-eagle3 the_real_headers` |
+| `ptxas_accepts_every_generated_form`, `nvcc_compiles_the_blueprint_header` | the CUDA toolkit, no device | `SPARKPLUG_CUDA_BIN=/usr/local/cuda/bin cargo test -p sparkplug-dualstream l2hint` |
 
 ## Where it runs
 
 - `.github/workflows/ci.yml` runs each stage as a job on a hosted aarch64 runner, with `--no-model-files`.
+  It has not run on GitHub yet: the repository has no remote.
 - On a Spark, where the model's files are, run it without that option. While somebody measures on the same
   machine, keep it small: `CARGO_BUILD_JOBS=2 nice tools/ci/ci.sh`.
 

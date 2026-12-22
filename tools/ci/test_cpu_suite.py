@@ -9,9 +9,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cpu_suite import NEED_MODEL_FILES, ROOT, judge  # noqa: E402
+from cpu_suite import NEED_MODEL_FILES, ROOT, WAIVED, judge, opt_in  # noqa: E402
 
 TTOK = "token_ids_equal_mistral_common_with_the_model_tokenizer"
+DRAFTER = "the_published_file_is_what_the_inventory_says"
+PTXAS = "l2hint::tests::ptxas_accepts_every_generated_form"
 
 
 def binary(name, tests, output=(), stray=()):
@@ -58,6 +60,36 @@ class Judge(unittest.TestCase):
         problems, excused, passed = judge(log, {}, NEED_MODEL_FILES)
         self.assertEqual((problems, excused, passed), (["other did not run: skipped: no file"], [f"{TTOK}: SKIPPED: no file"], 2))
         self.assertEqual(len(self.problems(log)), 2)
+
+    def test_a_waived_test_may_be_ignored_or_skip_and_is_listed(self):
+        ignored = "ignored, reads the published 220 MB drafter file"
+        skipped = "skipped: SPARKPLUG_CUDA_BIN is not set"
+        log = binary("a", {DRAFTER: ignored, PTXAS: "ok"}, [(PTXAS, skipped)])
+        self.assertEqual(judge(log, {}, WAIVED), ([], [f"{PTXAS}: {skipped}", f"{DRAFTER}: {ignored}"], 1))
+        self.assertEqual(self.problems(log), [f"{PTXAS} did not run: {skipped}", f"ignored: {DRAFTER}"])
+        # A waiver is for one test, not for the file it is in, and not for a machine that lacks the model.
+        log = binary("a", {DRAFTER: ignored, "slow": "ignored"})
+        self.assertEqual(self.problems(log, may_skip=WAIVED), ["ignored: slow"])
+        self.assertFalse(WAIVED & NEED_MODEL_FILES)
+        # Nor for a number of tests: one that is not named in the log may be any.
+        self.assertEqual(self.problems([line for line in log if "slow ..." not in line], may_skip=WAIVED), ["ignored: 2 tests"])
+
+    def test_what_a_crate_leaves_out_without_a_feature_is_judged_with_it(self):
+        gated, says = "gated", "skipped: the mock adapters, which need `--features rdma`"
+        without = binary("whole", {}) + binary(gated, {"skipped_without_the_rdma_feature": "ok"}, [("skipped_without_the_rdma_feature", says)])
+        files = {exe("whole"): "tests/whole.rs", exe(gated): "tests/gated.rs"}
+        again = {e: ["mocks", "rdma"] for e in files}
+        self.assertEqual(judge(without, files, frozenset(), again), ([], [], 1))
+        self.assertEqual(self.problems(without, files), [f"skipped_without_the_rdma_feature did not run: {says}", "tests/whole.rs runs no test"])
+        # Any other reason to skip counts there as everywhere, also another feature.
+        for line in ("skipped: no readelf", "skipped: needs `--features cuda`"):
+            log = binary(gated, {"one": "ok"}, [("one", line)])
+            self.assertEqual(judge(log, {}, frozenset(), again)[0], [f"one did not run: {line}"])
+
+    def test_the_opt_in_features_are_those_this_machine_can_test(self):
+        crate = lambda name, *features: {"id": f"path+file:///{name}#0.1.0", "name": name, "features": {f: [] for f in features}}
+        metadata = {"packages": [crate("cli", "default", "cuda"), crate("core"), crate("tp", "rdma", "default", "mocks")]}
+        self.assertEqual(opt_in(metadata), {"path+file:///tp#0.1.0": ("tp", ["mocks", "rdma"])})
 
     def test_a_test_named_after_skipping_is_not_a_skip(self):
         self.assertEqual(self.problems(binary("a", {"probe::skipped": "ok", "skipped": "ok", "src/skipped.rs - run (line 3)": "ok"})), [])
