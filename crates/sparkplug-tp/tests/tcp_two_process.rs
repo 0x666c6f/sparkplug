@@ -367,8 +367,8 @@ fn a_reduce_scatter_sends_half_the_bytes_of_an_all_reduce() {
 }
 
 /// `accept` fails while a process has no descriptor left, and the connection stays in the queue:
-/// the rendezvous goes on when one is free again. The limit is one of the process, so this time
-/// the second process is rank 0 and the test is rank 1.
+/// the rendezvous goes on when one is free again, and one is enough. The limit is one of the
+/// process, so this time the second process is rank 0 and the test is rank 1.
 #[test]
 fn a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again() {
     const TEST: &str = "a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again";
@@ -393,7 +393,7 @@ fn a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again() {
             // The other rank has connected and sent its hello by now.
             std::thread::sleep(Duration::from_millis(100));
             assert!(!leader.is_finished(), "{:?}", leader.join().unwrap());
-            drop(held);
+            drop(held.pop());
             leader.join().unwrap().unwrap()
         });
         return t.close(WAIT).unwrap();
@@ -404,6 +404,7 @@ fn a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again() {
     let mut port = [0u8; 2];
     line.read_exact(&mut port).unwrap();
     let t = TcpTransport::follower(SocketAddr::from(([127, 0, 0, 1], u16::from_le_bytes(port))), &options(1, 1)).unwrap();
-    t.close(WAIT).unwrap();
+    let closed = t.close(WAIT);
     leader.passed();
+    closed.unwrap();
 }

@@ -218,7 +218,9 @@ struct Shared {
 /// The sending side of one connection.
 struct Connection {
     peer: SocketAddr,
-    stream: TcpStream,
+    /// Shared with the receive thread, not duplicated: one descriptor per peer is all a rank
+    /// needs, and a leader that got its last one from `accept` can go on.
+    stream: Arc<TcpStream>,
     send: Mutex<SendState>,
     /// An abort frame waiting for the send lock ([`Connection::post_abort`]).
     abort_pending: AtomicBool,
@@ -238,7 +240,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Connection {
-    fn new(peer: SocketAddr, stream: TcpStream, channels: usize) -> Connection {
+    fn new(peer: SocketAddr, stream: Arc<TcpStream>, channels: usize) -> Connection {
         let state = SendState { last: vec![0; channels], broken: None, said_bye: false };
         Connection { peer, stream, send: Mutex::new(state), abort_pending: AtomicBool::new(false) }
     }
@@ -379,7 +381,7 @@ fn recv_exact(stream: &TcpStream, buf: &mut [u8], mode: RecvMode, closing: &Atom
 }
 
 /// The receive thread of the connection to `src`.
-fn receive(shared: Arc<Shared>, src: usize, stream: TcpStream, mode: RecvMode, cpu: Option<usize>) {
+fn receive(shared: Arc<Shared>, src: usize, stream: &TcpStream, mode: RecvMode, cpu: Option<usize>) {
     if let Some(cpu) = cpu {
         // Pinning is a request: on failure the thread runs where the scheduler puts it.
         let _ = pin_current_thread(cpu);
@@ -396,7 +398,7 @@ fn receive(shared: Arc<Shared>, src: usize, stream: TcpStream, mode: RecvMode, c
     };
     let end = loop {
         let mut bytes = [0u8; HEADER_BYTES];
-        if let Err(e) = recv_exact(&stream, &mut bytes, mode, &shared.closing) {
+        if let Err(e) = recv_exact(stream, &mut bytes, mode, &shared.closing) {
             break lost(e);
         }
         let header = match Header::decode(&bytes) {
@@ -413,7 +415,7 @@ fn receive(shared: Arc<Shared>, src: usize, stream: TcpStream, mode: RecvMode, c
                 if header.seq <= mailbox.flag() {
                     break End::Protocol(format!("sequence {} does not advance mailbox {channel} from {}", header.seq, mailbox.flag()));
                 }
-                if let Err(e) = mailbox.write(header.seq, len, |slot| recv_exact(&stream, slot, mode, &shared.closing)) {
+                if let Err(e) = mailbox.write(header.seq, len, |slot| recv_exact(stream, slot, mode, &shared.closing)) {
                     break lost(e);
                 }
                 shared.delivered.fetch_add(1, Relaxed);
@@ -674,15 +676,16 @@ impl TcpTransport {
         };
         for (peer, entry) in streams.into_iter().enumerate() {
             let Some((stream, addr)) = entry else { continue };
-            let reader = stream
+            stream
                 .set_nodelay(true)
                 .and_then(|()| stream.set_write_timeout(Some(options.send_timeout)))
-                .and_then(|()| stream.try_clone())
                 .map_err(|e| unavailable(format!("rank {peer} at {addr}: {e}")))?;
+            let stream = Arc::new(stream);
+            let reader = Arc::clone(&stream);
             let (shared, mode, cpu) = (Arc::clone(&shared), options.recv, options.recv_cpu);
             let thread = std::thread::Builder::new()
                 .name(format!("sparkplug-tp-rx{peer}"))
-                .spawn(move || receive(shared, peer, reader, mode, cpu))
+                .spawn(move || receive(shared, peer, &reader, mode, cpu))
                 .map_err(|e| unavailable(format!("receive thread for rank {peer}: {e}")))?;
             transport.threads.push(thread);
             transport.connections[peer] = Some(Connection::new(addr, stream, options.channels));
