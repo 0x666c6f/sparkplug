@@ -87,6 +87,9 @@ pub(super) struct Tier {
     /// Counts uses: of two restore points worth the same, the one used longer ago goes first.
     tick: u64,
     pub stats: TierStats,
+    /// Views made: each is a walk through the whole tier.
+    #[cfg(test)]
+    views: u64,
 }
 
 /// Bytes of the KV rows and indexer keys of one strip, in all layers.
@@ -122,6 +125,8 @@ impl Tier {
             inflation: 0.0,
             tick: 0,
             stats: TierStats { budget_bytes: budget, ..Default::default() },
+            #[cfg(test)]
+            views: 0,
         }))
     }
 
@@ -356,6 +361,8 @@ impl Tier {
         let grows = held.checked_sub(1).map_or(ROOT, |i| way[i]);
         // The last view will do, unless this newcomer grows from the middle of a chain of it.
         let view = plan.view.take().filter(|view| view.entry(grows).is_some()).unwrap_or_else(|| {
+            #[cfg(test)]
+            (self.views += 1);
             // A joint is a strip of the slot, so most strips are not looked up.
             View::of(tree, plan.pin, |n| tree[n].slots > 0 && (n == grows || plan.ends.contains(&n)))
         });
@@ -979,6 +986,21 @@ mod tests {
         // 256 is worth what is there, which was used longer ago.
         r.lose(&a, &[832, 25, 256]);
         assert_eq!((r.end(&a), r.end(&there), r.counts()), (256, 0, (4, 1, 2, 1, 2)));
+    }
+
+    /// A request that pushes a conversation out of its slot waits for the plan. However many restore
+    /// points go, the tier is walked through once for all of them.
+    #[test]
+    fn one_view_serves_all_a_slot_loses() {
+        let mut r = Rig::new(40, 1);
+        r.lose(&cat(&[&seq(1, 320), &seq(2, 1600)]), &[1920]);
+        assert_eq!((r.counts().0, r.tier.views), (30, 0));
+        // Eight turns, the deepest first. Each hangs from another strip, and the early ones are not
+        // gone on from the grid.
+        let a = cat(&[&seq(1, 320), &seq(3, 800)]);
+        r.lose(&a, &[1088, 130, 256, 299, 384, 640, 700, 960, 1023]);
+        assert_eq!((r.end(&a), r.tier.views), (1088, 1));
+        assert!(r.counts().2 > 5, "{:?}", r.counts());
     }
 
     /// The policy as the head of this file words it: a list of restore points, compared token by token,

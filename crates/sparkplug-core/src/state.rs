@@ -48,6 +48,8 @@ mod oracle;
 mod tier;
 mod tree;
 
+use std::time::Duration;
+
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::{Backend, Buf, BufSlice, Dev, MemClass, SpkSlotView};
 use crate::error::StateError;
@@ -180,6 +182,16 @@ pub trait StatePool: Send {
     /// completed and before it is committed.
     fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError>;
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
+    /// One bounded unit of work that can wait until the engine is idle (saving slots on the SSD
+    /// prefix cache, ADR-008). The engine calls it while no request is active and the queue is empty;
+    /// when it shuts down, it goes on until `None`.
+    ///
+    /// Returns how long the engine may wait for a request before it calls again: not at all while
+    /// there is more to do. `None` when nothing is left until the next request, which is all a pool
+    /// without such work ever says.
+    fn maintain(&mut self, _sink: &mut dyn Backend) -> Option<Duration> {
+        None
+    }
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView;
     fn stats(&self) -> PoolStats;
     /// The committed token history of a slot (observability and tests).
@@ -879,7 +891,7 @@ impl StatePool for HostStatePool {
             CheckpointKind::Anchor => ANCHOR,
         };
         let src = self.ring_entry(lease.slot, ring_entry as u32);
-        self.put(lease.slot, at, role | self.anchor_role(at), src, sink)
+        self.put(lease.slot, at, role | self.roles_at(lease, at), src, sink)
     }
 
     fn checkpoint_staging(&self) -> Dev {
