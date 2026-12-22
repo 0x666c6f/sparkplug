@@ -37,10 +37,19 @@ fn a_bundle_of_three_megabytes_is_on_disk_in_a_fifth_of_a_second() {
     assert!((3_000_000..4_000_000).contains(&bytes), "{bytes}");
     let redactor = Redactor::new().home("/home/ada").host("dgx-lab7").secret("another key of 16");
 
-    // A disk that something else keeps busy takes a second for any file. So there is a plain one beside each bundle,
-    // and what the disk needs for that is not counted. Five times, or for half a minute until one was fast enough.
+    // A disk that something else keeps busy takes a second for any file. So there is a plain one before and after each
+    // bundle, written in the same steps, and the time that the disk needs for that is not counted.
+    let plain = |bytes: &[u8]| {
+        let (begin, new) = (Instant::now(), dir.path().join("new"));
+        let mut file = File::create(&new).unwrap();
+        file.write_all(bytes).and_then(|()| file.sync_all()).unwrap();
+        std::fs::rename(new, dir.path().join("plain")).unwrap();
+        File::open(dir.path()).and_then(|d| d.sync_all()).unwrap();
+        begin.elapsed()
+    };
+    // Five times, or for half a minute until one was fast enough.
     let fast = |(bundle, plain): &(Duration, Duration)| *bundle < *plain + Duration::from_millis(200);
-    let (start, mut times) = (Instant::now(), vec![]);
+    let (start, mut before, mut times) = (Instant::now(), plain(&vec![1; bytes]), vec![]);
     while times.len() < 5 || start.elapsed() < Duration::from_secs(30) && !times.iter().any(fast) {
         let parts = parts.clone();
         let begin = Instant::now();
@@ -48,10 +57,9 @@ fn a_bundle_of_three_megabytes_is_on_disk_in_a_fifth_of_a_second() {
         let bundle = begin.elapsed();
         let written = std::fs::read(path).unwrap();
         assert_eq!(read(&written[..]).unwrap().parts().count(), 3);
-        let begin = Instant::now();
-        let mut plain = File::create(dir.path().join("plain")).unwrap();
-        plain.write_all(&written).and_then(|()| plain.sync_all()).unwrap();
-        times.push((bundle, begin.elapsed()));
+        let after = plain(&written);
+        times.push((bundle, before.max(after)));
+        before = after;
     }
     println!("{bytes} bytes, a bundle and a plain file: {times:?}");
     assert!(times.iter().any(fast), "too slow, or the machine is too busy to tell: {times:?}");
