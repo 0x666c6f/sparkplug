@@ -13,6 +13,7 @@ import itertools
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,6 +27,7 @@ TOOLS = HERE.parent
 sys.path[:0] = [str(TOOLS), str(HERE)]
 
 import batched_gsm8k as gsm8k  # noqa: E402
+import concurrency_probe as probe  # noqa: E402
 import evalkit as kit  # noqa: E402
 import needle_suite as needle  # noqa: E402
 import openai_parity as parity  # noqa: E402
@@ -891,6 +893,195 @@ class NeedleRunTest(HarnessTest):
         self.assertIn("1 of 1 prompts were partly in the prefix cache", page)
 
 
+# --- The probe ----------------------------------------------------------------------------------
+
+
+def stream_at(sent: float, text_at: list[float], tokens: int, text: str = "x", **more) -> kit.ChatStream:
+    """A finished stream with these times."""
+    stream = kit.ChatStream(sent=sent, text_at=text_at, end=text_at[-1], status=200, **more)
+    stream.chunks.add(chunk({"role": "assistant", "content": text}))
+    stream.chunks.add(chunk({}, "length"))
+    stream.chunks.add({**chunk({}), "choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": tokens}})
+    return stream
+
+
+class ProbeAggregationTest(unittest.TestCase):
+    def test_the_rates_of_a_pass(self):
+        # Two streams of 5 and 9 tokens: 12 after the first ones, between 1.0 and 3.0 s; 14 in the 3 s from 0.0 on.
+        rates = probe.rates([stream_at(0.0, [1.0, 2.0], 5), stream_at(0.5, [1.5, 2.0, 3.0], 9)])
+        self.assertEqual((rates["decode_tok_s"], rates["completion_tokens"], rates["wall_s"]), (6.0, 14, 3.0))
+        self.assertAlmostEqual(rates["tok_s_incl_ttft"], 14 / 3)
+        self.assertIsNone(probe.rates([kit.ChatStream(error="refused")])["decode_tok_s"])
+        self.assertIsNone(probe.rates([stream_at(0.0, [1.0], 1)])["decode_tok_s"], "one chunk spans no time")
+
+    def test_sixteen_streams_are_pooled(self):
+        # Stream i starts to speak after (i + 1) · 10 ms, then a chunk of two tokens every 20 ms, the last after 40 ms.
+        def one_pass(start: float) -> list[kit.ChatStream]:
+            firsts = [start + (i + 1) / 100 for i in range(16)]
+            return [stream_at(start, [t, t + 0.02, t + 0.04, t + 0.08], 8) for t in firsts]
+
+        s = probe.summarize([one_pass(0.0), one_pass(100.0)], 8)
+        self.assertEqual((s["streams"], s["finished"], s["comparable"], s["notes"]), (32, 32, True, []))
+        self.assertEqual(s["ttft_ms"]["n"], 32)
+        self.assertAlmostEqual(s["ttft_ms"]["p50"], 85)
+        self.assertAlmostEqual(s["ttft_ms"]["p95"], 154.5)
+        self.assertEqual(s["itl_ms"]["n"], 96)
+        self.assertAlmostEqual(s["itl_ms"]["p50"], 20)
+        self.assertAlmostEqual(s["itl_ms"]["p95"], 40)
+        self.assertAlmostEqual(s["itl_ms"]["p99"], 40)
+        self.assertAlmostEqual(s["tpot_ms"]["p50"], 80 / 7)
+        self.assertAlmostEqual(s["stream_tok_s"]["p50"], 87.5)
+        self.assertEqual(s["tokens_per_chunk"], 2)
+        # 16 · 7 tokens between the first chunk at 10 ms and the last at 240 ms.
+        for mean, expected in ((s["decode_tok_s"], 112 / 0.23), (s["tok_s_incl_ttft"], 128 / 0.24)):
+            self.assertAlmostEqual(mean["mean"], expected, places=3)
+            self.assertAlmostEqual(mean["sd"], 0, places=3)
+
+    def test_streams_that_did_other_work_are_not_compared(self):
+        full, short = stream_at(0.0, [1.0, 2.0], 8), stream_at(0.0, [1.0, 2.0], 3)
+        refused, broken = kit.ChatStream(status=429, error="HTTP 429"), kit.ChatStream(status=200, error="cut")
+        for streams, note in (
+            ([full, short], "1 of 2 streams ended before 8 tokens"),
+            ([full, refused], "1 of 2 streams were refused with 429"),
+            ([full, broken], "1 of 2 streams failed: cut"),
+        ):
+            s = probe.summarize([streams], 8)
+            self.assertEqual((s["comparable"], s["notes"]), (False, [note]))
+        self.assertEqual(probe.judge_streams(2, probe.summarize([[full, broken]], 8)).verdict, kit.FAIL)
+        self.assertEqual(probe.judge_streams(2, probe.summarize([[full, refused]], 8)).verdict, kit.UNJUDGED)
+        self.assertEqual(probe.judge_streams(2, probe.summarize([[full, short]], 8)).verdict, kit.PASS)
+        full.chunks.problem("odd")
+        self.assertEqual(probe.judge_streams(1, probe.summarize([[full]], 8)).verdict, kit.FAIL)
+
+    def test_a_failure_in_the_warm_up_is_not_discarded(self):
+        full, broken = stream_at(0.0, [1.0, 2.0], 8), kit.ChatStream(status=500, error="HTTP 500")
+        target = kit.Target(kit.Client("http://127.0.0.1:9", timeout=5), {"id": "m"})
+        config = {"nonce": 1, "prompt_tokens": 100, "max_tokens": 8, "passes": 1, "aborts": False}
+        passes = [[full, broken], [full, full]]
+        with mock.patch.object(probe, "run_pass", side_effect=passes), mock.patch.object(kit, "log"):
+            summary = probe.probe(target, 2, config)["summary"]
+        self.assertEqual((summary["finished"], summary["comparable"], summary["ttft_ms"]["n"]), (2, True, 2))
+        gate = probe.judge_streams(2, summary)
+        self.assertEqual((gate.verdict, gate.reason), (kit.FAIL, "warm-up, stream 1: HTTP 500"))
+
+    def test_the_verdict_on_hanging_up(self):
+        fine = {
+            "left_mid_stream": 1, "left_before_first_token": 1, "stayed": 2, "stayed_finished": 2, "refused": 0,
+            "failed": [], "text_changed": [], "has_health": True, "drained_s": 0.1, "after_refused": 0,
+            "after_failed": [],
+        }
+        for expected, reason, changed in (
+            (kit.PASS, None, {}),
+            (kit.PASS, None, {"has_health": False, "drained_s": None}),
+            (kit.FAIL, "slots still taken", {"drained_s": None}),
+            (kit.FAIL, "stream 0: cut", {"stayed_finished": 1, "failed": ["stream 0: cut"]}),
+            (kit.FAIL, "the text of streams [2] changed", {"text_changed": [2]}),
+            (kit.FAIL, "next round, stream 1: cut", {"after_failed": ["stream 1: cut"]}),
+            (kit.UNJUDGED, "429", {"after_refused": 1}),
+            (kit.UNJUDGED, "no client got to hang up", {"left_mid_stream": 0, "left_before_first_token": 0}),
+        ):
+            gate = probe.judge_aborts(4, {**fine, **changed}, same_text_promised=True)
+            self.assertEqual(gate.verdict, expected, gate)
+            self.assertIn(reason or "", gate.reason or "")
+        others = probe.judge_aborts(4, {**fine, "text_changed": [2]}, same_text_promised=False)
+        self.assertEqual(others.verdict, kit.PASS, "only sparkplug promises that a stream's text is its own")
+
+    def test_an_error_before_a_client_could_hang_up_counts_too(self):
+        fine, left = stream_at(0.0, [1.0, 2.0], 8), kit.ChatStream(status=200, left=True)
+        target = kit.Target(kit.Client("http://127.0.0.1:9", timeout=5), {"id": "m"})
+        for status, expected, reason in ((500, kit.FAIL, "stream 1: HTTP 500"), (429, kit.UNJUDGED, "429")):
+            unlucky = kit.ChatStream(status=status, error=f"HTTP {status}")
+            with mock.patch.object(probe, "run_pass", side_effect=[[fine, unlucky, fine, left], [fine] * 4]):
+                aborts = probe.disturb(target, [fine] * 4, ["a"] * 4, ["b"] * 4, {})
+            gate = probe.judge_aborts(4, aborts, same_text_promised=True)
+            self.assertEqual((gate.verdict, gate.value), (expected, "1 left, 2 of 2 others finished"))
+            self.assertIn(reason, gate.reason)
+
+    def test_no_two_streams_of_a_run_send_the_same_beginning(self):
+        prompts = [
+            probe.prompt(123, level, number, stream, 512)
+            for level in (1, 4, 8, 16) for number in range(5) for stream in range(level)
+        ]
+        self.assertEqual(len({text[:24] for text in prompts}), len(prompts))
+        rows = [set(probe.prompt(123, 8, 1, stream, 512).split("\n")[1:-1]) for stream in range(8)]
+        self.assertTrue(all(rows[i] - rows[j] for i in range(8) for j in range(8) if i != j), "nor the same rows")
+
+    def test_a_pass_starts_all_its_streams_together(self):
+        arrived = []
+
+        def stream_chat(_client, _body, ready, _leave_after) -> kit.ChatStream:
+            arrived.append(ready())
+            return kit.ChatStream()
+
+        target = kit.Target(kit.Client("http://127.0.0.1:9"), {"id": "m"})
+        with mock.patch.object(kit, "stream_chat", stream_chat):
+            probe.run_pass(target, ["a", "b", "c"], {"max_tokens": 1, "ignore_eos": True})
+        self.assertEqual(sorted(arrived), [0, 1, 2], "each waits at one barrier for the last")
+
+
+class ProbeRunTest(HarnessTest):
+    def run_probe(self, server: MockServer, *args) -> int:
+        code = self.run_tool(probe, "--url", server.url, "--out-dir", self.scratch / "out", "--overwrite", *args)
+        self.levels = {level["concurrency"]: level for level in self.report("probe")["results"]["levels"]}
+        self.verdicts = {gate["id"]: gate["verdict"] for gate in self.report("probe")["gates"]}
+        return code
+
+    def test_sixteen_at_once(self):
+        with MockServer(max_concurrency=16, gather=16) as server:
+            code = self.run_probe(server, "--levels", 16, "--passes", 2, "--max-tokens", 32, "--no-aborts", "--gate")
+            self.assertEqual((code, server.peak), (kit.OK, 16), self.err)
+            body = server.seen[0]
+        self.assertEqual({key: body[key] for key in body if key != "messages"}, {
+            "model": "mock", "temperature": 0.0, "max_tokens": 32, "ignore_eos": True, "stream": True,
+            "stream_options": {"include_usage": True},
+        })
+        summary, passes = self.levels[16]["summary"], self.levels[16]["passes"]
+        self.assertEqual((summary["finished"], summary["comparable"]), (32, True))
+        self.assertEqual((len(passes), [len(one["streams"]) for one in passes]), (2, [16, 16]))
+        chunks = [len(stream["chunk_offsets_ms"]) for one in passes for stream in one["streams"]]
+        self.assertEqual((summary["ttft_ms"]["n"], summary["itl_ms"]["n"]), (32, sum(chunks) - 32))
+        self.assertAlmostEqual(summary["tokens_per_chunk"], 32 * 32 / sum(chunks))
+        self.assertGreater(summary["mean_batch"], 1)
+        self.assertEqual(self.verdicts, {"streams@c16": kit.PASS})
+        self.assertRegex(self.out, r"\| 16 \| [\d,.]+ ± [\d.]+ \|")
+
+    def test_all_levels_with_clients_that_hang_up(self):
+        with MockServer(step_s=0.001) as server:
+            code = self.run_probe(server, "--passes", 1, "--max-tokens", 200, "--gate")
+            cancelled = server.counters["cancelled"]
+        self.assertEqual(code, kit.OK, self.err)
+        self.assertEqual(list(self.levels), [1, 4, 8, 16])
+        aborts = [level["aborts"] for level in self.levels.values()]
+        left = [(a["left_mid_stream"], a["left_before_first_token"], a["stayed"]) for a in aborts]
+        self.assertEqual(left, [(1, 0, 0), (1, 1, 2), (2, 2, 4), (4, 4, 8)])
+        self.assertEqual(cancelled, 15, "the server noticed every one of them")
+        self.assertIn("c16: the server runs 8 streams at once", self.out)
+
+    def test_a_server_that_does_not_get_over_it(self):
+        for fault, reason in (
+            ("leaks_slots", "slots still taken"),
+            ("abort_breaks_others", "the connection closed before the reply ended"),
+            ("abort_breaks_later", "next round, stream 0: "),
+            ("abort_changes_text", "the text of streams [0, 2] changed"),
+        ):
+            with (self.subTest(fault), mock.patch.object(probe, "DRAIN_TIMEOUT", 0.3),
+                  MockServer(step_s=0.001, max_concurrency=16, faults=[fault]) as server):
+                code = self.run_probe(server, "--levels", 4, "--passes", 1, "--max-tokens", 200)
+                self.assertEqual(code, kit.GATE_FAILED)
+                self.assertEqual(self.verdicts, {"streams@c4": kit.PASS, "aborts@c4": kit.FAIL})
+                self.assertIn(reason, self.out)
+
+    def test_streams_that_break_and_requests_that_are_refused(self):
+        with MockServer(faults=["cut_streams"]) as server:
+            self.assertEqual(self.run_probe(server, "--levels", 2, "--passes", 1, "--no-aborts"), kit.GATE_FAILED)
+            self.assertIn("2 of 2 streams failed", self.out)
+        with MockServer(refuse=5) as server:
+            args = ("--levels", 4, "--passes", 1, "--max-tokens", 16, "--no-aborts", "--gate")
+            self.assertEqual(self.run_probe(server, *args), kit.NOT_JUDGED)
+            self.assertIn("1 of 4 streams were refused with 429", self.out)
+            self.assertIn("for 4 at once, start sparkplug with --queue-capacity 4", self.out)
+
+
 # --- Conformance --------------------------------------------------------------------------------
 
 # What each fault must be caught by, at least. Every check is here, so every check is known to be able to fail.
@@ -1085,6 +1276,63 @@ class ParityTest(HarnessTest):
         self.assertEqual(self.run_tool(parity, "--only", "nothing.*"), kit.USAGE)
         self.assertEqual(self.run_tool(parity, "--list"), kit.OK)
         self.assertEqual(self.out.count("\n"), 2 + len(parity.CHECKS))
+
+
+# --- As processes -------------------------------------------------------------------------------
+
+
+class ProcessTest(HarnessTest):
+    """The tools as a user starts them: isolated from the environment, and with warnings as errors."""
+
+    SCRIPTS = ("openai_parity.py", "batched_gsm8k.py", "needle_suite.py", "concurrency_probe.py")
+
+    def start(self, script: str, *args) -> subprocess.Popen:
+        command = [sys.executable, "-I", "-W", "error", str(TOOLS / script), *map(str, args)]
+        env = {k: v for k, v in os.environ.items() if k != "SPARKPLUG_API_KEY"}
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=self.scratch,
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_help_and_usage_errors(self):
+        for process in [self.start(script, "--help") for script in self.SCRIPTS]:
+            out, err = process.communicate(timeout=60)
+            self.assertEqual((process.returncode, err), (kit.OK, ""))
+            self.assertIn("--out-dir", out)
+        for process in (
+            self.start("batched_gsm8k.py"), self.start("needle_suite.py", "--depths", "120"),
+            self.start("concurrency_probe.py", "--levels", "0"), self.start("openai_parity.py", "--extra-body", "[1]"),
+        ):
+            _, err = process.communicate(timeout=60)
+            self.assertEqual(process.returncode, kit.USAGE)
+            self.assertIn("error:", err)
+
+    def test_a_server_that_is_not_there(self):
+        with socket.create_server(("127.0.0.1", 0)) as unused:
+            url = f"http://127.0.0.1:{unused.getsockname()[1]}"
+        dataset = self.write("test.jsonl", {"question": "?", "gold": "1"})
+        extra = {"batched_gsm8k.py": ("--dataset", dataset, "--limit", 1)}
+        for process in [self.start(script, "--url", url, *extra.get(script, ())) for script in self.SCRIPTS]:
+            out, err = process.communicate(timeout=60)
+            self.assertEqual((process.returncode, out), (kit.RUN_FAILED, ""))
+            self.assertIn("Connection refused", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_a_dry_run_against_the_mock_as_a_process(self):
+        server = self.start("tests/mock_openai.py", "--port", 0, "--step-ms", 0.1)
+        url = server.stdout.readline().strip()
+        runs = (
+            ("openai_parity.py", "--only", "chat.*"), ("needle_suite.py", "--contexts", "4k"),
+            ("concurrency_probe.py", "--levels", "1,2", "--passes", "1", "--max-tokens", "64", "--no-aborts"),
+        )
+        for process in [self.start(script, "--url", url, "--gate", *args) for script, *args in runs]:
+            out, err = process.communicate(timeout=60)
+            self.assertEqual(process.returncode, kit.OK, err)
+            self.assertTrue(out.startswith("# sparkplug-mock: "))
+        server.kill()
+        server.communicate(timeout=60)
 
 
 if __name__ == "__main__":
