@@ -98,8 +98,9 @@ possible.
   Context up to 524,288 tokens, 131,072 by default.
   → [ADR-006](docs/ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)
 - **Multi-slot continuous batching with a B = 1 fast path.** Up to `--max-concurrency` requests
-  (default 8, 1 … 16) decode together, one slot each, through per-batch-size CUDA graphs (B = 1, 2, 4, 8);
-  MTP runs for B ≤ 2 and is switched off above; concurrent slots share one 64-token prefix cache. A lone
+  (default 8, 1 … 16) decode together, one slot each: up to 8 slots share one step program, captured as a
+  CUDA graph per batch size, with K = 2 drafts a slot for up to three slots and one draft for more.
+  Concurrent slots share one 64-token prefix cache. A lone
   request runs the dedicated full-step graph with K = 2, so the c1 number pays nothing for batching.
   → [ADR-003](docs/ADRs/ADR-003-strict-c1-v1-fifo.md) (revised)
 - **Telemetry on by default, from M0.** µs span records in a lock-free ring off the hot path, exact

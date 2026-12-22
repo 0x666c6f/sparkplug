@@ -683,8 +683,9 @@ cold-start win.
    File offset and virtual address are now congruent modulo 2 MiB, which is the precondition for PMD
    mappings of large page-cache folios.
 3. Verify the index region: `index_blake3` over `[4096, payload_offset)` (37.7 MB in the reference
-   artifact), then parse the tables. Payload checksums are **not** verified on the serving path
-   (`sparkplug convert --verify` and `serve --verify-payload` do it).
+   artifact), then parse the tables. The checksums of the payload *in the file* are **not** verified on
+   the serving path (`sparkplug convert --verify` and `serve --verify-payload` do it); the copies tier C
+   makes of it in device memory are (§7.6, "Tier C as built").
 4. Advise: `madvise(MADV_HUGEPAGE)` and `MADV_DONTDUMP` on the payload; `posix_fadvise(POSIX_FADV_WILLNEED)`
    on each payload section, hot sections first. Spark A shows file-backed huge pages in use
    (`FileHugePages: 694,272 kB`) and THP in `madvise` mode `[MEASURED: /proc/meminfo, /sys/kernel/mm/transparent_hugepage/enabled]`;
@@ -739,7 +740,11 @@ changes in this section:
 - **Tier C as built**: page-cache population and `cudaMalloc` run side by side, then a streaming kernel
   copies from the device-readable mapping into device memory (0.31 s for 31.8 GB, where `cudaMemcpy`
   took 1.8–5.5 s). The mapping stays for the metadata the CPU reads, and the file stays in the page
-  cache unless the loader is asked to drop it (`OpenOptions::drop_page_cache`).
+  cache unless the loader is asked to drop it (`OpenOptions::drop_page_cache`). Since M2 every tensor's
+  copy is read back by a kernel that computes its CRC32C (`spk_rt_crc32c`) and held against the
+  artifact's: a section with a damaged tensor is copied once more, with a warning, and the load fails if
+  it is damaged again. Nothing after the load would notice, because a model on damaged weights still
+  answers, with other tokens. It takes 0.16 s for the 666 tensors `[MEASURED: check_s, three starts]`.
 - **Huge pages (§7.4 step 4)**: ext4 on this kernel does map the file with 2 MiB entries when it was
   read in through the `MADV_HUGEPAGE` mapping (31.70 GB of `FilePmdMapped`); a file read or written
   through `read()`/`write()` sits in small folios and loads several times slower until its cache is

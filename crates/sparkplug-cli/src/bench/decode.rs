@@ -77,14 +77,14 @@ fn local(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
     extra.insert(
         "cold_start".into(),
         json!({"ready_s": m.ready_s, "residency": l.residency, "map_s": l.map_s, "populate_s": l.populate_s, "register_s": l.register_s,
-               "alloc_s": l.alloc_s, "copy_s": l.copy_s, "weights_s": l.total_s, "pmd_mapped_bytes": pmd, "payload_bytes": payload,
+               "alloc_s": l.alloc_s, "copy_s": l.copy_s, "check_s": l.check_s, "weights_s": l.total_s, "pmd_mapped_bytes": pmd, "payload_bytes": payload,
                "timeline": m.startup.to_json()}),
     );
     extra.insert("mtp".into(), json!({"drafted": drafted, "accepted": accepted, "acceptance_by_position": [rate(0), rate(1)]}));
     // The router's route and row counters are not exported by this build.
     extra.insert("mean_active_k".into(), Value::Null);
     let notes = vec![format!(
-        "cold start: ready in {:.3} s · residency {} · map {:.3} s · populate {:.3} s · register {:.3} s · alloc {:.3} s · copy {:.3} s · weights {:.3} s · {:.3} of {:.3} GiB in 2 MiB pages",
+        "cold start: ready in {:.3} s · residency {} · map {:.3} s · populate {:.3} s · register {:.3} s · alloc {:.3} s · copy {:.3} s · check {:.3} s · weights {:.3} s · {:.3} of {:.3} GiB in 2 MiB pages",
         m.ready_s,
         l.residency,
         l.map_s,
@@ -92,6 +92,7 @@ fn local(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
         l.register_s,
         l.alloc_s,
         l.copy_s,
+        l.check_s,
         l.total_s,
         pmd as f64 / (1u64 << 30) as f64,
         payload as f64 / (1u64 << 30) as f64

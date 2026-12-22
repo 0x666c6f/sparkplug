@@ -196,6 +196,10 @@ impl Backend for LeverSink<'_> {
         self.flush()?;
         self.inner.stream_copy(dst, src, bytes)
     }
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        self.flush()?;
+        self.inner.crc32c(dev, bytes)
+    }
 }
 
 #[cfg(test)]

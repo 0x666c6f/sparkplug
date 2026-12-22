@@ -39,8 +39,9 @@ pub const SPK_MAX_BATCH: u32 = 16;
 /// `r / E`, whose control block and slot record are elements `r / E` of the arrays at `ctl` and
 /// `slot`. `entry_rows` = 0 — a program of one entry — is every row of the one block and record.
 pub const SPK_MAX_ENTRIES: u32 = 8;
-/// MTP runs (K > 0) only while the batch has at most this many slots; above it K = 0.
-pub const SPK_MTP_MAX_BATCH: u32 = 2;
+/// The most entries of a step program that drafts at the requests' K. In a larger one the rows of a
+/// second draft cost more than its tokens bring (ADR-003), and every entry gets one draft.
+pub const SPK_FULL_K_ENTRIES: u32 = 3;
 /// Size of the pinned host staging buffer for zero-jitter token / output readback.
 pub const SPK_STAGING_BYTES: u64 = 16 << 20;
 
@@ -409,7 +410,7 @@ pub struct SpkBatchView {
     pub batch_size: u32,
     /// B of the captured graph that runs the step: 1, 2, 4 or 8 (B > 8 runs as several launches).
     pub graph_batch: u32,
-    /// K for every slot of the step: 0 when `batch_size > SPK_MTP_MAX_BATCH`.
+    /// K for every slot of the step: at most 1 when `batch_size > SPK_FULL_K_ENTRIES`.
     pub k_drafts: u32,
     pub flags: u32,
     pub slot_ids: [u32; 16],
@@ -1381,6 +1382,13 @@ pub trait Backend: Send {
         let _ = (dst, src, bytes);
         Ok(None)
     }
+    /// CRC32C of the `bytes` bytes of backend memory at `dev`, 16-byte aligned, as a kernel reads
+    /// them: the loader holds its copies against the artifact's checksums. `None` when the backend
+    /// has no such kernel.
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        let _ = (dev, bytes);
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -1425,7 +1433,7 @@ mod tests {
         assert_eq!(u64::from_le_bytes(b[96..104].try_into().unwrap()), 0x3000);
         assert_eq!(SpkBatchView::from_bytes(&b), v);
         assert_eq!(SPK_STAGING_BYTES, 16 * 1024 * 1024);
-        const { assert!(SPK_MTP_MAX_BATCH < SPK_MAX_BATCH) };
+        const { assert!(SPK_FULL_K_ENTRIES < SPK_MAX_ENTRIES && SPK_MAX_ENTRIES < SPK_MAX_BATCH) };
     }
 
     #[test]

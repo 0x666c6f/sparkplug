@@ -55,6 +55,9 @@ pub struct RigOptions {
     pub fork_threshold: f32,
     /// `EngineConfig::step_batch`: the most slots one step program advances.
     pub step_batch: u32,
+    /// `EngineConfig::full_k_batch`: the most slots of a program that makes `default_k` drafts
+    /// for each; every one here, so that a test decides K by itself.
+    pub full_k_batch: u32,
     /// `EngineConfig::dual_stream`, and where the backend logs its lanes (`log_lanes`).
     pub dual_stream: bool,
     pub lanes: Option<LaneLog>,
@@ -81,6 +84,7 @@ impl Default for RigOptions {
             anchor_interval: 4_096,
             fork_threshold: 0.5,
             step_batch: EngineConfig::default().step_batch,
+            full_k_batch: 8,
             dual_stream: EngineConfig::default().dual_stream,
             lanes: None,
         }
@@ -134,6 +138,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         head: o.head,
         precapture: o.precapture,
         step_batch: o.step_batch,
+        full_k_batch: o.full_k_batch,
         dual_stream: o.dual_stream,
         ..Default::default()
     };

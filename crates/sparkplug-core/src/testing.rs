@@ -292,6 +292,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
         self.inner.stream_copy(dst, src, bytes)
     }
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        self.inner.crc32c(dev, bytes)
+    }
 }
 
 /// A state pool shared between the engine and the test.

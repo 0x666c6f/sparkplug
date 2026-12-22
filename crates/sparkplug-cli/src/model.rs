@@ -277,7 +277,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     st.add("verify", args_s + load.verify_s);
     st.add("context", context_s);
     st.add("map", load.map_s - load.verify_s + load.populate_s);
-    st.add("register", load.register_s + load.alloc_s + load.copy_s + load.prefault_s + load.mlock_s);
+    st.add("register", load.register_s + load.alloc_s + load.copy_s + load.check_s + load.prefault_s + load.mlock_s);
     st.add("tokenizer", tokenizer_s);
     st.verify_payload_s = load.verify_payload_s;
     let store = Arc::new(store);
@@ -290,6 +290,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         register_s = load.register_s,
         alloc_s = load.alloc_s,
         copy_s = load.copy_s,
+        check_s = load.check_s,
         "artifact loaded"
     );
     let t = Instant::now();
@@ -336,6 +337,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     cfg.head.draft_screen = !e.no_draft_screen;
     cfg.dual_stream = !e.no_dual_stream;
     cfg.step_batch = e.step_batch;
+    cfg.full_k_batch = e.mtp_full_batch;
     cfg.head.audit_every = e.head_audit;
     cfg.precapture = match e.precapture {
         crate::cli::PrecaptureArg::Default => sparkplug_core::engine::Precapture::Default,

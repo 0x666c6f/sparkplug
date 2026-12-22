@@ -58,6 +58,8 @@ struct Runner {
     /// The most entries of a step program: `EngineConfig::step_batch`, within what the backend
     /// runs and what can be active.
     step_batch: usize,
+    /// `EngineConfig::full_k_batch`.
+    full_k: usize,
     /// The requests whose step control blocks and slot records are in control memory, by entry.
     residents: Vec<Option<RequestId>>,
     /// `DeviceCaps::in_graph_stochastic` of the backend.
@@ -350,6 +352,7 @@ impl Runner {
             lossy: cfg.is_lossy(),
             kv_per_pos: geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64,
             step_batch: entries as usize,
+            full_k: cfg.full_k_batch as usize,
             residents: vec![None; entries as usize],
             cfg,
             backend,
@@ -630,7 +633,7 @@ impl Runner {
         }
         let t0 = Instant::now();
         let batch = decoding.len() as u32;
-        let plans = plan_steps(&decoding, self.step_batch);
+        let plans = plan_steps(&decoding, self.step_batch, self.full_k);
         for plan in &plans {
             let mut run: SmallVec<[&mut Active; 8]> = active.iter_mut().filter(|a| plan.ids.contains(&a.q.id)).collect();
             let outcomes = match self.decode_step(sh, &mut run, plan, batch) {

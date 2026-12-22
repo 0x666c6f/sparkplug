@@ -6,9 +6,9 @@
 #![cfg(feature = "cuda")]
 
 use sparkplug_core::backend::*;
-use sparkplug_core::geometry::GdpGeom;
+use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
 use sparkplug_core::layouts::{int4_stride, mxfp8_stride};
-use sparkplug_core::numerics::{f32_to_bf16_bytes, f32_to_f16_bytes};
+use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes, f32_to_f16_bytes};
 use sparkplug_core::weights::TensorFormat;
 use sparkplug_cuda::levers::l1_draft_screen::q2_weights;
 use sparkplug_cuda::CudaBackend;
@@ -163,6 +163,67 @@ fn bf16_rows_have_their_bits_alone() {
     rows_have_their_bits_alone(TensorFormat::RawBf16, &[(512, 3072)], &[(SPK_EPI_F32, "f32"), (SPK_EPI_NONE, "bf16")]);
 }
 
+/// K05: logits, routes and weights of every row of a batch are those of the row alone, and each
+/// entry's control block counts its own rows' routes.
+#[test]
+fn the_router_of_a_batch_gives_a_row_its_own_routes() {
+    const E: usize = 512;
+    const D: usize = 3072;
+    const K: usize = 10;
+    let mut b = CudaBackend::new().unwrap();
+    let gate: Vec<f32> = (0..E * D).map(|i| 0.05 * noise(i + 3)).collect();
+    let bias: Vec<u8> = (0..E).flat_map(|i| (0.02 * noise(i * 7)).to_le_bytes()).collect();
+    let x = activations(D, 11);
+    let dev = put(&mut b, &f32_to_bf16_bytes(&gate), MemClass::Scratch);
+    let gate = SpkWeight { dev, format: TensorFormat::RawBf16 as u16 as u32, n: E as u32, k: D as u32, ..Default::default() };
+    let (bias, x_dev) = (put(&mut b, &bias, MemClass::Scratch), put(&mut b, &x, MemClass::Scratch));
+    let mut route = |first: usize, rows: usize, entry_rows: usize| {
+        let mut zeros = |bytes: usize| put(&mut b, &vec![0u8; bytes], MemClass::Scratch);
+        let a = SpkRouterArgs {
+            gate,
+            bias,
+            x: x_dev + (first * D * 2) as u64,
+            logits: zeros(rows * E * 4),
+            ids: zeros(rows * K * 4),
+            weights: zeros(rows * K * 4),
+            groups: zeros(GroupsLayout::new(E as u32, rows as u32, K as u32).bytes() as usize),
+            ctl: zeros(MAX_ROWS * SpkStepCtl::BYTES),
+            routed_scale: 2.5,
+            cum_mass: 0.9,
+            top_k: K as u32,
+            min_k: 6,
+            prune: 1,
+            rows: rows as u32,
+            row_sel: SPK_ROWS_ALL,
+            group_width: 16,
+            entry_rows: entry_rows as u32,
+            ..Default::default()
+        };
+        b.launch(&KernelCall::RouterTopk(&a)).unwrap();
+        b.sync().unwrap();
+        let ctl = read(&mut b, a.ctl, MAX_ROWS * SpkStepCtl::BYTES);
+        let counts: Vec<u32> = ctl.chunks_exact(SpkStepCtl::BYTES).map(|c| SpkStepCtl::from_bytes(c).active_routes).collect();
+        (read(&mut b, a.logits, rows * E * 4), read(&mut b, a.ids, rows * K * 4), read(&mut b, a.weights, rows * K * 4), counts)
+    };
+    let alone: Vec<_> = (0..MAX_ROWS).map(|m| route(m, 1, 0)).collect();
+    for (rows, entry_rows) in [(2, 1), (6, 3), (8, 1), (9, 3), (12, 2), (15, 3), (24, 3), (24, 1)] {
+        // Entries are as many as the control blocks above hold; a step program has at most eight.
+        let first = rows * 5 % (MAX_ROWS - rows + 1);
+        let (logits, ids, weights, counts) = route(first, rows, entry_rows);
+        for r in 0..rows {
+            let (l, i, w, _) = &alone[first + r];
+            let what = format!("row {} in a batch of {rows}", first + r);
+            same_f32(&logits[r * E * 4..(r + 1) * E * 4], l, &format!("{what}: logits"));
+            assert!(ids[r * K * 4..(r + 1) * K * 4] == i[..], "{what}: routes");
+            same_f32(&weights[r * K * 4..(r + 1) * K * 4], w, &format!("{what}: weights"));
+        }
+        for (e, &count) in counts.iter().enumerate() {
+            let own: u32 = (e * entry_rows..(e + 1) * entry_rows).filter(|&r| r < rows).map(|r| alone[first + r].3[0]).sum();
+            assert_eq!(count, own, "routes counted for entry {e} of a batch of {rows}");
+        }
+    }
+}
+
 // ---- the per-entry families: a batched call is the calls of its entries --------------------------------
 
 /// `n` pseudo-random bytes.
@@ -261,6 +322,113 @@ fn the_mixer_step_of_a_batch_is_its_entries_steps() {
             assert!(got[0].1 == got[1].1, "{what}: rings");
             assert!(got[0].0.chunks_exact(2).any(|v| v != [0, 0]) && got[0].1 != before[..entries * ring_bytes], "{what}: nothing written");
         }
+    }
+}
+
+/// K11 and K12 over several slots, each with its own KV rows, indexer keys and position: slots that
+/// see fewer positions than the top-k, just as many, and all their capacity. KV rows, keys, the
+/// selection and the attention are, bit for bit, what one call per slot leaves.
+#[test]
+fn the_attention_of_a_batch_is_its_entries_attentions() {
+    const QH: usize = 16;
+    const HD: usize = 256;
+    const IH: usize = 4;
+    const IDIM: usize = 128;
+    const TOPK: usize = 2048;
+    const D: usize = 3072;
+    const CAPACITY: usize = 2600;
+    const POSITIONS: [u64; 8] = [2300, 37, 2046, 2597, 2100, 0, 2590, 2048];
+    let mut b = CudaBackend::new().unwrap();
+    let bf = |b: &mut CudaBackend, n: usize, seed: usize, s: f32, bias: f32| {
+        put(b, &f32_to_bf16_bytes(&(0..n).map(|i| bias + s * noise(i + seed)).collect::<Vec<_>>()), MemClass::Scratch)
+    };
+    // What the slots hold before the step: random codes (no NaN) under small scales.
+    let (kvb, ikb) = (kv_row_bytes(HD as u32) as usize, index_key_bytes(IDIM as u32) as usize);
+    let records = |bytes: usize, codes: usize, seed: u64| -> Vec<u8> {
+        let mut v = random(8 * CAPACITY * bytes, seed);
+        for rec in v.chunks_exact_mut(bytes) {
+            rec[..codes].iter_mut().filter(|c| **c & 0x7F == 0x7F).for_each(|c| *c ^= 1);
+            rec[codes..].chunks_exact_mut(4).for_each(|s| s.copy_from_slice(&0.0078125f32.to_le_bytes()));
+        }
+        v
+    };
+    let (kv, keys) = (records(kvb, 2 * HD, 21), records(ikb, IDIM, 22));
+    let wk_wp = bf(&mut b, (IDIM + IH) * D, 5, 0.1, 0.0);
+    let parts_floats = smqa_parts_floats(MAX_ROWS as u32, (TOPK / 32) as u32, QH as u32, HD as u32) as u32;
+    let base = SpkDsaIndexArgs {
+        qkv: bf(&mut b, MAX_ROWS * (QH + 2) * HD, 1, 2.0, 0.0),
+        x: bf(&mut b, MAX_ROWS * D, 2, 1.0, 0.0),
+        q_idx: bf(&mut b, MAX_ROWS * IH * IDIM, 3, 1.0, 0.0),
+        wk_wp: SpkWeight { dev: wk_wp, format: TensorFormat::RawBf16 as u16 as u32, n: (IDIM + IH) as u32, k: D as u32, ..Default::default() },
+        q_norm: bf(&mut b, 2 * D, 7, 0.1, 0.5),
+        k_norm: bf(&mut b, 2 * IDIM, 8, 0.1, 0.5),
+        topk: TOPK as u32,
+        from_ctl: 1,
+        q_heads: QH as u32,
+        head_dim: HD as u32,
+        idx_heads: IH as u32,
+        idx_dim: IDIM as u32,
+        scores: put(&mut b, &vec![0u8; MAX_ROWS * CAPACITY * 4], MemClass::Scratch),
+        scores_stride: CAPACITY as u32,
+        scores_rows: MAX_ROWS as u32,
+        ..Default::default()
+    };
+    let parts = put(&mut b, &vec![0u8; parts_floats as usize * 4], MemClass::Scratch);
+    for (entries, rows, start_position) in [(2usize, 3usize, 0u64), (3, 2, 0), (8, 3, 0), (8, 1, 0), (5, 1, 1)] {
+        let n = entries * rows;
+        let ctl: Vec<u8> = POSITIONS[..entries].iter().flat_map(|&position| SpkStepCtl { position, ..Default::default() }.to_bytes()).collect();
+        let ctl = put(&mut b, &ctl, MemClass::Control);
+        let mut got = vec![];
+        for split in [false, true] {
+            let (kv_dev, keys_dev) =
+                (put(&mut b, &kv[..entries * CAPACITY * kvb], MemClass::Scratch), put(&mut b, &keys[..entries * CAPACITY * ikb], MemClass::Scratch));
+            let views: Vec<u8> = (0..entries)
+                .flat_map(|e| {
+                    let mut v = SpkSlotView { capacity_tokens: CAPACITY as u64, kv_layers: 1, ..Default::default() };
+                    v.kv_rows[0] = kv_dev + (e * CAPACITY * kvb) as u64;
+                    v.index_keys[0] = keys_dev + (e * CAPACITY * ikb) as u64;
+                    v.to_bytes()
+                })
+                .collect();
+            let mut zeros = |bytes: usize| put(&mut b, &vec![0u8; bytes], MemClass::Scratch);
+            let (head_w, x_ln, sel, out) = (zeros(n * IH * 4), zeros(n * D * 2), zeros(n * TOPK * 4), zeros(n * QH * HD * 2));
+            let slot = put(&mut b, &views, MemClass::Control);
+            let idx = SpkDsaIndexArgs { head_w, x_ln, sel, ctl, slot, start_position, rows: n as u32, entry_rows: rows as u32, ..base };
+            launch(&mut b, KernelCall::DsaIndex(&SpkDsaIndexArgs { ops: SPK_DSA_APPEND, ..idx }), split);
+            launch(&mut b, KernelCall::DsaIndex(&SpkDsaIndexArgs { ops: SPK_DSA_TOPK, ..idx }), split);
+            let att = SpkSmqaArgs {
+                qkv: base.qkv,
+                sel,
+                out,
+                ctl,
+                slot,
+                rows: n as u32,
+                heads: QH as u32,
+                head_dim: HD as u32,
+                topk: TOPK as u32,
+                parts,
+                parts_floats,
+                entry_rows: rows as u32,
+                ..Default::default()
+            };
+            launch(&mut b, KernelCall::SmqaAttend(&att), split);
+            got.push([
+                read(&mut b, kv_dev, entries * CAPACITY * kvb),
+                read(&mut b, keys_dev, entries * CAPACITY * ikb),
+                read(&mut b, head_w, n * IH * 4),
+                read(&mut b, x_ln, n * D * 2),
+                read(&mut b, sel, n * TOPK * 4),
+                read(&mut b, out, n * QH * HD * 2),
+            ]);
+        }
+        for (i, what) in ["KV rows", "indexer keys", "head_w", "x_ln", "selection", "attention"].iter().enumerate() {
+            assert!(got[0][i] == got[1][i], "{entries} entries of {rows} rows at + {start_position}: {what}");
+        }
+        assert!(got[0][0] != kv[..entries * CAPACITY * kvb] && got[0][1] != keys[..entries * CAPACITY * ikb], "nothing appended");
+        // Entry 0 selects 2,048 of its 2,301 positions; its attention is a number.
+        let sel: Vec<i32> = got[0][4][..TOPK * 4].chunks_exact(4).map(|v| i32::from_le_bytes(v.try_into().unwrap())).collect();
+        assert!(sel.windows(2).all(|w| w[0] < w[1]) && sel[0] >= 0 && sel[TOPK - 1] > TOPK as i32, "the selection of entry 0");
+        assert!(bf16_slice_to_f32(&got[0][5]).iter().all(|v| v.is_finite()) && got[0][5].iter().any(|&v| v != 0), "the attention");
     }
 }
 

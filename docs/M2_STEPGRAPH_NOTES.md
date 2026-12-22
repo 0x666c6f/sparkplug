@@ -108,12 +108,12 @@ slots on the B = 8 graph.
 * the default graph, B = 1 with K = 2 and L = 2, and the fast path at every shorter draft length
   L = 1, 0 (item 3a: a short draft does not pay for unused verify rows; the record's `next_rows` says
   which the next step needs);
-* with `--max-concurrency > 1`, B = 2 with K = 2 and B = 4, 8 with K = 0 (item 3b; B ≥ 3 runs K = 0,
-  the oMLX finding);
+* with `--max-concurrency > 1`, B = 2 with K = 2, B = 4 with K = 2 (three slots and a padding entry) and
+  with K = 1 (four slots), and B = 8 with K = 1 (item 3b; the engine's rule, `drafts_for_batch`, ADR-003);
 * with `Precapture::All`, every smaller K of the fast path and every shorter L of B = 2.
 
 A batch runs the smallest captured size that holds it (padding), above 8 slots as launches of the B = 8
-graph (`plan`). B = 2 verifies the longer of its two drafts, the shorter padded by `spk_sg_begin`.
+graph (`plan`). A batch verifies the longest of its drafts, the shorter ones padded by `spk_sg_begin`.
 Host-sampler shapes (`Full`, `TargetOnly` + `DraftOnly`) are captured on first use.
 
 ### 2.4 The table (`step_graph/table.rs`)

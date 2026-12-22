@@ -18,7 +18,7 @@
  *   SpkBatchView (256 B) lists the slots of one decode step; ctl->batch == NULL is the B = 1 fast
  *   path, so every launcher that takes a SpkStepCtl* reaches slot_ids[] / batch_size through it;
  *   SPK_MEM_STAGING + SpkStagingView: the 16 MiB pinned host staging buffer for token readback;
- *   SPK_MAX_BATCH, SPK_MTP_MAX_BATCH, SPK_STAGING_BYTES.
+ *   SPK_MAX_BATCH, SPK_FULL_K_ENTRIES, SPK_STAGING_BYTES.
  *
  * Batched step programs (ADR-003, M2): one program advances B <= SPK_MAX_ENTRIES decoding slots.
  * It runs B * E rows, E per entry, entry by entry. K02-K04 and K06-K08 see only rows. K01, K05,
@@ -82,9 +82,9 @@ enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2,    /* CONTRO
        SPK_MEM_STAGING = 3 };                                          /* pinned host + device alias */
 enum { SPK_ADVISE_READ_MOSTLY = 1 };
 
-/* Concurrency (ADR-003 revised): up to SPK_MAX_BATCH slots decode in one step; MTP (K > 0) runs
- * only while B <= SPK_MTP_MAX_BATCH. Step graphs are captured per batch size B = 1, 2, 4, 8. */
-enum { SPK_MAX_BATCH = 16, SPK_MTP_MAX_BATCH = 2 };
+/* Concurrency (ADR-003 revised): up to SPK_MAX_BATCH slots decode in one step. A program over at
+ * most SPK_FULL_K_ENTRIES of them drafts at the requests' K, a larger one one token an entry. */
+enum { SPK_MAX_BATCH = 16, SPK_FULL_K_ENTRIES = 3 };
 enum { SPK_MAX_ENTRIES = 8 };                           /* entries of one step program */
 #define SPK_STAGING_BYTES 16777216ull                   /* 16 MiB pinned readback staging */
 
@@ -116,6 +116,9 @@ SpkStatus   spk_rt_join(SpkRt* rt);
  * host mapping into device memory. */
 SpkStatus   spk_rt_stream_read(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t blocks,
                                void* copy_to, uint64_t* checksum, double* seconds);
+/* CRC32C of [dev, dev + bytes) as a kernel reads it, `dev` 16-byte aligned: what the loader holds
+ * against the checksums the artifact stores (WEIGHT_FORMAT.md §7.4). Waits for the result. */
+SpkStatus   spk_rt_crc32c(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t* crc);
 
 /* The step control block and the active-slot record (§5.3). */
 typedef struct SpkStepCtl {                 /* 512 bytes */
@@ -167,7 +170,7 @@ typedef struct SpkSlotView {
 typedef struct SpkBatchView {               /* 256 bytes */
   uint32_t batch_size;          /*   0  B, 1..SPK_MAX_BATCH */
   uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8 */
-  uint32_t k_drafts;            /*   8  K of every slot this step; 0 when B > SPK_MTP_MAX_BATCH */
+  uint32_t k_drafts;            /*   8  K of every slot this step; at most 1 when B > SPK_FULL_K_ENTRIES */
   uint32_t flags;               /*  12 */
   uint32_t slot_ids[16];        /*  16 */
   SpkStepCtl* ctls;             /*  80  SpkStepCtl[SPK_MAX_BATCH] */

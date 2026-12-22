@@ -1,10 +1,11 @@
 /* K05 router_topk — router scores, top-k, adaptive pruning, weights and route grouping
  * (CUDA_KERNELS.md K05; semantics: sparkplug-core/src/reference/k05.rs).
  *
- *   router_gate    decode: one warp per expert row, FP32 FMA over 16-byte loads, up to 8 rows a
- *                  launch. A step program over several slots (`entry_rows`) runs it as often as it
- *                  has eights of rows: every row then has the logits it has alone. Prefill takes the
- *                  BF16 path of K04 (tensor-core GEMM) instead.
+ *   router_gate    decode: one warp per expert row, FP32 FMA over 16-byte loads, up to 8 rows.
+ *                  A step program over several slots (`entry_rows`) with more rows takes
+ *                  router_gate_rows, one pass over the gate with the operations of router_gate in
+ *                  its order: every row has the logits it has alone. Prefill takes the BF16 path of
+ *                  K04 (tensor-core GEMM) instead.
  *   router_select  one warp per row. Each lane owns the experts ≡ lane (mod 32); a pass picks the
  *                  best remaining key (ties to the lower id), so slot s is the s-th best. Pruning,
  *                  renormalisation and the kept count are warp-synchronous: lane s is route s and
@@ -47,6 +48,19 @@ struct RouterP {
 __device__ __forceinline__ float bf16_lo(uint32_t v) { return __uint_as_float(v << 16); }
 __device__ __forceinline__ float bf16_hi(uint32_t v) { return __uint_as_float(v & 0xFFFF0000u); }
 
+/* Eight products of a gate row, in column order. */
+__device__ __forceinline__ float gate_dot8(float s, const uint4& w, const uint4& x) {
+  s = __fmaf_rn(bf16_lo(w.x), bf16_lo(x.x), s);
+  s = __fmaf_rn(bf16_hi(w.x), bf16_hi(x.x), s);
+  s = __fmaf_rn(bf16_lo(w.y), bf16_lo(x.y), s);
+  s = __fmaf_rn(bf16_hi(w.y), bf16_hi(x.y), s);
+  s = __fmaf_rn(bf16_lo(w.z), bf16_lo(x.z), s);
+  s = __fmaf_rn(bf16_hi(w.z), bf16_hi(x.z), s);
+  s = __fmaf_rn(bf16_lo(w.w), bf16_lo(x.w), s);
+  s = __fmaf_rn(bf16_hi(w.w), bf16_hi(x.w), s);
+  return s;
+}
+
 __global__ void __launch_bounds__(256) k_router_gate(RouterP p, uint32_t m_rows) {
   const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const uint32_t e = blockIdx.x * 8u + warp;
@@ -62,21 +76,7 @@ __global__ void __launch_bounds__(256) k_router_gate(RouterP p, uint32_t m_rows)
     const uint32_t words = p.d / 8u;
     for (uint32_t i = lane; i < words; i += 32u) {
       const uint4 wv = __ldg((const uint4*)wr + i);
-      const float w0 = bf16_lo(wv.x), w1 = bf16_hi(wv.x), w2 = bf16_lo(wv.y), w3 = bf16_hi(wv.y);
-      const float w4 = bf16_lo(wv.z), w5 = bf16_hi(wv.z), w6 = bf16_lo(wv.w), w7 = bf16_hi(wv.w);
-      for (uint32_t m = 0; m < m_rows; m++) {
-        const uint4 xv = ((const uint4*)(x + (uint64_t)m * p.d))[i];
-        float s = acc[m];
-        s += w0 * bf16_lo(xv.x);
-        s += w1 * bf16_hi(xv.x);
-        s += w2 * bf16_lo(xv.y);
-        s += w3 * bf16_hi(xv.y);
-        s += w4 * bf16_lo(xv.z);
-        s += w5 * bf16_hi(xv.z);
-        s += w6 * bf16_lo(xv.w);
-        s += w7 * bf16_hi(xv.w);
-        acc[m] = s;
-      }
+      for (uint32_t m = 0; m < m_rows; m++) acc[m] = gate_dot8(acc[m], wv, ((const uint4*)(x + (uint64_t)m * p.d))[i]);
     }
   } else {
     for (uint32_t i = lane; i < p.d; i += 32u) {
@@ -88,6 +88,65 @@ __global__ void __launch_bounds__(256) k_router_gate(RouterP p, uint32_t m_rows)
     float v = acc[m];
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
     if (lane == 0) p.logits[(uint64_t)(row0 + m) * p.e + e] = v;
+  }
+}
+
+/* router_gate for a batch: a block takes kGateRows rows and 2 · kGateWarps experts, a warp two
+ * experts; the block's rows are staged in shared memory, so the grid reads the gate from memory
+ * once and a weight serves kGateRows products per load. A lane adds the products router_gate's lane
+ * adds, in the same order. Shared: x[kGateRows][d] BF16. */
+constexpr uint32_t kGateRows = 8, kGateWarps = 16, kGateAhead = 4;
+__global__ void __launch_bounds__(kGateWarps * 32) k_router_gate_rows(RouterP p) {
+  extern __shared__ uint8_t sm[];
+  constexpr uint32_t T = kGateWarps * 32u;
+  const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+  const uint32_t e0 = (blockIdx.x * kGateWarps + warp) * 2u, r0 = blockIdx.y * kGateRows;
+  const uint32_t ne = e0 >= p.e ? 0u : (p.e - e0 < 2u ? 1u : 2u);
+  if (blockIdx.y == 0u) spk_prefetch_l2(p.gate + (uint64_t)e0 * p.d, (uint64_t)ne * p.d * 2u, lane, 32u);
+  spk_pdl_entry();
+  const uint32_t nr = p.rows - r0 < kGateRows ? p.rows - r0 : kGateRows, words = p.d / 8u;
+  const uint4* xg = (const uint4*)(p.x + (uint64_t)r0 * p.d);
+  for (uint32_t i = tid; i < nr * words; i += T) cp_async16(sm + i * 16u, xg + i);
+  cp_commit();
+  cp_wait<0>();
+  __syncthreads();
+  if (ne == 0u) return;
+  const uint4* w = (const uint4*)(p.gate + (uint64_t)e0 * p.d);
+  float acc[2][kGateRows];
+#pragma unroll
+  for (uint32_t k = 0; k < 2u; k++)
+#pragma unroll
+    for (uint32_t m = 0; m < kGateRows; m++) acc[k][m] = 0.0f;
+  for (uint32_t i0 = lane; i0 < words; i0 += 32u * kGateAhead) {
+    uint4 wv[2][kGateAhead];
+#pragma unroll
+    for (uint32_t k = 0; k < 2u; k++)
+#pragma unroll
+      for (uint32_t j = 0; j < kGateAhead; j++)
+        wv[k][j] = k < ne && i0 + 32u * j < words ? __ldg(w + (uint64_t)k * words + i0 + 32u * j) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+    for (uint32_t j = 0; j < kGateAhead; j++) {
+      const uint32_t i = i0 + 32u * j;
+      if (i >= words) continue;
+#pragma unroll
+      for (uint32_t m = 0; m < kGateRows; m++) {
+        if (m >= nr) continue;
+        const uint4 xv = ((const uint4*)sm)[m * words + i];
+#pragma unroll
+        for (uint32_t k = 0; k < 2u; k++) acc[k][m] = gate_dot8(acc[k][m], wv[k][j], xv);
+      }
+    }
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < 2u; k++) {
+#pragma unroll
+    for (uint32_t m = 0; m < kGateRows; m++) {
+      if (k >= ne || m >= nr) continue;
+      float v = acc[k][m];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+      if (lane == 0u) p.logits[(uint64_t)(r0 + m) * p.e + e0 + k] = v;
+    }
   }
 }
 
@@ -383,8 +442,12 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
   if (!a->logits_in) {
     SPK_REQUIRE(rt, a->gate.format == SPK_FMT_RAW_BF16 && a->gate.dev && a->x, "K05: the gate must be a RAW_BF16 tensor with an input");
     SPK_REQUIRE(rt, a->logits, "K05: the CUDA router needs a logits buffer unless logits_in is given");
-    if (sel <= 8u || a->entry_rows) {
-      p.wide = p.d % 8u == 0 && ((uintptr_t)p.gate & 15u) == 0 && ((uintptr_t)p.x & 15u) == 0;
+    p.wide = p.d % 8u == 0 && ((uintptr_t)p.gate & 15u) == 0 && ((uintptr_t)p.x & 15u) == 0;
+    if (sel > 8u && a->entry_rows && p.wide && kGateRows * p.d * 2u <= 48u * 1024u) {
+      spk_launch(rt, k_router_gate_rows, dim3((E + 2u * kGateWarps - 1u) / (2u * kGateWarps), (sel + kGateRows - 1u) / kGateRows), kGateWarps * 32u,
+                 kGateRows * p.d * 2u, p);
+      SPK_TRY(spk_launched(rt, "K05 router_gate_rows"));
+    } else if (sel <= 8u || a->entry_rows) {
       for (uint32_t r = 0; r < sel; r += 8u) {
         RouterP q = p;
         q.x = p.x + (uint64_t)r * p.d;

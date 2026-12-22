@@ -145,7 +145,7 @@ pub fn run(a: BenchArgs) -> Result<u8> {
         rows.push(json!({
             "tier": label, "available": true, "residency": rep.residency,
             "load_s": rep.total_s, "map_s": rep.map_s, "populate_s": rep.populate_s, "register_s": rep.register_s,
-            "alloc_s": rep.alloc_s, "copy_s": rep.copy_s,
+            "alloc_s": rep.alloc_s, "copy_s": rep.copy_s, "check_s": rep.check_s,
             "device_bytes": rep.device_bytes, "pinned_bytes": rep.pinned_bytes, "zero_copy_bytes": rep.zero_copy_bytes,
             "pmd_mapped_bytes": rep.pmd_mapped_bytes, "payload_bytes": payload,
             "first_pass_s": passes[0], "first_pass_gb_s": gbps(payload, passes[0]),
