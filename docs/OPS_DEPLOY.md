@@ -203,7 +203,7 @@ collector.
 | event | what happens |
 |---|---|
 | start | The server checks itself (below) before it listens. The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server exits or reports `failed`, or if 300 s (`TimeoutStartSec`) pass. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
-| stop | `systemctl stop` sends SIGTERM and the server drains. New requests and those in the queue get 503 `shutting_down`, `/healthz` says `draining`, and the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30); what is not done by then ends with the same error. After that the SSD prefix cache saves what is in the slots (10 s at most), the self-check looks at the engine once more (5 s), connections get 2 s to close, and serve exits 0. An engine that hangs is given up some 10 s after the grace, and the process then ends with 9 within 10 s more. `TimeoutStopSec=75` leaves room for all of that before systemd's SIGKILL. Raise it with the grace: the grace and 30 s at least. |
+| stop | `systemctl stop` sends SIGTERM and the server drains. New requests and those in the queue get 503 `shutting_down`, `/healthz` says `draining`, and the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30); what is not done by then ends with the same error. After that the SSD prefix cache saves what is in the slots. It has 20 s for that, because a drive that others keep busy can need them ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md) has the figures); the log says if it was not enough. Then the self-check looks at the engine once more (5 s at most), connections get 2 s to close, and serve exits 0. An engine that hangs is given up some 10 s after the grace, or when the time to save is over, and the process then ends with 9 within 10 s more. `TimeoutStopSec=75` leaves room for all of that before systemd's SIGKILL. Raise it with the grace: the grace and 40 s at least. |
 | restart, config change | `systemctl restart sparkplug` drains, then starts. With `SPARKPLUG_SSD_CACHE` the conversations that were in the slots go on from the SSD, also those whose answer was cut off. There is no reload. |
 | device fault | The server ends itself. The requests it had are answered with 500 `device_fault`, `/healthz` says `failed`, and the process exits 9: within 2 s or so, 10 s at most. systemd then restarts it as after a crash. A fault in the warm-up step ends the start the same way, before the port opens. |
 | an engine that hangs | It has requests and gets nowhere for `SPARKPLUG_STALL_TIMEOUT` seconds (120 on a GPU): the same as a device fault. |
@@ -228,7 +228,7 @@ reference backend and a debug build `[MEASURED-CPU]`. The times are those of the
 | a mistake in the configuration | exit code 2 and no restart |
 | a kill (SIGKILL) | back by itself, with the same answer and 444 of 445 prompt tokens from the SSD |
 | a stop under load | 8 answers under way, a grace of 5 s: all 8 are cut off and told so, exit code 0 after 5.5 s |
-| a restart | 8 conversations, half of them in the middle of an answer, a grace of 2 s: ready again after 7.5 s, and all 8 go on from the SSD (3,280 of 3,288 prompt tokens) |
+| a restart | 8 conversations, half of them in the middle of an answer, a grace of 2 s: ready again after 7.5 s in one run and 14.9 s in another, in which builds kept the drive busy while the conversations were saved; all 8 go on from the SSD (3,280 of 3,288 prompt tokens) |
 
 ### Is it still right?
 

@@ -288,15 +288,15 @@ fn the_probe_gives_up_when_the_server_dies_while_it_waits() {
 }
 
 /// The unit's time limits leave room for what they bound: the end of a server before SIGKILL, also of one whose
-/// engine hangs at the worst moment (the grace, ten seconds to save, five for the self-check, two until nobody waits
-/// for the engine any more, and ten for the process to end), and the readiness probe before the start times out.
+/// engine hangs at the worst moment (the grace, twenty seconds to save, five for the self-check, two until nobody
+/// waits for the engine any more, and ten for the process to end), and the readiness probe before the start times out.
 #[test]
 fn the_units_time_limits_leave_room_for_what_they_bound() {
     let seconds = |v: &str| v.parse::<u64>().unwrap_or_else(|_| panic!("{v:?} is not a number of seconds"));
     let unit_only: Env = directives("Service", "Environment").into_iter().map(assignment).collect();
     for env in [unit_only, shipped_environment()] {
         let grace = seconds(&env["SPARKPLUG_SHUTDOWN_GRACE"]);
-        assert!(seconds(service("TimeoutStopSec")) >= grace + 30, "a drain of {grace} s may be cut short");
+        assert!(seconds(service("TimeoutStopSec")) >= grace + 40, "a drain of {grace} s may be cut short");
     }
     let mut probe = service("ExecStartPost").split_whitespace();
     assert_eq!(probe.next(), Some("/opt/sparkplug/bin/sparkplug-wait-ready"));

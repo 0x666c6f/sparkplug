@@ -46,8 +46,9 @@ const FAULT_EXIT: Duration = Duration::from_secs(10);
 /// cancelled every request. After that it hangs.
 const DRAIN_OVERRUN: Duration = Duration::from_secs(10);
 
-/// The SSD prefix cache has this long, and what is left of the grace, to take what is in the slots.
-const SAVE_GRACE: Duration = Duration::from_secs(10);
+/// The SSD prefix cache has this long, and what is left of the grace, to take what is in the slots. That is plenty for
+/// a drive nobody else uses. Beside a few builds one flush can take a second, and every restore point has two.
+const SAVE_GRACE: Duration = Duration::from_secs(20);
 
 /// The self-check that vouches for it has at least this long.
 const CHECK_GRACE: Duration = Duration::from_secs(5);

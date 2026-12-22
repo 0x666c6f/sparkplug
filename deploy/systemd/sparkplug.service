@@ -48,10 +48,10 @@ ExecStartPost=/opt/sparkplug/bin/sparkplug-wait-ready 290
 TimeoutStartSec=300
 
 # The first SIGTERM drains: nothing new is admitted, and the active requests get SPARKPLUG_SHUTDOWN_GRACE
-# seconds before they are cancelled. Then the SSD prefix cache, if there is one, saves what is in the slots (10 s
+# seconds before they are cancelled. Then the SSD prefix cache, if there is one, saves what is in the slots (20 s
 # at most) and a last self-check looks at the engine (5 s), and serve exits 0. An engine that hangs is given up
-# some 10 s after the grace, and then the process has 10 s to end with 9. Keep TimeoutStopSec at the grace + 30 s
-# or more, or systemd's SIGKILL cuts that short.
+# some 10 s after the grace, or when the time to save is over, and then the process has 10 s to end with 9. Keep
+# TimeoutStopSec at the grace + 40 s or more, or systemd's SIGKILL cuts that short.
 KillSignal=SIGTERM
 TimeoutStopSec=75
 

@@ -309,9 +309,13 @@ has no active request and an empty queue.
   `None` means that everything that can be on the drive is durable. At shutdown the engine thread goes on
   until `None`, or until the shutdown's deadline: a drive that hangs must not hold the process.
   `sparkplug serve` does not leave it at that, because requests that last as long as `--shutdown-grace`
-  would leave no time to save anything. It ends them itself, gives the idle engine up to 10 s to save
+  would leave no time to save anything. It ends them itself, gives the idle engine up to 20 s to save
   (`SsdMonitor::has_work` says when nothing is left), has it checked once more, and shuts it down then. The
-  check comes last because its prompts take slots, and what they evict has to be on the drive by then.
+  check comes last because its prompts take slots, and what they evict has to be on the drive by then. A drive
+  that nobody else uses needs up to 1.3 s `[ESTIMATE: 8 bench conversations of 91.9 MB at 0.58 to 3.2 GB/s]`. Beside
+  several builds a stop took 9.3 s for 20 small restore points, 7.2 s of it in their 41 flushes `[MEASURED-CPU:
+  strace, Spark A, 2026-12-22]`. What does not fit into the time is computed again, and the log says how many slots
+  that is.
 - **After a device error nothing more is written.** A slot may then hold anything, and an entry on the
   drive would outlive the doubt.
 - **A device can also compute wrong things and report no error**, and then what was saved is wrong with intact

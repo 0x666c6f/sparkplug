@@ -37,7 +37,7 @@ MIB = 1 << 20
 GIB = 1 << 30
 
 GRACE = 3  # --shutdown-grace of the servers, in seconds: not enough for an answer that fills the context
-DRAIN_MARGIN = 20  # what a drain may take beyond it: 10 s to save, 5 for the self-check, 5 for connections and traces
+DRAIN_MARGIN = 30  # what a drain may take beyond it: 20 s to save, 5 for the self-check, 5 for connections and traces
 READY = 300  # until a server listens, as TimeoutStartSec of the unit
 SAVED = 180  # until an idle server has saved what is in its slots, at the rate it keeps to
 STUCK = 120  # until a request counts as lost
@@ -586,7 +586,9 @@ def restarts(o, result, server, start):
     code, took = ended[0]
     for s in streams:
         s.join(STUCK)
-    result.check("drain", code == 0, f"exit code {code} after {took:.1f} s, with {len(streams)} streams open and {GRACE} s for them")
+    # A drive that is too slow, or full, shows in the prefix cache of the next server. This is the reason.
+    unsaved = "".join(f"; {line.split('--ssd-cache: ')[-1]}" for line in server.said("is not saved"))
+    result.check("drain", code == 0, f"exit code {code} after {took:.1f} s, with {len(streams)} streams open and {GRACE} s for them{unsaved}")
     ends = [str(s.broke or s.error or s.finish) for s in streams]
     detail = ", ".join(f"{ends.count(end)} times {end}" for end in sorted(set(ends)))
     result.check("streams in a drain", all(s.told() for s in streams), detail)
