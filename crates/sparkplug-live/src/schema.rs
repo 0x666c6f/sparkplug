@@ -52,7 +52,7 @@ pub struct EngineFacts {
     pub checkpoint_bytes: u64,
     /// `None` for a dense model.
     pub moe: Option<MoeFacts>,
-    /// What one more row costs a step, as the scheduler reckons it (`StepCosts::row_ms`).
+    /// What one more row costs a step, as the scheduler reckons it.
     pub draft_row_ms: Option<f64>,
     /// 273e9 on GB10.
     pub peak_bytes_per_s: Option<f64>,
