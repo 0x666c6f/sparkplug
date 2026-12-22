@@ -1,5 +1,6 @@
 //! The figures of docs/V2_SPEC_TREE.md, table by table, as the document prints them. A number
 //! there that was not measured on a machine is computed here; change the model and these fail.
+use sparkplug_spec::census::{sibling_ms, Census, Verdict, EXPERT_MS, RANKS};
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, Link, ModelShape, StepModel, Window, LINK, NEMOCHONK};
 use sparkplug_spec::replay::{next_token_hits, replay, synth, DraftPolicy, ReplayConfig};
 use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
@@ -419,6 +420,70 @@ fn section_7_6_what_a_program_costs() {
     let entries: Vec<usize> = (0..8).map(|k| c.entries(k)).collect();
     assert_eq!(entries, [8, 8, 8, 6, 4, 4, 3, 3]);
     assert_eq!((entries.iter().sum::<usize>(), entries[..4].iter().sum::<usize>()), (44, 30));
+}
+
+#[test]
+fn section_7_8_what_a_tree_has_to_show() {
+    // What a run of the baseline had at T = 0: the first and the second draft of the MTP drafter, each
+    // behind right ones (V2_LOOKUP_ACCEPTANCE.md §4.5).
+    let right = [0.676, 0.596];
+    let fits = [BatchCosts::device(), BatchCosts::measured()];
+    let both = |f: &dyn Fn(&BatchCosts) -> String| fits.map(|c| f(&c)).join(" / ");
+    let chain = |right: &[f64], drafts, streams, costs: &BatchCosts| {
+        let mut given = [[0.0; RANKS]; 7];
+        right.iter().zip(&mut given).for_each(|(r, g)| g[0] = *r);
+        Verdict::chain(&given, drafts, streams, costs)
+    };
+    // Streams, and the share of a sibling's experts that the rest of its program reads: ms of its row, the
+    // path probability that pays for it, and the share of wrong first drafts that the second candidate has
+    // to make up for, to break even and for 3 % more tokens per second. Under both fits.
+    let want = [
+        ("1", 0.0, ["2.04 / 2.21", "0.23 / 0.25", "71 / 77", "90 / 96"]),
+        ("1", 0.5, ["1.58 / 1.75", "0.18 / 0.20", "55 / 61", "72 / 79"]),
+        ("1", 0.8, ["1.31 / 1.48", "0.15 / 0.17", "46 / 51", "61 / 68"]),
+        ("1", 1.0, ["1.12 / 1.30", "0.13 / 0.15", "39 / 45", "54 / 61"]),
+        ("2", 0.8, ["1.46 / 1.63", "0.23 / 0.28", "71 / 86", "90 / -"]),
+        ("2", 1.0, ["1.27 / 1.45", "0.20 / 0.25", "62 / 77", "80 / 96"]),
+        ("3", 1.0, ["1.39 / 1.56", "0.27 / 0.33", "85 / -", "- / -"]),
+        ("4", 1.0, ["1.48 / 1.66", "0.34 / 0.40", "- / -", "- / -"]),
+        ("8", 1.0, ["1.70 / 1.88", "0.52 / 0.58", "- / -", "- / -"]),
+    ];
+    let mut wrong = vec![];
+    for (streams, shared, want) in want {
+        let n = streams.parse().unwrap();
+        let best =
+            |c: &BatchCosts| Verdict::of(&std::array::from_fn(|p| std::array::from_fn(|r| if r == 0 && p < 2 { right[p] } else { 0.0 })), shared, n, c).chain;
+        let caught = |c: &BatchCosts, gain| Verdict::least_caught(&right, shared, n, c, gain).map_or("-".into(), |c| fig(c * 100.0, 0));
+        let got = [
+            both(&|c| fig(sibling_ms(shared, n, c), 2)),
+            both(&|c| fig(sibling_ms(shared, n, c) * best(c).rate(), 2)),
+            both(&|c| caught(c, 0.0)),
+            both(&|c| caught(c, Verdict::GO)),
+        ];
+        if got != want {
+            wrong.push(format!("{streams} streams, {shared} shared: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // As shares of all windows, at the dearer line: with half of its experts shared, with four fifths, with
+    // all; and the least of all, at the cheaper one.
+    let of_all = |shared, c: &BatchCosts| fig(Verdict::least_caught(&right, shared, 1, c, Verdict::GO).unwrap() * (1.0 - right[0]), 2);
+    assert_eq!([of_all(0.5, &fits[1]), of_all(0.8, &fits[1]), of_all(1.0, &fits[1]), of_all(1.0, &fits[0])], ["0.25", "0.22", "0.20", "0.18"]);
+    // What an expert more costs, and what the third row of a window is expected to add of them.
+    assert_eq!([fig(EXPERT_MS, 3), fig(M.distinct_experts(3.0) - M.distinct_experts(2.0), 2), fig(fits[0].alone().jump_ms, 2)], ["0.108", "6.72", "0.11"]);
+    // The experts of three rows, drawn at random, for as many routes as the baseline had at T = 0 and 0.6.
+    let gauges = [(8.614, 19.92), (8.468, 18.76)].map(|(routes, distinct)| {
+        let mut c = Census::default();
+        c.routed(&format!("vllm:moe_active_k {routes}\nvllm:moe_distinct_experts_per_step {distinct}\n"), 3);
+        let expected = c.expected_distinct(3).unwrap();
+        [fig(expected, 2), format!("{:+.1}", 100.0 * (distinct / expected - 1.0))]
+    });
+    assert_eq!(gauges, [["22.53", "-11.6"], ["22.20", "-15.5"]]);
+    // A third MTP draft that is right as often as the baseline's was, against two.
+    let third = |c: &BatchCosts| format!("{:+.1}", 100.0 * (chain(&[0.615, 0.554, 0.583], 3, 1, c).rate() / chain(&[0.615, 0.554], 2, 1, c).rate() - 1.0));
+    assert_eq!(both(&third), "-3.4 / -0.2");
+    let third = |c: &BatchCosts| format!("{:+.1}", 100.0 * (chain(&[0.676, 0.596, 0.583], 3, 1, c).rate() / chain(&right, 2, 1, c).rate() - 1.0));
+    assert_eq!(both(&third), "-2.4 / +0.9");
 }
 
 #[test]

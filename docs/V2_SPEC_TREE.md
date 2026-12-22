@@ -1352,6 +1352,71 @@ the same one for themselves.
 5. **Ragged programs** would be worth another 9 % to 12 % at four and eight streams `[ESTIMATE]`. The kernels find
    the entry of a row as `row ÷ entry_rows`; they would have to look it up in a table.
 
+### 7.8 The census, and when trees are built
+
+Module `census`, and the example of that name. They read what a run wrote down about its drafts and its routes, which
+is what E-M3 and E-M4 of [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) ask for, and say what follows:
+
+| What it reads | What it takes from it |
+|---|---|
+| Windows of the MTP drafter, one JSON object per line: `{"ranks": [1, 1, 3]}`. Of every position up to the first draft that was wrong, which candidate of the draft head the token was: 1 is the draft itself, 0 none of the first 8. | How often drafts hold by position, and how often the second candidate is right where the first is wrong. |
+| Routes, one JSON object for a window in one block: `{"chain": [[3, 17], [3, 40]], "siblings": [[3, 9]]}`. The experts of its rows, and those of rows that hold another candidate for the position of one of them. | How many experts M rows read together, and how many of a sibling's the chain reads anyway. |
+| Two readings of the `/metrics` of a vLLM server | How often drafts hold by position. With one stream, the experts that 3 rows read together. |
+| The log of a vLLM server, and the texts it wrote meanwhile | How often the MTP drafter is right at tokens that the text copies ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4.5). |
+
+sparkplug writes neither of the first two yet: that takes a log on the device (§10.3).
+
+**What a sibling costs** `[ESTIMATE]`. A sibling is a row that holds another candidate than the first for its position.
+It is a row of main's fits (§2.6) with two things put right. Such a row has the 6.72 experts in it that the third row of
+a window is expected to add. A sibling adds only those that no other row reads, for 0.108 ms each: K06 takes 99.1 µs for
+24 routes over 24 experts and 52.7 µs over 12 `[MEASURED]` (main at 617613d), in 28 blocks. And it starts from another
+GDP state than the row before it left, which is 0.11 ms.
+
+**What it has to bring in.** The first draft of the baseline's MTP drafter was right in 67.6 % of the windows and the
+second behind it in 59.6 % `[MEASURED]`. So at the first position a sibling can be right in 32.4 % of the windows at most.
+Below, the share of those that it has to make up for. The first number of each pair goes by the batch fit, the second by
+the line; a dash means more than all of them:
+
+| Streams | Of its experts, others read | Its row, ms | Pays at a path probability of | To break even, % | For 3 % more tok/s, % |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 0 % | 2.04 / 2.21 | 0.23 / 0.25 | 71 / 77 | 90 / 96 |
+| 1 | 50 % | 1.58 / 1.75 | 0.18 / 0.20 | 55 / 61 | 72 / 79 |
+| 1 | 80 % | 1.31 / 1.48 | 0.15 / 0.17 | 46 / 51 | 61 / 68 |
+| 1 | 100 % | 1.12 / 1.30 | 0.13 / 0.15 | 39 / 45 | 54 / 61 |
+| 2 | 80 % | 1.46 / 1.63 | 0.23 / 0.28 | 71 / 86 | 90 / – |
+| 2 | 100 % | 1.27 / 1.45 | 0.20 / 0.25 | 62 / 77 | 80 / 96 |
+| 3 | 100 % | 1.39 / 1.56 | 0.27 / 0.33 | 85 / – | – / – |
+| 4 | 100 % | 1.48 / 1.66 | 0.34 / 0.40 | – / – | – / – |
+| 8 | 100 % | 1.70 / 1.88 | 0.52 / 0.58 | – / – | – / – |
+
+**The rule** for trees against chains, in the order in which it is cheapest to apply:
+
+1. **Three streams or more: NO-GO, whatever a census shows.** A sibling would gain less than 3 % at three streams, and
+   nothing from four on, if it were right every time the first draft is wrong and cost no expert of its own.
+2. **One stream: count the ranks first (E-M4).** NO-GO if the second candidate is right in less than 54 % of the windows
+   whose first draft is wrong, which is 0.18 of all windows. No route census can turn that around, so none is needed.
+3. **Then the routes (E-M3 b).** GO if it is right in 79 % of them and half of a sibling's experts are read anyway, or in
+   68 % and four fifths are: 0.25 and 0.22 of all windows. That is 3 % more tokens per second under both fits.
+4. **In between: NO-GO for now.** `census` gives the gain at the measured share under both fits. If it is 3 % under one of
+   them alone, a timed window of 4 rows at c1 comes first, because that is what the fits differ on.
+
+`Verdict::go` is that rule for any acceptance, any share and any number of streams. It takes the place of the two bars
+that ADR-012 has for E-S4, 0.08 of all windows at 80 % and 0.19 at 50 %. Those go by the step model, where such a row
+costs 0.4 to 0.95 ms, and ask it to break even and no more.
+
+**What is known already** `[MEASURED]`, from the baseline (vLLM with the same checkpoint and the same MTP drafter, at T = 0
+unless it says otherwise):
+
+- **Ranks: nobody has counted them.** With that, trees are closed, for the MTP drafter's candidates as for the chains of
+  two drafters (§7.5).
+- **Three rows share more than planned.** With one stream and two drafts, a block's 3 rows read 19.92 experts together
+  where the occupancy model has 22.53 for as many routes (−11.6 %), and 18.76 for 22.20 at T = 0.6 (−15.5 %). So chains
+  cost no more than planned, as far as 3 rows go. E-M3 (a) asks about 5 and 8, which have not been seen.
+- **A third draft holds and does not pay.** With three MTP drafts to a window the third was right in 58.3 ± 1.2 % of the
+  1,578 windows that got there, behind 61.5 % and 55.4 %. ADR-012 asks for 55 % before it tries K = 3 (E-S1). But at what
+  a row costs, a third draft makes a lone stream 3.4 % (batch fit) or 0.2 % (line) slower; behind the 67.6 % and 59.6 %
+  above it is 2.4 % slower or 0.9 % faster. **K = 2 stays.**
+
 ## 8. Replay: what the lookup drafter would have drafted
 
 Module `replay`. Under the equality rule a draft is accepted exactly when it is the token the trunk

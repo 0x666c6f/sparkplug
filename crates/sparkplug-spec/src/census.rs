@@ -1,0 +1,473 @@
+//! What a run wrote down about its drafts and its routes, and what that decides: the censuses E-M3 and
+//! E-M4 of ADR-012 (docs/V2_SPEC_TREE.md §7.8).
+//!
+//! - [`Census`] adds up what was seen: records of windows, one JSON object each, or the counters of a
+//!   vLLM server, which runs the same model with the same MTP drafter.
+//! - [`Verdict`] says whether windows that branch beat the best chain, at what main has timed a row at.
+//! - [`AtCopies`] tells how much more often the MTP drafter is right where the text copies itself, from
+//!   the log of a server and the texts it wrote meanwhile.
+//!
+//! It is for tools: it allocates.
+use crate::batch::BatchCosts;
+use crate::json::Json;
+use crate::offer::MAX_WINDOW_DRAFTS;
+use crate::projection::StepModel;
+use crate::SpecError;
+
+mod copies;
+pub use copies::{AtCopies, Interval, Output};
+
+/// The candidates of the drafter that a census tells apart.
+pub const RANKS: usize = 8;
+const WINDOW_ROWS: usize = MAX_WINDOW_DRAFTS + 1;
+
+/// A sum, and the number of things it is over. Of things that are so or not it is how many are.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Mean {
+    pub sum: f64,
+    pub of: f64,
+}
+
+impl Mean {
+    fn add(&mut self, sum: f64, of: f64) {
+        (self.sum, self.of) = (self.sum + sum, self.of + of);
+    }
+
+    /// `None` of nothing.
+    pub fn get(&self) -> Option<f64> {
+        (self.of > 0.0).then(|| self.sum / self.of)
+    }
+
+    /// The standard error of a share.
+    pub fn error(&self) -> f64 {
+        self.get().map_or(f64::INFINITY, |p| (p * (1.0 - p) / self.of).sqrt())
+    }
+}
+
+/// Of every position, how often each candidate of the drafter is the token there, where all the drafts
+/// before it are right.
+pub type Given = [[f64; RANKS]; MAX_WINDOW_DRAFTS];
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Census {
+    /// By position in the window: of the drafts behind right ones, those that were right.
+    pub right: [Mean; MAX_WINDOW_DRAFTS],
+    /// `ranked[p][r]`: of the tokens at position `p`, those that were candidate `r + 1` of the drafter.
+    pub ranked: [[Mean; RANKS]; MAX_WINDOW_DRAFTS],
+    /// Experts that a row reads of a block.
+    pub routes: Mean,
+    /// `distinct[m]`: experts that the first `m + 1` rows of a window read of a block together.
+    pub distinct: [Mean; WINDOW_ROWS],
+    /// Of the experts of a sibling, those that the chain of its window reads as well.
+    pub shared: Mean,
+}
+
+impl Census {
+    /// Adds a record. A window of drafts is `{"ranks": [1, 1, 3]}`: of every position up to the first
+    /// draft that was wrong, which candidate of the drafter the token was, 1 for the draft itself and 0
+    /// for none of its first 8. The routes of a window in one block are `{"chain": [[3, 17], [3, 40]],
+    /// "siblings": [[3, 9]]}`: the experts of row 0 and of the drafts behind it, and those of rows that
+    /// hold another candidate for the position of one of them. Other members are ignored.
+    pub fn record(&mut self, r: &Json) -> Result<(), SpecError> {
+        let number = |v: &Json| v.number().filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u32);
+        let numbers = |v: &Json| -> Option<Vec<u32>> { v.array()?.iter().map(number).collect() };
+        if let Some(ranks) = r.get("ranks") {
+            let ranks = numbers(ranks).filter(|r| r.len() <= MAX_WINDOW_DRAFTS && r.iter().all(|&r| r as usize <= RANKS));
+            let ranks = ranks.ok_or(SpecError::Config("ranks: up to 7 numbers of 0 to 8"))?;
+            if ranks.iter().rev().skip(1).any(|&r| r != 1) {
+                return Err(SpecError::Config("ranks: nothing is known behind a draft that was wrong"));
+            }
+            for (p, &rank) in ranks.iter().enumerate() {
+                self.right[p].add(f64::from(rank == 1), 1.0);
+                (1..).zip(&mut self.ranked[p]).for_each(|(r, m)| m.add(f64::from(rank == r), 1.0));
+            }
+            return Ok(());
+        }
+        let rows = |name| r.get(name).map_or(Some(vec![]), |rows| rows.array()?.iter().map(numbers).collect::<Option<Vec<_>>>());
+        let (Some(chain), Some(siblings)) = (rows("chain"), rows("siblings")) else {
+            return Err(SpecError::Config("chain, siblings: a list of experts for each row"));
+        };
+        if chain.is_empty() || chain.len() > WINDOW_ROWS {
+            return Err(SpecError::Config("a record: ranks, or the routes of a chain of 1 to 8 rows"));
+        }
+        let mut seen: Vec<u32> = vec![];
+        for (row, distinct) in chain.iter().zip(&mut self.distinct) {
+            self.routes.add(row.len() as f64, 1.0);
+            seen.extend(row);
+            seen.sort_unstable();
+            seen.dedup();
+            distinct.add(seen.len() as f64, 1.0);
+        }
+        for s in &siblings {
+            self.shared.add(s.iter().filter(|e| seen.binary_search(e).is_ok()).count() as f64, s.len() as f64);
+        }
+        Ok(())
+    }
+
+    /// Adds what a vLLM server counted of its windows between two readings of its `/metrics`.
+    pub fn counted(&mut self, before: &str, after: &str) {
+        let since = |name, label: &str| Some(metric(after, name, label)? - metric(before, name, label).unwrap_or(0.0));
+        let mut reached = since("vllm:spec_decode_num_drafts_total", "").unwrap_or(0.0);
+        for (p, right) in self.right.iter_mut().enumerate() {
+            let Some(accepted) = since("vllm:spec_decode_num_accepted_tokens_per_pos_total", &format!("position=\"{p}\"")) else { break };
+            right.add(accepted, reached);
+            reached = accepted;
+        }
+    }
+
+    /// Adds what the router metrics of a reading say, when every call of a block was one window of
+    /// `rows` rows: of a lone stream.
+    pub fn routed(&mut self, metrics: &str, rows: usize) {
+        let gauge = |name| metric(metrics, name, "").filter(|v| *v > 0.0);
+        if let (Some(routes), Some(distinct)) = (gauge("vllm:moe_active_k"), gauge("vllm:moe_distinct_experts_per_step")) {
+            self.routes.add(routes, 1.0);
+            self.distinct[rows - 1].add(distinct, 1.0);
+        }
+    }
+
+    /// The experts that `rows` rows would read of a block if they were drawn as the occupancy model of
+    /// the step model draws them, each row as many as here.
+    pub fn expected_distinct(&self, rows: usize) -> Option<f64> {
+        let pool = StepModel::REFERENCE.shape.expert_pool;
+        Some(pool * (1.0 - (-self.routes.get()? * rows as f64 / pool).exp()))
+    }
+
+    /// The rates of the candidates. Where only the drafts themselves were counted, the others are taken
+    /// to be never right; and so is everything behind the last position that was seen.
+    pub fn given(&self) -> Given {
+        let mut given = [[0.0; RANKS]; MAX_WINDOW_DRAFTS];
+        for (p, given) in given.iter_mut().enumerate() {
+            given[0] = self.right[p].get().unwrap_or(0.0);
+            given.iter_mut().zip(&self.ranked[p]).skip(1).for_each(|(g, m)| *g = m.get().unwrap_or(0.0));
+        }
+        given
+    }
+}
+
+/// The value of a metric in a Prometheus text, over all its series that have `label`.
+fn metric(text: &str, name: &str, label: &str) -> Option<f64> {
+    let value = |l: &str| {
+        let (labels, value) = l.strip_prefix(name)?.rsplit_once(' ')?;
+        let of = labels.is_empty() || labels.starts_with('{');
+        (of && labels.contains(label)).then(|| value.parse::<f64>().ok())?
+    };
+    let mut values = text.lines().filter_map(value).peekable();
+    values.peek()?;
+    Some(values.sum())
+}
+
+/// What a step takes longer, in ms, for every further expert that its window reads in each of the 28
+/// blocks: K06 takes 99.1 µs for 24 routes over 24 experts and 52.7 µs for 24 over 12 `[MEASURED]`
+/// (main at 617613d).
+pub const EXPERT_MS: f64 = 28.0 * (0.0991 - 0.0527) / 12.0;
+
+/// The row of a sibling, a candidate that is not the first of its position, in a program of `streams`
+/// windows, in ms `[ESTIMATE]`: what `costs` has for the third row of every window, with the experts it
+/// reads and no other row of its program does for those that such a row is expected to add, and a jump,
+/// because it starts from another GDP state than the one the row before it left. `shared`: how many of
+/// its experts others read.
+pub fn sibling_ms(shared: f64, streams: usize, costs: &BatchCosts) -> f64 {
+    let (each, model) = (streams as f64, &StepModel::REFERENCE);
+    let row = (costs.rows_ms[3 * streams] - costs.rows_ms[2 * streams]) / each;
+    let expected = (model.distinct_experts(3.0 * each) - model.distinct_experts(2.0 * each)) / each;
+    row + EXPERT_MS * ((1.0 - shared) * model.shape.active_routes - expected) + costs.alone().jump_ms
+}
+
+/// The best window of its kind for each of some streams that all draft alike.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Best {
+    /// Its drafts, and those of them that are siblings.
+    pub drafts: usize,
+    pub siblings: usize,
+    /// The tokens it is expected to emit, and its part of the step's time.
+    pub tokens: f64,
+    pub ms: f64,
+}
+
+impl Best {
+    /// Tokens per ms.
+    pub fn rate(&self) -> f64 {
+        self.tokens / self.ms
+    }
+}
+
+/// What the parts of a window cost each of the streams of a program, in ms.
+struct Prices {
+    /// Row 0 and what every step has, the MTP drafter's first draft included.
+    first: f64,
+    /// `chain[p]`: the row of the first candidate of position `p`.
+    chain: [f64; MAX_WINDOW_DRAFTS],
+    sibling: f64,
+    /// Another draft of the MTP drafter: all the candidates of one position below one node.
+    draft: f64,
+    /// The cheapest row there is.
+    least: f64,
+}
+
+impl Prices {
+    fn new(shared: f64, streams: usize, costs: &BatchCosts) -> Self {
+        let sibling = sibling_ms(shared, streams, costs);
+        let chain: [f64; MAX_WINDOW_DRAFTS] = std::array::from_fn(|p| costs.row_price(streams, p + 1, 1.0));
+        let least = chain.iter().fold(sibling, |least, &ms| least.min(ms));
+        let each = streams as f64;
+        Prices { first: costs.program_ms(streams, streams, Some(1)) / each, chain, sibling, draft: costs.draft_ms[streams] / each, least }
+    }
+
+    /// Adds to `into` what pays at position `at`, below a node that holds with probability `path`, and
+    /// behind it, where a ms is worth `rate` tokens and a position has its first `ranks` candidates to
+    /// give. Returns what that is worth.
+    fn grow(&self, given: &Given, ranks: usize, at: usize, path: f64, rate: f64, into: &mut Best) -> f64 {
+        let Some(given_here) = given.get(at) else { return 0.0 };
+        let draft = if at > 0 { self.draft } else { 0.0 };
+        let (mut with, mut worth) = (Best { ms: into.ms + draft, ..*into }, -rate * draft);
+        for (rank, g) in given_here[..ranks].iter().enumerate() {
+            let (path, ms) = (path * g, if rank == 0 { self.chain[at] } else { self.sibling });
+            // Nothing below it holds more often.
+            if path <= rate * self.least {
+                continue;
+            }
+            let mut node = Best { drafts: with.drafts + 1, siblings: with.siblings + usize::from(rank > 0), tokens: with.tokens + path, ms: with.ms + ms };
+            let all = path - rate * ms + self.grow(given, ranks, at + 1, path, rate, &mut node);
+            if all > 0.0 {
+                (with, worth) = (node, worth + all);
+            }
+        }
+        if worth <= 0.0 {
+            return 0.0;
+        }
+        *into = with;
+        worth
+    }
+
+    fn best(&self, given: &Given, ranks: usize) -> Best {
+        let alone = Best { drafts: 0, siblings: 0, tokens: 1.0, ms: self.first };
+        let mut best = alone;
+        // What is best at the rate of one window has a higher one, until none has.
+        loop {
+            let mut next = alone;
+            self.grow(given, ranks, 0, 1.0, best.rate(), &mut next);
+            if next.rate() <= best.rate() * (1.0 + 1e-9) {
+                return best;
+            }
+            best = next;
+        }
+    }
+}
+
+/// Windows that branch against chains `[ESTIMATE]`: the best of each.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Verdict {
+    pub chain: Best,
+    pub tree: Best,
+}
+
+impl Verdict {
+    /// The tokens per second that trees have to gain on chains to be built: ADR-012 closes a lever that
+    /// is worth less than 3 %.
+    pub const GO: f64 = 0.03;
+
+    /// Of a drafter whose candidates are right as `given` says, for each of `streams` streams that share
+    /// a program, a sibling at the price of [`sibling_ms`]. A tree of more rows than one launch serves is
+    /// not charged the second pass, which can only speak for it.
+    pub fn of(given: &Given, shared: f64, streams: usize, costs: &BatchCosts) -> Verdict {
+        let prices = Prices::new(shared, streams, costs);
+        Verdict { chain: prices.best(given, 1), tree: prices.best(given, RANKS) }
+    }
+
+    /// The chain of `drafts` drafts, whether they pay or not.
+    pub fn chain(given: &Given, drafts: usize, streams: usize, costs: &BatchCosts) -> Best {
+        let mut path = 1.0;
+        let tokens = given[..drafts].iter().fold(1.0, |tokens, g| {
+            path *= g[0];
+            tokens + path
+        });
+        let ms = costs.program_ms(streams * (1 + drafts), streams, Some(drafts)) / streams as f64;
+        Best { drafts, siblings: 0, tokens, ms }
+    }
+
+    /// What the best tree has more tokens per second than the best chain: nothing where that is a chain.
+    pub fn gain(&self) -> f64 {
+        self.tree.rate() / self.chain.rate() - 1.0
+    }
+
+    pub fn go(&self) -> bool {
+        self.gain() >= Self::GO
+    }
+
+    /// The least share of its wrong drafts that the drafter's second candidate has to make up for, the
+    /// same at every position, for trees to gain more than `gain`; `None` if they do not when it makes up
+    /// for all of them. `right`: how often its first candidate is right, by position.
+    pub fn least_caught(right: &[f64], shared: f64, streams: usize, costs: &BatchCosts, gain: f64) -> Option<f64> {
+        let gains = |caught: f64| {
+            let mut given: Given = [[0.0; RANKS]; MAX_WINDOW_DRAFTS];
+            right.iter().zip(&mut given).for_each(|(r, g)| (g[0], g[1]) = (*r, caught * (1.0 - r)));
+            Verdict::of(&given, shared, streams, costs).gain() > gain
+        };
+        (1..=1_000).map(|c| f64::from(c) / 1e3).find(|&c| gains(c))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::SplitMix64;
+
+    fn census(records: &[&str]) -> Census {
+        let mut c = Census::default();
+        records.iter().for_each(|r| c.record(&Json::parse(r).unwrap()).unwrap());
+        c
+    }
+
+    #[test]
+    fn a_census_adds_up_its_records() {
+        let c = census(&[
+            r#"{"ranks": [1, 1, 3]}"#,
+            r#"{"ranks": [1, 2], "slot": 4}"#,
+            r#"{"ranks": [0]}"#,
+            r#"{"ranks": []}"#,
+            r#"{"block": 3, "chain": [[1, 2], [4, 3, 2]], "siblings": [[4, 9]]}"#,
+            r#"{"block": 4, "chain": [[7, 7, 5]]}"#,
+        ]);
+        let mean = |sum, of| Mean { sum, of };
+        assert_eq!(c.right[..4], [mean(2.0, 3.0), mean(1.0, 2.0), mean(0.0, 1.0), Mean::default()]);
+        let given = c.given();
+        assert_eq!(given[0][..2], [2.0 / 3.0, 0.0]);
+        assert_eq!(given[1][..3], [0.5, 0.5, 0.0]);
+        assert_eq!((given[2][..4].to_vec(), given[3]), (vec![0.0, 0.0, 1.0, 0.0], [0.0; RANKS]));
+        assert_eq!((c.routes, c.shared), (mean(8.0, 3.0), mean(1.0, 2.0)));
+        assert_eq!(c.distinct[..3], [mean(4.0, 2.0), mean(4.0, 1.0), Mean::default()]);
+        assert!((c.expected_distinct(2).unwrap() - 92.0 * (1.0 - (-16.0f64 / 3.0 / 92.0).exp())).abs() < 1e-12);
+        assert!((mean(1.0, 4.0).error() - 0.1875f64.sqrt() / 2.0).abs() < 1e-12 && Mean::default().error() == f64::INFINITY);
+        assert_eq!((Census::default().expected_distinct(3), Census::default().given()), (None, [[0.0; RANKS]; MAX_WINDOW_DRAFTS]));
+
+        for bad in [
+            r#"{"ranks": [2, 1]}"#,
+            r#"{"ranks": [9]}"#,
+            r#"{"ranks": [1.5]}"#,
+            r#"{"ranks": [-1]}"#,
+            r#"{"ranks": 3}"#,
+            r#"{"ranks": [1, 1, 1, 1, 1, 1, 1, 1]}"#,
+            r#"{"chain": []}"#,
+            r#"{"chain": [[1], 2]}"#,
+            r#"{"chain": [[1]], "siblings": 4}"#,
+            r#"{"chain": [[1], [1], [1], [1], [1], [1], [1], [1], [1]]}"#,
+            r#"{"siblings": [[1]]}"#,
+            "{}",
+            "[1]",
+        ] {
+            let mut same = c.clone();
+            assert!(same.record(&Json::parse(bad).unwrap()).is_err() && same == c, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_counters_of_a_server_are_read_as_what_they_grew_by() {
+        let metrics = |drafts: u32, first: u32, second: u32| {
+            format!(
+                "# HELP vllm:moe_active_k Mean active routes per token.\nvllm:moe_active_k 8.5\nvllm:moe_active_k_max 40.0\n\
+                 vllm:moe_distinct_experts_per_step 19.0\n\
+                 vllm:spec_decode_num_drafts_total{{engine=\"0\",model_name=\"m\"}} {drafts}.0\n\
+                 vllm:spec_decode_num_accepted_tokens_per_pos_total{{engine=\"0\",position=\"0\"}} {first}.0\n\
+                 vllm:spec_decode_num_accepted_tokens_per_pos_total{{engine=\"0\",position=\"1\"}} {second}.0\n"
+            )
+        };
+        let mut c = Census::default();
+        c.counted(&metrics(100, 60, 30), &metrics(300, 200, 100));
+        assert_eq!(c.right[..3], [Mean { sum: 140.0, of: 200.0 }, Mean { sum: 70.0, of: 140.0 }, Mean::default()]);
+        // A second server adds to it, from its start.
+        c.counted("", &metrics(100, 60, 30));
+        assert_eq!(c.right[..2], [Mean { sum: 200.0, of: 300.0 }, Mean { sum: 100.0, of: 200.0 }]);
+        c.routed(&metrics(0, 0, 0), 3);
+        assert_eq!((c.routes.get(), c.distinct[2].get(), c.distinct[1].get()), (Some(8.5), Some(19.0), None));
+        assert!((c.expected_distinct(3).unwrap() - 22.27).abs() < 0.01);
+        // What was not counted changes nothing.
+        let same = c.clone();
+        c.counted("", "");
+        c.routed("vllm:moe_active_k 0.0\nvllm:moe_distinct_experts_per_step 0.0\n", 3);
+        assert_eq!(c, same);
+    }
+
+    /// Tokens, ms and rows of every window there is below a node, for a node that holds for sure.
+    fn all(p: &Prices, given: &Given, ranks: usize, depth: usize, at: usize) -> Vec<(f64, f64, usize)> {
+        let mut windows = vec![(0.0, 0.0, 0)];
+        if at < depth {
+            let below = all(p, given, ranks, depth, at + 1);
+            for (rank, g) in given[at][..ranks].iter().enumerate() {
+                let ms = if rank == 0 { p.chain[at] } else { p.sibling };
+                let node = |w: &(f64, f64, usize)| below.iter().map(|b| (w.0 + g * (1.0 + b.0), w.1 + ms + b.1, w.2 + 1 + b.2)).collect::<Vec<_>>();
+                let with: Vec<_> = windows.iter().flat_map(node).collect();
+                windows.extend(with);
+            }
+            windows.iter_mut().filter(|w| at > 0 && w.2 > 0).for_each(|w| w.1 += p.draft);
+        }
+        windows
+    }
+
+    #[test]
+    fn the_best_window_is_the_best_of_all_there_are() {
+        let mut rng = SplitMix64(5);
+        let (mut branched, mut chains) = (0, 0);
+        for case in 0..60 {
+            let mut given: Given = [[0.0; RANKS]; MAX_WINDOW_DRAFTS];
+            for g in &mut given[..3] {
+                g[0] = 0.2 + 0.7 * rng.unit();
+                g[1] = (1.0 - g[0]) * rng.unit();
+            }
+            let costs = if case % 2 == 0 { BatchCosts::device() } else { BatchCosts::measured() };
+            let (shared, streams) = (rng.unit(), [1, 2, 4, 8][case % 4]);
+            let prices = Prices::new(shared, streams, &costs);
+            let v = Verdict::of(&given, shared, streams, &costs);
+            for (ranks, best) in [(1, v.chain), (2, v.tree)] {
+                let windows = all(&prices, &given, ranks, 3, 0);
+                assert_eq!(windows.len(), [4, 676][ranks - 1]);
+                let rate = windows.iter().map(|w| (1.0 + w.0) / (prices.first + w.1)).fold(0.0, f64::max);
+                assert!((best.rate() - rate).abs() < 1e-9, "case {case}, {ranks} ranks: {best:?}, not {rate}");
+            }
+            assert!(v.chain.siblings == 0 && v.gain() >= 0.0 && (v.gain() > 0.0) == (v.tree.siblings > 0), "{v:?}");
+            branched += usize::from(v.tree.siblings > 0);
+            chains += usize::from(v.tree == v.chain);
+        }
+        assert!(branched > 5 && chains > 5 && branched + chains == 60, "{branched}, {chains}");
+    }
+
+    #[test]
+    fn a_chain_costs_here_what_its_program_does() {
+        for costs in [BatchCosts::device(), BatchCosts::measured()] {
+            for streams in [1, 3, 4, 8] {
+                let given: Given = std::array::from_fn(|_| [0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                let v = Verdict::of(&given, 0.5, streams, &costs);
+                let chains = [0, 1, 2, 3, 4, 5, 6, 7].map(|drafts| Verdict::chain(&given, drafts, streams, &costs));
+                let best = chains.iter().max_by(|a, b| a.rate().total_cmp(&b.rate())).unwrap();
+                assert!(best.drafts > 0 && best.drafts == v.chain.drafts, "{v:?}, not {best:?}");
+                assert!((best.ms - v.chain.ms).abs() < 1e-9 && (best.tokens - v.chain.tokens).abs() < 1e-9, "{v:?}, not {best:?}");
+                assert_eq!((v.tree, v.go()), (v.chain, false));
+            }
+        }
+        // Main's row holds the experts such a row is expected to add: one that reads as many costs a jump more.
+        let (costs, model) = (BatchCosts::device(), StepModel::REFERENCE);
+        let expected = (model.distinct_experts(3.0) - model.distinct_experts(2.0)) / model.shape.active_routes;
+        assert!((sibling_ms(1.0 - expected, 1, &costs) - 1.74 - costs.alone().jump_ms).abs() < 1e-9);
+        assert!(sibling_ms(1.0, 8, &costs) > 1.6 && sibling_ms(0.0, 1, &costs) < 2.3);
+    }
+
+    #[test]
+    fn a_tree_needs_a_second_candidate_that_is_often_right() {
+        let right = [0.676, 0.596];
+        for costs in [BatchCosts::device(), BatchCosts::measured()] {
+            let least = |shared, streams, gain| Verdict::least_caught(&right, shared, streams, &costs, gain);
+            let mut last = 1.0;
+            for shared in [0.0, 0.5, 1.0] {
+                let (even, go) = (least(shared, 1, 0.0).unwrap(), least(shared, 1, Verdict::GO).unwrap());
+                assert!(even < go && go < last, "{shared}: {even}, {go}");
+                last = go;
+                // At the least share it goes, and just below it does not.
+                let given =
+                    |caught: f64| std::array::from_fn(|p| right.get(p).map_or([0.0; RANKS], |r| [*r, caught * (1.0 - r), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+                assert!(Verdict::of(&given(go), shared, 1, &costs).go() && !Verdict::of(&given(go - 0.002), shared, 1, &costs).go());
+            }
+            // In a step that others share a ms is worth more, and no second candidate makes up for it.
+            assert!(least(1.0, 2, 0.0) > least(1.0, 1, 0.0));
+            assert_eq!([4, 5, 6, 8].map(|streams| least(1.0, streams, 0.0)), [None; 4]);
+        }
+    }
+}
