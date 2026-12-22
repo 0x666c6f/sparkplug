@@ -6,7 +6,6 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use serde_json::{json, Value};
-use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{ArchId, RecipeId};
 use sparkplug_core::numerics::{f32_to_bf16, round_bf16};
@@ -18,7 +17,6 @@ use sparkplug_format::fixture::parts::Parts;
 use sparkplug_format::fixture::qwen4 as fx;
 use sparkplug_format::formats::int4::quantize;
 use sparkplug_format::{convert, verify, ConvertOptions, MemStore, MmapStore, ResidencyPolicy, Tekken, VerifySources};
-use sparkplug_models::model_from_store;
 use sparkplug_models::qwen4::{Artifact, BlockState, Config, DraftLayer, Gate, MemoryTable, Model, NgramHash, NgramTable, Selection, State};
 
 const SEED: u64 = 7;
@@ -340,10 +338,6 @@ fn lacks_a_tensor(recipe: RecipeId, never_read: &[&str]) {
     assert!(e.contains("tiny_qwen4, in an artifact of qwen4_moe"), "{e}");
     let e = whole(&Parts { arch: ArchId::TINY_DENSE, ..good.clone() }).unwrap_err().to_string();
     assert!(e.contains(&format!("not a Qwen4 MoE artifact (tiny_dense, recipe {})", recipe.name())), "{e}");
-    // And the engine, which has no kernels for this one, says so.
-    let store = MemStore::from_bytes(&good.seal().unwrap()).unwrap();
-    let e = model_from_store(&store, &RouterConfig::default()).map(|_| ()).unwrap_err().to_string();
-    assert!(e.contains("tiny_qwen4") && e.contains("no program for Qwen4 MoE"), "{e}");
 }
 
 /// Overwrites a BF16 tensor of a checkpoint with what `f` makes of its values.

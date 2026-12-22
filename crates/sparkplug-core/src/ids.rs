@@ -23,8 +23,8 @@ impl ArchId {
     /// attention, SwiGLU MLP, no routed experts (ADR-011's `dense` profile).
     pub const DENSE_GQA: ArchId = ArchId(2);
     /// Qwen4 MoE (Qwen4-35B-A3B): Gated DeltaNet and indexed sparse attention under a residual of
-    /// four streams, routed FP8 experts and an n-gram table (ADR-014). It has an artifact and a CPU
-    /// reference model (`sparkplug_models::qwen4`), and no program that an engine runs yet.
+    /// four streams, routed FP8 experts and an n-gram table (ADR-014). Its program
+    /// (`sparkplug_models::qwen4`) runs on the reference backend alone.
     pub const QWEN4_MOE: ArchId = ArchId(3);
     pub const TINY_FIXTURE: ArchId = ArchId(0x8000_0001);
     /// The tiny dense test architecture: the `DENSE_GQA` program over test dimensions.
@@ -49,7 +49,7 @@ impl ArchId {
         matches!(self, ArchId::DENSE_GQA | ArchId::TINY_DENSE)
     }
 
-    /// The architectures of the Qwen4 MoE reference model (`sparkplug_models::qwen4`).
+    /// The architectures of the Qwen4 MoE program (`sparkplug_models::qwen4`).
     pub fn is_qwen4(self) -> bool {
         matches!(self, ArchId::QWEN4_MOE | ArchId::TINY_QWEN4)
     }
