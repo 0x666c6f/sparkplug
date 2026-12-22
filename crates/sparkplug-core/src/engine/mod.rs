@@ -36,6 +36,7 @@ pub use k::KPolicy;
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
+pub use step::control_bytes;
 
 use crate::arch::ModelArch;
 use crate::backend::{Backend, SPK_FULL_K_ENTRIES};

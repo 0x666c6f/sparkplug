@@ -402,6 +402,34 @@ impl Active {
     }
 }
 
+struct ControlSizes {
+    controls: usize,
+    ctl: u64,
+    slot: u64,
+    ids: u64,
+    bitmap: u64,
+}
+
+impl ControlSizes {
+    fn new(active_slots: u32, entries: u32, prefill_rows: u32) -> Self {
+        // Prefill can place more slots than a decode graph has entries.
+        let controls = active_slots.min(prefill_rows).max(entries) as u64;
+        Self {
+            controls: controls as usize,
+            ctl: controls * SpkStepCtl::BYTES as u64,
+            slot: controls * SpkSlotView::BYTES as u64,
+            ids: prefill_rows as u64 * 2 * 4, // Packed ids and their per-row successors.
+            bitmap: controls * 16,
+        }
+    }
+}
+
+/// Engine control and ID buffer bytes outside the architecture's scratch plan.
+pub fn control_bytes(active_slots: u32, entries: u32, prefill_rows: u32) -> u64 {
+    let sizes = ControlSizes::new(active_slots, entries, prefill_rows);
+    sizes.ctl + sizes.slot + sizes.ids + sizes.bitmap
+}
+
 impl Runner {
     /// `slots` requests are active at once, at most.
     fn start(
@@ -431,12 +459,11 @@ impl Runner {
         }
         let step_rows = program_rows(runtime_profile, backend.max_program_rows(), Operands::One);
         let entries = cfg.step_batch.min(backend.caps().step_entries).min(arch.max_step_entries()).min(step_rows).clamp(1, slots as u32);
-        // Prefill can place more slots than a decode graph has entries.
-        let controls = slots.min(cfg.max_prefill_rows as usize).max(entries as usize);
-        let ctl = backend.alloc(controls as u64 * SpkStepCtl::BYTES as u64, MemClass::Control)?;
-        let slot = backend.alloc(controls as u64 * SpkSlotView::BYTES as u64, MemClass::Control)?;
-        let ids = backend.alloc(cfg.max_prefill_rows as u64 * 2 * 4, MemClass::Scratch)?;
-        let bitmap = backend.alloc(16 * controls as u64, MemClass::Control)?;
+        let sizes = ControlSizes::new(slots as u32, entries, cfg.max_prefill_rows);
+        let ctl = backend.alloc(sizes.ctl, MemClass::Control)?;
+        let slot = backend.alloc(sizes.slot, MemClass::Control)?;
+        let ids = backend.alloc(sizes.ids, MemClass::Scratch)?;
+        let bitmap = backend.alloc(sizes.bitmap, MemClass::Control)?;
         let control = ControlAddrs { ctl: ctl.dev, slot: slot.dev, ids: ids.dev, checkpoint_bitmap: bitmap.dev, checkpoint_out: pool.checkpoint_staging() };
         let spec = arch.spec().clone();
         // Row `r` of a window writes ring entry `ring_base + 1 + r`, and the entry at `ring_base`
@@ -509,7 +536,7 @@ impl Runner {
                 KPolicy::Priced(costs) => Some(costs),
             },
             programs: 0,
-            residents: vec![None; controls],
+            residents: vec![None; sizes.controls],
             cfg,
             backend,
             pool,
