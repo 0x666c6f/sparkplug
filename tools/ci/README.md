@@ -15,6 +15,7 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 | `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
 | `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc; without nvcc it says what it leaves out |
 | `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models. One test skips by name for as long as the server refuses `response_format` |
+| `tools` | the tests of [step_sim](../step_sim) and of the [ledger](../prod_bench/ledger.py), whose rows are checked too |
 
 ## Skipping is a failure
 
@@ -37,6 +38,8 @@ need the device.
   run by hand ([below](#waived-tests)).
 - No other test may skip. A test that is waived or needs a file is named, never a whole file or crate.
 - The judge has its own tests, [test_cpu_suite.py](test_cpu_suite.py). The `test` stage runs them first.
+- The `kernels` stage passes where its tests skip: some need nvcc, and some a recording of a step
+  ([KERNEL_LAB.md](../../docs/KERNEL_LAB.md)).
 
 ### Waived tests
 

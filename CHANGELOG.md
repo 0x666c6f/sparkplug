@@ -22,6 +22,7 @@ All notable changes to this project are documented in this file. The format is b
   not run on a GPU yet ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
 - [docs/PERF_LEDGER.md](docs/PERF_LEDGER.md) lists what was measured, each number with its commit and the load of the
   machine. `tools/prod_bench/ledger.py` makes a row from a report.
+- `tools/step_sim` tells how long a decode step takes, from the bytes it reads and the kernels it launches.
 
 ### Changed
 

@@ -27,13 +27,14 @@ windows of eight rows, one read per expert for all rows, and a faster head scree
 
 - **R2:** K09 takes a window of eight rows, because parts of its block share memory (§3.1).
 - **R4:** the kernel that reads each expert once keeps five things, and so gives every row the bits it had (§3.2).
-  It saved 57 to 69 % of what its bytes promise at 8 rows, 57 % at 16 and 45 % at 24 (§3.3).
+  It saved 37 to 50 % of what its bytes promise at 8 rows, 43 to 46 % at 16 and 36 % at 24 (§3.3).
 - **R6** brought the head screen of 24 rows from 3.6 to 3.3 ms. The steps the engine runs by default have at most 16.
-- **Bytes explain a step's time:** what `plan.py` counts, at 225 GB/s, is 89 to 98 % of the measured step from 3
-  rows to 24 (§3.4). `tools/step_sim` makes a time of them, within 5 % of the steps timed so far.
-- **Different texts share fewer experts than the rows of one text.** A step of eight streams needs about 85 a
-  layer, not 71 (§3.4).
-- **At eight streams the experts end last:** for 5.7 of 37.2 ms only they run (§3.5).
+- **Bytes explain a step's time:** what `plan.py` counts, at 225 GB/s, is 82 to 99 % of the measured step from 3
+  rows to 24 (§3.4). `tools/step_sim` makes a time of them, within 5 % of 48 of the 49 steps timed so far.
+- **A step of eight streams needs 75 different experts a layer** for its 135 routes. That was counted. This document
+  used to say about 85, read off the time of the forks (§3.4).
+- **At eight streams the experts end last:** for 2.8 of 36.1 ms only they run. It was 5.7 of 37.2 before they started
+  earlier in a block, 4b12075 (§3.5).
 - **16 streams in one step:** three launchers the engine uses refuse 16 × 1 rows, two more refuse 16 × 2, and K03
   and K08 change to other kernels without a word (§3.7).
 
@@ -137,7 +138,7 @@ for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # ab
   every value of the batch kernels with the line kernel's. It also looks for fused operations in the machine code,
   with nvcc and cuobjdump.
 - `test_plan.py` and `test_anatomy.py` make small exports with invented times (`fake_export.py`). They also read
-  real ones, eleven in `test_plan.py`, in the folders that `KLAB_EXPORTS` lists, separated by colons. Without it
+  real ones, fifteen in `test_plan.py`, in the folders that `KLAB_EXPORTS` lists, separated by colons. Without it
   those tests are skipped.
 
 The two stand-ins, `RECORDER` and `RUNNER`, are C++ inside the tests, since they must link with the launchers and
@@ -172,7 +173,8 @@ Such changes came while the lab was being built, and since:
   for its weights, which no launch shows.
 - 83323cb: `test_limits.py` named the scan's copy for two rows and its 16 bytes more a block, `--check` its registers.
   4b12075 gives K03 36 blocks for the stream's first matrix behind a fork, and nothing named that, because no call
-  of `test_limits.py` was behind one. It has such calls now (`first`).
+  of `test_limits.py` was behind one. It has such calls now (`first`). `plan.py --check` tells older exports from
+  today's by both, and says so (`K03 48 blocks`, `DSA scan with one, three or four rows a copy`).
 
 ## 3. Findings
 
@@ -235,19 +237,19 @@ GB10 it holds: `tests/experts.rs` compares the two kernels there for 1 to 24 row
 ### 3.3 What R4 and R6 saved
 
 Since 4546809 a batch of four streams or more makes one draft a stream, so eight streams run 16 rows a step, not
-24. `plan.py` gives the bytes of the experts, trunk and drafter `[ESTIMATE: §3.4]`; `step_sim` the time they should
-save; the last column is what the step lost in time, in nsys, one run each `[MEASURED: MEASURED.md, R4]`:
+24. `plan.py` gives the bytes of the experts, trunk and drafter `[ESTIMATE: §3.4]`; `step_sim` the time between
+f24d4d4 and 5368f1c; the last column is what the step lost in time, in nsys, one run each `[MEASURED: MEASURED.md, R4]`:
 
 | Step | Rows | Needed, MB | Line kernel read, MB | Batch kernel reads, MB | `step_sim` | Measured |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 × 8, K = 7 | 8 | 2,608 | 3,113 | 2,608 | −1.6 ms | −1.2 ms, no nsys |
-| 4 × 2, default | 8 | 2,742 | 3,122 | 2,749 | −1.2 ms | −1.1 ms |
-| **8 × 2, default** | 16 | 4,531 | 5,817 | 4,558 | **−4.1 ms** | **−3.0 to −3.2 ms** |
-| 8 × 3 | 24 | 5,791 | 8,411 | 5,847 | −8.3 ms | −4.9 ms |
+| 1 × 8, K = 7 | 8 | 2,163 | 2,925 | 2,163 | −2.1 ms | −1.2 ms, no nsys |
+| 4 × 2, default | 8 | 2,487 | 3,007 | 2,496 | −1.4 ms | −1.1 ms |
+| **8 × 2, default** | 16 | 3,926 | 5,580 | 3,962 | **−2.1 ms** | **−3.0 to −3.2 ms** |
+| 8 × 3 | 24 | 4,826 | 8,096 | 4,901 | −7.2 ms | −4.9 ms |
 
-- **The more rows, the less of its bytes' time a second read had cost.** So the kernel saved three quarters or more
-  of the estimate up to 16 rows, and 60 % of it at 24. In the server, in turn with f24d4d4, c4 gained 3 %, c8 6 %, and
-  c8 with 24 rows 13 % decode tok/s `[MEASURED: M2_NOTES.md §13]`.
+- **A second read had cost half as much as a first one, or less.** What the kernel saved is 0.37 to 0.50 of its bytes'
+  time at 233 GB/s for 8 rows, 0.43 to 0.46 for 16 and 0.36 for 24. The rest had come from the L2 cache. In the server,
+  in turn with f24d4d4, c4 gained 3 %, c8 6 %, and c8 with 24 rows 13 % decode tok/s `[MEASURED: M2_NOTES.md §13]`.
 - **How its blocks are placed counts as much as its bytes.** 8 × 2 steps of trials that load the same bytes took
   37.5 to 44.8 ms `[MEASURED: the exports x-w1-4 and x-fit]`. Four blocks of W1 and one of W2 an SM landed, where
   five and two would fit.
@@ -263,72 +265,79 @@ Launches are what the source does; bytes and times are `[ESTIMATE]`s:
 
 | Streams × rows | Launches | Weights, MB | As loaded, MB | State, MB | At 225 GB/s | Measured step |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 × 3 | 569 | 3,835 | 3,929 | 105 | 17.9 ms | 18.0 ms, server, 6d795e7 |
-| 1 × 8 | 842 | 5,809 | 5,860 | 188 | 26.9 ms | 28.5 ms, no nsys, 6d795e7 |
-| 2 × 3 | 699 | 4,834 | 4,867 | 209 | 22.6 ms | 25.1 ms, `x-24-w2b1` |
-| 4 × 2 | 674 | 5,305 | 5,388 | 352 | 25.5 ms | 26.1 ms, server, 9237063 |
-| 8 × 2 | 795 | 7,093 | 7,393 | 704 | 36.0 ms | 37.1 ms, `x-z8-z2a` |
-| 8 × 3 | 827 | 8,460 | 8,892 | 837 | 43.2 ms | 48.8 ms, nsys, 5368f1c |
+| 1 × 3 | 569 | 3,743 | 3,885 | 105 | 17.7 ms | 18.0 ms |
+| 1 × 8 | 842 | 5,364 | 5,415 | 187 | 24.9 ms | 27.1 ms |
+| 2 × 3 | 699 | 4,628 | 4,663 | 209 | 21.7 ms | 25.1 ms, older kernels, `x-24-w2b1` |
+| 4 × 2 | 674 | 5,050 | 5,135 | 352 | 24.4 ms | 26.0 ms |
+| 8 × 2 | 795 | 6,488 | 6,797 | 704 | 33.3 ms | 37.2 ms |
+| 8 × 3 | 827 | 7,495 | 7,946 | 837 | 39.0 ms | 47.7 ms |
 
-- **The plan matches what ran.** Every kernel of the 1,528 steps in the twelve exports of `test_plan.py` is where
-  `plan.py` has it `[MEASURED]`. Eleven are of earlier builds. `x-f8-b`, which the GPU lane recorded on 2026-12-22,
-  is of today's: grids, threads and shared memory of its 55 steps are as planned too, for 1 to 8 streams. So are
-  those of the 642 steps in five more of its recordings (`x-f8-a`, `x-f4-a`, `x-f4-b`, `f1a`, `f1b`).
+Measured without nsys on 83323cb, [PERF_LEDGER.md](PERF_LEDGER.md), where nothing else is said.
+
+- **The plan matches what ran.** Every kernel of the 1,874 steps in the fifteen exports of `test_plan.py` is where
+  `plan.py` has it `[MEASURED]`. Twelve are of earlier builds. `f1a`, `x-f4-b` and `x-f8-b`, which the GPU lane
+  recorded on 2026-12-22, are of today's: grids, threads and shared memory of their 349 steps are as planned too, for 1
+  to 8 streams.
 - **Bytes predict time.** Over ADR-003's twelve cases (2 to 8 streams, K = 1 and 2, measured before a738908),
-  the bytes loaded, at 225 GB/s, are 89 to 96 % of the measured step. The steps in the table are at 89 to 99 %.
-- **Different texts share fewer experts.** One text's rows pick from about 92 equally likely experts of a layer's
-  512 (the study's fit, `byte_budget.py`). If eight texts picked from the same 92, a step of 8 × 2 rows would need
-  71 a layer. But with every expert read once, the forks of such steps last longer than those bytes take at 233
-  GB/s. Were all of that more experts, they would be so many `[MEASURED: x-q8-r7, x-z8-z2a, x-z8-z2b, x-c4-b1; 103
-  steps of eight streams, 42 of four, 4 to 14 of the others]`:
+  the bytes loaded, at 225 GB/s, are 87 to 94 % of the measured step. The steps in the table are at 82 to 99 %, and
+  the more rows, the less.
+- **How many different experts a layer reads** was counted on real text `[MEASURED: kern2.out for one stream,
+  MEASURED.md, R8, for several; raw logs, which are not part of this repository]`. R8 names the rows of a step; the
+  streams follow from the engine's default K. 1 × 3 and 8 × 2 come from many steps, the others from the few at the end
+  of a run:
 
-  | Streams of two rows | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
-  |---|---:|---:|---:|---:|---:|---:|---:|
-  | Experts of one text's rows | 28 | 39 | 48 | 55 | 61 | 67 | 71 |
-  | By the time of the forks | 31 | 44 | 55 | 56 | 68 | 75 | 84 |
-  | Each text's 92 from a pool of 150 | 29 | 42 | 53 | 63 | 72 | 80 | 87 |
+  | Streams × rows | 1 × 3 | 3 × 3 | 5 × 2 | 6 × 2 | 7 × 2 | 8 × 2 |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Counted | 19.3 | 44.4 | 52.1 | 58.2 | 70.9 | 75.2 |
+  | `plan.py` | 20.3 | 50.6 | 56.2 | 63.4 | 69.8 | 75.3 |
+  | The study's fit, for any texts | 22.2 | 51.8 | 55.3 | 61.5 | 66.6 | 70.9 |
 
-  So `plan.py` takes each text's 92 from a pool of 150 `[ESTIMATE]`. Nobody has counted them (§4).
-- **What a second read cost** follows from the kernel that did away with it: 0.57 to 0.69 of a first one at 8 rows,
-  0.57 at 16 and 0.45 at 24 `[ESTIMATE: §3.3's bytes at 233 GB/s, and its times]`. `step_sim` takes 0.75 for all,
-  which fits the whole steps best. Outside the experts one call shows the full price by itself: since b6f4d18 a
-  window of three rows reads `eagle` once, not twice. That is 10.9 MB less, 48 µs at 225 GB/s `[ESTIMATE]`, and
-  nsys saw 49 µs less (102 to 52.7, its commit message).
+  `plan.py` lets one text's rows pick from 55 equally likely experts, and has those of all texts among 112 of the
+  layer's 512 `[ESTIMATE: fits to these counts, and for five to eight rows of one text, which nobody has counted, to the
+  time of the steps]`. The study's fit, which `byte_budget.py` and CUDA_KERNELS.md §4.2 use, has 92 for all.
+- **A fork takes longer than its bytes:** 3 to 6 µs at 3 rows, 25 to 37 at 8 and 50 to 70 at 16, beside 430, 680 and
+  1,000 `[MEASURED: f1a, f1b, x-f4-*, x-end4*, x-f8-*, x-end8*, at 233 GB/s with the experts of plan.py]`. This document
+  had taken that time for more experts, 87 a layer at eight streams, before anybody counted them.
+- **What a second read cost** is in §3.3. `step_sim` takes 0.65 of a first one for all, which fits the whole steps
+  best. Outside the experts one call shows the full price by itself: since b6f4d18 a window of three rows reads
+  `eagle` once, not twice. That is 10.9 MB less, 48 µs at 225 GB/s `[ESTIMATE]`, and nsys saw 49 µs less (102 to 52.7,
+  its commit message).
 - **Batching K05, K11 and K12** (20abb17) took an 8 × 3 step from 1,303 launches to 827.
 
 ### 3.5 Where a step's time goes
 
-`anatomy.py`, means over the steady steps `[MEASURED: exports of 2026-12-22]`. `c1-r7` and `x-q8-r7` are of 6d795e7,
+`anatomy.py`, means over the steady steps `[MEASURED: exports of 2026-12-22]`. `f1a` and `x-end8a` are of 83323cb,
 `c8line` is of f24d4d4, before experts were read once.
 
-| | 1 × 3 rows, `c1-r7` | 8 × 2 rows, `c8line` | 8 × 2 rows, `x-q8-r7` |
+| | 1 × 3 rows, `f1a` | 8 × 2 rows, `c8line` | 8 × 2 rows, `x-end8a` |
 |---|---:|---:|---:|
-| Step | 19.33 ms | 42.77 ms | 37.15 ms |
-| Trunk, head, drafter | 16.32, 1.36, 1.65 ms | 38.36, 2.30, 2.11 ms | 33.23, 1.91, 2.01 ms |
-| Both lanes busy | 9.69 ms | 18.63 ms | 19.34 ms |
-| Main lane alone | 8.99 ms | 16.50 ms | 12.12 ms |
-| Side lane alone | 0.64 ms | 7.59 ms | 5.65 ms |
+| Step | 18.06 ms | 42.77 ms | 36.05 ms |
+| Trunk, head, drafter | 15.32, 1.17, 1.56 ms | 38.36, 2.30, 2.11 ms | 32.23, 1.85, 1.97 ms |
+| Both lanes busy | 9.21 ms | 18.63 ms | 24.97 ms |
+| Main lane alone | 8.28 ms | 16.50 ms | 8.30 ms |
+| Side lane alone | 0.55 ms | 7.59 ms | 2.78 ms |
 
 The largest calls, with the time on their lane and their share of the step. Time with both lanes busy counts
 half to each:
 
 | Call | 1 × 3 rows | 8 × 2 rows, before | 8 × 2 rows |
 |---|---:|---:|---:|
-| Experts (K06, K08) | 6.84 ms, 19 % | 22.15 ms, 35 % | 21.17 ms, 36 % |
-| `wqkv_gate` (K03) | 5.52 ms, 24 % | 6.29 ms, 14 % | 5.75 ms, 14 % |
-| `shared_w1`, `shared_w2` (K03) | 4.01 ms, 13 % | 7.03 ms, 11 % | 8.00 ms, 12 % |
-| GDP (K09) | 0.41 ms, 1 % | 4.22 ms, 7 % | 3.53 ms, 7 % |
-| DSA (K11, K12) | 1.82 ms, 5 % | 6.66 ms, 10 % | 5.46 ms, 8 % |
-| Router (K05) | 2.05 ms, 5 % | 2.22 ms, 3 % | 2.21 ms, 3 % |
-| Head screen (K13) | 1.35 ms, 7 % | 2.26 ms, 5 % | 1.87 ms, 5 % |
+| Experts (K06, K08) | 6.52 ms, 20 % | 22.15 ms, 35 % | 23.57 ms, 36 % |
+| `wqkv_gate` (K03) | 5.16 ms, 24 % | 6.29 ms, 14 % | 6.79 ms, 12 % |
+| `shared_w1`, `shared_w2` (K03) | 3.77 ms, 13 % | 7.03 ms, 11 % | 5.65 ms, 9 % |
+| GDP (K09) | 0.40 ms, 2 % | 4.22 ms, 7 % | 7.42 ms, 12 % |
+| DSA (K11, K12) | 1.52 ms, 5 % | 6.66 ms, 10 % | 5.34 ms, 8 % |
+| Router (K05) | 1.90 ms, 5 % | 2.22 ms, 3 % | 2.38 ms, 3 % |
+| Head screen (K13) | 1.17 ms, 6 % | 2.26 ms, 5 % | 1.81 ms, 5 % |
 
-The step is 5.6 ms shorter, though the experts' lane is busy only 1 ms less. The rest is the mixer's, which ran
-alone for 16.5 ms and now does for 12.1.
+The step is 6.7 ms shorter, though the experts' lane is busy 1.4 ms longer. What went away is time in which one lane
+ran alone: it was 24.1 ms and is 11.1. K09 takes longer than before because it now shares the memory with the experts.
 
 **Since R4 the experts end last.** At 8 × 2 rows it used to be the mixer. The side lane has the higher priority, its
 grid filled every SM, and the mixer's next kernel found no room: over a step's forks it ended 3.6 ms after the
-experts. The batch kernels leave it room. Now the mixer is done first, and the experts end 5.6 ms after it.
-M2_NOTES §9 tried to favour the main lane and lost, but at one stream, where the experts are far shorter.
+experts. The batch kernels leave it room, and then the experts ended 5.6 ms after the mixer (`x-q8-r7`). Since 4b12075
+they start earlier in a block, and it is 2.7 ms. M2_NOTES §9 tried to favour the main lane and lost, but at one stream,
+where the experts are far shorter.
 
 ### 3.6 Kernels with little room left
 
@@ -351,7 +360,7 @@ Spills, bytes per thread, stores and loads `[MEASURED: nvcc 13.0.88]`. They say 
 | `k_router_gate_rows`, `k_router_gate<1,12>` | 12 | 16 | steps of more than 8 rows, and of 1 |
 | `k_head_screen<3>`, `<4>`, and `<2>` | 16, 8 | 16, 8 | steps of 2 to 4 rows |
 
-K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 12 bytes or less. `k_dsa_scan<3>` spills none since 83323cb,
+K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 8 and 12 bytes. The index scan no longer spills (83323cb),
 and the shapes of K13 and K03 that spilled the most are gone (6d795e7, 571e5f4). The head screen's few bytes are the
 price of 40d532e, which keeps a line of parameters in registers and is faster all the same: three rows 1,194 → 1,098
 µs. For more than 16 rows K13 has 240 registers a thread; 255 is the most.
@@ -384,7 +393,6 @@ of eight. What one program would need:
 
 ## 4. What is still open
 
-- **Experts per step.** Bytes rest on two fits: 8.46 routes a row over 92 equally likely experts for one text, and
-  a pool of 150 for several (§3.4). Counting the different experts of a layer in one run with eight prompts
-  would replace the second, and settle what a second read cost.
+- **Experts per step.** They were counted for three rows of one text and for 9 to 16 rows of several (§3.4). Still a
+  fit are the five to eight rows of one text that a window of K = 4 to 7 has, and 24 rows.
 - **A budget is not a time.** Registers and spills show that a kernel changed, not what the change costs.

@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""How long a decode step takes, from its bytes and from what single kernels took in recordings. No GPU.
+
+    python3 -IB tools/step_sim/step_sim.py                            1 to 8 streams with every window, drafts by MTP
+    python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1          one step: where its time goes
+    python3 -IB tools/step_sim/step_sim.py --streams 1 --k 7 --drafts 0      … a window that the host drafted
+    python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1 --if "head screen=0.5"   … if a call took half its time
+    python3 -IB tools/step_sim/step_sim.py --check                    against the steps timed so far
+    python3 -IB tools/step_sim/step_sim.py --against <export.sqlite>  against the steps of an nsys export
+    python3 -IB tools/step_sim/step_sim.py --json <file>              the costs of all steps, for the engine
+
+The calls, launches and bytes of a step come from tools/kernel_lab/plan.py. A call alone takes 2 µs a launch,
+its bytes at 233 GB/s, and what its kernel computes on top. The two lanes of a fork share the memory, so a fork
+takes as long as its longer lane, or as the bytes of both and a few µs in which not both lanes read.
+
+Every time printed here is an [ESTIMATE] for a quiet host. README.md says how good it is and where it is wrong.
+Exit status: 0; 1 if --check finds an error above 5 % that README.md does not have; 2 if there is nothing to say.
+"""
+import argparse
+import itertools
+import json
+import sys
+from collections import namedtuple
+from dataclasses import replace
+from pathlib import Path
+
+LAB = Path(__file__).resolve().parents[1] / "kernel_lab"
+sys.path.insert(0, str(LAB))
+import anatomy  # noqa: E402
+import limits  # noqa: E402
+from exports import BadExport, Export  # noqa: E402
+from lab import table  # noqa: E402
+from plan import FAMILY_OF, MAX_ENTRIES, MAX_WINDOW, NANO, STEP_ROWS, Build, DoesNotFit, Shape, Step, most_k, numbers  # noqa: E402
+
+KERNELS = "83323cb"  # the commit whose kernels the tables are for
+TOLERANCE = 0.05
+
+# ---- what the model knows --------------------------------------------------------------------------------------
+# Taken from nsys recordings of 2026-12-22 (one4, h2a-c1, c8line, x-c4-line, x-line16, x-line24, x-q8-r7; for today's
+# kernels f1a, x-f4-a, x-f8-a, x-u8-z-a), call by call, as the time a call had its lane beyond its bytes and launches.
+# Only REREAD and what a fork takes for each row were fitted to the steps of `CASES`.
+
+GB_S = 233.0  # device memory, by one lane or by both [MEASURED: docs/M0_NOTES.md, 232–233]
+LAUNCH_US = 2.0  # from one kernel of a lane to the next
+REREAD = 0.65  # the price of an expert's bytes that the step has read before: the rest comes from the L2 cache
+ROW_US_PER_MB = 0.08  # K03: what each row adds for every MB of the matrix
+NORM_US = 8.0
+ROUTER_US = 16.0
+ATTENTION_US = 15.0
+TOPK_US = {"one to four rows a copy": (28.0, 1.7), "one, three or four rows a copy": (12.0, 9.5)}  # once; for each stream
+# The screens compute more than they read. By the rows of the kernel that takes them:
+HEAD_US = {1: 60, 2: 65, 3: 75, 4: 95, 8: 180, 12: 385, 16: 690, 24: 1740}
+OLDER_HEAD_US = {  # how much more by plan.py's `Build.heads`
+    "512 threads": {1: 60, 2: 75, 3: 95, 4: 100, 8: 125, 24: 0},
+    "spilling": {1: 60, 2: 75, 3: 95, 4: 100, 8: 175, 12: 95, 16: 0, 24: 350},
+}
+DRAFT_HEAD_US = {1: 50, 2: 90, 3: 120, 4: 150, 8: 180}
+# What a fork of the trunk takes beyond the bytes of its two lanes, as when the experts wait for their router: so much for
+# each of the first 16 rows and so much for each one more, for which K03 has other blocks. Recorded were 3 to 6 µs at 3
+# rows, 25 to 37 at 8 and 48 to 78 at 16, of forks that last 430, 680 and 1,000. More rows were recorded on older kernels
+# only, with 200 at 24.
+FORK_US_PER_ROW = 4.5, 12.0
+SPILLED_FORK_US = 160.0  # 13 to 16 rows on 5368f1c, before K03 had blocks for them that do not spill (571e5f4)
+# A fork of one row alone: its lanes hardly overlap (K03 has the device to itself for 140 of its 163 µs). A lone
+# stream without drafts took 14.3 ms a step [MEASURED: G-D0 on a011a9b, 70.0 tok/s], where the bytes give 13.5.
+ONE_ROW_FORK_US = 28.0
+
+
+def scratch_bytes(g=NANO):
+    """K12's partial sums, per row. They are written, and read again from the L2 cache."""
+    return 4 * limits.smqa_row_floats(g.attn_heads, g.head_dim, limits.ceil_div(g.idx_topk, limits.SMQA_CHUNK))
+
+
+def by_kernel(us, rows):
+    return next(v for most, v in us.items() if rows <= most)
+
+
+def cost(call, rows, streams, reread=REREAD, build=Build()):
+    """(bytes a call moves, µs it takes alone). `rows`: how many it serves."""
+    again = call.read - call.once
+    moved = call.once + (reread * again if call.what == "experts" else again) + call.state
+    more = 0.0
+    if FAMILY_OF[call.what] == "K03 linear":
+        more = ROW_US_PER_MB * rows * call.once / 1e6
+    elif FAMILY_OF[call.what] == "K02 norms":
+        more = NORM_US
+    elif call.what == "attention":
+        moved += rows * scratch_bytes()
+        more = ATTENTION_US
+    elif call.what == "dsa top-k":
+        once, each = TOPK_US[build.k11]
+        more = once + each * streams
+    elif call.what == "router":
+        more = ROUTER_US
+    elif call.what == "head screen":
+        more = by_kernel(HEAD_US, rows)
+        if build.heads != "once":
+            more += by_kernel(OLDER_HEAD_US["512 threads" if build.heads == "512 threads" else "spilling"], rows)
+    elif call.what == "draft head":
+        more = by_kernel(DRAFT_HEAD_US, rows)
+    return moved, LAUNCH_US * len(call.launches) + moved / GB_S / 1e3 + more
+
+
+def fork_us(rows, build):
+    """What a fork of the trunk takes beyond the bytes of both lanes."""
+    if rows == 1:
+        return ONE_ROW_FORK_US
+    each, each_more = FORK_US_PER_ROW
+    if build.k06 != "batch":  # a second read of the experts, which this build makes, hides the rest
+        return each * rows
+    if 12 < rows <= 16 and build.k03 not in ("once", "48 blocks"):
+        return SPILLED_FORK_US
+    return each * min(rows, 16) + each_more * max(rows - 16, 0)
+
+
+# ---- a step ----------------------------------------------------------------------------------------------------
+
+# bound: what sets a fork's time: "bytes", "main" or "side". us: that of `shares`, and in a fork of bytes `fork_us`.
+Part = namedtuple("Part", "block forked bound us shares")
+BEYOND = "forks, beyond their bytes"
+PARTS = "trunk, one lane", "trunk, forks", "head, sampler", "drafter"
+
+
+def part_of(block, forked):
+    where = anatomy.part_of(block)
+    return {"head": PARTS[2], "drafter": PARTS[3]}.get(where) or PARTS[forked]
+
+
+class Timed:
+    """The time of a planned step. `changes`: {call: "once" or a factor}, as --if takes them."""
+
+    def __init__(self, step, changes=None, reread=REREAD):
+        self.step, self.parts = step, []
+        changes = changes or {}
+        unknown = set(changes) - {c.what for c in step.calls}
+        if unknown:
+            raise ValueError(f"no call {', '.join(sorted(unknown))} in this step; it has {', '.join(dict.fromkeys(c.what for c in step.calls))}")
+        n = step.streams
+        for (block, forked), calls in itertools.groupby(step.calls, key=lambda c: (c.block, c.forked)):
+            rows = n if block.startswith("draft") else step.rows
+            costs = [(c, *self.changed(c, changes.get(c.what), rows, reread)) for c in calls]
+            lanes = {lane: sum(us for c, _, us in costs if c.lane == lane) for lane in ("main", "side")}
+            by_bytes = [moved / GB_S / 1e3 for _, moved, _ in costs]
+            beyond = fork_us(step.rows, step.build) if forked and part_of(block, True) == PARTS[1] else 0.0
+            if forked and sum(by_bytes) + beyond >= max(lanes.values()):
+                bound, shares, us = "bytes", by_bytes, sum(by_bytes) + beyond
+            else:
+                bound = max(lanes, key=lanes.get)
+                shares, us = [us if c.lane == bound else 0.0 for c, _, us in costs], lanes[bound]
+            self.parts.append(Part(block, forked, bound, us, [(c, moved, s) for (c, moved, _), s in zip(costs, shares)]))
+        self.ms = sum(p.us for p in self.parts) / 1e3
+
+    def changed(self, call, change, rows, reread):
+        if change == "once":
+            call = call._replace(read=call.once)
+        moved, us = cost(call, rows, self.step.streams, reread, self.step.build)
+        factor = change if isinstance(change, float) else 1.0
+        return factor * moved, factor * us
+
+    def by_part(self):
+        """Block by block, as `traced_parts` takes a recording apart: the norm in front of a fork counts with it."""
+        forks, out = {p.block for p in self.parts if p.forked}, dict.fromkeys(PARTS, 0.0)
+        for p in self.parts:
+            out[part_of(p.block, p.block in forks)] += p.us / 1e3
+        return out
+
+    def by_call(self):
+        """{(call, lane): [calls, MB, ms]}. The ms add up to the step. In a fork that the bytes bound, a call has the
+        time of its bytes, and what the fork takes beyond them stands by itself; else the lane that ends first has none."""
+        out = {}
+        for p in self.parts:
+            beyond = [(BEYOND, "both", 0.0, p.us - sum(us for _, _, us in p.shares))] if p.bound == "bytes" else []
+            for what, lane, moved, us in [(c.what, c.lane, moved, us) for c, moved, us in p.shares] + beyond:
+                t = out.setdefault((what, lane), [0, 0.0, 0.0])
+                t[0], t[1], t[2] = t[0] + 1, t[1] + moved / 1e6, t[2] + us / 1e3
+        return out
+
+    @property
+    def mb(self):
+        return sum(moved for p in self.parts for _, moved, _ in p.shares) / 1e6
+
+
+def step_ms(streams, window, drafts, build=Build(), same_text=False):
+    """ms of a step whose streams have `window` rows each and whose drafter makes `drafts`: -1 without a drafter,
+    0 where it only keeps its KV rows."""
+    return Timed(Step(Shape(streams, window - 1, drafts), build, same_text=same_text)).ms
+
+
+# ---- against what was timed ------------------------------------------------------------------------------------
+
+BEFORE = Build(k11="one, three or four rows a copy", k03="48 blocks")
+FIRST = replace(BEFORE, k09="three records", k06="by route", k03="24 warps", heads="spilling")
+BUILDS = {
+    "617613d": FIRST,
+    "419038a": FIRST,  # the same device code
+    "f24d4d4": replace(BEFORE, k06="by route", k03="24 warps", heads="spilling"),
+    "5368f1c": replace(BEFORE, k03="24 warps", heads="spilling"),  # experts read once
+    "571e5f4": replace(BEFORE, heads="spilling"),
+    "6d795e7": replace(BEFORE, heads="512 threads"),
+    "9237063": BEFORE,
+    "4b12075": Build(k11="one, three or four rows a copy"),
+    "83323cb": Build(),
+}
+# load: the host's 1-minute load. c1: what a c1 step at K = 2 took in the same session, for the busy hosts. Its ratio to
+# the quiet one says how much slower everything ran. within: the error allowed, more only for one that README.md explains.
+Case = namedtuple("Case", "what shape ms commit load c1 same_text source within", defaults=(None, False, "", TOLERANCE))
+QUIET_C1 = 18.15
+SWEEP, GATES, NOTES, LEDGER = "docs/M2_NOTES.md §12", "docs/M2_NOTES.md §1", "docs/M2_NOTES.md §10", "docs/PERF_LEDGER.md"
+CASES = [
+    Case("c1, K = 2", (1, 3, 2), 18.15, "f24d4d4", "3–4", source=SWEEP),
+    Case("c1, K = 3", (1, 4, 3), 20.89, "f24d4d4", "3–4", source=SWEEP),
+    Case("c1, K = 4", (1, 5, 4), 23.21, "f24d4d4", "3–4", source=SWEEP),
+    Case("c1, K = 5", (1, 6, 5), 26.66, "f24d4d4", "3–4", source=SWEEP),
+    Case("c1, K = 7", (1, 8, 7), 29.87, "f24d4d4", "3–4", source=SWEEP),
+    Case("c4, eight prompts", (4, 2, 1), 29.25, "617613d", "15–23", 19.18, source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 45.55, "617613d", "15–23", 19.18, source=LEDGER),
+    Case("c4, one prompt", (4, 2, 1), 25.48, "617613d", "13–21", 19.26, True, LEDGER),
+    Case("c8, one prompt", (8, 2, 1), 40.02, "617613d", "13–21", 19.26, True, LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 18.09, "419038a", "2–3", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 27.18, "419038a", "2", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 41.77, "419038a", "2", source=LEDGER),
+    Case("c4, one prompt", (4, 2, 1), 23.17, "419038a", "2", None, True, LEDGER, within=0.10),
+    Case("c8, one prompt", (8, 2, 1), 34.96, "419038a", "2", None, True, LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 27.06, "419038a", "2", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 41.33, "419038a", "2", source=LEDGER),
+    Case("c8, K = 2", (8, 3, 2), 54.33, "419038a", "3", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 27.36, "f24d4d4", "2–4", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 41.27, "f24d4d4", "2–4", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 39.88, "5368f1c", "5–22", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 38.75, "571e5f4", "5–16", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 18.02, "6d795e7", "3–6", source=LEDGER),
+    Case("c1, K = 4", (1, 5, 4), 22.95, "6d795e7", "4", source=LEDGER),
+    Case("c1, K = 7", (1, 8, 7), 28.45, "6d795e7", "3–4", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 26.46, "6d795e7", "2–3", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 38.49, "6d795e7", "2–3", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 17.94, "9237063", "2–5", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 26.13, "9237063", "2", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 38.08, "9237063", "2", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 17.99, "9237063", "1–2", source=LEDGER),
+    Case("c1, K = 4", (1, 5, 4), 22.32, "9237063", "1–2", source=LEDGER),
+    Case("c1, K = 7", (1, 8, 7), 27.65, "9237063", "1–2", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 26.18, "9237063", "2–5", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 37.86, "9237063", "2–4", source=LEDGER),
+    Case("c8, K = 2", (8, 3, 2), 48.62, "9237063", "1–2", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 17.95, "4b12075", "1–2", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 26.03, "4b12075", "2–4", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 37.24, "4b12075", "2–4", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 17.96, "83323cb", "2", source=LEDGER),
+    Case("c1, K = 4", (1, 5, 4), 21.91, "83323cb", "2", source=LEDGER),
+    Case("c1, K = 7", (1, 8, 7), 27.11, "83323cb", "1", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 25.97, "83323cb", "2–3", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 37.18, "83323cb", "2–3", source=LEDGER),
+    Case("c8, K = 2", (8, 3, 2), 47.69, "83323cb", "1–2", source=LEDGER),
+    Case("c1, K = 0", (1, 1, -1), 13.81, "83323cb", "3", source=GATES),  # 72.4 decode tok/s, one token a step
+    Case("c4, eight prompts", (4, 2, 1), 26.30, "83323cb", "2", source=NOTES),
+    Case("c8, eight prompts", (8, 2, 1), 38.29, "83323cb", "2", source=NOTES),
+    Case("c4, one prompt", (4, 2, 1), 20.64, "83323cb", "2", None, True, NOTES),
+    Case("c8, one prompt", (8, 2, 1), 25.98, "83323cb", "2", None, True, NOTES),
+]
+# docs/ADRs/ADR-003, §"K by the number of streams": {(streams, K): ms} on an older build (3abf9e1), load 4 to 14.
+# Its kernels were slower than those of f24d4d4, so the check looks at how evenly the model of these misses them.
+OLDER = {(2, 1): 22.4, (2, 2): 25.5, (3, 1): 26.2, (3, 2): 30.8, (4, 1): 28.9, (4, 2): 36.2, (5, 1): 33.3, (5, 2): 44.5, (6, 1): 37.4, (6, 2): 49.7, (8, 0): 28.25, (8, 1): 44.2, (8, 2): 59.1}
+
+
+def checked():
+    """[(Case, the model's ms, its error)]."""
+    out = []
+    for case in CASES:
+        ms = step_ms(*case.shape, BUILDS[case.commit], case.same_text) * (case.c1 or QUIET_C1) / QUIET_C1
+        out.append((case, ms, ms / case.ms - 1))
+    return out
+
+
+def older():
+    """{(streams, K): measured over modelled}."""
+    return {(n, k): ms / step_ms(n, 1 + k, k or -1, BUILDS["f24d4d4"]) for (n, k), ms in OLDER.items()}
+
+
+def check():
+    found = checked()
+    said = lambda c, e: "" if abs(e) <= TOLERANCE else "known" if abs(e) <= c.within else "TOO FAR"
+    rows = [[c.what, c.commit, f"{c.shape[0]} x {c.shape[1]}", c.load, f"{(c.c1 or QUIET_C1) / QUIET_C1:.3f}", f"{c.ms:.2f}", f"{ms:.2f}", f"{e:+.1%}", said(c, e), c.source] for c, ms, e in found]
+    print(table(["step", "kernels", "rows", "host load", "factor", "measured ms", "model ms", "error", "", "source"], rows, left=2))
+    ratios = older()
+    print(f"\nfactor: the c1 step of that session over {QUIET_C1} ms, 1 where it is not known. One prompt: every stream runs the same text.")
+    print(f"ADR-003's {len(ratios)} steps of an older build took {min(ratios.values()):.2f} to {max(ratios.values()):.2f} times what the model gives f24d4d4.")
+    known = sum(said(c, e) == "known" for c, _, e in found)
+    print(f"{len(found)} steps on {len({c.commit for c in CASES})} builds, {sum(abs(e) <= TOLERANCE for _, _, e in found)} of them within {TOLERANCE:.0%}" + (f"; {known} known to be further off: README.md, 'Where it is wrong'" if known else "") + ".")
+    return all(abs(e) <= c.within for c, _, e in found)
+
+
+def against(path):
+    """Prints how the steps of an export compare with the model. False if it has none that plan.py knows."""
+    played, said = anatomy.play(Export(path))
+    kinds = [k for k in anatomy.kinds(played) if k.calls]
+    print(f"{path}: {len(played)} steps; {said}")
+    if not kinds:
+        print("step_sim: plan.py knows none of these steps, so there is nothing to compare", file=sys.stderr)
+        return False
+    rows = []
+    for k in kinds:
+        t = Timed(k.step)
+        traced, own = traced_parts(k), t.by_part()
+        rows.append([k.name, len(k.steady), f"{k.mean:.2f}", f"{t.ms:.2f}", f"{t.ms / k.mean - 1:+.1%}", *(f"{traced[p]:.2f} {own[p] - traced[p]:+.2f}" for p in PARTS)])
+    print("\n" + table(["step", "steady", "traced ms", "model ms", "error", *PARTS], rows))
+    print("\nParts: traced ms, and how much more the model has. nsys itself adds 0 to 4 % to a step.")
+    return True
+
+
+def traced_parts(kind):
+    """{part: mean ms over a kind's steady steps}. A block lasts from the end of the one before it to its own."""
+    out = dict.fromkeys(PARTS, 0.0)
+    blocks = [list(numbered) for _, numbered in itertools.groupby(enumerate(kind.calls), key=lambda x: x[1].block)]
+    for s in kind.steady:
+        before = min(k.start for k in s.kernels)
+        for block in blocks:
+            end = max(s.kernels[i].end for i, _ in block)
+            out[part_of(block[0][1].block, any(c.forked for _, c in block))] += (end - before) / len(kind.steady) / 1e6
+            before = end
+    return out
+
+
+# ---- the costs of all steps ------------------------------------------------------------------------------------
+
+FORMAT = "sparkplug-step-costs/1"
+ABOUT = {
+    "off": "ms of a step without a drafter in its program",
+    "track": "ms if the drafter only keeps its KV rows, as behind a window drafted by the host, whose own work is not in it. Only windows of two rows have run this way so far: the last step of a request",
+    "draft": "ms if the MTP drafter makes 1, 2, ... drafts for the next step: draft[n - 1] for n",
+    "window": "rows of each stream: one token and window - 1 drafts to verify",
+    "measured": "steps that were timed on these kernels, each shape once, with different prompts in the streams. drafts: 0 is a step of `off`, n one of draft[n - 1]",
+}
+
+
+def shapes():
+    """(streams, window) of every step a program has room for."""
+    return [(n, w) for n in range(1, MAX_ENTRIES + 1) for w in range(1, MAX_WINDOW + 1) if n * w <= STEP_ROWS]
+
+
+def costs():
+    """What --json writes. The drafts go as far as the next window has room for them."""
+    r = lambda ms: round(ms, 2)
+    steps = [
+        {"streams": n, "window": w, "rows": n * w, "off": r(step_ms(n, w, -1)), "track": r(step_ms(n, w, 0)), "draft": [r(step_ms(n, w, d)) for d in range(1, most_k(n) + 1)]}
+        for n, w in shapes()
+    ]
+    # A reader takes a measured step in place of the model's. So each stands there once, with the first timing in CASES.
+    today = {}
+    for c in CASES:
+        if c.commit == KERNELS and c.shape[2] and not c.same_text:  # 0 would be a drafter that only keeps its KV rows
+            today.setdefault(c.shape, c)
+    return {
+        "format": FORMAT,
+        "unit": "ms",
+        "kind": f"[ESTIMATE: tools/step_sim, bytes at {GB_S:.0f} GB/s and times of single kernels] on a quiet host; within {TOLERANCE:.0%} of the steps under `measured`",
+        "kernels": KERNELS,
+        "about": ABOUT,
+        "measured": [{"streams": n, "window": w, "drafts": max(d, 0), "ms": c.ms, "load": c.load, "source": c.source} for (n, w, d), c in sorted(today.items())],
+        "steps": steps,
+    }
+
+
+def written(costs):
+    """JSON with one step a line, so that a diff shows which steps changed."""
+    out = []
+    for key, value in costs.items():
+        rows = [json.dumps(row, ensure_ascii=False) for row in value] if isinstance(value, list) else None
+        text = "[\n    " + ",\n    ".join(rows) + "\n  ]" if rows else json.dumps(value, indent=2, ensure_ascii=False).replace("\n", "\n  ")
+        out.append(f"  {json.dumps(key)}: {text}")
+    return "{\n" + ",\n".join(out) + "\n}\n"
+
+
+# ---- tables ----------------------------------------------------------------------------------------------------
+
+
+def grid(streams, ks, build):
+    rows, refused = [], []
+    for n, k in itertools.product(streams, ks):
+        if n * (1 + k) > STEP_ROWS or n > MAX_ENTRIES or k >= MAX_WINDOW:
+            refused.append(f"streams {n}, K {k}: a step has at most {STEP_ROWS} rows, {MAX_ENTRIES} streams and windows of {MAX_WINDOW} rows")
+            continue
+        off, track, mtp = (step_ms(n, 1 + k, d, build) for d in (-1, 0, k))
+        rows.append([n, k, n * (1 + k), f"{off:.1f}", f"{track:.1f}", f"{mtp:.1f}" if k else "-"])
+    asked = len(streams) * len(ks) > len(refused)
+    said = refused if len(refused) <= 3 or not asked else [f"{len(refused)} steps left out: more than {STEP_ROWS} rows"]
+    return "\n".join([table(["streams", "K", "rows", "no drafter", "host drafts", "MTP makes K"], rows, left=0), *said]) if rows else "\n".join(refused)
+
+
+def one_step(t, before=None):
+    forks = [p for p in t.parts if p.forked]
+    bound = {b: sum(p.bound == b for p in forks) for b in ("bytes", "main", "side")}
+    lines = [f"{t.step.shape}: {t.ms:.2f} ms, {t.mb:,.0f} MB" + (f"; {before.ms:.2f} ms as it is, {t.ms - before.ms:+.2f}" if before else "")]
+    lines.append(" + ".join(f"{part} {ms:.2f}" for part, ms in t.by_part().items() if ms))
+    lines.append(f"{len(forks)} forks: {bound['bytes']} take as long as the bytes of both lanes, {bound['main']} as the main lane, {bound['side']} as the side lane\n")
+    rows = [[what, lane, calls, f"{mb:,.0f}" if mb else "-", f"{ms:.2f}", f"{ms / t.ms:.1%}"] for (what, lane), (calls, mb, ms) in sorted(t.by_call().items(), key=lambda x: -x[1][2])]
+    return "\n".join(lines) + table(["call", "lane", "calls", "MB", "ms", "share"], rows, left=2)
+
+
+def change(text):
+    """`experts=once`, `head screen=0.5`."""
+    call, _, how = text.partition("=")
+    if how != "once":
+        how = float(how)
+        if not 0 <= how < float("inf"):
+            raise ValueError(text)
+    return call.strip(), how
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--streams", type=numbers, default=[1, 2, 3, 4, 6, 8], help="one or more, as in 1,8")
+    ap.add_argument("--k", type=numbers, default=list(range(MAX_WINDOW)), help="drafts each stream verifies")
+    ap.add_argument("--drafts", type=int, choices=range(-1, MAX_WINDOW), metavar="N", help="drafts the MTP drafter makes: K unless given; 0 if the host drafts, -1 without a drafter")
+    ap.add_argument("--same-text", action="store_true", help="all streams run one text, half of them a step ahead, so they need fewer experts")
+    ap.add_argument("--build", choices=BUILDS, default=KERNELS, metavar="COMMIT", help=f"the kernels of {', '.join(BUILDS)}")
+    ap.add_argument("--if", dest="changes", type=change, action="append", default=[], metavar="CALL=once|FACTOR", help="a call that reads every byte once, or takes FACTOR times as long")
+    ap.add_argument("--check", action="store_true", help="the model against the steps timed so far")
+    ap.add_argument("--against", nargs="+", metavar="EXPORT", help="nsys exports to sqlite, traced with --cuda-graph-trace=node")
+    ap.add_argument("--json", type=Path, metavar="FILE", help="write the costs of all steps")
+    a = ap.parse_args(argv)
+    try:
+        if a.check:
+            return 0 if check() else 1
+        if a.against:
+            return 0 if all([against(path) for path in a.against]) else 2
+        if a.json:
+            a.json.write_text(written(costs()), encoding="utf-8")
+            print(f"{a.json}: {len(shapes())} shapes")
+            return 0
+        if len(a.streams) == len(a.k) == 1:
+            k = a.k[0]
+            step = Step(Shape(a.streams[0], k, a.drafts if a.drafts is not None else k or -1), BUILDS[a.build], same_text=a.same_text)
+            print(one_step(Timed(step, dict(a.changes)), Timed(step) if a.changes else None))
+        elif a.drafts is not None or a.changes or a.same_text:
+            ap.error("--drafts, --if and --same-text take one --streams and one --k")
+        else:
+            print(grid(a.streams, a.k, BUILDS[a.build]) + f"\n\nms on a quiet host by the kernels of {a.build} [ESTIMATE]. K: drafts each stream verifies. host drafts: the drafter only keeps its KV rows.")
+        return 0
+    except (BadExport, DoesNotFit, ValueError, OSError) as e:
+        print(f"step_sim: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

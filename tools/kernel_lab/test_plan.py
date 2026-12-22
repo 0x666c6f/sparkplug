@@ -14,7 +14,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fake_export  # noqa: E402
 import plan  # noqa: E402
-from byte_budget import distinct_experts  # noqa: E402  (plan.py puts tools/ on the path)
 from exports import BadExport, Export  # noqa: E402
 from lab import export  # noqa: E402
 from plan import Build, Prefill, Shape, Step  # noqa: E402
@@ -165,10 +164,11 @@ class Bytes(unittest.TestCase):
         return round(total(calls, field) / 1e6, 1)
 
     def test_weights(self):
-        for family, documented in [("K03 linear", 2086.6), ("K05 router", 88.1), ("K06, K08 experts", 1098.9), ("K09 gdp", 23.2), ("K11 dsa index", 6.5), ("K13 head", 251.7)]:
+        for family, documented in [("K03 linear", 2086.6), ("K05 router", 88.1), ("K09 gdp", 23.2), ("K11 dsa index", 6.5), ("K13 head", 251.7)]:
             self.assertEqual(self.mb(family), documented, family)
         self.assertEqual(round(sum(c.once for c in self.step.calls if c.block.startswith(("mtp", "draft"))) / 1e6, 1), 352.9)
-        self.assertEqual(round(total(self.step.calls, "once") / 1e6, 1), 3907.9)
+        # The document has 1,098.9 MB of experts, by a model of the study that gives 22.2 a layer. Counted were 19.3.
+        self.assertEqual(self.mb("K06, K08 experts"), round(28 * plan.different_experts(1, 3) * plan.W25_EXPERT / 1e6, 1))
 
     def test_state(self):
         kv = self.mb("attention", "state") + self.mb("attention", "state", drafter=True)
@@ -185,14 +185,14 @@ class Bytes(unittest.TestCase):
         self.assertEqual(whole - factors, 32 * 2 * (786432 - 24 * 577 * 4))
 
     def test_how_often_shared_experts_are_read(self):
-        """Eight streams, K = 2: per layer 203 routes on 108 different experts. The batch kernels read an expert once for
-        eight of its routes, so hardly any twice; the line kernels one and a half times each."""
+        """Eight streams, K = 2: per layer 203 routes on 89 different experts. The batch kernels read an expert once for
+        eight of its routes, so hardly any twice; the line kernels 1.7 times each."""
         routes = 24 * plan.MEAN_ROUTES
         self.assertEqual(round(routes), 203)
-        self.assertEqual(round(plan.different_experts(8, 3)), 108)
+        self.assertEqual(round(plan.different_experts(8, 3)), 89)
         batch, line = (next(c for c in Step(Shape(8, 2, 2), b).calls if c.what == "experts") for b in (TODAY, BY_ROUTE))
         self.assertAlmostEqual(line.once, plan.different_experts(8, 3) * plan.W25_EXPERT)
-        self.assertGreater(line.read, 1.4 * line.once)
+        self.assertAlmostEqual(line.read / line.once, 1.7, delta=0.05)
         self.assertLess(line.read, routes * plan.W25_EXPERT)
         self.assertEqual(batch.once, line.once)
         self.assertTrue(1 <= batch.read / batch.once < 1.001, batch.read / batch.once)
@@ -230,13 +230,14 @@ class Bytes(unittest.TestCase):
                 self.assertAlmostEqual(plan.POOL * sum(n * x for n, x in enumerate(p)), texts * rows * plan.MEAN_ROUTES)
 
     def test_different_experts(self):
-        """One text's rows pick by the fit of byte_budget.py; a row alone has as many experts as routes. Another text
-        shares some of them, and fewer than more rows of the first would."""
-        for rows in range(2, 9):
-            self.assertAlmostEqual(plan.different_experts(1, rows), distinct_experts(rows * plan.MEAN_ROUTES))
+        """As many as were counted; a row alone has as many experts as routes. Another text shares some of them, and
+        fewer than more rows of the first would."""
+        for shape, counted in plan.COUNTED.items():
+            error = plan.different_experts(*shape) / counted - 1
+            self.assertLess(abs(error), 0.055 if shape in ((1, 3), (8, 2)) else 0.145, shape)
         self.assertAlmostEqual(plan.different_experts(1, 1), plan.MEAN_ROUTES)
         for texts in range(2, 9):
-            several, one = plan.different_experts(texts, 2), distinct_experts(texts * 2 * plan.MEAN_ROUTES)
+            several, one = plan.different_experts(texts, 2), plan.different_experts(1, texts * 2)
             self.assertTrue(one < several < texts * plan.different_experts(1, 2), (texts, one, several))
         self.assertLess(plan.different_experts(50, 8), plan.POOL)
 
@@ -252,17 +253,17 @@ class Bytes(unittest.TestCase):
 
     def test_against_measured_steps(self):
         """docs/ADRs/ADR-003, "The MTP policy, measured": ms a step on the GB10, by streams, K = 1 and K = 2. What a
-        step loads takes 89 to 96 % of that at 225 GB/s, from 4 rows to 24."""
+        step loads takes 87 to 94 % of that at 225 GB/s, from 4 rows to 24."""
         measured = {2: (22.4, 25.5), 3: (26.2, 30.8), 4: (28.9, 36.2), 5: (33.3, 44.5), 6: (37.4, 49.7), 8: (44.2, 59.1)}
         for streams, steps in measured.items():
             for k, ms in zip((1, 2), steps):
                 calls = Step(Shape(streams, k, k), NO_QUEUE).calls  # 4546809, which it measured
                 planned = (total(calls, "read") + total(calls, "state")) / plan.PRACTICAL_BW * 1e3
-                self.assertTrue(0.885 <= planned / ms <= 0.965, (streams, k, planned, ms))
+                self.assertTrue(0.865 <= planned / ms <= 0.945, (streams, k, planned, ms))
 
     def test_a_single_row_reads_nothing_twice(self):
         for c in Step(Shape(1, 0, -1)).calls:
-            self.assertEqual(c.once, c.read, c.what)
+            self.assertAlmostEqual(c.once, c.read, 3, c.what)
 
 
 class AgainstAnExport(unittest.TestCase):
@@ -291,11 +292,13 @@ class AgainstAnExport(unittest.TestCase):
         self.assertIn("0 in steps cut off by the trace, 0 others", out)
 
     def test_an_earlier_build(self):
-        for build in WIDE_SCREEN, SPILLING, WARPS_24, BY_ROUTE, FOUR_ROWS, ONE_LOAD, EAGLE_TWICE, NO_QUEUE, B809F2A, replace(ONE_LANE, heads="spilling"), K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
+        for build in COPIES, NO_ROOM, WIDE_SCREEN, SPILLING, WARPS_24, BY_ROUTE, FOUR_ROWS, ONE_LOAD, EAGLE_TWICE, NO_QUEUE, B809F2A, replace(ONE_LANE, heads="spilling"), K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
             self.path.unlink(missing_ok=True)
-            status, out = self.check(self.steps((1, 2, 2), (4, 2, 2), build=build))
+            prefill = fake_export.eager(Prefill(102, build=build))
+            status, out = self.check(prefill + self.steps((1, 2, 2), (4, 2, 2), build=build))
             self.assertEqual(status, 0, out)
             self.assertIn(f"build: {build}\n", out)
+            self.assertIn(f"rows (kernels): 102 ({len(prefill)})", out)
 
     def test_any_mix_of_options_is_found(self):
         """Trial builds mix old and new ways. A step of 24 rows and one of three streams show every option but K05's
@@ -442,7 +445,7 @@ class CommandLine(unittest.TestCase):
 
 class Recorded(unittest.TestCase):
     def test_every_step_of_every_export(self):
-        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", replace(OLD_K09, k06="batch", k05="in flight", heads="once", k11=TODAY.k11)), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW), ("c8line", BY_ROUTE), ("c1-r7", replace(WIDE_SCREEN, k03="once")), ("x-z8-z2a", NO_ROOM), ("x-f8-b", TODAY)]:
+        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", replace(OLD_K09, k06="batch", k05="in flight", heads="once", k11=TODAY.k11)), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW), ("c8line", BY_ROUTE), ("c1-r7", replace(WIDE_SCREEN, k03="once")), ("x-z8-z2a", NO_ROOM), ("x-u4-twoal-c", COPIES), ("f1a", TODAY), ("x-f4-b", TODAY), ("x-f8-b", TODAY)]:
             with self.subTest(name):
                 if not (path := export(name)):
                     self.skipTest(f"no {name}.sqlite")

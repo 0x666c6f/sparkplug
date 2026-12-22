@@ -527,6 +527,8 @@ class Constants(unittest.TestCase):
         (limits.MAX_ENTRIES, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_MAX_ENTRIES = (\d+)"),
         (plan.FULL_K_STREAMS, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_FULL_K_ENTRIES = (\d+)"),
         (limits.LINEAR_SMEM, "sparkplug-cuda/kernels/k03_linear.cuh", r" kSmemLimit = (\d+)"),
+        (limits.BATCH_LINEAR_BLOCKS, "sparkplug-cuda/kernels/k03_batch.cu", r" kBatchBlocks = (\d+)"),
+        (limits.FIRST_BLOCKS, "sparkplug-cuda/kernels/k03_batch.cu", r" kFirstBlocks = (\d+)"),
         (limits.GDP_SMEM, "sparkplug-cuda/kernels/k09_decode.cu", r" kSmemLimit = (\d+)"),
         (limits.GDP_MAX_ROWS, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxRows = (\d+)"),
         (limits.GDP_MAX_ROWS - limits.GDP_MAX_CHAIN, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxChain = kMaxRows - (\d+)"),

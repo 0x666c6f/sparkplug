@@ -28,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import limits  # noqa: E402
-from byte_budget import LIKELY_EXPERTS, MEAN_ROUTES, MXFP4_EXPERT, PRACTICAL_BW, W25_EXPERT, int4, mxfp8, parse_pattern  # noqa: E402
+from byte_budget import MEAN_ROUTES, MXFP4_EXPERT, PRACTICAL_BW, W25_EXPERT, int4, mxfp8, parse_pattern  # noqa: E402
 from exports import STEP_BOUNDARY, BadExport, Export  # noqa: E402
 from lab import table  # noqa: E402
 from limits import MAX_ENTRIES, MAX_WINDOW, NANO, STEP_ROWS, DoesNotFit, ceil_div, launch  # noqa: E402
@@ -141,7 +141,7 @@ class Shape:
 
 # lane: "main" or "side". forked: between a fork and its join, of which a block has at most one. once: bytes
 # of the weights the call needs. read: bytes its launches load, pass by pass. state: GDP states, KV rows and
-# indexer keys, read and written. guess: once and read rest on the occupancy fit.
+# indexer keys, read and written. guess: once and read rest on how many different experts the rows pick.
 Call = namedtuple("Call", "lane block forked what launches once read state guess", defaults=(0, 0, 0, False))
 
 
@@ -149,23 +149,26 @@ def weight_bytes(m):
     return int4(m.n, m.k) if m.fmt == "int4" else mxfp8(m.n, m.k) if m.fmt == "mxfp8" else 2 * m.n * m.k
 
 
-# One text's rows pick from 92 equally likely experts of a layer (byte_budget.py `distinct_experts`). Another text has
-# another 92, and all of these come from about so many of the 512. Nobody has counted them [ESTIMATE: fits the steps
-# of tools/step_sim best, and the time of the forks in four recordings to 4 or 5 experts; docs/KERNEL_LAB.md §3.4].
-POOL = 150.0
+# {(streams, rows of each): different experts a layer}, as counted on real text [MEASURED: kern2.out for one stream,
+# MEASURED.md, R8, for several: the raw logs of docs/PERF_LEDGER.md]. The first and the last come from many steps, the
+# others from few.
+COUNTED = {(1, 3): 19.3, (8, 2): 75.2, (3, 3): 44.4, (5, 2): 52.1, (6, 2): 58.2, (7, 2): 70.9}
+# What the plan takes for any step: a text's rows pick from TEXT_POOL equally likely experts of a layer, and those of all
+# texts lie among POOL of the 512. It gives the counts of many steps to 5 %, the others to 14 % (docs/KERNEL_LAB.md §3.4).
+TEXT_POOL, POOL = 55.0, 112.0
 
 
 @functools.lru_cache(maxsize=None)
 def routes_of_an_expert(texts, rows, per_row):
     """[p0, p1, ...]: how likely an expert of the pool has 0, 1, ... routes, if each of `texts` has `rows`."""
-    mean = rows * per_row / LIKELY_EXPERTS
+    mean = rows * per_row / TEXT_POOL
     if rows == 1:  # which has an expert once or not at all
         text = [1 - mean, mean]
     else:
         text = [math.exp(-mean)]
         while len(text) <= mean or text[-1] > 1e-12:
             text.append(text[-1] * mean / len(text))
-    likely = LIKELY_EXPERTS / POOL
+    likely = TEXT_POOL / POOL
     text = [likely * p for p in text]
     text[0] += 1 - likely
     all_ = [1.0]
@@ -208,6 +211,11 @@ class Program:
 
     def join(self):
         self.forked = self.room = False
+
+    @property
+    def pairs(self):
+        """Whether the scan has a copy of the keys for two rows."""
+        return self.build.k11 == "one to four rows a copy"
 
     def call(self, what, launches, once=0, read=None, state=0, guess=False):
         self.calls.append(Call(self.lane, self.block, self.forked, what, tuple(launches), once, once if read is None else read, state, guess))
@@ -337,8 +345,7 @@ class Step(Program):
         rows = self.streams * window
         self.linear("wq_b", rows)
         batch = self.dsa_batch
-        topk = functools.partial(limits.k11_topk, pairs=self.build.k11 == "one to four rows a copy")
-        self.call("dsa top-k", self.by_batch(topk, window, batch), state=self.streams * self.context * self.index_key)
+        self.call("dsa top-k", self.by_batch(functools.partial(limits.k11_topk, pairs=self.pairs), window, batch), state=self.streams * self.context * self.index_key)
         self.call("attention", self.by_batch(limits.k12, window, batch), state=rows * min(self.g.idx_topk, self.context) * self.kv_row)
         self.linear("dsa_o_proj", rows)
 
@@ -486,10 +493,10 @@ class Step(Program):
 
 class Prefill(Program):
     """`emit_prefill`: the launches of a pass over `rows` tokens from position `start`. `mtp`: with the
-    drafter's KV rows. Its bytes are not modelled."""
+    drafter's KV rows. Its bytes are not modelled, and of `build` it follows the scan alone."""
 
-    def __init__(self, rows, mtp=True, start=0, g=NANO):
-        super().__init__(g, Build(), rows, rows, steps=False)
+    def __init__(self, rows, mtp=True, start=0, g=NANO, build=Build()):
+        super().__init__(g, build, rows, rows, steps=False)
         self.embed()
         for b in parse_pattern(PATTERN):
             self.block = f"b{b['block']:02d}"
@@ -502,7 +509,7 @@ class Prefill(Program):
                 self.linear("dsa_qkv")
                 self.call("dsa append", limits.k11_append(g, rows, from_ctl=False))
                 self.linear("wq_b")
-                self.call("dsa top-k", limits.k11_topk(g, rows, start))
+                self.call("dsa top-k", limits.k11_topk(g, rows, start, pairs=self.pairs))
                 self.call("attention", limits.k12(g, rows))
                 self.linear("dsa_o_proj")
             if b["ffn"] is None:
@@ -677,7 +684,7 @@ class Reading:
         }
 
 
-def prefill_passes(eager, fit=EXACT):
+def prefill_passes(eager, fit=EXACT, build=Build()):
     """The prefill passes among the kernels launched one by one, [(rows, with the drafter's rows, kernels)],
     and a count of the kernels that are in none."""
     passes, at, loose = [], 0, Counter()
@@ -687,7 +694,7 @@ def prefill_passes(eager, fit=EXACT):
         if k.name == "k_embed_gather" and k.grid[1] > STEP_ROWS:
             # Where the pass starts only shows in whether its first rows have too few positions to need a scan.
             for mtp, start in itertools.product((True, False), (0, NANO.idx_topk)):
-                planned = Prefill(k.grid[1], mtp, start).launches
+                planned = Prefill(k.grid[1], mtp, start, build=build).launches
                 if first_difference(eager[at : at + len(planned)], planned, fit) is None:
                     found = len(planned)
                     passes.append((k.grid[1], mtp, found))
@@ -718,7 +725,7 @@ def check(path):
     print(table(["step", "steps", "kernels", "in graphs of", "planned", ""], rows))
     for ran, planned in sorted(reading.other_shapes()):
         print(f"ran {ran}; planned {planned}")
-    passes, loose = prefill_passes(export.eager(), max((fit for fit in reading.fits if fit is not None), default=EXACT))
+    passes, loose = prefill_passes(export.eager(), max((fit for fit in reading.fits if fit is not None), default=EXACT), reading.build or Build())
     if passes:
         print("prefill as planned, rows (kernels):", ", ".join(f"{rows} ({n})" for rows, _, n in sorted(passes)))
     in_steps = sum(len(nodes) for graphs, _ in reading.steps for nodes in graphs)
@@ -795,7 +802,7 @@ NOTES = """
 weights: every tensor and expert once. As read: every pass of every launch, so more than DRAM delivers where a
 second pass hits the L2 cache. Vectors (norms, biases), activations and rescored head rows are not counted.
 state: GDP states, KV rows and indexer keys, read and written; the keys once per stream. default: the drafts the
-engine makes for so many streams. Expert bytes rest on the occupancy fit, and the times assume 225 GB/s and
+engine makes for so many streams. Expert bytes rest on a fit to counted experts, and the times assume 225 GB/s and
 nothing else: both are [ESTIMATE]s."""
 
 

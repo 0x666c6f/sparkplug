@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What has to pass on a machine without a GPU. Every stage runs, also after one has failed.
 #
-#   tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels] [sdk]      (no stage named: all six)
+#   tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels] [sdk] [tools]      (no stage named: all seven)
 #
 # See tools/ci/README.md.
 set -uo pipefail
@@ -13,15 +13,25 @@ stages=()
 suite_args=()
 for arg in "$@"; do
   case $arg in
-    fmt | clippy | cuda | test | kernels | sdk) stages+=("$arg") ;;
+    fmt | clippy | cuda | test | kernels | sdk | tools) stages+=("$arg") ;;
     --no-model-files) suite_args+=("$arg") ;;
     *)
-      echo "usage: tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels] [sdk]" >&2
+      echo "usage: tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels] [sdk] [tools]" >&2
       exit 2
       ;;
   esac
 done
-((${#stages[@]})) || stages=(fmt clippy cuda test kernels sdk)
+((${#stages[@]})) || stages=(fmt clippy cuda test kernels sdk tools)
+
+# The tests of one Python file: which it skipped and its last line, or all it says if one failed.
+python_tests() {
+  local out code=0
+  out=$(python3 -IB "$1" -v 2>&1) || code=1
+  ((code)) || out=$(grep ' \.\.\. skipped ' <<<"$out"; tail -n 1 <<<"$out")
+  printf -- '-- %s\n%s\n' "$1" "$out"
+  return $code
+}
+export -f python_tests
 
 stage() {
   case $1 in
@@ -42,6 +52,11 @@ stage() {
       fi
       ;;
     sdk) python3 -B -m unittest discover -s sdk/python/tests ;;
+    # As many files at a time as cargo may run compilers.
+    tools)
+      printf '%s\n' tools/step_sim/test_*.py tools/prod_bench/test_*.py |
+        xargs -P "${CARGO_BUILD_JOBS:-4}" -I{} bash -c 'python_tests "$1"' _ {} && python3 -IB tools/prod_bench/ledger.py check
+      ;;
   esac
 }
 
