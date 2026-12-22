@@ -1,0 +1,891 @@
+//! From a schema to the tables of a grammar.
+//!
+//! The automaton follows all alternatives of a schema at once, so each of them must stand on its
+//! own: it must be known, for each, whether some value conforms. A schema says it the other way
+//! round, as assertions that all hold and that may each be a choice. So the compiler multiplies
+//! out: what a value must be is a set of places, all of which it conforms to; their `allOf`s join
+//! the set, and an `anyOf` makes one *cell* per branch, each with the assertions around it. A
+//! member or an item of a cell has again a set of places, one from each assertion that speaks of
+//! it, and sets are nodes: the same set is the same node, which is what closes the recursion.
+use crate::decimal::{Decimal, Range};
+use crate::error::{Reason, SchemaError};
+use crate::grammar::{insert, Array, Grammar, Leaf, Node, Object, Op, Span};
+use crate::json::Value;
+use crate::number::{finite, Digits, Interval, Point};
+use crate::options::{Escapes, GrammarOptions, MemberOrder, NumberForm, Undeclared};
+use crate::schema::{kind, Place, Rule, Schemas, ARRAY, EVERY, FALSE, KINDS, NULL, NUMBER, OBJECT, STRING, TRUE};
+use crate::text::Strings;
+use crate::NONE;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+/// Limits. Alternatives multiply, and a short schema can ask for more of them than there is
+/// memory; so the cells of a node are limited, and the work on all nodes together, which is
+/// counted in places and members looked at.
+const MAX_CELLS: usize = 5_000;
+const MAX_WORK: usize = 5_000_000;
+/// Of that, what goes into telling the branches of `oneOf`s apart, and how deep it looks.
+const MAX_COMPARING: usize = 1_000_000;
+const LOOK_DEPTH: usize = 6;
+
+const LITERALS: u8 = NULL | FALSE | TRUE;
+
+/// The assertions of all `parts`, for values of some `kinds`.
+#[derive(Debug, Clone, PartialEq)]
+struct Cell {
+    parts: Vec<Place>,
+    kinds: u8,
+    hopeless: bool,
+}
+
+/// Alternatives. `Any` of nothing is what no value conforms to.
+#[derive(Debug, Clone, PartialEq)]
+enum Tree {
+    Cell(Cell),
+    Any(Vec<Tree>),
+    One(Vec<Tree>),
+}
+
+impl Tree {
+    fn never() -> Tree {
+        Tree::Any(vec![])
+    }
+
+    fn is_never(&self) -> bool {
+        matches!(self, Tree::Any(trees) if trees.is_empty())
+    }
+
+    /// At least one of the trees, without needless nesting.
+    fn any(trees: impl IntoIterator<Item = Tree>) -> Tree {
+        let mut flat = vec![];
+        for tree in trees {
+            match tree {
+                Tree::Any(inner) => flat.extend(inner),
+                tree => flat.push(tree),
+            }
+        }
+        if flat.len() == 1 {
+            flat.remove(0)
+        } else {
+            Tree::Any(flat)
+        }
+    }
+
+    /// Exactly one of the trees.
+    fn one(mut trees: Vec<Tree>) -> Tree {
+        trees.retain(|t| !t.is_never());
+        match trees.len() {
+            0 => Tree::never(),
+            1 => trees.remove(0),
+            _ => Tree::One(trees),
+        }
+    }
+
+    fn cells<'t>(&'t self, out: &mut Vec<&'t Cell>) {
+        match self {
+            Tree::Cell(cell) => out.push(cell),
+            Tree::Any(trees) | Tree::One(trees) => trees.iter().for_each(|t| t.cells(out)),
+        }
+    }
+
+    fn all_cells(&self) -> Vec<&Cell> {
+        let mut cells = vec![];
+        self.cells(&mut cells);
+        cells
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            Tree::Cell(_) => 1,
+            Tree::Any(trees) | Tree::One(trees) => trees.iter().map(Tree::count).sum(),
+        }
+    }
+
+    /// The tree with each cell replaced.
+    fn map(&self, f: &mut impl FnMut(&Cell) -> Result<Tree, SchemaError>) -> Result<Tree, SchemaError> {
+        Ok(match self {
+            Tree::Cell(cell) => f(cell)?,
+            Tree::Any(trees) => Tree::any(trees.iter().map(|t| t.map(f)).collect::<Result<Vec<_>, _>>()?),
+            Tree::One(trees) => Tree::one(trees.iter().map(|t| t.map(f)).collect::<Result<Vec<_>, _>>()?),
+        })
+    }
+
+    /// The tree for values of these kinds only.
+    fn restricted(&self, kinds: u8) -> Tree {
+        let cell = |c: &Cell| Ok(if c.kinds & kinds == 0 { Tree::never() } else { Tree::Cell(Cell { kinds: c.kinds & kinds, ..c.clone() }) });
+        self.map(&mut { cell }).expect("no error in it")
+    }
+
+    /// The result if every cell passes.
+    fn passes_everywhere(&self) -> bool {
+        match self {
+            Tree::Cell(_) => true,
+            Tree::Any(trees) => trees.iter().any(Tree::passes_everywhere),
+            Tree::One(trees) => trees.iter().filter(|t| t.passes_everywhere()).count() == 1,
+        }
+    }
+
+    fn has_one(&self) -> bool {
+        match self {
+            Tree::Cell(_) => false,
+            Tree::Any(trees) => trees.iter().any(Tree::has_one),
+            Tree::One(_) => true,
+        }
+    }
+}
+
+struct Member<'a> {
+    name: &'a str,
+    places: Vec<Place>,
+    required: bool,
+}
+
+/// The assertions of a set of places in one.
+struct Merged<'a> {
+    /// Kinds of which there may be a value, as far as can be told without looking into containers.
+    kinds: u8,
+    integer: bool,
+    range: Range,
+    length: (u32, u32),
+    items: (u32, u32),
+    prefix: Vec<Vec<Place>>,
+    rest: Vec<Place>,
+    members: Vec<Member<'a>>,
+    /// Has `properties`; has `additionalProperties`.
+    declares: bool,
+    says: bool,
+    extra: Vec<Place>,
+    values: Option<Vec<&'a Value>>,
+}
+
+impl Merged<'_> {
+    /// Whether every value of one `kind` that these assertions allow is known to follow `rule`.
+    fn implies(&self, rule: &Rule, kind: u8) -> bool {
+        let inside = |(least, most): (u32, u32), of: (u32, u32)| of.0 <= least && most <= of.1;
+        let follows = match kind {
+            NUMBER => (self.integer || !rule.integer) && rule.range.contains_all(&self.range),
+            STRING => inside(self.length, rule.length),
+            ARRAY => inside(self.items, rule.items) && (rule.prefix.is_empty() && rule.rest.is_none() || self.items.1 == 0),
+            OBJECT => {
+                let required = |name: &&str| self.members.iter().any(|m| m.required && m.name == *name);
+                rule.members.is_empty() && rule.undeclared.is_none() && rule.required.iter().all(required)
+            }
+            _ => true,
+        };
+        follows && rule.kinds & kind != 0 && rule.values.is_none()
+    }
+}
+
+/// A leaf with nodes by number and everything else by value.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LeafDraft<'a> {
+    literals: u8,
+    intervals: Vec<(Range, bool)>,
+    points: Vec<Decimal>,
+    lengths: Vec<(u32, u32)>,
+    constants: Vec<&'a str>,
+    array: Option<ArrayDraft>,
+    object: Option<ObjectDraft<'a>>,
+    /// Within an undecided `oneOf`: judged by what the schema says and by no narrower option, for
+    /// a value that one branch refused only for its form would count as passing the other alone.
+    exact: bool,
+    hopeless: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ArrayDraft {
+    least: u32,
+    most: u32,
+    prefix: Vec<u32>,
+    rest: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ObjectDraft<'a> {
+    names: Vec<(&'a str, u32, bool)>,
+    extra: u32,
+}
+
+impl LeafDraft<'_> {
+    fn has_scalars(&self) -> bool {
+        self.literals != 0 || !self.intervals.is_empty() || !self.points.is_empty() || !self.lengths.is_empty() || !self.constants.is_empty()
+    }
+}
+
+struct Draft<'a> {
+    leaves: Vec<LeafDraft<'a>>,
+    formula: Vec<Op>,
+}
+
+struct Compiler<'a> {
+    schemas: Schemas<'a>,
+    options: GrammarOptions,
+    /// Some option is narrower than what the schema says.
+    narrow: bool,
+    expanded: HashMap<Place, Rc<Tree>>,
+    merged: HashMap<Vec<Place>, Rc<Merged<'a>>>,
+    numbers: HashMap<(Vec<Place>, bool), u32>,
+    /// The nodes to make, by number.
+    sets: Vec<(Vec<Place>, bool)>,
+    work: usize,
+    comparing: usize,
+}
+
+pub(crate) fn compile(schema: &str, options: &GrammarOptions, objects_only: bool) -> Result<Grammar, SchemaError> {
+    let parsed = Value::parse(schema).map_err(|e| SchemaError { pointer: "#".into(), reason: Reason::NotJson(e) })?;
+    let mut c = Compiler {
+        schemas: Schemas::new(&parsed),
+        options: *options,
+        narrow: options.order == MemberOrder::Declared
+            || options.numbers == NumberForm::Plain
+            || options.escapes == Escapes::Needed
+            || options.undeclared == Undeclared::Forbidden,
+        expanded: HashMap::new(),
+        merged: HashMap::new(),
+        numbers: HashMap::new(),
+        sets: vec![],
+        work: 0,
+        comparing: 0,
+    };
+    let root = c.schemas.root()?;
+    let mut set = vec![root];
+    if objects_only {
+        set.push(c.schemas.objects());
+    }
+    let root = c.node(set, false)?;
+    let mut drafts = vec![];
+    while drafts.len() < c.sets.len() {
+        let (set, exact) = c.sets[drafts.len()].clone();
+        drafts.push(c.draft(&set, exact)?);
+    }
+    let heights = heights(&drafts, options.max_depth as u32);
+    if heights[root as usize] == NONE {
+        return Err(SchemaError { pointer: "#".into(), reason: Reason::Unsatisfiable });
+    }
+    Ok(build(drafts, &heights, root, options, std::mem::take(&mut c.schemas.ignored)))
+}
+
+fn union(a: &[Place], b: &[Place]) -> Vec<Place> {
+    let mut all = [a, b].concat();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+impl<'a> Compiler<'a> {
+    fn too_complex<T>(&self, places: &[Place]) -> Result<T, SchemaError> {
+        let pointer = places.iter().map(|p| self.schemas.pointer(*p)).find(|p| !p.is_empty()).unwrap_or("#");
+        Err(SchemaError { pointer: pointer.into(), reason: Reason::TooComplex })
+    }
+
+    fn spend(&mut self, work: usize, on: &[Place]) -> Result<(), SchemaError> {
+        self.work += work;
+        if self.work > MAX_WORK {
+            self.too_complex(on)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The node of a value that conforms to all of the places.
+    fn node(&mut self, mut set: Vec<Place>, exact: bool) -> Result<u32, SchemaError> {
+        set.sort_unstable();
+        set.dedup();
+        let key = (set, exact && self.narrow);
+        if let Some(node) = self.numbers.get(&key) {
+            return Ok(*node);
+        }
+        self.spend(key.0.len() + 1, &key.0)?;
+        self.sets.push(key.clone());
+        self.numbers.insert(key, self.sets.len() as u32 - 1);
+        Ok(self.sets.len() as u32 - 1)
+    }
+
+    /// The alternatives of one place, as the schema has them.
+    fn expand(&mut self, place: Place, within: &mut Vec<Place>) -> Result<Rc<Tree>, SchemaError> {
+        if let Some(tree) = self.expanded.get(&place) {
+            return Ok(tree.clone());
+        }
+        if within.contains(&place) {
+            return Err(SchemaError { pointer: self.schemas.pointer(place).into(), reason: Reason::Circular });
+        }
+        within.push(place);
+        let rule = self.schemas.rule(place)?;
+        let mut tree = Tree::Cell(Cell { parts: vec![place], kinds: rule.kinds, hopeless: false });
+        for place in &rule.all_of {
+            let other = self.expand(*place, within)?;
+            tree = self.both(&tree, &other)?;
+        }
+        if let Some(places) = &rule.any_of {
+            let branches = self.branches(places, within)?;
+            tree = self.both(&tree, &Tree::any(branches))?;
+        }
+        if let Some(places) = &rule.one_of {
+            let branches = self.branches(places, within)?;
+            let one = self.one_required(places)?.unwrap_or_else(|| Tree::one(branches));
+            tree = self.both(&tree, &one)?;
+        }
+        within.pop();
+        let tree = Rc::new(tree);
+        self.expanded.insert(place, tree.clone());
+        Ok(tree)
+    }
+
+    fn branches(&mut self, places: &[Place], within: &mut Vec<Place>) -> Result<Vec<Tree>, SchemaError> {
+        let mut cells = 0;
+        let mut branches = vec![];
+        for place in places {
+            let tree = self.expand(*place, within)?;
+            cells += tree.count();
+            if cells > MAX_CELLS {
+                return self.too_complex(places);
+            }
+            branches.push(Tree::clone(&tree));
+        }
+        Ok(branches)
+    }
+
+    /// `oneOf` of places that only have `required`, a common way to say "either this member or
+    /// that". It is `anyOf` of objects that have the names of one branch and lack one of each
+    /// other branch.
+    fn one_required(&mut self, places: &[Place]) -> Result<Option<Tree>, SchemaError> {
+        let rules = places.iter().map(|p| self.schemas.rule(*p)).collect::<Result<Vec<Rc<Rule<'a>>>, _>>()?;
+        if places.len() < 2 || rules.iter().any(|r| r.only_required().is_none()) {
+            return Ok(None);
+        }
+        let mut alternatives = vec![];
+        for (i, rule) in rules.iter().enumerate() {
+            // Ways to lack something of every other branch.
+            let mut ways: Vec<Vec<Place>> = vec![vec![places[i]]];
+            for (_, other) in rules.iter().enumerate().filter(|(j, _)| *j != i) {
+                let lacking: Vec<Place> = other.required.iter().filter(|n| !rule.required.contains(n)).map(|n| self.schemas.without(n)).collect();
+                ways = ways.iter().flat_map(|w| lacking.iter().map(|l| union(w, &[*l]))).collect();
+                ways.sort_unstable();
+                ways.dedup();
+                if ways.len() > 64 {
+                    return Ok(None);
+                }
+            }
+            alternatives.extend(ways.into_iter().map(|parts| Tree::Cell(Cell { parts, kinds: OBJECT, hopeless: false })));
+        }
+        Ok(Some(Tree::any(alternatives)))
+    }
+
+    /// What conforms to both trees.
+    fn both(&mut self, a: &Tree, b: &Tree) -> Result<Tree, SchemaError> {
+        let (x, y) = (a.all_cells(), b.all_cells());
+        let parts = |cells: &[&Cell]| cells.iter().map(|c| c.parts.len() + 1).sum::<usize>();
+        self.spend(parts(&x) * y.len() + parts(&y) * x.len(), x.first().map_or(&[], |c| &c.parts))?;
+        if x.len() * y.len() > MAX_CELLS {
+            return self.too_complex(&x[0].parts);
+        }
+        a.map(&mut |x| {
+            b.map(&mut |y| {
+                let kinds = x.kinds & y.kinds;
+                Ok(if kinds == 0 { Tree::never() } else { Tree::Cell(Cell { parts: union(&x.parts, &y.parts), kinds, hopeless: false }) })
+            })
+        })
+    }
+
+    /// The alternatives of a value that conforms to all of the places.
+    fn tree(&mut self, set: &[Place]) -> Result<Tree, SchemaError> {
+        let mut tree = Tree::Cell(Cell { parts: vec![], kinds: EVERY, hopeless: false });
+        for place in set {
+            let other = self.expand(*place, &mut vec![])?;
+            tree = self.both(&tree, &other)?;
+        }
+        Ok(tree)
+    }
+
+    fn merge(&mut self, parts: &[Place]) -> Result<Rc<Merged<'a>>, SchemaError> {
+        if let Some(merged) = self.merged.get(parts) {
+            return Ok(merged.clone());
+        }
+        let rules = parts.iter().map(|p| self.schemas.rule(*p)).collect::<Result<Vec<_>, _>>()?;
+        self.spend(rules.iter().map(|r| r.size()).sum::<usize>() * rules.len(), parts)?;
+        let most = |f: &dyn Fn(&Rule) -> u32| rules.iter().map(|r| f(r)).max().unwrap_or(0);
+        let least = |f: &dyn Fn(&Rule) -> u32| rules.iter().map(|r| f(r)).min().unwrap_or(u32::MAX);
+        let mut m = Merged {
+            kinds: rules.iter().fold(EVERY, |k, r| k & r.kinds),
+            integer: rules.iter().any(|r| r.integer),
+            range: Range::default(),
+            length: (most(&|r| r.length.0), least(&|r| r.length.1)),
+            items: (most(&|r| r.items.0), least(&|r| r.items.1)),
+            prefix: vec![],
+            rest: rules.iter().filter_map(|r| r.rest).collect(),
+            members: vec![],
+            declares: rules.iter().any(|r| r.declares),
+            says: rules.iter().any(|r| r.undeclared.is_some()),
+            extra: rules.iter().filter_map(|r| r.undeclared).collect(),
+            values: None,
+        };
+        for rule in &rules {
+            rule.range.lo.iter().for_each(|b| m.range.at_least(b.clone()));
+            rule.range.hi.iter().for_each(|b| m.range.at_most(b.clone()));
+        }
+        m.range = finite(m.range);
+        if m.integer {
+            m.range = m.range.to_integers();
+        }
+        let prefix = rules.iter().map(|r| r.prefix.len()).max().unwrap_or(0).min(m.items.1 as usize);
+        m.prefix = (0..prefix).map(|i| rules.iter().filter_map(|r| r.item(i)).collect()).collect();
+        let mut index = HashMap::new();
+        for name in rules.iter().flat_map(|r| r.members.iter().map(|(n, _)| *n)).chain(rules.iter().flat_map(|r| r.required.iter().copied())) {
+            index.entry(name).or_insert_with(|| {
+                let places = rules.iter().filter_map(|r| r.member(name)).collect();
+                m.members.push(Member { name, places, required: rules.iter().any(|r| r.required.contains(&name)) });
+            });
+        }
+        for (kind, empty) in [(NUMBER, m.range.is_empty()), (STRING, m.length.0 > m.length.1), (ARRAY, m.items.0 > m.items.1)] {
+            if empty {
+                m.kinds &= !kind;
+            }
+        }
+        if let Some(source) = rules.iter().position(|r| r.values.is_some()) {
+            let mut kept: Vec<&'a Value> = vec![];
+            for value in rules[source].values.iter().flatten() {
+                let mut follows = true;
+                for (i, rule) in rules.iter().enumerate() {
+                    follows = follows && (i == source || rule.has(value)) && self.schemas.follows(rule, value, 0)?;
+                }
+                if follows {
+                    kept.push(value);
+                }
+            }
+            m.kinds = kept.iter().fold(0, |k, v| k | kind(v));
+            m.values = Some(kept);
+        }
+        let merged = Rc::new(m);
+        self.merged.insert(parts.to_vec(), merged.clone());
+        Ok(merged)
+    }
+
+    /// The tree without the cells that no value conforms to, and with every `oneOf` decided that
+    /// can be: branches of which no value conforms to two are alternatives like any other.
+    fn settle(&mut self, tree: &Tree) -> Result<Tree, SchemaError> {
+        match tree {
+            Tree::Cell(cell) => {
+                let kinds = cell.kinds & self.merge(&cell.parts)?.kinds;
+                Ok(if kinds == 0 { Tree::never() } else { Tree::Cell(Cell { kinds, ..cell.clone() }) })
+            }
+            Tree::Any(trees) => Ok(Tree::any(trees.iter().map(|t| self.settle(t)).collect::<Result<Vec<_>, _>>()?)),
+            Tree::One(trees) => {
+                let branches = trees.iter().map(|t| self.settle(t)).collect::<Result<Vec<_>, _>>()?;
+                let branches = match Tree::one(branches) {
+                    Tree::One(branches) => branches,
+                    decided => return Ok(decided),
+                };
+                if self.exclusive(&branches)? {
+                    return Ok(Tree::any(branches));
+                }
+                // The first byte of a value tells its kind, so each kind is a `oneOf` by itself.
+                let mut settled = vec![];
+                for kind in KINDS {
+                    let of_kind = Tree::one(branches.iter().map(|t| t.restricted(kind)).collect());
+                    settled.push(match of_kind {
+                        Tree::One(branches) if self.exclusive(&branches)? => Tree::any(branches),
+                        Tree::One(branches) if kind & LITERALS != 0 => {
+                            let mut passing = branches.into_iter().filter(Tree::passes_everywhere);
+                            passing.next().filter(|_| passing.next().is_none()).unwrap_or(Tree::never())
+                        }
+                        Tree::One(branches) => self.without_hopeless(branches)?,
+                        decided => decided,
+                    });
+                }
+                Ok(Tree::any(settled))
+            }
+        }
+    }
+
+    /// Marks the branches whose values all conform to another branch.
+    fn without_hopeless(&mut self, branches: Vec<Tree>) -> Result<Tree, SchemaError> {
+        let mut hopeless = vec![false; branches.len()];
+        for (i, a) in branches.iter().enumerate() {
+            for (j, b) in branches.iter().enumerate() {
+                if i != j && !hopeless[i] && !b.has_one() {
+                    hopeless[i] = self.within(a, b)?;
+                }
+            }
+        }
+        if !hopeless.contains(&false) {
+            return Ok(Tree::never());
+        }
+        let mark = |(tree, hopeless): (&Tree, &bool)| tree.map(&mut |c| Ok(Tree::Cell(Cell { hopeless: *hopeless || c.hopeless, ..c.clone() })));
+        Ok(Tree::One(branches.iter().zip(&hopeless).map(mark).collect::<Result<_, _>>()?))
+    }
+
+    /// Whether every value of `a` is known to be one of `b`. Both are of one kind.
+    fn within(&mut self, a: &Tree, b: &Tree) -> Result<bool, SchemaError> {
+        for x in a.all_cells() {
+            let mut found = false;
+            for y in b.all_cells() {
+                found = found || self.cell_within(x, y)?;
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn cell_within(&mut self, x: &Cell, y: &Cell) -> Result<bool, SchemaError> {
+        let m = self.merge(&x.parts)?;
+        for part in y.parts.iter().filter(|p| !x.parts.contains(p)) {
+            let rule = self.schemas.rule(*part)?;
+            if let Some(values) = &m.values {
+                for value in values.iter().filter(|v| kind(v) & x.kinds != 0) {
+                    if !rule.has(value) || !self.schemas.follows(&rule, value, 0)? {
+                        return Ok(false);
+                    }
+                }
+            } else if !m.implies(&rule, x.kinds) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether it is certain that no value conforms to two of the branches.
+    fn exclusive(&mut self, branches: &[Tree]) -> Result<bool, SchemaError> {
+        for (i, a) in branches.iter().enumerate() {
+            for b in &branches[..i] {
+                for x in a.all_cells() {
+                    for y in b.all_cells() {
+                        self.comparing += x.parts.len() + y.parts.len();
+                        if x.kinds & y.kinds != 0 && self.possible(&union(&x.parts, &y.parts), x.kinds & y.kinds, 0)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// False if it is certain that no value of these kinds conforms to all parts.
+    fn possible(&mut self, parts: &[Place], kinds: u8, depth: usize) -> Result<bool, SchemaError> {
+        if depth > LOOK_DEPTH || self.comparing > MAX_COMPARING {
+            return Ok(true);
+        }
+        let before = self.work;
+        let m = self.merge(parts)?;
+        self.comparing += self.work - before;
+        let kinds = kinds & m.kinds;
+        if kinds & !(ARRAY | OBJECT) != 0 || kinds != 0 && m.values.is_some() {
+            return Ok(true);
+        }
+        if kinds & ARRAY != 0 {
+            let needed = m.prefix.iter().chain([&m.rest]).take(m.items.0 as usize);
+            if self.all_possible(needed, depth)? {
+                return Ok(true);
+            }
+        }
+        Ok(kinds & OBJECT != 0 && self.all_possible(m.members.iter().filter(|m| m.required).map(|m| &m.places), depth)?)
+    }
+
+    fn all_possible<'s>(&mut self, sets: impl Iterator<Item = &'s Vec<Place>>, depth: usize) -> Result<bool, SchemaError> {
+        for set in sets {
+            let before = self.work;
+            let tree = self.tree(set)?;
+            self.comparing += self.work - before;
+            let mut possible = false;
+            for cell in tree.all_cells() {
+                possible = possible || self.possible(&cell.parts, cell.kinds, depth + 1)?;
+            }
+            if !possible {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn draft(&mut self, set: &[Place], exact: bool) -> Result<Draft<'a>, SchemaError> {
+        let tree = self.tree(set)?;
+        let tree = self.settle(&tree)?;
+        let (mut decided, mut undecided) = (vec![], vec![]);
+        for tree in if let Tree::Any(trees) = tree { trees } else { vec![tree] } {
+            if let Tree::Cell(cell) = tree {
+                decided.push(cell)
+            } else {
+                undecided.push(tree)
+            }
+        }
+        let mut draft = Draft { leaves: self.leaves(&decided, exact)?, formula: vec![] };
+        if !undecided.is_empty() {
+            draft.formula.push(Op::Any((draft.leaves.len() + undecided.len()) as u32));
+            draft.formula.extend(draft.leaves.iter().map(|_| Op::Leaf));
+            for tree in &undecided {
+                self.encode(tree, &mut draft)?;
+            }
+        }
+        Ok(draft)
+    }
+
+    /// Appends an undecided tree to the leaves and the formula of a node.
+    fn encode(&mut self, tree: &Tree, draft: &mut Draft<'a>) -> Result<(), SchemaError> {
+        match tree {
+            Tree::Cell(cell) => {
+                let leaves = self.leaves(std::slice::from_ref(cell), true)?;
+                if leaves.len() != 1 {
+                    draft.formula.push(Op::Any(leaves.len() as u32));
+                }
+                draft.formula.extend(leaves.iter().map(|_| Op::Leaf));
+                draft.leaves.extend(leaves);
+            }
+            Tree::Any(trees) | Tree::One(trees) => {
+                let n = trees.len() as u32;
+                draft.formula.push(if matches!(tree, Tree::Any(_)) { Op::Any(n) } else { Op::One(n) });
+                for tree in trees {
+                    self.encode(tree, draft)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The leaves of cells of which one must pass. Scalars of all cells share a leaf.
+    fn leaves(&mut self, cells: &[Cell], exact: bool) -> Result<Vec<LeafDraft<'a>>, SchemaError> {
+        let mut scalars = LeafDraft { exact, hopeless: cells.iter().any(|c| c.hopeless), ..LeafDraft::default() };
+        let mut leaves: Vec<LeafDraft<'a>> = vec![];
+        let add = |leaves: &mut Vec<_>, array, object| {
+            let leaf = LeafDraft { array, object, exact, ..LeafDraft::default() };
+            if !leaves.contains(&leaf) {
+                leaves.push(leaf);
+            }
+        };
+        for cell in cells {
+            let m = self.merge(&cell.parts)?;
+            if let Some(values) = &m.values {
+                for value in values.iter().filter(|v| kind(v) & cell.kinds != 0) {
+                    match value {
+                        Value::Null | Value::Bool(_) => scalars.literals |= kind(value),
+                        Value::Number(n) => scalars.points.push(n.clone()),
+                        Value::String(s) => scalars.constants.push(s),
+                        Value::Array(items) => {
+                            let prefix = items.iter().map(|v| self.constant(v, exact)).collect::<Result<Vec<_>, _>>()?;
+                            let n = items.len() as u32;
+                            add(&mut leaves, Some(ArrayDraft { least: n, most: n, prefix, rest: NONE }), None);
+                        }
+                        Value::Object(members) => {
+                            let names = members.iter().map(|(name, v)| Ok((name.as_str(), self.constant(v, exact)?, true)));
+                            let names = names.collect::<Result<_, SchemaError>>()?;
+                            add(&mut leaves, None, Some(ObjectDraft { names, extra: NONE }));
+                        }
+                    }
+                }
+                continue;
+            }
+            scalars.literals |= cell.kinds & LITERALS;
+            if cell.kinds & NUMBER != 0 && !scalars.intervals.contains(&(m.range.clone(), m.integer)) {
+                scalars.intervals.push((m.range.clone(), m.integer));
+            }
+            if cell.kinds & STRING != 0 {
+                scalars.lengths.push(m.length);
+            }
+            if cell.kinds & (ARRAY | OBJECT) != 0 {
+                let array = if cell.kinds & ARRAY != 0 { Some(self.array(&m, exact)?) } else { None };
+                let object = if cell.kinds & OBJECT != 0 { Some(self.object(&m, exact)?) } else { None };
+                add(&mut leaves, array, object);
+            }
+        }
+        if scalars.has_scalars() {
+            join(&mut scalars.lengths);
+            scalars.constants.sort_unstable();
+            scalars.constants.dedup();
+            match leaves.first_mut() {
+                Some(first) => *first = LeafDraft { array: first.array.take(), object: first.object.take(), ..scalars },
+                None => leaves.push(scalars),
+            }
+        }
+        Ok(leaves)
+    }
+
+    fn constant(&mut self, value: &'a Value, exact: bool) -> Result<u32, SchemaError> {
+        let place = self.schemas.equal(value);
+        self.node(vec![place], exact)
+    }
+
+    fn array(&mut self, m: &Merged<'a>, exact: bool) -> Result<ArrayDraft, SchemaError> {
+        let prefix = m.prefix.iter().map(|set| self.node(set.clone(), exact)).collect::<Result<_, _>>()?;
+        Ok(ArrayDraft { least: m.items.0, most: m.items.1, prefix, rest: self.node(m.rest.clone(), exact)? })
+    }
+
+    fn object(&mut self, m: &Merged<'a>, exact: bool) -> Result<ObjectDraft<'a>, SchemaError> {
+        let names = m.members.iter().map(|member| Ok((member.name, self.node(member.places.clone(), exact)?, member.required)));
+        let names = names.collect::<Result<_, SchemaError>>()?;
+        let forbidden = self.options.undeclared == Undeclared::Forbidden && !exact && m.declares && !m.says;
+        Ok(ObjectDraft { names, extra: if forbidden { NONE } else { self.node(m.extra.clone(), exact)? } })
+    }
+}
+
+/// Sorts ranges of lengths and joins those that touch.
+fn join(lengths: &mut Vec<(u32, u32)>) {
+    lengths.sort_unstable();
+    let mut joined: Vec<(u32, u32)> = vec![];
+    for (least, most) in lengths.drain(..) {
+        match joined.last_mut() {
+            Some(last) if least <= last.1.saturating_add(1) => last.1 = last.1.max(most),
+            _ => joined.push((least, most)),
+        }
+    }
+    *lengths = joined;
+}
+
+impl ArrayDraft {
+    fn height(&self, of: impl Fn(u32) -> u32) -> u32 {
+        if self.least > self.most {
+            return NONE;
+        }
+        let needed = self.prefix.iter().chain([&self.rest]).take(self.least as usize);
+        needed.map(|node| of(*node)).max().unwrap_or(0).saturating_add(1)
+    }
+}
+
+impl ObjectDraft<'_> {
+    fn height(&self, of: impl Fn(u32) -> u32) -> u32 {
+        self.names.iter().filter(|(_, _, required)| *required).map(|(_, node, _)| of(*node)).max().unwrap_or(0).saturating_add(1)
+    }
+}
+
+/// The height of every node: containers inside each other that a value of it has at least, or
+/// [`NONE`] if that is more than `limit`, as it is where a schema demands itself without end.
+fn heights(drafts: &[Draft], limit: u32) -> Vec<u32> {
+    let mut heights = vec![NONE; drafts.len()];
+    loop {
+        let mut changed = false;
+        for (i, draft) in drafts.iter().enumerate() {
+            let of = |node: u32| if node == NONE { NONE } else { heights[node as usize] };
+            let leaf = |leaf: &LeafDraft| {
+                let scalars = if leaf.has_scalars() { 0 } else { NONE };
+                let array = leaf.array.as_ref().map_or(NONE, |a| a.height(of));
+                scalars.min(array).min(leaf.object.as_ref().map_or(NONE, |o| o.height(of)))
+            };
+            let height = draft.leaves.iter().map(leaf).min().unwrap_or(NONE);
+            if height <= limit && height < heights[i] {
+                heights[i] = height;
+                changed = true;
+            }
+        }
+        if !changed {
+            return heights;
+        }
+    }
+}
+
+fn build(drafts: Vec<Draft>, heights: &[u32], root: u32, options: &GrammarOptions, ignored: Vec<crate::schema::Ignored>) -> Grammar {
+    let leaves = || drafts.iter().flat_map(|d| &d.leaves);
+    let mut texts: Vec<&str> = leaves().flat_map(|l| l.constants.iter().copied()).collect();
+    texts.extend(leaves().filter_map(|l| l.object.as_ref()).flat_map(|o| o.names.iter().map(|(name, _, _)| *name)));
+    texts.sort_unstable();
+    texts.dedup();
+    let rank = |text: &str| texts.binary_search(&text).expect("a string of the grammar") as u32;
+    let bounds = leaves().flat_map(|l| l.intervals.iter().flat_map(|(r, _)| [&r.lo, &r.hi]).flatten().map(|b| b.at.clone()));
+    let digits = Digits::new(bounds.chain(leaves().flat_map(|l| l.points.iter().cloned())));
+    let of = |node: u32| if node == NONE { NONE } else { heights[node as usize] };
+    let usable = |node: u32| if of(node) == NONE { NONE } else { node };
+
+    let mut g = Grammar {
+        options: *options,
+        root,
+        nodes: vec![],
+        leaves: vec![],
+        formulas: vec![],
+        intervals: vec![],
+        points: vec![],
+        lengths: vec![],
+        constants: vec![],
+        arrays: vec![],
+        objects: vec![],
+        name_words: 0,
+        ignored,
+        strings: Strings::new(&texts),
+        digits,
+    };
+    fn append<T>(list: &mut Vec<T>, items: impl IntoIterator<Item = T>) -> Span {
+        let from = list.len() as u32;
+        list.extend(items);
+        (from, list.len() as u32)
+    }
+    for (draft, height) in drafts.iter().zip(heights) {
+        let first = g.leaves.len() as u32;
+        for leaf in &draft.leaves {
+            let array = leaf.array.as_ref().filter(|a| of_limit(a.height(of), options)).map(|a| {
+                // An item that no value conforms to ends the array before it.
+                let prefix: Vec<u32> = a.prefix.iter().map(|n| usable(*n)).take_while(|n| *n != NONE).collect();
+                let rest = if prefix.len() == a.prefix.len() { usable(a.rest) } else { NONE };
+                let most = if rest == NONE { a.most.min(prefix.len() as u32) } else { a.most };
+                g.arrays.push(Array { least: a.least, most, prefix, rest, height: a.height(of) });
+                g.arrays.len() as u32 - 1
+            });
+            let object = leaf.object.as_ref().filter(|o| of_limit(o.height(of), options)).map(|o| {
+                let object = object(o, leaf.exact, options, &rank, &of, &usable);
+                g.name_words = g.name_words.max(object.open.len());
+                g.objects.push(object);
+                g.objects.len() as u32 - 1
+            });
+            let mut points: Vec<Point> = leaf.points.iter().map(|p| Point::new(p, &g.digits)).collect();
+            points.sort_by_key(Point::rank);
+            let intervals: Vec<Interval> = leaf.intervals.iter().map(|(r, integer)| Interval::new(r, *integer, &g.digits)).collect();
+            g.leaves.push(Leaf {
+                literals: leaf.literals,
+                plain: !leaf.exact && options.numbers == NumberForm::Plain,
+                needed: !leaf.exact && options.escapes == Escapes::Needed,
+                hopeless: leaf.hopeless,
+                intervals: append(&mut g.intervals, intervals),
+                points: append(&mut g.points, points),
+                lengths: append(&mut g.lengths, leaf.lengths.iter().copied()),
+                constants: append(&mut g.constants, leaf.constants.iter().map(|s| rank(s))),
+                array: array.unwrap_or(NONE),
+                object: object.unwrap_or(NONE),
+            });
+        }
+        let formula = append(&mut g.formulas, draft.formula.iter().copied());
+        g.nodes.push(Node { leaves: (first, g.leaves.len() as u32), height: *height, formula });
+    }
+    // Sets of names all have the width of the largest.
+    for object in &mut g.objects {
+        object.open.resize(g.name_words, 0);
+        object.required.resize(g.name_words, 0);
+    }
+    g
+}
+
+fn of_limit(height: u32, options: &GrammarOptions) -> bool {
+    height <= options.max_depth as u32
+}
+
+fn object(
+    draft: &ObjectDraft,
+    exact: bool,
+    options: &GrammarOptions,
+    rank: &impl Fn(&str) -> u32,
+    height: &impl Fn(u32) -> u32,
+    usable: &impl Fn(u32) -> u32,
+) -> Object {
+    let by_rank: BTreeMap<u32, (usize, u32, bool)> =
+        draft.names.iter().enumerate().map(|(place, (name, node, required))| (rank(name), (place, usable(*node), *required))).collect();
+    let n = by_rank.len();
+    let mut o = Object {
+        names: by_rank.keys().copied().collect(),
+        nodes: by_rank.values().map(|(_, node, _)| *node).collect(),
+        required: vec![0; n.div_ceil(32)],
+        open: vec![0; n.div_ceil(32)],
+        order: vec![0; n],
+        place: by_rank.values().map(|(place, _, _)| *place as u32).collect(),
+        ordered: !exact && options.order == MemberOrder::Declared,
+        needed: !exact && options.escapes == Escapes::Needed,
+        extra: usable(draft.extra),
+        height: draft.height(height),
+        tallest: by_rank.values().filter(|(_, node, _)| *node != NONE).map(|(_, node, _)| height(*node)).max().unwrap_or(0),
+    };
+    for (i, (place, _, required)) in by_rank.values().enumerate() {
+        o.order[*place] = i as u32;
+        if *required {
+            insert(&mut o.required, i);
+        }
+    }
+    let mut open = std::mem::take(&mut o.open);
+    o.open_from(0, NONE, &|_| 0, &mut open);
+    o.open = open;
+    o
+}

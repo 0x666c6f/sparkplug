@@ -6,12 +6,21 @@
 // Until the index over the vocabulary uses all of it.
 #![allow(dead_code)]
 
+mod compile;
 mod decimal;
+mod error;
+mod grammar;
 mod json;
 mod number;
+mod options;
+mod schema;
 mod text;
 
+pub use error::{Reason, SchemaError};
+pub use grammar::Grammar;
 pub use json::JsonError;
+pub use options::{Escapes, GrammarOptions, MemberOrder, NumberForm, Undeclared, Whitespace, DEFAULT_MAX_DEPTH};
+pub use schema::Ignored;
 
 /// No index: no node, no leaf, no string.
 pub(crate) const NONE: u32 = u32::MAX;
