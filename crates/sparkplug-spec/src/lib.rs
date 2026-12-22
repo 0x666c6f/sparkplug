@@ -24,13 +24,21 @@
 //!   the rows it serves), counts the bytes that streams, and can hold the union under a budget by
 //!   dropping the rows that are not worth their experts.
 //!
-//! [`drafter`] runs the lookup index as a decode loop does — one chain per step, cut by a policy,
-//! calibrated by what verification accepted — for the engine and for [`replay`], which measures
-//! what the lookup drafter would have drafted on a recorded token sequence. [`hybrid`] runs it
+//! Two host drafters are built on the lookup index. [`drafter`] runs it as a decode loop does: one
+//! chain per step, cut by a policy, calibrated by what verification accepted. [`hybrid`] runs it
 //! beside the stock MTP drafter: lookup drafts where they beat the MTP window, MTP drafts
-//! elsewhere, each as deep as its acceptance pays for. [`projection`] is the step model of SPEC.md
-//! §4 with the window as a parameter, [`rng`] is the counter-based generator of the engine and
-//! [`stats`] the tests' goodness-of-fit arithmetic.
+//! elsewhere, each as deep as its acceptance pays for. What the hybrid drafter knows comes from
+//! [`offer`], the chains a sequence has on offer: behind its longest match, and in a copy that
+//! broke, which [`trace`] follows. [`acceptance`] rates their drafts by the kind of match behind
+//! them, and [`shape`] makes one window of several chains, joined or branching. [`automaton`] is
+//! the index's rival, a suffix automaton: the tests and the replay hold the index to it.
+//!
+//! For several streams in one step, [`pool`] lends every stream a hybrid drafter of its own and
+//! [`batch`] picks the windows of all of them together, and the programs they share.
+//!
+//! [`replay`] measures what any of these would have drafted on recorded token sequences, without a
+//! model. [`projection`] is the step model of SPEC.md §4 with the window as a parameter, [`rng`] is
+//! the counter-based generator of the engine and [`stats`] the tests' goodness-of-fit arithmetic.
 //!
 //! **No allocation after construction.** Every structure takes its capacities when it is built;
 //! `tests/no_alloc.rs` runs each per-step entry point under a counting allocator.
