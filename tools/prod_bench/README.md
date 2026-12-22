@@ -60,7 +60,7 @@ prod-bench compare --baseline results/vllm-w25v3 --candidate results/sparkplug \
 | `decode` | the decode sweep; `--out FILE.json`, `--out-md FILE.md` |
 | `gsm8k` | GSM8K; `--dataset`, `--gsm8k-baseline`, `--out-jsonl` (per-item rows as they finish) |
 | `needle` | Needle at 32K |
-| `suite` | decode, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-needle` |
+| `suite` | decode, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag |
 | `report PATHS…` | renders saved results (files or directories) as Markdown and judges their gates |
 | `compare --baseline PATHS… --candidate PATHS…` | candidate against control: decode verdicts, paired GSM8K, Needle, the candidate's gates |
 | `prompt` | prints the bench prompt (`--suite N`, `--needle N`; `--info` for size and BLAKE3) |

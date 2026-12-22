@@ -580,6 +580,11 @@ fn prompts_and_usage_errors() {
         assert_eq!(code(&run(&["decode", "--url", "http://127.0.0.1:9", bad[0], bad[1]])), 2, "{bad:?} is checked before connecting");
     }
     let dir = tempfile::tempdir().unwrap();
+    // A suite that would leave a gate out unsaid is refused before the first request.
+    let o = run(&["suite", "--url", "http://127.0.0.1:9", "--out-dir", path(dir.path()), "--gate"]);
+    assert!(code(&o) == 2 && stderr(&o).contains("--gate judges G-Q1 too"), "{}", stderr(&o));
+    let o = run(&["suite", "--url", "http://127.0.0.1:9", "--out-dir", path(dir.path()), "--gate", "--skip-gsm8k"]);
+    assert!(code(&o) == 1 && stderr(&o).contains("cannot connect"), "{}", stderr(&o));
     assert_eq!(code(&run(&["report", path(&dir.path().join("missing.json"))])), 2);
     // A port nothing listens on.
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

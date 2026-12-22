@@ -196,8 +196,8 @@ struct SuiteArgs {
     /// Where decode.json, needle.json, gsm8k.json, gsm8k.jsonl and report.md go.
     #[arg(long, value_name = "DIR")]
     out_dir: PathBuf,
-    /// The GSM8K test set; without it the suite skips GSM8K.
-    #[arg(long, value_name = "FILE.jsonl")]
+    /// The GSM8K test set; without it the suite skips GSM8K, which --gate accepts only with --skip-gsm8k.
+    #[arg(long, value_name = "FILE.jsonl", conflicts_with = "skip_gsm8k")]
     gsm8k_dataset: Option<PathBuf>,
     #[command(flatten)]
     gsm: GsmOpts,
@@ -205,6 +205,8 @@ struct SuiteArgs {
     skip_decode: bool,
     #[arg(long)]
     skip_needle: bool,
+    #[arg(long)]
+    skip_gsm8k: bool,
     /// Exit 8 if a gate fails, 4 if a gate cannot be judged.
     #[arg(long)]
     gate: bool,
@@ -527,6 +529,9 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Suite(a) => {
             let extra = extra_body(&a.target)?;
             let cfg = decode_config(&a.opts, extra.clone())?;
+            if a.gate && a.gsm8k_dataset.is_none() && !a.skip_gsm8k {
+                return Err(usage("--gate judges G-Q1 too: give --gsm8k-dataset, or leave it out with --skip-gsm8k"));
+            }
             // Every input is checked before the first request, not after the decode sweep.
             let plan = a.gsm8k_dataset.as_deref().map(|ds| plan_gsm8k(ds, &a.gsm)).transpose()?;
             let t = connect(&a.target)?;
@@ -549,6 +554,7 @@ fn run(cli: Cli) -> Result<u8> {
                     write_json(&dir.join("gsm8k.json"), &e)?;
                     results.push(e);
                 }
+                None if a.skip_gsm8k => {}
                 None => log("gsm8k skipped: no --gsm8k-dataset".into()),
             }
             let md = report::markdown(&results);
