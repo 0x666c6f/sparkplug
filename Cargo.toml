@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sparkplug-core",
+    "crates/sparkplug-diag",
     "crates/sparkplug-format",
     "crates/sparkplug-cuda",
     "crates/sparkplug-models",
@@ -21,6 +22,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 sparkplug-core = { path = "crates/sparkplug-core" }
+sparkplug-diag = { path = "crates/sparkplug-diag" }
 sparkplug-format = { path = "crates/sparkplug-format" }
 sparkplug-cuda = { path = "crates/sparkplug-cuda" }
 sparkplug-models = { path = "crates/sparkplug-models" }
