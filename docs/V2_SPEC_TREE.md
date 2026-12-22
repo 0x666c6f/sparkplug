@@ -538,9 +538,10 @@ the text, since lookup finds it there. Where only the client has it, as with a f
 again, 56 % to 145 % more tokens per second at one stream, 33 % to 62 % at four and 17 % to 33 % at eight. One that is
 wrong costs up to 2 %.
 
-**What calls it.** Nothing yet. `LookupDrafter`, `HybridDrafter` and the drafters of the pool (§7.6) have `predict`; the
-engine's `HostDrafter` does not, and no request of the server brings a prediction as far as the engine. What is missing is a
-call with a default that does nothing, `fn predict(&mut self, prediction: &[TokenId]) {}`, and the place to make it (§7.4).
+**What calls it.** The engine, right behind `begin`: `HostDrafter::predict`, with `GenerateRequest::prediction`, which the
+server fills from the body's `prediction` (§7.4). A drafter that has no use for it inherits a call that does nothing, and
+without a host drafter, the default of `sparkplug serve`, a prediction is read and left. Not wired up are the two counts,
+and the later place for a model that thinks first: its thinking stands between the prompt and the prediction's first token.
 
 ## 4. The draft tree
 
@@ -972,13 +973,13 @@ step ([ROADMAP.md](ROADMAP.md) §5; K = 0 only when this section was written, be
 this section adds to M2's step, not to M1's.
 
 **As built**, on the CPU reference backend. The tests are `crates/sparkplug-models/tests/lookup.rs`
-(H-1…H-13, H-15) and `tests/lookup_alloc.rs` (H-14). Measured acceptance on real text:
+(H-1…H-13, H-15…H-17) and `tests/lookup_alloc.rs` (H-14). Measured acceptance on real text:
 [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md).
 
 | Need | As built |
 |---|---|
 | A step part without draft steps | M2's step shapes already carry it, with no new `StepPart`. A `Whole` step of `1 + K` rows whose drafter program is `Off` runs the trunk, the head and K14's sampling and verification, and no drafter kernel. `Track` adds the MTP block's KV rows for the window. One graph per step shape, as in M2. |
-| A host turn between steps | `sparkplug_core::engine::HostDrafter`: `begin` with the prompt, `extend` with every emitted token, `propose` before a step, `observe` after one, and four calls with defaults for a drafter that runs beside the MTP drafter (§7.4). `Engine::open_with_drafter` takes a factory, and `sparkplug_spec::engine::factory` builds one from a `LookupDrafter` or a `HybridDrafter`. A non-empty proposal becomes the window, and the engine writes the control block for it. Outside the backend's launches the turn allocates nothing (H-14), and neither does a K = 0 step any more: the reference backend reads the control block into a buffer (`reference::mem::Mem::read_into`). |
+| A host turn between steps | `sparkplug_core::engine::HostDrafter`: `begin` with the prompt, `extend` with every emitted token, `propose` before a step, `observe` after one, `predict` with what the request expects as its answer (§3.6; H-16, H-17), and calls with defaults for a drafter that runs beside the MTP drafter (§7.4). `Engine::open_with_drafter` takes a factory, and `sparkplug_spec::engine::factory` builds one from a `LookupDrafter` or a `HybridDrafter`. A non-empty proposal becomes the window, and the engine writes the control block for it. Outside the backend's launches the turn allocates nothing (H-14), and neither does a K = 0 step any more: the reference backend reads the control block into a buffer (`reference::mem::Mem::read_into`). |
 | The KV rows of the MTP block | `Track` for a request that speculates with MTP. Its MTP KV rows equal those of a prefill of the same tokens (H-4). Their cost on the device is still `[UNVERIFIED]`. |
 | The MTP drafter on demand | `HostDrafter::mtp_on_demand` asks for it behind a step of host drafts, and `HybridDrafter` does where a copy ends (§7.4). `LookupDrafter` never asks: with it, a step without a proposal right after a host window has no MTP drafts at hand and runs K = 0 with the MTP draft steps. |
 | A longer state ring | `WindowLimits { max_k, ring_entries }`: up to 8 rows, at least one ring entry more than rows. `sparkplug_models::arch_with_window` builds such an architecture. `ArchSpec::max_window_k` bounds every window, and `ArchSpec::max_k` the MTP drafter's. H-1 tests windows of 1 to 7 drafts over rings of 4 to 16 entries. |
@@ -1196,7 +1197,7 @@ one request has at hand is in `engine/window.rs`), as follows:
 | K in a batch | `drafts_for_rows`: each of B slots has the rows of a program divided by B, less the row of its input. `KRule` cuts every window to that. |
 | The window | `Drafting::write` puts the drafts into the entry's control block. `place` writes the blocks before every program with a window of the host's, also where rows and K are those of the step before. |
 | `mtp_drafts` | `StepEntry::next`. It bounds what the entry adds to the drafts that its program makes, not what the entry verifies. The program makes as many as pay for all its entries together. |
-| A prediction (§3.6) | Not wired up. Its place is right behind `begin`, where a request is admitted (`lend`). For one that thinks first, `commit_step`, behind the token that ends the thinking. |
+| A prediction (§3.6) | Right behind `begin`, where a request is admitted (`lend`), for a request that has one. Not wired up: the place for one that thinks first, which is `commit_step`, behind the token that ends the thinking. |
 | `observe`, `observe_mtp`, `extend` | In `decode_step`, behind the program and before its commit, with the entry's own K (`Drafting::observe`). |
 | Drafts on demand | `draft_on_demand`, behind that and before another program overwrites its readouts. The `DraftOnly` half runs once over all entries, from the control blocks they started the program with, if the drafts pay for the slots of the program. An entry that did not ask gets drafts too, which changes no token (HD-13, HD-14). The clients get the tokens of the step behind it. |
 | The first token | Its step asks for `mtp_drafts` and not for a proposal: its window is the last token of the prompt. HD-3, HD-11 and the replay count on that. |
@@ -1222,6 +1223,7 @@ fixture and the reference backend:
 | HD-12 | Slots with windows of the host's, of the MTP drafter's and of one row share a program. Each emits what it emits alone at K = 0, and its slot holds the MTP rows of its conversation. |
 | HD-13 | Behind a program of host windows the MTP drafts that its slots ask for are made for all of them at once, if they pay there. |
 | HD-14 | MTP drafts that a program makes for one slot are at hand for all of its slots in the next step, and the host drafter is shown them. |
+| HD-15 | A request's prediction, beside the MTP drafter: the answer itself, one with a token in thirty changed, and another text change no token, at temperature 0 and with a seed. With the first every window emits 8. |
 
 ### 7.5 The step of a draft tree: the reference, and how to lower it
 
@@ -1880,8 +1882,8 @@ are tested in `sparkplug-models` (§7.1, §7.4, §7.5).
    would meet (§7.2).
 9. **A sampling drafter.** Coupled drafts need noise in the draft head; whether the MTP drafter's
    acceptance at temperatures above 0 justifies it is `[UNVERIFIED]`.
-10. **Predictions in the engine**: a call in `HostDrafter`, a field of the engine's request, and the two counts in its usage
-    (§3.6).
+10. **What came of a prediction**: the two counts of §3.6 in the engine's usage, and `predict` behind the thinking of a model
+    that thinks first (§7.4).
 
 Limits of the crate as it stands: at most 64 rows per window, 32 routes per row, 65,000 candidates per builder; 7
 host drafts per window; one sequence per drafter, tree, verifier and router (`DrafterPool` holds a drafter per

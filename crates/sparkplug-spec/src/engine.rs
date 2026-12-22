@@ -17,6 +17,10 @@ impl HostDrafter for LookupDrafter {
         LookupDrafter::begin(self, prompt);
     }
 
+    fn predict(&mut self, prediction: &[TokenId]) {
+        LookupDrafter::predict(self, prediction);
+    }
+
     fn extend(&mut self, emitted: &[TokenId]) {
         LookupDrafter::extend(self, emitted);
     }
@@ -33,6 +37,10 @@ impl HostDrafter for LookupDrafter {
 impl HostDrafter for HybridDrafter {
     fn begin(&mut self, prompt: &[TokenId]) {
         HybridDrafter::begin(self, prompt);
+    }
+
+    fn predict(&mut self, prediction: &[TokenId]) {
+        HybridDrafter::predict(self, prediction);
     }
 
     fn extend(&mut self, emitted: &[TokenId]) {

@@ -367,8 +367,8 @@ test fails if one more appears or one disappears. Behind them are these decision
 
 Since W6:
 
-- **`GenerateRequest.prediction`.** The core has no field for it yet, so a `prediction` changes nothing. The
-  usage fields `accepted_prediction_tokens` and `rejected_prediction_tokens` need numbers from the engine.
+- **What came of a `prediction`.** The usage fields `accepted_prediction_tokens` and `rejected_prediction_tokens`
+  need numbers from the engine.
 - **The renderers of Qwen4 and Muse-Glimmer in `serve`.** They are on `feat/w5-models-tokenizer-qwen4-muse`;
   the command has to put them into `ServerConfig::format`, and `eos_token_ids` into `end_tokens`.
 - **`echo` with `logprobs`**, which evaluation harnesses use to score a text, needs the log-probabilities of

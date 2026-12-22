@@ -2,8 +2,8 @@
 //! at seam S1 on the tiny fixture and the reference backend. The host drafter takes a step with a
 //! window of its own, or leaves it to the MTP drafter and says how deep that one drafts; behind a step
 //! of its own it may ask for MTP drafts, which a program of their own then makes. (`lookup_alloc` has
-//! HD-10; HD-7, HD-8 and HD-11, in `shipped`, are about the drafter of `sparkplug-spec`.) C-6: requests under constraints
-//! beside others.
+//! HD-10; HD-7, HD-8, HD-11 and HD-15, in `shipped`, are about the drafter of `sparkplug-spec`.) C-6:
+//! requests under constraints beside others.
 //!
 //! The reference for every test is the same request at K = 0. The host drafter is scripted
 //! ([`directed`]) and so are the MTP drafts ([`DraftScript`]), so every order of windows and every
@@ -495,13 +495,13 @@ fn hd14_drafts_made_for_a_neighbour_are_a_slot_s_to_use() {
     }
 }
 
-/// HD-7, HD-8 and HD-11: the drafter that ships, `sparkplug_spec::HybridDrafter`, over windows of up to
-/// seven host drafts.
+/// HD-7, HD-8, HD-11 and HD-15: the drafter that ships, `sparkplug_spec::HybridDrafter`, over windows of up
+/// to seven host drafts.
 mod shipped {
     use super::*;
     use sparkplug_core::engine::HostDraftConfig;
     use sparkplug_spec::replay::{replay_hybrid, replay_mtp, HybridReport, SimulatedMtp};
-    use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig, StepCosts};
+    use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig, LookupDrafter, StepCosts};
 
     /// Windows of up to 7 host drafts, the MTP drafter at its two, and `host`.
     fn both_rig(host: HostDrafterFactory, o: RigOptions) -> Rig {
@@ -663,5 +663,38 @@ mod shipped {
             }
         }
         assert!(lookup > 100 && mtp_steps > 100 && behind > 20, "{lookup} lookup steps, {mtp_steps} MTP steps, {behind} programs behind one");
+    }
+
+    /// HD-15: a request may say what its answer probably is. Beside the MTP drafter the drafters that ship
+    /// draft from that text, from its first token on, and no token changes: whether it is the answer, the
+    /// answer with a token in thirty changed, or another text, at temperature 0 and with a seed. Without a
+    /// host drafter it is left.
+    #[test]
+    fn hd15_a_prediction_is_drafted_from_and_changes_no_token() {
+        let base = rig();
+        let prompt = long_prompt(&base, 40);
+        let other = base.prompt("a completely different answer about foxes, and dogs that are lazy, and fences");
+        let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
+        let chains = LookupDrafter::new(lookup, 7).unwrap();
+        for temperature in [0.0, 0.8] {
+            let sampling = SamplingParams { temperature, seed: 5, ..SamplingParams::greedy() };
+            let request = |prediction: &[TokenId]| GenerateRequest { sampling: sampling.clone(), prediction: prediction.to_vec(), ..fixed(&prompt, 121) };
+            let want = emitted_tokens(&base.run(request(&[])));
+            assert_eq!(emitted_tokens(&base.run(request(&want))), want);
+            let edited: Vec<TokenId> = want.iter().enumerate().map(|(i, &t)| if i % 30 == 20 { (t + 1) % 512 } else { t }).collect();
+            for host in [sparkplug_spec::engine::factory(hybrid()), sparkplug_spec::engine::factory(chains.clone())] {
+                let steps = |prediction: &[TokenId]| {
+                    let r = both_rig(host.clone(), RigOptions::default());
+                    let ev = r.run(request(prediction));
+                    assert_eq!(emitted_tokens(&ev), want, "T = {temperature}, {prediction:?}");
+                    (token_events(&ev).len() - 1, r.engine.stats().host_accepted)
+                };
+                let (none, all, most, wrong) = (steps(&[]), steps(&want), steps(&edited), steps(&other));
+                // 120 tokens behind the first, and 8 rows to a window.
+                assert_eq!(all, (15, 105), "T = {temperature}: the answer itself");
+                assert!(most.0 <= 30, "T = {temperature}: the answer but for four tokens, in {} steps", most.0);
+                assert!(none.0 > 100 && wrong.0 <= none.0 + 2, "T = {temperature}: {} steps, and {} with another text", none.0, wrong.0);
+            }
+        }
     }
 }

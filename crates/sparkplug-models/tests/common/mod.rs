@@ -788,6 +788,9 @@ impl<D: HostDrafter> HostDrafter for Quoting<D> {
         self.inner.begin(&self.doc);
         self.inner.extend(prompt);
     }
+    fn predict(&mut self, prediction: &[TokenId]) {
+        self.inner.predict(prediction);
+    }
     fn extend(&mut self, emitted: &[TokenId]) {
         self.inner.extend(emitted);
     }
