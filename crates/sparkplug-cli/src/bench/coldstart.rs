@@ -110,7 +110,7 @@ fn terminate(child: &Child) {
     }
 }
 
-/// Kills the child if the measurement is abandoned half-way.
+/// Kills the child if the measurement is abandoned half-way, a start past its deadline included.
 struct Reap(Child);
 
 impl Drop for Reap {
@@ -135,7 +135,27 @@ fn weights(metrics: &str) -> (Option<String>, Option<u64>) {
     (series.iter().max_by_key(|s| s.1).map(|s| s.0.clone()), (!series.is_empty()).then_some(total))
 }
 
-fn start_once(exe: &Path, argv: &[String], kind: &'static str) -> Result<Start> {
+/// What came of waiting for the child's `listening on` line.
+enum Listening {
+    /// When it came, and the address in it.
+    On(Instant, String),
+    /// The child closed its stderr without it: it has exited, or is about to.
+    Gone,
+    /// The child still runs and has not said it.
+    NotYet,
+}
+
+/// The last lines the child wrote, for a message.
+fn last_lines(tail: &[String]) -> String {
+    if tail.is_empty() {
+        "it wrote nothing".into()
+    } else {
+        tail[tail.len().saturating_sub(6)..].join(" | ")
+    }
+}
+
+/// One start, given `deadline` to answer.
+fn start_once(exe: &Path, argv: &[String], kind: &'static str, deadline: Duration) -> Result<Start> {
     let mut cmd = Command::new(exe);
     cmd.args(argv)
         .env_remove("SPARKPLUG_MODEL")
@@ -157,28 +177,41 @@ fn start_once(exe: &Path, argv: &[String], kind: &'static str) -> Result<Start> 
         }
     });
     let mut tail: Vec<String> = vec![];
-    let gone = |tail: &[String], child: &mut Child| {
-        let code = child.wait().ok().and_then(|s| s.code());
-        let last = tail.iter().rev().take(6).rev().cloned().collect::<Vec<_>>().join(" | ");
-        // A start that fails keeps the child's exit code: 3, 4, 5 and 6 mean here what they mean there.
-        let exit = code.filter(|c| (1..=9).contains(c)).map_or(UNCLASSIFIED, |c| c as u8);
-        Fail::new(exit, format!("the server exited with {code:?} before it was ready: {last}"))
+    // Waiting for a child that is still at work would last as long as it does; `Reap` ends it.
+    let late = |tail: &[String]| {
+        Fail::new(UNCLASSIFIED, format!("the server was not listening after {} s and was killed: {}", deadline.as_secs_f64(), last_lines(tail)))
     };
-    let wait_listening = |rx: &Receiver<(Instant, String)>, tail: &mut Vec<String>| -> Option<(Instant, String)> {
-        loop {
-            match rx.recv_timeout(START_DEADLINE.saturating_sub(t0.elapsed())) {
-                Ok((at, line)) => {
-                    if let Some(addr) = line.strip_prefix("listening on ") {
-                        return Some((at, addr.trim().to_string()));
-                    }
-                    tail.push(line);
-                }
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
+    // The child closed its stderr: it exits by the deadline or is as late as one that never spoke.
+    let gone = |tail: &[String], child: &mut Child| loop {
+        match child.try_wait() {
+            Ok(None) if t0.elapsed() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            Ok(None) => return late(tail),
+            exited => {
+                let code = exited.ok().flatten().and_then(|s| s.code());
+                // A start that fails keeps the child's exit code: 3, 4, 5 and 6 mean here what they mean there.
+                let exit = code.filter(|c| (1..=9).contains(c)).map_or(UNCLASSIFIED, |c| c as u8);
+                return Fail::new(exit, format!("the server exited with {code:?} before it was ready: {}", last_lines(tail)));
             }
         }
     };
-    let Some((at, addr)) = wait_listening(&rx, &mut tail) else {
-        return Err(gone(&tail, &mut child.0));
+    let wait_listening = |rx: &Receiver<(Instant, String)>, tail: &mut Vec<String>| -> Listening {
+        loop {
+            match rx.recv_timeout(deadline.saturating_sub(t0.elapsed())) {
+                Ok((at, line)) => {
+                    if let Some(addr) = line.strip_prefix("listening on ") {
+                        return Listening::On(at, addr.trim().to_string());
+                    }
+                    tail.push(line);
+                }
+                Err(RecvTimeoutError::Timeout) => return Listening::NotYet,
+                Err(RecvTimeoutError::Disconnected) => return Listening::Gone,
+            }
+        }
+    };
+    let (at, addr) = match wait_listening(&rx, &mut tail) {
+        Listening::On(at, addr) => (at, addr),
+        Listening::Gone => return Err(gone(&tail, &mut child.0)),
+        Listening::NotYet => return Err(late(&tail)),
     };
     let ep = Endpoint::parse(&addr, None).map_err(|e| Fail::new(UNCLASSIFIED, format!("the server listens on {addr:?}: {e}")))?;
     let mut s = Start { kind, listening_s: at.duration_since(t0).as_secs_f64(), ..Start::default() };
@@ -186,7 +219,7 @@ fn start_once(exe: &Path, argv: &[String], kind: &'static str) -> Result<Start> 
     loop {
         match ep.get("/healthz", Duration::from_secs(5)) {
             Ok(r) if r.status == 200 => break,
-            _ if t0.elapsed() > START_DEADLINE => return Err(Fail::new(UNCLASSIFIED, format!("{addr}/healthz never answered 200"))),
+            _ if t0.elapsed() > deadline => return Err(Fail::new(UNCLASSIFIED, format!("{addr}/healthz never answered 200"))),
             _ => std::thread::sleep(Duration::from_millis(1)),
         }
     }
@@ -256,17 +289,17 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     let exe = std::env::current_exe().map_err(|e| Fail::new(IO, format!("cannot find this binary: {e}")))?;
     let argv = serve_argv(a, artifact);
     let runs = a.warm_passes.max(1) as usize;
-    let prime = start_once(&exe, &argv, "prime")?;
+    let prime = start_once(&exe, &argv, "prime", START_DEADLINE)?;
     let mut starts = vec![prime];
     for _ in 0..runs {
-        starts.push(start_once(&exe, &argv, "page-cache")?);
+        starts.push(start_once(&exe, &argv, "page-cache", START_DEADLINE)?);
     }
     let mut cold_disk_dropped = None;
     if !a.no_cold_disk {
         let f = std::fs::File::open(artifact).map_err(|e| Fail::new(IO, format!("{}: {e}", artifact.display())))?;
         cold_disk_dropped = Some(sparkplug_format::pagecache::drop_file(&f));
         drop(f);
-        starts.push(start_once(&exe, &argv, "cold-disk")?);
+        starts.push(start_once(&exe, &argv, "cold-disk", START_DEADLINE)?);
     }
     let timed: Vec<&Start> = starts.iter().filter(|s| s.kind == "page-cache").collect();
     let residency = timed.iter().find_map(|s| s.residency.clone());
@@ -404,6 +437,35 @@ mod tests {
         let mut full = vec!["sparkplug".to_string()];
         full.extend(v);
         assert!(matches!(crate::cli::Cli::try_parse_from(full).map(|c| c.command), Ok(crate::cli::Command::Serve(_))));
+    }
+
+    /// `/bin/sh -c script`, as a server that starts `kind`.
+    fn sh(script: &str, deadline: Duration) -> (Fail, Duration) {
+        let t0 = Instant::now();
+        let r = start_once(Path::new("/bin/sh"), &["-c".to_string(), script.to_string()], "prime", deadline);
+        (r.expect_err("no server came up"), t0.elapsed())
+    }
+
+    #[test]
+    fn a_server_that_never_listens_fails_the_start_at_its_deadline() {
+        // `exec`: the shell becomes the process that is killed, and leaves nothing behind. The second
+        // one closes its stderr and lives on.
+        for script in ["echo $$ >&2; echo loading >&2; exec sleep 60", "echo $$ >&2; echo loading >&2; exec sleep 60 2>&-"] {
+            let (e, took) = sh(script, Duration::from_millis(400));
+            let of = "the server was not listening after 0.4 s and was killed: ";
+            assert!(e.code == UNCLASSIFIED && e.message.starts_with(of) && e.message.ends_with(" | loading"), "{script}: {e:?}");
+            assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(20), "{script}: {took:?}");
+            let pid: u32 = e.message[of.len()..].split(' ').next().and_then(|p| p.parse().ok()).expect("the child's pid");
+            assert!(!Path::new(&format!("/proc/{pid}")).exists(), "{script}: the child was killed and waited for");
+        }
+    }
+
+    #[test]
+    fn a_server_that_exits_before_it_listens_passes_its_exit_code_on() {
+        let (e, _) = sh("echo no such artifact >&2; exit 6", Duration::from_secs(60));
+        assert_eq!((e.code, e.message.as_str()), (IO, "the server exited with Some(6) before it was ready: no such artifact"));
+        let (e, _) = sh("exit 77", Duration::from_secs(60));
+        assert_eq!((e.code, e.message.as_str()), (UNCLASSIFIED, "the server exited with Some(77) before it was ready: it wrote nothing"));
     }
 
     #[test]
