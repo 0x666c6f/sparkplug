@@ -41,6 +41,7 @@ DRAIN_MARGIN = 20  # what a drain may take beyond it: 10 s to save, 5 for the se
 READY = 300  # until a server listens, as TimeoutStartSec of the unit
 SAVED = 180  # until an idle server has saved what is in its slots, at the rate it keeps to
 STUCK = 120  # until a request counts as lost
+GONE = 15  # a server that ends itself takes 12 s at most, and the first request may fail at the beginning of that
 
 # What a process may take that the plan does not name: stacks and heaps of its threads, buffers of connections.
 COMMITTED_SLACK = 256 * MIB
@@ -72,6 +73,7 @@ class Server:
         Server.count += 1
         self.name = f"server {Server.count}"
         self.address = None
+        self.told_to_end = False
         self.lines = []
         self.listening = threading.Event()
         self.started = time.monotonic()
@@ -114,6 +116,7 @@ class Server:
     def end(self, signum, limit):
         """Sends the signal and returns the exit code, and the seconds it took; None if it is still there after `limit`."""
         began = time.monotonic()
+        self.told_to_end = True
         self.process.send_signal(signum)
         try:
             code = self.process.wait(limit)
@@ -124,6 +127,18 @@ class Server:
         took = time.monotonic() - began
         self.reader.join(10)
         return code, took
+
+    def fate(self):
+        """How it ended, if it did so by itself."""
+        if self.told_to_end:
+            return None
+        try:
+            code = self.process.wait(GONE)
+        except subprocess.TimeoutExpired:
+            return None
+        self.reader.join(10)
+        how = f"exit code {code}" if code >= 0 else f"signal {-code}"
+        return f"{self.name}, {how}: {(self.said('sparkplug: ') or ['no reason given'])[-1]}"
 
     # ---- what it says
 
@@ -429,27 +444,28 @@ def steady(o, result, server, collector):
         status, answer = server.call("POST", "/selfcheck")
         result.check("self-check on request", status == 200, f"{status} {json.dumps(answer)}")
 
-    # The first and the last sixth are the windows whose speed is compared. Nothing changes in them.
-    for at, what, act in [
-        (0.20, "the trace collector takes connections and never answers", lambda: collector.become("hang")),
-        (0.40, "somebody asks for a self-check", asked),
-        (0.50, "the trace collector answers 503", lambda: collector.become(503)),
-        (0.60, "the trace collector is back", lambda: collector.become(200)),
-    ]:
-        until(began + at * seconds)
-        if not server.alive() or clients.poll() is not None:
-            break
-        result.say(what)
-        act()
     try:
+        # The first and the last sixth are the windows whose speed is compared. Nothing changes in them.
+        for at, what, act in [
+            (0.20, "the trace collector takes connections and never answers", lambda: collector.become("hang")),
+            (0.40, "somebody asks for a self-check", asked),
+            (0.50, "the trace collector answers 503", lambda: collector.become(503)),
+            (0.60, "the trace collector is back", lambda: collector.become(200)),
+        ]:
+            until(began + at * seconds)
+            if not server.alive() or clients.poll() is not None:
+                break
+            result.say(what)
+            act()
         code = clients.wait(began + seconds + 180 - time.monotonic())
     except subprocess.TimeoutExpired:
-        clients.kill()
         code = "none: it did not end"
-    rude.over.set()
-    rude.join(10)
+    finally:
+        clients.kill()
+        clients.wait()
+        rude.over.set()
+        rude.join(10)
     if not server.alive():
-        result.check("the server lives", False, f"exit code {server.process.poll()}: {(server.said('sparkplug: ') or ['no reason given'])[-1]}")
         raise Stop("there is nothing left to look at")
     samples = sampler.finish()
     last = samples[-1][1]
@@ -654,7 +670,7 @@ def main():
             server = Server(command, o.out)
             servers.append(server)
             took = server.wait_ready()
-            result.say(f"{server.name} is ready after {took:.2f} s")
+            result.say(f"{server.name} is ready after {took:.2f} s, process {server.process.pid}")
             result.facts.setdefault("ready_s", []).append(round(took, 3))
             return server
 
@@ -667,11 +683,14 @@ def main():
         restarts(o, result, server, start)
         for s in servers:
             result.check(f"log of {s.name}", not s.said("panicked"), f"{len(s.lines)} lines, {len(s.said('panicked'))} panics")
-    except Stop as e:
-        if not result.checks:
+    except (Stop, OSError, http.client.HTTPException) as e:
+        if not any(s.address for s in servers):
             print(e, file=sys.stderr)
             return 2
-        result.check("the soak came to its end", False, str(e))
+        # Whatever has failed: mostly it is the server that is gone.
+        for fate in filter(None, [s.fate() for s in servers]):
+            result.check("the server lives", False, fate)
+        result.check("the soak came to its end", False, str(e) or repr(e))
     finally:
         for s in servers:
             if s.alive():

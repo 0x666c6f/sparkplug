@@ -50,21 +50,48 @@ fn a_server_lives_through_everything_at_once() {
     }
 }
 
+/// Runs a soak and shows each of its lines to `see`. Its exit code, and all that it said.
+fn watch(mut soak: Command, mut see: impl FnMut(&str)) -> (Option<i32>, String) {
+    let mut running = soak.stdout(Stdio::piped()).spawn().unwrap();
+    let mut said = String::new();
+    for line in BufReader::new(running.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        said.extend([line.as_str(), "\n"]);
+        see(&line);
+    }
+    (running.wait().unwrap().code(), said)
+}
+
 /// A soak that cannot fail says nothing. In the middle of this one the server begins to give other answers.
 #[test]
 fn a_soak_of_a_server_that_goes_wrong_fails() {
     let dir = tempfile::tempdir().unwrap();
     let (artifact, out) = (dir.path().join("tiny.splug"), dir.path().join("out"));
     std::fs::copy(&fixture().artifact, &artifact).unwrap();
-    let mut running = soak(&artifact, &out, "0.2").stdout(Stdio::piped()).spawn().unwrap();
-    let mut said = String::new();
-    for line in BufReader::new(running.stdout.take().unwrap()).lines().map_while(Result::ok) {
-        said.extend([line.as_str(), "\n"]);
+    let (code, said) = watch(soak(&artifact, &out, "0.2"), |line| {
         if line.contains("server 1 is ready") {
             turn(&artifact);
         }
-    }
-    assert_eq!(running.wait().unwrap().code(), Some(1), "{said}");
+    });
+    assert_eq!(code, Some(1), "{said}");
     assert!(verdicts(&out).contains(&("the server lives".into(), "FAIL".into())), "{said}");
     assert!(said.contains("exit code 9: sparkplug: the self-check failed: the answer to the prompt"), "{said}");
+}
+
+/// The server can be gone in the middle of a request of the soak. That is a result too.
+#[test]
+fn a_soak_whose_server_is_killed_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = None;
+    let (code, said) = watch(soak(&fixture().artifact, dir.path(), "0.1"), |line| {
+        if line.contains("server 1 is ready") {
+            server = line.rsplit(' ').next().and_then(|pid| pid.parse().ok());
+        }
+        if line.ends_with("somebody asks for a self-check") {
+            // SAFETY: a signal to a process that the soak has started and has not waited for.
+            assert_eq!(unsafe { libc::kill(server.expect("the soak names its process"), libc::SIGKILL) }, 0);
+        }
+    });
+    assert_eq!(code, Some(1), "{said}");
+    assert!(verdicts(dir.path()).contains(&("the server lives".into(), "FAIL".into())), "{said}");
+    assert!(said.contains("server 1, signal 9: no reason given"), "{said}");
 }
