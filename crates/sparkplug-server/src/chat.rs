@@ -27,7 +27,7 @@ use crate::metrics::{Outcome, Rates};
 use crate::outbox::{outbox, Gone, Outbox};
 use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Markup, Piece, Reader};
 use crate::prompt::{token_text, Conversation, Prompt, Start};
-use crate::schema::ChatRequest;
+use crate::schema::{ChatRequest, Common};
 use crate::stop::StopMatcher;
 use crate::{AppState, ReasoningField, StreamGranularity};
 
@@ -119,7 +119,7 @@ pub(crate) struct Reading {
     pub start: Start,
     /// How many tool calls the answer may have.
     pub max_calls: usize,
-    pub stop: Vec<String>,
+    pub stop: Arc<[String]>,
     /// What becomes of the log-probabilities of the tokens, if they are asked for.
     pub logprobs: Option<Listing>,
 }
@@ -166,7 +166,7 @@ impl Turn {
         let (parser, first) = reading.markup.reader(tok.as_ref(), s.specials(), &reading.start, reading.max_calls, seed);
         let mut turn = Turn {
             parser,
-            stop: StopMatcher::new(&reading.stop),
+            stop: StopMatcher::new(reading.stop.clone()),
             tok,
             per_token: s.config().stream_granularity == StreamGranularity::Token,
             consumed: 0,
@@ -497,6 +497,9 @@ pub(crate) struct Asked<S> {
     pub stream: bool,
     /// One request to the engine per prompt, with the seed of its first choice.
     pub prompts: Vec<GenerateRequest>,
+    /// The `logit_bias` of all of them, which they get as they are submitted: it can be as long as the
+    /// vocabulary, and they are up to two thousand.
+    pub logit_bias: Vec<(TokenId, f32)>,
     /// Choices per prompt.
     pub n: usize,
     /// What the client says the answer probably is, as tokens. Empty: nothing.
@@ -575,6 +578,8 @@ pub(crate) struct Run {
     stream: bool,
     /// Per prompt, until its last choice is in the engine.
     prompts: Vec<Option<GenerateRequest>>,
+    /// [`Asked::logit_bias`].
+    logit_bias: Vec<(TokenId, f32)>,
     prediction: Vec<TokenId>,
     /// Choices per prompt.
     pub n: usize,
@@ -612,6 +617,7 @@ impl Run {
         let prompt = &mut self.prompts[at];
         let mut request = if only_try { prompt.take() } else { prompt.clone() }.expect("kept for the choices that wait");
         request.sampling.seed = seed_of_choice(request.sampling.seed, nth);
+        request.sampling.logit_bias.clone_from(&self.logit_bias);
         let generation = match &self.prediction[..] {
             [] => self.s.source().submit(request)?,
             prediction => self.s.source().submit_predicted(request, prediction)?,
@@ -908,7 +914,7 @@ pub(crate) async fn read<T: Send + 'static>(s: &AppState, body: Bytes, ask: fn(&
 
 /// Submits a request; `Err` is the response of one that never ran.
 fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiError> {
-    let Asked { shape, model, stream, prompts, n, prediction, reading } = asked;
+    let Asked { shape, model, stream, prompts, logit_bias, n, prediction, reading } = asked;
     let mut ids = fresh_seed();
     let meta = Meta {
         id: format!("{}{}", S::ID, random_alphanumeric(&mut ids, 22)),
@@ -929,6 +935,7 @@ fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiError> 
         stream,
         shared: prompts.iter().all(|p| p.cache == CachePolicy::UseAndStore),
         prompts: prompts.into_iter().map(Some).collect(),
+        logit_bias,
         prediction,
         n,
         waiting: choices.len(),
@@ -1260,18 +1267,14 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let (cfg, info) = (s.config(), s.engine().info());
     let mut req = ChatRequest::parse(body, &s.limits())?;
     let Prompt { tokens, start, markup } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
-    let reading = Reading {
-        markup,
-        start,
-        max_calls: max_tool_calls(&req.prompt, req.parallel_tool_calls),
-        stop: req.common.stop.clone(),
-        logprobs: req.logprobs.map(|_| Listing::Tokens),
-    };
     let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
-    let generate = s.generate(tokens, req.max_tokens, req.logprobs, &req.common);
+    let prompts = vec![s.generate(tokens, req.max_tokens, req.logprobs, &req.common)];
     // More than an answer can have is nothing to hold in memory.
     let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
-    Ok(Asked { shape, model: req.common.model, stream: req.common.stream, prompts: vec![generate], n: req.n, prediction, reading })
+    let max_calls = max_tool_calls(&req.prompt, req.parallel_tool_calls);
+    let Common { model, stream, stop, logit_bias, .. } = req.common;
+    let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: req.logprobs.map(|_| Listing::Tokens) };
+    Ok(Asked { shape, model, stream, prompts, logit_bias, n: req.n, prediction, reading })
 }
 
 pub(crate) async fn chat_completions(s: State<AppState>, conn: Option<Extension<ConnectInfo<Conn>>>, body: Result<Bytes, BytesRejection>) -> Response {

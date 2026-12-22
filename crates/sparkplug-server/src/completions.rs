@@ -186,13 +186,13 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
         return Err(ApiError::unsupported_parameter("echo", "`echo` with `logprobs` is not supported: the tokens of the prompt have no log-probabilities"));
     }
     let Prompts { tokens, echo } = prompts(s, &body, candidates)?;
-    let reading =
-        Reading { markup: Markup::Plain, start: Start::Content, max_calls: 0, stop: common.stop.clone(), logprobs: logprobs.map(|_| Listing::Columns) };
     // The likeliest cannot be told without the log-probabilities.
     let reported = logprobs.or((candidates > n).then_some(0));
     let prompts = tokens.into_iter().map(|tokens| s.generate(tokens, Some(max_tokens), reported, &common)).collect();
     let shape = Completions { echo, n, include_usage };
-    Ok(Asked { shape, model: common.model, stream: common.stream, prompts, n: candidates, prediction: vec![], reading })
+    let Common { model, stream, stop, logit_bias, .. } = common;
+    let reading = Reading { markup: Markup::Plain, start: Start::Content, max_calls: 0, stop: stop.into(), logprobs: logprobs.map(|_| Listing::Columns) };
+    Ok(Asked { shape, model, stream, prompts, logit_bias, n: candidates, prediction: vec![], reading })
 }
 
 pub(crate) async fn completions(s: State<AppState>, conn: Option<Extension<ConnectInfo<Conn>>>, body: Result<Bytes, BytesRejection>) -> Response {

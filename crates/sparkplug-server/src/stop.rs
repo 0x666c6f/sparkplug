@@ -1,17 +1,21 @@
 //! Stop strings (API_AND_CLI.md §6.1, §6.3): matched on content text as it is generated. The
 //! match itself is not returned, and text is held back only while it could still begin a match —
 //! at most `longest stop − 1` bytes.
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub struct StopMatcher {
-    stops: Vec<String>,
+    /// Those of the request: all of its answers have the same.
+    stops: Arc<[String]>,
     /// Text not yet released: a proper prefix of at least one stop string.
     held: String,
 }
 
 impl StopMatcher {
-    pub fn new(stops: &[String]) -> StopMatcher {
-        StopMatcher { stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(), held: String::new() }
+    /// None of `stops` is empty: that would match before anything is said.
+    pub fn new(stops: Arc<[String]>) -> StopMatcher {
+        debug_assert!(stops.iter().all(|s| !s.is_empty()));
+        StopMatcher { stops, held: String::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -26,8 +30,9 @@ impl StopMatcher {
         }
         let mut buf = std::mem::take(&mut self.held);
         buf.push_str(text);
-        // The earliest match wins: it decides what the client sees.
-        if let Some(at) = self.stops.iter().filter_map(|s| buf.find(s.as_str())).min() {
+        // The earliest match wins: it decides what the client sees. A stop string that is longer than the
+        // text is not looked for: a search begins by reading all of what it looks for.
+        if let Some(at) = self.stops.iter().filter(|s| s.len() <= buf.len()).filter_map(|s| buf.find(s.as_str())).min() {
             buf.truncate(at);
             return (buf, true);
         }
@@ -49,7 +54,7 @@ mod tests {
     use super::*;
 
     fn matcher(stops: &[&str]) -> StopMatcher {
-        StopMatcher::new(&stops.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        StopMatcher::new(stops.iter().map(|s| s.to_string()).collect())
     }
 
     /// Feeds `chunks`; returns what was released, and whether (and after which chunk) it matched.
@@ -127,6 +132,24 @@ mod tests {
         let mut m = matcher(&["😀x"]);
         assert_eq!(m.push("a😀"), ("a".into(), false));
         assert_eq!(m.push("y"), ("😀y".into(), false));
+    }
+
+    /// Text is compared with a stop string only as far as there is text: one of some megabytes would
+    /// otherwise take milliseconds from every token, on a thread that serves other streams too.
+    #[test]
+    fn a_long_stop_string_takes_no_time_from_the_tokens() {
+        let long = "s".repeat(8 << 20);
+        let mut m = matcher(&[&long, "END"]);
+        let since = std::time::Instant::now();
+        for _ in 0..2_000 {
+            assert_eq!(m.push("x"), ("x".into(), false));
+        }
+        assert!(since.elapsed() < std::time::Duration::from_secs(4), "{:?} for 2,000 tokens", since.elapsed());
+        assert_eq!(m.push("sss"), (String::new(), false), "it could begin here");
+        assert_eq!(m.push("END"), ("sss".into(), true));
+        // As long as the text: all of it is the match.
+        let mut m = matcher(&["abc"]);
+        assert_eq!(m.push("abc"), (String::new(), true));
     }
 
     #[test]

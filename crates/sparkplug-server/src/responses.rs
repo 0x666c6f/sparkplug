@@ -714,9 +714,10 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     {
         echo.push((name, shortest(value)));
     }
-    let reading = Reading { markup, start, max_calls, stop: common.stop.clone(), logprobs: logprobs.map(|_| Listing::Texts) };
     let shape = Responses { echo, ids: vec![], seed: fresh_seed(), events: 0 };
-    Ok(Asked { shape, model: common.model, stream: common.stream, prompts: vec![generate], n: 1, prediction: vec![], reading })
+    let Common { model, stream, stop, logit_bias, .. } = common;
+    let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: logprobs.map(|_| Listing::Texts) };
+    Ok(Asked { shape, model, stream, prompts: vec![generate], logit_bias, n: 1, prediction: vec![], reading })
 }
 
 pub(crate) async fn responses(s: State<AppState>, conn: Option<Extension<ConnectInfo<Conn>>>, body: Result<Bytes, BytesRejection>) -> Response {

@@ -314,7 +314,7 @@ impl Common {
     }
 
     /// How the tokens are drawn: the request's values, else the server's defaults, and a fresh seed for
-    /// a request that names none.
+    /// a request that names none. Without the `logit_bias`, which is not copied for every prompt.
     pub(crate) fn sampling(&self, cfg: &ServerConfig) -> SamplingParams {
         SamplingParams {
             temperature: self.temperature.unwrap_or(cfg.default_temperature),
@@ -325,7 +325,7 @@ impl Common {
             presence_penalty: self.presence_penalty,
             frequency_penalty: self.frequency_penalty,
             repetition_penalty: self.repetition_penalty,
-            logit_bias: self.logit_bias.clone(),
+            logit_bias: vec![],
         }
     }
 }
