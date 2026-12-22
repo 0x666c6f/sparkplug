@@ -48,7 +48,7 @@ ones.
   prefix and **cache outcome** (`miss`, `repeat` = the whole prompt was cached, `continuation` = a
   cached conversation is extended); every prefill chunk; TTFT; completion tokens; decode steps; step
   time and **ITL/TPOT p50/p95/p99/max** from exact order statistics (not buckets); MTP drafted and
-  accepted per draft position (`pos=0`, `pos=1`); **`mean_a`** = tokens committed per decode step
+  accepted per draft position (0–6: a window holds up to seven drafts); **`mean_a`** = tokens committed per decode step
   = `1 + mean accepted drafts` (exactly 1.0 at K = 0); head rescore candidates; KV bytes held; largest
   batch and effective K; the mode tag.
 - **Mode tag.** `lossless_k0`: K = 0 with the recipe's reference numerics (the parity configuration).
@@ -64,6 +64,15 @@ ones.
   counted in another bucket, at one stream (18 ms) as at eight (59 ms). Request-scale latencies use
   `LATENCY_BUCKETS_US`, whose bounds include the Track 1 TTFTs (234 ms, 369 ms). TTFT is split by cache
   outcome.
+- **Steps by shape.** The time of a step depends on what it ran, so a change of load moves
+  `decode_step_seconds` as much as a slower kernel does. `decode_step_by_shape_seconds`,
+  `draft_tokens_total` and `draft_tokens_accepted_total` are labelled with the slots that decoded in the
+  step's tick (`streams`), the drafts in its program's window (`k`) and who proposed them (`source`:
+  `none`, `mtp`, `lookup`, `forced`), the two counters also with the draft `position`. The engine names
+  the source when it records the step (`Telemetry::step_from`): the shape cannot tell, because a window
+  of rejected host drafts looks like that of a slot that had none. A cell for each of the 512 shapes is
+  allocated at start-up (0.5 MB); `/metrics` shows those that ran. The time is the program's: above 8
+  streams a tick runs several programs, and `batch_step_seconds` has their sum.
 - **Client-side smoothness.** `GapTracker` records the gap between consecutive events of one stream —
   SSE events over HTTP, or `Tokens` events in-process — and reports p50/p95/p99/max. `sparkplug bench`
   reports it per pass next to engine-side ITL; the server exports `sparkplug_sse_event_gap_seconds`.

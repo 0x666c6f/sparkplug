@@ -10,6 +10,7 @@ mod hist;
 mod jsonl;
 mod meminfo;
 mod ring;
+mod shape;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -22,9 +23,11 @@ pub use hist::{us_to_secs, HistSnapshot, Histogram, Quantiles, BATCH_BUCKETS, LA
 pub use jsonl::FlightRecorder;
 pub use meminfo::MemInfo;
 pub use ring::{Span, SpanKind, SpanRing, StepShapeWord};
+use shape::ShapeTable;
+pub use shape::{DraftSource, ShapeSteps};
 
-/// Draft positions tracked by the MTP counters (K ≤ 2).
-pub const MTP_POSITIONS: usize = 2;
+/// Draft positions counted: a window holds the request's last token and up to seven drafts.
+pub const MTP_POSITIONS: usize = 7;
 
 /// What a number was measured under. K = 0 lossless numbers are never mixed with the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -274,8 +277,16 @@ pub fn span_json(s: &Span) -> String {
             let w = StepShapeWord::unpack(a[1]);
             write!(
                 o,
-                ",\"position\":{},\"batch\":{},\"graph_batch\":{},\"k\":{},\"rows\":{},\"n_emit\":{},\"n_acc\":{},\"candidates\":{}",
-                a[0], w.batch, w.graph_batch, w.k, w.rows, w.n_emit, w.n_acc, a[2]
+                ",\"position\":{},\"batch\":{},\"graph_batch\":{},\"k\":{},\"rows\":{},\"n_emit\":{},\"n_acc\":{},\"candidates\":{},\"source\":\"{}\"",
+                a[0],
+                w.batch,
+                w.graph_batch,
+                w.k,
+                w.rows,
+                w.n_emit,
+                w.n_acc,
+                a[2],
+                DraftSource::from_code(a[3]).name()
             )
         }
         SpanKind::BatchStep => write!(o, ",\"batch\":{},\"graph_batch\":{},\"k\":{}", a[0], a[1], a[2]),
@@ -337,6 +348,7 @@ pub struct Telemetry {
     cached_tokens: AtomicU64,
     mtp_drafted: [AtomicU64; MTP_POSITIONS],
     mtp_accepted: [AtomicU64; MTP_POSITIONS],
+    by_shape: ShapeTable,
     decode_steps: AtomicU64,
     committed_tokens: AtomicU64,
     head_candidates: AtomicU64,
@@ -397,6 +409,7 @@ impl Telemetry {
             cached_tokens: AtomicU64::new(0),
             mtp_drafted: Default::default(),
             mtp_accepted: Default::default(),
+            by_shape: ShapeTable::new(cfg.enabled),
             decode_steps: AtomicU64::new(0),
             committed_tokens: AtomicU64::new(0),
             head_candidates: AtomicU64::new(0),
@@ -455,20 +468,43 @@ impl Telemetry {
         }
     }
 
-    /// One decode step of one slot.
+    /// One decode step of one slot, whose drafts, if any, are the MTP drafter's.
     #[allow(clippy::too_many_arguments)]
     pub fn step(&self, mode: Mode, request: u64, slot: u32, start: Instant, dur: Duration, position: u64, shape: StepShapeWord, candidates: u64) {
+        let source = if shape.k > 0 { DraftSource::Mtp } else { DraftSource::None };
+        self.step_from(source, mode, request, slot, start, dur, position, shape, candidates);
+    }
+
+    /// One decode step of one slot, with who proposed its `shape.k` drafts. The `mtp_*` counters
+    /// take the MTP drafter's only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_from(
+        &self,
+        source: DraftSource,
+        mode: Mode,
+        request: u64,
+        slot: u32,
+        start: Instant,
+        dur: Duration,
+        position: u64,
+        shape: StepShapeWord,
+        candidates: u64,
+    ) {
         if !self.enabled {
             return;
         }
-        self.span(SpanKind::DecodeStep, mode, request, slot, start, dur, [position, shape.pack(), candidates, 0]);
-        self.decode_step.observe(dur.as_micros() as u64);
+        let us = dur.as_micros() as u64;
+        self.span(SpanKind::DecodeStep, mode, request, slot, start, dur, [position, shape.pack(), candidates, source as u64]);
+        self.decode_step.observe(us);
+        self.by_shape.observe(source, shape, us);
         self.decode_steps.fetch_add(1, Relaxed);
         self.committed_tokens.fetch_add(1 + shape.n_acc as u64, Relaxed);
-        let (d, a) = mtp_observe(shape.k, shape.n_acc);
-        for p in 0..MTP_POSITIONS {
-            self.mtp_drafted[p].fetch_add(d[p] as u64, Relaxed);
-            self.mtp_accepted[p].fetch_add(a[p] as u64, Relaxed);
+        if source == DraftSource::Mtp {
+            let (d, a) = mtp_observe(shape.k, shape.n_acc);
+            for p in 0..MTP_POSITIONS {
+                self.mtp_drafted[p].fetch_add(d[p] as u64, Relaxed);
+                self.mtp_accepted[p].fetch_add(a[p] as u64, Relaxed);
+            }
         }
     }
 
@@ -608,6 +644,10 @@ impl Telemetry {
             self.committed_tokens.load(Relaxed) as f64 / n as f64
         }
     }
+    /// Decode steps by streams, K and draft source, for the shapes that ran.
+    pub fn steps_by_shape(&self) -> Vec<ShapeSteps> {
+        self.by_shape.steps()
+    }
     pub fn records_dropped(&self) -> u64 {
         self.records_dropped.load(Relaxed)
     }
@@ -661,6 +701,7 @@ impl Telemetry {
         render_hist(out, "itl_seconds", "", &self.itl.snapshot(), true);
         histogram_header(out, "decode_step_seconds", "One decode step of one slot.");
         render_hist(out, "decode_step_seconds", "", &self.decode_step.snapshot(), true);
+        self.by_shape.render(out);
         histogram_header(out, "batch_step_seconds", "One engine tick over every decoding slot.");
         render_hist(out, "batch_step_seconds", "", &self.batch_step.snapshot(), true);
         histogram_header(out, "tpot_seconds", "Mean time per output token after the first, per request.");
@@ -685,8 +726,8 @@ impl Telemetry {
         let tok_ratio = if self.prompt_tokens_total() == 0 { 0.0 } else { self.cached_tokens_total() as f64 / self.prompt_tokens_total() as f64 };
         gauge(out, "prefix_cache_token_hit_ratio", "Cached prompt tokens ÷ prompt tokens.", &[(String::new(), format!("{tok_ratio}"))]);
         let pos = |f: &dyn Fn(usize) -> u64| (0..MTP_POSITIONS).map(|p| (format!("{{position=\"{p}\"}}"), f(p))).collect::<Vec<_>>();
-        counter(out, "mtp_drafted_total", "Draft tokens verified, by draft position.", &pos(&|p| self.mtp_drafted(p)));
-        counter(out, "mtp_accepted_total", "Draft tokens accepted, by draft position.", &pos(&|p| self.mtp_accepted(p)));
+        counter(out, "mtp_drafted_total", "Draft tokens of the MTP drafter verified, by draft position.", &pos(&|p| self.mtp_drafted(p)));
+        counter(out, "mtp_accepted_total", "Draft tokens of the MTP drafter accepted, by draft position.", &pos(&|p| self.mtp_accepted(p)));
         gauge(
             out,
             "mean_accepted_tokens",
@@ -813,11 +854,11 @@ mod tests {
 
     #[test]
     fn mtp_counts_drafts_and_acceptances_by_position() {
-        assert_eq!(mtp_observe(0, 0), ([0, 0], [0, 0]));
-        assert_eq!(mtp_observe(2, 0), ([1, 1], [0, 0]));
-        assert_eq!(mtp_observe(2, 1), ([1, 1], [1, 0]));
-        assert_eq!(mtp_observe(2, 2), ([1, 1], [1, 1]));
-        assert_eq!(mtp_observe(1, 1), ([1, 0], [1, 0]));
+        assert_eq!(mtp_observe(0, 0), ([0; 7], [0; 7]));
+        assert_eq!(mtp_observe(2, 0), ([1, 1, 0, 0, 0, 0, 0], [0; 7]));
+        assert_eq!(mtp_observe(2, 1), ([1, 1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(mtp_observe(1, 1), ([1, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(mtp_observe(7, 5), ([1; 7], [1, 1, 1, 1, 1, 0, 0]));
     }
 
     #[test]
@@ -831,6 +872,27 @@ mod tests {
         assert_eq!((t.mtp_drafted(0), t.mtp_drafted(1), t.mtp_accepted(0), t.mtp_accepted(1)), (2, 2, 1, 1));
         assert_eq!(t.decode_step.snapshot().count, 2);
         assert_eq!(t.ring.written(), 2);
+    }
+
+    /// Drafts of the host move the step and token counts, and say nothing about the MTP drafter.
+    #[test]
+    fn a_step_counts_for_the_source_of_its_drafts() {
+        let t = Telemetry::default();
+        let shape = |k, n_acc| StepShapeWord { batch: 1, graph_batch: 1, k, rows: 1 + k, n_emit: 1 + n_acc, n_acc };
+        let step = |source, s| t.step_from(source, Mode::Speculative, 1, 0, Instant::now(), Duration::from_micros(20_000), 10, s, 0);
+        step(DraftSource::Lookup, shape(5, 4));
+        step(DraftSource::Mtp, shape(2, 1));
+        assert_eq!((0..MTP_POSITIONS).map(|p| t.mtp_drafted(p)).collect::<Vec<_>>(), [1, 1, 0, 0, 0, 0, 0]);
+        assert_eq!((0..MTP_POSITIONS).map(|p| t.mtp_accepted(p)).collect::<Vec<_>>(), [1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(t.mean_accepted_tokens(), 3.5, "(5 + 2) / 2");
+        let by = t.steps_by_shape();
+        assert_eq!(
+            by.iter().map(|s| (s.k, s.source, s.accepted)).collect::<Vec<_>>(),
+            [(2, DraftSource::Mtp, [1, 0, 0, 0, 0, 0, 0]), (5, DraftSource::Lookup, [1, 1, 1, 1, 0, 0, 0])]
+        );
+        let mut spans = vec![];
+        t.ring.read_from(&mut 0, &mut spans);
+        assert!(span_json(&spans[0]).ends_with("\"source\":\"lookup\"}") && span_json(&spans[1]).ends_with("\"source\":\"mtp\"}"));
     }
 
     #[test]
@@ -859,7 +921,7 @@ mod tests {
         assert!(j.contains("\"mode\":\"lossless_k0\"") && j.contains("\"mean_a\":1.0") && j.contains("\"cache\":\"miss\""), "{j}");
         assert!(j.contains("\"prefill_chunks\":[{\"start\":0,\"rows\":64,\"dur_us\":10},{\"start\":64,\"rows\":86,\"dur_us\":12}]"), "{j}");
         assert!(j.contains("\"itl_us\":{\"count\":3,\"p50\":2,\"p95\":3,\"p99\":3,\"max\":3,\"mean\":2}"), "{j}");
-        assert!(j.contains("\"mtp\":{\"drafted\":[0, 0],\"accepted\":[0, 0]}"), "{j}");
+        assert!(j.contains("\"mtp\":{\"drafted\":[0, 0, 0, 0, 0, 0, 0],\"accepted\":[0, 0, 0, 0, 0, 0, 0]}"), "{j}");
         assert_eq!(json_f64(f64::NAN), "0.0");
         assert_eq!(json_f64(1.25), "1.25");
     }
@@ -870,7 +932,7 @@ mod tests {
         let s = Span { kind: SpanKind::DecodeStep, mode: 0, slot: 1, request: 3, start_us: 100, dur_us: 9, args: [42, w, 0, 0] };
         assert_eq!(
             span_json(&s),
-            "{\"type\":\"span\",\"kind\":\"decode_step\",\"t_us\":100,\"dur_us\":9,\"request\":3,\"slot\":1,\"mode\":\"lossless_k0\",\"position\":42,\"batch\":2,\"graph_batch\":2,\"k\":0,\"rows\":1,\"n_emit\":1,\"n_acc\":0,\"candidates\":0}"
+            "{\"type\":\"span\",\"kind\":\"decode_step\",\"t_us\":100,\"dur_us\":9,\"request\":3,\"slot\":1,\"mode\":\"lossless_k0\",\"position\":42,\"batch\":2,\"graph_batch\":2,\"k\":0,\"rows\":1,\"n_emit\":1,\"n_acc\":0,\"candidates\":0,\"source\":\"none\"}"
         );
     }
 

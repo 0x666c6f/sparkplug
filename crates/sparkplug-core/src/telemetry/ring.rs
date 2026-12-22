@@ -17,7 +17,7 @@ pub enum SpanKind {
     /// Last prompt row's head + first sample. `args`: position.
     FirstToken = 3,
     /// One decode step of one slot. `args`: position, packed shape (see [`StepShapeWord`]),
-    /// head candidates.
+    /// head candidates, `DraftSource` code.
     DecodeStep = 4,
     /// One engine tick over every decoding slot. `args`: batch size, graph batch, K.
     BatchStep = 5,
