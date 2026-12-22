@@ -704,6 +704,7 @@ Still open:
   more are refused (above).
 - **An option that turns them on.** `sparkplug serve` and `sparkplug bench` open the engine without a
   host drafter.
+- **The host's turn on main's step loop**, which decodes several slots in one program: §7.4 lists what it needs.
 - **Telemetry.** Host drafts appear only in `EngineStats` (`host_draft_steps`, `host_drafted`,
   `host_accepted`, and `mtp_on_demand` for the programs behind them). In the step records a host window
   is a step of K = 0 with more rows than one, so the MTP drafter's acceptance counts its own drafts only.
@@ -885,6 +886,21 @@ let engine = Engine::open_with_drafter(cfg, parts, Some(sparkplug_spec::engine::
 `HybridConfig::costs` (`StepCosts`) holds the step times it weighs tokens against, those of §2 by default.
 On a device the measured time of each step shape belongs there. What the drafter is worth:
 [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4.
+
+**On main's step loop.** main has no host drafter yet, and its loop at 3683102 is not the one this was built
+on: up to `step_batch` slots decode in one program, and the first token is a step like any other. What the
+host's turn needs there, read from the source and not built:
+
+| Part of the turn | On main's loop |
+|---|---|
+| The proposal | It comes before `plan_steps`, which fixes one K and one drafter program for all entries of a program, so a `StepEntry` has to say how many drafts the host brings. Entries with host drafts want `Track`; a `StepClass` of their own also keeps a window of 7 drafts from padding its neighbours to 8 rows. |
+| The window | The drafts go into the entry's control block before `place`, which has to write the blocks even where rows and K are those of the step before. |
+| `mtp_drafts` | Bounds what the entry adds to `usable` in `BatchPlan::of`, not its `k`, which also bounds what it verifies. The program drafts as deep as the entry that asks for most. |
+| `observe`, `observe_mtp`, `extend` | In `commit_step`, with the entry's own K, and before it returns behind the first token. |
+| Drafts on demand | Behind the last commit of the program, and before another program overwrites its readouts. The `DraftOnly` half runs over all entries of the program, from the control blocks they started it with. An entry that did not ask gets drafts too, which changes no token. |
+| The first token | `first_token`, `emit_first` and `FirstToken` are gone, and with them the call of `mtp_drafts` in the first token's own program. The host could be asked for that step as well; here it is not, and HD-3, HD-11 and the replay count on that. `Seam::start` in `tests/tree_window.rs` starts its slots with `emit_first`. |
+| No allocation | `decode_step`, `place` and `write_ctls` each collect the control blocks into a `Vec` between a proposal and its first launch. H-14 and HD-10 count those. |
+| Rows | `Limits::max_step_rows` is one entry's window: the wider of the MTP drafter's and the host's, within `max_window_rows`. For several entries, the bound of §7.1. |
 
 **Tests**, in `crates/sparkplug-models/tests/hybrid_drafter.rs` (HD-10 in `lookup_alloc.rs`), on the tiny
 fixture and the reference backend:
