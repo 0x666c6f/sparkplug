@@ -174,8 +174,9 @@ fn a_spilled_path_restores_byte_for_byte_and_survives_a_reopen() {
     let (position, got) = restore(&cache, &other, 0, 162, STRIDE).unwrap().unwrap();
     assert_eq!(position, 64);
     exact(&cache, &other, 0, 64, &got).unwrap();
+    // Of the seven, two could not have gained enough wherever they ended, and did not look.
     let s = cache.stats();
-    assert_eq!((s.lookups, s.lookup_hits, s.restores, s.restore_failures), (7, 4, 4, 0));
+    assert_eq!((s.lookups, s.lookup_hits, s.restores, s.restore_failures), (5, 4, 4, 0));
     assert_eq!(audit(&cache).unwrap(), 22);
     let generation = cache.stats().manifest_generation;
     drop(cache);
@@ -567,7 +568,7 @@ fn a_restore_point_in_use_is_never_evicted() {
     spill(&cache, &a, &[32]);
     spill(&cache, &b, &[32]);
     let held = cache.find(&a, 0, 34, STRIDE).unwrap();
-    assert_eq!((held.position(), held.from(), held.bytes()), (32, 0, PATH));
+    assert_eq!((held.position(), held.bytes()), (32, PATH));
     // `b` is used after `a`: `a` is now the oldest, and a restore holds it.
     assert_eq!(restored(&cache, &b), Some(32));
     assert_eq!(spill(&cache, &c, &[32]), 1);

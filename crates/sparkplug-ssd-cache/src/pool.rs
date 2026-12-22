@@ -4,11 +4,12 @@
 //! A decorator over any [`StatePool`]. It does two things, both on the engine thread:
 //!
 //! - **Restore**, inside `acquire`. The inner pool goes first. If the SSD prefix cache holds a
-//!   restore point at least `min_gain` tokens deeper, its KV strips and its GDP checkpoint are
-//!   verified, copied into the slot and entered in the inner pool's books as if a prefill pass had
-//!   computed them. The engine then prefills what is left, as after any prefix hit.
-//! - **Spill**, in [`SsdStatePool::maintain`], which the engine calls while it has nothing else to
-//!   do. `release` only marks the slot. Once the engine has been idle for `idle_delay`, each call
+//!   restore point at least `min_gain` tokens deeper, or the very end of the prompt, its KV strips and
+//!   its GDP checkpoint are verified, copied into the slot and entered in the inner pool's books as
+//!   if a prefill pass had computed them. The engine then prefills what is left, as after any prefix
+//!   hit: nothing at all if this prompt was here before.
+//! - **Spill**, in [`StatePool::maintain`], which the engine calls while it has nothing else to do.
+//!   `release` only marks the slot. Once the engine has been idle for `idle_delay`, each call
 //!   does one bounded unit of work — plan a slot, copy one batch of KV strips, or copy one GDP
 //!   checkpoint — so a request that arrives meanwhile waits for one unit at most. Hashing, writing
 //!   and flushing are the writer thread's, and nothing here waits for it. A slot counts as saved
@@ -29,13 +30,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::arch::{GridBitmap, StateGeometry};
-use sparkplug_core::backend::{Backend, BufSlice, Dev, DeviceCaps, SpkSlotView};
+use sparkplug_core::backend::{Backend, Dev, DeviceCaps, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::{BackendError, StateError};
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
 
-use crate::key::chain;
+use crate::format::strip_start;
+use crate::key::{chain, child_key};
 use crate::store::{add, set, WeakSsdPrefixCache};
 use crate::{
     Chunk, Key, Kind, Layout, Namespace, NamespaceBuilder, OpenReport, Receipt, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdCacheError,
@@ -132,16 +134,6 @@ impl<P: StatePool> SsdStatePool<P> {
         Ok(SsdStatePool { inner, ssd: Some(ssd) })
     }
 
-    /// One bounded unit of the work that waits for the engine to be idle. The engine calls it while
-    /// no request is active and the queue is empty; when it shuts down, it goes on until `None`.
-    ///
-    /// Returns how long the engine may wait for a request before it calls again: not at all while
-    /// there is more to do. `None` when nothing is left until the next request: what can be on the
-    /// drive is durable.
-    pub fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
-        self.ssd.as_mut()?.maintain(&self.inner, backend)
-    }
-
     pub fn inner(&self) -> &P {
         &self.inner
     }
@@ -223,6 +215,15 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
             ssd.released(lease.slot, view, outcome);
         }
         self.inner.release(lease, outcome)
+    }
+
+    /// One batch of KV strips or one GDP checkpoint on its way to the SSD. `None`: what can be on the
+    /// drive is durable.
+    fn maintain(&mut self, sink: &mut dyn Backend) -> Option<Duration> {
+        match &mut self.ssd {
+            Some(ssd) => ssd.maintain(&self.inner, sink),
+            None => self.inner.maintain(sink),
+        }
     }
 
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
@@ -446,30 +447,30 @@ impl Ssd {
         let ram = lease.restored_to;
         // The last token of the prompt is always computed: its logits are needed.
         let limit = (prompt.len() as Position).saturating_sub(1);
-        if limit < ram.saturating_add(self.min_gain) {
-            return;
-        }
-        let grid = self.geometry.checkpoint_grid as Position;
-        let Some(found) = self.cache.find(prompt, ram, limit, ram % grid + self.min_gain) else { return };
+        let Some(found) = self.cache.find(prompt, ram, limit, self.min_gain) else { return };
         let at = found.position();
         let view = inner.slot_view(lease);
-        let bytes = self.geometry.recurrent_bytes;
         let entry = (lease.ring_base + 1) % self.geometry.ring_entries as u32;
-        let state = BufSlice { dev: view.ring + entry as u64 * bytes, bytes };
-        let mut slot = SlotSink { backend: &mut *backend, staging: &mut self.staging, view, from: ram, state: state.dev, start: 0, gathered: 0 };
-        let done =
-            found.run(prompt, &mut slot).and_then(|()| adopt(inner, prompt, lease, at, state, grid, backend).map_err(|e| RestoreError::Sink(e.to_string())));
-        if let Err(error) = done {
+        let state = view.ring + entry as u64 * self.geometry.recurrent_bytes;
+        let mut slot = SlotSink { backend: &mut *backend, staging: &mut self.staging, view, from: ram, state, start: 0, end: 0 };
+        if let Err(error) = found.run(prompt, &mut slot) {
             self.device_failed |= matches!(error, RestoreError::Sink(_));
             add(&self.counters.failed_restores, 1);
             tracing::warn!(position = at, %error, "SSD prefix cache: restore failed; the prompt is computed instead");
             return;
         }
+        // The slot has it all. The inner pool learns of it as it does of a prefill that ended here.
+        inner.commit(lease, &prompt[ram as usize..at as usize], at);
         lease.restored_to = at;
         lease.shared_prefix = lease.shared_prefix.max(at);
         lease.ring_base = entry;
         add(&self.counters.restores, 1);
         add(&self.counters.restored_tokens, at - ram);
+        if let Err(error) = inner.store_checkpoint(lease, at, CheckpointKind::Tail, entry as u8, backend) {
+            // The lease does not depend on this copy: it is for later requests.
+            self.device_failed = true;
+            tracing::warn!(position = at, %error, "SSD prefix cache: the device failed after a restore; nothing more is written");
+        }
     }
 
     // ---- spill ---------------------------------------------------------------------------------
@@ -574,11 +575,12 @@ impl Ssd {
     fn plan<P: StatePool>(&self, inner: &P, slot: SlotId) -> Option<Spill> {
         let note = self.slots.get(slot as usize)?;
         let grid = self.geometry.checkpoint_grid as Position;
-        // Off the grid there is the state before the last token of a prompt: RAM only.
         let mut held = inner.checkpoints(slot);
-        held.retain(|c| c.0 > 0 && c.0 % grid == 0);
+        held.retain(|c| c.0 > 0);
         let deepest = held.iter().map(|c| c.0).max()?;
-        let kept = |at: Position, kind| matches!(kind, CheckpointKind::Turn | CheckpointKind::Anchor) || at == deepest || note.ends.contains(&at);
+        // Off the grid there is only the state before the last token of a prompt.
+        let ended = |at: Position| at % grid != 0 || note.ends.contains(&at);
+        let kept = |at: Position, kind| matches!(kind, CheckpointKind::Turn | CheckpointKind::Anchor) || at == deepest || ended(at);
         let mut points: Vec<(Position, Dev)> =
             held.into_iter().filter(|&(at, kind, _)| kept(at, kind) && self.cache.fits_path(at)).map(|(at, _, dev)| (at, dev)).collect();
         points.sort_unstable();
@@ -590,32 +592,23 @@ impl Ssd {
         tokens.truncate(end);
         let root = self.cache.root();
         let keys: Vec<Key> = chain(root, &tokens, grid as usize).collect();
-        let written = self.cache.present(&keys);
-        let points = points.into();
-        Some(Spill { slot, tokens, keys, root, view: note.view, points, written, txn: None, chunk: None, sent: vec![], epoch: self.epoch })
+        let written = self.cache.present(&keys) as Position * grid;
+        Some(Spill {
+            slot,
+            tokens,
+            keys,
+            root,
+            grid,
+            view: note.view,
+            points: points.into(),
+            written,
+            next: 0,
+            txn: None,
+            chunk: None,
+            sent: vec![],
+            epoch: self.epoch,
+        })
     }
-}
-
-/// Enters a restored prefix in the inner pool's books, as the engine does after a prefill pass that
-/// ends at `at`: the GDP checkpoint if the pool wants one there, then the tokens.
-fn adopt<P: StatePool>(
-    inner: &mut P,
-    prompt: &[TokenId],
-    lease: &mut SlotLease,
-    at: Position,
-    state: BufSlice,
-    grid: Position,
-    backend: &mut dyn Backend,
-) -> Result<(), StateError> {
-    // A bitmap covers the rows of one pass, and a restore may be longer: ask for a pass over the
-    // last strip alone.
-    let start = lease.restored_to.max(at - grid);
-    if inner.wanted_checkpoints(lease, start, (at - start) as u32).positions(start).contains(&at) {
-        backend.copy(BufSlice { dev: inner.checkpoint_staging(), bytes: state.bytes }, state)?;
-        inner.absorb_checkpoints(lease, &[at], backend)?;
-    }
-    inner.commit(lease, &prompt[lease.restored_to as usize..at as usize], at);
-    Ok(())
 }
 
 // ---- copies ------------------------------------------------------------------------------------
@@ -626,6 +619,10 @@ fn adopt<P: StatePool>(
 /// position. Gathered here layer by layer, the same layer of neighbouring strips is one range of the
 /// arena: a batch takes two backend calls per KV layer, however many strips it has, and each call
 /// waits for the device.
+///
+/// A batch is a number of positions from the start of a strip on. Where a prompt ended, its last
+/// strip is a short one: only the positions it has are copied, in either direction. What lies past
+/// them here is of another batch, and past them in the slot, of whatever came after that prompt.
 struct Staging {
     bytes: Vec<u8>,
     /// Strips it holds.
@@ -651,9 +648,9 @@ impl Staging {
         self.bytes[layer * bytes..(layer + 1) * bytes].split_at_mut(positions * self.row_bytes)
     }
 
-    /// Gathers the `strips` KV strips of a slot from position `start` on.
-    fn copy_from_slot(&mut self, view: &SpkSlotView, start: Position, strips: usize, backend: &mut dyn Backend) -> Result<(), BackendError> {
-        let (n, row, key) = (strips * self.stride, self.row_bytes, self.key_bytes);
+    /// Gathers `n` positions of a slot from `start` on.
+    fn copy_from_slot(&mut self, view: &SpkSlotView, start: Position, n: usize, backend: &mut dyn Backend) -> Result<(), BackendError> {
+        let (row, key) = (self.row_bytes, self.key_bytes);
         for l in 0..self.layers {
             let (rows, keys) = self.layer(l);
             backend.read(view.kv_rows[l] + start * row as u64, &mut rows[..n * row])?;
@@ -662,10 +659,9 @@ impl Staging {
         Ok(())
     }
 
-    /// Writes the `strips` gathered KV strips into a slot from position `start` on, except the
-    /// positions below `from`.
-    fn copy_to_slot(&mut self, view: &SpkSlotView, start: Position, from: Position, strips: usize, backend: &mut dyn Backend) -> Result<(), BackendError> {
-        let (n, row, key) = (strips * self.stride, self.row_bytes, self.key_bytes);
+    /// Writes the `n` gathered positions into a slot from `start` on, except those below `from`.
+    fn copy_to_slot(&mut self, view: &SpkSlotView, start: Position, from: Position, n: usize, backend: &mut dyn Backend) -> Result<(), BackendError> {
+        let (row, key) = (self.row_bytes, self.key_bytes);
         let skip = (from.saturating_sub(start) as usize).min(n);
         let at = start + skip as Position;
         for l in 0..self.layers {
@@ -676,28 +672,26 @@ impl Staging {
         Ok(())
     }
 
-    /// Where the parts of strip `i` are, here and in the state bytes of its record: for every KV
-    /// layer its KV rows, then its indexer keys.
-    fn parts(&self, i: usize) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+    /// Where the parts of the first `n` positions of strip `i` are, here and in the state bytes of its
+    /// record: for every KV layer its KV rows, then its indexer keys.
+    fn parts(&self, i: usize, n: usize) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
         let (capacity, rows, keys) = (self.capacity, self.stride * self.row_bytes, self.stride * self.key_bytes);
+        let (some_rows, some_keys) = (n * self.row_bytes, n * self.key_bytes);
         (0..self.layers).flat_map(move |l| {
             let (here, there) = (l * capacity * (rows + keys), l * (rows + keys));
-            let here_keys = here + capacity * rows;
-            [
-                (here + i * rows..here + (i + 1) * rows, there..there + rows),
-                (here_keys + i * keys..here_keys + (i + 1) * keys, there + rows..there + rows + keys),
-            ]
+            let (here_rows, here_keys) = (here + i * rows, here + capacity * rows + i * keys);
+            [(here_rows..here_rows + some_rows, there..there + some_rows), (here_keys..here_keys + some_keys, there + rows..there + rows + some_keys)]
         })
     }
 
-    fn strip_to_record(&self, i: usize, state: &mut [u8]) {
-        for (here, there) in self.parts(i) {
+    fn strip_to_record(&self, i: usize, n: usize, state: &mut [u8]) {
+        for (here, there) in self.parts(i, n) {
             state[there].copy_from_slice(&self.bytes[here]);
         }
     }
 
-    fn strip_from_record(&mut self, i: usize, state: &[u8]) {
-        for (here, there) in self.parts(i) {
+    fn strip_from_record(&mut self, i: usize, n: usize, state: &[u8]) {
+        for (here, there) in self.parts(i, n) {
             self.bytes[here].copy_from_slice(&state[there]);
         }
     }
@@ -712,28 +706,31 @@ struct SlotSink<'a> {
     from: Position,
     /// The ring entry the GDP state goes to.
     state: Dev,
-    /// Position of the first strip gathered, and how many there are.
+    /// The positions gathered: from the start of a strip to the end of one.
     start: Position,
-    gathered: usize,
+    end: Position,
 }
 
 impl SlotSink<'_> {
     fn flush(&mut self) -> Result<(), String> {
-        let strips = std::mem::take(&mut self.gathered);
-        self.staging.copy_to_slot(&self.view, self.start, self.from, strips, self.backend).map_err(|e| e.to_string())
+        let (start, n) = (self.start, (self.end - self.start) as usize);
+        self.start = self.end;
+        self.staging.copy_to_slot(&self.view, start, self.from, n, self.backend).map_err(|e| e.to_string())
     }
 }
 
 impl RestoreSink for SlotSink<'_> {
     fn strip(&mut self, position: u64, state: &[u8]) -> Result<(), String> {
-        if self.gathered == self.staging.capacity {
+        let stride = self.staging.stride;
+        if (self.end - self.start) as usize == self.staging.capacity * stride {
             self.flush()?;
         }
-        if self.gathered == 0 {
-            self.start = position - self.staging.stride as Position;
+        let first = strip_start(position, stride as u64);
+        if self.start == self.end {
+            self.start = first;
         }
-        self.staging.strip_from_record(self.gathered, state);
-        self.gathered += 1;
+        self.staging.strip_from_record((first - self.start) as usize / stride, (position - first) as usize, state);
+        self.end = position;
         Ok(())
     }
 
@@ -751,12 +748,15 @@ struct Spill {
     /// The prefix key of every grid position of `tokens`.
     keys: Vec<Key>,
     root: Key,
+    grid: Position,
     view: SpkSlotView,
     /// The restore points still to write, ascending, and where their GDP state is.
     points: VecDeque<(Position, Dev)>,
-    /// KV strips of the path that are in the index or on their way there.
-    written: usize,
-    /// The transaction of the first of `points`, and the chunk being filled for it.
+    /// The grid position up to which the KV strips of the path are in the index or on their way there.
+    written: Position,
+    /// The transaction of the first of `points`, up to where it has brought the path, and the chunk
+    /// being filled for it.
+    next: Position,
     txn: Option<SpillTxn>,
     chunk: Option<Chunk>,
     /// The transactions of the restore points before it.
@@ -775,12 +775,17 @@ enum Progress {
 }
 
 impl Spill {
-    /// The key of the node after `strips` KV strips.
-    fn node(&self, strips: usize) -> Key {
-        if strips == 0 {
-            self.root
+    /// The key of the node at `at`, on the grid or not.
+    fn node(&self, at: Position) -> Key {
+        let past = at % self.grid;
+        let above = match (at / self.grid) as usize {
+            0 => self.root,
+            strips => self.keys[strips - 1],
+        };
+        if past == 0 {
+            above
         } else {
-            self.keys[strips - 1]
+            child_key(&above, &self.tokens[(at - past) as usize..at as usize])
         }
     }
 
@@ -807,42 +812,45 @@ impl Spill {
     /// One unit: a batch of KV strips, or one GDP checkpoint. One transaction per restore point,
     /// with the KV strips that no earlier one brought.
     fn advance(&mut self, cache: &SsdPrefixCache, staging: &mut Staging, backend: &mut dyn Backend) -> Result<Progress, BackendError> {
-        let stride = staging.stride;
+        let grid = self.grid;
         if self.txn.is_none() {
             // Written by an earlier run, or from another slot that shares the prefix.
-            while self.points.front().is_some_and(|p| cache.has_checkpoint(&self.node(p.0 as usize / stride))) {
+            while self.points.front().is_some_and(|p| cache.has_checkpoint(&self.node(p.0))) {
                 self.points.pop_front();
             }
         }
         let Some(&(at, state)) = self.points.front() else { return Ok(Progress::Done) };
-        let strips = at as usize / stride;
         if self.txn.is_none() {
-            // Below the last KV strip that is there; if they all are, the GDP checkpoint hangs on
-            // its own node.
-            self.txn = cache.begin(self.node(self.written.min(strips)));
+            // Below the last KV strip that is there. If they all are, the GDP checkpoint hangs on its
+            // own node, and one off the grid brings the strip that leads to it.
+            self.next = self.written.min(at - at % grid);
+            self.txn = cache.begin(self.node(self.next));
             if self.txn.is_none() {
                 return Ok(Progress::WriterIsBehind);
             }
         }
-        if self.written < strips {
+        if self.next < at {
             let Some(mut chunk) = self.chunk_for(Kind::Kv, cache) else { return Ok(Progress::WriterIsBehind) };
-            let first = self.written;
-            let n = (strips - first).min(staging.capacity).min(chunk.room(Kind::Kv));
-            staging.copy_from_slot(&self.view, (first * stride) as Position, n, backend)?;
-            for i in first..first + n {
-                let Some(payload) = chunk.push(Kind::Kv, self.node(i + 1), self.node(i), ((i + 1) * stride) as u64) else { break };
-                let (ids, state) = payload.split_at_mut(stride * 4);
-                for (b, t) in ids.chunks_exact_mut(4).zip(&self.tokens[i * stride..]) {
+            let first = self.next;
+            let batch = staging.capacity.min(chunk.room(Kind::Kv)) as Position * grid;
+            let n = (at - first).min(batch);
+            staging.copy_from_slot(&self.view, first, n as usize, backend)?;
+            for (i, start) in (first..first + n).step_by(grid as usize).enumerate() {
+                let end = (start + grid).min(at);
+                let Some(payload) = chunk.push(Kind::Kv, self.node(end), self.node(start), end) else { break };
+                let (ids, state) = payload.split_at_mut(grid as usize * 4);
+                for (b, t) in ids.chunks_exact_mut(4).zip(&self.tokens[start as usize..end as usize]) {
                     b.copy_from_slice(&t.to_le_bytes());
                 }
-                staging.strip_to_record(i - first, state);
-                self.written = i + 1;
+                staging.strip_to_record(i, (end - start) as usize, state);
+                self.next = end;
             }
+            self.written = self.written.max(self.next - self.next % grid);
             self.chunk = Some(chunk);
             return Ok(Progress::More);
         }
         let Some(mut chunk) = self.chunk_for(Kind::Checkpoint, cache) else { return Ok(Progress::WriterIsBehind) };
-        if let Some(payload) = chunk.push(Kind::Checkpoint, self.node(strips), self.node(strips - 1), at) {
+        if let Some(payload) = chunk.push(Kind::Checkpoint, self.node(at), self.node(strip_start(at, grid)), at) {
             backend.read(state, payload)?;
         }
         let Some(mut txn) = self.txn.take() else { return Ok(Progress::Lost) };

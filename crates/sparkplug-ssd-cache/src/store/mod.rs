@@ -462,7 +462,6 @@ pub struct Restore {
     sh: Arc<Shared>,
     tx: SyncSender<Msg>,
     position: u64,
-    from: u64,
     /// KV strips in ascending order, then the GDP checkpoint.
     plan: Vec<Planned>,
 }
@@ -478,8 +477,8 @@ impl Restore {
         self.plan.iter().map(|p| p.rec.loc.stored_bytes).sum()
     }
 
-    /// Reads, verifies and delivers the KV strips of `(from, position]` and then the GDP
-    /// checkpoint at `position`. `tokens` is the prompt the restore point was found for.
+    /// Reads, verifies and delivers the KV strips that reach above the floor of the lookup, and then
+    /// the GDP checkpoint at `position`. `tokens` is the prompt the restore point was found for.
     pub fn run(self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<(), RestoreError> {
         let r = self.run_inner(tokens, sink);
         let c = &self.sh.counters;
@@ -560,11 +559,6 @@ impl Restore {
         st.drops.push((p.kind, p.key));
         drop(st);
         let _ = self.tx.try_send(Msg::Wake);
-    }
-
-    /// The grid position from which on the restore delivers KV strips.
-    pub fn from(&self) -> u64 {
-        self.from
     }
 }
 
@@ -846,18 +840,24 @@ impl SsdPrefixCache {
     /// Walks the index along `tokens` and returns the deepest restore point `p ≤ limit`, pinned and
     /// ready to be read, if it is worth it. `floor` is the position the caller already has state for:
     /// only the KV strips that reach above it are read. It is worth it with `p ≥ floor + min_gain`, or
-    /// if `p` is the limit itself, which leaves the caller nothing to compute. No file I/O.
+    /// if `p` is the limit itself, which leaves the caller nothing to compute. No file I/O, and no walk
+    /// either if neither is possible.
     pub fn find(&self, tokens: &[u32], floor: u64, limit: u64, min_gain: u64) -> Option<Restore> {
         let sh = self.sh();
         let stride = sh.layout.stride as u64;
-        let from = floor - floor % stride;
         let limit = limit.min(tokens.len() as u64);
-        let worth_it = |p: u64| p >= floor.saturating_add(min_gain.max(1)) || (p == limit && p > floor);
-        add(&sh.counters.lookups, 1);
+        let enough = floor.saturating_add(min_gain.max(1));
+        let worth_it = |p: u64| p >= enough || (p == limit && p > floor);
         let mut st = sh.lock();
+        // Most turns of a conversation the caller has in RAM end here: they gain too little, unless
+        // it is this very prompt again.
+        if limit < enough && !(limit > floor && st.index.has_checkpoint_at(limit)) {
+            return None;
+        }
+        add(&sh.counters.lookups, 1);
         let mut key = sh.ns.key();
         let mut position = 0u64;
-        // The records above `from`, down to where the prompt leaves the index. `best` is the
+        // The records above the floor, down to where the prompt leaves the index. `best` is the
         // deepest restore point so far: how many of them lead to it, and its GDP checkpoint.
         let mut plan: Vec<Planned> = vec![];
         let mut best: Option<(usize, Planned)> = None;
@@ -893,7 +893,7 @@ impl SsdPrefixCache {
             for (k, node) in keys[..n].iter().zip(nodes) {
                 position += stride;
                 let Some(node) = node.filter(|n| n.position == position) else { break 'walk };
-                if position > from {
+                if position > floor {
                     let Some(strip) = node.kv.and_then(|rec| record(Kind::Kv, *k, node, rec)) else { break 'walk };
                     plan.push(strip);
                 }
@@ -938,7 +938,7 @@ impl SsdPrefixCache {
         st.touch(&key);
         drop(st);
         add(&sh.counters.lookup_hits, 1);
-        Some(Restore { sh: sh.clone(), tx: self.inner.tx.clone(), position, from, plan })
+        Some(Restore { sh: sh.clone(), tx: self.inner.tx.clone(), position, plan })
     }
 
     /// How many of `keys` — `key(stride)`, `key(2·stride)`, … of one path — are nodes, counted

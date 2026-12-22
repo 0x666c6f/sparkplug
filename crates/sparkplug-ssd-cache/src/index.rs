@@ -8,6 +8,7 @@
 //! holds a GDP checkpoint (or is pinned by a transaction about to hang one below it), so every
 //! node has a restore point at or below it. Every operation here keeps both; the manifest is the
 //! durable form of this structure and replays into it.
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -106,6 +107,8 @@ pub(crate) struct Index {
     nodes: KeyMap<Node>,
     /// tick → node, for every node with a GDP checkpoint.
     lru: BTreeMap<u64, Key>,
+    /// How many GDP checkpoints there are at each position that has any.
+    positions: HashMap<u64, u32>,
     clock: u64,
     live_bytes: u64,
     strips: u64,
@@ -116,7 +119,7 @@ impl Index {
     pub fn new(root: Key, stride: u64) -> Index {
         let mut nodes = KeyMap::default();
         nodes.insert(root, Node::new(root, 0, None));
-        Index { root, stride, nodes, lru: BTreeMap::new(), clock: 0, live_bytes: 0, strips: 0, checkpoints: 0 }
+        Index { root, stride, nodes, lru: BTreeMap::new(), positions: HashMap::new(), clock: 0, live_bytes: 0, strips: 0, checkpoints: 0 }
     }
 
     pub fn root(&self) -> Key {
@@ -138,6 +141,11 @@ impl Index {
 
     pub fn checkpoints(&self) -> u64 {
         self.checkpoints
+    }
+
+    /// Whether any prefix of exactly `position` tokens can be resumed.
+    pub fn has_checkpoint_at(&self, position: u64) -> bool {
+        self.positions.contains_key(&position)
     }
 
     /// Stored bytes of every live record.
@@ -192,6 +200,7 @@ impl Index {
         // Ticks are unique: a replayed tick that is already taken moves to a fresh one.
         let tick = if tick == 0 || self.lru.contains_key(&tick) { self.clock + 1 } else { tick };
         n.ckpt = Some(Ckpt { rec, tick });
+        *self.positions.entry(n.position).or_default() += 1;
         self.lru.insert(tick, key);
         self.clock = self.clock.max(tick);
         self.live_bytes += rec.loc.stored_bytes;
@@ -277,8 +286,14 @@ impl Index {
     }
 
     fn take_ckpt(&mut self, key: &Key, out: &mut Vec<Removed>) -> bool {
-        let Some(c) = self.nodes.get_mut(key).and_then(|n| n.ckpt.take()) else { return false };
+        let Some((c, position)) = self.nodes.get_mut(key).and_then(|n| Some((n.ckpt.take()?, n.position))) else { return false };
         self.lru.remove(&c.tick);
+        if let Entry::Occupied(mut here) = self.positions.entry(position) {
+            *here.get_mut() -= 1;
+            if *here.get() == 0 {
+                here.remove();
+            }
+        }
         self.live_bytes -= c.rec.loc.stored_bytes;
         self.checkpoints -= 1;
         out.push(Removed { kind: Kind::Checkpoint, key: *key, loc: c.rec.loc });
@@ -351,6 +366,7 @@ impl Index {
     /// Both tree invariants and every counter, from scratch (tests, and a debug check after a replay).
     pub fn check(&self) -> Result<(), String> {
         let (mut bytes, mut strips, mut ckpts) = (0u64, 0u64, 0u64);
+        let mut positions: HashMap<u64, u32> = HashMap::new();
         for (k, n) in &self.nodes {
             if *k == self.root {
                 if n.kv.is_some() || n.ckpt.is_some() || n.position != 0 {
@@ -387,10 +403,14 @@ impl Index {
             if let Some(c) = n.ckpt {
                 bytes += c.rec.loc.stored_bytes;
                 ckpts += 1;
+                *positions.entry(n.position).or_default() += 1;
                 if self.lru.get(&c.tick) != Some(k) {
                     return Err(format!("{k:?} is missing from the LRU order at tick {}", c.tick));
                 }
             }
+        }
+        if positions != self.positions {
+            return Err("the positions of the GDP checkpoints drifted".into());
         }
         if (bytes, strips, ckpts) != (self.live_bytes, self.strips, self.checkpoints) || self.lru.len() as u64 != ckpts {
             return Err(format!(
