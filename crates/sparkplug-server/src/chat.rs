@@ -1038,7 +1038,8 @@ async fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiE
         counted: false,
     };
     // Whether the engine takes the request is decided by its first choice.
-    let admitted = tokio::time::timeout(LONGEST_TICK, s.places().admit(|| run.submit(0, None))).await;
+    let patience = s.config().queue_timeout.map_or(LONGEST_TICK, |limit| limit.min(LONGEST_TICK));
+    let admitted = tokio::time::timeout(patience, s.places().admit(|| run.submit(0, None))).await;
     // Nearly nothing, unless it waited for a place.
     run.queue_wait = run.t_submit.elapsed();
     admitted.unwrap_or(Err(Rejected::QueueFull)).map_err(|r| {

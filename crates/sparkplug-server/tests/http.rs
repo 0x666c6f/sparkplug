@@ -341,6 +341,33 @@ async fn a_request_waits_for_a_slot_no_longer_than_it_may() {
     assert_eq!((rig.state.metrics().outcome(Outcome::Cancelled), rig.engine.stats().cancelled), (told, told));
 }
 
+/// Nor does it wait longer for a place that is on its way back from the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_waits_for_a_place_no_longer_than_it_may() {
+    const LIMIT: Duration = Duration::from_millis(300);
+    let cfg = ServerConfig { queue_timeout: Some(LIMIT), ..server_config() };
+    let rig = real(cfg, EngineOptions { slots: 1, max_concurrency: 1, queue_capacity: 1, pause_on: Some(prefill_start()), ..Default::default() });
+    let ask = || {
+        let app = rig.app.clone();
+        tokio::spawn(async move { call(&app, chat(r#"{"model": "spark", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}"#)).await })
+    };
+    let leaves = ask();
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    // The queue is full with a request that did not come through the server.
+    let own = rig.engine.submit(GenerateRequest::greedy(rig.prompt(&["<s>", "x"]), 1)).unwrap();
+    leaves.abort();
+    assert!(leaves.await.unwrap_err().is_cancelled());
+    let since = Instant::now();
+    let (status, _, body) = ask().await.unwrap();
+    assert_eq!((status, code(&body).as_str()), (StatusCode::TOO_MANY_REQUESTS, "queue_full"), "{body}");
+    assert!((LIMIT..Duration::from_secs(5)).contains(&since.elapsed()), "{:?}", since.elapsed());
+    rig.gate.open();
+    assert_eq!(ask().await.unwrap().0, StatusCode::OK, "the place is there for the next");
+    let ended = tokio::task::spawn_blocking(move || own.collect_blocking()).await.unwrap();
+    assert!(matches!(ended.last(), Some(Event::Finished { .. })), "{ended:?}");
+}
+
 /// A source behind which the engine fails while a request is on its way to it.
 struct FailsMeanwhile(Arc<Engine>, Vec<TokenId>);
 
