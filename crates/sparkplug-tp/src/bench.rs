@@ -1,10 +1,10 @@
 //! Measurements of a link between two ranks: ping-pong and the double-buffered all-reduce of
 //! [`crate::collective`], timed per exchange, with every value of every exchange checked.
 //!
-//! The functions take any [`Transport`]: the `sparkplug-tp-bench` binary runs them over TCP
-//! between two processes and over the in-process [`crate::transport::Fabric`], and the RDMA data
-//! plane, once it exists, is measured by the same code. Both ranks run the same [`Case`] on a
-//! fresh transport, since sequence numbers start at 1.
+//! The functions take any [`Transport`]: the `sparkplug-tp-bench` binary runs them over TCP or
+//! the RDMA data plane between two processes, and over the in-process
+//! [`crate::transport::Fabric`]. Both ranks run the same [`Case`] on a fresh transport, since
+//! sequence numbers start at 1.
 //!
 //! Samples go into a [`Histogram`], so a run needs the same memory for 100 iterations as for the
 //! 10⁹ exchanges of gate G-T0.

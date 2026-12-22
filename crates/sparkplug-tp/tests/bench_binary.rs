@@ -1,6 +1,6 @@
 //! The `sparkplug-tp-bench` binary as a user runs it: two processes over 127.0.0.1 started by
 //! one command, the `--listen` / `--connect` pair of the two-machine setup, the mock fabric, the
-//! RDMA placeholder and `devinfo`. The numbers are not checked, only that every case ran, every
+//! RDMA data plane on mock adapters, what is said without an adapter, and `devinfo`. The numbers are not checked, only that every case ran, every
 //! exchange passed its bit-for-bit check and the output has the documented shape: timing belongs
 //! to a quiet machine and a release build (docs/V2_RDMA_TRANSPORT.md).
 #![cfg(target_os = "linux")]
@@ -92,6 +92,7 @@ fn one_command_measures_both_patterns_between_two_processes() {
         for row in &rows {
             assert_eq!((field(row, "transport"), field(row, "iters"), field(row, "warmup")), ("\"tcp\"", "60", "6"), "{row}");
             assert_eq!((field(row, "recv"), field(row, "spin_us")), (format!("\"{recv}\"").as_str(), "50"), "{row}");
+            assert_eq!((field(row, "posting"), field(row, "idle")), ("null", "null"), "{row}");
         }
     }
 }
@@ -191,18 +192,61 @@ fn the_mock_fabric_runs_without_a_network() {
     assert!(text(&refused.stderr).contains("both ranks in this process"), "{}", text(&refused.stderr));
 }
 
+/// Without an adapter that is up, or without the feature, `--transport rdma` prints what there is
+/// and why that is not enough; with one it measures.
 #[test]
-fn rdma_is_reported_as_not_written_and_devinfo_probes() {
-    let rdma = run(&["--transport", "rdma"]);
-    assert_eq!(rdma.status.code(), Some(2), "{}", text(&rdma.stderr));
-    assert!(text(&rdma.stderr).contains("not written yet"), "{}", text(&rdma.stderr));
+fn rdma_measures_on_an_adapter_or_says_what_is_missing() {
     let devinfo = run(&["devinfo"]);
     assert_success(&devinfo, "devinfo");
     let report = text(&devinfo.stdout);
     // With the feature: the PCIe scan and the verbs devices; without: the provider probe.
     let expected = if cfg!(feature = "rdma") { "PCIe functions of vendor 0x15b3" } else { "plan for two ranks" };
     assert!(report.contains(expected), "{report}");
-    assert_eq!(text(&rdma.stdout), report, "--transport rdma prints the same probe");
+
+    let rdma = run(&["--transport", "rdma", "--sizes", "4", "--iters", "50", "--warmup", "5", "--json"]);
+    if rdma.status.success() {
+        assert!(report.contains("rails that are up: ro"), "{report}");
+        assert_eq!(rows(&rdma).len(), 2);
+    } else {
+        let why = text(&rdma.stderr);
+        assert_eq!(rdma.status.code(), Some(2), "{why}");
+        assert!(why.contains(if cfg!(feature = "rdma") { "no ConnectX-7 port is up" } else { "rebuild with `--features rdma`" }), "{why}");
+        assert_eq!(text(&rdma.stdout), report, "--transport rdma prints the same probe");
+    }
+}
+
+/// The data plane between two processes gets as far as this machine lets it: the rail is looked
+/// for on the real libibverbs, and both ranks end with the reason.
+#[cfg(feature = "rdma")]
+#[test]
+fn a_rail_that_is_not_there_is_an_error_of_the_run() {
+    let out = run(&["--transport", "rdma", "--rail", "nosuch0:1", "--sizes", "4", "--iters", "50"]);
+    let why = text(&out.stderr);
+    if out.status.code() == Some(2) {
+        assert!(why.contains("NotFound"), "only a machine without libibverbs may refuse: {why}");
+        return eprintln!("bench_binary: skipped the missing rail, libibverbs does not load here");
+    }
+    assert_eq!(out.status.code(), Some(1), "{why}");
+    assert!(why.contains("nosuch0"), "{why}");
+    assert_eq!(why.matches("no verbs device is called").count(), 2, "both ranks say so: {why}");
+}
+
+#[cfg(feature = "rdma")]
+#[test]
+fn the_rdma_data_plane_runs_on_mock_adapters() {
+    for (posting, idle) in [("direct", "0"), ("proxy", "220")] {
+        let plan = ["--transport", "rdma-mock", "--posting", posting, "--idle", idle];
+        let out = run(&[&plan[..], &["--json", "--sizes", "4,36864", "--iters", "60", "--warmup", "6"]].concat());
+        assert_success(&out, posting);
+        let rows = rows(&out);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        for row in &rows {
+            assert_eq!((field(row, "transport"), field(row, "recv"), field(row, "iters")), ("\"rdma-mock\"", "null", "60"), "{row}");
+            assert_eq!((field(row, "posting"), field(row, "idle")), (format!("\"{posting}\"").as_str(), idle), "{row}");
+        }
+        let table = text(&run(&[&plan[..], &["--sizes", "4", "--iters", "20"]].concat()).stdout);
+        assert!(table.contains("mock adapters") && table.contains(&format!("{idle} idle mailboxes")), "{table}");
+    }
 }
 
 #[test]
@@ -217,6 +261,8 @@ fn bad_arguments_print_the_usage_and_exit_2() {
         &["--listen"],
         &["--frobnicate"],
         &["--transport", "ib"],
+        &["--rail", ""],
+        &["--posting", "kernel"],
     ] {
         let out = run(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");

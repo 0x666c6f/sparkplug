@@ -1,18 +1,18 @@
-# V2 RDMA transport prep: a TCP transport, verbs discovery and the link benchmark
+# V2 RDMA transport: a TCP transport, the verbs data plane and the link benchmark
 
 Status of the transport seam of TP = 2 ([ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md), [ROADMAP.md](ROADMAP.md)
-§11 track 1) as implemented in `crates/sparkplug-tp` on branch `feat/v2-rdma-transport-prep`, 2026-12-21, on
-top of the collectives of [V2_TP2_NOTES.md](V2_TP2_NOTES.md). Everything ran on the CPU of Spark A. **Spark A
-has no RDMA device, no byte crossed a cable, and no time below is a measurement of the ConnectX-7 link**: the
-times are of two processes on one machine over the loopback interface. The crate still depends on `libc`
-alone and links neither `libibverbs` nor `libnccl`, with or without the new `rdma` feature. Nothing in the
-engine depends on it.
+§11 track 1) as implemented in `crates/sparkplug-tp`: branch `feat/v2-rdma-transport-prep`, 2026-12-21, and the
+RDMA data plane of `feat/w6-tp2-dataplane`, 2026-12-22, on top of the collectives of
+[V2_TP2_NOTES.md](V2_TP2_NOTES.md). Everything ran on the CPU of Spark A. **Spark A has no RDMA device, no byte
+crossed a cable, and no time below is a measurement of the ConnectX-7 link**: the times are of threads or
+processes on one machine. The crate still depends on `libc` alone and links neither `libibverbs` nor
+`libnccl`, with or without the `rdma` feature. Nothing in the engine depends on it.
 
 **Tags.** As in ADR-009, with one reading that matters here:
 
 | Tag | In this document |
 |---|---|
-| `[MEASURED: …]` | a run on Spark A. For a test: its name. For a time: a release build of `sparkplug-tp-bench`, run as §4.3 says. **Every time is of the loopback interface between two processes of one machine, never of the link**, and the machine is shared with other workers: medians repeat from run to run, the far tail does not (§4.4) |
+| `[MEASURED: …]`, `[MEASURED-CPU: …]` | a run on Spark A. For a test: its name. For a time: a release build of `sparkplug-tp-bench`, run as §4.3 says. **Every time is of two processes or threads of one machine, never of the link**, and the machine is shared with other workers: medians repeat from run to run, the far tail does not (§4.4) |
 | `[ESTIMATE]` | arithmetic on figures from elsewhere, said where they come from |
 | `[ASSUMPTION]`, `[UNVERIFIED: …]`, `[GATE]` | as in ADR-009 |
 
@@ -23,13 +23,17 @@ engine depends on it.
   receive thread `recv`s the payload straight into the mailbox. A handshake refuses a peer with another
   plan, and a dead peer ends a wait at once. The transport runs the tests of the mock fabric and the
   collectives bit for bit, in one process and between two (§2, §5).
-- **The `rdma` feature**, off by default. It holds `#[repr(C)]` mirrors of `<infiniband/verbs.h>`, whose 159
-  sizes and offsets the C compiler checks against the installed header, and 18 verbs resolved with `dlopen`.
-  A discovery of Mellanox adapters in the manner of `ibv_devinfo` identifies a ConnectX-7 (§3). Spark A has
-  none.
-- **`sparkplug-tp-bench`**: ping-pong and all-reduce latency and payload rate between two processes, with
-  every exchange checked bit for bit. It measures loopback TCP and the mock fabric now, and will measure the
-  RDMA data plane with the same code once it exists (§4).
+- **`RdmaTransport`** (feature `rdma`, off by default): the RDMA WRITE data plane of ADR-009 for two ranks
+  (§3.4). It registers the exchange window, connects one reliable queue pair per rail, and posts each
+  exchange as a payload write followed by a flag write, from the caller or from a proxy thread that watches
+  doorbells a CUDA kernel can ring. It is code that has met **no real adapter**: Spark A has none (§3.3), so
+  its tests run on a mock verbs provider that is strict about the rules of `verbs.h` (§3.5).
+- **The declarations under it** are `#[repr(C)]` mirrors of `<infiniband/verbs.h>`, whose 241 sizes, offsets
+  and constants match the installed rdma-core 50.0 header `[MEASURED:
+  "every_mirror_has_the_size_and_offsets_of_the_installed_header"]`, and a discovery of Mellanox adapters in
+  the manner of `ibv_devinfo` (§3.1, §3.2).
+- **`sparkplug-tp-bench`**: ping-pong and all-reduce latency and payload rate between two ranks, with every
+  exchange checked bit for bit, over TCP, over RDMA, over the mock fabric and over the mock adapters (§4).
 - **Loopback TCP, pinned to four X925 cores, has two settings worth knowing** `[MEASURED: §4.3]`:
   - G-T1's exchange, a 36,864 B all-reduce, takes **9.7–9.8 µs at the median with a polling receive thread**
     (p99.9 80–155 µs).
@@ -48,13 +52,18 @@ engine depends on it.
 | `src/tcp/mailbox.rs` | the receive mailbox: two slots and a reader count per (source rank, channel) |
 | `src/tcp/tests.rs` | 23 tests over 127.0.0.1 inside one process (plus 7 in `wire` and `mailbox`) |
 | `tests/tcp_two_process.rs` | 7 tests in which each rank is its own process |
-| `src/verbs/ffi.rs` (feature `rdma`) | mirrors of 19 structs and unions of rdma-core 50.0's `verbs.h`, the function types, `post_send` and `poll_cq` through the context's function table, `layout()` |
-| `src/verbs/mod.rs` (feature `rdma`) | `Verbs`: 18 functions resolved by name; `discover()`: PCIe functions, verbs devices, ports, GIDs |
-| `tests/verbs_layout.rs` (feature `rdma`) | 159 `_Static_assert`s against the installed header, and a check that a wrong number fails |
+| `src/verbs/ffi.rs` (feature `rdma`) | mirrors of 19 structs and unions of rdma-core 50.0's `verbs.h`, its constants, the function types, `post_send` and `poll_cq` through the context's function table, `layout()`, `constants()` |
+| `src/verbs/mod.rs` (feature `rdma`) | `Verbs`: 18 functions resolved by name; `discover()`: PCIe functions, verbs devices, ports, GIDs, the rails that are up |
+| `src/verbs/window.rs` (feature `rdma`) | `Window`, `Layout`: the registered memory of a rank and what a message looks like in it |
+| `src/verbs/rail.rs` (feature `rdma`) | `RailSpec`, `RailEnd`: one adapter port, its queue pair, the write to itself, the two writes of a message |
+| `src/verbs/transport.rs` (feature `rdma`) | `RdmaTransport`, `RdmaOptions`, `Posting`: start, put and get, the proxy, faults |
+| `src/verbs/mock.rs` (feature `rdma`) | `Net`: a verbs provider inside the process |
+| `tests/verbs_layout.rs` (feature `rdma`) | 241 `_Static_assert`s against the installed header, and a check that a wrong number fails |
+| `tests/rdma_mock.rs` (feature `rdma`) | 26 tests of the data plane, two ranks on mock adapters |
 | `src/bench.rs` | `Case`, `Pattern`, `run`, `Summary`: the measurement, over any `Transport` |
 | `src/histogram.rs` | `Histogram`: the samples of a run of any length in 114 KiB |
 | `src/bin/sparkplug-tp-bench.rs` | the binary: one command for two processes, or `--listen` / `--connect` for two machines |
-| `tests/bench_binary.rs` | 8 tests of the binary as a user runs it |
+| `tests/bench_binary.rs` | 8 tests of the binary as a user runs it, 10 with the feature `rdma` |
 
 ## 2. The TCP transport
 
@@ -197,6 +206,9 @@ timeouts remain its test.
 | queue pair numbers, rkeys and addresses exchanged out of band at bring-up | the hello: geometry and digest, nothing to register |
 | a dead peer: no flag, the wait's budget runs out | a dead peer: `Unavailable` at once |
 
+`RdmaTransport` keeps such a TCP connection beside its queue pairs, idle during a step, for the start and for
+faults (§3.4).
+
 ## 3. The `rdma` feature
 
 ### 3.1 The declarations and their check
@@ -209,9 +221,10 @@ timeouts remain its test.
   function table, and `ffi::post_send` and `ffi::poll_cq` do the same, at offsets 208 and 96 of `struct
   ibv_context` on aarch64.
 - **The check.** `tests/verbs_layout.rs` turns `ffi::layout()` into one `_Static_assert` per size and offset
-  (159 of them) and compiles them with `cc -fsyntax-only` against `<infiniband/verbs.h>`. A second test
-  checks that an offset off by one fails. On Spark A all 159 hold `[MEASURED: cargo test -p sparkplug-tp
-  --features rdma --test verbs_layout, rdma-core 50.0-2ubuntu0.2]`.
+  (159 of them) and `ffi::constants()` into one per enumeration value and flag (82), and compiles them with
+  `cc -fsyntax-only` against `<infiniband/verbs.h>`. A second test checks that an offset off by one fails. On
+  Spark A all 241 hold `[MEASURED: cargo test -p sparkplug-tp --features rdma --test verbs_layout, rdma-core
+  50.0-2ubuntu0.2]`.
   - Without a compiler or the header the test says so and passes. `SPARKPLUG_TP_REQUIRE_VERBS_H=1` makes
     that a failure.
   - The sizes are also pinned by a unit test for such machines.
@@ -244,6 +257,13 @@ is read-only: no protection domain, no registration, nothing sent.
   - every port's state, MTU, link layer and rate;
   - every port's GID table, with the RoCE type and network device from sysfs.
 
+`Discovery::rails()` lists the rails that are up: every ConnectX-7 port that is active, is Ethernet and has a
+RoCE v2 address. The benchmark takes the first one unless told otherwise.
+
+The provider probe of the default build decides without opening a device: it reads each device's PCI id from
+sysfs, plans TP = 2 on the ConnectX-7 devices only, and otherwise says `NoConnectX7(names)`. Before 2026-12-22
+any RDMA device was taken for a rail, another adapter or Soft-RoCE included (review finding P3).
+
 A **ConnectX-7** is device id `0x1021` (vendor part id 4129) of vendor `0x15b3`, "MT2910 Family
 [ConnectX-7]" `[MEASURED: /usr/share/hwdata/pci.ids on Spark A]`. Every id in the model table matches that
 file.
@@ -269,8 +289,131 @@ Without the feature, `devinfo` prints the provider probe: `verbs: Ready(… devi
 `ib_core`, `ib_uverbs` and `rdma_cm` loaded, and `/sys/class/infiniband` is empty.
 
 rdma-core 50.0 ships the `librxe` provider. Soft-RoCE would give a verbs device over the Realtek port
-(`enP7s7`), on which the data plane could be tested before a ConnectX-7 shows up. It needs root (`rdma link
-add`) and was not attempted.
+(`enP7s7`), on which the data plane could run through the kernel before a ConnectX-7 shows up. It needs root
+(`rdma link add`) and was not attempted. With it, `sparkplug-tp-bench --transport rdma --rail rxe0` is the
+first thing to run.
+
+### 3.4 The data plane
+
+`RdmaTransport` implements `Transport` for two ranks: `leader(&verbs, &listener, &options)` and
+`follower(&verbs, addr, &options)`, like the TCP transport. `RdmaOptions` names the rails (at most four), the
+mailboxes with the rail each one uses, who posts, the adapter's persistence, the timeouts and the digest.
+
+**The exchange window** is one page-aligned, private mapping per rank. Every rail registers it whole, with
+local and remote write access; the CUDA backend can register the same pages with `cudaHostRegister`. A forked
+child does not inherit it (`MADV_DONTFORK`), so its pages stay this process's pages.
+
+```text
+header        one 128 B line each: abort word, self-test word, one greeting word per rail
+doorbells     8 B per mailbox: the sequence number of the newest message in its send area
+per mailbox   send area      [ descriptor line ][ payload, padded to a line ]
+              receive area   [ descriptor line ][ payload, padded to a line ][ flag line ]
+```
+
+- The descriptor holds the sequence number and the number of FP32 values.
+- For the step graph's 222 mailboxes (111 exchange points, two banks) and the default deployment the window
+  is 62.9 MB: 0.13% more than the plan accounts for, which counts no descriptors `[MEASURED:
+  "the_window_of_the_step_graph_has_the_size_the_plan_accounts_for"]`.
+
+**Sending** is three steps in the sender's own memory: payload, descriptor, then the doorbell with `Release`.
+A kernel's epilogue does the same with `st.release.sys` and needs no call into the library `[MEASURED:
+"a_kernel_sends_and_receives_through_the_window_alone", a host thread in the kernel's place]`. Whoever posts
+then hands the adapter one chain of two writes on one reliable queue pair:
+
+1. descriptor and payload, as one RDMA WRITE into the peer's receive area;
+2. the sequence number into the peer's flag, inline in the work request, with a completion.
+
+The queue pair delivers in order and the region is registered without relaxed ordering, so the flag publishes
+the message.
+
+**Who posts** is a choice:
+
+- `Posting::Direct`: the thread that calls `put`. For host code and link measurements. Nobody watches the
+  adapter between two calls, so a rank learns of a failed last write only by its next call or by `close`.
+- `Posting::Proxy { cpu }`: the pinned thread of ADR-009. It spins over the doorbells, one load per idle
+  mailbox, and polls completions. It ends after an abort or a failure and gives its core back, before the
+  transport is dropped.
+
+**Receiving.** `get` spins on the flag, then copies the message out between two looks at the descriptor. A
+write lands front to back, so a payload that changed under the reader shows a changed descriptor at the second
+look. A message that was overwritten, or a flag that came before its message, is a `Protocol` error and never
+a wrong value. `peek` returns `None` while a newer message is landing.
+
+**A send area is free** when the adapter has completed the message in it. `put` waits for that, and the proxy
+holds back a doorbell that rings earlier. A kernel may refill the area as soon as the peer has answered: the
+peer then has the message. This rests on the peer's adapter: if an acknowledgement is lost, the sender's
+adapter reads the area again and repeats the packets, and the receiving side must acknowledge them as
+duplicates without writing them a second time `[ASSUMPTION: how a reliable connection treats duplicates; to be
+checked at bring-up]`.
+
+**Start.**
+
+1. Each rail checks its port (active, Ethernet), its GID (a RoCE v2 entry, with an IPv4 address if there is
+   one) and the device's limits, creates its objects, and writes one word to itself through a second queue
+   pair that is connected to itself. This is the proof of the function table that ADR-009 asks for, before a
+   peer is involved.
+2. The ranks meet over TCP. The hello compares the caller's digest; then they compare their windows
+   (mailboxes, capacities, rails) and swap queue pair numbers, packet numbers, keys, addresses, MTU and GID.
+3. Both connect their queue pairs at the smaller MTU, and greet each other with one write per rail. A
+   transport that is returned has moved data both ways on every rail.
+
+**Faults.**
+
+| Event | What the ranks see | Test |
+|---|---|---|
+| `abort()` on one rank | A write into the peer's abort word, which its kernels watch, and an abort frame on the control connection, for when the rail is what failed; the peer copies the second into its own abort word. Waits end with `Aborted` | `an_abort_is_written_into_the_peers_window_and_ends_its_waits`, `an_abort_without_a_rail_goes_over_the_control_connection` |
+| The cable is pulled | The adapter completes the write with an error after its retries (134 ms with the default persistence of 8 attempts of 16.8 ms `[ESTIMATE: 4.096 µs · 2¹² · 8; UNVERIFIED on the ConnectX-7]`). That rank cuts the control connection, so both ranks end with `Unavailable` and the reason; what arrived stays readable | `a_cut_cable_ends_the_waits_of_both_ranks_and_keeps_what_arrived` |
+| The same, in the middle of a decode loop | The leader restores the follower's state from its mirror in the window, replays and goes on alone; its output does not change (the toy session of `session.rs`) | `a_session_survives_a_cut_cable_with_its_output_unchanged` |
+| The peer closes, or drops its end | `Unavailable("rank 1 has closed its end …")` for waits; messages to it still arrive until this rank has closed too | `a_peer_that_goes_away_shows_in_polls_and_in_waits`, `a_goodbye_does_not_stop_the_messages_on_their_way_to_it` |
+| A descriptor that cannot be right, from a kernel | The session ends with `Unavailable` on both ranks; nothing is posted | `a_doorbell_with_an_impossible_message_is_refused` |
+| A port that is down, no GID, too few work requests, a call that fails | An error that names the rail and the call, before a peer is waited for; nothing stays allocated | `a_rail_that_cannot_work_says_why` |
+
+After the peer is known to be gone a wait goes on for 1 ms, since its last writes may still be on their way from
+the adapter to memory.
+
+### 3.5 The mock adapters, and what they cannot show
+
+`verbs::mock` puts adapters behind the function table that libibverbs would fill, so the data plane runs
+unchanged: the same `Verbs`, the same `ibv_post_send` through the context.
+
+- **Strict.** Queue pair states with the exact attribute masks of `ibv_modify_qp(3)`; protection domains, keys
+  (the local and the remote one differ), bounds and access rights; send-queue slots that come free only when a
+  completion is polled; completion-queue overruns; the order of release, and double release. A test ends with
+  `Net::check()`: no rule broken, nothing left alive.
+- **Packet by packet.** A write travels in packets of the path MTU and lands word by word, front to back, at the
+  post, on a thread of its own, or step by step under a test's control.
+- **Faults on request.** A cut cable, calls that fail, completions that are held back, a flag that overtakes its
+  payload, a lost last packet, a flipped bit.
+
+The tests were tested: of 35 deliberate faults in the data plane (flag before payload, no wait for the
+completion, a wrong packet number, a missing access right, a leaked queue pair, …) 34 make at least one test
+fail `[MEASURED-CPU: 2026-12-22]`. The one that does not swaps two adjacent loads, and differs only if the
+thread is preempted between them for more than a millisecond. Two bugs of the data plane were found by these
+tests before it was committed: a start-up exchange that reused a mailbox too early, and a `close` that took
+the peer's goodbye for a loss.
+
+**What only hardware can show:**
+
+- that a flag written by the adapter becomes visible to a CPU's `Acquire` load and to a GPU's `ld.acquire.sys`
+  after its payload (ADR-009, grill question 3). The mock's writes are ordered by construction;
+- that a completion comes before, or after, the data is visible at the far side: the mock has no such gap;
+- registration of 62.9 MB under the machine's limit on locked memory, and of the same pages with CUDA;
+- the firmware's reading of the timeouts, congestion, PCIe limits, and every latency and rate.
+
+### 3.6 First steps with a cable
+
+```text
+sparkplug-tp-bench devinfo                                                 # both Sparks: which rails are up
+sparkplug-tp-bench --transport rdma                                        # one Spark: two ranks on one adapter
+sparkplug-tp-bench --transport rdma --listen 0.0.0.0:7400 --rail rocep1s0f0  # Spark A; then on Spark B:
+sparkplug-tp-bench --transport rdma --connect A:7400 --rail rocep1s0f0
+```
+
+- **G-T0**: `--pattern pingpong --sizes 4 --iters 500000000` on both, once per rail, at the same time on two
+  ports of the control connection. The rates of `ib_write_bw` come from perftest.
+- **G-T1's host half**: `--pattern allreduce --sizes 36864 --posting proxy --idle 220`. A host-driven exchange
+  contains two copies that a CUDA graph does not have, since its kernels write and read the window themselves:
+  1.8 µs into the window and 1.7 µs out of it at 36,864 B `[MEASURED-CPU: p50 on one X925 core]`.
 
 ## 4. sparkplug-tp-bench
 
@@ -309,9 +452,13 @@ add`) and was not attempted.
   warm up, but at most 100,000. `Gb/s` is the payload of one direction over the median sample.
 - **G-T0's 10⁹ checked exchanges** are one ping-pong case of 5·10⁸ iterations, since each iteration is two
   exchanges and rank 0 checks both: `--pattern pingpong --sizes 4 --iters 500000000`.
-  - On the mock fabric, pinned to two X925 cores, they took 143.5 s without a stale or torn read: p50 0.12
-    µs, p99.9 0.18 µs, and the process held 2.3 MiB of resident memory after 9 s as after 49 s
-    `[MEASURED-CPU: 2026-12-22]`. That exercises the harness, not a link.
+  - On the mock fabric, pinned to two X925 cores, they took 140 s without a stale or torn read: p50 0.12 µs,
+    p99.9 0.16 µs. The process held 2,516 KiB of resident memory after 5 s and at the end `[MEASURED-CPU:
+    2026-12-22]`.
+  - At the same time a tenth of them, 10⁸, went over the RDMA data plane on mock adapters (`--transport
+    rdma-mock --posting proxy --idle 220 --iters 50000000`): 125 s, none stale or torn, p50 1.20 µs, p99.9
+    2.91 µs, 2,700 KiB resident from the start to the end `[MEASURED-CPU: 2026-12-22]`.
+  - Both runs exercise the harness and the protocol, not a link.
   - Over loopback TCP, at the 3.4–3.5 µs one way of §4.3, they would take about an hour `[ESTIMATE]`.
 
 ### 4.2 Usage
@@ -321,21 +468,29 @@ sparkplug-tp-bench                          two processes on 127.0.0.1: this one
 sparkplug-tp-bench --listen 0.0.0.0:7400    rank 0 on this machine; prints "listening on ADDR" on stderr first
 sparkplug-tp-bench --connect HOST:7400      rank 1; give it the same --pattern, --sizes, --iters and --warmup
 sparkplug-tp-bench --transport mock         two threads on the in-process fabric: the floor of the protocol
-sparkplug-tp-bench --transport rdma         prints the probe and exits 2: the verbs data plane is not written
+sparkplug-tp-bench --transport rdma ...     the RDMA data plane, in the first three ways (§3.6)
+sparkplug-tp-bench --transport rdma-mock    the RDMA data plane on mock adapters: its software path
 sparkplug-tp-bench devinfo                  what this machine offers to RDMA (§3.2)
 
-options: --pattern pingpong,allreduce  --sizes BYTES,...  --iters N  --warmup N  --recv spin|block
-         --spin-us N|forever  --pin MAIN[,RECV]  --peer-pin MAIN[,RECV]  --timeout-ms N  --json  --quiet
+options: --pattern pingpong,allreduce  --sizes BYTES,...  --iters N  --warmup N
+         --pin MAIN[,SECOND]  --peer-pin MAIN[,SECOND]  --timeout-ms N  --json  --quiet
+tcp:     --recv spin|block  --spin-us N|forever
+rdma:    --rail DEVICE[:PORT[:GID_INDEX]]  --peer-rail ...  --posting direct|proxy  --idle N
 ```
 
+- The two `rdma` transports need a build with `--features rdma`.
+- The second CPU of a pin is the receive thread's (TCP) or the proxy's (`--posting proxy`).
+- `--rail` defaults to the first ConnectX-7 port that is up. `--idle N` adds mailboxes that carry nothing but
+  that a proxy has to watch: a step graph has 222 in all.
 - `--json` prints one object per case with these fields: `transport`, `pattern`, `bytes`, `warmup`,
-  `iters`, `recv`, `spin_us`, `min_us`, `p50_us`, `p90_us`, `p99_us`, `p999_us`, `max_us`, `mean_us` and
-  `gbit_s_p50`.
+  `iters`, `recv`, `spin_us`, `posting`, `idle`, `min_us`, `p50_us`, `p90_us`, `p99_us`, `p999_us`, `max_us`,
+  `mean_us` and `gbit_s_p50`. A field that does not apply to the transport is `null`.
 - Rank 1 only echoes in ping-pong, so it prints all-reduce rows only.
-- The exit code is 0 on success, 1 when a case fails, and 2 for a usage error or `--transport rdma`.
+- The exit code is 0 on success, 1 when a case fails, and 2 for a usage error or when `--transport rdma` has no
+  rail to run on: it then prints the probe and the reason.
 - **Two Sparks.** Run `--listen` on Spark A and `--connect` on Spark B with the address of the ConnectX-7's
-  network interface. That measures TCP over the cable, not RDMA. Pin with `--pin` on each side; `--peer-pin`
-  applies only to the rank that one command starts.
+  network interface. `--transport tcp`, the default, measures TCP over the cable, not RDMA. Pin with `--pin` on
+  each side; `--peer-pin` applies only to the rank that one command starts.
 
 ### 4.3 Results on Spark A, loopback
 
@@ -416,6 +571,24 @@ receive path does not touch), each of three blocking configurations ran three ti
 two runs had p50 30.8–35.5 µs and the third 88.4–102.1 µs. One blocking case of 147,456 B had p50 96.4 µs where the others had 19–23 µs. Whether the cause is
 the receive window, the acknowledgements, or the wake-ups of `MSG_WAITALL` is not investigated.
 
+**The software path of the RDMA data plane.** On mock adapters a write is two memory copies, so what is left at
+4 B is the code of `RdmaTransport` around it. Ping-pong of 4 B, one way at p50, both ranks in one process, pinned
+to CPUs 16–19 on a machine with a load average of 21 `[MEASURED-CPU: 2026-12-22]`:
+
+| Transport | p50 |
+|---|---:|
+| the mock fabric, no verbs at all | 0.13 µs |
+| `rdma-mock`, direct posting | 0.97 µs |
+| `rdma-mock`, a proxy per rank | 0.56 µs |
+| `rdma-mock`, a proxy per rank that also watches 220 idle mailboxes | 0.81 µs |
+
+- The proxy is faster than direct posting here because it polls the completion while the rank already waits for
+  the answer. The mock's own checks are part of all three `rdma-mock` figures.
+- The soak of §4.1 ran the last setting on CPUs 6–9 beside the other soak and had 1.20 µs. Take the table as an
+  order of magnitude: the code around a post costs about a microsecond or less, next to the 8.7 µs that ADR-009
+  assumes for the link and its proxy.
+- Larger messages say nothing about the data plane: the mock copies word by word, and 36,864 B take it 26–29 µs.
+
 ### 4.4 What the numbers say, and what they do not
 
 - **Medians mostly repeat; the far tail does not.** The two final runs of the spin configuration agree
@@ -459,19 +632,23 @@ the receive window, the acknowledgements, or the wake-ups of `MSG_WAITALL` is no
 |---|---:|---|
 | `src/tcp/tests.rs`, `wire.rs`, `mailbox.rs` | 30 | put and get in both receive modes; the protocol checks; abort, sever, close, drop; the stuck put and the lost abort; reuse of a mailbox reported, not summed; peek during streaming; 3,000 rounds of one exchange point bit for bit in each mode; reduce-scatter and all-gather; a 3-rank mesh with both algorithms; 1M-value messages; mismatched peers; a stray client; silent connections, one, many and in a mesh; connect timeouts; a long sleeping wait woken; thread pinning; the wire format; the slot protocol |
 | `tests/tcp_two_process.rs` | 7 | each rank its own process: messages of every size on every channel with the byte counters; the collectives bit for bit; an abort across processes; a killed peer; a refused digest; reduce-scatter's half bytes; a leader without a free descriptor |
-| `tests/bench_binary.rs` | 8 | the binary in both receive modes, as a table and as JSON; `--listen` / `--connect`; different plans refused; the mock; `rdma` and `devinfo`; usage errors; no provider linked |
+| `tests/bench_binary.rs` | 8 (10 with `rdma`) | the binary in both receive modes, as a table and as JSON; `--listen` / `--connect`; different plans refused; the mock; `rdma` and `devinfo`; usage errors; no provider linked; with the feature also the mock adapters with both ways of posting, and a rail that is not there |
 | `src/bench.rs` | 4 | the summary, the values, both patterns on the mock, a wrong echo is an error that names the fault |
 | `src/histogram.rs` | 5 | the buckets partition the range; percentiles against sorted samples of three distributions; a run in parts; 10⁹ samples |
-| `src/verbs/*`, `tests/verbs_layout.rs` (feature `rdma`) | 7 | the layout against the header; discovery over a fake sysfs tree; models and rates; agreement with the provider probe |
+| `src/verbs/*`, `tests/verbs_layout.rs` (feature `rdma`) | 15 | sizes, offsets and constants against the header; discovery over a fake sysfs tree; models, rates and the choice of the GID; agreement with the provider probe; the window's areas, its size against the plan, a message through it, a child that does not inherit it; the names and ends of rails; the proxy gives its core back |
+| `tests/rdma_mock.rs` (feature `rdma`) | 26 | messages of every size on every mailbox, both ways of posting; the protocol checks; the collectives bit for bit; thousands of rounds of one exchange point; a message packet by packet; overwritten and overtaken messages; peek against a writer that does not wait; reuse of a send area; aborts, a cut cable, a lost peer, a goodbye; the fallback of the toy session; two rails; a kernel's use of the window; every refusal at start; MTU and GID; all 222 mailboxes in flight |
 
-Repeated runs of the final code with no failure `[MEASURED]`, each a test binary run on its own while
-other workers loaded the machine (load average 3–4):
+Repeated runs with no failure `[MEASURED]`, each a test binary run on its own while other workers loaded the
+machine. Of the TCP transport, 2026-12-21, load average 3–4:
 
 - 60 runs of `tcp::`;
 - 30 runs of `tcp_two_process`;
 - 20 runs of `bench_binary`.
 
-Two bugs were found while these tests were written, and fixed before the first commit:
+Of the RDMA data plane, 2026-12-22: 162 runs of `rdma_mock`, three at a time, one of the three squeezed onto two
+A725 cores. The first runs under that load found the `close` bug of §3.5; the 162 are of the code after it.
+
+Two bugs of the TCP transport were found while its tests were written, and fixed before the first commit:
 
 - A `close` after a lost peer deadlocked on its own lock. The two-process test of a killed peer hung.
 - An `abort` could wait the whole send timeout behind a stuck put. This was found in review; the stuck-put
@@ -479,13 +656,13 @@ Two bugs were found while these tests were written, and fixed before the first c
 
 ## 6. Not done, not verified
 
-- **No verbs data plane.** Nothing registers the exchange window, creates or connects queue pairs, or posts
-  a write. `--transport rdma` says so and exits 2.
-  - The functions are resolved and their structs checked, so the data plane is code, not FFI work.
-  - A natural bootstrap for it is the TCP connection of this transport: the queue pair numbers, rkeys and
-    addresses that ADR-009 exchanges out of band can ride in the hello.
-- **No device to run it on.** Spark A enumerates no ConnectX-7 (§3.3). Soft-RoCE needs root and was not
-  tried. Nothing ran on two Sparks: the `--listen` / `--connect` pair has run on 127.0.0.1 only.
+- **The RDMA data plane has met no adapter.** Spark A enumerates no ConnectX-7 (§3.3), and Soft-RoCE needs root
+  and was not tried. §3.5 lists what the mock adapters cannot show, §3.6 what to run first.
+- **No GPU has touched the window.** Registering it with `cudaHostRegister`, and the prologue and epilogue that
+  read and write it, belong to the CUDA backend. The layout they need is `verbs::window::Layout`; host threads
+  have played their part.
+- **NCCL's GPU-initiated path** (ADR-009's other data plane) is probed for and not written.
+- Nothing ran on two Sparks: the `--listen` / `--connect` pair has run on 127.0.0.1 only.
 - **Unexplained.** Two effects of §4.3–4.4 are measured and not understood:
   - the slow regime of blocking receive above about 128 KiB;
   - the wider tail of polling receive.
