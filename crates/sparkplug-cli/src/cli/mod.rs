@@ -1,0 +1,208 @@
+//! Command-line definitions (API_AND_CLI.md §1–§5): a file for each command, and in [`engine`] the flags
+//! that `serve`, `run` and `bench` share.
+pub mod bench;
+pub mod convert;
+pub mod doctor;
+pub mod engine;
+pub mod run;
+pub mod serve;
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+pub use bench::{BenchArgs, Suite};
+pub use convert::ConvertArgs;
+pub use doctor::DoctorArgs;
+pub use engine::{BackendChoice, EngineArgs, Mlock, PrecaptureArg, Residency};
+pub use run::{ReasoningEffort, RunArgs};
+pub use serve::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
+
+pub const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (git ",
+    env!("SPARKPLUG_GIT_SHA"),
+    "; features: ",
+    env!("SPARKPLUG_FEATURES"),
+    "; abi ",
+    env!("SPARKPLUG_ABI_VERSION"),
+    ")"
+);
+
+#[derive(Debug, Parser)]
+#[command(name = "sparkplug", version, long_version = LONG_VERSION, about = "Single-request inference for NemoChonk-Nano on GB10")]
+pub struct Cli {
+    /// TOML file with the flags that are not typed: `max_context = 65536` under `[serve]` is `serve
+    /// --max-context 65536`. A flag wins over its variable, a variable over the file.
+    #[arg(long, global = true, env = "SPARKPLUG_CONFIG", value_name = "FILE")]
+    pub config: Option<PathBuf>,
+    #[arg(long, global = true, env = "SPARKPLUG_LOG_LEVEL", default_value = "info")]
+    pub log_level: LogLevel,
+    /// Logs go to stderr; stdout is reserved for results.
+    #[arg(long, global = true, env = "SPARKPLUG_LOG_FORMAT", default_value = "text")]
+    pub log_format: LogFormat,
+    #[arg(long, global = true, env = "SPARKPLUG_COLOR", default_value = "auto")]
+    pub color: Color,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Serve the OpenAI-compatible HTTP API.
+    Serve(ServeArgs),
+    /// One answer in the terminal, or with -i a chat.
+    Run(RunArgs),
+    /// Measure the gates of SPEC.md §10.
+    Bench(BenchArgs),
+    /// Convert a checkpoint into a .splug artifact, or verify / inspect one.
+    Convert(ConvertArgs),
+    /// Say what would stop or slow `serve` on this machine, without starting it.
+    ///
+    /// Takes the flags of `serve`. Loads no weights and needs no GPU; the exit code is the one `serve`
+    /// would end with.
+    Doctor(DoctorArgs),
+}
+
+/// How a boolean flag reads its variable: `1`/`0` as well as `true`/`false` (API_AND_CLI.md §1.1),
+/// `yes`/`no` and `on`/`off`. Every boolean with an `env` needs it: clap's own parser for a plain
+/// `bool` knows `true` and `false` alone, and exits 2 on the `1` of an environment file.
+fn boolean() -> clap::builder::BoolishValueParser {
+    clap::builder::BoolishValueParser::new()
+}
+
+/// A byte count with an optional `KiB`, `MiB` or `GiB` suffix.
+pub fn parse_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let (num, mul) =
+        [("GiB", 1u64 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)].iter().find_map(|(suf, m)| s.strip_suffix(suf).map(|n| (n.trim(), *m))).unwrap_or((s, 1));
+    let n: u64 = num.parse().map_err(|_| format!("{s:?} is not a size (bytes, or KiB / MiB / GiB)"))?;
+    n.checked_mul(mul).ok_or_else(|| format!("{s:?} overflows"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::engine::ProfileChoice;
+    use super::*;
+
+    #[test]
+    fn sizes_accept_binary_suffixes() {
+        assert_eq!(parse_size("4GiB"), Ok(4_294_967_296));
+        assert_eq!(parse_size("32MiB"), Ok(33_554_432));
+        assert_eq!(parse_size("7 KiB"), Ok(7_168));
+        assert_eq!(parse_size("1234"), Ok(1234));
+        assert!(parse_size("4GB").is_err());
+    }
+
+    #[test]
+    fn clap_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    /// The flags of every subcommand, and the global ones, with the variable each reads.
+    fn flags_with_variables() -> Vec<(String, clap::Arg)> {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let args = cli.get_arguments().chain(cli.get_subcommands().flat_map(|c| c.get_arguments()));
+        args.filter_map(|a| Some((a.get_env()?.to_str().unwrap().to_string(), a.clone()))).collect()
+    }
+
+    /// Booleans take `1`/`0` and `true`/`false` from their variable (API_AND_CLI.md §1.1): units and
+    /// environment files write `1`, which clap's parser for a plain `bool` refuses. The list is
+    /// clap's own, so a flag added without the parser fails here.
+    #[test]
+    fn every_boolean_variable_takes_1_0_true_and_false() {
+        use clap::{Arg, ArgAction};
+        let mut booleans = std::collections::BTreeSet::new();
+        for (name, flag) in flags_with_variables().into_iter().filter(|(_, a)| matches!(a.get_action(), ArgAction::SetTrue | ArgAction::SetFalse)) {
+            // The flag's own parser behind an option that takes a value, which is how clap reads a variable.
+            let option = Arg::new("v").long("v").action(ArgAction::Set).value_parser(flag.get_value_parser().clone());
+            let read = |text: &str| clap::Command::new("probe").arg(option.clone()).try_get_matches_from(["probe", "--v", text]);
+            for (text, want) in [("1", true), ("0", false), ("true", true), ("false", false)] {
+                let got = read(text).unwrap_or_else(|e| panic!("{name}={text}: {e}"));
+                assert_eq!(got.get_one::<bool>("v"), Some(&want), "{name}={text}");
+            }
+            assert!(read("maybe").is_err(), "{name}: a value that is neither is an error, not a guess");
+            booleans.insert(name);
+        }
+        for name in ["SPARKPLUG_WARMUP", "SPARKPLUG_STRICT_REQUESTS", "SPARKPLUG_NO_TELEMETRY", "SPARKPLUG_NO_DUAL_STREAM"] {
+            assert!(booleans.contains(name), "{name} is not among {booleans:?}");
+        }
+    }
+
+    /// Every long flag of `serve` has its variable, `--some-flag` as `SPARKPLUG_SOME_FLAG`: the unit,
+    /// its environment example and API_AND_CLI.md §1.1 all promise it.
+    #[test]
+    fn every_flag_of_serve_reads_the_variable_named_after_it() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let serve = cli.find_subcommand("serve").unwrap();
+        for flag in serve.get_arguments().chain(cli.get_arguments()) {
+            let Some(long) = flag.get_long() else { continue };
+            let want = format!("SPARKPLUG_{}", long.replace('-', "_").to_uppercase());
+            assert_eq!(flag.get_env().and_then(|e| e.to_str()), Some(want.as_str()), "--{long}");
+        }
+    }
+
+    fn engine_args(argv: &[&str]) -> EngineArgs {
+        use clap::Parser;
+        match Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}")).command {
+            Command::Serve(a) => a.engine,
+            Command::Run(a) => a.engine,
+            Command::Bench(a) => a.engine,
+            Command::Convert(_) => panic!("convert has no engine flags"),
+            Command::Doctor(a) => a.serve.engine,
+        }
+    }
+
+    #[test]
+    fn profile_is_an_engine_flag_of_run_serve_and_bench() {
+        use sparkplug_core::RuntimeProfile;
+        let commands: [&[&str]; 3] =
+            [&["sparkplug", "run", "m.splug", "-p", "x"], &["sparkplug", "serve", "m.splug"], &["sparkplug", "bench", "m.splug", "--suite", "decode"]];
+        for base in commands {
+            assert_eq!(engine_args(base).runtime_profile, ProfileChoice::Auto, "{base:?}: auto is the default");
+            for (value, want) in [("auto", RuntimeProfile::Auto), ("moe", RuntimeProfile::Moe), ("dense", RuntimeProfile::Dense)] {
+                let argv: Vec<&str> = base.iter().copied().chain(["--profile", value]).collect();
+                let got = engine_args(&argv).runtime_profile;
+                assert_eq!((RuntimeProfile::from(got), got.name()), (want, value), "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn profile_values_are_closed_and_the_flag_is_not_a_prefix_match() {
+        use clap::Parser;
+        let bad = Cli::try_parse_from(["sparkplug", "run", "m.splug", "-p", "x", "--profile", "sparse"]).unwrap_err();
+        assert_eq!(bad.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(bad.exit_code(), 2);
+        // `--profile` is the runtime profile only: no other flag is reached through it by abbreviation
+        // (the kernel profiler keeps its own spelling, `--profile-kernels`), and convert has no profile.
+        let unknown = Cli::try_parse_from(["sparkplug", "run", "m.splug", "-p", "x", "--prof", "moe"]).unwrap_err();
+        assert_eq!(unknown.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert!(Cli::try_parse_from(["sparkplug", "convert", "--inspect", "m.splug", "--profile", "moe"]).is_err());
+    }
+}

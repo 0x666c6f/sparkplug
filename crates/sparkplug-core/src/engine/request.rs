@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use smallvec::SmallVec;
 
-use super::constraint::Constraint;
+use crate::constraint::Constraint;
 use crate::error::EngineError;
 use crate::ids::{RequestId, TokenId};
 use crate::sampler::SamplingParams;
@@ -81,6 +81,10 @@ pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub cached_tokens: u32,
+    /// How many tokens of the request's `prediction` the text took, and how many it did not. The engine does
+    /// not count them yet: both are 0, and the server says nothing of them.
+    pub accepted_prediction_tokens: u32,
+    pub rejected_prediction_tokens: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

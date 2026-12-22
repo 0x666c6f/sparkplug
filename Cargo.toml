@@ -34,6 +34,7 @@ sparkplug-cuda = { path = "crates/sparkplug-cuda" }
 sparkplug-models = { path = "crates/sparkplug-models" }
 sparkplug-server = { path = "crates/sparkplug-server" }
 sparkplug-spec = { path = "crates/sparkplug-spec" }
+sparkplug-grammar = { path = "crates/sparkplug-grammar" }
 sparkplug-mxfp4s2 = { path = "crates/sparkplug-mxfp4s2" }
 sparkplug-eagle3 = { path = "crates/sparkplug-eagle3" }
 sparkplug-ssd-cache = { path = "crates/sparkplug-ssd-cache" }

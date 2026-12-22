@@ -516,8 +516,8 @@ was added.
 | | Knows | Where |
 |---|---|---|
 | The crate | JSON, schemas, the parts of an answer, the vocabulary | `crates/sparkplug-grammar` |
-| The engine | that a request may bring a `Constraint`, which says what may come. Nothing of JSON | `sparkplug-core`, `engine/constraint.rs`, on `feat/w6-engine-scheduler` |
-| The server | the chat format, the fields of a request, and what to answer if a schema cannot be kept | `sparkplug-server`, `response_format.rs`: patch 1 of §7.4 |
+| The engine | that a request may bring a `Constraint`, which says what may come. Nothing of JSON | `sparkplug-core`, `constraint.rs` |
+| The server | the chat format, the fields of a request, and what to answer if a schema cannot be kept | `sparkplug-server`, `response_format.rs`: so far it takes no format but text, the rest is patch 1 of §7.4 |
 
 **Which token comes** is settled in [ADR-015](ADRs/ADR-015-sampling-under-a-grammar.md): the one sampled as
 without a grammar, if it is allowed, and else a second draw among the allowed ones.
@@ -534,7 +534,8 @@ pub trait Constraint: Send + Sync + std::fmt::Debug {
 }
 ```
 
-A request has it in `GenerateRequest::constraint`. An `AnswerSession` does what it asks for, in a line each:
+A request has it in `GenerateRequest::constraint`. With the crate's feature `engine` an `AnswerSession` is one, and
+so is a `SpecGrammarSession`. It does what is asked for in a line each:
 
 | `Constraint` | Asked for | `AnswerSession` |
 |---|---|---|

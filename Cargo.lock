@@ -891,6 +891,7 @@ dependencies = [
  "serde_json",
  "sparkplug-core",
  "sparkplug-format",
+ "sparkplug-grammar",
  "sparkplug-spec",
  "tempfile",
 ]
@@ -943,6 +944,7 @@ dependencies = [
  "socket2",
  "sparkplug-core",
  "sparkplug-format",
+ "sparkplug-grammar",
  "sparkplug-models",
  "tempfile",
  "tokio",

@@ -12,6 +12,8 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 sparkplug-format = { workspace = true }
+# Its sessions as the engine's constraints (tests/constraint_grammar.rs).
+sparkplug-grammar = { workspace = true, features = ["engine"] }
 # The lookup drafter as the engine's host drafter (tests/lookup.rs).
 sparkplug-spec = { workspace = true, features = ["engine"] }
 tempfile = { workspace = true }
