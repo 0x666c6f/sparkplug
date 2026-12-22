@@ -36,50 +36,21 @@
  * and K = 0 emit the same tokens (G-X1). An expert two rows of the window share is streamed once
  * per route. Its sums run in another order than the template's, so an MXFP4 row is not the
  * template's bit for bit.
+ *
+ * A step program of more rows (the windows of several slots) takes the kernels of k06_batch.cu for
+ * W25: they stream an expert once for up to eight routes and give every route the bits of the line
+ * kernel. MXFP4 stays with the line kernel at any number of rows.
  */
-#include "common.cuh"
-
-#ifndef SPK_L2HINT_K06
-#define SPK_L2HINT_K06 2 /* spk_ld_weight: k_expert_line's code and scale lines (common.cuh); G-L2, M2_NOTES.md §9 */
-#endif
-#define K06_LDW(ptr) spk_ld_weight<SPK_L2HINT_K06>(ptr)
+#include "k06_experts.cuh"
 
 namespace {
 
-enum { X_W25 = 0, X_MXFP4 = 1 };
-
-constexpr uint32_t kAbsent = 0x7FC5A17Eu; /* a NaN payload no computation produces */
 constexpr uint32_t kLineRows = 4;         /* rows of a prefill window `k_expert_line` takes */
-constexpr uint32_t kStepRows = 32;        /* rows of a step program, all of which it takes: SPK_MAX_ENTRIES windows of 1 + K */
+constexpr uint32_t kStepRows = 32;        /* rows of a step program, all of which it or k06_batch.cu takes: SPK_MAX_ENTRIES windows of 1 + K */
 constexpr uint32_t kDraftRows = SPK_MAX_ENTRIES; /* the same for the drafter (K08), whose step programs have a row per entry */
 constexpr uint32_t kLineAhead = 1;        /* pairs of code lines a warp of `k_expert_line` has in flight (2: no gain) */
 constexpr uint32_t kScaleLines = 4;       /* scale lines of a warp's rows, at most */
 constexpr uint32_t kLineShare = 3;        /* routes of one expert a W1 item of a window takes */
-
-struct ExpP {
-  const uint8_t* rec;      /* expert records */
-  uint64_t stride;         /* bytes per record */
-  uint64_t off_codes, off_scales; /* this stage's matrix inside a record */
-  const uint16_t* x;       /* FP16 input rows: a [rows, K] (W1) or h [rows·top_k, K] (W2) */
-  /* The Groups record's arrays, resolved by the launcher (see the note on spk_groups_view). */
-  const int32_t* g_size;
-  const int32_t* g_expert;
-  const int32_t* g_count;
-  const int32_t* g_token;
-  const int32_t* g_slot;
-  const float* g_weight;
-  uint16_t* h;             /* FP16 [rows·top_k, n_mid] */
-  float* y;                /* f32 [rows·top_k, k_lat] */
-  uint64_t wht_mask;
-  float clamp;
-  uint32_t n, k;           /* this stage's matrix: output rows, input columns */
-  uint32_t k_lat;          /* row length of y */
-  uint32_t rows, top_k;
-  uint32_t slots;          /* capacity of the record's route arrays */
-  uint32_t n_experts, maxg;
-};
-
-__device__ __forceinline__ uint32_t w25_pair(uint32_t two_codes) { return __byte_perm(0xB73FBE0Bu, 0x3E0B373Fu, two_codes * 0x22u + 0x1010u); }
 
 __device__ __forceinline__ float e2m1_value(uint32_t c) {
   const uint32_t m = c & 7u;
@@ -610,8 +581,15 @@ __device__ __forceinline__ float warp_sum(float v) {
  * decoded once for all of them; every route has its own activations, MMAs and sums, in the order a
  * route alone has them, so each comes out bit for bit as it does alone. STAGE 2: an item is 16
  * rows of W2 (a warp takes 4) for one route: its activations are 8 KB a route, and staging several
- * would cost the stage its occupancy. A persistent grid pulls (routes, item) pairs. Shared, 4-byte
- * words: xs[EP][P][k/(2P)] | rs[EP][OUT] | red[EP][OUT] | slots[EP] | pre[2·(maxg + 1)].
+ * would cost the stage its occupancy.
+ *
+ * A persistent grid takes the items from the stage's queue, a counter in device memory. Beside the
+ * mixer's kernels on the other lane a block may get its place late; with the items dealt out
+ * beforehand (item = block + round · blocks) it still had its whole share to do when the others had
+ * left. Thread 0 takes the next item while the block finishes the one before. The stages run in
+ * turn, and block 0 of each sets the other's counter back to zero. Which block runs an item changes
+ * no bit of it. Shared, 4-byte words:
+ * xs[EP][P][k/(2P)] | rs[EP][OUT] | red[EP][OUT] | slots[EP] | take | pre[2·(maxg + 1)].
  *
  * The launcher checks what this relies on: records, their four parts and the tensor itself are
  * line-aligned, a row has at least eight groups, and a warp's rows end on a scale line and take at
@@ -631,7 +609,8 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
   float* rs = (float*)(xs + EP * PW * kw);
   float* red = rs + EP * OUT;
   uint32_t* slots = (uint32_t*)(red + EP * OUT);
-  uint32_t* pre = slots + EP;
+  uint32_t* take = slots + EP; /* the block's next item */
+  uint32_t* pre = take + 1;
   const uint32_t size = min((uint32_t)max(p.g_size[0], 0), p.maxg);
   const uint32_t subs = p.n / OUT;
 
@@ -647,6 +626,13 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
     }
     pre[2u * size] = items;
     pre[2u * size + 1u] = entries;
+    /* Blocks for as few rounds as the grid allows, every round as wide as the others: a last round
+     * of a few blocks does not fill the memory system (M1_NOTES.md §5.2), and each block stages
+     * activations of its own. Every block of the grid at work: 0.8% fewer tokens a second at c1. */
+    const uint32_t rounds = (items + gridDim.x - 1u) / gridDim.x;
+    const uint32_t active = rounds ? (items + rounds - 1u) / rounds : 0u;
+    if (blockIdx.x == 0u) *p.other = 0u;
+    take[0] = blockIdx.x < active ? atomicAdd(p.next, 1u) : 0xFFFFFFFFu;
   }
   if (STAGE == 1 && blockIdx.x == 0) {
     for (uint32_t i = tid; i < p.rows * p.top_k; i += 128u) ((uint32_t*)p.y)[(uint64_t)i * p.k_lat] = kAbsent;
@@ -657,15 +643,9 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
   const bool diag = tq == (q >> 1);
   const uint32_t nl = RW * p.k / (32u * WC); /* code lines of a warp's RW rows */
   const uint32_t lg = RG * G / 8u;           /* code lines of RG rows */
-  /* The items in as few rounds as the grid allows, and every round as wide as the others. With a
-   * stride of the grid the last round is whatever is left, and a few blocks streaming alone do
-   * not fill the memory system (M1_NOTES.md §5.2): three rows of eight routes took 225 µs with a
-   * last round of 192 of 480 blocks in W2, and take 211 µs as three rounds of 384. */
-  const uint32_t rounds = (total + gridDim.x - 1u) / gridDim.x;
-  const uint32_t active = rounds ? (total + rounds - 1u) / rounds : 0u;
-  if (blockIdx.x >= active) return;
 
-  for (uint32_t item = blockIdx.x; item < total; item += active) {
+  for (uint32_t item = take[0]; item < total; item = take[0]) {
+    uint32_t nx = 0u; /* thread 0: the item after this one */
     uint32_t gi = 0, hi = size; /* pre[2·gi] ≤ item < pre[2·hi] */
     while (hi - gi > 1u) {
       const uint32_t mid = (gi + hi) / 2u;
@@ -679,18 +659,22 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
     const uint32_t ent0 = pre[2u * gi + 1u] + local / subs * EP;
     const uint32_t n_ent = min(EP, pre[2u * gi + 3u] - ent0);
     const uint32_t e = (uint32_t)p.g_expert[gi];
-    if (e >= p.n_experts) continue;
     /* The item's routes, in their order in the group; a route out of range is left out, as it
      * was when every route was an item. */
     uint32_t live = 0u;
 #pragma unroll
     for (uint32_t j = 0; j < EP; j++) {
-      if (j < n_ent) {
+      if (j < n_ent && e < p.n_experts) {
         const uint32_t t = (uint32_t)p.g_token[ent0 + j], s = (uint32_t)p.g_slot[ent0 + j];
         if (t < p.rows && s < p.top_k) live |= 1u << j;
       }
     }
-    if (!live) continue;
+    if (!live) {
+      __syncthreads();
+      if (tid == 0) take[0] = atomicAdd(p.next, 1u);
+      __syncthreads();
+      continue;
+    }
     const uint8_t* rec = p.rec + (uint64_t)e * p.stride;
     const uint32_t r_a = sub * OUT + warp * RW;
     const uint32_t* cl = (const uint32_t*)(rec + p.off_codes + (uint64_t)r_a * (p.k / (W25 ? 4u : 2u)));
@@ -755,11 +739,7 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
 #pragma unroll
       for (uint32_t u = 0; u < NM; u++) {
         if (W25) {
-          const uint32_t s0 = w0 >> (2u * u), s1 = w1 >> (2u * u);
-          a[u][0] = w25_pair(s0 & 0x0303u);
-          a[u][1] = w25_pair(s1 & 0x0303u);
-          a[u][2] = w25_pair((s0 >> 16) & 0x0303u);
-          a[u][3] = w25_pair((s1 >> 16) & 0x0303u);
+          w25_fragment(a[u], w0, w1, u);
         } else {
           a[u][0] = fp4_pair((w0 >> (16u * u)) & 255u);
           a[u][1] = fp4_pair((w1 >> (16u * u)) & 255u);
@@ -832,6 +812,7 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
         row0 += RG;
       }
     }
+    if (tid == 0) nx = atomicAdd(p.next, 1u); /* on its way during the epilogue */
     __syncthreads();
     if (STAGE == 1) {
       for (uint32_t i = tid; i < EP * OUT; i += 128u) {
@@ -857,6 +838,7 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
     } else if (tid < OUT) {
       p.y[(uint64_t)slots[0] * p.n + sub * OUT + tid] = rs[tid] * p.g_weight[ent0] * 4.0f;
     }
+    if (tid == 0) take[0] = nx;
     __syncthreads();
   }
 }
@@ -926,9 +908,9 @@ template <int FMT, int STAGE, uint32_t EP, uint32_t RG>
 SpkStatus launch_line_ep(SpkRt* rt, const ExpP& p) {
   constexpr uint32_t OUT = STAGE == 1 ? 64u : 16u;
   const uint64_t worst = (uint64_t)p.rows * p.top_k * (p.n / OUT);
-  const uint32_t smem = 4u * (EP * (p.k / 2u + 2u * OUT) + EP + 2u * (p.maxg + 1u));
-  /* One item per block when the device holds them, and no more blocks than it holds at once:
-   * a block placed only when another has left takes its rounds after everyone else's. */
+  const uint32_t smem = 4u * (EP * (p.k / 2u + 2u * OUT) + EP + 1u + 2u * (p.maxg + 1u));
+  /* One item per block when the device holds them, and no more blocks than it holds at once: a
+   * block placed only when another has left comes when the queue is all but empty. */
   int per_sm = 0;
   SPK_CUDA(rt, cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_expert_line<FMT, STAGE, EP, RG>, 128, smem));
   const uint32_t cap = (uint32_t)rt->sm_count * (uint32_t)(per_sm > 0 ? per_sm : 1);
@@ -974,9 +956,9 @@ struct XgPlan {
 
 /* What the cp.async staging of `k_expert_gemm` relies on: 16-byte code pieces and 4-byte scale
  * pairs (both stages' K a multiple of 128), with records and their code and scale parts aligned. */
-bool xg_fits(uintptr_t dev, uint64_t record, const uint64_t so[4], uint32_t nm, uint32_t kl, uint32_t maxg) {
-  return nm % 128u == 0 && kl % 128u == 0 && dev % 16u == 0 && record % 16u == 0 && so[0] % 16u == 0 && so[2] % 16u == 0 && so[1] % 4u == 0 &&
-         so[3] % 4u == 0 && XgPlan<1>::smem(maxg) <= kXgSmemLimit && XgPlan<2>::smem(maxg) <= kXgSmemLimit;
+bool xg_fits(const ExpP& w1, const ExpP& w2) {
+  return w1.n % 128u == 0 && w1.k % 128u == 0 && ((uintptr_t)w1.rec | w1.stride | w1.off_codes | w2.off_codes) % 16u == 0 &&
+         (w1.off_scales | w2.off_scales) % 4u == 0 && XgPlan<1>::smem(w1.maxg) <= kXgSmemLimit && XgPlan<2>::smem(w1.maxg) <= kXgSmemLimit;
 }
 
 template <int STAGE>
@@ -999,74 +981,37 @@ SpkStatus launch_gemm(SpkRt* rt, const ExpP& p) {
  * line-aligned parts, at least eight groups a row, and a warp's rows ending on a scale line (32
  * words: 64 W25 scales, 128 MXFP4 ones). */
 template <int FMT>
-static bool lines_fit(uintptr_t dev, uint64_t record, const uint64_t* so, uint32_t nm, uint32_t kl) {
-  if ((dev | record | so[1] | so[2] | so[3]) & 127u) return false;
+static bool lines_fit(const ExpP& w1, const ExpP& w2) {
+  if (((uintptr_t)w1.rec | w1.stride | w1.off_scales | w2.off_codes | w2.off_scales) & 127u) return false;
   const uint32_t gc = FMT == X_W25 ? 64u : 32u, per_line = FMT == X_W25 ? 64u : 128u;
-  const uint32_t g1 = kl / gc, g2 = nm / gc;
+  const uint32_t g1 = w1.k / gc, g2 = w2.k / gc;
   return g1 >= 8u && (16u * g1) % per_line == 0 && 16u * g1 <= kScaleLines * per_line && g2 >= 8u && (4u * g2) % per_line == 0 && 4u * g2 <= kScaleLines * per_line;
 }
 
 template <int FMT>
 SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, uint32_t line_rows) {
-  const SpkWeight& w = a->experts;
-  const uint32_t nm = w.n, kl = w.k;
-  SPK_REQUIRE(rt, w.format == (FMT == X_W25 ? (uint32_t)SPK_FMT_W25Q2 : (uint32_t)SPK_FMT_MXFP4), "%s: expert format %u", what, w.format);
-  SPK_REQUIRE(rt, w.dev && a->a && a->groups && a->rows > 0 && a->top_k > 0 && a->top_k <= 32u, "%s: null experts, input or groups, or an empty window", what);
-  const uint32_t grp = FMT == X_W25 ? 64u : 32u;
-  SPK_REQUIRE(rt, nm > 0 && kl > 0 && nm % grp == 0 && kl % grp == 0, "%s: expert geometry [%u, %u] is not a multiple of %u", what, nm, kl, grp);
-  uint64_t so[4], record;
-  if (FMT == X_W25) {
-    const uint64_t w1 = (uint64_t)nm * kl / 4u, s1 = (uint64_t)nm * (kl / 64u) * 2u, s2 = (uint64_t)kl * (nm / 64u) * 2u;
-    so[0] = 0, so[1] = w1, so[2] = w1 + s1, so[3] = w1 + s1 + w1, record = w1 + s1 + w1 + s2;
-  } else {
-    const uint64_t w1 = (uint64_t)nm * kl / 2u, s1 = (uint64_t)nm * (kl / 32u), s2 = (uint64_t)kl * (nm / 32u);
-    so[0] = 0, so[1] = w1, so[2] = w1 + s1, so[3] = w1 + s1 + w1, record = w1 + s1 + w1 + s2;
-  }
-  SPK_REQUIRE(rt, w.stride_bytes == record && w.bytes % record == 0, "%s: expert record size does not match the geometry", what);
-  if (((uintptr_t)w.dev | record | so[1] | so[2] | so[3]) & 3u) return spk_fail(rt, SPK_E_UNSUPPORTED, "%s: expert records are not 4-byte aligned", what);
-  SPK_REQUIRE(rt, a->h && a->y, "%s: the CUDA expert kernels need the h and y scratch buffers", what);
-  const bool norm = (a->flags & 1u) == 0;
-  SPK_REQUIRE(rt, !norm || (a->out && a->latent_norm_weight), "%s: null output or norm weight", what);
-  SPK_REQUIRE(rt, kl <= 8192u, "%s: latent width %u exceeds the reduction's shared memory", what, kl);
-
-  ExpP p;
-  p.rec = (const uint8_t*)w.dev;
-  p.stride = record;
-  const SpkGroupsView gv = spk_groups_view(a->groups, (uint32_t)(w.bytes / record), a->rows, a->top_k);
-  p.g_size = gv.size;
-  p.g_expert = gv.expert;
-  p.g_count = gv.count;
-  p.g_token = gv.token;
-  p.g_slot = gv.slot;
-  p.g_weight = gv.weight;
-  p.slots = gv.slots;
-  p.h = (uint16_t*)a->h;
-  p.y = (float*)a->y;
-  p.wht_mask = w.aux;
-  p.clamp = a->clamp == 0.0f ? 16.0f : a->clamp;
-  p.k_lat = kl;
-  p.rows = a->rows;
-  p.top_k = a->top_k;
-  p.n_experts = (uint32_t)(w.bytes / record);
-  p.maxg = p.n_experts < a->rows * a->top_k ? p.n_experts : a->rows * a->top_k;
-
-  ExpP p1 = p, p2 = p;
-  p1.n = nm, p1.k = kl, p1.off_codes = so[0], p1.off_scales = so[1], p1.x = (const uint16_t*)a->a;
-  p2.n = kl, p2.k = nm, p2.off_codes = so[2], p2.off_scales = so[3], p2.x = (const uint16_t*)a->h;
-  if (a->rows <= line_rows && lines_fit<FMT>((uintptr_t)w.dev, record, so, nm, kl)) {
-    SPK_TRY((launch_line<FMT, 1>(rt, p1)));
-    SPK_TRY((launch_line<FMT, 2>(rt, p2)));
+  ExpP p1, p2;
+  SPK_TRY(expert_stages<FMT>(rt, a, what, p1, p2));
+  if (a->rows <= line_rows && lines_fit<FMT>(p1, p2)) {
+    /* A call of kLineRows is a prefill's (K07), which has kernels of its own for more rows. */
+    const bool batch = line_rows > kLineRows && spk_expert_batch_takes(a);
+    SpkStatus s = batch ? spk_expert_batch(rt, a) : launch_line<FMT, 1>(rt, p1);
+    if (!batch && s == SPK_OK) s = launch_line<FMT, 2>(rt, p2);
+    if (s != SPK_OK) { /* W1's queue is W2's to set back; a capture that failed never runs */
+      if (!rt->capturing) (void)cudaMemsetAsync(p1.next, 0, 2u * SPK_EXPERT_NEXT_BYTES, spk_stream(rt));
+      return s;
+    }
   } else if (a->rows <= 8u) {
     SPK_TRY((launch_stage<FMT, 1, 1>(rt, p1, what)));
     SPK_TRY((launch_stage<FMT, 2, 1>(rt, p2, what)));
-  } else if (FMT == X_W25 && xg_fits((uintptr_t)w.dev, record, so, nm, kl, p.maxg)) {
+  } else if (FMT == X_W25 && xg_fits(p1, p2)) {
     SPK_TRY(launch_gemm<1>(rt, p1));
     SPK_TRY(launch_gemm<2>(rt, p2));
   } else {
     SPK_TRY((launch_stage<FMT, 1, 4>(rt, p1, what)));
     SPK_TRY((launch_stage<FMT, 2, 4>(rt, p2, what)));
   }
-  return spk_expert_reduce_launch(rt, a, kl);
+  return spk_expert_reduce_launch(rt, a, p1.k);
 }
 
 }  // namespace

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::http::{Endpoint, HttpError};
+use crate::k::K;
 
 /// What kind of server answered, as far as `/v1/models` tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,28 @@ pub struct Target {
     pub entry: Value,
     /// How long one request may stay silent.
     pub timeout: Duration,
+}
+
+/// The fields of a chat request that the runners fill in or have a flag for, and that flag:
+/// `--extra-body` may not name them, or a run would measure something else than its report says.
+pub const PROTOCOL_FIELDS: [(&str, &str); 9] = [
+    ("model", "--model"),
+    ("messages", "the protocol's prompts"),
+    ("max_tokens", "--max-tokens"),
+    ("max_completion_tokens", "--max-tokens"),
+    ("temperature", "--temperatures"),
+    ("seed", "--seeds"),
+    ("stream", "the runner"),
+    ("stream_options", "the runner"),
+    ("ignore_eos", "--no-ignore-eos"),
+];
+
+/// Refuses an `--extra-body` that names a field of the protocol.
+pub fn check_extra_body(extra: &Map<String, Value>) -> Result<(), String> {
+    match PROTOCOL_FIELDS.iter().find(|(field, _)| extra.contains_key(*field)) {
+        Some((field, setter)) => Err(format!("`{field}` is part of the protocol, set by {setter}, not by extra fields")),
+        None => Ok(()),
+    }
 }
 
 /// One non-streaming chat completion.
@@ -83,9 +106,29 @@ impl Target {
         Ok(Target { ep, model, kind, entry, timeout })
     }
 
-    /// The K a sparkplug server runs (`x_sparkplug.mtp_k`); `None` for any other server.
-    pub fn mtp_k(&self) -> Option<u64> {
-        self.entry["x_sparkplug"]["mtp_k"].as_u64()
+    /// The K a sparkplug server runs a request at that names none (`x_sparkplug.mtp_k`); `None` for
+    /// any other server.
+    pub fn mtp_k(&self) -> Option<K> {
+        K::from_json(&self.entry["x_sparkplug"]["mtp_k"])
+    }
+
+    /// Whether requests can be run at each of `ks`: a K is a field of sparkplug's, and the engine's
+    /// choice is there only on a server that makes one.
+    pub fn takes(&self, ks: &[K]) -> Result<(), String> {
+        if ks.is_empty() {
+            return Ok(());
+        }
+        if self.kind != ServerKind::Sparkplug {
+            return Err(format!("only a sparkplug server takes a K from a request, and this one is {}", self.kind.name()));
+        }
+        match self.mtp_k() {
+            Some(K::Auto) => Ok(()),
+            own if ks.contains(&K::Auto) => {
+                let own = own.map_or("does not say which K it runs".into(), |k| format!("runs K = {k}"));
+                Err(format!("auto is the engine's own choice, and this server {own} when a request names none (x_sparkplug.mtp_k)"))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The Prometheus exposition, if the server has one.
@@ -101,20 +144,21 @@ impl Target {
             "model": self.model,
             "server": self.kind.name(),
             "max_model_len": self.entry["max_model_len"],
-            "mtp_k": self.mtp_k(),
+            "mtp_k": self.mtp_k().map(K::json),
             "x_sparkplug": self.entry["x_sparkplug"],
             "build_info": build,
         })
     }
 
-    /// A chat request with the model filled in and `extra` merged over it at the top level.
+    /// A chat request: `extra` at the top level, under the model and the runner's own `fields`,
+    /// which nothing in `extra` replaces.
     pub fn body(&self, fields: Value, extra: &Map<String, Value>) -> Value {
-        let mut b = json!({"model": self.model});
-        if let (Some(o), Value::Object(f)) = (b.as_object_mut(), fields) {
-            o.extend(f);
-            o.extend(extra.clone());
+        let mut b = extra.clone();
+        b.insert("model".into(), json!(self.model));
+        if let Value::Object(f) = fields {
+            b.extend(f);
         }
-        b
+        Value::Object(b)
     }
 
     /// One non-streaming chat completion; any status but 200 is an error carrying the body.
@@ -201,13 +245,47 @@ pub fn label<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
     v.find('"').map(|end| &v[..end])
 }
 
-/// MTP counters, `(accepted, drafted)` draft tokens since the server started: vLLM's
-/// `vllm:spec_decode_num_{accepted,draft}_tokens_total` (the study's source) or sparkplug's
-/// `sparkplug_mtp_{accepted,drafted}_total`, summed over their labels.
-pub fn spec_counters(text: &str) -> Option<(f64, f64)> {
-    let pair = |a: &str, d: &str| Some((sum_samples(text, a)?, sum_samples(text, d)?));
-    pair("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_num_draft_tokens_total")
-        .or_else(|| pair("sparkplug_mtp_accepted_total", "sparkplug_mtp_drafted_total"))
+/// Draft tokens over a span of a server's life: since it started, or between two scrapes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpecCounters {
+    pub accepted: f64,
+    pub drafted: f64,
+    /// The steps the drafts were verified in, when the server counts them.
+    pub steps: Option<f64>,
+}
+
+impl SpecCounters {
+    pub fn since(self, before: SpecCounters) -> SpecCounters {
+        let steps = self.steps.zip(before.steps).map(|(a, b)| a - b);
+        SpecCounters { accepted: self.accepted - before.accepted, drafted: self.drafted - before.drafted, steps }
+    }
+
+    pub fn plus(self, o: SpecCounters) -> SpecCounters {
+        SpecCounters { accepted: self.accepted + o.accepted, drafted: self.drafted + o.drafted, steps: self.steps.zip(o.steps).map(|(a, b)| a + b) }
+    }
+
+    pub fn acceptance(self) -> Option<f64> {
+        (self.drafted > 0.0).then(|| self.accepted / self.drafted)
+    }
+
+    /// The K that ran, as a mean over the steps: 2 at K = 2, a little less where a stream's last
+    /// steps had no use for two drafts.
+    pub fn drafts_per_step(self) -> Option<f64> {
+        self.steps.filter(|s| *s > 0.0).map(|s| self.drafted / s)
+    }
+
+    pub fn json(self) -> Value {
+        json!({"accepted": self.accepted, "drafted": self.drafted, "steps": self.steps, "acceptance": self.acceptance(), "drafts_per_step": self.drafts_per_step()})
+    }
+}
+
+/// The draft counters since the server started, summed over their labels: vLLM's
+/// `vllm:spec_decode_num_{accepted_tokens,draft_tokens,drafts}_total` (the study's source) or
+/// sparkplug's `sparkplug_mtp_{accepted,drafted}_total` and the count of its decode steps.
+pub fn spec_counters(text: &str) -> Option<SpecCounters> {
+    let read = |a: &str, d: &str, s: &str| Some(SpecCounters { accepted: sum_samples(text, a)?, drafted: sum_samples(text, d)?, steps: sum_samples(text, s) });
+    read("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_num_draft_tokens_total", "vllm:spec_decode_num_drafts_total")
+        .or_else(|| read("sparkplug_mtp_accepted_total", "sparkplug_mtp_drafted_total", "sparkplug_decode_step_seconds_count"))
 }
 
 /// sparkplug's finished requests by mode tag (`lossless_k0`, `speculative`, `lossy`).
@@ -233,10 +311,10 @@ pub fn delta_has_text(delta: &Value) -> bool {
         || delta["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
 }
 
-/// Characters of generated text in a delta.
-pub fn delta_chars(delta: &Value) -> usize {
-    ["content", "reasoning_content"].iter().map(|k| delta[*k].as_str().map_or(0, |s| s.chars().count())).sum::<usize>()
-        + if delta["reasoning_content"].is_string() { 0 } else { delta["reasoning"].as_str().map_or(0, |s| s.chars().count()) }
+/// The generated text of a delta: its reasoning, under whichever name (some servers send both), and its content.
+pub fn delta_text(delta: &Value) -> (&str, &str) {
+    let reasoning = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()).or(delta["reasoning"].as_str());
+    (reasoning.unwrap_or_default(), delta["content"].as_str().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -247,24 +325,40 @@ mod tests {
         # TYPE vllm:spec_decode_num_accepted_tokens_total counter\n\
         vllm:spec_decode_num_accepted_tokens_total{engine=\"0\",model_name=\"spark\"} 465.0\n\
         vllm:spec_decode_num_accepted_tokens_total_created{engine=\"0\"} 1.7e9\n\
+        vllm:spec_decode_num_drafts_total{engine=\"0\",model_name=\"spark\"} 500.0\n\
         vllm:spec_decode_num_draft_tokens_total{engine=\"0\",model_name=\"spark\"} 1000.0\n";
 
     const SPARKPLUG: &str =
-        "sparkplug_build_info{version=\"0.1.0\",git_sha=\"31ab06254fc4\",arch=\"nemochonk-nano\",recipe=\"w25-int4-mxfp8\",artifact_uuid=\"ab12\"} 1\n\
-        sparkplug_mtp_drafted_total{pos=\"0\"} 600\nsparkplug_mtp_drafted_total{pos=\"1\"} 600\n\
-        sparkplug_mtp_accepted_total{pos=\"0\"} 390\nsparkplug_mtp_accepted_total{pos=\"1\"} 242\n\
+        "sparkplug_build_info{version=\"0.1.0\",git_sha=\"31ab06254fc4\",arch=\"nemochonk_nano\",recipe=\"w25-int4-mxfp8\",artifact_uuid=\"ab12\"} 1\n\
+        sparkplug_decode_step_seconds_bucket{le=\"+Inf\"} 604\nsparkplug_decode_step_seconds_sum 12.1\nsparkplug_decode_step_seconds_count 604\n\
+        sparkplug_mtp_drafted_total{position=\"0\"} 602\nsparkplug_mtp_drafted_total{position=\"1\"} 598\n\
+        sparkplug_mtp_accepted_total{position=\"0\"} 390\nsparkplug_mtp_accepted_total{position=\"1\"} 242\n\
         sparkplug_requests_by_mode_total{mode=\"lossless_k0\"} 3\nsparkplug_requests_by_mode_total{mode=\"speculative\"} 12\n\
         sparkplug_requests_by_mode_total{mode=\"lossy\"} 0\nsparkplug_queue_depth 0 1700000000000\n";
 
     #[test]
     fn counters_are_summed_over_labels_and_names_are_matched_whole() {
-        assert_eq!(spec_counters(VLLM), Some((465.0, 1000.0)), "the _created series is another family");
-        assert_eq!(spec_counters(SPARKPLUG), Some((632.0, 1200.0)));
+        let vllm = SpecCounters { accepted: 465.0, drafted: 1000.0, steps: Some(500.0) };
+        assert_eq!(spec_counters(VLLM), Some(vllm), "the _created series is another family");
+        assert_eq!(spec_counters(SPARKPLUG), Some(SpecCounters { accepted: 632.0, drafted: 1200.0, steps: Some(604.0) }));
         assert_eq!(spec_counters("other_metric 1\n"), None);
         assert_eq!(sum_samples(SPARKPLUG, "sparkplug_queue_depth"), Some(0.0), "a timestamp after the value is ignored");
         assert_eq!(sum_samples(SPARKPLUG, "sparkplug_queue"), None);
         assert_eq!(samples("x{a=\"}\\\"\"} 2\n", "x").collect::<Vec<_>>(), [("a=\"}\\\"\"", 2.0)], "a brace inside a quoted value");
         assert_eq!(samples("h_bucket{le=\"+Inf\"} +Inf\n", "h_bucket").next().map(|s| s.1), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn the_k_that_ran_is_drafts_per_step_between_two_scrapes() {
+        let c = |accepted: f64, drafted: f64, steps: Option<f64>| SpecCounters { accepted, drafted, steps };
+        let pass = c(632.0, 1200.0, Some(604.0)).since(c(500.0, 960.0, Some(483.0)));
+        assert_eq!(pass, c(132.0, 240.0, Some(121.0)));
+        assert_eq!(pass.acceptance(), Some(0.55));
+        assert_eq!(pass.drafts_per_step().unwrap().round(), 2.0);
+        assert_eq!(c(0.0, 0.0, Some(255.0)).drafts_per_step(), Some(0.0), "K = 0 is known, not unknown");
+        assert_eq!((c(0.0, 0.0, None).drafts_per_step(), c(0.0, 0.0, None).acceptance()), (None, None));
+        assert_eq!(pass.plus(pass), c(264.0, 480.0, Some(242.0)));
+        assert_eq!(pass.plus(c(1.0, 2.0, None)).steps, None, "one uncounted part leaves the sum uncounted");
     }
 
     #[test]
@@ -282,6 +376,39 @@ mod tests {
     }
 
     #[test]
+    fn a_server_says_which_k_it_runs_and_takes_no_other_auto() {
+        let target = |kind: ServerKind, mtp_k: Value| Target {
+            ep: Endpoint::parse("http://h:1", None).unwrap(),
+            model: "m".into(),
+            kind,
+            entry: json!({"x_sparkplug": {"mtp_k": mtp_k}}),
+            timeout: Duration::from_secs(1),
+        };
+        let ours = |mtp_k: Value| target(ServerKind::Sparkplug, mtp_k);
+        assert_eq!([json!(2), json!("auto"), json!(null)].map(|k| ours(k).mtp_k()), [Some(K::Fixed(2)), Some(K::Auto), None]);
+        let (fixed, auto) = ([K::Fixed(0), K::Fixed(2)], [K::Fixed(0), K::Auto]);
+        assert_eq!((ours(json!(2)).takes(&fixed), ours(json!("auto")).takes(&auto)), (Ok(()), Ok(())));
+        assert!(ours(json!(2)).takes(&auto).unwrap_err().contains("this server runs K = 2 when a request names none"));
+        assert!(ours(json!(null)).takes(&auto).unwrap_err().contains("does not say which K it runs"));
+        let vllm = target(ServerKind::Vllm, json!(null));
+        assert_eq!((vllm.takes(&[]), vllm.takes(&fixed).unwrap_err().contains("this one is vllm")), (Ok(()), true));
+    }
+
+    #[test]
+    fn extra_fields_add_to_a_request_and_never_replace_its_own() {
+        let ep = Endpoint::parse("http://h:1", None).unwrap();
+        let t = Target { ep, model: "spark".into(), kind: ServerKind::Vllm, entry: Value::Null, timeout: Duration::from_secs(1) };
+        let extra = |v: Value| v.as_object().unwrap().clone();
+        let b = t.body(json!({"max_tokens": 256, "temperature": 0.0}), &extra(json!({"max_tokens": 8, "model": "x", "top_p": 1.0})));
+        assert_eq!(b, json!({"model": "spark", "max_tokens": 256, "temperature": 0.0, "top_p": 1.0}));
+        assert_eq!(check_extra_body(&extra(json!({"top_p": 1.0, "min_p": 0.005, "x_mtp_k": 2, "min_tokens": 256}))), Ok(()));
+        for (field, _) in PROTOCOL_FIELDS {
+            let e = check_extra_body(&Map::from_iter([(field.to_string(), json!(1))])).unwrap_err();
+            assert!(e.starts_with(&format!("`{field}` is part of the protocol")), "{e}");
+        }
+    }
+
+    #[test]
     fn a_role_chunk_is_not_a_token() {
         assert!(!delta_has_text(&json!({"role": "assistant", "content": ""})));
         assert!(!delta_has_text(&json!({})));
@@ -289,8 +416,8 @@ mod tests {
         assert!(delta_has_text(&json!({"reasoning": "Let me"})));
         assert!(delta_has_text(&json!({"reasoning_content": "Let me"})));
         assert!(delta_has_text(&json!({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]})));
-        assert_eq!(delta_chars(&json!({"content": "é!"})), 2);
-        assert_eq!(delta_chars(&json!({"reasoning": "abc", "reasoning_content": "abc"})), 3, "a server that sends both is counted once");
-        assert_eq!(delta_chars(&json!({"reasoning": "abcd"})), 4);
+        assert_eq!(delta_text(&json!({"reasoning": "abc", "reasoning_content": "abc"})), ("abc", ""), "a server that sends both is read once");
+        assert_eq!(delta_text(&json!({"reasoning": "ab", "content": "é!"})), ("ab", "é!"));
+        assert_eq!(delta_text(&json!({"role": "assistant"})), ("", ""));
     }
 }

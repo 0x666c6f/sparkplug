@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Tests of plan.py and exports.py. The last class reads the exports in lab.EXPORTS, and skips those not there."""
+import contextlib
+import io
+import math
+import random
+import sys
+import tempfile
+import unittest
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fake_export  # noqa: E402
+import plan  # noqa: E402
+from byte_budget import distinct_experts  # noqa: E402  (plan.py puts tools/ on the path)
+from exports import BadExport, Export  # noqa: E402
+from lab import export  # noqa: E402
+from plan import Build, Prefill, Shape, Step  # noqa: E402
+
+TODAY = Build()
+COPIES = Build(k11="one, three or four rows a copy")  # main before 83323cb
+NO_ROOM = replace(COPIES, k03="48 blocks")  # main before 4b12075
+WIDE_SCREEN = replace(NO_ROOM, heads="512 threads")  # main before 40d532e
+SPILLING = replace(NO_ROOM, heads="spilling")  # main before 6d795e7
+WARPS_24 = replace(SPILLING, k03="24 warps")  # main before 571e5f4
+BY_ROUTE = replace(WARPS_24, k06="by route")  # main before 5368f1c
+FOUR_ROWS = replace(BY_ROUTE, k09="three records")  # main before f24d4d4
+ONE_LOAD = replace(FOUR_ROWS, k05="one load at a time")  # main before 110b3c2
+EAGLE_TWICE = replace(ONE_LOAD, k03="reads eagle twice")  # main before b6f4d18
+NO_QUEUE = replace(EAGLE_TWICE, k06="by route, dealt out")  # main before a738908
+B809F2A = replace(NO_QUEUE, k05="by entry")  # main before 20abb17
+K11_BY_ENTRY = replace(B809F2A, k09="prep + scan")
+HEADS_BY_ENTRY = replace(K11_BY_ENTRY, heads="by entry")
+K03_BY_WINDOW = replace(HEADS_BY_ENTRY, k03="by window")
+# Exports of one stream do not show how a build takes a batch: they count as the nearest to today's.
+NO_FACTORS = replace(NO_QUEUE, k09="step, no factors", heads="512 threads")
+OLD_K09 = replace(NO_FACTORS, k09="prep + scan")
+ONE_LANE = replace(OLD_K09, dual=False)
+
+# Kernels in the two graphs of the steps that ran, [MEASURED] in nsys exports of 2026-12-21 and -22.
+RECORDED = [
+    (NO_FACTORS, (1, 0, 2), (16, 552)),  # h2a-c1
+    (NO_FACTORS, (1, 1, 0), (16, 499)),
+    (NO_FACTORS, (1, 2, 1), (16, 524)),
+    (NO_FACTORS, (1, 2, 2), (16, 553)),
+    (OLD_K09, (1, 0, 2), (18, 582)),  # g4b-c1
+    (OLD_K09, (1, 0, 0), (18, 529)),
+    (OLD_K09, (1, 2, 1), (18, 554)),
+    (OLD_K09, (1, 2, 2), (18, 583)),
+    (ONE_LANE, (1, 1, 0), (18, 529)),  # one4
+    (ONE_LANE, (1, 2, 1), (18, 553)),
+    (ONE_LANE, (1, 2, 2), (18, 581)),
+    (K11_BY_ENTRY, (2, 1, 0), (24, 644)),  # g4b-c8
+    (K11_BY_ENTRY, (3, 1, 0), (34, 874)),
+    (K11_BY_ENTRY, (2, 2, 2), (30, 825)),
+    (K11_BY_ENTRY, (3, 2, 2), (34, 1087)),
+    (K11_BY_ENTRY, (4, 2, 2), (38, 1209)),
+    (K11_BY_ENTRY, (5, 2, 2), (42, 1335)),
+    (K11_BY_ENTRY, (6, 2, 2), (46, 1485)),
+    (K11_BY_ENTRY, (7, 2, 2), (50, 1607)),
+    (K11_BY_ENTRY, (8, 2, 2), (54, 1729)),
+    (HEADS_BY_ENTRY, (3, 1, 0), (34, 882)),  # g4a-c8
+    (HEADS_BY_ENTRY, (2, 2, 2), (30, 837)),
+    (HEADS_BY_ENTRY, (5, 2, 2), (42, 1383)),
+    (HEADS_BY_ENTRY, (8, 2, 2), (54, 1813)),
+    (K03_BY_WINDOW, (2, 1, 0), (24, 648)),  # g3a-c8d
+    (K03_BY_WINDOW, (2, 2, 2), (30, 838)),
+    (K03_BY_WINDOW, (5, 2, 2), (60, 1632)),
+    (K03_BY_WINDOW, (8, 2, 2), (90, 2392)),
+]
+
+
+def run(*args):
+    """(exit status, what was printed)"""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        status = plan.main([str(a) for a in args])
+    return status, out.getvalue()
+
+
+def total(calls, field):
+    return sum(getattr(c, field) for c in calls)
+
+
+class Launches(unittest.TestCase):
+    def test_recorded_steps(self):
+        for build, shape, graphs in RECORDED:
+            self.assertEqual(Step(Shape(*shape), build).graphs(), graphs, (str(build), shape))
+
+    def test_todays_source(self):
+        """The step's lists as they are, for whoever changes them."""
+        for build, streams, k, drafts, launches in [(TODAY, 1, 0, 2, 568), (TODAY, 1, 2, 2, 569), (TODAY, 1, 7, 7, 842), (TODAY, 8, 1, 1, 795), (TODAY, 8, 2, 2, 827), (B809F2A, 1, 2, 2, 569), (B809F2A, 8, 2, 2, 1303)]:
+            self.assertEqual(len(Step(Shape(streams, k, drafts), build).launches), launches, (str(build), streams, k))
+
+    def test_only_the_sampler_still_grows_by_the_stream(self):
+        """From three streams of three rows on, more streams add launches of K14, and of K03 where its groups split."""
+        few, many = (Counter(c.what for c in Step(Shape(n, 2, 2)).calls for _ in c.launches) for n in (5, 8))
+        self.assertEqual({w for w in few if few[w] != many[w]} - {w for w in few if plan.FAMILY_OF[w] == "K03 linear"}, {"sample", "verify"})
+
+    def test_the_engines_default_drafts(self):
+        self.assertEqual([plan.default_k(n) for n in range(1, 9)], [2, 2, 2, 1, 1, 1, 1, 1])
+        self.assertEqual([plan.most_k(n) for n in range(1, 9)], [7, 7, 7, 5, 3, 3, 2, 2])  # 24 rows, windows of eight
+
+    def test_drafts_made(self):
+        """The embeddings of a step tell how many drafts it made, whatever its build."""
+        for shape in [(1, 0, -1), (1, 2, 0), (4, 1, 1), (8, 2, 2), (1, 7, 7)]:
+            for build in TODAY, OLD_K09:
+                if shape[1] <= 3 or build == TODAY:
+                    self.assertEqual(plan.drafts_made(fake_export.play(Step(Shape(*shape), build))), shape[2], shape)
+
+    def test_recorded_prefill(self):
+        for rows, mtp, start, launches in [(4960, True, 0, 865), (4961, False, 0, 858), (33, False, 4961, 626), (5294, True, 0, 881), (5953, True, 0, 929), (7253, True, 0, 1009)]:
+            self.assertEqual(len(Prefill(rows, mtp, start).launches), launches, rows)
+
+    def test_calls_do_not_depend_on_the_streams(self):
+        """A step program is one list of calls, however many slots it serves; only their launches grow."""
+        for build in TODAY, B809F2A, K11_BY_ENTRY:
+            calls = {tuple((c.lane, c.block, c.what) for c in Step(Shape(n, 2, 2), build).calls) for n in range(1, 9)}
+            self.assertEqual(len(calls), 1)
+
+    def test_side_lane(self):
+        step = Step(Shape(8, 2, 2))
+        side = {c.what for c in step.calls if c.lane == "side"}
+        self.assertEqual(side, {"router", "latent_down", "experts", "latent_up", "shortcut norm"})
+        self.assertEqual(len({c.block for c in step.calls if c.lane == "side"}), 28 + 2)
+        self.assertTrue(all(c.forked for c in step.calls if c.lane == "side"))
+        joined = [c.what for c in step.calls if c.block == "draft 1" and not c.forked]
+        self.assertEqual(joined, ["embed", "eagle norms", "eagle", "latent_up", "shared_w2", "output norm", "draft head"])
+        self.assertFalse([c for c in Step(Shape(8, 2, 2), ONE_LANE).calls if c.lane == "side"])
+
+    def test_the_first_matrix_behind_a_fork_leaves_sms_to_the_side_lane(self):
+        """4b12075: 36 blocks in a batch, for that one alone and only where there is a side lane."""
+
+        def blocks(build, shape, block):
+            calls = [c for c in Step(Shape(*shape), build).calls if c.block == block and c.lane == "main" and plan.FAMILY_OF[c.what] == "K03 linear"]
+            return {c.what: math.prod(c.launches[0].grid) for c in calls}
+
+        self.assertEqual(blocks(TODAY, (8, 1, 1), "b05"), blocks(NO_ROOM, (8, 1, 1), "b05") | {"wqkv_gate": 36})
+        self.assertEqual(blocks(TODAY, (8, 1, 1), "draft 0"), blocks(NO_ROOM, (8, 1, 1), "draft 0") | {"shared_w1": 36})
+        for build, shape, block in [(TODAY, (8, 1, 1), "b00"), (TODAY, (1, 2, 2), "b05"), (replace(TODAY, dual=False), (8, 1, 1), "b05")]:
+            self.assertEqual(blocks(build, shape, block), blocks(replace(build, k03="48 blocks"), shape, block), (build, shape, block))
+
+    def test_refuses_what_the_source_refuses(self):
+        with self.assertRaises(ValueError):
+            Step(Shape(9, 0, -1))
+        with self.assertRaises(ValueError):
+            Step(Shape(8, 3, 2))
+        with self.assertRaises(plan.DoesNotFit):
+            Step(Shape(1, 8, 2))  # nine rows of a window in K09
+        with self.assertRaises(plan.DoesNotFit):
+            Step(Shape(1, 4, 2), FOUR_ROWS)
+
+
+class Bytes(unittest.TestCase):
+    """Against the table of docs/CUDA_KERNELS.md §4.2: K = 2, one stream, the whole INT4 draft head."""
+
+    def setUp(self):
+        self.step = Step(Shape(1, 2, 2), Build(draft_screen=False))
+
+    def mb(self, what, field="once", drafter=False):
+        whats = plan.FAMILY.get(what, (what,))
+        calls = [c for c in self.step.calls if c.what in whats and c.block.startswith(("mtp", "draft")) == drafter]
+        return round(total(calls, field) / 1e6, 1)
+
+    def test_weights(self):
+        for family, documented in [("K03 linear", 2086.6), ("K05 router", 88.1), ("K06, K08 experts", 1098.9), ("K09 gdp", 23.2), ("K11 dsa index", 6.5), ("K13 head", 251.7)]:
+            self.assertEqual(self.mb(family), documented, family)
+        self.assertEqual(round(sum(c.once for c in self.step.calls if c.block.startswith(("mtp", "draft"))) / 1e6, 1), 352.9)
+        self.assertEqual(round(total(self.step.calls, "once") / 1e6, 1), 3907.9)
+
+    def test_state(self):
+        kv = self.mb("attention", "state") + self.mb("attention", "state", drafter=True)
+        self.assertAlmostEqual(kv, 30.3, places=1)
+        scans = total([c for c in self.step.calls if c.what == "dsa top-k"], "state")
+        self.assertEqual(scans, 10 * 5633 * 132)
+        # One state read and three written a mixer; the table leaves out the conv windows, 101,376 B each.
+        gdp = total([c for c in Step(Shape(1, 2, 2), OLD_K09).calls if c.what == "gdp"], "state")
+        self.assertEqual(round((gdp - 32 * 4 * 101376) / 1e6, 1), 100.7)
+
+    def test_factor_records_save_state(self):
+        """Of a window of three, the second and third rows' states go out as 577 floats a head."""
+        whole, factors = (total([c for c in Step(Shape(1, 2, 2), b).calls if c.what == "gdp"], "state") for b in (OLD_K09, TODAY))
+        self.assertEqual(whole - factors, 32 * 2 * (786432 - 24 * 577 * 4))
+
+    def test_how_often_shared_experts_are_read(self):
+        """Eight streams, K = 2: per layer 203 routes on 108 different experts. The batch kernels read an expert once for
+        eight of its routes, so hardly any twice; the line kernels one and a half times each."""
+        routes = 24 * plan.MEAN_ROUTES
+        self.assertEqual(round(routes), 203)
+        self.assertEqual(round(plan.different_experts(8, 3)), 108)
+        batch, line = (next(c for c in Step(Shape(8, 2, 2), b).calls if c.what == "experts") for b in (TODAY, BY_ROUTE))
+        self.assertAlmostEqual(line.once, plan.different_experts(8, 3) * plan.W25_EXPERT)
+        self.assertGreater(line.read, 1.4 * line.once)
+        self.assertLess(line.read, routes * plan.W25_EXPERT)
+        self.assertEqual(batch.once, line.once)
+        self.assertTrue(1 <= batch.read / batch.once < 1.001, batch.read / batch.once)
+
+    def test_streams_with_one_text_share_their_experts(self):
+        """Eight streams at two places of one text: 16 rows, but the experts of four."""
+        four, all_ = (next(c for c in step.calls if c.what == "experts") for step in (Step(Shape(1, 3, 3)), Step(Shape(8, 1, 1), same_text=True)))
+        self.assertAlmostEqual(four.once, all_.once)
+        self.assertGreater(all_.read, 1.01 * all_.once)  # an expert of three rows has twelve routes, two items
+        self.assertLess(all_.read, 1.2 * all_.once)
+        alone = Step(Shape(1, 1, 1)), Step(Shape(1, 1, 1), same_text=True)
+        self.assertEqual(*(s.calls for s in alone))
+
+    def test_a_batch_shares_the_passes_over_small_matrices(self):
+        """24 rows: K11 projects four rows a pass and K05 scores eight, where each row or eight had a launch."""
+        for build, projections, gates in ((TODAY, 6, 3), (B809F2A, 24, 3)):
+            calls = {c.what: c for c in Step(Shape(8, 2, 2), build).calls[:40]}
+            self.assertEqual((calls["dsa append"].read / calls["dsa append"].once, calls["router"].read / calls["router"].once), (projections, gates), str(build))
+
+    def test_a_window_too_wide_for_its_kernel(self):
+        """Since b6f4d18 three or four rows of `eagle` take one pass, not two: the window of one stream, and the second
+        draft of three or four."""
+
+        def passes(build, shape, block):
+            return next(c.read / c.once for c in Step(Shape(*shape), build).calls if (c.what, c.block) == ("eagle", block))
+
+        for shape, block, before in [((1, 1, 2), "mtp rows", 1), ((1, 2, 2), "mtp rows", 2), ((3, 2, 2), "draft 1", 2), ((4, 2, 2), "draft 1", 2), ((4, 2, 2), "mtp rows", 1)]:
+            self.assertEqual((passes(TODAY, shape, block), passes(EAGLE_TWICE, shape, block)), (1, before), (shape, block))
+
+    def test_the_routes_of_an_expert(self):
+        for texts, rows in ((1, 1), (1, 8), (2, 3), (8, 1), (8, 3)):
+            with self.subTest(texts=texts, rows=rows):
+                p = plan.routes_of_an_expert(texts, rows, plan.MEAN_ROUTES)
+                self.assertAlmostEqual(sum(p), 1)
+                self.assertAlmostEqual(plan.POOL * sum(n * x for n, x in enumerate(p)), texts * rows * plan.MEAN_ROUTES)
+
+    def test_different_experts(self):
+        """One text's rows pick by the fit of byte_budget.py; a row alone has as many experts as routes. Another text
+        shares some of them, and fewer than more rows of the first would."""
+        for rows in range(2, 9):
+            self.assertAlmostEqual(plan.different_experts(1, rows), distinct_experts(rows * plan.MEAN_ROUTES))
+        self.assertAlmostEqual(plan.different_experts(1, 1), plan.MEAN_ROUTES)
+        for texts in range(2, 9):
+            several, one = plan.different_experts(texts, 2), distinct_experts(texts * 2 * plan.MEAN_ROUTES)
+            self.assertTrue(one < several < texts * plan.different_experts(1, 2), (texts, one, several))
+        self.assertLess(plan.different_experts(50, 8), plan.POOL)
+
+    def test_groups(self):
+        self.assertAlmostEqual(plan.groups_of(3, 1, 1), plan.MEAN_ROUTES)  # a row has an expert once
+        self.assertAlmostEqual(plan.groups_of(1, 8, 3), 24 * plan.MEAN_ROUTES)  # a read for every route
+        self.assertGreater(plan.groups_of(3, 8, 3), plan.groups_of(8, 8, 3))
+        self.assertGreater(plan.groups_of(8, 8, 3), plan.different_experts(8, 3))
+        for copies, reads in ((1, 1), (3, 1), (4, 2), (7, 3)):  # so many streams that make the same routes
+            self.assertAlmostEqual(plan.groups_of(3, 1, 1, copies=copies), reads * plan.MEAN_ROUTES)
+        for most in (3, 8):
+            self.assertAlmostEqual(plan.groups_of(most, 8, 1000, 9.2) * most / 73600, 1, delta=0.05)  # 490 routes an expert fill their groups
+
+    def test_against_measured_steps(self):
+        """docs/ADRs/ADR-003, "The MTP policy, measured": ms a step on the GB10, by streams, K = 1 and K = 2. What a
+        step loads takes 89 to 96 % of that at 225 GB/s, from 4 rows to 24."""
+        measured = {2: (22.4, 25.5), 3: (26.2, 30.8), 4: (28.9, 36.2), 5: (33.3, 44.5), 6: (37.4, 49.7), 8: (44.2, 59.1)}
+        for streams, steps in measured.items():
+            for k, ms in zip((1, 2), steps):
+                calls = Step(Shape(streams, k, k), NO_QUEUE).calls  # 4546809, which it measured
+                planned = (total(calls, "read") + total(calls, "state")) / plan.PRACTICAL_BW * 1e3
+                self.assertTrue(0.885 <= planned / ms <= 0.965, (streams, k, planned, ms))
+
+    def test_a_single_row_reads_nothing_twice(self):
+        for c in Step(Shape(1, 0, -1)).calls:
+            self.assertEqual(c.once, c.read, c.what)
+
+
+class AgainstAnExport(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "run.sqlite"
+
+    def steps(self, *steps, build=TODAY):
+        kernels, at = [], 100_000
+        for i, shape in enumerate(steps):
+            kernels += fake_export.play(Step(Shape(*shape), build), at, correlation=1000 + 2 * i)
+            at = kernels[-1].end // 1000 + 1000
+        return kernels
+
+    def check(self, kernels, **kw):
+        return run("--check", fake_export.write(self.path, kernels, **kw))
+
+    def test_as_planned(self):
+        prefill = fake_export.eager(Prefill(100))
+        status, out = self.check(prefill + self.steps((1, 0, 2), (8, 2, 2), (8, 2, 2), (3, 1, 0)))
+        self.assertEqual(status, 0, out)
+        self.assertIn("4 steps, 4 as planned; build: today's source", out)
+        self.assertIn("8 x 3 rows, 2 drafts 2 827 24 + 803 24 + 803", " ".join(out.split()))
+        self.assertIn(f"rows (kernels): 100 ({len(prefill)})", out)
+        self.assertIn("0 in steps cut off by the trace, 0 others", out)
+
+    def test_an_earlier_build(self):
+        for build in WIDE_SCREEN, SPILLING, WARPS_24, BY_ROUTE, FOUR_ROWS, ONE_LOAD, EAGLE_TWICE, NO_QUEUE, B809F2A, replace(ONE_LANE, heads="spilling"), K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
+            self.path.unlink(missing_ok=True)
+            status, out = self.check(self.steps((1, 2, 2), (4, 2, 2), build=build))
+            self.assertEqual(status, 0, out)
+            self.assertIn(f"build: {build}\n", out)
+
+    def test_any_mix_of_options_is_found(self):
+        """Trial builds mix old and new ways. A step of 24 rows and one of three streams show every option but K05's
+        gate for few rows, which the step of one stream shows. Without a side lane there is no first matrix behind a fork."""
+        rng = random.Random(12)
+        for _ in range(12):
+            build = Build(**{name: rng.choice(ways) for name, ways in plan.HISTORY.items()})
+            if not build.dual and build.k03 == "48 blocks":
+                build = replace(build, k03="once")
+            kinds = [fake_export.play(Step(Shape(*shape), build)) for shape in ((8, 2, 2), (4, 2, 2), (3, 2, 2), (3, 1, 1), (1, 2, 2))]
+            self.assertEqual(plan.Reading.find_build(kinds), (build, {id(ks): plan.EXACT for ks in kinds}))
+
+    def test_the_build_fits_every_step(self):
+        """Eight streams of three rows do not show K03's blocks for 9 to 16 rows; three streams do, and that a build
+        reads `eagle` twice."""
+        for shapes, build in ([(8, 2, 2)], replace(ONE_LOAD, k03="48 blocks")), ([(8, 2, 2), (3, 2, 2)], EAGLE_TWICE):
+            self.path.unlink(missing_ok=True)
+            status, out = self.check(self.steps(*shapes, build=EAGLE_TWICE))
+            self.assertEqual(status, 0, out)
+            self.assertIn(f"build: {build}\n", out)
+
+    def test_wide_windows(self):
+        """Windows of up to eight rows, with the drafts made on the device, on the host or by nobody."""
+        status, out = self.check(self.steps((1, 7, 7), (1, 5, 5), (1, 7, 0), (4, 5, -1), (3, 7, 2)))
+        self.assertEqual(status, 0, out)
+        self.assertIn("5 steps, 5 as planned; build: today's source", out)
+        for step in "1 x 8 rows, 7 drafts", "1 x 6 rows, 5 drafts", "1 x 8 rows, no drafts", "4 x 6 rows, no drafter", "3 x 8 rows, 2 drafts":
+            self.assertRegex(out, rf"(?m)^{step} +1 ")
+
+    def test_a_step_no_build_has(self):
+        """It does not keep the others from being planned."""
+        odd = [k._replace(name="k_new") if i == 40 else k for i, k in enumerate(self.steps((4, 2, 2)))]
+        status, out = self.check(odd + [k._replace(correlation=k.correlation + 10, start=k.start + 10**9, end=k.end + 10**9) for k in self.steps((3, 2, 2), build=BY_ROUTE)])
+        self.assertEqual(status, 1)
+        self.assertIn(f"2 steps, 1 as planned; build: {BY_ROUTE}\n", out)
+        self.assertRegex(out, r"NOT AS PLANNED: kernel \d+ of 815 is k_")
+
+    def test_names_with_more_or_fewer_arguments(self):
+        for a, b, same in [("k_a", "k_a", True), ("k_a<2>", "k_a", True), ("k_a<2,3>", "k_a<2>", True), ("k_a<2,3>", "k_a<3>", False), ("k_a<21>", "k_a<2>", False), ("k_ab", "k_a", False), ("k_a<1,8>", "k_a<1,80>", False)]:
+            self.assertEqual((plan.same_kernel(a, b), plan.same_kernel(b, a)), (same, same), (a, b))
+
+    def test_another_block_is_named(self):
+        kernels = [k._replace(threads=256) if k.name == "k_dsa_select" else k for k in self.steps((1, 2, 2))]
+        status, out = self.check(kernels)
+        self.assertEqual(status, 0, out)
+        self.assertIn("not all their grids and blocks", out)
+        self.assertIn("ran k_dsa_select 3x1x1, 256 threads, 0 B; planned k_dsa_select 3x1x1, 512 threads, 0 B", out)
+
+    def test_a_trial_with_other_blocks_in_some_steps(self):
+        """One more block of W1 an SM: the steps of few rows are as planned to the byte, the others by their kernels."""
+        few, many = self.steps((1, 2, 2), build=BY_ROUTE), [k._replace(start=k.start + 10**9, end=k.end + 10**9, correlation=k.correlation + 10) for k in self.steps((4, 1, 1), build=BY_ROUTE)]
+        many = [k._replace(name="k_expert_line<0,1,3,2,9>", grid=(480, 1, 1)) if k.name == "k_expert_line<0,1,3,2>" else k for k in many]
+        status, out = self.check(few + many)
+        self.assertEqual(status, 0, out)
+        self.assertIn(f"2 steps, 2 as planned; build: {replace(BY_ROUTE, k03='once')}\n", out)
+        self.assertIn("not all their grids and blocks", out)
+        self.assertRegex(out, r"(?m)^ran k_expert_line<0,1,3,2,9> 480x1x1, .*; planned k_expert_line<0,1,3,2> 384x1x1, ")
+
+    def test_a_trial_of_another_shape(self):
+        """anatomy.py can tell what its kernels do; as planned it is not."""
+        kernels = [k._replace(name="k_linear_u4_batch<4,16>", threads=512) if k.name == "k_linear_u4_batch<4,24>" else k for k in self.steps((4, 1, 1))]
+        path = fake_export.write(self.path, kernels)
+        status, out = run("--check", path)
+        self.assertEqual(status, 1, out)
+        self.assertIn("1 steps, 0 as planned; build: today's source\n", out)
+        self.assertRegex(out, r"(?m)^4 x 2 rows, 1 draft +1 +674 .* NO: other template arguments$")
+        self.assertRegex(out, r"(?m)^ran k_linear_u4_batch<4,16> .* 512 threads, .*; planned k_linear_u4_batch<4,24> .* 768 threads, ")
+        self.assertNotIn("NOT AS PLANNED", out)
+        ((_, step),) = plan.Reading(Export(path)).steps
+        self.assertEqual(str(step.shape), "4 x 2 rows, 1 draft")
+
+    def test_a_missing_launch(self):
+        kernels = self.steps((1, 2, 2), (1, 2, 2))
+        gone = next(i for i, k in enumerate(kernels) if k.name == "k_expert_reduce")
+        status, out = self.check(kernels[:gone] + kernels[gone + 1 :])
+        self.assertEqual(status, 1)
+        self.assertIn("2 steps, 1 as planned", out)
+        self.assertIn("NOT AS PLANNED: kernel", out)
+        self.assertIn("has k_expert_reduce", out)
+
+    def test_a_cut_elsewhere(self):
+        """The same kernels, but the first graph ends one launch later."""
+        kernels = self.steps((1, 2, 2))
+        first = max(i for i, k in enumerate(kernels) if k.correlation == 1000)
+        kernels[first + 1] = kernels[first + 1]._replace(correlation=1000, node=kernels[first].node + 1)
+        status, out = self.check(kernels)
+        self.assertEqual(status, 1)
+        self.assertIn("1 steps, 0 as planned", out)
+
+    def test_a_step_the_trace_cut_off(self):
+        kernels = self.steps((1, 2, 2), (1, 2, 2))
+        status, out = self.check(kernels[: 569 + 40])
+        self.assertEqual(status, 0, out)
+        self.assertIn("1 steps, 1 as planned", out)
+        self.assertIn("40 in steps cut off by the trace", out)
+
+    def test_refuses_an_export_without_the_boundary(self):
+        kernels = [k for k in self.steps((1, 2, 2)) if k.name != "k_head_order"]
+        status, out = self.check(kernels)
+        self.assertEqual(status, 2)
+        self.assertIn("none of its 568 kernels is k_head_order", out)
+        self.assertIn("k_expert_reduce", out)  # what it does have
+        self.assertNotIn("as planned", out)
+
+    def test_refuses_an_export_without_graph_nodes(self):
+        status, out = self.check(fake_export.eager(Prefill(100)), graph_nodes=False)
+        self.assertEqual(status, 2)
+        self.assertIn("--cuda-graph-trace=node", out)
+
+    def test_refuses_what_is_no_export(self):
+        self.assertEqual(run("--check", self.path)[0], 2)
+        self.path.write_text("not a database, but long enough to look like something\n" * 40)
+        self.assertEqual(run("--check", self.path)[0], 2)
+        self.path.unlink()
+        fake_export.sqlite3.connect(self.path).execute("create table other (x)").connection.close()
+        status, out = run("--check", self.path)
+        self.assertEqual(status, 2)
+        self.assertIn("not an nsys export with CUDA kernels", out)
+
+
+class CommandLine(unittest.TestCase):
+    def test_tables(self):
+        status, out = run()
+        self.assertEqual(status, 0)
+        lines = [line.split() for line in out.splitlines() if line.strip()[:1].isdigit()]
+        self.assertEqual(len(lines), 12)
+        self.assertEqual([words[:2] for words in lines if words[-1] == "yes"], [["1", "2"], ["2", "2"], ["4", "1"], ["8", "1"]])
+        status, out = run("--streams", 8, "--k", 2)
+        self.assertEqual(status, 0)
+        self.assertIn("8 x 3 rows, 2 drafts: 439 launcher calls, 827 launches in graphs of 24 + 803", out)
+
+    def test_list(self):
+        status, out = run("--streams", 1, "--k", 2, "--list")
+        self.assertEqual(status, 0)
+        self.assertEqual(len(out.splitlines()), 569 + 4)
+
+    def test_says_what_does_not_fit(self):
+        status, out = run("--streams", "1,8", "--k", "2,3,8")
+        self.assertEqual(status, 0)
+        self.assertIn("streams 8, K 3: 8 x 4 rows: a step has at most 24 rows", out)
+        self.assertIn("streams 1, K 8: K09: 9 rows per entry; a window has at most 8", out)
+        self.assertEqual(run("--streams", 1, "--k", 8)[0], 2)
+
+
+class Recorded(unittest.TestCase):
+    def test_every_step_of_every_export(self):
+        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", replace(OLD_K09, k06="batch", k05="in flight", heads="once", k11=TODAY.k11)), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW), ("c8line", BY_ROUTE), ("c1-r7", replace(WIDE_SCREEN, k03="once")), ("x-z8-z2a", NO_ROOM), ("x-f8-b", TODAY)]:
+            with self.subTest(name):
+                if not (path := export(name)):
+                    self.skipTest(f"no {name}.sqlite")
+                status, out = run("--check", path)
+                self.assertEqual(status, 0, out)
+                self.assertIn(f"build: {build}\n", out)
+                # k2-base is older than the blocks of K03, K05 and K06: only its kernels are compared, and it counts as
+                # the nearest build that has them. The others match to the byte.
+                self.assertEqual("not all their grids and blocks" in out, name == "k2-base", out)
+
+    def test_exports_are_opened_read_only(self):
+        if not (path := export("h2a-c1")):
+            self.skipTest("no h2a-c1.sqlite")
+        before = path.stat()
+        self.assertEqual(len(Export(path).steps()), 242)
+        self.assertEqual((before.st_mtime_ns, before.st_size), (path.stat().st_mtime_ns, path.stat().st_size))
+        self.assertFalse(list(path.parent.glob("h2a-c1.sqlite-*")))
+        with self.assertRaises(BadExport):
+            Export(path).steps("k_no_such_kernel")
+
+
+if __name__ == "__main__":
+    unittest.main()

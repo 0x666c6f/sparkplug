@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice};
 
+use super::dense::SourceLayout;
+use crate::formats::{fp8, not_finite, raw};
 use crate::FormatError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,12 +33,15 @@ pub struct Shard {
     pub bytes: u64,
 }
 
-/// A checkpoint directory: `params.json`, `tekken.json` and `consolidated*.safetensors`.
+/// A checkpoint directory: `params.json`, `tekken.json` and `consolidated*.safetensors` — or, for
+/// a dense model in Hugging Face's layout, `config.json`, `tekken.json` and `model*.safetensors`.
 #[derive(Debug)]
 pub struct Checkpoint {
     pub dir: PathBuf,
     pub shards: Vec<Shard>,
     pub tensors: HashMap<String, StEntry>,
+    /// Which of the two the shards are.
+    pub layout: SourceLayout,
 }
 
 pub fn dtype_size(dtype: &str) -> Option<u64> {
@@ -86,14 +91,21 @@ fn parse_header(path: &Path, shard: usize, file: &File, out: &mut HashMap<String
 
 impl Checkpoint {
     pub fn open(dir: &Path) -> Result<Checkpoint, FormatError> {
-        let mut names: Vec<PathBuf> = std::fs::read_dir(dir)
-            .map_err(|e| FormatError::io(dir.display(), e))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("consolidated") && n.ends_with(".safetensors")))
-            .collect();
-        names.sort();
+        let files: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| FormatError::io(dir.display(), e))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        let shards_of = |prefix: &str| -> Vec<PathBuf> {
+            let mut v: Vec<PathBuf> = files
+                .iter()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix) && n.ends_with(".safetensors")))
+                .cloned()
+                .collect();
+            v.sort();
+            v
+        };
+        // Consolidated shards win when a directory holds both layouts (as Mistral's releases do).
+        let consolidated = shards_of("consolidated");
+        let (names, layout) = if consolidated.is_empty() { (shards_of("model"), SourceLayout::Hf) } else { (consolidated, SourceLayout::Consolidated) };
         if names.is_empty() {
-            return Err(FormatError::Inventory(format!("{}: no consolidated*.safetensors shards", dir.display())));
+            return Err(FormatError::Inventory(format!("{}: no consolidated*.safetensors (or model*.safetensors) shards", dir.display())));
         }
         let mut tensors = HashMap::new();
         let mut shards = Vec::new();
@@ -102,7 +114,7 @@ impl Checkpoint {
             let bytes = parse_header(&p, i, &file, &mut tensors)?;
             shards.push(Shard { path: p, file, bytes });
         }
-        Ok(Checkpoint { dir: dir.to_path_buf(), shards, tensors })
+        Ok(Checkpoint { dir: dir.to_path_buf(), shards, tensors, layout })
     }
 
     pub fn entry(&self, name: &str) -> Result<&StEntry, FormatError> {
@@ -139,10 +151,27 @@ impl Checkpoint {
         Ok(buf)
     }
 
-    /// Reads a BF16 or F32 tensor as FP32.
+    /// The bytes of a tensor whose values go into the artifact: a BF16, F32 or E4M3 tensor with a
+    /// NaN or an infinity is refused, by name and position.
+    pub fn read_finite(&self, name: &str) -> Result<Vec<u8>, FormatError> {
+        let e = self.entry(name)?;
+        let b = self.read(name)?;
+        let found = match e.dtype.as_str() {
+            "BF16" => raw::first_non_finite(&b, 2),
+            "F32" => raw::first_non_finite(&b, 4),
+            "F8_E4M3" => fp8::first_nan(&b).map(|i| (i, f32::NAN)),
+            _ => None,
+        };
+        match found {
+            Some((i, v)) => Err(FormatError::Inventory(not_finite(name, &e.shape, i, v))),
+            None => Ok(b),
+        }
+    }
+
+    /// Reads a BF16 or F32 tensor as FP32, refusing values that are not finite.
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>, FormatError> {
         let dtype = self.entry(name)?.dtype.clone();
-        let b = self.read(name)?;
+        let b = self.read_finite(name)?;
         match dtype.as_str() {
             "BF16" => Ok(bf16_slice_to_f32(&b)),
             "F32" => Ok(f32_slice(&b)),

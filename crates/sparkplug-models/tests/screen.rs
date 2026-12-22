@@ -201,6 +201,37 @@ fn q4b_an_overflow_in_a_row_the_step_does_not_emit_does_not_redo_it() {
     }
 }
 
+/// Q-4c: a row the step emits that kept exactly `cap` candidates counts as one that overflowed,
+/// whatever the flag says. The flag is one bit for all rows of an entry, and some of these are there
+/// only because another slot of the program has more drafts: if it decided, that slot would choose
+/// this one's head and, behind a lossy screen, its tokens. Here every row keeps the 16 best
+/// approximate logits under a cap of 16, and a hook sets the flag as such a row would.
+#[test]
+fn q4c_a_full_row_counts_as_an_overflow_whatever_the_flag_says() {
+    use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, CTL_SCREEN_OVERFLOW, SPK_HEAD_RESCORE};
+    use sparkplug_core::testing::AfterLaunch;
+    let full = rig();
+    let prompt = long_prompt(&full, 40);
+    let want = emitted_tokens(&full.run(fixed(&prompt, 100)));
+    for flagged in [false, true] {
+        let after: AfterLaunch = Box::new(move |call: &KernelCall<'_>, b: &mut dyn Backend| {
+            let KernelCall::HeadScreen(a) = call else { return };
+            if !flagged || a.ops & SPK_HEAD_RESCORE == 0 || a.ctl == 0 {
+                return;
+            }
+            let mut bytes = [0u8; SpkStepCtl::BYTES];
+            b.read(a.ctl, &mut bytes).unwrap();
+            let mut ctl = SpkStepCtl::from_bytes(&bytes);
+            assert_eq!((ctl.cand_count[0], ctl.flags_out), (16, 0), "an exact fit");
+            ctl.flags_out |= CTL_SCREEN_OVERFLOW;
+            b.write(a.ctl, &ctl.to_bytes()).unwrap();
+        });
+        let r = rig_with(RigOptions { head: screen(0.0, 16, 0), after: Some(after), ..Default::default() });
+        assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 100))), want, "the flag set: {flagged}");
+        assert_eq!(r.engine.telemetry().head_fallbacks(HeadFallback::Overflow), 100, "the flag set: {flagged}");
+    }
+}
+
 /// Q-5: the audit. A screen that keeps only the 16 best approximate logits loses the full head's
 /// token now and then; audited at every step, each loss is found, counted, and the step
 /// finished from the full logits the audit already has — the tokens are the full head's again.

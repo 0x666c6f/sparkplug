@@ -21,22 +21,26 @@
  * A NaN approximate logit (a non-finite activation or screen parameter) is never a candidate and
  * raises NUMERIC_FAULT; the reference's order is not defined there.
  *
- * The rows of a call are those of one step program: 1 + K, or as many for each of up to
- * SPK_MAX_ENTRIES entries (SpkHeadArgs::entry_rows), whose counts and flags go to the entry's own
- * control block. The codes are streamed once for all of them, and a row's result does not depend
- * on the others.
+ * The rows of a call are those of one step program: 1 + K (at most 8), or as many for each of up
+ * to SPK_MAX_ENTRIES entries (SpkHeadArgs::entry_rows), whose counts and flags go to the entry's
+ * own control block. The codes are streamed once for all of them, and a row's result does not
+ * depend on the others.
  *
  * Launches, nothing read back by the host:
  *
- *   k_head_screen<R>  <<<⌈tiles/64⌉, 512>>>  up to four rows. A thread per (tile, row pair j,
+ *   k_head_screen<R>  <<<⌈tiles/60⌉, 480>>>  up to four rows. A thread per (tile, row pair j,
  *                     j + 8): both rows' codes are the same two 16-byte words per 64 columns
- *                     (layouts::q2_pos), so a warp reads four tiles' 256 bytes whole. Two codes of
- *                     a row at a time through its 4-entry FP16 table (`__byte_perm`, as K06's
- *                     w25_pair). Writes approx and the block's maximum per activation row.
+ *                     (layouts::q2_pos), so a warp reads four tiles' 256 bytes whole. The parameters
+ *                     are read a line at a time too, two groups of a tile, and handed round
+ *                     (`turn_params`). Two codes of a row at a time through its 4-entry FP16 table
+ *                     (`__byte_perm`, as K06's w25_pair). Writes approx and the block's maximum per
+ *                     activation row.
  *   k_head_screen_rows<RB, T, W>  <<<48, 32·W>>>  up to RB rows, the same sums in the same order.
  *                     What bounds it is no longer the stream of codes but the FP32 units and the
  *                     loads of x from shared memory; a load of four rows' x serves the 2·T head
- *                     rows of a thread, so T = 2 halves those.
+ *                     rows of a thread, so T = 2 halves those. W is what an SM's registers hold
+ *                     without a spill: 12 warps, 8 at 24 rows. Up to 8 rows there are registers left
+ *                     for parameters by the line.
  *   k_head_collect    <<<(16, rows), 1024>>>  best = the largest block maximum; lo = min(best −
  *                     margin, the min_rank-th largest block maximum). min_rank blocks reach that
  *                     maximum, so the min_rank best rows are >= lo, as is every row within the
@@ -52,15 +56,16 @@
 #include "head_rescore.cuh"
 
 #ifndef SPK_L2HINT_K13
-#define SPK_L2HINT_K13 0 /* spk_ld_weight: the Q2 screen's code and parameter words (common.cuh) */
+#define SPK_L2HINT_K13 2 /* spk_ld_weight: the Q2 screen's code and parameter lines, where both are read whole (common.cuh) */
 #endif
 #define K13_LDW(ptr) spk_ld_weight<SPK_L2HINT_K13>(ptr)
 
 namespace {
 
-constexpr uint32_t kScreenThreads = 512;
+constexpr uint32_t kScreenThreads = 480;
 constexpr uint32_t kScreenTiles = kScreenThreads / 8u; /* a thread per (tile, row pair) */
 constexpr uint32_t kMaxRows = SPK_STEP_ROWS;
+constexpr uint32_t kEntryRows = sizeof(SpkStepCtl::cand_count) / sizeof(uint32_t); /* rows of a window: a count each */
 constexpr uint32_t kMaxBlocks = SPK_SCREEN_MAX_BLOCKS;
 constexpr uint32_t kTMax = SPK_SCREEN_TMAX;
 constexpr uint32_t kCollectBlocks = 16;
@@ -120,6 +125,20 @@ __device__ __forceinline__ void q2_table(uint32_t param, uint32_t& lo, uint32_t&
   hi = q2_half(2.0f, step, off) | (q2_half(3.0f, step, off) << 16);
 }
 
+/* A line of a tile's parameters holds two groups of 64 columns, word 16 · (g mod 2) + r for tile row r, and the
+ * tile's eight lanes load four words each. Lane j wants those of its rows, j and j + 8, in both groups: words
+ * j + 8 · i, i = 0 … 3, which are component j mod 4 of lanes 2 · i + j / 4. */
+__device__ __forceinline__ void turn_params(uint32_t out[4], const uint4& line, uint32_t lane) {
+  const uint32_t j = lane & 7u, c = j & 3u;
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; i++) {
+    const uint32_t from = (lane & ~7u) + 2u * i + (j >> 2);
+    const uint32_t x = __shfl_sync(0xFFFFFFFFu, line.x, from), y = __shfl_sync(0xFFFFFFFFu, line.y, from);
+    const uint32_t z = __shfl_sync(0xFFFFFFFFu, line.z, from), w = __shfl_sync(0xFFFFFFFFu, line.w, from);
+    out[i] = c == 0u ? x : c == 1u ? y : c == 2u ? z : w;
+  }
+}
+
 __device__ __forceinline__ float half_lo(uint32_t h) { return f16_to_f32((uint16_t)(h & 0xFFFFu)); }
 __device__ __forceinline__ float half_hi(uint32_t h) { return f16_to_f32((uint16_t)(h >> 16)); }
 
@@ -134,15 +153,13 @@ __global__ void __launch_bounds__(kScreenThreads, 2) k_head_screen(HScreenP p) {
   /* Rows j and j + 8 of the tile: words half·32 + 4j + q of each (tile, group), q = 0 … 3 — one
    * uint4 per half; in each byte, bit pairs 0 and 1 are row j's, 2 and 3 row j + 8's. */
   const uint4* cw = p.codes + (uint64_t)tile * p.groups * 16u + j;
-  const uint32_t* pw = p.params + (uint64_t)tile * p.groups * 16u + j;
-  /* The first group's weights before the wait for x: no kernel writes them. */
-  uint4 n0 = make_uint4(0u, 0u, 0u, 0u), n1 = n0;
-  uint32_t np0 = 0, np1 = 0;
+  const uint4* pw = (const uint4*)(p.params + (uint64_t)tile * p.groups * 16u) + j;
+  /* The first weights before the wait for x: no kernel writes them. */
+  uint4 n0 = make_uint4(0u, 0u, 0u, 0u), n1 = n0, np = n0;
   if (live) {
     n0 = K13_LDW(cw);
     n1 = K13_LDW(cw + 8);
-    np0 = K13_LDW(pw);
-    np1 = K13_LDW(pw + 8);
+    np = K13_LDW(pw);
   }
   spk_pdl_wait();
   if (blockIdx.x == 0u) open_call(p, tid);
@@ -157,19 +174,22 @@ __global__ void __launch_bounds__(kScreenThreads, 2) k_head_screen(HScreenP p) {
   float a0[R], a1[R];
 #pragma unroll
   for (int m = 0; m < R; m++) a0[m] = a1[m] = -0.0f; /* the neutral element of Rust's f32 Sum */
-  if (live) {
+  uint32_t par[4] = {0u, 0u, 0u, 0u};
+  /* A warp with any of its tiles in the head walks it whole: its lanes hand each other parameters. */
+  if (tile - (lane >> 3) < p.tiles) {
     for (uint32_t g = 0; g < p.groups; g++) {
       const uint4 c0 = n0, c1 = n1;
-      const uint32_t pc0 = np0, pc1 = np1;
-      if (g + 1u < p.groups) {
+      if ((g & 1u) == 0u) {
+        turn_params(par, np, lane);
+        if (live && g + 2u < p.groups) np = K13_LDW(pw + (g + 2u) * 4u);
+      }
+      if (live && g + 1u < p.groups) {
         n0 = K13_LDW(cw + (g + 1u) * 16u);
         n1 = K13_LDW(cw + (g + 1u) * 16u + 8u);
-        np0 = K13_LDW(pw + (g + 1u) * 16u);
-        np1 = K13_LDW(pw + (g + 1u) * 16u + 8u);
       }
       uint32_t lo0, hi0, lo1, hi1;
-      q2_table(pc0, lo0, hi0);
-      q2_table(pc1, lo1, hi1);
+      q2_table((g & 1u) ? par[2] : par[0], lo0, hi0);
+      q2_table((g & 1u) ? par[3] : par[1], lo1, hi1);
       const uint32_t w[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
       const float* xg = xs + g * 64u * RP;
 #pragma unroll
@@ -216,7 +236,7 @@ __global__ void __launch_bounds__(kScreenThreads, 2) k_head_screen(HScreenP p) {
     }
     const uint32_t row = tile * 16u + j;
 #pragma unroll
-    for (int m = 0; m < R; m++) {
+    for (int m = 0; m < R && live; m++) {
       float* am = row_at(p.approx, p.approx_stride, (uint32_t)m);
       am[row] = a0[m];
       am[row + 8u] = a1[m];
@@ -253,6 +273,8 @@ template <int RB, int T, int W>
 __global__ void __launch_bounds__(W * 32, 1) k_head_screen_rows(HScreenP p) {
   extern __shared__ float xs[];
   constexpr uint32_t kPer = 4u * (uint32_t)T; /* tiles of a unit */
+  constexpr bool kLines = RB <= 8;            /* parameters by the line; with more rows the sums need the registers */
+  constexpr int kHint = kLines ? SPK_L2HINT_K13 : 0;
   float* wmax = xs + p.win * (uint32_t)RB;
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, j = lane & 7u, nthreads = blockDim.x;
   const uint32_t u0 = (uint32_t)((uint64_t)blockIdx.x * p.units / gridDim.x), u1 = (uint32_t)((uint64_t)(blockIdx.x + 1u) * p.units / gridDim.x);
@@ -263,18 +285,23 @@ __global__ void __launch_bounds__(W * 32, 1) k_head_screen_rows(HScreenP p) {
   uint32_t tile[T];
   bool live[T];
   const uint4* cw[T];
-  const uint32_t* pw[T];
-  uint4 n1[T], n2[T];
-  uint32_t np[T][2];
+  const uint32_t* pw[T];       /* the tile's parameters */
+  uint4 n1[T], n2[T], nl[T];   /* codes and (kLines) parameters in flight */
+  uint32_t np[T][2], par[T][4];
   auto request_half = [&](uint4* dst, uint32_t h) {
 #pragma unroll
-    for (int t = 0; t < T; t++) dst[t] = K13_LDW(cw[t] + (uint64_t)h * 8u);
+    for (int t = 0; t < T; t++) dst[t] = spk_ld_weight<kHint>(cw[t] + (uint64_t)h * 8u);
   };
+  /* Group g's parameters; by the line, those of g (even) and g + 1. */
   auto request_params = [&](uint32_t g) {
 #pragma unroll
     for (int t = 0; t < T; t++) {
-      np[t][0] = K13_LDW(pw[t] + (uint64_t)g * 16u);
-      np[t][1] = K13_LDW(pw[t] + (uint64_t)g * 16u + 8u);
+      if constexpr (kLines) {
+        nl[t] = spk_ld_weight<kHint>((const uint4*)(pw[t] + (uint64_t)g * 16u) + j);
+      } else {
+        np[t][0] = __ldg(pw[t] + (uint64_t)g * 16u + j);
+        np[t][1] = __ldg(pw[t] + (uint64_t)g * 16u + j + 8u);
+      }
     }
   };
   auto open_round = [&](uint32_t r) {
@@ -283,8 +310,8 @@ __global__ void __launch_bounds__(W * 32, 1) k_head_screen_rows(HScreenP p) {
     for (int t = 0; t < T; t++) {
       tile[t] = u * kPer + (lane >> 3) + 4u * (uint32_t)t;
       live[t] = u < u1 && tile[t] < p.tiles;
-      const uint64_t at = (uint64_t)(live[t] ? tile[t] : 0u) * p.groups * 16u + j;
-      cw[t] = p.codes + at;
+      const uint64_t at = (uint64_t)(live[t] ? tile[t] : 0u) * p.groups * 16u;
+      cw[t] = p.codes + at + j;
       pw[t] = p.params + at;
     }
     if (u < u1) {
@@ -350,12 +377,14 @@ __global__ void __launch_bounds__(W * 32, 1) k_head_screen_rows(HScreenP p) {
         }
         if (h + 2u < halves) request_half(n2, h + 2u);
         if ((h & 1u) == 0u) {
+          const bool odd = (h & 2u) != 0u;
 #pragma unroll
           for (int t = 0; t < T; t++) {
-            q2_table(np[t][0], lo[2 * t], hi[2 * t]);
-            q2_table(np[t][1], lo[2 * t + 1], hi[2 * t + 1]);
+            if (kLines && !odd) turn_params(par[t], nl[t], lane);
+            q2_table(!kLines ? np[t][0] : odd ? par[t][2] : par[t][0], lo[2 * t], hi[2 * t]);
+            q2_table(!kLines ? np[t][1] : odd ? par[t][3] : par[t][1], lo[2 * t + 1], hi[2 * t + 1]);
           }
-          if (h + 2u < halves) request_params(h / 2u + 1u);
+          if (kLines ? !odd && h + 4u < halves : h + 2u < halves) request_params(h / 2u + (kLines ? 2u : 1u));
         }
         for (uint32_t s = 0; s < 32u; s += 16u) {
           /* 16 columns: e and e + 8 (e < 8) are the codes at bits b and b + 8 of word e/2,
@@ -671,10 +700,9 @@ SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a) {
   SPK_REQUIRE(rt, a->head.dev && a->head.bytes >= (uint64_t)tiles * stride && a->head.stride_bytes == stride, "K13 screen: the head tensor does not match its shape");
   SPK_REQUIRE(rt, a->q2_codes.dev && a->q2_params.dev && a->q2_codes.bytes >= (uint64_t)v * d / 4u && a->q2_params.bytes >= (uint64_t)v * d / 16u,
               "K13 screen: the Q2 tensors do not match the head's shape");
-  /* One entry of up to four rows, or whole entries. */
   const uint32_t entry_rows = a->entry_rows ? a->entry_rows : rows;
-  SPK_REQUIRE(rt, rows >= 1 && rows <= (a->entry_rows ? kMaxRows : kRows) && entry_rows <= SPK_MAX_BATCH && rows % entry_rows == 0 && a->row_sel == SPK_ROWS_ALL,
-              "K13 screen: %u rows, %u per entry", rows, a->entry_rows);
+  SPK_REQUIRE(rt, rows >= 1 && rows <= kMaxRows && entry_rows <= kEntryRows && rows % entry_rows == 0 && a->row_sel == SPK_ROWS_ALL,
+              "K13 screen: %u rows, %u per entry (up to %u, %u per entry)", rows, a->entry_rows, kMaxRows, kEntryRows);
   SPK_REQUIRE(rt, a->x && a->ctl, "K13 screen: needs x and the step control block");
   if (!a->approx) return spk_fail(rt, SPK_E_UNSUPPORTED, "K13 screen: the device screen needs the approx scratch");
   if (rescore) {
@@ -713,13 +741,13 @@ SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a) {
       default: SPK_TRY(launch_head_screen<4>(rt, sp, blocks)); break;
     }
   } else if (rows <= 8u) {
-    SPK_TRY((launch_head_screen_rows<8, 1, 32>(rt, sp, parts)));
+    SPK_TRY((launch_head_screen_rows<8, 2, 12>(rt, sp, parts)));
   } else if (rows <= 12u) {
-    SPK_TRY((launch_head_screen_rows<12, 2, 16>(rt, sp, parts)));
+    SPK_TRY((launch_head_screen_rows<12, 2, 12>(rt, sp, parts)));
   } else if (rows <= 16u) {
     SPK_TRY((launch_head_screen_rows<16, 2, 12>(rt, sp, parts)));
   } else {
-    SPK_TRY((launch_head_screen_rows<24, 2, 12>(rt, sp, parts)));
+    SPK_TRY((launch_head_screen_rows<24, 2, 8>(rt, sp, parts)));
   }
   if (!rescore) return SPK_OK;
 

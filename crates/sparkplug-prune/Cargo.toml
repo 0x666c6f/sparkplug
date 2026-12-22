@@ -1,0 +1,26 @@
+[package]
+name = "sparkplug-prune"
+description = "Lossless dead-neuron pruning of MoE FFN experts: analyzer, mask codec, repacker and CPU parity evaluator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sparkplug-prune"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = { workspace = true }
+clap = { workspace = true }
+crc32c = { workspace = true }
+libc = { workspace = true }
+rayon = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# Conformance only: the byte layouts and reference numerics this crate re-implements are pinned
+# against the format crate and the engine's CPU reference (tests/conformance.rs).
+sparkplug-core = { workspace = true }
+sparkplug-format = { workspace = true }
+tempfile = { workspace = true }

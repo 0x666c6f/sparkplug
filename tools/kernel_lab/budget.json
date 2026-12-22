@@ -1,0 +1,153 @@
+{
+  "nvcc": "13.0.88",
+  "arch": "sm_121a",
+  "flags": ["-arch=sm_121a", "-O3", "-std=c++17"],
+  "kernels": {
+    "k01_embed.cu": {
+      "k_embed_gather": {"registers": 30, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0}
+    },
+    "k02_resid_norm.cu": {
+      "k_resid_norm<2>": {"registers": 49, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": 0},
+      "k_resid_norm<4>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": null}
+    },
+    "k03_batch.cu": {
+      "k_linear_fp16_batch<0,1,16>": {"registers": 102, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 53248},
+      "k_linear_fp16_batch<0,2,16>": {"registers": 127, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 53248},
+      "k_linear_fp16_batch<0,3,16>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 79360},
+      "k_linear_fp16_batch<1,1,16>": {"registers": 72, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_linear_fp16_batch<1,2,16>": {"registers": 90, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 66560},
+      "k_linear_fp16_batch<1,3,16>": {"registers": 103, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 74752},
+      "k_linear_parts": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 6144, "dynamic_smem": 0},
+      "k_linear_u4_batch<12,16>": {"registers": 125, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 87040},
+      "k_linear_u4_batch<2,24>": {"registers": 78, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 61440},
+      "k_linear_u4_batch<3,24>": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 89088},
+      "k_linear_u4_batch<4,24>": {"registers": 80, "stack": 8, "spill_stores": 8, "spill_loads": 12, "static_smem": 0, "dynamic_smem": 82176},
+      "k_linear_u4_batch<6,16>": {"registers": 119, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 87040},
+      "k_linear_u4_batch<8,16>": {"registers": 120, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 77824}
+    },
+    "k03_linear.cu": {
+      "k_linear_decode<0>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 97280},
+      "k_linear_decode<1>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 76800},
+      "k_linear_decode<2>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_linear_decode_bf16": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 2048, "dynamic_smem": null},
+      "k_linear_gemm<0>": {"registers": 80, "stack": 8, "spill_stores": 8, "spill_loads": 8, "static_smem": 0, "dynamic_smem": 71680},
+      "k_linear_gemm<1>": {"registers": 80, "stack": 16, "spill_stores": 24, "spill_loads": 24, "static_smem": 0, "dynamic_smem": 71680},
+      "k_linear_gemm<2>": {"registers": 80, "stack": 16, "spill_stores": 32, "spill_loads": 24, "static_smem": 0, "dynamic_smem": 71680},
+      "k_linear_u4": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 61440},
+      "k_linear_u4_rows<2>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 67584},
+      "k_linear_u4_rows<3>": {"registers": 71, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 85504},
+      "k_linear_u4_rows<4>": {"registers": 75, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 90112}
+    },
+    "k05_router.cu": {
+      "k_router_fill": {"registers": 34, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 2048},
+      "k_router_gate<1,12>": {"registers": 64, "stack": 8, "spill_stores": 12, "spill_loads": 16, "static_smem": 0, "dynamic_smem": 0},
+      "k_router_gate<3,12>": {"registers": 72, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0},
+      "k_router_gate<8,6>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0},
+      "k_router_gate_rows": {"registers": 64, "stack": 16, "spill_stores": 12, "spill_loads": 16, "static_smem": 0, "dynamic_smem": 49152},
+      "k_router_select": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 19488}
+    },
+    "k06_batch.cu": {
+      "k_expert_batch_w1": {"registers": 72, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 17900},
+      "k_expert_batch_w2": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 35308}
+    },
+    "k06_experts.cu": {
+      "k_expert<0,1,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 5768},
+      "k_expert<0,1,4>": {"registers": 72, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert<0,2,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 4232},
+      "k_expert<0,2,4>": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert<1,1,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert<1,1,4>": {"registers": 68, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert<1,2,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert<1,2,4>": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert_gemm<1,1,256,1>": {"registers": 80, "stack": 40, "spill_stores": 76, "spill_loads": 44, "static_smem": 0, "dynamic_smem": 80904},
+      "k_expert_gemm<2,2,256,1>": {"registers": 80, "stack": 48, "spill_stores": 188, "spill_loads": 172, "static_smem": 0, "dynamic_smem": 83976},
+      "k_expert_line<0,1,1,1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert_line<0,1,1,2>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 2144},
+      "k_expert_line<0,1,3,1>": {"registers": 56, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert_line<0,1,3,2>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 6488},
+      "k_expert_line<0,2,1,1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 8656},
+      "k_expert_line<0,2,1,2>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert_line<1,1,1,1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 2144},
+      "k_expert_line<1,1,1,2>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert_line<1,1,3,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 6808},
+      "k_expert_line<1,1,3,2>": {"registers": 56, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert_line<1,2,1,1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 8976},
+      "k_expert_line<1,2,1,2>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_expert_reduce": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 3104}
+    },
+    "k09_decode.cu": {
+      "k_gdp_step<0,0>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 96880},
+      "k_gdp_step<16,1>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 65424},
+      "k_gdp_step<16,2>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 80048},
+      "k_gdp_step<16,3>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 94672}
+    },
+    "k10_prefill.cu": {
+      "k_gdp_gates": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 16384, "dynamic_smem": 0},
+      "k_gdp_norm": {"registers": 39, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0},
+      "k_gdp_prep": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 2064, "dynamic_smem": 0},
+      "k_gdp_prep_rows": {"registers": 56, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0},
+      "k_gdp_scan": {"registers": 63, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0},
+      "k_gdp_scan_rows<0>": {"registers": 124, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_gdp_scan_rows<16>": {"registers": 123, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 23936}
+    },
+    "k11_dsa.cu": {
+      "k_dsa_append": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 1200, "dynamic_smem": 0},
+      "k_dsa_dots": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 6144},
+      "k_dsa_dots_rows": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 24576},
+      "k_dsa_scan<1>": {"registers": 63, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 35856},
+      "k_dsa_scan<2>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 37920},
+      "k_dsa_scan<3>": {"registers": 63, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 39984},
+      "k_dsa_scan<4>": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 42048},
+      "k_dsa_select": {"registers": 62, "stack": 32, "spill_stores": 0, "spill_loads": 0, "static_smem": 1168, "dynamic_smem": 0},
+      "k_smqa": {"registers": 128, "stack": 64, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_smqa_merge": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 576},
+      "k_smqa_tc": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 26440}
+    },
+    "k13_head.cu": {
+      "k_head_post": {"registers": 30, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": 0}
+    },
+    "k13_screen.cu": {
+      "k_head_collect": {"registers": 26, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 4384, "dynamic_smem": 0},
+      "k_head_order": {"registers": 41, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 32912, "dynamic_smem": 0},
+      "k_head_screen<1>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 64, "dynamic_smem": 12288},
+      "k_head_screen<2>": {"registers": 64, "stack": 8, "spill_stores": 8, "spill_loads": 8, "static_smem": 128, "dynamic_smem": 24576},
+      "k_head_screen<3>": {"registers": 64, "stack": 16, "spill_stores": 16, "spill_loads": 16, "static_smem": 192, "dynamic_smem": 49152},
+      "k_head_screen<4>": {"registers": 64, "stack": 16, "spill_stores": 16, "spill_loads": 16, "static_smem": 240, "dynamic_smem": 49152},
+      "k_head_screen_rows<12,2,12>": {"registers": 168, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 74304},
+      "k_head_screen_rows<16,2,12>": {"registers": 167, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 99072},
+      "k_head_screen_rows<24,2,8>": {"registers": 240, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 99072},
+      "k_head_screen_rows<8,2,12>": {"registers": 168, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 98688},
+      "k_rescore_mma": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 9760, "dynamic_smem": null},
+      "k_rescore_u4": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 36544, "dynamic_smem": 0}
+    },
+    "k14_sample.cu": {
+      "k_pick_parts": {"registers": 22, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": 0},
+      "k_sample_verify": {"registers": 49, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 41224, "dynamic_smem": 0},
+      "k_sample_weights": {"registers": 24, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null}
+    },
+    "l1_draft_screen.cu": {
+      "k_pick": {"registers": 30, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": 0},
+      "k_q2_screen<1>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 128, "dynamic_smem": 12288},
+      "k_q2_screen<2>": {"registers": 63, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": 24576},
+      "k_q2_screen<3>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 384, "dynamic_smem": 49152},
+      "k_q2_screen<4>": {"registers": 63, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 512, "dynamic_smem": 49152},
+      "k_q2_screen<8>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 1024, "dynamic_smem": 98304},
+      "k_q2_select": {"registers": 53, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 912, "dynamic_smem": 0},
+      "k_rescore_mma": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 9760, "dynamic_smem": null},
+      "k_rescore_u4": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 36544, "dynamic_smem": 0}
+    },
+    "l2_sparse_w2.cu": {
+      "k_w2_sparse": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 49152}
+    },
+    "l4_fused.cu": {
+    },
+    "step_graph_ffi.cu": {
+      "k_sg_begin": {"registers": 19, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 4096, "dynamic_smem": 0},
+      "k_sg_end": {"registers": 36, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 4096, "dynamic_smem": 0}
+    },
+    "stream.cu": {
+      "k_stream_crc": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 4100, "dynamic_smem": null},
+      "k_stream_read": {"registers": 23, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 16, "dynamic_smem": null}
+    }
+  }
+}

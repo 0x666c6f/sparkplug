@@ -1,0 +1,18 @@
+Rules for the machine room, version 7
+
+1. The machine room is open to staff of the operations team at any hour. Everybody else needs an appointment and a companion from the operations team.
+2. Temperature is kept between 21 and 24 degrees. Whoever finds it outside that range tells the person on call before touching anything.
+3. Visitors sign the book at the door with their name, their company and the time, and sign it again when they leave. A visit that was not signed out by 19:00 is treated as an intrusion.
+4. Racks are numbered from the door. Odd numbers are on the left, even numbers on the right, and rack 14 stays empty for deliveries.
+5. Visitors do not take pictures, and do not film, unless the head of operations has agreed to it in writing beforehand. The companion keeps a copy of that agreement until the visit is over.
+6. Cables are labelled at both ends with the date and the initials of whoever laid them. A cable without a label may be removed by anybody on the team.
+7. Food and drink stay outside. This also holds for closed bottles.
+8. Visitors never open a rack themselves. If a supplier has to work on a machine, the companion opens the rack, stays next to it for the whole time, and locks it before both of them walk away.
+9. The two emergency switches are next to the door. They cut the power of all racks at once, without a delay, and it takes about three hours to bring everything back.
+10. Deliveries are unpacked in the corridor. Cardboard burns well and never enters the room.
+11. No visitor connects a device of their own to the network or to a power outlet in the room. A laptop that a supplier needs for the work is checked by the operations team first, and goes onto the guest network only.
+12. The logbook on the shelf is for changes, not for visits. Every change gets a line: the date, the machine, what was done, and by whom.
+13. A visitor who loses sight of the companion stays where they are and calls the number on the badge. Walking around alone to look for the companion ends the visit.
+14. Batteries are replaced every four years, in May, by the supplier who installed them.
+
+Which of these rules restrict what a visitor may do? Go through them in order. Quote each one in full, word for word and with its number, and after each quotation add one sentence of your own on what it means for a supplier who comes to replace a disk. Begin with the first quotation.

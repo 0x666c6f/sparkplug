@@ -1,7 +1,9 @@
 //! `ReferenceBackend`: the 14 kernel families in scalar FP32 — the oracle every CUDA kernel is
-//! tested against (seam S2). Calls execute immediately; `begin_graph`/`end_graph`/`run_graph`
-//! record and replay the call list, so graph-shaped control flow is testable without a GPU.
+//! tested against (seam S2) — and the dense GQA families K15 and K16, which only it has. Calls
+//! execute immediately; `begin_graph`/`end_graph`/`run_graph` record and replay the call list, so
+//! graph-shaped control flow is testable without a GPU.
 mod common;
+mod guard;
 mod k01;
 mod k02;
 mod k03;
@@ -12,12 +14,18 @@ mod k11;
 mod k12;
 pub mod k13;
 mod k14;
+pub mod k15;
+mod k16;
 pub mod mem;
+mod tree;
+pub mod v3;
 
 use std::collections::BTreeMap;
 
 use crate::backend::*;
+use crate::backend_v3::{OwnedV3, V3Call, V3Op};
 use crate::error::BackendError;
+use crate::tree::TreeCall;
 use crate::weights::HostRegion;
 pub use mem::Mem;
 
@@ -25,7 +33,31 @@ pub use mem::Mem;
 #[derive(Debug, Clone)]
 enum Op {
     Call(Box<OwnedCall>),
+    Dense(Box<OwnedDense>),
+    Tree(Box<tree::OwnedTree>),
+    V3(Box<OwnedV3>),
     Copy(BufSlice, BufSlice),
+}
+
+#[derive(Debug, Clone)]
+enum OwnedDense {
+    GqaKv(SpkGqaKvArgs),
+    GqaAttend(SpkGqaAttendArgs),
+}
+
+impl OwnedDense {
+    fn from(c: &DenseCall<'_>) -> OwnedDense {
+        match *c {
+            DenseCall::GqaKv(a) => OwnedDense::GqaKv(*a),
+            DenseCall::GqaAttend(a) => OwnedDense::GqaAttend(*a),
+        }
+    }
+    fn as_call(&self) -> DenseCall<'_> {
+        match self {
+            OwnedDense::GqaKv(a) => DenseCall::GqaKv(a),
+            OwnedDense::GqaAttend(a) => DenseCall::GqaAttend(a),
+        }
+    }
 }
 
 /// The CPU oracle.
@@ -54,7 +86,7 @@ impl ReferenceBackend {
                 in_graph_stochastic: true,
                 mtp_drafter: true,
                 head_screen: true,
-                step_entries: SPK_MAX_ENTRIES,
+                step_entries: SPK_MAX_BATCH,
             },
             recording: None,
             graphs: vec![],
@@ -70,18 +102,19 @@ impl ReferenceBackend {
         &mut self.mem
     }
 
-    /// Launch counts per kernel family since creation.
+    /// Launch counts since creation, per kernel family; those of `backend_v3` per operation.
     pub fn launch_counts(&self) -> &BTreeMap<&'static str, u64> {
         &self.launches
     }
 
     fn execute(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
         *self.launches.entry(call.family()).or_default() += 1;
-        // A batched call is, by definition, the calls of its entries.
-        if let Some(entries) = call.split_entries()? {
-            return entries.iter().try_for_each(|c| Self::run(&mut self.mem, &c.as_call()));
+        // A batched call is, by definition, the calls of its entries. A kernel that would reach the
+        // state of another slot is refused (`guard`).
+        match call.split_entries()? {
+            Some(entries) => guard::entries(&mut self.mem, &entries, Self::run),
+            None => guard::call(&mut self.mem, call, Self::run),
         }
-        Self::run(&mut self.mem, call)
     }
 
     fn run(m: &mut Mem, call: &KernelCall<'_>) -> Result<(), BackendError> {
@@ -100,15 +133,45 @@ impl ReferenceBackend {
             KernelCall::SampleVerify(a) => k14::sample_verify(m, a),
         }
     }
+
+    fn execute_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        *self.launches.entry(call.family()).or_default() += 1;
+        // A prefill pass brings its own position and has no control block.
+        let of_step = |ctl: Dev, from_ctl: u32| if from_ctl != 0 { ctl } else { 0 };
+        let m = &mut self.mem;
+        match *call {
+            DenseCall::GqaKv(a) => guard::one_slot(m, call.family(), of_step(a.ctl, a.from_ctl), a.slot, |m| k15::gqa_kv(m, a)),
+            DenseCall::GqaAttend(a) => guard::one_slot(m, call.family(), of_step(a.ctl, a.from_ctl), a.slot, |m| k16::gqa_attend(m, a)),
+        }
+    }
+
+    fn execute_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        *self.launches.entry(call.family()).or_default() += 1;
+        let (ctl, record) = match *call {
+            TreeCall::GdpDecode(a, _) => (a.ctl, a.slot),
+            TreeCall::DsaIndex(a, _) => (a.ctl, a.slot),
+            TreeCall::SampleVerify(..) => (0, 0),
+            TreeCall::KvCommit(a) => (a.ctl, a.slot),
+        };
+        guard::one_slot(&mut self.mem, call.family(), ctl, record, |m| tree::execute(m, call))
+    }
+
+    fn execute_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        *self.launches.entry(call.op().name()).or_default() += 1;
+        v3::run(&mut self.mem, call)
+    }
 }
 
 impl Backend for ReferenceBackend {
     fn caps(&self) -> &DeviceCaps {
         &self.caps
     }
-    fn alloc(&mut self, bytes: u64, _class: MemClass) -> Result<Buf, BackendError> {
-        let class = _class;
-        Ok(Buf { dev: self.mem.alloc(bytes), bytes, class })
+    fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        let dev = self.mem.alloc(bytes);
+        if class == MemClass::State {
+            self.mem.hold_state(dev);
+        }
+        Ok(Buf { dev, bytes, class })
     }
     fn free(&mut self, buf: Buf) {
         self.mem.free(buf.dev);
@@ -116,6 +179,10 @@ impl Backend for ReferenceBackend {
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         self.mem.adopt(region.addr, region.bytes, !read_only);
         Ok(region.addr)
+    }
+    /// Every row is computed on its own, whatever the launch holds.
+    fn max_window_rows(&self) -> u32 {
+        crate::arch::WindowLimits::MAX_ROWS
     }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         if dst.bytes != src.bytes {
@@ -151,6 +218,9 @@ impl Backend for ReferenceBackend {
         for op in &ops {
             match op {
                 Op::Call(c) => self.execute(&c.as_call())?,
+                Op::Dense(c) => self.execute_dense(&c.as_call())?,
+                Op::Tree(c) => self.execute_tree(&c.as_call())?,
+                Op::V3(c) => self.execute_v3(&c.as_call())?,
                 Op::Copy(d, s) => self.mem.copy(d.dev, s.dev, s.bytes)?,
             }
         }
@@ -166,11 +236,45 @@ impl Backend for ReferenceBackend {
         self.mem.write(dst, data)
     }
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
-        let v = self.mem.read(src, out.len())?;
-        out.copy_from_slice(&v);
-        Ok(())
+        self.mem.read_into(src, out)
+    }
+    fn has_dense_kernels(&self) -> bool {
+        true
+    }
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        if let Some(rec) = &mut self.recording {
+            rec.push(Op::Dense(Box::new(OwnedDense::from(call))));
+            return Ok(());
+        }
+        self.execute_dense(call)
+    }
+    /// As many as its entries can have.
+    fn max_program_rows(&self) -> u32 {
+        SPK_MAX_BATCH * crate::arch::WindowLimits::MAX_ROWS
+    }
+    fn has_tree_kernels(&self) -> bool {
+        true
+    }
+    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        if let Some(rec) = &mut self.recording {
+            rec.push(Op::Tree(Box::new(tree::OwnedTree::from(call))));
+            return Ok(());
+        }
+        self.execute_tree(call)
+    }
+    fn supports_v3(&self, _op: V3Op) -> bool {
+        true
+    }
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        if let Some(rec) = &mut self.recording {
+            rec.push(Op::V3(Box::new(call.into())));
+            return Ok(());
+        }
+        self.execute_v3(call)
     }
 }
 
+#[cfg(test)]
+mod batched;
 #[cfg(test)]
 mod tests;

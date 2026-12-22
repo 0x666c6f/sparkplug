@@ -6,18 +6,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use sparkplug_core::backend::Backend;
-use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, RouterConfig};
+use sparkplug_core::backend::{Backend, DeviceCaps};
+use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, HeadConfig, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::state::StatePool;
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
+use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
-use sparkplug_format::Tekken;
+use sparkplug_format::{Artifact, Tekken};
 
 use crate::cli::{BackendChoice, EngineArgs, Mlock, Residency};
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, UNCLASSIFIED};
 use crate::startup::{self, Startup};
+use crate::wire::{self, drafter::KPolicyArg};
 
 /// The parity report of `--backend shadow` (CUDA builds).
 #[cfg(feature = "cuda")]
@@ -42,7 +42,10 @@ pub struct PoolArgs {
     pub fork_threshold: f32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
+    pub interleaved_prefill_rows: u32,
     pub max_concurrency: u32,
+    /// Who picks K unless `--k-policy` says.
+    pub k_policy: KPolicyArg,
     /// Per-launch timing (`bench --suite kernels`): one stream sync per launch.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub profile: bool,
@@ -51,8 +54,8 @@ pub struct PoolArgs {
 }
 
 impl PoolArgs {
-    /// One slot, one request at a time, the default cache policy: `run` and the in-process
-    /// single-stream suites.
+    /// One slot, one request at a time, the default cache policy, and the K it is given: `run` and the
+    /// in-process single-stream suites.
     pub fn single() -> PoolArgs {
         PoolArgs {
             slots: 1,
@@ -62,7 +65,9 @@ impl PoolArgs {
             fork_threshold: 0.5,
             queue_capacity: 1,
             max_prefill_rows: 8192,
+            interleaved_prefill_rows: sparkplug_core::engine::DEFAULT_INTERLEAVED_PREFILL_ROWS,
             max_concurrency: 1,
+            k_policy: KPolicyArg::Fixed,
             profile: false,
             verify_payload: false,
         }
@@ -88,7 +93,7 @@ pub struct Loaded {
     pub memory_plan: String,
     /// `(architecture, recipe)` names of the artifact.
     pub artifact_kind: (&'static str, String),
-    /// State bytes the plan reserves: the KV arena, the rings and the checkpoint budget.
+    /// State bytes the plan reserves: the KV arena, the rings, the checkpoint budget and the RAM tier.
     pub state_plan_bytes: u64,
     /// Where this load's timeline starts ([`startup::origin`]).
     origin: Instant,
@@ -109,6 +114,15 @@ pub(crate) fn peek_arch(path: &Path) -> Result<ArchId> {
     f.read_exact(&mut b).map_err(|_| Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: shorter than a .splug header", path.display())))?;
     let h = sparkplug_format::header::FileHeader::decode(&b)?;
     Ok(ArchId(h.arch_id))
+}
+
+/// [`peek_arch`], for an architecture that this build has a program for.
+pub fn declared_arch(path: &Path) -> Result<ArchId> {
+    let arch_id = peek_arch(path)?;
+    if !(arch_id == ArchId::NEMOCHONK_NANO || arch_id.is_dense() || arch_id.is_qwen4() || arch_id.is_test_fixture()) {
+        return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
+    }
+    Ok(arch_id)
 }
 
 /// The artifact as a helper thread leaves it: steps 1–4 of the load, then the tokenizer table,
@@ -165,11 +179,73 @@ struct Opened {
     profile: Option<ProfileHandle>,
 }
 
-fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Result<Opened> {
-    let policy = match e.residency {
+/// `--residency` as the loader names it.
+pub fn residency_policy(e: &EngineArgs) -> ResidencyPolicy {
+    match e.residency {
         Residency::Auto => ResidencyPolicy::Auto,
         other => ResidencyPolicy::from_name(other.name()).unwrap_or(ResidencyPolicy::Auto),
-    };
+    }
+}
+
+/// The kernels of an architecture's program that exist on the reference backend only.
+pub fn host_only_kernels(arch_id: ArchId) -> Option<&'static str> {
+    match arch_id {
+        id if id.is_dense() => Some("the dense GQA kernels (K15, K16)"),
+        id if id.is_qwen4() => Some("Qwen4 MoE's kernels (K17, K18)"),
+        _ => None,
+    }
+}
+
+/// The backend that `--backend` means for an artifact of this architecture: never `auto`, which runs a
+/// program on the reference backend if only that one has its kernels.
+pub fn choose_backend(e: &EngineArgs, arch_id: ArchId) -> BackendChoice {
+    match e.backend {
+        BackendChoice::Auto if arch_id.is_test_fixture() || host_only_kernels(arch_id).is_some() => BackendChoice::Reference,
+        BackendChoice::Auto => BackendChoice::Cuda,
+        other => other,
+    }
+}
+
+/// Why this architecture cannot run on that backend, known before a device is opened.
+pub fn no_kernels_for(choice: BackendChoice, arch_id: ArchId) -> Option<String> {
+    let kernels = host_only_kernels(arch_id).filter(|_| choice != BackendChoice::Reference)?;
+    Some(format!("{} needs {kernels}, which have no CUDA build yet: use --backend reference (or auto)", arch_id.name()))
+}
+
+/// The router as the flags set it.
+fn router_config(e: &EngineArgs) -> RouterConfig {
+    RouterConfig { min_k: e.router_min_k, cum_mass: e.router_cum_mass, unpruned_blocks: e.router_unpruned_blocks.clone(), pruning: !e.no_router_pruning }
+}
+
+/// The architecture of an artifact with the router as the flags set it, the runtime profile it runs
+/// under, and the tokens a slot holds: what the flag asks for, as far as the architecture goes, on
+/// the 64-token grid.
+pub fn architecture(store: &MmapStore, e: &EngineArgs) -> Result<(Arc<dyn ModelArch>, RouterConfig, RuntimeProfile, u32)> {
+    let router = router_config(e);
+    // The runtime profile (ADR-011) is settled here, from the tensor table alone: a profile this
+    // artifact cannot run under is a usage error before the architecture is bound and before the
+    // state pool or the engine exist. `Engine::open` resolves it again from the same inputs and
+    // is the authority.
+    let runtime_profile = RuntimeProfile::from(e.runtime_profile);
+    let resolution = resolve_runtime_profile(runtime_profile, &router, store.tensors())
+        .map_err(|err| Fail::usage(format!("--profile {}: {err}", e.runtime_profile.name())))?;
+    if resolution.overrides_inference() {
+        tracing::warn!(
+            "--profile {}: this artifact holds no routed experts (auto resolves to {}); the router path runs idle — a control arm, not a serving configuration",
+            e.runtime_profile.name(),
+            resolution.evidence.inferred().name()
+        );
+    }
+    let arch = sparkplug_models::model_with_window(store, &router, e.drafts.window(e.mtp_k)?)?;
+    let max_context = e.max_context.min(arch.spec().max_context);
+    Ok((arch, router, runtime_profile, max_context - max_context % 64))
+}
+
+/// Makes the backend and places the weights on it. `checked` runs between the two, when the artifact
+/// is known to be good and its bytes are not on the device yet: what it starts on another thread has
+/// as long as the weights take.
+fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, checked: &mut dyn FnMut(&MmapStore, &DeviceCaps) -> Result<()>) -> Result<Opened> {
+    let policy = residency_policy(e);
     let mlock = match e.mlock {
         Mlock::Auto => MlockPolicy::Auto,
         Mlock::On => MlockPolicy::On,
@@ -177,23 +253,28 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
     };
     // `FilePmdMapped` is read after ready ([`Loaded::pmd_mapped_bytes`]), not on the way there.
     let opts = OpenOptions { residency: policy, mlock, verify_payload: p.verify_payload, measure_pmd: false, ..OpenOptions::default() };
-    let choice = match (e.backend, arch_id) {
-        (BackendChoice::Auto, ArchId::TINY_FIXTURE) => BackendChoice::Reference,
-        (BackendChoice::Auto, _) => BackendChoice::Cuda,
-        (other, _) => other,
-    };
+    let choice = choose_backend(e, arch_id);
+    if let Some(why) = no_kernels_for(choice, arch_id) {
+        return Err(Fail::new(DEVICE_UNSUPPORTED, format!("{}: {why}", path.display())));
+    }
     let no_device =
         |err: sparkplug_core::error::BackendError| Fail::new(DEVICE_UNSUPPORTED, format!("{}: the CUDA backend is not available: {err}", path.display()));
     match choice {
         BackendChoice::Reference | BackendChoice::Auto => {
-            if arch_id != ArchId::TINY_FIXTURE {
-                tracing::warn!("the reference backend is a CPU FP32 oracle: NemoChonk-Nano runs at seconds per token on it");
+            match arch_id {
+                id if id.is_test_fixture() => {}
+                ArchId::DENSE_GQA => {
+                    tracing::warn!("the reference backend is a CPU FP32 oracle: a dense GQA model of billions of parameters runs at seconds per token on it")
+                }
+                ArchId::QWEN4_MOE => tracing::warn!("the reference backend is a CPU FP32 oracle: Qwen4 MoE runs at seconds per token on it"),
+                _ => tracing::warn!("the reference backend is a CPU FP32 oracle: NemoChonk-Nano runs at seconds per token on it"),
             }
             // A device tier asked of the CPU oracle is refused (exit code 4) before the file is read.
             if !policy.is_host() {
                 return Err(policy.needs_device().into());
             }
             let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || Ok(ReferenceBackend::new()))?;
+            checked(&prep.store, backend.caps())?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
             Ok(Opened {
                 backend: Box::new(backend),
@@ -215,6 +296,7 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
         #[cfg(feature = "cuda")]
         BackendChoice::Cuda => {
             let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || sparkplug_cuda::CudaBackend::new().map_err(no_device))?;
+            checked(&prep.store, backend.caps())?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
             let handle = p.profile.then(|| backend.profile());
             let tier_reason = if policy == ResidencyPolicy::Auto { "auto: device memory streams fastest on this device" } else { "requested" };
@@ -240,6 +322,7 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
             let opts = OpenOptions { residency: ResidencyPolicy::Registered, mlock: if mlock == MlockPolicy::On { mlock } else { MlockPolicy::Off }, ..opts };
             let (made, prep, context_s) = beside(path, &opts, e.serial_start, || sparkplug_cuda::shadow::ShadowBackend::new().map_err(no_device))?;
             let (mut backend, handle) = made;
+            checked(&prep.store, backend.caps())?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
             Ok(Opened {
                 backend: Box::new(backend),
@@ -262,22 +345,43 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
+/// `mtp.eagle3.fc_3tap` and `mtp.eagle3.taps` (ADR-013 §2.4), by number: `TensorRole` names them
+/// only where the EAGLE-3 graft is merged.
+const THREE_TAP_ROLES: [u16; 2] = [0x0075, 0x0076];
+
+/// What there is to say about a drafter that was trained behind a 3-tap fusion: no program runs the
+/// fusion yet (ADR-013 §8.4), and the drafter goes on without it. Nothing else would tell, because
+/// verification keeps the output right and only the acceptance suffers. `open` and `doctor` say it;
+/// this goes when §8.4 lands.
+pub fn unfused_drafter(art: &Artifact) -> Option<&'static str> {
+    art.tensors.iter().any(|t| THREE_TAP_ROLES.contains(&t.role)).then_some(
+        "this artifact has a 3-tap drafter (mtp.eagle3.fc_3tap) and this build does not run its fusion: \
+         it drafts from the last layer alone, so fewer drafts are accepted; the output is the same",
+    )
+}
+
+/// The Q2 screens as the flags set them. `--no-head-screen` is the full-head side of an A/B, so it
+/// takes the screen off the draft head as well; `--no-draft-screen` takes it off that one alone.
+fn head_config(e: &EngineArgs) -> HeadConfig {
+    HeadConfig { screen: !e.no_head_screen, draft_screen: !(e.no_head_screen || e.no_draft_screen), audit_every: e.head_audit, ..HeadConfig::default() }
+}
+
 /// Opens the artifact into a ready engine. The timeline stays open: the caller closes it with
 /// [`Loaded::ready`] once whatever it does before serving (a warm-up, the HTTP bind) is done.
 pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let origin = startup::origin();
     let args_s = origin.elapsed().as_secs_f64();
-    let arch_id = peek_arch(path)?;
-    if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO) {
-        return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
-    }
-    let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p)?;
+    let arch_id = declared_arch(path)?;
+    let router = router_config(e);
+    let mut ssd = None;
+    let mut checked = |store: &MmapStore, caps: &DeviceCaps| wire::cache::open_ssd(e, store, caps, &router).map(|opening| ssd = opening);
+    let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p, &mut checked)?;
     let mut st = Startup::default();
     // §7.5 budgets process start and argument parsing with the header, footer and index checks.
     st.add("verify", args_s + load.verify_s);
     st.add("context", context_s);
     st.add("map", load.map_s - load.verify_s + load.populate_s);
-    st.add("register", load.register_s + load.alloc_s + load.copy_s + load.prefault_s + load.mlock_s);
+    st.add("register", load.register_s + load.alloc_s + load.copy_s + load.check_s + load.prefault_s + load.mlock_s);
     st.add("tokenizer", tokenizer_s);
     st.verify_payload_s = load.verify_payload_s;
     let store = Arc::new(store);
@@ -290,18 +394,16 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         register_s = load.register_s,
         alloc_s = load.alloc_s,
         copy_s = load.copy_s,
+        check_s = load.check_s,
         "artifact loaded"
     );
     let t = Instant::now();
-    let router =
-        RouterConfig { min_k: e.router_min_k, cum_mass: e.router_cum_mass, unpruned_blocks: e.router_unpruned_blocks.clone(), pruning: !e.no_router_pruning };
-    let arch = sparkplug_models::arch_from_store(store.as_ref(), &router)?;
+    let (arch, router, runtime_profile, max_context) = architecture(&store, e)?;
     let bind_s = t.elapsed().as_secs_f64();
-    let max_context = e.max_context.min(arch.spec().max_context);
-    let max_context = max_context - max_context % 64;
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let t = Instant::now();
-    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
+    let slots = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
+    let (pool, caches) = wire::cache::pool(slots, e, ssd, backend.as_mut())?;
     st.add("state", t.elapsed().as_secs_f64());
     let ps = pool.stats();
     tracing::info!(stage = "state", elapsed_s = startup::since_process_start(), "state pool allocated");
@@ -309,7 +411,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let payload = art.payload_span();
     let from_page_cache = if load.device_bytes + load.pinned_bytes == 0 { payload } else { load.zero_copy_bytes };
     let memory_plan = format!(
-        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved, {:.3} GiB of rings · checkpoints up to {:.3} GiB",
+        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}",
         gib(payload),
         gib(load.device_bytes),
         gib(load.pinned_bytes),
@@ -320,23 +422,26 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         gib(ps.kv_bytes_reserved),
         gib(ps.ring_bytes),
         gib(p.checkpoint_budget),
+        if e.ram_tier > 0 { format!(" · RAM tier {:.3} GiB", gib(e.ram_tier)) } else { String::new() },
     );
     let artifact_kind = (art.arch().name(), art.recipe().name().to_string());
-    let state_plan_bytes = ps.kv_bytes_reserved + ps.ring_bytes + p.checkpoint_budget;
+    let state_plan_bytes = ps.kv_bytes_reserved + ps.ring_bytes + p.checkpoint_budget + e.ram_tier;
     let mut cfg = EngineConfig {
         max_context,
         queue_capacity: p.queue_capacity,
         max_prefill_rows: p.max_prefill_rows,
+        interleaved_prefill_rows: p.interleaved_prefill_rows,
         max_concurrency: p.max_concurrency,
         default_k: e.mtp_k,
         router,
+        runtime_profile,
         ..Default::default()
     };
-    cfg.head.screen = !e.no_head_screen;
-    cfg.head.draft_screen = !e.no_draft_screen;
+    cfg.head = head_config(e);
     cfg.dual_stream = !e.no_dual_stream;
     cfg.step_batch = e.step_batch;
-    cfg.head.audit_every = e.head_audit;
+    cfg.full_k_batch = e.mtp_full_batch;
+    e.drafts.configure(&mut cfg, p.k_policy);
     cfg.precapture = match e.precapture {
         crate::cli::PrecaptureArg::Default => sparkplug_core::engine::Precapture::Default,
         crate::cli::PrecaptureArg::All => sparkplug_core::engine::Precapture::All,
@@ -345,10 +450,15 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     cfg.telemetry.enabled = !e.no_telemetry;
     let uuid_hex = sparkplug_format::checksum::hex(&art.header.uuid);
     let t = Instant::now();
-    let engine = Engine::open(cfg, EngineParts { arch, weights: store.clone(), backend, pool: Box::new(pool) })?;
+    let engine = Engine::open_with_drafter(cfg, EngineParts { arch, weights: store.clone(), backend, pool }, e.drafts.factory()?)?;
+    caches.publish(engine.telemetry());
     let k = engine.info().effective_k(e.mtp_k);
     if k != e.mtp_k {
         tracing::info!("--mtp-k {}: this artifact and backend run K = {k}", e.mtp_k);
+    }
+    // Without a drafter's program (max_k 0) there is no acceptance to lose.
+    if let Some(what) = unfused_drafter(art).filter(|_| engine.info().max_k > 0) {
+        tracing::warn!("{what}");
     }
     // Binding and the engine's own start; the step graphs of M2 are captured in this stage.
     st.add("graph", bind_s + t.elapsed().as_secs_f64());
@@ -392,7 +502,7 @@ pub fn open_ready(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
 impl Loaded {
     /// Closes the start-up timeline: `warmup_s` is what the caller spent between the engine and
     /// ready. Exports it (`sparkplug_cold_start_seconds`, `sparkplug_weights_bytes`) and logs one
-    /// line per stage, the tier and why, the memory plan, then `ready in <t> s`.
+    /// line per stage, the tier and why, the runtime profile, the memory plan, then `ready in <t> s`.
     pub fn ready(&mut self, warmup_s: f64) {
         self.startup.add("warmup", warmup_s);
         self.startup.total_s = self.origin.elapsed().as_secs_f64();
@@ -413,6 +523,15 @@ impl Loaded {
             tracing::info!("{line}");
         }
         tracing::info!("residency {} ({})", self.residency, self.tier_reason);
+        // `self.profile` is the kernel profiler's handle; the runtime profile is what the engine reports.
+        let served = self.engine.info().runtime_profile;
+        tracing::info!(
+            "runtime profile {} (requested {}; {} routed and {} dense-MLP blocks)",
+            served.resolved.name(),
+            served.requested.name(),
+            served.evidence.routed_blocks,
+            served.evidence.dense_blocks
+        );
         tracing::info!("memory plan: {}", self.memory_plan);
         tracing::info!(
             "ready in {:.3} s of {:.2} s (backend {}, residency {})",
@@ -428,6 +547,11 @@ impl Loaded {
     /// in. Milliseconds, so it is asked after ready.
     pub fn pmd_mapped_bytes(&self) -> u64 {
         self.store.pmd_mapped_bytes()
+    }
+
+    /// The artifact, for what it says about its model besides the weights.
+    pub fn artifact(&self) -> &dyn WeightStore {
+        self.store.as_ref()
     }
 
     /// Payload bytes of the artifact (what `pmd_mapped_bytes` is a part of).
@@ -452,5 +576,49 @@ impl Loaded {
             r.finish().map_err(|e| Fail::new(crate::fail::IO, format!("--trace-out: {e}")))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+
+    fn engine_args(flags: &[&str]) -> EngineArgs {
+        let argv = ["sparkplug", "run", "m.splug", "-p", "x"].iter().chain(flags);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Run(a) => a.engine,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_drafter_with_a_three_tap_fusion_is_told_from_a_plain_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, built) = sparkplug_format::fixture::build_artifact(dir.path(), 7, sparkplug_core::ids::RecipeId::W25_INT4_MXFP8).unwrap();
+        let (mut art, _) = Artifact::open(&built.output).unwrap();
+        assert_eq!(unfused_drafter(&art), None, "the plain MTP drafter has nothing to fuse");
+        let plain = art.tensors.clone();
+        for role in THREE_TAP_ROLES {
+            art.tensors = plain.clone();
+            art.tensors[0].role = role;
+            assert!(unfused_drafter(&art).is_some_and(|what| what.contains("3-tap")), "{role:#06x}");
+        }
+    }
+
+    /// An A/B against the screens needs a side that has none: `--no-head-screen` leaves no screen on,
+    /// the draft head's included.
+    #[test]
+    fn no_head_screen_turns_both_screens_off() {
+        let screens = |flags: &[&str]| {
+            let c = head_config(&engine_args(flags));
+            (c.screen, c.draft_screen)
+        };
+        assert_eq!(screens(&[]), (true, true));
+        assert_eq!(screens(&["--no-head-screen"]), (false, false));
+        assert_eq!(screens(&["--no-draft-screen"]), (true, false));
+        assert_eq!(screens(&["--no-head-screen", "--no-draft-screen"]), (false, false));
+        assert_eq!(head_config(&engine_args(&["--head-audit", "7"])), HeadConfig { audit_every: 7, ..HeadConfig::default() });
     }
 }

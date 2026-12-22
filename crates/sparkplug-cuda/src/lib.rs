@@ -231,6 +231,11 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     fn device_info(&self) -> Option<SpkDeviceInfo> {
         Some(*self.inner.info())
     }
+    /// All the rows a control block holds: a row of a window has the bits of a step of its own in
+    /// every family (tests/batch.rs, tests/gdp.rs, tests/linear.rs, tests/experts.rs).
+    fn max_window_rows(&self) -> u32 {
+        sparkplug_core::arch::WindowLimits::MAX_ROWS
+    }
     fn host_ptr(&self, dev: sparkplug_core::backend::Dev, bytes: u64) -> Option<*mut u8> {
         self.inner.host_range(dev, bytes)
     }
@@ -250,6 +255,9 @@ impl sparkplug_core::backend::Backend for CudaBackend {
         bytes: u64,
     ) -> Result<Option<sparkplug_core::backend::StreamRead>, BackendError> {
         self.inner.stream_read(src, bytes, Some(dst)).map(Some)
+    }
+    fn crc32c(&mut self, dev: sparkplug_core::backend::Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        self.inner.crc32c(dev, bytes).map(Some)
     }
 }
 

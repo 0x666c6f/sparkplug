@@ -2,8 +2,15 @@
 //! --url` and to ask a spawned `serve` for `/healthz` and `/metrics`: GET, POST with a JSON body,
 //! and a POST whose response is read as server-sent events with the arrival time of each. One
 //! connection per request (`Connection: close`), plain HTTP only, `std::net` and nothing else.
+//!
+//! A request may stay silent for its timeout, and only an answer breaks the silence: on an event
+//! stream the `data:` events do, the `: keep-alive` comments a server sends while a request waits
+//! do not. A request the server never starts therefore ends in an error, however alive its
+//! connection looks.
+use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Where requests go: `http://host:port` and, if the server wants one, a bearer token.
@@ -137,13 +144,59 @@ impl<R: BufRead> Read for Body<R> {
     }
 }
 
+/// How long an answer may stay silent, counted from the last thing that broke the silence.
+struct Silence {
+    limit: Duration,
+    since: Cell<Instant>,
+}
+
+impl Silence {
+    fn broken(&self) {
+        self.since.set(Instant::now());
+    }
+}
+
+/// The socket under a [`Silence`]: every read waits for what is left of it and no longer, so bytes
+/// that say nothing — a comment, a line sent byte by byte — buy a stalled answer no time.
+struct Timed {
+    stream: TcpStream,
+    silence: Rc<Silence>,
+    /// Any byte breaks the silence: the answer comes in one piece, not as events.
+    any_byte: bool,
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.silence.limit.saturating_sub(self.silence.since.get().elapsed());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        let n = self.stream.read(buf)?;
+        if self.any_byte {
+            self.silence.broken();
+        }
+        Ok(n)
+    }
+}
+
+/// What the client expects back, which decides what breaks the silence of the answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Expect {
+    /// One body, read whole.
+    Whole,
+    /// Server-sent events.
+    Events,
+}
+
 /// A request sent and its answer read up to the body.
 struct Exchange {
     /// The socket, to hang up on.
     stream: TcpStream,
     status: u16,
     headers: Vec<(String, String)>,
-    body: Body<BufReader<TcpStream>>,
+    body: Body<BufReader<Timed>>,
+    silence: Rc<Silence>,
 }
 
 fn io_err(e: io::Error) -> HttpError {
@@ -203,7 +256,6 @@ impl Endpoint {
             match TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(5))) {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
-                    s.set_read_timeout(Some(timeout)).map_err(io_err)?;
                     s.set_write_timeout(Some(timeout)).map_err(io_err)?;
                     return Ok(s);
                 }
@@ -213,9 +265,11 @@ impl Endpoint {
         Err(HttpError::Connect(last))
     }
 
-    /// Sends one request and reads the status line and the headers.
-    fn exchange(&self, method: &str, path: &str, body: Option<&str>, accept: &str, timeout: Duration) -> Result<Exchange, HttpError> {
+    /// Sends one request and reads the status line and the headers. The silence `timeout` allows
+    /// starts when the request is sent, and again at the end of the headers.
+    fn exchange(&self, method: &str, path: &str, body: Option<&str>, expect: Expect, timeout: Duration) -> Result<Exchange, HttpError> {
         let mut s = self.connect(timeout)?;
+        let accept = if expect == Expect::Events { "text/event-stream" } else { "application/json, text/plain" };
         let mut req = format!(
             "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: {accept}\r\nUser-Agent: sparkplug-bench\r\n",
             self.base,
@@ -233,7 +287,9 @@ impl Endpoint {
             s.write_all(b.as_bytes()).map_err(io_err)?;
         }
         s.flush().map_err(io_err)?;
-        let mut r = BufReader::new(s.try_clone().map_err(io_err)?);
+        let silence = Rc::new(Silence { limit: timeout, since: Cell::new(Instant::now()) });
+        let stream = s.try_clone().map_err(io_err)?;
+        let mut r = BufReader::new(Timed { stream, silence: silence.clone(), any_byte: expect == Expect::Whole });
         let mut line = String::new();
         if r.read_line(&mut line).map_err(io_err)? == 0 {
             return Err(HttpError::Protocol("the server closed the connection without answering".into()));
@@ -265,11 +321,12 @@ impl Endpoint {
         } else {
             (BodyKind::UntilClose, 0)
         };
-        Ok(Exchange { stream: s, status, headers, body: Body { r, kind, left, started: false, done: false } })
+        silence.broken();
+        Ok(Exchange { stream: s, status, headers, body: Body { r, kind, left, started: false, done: false }, silence })
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&str>, timeout: Duration) -> Result<Response, HttpError> {
-        let mut x = self.exchange(method, path, body, "application/json, text/plain", timeout)?;
+        let mut x = self.exchange(method, path, body, Expect::Whole, timeout)?;
         let mut body = vec![];
         x.body.read_to_end(&mut body).map_err(io_err)?;
         Ok(Response { status: x.status, headers: x.headers, body })
@@ -286,9 +343,10 @@ impl Endpoint {
     /// POSTs `body` and reads the answer as server-sent events: `on_event(data, arrival)` for the
     /// payload of each `data:` event, in order, until `[DONE]`, the end of the stream, or until it
     /// returns `false` — the client then hangs up, which is how a disconnect is exercised. Any
-    /// status but 200 is an error carrying the body.
+    /// status but 200 is an error carrying the body, and so is a stream without an event for
+    /// `timeout`, whatever comments it carries.
     pub fn post_sse(&self, path: &str, body: &str, timeout: Duration, on_event: &mut dyn FnMut(&str, Instant) -> bool) -> Result<SseEnd, HttpError> {
-        let Exchange { stream: s, status, body: b, .. } = self.exchange("POST", path, Some(body), "text/event-stream", timeout)?;
+        let Exchange { stream: s, status, body: b, silence, .. } = self.exchange("POST", path, Some(body), Expect::Events, timeout)?;
         let mut r = BufReader::new(b);
         if status != 200 {
             let mut text = String::new();
@@ -298,13 +356,20 @@ impl Endpoint {
         let (mut data, mut line, mut pending) = (String::new(), String::new(), false);
         loop {
             line.clear();
-            if r.read_line(&mut line).map_err(io_err)? == 0 {
+            let n = r.read_line(&mut line).map_err(|e| match io_err(e) {
+                HttpError::Io(m) if silence.since.get().elapsed() >= silence.limit => {
+                    HttpError::Io(format!("{m}: no event for {} s, keep-alive comments aside", silence.limit.as_secs_f64()))
+                }
+                other => other,
+            })?;
+            if n == 0 {
                 return Ok(SseEnd::Closed);
             }
             let l = line.trim_end_matches(['\r', '\n']);
             if l.is_empty() {
                 if pending {
                     let at = Instant::now();
+                    silence.broken();
                     if data == "[DONE]" {
                         return Ok(SseEnd::Done);
                     }
@@ -505,6 +570,56 @@ mod tests {
         });
         assert_eq!((end, ticks), (Ok(SseEnd::HungUp), 3));
         assert!(rx.recv_timeout(T).unwrap() >= 3, "the server saw the disconnect and stopped");
+    }
+
+    #[test]
+    fn only_events_break_the_silence_of_a_stream() {
+        let url = serve(|req, mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+            let every = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+            if req.body.contains("events") {
+                // Slower as a whole than the timeout, never silent for as long.
+                for _ in 0..6 {
+                    every(100);
+                    let _ = s.write_all(b": keep-alive\n\ndata: tick\n\n");
+                }
+                let _ = s.write_all(b"data: [DONE]\n\n");
+            } else if req.body.contains("comments") {
+                while s.write_all(b": keep-alive\n\n").is_ok() {
+                    every(20);
+                }
+            } else {
+                let _ = s.write_all(b"data: ");
+                while s.write_all(b"x").is_ok() {
+                    every(20);
+                }
+            }
+        });
+        // On a machine with more work than cores, the server's thread may not run for 0.4 s. A report
+        // of that (`starved`) says nothing about events and comments, so the client asks again.
+        let ask = |what: &str, starved: fn(&str) -> bool| {
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let (t0, mut n) = (Instant::now(), 0);
+                let r = Endpoint::parse(&url, None).unwrap().post_sse("/x", what, Duration::from_millis(400), &mut |_, _| {
+                    n += 1;
+                    true
+                });
+                if tries == 20 || !matches!(&r, Err(HttpError::Io(m)) if starved(m)) {
+                    return (r, n, t0.elapsed());
+                }
+            }
+        };
+        let (r, n, took) = ask("events", |m| m.starts_with("timed out"));
+        assert_eq!((r, n), (Ok(SseEnd::Done), 6));
+        assert!(took >= Duration::from_millis(600), "{took:?}");
+        for what in ["comments", "one endless line"] {
+            let (r, n, took) = ask(what, |m| m == "timed out waiting for the server");
+            let Err(HttpError::Io(m)) = r else { panic!("{what}: {r:?}") };
+            assert_eq!((m.as_str(), n), ("timed out waiting for the server: no event for 0.4 s, keep-alive comments aside", 0), "{what}");
+            assert!(took >= Duration::from_millis(400) && took < T, "{what}: {took:?}");
+        }
     }
 
     #[test]

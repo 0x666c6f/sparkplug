@@ -4,16 +4,22 @@
 //! models exactly that: allocations are host buffers whose addresses it hands out, and adopted
 //! regions (the weight image) are addressed in place. Every access is bounds-checked against the
 //! region table and copies in or out, so no Rust reference ever aliases backend memory.
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use super::guard::{Access, Running};
 use crate::backend::Dev;
 use crate::error::BackendError;
+use crate::ids::SlotId;
 use crate::numerics;
 
 struct Region {
     len: u64,
     writable: bool,
+    /// A state allocation, and the slot it belongs to once a step has run in it ([`super::guard`]).
+    state: bool,
+    owner: Option<SlotId>,
     /// Owned storage for allocations; `None` for adopted regions (owned by the caller).
     _owned: Option<Box<[u64]>>,
 }
@@ -29,6 +35,11 @@ pub struct Mem {
     /// Decoded forms of tensors in read-only regions, by `(address, bytes, tag)` ([`Mem::memo`]).
     memo: HashMap<(Dev, u64, u64), Arc<Vec<f32>>>,
     memo_bytes: usize,
+    /// Slot isolation ([`super::guard`]): off, the kernel that is running (`None`: the host), and
+    /// the accesses of the batched call it belongs to.
+    unguarded: bool,
+    running: Option<Running>,
+    log: RefCell<Vec<Access>>,
 }
 
 impl Mem {
@@ -37,7 +48,7 @@ impl Mem {
         let words = bytes.div_ceil(8).max(1) as usize;
         let mut b = vec![0u64; words].into_boxed_slice();
         let addr = b.as_mut_ptr() as u64;
-        self.regions.insert(addr, Region { len: bytes.max(1), writable: true, _owned: Some(b) });
+        self.regions.insert(addr, Region { len: bytes.max(1), writable: true, state: false, owner: None, _owned: Some(b) });
         self.allocated += bytes;
         addr
     }
@@ -54,7 +65,44 @@ impl Mem {
     /// Registers caller-owned memory. The caller guarantees it outlives every access.
     pub fn adopt(&mut self, addr: Dev, bytes: u64, writable: bool) {
         self.forget();
-        self.regions.insert(addr, Region { len: bytes, writable, _owned: None });
+        self.regions.insert(addr, Region { len: bytes, writable, state: false, owner: None, _owned: None });
+    }
+
+    /// Whether kernels are held to the state of their own slot (on unless a test turns it off, to
+    /// see what a fault does): see [`super::guard`].
+    pub fn guard_slots(&mut self, on: bool) {
+        self.unguarded = !on;
+    }
+
+    pub(super) fn guarded(&self) -> bool {
+        !self.unguarded
+    }
+
+    /// Makes the allocation at `addr` one a slot can own.
+    pub(super) fn hold_state(&mut self, addr: Dev) {
+        if let Some(r) = self.regions.get_mut(&addr) {
+            r.state = true;
+        }
+    }
+
+    /// The slot that owns the allocation `addr` lies in.
+    pub(super) fn owner(&self, addr: Dev) -> Option<SlotId> {
+        self.regions.range(..=addr).next_back().filter(|(start, r)| addr < *start + r.len).and_then(|(_, r)| r.owner)
+    }
+
+    /// The slot that owns the state allocation `addr` lies in: `slot`, if none did. `None` where
+    /// there is no state.
+    pub(super) fn claim(&mut self, addr: Dev, slot: SlotId) -> Option<SlotId> {
+        let (_, r) = self.regions.range_mut(..=addr).next_back().filter(|(start, r)| r.state && addr < **start + r.len)?;
+        Some(*r.owner.get_or_insert(slot))
+    }
+
+    pub(super) fn set_running(&mut self, k: Option<Running>) {
+        self.running = k;
+    }
+
+    pub(super) fn take_log(&mut self) -> Vec<Access> {
+        std::mem::take(self.log.get_mut())
     }
 
     pub fn allocated_bytes(&self) -> u64 {
@@ -116,19 +164,31 @@ impl Mem {
         if write && !r.writable {
             return Err(BackendError::Invalid(format!("write to read-only region at {addr:#x}")));
         }
+        if let Some(k) = &self.running {
+            k.admit(r.owner, addr, len, write)?;
+            if r.writable {
+                k.record(&mut self.log.borrow_mut(), addr, len, write);
+            }
+        }
         Ok(())
     }
 
     pub fn read(&self, addr: Dev, len: usize) -> Result<Vec<u8>, BackendError> {
-        self.check(addr, len as u64, false)?;
         let mut out = vec![0u8; len];
-        if len > 0 {
+        self.read_into(addr, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::read`] into `out`: the host's reads of the control block allocate nothing.
+    pub fn read_into(&self, addr: Dev, out: &mut [u8]) -> Result<(), BackendError> {
+        self.check(addr, out.len() as u64, false)?;
+        if !out.is_empty() {
             // SAFETY: the range lies inside a live region (checked above); regions are either owned
             // by this table or adopted under the caller's lifetime guarantee. We copy, so no
             // reference to the region outlives this call.
-            unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), len) };
+            unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn write(&mut self, addr: Dev, data: &[u8]) -> Result<(), BackendError> {

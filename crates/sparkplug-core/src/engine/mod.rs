@@ -2,32 +2,45 @@
 //!
 //! One OS thread owns the backend, the state pool and the bound architecture; the bounded FIFO
 //! queue is its command channel. Up to `min(max_concurrency, slots)` requests are active at once,
-//! each in its own slot; the decoding ones advance together, up to `step_batch` slots to a step
-//! program — multi-slot continuous batching (ADR-003 revised). There is no lock around the model.
+//! each in its own slot. The engine works in rounds: one prefill pass for a prompt that is not read
+//! yet, or a few short ones, and then one step for every stream, up to `step_batch` of them to a
+//! step program — multi-slot continuous batching (ADR-003 revised). There is no lock around the
+//! model.
+mod admit;
 pub mod batch;
+mod constraint;
+mod draft;
 mod fifo;
+mod host;
+pub mod k;
 mod metrics;
 mod prefill;
+mod prefix;
 pub mod request;
 mod step;
+mod window;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use batch::{DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use batch::{drafts_for_batch, drafts_for_rows, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use constraint::Constraint;
+pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow};
+pub use k::{KPolicy, StepCosts};
 pub use metrics::{EngineStats, TransitionLog};
-pub use prefill::DEFAULT_PREFILL_CHUNK_ROWS;
+pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
 
 use crate::arch::ModelArch;
-use crate::backend::Backend;
+use crate::backend::{Backend, SPK_FULL_K_ENTRIES};
 use crate::error::{EngineError, Rejected};
 use crate::ids::{ArchId, RecipeId, RequestId};
+use crate::profile::{ProfileError, ProfileEvidence, ProfileResolution, RuntimeProfile};
 use crate::state::StatePool;
 use crate::telemetry::{Telemetry, TelemetryConfig};
-use crate::weights::WeightStore;
+use crate::weights::{TensorDesc, WeightStore};
 use fifo::{Fifo, Queued};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,19 +117,37 @@ impl Default for CacheConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineConfig {
     pub max_context: u32,
+    /// The K of a request that does not name one, or the most the engine picks for it (`k_policy`).
     pub default_k: u8,
     /// Requests active at once (`--max-concurrency`, 1 ..= 16, default 8), bounded by the slots.
     pub max_concurrency: u32,
-    /// The most decoding slots one step program advances (`--step-batch`, 1 ..= 8, default 8); 1
-    /// runs a program per slot. The tokens are the same either way.
+    /// The most decoding slots one step program advances (`--step-batch`, default 8): 1 ..= 16,
+    /// bounded by what the backend takes (`DeviceCaps::step_entries`) and the architecture's program
+    /// (`ModelArch::max_step_entries`). 1 runs a program per slot. The tokens are the same either way.
     pub step_batch: u32,
+    /// Who picks the K of a request that does not name one: the engine, program by program, or nobody.
+    /// The tokens are the same either way.
+    pub k_policy: KPolicy,
+    /// Where nobody picks it: the most slots of a step program that makes `default_k` (or the request's
+    /// K) drafts for each; a larger one makes one (`--mtp-full-batch`, 0 ..= 8). The tokens are the same
+    /// either way.
+    pub full_k_batch: u32,
+    /// Windows of drafts the host writes.
+    pub host_drafts: HostDraftConfig,
+    /// Requests that may wait while every slot is in use; `submit` refuses the next.
     pub queue_capacity: usize,
+    /// Rows per prefill pass, 1 ..= 8,192.
     pub max_prefill_rows: u32,
+    /// Rows read between two tokens of the streams, 1 ..= 8,192 and never more than
+    /// `max_prefill_rows`: one pass, or a few short prompts that take no longer.
+    pub interleaved_prefill_rows: u32,
     pub precapture: Precapture,
     pub router: RouterConfig,
     pub head: HeadConfig,
     pub cache: CacheConfig,
     pub telemetry: TelemetryConfig,
+    /// The runtime profile asked for (`--profile`, ADR-011); `auto` follows the artifact.
+    pub runtime_profile: RuntimeProfile,
     /// Dual stream (ADR-013 §3; on unless `--no-dual-stream`): a step's MoE blocks run their
     /// routed experts beside the mixer, on the backend's second stream. The tokens are the same
     /// either way.
@@ -136,17 +167,33 @@ impl Default for EngineConfig {
             max_context: 131_072,
             default_k: 2,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
-            step_batch: MAX_STEP_BATCH,
+            step_batch: DEFAULT_STEP_BATCH,
+            k_policy: KPolicy::default(),
+            full_k_batch: SPK_FULL_K_ENTRIES,
+            host_drafts: HostDraftConfig::default(),
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
+            interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
             precapture: Precapture::Default,
             router: RouterConfig::default(),
             head: HeadConfig::default(),
             cache: CacheConfig::default(),
             telemetry: TelemetryConfig::default(),
+            runtime_profile: RuntimeProfile::Auto,
             dual_stream: true,
         }
     }
+}
+
+/// Resolves a requested runtime profile against an artifact's tensor table and refuses settings
+/// the resolved profile would have to ignore (ADR-011). `Engine::open` applies it; a caller may
+/// apply it earlier, to fail before anything is allocated.
+pub fn resolve_runtime_profile(requested: RuntimeProfile, router: &RouterConfig, tensors: &[TensorDesc]) -> Result<ProfileResolution, ProfileError> {
+    let resolution = requested.resolve(ProfileEvidence::from_tensors(tensors))?;
+    if !resolution.resolved.routes_experts() && *router != RouterConfig::default() {
+        return Err(ProfileError::RouterSettingsWithoutRouter);
+    }
+    Ok(resolution)
 }
 
 /// The four adapters an engine is wired from.
@@ -167,9 +214,15 @@ pub struct ModelInfo {
     pub bos: u32,
     pub eos: u32,
     pub backend: String,
-    /// The largest K a step runs with: the architecture's, or 0 when the artifact has no drafter
-    /// or the backend's kernels do not run its program.
+    /// The largest K a step runs with: the architecture's, within the rows the backend computes
+    /// exactly ([`Backend::max_window_rows`]), or 0 when the artifact has no drafter or the
+    /// backend's kernels do not run its program.
     pub max_k: u8,
+    /// The most drafts of a window the host writes, a host drafter's or forced ones: 0 on a backend whose
+    /// kernels cannot verify drafts.
+    pub max_host_k: u8,
+    /// The runtime profile this engine runs, what was asked for and what the artifact showed (ADR-011).
+    pub runtime_profile: ProfileResolution,
 }
 
 impl ModelInfo {
@@ -179,7 +232,8 @@ impl ModelInfo {
     }
 }
 
-/// Engine lifecycle (ARCHITECTURE.md §7.1).
+/// Engine lifecycle (ARCHITECTURE.md §7.1). `Failed` is terminal: a device error, a numeric fault or
+/// a panic on the engine thread ends the engine, and only a new process brings it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
     Starting,
@@ -199,9 +253,20 @@ impl Health {
     }
 }
 
+/// Locks `m` even if a thread panicked while it held the lock: what the engine shares behind one —
+/// counters, the transition log, the queue — is whole between any two statements, and `/healthz` and
+/// `/metrics` have to answer after a panic too.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(crate) struct Shared {
     pub fifo: Fifo,
-    pub health: std::sync::atomic::AtomicU8,
+    health: AtomicU8,
+    /// What moved the engine to `Failed`: set before the health says so, once.
+    fault: OnceLock<EngineError>,
+    /// Notified when it does ([`Engine::failed`]).
+    failure: tokio::sync::Notify,
     pub stats: Mutex<EngineStats>,
     pub log: Mutex<TransitionLog>,
     pub next_id: AtomicU64,
@@ -212,19 +277,68 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub fn set_health(&self, h: Health) {
-        self.health.store(h.code(), Ordering::SeqCst);
+    fn new(slots: usize, queue_capacity: usize, tel: Telemetry) -> Shared {
+        Shared {
+            fifo: Fifo::new(slots, queue_capacity),
+            health: AtomicU8::new(Health::Starting.code()),
+            fault: OnceLock::new(),
+            failure: tokio::sync::Notify::new(),
+            stats: Mutex::new(EngineStats::default()),
+            log: Mutex::new(TransitionLog::default()),
+            next_id: AtomicU64::new(1),
+            deadline: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+            tel: Arc::new(tel),
+        }
     }
     pub fn health(&self) -> Health {
         Health::from_code(self.health.load(Ordering::SeqCst))
     }
+    /// Moves the lifecycle on, from any state but `Failed`, which nothing replaces.
+    pub fn set_health(&self, h: Health) {
+        let mut now = self.health();
+        while now != Health::Failed {
+            match self.health.compare_exchange(now.code(), h.code(), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(other) => now = Health::from_code(other),
+            }
+        }
+    }
+    /// `from` → `to` if the engine is still in `from`: a drain or a failure that began meanwhile stands.
+    pub fn turn(&self, from: Health, to: Health) {
+        let _ = self.health.compare_exchange(from.code(), to.code(), Ordering::SeqCst, Ordering::SeqCst);
+    }
+    /// The engine has failed, by `e` or by the fault before it: it takes nothing from here on, and
+    /// the requests still waiting fail with it. The active ones are the engine thread's to fail.
+    pub fn fail(&self, e: &EngineError) {
+        let _ = self.fault.set(e.clone());
+        self.set_health(Health::Failed);
+        for q in self.fifo.close() {
+            step::fail_unrun(self, q, e.clone());
+        }
+        self.failure.notify_waiters();
+    }
+    async fn failed(&self) -> EngineError {
+        loop {
+            // Registered before the look, so a failure between the two still wakes this.
+            let woken = self.failure.notified();
+            if let Some(e) = self.fault.get() {
+                return e.clone();
+            }
+            woken.await;
+        }
+    }
     pub fn transition(&self, id: RequestId, s: RequestState) {
-        self.log.lock().unwrap().push(id, s);
+        locked(&self.log).push(id, s);
     }
     pub fn stat(&self, f: impl FnOnce(&mut EngineStats)) {
-        f(&mut self.stats.lock().unwrap());
+        f(&mut locked(&self.stats));
     }
 }
+
+/// Events a stream holds for a client that is slow to read. A stream that is full takes no steps
+/// until its client has read on; the others go on.
+const EVENTS: usize = 4_096;
 
 pub struct Engine {
     shared: Arc<Shared>,
@@ -237,11 +351,19 @@ impl Engine {
     /// Wires the engine from its adapters and starts the engine thread. Returns once the
     /// architecture is bound and the engine is `Ready`, or with the start-up error.
     pub fn open(cfg: EngineConfig, parts: EngineParts) -> Result<Engine, EngineError> {
+        Self::open_with_drafter(cfg, parts, None)
+    }
+
+    /// [`Engine::open`] with a host drafter: `drafter` builds one [`HostDrafter`] for every request that
+    /// can be active, at start-up, and the engine lends one to each it admits. Its drafts fill windows of
+    /// up to [`ModelInfo::max_host_k`] drafts, as many as pay; the tokens emitted are those of K = 0.
+    pub fn open_with_drafter(cfg: EngineConfig, parts: EngineParts, drafter: Option<HostDrafterFactory>) -> Result<Engine, EngineError> {
         if cfg.max_context < 64 || cfg.max_context > 524_288 || cfg.max_context % 64 != 0 {
             return Err(EngineError::Config("max_context must be a multiple of 64 in [64, 524288]".into()));
         }
-        if cfg.queue_capacity == 0 || cfg.max_prefill_rows == 0 || cfg.max_prefill_rows > 8192 {
-            return Err(EngineError::Config("queue_capacity ≥ 1 and max_prefill_rows in 1..=8192".into()));
+        let pass = 1..=DEFAULT_PREFILL_CHUNK_ROWS;
+        if cfg.queue_capacity == 0 || !pass.contains(&cfg.max_prefill_rows) || !pass.contains(&cfg.interleaved_prefill_rows) {
+            return Err(EngineError::Config("queue_capacity ≥ 1, max_prefill_rows and interleaved_prefill_rows in 1..=8192".into()));
         }
         if cfg.max_concurrency == 0 || cfg.max_concurrency > MAX_CONCURRENCY {
             return Err(EngineError::Config(format!("max_concurrency must be in 1..={MAX_CONCURRENCY}")));
@@ -249,10 +371,16 @@ impl Engine {
         if cfg.step_batch == 0 || cfg.step_batch > MAX_STEP_BATCH {
             return Err(EngineError::Config(format!("step_batch must be in 1..={MAX_STEP_BATCH}")));
         }
+        if let KPolicy::Priced(costs) = cfg.k_policy {
+            costs.validate().map_err(EngineError::Config)?;
+        }
+        cfg.host_drafts.validate().map_err(EngineError::Config)?;
         if parts.weights.arch_id() != parts.arch.id() {
             return Err(EngineError::Config(format!("artifact is for {}, architecture is {}", parts.weights.arch_id().name(), parts.arch.id().name())));
         }
+        let runtime_profile = resolve_runtime_profile(cfg.runtime_profile, &cfg.router, parts.weights.tensors())?;
         let spec = parts.arch.spec().clone();
+        let (max_k, max_host_k) = draft::window_ks(&spec, parts.backend.as_ref(), cfg.host_drafts.max_k);
         let info = ModelInfo {
             name: spec.name.to_string(),
             arch: parts.arch.id(),
@@ -262,24 +390,18 @@ impl Engine {
             bos: spec.bos,
             eos: spec.eos,
             backend: parts.backend.caps().name.clone(),
-            max_k: if parts.backend.caps().mtp_drafter { spec.max_k } else { 0 },
+            max_k,
+            max_host_k,
+            runtime_profile,
         };
-        let shared = Arc::new(Shared {
-            fifo: Fifo::new(cfg.queue_capacity),
-            health: std::sync::atomic::AtomicU8::new(Health::Starting.code()),
-            stats: Mutex::new(EngineStats::default()),
-            log: Mutex::new(TransitionLog::default()),
-            next_id: AtomicU64::new(1),
-            deadline: Mutex::new(None),
-            stopping: AtomicBool::new(false),
-            tel: Arc::new(Telemetry::new(cfg.telemetry)),
-        });
+        let slots = cfg.max_concurrency.min(parts.pool.stats().slots).max(1) as usize;
+        let shared = Arc::new(Shared::new(slots, cfg.queue_capacity, Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile)));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let sh = shared.clone();
         let c = cfg.clone();
         let thread = std::thread::Builder::new()
             .name("sparkplug-engine".into())
-            .spawn(move || step::engine_thread(c, parts, sh, ready_tx))
+            .spawn(move || step::engine_thread(c, parts, runtime_profile.resolved, drafter, sh, ready_tx))
             .map_err(|e| EngineError::Config(format!("cannot spawn the engine thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Engine { shared, info, cfg, thread: Mutex::new(Some(thread)) }),
@@ -310,15 +432,25 @@ impl Engine {
             return Err(Rejected::Invalid(format!("token id {bad} outside the vocabulary")));
         }
         req.sampling.validate().map_err(Rejected::Invalid)?;
+        if req.constraint.is_some() && req.ignore_eos {
+            return Err(Rejected::Invalid("a text under a constraint ends with a stop token: `ignore_eos` does not go with it".into()));
+        }
         if req.prompt.len() as u64 + 1 > self.info.max_context as u64 {
             return Err(Rejected::TooLong { prompt: req.prompt.len(), max_context: self.info.max_context });
         }
         let id = RequestId(self.shared.next_id.fetch_add(1, Ordering::SeqCst));
-        let (tx, rx) = tokio::sync::mpsc::channel(4096);
+        let (tx, rx) = tokio::sync::mpsc::channel(EVENTS);
         let cancel = Arc::new(AtomicBool::new(false));
         let q = Queued { id, req, tx, cancel: cancel.clone(), enqueued: Instant::now() };
         self.shared.stat(|s| s.submitted += 1);
-        match self.shared.fifo.push(q, |q| self.shared.transition(q.id, RequestState::Queued)) {
+        let accepted = |q: &Queued| {
+            // Before the engine can see the request, so that this comes before all of its spans.
+            if let Some(caller) = q.req.trace {
+                self.shared.tel.trace_parent(q.id.0, caller);
+            }
+            self.shared.transition(q.id, RequestState::Queued);
+        };
+        match self.shared.fifo.push(q, accepted) {
             Ok(cancelled) => {
                 for c in cancelled {
                     step::finish_unrun(&self.shared, c, FinishReason::Cancelled);
@@ -347,24 +479,32 @@ impl Engine {
         self.shared.health()
     }
 
+    /// Resolves with the fault once the engine has failed, at once if it already has. `Failed` is
+    /// terminal: a server that waits here ends its process, and whoever supervises it starts a new
+    /// one (API_AND_CLI.md §1.3).
+    pub async fn failed(&self) -> EngineError {
+        self.shared.failed().await
+    }
+
     /// The engine's telemetry (default on): histograms, counters, the span ring.
     pub fn telemetry(&self) -> &Arc<Telemetry> {
         &self.shared.tel
     }
 
     pub fn stats(&self) -> EngineStats {
-        let mut s = self.shared.stats.lock().unwrap().clone();
-        s.queued = self.shared.fifo.len() as u32;
-        s
+        // The queue first: a request that was active and no longer is, is in the counters.
+        let (queued, active) = self.shared.fifo.depth();
+        EngineStats { queued: queued as u32, active: active as u32, ..locked(&self.shared.stats).clone() }
     }
 
     /// The state transitions recorded for a request.
     pub fn request_log(&self, id: RequestId) -> Vec<RequestState> {
-        self.shared.log.lock().unwrap().of(id)
+        locked(&self.shared.log).of(id)
     }
 
     /// Stops admitting, lets the active requests finish until `deadline`, then cancels them; queued
-    /// requests are cancelled. Returns once the engine thread has stopped.
+    /// requests are cancelled. Returns once the engine thread has stopped, with the fault if the
+    /// engine had failed or failed on the way.
     pub fn shutdown(self, deadline: Duration) -> Result<(), EngineError> {
         self.stop(deadline)
     }
@@ -380,20 +520,20 @@ impl Engine {
     }
 
     fn stop(&self, deadline: Duration) -> Result<(), EngineError> {
-        if self.health() != Health::Failed {
-            self.shared.set_health(Health::Draining);
-        }
-        *self.shared.deadline.lock().unwrap() = Some(Instant::now() + deadline);
+        self.shared.set_health(Health::Draining);
+        *locked(&self.shared.deadline) = Some(Instant::now() + deadline);
         self.shared.stopping.store(true, Ordering::SeqCst);
         for q in self.shared.fifo.close() {
             step::finish_unrun(&self.shared, q, FinishReason::Cancelled);
         }
-        if let Some(t) = self.thread.lock().unwrap().take() {
-            t.join().map_err(|_| EngineError::Stopped)?;
+        if let Some(t) = locked(&self.thread).take() {
+            // A thread that ended in a panic has failed the engine itself.
+            let _ = t.join();
         }
-        if self.health() != Health::Failed {
-            self.shared.set_health(Health::Stopped);
+        if let Some(e) = self.shared.fault.get() {
+            return Err(e.clone());
         }
+        self.shared.set_health(Health::Stopped);
         Ok(())
     }
 }
@@ -411,7 +551,7 @@ mod tests {
     #[test]
     fn defaults_are_lossless_multi_slot_with_telemetry_on() {
         let c = EngineConfig::default();
-        assert_eq!((c.max_concurrency, c.max_prefill_rows), (8, 8_192));
+        assert_eq!((c.max_concurrency, c.max_prefill_rows, c.interleaved_prefill_rows), (8, 8_192, 1_024));
         assert!(c.telemetry.enabled);
         assert!(!c.is_lossy());
     }
@@ -432,5 +572,136 @@ mod tests {
         c.router.min_k = 8;
         c.router.cum_mass = 0.95;
         assert!(!c.is_lossy(), "keeping more routes than the recipe is not lossy");
+    }
+
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared::new(1, 2, Telemetry::new(TelemetryConfig::default())))
+    }
+
+    fn fault(m: &str) -> EngineError {
+        EngineError::Device(m.into())
+    }
+
+    #[test]
+    fn failed_is_terminal_and_the_first_fault_stands() {
+        let sh = shared();
+        assert_eq!(sh.health(), Health::Starting);
+        sh.set_health(Health::Ready);
+        sh.turn(Health::Busy, Health::Ready);
+        sh.turn(Health::Ready, Health::Busy);
+        assert_eq!(sh.health(), Health::Busy);
+        // A drain that began meanwhile is not undone by the engine going on with its work.
+        sh.set_health(Health::Draining);
+        sh.turn(Health::Ready, Health::Busy);
+        sh.turn(Health::Busy, Health::Ready);
+        assert_eq!(sh.health(), Health::Draining);
+        sh.fail(&fault("the first"));
+        sh.fail(&fault("the second"));
+        for h in [Health::Ready, Health::Busy, Health::Draining, Health::Stopped] {
+            sh.set_health(h);
+            sh.turn(h, Health::Ready);
+        }
+        assert_eq!((sh.health(), sh.fault.get()), (Health::Failed, Some(&fault("the first"))));
+    }
+
+    #[test]
+    fn an_engine_thread_that_ends_unasked_has_failed_and_one_that_was_stopped_has_not() {
+        let end = |sh: &Arc<Shared>| {
+            let ended = step::Ended(sh.clone());
+            std::thread::spawn(move || drop(ended)).join().unwrap();
+        };
+        let sh = shared();
+        sh.set_health(Health::Busy);
+        end(&sh);
+        assert_eq!(sh.health(), Health::Failed, "nobody asked it to end");
+        assert!(matches!(sh.fifo.pop(), fifo::Next::Stop), "and it takes no more requests");
+        let sh = shared();
+        sh.set_health(Health::Draining);
+        sh.stopping.store(true, Ordering::SeqCst);
+        end(&sh);
+        assert_eq!((sh.health(), sh.fault.get()), (Health::Draining, None));
+        // Stopping, it may still panic: in the teardown of a device, say.
+        let ended = step::Ended(sh.clone());
+        let panicked = std::thread::spawn(move || {
+            let _ended = ended;
+            panic!("injected");
+        });
+        assert!(panicked.join().is_err());
+        assert_eq!(sh.health(), Health::Failed);
+    }
+
+    #[test]
+    fn a_panic_under_a_lock_leaves_the_counters_and_the_queue_usable() {
+        let sh = shared();
+        let held = sh.clone();
+        let panicked = std::thread::spawn(move || {
+            let (_stats, _log, _deadline) = (held.stats.lock().unwrap(), held.log.lock().unwrap(), held.deadline.lock().unwrap());
+            panic!("injected");
+        });
+        assert!(panicked.join().is_err());
+        assert!(sh.stats.is_poisoned() && sh.log.is_poisoned() && sh.deadline.is_poisoned());
+        sh.stat(|s| s.failed += 1);
+        sh.transition(RequestId(7), RequestState::Queued);
+        assert_eq!((locked(&sh.stats).failed, locked(&sh.log).of(RequestId(7)).len(), *locked(&sh.deadline)), (1, 1, None));
+    }
+
+    #[test]
+    fn a_failure_wakes_whoever_waits_for_it_and_answers_whoever_asks_later() {
+        let sh = shared();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let early = sh.clone();
+            let early = tokio::spawn(async move { early.failed().await });
+            // The waiter runs up to its wait; the failure comes from another thread, as the engine's does.
+            tokio::task::yield_now().await;
+            assert!(!early.is_finished());
+            let engine = sh.clone();
+            std::thread::spawn(move || engine.fail(&fault("injected"))).join().unwrap();
+            let within = Duration::from_secs(10);
+            assert_eq!(tokio::time::timeout(within, early).await.expect("the waiter was not woken").unwrap(), fault("injected"));
+            assert_eq!(tokio::time::timeout(within, sh.failed()).await, Ok(fault("injected")));
+        });
+    }
+
+    #[test]
+    fn the_runtime_profile_defaults_to_auto_and_follows_the_tensor_table() {
+        use crate::profile::{test_tensor as tensor, ResolvedProfile};
+        use crate::weights::TensorRole;
+        let c = EngineConfig::default();
+        assert_eq!(c.runtime_profile, RuntimeProfile::Auto);
+        let routed = [tensor(TensorRole::MlpW1, 0), tensor(TensorRole::MoeGate, 1), tensor(TensorRole::MoeExperts, 1)];
+        let dense = [tensor(TensorRole::MlpW1, 0), tensor(TensorRole::MlpW1, 1)];
+        let r = resolve_runtime_profile(c.runtime_profile, &c.router, &routed).unwrap();
+        assert_eq!((r.resolved, r.evidence.routed_blocks, r.evidence.dense_blocks), (ResolvedProfile::Moe, 1, 1));
+        let r = resolve_runtime_profile(c.runtime_profile, &c.router, &dense).unwrap();
+        assert_eq!((r.resolved, r.evidence.routed_blocks, r.evidence.dense_blocks), (ResolvedProfile::Dense, 0, 2));
+        assert_eq!(
+            resolve_runtime_profile(RuntimeProfile::Dense, &c.router, &routed),
+            Err(ProfileError::DenseWithRoutedExperts { routed_blocks: 1 }),
+            "the dense profile has no kernel for a routed block"
+        );
+        let control = resolve_runtime_profile(RuntimeProfile::Moe, &c.router, &dense).unwrap();
+        assert!(control.resolved.routes_experts() && control.overrides_inference(), "an explicit moe on a dense artifact is a control arm");
+    }
+
+    #[test]
+    fn router_settings_are_refused_where_no_router_runs() {
+        use crate::profile::test_tensor as tensor;
+        use crate::weights::TensorRole;
+        let dense = [tensor(TensorRole::MlpW1, 0)];
+        let routed = [tensor(TensorRole::MoeGate, 0), tensor(TensorRole::MoeExperts, 0)];
+        let tuned = RouterConfig { min_k: 4, ..Default::default() };
+        for requested in [RuntimeProfile::Auto, RuntimeProfile::Dense] {
+            assert_eq!(resolve_runtime_profile(requested, &tuned, &dense), Err(ProfileError::RouterSettingsWithoutRouter), "{requested:?}");
+            assert_eq!(
+                resolve_runtime_profile(requested, &RouterConfig { pruning: false, ..Default::default() }, &dense),
+                Err(ProfileError::RouterSettingsWithoutRouter)
+            );
+        }
+        // Where a router runs — or is asked to idle as a control arm — its settings are the caller's.
+        assert!(resolve_runtime_profile(RuntimeProfile::Auto, &tuned, &routed).is_ok());
+        assert!(resolve_runtime_profile(RuntimeProfile::Moe, &tuned, &dense).is_ok());
+        let e: EngineError = ProfileError::RouterSettingsWithoutRouter.into();
+        assert!(matches!(e, EngineError::Config(m) if m.contains("no router")), "a profile error is a configuration error");
     }
 }

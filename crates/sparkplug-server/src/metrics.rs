@@ -56,6 +56,7 @@ pub struct Rates {
 #[derive(Debug)]
 pub struct ServerMetrics {
     outcomes: [AtomicU64; 6],
+    streams_stalled: AtomicU64,
     tool_call_invalid_json: AtomicU64,
     request_seconds: Histogram,
     /// `f64` bits; 0 until a request finished.
@@ -67,6 +68,7 @@ impl Default for ServerMetrics {
     fn default() -> Self {
         ServerMetrics {
             outcomes: Default::default(),
+            streams_stalled: AtomicU64::new(0),
             tool_call_invalid_json: AtomicU64::new(0),
             request_seconds: Histogram::new(LATENCY_BUCKETS_US),
             decode_tps: AtomicU64::new(0),
@@ -82,6 +84,15 @@ impl ServerMetrics {
 
     pub fn outcome(&self, o: Outcome) -> u64 {
         self.outcomes[o as usize].load(Relaxed)
+    }
+
+    /// A stream was broken off because its client did not read it.
+    pub fn stream_stalled(&self) {
+        self.streams_stalled.fetch_add(1, Relaxed);
+    }
+
+    pub fn streams_stalled(&self) -> u64 {
+        self.streams_stalled.load(Relaxed)
     }
 
     pub fn invalid_tool_call_json(&self, n: u64) {
@@ -116,12 +127,6 @@ impl ServerMetrics {
         f64::from_bits(self.prefill_tps.load(Relaxed))
     }
 }
-
-/// The git revision the binary was built from: `SPARKPLUG_GIT_SHA` at build time.
-pub const GIT_SHA: &str = match option_env!("SPARKPLUG_GIT_SHA") {
-    Some(sha) => sha,
-    None => "unknown",
-};
 
 struct Page(String);
 
@@ -172,7 +177,7 @@ pub(crate) fn render(s: &AppState) -> String {
             format!(
                 "{{version=\"{}\",git_sha=\"{}\",arch=\"{}\",recipe=\"{}\",artifact_uuid=\"{}\"}}",
                 env!("CARGO_PKG_VERSION"),
-                label(GIT_SHA),
+                label(&cfg.git_sha),
                 info.arch.name(),
                 info.recipe.name(),
                 label(&cfg.artifact_uuid)
@@ -196,6 +201,7 @@ pub(crate) fn render(s: &AppState) -> String {
         "Chat requests by how they ended.",
         &Outcome::ALL.map(|o| (format!("{{outcome=\"{}\"}}", o.name()), m.outcome(o).to_string())),
     );
+    p.counter("streams_stalled_total", "Streams broken off because the client did not read them.", m.streams_stalled());
     p.gauge("queue_depth", "Requests waiting for admission.", st.queued);
     p.gauge("active_requests", "Requests between admission and finish.", st.active);
     p.gauge("max_concurrency", "Configured --max-concurrency.", cfg.max_concurrency);

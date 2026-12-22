@@ -4,7 +4,7 @@ use super::common::{invalid, selected_rows, Matrix};
 use super::Mem;
 use crate::backend::*;
 use crate::error::BackendError;
-use crate::numerics::{clamped_relu2_bf16, round_bf16, wht64_rotate};
+use crate::numerics::{clamped_relu2_bf16, round_bf16, silu, wht64_rotate};
 
 pub fn linear(m: &mut Mem, a: &SpkLinearArgs) -> Result<(), BackendError> {
     let w = Matrix::load(m, &a.w)?;
@@ -33,6 +33,11 @@ pub fn linear(m: &mut Mem, a: &SpkLinearArgs) -> Result<(), BackendError> {
                 let mut v = y.clone();
                 wht64_rotate(&mut v, a.wht_sign_mask);
                 m.put_f16(a.y + (r * n * 2) as u64, &v)?
+            }
+            SPK_EPI_SWIGLU_BF16 => {
+                let gate = m.bf16(a.add + (r * n * 2) as u64, n)?;
+                let v: Vec<f32> = y.iter().zip(&gate).map(|(&up, &g)| silu(g) * up).collect();
+                m.put_bf16(a.y + (r * n * 2) as u64, &v)?
             }
             SPK_EPI_HALF => m.put_f16(a.y + (r * n * 2) as u64, &y)?,
             SPK_EPI_F32 => m.put_f32(a.y + (r * n * 4) as u64, &y)?,

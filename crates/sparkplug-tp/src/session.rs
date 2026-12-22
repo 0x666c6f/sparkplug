@@ -153,7 +153,17 @@ pub struct Fallback {
     pub cause: TpError,
 }
 
-/// The result of a run.
+/// What the ranks of a run computed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    /// The leader's output of every step.
+    pub outputs: Vec<Vec<f32>>,
+    /// Per follower, the outputs of the steps it completed.
+    pub follower_outputs: Vec<Vec<Vec<f32>>>,
+    pub fallback: Option<Fallback>,
+}
+
+/// The result of a run on the in-process fabric.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     /// The leader's output of every step.
@@ -174,7 +184,7 @@ fn mirror_channel(model: &ToyModel, index: u64) -> usize {
     model.points * CHANNELS_PER_POINT + (index % 2) as usize
 }
 
-fn follower(model: &ToyModel, cfg: &RunConfig, fabric: &Fabric, t: &dyn Transport) -> Vec<Vec<f32>> {
+fn follower(model: &ToyModel, cfg: &RunConfig, t: &dyn Transport, cut: &dyn Fn(usize)) -> Vec<Vec<f32>> {
     let rank = t.rank();
     let mut state = vec![0f32; model.state_len()];
     let (mut out, mut part, mut sum) = (vec![0f32; model.dim], vec![0f32; model.dim], vec![0f32; model.dim]);
@@ -184,7 +194,7 @@ fn follower(model: &ToyModel, cfg: &RunConfig, fabric: &Fabric, t: &dyn Transpor
         let mut x = model.input(step, &out);
         for point in 0..model.points {
             if dies_at(step, point) {
-                fabric.kill(rank);
+                cut(rank);
             }
             model.partial(point, rank, &x, &mut state, &mut part);
             if all_reduce(t, cfg.algorithm, point, exchange_seq(model, step, point), &part, &mut sum, cfg.timeout).is_err() {
@@ -196,7 +206,7 @@ fn follower(model: &ToyModel, cfg: &RunConfig, fabric: &Fabric, t: &dyn Transpor
         out.clone_from(&x);
         outputs.push(x);
         if dies_at(step, model.points) {
-            fabric.kill(rank);
+            cut(rank);
         }
         if (step + 1) % cfg.mirror_every == 0 {
             let index = (step + 1) / cfg.mirror_every;
@@ -287,22 +297,32 @@ fn leader(model: &ToyModel, cfg: &RunConfig, t: &dyn Transport) -> (Vec<Vec<f32>
     (outputs, fallback)
 }
 
+/// Mailboxes per direction the loop needs, and the FP32 values each must hold.
+pub fn mailboxes(model: &ToyModel) -> (usize, usize) {
+    (model.points * CHANNELS_PER_POINT + 2, model.dim.max(model.state_len()))
+}
+
 /// Runs the toy decode loop on an in-process fabric, one thread per rank.
 pub fn run(model: &ToyModel, cfg: &RunConfig) -> Report {
-    assert!(cfg.mirror_every >= 1 && cfg.timeout > cfg.link.latency);
-    let fabric = Fabric::new(model.world, model.points * CHANNELS_PER_POINT + 2, model.dim.max(model.state_len()), cfg.link);
-    let (leader_result, follower_outputs) = std::thread::scope(|scope| {
-        let handles: Vec<_> = (1..model.world)
-            .map(|rank| {
-                let endpoint = fabric.endpoint(rank);
-                let fabric = &fabric;
-                scope.spawn(move || follower(model, cfg, fabric, &endpoint))
-            })
-            .collect();
-        let leader_result = leader(model, cfg, &fabric.endpoint(0));
-        (leader_result, handles.into_iter().map(|h| h.join().expect("follower thread")).collect::<Vec<_>>())
-    });
-    Report { outputs: leader_result.0, follower_outputs, fallback: leader_result.1, puts: fabric.puts(), bytes: fabric.bytes() }
+    assert!(cfg.timeout > cfg.link.latency);
+    let (channels, capacity) = mailboxes(model);
+    let fabric = Fabric::new(model.world, channels, capacity, cfg.link);
+    let endpoints: Vec<_> = (0..model.world).map(|rank| fabric.endpoint(rank)).collect();
+    let ranks: Vec<&(dyn Transport + Sync)> = endpoints.iter().map(|e| e as _).collect();
+    let Outcome { outputs, follower_outputs, fallback } = run_over(model, cfg, &ranks, &|rank| fabric.kill(rank));
+    Report { outputs, follower_outputs, fallback, puts: fabric.puts(), bytes: fabric.bytes() }
+}
+
+/// Runs the toy decode loop over any transports, one thread per rank: `ranks[r]` is rank `r`'s
+/// end, with the [`mailboxes`] of the model. `cut(r)` loses the link of follower `r`; it is called
+/// on that follower's thread where [`RunConfig::fault`] says. [`RunConfig::link`] is not used.
+pub fn run_over(model: &ToyModel, cfg: &RunConfig, ranks: &[&(dyn Transport + Sync)], cut: &(dyn Fn(usize) + Sync)) -> Outcome {
+    assert!(cfg.mirror_every >= 1 && ranks.len() == model.world);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ranks[1..].iter().map(|&t| scope.spawn(move || follower(model, cfg, t, cut))).collect();
+        let (outputs, fallback) = leader(model, cfg, ranks[0]);
+        Outcome { outputs, follower_outputs: handles.into_iter().map(|h| h.join().expect("follower thread")).collect(), fallback }
+    })
 }
 
 #[cfg(test)]
@@ -402,6 +422,31 @@ mod tests {
                 let fallback = report.fallback.unwrap();
                 assert_eq!((fallback.at_step, fallback.restored_step, fallback.replayed_steps, fallback.replay_mismatches), (13, 8, 5, 0));
             }
+        }
+    }
+
+    /// The same loss on a transport that tells the leader, instead of leaving it to its timeout.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_severed_tcp_link_falls_back_the_same_way() {
+        use crate::tcp::{TcpOptions, TcpTransport};
+        let model = ToyModel::new(3, 32, 4, 2);
+        let want = bits(&model.reference(30));
+        let (channels, capacity) = mailboxes(&model);
+        for (step, point) in [(0u64, 0usize), (13, 2), (15, 4), (29, 3)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let (addr, options) = (listener.local_addr().unwrap(), TcpOptions::new(channels, capacity));
+            let (a, b) = std::thread::scope(|scope| {
+                let b = scope.spawn(|| TcpTransport::follower(addr, &options).unwrap());
+                (TcpTransport::leader(&listener, &options).unwrap(), b.join().unwrap())
+            });
+            // Long: the loss must be found by the news of it.
+            let cfg = RunConfig { timeout: Duration::from_secs(60), ..config(30, Algorithm::OneShot, Some(Fault { rank: 1, step, point })) };
+            let done = run_over(&model, &cfg, &[&a, &b], &|_| b.sever());
+            assert_eq!(bits(&done.outputs), want, "fault at step {step}, point {point}");
+            let fallback = done.fallback.expect("the leader must have fallen back");
+            assert_eq!(fallback.replay_mismatches, 0);
+            assert!(matches!(&fallback.cause, TpError::Unavailable(why) if why.contains("rank 1 is gone")), "{:?}", fallback.cause);
         }
     }
 

@@ -3,14 +3,17 @@
 //! engine.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::*;
+use crate::backend_v3::{V3Call, V3Op};
 use crate::engine::{Event, Generation};
 use crate::error::{BackendError, StateError};
 use crate::ids::{Position, RequestId, SlotId, TokenId};
 use crate::reference::ReferenceBackend;
 use crate::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
+use crate::tree::TreeCall;
 use crate::weights::HostRegion;
 
 /// A reference backend shared between the engine and the test.
@@ -61,7 +64,15 @@ impl Gate {
     pub fn release(&self) {
         let (m, cv) = &*self.inner;
         let mut g = m.lock().unwrap();
-        g.released += 1;
+        g.released = g.released.saturating_add(1);
+        g.paused = false;
+        cv.notify_all();
+    }
+    /// Lets the backend continue, now and at every later pause.
+    pub fn open(&self) {
+        let (m, cv) = &*self.inner;
+        let mut g = m.lock().unwrap();
+        g.released = u64::MAX;
         g.paused = false;
         cv.notify_all();
     }
@@ -75,6 +86,16 @@ impl Gate {
         while g.released < ticket {
             g = cv.wait(g).unwrap();
         }
+    }
+}
+
+/// Opens the gate when dropped. Held in front of the engine it guards, it lets a test that fails
+/// while the engine is paused fail, instead of waiting for the engine thread for ever.
+pub struct OpenOnDrop(pub Gate);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
     }
 }
 
@@ -112,11 +133,34 @@ pub struct InterposedBackend<B: Backend> {
     rewrite_sample: Option<SampleRewrite>,
     lanes: Option<LaneLog>,
     side: bool,
+    window_rows: Option<u32>,
+    program_rows: Option<u32>,
 }
 
 impl<B: Backend> InterposedBackend<B> {
     pub fn new(inner: B) -> Self {
-        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None, after: None, rewrite_sample: None, lanes: None, side: false }
+        InterposedBackend {
+            inner,
+            gate: Gate::default(),
+            pause_on: None,
+            fail_on: None,
+            after: None,
+            rewrite_sample: None,
+            lanes: None,
+            side: false,
+            window_rows: None,
+            program_rows: None,
+        }
+    }
+    /// Says that the kernels compute windows of up to `rows` rows exactly, whatever `inner` says.
+    pub fn window_rows(mut self, rows: u32) -> Self {
+        self.window_rows = Some(rows);
+        self
+    }
+    /// Says that a step program takes `rows` rows at most, whatever `inner` says.
+    pub fn program_rows(mut self, rows: u32) -> Self {
+        self.program_rows = Some(rows);
+        self
     }
     /// Records forks, joins and each launch's lane into `log` (no hook: graphs still capture,
     /// so a replay is not seen).
@@ -152,7 +196,7 @@ impl Backend for SharedBackend {
             in_graph_stochastic: true,
             mtp_drafter: true,
             head_screen: true,
-            step_entries: SPK_MAX_ENTRIES,
+            step_entries: SPK_MAX_BATCH,
         })
     }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
@@ -163,6 +207,9 @@ impl Backend for SharedBackend {
     }
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         self.0.lock().unwrap().adopt(region, read_only)
+    }
+    fn max_window_rows(&self) -> u32 {
+        self.0.lock().unwrap().max_window_rows()
     }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.0.lock().unwrap().copy(dst, src)
@@ -188,6 +235,27 @@ impl Backend for SharedBackend {
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
         self.0.lock().unwrap().read(src, out)
     }
+    fn has_dense_kernels(&self) -> bool {
+        true
+    }
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        self.0.lock().unwrap().launch_dense(call)
+    }
+    fn max_program_rows(&self) -> u32 {
+        self.0.lock().unwrap().max_program_rows()
+    }
+    fn has_tree_kernels(&self) -> bool {
+        true
+    }
+    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        self.0.lock().unwrap().launch_tree(call)
+    }
+    fn supports_v3(&self, op: V3Op) -> bool {
+        self.0.lock().unwrap().supports_v3(op)
+    }
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        self.0.lock().unwrap().launch_v3(call)
+    }
 }
 
 impl<B: Backend> Backend for InterposedBackend<B> {
@@ -202,6 +270,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         self.inner.adopt(region, read_only)
+    }
+    fn max_window_rows(&self) -> u32 {
+        self.window_rows.unwrap_or_else(|| self.inner.max_window_rows())
     }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.inner.copy(dst, src)
@@ -292,24 +363,58 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
         self.inner.stream_copy(dst, src, bytes)
     }
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        self.inner.crc32c(dev, bytes)
+    }
+    fn has_dense_kernels(&self) -> bool {
+        self.inner.has_dense_kernels()
+    }
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch_dense(call)
+    }
+    fn max_program_rows(&self) -> u32 {
+        self.program_rows.unwrap_or_else(|| self.inner.max_program_rows())
+    }
+    fn has_tree_kernels(&self) -> bool {
+        self.inner.has_tree_kernels()
+    }
+    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch_tree(call)
+    }
+    fn supports_v3(&self, op: V3Op) -> bool {
+        self.inner.supports_v3(op)
+    }
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        self.inner.launch_v3(call)
+    }
 }
+
+/// What [`SharedPool::on_idle`] puts in the place of [`StatePool::maintain`].
+pub type IdleWork<P> = Box<dyn FnMut(&mut P, &mut dyn Backend) -> Option<Duration> + Send>;
 
 /// A state pool shared between the engine and the test.
 pub struct SharedPool<P: StatePool> {
     pub inner: Arc<Mutex<P>>,
     geom: StateGeometry,
+    idle: Option<Arc<Mutex<IdleWork<P>>>>,
 }
 
 impl<P: StatePool> SharedPool<P> {
     pub fn new(p: P) -> Self {
         let geom = *p.geometry();
-        SharedPool { inner: Arc::new(Mutex::new(p)), geom }
+        SharedPool { inner: Arc::new(Mutex::new(p)), geom, idle: None }
+    }
+
+    /// The engine's idle time goes to `work` instead of [`StatePool::maintain`] of the pool: the
+    /// test scripts it, or does the pool's own work itself, through `inner`.
+    pub fn on_idle(self, work: IdleWork<P>) -> Self {
+        SharedPool { idle: Some(Arc::new(Mutex::new(work))), ..self }
     }
 }
 
 impl<P: StatePool> Clone for SharedPool<P> {
     fn clone(&self) -> Self {
-        SharedPool { inner: self.inner.clone(), geom: self.geom }
+        SharedPool { inner: self.inner.clone(), geom: self.geom, idle: self.idle.clone() }
     }
 }
 
@@ -319,6 +424,9 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     }
     fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
         self.inner.lock().unwrap().acquire(prompt, policy, sink)
+    }
+    fn beyond_slots(&self, prompt: &[TokenId], at: Position) -> Option<Position> {
+        self.inner.lock().unwrap().beyond_slots(prompt, at)
     }
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
         self.inner.lock().unwrap().commit(lease, tokens, upto)
@@ -347,6 +455,13 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     }
     fn release(&mut self, lease: SlotLease, outcome: Outcome) {
         self.inner.lock().unwrap().release(lease, outcome)
+    }
+    fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
+        let mut pool = self.inner.lock().unwrap();
+        match &self.idle {
+            None => pool.maintain(backend),
+            Some(work) => (work.lock().unwrap())(&mut *pool, backend),
+        }
     }
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
         self.inner.lock().unwrap().slot_view(lease)

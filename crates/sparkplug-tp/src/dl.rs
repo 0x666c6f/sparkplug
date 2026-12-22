@@ -1,5 +1,7 @@
-//! Loading shared libraries at run time. This file and [`crate::provider`] hold every `unsafe`
-//! block of the crate and are the only place where a foreign library is touched.
+//! Loading shared libraries at run time: the only way a foreign library enters the process.
+//! The calls into what is loaded live in [`crate::provider`] and, with the `rdma` feature, in
+//! `verbs`, which also maps the exchange window that an adapter writes; the other `unsafe` blocks
+//! of the crate are the socket and affinity calls and the mailbox slots of `tcp`.
 use std::ffi::{c_void, CString};
 use std::fmt;
 

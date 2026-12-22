@@ -25,6 +25,9 @@ struct SpkRt {
   int          side_prio; /* the side's launch priority: the device's greatest */
   int          lane;
   int          forked;    /* between spk_rt_fork and spk_rt_join */
+  /* The start of a forked region: 1 until the stream's first matrix. In a batch that one (K03, spk_linear_batch)
+   * leaves SMs to the side's short kernels and sets 2, for the kernel behind it not to take them only to wait there. */
+  int          room;
   unsigned     ev_next;
   cudaEvent_t  ev[SPK_LANE_EVENTS];
   int          capturing;
@@ -43,6 +46,9 @@ struct SpkRt {
   /* K03 over the rows of several slots (k03_batch.cu): the sums over the column ranges between its
    * two launches, one buffer per lane. Device memory, SPK_LINEAR_PARTS_BYTES each. */
   void*        linear_parts[2];
+  /* K06's work queues (k06_experts.cu, k_expert_line): the next item of a stage, per lane and stage,
+   * SPK_EXPERT_NEXT_BYTES apart. A stage's launch leaves the other stage's at zero. */
+  void*        expert_next;
   char         err[512];
   /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
   int          tracing, trace_n;
@@ -56,12 +62,10 @@ struct SpkRt {
   } trace[64];
 };
 
-/* The most rows of a step program: SPK_MAX_ENTRIES entries of 1 + K, K <= 2. */
-#define SPK_STEP_ROWS 24
-
+#define SPK_EXPERT_NEXT_BYTES 128
 #define SPK_PICK_PARTS 64
 #define SPK_PICK_ROWS 8
-#define SPK_SCREEN_MAX_BLOCKS 1024 /* screen blocks of 64 tiles: heads up to 1,048,576 rows */
+#define SPK_SCREEN_MAX_BLOCKS 1093 /* screen blocks of 60 tiles: heads up to 1,048,576 rows */
 #define SPK_SCREEN_TMAX 4096       /* rows >= the collect bound one call keeps per activation row */
 #define SPK_SCREEN_SCRATCH_BYTES (1024u * 1024u)
 #define SPK_LINEAR_PARTS_BYTES (4u * SPK_STEP_ROWS * 16u * 2304u) /* f32: the rows of 2,304 tiles × column ranges */

@@ -749,6 +749,9 @@ impl Backend for ShadowBackend {
     fn caps(&self) -> &DeviceCaps {
         self.cuda.caps()
     }
+    fn max_window_rows(&self) -> u32 {
+        self.cuda.max_window_rows()
+    }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
         let buf = self.cuda.alloc(bytes, class)?;
         if self.cuda.host_ptr(buf.dev, bytes.max(1)) != Some(buf.dev as *mut u8) {
@@ -859,5 +862,8 @@ impl Backend for ShadowBackend {
     }
     fn stream_read(&mut self, dev: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
         self.cuda.stream_read(dev, bytes)
+    }
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        self.cuda.crc32c(dev, bytes)
     }
 }

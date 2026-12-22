@@ -1,0 +1,62 @@
+# CI
+
+```bash
+tools/ci/ci.sh                    # every stage; exit status 1 if one failed
+tools/ci/ci.sh fmt clippy         # some of them
+```
+
+No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no other stage needs it.
+
+| Stage | What has to pass |
+|---|---|
+| `fmt` | `cargo fmt --all -- --check` |
+| `clippy` | clippy over the workspace and its tests, with warnings as errors |
+| `cuda` | the same clippy with every feature on: the FFI layer and the device tests type-check, and so does the code behind `rdma` and other opt-in features. `SPARKPLUG_CUDA_CHECK_ONLY=1` keeps `build.rs` from calling nvcc, so the kernels are not compiled |
+| `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
+| `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc; without nvcc it says what it leaves out |
+| `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models. One test skips by name for as long as the server refuses `response_format` |
+
+## Skipping is a failure
+
+libtest counts a test that finds its input missing and returns as passed. `cpu_suite.py` reads the output
+of the passing tests, and fails when one says that it was skipped, when a test is ignored, and when a file
+under `tests/` runs no test at all. The files for the `cuda` feature are exempt from the last rule: they
+need the device.
+
+- **A test that cannot run prints a line with the word `skipped`, and why, before it returns.** One that
+  returns without a word counts as passed here too.
+- **A crate with opt-in features is tested twice**: with the workspace, then by itself with all its features
+  but `cuda`. A file or a test that needs one of them may be left out of the first run, and is judged in the
+  second. `rdma` of `sparkplug-tp` needs a C compiler and the header `<infiniband/verbs.h>`
+  (`apt install libibverbs-dev`), and no adapter.
+- Some tests read files that were released with a model: `NEED_MODEL_FILES` in `cpu_suite.py`. A machine
+  without them passes `--no-model-files`; those tests may then skip, and are listed.
+- Ten tests need what no CI machine is given: `WAIVED` in `cpu_suite.py`. They are listed in every run, and
+  run by hand ([below](#waived-tests)).
+- No other test may skip. A test that is waived or needs a file is named, never a whole file or crate.
+- The judge has its own tests, [test_cpu_suite.py](test_cpu_suite.py). The `test` stage runs them first.
+
+### Waived tests
+
+All but the two of `sampling.rs` came with the EAGLE-3 and dual-stream crates; a tree without those has none of
+them.
+
+| Tests | Need | Run by hand |
+|---|---|---|
+| Four in `sparkplug-eagle3/tests/real_checkpoint.rs` | the published 220 MB drafter; one also `SPARKPLUG_NEMOCHONK_DIR`, the checkpoint | `cargo test --release -p sparkplug-eagle3 --test real_checkpoint -- --ignored` |
+| One in `sparkplug-cli/tests/eagle3_graft.rs` | the same drafter | `cargo test --release -p sparkplug-cli --test eagle3_graft -- --ignored` |
+| `the_real_headers_match_when_given` | a directory with the JSON header of each published drafter file, as `<name>.header.json` | `SPARKPLUG_EAGLE3_HF_HEADERS=<dir> cargo test -p sparkplug-eagle3 the_real_headers` |
+| `h9_whole_vocabularies_…` in `sparkplug-models/tests/sampling.rs` | a release build: it sorts 2,000 whole vocabularies | `cargo test --release -p sparkplug-models --test sampling h9 -- --ignored` |
+| `h10_host_sampler_timings`, there as well: a timing aid | a release build and a quiet core | `taskset -c 7 cargo test --release -p sparkplug-models --test sampling h10 -- --ignored --nocapture` |
+| `ptxas_accepts_every_generated_form`, `nvcc_compiles_the_blueprint_header` | the CUDA toolkit, no device | `SPARKPLUG_CUDA_BIN=/usr/local/cuda/bin cargo test -p sparkplug-dualstream l2hint` |
+
+## Where it runs
+
+- `.github/workflows/ci.yml` runs each stage as a job on a hosted aarch64 runner, with `--no-model-files`.
+  It has not run on GitHub yet: the repository has no remote.
+- On a Spark, where the model's files are, run it without that option. While somebody measures on the same
+  machine, keep it small: `CARGO_BUILD_JOBS=2 nice tools/ci/ci.sh`.
+
+What CI does not cover: the kernels as they are linked into the program (`cargo build --release -p
+sparkplug-cli --features cuda` does that) and the device tests (`cargo test --release -p sparkplug-cuda
+--features cuda`, on a free GPU).

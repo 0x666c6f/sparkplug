@@ -4,11 +4,13 @@
 //! namespace  = SHA-256("SPKS" ‖ format version ‖ artifact UUID ‖ arch id ‖ recipe id ‖ state geometry
 //!                       ‖ stride ‖ sorted (label, value) pairs)
 //! key(0)     = namespace
-//! key(P)     = SHA-256("SPKN" ‖ key(P − stride) ‖ le32(token[P − stride]) ‖ … ‖ le32(token[P − 1]))
+//! key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token[P − 1]))
+//!              where G is the last multiple of the stride before P
 //! ```
 //!
-//! Every link hashes an input of one fixed length per namespace, so two different (namespace,
-//! prefix) pairs with the same key are a SHA-256 collision at some link.
+//! So a link covers one stride of tokens, or fewer where a prompt ends between two multiples of it.
+//! Its input says how many: the tag, the parent and the ids fill it exactly. Two different
+//! (namespace, prefix) pairs with the same key are therefore a SHA-256 collision at some link.
 use crate::format::{Kind, Layout, FORMAT_VERSION};
 use crate::sha256::Sha256;
 use crate::SsdCacheError;
@@ -44,7 +46,7 @@ impl std::fmt::Debug for Key {
 const NAMESPACE_TAG: &[u8; 4] = b"SPKS";
 const NODE_TAG: &[u8; 4] = b"SPKN";
 
-/// `key(P)` from `key(P − stride)` and the token ids of `[P − stride, P)`.
+/// `key(P)` from the key of the node it hangs from, at `G`, and the token ids of `[G, P)`.
 pub fn child_key(parent: &Key, tokens: &[u32]) -> Key {
     let mut h = Sha256::new();
     h.update(NODE_TAG).update(&parent.0);
@@ -66,6 +68,16 @@ pub fn chain<'a>(root: Key, tokens: &'a [u32], stride: usize) -> impl Iterator<I
         parent = child_key(&parent, strip);
         parent
     })
+}
+
+/// The key of the whole of `tokens`, whatever their number: that of the last whole strip, and one more
+/// link if there are tokens after it.
+pub fn key_of(root: Key, tokens: &[u32], stride: usize) -> Key {
+    let parent = chain(root, tokens, stride).last().unwrap_or(root);
+    match tokens.chunks_exact(stride).remainder() {
+        [] => parent,
+        rest => child_key(&parent, rest),
+    }
 }
 
 /// Everything besides the token prefix that the bytes of a slot depend on, reduced to one digest,
@@ -229,6 +241,22 @@ mod tests {
         let o: Vec<Key> = chain(ns.key(), &other, 64).collect();
         assert_eq!((o[0], o[1]), (keys[0], keys[1]));
         assert_ne!(o[2], keys[2]);
+    }
+
+    #[test]
+    fn a_prefix_that_ends_between_two_strips_has_a_key_of_its_own() {
+        let ns = nano().build().unwrap();
+        // Zeros at the end: what pads the ids of a short strip in its record.
+        let mut tokens: Vec<u32> = (0..200).collect();
+        tokens[150..].fill(0);
+        let keys: Vec<Key> = chain(ns.key(), &tokens, 64).collect();
+        assert_eq!(key_of(ns.key(), &[], 64), ns.key());
+        assert_eq!(key_of(ns.key(), &tokens[..128], 64), keys[1]);
+        assert_eq!(key_of(ns.key(), &tokens[..150], 64), child_key(&keys[1], &tokens[128..150]));
+        let mut all: Vec<Key> = (0..=200).map(|n| key_of(ns.key(), &tokens[..n], 64)).collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 201, "one more token is another prefix, also if it is a zero");
     }
 
     #[test]

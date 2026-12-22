@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""Tests of limits.py. The main one runs the real launchers.
+
+The launch code of crates/sparkplug-cuda is ordinary host code: which kernel, which grid and how much
+shared memory are decided on the CPU, and only the call into the CUDA runtime needs a device. RECORDER
+below stands in for that runtime: it writes down each launch and starts nothing. The test compiles the
+kernel sources with nvcc, links them against it, and compares every launch of every launcher with
+limits.py, on the model's geometry, the tiny fixture's and random ones. RECORDER is C++ because it has
+to link with the launchers; it is a test aid, and without nvcc these tests are skipped.
+"""
+import contextlib
+import io
+import random
+import re
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import limits  # noqa: E402
+import plan  # noqa: E402
+from lab import CUDA_CRATE, kernel_name, wait_until_quiet_flag_clears  # noqa: E402
+from limits import NANO, DoesNotFit, Geometry, Matrix  # noqa: E402
+from report import MAX_JOBS, CannotMeasure, Toolchain, parse_ptxas, sources  # noqa: E402
+
+TINY = Geometry(64, 512, 256, 128, 2, 32, 2, 16, 16, 4, 16, 8, 3, 8, 2, 128, 64)  # crates/sparkplug-format/src/fixture.rs
+
+RECORDER = r'''
+#include "rt_internal.h"
+#include "sparkplug_m2.h"
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+/* The launchers' host code against a CUDA runtime that only writes down what it is asked to launch. */
+static struct Kernel { const void* host; const char* name; int opt_in; int registers; } kernels[256];
+static int n_kernels;
+static Kernel* find(const void* host) {
+  for (int i = 0; i < n_kernels; i++)
+    if (kernels[i].host == host) return &kernels[i];
+  std::fprintf(stderr, "a launch of a kernel nobody registered\n");
+  std::exit(3);
+}
+static void record(const void* host, dim3 g, dim3 b, size_t smem) {
+  const Kernel* k = find(host);
+  std::printf("%s %u %u %u %u %zu %d\n", k->name, g.x, g.y, g.z, b.x * b.y * b.z, smem, k->opt_in);
+}
+static dim3 pushed_grid, pushed_block;
+static size_t pushed_smem;
+
+extern "C" {
+void** __cudaRegisterFatBinary(void*) { static void* h; return &h; }
+void __cudaRegisterFatBinaryEnd(void**) {}
+void __cudaUnregisterFatBinary(void**) {}
+void __cudaRegisterFunction(void**, const char* host, char*, const char* name, int, void*, void*, void*, void*, int*) { kernels[n_kernels++] = {host, name, 0, 0}; }
+unsigned __cudaPushCallConfiguration(dim3 g, dim3 b, size_t smem, cudaStream_t) { pushed_grid = g, pushed_block = b, pushed_smem = smem; return 0; }
+cudaError_t __cudaPopCallConfiguration(dim3* g, dim3* b, size_t* smem, void*) { *g = pushed_grid, *b = pushed_block, *smem = pushed_smem; return cudaSuccess; }
+cudaError_t __cudaGetKernel(const void** k, const void* host) { *k = host; return cudaSuccess; }
+cudaError_t __cudaLaunchKernel(const void* k, dim3 g, dim3 b, void**, size_t smem, cudaStream_t) { record(k, g, b, smem); return cudaSuccess; }
+cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t* c, const void* host, void**) { record(host, c->gridDim, c->blockDim, c->dynamicSmemBytes); return cudaSuccess; }
+cudaError_t cudaFuncSetAttribute(const void* host, cudaFuncAttribute, int value) { find(host)->opt_in = value; return cudaSuccess; }
+cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* n, const void* host, int threads, size_t smem, unsigned) {
+  /* M0_NOTES.md: 65,536 registers, 1,536 threads and 102,400 B of shared memory per SM. */
+  const int regs = (find(host)->registers + 7) / 8 * 8, by_smem = (int)(102400 / ((smem + 1024 + 511) / 512 * 512));
+  *n = 65536 / (regs * threads);
+  if (1536 / threads < *n) *n = 1536 / threads;
+  if (by_smem < *n) *n = by_smem;
+  return cudaSuccess;
+}
+const char* cudaGetErrorString(cudaError_t) { return "?"; }
+cudaError_t cudaGetLastError(void) { return cudaSuccess; }
+cudaError_t cudaMemsetAsync(void*, int, size_t, cudaStream_t) { return cudaSuccess; }
+cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind) { return cudaSuccess; }
+cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
+}
+SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(rt->err, sizeof rt->err, fmt, ap);
+  va_end(ap);
+  return st;
+}
+SpkStatus spk_launched(SpkRt*, const char*) { return SPK_OK; }
+
+static uint32_t u() {
+  unsigned v;
+  if (std::scanf("%u", &v) != 1) std::exit(4);
+  return v;
+}
+/* Nothing here is read: an address of its own for every buffer, on a page boundary. */
+static void* mem() {
+  static uintptr_t at = 1ull << 32;
+  return (void*)(at += 1ull << 32);
+}
+static uint64_t up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
+static SpkWeight weight(uint32_t fmt, uint32_t n, uint32_t k) {
+  SpkWeight w = {};
+  w.dev = mem(), w.format = fmt, w.n = n, w.k = k;
+  if (fmt == SPK_FMT_INT4G32_T16) w.stride_bytes = up(k / 32 * 296ull, 128);
+  else if (fmt == SPK_FMT_MXFP8_T16) w.stride_bytes = up(k / 32 * 528ull, 128);
+  else w.stride_bytes = 2ull * k;
+  w.bytes = fmt == SPK_FMT_RAW_BF16 ? 2ull * n * k : n / 16 * w.stride_bytes;
+  return w;
+}
+static SpkHeadArgs head(uint32_t v, uint32_t d, uint32_t rows, uint32_t entry_rows, uint32_t cap) {
+  SpkHeadArgs a = {};
+  a.head = weight(SPK_FMT_INT4G32_T16, v, d);
+  a.q2_codes = weight(SPK_FMT_Q2G64_CODES, v / 16, d / 64), a.q2_codes.bytes = (uint64_t)v * d / 4;
+  a.q2_params = weight(SPK_FMT_Q2G64_PARAMS, v / 16, d / 64), a.q2_params.bytes = (uint64_t)v * d / 16;
+  a.x = mem(), a.approx = mem(), a.logits = mem(), a.cand_ids = (uint32_t*)mem(), a.cand_logits = (float*)mem(), a.argmax_out = (uint32_t*)mem();
+  a.ctl = (SpkStepCtl*)mem();
+  a.margin = 1.0f, a.rows = rows, a.cap = cap, a.min_rank = 16, a.entry_rows = entry_rows, a.row_sel = SPK_ROWS_ALL;
+  return a;
+}
+
+static SpkStatus call(SpkRt* rt, const char* op) {
+  if (!std::strcmp(op, "embed")) {
+    SpkEmbedGatherArgs a = {};
+    a.rows = u(), a.d_model = u();
+    a.table = weight(SPK_FMT_RAW_BF16, 1024, a.d_model), a.ids = (const uint32_t*)mem(), a.streams = mem();
+    return spk_k_embed_gather(rt, &a);
+  }
+  if (!std::strcmp(op, "norm")) {
+    SpkResidNormArgs a = {};
+    a.rows = u(), a.d_model = u(), a.ops = SPK_RN_PLAIN;
+    a.plain_in = mem(), a.weight_a = mem(), a.out_a = mem();
+    return spk_k_resid_norm(rt, &a);
+  }
+  if (!std::strcmp(op, "first")) { /* the stream's first matrix behind a fork */
+    rt->forked = rt->room = 1;
+    const SpkStatus st = call(rt, "linear");
+    rt->forked = rt->room = 0;
+    return st;
+  }
+  if (!std::strcmp(op, "linear")) {
+    SpkLinearArgs a = {};
+    const uint32_t fmt = u(), n = u(), k = u();
+    a.w = weight(fmt, n, k), a.x = mem(), a.y = mem(), a.add = mem(), a.ctl = (const SpkStepCtl*)mem();
+    a.epilogue = u(), a.rows = u();
+    const uint32_t steps = u();
+    a.row_sel = u() ? SPK_ROWS_COMMIT : SPK_ROWS_ALL, a.ksplit = u();
+    return steps ? spk_k_linear_decode(rt, &a) : spk_k_linear_prefill(rt, &a);
+  }
+  if (!std::strcmp(op, "router")) {
+    SpkRouterArgs a = {};
+    const uint32_t e = u(), d = u();
+    a.gate = weight(SPK_FMT_RAW_BF16, e, d), a.top_k = u(), a.rows = u(), a.entry_rows = u();
+    a.bias = mem(), a.x = mem(), a.logits = mem(), a.ids = mem(), a.weights = mem(), a.groups = mem(), a.row_sel = SPK_ROWS_ALL;
+    return spk_k_router_topk(rt, &a);
+  }
+  if (!std::strcmp(op, "experts") || !std::strcmp(op, "sparse")) {
+    SpkExpertArgs a = {};
+    const uint32_t family = op[0] == 's' ? 0 : u(), nm = u(), kl = u(), e = u();
+    a.rows = u(), a.top_k = u();
+    const bool w25 = family == 6 || family == 7;
+    const uint64_t codes = (uint64_t)nm * kl / (w25 ? 4 : 2), s = w25 ? (uint64_t)nm * (kl / 64) * 2 + (uint64_t)kl * (nm / 64) * 2 : (uint64_t)nm * (kl / 32) + (uint64_t)kl * (nm / 32);
+    a.experts = weight(w25 ? SPK_FMT_W25Q2 : SPK_FMT_MXFP4, nm, kl);
+    a.experts.stride_bytes = 2 * codes + s;
+    if (family == 0) a.experts.format = SPK_M2_FMT_MXFP4_W2T, a.experts.stride_bytes = codes + (uint64_t)(nm / 32) * kl;
+    a.experts.bytes = a.experts.stride_bytes * e;
+    a.a = mem(), a.groups = mem(), a.h = mem(), a.y = mem(), a.out = mem(), a.latent_norm_weight = mem(), a.chunk_rows = a.rows;
+    return family == 6 ? spk_k_w25_decode(rt, &a) : family == 7 ? spk_k_w25_prefill(rt, &a) : family == 8 ? spk_k_mxfp4_moe(rt, &a) : spk_m2_mxfp4_w2_sparse(rt, &a);
+  }
+  if (!std::strcmp(op, "gdp")) {
+    SpkGdpDecodeArgs a = {};
+    a.rows = u(), a.entry_rows = u(), a.flags = u() ? SPK_GDP_FACTOR_COMMIT : 0;
+    a.heads = u(), a.key_dim = u(), a.value_dim = u(), a.householder = u(), a.d_model = u();
+    a.u = mem(), a.x = mem(), a.out = mem(), a.decay_beta = mem(), a.conv = mem(), a.decay_params = mem(), a.o_norm_weight = mem(), a.records = mem();
+    a.ctl = (const SpkStepCtl*)mem(), a.slot = (const SpkSlotView*)mem();
+    return spk_k_gdp_decode(rt, &a);
+  }
+  if (!std::strcmp(op, "gdp_prefill")) {
+    SpkGdpPrefillArgs a = {};
+    a.rows = u(), a.heads = u(), a.key_dim = u(), a.value_dim = u(), a.householder = u(), a.d_model = u();
+    a.u = mem(), a.x = mem(), a.out = mem(), a.decay_beta = mem(), a.conv = mem(), a.decay_params = mem(), a.o_norm_weight = mem(), a.records = mem();
+    a.slot = (const SpkSlotView*)mem();
+    return spk_k_gdp_prefill(rt, &a);
+  }
+  if (!std::strcmp(op, "dsa")) {
+    SpkDsaIndexArgs a = {};
+    a.ops = u() ? SPK_DSA_TOPK : SPK_DSA_APPEND, a.rows = u(), a.entry_rows = u(), a.from_ctl = u(), a.start_position = u();
+    a.q_heads = u(), a.head_dim = u(), a.idx_heads = u(), a.idx_dim = u(), a.topk = u();
+    const uint32_t d = u();
+    a.scores_rows = u(), a.scores_stride = u();
+    a.wk_wp = weight(SPK_FMT_RAW_BF16, a.idx_heads + a.idx_dim, d);
+    a.qkv = mem(), a.x = mem(), a.q_idx = mem(), a.q_norm = mem(), a.k_norm = mem(), a.head_w = mem(), a.x_ln = mem(), a.sel = mem(), a.scores = mem();
+    a.ctl = (const SpkStepCtl*)mem(), a.slot = (const SpkSlotView*)mem(), a.row_sel = SPK_ROWS_ALL;
+    return spk_k_dsa_index(rt, &a);
+  }
+  if (!std::strcmp(op, "smqa")) {
+    SpkSmqaArgs a = {};
+    a.rows = u(), a.entry_rows = u(), a.heads = u(), a.head_dim = u(), a.topk = u(), a.parts_floats = u();
+    a.parts = a.parts_floats ? mem() : nullptr, a.row_sel = SPK_ROWS_ALL;
+    a.qkv = mem(), a.sel = mem(), a.out = mem(), a.ctl = (const SpkStepCtl*)mem(), a.slot = (const SpkSlotView*)mem();
+    return spk_k_smqa_attend(rt, &a);
+  }
+  if (!std::strcmp(op, "head") || !std::strcmp(op, "draft")) {
+    const uint32_t v = u(), d = u(), rows = u(), entry_rows = u(), cap = u(), full = u();
+    SpkHeadArgs a = head(v, d, rows, entry_rows, cap);
+    const bool draft = op[0] == 'd';
+    if (full) a.ops = SPK_HEAD_FULL | (draft ? SPK_HEAD_ARGMAX : 0);
+    else a.ops = SPK_HEAD_SCREEN | SPK_HEAD_RESCORE | (draft ? SPK_HEAD_ARGMAX : 0), a.reserved = draft ? SPK_M2_HEAD_DRAFT : 0;
+    if (draft) a.ctl = nullptr;
+    return spk_k_head_screen(rt, &a);
+  }
+  if (!std::strcmp(op, "sample")) {
+    SpkSampleArgs a = {};
+    a.rows = u(), a.vocab = u();
+    const uint32_t from_logits = u();
+    a.ctl = (SpkStepCtl*)mem(), a.sampled = (uint32_t*)mem(), a.logits = mem(), a.ops = SPK_SV_SAMPLE | SPK_SV_VERIFY, a.cap = 512, a.ring_entries = 4;
+    if (!from_logits) a.cand_ids = (const uint32_t*)mem(), a.cand_logits = (const float*)mem();
+    return spk_k_sample_verify(rt, &a);
+  }
+  if (!std::strcmp(op, "glue")) {
+    SpkSgArgs a = {};
+    a.entries = u(), a.k = 2, a.ctls = (decltype(a.ctls))mem(), a.batch = (decltype(a.batch))mem(), a.entry_slots = (decltype(a.entry_slots))mem();
+    SPK_TRY(spk_sg_begin(rt, &a));
+    return spk_sg_end(rt, &a);
+  }
+  std::fprintf(stderr, "no such call: %s\n", op);
+  std::exit(5);
+}
+
+int main() {
+  static SpkRt rt;
+  rt.sm_count = (int)u();
+  rt.linear_parts[0] = mem(), rt.linear_parts[1] = mem(), rt.pick_parts = mem(), rt.screen_scratch = mem(), rt.expert_next = mem();
+  static char name[4096];
+  for (uint32_t n = u(); n > 0; n--) {
+    if (std::scanf("%4095s", name) != 1) return 4;
+    const int regs = (int)u();
+    for (int i = 0; i < n_kernels; i++)
+      if (!std::strcmp(kernels[i].name, name)) kernels[i].registers = regs;
+  }
+  while (std::scanf("%4095s", name) == 1) {
+    rt.err[0] = 0;
+    const int st = (int)call(&rt, name);
+    std::printf("status %d %s\n", st, rt.err);
+  }
+  return 0;
+}
+'''
+
+
+class Recorder:
+    """The launchers, linked with RECORDER into a program that reads calls and prints launches."""
+
+    def __init__(self, folder):
+        self.program = Path(folder) / "launchers"
+        tools = Toolchain()
+        tools.version()
+        source = Path(folder) / "recorder.cpp"
+        source.write_text(RECORDER)
+
+        def build(src):
+            obj = Path(folder) / (src.stem + ".o")
+            if src.suffix == ".cu":
+                return obj, parse_ptxas(tools.compile(src, obj, "-c"))
+            argv = [tools.nvcc, "-std=c++17", "-Iinclude", "-Ishim", "-Ikernels", "-c", src, "-o", obj]
+            self._must(tools.run(argv, cwd=CUDA_CRATE))
+            return obj, {}
+
+        # The streaming probe launches one kernel with a grid its caller chooses, and needs the runtime.
+        srcs = [source] + [s for s in sources() if s.name != "stream.cu"]
+        with ThreadPoolExecutor(MAX_JOBS) as pool:
+            built = list(pool.map(build, srcs))
+        self._must(tools.run([tools.nvcc, "-cudart=none", *(obj for obj, _ in built), "-o", self.program]))
+        numbers = {m: k for _, kernels in built for m, k in kernels.items()}
+        self.names = dict(zip(numbers, map(kernel_name, tools.demangle(list(numbers)))))
+        # The registers of this source, whatever budget.json says: that is report.py's to compare.
+        limits.load({"": {self.names[m]: k for m, k in numbers.items()}})
+        self.tools = tools
+
+    @staticmethod
+    def _must(done):
+        if done.returncode:
+            raise CannotMeasure(done.stderr or done.stdout)
+
+    def run(self, calls, sm_count=48):
+        """[(launches, status, message)] of the calls, each a line of words."""
+        registers = [(m, limits.compiled(name)["registers"]) for m, name in self.names.items()]
+        text = "\n".join([str(sm_count), str(len(registers)), *(f"{m} {r}" for m, r in registers), *calls]) + "\n"
+        done = self.tools.run([self.program], input=text)
+        self._must(done)
+        out, launches = [], []
+        for line in done.stdout.splitlines():
+            words = line.split(" ")
+            if words[0] == "status":
+                out.append((launches, int(words[1]), " ".join(words[2:])))
+                launches = []
+            else:
+                x, y, z, threads, dynamic, opt_in = map(int, words[1:])
+                launches.append(limits.Launch(self.names[words[0]], (x, y, z), threads, dynamic, opt_in))
+        return out
+
+
+def setUpModule():
+    global recorder, unavailable, folder
+    recorder, unavailable, folder = None, None, tempfile.TemporaryDirectory(prefix="kernel-lab-")
+    try:
+        Toolchain().version()
+    except CannotMeasure as e:
+        unavailable = str(e)
+        print(f"skipped: the comparison with the real launchers ({unavailable})", file=sys.stderr)
+        return
+    wait_until_quiet_flag_clears()
+    recorder = Recorder(folder.name)
+
+
+def tearDownModule():
+    folder.cleanup()
+
+
+EPILOGUES = {"none": 0, "wht64": 3, "f32": 4, "half": 5}
+FORMATS = {"int4": 16, "mxfp8": 17, "bf16": 1}
+
+
+def linear_call(m, rows, steps=True, commit=False, hint=1, first=False):
+    line = f"{'first' if first else 'linear'} {FORMATS[m.fmt]} {m.n} {m.k} {EPILOGUES['wht64' if m.wht64 else 'none']} {rows} {int(steps)} {int(commit)} {hint}"
+    return line, lambda: limits.linear(m, rows, steps, commit, hint, first=first)
+
+
+MOST_STREAMS, MOST_ROWS = 16, 32  # beyond what the launchers take today, to see who refuses
+
+
+def step_calls(g):
+    """Every launcher of a step at every number of rows it may get, as (line for the recorder, the model's plan)."""
+    gdp = f"{g.gdp_heads} {g.key_dim} {g.value_dim} {g.householder} {g.d_model}"
+    dsa = f"{g.attn_heads} {g.head_dim} {g.idx_heads} {g.idx_dim} {g.idx_topk} {g.d_model} {limits.SCORE_ROWS} {limits.MAX_CONTEXT}"
+    moe = f"{g.expert_hidden} {g.expert_latent} {g.experts}"
+    parts = limits.STEP_ROWS * limits.smqa_row_floats(g.attn_heads, g.head_dim, limits.ceil_div(g.idx_topk, 32))
+    named = limits.matrices(g)
+    for rows in range(1, MOST_ROWS + 1):
+        yield f"embed {rows} {g.d_model}", lambda r=rows: limits.k01(g, r)
+        yield f"norm {rows} {g.d_model}", lambda r=rows: limits.k02(g, r)
+        for m in named.values():
+            if m.name not in ("head", "draft_head"):
+                yield linear_call(m, rows)
+                yield linear_call(m, rows, first=True)
+        yield f"experts 6 {moe} {rows} {g.top_k}", lambda r=rows: limits.k06(g, r)
+        yield f"experts 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r)
+        for window in (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16):
+            if window and (rows % window or rows // window > MOST_STREAMS):
+                continue
+            yield f"router {g.experts} {g.d_model} {g.top_k} {rows} {window}", lambda r=rows, w=window: limits.k05(g, r, w)
+            yield f"head {g.vocab} {g.d_model} {rows} {window} 512 0", lambda r=rows, w=window: limits.k13_screen(g, r, w)
+            yield f"draft {g.shortlist} {g.d_model} {rows} {window} 256 0", lambda r=rows, w=window: limits.l1(g, r, w, cap=256)
+            yield f"dsa 0 {rows} {window} 1 0 {dsa}", lambda r=rows, w=window: limits.k11_append(g, r, entry_rows=w)
+            yield f"dsa 1 {rows} {window} 1 0 {dsa}", lambda r=rows, w=window: limits.k11_topk(g, r, entry_rows=w)
+            for floats in (parts, parts // 5, 0):
+                yield (
+                    f"smqa {rows} {window} {g.attn_heads} {g.head_dim} {g.idx_topk} {floats}",
+                    lambda r=rows, w=window, f=floats: limits.k12(g, r, parts_floats=f, entry_rows=w),
+                )
+            for factor in (0, 1):
+                yield (
+                    f"gdp {rows} {window} {factor} {gdp}",
+                    lambda r=rows, w=window, f=factor: limits.k09(g, w or r, r // w if w else 1, bool(f)),
+                )
+    for rows in range(1, MOST_STREAMS + 2):
+        yield f"sample {rows} {g.vocab} 0", lambda r=rows: limits.k14(g, r)
+        yield f"sample {rows} {g.vocab} 1", lambda r=rows: limits.k14(g, r, logits=True)
+        yield f"head {g.vocab} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.k13_full(g, r)
+        yield f"draft {g.shortlist} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.l1_full(g, r)
+        yield f"glue {rows}", lambda r=rows: limits.glue(r)
+        yield f"sparse {moe} {rows} {g.top_k}", lambda r=rows: limits.l2(g, r)
+
+
+def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 4960, 8192)):
+    gdp = f"{g.gdp_heads} {g.key_dim} {g.value_dim} {g.householder} {g.d_model}"
+    dsa = f"{g.attn_heads} {g.head_dim} {g.idx_heads} {g.idx_dim} {g.idx_topk} {g.d_model} {limits.SCORE_ROWS} {limits.MAX_CONTEXT}"
+    parts = limits.STEP_ROWS * limits.smqa_row_floats(g.attn_heads, g.head_dim, limits.ceil_div(g.idx_topk, 32))
+    for rows in passes:
+        for m in limits.matrices(g).values():
+            yield linear_call(m, rows, steps=False)
+        yield f"router {g.experts} {g.d_model} {g.top_k} {rows} 0", lambda r=rows: limits.k05(g, r)
+        yield f"experts 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.k07(g, r)
+        yield f"gdp_prefill {rows} {gdp}", lambda r=rows: limits.k10(g, r)
+        yield f"dsa 0 {rows} 0 0 0 {dsa}", lambda r=rows: limits.k11_append(g, r, from_ctl=False)
+        for start in (0, 1000, 8192):
+            yield f"dsa 1 {rows} 0 0 {start} {dsa}", lambda r=rows, s=start: limits.k11_topk(g, r, start=s)
+        yield f"smqa {rows} 0 {g.attn_heads} {g.head_dim} {g.idx_topk} {parts}", lambda r=rows: limits.k12(g, r)
+
+
+def random_geometry(rng):
+    """A geometry the launchers do not reject for its divisibility, though the mixers may not take it. Its experts have
+    the one shape of the batch kernel now and then, or one side of it."""
+    d = 64 * rng.randint(1, 64)
+    mid, lat = limits.BATCH_SHAPE
+    return Geometry(
+        d_model=d,
+        vocab=16 * rng.randint(1, 20000),
+        shortlist=16 * rng.randint(1, 4096),
+        hidden=32 * rng.randint(1, 512),
+        attn_heads=rng.randint(1, 16),
+        head_dim=32 * rng.randint(1, 8),
+        idx_heads=2 * rng.randint(1, 4),
+        idx_dim=8 * rng.randint(1, 31),
+        idx_topk=rng.randint(1, 4096),
+        gdp_heads=2 * rng.randint(1, 16),
+        key_dim=rng.choice([8, 16, 24, 32, 64, 128, 256]),
+        value_dim=2 * rng.randint(1, 80),
+        householder=rng.randint(1, 5),
+        experts=16 * rng.randint(1, 32),
+        top_k=rng.randint(1, 16),
+        expert_hidden=rng.choice([mid, 64 * rng.randint(1, 64)]),
+        expert_latent=rng.choice([lat, 64 * rng.randint(1, 32)]),
+    )
+
+
+@contextlib.contextmanager
+def quietly():
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        yield out
+
+
+class AgainstTheLaunchers(unittest.TestCase):
+    def setUp(self):
+        if recorder is None:
+            self.skipTest(unavailable)
+
+    def compare(self, calls):
+        calls = list(calls)
+        refused = 0
+        for (line, plan), (launches, status, message) in zip(calls, recorder.run([line for line, _ in calls]), strict=True):
+            try:
+                want, need = plan(), None
+            except DoesNotFit as e:
+                want, need = None, e.need
+            if want is None:
+                refused += 1
+                self.assertNotEqual(status, 0, f"{line}: limits.py says it is refused; the launcher takes it: {launches}")
+                if line.startswith("gdp ") and need:
+                    self.assertIn(f"({need} bytes)", message, line)
+            else:
+                self.assertEqual(status, 0, f"{line}: refused by the launcher ({message})")
+                self.assertEqual(launches, want, line)
+        return len(calls), refused
+
+    def test_the_model_in_a_step(self):
+        self.compare(step_calls(NANO))
+
+    def test_the_model_in_prefill(self):
+        self.compare(prefill_calls(NANO))
+
+    def test_the_tiny_fixture(self):
+        self.compare([*step_calls(TINY), *prefill_calls(TINY)])
+
+    def test_k09_takes_eight_rows_and_not_nine(self):
+        lines = [f"gdp {rows} 0 1 24 128 64 3 3072" for rows in (8, 9)] + ["gdp 8 0 1 24 128 80 3 3072"]
+        (eight, taken, _), (nine, status, said), (wide, refused, why) = recorder.run(lines)
+        self.assertEqual((taken, eight[0].dynamic, eight[0].opt_in), (0, 96_000, 101_376))
+        self.assertEqual((status, nine), (2, []))  # SPK_E_UNSUPPORTED
+        self.assertIn("9 rows per entry; a window has at most 8", said)
+        self.assertEqual((refused, wide), (2, []))  # values of 80 floats, which need 1,280 threads
+        self.assertIn("value dimension 80", why)
+
+    def test_the_steps_that_16_streams_need(self):
+        """What a launcher refuses of 16 x 1 and 16 x 2 rows, and what it does instead of its kernel for 24 rows."""
+        for name, line, says in [
+            ("k11 top-k", f"dsa 1 16 1 1 0 16 256 4 128 2048 3072 256 {limits.MAX_CONTEXT}", "16 rows are not up to 8 whole entries of 1"),
+            ("l1 draft screen", "draft 44800 3072 16 1 256 0", "16 rows (1 per entry)"),
+            ("k13 screen", "head 262144 3072 32 2 512 0", "32 rows, 2 per entry (up to 24, 8 per entry)"),
+            ("k12 attention", f"smqa 32 2 16 256 2048 {24 * limits.smqa_row_floats(16, 256, 64)}", "too few for the batch's 32 rows"),
+        ]:
+            ((launches, status, message),) = recorder.run([line])
+            self.assertNotEqual((status, launches), (0, []), name)
+            self.assertIn(says, message, name)
+            with self.assertRaises(DoesNotFit, msg=name):
+                limits.STEP[name][1](NANO, 16, 2 if " 32 " in f" {line} " else 1)
+
+    def test_random_geometries(self):
+        rng = random.Random(6)
+        calls = []
+        for _ in range(12):
+            g = random_geometry(rng)
+            calls += [c for c in step_calls(g) if rng.random() < 0.4] + [c for c in prefill_calls(g) if rng.random() < 0.4]
+        made, refused = self.compare(calls)
+        self.assertGreater(made, 5000)
+        self.assertGreater(refused, 100)
+
+    def test_random_matrices(self):
+        rng = random.Random(60)
+        calls = []
+        for _ in range(4000):
+            m = Matrix("any", 16 * rng.randint(1, 1500), 32 * rng.randint(1, 500), rng.choice(["int4", "mxfp8", "bf16"]))
+            m = m._replace(wht64=m.n % 64 == 0 and m.fmt != "bf16" and rng.random() < 0.3)
+            steps = rng.random() < 0.7
+            rows = rng.randint(1, 30) if steps or rng.random() < 0.5 else rng.randint(1, 8192)
+            calls.append(linear_call(m, rows, steps, rng.random() < 0.1, rng.choice([0, 1, 2, 4, 8]), first=steps and rng.random() < 0.3))
+        self.compare(calls)
+
+
+class Constants(unittest.TestCase):
+    """The numbers limits.py and plan.py repeat are still those of the source."""
+
+    SAID = [
+        (limits.STEP_ROWS, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_STEP_ROWS = (\d+)"),
+        (limits.MAX_WINDOW, "sparkplug-core/src/arch.rs", r"pub const MAX_ROWS: u32 = (\d+)"),
+        (limits.MAX_ENTRIES, "sparkplug-cuda/include/sparkplug_m2.h", r"SPK_SG_MAX_ENTRIES = (\d+)"),
+        (limits.MAX_ENTRIES, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_MAX_ENTRIES = (\d+)"),
+        (plan.FULL_K_STREAMS, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_FULL_K_ENTRIES = (\d+)"),
+        (limits.LINEAR_SMEM, "sparkplug-cuda/kernels/k03_linear.cuh", r" kSmemLimit = (\d+)"),
+        (limits.GDP_SMEM, "sparkplug-cuda/kernels/k09_decode.cu", r" kSmemLimit = (\d+)"),
+        (limits.GDP_MAX_ROWS, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxRows = (\d+)"),
+        (limits.GDP_MAX_ROWS - limits.GDP_MAX_CHAIN, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxChain = kMaxRows - (\d+)"),
+        (limits.LINE_ROWS["k06"], "sparkplug-cuda/kernels/k06_experts.cu", r" kStepRows = (\d+)"),
+        (limits.LINE_ROWS["k07"], "sparkplug-cuda/kernels/k06_experts.cu", r" kLineRows = (\d+)"),
+        (limits.BATCH_ROWS, "sparkplug-cuda/kernels/k06_batch.cu", r" kBatchRows = (\d+)"),
+        (limits.BATCH_ROUTES, "sparkplug-cuda/kernels/k06_batch.cu", r" kRoutes = (\d+)"),
+        (limits.W2_MAX_ROWS, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkMaxRows = (\d+)"),
+        (limits.SMQA_DECODE_ROWS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kSmqaDecodeRows = (\d+)"),
+        (limits.BLOCK_SHARED, "sparkplug-cuda/kernels/k13_screen.cu", r" kRowsSmem = (\d+)"),
+        (limits.SCREEN_THREADS, "sparkplug-cuda/kernels/k13_screen.cu", r" kScreenThreads = (\d+)"),
+        (limits.SCREEN_BLOCKS, "sparkplug-cuda/shim/rt_internal.h", r"define SPK_SCREEN_MAX_BLOCKS (\d+)"),
+        (limits.BLOCK_SHARED, "sparkplug-cuda/kernels/l1_draft_screen.cu", r" kDraftSmem = (\d+)"),
+        (limits.SCORE_ROWS, "sparkplug-models/src/hybrid.rs", r"const SCORE_ROWS: u32 = (\d+)"),
+        (limits.MAX_CONTEXT, "sparkplug-models/src/hybrid.rs", r"const MAX_CONTEXT_CAP: u32 = ([\d_]+)"),
+        (plan.HEAD_PART_CALLS, "sparkplug-cuda/src/device.rs", r"const HEAD_PART_CALLS: u32 = (\d+)"),
+        (plan.DEFAULT_K, "sparkplug-core/src/engine/mod.rs", r"\bdefault_k: (\d+),"),
+    ]
+
+    def test_against_the_source(self):
+        for ours, file, pattern in self.SAID:
+            with self.subTest(pattern):
+                found = re.findall(pattern, (CUDA_CRATE.parent / file).read_text())
+                self.assertEqual([int(x) for x in found], [ours], f"{file}: {pattern}")
+
+
+class Model(unittest.TestCase):
+    def test_k09_rows(self):
+        """The three layouts of docs/CUDA_KERNELS.md: 94,672 B at three rows, 96,880 at six, 96,000 at eight."""
+        layouts = {rows: limits.k09_layout(NANO, rows) for rows in range(1, 9)}
+        self.assertEqual(layouts, {1: (0, 65_424), 2: (0, 80_048), 3: (0, 94_672), 4: (1, 81_520), 5: (1, 89_200), 6: (1, 96_880), 7: (2, 88_320), 8: (2, 96_000)})
+        self.assertEqual({r: limits.k09(NANO, r)[0].dynamic for r in layouts}, {r: need for r, (_, need) in layouts.items()})
+
+    def test_k09_kernels(self):
+        self.assertEqual([limits.k09(NANO, r)[0].kernel for r in range(1, 6)], ["k_gdp_step<16,1>", "k_gdp_step<16,2>", "k_gdp_step<16,3>", *["k_gdp_step<0,0>"] * 2])
+
+    def test_k09_without_factor_commit(self):
+        """Without factor records nothing is staged over the inputs before eight rows."""
+        self.assertEqual([limits.k09_layout(NANO, rows, factor=False) for rows in (4, 5, 8)], [(0, 93_056), (1, 72_960), (1, 96_000)])
+
+    def test_k09_shares_memory_only_with_a_warp_for_every_segment(self):
+        """Half the threads of a block cannot hold every segment in registers: there the parts stay apart."""
+        g = replace(NANO, value_dim=32)
+        self.assertEqual(limits.gdp_threads(g)[1], 512)
+        self.assertEqual(limits.k09_layout(g, 6), (0, sum(limits.k09_parts(g, 6).values())))
+        with self.assertRaises(DoesNotFit):
+            limits.k09(g, 6)
+
+    def test_a_kernel_the_budget_does_not_have(self):
+        with self.assertRaises(LookupError) as e:
+            limits.compiled("k_brand_new<1>")
+        self.assertIn("k_brand_new<1>: for a new kernel, run report.py --write", str(e.exception))
+
+    def test_occupancy(self):
+        """Blocks on the device for 128 threads, as nsys saw k_expert_line's grids at these registers and bytes."""
+        for registers, dynamic, blocks in [(40, 2140, 576), (40, 8412, 480), (40, 9052, 480), (40, 9292, 432), (40, 10012, 432), (40, 10252, 384), (64, 6324, 384)]:
+            self.assertEqual(48 * limits.blocks_per_sm(registers, 128, dynamic), blocks, (registers, dynamic))
+
+    def test_every_launch_fits_what_cuda_allows(self):
+        unknown = set()
+        for name, (kind, plan) in limits.launchers().items():
+            for rows in range(1, limits.MOST_ROWS[kind] + 1, 1 if kind != "pass" else 511):
+                with contextlib.suppress(DoesNotFit):
+                    for x in plan(NANO, rows):
+                        try:
+                            shared = x.shared
+                        except LookupError:  # no nvcc here, and a kernel newer than budget.json
+                            unknown.add(x.kernel)
+                            continue
+                        self.assertLessEqual(shared, x.allowed, (name, rows, x))
+        if unknown:
+            self.skipTest(f"budget.json has no {', '.join(sorted(unknown))}: run report.py --write")
+
+    def test_who_takes_the_experts_of_a_step(self):
+        """The line kernel up to four rows, then the batch kernel; for the drafter's experts and another shape always the
+        line kernel, and so for every row before 5368f1c."""
+
+        def kernels(launches):
+            return [x.kernel.partition("<")[0] for x in launches[:2]]
+
+        line, batch = ["k_expert_line"] * 2, ["k_expert_batch_w1", "k_expert_batch_w2"]
+        self.assertEqual([kernels(limits.k06(NANO, r)) for r in (1, 4, 5, 24, 32)], [line, line, batch, batch, batch])
+        self.assertEqual(kernels(limits.k06(NANO, 24, batch=False)), line)
+        self.assertEqual(kernels(limits.k08(NANO, 8)), line)
+        self.assertEqual(kernels(limits.k06(replace(NANO, expert_latent=1024), 8)), line)
+        self.assertEqual(kernels(limits.k07(NANO, 24)), ["k_expert_gemm"] * 2)
+
+    def test_the_batch_kernels_blocks(self):
+        """docs/CUDA_KERNELS.md, K06: four blocks of W1 an SM and one of W2; an SM would hold five and two."""
+        w1, w2, _ = limits.k06(NANO, 16)
+        self.assertEqual([(x.blocks // 48, x.threads) for x in (w1, w2)], [(4, 128), (1, 256)])
+        self.assertEqual([limits.blocks_per_sm(registers, x.threads, x.dynamic) for x, registers in ((w1, 72), (w2, 80))], [5, 2])
+
+    def test_command_line(self):
+        self.assertRegex(self.printed("k09", "--rows", "6-9"), r"(?m)^6 +k_gdp_step<0,0> +1 +24 +1024 .* 96,880 .*$")
+        self.assertRegex(self.printed("k09", "--rows", "3,6,8"), r"(?m)^a block takes +94,672 +96,880 +96,000$")
+        self.assertRegex(self.printed("k09", "--rows", "3,6,8"), r"(?m)^layout +1 +2 +3$")
+        self.assertRegex(self.printed("k13", "--rows", "11"), r"(?m)^11 +refused ")  # no step has eleven rows
+        self.assertNotRegex(self.printed("k13 screen"), r"(?m)^11 ")
+        self.assertRegex(self.printed(), r"(?m)^k09 gdp +window .* 96,880\?? ")
+        for bad in (["k99"], ["--set", "no_such=1"], ["--rows", "0"], ["--steps", "16"], ["--steps", "0x3"], ["k09", "--steps", "8x3"]):
+            with quietly(), self.assertRaises(SystemExit) as e:
+                limits.main(bad)
+            self.assertEqual(e.exception.code, 2, bad)
+
+    def printed(self, *args):
+        with quietly() as out:
+            self.assertEqual(limits.main(list(args)), 0)
+        return out.getvalue()
+
+    def refused(self, streams, window):
+        out = set()
+        for name, (_, plan) in limits.STEP.items():
+            try:
+                plan(NANO, streams, window)
+            except DoesNotFit:
+                out.add(name)
+        return out
+
+    def test_which_launchers_refuse_16_streams(self):
+        """What the backlog's 'c16 in one program' has to change."""
+        self.assertEqual(self.refused(8, 3), set())
+        one = {"k11 append", "k11 top-k", "l1 draft screen", "step graph glue"}
+        self.assertEqual(self.refused(16, 1), one)
+        self.assertEqual(self.refused(16, 2), one | {"k12 attention", "k13 screen"})
+        self.assertEqual(self.refused(4, 8), {"k12 attention", "k13 screen"})  # 32 rows of four streams
+
+    def test_what_16_streams_change_without_a_refusal(self):
+        text = self.printed("--steps", "16x1,16x2")
+        one, two = text.split("\n\n")
+        self.assertIn("16 x 1, 16 rows: 4 of 28 launchers refuse", one)
+        self.assertRegex(one, r"(?m)^k08 MXFP4 experts +3 +k_expert<1,1,4>, k_expert<1,2,4>, k_expert_reduce; not the line kernel")
+        self.assertRegex(one, r"(?m)^k11 top-k +refuses +K11: 16 entries; a step has at most 8 \(SPK_MAX_ENTRIES\)$")
+        self.assertRegex(two, r"(?m)^k03 wqkv_gate +8 +8 x k_linear_u4_rows<4>; 8 passes over the matrix$")
+        self.assertRegex(two, r"(?m)^k06 W25 experts +3 +k_expert_batch_w1, k_expert_batch_w2, k_expert_reduce$")
+        self.assertRegex(two, r"(?m)^k12 attention +refuses +K12: the scratch for partial sums holds 24 rows .* not 32$")
+
+    def test_a_kernel_newer_than_the_budget(self):
+        """The command line says what it does not know; it does not guess."""
+        known = limits.compiled("k_gdp_step<0,0>")
+        x = limits.Launch("k_brand_new<1>", (1, 1, 1), 32, 1000)
+        plans = {"new": ("step", lambda g, r: [x, limits.Launch("k_gdp_step<0,0>", (1, 1, 1), 32, 10)])}
+        self.assertEqual(known["static_smem"], 0)
+        self.assertRegex(limits.overview(NANO, [1], plans), r"(?m)^new +step +1,000\?$")
+        self.assertRegex(limits.detail(NANO, [1], "new", *plans["new"]), r"(?m)^1 +k_brand_new<1> +1 +1 +32 +\? +1,000 +\? +\? +\?$")
+
+    def test_another_geometry(self):
+        g = replace(NANO, key_dim=64)
+        self.assertEqual(limits.k09(g, 4)[0].kernel, "k_gdp_step<0,0>")
+        self.assertIn(f"{limits.k09(g, 4)[0].dynamic:,}", self.printed("k09", "--rows", "4", "--set", "key_dim=64"))
+
+
+if __name__ == "__main__":
+    unittest.main()

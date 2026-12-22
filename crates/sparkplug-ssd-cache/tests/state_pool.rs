@@ -1,0 +1,970 @@
+//! `SsdStatePool` in front of the host pool, on a simulated drive (ADR-008, "How the engine meets
+//! it"): what is restored, what is written and when, and what happens when something fails. The
+//! driver (`common`) checks every byte.
+mod common;
+
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use sparkplug_core::arch::{GridBitmap, StateGeometry};
+use sparkplug_core::backend::{Backend, Dev, DeviceCaps, SpkSlotView};
+use sparkplug_core::engine::RouterConfig;
+use sparkplug_core::error::StateError;
+use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
+use sparkplug_core::state::{CachePolicy, CheckpointKind, HostStatePool, Outcome, PoolStats, SlotLease, StatePool};
+
+use sparkplug_ssd_cache::pool::{namespace, this_build};
+use sparkplug_ssd_cache::sim::{Fault, OpKind, SimFs};
+use sparkplug_ssd_cache::{Key, Kind, Observer, SsdCacheError, SsdMonitor, SsdPoolStats, SsdPrefixCache, SsdStatePool, Stats};
+
+use common::*;
+use CachePolicy::{Bypass, UseAndStore, UseOnly};
+
+// ---- restore -----------------------------------------------------------------------------------
+
+#[test]
+fn a_restarted_engine_resumes_the_prompt_and_the_next_turn_where_the_last_one_left_them() {
+    let mut e = Engine::new();
+    let (prompt, response) = (stream(1, 300), stream(2, 90));
+    assert_eq!(e.request(&prompt, &response), 0);
+    e.idle();
+    // Where the prompt ended, on the grid and before its last token, and where the response did. Not
+    // 320, a grid position on the way.
+    assert_eq!(e.restore_points(), [256, 299, 384]);
+
+    // The same prompt again: nothing is left to prefill.
+    let mut e = e.restart();
+    assert_eq!(e.request(&prompt, &response), 299);
+    assert_eq!((e.ssd().restores, e.ssd().restored_tokens, e.pool.stats().restored_tokens), (1, 299, 299));
+    // And again: from RAM now, although the response has gone on from there.
+    let before = e.ssd().store.lookups;
+    assert_eq!((e.request(&prompt, &response), e.ssd().store.lookups), (299, before));
+    // The slot had it from the drive: there is nothing to write.
+    e.idle();
+    assert_eq!(e.ssd().store.spilled_checkpoints, 0);
+
+    let mut e = e.restart();
+    let next = cat(&[&prompt, &response, &stream(3, 50)]);
+    assert_eq!(e.request(&next, &stream(4, 10)), 384);
+    // The restored prefix is in the prefix cache in RAM now, like any other: the turn after, and a
+    // branch that leaves the conversation right behind the restore point, do not consult the drive.
+    let before = e.ssd().store.lookups;
+    assert_eq!(e.request(&cat(&[&next[..400], &stream(5, 100)]), &stream(6, 5)), 384);
+    assert_eq!(e.request(&cat(&[&next, &stream(4, 10), &stream(7, 20)]), &stream(8, 5)), 384 + 64);
+    assert_eq!(e.ssd().store.lookups, before);
+}
+
+#[test]
+fn a_restore_may_be_longer_than_a_prefill_pass() {
+    let mut setup = Setup::default();
+    setup.pool.capacity_tokens = 16_384;
+    let mut e = Engine::with(setup);
+    let prompt = stream(1, 9_000);
+    e.request(&prompt, &[]);
+    e.idle();
+    assert_eq!(e.restore_points(), [4_096, 8_192, 8_960, 8_999], "two anchors and the end of the prompt");
+    let mut e = e.restart();
+    assert_eq!(e.request(&prompt, &stream(2, 3)), 8_999);
+}
+
+#[test]
+fn a_restore_writes_only_the_rows_beyond_the_prefix_in_ram() {
+    let mut e = Engine::new();
+    let prompt = stream(1, 1_000);
+    e.request(&prompt, &[]);
+    e.idle();
+
+    let mut e = e.restart();
+    assert_eq!(e.request(&prompt[..130], &[]), 0, "no restore point that early");
+    e.device.written.clear();
+    // RAM resumes at 129, before the last token of the short prompt and off the grid.
+    let r = e.acquire(&prompt, UseAndStore).unwrap();
+    assert_eq!(r.restored, 999);
+    assert_eq!(e.ssd().restored_tokens, 999 - 129);
+    let (g, view) = (e.setup.geometry, e.pool.slot_view(&r.lease));
+    for (base, bytes) in [(view.kv_rows[0], g.kv_row_bytes), (view.kv_rows[1], g.kv_row_bytes), (view.index_keys[0], g.index_key_bytes)] {
+        let arena = base..base + e.setup.pool.capacity_tokens * bytes as u64;
+        let first = e.device.written.iter().map(|w| w.0).filter(|at| arena.contains(at)).min();
+        assert_eq!(first, Some(base + 129 * bytes as u64));
+    }
+    e.finish(r, &stream(2, 3), Outcome::Ok);
+}
+
+#[test]
+fn a_gain_below_the_minimum_is_not_worth_a_look() {
+    let mut e = Engine::new();
+    let prompt = stream(1, 129);
+    e.request(&prompt, &[]);
+    e.idle();
+    assert_eq!(e.restore_points(), [128]);
+    // At most 127 tokens to gain, then 128: `min_gain`.
+    let mut e = e.restart();
+    assert_eq!((e.request(&prompt[..128], &[]), e.ssd().store.lookups), (0, 0));
+    let mut e = e.restart();
+    assert_eq!((e.request(&prompt, &[]), e.ssd().store.lookups), (128, 1));
+}
+
+/// The end of the very prompt is worth it, however short the prompt and however much of it is in RAM:
+/// it saves the prefill pass.
+#[test]
+fn the_end_of_a_prompt_is_worth_a_restore_whatever_it_gains() {
+    let mut e = Engine::new();
+    let (short, long) = (stream(1, 40), stream(2, 300));
+    e.request(&short, &[]);
+    e.request(&long, &[]);
+    e.idle();
+    assert_eq!(e.restore_points(), [39, 256, 299]);
+    let mut e = e.restart();
+    assert_eq!(e.request(&short, &[]), 39);
+    // RAM has all but the last 43 tokens of it.
+    assert_eq!(e.request(&cat(&[&long[..257], &stream(3, 5)]), &[]), 256);
+    let before = e.ssd();
+    assert_eq!(e.request(&long, &[]), 299);
+    assert_eq!((e.ssd().restores, e.ssd().restored_tokens), (before.restores + 1, before.restored_tokens + 43));
+    // One token more or fewer, and it is another prompt, which gains too little.
+    let mut e = e.restart();
+    assert_eq!(e.request(&cat(&[&long[..257], &stream(3, 5)]), &[]), 256);
+    let before = e.ssd().store.lookups;
+    assert_eq!(e.request(&long[..299], &[]), 256);
+    assert_eq!(e.request(&cat(&[&long, &stream(4, 1)]), &[]), 298);
+    assert_eq!(e.ssd().store.lookups, before);
+}
+
+/// A slot that held a longer conversation has rows of that where the prompt ends. They are not part
+/// of the prompt, and must not get on the drive under its name: the driver compares every byte.
+#[test]
+fn a_short_strip_holds_no_row_of_what_came_after_the_prompt() {
+    let mut e = Engine::new();
+    let (prompt, response) = (stream(1, 300), stream(2, 200));
+    e.request(&prompt, &response);
+    e.idle();
+    let strip = e.cache().entries().into_iter().find(|r| (r.kind, r.position) == (Kind::Kv, 299)).unwrap();
+    let payload = e.cache().read(Kind::Kv, &strip.key).unwrap();
+    let g = e.setup.geometry;
+    let (ids, state) = payload.split_at(4 * GRID as usize);
+    assert!(ids[43 * 4..].iter().all(|&b| b == 0));
+    let rows = GRID as usize * g.kv_row_bytes as usize;
+    assert!(state[43 * g.kv_row_bytes as usize..rows].iter().all(|&b| b == 0) && state[..rows].iter().any(|&b| b != 0));
+    // A restore of it leaves the slot's own rows past the end alone, and an answer grows over them.
+    let mut e = e.restart();
+    assert_eq!(e.request(&prompt, &stream(3, 100)), 299);
+    e.idle();
+}
+
+#[test]
+fn a_damaged_record_costs_the_restore_and_nothing_else() {
+    for (kind, position) in [(Kind::Kv, 64), (Kind::Kv, 512), (Kind::Kv, 960), (Kind::Kv, 999), (Kind::Checkpoint, 999)] {
+        // From nothing, and on top of a prefix in RAM.
+        for in_ram in [0, 129] {
+            let mut e = Engine::new();
+            let prompt = stream(1, 1_000);
+            e.request(&prompt, &[]);
+            e.idle();
+            let mut e = e.restart();
+            if in_ram > 0 {
+                e.request(&prompt[..in_ram as usize + 1], &[]);
+            }
+            let record = e.cache().entries().into_iter().find(|r| (r.kind, r.position) == (kind, position)).unwrap();
+            e.damage(&record);
+            let from_ram = in_ram - in_ram % GRID;
+            let read = position > from_ram;
+            assert_eq!(e.request(&prompt, &stream(2, 3)), if read { in_ram } else { 999 }, "{kind:?} at {position}, {in_ram} in RAM");
+            assert_eq!((e.ssd().failed_restores, e.ssd().restores), if read { (1, 0) } else { (0, 1) });
+            if !read {
+                continue;
+            }
+            // What was lost is written again, and the next engine has it.
+            e.idle();
+            let mut e = e.restart();
+            assert_eq!(e.request(&prompt, &[]), 999);
+        }
+    }
+}
+
+#[test]
+fn a_device_error_during_a_restore_leaves_the_lease_of_the_inner_pool() {
+    let prompt = stream(1, 1_000);
+    let mut e = Engine::new();
+    e.request(&prompt, &[]);
+    e.idle();
+    let mut e = e.restart();
+    let (mut failed_at, mut kept) = (0, 0);
+    loop {
+        e.device.fail_in = Some(failed_at);
+        match e.acquire(&prompt, UseAndStore) {
+            // The first transfer is the inner pool's: it clears the GDP state of a cold start.
+            Err(err) => assert!(failed_at == 0 && matches!(err, StateError::Backend(_)), "transfer {failed_at}: {err}"),
+            Ok(r) if e.device.fail_in.is_some() => {
+                assert_eq!(r.restored, 999, "nothing failed");
+                break;
+            }
+            Ok(r) => {
+                // The last transfer is a copy of the GDP state for later requests. The slot has all it
+                // needs by then.
+                let last = r.restored > 0;
+                assert_eq!((r.restored, e.ssd().failed_restores), if last { (999, 0) } else { (0, 1) }, "transfer {failed_at}");
+                kept += last as u64;
+                // Past the next grid position: there is something to write.
+                e.finish(r, &stream(2, 30), Outcome::Ok);
+                assert_eq!((e.unit(), e.ssd().unsaved_slots), (None, 1), "nothing is written after a device error");
+            }
+        }
+        failed_at += 1;
+        e = e.restart();
+    }
+    assert!(failed_at > 10, "{failed_at} transfers");
+    assert_eq!(kept, 1);
+}
+
+#[test]
+fn a_restore_goes_on_from_the_drive_while_another_request_holds_its_prefix() {
+    // The prefix in RAM belongs to a leased slot: the inner pool forks it, the drive extends it.
+    let mut e = Engine::new();
+    let prompt = stream(1, 1_000);
+    e.request(&prompt, &[]);
+    e.idle();
+    let mut e = e.restart();
+    let mut held = e.acquire(&cat(&[&prompt[..200], &stream(2, 100)]), UseAndStore).unwrap();
+    while e.pass(&mut held).unwrap() {}
+    let r = e.acquire(&prompt, UseAndStore).unwrap();
+    assert_ne!(r.lease.slot, held.lease.slot);
+    assert_eq!(r.restored, 999);
+    e.finish(r, &stream(3, 3), Outcome::Ok);
+    e.finish(held, &stream(4, 70), Outcome::Ok);
+    e.idle();
+}
+
+// ---- policies ----------------------------------------------------------------------------------
+
+#[test]
+fn bypass_neither_looks_up_nor_writes() {
+    let mut e = Engine::new();
+    let prompt = stream(1, 300);
+    e.request(&prompt, &[]);
+    e.idle();
+    let mut e = e.restart();
+    let ops = e.fs.ops();
+    assert_eq!(e.run(&prompt, &stream(2, 100), Bypass), 0);
+    assert_eq!(e.unit(), None);
+    assert_eq!((e.ssd().store.lookups, e.ssd().unsaved_slots, e.fs.ops()), (0, 0, ops));
+}
+
+#[test]
+fn use_only_restores_and_does_not_write() {
+    let mut e = Engine::new();
+    let prompt = stream(1, 300);
+    e.request(&prompt, &[]);
+    e.idle();
+    let mut e = e.restart();
+    let ops = e.fs.ops();
+    assert_eq!(e.run(&prompt, &stream(2, 100), UseOnly), 299);
+    assert_eq!(e.ssd().unsaved_slots, 0);
+    assert_eq!((e.unit(), e.fs.ops()), (None, ops));
+}
+
+#[test]
+fn a_faulted_slot_is_never_written() {
+    let mut e = Engine::new();
+    let prompt = stream(1, 300);
+    let r = e.acquire(&prompt, UseAndStore).unwrap();
+    e.finish(r, &stream(2, 100), Outcome::Faulted);
+    assert_eq!(e.ssd().unsaved_slots, 0, "there is nothing in it to save");
+    assert_eq!(e.unit(), None);
+    // A cancelled one is: what it committed is state like any other.
+    let mut r = e.acquire(&prompt, UseAndStore).unwrap();
+    e.pass(&mut r).unwrap();
+    e.release(r, Outcome::Cancelled);
+    e.idle();
+    assert_eq!(e.restore_points(), [256, 299]);
+}
+
+#[test]
+fn a_request_that_stores_nothing_does_not_cost_the_slot_its_spill() {
+    for policy in [UseOnly, Bypass] {
+        let mut setup = Setup::default();
+        setup.pool.slots = 1;
+        let mut e = Engine::with(setup);
+        let (prompt, response) = (stream(1, 300), stream(2, 100));
+        e.request(&prompt, &response);
+        assert_eq!(e.ssd().unsaved_slots, 1);
+        // It takes the slot before the engine is ever idle.
+        e.run(&cat(&[&prompt, &response, &stream(3, 200)]), &stream(4, 5), policy);
+        e.idle();
+        // Bypass starts cold: there is nothing left to write.
+        assert_eq!(e.restore_points(), if policy == UseOnly { vec![256, 299, 384] } else { vec![] });
+        assert_eq!(e.ssd().unsaved_slots, 0);
+    }
+}
+
+// ---- spill -------------------------------------------------------------------------------------
+
+#[test]
+fn a_spill_writes_only_what_the_drive_does_not_have() {
+    let mut e = Engine::new();
+    let system = stream(1, 640);
+    let (a, b) = (cat(&[&system, &stream(2, 200)]), cat(&[&system, &stream(3, 200)]));
+    e.request(&a, &[]);
+    e.idle();
+    let strips = e.ssd().store.spilled_strips;
+    assert_eq!(strips, 832 / GRID + 1, "the last one holds the seven tokens before the prompt's last");
+    // The second conversation shares ten KV strips, and leaves a restore point where it branched.
+    e.request(&b, &[]);
+    e.idle();
+    assert_eq!(e.ssd().store.spilled_strips, strips + (832 - 640) / GRID + 1);
+    assert_eq!(e.restore_points(), [640, 832, 832, 839, 839]);
+    // The next turn brings its own strips, and a repeat brings nothing.
+    let next = cat(&[&b, &stream(4, 100)]);
+    e.request(&next, &[]);
+    e.idle();
+    let s = e.ssd().store;
+    assert_eq!((s.spilled_strips, s.spilled_checkpoints), (832 / GRID + 1 + 3 + 1 + 1 + 1, 7));
+    e.request(&next, &[]);
+    e.idle();
+    let again = e.ssd().store;
+    assert_eq!((again.spilled_strips, again.spilled_checkpoints, again.duplicate_records), (s.spilled_strips, s.spilled_checkpoints, 0));
+}
+
+#[test]
+fn a_request_for_the_slot_ends_its_spill() {
+    let mut e = Engine::new();
+    let (prompt, response) = (stream(1, 1_000), stream(2, 100));
+    e.request(&prompt, &response);
+    // Planned, and a batch of KV strips on its way.
+    for _ in 0..3 {
+        assert_eq!(e.unit(), Some(Duration::ZERO));
+    }
+    let next = cat(&[&prompt, &response, &stream(3, 100)]);
+    assert_eq!(e.request(&next, &[]), 1_088);
+    assert_eq!(e.ssd().aborted_spills, 1);
+    assert!(e.cache().flush(WAIT));
+    assert_eq!(e.cache().entries(), [], "half a spill is no spill");
+    e.idle();
+    assert_eq!(e.restore_points(), [960, 999, 1_088, 1_152, 1_199]);
+    assert_eq!((e.ssd().aborted_spills, e.ssd().unsaved_slots), (1, 0));
+}
+
+#[test]
+fn a_spill_goes_on_after_a_request_on_another_slot() {
+    let mut e = Engine::new();
+    let prompt = stream(1, 1_000);
+    e.request(&prompt, &[]);
+    for _ in 0..3 {
+        assert_eq!(e.unit(), Some(Duration::ZERO));
+    }
+    e.request(&stream(2, 200), &[]);
+    e.idle();
+    assert_eq!((e.ssd().aborted_spills, e.ssd().store.txns_aborted), (0, 0));
+    assert_eq!(e.restore_points(), [192, 199, 960, 999]);
+}
+
+#[test]
+fn a_spill_whose_restore_points_were_evicted_meanwhile_starts_over_with_what_is_left() {
+    // Eight records for the GDP checkpoints of two slots.
+    let mut setup = Setup { anchor_interval: 128, ..Setup::default() };
+    setup.pool.checkpoint_budget = 8 * setup.geometry.recurrent_bytes;
+    let mut e = Engine::with(setup);
+    e.request(&stream(1, 700), &[]);
+    let held = |e: &Engine| -> Vec<Position> { e.pool.checkpoints(0).iter().map(|c| c.0).collect() };
+    assert_eq!(held(&e), [128, 256, 384, 512, 576, 640, 699]);
+    for _ in 0..2 {
+        assert_eq!(e.unit(), Some(Duration::ZERO));
+    }
+    // The other slot needs four records: the first one's anchors go, the finest spacing first.
+    e.request(&stream(2, 300), &[]);
+    assert_eq!(held(&e), [256, 512, 576, 640]);
+    e.idle();
+    assert_eq!((e.ssd().aborted_spills, e.ssd().unsaved_slots), (1, 0));
+    let mut at: Vec<Position> =
+        e.cache().entries().iter().filter(|r| r.kind == Kind::Checkpoint && e.paths[&r.key].0[0] == 100_000).map(|r| r.position).collect();
+    at.sort_unstable();
+    assert_eq!(at, [256, 512, 640], "576 was only on the way");
+}
+
+#[test]
+fn one_unit_of_idle_work_copies_a_batch_of_strips_or_one_checkpoint() {
+    let mut setup = Setup { anchor_interval: 256, ..Setup::default() };
+    let g = setup.geometry;
+    let position = g.kv_layers as u64 * (g.kv_row_bytes + g.index_key_bytes) as u64;
+    let strip = GRID * position;
+    // Room for three strips and a half.
+    setup.ssd.staging_bytes = strip * 7 / 2;
+    let mut e = Engine::with(setup);
+    e.request(&stream(1, 1_500), &[]);
+    let (mut positions, mut checkpoints) = (0, 0);
+    loop {
+        e.device.read.clear();
+        let wait = e.unit();
+        let read = &e.device.read;
+        match read.iter().map(|r| r.1).sum::<u64>() {
+            0 => {}
+            n if read.len() == 1 => {
+                assert_eq!(n, g.recurrent_bytes);
+                checkpoints += 1;
+            }
+            n => {
+                assert!(read.len() == 2 * g.kv_layers as usize && n <= 3 * strip, "{read:?}");
+                positions += n / position;
+            }
+        }
+        match wait {
+            Some(d) => std::thread::sleep(d),
+            None => break,
+        }
+    }
+    assert_eq!((positions, checkpoints), (1_499, 7), "every position once: five anchors and both ends of the prompt");
+    e.idle();
+}
+
+#[test]
+fn a_slot_is_not_written_until_the_engine_has_been_idle_for_a_while() {
+    let mut setup = Setup::default();
+    setup.ssd.idle_delay = Duration::from_secs(3_600);
+    let mut e = Engine::with(setup);
+    assert_eq!(e.unit(), None, "nothing to do");
+    e.request(&stream(1, 300), &[]);
+    e.device.read.clear();
+    let wait = e.unit().unwrap();
+    assert!(wait > Duration::from_secs(3_000) && wait <= Duration::from_secs(3_600), "{wait:?}");
+    assert!(e.device.read.is_empty());
+
+    let mut setup = Setup::default();
+    setup.ssd.idle_delay = Duration::from_millis(5);
+    let mut e = Engine::with(setup);
+    let released = Instant::now();
+    e.request(&stream(1, 300), &[]);
+    e.idle();
+    assert!(released.elapsed() >= Duration::from_millis(5));
+    assert_eq!(e.restore_points(), [256, 299]);
+}
+
+/// Holds the writer thread at the end of a commit, for as long as it is closed. Not forever: an
+/// engine waits for its writer when it is dropped, also by a test that fails.
+#[derive(Default)]
+struct Barrier {
+    /// Whether it is closed, and whether the writer stands before it.
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl Barrier {
+    fn on(setup: &mut Setup) -> Arc<Barrier> {
+        let barrier = Arc::new(Barrier::default());
+        setup.ssd.observer = Some(barrier.clone());
+        barrier
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().0 = true;
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().0 = false;
+        self.changed.notify_all();
+    }
+
+    /// Waits until the writer stands before it.
+    fn reached(&self) {
+        let state = self.state.lock().unwrap();
+        let waited = self.changed.wait_timeout_while(state, WAIT, |(_, there)| !*there).unwrap();
+        assert!(!waited.1.timed_out(), "the writer commits nothing");
+    }
+}
+
+impl Observer for Barrier {
+    fn committed(&self, _: &[(Kind, Key)]) {
+        let mut state = self.state.lock().unwrap();
+        state.1 = true;
+        self.changed.notify_all();
+        let (mut state, _) = self.changed.wait_timeout_while(state, Duration::from_secs(10), |(closed, _)| *closed).unwrap();
+        state.1 = false;
+    }
+}
+
+/// Idle work until only the writer has any left, which stands before the barrier: how much it has
+/// done by then does not depend on how fast it is.
+fn hand_over(e: &mut Engine, barrier: &Barrier) {
+    while e.unit() == Some(Duration::ZERO) {}
+    barrier.reached();
+    // With the chunks it has given back on the way.
+    while e.unit() == Some(Duration::ZERO) {}
+    assert!(e.unit() > Some(Duration::ZERO));
+}
+
+#[test]
+fn a_slot_is_unsaved_until_its_restore_points_are_durable() {
+    let mut setup = Setup::default();
+    let barrier = Barrier::on(&mut setup);
+    let mut e = Engine::with(setup);
+    barrier.close();
+    e.request(&stream(1, 300), &[]);
+    hand_over(&mut e, &barrier);
+    for _ in 0..5 {
+        assert_eq!((e.unit(), e.ssd().unsaved_slots), (Some(Duration::from_millis(1)), 1));
+    }
+    barrier.open();
+    e.idle();
+    assert_eq!((e.unit(), e.ssd().unsaved_slots), (None, 0));
+}
+
+#[test]
+fn a_spill_whose_path_was_evicted_before_it_got_there_is_planned_again() {
+    let mut setup = Setup::default();
+    setup.pool.slots = 3;
+    // The next turn drops the restore point of this one from RAM, so its spill does not find it on
+    // the drive again, which would have counted as a use.
+    setup.pool.turn_keep = 1;
+    setup.ssd.chunks = 4;
+    // Two paths of a thousand tokens: sixteen KV strips of 12 KiB and two GDP checkpoints of 8 each.
+    setup.ssd.budget_bytes = 400 << 10;
+    let barrier = Barrier::on(&mut setup);
+    let mut e = Engine::with(setup);
+    let first = stream(1, 1_000);
+    e.request(&first, &[]);
+    e.idle();
+    // The writer is held up. The next spill needs the room of the first path; the one after it
+    // extends that path, which is still there when it is planned.
+    barrier.close();
+    e.request(&stream(2, 300), &[]);
+    hand_over(&mut e, &barrier);
+    e.request(&stream(3, 1_000), &[]);
+    let next = cat(&[&first, &stream(4, 200)]);
+    assert_eq!(e.request(&next, &[]), 999);
+    hand_over(&mut e, &barrier);
+    barrier.open();
+    e.idle();
+    // Both restore points of it: the end of the prompt hangs from the grid position before it.
+    let s = e.ssd();
+    assert_eq!((s.store.txns_aborted, s.store.txns_refused, s.unsaved_slots), (2, 0, 0));
+    assert!(s.store.evicted_checkpoints > 0);
+    let mut e = e.restart();
+    assert_eq!(e.request(&next, &[]), 1_199);
+}
+
+#[test]
+fn a_path_that_is_about_to_be_deleted_does_not_count_as_written() {
+    let mut setup = Setup::default();
+    let barrier = Barrier::on(&mut setup);
+    let mut e = Engine::with(setup);
+    let prompt = stream(1, 1_000);
+    e.request(&prompt, &[]);
+    e.idle();
+    let mut e = e.restart();
+    // The writer is held up while a restore finds the first strip of the path damaged.
+    barrier.close();
+    e.request(&stream(2, 300), &[]);
+    hand_over(&mut e, &barrier);
+    let first = e.cache().entries().into_iter().find(|r| (r.kind, r.position) == (Kind::Kv, 64) && e.paths[&r.key].0[0] == 100_000).unwrap();
+    e.damage(&first);
+    assert_eq!((e.request(&prompt, &[]), e.ssd().failed_restores), (0, 1));
+    hand_over(&mut e, &barrier);
+    barrier.open();
+    e.idle();
+    let mut e = e.restart();
+    assert_eq!(e.request(&prompt, &[]), 999);
+}
+
+/// A prompt end that a restore found damaged serves nobody any more, whether the writer has deleted it
+/// or not. The next best restore point does.
+#[test]
+fn a_damaged_prompt_end_is_passed_over_before_it_is_deleted() {
+    let mut setup = Setup::default();
+    let barrier = Barrier::on(&mut setup);
+    let mut e = Engine::with(setup);
+    let prompt = stream(1, 1_000);
+    e.request(&prompt, &[]);
+    e.idle();
+    let mut e = e.restart();
+    barrier.close();
+    e.request(&stream(2, 300), &[]);
+    hand_over(&mut e, &barrier);
+    let end = e.cache().entries().into_iter().find(|r| (r.kind, r.position) == (Kind::Kv, 999)).unwrap();
+    e.damage(&end);
+    assert_eq!((e.request(&prompt, &[]), e.ssd().failed_restores), (0, 1));
+    assert_eq!(e.cache().find(&prompt, 0, 999, 1).map(|found| found.position()), Some(960));
+    assert!(e.restore_points().contains(&999), "the writer has not come to it");
+    barrier.open();
+    e.idle();
+}
+
+#[test]
+fn a_spill_there_is_no_room_for_is_given_up_and_stays_counted() {
+    let mut setup = Setup::default();
+    setup.ssd.min_free_bytes = 1 << 20;
+    let mut e = Engine::with(setup);
+    e.fs.set_capacity(1 << 20);
+    let prompt = stream(1, 1_000);
+    e.request(&prompt, &[]);
+    e.idle();
+    let s = e.ssd();
+    assert_eq!((s.store.txns_refused, s.unsaved_slots, s.store.writes_disabled), (2, 1, false));
+    // The next turn brings another chance, for all of it.
+    e.fs.set_capacity(64 << 20);
+    e.request(&cat(&[&prompt, &stream(2, 100)]), &[]);
+    e.idle();
+    assert_eq!((e.restore_points(), e.ssd().unsaved_slots), (vec![960, 999, 1_088, 1_099], 0));
+}
+
+#[test]
+fn the_engine_never_waits_for_a_writer_that_falls_behind() {
+    let mut setup = Setup { anchor_interval: 128, ..Setup::default() };
+    let barrier = Barrier::on(&mut setup);
+    barrier.close();
+    // A chunk is one record: two are in the writer's queue before the first commit returns.
+    setup.ssd.chunk_bytes = 0;
+    setup.ssd.chunks = 2;
+    let mut e = Engine::with(setup);
+    e.request(&stream(1, 1_000), &[]);
+    let mut waits = 0;
+    let started = Instant::now();
+    while waits < 20 {
+        let unit = Instant::now();
+        let wait = e.unit().expect("there is work left");
+        assert!(unit.elapsed() < Duration::from_secs(5), "a unit waited for the writer");
+        if wait > Duration::ZERO {
+            assert!(wait <= Duration::from_millis(1));
+            waits += 1;
+            std::thread::sleep(wait);
+        }
+        assert!(started.elapsed() < WAIT);
+    }
+    // Requests go on meanwhile, on this slot and on the other one.
+    e.request(&stream(2, 300), &[]);
+    e.request(&cat(&[&stream(1, 1_000), &stream(3, 10)]), &[]);
+    barrier.open();
+    e.idle();
+    assert_eq!(e.ssd().unsaved_slots, 0);
+    let mut e = e.restart();
+    assert_eq!(e.request(&stream(1, 1_000), &[]), 999);
+    assert_eq!(e.request(&stream(2, 300), &[]), 299);
+}
+
+// ---- when something fails ----------------------------------------------------------------------
+
+#[test]
+fn a_drive_that_fails_a_write_ends_the_spills_and_nothing_else() {
+    let mut e = Engine::new();
+    let prompt = stream(1, 1_000);
+    e.request(&prompt, &[]);
+    e.idle();
+    let mut e = e.restart();
+    e.fs.inject(Fault { kind: OpKind::Write, path_contains: "seg".into(), nth: 0, error: std::io::ErrorKind::Other });
+    e.request(&stream(2, 300), &[]);
+    e.idle();
+    assert!(e.ssd().store.writes_disabled);
+    e.request(&stream(3, 300), &[]);
+    assert_eq!((e.unit(), e.unit()), (None, None));
+    assert_eq!(e.ssd().unsaved_slots, 2, "the one that was lost and the one that was not tried");
+    // What is there still serves.
+    assert_eq!(e.request(&prompt, &[]), 999);
+}
+
+#[test]
+fn nothing_is_written_once_the_device_has_failed_a_call() {
+    let prompt = stream(1, 600);
+    // This one forks the prefix of the first into the other slot, over the KV rows of a third. That
+    // one's history stands until the rows are copied: if a copy fails, its rows are not its state.
+    let fork = cat(&[&prompt[..500], &stream(2, 500)]);
+    let mut transfers = 0;
+    for failed in 0.. {
+        let mut e = Engine::with(Setup { anchor_interval: 128, ..Setup::default() });
+        e.request(&stream(3, 700), &[]);
+        e.request(&prompt, &[]);
+        assert_eq!(e.ssd().unsaved_slots, 2);
+        e.device.fail_in = Some(failed);
+        let r = e.acquire(&fork, UseAndStore);
+        if e.device.fail_in.take().is_some() {
+            assert_eq!((r.unwrap().restored, e.pool.stats().forks), (384, 1));
+            break;
+        }
+        assert!(matches!(r, Err(StateError::Backend(_))));
+        assert_eq!((e.unit(), e.cache().entries().len()), (None, 0));
+        assert_eq!(e.ssd().unsaved_slots, 2, "they are not on the drive, and the gauge says so");
+        transfers += 1;
+    }
+    assert!(transfers > 4, "{transfers} transfers in a fork");
+
+    // Nor after a failure of its own copies.
+    let mut e = Engine::new();
+    e.request(&prompt, &[]);
+    e.request(&stream(3, 700), &[]);
+    e.unit();
+    e.device.fail_in = Some(1);
+    assert_eq!(e.unit(), None);
+    assert!(e.cache().flush(WAIT));
+    assert_eq!((e.unit(), e.ssd().aborted_spills, e.ssd().unsaved_slots, e.cache().entries().len()), (None, 1, 2, 0));
+}
+
+// ---- opening, and what the operator sees -------------------------------------------------------
+
+#[test]
+fn a_store_for_slots_of_another_geometry_is_refused() {
+    let setup = Setup::default();
+    let other = StateGeometry { kv_row_bytes: 80, ..setup.geometry };
+    let mut device = Device::new();
+    let (cache, _) = SsdPrefixCache::open_on(Arc::new(SimFs::new()), Path::new(DIR), &names(&other), setup.ssd.clone()).unwrap();
+    let pool = HostStatePool::new(setup.geometry, setup.pool, &mut device).unwrap();
+    assert!(matches!(SsdStatePool::new(pool, cache, &setup.ssd), Err(SsdCacheError::Config(_))));
+}
+
+#[test]
+fn a_restore_needs_a_second_ring_entry() {
+    let mut setup = Setup::default();
+    setup.geometry.ring_entries = 1;
+    assert!(matches!(Engine::try_on(SimFs::new(), setup), Err(SsdCacheError::Config(_))));
+}
+
+#[test]
+fn an_architecture_without_gdp_state_leaves_the_directory_alone() {
+    let g = StateGeometry { recurrent_bytes: 0, ..geometry() };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("cache");
+    let mut device = Device::new();
+    let inner = HostStatePool::new(g, Setup::default().pool, &mut device).unwrap();
+    let (mut pool, report) = SsdStatePool::open(inner, &dir, &names(&g), Setup::default().ssd).unwrap();
+    let prompt = stream(1, 300);
+    for restored in [0, 299] {
+        let mut lease = pool.acquire(&prompt, UseAndStore, &mut device).unwrap();
+        assert_eq!(lease.restored_to, restored);
+        pool.commit(&mut lease, &prompt[restored as usize..], 300);
+        pool.release(lease, Outcome::Ok);
+        assert_eq!(pool.maintain(&mut device), None);
+    }
+    assert!(report.is_none() && pool.monitor().is_none() && pool.cache().is_none() && !dir.exists());
+}
+
+/// The pool behind the SSD prefix cache may keep work for idle time too. It is asked in every call,
+/// and the engine waits no longer than either of the two allows.
+#[test]
+fn idle_work_of_the_inner_pool_is_not_forgotten() {
+    const HOUR: Duration = Duration::from_secs(3_600);
+    /// Has two units of idle work, and says how long the engine may wait after each.
+    struct Busy(HostStatePool, Vec<Duration>);
+    impl Busy {
+        fn new(g: StateGeometry, device: &mut Device) -> Busy {
+            Busy(HostStatePool::new(g, Setup::default().pool, device).unwrap(), vec![3 * HOUR, HOUR])
+        }
+    }
+    impl StatePool for Busy {
+        fn maintain(&mut self, _: &mut dyn Backend) -> Option<Duration> {
+            self.1.pop()
+        }
+        // All else is up to the host pool.
+        fn geometry(&self) -> &StateGeometry {
+            self.0.geometry()
+        }
+        fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+            self.0.acquire(prompt, policy, sink)
+        }
+        fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
+            self.0.commit(lease, tokens, upto)
+        }
+        fn prefill_pass_rows(&self, lease: &SlotLease, start: Position, max_rows: u32) -> u32 {
+            self.0.prefill_pass_rows(lease, start, max_rows)
+        }
+        fn wanted_checkpoints(&self, lease: &SlotLease, start: Position, len: u32) -> GridBitmap {
+            self.0.wanted_checkpoints(lease, start, len)
+        }
+        fn store_checkpoint(
+            &mut self,
+            lease: &mut SlotLease,
+            at: Position,
+            kind: CheckpointKind,
+            ring_entry: u8,
+            sink: &mut dyn Backend,
+        ) -> Result<(), StateError> {
+            self.0.store_checkpoint(lease, at, kind, ring_entry, sink)
+        }
+        fn checkpoint_staging(&self) -> Dev {
+            self.0.checkpoint_staging()
+        }
+        fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+            self.0.absorb_checkpoints(lease, positions, sink)
+        }
+        fn release(&mut self, lease: SlotLease, outcome: Outcome) {
+            self.0.release(lease, outcome)
+        }
+        fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
+            self.0.slot_view(lease)
+        }
+        fn stats(&self) -> PoolStats {
+            self.0.stats()
+        }
+        fn history(&self, slot: SlotId) -> Vec<TokenId> {
+            self.0.history(slot)
+        }
+        fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
+            self.0.checkpoints(slot)
+        }
+    }
+    let mut device = Device::new();
+
+    // An architecture without GDP state: there is no other work.
+    let g = StateGeometry { recurrent_bytes: 0, ..geometry() };
+    let inner = Busy::new(g, &mut device);
+    let (mut pool, _) = SsdStatePool::open(inner, Path::new("/nowhere"), &names(&g), Setup::default().ssd).unwrap();
+    assert_eq!([(); 3].map(|_| pool.maintain(&mut device)), [Some(HOUR), Some(3 * HOUR), None]);
+
+    // Here there is, two hours from now: a slot to save.
+    let mut setup = Setup::default();
+    setup.ssd.idle_delay = 2 * HOUR;
+    let (cache, _) = SsdPrefixCache::open_on(Arc::new(SimFs::new()), Path::new(DIR), &names(&geometry()), setup.ssd.clone()).unwrap();
+    let mut pool = SsdStatePool::new(Busy::new(geometry(), &mut device), cache, &setup.ssd).unwrap();
+    let prompt = stream(1, 300);
+    let mut lease = pool.acquire(&prompt, UseAndStore, &mut device).unwrap();
+    pool.commit(&mut lease, &prompt, 300);
+    pool.release(lease, Outcome::Ok);
+    let waits = [(); 3].map(|_| pool.maintain(&mut device).unwrap());
+    assert_eq!(waits[0], HOUR);
+    assert!(waits[1..].iter().all(|w| (HOUR..=2 * HOUR).contains(w)), "{waits:?}");
+}
+
+#[test]
+fn a_directory_that_cannot_be_opened_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("notes.txt"), "mine").unwrap();
+    let inner = HostStatePool::new(geometry(), Setup::default().pool, &mut Device::new()).unwrap();
+    let opened = SsdStatePool::open(inner, tmp.path(), &names(&geometry()), Setup::default().ssd);
+    assert!(matches!(opened, Err(SsdCacheError::NotACacheDir(_))));
+    assert_eq!(std::fs::read_to_string(tmp.path().join("notes.txt")).unwrap(), "mine");
+}
+
+#[test]
+fn a_build_is_named_by_the_bytes_of_its_executable() {
+    let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    assert_eq!(this_build().unwrap(), blake3::hash(&exe).to_hex().to_string());
+}
+
+#[test]
+fn everything_the_state_depends_on_names_the_namespace() {
+    let g = geometry();
+    let router = RouterConfig::default();
+    let caps = Device::new().caps().clone();
+    let of = |uuid, arch, recipe, g: &StateGeometry, caps: &DeviceCaps, build, router: &RouterConfig| {
+        namespace(uuid, arch, recipe, g, caps, build, router).unwrap().key()
+    };
+    let (arch, recipe) = (ArchId::TINY_FIXTURE, RecipeId::W25_INT4_MXFP8);
+    let base = of([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &router);
+    assert_eq!(of([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &router), base);
+    let other_caps = DeviceCaps { name: "another device".into(), ..caps.clone() };
+    let others = [
+        of([8; 16], arch, recipe, &g, &caps, "0.1.0+abc", &router),
+        of([7; 16], ArchId::NEMOCHONK_NANO, recipe, &g, &caps, "0.1.0+abc", &router),
+        of([7; 16], arch, RecipeId::MXFP4, &g, &caps, "0.1.0+abc", &router),
+        of([7; 16], arch, recipe, &StateGeometry { kv_layers: 3, ..g }, &caps, "0.1.0+abc", &router),
+        of([7; 16], arch, recipe, &g, &other_caps, "0.1.0+abc", &router),
+        of([7; 16], arch, recipe, &g, &caps, "0.1.0+def", &router),
+        of([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &RouterConfig { min_k: 5, ..router.clone() }),
+        of([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &RouterConfig { cum_mass: 0.91, ..router.clone() }),
+        of([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &RouterConfig { unpruned_blocks: vec![], ..router.clone() }),
+        of([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &RouterConfig { pruning: false, ..router.clone() }),
+    ];
+    let distinct: std::collections::HashSet<Key> = others.into_iter().chain([base]).collect();
+    assert_eq!(distinct.len(), 11);
+}
+
+#[test]
+fn the_monitor_reads_a_running_pool_and_does_not_keep_the_store_open() {
+    let mut e = Engine::new();
+    let monitor: SsdMonitor = e.pool.monitor().unwrap();
+    let read = |m: &SsdMonitor| {
+        let m = m.clone();
+        std::thread::spawn(move || m.stats()).join().unwrap()
+    };
+    e.request(&stream(1, 300), &[]);
+    assert_eq!(read(&monitor).unwrap().unsaved_slots, 1);
+    e.idle();
+    let s = read(&monitor).unwrap();
+    assert_eq!((s.unsaved_slots, s.restores, s.store.live_checkpoints, s.store.budget_bytes), (0, 0, 2, 64 << 20));
+    // The next engine opens the same namespace, which one store at a time may hold.
+    let e = e.restart();
+    assert_eq!(read(&monitor), None);
+    drop(e);
+}
+
+/// Dashboards and alerts depend on these names.
+#[test]
+fn every_counter_has_its_series() {
+    let store = Stats {
+        budget_bytes: 1,
+        live_bytes: 2,
+        live_strips: 3,
+        live_checkpoints: 4,
+        dead_bytes: 5,
+        foreign_bytes: 6,
+        segments: 7,
+        manifest_bytes: 8,
+        manifest_generation: 9,
+        writes_disabled: true,
+        lookups: 15,
+        lookup_hits: 16,
+        restores: 17,
+        restore_failures: 18,
+        restored_strips: 19,
+        restored_bytes: 20,
+        spilled_strips: 21,
+        spilled_checkpoints: 22,
+        spilled_bytes: 23,
+        txns_committed: 24,
+        txns_aborted: 25,
+        txns_refused: 26,
+        duplicate_records: 27,
+        evicted_checkpoints: 28,
+        evicted_strips: 29,
+        evicted_bytes: 30,
+        corrupt_records: 31,
+        write_errors: 32,
+        manifest_rewrites: 33,
+        stale_namespaces_removed: 34,
+    };
+    let stats = SsdPoolStats { unsaved_slots: 10, restores: 11, restored_tokens: 12, failed_restores: 13, aborted_spills: 14, store };
+    let mut page = String::new();
+    stats.render_prometheus(&mut page);
+    let gauges = [
+        "budget_bytes 1",
+        "live_bytes 2",
+        "live_strips 3",
+        "live_checkpoints 4",
+        "dead_bytes 5",
+        "foreign_bytes 6",
+        "segments 7",
+        "manifest_bytes 8",
+        "manifest_generation 9",
+        "unsaved_slots 10",
+        "writes_disabled 1",
+    ];
+    let counters = [
+        "restores_total 11",
+        "restored_tokens_total 12",
+        "failed_restores_total 13",
+        "aborted_spills_total 14",
+        "lookups_total 15",
+        "lookup_hits_total 16",
+        "reads_total 17",
+        "failed_reads_total 18",
+        "restored_strips_total 19",
+        "restored_bytes_total 20",
+        "spilled_strips_total 21",
+        "spilled_checkpoints_total 22",
+        "spilled_bytes_total 23",
+        "txns_committed_total 24",
+        "txns_aborted_total 25",
+        "txns_refused_total 26",
+        "duplicate_records_total 27",
+        "evicted_checkpoints_total 28",
+        "evicted_strips_total 29",
+        "evicted_bytes_total 30",
+        "corrupt_records_total 31",
+        "write_errors_total 32",
+        "manifest_rewrites_total 33",
+        "stale_namespaces_removed_total 34",
+    ];
+    let lines: Vec<&str> = page.lines().collect();
+    assert_eq!(lines.len(), 3 * (gauges.len() + counters.len()));
+    let samples = gauges.iter().map(|s| (s, "gauge")).chain(counters.iter().map(|s| (s, "counter")));
+    for (l, (sample, kind)) in lines.chunks(3).zip(samples) {
+        let name = sample.split(' ').next().unwrap();
+        assert!(l[0].starts_with(&format!("# HELP sparkplug_ssd_prefix_cache_{name} ")) && l[0].ends_with('.'), "{}", l[0]);
+        assert_eq!((l[1], l[2]), (&*format!("# TYPE sparkplug_ssd_prefix_cache_{name} {kind}"), &*format!("sparkplug_ssd_prefix_cache_{sample}")));
+    }
+}

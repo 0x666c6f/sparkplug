@@ -7,30 +7,56 @@ without the GPU** (another worker had it exclusively). Nothing here was executed
 side is tested; the CUDA side is compiled by nvcc for `sm_121a`, passes the SASS lint of `build.rs`, and
 has device tests that were written and type-checked but not run.
 
+**Merged into `main` on 2026-12-21** (merge commit 0231ccd). The device tests ran for the first time then,
+on the GB10. The merge commit records `m2_glue` 3, `m2_l1` 13, `m2_l2` 5 (plus one timing aid) and `m2_l3` 4,
+all passing, and `cargo test --release -p sparkplug-cuda --features cuda` at 122 passed, 2 ignored. This
+file records no timing from that run.
+
+Three `m2_l1` tests failed on the device at first. L1's rescore of one row (§3) copied K03's integer path as
+it was before the M1 performance pass, which put candidate logits 1–2 ulp off the full head's. The merge
+brought the rescore up to date with `k_linear_u4` and added two cases. Later, 2c31827 put K03's decode
+windows of 2 … 4 rows on the integer path too (`k_linear_u4_rows`), and the rescore followed. The header of
+`kernels/l1_draft_screen.cu` describes the rescore as it is now; §3 describes it as the branch built it.
+
+**What became of it (2026-12-22, [M2_NOTES.md](M2_NOTES.md)).** The step on the device uses two of the
+levers:
+
+- **L1** as it is described here (§3).
+- **L3**, which moved into K09 itself. The entry points and the ring bookkeeping of §5 are gone; what is
+  left of them is the flag `SPK_GDP_FACTOR_COMMIT` (b809f2a).
+
+L2 is not in the step because the stock artifact carries no sparse copy. L4 is not in it because a replayed
+graph gains nothing from the fused entry points (§6). The engine captures its step graphs itself
+(`Runner::run_step`, since c3bc99f), one a step shape, with one entry a decoding slot and no padding entries
+([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). It does not drive the control memory, graph keys and graph table
+of §2, and their graph sizes 1, 2, 4 and 8 are not the engine's. The rest of this document describes the
+parts as they were built.
+
 | Part | CPU definition and tests | CUDA | Device test |
 |---|---|---|---|
-| Glue: `spk_sg_begin`, `spk_sg_end` | `step_graph/glue.rs` | `kernels/step_graph_ffi.cu` | `tests/m2_glue.rs` (not run) |
+| Glue: `spk_sg_begin`, `spk_sg_end` | `step_graph/glue.rs` | `kernels/step_graph_ffi.cu` | `tests/m2_glue.rs` (run at the merge: 3 pass) |
 | Control memory, graph keys and policy, graph table | `step_graph/{control,key,table}.rs` | backend-agnostic Rust, runs on any `M2Backend` | covered through the glue test; no end-to-end device run |
-| L1 `spk_m2_draft_head_screen` | `levers/l1_draft_screen.rs` | `kernels/l1_draft_screen.cu` | `tests/m2_l1.rs` (not run) |
-| L2 `spk_m2_mxfp4_w2_sparse` | `levers/l2_sparse_w2.rs` | `kernels/l2_sparse_w2.cu` | `tests/m2_l2.rs` (not run) |
-| L3 `spk_m2_gdp_decode_factor`, `spk_m2_gdp_materialize` | `levers/l3_factor_commit.rs` | `kernels/l3_gdp_factor.cu` | `tests/m2_l3.rs` (not run) |
+| L1 `spk_m2_draft_head_screen` | `levers/l1_draft_screen.rs` | `kernels/l1_draft_screen.cu` | `tests/m2_l1.rs` (run at the merge: 13 pass) |
+| L2 `spk_m2_mxfp4_w2_sparse` | `levers/l2_sparse_w2.rs` | `kernels/l2_sparse_w2.cu` | `tests/m2_l2.rs` (run at the merge: 5 pass, plus a timing aid) |
+| L3, since b809f2a a flag of K09 (§5) | `sparkplug-core/src/reference/k09.rs` | `kernels/k09_decode.cu` | `tests/gdp_factor.rs` |
 | L4 `spk_m2_router_latent`, `spk_m2_dsa_select`, `spk_m2_experts_latent_up` | `levers/l4_fusion.rs`, `levers/sink.rs` | `kernels/l4_fused.cu` | identical by construction (§6) |
 | `M2Backend` for `CudaBackend` | `step_graph/launch.rs` (trait), `step_graph/reference.rs` (`RefM2`) | `step_graph/ffi.rs` | through the tests above |
 
-No gate of ROADMAP §5 is claimed. G-X1, G-D1 and G-D2 need the engine to drive `StepGraphs` with the
-drafter program on the device, which is not wired yet (§9).
+No gate of ROADMAP §5 is claimed here. On the branch, G-X1, G-D1 and G-D2 needed the engine to drive
+`StepGraphs` with the drafter program on the device. That is still not wired (§9), and `main` has since
+reached the device by another path (see the note above).
 
 ## 1. The interface
 
 Everything is additive. `include/sparkplug_cuda.h` is unchanged, its 30 functions keep their meaning and
-`SPK_ABI_VERSION` stays 1. `include/sparkplug_m2.h` declares nine new functions and two new structs:
+`SPK_ABI_VERSION` stays 1. `include/sparkplug_m2.h` declares seven new functions for this (it was nine
+before L3 moved into K09) and two new structs:
 
 | Function | Arguments | Section |
 |---|---|---|
 | `spk_sg_begin`, `spk_sg_end` | `SpkSgArgs` (48 B) | §2 |
 | `spk_m2_draft_head_screen` | `SpkHeadArgs` | §3 |
 | `spk_m2_mxfp4_w2_sparse` | `SpkExpertArgs` | §4 |
-| `spk_m2_gdp_decode_factor`, `spk_m2_gdp_materialize` | `SpkGdpDecodeArgs` | §5 |
 | `spk_m2_router_latent`, `spk_m2_dsa_select`, `spk_m2_experts_latent_up` | two launcher structs each | §6 |
 
 `SpkSgRecord` (128 B, one line) is what the host reads per slot and step. Every other entry point takes
@@ -108,24 +134,24 @@ slots on the B = 8 graph.
 * the default graph, B = 1 with K = 2 and L = 2, and the fast path at every shorter draft length
   L = 1, 0 (item 3a: a short draft does not pay for unused verify rows; the record's `next_rows` says
   which the next step needs);
-* with `--max-concurrency > 1`, B = 2 with K = 2 and B = 4, 8 with K = 0 (item 3b; B ≥ 3 runs K = 0,
-  the oMLX finding);
+* with `--max-concurrency > 1`, B = 2 with K = 2, B = 4 with K = 2 (three slots and a padding entry) and
+  with K = 1 (four slots), and B = 8 with K = 1 (item 3b; the engine's rule, `drafts_for_batch`, ADR-003);
 * with `Precapture::All`, every smaller K of the fast path and every shorter L of B = 2.
 
 A batch runs the smallest captured size that holds it (padding), above 8 slots as launches of the B = 8
-graph (`plan`). B = 2 verifies the longer of its two drafts, the shorter padded by `spk_sg_begin`.
+graph (`plan`). A batch verifies the longest of its drafts, the shorter ones padded by `spk_sg_begin`.
 Host-sampler shapes (`Full`, `TargetOnly` + `DraftOnly`) are captured on first use.
 
 ### 2.4 The table (`step_graph/table.rs`)
 
 `StepGraphs` captures a shape as `begin_graph`, `[spk_sg_begin]`, the emitter's program through the lever
 sink, `spk_sg_end`, `end_graph`, and replays it. A shape whose capture fails runs as the same launch
-list, eagerly. For the default graph that is an error unless `--allow-eager`. An error of the program
-itself is reported as such and is not mistaken for a capture failure. The CPU tests run all of this on
-`RefM2`, which records and replays launch lists exactly like a device graph (host reads, writes and syncs
-are refused inside a capture): first-use capture, the eager fallback giving the same results, padding
-leaving no trace, more than eight slots as two launches, the fast path following the draft length, B = 2
-keeping MTP, host-sampler steps as two graphs.
+list, eagerly. For the default graph that is an error unless the policy's `allow_eager` is set (the binary
+has no flag for it). An error of the program itself is reported as such and is not mistaken for a capture
+failure. The CPU tests run all of this on `RefM2`, which records and replays launch lists exactly like a
+device graph (host reads, writes and syncs are refused inside a capture): first-use capture, the eager
+fallback giving the same results, padding leaving no trace, more than eight slots as two launches, the
+fast path following the draft length, B = 2 keeping MTP, host-sampler steps as two graphs.
 
 ## 3. L1: Q2 screen for the draft head (item 7)
 
@@ -219,6 +245,13 @@ route are the first knob.
 
 ## 5. L3: factor commit of the GDP state ring (item 9)
 
+**Replaced (b809f2a).** Factor commit is now a flag of K09, `SPK_GDP_FACTOR_COMMIT`, which every step
+program sets; [CUDA_KERNELS.md](CUDA_KERNELS.md) K09 describes it. The entry points, the files
+`levers/l3_factor_commit.rs` and `kernels/l3_gdp_factor.cu` and the test `tests/m2_l3.rs` that this section
+names no longer exist. A later step needs no materialised state: a state on the checkpoint grid is always
+stored in full, and those are the only ones the engine copies out. The section stays because its argument
+for bit identity is still the kernel's.
+
 K09 writes the whole recurrent state of every row to the ring (786 KB per mixer and row for
 NemoChonk-Nano). A draft row's state is read again only if the draft is accepted, and it differs from the
 state before it by a decay and `nh` rank-one updates. With factor commit, row 0 still stores its full state,
@@ -285,13 +318,13 @@ replay, so until the kernels merge, L4's effect on a graph replay is nil; its ef
 
 | File | What |
 |---|---|
-| `include/sparkplug_m2.h` | the nine functions, `SpkSgArgs`, `SpkSgRecord`, constants, layout asserts |
+| `include/sparkplug_m2.h` | the seven functions, `SpkSgArgs`, `SpkSgRecord`, constants, layout asserts |
 | `kernels/step_graph_ffi.cu` | `k_sg_begin`, `k_sg_end`, `spk_m2_abi_table` |
-| `kernels/l1_draft_screen.cu`, `l2_sparse_w2.cu`, `l3_gdp_factor.cu`, `l4_fused.cu` | the lever entry points |
-| `kernels/k09_gdp.cuh`; `k09_gdp.cu`, `k06_experts.cu`, `common.cuh` (additive) | K09's scan shared with L3; K08's reduction shared with L2 |
+| `kernels/l1_draft_screen.cu`, `l2_sparse_w2.cu`, `l4_fused.cu` | the lever entry points |
+| `kernels/k06_experts.cu`, `common.cuh` (additive) | K08's reduction shared with L2 |
 | `src/step_graph/{glue,control,key,table,launch,reference,ffi}.rs` | §1, §2 |
-| `src/levers/{l1_draft_screen,l2_sparse_w2,l3_factor_commit,l4_fusion,sink}.rs` | §3–§6 |
-| `tests/m2_glue.rs`, `tests/m2_l1.rs`, `tests/m2_l2.rs`, `tests/m2_l3.rs` | device tests (feature `cuda`) |
+| `src/levers/{l1_draft_screen,l2_sparse_w2,l4_fusion,sink}.rs` | §3, §4, §6 |
+| `tests/m2_glue.rs`, `tests/m2_l1.rs`, `tests/m2_l2.rs` | device tests (feature `cuda`) |
 
 ## 8. How it was checked
 
@@ -305,15 +338,22 @@ On this branch, without the GPU:
 * `cargo test --workspace` (CPU): 71 unit tests in `sparkplug-cuda`, among them every CPU claim made
   above.
 
-Not done: any run of a device test, any timing.
+Not done on the branch: any run of a device test, any timing. The merge into `main` ran the device
+tests (the note at the top has the counts and the L1 fix). This file records no timing.
 
 ## 9. What is owed, in order
 
+Items 1, 2, 3 and 5 are settled ([M2_NOTES.md](M2_NOTES.md)): the device tests pass, the engine runs
+graphs with the drafter program, the levers were measured in the step, and L3 no longer has the limit of
+item 5. Item 4 was not built (§6).
+
 1. Run the device tests on the GPU: `cargo test -p sparkplug-cuda --features cuda --test m2_glue --test
    m2_l1 --test m2_l2 --test m2_l3`. Each file's header says what it compares; §3–§5 say what to look at
-   first if one fails.
+   first if one fails. *Done when the branch was merged into `main` (see the note at the top).*
 2. Wire the engine to `StepGraphs` with the drafter program (items 1, 2), so that G-X1 can run: K = 2
-   against K = 0 at temperature 0 on the full head.
+   against K = 0 at temperature 0 on the full head. *Still open for `StepGraphs`. On `main`, G-X1 runs
+   without it (2c31827, `bench --suite exactness`), and step shapes are captured as CUDA graphs by
+   `Runner::run_step` (c3bc99f).*
 3. Measure graph replay against eager steps (item 6, the step trace) and the lever deltas against
    SPEC.md §4.5.
 4. L4 proper: merge the kernels of each fused run (§6).

@@ -1,11 +1,16 @@
-//! T-1…T-5: default-on telemetry at seam S1 (ADR-007): exact per-request records, cache outcome
-//! classes, sub-millisecond histograms and the JSONL flight recorder.
+//! T-1…T-7: default-on telemetry at seam S1 (ADR-007): exact per-request records, cache outcome
+//! classes, sub-millisecond histograms, the JSONL flight recorder, and step time and acceptance by
+//! the shape of the step.
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use common::Draft::{Right, Wrong};
 use common::*;
 use serde_json::Value;
-use sparkplug_core::engine::{Event, GenerateRequest};
-use sparkplug_core::telemetry::{CacheOutcome, FlightRecorder, Mode};
+use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest};
+use sparkplug_core::telemetry::{CacheOutcome, DraftSource, FlightRecorder, Mode, Telemetry, MTP_POSITIONS};
 
 fn finished(ev: &[Event]) -> sparkplug_core::engine::Timings {
     match ev.last() {
@@ -88,7 +93,7 @@ fn t3_flight_recorder_writes_jsonl() {
     assert_eq!(q["completion_tokens"], 5);
     assert_eq!(q["prefill_chunks"].as_array().unwrap().len(), 3);
     assert_eq!(q["prefill_chunks"][2]["rows"], 21);
-    assert_eq!(q["mtp"]["drafted"], serde_json::json!([0, 0]));
+    assert_eq!(q["mtp"]["drafted"], serde_json::json!(vec![0; 7]), "one count per draft position");
     for k in ["p50", "p95", "p99", "max"] {
         assert!(q["itl_us"][k].is_u64(), "{k}: {q}");
     }
@@ -97,6 +102,7 @@ fn t3_flight_recorder_writes_jsonl() {
     assert_eq!(step["batch"], 1);
     assert_eq!(step["k"], 0);
     assert_eq!(step["mode"], "lossless_k0");
+    assert_eq!(step["source"], "none");
 }
 
 /// T-4: Prometheus text with fine sub-millisecond buckets for the step and ITL histograms.
@@ -133,4 +139,79 @@ fn t5_telemetry_can_be_disabled() {
     assert!(!t.enabled());
     assert_eq!(t.itl.snapshot().count, 0);
     assert_eq!(t.ring.written(), 0);
+}
+
+/// The steps of every shape add up to the series without labels: the same steps, the same time in
+/// the same buckets, the same drafts of the MTP drafter.
+fn shapes_add_up(t: &Telemetry) {
+    let (by, all) = (t.steps_by_shape(), t.decode_step.snapshot());
+    assert_eq!((by.iter().map(|s| s.time.count).sum::<u64>(), by.iter().map(|s| s.time.sum).sum::<u64>()), (all.count, all.sum));
+    for (i, n) in all.counts.iter().enumerate() {
+        assert_eq!(by.iter().map(|s| s.time.counts[i]).sum::<u64>(), *n, "bucket {i}");
+    }
+    let mtp = || by.iter().filter(|s| s.source == DraftSource::Mtp);
+    for p in 0..MTP_POSITIONS {
+        assert_eq!(
+            (mtp().map(|s| s.drafted[p]).sum::<u64>(), mtp().map(|s| s.accepted[p]).sum::<u64>()),
+            (t.mtp_drafted(p), t.mtp_accepted(p)),
+            "position {p}"
+        );
+    }
+}
+
+/// T-6: a request's steps are counted under the K of their window and the source of its drafts,
+/// with what verification made of them at each position.
+#[test]
+fn t6_steps_are_split_by_k_and_draft_source() {
+    let prompt = long_prompt(&rig(), 20);
+    let want = rig().greedy(&prompt, 31);
+    let (r, script) = scripted_rig(2, RigOptions::default());
+    script.set(prompt.len(), &want, &[[Right, Wrong]]);
+    let ev = r.run(GenerateRequest::greedy(prompt.clone(), 31));
+    assert_eq!(emitted_tokens(&ev), want);
+    let t = r.engine.telemetry();
+    let by = t.steps_by_shape();
+    // Thirty tokens after the first, two per step: the last step's window has no room for a draft
+    // the request could still emit, or one of two.
+    let k2 = by.iter().find(|s| (s.streams, s.k, s.source) == (1, 2, DraftSource::Mtp)).unwrap();
+    assert_eq!(k2.drafted[..3], [k2.time.count, k2.time.count, 0], "{by:?}");
+    assert_eq!(k2.accepted[..3], [k2.time.count, 0, 0], "the first draft always right, the second always wrong");
+    assert!(k2.time.count >= 14, "{by:?}");
+    assert!(by.iter().all(|s| s.streams == 1));
+
+    // The same request without drafts.
+    let before = by.iter().find(|s| s.source == DraftSource::None).map_or(0, |s| s.time.count);
+    assert_eq!(emitted_tokens(&r.run(GenerateRequest { k: Some(0), ..GenerateRequest::greedy(prompt, 31) })), want);
+    let by = t.steps_by_shape();
+    let k0 = by.iter().find(|s| (s.streams, s.k, s.source) == (1, 0, DraftSource::None)).unwrap();
+    assert_eq!((k0.time.count - before, k0.drafted), (30, [0; MTP_POSITIONS]), "one step per token");
+    shapes_add_up(t);
+}
+
+/// T-7: a step is counted under the slots that decoded in its tick, so the times at one stream and
+/// at two are not mixed.
+#[test]
+fn t7_steps_are_split_by_streams() {
+    let on = Arc::new(AtomicBool::new(true));
+    let r = rig_with(RigOptions { slots: 2, pause_on: Some(armed(&on, decode_start())), ..Default::default() });
+    let ga = r.engine.submit(fixed(&r.prompt("the first of two"), 30)).unwrap();
+    r.gate.wait_paused();
+    let gb = r.engine.submit(fixed(&r.prompt("the second"), 10)).unwrap();
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    let (ea, eb) = (ga.collect_blocking(), gb.collect_blocking());
+    assert_eq!((emitted_tokens(&ea).len(), emitted_tokens(&eb).len()), (30, 10));
+    let t = r.engine.telemetry();
+    let by = t.steps_by_shape();
+    let count = |streams| by.iter().filter(|s| s.streams == streams).map(|s| s.time.count).sum::<u64>();
+    assert_eq!(count(1) + count(2), 29 + 9, "{by:?}");
+    // Each of the shorter request's nine steps ran beside one of the longer request's. Whether the
+    // tick of its first token has two decoding slots as well is the scheduler's affair.
+    let two = count(2);
+    assert!((18..=19).contains(&two), "both slots, while the shorter request ran: {by:?}");
+    shapes_add_up(t);
+    let mut page = String::new();
+    t.render_prometheus(&mut page);
+    let line = format!("sparkplug_decode_step_by_shape_seconds_count{{streams=\"2\",k=\"0\",source=\"none\"}} {two}\n");
+    assert!(page.contains(&line), "{page}");
 }

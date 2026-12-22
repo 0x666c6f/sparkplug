@@ -1,0 +1,330 @@
+//! From the queue to the first step: admission, the slot and what the cache has of the prompt, and
+//! the prefill passes (ARCHITECTURE.md §7.2, §7.3).
+//!
+//! A request takes its slot when it is admitted, unless its prompt shares a long prefix with one that
+//! is still being read: then it waits, and takes the slot when the prefix is there (`prefix`).
+use std::time::Instant;
+
+use smallvec::SmallVec;
+
+use super::prefill::{pass_rows, Reading};
+use super::prefix::{meeting_point, Offer, WORTH_WAITING};
+use super::step::{Active, Phase, Runner, Stop, Trace};
+use super::window::Drafting;
+use super::*;
+use crate::arch::PrefillRows;
+use crate::backend::{SpkSlotView, SpkStepCtl};
+use crate::engine::fifo::Queued;
+use crate::ids::{Position, TokenId};
+use crate::sampler::{GraphSampler, HostSampler, Sampler};
+use crate::state::{CachePolicy, CheckpointKind};
+use crate::telemetry::{CacheOutcome, ChunkRecord, SpanKind};
+
+/// A request admitted before another, whose prompt begins as the other's does.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Shares {
+    with: RequestId,
+    /// Where the other can start once this one is read so far ([`meeting_point`]).
+    upto: Position,
+}
+
+/// What a waiting request knows about the prefix it waits for.
+#[derive(Debug, Default)]
+pub(super) struct Wait {
+    shares: SmallVec<[Shares; 4]>,
+    /// Where the request could start now.
+    cached: Position,
+}
+
+impl Wait {
+    /// Whom the request behind `ahead` waits for, and how far that one has to read: the one that
+    /// reads the most of its prompt, if that saves it a pass.
+    fn reader(&self, ahead: &[Active]) -> Option<(usize, Position)> {
+        let worth = self.shares.iter().filter(|s| s.upto >= self.cached + WORTH_WAITING);
+        let reader = |s: &Shares| Some((ahead.iter().position(|x| x.q.id == s.with)?, s.upto));
+        worth.filter_map(reader).max_by_key(|&(i, upto)| (upto, std::cmp::Reverse(i)))
+    }
+
+    /// Forgets the shares that nobody has to wait for any more.
+    fn refresh(&mut self, ahead: &[Active]) {
+        let Wait { shares, cached } = self;
+        shares.retain(|s| {
+            // A client that left, and its slot with what it had read.
+            let Some(x) = ahead.iter().find(|x| x.q.id == s.with) else { return false };
+            let read = x.phase == Phase::Decode || x.read >= s.upto;
+            if read {
+                *cached = s.upto.max(*cached);
+            }
+            !read
+        });
+    }
+}
+
+impl Runner {
+    /// Admitted: configures the control block and the sampler.
+    pub(super) fn admit(&mut self, sh: &Shared, mut q: Queued) -> Active {
+        let t_admit = Instant::now();
+        // K14 samples what it supports (ARCHITECTURE.md §3.5): greedy, and on a device whose K14
+        // draws, temperature > 0 — from the screen's candidates or from the full logits.
+        // Everything else is the host sampler's, from the full logits: the same algorithm, the
+        // same token.
+        let greedy = q.req.sampling.temperature == 0.0;
+        let in_graph = GraphSampler.supports(&q.req.sampling, q.req.logprobs) && (greedy || self.stochastic_in_graph);
+        let mut sampler: Box<dyn Sampler> = if in_graph { Box::new(GraphSampler) } else { Box::new(HostSampler::default()) };
+        let mut ctl = SpkStepCtl { k_drafts: 0, rows: 1, ..Default::default() };
+        sampler.configure(&q.req.sampling, &mut ctl);
+        // The architecture's EOS first: a block has room for 16.
+        let mut stops: Vec<TokenId> = q.req.stop_token_ids.to_vec();
+        if !q.req.ignore_eos {
+            stops.retain(|&t| t != self.eos);
+            stops.insert(0, self.eos);
+        }
+        stops.truncate(16);
+        ctl.n_stop_ids = stops.len() as u32;
+        ctl.stop_ids[..stops.len()].copy_from_slice(&stops);
+        let k_requested = q.req.k.unwrap_or(self.cfg.default_k);
+        let fixed_k = q.req.k.is_some() || self.costs.is_none();
+        let mtp_k = k_requested.min(self.k_max);
+        // The host writes as many drafts as the engine allows, and the K of a request that names one: at
+        // K = 0 it writes none.
+        let host_k = self.host_k_max.min(q.req.k.unwrap_or(u8::MAX));
+        let a = Active {
+            sampler,
+            screened: in_graph && self.screen,
+            speculates: mtp_k > 0,
+            drafting: Drafting::new(mtp_k, host_k, q.req.constraint.take()),
+            stepped: 0,
+            lease: None,
+            slot: 0,
+            view: SpkSlotView::default(),
+            ctl,
+            phase: Phase::Waiting,
+            wait: Wait::default(),
+            read: 0,
+            base: 0,
+            emitted: vec![],
+            usage: Usage { prompt_tokens: q.req.prompt.len() as u32, ..Default::default() },
+            timings: Timings { queue_wait: t_admit - q.enqueued, ..Default::default() },
+            t_admit,
+            k_requested,
+            fixed_k,
+            tr: Trace::default(),
+            q,
+        };
+        a.state(sh, RequestState::Admitted);
+        sh.stat(|s| s.admitted += 1);
+        let mode = a.mode(self.lossy);
+        sh.tel.span(SpanKind::QueueWait, mode, a.q.id.0, 0, a.q.enqueued, a.timings.queue_wait, [a.q.req.prompt.len() as u64, 0, 0, 0]);
+        a
+    }
+
+    /// Finds the prompts still being read that the last request of `active` shares a prefix with. A
+    /// request that caches nothing for others is not waited for.
+    pub(super) fn line_up(&self, active: &mut [Active]) {
+        let Some((a, ahead)) = active.split_last_mut() else { return };
+        if a.q.req.cache == CachePolicy::Bypass {
+            return;
+        }
+        let reading = ahead.iter().filter(|x| x.phase != Phase::Decode && x.q.req.cache == CachePolicy::UseAndStore);
+        let shares = reading.map(|x| Shares { with: x.q.id, upto: meeting_point(&x.q.req.prompt, &a.q.req.prompt) });
+        a.wait.shares = shares.filter(|s| s.upto >= WORTH_WAITING).collect();
+        if !a.wait.shares.is_empty() {
+            let cached = self.offer(a).best(a.speculates).0;
+            a.wait.cached = self.pool.beyond_slots(&a.q.req.prompt, cached).unwrap_or(cached);
+        }
+    }
+
+    /// What the slots hold of the prompt of `a`.
+    fn offer(&self, a: &Active) -> Offer {
+        Offer::of(self.pool.as_ref(), &self.next_token, &a.q.req.prompt)
+    }
+
+    /// How many tokens of its prompt the pool gets to see: all of them, unless the best its slots have for a
+    /// request that drafts ends at the token where another conversation parts from it ([`Offer::best`]) — and
+    /// all of them there too if the pool has more of the prompt besides its slots. One row of the drafter is
+    /// not worth reading that again.
+    fn shown(&self, a: &Active) -> usize {
+        let prompt = &a.q.req.prompt;
+        if !a.speculates || a.q.req.cache == CachePolicy::Bypass || self.pool.stats().slots_used == 0 {
+            return prompt.len();
+        }
+        let offer = self.offer(a);
+        let shown = offer.best(true).1;
+        if shown < prompt.len() && self.pool.beyond_slots(prompt, offer.best(false).0).is_some() {
+            return prompt.len();
+        }
+        shown
+    }
+
+    /// Gives a slot to every request that waits for one and has no longer anybody to wait for, in
+    /// the order they came.
+    pub(super) fn wake(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
+        let mut i = 0;
+        while i < active.len() {
+            let (ahead, rest) = active.split_at_mut(i);
+            let a = &mut rest[0];
+            i += 1;
+            if a.phase != Phase::Waiting {
+                continue;
+            }
+            a.wait.refresh(ahead);
+            if a.wait.reader(ahead).is_some() {
+                continue;
+            }
+            match self.restore(sh, a) {
+                Ok(()) => {}
+                Err(Stop::Cancelled) => {
+                    i -= 1;
+                    let a = active.remove(i);
+                    self.finalize(sh, a, FinishReason::Cancelled);
+                }
+                Err(Stop::Fatal(e)) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Restoring → Prefilling: leases a slot and restores the longest cached prefix. Prefill runs in
+    /// later turns, if there is anything left to read.
+    fn restore(&mut self, sh: &Shared, a: &mut Active) -> Result<(), Stop> {
+        a.check(sh)?;
+        a.state(sh, RequestState::Restoring);
+        let t = Instant::now();
+        let prompt = &a.q.req.prompt;
+        // Where the drafter's rows would not be this prompt's own, the pool sees less of the prompt:
+        // up to an id that no history has.
+        let shown = self.shown(a);
+        let lease = if shown < prompt.len() {
+            let mut less = prompt.clone();
+            less[shown] = TokenId::MAX;
+            self.pool.acquire(&less, a.q.req.cache, self.backend.as_mut())?
+        } else {
+            self.pool.acquire(prompt, a.q.req.cache, self.backend.as_mut())?
+        };
+        a.slot = lease.slot;
+        a.view = self.pool.slot_view(&lease);
+        a.ctl.slot_id = lease.slot;
+        a.ctl.slot_of_row = [lease.slot; 8];
+        let restored = lease.restored_to;
+        let l = prompt.len() as Position;
+        self.next_token[lease.slot as usize] = prompt.get(restored as usize).copied();
+        a.base = lease.ring_base;
+        a.tr.shared_prefix = lease.shared_prefix;
+        a.tr.cache = CacheOutcome::classify(restored, lease.shared_prefix, l);
+        // The recompute is `[restore point, L − 1)`: the prompt's last token is the first step's.
+        a.read = restored;
+        a.lease = Some(lease);
+        a.usage.cached_tokens = restored as u32;
+        sh.stat(|s| {
+            s.prompt_tokens += l;
+            s.cached_tokens += restored;
+        });
+        let dur = t.elapsed();
+        a.tr.restore_us = dur.as_micros() as u64;
+        sh.tel.span(SpanKind::Restore, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [restored, a.tr.shared_prefix, l, a.tr.cache as u64]);
+        self.publish_state(sh);
+        a.check(sh)?;
+        a.state(sh, RequestState::Prefilling);
+        a.phase = Phase::Prefill;
+        if a.prefill_left() == 0 {
+            self.prefilled(a)?;
+        }
+        Ok(())
+    }
+
+    /// The prefill passes of a round: one, for the request whose turn it is, or a few that take no
+    /// longer. While anything decodes they are short ones (`interleaved_prefill_rows`), because every
+    /// stream waits for them. Returns whether there was a prompt to read.
+    pub(super) fn read_prompts(&mut self, sh: &Shared, active: &mut [Active]) -> Result<bool, EngineError> {
+        // For each request, the prompt length its rows are needed for first, and where the next one that
+        // waits for it wants its passes to end. Whoever waits comes after the one it waits for, and
+        // hands on what those who wait for it need.
+        let mut need: SmallVec<[Position; 16]> = active.iter().map(|a| a.q.req.prompt.len() as Position - 1).collect();
+        let mut stop: SmallVec<[Option<Position>; 16]> = SmallVec::from_elem(None, active.len());
+        for i in (0..active.len()).rev().filter(|&i| active[i].phase == Phase::Waiting) {
+            if let Some((reader, upto)) = active[i].wait.reader(&active[..i]) {
+                need[reader] = need[reader].min(need[i]);
+                stop[reader] = Some(stop[reader].map_or(upto, |s| s.min(upto)));
+            }
+        }
+        let share = active.iter().any(|a| a.phase == Phase::Decode).then_some(self.cfg.max_prefill_rows.min(self.cfg.interleaved_prefill_rows));
+        let reading = active.iter().enumerate().filter(|(_, a)| a.phase == Phase::Prefill);
+        let reading = reading.map(|(i, a)| Reading { id: (a.q.id, stop[i]), left: a.prefill_left(), first: need[i] - a.read, awaited: stop[i].is_some() });
+        let turns = self.turns.next(reading, share);
+        let max_rows = share.unwrap_or(self.cfg.max_prefill_rows);
+        for &(id, stop) in &turns {
+            let i = active.iter().position(|a| a.q.id == id).expect("a prompt that is read is active");
+            self.prefill_unit(sh, &mut active[i], max_rows, stop)?;
+        }
+        Ok(!turns.is_empty())
+    }
+
+    /// One eager prefill pass of at most `max_rows`, which ends at `stop` if it gets there; after the
+    /// last one the request decodes ([`Self::prefilled`]).
+    fn prefill_unit(&mut self, sh: &Shared, a: &mut Active, max_rows: u32, stop: Option<Position>) -> Result<(), EngineError> {
+        self.place(std::iter::once(&*a), false)?;
+        let (i, start, last) = (a.tr.chunks.len(), a.read, a.q.req.prompt.len() as Position - 1);
+        let lease = a.lease.as_mut().expect("a request that reads has a slot");
+        // The pool bounds the checkpoints per pass.
+        let len = pass_rows(start, stop.unwrap_or(last), max_rows, |start, max| self.pool.prefill_pass_rows(lease, start, max));
+        let t = Instant::now();
+        // With the drafter, each row pairs with the token after it: one id more.
+        let end = start as usize + len as usize;
+        let ids_end = if a.speculates { end + 1 } else { end };
+        let ids: Vec<u8> = a.q.req.prompt[start as usize..ids_end].iter().flat_map(|t| t.to_le_bytes()).collect();
+        self.backend.write(self.control.ids, &ids)?;
+        let bitmap = self.pool.wanted_checkpoints(lease, start, len);
+        self.backend.write(self.control.checkpoint_bitmap, &bitmap.0.to_le_bytes())?;
+        let ring_out = (a.base + 1) % self.ring_entries;
+        let rows = PrefillRows { start, len, checkpoints: bitmap, ring_in: a.base, ring_out, mtp: a.speculates };
+        self.bound.emit_prefill(rows, self.backend.as_mut())?;
+        self.backend.sync()?;
+        self.pool.absorb_checkpoints(lease, &bitmap.positions(start), self.backend.as_mut())?;
+        self.pool.commit(lease, &a.q.req.prompt[start as usize..end], end as Position);
+        self.next_token[a.slot as usize] = Some(a.q.req.prompt[end]);
+        if stop == Some(end as Position) && end as Position != last {
+            // Others start here, now and later: more than the tail checkpoint a pass leaves.
+            self.pool.store_checkpoint(lease, end as Position, CheckpointKind::Turn, ring_out as u8, self.backend.as_mut())?;
+        }
+        sh.stat(|s| s.prefill_passes += 1);
+        a.base = ring_out;
+        a.read = end as Position;
+        let dur = t.elapsed();
+        let us = dur.as_micros() as u64;
+        a.tr.chunks.push(ChunkRecord { start, rows: len, dur_us: us });
+        if sh.tel.enabled() {
+            sh.tel.prefill_chunk.observe(us);
+        }
+        sh.tel.span(SpanKind::PrefillChunk, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [start, len as u64, i as u64, 0]);
+        if a.prefill_left() == 0 {
+            self.prefilled(a)?;
+        }
+        Ok(())
+    }
+
+    /// The slot holds the prompt but for its last token: the request decodes from here on. That
+    /// token is the input of its first step — a window of one row at position L − 1, like any other
+    /// step — whose sample is the first token.
+    ///
+    /// The state at L − 1 is worth a checkpoint of its own, off the grid: a repeat of the prompt
+    /// resumes there and starts with that step, instead of the up to 63 rows from the last grid
+    /// position, which cost a prefill pass (ADR-006).
+    fn prefilled(&mut self, a: &mut Active) -> Result<(), EngineError> {
+        let end = a.q.req.prompt.len() as Position - 1;
+        let lease = a.lease.as_mut().unwrap();
+        if lease.restored_to < end {
+            self.pool.store_checkpoint(lease, end, CheckpointKind::Turn, a.base as u8, self.backend.as_mut())?;
+        }
+        // `commit_row` 0: the state at `ring_base` is stored in full (`SPK_GDP_FACTOR_COMMIT`).
+        (a.ctl.position, a.ctl.context_len, a.ctl.ring_base, a.ctl.commit_row) = (end, end, a.base, 0);
+        a.ctl.window_ids[0] = a.q.req.prompt[end as usize];
+        (a.ctl.rows, a.ctl.k_drafts) = (1, 0);
+        // The block changed on the host: the first step writes it.
+        self.displace(a.q.id);
+        a.timings.prefill = a.t_admit.elapsed();
+        // Behind the streams that wait for their next step already.
+        a.stepped = self.programs + 1;
+        a.phase = Phase::Decode;
+        Ok(())
+    }
+}

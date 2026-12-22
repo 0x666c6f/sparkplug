@@ -1,0 +1,1682 @@
+{
+  "uid": "sparkplug",
+  "title": "sparkplug",
+  "description": "One sparkplug server: what its clients see, where a decode step goes, drafts, prefix cache and memory.",
+  "tags": ["sparkplug"],
+  "editable": true,
+  "graphTooltip": 1,
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "timezone": "browser",
+  "time": {"from": "now-1h", "to": "now"},
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Data source",
+        "type": "datasource",
+        "query": "prometheus",
+        "regex": "",
+        "refresh": 1,
+        "multi": false,
+        "includeAll": false,
+        "options": [],
+        "current": {}
+      },
+      {
+        "name": "instance",
+        "label": "Server",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "definition": "label_values(sparkplug_build_info, instance)",
+        "query": {"query": "label_values(sparkplug_build_info, instance)", "refId": "StandardVariableQuery"},
+        "regex": "",
+        "refresh": 2,
+        "sort": 1,
+        "multi": false,
+        "includeAll": false,
+        "options": [],
+        "current": {}
+      }
+    ]
+  },
+  "annotations": {
+    "list": [
+      {
+        "name": "Restarts",
+        "enable": true,
+        "hide": false,
+        "iconColor": "#d28e05",
+        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "expr": "resets(sparkplug_generation_tokens_total{instance=\"$instance\"}[1m]) > 0",
+        "step": "60s",
+        "titleFormat": "Restarted"
+      }
+    ]
+  },
+  "links": [],
+  "panels": [
+    {"id": 1, "type": "row", "title": "Now", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0}, "panels": []},
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "State",
+      "description": "The engine's own state. A failed engine keeps the process up and answers every request with 503.",
+      "gridPos": {"h": 4, "w": 3, "x": 0, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "text", "value": null}]}
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "ready"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#0aac23"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "busy"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#0aac23"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "starting"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#fbb315"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "draining"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#fbb315"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "stopped"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#f18a59"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "failed"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "textMode": "name",
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_engine_state{instance=\"$instance\"} == 1",
+          "legendFormat": "{{state}}",
+          "range": false,
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active requests",
+      "description": "Requests between admission and finish.",
+      "gridPos": {"h": 4, "w": 3, "x": 3, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "text", "value": null}]}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "textMode": "value",
+        "colorMode": "none",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_active_requests{instance=\"$instance\"}",
+          "legendFormat": "active",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Waiting requests",
+      "description": "Requests in the queue. The queue is full at --queue-capacity (8 by default); the next request gets 429.",
+      "gridPos": {"h": 4, "w": 3, "x": 6, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "text", "value": null}]}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "textMode": "value",
+        "colorMode": "none",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_queue_depth{instance=\"$instance\"}",
+          "legendFormat": "waiting",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Tokens per second",
+      "description": "Tokens the decode steps commit: one a step and its accepted drafts. sparkplug_generation_tokens_total counts a request's tokens only when it ends.",
+      "gridPos": {"h": 4, "w": 3, "x": 9, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "text", "value": null}]},
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "textMode": "value",
+        "colorMode": "none",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "(sum(rate(sparkplug_decode_step_seconds_count{instance=\"$instance\"}[$__rate_interval])) + (sum(rate(sparkplug_draft_tokens_accepted_total{instance=\"$instance\"}[$__rate_interval])) or vector(0)))",
+          "legendFormat": "tokens",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "First token, p95",
+      "description": "Submit to first token, over the dashboard's time range and all prefix cache outcomes.",
+      "gridPos": {"h": 4, "w": 3, "x": 12, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "text", "value": null}]}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "textMode": "value",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(sparkplug_ttft_seconds_bucket{instance=\"$instance\"}[$__range])))",
+          "legendFormat": "p95",
+          "range": false,
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Between tokens, p99",
+      "description": "Gap between two token events of a request, engine side, over the dashboard's time range.",
+      "gridPos": {"h": 4, "w": 3, "x": 15, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "text", "value": null}]}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "textMode": "value",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.99, sum by (le) (increase(sparkplug_itl_seconds_bucket{instance=\"$instance\"}[$__range])))",
+          "legendFormat": "p99",
+          "range": false,
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Failed requests",
+      "description": "Requests the engine failed after admission, over the dashboard's time range.",
+      "gridPos": {"h": 4, "w": 3, "x": 18, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "thresholds"},
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{"color": "transparent", "value": null}, {"color": "#dc3c3d", "value": 0.5}]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "textMode": "value",
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum(increase(sparkplug_requests_total{instance=\"$instance\", outcome=\"failed\"}[$__range]))",
+          "legendFormat": "failed",
+          "range": false,
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "stat",
+      "title": "Version",
+      "description": "The build that answers, and its git revision.",
+      "gridPos": {"h": 4, "w": 3, "x": 21, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "text", "value": null}]}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "textMode": "name",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_build_info{instance=\"$instance\"}",
+          "legendFormat": "{{version}} {{git_sha}}",
+          "range": false,
+          "instant": true
+        }
+      ]
+    },
+    {"id": 10, "type": "row", "title": "What clients see", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 5}, "panels": []},
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Time to first token, median",
+      "description": "By what the prefix cache had: nothing (miss), the whole prompt (repeat), or the start of a longer conversation (continuation).",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 6},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "miss"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "repeat"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "continuation"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.5, sum by (le, cache) (rate(sparkplug_ttft_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "{{cache}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Time to first token, p95",
+      "description": "As left. Time in the queue is part of it.",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 6},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "miss"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "repeat"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "continuation"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.95, sum by (le, cache) (rate(sparkplug_ttft_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "{{cache}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Time between tokens",
+      "description": "Gap between two token events of a request, engine side. A prefill pass of another request falls into the gap; buckets end at 1 s.",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 6},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "p50"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "p95"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "p99"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(sparkplug_itl_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(sparkplug_itl_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "p95"
+        },
+        {
+          "refId": "C",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(sparkplug_itl_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Requests per minute, by how they ended",
+      "description": "Rejected: the queue was full or the engine was not accepting. Failed: the engine failed after admission.",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 14},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "stop"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "length"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "tool_calls"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "cancelled"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "rejected"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#9887ef"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "failed"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * sum by (outcome) (rate(sparkplug_requests_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Requests, active and waiting",
+      "description": "Requests wait while the active ones are at --max-concurrency.",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 14},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "active"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "waiting"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "max concurrency"},
+            "properties": [
+              {"id": "color", "value": {"mode": "fixed", "fixedColor": "#8e8e8e"}},
+              {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [6, 4]}},
+              {"id": "custom.fillOpacity", "value": 0}
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_active_requests{instance=\"$instance\"}",
+          "legendFormat": "active"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_queue_depth{instance=\"$instance\"}",
+          "legendFormat": "waiting"
+        },
+        {
+          "refId": "C",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_max_concurrency{instance=\"$instance\"}",
+          "legendFormat": "max concurrency"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Slowest 1 % of the gaps, engine and stream",
+      "description": "p99 of the gap between token events in the engine and between SSE events as the server writes them. A stream above the engine is held up in the HTTP layer or by its client.",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 14},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "engine"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "stream"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(sparkplug_itl_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "engine"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(sparkplug_sse_event_gap_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "stream"
+        }
+      ]
+    },
+    {"id": 17, "type": "row", "title": "Decode steps", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 22}, "panels": []},
+    {
+      "id": 18,
+      "type": "table",
+      "title": "Steps by shape",
+      "description": "Steps over the dashboard's time range by the slots that decoded together (streams), the drafts in the window (K) and who proposed them. Compare step times within one row of this table: a change of load moves every other step metric.",
+      "gridPos": {"h": 10, "w": 14, "x": 0, "y": 23},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {"custom": {"align": "right"}},
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "Steps"},
+            "properties": [{"id": "unit", "value": "short"}, {"id": "decimals", "value": 0}]
+          },
+          {"matcher": {"id": "byName", "options": "Mean"}, "properties": [{"id": "unit", "value": "s"}]},
+          {"matcher": {"id": "byName", "options": "Median"}, "properties": [{"id": "unit", "value": "s"}]},
+          {"matcher": {"id": "byName", "options": "p95"}, "properties": [{"id": "unit", "value": "s"}]},
+          {
+            "matcher": {"id": "byName", "options": "Drafts accepted"},
+            "properties": [{"id": "unit", "value": "percentunit"}, {"id": "decimals", "value": 1}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "Tokens per step"},
+            "properties": [{"id": "unit", "value": "short"}, {"id": "decimals", "value": 2}]
+          }
+        ]
+      },
+      "options": {"showHeader": true, "cellHeight": "sm", "sortBy": [{"displayName": "Streams", "desc": false}]},
+      "transformations": [
+        {"id": "merge", "options": {}},
+        {
+          "id": "convertFieldType",
+          "options": {
+            "fields": {},
+            "conversions": [
+              {"targetField": "streams", "destinationType": "number"},
+              {"targetField": "k", "destinationType": "number"}
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {"Time": true},
+            "indexByName": {
+              "streams": 0,
+              "k": 1,
+              "source": 2,
+              "Value #A": 3,
+              "Value #B": 4,
+              "Value #C": 5,
+              "Value #D": 6,
+              "Value #E": 7,
+              "Value #F": 8
+            },
+            "renameByName": {
+              "streams": "Streams",
+              "k": "K",
+              "source": "Drafts from",
+              "Value #A": "Steps",
+              "Value #B": "Mean",
+              "Value #C": "Median",
+              "Value #D": "p95",
+              "Value #E": "Drafts accepted",
+              "Value #F": "Tokens per step"
+            }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (streams, k, source) (increase(sparkplug_decode_step_by_shape_seconds_count{instance=\"$instance\"}[$__range]))",
+          "legendFormat": "",
+          "format": "table",
+          "range": false,
+          "instant": true
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (streams, k, source) (increase(sparkplug_decode_step_by_shape_seconds_sum{instance=\"$instance\"}[$__range])) / sum by (streams, k, source) (increase(sparkplug_decode_step_by_shape_seconds_count{instance=\"$instance\"}[$__range]))",
+          "legendFormat": "",
+          "format": "table",
+          "range": false,
+          "instant": true
+        },
+        {
+          "refId": "C",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.5, sum by (le, streams, k, source) (increase(sparkplug_decode_step_by_shape_seconds_bucket{instance=\"$instance\"}[$__range])))",
+          "legendFormat": "",
+          "format": "table",
+          "range": false,
+          "instant": true
+        },
+        {
+          "refId": "D",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.95, sum by (le, streams, k, source) (increase(sparkplug_decode_step_by_shape_seconds_bucket{instance=\"$instance\"}[$__range])))",
+          "legendFormat": "",
+          "format": "table",
+          "range": false,
+          "instant": true
+        },
+        {
+          "refId": "E",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (streams, k, source) (increase(sparkplug_draft_tokens_accepted_total{instance=\"$instance\"}[$__range])) / sum by (streams, k, source) (increase(sparkplug_draft_tokens_total{instance=\"$instance\"}[$__range]))",
+          "legendFormat": "",
+          "format": "table",
+          "range": false,
+          "instant": true
+        },
+        {
+          "refId": "F",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "1 + sum by (streams, k, source) (increase(sparkplug_draft_tokens_accepted_total{instance=\"$instance\"}[$__range])) / sum by (streams, k, source) (increase(sparkplug_decode_step_by_shape_seconds_count{instance=\"$instance\"}[$__range]))",
+          "legendFormat": "",
+          "format": "table",
+          "range": false,
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "heatmap",
+      "title": "Step time",
+      "description": "Every decode step of every slot. A second band is a second shape, or steps that wait.",
+      "gridPos": {"h": 10, "w": 10, "x": 14, "y": 23},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "scaleDistribution": {"type": "linear"},
+            "hideFrom": {"legend": false, "tooltip": false, "viz": false}
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "calculate": false,
+        "cellGap": 1,
+        "color": {
+          "mode": "opacity",
+          "fill": "#338ced",
+          "scale": "exponential",
+          "exponent": 0.5,
+          "scheme": "Blues",
+          "steps": 64,
+          "reverse": false
+        },
+        "filterValues": {"le": 1e-09},
+        "legend": {"show": true},
+        "rowsFrame": {"layout": "auto"},
+        "showValue": "never",
+        "tooltip": {"mode": "single", "yHistogram": false, "showColorScale": false},
+        "yAxis": {"axisPlacement": "left", "reverse": false, "unit": "s"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (le) (increase(sparkplug_decode_step_seconds_bucket{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{le}}",
+          "format": "heatmap"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "Median step, by decoding slots",
+      "description": "The step of 1, 2, 4 and 8 slots that decoded together; the table has the other counts.",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 33},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "1"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#257de0"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "4"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#519ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.5, sum by (le, streams) (rate(sparkplug_decode_step_by_shape_seconds_bucket{instance=\"$instance\", streams=~\"1|2|4|8\"}[$__rate_interval])))",
+          "legendFormat": "{{streams}}"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Decoding slots per tick",
+      "description": "Mean over the engine's ticks. Up to 8 slots run in one program; a tick of more runs several, one after the other.",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 33},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": false, "displayMode": "list", "placement": "bottom", "calcs": []},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "rate(sparkplug_batch_size_sum{instance=\"$instance\"}[$__rate_interval]) / rate(sparkplug_batch_size_count{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "slots"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "One prefill pass",
+      "description": "One pass runs between two decode steps, and every running stream waits for it. --max-prefill-rows bounds it.",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 33},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "p50"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "p95"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(sparkplug_prefill_chunk_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(sparkplug_prefill_chunk_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "p95"
+        }
+      ]
+    },
+    {"id": 23, "type": "row", "title": "Drafts", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 41}, "panels": []},
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Tokens per step, by draft source",
+      "description": "Tokens a step commits: its own and the accepted drafts, for steps with drafts from the MTP drafter, the lookup drafter or a constraint.",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 42},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "mtp"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "lookup"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "forced"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "1 + sum by (source) (rate(sparkplug_draft_tokens_accepted_total{instance=\"$instance\"}[$__rate_interval])) / sum by (source) (rate(sparkplug_decode_step_by_shape_seconds_count{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{source}}"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Drafts accepted, by source",
+      "description": "Accepted drafts over verified drafts, all positions.",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 42},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "mtp"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "lookup"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "forced"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (source) (rate(sparkplug_draft_tokens_accepted_total{instance=\"$instance\"}[$__rate_interval])) / sum by (source) (rate(sparkplug_draft_tokens_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{source}}"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "MTP drafts accepted, by position",
+      "description": "One more draft per slot pays when it is accepted more often than its row costs: about 0.22 with 1 stream, 0.45 with 4 and 0.55 with 8 (README).",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 42},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "position 0"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "position 1"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "position 2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (position) (rate(sparkplug_draft_tokens_accepted_total{instance=\"$instance\", source=\"mtp\"}[$__rate_interval])) / sum by (position) (rate(sparkplug_draft_tokens_total{instance=\"$instance\", source=\"mtp\"}[$__rate_interval]))",
+          "legendFormat": "position {{position}}"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "row",
+      "title": "Prefix cache and memory",
+      "collapsed": false,
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 50},
+      "panels": []
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "Prompt tokens per second",
+      "description": "Restored from a checkpoint, or computed by prefill passes. Both count when the request is admitted.",
+      "gridPos": {"h": 8, "w": 6, "x": 0, "y": 51},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "restored"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "computed"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "rate(sparkplug_prefix_cache_restored_tokens_total{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "restored"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "rate(sparkplug_prefix_cache_recomputed_tokens_total{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "computed"
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "Prefix cache lookups per minute",
+      "description": "One per admitted request.",
+      "gridPos": {"h": 8, "w": 6, "x": 6, "y": 51},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "miss"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "repeat"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "continuation"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * sum by (result) (rate(sparkplug_prefix_cache_lookups_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{result}}"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "State pool",
+      "description": "KV rows in use, the state rings, and the GDP checkpoints the prefix cache restores from. kv_reserved is the KV space of all slots.",
+      "gridPos": {"h": 8, "w": 6, "x": 12, "y": 51},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "kv_used"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "gdp_ring"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "checkpoints"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "kv_reserved"},
+            "properties": [
+              {"id": "color", "value": {"mode": "fixed", "fixedColor": "#8e8e8e"}},
+              {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [6, 4]}},
+              {"id": "custom.fillOpacity", "value": 0}
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_state_bytes{instance=\"$instance\"}",
+          "legendFormat": "{{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Unified memory",
+      "description": "Of the whole machine, from /proc/meminfo. CPU and GPU share it.",
+      "gridPos": {"h": 8, "w": 6, "x": 18, "y": 51},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "available"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "page_cache"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "dirty"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "total"},
+            "properties": [
+              {"id": "color", "value": {"mode": "fixed", "fixedColor": "#8e8e8e"}},
+              {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [6, 4]}},
+              {"id": "custom.fillOpacity", "value": 0}
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_unified_memory_bytes{instance=\"$instance\"}",
+          "legendFormat": "{{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "type": "row",
+      "title": "Head screen and sampling",
+      "collapsed": false,
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 59},
+      "panels": []
+    },
+    {
+      "id": 33,
+      "type": "timeseries",
+      "title": "Screened steps redone with the full head",
+      "description": "Share of the screened steps. Overflow: more candidates than the rescore takes. Audit: the full head samples other tokens.",
+      "gridPos": {"h": 8, "w": 6, "x": 0, "y": 60},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "overflow"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "audit"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (reason) (rate(sparkplug_head_screen_fallback_total{instance=\"$instance\"}[$__rate_interval])) / on () group_left () (sum(rate(sparkplug_head_steps_total{instance=\"$instance\", mode=\"screen\"}[$__rate_interval])) + sum(rate(sparkplug_head_screen_fallback_total{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "type": "timeseries",
+      "title": "Candidates per screened step",
+      "description": "Tokens the screen sends to the exact rescore, summed over the rows of a step.",
+      "gridPos": {"h": 8, "w": 6, "x": 6, "y": 60},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": false, "displayMode": "list", "placement": "bottom", "calcs": []},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum(rate(sparkplug_head_rescore_candidates_total{instance=\"$instance\"}[$__rate_interval])) / sum(rate(sparkplug_head_steps_total{instance=\"$instance\", mode=\"screen\"}[$__rate_interval]))",
+          "legendFormat": "candidates"
+        }
+      ]
+    },
+    {
+      "id": 35,
+      "type": "timeseries",
+      "title": "Steps sampled on the host",
+      "description": "Share of all steps: requests that ask for log-probabilities or for a sampler the device lacks, and screened steps that were redone.",
+      "gridPos": {"h": 8, "w": 6, "x": 12, "y": 60},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": false, "displayMode": "list", "placement": "bottom", "calcs": []},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum(rate(sparkplug_sampler_steps_total{instance=\"$instance\", site=\"host\"}[$__rate_interval])) / sum(rate(sparkplug_sampler_steps_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "host"
+        }
+      ]
+    },
+    {
+      "id": 36,
+      "type": "timeseries",
+      "title": "Audited steps per minute",
+      "description": "Steps checked against the full head (--head-audit), and those whose tokens it does not sample. Any disagreement means that the screen is not exact.",
+      "gridPos": {"h": 8, "w": 6, "x": 18, "y": 60},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "audited"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "disagreed"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * rate(sparkplug_head_audits_total{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "audited"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * rate(sparkplug_head_audit_disagreements_total{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "disagreed"
+        }
+      ]
+    },
+    {"id": 37, "type": "row", "title": "Telemetry", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 68}, "panels": []},
+    {
+      "id": 38,
+      "type": "timeseries",
+      "title": "Exported spans per minute",
+      "description": "Spans of traces sent over OTLP. Accepted and rejected are the collector's answer; dropped never reached it.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 69},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "accepted"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "rejected"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "dropped"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * sum by (result) (rate(sparkplug_trace_export_spans_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{result}}"
+        }
+      ]
+    },
+    {
+      "id": 39,
+      "type": "timeseries",
+      "title": "Lost on the way, per minute",
+      "description": "Request records a reader (flight recorder, trace exporter) did not take, and attempts to reach the collector that failed. The engine waits for neither.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 69},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "records dropped"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "failed attempts"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * rate(sparkplug_telemetry_records_dropped_total{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "records dropped"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * rate(sparkplug_trace_export_failures_total{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "failed attempts"
+        }
+      ]
+    }
+  ]
+}

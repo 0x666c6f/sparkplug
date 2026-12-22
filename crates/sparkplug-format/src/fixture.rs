@@ -1,12 +1,15 @@
 //! The tiny fixture (WEIGHT_FORMAT.md §10): a seeded, scaled-down checkpoint in the reference
 //! model's own format (`params.json`, `tekken.json`, SafeTensors, a CHW25V01 file, a shortlist),
 //! so the same inventory and converter produce the `tiny_fixture` artifact (arch `0x8000_0001`).
-//! Nothing binary is committed: tests generate it.
+//! Nothing binary is committed: tests generate it. The dense GQA fixture is [`dense`], the one with
+//! Muse-Glimmer's block [`muse`], and Qwen4 MoE's [`qwen4`]. What depends on a width, as the choice of a
+//! device kernel does, is tested on artifacts as wide as the released models: [`wide`].
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use sparkplug_core::layouts::W25_SIGN_MASK;
 use sparkplug_core::numerics::{e4m3_to_f32, f32_to_bf16, f32_to_e4m3, f32_to_f16};
+use sparkplug_core::weights::TensorDesc;
 use sparkplug_core::RecipeId;
 
 use crate::checksum::{blake3, crc32c};
@@ -17,6 +20,12 @@ use crate::header::{FileFooter, FileHeader, ALIGN_SECTION, ALIGN_TENSOR};
 use crate::reader::Artifact;
 use crate::tables::{encode_tensor, SectionEntry, SectionKind};
 use crate::FormatError;
+
+pub mod dense;
+pub mod muse;
+pub mod parts;
+pub mod qwen4;
+pub mod wide;
 
 pub const D: usize = 64;
 pub const VOCAB: usize = 512;
@@ -512,7 +521,7 @@ pub fn inflate(src: &Path, dst: &Path, scale: Scale) -> Result<u64, FormatError>
         index[at(section_table_offset) + 64 * i..][..64].copy_from_slice(&e.encode());
     }
     for (i, t) in art.tensors.iter().enumerate() {
-        let moved = sparkplug_core::weights::TensorDesc { offset: t.offset + delta, ..t.clone() };
+        let moved = TensorDesc { offset: t.offset + delta, ..t.clone() };
         index[at(tensor_table_offset) + 128 * i..][..128].copy_from_slice(&encode_tensor(&moved, name_offs[i]));
     }
     index[at(string_table_offset)..][..strings.len()].copy_from_slice(&strings);
@@ -560,4 +569,85 @@ pub fn inflate(src: &Path, dst: &Path, scale: Scale) -> Result<u64, FormatError>
     file.sync_all().map_err(io)?;
     crate::pagecache::drop_file(&file);
     Ok(file_bytes)
+}
+
+/// An artifact taken apart to be changed and sealed again. Every checksum of the result agrees with
+/// what it holds, so only a check of the content itself can object to the change: what a converter
+/// with a bug writes, not what a damaged disk returns.
+#[derive(Debug, Clone)]
+pub struct Unsealed {
+    pub header: FileHeader,
+    pub sections: Vec<SectionEntry>,
+    pub tensors: Vec<TensorDesc>,
+    /// The whole file. Payload and metadata are changed here, in place.
+    pub bytes: Vec<u8>,
+}
+
+impl Unsealed {
+    pub fn read(path: &Path) -> Result<Unsealed, FormatError> {
+        let (art, _) = Artifact::open(path)?;
+        let bytes = std::fs::read(path).map_err(|e| FormatError::io(path.display(), e))?;
+        Ok(Unsealed { header: art.header, sections: art.sections, tensors: art.tensors, bytes })
+    }
+
+    /// The descriptor of a tensor. Panics if there is none of this name, as the methods below do.
+    pub fn tensor(&mut self, name: &str) -> &mut TensorDesc {
+        self.tensors.iter_mut().find(|t| t.name == name).unwrap_or_else(|| panic!("no tensor {name}"))
+    }
+
+    /// The stored bytes of a tensor.
+    pub fn data(&mut self, name: &str) -> &mut [u8] {
+        let (at, n) = (self.tensor(name).offset as usize, self.tensor(name).bytes as usize);
+        &mut self.bytes[at..at + n]
+    }
+
+    /// Drops a tensor; its bytes become padding.
+    pub fn remove(&mut self, name: &str) {
+        self.data(name).fill(0);
+        self.tensors.retain(|t| t.name != name);
+    }
+
+    /// The file with its tables written where they were, and every checksum computed anew.
+    pub fn seal(mut self) -> Vec<u8> {
+        let (b, h) = (&mut self.bytes, &mut self.header);
+        (h.section_count, h.tensor_count) = (self.sections.len() as u32, self.tensors.len() as u32);
+        let blobs = self.sections.iter().map(|s| s.offset).min().unwrap_or(h.payload_offset);
+        b[h.section_table_offset as usize..blobs as usize].fill(0);
+        for t in &mut self.tensors {
+            t.crc32c = crc32c(&b[t.offset as usize..(t.offset + t.bytes) as usize]);
+        }
+        let mut digests = Vec::new();
+        for s in &mut self.sections {
+            let content = &b[s.offset as usize..(s.offset + s.bytes) as usize];
+            s.blake3 = blake3(content);
+            match s.kind() {
+                Some(k) if k.is_meta() => s.crc32c = crc32c(content),
+                Some(_) => digests.extend_from_slice(&s.blake3),
+                None => {}
+            }
+        }
+        for (i, s) in self.sections.iter().enumerate() {
+            b[h.section_table_offset as usize + 64 * i..][..64].copy_from_slice(&s.encode());
+        }
+        let mut name = 0;
+        for (i, t) in self.tensors.iter().enumerate() {
+            b[h.tensor_table_offset as usize + 128 * i..][..128].copy_from_slice(&encode_tensor(t, name as u32));
+            b[h.string_table_offset as usize + name..][..t.name.len()].copy_from_slice(t.name.as_bytes());
+            name += t.name.len() + 1;
+        }
+        let ends = [
+            (h.section_table_offset as usize + 64 * self.sections.len(), h.tensor_table_offset),
+            (h.tensor_table_offset as usize + 128 * self.tensors.len(), h.string_table_offset),
+            (h.string_table_offset as usize + name, h.string_table_offset + h.string_table_bytes),
+        ];
+        assert!(ends.iter().all(|&(end, room)| end as u64 <= room), "the changed tables do not fit where the old ones were");
+        h.payload_blake3 = blake3(&digests);
+        h.index_blake3 = blake3(&b[4096..h.payload_offset as usize]);
+        let head = h.encode();
+        b[..256].copy_from_slice(&head);
+        let footer =
+            FileFooter { file_bytes: h.file_bytes, header_crc32c: u32::from_le_bytes(head[252..].try_into().unwrap()), payload_blake3: h.payload_blake3 };
+        b[h.footer_offset as usize..][..64].copy_from_slice(&footer.encode());
+        self.bytes
+    }
 }

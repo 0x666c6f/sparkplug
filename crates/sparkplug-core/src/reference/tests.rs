@@ -310,8 +310,8 @@ fn l3_factor_commit_stands_for_the_full_states() {
     // state after row 0.
     let (mut seen, mut chains, mut shortened) = ([0u32; 3], [0u32; 3], 0);
     for n in 0..steps {
-        let rows = 3 - ((n * 2654435761 >> 13) % 5 / 3) as u32;
-        let commit = (n * 2654435761 >> 17) as u32 % rows;
+        let rows = 3 - (((n * 2654435761) >> 13) % 5 / 3) as u32;
+        let commit = ((n * 2654435761) >> 17) as u32 % rows;
         chains[c.factor_chain() as usize] += 1;
         shortened += u32::from(c.factor_chain() < c.commit_row);
         let mut got = vec![];
@@ -1105,4 +1105,326 @@ fn a_batched_call_is_the_calls_of_its_entries() {
     assert!(KernelCall::EmbedGather(&SpkEmbedGatherArgs { rows: 12, entry_rows: 3, ..Default::default() }).split_entries().unwrap().is_none());
     // Rows that are not whole entries are refused.
     assert!(KernelCall::SampleVerify(&SpkSampleArgs { rows: 11, ..sample }).split_entries().is_err());
+}
+
+#[test]
+fn k03_swiglu_epilogue_multiplies_the_projection_by_the_silu_of_the_gate() {
+    let mut b = ReferenceBackend::new();
+    // W = [[1, 0], [0, 2]], x = [1.5, -0.5] → W·x = [1.5, -1]; gate g = [2, -1].
+    let w = bf16_weight(&mut b, 2, 2, &[1., 0., 0., 2.]);
+    let x = bf16_buf(&mut b, &[1.5, -0.5]);
+    let gate = bf16_buf(&mut b, &[2., -1.]);
+    let y = buf(&mut b, 4);
+    let a = SpkLinearArgs { w, x, y, add: gate, epilogue: SPK_EPI_SWIGLU_BF16, rows: 1, ksplit: 1, ..Default::default() };
+    b.launch(&KernelCall::LinearDecode(&a)).unwrap();
+    let silu = |v: f32| v / (1.0 + (-v).exp());
+    // Gate 2 with up 1.5; gate −1 with up −1.
+    let want = [crate::numerics::round_bf16(silu(2.0) * 1.5), crate::numerics::round_bf16(-silu(-1.0))];
+    assert_eq!(b.mem().bf16(y, 2).unwrap(), want);
+}
+
+/// A slot of `capacity` positions with one packed dense KV arena, and its record.
+fn gqa_slot(b: &mut ReferenceBackend, capacity: u64, row_bytes: u32) -> (Dev, Dev) {
+    let kv = buf(b, capacity * row_bytes as u64);
+    let mut sv = SpkSlotView { capacity_tokens: capacity, kv_layers: 1, ring_entries: 1, ..Default::default() };
+    sv.kv_rows[0] = kv;
+    let slot = buf(b, SpkSlotView::BYTES as u64);
+    b.write(slot, &sv.to_bytes()).unwrap();
+    (kv, slot)
+}
+
+fn lcg(seed: &mut u64) -> f32 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+}
+
+#[test]
+fn k15_rotates_q_and_k_by_position_and_appends_k_and_v_to_its_layer() {
+    let mut b = ReferenceBackend::new();
+    let (layers, hq, hkv, hd) = (2u32, 2usize, 1usize, 4usize);
+    let rb = gqa_kv_row_bytes(layers, hkv as u32, hd as u32);
+    let (kv, slot) = gqa_slot(&mut b, 8, rb);
+    let row: Vec<f32> = (0..(hq + 2 * hkv) * hd).map(|i| (i as f32 - 6.0) * 0.25).collect();
+    let qkv = bf16_buf(&mut b, &row);
+    let inv_freq = f32_buf(&mut b, &[1.0, 0.01]);
+    let a = SpkGqaKvArgs {
+        qkv,
+        inv_freq,
+        slot,
+        start_position: 3,
+        ops: SPK_GQA_ROPE_APPEND,
+        rows: 1,
+        layer: 1,
+        layers,
+        q_heads: hq as u32,
+        kv_heads: hkv as u32,
+        head_dim: hd as u32,
+        ..Default::default()
+    };
+    b.launch_dense(&DenseCall::GqaKv(&a)).unwrap();
+    // Rotate-half by hand: pair (i, i + 2), θ = 3 · inv_freq[i].
+    let rot = |x: &[f32]| {
+        let mut o = x.to_vec();
+        for (i, f) in [1.0f32, 0.01].iter().enumerate() {
+            let (s, c) = ((3.0 * f) as f64).sin_cos();
+            o[i] = x[i] * c as f32 - x[i + 2] * s as f32;
+            o[i + 2] = x[i + 2] * c as f32 + x[i] * s as f32;
+        }
+        o
+    };
+    let round = |v: Vec<f32>| v.into_iter().map(crate::numerics::round_bf16).collect::<Vec<_>>();
+    let q_want = round([rot(&row[0..4]), rot(&row[4..8])].concat());
+    assert_eq!(b.mem().bf16(qkv, 8).unwrap(), q_want, "the queries are rotated in place");
+    let stored = b.mem().bf16(kv + 3 * rb as u64, (rb / 2) as usize).unwrap();
+    assert!(stored[..8].iter().all(|&v| v == 0.0), "layer 0 of the row is untouched");
+    assert_eq!(&stored[8..12], &round(rot(&row[8..12]))[..], "layer 1's K, rotated");
+    assert_eq!(&stored[12..16], &row[12..16], "layer 1's V, as projected");
+    assert!(b.mem().bf16(kv + 2 * rb as u64, 16).unwrap().iter().all(|&v| v == 0.0), "only position 3 is written");
+    assert_eq!(b.launch_counts().get("K15"), Some(&1));
+    // A window beyond the slot's capacity is refused.
+    assert!(b.launch_dense(&DenseCall::GqaKv(&SpkGqaKvArgs { start_position: 8, ..a })).is_err());
+}
+
+/// The dense families find their slot as the others do. A step runs for the slot its control block
+/// names, and a prefill pass for the one its record's arena belongs to: the record of another slot
+/// is refused, and so is a row in its arena.
+#[test]
+fn k15_and_k16_stay_out_of_the_state_of_other_slots() {
+    let mut b = ReferenceBackend::new();
+    let (hq, hkv, hd) = (2u32, 1u32, 4u32);
+    let rb = gqa_kv_row_bytes(1, hkv, hd);
+    let qkv = bf16_buf(&mut b, &[0.5; 16]);
+    let inv_freq = f32_buf(&mut b, &[1.0, 0.01]);
+    let out = buf(&mut b, 16);
+    // Two slots of 8 positions, their arenas as a pool allocates them, each at its third step.
+    let mut slot_of = |slot_id: u32| {
+        let (kv, record) = gqa_slot(&mut b, 8, rb);
+        let arena = b.alloc(8 * rb as u64, MemClass::State).unwrap().dev;
+        let mut sv = SpkSlotView::from_bytes(&b.mem().read(record, SpkSlotView::BYTES).unwrap());
+        assert_eq!(std::mem::replace(&mut sv.kv_rows[0], arena), kv);
+        b.write(record, &sv.to_bytes()).unwrap();
+        (arena, record, ctl_buf(&mut b, &SpkStepCtl { position: 2, rows: 1, slot_id, ..Default::default() }))
+    };
+    let ((_, record, ctl), (other, others_record, others_ctl)) = (slot_of(0), slot_of(1));
+    let kv = |ctl: Dev, slot: Dev| SpkGqaKvArgs {
+        qkv,
+        inv_freq,
+        ctl,
+        slot,
+        ops: SPK_GQA_ROPE_APPEND,
+        rows: 1,
+        from_ctl: 1,
+        layers: 1,
+        q_heads: hq,
+        kv_heads: hkv,
+        head_dim: hd,
+        ..Default::default()
+    };
+    let attend = |ctl: Dev, slot: Dev| SpkGqaAttendArgs {
+        qkv,
+        out,
+        ctl,
+        slot,
+        rows: 1,
+        from_ctl: 1,
+        layers: 1,
+        q_heads: hq,
+        kv_heads: hkv,
+        head_dim: hd,
+        ..Default::default()
+    };
+    // Each decodes in its own slot, whose arena is its own from then on.
+    for (ctl, slot) in [(ctl, record), (others_ctl, others_record)] {
+        b.launch_dense(&DenseCall::GqaKv(&kv(ctl, slot))).unwrap();
+        b.launch_dense(&DenseCall::GqaAttend(&attend(ctl, slot))).unwrap();
+    }
+    let before = b.mem().read(other, 8 * rb as usize).unwrap();
+    // A prefill pass of slot 0 brings its position and no control block.
+    let (pass_kv, pass) = (SpkGqaKvArgs { from_ctl: 0, ..kv(0, record) }, SpkGqaAttendArgs { from_ctl: 0, ..attend(0, record) });
+    b.launch_dense(&DenseCall::GqaKv(&pass_kv)).unwrap();
+    b.launch_dense(&DenseCall::GqaAttend(&pass)).unwrap();
+    let strays = [
+        (DenseCall::GqaKv(&kv(ctl, others_record)), "K15: the control block names slot 0, the slot record the state of slot 1"),
+        (DenseCall::GqaAttend(&attend(ctl, others_record)), "K16: the control block names slot 0, the slot record the state of slot 1"),
+        // The rotated queries go back to where the projection left them.
+        (DenseCall::GqaKv(&SpkGqaKvArgs { qkv: other, ..kv(ctl, record) }), "K15 for slot 0 reads the state of slot 1 at"),
+        (DenseCall::GqaAttend(&SpkGqaAttendArgs { out: other, ..attend(ctl, record) }), "K16 for slot 0 writes the state of slot 1 at"),
+        (DenseCall::GqaKv(&SpkGqaKvArgs { qkv: other, ..pass_kv }), "K15 for slot 0 reads the state of slot 1 at"),
+        (DenseCall::GqaAttend(&SpkGqaAttendArgs { out: other, ..pass }), "K16 for slot 0 writes the state of slot 1 at"),
+    ];
+    for (stray, says) in &strays {
+        let e = b.launch_dense(stray).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+    assert_eq!(b.mem().read(other, 8 * rb as usize).unwrap(), before);
+}
+
+/// Causal GQA by the textbook, in f64, over K and V as stored.
+#[allow(clippy::too_many_arguments)]
+fn naive_gqa(q: &[f32], keys: &[Vec<f32>], visible: &[usize], hq: usize, hkv: usize, hd: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; hq * hd];
+    for h in 0..hq {
+        let g = h / (hq / hkv);
+        let sc: Vec<f64> =
+            visible.iter().map(|&p| (0..hd).map(|c| q[h * hd + c] as f64 * keys[p][g * hd + c] as f64).sum::<f64>() / (hd as f64).sqrt()).collect();
+        let mx = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let z: f64 = sc.iter().map(|s| (s - mx).exp()).sum();
+        for c in 0..hd {
+            let v: f64 = visible.iter().zip(&sc).map(|(&p, s)| (s - mx).exp() / z * keys[p][(hkv + g) * hd + c] as f64).sum();
+            out[h * hd + c] = v as f32;
+        }
+    }
+    out
+}
+
+#[test]
+fn k16_matches_textbook_causal_gqa_over_the_context_and_the_window() {
+    let mut b = ReferenceBackend::new();
+    let (layers, layer, hq, hkv, hd) = (3u32, 2u32, 4usize, 2usize, 8usize);
+    let rb = gqa_kv_row_bytes(layers, hkv as u32, hd as u32);
+    let (kv, slot) = gqa_slot(&mut b, 16, rb);
+    let (base, rows) = (5usize, 3usize);
+    let mut seed = 7u64;
+    // Layer 2's K and V of positions [0, base + rows), as K15 would have left them.
+    let off = layer as u64 * 4 * (hkv * hd) as u64;
+    let mut keys = vec![];
+    for p in 0..base + rows {
+        let kvv: Vec<f32> = (0..2 * hkv * hd).map(|_| crate::numerics::round_bf16(lcg(&mut seed))).collect();
+        b.write(kv + p as u64 * rb as u64 + off, &f32_to_bf16_bytes(&kvv)).unwrap();
+        keys.push(kvv);
+    }
+    let width = (hq + 2 * hkv) * hd;
+    let qrows: Vec<f32> = (0..rows * width).map(|_| crate::numerics::round_bf16(lcg(&mut seed))).collect();
+    let qkv = bf16_buf(&mut b, &qrows);
+    let out = buf(&mut b, (rows * hq * hd * 2) as u64);
+    let mut c = SpkStepCtl { position: base as u64, ..Default::default() };
+    c.rows = rows as u32;
+    let ctl = ctl_buf(&mut b, &c);
+    let a = SpkGqaAttendArgs {
+        qkv,
+        out,
+        ctl,
+        slot,
+        rows: rows as u32,
+        from_ctl: 1,
+        layer,
+        layers,
+        q_heads: hq as u32,
+        kv_heads: hkv as u32,
+        head_dim: hd as u32,
+        ..Default::default()
+    };
+    b.launch_dense(&DenseCall::GqaAttend(&a)).unwrap();
+    let got = b.mem().bf16(out, rows * hq * hd).unwrap();
+    for r in 0..rows {
+        let visible: Vec<usize> = (0..=base + r).collect();
+        let want = naive_gqa(&qrows[r * width..], &keys, &visible, hq, hkv, hd);
+        for (i, (g, w)) in got[r * hq * hd..(r + 1) * hq * hd].iter().zip(&want).enumerate() {
+            assert!((g - w).abs() <= 1e-2 * w.abs().max(0.1), "row {r} value {i}: {g} vs {w}");
+        }
+    }
+    // The same launch at an absolute position gives the same rows.
+    let out2 = buf(&mut b, (rows * hq * hd * 2) as u64);
+    b.launch_dense(&DenseCall::GqaAttend(&SpkGqaAttendArgs { out: out2, ctl: 0, from_ctl: 0, start_position: base as u64, ..a })).unwrap();
+    assert_eq!(b.mem().bf16(out2, rows * hq * hd).unwrap(), got);
+}
+
+#[test]
+fn k16_tree_rows_see_their_ancestors_only_and_k15_moves_the_accepted_path() {
+    let mut b = ReferenceBackend::new();
+    let (layers, hq, hkv, hd) = (1u32, 2usize, 1usize, 4usize);
+    let rb = gqa_kv_row_bytes(layers, hkv as u32, hd as u32);
+    let width = (hq + 2 * hkv) * hd;
+    let mut seed = 11u64;
+    let base = 2u64;
+    // Rows: 0 the root, 1 and 2 two candidates for the first draft, 3 a child of 2.
+    let tree_parents = [SPK_TREE_ROOT, 0, 0, 2];
+    let qrows: Vec<f32> = (0..4 * width).map(|_| crate::numerics::round_bf16(lcg(&mut seed))).collect();
+    let committed: Vec<f32> = (0..2 * width).map(|_| crate::numerics::round_bf16(lcg(&mut seed))).collect();
+    let inv_freq_v = [0.5f32, 0.05];
+    let geometry = |rows: u32, qkv: Dev, tree: Dev, slot: Dev, inv_freq: Dev| SpkGqaKvArgs {
+        qkv,
+        inv_freq,
+        tree,
+        slot,
+        start_position: base,
+        ops: SPK_GQA_ROPE_APPEND,
+        rows,
+        layer: 0,
+        layers,
+        q_heads: hq as u32,
+        kv_heads: hkv as u32,
+        head_dim: hd as u32,
+        ..Default::default()
+    };
+    let inv_freq = f32_buf(&mut b, &inv_freq_v);
+    // The tree window.
+    let (kv_t, slot_t) = gqa_slot(&mut b, 8, rb);
+    let pre = bf16_buf(&mut b, &committed);
+    b.launch_dense(&DenseCall::GqaKv(&SpkGqaKvArgs { start_position: 0, ..geometry(2, pre, 0, slot_t, inv_freq) })).unwrap();
+    let qkv_t = bf16_buf(&mut b, &qrows);
+    let tree = buf(&mut b, 16);
+    b.mem_mut().put_u32(tree, &tree_parents).unwrap();
+    b.launch_dense(&DenseCall::GqaKv(&geometry(4, qkv_t, tree, slot_t, inv_freq))).unwrap();
+    let out_t = buf(&mut b, (4 * hq * hd * 2) as u64);
+    let attend = |qkv: Dev, out: Dev, tree: Dev, slot: Dev, rows: u32| SpkGqaAttendArgs {
+        qkv,
+        out,
+        tree,
+        slot,
+        start_position: base,
+        rows,
+        layer: 0,
+        layers,
+        q_heads: hq as u32,
+        kv_heads: hkv as u32,
+        head_dim: hd as u32,
+        ..Default::default()
+    };
+    b.launch_dense(&DenseCall::GqaAttend(&attend(qkv_t, out_t, tree, slot_t, 4))).unwrap();
+    // The path 0 → 2 → 3 as a chain of three rows in a fresh slot gives the same rows bit for bit:
+    // the same positions (depths 0, 1, 2), the same visible keys.
+    let (kv_c, slot_c) = gqa_slot(&mut b, 8, rb);
+    let pre = bf16_buf(&mut b, &committed);
+    b.launch_dense(&DenseCall::GqaKv(&SpkGqaKvArgs { start_position: 0, ..geometry(2, pre, 0, slot_c, inv_freq) })).unwrap();
+    let path: Vec<f32> = [0usize, 2, 3].iter().flat_map(|&r| qrows[r * width..(r + 1) * width].to_vec()).collect();
+    let qkv_c = bf16_buf(&mut b, &path);
+    b.launch_dense(&DenseCall::GqaKv(&geometry(3, qkv_c, 0, slot_c, inv_freq))).unwrap();
+    let out_c = buf(&mut b, (3 * hq * hd * 2) as u64);
+    b.launch_dense(&DenseCall::GqaAttend(&attend(qkv_c, out_c, 0, slot_c, 3))).unwrap();
+    let (t, c) = (b.mem().bf16(out_t, 4 * hq * hd).unwrap(), b.mem().bf16(out_c, 3 * hq * hd).unwrap());
+    let n = hq * hd;
+    assert_eq!(&t[..n], &c[..n], "the root");
+    assert_eq!(&t[2 * n..3 * n], &c[n..2 * n], "row 2 does not see its sibling, row 1");
+    assert_eq!(&t[3 * n..4 * n], &c[2 * n..3 * n], "row 3 sees rows 0 and 2");
+    // Committing the path: rows 2 and 3 move to 1 and 2; the arena is then the chain's.
+    let moves = buf(&mut b, 16);
+    b.mem_mut().put_u32(moves, &[2, 1, 3, 2]).unwrap();
+    let mv = SpkGqaKvArgs { ops: SPK_GQA_KV_MOVE, moves, n_moves: 2, ..geometry(4, qkv_t, tree, slot_t, inv_freq) };
+    b.launch_dense(&DenseCall::GqaKv(&mv)).unwrap();
+    let span = (base + 3) as usize * rb as usize;
+    assert_eq!(b.mem().read(kv_t, span).unwrap(), b.mem().read(kv_c, span).unwrap());
+    // A tree whose parent comes after its child is refused.
+    b.mem_mut().put_u32(tree, &[SPK_TREE_ROOT, 2, 0, 2]).unwrap();
+    assert!(b.launch_dense(&DenseCall::GqaAttend(&attend(qkv_t, out_t, tree, slot_t, 4))).is_err());
+}
+
+#[test]
+fn dense_calls_are_recorded_into_graphs_and_replayed() {
+    let mut b = ReferenceBackend::new();
+    let (layers, hkv, hd) = (1u32, 1usize, 2usize);
+    let rb = gqa_kv_row_bytes(layers, hkv as u32, hd as u32);
+    let (kv, slot) = gqa_slot(&mut b, 4, rb);
+    let qkv = bf16_buf(&mut b, &[1., 0., 0.5, 0.25, 2., 3.]);
+    let inv_freq = f32_buf(&mut b, &[0.0]);
+    let a = SpkGqaKvArgs { qkv, inv_freq, slot, ops: SPK_GQA_ROPE_APPEND, rows: 1, layers, q_heads: 1, kv_heads: 1, head_dim: hd as u32, ..Default::default() };
+    b.begin_graph().unwrap();
+    b.launch_dense(&DenseCall::GqaKv(&a)).unwrap();
+    let g = b.end_graph().unwrap();
+    assert!(b.mem().bf16(kv, 4).unwrap().iter().all(|&v| v == 0.0), "captured, not run");
+    b.run_graph(g).unwrap();
+    // θ = 0: no rotation; K = [0.5, 0.25], V = [2, 3].
+    assert_eq!(b.mem().bf16(kv, 4).unwrap(), vec![0.5, 0.25, 2., 3.]);
+    assert_eq!(b.launch_counts().get("K15"), Some(&1));
+    assert!(b.has_dense_kernels());
 }

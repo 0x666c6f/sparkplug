@@ -32,7 +32,7 @@ pub fn render(t: &dyn Tokenizer, system: Option<&str>, user: &str, reasoning_eff
                         dropped_until = None;
                     }
                 } else if *name == "<s>" {
-                    ids.push(t.special(name).unwrap_or(1));
+                    ids.push(start(t));
                 } else if let Some((_, close)) = BLOCKS.iter().find(|(open, close)| open == name && !(has(open) && has(close))) {
                     dropped_until = Some(close);
                 } else if inst || !matches!(*name, "[INST]" | "[/INST]") {
@@ -49,17 +49,78 @@ pub fn render(t: &dyn Tokenizer, system: Option<&str>, user: &str, reasoning_eff
     ids
 }
 
-/// `--raw`: `<s>` followed by the tokenised text.
+/// A later message of the user, for `run -i`: what the template adds for it to the conversation so far.
+/// The system prompt and the settings stand before the first message only.
+pub fn turn(t: &dyn Tokenizer, user: &str) -> Vec<TokenId> {
+    let inst = t.special("[INST]").zip(t.special("[/INST]"));
+    let mut ids = Vec::from_iter(inst.map(|(open, _)| open));
+    t.encode(user, &mut ids);
+    ids.extend(inst.map(|(_, close)| close));
+    ids
+}
+
+/// The token a text starts with: `<s>`, or what Muse-Glimmer's and Qwen4's tokenizers have for it.
+fn start(t: &dyn Tokenizer) -> TokenId {
+    ["<s>", "<|begin_of_text|>", "<|endoftext|>"].iter().find_map(|name| t.special(name)).unwrap_or(1)
+}
+
+/// `--raw`: the token a text starts with, followed by the tokenised text.
 pub fn raw(t: &dyn Tokenizer, text: &str) -> Vec<TokenId> {
-    let mut ids = vec![t.special("<s>").unwrap_or(1)];
+    let mut ids = vec![start(t)];
     t.encode(text, &mut ids);
     ids
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use serde_json::Value;
     use sparkplug_core::ByteTokenizer;
+    use sparkplug_format::tekken::Tekken;
+
+    /// A case of the T-TOK corpus made of plain messages, and at most an effort.
+    pub struct Golden {
+        pub id: String,
+        pub system: Option<String>,
+        /// What the user and the assistant say by turns, and the reasoning before it; the user begins.
+        pub turns: Vec<(Option<String>, String)>,
+        /// The model's default effort where the request has none.
+        pub effort: String,
+        pub tokens: Vec<TokenId>,
+    }
+
+    /// The corpus's own small tokenizer, which has every marker, and those cases.
+    pub fn golden() -> (Tekken, Vec<Golden>) {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/golden/ttok");
+        let mini = std::fs::read(format!("{dir}/tekken_mini.json")).expect("tekken_mini.json");
+        let mini = Tekken::from_toktab(sparkplug_format::toktab::TokTab::from_tekken_json(&mini).unwrap()).unwrap();
+        let corpus = std::fs::read_to_string(format!("{dir}/corpus.jsonl")).expect("corpus.jsonl");
+        let plain = |case: Value| {
+            let request = case["request"].as_object()?;
+            if request.keys().any(|k| k != "messages" && k != "reasoning_effort") {
+                return None;
+            }
+            let (mut system, mut turns) = (None, vec![]);
+            for (i, m) in request["messages"].as_array()?.iter().enumerate() {
+                if m.as_object()?.keys().any(|k| !matches!(k.as_str(), "role" | "content" | "reasoning")) {
+                    return None;
+                }
+                // An empty one is none.
+                let reasoning = m["reasoning"].as_str().filter(|r| !r.is_empty()).map(str::to_owned);
+                let content = if m["content"].is_null() && reasoning.is_some() { "" } else { m["content"].as_str()? }.to_owned();
+                match (m["role"].as_str()?, reasoning) {
+                    ("system", None) if i == 0 => system = Some(content),
+                    ("user", None) if turns.len() % 2 == 0 => turns.push((None, content)),
+                    ("assistant", reasoning) if turns.len() % 2 == 1 => turns.push((reasoning, content)),
+                    _ => return None,
+                }
+            }
+            let tokens = case.get("tokens")?["mini"].as_array()?.iter().map(|t| t.as_u64().unwrap() as TokenId).collect();
+            let effort = request.get("reasoning_effort").and_then(|e| e.as_str()).unwrap_or("high").into();
+            Some(Golden { id: case["id"].to_string(), system, turns, effort, tokens })
+        };
+        (mini, corpus.lines().filter_map(|line| plain(serde_json::from_str(line).unwrap())).collect())
+    }
 
     fn tok() -> ByteTokenizer {
         let names = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"];
@@ -89,35 +150,13 @@ mod tests {
     /// single-turn case of the T-TOK corpus, under the corpus's own small tokenizer.
     #[test]
     fn single_turns_equal_the_golden_corpus() {
-        use sparkplug_format::tekken::Tekken;
-        use sparkplug_format::toktab::TokTab;
-
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/golden/ttok");
-        let mini = std::fs::read(format!("{dir}/tekken_mini.json")).expect("tekken_mini.json");
-        let mini = Tekken::from_toktab(TokTab::from_tekken_json(&mini).unwrap()).unwrap();
-        let corpus = std::fs::read_to_string(format!("{dir}/corpus.jsonl")).expect("corpus.jsonl");
+        let (mini, cases) = golden();
         let mut checked = 0;
-        for line in corpus.lines() {
-            let case: serde_json::Value = serde_json::from_str(line).unwrap();
-            let request = case["request"].as_object().unwrap();
-            let messages = request["messages"].as_array().unwrap();
-            // A system prompt (optional) and one user message, both plain strings, and at most an effort.
-            let turn = match messages.as_slice() {
-                [user] if user["role"] == "user" => user["content"].as_str().map(|u| (None, u)),
-                [system, user] if system["role"] == "system" && user["role"] == "user" => {
-                    system["content"].as_str().zip(user["content"].as_str()).map(|(s, u)| (Some(s), u))
-                }
-                _ => None,
-            };
-            let (Some((system, user)), Some(tokens)) = (turn, case.get("tokens")) else { continue };
-            if request.keys().any(|k| k != "messages" && k != "reasoning_effort") {
-                continue;
+        for case in &cases {
+            if let [(_, user)] = case.turns.as_slice() {
+                assert_eq!(render(&mini, case.system.as_deref(), user, Some(&case.effort)), case.tokens, "{}", case.id);
+                checked += 1;
             }
-            // A request without an effort gets the model's default one.
-            let effort = request.get("reasoning_effort").and_then(|e| e.as_str()).unwrap_or("high");
-            let want: Vec<u32> = tokens["mini"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect();
-            assert_eq!(render(&mini, system, user, Some(effort)), want, "{}", case["id"]);
-            checked += 1;
         }
         assert!(checked > 150, "{checked} single-turn cases");
     }

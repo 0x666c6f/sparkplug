@@ -795,9 +795,13 @@ dependencies = [
  "serde_json",
  "sparkplug-core",
  "sparkplug-cuda",
+ "sparkplug-eagle3",
  "sparkplug-format",
  "sparkplug-models",
+ "sparkplug-otlp",
  "sparkplug-server",
+ "sparkplug-spec",
+ "sparkplug-ssd-cache",
  "tempfile",
  "tokio",
  "tracing",
@@ -824,12 +828,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-dualstream"
+version = "0.1.0"
+dependencies = [
+ "sparkplug-core",
+]
+
+[[package]]
+name = "sparkplug-eagle3"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "rayon",
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
+ "sparkplug-mxfp4s2",
+ "tempfile",
+]
+
+[[package]]
 name = "sparkplug-exl3"
 version = "0.1.0"
 dependencies = [
  "rayon",
  "sparkplug-core",
  "sparkplug-format",
+ "sparkplug-tp",
 ]
 
 [[package]]
@@ -864,7 +891,44 @@ dependencies = [
  "serde_json",
  "sparkplug-core",
  "sparkplug-format",
+ "sparkplug-spec",
  "tempfile",
+]
+
+[[package]]
+name = "sparkplug-mxfp4s2"
+version = "0.1.0"
+dependencies = [
+ "sparkplug-core",
+ "sparkplug-format",
+]
+
+[[package]]
+name = "sparkplug-prune"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "crc32c",
+ "libc",
+ "rayon",
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "tempfile",
+]
+
+[[package]]
+name = "sparkplug-otlp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -876,6 +940,7 @@ dependencies = [
  "http-body-util",
  "serde",
  "serde_json",
+ "socket2",
  "sparkplug-core",
  "sparkplug-format",
  "sparkplug-models",
@@ -887,13 +952,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-shortlist"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "sparkplug-core",
+ "sparkplug-exl3",
+]
+
+[[package]]
+name = "sparkplug-spec"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "sparkplug-core",
+ "sparkplug-format",
+]
+
+[[package]]
 name = "sparkplug-ssd-cache"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "clap",
  "crc32c",
  "libc",
  "rayon",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
  "tempfile",
  "tracing",
 ]

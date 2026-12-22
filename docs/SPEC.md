@@ -214,7 +214,7 @@ Each is an `[ESTIMATE]`; time deltas are at 225 GB/s.
 |---|---|---:|---:|---|---|
 | L1 | Q2 screen for the draft head | −73 MB | −0.32 ms | no (drafts only) | `[STUDY §1.7]` |
 | L2 | Sparse-W2 copy of the drafter's experts (+855.6 MB of memory) | −29.8 MB | −0.13 ms | no (drafts only) | `[STUDY §2.1, §3.1]`; 2 × (176.5 − 160.8) MB − 2 × 0.81 MB |
-| L3 | Factor commit of the GDP state ring | −43 MB | −0.19 ms | no (bit-identical) | [CUDA_KERNELS.md](CUDA_KERNELS.md) K09 |
+| L3 | Factor commit of the GDP state ring | −43 MB | −0.19 ms (in the step since b809f2a: ITL p50 −0.29 ms `[MEASURED: M2_NOTES.md §9]`) | no (bit-identical) | [CUDA_KERNELS.md](CUDA_KERNELS.md) K09 |
 | L4 | Launch fusion, 526 → ≤ 450 | — | −0.19 ms | no | [CUDA_KERNELS.md](CUDA_KERNELS.md) §4.1 |
 | L5 | Small-M W25 kernels | — | (assumed) | no | already assumed by using 225 GB/s for K06; without it +0.40 ms |
 | | **L1–L4 together** | −146 MB | **−0.83 ms** | no | step 18.48 ms → **116.0 tok/s** at 57.14%, **111.1** at 52.71% |
@@ -407,7 +407,7 @@ pool (slots). Text handling sits above the engine; CUDA sits below one small C h
 | `sparkplug-cuda` | the build of the 14 `.cu` files, the FFI, the CUDA backend, device state memory |
 | `sparkplug-models` | architecture adapters: `NemoChonkNano`, `TinyFixture` |
 | `sparkplug-server` | OpenAI schema, chat template, reasoning and tool-call parsers, SSE, metrics |
-| `sparkplug-cli` | the `sparkplug` binary: `serve`, `run`, `bench`, `convert` |
+| `sparkplug-cli` | the `sparkplug` binary: `serve`, `run`, `bench`, `convert`, `doctor` |
 
 ### 6.2 The three seams tests are written at
 
@@ -450,13 +450,14 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
    `sm_121a`), behind an architecture trait with a second, tiny adapter so the trait is exercised from day one.
 2. Version 1 is text-only. The vision encoder is not converted, stored or served.
 3. Multi-slot continuous batching: up to `--max-concurrency` requests (default 8, 1 … 16) are active at
-   once, one slot each, admitted in arrival order from a bounded FIFO queue; one engine thread advances
-   every active request by one prefill pass or one decode step per tick. Decode runs per-batch-size CUDA
-   graphs (B = 1, 2, 4, 8); MTP is active for B ≤ 2 and off (K = 0) for B > 2; a single active request
-   runs the dedicated B = 1 fast path (the full-step graph with K = 2). No pre-emption or priority
-   ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
-4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a 30-function
-   C interface ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).
+   once, one slot each, admitted in arrival order from a bounded FIFO queue; one engine thread runs, per
+   tick, one prefill pass, or a few short ones, and then one decode step of every decoding slot. Decode
+   runs a CUDA graph per batch size (B = 1 … 8), with K = 2 for up to three slots and K = 1 for more; a
+   single active request runs the dedicated B = 1 fast path (the full-step graph with K = 2). No
+   pre-emption or priority ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
+4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a C
+   interface of 34 functions, and 8 more for the levers and the step-graph scaffold
+   ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).
 5. The engine is token-in, token-out; chat templates, parsers and stop strings live in the server crate.
 
 **Weights**
@@ -518,8 +519,9 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 27c. Telemetry is on by default from M0: µs span records in a lock-free ring off the hot path, exact
     per-request records (queue wait, restore, cache outcome, prefill chunks, TTFT, ITL/TPOT quantiles,
     MTP per position, `mean_a`), sub-millisecond histograms, Prometheus `/metrics`, a JSONL flight
-    recorder (`--trace-out`), OTLP export (M1), NVTX and `--profile-kernels` (M1–M3). Every number
+    recorder (`--trace-out`), OTLP traces (`--otlp-endpoint`), NVTX and `--profile-kernels` (M1–M3). Every number
     carries a mode tag — `lossless_k0`, `speculative`, `lossy` ([ADR-007](ADRs/ADR-007-telemetry.md)).
+    NVTX and `--profile-kernels` are not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
 
 **Surface**
 
@@ -587,6 +589,7 @@ Plan, verification seams and effort: [ROADMAP.md](ROADMAP.md).
 | T-TOK | server | golden corpus: rendered token ids equal `mistral_common`'s for every case | no |
 | E-1…E-8 | S1 | invariants I1–I8 of the request state machine, including cancellation at every state | no |
 | B-1…B-6 | S1 | multi-slot batching: interleaved requests equal isolated runs, admission bounded by slots, `max_concurrency = 1` is strict FIFO, prefix fork from a busy slot, slot id in the control block, batch size and mode recorded | no |
+| S-1…S-9 | S1 | scheduling at c4, c8 and c16: one short prefill pass at most between two tokens of a stream, or short prompts that share its time, full passes when nobody waits, turns that neither hold a short prompt up nor starve a long one, bursts and closed loops of slots + queue never refused, mixed traffic with cancellations equal to isolated runs | no |
 | T-1…T-5 | S1 | telemetry: mode / `mean_a` / ITL per request, cache outcomes split TTFT, JSONL flight record, sub-ms Prometheus buckets, off switch | no |
 | E-9 | S1 | prefix cache: restore point, tail recompute, fork vs in-place, eviction order, budget | no |
 | E-10 | S1 | resumed generation is token-identical to uninterrupted generation | no (and yes, repeated on GPU) |
@@ -638,6 +641,9 @@ default configuration unless stated. "Baseline" values are from §3.3.
 
 ### MTP, graph and the headline number (M2)
 
+Where the engine chooses K itself, these gates are judged at its choice instead of K = 2: they
+promise a rate, or the tokens of K = 0, and not a K.
+
 | Gate | Criterion |
 |---|---|
 | **G-X1** | At temperature 0 with the full head, K = 2 and K = 0 emit identical tokens on 32 prompts × 256 tokens. |
@@ -670,7 +676,7 @@ G-Q1 and G-Q2 still pass with it.
 | Any device other than the GB10; multi-GPU; CPU inference as a serving path | the reference backend is a test oracle only |
 | Architectures other than NemoChonk-Nano | the trait and a tiny second adapter exist; Qwen3-MoE and Llama are version 2 |
 | Vision and audio input | 3,339.2 MB of vision encoder are not converted `[STUDY §2.1]` |
-| `/v1/completions`, `/v1/responses`, `/v1/embeddings`, Anthropic `/v1/messages`, token counting endpoints | 7 of `validate.py`'s 13 checks target these |
+| `/v1/embeddings`, Anthropic `/v1/messages` | some of `validate.py`'s 13 checks target the latter. `/v1/completions`, `/v1/responses` and the tokenizer's endpoints were out of scope too, and are there since W6 |
 | Grammar-constrained decoding: `response_format` JSON modes, guaranteed-valid tool arguments | forced tool choice is by prompt prefix |
 | W25 calibration (Hessians, LDLQ) inside the converter | the W25 file is an input |
 | Quality-changing byte reductions (L6–L8) as defaults | available only behind the quality gates |
@@ -711,7 +717,7 @@ G-Q1 and G-Q2 still pass with it.
 |---|---|---|
 | **Q-1** | Are S1 (engine), S2 (kernel call) and S3 (artifact) the right seams? | yes, as specified |
 | **Q-2** | Is text-only acceptable for version 1 (no vision encoder)? | yes |
-| **Q-3** | Is the HTTP scope right: chat completions only, so that 7 of `validate.py`'s 13 checks do not apply? | yes |
+| **Q-3** | Is the HTTP scope right: chat completions only, so that 7 of `validate.py`'s 13 checks do not apply? | yes; W6 added `/v1/responses`, `/v1/completions` and the tokenizer's endpoints all the same, which leaves the checks on `/v1/messages` out |
 | **Q-4** | Is importing the existing W25 file acceptable, with no re-calibration in the converter? | yes |
 | **Q-5** | Should the router reproduce the baseline's exclude-list bug (only block 27 unpruned) or the intended list? | reproduce the baseline, for parity |
 | **Q-6** | Is "cold start" correctly defined with the artifact in the page cache? | yes; cold-disk reported |

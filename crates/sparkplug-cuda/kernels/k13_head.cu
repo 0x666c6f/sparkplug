@@ -1,5 +1,6 @@
 /* K13 head_screen — the LM head (CUDA_KERNELS.md K13). The exact path: the full INT4-g32 head as
- * one weight-stationary K03 launch storing FP32 logits, then `k_head_post`, which raises
+ * a weight-stationary K03 launch storing FP32 logits, every row of the window with the bits it has
+ * alone (a second launch above four rows), then `k_head_post`, which raises
  * NUMERIC_FAULT on a non-finite logit and, on request, takes the argmax. The Q2 screen and its
  * exact rescore (SCREEN, RESCORE): k13_screen.cu, after the full head when both are asked for (the
  * audit). A screen call tagged SPK_M2_HEAD_DRAFT is L1's (spk_m2_draft_head_screen).
@@ -49,7 +50,7 @@ extern "C" SpkStatus spk_k_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   l.epilogue = SPK_EPI_F32;
   l.rows = a->rows;
   l.row_sel = a->row_sel;
-  SPK_TRY(spk_linear_launch(rt, &l, "K13"));
+  SPK_TRY(spk_linear_launch(rt, &l, "K13", true));
   if (a->ctl || argmax) {
     /* One block for the argmax; otherwise a block per 8 lines of logits, at most one per SM. */
     const uint64_t want = argmax ? 1u : ((uint64_t)a->head.n * (a->row_sel == SPK_ROWS_COMMIT ? 1u : a->rows) + 262143u) / 262144u * 32u;

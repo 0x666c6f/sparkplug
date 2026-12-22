@@ -1,0 +1,335 @@
+"""`Client` and `AsyncClient`: one method per thing the server does."""
+from __future__ import annotations
+
+import os
+import ssl
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Generic, List, Optional, Sequence, TypeVar
+
+from ._answers import ChatAnswer, ChatReader, Chunk, Completion, CompletionReader, Response, ResponseEvent, ResponseReader
+from ._core import Core, next_item
+from ._errors import TransportError
+from ._http import Reply
+from ._net import AsyncConnection, BlockingConnection, run
+from ._options import Messages, Prompt, chat_body, completion_body, response_body, tokenize_body
+
+if TYPE_CHECKING:
+    from typing_extensions import Unpack
+
+    from ._options import ChatOptions, CompletionOptions, ResponseOptions, TokenizeOptions
+
+Piece = TypeVar("Piece")
+Answer = TypeVar("Answer")
+
+CHAT, COMPLETIONS, RESPONSES = "/v1/chat/completions", "/v1/completions", "/v1/responses"
+# The last chunk then says what the request took. A response always does.
+WITH_USAGE = {"stream_options": {"include_usage": True}}
+
+
+@dataclass(frozen=True)
+class Tokens:
+    """What a text or a conversation is to the model."""
+
+    count: int
+    tokens: List[int]
+    #: The text of each token, if `return_token_strs` asked for it.
+    token_strs: Optional[List[str]]
+    #: The most tokens a prompt and its answer can have together.
+    max_model_len: int
+
+    @classmethod
+    def of(cls, raw: Dict[str, Any]) -> Tokens:
+        return cls(raw["count"], raw["tokens"], raw["token_strs"], raw["max_model_len"])
+
+
+@dataclass(frozen=True)
+class Model:
+    """A name the server knows its model by."""
+
+    id: str
+    max_model_len: int
+    raw: Dict[str, Any] = field(repr=False)
+
+    @classmethod
+    def of(cls, raw: Dict[str, Any]) -> Model:
+        return cls(raw["id"], raw["max_model_len"], raw)
+
+
+class Stream(Generic[Piece, Answer]):
+    """An answer as it is written: iterate over its pieces.
+
+    Closing it cancels the request, and its place on the server is free for the next one. A `with`
+    statement closes it, and so does the end of the last reference to it, as when a loop is left.
+    """
+
+    def __init__(self, reply: Reply, reader: Any) -> None:
+        self._reply = reply
+        self._reader = reader
+        self._closed = False
+
+    @property
+    def answer(self) -> Answer:
+        """All that has arrived until now; at the end, what the request gives without a stream. None
+        before the first piece."""
+        return self._reader.answer
+
+    def read(self) -> Answer:
+        """Reads on to the end, and returns the whole answer."""
+        for _ in self:
+            pass
+        return self.answer
+
+    def close(self) -> None:
+        self._closed = True
+        self._reply.close()
+
+    def __iter__(self) -> Stream[Piece, Answer]:
+        return self
+
+    def __next__(self) -> Piece:
+        if not self._closed:
+            try:
+                piece = run(next_item(self._reply, self._reader))
+            except BaseException as e:
+                # If another thread has closed it meanwhile, this is the end and not an error.
+                was_closed = self._closed and isinstance(e, TransportError)
+                self.close()
+                if not was_closed:
+                    raise
+                piece = None
+            if piece is not None:
+                return piece
+            self.close()
+        raise StopIteration
+
+    def __enter__(self) -> Stream[Piece, Answer]:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class AsyncStream(Generic[Piece, Answer]):
+    """`Stream` under asyncio, for `async for` and `async with`. The request is sent when either begins."""
+
+    def __init__(self, ask: Callable[[], Awaitable[Reply]], reader: Any) -> None:
+        self._ask = ask
+        self._reply: Optional[Reply] = None
+        self._reader = reader
+        self._closed = False
+        self._waiting = False
+
+    @property
+    def answer(self) -> Answer:
+        """All that has arrived until now; at the end, what the request gives without a stream. None
+        before the first piece."""
+        return self._reader.answer
+
+    async def read(self) -> Answer:
+        """Reads on to the end, and returns the whole answer."""
+        async for _ in self:
+            pass
+        return self.answer
+
+    def close(self) -> None:
+        """Not a coroutine: there is nothing to wait for."""
+        self._closed = True
+        if self._reply:
+            self._reply.close()
+
+    def __aiter__(self) -> AsyncStream[Piece, Answer]:
+        return self
+
+    async def __anext__(self) -> Piece:
+        if self._waiting:
+            raise RuntimeError("another task waits for the next piece of this stream")
+        self._waiting = True
+        try:
+            return await self._next()
+        finally:
+            self._waiting = False
+
+    async def _next(self) -> Piece:
+        await self.__aenter__()
+        if not self._closed:
+            try:
+                piece = await next_item(self._reply, self._reader)
+            except BaseException as e:
+                # As in `Stream`, if it was another task.
+                was_closed = self._closed and isinstance(e, TransportError)
+                self.close()
+                if not was_closed:
+                    raise
+                piece = None
+            if piece is not None:
+                return piece
+            self.close()
+        raise StopAsyncIteration
+
+    async def __aenter__(self) -> AsyncStream[Piece, Answer]:
+        if self._reply is None and not self._closed:
+            self._reply = await self._ask()
+            if self._closed:
+                self._reply.close()  # Another task has closed the stream meanwhile.
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class _Settings:
+    """How to reach the server.
+
+    base_url         its address, with or without `/v1`. Default: `SPARKPLUG_BASE_URL`, else
+                     http://127.0.0.1:8000
+    api_key          for a server that runs with `--api-key`. Default: `SPARKPLUG_API_KEY`
+    model            the model of requests that name none. Default: the first one the server lists
+    timeout          seconds to wait for the next bytes of an answer; None waits for ever. An answer that
+                     is no stream comes in one piece, when all of it is generated
+    connect_timeout  seconds to wait for a connection
+    retries          how often a request is sent again that the server has no room for (429) or is not
+                     there for yet (503). It waits as long as the server asks for, and longer each time.
+                     Nothing else is sent again, and nothing at all of which a part has arrived
+    ssl_context      for https with certificates of your own
+
+    A client holds no connection and nothing to close. Threads and tasks can share one.
+    """
+
+    _connection: Any
+
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        *,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout: Optional[float] = 600.0,
+        connect_timeout: Optional[float] = 10.0,
+        retries: int = 5,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        base_url = base_url or os.environ.get("SPARKPLUG_BASE_URL") or "http://127.0.0.1:8000"
+        api_key = api_key or os.environ.get("SPARKPLUG_API_KEY") or None
+        self._core = Core(self._connection, base_url, api_key, model, timeout, connect_timeout, retries, ssl_context)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self._core.base_url!r})"
+
+
+class Client(_Settings):
+    __doc__ = f"A sparkplug server, for programs without asyncio. {_Settings.__doc__}"
+    _connection = BlockingConnection
+
+    def chat(self, messages: Messages, **options: Unpack[ChatOptions]) -> ChatAnswer:
+        """Answers a conversation: a list of messages, or a string that is all the user says.
+
+        The options are those of `POST /v1/chat/completions` by their names there. Three of them take
+        more than the API does: `tools` takes functions, `tool_choice` one of these functions, and
+        `prediction` a string. `extra` has fields for the request that this client does not know.
+        """
+        return ChatAnswer.of(run(self._core.generate(CHAT, chat_body(messages, options))))
+
+    def chat_stream(self, messages: Messages, **options: Unpack[ChatOptions]) -> Stream[Chunk, ChatAnswer]:
+        """`chat`, piece by piece as the model writes."""
+        return Stream(run(self._core.stream(CHAT, chat_body(messages, options), WITH_USAGE)), ChatReader())
+
+    def complete(self, prompt: Prompt, **options: Unpack[CompletionOptions]) -> Completion:
+        """Goes on with a text, with no conversation around it. The options are those of
+        `POST /v1/completions`; without `max_tokens` it ends after 16 tokens."""
+        return Completion.of(run(self._core.generate(COMPLETIONS, completion_body(prompt, options))))
+
+    def complete_stream(self, prompt: Prompt, **options: Unpack[CompletionOptions]) -> Stream[Chunk, Completion]:
+        """`complete`, piece by piece as the model writes."""
+        return Stream(run(self._core.stream(COMPLETIONS, completion_body(prompt, options), WITH_USAGE)), CompletionReader())
+
+    def respond(self, input: Messages, **options: Unpack[ResponseOptions]) -> Response:
+        """`chat` by OpenAI's newer endpoint, `POST /v1/responses`: the conversation is a list of items."""
+        return Response.of(run(self._core.generate(RESPONSES, response_body(input, options))))
+
+    def respond_stream(self, input: Messages, **options: Unpack[ResponseOptions]) -> Stream[ResponseEvent, Response]:
+        """`respond`, event by event as the model writes."""
+        return Stream(run(self._core.stream(RESPONSES, response_body(input, options), {})), ResponseReader())
+
+    def tokenize(self, text: Messages, **options: Unpack[TokenizeOptions]) -> Tokens:
+        """The tokens of a text, or of a conversation as `chat` would send it to the model: with the same
+        options, its `count` is the length of that prompt."""
+        return Tokens.of(run(self._core.ask("POST", "/tokenize", tokenize_body(text, options))))
+
+    def detokenize(self, tokens: Sequence[int]) -> str:
+        """The text of some tokens."""
+        return run(self._core.ask("POST", "/detokenize", {"tokens": list(tokens)}))["prompt"]
+
+    def models(self) -> List[Model]:
+        """The names the server knows its model by."""
+        return [Model.of(raw) for raw in run(self._core.models())]
+
+    def model(self, id: str) -> Model:
+        """One of the names of `models`; a `NotFoundError` if it is none."""
+        return Model.of(run(self._core.model(id)))
+
+    def health(self) -> Dict[str, Any]:
+        """How the server is. Its `status` is `ready` if it takes requests; then `active` and
+        `queue_depth` say how many are running and waiting."""
+        return run(self._core.ask("GET", "/healthz", expected=(200, 503)))
+
+    def metrics(self) -> str:
+        """The counters and measurements of the server, as Prometheus reads them."""
+        return run(self._core.fetch("GET", "/metrics")).decode()
+
+
+class AsyncClient(_Settings):
+    __doc__ = f"""A sparkplug server, for programs with asyncio.
+
+    The methods are those of `Client`. The ones that stream return at once and need no `await`:
+    `async for chunk in client.chat_stream(...)`. {_Settings.__doc__}"""
+    _connection = AsyncConnection
+
+    async def chat(self, messages: Messages, **options: Unpack[ChatOptions]) -> ChatAnswer:
+        return ChatAnswer.of(await self._core.generate(CHAT, chat_body(messages, options)))
+
+    def chat_stream(self, messages: Messages, **options: Unpack[ChatOptions]) -> AsyncStream[Chunk, ChatAnswer]:
+        body = chat_body(messages, options)
+        return AsyncStream(lambda: self._core.stream(CHAT, body, WITH_USAGE), ChatReader())
+
+    async def complete(self, prompt: Prompt, **options: Unpack[CompletionOptions]) -> Completion:
+        return Completion.of(await self._core.generate(COMPLETIONS, completion_body(prompt, options)))
+
+    def complete_stream(self, prompt: Prompt, **options: Unpack[CompletionOptions]) -> AsyncStream[Chunk, Completion]:
+        body = completion_body(prompt, options)
+        return AsyncStream(lambda: self._core.stream(COMPLETIONS, body, WITH_USAGE), CompletionReader())
+
+    async def respond(self, input: Messages, **options: Unpack[ResponseOptions]) -> Response:
+        return Response.of(await self._core.generate(RESPONSES, response_body(input, options)))
+
+    def respond_stream(self, input: Messages, **options: Unpack[ResponseOptions]) -> AsyncStream[ResponseEvent, Response]:
+        body = response_body(input, options)
+        return AsyncStream(lambda: self._core.stream(RESPONSES, body, {}), ResponseReader())
+
+    async def tokenize(self, text: Messages, **options: Unpack[TokenizeOptions]) -> Tokens:
+        return Tokens.of(await self._core.ask("POST", "/tokenize", tokenize_body(text, options)))
+
+    async def detokenize(self, tokens: Sequence[int]) -> str:
+        return (await self._core.ask("POST", "/detokenize", {"tokens": list(tokens)}))["prompt"]
+
+    async def models(self) -> List[Model]:
+        return [Model.of(raw) for raw in await self._core.models()]
+
+    async def model(self, id: str) -> Model:
+        return Model.of(await self._core.model(id))
+
+    async def health(self) -> Dict[str, Any]:
+        return await self._core.ask("GET", "/healthz", expected=(200, 503))
+
+    async def metrics(self) -> str:
+        return (await self._core.fetch("GET", "/metrics")).decode()
+
+
+for _name, _method in vars(AsyncClient).items():
+    if not _name.startswith("_"):
+        _method.__doc__ = getattr(Client, _name).__doc__

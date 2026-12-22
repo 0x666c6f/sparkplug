@@ -1,17 +1,19 @@
-//! The Tekken tokenizer over `META_TOKTAB`: regex split, then byte-level BPE by rank
-//! (tiktoken's merge rule). Regular id = rank + n_special.
+//! The byte-level BPE tokenizer over `META_TOKTAB`: regex split, then merges by rank (tiktoken's
+//! rule). It runs Tekken, whose regular ids follow the special ones, and what a Hugging Face
+//! `tokenizer.json` describes, whose regular ids come first ([`IdLayout`]).
 //!
-//! The ids are tiktoken's for every text tiktoken encodes (T-TOK, `tests/golden/ttok/`). Two
-//! things are done differently, so that a prompt costs time in proportion to its length whatever
-//! it is made of:
+//! The ids are tiktoken's for every text tiktoken encodes (T-TOK, `tests/golden/ttok/`), and those
+//! of Hugging Face's `tokenizers` (`tests/tokenizer_json.rs`). Two things are done differently, so
+//! that a prompt costs time in proportion to its length whatever it is made of:
 //!
 //! - a piece of [`LARGE_PIECE`] bytes or more is merged with a heap, O(n log n), where the scan of
 //!   tiktoken's small-piece routine is O(n²) (a megabyte of letters without a space: minutes);
-//! - Tekken's own split pattern is not given to the backtracking regex engine ([`TekkenSplit`]).
-//!   That engine walks every loop of the pattern with one stack entry per character and gives up
-//!   beyond a million (tiktoken fails the same way on a million spaces: "Regex error while
-//!   tokenizing"), and the pattern's look-ahead over a run of digits makes a run of n digits cost
-//!   O(n²), for tiktoken too. The same pieces come out of three automata and two rules.
+//! - the split patterns of the models this engine knows ([`KNOWN`]) are not given to the backtracking
+//!   regex engine ([`Split`]). That engine walks every loop of a pattern with one stack entry per
+//!   character and gives up beyond a million (tiktoken fails the same way on a million spaces:
+//!   "Regex error while tokenizing"), and the look-ahead of Tekken's pattern over a run of digits
+//!   makes a run of n digits cost O(n²), for tiktoken too. The same pieces come out of three automata
+//!   and two rules.
 //!
 //! Any other pattern goes to the regex engine as before.
 use std::cmp::Reverse;
@@ -22,30 +24,78 @@ use sparkplug_core::tokenizer::{StreamDecoder, Tokenizer, Utf8Accumulator};
 use sparkplug_core::weights::{MetaKind, WeightStore};
 use sparkplug_core::TokenId;
 
+#[cfg(doc)]
+use crate::toktab::IdLayout;
 use crate::toktab::TokTab;
 use crate::FormatError;
 
-/// The split pattern of Tekken v15 (`config.pattern` of the model's `tekken.json`): eight
-/// alternatives, tried in this order at every position.
-pub const TEKKEN_PATTERN: &str = concat!(
+/// How a pattern cuts a run of numerals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Numerals {
+    /// `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}`: as many numerals, at most three, as leave
+    /// a multiple of three before the end of the run. A run of `count` is therefore cut into
+    /// `(count − 1) mod 3 + 1` of them, then threes, and the second alternative never gets to match.
+    ThreesFromTheEnd,
+    /// `\p{N}{1,n}`: groups of `n` from the start, then what is left.
+    FromTheStart(usize),
+}
+
+/// A split pattern that [`Split`] applies by itself: seven alternatives, or eight, tried in the
+/// order they are written in at every position.
+struct Known {
+    pattern: &'static str,
+    /// The alternatives that neither match a numeral nor look ahead, in the same order, anchored: a
+    /// word with what leads it (two of them), punctuation with what trails it, whitespace up to its
+    /// last line end.
+    plain: &'static str,
+    numerals: Numerals,
+}
+
+macro_rules! known {
+    ($numerals:expr, $first:literal, $second:literal, $number:literal, $punctuation:literal, $line_end:literal) => {
+        Known {
+            pattern: concat!($first, "|", $second, "|", $number, "|", $punctuation, "|", $line_end, r"|\s+(?!\S)|\s+"),
+            plain: concat!(r"\A(?:", $first, "|", $second, "|", $punctuation, "|", $line_end, ")"),
+            numerals: $numerals,
+        }
+    };
+}
+
+const TEKKEN: Known = known!(
+    Numerals::ThreesFromTheEnd,
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
-    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
-    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))",
-    r"|\p{N}{1,2}",
-    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
-    r"|\s*[\r\n]+",
-    r"|\s+(?!\S)",
-    r"|\s+",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+    r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}",
+    r" ?[^\s\p{L}\p{N}]+[\r\n/]*",
+    r"\s*[\r\n]+"
 );
 
-/// Alternatives 1, 2, 5 and 6 of [`TEKKEN_PATTERN`], anchored: a word with what leads it, a
-/// capitalised word, punctuation with what trails it, whitespace up to its last line end.
-const PLAIN_ALTERNATIVES: &str = concat!(
-    r"\A(?:[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
-    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
-    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
-    r"|\s*[\r\n]+)",
+const MUSE_GLIMMER: Known = known!(
+    Numerals::FromTheStart(3),
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    r"\p{N}{1,3}",
+    r" ?[^\s\p{L}\p{N}]+[\r\n/]*",
+    r"\s*[\r\n]+"
 );
+
+const QWEN4: Known = known!(
+    Numerals::FromTheStart(1),
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
+    r"[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+",
+    r"\p{N}",
+    r" ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*",
+    r"\s*[\r\n]+"
+);
+
+const KNOWN: [Known; 3] = [TEKKEN, MUSE_GLIMMER, QWEN4];
+
+/// The split pattern of Tekken v15 (`config.pattern` of the model's `tekken.json`).
+pub const TEKKEN_PATTERN: &str = TEKKEN.pattern;
+/// The split pattern of Muse-Glimmer-1.5-30B's `tokenizer.json`.
+pub const MUSE_GLIMMER_PATTERN: &str = MUSE_GLIMMER.pattern;
+/// The split pattern of Qwen4-35B-A3B, in its `tokenizer.json` and in its own code.
+pub const QWEN4_PATTERN: &str = QWEN4.pattern;
 
 /// From this many bytes on, a piece is merged with a heap rather than by scanning.
 pub const LARGE_PIECE: usize = 256;
@@ -58,30 +108,34 @@ enum Piece {
     Numerals(usize),
 }
 
-/// [`TEKKEN_PATTERN`] without backtracking. The alternatives that look ahead are the two that
-/// need care, and what they match can be said directly:
+/// A [`Known`] pattern without backtracking. The alternatives that look ahead, and those for
+/// numerals, are the ones that need care, and what they match can be said directly:
 ///
-/// - alternatives 3 and 4 match only at a numeral, where no other alternative can start, and no
-///   other alternative ends inside a run of numerals: a run is cut by [`Tekken::numerals`];
-/// - alternatives 7 and 8 are reached only on whitespace that neither leads a word or
-///   punctuation (1, 2, 5) nor contains a line end (6). `\s+(?!\S)` then takes the run without its
-///   last character, which the next piece starts with, or the whole run at the end of the text;
-///   `\s+` takes a run of one character.
+/// - the numerals' match only at a numeral, where no other alternative can start, and no other
+///   alternative ends inside a run of numerals: a run is cut by the pattern's own rule
+///   ([`Numerals`]);
+/// - `\s+(?!\S)` and `\s+` are reached only on whitespace that neither leads a word or
+///   punctuation nor contains a line end. The first then takes the run without its last character,
+///   which the next piece starts with, or the whole run at the end of the text; the second takes a
+///   run of one character.
 ///
 /// The other four alternatives have no look-around: an automaton finds the match the
 /// backtracking engine would, the first alternative that matches, each loop as long as it can be.
-struct TekkenSplit {
+struct Split {
     plain: fancy_regex::Regex,
     /// `\A\p{N}+`
-    numerals: fancy_regex::Regex,
+    run: fancy_regex::Regex,
     /// `\A\s+`
     spaces: fancy_regex::Regex,
+    numerals: Numerals,
 }
 
-impl TekkenSplit {
-    fn new() -> TekkenSplit {
+impl Split {
+    /// The split of `pattern`, if it is one of the [`KNOWN`] ones.
+    fn of(pattern: &str) -> Option<Split> {
+        let known = KNOWN.into_iter().find(|k| k.pattern == pattern)?;
         let automaton = |p: &str| fancy_regex::Regex::new(p).expect("a constant pattern");
-        TekkenSplit { plain: automaton(PLAIN_ALTERNATIVES), numerals: automaton(r"\A\p{N}+"), spaces: automaton(r"\A\s+") }
+        Some(Split { plain: automaton(known.plain), run: automaton(r"\A\p{N}+"), spaces: automaton(r"\A\s+"), numerals: known.numerals })
     }
 
     /// The piece that `rest`, which is not empty, starts with.
@@ -90,7 +144,7 @@ impl TekkenSplit {
         if let Some(end) = at_start(&self.plain) {
             return Piece::Text(end);
         }
-        if let Some(end) = at_start(&self.numerals) {
+        if let Some(end) = at_start(&self.run) {
             return Piece::Numerals(end);
         }
         match at_start(&self.spaces) {
@@ -106,16 +160,58 @@ impl TekkenSplit {
     }
 }
 
-struct Inner {
-    tab: TokTab,
-    n_special: u32,
-    ranks: HashMap<Vec<u8>, u32>,
-    regex: fancy_regex::Regex,
-    /// Only for [`TEKKEN_PATTERN`]: any other pattern is left to the regex engine.
-    split: Option<TekkenSplit>,
-    specials: HashMap<String, u32>,
+/// Merges the bytes of `piece`: always the pair of neighbours that joins to the token of the lowest
+/// rank, the leftmost of equals (tiktoken's `_byte_pair_merge`), until no pair joins or only `parts`
+/// parts are left. Returns the parts' boundaries, 0 and the piece's length among them.
+pub(crate) fn merge(piece: &[u8], rank: impl Fn(&[u8]) -> Option<u32>, parts: usize) -> Vec<usize> {
+    let mut bounds: Vec<usize> = (0..=piece.len()).collect();
+    // The rank of the pair of parts that starts at boundary `i`.
+    let pair = |b: &[usize], i: usize| if i + 2 < b.len() { rank(&piece[b[i]..b[i + 2]]).unwrap_or(u32::MAX) } else { u32::MAX };
+    let mut ranks: Vec<u32> = (0..bounds.len()).map(|i| pair(&bounds, i)).collect();
+    while bounds.len() > parts + 1 {
+        let (mut best, mut at) = (u32::MAX, usize::MAX);
+        for (i, &r) in ranks.iter().enumerate().take(bounds.len().saturating_sub(2)) {
+            if r < best {
+                (best, at) = (r, i);
+            }
+        }
+        if best == u32::MAX {
+            break;
+        }
+        bounds.remove(at + 1);
+        ranks.remove(at + 1);
+        ranks[at] = pair(&bounds, at);
+        if at > 0 {
+            ranks[at - 1] = pair(&bounds, at - 1);
+        }
+    }
+    bounds
 }
 
+struct Inner {
+    tab: TokTab,
+    /// The id of rank 0.
+    first: u32,
+    ranks: HashMap<Vec<u8>, u32>,
+    regex: fancy_regex::Regex,
+    /// Only for a [`KNOWN`] pattern: any other is left to the regex engine.
+    split: Option<Split>,
+    specials: HashMap<String, u32>,
+    /// By id, the special tokens that decode to their text.
+    texts: HashMap<u32, String>,
+}
+
+impl Inner {
+    /// The bytes a token stands for; `None` for a control token and for an id without a token.
+    fn bytes(&self, id: TokenId) -> Option<&[u8]> {
+        match id.checked_sub(self.first) {
+            Some(rank) if rank < self.tab.n_regular() => Some(self.tab.token(rank)),
+            _ => self.texts.get(&id).map(|t| t.as_bytes()),
+        }
+    }
+}
+
+/// The tokenizer of an artifact. (Named after the first it ran.)
 #[derive(Clone)]
 pub struct Tekken {
     inner: Arc<Inner>,
@@ -123,7 +219,7 @@ pub struct Tekken {
 
 impl std::fmt::Debug for Tekken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tekken").field("n_regular", &self.inner.tab.n_regular()).field("n_special", &self.inner.n_special).finish()
+        f.debug_struct("Tekken").field("n_regular", &self.inner.tab.n_regular()).field("n_special", &self.inner.tab.n_special()).finish()
     }
 }
 
@@ -140,19 +236,16 @@ impl Tekken {
             }
         }
         let specials = tab.specials.iter().map(|s| (s.text.clone(), s.id)).collect();
-        let n_special = tab.n_special();
-        let split = (tab.pattern == TEKKEN_PATTERN).then(TekkenSplit::new);
-        Ok(Tekken { inner: Arc::new(Inner { tab, n_special, ranks, regex, split, specials }) })
+        let texts = tab.specials.iter().filter(|s| s.is_text).map(|s| (s.id, s.text.clone())).collect();
+        Ok(Tekken { inner: Arc::new(Inner { first: tab.first_regular(), split: Split::of(&tab.pattern), tab, ranks, regex, specials, texts }) })
     }
 
     /// The same tokenizer with the pattern given to the regex engine, as tiktoken does.
     #[cfg(test)]
     fn through_the_regex_engine(&self) -> Tekken {
-        let i = &*self.inner;
-        let regex = fancy_regex::Regex::new(&i.tab.pattern).unwrap();
-        Tekken {
-            inner: Arc::new(Inner { tab: i.tab.clone(), n_special: i.n_special, ranks: i.ranks.clone(), regex, split: None, specials: i.specials.clone() }),
-        }
+        let mut t = Tekken::from_toktab(self.inner.tab.clone()).unwrap();
+        Arc::get_mut(&mut t.inner).unwrap().split = None;
+        t
     }
 
     /// The tokenizer of an artifact (`META_TOKTAB`).
@@ -174,42 +267,13 @@ impl Tekken {
     }
 
     fn bpe_small(&self, piece: &[u8], out: &mut Vec<TokenId>) {
-        let inner = &*self.inner;
-        if let Some(&r) = inner.ranks.get(piece) {
-            out.push(r + inner.n_special);
+        let Inner { ranks, first, .. } = &*self.inner;
+        if let Some(&r) = ranks.get(piece) {
+            out.push(first + r);
             return;
         }
-        // tiktoken `_byte_pair_merge`: boundaries with the rank of the pair starting at each.
-        let rank_of = |b: &[usize], i: usize| -> u32 {
-            if i + 2 < b.len() {
-                inner.ranks.get(&piece[b[i]..b[i + 2]]).copied().unwrap_or(u32::MAX)
-            } else {
-                u32::MAX
-            }
-        };
-        let mut bounds: Vec<usize> = (0..=piece.len()).collect();
-        let mut pr: Vec<u32> = (0..bounds.len()).map(|i| rank_of(&bounds, i)).collect();
-        loop {
-            let (mut best, mut bi) = (u32::MAX, usize::MAX);
-            for (i, &r) in pr.iter().enumerate().take(bounds.len().saturating_sub(2)) {
-                if r < best {
-                    best = r;
-                    bi = i;
-                }
-            }
-            if best == u32::MAX {
-                break;
-            }
-            bounds.remove(bi + 1);
-            pr.remove(bi + 1);
-            pr[bi] = rank_of(&bounds, bi);
-            if bi > 0 {
-                pr[bi - 1] = rank_of(&bounds, bi - 1);
-            }
-        }
-        for w in bounds.windows(2) {
-            out.push(inner.ranks[&piece[w[0]..w[1]]] + inner.n_special);
-        }
+        let bounds = merge(piece, |b| ranks.get(b).copied(), 1);
+        out.extend(bounds.windows(2).map(|w| first + ranks[&piece[w[0]..w[1]]]));
     }
 
     /// The merges of [`Tekken::bpe_small`] in the same order, for a long piece: the lowest-ranked pair
@@ -258,20 +322,20 @@ impl Tekken {
         let mut s = 0;
         while s < n {
             let end = next[s] as usize;
-            out.push(ranks[&piece[s..end]] + self.inner.n_special);
+            out.push(self.inner.first + ranks[&piece[s..end]]);
             s = end;
         }
     }
 
-    /// A run of numerals under [`TEKKEN_PATTERN`]: `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))` takes as
-    /// many numerals, at most three, as leave a multiple of three before the end of the run. A run
-    /// of `count` is therefore cut into `(count − 1) mod 3 + 1` of them, then threes, and
-    /// `\p{N}{1,2}` never gets to match.
-    fn numerals(&self, run: &str, out: &mut Vec<TokenId>) {
+    /// A run of numerals, cut in groups by the pattern's rule and merged group by group.
+    fn numerals(&self, run: &str, rule: Numerals, out: &mut Vec<TokenId>) {
         let mut left = run.chars().count();
         let mut rest = run;
         while left > 0 {
-            let take = (left - 1) % 3 + 1;
+            let take = match rule {
+                Numerals::ThreesFromTheEnd => (left - 1) % 3 + 1,
+                Numerals::FromTheStart(n) => n.min(left),
+            };
             let cut = rest.char_indices().nth(take).map_or(rest.len(), |(at, _)| at);
             self.bpe(&rest.as_bytes()[..cut], out);
             rest = &rest[cut..];
@@ -287,11 +351,7 @@ struct TekkenDecoder {
 
 impl StreamDecoder for TekkenDecoder {
     fn push(&mut self, id: TokenId) -> String {
-        if id < self.inner.n_special || id >= self.inner.n_special + self.inner.tab.n_regular() {
-            return String::new();
-        }
-        let bytes = self.inner.tab.token(id - self.inner.n_special).to_vec();
-        self.acc.push_bytes(&bytes)
+        self.inner.bytes(id).map_or_else(String::new, |bytes| self.acc.push_bytes(bytes))
     }
     fn finish(&mut self) -> String {
         self.acc.finish()
@@ -310,7 +370,7 @@ impl Tokenizer for Tekken {
                         pos += end;
                     }
                     Piece::Numerals(end) => {
-                        self.numerals(&rest[..end], out);
+                        self.numerals(&rest[..end], split.numerals, out);
                         pos += end;
                     }
                 }
@@ -344,25 +404,22 @@ impl Tokenizer for Tekken {
     }
 
     fn is_special(&self, id: TokenId) -> bool {
-        id < self.inner.n_special
+        self.inner.bytes(id).is_none()
     }
 
     fn vocab_size(&self) -> u32 {
-        self.inner.n_special + self.inner.tab.n_regular()
+        self.inner.tab.vocab_size()
     }
 
     fn token_bytes(&self, id: TokenId) -> Vec<u8> {
-        if self.is_special(id) || id >= self.vocab_size() {
-            return Vec::new();
-        }
-        self.inner.tab.token(id - self.inner.n_special).to_vec()
+        self.inner.bytes(id).unwrap_or_default().to_vec()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toktab::Special;
+    use crate::toktab::{IdLayout, Special};
 
     /// 256 byte tokens then the merges "ab" (256), "bc" (257), "abc" (258), "cd" (259); 2 specials.
     fn tiny() -> Tekken {
@@ -378,8 +435,10 @@ mod tests {
         for t in [b"ab".as_slice(), b"bc", b"abc", b"cd"] {
             push(t);
         }
-        let specials = vec![Special { id: 0, is_control: true, text: "<unk>".into() }, Special { id: 1, is_control: true, text: "<s>".into() }];
-        Tekken::from_toktab(TokTab { offsets, bytes, specials, pattern: r"[a-z]+|\s+(?!\S)|\s+|[^a-z\s]+".into() }).unwrap()
+        let special = |id, text: &str| Special { id, is_control: true, is_text: false, text: text.into() };
+        let pattern = r"[a-z]+|\s+(?!\S)|\s+|[^a-z\s]+".into();
+        Tekken::from_toktab(TokTab { layout: IdLayout::SpecialsFirst, offsets, bytes, specials: vec![special(0, "<unk>"), special(1, "<s>")], pattern })
+            .unwrap()
     }
 
     fn enc(t: &Tekken, s: &str) -> Vec<u32> {
@@ -453,29 +512,30 @@ mod tests {
         assert!(back == piece, "the ids decode to the piece");
     }
 
+    /// The same vocabulary behind each of the known patterns.
+    fn known() -> [Tekken; 3] {
+        let tab = mini().toktab().clone();
+        [TEKKEN_PATTERN, MUSE_GLIMMER_PATTERN, QWEN4_PATTERN].map(|p| Tekken::from_toktab(TokTab { pattern: p.into(), ..tab.clone() }).unwrap())
+    }
+
     #[test]
-    fn tekkens_pattern_is_recognised() {
+    fn a_known_pattern_is_recognised() {
         assert!(mini().inner.split.is_some(), "tekken_mini.json carries the model's pattern");
         assert!(tiny().inner.split.is_none(), "another pattern goes to the regex engine");
         assert!(mini().through_the_regex_engine().inner.split.is_none());
-        // The automaton's alternatives are the pattern's, minus the four that look ahead or cannot match.
-        let alternatives: Vec<&str> = TEKKEN_PATTERN.split('|').collect();
-        assert_eq!(alternatives.len(), 8);
-        assert_eq!(PLAIN_ALTERNATIVES, format!(r"\A(?:{}|{}|{}|{})", alternatives[0], alternatives[1], alternatives[4], alternatives[5]));
-        assert_eq!(&alternatives[2..4], [r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))", r"\p{N}{1,2}"]);
-        assert_eq!(&alternatives[6..], [r"\s+(?!\S)", r"\s+"]);
+        let rules = known().map(|t| t.inner.split.as_ref().map(|s| s.numerals));
+        assert_eq!(rules, [Some(Numerals::ThreesFromTheEnd), Some(Numerals::FromTheStart(3)), Some(Numerals::FromTheStart(1))]);
     }
 
-    /// Characters of every kind the pattern tells apart, several of each.
-    const KINDS: [&str; 56] = [
+    /// Characters of every kind the patterns tell apart, several of each, and the letters of the
+    /// contractions, for which `ſ` is an `s`.
+    const KINDS: [&str; 67] = [
         "a", "b", "z", "é", "ß", "A", "B", "Z", "É", "Σ", "ǅ", "ʰ", "ˑ", "中", "文", "あ", "ا", "\u{301}", "\u{308}", "\u{94d}", "0", "1", "7", "9", "٣", "²",
         "Ⅷ", "５", "𝟙", "½", " ", " ", " ", "\t", "\n", "\r", "\u{a0}", "\u{2028}", "\u{3000}", "\u{b}", ".", ",", "!", "-", "/", "'", "\"", "(", "_", "€",
-        "😀", "\u{200d}", "\u{0}", "\u{7f}", "\u{feff}", "\u{ad}",
+        "😀", "\u{200d}", "\u{0}", "\u{7f}", "\u{feff}", "\u{ad}", "'s", "'S", "'ſ", "'t", "'RE", "'v", "'ll", "l", "e", "d", "'m",
     ];
 
-    #[test]
-    fn the_split_is_the_regex_engines() {
-        let t = mini();
+    fn split_is_the_regex_engines(t: &Tekken) {
         let engine = t.through_the_regex_engine();
         let mut rng = Lcg(3);
         let mut pieces = 0;
@@ -483,7 +543,7 @@ mod tests {
             // Short texts try every neighbourhood of two or three kinds; longer ones, runs.
             let len = if round % 3 == 0 { 1 + rng.below(4) } else { 1 + rng.below(40) };
             let text = rng.text(&KINDS, len);
-            let (ours, theirs) = (enc(&t, &text), enc(&engine, &text));
+            let (ours, theirs) = (enc(t, &text), enc(&engine, &text));
             assert_eq!(ours, theirs, "{text:?}");
             pieces += ours.len();
         }
@@ -492,26 +552,43 @@ mod tests {
         for a in KINDS {
             for b in KINDS {
                 for text in [format!("{a}{b}"), format!("{a}{a}{b}"), format!("{a}{b}{b}{b}{b}{a}"), format!("x{a}{b}"), format!("{a}{b} y")] {
-                    assert_eq!(enc(&t, &text), enc(&engine, &text), "{text:?}");
+                    assert_eq!(enc(t, &text), enc(&engine, &text), "{text:?}");
                 }
             }
         }
     }
 
     #[test]
+    fn tekkens_split_is_the_regex_engines() {
+        split_is_the_regex_engines(&known()[0]);
+    }
+
+    #[test]
+    fn muse_glimmers_split_is_the_regex_engines() {
+        split_is_the_regex_engines(&known()[1]);
+    }
+
+    #[test]
+    fn qwen4s_split_is_the_regex_engines() {
+        split_is_the_regex_engines(&known()[2]);
+    }
+
+    #[test]
     fn numeral_runs_are_cut_as_the_pattern_cuts_them() {
-        let t = mini();
-        let engine = t.through_the_regex_engine();
-        // Run lengths around the multiples of three, alone and between other things.
-        for len in 0..=40 {
-            for (before, after) in [("", ""), ("a", "b"), (" ", " "), ("x ", ".5"), ("-", "\n"), ("é", "中"), ("1,", ",1")] {
-                let text = format!("{before}{}{after}", "7".repeat(len));
-                assert_eq!(enc(&t, &text), enc(&engine, &text), "{text:?}");
+        for t in known() {
+            let engine = t.through_the_regex_engine();
+            // Run lengths around the multiples of three, alone and between other things.
+            for len in 0..=40 {
+                for (before, after) in [("", ""), ("a", "b"), (" ", " "), ("x ", ".5"), ("-", "\n"), ("é", "中"), ("1,", ",1")] {
+                    let text = format!("{before}{}{after}", "7".repeat(len));
+                    assert_eq!(enc(&t, &text), enc(&engine, &text), "{text:?}");
+                }
             }
+            let run = "0123456789٣²Ⅷ５".repeat(150);
+            assert!(enc(&t, &run) == enc(&engine, &run), "a run of 2,100 numerals of several scripts");
         }
-        let run = "0123456789٣²Ⅷ５".repeat(150);
-        assert!(enc(&t, &run) == enc(&engine, &run), "a run of 2,100 numerals of several scripts");
-        // A long run costs what its length says; the pattern's look-ahead would make this minutes.
+        // A long run costs what its length says; the look-ahead of Tekken's pattern would make this minutes.
+        let t = mini();
         let digits = "1234567890".repeat(30_000);
         let started = std::time::Instant::now();
         let ids = enc(&t, &digits);
@@ -522,7 +599,11 @@ mod tests {
 
     #[test]
     fn runs_beyond_the_regex_engines_reach_are_split_all_the_same() {
-        let t = mini();
+        // What the three patterns say about blanks and runs of one kind is the same.
+        std::thread::scope(|s| known().into_iter().for_each(|t| drop(s.spawn(move || long_runs(&t)))));
+    }
+
+    fn long_runs(t: &Tekken) {
         let engine = t.through_the_regex_engine();
         let piece = |s: &str| {
             let mut ids = Vec::new();
@@ -532,25 +613,25 @@ mod tests {
         const BEYOND: usize = 1_000_100;
         // What `\s+(?!\S)` matches before a word: the run without its last space, which goes with the word.
         let spaces_then_word = |run: usize| format!("x{}y z", " ".repeat(run));
-        let expected = |run: usize| [enc(&t, "x"), piece(&" ".repeat(run - 1)), enc(&t, " y z")].concat();
+        let expected = |run: usize| [enc(t, "x"), piece(&" ".repeat(run - 1)), enc(t, " y z")].concat();
         // Within the engine's reach, that is what the engine does, and what we do...
         let within = spaces_then_word(900_000);
-        assert!(enc(&engine, &within) == expected(900_000) && enc(&t, &within) == expected(900_000));
+        assert!(enc(&engine, &within) == expected(900_000) && enc(t, &within) == expected(900_000));
         // ...and beyond it, where the engine gives up (tiktoken: "Regex error while tokenizing"), the same holds.
         let beyond = spaces_then_word(BEYOND);
         assert!(engine.inner.regex.find_from_pos(&beyond, 1).is_err(), "the engine gives up on this run");
-        assert!(enc(&t, &beyond) == expected(BEYOND));
+        assert!(enc(t, &beyond) == expected(BEYOND));
         // At the end of the text the whole run is one piece.
-        assert!(enc(&t, &format!("x{}", "\t".repeat(BEYOND))) == [enc(&t, "x"), piece(&"\t".repeat(BEYOND))].concat());
+        assert!(enc(t, &format!("x{}", "\t".repeat(BEYOND))) == [enc(t, "x"), piece(&"\t".repeat(BEYOND))].concat());
         // A line end takes the whitespace before it; the run after it is split as above.
         let around_a_line_end = format!("x \n{}y", " ".repeat(BEYOND));
-        assert!(enc(&t, &around_a_line_end) == [enc(&t, "x"), piece(" \n"), piece(&" ".repeat(BEYOND - 1)), enc(&t, " y")].concat());
+        assert!(enc(t, &around_a_line_end) == [enc(t, "x"), piece(" \n"), piece(&" ".repeat(BEYOND - 1)), enc(t, " y")].concat());
         let before_a_line_end = format!("x{}\ny", " ".repeat(BEYOND));
-        assert!(enc(&t, &before_a_line_end) == [enc(&t, "x"), piece(&format!("{}\n", " ".repeat(BEYOND))), enc(&t, "y")].concat());
+        assert!(enc(t, &before_a_line_end) == [enc(t, "x"), piece(&format!("{}\n", " ".repeat(BEYOND))), enc(t, "y")].concat());
         // Words, punctuation and line ends longer than the engine's stack are single pieces, as for tiktoken.
         for unit in ["a", "Q", "中", "!", "\n"] {
             let run = unit.repeat(BEYOND);
-            assert!(enc(&t, &format!("{run} end")) == [piece(&run), enc(&t, " end")].concat(), "a run of {unit:?}");
+            assert!(enc(t, &format!("{run} end")) == [piece(&run), enc(t, " end")].concat(), "a run of {unit:?}");
         }
     }
 

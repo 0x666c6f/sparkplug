@@ -41,20 +41,24 @@ impl Manifest {
 }
 
 /// The live index as `Put`s that replay into it: KV strips parents first, then GDP checkpoints.
+///
+/// Opening a store waits for this, and so does a lookup while the writer holds the index: what the
+/// order goes by is copied out first, because a comparison that follows two references costs more
+/// than all the rest.
 pub(crate) fn snapshot_ops(index: &Index) -> Vec<Op> {
-    let mut nodes: Vec<_> = index.nodes().collect();
-    nodes.sort_by_key(|(k, n)| (n.position, **k));
+    let mut nodes: Vec<_> = index.nodes().map(|(k, n)| (n.position, *k, n)).collect();
+    nodes.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut ops = Vec::with_capacity((index.strips() + index.checkpoints()) as usize);
-    for (key, n) in &nodes {
+    for &(_, key, n) in &nodes {
         if let Some(r) = n.kv {
-            ops.push(Op::Put { kind: Kind::Kv, key: **key, parent: n.parent, position: n.position, seq: r.seq, loc: r.loc, payload_bytes: 0, tick: 0 });
+            ops.push(Op::Put { kind: Kind::Kv, key, parent: n.parent, position: n.position, seq: r.seq, loc: r.loc, payload_bytes: 0, tick: 0 });
         }
     }
-    for (key, n) in &nodes {
+    for &(_, key, n) in &nodes {
         if let Some(c) = n.ckpt {
             ops.push(Op::Put {
                 kind: Kind::Checkpoint,
-                key: **key,
+                key,
                 parent: n.parent,
                 position: n.position,
                 seq: c.rec.seq,
@@ -84,23 +88,23 @@ pub(crate) fn write_generation(
     first_txn: u64,
     next_seq: u64,
     next_segment: u32,
-    mut ops: Vec<Op>,
+    ops: Vec<Op>,
 ) -> io::Result<Manifest> {
-    // The payload length is implied by the kind and the namespace; store it for a reader without either.
-    for op in &mut ops {
-        if let Op::Put { kind, payload_bytes, .. } = op {
-            *payload_bytes = layout.payload_bytes(*kind);
-        }
-    }
     let frames = ops.len().div_ceil(SNAPSHOT_FRAME_OPS);
     let header = ManifestHeader { generation, namespace, layout, snapshot_frames: frames as u32, first_txn };
-    let mut buf = header.encode().to_vec();
-    let mut rest = ops;
+    let mut buf = Vec::with_capacity(snapshot_bytes(ops.len() as u64) as usize);
+    buf.extend_from_slice(&header.encode());
+    // The payload length is implied by the kind and the namespace; store it for a reader without either.
+    let mut ops = ops.into_iter().map(|mut op| {
+        if let Op::Put { kind, payload_bytes, .. } = &mut op {
+            *payload_bytes = layout.payload_bytes(*kind);
+        }
+        op
+    });
     let mut txn = first_txn;
-    while !rest.is_empty() {
-        let tail = rest.split_off(rest.len().min(SNAPSHOT_FRAME_OPS));
-        Frame { txn, next_seq, next_segment, ops: rest }.encode(&mut buf);
-        rest = tail;
+    for _ in 0..frames {
+        let ops = ops.by_ref().take(SNAPSHOT_FRAME_OPS).collect();
+        Frame { txn, next_seq, next_segment, ops }.encode(&mut buf);
         txn += 1;
     }
     let name = manifest_file_name(generation);
@@ -282,12 +286,13 @@ mod tests {
     fn a_large_snapshot_is_split_into_frames_with_consecutive_numbers() {
         let (vfs, _sim, dir) = setup();
         let ops: Vec<Op> = (0..10_000u64).map(|i| Op::Touch { key: key((i % 251) as u8), tick: i }).collect();
-        let m = write_generation(&vfs, &dir, key(0), layout(), 1, 100, 1, 1, ops).unwrap();
+        let m = write_generation(&vfs, &dir, key(0), layout(), 1, 100, 1, 1, ops.clone()).unwrap();
         assert_eq!(m.next_txn, 103);
         let r = replay(&read_all(&vfs, &dir.join(manifest_file_name(1))).unwrap()).unwrap();
         assert!(r.complete);
         assert_eq!(r.frames.iter().map(|f| f.ops.len()).collect::<Vec<_>>(), vec![4096, 4096, 1808]);
         assert_eq!(r.frames.iter().map(|f| f.txn).collect::<Vec<_>>(), vec![100, 101, 102]);
+        assert_eq!(r.frames.into_iter().flat_map(|f| f.ops).collect::<Vec<_>>(), ops, "every operation, in order");
     }
 
     #[test]

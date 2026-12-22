@@ -4,6 +4,7 @@
 //! Every pointer field is a device address stored as `u64` (`Dev`), so the structs are plain old
 //! data on every 64-bit host and `Send`. Sizes and field offsets are asserted at compile time below
 //! and checked against the C header by `sparkplug-cuda`'s ABI test.
+use crate::backend_v3::{V3Call, V3Op};
 use crate::error::BackendError;
 use crate::geometry::GdpGeom;
 use crate::weights::HostRegion;
@@ -33,14 +34,20 @@ pub const SPK_ADVISE_READ_MOSTLY: u32 = 1;
 
 /// Largest `--max-concurrency`.
 pub const SPK_MAX_BATCH: u32 = 16;
-/// The most entries (decoding slots) one step program runs. A program of B entries runs B · E
-/// rows, E per entry, entry by entry. The families that touch only rows (K02–K04, K06–K08) see a
+/// The most entries (decoding slots) one step program runs on the device (a backend says what it
+/// takes: `DeviceCaps::step_entries`). A program of B entries runs B · E rows, E per entry, entry
+/// by entry. The families that touch only rows (K02–K04, K06–K08) see a
 /// longer window. The others take `entry_rows` = E: row r is row `r % E` of the window of entry
 /// `r / E`, whose control block and slot record are elements `r / E` of the arrays at `ctl` and
 /// `slot`. `entry_rows` = 0 — a program of one entry — is every row of the one block and record.
 pub const SPK_MAX_ENTRIES: u32 = 8;
-/// MTP runs (K > 0) only while the batch has at most this many slots; above it K = 0.
-pub const SPK_MTP_MAX_BATCH: u32 = 2;
+/// The most rows of one step program, all entries' windows together: what the kernels of a batch
+/// stage. Eight entries of three rows, or three of eight (`engine::plan_steps` keeps to it, or to
+/// what another backend says: [`Backend::max_program_rows`]).
+pub const SPK_STEP_ROWS: u32 = 24;
+/// The most entries of a step program that drafts at the requests' K. In a larger one the rows of a
+/// second draft cost more than its tokens bring (ADR-003), and every entry gets one draft.
+pub const SPK_FULL_K_ENTRIES: u32 = 3;
 /// Size of the pinned host staging buffer for zero-jitter token / output readback.
 pub const SPK_STAGING_BYTES: u64 = 16 << 20;
 
@@ -67,6 +74,11 @@ pub const SPK_EPI_WHT64_HALF: u32 = 3;
 pub const SPK_EPI_F32: u32 = 4;
 /// M0 addition: store FP16 without rotation (the latent input of the MXFP4 experts, K08).
 pub const SPK_EPI_HALF: u32 = 5;
+/// Dense GQA addition, reference backend only (the CUDA K03 refuses an epilogue it does not know):
+/// the up projection of a SwiGLU MLP times the SiLU of its gate, `y[r] = silu(add[r]) ⊙ (W · x[r])`,
+/// stored BF16. `add` holds the BF16 gate rows (`N` values per row); the SiLU is taken in f32 of
+/// the BF16 gate and the product is rounded once.
+pub const SPK_EPI_SWIGLU_BF16: u32 = 6;
 
 pub const SPK_DSA_APPEND: u32 = 1;
 pub const SPK_DSA_TOPK: u32 = 2;
@@ -409,7 +421,7 @@ pub struct SpkBatchView {
     pub batch_size: u32,
     /// B of the captured graph that runs the step: 1, 2, 4 or 8 (B > 8 runs as several launches).
     pub graph_batch: u32,
-    /// K for every slot of the step: 0 when `batch_size > SPK_MTP_MAX_BATCH`.
+    /// K for every slot of the step: at most 1 when `batch_size > SPK_FULL_K_ENTRIES`.
     pub k_drafts: u32,
     pub flags: u32,
     pub slot_ids: [u32; 16],
@@ -787,6 +799,110 @@ pub struct SpkSampleArgs {
     /// has rows for (`k_drafts + 1 < rows`) verifies its own; the rows after them are padding,
     /// which a commit never reaches.
     pub entry_rows: u32,
+}
+
+/// K15 op: rotate the q and k heads of the window's rows (RoPE) in place and store each row's K
+/// and V in the slot's KV arena.
+pub const SPK_GQA_ROPE_APPEND: u32 = 1;
+/// K15 op: copy whole KV rows of the window — every layer of the packed row — from `moves[i].0`
+/// to `moves[i].1` (window rows, relative to row 0), in order: the accepted path of a tree.
+pub const SPK_GQA_KV_MOVE: u32 = 2;
+/// The parent of the root row of a draft tree (`tree[0]`).
+pub const SPK_TREE_ROOT: u32 = u32::MAX;
+/// The most rows of a speculation window: two activation operands of 8 rows (ADR-011).
+pub const SPK_MAX_WINDOW_ROWS: u32 = 16;
+
+/// Bytes of one position of a dense GQA KV arena: every layer's K then V, BF16, side by side.
+pub const fn gqa_kv_row_bytes(layers: u32, kv_heads: u32, head_dim: u32) -> u32 {
+    layers * 2 * kv_heads * head_dim * 2
+}
+
+/// K15 `gqa_kv` arguments (the dense GQA architecture; reference backend only, not in the C
+/// header — [`Backend::launch_dense`]).
+///
+/// The KV arena of the slot is one region (`kv_rows[0]`) of `capacity_tokens` rows of
+/// [`gqa_kv_row_bytes`]: layer `l`'s K at `l · 4 · kv_heads · head_dim` bytes into the row, its V
+/// `2 · kv_heads · head_dim` bytes later. Window row `r` is stored at row `base + r` of the arena,
+/// `base` being the position of row 0; its RoPE position is `base + depth(r)` — `base + r` in a
+/// chain.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkGqaKvArgs {
+    /// BF16 `[rows, (q_heads + 2 · kv_heads) · head_dim]`: q heads, k heads, v heads per row.
+    pub qkv: Dev,
+    /// f32 `[head_dim / 2]`: the RoPE inverse frequencies.
+    pub inv_freq: Dev,
+    /// u32 `[rows]`: the parent row of each row of a draft tree (`tree[0] == SPK_TREE_ROOT`, every
+    /// other parent an earlier row). NULL: a chain, row `r`'s parent is `r − 1`.
+    pub tree: Dev,
+    /// u32 `[n_moves, 2]`: `(from, to)` window rows of `SPK_GQA_KV_MOVE`.
+    pub moves: Dev,
+    pub ctl: Dev,
+    pub slot: Dev,
+    /// Position of row 0 (`from_ctl == 0`); with `from_ctl != 0`, an offset to `ctl->position`.
+    pub start_position: u64,
+    pub ops: u32,
+    pub rows: u32,
+    pub from_ctl: u32,
+    /// This launch's layer, and the layers of the packed KV row.
+    pub layer: u32,
+    pub layers: u32,
+    pub q_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub n_moves: u32,
+    pub reserved: u32,
+}
+
+/// K16 `gqa_attend` arguments: causal grouped-query attention of the window's rows over the
+/// committed positions `[0, base)` and the window rows each row sees (itself and its ancestors;
+/// in a chain, the rows before it). Scale `1 / sqrt(head_dim)`, softmax in f32, BF16 out; q head
+/// `h` reads KV head `h / (q_heads / kv_heads)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpkGqaAttendArgs {
+    /// BF16 `[rows, (q_heads + 2 · kv_heads) · head_dim]`: the rotated queries K15 left.
+    pub qkv: Dev,
+    /// BF16 `[rows, q_heads · head_dim]`.
+    pub out: Dev,
+    /// As [`SpkGqaKvArgs::tree`].
+    pub tree: Dev,
+    pub ctl: Dev,
+    pub slot: Dev,
+    pub start_position: u64,
+    pub rows: u32,
+    pub from_ctl: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub q_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub reserved: u32,
+}
+
+/// One call of the dense GQA kernel families, which only the reference backend has
+/// ([`Backend::launch_dense`]). They are outside [`KernelCall`] so that the 14 families of the C
+/// ABI, and every backend that matches on them, are untouched.
+#[derive(Debug, Clone, Copy)]
+pub enum DenseCall<'a> {
+    GqaKv(&'a SpkGqaKvArgs),
+    GqaAttend(&'a SpkGqaAttendArgs),
+}
+
+impl DenseCall<'_> {
+    /// The kernel family id: K15 or K16.
+    pub fn family(&self) -> &'static str {
+        match self {
+            DenseCall::GqaKv(_) => "K15",
+            DenseCall::GqaAttend(_) => "K16",
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            DenseCall::GqaKv(_) => "gqa_kv",
+            DenseCall::GqaAttend(_) => "gqa_attend",
+        }
+    }
 }
 
 /// `(struct name, size, [(field, offset)])` for every C struct.
@@ -1282,8 +1398,9 @@ pub struct DeviceCaps {
     pub mtp_drafter: bool,
     /// K13 screens with the Q2 head and rescores its candidates (`SPK_HEAD_SCREEN | SPK_HEAD_RESCORE`).
     pub head_screen: bool,
-    /// The most entries of a step program (`SPK_MAX_ENTRIES`): 1 on a backend whose kernels take
-    /// one control block, which then runs one program per decoding slot.
+    /// The most entries of a step program: `SPK_MAX_ENTRIES` on the device, `SPK_MAX_BATCH` —
+    /// every slot — on the reference, which computes each row on its own; 1 on a backend whose
+    /// kernels take one control block, which then runs one program per decoding slot.
     pub step_entries: u32,
 }
 
@@ -1309,6 +1426,10 @@ pub fn stream_checksum(bytes: &[u8]) -> u64 {
     }
     x as u64 | (s as u64) << 32
 }
+
+/// Rows of one decode launch a backend is held to that does not say how many it computes exactly
+/// ([`Backend::max_window_rows`]): the sampled row and three drafts.
+pub const EXACT_WINDOW_ROWS: u32 = 4;
 
 /// Who executes kernel calls: the CUDA backend or the CPU reference backend.
 pub trait Backend: Send {
@@ -1381,6 +1502,61 @@ pub trait Backend: Send {
         let _ = (dst, src, bytes);
         Ok(None)
     }
+    /// The most rows the window of one entry may have for the kernels to compute, for each of them,
+    /// what a launch of that row alone computes. The engine keeps its windows within it, the MTP
+    /// drafter's and the host's: a longer window could fail on the device, or emit other tokens than
+    /// K = 0.
+    ///
+    /// A backend whose kernels are exact over more rows than the default says so; nothing else has
+    /// to change for longer windows.
+    fn max_window_rows(&self) -> u32 {
+        EXACT_WINDOW_ROWS
+    }
+    /// CRC32C of the `bytes` bytes of backend memory at `dev`, 16-byte aligned, as a kernel reads
+    /// them: the loader holds its copies against the artifact's checksums. `None` when the backend
+    /// has no such kernel.
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        let _ = (dev, bytes);
+        Ok(None)
+    }
+    /// Whether [`Backend::launch_dense`] runs the dense GQA families K15 and K16.
+    fn has_dense_kernels(&self) -> bool {
+        false
+    }
+    /// One call of the dense GQA families (K15 `gqa_kv`, K16 `gqa_attend`): the attention of the
+    /// dense architecture, which the CUDA backend does not have yet. Recorded into a graph like a
+    /// [`Backend::launch`].
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!("{} {} (dense GQA) on {}", call.family(), call.name(), self.caps().name)))
+    }
+    /// The most rows of a step program, over the windows of all its entries, that the kernels take
+    /// and compute exactly. All windows of a program have as many rows, so this bounds their drafts
+    /// in a program of several entries: K ≤ `max_program_rows() ÷ entries − 1`.
+    ///
+    /// The default is the device's ([`SPK_STEP_ROWS`]).
+    fn max_program_rows(&self) -> u32 {
+        SPK_STEP_ROWS
+    }
+    /// Whether [`Backend::launch_tree`] runs the launches of a draft tree's step.
+    fn has_tree_kernels(&self) -> bool {
+        false
+    }
+    /// One launch of a draft tree's step that is not a chain's ([`crate::tree`]). Recorded into a
+    /// graph like a [`Backend::launch`].
+    fn launch_tree(&mut self, call: &crate::tree::TreeCall<'_>) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!("{} {} (draft trees) on {}", call.family(), call.name(), self.caps().name)))
+    }
+    /// Whether [`Backend::launch_v3`] runs `op`: a device can gain the operations of
+    /// [`crate::backend_v3`] one at a time.
+    fn supports_v3(&self, op: V3Op) -> bool {
+        let _ = op;
+        false
+    }
+    /// One launch of an operation that Qwen4 MoE or Muse-Glimmer need beyond K01 to K16. Recorded into
+    /// a graph like a [`Backend::launch`].
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!("{} on {}", call.op(), self.caps().name)))
+    }
 }
 
 #[cfg(test)]
@@ -1425,7 +1601,7 @@ mod tests {
         assert_eq!(u64::from_le_bytes(b[96..104].try_into().unwrap()), 0x3000);
         assert_eq!(SpkBatchView::from_bytes(&b), v);
         assert_eq!(SPK_STAGING_BYTES, 16 * 1024 * 1024);
-        const { assert!(SPK_MTP_MAX_BATCH < SPK_MAX_BATCH) };
+        const { assert!(SPK_FULL_K_ENTRIES < SPK_MAX_ENTRIES && SPK_MAX_ENTRIES < SPK_MAX_BATCH) };
     }
 
     #[test]

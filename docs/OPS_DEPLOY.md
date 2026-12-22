@@ -7,13 +7,17 @@ it, and benchmarking it against the vLLM W25 v3 baseline with
 
 > **Status: written, not yet run on a GPU.**
 >
-> - The unit passes `systemd-analyze verify` (systemd 255). The readiness probe was tested against
->   prod-bench's mock server and against a server that reports `failed`.
-> - `sparkplug serve` itself has been tested on the reference backend only: no CUDA test and no GPU
->   benchmark has been run of it ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §4).
+> - The unit passes `systemd-analyze verify` (systemd 255).
+> - `cargo test -p sparkplug-cli --test deploy` reads the unit and the environment example as systemd
+>   does and runs the real binary with them, on the reference backend and a tiny model: the server
+>   starts, `sparkplug-wait-ready` sees it, SIGTERM drains it, and the restart rules match the exit
+>   codes. systemd itself has never run the unit.
+> - `sparkplug serve` has run on the GPU by hand ([M2_NOTES.md](M2_NOTES.md) §10), never as this service.
 > - The first deployment on a Spark is therefore also the first test of this document.
 > - Every number below is tagged with its source. This document makes no performance claim of its
 >   own.
+> - `sparkplug doctor` (§5) has run on a DGX Spark, but only as a build without CUDA. Its test of the
+>   CUDA driver has never been executed.
 
 ## 1. Prerequisites
 
@@ -77,7 +81,8 @@ dd if=/var/lib/sparkplug/nemochonk-nano.splug iflag=nocache count=0 status=none
 
 The next start reads the file from disk, and every start after that finds it in 2 MiB folios. Each
 start logs `artifact pages: X of Y GiB mapped with 2 MiB entries (FilePmdMapped)` and exports the
-gauge `sparkplug_weights_pmd_mapped_bytes`. X close to Y is the good state.
+gauge `sparkplug_weights_pmd_mapped_bytes`. X close to Y is the good state. Without a start,
+`sparkplug doctor` (§5) tells which state the file is in. Only the file's owner and root can see it.
 
 ## 4. Configure
 
@@ -85,8 +90,10 @@ The configuration lives in `/etc/sparkplug/sparkplug.env`, edited with `sudoedit
 documents every entry. In short:
 
 - **Variables.** Every flag of `sparkplug serve` has a `SPARKPLUG_*` variable (`sparkplug serve
-  --help`), and the artifact is `SPARKPLUG_MODEL`. Booleans take 1 or 0. One `KEY=VALUE` a line,
-  with no comment after a value.
+  --help`), and the artifact is `SPARKPLUG_MODEL`. Booleans take 1 or 0 (or true/false). One
+  `KEY=VALUE` a line, with no comment after a value. To unset a variable, comment its line out. An
+  empty value is an error. So is any other that would let the server start and then refuse every
+  request: it exits with 2 and names the flag before it reads the artifact.
 - **Defaults.** The unit sets `SPARKPLUG_HOST=127.0.0.1`, `SPARKPLUG_PORT=8000`, JSON logs,
   `SPARKPLUG_WARMUP=1` and a 30 s shutdown grace. The env file overrides any of them.
 - **Address.** There is no TLS. Keep `127.0.0.1` unless a TLS proxy or a trusted network is in
@@ -97,11 +104,46 @@ documents every entry. In short:
   `spark` as the baseline did), set
   `SPARKPLUG_EXTRA_ARGS="--served-model-name nemochonk-nano spark"`.
 - **Other flags.** Anything else goes in `SPARKPLUG_EXTRA_ARGS`, which is split on white space.
+- **A file of flags.** `SPARKPLUG_CONFIG=/etc/sparkplug/sparkplug.toml` adds a TOML file, which can
+  hold lists and comments, and which `sparkplug run` and `bench` can share (`--config`). The
+  [example](../deploy/systemd/sparkplug.toml.example) shows the syntax. A variable wins over the
+  file, whether `sparkplug.env` or the unit sets it: take the variables out of `sparkplug.env` that
+  the file is to set. `SPARKPLUG_HOST` and `SPARKPLUG_PORT` stay, because the readiness probe reads
+  them. The first line of the log says what the file sets and what a variable overrides. The server
+  reads the file itself, so the user `sparkplug` needs access to it:
+  `install -m 0644 deploy/systemd/sparkplug.toml.example /etc/sparkplug/sparkplug.toml`.
 
 Changes to the unit go in a drop-in (`systemctl edit sparkplug`), so that a reinstall of the unit
 file keeps them.
 
 ## 5. Run
+
+**Before the first start**, and whenever a start fails, ask `sparkplug doctor`. It takes the flags
+and variables of `serve` and says what would stop the server on this machine or slow it down. It
+loads no weights. Run it as the unit runs the server, with the same user, limits and variables:
+
+```sh
+systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=infinity \
+  -p EnvironmentFile=/etc/sparkplug/sparkplug.env /opt/sparkplug/bin/sparkplug doctor '$SPARKPLUG_EXTRA_ARGS'
+```
+
+| check | what it looks at |
+|---|---|
+| `driver` | the NVIDIA driver, its device nodes, and that CUDA starts |
+| `artifact` | the file opens, and its header and tables are intact; the weights are only checked with `--verify-payload` |
+| `page_cache` | how much of the weights is cached, and how much of that in 2 MiB folios (§3) |
+| `huge_pages` | the THP mode (§7) |
+| `memlock` | the locked-memory limit against what `--mlock` has to lock (§7) |
+| `memory` | the available memory against the weights, the slots, the prefix cache and the scratch space |
+| `ssd_cache` | with `--ssd-cache` only: that directory can be used. A cache that another server has open is not noticed |
+| `trace_out` | with `--trace-out` only: that file can be written |
+| `port` | the address is free |
+
+Every finding comes with one line of advice. The exit code is the one `serve` would end with (§6), or 0
+if it would start. `--json` prints the same for a program. While the service runs, the doctor finds
+its port taken and its memory in use.
+
+Then start the service:
 
 ```sh
 systemctl daemon-reload
@@ -121,13 +163,18 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 target/release/prod-bench needle --url http://127.0.0.1:8000 --gate   # three 32K prompts, gate G-A2
 ```
 
+To watch it, [deploy/observability](../deploy/observability/README.md) has a Prometheus scrape job, alert
+rules and a Grafana dashboard. `SPARKPLUG_OTLP_ENDPOINT` sends a trace of each request to an OpenTelemetry
+collector.
+
 ## 6. Lifecycle
 
 | event | what happens |
 |---|---|
-| start | The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server reports `failed` or 300 s (`TimeoutStartSec`) pass. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
-| stop | `systemctl stop` sends SIGTERM and the server drains: nothing new is admitted, the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30) and are then cancelled, connections get 2 s to close, and serve exits 0. `TimeoutStopSec=45` leaves room for that before systemd's SIGKILL. Raise it with the grace. |
+| start | The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server exits or reports `failed`, or if 300 s (`TimeoutStartSec`) pass. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
+| stop | `systemctl stop` sends SIGTERM and the server drains: new requests get 503 `shutting_down` and `/healthz` says `draining`, the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30) and are then cancelled, connections get 2 s to close, and serve exits 0. `TimeoutStopSec=45` leaves room for that before systemd's SIGKILL. Raise it with the grace. |
 | restart, config change | `systemctl restart sparkplug` drains, then starts. There is no reload. |
+| device fault | The server ends itself. The requests it had are answered with 500 `device_fault`, `/healthz` says `failed`, and the process exits 9: within 2 s or so, 10 s at most. systemd then restarts it as after a crash. A fault in the warm-up step ends the start the same way, before the port opens. |
 | crash | `Restart=on-failure` after 5 s, at most 3 starts in 5 minutes, then the unit stays failed. Clear it with `systemctl reset-failed sparkplug` once the cause is fixed. |
 | exit that a restart can't fix | No restart for exits 2, 3, 4, 5, 6, 7 (below). |
 
@@ -137,11 +184,11 @@ Exit codes ([API_AND_CLI.md](API_AND_CLI.md) §1.3):
 |---:|---|---|
 | 0 | stopped after a drain | |
 | 1 | unclassified failure | `journalctl -u sparkplug` |
-| 2 | usage: bad flag or value | the env file, `SPARKPLUG_EXTRA_ARGS` |
+| 2 | usage: bad flag or value | the env file, `SPARKPLUG_EXTRA_ARGS`, the file in `SPARKPLUG_CONFIG` |
 | 3 | invalid artifact: magic, version, checksum, truncation, architecture or recipe | `SPARKPLUG_MODEL`; reconvert with `--verify` |
 | 4 | device unsupported or CUDA initialisation failed | `nvidia-smi`, `ls -l /dev/nvidia*`, `sparkplug --version` says `cuda=on`; see §10 for the sandbox |
-| 5 | not enough memory for the configuration | another process on the unified memory, e.g. a vLLM still running (§8) |
-| 6 | I/O: the port is taken, or the artifact is unreadable | `ss -ltnp 'sport = :8000'`; the artifact is readable by `sparkplug` |
+| 5 | not enough memory for the configuration | another process on the unified memory, e.g. a vLLM still running (§8); `sparkplug doctor` (§5) names smaller values that fit |
+| 6 | I/O: the port is taken, or the artifact or the file in `SPARKPLUG_CONFIG` is unreadable | `ss -ltnp 'sport = :8000'`; `sparkplug` may read both files |
 | 7 | conversion source mismatch | (convert only) |
 | 9 | device fault while serving | journal, `dmesg` (Xid errors); the unit restarts |
 | 130 / 143 | a second SIGINT / SIGTERM during a drain | |
@@ -235,7 +282,8 @@ Check that the two sides are comparable before reading the numbers:
    differ, pin both sides with `--extra-body '{"top_p": 1.0, "min_p": 0.005}'`. Both servers accept
    these fields.
 4. **K.** The baseline ran MTP = 2 `[MEASURED: stage3-v3/evidence/serving.md]`. The report shows
-   sparkplug's `mtp_k`, and G-D1/G-D2 are judged only at K = 2.
+   sparkplug's `mtp_k`. G-D1 and G-D2 are judged at K = 2, or at the K the engine chooses where it
+   does (`mtp_k` is `"auto"` then).
 
 **Record keeping.** Keep the whole `$R` directory. The JSON files hold every stream's chunk
 timings, the full configuration and both servers' self-descriptions. Quote a number from it with
@@ -269,7 +317,8 @@ usual way.
 
 | symptom | check |
 |---|---|
-| the unit fails at once | `systemctl status sparkplug` shows the exit code (table in §6); the journal has the message |
+| the unit fails at once | `systemctl status sparkplug` shows the exit code (table in §6); the journal has the message; `sparkplug doctor` (§5) finds the common causes |
+| a setting of `sparkplug.toml` has no effect | a variable overrides it: the first line of the log names it (§4) |
 | `activating` for minutes, then a timeout | a cold disk or a slow first start: raise `TimeoutStartSec` and the probe's argument in a drop-in; the journal shows which stage is slow |
 | CUDA works from a shell, not under systemd | run it as the service user: `sudo -u sparkplug /opt/sparkplug/bin/sparkplug serve /var/lib/sparkplug/nemochonk-nano.splug --port 8001`. If that works, the sandbox is the cause: turn its options off one at a time in a drop-in (`NoNewPrivileges=no`, `ProtectKernelTunables=no`, …) |
 | `/dev/nvidia-uvm` is missing | the unit's `ExecStartPre` runs `nvidia-modprobe -u -c=0`; check that `/usr/bin/nvidia-modprobe` exists |

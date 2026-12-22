@@ -10,8 +10,14 @@ use super::Mem;
 use crate::backend::{SpkSampleArgs, CTL_SCREEN_OVERFLOW, SPK_SV_KEEP_MAX, SPK_SV_SAMPLE, SPK_SV_VERIFY};
 use crate::error::BackendError;
 use crate::sampler::{sample_bounded, verify_commit, SCREEN_MIN_P};
+use crate::tree::{verify_commit_tree, SpkTreeWindow};
 
 pub fn sample_verify(m: &mut Mem, a: &SpkSampleArgs) -> Result<(), BackendError> {
+    sample_verify_rows(m, a, None)
+}
+
+/// K14 over the rows of a chain, or of the draft tree `tree`.
+pub(super) fn sample_verify_rows(m: &mut Mem, a: &SpkSampleArgs, tree: Option<&SpkTreeWindow>) -> Result<(), BackendError> {
     let mut ctl = read_ctl(m, a.ctl)?;
     let rows = a.rows as usize;
     if rows == 0 || rows > 8 {
@@ -40,7 +46,8 @@ pub fn sample_verify(m: &mut Mem, a: &SpkSampleArgs) -> Result<(), BackendError>
             if cands.is_empty() {
                 return invalid("no candidates to sample from");
             }
-            let at = ctl.position + r as u64 + 1;
+            let depth = tree.map_or(r as u64, |t| t.depth[r] as u64);
+            let at = ctl.position + depth + 1;
             let (token, fits) = sample_bounded(cands.iter().copied(), &ctl, at, keep_max);
             if !fits {
                 ctl.flags_out |= CTL_SCREEN_OVERFLOW;
@@ -54,11 +61,15 @@ pub fn sample_verify(m: &mut Mem, a: &SpkSampleArgs) -> Result<(), BackendError>
     }
     if a.ops & SPK_SV_VERIFY != 0 {
         let sampled = m.u32s(a.sampled, rows)?;
-        // Fewer drafts than rows: the last rows pad the window to those of the program's others.
-        if ctl.k_drafts as usize + 1 > rows {
-            return invalid("verify needs a row for every draft");
+        let window = ctl.k_drafts as usize + 1;
+        match tree {
+            // Fewer drafts than rows: the last rows pad the window to those of the program's others.
+            None if window <= rows => verify_commit(&mut ctl, &sampled, a.ring_entries),
+            None => return invalid("verify needs a row for every draft"),
+            // A tree has a program of its own: each of its rows is the input or a draft.
+            Some(t) if window == rows => verify_commit_tree(&mut ctl, t, &sampled, a.ring_entries),
+            Some(_) => return invalid("verify over a draft tree needs rows = 1 + k_drafts"),
         }
-        verify_commit(&mut ctl, &sampled, a.ring_entries);
         write_ctl(m, a.ctl, &ctl)?;
     }
     Ok(())

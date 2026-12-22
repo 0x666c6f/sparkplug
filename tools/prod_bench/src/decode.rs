@@ -23,14 +23,28 @@
 //! has its chunks counted instead, and the pass says so. Every pass checks the protocol: each
 //! stream emitted exactly `max_tokens` tokens and finished on `length`, the prompt has the
 //! expected token count, and the prompt was served from the prefix cache when the server says.
-use std::collections::BTreeSet;
+//!
+//! **Batches.** Streams that share the bench prompt share its tokens, so they say little about a
+//! server with c users. With [`PromptSet::Suite`] stream i sends suite prompt i, as the study's own
+//! sweep did, at c4, c8 and c16. At temperature 0 every prompt first runs alone (one discarded pass,
+//! then the reference), and each stream of a batch is held against the text its prompt got alone:
+//! a server that hands one conversation the state of another is fast and wrong.
+//!
+//! **K.** A sweep can ask for several K ([`DecodeConfig::k`]): every setting then runs at each of
+//! them, interleaved like everything else. The prompts run alone at the first. Speculation changes no
+//! token at temperature 0, so that one reference holds for all of them.
+//!
+//! **Kinds of text.** With [`PromptSet::Kinds`] one stream decodes each of five kinds of text
+//! ([`prompts::KINDS`]), from a file copied with two edits to code that was never written.
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Barrier;
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
-use crate::openai::{self, Target};
-use crate::prompts;
+use crate::k::K;
+use crate::openai::{self, ServerKind, SpecCounters, Target};
+use crate::prompts::{self, KINDS};
 use crate::stats::{self, Dist};
 
 /// Which prompt each stream of a pass sends.
@@ -38,8 +52,10 @@ use crate::stats::{self, Dist};
 pub enum PromptSet {
     /// Every stream sends the same prompt: the bench prompt, or `--prompt-file`.
     Same,
-    /// Stream i sends suite prompt i mod 8: the study's historical sweep (`measure(c)`).
+    /// Stream i sends suite prompt i: up to c8 the study's historical sweep (`measure(c)`).
     Suite,
+    /// One stream, once for each kind of text of [`prompts::KINDS`].
+    Kinds,
 }
 
 impl PromptSet {
@@ -47,8 +63,37 @@ impl PromptSet {
         match self {
             PromptSet::Same => "same",
             PromptSet::Suite => "suite",
+            PromptSet::Kinds => "kinds",
         }
     }
+}
+
+/// What one stream sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    /// The first characters of the answer, given with the question.
+    pub start: Option<&'static str>,
+    /// Its index among the suite prompts, when it is one.
+    pub suite: Option<usize>,
+    /// The `usage.prompt_tokens` the server must report for it; `None` skips the check.
+    pub tokens: Option<u64>,
+}
+
+impl Prompt {
+    /// The fingerprint of all that is sent.
+    pub fn fingerprint(&self) -> String {
+        prompts::fingerprint(&format!("{}{}", self.text, self.start.unwrap_or_default()))
+    }
+}
+
+/// The `usage.prompt_tokens` every stream must report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectTokens {
+    /// What a suite prompt counts as on the study's server; another prompt is not checked.
+    Protocol,
+    Exactly(u64),
+    Unchecked,
 }
 
 #[derive(Debug, Clone)]
@@ -61,10 +106,11 @@ pub struct DecodeConfig {
     pub max_tokens: u64,
     pub ignore_eos: bool,
     pub prompts: PromptSet,
+    /// The K to measure, each in every setting. Empty: the server's own, whatever that is.
+    pub k: Vec<K>,
     /// `--prompt-file`: replaces the bench prompt for `PromptSet::Same`.
     pub prompt_text: Option<(String, String)>,
-    /// `usage.prompt_tokens` every stream must report; `None` skips the check.
-    pub expect_prompt_tokens: Option<u64>,
+    pub expect_tokens: ExpectTokens,
     pub extra_body: Map<String, Value>,
     /// Scrape `/metrics` around each pass (MTP acceptance, mode tag).
     pub scrape_metrics: bool,
@@ -82,19 +128,75 @@ impl DecodeConfig {
             max_tokens: 256,
             ignore_eos: true,
             prompts: PromptSet::Same,
+            k: vec![],
             prompt_text: None,
-            expect_prompt_tokens: Some(prompts::BENCH_PROMPT_TOKENS),
+            expect_tokens: ExpectTokens::Protocol,
             extra_body: Map::new(),
             scrape_metrics: true,
         }
     }
 
-    /// The prompt of stream `i`, and its index among the suite prompts when it is one.
-    fn prompt(&self, i: usize) -> (String, Option<usize>) {
-        match (&self.prompts, &self.prompt_text) {
-            (PromptSet::Same, Some((text, _))) => (text.clone(), None),
-            (PromptSet::Same, None) => (prompts::bench_prompt(), Some(prompts::BENCH_PROMPT_INDEX)),
-            (PromptSet::Suite, _) => (prompts::suite_prompt(i % prompts::TASKS.len()), Some(i % prompts::TASKS.len())),
+    /// The prompt of stream `i`, or of kind `i` of text.
+    fn prompt(&self, i: usize) -> Prompt {
+        let suite = |i: usize| (prompts::suite_prompt(i), None, Some(i), Some(prompts::SUITE_PROMPT_TOKENS[i]));
+        let (text, start, suite, protocol) = match (&self.prompts, &self.prompt_text) {
+            (PromptSet::Same, Some((text, _))) => (text.clone(), None, None, None),
+            (PromptSet::Same, None) => suite(prompts::BENCH_PROMPT_INDEX),
+            (PromptSet::Suite, _) => suite(i % prompts::SUITE_PROMPTS),
+            (PromptSet::Kinds, _) => (KINDS[i].prompt().into(), Some(KINDS[i].start), None, Some(KINDS[i].tokens)),
+        };
+        let tokens = match self.expect_tokens {
+            ExpectTokens::Protocol => protocol,
+            ExpectTokens::Exactly(n) => Some(n),
+            ExpectTokens::Unchecked => None,
+        };
+        Prompt { text, start, suite, tokens }
+    }
+
+    /// The K of the settings, in order; `None` asks for none.
+    fn axis(&self) -> Vec<Option<K>> {
+        if self.k.is_empty() {
+            vec![None]
+        } else {
+            self.k.iter().copied().map(Some).collect()
+        }
+    }
+
+    /// What a pass of the sweep measures, in its order.
+    fn settings(&self) -> Vec<Setting> {
+        let mut all = vec![];
+        for &temperature in &self.temperatures {
+            for k in self.axis() {
+                let key = |c: usize, of: &str| setting_key(c, temperature, of, k);
+                match self.prompts {
+                    PromptSet::Kinds => {
+                        all.extend(KINDS.iter().enumerate().map(|(i, kind)| Setting::new(key(1, kind.name), vec![self.prompt(i)], temperature, k)));
+                    }
+                    PromptSet::Same => {
+                        all.extend(self.concurrency.iter().map(|&c| Setting::new(key(c, ""), vec![self.prompt(0); c], temperature, k)));
+                    }
+                    PromptSet::Suite => {
+                        let own = |c: usize| (0..c).map(|i| self.prompt(i)).collect();
+                        all.extend(self.concurrency.iter().map(|&c| Setting::new(key(c, "suite"), own(c), temperature, k)));
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    /// The keys of what a pass of the sweep measures.
+    pub fn keys(&self) -> Vec<String> {
+        self.settings().into_iter().map(|s| s.key).collect()
+    }
+
+    /// How many suite prompts run alone first: those a batch at temperature 0 is held against.
+    fn solo_prompts(&self) -> usize {
+        let largest = self.concurrency.iter().copied().max().unwrap_or(0);
+        if self.prompts == PromptSet::Suite && self.temperatures.contains(&0.0) && largest > 1 {
+            largest.min(prompts::SUITE_PROMPTS)
+        } else {
+            0
         }
     }
 
@@ -102,17 +204,19 @@ impl DecodeConfig {
         match (&self.prompts, &self.prompt_text) {
             (PromptSet::Same, Some((_, source))) => source.clone(),
             (PromptSet::Same, None) => format!("builtin: W25 v3 bench prompt (suite prompt {})", prompts::BENCH_PROMPT_INDEX),
-            (PromptSet::Suite, _) => "builtin: W25 v3 suite prompts, stream i sends prompt i mod 8".into(),
+            (PromptSet::Suite, _) => "builtin: W25 v3 suite prompts, stream i sends prompt i".into(),
+            (PromptSet::Kinds, _) => "builtin: five kinds of text, one setting for each".into(),
         }
     }
 
     pub fn json(&self) -> Value {
-        let (text, _) = self.prompt(0);
+        let first = self.prompt(0);
         json!({
-            "concurrency": self.concurrency, "temperatures": self.temperatures, "warmup_passes": self.warmup_passes,
+            "concurrency": self.concurrency, "k": self.k.iter().map(|k| k.json()).collect::<Vec<_>>(),
+            "temperatures": self.temperatures, "warmup_passes": self.warmup_passes,
             "warm_passes": self.warm_passes, "seeds": self.seeds, "max_tokens": self.max_tokens, "ignore_eos": self.ignore_eos,
-            "prompts": self.prompts.name(), "prompt_source": self.prompt_source(), "prompt_blake3_16": prompts::fingerprint(&text),
-            "prompt_chars": text.chars().count(), "expect_prompt_tokens": self.expect_prompt_tokens, "extra_body": self.extra_body,
+            "prompts": self.prompts.name(), "prompt_source": self.prompt_source(), "prompt_blake3_16": first.fingerprint(),
+            "prompt_chars": first.text.chars().count(), "extra_body": self.extra_body,
             "scrape_metrics": self.scrape_metrics, "order": "interleaved",
         })
     }
@@ -130,14 +234,17 @@ pub struct Usage {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stream {
     pub index: usize,
+    /// The suite prompt it sent, if it was one, and the prompt tokens the server had to count.
     pub prompt: Option<usize>,
+    pub expect_prompt_tokens: Option<u64>,
     pub sent: f64,
     /// Arrival of every content-bearing chunk.
     pub chunks: Vec<f64>,
     pub end: f64,
     pub usage: Option<Usage>,
     pub finish_reason: Option<String>,
-    pub text_chars: usize,
+    pub reasoning: String,
+    pub content: String,
     pub error: Option<String>,
 }
 
@@ -160,19 +267,40 @@ impl Stream {
         (self.tokens() > 1 && last > first).then(|| (last - first) * 1e3 / (self.tokens() - 1) as f64)
     }
 
-    fn json(&self) -> Value {
+    /// What was generated: the reasoning, then the answer.
+    pub fn text(&self) -> String {
+        format!("{}{}", self.reasoning, self.content)
+    }
+
+    /// Where the text leaves the one its prompt got alone, among the `solo` texts.
+    fn leaves_solo_at(&self, solo: &Solo) -> Option<usize> {
+        leaves_at(solo.get(&self.prompt?)?, &self.text())
+    }
+
+    fn json(&self, solo: &Solo) -> Value {
         let u = self.usage.clone().unwrap_or_default();
         let round = |x: f64| (x * 1e6).round() / 1e6;
+        let (text, leaves) = (self.text(), self.leaves_solo_at(solo));
         json!({
             "stream": self.index, "prompt": self.prompt, "sent_s": round(self.sent), "first_s": self.chunks.first().map(|x| round(*x)),
             "last_s": self.chunks.last().map(|x| round(*x)), "end_s": round(self.end), "ttft_ms": self.ttft_ms(), "tpot_ms": self.tpot_ms(),
             "completion_tokens": u.completion_tokens, "prompt_tokens": u.prompt_tokens, "cached_tokens": u.cached_tokens,
             "usage_reported": self.usage.is_some(), "finish_reason": self.finish_reason, "content_chunks": self.chunks.len(),
-            "text_chars": self.text_chars, "error": self.error,
+            "text_chars": text.chars().count(), "text_blake3_16": prompts::fingerprint(&text), "error": self.error,
+            // The text itself only as the evidence of a stream that did not get what its prompt gets alone.
+            "leaves_solo_at": leaves, "text": leaves.map(|_| text),
             // Raw evidence: every chunk's arrival after the request was written, ms.
             "chunk_offsets_ms": self.chunks.iter().map(|t| ((t - self.sent) * 1e6).round() / 1e3).collect::<Vec<f64>>(),
         })
     }
+}
+
+/// The text each suite prompt got when it ran alone, by the prompt's index.
+pub type Solo = BTreeMap<usize, String>;
+
+/// The first character where `text` is not `alone` any more; `None` when it is the same text.
+pub fn leaves_at(alone: &str, text: &str) -> Option<usize> {
+    (alone != text).then(|| alone.chars().zip(text.chars()).take_while(|(a, b)| a == b).count())
 }
 
 /// What one pass measured.
@@ -229,7 +357,7 @@ pub struct Conformance {
     pub finish_length: bool,
     /// The distinct `usage.prompt_tokens` seen.
     pub prompt_tokens: BTreeSet<u64>,
-    /// The expected prompt length was seen on every stream (`None`: not checked).
+    /// Every stream reported the prompt length expected of it (`None`: not checked).
     pub prompt_tokens_ok: Option<bool>,
     /// Smallest `cached_tokens ÷ prompt_tokens` over the streams that report it.
     pub min_cached_ratio: Option<f64>,
@@ -237,12 +365,14 @@ pub struct Conformance {
 }
 
 impl Conformance {
-    pub fn of(streams: &[&Stream], max_tokens: u64, expect_prompt_tokens: Option<u64>) -> Conformance {
+    pub fn of(streams: &[&Stream], max_tokens: u64) -> Conformance {
         let exact_tokens = streams.iter().all(|s| s.tokens() == max_tokens);
         let usage_reported = streams.iter().all(|s| s.usage.as_ref().is_some_and(|u| u.completion_tokens.is_some()));
         let finish_length = streams.iter().all(|s| s.finish_reason.as_deref() == Some("length"));
         let prompt_tokens: BTreeSet<u64> = streams.iter().filter_map(|s| s.usage.as_ref()?.prompt_tokens).collect();
-        let prompt_tokens_ok = expect_prompt_tokens.map(|want| streams.iter().all(|s| s.usage.as_ref().and_then(|u| u.prompt_tokens) == Some(want)));
+        let expected: Option<BTreeSet<u64>> = streams.iter().map(|s| s.expect_prompt_tokens).collect();
+        let as_expected = |s: &&Stream| s.usage.as_ref().and_then(|u| u.prompt_tokens) == s.expect_prompt_tokens;
+        let prompt_tokens_ok = expected.as_ref().map(|_| streams.iter().all(as_expected));
         let ratios: Vec<f64> = streams
             .iter()
             .filter_map(|s| {
@@ -266,8 +396,8 @@ impl Conformance {
         }
         if prompt_tokens_ok == Some(false) {
             notes.push(format!(
-                "prompt tokens {prompt_tokens:?}, expected {}: not the protocol's prompt as this server tokenizes it",
-                expect_prompt_tokens.unwrap_or_default()
+                "prompt tokens {prompt_tokens:?}, expected {:?}: not the protocol's prompt as this server tokenizes it",
+                expected.unwrap_or_default()
             ));
         }
         Conformance { exact_tokens, usage_reported, finish_length, prompt_tokens, prompt_tokens_ok, min_cached_ratio, notes }
@@ -294,13 +424,13 @@ pub struct Pass {
     pub warmup: bool,
     pub seed: u64,
     pub streams: Vec<Stream>,
-    /// Δ `(accepted, drafted)` over the pass.
-    pub spec: Option<(f64, f64)>,
+    /// The draft counters' growth over the pass.
+    pub spec: Option<SpecCounters>,
     pub modes: Vec<String>,
 }
 
 impl Pass {
-    fn json(&self, max_tokens: u64, expect_prompt_tokens: Option<u64>) -> Value {
+    fn json(&self, max_tokens: u64, solo: &Solo) -> Value {
         let s = pass_stats(&self.streams);
         let refs: Vec<&Stream> = self.streams.iter().collect();
         json!({
@@ -309,29 +439,41 @@ impl Pass {
             "tok_s_incl_ttft": s.tok_s_incl_ttft, "completion_tokens": s.completion_tokens, "wall_s": s.wall_s,
             "content_chunks": s.content_chunks,
             "ttft_ms": Dist::of(&s.ttft_ms).map(|d| d.json()), "itl_ms": Dist::of(&s.itl_ms).map(|d| d.json()),
-            "spec": self.spec.map(|(a, d)| json!({"accepted": a, "drafted": d, "acceptance": if d > 0.0 { Some(a / d) } else { None }})),
+            "spec": self.spec.map(SpecCounters::json),
             "modes": self.modes,
-            "conformance": Conformance::of(&refs, max_tokens, expect_prompt_tokens).json(),
-            "streams": self.streams.iter().map(Stream::json).collect::<Vec<_>>(),
+            "conformance": Conformance::of(&refs, max_tokens).json(),
+            "streams": self.streams.iter().map(|s| s.json(solo)).collect::<Vec<_>>(),
         })
     }
 }
 
 /// The streamed request body of one stream.
-fn stream_body(t: &Target, cfg: &DecodeConfig, prompt: &str, temperature: f64, seed: u64) -> String {
+fn stream_body(t: &Target, cfg: &DecodeConfig, prompt: &Prompt, temperature: f64, seed: u64, k: Option<K>) -> String {
+    let mut messages = vec![json!({"role": "user", "content": prompt.text})];
+    messages.extend(prompt.start.map(|start| json!({"role": "assistant", "content": start})));
     let mut fields = json!({
-        "messages": [{"role": "user", "content": prompt}], "max_tokens": cfg.max_tokens, "temperature": temperature, "seed": seed,
+        "messages": messages, "max_tokens": cfg.max_tokens, "temperature": temperature, "seed": seed,
         "stream": true, "stream_options": {"include_usage": true},
     });
     if cfg.ignore_eos {
         fields["ignore_eos"] = json!(true);
     }
+    if prompt.start.is_some() {
+        fields["continue_final_message"] = json!(true);
+        if t.kind != ServerKind::Sparkplug {
+            // vLLM's default is true, which it refuses together with a message to continue.
+            fields["add_generation_prompt"] = json!(false);
+        }
+    }
+    if let Some(k) = k.and_then(K::field) {
+        fields["x_mtp_k"] = json!(k);
+    }
     t.body(fields, &cfg.extra_body).to_string()
 }
 
 /// One stream: connect, wait at the barrier, write, read every event.
-fn run_stream(t: &Target, index: usize, prompt: Option<usize>, body: &str, epoch: Instant, barrier: &Barrier) -> Stream {
-    let mut s = Stream { index, prompt, ..Stream::default() };
+fn run_stream(t: &Target, index: usize, prompt: &Prompt, body: &str, epoch: Instant, barrier: &Barrier) -> Stream {
+    let mut s = Stream { index, prompt: prompt.suite, expect_prompt_tokens: prompt.tokens, ..Stream::default() };
     let conn = t.ep.connect(t.timeout);
     // Every stream reaches the barrier, connected or not, so that none waits forever.
     barrier.wait();
@@ -367,7 +509,9 @@ fn run_stream(t: &Target, index: usize, prompt: Option<usize>, body: &str, epoch
         if let Some(c) = v["choices"].get(0) {
             if openai::delta_has_text(&c["delta"]) {
                 s.chunks.push(since(at));
-                s.text_chars += openai::delta_chars(&c["delta"]);
+                let (reasoning, content) = openai::delta_text(&c["delta"]);
+                s.reasoning.push_str(reasoning);
+                s.content.push_str(content);
             }
             if let Some(f) = c["finish_reason"].as_str() {
                 s.finish_reason = Some(f.to_string());
@@ -390,52 +534,85 @@ fn run_stream(t: &Target, index: usize, prompt: Option<usize>, body: &str, epoch
     s
 }
 
-/// One pass of c concurrent streams.
-pub fn run_pass(t: &Target, cfg: &DecodeConfig, c: usize, temperature: f64, seed: u64, number: usize, warmup: bool) -> Result<Pass, String> {
-    let before = cfg.scrape_metrics.then(|| t.metrics()).flatten();
-    let prompts: Vec<(String, Option<usize>)> = (0..c).map(|i| cfg.prompt(i)).collect();
-    let bodies: Vec<String> = prompts.iter().map(|(p, _)| stream_body(t, cfg, p, temperature, seed)).collect();
-    let barrier = Barrier::new(c);
-    let epoch = Instant::now();
-    let streams: Vec<Stream> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..c)
-            .map(|i| {
-                let (body, prompt, barrier) = (&bodies[i], prompts[i].1, &barrier);
-                scope.spawn(move || run_stream(t, i, prompt, body, epoch, barrier))
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Stream { error: Some("the stream's thread panicked".into()), ..Stream::default() })).collect()
-    });
-    if let Some(s) = streams.iter().find(|s| s.error.is_some()) {
-        return Err(format!("c{c} temperature {temperature} pass {number}: stream {} failed: {}", s.index, s.error.as_deref().unwrap_or_default()));
-    }
-    let after = cfg.scrape_metrics.then(|| t.metrics()).flatten();
-    let (spec, modes) = match (before.as_deref(), after.as_deref()) {
-        (Some(b), Some(a)) => (
-            openai::spec_counters(b).zip(openai::spec_counters(a)).map(|((ab, db), (aa, da))| (aa - ab, da - db)),
-            openai::modes_between(&openai::mode_counts(b), &openai::mode_counts(a)),
-        ),
-        _ => (None, vec![]),
-    };
-    Ok(Pass { number, warmup, seed, streams, spec, modes })
+/// `c1_t0`, `c4_t0.6`: the study's names for a setting. `of` says what the streams send when it is not
+/// the bench prompt (`c4_t0_suite`, `c1_t0_edit`), and `_k1` or `_kauto` which K was asked for.
+pub fn setting_key(c: usize, temperature: f64, of: &str, k: Option<K>) -> String {
+    let of = if of.is_empty() { String::new() } else { format!("_{of}") };
+    format!("c{c}_t{temperature}{of}{}", k.map(|k| format!("_k{k}")).unwrap_or_default())
 }
 
-/// `c1_t0`, `c4_t0.6`: the study's names for a setting.
-pub fn setting_key(c: usize, temperature: f64) -> String {
-    format!("c{c}_t{temperature}")
-}
-
-/// One (concurrency, temperature) setting and its passes.
+/// One measurement: what its streams send at once, and its passes.
 #[derive(Debug, Clone)]
 pub struct Setting {
-    pub concurrency: usize,
+    pub key: String,
+    /// The prompt of each stream.
+    pub prompts: Vec<Prompt>,
     pub temperature: f64,
+    /// The K its requests ask for; `None`: they name none.
+    pub k: Option<K>,
     pub passes: Vec<Pass>,
 }
 
 impl Setting {
+    pub fn new(key: String, prompts: Vec<Prompt>, temperature: f64, k: Option<K>) -> Setting {
+        Setting { key, prompts, temperature, k, passes: vec![] }
+    }
+
+    /// Runs one pass and keeps it: every stream at once.
+    pub fn run_pass(&mut self, t: &Target, cfg: &DecodeConfig, seed: u64, number: usize, warmup: bool) -> Result<PassStats, String> {
+        let before = cfg.scrape_metrics.then(|| t.metrics()).flatten();
+        let bodies: Vec<String> = self.prompts.iter().map(|p| stream_body(t, cfg, p, self.temperature, seed, self.k)).collect();
+        let barrier = Barrier::new(bodies.len());
+        let epoch = Instant::now();
+        let streams: Vec<Stream> = std::thread::scope(|scope| {
+            let handles: Vec<_> = bodies
+                .iter()
+                .zip(&self.prompts)
+                .enumerate()
+                .map(|(i, (body, prompt))| {
+                    let barrier = &barrier;
+                    scope.spawn(move || run_stream(t, i, prompt, body, epoch, barrier))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Stream { error: Some("the stream's thread panicked".into()), ..Stream::default() }))
+                .collect()
+        });
+        if let Some(s) = streams.iter().find(|s| s.error.is_some()) {
+            return Err(format!("{} pass {number}: stream {} failed: {}", self.key, s.index, s.error.as_deref().unwrap_or_default()));
+        }
+        let after = cfg.scrape_metrics.then(|| t.metrics()).flatten();
+        let (spec, modes) = match (before.as_deref(), after.as_deref()) {
+            (Some(b), Some(a)) => (
+                openai::spec_counters(b).zip(openai::spec_counters(a)).map(|(b, a)| a.since(b)),
+                openai::modes_between(&openai::mode_counts(b), &openai::mode_counts(a)),
+            ),
+            _ => (None, vec![]),
+        };
+        let stats = pass_stats(&streams);
+        self.passes.push(Pass { number, warmup, seed, streams, spec, modes });
+        Ok(stats)
+    }
+
+    /// Every stream of every pass, the warm-up included, held against the text its prompt got alone;
+    /// null without a reference.
+    fn as_solo(&self, solo: &Solo) -> Value {
+        let streams: Vec<(&Pass, &Stream)> = self.passes.iter().flat_map(|p| p.streams.iter().map(move |s| (p, s))).collect();
+        if !streams.iter().all(|(_, s)| s.prompt.is_some_and(|i| solo.contains_key(&i))) {
+            return Value::Null;
+        }
+        let differing: Vec<String> = streams
+            .iter()
+            .filter_map(|(p, s)| {
+                Some(format!("pass {} stream {} leaves the text of its prompt alone at character {}", p.number, s.index, s.leaves_solo_at(solo)?))
+            })
+            .collect();
+        json!({"streams": streams.len(), "differing": differing.len(), "first": differing.first()})
+    }
+
     /// The warm passes' numbers and the protocol checks over all of them.
-    pub fn summary(&self, cfg: &DecodeConfig) -> Value {
+    pub fn summary(&self, cfg: &DecodeConfig, solo: &Solo) -> Value {
         let warm: Vec<&Pass> = self.passes.iter().filter(|p| !p.warmup).collect();
         let stats: Vec<PassStats> = warm.iter().map(|p| pass_stats(&p.streams)).collect();
         let decode: Vec<f64> = stats.iter().filter_map(|s| s.decode_tok_s).collect();
@@ -444,11 +621,10 @@ impl Setting {
         let (ttft, itl, tpot) = (pooled(|s| &s.ttft_ms), pooled(|s| &s.itl_ms), pooled(|s| &s.tpot_ms));
         let tokens: u64 = stats.iter().map(|s| s.completion_tokens).sum();
         let chunks: u64 = stats.iter().map(|s| s.content_chunks).sum();
-        let (accepted, drafted) = warm.iter().filter_map(|p| p.spec).fold((0.0, 0.0), |(a, d), (x, y)| (a + x, d + y));
-        let have_spec = warm.iter().any(|p| p.spec.is_some());
+        let spec = warm.iter().filter_map(|p| p.spec).reduce(SpecCounters::plus);
         let modes: BTreeSet<&str> = warm.iter().flat_map(|p| p.modes.iter().map(String::as_str)).collect();
         let streams: Vec<&Stream> = warm.iter().flat_map(|p| p.streams.iter()).collect();
-        let conformance = Conformance::of(&streams, cfg.max_tokens, cfg.expect_prompt_tokens);
+        let conformance = Conformance::of(&streams, cfg.max_tokens);
         let series = |v: &[f64]| json!({"values": v, "mean": stats::mean(v), "sd": stats::sample_sd(v), "dist": Dist::of(v).map(|d| d.json())});
         json!({
             "warm_passes": warm.len(),
@@ -458,59 +634,130 @@ impl Setting {
             "itl_ms": Dist::of(&itl).map(|d| d.json()),
             "tpot_ms": Dist::of(&tpot).map(|d| d.json()),
             "tokens_per_chunk": if chunks > 0 { Some(tokens as f64 / chunks as f64) } else { None },
-            "acceptance": if have_spec && drafted > 0.0 { Some(accepted / drafted) } else { None },
-            "spec": have_spec.then(|| json!({"accepted": accepted, "drafted": drafted})),
+            "acceptance": spec.and_then(SpecCounters::acceptance),
+            "drafts_per_step": spec.and_then(SpecCounters::drafts_per_step),
+            "spec": spec.map(SpecCounters::json),
             "modes": modes,
+            "as_solo": self.as_solo(solo),
             "conformance": conformance.json(),
         })
     }
 
-    pub fn json(&self, cfg: &DecodeConfig) -> Value {
+    pub fn json(&self, cfg: &DecodeConfig, solo: &Solo) -> Value {
         json!({
-            "key": setting_key(self.concurrency, self.temperature),
-            "concurrency": self.concurrency,
+            "key": self.key,
+            "concurrency": self.prompts.len(),
             "temperature": self.temperature,
-            "summary": self.summary(cfg),
-            "passes": self.passes.iter().map(|p| p.json(cfg.max_tokens, cfg.expect_prompt_tokens)).collect::<Vec<_>>(),
+            "k": self.k.map(K::json),
+            "prompts_blake3_16": self.prompts.iter().map(Prompt::fingerprint).collect::<Vec<_>>(),
+            "summary": self.summary(cfg, solo),
+            "passes": self.passes.iter().map(|p| p.json(cfg.max_tokens, solo)).collect::<Vec<_>>(),
         })
     }
 }
 
-/// The whole sweep: every warm-up pass first, then warm pass p of every setting before pass p + 1.
-pub fn run(t: &Target, cfg: &DecodeConfig, log: &mut dyn FnMut(String)) -> Result<Vec<Setting>, String> {
+/// What a sweep measured.
+#[derive(Debug, Clone)]
+pub struct Sweep {
+    /// Each suite prompt alone at temperature 0, when a batch is held against it.
+    pub solo: Vec<Setting>,
+    pub settings: Vec<Setting>,
+    /// Settings measured once more ([`Sweep::measure_again`]).
+    pub again: Vec<Setting>,
+}
+
+impl Sweep {
+    /// Measures some of the settings once more, by key, and keeps both measurements.
+    pub fn measure_again(&mut self, t: &Target, cfg: &DecodeConfig, keys: &[String], log: &mut dyn FnMut(String)) -> Result<(), String> {
+        self.again = cfg.settings().into_iter().filter(|s| keys.contains(&s.key)).collect();
+        interleaved(t, cfg, &mut self.again, log)
+    }
+
+    pub fn json(&self, cfg: &DecodeConfig) -> Value {
+        let (none, mut texts) = (Solo::new(), Solo::new());
+        let mut solo = vec![];
+        for s in &self.solo {
+            let mut j = s.json(cfg, &none);
+            // An empty text is no reference: any number of streams can agree on nothing.
+            let alone = s.passes.last().and_then(|p| p.streams.first()).and_then(|s| Some((s.prompt?, s.text())));
+            if let Some((i, text)) = alone.filter(|(_, text)| !text.is_empty()) {
+                j["text"] = json!(text);
+                texts.insert(i, text);
+            }
+            solo.push(j);
+        }
+        // The reference is greedy: it says nothing of a sampled text.
+        let json = |s: &Setting| {
+            let mut j = s.json(cfg, if s.temperature == 0.0 { &texts } else { &none });
+            // A kind of text is read, not taken for granted: the last pass's is kept.
+            if let (PromptSet::Kinds, Some(last)) = (&cfg.prompts, s.passes.last().and_then(|p| p.streams.first())) {
+                let text = last.text();
+                let (copied, repeated) = prompts::origin(&s.prompts[0].text, &text).unzip();
+                (j["text"], j["copied"], j["repeated"]) = (json!(text), json!(copied), json!(repeated));
+            }
+            j
+        };
+        let mut results = json!({"solo": solo, "settings": self.settings.iter().map(json).collect::<Vec<_>>()});
+        if !self.again.is_empty() {
+            results["again"] = self.again.iter().map(json).collect();
+        }
+        results
+    }
+}
+
+/// One pass of a setting, and a line of progress.
+fn logged_pass(
+    t: &Target,
+    cfg: &DecodeConfig,
+    s: &mut Setting,
+    seed: u64,
+    (number, last): (usize, usize),
+    warmup: bool,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let st = s.run_pass(t, cfg, seed, number, warmup)?;
+    log(format!(
+        "{} pass {number}/{last} ({}) seed {seed}: decode {:.2} tok/s · incl. TTFT {:.2} tok/s · TTFT p50 {:.1} ms · {} tokens",
+        s.key,
+        if warmup { "warm-up" } else { "warm" },
+        st.decode_tok_s.unwrap_or(0.0),
+        st.tok_s_incl_ttft.unwrap_or(0.0),
+        stats::percentile(&st.ttft_ms, 50.0).unwrap_or(0.0),
+        st.completion_tokens
+    ));
+    Ok(())
+}
+
+/// Every warm-up pass, then warm pass p of every setting before pass p + 1.
+fn interleaved(t: &Target, cfg: &DecodeConfig, settings: &mut [Setting], log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let total = cfg.warmup_passes + cfg.warm_passes;
+    for number in 0..total {
+        let warmup = number < cfg.warmup_passes;
+        let seed = if warmup { cfg.seeds[0] } else { cfg.seeds[(number - cfg.warmup_passes) % cfg.seeds.len()] };
+        for s in settings.iter_mut() {
+            logged_pass(t, cfg, s, seed, (number, total - 1), warmup, log)?;
+        }
+    }
+    Ok(())
+}
+
+/// The whole sweep: the prompts alone, then the passes of every setting, interleaved.
+pub fn run(t: &Target, cfg: &DecodeConfig, log: &mut dyn FnMut(String)) -> Result<Sweep, String> {
     if cfg.seeds.is_empty() || cfg.concurrency.is_empty() || cfg.temperatures.is_empty() {
         return Err("decode needs at least one seed, one concurrency and one temperature".into());
     }
     if cfg.concurrency.contains(&0) {
         return Err("a concurrency of 0 sends nothing".into());
     }
-    let mut settings: Vec<Setting> = vec![];
-    for &temperature in &cfg.temperatures {
-        for &c in &cfg.concurrency {
-            settings.push(Setting { concurrency: c, temperature, passes: vec![] });
-        }
+    let first = cfg.axis()[0];
+    let mut solo: Vec<Setting> = (0..cfg.solo_prompts()).map(|i| Setting::new(format!("solo_p{i}"), vec![cfg.prompt(i)], 0.0, first)).collect();
+    for s in solo.iter_mut() {
+        logged_pass(t, cfg, s, cfg.seeds[0], (0, 1), true, log)?;
+        logged_pass(t, cfg, s, cfg.seeds[0], (1, 1), false, log)?;
     }
-    let total = cfg.warmup_passes + cfg.warm_passes;
-    for number in 0..total {
-        let warmup = number < cfg.warmup_passes;
-        let seed = if warmup { cfg.seeds[0] } else { cfg.seeds[(number - cfg.warmup_passes) % cfg.seeds.len()] };
-        for s in settings.iter_mut() {
-            let p = run_pass(t, cfg, s.concurrency, s.temperature, seed, number, warmup)?;
-            let st = pass_stats(&p.streams);
-            log(format!(
-                "{} pass {number}/{} ({}) seed {seed}: decode {:.2} tok/s · incl. TTFT {:.2} tok/s · TTFT p50 {:.1} ms · {} tokens",
-                setting_key(s.concurrency, s.temperature),
-                total - 1,
-                if warmup { "warm-up" } else { "warm" },
-                st.decode_tok_s.unwrap_or(0.0),
-                st.tok_s_incl_ttft.unwrap_or(0.0),
-                stats::percentile(&st.ttft_ms, 50.0).unwrap_or(0.0),
-                st.completion_tokens
-            ));
-            s.passes.push(p);
-        }
-    }
-    Ok(settings)
+    let mut settings = cfg.settings();
+    interleaved(t, cfg, &mut settings, log)?;
+    Ok(Sweep { solo, settings, again: vec![] })
 }
 
 #[cfg(test)]
@@ -523,6 +770,7 @@ mod tests {
             chunks,
             end,
             usage: Some(Usage { prompt_tokens: Some(5633), completion_tokens: Some(tokens), cached_tokens: Some(5632) }),
+            expect_prompt_tokens: Some(5633),
             finish_reason: Some("length".into()),
             ..Stream::default()
         }
@@ -564,33 +812,125 @@ mod tests {
     #[test]
     fn conformance_flags_early_stops_missing_usage_and_a_foreign_prompt() {
         let good = stream(0.0, vec![0.1, 0.2], 256, 0.3);
-        let c = Conformance::of(&[&good, &good], 256, Some(5633));
+        let c = Conformance::of(&[&good, &good], 256);
         assert!(c.ok() && c.notes.is_empty(), "{:?}", c.notes);
         assert_eq!(c.min_cached_ratio, Some(5632.0 / 5633.0));
         let short = stream(0.0, vec![0.1], 200, 0.2);
-        let c = Conformance::of(&[&good, &short], 256, Some(5633));
+        let c = Conformance::of(&[&good, &short], 256);
         assert!(!c.ok() && c.notes[0].contains("not every stream emitted 256 tokens"), "{:?}", c.notes);
         let mut foreign = good.clone();
         foreign.usage.as_mut().unwrap().prompt_tokens = Some(5640);
-        let c = Conformance::of(&[&foreign], 256, Some(5633));
+        let c = Conformance::of(&[&good, &foreign], 256);
         assert_eq!((c.ok(), c.prompt_tokens_ok), (false, Some(false)));
-        assert!(Conformance::of(&[&foreign], 256, None).ok(), "no expectation, no check");
-        let mut bare = good.clone();
-        bare.usage = None;
-        let c = Conformance::of(&[&bare], 2, None);
+        assert!(c.notes[0].contains("prompt tokens {5633, 5640}, expected {5633}"), "{:?}", c.notes);
+        // Each stream is held to its own prompt.
+        foreign.expect_prompt_tokens = Some(5640);
+        assert_eq!(Conformance::of(&[&good, &foreign], 256).prompt_tokens_ok, Some(true));
+        foreign.expect_prompt_tokens = None;
+        let c = Conformance::of(&[&foreign], 256);
+        assert_eq!((c.ok(), c.prompt_tokens_ok), (true, None), "no expectation, no check");
+        let bare = Stream { usage: None, expect_prompt_tokens: None, ..good.clone() };
+        let c = Conformance::of(&[&bare], 2);
         assert!(c.exact_tokens && !c.usage_reported && c.min_cached_ratio.is_none());
     }
 
     #[test]
     fn settings_are_named_as_the_study_named_them() {
-        assert_eq!(setting_key(1, 0.0), "c1_t0");
-        assert_eq!(setting_key(4, 0.6), "c4_t0.6");
+        let keys = |cfg: DecodeConfig| cfg.settings().into_iter().map(|s| s.key).collect::<Vec<_>>();
         let cfg = DecodeConfig::protocol();
-        assert_eq!(cfg.prompt(3), (prompts::bench_prompt(), Some(2)));
-        let suite = DecodeConfig { prompts: PromptSet::Suite, ..DecodeConfig::protocol() };
-        assert_eq!(suite.prompt(3).1, Some(3));
-        assert_eq!(suite.prompt(9).1, Some(1));
+        assert_eq!(keys(DecodeConfig { temperatures: vec![0.0, 0.6], ..cfg.clone() }), ["c1_t0", "c4_t0", "c8_t0", "c1_t0.6", "c4_t0.6", "c8_t0.6"]);
+        let four = DecodeConfig { concurrency: vec![4], prompts: PromptSet::Suite, ..cfg.clone() };
+        assert_eq!(keys(four), ["c4_t0_suite"], "not the setting of the bench prompt four times over");
+        assert_eq!(cfg.prompt(3), Prompt { text: prompts::bench_prompt(), start: None, suite: Some(2), tokens: Some(5633) });
+        let suite = |expect_tokens| DecodeConfig { prompts: PromptSet::Suite, expect_tokens, ..DecodeConfig::protocol() };
+        let sent = |i| (suite(ExpectTokens::Protocol).prompt(i).suite, suite(ExpectTokens::Protocol).prompt(i).tokens);
+        assert_eq!((sent(9), sent(16)), ((Some(9), Some(5293)), (Some(0), Some(4973))), "sixteen prompts, then again from the first");
+        assert_eq!((suite(ExpectTokens::Unchecked).prompt(9).tokens, suite(ExpectTokens::Exactly(7)).prompt(9).tokens), (None, Some(7)));
         let file = DecodeConfig { prompt_text: Some(("hi".into(), "file:x".into())), ..DecodeConfig::protocol() };
-        assert_eq!((file.prompt(0), file.prompt_source()), (("hi".to_string(), None), "file:x".to_string()));
+        assert_eq!((file.prompt(0), file.prompt_source()), (Prompt { text: "hi".into(), start: None, suite: None, tokens: None }, "file:x".to_string()));
+    }
+
+    #[test]
+    fn k_and_the_kind_of_text_are_axes_of_a_sweep() {
+        let ks = vec![K::Fixed(0), K::Fixed(2), K::Auto];
+        let grid = DecodeConfig { prompts: PromptSet::Suite, concurrency: vec![1, 16], k: ks.clone(), ..DecodeConfig::protocol() };
+        let settings = grid.settings();
+        let keys: Vec<&str> = settings.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, ["c1_t0_suite_k0", "c16_t0_suite_k0", "c1_t0_suite_k2", "c16_t0_suite_k2", "c1_t0_suite_kauto", "c16_t0_suite_kauto"]);
+        assert_eq!((settings[1].prompts.len(), settings[1].k, settings[5].k), (16, Some(K::Fixed(0)), Some(K::Auto)));
+        assert_eq!(grid.json()["k"], json!([0, 2, "auto"]));
+        assert_eq!((DecodeConfig::protocol().json()["k"].clone(), DecodeConfig::protocol().settings()[0].k), (json!([]), None));
+
+        let kinds = DecodeConfig { prompts: PromptSet::Kinds, concurrency: vec![1], k: ks[..2].to_vec(), ..DecodeConfig::protocol() };
+        let settings = kinds.settings();
+        assert_eq!((settings.len(), settings[0].key.as_str(), settings[9].key.as_str()), (10, "c1_t0_edit_k0", "c1_t0_code_k2"));
+        assert_eq!(settings.iter().map(|s| s.prompts[0].fingerprint()).collect::<Vec<_>>()[..5], KINDS.each_ref().map(|k| k.blake3_16.to_string()));
+        assert_eq!((settings[1].prompts[0].tokens, kinds.solo_prompts()), (Some(481), 0));
+    }
+
+    #[test]
+    fn a_request_names_its_k_and_the_start_of_its_answer() {
+        let target = |kind: ServerKind| Target {
+            ep: crate::http::Endpoint::parse("http://h:1", None).unwrap(),
+            model: "m".into(),
+            kind,
+            entry: Value::Null,
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let cfg = DecodeConfig::protocol();
+        let body =
+            |kind: ServerKind, prompt: &Prompt, k: Option<K>| -> Value { serde_json::from_str(&stream_body(&target(kind), &cfg, prompt, 0.0, 42, k)).unwrap() };
+        let plain = body(ServerKind::Sparkplug, &cfg.prompt(0), None);
+        for field in ["x_mtp_k", "continue_final_message", "add_generation_prompt"] {
+            assert!(plain.get(field).is_none(), "{field}");
+        }
+        assert_eq!(body(ServerKind::Sparkplug, &cfg.prompt(0), Some(K::Fixed(0)))["x_mtp_k"], 0);
+        assert!(body(ServerKind::Sparkplug, &cfg.prompt(0), Some(K::Auto)).get("x_mtp_k").is_none(), "the engine's choice is had by asking for nothing");
+        let json = DecodeConfig { prompts: PromptSet::Kinds, ..cfg.clone() }.prompt(1);
+        let ours = body(ServerKind::Sparkplug, &json, Some(K::Fixed(2)));
+        assert_eq!(ours["messages"], json!([{"role": "user", "content": KINDS[1].prompt()}, {"role": "assistant", "content": "["}]));
+        assert_eq!((&ours["continue_final_message"], ours.get("add_generation_prompt")), (&json!(true), None));
+        let theirs = body(ServerKind::Vllm, &json, None);
+        assert_eq!((&theirs["continue_final_message"], &theirs["add_generation_prompt"]), (&json!(true), &json!(false)));
+    }
+
+    #[test]
+    fn a_batch_is_held_against_its_prompts_alone() {
+        let suite = |concurrency: &[usize], temperatures: &[f64]| DecodeConfig {
+            prompts: PromptSet::Suite,
+            concurrency: concurrency.to_vec(),
+            temperatures: temperatures.to_vec(),
+            ..DecodeConfig::protocol()
+        };
+        assert_eq!(suite(&[4, 16], &[0.6, 0.0]).solo_prompts(), 16);
+        assert_eq!(suite(&[32], &[0.0]).solo_prompts(), 16);
+        assert_eq!((suite(&[1], &[0.0]).solo_prompts(), suite(&[4], &[0.6]).solo_prompts()), (0, 0), "nothing to hold against anything");
+        assert_eq!(DecodeConfig::protocol().solo_prompts(), 0);
+
+        assert_eq!((leaves_at("a b", "a b"), leaves_at("é b", "é c"), leaves_at("abc", "ab")), (None, Some(2), Some(2)));
+        let with = |index: usize, text: &str| Stream { index, prompt: Some(index), content: text.into(), ..stream(0.0, vec![0.1, 0.2], 256, 0.3) };
+        let pass = |number: usize, texts: [&str; 2]| Pass {
+            number,
+            warmup: number == 0,
+            seed: 42,
+            streams: vec![with(0, texts[0]), with(1, texts[1])],
+            spec: None,
+            modes: vec![],
+        };
+        let batch = Setting {
+            key: "c2_t0_suite".into(),
+            prompts: ["p0", "p1"].iter().enumerate().map(|(i, p)| Prompt { text: p.to_string(), start: None, suite: Some(i), tokens: None }).collect(),
+            temperature: 0.0,
+            k: None,
+            passes: vec![pass(0, ["zero", "one"]), pass(1, ["zero", "ozero"])],
+        };
+        let solo = Solo::from([(0, "zero".into()), (1, "one".into())]);
+        assert_eq!(batch.as_solo(&solo), json!({"streams": 4, "differing": 1, "first": "pass 1 stream 1 leaves the text of its prompt alone at character 1"}));
+        assert!(batch.as_solo(&Solo::from([(0, "zero".into())])).is_null(), "a prompt without a reference");
+        let j = batch.json(&suite(&[2], &[0.0]), &solo);
+        let streams = &j["passes"][1]["streams"];
+        assert_eq!((&streams[1]["leaves_solo_at"], &streams[1]["text"]), (&json!(1), &json!("ozero")), "the evidence stays in the result");
+        assert_eq!((&streams[0]["leaves_solo_at"], &streams[0]["text"]), (&Value::Null, &Value::Null));
+        assert_eq!(j["prompts_blake3_16"], json!([prompts::fingerprint("p0"), prompts::fingerprint("p1")]));
     }
 }

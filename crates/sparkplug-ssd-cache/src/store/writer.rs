@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use super::manifest::{snapshot_bytes, snapshot_ops, write_generation, Manifest};
-use super::recover::foreign_namespaces;
-use super::{add, set, Chunk, ChunkRec, IoMode, Msg, Segment, Shared};
+use super::recover::{foreign_namespaces, Recovered};
+use super::{add, set, Chunk, ChunkRec, IoMode, Msg, Promise, Segment, Shared};
 use crate::format::{
     manifest_file_name, parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, RecordHeader, LOCK_FILE, MAX_FRAME_BODY,
     RECORD_HEADER_BYTES, TMP_SUFFIX,
@@ -54,6 +54,8 @@ struct OpenTxn {
     bytes: u64,
     /// Log segments holding its records, to flush before the commit.
     dirty: Vec<u32>,
+    /// Answers its owner, at the latest when this is dropped.
+    promise: Promise,
 }
 
 /// How a transaction that does not commit ended.
@@ -77,23 +79,24 @@ pub(crate) struct Writer {
     txn: Option<OpenTxn>,
     dead_bytes: u64,
     foreign_bytes: u64,
-    foreign_scanned: Instant,
+    /// When the other namespaces were last counted; `None` if one of them could not be looked at.
+    foreign_scanned: Option<Instant>,
     scratch: Vec<u8>,
 }
 
 impl Writer {
-    pub fn new(sh: Arc<Shared>, rx: Receiver<Msg>, manifest: Manifest, next_seq: u64, next_segment: u32, dead_bytes: u64, foreign_bytes: u64) -> Writer {
+    pub fn new(sh: Arc<Shared>, rx: Receiver<Msg>, r: Recovered) -> Writer {
         Writer {
             sh,
             rx,
-            manifest,
+            manifest: r.manifest,
             active: None,
-            next_seq,
-            next_segment,
+            next_seq: r.next_seq,
+            next_segment: r.next_segment,
             txn: None,
-            dead_bytes,
-            foreign_bytes,
-            foreign_scanned: Instant::now(),
+            dead_bytes: r.dead_bytes,
+            foreign_bytes: r.report.foreign_bytes,
+            foreign_scanned: r.foreign_counted.then(Instant::now),
             scratch: vec![],
         }
     }
@@ -102,7 +105,7 @@ impl Writer {
         while let Ok(msg) = self.rx.recv() {
             let mut waiter = None;
             match msg {
-                Msg::Begin { txn, parent } => self.begin(txn, parent),
+                Msg::Begin { txn, parent, promise } => self.begin(txn, parent, promise),
                 Msg::Data { txn, chunk } => self.data(txn, chunk),
                 Msg::Commit { txn } => self.commit(txn),
                 Msg::Abort { txn } => {
@@ -188,12 +191,12 @@ impl Writer {
 
     // ---- transactions -------------------------------------------------------------------------
 
-    fn begin(&mut self, id: u64, parent: Key) {
+    fn begin(&mut self, id: u64, parent: Key, promise: Promise) {
         if let Some(old) = self.txn.take() {
             // Its owner went away without committing or aborting.
             self.discard(old, Fate::Aborted);
         }
-        let mut t = OpenTxn { id, parent, pinned: false, doomed: self.disabled(), puts: vec![], bytes: 0, dirty: vec![] };
+        let mut t = OpenTxn { id, parent, pinned: false, doomed: self.disabled(), puts: vec![], bytes: 0, dirty: vec![], promise };
         if !t.doomed {
             // The parent may have been evicted since the caller looked: then there is nothing to hang from.
             t.pinned = self.sh.lock().index.pin(&parent);
@@ -316,7 +319,7 @@ impl Writer {
 
         // What of it is new, and whether the tree stays prefix-closed and checkpoint-terminated
         // with it. Nothing but this thread changes the tree, so what holds here holds at publish.
-        let stride = self.sh.layout.stride as u64;
+        let layout = self.sh.layout;
         let mut st = self.sh.lock();
         let mut fresh: KeyMap<u64> = KeyMap::default();
         let mut with_ckpt: HashSet<Key> = HashSet::new();
@@ -328,7 +331,7 @@ impl Writer {
                 Kind::Kv if existing.is_some() || fresh.contains_key(&p.key) => {}
                 Kind::Kv => {
                     let above = st.index.get(&p.parent).map(|n| n.position).or_else(|| fresh.get(&p.parent).copied());
-                    valid &= above.is_some_and(|a| a + stride == p.position);
+                    valid &= p.position > 0 && above == Some(layout.strip_start(p.position));
                     fresh.insert(p.key, p.position);
                     keep[i] = true;
                 }
@@ -377,6 +380,7 @@ impl Writer {
             return self.discard(t, Fate::Aborted);
         }
         if ops.is_empty() {
+            t.promise.keep();
             return self.discard(t, Fate::Duplicate);
         }
         ops.extend(self.take_touches());
@@ -426,6 +430,7 @@ impl Writer {
         if let Some(o) = &self.sh.observer {
             o.committed(&named);
         }
+        t.promise.keep();
         self.punch_all(&duplicates);
         self.delete(orphaned, false);
     }
@@ -610,7 +615,7 @@ impl Writer {
         // from a fresh one before anything is evicted on their account.
         let mut fresh = false;
         loop {
-            if !fresh && self.foreign_scanned.elapsed() > FOREIGN_SCAN_INTERVAL {
+            if !fresh && self.foreign_scanned.is_none_or(|at| at.elapsed() > FOREIGN_SCAN_INTERVAL) {
                 self.scan_foreign();
                 fresh = true;
             }
@@ -644,8 +649,10 @@ impl Writer {
     }
 
     fn scan_foreign(&mut self) {
-        self.foreign_bytes = foreign_namespaces(&self.sh.vfs, &self.sh.root_dir, &self.sh.ns.dir_name()).iter().map(|f| f.bytes).sum();
-        self.foreign_scanned = Instant::now();
+        let others = foreign_namespaces(&self.sh.vfs, &self.sh.root_dir, &self.sh.ns.dir_name());
+        // What could not be looked at is not gone: it counts as it did, and is counted again next time.
+        self.foreign_bytes = if others.complete { others.bytes() } else { others.bytes().max(self.foreign_bytes) };
+        self.foreign_scanned = others.complete.then(Instant::now);
     }
 
     /// Empties the stalest other namespace that no process holds, to make room. Only files of
@@ -655,7 +662,7 @@ impl Writer {
     /// process is about to lock it would let two processes serve one namespace.
     fn remove_stale_namespace(&mut self) -> bool {
         let sh = self.sh.clone();
-        let mut others = foreign_namespaces(&sh.vfs, &sh.root_dir, &sh.ns.dir_name());
+        let mut others = foreign_namespaces(&sh.vfs, &sh.root_dir, &sh.ns.dir_name()).namespaces;
         others.retain(|f| f.bytes > 0);
         others.sort_by_key(|f| f.modified);
         let mut removed = false;

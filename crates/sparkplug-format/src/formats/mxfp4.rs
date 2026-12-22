@@ -3,13 +3,20 @@ use sparkplug_core::layouts::ExpertGeom;
 
 use crate::FormatError;
 
+/// The four checkpoint tensors of an expert, in the order of its record.
+const PARTS: [&str; 4] = ["w1.weight", "w1.weight_scale", "w2.weight", "w2.weight_scale"];
+
 /// Assembles one expert record `[W1 codes | S1 | W2 codes | S2]` from the four checkpoint tensors.
+/// Every E2M1 code is a number; of the UE8M0 scales 0xFF is not, and is refused.
 pub fn assemble(g: ExpertGeom, w1: &[u8], s1: &[u8], w2: &[u8], s2: &[u8], out: &mut Vec<u8>) -> Result<(), FormatError> {
     let (so, size) = g.mxfp4_sub_offsets();
     let want = [so[1] - so[0], so[2] - so[1], so[3] - so[2], size - so[3]];
     for (i, (part, w)) in [w1, s1, w2, s2].iter().zip(want).enumerate() {
         if part.len() as u64 != w {
-            return Err(FormatError::Inventory(format!("MXFP4 expert plane {i}: {} bytes, expected {w}", part.len())));
+            return Err(FormatError::Inventory(format!("{}: {} bytes, expected {w}", PARTS[i], part.len())));
+        }
+        if let Some(at) = part.iter().position(|&s| s == 0xFF).filter(|_| i % 2 == 1) {
+            return Err(FormatError::Inventory(super::not_finite(PARTS[i], &[w], at, f32::NAN)));
         }
         out.extend_from_slice(part);
     }
@@ -43,5 +50,11 @@ mod tests {
         assert_eq!(&a[..2], &[1.0, 2.0]);
         assert_eq!(&b[..2], &[-6.0, -0.5]);
         assert!(assemble(g, &w1[1..], &s1, &w2, &s2, &mut Vec::new()).is_err());
+        // 0xFF is two codes in a weight, and not a number in a scale.
+        assert!(assemble(g, &vec![0xFF; w1.len()], &s1, &w2, &s2, &mut Vec::new()).is_ok());
+        let mut nan = s2.clone();
+        nan[9] = 0xFF;
+        let e = assemble(g, &w1, &s1, &w2, &nan, &mut Vec::new()).unwrap_err().to_string();
+        assert!(e.contains("w2.weight_scale[9] is NaN"), "{e}");
     }
 }

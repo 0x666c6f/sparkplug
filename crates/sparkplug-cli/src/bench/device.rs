@@ -1,15 +1,17 @@
 //! The suites that measure the device itself (CUDA builds): `parity` runs a short generation on
 //! the shadow backend, `kernels` profiles one with a stream synchronisation after every launch.
-//! Both print their own tables and write their own report.
+//! Both print their own tables, write their own report and hand back the gate they bear on.
 use std::io::Write;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, GenerateRequest};
 
-use super::target;
+use super::k::K;
+use super::report::{Cmp, Criterion, Gate, Section, Why};
+use super::{decode, target};
 use crate::cli::BenchArgs;
-use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, OK, USAGE};
+use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, USAGE};
 use crate::model::{self, PoolArgs};
 
 /// `bench --suite parity`: a short generation on the shadow backend (greedy, or sampled by K14
@@ -17,7 +19,10 @@ use crate::model::{self, PoolArgs};
 /// CUDA and on the reference backend over the same memory, each output held to its tolerance
 /// (CUDA_KERNELS.md §6.1). The reference is a CPU oracle: on NemoChonk-Nano a token takes it
 /// seconds to minutes, so keep the prompt and `--max-tokens` small.
-pub fn parity(mut a: BenchArgs) -> Result<u8> {
+///
+/// A failed comparison fails the run (exit 9). None is no more than part of the evidence for G-N1,
+/// which is made of the device tests KP-01…KP-14 and P-11, so `--gate` never passes on this suite.
+pub fn parity(mut a: BenchArgs) -> Result<Gate> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench --suite parity needs an artifact"))?;
     a.engine.backend = crate::cli::BackendChoice::Shadow;
     let pool = PoolArgs::single();
@@ -76,11 +81,14 @@ pub fn parity(mut a: BenchArgs) -> Result<u8> {
                             "reference_only": reference_only, "failures": rep.failures, "outputs": fams});
         std::fs::write(path, serde_json::to_string_pretty(&report).unwrap_or_default()).map_err(|e| Fail::new(IO, format!("{}: {e}", path.display())))?;
     }
-    if pass {
-        Ok(OK)
-    } else {
-        Err(Fail::new(DEVICE_FAULT, format!("kernel parity failed: {} comparisons", rep.failed)))
+    if !pass {
+        return Err(Fail::new(DEVICE_FAULT, format!("kernel parity failed: {} comparisons", rep.failed)));
     }
+    let tests = Why::Protocol("G-N1 is the device tests KP-01…KP-14 and P-11 (cargo test --release -p sparkplug-cuda --features cuda)".into());
+    let c = Criterion::new("failed comparisons of this shadow run", rep.failed as f64, Cmp::AtMost, 0.0, "").withheld_if_held(Some(tests));
+    let gate = Gate::new("G-N1", "every kernel family within its tolerance of the reference", vec![c]);
+    let _ = writeln!(out, "{}", gate.line());
+    Ok(gate)
 }
 
 /// `bench --suite kernels`: where a decode step spends its time. The backend runs in profiling
@@ -88,23 +96,38 @@ pub fn parity(mut a: BenchArgs) -> Result<u8> {
 /// launch and sync overheads, and the step is slower than in normal operation. Bandwidth is the
 /// weight bytes a family streamed over that time (G-D0: K03, K06 and K13 ≥ 200 GB/s). Times are
 /// per token after the first; with drafts a step commits several, and the header gives both.
-pub fn kernels(a: BenchArgs) -> Result<u8> {
+///
+/// G-D0 also bounds a rate, which a profile cannot give: with `--gate` the decode suite measures it
+/// first, on an engine of its own, and the gate is judged on both ([`decode::kernels_gate`]).
+pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench --suite kernels needs an artifact"))?;
+    let rate = if a.gate && K::of(&a.engine) == K::Fixed(0) && a.temperature == 0.0 {
+        // One trace file holds one engine's run: the profile's.
+        let trace = a.engine.trace_out.take();
+        let s = decode::run(&a, None, a.temperature, "decode");
+        a.engine.trace_out = trace;
+        let s = s?;
+        println!("{}", Section { gates: vec![], ..s.clone() }.text());
+        Some(s)
+    } else {
+        None
+    };
     let pool = PoolArgs { profile: true, ..PoolArgs::single() };
     let m = model::open_ready(&artifact, &a.engine, &pool)?;
     let profile = m.profile.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "bench --suite kernels measures the CUDA backend"))?;
-    let (text, _) = target::bench_prompt(&a)?;
+    let (text, source) = target::bench_prompt(&a)?;
     let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
+    let k = K::of(&a.engine).on(m.engine.info().max_k);
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,
-        "sparkplug bench · suite kernels · backend {} · temperature {} · prompt {} tokens · max_tokens {} (profiling: one sync per launch)",
+        "sparkplug bench · suite kernels · backend {} · k {k} · temperature {} · prompt {} tokens · max_tokens {} (profiling: one sync per launch)",
         m.engine.info().backend,
         a.temperature,
         prompt.len(),
         a.max_tokens
     );
-    let (mut report, mut shape_report) = (vec![], vec![]);
+    let (mut report, mut shape_report, mut decode_gb_s) = (vec![], vec![], vec![]);
     // Pass 0 warms the device; pass 1 is reported. Prefill launches are taken at the first token,
     // decode launches at the end of the pass.
     for pass in 0..2 {
@@ -179,6 +202,9 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
                     f.weight_bytes as f64 / per as f64 / 1e6,
                     gbs
                 );
+                if name == "decode" && f.weight_bytes > 0 && f.seconds > 0.0 {
+                    decode_gb_s.push((*fam, f.weight_bytes as f64 / f.seconds / 1e9));
+                }
                 report.push(json!({"phase": name, "family": fam, "launches": f.launches, "seconds": f.seconds, "weight_bytes": f.weight_bytes,
                                    "gb_per_s": if f.seconds > 0.0 { f.weight_bytes as f64 / f.seconds / 1e9 } else { 0.0 }}));
             }
@@ -204,9 +230,14 @@ pub fn kernels(a: BenchArgs) -> Result<u8> {
             shape_report.push(json!({"launch": shape, "launches": f.launches, "seconds": f.seconds, "weight_bytes": f.weight_bytes}));
         }
     }
+    let fingerprint = target::fingerprint(&text);
+    let gate = decode::kernels_gate(&a, &target::local_info(&m, &artifact), k, &fingerprint, &decode_gb_s, rate.as_ref());
+    let _ = writeln!(out, "\n{}", gate.line());
     if let Some(path) = &a.report {
-        let r = json!({"suite": "kernels", "prompt_tokens": prompt.len(), "max_tokens": a.max_tokens, "families": report, "decode_by_matrix": shape_report});
+        let r = json!({"suite": "kernels", "k": k.json(), "temperature": a.temperature, "full_head": a.engine.no_head_screen, "prompt_source": source,
+                       "prompt_blake3_16": fingerprint, "prompt_tokens": prompt.len(), "max_tokens": a.max_tokens, "families": report,
+                       "decode_by_matrix": shape_report, "gates": [gate.to_json("kernels")]});
         std::fs::write(path, serde_json::to_string_pretty(&r).unwrap_or_default()).map_err(|e| Fail::new(IO, format!("{}: {e}", path.display())))?;
     }
-    Ok(OK)
+    Ok(gate)
 }

@@ -1,0 +1,118 @@
+This is the file `stock.py`:
+
+```python
+"""The stock of a small warehouse: shelves that hold parts, and a ledger of what moved."""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+class StockError(Exception):
+    """A movement the stock cannot make."""
+
+
+@dataclass
+class Shelf:
+    """A place with a label and room for a number of parts."""
+
+    label: str
+    capacity: int
+    parts: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def free(self) -> int:
+        return self.capacity - sum(self.parts.values())
+
+    def put(self, part: str, quantity: int) -> None:
+        if quantity <= 0:
+            raise StockError(f"cannot put {quantity} of {part} on {self.label}")
+        if quantity > self.free:
+            raise StockError(f"{self.label} has room for {self.free}, not for {quantity}")
+        self.parts[part] = self.parts.get(part, 0) + quantity
+
+    def take(self, part: str, quantity: int) -> None:
+        held = self.parts.get(part, 0)
+        if quantity <= 0 or quantity > held:
+            raise StockError(f"cannot take {quantity} of {part} from {self.label}, which holds {held}")
+        if quantity == held:
+            del self.parts[part]
+        else:
+            self.parts[part] = held - quantity
+
+
+@dataclass(frozen=True)
+class Movement:
+    """One line of the ledger: a part that came in (positive) or went out (negative)."""
+
+    part: str
+    quantity: int
+    label: str
+    at: datetime
+
+
+class Warehouse:
+    """Shelves by label, and every movement since the warehouse opened."""
+
+    def __init__(self, shelves: list[Shelf]) -> None:
+        self.shelves = {shelf.label: shelf for shelf in shelves}
+        self.ledger: list[Movement] = []
+
+    def shelf(self, label: str) -> Shelf:
+        try:
+            return self.shelves[label]
+        except KeyError:
+            raise StockError(f"there is no shelf {label}") from None
+
+    def receive(self, part: str, quantity: int, label: str) -> None:
+        self.shelf(label).put(part, quantity)
+        self._record(part, quantity, label)
+
+    def ship(self, part: str, quantity: int, label: str) -> None:
+        self.shelf(label).take(part, quantity)
+        self._record(part, -quantity, label)
+
+    def move(self, part: str, quantity: int, source: str, target: str) -> None:
+        """Moves parts between two shelves, or leaves both as they were."""
+        origin, destination = self.shelf(source), self.shelf(target)
+        origin.take(part, quantity)
+        try:
+            destination.put(part, quantity)
+        except StockError:
+            origin.put(part, quantity)
+            raise
+        self._record(part, -quantity, source)
+        self._record(part, quantity, target)
+
+    def count(self, part: str) -> int:
+        return sum(shelf.parts.get(part, 0) for shelf in self.shelves.values())
+
+    def _record(self, part: str, quantity: int, label: str) -> None:
+        self.ledger.append(Movement(part, quantity, label, datetime.now(timezone.utc)))
+
+
+def load(path: Path) -> Warehouse:
+    """Reads a warehouse from a CSV file with the columns label, capacity, part and quantity."""
+    shelves: dict[str, Shelf] = {}
+    with path.open(newline="", encoding="utf-8") as lines:
+        for row in csv.DictReader(lines):
+            shelf = shelves.setdefault(row["label"], Shelf(row["label"], int(row["capacity"])))
+            if row["part"]:
+                shelf.put(row["part"], int(row["quantity"]))
+    return Warehouse(list(shelves.values()))
+
+
+def save(warehouse: Warehouse, path: Path) -> None:
+    """Writes the shelves back in the format that `load` reads. The ledger is not kept."""
+    with path.open("w", newline="", encoding="utf-8") as lines:
+        writer = csv.writer(lines)
+        writer.writerow(["label", "capacity", "part", "quantity"])
+        for shelf in warehouse.shelves.values():
+            for part, quantity in shelf.parts.items() or [("", 0)]:
+                writer.writerow([shelf.label, shelf.capacity, part, quantity])
+```
+
+Rename the class `Shelf` to `Rack` and its method `take` to `pick`, where they are defined and wherever they are used. Leave everything else as it is, comments and messages included. Return the whole file in one code block and write nothing before or after it.

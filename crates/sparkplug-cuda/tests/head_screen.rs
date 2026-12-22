@@ -174,13 +174,25 @@ fn outputs<B: Backend>(b: &mut B, a: &SpkHeadArgs) -> Out {
     }
 }
 
-/// The device full head on the call's activations, with the same `rows`.
+/// The device full head on the call's activations, with the same `rows`, whose every row has the
+/// bits of a call of its own.
 fn full_head(b: &mut CudaBackend, a: &SpkHeadArgs) -> Vec<f32> {
     let (v, rows) = (a.head.n as usize, a.rows as usize);
-    let logits = put(b, &vec![0u8; rows * v * 4]);
-    let full = SpkHeadArgs { head: a.head, x: a.x, logits, ops: SPK_HEAD_FULL, rows: a.rows, row_sel: SPK_ROWS_ALL, ..Default::default() };
-    b.launch(&KernelCall::HeadScreen(&full)).unwrap();
-    f32s(&read(b, logits, rows * v * 4))
+    let mut run = |first: usize, n: usize| {
+        let (logits, x) = (put(b, &vec![0u8; n * v * 4]), a.x + (first * a.head.k as usize * 2) as u64);
+        let full = SpkHeadArgs { head: a.head, x, logits, ops: SPK_HEAD_FULL, rows: n as u32, row_sel: SPK_ROWS_ALL, ..Default::default() };
+        b.launch(&KernelCall::HeadScreen(&full)).unwrap();
+        f32s(&read(b, logits, n * v * 4))
+    };
+    let window = run(0, rows);
+    for r in 0..rows {
+        let alone = run(r, 1);
+        assert!(
+            window[r * v..(r + 1) * v].iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "the full head: row {r} of {rows} against the row alone"
+        );
+    }
+    window
 }
 
 fn rel(x: &[f32], reference: &[f32]) -> f64 {
@@ -241,7 +253,7 @@ fn check(dev: &mut CudaBackend, c: &Case) -> Seen {
 fn the_screen_keeps_the_candidates_of_the_reference() {
     let mut dev = CudaBackend::new().unwrap();
     let (mut few, mut many, mut overflowed) = (0, 0, 0);
-    // The 4-bit integer path of K03 (D a multiple of 512) and its MMA path, windows of 1 … 4
+    // The 4-bit integer path of K03 (D a multiple of 512) and its MMA path, windows of 1 … 8
     // rows, margins from none to everything, and heads of 1 to 64 screen blocks.
     for (k, &(v, d, rows, cap, margin)) in [
         (512usize, 512usize, 1u32, 512u32, 10.0f32),
@@ -254,6 +266,11 @@ fn the_screen_keeps_the_candidates_of_the_reference() {
         (65_536, 256, 3, 16, 1.0),
         (8192, 3072, 3, 512, 0.75),
         (8192, 3072, 1, 1, 0.0),
+        (16_384, 1024, 5, 512, 1.0),
+        (65_536, 256, 6, 64, 0.5),
+        (8192, 3072, 7, 512, 0.75),
+        (65_536, 512, 8, 512, 1.5),
+        (4096, 256, 8, 16, 0.0),
     ]
     .iter()
     .enumerate()
@@ -292,6 +309,7 @@ fn ties_flat_rows_and_wide_margins_take_the_exact_order() {
     check(&mut dev, &Case { min_rank: 100, ..Case::new(16_384, 512, 3, 512, 0.5, 11) });
     // The audit: the full head and the screen in one call.
     check(&mut dev, &Case { full: true, ..Case::new(8192, 512, 3, 512, 1.0, 12) });
+    check(&mut dev, &Case { full: true, ..Case::new(8192, 1024, 7, 512, 1.0, 13) });
 }
 
 #[test]
@@ -347,5 +365,39 @@ fn time_the_head_screen() {
             let out = outputs(&mut dev, &a);
             eprintln!("{rows} rows: {name:16} {us:8.1} us   candidates {:?}", &out.ctl.cand_count[..rows as usize]);
         }
+    }
+}
+
+/// Ignored timing aid: the screen at the main head's shape over the rows of a step program, 2 or 3
+/// for each of up to eight entries. `SPK_TIME_ROWS` narrows it to some row counts.
+#[test]
+#[ignore = "timing aid"]
+fn time_the_screen_of_a_step() {
+    use std::time::Instant;
+    let only = std::env::var("SPK_TIME_ROWS").ok().map(|v| v.split(',').map(|x| x.parse::<u32>().unwrap()).collect::<Vec<_>>());
+    let mut dev = CudaBackend::new().unwrap();
+    let (v, d) = (262_144usize, 3072usize);
+    let mut rng = Rng::new(1);
+    let codes: Vec<u8> = (0..v * d / 32).flat_map(|_| rng.next_u64().to_le_bytes()).collect();
+    let params: Vec<u8> = (0..v * d / 64).flat_map(|_| [0x00, 0x2C, 0x00, 0xAC]).collect(); // step 1/16, offset −1/16 (FP16)
+    let c = Case::new(v, d, 24, 512, 0.0, 2);
+    let x: Vec<f32> = (0..c.rows as usize * d).map(|_| rng.normal()).collect();
+    let h = Host { head: vec![0; (v / 16) * int4_stride(d as u64) as usize], codes, params, x: f32_to_bf16_bytes(&x) };
+    let ctl = put(&mut dev, &SpkStepCtl::default().to_bytes().repeat(8));
+    let a = SpkHeadArgs { ops: SPK_HEAD_SCREEN, ctl, ..place(&mut dev, &h, &c) };
+    for rows in only.unwrap_or(vec![8, 12, 16, 24]) {
+        let call = SpkHeadArgs { rows, entry_rows: if rows % 3 == 0 { 3 } else { 2 }, ..a };
+        let mut times: Vec<f64> = (0..9)
+            .map(|_| {
+                let t = Instant::now();
+                for _ in 0..10 {
+                    dev.launch(&KernelCall::HeadScreen(&call)).unwrap();
+                }
+                dev.sync().unwrap();
+                t.elapsed().as_secs_f64() * 1e5
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        eprintln!("{rows:>2} rows: median {:7.1} µs, best {:7.1}, {:5.1} GB/s", times[4], times[0], (v * d) as f64 * 0.3125 / times[4] / 1e3);
     }
 }

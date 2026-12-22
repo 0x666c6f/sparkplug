@@ -6,9 +6,16 @@
 //! A connection is opened before its request is written ([`Endpoint::connect`]), so the streams of
 //! one benchmark pass can all be connected before a barrier releases them together: the TCP
 //! handshake is then outside every timed interval.
+//!
+//! A request may stay silent for its timeout, and only an answer breaks the silence: on an event
+//! stream the `data:` events do, the `: keep-alive` comments a server sends while a request waits
+//! do not. A request the server never starts therefore ends in an error, however alive its
+//! connection looks.
+use std::cell::Cell;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Where requests go: `http://host:port`, a path prefix, and the bearer token if the server wants one.
@@ -142,8 +149,8 @@ impl Endpoint {
         format!("http://{}{}", self.authority(), self.base)
     }
 
-    /// Opens the TCP connection a request will use. `timeout` bounds the connect and every read
-    /// and write after it.
+    /// Opens the TCP connection a request will use. `timeout` bounds the connect, every write and
+    /// the silence before and inside the answer.
     pub fn connect(&self, timeout: Duration) -> Result<Connection, HttpError> {
         let addrs = (self.host.as_str(), self.port).to_socket_addrs().map_err(|e| HttpError::Connect(format!("{}: {e}", self.authority())))?;
         let mut last = format!("{} resolves to no address", self.authority());
@@ -151,9 +158,8 @@ impl Endpoint {
             match TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(10))) {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
-                    s.set_read_timeout(Some(timeout)).map_err(io_err)?;
                     s.set_write_timeout(Some(timeout)).map_err(io_err)?;
-                    return Ok(Connection { stream: s, ep: self.clone() });
+                    return Ok(Connection { stream: s, ep: self.clone(), timeout });
                 }
                 Err(e) => last = format!("{addr}: {e}"),
             }
@@ -174,6 +180,43 @@ impl Endpoint {
 pub struct Connection {
     stream: TcpStream,
     ep: Endpoint,
+    timeout: Duration,
+}
+
+/// How long an answer may stay silent, counted from the last thing that broke the silence.
+struct Silence {
+    limit: Duration,
+    since: Cell<Instant>,
+}
+
+impl Silence {
+    fn broken(&self) {
+        self.since.set(Instant::now());
+    }
+}
+
+/// The socket under a [`Silence`]: every read waits for what is left of it and no longer, so bytes
+/// that say nothing — a comment, a line sent byte by byte — buy a stalled answer no time.
+struct Timed {
+    stream: TcpStream,
+    silence: Rc<Silence>,
+    /// Any byte breaks the silence: the answer comes in one piece, not as events.
+    any_byte: bool,
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.silence.limit.saturating_sub(self.silence.since.get().elapsed());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        let n = self.stream.read(buf)?;
+        if self.any_byte {
+            self.silence.broken();
+        }
+        Ok(n)
+    }
 }
 
 enum BodyKind {
@@ -252,7 +295,8 @@ impl<R: BufRead> Read for Body<R> {
 struct Answer {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Body<BufReader<TcpStream>>,
+    body: Body<BufReader<Timed>>,
+    silence: Rc<Silence>,
 }
 
 impl Connection {
@@ -280,9 +324,12 @@ impl Connection {
         Ok(Instant::now())
     }
 
-    /// Reads the status line and the headers.
-    fn answer(&self) -> Result<Answer, HttpError> {
-        let mut r = BufReader::new(self.stream.try_clone().map_err(io_err)?);
+    /// Reads the status line and the headers. The silence starts here, the request being sent;
+    /// `any_byte` as in [`Timed`].
+    fn answer(&self, any_byte: bool) -> Result<Answer, HttpError> {
+        let silence = Rc::new(Silence { limit: self.timeout, since: Cell::new(Instant::now()) });
+        let stream = self.stream.try_clone().map_err(io_err)?;
+        let mut r = BufReader::new(Timed { stream, silence: silence.clone(), any_byte });
         let mut line = String::new();
         if r.read_line(&mut line).map_err(io_err)? == 0 {
             return Err(HttpError::Protocol("the server closed the connection without answering".into()));
@@ -314,13 +361,14 @@ impl Connection {
         } else {
             (BodyKind::UntilClose, 0)
         };
-        Ok(Answer { status, headers, body: Body { r, kind, left, started: false, done: false } })
+        silence.broken();
+        Ok(Answer { status, headers, body: Body { r, kind, left, started: false, done: false }, silence })
     }
 
     /// One request, its whole answer read.
     pub fn request(mut self, method: &str, path: &str, body: Option<&str>) -> Result<Response, HttpError> {
         self.send(method, path, body, "application/json, text/plain")?;
-        let mut a = self.answer()?;
+        let mut a = self.answer(true)?;
         let mut bytes = vec![];
         a.body.read_to_end(&mut bytes).map_err(io_err)?;
         Ok(Response { status: a.status, headers: a.headers, body: bytes })
@@ -329,10 +377,12 @@ impl Connection {
     /// POSTs `body` and reads the answer as server-sent events: `on_event(data, arrival)` for the
     /// payload of each `data:` event, in order, until `[DONE]`, the end of the stream, or until it
     /// returns `false` (the client then hangs up). An event's arrival is the moment the blank line
-    /// that completes it was read. Any status but 200 is an error carrying the body.
+    /// that completes it was read. Any status but 200 is an error carrying the body, and so is a
+    /// stream without an event for the connection's timeout, whatever comments it carries.
     pub fn post_sse(mut self, path: &str, body: &str, on_event: &mut dyn FnMut(&str, Instant) -> bool) -> Result<SseOutcome, HttpError> {
         let sent = self.send("POST", path, Some(body), "text/event-stream")?;
-        let a = self.answer()?;
+        let a = self.answer(false)?;
+        let silence = a.silence;
         let mut r = BufReader::new(a.body);
         if a.status != 200 {
             let mut text = String::new();
@@ -342,13 +392,20 @@ impl Connection {
         let (mut data, mut line, mut pending) = (String::new(), String::new(), false);
         loop {
             line.clear();
-            if r.read_line(&mut line).map_err(io_err)? == 0 {
+            let n = r.read_line(&mut line).map_err(|e| match io_err(e) {
+                HttpError::Io(m) if silence.since.get().elapsed() >= silence.limit => {
+                    HttpError::Io(format!("{m}: no event for {} s, keep-alive comments aside", silence.limit.as_secs_f64()))
+                }
+                other => other,
+            })?;
+            if n == 0 {
                 return Ok(SseOutcome { end: SseEnd::Closed, sent });
             }
             let l = line.trim_end_matches(['\r', '\n']);
             if l.is_empty() {
                 if pending {
                     let at = Instant::now();
+                    silence.broken();
                     if data == "[DONE]" {
                         return Ok(SseOutcome { end: SseEnd::Done, sent });
                     }
@@ -566,6 +623,58 @@ mod tests {
             .unwrap();
         assert_eq!((out.end, ticks), (SseEnd::HungUp, 3));
         assert!(rx.recv_timeout(T).unwrap() >= 3, "the server saw the disconnect and stopped");
+    }
+
+    #[test]
+    fn only_events_break_the_silence_of_a_stream() {
+        let url = serve(|req, mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+            let every = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+            if req.body.contains("events") {
+                // Slower as a whole than the timeout, never silent for as long.
+                for _ in 0..6 {
+                    every(100);
+                    let _ = s.write_all(b": keep-alive\n\ndata: tick\n\n");
+                }
+                let _ = s.write_all(b"data: [DONE]\n\n");
+            } else if req.body.contains("comments") {
+                while s.write_all(b": keep-alive\n\n").is_ok() {
+                    every(20);
+                }
+            } else {
+                let _ = s.write_all(b"data: ");
+                while s.write_all(b"x").is_ok() {
+                    every(20);
+                }
+            }
+        });
+        // On a machine with more work than cores, the server's thread may not run for 0.4 s. A report
+        // of that (`starved`) says nothing about events and comments, so the client asks again.
+        let ask = |what: &str, starved: fn(&str) -> bool| {
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let (t0, mut n) = (Instant::now(), 0);
+                let conn = Endpoint::parse(&url, None).unwrap().connect(Duration::from_millis(400)).unwrap();
+                let r = conn.post_sse("/x", what, &mut |_, _| {
+                    n += 1;
+                    true
+                });
+                let r = r.map(|o| o.end);
+                if tries == 20 || !matches!(&r, Err(HttpError::Io(m)) if starved(m)) {
+                    return (r, n, t0.elapsed());
+                }
+            }
+        };
+        let (r, n, took) = ask("events", |m| m.starts_with("timed out"));
+        assert_eq!((r, n), (Ok(SseEnd::Done), 6));
+        assert!(took >= Duration::from_millis(600), "{took:?}");
+        for what in ["comments", "one endless line"] {
+            let (r, n, took) = ask(what, |m| m == "timed out waiting for the server");
+            let Err(HttpError::Io(m)) = r else { panic!("{what}: {r:?}") };
+            assert_eq!((m.as_str(), n), ("timed out waiting for the server: no event for 0.4 s, keep-alive comments aside", 0), "{what}");
+            assert!(took >= Duration::from_millis(400) && took < T, "{what}: {took:?}");
+        }
     }
 
     #[test]

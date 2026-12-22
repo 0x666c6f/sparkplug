@@ -14,7 +14,7 @@ use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, Tenso
 use sparkplug_core::{ArchId, BlockIdx, RecipeId, WeightError};
 
 use crate::checksum::{blake3, crc32c};
-use crate::header::{FileFooter, FileHeader, FOOTER_BYTES, HEADER_BYTES};
+use crate::header::{FileFooter, FileHeader, CHECKSUM_CRC32C, FOOTER_BYTES, HEADER_BYTES};
 use crate::tables::{decode_tensor, SectionEntry, SectionKind, SECTION_HOT};
 use crate::FormatError;
 
@@ -43,9 +43,9 @@ pub enum Validation {
     /// Rules 1–6 of §9, and the CRC32C and BLAKE3 of every metadata section.
     #[default]
     Full,
-    /// Rules 1–6 only: the serving path (§7.4 step 3). `index_blake3` covers every byte of the
-    /// metadata sections, so their own checksums can disagree only if the writer was wrong, and
-    /// that is `convert --verify`'s to find.
+    /// Rules 1–6 only: the serving path (§7.4 step 3), which goes on to rule 8. `index_blake3`
+    /// covers every byte of the metadata sections, so their own checksums can disagree only if the
+    /// writer was wrong, and that is `convert --verify`'s to find.
     Serving,
 }
 
@@ -185,9 +185,18 @@ impl Artifact {
                         return invalid(format!("{n}: W25 sign mask {:#x} is not the one the kernels are built for", t.aux));
                     }
                 }
+                Some(TensorFormat::RawE4M3) => {
+                    let scale = u32::try_from(t.aux).ok().map(f32::from_bits).filter(|s| s.is_finite() && *s > 0.0);
+                    if scale.is_none() {
+                        return invalid(format!("{n}: {:#x} is not the scale of its codes, a positive FP32", t.aux));
+                    }
+                }
                 _ => {}
             }
-            idx.insert((t.role, t.layer), i);
+            // Only one of the two would be served. A role of a later version may have several.
+            if let (Some(first), Some(role)) = (idx.insert((t.role, t.layer), i), t.role()) {
+                return invalid(format!("{n}: a second {role:?} in layer {}, after {}", t.layer, tensors[first].name));
+            }
         }
         Ok(Artifact { header, footer, sections, tensors, index: idx })
     }
@@ -538,6 +547,8 @@ pub struct LoadReport {
     pub alloc_s: f64,
     /// Filling those allocations from the file.
     pub copy_s: f64,
+    /// Holding the device's copies against the artifact's CRC32C (tier C); not part of `copy_s`.
+    pub check_s: f64,
     /// First streaming pass over the zero-copy sections (device page-table entries).
     pub prefault_s: f64,
     /// `mlock2(MLOCK_ONFAULT)` (step 7).
@@ -603,9 +614,9 @@ impl MmapStore {
     }
 
     /// Steps 1–4 of §7.4, in order: the header and footer checks, the 2 MiB-congruent mapping,
-    /// the index check and the tables, the advice. It needs no backend and touches no payload
-    /// byte (unless `opts.verify_payload`), so a caller may run it beside device creation and
-    /// finish with [`MmapStore::place_on`]. The store it returns is the host mapping.
+    /// the index check, the tables and the inventory, the advice. It needs no backend and touches
+    /// no payload byte (unless `opts.verify_payload`), so a caller may run it beside device creation
+    /// and finish with [`MmapStore::place_on`]. The store it returns is the host mapping.
     pub fn prepare(path: &Path, opts: &OpenOptions) -> Result<(MmapStore, LoadReport), FormatError> {
         let t0 = Instant::now();
         let (header, footer, file) = Artifact::open_head(path)?;
@@ -616,6 +627,8 @@ impl MmapStore {
         let t = Instant::now();
         let p0 = header.payload_offset;
         let art = Artifact::parse_index(header, footer, &map.bytes()[4096..p0 as usize], opts.validation)?;
+        let params = meta(&art, map.bytes(), MetaKind::Params).ok_or_else(|| FormatError::Invalid("no META_PARAMS".into()))?;
+        crate::contents::check(&art, params)?;
         let verify_s = head_s + t.elapsed().as_secs_f64();
         let span = art.payload_span();
         // Failures are not fatal: the kernel may not support huge pages here. With the advice, a
@@ -672,10 +685,12 @@ impl MmapStore {
         Ok((self, rep))
     }
 
-    /// Payload sections, hot ones first, then by offset.
+    /// The payload sections a tier makes resident, hot ones first, then by offset. The n-gram table
+    /// is none of them: larger than all of a model but its experts, and read a few rows a token, it
+    /// stays in the mapping, and in the page cache as far as there is room.
     fn payload_sections(&self) -> Vec<(usize, SectionEntry)> {
-        let mut order: Vec<(usize, SectionEntry)> =
-            self.art.sections.iter().cloned().enumerate().filter(|(_, s)| s.kind().is_some_and(|k| !k.is_meta()) && s.bytes > 0).collect();
+        let resident = |s: &SectionEntry| s.bytes > 0 && s.kind().is_some_and(|k| !k.is_meta() && k != SectionKind::Ngram);
+        let mut order: Vec<(usize, SectionEntry)> = self.art.sections.iter().cloned().enumerate().filter(|(_, s)| resident(s)).collect();
         order.sort_by_key(|(_, s)| (s.flags & SECTION_HOT == 0, s.offset));
         order
     }
@@ -711,6 +726,58 @@ impl MmapStore {
         }
     }
 
+    /// Copies the bytes of section `s` from the mapping to backend memory at `dst`.
+    fn copy_section(&self, backend: &mut dyn Backend, dst: u64, s: &SectionEntry, kernel_copy: bool) -> Result<(), FormatError> {
+        let src = &self.map.bytes()[s.offset as usize..(s.offset + s.bytes) as usize];
+        // Whole 16-byte words through the streaming kernel when the device can read the mapping;
+        // the rest (or everything, elsewhere) as ordered host writes.
+        let mut done = 0u64;
+        if kernel_copy {
+            let n16 = s.bytes / 16 * 16;
+            if n16 > 0 && backend.stream_copy(dst, src.as_ptr() as u64, n16).map_err(backend_err)?.is_some() {
+                done = n16;
+            }
+        }
+        const CHUNK: u64 = 256 << 20;
+        for (k, c) in src[done as usize..].chunks(CHUNK as usize).enumerate() {
+            backend.write(dst + done + k as u64 * CHUNK, c).map_err(backend_err)?;
+        }
+        Ok(())
+    }
+
+    /// Holds the backend's copy of section `i` against the CRC32C the artifact stores of each of its
+    /// tensors, and copies the section once more when one differs. A program that runs on damaged
+    /// weights still answers, only with other tokens, so nothing later would notice. Returns the
+    /// seconds taken; does nothing on a backend without the kernel.
+    fn check_copy(&self, backend: &mut dyn Backend, dst: u64, i: usize, s: &SectionEntry, kernel_copy: bool) -> Result<f64, FormatError> {
+        let t0 = Instant::now();
+        if self.art.header.checksum_kind & CHECKSUM_CRC32C != 0 {
+            if let Some(what) = self.damaged_copy(backend, dst, i, s)? {
+                tracing::warn!("device memory holds a damaged copy of {what}; copying section {i} again");
+                self.copy_section(backend, dst, s, kernel_copy)?;
+                if let Some(what) = self.damaged_copy(backend, dst, i, s)? {
+                    return Err(FormatError::Checksum(format!("device memory holds a damaged copy of {what} (`--verify-payload` checks the file itself)")));
+                }
+            }
+        }
+        Ok(t0.elapsed().as_secs_f64())
+    }
+
+    /// The first tensor of section `i` whose copy, at `dst` for the section's first byte, does not
+    /// have the artifact's CRC32C.
+    fn damaged_copy(&self, backend: &mut dyn Backend, dst: u64, i: usize, s: &SectionEntry) -> Result<Option<String>, FormatError> {
+        for t in self.art.tensors.iter().filter(|t| t.section_index as usize == i) {
+            match backend.crc32c(dst + (t.offset - s.offset), t.bytes).map_err(backend_err)? {
+                None => break,
+                Some(crc) if crc != t.crc32c => {
+                    return Ok(Some(format!("tensor {}: its CRC32C is {crc:#010x}, the artifact has {:#010x}", t.name, t.crc32c)));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// Step 7: `mlock2(MLOCK_ONFAULT)` on `sections`; returns the bytes locked and the seconds
     /// taken. Strict (`--mlock on`): a refusal is an error. Otherwise (`auto`) nothing is locked
     /// when `RLIMIT_MEMLOCK` is below the total or the kernel refuses, and the load goes on.
@@ -742,10 +809,16 @@ impl MmapStore {
         Ok((want, t.elapsed().as_secs_f64()))
     }
 
-    /// Step 8: `EMBED` is read one row at a time.
+    /// Step 8: `EMBED` and `NGRAM` are read one row at a time. Nothing has read `NGRAM` in, and where
+    /// huge pages are advised the kernel reads 2 MiB for a row of 128 bytes, whatever else it is told.
     fn advise_random_access(&self) {
-        for s in self.art.sections.iter().filter(|s| s.kind() == Some(SectionKind::Embed) && s.bytes > 0) {
-            self.map.advise(s.offset, s.bytes, libc::MADV_RANDOM);
+        for s in self.art.sections.iter().filter(|s| s.bytes > 0) {
+            if s.kind() == Some(SectionKind::Ngram) {
+                self.map.advise(s.offset, s.bytes, libc::MADV_NOHUGEPAGE);
+            }
+            if matches!(s.kind(), Some(SectionKind::Embed | SectionKind::Ngram)) {
+                self.map.advise(s.offset, s.bytes, libc::MADV_RANDOM);
+            }
         }
     }
 
@@ -873,9 +946,13 @@ impl MmapStore {
         }
         if !zero_copy.is_empty() {
             if policy == ResidencyPolicy::Registered {
-                // One registration of the whole payload span, rounded up to a page.
+                // One registration from the start of the payload to the end of the last section served,
+                // rounded up to a page. Registering reads the pages in where a device walks the host's
+                // page tables, so the n-gram table, which comes after them all, is left out of it.
                 let t = Instant::now();
-                let (p0, span) = (store.art.header.payload_offset, store.art.payload_span().next_multiple_of(4096));
+                let end = zero_copy.iter().map(|(_, s)| s.offset + s.bytes).max().expect("there are some");
+                let p0 = store.art.header.payload_offset;
+                let span = (end - p0).next_multiple_of(4096);
                 let region = HostRegion { addr: store.map.base as u64 + p0, bytes: span.min(store.map.len as u64 - p0) };
                 let dev = backend.adopt(region, true).map_err(backend_err)?;
                 if dev != region.addr {
@@ -915,26 +992,14 @@ impl MmapStore {
                         .ok_or_else(|| FormatError::Unsupported("pinned memory is not host-visible on this backend".into()))?;
                     store.fill_pinned(host, s)?;
                 } else {
-                    let src = &store.map.bytes()[s.offset as usize..(s.offset + s.bytes) as usize];
-                    // Whole 16-byte words through the streaming kernel when the device can read
-                    // the mapping; the rest (or everything, elsewhere) as ordered host writes.
-                    let mut done = 0u64;
-                    if kernel_copy {
-                        let n16 = s.bytes / 16 * 16;
-                        if n16 > 0 && backend.stream_copy(buf.dev, src.as_ptr() as u64, n16).map_err(backend_err)?.is_some() {
-                            done = n16;
-                        }
-                    }
-                    const CHUNK: u64 = 256 << 20;
-                    for (k, c) in src[done as usize..].chunks(CHUNK as usize).enumerate() {
-                        backend.write(buf.dev + done + k as u64 * CHUNK, c).map_err(backend_err)?;
-                    }
+                    store.copy_section(backend, buf.dev, s, kernel_copy)?;
+                    rep.check_s += store.check_copy(backend, buf.dev, *i, s, kernel_copy)?;
                 }
                 if opts.drop_page_cache {
                     crate::pagecache::drop_range(&store.file, s.offset, s.bytes);
                 }
             }
-            rep.copy_s = t.elapsed().as_secs_f64();
+            rep.copy_s = t.elapsed().as_secs_f64() - rep.check_s;
             let total: u64 = copied.iter().map(|(_, s)| s.bytes).sum();
             if pinned {
                 rep.pinned_bytes = total;
@@ -965,6 +1030,7 @@ impl MmapStore {
             register_s = rep.register_s,
             alloc_s = rep.alloc_s,
             copy_s = rep.copy_s,
+            check_s = rep.check_s,
             prefault_s = rep.prefault_s,
             mlock_s = rep.mlock_s,
             total_s = rep.total_s,

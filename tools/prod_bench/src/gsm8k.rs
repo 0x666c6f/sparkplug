@@ -28,7 +28,9 @@ use crate::stats;
 pub const INSTRUCTION: &str =
     "Solve the math problem concisely step-by-step. End with a final line of the form #### <number> with no units or commas in the number.\n\n";
 
-/// G-Q1 (SPEC §10).
+/// G-Q1 (SPEC §10), and the run it is judged on.
+pub const GATE_CONCURRENCY: u64 = 1;
+pub const GATE_MAX_TOKENS: u64 = 1024;
 pub const GATE_ITEMS: usize = 300;
 pub const GATE_MIN_CORRECT: u64 = 285;
 pub const GATE_ALPHA: f64 = 0.05;
@@ -247,7 +249,7 @@ pub fn summary(rows: &[Value], wall_s: Option<f64>) -> Value {
         "no_extract_count": rows.iter().filter(|r| r["pred"].is_null()).count(),
         "mean_completion_tokens": if n > 0 { tokens as f64 / n as f64 } else { 0.0 }, "total_completion_tokens": tokens,
         "wall_s": wall_s, "agg_tok_s": wall_s.filter(|w| *w > 0.0).map(|w| tokens as f64 / w),
-        "errors": rows.iter().filter(|r| r.get("error").is_some_and(|e| !e.is_null())).count(),
+        "errors": rows.iter().filter(|r| failed(r)).count(),
     })
 }
 
@@ -263,6 +265,11 @@ pub fn load_rows(path: &Path) -> Result<Vec<Value>, String> {
         rows.push(v);
     }
     Ok(rows)
+}
+
+/// Whether a row stands for a request that failed rather than for an answer.
+pub fn failed(row: &Value) -> bool {
+    row.get("error").is_some_and(|e| !e.is_null()) || row["finish_reason"] == "error"
 }
 
 /// Rows keyed by `idx`, with the compact fields a pairing and a report need.
@@ -291,6 +298,8 @@ pub struct Paired {
     /// `idx` present on one side only.
     pub only_control: Vec<u64>,
     pub only_candidate: Vec<u64>,
+    /// `idx` whose request failed on the control: paired with nothing.
+    pub control_failed: Vec<u64>,
 }
 
 impl Paired {
@@ -298,12 +307,16 @@ impl Paired {
         json!({
             "items": self.items, "control_correct": self.control_correct, "candidate_correct": self.candidate_correct,
             "both_correct": self.both_correct, "both_wrong": self.both_wrong, "lost": self.lost, "gained": self.gained,
-            "exact_two_sided_p": self.p, "only_control": self.only_control, "only_candidate": self.only_candidate,
+            "exact_two_sided_p": self.p, "only_control": self.only_control, "only_candidate": self.only_candidate, "control_failed": self.control_failed,
         })
     }
 }
 
 /// Pairs two runs; the gold of every shared item must agree (as the baseline's analysis asserts).
+///
+/// A failure is never counted in the candidate's favour. A request that failed on the control is not
+/// a wrong answer the candidate can beat: its item is left out and listed. One that failed on the
+/// candidate is an answer it did not give, and wrong.
 pub fn pair(control: &[Value], candidate: &[Value]) -> Result<Paired, String> {
     let by_idx = |rows: &[Value]| -> Result<BTreeMap<u64, Value>, String> {
         let mut m = BTreeMap::new();
@@ -332,6 +345,7 @@ pub fn pair(control: &[Value], candidate: &[Value]) -> Result<Paired, String> {
         p: 1.0,
         only_control: a.keys().filter(|k| !b.contains_key(k)).copied().collect(),
         only_candidate: b.keys().filter(|k| !a.contains_key(k)).copied().collect(),
+        control_failed: vec![],
     };
     for (idx, x) in &a {
         let Some(y) = b.get(idx) else { continue };
@@ -340,8 +354,12 @@ pub fn pair(control: &[Value], candidate: &[Value]) -> Result<Paired, String> {
                 return Err(format!("idx {idx}: gold {gx} on one side, {gy} on the other: not the same test set"));
             }
         }
+        if failed(x) {
+            p.control_failed.push(*idx);
+            continue;
+        }
         p.items += 1;
-        let (cx, cy) = (x["correct"] == true, y["correct"] == true);
+        let (cx, cy) = (x["correct"] == true, y["correct"] == true && !failed(y));
         p.control_correct += cx as u64;
         p.candidate_correct += cy as u64;
         match (cx, cy) {
@@ -435,6 +453,32 @@ mod tests {
         let p = pair(&rows(&[true, true]), &rows(&[true])).unwrap();
         assert_eq!((p.items, p.only_control.clone()), (1, vec![1]));
         assert!(pair(&[json!({"idx": 1}), json!({"idx": 1})], &[]).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn a_failed_control_request_is_not_a_wrong_answer() {
+        // The control answered 288 of 300 and failed on 12 the candidate answers; the candidate
+        // loses 12 others. Counted as wrong answers the 12 failures would hide the loss: p = 1.
+        let row = |idx: u64, correct: bool| json!({"idx": idx, "gold": "1", "correct": correct, "finish_reason": "stop"});
+        let error = |idx: u64| json!({"idx": idx, "gold": "1", "correct": false, "finish_reason": "error", "error": "HTTP 500"});
+        let control: Vec<Value> = (0..300).map(|i| if i < 12 { error(i) } else { row(i, true) }).collect();
+        let candidate: Vec<Value> = (0..300).map(|i| row(i, !(100..112).contains(&i))).collect();
+        assert_eq!(mcnemar_as_wrong_answers(&control, &candidate), 1.0);
+        let p = pair(&control, &candidate).unwrap();
+        assert_eq!((p.items, p.lost.len(), p.gained.len(), p.control_failed.clone()), (288, 12, 0, (0..12).collect::<Vec<u64>>()));
+        assert!(p.p < 0.001, "{}", p.p);
+        assert_eq!(p.json()["control_failed"].as_array().map(Vec::len), Some(12));
+        // The other way round every failure is a loss, whatever `correct` says.
+        let mut broken = candidate.clone();
+        broken[50] = json!({"idx": 50, "gold": "1", "correct": true, "finish_reason": "error"});
+        let p = pair(&(0..300).map(|i| row(i, true)).collect::<Vec<_>>(), &broken).unwrap();
+        assert_eq!((p.items, p.lost.len(), p.control_failed.len()), (300, 13, 0));
+        assert!(!failed(&json!({"idx": 1, "error": null, "finish_reason": "length"})) && failed(&json!({"finish_reason": "error"})));
+    }
+
+    fn mcnemar_as_wrong_answers(control: &[Value], candidate: &[Value]) -> f64 {
+        let differ = |a: bool| control.iter().zip(candidate).filter(|(x, y)| (x["correct"] == true) == a && (y["correct"] == true) != a).count() as u64;
+        stats::mcnemar_exact(differ(true), differ(false))
     }
 
     #[test]

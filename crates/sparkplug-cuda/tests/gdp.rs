@@ -4,7 +4,7 @@
 //! after 256 free-running steps. Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
 
-use sparkplug_core::backend::{Backend, Dev, KernelCall, MemClass, SpkGdpDecodeArgs, SpkGdpPrefillArgs, SpkSlotView, SpkStepCtl};
+use sparkplug_core::backend::{Backend, Dev, KernelCall, MemClass, SpkGdpDecodeArgs, SpkGdpPrefillArgs, SpkSlotView, SpkStepCtl, SPK_GDP_FACTOR_COMMIT};
 use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, f32_to_bf16_bytes};
 use sparkplug_core::reference::k09::{step, GdpState, GdpWeights};
@@ -13,7 +13,8 @@ use sparkplug_cuda::CudaBackend;
 
 const G: GdpGeom = GdpGeom { heads: 24, key_dim: 128, value_dim: 64, householder: 3 };
 const D: usize = 3072;
-const ENTRIES: u32 = 4;
+/// The ring of the longest windows: the state before a step and after each of its eight rows.
+const ENTRIES: u32 = 9;
 
 struct Setup {
     a: SpkGdpDecodeArgs,
@@ -267,20 +268,23 @@ fn p11_prefill_is_bit_identical_to_repeated_decode_steps_on_the_device() {
     assert!(p.checkpoint == d.checkpoint, "checkpoint at 64 differs");
     assert!(p.out == d.out, "outputs differ");
     assert!(split(&p.state).0.iter().any(|&v| v != 0.0));
-    // Decode over a window of several rows reaches the same state as one row per step.
-    let s = setup(&mut b, rows);
-    let mut base = 0u32;
-    for chunk in (0..rows as u64).collect::<Vec<_>>().chunks(3) {
-        let (r, n) = (chunk[0], chunk.len() as u32);
-        b.write(s.ctl, &SpkStepCtl { ring_base: base, ..Default::default() }.to_bytes()).unwrap();
-        let width = (G.conv_channels() + G.o_dim()) as u64;
-        let step = SpkGdpDecodeArgs { u: s.a.u + r * width * 2, x: s.a.x + r * D as u64 * 2, out: s.a.out + r * G.o_dim() as u64 * 2, rows: n, ..s.a };
-        b.launch(&KernelCall::GdpDecode(&step)).unwrap();
-        b.sync().unwrap();
-        base = (base + n) % ENTRIES;
+    // Decode over windows of several rows, whatever their size, reaches the same state as one row
+    // per step.
+    for window in 2..=8 {
+        let s = setup(&mut b, rows);
+        let mut base = 0u32;
+        for chunk in (0..rows as u64).collect::<Vec<_>>().chunks(window) {
+            let (r, n) = (chunk[0], chunk.len() as u32);
+            b.write(s.ctl, &SpkStepCtl { ring_base: base, ..Default::default() }.to_bytes()).unwrap();
+            let width = (G.conv_channels() + G.o_dim()) as u64;
+            let step = SpkGdpDecodeArgs { u: s.a.u + r * width * 2, x: s.a.x + r * D as u64 * 2, out: s.a.out + r * G.o_dim() as u64 * 2, rows: n, ..s.a };
+            b.launch(&KernelCall::GdpDecode(&step)).unwrap();
+            b.sync().unwrap();
+            base = (base + n) % ENTRIES;
+        }
+        assert!(read(&mut b, s.ring + base as u64 * G.state_bytes(), G.state_bytes()) == d.state, "windows of {window} rows: the state");
+        assert!(read(&mut b, s.a.out, rows as u64 * G.o_dim() as u64 * 2) == d.out, "windows of {window} rows: the outputs");
     }
-    assert!(read(&mut b, s.ring + base as u64 * G.state_bytes(), G.state_bytes()) == d.state, "a 3-row window differs");
-    assert!(read(&mut b, s.a.out, rows as u64 * G.o_dim() as u64 * 2) == d.out, "3-row window outputs differ");
 }
 
 /// §6.1 for one pass: output `rel ≤ 1e-5` before the BF16 store, stored outputs within one BF16
@@ -324,4 +328,60 @@ fn the_state_after_256_free_running_steps_meets_the_drift_bound() {
     let got = decode(&mut CudaBackend::new().expect("backend"), rows);
     let want = decode(&mut ReferenceBackend::new(), rows);
     meets_the_reference("K09 at model geometry, free-running", rows, &got, &want);
+}
+
+/// `cargo test --release -p sparkplug-cuda --features cuda --test gdp -- --ignored --nocapture`:
+/// the time of one K09 launch, by entries and rows of their windows, with and without the longest
+/// chain of factor records that a window of as many rows leaves. As in a step, the launches walk
+/// 32 mixers, so the weights and the states come from memory and not from the L2.
+#[test]
+#[ignore = "timing aid"]
+fn time_the_step_by_rows() {
+    use std::time::Instant;
+    const MIXERS: u64 = 32;
+    const PASSES: usize = 6;
+    const RING: u32 = 9;
+    let g = G;
+    let mut b = CudaBackend::new().expect("backend");
+    let mixers: Vec<Setup> = (0..MIXERS).map(|_| setup(&mut b, 24)).collect();
+    let entry_bytes = MIXERS * g.state_bytes();
+    let ring = b.alloc(8 * RING as u64 * entry_bytes, MemClass::State).unwrap().dev;
+    let views: Vec<u8> = (0..8)
+        .flat_map(|e| {
+            SpkSlotView { ring: ring + e * RING as u64 * entry_bytes, ring_entries: RING, recurrent_bytes: entry_bytes, ..Default::default() }.to_bytes()
+        })
+        .collect();
+    let slot = put(&mut b, &views, MemClass::Control);
+    for (entries, rows) in [(1u32, 1u32), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8), (3, 3), (4, 2), (8, 1), (8, 2), (8, 3)] {
+        let mut line = vec![];
+        for chain in if rows > 1 { vec![0, rows - 1] } else { vec![0] } {
+            let c = SpkStepCtl { ring_base: 8, commit_row: chain, position: 30, ..Default::default() };
+            let ctl = put(&mut b, &c.to_bytes().repeat(entries as usize), MemClass::Control);
+            let step = |b: &mut CudaBackend| {
+                mixers.iter().zip(0..).try_for_each(|(m, l)| {
+                    let own = SpkGdpDecodeArgs { u: mixers[0].a.u, x: mixers[0].a.x, out: mixers[0].a.out, records: mixers[0].a.records, ctl, slot, ..m.a };
+                    let ring_offset = l * g.state_bytes();
+                    let entry_rows = if entries > 1 { rows } else { 0 };
+                    let a = SpkGdpDecodeArgs { ring_offset, rows: entries * rows, entry_rows, flags: SPK_GDP_FACTOR_COMMIT, ..own };
+                    b.launch(&KernelCall::GdpDecode(&a))
+                })
+            };
+            if let Err(e) = step(&mut b) {
+                line.push(format!("{e}"));
+                break;
+            }
+            b.sync().unwrap();
+            let mut us: Vec<f64> = (0..15)
+                .map(|_| {
+                    let t = Instant::now();
+                    (0..PASSES).for_each(|_| step(&mut b).unwrap());
+                    b.sync().unwrap();
+                    t.elapsed().as_secs_f64() * 1e6 / (PASSES as u64 * MIXERS) as f64
+                })
+                .collect();
+            us.sort_by(f64::total_cmp);
+            line.push(format!("{chain} records {:.2} us (best {:.2})", us[us.len() / 2], us[0]));
+        }
+        println!("K09, {entries} entries of {rows} rows, a launch: {}", line.join(", "));
+    }
 }

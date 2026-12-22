@@ -1,4 +1,4 @@
-//! B-1…B-12: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
+//! B-1…B-14: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
 //! `min(max_concurrency, slots)` requests between `Admitted` and `Finalizing`, each in its own
 //! slot with its own GDP ring, decoding side by side in shared step programs, with outputs
 //! identical to isolated runs.
@@ -8,11 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use sparkplug_core::arch::{ArchSpec, BoundArch, Limits, ModelArch, ScratchMap, ScratchPlan, StateGeometry, TensorReq};
 use sparkplug_core::backend::{KernelCall, SpkStepCtl};
-use sparkplug_core::engine::{emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RequestState as S};
-use sparkplug_core::ids::TokenId;
-use sparkplug_core::telemetry::{HeadFallback, Mode};
-use sparkplug_core::{CachePolicy, Engine, SamplingParams, StatePool};
+use sparkplug_core::engine::{
+    emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, KPolicy, RequestState as S, StepCosts,
+};
+use sparkplug_core::error::ArchError;
+use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
+use sparkplug_core::telemetry::{HeadFallback, Mode, SpanKind};
+use sparkplug_core::{CachePolicy, Engine, SamplingParams, StatePool, WeightStore};
 
 fn cached(ev: &[Event]) -> u32 {
     match ev[0] {
@@ -193,12 +197,7 @@ fn together(r: &Rig, requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
 /// Like [`together`], but the first request's prefill waits until all are queued: they decode
 /// side by side from the first ticks on. `r` pauses at `prefill_start` while `on` is set.
 fn side_by_side(r: &Rig, on: &AtomicBool, requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
-    let first = r.engine.submit(requests[0].clone()).unwrap();
-    r.gate.wait_paused();
-    let rest: Vec<_> = requests[1..].iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
-    on.store(false, Ordering::SeqCst);
-    r.gate.release();
-    std::iter::once(first).chain(rest).map(|g| emitted_tokens(&g.collect_blocking())).collect()
+    start_together(r, on, requests).into_iter().map(|g| emitted_tokens(&g.collect_blocking())).collect()
 }
 
 /// B-7: slots that share a step program emit what each emits alone — greedy and sampled, drawn
@@ -316,10 +315,11 @@ fn b10_a_cancelled_entry_leaves_the_batch() {
     }
 }
 
-/// B-11: a tick runs one prefill pass, for the prompt that has had the fewest: a decoding slot
-/// takes a step between any two passes, and a short prompt behind a long one waits for one pass.
+/// B-11: a round runs one long prefill pass, by turns for the first prompt in line and for the
+/// shortest: a decoding slot takes a step between any two passes, and a short prompt behind a long
+/// one waits for one pass at most.
 #[test]
-fn b11_a_tick_runs_one_prefill_pass_between_two_steps() {
+fn b11_a_round_runs_one_long_prefill_pass_between_two_steps() {
     let on = Arc::new(AtomicBool::new(true));
     // The rows of each prefill pass, 0 for a step program.
     let log = Arc::new(Mutex::new(vec![]));
@@ -341,10 +341,10 @@ fn b11_a_tick_runs_one_prefill_pass_between_two_steps() {
     let want = alone(&requests);
     assert_eq!(side_by_side(&r, &on, &requests), want);
     let log = log.lock().unwrap();
-    // The short prompt, queued behind the long one, has its pass after the long one's first.
+    // The first request was read as the first in line; the shortest is next, then by turns.
     let (first, short) = (prompts[0].len() as u32 - 1, prompts[2].len() as u32 - 1);
     let passes: Vec<u32> = log.iter().copied().filter(|&rows| rows > 0).collect();
-    assert_eq!(passes, [first, 64, short, 64, 64, 64, 64, 64, 15]);
+    assert_eq!(passes, [first, short, 64, 64, 64, 64, 64, 64, 15]);
     assert!(!log.windows(2).any(|w| w[0] > 0 && w[1] > 0), "two passes without a step between them: {log:?}");
 }
 
@@ -379,10 +379,79 @@ fn b12_entries_of_one_program_verify_different_numbers_of_drafts() {
     assert_eq!(sizes(&events[2]), [vec![1], vec![3; 3], vec![1]].concat());
 }
 
-/// `max_concurrency` outside 1..=16 and `step_batch` outside 1..=8 are configuration errors.
+/// B-13: a program over more than `full_k_batch` slots makes one draft for each, whatever the
+/// requests' K; the tokens do not depend on it.
+#[test]
+fn b13_a_large_batch_makes_one_draft_a_slot() {
+    let r = rig();
+    let requests: Vec<GenerateRequest> = [90, 20, 33, 64, 7].iter().map(|&n| fixed(&long_prompt(&r, n), 24)).collect();
+    let want = alone(&requests);
+    for (full_k_batch, most) in [(8, 2), (3, 1), (0, 1)] {
+        let on = Arc::new(AtomicBool::new(true));
+        let r = rig_with(RigOptions { slots: 5, default_k: 2, full_k_batch, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+        assert_eq!(side_by_side(&r, &on, &requests), want, "full_k_batch = {full_k_batch}");
+        // The short prompts are read in one round, so a program of one is followed by one of five,
+        // which verifies what that one drafted, and then what five drafted.
+        let mut spans = vec![];
+        r.engine.telemetry().ring.read_from(&mut 0, &mut spans);
+        let five: Vec<u64> = spans.iter().filter(|s| s.kind == SpanKind::BatchStep && s.args[1] == 5).map(|s| s.args[2]).collect();
+        assert!(five.len() > 5, "full_k_batch = {full_k_batch}: {five:?}");
+        assert_eq!(five[1..].iter().max(), Some(&most), "full_k_batch = {full_k_batch}: {five:?}");
+    }
+}
+
+/// The hybrid, but as an architecture that says nothing of several slots in a step.
+struct Silent(Arc<dyn ModelArch>);
+
+impl ModelArch for Silent {
+    fn id(&self) -> ArchId {
+        self.0.id()
+    }
+    fn spec(&self) -> &ArchSpec {
+        self.0.spec()
+    }
+    fn required_tensors(&self, recipe: RecipeId) -> Vec<TensorReq> {
+        self.0.required_tensors(recipe)
+    }
+    fn state_geometry(&self) -> StateGeometry {
+        self.0.state_geometry()
+    }
+    fn scratch_plan(&self, limits: &Limits) -> ScratchPlan {
+        self.0.scratch_plan(limits)
+    }
+    fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError> {
+        self.0.bind(weights, scratch, recipe)
+    }
+}
+
+/// B-14: an architecture that does not say how many slots its steps advance gets one at a time,
+/// whatever the engine and the backend could do; the requests still decode side by side.
+#[test]
+fn b14_an_architecture_that_does_not_batch_gets_one_slot_a_step() {
+    let r = rig();
+    let requests: Vec<GenerateRequest> = [90, 20, 33].iter().map(|&n| fixed(&long_prompt(&r, n), 12)).collect();
+    let want = alone(&requests);
+    let on = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(Mutex::new(vec![]));
+    let log = seen.clone();
+    let r = rig_with(RigOptions {
+        slots: 3,
+        arch: Some(|a| Arc::new(Silent(a))),
+        pause_on: Some(armed(&on, prefill_start())),
+        after: Some(Box::new(move |c, _| log.lock().unwrap().extend(step_entries(c)))),
+        ..Default::default()
+    });
+    assert_eq!(side_by_side(&r, &on, &requests), want);
+    assert_eq!(seen.lock().unwrap().iter().max(), Some(&1));
+}
+
+/// `max_concurrency` and `step_batch` outside 1..=16 and costs below zero are configuration errors.
 #[test]
 fn max_concurrency_and_step_batch_are_validated() {
-    for (max_concurrency, step_batch) in [(0, 8), (17, 8), (8, 0), (8, 9)] {
+    let bad = KPolicy::Priced(StepCosts { row_ms: -1.0, ..Default::default() });
+    for (max_concurrency, step_batch, k_policy) in
+        [(0, 8, KPolicy::Fixed), (17, 8, KPolicy::Fixed), (8, 0, KPolicy::Fixed), (8, 17, KPolicy::Fixed), (8, 8, bad)]
+    {
         let store = Arc::new(sparkplug_format::MemStore::from_bytes(artifact(sparkplug_core::ids::RecipeId::W25_INT4_MXFP8)).unwrap());
         let arch = sparkplug_models::arch_from_store(store.as_ref(), &Default::default()).unwrap();
         let mut b = sparkplug_core::reference::ReferenceBackend::new();
@@ -392,9 +461,9 @@ fn max_concurrency_and_step_batch_are_validated() {
             &mut b,
         )
         .unwrap();
-        let cfg = EngineConfig { max_context: 1024, max_concurrency, step_batch, ..Default::default() };
+        let cfg = EngineConfig { max_context: 1024, max_concurrency, step_batch, k_policy, ..Default::default() };
         let e = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(b), pool: Box::new(pool) });
-        assert!(e.is_err(), "max_concurrency {max_concurrency}, step_batch {step_batch} accepted");
+        assert!(e.is_err(), "max_concurrency {max_concurrency}, step_batch {step_batch}, {k_policy:?} accepted");
     }
     assert_eq!((EngineConfig::default().max_concurrency, EngineConfig::default().step_batch), (8, 8));
 }

@@ -1,19 +1,23 @@
-//! Transform + write (§8.2 step 3) and seal (step 4). Workers `pwrite` each tensor at its planned
-//! offset into a sparse temporary file; the header is written last, after the footer and `fsync`.
-use std::fs::{File, OpenOptions};
+//! Transform + write (§8.2 step 3), seal (step 4) and publish (step 6). Workers `pwrite` each tensor
+//! at its planned offset into a sparse temporary file; the header is written last, after the footer
+//! and `fsync`. The file takes the output's name only once it has verified ([`Staged`]).
+use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
-use sparkplug_core::ArchId;
+use sparkplug_core::weights::{TensorFormat, TensorRole};
+use sparkplug_core::{ArchId, RecipeId};
 
+use super::dense;
 use super::inventory::{Planned, SecKey, Src};
 use super::plan::Plan;
+use super::staged;
 use super::verify::{verify, VerifyReport, VerifySources};
-use super::{prepare, ConvertOptions, Inputs};
+use super::{muse, prepare, qwen4, ConvertOptions, Inputs};
 use crate::checksum::{blake3, crc32c, crc32c_append, hex};
 use crate::formats::int4::{self, Int4Matrix};
-use crate::formats::{mxfp4, mxfp8, q2, raw};
+use crate::formats::{fp8, mxfp4, mxfp8, q2, raw};
 use crate::header::*;
 use crate::tables::{encode_tensor, SectionEntry, SectionKind, SECTION_HOT, SECTION_OPTIONAL};
 use crate::FormatError;
@@ -53,11 +57,23 @@ fn read_stack_f32(inp: &Inputs, parts: &[String]) -> Result<Vec<f32>, FormatErro
     Ok(w)
 }
 
+/// The largest |stored − source|. A stored value that is not a number counts as infinitely far:
+/// `f32::max` alone would pass over it.
 fn int4_error(m: &Int4Matrix, w: &[f32]) -> f32 {
-    (0..m.n).flat_map(|r| (0..m.k).map(move |c| (r, c))).fold(0f32, |a, (r, c)| a.max((m.value(r, c) - w[r * m.k + c]).abs()))
+    let worse = |a: f32, e: f32| if e.is_nan() { f32::INFINITY } else { a.max(e) };
+    (0..m.n).flat_map(|r| (0..m.k).map(move |c| (r, c))).fold(0f32, |a, (r, c)| worse(a, (m.value(r, c) - w[r * m.k + c]).abs()))
 }
 
-fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
+/// The record of a tensor whose stored values were compared with the source. An error that is not
+/// finite is a finite weight that its format cannot hold.
+fn measured(t: &Planned, crc: u32, lossless: bool, max_abs_err: f32) -> Result<Written, FormatError> {
+    if !max_abs_err.is_finite() {
+        return Err(FormatError::Inventory(format!("{}: a weight is too large for {}", t.name, t.format.name())));
+    }
+    Ok(Written { crc, lossless, max_abs_err })
+}
+
+pub(crate) fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
     let (k, g) = (head.k, head.k / 32);
     let mut m = Int4Matrix { n: ids.len(), k, codes: Vec::new(), zp: Vec::new(), scale: Vec::new(), clipped: Vec::new() };
     for &r in ids {
@@ -71,34 +87,68 @@ fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
 }
 
 fn put(file: &File, path: &Path, t: &Planned, bytes: &[u8]) -> Result<u32, FormatError> {
-    if bytes.len() as u64 != t.bytes {
-        return Err(FormatError::Inventory(format!("{}: produced {} bytes, planned {}", t.name, bytes.len(), t.bytes)));
+    put_all(file, path, t, std::iter::once(Ok(bytes)))
+}
+
+/// Writes a tensor piece by piece (all of an n-gram table are 20 GB) and returns its CRC32C.
+fn put_all<B: AsRef<[u8]>>(file: &File, path: &Path, t: &Planned, pieces: impl Iterator<Item = Result<B, FormatError>>) -> Result<u32, FormatError> {
+    let (mut crc, mut done) = (0u32, 0u64);
+    for piece in pieces {
+        let piece = piece?;
+        let b = piece.as_ref();
+        // What would not fit belongs to the next tensor's place.
+        if done + b.len() as u64 <= t.bytes {
+            file.write_all_at(b, t.offset + done).map_err(io(path))?;
+        }
+        crc = crc32c_append(crc, b);
+        done += b.len() as u64;
     }
-    file.write_all_at(bytes, t.offset).map_err(io(path))?;
-    Ok(crc32c(bytes))
+    if done != t.bytes {
+        return Err(FormatError::Inventory(format!("{}: produced {done} bytes, planned {}", t.name, t.bytes)));
+    }
+    Ok(crc)
 }
 
 fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File, path: &Path) -> Result<Written, FormatError> {
     let exact = |crc| Ok(Written { crc, lossless: true, max_abs_err: 0.0 });
     let (n, k) = (t.shape[0] as usize, t.shape.get(1).copied().unwrap_or(0) as usize);
+    let quantized = |w: &[f32]| -> Result<Written, FormatError> {
+        let m = int4::try_quantize(w, n, k)?;
+        let err = int4_error(&m, w);
+        measured(t, put(file, path, t, &int4::pack(&m))?, err == 0.0, err)
+    };
     match &t.src {
-        Src::Raw(parts) => {
-            let chunks: Vec<Vec<u8>> = parts.iter().map(|p| inp.ckpt.read(p)).collect::<Result<_, _>>()?;
-            exact(put(file, path, t, &raw::concat(&chunks))?)
-        }
+        Src::Raw(parts) => exact(put_all(file, path, t, parts.iter().map(|p| inp.ckpt.read_finite(p)))?),
         Src::Int4(parts) => {
             let w = read_stack_f32(inp, parts)?;
-            let owned;
-            let m = match hd {
-                Some(h) if t.name == "head.lm" => &h.head,
-                _ => {
-                    owned = int4::quantize(&w, n, k);
-                    &owned
+            match hd {
+                Some(h) if t.role == TensorRole::HeadInt4 => {
+                    let err = int4_error(&h.head, &w);
+                    measured(t, put(file, path, t, &int4::pack(&h.head))?, err == 0.0, err)
                 }
-            };
-            let err = int4_error(m, &w);
-            let crc = put(file, path, t, &int4::pack(m))?;
-            Ok(Written { crc, lossless: err == 0.0, max_abs_err: err })
+                _ => quantized(&w),
+            }
+        }
+        Src::Int4Rope { parts, rope } => quantized(&rope.apply(&read_stack_f32(inp, parts)?, k)),
+        Src::Qwen4(stored) => {
+            let weights = qwen4::Weights::of(&inp.dims, &inp.ckpt)?;
+            if t.format == TensorFormat::Int4G32T16 {
+                return quantized(&stored.arrange(&stored.read(&weights, n)?, 0..n, k));
+            }
+            let (b, err) = stored.raw(&weights, t.format, &t.shape)?;
+            measured(t, put(file, path, t, &b)?, err == 0.0, err)
+        }
+        Src::RopeInvFreq => {
+            let (_, table) = inp.dims.rope_table().ok_or_else(|| FormatError::Invalid("RoPE frequencies of a model that has no table of them".into()))?;
+            exact(put(file, path, t, &raw::f32_bytes(&table))?)
+        }
+        Src::Centered(parts) => {
+            let (b, err) = muse::centered(&read_stack_f32(inp, parts)?);
+            measured(t, put(file, path, t, &b)?, err == 0.0, err)
+        }
+        Src::NormedRows { part, eps } => {
+            let (b, err) = muse::normed_rows(&inp.ckpt.read_f32(part)?, k, *eps);
+            measured(t, put(file, path, t, &b)?, err == 0.0, err)
         }
         Src::DraftHead => {
             let h = hd.ok_or_else(|| FormatError::Invalid("draft head without the LM head".into()))?;
@@ -110,14 +160,12 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             let w = read_stack_f32(inp, &bases.iter().map(|b| format!("{b}.weight")).collect::<Vec<_>>())?;
             let s = read_stack_f32(inp, &bases.iter().map(|b| format!("{b}.qscale_weight")).collect::<Vec<_>>())?;
             let m = mxfp8::from_checkpoint(&w, &s, n, k).map_err(|e| FormatError::Inventory(format!("{}: {e}", t.name)))?;
-            let crc = put(file, path, t, &mxfp8::pack(&m))?;
-            Ok(Written { crc, lossless: m.lossless, max_abs_err: m.max_abs_err })
+            measured(t, put(file, path, t, &mxfp8::pack(&m))?, m.lossless, m.max_abs_err)
         }
         Src::Mxfp8Online(name) => {
             let w = inp.ckpt.read_f32(name)?;
-            let m = mxfp8::online(&w, n, k);
-            let crc = put(file, path, t, &mxfp8::pack(&m))?;
-            Ok(Written { crc, lossless: m.lossless, max_abs_err: m.max_abs_err })
+            let m = mxfp8::try_online(&w, n, k)?;
+            measured(t, put(file, path, t, &mxfp8::pack(&m))?, m.lossless, m.max_abs_err)
         }
         Src::W25(layer) => {
             let w25 = inp.w25.as_ref().ok_or_else(|| FormatError::Inventory("W25 experts without --w25".into()))?;
@@ -131,6 +179,7 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
                 let cnt = per.min(experts - e);
                 let mut buf = vec![0u8; (cnt * rec) as usize];
                 w25.read_records(*layer, e, &mut buf)?;
+                w25.check_scales(*layer, e, &buf)?;
                 file.write_all_at(&buf, t.offset + e * rec).map_err(io(path))?;
                 crc = crc32c_append(crc, &buf);
                 e += cnt;
@@ -144,11 +193,19 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
                 let x = format!("{prefix}.experts.{e}");
                 let mut rec = Vec::with_capacity(t.stride as usize);
                 let r = |s: &str| inp.ckpt.read(&format!("{x}.{s}"));
-                mxfp4::assemble(g, &r("w1.weight")?, &r("w1.weight_scale")?, &r("w2.weight")?, &r("w2.weight_scale")?, &mut rec)?;
+                mxfp4::assemble(g, &r("w1.weight")?, &r("w1.weight_scale")?, &r("w2.weight")?, &r("w2.weight_scale")?, &mut rec).map_err(|e| match e {
+                    FormatError::Inventory(m) => FormatError::Inventory(format!("{x}.{m}")),
+                    e => e,
+                })?;
                 file.write_all_at(&rec, t.offset + e * t.stride).map_err(io(path))?;
                 crc = crc32c_append(crc, &rec);
             }
             exact(crc)
+        }
+        Src::Fp8(prefix) => {
+            let g = inp.dims.expert_geom();
+            let record = |e: u32| fp8::assemble(g, |part| inp.ckpt.read_finite(&format!("{prefix}.{e}.{part}")));
+            exact(put_all(file, path, t, (0..t.shape[0]).map(record))?)
         }
         Src::Q2Codes | Src::Q2Params => {
             let (codes, params) = hd.and_then(|h| h.q2.as_ref()).ok_or_else(|| FormatError::Invalid("Q2 screen without the LM head".into()))?;
@@ -196,6 +253,32 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
     if let (Some(ids), Some(p)) = (&inp.shortlist, &opts.shortlist) {
         sources["shortlist"] = serde_json::json!({"rows": ids.len(), "blake3": hash_file(p)?.1});
     }
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(dd) = &plan.dims.dense {
+        notes.push(match dd.layout {
+            dense::SourceLayout::Consolidated => "q and k rows of each head permuted from interleaved RoPE pairs to rotate-half".into(),
+            dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer => "rotate-half RoPE rows as in the source".into(),
+        });
+        let gain = dd.rope_rows().gain;
+        if gain != 1.0 {
+            notes.push(format!("q and k rows multiplied by YaRN's attention factor {gain}"));
+        }
+        if dd.block.is_some() {
+            notes.push("norm weights stored as 1 + w; the source has w".into());
+            notes.push(format!("embedding rows divided by their RMS (epsilon {}), as the model does after looking one up", dd.norm_eps));
+        }
+    }
+    if plan.dims.qwen4.is_some() {
+        notes.push("routed experts and n-gram table in the FP8 codes and with the scales of the source".into());
+        notes.push("norm weights stored as 1 + w; the source has w, but for the norm of the recurrent mixer's output, which is as it was".into());
+        notes.push("the rows of a gated residual's outer matrix by element, then stream".into());
+        notes.push(match plan.recipe {
+            RecipeId::FP8 => "every other matrix in the BF16 of the source: nothing was quantized".into(),
+            _ => "the rank of a gated residual filled up with zeros to a multiple of 32".to_string(),
+        });
+        notes.push("q and k rows of each head, and the elements of their norms, permuted so that a whole head turns, a part of it by nothing".into());
+    }
+    notes.extend(plan.left_out.iter().map(|l| l.to_string()));
     let per_tensor: Vec<_> = plan
         .tensors
         .iter()
@@ -205,18 +288,27 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
             serde_json::json!({"name": t.name, "lossless_from_source": w.lossless, "max_abs_requant_error": err})
         })
         .collect();
+    // What the converter did to a weight, where the recipe has it do something.
+    let quantization = match plan.recipe {
+        RecipeId::FP8 => serde_json::json!({}),
+        _ => serde_json::json!({
+            "int4": {"group": 32, "asymmetric": true, "mse_clip": true, "shrinks": int4::SHRINKS},
+            "mxfp8": {"group": 32, "scale": "ue8m0"}
+        }),
+    };
     let v = serde_json::json!({
         "converter": {"name": "sparkplug", "version": env!("CARGO_PKG_VERSION"), "git_sha": option_env!("SPARKPLUG_GIT_SHA").unwrap_or("unknown")},
         "arch": plan.dims.arch.name(),
         "recipe": plan.recipe.name(),
         "sources": sources,
-        "quantization": {
-            "int4": {"group": 32, "asymmetric": true, "mse_clip": true, "shrinks": int4::SHRINKS},
-            "mxfp8": {"group": 32, "scale": "ue8m0"}
-        },
+        "quantization": quantization,
         "per_tensor": per_tensor,
-        "weights_license": if plan.dims.arch == ArchId::NEMOCHONK_NANO { "Mistral 5 Ecosystem Open-Weight License" } else { "test fixture (synthetic)" },
-        "notes": [],
+        "weights_license": match plan.dims.arch {
+            ArchId::NEMOCHONK_NANO => "Mistral 5 Ecosystem Open-Weight License",
+            a if a.is_test_fixture() => "test fixture (synthetic)",
+            _ => "the source checkpoint's own (see its model card)",
+        },
+        "notes": notes,
     });
     let b = serde_json::to_vec(&v).map_err(|e| FormatError::Invalid(e.to_string()))?;
     if b.len() as u64 > plan.provenance_capacity {
@@ -225,78 +317,130 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
     Ok(b)
 }
 
-fn section_flags(key: SecKey) -> u32 {
+pub(crate) fn section_flags(key: SecKey) -> u32 {
     match key {
         SecKey::Trunk | SecKey::Head => SECTION_HOT,
         SecKey::Mtp => SECTION_HOT | SECTION_OPTIONAL,
-        SecKey::Embed | SecKey::Experts(_) => 0,
+        SecKey::Embed | SecKey::Experts(_) | SecKey::Ngram => 0,
     }
 }
 
-fn tmp_path(out: &Path) -> PathBuf {
-    let mut s = out.as_os_str().to_owned();
-    s.push(format!(".tmp.{}", std::process::id()));
-    PathBuf::from(s)
+/// A converted and sealed artifact, still under a temporary name beside its output. [`verify`] it,
+/// then [`publish`] it; dropped before that it is removed, and the output is what it was.
+///
+/// [`verify`]: Staged::verify
+/// [`publish`]: Staged::publish
+pub struct Staged {
+    file: staged::Staged,
+    force: bool,
+    sources: VerifySources,
+    report: ConvertReport,
 }
 
-/// Converts a checkpoint into a `.splug` artifact (§8.2), then verifies it unless disabled.
+impl Staged {
+    /// Where the artifact is until it is published.
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    /// Verifies the artifact against its sources (§8.2 step 5).
+    pub fn verify(&mut self) -> Result<(), FormatError> {
+        self.report.verify = Some(verify(self.file.path(), Some(&self.sources))?);
+        Ok(())
+    }
+
+    /// Gives the artifact the output's name, atomically (§8.2 step 6). Whatever has that name by
+    /// now is replaced only with `force`, and only by an artifact that verified.
+    pub fn publish(self) -> Result<ConvertReport, FormatError> {
+        let verified = self.report.verify.is_some();
+        may_write(&self.report.output, self.force, verified)?;
+        self.file.publish(verified)?;
+        Ok(self.report)
+    }
+}
+
+/// Whether an artifact may take the name `out`.
+fn may_write(out: &Path, force: bool, verified: bool) -> Result<(), FormatError> {
+    let refuse = |why: &str| Err(FormatError::Io(format!("{} exists ({why})", out.display())));
+    match (out.exists(), force, verified) {
+        (true, false, _) => refuse("use --force to overwrite"),
+        (true, true, false) => refuse("only an artifact that has verified replaces it: convert without --no-verify, or to another file"),
+        _ => Ok(()),
+    }
+}
+
+/// Converts a checkpoint into a `.splug` artifact (§8.2), verified unless disabled. On any failure
+/// the output is what it was: absent, or the artifact it held.
 pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
+    let mut staged = stage(opts)?;
+    if opts.verify {
+        staged.verify()?;
+    }
+    staged.publish()
+}
+
+/// Steps 1 to 4 of §8.2: the sealed artifact, under a temporary name.
+pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
     if opts.output.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(FormatError::Invalid(format!("output {} must end in .splug", opts.output.display())));
     }
-    if opts.output.exists() && !opts.force {
-        return Err(FormatError::Io(format!("{} exists (use --force to overwrite)", opts.output.display())));
-    }
+    // Asked again when the artifact is published; minutes of work earlier, here.
+    may_write(&opts.output, opts.force, opts.verify)?;
     let (inp, plan) = prepare(opts, false)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.threads.unwrap_or(0))
         .thread_name(|i| format!("convert-{i}"))
         .build()
         .map_err(|e| FormatError::Io(e.to_string()))?;
-    let tmp = tmp_path(&opts.output);
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp).map_err(io(&tmp))?;
+    let (staged, file) = staged::Staged::create(&opts.output, opts.force)?;
+    let tmp = staged.path().to_path_buf();
     // Sparse preallocation: every byte not written is a zero (padding is zero by construction).
     file.set_len(plan.file_bytes).map_err(io(&tmp))?;
 
     let needs_head = plan.tensors.iter().any(|t| matches!(t.src, Src::DraftHead | Src::Q2Codes | Src::Q2Params));
-    let hd = if needs_head {
-        let d = plan.dims.d as usize;
-        let v = plan.dims.vocab as usize;
-        Some(pool.install(|| -> Result<HeadDerived, FormatError> {
-            let w = inp.ckpt.read_f32("output.weight")?;
-            let head = int4::quantize(&w, v, d);
+    // The head's own source: `output.weight`, `lm_head.weight`, or the embeddings when tied.
+    let head_src = plan.tensors.iter().find_map(|t| match (&t.src, t.role) {
+        (Src::Int4(parts), TensorRole::HeadInt4) => Some(parts.clone()),
+        _ => None,
+    });
+    let hd = match (needs_head, head_src) {
+        (false, _) => None,
+        (true, None) => return Err(FormatError::Invalid("head-derived tensors without an INT4 LM head".into())),
+        (true, Some(parts)) => Some(pool.install(|| -> Result<HeadDerived, FormatError> {
+            let (d, v) = (plan.dims.d as usize, plan.dims.vocab as usize);
+            let w = read_stack_f32(&inp, &parts)?;
+            let head = int4::try_quantize(&w, v, d)?;
             let q2 = plan.tensors.iter().any(|t| t.src == Src::Q2Codes).then(|| q2::build(&head));
             Ok(HeadDerived { head, q2 })
-        })?)
-    } else {
-        None
+        })?),
     };
     let written: Vec<Written> = pool.install(|| plan.tensors.par_iter().map(|t| write_tensor(t, &inp, hd.as_ref(), &file, &tmp)).collect::<Result<_, _>>())?;
     drop(hd);
     if opts.crash_before_seal {
+        std::mem::forget(staged);
         return Err(FormatError::Io(format!("simulated crash before seal; {} left unsealed", tmp.display())));
     }
     let payload_blake3 = seal(opts, &inp, &plan, &written, &file, &tmp)?;
-    std::fs::rename(&tmp, &opts.output).map_err(io(&opts.output))?;
-    if let Some(dir) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
+    if opts.damage_before_verify {
+        damage(&file, &tmp, &plan)?;
     }
-    let verify = if opts.verify {
-        let src = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
-        Some(verify(&opts.output, Some(&src))?)
-    } else {
-        None
-    };
-    Ok(ConvertReport {
+    let report = ConvertReport {
         output: opts.output.clone(),
         file_bytes: plan.file_bytes,
         tensors: plan.tensors.len(),
         lossless_tensors: written.iter().filter(|w| w.lossless).count(),
         payload_blake3,
-        verify,
-    })
+        verify: None,
+    };
+    let sources = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
+    Ok(Staged { file: staged, force: opts.force, sources, report })
+}
+
+/// [`ConvertOptions::damage_before_verify`]: the first payload byte, flipped.
+fn damage(file: &File, path: &Path, plan: &Plan) -> Result<(), FormatError> {
+    let mut b = [0u8];
+    file.read_exact_at(&mut b, plan.payload_offset).map_err(io(path))?;
+    file.write_all_at(&[b[0] ^ 1], plan.payload_offset).map_err(io(path))
 }
 
 fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], file: &File, path: &Path) -> Result<[u8; 32], FormatError> {
@@ -314,7 +458,7 @@ fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], f
             SectionKind::MetaParams | SectionKind::MetaTokenizerJson | SectionKind::MetaTokTab | SectionKind::MetaProvenance => {
                 let blob: &[u8] = match s.kind {
                     SectionKind::MetaParams => &inp.params,
-                    SectionKind::MetaTokenizerJson => &inp.tekken_json,
+                    SectionKind::MetaTokenizerJson => &inp.tokenizer_json,
                     SectionKind::MetaTokTab => &toktab,
                     _ => &prov,
                 };

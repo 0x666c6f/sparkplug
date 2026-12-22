@@ -6,8 +6,11 @@ mod common;
 use std::path::Path;
 
 use common::stub::{Fault, Options, Stub};
-use common::{bin, code, fixture, run, s, stderr, stdout};
+use common::{bin, code, fixture, run, s, stderr, stdout, Server};
 use serde_json::Value;
+
+/// The prompt of G-D1 and G-D2, the baseline's at c1.
+const C1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/bench/baseline_c1.txt");
 
 /// A small engine: the suites measure the harness here, not the model.
 const SMALL: [&str; 4] = ["--max-context", "1024", "--checkpoint-budget", "64MiB"];
@@ -178,10 +181,10 @@ fn bench_prefill_times_never_seen_prompts_of_exact_length() {
     assert!(probes[2]["skipped"].as_str().unwrap().contains("do not fit the context of 1024"));
     assert_eq!(gate(&r, "G-P1")["verdict"], "not_judged");
     assert_eq!(code(&bench(&f.artifact, "prefill", &["--prefill-tokens", "5960", "--gate"])), 4, "the reference backend is named before the skipped probe");
-    // Probes without a gate: nothing to judge, and --gate says so.
+    // Probes without a gate: nothing was judged, and --gate does not call that a pass.
     let o = bench(&f.artifact, "prefill", &["--prefill-tokens", "64", "--passes", "1", "--gate"]);
-    assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert!(stderr(&o).contains("no gate is judged on what was run"), "{}", stderr(&o));
+    assert_eq!(code(&o), 8, "{}", stderr(&o));
+    assert!(stderr(&o).contains("no gate applies to what was run, so none was judged"), "{}", stderr(&o));
 }
 
 #[test]
@@ -279,11 +282,18 @@ fn bench_soak_at_max_concurrency_8_keeps_every_invariant_on_the_reference_backen
     let windows = r["windows"].as_array().unwrap();
     assert_eq!(windows.len(), 6);
     assert!(windows.iter().all(|w| w["failed"] == 0) && windows.iter().any(|w| w["tok_s"].as_f64().unwrap() > 0.0));
-    assert!(r["memory"]["state_plan_bytes"].as_u64().unwrap() >= 64 << 20 && r["memory"]["samples"].as_u64().unwrap() > 10);
+    let memory = |k: &str| r["memory"][k].as_i64().unwrap_or_else(|| panic!("{k} in {}", r["memory"]));
+    assert!(memory("state_plan_bytes") >= 64 << 20 && memory("samples") > 10);
+    // The reference backend's state is the process's own memory: what it did not hold of the plan at
+    // the first request it may still gain, and nothing on top but the slack.
+    assert_eq!(memory("growth_limit_bytes"), (memory("state_plan_bytes") - memory("rss_anon_first_bytes")).max(0) + memory("slack_bytes"));
+    assert!((0..=memory("growth_limit_bytes")).contains(&memory("rss_anon_peak_growth_bytes")), "{}", r["memory"]);
+    assert!(r["memory"]["available_change_bytes"].is_i64() && r["memory"]["available_second_half_change_bytes"].is_i64(), "{}", r["memory"]);
+    assert_eq!((r["mode"].as_str(), r["k"].as_u64()), (Some("mixed"), Some(2)), "it drafts, and an answer of two tokens leaves no room for a draft");
     // G-S1 is a 30-minute soak on the device: measured here, not judged.
     let g = gate(&r, "G-S1");
     assert_eq!(g["verdict"], "not_judged");
-    assert_eq!(g["criteria"].as_array().unwrap().len(), 4);
+    assert_eq!(g["criteria"].as_array().unwrap().len(), 6);
     assert!(g["why"].as_str().unwrap().contains("reference backend"));
     let md = std::fs::read_to_string(&md).unwrap();
     assert!(md.contains("## Suite `soak`") && md.contains("| scenario | completed |") && md.contains("G-S1 — 30-minute soak"), "{md}");
@@ -305,6 +315,92 @@ fn bench_decode_speculates_by_default() {
     assert_eq!((r["mode"].as_str(), r["k"].as_u64()), (Some("speculative"), Some(2)));
     assert_eq!(gate(&r, "G-D1")["verdict"], "not_judged");
     assert!(r["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", r["mtp"]);
+}
+
+/// `bench` with K as its axis: `--k 0,1,2,auto`.
+fn bench_over_k(axis: &str, args: &[&str]) -> std::process::Output {
+    run(&[&["bench", "--k", axis], args].concat())
+}
+
+#[test]
+fn bench_decode_over_k_measures_each_on_an_engine_of_its_own() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let (report, trace) = (dir.path().join("k.json"), dir.path().join("k.jsonl"));
+    let mut args = vec![s(&f.artifact), "--suite", "decode", "--max-tokens", "8", "--passes", "1", "--gate"];
+    args.extend(SMALL);
+    let mut with_reports = args.clone();
+    with_reports.extend(["--report", s(&report), "--trace-out", s(&trace)]);
+    let o = bench_over_k("0,1,2", &with_reports);
+    assert_eq!(code(&o), 4, "{}\n{}", stdout(&o), stderr(&o));
+    // One gate is open, the one of the K its users get, and not that of K = 0 as well.
+    assert!(stderr(&o).contains("gate G-D1") && !stderr(&o).contains("gate G-D0"), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("suite decode over K, warm tok/s incl. TTFT: K = 0: ") && out.contains(" · K = 2: "), "{out}");
+    let r = json(&report);
+    assert_eq!((r["config"]["k"].to_string(), r["config"]["engine"]["mtp_k"].as_u64()), ("[0,1,2]".into(), Some(2)));
+    let suites = r["suites"].as_object().unwrap();
+    assert_eq!(suites.keys().map(String::as_str).collect::<Vec<_>>(), ["decode-k0", "decode-k1", "decode-k2"]);
+    for (k, x) in suites.values().enumerate() {
+        assert_eq!(x["k"], k, "{}", x["headline"]);
+        assert_eq!(x["mode"], if k == 0 { "lossless_k0" } else { "speculative" });
+        // The furthest draft of each engine's own steps; a step near the end of an answer makes fewer.
+        let drafted = |p: usize| x["mtp"]["drafted"][p].as_u64().unwrap() > 0;
+        assert_eq!((drafted(0), drafted(1)), (k > 0, k > 1), "{}", x["mtp"]);
+        assert!(r["metrics"][format!("decode-k{k}.warm.tok_s_incl_ttft")].as_f64().unwrap() > 0.0, "{}", r["metrics"]);
+    }
+    assert_eq!((r["k"].is_null(), r["mode"].as_str()), (true, Some("mixed")), "there is no one K to name at the top");
+    assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().filter(|l| l.contains("\"type\":\"request\"")).count(), 2, "the first engine's");
+
+    // The engine's own choice, up to the command's `--mtp-k` and not to the K of the section before.
+    let o = bench_over_k("0,auto", &with_reports);
+    assert_eq!(code(&o), 4, "{}\n{}", stdout(&o), stderr(&o));
+    let r = json(&report);
+    let auto = &r["suites"]["decode-kauto"];
+    assert_eq!((auto["k"].as_str(), r["suites"]["decode-k0"]["k"].as_u64()), (Some("auto"), Some(0)), "{}", r["suites"]);
+    assert!(auto["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", auto["mtp"]);
+    assert!(stderr(&o).contains("gate G-D1") && !stderr(&o).contains("gate G-D0"), "{}", stderr(&o));
+
+    // What no engine here would run is refused before one is opened.
+    let mut none = args.clone();
+    none.extend(["--mtp-k", "0"]);
+    let o = bench_over_k("0,auto", &none);
+    assert!(code(&o) == 2 && stderr(&o).contains("leaves the engine nothing to choose") && stdout(&o).is_empty(), "{}\n{}", stdout(&o), stderr(&o));
+    for (axis, suite, says) in [
+        ("2,3", "decode", "`3` is not one of 0 to 2, or auto"),
+        ("2,2", "all", "2 is there twice"),
+        ("0,2", "soak", "it goes with --suite decode or all, not soak"),
+    ] {
+        args[2] = suite;
+        let o = bench_over_k(axis, &args);
+        assert!(code(&o) == 2 && stderr(&o).contains(says) && stdout(&o).is_empty(), "{axis} {suite}: {}\n{}", stdout(&o), stderr(&o));
+    }
+}
+
+#[test]
+fn bench_over_http_asks_a_server_for_every_k() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("k.json");
+    // The real server, whose own K is 2: each request got the K it named, by the server's own counters.
+    let srv = Server::start(&["--k-policy", "fixed"]);
+    let ask = |axis: &str| bench_over_k(axis, &["--url", &srv.addr, "--suite", "decode", "--max-tokens", "8", "--passes", "1", "--report", s(&report)]);
+    let o = ask("0,1,2");
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let r = json(&report);
+    for k in 0..3 {
+        let x = &r["suites"][format!("decode-k{k}")];
+        assert_eq!((x["k"].as_u64(), x["mode"].as_str()), (Some(k), Some(if k == 0 { "lossless_k0" } else { "speculative" })), "{}", x["mtp"]);
+    }
+    let o = ask("auto");
+    assert!(code(&o) == 2 && stderr(&o).contains("a request that names none runs at K = 2"), "{}", stderr(&o));
+    // One whose engine chooses its K: the gate is judged on that, and the report calls it `auto`.
+    let choosing = Stub::start(Options { mtp_k: None, ..Options::default() });
+    let o = bench_over_k("0,2,auto", &["--url", &choosing.url, "--suite", "decode", "--prompt-file", C1, "--gate", "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("gate G-D1 (decode at c1 ≥ 110 tok/s incl. TTFT, K = auto, temperature 0): PASS"), "{}", stdout(&o));
+    assert!(stderr(&o).contains("1 gate(s) judged, all passed"), "{}", stderr(&o));
+    let r = json(&report);
+    assert_eq!((r["suites"]["decode-kauto"]["k"].as_str(), r["config"]["k"].to_string()), (Some("auto"), "[0,2,\"auto\"]".into()));
 }
 
 /// `--suite exactness` (G-X1): K = 2 against K = 0, token for token, on prompts from a file.
@@ -340,6 +436,7 @@ fn bench_all_runs_every_suite_into_one_report() {
     let (report, md, trace) = (dir.path().join("all.json"), dir.path().join("all.md"), dir.path().join("all.jsonl"));
     let flags = ["--mtp-k", "0", "--passes", "1", "--max-tokens", "4", "--prefill-tokens", "64", "--duration", "2", "--max-concurrency", "2", "--no-cold-disk"];
     let mut with_reports = flags.to_vec();
+    with_reports.extend(["--prompt", "Tell me about rivers."]);
     with_reports.extend(["--report", s(&report), "--report-md", s(&md), "--trace-out", s(&trace), "--gate"]);
     let o = bench(&artifact, "all", &with_reports);
     // Nothing failed; on the reference backend nothing is judged either.
@@ -350,21 +447,32 @@ fn bench_all_runs_every_suite_into_one_report() {
         "temperature 0.6",
         "suite prefill",
         "suite cold-start",
+        "suite exactness",
         "suite soak",
-        "suite all ran decode (temperature 0 and 0.6), prefill, cold-start, soak",
+        "suite all ran decode (temperature 0 and 0.6), prefill, cold-start, exactness, soak",
     ] {
         assert!(out.contains(suite), "missing {suite:?} in\n{out}");
     }
     let r = json(&report);
     assert_eq!(r["suite"], "all");
-    assert_eq!(r["suites"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["cold-start", "decode", "decode-t0.6", "prefill", "soak"]);
+    assert_eq!(
+        r["suites"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
+        ["cold-start", "decode", "decode-t0.6", "exactness", "prefill", "soak"]
+    );
     assert!(r.get("passes").is_none(), "with several suites nothing sits at the top level");
-    assert_eq!((r["mode"].as_str(), r["k"].as_u64()), (Some("lossless_k0"), Some(0)), "the starts of cold-start generate nothing and name no mode");
+    let mode = |suite: &str| (r["suites"][suite]["mode"].as_str().unwrap(), r["suites"][suite]["k"].as_u64());
+    assert_eq!((mode("decode"), mode("cold-start"), mode("exactness")), (("lossless_k0", Some(0)), ("none", None), ("speculative", Some(2))));
+    assert_eq!((r["mode"].as_str(), r["k"].is_null()), (Some("mixed"), true), "exactness speculates whatever --mtp-k says");
+    // Its gate has its own prompts and the full head, whatever the other suites were given.
+    let x = &r["suites"]["exactness"];
+    assert_eq!((x["prompt_source"].as_str(), x["prompts"].as_array().unwrap().len(), x["full_head"].as_bool()), (Some("builtin"), 32, Some(true)));
+    assert_eq!((x["differing_prompts"].as_u64(), r["suites"]["decode"]["prompt_source"].as_str()), (Some(0), Some("flag")));
+    assert_eq!(r["config"]["engine"]["no_head_screen"], false, "the other suites ran as asked");
     assert_eq!(r["suites"]["decode-t0.6"]["temperature"].as_f64().map(|t| (t * 10.0).round()), Some(6.0));
     assert_eq!(r["suites"]["soak"]["errors"], 0);
     assert_eq!(r["suites"]["soak"]["invariant_violations"], 0);
     let ids: Vec<&str> = r["gates"].as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["G-D0", "G-C3", "G-S1"], "decode at 0.6 and a 64-token probe carry no gate at K = 0");
+    assert_eq!(ids, ["G-D0", "G-C3", "G-X1", "G-S1"], "decode at 0.6 and a 64-token probe carry no gate at K = 0");
     assert_eq!(r["verdict"], "not_judged");
     for key in ["decode.warm.decode_tok_s", "decode-t0.6.warm.decode_tok_s", "prefill.64.ttft_median_s", "cold-start.total_median_s", "soak.requests"] {
         assert!(r["metrics"][key].is_number(), "{key} in {}", r["metrics"]);
@@ -387,7 +495,7 @@ fn bench_over_http_measures_any_openai_compatible_server() {
     let stub = Stub::start(Options { api_key: Some("sekrit-key"), ..Options::default() });
     // The key comes from the environment and stays out of the report.
     let o = bin()
-        .args(["bench", "--url", &format!("{}/v1", stub.url), "--suite", "decode", "--gate", "--report", s(&report)])
+        .args(["bench", "--url", &format!("{}/v1", stub.url), "--suite", "decode", "--prompt-file", C1, "--gate", "--report", s(&report)])
         .env("SPARKPLUG_API_KEY", "sekrit-key")
         .output()
         .unwrap();
@@ -407,14 +515,21 @@ fn bench_over_http_measures_any_openai_compatible_server() {
     );
     assert_eq!(r["artifact"]["uuid"], "00112233445566778899aabbccddeeff");
     assert_eq!(r["passes"].as_array().unwrap().len(), 6);
+    assert_eq!((r["prompt_blake3_16"].as_str(), r["prompt_source"].as_str()), (Some("c1ee811437de8471"), Some(format!("file:{C1}").as_str())));
     assert_eq!(code(&bench_url(&stub.url, "decode", &["--passes", "1"])), 2, "no key: the server's 401 is a usage error");
 
     // Every suite a client can run, in one report; a short soak leaves G-S1 open, which --gate does not let pass.
     let open = Stub::start(Options::default());
-    let all = dir.path().join("all.json");
-    let o =
-        bench_url(&open.url, "all", &["--prefill-tokens", "5960", "--passes", "5", "--duration", "1", "--max-concurrency", "4", "--report", s(&all), "--gate"]);
+    // As fast on another prompt, which is not the gate's.
+    let o = bench_url(&open.url, "decode", &["--gate"]);
     assert_eq!(code(&o), 8, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("not established by this run") && stderr(&o).contains("baseline_c1.txt"), "{}", stderr(&o));
+    let all = dir.path().join("all.json");
+    let flags = ["--prompt-file", C1, "--prefill-tokens", "5960", "--duration", "1", "--max-concurrency", "4", "--report", s(&all), "--gate"];
+    let o = bench_url(&open.url, "all", &flags);
+    assert_eq!(code(&o), 8, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("suite all ran decode (temperature 0 and 0.6), prefill, soak;"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("cold-start and exactness need the artifact"), "{}", stdout(&o));
     assert!(stderr(&o).contains("not established by this run") && stderr(&o).contains("gate G-S1"), "{}", stderr(&o));
     let r = json(&all);
     assert_eq!(
@@ -436,6 +551,29 @@ fn bench_over_http_measures_any_openai_compatible_server() {
     // The device suites measure a device, not a server.
     assert_eq!(code(&bench_url(&open.url, "kernels", &[])), 2);
     assert_eq!(code(&bench_url(&open.url, "residency", &[])), 2);
+}
+
+/// Against the real `serve`, whose `/metrics` the stub only imitates: the report says what ran.
+#[test]
+fn bench_over_http_records_the_k_a_sparkplug_server_drafted_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let measure = |serve: &[&str]| {
+        let report = dir.path().join("real.json");
+        let srv = Server::start(serve);
+        let o = bench_url(&srv.addr, "decode", &["--max-tokens", "8", "--passes", "1", "--report", s(&report), "--gate"]);
+        assert_eq!(code(&o), 4, "the reference backend is measured and not judged: {}\n{}", stdout(&o), stderr(&o));
+        json(&report)
+    };
+    let two = measure(&[]);
+    assert_eq!((two["k"].as_u64(), two["mode"].as_str(), two["artifact"]["arch"].as_str()), (Some(2), Some("speculative"), Some("tiny_fixture")));
+    assert!(two["mtp"]["steps"].as_u64().unwrap() > 0 && two["mtp"]["drafted"][1].as_u64().unwrap() > 0, "{}", two["mtp"]);
+    let zero = measure(&["--mtp-k", "0"]);
+    assert_eq!((zero["k"].as_u64(), zero["mode"].as_str(), zero["mtp"]["drafted"].to_string()), (Some(0), Some("lossless_k0"), "[0,0]".into()));
+    // Without telemetry its counters stand still: that is not K = 0, and the K it names is all there is.
+    let silent = measure(&["--no-telemetry", "--k-policy", "fixed"]);
+    assert_eq!((silent["k"].as_u64(), silent.get("mtp").is_none()), (Some(2), true), "{}", silent["mtp"]);
+    // Where the engine picks K it names none.
+    assert!(measure(&["--no-telemetry"])["k"].is_null());
 }
 
 #[test]

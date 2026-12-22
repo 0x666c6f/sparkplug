@@ -56,7 +56,7 @@ sparkplug/
 ├── LICENSE                          # Apache-2.0
 ├── README.md
 ├── docs/
-├── tools/                           # ckpt_inventory.py, byte_budget.py (CPU-only, stdlib-only)
+├── tools/                           # ckpt_inventory.py, byte_budget.py, kernel_lab/ (CPU-only, stdlib-only)
 └── crates/
     ├── sparkplug-core/
     │   └── src/
@@ -72,9 +72,10 @@ sparkplug/
     ├── sparkplug-format/
     │   └── src/
     │       ├── lib.rs  header.rs  tables.rs  checksum.rs
-    │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs q2.rs
+    │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs fp8.rs q2.rs
     │       ├── reader.rs            # MmapStore (residency tiers)     memstore.rs  # MemStore
-    │       ├── tekken.rs  toktab.rs # Tekken tokenizer over META_TOKTAB
+    │       ├── tekken.rs  toktab.rs # the tokenizer over META_TOKTAB  tokenizer_json.rs  # Hugging Face's file
+    │       ├── chat/                # muse.rs qwen4.rs: the prompts of the models without Mistral's format
     │       └── convert/             # safetensors.rs chw25.rs plan.rs write.rs verify.rs
     ├── sparkplug-cuda/
     │   ├── build.rs                 # nvcc -arch=sm_121a -O3 -std=c++17 → libsparkplug_kernels.a
@@ -93,6 +94,8 @@ sparkplug/
     ├── sparkplug-server/
     │   └── src/                     # routes.rs schema.rs template.rs reasoning.rs toolcall.rs
     │                                # sse.rs metrics.rs errors.rs
+    ├── sparkplug-otlp/
+    │   └── src/                     # lib.rs trace.rs http.rs endpoint.rs
     └── sparkplug-cli/
         └── src/                     # main.rs serve.rs run.rs convert.rs bench/
 ```
@@ -104,6 +107,7 @@ sparkplug/
 | `sparkplug-cuda` | `CudaBackend::new(DeviceSelect)`; `DeviceStatePool::new` | all `unsafe`, all CUDA API use, graph handles, registration bookkeeping, the build of `.cu` files |
 | `sparkplug-models` | `NemoChonkNano::from_params(&[u8])`; `TinyFixture::new(seed)` | the block program: which kernel family runs with which tensors, scratch buffers and epilogues, in what order |
 | `sparkplug-server` | `serve(Arc<Engine>, Arc<dyn Tokenizer>, ServerConfig)`; `ChatDialect::render` | OpenAI JSON schema, Tekken v15 prompt rendering, reasoning and tool-call parsing, SSE framing, stop strings, Prometheus text |
+| `sparkplug-otlp` | `Exporter::start(Arc<Telemetry>, ExporterConfig)`, `finish(grace)` | OpenTelemetry traces from the span ring, OTLP over HTTP with JSON, batching, retries, a bounded queue (ADR-007) |
 | `sparkplug-cli` | the `sparkplug` binary | argument parsing, wiring, bench suites, exit codes |
 
 **External dependencies** (deliberately few): `tokio`, `hyper`/`axum`, `serde`/`serde_json`, `clap`,
@@ -113,9 +117,10 @@ header is small enough to mirror by hand and is checked by size/offset assertion
 
 **Build.** `build.rs` compiles each `kernels/*.cu` and `shim/rt.cpp` with
 `nvcc -arch=sm_121a -O3 -std=c++17 -Xcompiler -fPIC` (the baseline's flags `[WT:w25/Makefile]`), archives
-them into one static library, and links `cudart`. The feature `cuda` is on by default; without it the
+them into one static library, and links `cudart`. The feature `cuda` is off by default; without it the
 workspace builds with the reference backend only (CI on machines without a GPU, and all seam-S1 and
-seam-S3 tests).
+seam-S3 tests). With it, `SPARKPLUG_CUDA_CHECK_ONLY=1` skips `nvcc` and type-checks the Rust code behind the
+feature, as CI does ([tools/ci](../tools/ci/README.md)); the kernels are then not compiled.
 
 ---
 
@@ -152,10 +157,11 @@ pub struct EngineParts {
 
 pub struct EngineConfig {
     pub max_context: u32,          // default 131_072; at most 524_288
-    pub default_k: u8,             // 0 | 1 | 2; default 2
-    pub queue_capacity: usize,     // default 8 (waiting, not active)
+    pub default_k: u8,             // 0..=7, within the model's max_k; default 2
+    pub queue_capacity: usize,     // default 8: requests waiting beside the active ones (§7.3)
     pub max_concurrency: u32,      // default 8, 1..=16: requests active at once (ADR-003 revised)
     pub max_prefill_rows: u32,     // default 8_192 (Spark A Track 2: +4.25 % at 8K prefill)
+    pub interleaved_prefill_rows: u32, // default 1_024: rows read between two tokens of the streams (§7.3)
     pub precapture: Precapture,    // Default | All | None
     pub router: RouterConfig,      // min_k 6, cum_mass 0.90, unpruned_blocks [27]
     pub head: HeadConfig,          // screen margin 10.0, cap 512, audit_every 0
@@ -198,15 +204,20 @@ into a `Backend`, which is why one emission path serves eager execution, graph c
 pub trait ModelArch: Send + Sync + 'static {
     fn id(&self) -> ArchId;
     fn spec(&self) -> &ArchSpec;
-    /// Every (role, layer, format) the architecture needs for a recipe; used by the converter and by load-time validation.
+    /// Every (role, layer, format, shape) the architecture needs for a recipe. A test holds the converter's inventory to
+    /// this list, and opening an artifact compares it with that inventory (WEIGHT_FORMAT.md §9 rule 8).
     fn required_tensors(&self, recipe: RecipeId) -> Vec<TensorReq>;
     /// Per-token and per-sequence state sizes; drives StatePool sizing and the prefix cache.
     fn state_geometry(&self) -> StateGeometry;
     /// Sizes of all activation scratch for the given limits; allocated once at start-up.
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan;
-    /// Resolves tensors and scratch into a bound program. Fails if a required tensor is missing or mis-shaped.
+    /// Resolves tensors and scratch into a bound program. Fails if a tensor of this structure is missing. The structure
+    /// was read from the tensors present, so it is the check at open that finds every missing one.
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId)
         -> Result<Box<dyn BoundArch>, ArchError>;
+    /// The most slots one step program advances (`StepShape::entries`): 1 unless the architecture says more, because a
+    /// program that overlooks the entries would leave the other slots whatever its scratch held.
+    fn max_step_entries(&self) -> u32 { 1 }
 }
 
 pub trait BoundArch: Send {
@@ -226,7 +237,7 @@ pub struct ArchSpec {
     pub d_model: u32,                // 3_072
     pub n_blocks: u16,               // 40
     pub max_context: u32,            // 1_048_576 (params.json max_position_embeddings)
-    pub max_k: u8,                   // 2 in v1
+    pub max_k: u8,                   // 2 by default, up to 7 (WindowLimits, --mtp-k)
     pub bos: TokenId, pub eos: TokenId,
     pub dialect: ChatDialect,        // MistralV15
 }
@@ -237,10 +248,10 @@ pub struct StateGeometry {
     pub index_key_bytes: u32,        // 132
     pub recurrent_bytes: u64,        // 28_409_856 (all 32 GDP mixers); 0 for a pure-attention model
     pub checkpoint_grid: u32,        // 64; 1 when recurrent_bytes == 0
-    pub ring_entries: u8,            // max_k + 2 = 4
+    pub ring_entries: u8,            // max_k + 2, at least 4 (WindowLimits)
 }
 
-pub struct StepShape { pub k: u8, pub head: HeadMode, pub part: StepPart, pub drafter: Drafter }
+pub struct StepShape { pub entries: u8, pub k: u8, pub head: HeadMode, pub part: StepPart, pub drafter: Drafter }   // entries: slots
 pub enum HeadMode { Screen, Full, Audit }               // Audit = Screen plus the full logits, for the host to compare
 pub enum StepPart { Whole, TargetOnly, DraftOnly, HeadOnly }   // Whole = single fused step graph
 pub enum Drafter { Off, Track, Draft(u8) }              // nothing; the MTP block's KV rows only; then n drafts
@@ -300,6 +311,9 @@ pub trait StatePool: Send {
                         ring_entry: u8, sink: &mut dyn Backend) -> Result<(), StateError>;
     /// Ends the lease. `Outcome::Faulted` evicts the slot.
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
+    /// One bounded unit of the work the pool keeps for idle time (ADR-008); by default there is none.
+    /// Returns how long the engine may wait for a request before it calls again, `None` if nothing is left.
+    fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> { None }
     fn slot_view(&self, lease: &SlotLease) -> SlotView;        // device addresses written to the slot's record
     fn stats(&self) -> PoolStats;
 }
@@ -397,27 +411,32 @@ pub trait Tokenizer: Send + Sync {
 | Tokio workers | HTTP connections, tokenizer use, parsers | render prompts, tokenise, detokenise, frame SSE |
 | Converter pool (`convert` only) | — | CPU quantisation and packing |
 | Flight recorder (`--trace-out` only) | the JSONL file | drains the telemetry span ring every 2 ms; never blocks the engine thread |
+| Trace exporter (`--otlp-endpoint` only), two threads | the connection to the collector | one reads the span ring every 50 ms and builds traces, the other sends them; neither blocks the engine thread |
 
 The FIFO queue is the bounded command channel into the engine thread: there is no lock around the model.
 The engine thread admits requests from it in arrival order while fewer than
-`min(max_concurrency, slots)` are active and runs one **tick** at a time: each active request
-contributes one unit (a prefill pass of ≤ 8,192 rows, or a decode step), and the decoding requests of a
-tick form one batch (`BatchPlan`: slot ids, graph batch size, MTP K) — continuous batching without a
-separate scheduler thread ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). With one active
+`min(max_concurrency, slots)` are active and runs one **tick** at a time: a prefill pass for a request whose
+prompt is not read yet, or for a few with little left to read, then a decode step for every request that
+decodes (§7.3). The decoding requests of a tick share as few step programs as their needs allow, a
+`BatchPlan` each (slot ids, window, drafter) — continuous batching without a separate scheduler thread
+([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). With one active
 request the tick is the **B = 1 fast path**: nothing is re-planned, the control block and slot record are
 rewritten only when the resident request changes. Telemetry is recorded by the engine thread into
 lock-free atomics and a seqlock span ring (< 0.5 % overhead, [ADR-007](ADRs/ADR-007-telemetry.md)). All CUDA calls come from one thread, so no CUDA object is ever shared. The baseline pins
 its server to cores 5–9 and 15–19 (`taskset -c 5-9,15-19` `[STUDY, deploy-vllm-sanitized.json]`), the ten
-cores that report CPU part `0xd85` `[MEASURED: /proc/cpuinfo]`; `--engine-cpu N` pins the engine thread,
-default unpinned until the M2 measurement says otherwise.
+cores that report CPU part `0xd85` `[MEASURED: /proc/cpuinfo]`. sparkplug does not pin: `--engine-cpu N`,
+for the engine thread, is not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
 
 ---
 
 ## 5. The FFI
 
-The complete C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **16 runtime
-functions + 14 launchers = 30 functions** (15 runtime functions as designed, plus the residency probe's
-`spk_rt_stream_read`, added in M0 pass 3). Nothing else crosses the language line. All structs are plain
+The C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **20 runtime
+functions + 14 launchers = 34 functions** (15 runtime functions as designed, the residency probe's
+`spk_rt_stream_read`, added in M0 pass 3, three for the dual stream, added in M2, and `spk_rt_crc32c`, with
+which the loader checks device copies of the weights). `sparkplug_m2.h` beside it adds eight: the step-graph
+glue, the variants of levers L1, L2 and L4 and a test's view of K14's weights
+([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)). Nothing else crosses the language line. All structs are plain
 old data, fixed layout, little-endian, with explicit padding; `build.rs` emits `static_assert`s for every
 size and field offset against the Rust `#[repr(C)]` mirrors in `sparkplug-core::backend`.
 
@@ -467,7 +486,7 @@ enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2,    /* CONTRO
 enum { SPK_ADVISE_READ_MOSTLY = 1 };
 ```
 
-### 5.2 Runtime functions (16)
+### 5.2 Runtime functions (19)
 
 ```c
 SpkStatus   spk_rt_probe(SpkDeviceInfo* out);                    /* cudaDeviceGetAttribute only; no context */
@@ -486,6 +505,9 @@ SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);         /* cudaGraphLau
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);                              /* cudaStreamSynchronize */
 const char* spk_rt_last_error(SpkRt* rt);                        /* valid until the next call on rt */
+SpkStatus   spk_rt_fork(SpkRt* rt);                              /* dual stream (ADR-013 §3): fork the side stream */
+SpkStatus   spk_rt_lane(SpkRt* rt, uint32_t side);               /* where launches go: 0 the stream, 1 the side */
+SpkStatus   spk_rt_join(SpkRt* rt);                              /* join the side back, return to lane 0 */
 SpkStatus   spk_rt_stream_read(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t blocks,
                                void* copy_to, uint64_t* checksum, double* seconds);
                                                                  /* streaming read (and copy) of a range; waits */
@@ -553,7 +575,7 @@ typedef struct SpkSlotView {                /* one per slot, rewritten by the ho
 typedef struct SpkBatchView {               /* 256 bytes; one per captured batch size B ∈ {1, 2, 4, 8} */
   uint32_t batch_size;          /*   0  B, 1..SPK_MAX_BATCH (16) */
   uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8 */
-  uint32_t k_drafts;            /*   8  K of every slot this step; 0 when B > SPK_MTP_MAX_BATCH (2) */
+  uint32_t k_drafts;            /*   8  K of every slot this step; at most 1 when B > SPK_FULL_K_ENTRIES (3) */
   uint32_t flags;               /*  12 */
   uint32_t slot_ids[16];        /*  16  slot of batch entry i; padding entries repeat entry 0 */
   SpkStepCtl* ctls;             /*  80  SpkStepCtl[SPK_MAX_BATCH] */
@@ -722,12 +744,12 @@ There is one physical pool; the design decides *who owns which pages*, not where
 | Weights | the `.splug` file | 31,794,925,568 B `[TOOL]` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7); tier A/A′: page cache, no private copy |
 | KV arenas | per slot: 9 layers × (528 + 132) B × capacity | 778,567,680 B per slot `[TOOL]`; 6,228,541,440 B for 8 | reserved at start, touched lazily (pages appear as positions are written) |
 | GDP checkpoints | 28,409,856 B each | budget 4 GiB → 151 checkpoints `[ESTIMATE: 2³² ÷ 28,409,856]` | pool of fixed-size records |
-| State rings | per slot: 4 entries × 28,409,856 B | 113,639,424 B per slot; 909,115,392 B for 8 | once |
+| State rings | per slot: 4 entries × 28,409,856 B (K + 2 entries when `--mtp-k` is above 2) | 113,639,424 B per slot; 909,115,392 B for 8 | once |
 | Prefill scratch | W25 936.6 MB + GDP records 556.8 MB + activations | ≈ 2.5 GB `[ESTIMATE: sum of the buffers listed in CUDA_KERNELS.md K07, K10 plus [8192 × 18432] BF16 302 MB, wide residual 151 MB, dense hidden 201 MB, selection lists 67 MB and smaller ones]` | once |
-| Decode scratch, control | activations for ≤ 16 rows (B ≤ 2 × 3 rows with MTP, B ≤ 16 × 1 row without), logits ≤ 16 × 262,144 × 4 B, 16 control blocks, 4 batch views | < 40 MB | once |
+| Decode scratch, control | for ≤ 24 rows (`SPK_STEP_ROWS`: a program of ≤ 8 entries × ≤ 3 rows, or fewer entries with longer windows): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
 | Staging | pinned host buffer (§5.3) | 16,777,216 B | once |
 
-Total ≈ 29.6 GiB of weights + ≈ 13.0 GiB of state and scratch `[ESTIMATE: 5.80 + 4.00 + 0.85 + 2.33 + 0.04 + 0.02 GiB]`, against 51.1 GiB of GPU memory
+Total ≈ 29.6 GiB of weights + ≈ 13.1 GiB of state and scratch `[ESTIMATE: 5.80 + 4.00 + 0.85 + 2.33 + 0.07 + 0.02 GiB]`, against 51.1 GiB of GPU memory
 held by the baseline's engine process `[STUDY §4.1]`. At the 524,288-token maximum a slot's arena is
 3,114,270,720 B (2.90 GiB) `[TOOL]`, so a long-context deployment lowers `--slots` (four 524,288-token
 slots are 11.6 GiB of arenas); `--max-concurrency` is then capped by the slot count.
@@ -757,13 +779,23 @@ Rules:
      │ fatal             │  └───────────────────────────────────┘
      ▼                   │ shutdown()                           │ shutdown()
   Failed ◄───────────────┴──────────────► Draining ◄────────────┘
-  (any CUDA fault)                           │ active request done or deadline
+  (any fault)                                │ active request done or deadline
                                              ▼
                                           Stopped
 ```
 
 `/healthz` is 200 only in `Ready` and `Busy`. `Failed` is terminal: the process exits non-zero after
 flushing error responses; there is no in-process recovery from a CUDA fault.
+
+A *fault* is a device error, a numeric fault (§9.4) or a panic on the engine thread; the engine does not
+tell them apart. The thread has one way out for all of them: it moves the engine to `Failed`, which no
+later transition replaces (a drain included), closes the queue, and gives every request — active,
+waiting, or halfway through its admission — its `Failed` event. A thread that ended in any other way
+without being asked to leaves the engine `Failed` too, so `/healthz` never reports an engine nobody runs.
+`Engine::failed()` resolves at that moment, and `Engine::drain` of a failed engine returns the fault.
+`serve` waits for the first and checks the second: it closes the listener, gives the connections 2 s to
+flush, writes the flight record and exits with code 9 ([API_AND_CLI.md](API_AND_CLI.md) §1.3), 10 s after
+the fault at the latest if the device no longer answers its own teardown.
 
 ### 7.2 Request state machine
 
@@ -780,7 +812,7 @@ flushing error responses; there is no in-process recovery from a CUDA fault.
 | `Queued` | waits in the FIFO queue | it reaches the head and fewer than `min(max_concurrency, slots)` requests are active |
 | `Admitted` | `Started` not yet sent; step control block and sampler configured | immediately |
 | `Restoring` | `StatePool::acquire`: longest-common-prefix match, restore point, GDP checkpoint copied into the ring, the slot's `SpkSlotView` written | restore copy enqueued |
-| `Prefilling` | eager passes of ≤ 8,192 rows over `[restore point, L − 1)`, `L` the prompt's length — none when the restore point is `L − 1`; a checkpoint at `L − 1`; then the first decode step, a window of one row holding the prompt's last token, which samples the first token | the first token is emitted (`Started`, then the first `Tokens`) |
+| `Prefilling` | eager passes over `[restore point, L − 1)`, `L` the prompt's length, one in each tick that is this request's turn, of ≤ 8,192 rows, or ≤ 1,024 while others decode (§7.3); none when the restore point is `L − 1`; a checkpoint at `L − 1`; then the first decode step, a window of one row holding the prompt's last token, which samples the first token | the first token is emitted (`Started`, then the first `Tokens`) |
 | `Decoding` | one decode step per tick, batched with the other decoding requests (§9) | stop token, `max_new_tokens`, context full, or cancellation |
 | `Finalizing` | commit, store the turn checkpoint, `StatePool::release` | done |
 
@@ -804,21 +836,47 @@ flushing error responses; there is no in-process recovery from a CUDA fault.
 
 ### 7.3 Admission and the batch tick
 
-The FIFO is bounded (`queue_capacity`, default 8, counting *waiting* requests). `submit` on a full queue
-returns `Rejected::QueueFull` (HTTP 429 with `Retry-After`). Up to `max_concurrency` (default 8, 1..16)
-requests are active at once, each on its own leased slot. There is no priority and no pre-emption; the
-only fairness rule is the tick: every active request advances by exactly one unit per tick (a prefill pass
-of ≤ 8,192 rows or one decode step), so a long prefill delays other requests' next token by at most one
-pass. A client that disconnects while queued is removed; one that disconnects while active is cancelled
-at the next tick and its slot released.
+Up to `max_concurrency` (default 8, 1..16) requests are active at once, each on its own leased slot, and
+`queue_capacity` (default 8) more may wait. Beyond that `submit` returns `Rejected::QueueFull` (HTTP 429
+with `Retry-After`). The engine thread admits requests between two ticks, and a tick can take seconds, so
+the bound is on both numbers together:
 
-| Active decoding requests B | Graph | MTP K | Note |
+    active + queued ≤ min(max_concurrency, slots) + queue_capacity
+
+A request that a free slot is there for is therefore never refused because the engine has not got round to
+it. A slot is given back before the last event of its request goes out, so as many clients as the right
+side says, each with one request at a time, never see a 429.
+
+There is no priority and no pre-emption. The fairness rule is the tick:
+
+1. one prefill pass for one request that still has prompt to read — at most `max_prefill_rows` (8,192)
+   rows if nothing decodes, at most `interleaved_prefill_rows` (1,024) if anything does;
+2. if anything decodes, a pass for each of the shortest other prompts, as long as it ends the prompt and
+   the passes of the tick are together worth at most `interleaved_prefill_rows`. A pass is worth its rows
+   and 192 more, for what it costs whatever its length;
+3. one decode step for every decoding request, those included whose prompt ended in this tick, in as few
+   programs as their needs allow (§9). The requests that have waited longest are in the first program, so
+   nobody waits for more programs than there are others.
+
+The pass of rule 1 goes by turns to the request admitted first and to the one with the fewest rows left.
+So a stream's next token waits for one short pass at most, or for a few that take about as long, however
+many prompts arrive; prompts of one length are read one after the other, in arrival order; a short prompt
+behind a long one waits for about one pass; short ones that arrive together, such as follow-up turns whose
+history is cached, do not each wait for another step of every stream; and no prompt starves, because the
+first in line has every other turn at least.
+
+A client that disconnects while queued is removed; one that disconnects while active is cancelled at the
+next tick and its slot released, whether or not it had a turn.
+
+| Decoding requests B | Graph | Drafts a slot | Note |
 |---:|---|---:|---|
 | 1 | B = 1 full-step graph | 2 | the fast path; identical to the single-user engine |
-| 2 | B = 2 | 2 | 6 rows |
-| 3–4 | B = 4 (padded) | 0 | oMLX finding: MTP stops paying above B = 2 |
-| 5–8 | B = 8 (padded) | 0 | |
-| 9–16 | B = 8 + B = remainder, two launches | 0 | |
+| 2–3 | one of B entries | 2 | 6 or 9 rows |
+| 4–8 | one of B entries | 1 | 8 to 16 rows; the second draft stops paying at 4 (ADR-003) |
+| 9–16 | one of 8 entries, one of the rest | 1, or 2 for a rest of up to 3 | two programs, one after the other |
+
+Slots share a program when they need the same one: host or graph sampler, screened or full head, with
+the drafter or without, and room for a window (`StepClass`).
 
 ---
 
@@ -869,10 +927,11 @@ How checkpoints are produced:
 
 On `acquire(prompt)`:
 
-1. For each slot, `H` = length of the common prefix of `prompt` and the slot's token history
-   (`memcmp`-speed over `u32`; 524,288 tokens are 2.1 MB).
-2. Choose the slot with the largest `H`. If `H < 64`, or no checkpoint lies at or below `H`, take a free
-   or least-recently-used slot and start cold (`restore point = 0`).
+1. For each slot, `H` = length of the common prefix of `prompt` and the slot's token history. One
+   walk through the prefix tree finds it for all of them: a node is a KV strip of 64 tokens, shared by
+   every slot whose history begins with the same tokens (§8.5).
+2. Choose the slot with the largest restore point (step 3). If there is none, take a free or
+   least-recently-used slot and start cold (`restore point = 0`).
 3. **Restore point** `R` = the largest checkpoint position `≤ min(H, prompt.len − 1)`. At least one
    prompt token is always recomputed, because the last prompt token's logits are needed.
 4. **In place or fork.** If the best slot is leased by another active request, its prefix is always
@@ -883,7 +942,8 @@ On `acquire(prompt)`:
    prefix is copied into it — `R × 5,940` B of arena plus one checkpoint — so that two conversations
    sharing only a system prompt do not destroy each other's state.
 5. Copy the checkpoint at `R` into ring entry `ring_base`; write the slot's `SpkSlotView` record.
-6. Prefill `[R, prompt.len)`: the **tail recompute**, at most 63 tokens plus whatever is genuinely new.
+6. Prefill `[R, prompt.len − 1)`: the **tail recompute**, at most 63 tokens plus whatever is genuinely new.
+   The prompt's last token is the input of the first decode step (§7.3).
 
 `cached_tokens = R` is reported in `Started` and in `usage.prompt_tokens_details.cached_tokens`. Telemetry
 classifies every lookup as `miss` (`R = 0`), `repeat` (the prompt is entirely a prefix of the slot's
@@ -903,6 +963,27 @@ unleased slot, forks from a leased one, and otherwise takes the least-recently-u
 all slots leased, admission waits — the FIFO is the back-pressure. Step graphs are captured per batch
 size; the batch view, not the graph, names the slots
 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
+
+### 8.5 Beyond the slots: the RAM tier and the SSD
+
+A slot holds one conversation. What it loses when another takes it, or when an edit rewinds it, can go
+on to two further places. Both are off by default, and neither is known to a step or a prefill pass.
+
+- **The RAM tier** (`--ram-tier`, [ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)) hangs
+  what the slots lose into the prefix tree of §8.3: a KV strip once, however many conversations share it,
+  and the GDP checkpoints that end them. Everything lives in frames of one strip, taken at start-up; a GDP
+  checkpoint takes 75 of them. When there is no room, the restore point goes that saves the fewest tokens for
+  its bytes, and a newcomer that is itself the cheapest is not taken in. `acquire` resumes from the tier
+  where it reaches deeper than every slot. All copying takes place in `acquire`.
+- **The SSD prefix cache** (`--ssd-cache`, [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)) survives the process.
+  `acquire` reads from it what neither slots nor RAM tier have. It is written in `StatePool::maintain`, a
+  bounded unit of work at a time, which the engine calls while no request is active and the queue is
+  empty, and at a shutdown until all is saved or the deadline has come.
+
+**Only whole states are copied out of a slot**: KV rows of committed positions, and a GDP state that is
+stored in full. That is the ring entry of a grid position, and the one with which a prefill or a restore
+ends. After a draft row, a kernel may leave only the factors of its update in the ring
+(`SPK_GDP_FACTOR_COMMIT`).
 
 ---
 
@@ -964,7 +1045,7 @@ baseline's source: until P-12 runs, the pairing is an `[ASSUMPTION]`
 the step control block. Sampling is `GraphSampler` in greedy mode or `HostSampler`. No drafts, no screen,
 no graph. This is the configuration in which kernel parity, model parity and state invariants are
 established, because every intermediate buffer can be read back between launches and compared with the
-reference backend (`--trace-parity`).
+reference backend (`--backend shadow`, `bench --suite parity`).
 
 ### 9.3 M2 — the step graph
 
@@ -982,7 +1063,7 @@ control block, slot records, batch views, staging buffer, weights), and everythi
 | `k = 0 / 1, Screen, Whole` at B = 1 | on first use, or at start-up with `--precapture all` |
 | `k = 0…2, Full, TargetOnly` + `DraftOnly` | on first use (host-sampler requests) |
 
-**As built (M2, B = 1).** The engine keeps one graph per `StepShape` it has run, in a map on the engine
+**As built (M2).** The engine keeps one graph per `StepShape` it has run, in a map on the engine
 thread (`Runner::run_step`). A shape is captured the **first time it runs**, not at start-up: `begin_graph`,
 the same `emit_step`, `end_graph`, then the replay of the new graph as that step. Nothing is captured before
 the first request, so the cold start pays nothing; the first step of a shape is 2.2–2.5 ms longer (the
@@ -996,15 +1077,25 @@ asked to on purpose: the shadow backend (it compares after every launch), the pr
 capture that fails for any other reason degrades that shape the same way; there is no fatal start-up
 capture and no `--allow-eager`. `EngineStats::step_graphs`, `graph_capture_us` and `graph_programs` count
 the graphs captured, the time their captures took and the step programs that were replays; `bench --suite
-decode` prints them. The per-draft-length continuation graphs and the batched graphs below
-are the scaffold of `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)) and
-are not what the engine runs yet.
+decode` prints them.
 
-**Per-batch-size graphs.** Graphs are captured for B = 1, 2, 4, 8 only; a batch of B′ live requests runs
-the smallest captured size ≥ B′ with padding entries that repeat entry 0 and whose outputs are discarded,
-and B′ > 8 runs as two launches. The slot ids are data in the batch view, so one graph serves any set of
-slots. MTP runs only at B ≤ 2 (K = 2); above that K = 0, because at B > 2 the verify rows cost more than
-the accepted drafts return (the oMLX finding, ADR-003).
+**Per-batch-size graphs.** `StepShape::entries` is part of the shape, so every number of decoding slots
+from 1 to 8 that share a program has its own graphs, captured like the others the first time they run. A
+program of B entries is one launch list over B windows, not B lists: each kernel streams its weights
+once for all rows ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). There are no padding entries, and more than
+`--step-batch` (8) decoding slots run as two programs. The control blocks and slot records are data in
+control memory, so one graph serves any set of slots. Programs of up to three entries draft at K = 2,
+larger ones at K = 1 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md) has the measurements).
+
+**Longer windows.** A window has up to eight rows, what `SpkStepCtl` holds. `WindowLimits` ties the drafts to
+the state ring: row r writes ring entry `ring_base + 1 + r`, and the entry at `ring_base` has to outlive the
+window, so K drafts need K + 2 entries. The engine's K is the smallest of three limits: the architecture's
+`max_k`, the rows the backend computes with the bits they have alone (`Backend::max_window_rows`: 8 on the
+GB10 and on the reference backend), and what a program of B entries has rows for (`drafts_for_rows`).
+
+**The scaffold of `step_graph`.** The next paragraph and the graph sizes 1, 2, 4 and 8 with padding entries
+describe `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)), a table of graphs
+that needs no host write between steps. The engine does not run it.
 
 **MTP verification per draft length.** The drafter's proposed length L ≤ K varies per step (a draft is cut
 when its probability falls under the threshold). Instead of always verifying K rows, one verification
@@ -1055,9 +1146,12 @@ keep — the definition under which the restriction is exact bit for bit
 ### 9.4 Faults
 
 Any non-zero `SpkStatus`, or `NUMERIC_FAULT` (a kernel saw a non-finite value in logits or state), fails
-every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`. A
+every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`
+(§7.1). The head a prefill ends with raises it as a step's does, so no request — the one-token warm-up of
+`serve --warmup` among them — is given a token sampled from logits that are not numbers. A
 failed capture (`SPK_E_CAPTURE`) for a non-default graph degrades that shape to eager mode and logs a
-warning; a failed capture of the default graph is fatal at start-up unless `--allow-eager` is given.
+warning. As built (§9.3), the default graph is no exception: starting does not depend on a capture, no
+warning is logged, and there is no `--allow-eager`.
 
 ---
 
@@ -1070,21 +1164,25 @@ the recording off (the `/metrics` endpoint stays, reporting `sparkplug_telemetry
   64-byte µs spans into a lock-free seqlock ring (16,384 entries, overwrite-oldest, lost spans counted).
   Per request: queue wait, prefix-cache lookup class and exact cached tokens, restore, each prefill chunk,
   TTFT by cache class (`miss`, `repeat`, `continuation`), ITL and TPOT with exact p50/p95/p99, MTP drafted
-  and accepted per position (pos = 0, pos = 1), `mean_a`, head rescore candidates, the **mode tag**
-  (`lossless_k0`, `speculative`, `lossy`). Per step: decode wall time and the batch shape (B, graph B, K,
-  rows, `n_emit`, `n_acc`). State: KV bytes used/reserved, ring and checkpoint bytes, leased slots, and
-  unified-memory totals from `/proc/meminfo` (available, page cache, dirty). Overhead budget < 0.5 % of a
-  decode step; measured per record in the unit tests.
+  and accepted per position (0 … 6), `mean_a`, head rescore candidates, the **mode tag**
+  (`lossless_k0`, `speculative`, `lossy`). Per step: decode wall time, the batch shape (B, graph B, K,
+  rows, `n_emit`, `n_acc`) and who proposed its drafts. State: KV bytes used/reserved, ring and checkpoint
+  bytes, leased slots, and unified-memory totals from `/proc/meminfo` (available, page cache, dirty).
+  Overhead budget < 0.5 % of a decode step; measured per record in the unit tests.
 - **Prometheus (M0).** `/metrics` exports all of the above with sub-millisecond buckets (100 µs resolution
-  below 1 ms). Series names are in [API_AND_CLI.md](API_AND_CLI.md) §6.8.
+  below 1 ms), step times and acceptance also by decoding slots, K and draft source. Series names are in
+  [API_AND_CLI.md](API_AND_CLI.md) §6.8, a Grafana dashboard and alert rules in
+  [deploy/observability](../deploy/observability/README.md).
 - **Flight recorder (M0).** `--trace-out FILE.jsonl` on `run`, `serve` and `bench` streams every span and a
   per-request record as JSON lines from a separate thread; replaces the binary `--trace-steps` sketch. It
   is the instrument for decomposing the **step residual** `[STUDY §5, open questions]`.
 - **Client side (M0).** `sparkplug bench` measures the SSE/event inter-arrival gap p50/p95/p99/max as the
   client sees it, next to the engine's ITL, so transport stalls (Nagle, buffering) are visible; the server
   sets `TCP_NODELAY` on every accepted socket by default.
-- **OTLP (M1).** `--otlp-endpoint` (default `127.0.0.1:4317` when enabled) exports the same spans as OTLP
-  traces over gRPC; off unless given.
-- **GPU (M1–M3).** NVTX ranges are compiled into every launcher and step graph (zero overhead when no
-  profiler is attached). `--profile-kernels` brackets each kernel family K01–K14, per layer, with CUDA
-  events and reports a µs breakdown; it disables graph replay and is a diagnostic mode, never a default.
+- **OTLP.** `serve --otlp-endpoint HOST:PORT` sends a trace of each finished request to a collector, as OTLP
+  over HTTP with JSON (`sparkplug-otlp`); off unless given. A `traceparent` header makes it part of the caller's.
+- **GPU (M1–M3, not built).** NVTX ranges are to be compiled into every launcher and step graph (zero
+  overhead when no profiler is attached). `--profile-kernels` is to bracket each kernel family K01–K14, per
+  layer, with CUDA events and report a µs breakdown; it disables graph replay and is a diagnostic mode, never
+  a default. As built, two tools time the launches, with a sync after each: `bench --suite kernels` (time and
+  bytes per kernel family and weight matrix) and `SPARKPLUG_KERNEL_TRACE=1` (time per kernel, on any command).

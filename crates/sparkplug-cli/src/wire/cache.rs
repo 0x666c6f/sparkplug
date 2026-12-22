@@ -1,0 +1,97 @@
+//! The prefix cache beyond the slots: `--ram-tier` (ADR-006) and `--ssd-cache` (ADR-008).
+//!
+//! A full SSD prefix cache takes 0.15 s to open, and its one flush takes longer when the drive is
+//! busy. So [`open_ssd`] starts that on a thread of its own as soon as the artifact is checked, and
+//! [`pool`], which needs the result, comes after the weights: they take longer still.
+use std::path::PathBuf;
+use std::thread::JoinHandle;
+
+use sparkplug_core::backend::{Backend, DeviceCaps};
+use sparkplug_core::engine::RouterConfig;
+use sparkplug_core::error::StateError;
+use sparkplug_core::state::{StatePool, TierMonitor};
+use sparkplug_core::telemetry::Telemetry;
+use sparkplug_core::HostStatePool;
+use sparkplug_format::reader::MmapStore;
+use sparkplug_ssd_cache::pool::{namespace, this_build};
+use sparkplug_ssd_cache::{OpenReport, SsdCacheConfig, SsdCacheError, SsdMonitor, SsdPrefixCache, SsdStatePool};
+
+use crate::cli::EngineArgs;
+use crate::fail::{Fail, Result, UNCLASSIFIED};
+
+/// An SSD prefix cache on its way.
+pub struct Opening {
+    dir: PathBuf,
+    cfg: SsdCacheConfig,
+    thread: JoinHandle<std::result::Result<(SsdPrefixCache, OpenReport), SsdCacheError>>,
+}
+
+/// Starts to open the SSD prefix cache that `--ssd-cache` asks for, for the slots of the model in
+/// `store` on a device of these `caps`. `None` without the flag, and for a model without GDP state,
+/// which the SSD prefix cache does not know how to resume.
+pub fn open_ssd(e: &EngineArgs, store: &MmapStore, caps: &DeviceCaps, router: &RouterConfig) -> Result<Option<Opening>> {
+    let Some((dir, cfg)) = e.ssd_cache.config() else { return Ok(None) };
+    let geometry = sparkplug_models::model_from_store(store, router)?.state_geometry();
+    if geometry.recurrent_bytes == 0 {
+        tracing::warn!("--ssd-cache: not used, this architecture has no GDP state");
+        return Ok(None);
+    }
+    let art = store.artifact();
+    let (uuid, arch, recipe, caps, router) = (art.header.uuid, art.arch(), art.recipe(), caps.clone(), router.clone());
+    let (at, config) = (dir.to_path_buf(), cfg.clone());
+    let open = move || {
+        // Reads the whole executable, which is why it is not done before the thread starts.
+        let build = this_build()?;
+        SsdPrefixCache::open(&at, &namespace(uuid, arch, recipe, &geometry, &caps, &build, &router)?, config)
+    };
+    let thread = std::thread::Builder::new()
+        .name("sparkplug-ssd-open".into())
+        .spawn(open)
+        .map_err(|e| Fail::new(UNCLASSIFIED, format!("--ssd-cache: no thread: {e}")))?;
+    Ok(Some(Opening { dir: dir.to_path_buf(), cfg, thread }))
+}
+
+/// The pool of the engine: the slots, what `--ram-tier` keeps of what they lose, and behind both the
+/// SSD prefix cache.
+pub fn pool(slots: HostStatePool, e: &EngineArgs, ssd: Option<Opening>, backend: &mut dyn Backend) -> Result<(Box<dyn StatePool>, Monitors)> {
+    let ram = slots.with_ram_tier(e.ram_tier, backend).map_err(|err| match err {
+        StateError::Exhausted(why) => Fail::usage(format!("--ram-tier: {why}")),
+        other => other.into(),
+    })?;
+    let mut monitors = Monitors { ram: ram.ram_tier_monitor(), ssd: None };
+    let Some(Opening { dir, cfg, thread }) = ssd else { return Ok((Box::new(ram), monitors)) };
+    let (cache, r) = thread.join().map_err(|_| Fail::new(UNCLASSIFIED, "--ssd-cache: opening it panicked"))??;
+    tracing::info!(
+        "SSD prefix cache {}: restore points {}, {:.3} of {:.3} GiB, opened in {:.3} s",
+        dir.display(),
+        r.checkpoints,
+        gib(r.live_bytes + r.foreign_bytes),
+        gib(cfg.budget_bytes),
+        r.open_micros as f64 / 1e6
+    );
+    let pool = SsdStatePool::new(ram, cache, &cfg)?;
+    monitors.ssd = pool.monitor();
+    Ok((Box::new(pool), monitors))
+}
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
+/// The counters of both, while the engine has the pool.
+pub struct Monitors {
+    ram: Option<TierMonitor>,
+    ssd: Option<SsdMonitor>,
+}
+
+impl Monitors {
+    /// Puts them on every page of `/metrics`: `ram_tier_*` and `ssd_prefix_cache_*`.
+    pub fn publish(self, telemetry: &Telemetry) {
+        if let Some(ram) = self.ram {
+            telemetry.add_source(Box::new(move |page| ram.stats().render_prometheus(page)));
+        }
+        if let Some(ssd) = self.ssd {
+            telemetry.add_source(Box::new(move |page| ssd.stats().iter().for_each(|s| s.render_prometheus(page))));
+        }
+    }
+}

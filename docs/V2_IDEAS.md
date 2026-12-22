@@ -17,9 +17,9 @@ checked on Spark A. Vocabulary: [GLOSSARY.md](GLOSSARY.md).
   ([SPEC.md](SPEC.md) §4.3). A "Δ" is against that point, one idea at a time, unless a row says otherwise.
 - **Exchange rates** at that point `[ESTIMATE: step = MB ÷ 225 GB/s + launches × 2.5 µs]`: 100 MB of
   streamed bytes are 0.44 ms and 2.6 tok/s; the 76 launches of lever L4 are 0.19 ms and 1.1 tok/s.
-- **Every figure is a bound of the step model** unless it is tagged `[MEASURED]`. M1 as built reaches 79%
-  of its own bound: 52.1 of 66.1 tok/s at K = 0 ([M1_NOTES.md](M1_NOTES.md)). No idea below outranks
-  closing that gap, and closing it is version 1 work.
+- **Every figure is a bound of the step model** unless it is tagged `[MEASURED]`. M1 as built reaches 92%
+  of its own bound: 60.9 of 66.1 tok/s at K = 0 ([M1_NOTES.md](M1_NOTES.md) §3; 52.1, 79%, before its
+  performance pass). No idea below outranks closing that gap, and closing it is version 1 work.
 - **"Changes output"** is *no* (the same emitted distribution), *tolerance* (the same within the kernel
   tolerances of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6) or *yes*: mode tag `lossy`, and G-Q1 and G-Q2
   before it may be a default.
@@ -61,7 +61,7 @@ transport seam and its verifier are `crates/sparkplug-tp`.
 | c1, K = 0, `lossless_k0` | 15.14 ms, 66.1 tok/s | 9.68 ms, 103.3 tok/s | 1.564 |
 | c8, K = 0, `lossless_k0` | 25.93 ms, 308.5 tok/s | 15.86 ms, 504.5 tok/s | 1.635 |
 | Cold prefill, G-P1 probe at its gate | 1.703 s | 0.87 s | 1.95 |
-| M1 as built, c1, K = 0 | 19.2 ms, 52.1 tok/s | 14.3 ms, 69.8 tok/s | 1.34 |
+| M1 as built, c1, K = 0 | 16.4 ms, 60.9 tok/s | 11.5 ms, 86.8 tok/s | 1.42 |
 
 - It is first because it is worth more than five times everything else on this page stacked (§3.6), and
   because it multiplies what the levers below add: under TP = 2 L6 is worth +5.6 tok/s instead of +4.5,
@@ -71,7 +71,13 @@ transport seam and its verifier are `crates/sparkplug-tp`.
 - It buys speed, not capacity: both Sparks map the whole artifact, which is what makes the fallback to
   TP = 1 possible.
 - The last row is why it waits for G-D1: a second machine divides only the time a step spends streaming
-  at the bound.
+  at the bound. Its TP = 1 column is measured ([M1_NOTES.md](M1_NOTES.md) §3: 16.4 ms, 12.7 ms of it at
+  the bound); TP = 2 is ADR-009's first formula on that step `[ESTIMATE]`.
+- **Revised 2026-12-22.** This table and every "under TP = 2" on this page use ADR-009 as first written. It now
+  counts whole lines, what a rank waits for, and two sums behind every latent MoE: c1 `speculative` makes
+  174.1 tok/s with the launch order of TP = 1 and 183.5 reordered, c1 `lossless_k0` 103.5 and 109.4, c8 491.5 and
+  515.8 `[ESTIMATE]`. On the measured kernel times of today's engine c1 `speculative` goes from 111–117 to
+  185–191 tok/s `[ESTIMATE]`. For eight streams two independent engines are nearly as fast (ADR-009, question 7).
 
 ### 3.2 L6: fewer routes (rank 2)
 

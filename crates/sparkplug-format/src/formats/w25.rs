@@ -4,6 +4,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use sparkplug_core::layouts::{ExpertGeom, W25_SIGN_MASK};
+use sparkplug_core::numerics::f16_to_f32;
 
 use crate::FormatError;
 
@@ -205,6 +206,21 @@ impl W25File {
         self.file.read_exact_at(&mut t, self.entries[layer].data_offset).map_err(|e| FormatError::io(self.path.display(), e))?;
         if let Some(i) = t.iter().position(|&b| b != 2) {
             return Err(FormatError::Inventory(format!("W25 layer {layer}: bit-width table entry {i} is {} (expected 2)", t[i])));
+        }
+        Ok(())
+    }
+
+    /// Refuses records of `layer`, from expert `first` on, with an FP16 scale that is NaN or infinite.
+    pub fn check_scales(&self, layer: usize, first: u64, records: &[u8]) -> Result<(), FormatError> {
+        let (so, size) = self.header.geom().w25_sub_offsets();
+        for (e, r) in records.chunks_exact(size as usize).enumerate() {
+            for (plane, start, end) in [("S1", so[1], so[2]), ("S2", so[3], size)] {
+                let scales = r[start as usize..end as usize].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                if let Some((i, bits)) = scales.enumerate().find(|(_, s)| s & 0x7C00 == 0x7C00) {
+                    let name = format!("W25 layer {layer}, expert {}: {plane}", first + e as u64);
+                    return Err(FormatError::Inventory(super::not_finite(&name, &[(end - start) / 2], i, f16_to_f32(bits))));
+                }
+            }
         }
         Ok(())
     }

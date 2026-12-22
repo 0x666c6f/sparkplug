@@ -15,6 +15,9 @@ pub enum Json {
     Array(Vec<Json>),
     /// Fields in the order they are written.
     Object(Vec<(String, Json)>),
+    /// Written already, by [`Json::compact`]: what is kept for long takes about a fifth of the
+    /// memory this way.
+    Written(String),
 }
 
 impl Json {
@@ -51,7 +54,8 @@ impl Json {
         out
     }
 
-    fn write(&self, out: &mut String) {
+    /// [`Json::compact`], appended to `out`.
+    pub fn write(&self, out: &mut String) {
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -59,6 +63,7 @@ impl Json {
             Json::Float(f) if !f.is_finite() => out.push_str("null"),
             Json::Float(f) => pyjson::write_float(out, *f),
             Json::Str(s) => pyjson::write_str(out, s),
+            Json::Written(s) => out.push_str(s),
             Json::Array(a) => {
                 out.push('[');
                 for (i, v) in a.iter().enumerate() {
@@ -127,6 +132,21 @@ impl From<f64> for Json {
     }
 }
 
+/// A value of a request, to be repeated in its answer: the same numbers, the same order of keys.
+impl From<&pyjson::Value> for Json {
+    fn from(v: &pyjson::Value) -> Json {
+        match v {
+            pyjson::Value::Null => Json::Null,
+            pyjson::Value::Bool(b) => Json::Bool(*b),
+            pyjson::Value::Int(digits) => Json::Written(digits.clone()),
+            pyjson::Value::Float(f) => Json::Float(*f),
+            pyjson::Value::Str(s) => Json::Str(s.clone()),
+            pyjson::Value::Array(list) => Json::Array(list.iter().map(Json::from).collect()),
+            pyjson::Value::Object(members) => Json::Object(members.iter().map(|(k, v)| (k.clone(), v.into())).collect()),
+        }
+    }
+}
+
 impl From<Vec<Json>> for Json {
     fn from(a: Vec<Json>) -> Json {
         Json::Array(a)
@@ -160,6 +180,15 @@ mod tests {
         assert_eq!(v.get("n"), Some(&Json::UInt(3)));
         assert_eq!(v.get("list").and_then(Json::as_array).map(<[Json]>::len), Some(2));
         assert_eq!(Json::from(String::from("s")).compact(), "\"s\"");
+        assert_eq!(Json::object([("a", Json::Written(v.compact())), ("b", 1u32.into())]).compact(), format!("{{\"a\":{text},\"b\":1}}"));
+    }
+
+    #[test]
+    fn a_value_of_a_request_is_written_as_it_was_sent() {
+        let sent = r#"{"z":1,"a":[null,true,"é\n",123456789012345678901234567890,0.1,-2.5],"m":{}}"#;
+        assert_eq!(Json::from(&pyjson::parse(sent).unwrap()).compact(), sent);
+        // What only Python's JSON has is null in an answer, which has to be JSON for everybody.
+        assert_eq!(Json::from(&pyjson::parse("[NaN, Infinity, 1e2]").unwrap()).compact(), "[null,null,100.0]");
     }
 
     #[test]

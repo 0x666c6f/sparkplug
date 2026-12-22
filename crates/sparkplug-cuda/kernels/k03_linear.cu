@@ -332,7 +332,6 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
 
 /* ---- decode of a window over INT4: the rows of the sampled token and its drafts ------------------ */
 
-constexpr uint32_t kU4RowsWarps = 24;      /* per block, at most; one block per SM */
 constexpr uint32_t kU4RowsBlocks = 48;
 constexpr uint32_t kU4RowsAhead = 200;     /* code lines a warp requests into L2 before the PDL wait */
 constexpr uint32_t kU4MaxRows = 4;         /* 1 + K */
@@ -940,8 +939,6 @@ SpkStatus launch_u4(SpkRt* rt, LinP p) {
   return spk_launched(rt, "K03 linear_decode_u4");
 }
 
-uint32_t u4_rows_smem(uint32_t groups, uint32_t rows, uint32_t warps) { return 4u * (((rows + 1u) / 2u) * groups * 64u + rows * groups * 6u + warps * (64u + 16u * rows)); }
-
 template <int R>
 SpkStatus launch_u4_rows(SpkRt* rt, LinP p) {
   static bool allowed = false;
@@ -966,7 +963,9 @@ SpkStatus launch_u4_rows(SpkRt* rt, LinP p) {
 }
 
 /* A decode window over a matrix whose single row takes the 4-bit path: the same arithmetic for
- * every row, as many rows per launch as the staging holds (all of them at the model's shapes). */
+ * every row, as many rows per launch as the staging holds. A step program whose window it does not
+ * hold is with the batch kernels before it comes here (spk_linear_batch_takes: the drafter's
+ * `eagle`, 192 groups, at three rows). */
 SpkStatus launch_u4_window(SpkRt* rt, const LinP& p) {
   const uint32_t groups = p.k / 32u, rows = p.m;
   const uint64_t ybytes = p.epilogue == SPK_EPI_F32 ? 4 : 2;
@@ -1043,7 +1042,7 @@ SpkStatus launch_bf16(SpkRt* rt, LinP p, bool commit) {
 
 }  // namespace
 
-static SpkStatus linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps) {
+SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps) {
   const SpkWeight& w = a->w;
   SPK_REQUIRE(rt, w.dev && a->x && a->y, "%s: null weight, input or output", what);
   SPK_REQUIRE(rt, w.n > 0 && w.k > 0 && a->rows > 0, "%s: empty shape", what);
@@ -1052,15 +1051,17 @@ static SpkStatus linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* wh
   SPK_REQUIRE(rt, a->epilogue != SPK_EPI_WHT64_HALF || w.n % 64u == 0, "%s: the WHT64 epilogue needs N multiple of 64", what);
   const bool commit = a->row_sel == SPK_ROWS_COMMIT;
   SPK_REQUIRE(rt, !commit || a->ctl, "%s: ROWS_COMMIT needs the step control block", what);
+  const bool first = rt->room == 1 && !rt->lane;
+  if (first) rt->room = 0;
   LinP p = linear_params(a);
   switch (w.format) {
     case SPK_FMT_INT4G32_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 296u, "%s: malformed INT4G32_T16 [%u, %u]", what, w.n, w.k);
-      if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a);
+      if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
       return launch_tiles<W_INT4>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_MXFP8_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 528u, "%s: malformed MXFP8_T16 [%u, %u]", what, w.n, w.k);
-      if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a);
+      if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
       return launch_tiles<W_MXFP8>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_RAW_BF16:
       /* More than 8 rows: the tensor-core GEMM over 16-row "tiles" (the router gate in prefill). */
@@ -1074,15 +1075,12 @@ static SpkStatus linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* wh
   }
 }
 
-/* Shared by K04, the router gate of prefill and the full head of K13. */
-SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what) { return linear_launch(rt, a, what, false); }
-
 extern "C" SpkStatus spk_k_linear_decode(SpkRt* rt, const SpkLinearArgs* a) {
   SPK_ARGS(rt, a, "K03");
-  return linear_launch(rt, a, "K03", true);
+  return spk_linear_launch(rt, a, "K03", true);
 }
 
 extern "C" SpkStatus spk_k_linear_prefill(SpkRt* rt, const SpkLinearArgs* a) {
   SPK_ARGS(rt, a, "K04");
-  return spk_linear_launch(rt, a, "K04");
+  return spk_linear_launch(rt, a, "K04", false);
 }

@@ -106,6 +106,11 @@ impl From<StateError> for EngineError {
         }
     }
 }
+impl From<crate::profile::ProfileError> for EngineError {
+    fn from(e: crate::profile::ProfileError) -> Self {
+        EngineError::Config(e.to_string())
+    }
+}
 
 /// Why `Engine::submit` refused a request.
 #[derive(Debug, Clone, PartialEq)]

@@ -18,8 +18,15 @@
 //! control token or the boundary between two segments.
 //!
 //! Known, deliberate differences from the reference are listed in `docs/M3_SERVER_NOTES.md` §3.3.
+//!
+//! Models that do not speak Mistral's dialect are served through [`ChatFormat`]: their prompts are laid
+//! out by a renderer the server is given, their answers are read here.
+mod calls;
+mod format;
+mod muse;
 mod normalize;
 pub mod pyjson;
+mod qwen4;
 mod request;
 mod schema;
 
@@ -28,12 +35,15 @@ use std::fmt;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
 
+pub use calls::Signatures;
+pub(crate) use format::is_media;
+pub use format::{ChatFormat, Grammar, Request as NativeRequest};
 pub use request::{ChatRequest, Chunk, Content, Message, ResponseFormat, Tool, ToolCall, ToolChoice};
 
 use normalize::Agg;
 use pyjson::Value;
 
-/// Why a request cannot be rendered. Apart from the last two, each kind is one exception class of
+/// Why a request cannot be rendered. Apart from the last three, each kind is one exception class of
 /// `mistral_common`, so that a rejection can be compared with the reference's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -58,6 +68,8 @@ pub enum ErrorKind {
     InvalidToolSchema,
     /// Well formed, but not served: an image or audio part, arguments nested too deeply.
     Unsupported,
+    /// Well formed, but nothing the chat format of the model has.
+    Unserved,
     /// The tokenizer lacks a control token the prompt needs.
     Tokenizer,
 }
@@ -110,10 +122,27 @@ impl Rendered {
         }
     }
 
+    /// More of the text before it, if that is one: they are tokenised together.
+    fn more(&mut self, text: &str) {
+        match self.segments.last_mut() {
+            Some(Segment::Text(before)) => before.push_str(text),
+            _ => self.text(text),
+        }
+    }
+
     fn wrapped(&mut self, open: &'static str, text: impl Into<String>, close: &'static str) {
         self.special(open);
         self.text(text);
         self.special(close);
+    }
+
+    /// The fewest tokens the prompt can be, if none stands for more than `longest` bytes of text.
+    pub fn at_least(&self, longest: usize) -> usize {
+        let tokens = |segment: &Segment| match segment {
+            Segment::Special(_) => 1,
+            Segment::Text(text) => text.len().div_ceil(longest),
+        };
+        self.segments.iter().map(tokens).sum()
     }
 
     /// The token ids of the prompt. Fails if the tokenizer lacks one of the control tokens.
@@ -211,12 +240,18 @@ pub struct MistralV15 {
     /// in it). `mistral_common` has no such prompt: it refuses `none` for a model whose builder does
     /// not list it, and renders the default effort for a request that names none.
     pub effort_none: bool,
+    /// sparkplug's extension (API_AND_CLI.md §6.4): what the server answered is taken back as
+    /// history, whatever the client kept of it. An assistant message with neither content nor tool
+    /// calls is an empty turn, the name of a call may be anything but blank, and arguments nested
+    /// too deeply to be read are rendered as text, like arguments that are not JSON.
+    /// `mistral_common` refuses all three.
+    pub own_answers: bool,
 }
 
 impl MistralV15 {
     /// The template exactly as `mistral_common` renders it with this settings builder.
     pub fn reference(settings: SettingsBuilder) -> Self {
-        MistralV15 { settings, effort_none: false }
+        MistralV15 { settings, effort_none: false, own_answers: false }
     }
 
     /// The model settings as the JSON text of the `[MODEL_SETTINGS]` block, if there is any setting
@@ -257,9 +292,9 @@ impl MistralV15 {
         // `tool_choice: "none"`: the tools are checked like any others but the model is not shown them.
         let shown: &[Tool] = if request.tool_choice == ToolChoice::None { &[] } else { declared };
 
-        let messages = normalize::aggregate(&request.messages)?;
+        let messages = normalize::aggregate(&request.messages, self.own_answers)?;
         let settings = self.settings_json(request)?;
-        normalize::validate(&messages)?;
+        normalize::validate(&messages, self.own_answers)?;
         normalize::validate_tools(declared)?;
 
         let first_user = messages.iter().position(|m| matches!(m, Agg::User { .. }));
@@ -435,7 +470,7 @@ mod tests {
     fn effort_none_is_an_extension() {
         let mut req = ChatRequest::single_turn(None, "hi");
         req.reasoning_effort = Some("none".into());
-        let lenient = MistralV15 { settings: SettingsBuilder::nemochonk(), effort_none: true };
+        let lenient = MistralV15 { effort_none: true, ..reference() };
         assert_eq!(lenient.render(&req).unwrap().to_string(), "<s>[INST]hi[/INST]");
         // The other settings stay.
         req.response_format = ResponseFormat::JsonObject;

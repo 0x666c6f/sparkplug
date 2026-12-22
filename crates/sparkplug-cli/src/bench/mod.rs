@@ -7,12 +7,18 @@
 //! against any OpenAI-compatible server. `cold-start` spawns `sparkplug serve`. `exactness` (G-X1)
 //! compares two runs of one in-process engine. `kernels`, `parity` and `residency` measure the
 //! device itself and exist in builds with the CUDA backend.
+//!
+//! `--k 0,1,2,auto` runs the decode suite once for each K ([`k`]).
+//!
+//! `--gate` exits 0 only when at least one gate was judged and all of them passed. A run no gate
+//! applies to, or one that left the protocol of its gate, establishes nothing and exits 8.
 mod coldstart;
 mod decode;
 #[cfg(feature = "cuda")]
 mod device;
 mod exactness;
 pub mod http;
+pub mod k;
 mod prefill;
 #[cfg(test)]
 mod remote_tests;
@@ -29,9 +35,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use clap::ValueEnum;
 use serde_json::{json, Value};
 
-use crate::cli::{BenchArgs, Suite};
+use crate::cli::{BenchArgs, EngineArgs, PrecaptureArg, Suite};
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, GATE_FAILED, IO, OK, UNCLASSIFIED, USAGE};
+use k::K;
 use report::{GateOutcome, Section};
+use target::Remote;
 
 /// Common words, each likely a single token to any tokenizer: the text of never-seen prompts.
 pub(crate) const WORDS: [&str; 64] = [
@@ -81,8 +89,8 @@ fn name_of<T: ValueEnum>(v: &T) -> String {
     v.to_possible_value().map(|p| p.get_name().to_string()).unwrap_or_default()
 }
 
-/// Every flag that shaped the run — never the API key.
-fn config(a: &BenchArgs) -> Value {
+/// Every flag that shaped the run — never the API key — and the axis of K, if it had one.
+fn config(a: &BenchArgs, axis: &[K]) -> Value {
     let e = &a.engine;
     let prompt = match (&a.prompt, &a.prompt_file) {
         (Some(_), _) => "flag".to_string(),
@@ -94,27 +102,143 @@ fn config(a: &BenchArgs) -> Value {
         "max_tokens": a.max_tokens, "warm_passes": a.warm_passes, "seeds": a.seeds, "temperature": a.temperature,
         "prefill_tokens": a.prefill_tokens, "duration_s": a.duration, "max_concurrency": a.max_concurrency,
         "checkpoint_budget": a.checkpoint_budget, "no_cold_disk": a.no_cold_disk, "serve_args": a.serve_args,
+        "k": (!axis.is_empty()).then(|| axis.iter().map(|k| k.json()).collect::<Vec<_>>()),
         "engine": {
-            "backend": name_of(&e.backend), "max_context": e.max_context, "mtp_k": e.mtp_k, "residency": e.residency.name(), "mlock": name_of(&e.mlock),
+            "backend": name_of(&e.backend), "profile": e.runtime_profile.name(), "max_context": e.max_context, "mtp_k": e.mtp_k,
+            "residency": e.residency.name(), "mlock": name_of(&e.mlock),
             "serial_start": e.serial_start, "router_min_k": e.router_min_k, "router_cum_mass": e.router_cum_mass,
-            "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "step_batch": e.step_batch,
+            "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "step_batch": e.step_batch, "mtp_full_batch": e.mtp_full_batch,
+            "drafts": e.drafts.argv(),
             "head_audit": e.head_audit, "no_telemetry": e.no_telemetry, "precapture": name_of(&e.precapture),
         },
     })
 }
 
+/// `--checkpoint-budget` and `--max-concurrency` as `serve` and `bench` default them.
+const DEFAULT_CHECKPOINT_BUDGET: u64 = 4 << 30;
+const DEFAULT_CONCURRENCY: u32 = 8;
+
+/// What an in-process run changed of the default configuration, which SPEC.md §10 measures its gates
+/// on "unless stated". Each of these flags has an environment variable too, and that one changes a
+/// run without showing in its command. `own` are the flags the gate's protocol sets itself, `more`
+/// the further flags that shape the suite. Where the weights are kept (`--residency`, `--mlock`) and
+/// how the process starts is the machine's to choose.
+fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> Option<String> {
+    let engine = [
+        ("--max-context", e.max_context != 131_072),
+        ("--mtp-k", !K::of(e).is_gated()),
+        ("--router-min-k", e.router_min_k != 6),
+        ("--router-cum-mass", e.router_cum_mass != 0.90),
+        ("--router-unpruned-blocks", e.router_unpruned_blocks != [27]),
+        ("--no-router-pruning", e.no_router_pruning),
+        ("--no-head-screen", e.no_head_screen),
+        ("--no-draft-screen", e.no_draft_screen),
+        ("--no-dual-stream", e.no_dual_stream),
+        ("--step-batch", e.step_batch != 8),
+        ("--mtp-full-batch", e.mtp_full_batch != 3),
+        ("--head-audit", e.head_audit != 0),
+        ("--precapture", e.precapture == PrecaptureArg::None),
+        ("--no-telemetry", e.no_telemetry),
+    ];
+    let drafts = e.drafts.changed();
+    let changed: Vec<&str> = engine.iter().chain(&drafts).chain(more).filter(|(flag, changed)| *changed && !own.contains(flag)).map(|x| x.0).collect();
+    (!changed.is_empty()).then(|| format!("the gate is measured at the default configuration, and this run changed {}", changed.join(", ")))
+}
+
 #[cfg(feature = "cuda")]
 fn device_suite(a: BenchArgs) -> Result<u8> {
-    match a.suite {
-        Suite::Residency => crate::residency::run(a),
-        Suite::Parity => device::parity(a),
-        _ => device::kernels(a),
+    let gate = a.gate;
+    let judged = match a.suite {
+        // Judges G-C0 itself.
+        Suite::Residency => return crate::residency::run(a),
+        Suite::Parity => device::parity(a)?,
+        _ => device::kernels(a)?,
+    };
+    if gate {
+        gate_exit(&[Section { gates: vec![judged], ..Section::default() }])
+    } else {
+        Ok(OK)
     }
 }
 
 #[cfg(not(feature = "cuda"))]
 fn device_suite(a: BenchArgs) -> Result<u8> {
     Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --suite {} measures the CUDA backend: build with --features cuda", name_of(&a.suite))))
+}
+
+/// What `--gate` makes of a run.
+fn gate_exit(sections: &[Section]) -> Result<u8> {
+    match report::gate_outcome(sections) {
+        GateOutcome::Passed(n) => {
+            eprintln!("bench --gate: {n} gate(s) judged, all passed");
+            Ok(OK)
+        }
+        GateOutcome::NoGates => Err(Fail::new(GATE_FAILED, "bench --gate: no gate applies to what was run, so none was judged")),
+        GateOutcome::Failed(lines) => Err(Fail::new(GATE_FAILED, format!("bench --gate: {}", lines.join("\n")))),
+        GateOutcome::Backend(lines) => {
+            Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --gate: the gates of SPEC.md §10 are judged on the CUDA backend only\n{}", lines.join("\n"))))
+        }
+        GateOutcome::NotEstablished(lines) => Err(Fail::new(GATE_FAILED, format!("bench --gate: not established by this run\n{}", lines.join("\n")))),
+    }
+}
+
+/// Refuses, before anything runs, an axis this suite or its target has no use for.
+fn check_axis(a: &BenchArgs, axis: &[K]) -> Result<()> {
+    if axis.is_empty() {
+        return Ok(());
+    }
+    if !matches!(a.suite, Suite::Decode | Suite::All) {
+        return Err(Fail::usage(format!("{} is the axis of the decode suite: it goes with --suite decode or all, not {}", k::AXIS, name_of(&a.suite))));
+    }
+    if a.url.is_some() {
+        let server = Remote::connect(a)?;
+        axis.iter().try_for_each(|k| server.takes(*k))
+    } else {
+        axis.iter().try_for_each(|k| k.configure(&mut a.engine.clone()))
+    }
+}
+
+/// The decode suite once for each K of the axis, or once at the target's own K. In process each K gets
+/// an engine of its own, which makes its section what `--mtp-k` alone would give; a server is asked for
+/// it in every request.
+fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, emit: &mut dyn FnMut(Section)) -> Result<()> {
+    if axis.is_empty() {
+        emit(decode::run(a, None, temperature, name)?);
+    }
+    let (own, gated, mut side_by_side) = (a.engine.clone(), k::gated_of(axis), vec![]);
+    for k in axis {
+        if a.url.is_none() {
+            // The engine's choice goes up to the command's own `--mtp-k`, not to the K before it.
+            a.engine.mtp_k = own.mtp_k;
+            k.configure(&mut a.engine)?;
+        }
+        let mut s = decode::run(a, Some(*k), temperature, &format!("{name}-k{k}"))?;
+        // One K carries the gate, the one its users get. The others are there to be held against it, and
+        // would leave every `--gate` open: no run follows the protocols of K = 0 and of K = 2 at once.
+        if let Some(gated) = gated.filter(|g| g != k && !s.gates.is_empty()) {
+            s.gates.clear();
+            s.notes.push(format!("measured next to K = {gated}, which carries the gate"));
+        }
+        let rate = |of: &str| s.metrics.iter().find(|(name, _)| name.ends_with(of)).map_or("—".into(), |(_, v)| format!("{v:.1}"));
+        side_by_side.push(format!("K = {k}: {} ({} decode)", rate("warm.tok_s_incl_ttft"), rate("warm.decode_tok_s")));
+        emit(s);
+        a.engine.trace_out = None;
+    }
+    if !side_by_side.is_empty() {
+        println!("suite {name} over K, warm tok/s incl. TTFT: {}\n", side_by_side.join(" · "));
+    }
+    // One trace file holds one engine's run: the first.
+    a.engine = EngineArgs { trace_out: None, ..own };
+    Ok(())
+}
+
+/// The exactness suite within `--suite all`: its gate has its own prompts and its own head, whatever
+/// the other suites were given.
+fn exactness_of_all(a: &mut BenchArgs) -> Result<Section> {
+    let (prompt, file, no_screen) = (a.prompt.take(), a.prompt_file.take(), std::mem::replace(&mut a.engine.no_head_screen, true));
+    let s = exactness::run(a);
+    (a.prompt, a.prompt_file, a.engine.no_head_screen) = (prompt, file, no_screen);
+    s
 }
 
 pub fn run(mut a: BenchArgs) -> Result<u8> {
@@ -137,15 +261,18 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
         // The gate's protocol: the full head. Set before `config` so the report says what ran.
         a.engine.no_head_screen = true;
     }
+    let axis = k::axis(&a.k)?;
+    check_axis(&a, &axis)?;
     let (started, t0) = (SystemTime::now(), Instant::now());
-    let config = config(&a);
+    let config = config(&a, &axis);
     let mut sections: Vec<Section> = vec![];
     let mut emit = |s: Section| {
         println!("{}", s.text());
         sections.push(s);
     };
+    let temperature = a.temperature;
     match a.suite {
-        Suite::Decode => emit(decode::run(&a, a.temperature, "decode")?),
+        Suite::Decode => decode_over(&mut a, &axis, temperature, "decode", &mut emit)?,
         Suite::Prefill => emit(prefill::run(&a)?),
         Suite::ColdStart => emit(coldstart::run(&a)?),
         Suite::Soak => emit(soak::run(&a)?),
@@ -156,21 +283,21 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
             emit(exactness::run(&a)?)
         }
         _ => {
-            emit(decode::run(&a, a.temperature, "decode")?);
-            // One trace file holds one engine's run: the first decode suite's.
-            a.engine.trace_out = None;
-            if (a.temperature - 0.6).abs() > 1e-6 {
-                emit(decode::run(&a, 0.6, "decode-t0.6")?);
+            decode_over(&mut a, &axis, temperature, "decode", &mut emit)?;
+            if (temperature - 0.6).abs() > 1e-6 {
+                decode_over(&mut a, &axis, 0.6, "decode-t0.6", &mut emit)?;
             }
             emit(prefill::run(&a)?);
             if a.url.is_none() {
                 emit(coldstart::run(&a)?);
+                emit(exactness_of_all(&mut a)?);
             }
             emit(soak::run(&a)?);
             println!(
-                "suite all ran decode (temperature {} and 0.6), prefill, {}soak; kernels, parity and residency profile, shadow or reload the device and are run on their own\n",
+                "suite all ran decode (temperature {} and 0.6), prefill, {}soak; kernels, parity and residency profile, shadow or reload the device and are run on their own{}\n",
                 a.temperature,
-                if a.url.is_none() { "cold-start, " } else { "" }
+                if a.url.is_none() { "cold-start, exactness, " } else { "" },
+                if a.url.is_none() { "" } else { ", and cold-start and exactness need the artifact" }
             );
         }
     }
@@ -200,23 +327,10 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
         std::fs::write(path, report::markdown(&json, &sections, comparison.as_ref()))
             .map_err(|e| Fail::new(IO, format!("--report-md {}: {e}", path.display())))?;
     }
-    if !a.gate {
-        return Ok(OK);
-    }
-    match report::gate_outcome(&sections) {
-        GateOutcome::Passed(n) => {
-            eprintln!("bench --gate: {n} gate(s) judged, all passed");
-            Ok(OK)
-        }
-        GateOutcome::NoGates => {
-            eprintln!("bench --gate: no gate is judged on what was run");
-            Ok(OK)
-        }
-        GateOutcome::Failed(lines) => Err(Fail::new(GATE_FAILED, format!("bench --gate: {}", lines.join("\n")))),
-        GateOutcome::Backend(lines) => {
-            Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --gate: the gates of SPEC.md §10 are judged on the CUDA backend only\n{}", lines.join("\n"))))
-        }
-        GateOutcome::NotEstablished(lines) => Err(Fail::new(GATE_FAILED, format!("bench --gate: not established by this run\n{}", lines.join("\n")))),
+    if a.gate {
+        gate_exit(&sections)
+    } else {
+        Ok(OK)
     }
 }
 
@@ -246,6 +360,48 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_flag_is_named_unless_the_gate_sets_it() {
+        use clap::Parser;
+        let off = |extra: &[&str], own: &[&str]| {
+            let argv = ["sparkplug", "bench", "x.splug", "--suite", "decode"].iter().chain(extra);
+            let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv).command else { unreachable!() };
+            assert_eq!((a.checkpoint_budget, a.max_concurrency), (DEFAULT_CHECKPOINT_BUDGET, DEFAULT_CONCURRENCY));
+            off_default(&a.engine, own, &[])
+        };
+        assert_eq!(off(&[], &[]), None, "the flags' own defaults are the default configuration");
+        // What the machine chooses, and what only says where to write, changes nothing.
+        assert_eq!(off(&["--residency", "pinned", "--mlock", "off", "--backend", "reference", "--trace-out", "t.jsonl", "--precapture", "all"], &[]), None);
+        for flag in [
+            &["--max-context", "4096"][..],
+            &["--mtp-k", "0"],
+            &["--router-min-k", "4"],
+            &["--router-cum-mass", "0.8"],
+            &["--router-unpruned-blocks", "3,27"],
+            &["--no-router-pruning"],
+            &["--no-head-screen"],
+            &["--no-draft-screen"],
+            &["--no-dual-stream"],
+            &["--step-batch", "1"],
+            &["--mtp-full-batch", "8"],
+            &["--head-audit", "64"],
+            &["--precapture", "none"],
+            &["--no-telemetry"],
+        ] {
+            assert_eq!(off(flag, &[]), Some(format!("the gate is measured at the default configuration, and this run changed {}", flag[0])));
+            assert_eq!(off(flag, &[flag[0]]), None, "the gate's own setting");
+        }
+        let two = off(&["--no-telemetry", "--mtp-k", "0", "--max-context", "64"], &["--mtp-k"]).unwrap();
+        assert!(two.ends_with("changed --max-context, --no-telemetry"), "{two}");
+        assert_eq!(off_default(&engine_defaults(), &[], &[("--serve-arg", true), ("--max-concurrency", false)]).unwrap().matches("--").count(), 1);
+    }
+
+    fn engine_defaults() -> EngineArgs {
+        use clap::Parser;
+        let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(["sparkplug", "bench", "x.splug", "--suite", "soak"]).command else { unreachable!() };
+        a.engine
+    }
+
+    #[test]
     fn the_configuration_names_every_flag_but_the_key() {
         use clap::Parser;
         let argv = [
@@ -265,9 +421,22 @@ mod tests {
             "off",
         ];
         let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv).command else { unreachable!() };
-        let c = config(&a);
+        let c = config(&a, &[]);
+        assert_eq!((&c["k"], &config(&a, &[K::Fixed(0), K::Auto])["k"]), (&Value::Null, &json!([0, "auto"])));
         assert_eq!((c["suite"].as_str(), c["seeds"].to_string(), c["prefill_tokens"].to_string()), (Some("cold-start"), "[1,2]".into(), "[64]".into()));
         assert_eq!((c["engine"]["mlock"].as_str(), c["engine"]["backend"].as_str(), c["prompt"].as_str()), (Some("off"), Some("auto"), Some("builtin")));
         assert!(!c.to_string().contains("sekrit"));
+    }
+
+    #[test]
+    fn the_configuration_names_the_runtime_profile_asked_for() {
+        use clap::Parser;
+        let asked = |extra: &[&str]| {
+            let argv = ["sparkplug", "bench", "x.splug", "--suite", "decode"];
+            let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv.iter().chain(extra)).command else { unreachable!() };
+            config(&a, &[])["engine"]["profile"].as_str().map(str::to_string)
+        };
+        assert_eq!(asked(&[]), Some("auto".into()), "what was asked for, not what the artifact resolved it to");
+        assert_eq!(asked(&["--profile", "dense"]), Some("dense".into()));
     }
 }

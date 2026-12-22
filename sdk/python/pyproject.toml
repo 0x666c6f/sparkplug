@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sparkplug-client"
+version = "0.1.0"
+description = "A client for a sparkplug server, with nothing but the standard library"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools]
+packages = ["sparkplug_client"]
+
+[tool.setuptools.package-data]
+sparkplug_client = ["py.typed"]

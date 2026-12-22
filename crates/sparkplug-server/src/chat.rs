@@ -1,31 +1,39 @@
-//! `POST /v1/chat/completions` (API_AND_CLI.md §6.1–§6.5): the request is validated and rendered,
-//! the engine generates token ids, and the output parser's pieces become one JSON body or a
-//! stream of SSE events. Both answers are built from the same [`Run`].
-use std::convert::Infallible;
-use std::pin::Pin;
+//! `POST /v1/chat/completions` (API_AND_CLI.md §6.1–§6.5), and what it has in common with the other
+//! endpoints that generate:
+//!
+//! - [`Turn`]: the tokens of one choice, read by the output parser and the stop strings;
+//! - [`Run`]: one HTTP request — its choices, their generations in the engine, the accounting;
+//! - [`Shape`]: how an endpoint writes the answer, as one JSON body or as a stream of SSE events;
+//! - [`answer`]: from the body of a request to its response.
+use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, Bytes};
-use axum::extract::rejection::BytesRejection;
-use axum::extract::State;
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::{FromRequest, Request};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use sparkplug_core::engine::request::RequestState;
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Generation, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::{EngineError, Health, Rejected, SamplingParams, Tokenizer};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use sparkplug_core::telemetry::TraceContext;
+use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
 
+use crate::conn::{self, Conn};
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
-use crate::parser::{push_piece, random_alphanumeric, Flow, Parser, Piece, State as ParserState};
-use crate::prompt::{control_token_name, Prompt, Specials, Start};
-use crate::schema::{ChatRequest, Limits};
+use crate::outbox::{outbox, Gone, Outbox};
+use crate::panics::{bug, caught};
+use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Markup, Piece, Reader};
+use crate::places::Further;
+use crate::prompt::{token_text, Conversation, Prompt, Start};
+use crate::schema::{ChatRequest, Common};
 use crate::stop::StopMatcher;
-use crate::{AppState, ReasoningField, StreamGranularity};
+use crate::{AppState, ReasoningField, StreamGranularity, CALLER};
 
 /// A fresh 64-bit value: request ids, tool-call ids, and the sampling seed of a request that
 /// gives none.
@@ -38,6 +46,16 @@ pub(crate) fn fresh_seed() -> u64 {
     h.finish()
 }
 
+/// The sampling seed of the `i`-th choice of a prompt. The first has the request's own: it is the
+/// answer the request would get with `n: 1`.
+fn seed_of_choice(seed: u64, i: usize) -> u64 {
+    if i == 0 {
+        return seed;
+    }
+    let mut state = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    next_random(&mut state)
+}
+
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -48,6 +66,10 @@ pub(crate) fn system_fingerprint(artifact_uuid: &str) -> String {
     format!("spk-{}", hex.to_ascii_lowercase())
 }
 
+// ---------------------------------------------------------------------------------------------
+// One choice: tokens in, pieces out.
+// ---------------------------------------------------------------------------------------------
+
 /// A tool call of the response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolCallOut {
@@ -57,78 +79,145 @@ pub(crate) struct ToolCallOut {
     pub arguments: String,
 }
 
-/// The assistant message so far.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct MessageOut {
-    pub content: String,
-    pub reasoning: String,
-    pub tool_calls: Vec<ToolCallOut>,
+/// A part of the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Item {
+    Content(String),
+    Reasoning(String),
+    Call(ToolCallOut),
 }
 
 /// Why the server stopped reading before the engine finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cut {
     StopString,
-    /// A second `[TOOL_CALLS]` with `parallel_tool_calls: false`.
-    SecondToolCall,
+    /// A tool call beyond the calls the request allows.
+    ToolCall,
+}
+
+impl Cut {
+    fn name(self) -> &'static str {
+        match self {
+            Cut::StopString => "stop_string",
+            Cut::ToolCall => "tool_call",
+        }
+    }
+}
+
+/// How the log-probabilities of an answer's tokens are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listing {
+    /// An object for every token: what it is, how likely it was, what else was.
+    Tokens,
+    /// The same, for the tokens of the texts only, and by text: the form of `/v1/responses`.
+    Texts,
+    /// Every token as a row of four columns: the form of `/v1/completions`.
+    Columns,
+}
+
+/// How the output of a request is read.
+#[derive(Debug, Clone)]
+pub(crate) struct Reading {
+    pub markup: Markup,
+    /// Where the prompt left off.
+    pub start: Start,
+    /// How many tool calls the answer may have.
+    pub max_calls: usize,
+    pub stop: Arc<[String]>,
+    /// What becomes of the log-probabilities of the tokens, if they are asked for.
+    pub logprobs: Option<Listing>,
+}
+
+/// The log-probabilities of the tokens of one text of an answer.
+struct TextLogprobs {
+    /// Which item of the answer the text is.
+    item: usize,
+    /// All of them, written out with commas between.
+    entries: String,
+    /// How much of that was handed over.
+    sent: usize,
 }
 
 /// One response being assembled: tokens go through the output parser, content through the stop
 /// strings, and every token is accounted for.
 pub(crate) struct Turn {
-    parser: Parser,
+    parser: Box<dyn Reader>,
     stop: StopMatcher,
-    sp: Specials,
     tok: Arc<dyn Tokenizer>,
-    want_logprobs: bool,
     per_token: bool,
     /// Tokens read from the engine: `completion_tokens`.
     pub consumed: u32,
     pub cut: Option<Cut>,
-    pub message: MessageOut,
-    /// One entry per consumed token, when the request asked for log-probabilities.
-    pub logprobs: Vec<Json>,
-    logprobs_sent: usize,
+    /// The answer so far, in the order it was generated.
+    pub items: Vec<Item>,
+    listing: Option<Listing>,
+    /// The log-probabilities of the tokens listed since they were last taken, written out with commas
+    /// between: the objects in the first of these, or a column in each.
+    logprobs: [String; 4],
+    logprobs_pending: usize,
+    /// With [`Listing::Texts`]: those of each text of the answer, in order.
+    text_logprobs: Vec<TextLogprobs>,
+    /// Characters of the text before the next token (`text_offset`).
+    offset: usize,
+    /// The log-probabilities of all tokens consumed, added up, as far as the engine reports them.
+    likelihood: f64,
 }
 
 impl Turn {
     /// The turn and the pieces known before the first token (a tool call forced by name).
-    pub(crate) fn new(s: &AppState, req: &ChatRequest, start: &Start, seed: u64) -> (Turn, Vec<Piece>) {
+    fn new(s: &AppState, reading: &Reading, seed: u64) -> (Turn, Vec<Piece>) {
         let tok = s.tokenizer().clone();
-        let (parser, first) = Parser::new(*s.specials(), tok.decode_stream(), start, req.parallel_tool_calls, seed);
+        let (parser, first) = reading.markup.reader(tok.as_ref(), s.specials(), &reading.start, reading.max_calls, seed);
         let mut turn = Turn {
             parser,
-            stop: StopMatcher::new(&req.stop),
-            sp: *s.specials(),
+            stop: StopMatcher::new(reading.stop.clone()),
             tok,
-            want_logprobs: req.logprobs.is_some(),
             per_token: s.config().stream_granularity == StreamGranularity::Token,
             consumed: 0,
             cut: None,
-            message: MessageOut::default(),
-            logprobs: vec![],
-            logprobs_sent: 0,
+            items: vec![],
+            listing: reading.logprobs,
+            logprobs: Default::default(),
+            logprobs_pending: 0,
+            text_logprobs: vec![],
+            offset: 0,
+            likelihood: 0.0,
         };
         let mut out = vec![];
         first.into_iter().for_each(|p| turn.emit(p, &mut out));
         (turn, out)
     }
 
-    pub(crate) fn reasoning_tokens(&self) -> u32 {
+    pub fn reasoning_tokens(&self) -> u32 {
         self.parser.reasoning_tokens()
     }
 
-    /// Records a piece in the message and hands it on.
+    /// Everything of the answer that is content, in one text.
+    pub fn content(&self) -> String {
+        self.items.iter().map(|item| if let Item::Content(t) = item { t.as_str() } else { "" }).collect()
+    }
+
+    fn reasoning(&self) -> String {
+        self.items.iter().map(|item| if let Item::Reasoning(t) = item { t.as_str() } else { "" }).collect()
+    }
+
+    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCallOut> {
+        self.items.iter().filter_map(|item| if let Item::Call(c) = item { Some(c) } else { None })
+    }
+
+    /// Records a piece of the answer and hands it on.
     fn emit(&mut self, piece: Piece, out: &mut Vec<Piece>) {
-        match &piece {
-            Piece::Content(t) => self.message.content.push_str(t),
-            Piece::Reasoning(t) => self.message.reasoning.push_str(t),
-            Piece::ToolCall { id, name, .. } => self.message.tool_calls.push(ToolCallOut { id: id.clone(), name: name.clone(), arguments: String::new() }),
-            Piece::ToolArgs { index, text } => {
-                if let Some(call) = self.message.tool_calls.get_mut(*index) {
-                    call.arguments.push_str(text);
-                }
+        match (&piece, self.items.last_mut()) {
+            (Piece::Content(t), Some(Item::Content(all))) | (Piece::Reasoning(t), Some(Item::Reasoning(all))) => all.push_str(t),
+            (Piece::Content(t) | Piece::Reasoning(t), _) if t.is_empty() => {}
+            (Piece::Content(t), _) => self.items.push(Item::Content(t.clone())),
+            (Piece::Reasoning(t), _) => self.items.push(Item::Reasoning(t.clone())),
+            (Piece::ToolCall { id, name, .. }, _) => {
+                self.items.push(Item::Call(ToolCallOut { id: id.clone(), name: name.clone(), arguments: String::new() }));
             }
+            // Arguments belong to the call announced last.
+            (Piece::ToolArgs { text, .. }, Some(Item::Call(call))) => call.arguments.push_str(text),
+            (Piece::ToolArgs { .. }, _) => {}
         }
         push_piece(out, piece);
     }
@@ -153,7 +242,7 @@ impl Turn {
                 }
             }
         }
-        if self.parser.state() != ParserState::Content {
+        if !self.parser.in_content() {
             let held = self.stop.flush();
             self.emit(Piece::Content(held), out);
         }
@@ -161,22 +250,25 @@ impl Turn {
 
     /// Feeds the tokens of one step. `out` receives what to send: one piece per kind for the
     /// step, or the pieces of each token with `--stream-granularity token`.
-    pub(crate) fn feed(&mut self, ids: &[TokenId], logprobs: Option<&[TokenLogprobs]>, out: &mut Vec<Piece>) {
+    fn feed(&mut self, ids: &[TokenId], logprobs: Option<&[TokenLogprobs]>, out: &mut Vec<Piece>) {
         let (mut parsed, mut step) = (vec![], vec![]);
         for (i, &id) in ids.iter().enumerate() {
-            if self.cut.is_some() || self.parser.state() == ParserState::End {
+            if self.cut.is_some() || self.parser.over() {
                 break;
             }
             self.consumed += 1;
-            if let (true, Some(lp)) = (self.want_logprobs, logprobs.and_then(|l| l.get(i))) {
-                let entry = self.logprob_entry(lp);
-                self.logprobs.push(entry);
+            if let Some(lp) = logprobs.and_then(|l| l.get(i)) {
+                self.likelihood += reported(lp.logprob);
+                self.list(lp);
             }
             let flow = self.parser.push(id, &mut parsed);
+            if self.listing == Some(Listing::Columns) {
+                self.offset += parsed.iter().map(|p| if let Piece::Content(text) = p { text.chars().count() } else { 0 }).sum::<usize>();
+            }
             let mut pieces = vec![];
             self.route(&mut parsed, &mut pieces);
-            if flow == Flow::Done && id != self.sp.eos && self.cut.is_none() {
-                self.cut = Some(Cut::SecondToolCall);
+            if flow == Flow::Enough && self.cut.is_none() {
+                self.cut = Some(Cut::ToolCall);
             }
             if self.per_token {
                 out.append(&mut pieces);
@@ -187,16 +279,16 @@ impl Turn {
         out.append(&mut step);
     }
 
-    /// The engine finished. `complete`: by itself (EOS), not because a budget ran out.
-    pub(crate) fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
+    /// The engine finished. `complete`: by itself (an end token), not because a budget ran out.
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
         let mut parsed = vec![];
         self.parser.finish(complete, &mut parsed);
         self.route(&mut parsed, out);
     }
 
     /// `tool_calls` if a call was parsed, else what ended the generation.
-    pub(crate) fn finish_reason(&self, engine: Option<FinishReason>) -> &'static str {
-        if !self.message.tool_calls.is_empty() {
+    fn finish_reason(&self, engine: Option<FinishReason>) -> &'static str {
+        if self.tool_calls().next().is_some() {
             "tool_calls"
         } else if engine == Some(FinishReason::Length) {
             "length"
@@ -206,32 +298,87 @@ impl Turn {
     }
 
     /// Tool calls whose arguments are not valid JSON.
-    pub(crate) fn invalid_json_calls(&self) -> u64 {
-        self.message.tool_calls.iter().filter(|c| serde_json::from_str::<serde::de::IgnoredAny>(&c.arguments).is_err()).count() as u64
+    fn invalid_json_calls(&self) -> u64 {
+        self.tool_calls().filter(|c| serde_json::from_str::<serde::de::IgnoredAny>(&c.arguments).is_err()).count() as u64
     }
 
-    /// Entries not yet attached to a stream chunk.
-    fn take_logprobs(&mut self) -> Option<Json> {
-        if !self.want_logprobs {
-            return None;
-        }
-        let pending = self.logprobs[self.logprobs_sent..].to_vec();
-        self.logprobs_sent = self.logprobs.len();
-        Some(Json::object([("content", Json::Array(pending))]))
+    /// How likely the answer was, token for token, if the engine was asked to say.
+    pub fn mean_logprob(&self) -> f64 {
+        self.likelihood / self.consumed.max(1) as f64
     }
 
-    /// `{"token", "logprob", "bytes"}` of a token: a regular token is its bytes, a special token
-    /// its name.
-    fn token_json(&self, id: TokenId, logprob: f32) -> Json {
-        let (text, bytes) = if self.tok.is_special(id) {
-            (control_token_name(self.tok.as_ref(), id).map_or_else(|| format!("<special_{id}>"), str::to_owned), Json::Null)
-        } else {
-            let bytes = self.tok.token_bytes(id);
-            (String::from_utf8_lossy(&bytes).into_owned(), Json::Array(bytes.iter().map(|&b| Json::from(b as u32)).collect()))
+    /// Lists the log-probabilities of a token that is about to be read, if they were asked for.
+    fn list(&mut self, lp: &TokenLogprobs) {
+        let row = match self.listing {
+            None => return,
+            Some(Listing::Texts) => return self.list_text(lp),
+            Some(Listing::Tokens) => vec![self.logprob_entry(lp)],
+            Some(Listing::Columns) => self.logprob_row(lp).into(),
         };
-        // A token the sampler had ruled out has no finite log-probability; OpenAI reports -9999.0.
-        let logprob = if logprob.is_finite() { logprob as f64 } else { -9999.0 };
-        Json::object([("token", text.into()), ("logprob", logprob.into()), ("bytes", bytes)])
+        for (written, entry) in self.logprobs.iter_mut().zip(row) {
+            if self.logprobs_pending > 0 {
+                written.push(',');
+            }
+            entry.write(written);
+        }
+        self.logprobs_pending += 1;
+    }
+
+    /// Lists a token with the text it goes on with, or the one that begins with it.
+    fn list_text(&mut self, lp: &TokenLogprobs) {
+        if !self.parser.in_content() || self.tok.is_special(lp.token) {
+            return;
+        }
+        let item = self.items.len() - usize::from(matches!(self.items.last(), Some(Item::Content(_))));
+        let entry = self.logprob_entry(lp);
+        match self.text_logprobs.last_mut() {
+            Some(text) if text.item == item => {
+                text.entries.push(',');
+                entry.write(&mut text.entries);
+            }
+            _ => self.text_logprobs.push(TextLogprobs { item, entries: entry.compact(), sent: 0 }),
+        }
+    }
+
+    /// The log-probabilities of the text that is item `item` of the answer: a list, empty if nobody asked.
+    pub fn text_logprobs(&self, item: usize) -> Json {
+        let text = self.text_logprobs.binary_search_by_key(&item, |text| text.item);
+        Json::Written(format!("[{}]", text.map_or("", |at| &self.text_logprobs[at].entries)))
+    }
+
+    /// Those that have come since the last call.
+    pub fn new_text_logprobs(&mut self, item: usize) -> Json {
+        let Ok(at) = self.text_logprobs.binary_search_by_key(&item, |text| text.item) else { return Json::Array(vec![]) };
+        let text = &mut self.text_logprobs[at];
+        let new = &text.entries[std::mem::replace(&mut text.sent, text.entries.len())..];
+        Json::Written(format!("[{}]", new.strip_prefix(',').unwrap_or(new)))
+    }
+
+    /// Hands over what was listed since the last call, empty or not; `None` if nothing was asked for, or
+    /// if it is kept by text.
+    pub fn take_logprobs(&mut self) -> Option<Json> {
+        self.logprobs_pending = 0;
+        let [first, second, third, fourth] = std::mem::take(&mut self.logprobs);
+        let list = |entries: String| Json::Written(format!("[{entries}]"));
+        match self.listing? {
+            Listing::Texts => None,
+            Listing::Tokens => Some(Json::object([("content", list(first))])),
+            Listing::Columns => {
+                Some(Json::object([("text_offset", list(first)), ("token_logprobs", list(second)), ("tokens", list(third)), ("top_logprobs", list(fourth))]))
+            }
+        }
+    }
+
+    /// `{"token", "logprob", "bytes"}` of a token. A special token has no bytes, which `/v1/responses` has
+    /// no `null` for.
+    fn token_json(&self, id: TokenId, logprob: f32) -> Json {
+        let text = token_text(self.tok.as_ref(), id);
+        let bytes = match self.tok.is_special(id) {
+            true if self.listing == Some(Listing::Texts) => Json::Array(vec![]),
+            true => Json::Null,
+            false => Json::Array(self.tok.token_bytes(id).iter().map(|&b| Json::from(b as u32)).collect()),
+        };
+        Json::object([("token", text.into()), ("logprob", reported(logprob).into()), ("bytes", bytes)])
     }
 
     fn logprob_entry(&self, lp: &TokenLogprobs) -> Json {
@@ -239,7 +386,43 @@ impl Turn {
         entry.insert("top_logprobs", Json::Array(lp.top.iter().map(|&(id, logprob)| self.token_json(id, logprob)).collect()));
         entry
     }
+
+    /// `text_offset`, `token_logprobs`, `tokens` and `top_logprobs` of a token. The last is an object with
+    /// the most likely tokens and this one.
+    fn logprob_row(&self, lp: &TokenLogprobs) -> [Json; 4] {
+        let mut top: Vec<(String, Json)> = vec![];
+        for &(id, logprob) in lp.top.iter().chain([&(lp.token, lp.logprob)]) {
+            let name = self.token_name(id);
+            // Two tokens can have one name; the more likely one comes first.
+            if !top.iter().any(|(known, _)| *known == name) {
+                top.push((name, reported(logprob).into()));
+            }
+        }
+        [self.offset.into(), reported(lp.logprob).into(), self.token_name(lp.token).into(), Json::Object(top)]
+    }
+
+    /// A token as a key: one that is no text by itself is `bytes:\xc3`.
+    fn token_name(&self, id: TokenId) -> String {
+        match String::from_utf8(self.tok.token_bytes(id)) {
+            Ok(text) if !self.tok.is_special(id) => text,
+            Ok(_) => token_text(self.tok.as_ref(), id),
+            Err(e) => e.as_bytes().iter().fold("bytes:".to_owned(), |name, byte| format!("{name}\\x{byte:02x}")),
+        }
+    }
 }
+
+/// A token the sampler had ruled out has no finite log-probability; OpenAI reports -9999.0.
+fn reported(logprob: f32) -> f64 {
+    if logprob.is_finite() {
+        logprob as f64
+    } else {
+        -9999.0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One request: its choices, and the accounting.
+// ---------------------------------------------------------------------------------------------
 
 /// What every response object of a request repeats.
 #[derive(Debug, Clone)]
@@ -248,10 +431,12 @@ pub(crate) struct Meta {
     pub created: u64,
     pub model: String,
     pub fingerprint: String,
+    /// The trace of the caller, for the request log.
+    pub trace_id: Option<String>,
 }
 
 impl Meta {
-    fn envelope(&self, object: &str) -> Json {
+    pub fn envelope(&self, object: &str) -> Json {
         Json::object([
             ("id", self.id.as_str().into()),
             ("object", object.into()),
@@ -271,7 +456,7 @@ pub(crate) struct UsageOut {
 }
 
 impl UsageOut {
-    fn json(&self) -> Json {
+    pub fn json(&self) -> Json {
         Json::object([
             ("prompt_tokens", self.prompt.into()),
             ("completion_tokens", self.completion.into()),
@@ -279,6 +464,803 @@ impl UsageOut {
             ("prompt_tokens_details", Json::object([("cached_tokens", self.cached.into())])),
             ("completion_tokens_details", Json::object([("reasoning_tokens", self.reasoning.into())])),
         ])
+    }
+}
+
+/// How an endpoint writes its answers. Of a stream, each call appends the frames of what has
+/// happened.
+pub(crate) trait Shape: Send + Sync + 'static {
+    /// What the log calls a request.
+    const NAME: &'static str;
+    /// What the ids of its answers begin with.
+    const ID: &'static str;
+    /// The field the prompt comes from.
+    const PROMPT: &'static str;
+
+    /// The answer in one piece.
+    fn body(&mut self, run: &mut Run) -> Json;
+
+    /// The stream is open; nothing is generated yet.
+    fn open(&mut self, _run: &mut Run, _out: &mut Vec<Bytes>) {}
+    /// The first token of choice `i` is on the way.
+    fn begin(&mut self, _run: &mut Run, _i: usize, _out: &mut Vec<Bytes>) {}
+    /// What a step brought for choice `i`: maybe nothing to read.
+    fn pieces(&mut self, run: &mut Run, i: usize, pieces: &[Piece], out: &mut Vec<Bytes>);
+    /// Choice `i` is complete.
+    fn end(&mut self, run: &mut Run, i: usize, out: &mut Vec<Bytes>);
+    /// All of them are.
+    fn close(&mut self, run: &mut Run, out: &mut Vec<Bytes>);
+    /// The request failed. Nothing follows.
+    fn fail(&mut self, _run: &mut Run, error: &ApiError, out: &mut Vec<Bytes>) {
+        out.push(Bytes::from(format!("data: {}\n\n", error.body())));
+    }
+}
+
+/// A request that was read: what the engine is asked for, and how the answer is read and written.
+pub(crate) struct Asked<S> {
+    pub shape: S,
+    pub model: String,
+    pub stream: bool,
+    /// One request to the engine per prompt, with the seed of its first choice.
+    pub prompts: Vec<GenerateRequest>,
+    /// The `logit_bias` of all of them, which they get as they are submitted: it can be as long as the
+    /// vocabulary, and they are up to two thousand.
+    pub logit_bias: Vec<(TokenId, f32)>,
+    /// Choices per prompt.
+    pub n: usize,
+    /// What the client says the answer probably is, as tokens. Empty: nothing.
+    pub prediction: Vec<TokenId>,
+    pub reading: Reading,
+}
+
+/// Where a choice is.
+enum Stage {
+    /// The engine has not been asked for it yet.
+    Waiting,
+    /// With what a further choice holds until the engine has begun with it.
+    Generating(Generation, Option<Further>),
+    Over,
+}
+
+impl Stage {
+    /// The choice is complete, or not wanted any more. The generation, if there was one.
+    fn end(&mut self) -> Option<Generation> {
+        match std::mem::replace(self, Stage::Over) {
+            Stage::Generating(generation, _) => Some(generation),
+            _ => None,
+        }
+    }
+}
+
+/// One choice of an answer.
+pub(crate) struct Choice {
+    pub turn: Turn,
+    /// The pieces known before the first token.
+    first: Vec<Piece>,
+    stage: Stage,
+    /// Whether its prompt was read: the first token is there.
+    begun: bool,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    /// `finish_reason`, once it is complete.
+    pub finish: Option<&'static str>,
+    /// Whether it ends where its budget, or the context, did.
+    pub cut_short: bool,
+    /// When its last delta was sent.
+    last_delta: Option<Instant>,
+}
+
+/// Log-probabilities travel with the text of their tokens. After this many tokens without any (the
+/// name of a tool call that does not end) they get a chunk of their own.
+const SILENT_LOGPROBS: usize = 64;
+
+impl Choice {
+    /// Log-probabilities that have waited for a text long enough. At the end of the answer they go with that.
+    pub fn overdue_logprobs(&mut self) -> Option<Json> {
+        (self.finish.is_none() && self.turn.logprobs_pending >= SILENT_LOGPROBS).then(|| self.turn.take_logprobs())?
+    }
+
+    /// Those of the tokens that brought no text any more: the end token, a stop string.
+    pub fn last_logprobs(&mut self) -> Option<Json> {
+        (self.turn.logprobs_pending > 0).then(|| self.turn.take_logprobs())?
+    }
+}
+
+/// What an event was for the choice it came from.
+enum Step {
+    /// Its first token is on the way.
+    Begun,
+    Went,
+    /// It is complete. `last`: and so is the answer, which has been counted, measured and logged.
+    Ended {
+        last: bool,
+    },
+}
+
+/// How long until the engine is asked again whether it takes a further choice.
+const ASK_AGAIN: Duration = Duration::from_millis(50);
+
+/// How long a request waits for a place that is on its way back ([`crate::places`]): longer than any tick
+/// of an engine that works.
+const LONGEST_TICK: Duration = Duration::from_secs(10);
+
+/// One HTTP request: the engine's events in, the pieces of its choices out, and the accounting.
+///
+/// The choices of a prompt share one evaluation of it. The first goes to the engine alone; when its
+/// first token is there, the state of the prompt is in its slot, and the others go on from a copy of
+/// that. A request has no more generations in the engine at a time than the engine runs side by side, and
+/// those of all requests wait in one half of its queue at most: the queue is for other requests too.
+pub(crate) struct Run {
+    pub s: AppState,
+    pub meta: Meta,
+    /// [`Shape::NAME`].
+    name: &'static str,
+    stream: bool,
+    /// Per prompt, until its last choice is in the engine.
+    prompts: Vec<Option<GenerateRequest>>,
+    /// [`Asked::logit_bias`].
+    logit_bias: Vec<(TokenId, f32)>,
+    prediction: Vec<TokenId>,
+    /// Choices per prompt.
+    pub n: usize,
+    /// `n` per prompt, prompt by prompt.
+    pub choices: Vec<Choice>,
+    /// Whether the choices of a prompt go on from the first one's state. A request that leaves
+    /// nothing in the cache has none to go on from.
+    shared: bool,
+    /// The most generations at a time.
+    places: usize,
+    /// The choices that are generating.
+    live: Vec<usize>,
+    /// Which of them is asked first for its next event.
+    turn_of: usize,
+    /// Choices the engine has not been asked for yet.
+    waiting: usize,
+    /// The engine had no room for a further choice; when to ask again.
+    ask_again: Option<Instant>,
+    queue_wait: Duration,
+    /// By when it must have a slot ([`crate::ServerConfig::queue_timeout`]). `None` once it has.
+    slot_by: Option<Instant>,
+    t_submit: Instant,
+    t_first: Option<Instant>,
+    /// Set once the request was counted; a run dropped before that was cancelled by the client.
+    counted: bool,
+}
+
+impl Run {
+    /// Whether the client gets tokens now, or waits for the first ones.
+    fn generating(&self) -> bool {
+        self.live.iter().any(|&i| self.choices[i].begun)
+    }
+
+    /// Asks the engine for choice `i`; with leave for all but the first.
+    fn submit(&mut self, i: usize, further: Option<Further>) -> Result<(), Rejected> {
+        let (at, nth) = (i / self.n, i % self.n);
+        let prompt = &mut self.prompts[at];
+        // A copy: if the engine refuses it, it is asked again.
+        let mut request = prompt.clone().expect("kept for the choices that wait");
+        request.sampling.seed = seed_of_choice(request.sampling.seed, nth);
+        request.sampling.logit_bias.clone_from(&self.logit_bias);
+        let generation = match &self.prediction[..] {
+            [] => self.s.source().submit(request)?,
+            prediction => self.s.source().submit_predicted(request, prediction)?,
+        };
+        if nth + 1 == self.n {
+            *prompt = None;
+        }
+        self.choices[i].stage = Stage::Generating(generation, further);
+        self.live.push(i);
+        self.waiting -= 1;
+        Ok(())
+    }
+
+    /// The choice to ask the engine for next. The first one of a prompt can always go, the others once
+    /// it has begun; before the next prompt, whose slot could be the one that holds the state.
+    fn next_choice(&self) -> Option<usize> {
+        let can_go = |i: usize| i % self.n == 0 || !self.shared || self.choices[i - i % self.n].begun;
+        (0..self.choices.len()).find(|&i| matches!(self.choices[i].stage, Stage::Waiting) && can_go(i))
+    }
+
+    /// Asks the engine for as many of the waiting choices as can go now. `Some`: it takes none any
+    /// more, which is the last event of the choice it refused.
+    fn ask_for_more(&mut self) -> Option<(usize, Option<Event>)> {
+        while self.waiting > 0 && self.live.len() < self.places && self.ask_again.is_none() {
+            let i = self.next_choice()?;
+            let asked = match self.s.further() {
+                None => Err(Rejected::QueueFull),
+                leave => self.submit(i, leave),
+            };
+            match asked {
+                Ok(()) => {}
+                Err(Rejected::QueueFull) => self.ask_again = Some(Instant::now() + ASK_AGAIN),
+                Err(Rejected::NotAccepting) if self.s.engine().health() == Health::Failed => return Some((i, None)),
+                Err(Rejected::NotAccepting) => return Some((i, Some(Event::Failed(EngineError::Stopped)))),
+                // It took the first choice of the prompt, which differs in the seed only.
+                Err(refused) => {
+                    tracing::error!(id = %self.meta.id, "the engine does not take choice {i}: {refused}");
+                    return Some((i, None));
+                }
+            }
+        }
+        None
+    }
+
+    /// The next event of any choice, and which one's it is. `Err`: the request has failed without one. May
+    /// be dropped and called again at any point.
+    async fn next_event(&mut self) -> Result<(usize, Option<Event>), ApiError> {
+        loop {
+            if let Some(refused) = self.ask_for_more() {
+                return Ok(refused);
+            }
+            let (ask_again, slot_by) = (self.ask_again, self.slot_by);
+            let at = |time: Option<Instant>| tokio::time::sleep_until(time.unwrap_or_else(Instant::now).into());
+            tokio::select! {
+                next = std::future::poll_fn(|cx| self.poll_event(cx)) => return Ok(next),
+                _ = at(ask_again), if ask_again.is_some() => self.ask_again = None,
+                _ = at(slot_by), if slot_by.is_some() => {
+                    self.slot_by = None;
+                    if !self.has_a_slot() {
+                        return Err(self.fail(Outcome::Cancelled, ApiError::queue_timeout()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether any of the generations is not in the queue any more. The engine's first event comes later,
+    /// when the prompt has been read.
+    fn has_a_slot(&self) -> bool {
+        self.live.iter().any(|&i| match &self.choices[i].stage {
+            Stage::Generating(generation, _) => self.s.engine().request_log(generation.id) != [RequestState::Queued],
+            _ => false,
+        })
+    }
+
+    /// The choices take turns, so that none waits for another that has always something to say.
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<(usize, Option<Event>)> {
+        for k in 0..self.live.len() {
+            let at = (self.turn_of + k) % self.live.len();
+            let i = self.live[at];
+            let Stage::Generating(generation, _) = &mut self.choices[i].stage else { continue };
+            if let Poll::Ready(event) = generation.events.poll_recv(cx) {
+                self.turn_of = at + 1;
+                return Poll::Ready((i, event));
+            }
+        }
+        Poll::Pending
+    }
+
+    /// Advances choice `i` with an event of its generation. `Err`: the request has failed.
+    fn on_event(&mut self, i: usize, event: Option<Event>, out: &mut Vec<Piece>) -> Result<Step, ApiError> {
+        match event {
+            Some(Event::Started { prompt_tokens, cached_tokens, queue_wait }) => {
+                let choice = &mut self.choices[i];
+                (choice.prompt_tokens, choice.cached_tokens, choice.begun) = (prompt_tokens, cached_tokens, true);
+                if let Stage::Generating(_, further) = &mut choice.stage {
+                    *further = None;
+                }
+                out.append(&mut choice.first);
+                if self.t_first.is_none() {
+                    (self.t_first, self.slot_by) = (Some(Instant::now()), None);
+                    self.queue_wait += queue_wait;
+                }
+                Ok(Step::Begun)
+            }
+            Some(Event::Tokens { ids, logprobs }) => {
+                let turn = &mut self.choices[i].turn;
+                turn.feed(&ids, logprobs.as_deref(), out);
+                // A stop string, or a tool call too many: the choice is complete, the engine need not go on.
+                Ok(if turn.cut.is_some() { self.end(i, None) } else { Step::Went })
+            }
+            Some(Event::Finished { reason: FinishReason::Cancelled, .. }) => Err(self.fail(Outcome::Cancelled, ApiError::shutting_down())),
+            Some(Event::Finished { reason, .. }) => {
+                self.choices[i].turn.finish(reason == FinishReason::Stop, out);
+                Ok(self.end(i, Some(reason)))
+            }
+            Some(Event::Failed(e)) => {
+                let (outcome, error) = match e {
+                    EngineError::Device(m) => (Outcome::Failed, ApiError::device_fault(m)),
+                    // No fault: it drains, and does not take a further choice.
+                    EngineError::Stopped => (Outcome::Cancelled, ApiError::shutting_down()),
+                    other => (Outcome::Failed, ApiError::internal(other.to_string())),
+                };
+                Err(self.fail(outcome, error))
+            }
+            // Every request the engine takes ends with an event; one it failed misses it only if its
+            // reader was a channel's length behind.
+            None => {
+                let error = match self.s.engine().health() {
+                    Health::Failed => ApiError::engine_failed(),
+                    _ => ApiError::internal("the engine dropped the request"),
+                };
+                Err(self.fail(Outcome::Failed, error))
+            }
+        }
+    }
+
+    /// Choice `i` is complete, and with the last one the answer.
+    fn end(&mut self, i: usize, engine: Option<FinishReason>) -> Step {
+        let choice = &mut self.choices[i];
+        if let (Some(generation), None) = (choice.stage.end(), engine) {
+            self.s.give_up(generation);
+        }
+        choice.finish = Some(choice.turn.finish_reason(engine));
+        choice.cut_short = engine == Some(FinishReason::Length);
+        self.live.retain(|&live| live != i);
+        // There is room in the engine now.
+        self.ask_again = None;
+        let last = self.live.is_empty() && self.waiting == 0;
+        if last {
+            self.complete();
+        }
+        Step::Ended { last }
+    }
+
+    /// A prompt is read once, whatever the number of its choices.
+    pub fn usage(&self) -> UsageOut {
+        let prompts = || self.choices.iter().step_by(self.n);
+        let turns = || self.choices.iter().map(|c| &c.turn);
+        UsageOut {
+            prompt: prompts().map(|c| c.prompt_tokens).sum(),
+            cached: prompts().map(|c| c.cached_tokens).sum(),
+            completion: turns().map(|t| t.consumed).sum(),
+            reasoning: turns().map(Turn::reasoning_tokens).sum(),
+        }
+    }
+
+    /// The answer is complete: counts it, measures it, logs it.
+    fn complete(&mut self) {
+        let now = Instant::now();
+        // Of several choices: the one that says the most about the request.
+        let finish = ["tool_calls", "length"].into_iter().find(|&f| self.choices.iter().any(|c| c.finish == Some(f))).unwrap_or("stop");
+        let usage = self.usage();
+        let total = now - self.t_submit;
+        let first = self.t_first.unwrap_or(now);
+        let later = usage.completion.saturating_sub(self.choices.len() as u32);
+        let rates = Rates {
+            request: total.saturating_sub(self.queue_wait),
+            // Prompts read side by side share the time to the first token.
+            prefill: (self.choices.len() == self.n)
+                .then(|| (usage.prompt.saturating_sub(usage.cached), (first - self.t_submit).saturating_sub(self.queue_wait))),
+            decode: (later > 0).then(|| (later, now - first)),
+        };
+        let turns = || self.choices.iter().map(|c| &c.turn);
+        let invalid_json = turns().map(Turn::invalid_json_calls).sum();
+        let m = self.s.metrics();
+        m.count(match finish {
+            "tool_calls" => Outcome::ToolCalls,
+            "length" => Outcome::Length,
+            _ => Outcome::Stop,
+        });
+        m.observe(&rates);
+        m.invalid_tool_call_json(invalid_json);
+        self.counted = true;
+        tracing::info!(
+            target: "sparkplug::request",
+            id = %self.meta.id,
+            trace_id = self.meta.trace_id,
+            model = %self.meta.model,
+            stream = self.stream,
+            choices = self.choices.len(),
+            finish_reason = finish,
+            prompt_tokens = usage.prompt,
+            cached_tokens = usage.cached,
+            completion_tokens = usage.completion,
+            reasoning_tokens = usage.reasoning,
+            tool_calls = turns().map(|t| t.tool_calls().count()).sum::<usize>(),
+            tool_calls_invalid_json = invalid_json,
+            cut = turns().find_map(|t| t.cut).map(Cut::name),
+            queue_wait_ms = self.queue_wait.as_secs_f64() * 1e3,
+            ttft_ms = (first - self.t_submit).as_secs_f64() * 1e3,
+            total_ms = total.as_secs_f64() * 1e3,
+            "{}",
+            self.name
+        );
+    }
+
+    fn consumed(&self) -> u32 {
+        self.choices.iter().map(|c| c.turn.consumed).sum()
+    }
+
+    /// Gives the slots back, and takes no more.
+    fn let_go(&mut self) {
+        self.live.clear();
+        self.choices.iter_mut().filter_map(|c| c.stage.end()).for_each(|generation| self.s.give_up(generation));
+        self.waiting = 0;
+        self.counted = true;
+    }
+
+    /// The request ended without an answer, or with one that did not get out.
+    fn fail(&mut self, outcome: Outcome, error: ApiError) -> ApiError {
+        let counted = self.counted;
+        self.let_go();
+        if !counted {
+            self.s.metrics().count(outcome);
+        }
+        tracing::warn!(
+            target: "sparkplug::request",
+            id = %self.meta.id,
+            trace_id = self.meta.trace_id,
+            model = %self.meta.model,
+            stream = self.stream,
+            outcome = outcome.name(),
+            code = error.code,
+            completion_tokens = self.consumed(),
+            total_ms = self.t_submit.elapsed().as_secs_f64() * 1e3,
+            "{} failed: {}",
+            self.name,
+            error.message
+        );
+        error
+    }
+
+    /// Nobody is there for the answer any more: gives the slots back, unless the run is over anyway.
+    fn cancel(&mut self, why: Gone) {
+        if self.counted {
+            return;
+        }
+        // One that still waits for a place is one the engine has refused.
+        let outcome = if self.waiting < self.choices.len() { Outcome::Cancelled } else { Outcome::Rejected };
+        self.let_go();
+        self.s.metrics().count(outcome);
+        tracing::info!(
+            target: "sparkplug::request",
+            id = %self.meta.id,
+            trace_id = self.meta.trace_id,
+            model = %self.meta.model,
+            stream = self.stream,
+            outcome = outcome.name(),
+            completion_tokens = self.consumed(),
+            total_ms = self.t_submit.elapsed().as_secs_f64() * 1e3,
+            "{} {}: {why}",
+            self.name,
+            outcome.name()
+        );
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.counted {
+            self.fail(Outcome::Failed, ApiError::internal("a bug; the panic is in the log"));
+        }
+        // Dropped mid-flight: the client went away (the handler's future, or the stream's reader).
+        self.cancel(Gone::Left);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// From a request to its response.
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the server takes a request now, as far as it can tell before it has read it. That the queue is
+/// full it says only of a `large` one: any other is as soon read. One that it does not take is counted
+/// like one the engine refuses.
+fn accepting(s: &AppState, name: &str, large: bool) -> Result<(), ApiError> {
+    let error = match s.engine().health() {
+        Health::Ready | Health::Busy if large && s.is_full() => ApiError::queue_full(),
+        Health::Ready | Health::Busy => return Ok(()),
+        Health::Starting => ApiError::not_ready(),
+        Health::Draining | Health::Stopped => ApiError::shutting_down(),
+        Health::Failed => ApiError::engine_failed(),
+    };
+    s.metrics().count(Outcome::Rejected);
+    tracing::warn!(target: "sparkplug::request", outcome = "rejected", code = error.code, "{name} rejected");
+    Err(error)
+}
+
+/// A request with a body, all of which is there.
+pub(crate) struct Received {
+    pub s: AppState,
+    pub conn: Option<Conn>,
+    pub body: Bytes,
+}
+
+impl FromRequest<AppState> for Received {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, s: &AppState) -> Result<Received, ApiError> {
+        let (conn, most) = (conn::of(&req), s.config().max_body_bytes);
+        // A client that says so much is told before it sends it, and is not asked to (`Expect: 100-continue`).
+        if req.body().size_hint().lower() > most as u64 {
+            return Err(ApiError::request_too_large(most));
+        }
+        if let Some(conn) = &conn {
+            conn.arriving();
+        }
+        let body = Bytes::from_request(req, s).await.map_err(|e| match e.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => ApiError::request_too_large(most),
+            _ if conn.as_ref().is_some_and(Conn::late) => ApiError::request_timeout(),
+            _ => ApiError::invalid_json(e.body_text()),
+        })?;
+        if let Some(conn) = &conn {
+            conn.arrived();
+        }
+        Ok(Received { s: s.clone(), conn, body })
+    }
+}
+
+/// Bodies up to this size are read by the worker of the runtime that received them. A larger one
+/// can take up to a second, during which that worker would serve no stream and no health check.
+const READ_IN_PLACE: usize = 16 << 10;
+
+/// Reads a request's body, away from the runtime's workers if it is large, and then only if it is
+/// `still_wanted` when its turn has come.
+pub(crate) async fn read<T: Send + 'static>(
+    s: &AppState,
+    body: Bytes,
+    still_wanted: impl FnOnce() -> Result<(), ApiError>,
+    ask: fn(&AppState, &[u8]) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    if body.len() <= READ_IN_PLACE {
+        return ask(s, &body);
+    }
+    // The permit goes along: whoever reads needs it until the end, also when nobody waits any more.
+    let permit = s.large_bodies().clone().acquire_owned().await.expect("never closed");
+    still_wanted()?;
+    let s = s.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let asked = ask(&s, &body);
+        drop((body, permit));
+        asked
+    });
+    read.await.unwrap_or_else(|e| Err(e.try_into_panic().map_or_else(|e| ApiError::internal(format!("reading the request: {e}")), bug)))
+}
+
+/// Submits a request; `Err` is the response of one that never ran. `caller` is the span of the
+/// client's trace that made the request.
+async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Asked<S>) -> Result<(Run, S), ApiError> {
+    let Asked { shape, model, stream, mut prompts, logit_bias, n, prediction, reading } = asked;
+    prompts.iter_mut().for_each(|p| p.trace = caller);
+    let mut ids = fresh_seed();
+    let meta = Meta {
+        id: format!("{}{}", S::ID, random_alphanumeric(&mut ids, 22)),
+        created: unix_now(),
+        model,
+        fingerprint: system_fingerprint(&s.config().artifact_uuid),
+        trace_id: caller.map(|c| format!("{:032x}", c.trace_id)),
+    };
+    let choice = |prompt: &GenerateRequest, seed: u64| {
+        let (turn, first) = Turn::new(s, &reading, seed);
+        let prompt_tokens = prompt.prompt.len() as u32;
+        Choice { turn, first, stage: Stage::Waiting, begun: false, prompt_tokens, cached_tokens: 0, finish: None, cut_short: false, last_delta: None }
+    };
+    let choices: Vec<Choice> = prompts.iter().flat_map(|p| std::iter::repeat_n(p, n)).map(|p| choice(p, next_random(&mut ids))).collect();
+    let t_submit = Instant::now();
+    let mut run = Run {
+        s: s.clone(),
+        meta,
+        name: S::NAME,
+        stream,
+        shared: prompts.iter().all(|p| p.cache == CachePolicy::UseAndStore),
+        prompts: prompts.into_iter().map(Some).collect(),
+        logit_bias,
+        prediction,
+        n,
+        waiting: choices.len(),
+        choices,
+        places: s.engine().config().max_concurrency.max(1) as usize,
+        live: vec![],
+        turn_of: 0,
+        ask_again: None,
+        queue_wait: Duration::ZERO,
+        slot_by: s.config().queue_timeout.and_then(|limit| t_submit.checked_add(limit)),
+        t_submit,
+        t_first: None,
+        counted: false,
+    };
+    // Whether the engine takes the request is decided by its first choice.
+    let patience = s.config().queue_timeout.map_or(LONGEST_TICK, |limit| limit.min(LONGEST_TICK));
+    let admitted = tokio::time::timeout(patience, s.places().admit(|| run.submit(0, None))).await;
+    // Nearly nothing, unless it waited for a place.
+    run.queue_wait = run.t_submit.elapsed();
+    admitted.unwrap_or(Err(Rejected::QueueFull)).map_err(|r| {
+        run.let_go();
+        let error = match r {
+            Rejected::QueueFull => ApiError::queue_full(),
+            // It failed after the look above, or a drain began.
+            Rejected::NotAccepting if s.engine().health() == Health::Failed => ApiError::engine_failed(),
+            Rejected::NotAccepting => ApiError::shutting_down(),
+            Rejected::TooLong { prompt, max_context } => return ApiError::context_length_exceeded(S::PROMPT, prompt, max_context),
+            Rejected::Invalid(m) => return ApiError { param: None, ..ApiError::invalid_value("", m) },
+        };
+        s.metrics().count(Outcome::Rejected);
+        tracing::warn!(target: "sparkplug::request", id = %run.meta.id, trace_id = run.meta.trace_id, model = %run.meta.model, outcome = "rejected", code = error.code, "{} rejected", S::NAME);
+        error
+    })?;
+    Ok((run, shape))
+}
+
+/// Resolves once the client of `conn` has left; never without a connection to watch.
+async fn left(conn: Option<&Conn>) {
+    match conn {
+        Some(conn) => conn.left().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Answers a request, unless its client leaves before that. hyper drops the handler of one that has left,
+/// where it notices; here the others are (see [`crate::conn`]).
+pub(crate) async fn unless_left(conn: Option<&Conn>, answer: impl Future<Output = Result<Response, ApiError>>) -> Response {
+    tokio::select! {
+        biased;
+        answer = answer => answer.unwrap_or_else(IntoResponse::into_response),
+        // The status nginx logs for this; nobody is there to read it.
+        _ = left(conn) => StatusCode::from_u16(499).expect("a valid status").into_response(),
+    }
+}
+
+/// Answers a request. `ask` reads its body: validates it, lays the prompts out and tokenises them.
+pub(crate) async fn answer<S: Shape>(Received { s, conn, body }: Received, ask: fn(&AppState, &[u8]) -> Result<Asked<S>, ApiError>) -> Response {
+    let caller = CALLER.try_with(|caller| *caller).unwrap_or_default();
+    let answer = async {
+        accepting(&s, S::NAME, false)?;
+        let asked = read(&s, body, || accepting(&s, S::NAME, true), ask).await?;
+        let (run, shape) = start(&s, caller, asked).await?;
+        if run.stream {
+            Ok(streaming(run, shape, conn.clone()))
+        } else {
+            blocking(run, shape).await
+        }
+    };
+    unless_left(conn.as_ref(), answer).await
+}
+
+pub(crate) fn json_response(body: &Json) -> Response {
+    ([(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body.compact()).into_response()
+}
+
+/// `stream: false`: one JSON body when the last choice is complete. If the client disconnects, this future
+/// is dropped, and the run with it.
+async fn blocking<S: Shape>(mut run: Run, mut shape: S) -> Result<Response, ApiError> {
+    let mut pieces = vec![];
+    loop {
+        let (i, event) = run.next_event().await?;
+        pieces.clear();
+        if let Step::Ended { last: true } = run.on_event(i, event, &mut pieces)? {
+            return Ok(json_response(&shape.body(&mut run)));
+        }
+    }
+}
+
+/// `stream: true`: the response starts at once; a task drives the request and writes the events.
+fn streaming<S: Shape>(run: Run, shape: S, conn: Option<Conn>) -> Response {
+    let cfg = run.s.config();
+    let (out, frames) = outbox(cfg.max_stream_backlog_bytes, cfg.client_timeout);
+    tokio::spawn(drive_stream(run, shape, out, conn));
+    let headers = [
+        (header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8")),
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        (header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no")),
+    ];
+    (headers, Body::from_stream(frames)).into_response()
+}
+
+/// Runs a stream to its end, or until its client is gone.
+async fn drive_stream<S: Shape>(mut run: Run, mut shape: S, mut out: Outbox, conn: Option<Conn>) {
+    let delivered = match caught(deliver(&mut run, &mut shape, &mut out, conn.as_ref())).await {
+        Ok(delivered) => delivered,
+        // What was sent stands, and the client is told that no more comes.
+        Err(bug) => {
+            let error = run.fail(Outcome::Failed, bug);
+            let mut frames = vec![];
+            shape.fail(&mut run, &error, &mut frames);
+            hand_over(&mut out, frames, conn.as_ref()).await
+        }
+    };
+    let Err(mut gone) = delivered else { return out.finish() };
+    // The kernel gives a client up after the same time as the outbox, and at the pace of a model before
+    // it: it counts from when the client had no room, the outbox from when the kernel had none either.
+    if let (Gone::Left, Some(limit)) = (gone, run.s.config().client_timeout) {
+        if conn.as_ref().is_some_and(Conn::timed_out) {
+            gone = Gone::Silent(limit);
+        }
+    }
+    let generated = run.counted;
+    run.cancel(gone);
+    if gone != Gone::Left {
+        // It is still there. What it left unread is worth nothing now, and would keep the
+        // connection, and what the kernel holds for it, for as long as it likes.
+        run.s.metrics().stream_stalled();
+        if generated {
+            tracing::info!(id = %run.meta.id, "the answer was complete, its stream is broken off: {gone}");
+        }
+        drop(out);
+        if let Some(conn) = conn {
+            conn.abort();
+        }
+    }
+}
+
+const SSE_KEEP_ALIVE: &[u8] = b": keep-alive\n\n";
+
+async fn deliver<S: Shape>(run: &mut Run, shape: &mut S, out: &mut Outbox, conn: Option<&Conn>) -> Result<(), Gone> {
+    let mut left = pin!(left(conn));
+    let every = run.s.config().keep_alive;
+    let telemetry = run.s.engine().telemetry().clone();
+    let mut keep_alive = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut pieces, mut frames) = (vec![], vec![]);
+    shape.open(run, &mut frames);
+    // The engine's events are taken as they come, whatever the client does with them.
+    loop {
+        for frame in frames.drain(..) {
+            out.push(frame)?;
+        }
+        let waiting = !run.generating();
+        let next = tokio::select! {
+            next = run.next_event() => next,
+            gone = out.gone() => return Err(gone),
+            _ = &mut left => return Err(Gone::Left),
+            _ = keep_alive.tick(), if waiting => {
+                // Not for a client that has not taken the last ones.
+                if out.is_clear() {
+                    out.push(Bytes::from_static(SSE_KEEP_ALIVE))?;
+                }
+                continue;
+            }
+        };
+        pieces.clear();
+        let (i, step) = match next {
+            Ok((i, event)) => (i, run.on_event(i, event, &mut pieces)),
+            Err(e) => (0, Err(e)),
+        };
+        if let Ok(Step::Begun) = step {
+            shape.begin(run, i, &mut frames);
+        }
+        if !pieces.is_empty() {
+            let last_delta = run.choices[i].last_delta.replace(Instant::now());
+            if let (Some(last), true) = (last_delta, telemetry.enabled()) {
+                telemetry.sse_gap.observe(last.elapsed().as_micros() as u64);
+            }
+        }
+        match step {
+            Ok(step) => {
+                shape.pieces(run, i, &pieces, &mut frames);
+                let Step::Ended { last } = step else { continue };
+                shape.end(run, i, &mut frames);
+                if !last {
+                    continue;
+                }
+                shape.close(run, &mut frames);
+            }
+            Err(e) => shape.fail(run, &e, &mut frames),
+        }
+        return hand_over(out, frames, conn).await;
+    }
+}
+
+/// Hands over the end of a stream. The request is over and its slots free; the client still gets what it
+/// has not taken yet.
+async fn hand_over(out: &mut Outbox, frames: Vec<Bytes>, conn: Option<&Conn>) -> Result<(), Gone> {
+    for frame in frames {
+        out.push_last(frame)?;
+    }
+    tokio::select! {
+        cleared = out.clear() => cleared,
+        _ = left(conn) => Err(Gone::Left),
+    }
+}
+
+pub(crate) fn sse(json: &Json) -> Bytes {
+    Bytes::from(format!("data: {}\n\n", json.compact()))
+}
+
+pub(crate) const SSE_DONE: &[u8] = b"data: [DONE]\n\n";
+
+// ---------------------------------------------------------------------------------------------
+// Chat completions.
+// ---------------------------------------------------------------------------------------------
+
+/// How many tool calls the answer may have: none with `tool_choice: "none"`, which is also what a
+/// request without tools means, and one with `parallel_tool_calls: false` (§6.5).
+pub(crate) fn max_tool_calls(prompt: &Conversation, parallel: bool) -> usize {
+    if !prompt.has_tools() {
+        0
+    } else if parallel {
+        usize::MAX
+    } else {
+        1
     }
 }
 
@@ -293,31 +1275,29 @@ fn tool_call_json(index: Option<usize>, c: &ToolCallOut) -> Json {
     call
 }
 
-/// The non-streaming body (§6.2).
-fn completion_json(meta: &Meta, turn: &Turn, finish: &str, usage: &UsageOut, field: ReasoningField) -> Json {
-    let m = &turn.message;
+/// A choice of the non-streaming body (§6.2).
+fn choice_json(index: usize, choice: &mut Choice, field: ReasoningField) -> Json {
+    let logprobs = Json::from(choice.turn.take_logprobs());
+    let turn = &choice.turn;
+    let (content, reasoning) = (turn.content(), turn.reasoning());
+    let calls: Vec<Json> = turn.tool_calls().map(|c| tool_call_json(None, c)).collect();
     let mut message = Json::object([("role", "assistant".into())]);
     // `null` when the model only called tools.
-    message.insert("content", if m.content.is_empty() && !m.tool_calls.is_empty() { Json::Null } else { m.content.as_str().into() });
-    if !m.reasoning.is_empty() {
+    message.insert("content", if content.is_empty() && !calls.is_empty() { Json::Null } else { content.into() });
+    if !reasoning.is_empty() {
         for name in field.names() {
-            message.insert(name, m.reasoning.as_str().into());
+            message.insert(name, reasoning.as_str().into());
         }
     }
-    if !m.tool_calls.is_empty() {
-        message.insert("tool_calls", Json::Array(m.tool_calls.iter().map(|c| tool_call_json(None, c)).collect()));
+    if !calls.is_empty() {
+        message.insert("tool_calls", calls.into());
     }
-    let logprobs = if turn.want_logprobs { Json::object([("content", Json::Array(turn.logprobs.clone()))]) } else { Json::Null };
-    let choice = Json::object([("index", 0u32.into()), ("message", message), ("logprobs", logprobs), ("finish_reason", finish.into())]);
-    let mut body = meta.envelope("chat.completion");
-    body.insert("choices", vec![choice].into());
-    body.insert("usage", usage.json());
-    body
+    Json::object([("index", index.into()), ("message", message), ("logprobs", logprobs), ("finish_reason", choice.finish.into())])
 }
 
 /// One `chat.completion.chunk` (§6.3).
-fn chunk_json(meta: &Meta, delta: Json, logprobs: Option<Json>, finish: Option<&str>) -> Json {
-    let mut choice = Json::object([("index", 0u32.into()), ("delta", delta)]);
+fn chunk_json(meta: &Meta, index: usize, delta: Json, logprobs: Option<Json>, finish: Option<&str>) -> Json {
+    let mut choice = Json::object([("index", index.into()), ("delta", delta)]);
     if let Some(lp) = logprobs {
         choice.insert("logprobs", lp);
     }
@@ -343,359 +1323,82 @@ fn delta_json(piece: &Piece, field: ReasoningField) -> Json {
     }
 }
 
-fn sse(json: &Json) -> Bytes {
-    Bytes::from(format!("data: {}\n\n", json.compact()))
+/// The last chunk but `[DONE]`, for a stream that asked for it: what all choices took.
+pub(crate) fn usage_chunk(run: &Run, object: &str) -> Bytes {
+    let mut usage = run.meta.envelope(object);
+    usage.insert("choices", Json::Array(vec![]));
+    usage.insert("usage", run.usage().json());
+    sse(&usage)
 }
 
-const SSE_DONE: &[u8] = b"data: [DONE]\n\n";
-const SSE_KEEP_ALIVE: &[u8] = b": keep-alive\n\n";
-
-/// How a run ended.
-struct Finished {
-    finish: &'static str,
-    usage: UsageOut,
-}
-
-/// A submitted request: the engine's events in, pieces out, and the accounting.
-struct Run {
-    s: AppState,
-    meta: Meta,
-    turn: Turn,
-    /// Dropped (which cancels the request) once the answer is complete.
-    generation: Option<Generation>,
-    stream: bool,
+/// The answers of chat completions (§6.2, §6.3).
+pub(crate) struct Chat {
+    field: ReasoningField,
     /// `stream_options.include_usage`.
     include_usage: bool,
-    prompt_tokens: u32,
-    cached_tokens: u32,
-    queue_wait: Duration,
-    t_submit: Instant,
-    t_first: Option<Instant>,
-    /// Set once the request was counted; a run dropped before that was cancelled by the client.
-    counted: bool,
 }
 
-impl Run {
-    fn started(&self) -> bool {
-        self.t_first.is_some()
+impl Shape for Chat {
+    const NAME: &'static str = "chat completion";
+    const ID: &'static str = "chatcmpl-";
+    const PROMPT: &'static str = "messages";
+
+    fn body(&mut self, run: &mut Run) -> Json {
+        let mut body = run.meta.envelope("chat.completion");
+        body.insert("choices", Json::Array(run.choices.iter_mut().enumerate().map(|(i, c)| choice_json(i, c, self.field)).collect()));
+        body.insert("usage", run.usage().json());
+        body
     }
 
-    async fn next_event(&mut self) -> Option<Event> {
-        match self.generation.as_mut() {
-            Some(g) => g.events.recv().await,
-            None => None,
+    /// The role chunk: prefill has produced the first token.
+    fn begin(&mut self, run: &mut Run, i: usize, out: &mut Vec<Bytes>) {
+        let role = Json::object([("role", "assistant".into()), ("content", "".into())]);
+        out.push(sse(&chunk_json(&run.meta, i, role, None, None)));
+    }
+
+    fn pieces(&mut self, run: &mut Run, i: usize, pieces: &[Piece], out: &mut Vec<Bytes>) {
+        let choice = &mut run.choices[i];
+        for (at, piece) in pieces.iter().enumerate() {
+            let logprobs = if at == 0 { choice.turn.take_logprobs() } else { None };
+            out.push(sse(&chunk_json(&run.meta, i, delta_json(piece, self.field), logprobs, None)));
+        }
+        if let Some(logprobs) = choice.overdue_logprobs() {
+            out.push(sse(&chunk_json(&run.meta, i, Json::Object(vec![]), Some(logprobs), None)));
         }
     }
 
-    /// Advances with one engine event. `Some` ends the run.
-    fn on_event(&mut self, event: Option<Event>, out: &mut Vec<Piece>) -> Option<Result<Finished, ApiError>> {
-        match event {
-            Some(Event::Started { prompt_tokens, cached_tokens, queue_wait }) => {
-                (self.prompt_tokens, self.cached_tokens, self.queue_wait) = (prompt_tokens, cached_tokens, queue_wait);
-                self.t_first = Some(Instant::now());
-                None
-            }
-            Some(Event::Tokens { ids, logprobs }) => {
-                self.turn.feed(&ids, logprobs.as_deref(), out);
-                // A stop string or a second tool call: the answer is complete, the engine need not go on.
-                self.turn.cut.is_some().then(|| Ok(self.complete(None)))
-            }
-            Some(Event::Finished { reason: FinishReason::Cancelled, .. }) => Some(Err(self.fail(Outcome::Cancelled, ApiError::shutting_down()))),
-            Some(Event::Finished { reason, .. }) => {
-                self.turn.finish(reason == FinishReason::Stop, out);
-                Some(Ok(self.complete(Some(reason))))
-            }
-            Some(Event::Failed(e)) => {
-                let error = match e {
-                    EngineError::Device(m) => ApiError::device_fault(m),
-                    EngineError::Stopped => ApiError::shutting_down(),
-                    other => ApiError::internal(other.to_string()),
-                };
-                Some(Err(self.fail(Outcome::Failed, error)))
-            }
-            None => Some(Err(self.fail(Outcome::Failed, ApiError::internal("the engine dropped the request")))),
+    fn end(&mut self, run: &mut Run, i: usize, out: &mut Vec<Bytes>) {
+        let choice = &mut run.choices[i];
+        // Log-probabilities of tokens that produced no text (the EOS) travel with the last chunk.
+        let logprobs = choice.last_logprobs();
+        out.push(sse(&chunk_json(&run.meta, i, Json::Object(vec![]), logprobs, choice.finish)));
+    }
+
+    fn close(&mut self, run: &mut Run, out: &mut Vec<Bytes>) {
+        if self.include_usage {
+            out.push(usage_chunk(run, "chat.completion.chunk"));
         }
-    }
-
-    /// The answer is complete: counts it, measures it, logs it.
-    fn complete(&mut self, engine: Option<FinishReason>) -> Finished {
-        self.generation = None;
-        let now = Instant::now();
-        let finish = self.turn.finish_reason(engine);
-        let usage =
-            UsageOut { prompt: self.prompt_tokens, completion: self.turn.consumed, cached: self.cached_tokens, reasoning: self.turn.reasoning_tokens() };
-        let total = now - self.t_submit;
-        let first = self.t_first.unwrap_or(now);
-        let rates = Rates {
-            request: total.saturating_sub(self.queue_wait),
-            prefill: Some((usage.prompt.saturating_sub(usage.cached), (first - self.t_submit).saturating_sub(self.queue_wait))),
-            decode: (usage.completion > 1).then(|| (usage.completion - 1, now - first)),
-        };
-        let invalid_json = self.turn.invalid_json_calls();
-        let m = self.s.metrics();
-        m.count(match finish {
-            "tool_calls" => Outcome::ToolCalls,
-            "length" => Outcome::Length,
-            _ => Outcome::Stop,
-        });
-        m.observe(&rates);
-        m.invalid_tool_call_json(invalid_json);
-        self.counted = true;
-        tracing::info!(
-            target: "sparkplug::request",
-            id = %self.meta.id,
-            model = %self.meta.model,
-            stream = self.stream,
-            finish_reason = finish,
-            prompt_tokens = usage.prompt,
-            cached_tokens = usage.cached,
-            completion_tokens = usage.completion,
-            reasoning_tokens = usage.reasoning,
-            tool_calls = self.turn.message.tool_calls.len(),
-            tool_calls_invalid_json = invalid_json,
-            queue_wait_ms = self.queue_wait.as_secs_f64() * 1e3,
-            ttft_ms = (first - self.t_submit).as_secs_f64() * 1e3,
-            total_ms = total.as_secs_f64() * 1e3,
-            "chat completion"
-        );
-        Finished { finish, usage }
-    }
-
-    /// The request ended without an answer.
-    fn fail(&mut self, outcome: Outcome, error: ApiError) -> ApiError {
-        self.generation = None;
-        self.s.metrics().count(outcome);
-        self.counted = true;
-        tracing::warn!(
-            target: "sparkplug::request",
-            id = %self.meta.id,
-            model = %self.meta.model,
-            stream = self.stream,
-            outcome = outcome.name(),
-            code = error.code,
-            completion_tokens = self.turn.consumed,
-            total_ms = self.t_submit.elapsed().as_secs_f64() * 1e3,
-            "chat completion failed: {}",
-            error.message
-        );
-        error
+        out.push(Bytes::from_static(SSE_DONE));
     }
 }
 
-impl Drop for Run {
-    fn drop(&mut self) {
-        // Dropped mid-flight: the client went away (the handler's future, or the stream's reader).
-        // Dropping the generation cancels the request in the engine.
-        if !self.counted {
-            self.s.metrics().count(Outcome::Cancelled);
-            tracing::info!(
-                target: "sparkplug::request",
-                id = %self.meta.id,
-                model = %self.meta.model,
-                stream = self.stream,
-                outcome = "cancelled",
-                completion_tokens = self.turn.consumed,
-                total_ms = self.t_submit.elapsed().as_secs_f64() * 1e3,
-                "chat completion cancelled: the client disconnected"
-            );
-        }
-    }
+/// Validates the body, lays the prompt out and tokenises it.
+fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
+    let (cfg, info) = (s.config(), s.engine().info());
+    let mut req = ChatRequest::parse(body, &s.limits())?;
+    let Prompt { tokens, start, markup } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
+    let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
+    let prompts = vec![s.generate(tokens, req.max_tokens, req.logprobs, &req.common)];
+    // More than an answer can have is nothing to hold in memory.
+    let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
+    let max_calls = max_tool_calls(&req.prompt, req.parallel_tool_calls);
+    let Common { model, stream, stop, logit_bias, .. } = req.common;
+    let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: req.logprobs.map(|_| Listing::Tokens) };
+    Ok(Asked { shape, model, stream, prompts, logit_bias, n: req.n, prediction, reading })
 }
 
-/// The body of an SSE response: frames from the task that drives the request.
-struct Frames(UnboundedReceiver<Bytes>);
-
-impl futures_core::Stream for Frames {
-    type Item = Result<Bytes, Infallible>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx).map(|frame| frame.map(Ok))
-    }
-}
-
-/// Validates, renders and submits; `Err` is the response of a request that never ran.
-fn start(s: &AppState, body: &[u8]) -> Result<(Run, Vec<Piece>), ApiError> {
-    let e = s.engine();
-    match e.health() {
-        Health::Ready | Health::Busy => {}
-        Health::Starting => return Err(ApiError::not_ready()),
-        Health::Draining | Health::Stopped => return Err(ApiError::shutting_down()),
-        Health::Failed => return Err(ApiError::device_fault("the engine failed; see the server log")),
-    }
-    let (cfg, info) = (s.config(), e.info());
-    let mut req = ChatRequest::parse(body, &Limits { served: &cfg.served_model_names, strict: cfg.strict_requests, vocab_size: info.vocab_size })?;
-    let Prompt { tokens, start } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, req.reasoning_effort)?;
-    // One generated token has to fit after the prompt.
-    let prompt_tokens = tokens.len();
-    if prompt_tokens as u64 + 1 > info.max_context as u64 {
-        return Err(ApiError::context_length_exceeded(prompt_tokens, info.max_context));
-    }
-    let remaining = info.max_context - prompt_tokens as u32;
-    let mut generate = GenerateRequest::greedy(tokens, req.max_tokens.map_or(remaining, |n| n.min(remaining)));
-    generate.sampling = SamplingParams {
-        temperature: req.temperature.unwrap_or(cfg.default_temperature),
-        top_p: req.top_p.unwrap_or(cfg.default_top_p),
-        top_k: req.top_k.unwrap_or(0),
-        min_p: req.min_p.unwrap_or(cfg.default_min_p),
-        seed: req.seed.unwrap_or_else(fresh_seed),
-        presence_penalty: req.presence_penalty,
-        frequency_penalty: req.frequency_penalty,
-        repetition_penalty: req.repetition_penalty,
-        logit_bias: req.logit_bias.clone(),
-    };
-    (generate.k, generate.logprobs, generate.cache) = (req.mtp_k, req.logprobs, req.cache);
-    let mut ids = fresh_seed();
-    let meta = Meta {
-        id: format!("chatcmpl-{}", random_alphanumeric(&mut ids, 22)),
-        created: unix_now(),
-        model: req.model.clone(),
-        fingerprint: system_fingerprint(&cfg.artifact_uuid),
-    };
-    let t_submit = Instant::now();
-    let generation = s.source().submit(generate).map_err(|r| {
-        let error = match r {
-            Rejected::QueueFull => ApiError::queue_full(),
-            Rejected::NotAccepting => ApiError::shutting_down(),
-            Rejected::TooLong { prompt, max_context } => return ApiError::context_length_exceeded(prompt, max_context),
-            Rejected::Invalid(m) => return ApiError { param: None, ..ApiError::invalid_value("", m) },
-        };
-        s.metrics().count(Outcome::Rejected);
-        tracing::warn!(target: "sparkplug::request", id = %meta.id, model = %meta.model, outcome = "rejected", code = error.code, "chat completion rejected");
-        error
-    })?;
-    let (turn, first) = Turn::new(s, &req, &start, ids);
-    let run = Run {
-        s: s.clone(),
-        meta,
-        turn,
-        generation: Some(generation),
-        stream: req.stream,
-        include_usage: req.include_usage,
-        prompt_tokens: prompt_tokens as u32,
-        cached_tokens: 0,
-        queue_wait: Duration::ZERO,
-        t_submit,
-        t_first: None,
-        counted: false,
-    };
-    Ok((run, first))
-}
-
-pub(crate) async fn chat_completions(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
-    let body = match body {
-        Ok(b) => b,
-        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return ApiError::request_too_large(s.config().max_body_bytes).into_response(),
-        Err(e) => return ApiError::invalid_json(e.body_text()).into_response(),
-    };
-    let (run, first) = match start(&s, &body) {
-        Ok(started) => started,
-        Err(e) => return e.into_response(),
-    };
-    if run.stream {
-        streaming(run, first)
-    } else {
-        blocking(run).await
-    }
-}
-
-/// `stream: false`: one JSON body when the generation ends. If the client disconnects, this
-/// future is dropped, and the run with it.
-async fn blocking(mut run: Run) -> Response {
-    let mut pieces = vec![];
-    let finished = loop {
-        let event = run.next_event().await;
-        pieces.clear();
-        if let Some(end) = run.on_event(event, &mut pieces) {
-            break end;
-        }
-    };
-    match finished {
-        Ok(f) => {
-            let body = completion_json(&run.meta, &run.turn, f.finish, &f.usage, run.s.config().reasoning_field);
-            ([(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body.compact()).into_response()
-        }
-        Err(e) => e.into_response(),
-    }
-}
-
-/// `stream: true`: the response starts at once; a task drives the request and writes the events.
-fn streaming(run: Run, first: Vec<Piece>) -> Response {
-    let (tx, rx) = unbounded_channel();
-    tokio::spawn(drive_stream(run, first, tx));
-    let headers = [
-        (header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8")),
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-        (header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no")),
-    ];
-    (headers, Body::from_stream(Frames(rx))).into_response()
-}
-
-async fn drive_stream(mut run: Run, first: Vec<Piece>, tx: UnboundedSender<Bytes>) {
-    let cfg = run.s.config().clone();
-    let field = cfg.reasoning_field;
-    let telemetry = run.s.engine().telemetry().clone();
-    let mut keep_alive = tokio::time::interval_at(tokio::time::Instant::now() + cfg.keep_alive, cfg.keep_alive);
-    keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut first = Some(first);
-    let mut last_delta: Option<Instant> = None;
-    let mut pieces = vec![];
-    // A failed send means the reader is gone: returning drops the run, which cancels the request.
-    loop {
-        let waiting = !run.started();
-        let event = tokio::select! {
-            event = run.next_event() => event,
-            _ = tx.closed() => return,
-            _ = keep_alive.tick(), if waiting => {
-                if tx.send(Bytes::from_static(SSE_KEEP_ALIVE)).is_err() {
-                    return;
-                }
-                continue;
-            }
-        };
-        pieces.clear();
-        let end = run.on_event(event, &mut pieces);
-        if waiting && run.started() {
-            // The role chunk: prefill has produced the first token.
-            let role = Json::object([("role", "assistant".into()), ("content", "".into())]);
-            if tx.send(sse(&chunk_json(&run.meta, role, None, None))).is_err() {
-                return;
-            }
-            pieces.splice(0..0, first.take().unwrap_or_default());
-        }
-        if !pieces.is_empty() {
-            let now = Instant::now();
-            if let (Some(prev), true) = (last_delta, telemetry.enabled()) {
-                telemetry.sse_gap.observe((now - prev).as_micros() as u64);
-            }
-            last_delta = Some(now);
-        }
-        for (i, piece) in pieces.iter().enumerate() {
-            let logprobs = if i == 0 { run.turn.take_logprobs() } else { None };
-            if tx.send(sse(&chunk_json(&run.meta, delta_json(piece, field), logprobs, None))).is_err() {
-                return;
-            }
-        }
-        match end {
-            None => {}
-            Some(Ok(f)) => {
-                // Log-probabilities of tokens that produced no text (the EOS) travel with the last chunk.
-                let logprobs = run.turn.take_logprobs().filter(|lp| lp.get("content").and_then(Json::as_array).is_some_and(|a| !a.is_empty()));
-                let _ = tx.send(sse(&chunk_json(&run.meta, Json::Object(vec![]), logprobs, Some(f.finish))));
-                if run.include_usage {
-                    let mut usage = run.meta.envelope("chat.completion.chunk");
-                    usage.insert("choices", Json::Array(vec![]));
-                    usage.insert("usage", f.usage.json());
-                    let _ = tx.send(sse(&usage));
-                }
-                let _ = tx.send(Bytes::from_static(SSE_DONE));
-                return;
-            }
-            Some(Err(e)) => {
-                // An error after the stream began: the error event, then the end without [DONE].
-                let _ = tx.send(Bytes::from(format!("data: {}\n\n", e.body())));
-                return;
-            }
-        }
-    }
+pub(crate) async fn chat_completions(received: Received) -> Response {
+    answer(received, ask).await
 }
 
 #[cfg(test)]
@@ -738,12 +1441,12 @@ mod tests {
         );
         let args = Piece::ToolArgs { index: 0, text: "{\"city\": \"Par".into() };
         assert_eq!(delta_json(&args, both).compact(), r#"{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\": \"Par"}}]}"#);
-        let meta = Meta { id: "chatcmpl-x".into(), created: 7, model: "m".into(), fingerprint: "spk-00000000".into() };
+        let meta = Meta { id: "chatcmpl-x".into(), created: 7, model: "m".into(), fingerprint: "spk-00000000".into(), trace_id: None };
         assert_eq!(
-            String::from_utf8(sse(&chunk_json(&meta, Json::Object(vec![]), None, Some("tool_calls"))).to_vec()).unwrap(),
+            String::from_utf8(sse(&chunk_json(&meta, 0, Json::Object(vec![]), None, Some("tool_calls"))).to_vec()).unwrap(),
             "data: {\"id\":\"chatcmpl-x\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"m\",\"system_fingerprint\":\"spk-00000000\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
         );
-        let role = chunk_json(&meta, Json::object([("role", "assistant".into()), ("content", "".into())]), None, None);
-        assert!(role.compact().ends_with(r#""choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#), "{}", role.compact());
+        let role = chunk_json(&meta, 3, Json::object([("role", "assistant".into()), ("content", "".into())]), None, None);
+        assert!(role.compact().ends_with(r#""choices":[{"index":3,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#), "{}", role.compact());
     }
 }

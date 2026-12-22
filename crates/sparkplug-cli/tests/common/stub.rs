@@ -5,11 +5,15 @@
 //! always gets the same answer and a longer answer extends a shorter one. Its "tokenizer" counts
 //! words: a message costs its words plus three, a prompt one more. One word is one token and one
 //! stream event. A [`Fault`] makes it break one rule a client must notice.
+//!
+//! It counts a decode step for every token after the first, with the drafts of the K the request ran
+//! at: the one it names (`x_mtp_k`), else the server's own. Where that is its engine's to choose, the
+//! first third of a request drafts two tokens a step and the rest one.
 #![allow(dead_code)]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -29,6 +33,8 @@ pub enum Fault {
     Overcount,
     /// Stop strings are ignored.
     IgnoresStop,
+    /// A request's own K is ignored.
+    IgnoresK,
     /// Every chat completion is a 500.
     Broken,
 }
@@ -38,7 +44,10 @@ pub struct Options {
     /// `x_sparkplug.residency` of the model entry; `None` for a server that is not sparkplug
     /// (no `x_sparkplug`, no `/metrics`).
     pub residency: Option<&'static str>,
-    pub mtp_k: u8,
+    /// The K of a request that names none; `None` where the engine chooses it.
+    pub mtp_k: Option<u8>,
+    /// Its requests are counted as lossy: a router that prunes more than the model card.
+    pub lossy: bool,
     pub max_model_len: u64,
     /// Chat completions answered at once; one more gets a 429.
     pub max_active: usize,
@@ -54,7 +63,8 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             residency: Some("device"),
-            mtp_k: 2,
+            mtp_k: Some(2),
+            lossy: false,
             max_model_len: 131_072,
             max_active: 64,
             token_delay: Duration::ZERO,
@@ -67,8 +77,13 @@ impl Default for Options {
 
 #[derive(Default)]
 pub struct Counters {
-    /// Chat completions answered (not the refused ones).
+    /// Chat completions answered (not the refused ones), and those of them that ran without the drafter.
     pub completions: AtomicU64,
+    exact: AtomicU64,
+    steps: AtomicU64,
+    drafted: [AtomicU64; 2],
+    /// `x_mtp_k` of every one of them, in the order they came.
+    pub asked_k: Mutex<Vec<Option<u64>>>,
     /// Chat completions refused with 429.
     pub refused: AtomicU64,
     /// Streams the client left before their end.
@@ -182,6 +197,9 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
         return error(s, 500, "server_error", "internal_error", "broken on purpose");
     }
     c.completions.fetch_add(1, Ordering::SeqCst);
+    c.asked_k.lock().unwrap().push(v["x_mtp_k"].as_u64());
+    let k = v["x_mtp_k"].as_u64().filter(|_| o.fault != Fault::IgnoresK).map(|k| k as u8).or(o.mtp_k);
+    c.exact.fetch_add(u64::from(k == Some(0)), Ordering::SeqCst);
     let messages = &v["messages"];
     if !messages.is_array() {
         return error(s, 400, "invalid_request_error", "invalid_messages", "messages must be an array");
@@ -224,6 +242,13 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
     let call = json!({"id": "call_stub0001", "type": "function", "function": {"name": v["tools"][0]["function"]["name"].as_str().unwrap_or("tool"), "arguments": "{\"city\":\"Paris\"}"}});
     if tools {
         (pieces, finish, completion) = (vec![], "tool_calls", 6);
+    }
+    for step in 1..pieces.len() {
+        c.steps.fetch_add(1, Ordering::SeqCst);
+        let drafts = k.unwrap_or(if step <= pieces.len() / 3 { 2 } else { 1 });
+        for position in c.drafted.iter().take(drafts as usize) {
+            position.fetch_add(1, Ordering::SeqCst);
+        }
     }
     let usage = json!({"prompt_tokens": p, "completion_tokens": completion, "total_tokens": p + completion, "prompt_tokens_details": {"cached_tokens": 0}});
     if !stream {
@@ -286,18 +311,22 @@ fn handle(o: &Options, c: &Counters, mut s: TcpStream) {
         ("GET", "/v1/models") => {
             let mut entry = json!({"id": "stub-model", "object": "model", "created": 0, "owned_by": "tests", "max_model_len": o.max_model_len});
             if let Some(residency) = o.residency {
-                entry["x_sparkplug"] = json!({"arch": "nemochonk-nano", "recipe": "w25-int4-mxfp8", "artifact_uuid": "00112233445566778899aabbccddeeff",
-                                               "mtp_k": o.mtp_k, "residency": residency, "max_concurrency": o.max_active});
+                entry["x_sparkplug"] = json!({"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8", "artifact_uuid": "00112233445566778899aabbccddeeff",
+                                               "mtp_k": o.mtp_k.map_or(json!("auto"), |k| json!(k)), "residency": residency, "max_concurrency": o.max_active});
             }
             respond(&mut s, 200, "application/json", &json!({"object": "list", "data": [entry, {"id": "other-model", "object": "model"}]}).to_string())
         }
         ("GET", "/metrics") if o.residency.is_some() => {
-            let n = c.completions.load(Ordering::SeqCst);
-            let (k0, spec) = if o.mtp_k == 0 { (n, 0) } else { (0, n) };
+            let n = |counter: &AtomicU64| counter.load(Ordering::SeqCst);
+            let (all, exact, steps, drafted) = (n(&c.completions), n(&c.exact), n(&c.steps), [n(&c.drafted[0]), n(&c.drafted[1])]);
+            let (k0, spec, lossy) = if o.lossy { (0, 0, all) } else { (exact, all - exact, 0) };
             let text = format!(
                 "# TYPE sparkplug_requests_by_mode_total counter\nsparkplug_requests_by_mode_total{{mode=\"lossless_k0\"}} {k0}\n\
-                 sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {spec}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} 0\n\
-                 sparkplug_requests_total{{outcome=\"failed\"}} 0\nsparkplug_mean_accepted_tokens 2.25\n"
+                 sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {spec}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} {lossy}\n\
+                 sparkplug_requests_total{{outcome=\"failed\"}} 0\nsparkplug_mean_accepted_tokens 2.25\nsparkplug_decode_step_seconds_count {steps}\n\
+                 sparkplug_mtp_drafted_total{{position=\"0\"}} {}\nsparkplug_mtp_drafted_total{{position=\"1\"}} {}\n\
+                 sparkplug_mtp_accepted_total{{position=\"0\"}} 0\nsparkplug_mtp_accepted_total{{position=\"1\"}} 0\n",
+                drafted[0], drafted[1]
             );
             respond(&mut s, 200, "text/plain; version=0.0.4", &text)
         }

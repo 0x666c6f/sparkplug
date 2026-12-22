@@ -56,6 +56,16 @@ W25_EXPERT = 2 * W25_MATRIX
 MXFP4_EXPERT = 2 * (4096 * 768 // 2 + 4096 * 768 // 32)
 assert W25_MATRIX == 884736 and W25_EXPERT == 1769472 and MXFP4_EXPERT == 3342336
 
+MEAN_ROUTES = 8.46  # experts a trunk row keeps after pruning: STUDY.md §3.6 [MEASURED routes.log]
+
+
+LIKELY_EXPERTS = 92  # of a layer's 512: STUDY.md §2.3's occupancy model has the rows of one text pick from so many
+
+
+def distinct_experts(routes):
+    """Experts one layer reads for this many routes of one text. For several texts: tools/kernel_lab/plan.py."""
+    return LIKELY_EXPERTS * (1 - math.exp(-routes / LIKELY_EXPERTS))
+
 
 def parse_pattern(pattern):
     """Return list of blocks: dict(block, sub (mixer sublayer), mixer 'M'|'*', ffn '-'|'E'|None, ffn_sub)."""
@@ -354,11 +364,11 @@ def main():
     q2 = read["head_q2"]
     head_full = read["head_full"]
     draft_fixed = read["draft_fixed"]
-    k_mean = 8.46  # STUDY.md §3.6 [MEASURED routes.log]
+    k_mean = MEAN_ROUTES
     print("\n== decode-step weight bytes at c1 (see docs/SPEC.md §4) ==")
     for K in (0, 1, 2):
         M = 1 + K
-        distinct = 61.40 if M == 12 else 92.0 * (1 - math.exp(-k_mean * M / 92.0))  # STUDY.md §2.3 occupancy model
+        distinct = distinct_experts(k_mean * M)
         moe = 28 * distinct * (W25_EXPERT if args.recipe == "w25-int4-mxfp8" else MXFP4_EXPERT)
         draft_step = draft_fixed + 10 * MXFP4_EXPERT
         draft = K * draft_step

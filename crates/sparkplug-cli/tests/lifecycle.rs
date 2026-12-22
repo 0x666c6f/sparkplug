@@ -1,16 +1,23 @@
 //! `sparkplug serve` as a process at `--max-concurrency 8` (ROADMAP M3 items 8 and 9): the
 //! start-up timeline it logs and exports, the drain on the first signal, the exit on the second,
-//! and clients that go away or never finish what they began.
+//! clients that go away or never finish what they began, and what the prefix cache keeps beyond the
+//! slots: `--ram-tier` when a slot is reused, `--ssd-cache` over a restart.
 mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{code, fixture, metric, run, s, stderr, Server};
+use common::{
+    code, dense_fixture, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, run, s, says_close, status, stderr, stdout, Server,
+};
+use serde_json::{json, Value};
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
+const SIGSTOP: i32 = 19;
+const SIGCONT: i32 = 18;
 const C8: [&str; 2] = ["--max-concurrency", "8"];
 
 /// A request the client never finishes: the headers without the blank line that ends them.
@@ -41,6 +48,9 @@ fn serve_logs_its_start_stage_by_stage_and_exports_it() {
     assert!(health.contains("\"status\":\"ready\"") && health.contains("\"max_concurrency\":8"), "{health}");
     let (status, metrics) = srv.get("/metrics");
     assert_eq!(status, 200);
+    let version = stdout(&run(&["--version"]));
+    let revision = version.split_once("(git ").and_then(|(_, rest)| rest.split_once(';')).unwrap().0;
+    assert!(metrics.contains(&format!("git_sha=\"{revision}\"")), "/metrics names another revision than {version}");
     let stage =
         |name: &str| metric(&metrics, &format!("sparkplug_cold_start_seconds{{stage=\"{name}\"}}")).unwrap_or_else(|| panic!("no stage {name} in\n{metrics}"));
     let total = stage("total");
@@ -105,9 +115,143 @@ fn a_request_never_finished_does_not_hold_the_drain_past_its_grace() {
     let t = Instant::now();
     srv.signal(SIGTERM);
     assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "{}", srv.log.join("\n"));
-    // The engine drained at once; the connection got its two seconds to close, and no more.
-    assert!(t.elapsed() > Duration::from_millis(1500) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    // The engine drained at once; half a request got one second more to become a whole one.
+    assert!(t.elapsed() > Duration::from_millis(900) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     assert!(srv.log.iter().any(|l| l == "stopped"), "{}", srv.log.join("\n"));
+}
+
+/// API_AND_CLI.md §1.3 and §6.7, with a drain that takes a while: whoever comes meanwhile is told at
+/// once that the server is going down. They used to be accepted by the kernel, wait until the drain was
+/// over, and be reset.
+#[test]
+fn whoever_comes_during_a_drain_is_answered_and_the_running_answers_are_finished() {
+    const TOKENS: u32 = 900;
+    let mut srv = Server::start(&C8);
+    // A connection that was there before, as a client's pool keeps it.
+    let mut pooled = TcpStream::connect(&srv.addr).unwrap();
+    pooled.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    pooled.write_all(request("GET", "/health", "").as_bytes()).unwrap();
+    let mut first = String::new();
+    while !first.ends_with('}') {
+        let mut buf = [0u8; 1024];
+        let n = pooled.read(&mut buf).unwrap();
+        first.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+    }
+    assert!(status(&first) == 200 && !says_close(&first), "{first}");
+
+    let running: Vec<_> = [true, false]
+        .map(|stream| {
+            let addr = srv.addr.clone();
+            std::thread::spawn(move || (exchange(&addr, &request("POST", "/v1/chat/completions", &long_answer(TOKENS, stream))), Instant::now()))
+        })
+        .into();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !srv.get("/healthz").1.contains("\"active\":2") {
+        assert!(Instant::now() < deadline, "the requests never ran");
+    }
+    srv.signal(SIGTERM);
+    assert!(srv.line_with("draining (up to 30 s", Duration::from_secs(10)).is_some(), "{}", srv.log.join("\n"));
+    // The line comes just before the drain.
+    while srv.get("/healthz").0 == 200 {
+        assert!(Instant::now() < deadline, "the drain never began");
+    }
+
+    let chat = |stream| request("POST", "/v1/chat/completions", &long_answer(3, stream));
+    for (ask, code, says) in [
+        (request("GET", "/healthz", ""), 503, "{\"status\":\"draining\"}"),
+        (request("GET", "/health", ""), 503, "{\"status\":\"draining\"}"),
+        (chat(false), 503, "\"code\":\"shutting_down\""),
+        (chat(true), 503, "\"code\":\"shutting_down\""),
+        (request("GET", "/metrics", ""), 200, "sparkplug_requests_total{outcome=\"rejected\"} 2\n"),
+        (request("GET", "/metrics", ""), 200, "sparkplug_engine_state{state=\"draining\"} 1\n"),
+    ] {
+        let raw = exchange(&srv.addr, &ask).unwrap_or_else(|e| panic!("{ask}\nwas not answered: {e}"));
+        assert!(status(&raw) == code && raw.contains(says) && says_close(&raw), "{ask}\ngot {raw}");
+    }
+    pooled.write_all(chat(false).as_bytes()).unwrap();
+    let mut last = String::new();
+    pooled.read_to_string(&mut last).unwrap();
+    assert!(status(&last) == 503 && last.contains("\"code\":\"shutting_down\"") && says_close(&last), "{last}");
+    let all_answered = Instant::now();
+
+    for (i, r) in running.into_iter().enumerate() {
+        let (raw, ended) = r.join().unwrap();
+        let raw = raw.unwrap_or_else(|e| panic!("answer {i} was cut off: {e}"));
+        assert!(ended > all_answered, "answer {i} was over before the drain could show anything");
+        assert!(status(&raw) == 200 && raw.contains("\"finish_reason\":\"length\""), "{raw}");
+        let letters = raw.matches("\"content\":\"a\"").count() + raw.matches(&"a".repeat(TOKENS as usize)).count() * TOKENS as usize;
+        assert_eq!(letters, TOKENS as usize, "{raw}");
+    }
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "{}", srv.log.join("\n"));
+    assert!(srv.log.iter().any(|l| l == "stopped"), "{}", srv.log.join("\n"));
+    assert!(TcpStream::connect(&srv.addr).is_err(), "the socket is closed");
+}
+
+/// A chat request with a prompt of about `words` words.
+fn ask(words: usize) -> String {
+    format!("{{\"model\":\"nemochonk-nano\",\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}", "hello ".repeat(words))
+}
+
+/// API_AND_CLI.md §1.3, exit code 9: the request the fault happened in is answered, and then the
+/// process ends — by itself, where it used to answer 500 until somebody restarted it.
+#[test]
+fn a_device_fault_ends_the_server_with_exit_code_9() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bad, trace) = (faulty_artifact(dir.path()), dir.path().join("trace.jsonl"));
+    let mut srv = Server::try_start_on(&bad, &["--trace-out", s(&trace)]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(srv.get("/healthz").0, 200, "nothing has run yet");
+    // A connection in the middle of a request does not keep a failed server alive.
+    let _held = half_sent_request(&srv.addr);
+    let t = Instant::now();
+    let (status, body) = http_post(&srv.addr, "/v1/chat/completions", &ask(1));
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("\"device_fault\"") && body.contains("non-finite logits"), "{body}");
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(9), "{}", srv.log.join("\n"));
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    let log = srv.log.join("\n");
+    assert!(log.contains("sparkplug: the engine failed: ") && log.contains("non-finite logits"), "{log}");
+    assert!(!log.contains("\nstopped"), "it did not stop, it failed: {log}");
+    assert!(TcpStream::connect(&srv.addr).is_err(), "the socket is closed");
+    // The flight recorder is flushed on this way out too: it is what one looks at next.
+    let trace = std::fs::read_to_string(&trace).unwrap();
+    assert!(trace.lines().any(|l| l.contains("\"failed\"")), "{trace}");
+}
+
+/// A drain that ends in a fault did not end well: exit 9, not 0. The request runs while the signal
+/// arrives, so the fault comes before it, during the drain, or as it begins.
+#[test]
+fn a_fault_while_draining_is_exit_code_9_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut srv = Server::try_start_on(&faulty_artifact(dir.path()), &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let addr = srv.addr.clone();
+    let request = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &ask(150)));
+    // Stopped as soon as the request is in the engine, it has the signal pending when it goes on.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, health) = srv.get("/healthz");
+        if status != 200 || health.contains("\"active\":1") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the request never ran: {health}");
+    }
+    for signal in [SIGSTOP, SIGTERM, SIGCONT] {
+        srv.signal(signal);
+    }
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(9), "{}", srv.log.join("\n"));
+    let log = srv.log.join("\n");
+    assert!(log.contains("sparkplug: the engine failed"), "{log}");
+    let (status, body) = request.join().unwrap();
+    assert_eq!(status, 500, "{body}");
+}
+
+/// The warm-up step is the first forward pass of a server started with `--warmup`: if the device
+/// cannot run it, the server never listens.
+#[test]
+fn a_fault_in_the_warm_up_step_is_exit_code_9_before_the_socket_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (exit, log) = Server::try_start_on(&faulty_artifact(dir.path()), &["--warmup"]).err().expect("a server that cannot run a step");
+    assert_eq!(exit, Some(9), "{log}");
+    assert!(log.contains("sparkplug: warm-up step: ") && log.contains("non-finite logits"), "{log}");
 }
 
 #[test]
@@ -194,11 +338,11 @@ fn the_start_up_switches_each_do_what_they_say() {
     assert!(locked.log.iter().any(|l| l.contains("memory plan: ") && l.contains(" locked)")), "{}", locked.log.join("\n"));
     let unlocked = Server::start(&["--mlock", "off"]);
     assert!(unlocked.log.iter().any(|l| l.contains("memory plan: ")) && !unlocked.log.iter().any(|l| l.contains(" locked)")), "{}", unlocked.log.join("\n"));
-    // A port already taken is an I/O error, reported after the engine was ready.
+    // A port already taken is an I/O error, reported before the artifact is read.
     let port = warm.addr.rsplit(':').next().unwrap();
-    let o = run(&["serve", s(&fixture().artifact), "--port", port, "--max-context", "1024", "--checkpoint-budget", "64MiB"]);
+    let o = run(&["serve", s(&fixture().artifact), "--port", port, "--max-context", "1024", "--checkpoint-budget", "64MiB", "--log-level", "info"]);
     assert_eq!(code(&o), 6, "{}", stderr(&o));
-    assert!(stderr(&o).contains("bind 127.0.0.1:"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("bind 127.0.0.1:") && !stderr(&o).contains("artifact loaded"), "{}", stderr(&o));
 }
 
 #[test]
@@ -221,4 +365,184 @@ fn verify_payload_catches_a_damaged_payload_that_a_normal_start_does_not_read() 
     // On a sound artifact the check passes and is reported outside the budget.
     let ok = Server::try_start_on(&f.artifact, &["--verify-payload"]).unwrap_or_else(|(c, l)| panic!("exit {c:?}:\n{l}"));
     assert!(ok.log.iter().any(|l| l.contains("startup verify-payload") && l.contains("outside the budget")), "{}", ok.log.join("\n"));
+}
+
+/// The answer to one chat request, how many tokens its prompt has, and how many of them came from the
+/// prefix cache.
+fn chat(srv: &Server, text: &str) -> (Value, u64, u64) {
+    chat_with(srv, json!({"max_tokens": 24, "messages": [{"role": "user", "content": text}]}))
+}
+
+fn chat_with(srv: &Server, mut request: Value) -> (Value, u64, u64) {
+    (request["model"], request["temperature"]) = (json!("nemochonk-nano"), json!(0));
+    let body = request.to_string();
+    let mut c = TcpStream::connect(&srv.addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json";
+    write!(c, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut answer = String::new();
+    c.read_to_string(&mut answer).unwrap();
+    let answer: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap_or_else(|e| panic!("{e}: {answer}"));
+    let tokens = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("{answer}"));
+    let usage = &answer["usage"];
+    (answer["choices"][0]["message"].clone(), tokens(&usage["prompt_tokens"]), tokens(&usage["prompt_tokens_details"]["cached_tokens"]))
+}
+
+/// `--ram-tier` (ADR-006): there is one slot, another conversation takes it, and the first goes on
+/// where it was.
+#[test]
+fn a_conversation_that_lost_its_slot_resumes_from_the_ram_tier() {
+    let srv = Server::start(&["--max-concurrency", "1", "--ram-tier", "64MiB"]);
+    assert!(srv.log.iter().any(|l| l.contains("memory plan: ") && l.contains(" · RAM tier 0.062 GiB")), "{}", srv.log.join("\n"));
+    let (one, other) = ("A tiny model reads the text and writes it back. ".repeat(8), "Something else altogether, and as long. ".repeat(10));
+    let (first, prompt, cached) = chat(&srv, &one);
+    assert!(prompt > 128 && cached == 0, "{cached} of {prompt} tokens");
+    let (_, _, shared) = chat(&srv, &other);
+    // All but the last token, which is always computed.
+    assert_eq!(chat(&srv, &one), (first, prompt, prompt - 1));
+    let page = srv.get("/metrics").1;
+    let tier = |name: &str| metric(&page, &format!("sparkplug_ram_tier_{name}")).unwrap_or_else(|| panic!("no {name} in\n{page}"));
+    assert_eq!((tier("budget_bytes"), tier("restores_total")), ((64 << 20) as f64, 1.0));
+    assert_eq!(tier("restored_tokens_total"), (prompt - 1 - shared) as f64, "beyond what the slot shared with the other one");
+    assert!(tier("saved_total") >= 2.0 && tier("used_bytes") > 0.0 && tier("used_bytes") <= tier("budget_bytes"));
+    assert!(!page.contains("ssd_prefix_cache"), "there is none");
+}
+
+/// A dense model has no GDP state. A prefix of it resumes at any position, also from the RAM tier; the
+/// SSD prefix cache does not know how, says so, and stays out of it.
+#[test]
+fn a_dense_model_resumes_from_the_ram_tier_and_leaves_the_ssd_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["--max-concurrency", "1", "--ram-tier", "64MiB", "--ssd-cache", s(dir.path())];
+    let srv = Server::try_start_on(&dense_fixture().artifact, &args).unwrap_or_else(|(c, l)| panic!("exit {c:?}:\n{l}"));
+    assert!(srv.log.iter().any(|l| l.contains("--ssd-cache: not used")), "{}", srv.log.join("\n"));
+    let (one, other) = ("A tiny model reads the text and writes it back. ".repeat(8), "Something else altogether, and as long. ".repeat(10));
+    let (first, prompt, cached) = chat(&srv, &one);
+    assert_eq!(cached, 0);
+    chat(&srv, &other);
+    assert_eq!(chat(&srv, &one), (first, prompt, prompt - 1));
+    let page = srv.get("/metrics").1;
+    assert_eq!(metric(&page, "sparkplug_ram_tier_restores_total"), Some(1.0), "{page}");
+    assert!(!page.contains("ssd_prefix_cache"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing is written");
+}
+
+#[test]
+fn a_ram_tier_too_small_for_one_restore_point_is_a_usage_error() {
+    let (code, log) = Server::try_start_on(&fixture().artifact, &["--ram-tier", "1KiB"]).err().expect("it started");
+    assert_eq!(code, Some(2), "{log}");
+    assert!(log.contains("--ram-tier: ") && log.contains("cannot hold one restore point"), "{log}");
+}
+
+/// `--k-policy`, `--step-costs`, `--host-drafter` and `--host-drafts` (ADR-003): who drafts, and how much,
+/// changes the steps of an answer and not the answer. `/v1/models` says whether there is one K.
+#[test]
+fn whoever_drafts_the_answer_is_the_same() {
+    let text = "one two three four five six seven eight nine ten ".repeat(6);
+    let ask = |srv: &Server, more: Value| {
+        let mut q = json!({"max_tokens": 120, "messages": [{"role": "user", "content": text}]});
+        q.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let mut message = chat_with(srv, q).0;
+        // The id of a tool call is drawn for each answer.
+        message.get_mut("tool_calls").and_then(Value::as_array_mut).into_iter().flatten().for_each(|call| call["id"] = Value::Null);
+        message
+    };
+    let mut answers = vec![];
+    for (flags, stated) in [
+        (&["--k-policy", "fixed"][..], json!(2)),
+        (&[], json!("auto")),
+        (&["--mtp-k", "0"], json!(0)),
+        (&["--host-drafter", "hybrid", "--step-costs", "row=0.1"], json!("auto")),
+        (&["--host-drafter", "hybrid", "--host-drafts", "3", "--k-policy", "fixed", "--mtp-k", "1"], json!(1)),
+    ] {
+        let srv = Server::start(flags);
+        let models: Value = serde_json::from_str(&srv.get("/v1/models").1).unwrap();
+        assert_eq!(models["data"][0]["x_sparkplug"]["mtp_k"], stated, "{flags:?}");
+        answers.push(ask(&srv, json!({"x_mtp_k": 0, "x_cache": "bypass"})));
+        answers.push(ask(&srv, json!({"x_cache": "bypass"})));
+        // By now the text is in the prefix cache, and a request that names its K has it.
+        answers.push(ask(&srv, json!({"x_mtp_k": 1})));
+    }
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:#?}");
+}
+
+/// `--ssd-cache` (ADR-008): what a server had in its prefix cache when it was stopped is there for
+/// the next one.
+#[test]
+fn a_conversation_resumes_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("prefixes");
+    let text = "A tiny model reads the text and writes it back. ".repeat(8);
+    let mut answers = vec![];
+    for start in 0..3 {
+        let mut srv = Server::start(&["--ssd-cache", s(&cache)]);
+        let opened = srv.log.iter().find(|l| l.contains("SSD prefix cache ")).unwrap_or_else(|| panic!("{}", srv.log.join("\n")));
+        assert_eq!(opened.contains("restore points 0,"), start == 0, "{opened}");
+        let (answer, prompt, cached) = chat(&srv, &text);
+        // The whole prompt but its last token, which is always computed: there is nothing to prefill.
+        assert_eq!(cached, if start == 0 { 0 } else { prompt - 1 }, "start {start}: of {prompt} tokens");
+        answers.push(answer);
+        let page = srv.get("/metrics").1;
+        let ssd = |name: &str| metric(&page, &format!("sparkplug_ssd_prefix_cache_{name}")).unwrap_or_else(|| panic!("no {name} in\n{page}"));
+        assert_eq!((ssd("restores_total"), ssd("restored_tokens_total")), ((start > 0) as u8 as f64, cached as f64));
+        assert_eq!((ssd("budget_bytes"), ssd("live_checkpoints") > 0.0, ssd("writes_disabled")), ((64u64 << 30) as f64, start > 0, 0.0));
+        // At once: the drain writes what is not on the drive yet.
+        srv.signal(SIGTERM);
+        assert_eq!(srv.wait(Duration::from_secs(60)), Some(0), "{}", srv.log.join("\n"));
+    }
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:#?}");
+}
+
+/// The operator asked for the SSD prefix cache: a server that cannot use the directory does not
+/// start without it.
+#[test]
+fn a_directory_that_cannot_be_used_fails_the_start_with_exit_code_6() {
+    let dir = tempfile::tempdir().unwrap();
+    let refused = |dir: &Path, why: &str| {
+        let (code, log) = Server::try_start_on(&fixture().artifact, &["--ssd-cache", s(dir)]).err().expect("it started");
+        assert_eq!(code, Some(6), "{log}");
+        assert!(log.contains(why) && log.contains(s(dir)), "{log}");
+    };
+    // Somebody's files.
+    let mine = dir.path().join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(mine.join("notes.txt"), "not a cache").unwrap();
+    refused(&mine, "not an SSD prefix cache directory");
+    assert_eq!(std::fs::read_dir(&mine).unwrap().count(), 1, "it is left as it was");
+    // The same model, served twice.
+    let cache = dir.path().join("prefixes");
+    let _first = Server::start(&["--ssd-cache", s(&cache)]);
+    refused(&cache, "SSD prefix cache is in use");
+}
+
+/// `run` leaves its prefix for the next `run`.
+#[test]
+fn a_run_resumes_from_the_run_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "A tiny model reads the text and writes it back. ".repeat(8);
+    let runs: Vec<Value> = (0..2)
+        .map(|_| {
+            let artifact = s(&fixture().artifact);
+            let o = run(&[
+                "run",
+                artifact,
+                "--max-context",
+                "1024",
+                "--ssd-cache",
+                s(dir.path()),
+                "--json",
+                "--max-tokens",
+                "24",
+                "--temperature",
+                "0",
+                "-p",
+                &text,
+            ]);
+            assert_eq!(code(&o), 0, "{}", stderr(&o));
+            serde_json::from_slice(&o.stdout).unwrap()
+        })
+        .collect();
+    let cached: Vec<_> = runs.iter().map(|r| r["usage"]["cached_tokens"].as_u64().unwrap()).collect();
+    assert!(cached[0] == 0 && cached[1] >= 128, "{cached:?}");
+    assert_eq!(runs[0]["token_ids"], runs[1]["token_ids"]);
 }

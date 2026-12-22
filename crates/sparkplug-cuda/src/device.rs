@@ -37,6 +37,8 @@ pub const HEAD_PART_CALLS: u32 = 16;
 fn serves_entries(call: &KernelCall<'_>) -> bool {
     match call {
         KernelCall::GdpDecode(_) => true,
+        KernelCall::DsaIndex(a) => a.row_sel == SPK_ROWS_ALL,
+        KernelCall::SmqaAttend(a) => a.row_sel == SPK_ROWS_ALL,
         // The Q2 screens of the main head and of the draft head; the full head runs per entry.
         KernelCall::HeadScreen(a) => a.ops & SPK_HEAD_FULL == 0,
         _ => false,
@@ -388,6 +390,14 @@ impl Device {
             "spk_rt_stream_read",
         )?;
         Ok(StreamRead { seconds, checksum })
+    }
+
+    /// CRC32C of `[dev, dev + bytes)` as a kernel reads it.
+    pub fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<u32, BackendError> {
+        let mut crc = 0u32;
+        // SAFETY: the caller guarantees the range is device-readable; the out pointer is valid.
+        self.check(unsafe { ffi::spk_rt_crc32c(self.rt, dev as *const c_void, bytes, &mut crc) }, "spk_rt_crc32c")?;
+        Ok(crc)
     }
 }
 

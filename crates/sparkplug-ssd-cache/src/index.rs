@@ -1,13 +1,18 @@
 //! The index: the radix tree of prefix nodes in RAM, its LRU order, and its two invariants.
 //!
+//! Its nodes lie on the grid, one stride apart. A node that lies between two grid positions is an
+//! *end*: a prompt ended there. It hangs from the last node on the grid before it, and nothing hangs
+//! from it.
+//!
 //! *Prefix-closed*: a node exists only if its parent does. *Checkpoint-terminated*: every leaf
 //! holds a GDP checkpoint (or is pinned by a transaction about to hang one below it), so every
 //! node has a restore point at or below it. Every operation here keeps both; the manifest is the
 //! durable form of this structure and replays into it.
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::format::{Kind, Loc};
+use crate::format::{strip_start, Kind, Loc};
 use crate::key::Key;
 
 /// Prefix keys are SHA-256 output: their first eight bytes are already a perfect hash.
@@ -52,14 +57,32 @@ pub(crate) struct Ckpt {
 pub(crate) struct Node {
     pub parent: Key,
     pub position: u64,
-    /// The KV strip of `[position − stride, position)`; `None` only at the root.
+    /// The KV strip of the positions since the parent's; `None` only at the root.
     pub kv: Option<Rec>,
     pub ckpt: Option<Ckpt>,
+    /// The nodes one stride further on.
     pub children: Vec<Key>,
+    /// The ends less than a stride further on, with their positions, the deepest first.
+    pub ends: Vec<(u64, Key)>,
     /// Restores and transactions that need this node to stay.
     pub pins: u32,
     /// A read of this node failed verification: no lookup returns it, the writer deletes it.
     pub quarantined: bool,
+}
+
+impl Node {
+    fn new(parent: Key, position: u64, kv: Option<Rec>) -> Node {
+        Node { parent, position, kv, ckpt: None, children: vec![], ends: vec![], pins: 0, quarantined: false }
+    }
+
+    fn is_leaf(&self) -> bool {
+        self.children.is_empty() && self.ends.is_empty()
+    }
+
+    /// Whether nothing needs this node: neither what hangs from it nor a GDP checkpoint nor a pin.
+    fn leads_nowhere(&self) -> bool {
+        self.is_leaf() && self.ckpt.is_none() && self.pins == 0
+    }
 }
 
 /// A record that left the index: what a `Del` names and what is punched afterwards.
@@ -84,6 +107,8 @@ pub(crate) struct Index {
     nodes: KeyMap<Node>,
     /// tick → node, for every node with a GDP checkpoint.
     lru: BTreeMap<u64, Key>,
+    /// How many GDP checkpoints there are at each position that has any.
+    positions: HashMap<u64, u32>,
     clock: u64,
     live_bytes: u64,
     strips: u64,
@@ -93,8 +118,8 @@ pub(crate) struct Index {
 impl Index {
     pub fn new(root: Key, stride: u64) -> Index {
         let mut nodes = KeyMap::default();
-        nodes.insert(root, Node { parent: root, position: 0, kv: None, ckpt: None, children: vec![], pins: 0, quarantined: false });
-        Index { root, stride, nodes, lru: BTreeMap::new(), clock: 0, live_bytes: 0, strips: 0, checkpoints: 0 }
+        nodes.insert(root, Node::new(root, 0, None));
+        Index { root, stride, nodes, lru: BTreeMap::new(), positions: HashMap::new(), clock: 0, live_bytes: 0, strips: 0, checkpoints: 0 }
     }
 
     pub fn root(&self) -> Key {
@@ -118,6 +143,11 @@ impl Index {
         self.checkpoints
     }
 
+    /// Whether any prefix of exactly `position` tokens can be resumed.
+    pub fn has_checkpoint_at(&self, position: u64) -> bool {
+        self.positions.contains_key(&position)
+    }
+
     /// Stored bytes of every live record.
     pub fn live_bytes(&self) -> u64 {
         self.live_bytes
@@ -133,6 +163,12 @@ impl Index {
         self.clock
     }
 
+    /// Makes room for this many more KV strips at once: a map that grows as it is filled moves all
+    /// it holds each time it doubles.
+    pub fn reserve(&mut self, strips: usize) {
+        self.nodes.reserve(strips);
+    }
+
     /// Every node but the root.
     pub fn nodes(&self) -> impl Iterator<Item = (&Key, &Node)> {
         self.nodes.iter().filter(|(k, _)| **k != self.root)
@@ -143,11 +179,21 @@ impl Index {
             return Err(InsertError::Exists);
         }
         let p = self.nodes.get_mut(&parent).ok_or(InsertError::NoParent)?;
-        if p.position + self.stride != position {
+        // An end is no parent: a strip starts on the grid.
+        if position == 0 || p.position != strip_start(position, self.stride) {
             return Err(InsertError::Position);
         }
-        p.children.push(key);
-        self.nodes.insert(key, Node { parent, position, kv: Some(rec), ckpt: None, children: vec![], pins: 0, quarantined: false });
+        if position % self.stride == 0 {
+            // Nearly every node has one child, and a vector starts with room for four.
+            if p.children.is_empty() {
+                p.children.reserve_exact(1);
+            }
+            p.children.push(key);
+        } else {
+            let at = p.ends.partition_point(|e| e.0 > position);
+            p.ends.insert(at, (position, key));
+        }
+        self.nodes.insert(key, Node::new(parent, position, Some(rec)));
         self.live_bytes += rec.loc.stored_bytes;
         self.strips += 1;
         Ok(())
@@ -164,6 +210,7 @@ impl Index {
         // Ticks are unique: a replayed tick that is already taken moves to a fresh one.
         let tick = if tick == 0 || self.lru.contains_key(&tick) { self.clock + 1 } else { tick };
         n.ckpt = Some(Ckpt { rec, tick });
+        *self.positions.entry(n.position).or_default() += 1;
         self.lru.insert(tick, key);
         self.clock = self.clock.max(tick);
         self.live_bytes += rec.loc.stored_bytes;
@@ -200,7 +247,7 @@ impl Index {
         match self.nodes.get_mut(key) {
             Some(n) => {
                 n.pins = n.pins.saturating_sub(1);
-                *key != root && n.pins == 0 && n.children.is_empty() && n.ckpt.is_none()
+                *key != root && n.leads_nowhere()
             }
             None => false,
         }
@@ -227,25 +274,36 @@ impl Index {
     /// Removes `key`, then its ancestors, while each is a leaf with no GDP checkpoint and no pin.
     pub fn prune_from(&mut self, mut key: Key, out: &mut Vec<Removed>) {
         while key != self.root {
-            match self.nodes.get(&key) {
-                Some(n) if n.children.is_empty() && n.ckpt.is_none() && n.pins == 0 => {}
-                _ => return,
+            if !self.nodes.get(&key).is_some_and(Node::leads_nowhere) {
+                return;
             }
             let n = self.nodes.remove(&key).unwrap();
             let rec = n.kv.expect("every node but the root has a KV strip");
             out.push(Removed { kind: Kind::Kv, key, loc: rec.loc });
             self.live_bytes -= rec.loc.stored_bytes;
             self.strips -= 1;
-            if let Some(p) = self.nodes.get_mut(&n.parent) {
-                p.children.retain(|c| *c != key);
-            }
+            self.unlink(&n.parent, &key);
             key = n.parent;
         }
     }
 
+    /// Takes a node that was removed off the list of the one it hung from.
+    fn unlink(&mut self, parent: &Key, key: &Key) {
+        if let Some(p) = self.nodes.get_mut(parent) {
+            p.children.retain(|c| c != key);
+            p.ends.retain(|e| e.1 != *key);
+        }
+    }
+
     fn take_ckpt(&mut self, key: &Key, out: &mut Vec<Removed>) -> bool {
-        let Some(c) = self.nodes.get_mut(key).and_then(|n| n.ckpt.take()) else { return false };
+        let Some((c, position)) = self.nodes.get_mut(key).and_then(|n| Some((n.ckpt.take()?, n.position))) else { return false };
         self.lru.remove(&c.tick);
+        if let Entry::Occupied(mut here) = self.positions.entry(position) {
+            *here.get_mut() -= 1;
+            if *here.get() == 0 {
+                here.remove();
+            }
+        }
         self.live_bytes -= c.rec.loc.stored_bytes;
         self.checkpoints -= 1;
         out.push(Removed { kind: Kind::Checkpoint, key: *key, loc: c.rec.loc });
@@ -265,10 +323,17 @@ impl Index {
     /// Removes `key` and everything below it, whatever pins it, then whatever above it that no
     /// longer leads to a GDP checkpoint.
     pub fn remove_subtree(&mut self, key: &Key, out: &mut Vec<Removed>) -> bool {
-        if *key == self.root || !self.nodes.contains_key(key) {
-            return false;
+        let Some(parent) = self.cut(key, out) else { return false };
+        self.prune_from(parent, out);
+        true
+    }
+
+    /// Removes `key` and everything below it, and nothing above it. Returns the node it hung from.
+    fn cut(&mut self, key: &Key, out: &mut Vec<Removed>) -> Option<Key> {
+        if *key == self.root {
+            return None;
         }
-        let parent = self.nodes[key].parent;
+        let parent = self.nodes.get(key)?.parent;
         let mut stack = vec![*key];
         while let Some(k) = stack.pop() {
             self.take_ckpt(&k, out);
@@ -279,27 +344,30 @@ impl Index {
                 self.strips -= 1;
             }
             stack.extend(n.children);
+            stack.extend(n.ends.into_iter().map(|e| e.1));
         }
-        if let Some(p) = self.nodes.get_mut(&parent) {
-            p.children.retain(|c| c != key);
-        }
-        self.prune_from(parent, out);
-        true
+        self.unlink(&parent, key);
+        Some(parent)
     }
 
     /// Removes the record a replayed `Del` names, if the index still holds exactly that record.
+    ///
+    /// A KV strip takes what hangs below it, but nothing above it. The writer left the nodes above
+    /// alone if an open transaction pinned one of them, and a later frame then hangs records from
+    /// it; the replay cannot know. Every strip the writer did prune has a `Del` of its own, and
+    /// [`Index::prune_unanchored`] removes what leads nowhere once every frame is replayed.
     pub fn remove_exact(&mut self, kind: Kind, key: &Key, loc: &Loc, out: &mut Vec<Removed>) -> bool {
         let Some(n) = self.nodes.get(key) else { return false };
         match kind {
             Kind::Checkpoint if n.ckpt.is_some_and(|c| c.rec.loc == *loc) => self.take_ckpt(key, out),
-            Kind::Kv if n.kv.is_some_and(|r| r.loc == *loc) => self.remove_subtree(key, out),
+            Kind::Kv if n.kv.is_some_and(|r| r.loc == *loc) => self.cut(key, out).is_some(),
             _ => false,
         }
     }
 
     /// Restores checkpoint-termination after a replay: removes every leaf without a GDP checkpoint.
     pub fn prune_unanchored(&mut self, out: &mut Vec<Removed>) {
-        let leaves: Vec<Key> = self.nodes.iter().filter(|(k, n)| **k != self.root && n.children.is_empty() && n.ckpt.is_none()).map(|(k, _)| *k).collect();
+        let leaves: Vec<Key> = self.nodes.iter().filter(|(k, n)| **k != self.root && n.is_leaf() && n.ckpt.is_none()).map(|(k, _)| *k).collect();
         for k in leaves {
             self.prune_from(k, out);
         }
@@ -308,6 +376,7 @@ impl Index {
     /// Both tree invariants and every counter, from scratch (tests, and a debug check after a replay).
     pub fn check(&self) -> Result<(), String> {
         let (mut bytes, mut strips, mut ckpts) = (0u64, 0u64, 0u64);
+        let mut positions: HashMap<u64, u32> = HashMap::new();
         for (k, n) in &self.nodes {
             if *k == self.root {
                 if n.kv.is_some() || n.ckpt.is_some() || n.position != 0 {
@@ -315,31 +384,43 @@ impl Index {
                 }
             } else {
                 let p = self.nodes.get(&n.parent).ok_or_else(|| format!("{k:?} has no parent: not prefix-closed"))?;
-                if p.position + self.stride != n.position {
+                if n.position == 0 || p.position != strip_start(n.position, self.stride) {
                     return Err(format!("{k:?} at {} hangs below a node at {}", n.position, p.position));
                 }
-                if p.children.iter().filter(|c| *c == k).count() != 1 {
+                let listed = if n.position % self.stride == 0 {
+                    p.children.iter().filter(|c| *c == k).count()
+                } else {
+                    p.ends.iter().filter(|e| **e == (n.position, *k)).count()
+                };
+                if listed != 1 {
                     return Err(format!("{k:?} is not listed once by its parent"));
                 }
                 let rec = n.kv.ok_or_else(|| format!("{k:?} has no KV strip"))?;
                 bytes += rec.loc.stored_bytes;
                 strips += 1;
-                if n.children.is_empty() && n.ckpt.is_none() && n.pins == 0 {
+                if n.leads_nowhere() {
                     return Err(format!("leaf {k:?} at {} has no GDP checkpoint: not checkpoint-terminated", n.position));
                 }
             }
-            for c in &n.children {
+            for c in n.children.iter().chain(n.ends.iter().map(|e| &e.1)) {
                 if self.nodes.get(c).map(|x| x.parent) != Some(*k) {
                     return Err(format!("{k:?} lists a child that is not its child"));
                 }
             }
+            if !n.ends.is_sorted_by_key(|e| std::cmp::Reverse(e.0)) {
+                return Err(format!("the ends below {k:?} are not in order"));
+            }
             if let Some(c) = n.ckpt {
                 bytes += c.rec.loc.stored_bytes;
                 ckpts += 1;
+                *positions.entry(n.position).or_default() += 1;
                 if self.lru.get(&c.tick) != Some(k) {
                     return Err(format!("{k:?} is missing from the LRU order at tick {}", c.tick));
                 }
             }
+        }
+        if positions != self.positions {
+            return Err("the positions of the GDP checkpoints drifted".into());
         }
         if (bytes, strips, ckpts) != (self.live_bytes, self.strips, self.checkpoints) || self.lru.len() as u64 != ckpts {
             return Err(format!(
@@ -395,6 +476,70 @@ mod tests {
         assert_eq!(ix.set_ckpt(key(9), rec(9, 10), 50), Err(InsertError::NoNode));
         assert_eq!(ix.set_ckpt(key(3), rec(9, 10), 50), Err(InsertError::Exists));
         assert_eq!(ix.set_ckpt(key(0), rec(9, 10), 50), Err(InsertError::NoNode), "the root holds nothing");
+        ix.check().unwrap();
+    }
+
+    #[test]
+    fn an_end_hangs_from_the_grid_position_before_it_and_nothing_hangs_from_an_end() {
+        let mut ix = tree();
+        // Below node 2, at 128: ends at 130, 191 and, of another prompt, 130 again. Below the root: 7.
+        for (k, parent, at) in [(10, 2, 130), (11, 2, 191), (12, 2, 130), (13, 0, 7)] {
+            ix.insert_kv(key(k), key(parent), at, rec(k as u64, 10)).unwrap();
+            let tick = ix.next_tick();
+            ix.set_ckpt(key(k), rec(20 + k as u64, 100), tick).unwrap();
+        }
+        ix.check().unwrap();
+        let ends: Vec<u64> = ix.get(&key(2)).unwrap().ends.iter().map(|e| e.0).collect();
+        assert_eq!(ends, [191, 130, 130], "the deepest first");
+        assert_eq!((ix.strips(), ix.checkpoints()), (9, 6));
+
+        // One position too far, on the wrong side of the grid position, below another end, nowhere.
+        assert_eq!(ix.insert_kv(key(14), key(1), 129, rec(9, 10)), Err(InsertError::Position));
+        assert_eq!(ix.insert_kv(key(14), key(2), 127, rec(9, 10)), Err(InsertError::Position));
+        assert_eq!(ix.insert_kv(key(14), key(10), 131, rec(9, 10)), Err(InsertError::Position));
+        assert_eq!(ix.insert_kv(key(14), key(11), 192, rec(9, 10)), Err(InsertError::Position));
+        assert_eq!(ix.insert_kv(key(14), key(0), 0, rec(9, 10)), Err(InsertError::Position));
+        ix.check().unwrap();
+
+        // An end goes with its GDP checkpoint. The path stays for what else hangs from it.
+        let mut out = vec![];
+        assert!(ix.remove_ckpt(&key(10), &mut out));
+        assert_eq!(out.iter().map(|r| (r.kind, r.key)).collect::<Vec<_>>(), [(Kind::Checkpoint, key(10)), (Kind::Kv, key(10))]);
+        assert_eq!(ix.get(&key(2)).unwrap().ends.len(), 2);
+        ix.check().unwrap();
+        // The two conversations below node 2 end. What is left leads to the two ends, and then to one.
+        for k in [3, 5, 11] {
+            assert!(ix.remove_ckpt(&key(k), &mut out));
+            ix.check().unwrap();
+        }
+        assert!(ix.get(&key(2)).is_some_and(|n| n.children.is_empty()) && ix.get(&key(12)).is_some());
+        // The last end takes the path with it; the one below the root needs none.
+        assert!(ix.remove_ckpt(&key(12), &mut out));
+        assert_eq!((ix.strips(), ix.checkpoints()), (1, 1));
+        ix.check().unwrap();
+        assert!(ix.remove_ckpt(&key(13), &mut out));
+        assert_eq!((ix.strips(), ix.checkpoints(), ix.live_bytes()), (0, 0, 0));
+        ix.check().unwrap();
+    }
+
+    #[test]
+    fn a_subtree_goes_with_the_ends_below_it() {
+        let mut ix = tree();
+        for (k, parent, at) in [(10, 2, 130), (11, 5, 300)] {
+            ix.insert_kv(key(k), key(parent), at, rec(k as u64, 10)).unwrap();
+            let tick = ix.next_tick();
+            ix.set_ckpt(key(k), rec(20 + k as u64, 100), tick).unwrap();
+        }
+        let mut out = vec![];
+        assert!(ix.remove_subtree(&key(4), &mut out));
+        assert!(ix.get(&key(11)).is_none() && ix.get(&key(10)).is_some());
+        ix.check().unwrap();
+        // Without its checkpoint, an end is as good as absent after a replay.
+        let loc = ix.get(&key(10)).unwrap().ckpt.unwrap().rec.loc;
+        assert!(ix.remove_exact(Kind::Checkpoint, &key(10), &loc, &mut out));
+        assert!(ix.check().is_err());
+        ix.prune_unanchored(&mut out);
+        assert!(ix.get(&key(10)).is_none() && ix.get(&key(3)).is_some());
         ix.check().unwrap();
     }
 
@@ -494,6 +639,36 @@ mod tests {
         assert!(ix.get(&key(3)).is_some());
         let kv = ix.get(&key(3)).unwrap().kv.unwrap().loc;
         assert!(ix.remove_exact(Kind::Kv, &key(3), &kv, &mut out));
+        ix.check().unwrap();
+    }
+
+    #[test]
+    fn a_replayed_del_leaves_what_is_above_it_for_the_puts_that_follow() {
+        // The writer evicted both GDP checkpoints while a transaction held node 2, and then hung
+        // node 6 from it.
+        let mut ix = tree();
+        let mut out = vec![];
+        let ckpt = |ix: &Index, k: u8| ix.get(&key(k)).unwrap().ckpt.unwrap().rec.loc;
+        let kv = |ix: &Index, k: u8| ix.get(&key(k)).unwrap().kv.unwrap().loc;
+        for k in [3, 5] {
+            let loc = ckpt(&ix, k);
+            assert!(ix.remove_exact(Kind::Checkpoint, &key(k), &loc, &mut out));
+        }
+        for k in [3, 5, 4] {
+            let loc = kv(&ix, k);
+            assert!(ix.remove_exact(Kind::Kv, &key(k), &loc, &mut out));
+        }
+        assert!(ix.get(&key(2)).is_some() && ix.get(&key(1)).is_some(), "the replay does not know what was held");
+        ix.insert_kv(key(6), key(2), 192, rec(8, 10)).unwrap();
+        ix.set_ckpt(key(6), rec(9, 100), 9).unwrap();
+        ix.check().unwrap();
+        // Frames may name a parent before its children: whatever hangs below it goes with it.
+        let loc = kv(&ix, 2);
+        assert!(ix.remove_exact(Kind::Kv, &key(2), &loc, &mut out));
+        assert!(ix.get(&key(6)).is_none() && ix.get(&key(1)).is_some());
+        // What leads nowhere once every frame is replayed goes then.
+        ix.prune_unanchored(&mut out);
+        assert_eq!((ix.strips(), ix.checkpoints(), ix.live_bytes()), (0, 0, 0));
         ix.check().unwrap();
     }
 

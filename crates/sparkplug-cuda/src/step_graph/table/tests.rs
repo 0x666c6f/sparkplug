@@ -231,10 +231,10 @@ fn start_up_captures_the_policys_graphs_default_first() {
     let mut r = rig(mtp(8), 4, Toy::perfect);
     r.graphs.startup(&mut r.be, &r.toy).unwrap();
     let keys = r.graphs.keys();
-    assert_eq!(keys.len(), 6);
+    assert_eq!(keys.len(), 7);
     assert!(keys.iter().all(|k| matches!(r.graphs.state(k), Some(GraphState::Captured(_)))));
     assert_eq!(r.graphs.state(&r.graphs.policy().default_key()), Some(&GraphState::Captured(GraphId(0))), "the default graph is captured first");
-    assert_eq!(r.graphs.stats(), GraphStats { captured: 6, ..Default::default() });
+    assert_eq!(r.graphs.stats(), GraphStats { captured: 7, ..Default::default() });
     assert!(r.graphs.take_warnings().is_empty());
     assert_eq!(r.be.executed(), 0, "capturing runs nothing");
     // A batched graph is begin, the program of each entry, end; the fast path only ends.
@@ -243,13 +243,13 @@ fn start_up_captures_the_policys_graphs_default_first() {
         r.be.graph(*id).unwrap().iter().map(|l| l.name()).collect::<Vec<_>>()
     };
     assert_eq!(
-        names(&r, &GraphKey::batched(4, 0, 0, HeadMode::Screen)),
-        ["spk_sg_begin", "K01", "K03", "K14", "K01", "K03", "K14", "K01", "K03", "K14", "K01", "K03", "K14", "spk_sg_end"]
+        names(&r, &GraphKey::batched(4, 1, 1, HeadMode::Screen)),
+        [&["spk_sg_begin"][..], &["K01", "K03", "K14", "K01", "K13", "K13"].repeat(4), &["spk_sg_end"]].concat()
     );
     assert_eq!(names(&r, &GraphKey::fast(2, 1, HeadMode::Screen)), ["K01", "K03", "K14", "K01", "K13", "K13", "K01", "K13", "K13", "spk_sg_end"]);
     // Starting up twice captures nothing twice.
     r.graphs.startup(&mut r.be, &r.toy).unwrap();
-    assert_eq!(r.graphs.stats().captured, 6);
+    assert_eq!(r.graphs.stats().captured, 7);
 }
 
 #[test]
@@ -367,9 +367,10 @@ fn a_batch_pads_to_the_next_graph_size_and_padding_leaves_no_trace() {
     for (s, start) in [1, 6, 11].into_iter().enumerate() {
         assert_eq!(out[s][..12], stream(start, 12)[..], "slot {s}");
     }
-    // Three slots ran the B = 4 graph, K = 0: one token per slot and step, one record each.
-    let key = GraphKey::batched(4, 0, 0, HeadMode::Screen);
-    assert_eq!((r.graphs.stats().replays, r.control.read_seq()), (12, 36));
+    // Three slots ran the B = 4 graph, K = 2: one token each in the first step, three in the four
+    // after it, and one record per slot and step.
+    let key = GraphKey::batched(4, 2, 2, HeadMode::Screen);
+    assert_eq!((r.graphs.stats().replays, r.control.read_seq()), (5, 15));
     assert!(matches!(r.graphs.state(&key), Some(GraphState::Captured(_))));
     // The padding entry ran on a copy of entry 0's records and was dropped: the batch's fourth
     // block was never written.
@@ -405,8 +406,9 @@ fn more_than_eight_slots_run_as_two_launches() {
     for (s, &start) in starts.iter().enumerate() {
         assert_eq!(out[s][..6], stream(start, 6)[..], "slot {s}");
     }
-    // 6 steps × (the B = 8 graph, then the B = 4 graph on the last three slots).
-    assert_eq!((r.graphs.stats().replays, r.control.read_seq()), (12, 66));
+    // One draft each: 1 + 2 + 2 + 2 tokens in 4 steps × (the B = 8 graph, then the B = 4 graph on
+    // the last three slots).
+    assert_eq!((r.graphs.stats().replays, r.control.read_seq()), (8, 44));
     assert_eq!(r.control.read_batch(&mut r.be).unwrap().flags, 0);
 }
 

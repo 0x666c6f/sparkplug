@@ -1,6 +1,6 @@
 //! What the bytes of each tensor format mean (WEIGHT_FORMAT.md §6): the decoders the reference
 //! backend computes with. The converter's packers (in `sparkplug-format`) are tested against them.
-use crate::numerics::{bf16_to_f32, e2m1_to_f32, e4m3_to_f32, e8m0_to_f32, f16_to_f32, round_f16};
+use crate::numerics::{bf16_to_f32, e2m1_to_f32, e4m3_to_f32, e8m0_to_f32, f16_to_f32, f32_slice, round_f16};
 
 pub const ALIGN_TILE: u64 = 128;
 
@@ -156,7 +156,11 @@ pub const fn w25_pos(i: usize) -> (usize, u32) {
     (2 * (i / 8) + (i % 2), (2 * ((i / 2) % 4)) as u32)
 }
 
-/// Geometry of one routed-expert record: `W1[n_mid, k_lat]`, `W2[k_lat, n_mid]`.
+/// Rows, and columns, that share a scale in an `FP8B128` record.
+pub const FP8_BLOCK: usize = 128;
+
+/// Geometry of one routed-expert record: `W1[n_mid, k_lat]`, `W2[k_lat, n_mid]`. A SwiGLU expert
+/// (`FP8B128`) has two matrices of `W1`'s shape, the gate and the up projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertGeom {
     pub n_mid: usize,
@@ -182,6 +186,17 @@ impl ExpertGeom {
         let w2 = k * n / 2;
         let s2 = k * (n / 32);
         ([0, w1, w1 + s1, w1 + s1 + w2], w1 + s1 + w2 + s2)
+    }
+
+    /// `[W1 codes | S1 | W2 codes | S2]` offsets and record size for `FP8B128`. `W1` is the gate, then
+    /// the up projection, and so is `S1`. Every plane starts at a multiple of 128 bytes.
+    pub fn fp8_sub_offsets(&self) -> ([u64; 4], u64) {
+        let (n, k) = (self.n_mid as u64, self.k_lat as u64);
+        let scales = n.div_ceil(FP8_BLOCK as u64) * k.div_ceil(FP8_BLOCK as u64) * 4;
+        let s1 = up(2 * n * k, ALIGN_TILE);
+        let w2 = up(s1 + 2 * scales, ALIGN_TILE);
+        let s2 = up(w2 + k * n, ALIGN_TILE);
+        ([0, s1, w2, s2], s2 + scales)
     }
 }
 
@@ -237,6 +252,35 @@ pub fn mxfp4_expert_decode(record: &[u8], g: ExpertGeom) -> (Vec<f32>, Vec<f32>)
     let w1 = mxfp4_matrix_decode(&record[so[0]..so[1]], &record[so[1]..so[2]], g.n_mid, g.k_lat);
     let w2 = mxfp4_matrix_decode(&record[so[2]..so[3]], &record[so[3]..size as usize], g.k_lat, g.n_mid);
     (w1, w2)
+}
+
+/// Decodes one matrix `[rows, cols]` of E4M3 codes, row-major, with an FP32 scale per block of
+/// 128 × 128. The blocks at the right and the bottom edge may be smaller.
+pub fn fp8_matrix_decode(codes: &[u8], scales: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    let (across, scales) = (cols.div_ceil(FP8_BLOCK), f32_slice(scales));
+    codes[..rows * cols].iter().enumerate().map(|(i, &c)| e4m3_to_f32(c) * scales[i / cols / FP8_BLOCK * across + i % cols / FP8_BLOCK]).collect()
+}
+
+/// Decodes one FP8B128 expert record into `(W1 [2 · n_mid, k_lat], W2 [k_lat, n_mid])`. The gate and
+/// the up projection have scales of their own, so a block never holds rows of both.
+pub fn fp8_expert_decode(record: &[u8], g: ExpertGeom) -> (Vec<f32>, Vec<f32>) {
+    let (so, size) = g.fp8_sub_offsets();
+    assert!(record.len() as u64 >= size);
+    let (n, k, so) = (g.n_mid, g.k_lat, so.map(|v| v as usize));
+    let scales = n.div_ceil(FP8_BLOCK) * k.div_ceil(FP8_BLOCK) * 4;
+    let half = |i: usize| fp8_matrix_decode(&record[i * n * k..], &record[so[1] + i * scales..][..scales], n, k);
+    let w1 = [half(0), half(1)].concat();
+    (w1, fp8_matrix_decode(&record[so[2]..], &record[so[3]..][..scales], k, n))
+}
+
+/// Where the rows of a q or k head go when only the first `rotary` of its `dim` elements turn: stored
+/// row `j` is element `order[j]`. The model turns element `i` with `i + rotary / 2`; a kernel turns
+/// `j` with `j + dim / 2`. In this order the two are one rotation, with frequencies of zero for the
+/// elements that have no position, and with all of them turning it is the order they have.
+pub fn partial_rotation_order(dim: usize, rotary: usize) -> Vec<usize> {
+    assert!(dim % 2 == 0 && rotary % 2 == 0 && rotary <= dim, "{rotary} of {dim} elements turn");
+    let (turning, still) = (rotary / 2, rotary + (dim - rotary) / 2);
+    (0..turning).chain(rotary..still).chain(turning..rotary).chain(still..dim).collect()
 }
 
 /// Lane/slot → (row, column) of the first code of a Q2 word; the second code is at column + 16.
@@ -415,6 +459,49 @@ mod tests {
         let g = ExpertGeom { n_mid: 4096, k_lat: 768 };
         assert_eq!(g.w25_sub_offsets(), ([0, 786_432, 884_736, 1_671_168], 1_769_472));
         assert_eq!(g.mxfp4_sub_offsets(), ([0, 1_572_864, 1_671_168, 3_244_032], 3_342_336));
+        // Qwen4-35B-A3B's.
+        let g = ExpertGeom { n_mid: 512, k_lat: 2048 };
+        assert_eq!(g.fp8_sub_offsets(), ([0, 2_097_152, 2_097_664, 3_146_240], 3_146_496));
+    }
+
+    /// An expert of 130 × 200, so that no side is a whole number of blocks: a code of 1.0 everywhere
+    /// makes every weight the scale of its block.
+    #[test]
+    fn a_weight_of_an_fp8_expert_has_the_scale_of_its_block_and_its_matrix() {
+        let g = ExpertGeom { n_mid: 130, k_lat: 200 };
+        let (so, size) = g.fp8_sub_offsets();
+        assert_eq!((so, size), ([0, 52_096, 52_224, 78_336], 78_352));
+        let mut record = vec![0u8; size as usize];
+        record[..2 * 130 * 200].fill(0x38);
+        record[so[2] as usize..][..200 * 130].fill(0x38);
+        let put = |record: &mut Vec<u8>, at: u64, v: &[f32]| {
+            v.iter().enumerate().for_each(|(i, x)| record[at as usize + 4 * i..][..4].copy_from_slice(&x.to_le_bytes()))
+        };
+        // Two blocks down and two across, of the gate, the up projection and the down projection.
+        put(&mut record, so[1], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        put(&mut record, so[3], &[9.0, 10.0, 11.0, 12.0]);
+        let (w1, w2) = fp8_expert_decode(&record, g);
+        let at = |r: usize, c: usize| w1[r * 200 + c];
+        assert_eq!([at(0, 0), at(127, 127), at(127, 128), at(128, 127), at(129, 199)], [1.0, 1.0, 2.0, 3.0, 4.0]);
+        assert_eq!([at(130, 0), at(257, 128), at(258, 0), at(259, 199)], [5.0, 6.0, 7.0, 8.0]);
+        assert_eq!([w2[0], w2[128], w2[128 * 130], w2[199 * 130 + 129]], [9.0, 10.0, 11.0, 12.0]);
+        assert_eq!((w1.len(), w2.len()), (2 * 130 * 200, 200 * 130));
+    }
+
+    #[test]
+    fn partial_rotations_as_documented() {
+        // Eight elements of which four turn: 0 with 2 and 1 with 3 in the model, `j` with `j + 4` here.
+        assert_eq!(partial_rotation_order(8, 4), [0, 1, 4, 5, 2, 3, 6, 7]);
+        assert_eq!(partial_rotation_order(6, 6), [0, 1, 2, 3, 4, 5]);
+        for (dim, rotary) in [(256, 64), (128, 64), (16, 8), (4, 0)] {
+            let order = partial_rotation_order(dim, rotary);
+            assert_eq!((0..dim).filter(|i| order.contains(i)).count(), dim);
+            for j in 0..dim / 2 {
+                let (a, b) = (order[j], order[j + dim / 2]);
+                assert_eq!(a < rotary, b < rotary, "element {a} is stored to turn with {b}");
+                assert!(a >= rotary || b == a + rotary / 2, "{a} turns with {b}");
+            }
+        }
     }
 
     #[test]

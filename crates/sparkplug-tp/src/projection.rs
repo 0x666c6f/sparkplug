@@ -1,5 +1,6 @@
-//! The step-time model behind the figures of ADR-009: the roofline of SPEC.md §4 with the
-//! streamed bytes of one rank and the cost of the exchanges added.
+//! The step-time model behind the first figures of ADR-009: the roofline of SPEC.md §4 with the
+//! streamed bytes of one rank and the cost of the exchanges added. The ADR's tables come from
+//! [`crate::overlap`] and [`crate::measured`] today; this is the arithmetic to check them with.
 //!
 //! `TP = 1 step = (split + duplicated) ÷ bandwidth + launches × 2.5 µs`
 //! `TP = 2 step = (split ÷ 2 + duplicated) ÷ bandwidth + launches × 2.5 µs + exchanges`
@@ -206,9 +207,9 @@ mod tests {
         close(c8_k0().tp2_mb(), 2_934.3, 0.2, "MB per rank at c8, K = 0");
     }
 
-    /// The projection table of ADR-009, row by row.
+    /// The projection table of ADR-009 as first written, row by row.
     #[test]
-    fn the_projections_of_adr_009() {
+    fn the_first_projections_of_adr_009() {
         // (step, bandwidth, TP = 1 ms, TP = 1 tok/s, exchange ms, TP = 2 ms, TP = 2 tok/s, ratio)
         let rows = [
             (c1_k2(), PRACTICAL_GB_S, 19.31, 111.0, 1.32, 12.18, 175.9, 1.585),
@@ -250,10 +251,16 @@ mod tests {
         close(2.054e3 / k2.tp2_ms(PRACTICAL_GB_S, &LINK), 168.6, 0.06, "live acceptance");
         // The leader alone with both rank views after a fault.
         close(k2.both_views_ms(PRACTICAL_GB_S), 20.41, 0.006, "both views on one rank");
-        // M1 as built (M1_NOTES.md §3): 19.2 ms per K = 0 step, 12.7 ms of it streaming at the bound.
+        // M1 as built (M1_NOTES.md §3): 16.4 ms per K = 0 step, 12.7 ms of it streaming at the bound
+        // (V2_IDEAS.md §3.1).
         let k0 = c1_k0();
-        let as_built = as_built_tp2_ms(&k0, 19.2, 12.7, &LINK);
-        close(as_built, 14.32, 0.006, "as built, TP = 2");
-        close(1e3 / as_built, 69.8, 0.06, "as built, TP = 2 tok/s");
+        let as_built = as_built_tp2_ms(&k0, 16.4, 12.7, &LINK);
+        close(as_built, 11.52, 0.006, "as built, TP = 2");
+        close(1e3 / as_built, 86.8, 0.06, "as built, TP = 2 tok/s");
+        close(16.4 / as_built, 1.42, 0.006, "as built, TP = 2 over TP = 1");
+        // The first ADR-009's row: the 19.2 ms step from before M1's performance pass.
+        let adr_009 = as_built_tp2_ms(&k0, 19.2, 12.7, &LINK);
+        close(adr_009, 14.32, 0.006, "the first ADR-009's row, TP = 2");
+        close(1e3 / adr_009, 69.8, 0.06, "the first ADR-009's row, TP = 2 tok/s");
     }
 }

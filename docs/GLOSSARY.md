@@ -284,6 +284,10 @@ The module behind `sparkplug convert` that turns a checkpoint (plus a W25 expert
 The module that owns one loaded artifact, its state and the GPU, and turns a generation request into a stream of tokens.
 _Avoid_: runtime, model runner, executor, worker
 
+**Runtime profile**:
+The execution path an engine runs over its artifact: `moe` (router and routed-expert kernels in the step; a row reads only the experts it routes to) or `dense` (neither). Resolved once when the engine opens — `auto` follows the tensor table — fixed for the engine's life, and a label on every number it reports. Not a recipe: a recipe is how weights are stored.
+_Avoid_: profile (alone), mode (that is the mode tag), execution mode, path
+
 **Request**:
 One call to generate: a token prompt, sampling parameters and limits.
 
@@ -299,10 +303,10 @@ One trunk pass during decode over a window, followed by head, sampling, verifica
 _Avoid_: iteration, forward, tick
 
 **Tick**:
-One round of the engine thread in which every active request advances by one unit — a prefill pass or a decode step; the decode steps of a tick form one batch.
+One round of the engine thread: one prefill pass for one request that still has prompt to read, or for a few that have little, then a decode step for every decoding request — together they form one batch.
 
 **Batch**:
-The decoding slots of one tick, B of them, run by the step graph captured for the next size in {1, 2, 4, 8}; MTP runs only at B ≤ 2.
+The decoding slots of one tick that share a step program, B of them (at most 8), run by the step graph captured for that B; K = 2 up to B = 3, K = 1 above.
 _Avoid_: batch (for the rows of one slot's window)
 
 **B = 1 fast path**:
@@ -316,7 +320,7 @@ _Avoid_: batch element, sequence
 The rows of one decode step: the last emitted token followed by the K draft tokens.
 
 **K**:
-The number of draft tokens per step (0, 1 or 2; default 2).
+The number of draft tokens per step (0 to 7; default 2).
 _Avoid_: MTP depth (the checkpoint's `depth` field means something else), speculative length
 
 **Draft**:
@@ -406,37 +410,41 @@ A saved copy of every GDP mixer's GDP state at one position.
 _Avoid_: snapshot, mamba checkpoint, state block
 
 **Checkpoint grid**:
-The positions at which a GDP checkpoint may exist: multiples of 64 tokens.
+The multiples of 64 tokens. A GDP checkpoint lies on it, or directly before the last token of a prompt.
 
 **Anchor**:
 A GDP checkpoint kept at a coarse fixed interval so that deep rewinds stay cheap.
 
 **Turn checkpoint**:
-The GDP checkpoint at the last grid position at or before the end of a prompt or of a response.
+The GDP checkpoint at the last grid position at or before the end of a prompt or of a response, before the last token of a prompt, or where a prompt leaves the closest cached history.
 
 **Prefix cache**:
-The set of slots kept after their requests finish so that a later request sharing a token prefix can resume instead of recompute.
+What is kept of finished requests so that a later request sharing a token prefix can resume instead of recompute: their slots, and where they are on, the RAM tier and the SSD prefix cache.
 _Avoid_: KV cache, session cache, context cache
 
 **Prefix hit**:
 A request whose prompt shares a non-empty token prefix with a slot.
 
 **Restore point**:
-The grid position a prefix hit resumes from: the latest GDP checkpoint not beyond the shared prefix.
+A position a prefix can be resumed from, because a GDP checkpoint of it is kept. A prefix hit resumes from the latest one not beyond the shared prefix.
 
 **Tail recompute**:
 The tokens between the restore point and the end of the prompt, which must be prefilled again.
+
+**RAM tier**:
+The part of the prefix cache in RAM that keeps what slots lose when they are reused or rewound: KV strips, each once for all the conversations that share it, and GDP checkpoints, within a byte budget.
+_Avoid_: host tier, L2 cache, swap space, KV offload
 
 **SSD prefix cache**:
 The persistent part of the prefix cache: prefix nodes kept on SSD so that a token prefix can be resumed after the process restarts.
 _Avoid_: disk cache, SSD cache, L2 cache, persistent KV cache
 
 **Prefix node**:
-The saved state of one checkpoint-grid position of one token prefix: its KV strip and, where the position is a restore point, its GDP checkpoint.
+The saved state of one position of one token prefix, on the checkpoint grid or directly before the last token of a prompt: its KV strip and, where the position is a restore point, its GDP checkpoint.
 _Avoid_: cache entry, page, tree node
 
 **KV strip**:
-The KV rows and indexer keys of the 64 positions between two consecutive checkpoint-grid positions, for every DSA mixer and the MTP drafter.
+The KV rows and indexer keys of the 64 positions between two consecutive checkpoint-grid positions, for every DSA mixer and the MTP drafter; fewer than 64 where a prompt ends between the two.
 _Avoid_: KV block (a block is a model block), KV page, chunk
 
 **Prefix key**:
@@ -518,6 +526,9 @@ A number read from a file or instrument on Spark A; always followed by its sourc
 **`[ESTIMATE]`**:
 A projection derived from measured numbers; always followed by its derivation.
 
+**`[ROOFLINE]`**:
+An upper bound, not a projection: streamed bytes ÷ a stated bandwidth, with no launch cost, no exchange cost and no step residual ([ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md)).
+
 **`[ASSUMPTION]`**:
 A fact relied upon but read from no source and not yet measured.
 
@@ -551,8 +562,16 @@ A place in a step where the ranks combine their halves: an all-reduce of FP32 pa
 _Avoid_: sync point, barrier
 
 **Exchange window**:
-The page-locked host memory of a rank that holds the receive area and the flag of every exchange point, registered once with the network adapter and once with CUDA.
+The page-locked host memory of a rank that holds both banks of every exchange point, registered once with the network adapter and once with CUDA.
 _Avoid_: shared buffer
+
+**Bank**:
+One of the two sets of send area, receive area and flag that an exchange point uses in turn, so that a message is read before its place is written again.
+_Avoid_: buffer (alone), slot
+
+**Rank-root order**:
+The summation order in which every sum that a rank view cuts is formed as (rank 0's part) + (rank 1's part). TP = 2 always adds this way; a TP = 1 run that does so too has the same bits.
+_Avoid_: tree reduction
 
 **One-shot all-reduce**:
 An all-reduce in which every rank writes its partial sum to every peer in one round and all ranks add in rank order.
@@ -577,4 +596,5 @@ _Avoid_: bit width, precision
 - "segment" alone is banned: a range of an artifact is a **section**; a file of the SSD prefix cache is a **log segment**.
 - "stream" alone means a CUDA stream in runtime text and a residual stream in model text; qualify it wherever both appear.
 - "sequence" alone is a sequence of tokens; the unit of a trellis code is a **trellis sequence**, and its bits are a **bit stream**.
-- "depth" is never used for K: `params.json` has `mtp.depth = 3` while the baseline and sparkplug run K = 2.
+- "depth" is never used for K: `params.json` has `mtp.depth = 3` while the baseline and sparkplug run K = 2. A window that is not a chain is described by its longest path K and its node count N.
+- "profile" alone is banned: say **runtime profile** (`--profile`, the `moe` or `dense` path), **kernel profile** (`--profile-kernels`, `bench --suite kernels`: time per kernel family) or **recipe** (the formats of the weights).

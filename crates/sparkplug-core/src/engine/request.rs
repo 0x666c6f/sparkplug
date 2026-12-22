@@ -5,34 +5,50 @@ use std::time::Duration;
 
 use smallvec::SmallVec;
 
+use super::constraint::Constraint;
 use crate::error::EngineError;
 use crate::ids::{RequestId, TokenId};
 use crate::sampler::SamplingParams;
 use crate::state::CachePolicy;
-use crate::telemetry::{CacheOutcome, Mode, Quantiles};
+use crate::telemetry::{CacheOutcome, Mode, Quantiles, TraceContext};
 
 /// A fully rendered token prompt and how to continue it.
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {
     /// BOS included.
     pub prompt: Vec<TokenId>,
+    /// The answer the request expects, or a text it will repeat in large parts, such as the file it edits;
+    /// empty if there is none. It is for the host drafter (`HostDrafter::predict`), so it changes how many
+    /// tokens a step emits, never which.
+    pub prediction: Vec<TokenId>,
     pub max_new_tokens: u32,
     pub sampling: SamplingParams,
     pub stop_token_ids: SmallVec<[TokenId; 4]>,
-    /// `None` → `EngineConfig::default_k`. Bounded by the architecture's K and the batch policy;
-    /// a backend whose kernels do not run the drafter's program runs every request at K = 0.
+    /// The K of every step, as far as the architecture's goes and as many slots share a program
+    /// (`EngineConfig::full_k_batch`). `None` leaves it to the engine (`EngineConfig::k_policy`), up to
+    /// `EngineConfig::default_k`. A backend whose kernels do not run the drafter's program runs every
+    /// request at K = 0.
+    ///
+    /// It bounds the drafts the host writes as well (`EngineConfig::host_drafts`): at 0 there are none of
+    /// any kind. For `None` their windows are as long as they can be, or as pays.
     pub k: Option<u8>,
     /// Top-N logprobs per emitted token; forces the host sampler.
     pub logprobs: Option<u8>,
     pub cache: CachePolicy,
     /// Do not stop at the architecture's EOS (fixed-budget benchmarks; `stop_token_ids` still apply).
     pub ignore_eos: bool,
+    /// What the text may be, for structured output. It ends with a stop token, where the constraint
+    /// allows one, so `ignore_eos` does not go with it.
+    pub constraint: Option<Box<dyn Constraint>>,
+    /// The caller's span, which the exported trace of this request continues (ADR-007).
+    pub trace: Option<TraceContext>,
 }
 
 impl GenerateRequest {
     pub fn greedy(prompt: Vec<TokenId>, max_new_tokens: u32) -> Self {
         GenerateRequest {
             prompt,
+            prediction: vec![],
             max_new_tokens,
             sampling: SamplingParams::greedy(),
             stop_token_ids: SmallVec::new(),
@@ -40,6 +56,8 @@ impl GenerateRequest {
             logprobs: None,
             cache: CachePolicy::UseAndStore,
             ignore_eos: false,
+            constraint: None,
+            trace: None,
         }
     }
 }
@@ -92,7 +110,8 @@ pub enum Event {
     },
     /// One per step.
     Tokens {
-        ids: SmallVec<[TokenId; 4]>,
+        /// Up to the 8 rows of a window, inline.
+        ids: SmallVec<[TokenId; 8]>,
         logprobs: Option<Vec<TokenLogprobs>>,
     },
     Finished {

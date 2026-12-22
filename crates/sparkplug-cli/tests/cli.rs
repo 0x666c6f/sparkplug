@@ -3,13 +3,21 @@
 //! drain and faults in `lifecycle.rs`.
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::Stdio;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::FromRawFd;
+use std::path::Path;
+use std::process::{Child, Output, Stdio};
+use std::ptr::null_mut;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
 
-use common::{bin, code, fixture, http_get, run, s, stdout};
+use common::{bin, code, dense_fixture, fixture, http_get, http_post, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact, Server};
 use serde_json::Value;
-use sparkplug_core::ids::RecipeId;
-use sparkplug_format::fixture;
+use sparkplug_core::ids::{RecipeId, TokenId};
+use sparkplug_core::Tokenizer;
+use sparkplug_format::{fixture, MemStore, Tekken};
+use sparkplug_models::qwen4;
 
 #[test]
 fn version_names_the_features_and_the_abi() {
@@ -21,6 +29,57 @@ fn version_names_the_features_and_the_abi() {
     assert!(v.contains(cuda) && v.contains("abi 1"), "{v}");
 }
 
+#[path = "../build.rs"]
+#[allow(dead_code)]
+mod build_script;
+
+/// `--version` and the reports name the commit of the build, so cargo has to run the build script
+/// again after every commit: one of the files it watches must change, in a clone, in a worktree
+/// and with packed refs, and each must exist (a missing one would rebuild the binary every time).
+#[test]
+fn a_commit_always_changes_a_file_the_build_script_watches() {
+    use std::path::{Path, PathBuf};
+    let git = |dir: &Path, args: &[&str]| {
+        let identity = ["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false"];
+        let o = std::process::Command::new("git").current_dir(dir).args(identity).args(args).output().expect("git");
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    let read = |files: &[PathBuf]| -> Vec<Vec<u8>> { files.iter().map(|f| std::fs::read(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()))).collect() };
+    let commit_shows = |dir: &Path, state: &str| {
+        let files = build_script::commit_files(dir);
+        let before = read(&files);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "next"]);
+        assert_ne!(before, read(&files), "{state}: no watched file tells of the commit: {files:?}");
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, tree) = (tmp.path().join("repo"), tmp.path().join("tree"));
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    assert!(build_script::commit_files(&repo).iter().all(|f| f.is_file()), "a repository without a commit");
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    commit_shows(&repo, "a clone");
+    git(&repo, &["worktree", "add", "-q", "-b", "feat/side", tree.to_str().unwrap()]);
+    commit_shows(&tree, "a worktree");
+    git(&repo, &["pack-refs", "--all"]);
+    commit_shows(&repo, "a clone with packed refs");
+    git(&repo, &["pack-refs", "--all"]);
+    commit_shows(&tree, "a worktree with packed refs");
+    git(&tree, &["checkout", "-q", "--detach"]);
+    commit_shows(&tree, "a detached HEAD");
+    // A repository without reflogs: the branch itself is watched.
+    let bare_log = tmp.path().join("no-log");
+    std::fs::create_dir(&bare_log).unwrap();
+    git(&bare_log, &["init", "-q"]);
+    git(&bare_log, &["config", "core.logAllRefUpdates", "false"]);
+    git(&bare_log, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    commit_shows(&bare_log, "a repository without reflogs");
+    // Sources git cannot read a commit of: nothing to watch, and nothing that fails.
+    let unreadable = tmp.path().join("unreadable");
+    std::fs::create_dir(&unreadable).unwrap();
+    std::fs::write(unreadable.join(".git"), "not a repository").unwrap();
+    assert_eq!(build_script::commit_files(&unreadable), Vec::<PathBuf>::new());
+}
+
 #[test]
 fn usage_errors_exit_2() {
     assert_eq!(code(&run(&["convert", "--no-such-flag"])), 2);
@@ -29,7 +88,7 @@ fn usage_errors_exit_2() {
     let f = fixture();
     assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "out.bin"])), 2, "output must end in .splug");
     assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "x.splug", "--recipe", "fp64"])), 2);
-    assert_eq!(code(&run(&["run", s(&f.artifact), "-p", "x", "--config", "sparkplug.toml"])), 2);
+
     // The serve flags of the M3 contract are checked before the artifact is opened.
     for bad in [
         &["--anchor-interval", "100"][..],
@@ -42,6 +101,74 @@ fn usage_errors_exit_2() {
         args.extend_from_slice(bad);
         assert_eq!(code(&run(&args)), 2, "{bad:?}");
     }
+}
+
+/// API_AND_CLI.md §2: a configuration that would come up and then answer every request with an error is
+/// refused, before the artifact is read. Here there is none, which is the next thing to be said.
+#[test]
+fn serve_refuses_what_could_not_work_before_it_reads_the_artifact() {
+    let serve = |env: &[(&str, &str)], flags: &[&str]| {
+        let o = bin().args(["serve", "/nonexistent.splug"]).args(flags).envs(env.iter().copied()).output().unwrap();
+        (code(&o), stderr(&o))
+    };
+    let port_0 = ("SPARKPLUG_PORT", "0");
+    let (exit, said) = serve(&[port_0, ("SPARKPLUG_API_KEY", "s3cret")], &[]);
+    assert!(exit == 6 && said.contains("/nonexistent.splug"), "{exit}: {said}");
+    for (variable, value, flag) in [
+        ("SPARKPLUG_API_KEY", "", "--api-key"),
+        ("SPARKPLUG_API_KEY", "s3cret\r", "--api-key"),
+        ("SPARKPLUG_API_KEY", " s3cret", "--api-key"),
+        ("SPARKPLUG_API_KEY", "s3cr\u{e9}t", "--api-key"),
+        ("SPARKPLUG_SERVED_MODEL_NAME", "", "--served-model-name"),
+        ("SPARKPLUG_SERVED_MODEL_NAME", "nemochonk-nano spark", "--served-model-name"),
+        ("SPARKPLUG_DEFAULT_TEMPERATURE", "5", "--default-temperature"),
+        ("SPARKPLUG_DEFAULT_TEMPERATURE", "nan", "--default-temperature"),
+        ("SPARKPLUG_DEFAULT_TOP_P", "7", "--default-top-p"),
+        ("SPARKPLUG_DEFAULT_MIN_P", "1", "--default-min-p"),
+        ("SPARKPLUG_MAX_BODY_BYTES", "32", "--max-body-bytes"),
+        ("SPARKPLUG_HOST", "", "--host"),
+        ("SPARKPLUG_QUEUE_CAPACITY", "0", "--queue-capacity"),
+        ("SPARKPLUG_QUEUE_CAPACITY", "18446744073709551615", "--queue-capacity"),
+        ("SPARKPLUG_MAX_CONTEXT", "10", "--max-context"),
+        ("SPARKPLUG_SHUTDOWN_GRACE", "18446744073709551615", "--shutdown-grace"),
+    ] {
+        let (exit, said) = serve(&[port_0, (variable, value)], &[]);
+        assert!(exit == 2 && said.contains(flag), "{variable}={value:?}, exit {exit}: {said}");
+        assert!(!said.contains("s3cr"), "the key is in the log: {said}");
+    }
+    // What only the system knows is asked early too: the port, the address, the trace file.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    for (flags, says) in [
+        (&["--port", &port][..], format!("bind 127.0.0.1:{port}: ")),
+        (&["--port", "0", "--host", "192.0.2.1"], "bind 192.0.2.1:0: ".into()),
+        (&["--port", "0", "--trace-out", "/nonexistent/trace.jsonl"], "--trace-out /nonexistent/trace.jsonl: ".into()),
+    ] {
+        let (exit, said) = serve(&[], flags);
+        assert!(exit == 6 && said.contains(&says), "{flags:?}, exit {exit}: {said}");
+    }
+}
+
+/// While the model is read the port is taken, and whoever connects is refused at once: a socket that
+/// already listened would let them wait. The artifact is a pipe here, so the server waits for it as
+/// long as it is told to.
+#[test]
+fn nobody_gets_through_to_a_server_that_is_not_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("slow.splug");
+    let path = std::ffi::CString::new(s(&pipe)).unwrap();
+    // SAFETY: the path is a string that lives until the call returns.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let server = bin().args(["serve", s(&pipe), "--port", &addr.port().to_string()]).stderr(Stdio::piped()).spawn().unwrap();
+    // Opens once the server opens the other end, so the server is at its artifact.
+    let artifact = std::fs::File::options().write(true).open(&pipe).unwrap();
+    assert_eq!(std::net::TcpStream::connect(addr).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    assert_eq!(other.bind(addr).unwrap_err().kind(), std::io::ErrorKind::AddrInUse, "the port is the server's already");
+    drop(artifact);
+    let o = server.wait_with_output().unwrap();
+    assert!(code(&o) == 3 && stderr(&o).contains("shorter than a .splug header"), "{}", stderr(&o));
 }
 
 #[test]
@@ -140,6 +267,51 @@ fn a_checkpoint_that_differs_from_its_params_exits_7() {
     assert_eq!(code(&o), 7, "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// `--force` replaces an artifact once the new one has verified (P2-15 of the W4 review): it used to
+/// rename first. Every way of not getting there leaves the old file, and no temporary one.
+#[test]
+fn convert_force_replaces_an_artifact_only_by_one_that_verified() {
+    use sparkplug_format::convert::safetensors::Checkpoint;
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt = |name: &str, seed| fixture::dense::write_checkpoint(&dir.path().join(name), seed, fixture::dense::Variant::NATIVE).unwrap();
+    let (first, second, poisoned) = (ckpt("a", 7), ckpt("b", 8), ckpt("c", 9));
+    {
+        let ck = Checkpoint::open(&poisoned).unwrap();
+        let e = ck.entry("output.weight").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&ck.shards[e.shard].path).unwrap();
+        f.write_all_at(&0x7FC0u16.to_le_bytes(), e.start).unwrap();
+    }
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let target = out.join("model.splug");
+    let convert = |ck: &std::path::Path, flags: &[&str]| {
+        let mut args = vec!["convert", "--from-safetensors", s(ck), "-o", s(&target), "--reproducible", "--threads", "2"];
+        args.extend_from_slice(flags);
+        run(&args)
+    };
+    let o = convert(&first, &[]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let old = std::fs::read(&target).unwrap();
+    for (ck, flags, exit, why) in [
+        (&second, &[][..], 6, "use --force to overwrite"),
+        (&second, &["--force", "--no-verify"], 6, "only an artifact that has verified replaces it"),
+        (&poisoned, &["--force"], 7, "output.weight[0, 0] is NaN"),
+    ] {
+        let o = convert(ck, flags);
+        assert_eq!(code(&o), exit, "{flags:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains(why), "{flags:?}: {}", stderr(&o));
+        assert!(std::fs::read(&target).unwrap() == old, "{flags:?} changed the output");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "{flags:?} left a file behind");
+    }
+    let o = convert(&second, &["--force"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("verified:"), "{}", stdout(&o));
+    assert!(std::fs::read(&target).unwrap() != old);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    assert_eq!(code(&run(&["convert", "--verify", s(&target), "--from-safetensors", s(&second)])), 0);
+}
+
 #[test]
 fn run_generates_greedily_and_reports_json() {
     let f = fixture();
@@ -176,6 +348,166 @@ fn run_reads_the_prompt_from_stdin() {
     .unwrap();
     let from_stdin: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(from_stdin["token_ids"], from_flag["token_ids"]);
+}
+
+/// `run -i` with these messages on stdin.
+fn chat(args: &[&str], messages: &str) -> Output {
+    let mut c = bin();
+    c.args(["run", "-i", s(&fixture().artifact), "--temperature", "0", "--stats"]).args(args);
+    let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(messages.as_bytes()).unwrap();
+    c.wait_with_output().unwrap()
+}
+
+/// `(prompt, cached, generated)` tokens of every `--stats` line.
+fn token_counts(stats: &str) -> Vec<(u32, u32, u32)> {
+    let before = |line: &str, what: &str| line.split(what).next().unwrap().rsplit([' ', '(']).next().unwrap().parse().unwrap();
+    stats.lines().filter(|l| l.contains(" prompt tokens (")).map(|l| (before(l, " prompt tokens"), before(l, " cached"), before(l, " generated"))).collect()
+}
+
+#[test]
+fn a_chat_keeps_the_conversation_and_resumes_it_from_the_prefix_cache() {
+    const FIRST: &str = "Describe the bandwidth roofline of this machine in two sentences, please.";
+    let max = ["--max-tokens", "12"];
+    let o = chat(&max, &format!("{FIRST}\nAnd the latency?\n\"\"\"\nOne more\nquestion.\"\"\"\n/reset\n{FIRST}\n/exit\nnobody reads this\n"));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let counts = token_counts(&stderr(&o));
+    let [(p1, 0, g1), (p2, c2, g2), (p3, c3, _), (p4, c4, g4)] = counts[..] else { panic!("four answers, the first from an empty cache: {counts:?}") };
+    // Every prompt holds the one before it and its answer, and computes at most a checkpoint's distance of that again.
+    assert!(p2 > p1 + g1 && p3 > p2 + g2, "{counts:?}");
+    assert!(c2 + 64 >= p1 + g1 && c3 + 64 >= p2 + g2 && c3 >= 64, "{counts:?}");
+    // After /reset the first question is the first question.
+    assert_eq!((p4, c4, g4), (p1, p1 - 1, g1), "{counts:?}");
+    let out = stdout(&o);
+    let one = run(&[&["run", s(&fixture().artifact), "-p", FIRST, "--temperature", "0"], &max[..]].concat());
+    assert_eq!(code(&one), 0, "{}", stderr(&one));
+    let first = stdout(&one);
+    assert!(out.starts_with(&first) && out.ends_with(&first) && out.len() > 2 * first.len(), "{out:?} should begin and end with {first:?}");
+
+    // The message of --prompt comes first, and stdin goes on from there.
+    let o = chat(&[&["-p", FIRST], &max[..]].concat(), "And the latency?\n");
+    assert_eq!(token_counts(&stderr(&o)), counts[..2]);
+}
+
+/// `--ssd-cache`: a chat leaves what it has read for the next one, as a one-shot run does.
+#[test]
+fn a_chat_resumes_from_the_chat_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "A tiny model reads the text and writes it back. ".repeat(8);
+    let cached = [(); 2].map(|()| {
+        let o = chat(&["--max-context", "1024", "--max-tokens", "24", "--ssd-cache", s(dir.path())], &text);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        token_counts(&stderr(&o))[0].1
+    });
+    assert!(cached[0] == 0 && cached[1] >= 128, "{cached:?}");
+}
+
+/// Without --max-tokens an answer has what the context leaves; a conversation that has filled it takes
+/// no more messages.
+#[test]
+fn a_chat_ends_when_the_context_is_full() {
+    let o = chat(&["--max-context", "64"], "hello\nand again\n");
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    let (err, counts) = (stderr(&o), token_counts(&stderr(&o)));
+    assert!(counts.len() == 1 && counts[0].0 + counts[0].2 == 64, "{err}");
+    assert!(err.contains("(cut after ") && err.contains(": the context is full)"), "{err}");
+    assert!(err.contains("tokens long, and the context holds 64"), "{err}");
+}
+
+/// `run -i` with a person at the terminal, who is the test. The terminal is stdin alone, and a Ctrl-C is
+/// the signal that the terminal of a foreground job would send.
+struct Person {
+    chat: Child,
+    keyboard: File,
+    stdout: Receiver<String>,
+    stderr: Receiver<String>,
+    /// What came on stderr and was not asked for yet.
+    unread: String,
+}
+
+impl Person {
+    fn at_a_terminal(args: &[&str]) -> Person {
+        let (mut keyboard, mut stdin) = (0, 0);
+        // SAFETY: two places for descriptors, and null for everything `openpty` may be given beyond that.
+        let opened = unsafe { libc::openpty(&mut keyboard, &mut stdin, null_mut(), null_mut(), null_mut()) };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `openpty` succeeded, and nothing else owns the two descriptors.
+        let (keyboard, stdin) = unsafe { (File::from_raw_fd(keyboard), File::from_raw_fd(stdin)) };
+        let mut c = bin();
+        c.args(["run", "-i", s(&fixture().artifact), "--temperature", "0", "--stats"]).args(args);
+        let mut chat = c.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        fn texts(mut from: impl Read + Send + 'static) -> Receiver<String> {
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let mut b = [0; 4096];
+                while from.read(&mut b).is_ok_and(|n| n > 0 && tx.send(String::from_utf8_lossy(&b[..n]).into_owned()).is_ok()) {
+                    b.fill(0);
+                }
+            });
+            rx
+        }
+        let (stdout, stderr) = (texts(chat.stdout.take().unwrap()), texts(chat.stderr.take().unwrap()));
+        Person { chat, keyboard, stdout, stderr, unread: String::new() }
+    }
+
+    fn types(&mut self, keys: &str) {
+        self.keyboard.write_all(keys.as_bytes()).unwrap();
+    }
+
+    fn presses_ctrl_c(&self) {
+        // SAFETY: the process is our own child and not waited for yet.
+        assert_eq!(unsafe { libc::kill(self.chat.id() as libc::pid_t, libc::SIGINT) }, 0);
+    }
+
+    /// Waits for `what` on stderr, and returns what stood before it.
+    fn reads(&mut self, what: &str) -> String {
+        loop {
+            if let Some((before, after)) = self.unread.split_once(what) {
+                let (before, after) = (before.to_owned(), after.to_owned());
+                self.unread = after;
+                return before;
+            }
+            match self.stderr.recv_timeout(Duration::from_secs(60)) {
+                Ok(text) => self.unread += &text,
+                Err(e) => panic!("{e}: no {what:?} in {:?}", self.unread),
+            }
+        }
+    }
+}
+
+impl Drop for Person {
+    fn drop(&mut self) {
+        let _ = self.chat.kill();
+        let _ = self.chat.wait();
+    }
+}
+
+/// Ctrl-C ends the answer and not the program, and what there was of the answer is a part of the
+/// conversation.
+#[test]
+fn ctrl_c_stops_an_answer_and_twice_at_the_prompt_the_chat() {
+    let mut p = Person::at_a_terminal(&["--max-tokens", "1000"]);
+    p.reads("4096 tokens of context");
+    p.reads("> ");
+    // The answer to this has more than 1000 tokens: it is stopped at its first ones.
+    p.types("tell me more\n");
+    p.stdout.recv_timeout(Duration::from_secs(60)).expect("an answer");
+    p.presses_ctrl_c();
+    let first = token_counts(&(p.reads("finish cancelled") + "\n"));
+    p.reads("> ");
+    p.types("\"\"\"and\n");
+    p.reads("... ");
+    p.types("then\"\"\"\n");
+    // This one ends as it likes: what it answers to depends on when the first one was stopped.
+    let second = token_counts(&(p.reads(", finish ") + "\n"));
+    assert!(first[0].2 > 0 && second[0].0 > first[0].0 + first[0].2, "{first:?}, then {second:?}");
+
+    p.reads("> ");
+    p.presses_ctrl_c();
+    p.reads("Ctrl-C again leaves");
+    p.reads("> ");
+    p.presses_ctrl_c();
+    assert_eq!(p.chat.wait().unwrap().code(), Some(0));
 }
 
 #[test]
@@ -265,8 +597,9 @@ fn run_trace_out_writes_a_jsonl_flight_record() {
     assert_eq!(lines.iter().filter(|l| l["kind"] == "decode_step").count(), 3);
 }
 
-/// `--mtp-k` is the K a request runs at unless it asks otherwise: 2 by default, and at temperature
-/// 0 the tokens are those of K = 0 (G-X1), whatever the drafter proposed.
+/// `--mtp-k` is the K a request runs at unless it asks otherwise: 2 by default, and 7 at most, over a
+/// longer state ring. At temperature 0 the tokens are those of K = 0 (G-X1), whatever the drafter
+/// proposed.
 #[test]
 fn run_speculates_by_default_and_emits_the_tokens_of_k0() {
     let f = fixture();
@@ -279,13 +612,33 @@ fn run_speculates_by_default_and_emits_the_tokens_of_k0() {
         assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
         serde_json::from_slice::<Value>(&o.stdout).unwrap()
     };
-    let (default, exact, one) = (gen(None), gen(Some("0")), gen(Some("1")));
+    let (default, exact, one, seven) = (gen(None), gen(Some("0")), gen(Some("1")), gen(Some("7")));
     assert_eq!(default["timings"]["mode"], "speculative");
     assert_eq!(exact["timings"]["mode"], "lossless_k0");
     assert_eq!(exact["timings"]["mean_a"], 1.0);
     assert_eq!(default["token_ids"].as_array().unwrap().len(), 24);
     assert_eq!(default["token_ids"], exact["token_ids"]);
+    assert_eq!((&seven["token_ids"], &seven["timings"]["mode"]), (&exact["token_ids"], &default["timings"]["mode"]));
     assert_eq!(one["token_ids"], exact["token_ids"]);
+}
+
+/// A drafter trained behind a 3-tap fusion drafts worse without it and nothing in the output shows
+/// it, so opening such an artifact says so. The tokens are those of the plain drafter.
+#[test]
+fn a_three_tap_drafter_that_runs_without_its_fusion_is_announced() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let grafted = three_tap_artifact(dir.path());
+    let gen = |artifact: &std::path::Path| {
+        let o = run(&["run", s(artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "12", "--json"]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        (serde_json::from_slice::<Value>(&o.stdout).unwrap()["token_ids"].clone(), stderr(&o))
+    };
+    let ((plain_ids, plain_log), (ids, log)) = (gen(&f.artifact), gen(&grafted));
+    assert_eq!(ids, plain_ids);
+    assert_eq!(log.matches("3-tap").count(), 1, "said once: {log}");
+    assert!(log.contains("WARN") && log.contains("mtp.eagle3.fc_3tap"), "{log}");
+    assert!(!plain_log.contains("3-tap"), "{plain_log}");
 }
 
 #[test]
@@ -294,5 +647,277 @@ fn serve_validates_max_concurrency() {
     for bad in ["0", "17"] {
         let o = run(&["serve", s(&f.artifact), "--port", "0", "--max-concurrency", bad]);
         assert_eq!(code(&o), 2, "--max-concurrency {bad}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+/// `--profile` (ADR-011): `auto` follows the artifact, naming the same profile changes the label
+/// and no token, and the profile is on every output a number is read from.
+#[test]
+fn profile_auto_and_moe_run_the_fixture_and_label_the_output() {
+    let f = fixture();
+    let base = ["run", s(&f.artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "4", "--json"];
+    let o = run(&base);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let auto: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(auto["timings"]["runtime_profile"], "moe", "the fixture holds routed experts");
+
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("moe.jsonl");
+    let mut args = base.to_vec();
+    args.extend(["--profile", "moe", "--trace-out", s(&trace)]);
+    let o = run(&args);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let moe: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(moe["timings"]["runtime_profile"], "moe");
+    assert_eq!(moe["token_ids"], auto["token_ids"]);
+    let lines: Vec<Value> = std::fs::read_to_string(&trace).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[0]["type"], "meta");
+    assert_eq!((lines[0]["runtime_profile"].as_str(), lines[0]["runtime_profile_requested"].as_str()), (Some("moe"), Some("moe")));
+    let req = lines.iter().find(|l| l["type"] == "request").expect("a request record");
+    assert_eq!(req["runtime_profile"], "moe");
+
+    let stats = run(&["run", s(&f.artifact), "--raw", "-p", "hi", "--temperature", "0", "--max-tokens", "2", "--stats"]);
+    assert_eq!(code(&stats), 0, "{}", String::from_utf8_lossy(&stats.stderr));
+    assert!(String::from_utf8_lossy(&stats.stderr).contains("profile moe, mode lossless_k0"), "{}", String::from_utf8_lossy(&stats.stderr));
+}
+
+/// The dense profile has no router and no expert kernel: asking it of an artifact with routed
+/// experts is a usage error (exit code 2) on `run`, `serve` and `bench`, from the flag or the
+/// environment, and nothing is generated.
+#[test]
+fn profile_dense_is_a_usage_error_on_routed_experts() {
+    let f = fixture();
+    let o = run(&["run", s(&f.artifact), "--raw", "-p", "x", "--max-tokens", "1", "--profile", "dense"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(code(&o), 2, "{err}");
+    assert!(err.contains("--profile dense") && err.contains("routed experts") && err.contains("moe"), "{err}");
+    assert!(o.stdout.is_empty(), "{}", stdout(&o));
+    assert_eq!(code(&run(&["serve", s(&f.artifact), "--port", "0", "--profile", "dense"])), 2);
+    assert_eq!(code(&run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "2", "--warm-passes", "1", "--profile", "dense"])), 2);
+
+    // SPARKPLUG_PROFILE is the same setting; the flag wins over it (API_AND_CLI.md §1.1).
+    let short = ["run", s(&f.artifact), "--raw", "-p", "x", "--temperature", "0", "--max-tokens", "1"];
+    let from_env = bin().env("SPARKPLUG_PROFILE", "dense").args(short).output().unwrap();
+    assert_eq!(code(&from_env), 2, "{}", String::from_utf8_lossy(&from_env.stderr));
+    let flag_wins = bin().env("SPARKPLUG_PROFILE", "dense").args(short).args(["--profile", "auto"]).output().unwrap();
+    assert_eq!(code(&flag_wins), 0, "{}", String::from_utf8_lossy(&flag_wins.stderr));
+
+    // Not a profile: clap's own usage error, before any file is opened.
+    let o = run(&["run", "no-such-file.splug", "-p", "x", "--profile", "sparse"]);
+    assert_eq!(code(&o), 2);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("possible values: auto, moe, dense"), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn bench_decode_reports_the_runtime_profile() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("bench.json");
+    // `--mtp-k 0`: a bench speculates by default (K = 2), and this one pins the exact-decode headline.
+    let o = run(&[
+        "bench",
+        s(&f.artifact),
+        "--suite",
+        "decode",
+        "--mtp-k",
+        "0",
+        "--max-tokens",
+        "3",
+        "--warm-passes",
+        "1",
+        "--profile",
+        "moe",
+        "--report",
+        s(&report),
+    ]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let out = stdout(&o);
+    assert!(out.contains("backend reference") && out.contains(" · profile moe · mode lossless_k0 · "), "{out}");
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!((r["runtime_profile"].as_str(), r["runtime_profile_requested"].as_str()), (Some("moe"), Some("moe")));
+    let passes = r["passes"].as_array().unwrap();
+    assert_eq!(passes.len(), 2);
+    for p in passes {
+        assert_eq!(p["runtime_profile"], "moe");
+    }
+}
+
+#[test]
+fn serve_reports_the_runtime_profile_over_tcp() {
+    let f = fixture();
+    let mut child = bin().args(["serve", s(&f.artifact), "--port", "0", "--max-context", "1024", "--profile", "moe"]).stderr(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr = loop {
+        let l = lines.next().expect("serve exited before listening").unwrap();
+        if let Some(a) = l.strip_prefix("listening on ") {
+            break a.to_string();
+        }
+    };
+    let (mst, models) = http_get(&addr, "/v1/models");
+    let (pst, metrics) = http_get(&addr, "/metrics");
+    child.kill().unwrap();
+    let _ = child.wait();
+    assert_eq!((mst, pst), (200, 200));
+    assert!(models.contains("\"runtime_profile\":\"moe\"") && models.contains("\"runtime_profile_requested\":\"moe\""), "{models}");
+    assert!(metrics.contains("sparkplug_runtime_profile{runtime_profile=\"moe\",requested=\"moe\"} 1"), "{metrics}");
+}
+
+/// A dense GQA checkpoint converts with the default recipe (`auto` picks int4), in either layout,
+/// to the library's bytes and one payload; the hybrid's recipes are refused on it, and int4 on the
+/// hybrid.
+#[test]
+fn convert_picks_int4_for_a_dense_checkpoint_in_either_layout() {
+    use sparkplug_format::fixture::dense::{self as fx, Variant};
+    let f = dense_fixture();
+    assert!(f.convert_output.contains("verified:"), "{}", f.convert_output);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, lib) = fx::build_artifact(dir.path(), 7, Variant::NATIVE).unwrap();
+    assert_eq!(std::fs::read(&f.artifact).unwrap(), std::fs::read(&lib.output).unwrap());
+    let hf = fx::write_checkpoint(dir.path(), 7, Variant::HF).unwrap();
+    let out = dir.path().join("hf.splug");
+    let o = run(&["convert", "--from-safetensors", s(&hf), "-o", s(&out), "--reproducible"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let payload = |t: &str| t.lines().find(|l| l.starts_with("payload_blake3 ")).map(str::to_string);
+    assert_eq!(payload(&stdout(&o)), payload(&f.convert_output), "one model, one payload");
+    let inspect = stdout(&run(&["convert", "--inspect", s(&out)]));
+    assert!(inspect.contains("tiny_dense") && inspect.contains("int4"), "{inspect}");
+    let dry = run(&["convert", "--from-safetensors", s(&hf), "-o", s(&dir.path().join("never.splug")), "--dry-run"]);
+    assert_eq!(code(&dry), 0, "{}", stderr(&dry));
+    assert!(stdout(&dry).contains("recipe int4"), "{}", stdout(&dry));
+
+    let wrong = run(&["convert", "--from-safetensors", s(&f.checkpoint), "-o", s(&dir.path().join("w.splug")), "--recipe", "w25-int4-mxfp8"]);
+    assert_eq!(code(&wrong), 4, "{}", stderr(&wrong));
+    assert!(stderr(&wrong).contains("no routed experts"), "{}", stderr(&wrong));
+    let h = fixture();
+    let int4 = run(&["convert", "--from-safetensors", s(&h.paths.checkpoint), "-o", s(&dir.path().join("h.splug")), "--recipe", "int4"]);
+    assert_eq!(code(&int4), 4, "{}", stderr(&int4));
+    let unknown = run(&["convert", "--from-safetensors", s(&f.checkpoint), "-o", s(&dir.path().join("u.splug")), "--recipe", "fp64"]);
+    assert_eq!(code(&unknown), 2);
+    assert!(stderr(&unknown).contains("int4"), "{}", stderr(&unknown));
+}
+
+/// `--profile` on a dense artifact (ADR-011): `auto` resolves dense, `dense` is the same engine,
+/// `moe` is the control arm (a warning, the `moe` label, the same tokens). Router settings are a
+/// usage error wherever the dense program runs, and a device backend is refused (exit code 4):
+/// the dense attention kernels are the reference backend's alone so far.
+#[test]
+fn run_profiles_dense_auto_and_moe_on_the_dense_fixture() {
+    let f = dense_fixture();
+    let go = |extra: &[&str]| {
+        let mut a = vec!["run", s(&f.artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "8", "--json"];
+        a.extend_from_slice(extra);
+        run(&a)
+    };
+    let json = |o: &std::process::Output| -> Value {
+        assert_eq!(code(o), 0, "{}", stderr(o));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let auto = go(&[]);
+    assert!(!stderr(&auto).contains("CPU FP32 oracle"), "a test fixture runs on the reference backend quietly: {}", stderr(&auto));
+    let auto = json(&auto);
+    assert_eq!(auto["timings"]["runtime_profile"], "dense", "no block routes");
+    assert!(!auto["token_ids"].as_array().unwrap().is_empty());
+    let dense = json(&go(&["--profile", "dense"]));
+    assert_eq!((dense["timings"]["runtime_profile"].as_str(), &dense["token_ids"]), (Some("dense"), &auto["token_ids"]));
+    let moe_out = go(&["--profile", "moe"]);
+    assert!(stderr(&moe_out).contains("control arm"), "{}", stderr(&moe_out));
+    let moe = json(&moe_out);
+    assert_eq!((moe["timings"]["runtime_profile"].as_str(), &moe["token_ids"]), (Some("moe"), &auto["token_ids"]));
+    let stats = run(&["run", s(&f.artifact), "--raw", "-p", "hi", "--temperature", "0", "--max-tokens", "2", "--stats"]);
+    assert_eq!(code(&stats), 0, "{}", stderr(&stats));
+    assert!(stderr(&stats).contains("profile dense, mode lossless_k0"), "{}", stderr(&stats));
+
+    for extra in [&["--profile", "dense", "--router-min-k", "4"][..], &["--no-router-pruning"]] {
+        let o = go(extra);
+        assert_eq!(code(&o), 2, "{extra:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains("no router"), "{}", stderr(&o));
+    }
+    for backend in ["cuda", "shadow"] {
+        let o = go(&["--backend", backend]);
+        assert_eq!(code(&o), 4, "{backend}: {}", stderr(&o));
+        assert!(stderr(&o).contains("K15, K16") && stderr(&o).contains("--backend reference"), "{}", stderr(&o));
+    }
+}
+
+/// `serve` and `bench` on the dense fixture: the profile on `/v1/models`, `/metrics` and the
+/// bench report, and a chat completion over TCP.
+#[test]
+fn serve_and_bench_run_the_dense_fixture() {
+    let f = dense_fixture();
+    let srv = Server::try_start_on(&f.artifact, &[]).unwrap_or_else(|(code, log)| panic!("serve exited with {code:?}:\n{log}"));
+    let (mst, models) = srv.get("/v1/models");
+    let chat = r#"{"model":"nemochonk-nano","max_tokens":8,"temperature":0,"messages":[{"role":"user","content":"hello"}]}"#;
+    let (cst, reply) = http_post(&srv.addr, "/v1/chat/completions", chat);
+    let (pst, metrics) = srv.get("/metrics");
+    drop(srv);
+    assert_eq!((mst, cst, pst), (200, 200, 200), "{reply}");
+    assert!(models.contains("\"runtime_profile\":\"dense\"") && models.contains("\"runtime_profile_requested\":\"auto\""), "{models}");
+    let v: Value = serde_json::from_str(&reply).unwrap();
+    assert!(v["usage"]["completion_tokens"].as_u64().unwrap() >= 1, "{reply}");
+    assert!(metrics.contains("sparkplug_runtime_profile{runtime_profile=\"dense\",requested=\"auto\"} 1"), "{metrics}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("bench.json");
+    let o = run(&["bench", s(&f.artifact), "--suite", "decode", "--max-tokens", "3", "--warm-passes", "1", "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains(" · profile dense · mode lossless_k0 · "), "{}", stdout(&o));
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!((r["runtime_profile"].as_str(), r["runtime_profile_requested"].as_str()), (Some("dense"), Some("auto")));
+}
+
+/// Qwen4 MoE on the command line. Its FP8 release converts with the default recipe (`auto` picks fp8),
+/// and `run` gives the reference model's greedy tokens, on the reference backend alone: K17 and K18
+/// have no CUDA build, and a device backend is refused (exit code 4). So is what the program does not
+/// run: router pruning, and an artifact in int4-fp8.
+#[test]
+fn run_takes_qwen4_on_the_reference_backend_alone() {
+    let f = qwen4_fixture();
+    let inspect = stdout(&run(&["convert", "--inspect", s(&f.artifact)]));
+    assert!(inspect.contains("tiny_qwen4") && inspect.contains("fp8") && !inspect.contains("int4-fp8"), "{inspect}");
+    let text = "The quick brown fox";
+    let go = |artifact: &Path, extra: &[&str]| {
+        let mut a = vec!["run", s(artifact), "--raw", "-p", text, "--temperature", "0", "--max-tokens", "6", "--json"];
+        a.extend_from_slice(extra);
+        run(&a)
+    };
+
+    let store = MemStore::from_bytes(&std::fs::read(&f.artifact).unwrap()).unwrap();
+    let table = qwen4::Artifact::open(&store).unwrap();
+    let model = table.model().unwrap();
+    // The token that starts a text, then the text's.
+    let mut prompt: Vec<TokenId> = vec![fixture::qwen4::EOS];
+    Tekken::from_store(&store).unwrap().encode(text, &mut prompt);
+    let (mut st, mut streams) = (model.start(), vec![]);
+    for t in prompt {
+        streams = model.step(&mut st, t, &table).unwrap();
+    }
+    let mut want = vec![];
+    while want.len() < 6 {
+        let logits = model.logits(&streams);
+        let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap();
+        want.push(best as u64);
+        streams = model.step(&mut st, best as TokenId, &table).unwrap();
+    }
+    for extra in [&[][..], &["--backend", "reference"]] {
+        let o = go(&f.artifact, extra);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let got: Vec<u64> = v["token_ids"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap()).collect();
+        assert_eq!((got, v["timings"]["runtime_profile"].as_str()), (want.clone(), Some("moe")), "{extra:?}");
+    }
+
+    let int4 = f.dir.path().join("int4.splug");
+    let o = run(&["convert", "--from-safetensors", s(&f.checkpoint), "-o", s(&int4), "--recipe", "int4-fp8", "--threads", "2"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let refused = [
+        (&f.artifact, &["--backend", "cuda"][..], "K17, K18"),
+        (&f.artifact, &["--backend", "shadow"], "K17, K18"),
+        (&f.artifact, &["--router-min-k", "4"], "router pruning"),
+        (&int4, &[], "recipe fp8"),
+    ];
+    for (artifact, extra, why) in refused {
+        let o = go(artifact, extra);
+        assert_eq!(code(&o), 4, "{extra:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains(why), "{extra:?}: {}", stderr(&o));
     }
 }
