@@ -64,11 +64,12 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     let at = |what: &str| format!("{what} in {}", root.display());
     let mut report = OpenReport::default();
 
-    // The directory and its marker: a directory that holds anything else is never adopted.
+    // The directory and its marker: a directory that holds anything else is never adopted. The root
+    // of a freshly made ext filesystem is empty but for `lost+found`.
     vfs.create_dir_all(root).map_err(|e| SsdCacheError::io(at("creating the directory"), e))?;
     let listing = vfs.list(root).map_err(|e| SsdCacheError::io(at("listing"), e))?;
     if !listing.iter().any(|e| e.name == MARKER_FILE && !e.is_dir) {
-        if let Some(stranger) = listing.iter().find(|e| !(e.is_dir && is_namespace_dir(&e.name))) {
+        if let Some(stranger) = listing.iter().find(|e| !(e.is_dir && (is_namespace_dir(&e.name) || e.name == "lost+found"))) {
             return Err(SsdCacheError::NotACacheDir(format!(
                 "{} holds {:?} and has no {MARKER_FILE} marker; point --ssd-cache at an empty directory",
                 root.display(),

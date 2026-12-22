@@ -811,6 +811,10 @@ fn only_a_directory_that_is_ours_or_empty_is_used() {
     let err = rig.try_open(cfg(1 << 20)).err().unwrap();
     assert!(matches!(err, SsdCacheError::NotACacheDir(_)), "{err}");
     assert_eq!(rig.sim.list(&rig.root).unwrap().len(), 1);
+    // Nor is a file that only bears the name of the directory every fresh ext filesystem has.
+    rig.sim.rename(&stranger, &rig.root.join("lost+found")).unwrap();
+    assert!(matches!(rig.try_open(cfg(1 << 20)), Err(SsdCacheError::NotACacheDir(_))));
+    rig.sim.rename(&rig.root.join("lost+found"), &stranger).unwrap();
     // With the marker (a directory this code created, to which someone added a file) it opens.
     rig.sim.open(&rig.root.join(MARKER_FILE), crate::vfs::OpenOpts::CREATE).unwrap();
     let (cache, _) = rig.open(cfg(1 << 20));
@@ -823,6 +827,19 @@ fn only_a_directory_that_is_ours_or_empty_is_used() {
     // A budget that cannot hold one restore point is a configuration error, not a silent no-op.
     let err = rig.try_open(cfg(STRIP + CKPT - 1)).err().unwrap();
     assert!(matches!(err, SsdCacheError::Config(_)), "{err}");
+}
+
+#[test]
+fn the_root_of_a_fresh_ext4_volume_is_an_empty_directory() {
+    let rig = Rig::new();
+    let reserved = rig.root.join("lost+found");
+    rig.sim.create_dir_all(&reserved).unwrap();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    assert_eq!(spill(&cache, &path(1, 4), &[32]), 1);
+    drop(cache);
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!((report.checkpoints, restored(&cache, &path(1, 4))), (1, Some(32)));
+    assert!(rig.sim.list(&rig.root).unwrap().iter().any(|e| e.name == "lost+found" && e.is_dir));
 }
 
 #[test]
