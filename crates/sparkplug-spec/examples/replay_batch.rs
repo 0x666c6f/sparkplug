@@ -68,7 +68,8 @@ impl Planner {
         }
         let most = asks.iter().filter_map(|a| a.mtp).map(|m| m.most.min(depth)).max();
         let entries: Vec<_> = windows.into_iter().enumerate().map(|(ask, window)| Entry { ask, window }).collect();
-        for part in entries.chunks(c.config().max_entries) {
+        let deepest = entries.iter().map(|e| e.window.drafts).max().unwrap_or(0);
+        for part in entries.chunks(c.config().entries(deepest)) {
             plan.push(0, Packing::Uniform, most, part.iter().copied());
         }
         Ok(())
@@ -157,11 +158,9 @@ fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
             for packing in [Packing::Uniform, Packing::Ragged] {
                 let planner = Planner::Coordinated(packing);
                 let cfg = cfg(streams, planner, costs);
-                runs.extend([cfg, BatchConfig { max_window_rows: 4, ..cfg }, BatchConfig { max_entries: 16, ..cfg }].map(|cfg| Run {
-                    traffic: 0,
-                    planner,
-                    cfg,
-                }));
+                let windows = BatchConfig { max_window_rows: 4, ..cfg };
+                let (rows, entries) = (BatchConfig { max_rows: 128, ..cfg }, BatchConfig { max_entries: 16, ..cfg });
+                runs.extend([cfg, windows, rows, entries].map(|cfg| Run { traffic: 0, planner, cfg }));
             }
         }
     }
@@ -205,12 +204,12 @@ fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
         }
         table(
             &format!("What the backend's bounds are worth, on {name} [ESTIMATE]"),
-            &["", "packing", "8 entries, 8 rows", "8 entries, 4 rows", "16 entries, 8 rows"],
+            &["", "packing", "8 entries, 24 rows, windows of 8", "windows of 4", "any number of rows", "16 entries"],
         );
         for streams in [4, 8, 16] {
             for packing in ["uniform", "ragged"] {
-                let r = take(3);
-                println!("| c{streams} | {packing} | {:.1} | {:.1} | {:.1} |", r[0].tok_s(), r[1].tok_s(), r[2].tok_s());
+                let rates: Vec<String> = take(4).iter().map(|r| format!("{:.1}", r.tok_s())).collect();
+                println!("| c{streams} | {packing} | {} |", rates.join(" | "));
             }
         }
     }

@@ -142,16 +142,25 @@ pub struct BatchConfig {
     pub packing: Packing,
     /// Entries of a program, 1 to [`MAX_ENTRIES`]: the backend's `step_entries`.
     pub max_entries: usize,
+    /// Rows of a program, one window's at least: `SPK_STEP_ROWS` of the device's kernels.
+    pub max_rows: usize,
     /// Rows of one window, 1 to 8: the backend's `max_window_rows`.
     pub max_window_rows: usize,
     pub costs: BatchCosts,
 }
 
 impl BatchConfig {
-    /// Uniform programs of up to 8 entries with windows of up to 8 rows, on the reference step model.
+    /// Uniform programs of up to 8 entries and 24 rows, what the device takes on main, with windows of
+    /// up to 8 rows, on the reference step model.
     pub fn new(streams: usize) -> Self {
         let costs = BatchCosts::of(&StepModel::REFERENCE, Head::Screen);
-        BatchConfig { streams, packing: Packing::Uniform, max_entries: 8, max_window_rows: WINDOW_ROWS, costs }
+        let max_rows = BatchCosts::ROWS_PER_LAUNCH as usize;
+        BatchConfig { streams, packing: Packing::Uniform, max_entries: 8, max_rows, max_window_rows: WINDOW_ROWS, costs }
+    }
+
+    /// The most entries of a program whose windows hold `k` drafts each.
+    pub fn entries(&self, k: usize) -> usize {
+        self.max_entries.min(self.max_rows / (1 + k))
     }
 }
 
@@ -378,6 +387,9 @@ impl Coordinator {
         if cfg.max_window_rows == 0 || cfg.max_window_rows > WINDOW_ROWS {
             return Err(SpecError::Config("1 to 8 rows per window"));
         }
+        if cfg.max_rows < cfg.max_window_rows {
+            return Err(SpecError::Config("a program that holds a window"));
+        }
         cfg.costs.validate()?;
         let n = cfg.streams;
         Ok(Coordinator {
@@ -479,8 +491,10 @@ impl Coordinator {
     /// The least ms per token of a program of streams like this one, as many as the step has or as a
     /// program takes.
     fn token_ms(&self, of: &Offer, streams: usize) -> f64 {
-        let entries = streams.min(self.cfg.max_entries);
-        let ms = |k: usize| self.cfg.costs.program_ms(entries * (1 + k), entries, of.class.1.then_some(1)) / (entries as f64 * of.tokens[k]);
+        let ms = |k: usize| {
+            let entries = streams.min(self.cfg.entries(k));
+            self.cfg.costs.program_ms(entries * (1 + k), entries, of.class.1.then_some(1)) / (entries as f64 * of.tokens[k])
+        };
         (0..self.cfg.max_window_rows).map(ms).fold(f64::INFINITY, f64::min)
     }
 
@@ -533,9 +547,9 @@ impl Coordinator {
         self.cuts[of.start].value = 0.0;
         for to in of.start + 1..=of.end {
             let mut best = Cut { value: f64::NEG_INFINITY, from: of.start, k: 0 };
-            let first = of.start.max(to.saturating_sub(c.max_entries));
+            let first = of.start.max(to.saturating_sub(c.entries(0)));
             for (from, before) in self.cuts[..to].iter().enumerate().skip(first) {
-                for k in 0..c.max_window_rows {
+                for k in (0..c.max_window_rows).take_while(|&k| to - from <= c.entries(k)) {
                     let (work, ms) = program(from, to, k);
                     let value = before.value + work - rate * ms;
                     if value > best.value {
@@ -558,7 +572,7 @@ impl Coordinator {
     /// the drafts that are worth the most.
     fn pack(&mut self, of: Range<usize>, mtp: bool, rate: f64, first: bool) {
         let mtp = mtp.then_some(1);
-        let programs = of.len().div_ceil(self.cfg.max_entries);
+        let programs = of.len().div_ceil(self.cfg.entries(0));
         let size = of.len().div_ceil(programs);
         for from in of.clone().step_by(size) {
             let of = from..(from + size).min(of.end);
@@ -577,16 +591,16 @@ impl Coordinator {
         }
     }
 
-    /// The most work the streams `of` of the order get done in one program, by the drafts it runs, and
-    /// what each stream has of those.
+    /// The most work the streams `of` of the order get done in one program, by the drafts it runs, as
+    /// many as it has rows for, and what each stream has of those.
     fn share(&mut self, of: Range<usize>) {
         let most = &mut self.most[of.start * WINDOW_ROWS..of.end * WINDOW_ROWS];
         most.fill(f64::NEG_INFINITY);
         most[0] = 0.0;
-        let mut drafts = 0;
+        let (mut drafts, room) = (0, self.cfg.max_rows - of.len());
         for at in of {
             let o = &self.offers[self.order[at]];
-            drafts += o.deepest();
+            drafts = room.min(drafts + o.deepest());
             for d in (0..=drafts).rev() {
                 let mut best = (f64::NEG_INFINITY, 0);
                 for k in 0..=o.deepest().min(d) {
@@ -726,7 +740,7 @@ mod tests {
             loop {
                 let drafts: usize = depths.iter().sum();
                 let uniform = depths.iter().all(|&k| k == depths[0]);
-                if uniform || c.cfg.packing == Packing::Ragged {
+                if n + drafts <= c.cfg.max_rows && (uniform || c.cfg.packing == Packing::Ragged) {
                     let work: f64 = group.iter().zip(&depths).map(|(&s, &k)| c.offers[s].work(k)).sum();
                     every_plan(c, &others, (done.0 + work, done.1 + c.cfg.costs.program_ms(n + drafts, n, Some(1))), each);
                 }
@@ -743,10 +757,12 @@ mod tests {
         let model = BatchCosts::of(&StepModel::REFERENCE, Head::Screen);
         // The last costs make another pass over the weights free, so that streams of one class part.
         for (costs, parts) in [(model, 0), (BatchCosts::device(), 0), (BatchCosts::line(0.0, 1.0), 15)] {
-            for (packing, max_window_rows, trials) in [(Packing::Uniform, 8, 300), (Packing::Uniform, 4, 300), (Packing::Ragged, 4, 60)] {
+            for (packing, max_window_rows, max_rows, trials) in
+                [(Packing::Uniform, 8, 40, 300), (Packing::Uniform, 8, 11, 300), (Packing::Uniform, 4, 24, 300), (Packing::Ragged, 4, 24, 60)]
+            {
                 let (mut parted, mut short) = (0, 0);
                 for trial in 0..trials {
-                    let mut c = coordinator(BatchConfig { packing, max_window_rows, costs, max_entries: 5, ..BatchConfig::new(5) });
+                    let mut c = coordinator(BatchConfig { packing, max_window_rows, max_rows, costs, max_entries: 5, ..BatchConfig::new(5) });
                     let streams = 1 + rng.below(5) as usize;
                     random_offers(&mut c, &mut rng, streams, 1 + u64::from(packing == Packing::Uniform));
                     let rate = c.search();
@@ -773,7 +789,8 @@ mod tests {
         for trial in 0..400 {
             let packing = [Packing::Uniform, Packing::Ragged][trial % 2];
             let (max_entries, max_window_rows) = (1 + rng.below(8) as usize, 1 + rng.below(8) as usize);
-            let cfg = BatchConfig { packing, max_entries, max_window_rows, ..BatchConfig::new(12) };
+            let max_rows = max_window_rows + rng.below(40) as usize;
+            let cfg = BatchConfig { packing, max_entries, max_rows, max_window_rows, ..BatchConfig::new(12) };
             let mut c = coordinator(cfg);
             let streams = rng.below(13) as usize;
             let leases: Vec<Option<Lease>> = (0..streams)
@@ -796,7 +813,7 @@ mod tests {
             assert_eq!(seen, (0..streams).collect::<Vec<_>>(), "trial {trial}");
             for p in plan.programs() {
                 let entries = plan.entries(p);
-                assert!(!entries.is_empty() && entries.len() <= max_entries && p.k < max_window_rows);
+                assert!(!entries.is_empty() && entries.len() <= max_entries && p.rows <= max_rows && p.k < max_window_rows);
                 let drafts: usize = entries.iter().map(|e| e.window.drafts).sum();
                 assert_eq!(p.rows, entries.len() + if packing == Packing::Uniform { entries.len() * p.k } else { drafts });
                 assert!(entries.iter().map(|e| e.window.drafts).max() == Some(p.k), "no row that nobody uses");
@@ -843,24 +860,22 @@ mod tests {
             let mtp = Some(MtpDrafts { tokens: &[7, 8], most: 2 });
             let asks: Vec<Ask<'_>> = leases.iter().map(|&l| Ask { lease: Some(l), class: 0, room: 7, mtp }).collect();
             c.plan(&asks, &mut plan).unwrap();
-            assert_eq!(plan.programs().len(), 1);
             let mut drafts = vec![0; streams];
-            plan.entries(&plan.programs()[0]).iter().for_each(|e| drafts[e.ask] = e.window.drafts);
-            (drafts, plan.programs()[0].k)
+            plan.programs().iter().flat_map(|p| plan.entries(p)).for_each(|e| drafts[e.ask] = e.window.drafts);
+            (drafts, plan.programs().iter().map(|p| p.rows).collect::<Vec<_>>())
         };
         // A stream that copies runs to the end of the window, alone or among its like: three of them
-        // fill one pass over the weights that way. Eight fill two with 6 rows each, and 8 would take a
-        // third.
-        assert_eq!(depths(1, 1, Packing::Uniform), (vec![7], 7));
-        assert_eq!(depths(3, 3, Packing::Uniform), (vec![7; 3], 7));
-        assert_eq!(depths(8, 8, Packing::Uniform), (vec![5; 8], 5));
+        // fill a program that way. Eight fill one with 3 rows each: any deeper they would need another
+        // program, and another pass over the weights.
+        assert_eq!(depths(1, 1, Packing::Uniform), (vec![7], vec![8]));
+        assert_eq!(depths(3, 3, Packing::Uniform), (vec![7; 3], vec![24]));
+        assert_eq!(depths(8, 8, Packing::Uniform), (vec![2; 8], vec![24]));
         // Beside seven that do not, its depth costs eight rows a draft: only as much as they use too.
-        assert_eq!(depths(8, 1, Packing::Uniform), (vec![2; 8], 2));
+        assert_eq!(depths(8, 1, Packing::Uniform), (vec![2; 8], vec![24]));
         // Where a row is its stream's alone it has them all, and second MTP drafts of the others fill
-        // what is left of a pass of 24.
-        let (ragged, deepest) = depths(8, 1, Packing::Ragged);
-        assert!((ragged[0], deepest) == (7, 7) && ragged[1..].iter().all(|k| (1..=2).contains(k)), "{ragged:?}");
-        assert_eq!(8 + ragged.iter().sum::<usize>(), 24);
+        // what is left of the program.
+        let (ragged, rows) = depths(8, 1, Packing::Ragged);
+        assert!(ragged[0] == 7 && ragged[1..].iter().all(|k| (1..=2).contains(k)) && rows == [24], "{ragged:?}");
     }
 
     #[test]
@@ -951,6 +966,7 @@ mod tests {
             BatchConfig { max_entries: 17, ..ok },
             BatchConfig { max_window_rows: 0, ..ok },
             BatchConfig { max_window_rows: 9, ..ok },
+            BatchConfig { max_rows: 7, ..ok },
             BatchConfig { costs, ..ok },
         ] {
             assert!(matches!(Coordinator::new(pool(), cfg), Err(SpecError::Config(_))));

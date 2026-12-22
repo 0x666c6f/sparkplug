@@ -284,6 +284,10 @@ fn serve(requests: &[Request], cfg: BatchConfig, drafters: usize, capacity: usiz
         seen.steps += 1;
         seen.parted += usize::from(plan.programs().len() > 1);
         for p in plan.programs() {
+            // What a backend refuses.
+            let windows = plan.entries(p).iter().map(|e| if cfg.packing == Packing::Uniform { 1 + p.k } else { 1 + e.window.drafts });
+            assert_eq!(windows.clone().sum::<usize>(), p.rows);
+            assert!(windows.max().unwrap() <= cfg.max_window_rows && p.rows <= cfg.max_rows && plan.entries(p).len() <= cfg.max_entries);
             for e in plan.entries(p) {
                 let (s, w, copies) = (&mut running[asking[e.ask]], &e.window, e.copies());
                 let ask = s.ask(&cfg);
@@ -389,6 +393,7 @@ fn random_batch(rng: &mut SplitMix64, seen: &mut Seen) {
     let cfg = BatchConfig {
         packing: [Packing::Uniform, Packing::Uniform, Packing::Ragged][one_of(&[0, 1, 2])],
         max_entries: one_of(&[1, 3, 8, 16]),
+        max_rows: one_of(&[8, 13, 24, 24, 128]),
         max_window_rows: one_of(&[1, 2, 3, 4, 8, 8, 8]),
         // With the last of them it is cheap to run a program for every stream.
         costs: [BatchCosts::of(&StepModel::REFERENCE, Head::Screen), BatchCosts::device(), BatchCosts::line(0.0, 1.0)][one_of(&[0, 1, 2])],
@@ -415,8 +420,8 @@ fn no_bound_of_a_backend_changes_a_token() {
     for packing in [Packing::Uniform, Packing::Ragged] {
         for max_window_rows in 1..=8 {
             let mut seen = Seen::default();
-            for max_entries in [1, 5, 16] {
-                let cfg = BatchConfig { packing, max_entries, max_window_rows, ..BatchConfig::new(16) };
+            for (max_entries, max_rows) in [(1, 24), (5, 8), (16, 24)] {
+                let cfg = BatchConfig { packing, max_entries, max_rows, max_window_rows, ..BatchConfig::new(16) };
                 serve(&cases, cfg, 16, 64, &mut rng, &mut seen);
             }
             let at = format!("{packing:?}, {max_window_rows} rows: {seen:?}");
