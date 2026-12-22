@@ -1,19 +1,29 @@
-//! libibverbs through `dlopen` (feature `rdma`, off by default): the declarations the RDMA WRITE
-//! data plane needs ([`ffi`]) and the discovery of what a machine offers it, in the manner of
-//! `ibv_devinfo -v` — the PCIe functions of Mellanox adapters, the verbs devices, their
-//! attributes, ports and GIDs.
+//! libibverbs through `dlopen` (feature `rdma`, off by default), and the RDMA WRITE data plane of
+//! ADR-009 on top of it:
+//!
+//! - [`ffi`]: mirrors of `<infiniband/verbs.h>`;
+//! - this module: the functions, resolved at run time, and the discovery of what a machine offers
+//!   the data plane, in the manner of `ibv_devinfo -v` — the PCIe functions of Mellanox adapters,
+//!   the verbs devices, their attributes, ports and GIDs;
+//! - [`window`]: the registered memory of a rank and what a message looks like in it;
+//! - [`rail`]: one adapter port with its reliable queue pair;
+//! - [`transport`]: [`RdmaTransport`], the [`crate::Transport`] over one or more rails;
+//! - [`mock`]: a verbs provider inside the process. Spark A shows no adapter, so it is what the
+//!   data plane has run on so far (docs/V2_RDMA_TRANSPORT.md).
 //!
 //! Like [`crate::provider`], nothing here links against the library: [`Verbs::load`] opens it
 //! with [`crate::dl::Library`] and resolves every function by name, so a build with the feature
 //! still runs, and plans TP = 1, on a machine without rdma-core; `tests/no_link_dependency.rs`
 //! holds with the feature on. Unlike the provider probe, [`discover`] opens each device to query
 //! it (read-only: no protection domain, no memory registration, nothing sent).
-//!
-//! The data plane itself — exchange window registration, one RC queue pair per rail, the proxy
-//! thread that posts the two writes — is not written: there is no device on Spark A to run it on
-//! (docs/V2_RDMA_TRANSPORT.md). The functions it needs are resolved here, so a library that lacks
-//! one is reported at load.
 pub mod ffi;
+pub mod mock;
+pub mod rail;
+pub mod transport;
+pub mod window;
+
+pub use rail::{Persistence, RailEnd, RailSpec};
+pub use transport::{Mailbox, Posting, RdmaOptions, RdmaTransport};
 
 use crate::dl::{DlError, Library};
 use crate::provider::VERBS_SONAMES;
@@ -45,9 +55,10 @@ pub fn model(device_id: u32) -> Option<&'static str> {
     })
 }
 
-/// The functions of libibverbs, resolved at run time.
+/// The functions of libibverbs, resolved at run time, or those of a stand-in ([`mock::verbs`]).
 pub struct Verbs {
-    library: Library,
+    /// Keeps the name; the library itself is never closed. `None` for a stand-in.
+    library: Option<Library>,
     pub get_device_list: ffi::GetDeviceList,
     pub free_device_list: ffi::FreeDeviceList,
     pub get_device_name: ffi::GetDeviceName,
@@ -70,7 +81,7 @@ pub struct Verbs {
 
 impl fmt::Debug for Verbs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Verbs({})", self.library.name())
+        write!(f, "Verbs({})", self.library())
     }
 }
 
@@ -106,18 +117,18 @@ impl Verbs {
                 create_qp: library.function("ibv_create_qp")?,
                 destroy_qp: library.function("ibv_destroy_qp")?,
                 modify_qp: library.function("ibv_modify_qp")?,
-                library,
+                library: Some(library),
             })
         }
     }
 
+    /// The name the library was loaded under.
     pub fn library(&self) -> &str {
-        self.library.name()
+        self.library.as_ref().map_or("mock", Library::name)
     }
 
-    /// Every verbs device with its attributes and ports. A device that cannot be opened or
-    /// queried is listed with the error.
-    pub fn devices(&self) -> Result<Vec<DeviceInfo>, String> {
+    /// Runs `each` on every device while the device list is held.
+    fn for_each_device(&self, mut each: impl FnMut(*mut ffi::ibv_device)) -> Result<(), String> {
         let mut count: c_int = 0;
         // SAFETY: `ibv_get_device_list(int *)` writes the count and returns a NULL-terminated
         // array, or NULL with errno set.
@@ -125,36 +136,74 @@ impl Verbs {
         if list.is_null() {
             return Err(format!("ibv_get_device_list: {}", std::io::Error::last_os_error()));
         }
-        let mut devices = Vec::new();
         for i in 0..count.max(0) as usize {
             // SAFETY: the array holds `count` entries before its NULL terminator.
             let device = unsafe { *list.add(i) };
             if device.is_null() {
                 break;
             }
-            devices.push(self.describe(device));
+            each(device);
         }
         // SAFETY: the list came from `ibv_get_device_list` and is freed once; no device pointer
         // is used after this.
         unsafe { (self.free_device_list)(list) };
+        Ok(())
+    }
+
+    fn name(&self, device: *mut ffi::ibv_device) -> String {
+        // SAFETY: `device` is an entry of the live device list; the name is NUL-terminated and
+        // owned by the list, copied before the list is freed.
+        unsafe {
+            let name = (self.get_device_name)(device);
+            if name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(name).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    /// Every verbs device with its attributes and ports. A device that cannot be opened or
+    /// queried is listed with the error.
+    pub fn devices(&self) -> Result<Vec<DeviceInfo>, String> {
+        let mut devices = Vec::new();
+        self.for_each_device(|device| devices.push(self.describe(device)))?;
         Ok(devices)
     }
 
+    /// Runs `with` on the device called `name`; the error names those that are there.
+    fn with_device<R>(&self, name: &str, with: impl Fn(*mut ffi::ibv_device) -> R) -> Result<R, String> {
+        let (mut found, mut names) = (None, Vec::new());
+        self.for_each_device(|device| {
+            let this = self.name(device);
+            if this == name {
+                found = Some(with(device));
+            }
+            names.push(this);
+        })?;
+        found.ok_or_else(|| {
+            let there = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+            format!("no verbs device is called {name:?}; this machine has: {there}")
+        })
+    }
+
+    /// The device called `name` with its attributes and ports; no other device is opened.
+    pub fn device(&self, name: &str) -> Result<DeviceInfo, String> {
+        self.with_device(name, |device| self.describe(device))
+    }
+
+    /// Opens the device called `name`. The context is null, with `errno` set, if that failed.
+    pub(crate) fn open(&self, name: &str) -> Result<*mut ffi::ibv_context, String> {
+        // SAFETY: the device is an entry of the live list; an open context does not need the list.
+        self.with_device(name, |device| unsafe { (self.open_device)(device) })
+    }
+
     fn describe(&self, device: *mut ffi::ibv_device) -> DeviceInfo {
-        // SAFETY: `device` is an entry of the live device list; the name is NUL-terminated and
-        // owned by the list, copied before the list is freed.
-        let (name, guid, node_type, transport_type, ibdev_path) = unsafe {
-            let name = (self.get_device_name)(device);
-            (
-                if name.is_null() { String::new() } else { CStr::from_ptr(name).to_string_lossy().into_owned() },
-                u64::from_be((self.get_device_guid)(device)),
-                (*device).node_type,
-                (*device).transport_type,
-                chars(&(*device).ibdev_path),
-            )
-        };
+        // SAFETY: `device` is an entry of the live device list.
+        let (guid, node_type, transport_type, ibdev_path) =
+            unsafe { (u64::from_be((self.get_device_guid)(device)), (*device).node_type, (*device).transport_type, chars(&(*device).ibdev_path)) };
         let mut info = DeviceInfo {
-            name,
+            name: self.name(device),
             node_guid: guid,
             node_type,
             transport_type,
@@ -308,6 +357,17 @@ pub struct PortInfo {
 }
 
 impl PortInfo {
+    /// The GID a RoCE queue pair of this port should use: a RoCE v2 entry, with an IPv4 address if
+    /// there is one, else with a routable IPv6 address, else link-local.
+    pub fn roce_v2_gid(&self) -> Option<&GidInfo> {
+        let preference = |g: &GidInfo| {
+            let ip = std::net::Ipv6Addr::from(g.gid);
+            let link_local = ip.segments()[0] & 0xffc0 == 0xfe80;
+            (ip.to_ipv4_mapped().is_none(), link_local, g.index)
+        };
+        self.gids.iter().filter(|g| g.kind.as_deref() == Some("RoCE v2")).min_by_key(|g| preference(g))
+    }
+
     /// The port's data rate in Gb/s, from the encoded width and lane speed as `ibv_devinfo`
     /// decodes them; `None` for codes it does not know. On RoCE the driver derives both from the
     /// Ethernet link.
@@ -449,6 +509,17 @@ impl Discovery {
     pub fn connectx7(&self) -> Vec<&DeviceInfo> {
         self.devices.as_ref().map(|d| d.iter().filter(|d| d.is_connectx7()).collect()).unwrap_or_default()
     }
+
+    /// The rails that are up: every ConnectX-7 port that is active, is Ethernet and has a RoCE v2
+    /// address, ordered by device name. With one cable between two Sparks that is one port seen
+    /// through two PCIe functions, `rocep1s0f0` and `roceP2p1s0f0` (ADR-009 "Topology").
+    pub fn rails(&self) -> Vec<RailSpec> {
+        let up = |p: &&PortInfo| p.attr.state == ffi::IBV_PORT_ACTIVE && p.attr.link_layer == ffi::IBV_LINK_LAYER_ETHERNET && p.roce_v2_gid().is_some();
+        let mut rails: Vec<RailSpec> =
+            self.connectx7().into_iter().flat_map(|d| d.ports.iter().filter(up).map(|p| RailSpec { port: p.port, ..RailSpec::new(&*d.name) })).collect();
+        rails.sort_by(|a, b| (&a.device, a.port).cmp(&(&b.device, b.port)));
+        rails
+    }
 }
 
 /// Looks at sysfs and at libibverbs. Opens every device to query it; sends nothing.
@@ -586,10 +657,15 @@ impl fmt::Display for Discovery {
         }
         let cx7 = self.connectx7();
         if cx7.is_empty() {
-            write!(f, "ConnectX-7 devices: none, so the RDMA data plane cannot start here and the plan is TP = 1")
-        } else {
-            write!(f, "ConnectX-7 devices: {} ({})", cx7.len(), cx7.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "))
+            return write!(f, "ConnectX-7 devices: none, so the RDMA data plane cannot start here and the plan is TP = 1");
         }
+        writeln!(f, "ConnectX-7 devices: {} ({})", cx7.len(), cx7.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "))?;
+        let rails: Vec<String> = self.rails().iter().map(RailSpec::to_string).collect();
+        write!(
+            f,
+            "rails that are up: {}",
+            if rails.is_empty() { "none: is the cable in, and does the interface have an address?".into() } else { rails.join(", ") }
+        )
     }
 }
 
@@ -685,9 +761,37 @@ mod tests {
     }
 
     #[test]
+    fn the_gid_of_a_queue_pair_is_routable_roce_v2_if_there_is_one() {
+        let entry = |index, address: &str, kind: &str| GidInfo {
+            index,
+            gid: address.parse::<std::net::Ipv6Addr>().unwrap().octets(),
+            kind: Some(kind.into()),
+            netdev: None,
+        };
+        // The table of an mlx5 port with one IPv4 address: each address once per RoCE version.
+        let mut gids = vec![
+            entry(0, "fe80::bace:f6ff:fe01:2345", "IB/RoCE v1"),
+            entry(1, "fe80::bace:f6ff:fe01:2345", "RoCE v2"),
+            entry(2, "::ffff:192.168.100.1", "IB/RoCE v1"),
+            entry(3, "::ffff:192.168.100.1", "RoCE v2"),
+            entry(4, "fd00::1", "RoCE v2"),
+        ];
+        let chosen = |gids: &[GidInfo]| {
+            let port = PortInfo { port: 1, attr: ffi::ibv_port_attr::default(), gids: gids.to_vec(), error: None };
+            port.roce_v2_gid().map(|g| g.index)
+        };
+        assert_eq!(chosen(&gids), Some(3));
+        gids.remove(3);
+        assert_eq!(chosen(&gids), Some(4), "no IPv4 address: a routable one before the link-local one");
+        gids.remove(3);
+        assert_eq!(chosen(&gids), Some(1));
+        gids.remove(1);
+        assert_eq!(chosen(&gids), None, "RoCE v1 entries are not used");
+    }
+
+    #[test]
     fn a_library_without_verbs_is_refused_at_load() {
         assert!(matches!(Verbs::load_from(&["libsparkplug-no-verbs.so.1"]), Err(DlError::NotFound { .. })));
-        #[cfg(target_os = "linux")]
         assert!(matches!(Verbs::load_from(&["libc.so.6"]), Err(DlError::MissingSymbol { symbol, .. }) if symbol == "ibv_get_device_list"));
     }
 

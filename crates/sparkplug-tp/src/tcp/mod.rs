@@ -766,6 +766,22 @@ impl TcpTransport {
         }
     }
 
+    /// Why nothing more arrives from `src`: it said goodbye, or its connection is gone.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn ended(&self, src: usize) -> Option<TpError> {
+        let inbox = self.shared.inboxes.get(src)?.as_ref()?;
+        inbox.ended.load(SeqCst).then(|| inbox.error(src))
+    }
+
+    /// Why nothing reaches `dst` any more. Not a goodbye: a rank that closes in order still
+    /// receives until this one has said goodbye too.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn gone(&self, dst: usize) -> Option<TpError> {
+        let inbox = self.shared.inboxes.get(dst)?.as_ref()?;
+        let goodbye = || matches!(*lock(&inbox.end), Some(End::Bye));
+        (inbox.ended.load(SeqCst) && !goodbye()).then(|| inbox.error(dst))
+    }
+
     fn no_mailbox(&self, src: usize, dst: usize, channel: usize) -> TpError {
         TpError::Protocol(format!("no mailbox for rank {src} to rank {dst}, channel {channel}"))
     }

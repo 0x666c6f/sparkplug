@@ -28,9 +28,11 @@
 //!   with one `TCP_NODELAY` connection per pair of ranks, frames sent from the caller's buffer
 //!   and received straight into the mailbox, a handshake that refuses a peer with another plan,
 //!   and prompt errors when a peer dies. The CPU stand-in for the RDMA WRITE data plane.
-//! - `verbs` (feature `rdma`, off by default): `#[repr(C)]` mirrors of `<infiniband/verbs.h>`,
-//!   still loaded with `dlopen`, and the discovery of Mellanox adapters, ConnectX-7 included, in
-//!   the manner of `ibv_devinfo`.
+//! - `verbs` (feature `rdma`, off by default): the RDMA WRITE data plane. `RdmaTransport` is the
+//!   [`Transport`] over one reliable queue pair per rail, posted by the caller or by a pinned
+//!   proxy thread that watches the doorbells a CUDA kernel can ring. Under it are the mirrors of
+//!   `<infiniband/verbs.h>`, still loaded with `dlopen`, and the discovery of adapters in the
+//!   manner of `ibv_devinfo`; beside it is a mock verbs provider, on which its tests run.
 //! - [`bench`](mod@bench): ping-pong and all-reduce timing over any [`Transport`], every exchange checked;
 //!   the `sparkplug-tp-bench` binary runs it between two processes.
 //! - [`histogram`]: the distribution of any number of samples in 114 KiB, with exact counts and
@@ -53,7 +55,7 @@ pub mod simlink;
 #[cfg(target_os = "linux")]
 pub mod tcp;
 pub mod transport;
-#[cfg(feature = "rdma")]
+#[cfg(all(target_os = "linux", feature = "rdma"))]
 pub mod verbs;
 
 pub use allreduce::{all_reduce, Algorithm};
@@ -62,6 +64,8 @@ pub use histogram::Histogram;
 #[cfg(target_os = "linux")]
 pub use tcp::{RecvMode, TcpOptions, TcpTransport};
 pub use transport::{Fabric, Link, Loopback, MockEndpoint, Transport};
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+pub use verbs::{RailSpec, RdmaOptions, RdmaTransport};
 
 use std::fmt;
 use std::time::Duration;
