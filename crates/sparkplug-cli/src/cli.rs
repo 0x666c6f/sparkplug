@@ -18,7 +18,8 @@ pub const LONG_VERSION: &str = concat!(
 #[derive(Debug, Parser)]
 #[command(name = "sparkplug", version, long_version = LONG_VERSION, about = "Single-request inference for NemoChonk-Nano on GB10")]
 pub struct Cli {
-    /// TOML configuration file.
+    /// TOML file with the flags that are not typed: `max_context = 65536` under `[serve]` is `serve
+    /// --max-context 65536`. A flag wins over its variable, a variable over the file.
     #[arg(long, global = true, env = "SPARKPLUG_CONFIG", value_name = "FILE")]
     pub config: Option<PathBuf>,
     #[arg(long, global = true, env = "SPARKPLUG_LOG_LEVEL", default_value = "info")]
@@ -83,12 +84,17 @@ pub enum StreamGranularityArg {
 pub enum Command {
     /// Serve the OpenAI-compatible HTTP API.
     Serve(ServeArgs),
-    /// One-shot generation in the terminal.
+    /// One answer in the terminal, or with -i a chat.
     Run(RunArgs),
     /// Measure the gates of SPEC.md §10.
     Bench(BenchArgs),
     /// Convert a checkpoint into a .splug artifact, or verify / inspect one.
     Convert(ConvertArgs),
+    /// Say what would stop or slow `serve` on this machine, without starting it.
+    ///
+    /// Takes the flags of `serve`. Loads no weights and needs no GPU; the exit code is the one `serve`
+    /// would end with.
+    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -217,10 +223,12 @@ pub struct EngineArgs {
     pub router_unpruned_blocks: Vec<u16>,
     #[arg(long, env = "SPARKPLUG_NO_ROUTER_PRUNING", value_parser = boolean())]
     pub no_router_pruning: bool,
+    /// Run the LM head and the draft head in full, without their Q2 screens: the baseline of an A/B
+    /// against the screens.
     #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN", value_parser = boolean())]
     pub no_head_screen: bool,
-    /// Draft from the full draft head instead of its Q2 screen (lever L1). The drafts may differ,
-    /// the emitted tokens do not.
+    /// Draft from the full draft head instead of its Q2 screen (lever L1); the LM head keeps its own.
+    /// The drafts may differ, the emitted tokens do not.
     #[arg(long, env = "SPARKPLUG_NO_DRAFT_SCREEN", value_parser = boolean())]
     pub no_draft_screen: bool,
     /// Run every step on one stream instead of running its routed experts beside the mixer on a
@@ -254,9 +262,9 @@ pub struct EngineArgs {
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// The artifact to serve.
-    #[arg(env = "SPARKPLUG_MODEL", value_name = "ARTIFACT.splug")]
-    pub artifact: PathBuf,
+    /// The artifact to serve. (`doctor` can do without one.)
+    #[arg(env = "SPARKPLUG_MODEL", value_name = "ARTIFACT.splug", required = true)]
+    pub artifact: Option<PathBuf>,
     #[arg(long, env = "SPARKPLUG_HOST", default_value = "127.0.0.1", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub host: String,
     #[arg(long, env = "SPARKPLUG_PORT", default_value_t = 8000)]
@@ -333,6 +341,17 @@ pub struct ServeArgs {
     pub engine: EngineArgs,
 }
 
+/// The command line of `serve`, looked at instead of run.
+#[derive(Debug, Args)]
+#[command(mut_arg("artifact", |a| a.required(false).help("The artifact to check; without one, the machine alone is looked at")))]
+pub struct DoctorArgs {
+    /// Print one JSON object instead of text.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub serve: ServeArgs,
+}
+
 #[derive(Debug, Args)]
 pub struct RunArgs {
     #[arg(env = "SPARKPLUG_MODEL", value_name = "ARTIFACT.splug")]
@@ -342,13 +361,18 @@ pub struct RunArgs {
     pub prompt: Option<String>,
     #[arg(long, value_name = "FILE")]
     pub prompt_file: Option<PathBuf>,
+    /// A chat: every line of stdin is a message, after that of -p or --prompt-file if there is one.
+    /// /help lists the commands.
+    #[arg(short, long, conflicts_with_all = ["raw", "json"])]
+    pub interactive: bool,
     #[arg(long)]
     pub system: Option<String>,
     /// No chat template: `<s>` followed by the tokenised text.
     #[arg(long)]
     pub raw: bool,
-    #[arg(long, default_value_t = 512)]
-    pub max_tokens: u32,
+    /// The most tokens of an answer [default: 512, and what the context leaves with -i].
+    #[arg(long, value_name = "N")]
+    pub max_tokens: Option<u32>,
     #[arg(long, default_value_t = 1.0)]
     pub temperature: f32,
     #[arg(long, default_value_t = 1.0)]
@@ -644,6 +668,7 @@ mod tests {
             Command::Run(a) => a.engine,
             Command::Bench(a) => a.engine,
             Command::Convert(_) => panic!("convert has no engine flags"),
+            Command::Doctor(a) => a.serve.engine,
         }
     }
 
