@@ -28,6 +28,8 @@
 //!   one: gate G-T2 on a CPU.
 //! - [`overlap`]: a step on one time axis — kernels at the roofline, exchanges over the link —
 //!   under the blocking schedule of ADR-009 and under one that hides exchanges behind work.
+//! - [`measured`]: the same on the kernel times of today's engine, measured on one Spark, with its
+//!   two lanes: what a second Spark would make of the step there is.
 //! - `tcp` (Linux): `TcpTransport`, the [`Transport`] between processes — loopback or LAN —
 //!   with one `TCP_NODELAY` connection per pair of ranks, frames sent from the caller's buffer
 //!   and received straight into the mailbox, a handshake that refuses a peer with another plan,
@@ -50,6 +52,7 @@ pub mod collective;
 pub mod dl;
 pub mod fixture;
 pub mod histogram;
+pub mod measured;
 pub mod overlap;
 pub mod projection;
 pub mod provider;

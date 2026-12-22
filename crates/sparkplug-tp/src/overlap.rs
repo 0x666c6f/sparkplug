@@ -557,12 +557,15 @@ pub fn sampled(plan: &Plan, shape: &StepShape, sampling: &Sampling, mut perturb:
 }
 
 /// The base time of the link, in µs, up to which the TP = 2 step of `shape` takes less than
-/// `target_ms`; 0 if it does not even without a base time. Found by bisection on the
-/// recurrence, because an exchange stops hiding once the link takes longer than the work in
-/// front of it. `[ESTIMATE]`
+/// `target_ms`; 0 if it does not even without a base time. `[ESTIMATE]`
 pub fn base_us_at(plan: &Plan, shape: &StepShape, schedule: Schedule, accounting: Accounting, machine: &Machine, bits_per_s: f64, target_ms: f64) -> f64 {
     let program = Program::new(plan, shape, schedule, accounting, machine);
-    let step_ms = |base_ps: Ps| run(&program, Wire { base_ps, bits_per_s }, 4).step_ms();
+    greatest_base_us(target_ms, |base_ps| run(&program, Wire { base_ps, bits_per_s }, 4).step_ms())
+}
+
+/// The base time, in µs, up to which `step_ms` of it is less than `target_ms`. Found by bisection,
+/// because an exchange stops hiding once the link takes longer than the work in front of it.
+pub(crate) fn greatest_base_us(target_ms: f64, step_ms: impl Fn(Ps) -> f64) -> f64 {
     // The step grows with the base time: bisect between no link time and 10 ms.
     let (mut low, mut high) = (0u64, 10_000_000_000u64);
     if step_ms(low) >= target_ms {

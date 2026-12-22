@@ -5,9 +5,10 @@
 //! `cargo run --release -p sparkplug-tp --example tp2_report`
 //!
 //! Nothing here touches a GPU or a network. Kernel times are `[ROOFLINE]`: bytes ÷ 225 GB/s +
-//! launches × 2.5 µs. Everything that involves the link is an `[ESTIMATE]` on ADR-009's
-//! assumptions about it.
+//! launches × 2.5 µs, but in section 7, which starts from times that the GPU lane measured.
+//! Everything that involves the link is an `[ESTIMATE]` on ADR-009's assumptions about it.
 use sparkplug_tp::collective::Collectives;
+use sparkplug_tp::measured::{self, one_spark, two_sparks, Lanes, Profile, A011A9B, B809F2A, B809F2A_STREAMS, GRAPH_CREDIT_US, K0, K2};
 use sparkplug_tp::overlap::{
     as_built_ms, base_us_for_rate, break_even_base_us, roce_v2_payload_share, run, sampled, steady, sublayers, trace, Machine, Program, Recurrence, Sampling,
     Schedule,
@@ -32,6 +33,7 @@ fn main() {
     exchange_points(&plan);
     parity();
     timing(&plan);
+    measured_kernels(&plan.as_run());
 }
 
 fn split_name(split: &Split) -> &'static str {
@@ -669,4 +671,77 @@ fn timing(plan: &Plan) {
             1e3 / overlapped
         );
     }
+}
+
+/// §7: the same step on the kernel times of today's engine. `plan` has the exchanges that keep its tokens.
+fn measured_kernels(plan: &Plan) {
+    const BLOCKING: Lanes = Lanes::One(Schedule::Blocking);
+    let payload = |shape: &StepShape| plan.exchange_points(shape).iter().map(|p| p.bytes()).sum::<u64>();
+    println!("\n## 7. A TP = 2 step on measured kernel times\n");
+    println!(
+        "Kernel times and steps of one Spark [MEASURED] by the GPU lane; everything on two Sparks [ESTIMATE]. {} B of payload per rank and K = 2 step.\n",
+        payload(&K2.shape)
+    );
+
+    println!("### 7.1 The model against steps of one Spark\n");
+    println!("| Step at c1 | Lanes | Model ms | Measured ms | |");
+    println!("|---|---|---:|---:|---|");
+    for (profile, lanes, name, measured, note) in [
+        (&K2, BLOCKING, "one", "21.73", "other K08, 0.24 ms slower; the graph credit is fitted to it"),
+        (&K0, BLOCKING, "one", "15.03–15.08", "not fitted"),
+        (&K2, A011A9B, "two, a011a9b", "19.39–19.44", "the shared bandwidth is fitted to it"),
+        (&K0, A011A9B, "two, a011a9b", "14.29", "not fitted"),
+        (&K2, B809F2A, "two, b809f2a", "18.45", "the shared bandwidth is fitted to it"),
+    ] {
+        println!("| {} | {name} | {:.2} | {measured} | {note} |", profile.shape.name, one_spark(profile, lanes).ms);
+    }
+    println!("\nA launch costs {GRAPH_CREDIT_US} µs less in a graph than with a sync behind it.\n");
+
+    println!("### 7.2 Two Sparks\n");
+    println!("| Step at c1 | Lanes | TP = 1 ms | tok/s | TP = 2 ms | tok/s | Ratio | Waited ms | Without a link ms | As fast as TP = 1 up to a base time of | G-T3 met up to |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    let gate = |profile: &Profile| if profile.shape.drafts > 0 { 165.0 } else { 90.0 };
+    for profile in [&K2, &K0] {
+        for (name, lanes) in
+            [("one, blocking", BLOCKING), ("one, overlapped", Lanes::One(Schedule::Overlapped)), ("two, a011a9b", A011A9B), ("two, b809f2a", B809F2A)]
+        {
+            let (one, two) = (one_spark(profile, lanes), two_sparks(profile, lanes, plan, wire_of(&LINK)));
+            let base = |target_ms: f64| measured::base_us_at(profile, lanes, plan, LINK.rail_gbit_s * 1e9, target_ms);
+            println!(
+                "| {} | {name} | {:.2} | {:.1} | {:.2} | {:.1} | {:.2} | {:.2} | {:.2} | {:.1} µs | {:.1} µs |",
+                profile.shape.name,
+                one.ms,
+                profile.tokens_per_second(one.ms),
+                two.ms,
+                profile.tokens_per_second(two.ms),
+                one.ms / two.ms,
+                two.idle_ms,
+                two_sparks(profile, lanes, plan, Wire::INSTANT).ms,
+                base(one.ms),
+                base(1e3 * profile.tokens_per_step / gate(profile))
+            );
+        }
+    }
+
+    println!("\n### 7.3 Sensitivity to the link, c1, K = 2, two lanes as on b809f2a\n");
+    println!("| Link | Base µs | Rail Gb/s | TP = 2 ms | tok/s |");
+    println!("|---|---:|---:|---:|---:|");
+    // G-T1 allows a median of 15 µs for 36,864 B, of which the payload takes 3.0.
+    let slowest = LinkModel { base_us: 12.0, ..LINK };
+    for (name, link) in [("ADR-009 assumption", LINK), ("fast", LINK_FAST), ("the slowest that passes G-T1", slowest), ("slow", LINK_SLOW)] {
+        let ms = two_sparks(&K2, B809F2A, plan, wire_of(&link)).ms;
+        println!("| {name} | {} | {} | {ms:.2} | {:.1} |", link.base_us, link.rail_gbit_s, K2.tokens_per_second(ms));
+    }
+
+    println!("\n### 7.4 Several streams: gate G-T4\n");
+    let [_, (_, c4, _), (slots, c8, ms)] = B809F2A_STREAMS;
+    let needed = 1.15 * 2.0 * c4;
+    println!("- K = 2 on one Spark, b809f2a [MEASURED]: {c4} tok/s at c4, {c8} at c8 ({ms} ms per step)");
+    println!("- the gate at c8: 1.5 × TP = 1 is {:.0} tok/s, a step of {:.1} ms", 1.5 * c8, ms / 1.5);
+    println!("- 1.15 × two engines at c4 is {needed:.0} tok/s, a step of {:.1} ms: {:.2} × TP = 1", ms * c8 / needed, needed / c8);
+    println!(
+        "- half of today's step is {:.1} ms, and the payload keeps the rail busy for {:.1} ms [ESTIMATE]",
+        ms / 2.0,
+        ms_from_ps(wire_of(&LINK).payload_ps(payload(&StepShape { slots, ..K2.shape })))
+    );
 }
