@@ -76,6 +76,7 @@ impl Mixed {
 
 #[cfg(test)]
 mod tests {
+    use super::super::math::close;
     use super::*;
 
     /// Two streams of two elements through a mix of rank one, worked out by hand.
@@ -92,7 +93,6 @@ mod tests {
             mix_in: [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0]].concat(),
             mix_out: vec![0.0, 1.0, -1.0, 2.0],
         };
-        let close = |a: &[f32], b: &[f32]| assert!(a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5), "{a:?}, expected {b:?}");
         // Root mean squares of 5: the mix reads 1.4, 0.2 · 2, 1 and −1, and its low rank silu(0.4 / 2).
         let mut h = [7.0, 1.0, 5.0, -5.0];
         let m = r.read(&h);

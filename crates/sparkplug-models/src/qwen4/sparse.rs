@@ -100,12 +100,16 @@ impl SparseIndex {
             st.keys.extend(key);
             st.open.clear();
         }
-        let mut q = rms_norm(&q, &self.q_norm, self.dim, self.eps);
+        Selection::best(&self.scores(st, position, &q), position + 1, self.group, self.budget)
+    }
+
+    /// What the query heads `q` at `position` make of every complete group.
+    fn scores(&self, st: &IndexState, position: usize, q: &[f32]) -> Vec<f32> {
+        let mut q = rms_norm(q, &self.q_norm, self.dim, self.eps);
         q.chunks_exact_mut(self.dim).for_each(|head| self.rotation.apply(head, position));
         let scale = (self.dim as f32).sqrt();
         let score = |key: &[f32]| q.chunks_exact(self.dim).map(|head| dot(head, key).max(0.0)).sum::<f32>() / scale;
-        let scores: Vec<f32> = st.keys.chunks_exact(self.dim).map(score).collect();
-        Selection::best(&scores, position + 1, self.group, self.budget)
+        st.keys.chunks_exact(self.dim).map(score).collect()
     }
 }
 
@@ -193,5 +197,99 @@ impl SparseAttention {
         st.v.truncate(position * kv);
         st.index.keys.truncate(position / self.index.group * self.index.dim);
         st.index.open = open.to_vec();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::math::close;
+    use super::*;
+
+    /// Two query heads and a key of two elements, over groups of two tokens. Inputs are unit vectors:
+    /// a matrix has a column per token.
+    fn index(rotary: usize, tokens: usize) -> SparseIndex {
+        SparseIndex {
+            heads: 2,
+            dim: 2,
+            group: 2,
+            budget: 2,
+            eps: 1e-7,
+            rotation: Rotation::new(1e4, rotary),
+            input: vec![0.0; 6 * tokens],
+            q_norm: vec![1.0; 2],
+            k_norm: vec![1.0; 2],
+        }
+    }
+
+    fn unit_vector(i: usize, n: usize) -> Vec<f32> {
+        (0..n).map(|j| (i == j) as u8 as f32).collect()
+    }
+
+    #[test]
+    fn a_key_is_the_norm_of_a_mean_turned_to_where_its_group_begins() {
+        // Two elements that turn: by one radian a position.
+        let mut x = index(2, 5);
+        for (token, k) in [[2.0, 0.0], [0.0, 2.0], [4.0, 0.0], [0.0, 0.0], [1.0, 7.0]].iter().enumerate() {
+            (x.input[4 * 5 + token], x.input[5 * 5 + token]) = (k[0], k[1]);
+        }
+        let mut st = IndexState::default();
+        let mut seen = vec![];
+        for p in 0..5 {
+            seen.push(x.step(&mut st, p, &unit_vector(p, 5)));
+        }
+        // The means are [1, 1] and [2, 0], their norms [1, 1] and [√2, 0]; the second begins at 2.
+        let r = 2f32.sqrt();
+        close(&st.keys, &[1.0, 1.0, r * 2f32.cos(), r * 2f32.sin()]);
+        close(&st.open, &[1.0, 7.0]);
+        // A group is there for the token that completes it, and then competes with the others.
+        let of = |groups: &[usize], tail: Range<usize>| Selection { groups: groups.to_vec(), tail };
+        assert_eq!(seen, [of(&[], 0..1), of(&[0], 2..2), of(&[0], 2..3), of(&[0], 4..4), of(&[0], 4..5)]);
+    }
+
+    #[test]
+    fn a_score_adds_what_the_heads_like_and_nothing_for_what_they_do_not() {
+        let x = index(0, 1);
+        let st = IndexState { keys: vec![1.0, 1.0, 2f32.sqrt(), 0.0, -1.0, 1.0], open: vec![] };
+        // The queries are [√2, 0] and [0, −√2] after their norm; dot products over √2.
+        close(&x.scores(&st, 0, &[3.0, 0.0, 0.0, -5.0]), &[1.0, 2f32.sqrt(), 0.0]);
+        // The first head likes the first two, the other the third. All in all the second is best.
+        close(&x.scores(&st, 0, &[3.0, 0.0, -1.0, 0.0]), &[1.0, 2f32.sqrt(), 1.0]);
+        // Turned together, a query and a key have the score they had: one step from each other here.
+        let x = index(2, 1);
+        let turned = IndexState { keys: vec![2f32.sqrt() * 8f32.cos(), 2f32.sqrt() * 8f32.sin()], open: vec![] };
+        close(&x.scores(&turned, 9, &[1.0, 0.0, -1.0, 0.0]), &[2f32.sqrt() * 1f32.cos()]);
+    }
+
+    /// Two q heads over one KV head and two tokens: the second token's output worked out by hand.
+    #[test]
+    fn two_tokens_through_the_attention_by_hand() {
+        let mut a = SparseAttention {
+            q_heads: 2,
+            kv_heads: 1,
+            head_dim: 2,
+            eps: 0.0,
+            rotation: Rotation::new(1e4, 0),
+            input: vec![0.0; 12 * 2],
+            q_norm: vec![1.0; 2],
+            k_norm: vec![1.0; 2],
+            output: (0..4).flat_map(|i| unit_vector(i, 4)).collect(),
+            index: index(0, 2),
+        };
+        let mut token = |t: usize, rows: [f32; 12]| rows.iter().enumerate().for_each(|(i, x)| a.input[i * 2 + t] = *x);
+        // Two q heads, k, v, and a gate for each element of the output.
+        token(0, [1.0, 0.0, 1.0, 0.0, 5.0, 0.0, 10.0, 20.0, 0.0, 0.0, 0.0, 0.0]);
+        token(1, [3.0, 0.0, 7.0, 7.0, 0.0, 9.0, 30.0, 40.0, 0.0, 100.0, -100.0, 0.0]);
+        let mut st = SparseState::default();
+        // Alone, a token attends to itself; its gates are half open.
+        close(&a.step(&mut st, &[1.0, 0.0]), &[5.0, 10.0, 5.0, 10.0]);
+        // The first head looks for the first key ([√2, 0] each, over √2), the second for both alike.
+        let p = 2f32.sqrt().exp() / (2f32.sqrt().exp() + 1.0);
+        let y = a.step(&mut st, &[0.0, 1.0]);
+        close(&y, &[(p * 10.0 + (1.0 - p) * 30.0) / 2.0, p * 20.0 + (1.0 - p) * 40.0, 0.0, 15.0]);
+        assert_eq!(st.selected, Selection { groups: vec![0], tail: 2..2 });
+        // A token the index leaves out is not looked at, however well its key fits.
+        a.index.budget = 0;
+        close(&a.step(&mut st, &[1.0, 0.0]), &[5.0, 10.0, 5.0, 10.0]);
+        assert_eq!(st.selected, Selection { groups: vec![], tail: 2..3 });
     }
 }

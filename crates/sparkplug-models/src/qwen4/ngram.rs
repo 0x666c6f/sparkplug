@@ -143,10 +143,7 @@ impl NgramLayer {
         let query = rms_norm(streams, &self.query_norm, self.dim, self.eps);
         let mut out = Vec::with_capacity(streams.len());
         for (k, q) in key.chunks_exact(self.dim).zip(query.chunks_exact(self.dim)) {
-            let a = dot(k, q) / (self.dim as f32).sqrt();
-            // The root of nothing less than 10⁻⁶, and nothing at all of zero.
-            let root = if a == 0.0 { 0.0 } else { a.abs().max(1e-6).sqrt().copysign(a) };
-            let g = sigmoid(root);
+            let g = sigmoid(signed_root(dot(k, q) / (self.dim as f32).sqrt()));
             out.extend(value.iter().map(|v| g * v));
         }
         let width = out.len();
@@ -157,5 +154,95 @@ impl NgramLayer {
         }
         st.window.drain(..width);
         out
+    }
+}
+
+/// `sign(a) · √|a|`. The root of nothing less than 10⁻⁶, and nothing at all of zero.
+fn signed_root(a: f32) -> f32 {
+    if a == 0.0 {
+        0.0
+    } else {
+        a.abs().max(1e-6).sqrt().copysign(a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::math::close;
+    use super::*;
+
+    fn dims() -> NgramDims {
+        NgramDims {
+            block: 0,
+            embed_dim: 2,
+            heads_per_n: 1,
+            max_n: 3,
+            conv: 2,
+            table_rows: 8,
+            multipliers: vec![1, 3, 5],
+            head_rows: vec![3, 5],
+            head_offsets: vec![0, 3],
+            eos: 2,
+        }
+    }
+
+    #[test]
+    fn hashes_by_hand() {
+        let hash = NgramHash::new(dims());
+        let mut c = hash.start();
+        // Before a text there are two ends of text: 7·1 ^ 2·3 = 1, a remainder of 1 by 3; and
+        // 1 ^ 2·5 = 11, a remainder of 1 by 5, in rows that begin at 3.
+        assert_eq!(hash.rows(&c, 7), [1, 3 + 1]);
+        hash.push(&mut c, 7);
+        // 4 ^ 7·3 = 17 and 17 ^ 2·5 = 27.
+        assert_eq!(hash.rows(&c, 4), [2, 3 + 2]);
+        hash.push(&mut c, 4);
+        // 6 ^ 4·3 = 10 and 10 ^ 7·5 = 41.
+        assert_eq!(hash.rows(&c, 6), [1, 3 + 1]);
+        hash.push(&mut c, 2);
+        assert_eq!(c, hash.start());
+    }
+
+    #[test]
+    fn a_root_keeps_its_sign_and_a_distance_from_zero() {
+        close(&[4.0, -4.0, 1e-9, -1e-9, 0.0].map(signed_root), &[2.0, -2.0, 1e-3, -1e-3, 0.0]);
+    }
+
+    /// Two streams of four elements, one that a token's key fits and one that it is the opposite of.
+    /// The convolution of the first element looks three tokens back in the first stream and at the
+    /// token itself in the second.
+    #[test]
+    fn what_is_added_to_the_streams_by_hand() {
+        let d = dims();
+        let mut layer = NgramLayer {
+            hash: NgramHash::new(d.clone()),
+            branches: 2,
+            dim: 4,
+            eps: 0.0,
+            // The keys are ones whatever the token's rows say. The value is [10, 0, 0, 0] for rows that
+            // read [1, 0] and [0, 10, 0, 0] for rows that read [0, 1].
+            input: [vec![1.0; 16], vec![10.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0]].concat(),
+            key_norm: vec![1.0; 8],
+            query_norm: vec![1.0; 8],
+            conv_norm: vec![1.0; 8],
+            conv: vec![0.0; 8 * d.conv],
+        };
+        (layer.conv[0], layer.conv[4 * 2 + 1]) = (100.0, 100.0);
+        let streams = [3.0, 3.0, 3.0, 3.0, -5.0, -5.0, -5.0, -5.0];
+        // Normalised, the queries are ones and minus ones: ±4 / √4, and the gates σ(±√2).
+        let g = 1.0 / (1.0 + (-2f32.sqrt()).exp());
+        let (hit, miss) = (10.0 * g, 10.0 * (1.0 - g));
+        let mut st = layer.start();
+        // The normalised value is [2, 0, 0, 0] whatever the gate made of it, and 100 · 2 is added to it.
+        close(&layer.step(&mut st, &[1.0, 0.0], &streams), &[hit, 0.0, 0.0, 0.0, miss + 200.0, 0.0, 0.0, 0.0]);
+        for _ in 1..3 {
+            close(&layer.step(&mut st, &[0.0, 1.0], &streams), &[0.0, hit, 0.0, 0.0, 0.0, miss, 0.0, 0.0]);
+        }
+        // Three tokens after the first.
+        close(&layer.step(&mut st, &[0.0, 1.0], &streams), &[200.0, hit, 0.0, 0.0, 0.0, miss, 0.0, 0.0]);
+        close(&layer.step(&mut st, &[0.0, 1.0], &streams), &[0.0, hit, 0.0, 0.0, 0.0, miss, 0.0, 0.0]);
+        // A stream at right angles to its key takes half.
+        let y = layer.step(&mut st, &[0.0, 1.0], &[1.0, -1.0, 1.0, -1.0, 2.0, 2.0, -2.0, -2.0]);
+        close(&y, &[0.0, 5.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0]);
     }
 }

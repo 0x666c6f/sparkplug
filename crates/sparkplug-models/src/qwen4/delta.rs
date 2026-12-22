@@ -105,3 +105,106 @@ impl GatedDeltaNet {
 pub(super) fn tap_sum(taps: &[f32], rows: &[f32], stride: usize) -> f32 {
     taps.iter().zip(rows.iter().step_by(stride)).map(|(t, x)| *t as f64 * *x as f64).sum::<f64>() as f32
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::math::close;
+    use super::*;
+
+    /// A mixer for inputs of `dim` whose matrices are zero, so that a token forgets half of what a
+    /// state holds, writes half of what it has to say (β) and lets half of the output through; the
+    /// convolution sees the current token alone, and the norm's weights are one.
+    fn still(key_heads: usize, value_heads: usize, key_dim: usize, value_dim: usize, conv: usize, dim: usize) -> GatedDeltaNet {
+        let (k, v) = (key_heads * key_dim, value_heads * value_dim);
+        GatedDeltaNet {
+            dims: DeltaNetDims { key_heads, value_heads, key_dim, value_dim, conv, gate: Gate::Sigmoid },
+            eps: 0.0,
+            input: vec![0.0; (2 * k + 2 * v) * dim],
+            decay_beta: vec![0.0; 2 * value_heads * dim],
+            conv: (0..(2 * k + v) * conv).map(|i| if i % conv == conv - 1 { 1.0 } else { 0.0 }).collect(),
+            decay: vec![0.0; 2 * value_heads],
+            norm: vec![1.0; value_dim],
+            output: vec![0.0; dim * v],
+        }
+    }
+
+    /// Two tokens with one key through two value heads, worked out by hand. The inputs are the unit
+    /// vectors, so a matrix has the first token's numbers in its first column and the second's in its
+    /// second; they are large where SiLU is to leave them alone.
+    #[test]
+    fn two_tokens_by_hand() {
+        let mut m = still(1, 2, 4, 2, 2, 2);
+        let column =
+            |m: &mut GatedDeltaNet, token: usize, first: usize, x: &[f32]| x.iter().enumerate().for_each(|(i, x)| m.input[(first + i) * 2 + token] = *x);
+        for token in 0..2 {
+            column(&mut m, token, 0, &[100.0]);
+            column(&mut m, token, 4, &[100.0]);
+        }
+        column(&mut m, 0, 8, &[32.0, 0.0, 0.0, 64.0]);
+        column(&mut m, 1, 8, &[0.0, 48.0, 96.0, 0.0]);
+        // The second token's gates: 3/4, 1/4, open, 1/2.
+        let ln3 = 3f32.ln();
+        column(&mut m, 1, 12, &[ln3, -ln3, 100.0, 0.0]);
+        // The second head forgets three quarters, and its second token replaces all it holds of the key.
+        m.decay[1] = 2f32.ln();
+        m.decay_beta[3 * 2 + 1] = 100.0;
+        m.norm = vec![1.0, 2.0];
+        m.output = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 1.0, 0.0]].concat();
+
+        let held = |st: &DeltaState| -> Vec<f32> { st.s.iter().step_by(4).copied().collect() };
+        let mut st = m.start();
+        let y = m.step(&mut st, &[1.0, 0.0]);
+        // Half of v, for the first element of the key.
+        close(&held(&st), &[16.0, 0.0, 0.0, 32.0]);
+        // The query is the key: o = [8, 0] and [0, 16], normalised [√2, 0] and [0, 2√2], and half of it.
+        let r = 2f32.sqrt();
+        close(&y, &[r / 2.0 + r, 0.0]);
+        let y = m.step(&mut st, &[0.0, 1.0]);
+        // [16, 0] / 2 = [8, 0], and halfway from there to [0, 48]; and [96, 0] whatever was there.
+        close(&held(&st), &[4.0, 24.0, 96.0, 0.0]);
+        // o = [2, 12] has a root mean square of √74.
+        let n = 74f32.sqrt();
+        close(&y, &[2.0 / n * 0.75, 2.0 * 12.0 / n * 0.25 + r]);
+        // The norm hides the root of the key's width but for its ε: here as large as the mean square of
+        // the first token's [8, 0].
+        m.eps = 32.0;
+        close(&m.step(&mut m.start(), &[1.0, 0.0]), &[0.5 + 16.0 / 160f32.sqrt(), 0.0]);
+        // Nothing was written under another key.
+        assert!(st.s.iter().enumerate().all(|(i, s)| i % 4 == 0 || *s == 0.0));
+    }
+
+    /// The oldest tap comes first, and what a token leaves for the next ones is what it was before the
+    /// convolution.
+    #[test]
+    fn the_convolution_reaches_back_over_the_tokens_before() {
+        let mut m = still(1, 1, 1, 1, 3, 2);
+        // q and k are constant, v is the token's second element.
+        (m.input[0], m.input[2], m.input[5]) = (100.0, 100.0, 1.0);
+        m.conv[6..].copy_from_slice(&[1.0, 10.0, 100.0]);
+        // β is 1: the state is the last v.
+        m.decay_beta[2] = 100.0;
+        let mut st = m.start();
+        let v: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|x| {
+                m.step(&mut st, &[1.0, *x]);
+                st.s.clone()
+            })
+            .collect();
+        close(&v, &[100.0, 210.0, 321.0, 432.0]);
+    }
+
+    /// Two value heads each write under the key of theirs, and read with its query.
+    #[test]
+    fn neighbouring_value_heads_share_a_key_head() {
+        let mut m = still(2, 4, 2, 1, 1, 1);
+        // The first key head asks for and writes to the first element, the second for the second.
+        for row in [0, 3, 4, 7] {
+            m.input[row] = 100.0;
+        }
+        m.input[8..12].copy_from_slice(&[20.0, 40.0, 60.0, 80.0]);
+        let mut st = m.start();
+        m.step(&mut st, &[1.0]);
+        close(&st.s, &[10.0, 0.0, 20.0, 0.0, 0.0, 30.0, 0.0, 40.0]);
+    }
+}

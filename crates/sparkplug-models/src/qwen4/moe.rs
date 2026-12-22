@@ -60,3 +60,34 @@ impl Moe {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::math::close;
+    use super::*;
+
+    /// Experts of one hidden element, two of three routed to, worked out by hand.
+    #[test]
+    fn two_routes_and_the_shared_expert_by_hand() {
+        // The gate reads the first element (SiLU leaves 100 alone), the up projection the second.
+        let expert = |out: [f32; 2]| Expert { input: vec![100.0, 0.0, 0.0, 1.0], output: out.to_vec() };
+        let m = Moe {
+            top_k: 2,
+            // Scores of 1, 3 and 1.
+            router: [[1.0, 0.0], [3.0, 0.0], [1.0, 0.0]].concat(),
+            experts: vec![expert([0.0, 0.01]), expert([0.01, 0.0]), expert([9.0, 9.0])],
+            shared: expert([0.02, 0.02]),
+            // Three quarters of it.
+            shared_gate: vec![3f32.ln(), 0.0],
+        };
+        let x = [1.0, 2.0];
+        close(&m.experts[1].run(&x), &[2.0, 0.0]);
+        // The heaviest first; of two equal scores the lower id has the last place. The weights are the
+        // softmax over the two, not over the three.
+        let p = 2f32.exp() / (2f32.exp() + 1.0);
+        let routes = m.route(&x);
+        assert_eq!(routes.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 0]);
+        close(&routes.iter().map(|r| r.1).collect::<Vec<_>>(), &[p, 1.0 - p]);
+        close(&m.run(&x), &[3.0 + 2.0 * p, 3.0 + 2.0 * (1.0 - p)]);
+    }
+}
