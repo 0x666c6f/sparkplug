@@ -16,6 +16,8 @@ it, and benchmarking it against the vLLM W25 v3 baseline with
 > - The first deployment on a Spark is therefore also the first test of this document.
 > - Every number below is tagged with its source. This document makes no performance claim of its
 >   own.
+> - `sparkplug doctor` (§5) has run on a DGX Spark, but only as a build without CUDA. Its test of the
+>   CUDA driver has never been executed.
 
 ## 1. Prerequisites
 
@@ -79,7 +81,8 @@ dd if=/var/lib/sparkplug/nemochonk-nano.splug iflag=nocache count=0 status=none
 
 The next start reads the file from disk, and every start after that finds it in 2 MiB folios. Each
 start logs `artifact pages: X of Y GiB mapped with 2 MiB entries (FilePmdMapped)` and exports the
-gauge `sparkplug_weights_pmd_mapped_bytes`. X close to Y is the good state.
+gauge `sparkplug_weights_pmd_mapped_bytes`. X close to Y is the good state. Without a start,
+`sparkplug doctor` (§5) tells which state the file is in. Only the file's owner and root can see it.
 
 ## 4. Configure
 
@@ -101,11 +104,44 @@ documents every entry. In short:
   `spark` as the baseline did), set
   `SPARKPLUG_EXTRA_ARGS="--served-model-name nemochonk-nano spark"`.
 - **Other flags.** Anything else goes in `SPARKPLUG_EXTRA_ARGS`, which is split on white space.
+- **A file of flags.** `SPARKPLUG_CONFIG=/etc/sparkplug/sparkplug.toml` adds a TOML file, which can
+  hold lists and comments, and which `sparkplug run` and `bench` can share (`--config`). The
+  [example](../deploy/systemd/sparkplug.toml.example) shows the syntax. A variable wins over the
+  file, whether `sparkplug.env` or the unit sets it: take the variables out of `sparkplug.env` that
+  the file is to set. `SPARKPLUG_HOST` and `SPARKPLUG_PORT` stay, because the readiness probe reads
+  them. The first line of the log says what the file sets and what a variable overrides. The server
+  reads the file itself, so the user `sparkplug` needs access to it:
+  `install -m 0644 deploy/systemd/sparkplug.toml.example /etc/sparkplug/sparkplug.toml`.
 
 Changes to the unit go in a drop-in (`systemctl edit sparkplug`), so that a reinstall of the unit
 file keeps them.
 
 ## 5. Run
+
+**Before the first start**, and whenever a start fails, ask `sparkplug doctor`. It takes the flags
+and variables of `serve` and says what would stop the server on this machine or slow it down. It
+loads no weights. Run it as the unit runs the server, with the same user, limits and variables:
+
+```sh
+systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=infinity \
+  -p EnvironmentFile=/etc/sparkplug/sparkplug.env /opt/sparkplug/bin/sparkplug doctor '$SPARKPLUG_EXTRA_ARGS'
+```
+
+| check | what it looks at |
+|---|---|
+| `driver` | the NVIDIA driver, its device nodes, and that CUDA starts |
+| `artifact` | the file opens, and its header and tables are intact; the weights are only checked with `--verify-payload` |
+| `page_cache` | how much of the weights is cached, and how much of that in 2 MiB folios (§3) |
+| `huge_pages` | the THP mode (§7) |
+| `memlock` | the locked-memory limit against what `--mlock` has to lock (§7) |
+| `memory` | the available memory against the weights, the slots, the prefix cache and the scratch space |
+| `port` | the address is free |
+
+Every finding comes with one line of advice. The exit code is the one `serve` would end with (§6), or 0
+if it would start. `--json` prints the same for a program. While the service runs, the doctor finds
+its port taken and its memory in use.
+
+Then start the service:
 
 ```sh
 systemctl daemon-reload
@@ -142,11 +178,11 @@ Exit codes ([API_AND_CLI.md](API_AND_CLI.md) §1.3):
 |---:|---|---|
 | 0 | stopped after a drain | |
 | 1 | unclassified failure | `journalctl -u sparkplug` |
-| 2 | usage: bad flag or value | the env file, `SPARKPLUG_EXTRA_ARGS` |
+| 2 | usage: bad flag or value | the env file, `SPARKPLUG_EXTRA_ARGS`, the file in `SPARKPLUG_CONFIG` |
 | 3 | invalid artifact: magic, version, checksum, truncation, architecture or recipe | `SPARKPLUG_MODEL`; reconvert with `--verify` |
 | 4 | device unsupported or CUDA initialisation failed | `nvidia-smi`, `ls -l /dev/nvidia*`, `sparkplug --version` says `cuda=on`; see §10 for the sandbox |
-| 5 | not enough memory for the configuration | another process on the unified memory, e.g. a vLLM still running (§8) |
-| 6 | I/O: the port is taken, or the artifact is unreadable | `ss -ltnp 'sport = :8000'`; the artifact is readable by `sparkplug` |
+| 5 | not enough memory for the configuration | another process on the unified memory, e.g. a vLLM still running (§8); `sparkplug doctor` (§5) names smaller values that fit |
+| 6 | I/O: the port is taken, or the artifact or the file in `SPARKPLUG_CONFIG` is unreadable | `ss -ltnp 'sport = :8000'`; `sparkplug` may read both files |
 | 7 | conversion source mismatch | (convert only) |
 | 9 | device fault while serving | journal, `dmesg` (Xid errors); the unit restarts |
 | 130 / 143 | a second SIGINT / SIGTERM during a drain | |
@@ -274,7 +310,8 @@ usual way.
 
 | symptom | check |
 |---|---|
-| the unit fails at once | `systemctl status sparkplug` shows the exit code (table in §6); the journal has the message |
+| the unit fails at once | `systemctl status sparkplug` shows the exit code (table in §6); the journal has the message; `sparkplug doctor` (§5) finds the common causes |
+| a setting of `sparkplug.toml` has no effect | a variable overrides it: the first line of the log names it (§4) |
 | `activating` for minutes, then a timeout | a cold disk or a slow first start: raise `TimeoutStartSec` and the probe's argument in a drop-in; the journal shows which stage is slow |
 | CUDA works from a shell, not under systemd | run it as the service user: `sudo -u sparkplug /opt/sparkplug/bin/sparkplug serve /var/lib/sparkplug/nemochonk-nano.splug --port 8001`. If that works, the sandbox is the cause: turn its options off one at a time in a drop-in (`NoNewPrivileges=no`, `ProtectKernelTunables=no`, …) |
 | `/dev/nvidia-uvm` is missing | the unit's `ExecStartPre` runs `nvidia-modprobe -u -c=0`; check that `/usr/bin/nvidia-modprobe` exists |

@@ -86,6 +86,22 @@ fn the_variable_names_the_file_and_help_needs_none() {
     }
 }
 
+/// `deploy/systemd/sparkplug.toml.example` as it is shipped, with nothing typed but what this machine
+/// needs: the tiny artifact and a free port.
+#[test]
+fn the_shipped_example_configures_serve() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/systemd/sparkplug.toml.example");
+    let o = run(&["doctor", s(&fixture().artifact), "--port", "0", "--json", "--config", example]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let server = Server::start(&["--config", example]);
+    let line = server.log.iter().find(|l| l.contains("sparkplug.toml.example")).unwrap_or_else(|| panic!("{:?}", server.log));
+    // `Server::start` types the rest: the artifact, --max-context and --checkpoint-budget.
+    assert!(line.ends_with("[serve] sets served_model_name, max_concurrency, mtp_k, residency, mlock"), "{line}");
+    assert_eq!(server.log.iter().position(|l| l == line), Some(0), "the first line of the log, as the example says: {:?}", server.log);
+    let models = server.get("/v1/models").1;
+    assert!(models.contains("\"id\":\"nemochonk-nano\"") && models.contains("\"id\":\"spark\""), "{models}");
+}
+
 /// The report of `bench --suite cold-start` lists the flags its servers ran with. They get no others:
 /// `[serve]` of the file is not read behind its back.
 #[test]

@@ -3,6 +3,7 @@
 #   /opt/sparkplug/bin/sparkplug              the release binary, built with --features cuda
 #   /opt/sparkplug/bin/sparkplug-wait-ready   deploy/systemd/sparkplug-wait-ready
 #   /etc/sparkplug/sparkplug.env              deploy/systemd/sparkplug.env.example, mode 0600
+#   /etc/sparkplug/sparkplug.toml             deploy/systemd/sparkplug.toml.example, if you want one
 #   /etc/systemd/system/sparkplug.service     this file
 #
 # Local changes belong in a drop-in (systemctl edit sparkplug), not in this file.

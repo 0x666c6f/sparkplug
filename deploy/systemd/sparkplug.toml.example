@@ -1,0 +1,32 @@
+# /etc/sparkplug/sparkplug.toml: flags of sparkplug in a file, a table for each command.
+# Runbook: docs/OPS_DEPLOY.md §4.
+#
+# sparkplug.service reads this file once /etc/sparkplug/sparkplug.env says
+#     SPARKPLUG_CONFIG=/etc/sparkplug/sparkplug.toml
+# A command typed by hand takes it with --config FILE.
+#
+# A key is the long name of a flag with _ for - (see sparkplug serve --help). The artifact is
+# `artifact`. Text is in quotes, a switch is true or false, a list is in brackets. An unknown key or
+# value ends sparkplug with exit code 2 and the number of the line.
+#
+# A typed flag wins over a variable, and a variable wins over this file. The unit and sparkplug.env set
+# variables, so a key works here only once its variable is gone from sparkplug.env. The first line of
+# the log names the keys that a variable overrides. Keep in sparkplug.env:
+#   SPARKPLUG_HOST, SPARKPLUG_PORT   sparkplug-wait-ready reads them there
+#   SPARKPLUG_API_KEY                everyone may read this file
+
+[serve]
+artifact = "/var/lib/sparkplug/nemochonk-nano.splug"
+
+# The names accepted in `model` and listed by /v1/models.
+served_model_name = ["nemochonk-nano", "spark"]
+
+max_concurrency = 8         # requests decoded at once, 1 to 16
+mtp_k = 2                   # drafted tokens per step, 0 to 2; 0 is exact decode
+max_context = 131072        # tokens per slot, a multiple of 64
+checkpoint_budget = "4GiB"  # memory for the prefix cache
+
+residency = "auto"          # where the weights live
+mlock = "auto"              # whether their pages are locked
+
+# [run] and [bench] can stand here as well, with the flags of those commands.
