@@ -1,14 +1,17 @@
 //! What the converter and `verify` refuse, so that an incomplete or damaged model never passes for a
-//! good one (docs/WEIGHT_FORMAT.md §8.2): an artifact that lacks a tensor, and an output
-//! replaced before its replacement has verified. Findings P2-13 and P2-15 of the W4 review; each test
-//! here failed before its fix.
+//! good one (docs/WEIGHT_FORMAT.md §8.2): an artifact that lacks a tensor, weights that are not
+//! finite, and an output replaced before its replacement has verified. Findings P2-13, P2-14 and
+//! P2-15 of the W4 review; each test here failed before its fix.
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 use sparkplug_core::RecipeId;
+use sparkplug_format::convert::safetensors::Checkpoint;
 use sparkplug_format::convert::stage;
 use sparkplug_format::fixture::parts::Parts;
 use sparkplug_format::fixture::{self, dense, muse};
+use sparkplug_format::formats::w25::W25File;
 use sparkplug_format::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN};
 use sparkplug_format::tables::SectionKind;
 use sparkplug_format::{convert, verify, ConvertOptions, FormatError, VerifyReport, VerifySources};
@@ -167,6 +170,28 @@ fn verify_needs_both_tokenizer_blobs() {
     }
 }
 
+/// Overwrites `bytes` at `at` of `path`, and returns what was there.
+fn overwrite(path: &Path, at: u64, bytes: &[u8]) -> Vec<u8> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let mut old = vec![0u8; bytes.len()];
+    f.read_exact_at(&mut old, at).unwrap();
+    f.write_all_at(bytes, at).unwrap();
+    old
+}
+
+/// Where element `i` of a checkpoint tensor is, and `v` as an element of its type. An MXFP4 scale
+/// has one value that is not a number, 0xFF.
+fn element(ck: &Checkpoint, name: &str, i: u64, v: f32) -> (PathBuf, u64, Vec<u8>) {
+    let e = ck.entry(name).unwrap();
+    let bytes = match e.dtype.as_str() {
+        "BF16" => ((v.to_bits() >> 16) as u16).to_le_bytes().to_vec(),
+        "F32" => v.to_le_bytes().to_vec(),
+        "U8" => vec![0xFF],
+        d => panic!("{name}: {d}"),
+    };
+    (ck.shards[e.shard].path.clone(), e.start + i * bytes.len() as u64, bytes)
+}
+
 fn options(checkpoint: &Path, output: &Path, recipe: RecipeId) -> ConvertOptions {
     let mut o = ConvertOptions::new(checkpoint, output);
     (o.recipe, o.reproducible, o.threads) = (recipe, true, Some(2));
@@ -178,6 +203,123 @@ fn listing(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     v.sort();
     v
+}
+
+/// P2-14. A NaN or an infinity in any tensor the converter reads, in whatever format it is stored:
+/// the conversion stops, names the tensor and the element, and writes nothing. (INT4 has no code for
+/// a NaN: one in `output.weight` was stored as −0.2153, the error folds ignored it, `verify` passed.)
+fn refuses_non_finite_weights(which: &str, dir: &Path, path: PathBuf, recipe: RecipeId) {
+    let out = dir.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let ck = Checkpoint::open(&path).unwrap();
+    let mut names: Vec<&String> = ck.tensors.keys().collect();
+    names.sort();
+    let mut refused = 0;
+    for (j, name) in names.into_iter().enumerate() {
+        // Muse-Glimmer's vision tower is left out; every E2M1 code is a number.
+        if name.contains("vision") || (name.contains(".experts.") && name.ends_with(".weight")) {
+            continue;
+        }
+        let last = ck.entry(name).unwrap().elems() - 1;
+        let (v, i) = [(f32::NAN, 0), (f32::INFINITY, last), (f32::NEG_INFINITY, last / 2)][j % 3];
+        let (file, at, bytes) = element(&ck, name, i, v);
+        let old = overwrite(&file, at, &bytes);
+        let mut o = options(&path, &out.join("x.splug"), recipe);
+        o.verify = false;
+        match convert(&o) {
+            Err(FormatError::Inventory(m)) => assert!(m.contains(name.as_str()) && m.contains("finite"), "{which} {name}: {m}"),
+            other => panic!("{which}: {v} in {name}[{i}] was converted: {other:?}"),
+        }
+        overwrite(&file, at, &old);
+        refused += 1;
+    }
+    assert!(refused > 20, "{which}: {refused} tensors");
+    assert_eq!(listing(&out), Vec::<String>::new(), "{which}: nothing is left of a refused conversion");
+    convert(&options(&path, &out.join("x.splug"), recipe)).unwrap();
+}
+
+#[test]
+fn a_hybrid_weight_that_is_not_finite_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture::write_checkpoint(dir.path(), 7).unwrap();
+    refuses_non_finite_weights("hybrid", dir.path(), paths.checkpoint, RecipeId::MXFP4);
+}
+
+#[test]
+fn a_dense_weight_that_is_not_finite_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dense::write_checkpoint(dir.path(), 7, dense::Variant::NATIVE).unwrap();
+    refuses_non_finite_weights("dense", dir.path(), path, RecipeId::INT4);
+}
+
+#[test]
+fn a_muse_weight_that_is_not_finite_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = muse::write_checkpoint(dir.path(), 7, muse::Variant::default()).unwrap();
+    refuses_non_finite_weights("muse", dir.path(), path, RecipeId::INT4);
+}
+
+/// The message says which element, as an index into the tensor's own shape.
+#[test]
+fn the_refusal_says_where_the_weight_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dense::write_checkpoint(dir.path(), 7, dense::Variant::NATIVE).unwrap();
+    let ck = Checkpoint::open(&path).unwrap();
+    let (file, at, bytes) = element(&ck, "output.weight", 3 * fixture::D as u64 + 17, f32::NAN);
+    overwrite(&file, at, &bytes);
+    let e = convert(&options(&path, &dir.path().join("x.splug"), RecipeId::INT4)).unwrap_err().to_string();
+    assert!(e.contains("output.weight[3, 17] is NaN"), "{e}");
+}
+
+/// The routed experts of a CHW25V01 file: FP16 scales, copied byte for byte.
+#[test]
+fn a_w25_scale_that_is_not_finite_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture::write_checkpoint(dir.path(), 7).unwrap();
+    let f = W25File::open(&paths.w25).unwrap();
+    let (planes, record) = f.header.geom().w25_sub_offsets();
+    let first = f.entries[0].data_offset + f.header.table_bytes();
+    let mut o = options(&paths.checkpoint, &dir.path().join("x.splug"), RecipeId::W25_INT4_MXFP8);
+    (o.w25, o.verify) = (Some(paths.w25.clone()), false);
+    for (expert, plane, bits) in [(0u64, 1, 0x7E00u16), (5, 3, 0x7C00), (7, 3, 0xFC00)] {
+        let at = first + expert * record + planes[plane] + 6;
+        let old = overwrite(&paths.w25, at, &bits.to_le_bytes());
+        let e = convert(&o).unwrap_err();
+        let m = e.to_string();
+        assert!(matches!(e, FormatError::Inventory(_)) && m.contains("finite") && m.contains(&format!("expert {expert}")), "{m}");
+        overwrite(&paths.w25, at, &old);
+    }
+    convert(&o).unwrap();
+}
+
+/// Finite weights whose range has no BF16 step: stored, they would decode to infinities.
+#[test]
+fn a_weight_too_large_for_its_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dense::write_checkpoint(dir.path(), 7, dense::Variant::NATIVE).unwrap();
+    let ck = Checkpoint::open(&path).unwrap();
+    for (i, v) in [(0, 3.3e38f32), (1, -3.3e38)] {
+        let (file, at, bytes) = element(&ck, "layers.0.feed_forward.w1.weight", i, v);
+        overwrite(&file, at, &bytes);
+    }
+    let e = convert(&options(&path, &dir.path().join("x.splug"), RecipeId::INT4)).unwrap_err().to_string();
+    assert!(e.contains("blk.0.mlp.w1") && e.contains("too large"), "{e}");
+}
+
+/// An artifact of a converter that copied a NaN verbatim: `verify` finds it without the sources.
+#[test]
+fn verify_finds_a_raw_value_that_is_not_finite() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = Parts::of(&std::fs::read(fixture::build_artifact(dir.path(), 7, RecipeId::MXFP4).unwrap().1.output).unwrap()).unwrap();
+    for (name, at, bytes, place) in [
+        ("embed.tok", 2 * (5 * 64 + 9), &0x7FC0u16.to_le_bytes()[..], "[5, 9] is NaN"),
+        ("blk.1.moe.router_biases", 12, &f32::INFINITY.to_le_bytes()[..], "[3] is inf"),
+    ] {
+        let mut p = good.clone();
+        p.tensor(name).1[at..at + bytes.len()].copy_from_slice(bytes);
+        let m = refusal(dir.path(), &p);
+        assert!(m.contains(&format!("{name}{place}")), "{m}");
+    }
 }
 
 /// P2-15. The new artifact verifies under a temporary name before it takes the output's: when it does
@@ -203,8 +345,16 @@ fn a_replacement_that_does_not_verify_replaces_nothing() {
     let e = convert(&o).unwrap_err();
     assert!(matches!(e, FormatError::Checksum(_)), "{e}");
     same("a verification that fails");
+    // The conversion itself fails.
+    let ck = Checkpoint::open(&other).unwrap();
+    let (file, at, bytes) = element(&ck, "norm.weight", 0, f32::NAN);
+    let was = overwrite(&file, at, &bytes);
+    o.damage_before_verify = false;
+    assert!(matches!(convert(&o), Err(FormatError::Inventory(_))));
+    same("a conversion that fails");
+    overwrite(&file, at, &was);
     // Without the verification there is nothing to replace it with.
-    (o.damage_before_verify, o.verify) = (false, false);
+    o.verify = false;
     let e = convert(&o).unwrap_err().to_string();
     assert!(e.contains("model.splug exists") && e.contains("verif"), "{e}");
     same("an unverified replacement");

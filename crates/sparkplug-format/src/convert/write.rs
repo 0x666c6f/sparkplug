@@ -57,8 +57,20 @@ fn read_stack_f32(inp: &Inputs, parts: &[String]) -> Result<Vec<f32>, FormatErro
     Ok(w)
 }
 
+/// The largest |stored − source|. A stored value that is not a number counts as infinitely far:
+/// `f32::max` alone would pass over it.
 fn int4_error(m: &Int4Matrix, w: &[f32]) -> f32 {
-    (0..m.n).flat_map(|r| (0..m.k).map(move |c| (r, c))).fold(0f32, |a, (r, c)| a.max((m.value(r, c) - w[r * m.k + c]).abs()))
+    let worse = |a: f32, e: f32| if e.is_nan() { f32::INFINITY } else { a.max(e) };
+    (0..m.n).flat_map(|r| (0..m.k).map(move |c| (r, c))).fold(0f32, |a, (r, c)| worse(a, (m.value(r, c) - w[r * m.k + c]).abs()))
+}
+
+/// The record of a tensor whose stored values were compared with the source. An error that is not
+/// finite is a finite weight that its format cannot hold.
+fn measured(t: &Planned, crc: u32, lossless: bool, max_abs_err: f32) -> Result<Written, FormatError> {
+    if !max_abs_err.is_finite() {
+        return Err(FormatError::Inventory(format!("{}: a weight is too large for {}", t.name, t.format.name())));
+    }
+    Ok(Written { crc, lossless, max_abs_err })
 }
 
 fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
@@ -87,7 +99,7 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
     let (n, k) = (t.shape[0] as usize, t.shape.get(1).copied().unwrap_or(0) as usize);
     match &t.src {
         Src::Raw(parts) => {
-            let chunks: Vec<Vec<u8>> = parts.iter().map(|p| inp.ckpt.read(p)).collect::<Result<_, _>>()?;
+            let chunks: Vec<Vec<u8>> = parts.iter().map(|p| inp.ckpt.read_finite(p)).collect::<Result<_, _>>()?;
             exact(put(file, path, t, &raw::concat(&chunks))?)
         }
         Src::Int4(parts) => {
@@ -96,20 +108,18 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             let m = match hd {
                 Some(h) if t.role == TensorRole::HeadInt4 => &h.head,
                 _ => {
-                    owned = int4::quantize(&w, n, k);
+                    owned = int4::try_quantize(&w, n, k)?;
                     &owned
                 }
             };
             let err = int4_error(m, &w);
-            let crc = put(file, path, t, &int4::pack(m))?;
-            Ok(Written { crc, lossless: err == 0.0, max_abs_err: err })
+            measured(t, put(file, path, t, &int4::pack(m))?, err == 0.0, err)
         }
         Src::Int4Rope { parts, rope } => {
             let w = rope.apply(&read_stack_f32(inp, parts)?, k);
-            let m = int4::quantize(&w, n, k);
+            let m = int4::try_quantize(&w, n, k)?;
             let err = int4_error(&m, &w);
-            let crc = put(file, path, t, &int4::pack(&m))?;
-            Ok(Written { crc, lossless: err == 0.0, max_abs_err: err })
+            measured(t, put(file, path, t, &int4::pack(&m))?, err == 0.0, err)
         }
         Src::RopeInvFreq => {
             let dd = inp.dims.dense.as_ref().ok_or_else(|| FormatError::Invalid("RoPE frequencies of a model that is not dense".into()))?;
@@ -117,11 +127,11 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
         }
         Src::Centered(parts) => {
             let (b, err) = muse::centered(&read_stack_f32(inp, parts)?);
-            Ok(Written { crc: put(file, path, t, &b)?, lossless: err == 0.0, max_abs_err: err })
+            measured(t, put(file, path, t, &b)?, err == 0.0, err)
         }
         Src::NormedRows { part, eps } => {
             let (b, err) = muse::normed_rows(&inp.ckpt.read_f32(part)?, k, *eps);
-            Ok(Written { crc: put(file, path, t, &b)?, lossless: err == 0.0, max_abs_err: err })
+            measured(t, put(file, path, t, &b)?, err == 0.0, err)
         }
         Src::DraftHead => {
             let h = hd.ok_or_else(|| FormatError::Invalid("draft head without the LM head".into()))?;
@@ -133,14 +143,12 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             let w = read_stack_f32(inp, &bases.iter().map(|b| format!("{b}.weight")).collect::<Vec<_>>())?;
             let s = read_stack_f32(inp, &bases.iter().map(|b| format!("{b}.qscale_weight")).collect::<Vec<_>>())?;
             let m = mxfp8::from_checkpoint(&w, &s, n, k).map_err(|e| FormatError::Inventory(format!("{}: {e}", t.name)))?;
-            let crc = put(file, path, t, &mxfp8::pack(&m))?;
-            Ok(Written { crc, lossless: m.lossless, max_abs_err: m.max_abs_err })
+            measured(t, put(file, path, t, &mxfp8::pack(&m))?, m.lossless, m.max_abs_err)
         }
         Src::Mxfp8Online(name) => {
             let w = inp.ckpt.read_f32(name)?;
-            let m = mxfp8::online(&w, n, k);
-            let crc = put(file, path, t, &mxfp8::pack(&m))?;
-            Ok(Written { crc, lossless: m.lossless, max_abs_err: m.max_abs_err })
+            let m = mxfp8::try_online(&w, n, k)?;
+            measured(t, put(file, path, t, &mxfp8::pack(&m))?, m.lossless, m.max_abs_err)
         }
         Src::W25(layer) => {
             let w25 = inp.w25.as_ref().ok_or_else(|| FormatError::Inventory("W25 experts without --w25".into()))?;
@@ -154,6 +162,7 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
                 let cnt = per.min(experts - e);
                 let mut buf = vec![0u8; (cnt * rec) as usize];
                 w25.read_records(*layer, e, &mut buf)?;
+                w25.check_scales(*layer, e, &buf)?;
                 file.write_all_at(&buf, t.offset + e * rec).map_err(io(path))?;
                 crc = crc32c_append(crc, &buf);
                 e += cnt;
@@ -167,7 +176,10 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
                 let x = format!("{prefix}.experts.{e}");
                 let mut rec = Vec::with_capacity(t.stride as usize);
                 let r = |s: &str| inp.ckpt.read(&format!("{x}.{s}"));
-                mxfp4::assemble(g, &r("w1.weight")?, &r("w1.weight_scale")?, &r("w2.weight")?, &r("w2.weight_scale")?, &mut rec)?;
+                mxfp4::assemble(g, &r("w1.weight")?, &r("w1.weight_scale")?, &r("w2.weight")?, &r("w2.weight_scale")?, &mut rec).map_err(|e| match e {
+                    FormatError::Inventory(m) => FormatError::Inventory(format!("{x}.{m}")),
+                    e => e,
+                })?;
                 file.write_all_at(&rec, t.offset + e * t.stride).map_err(io(path))?;
                 crc = crc32c_append(crc, &rec);
             }
@@ -387,7 +399,7 @@ pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
         (true, Some(parts)) => Some(pool.install(|| -> Result<HeadDerived, FormatError> {
             let (d, v) = (plan.dims.d as usize, plan.dims.vocab as usize);
             let w = read_stack_f32(&inp, &parts)?;
-            let head = int4::quantize(&w, v, d);
+            let head = int4::try_quantize(&w, v, d)?;
             let q2 = plan.tensors.iter().any(|t| t.src == Src::Q2Codes).then(|| q2::build(&head));
             Ok(HeadDerived { head, q2 })
         })?),

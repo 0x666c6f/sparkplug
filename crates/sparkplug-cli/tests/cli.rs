@@ -144,9 +144,17 @@ fn a_checkpoint_that_differs_from_its_params_exits_7() {
 /// rename first. Every way of not getting there leaves the old file, and no temporary one.
 #[test]
 fn convert_force_replaces_an_artifact_only_by_one_that_verified() {
+    use sparkplug_format::convert::safetensors::Checkpoint;
+    use std::os::unix::fs::FileExt;
     let dir = tempfile::tempdir().unwrap();
     let ckpt = |name: &str, seed| fixture::dense::write_checkpoint(&dir.path().join(name), seed, fixture::dense::Variant::NATIVE).unwrap();
-    let (first, second) = (ckpt("a", 7), ckpt("b", 8));
+    let (first, second, poisoned) = (ckpt("a", 7), ckpt("b", 8), ckpt("c", 9));
+    {
+        let ck = Checkpoint::open(&poisoned).unwrap();
+        let e = ck.entry("output.weight").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&ck.shards[e.shard].path).unwrap();
+        f.write_all_at(&0x7FC0u16.to_le_bytes(), e.start).unwrap();
+    }
     let out = dir.path().join("out");
     std::fs::create_dir(&out).unwrap();
     let target = out.join("model.splug");
@@ -158,9 +166,11 @@ fn convert_force_replaces_an_artifact_only_by_one_that_verified() {
     let o = convert(&first, &[]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let old = std::fs::read(&target).unwrap();
-    for (ck, flags, exit, why) in
-        [(&second, &[][..], 6, "use --force to overwrite"), (&second, &["--force", "--no-verify"], 6, "only an artifact that has verified replaces it")]
-    {
+    for (ck, flags, exit, why) in [
+        (&second, &[][..], 6, "use --force to overwrite"),
+        (&second, &["--force", "--no-verify"], 6, "only an artifact that has verified replaces it"),
+        (&poisoned, &["--force"], 7, "output.weight[0, 0] is NaN"),
+    ] {
         let o = convert(ck, flags);
         assert_eq!(code(&o), exit, "{flags:?}: {}", stderr(&o));
         assert!(stderr(&o).contains(why), "{flags:?}: {}", stderr(&o));

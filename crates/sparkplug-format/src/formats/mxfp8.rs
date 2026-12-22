@@ -2,7 +2,7 @@
 use sparkplug_core::layouts::mxfp8_stride;
 use sparkplug_core::numerics::{e4m3_to_f32, f32_to_e4m3};
 
-use super::frag;
+use super::{first_non_finite, frag, not_finite};
 use crate::FormatError;
 
 /// A quantized matrix before packing.
@@ -52,6 +52,13 @@ pub fn pow2_e8m0(s: f32) -> Option<u8> {
     (0..=254).contains(&b).then_some(b as u8)
 }
 
+fn check_finite(w: &[f32], n: usize, k: usize) -> Result<(), FormatError> {
+    match first_non_finite(w) {
+        Some(i) => Err(FormatError::Inventory(not_finite("weight", &[n as u64, k as u64], i, w[i]))),
+        None => Ok(()),
+    }
+}
+
 fn finish(w: &[f32], n: usize, k: usize, scales: &[f32], e8m0: Vec<u8>) -> Mxfp8Matrix {
     let g = k / 32;
     let mut codes = vec![0u8; n * k];
@@ -74,12 +81,13 @@ fn finish(w: &[f32], n: usize, k: usize, scales: &[f32], e8m0: Vec<u8>) -> Mxfp8
 }
 
 /// Converts a BF16 weight with the checkpoint's F32 per-(row, 32-column) scales
-/// (`quantize_weight_to_mxfp8`): every scale must be an exact power of two.
+/// (`quantize_weight_to_mxfp8`): every weight must be finite, every scale an exact power of two.
 pub fn from_checkpoint(w: &[f32], qscale: &[f32], n: usize, k: usize) -> Result<Mxfp8Matrix, FormatError> {
     assert_eq!(w.len(), n * k);
     if k % 32 != 0 || qscale.len() != n * (k / 32) {
         return Err(FormatError::Inventory(format!("qscale has {} entries for [{n}, {k}]", qscale.len())));
     }
+    check_finite(w, n, k)?;
     let mut e8m0 = Vec::with_capacity(qscale.len());
     for (i, &s) in qscale.iter().enumerate() {
         e8m0.push(pow2_e8m0(s).ok_or_else(|| FormatError::Inventory(format!("qscale[{i}] = {s} is not a power of two")))?);
@@ -109,9 +117,16 @@ pub fn online_exponent(amax: f32) -> i32 {
     e.clamp(-126, 127)
 }
 
-/// Quantizes a matrix with online scales (latent projections).
+/// [`try_online`] of weights that are known to be finite. Panics on any other.
 pub fn online(w: &[f32], n: usize, k: usize) -> Mxfp8Matrix {
+    try_online(w, n, k).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Quantizes a matrix with online scales (latent projections). A weight that is NaN or infinite is
+/// refused.
+pub fn try_online(w: &[f32], n: usize, k: usize) -> Result<Mxfp8Matrix, FormatError> {
     assert_eq!(w.len(), n * k);
+    check_finite(w, n, k)?;
     let g = k / 32;
     let mut scales = vec![0f32; n * g];
     let mut e8m0 = vec![0u8; n * g];
@@ -123,7 +138,7 @@ pub fn online(w: &[f32], n: usize, k: usize) -> Mxfp8Matrix {
             e8m0[r * g + gi] = (e + 127) as u8;
         }
     }
-    finish(w, n, k, &scales, e8m0)
+    Ok(finish(w, n, k, &scales, e8m0))
 }
 
 /// Packs into `N/16` tiles of `mxfp8_stride(K)` bytes.
@@ -195,6 +210,18 @@ mod tests {
         let m2 = from_checkpoint(&w2, &vec![0.25; n], n, k).unwrap();
         assert!(!m2.lossless);
         assert!(from_checkpoint(&w, &vec![0.3; n], n, k).is_err());
+    }
+
+    #[test]
+    fn a_weight_that_is_not_finite_has_no_code() {
+        let (n, k) = (16, 32);
+        for v in [f32::NAN, f32::INFINITY] {
+            let mut w = vec![0.5f32; n * k];
+            w[2 * k + 5] = v;
+            let want = Err(FormatError::Inventory(format!("weight[2, 5] is {v}: a weight must be finite")));
+            assert_eq!(try_online(&w, n, k), want);
+            assert_eq!(from_checkpoint(&w, &vec![0.25; n], n, k), want);
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use super::safetensors::Checkpoint;
 use crate::checksum::{blake3, crc32c_append};
 use crate::formats::int4;
 use crate::formats::w25::W25File;
-use crate::formats::{mxfp4, mxfp8, q2};
+use crate::formats::{mxfp4, mxfp8, not_finite, q2, raw};
 use crate::header::{FLAG_HAS_Q2_SCREEN, FOOTER_BYTES};
 use crate::reader::Artifact;
 use crate::tables::SectionKind;
@@ -262,13 +262,26 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
                 }
                 hasher.update(&gap);
             }
-            let mut crc = 0u32;
+            let width = match t.format() {
+                Some(TensorFormat::RawBf16) => 2,
+                Some(TensorFormat::RawF32) => 4,
+                _ => 0,
+            };
+            let (mut crc, mut done, mut poison) = (0u32, 0, None);
             r.stream(t.offset, t.bytes, &mut |b| {
                 crc = crc32c_append(crc, b);
                 hasher.update(b);
+                if width > 0 && poison.is_none() {
+                    poison = raw::first_non_finite(b, width).map(|(i, v)| (done / width + i, v));
+                }
+                done += b.len();
             })?;
             if crc != t.crc32c {
                 return Err(bad(format!("tensor {} CRC32C", t.name)));
+            }
+            if let Some((i, v)) = poison {
+                let shape: Vec<u64> = t.dims().iter().map(|&x| x as u64).collect();
+                return Err(FormatError::Invalid(not_finite(&t.name, &shape, i, v)));
             }
             cur = t.offset + t.bytes;
         }
@@ -398,7 +411,7 @@ fn sample_check(
                         }
                         _ => source_row(ck, parts, row)?,
                     };
-                    let q = int4::quantize(&w, 1, k);
+                    let q = int4::try_quantize(&w, 1, k)?;
                     let got = row_of(&decode_tile(r, t, row / 16)?, row % 16);
                     for (c, &g) in got.iter().enumerate() {
                         let want = q.value(0, c);
@@ -426,7 +439,7 @@ fn sample_check(
             }
             (Src::Mxfp8Online(name), Some(ck)) => {
                 for row in sample_rows(n, k, ti as u64) {
-                    let m = mxfp8::online(&source_row(ck, std::slice::from_ref(name), row)?, 1, k);
+                    let m = mxfp8::try_online(&source_row(ck, std::slice::from_ref(name), row)?, 1, k)?;
                     let got = row_of(&decode_tile(r, t, row / 16)?, row % 16);
                     if (0..k).any(|c| got[c] != m.value(0, c)) {
                         return Err(mismatch(t, format!("row {row}")));
@@ -460,7 +473,7 @@ fn sample_check(
             // Derived from the parameters alone.
             (Src::RopeInvFreq, _) => {
                 let dd = dims.dense.as_ref().ok_or_else(|| FormatError::Invalid(format!("{}: RoPE frequencies of a model that is not dense", t.name)))?;
-                if r.at(t.offset, t.bytes)? != crate::formats::raw::f32_bytes(&dd.rope_table().1) {
+                if r.at(t.offset, t.bytes)? != raw::f32_bytes(&dd.rope_table().1) {
                     return Err(mismatch(t, "inverse frequencies".into()));
                 }
                 checked = 1;

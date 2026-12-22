@@ -967,6 +967,12 @@ changes in this section:
    - Draft head: select rows, quantize, pack (§6.8).
    - `META_TOKTAB`: parse `tekken.json`, build §5.3.
    Each worker computes the tensor's CRC32C; a per-section BLAKE3 is computed over the written bytes.
+
+   **Every weight is finite.** A NaN or an infinity in a BF16 or F32 source, a UE8M0 scale of `0xFF`, an
+   FP16 scale of a W25 record that is not finite, or a finite weight that its format cannot hold (the BF16
+   scale of an INT4 group overflows) fails the conversion (exit 7) with the tensor's name, the position and
+   the value: `output.weight[3, 17] is NaN: a weight must be finite`. A quantizer would turn such a weight
+   into some finite number that no checksum can question. The rule holds for every tensor the converter reads.
 4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`. A crash up to here
    leaves no file with a valid header and footer. The artifact is complete now and has its temporary name.
 5. **Verify** (on by default; also `sparkplug convert --verify FILE.splug` on an existing artifact). Hold the
@@ -976,10 +982,10 @@ changes in this section:
    roles this version does not know are passed over, §3.1; so are the two that an EAGLE-3 drafter adds,
    [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4. The Q2 screen and the draft head may be
    left out by choice, each as a whole; the header's flags and the provenance say whether they were.) Then
-   re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check `META_TOKTAB` against
-   `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights per tensor back to floating point
-   to compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤
-   scale/2` for unclipped `INT4G32_T16` groups).
+   re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check that every `RAW_BF16` and
+   `RAW_F32` value is finite, check `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic
+   sample of 4,096 weights per tensor back to floating point to compare against the source within the format's
+   bound (exact for `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
 6. **Publish.** `rename` the verified file to the output's name, then `fsync` the directory. Whatever fails
    before that, the output is what it was: absent, or the artifact it held; the temporary file is removed (a
    process that is killed leaves `OUT.splug.tmp.<pid>`, never a broken `OUT.splug`). An existing output is
@@ -1119,7 +1125,8 @@ A conforming reader MUST:
    the tensors that happen to be there: read off the table, an artifact with its last block missing is a
    smaller model that runs.
 
-A conforming writer MUST produce zero padding, sorted tables, and checksums for every tensor and section.
+A conforming writer MUST produce zero padding, sorted tables, checksums for every tensor and section, and no
+value that is not finite.
 
 ## 10. Test vectors
 
