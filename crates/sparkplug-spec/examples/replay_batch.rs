@@ -9,7 +9,7 @@
 //! The requests are those of `replay_corpus`, cut at 384 tokens: one of every scenario in turn, or
 //! those of one kind of text. A drafter is forgotten between two of them. How often drafts are right
 //! is counted; every time is a model's, so tokens per second are `[ESTIMATE]`: of the step model, and
-//! of a line through what main measured on the device.
+//! of a line through what main measured on the device. `--seed N` redraws the simulated MTP drafter.
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -23,7 +23,7 @@ use sparkplug_spec::{DrafterPool, HybridConfig, MtpBeside, SpecError};
 mod corpus;
 use corpus::{load, scenarios, tokenizers, Scenario};
 
-const USAGE: &str = "usage: replay_batch [--rev REV] [--tekken PATH] [--threads N]";
+const USAGE: &str = "usage: replay_batch [--rev REV] [--tekken PATH] [--seed N] [--threads N]";
 /// Tokens a request emits at most.
 const BUDGET: usize = 384;
 const STREAMS: [usize; 5] = [1, 2, 4, 8, 16];
@@ -99,7 +99,7 @@ fn traffic<'a>(of: &[&'a Scenario], n: usize) -> Vec<Request<'a>> {
     out
 }
 
-fn measure(traffic: &[Vec<Request<'_>>], runs: &[Run], threads: usize) -> Vec<BatchReport> {
+fn measure(traffic: &[Vec<Request<'_>>], runs: &[Run], mtp: SimulatedMtp, threads: usize) -> Vec<BatchReport> {
     let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![BatchReport::default(); runs.len()]));
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, runs.len()) {
@@ -108,7 +108,7 @@ fn measure(traffic: &[Vec<Request<'_>>], runs: &[Run], threads: usize) -> Vec<Ba
                 let Some(run) = runs.get(i) else { break };
                 let pool = DrafterPool::new(run.cfg.streams, HybridConfig::default()).unwrap();
                 let mut c = Coordinator::new(pool, run.cfg).unwrap();
-                let report = replay_batch(&mut c, &traffic[run.traffic], Some(SimulatedMtp::LIVE), |c, asks, plan| run.planner.plan(c, asks, plan)).unwrap();
+                let report = replay_batch(&mut c, &traffic[run.traffic], Some(mtp), |c, asks, plan| run.planner.plan(c, asks, plan)).unwrap();
                 out.lock().unwrap()[i] = report;
             });
         }
@@ -136,7 +136,7 @@ fn rates(of: &[BatchReport]) -> String {
 
 const RATES: [&str; 8] = ["", "MTP, K = 2", "MTP, K = 1", "uncoordinated", "uniform", "Δ", "ragged", "Δ"];
 
-fn print(all: &[Scenario], threads: usize) {
+fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
     let mut kinds: Vec<&str> = all.iter().map(|s| s.kind).collect();
     kinds.dedup();
     let of_kind = |kind: &str| all.iter().filter(|s| s.kind == kind && !s.seqs.is_empty()).collect::<Vec<_>>();
@@ -165,7 +165,7 @@ fn print(all: &[Scenario], threads: usize) {
             }
         }
     }
-    let reports = measure(&requests, &runs, threads);
+    let reports = measure(&requests, &runs, mtp, threads);
     let mut reports = reports.chunks(runs.len() / costs.len());
     for (name, _) in costs {
         let mut of = reports.next().unwrap();
@@ -217,12 +217,13 @@ fn print(all: &[Scenario], threads: usize) {
 }
 
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let (mut rev, mut tekken, mut threads) = ("HEAD".to_string(), None, 8);
+    let (mut rev, mut tekken, mut mtp, mut threads) = ("HEAD".to_string(), None, SimulatedMtp::LIVE, 8);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} takes a value\n{USAGE}"));
         match arg.as_str() {
             "--rev" => rev = value()?,
             "--tekken" => tekken = Some(value()?),
+            "--seed" => mtp.seed = value()?.parse::<u32>().map_err(|_| "--seed takes a number")?.into(),
             "--threads" => threads = value()?.parse().map_err(|_| "--threads takes a number")?,
             _ => return Err(USAGE.into()),
         }
@@ -232,7 +233,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     for tok in &mut tokenizers {
         let all = scenarios(&corpus, 64, tok);
         println!("# Tokenizer `{}`, revision `{}`: {} scenarios", tok.name(), corpus.rev, all.len());
-        print(&all, threads);
+        print(&all, mtp, threads);
         println!();
     }
     Ok(())

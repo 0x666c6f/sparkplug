@@ -9,7 +9,7 @@
 //! The scenarios, the tokenizers and the simulated MTP drafter are those of `replay_corpus`. How
 //! often drafts are right is `[MEASURED-CPU-REPLAY]`; tokens per second are `[ESTIMATE]`, the step
 //! model's, and so is everything beside the simulated drafter, whose wrong drafts are never the
-//! lookup drafter's. Means are geometric, over scenarios.
+//! lookup drafter's. Means are geometric, over scenarios. `--seed N` redraws that drafter.
 use std::process::ExitCode;
 
 use sparkplug_spec::acceptance::Priors;
@@ -21,18 +21,18 @@ use sparkplug_spec::{HybridConfig, HybridDrafter, Shape, StepCosts};
 mod corpus;
 use corpus::{each, geomean, load, scenarios, tokenizers, Scenario};
 
-const USAGE: &str = "usage: replay_shapes [--rev REV] [--tekken PATH] [--threads N]";
+const USAGE: &str = "usage: replay_shapes [--rev REV] [--tekken PATH] [--seed N] [--threads N]";
 /// The bounds on a window: what the device's kernels compute exactly today, and the control block's.
 const ROOMS: [usize; 2] = [3, 7];
 
 /// The hybrid drafter over the sequences of a scenario in turn, as one engine slot serves its
 /// requests.
-fn replay(s: &Scenario, cfg: HybridConfig, mtp: bool) -> TreeReport {
+fn replay(s: &Scenario, cfg: HybridConfig, mtp: Option<SimulatedMtp>) -> TreeReport {
     let mut d = HybridDrafter::new(cfg).unwrap();
     let mut r = TreeReport::default();
     for (i, q) in s.seqs.iter().enumerate() {
         d.begin(&q.tokens[..q.prompt]);
-        let mtp = mtp.then_some(SimulatedMtp { seed: i as u64, ..SimulatedMtp::LIVE });
+        let mtp = mtp.map(|m| SimulatedMtp { seed: m.seed << 32 | i as u64, ..m });
         replay_trees(&mut d, &q.tokens, q.prompt, mtp, &mut r).unwrap();
     }
     r
@@ -123,7 +123,7 @@ const SHAPES: [Shape; 3] = [Shape::Chain, Shape::Joined, Shape::Tree];
 /// Of every scenario: by bound on the window, then by shape.
 type Runs = Vec<[[TreeReport; 3]; 2]>;
 
-fn runs(all: &[Scenario], threads: usize, costs: StepCosts, mtp: bool) -> Runs {
+fn runs(all: &[Scenario], threads: usize, costs: StepCosts, mtp: Option<SimulatedMtp>) -> Runs {
     let cfg = |max_drafts, shape| HybridConfig { max_drafts, shape, costs, ..Default::default() };
     each(all, threads, |s| ROOMS.map(|k| SHAPES.map(|shape| replay(s, cfg(k, shape), mtp))))
 }
@@ -160,9 +160,9 @@ fn row(name: &str, all: &[Scenario], runs: &Runs, of: impl Fn(&Scenario) -> bool
     println!("| {name} | {} |", cells.join(" | "));
 }
 
-fn print_shapes(all: &[Scenario], threads: usize) {
+fn print_shapes(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
     let costs = StepCosts::default();
-    let [alone, beside] = [false, true].map(|mtp| runs(all, threads, costs, mtp));
+    let [alone, beside] = [None, Some(mtp)].map(|mtp| runs(all, threads, costs, mtp));
     for (title, runs) in [("The lookup drafter alone, tok/s [ESTIMATE]", &alone), ("Beside the MTP drafter, tok/s [ESTIMATE]", &beside)] {
         table(title, &COLUMNS);
         let mut kinds: Vec<&str> = all.iter().map(|s| s.kind).collect();
@@ -173,18 +173,19 @@ fn print_shapes(all: &[Scenario], threads: usize) {
         row("**all**", all, runs, |_| true);
         if std::ptr::eq(runs, &beside) {
             let free = StepCosts { jump_ms: 0.0, ..costs };
-            row(&format!("**all**, at 0 instead of {:.2} ms per jump", costs.jump_ms), all, &self::runs(all, threads, free, true), |_| true);
+            row(&format!("**all**, at 0 instead of {:.2} ms per jump", costs.jump_ms), all, &self::runs(all, threads, free, Some(mtp)), |_| true);
         }
     }
 }
 
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let (mut rev, mut tekken, mut threads) = ("HEAD".to_string(), None, 8);
+    let (mut rev, mut tekken, mut mtp, mut threads) = ("HEAD".to_string(), None, SimulatedMtp::LIVE, 8);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} takes a value\n{USAGE}"));
         match arg.as_str() {
             "--rev" => rev = value()?,
             "--tekken" => tekken = Some(value()?),
+            "--seed" => mtp.seed = value()?.parse::<u32>().map_err(|_| "--seed takes a number")?.into(),
             "--threads" => threads = value()?.parse().map_err(|_| "--threads takes a number")?,
             _ => return Err(USAGE.into()),
         }
@@ -195,7 +196,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         let all = scenarios(&corpus, 64, tok);
         println!("# Tokenizer `{}`, revision `{}`: {} scenarios", tok.name(), corpus.rev, all.len());
         print_rescues(&all, threads);
-        print_shapes(&all, threads);
+        print_shapes(&all, mtp, threads);
         println!();
     }
     Ok(())
