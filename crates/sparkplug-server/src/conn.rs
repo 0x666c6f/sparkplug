@@ -230,7 +230,12 @@ impl AsyncWrite for Io {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+
+    /// Far more than anything here takes; what is not over by then is stuck.
+    const STUCK: Duration = Duration::from_secs(60);
 
     #[tokio::test]
     async fn an_accepted_socket_has_the_options_of_the_configuration() {
@@ -273,7 +278,7 @@ mod tests {
         client.write_all(b"\r\n").await.unwrap();
         assert!(tokio::time::timeout(within(500), conn.left()).await.is_err(), "it is there and sent more");
         drop(client);
-        tokio::time::timeout(within(2_000), conn.left()).await.expect("it closed the connection");
+        tokio::time::timeout(STUCK, conn.left()).await.expect("it closed the connection");
         tokio::time::timeout(within(100), conn.left()).await.expect("and that is final");
     }
 
@@ -285,16 +290,17 @@ mod tests {
         let within = |ms| Duration::from_millis(ms);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let cfg = ServerConfig { client_timeout: Some(within(300)), ..Default::default() };
-        let mut accept = Accept { listener, cfg, counters: Arc::default() };
+        let mut accept = Accept { listener, cfg: ServerConfig::default(), counters: Arc::default() };
         let block = vec![b'x'; 64 << 10];
         for (closes, hyper_writes) in [(false, true), (false, false), (true, true), (true, false)] {
+            // Of one that closes the server hears long before the limit.
+            let limit = if closes { STUCK } else { within(300) };
+            accept.cfg.client_timeout = Some(limit);
+            let since = Instant::now();
             let (client, (mut io, _)) = tokio::join!(TcpStream::connect(addr), Listener::accept(&mut accept));
             let (mut client, conn) = (client.ok(), io.0.clone());
-            while let Ok(written) = tokio::time::timeout(within(50), io.write_all(&block)).await {
-                written.unwrap();
-            }
-            assert!(!conn.timed_out(), "it has read nothing, but not for long");
+            while let Ok(Ok(())) = tokio::time::timeout(within(50), io.write_all(&block)).await {}
+            assert!(!conn.timed_out() || since.elapsed() > limit, "it has read nothing, but not for long");
             if closes {
                 client = None;
             }
@@ -305,7 +311,7 @@ mod tests {
                     conn.left().await;
                 }
             };
-            tokio::time::timeout(within(10_000), ended).await.expect("the connection is still there");
+            tokio::time::timeout(STUCK / 2, ended).await.expect("the connection is still there");
             for _ in 0..2 {
                 assert_eq!(conn.timed_out(), !closes, "closes: {closes}, hyper writes: {hyper_writes}");
             }
@@ -336,12 +342,12 @@ mod tests {
         // The client reads on before the socket is closed: it must not take what it finds for the
         // whole answer.
         let reader = tokio::spawn(async move { client.read_to_end(&mut vec![]).await.map_err(|e| e.kind()) });
-        let e = tokio::time::timeout(Duration::from_secs(2), writer).await.expect("the writer is still waiting").unwrap();
+        let e = tokio::time::timeout(STUCK, writer).await.expect("the writer is still waiting").unwrap();
         assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted, "{e}");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!reader.is_finished(), "the connection ended in an orderly way");
         drop(conn);
-        let ended = tokio::time::timeout(Duration::from_secs(5), reader).await.expect("the connection is still open").unwrap();
+        let ended = tokio::time::timeout(STUCK, reader).await.expect("the connection is still open").unwrap();
         assert_eq!(ended, Err(io::ErrorKind::ConnectionReset));
     }
 }

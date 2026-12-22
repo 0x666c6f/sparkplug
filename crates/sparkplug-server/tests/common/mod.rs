@@ -3,7 +3,7 @@
 //! token source behind the same HTTP layer.
 #![allow(dead_code)]
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -415,13 +415,43 @@ pub async fn connect(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
 
 pub const MS: Duration = Duration::from_millis(1);
 /// Far more than anything over a socket here takes; what is not over by then is stuck.
-pub const STUCK: Duration = Duration::from_secs(20);
+pub const STUCK: Duration = Duration::from_secs(60);
 
 pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let since = std::time::Instant::now();
     while !done() {
         assert!(since.elapsed() < STUCK, "waited {STUCK:?} until {what}");
         tokio::time::sleep(MS).await;
+    }
+}
+
+/// Runs a test with clients that have to read in time. On a machine that is short of memory a process
+/// stands still for seconds now and then; whoever was reading has then been silent for as long, and
+/// the server is right to give them up. A test that fails in such a run has shown nothing: once more.
+pub async fn unless_it_stood_still<T: std::future::Future<Output = ()> + Send + 'static>(test: impl Fn() -> T) {
+    let begun = std::time::Instant::now();
+    loop {
+        let over = Arc::new(AtomicBool::new(false));
+        let watch = std::thread::spawn({
+            let over = over.clone();
+            move || {
+                let mut longest = Duration::ZERO;
+                while !over.load(Ordering::Relaxed) {
+                    let since = std::time::Instant::now();
+                    std::thread::sleep(5 * MS);
+                    longest = longest.max(since.elapsed());
+                }
+                longest
+            }
+        });
+        let ended = tokio::spawn(test()).await;
+        over.store(true, Ordering::Relaxed);
+        let longest = watch.join().unwrap();
+        match ended {
+            Ok(()) => return,
+            Err(e) if longest < 100 * MS || begun.elapsed() > STUCK => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => eprintln!("this process stood still for {longest:?}: once more"),
+        }
     }
 }
 

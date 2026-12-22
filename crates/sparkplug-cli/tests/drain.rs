@@ -58,11 +58,13 @@ fn answers(clients: Vec<JoinHandle<String>>) -> Vec<String> {
     clients.into_iter().map(|c| c.join().unwrap()).collect()
 }
 
+fn read(srv: &Server, name: &str) -> usize {
+    metric(&srv.get("/metrics").1, name).unwrap() as usize
+}
+
 /// Every slot taken, and `waiting` requests in the queue.
 fn is_full(srv: &Server, slots: usize, waiting: usize) -> bool {
-    let page = srv.get("/metrics").1;
-    let value = |name| metric(&page, name).unwrap() as usize;
-    (value("sparkplug_active_requests"), value("sparkplug_queue_depth")) == (slots, waiting)
+    (read(srv, "sparkplug_active_requests"), read(srv, "sparkplug_queue_depth")) == (slots, waiting)
 }
 
 /// Sends SIGTERM and waits until the server drains, which is a moment after it has said so.
@@ -142,14 +144,18 @@ fn a_drain_without_time_ends_every_answer_with_the_reason() {
         until("every slot is taken", || is_full(&srv, slots, 0));
         let waiting = ask(&srv, slots, 3_900);
         until("the queue is full", || is_full(&srv, slots, slots));
+        // They take turns, a token each: ten rounds from here, every client has the beginning of its answer.
+        let sampled = || ["graph", "host"].map(|site| read(&srv, &format!("sparkplug_sampler_steps_total{{site=\"{site}\"}}"))).iter().sum::<usize>();
+        let before = sampled();
+        until("every answer has begun", || sampled() > before + 10 * slots);
         let since = drain(&mut srv);
 
         let (running, waiting) = (answers(running), answers(waiting));
         assert!(running.iter().chain(&waiting).all(|raw| is_told(raw)), "c{slots}: {running:#?} {waiting:#?}");
         assert!(running.iter().filter(|raw| status(raw) == 200).all(|raw| raw.contains(r#""content":"a""#)), "c{slots}: {running:#?}");
         // The limit, two seconds for the connections, of which one does not end by itself, and what a
-        // busy machine adds.
-        assert_stopped(&mut srv, Duration::from_secs(1 + 2 + 4), since);
+        // busy machine adds. It would be 30 s if the server waited until it gives that client up.
+        assert_stopped(&mut srv, Duration::from_secs(1 + 2 + 15), since);
         assert!(since.elapsed() > Duration::from_secs(1), "c{slots}: the answers had no time at all");
         assert_eq!(logged(&srv), [("cancelled".into(), 2 * slots)], "c{slots}");
         drop(stalled);

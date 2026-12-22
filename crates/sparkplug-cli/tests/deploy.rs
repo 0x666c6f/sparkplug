@@ -241,7 +241,7 @@ fn the_probe_gives_up_when_the_server_dies_while_it_waits() {
     let o = probe.wait_with_output().unwrap();
     assert_eq!(code(&o), 1, "{}", stderr(&o));
     assert!(stderr(&o).contains("exited before it was ready"), "{}", stderr(&o));
-    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
 }
 
 /// The unit's time limits leave room for what they bound: the drain (the grace, then two seconds

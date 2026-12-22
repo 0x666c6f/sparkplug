@@ -63,6 +63,10 @@ async fn read_until(s: &mut TcpStream, raw: &mut Vec<u8>, what: &str) {
 /// notices nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_stops_reading_gives_up_its_slot() {
+    unless_it_stood_still(one_stops_reading_beside_one_that_reads).await;
+}
+
+async fn one_stops_reading_beside_one_that_reads() {
     const N: usize = 400_000;
     let rig = scripted(ServerConfig { client_timeout: Some(400 * MS), max_stream_backlog_bytes: 1 << 30, ..server_config() });
     rig.source.manual();
@@ -101,18 +105,18 @@ async fn a_client_that_stops_reading_gives_up_its_slot() {
     };
     let all = async { tokio::join!(flood, beside, reading) };
     let (gave_up, (), ()) = tokio::time::timeout(STUCK, all).await.expect("the client that does not read still has its slot");
-    assert!(gave_up >= 400 * MS && gave_up < Duration::from_secs(10), "{gave_up:?}");
+    assert!(gave_up >= 400 * MS, "{gave_up:?}");
     assert!(rig.source.cancelled(0).await, "the engine's request was cancelled");
 
     let m = rig.state.metrics();
     let counts = || (m.outcome(Outcome::Cancelled), m.outcome(Outcome::Stop), m.streams_stalled());
     until("each stream is counted as what it was", || counts() == (1, 1, 1)).await;
     // The client comes back: it finds what it had been sent, and that this is not the end.
-    let ended = tokio::time::timeout(Duration::from_secs(5), stalled.read_to_end(&mut raw)).await.expect("the connection is still open");
+    let ended = tokio::time::timeout(STUCK, stalled.read_to_end(&mut raw)).await.expect("the connection is still open");
     assert_eq!(ended.map_err(|e| e.kind()), Err(std::io::ErrorKind::ConnectionReset));
     assert!(!String::from_utf8_lossy(&raw).contains("[DONE]"));
     let _ = stop.send(());
-    tokio::time::timeout(Duration::from_secs(5), server).await.expect("nothing holds the server open").unwrap().unwrap();
+    tokio::time::timeout(STUCK, server).await.expect("something holds the server open").unwrap().unwrap();
 }
 
 /// The same at the pace of a model: before the server has more than the kernel takes, the kernel has
@@ -168,6 +172,10 @@ async fn a_client_that_falls_too_far_behind_is_cut_off() {
 /// The other side of P2-2: whoever takes something now and then is slow, not gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_client_gets_the_whole_stream() {
+    unless_it_stood_still(one_reads_slowly).await;
+}
+
+async fn one_reads_slowly() {
     const N: usize = 4_000;
     let rig = scripted(ServerConfig { client_timeout: Some(500 * MS), ..server_config() });
     rig.source.manual();

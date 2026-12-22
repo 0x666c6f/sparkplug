@@ -11,11 +11,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::time::Instant;
 
 /// Frames the connection may take ahead of what it has written: hyper queues as many itself.
 const READY: usize = 16;
@@ -124,7 +125,7 @@ impl Outbox {
         let room = self.ready.reserve();
         let room = match self.patience {
             None => room.await,
-            Some(patience) => match tokio::time::timeout_at((self.moved + patience).into(), room).await {
+            Some(patience) => match tokio::time::timeout_at(self.moved + patience, room).await {
                 Ok(room) => room,
                 Err(_) => return Err(Gone::Silent(patience)),
             },
@@ -157,9 +158,14 @@ impl futures_core::Stream for Frames {
 
 #[cfg(test)]
 mod tests {
+    //! All of them by a clock that moves only while nothing else does: a limit is what it says, however
+    //! busy the machine is.
+    use tokio::time::timeout;
+
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    const LIMIT: Duration = Duration::from_secs(30);
 
     fn frame(i: usize) -> Bytes {
         Bytes::from(format!("{i:04}"))
@@ -169,9 +175,9 @@ mod tests {
         std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(frames), cx)).await
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn every_frame_arrives_once_and_in_order_however_the_reader_paces_itself() {
-        let (mut out, mut frames) = outbox(1 << 20, Some(5_000 * MS));
+        let (mut out, mut frames) = outbox(1 << 20, Some(LIMIT));
         let reader = tokio::spawn(async move {
             let mut got = vec![];
             while let Some(f) = next(&mut frames).await {
@@ -186,7 +192,7 @@ mod tests {
             out.push(frame(i)).unwrap();
             if i % 50 == 0 {
                 // As the driver does: it hands on while it waits for the next event.
-                assert!(tokio::time::timeout(MS, out.gone()).await.is_err(), "the reader is there");
+                assert!(timeout(MS, out.gone()).await.is_err(), "the reader is there");
             }
         }
         out.clear().await.unwrap();
@@ -195,25 +201,25 @@ mod tests {
         assert_eq!(reader.await.unwrap(), (0..1_000).map(frame).collect::<Vec<_>>());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reader_that_takes_nothing_is_gone_after_a_while_and_one_that_takes_something_is_not() {
-        let (mut out, mut frames) = outbox(1 << 20, Some(120 * MS));
+        let (mut out, mut frames) = outbox(1 << 20, Some(LIMIT));
         // Nothing to take: silence means nothing.
-        assert!(tokio::time::timeout(200 * MS, out.gone()).await.is_err());
+        assert!(timeout(10 * LIMIT, out.gone()).await.is_err());
         (0..READY + 8).for_each(|i| out.push(frame(i)).unwrap());
         // One frame in time, every time: slow, not gone. The waiting is interrupted as the driver's is.
         for i in 0..8 {
-            assert!(tokio::time::timeout(50 * MS, out.gone()).await.is_err(), "after {i} frames");
+            assert!(timeout(LIMIT - MS, out.gone()).await.is_err(), "after {i} frames");
             assert_eq!(next(&mut frames).await.unwrap().unwrap(), frame(i));
         }
-        assert!(tokio::time::timeout(10 * MS, out.gone()).await.is_err());
+        assert!(timeout(MS, out.gone()).await.is_err());
         assert!(out.is_clear());
         // Now it stops.
         (0..8).for_each(|i| out.push(frame(i)).unwrap());
         let since = Instant::now();
-        assert_eq!(out.gone().await, Gone::Silent(120 * MS));
-        assert!(since.elapsed() >= 100 * MS, "{:?}", since.elapsed());
-        assert_eq!(out.clear().await, Err(Gone::Silent(120 * MS)));
+        assert_eq!(out.gone().await, Gone::Silent(LIMIT));
+        assert!((LIMIT..=LIMIT + MS).contains(&since.elapsed()), "{:?}", since.elapsed());
+        assert_eq!(out.clear().await, Err(Gone::Silent(LIMIT)));
         // Whoever reads on finds what was handed over, and then that it is not all.
         out.break_off();
         for _ in 0..READY {
@@ -223,11 +229,11 @@ mod tests {
         assert!(next(&mut frames).await.is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_is_held_is_bounded_even_without_a_time_limit() {
         let (mut out, frames) = outbox(40, None);
         (0..READY + 10).for_each(|i| out.push(frame(i)).unwrap());
-        assert!(tokio::time::timeout(50 * MS, out.gone()).await.is_err());
+        assert!(timeout(1_000 * LIMIT, out.gone()).await.is_err());
         assert_eq!(out.push(frame(0)), Err(Gone::Behind(44)));
         drop(frames);
         assert_eq!(out.gone().await, Gone::Left);

@@ -76,7 +76,7 @@ async fn stream(rig: &Rig, generation: usize, n: usize, every: usize, bundle: us
     for i in 0..n {
         feed.send(token(ids(i))).await.unwrap();
         while seen + bundle <= i {
-            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.expect("the entries do not come").unwrap().unwrap();
+            let frame = tokio::time::timeout(STUCK, body.frame()).await.expect("the entries do not come").unwrap().unwrap();
             seen += frame.data_ref().unwrap().windows(16).filter(|w| w == b"\"top_logprobs\":[").count();
         }
         if (i + 1) % every == 0 {
