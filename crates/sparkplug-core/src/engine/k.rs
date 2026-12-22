@@ -79,11 +79,10 @@ pub struct StepCosts {
 }
 
 impl Default for StepCosts {
-    /// A line through the steps of 1 to 8 slots at K = 0, 1 and 2 that ADR-003 timed on a GB10 with
-    /// the stock artifact. It misses none by more than 4 %, and those of a lone slot at K = 3 to 7
-    /// (docs/M2_NOTES.md §12), which it was not drawn through, by no more than 6 % `[ESTIMATE]`.
+    /// A line through steps of 1 to 8 slots at K = 0 to 7, timed on a GB10 with the stock artifact and the
+    /// kernels of 6d795e7 (ADR-003 has the table). It misses none of them by more than 3 % `[ESTIMATE]`.
     fn default() -> Self {
-        StepCosts { pass_ms: 11.4, row_ms: 1.74, batch_ms: 2.1, entry_ms: 0.1375, draft_ms: 0.85, draft_entry_ms: 0.11 }
+        StepCosts { pass_ms: 12.7, row_ms: 1.3, batch_ms: 2.7, entry_ms: 0.09, draft_ms: 0.85, draft_entry_ms: 0.11 }
     }
 }
 
@@ -187,10 +186,10 @@ pub struct Average {
 }
 
 impl Average {
-    /// The MTP drafter: 0.69 of the first drafts `[MEASURED: ADR-003]`, and 0.62 of the second ones
-    /// behind them `[PUBLISHED]` — 0.54 on the prompts of ADR-003, and 0.64 on the c1 prompt of the
-    /// decode suite.
-    pub const MTP: Average = Average { first: 0.69, later: 0.62 };
+    /// The MTP drafter: 0.71 of the first drafts, and 0.56 of the second ones behind them. The eight
+    /// prompts of the decode suite brought 1.714 tokens a step at K = 1 and 2.116 at K = 2 `[MEASURED:
+    /// ADR-003]`.
+    pub const MTP: Average = Average { first: 0.71, later: 0.56 };
     /// A host drafter that copies from the text and does not say how sure it is: the mean of the 17 kinds
     /// of text in docs/V2_LOOKUP_ACCEPTANCE.md §3.2 `[MEASURED-CPU-REPLAY]`, which are far apart (0.22 to
     /// 0.97 for the first draft).
@@ -213,8 +212,9 @@ pub struct Acceptance {
 impl Acceptance {
     /// What a draft still counts once the next one at its place is seen: half after 34.
     const MEMORY: f32 = 0.98;
-    /// The drafts the average counts as much as.
-    const PRIOR: f32 = 8.0;
+    /// The drafts the average counts as much as. So few that a request whose drafts are all wrong gets
+    /// none in the end, even alone in its program, where a draft pays if one in eleven is right.
+    const PRIOR: f32 = 6.0;
 
     pub fn of(average: Average) -> Acceptance {
         Acceptance { average, right: [0.0; MAX_DRAFTS], seen: [0.0; MAX_DRAFTS] }
@@ -257,56 +257,35 @@ impl Acceptance {
 mod tests {
     use super::*;
 
-    const COSTS: StepCosts = StepCosts { pass_ms: 11.4, row_ms: 1.74, batch_ms: 2.1, entry_ms: 0.1375, draft_ms: 0.85, draft_entry_ms: 0.11 };
+    const COSTS: StepCosts = StepCosts { pass_ms: 12.7, row_ms: 1.3, batch_ms: 2.7, entry_ms: 0.09, draft_ms: 0.85, draft_entry_ms: 0.11 };
 
-    /// ADR-003's table: slots, K, and the ms of a step.
-    const TIMED: [(usize, usize, f64); 14] = [
-        (1, 2, 18.45),
-        (2, 1, 22.4),
-        (2, 2, 25.5),
-        (3, 1, 26.2),
-        (3, 2, 30.8),
-        (4, 1, 28.9),
-        (4, 2, 36.2),
-        (5, 1, 33.3),
-        (5, 2, 44.5),
-        (6, 1, 37.4),
-        (6, 2, 49.7),
-        (8, 0, 28.25),
-        (8, 1, 44.2),
-        (8, 2, 59.1),
-    ];
+    /// ADR-003's table of today's steps: slots, K, and the ms of a step.
+    const TIMED: [(usize, usize, f64); 9] =
+        [(1, 0, 14.4), (1, 2, 18.3), (1, 3, 20.9), (1, 4, 22.95), (1, 7, 28.45), (2, 1, 22.4), (4, 1, 27.4), (8, 1, 38.7), (8, 2, 50.1)];
 
     #[test]
     fn the_default_costs_are_those_of_the_steps_timed_on_the_device() {
         assert_eq!((KPolicy::default(), StepCosts::default()), (KPolicy::Priced(COSTS), COSTS));
         for (slots, k, ms) in TIMED {
             let estimate = COSTS.program_ms(slots * (1 + k), slots, (k > 0).then_some(k));
-            assert!((estimate / ms - 1.0).abs() < 0.04, "{slots} slots at K = {k}: {estimate:.2} ms for {ms}");
+            assert!((estimate / ms - 1.0).abs() < 0.03, "{slots} slots at K = {k}: {estimate:.2} ms for {ms}");
         }
         assert_eq!(COSTS.program_ms(8, 8, Some(0)), COSTS.program_ms(8, 8, Some(1)), "keeping the drafter's rows is charged as one draft");
     }
 
-    /// docs/M2_NOTES.md §12, a lone slot on the c1 prompt: K, the ms between two steps, the tokens of a
-    /// step, and tok/s.
-    const TIMED_LONGER: [(usize, f64, f64, f64); 5] =
-        [(2, 18.15, 2.12, 116.6), (3, 20.89, 2.41, 114.8), (4, 23.21, 2.60, 111.8), (5, 26.66, 2.63, 98.7), (7, 29.87, 2.66, 89.5)];
+    /// A lone slot on the c1 prompt: K, the tokens of a step, and tok/s for each of K = 2's.
+    const LONGER: [(usize, f64, f64); 4] = [(2, 2.12, 1.0), (3, 2.41, 0.984), (4, 2.60, 0.977), (7, 2.66, 0.809)];
 
     #[test]
     fn the_costs_go_on_to_windows_of_eight_rows() {
-        let step = |k: usize| COSTS.program_ms(1 + k, 1, Some(k));
-        for (k, ms, _, _) in TIMED_LONGER {
-            assert!((step(k) / ms - 1.0).abs() < 0.06, "K = {k}: {:.2} ms for {ms}", step(k));
-        }
-        // What a K brings against K = 2, as timed and by the costs: they pick the same.
-        let (_, _, tokens, speed) = TIMED_LONGER[0];
-        for (k, _, n, tok_s) in TIMED_LONGER {
-            let (timed, priced) = (tok_s / speed, (n / step(k)) / (tokens / step(2)));
-            assert!(timed <= 1.0 && priced <= 1.0 && (timed - priced).abs() < 0.04, "K = {k}: {priced:.3} for {timed:.3}");
+        let speed = |k: usize, tokens: f64| tokens / COSTS.program_ms(1 + k, 1, Some(k));
+        for (k, tokens, timed) in LONGER {
+            let priced = speed(k, tokens) / speed(2, LONGER[0].1);
+            assert!((timed - priced).abs() < 0.04, "K = {k}: {priced:.3} for {timed}");
         }
         let average = Acceptance::of(Average::MTP).chances();
         let best = |slots: usize| COSTS.cycle(slots, MAX_DRAFTS, |k| slots as f64 * average[k - 1] as f64).0;
-        assert_eq!([1, 2, 3, 4, 5, 6, 8].map(best), [2, 2, 2, 1, 1, 1, 1], "a third draft of the MTP drafter pays nowhere");
+        assert_eq!([1, 2, 3, 5, 6, 8].map(best), [2, 2, 2, 1, 1, 1], "a third draft of the MTP drafter pays nowhere");
         // One that is nearly always right pays to the end of the window.
         assert_eq!([1, 2, 3].map(|n| COSTS.cycle(n, MAX_DRAFTS, |k| n as f64 * 0.97f64.powi(k as i32)).0), [7, 7, 7]);
     }
@@ -321,9 +300,13 @@ mod tests {
     #[test]
     fn at_the_drafters_average_the_second_draft_pays_up_to_three_slots() {
         let average = Acceptance::of(Average::MTP).chances();
-        assert!((average[0] - 0.69).abs() < 1e-6 && (average[1] - 0.69 * 0.62).abs() < 1e-6, "{average:?}");
-        // As ADR-003 measured it.
-        assert_eq!([1, 2, 3, 4, 5, 6, 8].map(|n| picked(n, average)), [(2, 2), (2, 2), (2, 2), (1, 1), (1, 1), (1, 1), (1, 1)]);
+        assert!((average[0] - 0.71).abs() < 1e-6 && (average[1] - 0.71 * 0.56).abs() < 1e-6, "{average:?}");
+        // The fixed rule, which ADR-003 measured. A second draft that is there already is worth its row for
+        // a little longer than one that has yet to be made.
+        assert_eq!([1, 2, 3, 5, 6, 8].map(|n| picked(n, average)), [(2, 2), (2, 2), (2, 2), (1, 1), (1, 1), (1, 1)]);
+        // At four slots the two are as good as each other.
+        let speed = |k: usize| (1.0 + average[..k].iter().sum::<f32>() as f64) / COSTS.program_ms(4 * (1 + k), 4, Some(k));
+        assert!((speed(2) / speed(1) - 1.0).abs() < 0.01, "{}", speed(2) / speed(1));
     }
 
     #[test]
@@ -333,12 +316,12 @@ mod tests {
             (c[0], c[1]) = (first, first * second);
             c
         };
-        // Eight slots: a first draft pays from 0.46 on, whatever the second one is like.
-        assert_eq!([0.10, 0.45, 0.47, 0.69].map(|p| picked(8, at(p, 0.5)).0), [0, 0, 1, 1]);
-        // The second one at 0.69 before it: from 0.87 on. A few percent above what ADR-003 says.
-        assert_eq!([0.62, 0.85, 0.88, 0.95].map(|p| picked(8, at(0.69, p))), [(1, 1), (1, 1), (2, 2), (2, 2)]);
+        // Eight slots: a first draft pays from 0.37 on, whatever the second one is like.
+        assert_eq!([0.10, 0.36, 0.38, 0.71].map(|p| picked(8, at(p, 0.5)).0), [0, 0, 1, 1]);
+        // The second one behind 0.71: from 0.75 on, and from 0.71 on by the steps as they were timed.
+        assert_eq!([0.56, 0.74, 0.76, 0.95].map(|p| picked(8, at(0.71, p)).0), [1, 1, 2, 2]);
         // A lone slot's step costs so much without them that nearly every draft pays.
-        assert_eq!([(0.10, 0.5), (0.15, 0.1), (0.5, 0.3), (0.5, 0.6)].map(|(a, b)| picked(1, at(a, b)).0), [0, 1, 1, 2]);
+        assert_eq!([(0.08, 0.5), (0.10, 0.1), (0.5, 0.3), (0.5, 0.6)].map(|(a, b)| picked(1, at(a, b)).0), [0, 1, 1, 2]);
         // No drafts at hand, or none that could be used.
         assert_eq!((COSTS.depth(8, 0, 0.3, |_| 8.0), COSTS.cycle(8, 0, |_| 8.0).0), (0, 0));
         // Where rows cost nothing, everything runs; where nothing else does, no draft that may be wrong.
@@ -374,9 +357,9 @@ mod tests {
         let c = a.chances();
         assert!(c[0] > 0.9 && c[1] < 0.25, "{c:?}");
         // Then every one is wrong: not worth a row for a lone slot either, whose step costs the most.
-        (0..200).for_each(|_| a.observe(&[5, 6], &[8]));
+        (0..300).for_each(|_| a.observe(&[5, 6], &[8]));
         let c = a.chances();
-        assert!(c[0] < 0.12 && c[1] < c[0], "{c:?}");
+        assert!(c[0] < 0.08 && c[1] < c[0], "{c:?}");
         assert_eq!(picked(1, c).0, 0);
         // A chance never rises along the window, and none is 0 or 1.
         for c in [start, sure, c] {
@@ -393,7 +376,7 @@ mod tests {
             let c = a.chances();
             c[1] / c[0]
         };
-        assert!((second(0, 0) - 0.62).abs() < 1e-6);
+        assert!((second(0, 0) - 0.56).abs() < 1e-6);
         assert!(second(20, 0) > 0.8 && second(0, 20) < 0.2, "{} {}", second(20, 0), second(0, 20));
     }
 

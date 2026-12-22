@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(p[3].drafter, Drafter::Off);
     }
 
-    const USUAL: [f32; 2] = [0.69, 0.43];
+    const USUAL: [f32; 2] = [0.71, 0.40];
 
     #[test]
     fn the_engine_picks_what_pays_for_the_slots_of_a_program() {
@@ -310,15 +310,15 @@ mod tests {
             assert!(p.drafts.iter().all(|&d| d == p.k), "every slot has two drafts at hand");
             (p.k, p.drafter)
         };
-        // With the usual drafts it makes what the fixed rule does. In a program over four slots a second
+        // With the usual drafts it makes what the fixed rule does. In a program over five slots a second
         // draft is not worth making, but one that is there is worth its row.
-        assert_eq!([1, 3, 4, 8].map(|n| plan(&vec![USUAL; n])), [(2, 2), (2, 2), (2, 1), (1, 1)].map(|(k, make)| (k, Drafter::Draft(make))));
+        assert_eq!([1, 3, 5, 8].map(|n| plan(&vec![USUAL; n])), [(2, 2), (2, 2), (2, 1), (1, 1)].map(|(k, make)| (k, Drafter::Draft(make))));
         // Slots for whom the drafter is nearly always right, and slots for whom it seldom is.
         let (easy, hard) = ([0.95, 0.90], [0.20, 0.05]);
         assert_eq!((plan(&[easy; 8]), plan(&[hard; 8])), ((2, Drafter::Draft(2)), (0, Drafter::Track)));
         // It is the sum over the slots of a program that counts.
         assert_eq!(plan(&[easy, easy, easy, easy, easy, easy, USUAL, USUAL]).0, 2);
-        assert_eq!(plan(&[easy, easy, easy, easy, hard, hard, hard, hard]).0, 1);
+        assert_eq!(plan(&[easy, easy, easy, hard, hard, hard, hard, hard]).0, 1);
         // And how it is packed: two programs of four, each by what its slots are like.
         let mixed: Vec<StepEntry> = (0..8).map(|i| free(i, 2, 2, if i < 4 { easy } else { hard })).collect();
         assert_eq!(planned(&mixed, 4, 3).iter().map(|p| p.k).collect::<Vec<_>>(), [2, 0]);
@@ -353,10 +353,11 @@ mod tests {
         let e: Vec<StepEntry> = (0..8).map(|i| if i == 5 { entry(5, 2, 2) } else { free(i, i as u8 % 3, 2, hard) }).collect();
         let p = &planned(&e, 8, 8)[0];
         assert_eq!((p.k, &p.drafts[..], p.drafter), (2, &[0, 1, 2, 0, 1, 2, 0, 1][..], Drafter::Draft(2)));
-        // K = 0 is a K of its own, too, and holds nobody back.
-        let e = [entry(0, 0, 0), free(1, 2, 2, USUAL)];
-        let p = &planned(&e, 8, 3)[0];
-        assert_eq!((p.k, &p.drafts[..]), (1, &[0, 1][..]), "one draft for two rows");
+        // K = 0 is a K of its own, too, and holds nobody back. A draft beside it costs two rows, though: a
+        // second one that would pay for a lone slot does not.
+        let beside = |e: &[StepEntry]| planned(e, 8, 3)[0].drafts.to_vec();
+        let other = free(1, 2, 2, [0.71, 0.30]);
+        assert_eq!((beside(&[other]), beside(&[entry(0, 0, 0), other])), (vec![2], vec![0, 1]));
     }
 
     #[test]

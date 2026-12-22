@@ -428,7 +428,7 @@ mod tests {
         let mut d = drafting((2, 3), Some(h.clone()), None);
         let (at_hand, _, next) = d.look(50, true, false);
         near(at_hand.chances[1], 0.61 * 0.73);
-        near(next.chances[1], 0.69 * 0.62);
+        near(next.chances[1], 0.71 * 0.56);
         // Forced tokens behind them are as likely as the last of them, times their own chance.
         let mut d = drafting((2, 3), Some(h.clone()), text(2));
         near(d.look(50, true, false).0.chances[2], 0.61 * 0.73 * 0.9);
@@ -447,6 +447,6 @@ mod tests {
         }
         let (at_hand, _, next) = d.look(50, true, false);
         assert!(at_hand.chances[0] > 0.85, "{at_hand:?}");
-        near(next.chances[0], 0.69);
+        near(next.chances[0], 0.71);
     }
 }

@@ -353,7 +353,7 @@ fn h13_the_architecture_bounds_the_host_windows() {
 fn h15_host_drafts_run_where_they_pay() {
     let (requests, want, whole) = conversations(8, 40);
     // Nearly certain, a guess, and hopeless: the drafts each step of a lone slot and of eight has.
-    for (sure, alone, together) in [(0.97, 2, 2), (0.4, 2, 0), (0.05, 0, 0)] {
+    for (sure, alone, together) in [(0.97, 2, 2), (0.3, 2, 0), (0.05, 0, 0)] {
         for (n, drafts) in [(1, alone), (8, together)] {
             let on = Arc::new(AtomicBool::new(true));
             let (host, log) = directed(&whole, HostPlan { sure: Some(sure), ..proposals(ALL_RIGHT) });

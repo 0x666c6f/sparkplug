@@ -152,20 +152,40 @@ often than these moves the crossover up: K = 2 is the better choice at 8 slots w
 is accepted in more than about 82 % of the cases in which the first one is, at a first-draft acceptance of
 69 % `[ESTIMATE: from the step times above]`.
 
+**The kernels have become faster since**, the more so the more rows a step has ([M2_NOTES.md](../M2_NOTES.md)
+§13). The same gap between two chunks with the kernels of 6d795e7, medians of two to four runs `[MEASURED]`. One
+stream runs G-D1's prompt, several run the prompts of the decode suite with 128 tokens each:
+
+| Streams | K | Rows | Step before | Step now |
+|---:|---:|---:|---:|---:|
+| 1 | 2 | 3 | 18.2 ms | 18.3 ms |
+| 1 | 4 | 5 | 23.2 ms | 22.9 ms |
+| 1 | 7 | 8 | 29.9 ms | 28.4 ms |
+| 4 | 1 | 8 | 28.9 ms | 27.4 ms |
+| 8 | 1 | 16 | 44.2 ms | 38.7 ms |
+| 8 | 2 | 24 | 59.1 ms | 50.1 ms |
+
+"Before" is the table above, and M2_NOTES §12 for one stream. K = 1 stays the faster one at eight streams,
+348.6 against 318.4 decode tok/s (host load 5–11 and 18–28), but a second draft would pay there from about
+71 % on instead of 82 % `[ESTIMATE]`. K = 2 at four streams has not been timed with these kernels. The eight
+prompts brought 1.714 tokens a step at K = 1 and 2.116 at K = 2: 0.71 of the first drafts were right, and
+0.56 of the second ones behind them.
+
 ## What a row is worth
 
 So K follows the text and the program instead of the number of slots alone. K never decides which tokens a
 request emits, only how many a step does: the rule is about time, and it may change from one step to the
 next.
 
-- **What rows cost.** A line through the step times above and those of a lone slot (`StepCosts`): a pass over
-  the weights 11.4 ms, every row 1.74 ms, 2.1 ms once if there is more than one entry, 0.14 ms for each
-  entry, and 0.85 ms for each draft made for the next step, plus 0.11 ms for every further entry. It
-  misses none of the 14 timed steps by more than 4 %, and those of a lone slot at K = 3 to 7
-  ([M2_NOTES.md](../M2_NOTES.md) §12) by at most 6 % `[ESTIMATE]`. The costs are configuration: another
-  machine, or faster kernels, have others.
+- **What rows cost.** A line through the steps of today's kernels (`StepCosts`): a pass over the weights
+  12.7 ms, every row 1.3 ms, 2.7 ms once if there is more than one entry, 0.09 ms for each entry, and 0.85 ms
+  for each draft made for the next step, plus 0.11 ms for every further entry. It misses none of the six
+  steps timed above by more than 3 %, nor three of up to four rows, whose kernels have not changed: 14.4 ms
+  at K = 0 (G-D0) and 20.9 ms at K = 3 for one stream, 22.4 ms at K = 1 for two. The other shapes were
+  weighed in as the first table has them, less what the kernels have gained at as many rows `[ESTIMATE]`.
+  The costs are configuration: another machine, or faster kernels, have others.
 - **How often drafts are right.** For each request and each place in the window, starting from the average
-  (0.69 for the first MTP draft, 0.62 for the next one behind a right one) and following the text; half
+  (0.71 for the first MTP draft, 0.56 for the next one behind a right one) and following the text; half
   of what is known is forgotten after 34 windows. A draft counts whether a row verified it or not, because the
   tokens that came tell. A host drafter may say how sure it is of each proposal.
 - **The rule.** Of all K that a program has rows for, take the one that emits the most tokens per ms if
@@ -181,13 +201,13 @@ often as the first `[ESTIMATE: the costs above]`:
 
 | Slots in the program | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| first draft | 0.12 | 0.19 | 0.26 | 0.31 | 0.36 | 0.40 | 0.43 | 0.46 |
-| second draft | 0.49 | 0.57 | 0.64 | 0.69 | 0.72 | 0.75 | 0.78 | 0.80 |
+| first draft | 0.09 | 0.14 | 0.19 | 0.23 | 0.28 | 0.31 | 0.34 | 0.37 |
+| second draft | 0.44 | 0.49 | 0.56 | 0.61 | 0.65 | 0.69 | 0.71 | 0.74 |
 
-At the averages that is K = 2 up to three slots and K = 1 from four on, the fixed rule. It stays K = 2 for
-a lone slot when seven drafts are allowed, and it was K = 2 that was fastest there. What the rule gains over
-the fixed one, on texts that are easier or harder to predict than the average, has not been measured on
-the device.
+At the averages that is K = 2 up to three slots and K = 1 from five on, as with the fixed rule. At four
+slots, where that one has K = 1, the two are within 1 % of each other. It stays K = 2 for a lone slot when
+seven drafts are allowed, and it was K = 2 that was fastest there. What the rule gains over the fixed one, on
+texts that are easier or harder to predict than the average, has not been measured on the device.
 
 ## Consequences
 
