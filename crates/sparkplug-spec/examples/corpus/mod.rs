@@ -1,7 +1,7 @@
 //! The corpus of the replays (docs/V2_LOOKUP_ACCEPTANCE.md §2): the repository's own text at a git
 //! revision — the files of `crates/**/*.rs` and `docs/**/*.md` and the history of their edits —
 //! made into prompts and the answers a model would give to them, in the vocabulary of a tokenizer.
-//! Each example uses its part of it.
+//! Or, in its place, what the model itself wrote ([`texts`]). Each example uses its part of it.
 #![allow(dead_code)]
 use std::collections::HashMap;
 use std::process::Command;
@@ -11,8 +11,12 @@ use std::sync::Mutex;
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_format::tekken::TEKKEN_PATTERN;
 use sparkplug_format::{Tekken, TokTab};
+use sparkplug_spec::replay::Request;
 use sparkplug_spec::rng::SplitMix64;
 use sparkplug_spec::TokenId;
+
+pub mod texts;
+use texts::Texts;
 
 /// The most text a prompt takes from a directory or a diff.
 const CONTEXT_BYTES: usize = 48 << 10;
@@ -121,7 +125,7 @@ fn wanted(path: &str) -> Option<bool> {
     }
 }
 
-pub fn load(rev: &str) -> Result<Corpus, String> {
+fn load(rev: &str) -> Result<Corpus, String> {
     let rev = git_text(&["rev-parse", "--short=12", rev])?.trim().to_string();
     let (mut rs, mut md) = (vec![], vec![]);
     for path in git_text(&["ls-tree", "-r", "--name-only", &rev, "--", "crates", "docs"])?.lines() {
@@ -625,7 +629,7 @@ pub const SCENARIOS: [(&str, &str, &str); 17] = [
     ("blocks-md", "prose edited", "every edit of a `.md` file as search and replace blocks of its hunks"),
 ];
 
-pub fn build(name: &str, c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Seq> {
+fn build(name: &str, c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Seq> {
     match name {
         "file-rs" => continuation(&c.rs, tok),
         "file-rs-dir" => continuation_in_dir(&c.rs, tok),
@@ -655,20 +659,99 @@ pub struct Scenario {
     pub seqs: Vec<Seq>,
 }
 
-/// Every scenario in the vocabulary of `tok`, without the sequences that lack a prompt or an
-/// answer. `n` is the number of conversations made for the `chat` scenarios.
-pub fn scenarios(c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Scenario> {
-    let mut all: Vec<Scenario> = SCENARIOS.iter().map(|&(name, kind, _)| Scenario { name, kind, seqs: build(name, c, n, tok) }).collect();
-    for s in &mut all {
-        s.seqs.retain(|q| q.prompt > 0 && q.prompt < q.tokens.len());
+impl Scenario {
+    pub fn tokens(&self) -> usize {
+        self.seqs.iter().map(|q| q.tokens.len()).sum()
     }
-    all
 }
 
-/// `f` of every scenario on `threads` threads, in the order of the scenarios.
-pub fn each<R: Send>(of: &[Scenario], threads: usize, f: impl Fn(&Scenario) -> R + Sync) -> Vec<R> {
+/// What is replayed: `--rev REV` of the repository, or the texts of `--text`.
+pub enum Source {
+    Repository(Corpus),
+    Written(Texts),
+}
+
+impl Source {
+    /// Every scenario in the vocabulary of `tok`, without the sequences that lack a prompt or an
+    /// answer, and the scenarios that have none left. `n` is the number of conversations made for the
+    /// `chat` scenarios.
+    pub fn scenarios(&self, n: usize, tok: &mut Tok) -> Vec<Scenario> {
+        let mut all = match self {
+            Source::Repository(c) => SCENARIOS.iter().map(|&(name, kind, _)| Scenario { name, kind, seqs: build(name, c, n, tok) }).collect(),
+            Source::Written(texts) => texts.scenarios(tok),
+        };
+        for s in &mut all {
+            s.seqs.retain(|q| q.prompt > 0 && q.prompt < q.tokens.len());
+        }
+        all.retain(|s| !s.seqs.is_empty());
+        all
+    }
+
+    /// What a sequence of a scenario is.
+    pub fn what(&self, scenario: &str) -> &'static str {
+        let of: &[(&str, &str, &'static str)] = if matches!(self, Source::Repository(_)) { &SCENARIOS } else { &texts::SCENARIOS };
+        of.iter().find(|s| s.0 == scenario).map_or("", |s| s.2)
+    }
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Source::Repository(c) => {
+                let bytes = |fs: &[File]| fs.iter().map(|f| f.text.len()).sum::<usize>();
+                let (rs, md, edits, commits) = (c.rs.len(), c.md.len(), c.edits.len(), c.commits.len());
+                write!(f, "revision `{}`, {rs} `.rs` files ({} bytes), {md} `.md` files ({} bytes), ", c.rev, bytes(&c.rs), bytes(&c.md))?;
+                write!(f, "{edits} edits of such files in its {commits} non-merge commits")
+            }
+            Source::Written(t) => {
+                write!(f, "{} texts the model wrote; left out: {} that end in a loop, {} that start as another does", t.of.len(), t.looping, t.again)
+            }
+        }
+    }
+}
+
+/// What every example takes from its command line.
+pub struct Input {
+    rev: String,
+    texts: Vec<String>,
+    prompts: Option<String>,
+    tekken: Option<String>,
+    pub threads: usize,
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Input { rev: "HEAD".into(), texts: vec![], prompts: None, tekken: None, threads: 8 }
+    }
+}
+
+impl Input {
+    pub const USAGE: &str = "[--rev REV | --text [KIND=]PATH ... [--prompts DIR]] [--tekken PATH] [--threads N]";
+
+    /// Whether `flag` is one of these; then `value` is taken for it.
+    pub fn take(&mut self, flag: &str, value: &mut dyn FnMut() -> Result<String, String>) -> Result<bool, String> {
+        match flag {
+            "--rev" => self.rev = value()?,
+            "--text" => self.texts.push(value()?),
+            "--prompts" => self.prompts = Some(value()?),
+            "--tekken" => self.tekken = Some(value()?),
+            "--threads" => self.threads = value()?.parse().map_err(|_| "--threads takes a number")?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub fn load(&self) -> Result<(Vec<Tok>, Source), String> {
+        let source =
+            if self.texts.is_empty() { Source::Repository(load(&self.rev)?) } else { Source::Written(texts::read(&self.texts, self.prompts.as_deref())?) };
+        Ok((tokenizers(self.tekken.as_deref())?, source))
+    }
+}
+
+/// `f` of every one of `of` on `threads` threads, those of the most `work` first, in their order.
+pub fn each<T: Sync, R: Send>(of: &[T], threads: usize, work: impl Fn(&T) -> usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let mut largest_first: Vec<usize> = (0..of.len()).collect();
-    largest_first.sort_by_key(|&i| std::cmp::Reverse(of[i].seqs.iter().map(|q| q.tokens.len()).sum::<usize>()));
+    largest_first.sort_by_key(|&i| std::cmp::Reverse(work(&of[i])));
     let next = AtomicUsize::new(0);
     let done: Vec<Mutex<Option<R>>> = of.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|sc| {
@@ -681,7 +764,30 @@ pub fn each<R: Send>(of: &[Scenario], threads: usize, f: impl Fn(&Scenario) -> R
             });
         }
     });
-    done.into_iter().map(|r| r.into_inner().expect("as above").expect("every scenario ran")).collect()
+    done.into_iter().map(|r| r.into_inner().expect("as above").expect("each of them ran")).collect()
+}
+
+/// The requests of a batch: one of every scenario of `of` in turn, at least `n` of them, cut where they
+/// have emitted `budget` tokens.
+pub fn traffic<'a>(of: &[&'a Scenario], n: usize, budget: usize) -> Vec<Request<'a>> {
+    let mut out = vec![];
+    for i in 0.. {
+        if out.len() >= n || of.is_empty() {
+            break;
+        }
+        for s in of {
+            // A stride that shares no factor with the number of sequences goes through all of them.
+            let q = &s.seqs[i * 7_919 % s.seqs.len()];
+            out.push(Request { tokens: &q.tokens[..q.tokens.len().min(q.prompt.saturating_add(budget))], prompt_tokens: q.prompt });
+        }
+    }
+    out
+}
+
+/// The heading of a table and its rule: the first column is text, the others are numbers.
+pub fn table(title: &str, columns: &[&str]) {
+    println!("\n## {title}\n\n| {} |", columns.join(" | "));
+    println!("|---|{}", "---:|".repeat(columns.len() - 1));
 }
 
 pub fn geomean(v: impl IntoIterator<Item = f64>) -> f64 {
@@ -689,7 +795,7 @@ pub fn geomean(v: impl IntoIterator<Item = f64>) -> f64 {
     (sum / n.max(1) as f64).exp()
 }
 
-pub fn tokenizers(tekken: Option<&str>) -> Result<Vec<Tok>, String> {
+fn tokenizers(tekken: Option<&str>) -> Result<Vec<Tok>, String> {
     let bpe = |name, json: &[u8]| -> Result<Tok, String> {
         let tab = TokTab::from_tekken_json(json).map_err(|e| e.to_string())?;
         Ok(Tok::Bpe { name, tekken: Tekken::from_toktab(tab).map_err(|e| e.to_string())? })

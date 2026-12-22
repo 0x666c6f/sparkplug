@@ -9,8 +9,9 @@
 //!
 //! The scenarios, the tokenizers and the simulated MTP drafter are those of `replay_corpus`. Tokens
 //! per step at every match are `[MEASURED-CPU-REPLAY]`: counted, whatever a step costs. Tokens per
-//! second are `[ESTIMATE]`: the step model's, beside the simulated drafter. Every figure is the
-//! geometric mean over the scenarios, so that none counts for more because it is longer.
+//! second are `[ESTIMATE]`: at what main has timed a step at (`StepCosts::measured`), beside the
+//! simulated drafter. Every figure is the geometric mean over the scenarios, so that none counts for
+//! more because it is longer.
 use std::process::ExitCode;
 
 use sparkplug_spec::acceptance::{Kind, Priors};
@@ -18,12 +19,11 @@ use sparkplug_spec::automaton::Occurrence;
 use sparkplug_spec::lookup::{Calibrator, LookupCandidate, LookupConfig, LookupIndex, LEN_BUCKETS};
 use sparkplug_spec::offer::{Copies, Evidence, MAX_WINDOW_DRAFTS};
 use sparkplug_spec::replay::{replay_hybrid, replay_with, HybridReport, ReplayConfig, SimulatedMtp};
-use sparkplug_spec::{HybridConfig, HybridDrafter, LookupMatch, SuffixAutomaton, TokenId};
+use sparkplug_spec::{HybridConfig, HybridDrafter, LookupMatch, StepCosts, SuffixAutomaton, TokenId};
 
 mod corpus;
-use corpus::{each, geomean, load, scenarios, tokenizers, Scenario};
+use corpus::{each, geomean, table, Input, Scenario};
 
-const USAGE: &str = "usage: tune_lookup [--rev REV] [--tekken PATH] [--threads N]";
 /// The bounds on a window: what the device's kernels compute exactly today, and the control block's.
 const ROOMS: [usize; 2] = [3, 7];
 
@@ -139,15 +139,16 @@ fn hybrid(s: &Scenario, cfg: HybridConfig, afresh: bool) -> (HybridReport, f64) 
 /// `LookupDrafter` under the fixed policy, drafting behind matches of `min` tokens or more:
 /// tokens per step, and tokens per second beside the MTP drafter at its mean.
 fn fixed(s: &Scenario, room: usize, min: u32) -> (f64, f64) {
-    let model = ReplayConfig { max_drafts: room, min_match: min, ..ReplayConfig::new(1) };
+    let costs = StepCosts::default();
+    let model = ReplayConfig { max_drafts: room, min_match: min, costs: Some(costs), ..ReplayConfig::new(1) };
     let mut d = model.drafter().unwrap();
     let (mut steps, mut emitted, mut ms) = (0, 0, 0.0);
-    let resume_ms = model.step_ms(0) + 2.0 * model.draft_step_ms();
+    let [resume_ms, mtp_ms] = [0, 2].map(|k| costs.window_ms[k] + 2.0 * costs.draft_ms);
     for q in &s.seqs {
         d.begin(&q.tokens[..q.prompt]);
         let r = replay_with(&mut d, &q.tokens, &ReplayConfig { prompt_tokens: q.prompt, ..model }).unwrap();
         (steps, emitted) = (steps + r.steps, emitted + r.emitted);
-        ms += r.emitted as f64 * 1e3 / r.blended_tok_s_without_on_demand(19.31, 2.054, model.draft_step_ms(), resume_ms);
+        ms += r.emitted as f64 * 1e3 / r.blended_tok_s_without_on_demand(mtp_ms, 2.054, costs.draft_ms, resume_ms);
     }
     (emitted as f64 / steps as f64, emitted as f64 * 1e3 / ms)
 }
@@ -211,20 +212,15 @@ struct Bench<'a> {
 
 impl Bench<'_> {
     fn every_match(&self, min: u32, finder: impl Fn() -> Box<dyn Finder> + Sync) -> [f64; 2] {
-        let r = each(self.all, self.threads, |s| ROOMS.map(|room| every_match(s, room, min, &mut *finder())));
+        let r = each(self.all, self.threads, Scenario::tokens, |s| ROOMS.map(|room| every_match(s, room, min, &mut *finder())));
         [0, 1].map(|k| geomean(r.iter().map(|r| r[k])))
     }
 
     /// Tokens per second at both bounds, and occurrences examined per search.
     fn hybrid(&self, cfg: HybridConfig, afresh: bool) -> ([f64; 2], f64) {
-        let r = each(self.all, self.threads, |s| ROOMS.map(|max_drafts| hybrid(s, HybridConfig { max_drafts, ..cfg }, afresh)));
+        let r = each(self.all, self.threads, Scenario::tokens, |s| ROOMS.map(|max_drafts| hybrid(s, HybridConfig { max_drafts, ..cfg }, afresh)));
         ([0, 1].map(|k| geomean(r.iter().map(|r| r[k].0.tok_s()))), r.iter().map(|r| r[1].1).sum::<f64>() / r.len() as f64)
     }
-}
-
-fn table(title: &str, columns: &[&str]) {
-    println!("\n## {title}\n\n| {} |", columns.join(" | "));
-    println!("|---|{}", "---:|".repeat(columns.len() - 1));
 }
 
 fn print_finders(b: &Bench<'_>, longest: usize) {
@@ -242,7 +238,7 @@ fn print_finders(b: &Bench<'_>, longest: usize) {
     }
     println!("\nThe index's match is as long as the automaton's, up to 64 tokens:\n");
     for max_chain in [8, 32] {
-        let same = each(b.all, b.threads, |s| same_length(s, longest, max_chain));
+        let same = each(b.all, b.threads, Scenario::tokens, |s| same_length(s, longest, max_chain));
         let (same, all) = same.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         println!("- examining {max_chain} occurrences per order, at {same} of {all} positions ({:.2} %)", 100.0 * same as f64 / all as f64);
     }
@@ -261,7 +257,7 @@ fn print_orders(b: &Bench<'_>) {
     let columns = ["shortest match", "K ≤ 3: tokens per step", "tok/s [ESTIMATE]", "K ≤ 7: tokens per step", "tok/s [ESTIMATE]"];
     table("The shortest match a drafter that does not weigh its drafts should take", &columns);
     for min in [1, 2, 3, 4, 6, 8, 12] {
-        let r = each(b.all, b.threads, |s| ROOMS.map(|room| fixed(s, room, min)));
+        let r = each(b.all, b.threads, Scenario::tokens, |s| ROOMS.map(|room| fixed(s, room, min)));
         let of = |k: usize| (geomean(r.iter().map(|r| r[k].0)), geomean(r.iter().map(|r| r[k].1)));
         let (three, seven) = (of(0), of(1));
         println!("| {min} | {:.3} | {:.1} | {:.3} | {:.1} |", three.0, three.1, seven.0, seven.1);
@@ -286,7 +282,7 @@ fn print_evidence(b: &Bench<'_>) {
 }
 
 fn print_priors(b: &Bench<'_>) {
-    let n = each(b.all, b.threads, counts);
+    let n = each(b.all, b.threads, Scenario::tokens, counts);
     let columns = ["priors", "K ≤ 3: carried over, tok/s [ESTIMATE]", "K ≤ 7", "K ≤ 3: every request afresh", "K ≤ 7"];
     table("Priors, and what a drafter that starts over loses", &columns);
     for (name, priors) in [("by length alone", by_length()), ("the corpus's, as built", Priors::CORPUS)] {
@@ -295,7 +291,7 @@ fn print_priors(b: &Bench<'_>) {
     }
     // Each scenario under what the scenarios of the other kinds of text say.
     let held_out = |afresh: bool| {
-        let r = each(b.all, b.threads, |s| {
+        let r = each(b.all, b.threads, Scenario::tokens, |s| {
             let others: Vec<&Vec<(f64, f64)>> = b.all.iter().zip(&n).filter(|(o, _)| o.kind != s.kind).map(|(_, n)| n).collect();
             ROOMS.map(|max_drafts| hybrid(s, HybridConfig { priors: fit(&others), max_drafts, ..Default::default() }, afresh).0.tok_s())
         });
@@ -331,30 +327,19 @@ fn print_row(kind: &str, mark: &str, cells: impl Iterator<Item = (f32, f64)> + C
 }
 
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let (mut rev, mut tekken, mut threads) = ("HEAD".to_string(), None, 8);
+    let mut input = Input::default();
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(format!("{arg} takes a value\n{USAGE}"));
-        match arg.as_str() {
-            "--rev" => rev = value()?,
-            "--tekken" => tekken = Some(value()?),
-            "--threads" => threads = value()?.parse().map_err(|_| "--threads takes a number")?,
-            _ => return Err(USAGE.into()),
+        if !input.take(&arg, &mut || args.next().ok_or(format!("{arg} takes a value")))? {
+            return Err(format!("usage: tune_lookup {}", Input::USAGE));
         }
     }
-    let mut tokenizers = tokenizers(tekken.as_deref())?;
-    let corpus = load(&rev)?;
+    let (mut tokenizers, source) = input.load()?;
     for tok in &mut tokenizers {
-        let all = scenarios(&corpus, 64, tok);
+        let all = source.scenarios(64, tok);
         let sequences = || all.iter().flat_map(|s| &s.seqs);
         let longest = sequences().map(|q| q.tokens.len()).max().unwrap_or(2);
-        println!(
-            "# Tokenizer `{}`, revision `{}`: {} scenarios, {} sequences of up to {longest} tokens",
-            tok.name(),
-            corpus.rev,
-            all.len(),
-            sequences().count()
-        );
-        let b = Bench { all: &all, threads };
+        println!("# Tokenizer `{}`: {source}; {} scenarios, {} sequences of up to {longest} tokens", tok.name(), all.len(), sequences().count());
+        let b = Bench { all: &all, threads: input.threads };
         print_finders(&b, longest);
         print_orders(&b);
         print_limits(&b);
