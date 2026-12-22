@@ -73,7 +73,9 @@ processes on one machine. The crate still depends on `libc` alone and links neit
 - Rank `r` of `world` dials ranks `0..r` at the addresses it is given and accepts ranks `r + 1..world` on its
   listener. This gives one connection per pair, and for two ranks it is `TcpTransport::leader(&listener)` and
   `TcpTransport::follower(addr)`. Dialing retries until `connect_timeout` (10 s by default), so the ranks
-  may start in any order.
+  may start in any order. A connection that ends before the answer is dialed again too. It is not a refusal,
+  which comes with a hello: the rank was restarted, the port was another process's for a moment, or this
+  rank's hello came late `[MEASURED: "a_connection_that_ends_before_the_answer_is_dialed_again"]`.
 - Each side sends a 64-byte hello (§2.2). The acceptor answers before it compares, so a dialer it refuses
   still learns what it expected.
 - The hello compares the format version, the world, the mailboxes per peer, the values per mailbox, the
@@ -95,8 +97,8 @@ processes on one machine. The crate still depends on `libc` alone and links neit
   "a_flood_of_silent_connections_is_bounded"]`. Before 2026-12-22 the hellos were read one at a time, each
   with the whole connect timeout, and one silent client kept every rank out (review finding P2-21).
 - An `accept` that fails (the connection is gone again, no descriptor is left) is retried until
-  `connect_timeout`; the last such error is named if a rank does not arrive `[MEASURED:
-  "a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again"]`.
+  `connect_timeout`; the last such error is named if a rank does not arrive. One free descriptor per peer is
+  enough `[MEASURED: "a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again"]`.
 
 ### 2.2 The bytes
 
@@ -635,8 +637,8 @@ to CPUs 16–19 on a machine with a load average of 21 `[MEASURED-CPU: 2026-12-2
 
 | Where | Tests | What they hold |
 |---|---:|---|
-| `src/tcp/tests.rs`, `wire.rs`, `mailbox.rs` | 30 | put and get in both receive modes; the protocol checks; abort, sever, close, drop; the stuck put and the lost abort; reuse of a mailbox reported, not summed; peek during streaming; 3,000 rounds of one exchange point bit for bit in each mode; reduce-scatter and all-gather; a 3-rank mesh with both algorithms; 1M-value messages; mismatched peers; a stray client; silent connections, one, many and in a mesh; connect timeouts; a long sleeping wait woken; thread pinning; the wire format; the slot protocol |
-| `tests/tcp_two_process.rs` | 7 | each rank its own process: messages of every size on every channel with the byte counters; the collectives bit for bit; an abort across processes; a killed peer; a refused digest; reduce-scatter's half bytes; a leader without a free descriptor |
+| `src/tcp/tests.rs`, `wire.rs`, `mailbox.rs` | 31 | put and get in both receive modes; the protocol checks; abort, sever, close, drop; the stuck put and the lost abort; reuse of a mailbox reported, not summed; peek during streaming; 3,000 rounds of one exchange point bit for bit in each mode; reduce-scatter and all-gather; a 3-rank mesh with both algorithms; 1M-value messages; mismatched peers; a stray client; silent connections, one, many and in a mesh; a connection that ends before the answer; connect timeouts; a long sleeping wait woken; thread pinning; the wire format; the slot protocol |
+| `tests/tcp_two_process.rs` | 7 | each rank its own process: messages of every size on every channel with the byte counters; the collectives bit for bit; an abort across processes; a killed peer; a refused digest; reduce-scatter's half bytes; a leader without a free descriptor, which then gets one |
 | `tests/bench_binary.rs` | 8 (10 with `rdma`) | the binary in both receive modes, as a table and as JSON; `--listen` / `--connect`; different plans refused; the mock; `rdma` and `devinfo`; usage errors; no provider linked; with the feature also the mock adapters with both ways of posting, and a rail that is not there |
 | `src/bench.rs` | 4 | the summary, the values, both patterns on the mock, a wrong echo is an error that names the fault |
 | `src/histogram.rs` | 5 | the buckets partition the range; percentiles against sorted samples of three distributions; a run in parts; 10⁹ samples |
@@ -644,18 +646,26 @@ to CPUs 16–19 on a machine with a load average of 21 `[MEASURED-CPU: 2026-12-2
 | `tests/fixture_step.rs` | 8 | the engine's decode step on two ranks, 80 generations of 256 tokens over the mock fabric and four of them over TCP, between two processes and over the data plane on mock adapters, posted by the caller and by the proxy: every bit of one rank, and the engine's tokens |
 | `tests/rdma_mock.rs` (feature `rdma`) | 26 | messages of every size on every mailbox, both ways of posting; the protocol checks; the collectives bit for bit; thousands of rounds of one exchange point; a message packet by packet; overwritten and overtaken messages; peek against a writer that does not wait; reuse of a send area; aborts, a cut cable, a lost peer, a goodbye; the fallback of the toy session; two rails; a kernel's use of the window; every refusal at start; MTU and GID; all 222 mailboxes in flight |
 
-Repeated runs with no failure `[MEASURED]`, each a test binary run on its own while other workers loaded the
-machine. Of the TCP transport, 2026-12-21, load average 3–4:
+Repeated runs with no failure `[MEASURED]`, each a test binary run on its own, three at a time, one of the
+three squeezed onto two A725 cores, while other workers loaded the machine (2026-12-22):
 
-- 60 runs of `tcp::`;
-- 30 runs of `tcp_two_process`;
-- 20 runs of `bench_binary`.
+| Test binary | Runs | Load average |
+|---|---:|---|
+| the library, `tcp::` only | 151 | 11–16 |
+| `tcp_two_process` | 1,006 | 11–16 |
+| `bench_binary` | 520 | 16–23 |
+| `rdma_mock` | 83 | 16–23 |
 
-Of the RDMA data plane, 2026-12-22: 162 runs of `rdma_mock`, three at a time, one of the three squeezed onto two
-A725 cores. The first runs under that load found the `close` bug of §3.5; the 162 are of the code after it. And 7
-runs of `fixture_step` with the feature `rdma`, in the same way, at a load average of 40 to 47.
+Before the last two fixes below, 162 more runs of `rdma_mock` and 7 of `fixture_step` with the feature `rdma`
+(load average 40–47) had no failure either. Such runs found three faults, all fixed:
 
-Two bugs of the TCP transport were found while its tests were written, and fixed before the first commit:
+- The `close` bug of §3.5.
+- A rank that the leader had dropped gave up instead of dialing again. It showed through a test that relied on
+  a port staying free (2 of 178 runs).
+- A leader needed a second descriptor for each peer. With only one left it admitted a rank and then reset the
+  connection (1 of 774 runs; the test now frees exactly one descriptor and fails every time on the old code).
+
+Two more bugs of the TCP transport were found while its tests were written, and fixed before the first commit:
 
 - A `close` after a lost peer deadlocked on its own lock. The two-process test of a killed peer hung.
 - An `abort` could wait the whole send timeout behind a stuck put. This was found in review; the stuck-put

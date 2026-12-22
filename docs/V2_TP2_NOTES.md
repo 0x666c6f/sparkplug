@@ -82,8 +82,8 @@ The other modules — `dl`, `provider`, `transport`, `allreduce`, `session`, `pr
 to the transports and their benchmark — are described in ADR-009 and in V2_RDMA_TRANSPORT.md.
 
 ```
-cargo test -p sparkplug-tp --locked                         # 185 tests
-cargo test -p sparkplug-tp --features rdma --locked         # 226: also the RDMA data plane, on mock adapters
+cargo test -p sparkplug-tp --locked                         # 186 tests
+cargo test -p sparkplug-tp --features rdma --locked         # 227: also the RDMA data plane, on mock adapters
 cargo clippy -p sparkplug-tp --all-targets --locked -- -D warnings
 cargo run --release -p sparkplug-tp --example tp2_report    # a few seconds; the numbers below
 ```
@@ -865,7 +865,7 @@ them since 2026-12-22.
 | 9 | mirror "over the second rail" | required, not preferred: on the exchanges' rail one mirror stalls a step by 1.06 ms and eight trip the fallback | §5.6 |
 | 10 | restore from the prefix cache at TP = 2: not covered | a GDP checkpoint on the leader holds both halves; restoring a slot must send the follower its half (14.2 MB, 1.16 ms of one rail per restore), or the follower needs its own pool (2.1 GB for 151 GDP checkpoints). The memory plan of §2.6 assumes the first | §2.6 |
 | 11 | G-T2: "within the tolerances of CUDA_KERNELS.md §6" | holds on partial sums and logits by three to five orders of magnitude; fails on a residual at K02's 1e-5 once one BF16 value flips. Name what is compared, or make TP = 1 sum in the rank-root order and compare exactly | §4.3, §4.4 |
-| 12 | as built: 52.1 → 69.8 tok/s; "29 tests" | on the measured kernels of today's engine 111–117 → 185–191 at K = 2 and 70–73 → 116–120 at K = 0; the crate has 185 tests, 226 with the RDMA data plane | §5.8, §1 |
+| 12 | as built: 52.1 → 69.8 tok/s; "29 tests" | on the measured kernels of today's engine 111–117 → 185–191 at K = 2 and 70–73 → 116–120 at K = 0; the crate has 186 tests, 227 with the RDMA data plane | §5.8, §1 |
 | 13 | the exchanges of a draft step carry one row per slot | in the first draft step the Eagle fusion and the mixer carry all 1 + K rows: the engine drafts before the verification says which row counts | §4.5 |
 | 14 | one sum for the update of a latent MoE | **two**: `latent_up` and the shared expert. The engine rounds the first before it adds the second; with one sum a correct TP = 2 emits other tokens on 18 of 32 prompts. With 13: 4,100,608 B per K = 2 step instead of 2,994,688, and 86.4 MB of exchange window instead of 62.8 | §4.5 |
 

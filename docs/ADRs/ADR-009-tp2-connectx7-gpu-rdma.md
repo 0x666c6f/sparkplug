@@ -30,7 +30,7 @@ printed by examples/tp2_report.rs]`:
 - **For eight streams** today's engine would gain about 6% over two independent engines, not the 15% that
   gate G-T4 asks for.
 
-`crates/sparkplug-tp` (CPU only; 185 tests, 226 with its feature `rdma`) has the rank views, the exchange
+`crates/sparkplug-tp` (CPU only; 186 tests, 227 with its feature `rdma`) has the rank views, the exchange
 protocol, an RDMA data plane, the fallback logic, and the whole decode step of the engine's tiny fixture on
 two ranks, which emits the engine's tokens. **No network adapter, no GPU kernel and no second Spark has taken
 part in any of it**, and nothing in the engine depends on that crate.
