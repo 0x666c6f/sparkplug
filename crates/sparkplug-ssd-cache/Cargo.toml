@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+sparkplug-core = { workspace = true }
 blake3 = { workspace = true, features = ["rayon"] }
 crc32c = { workspace = true }
 libc = { workspace = true }

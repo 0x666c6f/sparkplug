@@ -38,6 +38,7 @@ fn cfg(budget: u64) -> SsdCacheConfig {
         manifest_slack_bytes: 0,
         io: IoMode::Auto,
         observer: None,
+        ..SsdCacheConfig::default()
     }
 }
 

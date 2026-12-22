@@ -125,6 +125,7 @@ fn config(rng: &mut Rng) -> SsdCacheConfig {
         manifest_slack_bytes: *rng.pick(&[0, 3 * 4096, 1 << 20]),
         io: *rng.pick(&[IoMode::Auto, IoMode::Auto, IoMode::Buffered]),
         observer: None,
+        ..SsdCacheConfig::default()
     }
 }
 

@@ -8,6 +8,7 @@ mod index;
 pub mod key;
 #[cfg(unix)]
 pub mod os;
+pub mod pool;
 pub mod sha256;
 pub mod sim;
 pub mod store;
@@ -16,6 +17,7 @@ pub mod vfs;
 
 pub use format::{Kind, Layout};
 pub use key::{Key, Namespace, NamespaceBuilder};
+pub use pool::{SsdMonitor, SsdPoolStats, SsdStatePool};
 pub use store::{Chunk, Entry, IoMode, Observer, OpenReport, Receipt, Restore, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdPrefixCache, Stats};
 
 /// Why the SSD prefix cache could not be opened or configured. Nothing at run time returns this:

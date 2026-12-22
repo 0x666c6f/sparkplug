@@ -886,6 +886,7 @@ dependencies = [
  "crc32c",
  "libc",
  "rayon",
+ "sparkplug-core",
  "tempfile",
  "tracing",
 ]

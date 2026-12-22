@@ -70,6 +70,14 @@ pub struct SsdCacheConfig {
     pub manifest_slack_bytes: u64,
     pub io: IoMode,
     pub observer: Option<Arc<dyn Observer>>,
+    /// Tokens a restore must save over the prefix cache in RAM to be worth reading the drive.
+    pub min_gain: u64,
+    /// The engine has to be idle this long before a slot is written: longer than a client takes to
+    /// send the request that follows.
+    pub idle_delay: Duration,
+    /// Host memory KV strips pass through on their way between a slot and a record. As many as fit
+    /// are copied in one unit of idle work.
+    pub staging_bytes: u64,
 }
 
 impl Default for SsdCacheConfig {
@@ -85,6 +93,9 @@ impl Default for SsdCacheConfig {
             manifest_slack_bytes: 1 << 20,
             io: IoMode::Auto,
             observer: None,
+            min_gain: 128,
+            idle_delay: Duration::from_millis(20),
+            staging_bytes: 8 << 20,
         }
     }
 }
@@ -101,6 +112,9 @@ impl std::fmt::Debug for SsdCacheConfig {
             .field("hash_threads", &self.hash_threads)
             .field("manifest_slack_bytes", &self.manifest_slack_bytes)
             .field("io", &self.io)
+            .field("min_gain", &self.min_gain)
+            .field("idle_delay", &self.idle_delay)
+            .field("staging_bytes", &self.staging_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -604,9 +618,14 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// How many more records of `kind` fit.
+    pub fn room(&self, kind: Kind) -> usize {
+        ((self.sh.sizes.chunk - self.used as u64) / self.sh.layout.stored_bytes(kind)) as usize
+    }
+
     /// Whether one more record of `kind` fits.
     pub fn fits(&self, kind: Kind) -> bool {
-        self.used as u64 + self.sh.layout.stored_bytes(kind) <= self.sh.sizes.chunk
+        self.room(kind) > 0
     }
 
     /// Reserves the next record and returns its payload to fill: for a KV strip, the token ids
@@ -722,6 +741,16 @@ impl Drop for SpillTxn {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct WeakSsdPrefixCache(std::sync::Weak<Handle>);
+
+impl WeakSsdPrefixCache {
+    /// `None` once the store is closed.
+    pub fn upgrade(&self) -> Option<SsdPrefixCache> {
+        self.0.upgrade().map(|inner| SsdPrefixCache { inner })
+    }
+}
+
 /// The SSD prefix cache of one namespace. Clones share the store; the last one dropped stops the
 /// writer thread after it has finished everything handed to it.
 #[derive(Clone)]
@@ -788,6 +817,11 @@ impl SsdPrefixCache {
 
     fn sh(&self) -> &Arc<Shared> {
         &self.inner.sh
+    }
+
+    /// A reference that does not keep the store open.
+    pub(crate) fn downgrade(&self) -> WeakSsdPrefixCache {
+        WeakSsdPrefixCache(Arc::downgrade(&self.inner))
     }
 
     pub fn namespace(&self) -> &Namespace {

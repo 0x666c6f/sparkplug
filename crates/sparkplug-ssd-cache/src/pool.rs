@@ -1,0 +1,842 @@
+//! `SsdStatePool`: the prefix cache of an engine, continued on the SSD (ADR-008, "How the engine
+//! meets it").
+//!
+//! A decorator over any [`StatePool`]. It does two things, both on the engine thread:
+//!
+//! - **Restore**, inside `acquire`. The inner pool goes first. If the SSD prefix cache holds a
+//!   restore point at least `min_gain` tokens deeper, its KV strips and its GDP checkpoint are
+//!   verified, copied into the slot and entered in the inner pool's books as if a prefill pass had
+//!   computed them. The engine then prefills what is left, as after any prefix hit.
+//! - **Spill**, in [`SsdStatePool::maintain`], which the engine calls while it has nothing else to
+//!   do. `release` only marks the slot. Once the engine has been idle for `idle_delay`, each call
+//!   does one bounded unit of work — plan a slot, copy one batch of KV strips, or copy one GDP
+//!   checkpoint — so a request that arrives meanwhile waits for one unit at most. Hashing, writing
+//!   and flushing are the writer thread's, and nothing here waits for it. A slot counts as saved
+//!   when the writer has answered that its restore points are durable.
+//!
+//! Everything else passes straight through: a decode step and a prefill pass do not know that the
+//! SSD prefix cache exists. It can only help. Whatever goes wrong with the drive, `acquire` returns
+//! the inner pool's lease or a better one, never an error of its own.
+//!
+//! What it writes outlives the process, and no check on the drive can tell right state from wrong
+//! state that was written with care. So a slot is written only if its state is beyond doubt: not
+//! after its lease ended in a fault, and none at all once the device has failed a call.
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sparkplug_core::arch::{GridBitmap, StateGeometry};
+use sparkplug_core::backend::{Backend, BufSlice, Dev, DeviceCaps, SpkSlotView};
+use sparkplug_core::engine::RouterConfig;
+use sparkplug_core::error::{BackendError, StateError};
+use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
+use sparkplug_core::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
+
+use crate::key::chain;
+use crate::store::{add, set, WeakSsdPrefixCache};
+use crate::{
+    Chunk, Key, Kind, Layout, Namespace, NamespaceBuilder, OpenReport, Receipt, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdCacheError,
+    SsdPrefixCache, Stats,
+};
+
+/// How soon to ask again when only the writer has work left.
+const WRITER_IS_BUSY: Duration = Duration::from_millis(1);
+
+/// The namespace of an engine's slots: everything their bytes depend on besides the tokens
+/// (ADR-008, "Names"). `build` names the binary, by its version and git revision.
+pub fn namespace(
+    artifact_uuid: [u8; 16],
+    arch: ArchId,
+    recipe: RecipeId,
+    geometry: &StateGeometry,
+    caps: &DeviceCaps,
+    build: &str,
+    router: &RouterConfig,
+) -> Result<Namespace, SsdCacheError> {
+    NamespaceBuilder::new(artifact_uuid, arch.0, recipe.0)
+        .geometry(geometry.kv_layers as u32, geometry.kv_row_bytes, geometry.index_key_bytes, geometry.recurrent_bytes, geometry.checkpoint_grid)
+        .label("backend", &caps.name)
+        .label("build", build)
+        // Every field there is: one that is added later and forgotten here would let the state of
+        // one setting continue under another.
+        .label("router", &format!("{router:?}"))
+        .build()
+}
+
+/// A state pool with an SSD prefix cache behind it.
+pub struct SsdStatePool<P> {
+    inner: P,
+    /// `None` on an architecture without GDP state: every call passes through.
+    ssd: Option<Ssd>,
+}
+
+impl<P: StatePool> SsdStatePool<P> {
+    /// Opens the namespace `ns` of the SSD prefix cache directory `dir` behind `inner`. An
+    /// architecture without GDP state has no use for one: the directory is not touched, and there
+    /// is no report.
+    #[cfg(unix)]
+    pub fn open(inner: P, dir: &Path, ns: &Namespace, cfg: SsdCacheConfig) -> Result<(Self, Option<OpenReport>), SsdCacheError> {
+        if inner.geometry().recurrent_bytes == 0 {
+            tracing::warn!("SSD prefix cache: not used, this architecture has no GDP state");
+            return Ok((SsdStatePool { inner, ssd: None }, None));
+        }
+        let (cache, report) = SsdPrefixCache::open(dir, ns, cfg.clone())?;
+        Ok((SsdStatePool::new(inner, cache, &cfg)?, Some(report)))
+    }
+
+    /// Puts an open SSD prefix cache behind `inner`. Of `cfg`, only what concerns the pool is read:
+    /// `min_gain`, `idle_delay` and `staging_bytes`.
+    pub fn new(inner: P, cache: SsdPrefixCache, cfg: &SsdCacheConfig) -> Result<Self, SsdCacheError> {
+        let g = *inner.geometry();
+        let strip_bytes = g.kv_layers as u64 * g.checkpoint_grid as u64 * (g.kv_row_bytes as u64 + g.index_key_bytes as u64);
+        let layout = Layout { stride: g.checkpoint_grid, strip_bytes, checkpoint_bytes: g.recurrent_bytes };
+        if layout != cache.layout() {
+            return Err(SsdCacheError::Config(format!("the namespace is for slots of another geometry: {:?}, not {layout:?}", cache.layout())));
+        }
+        if g.ring_entries < 2 {
+            return Err(SsdCacheError::Config("a restore needs a second entry in the GDP state ring".into()));
+        }
+        let slots = vec![SlotNote::default(); inner.stats().slots as usize];
+        let ssd = Ssd {
+            spill: None,
+            cache,
+            min_gain: cfg.min_gain,
+            idle_delay: cfg.idle_delay,
+            staging: Staging::new(&g, cfg.staging_bytes),
+            geometry: g,
+            slots,
+            queue: VecDeque::new(),
+            epoch: 0,
+            device_failed: false,
+            last_request: Instant::now(),
+            counters: Arc::default(),
+        };
+        Ok(SsdStatePool { inner, ssd: Some(ssd) })
+    }
+
+    /// One bounded unit of the work that waits for the engine to be idle. The engine calls it while
+    /// no request is active and the queue is empty; when it shuts down, it goes on until `None`.
+    ///
+    /// Returns how long the engine may wait for a request before it calls again: not at all while
+    /// there is more to do. `None` when nothing is left until the next request: what can be on the
+    /// drive is durable.
+    pub fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
+        self.ssd.as_mut()?.maintain(&self.inner, backend)
+    }
+
+    pub fn inner(&self) -> &P {
+        &self.inner
+    }
+
+    /// The store behind the pool; `None` if the pool passes through.
+    pub fn cache(&self) -> Option<&SsdPrefixCache> {
+        self.ssd.as_ref().map(|s| &s.cache)
+    }
+
+    /// A handle for `/metrics`: the pool itself moves into the engine.
+    pub fn monitor(&self) -> Option<SsdMonitor> {
+        self.ssd.as_ref().map(|s| SsdMonitor { store: s.cache.downgrade(), pool: s.counters.clone() })
+    }
+}
+
+impl<P: StatePool> StatePool for SsdStatePool<P> {
+    fn geometry(&self) -> &StateGeometry {
+        self.inner.geometry()
+    }
+
+    fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+        let Some(ssd) = &mut self.ssd else { return self.inner.acquire(prompt, policy, sink) };
+        ssd.epoch += 1;
+        let mut lease = ssd.checked(self.inner.acquire(prompt, policy, sink))?;
+        ssd.taken(&lease, policy);
+        if policy != CachePolicy::Bypass {
+            ssd.restore(&mut self.inner, prompt, &mut lease, sink);
+        }
+        ssd.started(&lease, prompt.len() as Position);
+        Ok(lease)
+    }
+
+    fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
+        if let Some(ssd) = &mut self.ssd {
+            ssd.epoch += 1;
+            ssd.note(lease.slot).len = upto;
+        }
+        self.inner.commit(lease, tokens, upto)
+    }
+
+    fn prefill_pass_rows(&self, lease: &SlotLease, start: Position, max_rows: u32) -> u32 {
+        self.inner.prefill_pass_rows(lease, start, max_rows)
+    }
+
+    fn wanted_checkpoints(&self, lease: &SlotLease, start: Position, len: u32) -> GridBitmap {
+        self.inner.wanted_checkpoints(lease, start, len)
+    }
+
+    fn store_checkpoint(
+        &mut self,
+        lease: &mut SlotLease,
+        at: Position,
+        kind: CheckpointKind,
+        ring_entry: u8,
+        sink: &mut dyn Backend,
+    ) -> Result<(), StateError> {
+        let stored = self.inner.store_checkpoint(lease, at, kind, ring_entry, sink);
+        let Some(ssd) = &mut self.ssd else { return stored };
+        ssd.epoch += 1;
+        ssd.checked(stored)
+    }
+
+    fn checkpoint_staging(&self) -> Dev {
+        self.inner.checkpoint_staging()
+    }
+
+    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+        let absorbed = self.inner.absorb_checkpoints(lease, positions, sink);
+        let Some(ssd) = &mut self.ssd else { return absorbed };
+        ssd.epoch += 1;
+        ssd.checked(absorbed)
+    }
+
+    fn release(&mut self, lease: SlotLease, outcome: Outcome) {
+        if let Some(ssd) = &mut self.ssd {
+            ssd.epoch += 1;
+            // Without a lease, there is no other way to ask where the slot's memory is.
+            let view = self.inner.slot_view(&lease);
+            ssd.released(lease.slot, view, outcome);
+        }
+        self.inner.release(lease, outcome)
+    }
+
+    fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
+        self.inner.slot_view(lease)
+    }
+
+    fn stats(&self) -> PoolStats {
+        let mut s = self.inner.stats();
+        if let Some(ssd) = &self.ssd {
+            s.restored_tokens += ssd.counters.restored_tokens.load(Ordering::Relaxed);
+        }
+        s
+    }
+
+    fn history(&self, slot: SlotId) -> Vec<TokenId> {
+        self.inner.history(slot)
+    }
+
+    fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
+        self.inner.checkpoints(slot)
+    }
+}
+
+// ---- what is counted ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Counters {
+    restores: AtomicU64,
+    restored_tokens: AtomicU64,
+    failed_restores: AtomicU64,
+    unsaved_slots: AtomicU64,
+    aborted_spills: AtomicU64,
+}
+
+/// What the SSD prefix cache does for an engine (`sparkplug_ssd_prefix_cache_*`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SsdPoolStats {
+    /// Requests that resumed from a restore point on the SSD.
+    pub restores: u64,
+    /// Tokens these did not compute again, beyond what the prefix cache in RAM saved them.
+    pub restored_tokens: u64,
+    /// Restore points that were found and could not be used: the request computed its prefix.
+    pub failed_restores: u64,
+    /// Slots with restore points that are not on the SSD: what a crash would lose now.
+    pub unsaved_slots: u64,
+    /// Spills given up because a request needed the slot, or evicted it, before the last byte was
+    /// copied.
+    pub aborted_spills: u64,
+    pub store: Stats,
+}
+
+/// Reads the counters of the SSD prefix cache of a running engine, from any thread. It does not keep
+/// the store open.
+#[derive(Clone)]
+pub struct SsdMonitor {
+    store: WeakSsdPrefixCache,
+    pool: Arc<Counters>,
+}
+
+impl SsdMonitor {
+    /// `None` once the engine is gone.
+    pub fn stats(&self) -> Option<SsdPoolStats> {
+        let store = self.store.upgrade()?.stats();
+        let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let c = &self.pool;
+        Some(SsdPoolStats {
+            restores: get(&c.restores),
+            restored_tokens: get(&c.restored_tokens),
+            failed_restores: get(&c.failed_restores),
+            unsaved_slots: get(&c.unsaved_slots),
+            aborted_spills: get(&c.aborted_spills),
+            store,
+        })
+    }
+}
+
+// ---- the slots ---------------------------------------------------------------------------------
+
+/// What the pool remembers of a slot between the requests that used it and its spill.
+#[derive(Clone, Default)]
+struct SlotNote {
+    /// Where its memory is, as of its last release.
+    view: SpkSlotView,
+    /// The policy of the last lease.
+    policy: CachePolicy,
+    /// Tokens committed.
+    len: Position,
+    /// Grid positions where a prompt or a response ended. The inner pool may still hold the GDP
+    /// checkpoint there as a tail, and a tail alone is not worth writing.
+    ends: Vec<Position>,
+    /// A finished request left restore points that are not on the SSD.
+    unsaved: bool,
+    /// The transactions that bring them, while the writer has not answered.
+    sent: Vec<Receipt>,
+    /// One of them did not commit since the slot was released, and the slot was planned again.
+    lost: bool,
+}
+
+impl SlotNote {
+    fn ended_at(&mut self, at: Position) {
+        if at > 0 && !self.ends.contains(&at) {
+            self.ends.push(at);
+        }
+    }
+
+    /// Nothing the slot holds waits to be written.
+    fn settle(&mut self) {
+        self.unsaved = false;
+        self.sent.clear();
+        self.ends.clear();
+    }
+}
+
+struct Ssd {
+    /// The slot being written. Before the store in this struct, so that its transaction is aborted
+    /// before the store shuts down.
+    spill: Option<Spill>,
+    cache: SsdPrefixCache,
+    min_gain: Position,
+    idle_delay: Duration,
+    geometry: StateGeometry,
+    staging: Staging,
+    slots: Vec<SlotNote>,
+    /// Slots to write, in the order of their release. A leased slot is never in it.
+    queue: VecDeque<SlotId>,
+    /// Moves with every call that may change a slot, its own or, by eviction, another one.
+    epoch: u64,
+    /// A device call failed: nothing is written any more.
+    device_failed: bool,
+    /// When the last request ended.
+    last_request: Instant,
+    counters: Arc<Counters>,
+}
+
+impl Ssd {
+    fn note(&mut self, slot: SlotId) -> &mut SlotNote {
+        let i = slot as usize;
+        if i >= self.slots.len() {
+            self.slots.resize_with(i + 1, SlotNote::default);
+        }
+        &mut self.slots[i]
+    }
+
+    fn count_unsaved(&self) {
+        set(&self.counters.unsaved_slots, self.slots.iter().filter(|n| n.unsaved).count() as u64);
+    }
+
+    /// Passes on what a call of the inner pool returned. After a device error the state of every
+    /// slot is in doubt, not only that of the lease: a fork that failed half-way, for one, has
+    /// overwritten KV rows of an idle slot that still has its old history.
+    fn checked<T>(&mut self, r: Result<T, StateError>) -> Result<T, StateError> {
+        self.device_failed |= matches!(r, Err(StateError::Backend(_)));
+        r
+    }
+
+    fn abort_spill(&mut self) {
+        if self.spill.take().is_some() {
+            add(&self.counters.aborted_spills, 1);
+        }
+    }
+
+    /// A lease of the inner pool took a slot: its state is about to change.
+    fn taken(&mut self, lease: &SlotLease, policy: CachePolicy) {
+        let slot = lease.slot;
+        if self.spill.as_ref().is_some_and(|s| s.slot == slot) {
+            self.abort_spill();
+        }
+        self.queue.retain(|&s| s != slot);
+        let note = self.note(slot);
+        note.policy = policy;
+        // Whatever the writer still has of it, the next plan looks at the index again.
+        note.sent.clear();
+        note.lost = false;
+        // Where earlier turns ended, as far as this one continues them.
+        note.ends.retain(|&p| p <= lease.restored_to);
+        if policy == CachePolicy::Bypass {
+            // It starts cold: what the slot held is gone, and nothing of this request is kept.
+            note.settle();
+        }
+    }
+
+    /// The lease is what the engine will see.
+    fn started(&mut self, lease: &SlotLease, prompt_len: Position) {
+        let grid = self.geometry.checkpoint_grid as Position;
+        let note = self.note(lease.slot);
+        note.len = lease.restored_to;
+        if note.policy == CachePolicy::UseAndStore {
+            // Where a repeat of the prompt resumes, and a prompt that goes on from it.
+            let repeat = prompt_len.saturating_sub(1);
+            note.ended_at(repeat - repeat % grid);
+            note.ended_at(prompt_len - prompt_len % grid);
+        }
+    }
+
+    fn released(&mut self, slot: SlotId, view: SpkSlotView, outcome: Outcome) {
+        self.last_request = Instant::now();
+        let grid = self.geometry.checkpoint_grid as Position;
+        let note = self.note(slot);
+        note.view = view;
+        if outcome == Outcome::Faulted {
+            // What a fault left is not state. The inner pool drops it too.
+            note.settle();
+        } else if note.policy == CachePolicy::UseAndStore {
+            note.ended_at(note.len - note.len % grid);
+            note.unsaved = true;
+        }
+        // Also after a lease that stores nothing, if it took the slot before the spill got to it:
+        // the GDP checkpoints that are still there are those of earlier turns.
+        if note.unsaved {
+            self.queue.push_back(slot);
+        }
+        self.count_unsaved();
+    }
+
+    // ---- restore -------------------------------------------------------------------------------
+
+    /// Takes a fresh lease as far as the SSD prefix cache can. If anything fails, the lease stays
+    /// what the inner pool made it: the KV rows written by then lie past the end of its history,
+    /// and its GDP state was not touched.
+    fn restore<P: StatePool>(&mut self, inner: &mut P, prompt: &[TokenId], lease: &mut SlotLease, backend: &mut dyn Backend) {
+        let ram = lease.restored_to;
+        // The last token of the prompt is always computed: its logits are needed.
+        let limit = (prompt.len() as Position).saturating_sub(1);
+        if limit < ram.saturating_add(self.min_gain) {
+            return;
+        }
+        let grid = self.geometry.checkpoint_grid as Position;
+        let Some(found) = self.cache.find(prompt, ram, limit, ram % grid + self.min_gain) else { return };
+        let at = found.position();
+        let view = inner.slot_view(lease);
+        let bytes = self.geometry.recurrent_bytes;
+        let entry = (lease.ring_base + 1) % self.geometry.ring_entries as u32;
+        let state = BufSlice { dev: view.ring + entry as u64 * bytes, bytes };
+        let mut slot = SlotSink { backend: &mut *backend, staging: &mut self.staging, view, from: ram, state: state.dev, start: 0, gathered: 0 };
+        let done =
+            found.run(prompt, &mut slot).and_then(|()| adopt(inner, prompt, lease, at, state, grid, backend).map_err(|e| RestoreError::Sink(e.to_string())));
+        if let Err(error) = done {
+            self.device_failed |= matches!(error, RestoreError::Sink(_));
+            add(&self.counters.failed_restores, 1);
+            tracing::warn!(position = at, %error, "SSD prefix cache: restore failed; the prompt is computed instead");
+            return;
+        }
+        lease.restored_to = at;
+        lease.shared_prefix = lease.shared_prefix.max(at);
+        lease.ring_base = entry;
+        add(&self.counters.restores, 1);
+        add(&self.counters.restored_tokens, at - ram);
+    }
+
+    // ---- spill ---------------------------------------------------------------------------------
+
+    fn maintain<P: StatePool>(&mut self, inner: &P, backend: &mut dyn Backend) -> Option<Duration> {
+        self.collect_receipts();
+        if self.device_failed || !self.cache.writes_enabled() {
+            return self.give_up();
+        }
+        if self.spill.is_none() && self.queue.is_empty() {
+            return self.more();
+        }
+        let idle = self.last_request.elapsed();
+        if idle < self.idle_delay {
+            return Some(self.idle_delay - idle);
+        }
+        let Some(mut spill) = self.spill.take() else {
+            if let Some(slot) = self.queue.pop_front() {
+                self.spill = self.plan(inner, slot);
+                if self.spill.is_none() {
+                    self.saved(slot);
+                }
+            }
+            return self.more();
+        };
+        if spill.epoch != self.epoch {
+            // A request on another slot may have evicted this one's GDP checkpoints, or all of it.
+            if !spill.is_still_there(inner) {
+                add(&self.counters.aborted_spills, 1);
+                self.queue.push_front(spill.slot);
+                return self.more();
+            }
+            spill.epoch = self.epoch;
+        }
+        match spill.advance(&self.cache, &mut self.staging, backend) {
+            Ok(Progress::More) => self.spill = Some(spill),
+            Ok(Progress::WriterIsBehind) => {
+                self.spill = Some(spill);
+                return Some(WRITER_IS_BUSY);
+            }
+            Ok(Progress::Done) if spill.sent.is_empty() => self.saved(spill.slot),
+            Ok(Progress::Done) => self.note(spill.slot).sent = spill.sent,
+            Ok(Progress::Lost) => self.lost(spill.slot),
+            Err(error) => {
+                tracing::error!(slot = spill.slot, %error, "SSD prefix cache: cannot copy out of a slot; nothing more is written");
+                self.spill = Some(spill);
+                self.device_failed = true;
+                return self.give_up();
+            }
+        }
+        self.more()
+    }
+
+    /// Nothing is written any more. The slots stay counted as unsaved, which they are.
+    fn give_up(&mut self) -> Option<Duration> {
+        self.abort_spill();
+        self.queue.clear();
+        None
+    }
+
+    fn more(&self) -> Option<Duration> {
+        if self.spill.is_some() || !self.queue.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        self.slots.iter().any(|n| !n.sent.is_empty()).then_some(WRITER_IS_BUSY)
+    }
+
+    /// Hears what became of the transactions the writer was given.
+    fn collect_receipts(&mut self) {
+        for slot in 0..self.slots.len() {
+            let sent = &self.slots[slot].sent;
+            if sent.is_empty() {
+                continue;
+            }
+            if sent.iter().any(|r| r.committed() == Some(false)) {
+                self.lost(slot as SlotId);
+            } else if sent.iter().all(|r| r.committed() == Some(true)) {
+                self.saved(slot as SlotId);
+            }
+        }
+    }
+
+    fn saved(&mut self, slot: SlotId) {
+        self.note(slot).settle();
+        self.count_unsaved();
+    }
+
+    /// A transaction of the slot did not commit. If an eviction, or a record that failed its checks,
+    /// took the path it was to extend, a second plan sees the index without it. If there was no room
+    /// there is still none, and the slot stays as it is until its next request.
+    fn lost(&mut self, slot: SlotId) {
+        let note = self.note(slot);
+        note.sent.clear();
+        if !std::mem::replace(&mut note.lost, true) {
+            self.queue.push_back(slot);
+        }
+    }
+
+    /// What of an idle slot is worth writing: the restore points the prefix cache keeps past the
+    /// end of a request (turn checkpoints, anchors) and the deepest one, where the next turn
+    /// resumes, with the KV strips that lead to them. `None` if there are none.
+    fn plan<P: StatePool>(&self, inner: &P, slot: SlotId) -> Option<Spill> {
+        let note = self.slots.get(slot as usize)?;
+        let grid = self.geometry.checkpoint_grid as Position;
+        // Off the grid there is the state before the last token of a prompt: RAM only.
+        let mut held = inner.checkpoints(slot);
+        held.retain(|c| c.0 > 0 && c.0 % grid == 0);
+        let deepest = held.iter().map(|c| c.0).max()?;
+        let kept = |at: Position, kind| matches!(kind, CheckpointKind::Turn | CheckpointKind::Anchor) || at == deepest || note.ends.contains(&at);
+        let mut points: Vec<(Position, Dev)> =
+            held.into_iter().filter(|&(at, kind, _)| kept(at, kind) && self.cache.fits_path(at)).map(|(at, _, dev)| (at, dev)).collect();
+        points.sort_unstable();
+        let end = points.last()?.0 as usize;
+        let mut tokens = inner.history(slot);
+        if tokens.len() < end {
+            return None;
+        }
+        tokens.truncate(end);
+        let root = self.cache.root();
+        let keys: Vec<Key> = chain(root, &tokens, grid as usize).collect();
+        let written = self.cache.present(&keys);
+        let points = points.into();
+        Some(Spill { slot, tokens, keys, root, view: note.view, points, written, txn: None, chunk: None, sent: vec![], epoch: self.epoch })
+    }
+}
+
+/// Enters a restored prefix in the inner pool's books, as the engine does after a prefill pass that
+/// ends at `at`: the GDP checkpoint if the pool wants one there, then the tokens.
+fn adopt<P: StatePool>(
+    inner: &mut P,
+    prompt: &[TokenId],
+    lease: &mut SlotLease,
+    at: Position,
+    state: BufSlice,
+    grid: Position,
+    backend: &mut dyn Backend,
+) -> Result<(), StateError> {
+    // A bitmap covers the rows of one pass, and a restore may be longer: ask for a pass over the
+    // last strip alone.
+    let start = lease.restored_to.max(at - grid);
+    if inner.wanted_checkpoints(lease, start, (at - start) as u32).positions(start).contains(&at) {
+        backend.copy(BufSlice { dev: inner.checkpoint_staging(), bytes: state.bytes }, state)?;
+        inner.absorb_checkpoints(lease, &[at], backend)?;
+    }
+    inner.commit(lease, &prompt[lease.restored_to as usize..at as usize], at);
+    Ok(())
+}
+
+// ---- copies ------------------------------------------------------------------------------------
+
+/// KV strips on their way between a slot and their records, in host memory.
+///
+/// A record holds one strip, layer after layer; the KV arena holds one layer, position after
+/// position. Gathered here layer by layer, the same layer of neighbouring strips is one range of the
+/// arena: a batch takes two backend calls per KV layer, however many strips it has, and each call
+/// waits for the device.
+struct Staging {
+    bytes: Vec<u8>,
+    /// Strips it holds.
+    capacity: usize,
+    stride: usize,
+    layers: usize,
+    row_bytes: usize,
+    key_bytes: usize,
+}
+
+impl Staging {
+    fn new(g: &StateGeometry, bytes: u64) -> Staging {
+        let (stride, layers, row_bytes, key_bytes) = (g.checkpoint_grid as usize, g.kv_layers as usize, g.kv_row_bytes as usize, g.index_key_bytes as usize);
+        let strip = layers * stride * (row_bytes + key_bytes);
+        let capacity = (bytes as usize / strip.max(1)).max(1);
+        Staging { bytes: vec![0; capacity * strip], capacity, stride, layers, row_bytes, key_bytes }
+    }
+
+    /// The KV rows and the indexer keys of one layer, of all the strips.
+    fn layer(&mut self, layer: usize) -> (&mut [u8], &mut [u8]) {
+        let positions = self.capacity * self.stride;
+        let bytes = positions * (self.row_bytes + self.key_bytes);
+        self.bytes[layer * bytes..(layer + 1) * bytes].split_at_mut(positions * self.row_bytes)
+    }
+
+    /// Gathers the `strips` KV strips of a slot from position `start` on.
+    fn copy_from_slot(&mut self, view: &SpkSlotView, start: Position, strips: usize, backend: &mut dyn Backend) -> Result<(), BackendError> {
+        let (n, row, key) = (strips * self.stride, self.row_bytes, self.key_bytes);
+        for l in 0..self.layers {
+            let (rows, keys) = self.layer(l);
+            backend.read(view.kv_rows[l] + start * row as u64, &mut rows[..n * row])?;
+            backend.read(view.index_keys[l] + start * key as u64, &mut keys[..n * key])?;
+        }
+        Ok(())
+    }
+
+    /// Writes the `strips` gathered KV strips into a slot from position `start` on, except the
+    /// positions below `from`.
+    fn copy_to_slot(&mut self, view: &SpkSlotView, start: Position, from: Position, strips: usize, backend: &mut dyn Backend) -> Result<(), BackendError> {
+        let (n, row, key) = (strips * self.stride, self.row_bytes, self.key_bytes);
+        let skip = (from.saturating_sub(start) as usize).min(n);
+        let at = start + skip as Position;
+        for l in 0..self.layers {
+            let (rows, keys) = self.layer(l);
+            backend.write(view.kv_rows[l] + at * row as u64, &rows[skip * row..n * row])?;
+            backend.write(view.index_keys[l] + at * key as u64, &keys[skip * key..n * key])?;
+        }
+        Ok(())
+    }
+
+    /// Where the parts of strip `i` are, here and in the state bytes of its record: for every KV
+    /// layer its KV rows, then its indexer keys.
+    fn parts(&self, i: usize) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+        let (capacity, rows, keys) = (self.capacity, self.stride * self.row_bytes, self.stride * self.key_bytes);
+        (0..self.layers).flat_map(move |l| {
+            let (here, there) = (l * capacity * (rows + keys), l * (rows + keys));
+            let here_keys = here + capacity * rows;
+            [
+                (here + i * rows..here + (i + 1) * rows, there..there + rows),
+                (here_keys + i * keys..here_keys + (i + 1) * keys, there + rows..there + rows + keys),
+            ]
+        })
+    }
+
+    fn strip_to_record(&self, i: usize, state: &mut [u8]) {
+        for (here, there) in self.parts(i) {
+            state[there].copy_from_slice(&self.bytes[here]);
+        }
+    }
+
+    fn strip_from_record(&mut self, i: usize, state: &[u8]) {
+        for (here, there) in self.parts(i) {
+            self.bytes[here].copy_from_slice(&state[there]);
+        }
+    }
+}
+
+/// Puts what a restore delivers into the slot of a fresh lease.
+struct SlotSink<'a> {
+    backend: &'a mut dyn Backend,
+    staging: &'a mut Staging,
+    view: SpkSlotView,
+    /// The KV rows below this position are the lease's already.
+    from: Position,
+    /// The ring entry the GDP state goes to.
+    state: Dev,
+    /// Position of the first strip gathered, and how many there are.
+    start: Position,
+    gathered: usize,
+}
+
+impl SlotSink<'_> {
+    fn flush(&mut self) -> Result<(), String> {
+        let strips = std::mem::take(&mut self.gathered);
+        self.staging.copy_to_slot(&self.view, self.start, self.from, strips, self.backend).map_err(|e| e.to_string())
+    }
+}
+
+impl RestoreSink for SlotSink<'_> {
+    fn strip(&mut self, position: u64, state: &[u8]) -> Result<(), String> {
+        if self.gathered == self.staging.capacity {
+            self.flush()?;
+        }
+        if self.gathered == 0 {
+            self.start = position - self.staging.stride as Position;
+        }
+        self.staging.strip_from_record(self.gathered, state);
+        self.gathered += 1;
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, _position: u64, state: &[u8]) -> Result<(), String> {
+        self.flush()?;
+        self.backend.write(self.state, state).map_err(|e| e.to_string())
+    }
+}
+
+/// An idle slot on its way to the SSD.
+struct Spill {
+    slot: SlotId,
+    /// Its history up to the deepest restore point.
+    tokens: Vec<TokenId>,
+    /// The prefix key of every grid position of `tokens`.
+    keys: Vec<Key>,
+    root: Key,
+    view: SpkSlotView,
+    /// The restore points still to write, ascending, and where their GDP state is.
+    points: VecDeque<(Position, Dev)>,
+    /// KV strips of the path that are in the index or on their way there.
+    written: usize,
+    /// The transaction of the first of `points`, and the chunk being filled for it.
+    txn: Option<SpillTxn>,
+    chunk: Option<Chunk>,
+    /// The transactions of the restore points before it.
+    sent: Vec<Receipt>,
+    /// [`Ssd::epoch`] when the slot was last known to hold all this.
+    epoch: u64,
+}
+
+enum Progress {
+    More,
+    WriterIsBehind,
+    /// The writer has everything.
+    Done,
+    /// The writer could not take a transaction.
+    Lost,
+}
+
+impl Spill {
+    /// The key of the node after `strips` KV strips.
+    fn node(&self, strips: usize) -> Key {
+        if strips == 0 {
+            self.root
+        } else {
+            self.keys[strips - 1]
+        }
+    }
+
+    fn is_still_there<P: StatePool>(&self, inner: &P) -> bool {
+        let held = inner.checkpoints(self.slot);
+        self.points.iter().all(|&(at, dev)| held.iter().any(|c| c.0 == at && c.2 == dev)) && inner.history(self.slot).starts_with(&self.tokens)
+    }
+
+    /// The chunk being filled, if another record of `kind` fits, or a fresh one. `None` while the
+    /// writer has them all.
+    fn chunk_for(&mut self, kind: Kind, cache: &SsdPrefixCache) -> Option<Chunk> {
+        match self.chunk.take() {
+            Some(chunk) if chunk.fits(kind) => return Some(chunk),
+            Some(full) => {
+                if let Some(txn) = &mut self.txn {
+                    txn.submit(full);
+                }
+            }
+            None => {}
+        }
+        cache.chunk()
+    }
+
+    /// One unit: a batch of KV strips, or one GDP checkpoint. One transaction per restore point,
+    /// with the KV strips that no earlier one brought.
+    fn advance(&mut self, cache: &SsdPrefixCache, staging: &mut Staging, backend: &mut dyn Backend) -> Result<Progress, BackendError> {
+        let stride = staging.stride;
+        if self.txn.is_none() {
+            // Written by an earlier run, or from another slot that shares the prefix.
+            while self.points.front().is_some_and(|p| cache.has_checkpoint(&self.node(p.0 as usize / stride))) {
+                self.points.pop_front();
+            }
+        }
+        let Some(&(at, state)) = self.points.front() else { return Ok(Progress::Done) };
+        let strips = at as usize / stride;
+        if self.txn.is_none() {
+            // Below the last KV strip that is there; if they all are, the GDP checkpoint hangs on
+            // its own node.
+            self.txn = cache.begin(self.node(self.written.min(strips)));
+            if self.txn.is_none() {
+                return Ok(Progress::WriterIsBehind);
+            }
+        }
+        if self.written < strips {
+            let Some(mut chunk) = self.chunk_for(Kind::Kv, cache) else { return Ok(Progress::WriterIsBehind) };
+            let first = self.written;
+            let n = (strips - first).min(staging.capacity).min(chunk.room(Kind::Kv));
+            staging.copy_from_slot(&self.view, (first * stride) as Position, n, backend)?;
+            for i in first..first + n {
+                let Some(payload) = chunk.push(Kind::Kv, self.node(i + 1), self.node(i), ((i + 1) * stride) as u64) else { break };
+                let (ids, state) = payload.split_at_mut(stride * 4);
+                for (b, t) in ids.chunks_exact_mut(4).zip(&self.tokens[i * stride..]) {
+                    b.copy_from_slice(&t.to_le_bytes());
+                }
+                staging.strip_to_record(i - first, state);
+                self.written = i + 1;
+            }
+            self.chunk = Some(chunk);
+            return Ok(Progress::More);
+        }
+        let Some(mut chunk) = self.chunk_for(Kind::Checkpoint, cache) else { return Ok(Progress::WriterIsBehind) };
+        if let Some(payload) = chunk.push(Kind::Checkpoint, self.node(strips), self.node(strips - 1), at) {
+            backend.read(state, payload)?;
+        }
+        let Some(mut txn) = self.txn.take() else { return Ok(Progress::Lost) };
+        txn.submit(chunk);
+        match txn.commit() {
+            Some(receipt) => self.sent.push(receipt),
+            None => return Ok(Progress::Lost),
+        }
+        self.points.pop_front();
+        Ok(if self.points.is_empty() { Progress::Done } else { Progress::More })
+    }
+}
