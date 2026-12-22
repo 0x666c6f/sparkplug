@@ -1,10 +1,10 @@
 //! One rail: a port of an adapter, the window registered with it, and the one reliable queue pair
 //! to the peer that carries every write of the rail.
 //!
-//! [`Rail::open`] does what needs no peer: device, port and GID, protection domain, registration,
-//! completion queue, queue pair in `INIT`, and a write of the rank to itself. [`Rail::connect`]
+//! `Rail::open` does what needs no peer: device, port and GID, protection domain, registration,
+//! completion queue, queue pair in `INIT`, and a write of the rank to itself. `Rail::connect`
 //! takes the peer's [`RailEnd`] and moves the queue pair to `RTR` and `RTS`. From then on
-//! [`Rail::post_message`] posts the two writes of an exchange as one chain, and [`Rail::poll`]
+//! `Rail::post_message` posts the two writes of an exchange as one chain, and `Rail::poll`
 //! reaps completions.
 //!
 //! - **Order.** The payload write and the flag write are on one reliable queue pair, in that
