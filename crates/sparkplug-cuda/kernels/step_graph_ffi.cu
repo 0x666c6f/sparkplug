@@ -42,7 +42,7 @@ __device__ __forceinline__ Window batch_window(const SpkBatchView* bv, uint32_t 
 }
 
 __global__ void __launch_bounds__(32 * SPK_SG_MAX_ENTRIES) k_sg_begin(SpkSgArgs a) {
-  __shared__ uint32_t sc[SPK_SG_MAX_ENTRIES][kCtlWords];
+  __shared__ __align__(8) uint32_t sc[SPK_SG_MAX_ENTRIES][kCtlWords];
   const uint32_t b = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const SpkBatchView* bv = a.batch;
   const Window win = batch_window(bv, a.entries);
@@ -100,7 +100,7 @@ static_assert(offsetof(SpkSgRecord, slot_id) == 24 && offsetof(SpkSgRecord, emit
               "record_word follows SpkSgRecord");
 
 __global__ void __launch_bounds__(32 * SPK_SG_MAX_ENTRIES) k_sg_end(SpkSgArgs a) {
-  __shared__ uint32_t sc[SPK_SG_MAX_ENTRIES][kCtlWords];
+  __shared__ __align__(8) uint32_t sc[SPK_SG_MAX_ENTRIES][kCtlWords];
   const uint32_t b = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   SpkBatchView* bv = a.batch;
   Window win = {0u, 1u, 1u, 0u};
@@ -141,7 +141,9 @@ __global__ void __launch_bounds__(32 * SPK_SG_MAX_ENTRIES) k_sg_end(SpkSgArgs a)
       uint32_t* back = (uint32_t*)(bv->ctls + (win.first + b));
       for (uint32_t i = lane; i < kCtlWords; i += 32u) back[i] = w[i];
     }
-    if (sv) {
+    /* On overrun only the last writer to each ring slot publishes. The full
+     * sequence advance still lets the host detect the missed records. */
+    if (sv && win.live - b <= records) {
       const unsigned long long seq = wseq + b;
       uint32_t* rec = ring + (seq % records) * (sizeof(SpkSgRecord) / 4u);
       rec[lane] = record_word((const SpkStepCtl*)w, lane, seq, bv ? win.first + b : 0u);

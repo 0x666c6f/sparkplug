@@ -40,11 +40,13 @@ pub const SPK_MAX_BATCH: u32 = 16;
 /// longer window. The others take `entry_rows` = E: row r is row `r % E` of the window of entry
 /// `r / E`, whose control block and slot record are elements `r / E` of the arrays at `ctl` and
 /// `slot`. `entry_rows` = 0 — a program of one entry — is every row of the one block and record.
-pub const SPK_MAX_ENTRIES: u32 = 8;
+pub const SPK_MAX_ENTRIES: u32 = 16;
 /// The most rows of one step program, all entries' windows together: what the kernels of a batch
-/// stage. Eight entries of three rows, or three of eight (`engine::plan_steps` keeps to it, or to
+/// stage. Sixteen entries of two rows, or four of eight (`engine::plan_steps` keeps to it, or to
 /// what another backend says: [`Backend::max_program_rows`]).
-pub const SPK_STEP_ROWS: u32 = 24;
+pub const SPK_STEP_ROWS: u32 = 32;
+const _: () = assert!(SPK_FULL_K_ENTRIES < SPK_MAX_ENTRIES && SPK_MAX_ENTRIES <= SPK_MAX_BATCH);
+const _: () = assert!(SPK_STEP_ROWS >= 2 * SPK_MAX_ENTRIES);
 /// The most entries of a step program that drafts at the requests' K. In a larger one the rows of a
 /// second draft cost more than its tokens bring (ADR-003), and every entry gets one draft.
 pub const SPK_FULL_K_ENTRIES: u32 = 3;
@@ -443,7 +445,7 @@ impl SpkSlotView {
 pub struct SpkBatchView {
     /// B: decoding slots this step, 1 ..= `SPK_MAX_BATCH`.
     pub batch_size: u32,
-    /// B of the captured graph that runs the step: 1, 2, 4 or 8 (B > 8 runs as several launches).
+    /// B of the captured graph that runs the step: 1, 2, 4, 8 or 16.
     pub graph_batch: u32,
     /// K for every slot of the step: at most 1 when `batch_size > SPK_FULL_K_ENTRIES`.
     pub k_drafts: u32,
@@ -1157,6 +1159,13 @@ pub fn abi_layout() -> AbiLayout {
 }
 
 // The documented sizes (ARCHITECTURE.md §5.3, and the derived sizes of the other structs).
+const _: () = {
+    use std::mem::{align_of, offset_of};
+    assert!(align_of::<SpkStepCtl>() == 8 && offset_of!(SpkStepCtl, batch_index) == 196);
+    assert!(align_of::<SpkSlotView>() == 8 && offset_of!(SpkSlotView, ring) == 256);
+    assert!(align_of::<SpkBatchView>() == 8 && offset_of!(SpkBatchView, slot_ids) == 16);
+    assert!(align_of::<SpkStagingView>() == 8 && offset_of!(SpkStagingView, write_seq) == 24);
+};
 const _: () = assert!(std::mem::size_of::<SpkStepCtl>() == 512);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, n_emit) == 256);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, context_len) == 176);
@@ -1698,7 +1707,34 @@ mod tests {
         assert_eq!(u64::from_le_bytes(b[96..104].try_into().unwrap()), 0x3000);
         assert_eq!(SpkBatchView::from_bytes(&b), v);
         assert_eq!(SPK_STAGING_BYTES, 16 * 1024 * 1024);
-        const { assert!(SPK_FULL_K_ENTRIES < SPK_MAX_ENTRIES && SPK_MAX_ENTRIES < SPK_MAX_BATCH) };
+    }
+
+    #[test]
+    fn each_draft_screen_entry_has_its_own_scratch_and_control_block() {
+        for rows in [1, 8, 9, 16] {
+            let head = SpkHeadArgs {
+                head: SpkWeight { n: 44800, k: 3072, ..Default::default() },
+                rows,
+                entry_rows: 1,
+                ops: SPK_HEAD_SCREEN,
+                reserved: SPK_M2_HEAD_DRAFT,
+                ctl: 1024,
+                approx: 16384,
+                argmax_out: 1344,
+                argmax_stride: 512,
+                ..Default::default()
+            };
+            let calls = KernelCall::HeadScreen(&head).split_entries().unwrap().unwrap();
+            assert_eq!(calls.len(), rows as usize);
+            for (i, call) in calls.iter().enumerate() {
+                let OwnedCall::HeadScreen(a) = call else { panic!("expected a draft screen") };
+                let i = i as u64;
+                assert_eq!((a.rows, a.entry_rows), (1, 0));
+                assert_eq!(a.ctl, head.ctl + 512 * i);
+                assert_eq!(a.argmax_out, head.argmax_out + 512 * i);
+                assert_eq!(a.approx, head.approx + 4 * (44800 + 64) * i);
+            }
+        }
     }
 
     #[test]

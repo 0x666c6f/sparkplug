@@ -188,11 +188,11 @@ class Costs(unittest.TestCase):
 
     def test_every_step_a_program_has_room_for(self):
         got = {(s["streams"], s["window"]): s for s in self.table["steps"]}
-        self.assertEqual(set(got), {(n, w) for n in range(1, 9) for w in range(1, 9) if n * w <= 24})
+        self.assertEqual(set(got), {(n, w) for n in range(1, 17) for w in range(1, 9) if n * w <= 32})
         self.assertEqual(self.table["format"], "sparkplug-step-costs/1")
         for (n, w), s in got.items():
             self.assertEqual(s["rows"], n * w)
-            self.assertEqual(len(s["draft"]), min(24 // n, 8) - 1)
+            self.assertEqual(len(s["draft"]), min(32 // n, 8) - 1)
         self.assertEqual(got[1, 3]["draft"][1], round(step_ms(1, 3, 2), 2))
 
     def test_more_work_never_costs_less(self):
@@ -233,9 +233,9 @@ class CommandLine(unittest.TestCase):
     def test_the_table(self):
         status, out, _ = run("--streams", "1,8", "--k", "0,2,7")
         self.assertEqual(status, 0)
-        self.assertIn("streams 8, K 7: a step has at most 24 rows", out)
+        self.assertIn("streams 8, K 7: a step has at most 32 rows", out)
         self.assertRegex(out, r"\n +1 +2 +3 +1[67]\.\d +17\.\d +18\.\d\n")
-        self.assertIn("11 steps left out: more than 24 rows", run()[1])
+        self.assertIn("7 steps left out: more than 32 rows", run()[1])
 
     def test_one_step(self):
         status, out, _ = run("--streams", 8, "--k", 1, "--if", "experts=once", "--if", "head screen=0.5")
@@ -251,7 +251,7 @@ class CommandLine(unittest.TestCase):
 
     def test_what_it_refuses(self):
         for args, said in (
-            (("--streams", 4, "--k", 7), "at most 24 rows"),
+            (("--streams", 5, "--k", 7), "at most 32 rows"),
             (("--streams", 8, "--k", 1, "--if", "expert=once"), "no call expert"),
             (("--streams", 8, "--k", 1, "--if", "experts=twice"), "invalid change value"),
             (("--streams", 8, "--k", 1, "--if", "experts=-1"), "invalid change value"),
@@ -268,7 +268,7 @@ class CommandLine(unittest.TestCase):
     def test_json(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "costs.json"
-            self.assertEqual(run("--json", path)[:2], (0, f"{path}: 44 shapes\n"))
+            self.assertEqual(run("--json", path)[:2], (0, f"{path}: 69 shapes\n"))
             self.assertEqual(path.read_text(encoding="utf-8"), TABLE.read_text(encoding="utf-8"))
 
 

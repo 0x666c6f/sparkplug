@@ -579,9 +579,9 @@ typedef struct SpkSlotView {                /* one per slot, rewritten by the ho
   uint64_t recurrent_bytes;
 } SpkSlotView;
 
-typedef struct SpkBatchView {               /* 256 bytes; one per captured batch size B ∈ {1, 2, 4, 8} */
+typedef struct SpkBatchView {               /* 256 bytes; one per captured batch size B ∈ {1, 2, 4, 8, 16} */
   uint32_t batch_size;          /*   0  B, 1..SPK_MAX_BATCH (16) */
-  uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8 */
+  uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8, 16 */
   uint32_t k_drafts;            /*   8  K of every slot this step; at most 1 when B > SPK_FULL_K_ENTRIES (3) */
   uint32_t flags;               /*  12 */
   uint32_t slot_ids[16];        /*  16  slot of batch entry i; padding entries repeat entry 0 */
@@ -753,7 +753,7 @@ There is one physical pool; the design decides *who owns which pages*, not where
 | GDP checkpoints | 28,409,856 B each | budget 4 GiB → 151 checkpoints `[ESTIMATE: 2³² ÷ 28,409,856]` | pool of fixed-size records |
 | State rings | per slot: 4 entries × 28,409,856 B (K + 2 entries when `--mtp-k` is above 2) | 113,639,424 B per slot; 909,115,392 B for 8 | once |
 | Prefill scratch | W25 936.6 MB + GDP records 556.8 MB + activations | ≈ 2.5 GB `[ESTIMATE: sum of the buffers listed in CUDA_KERNELS.md K07, K10 plus [8192 × 18432] BF16 302 MB, wide residual 151 MB, dense hidden 201 MB, selection lists 67 MB and smaller ones]` | once |
-| Decode scratch, control | for ≤ 24 rows (`SPK_STEP_ROWS`: a program of ≤ 8 entries × ≤ 3 rows, or fewer entries with longer windows): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
+| Decode scratch, control | for 24 rows at these defaults (8 slots × 3 rows, up to `SPK_STEP_ROWS` = 32 with other settings): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
 | Staging | pinned host buffer (§5.3) | 16,777,216 B | once |
 
 Total ≈ 29.6 GiB of weights + ≈ 13.1 GiB of state and scratch `[ESTIMATE: 5.80 + 4.00 + 0.85 + 2.33 + 0.07 + 0.02 GiB]`, against 51.1 GiB of GPU memory
@@ -880,7 +880,7 @@ next tick and its slot released, whether or not it had a turn.
 | 1 | B = 1 full-step graph | 2 | the fast path; identical to the single-user engine |
 | 2–3 | one of B entries | 2 | 6 or 9 rows |
 | 4–8 | one of B entries | 1 | 8 to 16 rows; the second draft stops paying at 4 (ADR-003) |
-| 9–16 | one of 8 entries, one of the rest | 1, or 2 for a rest of up to 3 | two programs, one after the other |
+| 9–16 | one of B entries | 1 | 18 to 32 rows in one program |
 
 Slots share a program when they need the same one: host or graph sampler, screened or full head, with
 the drafter or without, and room for a window (`StepClass`).
@@ -1090,12 +1090,13 @@ the graphs captured, the time their captures took and the step programs that wer
 decode` prints them.
 
 **Per-batch-size graphs.** `StepShape::entries` is part of the shape, so every number of decoding slots
-from 1 to 8 that share a program has its own graphs, captured like the others the first time they run. A
-program of B entries is one launch list over B windows, not B lists: each kernel streams its weights
-once for all rows ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). There are no padding entries, and more than
-`--step-batch` (8) decoding slots run as two programs. The control blocks and slot records are data in
-control memory, so one graph serves any set of slots. Programs of up to three entries draft at K = 2,
-larger ones at K = 1 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md) has the measurements).
+from 1 to 16 that share a program has its own graphs, captured on first use. A program of B entries
+runs one launch list over B windows without padding. At 16 streams with one draft each, the dense
+layers serve all 32 rows in one pass over their weights. The draft screen processes eight streams
+per tile ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). The planner can still split by step class, cost,
+`--step-batch` (default 16) or backend row capacity. Control blocks and slot records live in control
+memory, so one graph serves any set of slots. The default draft rule uses K = 2 for up to three
+entries and K = 1 for larger programs ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)).
 
 **Longer windows.** A window has up to eight rows, what `SpkStepCtl` holds. `WindowLimits` ties the drafts to
 the state ring: row r writes ring entry `ring_base + 1 + r`, and the entry at `ring_base` has to outlive the
@@ -1103,7 +1104,7 @@ window, so K drafts need K + 2 entries. The engine's K is the smallest of three 
 `max_k`, the rows the backend computes with the bits they have alone (`Backend::max_window_rows`: 8 on the
 GB10 and on the reference backend), and what a program of B entries has rows for (`drafts_for_rows`).
 
-**The scaffold of `step_graph`.** The next paragraph and the graph sizes 1, 2, 4 and 8 with padding entries
+**The scaffold of `step_graph`.** The next paragraph and the graph sizes 1, 2, 4, 8 and 16 with padding entries
 describe `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)), a table of graphs
 that needs no host write between steps. The engine does not run it.
 

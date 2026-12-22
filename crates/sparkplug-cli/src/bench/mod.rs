@@ -136,7 +136,7 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--no-head-screen", e.no_head_screen),
         ("--no-draft-screen", e.no_draft_screen),
         ("--no-dual-stream", e.no_dual_stream),
-        ("--step-batch", e.step_batch != 8),
+        ("--step-batch", e.step_batch != sparkplug_core::engine::DEFAULT_STEP_BATCH),
         ("--mtp-full-batch", e.mtp_full_batch != 3),
         ("--head-audit", e.head_audit != sparkplug_core::engine::HeadConfig::default().audit_every),
         ("--precapture", e.precapture == PrecaptureArg::None),
@@ -366,6 +366,8 @@ mod tests {
             off_default(&a.engine, own, &[])
         };
         assert_eq!(off(&[], &[]), None, "the flags' own defaults are the default configuration");
+        assert_eq!(off(&["--step-batch", "16"], &[]), None);
+        assert!(off(&["--step-batch", "9"], &[]).is_some());
         // What the machine chooses, and what only says where to write, changes nothing.
         assert_eq!(off(&["--residency", "pinned", "--mlock", "off", "--backend", "reference", "--trace-out", "t.jsonl", "--precapture", "all"], &[]), None);
         for flag in [
