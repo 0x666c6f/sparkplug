@@ -69,6 +69,9 @@ sparkplug/
     │       ├── tokenizer.rs         # Tokenizer, ByteTokenizer
     │       ├── engine/              # mod.rs fifo.rs request.rs prefill.rs step.rs metrics.rs
     │       └── reference/           # ReferenceBackend: k01.rs … k14.rs
+    ├── sparkplug-diag/
+    │   └── src/                     # lib.rs tar.rs gzip.rs redact.rs shelf.rs spans.rs host.rs panics.rs
+    │                                # read.rs examine.rs report.rs
     ├── sparkplug-format/
     │   └── src/
     │       ├── lib.rs  header.rs  tables.rs  checksum.rs
@@ -103,6 +106,7 @@ sparkplug/
 | Crate | Interface (what callers must know) | Hides |
 |---|---|---|
 | `sparkplug-core` | `Engine::open/submit/stats/health/shutdown`; the six traits; `KernelCall` | FIFO admission, slot table and batch planning, request state machine, prefill planning, step loop, MTP bookkeeping, prefix-cache policy, checkpoint retention, telemetry (ADR-007); the CPU oracle |
+| `sparkplug-diag` | `write(parts, meta, redactor, out)`; `Shelf::put`; `count_panics`; `read`, `examine`, `Report` | the bundle of a server that somebody has to understand: tar and gzip without a compressor, what is private and goes, the newest five on disk, the limits for a file from elsewhere, the rules over its trace and snapshot |
 | `sparkplug-format` | `MmapStore::open(path, ResidencyPolicy)`; `convert(ConvertPlan)`; `Tekken::from_store` | every byte offset, alignment, checksum, quantizer, tile packing, residency tiering, `madvise`/`mmap` calls |
 | `sparkplug-cuda` | `CudaBackend::new(DeviceSelect)`; `DeviceStatePool::new` | all `unsafe`, all CUDA API use, graph handles, registration bookkeeping, the build of `.cu` files |
 | `sparkplug-models` | `NemoChonkNano::from_params(&[u8])`; `TinyFixture::new(seed)` | the block program: which kernel family runs with which tensors, scratch buffers and epilogues, in what order |

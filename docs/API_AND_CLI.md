@@ -173,6 +173,7 @@ sparkplug serve /models/nemochonk-nano.splug --port 18001 --served-model-name sp
 
 ```
 sparkplug doctor [ARTIFACT.splug] [--json] [flags of serve]
+sparkplug doctor --bundle FILE.tar.gz [--json]
 ```
 
 Says what would stop `serve` with these flags on this machine, or slow it down, without starting it. It
@@ -194,6 +195,20 @@ A check is `ok`, `warn`, `fail` or `skipped`; what cannot be known without the a
 is named. A finding comes with one line of advice. The exit code is that of the first check that fails, which
 is the one `serve` would end with, and 0 when none does. `--json` prints one object: `ok`, `exit_code`,
 `version`, `git_sha`, and `checks`, each with `check`, `status`, `detail`, `advice` and `data`.
+
+**`--bundle FILE`** reads a diagnostic bundle instead, on any machine, and checks nothing of this one. It prints
+the state of the server that the bundle is from, what was wrong with it, the worst first, and how long its last
+steps took. The exit code is about the file: 0 if it can be read, whatever it says, 3 if it is damaged or no
+bundle, 6 if it cannot be opened. `--json` prints one object: `bundle`, `state`, `uptime_s`, `active`, `queued`,
+`serves`, `trace_s`, `steps`, one entry for each shape, and `findings`, each with `kind`, `severity`, `text` and
+`advice`. The kinds are the rules by which a server watches itself, such as `engine_stuck` or `step_slow`, and these:
+
+| `kind` | Says |
+|---|---|
+| `request_failed` | how many requests failed, and which were the last ones |
+| `trace_gap` | the trace has no span for 1 to 10 s while a request was open. From 10 s on it is `engine_stuck` |
+| `doctor_<check>` | what the doctor found on the machine of the server. `memory` and `port` are left out once it has started |
+| `unreadable` | a file of the bundle is not what this `sparkplug` can read |
 
 ---
 
