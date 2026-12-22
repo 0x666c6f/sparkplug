@@ -6,6 +6,7 @@ use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
 
 use super::safetensors::Checkpoint;
+use crate::tables::SectionKind;
 use crate::FormatError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +153,19 @@ pub enum SecKey {
     Embed,
     /// The routed experts of the latent MoE of this block.
     Experts(u16),
+}
+
+impl SecKey {
+    /// The kind and index of its entry in the section table.
+    pub fn section(self) -> (SectionKind, u32) {
+        match self {
+            SecKey::Trunk => (SectionKind::Trunk, 0),
+            SecKey::Head => (SectionKind::Head, 0),
+            SecKey::Mtp => (SectionKind::Mtp, 0),
+            SecKey::Embed => (SectionKind::Embed, 0),
+            SecKey::Experts(b) => (SectionKind::Experts, b as u32),
+        }
+    }
 }
 
 /// Where a tensor's bytes come from.

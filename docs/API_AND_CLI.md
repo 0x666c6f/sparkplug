@@ -36,7 +36,7 @@ Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG`
 | 0 | success |
 | 1 | unclassified failure |
 | 2 | usage error (bad flag, bad value, missing file argument) |
-| 3 | invalid artifact (magic, version, checksum, truncated, wrong architecture or recipe) |
+| 3 | invalid artifact (magic, version, checksum, truncated, wrong architecture or recipe, a tensor missing or not the one its parameters call for) |
 | 4 | device unsupported or CUDA initialisation failed |
 | 5 | insufficient memory for the requested configuration |
 | 6 | I/O error |

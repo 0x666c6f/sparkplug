@@ -1,6 +1,7 @@
 //! The `.splug` artifact: byte layout, quantizers, the converter, the readers and the Tekken
 //! tokenizer (WEIGHT_FORMAT.md). Every byte offset, alignment and checksum lives here.
 pub mod checksum;
+pub mod contents;
 pub mod convert;
 pub mod finite;
 pub mod fixture;

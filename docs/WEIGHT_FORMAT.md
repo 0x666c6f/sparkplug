@@ -683,8 +683,9 @@ cold-start win.
    File offset and virtual address are now congruent modulo 2 MiB, which is the precondition for PMD
    mappings of large page-cache folios.
 3. Verify the index region: `index_blake3` over `[4096, payload_offset)` (37.7 MB in the reference
-   artifact), then parse the tables. Payload checksums are **not** verified on the serving path
-   (`sparkplug convert --verify` and `serve --verify-payload` do it).
+   artifact), then parse the tables and compare them with the inventory (§9 rule 8). Payload checksums
+   are **not** verified on the serving path (`sparkplug convert --verify` and `serve --verify-payload`
+   do it).
 4. Advise: `madvise(MADV_HUGEPAGE)` and `MADV_DONTDUMP` on the payload; `posix_fadvise(POSIX_FADV_WILLNEED)`
    on each payload section, hot sections first. Spark A shows file-backed huge pages in use
    (`FileHugePages: 694,272 kB`) and THP in `madvise` mode `[MEASURED: /proc/meminfo, /sys/kernel/mm/transparent_hugepage/enabled]`;
@@ -796,8 +797,9 @@ changes in this section:
 4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`. A crash before that
    leaves no file with a valid header and footer.
 5. **Verify** (`--verify`, on by default after a conversion; also `sparkplug convert --verify FILE.splug`
-   on an existing artifact): re-read the whole file, check every CRC32C and BLAKE3, check zero padding,
-   check that every stored floating-point value is finite,
+   on an existing artifact): check that the tensors are those of the inventory, no fewer and no more (§9
+   rule 8), and that none listed in `META_PROVENANCE` is absent; re-read the whole file, check every
+   CRC32C and BLAKE3, check zero padding, check that every stored floating-point value is finite,
    check `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights
    per tensor back to floating point to compare against the source within the format's bound (exact for
    `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
@@ -932,7 +934,16 @@ A conforming reader MUST:
    `bytes ≠ (shape[0] / tile_rows) × stride_bytes`;
 5. reject an expert tensor whose `bytes ≠ shape[0] × stride_bytes`;
 6. reject a `W25Q2` tensor whose `aux` is not the sign mask its kernels were built for;
-7. never write to the file or to its mapping.
+7. never write to the file or to its mapping;
+8. before it serves, compare the tensors with the inventory that `META_PARAMS` and the recipe call for
+   (§4.1, §4.3), in both directions. Reject a tensor that is missing, one the inventory does not have, a
+   second one with the same role and layer, and one that differs in name, format, shape, section, size,
+   stride, sub-offsets, group, tile height or `aux`. Two pairs may be absent, each only as a whole: the Q2
+   screen, and the draft head with its shortlist. Header flags must agree with the content. A tensor whose
+   role the reader does not know is ignored (§3.1).
+
+Rule 8 is what makes a missing tensor an error: the engine takes the structure of the model from the
+tensors it finds, so without the rule it would serve a smaller model and say nothing.
 
 A conforming writer MUST produce zero padding, sorted tables, and checksums for every tensor and section.
 

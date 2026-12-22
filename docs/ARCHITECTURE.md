@@ -198,13 +198,15 @@ into a `Backend`, which is why one emission path serves eager execution, graph c
 pub trait ModelArch: Send + Sync + 'static {
     fn id(&self) -> ArchId;
     fn spec(&self) -> &ArchSpec;
-    /// Every (role, layer, format) the architecture needs for a recipe; used by the converter and by load-time validation.
+    /// Every (role, layer, format, shape) the architecture needs for a recipe. A test holds the converter's inventory to
+    /// this list, and opening an artifact compares it with that inventory (WEIGHT_FORMAT.md §9 rule 8).
     fn required_tensors(&self, recipe: RecipeId) -> Vec<TensorReq>;
     /// Per-token and per-sequence state sizes; drives StatePool sizing and the prefix cache.
     fn state_geometry(&self) -> StateGeometry;
     /// Sizes of all activation scratch for the given limits; allocated once at start-up.
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan;
-    /// Resolves tensors and scratch into a bound program. Fails if a required tensor is missing or mis-shaped.
+    /// Resolves tensors and scratch into a bound program. Fails if a tensor of this structure is missing. The structure
+    /// was read from the tensors present, so it is the check at open that finds every missing one.
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId)
         -> Result<Box<dyn BoundArch>, ArchError>;
 }

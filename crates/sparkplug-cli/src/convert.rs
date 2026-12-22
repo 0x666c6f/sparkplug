@@ -31,6 +31,9 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
             "ok: {} tensors in {} sections, {} bytes checked, {} tensors re-derived from sources ({} rows)",
             r.tensors, r.sections, r.bytes_read, r.sampled_tensors, r.sampled_rows
         );
+        if !r.unknown.is_empty() {
+            println!("only the checksums of tensors with a role this version does not know: {}", r.unknown.join(", "));
+        }
         return Ok(OK);
     }
     let ckpt = a.from_safetensors.clone().ok_or_else(|| Fail::usage("convert needs --from-safetensors DIR (or --verify / --inspect FILE)"))?;

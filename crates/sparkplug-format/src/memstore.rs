@@ -1,5 +1,5 @@
-//! `MemStore`: a whole artifact held in an owned, 4 KiB-aligned buffer. Same checks as
-//! `MmapStore`; used by tests and by `sparkplug run` on small artifacts.
+//! `MemStore`: a whole artifact held in an owned, 4 KiB-aligned buffer, for tests and tools. It checks
+//! the index as `MmapStore` does, but not the inventory (§9 rule 8): an image of a few tensors opens.
 use std::path::Path;
 
 use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, TensorRole, TensorView, WeightStore};
