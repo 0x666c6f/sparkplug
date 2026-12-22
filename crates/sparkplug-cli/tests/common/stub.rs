@@ -321,7 +321,8 @@ fn handle(o: &Options, c: &Counters, mut s: TcpStream) {
             let (all, exact, steps, drafted) = (n(&c.completions), n(&c.exact), n(&c.steps), [n(&c.drafted[0]), n(&c.drafted[1])]);
             let (k0, spec, lossy) = if o.lossy { (0, 0, all) } else { (exact, all - exact, 0) };
             let text = format!(
-                "# TYPE sparkplug_requests_by_mode_total counter\nsparkplug_requests_by_mode_total{{mode=\"lossless_k0\"}} {k0}\n\
+                "# TYPE sparkplug_build_info gauge\nsparkplug_build_info{{version=\"0.1.0\",git_sha=\"0a1b2c3d4e5f\",arch=\"nemochonk_nano\"}} 1\n\
+                 # TYPE sparkplug_requests_by_mode_total counter\nsparkplug_requests_by_mode_total{{mode=\"lossless_k0\"}} {k0}\n\
                  sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {spec}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} {lossy}\n\
                  sparkplug_requests_total{{outcome=\"failed\"}} 0\nsparkplug_mean_accepted_tokens 2.25\nsparkplug_decode_step_seconds_count {steps}\n\
                  sparkplug_mtp_drafted_total{{position=\"0\"}} {}\nsparkplug_mtp_drafted_total{{position=\"1\"}} {}\n\

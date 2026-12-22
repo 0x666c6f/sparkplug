@@ -382,9 +382,15 @@ pub fn unfused_drafter(art: &Artifact) -> Option<&'static str> {
 }
 
 /// The Q2 screens as the flags set them. `--no-head-screen` is the full-head side of an A/B, so it
-/// takes the screen off the draft head as well; `--no-draft-screen` takes it off that one alone.
+/// takes the screen off the draft head as well; `--no-draft-screen` takes it off that one alone, and
+/// `full_lm_head`, which is no flag, off the LM head alone.
 fn head_config(e: &EngineArgs) -> HeadConfig {
-    HeadConfig { screen: !e.no_head_screen, draft_screen: !(e.no_head_screen || e.no_draft_screen), audit_every: e.head_audit, ..HeadConfig::default() }
+    HeadConfig {
+        screen: !(e.no_head_screen || e.full_lm_head),
+        draft_screen: !(e.no_head_screen || e.no_draft_screen),
+        audit_every: e.head_audit,
+        ..HeadConfig::default()
+    }
 }
 
 /// Opens the artifact into a ready engine, unless that leaves less than `reserve` bytes of the machine's
@@ -671,5 +677,18 @@ mod tests {
         assert_eq!(screens(&["--no-draft-screen"]), (true, false));
         assert_eq!(screens(&["--no-head-screen", "--no-draft-screen"]), (false, false));
         assert_eq!(head_config(&engine_args(&["--head-audit", "7"])), HeadConfig { audit_every: 7, ..HeadConfig::default() });
+    }
+
+    /// Gate G-X1 holds tokens of the full LM head against drafts of the screened draft head, the one a
+    /// user's drafter reads. `bench --suite exactness` asks for that through `full_lm_head`.
+    #[test]
+    fn a_full_lm_head_leaves_the_draft_head_on_its_screen() {
+        let screens = |flags: &[&str]| {
+            let c = head_config(&EngineArgs { full_lm_head: true, ..engine_args(flags) });
+            (c.screen, c.draft_screen)
+        };
+        assert_eq!(screens(&[]), (false, true));
+        assert_eq!(screens(&["--no-draft-screen"]), (false, false));
+        assert_eq!(screens(&["--no-head-screen"]), (false, false));
     }
 }

@@ -1,23 +1,33 @@
 //! `bench --suite exactness` — gate G-X1 (SPEC.md §10): at temperature 0 with the full head, K = 2
 //! (or the K the engine chooses) and K = 0 emit identical tokens on 32 prompts × 256 tokens.
 //!
+//! The full head is the LM head, which every emitted token comes from. The drafter reads its own head
+//! through its Q2 screen, as it does for a user: a draft is a proposal, so that screen may change what
+//! is drafted and never what is emitted, and that is part of what the gate holds. The suite asks for
+//! these two heads itself ([`with_the_gates_heads`]), whatever the head flags say, and reports the two
+//! that ran.
+//!
 //! Speculation is tested for exactness, not tolerance (SPEC.md §9.4). One engine generates every
 //! prompt twice from a cold slot — the drafter off, then K drafts per step — and the token ids are
 //! compared. A window of 1 + K rows that rounds a row differently from the same row alone shows up
 //! here as a first differing token, which is how the device's kernels are held to "a row of a
 //! window is bit for bit the row alone".
+use std::fmt;
+use std::path::Path;
 use std::time::Instant;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, GenerateRequest};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::state::CachePolicy;
+use sparkplug_core::weights::TensorRole;
+use sparkplug_format::reader::Artifact;
 
 use super::k::{self, K};
 use super::off_default;
 use super::report::{Cmp, Criterion, Gate, Section, Table, Why};
 use super::target;
-use crate::cli::BenchArgs;
+use crate::cli::{BenchArgs, EngineArgs};
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, USAGE};
 use crate::model::{self, Loaded, PoolArgs};
 
@@ -63,6 +73,49 @@ const PROMPTS: [&str; GATE_PROMPTS] = [
     "Write a dialogue between a customer and a support agent about a delayed parcel; the agent stays polite and resolves the issue.",
     "Explain what overfitting is in machine learning, how to detect it, and list five techniques that reduce it.",
 ];
+
+/// The engine of the gate: `e` with the LM head in full and the draft head on its screen, as every
+/// user's engine has it. `--no-head-screen` takes the screen off both, so it is not passed on.
+/// `--no-draft-screen` stays as asked, and the gate is then not judged.
+fn with_the_gates_heads(e: &EngineArgs) -> EngineArgs {
+    EngineArgs { full_lm_head: true, no_head_screen: false, ..e.clone() }
+}
+
+/// Which heads read through a Q2 screen: the LM head (K13's screen) and the draft head (lever L1's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Screens {
+    lm_head: bool,
+    draft_head: bool,
+}
+
+impl Screens {
+    const GATE: Screens = Screens { lm_head: false, draft_head: true };
+
+    /// The heads `m` ran with. The engine counts its steps by LM head; without telemetry its
+    /// configuration has to do. Nothing counts the draft head: its screen runs where the engine was asked
+    /// for it, drafts, and has the LM head's Q2 copy to gather the draft head's from.
+    fn of(m: &Loaded, artifact: &Path) -> Result<Screens> {
+        let (index, _) = Artifact::open(artifact)?;
+        let q2 = [TensorRole::HeadQ2Codes, TensorRole::HeadQ2Params].iter().all(|role| index.find(*role, None).is_some());
+        let (asked, tel) = (&m.engine.config().head, m.engine.telemetry());
+        let (screened, full) = (tel.head_steps(true), tel.head_steps(false));
+        Ok(Screens {
+            lm_head: if screened + full > 0 { screened > 0 } else { asked.screen && q2 },
+            draft_head: asked.draft_screen && q2 && m.engine.info().max_k > 0,
+        })
+    }
+
+    fn json(self) -> Value {
+        json!({"lm_head": self.lm_head, "draft_head": self.draft_head})
+    }
+}
+
+impl fmt::Display for Screens {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let how = |screened: bool| if screened { "screened" } else { "in full" };
+        write!(f, "LM head {}, draft head {}", how(self.lm_head), how(self.draft_head))
+    }
+}
 
 /// One generation: the tokens, tokens ÷ wall time, and the mean tokens committed per step.
 struct Run {
@@ -116,7 +169,7 @@ struct Compared {
     max_tokens: u32,
     /// Generations that stopped before `max_tokens`.
     short: usize,
-    full_head: bool,
+    screens: Screens,
 }
 
 /// The verdict of G-X1 from what ran: a difference fails it whatever the protocol; identical
@@ -125,11 +178,12 @@ fn gate(c: Compared, unjudged: Option<Why>) -> Gate {
     let gated = if c.k.is_gated() { c.k } else { k::GATE_K };
     let protocol = if c.k == K::Fixed(0) {
         Some(Why::Protocol("this artifact and backend run K = 0: there is no speculation to compare".into()))
-    } else if c.k != gated || !c.builtin || c.max_tokens != GATE_MAX_TOKENS || c.short > 0 || !c.full_head {
+    } else if c.k != gated || !c.builtin || c.max_tokens != GATE_MAX_TOKENS || c.short > 0 || c.screens != Screens::GATE {
         Some(Why::Protocol(format!(
-            "the gate is K = {gated} with the full head on the {GATE_PROMPTS} built-in prompts × {GATE_MAX_TOKENS} tokens; this run: K = {}, {} head, {} {} prompts, max_tokens {}, {} generations stopped early",
+            "the gate is K = {gated}, {}, on the {GATE_PROMPTS} built-in prompts × {GATE_MAX_TOKENS} tokens; this run: K = {}, {}, {} {} prompts, max_tokens {}, {} generations stopped early",
+            Screens::GATE,
             c.k,
-            if c.full_head { "full" } else { "screened" },
+            c.screens,
             c.prompts,
             if c.builtin { "built-in" } else { "other" },
             c.max_tokens,
@@ -139,24 +193,18 @@ fn gate(c: Compared, unjudged: Option<Why>) -> Gate {
         None
     };
     let c = Criterion::new("prompts whose tokens differ from K = 0", c.differing as f64, Cmp::AtMost, 0.0, "").withheld_if_held(unjudged.or(protocol));
-    Gate::new("G-X1", format!("temperature 0, full head: K = {gated} and K = 0 emit identical tokens on 32 prompts × 256 tokens"), vec![c])
+    let title = format!("temperature 0, full LM head: K = {gated} and K = 0 emit identical tokens on 32 prompts × 256 tokens");
+    Gate::new("G-X1", title, vec![c])
 }
 
 pub fn run(a: &BenchArgs) -> Result<Section> {
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench --suite exactness needs an artifact: it compares two runs of one engine"))?;
     let (texts, source) = prompts(a)?;
-    let m = model::open_ready(artifact, &a.engine, &PoolArgs::single())?;
+    let m = model::open_ready(artifact, &with_the_gates_heads(&a.engine), &PoolArgs::single())?;
     let info = target::local_info(&m, artifact);
     // `--mtp-k 0` names what every K is held against, so the gate's is held against it.
     let k = Some(K::of(&a.engine)).filter(|k| *k != K::Fixed(0)).unwrap_or(k::GATE_K).on(m.engine.info().max_k);
     let mut s = Section { name: "exactness".into(), target: info.clone(), mode: "speculative".into(), k: Some(k), ..Section::default() };
-    s.headline = format!(
-        "sparkplug bench · suite exactness · {} · K = {k} against K = 0 · temperature 0 · {} head · {} prompts × {} tokens",
-        info.describe(),
-        if a.engine.no_head_screen { "full" } else { "screened" },
-        texts.len(),
-        a.max_tokens
-    );
     let mut t = Table::new("", &["prompt", "prompt_tokens", "tokens", "k0_tok_s", "k_tok_s", "mean_a", "identical", "first_difference"]);
     let (mut differing, mut short, mut rows, mut tokens, mut steps) = (0usize, 0usize, vec![], 0u64, 0.0f64);
     for (i, text) in texts.iter().enumerate() {
@@ -187,6 +235,13 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
         }));
     }
     s.tables.push(t);
+    let screens = Screens::of(&m, artifact)?;
+    s.headline = format!(
+        "sparkplug bench · suite exactness · {} · K = {k} against K = 0 · temperature 0 · {screens} · {} prompts × {} tokens",
+        info.describe(),
+        texts.len(),
+        a.max_tokens
+    );
     let mean_a = if steps > 0.0 { tokens as f64 / steps } else { 0.0 };
     s.notes.push(format!(
         "{} of {} prompts identical · {} tokens compared · {:.3} tokens per step at K = {k}",
@@ -196,11 +251,12 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
         mean_a
     ));
     let builtin = texts.iter().map(String::as_str).eq(PROMPTS);
-    let full_head = a.engine.no_head_screen;
+    // `--no-head-screen` changes nothing here.
     let unjudged = info.withheld(off_default(&a.engine, &["--mtp-k", "--no-head-screen"], &[]).into_iter().collect());
-    s.gates = vec![gate(Compared { differing, k, prompts: texts.len(), builtin, max_tokens: a.max_tokens, short, full_head }, unjudged)];
+    s.gates = vec![gate(Compared { differing, k, prompts: texts.len(), builtin, max_tokens: a.max_tokens, short, screens }, unjudged)];
     let b = &mut s.body;
-    b.insert("full_head".into(), json!(full_head));
+    b.insert("full_head".into(), json!(!screens.lm_head));
+    b.insert("screens".into(), screens.json());
     b.insert("prompt_source".into(), json!(source));
     b.insert("prompts".into(), json!(rows));
     b.insert("max_tokens".into(), json!(a.max_tokens));
@@ -220,7 +276,7 @@ mod tests {
 
     #[test]
     fn a_difference_fails_the_gate_whatever_ran_and_identity_needs_the_protocol() {
-        let protocol = Compared { differing: 0, k: k::GATE_K, prompts: 32, builtin: true, max_tokens: 256, short: 0, full_head: true };
+        let protocol = Compared { differing: 0, k: k::GATE_K, prompts: 32, builtin: true, max_tokens: 256, short: 0, screens: Screens::GATE };
         assert_eq!(gate(protocol, None).verdict(), Verdict::Pass);
         assert_eq!(gate(Compared { differing: 1, ..protocol }, None).verdict(), Verdict::Fail);
         let chosen = gate(Compared { k: K::Auto, ..protocol }, None);
@@ -230,9 +286,13 @@ mod tests {
             (Compared { prompts: 3, builtin: false, ..protocol }, "3 other prompts"),
             (Compared { builtin: false, ..protocol }, "32 other prompts"),
             (Compared { max_tokens: 64, ..protocol }, "max_tokens 64"),
-            (Compared { k: K::Fixed(1), ..protocol }, "the gate is K = 2 with the full head on the 32 built-in prompts × 256 tokens; this run: K = 1"),
+            (
+                Compared { k: K::Fixed(1), ..protocol },
+                "the gate is K = 2, LM head in full, draft head screened, on the 32 built-in prompts × 256 tokens; this run: K = 1, LM head in full, draft head screened, 32",
+            ),
             (Compared { short: 1, ..protocol }, "1 generations stopped early"),
-            (Compared { full_head: false, ..protocol }, "screened head"),
+            (Compared { screens: Screens { lm_head: true, ..Screens::GATE }, ..protocol }, "this run: K = 2, LM head screened, draft head screened"),
+            (Compared { screens: Screens { draft_head: false, ..Screens::GATE }, ..protocol }, "this run: K = 2, LM head in full, draft head in full"),
             (Compared { k: K::Fixed(0), ..protocol }, "there is no speculation to compare"),
         ] {
             let g = gate(off, None);

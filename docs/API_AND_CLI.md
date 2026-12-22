@@ -303,12 +303,12 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `kernels` | (local only) each kernel family in isolation on real tensors | bytes, wall time, effective bandwidth per family and per tensor |
 | `parity` | (local only) kernel parity against the reference backend; model parity against `--ref-dir` | the metrics and verdicts of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6 |
 | `residency` | (local only) loads the artifact in every residency tier and streams the whole payload once per pass | per tier: map, populate, register, allocate and copy times, 2 MiB-mapped bytes, first-pass and best bandwidth, checksum; gate G-C0 |
-| `exactness` | (local only) 32 prompts, each at K = `--mtp-k` and at K = 0 on one engine, at temperature 0 with the full head | per prompt: the first token that differs, tok/s at both K, `mean_a`; gate G-X1 |
+| `exactness` | (local only) 32 prompts, each at K = `--mtp-k` and at K = 0 on one engine, at temperature 0, with the LM head in full and the draft head on its screen, whatever `--no-head-screen` says | per prompt: the first token that differs, tok/s at both K, `mean_a`; which heads were screened; gate G-X1 |
 | `soak` | continuous mixed traffic for `--duration` (short and long prompts, tools, stop strings, cancellations) | errors, state-invariant violations, memory growth, tok/s drift |
 
 **As built.** Every suite exists. `kernels`, `parity` and `residency` need a build with `--features cuda`
 and exit 4 without it. `all` runs `decode` (at `--temperature`, then at 0.6), `prefill`, `cold-start`
-(not with `--url`) and `soak`; the other suites are run on their own. `kernels` profiles a real
+and `exactness` (neither with `--url`) and `soak`; the other suites are run on their own. `kernels` profiles a real
 generation with one sync per launch rather than each family in isolation: time, launches and weight
 bytes per family for prefill and decode, and per weight matrix for decode. `parity` is the kernel half
 only (the shadow backend on a short greedy generation); `--ref-dir` model parity is owed. `decode` judges
@@ -333,7 +333,10 @@ pass  kind  cache   ttft_ms  tok/s  itl_p50/p95/p99_ms  gap_p50/p95/p99/max_ms  
 ```
 
 Everything `bench` prints is also in the JSON report, with the artifact UUID, the git sha, the residency
-tier and the full configuration, so that two reports are comparable or visibly not.
+tier and the full configuration, so that two reports are comparable or visibly not. It also has the load
+averages of this machine before and after the run (`host_load`), and with `--url` the commit that the server
+names (`target.git_sha`). `tools/prod_bench/ledger.py` turns a report into a row of
+[PERF_LEDGER.md](PERF_LEDGER.md), and needs both.
 
 ---
 

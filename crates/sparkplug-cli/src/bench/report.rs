@@ -7,6 +7,8 @@
 //! as soon as one was judged and did not hold, and is `not_judged` otherwise — on the reference
 //! backend (a CPU oracle's speed is not a sparkplug number) or when the run is not the gate's
 //! protocol. A number is never turned into a verdict it cannot carry.
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
 use serde_json::{json, Map, Value};
 
 use super::k::K;
@@ -324,6 +326,9 @@ pub struct TargetInfo {
     /// for a server that does not say.
     pub runtime_profile: Option<String>,
     pub runtime_profile_requested: Option<String>,
+    /// The commit a server behind a URL was built from, when it says. What ran in process was built
+    /// from the report's own.
+    pub git_sha: Option<String>,
     /// Whether a speed measured on this target is a number a gate can judge.
     pub judged: bool,
 }
@@ -376,8 +381,8 @@ impl TargetInfo {
     }
 
     fn to_json(&self) -> Value {
-        json!({"kind": self.kind, "backend": self.backend, "residency": self.residency, "url": self.url, "model": self.model, "judged": self.judged,
-               "runtime_profile": self.runtime_profile, "runtime_profile_requested": self.runtime_profile_requested})
+        json!({"kind": self.kind, "backend": self.backend, "residency": self.residency, "url": self.url, "model": self.model, "git_sha": self.git_sha,
+               "judged": self.judged, "runtime_profile": self.runtime_profile, "runtime_profile_requested": self.runtime_profile_requested})
     }
 }
 
@@ -458,8 +463,59 @@ pub struct Run<'a> {
     pub suite: &'a str,
     /// Every flag that shaped the run.
     pub config: Value,
+    pub stamp: Stamp,
+}
+
+/// A run that has begun.
+pub struct Started {
+    at: SystemTime,
+    clock: Instant,
+    load: Value,
+}
+
+impl Started {
+    pub fn now() -> Started {
+        Started { at: SystemTime::now(), clock: Instant::now(), load: load_average() }
+    }
+
+    /// The run ends here.
+    pub fn stamp(self) -> Stamp {
+        let started_unix = self.at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        Stamp { started_unix, elapsed_s: self.clock.elapsed().as_secs_f64(), host_load: [self.load, load_average()] }
+    }
+}
+
+/// When a run took place, and how busy this machine was before and after it. With the commit that ran it
+/// is what a measured number is worth keeping with (docs/PERF_LEDGER.md).
+pub struct Stamp {
     pub started_unix: u64,
     pub elapsed_s: f64,
+    pub host_load: [Value; 2],
+}
+
+impl Stamp {
+    /// Writes the stamp and the build into a report.
+    pub fn onto(&self, report: &mut Map<String, Value>) {
+        let build = json!({"version": env!("CARGO_PKG_VERSION"), "git_sha": env!("SPARKPLUG_GIT_SHA"), "features": env!("SPARKPLUG_FEATURES"),
+                           "abi": env!("SPARKPLUG_ABI_VERSION")});
+        report.insert("sparkplug".into(), build);
+        report.insert("started_unix".into(), json!(self.started_unix));
+        report.insert("started".into(), json!(iso8601(self.started_unix)));
+        report.insert("elapsed_s".into(), json!(self.elapsed_s));
+        report.insert("host_load".into(), json!({"before": self.host_load[0], "after": self.host_load[1]}));
+    }
+}
+
+/// This machine's load averages over 1, 5 and 15 minutes; `null` where the system does not say. The CPU
+/// and the GPU share one memory, so a busy host slows the device.
+fn load_average() -> Value {
+    let text = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let of: Vec<f64> = text.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
+    if of.len() == 3 {
+        json!(of)
+    } else {
+        Value::Null
+    }
 }
 
 fn finite(v: f64) -> Value {
@@ -533,14 +589,7 @@ pub fn build(run: &Run, sections: &[Section]) -> Value {
     let mut r = Map::new();
     r.insert("schema".into(), json!(SCHEMA));
     r.insert("suite".into(), json!(run.suite));
-    r.insert(
-        "sparkplug".into(),
-        json!({"version": env!("CARGO_PKG_VERSION"), "git_sha": env!("SPARKPLUG_GIT_SHA"), "features": env!("SPARKPLUG_FEATURES"),
-               "abi": env!("SPARKPLUG_ABI_VERSION")}),
-    );
-    r.insert("started_unix".into(), json!(run.started_unix));
-    r.insert("started".into(), json!(iso8601(run.started_unix)));
-    r.insert("elapsed_s".into(), json!(run.elapsed_s));
+    run.stamp.onto(&mut r);
     let mem_total = sparkplug_core::telemetry::MemInfo::read().map(|m| m.total);
     r.insert("host".into(), json!({"cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0), "mem_total_bytes": mem_total}));
     r.insert("target".into(), target.to_json());
@@ -576,9 +625,11 @@ pub fn markdown(report: &Value, sections: &[Section], comparison: Option<&Compar
     let mut head = Table::new("", &["", ""]);
     head.push(vec!["sparkplug".into(), format!("{} (git {}; {}; abi {})", s(&sp["version"]), s(&sp["git_sha"]), s(&sp["features"]), s(&sp["abi"]))]);
     head.push(vec!["started".into(), format!("{} · {} s", s(&report["started"]), num(report["elapsed_s"].as_f64().unwrap_or(0.0)))]);
+    let minute = |when: &str| report["host_load"][when][0].as_f64().map_or("—".to_string(), |v| format!("{v:.2}"));
+    head.push(vec!["load average".into(), format!("{} before · {} after", minute("before"), minute("after"))]);
     let t = &report["target"];
     let target = match t["url"].as_str() {
-        Some(u) => format!("{u} · model {}", s(&t["model"])),
+        Some(u) => format!("{u} · model {} · built from {}", s(&t["model"]), s(&t["git_sha"])),
         None => "in-process engine".into(),
     };
     head.push(vec!["target".into(), target]);
@@ -758,7 +809,8 @@ mod tests {
     }
 
     fn run(suite: &str) -> Run<'_> {
-        Run { suite, config: json!({"max_tokens": 256, "engine": {"router_min_k": 6}}), started_unix: 1_797_724_800, elapsed_s: 1.5 }
+        let stamp = Stamp { started_unix: 1_797_724_800, elapsed_s: 1.5, host_load: [json!([3.25, 2.0, 1.0]), Value::Null] };
+        Run { suite, config: json!({"max_tokens": 256, "engine": {"router_min_k": 6}}), stamp }
     }
 
     #[test]
@@ -831,6 +883,7 @@ mod tests {
         assert_eq!(one["artifact"]["uuid"], "ab");
         assert_eq!(one["started"], "2026-12-20T00:00:00Z");
         assert!(one["sparkplug"]["git_sha"].is_string() && one["config"]["engine"]["router_min_k"] == 6);
+        assert_eq!(one["host_load"], json!({"before": [3.25, 2.0, 1.0], "after": null}));
         assert!(one.get("suites").is_none());
         let fail = Gate::new("G-D0", "t", vec![Criterion::new("decode", 1.0, Cmp::AtLeast, 60.0, "tok/s")]);
         let all = build(&run("all"), &[section("decode", "lossless_k0", vec![fail]), section("soak", "lossy", vec![])]);
@@ -849,6 +902,7 @@ mod tests {
         assert!(all.get("passes").is_none());
         let md = markdown(&all, &[section("decode", "lossless_k0", vec![])], None);
         assert!(md.starts_with("# sparkplug bench — suite `all`") && md.contains("## Suite `decode`") && md.contains("| mode | mixed · k 0 |"), "{md}");
+        assert!(md.contains("| load average | 3.25 before · — after |"), "{md}");
     }
 
     #[test]

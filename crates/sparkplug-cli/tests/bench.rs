@@ -419,8 +419,19 @@ fn bench_exactness_compares_k2_with_k0_token_for_token() {
     assert_eq!((r["differing_prompts"].as_u64(), r["tokens_compared"].as_u64(), r["k"].as_u64()), (Some(0), Some(72), Some(2)));
     assert_eq!(r["prompts"].as_array().unwrap().len(), 3);
     assert!(r["prompts"].as_array().unwrap().iter().all(|p| p["identical"] == true && p["tokens"] == 24), "{}", r["prompts"]);
-    // The gate's protocol runs the full head, and the report's configuration says so.
-    assert_eq!(r["config"]["engine"]["no_head_screen"], true, "{}", r["config"]);
+    assert!(r["host_load"]["before"][0].is_number() && r["host_load"]["after"][2].is_number(), "{}", r["host_load"]);
+    // The gate's heads, whatever `--no-head-screen` says of them: every token comes from the LM head in full,
+    // every draft through the draft head's screen. Without the second, G-X1 tests a drafter no user runs.
+    let screens = |r: &Value| (r["screens"]["lm_head"].as_bool(), r["screens"]["draft_head"].as_bool());
+    assert_eq!((screens(&r), r["full_head"].as_bool()), ((Some(false), Some(true)), Some(true)), "{}", r["screens"]);
+    assert!(out.contains("temperature 0 · LM head in full, draft head screened · 3 prompts × 24 tokens"), "{out}");
+    let heads = |flag: &str| {
+        let o = bench(&f.artifact, "exactness", &[flag, "--max-tokens", "4", "--prompt", "One two three", "--report", s(&report)]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        screens(&json(&report))
+    };
+    assert_eq!(heads("--no-head-screen"), (Some(false), Some(true)));
+    assert_eq!(heads("--no-draft-screen"), (Some(false), Some(false)), "this one is the user's to turn off");
     // Three prompts on the reference backend are not the gate's protocol: reported, not judged.
     let g = gate(&r, "G-X1");
     assert_eq!(g["verdict"], "not_judged");
@@ -463,8 +474,9 @@ fn bench_all_runs_every_suite_into_one_report() {
     let mode = |suite: &str| (r["suites"][suite]["mode"].as_str().unwrap(), r["suites"][suite]["k"].as_u64());
     assert_eq!((mode("decode"), mode("cold-start"), mode("exactness")), (("lossless_k0", Some(0)), ("none", None), ("speculative", Some(2))));
     assert_eq!((r["mode"].as_str(), r["k"].is_null()), (Some("mixed"), true), "exactness speculates whatever --mtp-k says");
-    // Its gate has its own prompts and the full head, whatever the other suites were given.
+    // Its gate has its own prompts and its own heads, whatever the other suites were given.
     let x = &r["suites"]["exactness"];
+    assert_eq!((x["screens"]["lm_head"].as_bool(), x["screens"]["draft_head"].as_bool()), (Some(false), Some(true)), "{}", x["screens"]);
     assert_eq!((x["prompt_source"].as_str(), x["prompts"].as_array().unwrap().len(), x["full_head"].as_bool()), (Some("builtin"), 32, Some(true)));
     assert_eq!((x["differing_prompts"].as_u64(), r["suites"]["decode"]["prompt_source"].as_str()), (Some(0), Some("flag")));
     assert_eq!(r["config"]["engine"]["no_head_screen"], false, "the other suites ran as asked");
@@ -477,6 +489,14 @@ fn bench_all_runs_every_suite_into_one_report() {
     for key in ["decode.warm.decode_tok_s", "decode-t0.6.warm.decode_tok_s", "prefill.64.ttft_median_s", "cold-start.total_median_s", "soak.requests"] {
         assert!(r["metrics"][key].is_number(), "{key} in {}", r["metrics"]);
     }
+    // The script that fills docs/PERF_LEDGER.md finds its way in this report: a row for every suite.
+    let ledger = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/prod_bench/ledger.py");
+    let o = std::process::Command::new("python3").args(["-IB", ledger, "show", s(&report)]).output().expect("python3 runs");
+    let rows = stdout(&o);
+    let methods: Vec<&str> = rows.lines().filter_map(|row| row.split(" | ").nth(3)).collect();
+    let suites: Vec<&str> = methods.iter().filter_map(|m| m.split(',').next()).collect();
+    assert_eq!(suites, ["bench cold-start", "bench decode", "bench decode", "bench exactness", "bench prefill", "bench soak"], "{rows}{}", stderr(&o));
+    assert!(methods[3].contains("LM head in full, draft head screened"), "{}", methods[3]);
     // Each engine's start is timed from where it began, not from the start of the process.
     let ready = |suite: &str| r["suites"][suite]["cold_start"]["ready_s"].as_f64().unwrap();
     assert!(ready("decode-t0.6") < ready("decode") + 0.5, "{} then {}", ready("decode"), ready("decode-t0.6"));
@@ -509,6 +529,7 @@ fn bench_over_http_measures_any_openai_compatible_server() {
         (r["target"]["kind"].as_str(), r["target"]["url"].as_str(), r["target"]["model"].as_str()),
         (Some("url"), Some(stub.url.as_str()), Some("stub-model"))
     );
+    assert_eq!(r["target"]["git_sha"], "0a1b2c3d4e5f", "the server's commit; `sparkplug.git_sha` is the client's");
     assert_eq!(
         (r["mode"].as_str(), r["k"].as_u64(), r["verdict"].as_str(), r["residency"].as_str()),
         (Some("speculative"), Some(2), Some("pass"), Some("device"))

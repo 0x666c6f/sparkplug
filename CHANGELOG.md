@@ -25,6 +25,8 @@ All notable changes to this project are documented in this file. The format is b
 - `tools/step_sim` tells how long a decode step takes, from the bytes it reads and the kernels it launches.
 - `prod-bench load` sends requests at random times, so many a second, and looks for the highest rate that keeps a limit
   for the first token and one for the time between tokens.
+- The reports of `sparkplug bench` and `prod-bench` have the load averages of the machine before and after the run, and
+  `bench --url` names the commit that the server was built from.
 
 ### Changed
 
@@ -41,6 +43,8 @@ All notable changes to this project are documented in this file. The format is b
   it, so that the prompt is what the model's own template makes.
 - The counters of the experts' line kernels are zeroed on the stream of the launches, which then waits for it, and no
   longer on the default stream, which nothing orders before the first launch.
+- `sparkplug bench --suite exactness` keeps the draft head on its screen, as every user's engine has it, and turns only
+  the screen of the LM head off. It had turned off both, so gate G-X1 did not cover the drafts that users get.
 
 ## [0.1.0] - 2026-12-22
 

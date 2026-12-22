@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, GenerateRequest};
 
 use super::k::K;
-use super::report::{Cmp, Criterion, Gate, Section, Why};
+use super::report::{Cmp, Criterion, Gate, Section, Started, Why};
 use super::{decode, target};
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, USAGE};
@@ -127,6 +127,7 @@ pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
         prompt.len(),
         a.max_tokens
     );
+    let started = Started::now();
     let (mut report, mut shape_report, mut decode_gb_s) = (vec![], vec![], vec![]);
     // Pass 0 warms the device; pass 1 is reported. Prefill launches are taken at the first token,
     // decode launches at the end of the pass.
@@ -234,9 +235,10 @@ pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
     let gate = decode::kernels_gate(&a, &target::local_info(&m, &artifact), k, &fingerprint, &decode_gb_s, rate.as_ref());
     let _ = writeln!(out, "\n{}", gate.line());
     if let Some(path) = &a.report {
-        let r = json!({"suite": "kernels", "k": k.json(), "temperature": a.temperature, "full_head": a.engine.no_head_screen, "prompt_source": source,
-                       "prompt_blake3_16": fingerprint, "prompt_tokens": prompt.len(), "max_tokens": a.max_tokens, "families": report,
-                       "decode_by_matrix": shape_report, "gates": [gate.to_json("kernels")]});
+        let mut r = json!({"suite": "kernels", "k": k.json(), "temperature": a.temperature, "full_head": a.engine.no_head_screen, "prompt_source": source,
+                           "prompt_blake3_16": fingerprint, "prompt_tokens": prompt.len(), "max_tokens": a.max_tokens, "families": report,
+                           "decode_by_matrix": shape_report, "gates": [gate.to_json("kernels")]});
+        started.stamp().onto(r.as_object_mut().expect("an object, just above"));
         std::fs::write(path, serde_json::to_string_pretty(&r).unwrap_or_default()).map_err(|e| Fail::new(IO, format!("{}: {e}", path.display())))?;
     }
     Ok(gate)

@@ -58,6 +58,7 @@ pub fn local_info(m: &Loaded, artifact: &Path) -> TargetInfo {
         model: None,
         runtime_profile: Some(served.resolved.name().to_string()),
         runtime_profile_requested: Some(served.requested.name().to_string()),
+        git_sha: None,
     }
 }
 
@@ -127,9 +128,16 @@ impl Remote {
             model: Some(model.clone()),
             runtime_profile: text("runtime_profile"),
             runtime_profile_requested: text("runtime_profile_requested"),
+            git_sha: None,
             judged: !reference,
         };
-        Ok(Remote { ep, model, info, max_context: entry["max_model_len"].as_u64(), k: K::from_json(&x["mtp_k"]), timeout: Duration::from_secs(600) })
+        let sparkplug = x.is_object();
+        let mut server =
+            Remote { ep, model, info, max_context: entry["max_model_len"].as_u64(), k: K::from_json(&x["mtp_k"]), timeout: Duration::from_secs(600) };
+        if sparkplug {
+            server.info.git_sha = server.metrics().as_deref().and_then(built_from);
+        }
+        Ok(server)
     }
 
     /// Whether a request to this server can run at `k`.
@@ -150,6 +158,13 @@ impl Remote {
     pub fn fail(&self, e: HttpError) -> Fail {
         remote_fail(&self.ep.url(), e)
     }
+}
+
+/// The commit in a sparkplug server's `/metrics`, if it knows its own.
+fn built_from(metrics: &str) -> Option<String> {
+    let labels = metrics.lines().find_map(|l| l.strip_prefix("sparkplug_build_info{"))?;
+    let sha = labels.split_once("git_sha=\"")?.1.split('"').next()?;
+    (sha != "unknown").then(|| sha.to_string())
 }
 
 /// The value of one series (name and labels as exposed) in a Prometheus exposition.

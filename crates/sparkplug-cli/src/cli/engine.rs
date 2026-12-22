@@ -139,6 +139,10 @@ pub struct EngineArgs {
     /// one. The tokens are the same either way. Without effect unless the weights are in device memory.
     #[arg(long, env = "SPARKPLUG_PACKED_SCALES", value_parser = boolean())]
     pub packed_scales: bool,
+    /// Not a flag. The LM head in full and the draft head left on its screen: the heads of gate G-X1,
+    /// which `bench --suite exactness` asks for. `--no-head-screen` would turn both screens off.
+    #[arg(skip)]
+    pub full_lm_head: bool,
     /// Run every step on one stream instead of running its routed experts beside the mixer on a
     /// second stream (ADR-013 §3). The tokens are the same either way.
     #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM", value_parser = boolean())]

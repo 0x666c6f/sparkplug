@@ -357,6 +357,7 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
         model: None,
         runtime_profile: served.as_ref().map(|p| p.0.clone()),
         runtime_profile_requested: served.map(|p| p.1),
+        git_sha: None,
         judged: !reference,
     };
     let mut s = Section { name: "cold-start".into(), target: info.clone(), mode: "none".into(), k: None, ..Section::default() };

@@ -30,8 +30,6 @@ mod soak;
 mod stub;
 mod target;
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
 use clap::ValueEnum;
 use serde_json::{json, Value};
 
@@ -235,12 +233,12 @@ fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, emit
     Ok(())
 }
 
-/// The exactness suite within `--suite all`: its gate has its own prompts and its own head, whatever
-/// the other suites were given.
+/// The exactness suite within `--suite all`: its gate has its own prompts, whatever the other suites
+/// were given.
 fn exactness_of_all(a: &mut BenchArgs) -> Result<Section> {
-    let (prompt, file, no_screen) = (a.prompt.take(), a.prompt_file.take(), std::mem::replace(&mut a.engine.no_head_screen, true));
+    let (prompt, file) = (a.prompt.take(), a.prompt_file.take());
     let s = exactness::run(a);
-    (a.prompt, a.prompt_file, a.engine.no_head_screen) = (prompt, file, no_screen);
+    (a.prompt, a.prompt_file) = (prompt, file);
     s
 }
 
@@ -260,13 +258,9 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
         }
         return device_suite(a);
     }
-    if matches!(a.suite, Suite::Exactness) {
-        // The gate's protocol: the full head. Set before `config` so the report says what ran.
-        a.engine.no_head_screen = true;
-    }
     let axis = k::axis(&a.k)?;
     check_axis(&a, &axis)?;
-    let (started, t0) = (SystemTime::now(), Instant::now());
+    let started = report::Started::now();
     let config = config(&a, &axis);
     let mut sections: Vec<Section> = vec![];
     let mut emit = |s: Section| {
@@ -304,12 +298,7 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
             );
         }
     }
-    let run = report::Run {
-        suite: &name_of(&a.suite),
-        config,
-        started_unix: started.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-        elapsed_s: t0.elapsed().as_secs_f64(),
-    };
+    let run = report::Run { suite: &name_of(&a.suite), config, stamp: started.stamp() };
     let mut json = report::build(&run, &sections);
     let comparison = match &a.compare {
         Some(path) => {
