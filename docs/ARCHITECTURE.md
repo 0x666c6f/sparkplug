@@ -1040,6 +1040,10 @@ and can overstate acceptance when the screen misses a competitor. K14 clears all
 at verification. An empty or non-finite row leaves zero, the same as an unscreened draft.
 
 The planner multiplies the conditional scores along a prefix to price its verification rows.
+Until the request has observed its first MTP draft, a first-position score below the acceptance
+prior is priced at the harmonic mean of the two. This gives a marginal draft a chance to run
+while keeping the estimate below twice the score, so very low scores can still yield K = 0.
+Later positions and subsequent windows use the scores directly.
 For the cost of making drafts for the following window, it averages each score with the historical
 acceptance at that depth before multiplying. Missing scores use historical acceptance alone.
 Fixed K and requests that name K ignore scores. Only actual token matches update acceptance.

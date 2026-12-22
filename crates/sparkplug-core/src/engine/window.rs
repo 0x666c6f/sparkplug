@@ -437,9 +437,7 @@ mod tests {
         use crate::engine::k::KRule;
         use crate::ids::RequestId;
 
-        let plan = |scores: Chances| {
-            let mut d = Drafting::new(7, 0, None);
-            d.leave(&[9, 1, 2, 3, 4, 5, 6, 7], 7);
+        let plan = |d: &mut Drafting, scores: Chances| {
             let (windows, next) = d.look_with_confidence(50, true, false, Some(&scores));
             let class = StepClass { host: false, screened: true, speculates: true, room: true };
             let slot = StepEntry { id: RequestId(1), windows, next, class, fixed: false, stepped: 0 };
@@ -447,12 +445,26 @@ mod tests {
             let plans = plan_steps(&[slot], 1, &rule);
             (plans[0].k, plans[0].drafter.drafts())
         };
-        let usual = plan([0.0; 7]);
-        let high = plan([0.99; 7]);
-        let low = plan([0.01; 7]);
+        let fresh = |scores| {
+            let mut d = Drafting::new(7, 0, None);
+            d.leave(&[9, 1, 2, 3, 4, 5, 6, 7], 7);
+            plan(&mut d, scores)
+        };
+        let usual = fresh([0.0; 7]);
+        let high = fresh([0.99; 7]);
+        let low = fresh([0.01; 7]);
         assert_eq!((low.0, high.0), (0, 7));
         assert!(low.1 < usual.1 && usual.1 < high.1, "{low:?}, {usual:?}, {high:?}");
-        assert_eq!(plan([0.99, 0.01, 0.99, 0.99, 0.99, 0.99, 0.99]).0, 1);
+        assert_eq!(fresh([0.99, 0.01, 0.99, 0.99, 0.99, 0.99, 0.99]).0, 1);
+
+        // A marginal first draft gets one verification row while the request has no history.
+        // The same scores still price the next pass, and can then drop verification to K = 0.
+        let mut d = drafting((2, 0), None, None);
+        let marginal = [0.04; 7];
+        assert_eq!(plan(&mut d, marginal), (1, 1));
+        d.observe(1, 0, false, &[9]);
+        d.leave(&[9, 5, 0, 0, 0, 0, 0, 0], 1);
+        assert_eq!(plan(&mut d, marginal), (0, 1));
     }
 
     #[test]

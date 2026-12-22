@@ -270,8 +270,11 @@ impl Acceptance {
         let mut next = current;
         for (i, &p) in confidence.iter().enumerate() {
             if p > 0.0 && p <= 1.0 {
-                current[i] = p;
-                next[i] = (next[i] + p) * 0.5;
+                let acceptance = current[i];
+                // Give a marginal first draft a chance before we have any observations.
+                // The harmonic mean lifts a low score by at most a factor of two.
+                current[i] = if i == 0 && self.seen[0] == 0.0 && p < acceptance { 2.0 * p * acceptance / (p + acceptance) } else { p };
+                next[i] = (acceptance + p) * 0.5;
             }
         }
         (current, Self::prefixes(next, most))
