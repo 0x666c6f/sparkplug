@@ -1,13 +1,18 @@
 //! Sampling (ARCHITECTURE.md §3.5, CUDA_KERNELS.md K14). One algorithm, used by the in-graph
 //! sampler of the reference backend and by `HostSampler`, so both pick the same token from the
 //! same distribution and seed.
+//!
+//! [`kept_candidates`] and [`draw`] say what is sampled: they sort what `min_p` keeps. On the host
+//! that can be the whole vocabulary, and sorting 262,144 logits for every row took longer than
+//! anything else there. [`RowSampler`] finds the same token, and the same log-probability, without
+//! the sort, and so does [`model_logprobs`] for the most likely tokens of a row.
 use std::collections::HashMap;
 
 use smallvec::SmallVec;
 
 use crate::backend::{SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, TokenId};
-use crate::numerics::{exp64, uniform_at};
+use crate::numerics::{exp64, uniform_at, EXP64_FACTORIALS, EXP64_INV_LN2, EXP64_LN2_HI, EXP64_LN2_LO};
 
 /// The smallest `min_p` with which non-greedy sampling may take its tokens from the Q2 screen's
 /// candidates (CUDA_KERNELS.md K13, eligibility): a token `min_p` would keep is then within
@@ -134,6 +139,11 @@ pub trait Sampler: Send {
     /// row `r` is sampled as if the tokens sampled for the rows before it had been emitted —
     /// which is the case whenever verification keeps row `r` at all.
     fn sample(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>) -> SmallVec<[Sampled; 4]>;
+    /// The tokens of [`sample`](Self::sample) without their log-probabilities, which can take less
+    /// time: what a step of the engine asks for.
+    fn tokens(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>) -> SmallVec<[TokenId; 8]> {
+        self.sample(logits, positions, history).iter().map(|s| s.token).collect()
+    }
 }
 
 /// The weight of a logit relative to the best one at temperature `t`: `exp(logit/t − best/t)`,
@@ -163,10 +173,14 @@ pub fn kept_candidates(cands: impl Iterator<Item = (TokenId, f32)> + Clone, temp
     if c.is_empty() {
         c.push((best.0, best.1, weight(best.1, temperature, m)));
     }
-    // By logit descending, ties by id ascending: a total order, so the list is the same whatever
-    // order the candidates came in.
-    c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    sort_kept(&mut c);
     c
+}
+
+/// By logit descending, ties by id ascending: a total order, so the list is the same whatever
+/// order the candidates came in.
+fn sort_kept(c: &mut [Kept]) {
+    c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
 }
 
 /// The draw over what `min_p` kept (in [`kept_candidates`]' order) for the token at `position`:
@@ -175,43 +189,34 @@ pub fn kept_candidates(cands: impl Iterator<Item = (TokenId, f32)> + Clone, temp
 /// `(seed, position)`. Sums run front to back in double precision; K14 on a device adds the same
 /// numbers in the same order.
 pub fn draw(kept: &[Kept], top_k: u32, top_p: f32, seed: u64, position: Position) -> Sampled {
-    assert!(!kept.is_empty());
-    let sum = |n: usize| {
-        let mut z = 0.0f64;
-        for k in &kept[..n] {
-            z += k.2;
-        }
-        z
-    };
-    let mut keep = kept.len();
-    if top_k > 0 {
-        keep = keep.min(top_k as usize);
-    }
-    if top_p < 1.0 {
-        let bound = top_p as f64 * sum(keep);
+    let (pick, z) = walk(kept.len(), |i| kept[i].2, top_k, top_p, uniform_at(seed, position));
+    Sampled { token: kept[pick].0, logprob: (kept[pick].2 / z).ln() as f32 }
+}
+
+/// The walk of [`draw`] over `n` weights in order, for the variate `u`: which one is drawn, and the
+/// sum of those it was drawn from.
+fn walk(n: usize, weight: impl Fn(usize) -> f64, top_k: u32, top_p: f32, u: f32) -> (usize, f64) {
+    assert!(n > 0);
+    /// The first of `n` at which the sum so far passes, or the last.
+    fn first(n: usize, weight: &impl Fn(usize) -> f64, passes: impl Fn(f64) -> bool) -> usize {
         let mut cum = 0.0f64;
-        let mut n = 0;
-        for k in &kept[..keep] {
-            n += 1;
-            cum += k.2;
-            if cum >= bound {
-                break;
+        for i in 0..n {
+            cum += weight(i);
+            if passes(cum) {
+                return i;
             }
         }
-        keep = n.max(1);
+        n - 1
+    }
+    let sum = |n: usize| (0..n).fold(0.0f64, |z, i| z + weight(i));
+    let mut keep = if top_k > 0 { n.min(top_k as usize) } else { n };
+    if top_p < 1.0 {
+        let bound = top_p as f64 * sum(keep);
+        keep = 1 + first(keep, &weight, |cum| cum >= bound);
     }
     let z = sum(keep);
-    let u = uniform_at(seed, position) as f64 * z;
-    let mut cum = 0.0f64;
-    let mut pick = keep - 1;
-    for (i, k) in kept[..keep].iter().enumerate() {
-        cum += k.2;
-        if u < cum {
-            pick = i;
-            break;
-        }
-    }
-    Sampled { token: kept[pick].0, logprob: (kept[pick].2 / z).ln() as f32 }
+    let u = u as f64 * z;
+    (first(keep, &weight, |cum| u < cum), z)
 }
 
 /// Samples one token from `(id, logit)` candidates for the token at `position`.
@@ -231,15 +236,10 @@ pub fn sample_candidates(cands: &[(TokenId, f32)], temperature: f32, top_k: u32,
     draw(&kept_candidates(cands, temperature, min_p), top_k, top_p, seed, position)
 }
 
-/// Samples from a full logit row: [`sample_candidates`] with token `i` as candidate `i`. With
-/// `min_p`, only the tokens it keeps are sorted, so a 262,144-entry row costs one scan.
+/// Samples from a full logit row: [`sample_candidates`] with token `i` as candidate `i`, by
+/// [`RowSampler`].
 pub fn sample_logits(logits: &[f32], temperature: f32, top_k: u32, top_p: f32, min_p: f32, seed: u64, position: Position) -> Sampled {
-    assert!(!logits.is_empty());
-    let cands = logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l));
-    if temperature == 0.0 {
-        return Sampled { token: best_of(cands).unwrap().0, logprob: 0.0 };
-    }
-    draw(&kept_candidates(cands, temperature, min_p), top_k, top_p, seed, position)
+    RowSampler::default().sample(logits, &SamplingParams { temperature, top_k, top_p, min_p, seed, ..Default::default() }, position)
 }
 
 /// K14's sample of the row at `position`, with the parameters of the control block:
@@ -256,6 +256,462 @@ pub fn sample_bounded(cands: impl Iterator<Item = (TokenId, f32)> + Clone, ctl: 
         return (greedy(), false);
     }
     (draw(&kept, ctl.top_k, ctl.top_p, ctl.request_seed, position).token, true)
+}
+
+/// Values taken at a time by the loops a compiler turns into vector instructions.
+const LANES: usize = 16;
+/// Tokens weighed at a time.
+const BLOCK: usize = 256;
+
+/// The largest of `row`.
+fn largest(row: &[f32]) -> f32 {
+    let larger = |a: f32, b: f32| if b > a { b } else { a };
+    let mut most = [f32::NEG_INFINITY; LANES];
+    let blocks = row.chunks_exact(LANES);
+    let rest = blocks.remainder();
+    for block in blocks {
+        for (m, &l) in most.iter_mut().zip(block) {
+            *m = larger(*m, l);
+        }
+    }
+    most.iter().chain(rest).fold(f32::NEG_INFINITY, |a, &b| larger(a, b))
+}
+
+/// Calls `found` with every index of `row` for which `is` holds, in order, until it returns false.
+/// Made for rows with few of them.
+#[inline(always)]
+fn each<T: Copy>(row: &[T], is: impl Fn(T) -> bool, mut found: impl FnMut(usize) -> bool) {
+    for (b, block) in row.chunks(4 * LANES).enumerate() {
+        if block.iter().fold(false, |any, &x| any | is(x)) {
+            for (i, &x) in block.iter().enumerate() {
+                if is(x) && !found(b * 4 * LANES + i) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The `nth` token, by id, whose logit is `l`.
+fn token_at(row: &[f32], l: f32, mut nth: usize) -> TokenId {
+    let mut at = 0;
+    each(
+        row,
+        |x| x == l,
+        |i| {
+            at = i;
+            nth = nth.wrapping_sub(1);
+            nth != usize::MAX
+        },
+    );
+    at as TokenId
+}
+
+/// The `n` largest logits of `row` with their tokens, in [`kept_candidates`]' order, into `out`.
+fn largest_n(row: &[f32], n: usize, out: &mut Vec<(TokenId, f32)>) {
+    out.clear();
+    let n = n.min(row.len());
+    if n == 0 {
+        return;
+    }
+    out.extend(row[..n].iter().enumerate().map(|(i, &l)| (i as TokenId, l)));
+    out.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    let mut last = out[n - 1].1;
+    for (b, block) in row[n..].chunks(4 * LANES).enumerate() {
+        if !block.iter().fold(false, |any, &l| any | (l > last)) {
+            continue;
+        }
+        for (i, &l) in block.iter().enumerate() {
+            // One as large as the last of them has a higher id: it stays out.
+            if l > last {
+                out.pop();
+                let at = out.partition_point(|x| x.1 >= l);
+                out.insert(at, ((n + b * 4 * LANES + i) as TokenId, l));
+                last = out[n - 1].1;
+            }
+        }
+    }
+}
+
+/// [`exp64`] of every `x`, bit for bit where `x ≥ −700`; what is below counts as −700, whose
+/// `e^x` changes no sum of 1 and more. There is no branch in it, so it runs several at a time.
+fn exp64_block(x: &[f32], out: &mut [f64]) {
+    /// `1/n!`, highest degree first.
+    const C: [f64; 14] = {
+        let (mut c, mut i) = ([0.0; 14], 0);
+        while i < 14 {
+            c[i] = 1.0 / EXP64_FACTORIALS[13 - i];
+            i += 1;
+        }
+        c
+    };
+    for (o, &x) in out.iter_mut().zip(x) {
+        let x = x as f64;
+        let x = if x > -700.0 { x } else { -700.0 };
+        let k = (x * EXP64_INV_LN2 + 0.5).floor();
+        let r = (x - k * EXP64_LN2_HI) - k * EXP64_LN2_LO;
+        let mut p = C[0];
+        for c in &C[1..] {
+            p = p * r + c;
+        }
+        // One scaling, exact: the power of two and the result are normal numbers.
+        *o = p * f64::from_bits(((k as i64 + 1023) as u64) << 52);
+    }
+}
+
+/// Sums of the same weights in two orders. Adding `n` numbers that are not negative one after the
+/// other is off by at most `(n − 1) u / (1 − (n − 1) u)` of the sum, with `u = 2⁻⁵³`, whatever the
+/// order; two such sums are apart by at most twice that. A decision that comes out the same at
+/// both ends of what this allows is the one the other order comes to.
+#[derive(Clone, Copy)]
+struct Near(f64);
+
+impl Near {
+    /// For `n` weights, each within a few units in the last place of the other sum's: three times
+    /// `n u`, for the two sums and what one of them takes to add its parts up.
+    fn of(n: usize) -> Near {
+        Near(1.5 * n as f64 * f64::EPSILON + 1e-14)
+    }
+    fn low(self, x: f64) -> f64 {
+        x * (1.0 - self.0)
+    }
+    fn high(self, x: f64) -> f64 {
+        x * (1.0 + self.0)
+    }
+}
+
+/// A list of up to this many tokens is sorted. It takes less time than weighing a vocabulary.
+const SHORT: usize = 4_096;
+/// The largest `top_k` whose tokens are picked one by one.
+const TOP_K_PICKED: usize = 256;
+/// A weight below this one changes no sum of 1 and more: it is less than half a unit in the last
+/// place. The best token has the weight 1 and comes first.
+const NO_WEIGHT: f64 = 1.0 / (1u64 << 54) as f64;
+/// Buckets of [`RowSampler::select`]: 1/64 wide in `(best logit − logit) / temperature`. The last
+/// one takes all from 32 on, which weigh less than 1.3e-14 each.
+const BUCKETS: usize = 2_048;
+const BUCKETS_PER_NAT: f32 = 64.0;
+
+/// Samples rows of logits of a whole vocabulary without sorting them, and keeps its memory from
+/// one row to the next.
+///
+/// What it returns is what [`kept_candidates`] and [`draw`] return, bit for bit:
+///
+/// - tokens that weigh less than [`NO_WEIGHT`] are left out, and a list that is [`SHORT`] then, or
+///   the first `top_k`, is sorted as it is there;
+/// - otherwise [`token`](Self::token) adds the weights up by buckets and sorts the bucket the draw
+///   falls into. The sums run in another order than there, and [`Near`] bounds what that can change:
+///   a draw within that of the border between two tokens is made as below. For 262,144 tokens the
+///   bound is 9e-11 of a sum, which leaves fewer than one row in 10,000 to that;
+/// - a log-probability needs the very sum: [`sample`](Self::sample) adds the weights up in their
+///   order, from the logits in the order of a radix sort. Equal logits weigh the same, so it does
+///   without the tokens and looks up the one drawn.
+#[derive(Debug, Clone, Default)]
+pub struct RowSampler {
+    kept: Vec<Kept>,
+    top: Vec<(TokenId, f32)>,
+    /// The bucket of every token, and the weight and the number of the tokens in each bucket.
+    bucket: Vec<u16>,
+    mass: Vec<f64>,
+    count: Vec<u32>,
+    /// Logits as numbers whose order is the reverse, and room to sort them.
+    keys: Vec<u32>,
+    spare: Vec<u32>,
+    weights: Vec<f64>,
+}
+
+impl RowSampler {
+    /// The token at `position` and its log-probability in the distribution it was drawn from.
+    pub fn sample(&mut self, logits: &[f32], p: &SamplingParams, position: Position) -> Sampled {
+        match self.few(logits, p) {
+            Few::Greedy(token) => Sampled { token, logprob: 0.0 },
+            Few::Kept(top_k) => draw(&self.kept, top_k, p.top_p, p.seed, position),
+            Few::No(best_over_t) => self.in_order(logits, p, best_over_t, position),
+        }
+    }
+
+    /// The token at `position`: that of [`sample`](Self::sample), without the sort of the logits.
+    pub fn token(&mut self, logits: &[f32], p: &SamplingParams, position: Position) -> TokenId {
+        match self.few(logits, p) {
+            Few::Greedy(token) => token,
+            Few::Kept(top_k) => draw(&self.kept, top_k, p.top_p, p.seed, position).token,
+            Few::No(best_over_t) => {
+                let selected = self.select(logits, p, best_over_t, position);
+                selected.unwrap_or_else(|| self.in_order(logits, p, best_over_t, position).token)
+            }
+        }
+    }
+
+    /// The tokens to draw from, if they are few.
+    fn few(&mut self, logits: &[f32], p: &SamplingParams) -> Few {
+        assert!(!logits.is_empty());
+        let (t, best) = (p.temperature, largest(logits));
+        let best_over_t = best / t;
+        // At a temperature so small that logits overflow, nothing but the best one is left.
+        if t == 0.0 || !best_over_t.is_finite() {
+            return Few::Greedy(token_at(logits, best, 0));
+        }
+        let kept = |l: f32| Some(weight(l, t, best_over_t)).filter(|&w| p.min_p <= 0.0 || w >= p.min_p as f64);
+        let (from, list) = (floor_logit(best_over_t, t, NO_WEIGHT.max(p.min_p as f64)), &mut self.kept);
+        list.clear();
+        each(
+            logits,
+            |l| l >= from,
+            |i| {
+                list.extend(kept(logits[i]).map(|w| (i as TokenId, logits[i], w)));
+                list.len() <= SHORT
+            },
+        );
+        if list.len() <= SHORT {
+            sort_kept(list);
+            return Few::Kept(p.top_k);
+        }
+        if p.min_p <= 0.0 && (1..=TOP_K_PICKED as u32).contains(&p.top_k) {
+            largest_n(logits, p.top_k as usize, &mut self.top);
+            list.clear();
+            list.extend(self.top.iter().map(|&(id, l)| (id, l, weight(l, t, best_over_t))));
+            return Few::Kept(0);
+        }
+        Few::No(best_over_t)
+    }
+
+    /// The token, from the weights added up by buckets; `None` where the order of a sum may matter.
+    fn select(&mut self, logits: &[f32], p: &SamplingParams, best_over_t: f32, position: Position) -> Option<TokenId> {
+        self.weigh(logits, p, best_over_t);
+        let near = Near::of(logits.len());
+        let row = Row { logits, t: p.temperature, best_over_t };
+        let kept: usize = self.count.iter().map(|&n| n as usize).sum();
+        if p.top_k > 0 && (p.top_k as usize) < kept {
+            // The buckets that hold the first k.
+            let mut n = 0;
+            let last = self.count.iter().position(|&c| {
+                n += c as usize;
+                n >= p.top_k as usize
+            })?;
+            self.collect(row, |b| b <= last);
+            return Some(draw(&self.kept, p.top_k, p.top_p, p.seed, position).token);
+        }
+        let mut z: f64 = self.mass.iter().sum();
+        if p.top_p < 1.0 {
+            let bound = p.top_p as f64 * z;
+            let (last, nth, cum) = self.crossing(row, near, bound)?;
+            let n = self.count[..last].iter().map(|&n| n as usize).sum::<usize>() + nth + 1;
+            if n <= SHORT {
+                self.collect(row, |b| b <= last);
+                self.kept.truncate(n);
+                return Some(draw(&self.kept, 0, 1.0, p.seed, position).token);
+            }
+            z = cum;
+        }
+        let (_, nth, _) = self.crossing(row, near, uniform_at(p.seed, position) as f64 * z)?;
+        Some(self.kept[nth].0)
+    }
+
+    /// Puts every token `min_p` keeps into its bucket.
+    fn weigh(&mut self, logits: &[f32], p: &SamplingParams, best_over_t: f32) {
+        self.bucket.resize(logits.len(), 0);
+        self.mass.clear();
+        self.mass.resize(BUCKETS, 0.0);
+        self.count.clear();
+        self.count.resize(BUCKETS, 0);
+        let (t, min_p) = (p.temperature, p.min_p as f64);
+        let (mut below, mut weights) = ([0f32; BLOCK], [0f64; BLOCK]);
+        for (block, buckets) in logits.chunks(BLOCK).zip(self.bucket.chunks_mut(BLOCK)) {
+            for (d, &l) in below.iter_mut().zip(block) {
+                *d = l / t - best_over_t;
+            }
+            let below = &below[..block.len()];
+            for (b, &d) in buckets.iter_mut().zip(below) {
+                let at = -d * BUCKETS_PER_NAT;
+                *b = (if at < (BUCKETS - 1) as f32 { at } else { (BUCKETS - 1) as f32 }) as u32 as u16;
+            }
+            exp64_block(below, &mut weights);
+            for (b, &w) in buckets.iter_mut().zip(&weights) {
+                if w < min_p {
+                    *b = u16::MAX;
+                } else {
+                    self.mass[*b as usize] += w;
+                    self.count[*b as usize] += 1;
+                }
+            }
+        }
+    }
+
+    /// The tokens of the buckets `of`, sorted, into `kept`.
+    fn collect(&mut self, row: Row<'_>, of: impl Fn(usize) -> bool) {
+        let kept = &mut self.kept;
+        kept.clear();
+        each(
+            &self.bucket,
+            |b| b != u16::MAX && of(b as usize),
+            |i| {
+                let l = row.logits[i];
+                kept.push((i as TokenId, l, weight(l, row.t, row.best_over_t)));
+                true
+            },
+        );
+        sort_kept(kept);
+    }
+
+    /// Where the sum of the weights in order passes `bound`: the bucket, which token of it, and the
+    /// sum with that token. The tokens of the bucket are in `kept` then, in order.
+    fn crossing(&mut self, row: Row<'_>, near: Near, bound: f64) -> Option<(usize, usize, f64)> {
+        let (low, high) = (near.low(bound), near.high(bound));
+        let mut before = 0.0;
+        let bucket = self.mass.iter().position(|&m| {
+            let passes = near.high(before + m) >= low;
+            before += if passes { 0.0 } else { m };
+            passes
+        })?;
+        if bucket == BUCKETS - 1 {
+            return None;
+        }
+        self.collect(row, |b| b == bucket);
+        let mut cum = before;
+        for (nth, k) in self.kept.iter().enumerate() {
+            cum += k.2;
+            if near.low(cum) > high {
+                return Some((bucket, nth, cum));
+            }
+            if near.high(cum) >= low {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// [`draw`] over all the weights in their order.
+    fn in_order(&mut self, logits: &[f32], p: &SamplingParams, best_over_t: f32, position: Position) -> Sampled {
+        let t = p.temperature;
+        let from = floor_logit(best_over_t, t, NO_WEIGHT.max(p.min_p as f64));
+        self.keys.clear();
+        self.keys.extend(logits.iter().filter(|&&l| l >= from).map(|&l| key_of(l)));
+        sort_keys(&mut self.keys, &mut self.spare);
+        self.weights.clear();
+        self.weights.resize(self.keys.len(), 0.0);
+        let mut below = [0f32; BLOCK];
+        for (keys, weights) in self.keys.chunks(BLOCK).zip(self.weights.chunks_mut(BLOCK)) {
+            for (d, &k) in below.iter_mut().zip(keys) {
+                *d = logit_of(k) / t - best_over_t;
+            }
+            exp64_block(&below[..keys.len()], weights);
+        }
+        if p.min_p > 0.0 {
+            let mut n = 0;
+            for i in 0..self.keys.len() {
+                if self.weights[i] >= p.min_p as f64 {
+                    (self.keys[n], self.weights[n]) = (self.keys[i], self.weights[i]);
+                    n += 1;
+                }
+            }
+            self.keys.truncate(n);
+        }
+        let (pick, z) = walk(self.keys.len(), |i| self.weights[i], p.top_k, p.top_p, uniform_at(p.seed, position));
+        let key = self.keys[pick];
+        let nth = pick - self.keys[..pick].partition_point(|&k| k < key);
+        Sampled { token: token_at(logits, logit_of(key), nth), logprob: (self.weights[pick] / z).ln() as f32 }
+    }
+}
+
+/// What [`RowSampler::few`] found.
+enum Few {
+    Greedy(TokenId),
+    /// The tokens are in `RowSampler::kept`, and this is the `top_k` still to apply.
+    Kept(u32),
+    /// They are too many. The best logit over the temperature.
+    No(f32),
+}
+
+/// A row, and what [`weight`] takes besides a logit.
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    logits: &'a [f32],
+    t: f32,
+    best_over_t: f32,
+}
+
+/// A logit below which every weight is less than `least`. Not the largest such: the slack covers
+/// the rounding of [`weight`]'s quotient and difference and of this function.
+fn floor_logit(best_over_t: f32, t: f32, least: f64) -> f32 {
+    let (m, d) = (best_over_t as f64, least.ln());
+    let slack = 1e-3 + 1e-6 * (m.abs() + d.abs());
+    let l = (m + d - slack) * t as f64;
+    (l - 1e-6 * l.abs()) as f32
+}
+
+/// A number for a logit whose order is the reverse; −0 and 0 have one.
+fn key_of(l: f32) -> u32 {
+    let b = (l + 0.0).to_bits();
+    // Sign and magnitude to the order of whole numbers, turned round.
+    if b >> 31 == 1 {
+        b
+    } else {
+        !(b | 1 << 31)
+    }
+}
+
+fn logit_of(key: u32) -> f32 {
+    f32::from_bits(if key >> 31 == 1 { key } else { !(key | 1 << 31) })
+}
+
+/// Sorts `keys`, by 11 bits at a time from the lowest.
+fn sort_keys(keys: &mut Vec<u32>, spare: &mut Vec<u32>) {
+    const BITS: u32 = 11;
+    const DIGITS: usize = 1 << BITS;
+    let digit = |k: u32, pass: u32| (k >> (pass * BITS)) as usize & (DIGITS - 1);
+    let mut starts = vec![0u32; 3 * DIGITS];
+    for &k in keys.iter() {
+        for pass in 0..3 {
+            starts[pass as usize * DIGITS + digit(k, pass)] += 1;
+        }
+    }
+    spare.resize(keys.len(), 0);
+    for (pass, starts) in starts.chunks_exact_mut(DIGITS).enumerate() {
+        if starts.iter().any(|&n| n as usize == keys.len()) {
+            continue;
+        }
+        let mut at = 0;
+        for s in starts.iter_mut() {
+            at += std::mem::replace(s, at);
+        }
+        for &k in keys.iter() {
+            let s = &mut starts[digit(k, pass as u32)];
+            spare[*s as usize] = k;
+            *s += 1;
+        }
+        std::mem::swap(keys, spare);
+    }
+}
+
+/// The log-probabilities of a row in the model's distribution, the softmax of its logits: that of
+/// `token`, and the `n` most likely tokens with theirs, in [`kept_candidates`]' order.
+///
+/// `ln Σ e^l` is the sum's in the order of the tokens, to the last bit of the result: added up in
+/// another order, several at a time, and once more in that one where [`Near`] says it may matter.
+pub fn model_logprobs(logits: &[f32], token: TokenId, n: usize) -> (f32, Vec<(TokenId, f32)>) {
+    let m = largest(logits);
+    let mut sums = [0f64; 4];
+    let (mut below, mut weights) = ([0f32; BLOCK], [0f64; BLOCK]);
+    for block in logits.chunks(BLOCK) {
+        for (d, &l) in below.iter_mut().zip(block) {
+            *d = l - m;
+        }
+        exp64_block(&below[..block.len()], &mut weights);
+        weights[block.len()..].fill(0.0);
+        for w in weights.chunks_exact(4) {
+            for (s, w) in sums.iter_mut().zip(w) {
+                *s += w;
+            }
+        }
+    }
+    let (near, sum) = (Near::of(logits.len()), sums.iter().sum::<f64>());
+    let of = |sum: f64| sum.ln() as f32 + m;
+    let (low, high) = (of(near.low(sum)), of(near.high(sum)));
+    let lz = if low == high { low } else { of(logits.iter().map(|&l| ((l - m) as f64).exp()).sum::<f64>()) };
+    let mut top = Vec::with_capacity(n.min(logits.len()));
+    largest_n(logits, n, &mut top);
+    top.iter_mut().for_each(|x| x.1 -= lz);
+    (logits[token as usize] - lz, top)
 }
 
 /// `verify_commit` (K14) on the host or in the reference backend: with drafts
@@ -332,6 +788,9 @@ pub struct HostSampler {
     seen: HashMap<TokenId, Seen>,
     prompt_len: usize,
     emitted_len: usize,
+    rows: RowSampler,
+    /// A row as bias and penalties leave it.
+    shaped: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -367,6 +826,55 @@ impl HostSampler {
             }
         }
     }
+
+    /// Calls `draw` with every row as bias and penalties leave it, for its token. A row without
+    /// either is read where it is.
+    fn each_row(
+        &mut self,
+        logits: LogitRows<'_>,
+        positions: &[Position],
+        history: History<'_>,
+        mut draw: impl FnMut(&mut RowSampler, &[f32], &SamplingParams, Position) -> TokenId,
+    ) {
+        let penalties = self.params.has_penalties();
+        if penalties {
+            self.sync(history);
+        }
+        let mut drawn: SmallVec<[TokenId; 8]> = SmallVec::new();
+        for (r, &at) in positions.iter().enumerate() {
+            let mut row = logits.row(r);
+            if penalties || !self.params.logit_bias.is_empty() {
+                let mut shaped = std::mem::take(&mut self.shaped);
+                shaped.clear();
+                shaped.extend_from_slice(row);
+                for &(id, b) in &self.params.logit_bias {
+                    if let Some(v) = shaped.get_mut(id as usize) {
+                        *v += b;
+                    }
+                }
+                if penalties {
+                    self.penalise(&mut shaped);
+                }
+                self.shaped = shaped;
+                row = &self.shaped;
+            }
+            let token = draw(&mut self.rows, row, &self.params, at);
+            // The next row of the window sees this token as emitted.
+            if penalties {
+                self.seen.entry(token).or_default().emitted += 1;
+                drawn.push(token);
+            }
+        }
+        // Only what the engine commits stays counted: it comes back in the next history.
+        for t in drawn {
+            if let Some(e) = self.seen.get_mut(&t) {
+                e.emitted -= 1;
+                if e.emitted == 0 && !e.in_prompt {
+                    self.seen.remove(&t);
+                }
+            }
+        }
+    }
 }
 
 impl Sampler for HostSampler {
@@ -381,40 +889,21 @@ impl Sampler for HostSampler {
         GraphSampler.configure(p, ctl);
     }
     fn sample(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>) -> SmallVec<[Sampled; 4]> {
-        let penalties = self.params.has_penalties();
-        if penalties {
-            self.sync(history);
-        }
         let mut out: SmallVec<[Sampled; 4]> = SmallVec::new();
-        for (r, &pos) in positions.iter().enumerate() {
-            let p = &self.params;
-            let mut row = logits.row(r).to_vec();
-            for &(id, b) in &p.logit_bias {
-                if let Some(v) = row.get_mut(id as usize) {
-                    *v += b;
-                }
-            }
-            if penalties {
-                self.penalise(&mut row);
-            }
-            let s = sample_logits(&row, p.temperature, p.top_k, p.top_p, p.min_p, p.seed, pos);
+        self.each_row(logits, positions, history, |rows, row, p, at| {
+            let s = rows.sample(row, p, at);
             out.push(s);
-            // The next row of the window sees this token as emitted.
-            if penalties {
-                self.seen.entry(s.token).or_default().emitted += 1;
-            }
-        }
-        // Only what the engine commits stays counted: it comes back in the next history.
-        if penalties {
-            for s in &out {
-                if let Some(e) = self.seen.get_mut(&s.token) {
-                    e.emitted -= 1;
-                    if e.emitted == 0 && !e.in_prompt {
-                        self.seen.remove(&s.token);
-                    }
-                }
-            }
-        }
+            s.token
+        });
+        out
+    }
+    fn tokens(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>) -> SmallVec<[TokenId; 8]> {
+        let mut out: SmallVec<[TokenId; 8]> = SmallVec::new();
+        self.each_row(logits, positions, history, |rows, row, p, at| {
+            let token = rows.token(row, p, at);
+            out.push(token);
+            token
+        });
         out
     }
 }
@@ -695,6 +1184,159 @@ mod tests {
         assert_eq!(support(0, 0.65, 0.4), [true, false, false]);
         assert_eq!(support(0, 0.65, 0.0), [true, true, false]);
         assert_eq!(support(1, 1.0, 0.4), [true, false, false]);
+    }
+
+    /// Numbers from a seed: SplitMix64.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        /// In [0, 1).
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32
+        }
+        fn of<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len() as u64) as usize]
+        }
+    }
+
+    /// Rows of every kind a sampler may see: flat, peaked, shifted, with ties, zeros of both signs and
+    /// tokens that are ruled out.
+    fn random_row(rng: &mut Rng, n: usize) -> Vec<f32> {
+        let kind = rng.below(6);
+        let (spread, shift) = (rng.of(&[0.01f32, 1.0, 6.0, 40.0]), rng.of(&[0.0f32, 0.0, -30.0, 25.0]));
+        let mut row: Vec<f32> = (0..n)
+            .map(|_| match kind {
+                // Sums of uniform numbers: a bell, as a model's logits have.
+                0 | 1 => ((0..4).map(|_| rng.unit()).sum::<f32>() - 2.0) * spread + shift,
+                2 => (rng.unit() - 0.5) * spread + shift,
+                // Ties.
+                3 => ((rng.unit() - 0.5) * 8.0).round() * 0.5 * spread.min(1.0),
+                4 => rng.of(&[0.0f32, -0.0, 1.0, -1.0]),
+                _ => rng.unit() * spread - 700.0 * (rng.below(3) == 0) as u32 as f32,
+            })
+            .collect();
+        for _ in 0..rng.below(4) {
+            row[rng.below(n as u64) as usize] += 12.0 * rng.unit() * spread.max(1.0);
+        }
+        if rng.below(8) == 0 {
+            for _ in 0..n / 2 {
+                row[rng.below(n as u64) as usize] = f32::NEG_INFINITY;
+            }
+            row[rng.below(n as u64) as usize] = 1.5;
+        }
+        row
+    }
+
+    /// P2-1: 100,000 rows sampled without a sort of the row are sampled as `kept_candidates` and
+    /// `draw` sample them, token and log-probability, bit for bit; by the way a row takes and by
+    /// each of the ways it could take.
+    #[test]
+    fn a_row_is_sampled_without_a_sort_as_it_is_with_one() {
+        let (mut rng, mut rows) = (Rng(1), RowSampler::default());
+        let (mut selected, mut refused, mut drawn) = (0, 0, std::collections::HashSet::new());
+        for case in 0..100_000u64 {
+            let n = 1 + rng.below(if case % 100 == 0 { 9_000 } else { 400 }) as usize;
+            let row = random_row(&mut rng, n);
+            let p = SamplingParams {
+                temperature: rng.of(&[1e-3f32, 0.1, 0.3, 0.7, 1.0, 1.0, 1.2, 2.0, 30.0]),
+                top_k: rng.of(&[0u32, 0, 0, 1, 7, 50, 300, 1 << 20]),
+                top_p: rng.of(&[1.0f32, 1.0, 0.95, 0.9, 0.5, 1e-6]),
+                min_p: rng.of(&[0.0f32, 0.0, 0.0, 1e-7, SCREEN_MIN_P, 0.1, 1.0]),
+                seed: rng.next(),
+                ..Default::default()
+            };
+            let at = rng.next();
+            let all = kept_candidates(row.iter().enumerate().map(|(i, &l)| (i as TokenId, l)), p.temperature, p.min_p);
+            let want = draw(&all, p.top_k, p.top_p, p.seed, at);
+            let same = |got: Sampled, how: &str| {
+                assert_eq!((got.token, got.logprob.to_bits()), (want.token, want.logprob.to_bits()), "case {case}, {how}: {got:?} for {want:?}, {p:?}")
+            };
+            same(rows.sample(&row, &p, at), "as it goes");
+            assert_eq!(rows.token(&row, &p, at), want.token, "case {case}: {p:?}");
+            let best_over_t = largest(&row) / p.temperature;
+            same(rows.in_order(&row, &p, best_over_t, at), "in order");
+            match rows.select(&row, &p, best_over_t, at) {
+                Some(token) => {
+                    assert_eq!(token, want.token, "case {case}, by buckets: {p:?}");
+                    selected += 1;
+                }
+                None => refused += 1,
+            }
+            drawn.insert(want.token);
+        }
+        // A draw that falls between two tokens whatever the order, and one from the last bucket.
+        assert!(selected > 99_000 && refused > 0, "{selected} by buckets, {refused} not");
+        assert!(drawn.len() > 1_000, "{} tokens drawn", drawn.len());
+    }
+
+    /// The log-probabilities as they were computed before, with a sort of the whole row.
+    fn logprobs_by_sorting(logits: &[f32], token: TokenId, n: usize) -> (f32, Vec<(TokenId, f32)>) {
+        let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let lz = (logits.iter().map(|&l| ((l - m) as f64).exp()).sum::<f64>()).ln() as f32 + m;
+        let mut idx: Vec<usize> = (0..logits.len()).collect();
+        idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        (logits[token as usize] - lz, idx.iter().take(n).map(|&i| (i as TokenId, logits[i] - lz)).collect())
+    }
+
+    /// P2-1: the log-probabilities of 100,000 rows are those a sort of each row gave, bit for bit.
+    #[test]
+    fn log_probabilities_without_a_sort_are_those_with_one() {
+        let mut rng = Rng(2);
+        let bits = |(own, top): (f32, Vec<(TokenId, f32)>)| (own.to_bits(), top.into_iter().map(|(t, l)| (t, l.to_bits())).collect::<Vec<_>>());
+        for case in 0..100_000u64 {
+            let n = 1 + rng.below(if case % 100 == 0 { 6_000 } else { 300 }) as usize;
+            let row = random_row(&mut rng, n);
+            let (token, top) = (rng.below(n as u64) as TokenId, rng.of(&[0usize, 1, 5, 20, 255]));
+            assert_eq!(bits(model_logprobs(&row, token, top)), bits(logprobs_by_sorting(&row, token, top)), "case {case}: {n} tokens, the best {top}");
+        }
+    }
+
+    #[test]
+    fn weights_of_a_block_are_exp64s() {
+        let mut rng = Rng(3);
+        for _ in 0..2_000 {
+            let x: Vec<f32> = (0..BLOCK).map(|_| -rng.unit() * rng.of(&[1e-6f32, 1.0, 37.0, 700.0])).collect();
+            let mut got = [0.0; BLOCK];
+            exp64_block(&x, &mut got);
+            assert!(x.iter().zip(&got).all(|(&x, g)| g.to_bits() == exp64(x as f64).to_bits()));
+        }
+        let mut far = [1.0; 3];
+        exp64_block(&[0.0, -701.0, f32::NEG_INFINITY], &mut far);
+        assert!(far[0] == 1.0 && far[1] < 1e-303 && far[1] == far[2]);
+    }
+
+    #[test]
+    fn keys_sort_as_logits_do_from_the_largest() {
+        let mut rng = Rng(4);
+        for n in [0usize, 1, 2, 500, 5_000] {
+            let mut logits: Vec<f32> = (0..n).map(|_| (rng.unit() - 0.5) * rng.of(&[1e-30f32, 1.0, 1e30])).collect();
+            logits.extend([0.0, -0.0, f32::MAX, f32::MIN, f32::NEG_INFINITY]);
+            let (mut keys, mut spare) = (logits.iter().map(|&l| key_of(l)).collect::<Vec<_>>(), vec![]);
+            sort_keys(&mut keys, &mut spare);
+            logits.sort_by(|a, b| b.partial_cmp(a).unwrap());
+            assert!(keys.iter().map(|&k| logit_of(k)).eq(logits.iter().copied()));
+        }
+    }
+
+    /// A temperature that sends the logits to infinity leaves the best token. The weights are not
+    /// numbers then, and the draw over the whole row used to end at the least likely one.
+    #[test]
+    fn at_a_vanishing_temperature_the_best_token_is_left() {
+        for t in [1e-39f32, 1e-45, 1e-37] {
+            for (min_p, top_p) in [(0.0f32, 1.0f32), (0.0, 0.9), (0.05, 1.0)] {
+                let s = sample_logits(&[-3.0, 9.0, 40.0, 7.0], t, 0, top_p, min_p, 5, 6);
+                assert_eq!((s.token, s.logprob), (2, 0.0), "T = {t:e}, min_p {min_p}, top_p {top_p}");
+            }
+        }
     }
 
     /// The exactness of the Q2 screen for sampling (ARCHITECTURE.md §9.3): candidates that hold

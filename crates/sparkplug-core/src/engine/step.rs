@@ -27,12 +27,13 @@ use smallvec::SmallVec;
 
 use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry};
 use super::fifo::{Next, Queued};
+use super::host::{numeric_fault, HostHead};
 use super::prefill::passes_with;
 use super::*;
 use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PrefillRows, ProgramOutputs, ScratchMap, StepPart, StepShape};
 use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
-use crate::sampler::{sample_logits, verify_commit, GraphSampler, History, HostSampler, LogitRows, Sampler, SamplerSite};
+use crate::sampler::{verify_commit, GraphSampler, HostSampler, Sampler, SamplerSite};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
     mtp_observe, CacheOutcome, ChunkRecord, HeadFallback, Mode, Quantiles, RequestRecord, SpanKind, StateGauges, StepShapeWord, MTP_POSITIONS,
@@ -47,6 +48,8 @@ struct Runner {
     control: ControlAddrs,
     outputs: ProgramOutputs,
     vocab: usize,
+    /// The logits the host samples from.
+    head: HostHead,
     eos: TokenId,
     ring_entries: u32,
     capacity: Position,
@@ -361,6 +364,7 @@ impl Runner {
             control,
             outputs,
             vocab: spec.vocab_size as usize,
+            head: HostHead::new(spec.vocab_size as usize),
             eos: spec.eos,
             ring_entries: geom.ring_entries as u32,
             stochastic_in_graph,
@@ -429,15 +433,9 @@ impl Runner {
         Ok(())
     }
 
-    /// The full head's logits of `rows` rows from row `first` on, which have to be numbers.
-    fn read_logits(&mut self, first: usize, rows: usize) -> Result<Vec<f32>, Stop> {
-        let mut b = vec![0u8; rows * self.vocab * 4];
-        self.backend.read(self.outputs.logits + (first * self.vocab * 4) as u64, &mut b)?;
-        let logits = crate::numerics::f32_slice(&b);
-        if logits.iter().any(|l| !l.is_finite()) {
-            return Err(numeric_fault());
-        }
-        Ok(logits)
+    /// Reads the full head's logits of `rows` rows from row `first` on into `self.head`.
+    fn read_logits(&mut self, first: usize, rows: usize) -> Result<(), Stop> {
+        Ok(self.head.read(self.backend.as_mut(), self.outputs.logits + (first * self.vocab * 4) as u64, rows)?)
     }
 
     /// The tokens K14 sampled for the first `rows` rows.
@@ -469,7 +467,7 @@ impl Runner {
         self.backend.read(self.control.ctl, &mut b)?;
         let ctls: Vec<SpkStepCtl> = b.chunks_exact(SpkStepCtl::BYTES).map(SpkStepCtl::from_bytes).collect();
         if ctls.iter().any(|c| c.flags_out & CTL_NUMERIC_FAULT != 0) {
-            return Err(numeric_fault());
+            return Err(numeric_fault().into());
         }
         Ok(ctls)
     }
@@ -864,22 +862,21 @@ impl Runner {
     /// The step program of requests the host samples: the full head's logits, each request's
     /// sampler, then verification of what they drew.
     fn host_sampled(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], shape: StepShape) -> Result<Vec<Sampled>, Stop> {
-        let (n, window, vocab) = (run.len(), 1 + shape.k as usize, self.vocab);
+        let (n, window) = (run.len(), 1 + shape.k as usize);
         sh.stat(|s| s.host_sampler_steps += n as u64);
         self.run_step(sh, StepShape { part: StepPart::TargetOnly, ..shape })?;
         self.backend.sync()?;
         let ctls = self.ctls_after(n)?;
-        let logits = self.read_logits(0, n * window)?;
-        let rows = |b: usize| LogitRows { data: &logits[b * window * vocab..(b + 1) * window * vocab], vocab };
+        self.read_logits(0, n * window)?;
         let mut tokens = Vec::with_capacity(n * window);
         for (b, a) in run.iter_mut().enumerate() {
-            tokens.extend(self.sample_on_host(a, rows(b), pre[b].position + 1));
+            tokens.extend(self.sample_on_host(a, b * window, window, pre[b].position + 1));
         }
-        let logprobs = |b: usize, a: &Active, ctl: &SpkStepCtl| {
-            let one = |r: usize, top: u8| top_logprobs(rows(b).row(r), tokens[b * window + r], top as usize);
-            a.q.req.logprobs.map(|top| (0..ctl.n_emit as usize).map(|r| one(r, top)).collect())
-        };
         let ctls = self.verify(sh, ctls, &tokens, shape)?;
+        let logprobs = |b: usize, a: &Active, ctl: &SpkStepCtl| {
+            let one = |r: usize, top: u8| self.head.logprobs(r, tokens[r], top);
+            a.q.req.logprobs.map(|top| (b * window..).take(ctl.n_emit as usize).map(|r| one(r, top)).collect())
+        };
         Ok(ctls.into_iter().enumerate().map(|(b, ctl)| Sampled { ctl, host: true, screened: false, logprobs: logprobs(b, run[b], &ctl) }).collect())
     }
 
@@ -924,8 +921,8 @@ impl Runner {
             }
             let mut tokens = self.read_sampled(n * window)?;
             for b in (0..n).filter(|&b| failed[b]) {
-                let logits = self.read_logits(b * window, window)?;
-                let drawn = self.sample_on_host(run[b], LogitRows { data: &logits, vocab: self.vocab }, pre[b].position + 1);
+                self.read_logits(b * window, window)?;
+                let drawn = self.sample_on_host(run[b], 0, window, pre[b].position + 1);
                 tokens[b * window..(b + 1) * window].copy_from_slice(&drawn);
             }
             ctls = self.verify(sh, redo, &tokens, shape)?;
@@ -938,24 +935,17 @@ impl Runner {
     /// full logits of the same rows.
     fn audit_disagrees(&mut self, sh: &Shared, a: &mut Active, row: usize, pre: &SpkStepCtl, ctl: &SpkStepCtl) -> Result<bool, Stop> {
         let n = ctl.n_emit as usize;
-        let logits = self.read_logits(row, n)?;
-        let sampled = self.sample_on_host(a, LogitRows { data: &logits, vocab: self.vocab }, pre.position + 1);
+        self.read_logits(row, n)?;
+        let sampled = self.sample_on_host(a, 0, n, pre.position + 1);
         let disagrees = sampled[..] != ctl.emit_ids[..n];
         sh.tel.head_audit(disagrees);
         Ok(disagrees)
     }
 
-    /// One token per row of `logits`, sampled on the host for the positions from `first` on: by
-    /// the request's host sampler, or — for a request K14 samples, whose parameters involve no
-    /// history — by the same algorithm from the same seed and positions.
-    fn sample_on_host(&self, a: &mut Active, logits: LogitRows<'_>, first: Position) -> SmallVec<[TokenId; 4]> {
-        let positions: SmallVec<[Position; 4]> = (0..logits.rows() as Position).map(|r| first + r).collect();
-        if a.sampler.site() == SamplerSite::Host {
-            let history = History { prompt: &a.q.req.prompt, emitted: &a.emitted };
-            return a.sampler.sample(logits, &positions, history).iter().map(|s| s.token).collect();
-        }
-        let p = &a.q.req.sampling;
-        positions.iter().enumerate().map(|(r, &at)| sample_logits(logits.row(r), p.temperature, p.top_k, p.top_p, p.min_p, p.seed, at).token).collect()
+    /// One token for each of `rows` rows of the logits read last, from row `first` on, for the
+    /// positions from `at` on.
+    fn sample_on_host(&mut self, a: &mut Active, first: usize, rows: usize, at: Position) -> SmallVec<[TokenId; 8]> {
+        self.head.sample(first, rows, a.sampler.as_mut(), &a.q.req, &a.emitted, at)
     }
 
     /// Verification of the tokens sampled for the windows `ctls` describe (`tokens`: every
@@ -1071,17 +1061,4 @@ impl Runner {
             (None, None) => unreachable!(),
         }
     }
-}
-
-fn numeric_fault() -> Stop {
-    Stop::Fatal(EngineError::Device("non-finite logits".into()))
-}
-
-/// Log-probabilities of the model distribution (log-softmax of the raw logits).
-fn top_logprobs(logits: &[f32], token: TokenId, n: usize) -> TokenLogprobs {
-    let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let lz = (logits.iter().map(|&l| ((l - m) as f64).exp()).sum::<f64>()).ln() as f32 + m;
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
-    idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
-    TokenLogprobs { token, logprob: logits[token as usize] - lz, top: idx.iter().take(n).map(|&i| (i as TokenId, logits[i] - lz)).collect() }
 }

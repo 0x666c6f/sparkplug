@@ -299,3 +299,173 @@ fn h8_a_draw_that_overflows_k14_is_redone_on_the_host() {
         }
     }
 }
+
+/// The vocabulary of Mistral's Tekken tokenizer.
+const VOCAB: usize = 262_144;
+
+/// SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    /// About normal, with mean 0 and variance 1: four uniform numbers of 16 bits.
+    fn bell(&mut self) -> f32 {
+        let x = self.next();
+        let sum: u64 = (0..4).map(|i| x >> (16 * i) & 0xFFFF).sum();
+        (sum as f32 / 65_536.0 - 2.0) * 3f32.sqrt()
+    }
+}
+
+/// A row of a whole vocabulary: a bell of width `spread`, and `likely` tokens up to 14 above it.
+fn vocabulary_row(rng: &mut Rng, row: &mut [f32], spread: f32, likely: usize) {
+    row.iter_mut().for_each(|l| *l = rng.bell() * spread);
+    for i in 0..likely {
+        row[rng.next() as usize % VOCAB] = 4.0 * spread + 14.0 * (1.0 - i as f32 / likely as f32);
+    }
+}
+
+/// The sampler as it is defined, which sorts what `min_p` keeps: what the host did for every row
+/// before `RowSampler`.
+fn sample_by_sorting(row: &[f32], p: &SamplingParams, at: u64) -> (TokenId, f32) {
+    use sparkplug_core::sampler::{draw, kept_candidates};
+    let all = || row.iter().enumerate().map(|(i, &l)| (i as TokenId, l));
+    if p.temperature == 0.0 {
+        return (all().fold((0, f32::NEG_INFINITY), |b, x| if x.1 > b.1 { x } else { b }).0, 0.0);
+    }
+    let s = draw(&kept_candidates(all(), p.temperature, p.min_p), p.top_k, p.top_p, p.seed, at);
+    (s.token, s.logprob)
+}
+
+/// The log-probabilities as the engine computed them before `model_logprobs`.
+fn logprobs_by_sorting(row: &[f32], token: TokenId, n: usize) -> (f32, Vec<(TokenId, f32)>) {
+    let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let lz = (row.iter().map(|&l| ((l - m) as f64).exp()).sum::<f64>()).ln() as f32 + m;
+    let mut idx: Vec<usize> = (0..row.len()).collect();
+    idx.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap().then(a.cmp(&b)));
+    (row[token as usize] - lz, idx.iter().take(n).map(|&i| (i as TokenId, row[i] - lz)).collect())
+}
+
+/// The requests of the review's P2-1, and what else takes a way of its own through the sampler.
+fn host_requests() -> [(&'static str, SamplingParams, Option<usize>); 6] {
+    let p = |temperature, top_k, top_p, min_p| SamplingParams { temperature, top_k, top_p, min_p, ..SamplingParams::greedy() };
+    [
+        ("greedy, logprobs 5", p(0.0, 0, 1.0, 0.0), Some(5)),
+        ("T 1.2, min_p 0.005", p(1.2, 0, 1.0, 0.005), None),
+        ("T 0.7, top_p 0.9", p(0.7, 0, 0.9, 0.0), None),
+        ("T 1.0", p(1.0, 0, 1.0, 0.0), None),
+        ("T 1.0, top_k 50", p(1.0, 50, 1.0, 0.0), None),
+        ("T 1.0, top_k 20000, top_p 0.95", p(1.0, 20_000, 0.95, 0.0), None),
+    ]
+}
+
+/// H-9: rows of the whole vocabulary are sampled as the definition samples them, token and
+/// log-probability, bit for bit, and so are their log-probabilities in the model's distribution.
+/// `SPARKPLUG_SAMPLER_ROWS` rows (2,000) from seed `SPARKPLUG_SAMPLER_SEED` on, on
+/// `SPARKPLUG_SAMPLER_THREADS` threads (4). The unit tests of `sampler.rs` do 100,000 short rows
+/// in every run.
+#[test]
+#[ignore = "sorts thousands of whole vocabularies: run it in release"]
+fn h9_whole_vocabularies_are_sampled_as_with_a_sort() {
+    use sparkplug_core::sampler::{model_logprobs, RowSampler};
+    let var = |name: &str, or: u64| std::env::var(name).ok().map_or(or, |v| v.parse().unwrap());
+    let (rows, seed, threads) = (var("SPARKPLUG_SAMPLER_ROWS", 2_000), var("SPARKPLUG_SAMPLER_SEED", 0), var("SPARKPLUG_SAMPLER_THREADS", 4));
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            s.spawn(move || {
+                let (mut sampler, mut row) = (RowSampler::default(), vec![0f32; VOCAB]);
+                for n in (seed + t..seed + rows).step_by(threads as usize) {
+                    let mut rng = Rng(n);
+                    let (spread, likely) = ([0.3, 1.5, 2.7, 4.0][rng.next() as usize % 4], [0, 5, 60, 3_000][rng.next() as usize % 4]);
+                    vocabulary_row(&mut rng, &mut row, spread, likely);
+                    let (_, p, top) = host_requests()[n as usize % 6].clone();
+                    let (p, at) = (SamplingParams { seed: rng.next(), ..p }, rng.next());
+                    let want = sample_by_sorting(&row, &p, at);
+                    let got = sampler.sample(&row, &p, at);
+                    assert_eq!((got.token, got.logprob.to_bits()), (want.0, want.1.to_bits()), "row {n}, {p:?}");
+                    assert_eq!(sampler.token(&row, &p, at), want.0, "row {n}, {p:?}");
+                    if let Some(top) = top {
+                        let (got, want) = (model_logprobs(&row, got.token, top), logprobs_by_sorting(&row, want.0, top));
+                        assert_eq!((got.0.to_bits(), &got.1), (want.0.to_bits(), &want.1), "row {n}");
+                    }
+                }
+            });
+        }
+    });
+    println!("{rows} rows of {VOCAB} logits from seed {seed} on: the same tokens and log-probabilities");
+}
+
+/// H-10, a timing aid: what the host does for a step at K = 2 of one request that it samples —
+/// three rows of logits taken over and sampled, and the log-probabilities of the two tokens such a
+/// step emits — with the sorts it did before and without them. Run it in release, on a core of its
+/// own: `taskset -c 7 cargo test --release -p sparkplug-models --test sampling h10 -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing aid"]
+fn h10_host_sampler_timings() {
+    use sparkplug_core::sampler::{model_logprobs, RowSampler};
+    use std::hint::black_box;
+    use std::time::Instant;
+    /// The median over `n` calls, in ms.
+    fn median(n: usize, mut f: impl FnMut(usize)) -> f64 {
+        let mut t: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = Instant::now();
+                f(i);
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        t.sort_by(f64::total_cmp);
+        t[n / 2]
+    }
+    const STEPS: usize = 8;
+    for (kind, spread, likely) in [("a few likely tokens", 2.7f32, 60usize), ("a flat row", 1.0, 0)] {
+        let mut rng = Rng(7);
+        let mut steps = vec![vec![0f32; 3 * VOCAB]; STEPS];
+        steps.iter_mut().flat_map(|s| s.chunks_exact_mut(VOCAB)).for_each(|row| vocabulary_row(&mut rng, row, spread, likely));
+        let bytes: Vec<Vec<u8>> = steps.iter().map(|s| s.iter().flat_map(|l| l.to_le_bytes()).collect()).collect();
+        let (mut buf, mut logits) = (vec![0u8; 12 * VOCAB], vec![0f32; 3 * VOCAB]);
+        // Taking the logits over: a copy out of device memory, the numbers, and whether they are.
+        let before = median(3 * STEPS, |i| {
+            let mut b = vec![0u8; 12 * VOCAB];
+            b.copy_from_slice(&bytes[i % STEPS]);
+            let l = sparkplug_core::numerics::f32_slice(&b);
+            assert!(!l.iter().any(|l| !l.is_finite()));
+            black_box(l);
+        });
+        let after = median(8 * STEPS, |i| {
+            buf.copy_from_slice(&bytes[i % STEPS]);
+            let mut finite = true;
+            for (l, b) in logits.iter_mut().zip(buf.chunks_exact(4)) {
+                *l = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                finite &= l.is_finite();
+            }
+            assert!(finite);
+            black_box(&logits);
+        });
+        println!("{kind}: ms of host time per step at K = 2, 3 rows of {VOCAB}\n  {:32} {:>9} {:>9}", "", "sorting", "selecting");
+        println!("  {:32} {before:9.3} {after:9.3}", "taking the logits over");
+        for (name, p, top) in host_requests() {
+            let mut sampler = RowSampler::default();
+            let p = |i: usize| SamplingParams { seed: i as u64, ..p.clone() };
+            let (mut was, mut is) = (vec![], vec![]);
+            let sorting = median(2 * STEPS, |i| {
+                let row = |r: usize| &steps[i % STEPS][r * VOCAB..(r + 1) * VOCAB];
+                let tokens: Vec<TokenId> = (0..3).map(|r| sample_by_sorting(row(r), &p(i), r as u64).0).collect();
+                let lp: Vec<_> = top.iter().flat_map(|&n| (0..2).map(move |r| (r, n))).map(|(r, n)| logprobs_by_sorting(row(r), tokens[r], n)).collect();
+                was.push((tokens, lp));
+            });
+            let selecting = median(8 * STEPS, |i| {
+                let row = |r: usize| &steps[i % STEPS][r * VOCAB..(r + 1) * VOCAB];
+                let tokens: Vec<TokenId> = (0..3).map(|r| sampler.token(row(r), &p(i), r as u64)).collect();
+                let lp: Vec<_> = top.iter().flat_map(|&n| (0..2).map(move |r| (r, n))).map(|(r, n)| model_logprobs(row(r), tokens[r], n)).collect();
+                is.push((tokens, lp));
+            });
+            assert!(is[..was.len()] == was[..], "{name}");
+            println!("  {name:32} {sorting:9.3} {selecting:9.3}   {:5.0} x", sorting / selecting);
+        }
+    }
+}

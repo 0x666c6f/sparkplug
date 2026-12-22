@@ -6,6 +6,7 @@
 //! program — multi-slot continuous batching (ADR-003 revised). There is no lock around the model.
 pub mod batch;
 mod fifo;
+mod host;
 mod metrics;
 mod prefill;
 pub mod request;
