@@ -467,7 +467,11 @@ fn off_gsm8k_protocol(e: &Value) -> Vec<String> {
     if cfg["concurrency"].is_null() {
         why.push("per-item rows alone do not say how they were measured".into());
     } else {
-        for (field, want) in [("concurrency", json!(gsm8k::GATE_CONCURRENCY)), ("max_tokens", json!(gsm8k::GATE_MAX_TOKENS)), ("temperature", json!(0.0))] {
+        let (one, eight) = (gsm8k::GATE_CONCURRENCY, gsm8k::BATCHED_CONCURRENCY);
+        if ![Some(one), Some(eight)].contains(&cfg["concurrency"].as_u64()) {
+            why.push(format!("concurrency {}, not {one} or {eight}", cfg["concurrency"]));
+        }
+        for (field, want) in [("max_tokens", json!(gsm8k::GATE_MAX_TOKENS)), ("temperature", json!(0.0))] {
             if cfg[field] != want {
                 why.push(format!("{field} {}, not {want}", cfg[field]));
             }
@@ -501,18 +505,21 @@ fn off_pairing(paired: &Value) -> Option<String> {
 }
 
 /// G-Q1: GSM8K-300 at concurrency 1, ≥ 285 correct and McNemar p ≥ 0.05 against the baseline's
-/// per-item results. What the run shows by itself (a failed request, too few correct) fails it
-/// without a pairing.
+/// per-item results. G-Q1@c8: the same with eight questions at a time. What the run shows by itself
+/// (a failed request, too few correct) fails it without a pairing.
 fn gsm8k_gates(e: &Value) -> Vec<Gate> {
     let r = &e["results"];
     let s = &r["summary"];
     let (n, correct, errors) = (s["n"].as_u64().unwrap_or(0), s["correct"].as_u64().unwrap_or(0), s["errors"].as_u64().unwrap_or(0));
     let paired = &r["paired"];
     let p = paired["exact_two_sided_p"].as_f64();
+    let (id, concurrency) = match e["config"]["concurrency"].as_u64() {
+        Some(gsm8k::BATCHED_CONCURRENCY) => ("G-Q1@c8", gsm8k::BATCHED_CONCURRENCY),
+        _ => ("G-Q1", gsm8k::GATE_CONCURRENCY),
+    };
     let criterion = format!(
-        "GSM8K-{} at concurrency {}: ≥ {} correct and exact McNemar p ≥ {} against the baseline's per-item results",
+        "GSM8K-{} at concurrency {concurrency}: ≥ {} correct and exact McNemar p ≥ {} against the baseline's per-item results",
         gsm8k::GATE_ITEMS,
-        gsm8k::GATE_CONCURRENCY,
         gsm8k::GATE_MIN_CORRECT,
         gsm8k::GATE_ALPHA
     );
@@ -541,7 +548,7 @@ fn gsm8k_gates(e: &Value) -> Vec<Gate> {
             (None, Some(p)) => (Verdict::Fail, Some(format!("p = {p:.4} < {}", gsm8k::GATE_ALPHA))),
         }
     };
-    vec![Gate::new("G-Q1", criterion, value, verdict, reason)]
+    vec![Gate::new(id, criterion, value, verdict, reason)]
 }
 
 pub(crate) fn list_len(v: &Value) -> usize {
@@ -1564,7 +1571,12 @@ mod tests {
         let judge = |e: &Value| (gate(e).verdict, gate(e).reason.unwrap_or_default());
         let control = gsm_env("vllm", gsm_rows(300, &(0..11).collect::<Vec<_>>()));
         let good = paired_with(gsm_env("sparkplug", gsm_rows(300, &(5..15).collect::<Vec<_>>())), &control);
-        assert_eq!(judge(&good), (Verdict::Pass, String::new()));
+        assert_eq!((judge(&good), gate(&good).id), ((Verdict::Pass, String::new()), "G-Q1"));
+        // Eight questions at a time are held to the same limits, under a name of their own.
+        let at_8 = |e: &Value| with(e, &[("/config/concurrency", json!(8))]);
+        let (g, too_few) = (gate(&at_8(&good)), at_8(&gsm_env("sparkplug", gsm_rows(300, &(0..16).collect::<Vec<_>>()))));
+        assert!((g.id, g.verdict) == ("G-Q1@c8", Verdict::Pass) && g.criterion.contains("at concurrency 8:"), "{g:?}");
+        assert_eq!((judge(&too_few), gate(&too_few).id), ((Verdict::Fail, "284 < 285".into()), "G-Q1@c8"));
         let (verdict, reason) = judge(&gsm_env("sparkplug", gsm_rows(300, &[])));
         assert!(verdict == Verdict::NotJudged && reason.contains("--gsm8k-baseline"), "{reason}");
         // What the run shows by itself fails without a pairing.
@@ -1577,7 +1589,7 @@ mod tests {
         let (verdict, reason) = judge(&paired_with(gsm_env("sparkplug", gsm_rows(300, &(0..11).collect::<Vec<_>>())), &perfect));
         assert!(verdict == Verdict::Fail && reason.starts_with("p = 0.0010 <"), "{reason}");
         for (changed, value, reason) in [
-            ("/config/concurrency", json!(8), "concurrency 8, not 1"),
+            ("/config/concurrency", json!(16), "concurrency 16, not 1 or 8"),
             ("/config/concurrency", Value::Null, "do not say how they were measured"),
             ("/config/max_tokens", json!(4096), "max_tokens 4096, not 1024"),
             ("/config/temperature", json!(0.6), "temperature 0.6, not 0"),

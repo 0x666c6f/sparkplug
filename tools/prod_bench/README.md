@@ -381,7 +381,8 @@ gives no verdict: a rate is measured once, so nothing says how much of a differe
 - **Failed requests.** A failure never counts in the candidate's favour. An item whose request failed
   on the baseline isn't a wrong answer: it is left out of the pairing, listed, and keeps G-Q1 from
   being judged. An item the candidate failed is a wrong answer.
-- **Concurrency.** `--gsm8k-concurrency` defaults to 1, a sequential run. The W25 v3 run used 16.
+- **Concurrency.** `--gsm8k-concurrency` defaults to 1, a sequential run, which G-Q1 is judged on. A run with 8 is
+  held to the same limits as `G-Q1@c8`. The W25 v3 run used 16.
   Greedy outputs can still change with batch composition, so pair runs made at the same
   concurrency.
 
@@ -456,6 +457,7 @@ prod-bench real-bench --url http://127.0.0.1:8000 --label sparkplug --out-dir re
 | G-B16 | the same at c16, ≥ 237.96. Provisional: the baseline was never measured at c16, so its c8 rate stands in | as G-B4 |
 | G-I1 | isolation. c4, c8 and c16, T = 0, at every K that ran: every stream, warm-up included, emits the text its prompt gets alone | all three batches followed the protocol of their own gate, at any K. Only sparkplug servers: the baseline rounds differently in a batch and claims nothing |
 | G-Q1 | GSM8K-300: ≥ 285 correct and exact McNemar p ≥ 0.05 against the baseline's per-item rows | 300 items at concurrency 1, `max_tokens 1024`, paired with a baseline over the same items of which no request failed, and which isn't itself a sparkplug server. A request the candidate fails fails the gate, and so does a count below 285 without any pairing. |
+| G-Q1@c8 | the same | the same at concurrency 8: the path of batched steps, where G-Q1 runs on that of one stream |
 | G-Q2 | spark-real-bench: passes ≥ the median of the baseline's three runs − 2, and exact McNemar p ≥ 0.05 against the tasks most of them pass | the 30 tasks at temperature 0, concurrency 1 and `max_tokens 4096`, paired with three different runs of the same task set by a server that isn't sparkplug, none with a failed request. A request the candidate fails fails the gate. |
 | G-A2 | Needle at 32K: 3 / 3 | the study's three prompts, by fingerprint, each counted as 31,000 tokens or more; `max_tokens 256`, T = 0. A failed request fails the gate. |
 | G-L128, G-L512 | a context of 131,072 or 524,288 tokens: the three identifiers, 3 / 3, and no failed request. Provisional: the baseline was never asked at these lengths. TTFT and decode tok/s are reported, not gated (SPEC §4.6) | the pinned prompts, each counted as its own number of tokens |

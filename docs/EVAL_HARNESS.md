@@ -43,7 +43,8 @@ server's address, `$B` a directory with results of the baseline.
 
 GSM8K at eight questions a time had a script here that judged it by the rules of G-Q1. Two judges of one gate can
 disagree, so it is gone (`git show 110f0b9:tools/sparkplug-eval/batched_gsm8k.py`). `prod-bench gsm8k
---gsm8k-concurrency 8` measures the same and pairs it with the baseline; G-Q1 itself is judged at one at a time.
+--gsm8k-concurrency 8` measures the same, pairs it with the baseline and holds it to the same limits as `G-Q1@c8`; G-Q1
+itself is judged at one at a time.
 
 ## 2. Did the answers get worse?
 

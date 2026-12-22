@@ -634,9 +634,13 @@ fn g_q1_is_judged_on_300_items() {
         ])
     };
     let gsm = |ds: &Path, base: &Path| gsm_at("1", ds, base);
+    let o = gsm_at("16", &ds, &base);
+    assert_eq!(code(&o), 4, "a gated run asks 1 or 8 at a time: {}", stderr(&o));
+    assert!(stderr(&o).contains("concurrency 16, not 1 or 8"), "{}", stderr(&o));
     let o = gsm_at("8", &ds, &base);
-    assert_eq!(code(&o), 4, "the gated run is sequential: {}", stderr(&o));
-    assert!(stderr(&o).contains("concurrency 8, not 1"), "{}", stderr(&o));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let g = &read_json(&out)["gates"][0];
+    assert_eq!((g["id"].as_str(), g["verdict"].as_str()), (Some("G-Q1@c8"), Some("pass")), "{g}");
     let o = gsm(&ds, &base);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let e = read_json(&out);
@@ -645,7 +649,7 @@ fn g_q1_is_judged_on_300_items() {
     let p = &e["results"]["paired"];
     assert_eq!((p["lost"].as_array().unwrap().len(), p["gained"].as_array().unwrap().len()), (9, 10), "{p}");
     let requests = m.requests();
-    assert_eq!(requests, 600);
+    assert_eq!(requests, 900);
     // A baseline with a failed request pairs with 299 items and judges nothing.
     let text = std::fs::read_to_string(&base).unwrap().replacen("\"finish_reason\":\"stop\"", "\"finish_reason\":\"error\"", 1);
     let incomplete = dir.path().join("incomplete.jsonl");

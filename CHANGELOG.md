@@ -40,6 +40,8 @@ All notable changes to this project are documented in this file. The format is b
   software power limit, which many discrete GPUs reach under full load. `/metrics` still has it as a reason.
 - `sparkplug-live` holds a server for not ready until its next start once the head screen was wrong about three tokens
   within a minute. After a single one it is ready again in ten seconds, as before.
+- `prod-bench gsm8k --gsm8k-concurrency 8 --gate` has a verdict: gate `G-Q1@c8`, with the limits of G-Q1, which stays
+  the one for one question at a time.
 
 ### Fixed
 

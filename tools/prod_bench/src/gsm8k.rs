@@ -7,7 +7,8 @@
 //! so a run pairs with the baseline's own `gsm.jsonl`.
 //!
 //! Gate G-Q1 (SPEC §10): ≥ 285 correct of 300 and an exact two-sided McNemar p ≥ 0.05 against the
-//! baseline's per-item results. The gated run uses concurrency 1; the baseline's used 16.
+//! baseline's per-item results. The gated run uses concurrency 1; the baseline's used 16. A run at
+//! concurrency 8 is held to the same limits as a gate of its own, `G-Q1@c8`.
 //!
 //! Known difference from Python: digits are ASCII here, where Python's `\d` and `Decimal` also take
 //! other Unicode decimal digits; and numbers longer than 28 significant digits are not rounded as
@@ -30,6 +31,8 @@ pub const INSTRUCTION: &str =
 
 /// G-Q1 (SPEC §10), and the run it is judged on.
 pub const GATE_CONCURRENCY: u64 = 1;
+/// That of `G-Q1@c8`, which has the same limits.
+pub const BATCHED_CONCURRENCY: u64 = 8;
 pub const GATE_MAX_TOKENS: u64 = 1024;
 pub const GATE_ITEMS: usize = 300;
 pub const GATE_MIN_CORRECT: u64 = 285;

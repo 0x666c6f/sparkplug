@@ -207,7 +207,7 @@ struct MatrixArgs {
 /// GSM8K options; prefixed so that `suite` can take them next to the decode options.
 #[derive(Args, Clone)]
 struct GsmOpts {
-    /// Concurrent requests (the gated run uses 1; the baseline's run used 16).
+    /// Concurrent requests (G-Q1 is judged at 1, G-Q1@c8 at 8; the baseline's run used 16).
     #[arg(long, default_value_t = 1)]
     gsm8k_concurrency: usize,
     /// Items: the first N rows of the dataset (a dataset with fewer rows is refused).
