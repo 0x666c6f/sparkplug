@@ -4,6 +4,7 @@ pub mod bench;
 pub mod convert;
 pub mod doctor;
 pub mod engine;
+pub mod export_taps;
 pub mod run;
 pub mod serve;
 
@@ -15,6 +16,7 @@ pub use bench::{BenchArgs, Suite};
 pub use convert::ConvertArgs;
 pub use doctor::DoctorArgs;
 pub use engine::{BackendChoice, EngineArgs, Mlock, PrecaptureArg, Residency};
+pub use export_taps::ExportTapsArgs;
 pub use run::{ReasoningEffort, RunArgs};
 pub use serve::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
 
@@ -79,6 +81,8 @@ pub enum Command {
     Bench(BenchArgs),
     /// Convert a checkpoint into a .splug artifact, or verify / inspect one.
     Convert(ConvertArgs),
+    /// Export EAGLE-3 prefill taps and teacher logits (requires a GPU capture hook).
+    ExportTaps(ExportTapsArgs),
     /// Say what would stop or slow `serve` on this machine, without starting it.
     ///
     /// Takes the flags of `serve`. Loads no weights and needs no GPU; the exit code is the one `serve`
@@ -173,7 +177,7 @@ mod tests {
             Command::Serve(a) => a.engine,
             Command::Run(a) => a.engine,
             Command::Bench(a) => a.engine,
-            Command::Convert(_) => panic!("convert has no engine flags"),
+            Command::Convert(_) | Command::ExportTaps(_) => panic!("command has no engine flags"),
             Command::Doctor(a) => a.serve.engine,
         }
     }

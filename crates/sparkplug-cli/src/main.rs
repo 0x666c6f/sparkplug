@@ -1,4 +1,4 @@
-//! The `sparkplug` binary: serve, run, bench, convert, doctor (API_AND_CLI.md).
+//! The `sparkplug` binary: serve, run, bench, convert, export-taps, doctor (API_AND_CLI.md).
 mod bench;
 mod chat;
 mod chat_format;
@@ -6,6 +6,7 @@ mod cli;
 mod config;
 mod convert;
 mod doctor;
+mod export_taps;
 mod fail;
 mod interactive;
 mod memory;
@@ -53,6 +54,7 @@ fn init_logging(level: LogLevel, format: LogFormat, ansi: bool) {
 fn dispatch(cli: Cli, colour: bool) -> fail::Result<u8> {
     match cli.command {
         Command::Convert(a) => convert::run(a),
+        Command::ExportTaps(a) => export_taps::run(a),
         Command::Doctor(cli::DoctorArgs { bundle: Some(file), json, .. }) => doctor::bundle(&file, json),
         Command::Doctor(a) => doctor::run(a),
         Command::Run(a) => run::run(a, colour),
