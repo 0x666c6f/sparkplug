@@ -1,4 +1,6 @@
 //! An allocator that counts, per thread, what is asked of it.
+#![allow(dead_code)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

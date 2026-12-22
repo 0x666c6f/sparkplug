@@ -1,0 +1,83 @@
+//! Nothing that happens per token asks for memory.
+#[path = "common/bpe.rs"]
+mod bpe;
+#[path = "common/counting.rs"]
+mod counting;
+#[path = "common/documents.rs"]
+mod documents;
+#[path = "common/rng.rs"]
+mod rng;
+
+use counting::{measured, Counting};
+use documents::*;
+use rng::Rng;
+use sparkplug_grammar::*;
+use std::sync::Arc;
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+#[test]
+fn a_step_of_a_decoder_allocates_nothing() {
+    let vocab = bpe::vocabulary(20_000);
+    let tokenizer = bpe::Tokenizer::new(&vocab);
+    let index = Arc::new(VocabMaskIndex::new(&vocab));
+    let words = index.words();
+    let canonical = GrammarOptions::canonical();
+    let object = |options| Grammar::json_object(options);
+    let schema = |text| Grammar::json_schema(text, &canonical).unwrap();
+    for (grammar, document) in [
+        (object(&canonical), REPORT),
+        (object(&GrammarOptions::complete()), SEARCH),
+        (schema(WEATHER_TOOL), WEATHER),
+        (schema(SEARCH_TOOL), SEARCH),
+        (schema(REPORT_SCHEMA), REPORT),
+    ] {
+        let grammar = Arc::new(grammar);
+        let tokens = tokenizer.encode(document.as_bytes());
+        let mut session = SpecGrammarSession::new(&grammar, &index, &[2]);
+        let mut masks = vec![0; 16 * words];
+        let mut drafts = [0; 8];
+        let ((), counted) = measured(|| {
+            for (i, token) in tokens.iter().enumerate() {
+                let allowed = session.mask(&mut masks[..words]);
+                assert!(allowed.tokens > 0 && mask_has(&masks, *token));
+                // A chain of what comes, and one that breaks off.
+                let ahead = tokens.len().min(i + 7);
+                assert_eq!(session.mask_chain(&tokens[i..ahead], &mut masks[..(ahead - i + 1) * words]), ahead - i);
+                assert!(session.mask_chain(&[*token, 0, 1], &mut masks[..4 * words]) < 3);
+                let tree = [0, *token, *token, tokens[(i + 1) % tokens.len()], 0, 300, 400];
+                assert!(session.mask_tree(&tree, &[u32::MAX, 0, 0, 1, 2, 0, 3], &mut masks[..7 * words]) & 0b111 == 0b111);
+                session.fast_forward(&mut drafts, 0);
+                assert!(session.commit(&[*token]));
+            }
+            assert!(session.commit(&[2]) && session.is_ended());
+        });
+        assert_eq!(counted.allocations, 0, "{document}");
+    }
+}
+
+#[test]
+fn going_back_and_forth_does_not_pile_up() {
+    let mut state = GrammarState::new(&Arc::new(Grammar::json_schema(REPORT_SCHEMA, &GrammarOptions::canonical()).unwrap()));
+    let document = REPORT.as_bytes();
+    let mut rng = Rng(1);
+    let mut spare = state.fork();
+    let mut there_and_back = |at: usize| {
+        let ((), counted) = measured(|| {
+            let start = state.checkpoint();
+            assert!(state.advance(&document[..at]));
+            let middle = state.checkpoint();
+            assert!(state.advance(&document[at..]) && state.can_end());
+            state.rollback(&middle);
+            assert!(!state.advance(b"\0"));
+            state.fork_into(&mut spare);
+            assert!(spare.advance(&document[at..]) && spare.end());
+            state.rollback(&start);
+        });
+        counted.allocations
+    };
+    // Without a commit the states keep a whole document, which the first time makes room for.
+    assert!(there_and_back(0) < 10);
+    assert_eq!((0..2000).map(|_| there_and_back(rng.below(document.len()))).sum::<usize>(), 0);
+}

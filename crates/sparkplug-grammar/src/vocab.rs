@@ -56,7 +56,7 @@ pub fn mask_tokens(mask: &[u64]) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-fn put(mask: &mut [u64], token: u32, allowed: bool) {
+pub(crate) fn put(mask: &mut [u64], token: u32, allowed: bool) {
     let bit = 1 << (token % 64);
     let word = &mut mask[token as usize / 64];
     *word = if allowed { *word | bit } else { *word & !bit };

@@ -35,11 +35,11 @@ pub fn vocabulary(size: usize) -> Vec<Vec<u8>> {
         }
     }
     let share = |of_a_thousand: usize| size * of_a_thousand / 1000;
-    let until = vocab.len() + share(40);
+    let until = size.min(vocab.len() + share(40));
     while vocab.len() < until {
         add(&mut vocab, punctuation(&mut rng).into());
     }
-    let until = vocab.len() + share(250);
+    let until = size.min(vocab.len() + share(250));
     while vocab.len() < until {
         add(&mut vocab, foreign(&mut rng));
     }

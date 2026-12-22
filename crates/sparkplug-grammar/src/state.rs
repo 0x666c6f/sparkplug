@@ -1,12 +1,16 @@
 //! How far one text has come through a grammar, and the way back.
 use crate::automaton::{At, Cursor};
 use crate::grammar::Grammar;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Words of heap a new state has room for: enough for most texts without another allocation.
 const HEAP: usize = 4096;
 /// Heap words beyond what is live at which a commit makes room.
 const SLACK: usize = 1024;
+
+/// Numbers the states, so that a checkpoint is known to be of another one.
+static STATES: AtomicU64 = AtomicU64::new(0);
 
 /// A position in a grammar: the bytes so far, as far as they matter to what may follow.
 ///
@@ -17,18 +21,23 @@ pub struct GrammarState {
     pub(crate) grammar: Arc<Grammar>,
     pub(crate) heap: Vec<u32>,
     pub(crate) cursor: Cursor,
+    id: u64,
     /// The checkpoints that can still be rolled back to, by serial number, the oldest first.
     marks: Vec<u64>,
     serial: u64,
+    /// Nothing has been taken since the last of them was made or returned to.
+    at_mark: bool,
     /// Length of the heap after the last commit.
     live: usize,
     /// For the walks of the vocabulary: a cursor and the length of its heap, per byte of a token.
     pub(crate) path: Vec<(Cursor, u32)>,
 }
 
-/// A position to return to. It is good until the state returns to an earlier one or commits.
+/// A position of one state to return to. It is good until the state returns to an earlier one or
+/// commits.
 #[derive(Debug, Clone, Copy)]
 pub struct Checkpoint {
+    state: u64,
     cursor: Cursor,
     heap: usize,
     serial: u64,
@@ -39,7 +48,17 @@ impl GrammarState {
     pub fn new(grammar: &Arc<Grammar>) -> GrammarState {
         let mut heap = Vec::with_capacity(HEAP);
         let cursor = grammar.start(&mut heap);
-        GrammarState { grammar: grammar.clone(), live: heap.len(), heap, cursor, marks: Vec::with_capacity(64), serial: 0, path: Vec::with_capacity(256) }
+        GrammarState {
+            grammar: grammar.clone(),
+            live: heap.len(),
+            heap,
+            cursor,
+            id: STATES.fetch_add(1, Ordering::Relaxed),
+            marks: Vec::with_capacity(64),
+            serial: 0,
+            at_mark: false,
+            path: Vec::with_capacity(256),
+        }
     }
 
     pub fn grammar(&self) -> &Arc<Grammar> {
@@ -56,6 +75,7 @@ impl GrammarState {
             self.cursor = cursor;
             self.heap.truncate(len);
         }
+        self.at_mark &= !taken;
         taken
     }
 
@@ -70,6 +90,7 @@ impl GrammarState {
         let can = self.can_end();
         if can {
             self.cursor.at = At::Ended;
+            self.at_mark = false;
         }
         can
     }
@@ -98,18 +119,29 @@ impl GrammarState {
 
     /// Remembers this position.
     pub fn checkpoint(&mut self) -> Checkpoint {
-        self.serial += 1;
-        self.marks.push(self.serial);
-        Checkpoint { cursor: self.cursor, heap: self.heap.len(), serial: self.serial }
+        let serial = match self.marks.last() {
+            // Where nothing has been taken since, the last one will do.
+            Some(last) if self.at_mark => *last,
+            _ => {
+                self.serial += 1;
+                self.marks.push(self.serial);
+                self.at_mark = true;
+                self.serial
+            }
+        };
+        Checkpoint { state: self.id, cursor: self.cursor, heap: self.heap.len(), serial }
     }
 
     /// Returns to a checkpoint, which stays good; those made after it do not.
     ///
     /// # Panics
-    /// If the state has returned to an earlier checkpoint or committed since this one was made.
+    /// If the state has returned to an earlier checkpoint or committed since this one was made, or
+    /// if it is of another state.
     pub fn rollback(&mut self, to: &Checkpoint) {
+        assert_eq!(to.state, self.id, "a checkpoint of another state");
         let known = self.marks.binary_search(&to.serial).expect("a checkpoint that is still good");
         self.marks.truncate(known + 1);
+        self.at_mark = true;
         self.cursor = to.cursor;
         self.heap.truncate(to.heap);
     }
@@ -117,6 +149,7 @@ impl GrammarState {
     /// Forgets the checkpoints and frees what only they needed.
     pub fn commit(&mut self) {
         self.marks.clear();
+        self.at_mark = false;
         if self.heap.len() > 2 * self.live + SLACK {
             self.grammar.compact(&mut self.heap, &mut self.cursor);
             self.live = self.heap.len();
@@ -138,6 +171,7 @@ impl GrammarState {
         other.heap.clone_from(&self.heap);
         other.cursor = self.cursor;
         other.marks.clear();
+        other.at_mark = false;
         other.live = self.live;
         // Serial numbers go on, so a checkpoint of the past is not taken for a new one.
     }

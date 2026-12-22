@@ -9,11 +9,14 @@
 mod bpe;
 #[path = "../tests/common/counting.rs"]
 mod counting;
+#[path = "../tests/common/documents.rs"]
+mod documents;
 #[path = "../tests/common/rng.rs"]
 mod rng;
 
 use bpe::Tokenizer;
 use counting::{measured, Counting};
+use documents::*;
 use rng::Rng;
 use serde_json::Value;
 use sparkplug_grammar::*;
@@ -47,69 +50,6 @@ fn case(name: &'static str, options: &GrammarOptions, schema: Option<&str>, docu
     times.sort_by(f64::total_cmp);
     Case { name, grammar: compile(), compiled_in: times[times.len() / 2], documents: documents.iter().map(|d| d.to_string()).collect() }
 }
-
-const WEATHER: &str = r#"{"location": "San Francisco, CA", "unit": "celsius"}"#;
-const SEARCH: &str = r#"{"query": "wireless headphones with \"noise cancelling\"", "filters": {"category": "electronics", "price_min": 49.99, "price_max": 350, "brands": ["Sony", "Bose"]}, "sort": "price_asc", "limit": 25, "in_stock": true}"#;
-const REPORT: &str = r#"{"title": "Quarterly revenue report", "sections": [{"heading": "Summary", "body": "Revenue increased by 12% compared to the previous quarter, driven by strong demand for cloud services.", "score": 0.875, "children": [{"heading": "Costs", "body": "Costs remained stable.\nMargins improved.", "score": 0.5, "children": []}]}, {"heading": "Outlook", "body": "The outlook for the next year remains positive.", "score": 1, "children": []}], "author": {"id": 1042, "email": null}, "tags": ["finance", "q3", "cloud"]}"#;
-
-/// As text, because the order of the members in a schema is the order they are written in, and
-/// `serde_json` would sort them.
-const WEATHER_TOOL: &str = r#"{
-    "type": "object",
-    "properties": {"location": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}},
-    "required": ["location", "unit"]
-}"#;
-const SEARCH_TOOL: &str = r#"{
-    "type": "object",
-    "properties": {
-        "query": {"type": "string", "minLength": 1, "maxLength": 200},
-        "filters": {
-            "type": "object",
-            "properties": {
-                "category": {"enum": ["electronics", "books", "clothing", "garden", "toys"]},
-                "price_min": {"type": "number", "minimum": 0},
-                "price_max": {"type": "number", "minimum": 0, "maximum": 100000},
-                "brands": {"type": "array", "items": {"type": "string"}, "maxItems": 10}
-            }
-        },
-        "sort": {"enum": ["relevance", "price_asc", "price_desc", "rating"]},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-        "in_stock": {"type": "boolean"}
-    },
-    "required": ["query"],
-    "additionalProperties": false
-}"#;
-const REPORT_SCHEMA: &str = r##"{
-    "type": "object",
-    "properties": {
-        "title": {"type": "string"},
-        "sections": {"type": "array", "items": {"$ref": "#/$defs/section"}},
-        "author": {"$ref": "#/$defs/author"},
-        "tags": {"type": "array", "items": {"type": "string", "maxLength": 20}}
-    },
-    "required": ["title", "sections", "author", "tags"],
-    "additionalProperties": false,
-    "$defs": {
-        "section": {
-            "type": "object",
-            "properties": {
-                "heading": {"type": "string"},
-                "body": {"type": "string"},
-                "score": {"type": "number", "minimum": 0, "maximum": 1},
-                "children": {"type": "array", "items": {"$ref": "#/$defs/section"}}
-            },
-            "required": ["heading", "body", "score", "children"],
-            "additionalProperties": false
-        },
-        "author": {
-            "anyOf": [
-                {"type": "object", "properties": {"id": {"type": "integer"}, "email": {"type": ["string", "null"]}}, "required": ["id", "email"]},
-                {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
-                {"type": "string"}
-            ]
-        }
-    }
-}"##;
 
 fn cases() -> Vec<Case> {
     let canonical = GrammarOptions::canonical();

@@ -13,6 +13,7 @@ mod json;
 mod number;
 mod options;
 mod schema;
+mod spec;
 mod state;
 mod text;
 mod vocab;
@@ -22,6 +23,7 @@ pub use grammar::Grammar;
 pub use json::JsonError;
 pub use options::{Escapes, GrammarOptions, MemberOrder, NumberForm, Undeclared, Whitespace, DEFAULT_MAX_DEPTH};
 pub use schema::Ignored;
+pub use spec::{SpecGrammarSession, MAX_ROWS};
 pub use state::{Checkpoint, GrammarState};
 pub use vocab::{mask_has, mask_tokens, Allowed, VocabMaskIndex};
 
