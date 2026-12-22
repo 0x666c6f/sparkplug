@@ -1,0 +1,132 @@
+//! How far one text has come through a grammar, and the way back.
+use crate::automaton::{At, Cursor};
+use crate::grammar::Grammar;
+use std::sync::Arc;
+
+/// Words of heap a new state has room for: enough for most texts without another allocation.
+const HEAP: usize = 4096;
+/// Heap words beyond what is live at which a commit makes room.
+const SLACK: usize = 1024;
+
+/// A position in a grammar: the bytes so far, as far as they matter to what may follow.
+///
+/// [`checkpoint`](GrammarState::checkpoint) and [`rollback`](GrammarState::rollback) take constant
+/// time and do not allocate, whatever lies between them.
+#[derive(Debug)]
+pub struct GrammarState {
+    pub(crate) grammar: Arc<Grammar>,
+    pub(crate) heap: Vec<u32>,
+    pub(crate) cursor: Cursor,
+    /// The checkpoints that can still be rolled back to, by serial number, the oldest first.
+    marks: Vec<u64>,
+    serial: u64,
+    /// Length of the heap after the last commit.
+    live: usize,
+    /// For the walks of the vocabulary: a cursor and the length of its heap, per byte of a token.
+    pub(crate) path: Vec<(Cursor, u32)>,
+}
+
+/// A position to return to. It is good until the state returns to an earlier one or commits.
+#[derive(Debug, Clone, Copy)]
+pub struct Checkpoint {
+    cursor: Cursor,
+    heap: usize,
+    serial: u64,
+}
+
+impl GrammarState {
+    /// Before the first byte.
+    pub fn new(grammar: &Arc<Grammar>) -> GrammarState {
+        let mut heap = Vec::with_capacity(HEAP);
+        let cursor = grammar.start(&mut heap);
+        GrammarState { grammar: grammar.clone(), live: heap.len(), heap, cursor, marks: Vec::with_capacity(64), serial: 0, path: Vec::with_capacity(256) }
+    }
+
+    pub fn grammar(&self) -> &Arc<Grammar> {
+        &self.grammar
+    }
+
+    /// Takes all of `bytes`, or none and returns false if they cannot follow. They may begin and
+    /// end anywhere: in the middle of a name, of an escape or of a character.
+    #[must_use]
+    pub fn advance(&mut self, bytes: &[u8]) -> bool {
+        let (cursor, len) = (self.cursor, self.heap.len());
+        let taken = bytes.iter().all(|b| self.grammar.step(&mut self.heap, &mut self.cursor, *b));
+        if !taken {
+            self.cursor = cursor;
+            self.heap.truncate(len);
+        }
+        taken
+    }
+
+    /// Whether what has been taken is a complete text.
+    pub fn can_end(&mut self) -> bool {
+        self.grammar.can_end(&mut self.heap, &self.cursor)
+    }
+
+    /// Ends the text, if it is complete: nothing may follow.
+    #[must_use]
+    pub fn end(&mut self) -> bool {
+        let can = self.can_end();
+        if can {
+            self.cursor.at = At::Ended;
+        }
+        can
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.cursor.at == At::Ended
+    }
+
+    /// Remembers this position.
+    pub fn checkpoint(&mut self) -> Checkpoint {
+        self.serial += 1;
+        self.marks.push(self.serial);
+        Checkpoint { cursor: self.cursor, heap: self.heap.len(), serial: self.serial }
+    }
+
+    /// Returns to a checkpoint, which stays good; those made after it do not.
+    ///
+    /// # Panics
+    /// If the state has returned to an earlier checkpoint or committed since this one was made.
+    pub fn rollback(&mut self, to: &Checkpoint) {
+        let known = self.marks.binary_search(&to.serial).expect("a checkpoint that is still good");
+        self.marks.truncate(known + 1);
+        self.cursor = to.cursor;
+        self.heap.truncate(to.heap);
+    }
+
+    /// Forgets the checkpoints and frees what only they needed.
+    pub fn commit(&mut self) {
+        self.marks.clear();
+        if self.heap.len() > 2 * self.live + SLACK {
+            self.grammar.compact(&mut self.heap, &mut self.cursor);
+            self.live = self.heap.len();
+        }
+    }
+
+    /// An independent state at the same position, without checkpoints.
+    pub fn fork(&self) -> GrammarState {
+        let mut fork = GrammarState::new(&self.grammar);
+        self.fork_into(&mut fork);
+        fork
+    }
+
+    /// Makes `other` a fork of this state. It keeps its memory, so this rarely allocates.
+    pub fn fork_into(&self, other: &mut GrammarState) {
+        if !Arc::ptr_eq(&self.grammar, &other.grammar) {
+            other.grammar = self.grammar.clone();
+        }
+        other.heap.clone_from(&self.heap);
+        other.cursor = self.cursor;
+        other.marks.clear();
+        other.live = self.live;
+        // Serial numbers go on, so a checkpoint of the past is not taken for a new one.
+    }
+}
+
+impl Clone for GrammarState {
+    fn clone(&self) -> GrammarState {
+        self.fork()
+    }
+}
