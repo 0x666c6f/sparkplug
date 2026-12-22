@@ -17,14 +17,14 @@
 //!   engine that starts now resumes each conversation where this one would;
 //! - the idle work ends, whatever failed;
 //! - once a check has failed, no later engine finds a record written since the last one that passed,
-//!   and every other record is still there.
+//!   and every other one that leads to a restore point is still there.
 //!
 //! A history is a function of its seed, except that the writer thread runs freely in some of them.
 //! A failure prints the seed and what was done; `SPARKPLUG_SSD_SEED=n` runs that history alone,
 //! `SPARKPLUG_SSD_HISTORIES=n` runs more of them.
 mod common;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -479,8 +479,8 @@ impl World<'_> {
             self.settle_writer();
         }
         let (mark, sound) = (self.mark, self.sound && self.lockstep);
-        let records = |e: &Engine| e.cache().entries().into_iter().map(|r| (r.seq, r.kind.name(), r.key)).collect::<BTreeSet<_>>();
-        let before = records(self.e());
+        let id = |r: &Entry| (r.seq, r.kind.name(), r.key);
+        let before = self.e().cache().entries();
         let told = self.e().pool.monitor().unwrap().distrust(mark, WAIT);
         self.note(format_args!("a check failed: {told:?} records since {mark}"));
         assert!(told.is_ok() || !self.sound, "{told:?}");
@@ -493,11 +493,18 @@ impl World<'_> {
         let setup = self.e().setup.clone();
         let old = self.bury();
         self.start(old, fs, setup);
-        let after = records(self.e());
+        let after: BTreeSet<_> = self.e().cache().entries().iter().map(id).collect();
         assert!(after.iter().all(|r| r.0 < mark), "a record in doubt is back");
         if sound {
-            let kept: BTreeSet<_> = before.into_iter().filter(|r| r.0 < mark).collect();
-            assert!(after == kept, "{} of {} records beyond doubt are there", after.len(), kept.len());
+            // Strips whose last GDP checkpoint was in doubt lead nowhere any more, and the open drops them.
+            let strips: HashMap<Key, &Entry> = before.iter().filter(|r| r.kind == Kind::Kv).map(|r| (r.key, r)).collect();
+            let mut kept = BTreeSet::new();
+            for end in before.iter().filter(|r| r.kind == Kind::Checkpoint && r.seq < mark) {
+                kept.insert(id(end));
+                kept.extend(std::iter::successors(strips.get(&end.key), |strip| strips.get(&strip.parent)).map(|strip| id(strip)));
+            }
+            let (missing, more) = (kept.difference(&after).count(), after.difference(&kept).count());
+            assert!(after == kept, "of {} records beyond doubt {missing} are gone, and {more} others are there", kept.len());
         }
     }
 
