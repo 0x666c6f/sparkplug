@@ -8,6 +8,7 @@
 //! - [`gsm8k`]: GSM8K-300 with the baseline harness's prompt, extraction and paired McNemar (G-Q1).
 //! - [`needle`]: Needle at 32K, three depths (G-A2).
 //! - [`long`]: Needle and decode in a context of 131,072 or 524,288 tokens (G-L128, G-L512).
+//! - [`real_bench`]: `spark-real-bench` run by its own harness, against three baseline runs (G-Q2).
 //! - [`report`]: JSON envelopes, Markdown, gates, and the comparison of a candidate with a control.
 //! - [`mock`]: a CPU-only stand-in server for the tests and for dry runs.
 //!
@@ -20,5 +21,6 @@ pub mod mock;
 pub mod needle;
 pub mod openai;
 pub mod prompts;
+pub mod real_bench;
 pub mod report;
 pub mod stats;

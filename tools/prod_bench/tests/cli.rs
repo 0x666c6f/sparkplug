@@ -548,6 +548,88 @@ fn a_long_context_is_prefilled_once_and_asked_three_times() {
     });
 }
 
+/// A stand-in for the external harness: a directory with its package, and a `python` that writes down
+/// its arguments and its key and hands back a run file that passes the first `passes` of 30 tasks.
+fn harness(dir: &Path, passes: usize) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir.join("spark_real_bench")).unwrap();
+    let row = |i: usize| json!({"task_id": format!("t-{i:02}"), "domain": "ai", "passed": i < passes, "finish_reason": "stop", "error": null, "raw_response": "a long text"});
+    let params = json!({"concurrency": 1, "temperature": 0.0, "max_tokens": 4096, "timeout": 900.0, "extra_body": {}});
+    let run = json!({
+        "schema": "spark-real-bench/run/v1",
+        "meta": {"suite_fingerprint": "5u1te", "label": "x", "model": "m", "base_url": "http://h:1/v1", "started_at": "@STARTED@", "run_wall_s": 1.0, "params": params},
+        "results": (0..30).map(row).collect::<Vec<_>>(),
+    });
+    std::fs::write(dir.join("run.json"), run.to_string()).unwrap();
+    let python = dir.join("python");
+    let script = r#"#!/bin/sh
+echo "$@ key=$SRB_API_KEY" >> calls
+echo "a line of progress"
+while [ "$1" != --out ]; do shift; done
+sed "s/@STARTED@/$(wc -l < calls)/" run.json > "$2"
+"#;
+    std::fs::write(&python, script).unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    python
+}
+
+#[test]
+fn real_bench_runs_the_harness_and_pairs_with_three_baseline_runs() {
+    let vllm = MockServer::start(MockConfig { flavor: Flavor::Vllm, ..quick() }, 0).unwrap();
+    let ours = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (base, cand) = (dir.path().join("vllm"), dir.path().join("sparkplug"));
+    let real = |m: &MockServer, passes: usize, out: &Path, more: &[&str]| {
+        let h = dir.path().join(format!("harness-{passes}"));
+        let python = harness(&h, passes);
+        let args = ["real-bench", "--url", &m.url(), "--harness", path(&h), "--python", path(&python), "--out-dir", path(out), "--api-key", "s3cret"];
+        let o = run(&[&args[..], more].concat());
+        let calls = std::fs::read_to_string(h.join("calls")).unwrap_or_default();
+        (o, calls)
+    };
+    let (o, calls) = real(&vllm, 22, &base, &["--runs", "2", "--label", "vllm"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let call = calls.lines().next().unwrap();
+    for part in [
+        "-m spark_real_bench run --concurrency 1 --temperature 0 ",
+        &format!("--base-url {}/v1 --model mock-model --label vllm ", vllm.url()),
+        "--max-tokens 4096",
+        "key=s3cret",
+    ] {
+        assert!(call.contains(part), "{part}: {call}");
+    }
+    assert!(!call.split(" key=").next().unwrap().contains("s3cret"), "the key is not an argument: {call}");
+    assert!(stderr(&o).contains("a line of progress") && !stdout(&o).contains("a line of progress"), "only the report is on stdout");
+    assert!(!stdout(&o).contains("s3cret") && !std::fs::read_to_string(base.join("real-bench-1.json")).unwrap().contains("s3cret"));
+
+    let judged = |o: &Output, n: usize| {
+        let e = read_json(&cand.join(format!("real-bench-{n}.json")));
+        (code(o), e["gates"][0]["verdict"].as_str().unwrap().to_string(), e["gates"][0]["reason"].as_str().unwrap_or_default().to_string())
+    };
+    let against = ["--baseline", path(&base), "--gate"];
+    let (o, _) = real(&ours, 21, &cand, &against);
+    assert_eq!(judged(&o, 1), (4, "not judged".into(), "2 baseline run(s), not 3".into()));
+    // A third run goes next to the first two.
+    assert_eq!(code(&real(&vllm, 22, &base, &["--label", "vllm"]).0), 0);
+    assert!(base.join("real-bench-3.json").is_file() && base.join("real-bench-3.run.json").is_file());
+    let (o, _) = real(&ours, 21, &cand, &against);
+    assert_eq!(judged(&o, 2), (0, "pass".into(), String::new()), "{}", stderr(&o));
+    assert!(stdout(&o).contains("lost 1 (t-21), gained 0 ()"), "{}", stdout(&o));
+    let (o, _) = real(&ours, 19, &cand, &against);
+    assert_eq!(judged(&o, 3), (8, "fail".into(), "19 < 22 − 2".into()));
+
+    // Saved results are judged the same way, and the harness's own files can be the baseline.
+    let one = |f: &str| cand.join(f);
+    let compare = |baseline: &[&str], candidate: &Path| code(&run(&[&["compare", "--gate", "--candidate", path(candidate), "--baseline"], baseline].concat()));
+    let raw: Vec<_> = (1..=3).map(|n| base.join(format!("real-bench-{n}.run.json"))).collect();
+    let raw: Vec<&str> = raw.iter().map(|p| path(p)).collect();
+    assert_eq!((compare(&[path(&base)], &one("real-bench-2.json")), compare(&raw, &one("real-bench-2.json"))), (0, 0));
+    assert_eq!((compare(&[path(&base)], &one("real-bench-3.json")), compare(&raw[..2], &one("real-bench-2.json"))), (8, 4));
+
+    let o = run(&["real-bench", "--url", &ours.url(), "--harness", path(dir.path()), "--out-dir", path(&cand)]);
+    assert!(code(&o) == 2 && stderr(&o).contains("no spark_real_bench package in it"), "{}", stderr(&o));
+}
+
 #[test]
 fn the_api_key_is_sent_and_never_written() {
     let key = "s3cret-key-for-the-mock";

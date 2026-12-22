@@ -16,6 +16,8 @@ results carry the gates of [SPEC §10](../../docs/SPEC.md) and [those it doesn't
 - **Needle at 32K**: three depths, exact-match answers (gate G-A2).
 - **Long contexts**: Needle, cold prefill and decode in 131,072 or 524,288 tokens (gates G-L128 and
   G-L512).
+- **spark-real-bench**: its own harness, run against the server and paired by task with three runs
+  of the baseline (gate G-Q2).
 - **Report and compare**: JSON and Markdown, and the study's win/parity/regression verdicts.
 
 It is standalone: it doesn't depend on any sparkplug crate and never touches a GPU. It builds in
@@ -68,7 +70,8 @@ prod-bench compare --baseline results/vllm-w25v3 --candidate results/sparkplug \
 | `gsm8k` | GSM8K; `--dataset`, `--gsm8k-baseline`, `--out-jsonl` (per-item rows as they finish) |
 | `needle` | Needle at 32K |
 | `long` | [Needle and decode in a long context](#long-contexts): `--context 524288` (the default) or `131072`, `--decode-passes` |
-| `suite` | decode, the batch sweep, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `batch.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-batch`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag. `--batch-concurrency 4,8` leaves out c16. `long` isn't part of it: it needs a server with a larger context |
+| `real-bench` | [spark-real-bench](#spark-real-bench): `--harness DIR`, `--runs`, `--baseline PATHS…`, `--out-dir` |
+| `suite` | decode, the batch sweep, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `batch.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-batch`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag. `--batch-concurrency 4,8` leaves out c16. `long` and `real-bench` aren't part of it: one needs a server with a larger context, the other half an hour a run |
 | `report PATHS…` | renders saved results (files or directories) as Markdown and judges their gates |
 | `compare --baseline PATHS… --candidate PATHS…` | candidate against control: decode verdicts, paired GSM8K, Needle, the candidate's gates |
 | `prompt` | prints the bench prompt (`--suite N`, `--needle N`; `--info` for size and BLAKE3) |
@@ -244,6 +247,32 @@ come from the checkpoint's own tokenizer and template, which also reproduce ever
 measured. A server that takes a shorter context is refused before the first request. The first request
 that fails ends the run and fails the gate.
 
+## spark-real-bench
+
+30 infrastructure, AI and security tasks with deterministic verifiers. `prod-bench real-bench` doesn't
+reimplement them: it runs the benchmark's own harness (`python3 -m spark_real_bench run`, standard
+library only) from the checkout given with `--harness` (env: `PROD_BENCH_REAL_BENCH`), then wraps and
+judges the run file it writes.
+
+The baseline first, three times, then sparkplug once against those three:
+
+```sh
+export PROD_BENCH_REAL_BENCH=/path/to/spark-real-bench
+prod-bench real-bench --url http://127.0.0.1:8001 --label vllm-w25v3 --runs 3 --out-dir results/vllm-w25v3
+prod-bench real-bench --url http://127.0.0.1:8000 --label sparkplug --out-dir results/sparkplug \
+  --baseline results/vllm-w25v3 --gate
+```
+
+- **Protocol.** SPEC §9.2's: every task once, temperature 0, `max_tokens 4096`, one request at a time.
+  The harness's documentation advises a larger budget for a reasoning model, so the report counts the
+  answers that were cut off. A run with another `--max-tokens` is reported and not judged.
+- **Files.** `real-bench-N.json` is the result and `real-bench-N.run.json` the harness's own file, with
+  every answer in full. N counts on from what the directory holds: a run never overwrites another.
+- **Pairing.** The baseline passes a task when at least two of its three runs do. The exact McNemar test
+  pairs the candidate with that, task by task. The report also gives p against each single run.
+- **Older runs.** A run file the harness wrote by itself can be part of the baseline. It doesn't say
+  which server answered, so it cannot be the candidate.
+
 ## Gates
 
 | gate | criterion | judged only when |
@@ -254,10 +283,11 @@ that fails ends the run and fails the gate.
 | G-B16 | the same at c16, ≥ 237.96. Provisional: the baseline was never measured at c16, so its c8 rate stands in | as G-B4 |
 | G-X2 | c4, c8 and c16, T = 0: every stream, warm-up included, emits the text its prompt gets alone | all three batches qualify for their own gate. Only sparkplug servers: the baseline rounds differently in a batch and claims nothing |
 | G-Q1 | GSM8K-300: ≥ 285 correct and exact McNemar p ≥ 0.05 against the baseline's per-item rows | 300 items at concurrency 1, `max_tokens 1024`, paired with a baseline over the same items of which no request failed, and which isn't itself a sparkplug server. A request the candidate fails fails the gate, and so does a count below 285 without any pairing. |
+| G-Q2 | spark-real-bench: passes ≥ the median of the baseline's three runs − 2, and exact McNemar p ≥ 0.05 against the tasks most of them pass | the 30 tasks at temperature 0, concurrency 1 and `max_tokens 4096`, paired with three different runs of the same task set by a server that isn't sparkplug, none with a failed request. A request the candidate fails fails the gate. |
 | G-A2 | Needle at 32K: 3 / 3 | the study's three prompts, by fingerprint, each counted as 31,000 tokens or more; `max_tokens 256`, T = 0. A failed request fails the gate. |
 | G-L128, G-L512 | a context of 131,072 or 524,288 tokens: the three identifiers, 3 / 3, and no failed request. Provisional: the baseline was never asked at these lengths. TTFT and decode tok/s are reported, not gated (SPEC §4.6) | the pinned prompts, each counted as its own number of tokens |
 
-G-D1, G-D2, G-Q1 and G-A2 are SPEC §10's. The others are this harness's own: the specification has no
+G-D1, G-D2, G-Q1, G-Q2 and G-A2 are SPEC §10's. The others are this harness's own: the specification has no
 gate yet above one stream or above 32K tokens.
 
 A gate that cannot be judged says why. With `--gate` the command exits 4 if any gate wasn't
@@ -293,9 +323,11 @@ SE = √(sd²ₐ ÷ nₐ + sd²ᵦ ÷ nᵦ):
 
 GSM8K is paired by `idx`, Needle compared per depth, and the candidate's gates listed. G-Q1 is judged on
 the pairing with *this* control: one the candidate's file holds from its own run is replaced. The
-batch gates ask for the control's own mean as well as the historical rate, whichever is higher. A
-sparkplug control isn't a baseline and changes nothing there. The study's
-numbers give a sense of scale: the c4 SD is 2.15–3.62 tok/s, so a 5-against-5 difference has an SE
+control's `real-bench` runs become G-Q2's baseline in the same way. The batch gates ask for the
+control's own mean as well as the historical rate, whichever is higher. A sparkplug control isn't a
+baseline and changes nothing there.
+
+The study's numbers give a sense of scale: the c4 SD is 2.15–3.62 tok/s, so a 5-against-5 difference has an SE
 of about 0.8–1.3 %. Gains under 2 % need more passes (`--warm-passes 10 --seeds 42,…,51`).
 
 ## Result files
@@ -303,7 +335,7 @@ of about 0.8–1.3 %. Gains under 2 % need more passes (`--warm-passes 10 --seed
 Every result is a JSON envelope with these fields:
 
 - `tool`, `version`, `git_sha`: prod-bench's own revision;
-- `kind`: `decode`, `gsm8k`, `needle` or `long`;
+- `kind`: `decode`, `gsm8k`, `needle`, `long` or `real-bench`;
 - `label`, `started_unix`, `elapsed_s`;
 - `target`: URL, model, server kind, `max_model_len`, `mtp_k`, sparkplug's `x_sparkplug` and
   `sparkplug_build_info`. Never the key.
@@ -313,8 +345,9 @@ Every result is a JSON envelope with these fields:
 
 Decode results keep every pass and every stream, down to each text chunk's arrival offset
 (`chunk_offsets_ms`), so any statistic can be recomputed later. `report` and `compare` accept
-files and directories. A `.jsonl` file is read as GSM8K per-item rows, so the baseline harness's
-`gsm.jsonl` can be the control side of a comparison.
+files and directories. A `.jsonl` file is read as GSM8K per-item rows and a `spark-real-bench` run file
+as a `real-bench` result, so the baseline harness's own files can be the control side of a
+comparison.
 
 ## Limits
 

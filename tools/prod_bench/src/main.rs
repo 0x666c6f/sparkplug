@@ -18,6 +18,7 @@ use prod_bench::mock::{Flavor, MockConfig, MockServer};
 use prod_bench::needle::{self, NeedleConfig};
 use prod_bench::openai::{self, Target};
 use prod_bench::prompts;
+use prod_bench::real_bench::{self, RealBenchConfig};
 use prod_bench::report::{self, Control, Gate, Verdict};
 
 const FAILURE: u8 = 1;
@@ -47,6 +48,8 @@ enum Command {
     Needle(NeedleArgs),
     /// Needle and decode in a context of 524,288 tokens (gate G-L512) or 131,072 (gate G-L128).
     Long(LongArgs),
+    /// spark-real-bench, 30 tasks run by its own harness, against three runs of the baseline (gate G-Q2).
+    RealBench(RealBenchArgs),
     /// Decode, a batch sweep, Needle and GSM8K in sequence, every result and a report in one directory.
     Suite(SuiteArgs),
     /// Render saved results as Markdown and judge their gates.
@@ -210,6 +213,32 @@ struct LongArgs {
     no_metrics: bool,
     #[command(flatten)]
     outputs: Outputs,
+}
+
+#[derive(Args)]
+struct RealBenchArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    /// The checkout of spark-real-bench: the directory that holds the spark_real_bench package.
+    #[arg(long, env = "PROD_BENCH_REAL_BENCH", value_name = "DIR")]
+    harness: PathBuf,
+    /// The Python that runs it.
+    #[arg(long, default_value = "python3", value_name = "BIN")]
+    python: PathBuf,
+    /// Runs, one after the other: the baseline needs 3, a candidate 1.
+    #[arg(long, default_value_t = 1)]
+    runs: usize,
+    #[arg(long, default_value_t = real_bench::GATE_MAX_TOKENS)]
+    max_tokens: u64,
+    /// The baseline's three runs (files or directories): prod-bench results, or the harness's own run files.
+    #[arg(long, num_args = 1.., value_name = "PATH")]
+    baseline: Vec<PathBuf>,
+    /// Where each run's real-bench-N.json and the harness's own real-bench-N.run.json go, N counting on from what is there.
+    #[arg(long, value_name = "DIR")]
+    out_dir: PathBuf,
+    /// Exit 8 if G-Q2 fails, 4 if it cannot be judged.
+    #[arg(long)]
+    gate: bool,
 }
 
 #[derive(Args)]
@@ -586,6 +615,40 @@ fn run(cli: Cli) -> Result<u8> {
             let results = long::run(&t, &cfg, &mut log);
             let e = report::envelope("long", &label(&a.target, &t), t.describe(), cfg.json(), results, started, t0.elapsed().as_secs_f64());
             emit(&[e], &a.outputs)
+        }
+        Command::RealBench(a) => {
+            let cfg = RealBenchConfig { harness: a.harness, python: a.python, max_tokens: a.max_tokens, extra_body: extra_body(&a.target)? };
+            if !cfg.harness.join("spark_real_bench").is_dir() {
+                return Err(usage(format!("--harness {}: no spark_real_bench package in it", cfg.harness.display())));
+            }
+            let loaded = if a.baseline.is_empty() { vec![] } else { report::load(&a.baseline).map_err(usage)? };
+            let baseline: Vec<&Value> = loaded.iter().filter(|e| e["kind"] == "real-bench").collect();
+            if baseline.is_empty() && !a.baseline.is_empty() {
+                return Err(usage("--baseline: no spark-real-bench result in it"));
+            }
+            let t = connect(&a.target)?;
+            let name = label(&a.target, &t);
+            std::fs::create_dir_all(&a.out_dir).map_err(|e| failure(format!("{}: {e}", a.out_dir.display())))?;
+            let mut results = vec![];
+            for _ in 0..a.runs {
+                // Half an hour of GPU time is never overwritten.
+                let files = |n: usize| [format!("real-bench-{n}.json"), format!("real-bench-{n}.run.json")].map(|f| a.out_dir.join(f));
+                let n = (1..).find(|n| files(*n).iter().all(|f| !f.exists())).unwrap_or(1);
+                let [file, run_file] = files(n);
+                log(format!("spark-real-bench: run {n} of {name}, max_tokens {}", cfg.max_tokens));
+                let (started, t0) = (now_unix(), Instant::now());
+                let run = real_bench::run(&t, &cfg, &name, a.target.api_key.as_deref(), &run_file).map_err(failure)?;
+                let (config, res) = real_bench::from_run_file(&run);
+                let mut e = report::envelope("real-bench", &name, t.describe(), config, res, started, t0.elapsed().as_secs_f64());
+                if !baseline.is_empty() {
+                    real_bench::attach_baseline(&mut e, &baseline);
+                }
+                write_json(&file, &e)?;
+                results.push(e);
+            }
+            println!("{}", report::markdown(&results));
+            log(format!("results in {}", a.out_dir.display()));
+            Ok(gate_code(&report::all_gates(&results), a.gate))
         }
         Command::Suite(a) => {
             let extra = extra_body(&a.target)?;

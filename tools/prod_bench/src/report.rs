@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use crate::gsm8k::{self, Paired};
 use crate::long;
 use crate::prompts;
+use crate::real_bench;
 use crate::stats::{self, Difference, Dist};
 
 pub const TOOL: &str = "prod-bench";
@@ -106,6 +107,7 @@ pub fn gates(e: &Value) -> Vec<Gate> {
         Some("gsm8k") => gsm8k_gates(e),
         Some("needle") => needle_gates(e),
         Some("long") => long::gates(e),
+        Some("real-bench") => real_bench::gates(e),
         _ => vec![],
     }
 }
@@ -419,7 +421,7 @@ fn gsm8k_gates(e: &Value) -> Vec<Gate> {
     vec![Gate::new("G-Q1", criterion, value, verdict, reason)]
 }
 
-fn list_len(v: &Value) -> usize {
+pub(crate) fn list_len(v: &Value) -> usize {
     v.as_array().map_or(0, Vec::len)
 }
 
@@ -461,21 +463,27 @@ pub fn all_gates(results: &[Value]) -> Vec<Gate> {
 // ---------------------------------------------------------------------------------------------
 // Loading.
 
-/// Results from files and directories: a directory contributes every `*.json` envelope in it
-/// (and its `*.jsonl` GSM8K rows when it has no GSM8K envelope); a `.jsonl` file is read as
-/// GSM8K per-item rows — this tool's or the baseline harness's own `gsm.jsonl`.
+/// Results from files and directories: a directory contributes every `*.json` envelope in it (and,
+/// where it has no envelope of the kind, its `*.jsonl` GSM8K rows and the run files of
+/// `spark-real-bench`); a `.jsonl` file is read as GSM8K per-item rows — this tool's or the baseline
+/// harness's own `gsm.jsonl`.
 pub fn load(paths: &[PathBuf]) -> Result<Vec<Value>, String> {
     let mut out = vec![];
     for p in paths {
         if p.is_dir() {
             let mut files: Vec<PathBuf> = std::fs::read_dir(p).map_err(|e| format!("{}: {e}", p.display()))?.filter_map(|d| d.ok().map(|d| d.path())).collect();
             files.sort();
-            let mut here: Vec<Value> = vec![];
+            let (mut here, mut run_files): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
             for f in files.iter().filter(|f| f.extension().is_some_and(|x| x == "json")) {
                 let v = read_json(f)?;
                 if v["tool"] == TOOL {
                     here.push(v);
+                } else if v["schema"] == real_bench::RUN_SCHEMA {
+                    run_files.push(v);
                 }
+            }
+            if !here.iter().any(|v| v["kind"] == "real-bench") {
+                here.extend(run_files.iter().map(real_bench::envelope_of_run_file));
             }
             if !here.iter().any(|v| v["kind"] == "gsm8k") {
                 for f in files.iter().filter(|f| f.extension().is_some_and(|x| x == "jsonl")) {
@@ -492,16 +500,19 @@ pub fn load(paths: &[PathBuf]) -> Result<Vec<Value>, String> {
             out.push(gsm8k_rows_envelope(p)?);
         } else {
             let v = read_json(p)?;
-            if v["tool"] != TOOL {
+            if v["schema"] == real_bench::RUN_SCHEMA {
+                out.push(real_bench::envelope_of_run_file(&v));
+            } else if v["tool"] == TOOL {
+                out.push(v);
+            } else {
                 return Err(format!("{}: not a prod-bench result", p.display()));
             }
-            out.push(v);
         }
     }
     Ok(out)
 }
 
-fn read_json(p: &Path) -> Result<Value, String> {
+pub(crate) fn read_json(p: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: not JSON: {e}", p.display()))
 }
@@ -771,6 +782,7 @@ pub fn markdown(results: &[Value]) -> String {
             Some("gsm8k") => gsm8k_markdown(e),
             Some("needle") => needle_markdown(e),
             Some("long") => long::markdown(e),
+            Some("real-bench") => real_bench::markdown(e),
             _ => continue,
         });
         md.push('\n');
@@ -978,6 +990,18 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         md.push('\n');
     }
 
+    // spark-real-bench, paired by task with the control's runs.
+    let runs = of_kind(control, "real-bench");
+    let mut real = vec![];
+    if !runs.is_empty() {
+        for e in judged.iter_mut().filter(|e| e["kind"] == "real-bench") {
+            real_bench::attach_baseline(e, &runs);
+            md.push_str(&real_bench::markdown(e));
+            md.push('\n');
+            real.push(json!({"candidate": e["results"]["summary"], "paired": e["results"]["paired"]}));
+        }
+    }
+
     let gates = all_gates(&judged);
     md.push_str(&gates_markdown(&gates).replace("## Gates", "## Gates of the candidate"));
     if !warnings.is_empty() {
@@ -990,7 +1014,7 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         "tool": TOOL, "version": env!("CARGO_PKG_VERSION"), "git_sha": GIT_SHA, "kind": "comparison",
         "control": {"label": cl, "target": control.first().map(|e| e["target"].clone())},
         "candidate": {"label": dl, "target": candidate.first().map(|e| e["target"].clone())},
-        "decode": decode_rows, "gsm8k": gsm, "needle": needle, "long": longs,
+        "decode": decode_rows, "gsm8k": gsm, "needle": needle, "long": longs, "real_bench": real,
         "gates": gates.iter().map(Gate::json).collect::<Vec<_>>(), "warnings": warnings,
     });
     Comparison { json, markdown: md, gates }
