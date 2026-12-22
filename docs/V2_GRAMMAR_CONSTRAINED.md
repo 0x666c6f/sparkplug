@@ -566,9 +566,10 @@ What a step does with it:
   (`forced_drafted`, `forced_accepted`): they are kept far more often than others and would hide what the
   drafters achieve. `/metrics` does not show these counts yet.
 
-The engine lane tests its hook with constraints made for the tests (C-1 to C-7). Six more tests were written
-here before that hook was seen, for a trait of the same shape, and pass on it: what a request says does not
-depend on K, on the head, on who samples or on its neighbours, and a dead end fails one request alone.
+The engine lane tests its hook with constraints made for the tests (C-1 to C-7, and ISO-7 to ISO-10). Six more
+tests were written here before that hook was seen, for a trait of the same shape, and pass on it (the last
+patch of §7.4): what a request says does not depend on K, on the head, on who samples or on its neighbours,
+and a dead end fails one request alone.
 
 ### 7.3 The server
 
@@ -598,8 +599,9 @@ several choices and for a crowd of clients, through chat completions and `/v1/re
 
 ### 7.4 The patches
 
-They are handed over with this branch, because their files belong to other lanes. In this order, once
-`feat/w6-engine-scheduler`, `feat/w6-openai-parity` and this branch are merged:
+They are handed over with this branch, because their files belong to other lanes. They go on in this order,
+once this branch, `feat/w6-engine-scheduler`, and `feat/w6-openai-parity` or `feat/w7-server-stress` are
+merged. The first patch has a version for each of the last two.
 
 | Patch | What it does | Without it |
 |---|---|---|
@@ -607,6 +609,7 @@ They are handed over with this branch, because their files belong to other lanes
 | `2-docs` | API_AND_CLI, SPEC, M3_SERVER_NOTES and the README say so | |
 | `optional-a-masks-behind-the-head` | after a refusal the masks are made while the device computes the full head | the step waits for them: 17 µs, or up to 0.5 ms with cold caches |
 | `optional-b-masked-draw` | the engine's sampler looks only at the tokens near the best (§5.2) | a second draw inside a string takes 0.15 to 1 ms. With it, it is 0.02 to 0.13 ms, but at `min_p` 0 still 1 ms |
+| `optional-c-constraint-tests` | six more tests of the engine's hook (§7.2), written independently of its own | |
 
 ### 7.5 What is open
 
