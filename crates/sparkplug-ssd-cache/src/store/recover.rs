@@ -5,12 +5,15 @@
 //! when a restore reads it. Whatever no live entry covers is truncated, punched or unlinked, and
 //! the result is written as a new manifest generation before the store accepts any work.
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::manifest::{read_all, replay, snapshot_ops, write_generation, Manifest, Replayed};
 use super::{IoMode, OpenReport, Segment, State};
-use crate::format::{parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, BLOCK, LOCK_FILE, MARKER_FILE, TMP_SUFFIX};
+use crate::format::{
+    manifest_file_name, parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, BLOCK, LOCK_FILE, MARKER_FILE, TMP_SUFFIX,
+};
 use crate::index::{Index, Rec};
 use crate::key::Namespace;
 use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
@@ -112,9 +115,17 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     generations.sort_unstable_by(|a, b| b.cmp(a));
 
     // The highest generation that is ours and whole; failing that, the valid head of the highest.
+    // One that is there and cannot be read decides nothing: everything below deletes what the
+    // chosen manifest does not name, and the next open may well read this one. So the open fails,
+    // before it has changed anything.
     let mut chosen: Option<Replayed> = None;
     for &g in &generations {
-        let Ok(bytes) = read_all(vfs, &dir.join(crate::format::manifest_file_name(g))) else { continue };
+        let name = manifest_file_name(g);
+        let bytes = match read_all(vfs, &dir.join(&name)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_err(&format!("reading {name}"), e)),
+        };
         let Some(r) = replay(&bytes) else { continue };
         if r.header.generation != g || r.header.namespace != ns.key() || r.header.layout != layout {
             continue;
@@ -241,7 +252,7 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     let manifest = write_generation(vfs, &dir, ns.key(), layout, generation, next_txn, next_seq, next_segment, snapshot_ops(&index))
         .map_err(|e| io_err("writing the manifest", e))?;
     for g in generations {
-        let _ = vfs.remove_file(&dir.join(crate::format::manifest_file_name(g)));
+        let _ = vfs.remove_file(&dir.join(manifest_file_name(g)));
     }
     for name in leftovers {
         let _ = vfs.remove_file(&dir.join(name));
