@@ -14,8 +14,9 @@
 //! The acceptance it reports is measured on the transcript it is given. The tokens per second
 //! are the step model's and so are `[ESTIMATE]`.
 //!
-//! [`replay_hybrid`] does the same for [`HybridDrafter`]. What the MTP drafter would have drafted
-//! needs the model: [`SimulatedMtp`] stands in for it, right as often on a copy as anywhere or, as a
+//! [`replay_hybrid`] does the same for [`HybridDrafter`], and [`replay_hybrid_at`] where the steps
+//! take other times than the drafter goes by. What the MTP drafter would have drafted needs the
+//! model: [`SimulatedMtp`] stands in for it, right as often on a copy as anywhere or, as a
 //! [`StandIn`], more often, and what depends on it is `[ESTIMATE]` too.
 //! [`replay_mtp`] is the MTP drafter alone, to compare with, and [`replay_trees`] the same drafter
 //! with windows that may branch. [`replay_batch`] runs requests side by side on the streams of a
@@ -465,13 +466,26 @@ pub fn replay_hybrid(
     mtp: Option<impl Into<StandIn>>,
     into: &mut HybridReport,
 ) -> Result<(), SpecError> {
-    let window_ms = drafter.config().costs.window_ms;
+    let costs = drafter.config().costs;
+    replay_hybrid_at(&costs, drafter, tokens, prompt_tokens, mtp, into)
+}
+
+/// [`replay_hybrid`] on a device whose steps take `costs`, whatever the drafter takes them to cost
+/// ([`HybridConfig::costs`](crate::HybridConfig::costs)): what prices that are off lose.
+pub fn replay_hybrid_at(
+    costs: &StepCosts,
+    drafter: &mut HybridDrafter,
+    tokens: &[TokenId],
+    prompt_tokens: usize,
+    mtp: Option<impl Into<StandIn>>,
+    into: &mut HybridReport,
+) -> Result<(), SpecError> {
     let simulated = mtp.map(|m| m.into().over(tokens, prompt_tokens));
     let mut drafts = [0 as TokenId; MAX_WINDOW_DRAFTS];
-    replay_steps(drafter, tokens, prompt_tokens, simulated.as_ref(), into, |d, beside, room, at| {
+    replay_steps(costs, drafter, tokens, prompt_tokens, simulated.as_ref(), into, |d, beside, room, at| {
         let n = d.propose(beside, &mut drafts[..room]);
         let accepted = drafts[..n].iter().zip(&tokens[at..]).take_while(|(d, t)| d == t).count();
-        HostWindow { drafts: n, accepted, ms: window_ms[n] }
+        HostWindow { drafts: n, accepted, ms: costs.window_ms[n] }
     })
 }
 
@@ -500,7 +514,7 @@ pub fn replay_trees(
     let simulated = mtp.map(|m| m.into().over(tokens, prompt_tokens));
     let mut tree = DraftTree::new(0);
     let TreeReport { steps, branched, jumps, rescued } = into;
-    replay_steps(drafter, tokens, prompt_tokens, simulated.as_ref(), steps, |d, beside, room, at| {
+    replay_steps(&costs, drafter, tokens, prompt_tokens, simulated.as_ref(), steps, |d, beside, room, at| {
         let mut ids = [0 as TokenId; MAX_WINDOW_DRAFTS];
         let at_hand = &mut ids[..beside.map_or(0, |b| b.at_hand)];
         if let Some(m) = &simulated {
@@ -526,9 +540,10 @@ struct HostWindow {
     ms: f64,
 }
 
-/// The steps of a request. `host(drafter, MTP drafter beside the step, room, position of the next
-/// token)` proposes and verifies the step's window of host drafts.
+/// The steps of a request, on a device where they take `costs`. `host(drafter, MTP drafter beside the
+/// step, room, position of the next token)` proposes and verifies the step's window of host drafts.
 fn replay_steps(
+    costs: &StepCosts,
     drafter: &mut HybridDrafter,
     tokens: &[TokenId],
     prompt_tokens: usize,
@@ -542,7 +557,7 @@ fn replay_steps(
     if prompt_tokens == tokens.len() {
         return Ok(());
     }
-    let cfg = *drafter.config();
+    let max_drafts = drafter.config().max_drafts;
     // The most drafts the MTP drafter may make for a window that is to emit at most `left` tokens.
     let most = |left: usize| if mtp.is_some() { left.saturating_sub(1).min(SimulatedMtp::LIVE.acceptance.len()) } else { 0 };
     // The prefill's program drafts as a step's does, for the window behind the token it emits.
@@ -552,18 +567,18 @@ fn replay_steps(
     while at < tokens.len() {
         let left = tokens.len() - at;
         let (k, next) = (at_hand.min(left - 1), most(left - 1));
-        let window = host(drafter, mtp.map(|_| MtpBeside { at_hand: k, most: next }), cfg.max_drafts.min(left - 1), at);
+        let window = host(drafter, mtp.map(|_| MtpBeside { at_hand: k, most: next }), max_drafts.min(left - 1), at);
         let accepted;
         if window.drafts > 0 {
             accepted = window.accepted;
             into.lookup.add(window.drafts, accepted);
             into.depths[window.drafts] += 1;
-            into.ms += window.ms + if mtp.is_some() { cfg.costs.track_ms } else { 0.0 };
+            into.ms += window.ms + if mtp.is_some() { costs.track_ms } else { 0.0 };
             drafter.extend(&tokens[at..=at + accepted]);
             at_hand = drafter.mtp_on_demand(most(left - accepted - 1));
             if at_hand > 0 {
                 into.on_demand += 1;
-                into.ms += at_hand as f64 * cfg.costs.behind_ms + cfg.costs.on_demand_ms;
+                into.ms += at_hand as f64 * costs.behind_ms + costs.on_demand_ms;
             }
         } else {
             at_hand = drafter.mtp_drafts(next);
@@ -574,9 +589,9 @@ fn replay_steps(
             } else {
                 into.plain += 1;
             }
-            into.ms += cfg.costs.window_ms[k];
+            into.ms += costs.window_ms[k];
             if mtp.is_some() {
-                into.ms += if at_hand > 0 { at_hand as f64 * cfg.costs.draft_ms } else { cfg.costs.track_ms };
+                into.ms += if at_hand > 0 { at_hand as f64 * costs.draft_ms } else { costs.track_ms };
             }
             drafter.extend(&tokens[at..=at + accepted]);
         }
@@ -915,6 +930,28 @@ mod tests {
             assert!(rep.tok_s() > gain * before, "{} tok/s against {before}", rep.tok_s());
             assert!(rep.lookup.drafted as f64 > deep * rep.lookup.steps as f64, "{:?}", rep.depths);
         }
+    }
+
+    #[test]
+    fn a_step_takes_what_the_device_has_for_it_whatever_the_drafter_goes_by() {
+        let s = synth::quoting(1, 2_000, 40, 48, 0.1);
+        let (line, model) = (StepCosts::measured(), StepCosts::of(&StepModel::REFERENCE, Head::Screen));
+        let run = |takes: &StepCosts, goes_by: StepCosts| {
+            let mut d = HybridDrafter::new(HybridConfig { costs: goes_by, ..HybridConfig::default() }).unwrap();
+            d.begin(&s.0[..s.1]);
+            let mut rep = HybridReport::default();
+            replay_hybrid_at(takes, &mut d, &s.0, s.1, Some(SimulatedMtp::LIVE), &mut rep).unwrap();
+            rep
+        };
+        // At the drafter's own prices it is `replay_hybrid`.
+        assert_eq!(run(&line, line), hybrid(&s, 7, Some(SimulatedMtp::LIVE)));
+        // At others it opens the same windows, and only their time is another.
+        let (own, other) = (run(&line, line), run(&model, line));
+        assert_eq!(HybridReport { ms: own.ms, ..other }, own);
+        assert!(other.ms < 0.95 * own.ms, "{} ms against {}", other.ms, own.ms);
+        // Going by the prices that hold is worth something: dearer rows make shorter windows.
+        let right = run(&model, model);
+        assert!(right.lookup.drafted > other.lookup.drafted && right.tok_s() > other.tok_s(), "{} tok/s against {}", right.tok_s(), other.tok_s());
     }
 
     #[test]
