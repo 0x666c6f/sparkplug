@@ -798,6 +798,7 @@ dependencies = [
  "sparkplug-eagle3",
  "sparkplug-format",
  "sparkplug-models",
+ "sparkplug-otlp",
  "sparkplug-server",
  "sparkplug-ssd-cache",
  "tempfile",
@@ -913,6 +914,19 @@ dependencies = [
  "sparkplug-core",
  "sparkplug-format",
  "tempfile",
+]
+
+[[package]]
+name = "sparkplug-otlp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
