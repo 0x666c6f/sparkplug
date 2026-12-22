@@ -146,11 +146,14 @@ fn soak_over_http_runs_every_scenario_and_finds_nothing_on_a_sound_server() {
     // The client hung up mid-stream, and the server saw it go.
     assert!(s.body["scenarios"]["cancel"]["cancelled"].as_u64().unwrap() > 0);
     assert!(stub.disconnects() > 0);
-    assert_eq!(s.mode, "speculative");
-    // A clean two seconds is not G-S1, and a client cannot see the server's memory plan.
+    assert_eq!((s.mode.as_str(), s.k), ("speculative", Some(2)));
+    // A clean two seconds is not G-S1, and a client does not see the server's memory.
     let g = &s.gates[0];
     assert_eq!((g.id, g.verdict()), ("G-S1", Verdict::NotJudged));
-    assert!(g.line().contains("G-S1 is a soak of 1800 s; this one ran 2 s"), "{}", g.line());
+    for says in ["G-S1 is a soak of 1800 s; this one ran 2 s", "has 8 client streams (--max-concurrency), this one 4", "the memory clause is judged in-process"]
+    {
+        assert!(g.line().contains(says), "{says:?} in {}", g.line());
+    }
     assert_eq!(s.body["windows"].as_array().unwrap().len(), soak::WINDOWS);
     assert!(matches!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::NotEstablished(_)));
 }

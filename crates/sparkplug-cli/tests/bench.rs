@@ -282,11 +282,18 @@ fn bench_soak_at_max_concurrency_8_keeps_every_invariant_on_the_reference_backen
     let windows = r["windows"].as_array().unwrap();
     assert_eq!(windows.len(), 6);
     assert!(windows.iter().all(|w| w["failed"] == 0) && windows.iter().any(|w| w["tok_s"].as_f64().unwrap() > 0.0));
-    assert!(r["memory"]["state_plan_bytes"].as_u64().unwrap() >= 64 << 20 && r["memory"]["samples"].as_u64().unwrap() > 10);
+    let memory = |k: &str| r["memory"][k].as_i64().unwrap_or_else(|| panic!("{k} in {}", r["memory"]));
+    assert!(memory("state_plan_bytes") >= 64 << 20 && memory("samples") > 10);
+    // The reference backend's state is the process's own memory: what it did not hold of the plan at
+    // the first request it may still gain, and nothing on top but the slack.
+    assert_eq!(memory("growth_limit_bytes"), (memory("state_plan_bytes") - memory("rss_anon_first_bytes")).max(0) + memory("slack_bytes"));
+    assert!((0..=memory("growth_limit_bytes")).contains(&memory("rss_anon_peak_growth_bytes")), "{}", r["memory"]);
+    assert!(r["memory"]["available_change_bytes"].is_i64() && r["memory"]["available_second_half_change_bytes"].is_i64(), "{}", r["memory"]);
+    assert_eq!((r["mode"].as_str(), r["k"].as_u64()), (Some("mixed"), Some(2)), "it drafts, and an answer of two tokens leaves no room for a draft");
     // G-S1 is a 30-minute soak on the device: measured here, not judged.
     let g = gate(&r, "G-S1");
     assert_eq!(g["verdict"], "not_judged");
-    assert_eq!(g["criteria"].as_array().unwrap().len(), 4);
+    assert_eq!(g["criteria"].as_array().unwrap().len(), 6);
     assert!(g["why"].as_str().unwrap().contains("reference backend"));
     let md = std::fs::read_to_string(&md).unwrap();
     assert!(md.contains("## Suite `soak`") && md.contains("| scenario | completed |") && md.contains("G-S1 — 30-minute soak"), "{md}");
