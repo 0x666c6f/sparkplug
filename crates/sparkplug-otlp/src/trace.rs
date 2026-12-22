@@ -2,7 +2,7 @@
 //! JSON of OTLP's `Span` messages.
 //!
 //! ```text
-//! generate              submit → end of the last span; a child of the caller's span, if it sent one
+//! generate              submit → end; a child of the caller's span, if it sent one
 //! ├─ queue_wait
 //! ├─ restore
 //! ├─ prefill_chunk …
@@ -60,6 +60,8 @@ struct Open {
     steps: Vec<Span>,
     /// Start of the first step and end of the last.
     decode: Option<(u64, u64)>,
+    /// End of the request.
+    end: Option<u64>,
 }
 
 impl Traces {
@@ -114,8 +116,18 @@ impl Traces {
             }
             return;
         }
-        if s.kind == SpanKind::BatchStep {
-            return; // a tick belongs to every request that decodes in it
+        match s.kind {
+            // A tick belongs to every request that decodes in it; what a request asked for is in its record.
+            SpanKind::BatchStep | SpanKind::Submitted => return,
+            SpanKind::Finished => {
+                match self.open.get_mut(&s.request) {
+                    Some(open) => open.end = Some(s.start_us + s.dur_us),
+                    // It never ran: it has no record, and so no trace.
+                    None => _ = self.callers.remove(&s.request),
+                }
+                return;
+            }
+            _ => {}
         }
         let callers = &mut self.callers;
         let open = self.open.entry(s.request).or_insert_with(|| Open { caller: callers.remove(&s.request), ..Default::default() });
@@ -135,7 +147,7 @@ impl Traces {
         }
         open.keep_slowest(self.max_steps);
         open.steps.sort_unstable_by_key(|s| s.start_us);
-        let times = || open.phases.iter().map(|s| (s.start_us, s.start_us + s.dur_us)).chain(open.decode);
+        let times = || open.phases.iter().map(|s| (s.start_us, s.start_us + s.dur_us)).chain(open.decode).chain(open.end.map(|end| (end, end)));
         let (Some(start), Some(end)) = (times().map(|t| t.0).min(), times().map(|t| t.1).max()) else { return 0 };
         // The telemetry's clock is monotonic. Its distance to the wall clock is taken now, not when
         // the engine started: the wall clock may have been set since, as after a boot without network.

@@ -46,9 +46,10 @@ use crate::sampler::{verify_commit, Sampler, SamplerSite};
 use crate::speculation::{program_rows, Operands};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
-    mtp_observe, CacheOutcome, ChunkRecord, DraftSource, HeadFallback, Mode, Quantiles, RequestRecord, SpanKind, StateGauges, StepShapeWord, MTP_POSITIONS,
+    mtp_observe, CacheOutcome, ChunkRecord, DraftSource, Ending, HeadFallback, LiveCounters, Mode, PanicSite, Quantiles, RequestRecord, SpanKind, StateGauges,
+    StepShapeWord, MTP_POSITIONS,
 };
-use crate::weights::{Residency, WeightStore};
+use crate::weights::{Residency, TensorRole, WeightStore};
 
 pub(super) struct Runner {
     pub(super) cfg: EngineConfig,
@@ -73,6 +74,8 @@ pub(super) struct Runner {
     pub(super) runtime_profile: ResolvedProfile,
     /// KV arena bytes per committed position (all layers, rows + keys).
     pub(super) kv_per_pos: u64,
+    /// Blocks of the trunk with a router: how often a row of a step is routed.
+    moe_blocks: u64,
     /// The most entries of a step program: `EngineConfig::step_batch`, within what the backend and
     /// the architecture's program take and what can be active.
     pub(super) step_batch: usize,
@@ -114,7 +117,11 @@ pub(super) struct Ended(pub Arc<Shared>);
 
 impl Drop for Ended {
     fn drop(&mut self) {
-        if std::thread::panicking() || !self.0.stopping.load(Ordering::SeqCst) {
+        let panicking = std::thread::panicking();
+        if panicking {
+            self.0.tel.panicked(PanicSite::Engine);
+        }
+        if panicking || !self.0.stopping.load(Ordering::SeqCst) {
             self.0.fail(&EngineError::Device("the engine thread ended".into()));
         }
     }
@@ -148,9 +155,13 @@ pub(crate) fn engine_thread(
     let fault = match served {
         Ok(Ok(())) => return,
         Ok(Err(e)) => e,
-        Err(_) => EngineError::Device("the engine thread panicked".into()),
+        Err(_) => {
+            sh.tel.panicked(PanicSite::Engine);
+            EngineError::Device("the engine thread panicked".into())
+        }
     };
     sh.fail(&fault);
+    runner.publish_positions(&sh, &[]);
     for a in &active {
         runner.fail(&sh, a, &fault);
     }
@@ -166,6 +177,7 @@ pub(crate) fn engine_thread(
 
 /// Finishes a request that never ran (queued at shutdown).
 pub(crate) fn finish_unrun(sh: &Shared, q: Queued, reason: FinishReason) {
+    sh.finished(&q, sh.unrun, 0, Ending::Cancelled, [0; 3]);
     sh.stat(|s| s.cancelled += 1);
     sh.transition(q.id, RequestState::Done(DoneReason::Cancelled));
     let _ = q.tx.try_send(Event::Finished { reason, usage: Usage::default(), timings: Timings::default() });
@@ -173,6 +185,7 @@ pub(crate) fn finish_unrun(sh: &Shared, q: Queued, reason: FinishReason) {
 
 /// Fails a request that never ran (queued when the engine failed).
 pub(crate) fn fail_unrun(sh: &Shared, q: Queued, e: EngineError) {
+    sh.finished(&q, sh.unrun, 0, Ending::Failed, [0; 3]);
     sh.stat(|s| s.failed += 1);
     sh.transition(q.id, RequestState::Done(DoneReason::Failed));
     let _ = q.tx.try_send(Event::Failed(e));
@@ -354,6 +367,13 @@ impl Active {
     fn send(&self, e: Event) -> Result<(), Stop> {
         self.q.tx.try_send(e).map_err(|_| Stop::Cancelled)
     }
+    /// Takes token ids into the answer.
+    fn keep(&mut self, sh: &Shared, ids: &[TokenId]) {
+        self.emitted.extend_from_slice(ids);
+        if sh.tel.enabled() {
+            LiveCounters::add(&sh.tel.live.decode_tokens, ids.len() as u64);
+        }
+    }
     /// Sends token ids, recording the engine-side inter-token latency.
     fn emit(&mut self, sh: &Shared, ids: SmallVec<[TokenId; 8]>, logprobs: Option<Vec<TokenLogprobs>>) -> Result<(), Stop> {
         let now = Instant::now();
@@ -452,6 +472,8 @@ impl Runner {
         for (name, bytes) in plan.buffers {
             scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch)?);
         }
+        // The drafter's layer comes after the trunk's.
+        let moe_blocks = weights.tensors().iter().filter(|t| t.role() == Some(TensorRole::MoeGate) && t.layer < spec.n_blocks).count() as u64;
         let mut bound = arch.bind(weights.as_ref(), &scratch, weights.recipe())?;
         let outputs = bound.outputs();
         let stochastic_in_graph = backend.caps().in_graph_stochastic;
@@ -477,6 +499,7 @@ impl Runner {
             lossy: cfg.is_lossy(),
             runtime_profile,
             kv_per_pos: geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64,
+            moe_blocks,
             step_batch: entries as usize,
             step_rows: step_rows as usize,
             full_k: cfg.full_k_batch as usize,
@@ -732,6 +755,14 @@ impl Runner {
         });
     }
 
+    /// How many positions the slots of `active` hold now ([`LiveCounters::kv_positions`]).
+    fn publish_positions(&self, sh: &Shared, active: &[Active]) {
+        if sh.tel.enabled() {
+            let held = |a: &Active| if a.phase == Phase::Decode { a.ctl.context_len } else { a.read };
+            sh.tel.live.kv_positions.store(active.iter().filter(|a| a.lease.is_some()).map(held).sum(), Ordering::Relaxed);
+        }
+    }
+
     /// One round: a prefill pass or a few short ones, then a step for every stream.
     fn round(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
         // Requests whose client is gone leave first, whatever they were doing.
@@ -749,7 +780,9 @@ impl Runner {
         let read = self.read_prompts(sh, active)?;
         // Who waited for a prefix that was read in this round has a slot now, and may decode at once.
         self.wake(sh, active)?;
-        if !self.step_streams(sh, active)? && !read && !active.is_empty() {
+        let stepped = self.step_streams(sh, active)?;
+        self.publish_positions(sh, active);
+        if !stepped && !read && !active.is_empty() {
             // Only streams whose clients do not read.
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -877,10 +910,16 @@ impl Runner {
             made => made.drafts(),
         };
         let dur = t.elapsed();
+        if sh.tel.enabled() {
+            // The routers add up in the control blocks, over all rows of the windows, and nobody resets them.
+            let routes = pre.iter().zip(&sampled).map(|(p, e)| e.ctl.active_routes.wrapping_sub(p.active_routes) as u64).sum();
+            LiveCounters::add(&sh.tel.live.routes, routes);
+            LiveCounters::add(&sh.tel.live.routed_rows, (plan.entries() * plan.window()) as u64 * self.moe_blocks);
+        }
         let mut out = Outcomes::new();
         for (b, (a, e)) in run.iter_mut().zip(sampled).enumerate() {
             if let Some(last) = e.dead_end {
-                a.emitted.extend_from_slice(&last);
+                a.keep(sh, &last);
                 if !last.is_empty() {
                     // The client may be gone: the request ends either way.
                     let _ = a.emit(sh, last, e.logprobs);
@@ -974,7 +1013,7 @@ impl Runner {
         let ids: SmallVec<[TokenId; 8]> = ctl.emit_ids[..n_emit].iter().copied().collect();
         self.next_token[a.slot as usize] = ids.last().copied();
         let first = a.emitted.is_empty();
-        a.emitted.extend_from_slice(&ids);
+        a.keep(sh, &ids);
         let candidates: u64 = if screened { ctl.cand_count[..=k as usize].iter().map(|&c| c as u64).sum() } else { 0 };
         a.tr.candidates += candidates;
         sh.tel.sampler_step(host);
@@ -1158,13 +1197,17 @@ impl Runner {
         self.ctls_after(ctls.len())
     }
 
-    fn record(&self, a: &Active, finish: &'static str) -> RequestRecord {
+    /// The record of a request that ran, and before it the request's last span: whoever has the record finds
+    /// every span in the ring.
+    fn record(&self, sh: &Shared, a: &Active, ending: Ending) -> RequestRecord {
         let steps = a.tr.step_us.len() as u32;
         let n = a.emitted.len() as u32;
         let tpot_us = match (a.tr.first_emit, a.tr.last_emit) {
             (Some(f), Some(l)) if n > 1 => (l - f).as_micros() as u64 / (n as u64 - 1),
             _ => 0,
         };
+        let kv_bytes = a.ctl.context_len * self.kv_per_pos;
+        sh.finished(&a.q, a.mode(self.lossy), a.slot, ending, [n as u64, a.usage.cached_tokens as u64, kv_bytes]);
         RequestRecord {
             request: a.q.id.0,
             slot: a.slot,
@@ -1191,8 +1234,8 @@ impl Runner {
             mtp_accepted: a.tr.accepted,
             mean_a: if steps == 0 { 0.0 } else { a.tr.committed as f64 / steps as f64 },
             head_candidates: a.tr.candidates,
-            finish,
-            kv_bytes: a.ctl.context_len * self.kv_per_pos,
+            finish: ending.name(),
+            kv_bytes,
         }
     }
 
@@ -1207,12 +1250,12 @@ impl Runner {
         self.vacate(sh, &mut a, if cancelled { Outcome::Cancelled } else { Outcome::Ok });
         a.usage.completion_tokens = a.emitted.len() as u32;
         a.timings.decode = a.t_admit.elapsed().saturating_sub(a.timings.ttft);
-        let (finish, done) = match reason {
-            FinishReason::Stop => ("stop", DoneReason::Stop),
-            FinishReason::Length => ("length", DoneReason::Length),
-            FinishReason::Cancelled => ("cancelled", DoneReason::Cancelled),
+        let (ending, done) = match reason {
+            FinishReason::Stop => (Ending::Stop, DoneReason::Stop),
+            FinishReason::Length => (Ending::Length, DoneReason::Length),
+            FinishReason::Cancelled => (Ending::Cancelled, DoneReason::Cancelled),
         };
-        let rec = self.record(&a, finish);
+        let rec = self.record(sh, &a, ending);
         a.timings.mode = rec.mode;
         a.timings.mean_a = rec.mean_a;
         a.timings.itl = rec.itl_us;
@@ -1253,7 +1296,7 @@ impl Runner {
     /// and told. Asks nothing of the pool or the backend, either of which may be what broke.
     fn fail(&self, sh: &Shared, a: &Active, e: &EngineError) {
         a.state(sh, RequestState::Finalizing);
-        sh.tel.finish_request(self.record(a, "failed"));
+        sh.tel.finish_request(self.record(sh, a, Ending::Failed));
         sh.stat(|s| {
             s.generated_tokens += a.emitted.len() as u64;
             s.failed += 1;

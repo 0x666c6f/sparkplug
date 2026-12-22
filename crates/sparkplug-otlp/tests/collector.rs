@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use sparkplug_core::telemetry::{ChunkRecord, DraftSource, Mode, Quantiles, RequestRecord, SpanKind, StepShapeWord, Telemetry, TraceContext};
+use sparkplug_core::telemetry::{ChunkRecord, DraftSource, Ending, Mode, Quantiles, RequestRecord, SpanKind, StepShapeWord, Telemetry, TraceContext};
 use sparkplug_otlp::{Exporter, ExporterConfig};
 
 const CALLER: TraceContext = TraceContext { trace_id: 0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4736, span_id: 0x00f0_67aa_0ba9_02b7, sampled: true };
@@ -145,6 +145,32 @@ fn a_trace_continues_the_callers_and_an_unsampled_one_is_left_alone() {
     assert!(root(2).is_none(), "the caller decided against it");
     assert!(root(3).unwrap()["traceId"] != first["traceId"] && root(3).unwrap()["parentSpanId"].is_null());
     assert_eq!(counts(&t), (2 * spans_of(1), 0, 0, 0));
+}
+
+/// The trace of a request ends when the request does, which may be long after its last span. A request that
+/// never ran has none.
+#[test]
+fn a_trace_ends_with_its_request() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+    let (t0, ms) = (Instant::now(), Duration::from_millis);
+    let span = |kind, request, start, took, args| t.span(kind, Mode::LosslessK0, request, 0, t0 + ms(start), ms(took), args);
+    for request in [1, 2] {
+        t.trace_parent(request, CALLER);
+        span(SpanKind::Submitted, request, 0, 0, [200, 100, 0, 1]);
+    }
+    span(SpanKind::Finished, 1, 0, 5, [Ending::Cancelled as u64, 0, 0, 0]);
+    span(SpanKind::QueueWait, 2, 0, 2, [200, 0, 0, 0]);
+    span(SpanKind::PrefillChunk, 2, 2, 30, [0, 199, 0, 0]);
+    span(SpanKind::Finished, 2, 0, 400, [Ending::Cancelled as u64, 0, 0, 0]);
+    t.finish_request(RequestRecord { request: 2, finish: "cancelled", ..Default::default() });
+    x.finish(GRACE);
+    let s = c.spans();
+    assert_eq!(s.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["generate", "queue_wait", "prefill_chunk"]);
+    let ns = |k: &str| s[0][k].as_str().unwrap().parse::<u64>().unwrap();
+    assert_eq!(((ns("endTimeUnixNano") - ns("startTimeUnixNano")) / 1_000_000, attr(&s[0], "request")), (400, 2.into()));
+    assert_eq!(counts(&t), (3, 0, 0, 0));
 }
 
 /// A long answer keeps the steps that explain its time, and says how many it left out.

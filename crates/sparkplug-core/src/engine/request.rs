@@ -42,6 +42,8 @@ pub struct GenerateRequest {
     pub constraint: Option<Box<dyn Constraint>>,
     /// The caller's span, which the exported trace of this request continues (ADR-007).
     pub trace: Option<TraceContext>,
+    /// The client reads the answer while it is written. For the telemetry; the engine does nothing else with it.
+    pub stream: bool,
 }
 
 impl GenerateRequest {
@@ -58,6 +60,7 @@ impl GenerateRequest {
             ignore_eos: false,
             constraint: None,
             trace: None,
+            stream: false,
         }
     }
 }

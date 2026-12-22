@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use smallvec::SmallVec;
 
-use super::ring::{Span, SpanKind, StepShapeWord};
-use super::{CacheOutcome, DraftSource};
+use super::ring::{Span, SpanKind, StepShapeWord, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM};
+use super::{CacheOutcome, DraftSource, Ending};
 
 /// The caller's span a request belongs to, as the `traceparent` header of W3C Trace Context names
 /// it.
@@ -106,6 +106,24 @@ impl Span {
             }
             SpanKind::BatchStep => f.extend([("batch", Int(a[0])), ("graph_batch", Int(a[1])), ("k", Int(a[2]))]),
             SpanKind::TraceParent => {}
+            SpanKind::Submitted => {
+                let flag = |bit| Int((a[3] & bit != 0) as u64);
+                f.extend([
+                    ("prompt_tokens", Int(a[0])),
+                    ("max_new_tokens", Int(a[1])),
+                    ("k", Int(a[2])),
+                    ("stream", flag(SUBMITTED_STREAM)),
+                    ("constrained", flag(SUBMITTED_CONSTRAINED)),
+                    ("logprobs", flag(SUBMITTED_LOGPROBS)),
+                    ("ignore_eos", flag(SUBMITTED_IGNORE_EOS)),
+                ]);
+            }
+            SpanKind::Finished => f.extend([
+                ("finish", Name(Ending::from_code(a[0]).name())),
+                ("completion_tokens", Int(a[1])),
+                ("cached_tokens", Int(a[2])),
+                ("kv_bytes", Int(a[3])),
+            ]),
         }
         f
     }

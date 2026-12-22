@@ -1,16 +1,26 @@
-//! T-1…T-7: default-on telemetry at seam S1 (ADR-007): exact per-request records, cache outcome
-//! classes, sub-millisecond histograms, the JSONL flight recorder, and step time and acceptance by
-//! the shape of the step.
+//! T-1…T-11: default-on telemetry at seam S1 (ADR-007): exact per-request records, cache outcome
+//! classes, sub-millisecond histograms, the JSONL flight recorder, step time and acceptance by the
+//! shape of the step, the life of every request, and the totals that move while requests run.
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::Draft::{Right, Wrong};
 use common::*;
 use serde_json::Value;
-use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest};
-use sparkplug_core::telemetry::{CacheOutcome, DraftSource, FlightRecorder, Mode, Telemetry, MTP_POSITIONS};
+use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, Precapture};
+use sparkplug_core::ids::RecipeId;
+use sparkplug_core::telemetry::{
+    CacheOutcome, DraftSource, Ending, FlightRecorder, Mode, Span, SpanKind, Telemetry, MTP_POSITIONS, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS,
+    SUBMITTED_LOGPROBS, SUBMITTED_STREAM,
+};
+use sparkplug_core::testing::CallFilter;
+use sparkplug_core::weights::{TensorRole, WeightStore};
+use sparkplug_core::{Health, Rejected};
+use sparkplug_format::MemStore;
 
 fn finished(ev: &[Event]) -> sparkplug_core::engine::Timings {
     match ev.last() {
@@ -139,6 +149,8 @@ fn t5_telemetry_can_be_disabled() {
     assert!(!t.enabled());
     assert_eq!(t.itl.snapshot().count, 0);
     assert_eq!(t.ring.written(), 0);
+    let l = &t.live;
+    assert_eq!([&l.decode_tokens, &l.prefill_rows, &l.routes, &l.routed_rows, &l.kv_positions].map(|c| c.load(Ordering::Relaxed)), [0; 5]);
 }
 
 /// The steps of every shape add up to the series without labels: the same steps, the same time in
@@ -214,4 +226,183 @@ fn t7_steps_are_split_by_streams() {
     t.render_prometheus(&mut page);
     let line = format!("sparkplug_decode_step_by_shape_seconds_count{{streams=\"2\",k=\"0\",source=\"none\"}} {two}\n");
     assert!(page.contains(&line), "{page}");
+}
+
+/// The spans of every request in the ring, in order. Each begins with `submitted` and ends with `finished`,
+/// has one of either, and counts its time from the same moment in both.
+fn lives(t: &Telemetry) -> BTreeMap<u64, Vec<Span>> {
+    let (mut spans, mut of) = (vec![], BTreeMap::<u64, Vec<Span>>::new());
+    assert_eq!(t.ring.read_from(&mut 0, &mut spans), 0, "the ring holds them all");
+    spans.into_iter().filter(|s| s.kind != SpanKind::BatchStep).for_each(|s| of.entry(s.request).or_default().push(s));
+    for (id, life) in &of {
+        let at = |kind| life.iter().enumerate().filter(|(_, s)| s.kind == kind).map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!((at(SpanKind::Submitted), at(SpanKind::Finished)), (vec![0], vec![life.len() - 1]), "request {id}: {life:?}");
+        assert_eq!(life[0].start_us, life[life.len() - 1].start_us, "request {id}");
+    }
+    of
+}
+
+/// How a request ended, by its spans.
+fn ending(life: &[Span]) -> Ending {
+    Ending::from_code(life[life.len() - 1].args[0])
+}
+
+/// T-8: a request's first span says what it asks for and its last one how it ended, with the numbers of its
+/// record; whoever has the record finds them all in the ring.
+#[test]
+fn t8_a_request_begins_with_submitted_and_ends_with_finished() {
+    let r = rig();
+    let t = r.engine.telemetry();
+    let records = t.attach_exporter(16).unwrap();
+    let prompt = r.prompt("hello telemetry");
+    let ask = |n| GenerateRequest::greedy(prompt.clone(), n);
+    let requests = [
+        (GenerateRequest { stream: true, ..ask(6) }, 0, SUBMITTED_STREAM),
+        (GenerateRequest { k: Some(9), ..ask(7) }, r.engine.info().max_k, 0),
+        (GenerateRequest { logprobs: Some(1), ignore_eos: true, ..ask(8) }, 0, SUBMITTED_LOGPROBS | SUBMITTED_IGNORE_EOS),
+        (GenerateRequest { stream: true, ..under(&form(1, 2, HALF), ask(20)).0 }, 0, SUBMITTED_STREAM | SUBMITTED_CONSTRAINED),
+    ];
+    for (request, k, flags) in requests {
+        let asked = [prompt.len() as u64, request.max_new_tokens as u64, k as u64, flags];
+        r.run(request);
+        let record = records.recv_timeout(Duration::from_secs(20)).unwrap();
+        let life = &lives(t)[&record.request];
+        let (first, last) = (life[0], life[life.len() - 1]);
+        assert_eq!((first.args, first.dur_us), (asked, 0));
+        assert_eq!(last.args[1..], [record.completion_tokens as u64, record.cached_tokens as u64, record.kv_bytes], "{record:?}");
+        assert_eq!((ending(life).name(), last.slot, Mode::from_code(last.mode)), (record.finish, record.slot, record.mode));
+        assert!(last.dur_us >= record.ttft_us && record.ttft_us > 0, "from submit to end: {last:?}, {record:?}");
+        assert_eq!((life[1].kind, life[1].start_us), (SpanKind::QueueWait, first.start_us));
+    }
+    assert_eq!(ending(&lives(t)[&4]), Ending::Stop, "the form has an end");
+}
+
+/// T-9: requests that never ran have both spans too: refused by a full queue, cancelled in it, there when the
+/// engine stops and there when it fails.
+#[test]
+fn t9_a_request_that_never_ran_has_a_beginning_and_an_end() {
+    let paused = |bang: &Arc<AtomicBool>| {
+        let hold = Arc::new(AtomicBool::new(true));
+        let r = rig_with(RigOptions {
+            queue_capacity: 2,
+            pause_on: Some(armed(&hold, decode_start())),
+            fail_on: Some(armed(bang, decode_start())),
+            ..Default::default()
+        });
+        let running = r.engine.submit(fixed(&long_prompt(&r, 20), 5)).unwrap();
+        r.gate.wait_paused();
+        hold.store(false, Ordering::SeqCst);
+        (r, running)
+    };
+    let bang = Arc::new(AtomicBool::new(false));
+    let endings = |r: &Rig| lives(r.engine.telemetry()).values().map(|life| (ending(life), life.len() == 2)).collect::<Vec<_>>();
+    let ask = |r: &Rig, n| r.engine.submit(fixed(&long_prompt(r, n), 5));
+
+    let (r, running) = paused(&bang);
+    let (left, stays) = (ask(&r, 30).unwrap(), ask(&r, 40).unwrap());
+    assert_eq!(ask(&r, 50).err(), Some(Rejected::QueueFull));
+    left.cancel();
+    r.gate.release();
+    for g in [running, left, stays] {
+        g.collect_blocking();
+    }
+    assert_eq!(endings(&r), [(Ending::Length, false), (Ending::Cancelled, true), (Ending::Length, false), (Ending::Rejected, true)]);
+    let rejected = &lives(r.engine.telemetry())[&4];
+    assert_eq!((rejected[0].args, rejected[1].args), ([50, 5, 0, SUBMITTED_IGNORE_EOS], [Ending::Rejected as u64, 0, 0, 0]));
+
+    let (r, running) = paused(&bang);
+    let waiting = ask(&r, 30).unwrap();
+    std::thread::scope(|s| {
+        let stopped = s.spawn(|| r.engine.drain(Duration::from_secs(20)));
+        waiting.collect_blocking();
+        r.gate.release();
+        stopped.join().unwrap().unwrap();
+    });
+    running.collect_blocking();
+    assert_eq!(endings(&r), [(Ending::Length, false), (Ending::Cancelled, true)]);
+
+    let (r, running) = paused(&bang);
+    let waiting = ask(&r, 30).unwrap();
+    bang.store(true, Ordering::SeqCst);
+    r.gate.release();
+    for g in [running, waiting] {
+        g.collect_blocking();
+    }
+    assert_eq!((endings(&r), r.engine.health()), (vec![(Ending::Failed, false), (Ending::Failed, true)], Health::Failed));
+    assert_eq!(r.engine.telemetry().live.kv_positions.load(Ordering::Relaxed), 0, "nobody holds anything any more");
+}
+
+/// T-11: the positions held follow the requests that run: the prompt but for its last token, and one more
+/// with every token.
+#[test]
+fn t11_the_positions_held_follow_the_requests() {
+    let (mut step, mut steps) = (decode_start(), 0);
+    let fifth: CallFilter = Box::new(move |c| {
+        steps += step(c) as u32;
+        step(c) && steps == 5
+    });
+    let r = rig_with(RigOptions { pause_on: Some(fifth), precapture: Precapture::None, ..Default::default() });
+    let held = &r.engine.telemetry().live.kv_positions;
+    let g = r.engine.submit(fixed(&long_prompt(&r, 20), 9)).unwrap();
+    r.gate.wait_paused();
+    assert_eq!(held.load(Ordering::Relaxed), 19 + 4);
+    r.gate.release();
+    g.collect_blocking();
+}
+
+/// T-10: the totals that move with every step are those of the records once nothing runs, whatever the
+/// requests did: stopped, cancelled half way, ended where their constraint allows nothing.
+#[test]
+fn t10_the_live_totals_are_those_of_the_records() {
+    for default_k in [0, 2] {
+        let r = rig_with(RigOptions { slots: 3, default_k, max_prefill_rows: 64, queue_capacity: 32, ..Default::default() });
+        let (t, live) = (r.engine.telemetry(), &r.engine.telemetry().live);
+        let records = t.attach_exporter(64).unwrap();
+        // Nothing may follow the fifth token.
+        let dead_end: Rule = Arc::new(|text| Next::of(|t| text.len() < 5 && t >= 16));
+        let mut running = vec![];
+        for i in 0..4 {
+            running.push(r.engine.submit(fixed(&long_prompt(&r, 20 + 70 * i), 30)).unwrap());
+            running.push(r.engine.submit(under(&dead_end, GenerateRequest::greedy(long_prompt(&r, 33 + i), 30)).0).unwrap());
+            let mut leaves = r.engine.submit(fixed(&long_prompt(&r, 90 + i), 500)).unwrap();
+            running.push(r.engine.submit(GenerateRequest { logprobs: Some(1), ..fixed(&long_prompt(&r, 45 + i), 9) }).unwrap());
+            while !matches!(leaves.next_blocking(), Some(Event::Tokens { .. })) {}
+            leaves.cancel();
+            running.push(leaves);
+        }
+        let n = running.len();
+        running.into_iter().for_each(|g| drop(g.collect_blocking()));
+        let records: Vec<_> = (0..n).map(|_| records.recv_timeout(Duration::from_secs(20)).unwrap()).collect();
+        assert_eq!(records.iter().filter(|r| r.finish == "failed" && r.completion_tokens == 5).count(), 4, "{records:?}");
+        assert_eq!(records.iter().filter(|r| r.finish == "cancelled" && r.completion_tokens > 0).count(), 4);
+        let of = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+        let tokens = records.iter().map(|r| r.completion_tokens as u64).sum::<u64>();
+        assert_eq!((of(&live.decode_tokens), r.engine.stats().generated_tokens), (tokens, tokens), "K = {default_k}");
+        assert_eq!(of(&live.prefill_rows), records.iter().flat_map(|r| &r.prefill_chunks).map(|c| c.rows as u64).sum::<u64>());
+        // The last round may still be writing down that nobody holds a slot.
+        let t0 = std::time::Instant::now();
+        while of(&live.kv_positions) > 0 {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{} positions held by nobody", of(&live.kv_positions));
+            std::thread::yield_now();
+        }
+        // Every row of a step goes through each router of the trunk, and the fixture's prune nothing.
+        let store = MemStore::from_bytes(artifact(RecipeId::W25_INT4_MXFP8)).unwrap();
+        let drafter = store.tensors().iter().find(|d| d.role() == Some(TensorRole::MtpDraftHead)).unwrap().layer;
+        let blocks = store.tensors().iter().filter(|d| d.role() == Some(TensorRole::MoeGate) && d.layer != drafter).count() as u64;
+        let rows = of(&live.routed_rows);
+        // At K = 0 a row for each token, and one for each text that could not go on.
+        let least = (tokens + 4) * blocks;
+        assert!(if default_k == 0 { rows == least } else { rows > least && rows % blocks == 0 }, "{rows} rows for {tokens} tokens, {blocks} blocks");
+        assert_eq!(of(&live.routes), rows * sparkplug_format::fixture::TOP_K as u64);
+        let mut page = String::new();
+        t.render_prometheus(&mut page);
+        for (name, c) in [
+            ("decode_tokens_total", &live.decode_tokens),
+            ("prefill_rows_total", &live.prefill_rows),
+            ("router_routes_total", &live.routes),
+            ("router_rows_total", &live.routed_rows),
+        ] {
+            assert!(page.contains(&format!("\nsparkplug_{name} {}\n", of(c))), "{name} in\n{page}");
+        }
+    }
 }

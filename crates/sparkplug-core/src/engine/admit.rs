@@ -18,7 +18,7 @@ use crate::engine::fifo::Queued;
 use crate::ids::{Position, TokenId};
 use crate::sampler::{GraphSampler, HostSampler, Sampler};
 use crate::state::{CachePolicy, CheckpointKind};
-use crate::telemetry::{CacheOutcome, ChunkRecord, SpanKind};
+use crate::telemetry::{CacheOutcome, ChunkRecord, LiveCounters, SpanKind};
 
 /// A request admitted before another, whose prompt begins as the other's does.
 #[derive(Debug, Clone, Copy)]
@@ -296,6 +296,7 @@ impl Runner {
         a.tr.chunks.push(ChunkRecord { start, rows: len, dur_us: us });
         if sh.tel.enabled() {
             sh.tel.prefill_chunk.observe(us);
+            LiveCounters::add(&sh.tel.live.prefill_rows, len as u64);
         }
         sh.tel.span(SpanKind::PrefillChunk, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [start, len as u64, i as u64, 0]);
         if a.prefill_left() == 0 {

@@ -8,6 +8,7 @@
 mod gaps;
 mod hist;
 mod jsonl;
+mod live;
 mod meminfo;
 mod ring;
 mod shape;
@@ -22,8 +23,9 @@ use std::time::{Duration, Instant};
 pub use gaps::GapTracker;
 pub use hist::{us_to_secs, HistSnapshot, Histogram, Quantiles, BATCH_BUCKETS, LATENCY_BUCKETS_US, STEP_BUCKETS_US};
 pub use jsonl::FlightRecorder;
+pub use live::LiveCounters;
 pub use meminfo::{MemInfo, ProcessMemory};
-pub use ring::{Span, SpanKind, SpanRing, StepShapeWord};
+pub use ring::{Span, SpanKind, SpanRing, StepShapeWord, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM};
 use shape::ShapeTable;
 pub use shape::{DraftSource, ShapeSteps};
 pub use trace::{Field, TraceContext, TraceExport};
@@ -111,6 +113,64 @@ impl CacheOutcome {
 
     fn from_code(c: u64) -> CacheOutcome {
         CacheOutcome::ALL.get(c as usize).copied().unwrap_or_default()
+    }
+}
+
+/// How a request ended, one that never ran included ([`SpanKind::Finished`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[repr(u8)]
+pub enum Ending {
+    /// A stop token.
+    Stop = 0,
+    /// `max_new_tokens`, or the end of the context.
+    Length = 1,
+    /// Its client left, or the engine stopped.
+    Cancelled = 2,
+    #[default]
+    Failed = 3,
+    /// Not taken: the queue was full, or the engine had begun to stop.
+    Rejected = 4,
+}
+
+impl Ending {
+    pub const ALL: [Ending; 5] = [Ending::Stop, Ending::Length, Ending::Cancelled, Ending::Failed, Ending::Rejected];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Ending::Stop => "stop",
+            Ending::Length => "length",
+            Ending::Cancelled => "cancelled",
+            Ending::Failed => "failed",
+            Ending::Rejected => "rejected",
+        }
+    }
+
+    pub fn from_code(c: u64) -> Ending {
+        Ending::ALL.get(c as usize).copied().unwrap_or_default()
+    }
+}
+
+/// Where a thread was that panicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PanicSite {
+    /// The engine's thread. The engine counts these itself.
+    Engine = 0,
+    /// A handler of the HTTP server.
+    Http = 1,
+    /// Any other thread.
+    Background = 2,
+}
+
+impl PanicSite {
+    pub const ALL: [PanicSite; 3] = [PanicSite::Engine, PanicSite::Http, PanicSite::Background];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PanicSite::Engine => "engine",
+            PanicSite::Http => "http",
+            PanicSite::Background => "background",
+        }
     }
 }
 
@@ -320,6 +380,8 @@ pub struct Telemetry {
     /// The engine's runtime profile; `None` for telemetry that belongs to no engine.
     runtime_profile: Option<ProfileResolution>,
     pub ring: SpanRing,
+    /// Totals that move with every step; the engine's thread writes them, if telemetry is enabled.
+    pub live: LiveCounters,
     pub queue_wait: Histogram,
     pub restore: Histogram,
     pub prefill_chunk: Histogram,
@@ -354,6 +416,7 @@ pub struct Telemetry {
     /// The trace exporter's records. Bounded: a full channel drops the record.
     trace_records: OnceLock<SyncSender<RequestRecord>>,
     records_dropped: AtomicU64,
+    panics: [AtomicU64; 3],
     pub trace_export: TraceExport,
     /// Gauges the embedding binary sets at start-up (cold-start stages, weight bytes by tier).
     startup: Mutex<Vec<StartupGauge>>,
@@ -399,6 +462,7 @@ impl Telemetry {
             enabled: cfg.enabled,
             runtime_profile: None,
             ring: SpanRing::new(if cfg.enabled { cfg.ring_capacity } else { 2 }),
+            live: LiveCounters::default(),
             queue_wait: lat(),
             restore: lat(),
             prefill_chunk: lat(),
@@ -429,6 +493,7 @@ impl Telemetry {
             records: OnceLock::new(),
             trace_records: OnceLock::new(),
             records_dropped: AtomicU64::new(0),
+            panics: Default::default(),
             trace_export: TraceExport::default(),
             startup: Mutex::new(Vec::new()),
             sources: Sources::default(),
@@ -701,6 +766,15 @@ impl Telemetry {
     pub fn records_dropped(&self) -> u64 {
         self.records_dropped.load(Relaxed)
     }
+
+    /// A thread panicked. Counted whether or not telemetry is enabled. The engine reports its own; whoever
+    /// installs a panic hook reports the others.
+    pub fn panicked(&self, at: PanicSite) {
+        self.panics[at as usize].fetch_add(1, Relaxed);
+    }
+    pub fn panics(&self, at: PanicSite) -> u64 {
+        self.panics[at as usize].load(Relaxed)
+    }
     /// Steps (and first tokens) whose tokens came from the screened head, or from the full head.
     pub fn head_steps(&self, screened: bool) -> u64 {
         self.head_steps[!screened as usize].load(Relaxed)
@@ -817,6 +891,12 @@ impl Telemetry {
             "Steps by where their tokens were sampled.",
             &[("{site=\"graph\"}".into(), self.sampler_steps(false)), ("{site=\"host\"}".into(), self.sampler_steps(true))],
         );
+        let one = |c: &AtomicU64| [(String::new(), c.load(Relaxed))];
+        counter(out, "decode_tokens_total", "Tokens emitted, counted step by step.", &one(&self.live.decode_tokens));
+        counter(out, "prefill_rows_total", "Rows of the prefill passes.", &one(&self.live.prefill_rows));
+        counter(out, "router_routes_total", "Routes the trunk's routers kept in decode steps.", &one(&self.live.routes));
+        counter(out, "router_rows_total", "Rows of the decode steps × MoE blocks of the trunk.", &one(&self.live.routed_rows));
+        counter(out, "panics_total", "Panics by where they happened.", &PanicSite::ALL.map(|p| (format!("{{where=\"{}\"}}", p.name()), self.panics(p))));
         let g = self.state();
         gauge(
             out,
@@ -1029,6 +1109,36 @@ mod tests {
             span_json(&s),
             "{\"type\":\"span\",\"kind\":\"decode_step\",\"t_us\":100,\"dur_us\":9,\"request\":3,\"slot\":1,\"mode\":\"lossless_k0\",\"position\":42,\"batch\":2,\"graph_batch\":2,\"k\":0,\"rows\":1,\"n_emit\":1,\"n_acc\":0,\"candidates\":0,\"source\":\"none\"}"
         );
+    }
+
+    #[test]
+    fn the_first_and_the_last_span_of_a_request_are_json() {
+        let span = |kind, dur_us, args| span_json(&Span { kind, mode: 0, slot: 0, request: 3, start_us: 100, dur_us, args });
+        assert_eq!(
+            span(SpanKind::Submitted, 0, [900, 256, 2, SUBMITTED_STREAM | SUBMITTED_LOGPROBS]),
+            "{\"type\":\"span\",\"kind\":\"submitted\",\"t_us\":100,\"dur_us\":0,\"request\":3,\"slot\":0,\"mode\":\"lossless_k0\",\"prompt_tokens\":900,\"max_new_tokens\":256,\"k\":2,\"stream\":1,\"constrained\":0,\"logprobs\":1,\"ignore_eos\":0}"
+        );
+        assert_eq!(
+            span(SpanKind::Finished, 9, [Ending::Rejected as u64, 0, 0, 0]),
+            "{\"type\":\"span\",\"kind\":\"finished\",\"t_us\":100,\"dur_us\":9,\"request\":3,\"slot\":0,\"mode\":\"lossless_k0\",\"finish\":\"rejected\",\"completion_tokens\":0,\"cached_tokens\":0,\"kv_bytes\":0}"
+        );
+        for (code, e) in Ending::ALL.into_iter().enumerate() {
+            assert_eq!((e as usize, Ending::from_code(code as u64)), (code, e));
+        }
+        assert_eq!(Ending::from_code(99), Ending::Failed, "an ending of a later version");
+    }
+
+    /// Panics are counted with telemetry off as well, and every place has its line from the start.
+    #[test]
+    fn panics_are_counted_by_where_they_happen() {
+        let t = Telemetry::new(TelemetryConfig { enabled: false, ..Default::default() });
+        t.panicked(PanicSite::Http);
+        t.panicked(PanicSite::Http);
+        t.panicked(PanicSite::Engine);
+        assert_eq!(PanicSite::ALL.map(|p| t.panics(p)), [1, 2, 0]);
+        let mut s = String::new();
+        t.render_prometheus(&mut s);
+        assert!(s.contains("# TYPE sparkplug_panics_total counter\nsparkplug_panics_total{where=\"engine\"} 1\nsparkplug_panics_total{where=\"http\"} 2\nsparkplug_panics_total{where=\"background\"} 0\n"), "{s}");
     }
 
     #[test]

@@ -118,8 +118,13 @@ fn a_trace_says_what_the_flight_record_says() {
                 assert_eq!(attr(s, name).as_f64().map_or(attr(s, name), Value::from), recorded.as_f64().map_or(recorded.clone(), Value::from), "{name}");
             }
         }
-        // The spans, by name and in order: the same number, times and fields.
-        let recorded: Vec<&Value> = lines.iter().filter(|l| l["type"] == "span" && l["request"] == r["request"] && l["kind"] != "batch_step").collect();
+        // The spans, by name and in order: the same number, times and fields. The first and the last one
+        // are the root's: when the request came and when it ended.
+        let mut recorded: Vec<&Value> = lines.iter().filter(|l| l["type"] == "span" && l["request"] == r["request"]).collect();
+        let (first, last) = (recorded.remove(0), recorded.pop().unwrap());
+        assert_eq!((&first["kind"], &last["kind"]), (&"submitted".into(), &"finished".into()));
+        assert_eq!((&first["t_us"], &last["t_us"]), (&submitted(&lines, r).into(), &submitted(&lines, r).into()));
+        assert_eq!(us(root, "endTimeUnixNano") - us(root, "startTimeUnixNano"), last["dur_us"].as_u64().unwrap());
         let exported: Vec<&&Value> = trace.iter().filter(|s| s["name"] != "generate" && s["name"] != "decode").collect();
         assert_eq!(exported.len(), recorded.len());
         for (x, l) in exported.iter().zip(recorded) {

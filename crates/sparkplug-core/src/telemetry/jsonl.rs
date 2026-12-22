@@ -1,6 +1,9 @@
 //! The structured JSONL flight recorder (`--trace-out FILE`, ADR-007): a reader thread drains the
 //! span ring and the request-record channel every few milliseconds and appends one JSON object
 //! per line. The engine thread never formats, writes or waits.
+//!
+//! A reader ignores what it does not know, a line's `type` as well as a span's `kind` or field: later
+//! versions add some, and the header's `version` stays.
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;

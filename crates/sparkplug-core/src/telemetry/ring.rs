@@ -24,7 +24,22 @@ pub enum SpanKind {
     /// The caller's trace context of a request: a note, not a span of time. `args`: trace id (high
     /// and low half), span id, 1 when the caller samples.
     TraceParent = 6,
+    /// A request has come in: a note as well, before any span of the request's work. `args`: prompt tokens,
+    /// `max_new_tokens`, K, flags ([`SUBMITTED_STREAM`] and its neighbours).
+    Submitted = 7,
+    /// A request is over, whether it ran or not: from submit to end, and the last span it has. `args`:
+    /// `Ending` code, completion tokens, cached tokens, KV bytes held.
+    Finished = 8,
 }
+
+/// Flags of a [`SpanKind::Submitted`]: the client reads the answer while it is written.
+pub const SUBMITTED_STREAM: u64 = 1;
+/// The request has a constraint on its output.
+pub const SUBMITTED_CONSTRAINED: u64 = 2;
+/// It asks for logprobs.
+pub const SUBMITTED_LOGPROBS: u64 = 4;
+/// It does not stop at the architecture's EOS.
+pub const SUBMITTED_IGNORE_EOS: u64 = 8;
 
 impl SpanKind {
     pub fn name(self) -> &'static str {
@@ -36,11 +51,13 @@ impl SpanKind {
             SpanKind::DecodeStep => "decode_step",
             SpanKind::BatchStep => "batch_step",
             SpanKind::TraceParent => "trace_parent",
+            SpanKind::Submitted => "submitted",
+            SpanKind::Finished => "finished",
         }
     }
     fn from_code(c: u8) -> Option<SpanKind> {
         use SpanKind::*;
-        [QueueWait, Restore, PrefillChunk, FirstToken, DecodeStep, BatchStep, TraceParent].get(c as usize).copied()
+        [QueueWait, Restore, PrefillChunk, FirstToken, DecodeStep, BatchStep, TraceParent, Submitted, Finished].get(c as usize).copied()
     }
 }
 
@@ -197,6 +214,18 @@ mod tests {
         assert_eq!(cur, 5);
         assert_eq!(r.read_from(&mut cur, &mut out), 0);
         assert_eq!(out.len(), 5, "nothing new");
+    }
+
+    #[test]
+    fn every_kind_survives_the_ring() {
+        let r = SpanRing::new(16);
+        let kinds: Vec<SpanKind> = (0..=u8::MAX).filter_map(SpanKind::from_code).collect();
+        kinds.iter().for_each(|&kind| r.push(&Span { kind, ..span(1) }));
+        let mut out = vec![];
+        r.read_from(&mut 0, &mut out);
+        assert_eq!(out.iter().map(|s| s.kind).collect::<Vec<_>>(), kinds);
+        assert_eq!(kinds.iter().map(|&k| k as usize).collect::<Vec<_>>(), (0..kinds.len()).collect::<Vec<_>>(), "a kind is its code");
+        assert_eq!((kinds.len(), kinds[7].name(), kinds[8].name()), (9, "submitted", "finished"));
     }
 
     #[test]

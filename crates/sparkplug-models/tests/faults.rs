@@ -13,6 +13,7 @@ use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::KernelCall;
 use sparkplug_core::engine::{emitted_tokens, DoneReason, Event, GenerateRequest, Generation, HeadConfig, HostDrafter, RequestState};
 use sparkplug_core::ids::TokenId;
+use sparkplug_core::telemetry::PanicSite;
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{EngineError, Health, Rejected, StatePool};
 use sparkplug_format::fixture::dense::Variant;
@@ -85,7 +86,7 @@ fn a_panic_on_the_engine_thread_fails_every_request_and_the_engine() {
             let log = r.engine.request_log(id);
             assert_eq!(log.last(), Some(&RequestState::Done(DoneReason::Failed)), "{log:?}");
         }
-        assert_eq!(r.engine.stats().admitted, 2);
+        assert_eq!((r.engine.stats().admitted, r.engine.telemetry().panics(PanicSite::Engine)), (2, 1));
         assert_failed_for_good(&r, 3);
     }
 }
@@ -155,6 +156,7 @@ fn a_device_fault_fails_every_request_and_stays() {
         assert!(matches!(ev.last(), Some(Event::Failed(EngineError::Device(m))) if m.contains("injected fault")), "{ev:?}");
     }
     assert_failed_for_good(&r, 3);
+    assert_eq!(r.engine.telemetry().panics(PanicSite::Engine), 0, "an error is no panic");
     assert!(r.pool.history(0).is_empty() && r.pool.history(1).is_empty());
 }
 

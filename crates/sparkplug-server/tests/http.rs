@@ -744,16 +744,20 @@ async fn metrics_expose_the_series_of_the_contract() {
         ("prefix_cache_recomputed_tokens_total", "counter"),
         ("tool_call_invalid_json_total", "counter"),
         ("device_errors_total", "counter"),
+        ("decode_tokens_total", "counter"),
+        ("prefill_rows_total", "counter"),
+        ("router_routes_total", "counter"),
+        ("router_rows_total", "counter"),
+        ("panics_total", "counter"),
     ];
     for (name, kind) in present {
         assert!(body.contains(&format!("# TYPE sparkplug_{name} {kind}\n")), "missing {name} ({kind}) in\n{body}");
         assert_eq!(body.matches(&format!("# TYPE sparkplug_{name} ")).count(), 1, "{name} is declared once");
         assert!(body.contains(&format!("# HELP sparkplug_{name} ")), "{name} has no HELP");
     }
-    // Owed by other work (the router counters of the CUDA path), or set by the binary that
-    // embeds the server (the cold-start timeline and the weight bytes of `sparkplug serve`): not
-    // faked here.
-    for name in ["cold_start_seconds", "weights_bytes", "router_routes_total", "router_rows_total"] {
+    // Set by the binary that embeds the server (the cold-start timeline and the weight bytes of
+    // `sparkplug serve`): not faked here.
+    for name in ["cold_start_seconds", "weights_bytes"] {
         assert!(!body.contains(&format!("sparkplug_{name}")), "{name} appeared: move it to the list above");
     }
     assert!(!body.contains("sparkplug_memory_plan_bytes"), "the plan is made by `sparkplug serve` too");
@@ -795,6 +799,10 @@ async fn metrics_expose_the_series_of_the_contract() {
         "sparkplug_itl_seconds_bucket{le=\"0.0005\"} ",
         "sparkplug_decode_step_seconds_bucket{le=\"0.0001\"} ",
         "sparkplug_device_errors_total 0\n",
+        "sparkplug_decode_tokens_total 16\n",
+        "sparkplug_panics_total{where=\"engine\"} 0\n",
+        "sparkplug_panics_total{where=\"http\"} 0\n",
+        "sparkplug_panics_total{where=\"background\"} 0\n",
     ] {
         assert!(body.contains(line), "missing {line:?} in\n{body}");
     }

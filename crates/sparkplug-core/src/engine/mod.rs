@@ -43,7 +43,7 @@ use crate::error::{EngineError, Rejected};
 use crate::ids::{ArchId, RecipeId, RequestId};
 use crate::profile::{ProfileError, ProfileEvidence, ProfileResolution, RuntimeProfile};
 use crate::state::StatePool;
-use crate::telemetry::{Telemetry, TelemetryConfig};
+use crate::telemetry::{Ending, Mode, SpanKind, Telemetry, TelemetryConfig, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM};
 use crate::weights::{TensorDesc, WeightStore};
 use fifo::{Fifo, Queued};
 
@@ -291,10 +291,12 @@ pub(crate) struct Shared {
     pub deadline: Mutex<Option<Instant>>,
     pub stopping: AtomicBool,
     pub tel: Arc<Telemetry>,
+    /// The mode of a request that has not run a step.
+    pub unrun: Mode,
 }
 
 impl Shared {
-    fn new(slots: usize, queue_capacity: usize, tel: Telemetry) -> Shared {
+    fn new(slots: usize, queue_capacity: usize, tel: Telemetry, lossy: bool) -> Shared {
         Shared {
             fifo: Fifo::new(slots, queue_capacity),
             health: AtomicU8::new(Health::Starting.code()),
@@ -306,6 +308,7 @@ impl Shared {
             deadline: Mutex::new(None),
             stopping: AtomicBool::new(false),
             tel: Arc::new(tel),
+            unrun: Mode::of(0, lossy),
         }
     }
     pub fn health(&self) -> Health {
@@ -350,6 +353,12 @@ impl Shared {
     }
     pub fn stat(&self, f: impl FnOnce(&mut EngineStats)) {
         f(&mut locked(&self.stats));
+    }
+    /// The last span of a request, before its record and before its client hears of the end. `held`:
+    /// completion tokens, cached tokens, KV bytes.
+    pub fn finished(&self, q: &Queued, mode: Mode, slot: u32, ending: Ending, held: [u64; 3]) {
+        let [tokens, cached, kv_bytes] = held;
+        self.tel.span(SpanKind::Finished, mode, q.id.0, slot, q.enqueued, q.enqueued.elapsed(), [ending as u64, tokens, cached, kv_bytes]);
     }
 }
 
@@ -410,7 +419,8 @@ impl Engine {
             runtime_profile,
         };
         let slots = cfg.max_concurrency.min(parts.pool.stats().slots).max(1) as usize;
-        let shared = Arc::new(Shared::new(slots, cfg.queue_capacity, Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile)));
+        let tel = Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile);
+        let shared = Arc::new(Shared::new(slots, cfg.queue_capacity, tel, cfg.is_lossy()));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let sh = shared.clone();
         let c = cfg.clone();
@@ -464,6 +474,7 @@ impl Engine {
             if let Some(caller) = q.req.trace {
                 self.shared.tel.trace_parent(q.id.0, caller);
             }
+            self.note_submitted(q);
             self.shared.transition(q.id, RequestState::Queued);
         };
         match self.shared.fifo.push(q, accepted) {
@@ -474,13 +485,33 @@ impl Engine {
                 Ok(Generation { id, events: rx, cancel })
             }
             Err(e) => {
-                let (r, _) = *e;
+                let (r, q) = *e;
+                self.note_submitted(&q);
+                self.shared.finished(&q, self.shared.unrun, 0, Ending::Rejected, [0; 3]);
                 if r == Rejected::QueueFull {
                     self.shared.stat(|s| s.rejected_queue_full += 1);
                 }
                 Err(r)
             }
         }
+    }
+
+    /// The first span of a request: before the engine can see it, so that it comes before all others.
+    fn note_submitted(&self, q: &Queued) {
+        let (tel, r) = (&self.shared.tel, &q.req);
+        if !tel.enabled() {
+            return;
+        }
+        let flags = [
+            (r.stream, SUBMITTED_STREAM),
+            (r.constraint.is_some(), SUBMITTED_CONSTRAINED),
+            (r.logprobs.is_some(), SUBMITTED_LOGPROBS),
+            (r.ignore_eos, SUBMITTED_IGNORE_EOS),
+        ];
+        let flags = flags.iter().filter(|(set, _)| *set).map(|(_, bit)| bit).sum();
+        let k = self.info.effective_k(r.k.unwrap_or(self.cfg.default_k));
+        let args = [r.prompt.len() as u64, r.max_new_tokens as u64, k as u64, flags];
+        tel.span(SpanKind::Submitted, self.shared.unrun, q.id.0, 0, q.enqueued, Duration::ZERO, args);
     }
 
     pub fn info(&self) -> &ModelInfo {
@@ -563,6 +594,7 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telemetry::PanicSite;
 
     #[test]
     fn defaults_are_lossless_multi_slot_with_telemetry_on() {
@@ -591,7 +623,7 @@ mod tests {
     }
 
     fn shared() -> Arc<Shared> {
-        Arc::new(Shared::new(1, 2, Telemetry::new(TelemetryConfig::default())))
+        Arc::new(Shared::new(1, 2, Telemetry::new(TelemetryConfig::default()), false))
     }
 
     fn fault(m: &str) -> EngineError {
@@ -643,7 +675,7 @@ mod tests {
             panic!("injected");
         });
         assert!(panicked.join().is_err());
-        assert_eq!(sh.health(), Health::Failed);
+        assert_eq!((sh.health(), sh.tel.panics(PanicSite::Engine)), (Health::Failed, 1));
     }
 
     #[test]
