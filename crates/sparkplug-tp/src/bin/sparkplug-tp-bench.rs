@@ -39,8 +39,9 @@ usage: sparkplug-tp-bench [devinfo] [--listen ADDR | --connect ADDR] [--transpor
 Without --listen or --connect, rank 1 is this program started again on 127.0.0.1.
 Sizes are payload bytes, multiples of 4. Defaults: both patterns; 4, 1536, 9216, 36864, 40448,
 147456, 1048576 and 4194304 bytes (ADR-009's exchanges, then rates); 20,000 iterations up to
-64 KiB and about 2 GB of payload per case above; a tenth of that to warm up; the receive thread
-polls (spin) and a wait spins for as long as it lasts.";
+64 KiB and about 2 GB of payload per case above; a tenth of that to warm up, at most 100,000; the
+receive thread polls (spin) and a wait spins for as long as it lasts. Memory does not grow with
+--iters: gate G-T0's 10^9 checked exchanges are --pattern pingpong --iters 500000000.";
 
     /// ADR-009's exchanges at c1 — a flag's worth, the head's candidates, the latent sum, a mixer or MLP
     /// update (G-T1), a draft step's exchanges together — and an update at c4, K = 2; then two sizes
@@ -181,7 +182,7 @@ polls (spin) and a wait spins for as long as it lasts.";
         for &pattern in &args.patterns {
             for &bytes in &args.sizes {
                 let iters = args.iters.unwrap_or_else(|| bench::default_iters(bytes));
-                cases.push(Case { pattern, values: bytes / 4, warmup: args.warmup.unwrap_or((iters / 10).max(10)), iters });
+                cases.push(Case { pattern, values: bytes / 4, warmup: args.warmup.unwrap_or((iters / 10).clamp(10, 100_000)), iters });
             }
         }
         cases
@@ -240,7 +241,7 @@ polls (spin) and a wait spins for as long as it lasts.";
         println!("load average at start: {} ({cpus} CPUs)", load.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
         println!("every exchange is checked bit for bit; µs per exchange (pingpong: half the round trip); Gb/s: payload of one direction at p50\n");
         println!(
-            "{:<10} {:>9} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8}",
+            "{:<10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8}",
             "pattern", "bytes", "iters", "min", "p50", "p90", "p99", "p99.9", "max", "mean", "Gb/s"
         );
     }
@@ -268,7 +269,7 @@ polls (spin) and a wait spins for as long as it lasts.";
             );
         } else if !args.quiet {
             println!(
-                "{:<10} {:>9} {:>7} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>8.2}",
+                "{:<10} {:>9} {:>9} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>8.2}",
                 case.pattern.name(),
                 case.bytes(),
                 s.samples,

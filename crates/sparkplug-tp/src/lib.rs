@@ -33,6 +33,8 @@
 //!   the manner of `ibv_devinfo`.
 //! - [`bench`](mod@bench): ping-pong and all-reduce timing over any [`Transport`], every exchange checked;
 //!   the `sparkplug-tp-bench` binary runs it between two processes.
+//! - [`histogram`]: the distribution of any number of samples in 114 KiB, with exact counts and
+//!   percentiles within 0.39%, for the 10⁹ exchanges of gate G-T0.
 //!
 //! What these found is in `docs/V2_TP2_NOTES.md` and `docs/V2_RDMA_TRANSPORT.md`;
 //! `examples/tp2_report.rs` prints the figures of the first.
@@ -40,6 +42,7 @@ pub mod allreduce;
 pub mod bench;
 pub mod collective;
 pub mod dl;
+pub mod histogram;
 pub mod overlap;
 pub mod projection;
 pub mod provider;
@@ -55,6 +58,7 @@ pub mod verbs;
 
 pub use allreduce::{all_reduce, Algorithm};
 pub use collective::{Collectives, Op};
+pub use histogram::Histogram;
 #[cfg(target_os = "linux")]
 pub use tcp::{RecvMode, TcpOptions, TcpTransport};
 pub use transport::{Fabric, Link, Loopback, MockEndpoint, Transport};

@@ -46,12 +46,13 @@ engine depends on it.
 | `src/tcp/mod.rs` | `TcpTransport`, `TcpOptions`, `RecvMode`, `pin_current_thread`: connection set-up, receive threads, waits, faults |
 | `src/tcp/wire.rs` | the hello and the frame header, byte by byte; `digest_of` |
 | `src/tcp/mailbox.rs` | the receive mailbox: two slots and a reader count per (source rank, channel) |
-| `src/tcp/tests.rs` | 19 tests over 127.0.0.1 inside one process (plus 7 in `wire` and `mailbox`) |
-| `tests/tcp_two_process.rs` | 6 tests in which each rank is its own process |
+| `src/tcp/tests.rs` | 23 tests over 127.0.0.1 inside one process (plus 7 in `wire` and `mailbox`) |
+| `tests/tcp_two_process.rs` | 7 tests in which each rank is its own process |
 | `src/verbs/ffi.rs` (feature `rdma`) | mirrors of 19 structs and unions of rdma-core 50.0's `verbs.h`, the function types, `post_send` and `poll_cq` through the context's function table, `layout()` |
 | `src/verbs/mod.rs` (feature `rdma`) | `Verbs`: 18 functions resolved by name; `discover()`: PCIe functions, verbs devices, ports, GIDs |
 | `tests/verbs_layout.rs` (feature `rdma`) | 159 `_Static_assert`s against the installed header, and a check that a wrong number fails |
 | `src/bench.rs` | `Case`, `Pattern`, `run`, `Summary`: the measurement, over any `Transport` |
+| `src/histogram.rs` | `Histogram`: the samples of a run of any length in 114 KiB |
 | `src/bin/sparkplug-tp-bench.rs` | the binary: one command for two processes, or `--listen` / `--connect` for two machines |
 | `tests/bench_binary.rs` | 8 tests of the binary as a user runs it |
 
@@ -281,7 +282,18 @@ add`) and was not attempted.
 - **All-reduce.** Both ranks call `Collectives::all_reduce` at one double-buffered exchange point (the loop of
   G-T1) with values that change every iteration, and check `p0 + p1` bit for bit. A sample is one call on
   the rank, the wait for the peer included.
-- A failed check is an error, not a sample. The checks run outside the timed window.
+- A failed check is an error, not a sample, and ends the run. The checks run outside the timed window. The
+  error of a ping-pong says what kind of fault it was, in the words of G-T0: a stale read (the message
+  before), a torn one (a mix of two) or a corrupted one. The payload differs in every value from those of the
+  three iterations before, so a stale message cannot pass for the right one
+  `[MEASURED: "a_wrong_echo_is_an_error_that_names_the_kind_of_fault",
+  "the_values_change_every_iteration_and_between_ranks"]`.
+- **Samples go into a histogram, not a list**, so memory does not grow with the number of iterations. Its
+  buckets are log-linear: 1 ns wide up to 511 ns, and at most 1/256 of their value above. Count, mean,
+  minimum and maximum are exact; a percentile is never below the exact one and at most 0.39% above it, so a
+  latency gate that the printed number passes is passed by the samples too
+  `[MEASURED: "percentiles_bound_the_exact_ones_from_above"]`. The results of §4.3 were taken before
+  2026-12-22 with exact percentiles.
 - Every case runs on a fresh connection whose digest holds the case, so two ranks given different plans
   refuse each other at the first case `[MEASURED: "ranks_with_different_plans_refuse_each_other"]`.
 - **Default sizes.** First ADR-009's exchanges at c1:
@@ -294,7 +306,13 @@ add`) and was not attempted.
 
   Then 1 MiB and 4 MiB for the payload rate.
 - **Iterations.** 20,000 up to 64 KiB, about 2 GB of payload per case above that, and a tenth of that to
-  warm up. `Gb/s` is the payload of one direction over the median sample.
+  warm up, but at most 100,000. `Gb/s` is the payload of one direction over the median sample.
+- **G-T0's 10⁹ checked exchanges** are one ping-pong case of 5·10⁸ iterations, since each iteration is two
+  exchanges and rank 0 checks both: `--pattern pingpong --sizes 4 --iters 500000000`.
+  - On the mock fabric, pinned to two X925 cores, they took 143.5 s without a stale or torn read: p50 0.12
+    µs, p99.9 0.18 µs, and the process held 2.3 MiB of resident memory after 9 s as after 49 s
+    `[MEASURED-CPU: 2026-12-22]`. That exercises the harness, not a link.
+  - Over loopback TCP, at the 3.4–3.5 µs one way of §4.3, they would take about an hour `[ESTIMATE]`.
 
 ### 4.2 Usage
 
@@ -439,10 +457,11 @@ the receive window, the acknowledgements, or the wake-ups of `MSG_WAITALL` is no
 
 | Where | Tests | What they hold |
 |---|---:|---|
-| `src/tcp/tests.rs`, `wire.rs`, `mailbox.rs` | 26 | put and get in both receive modes; the protocol checks; abort, sever, close, drop; the stuck put and the lost abort; reuse of a mailbox reported, not summed; peek during streaming; 3,000 rounds of one exchange point bit for bit in each mode; reduce-scatter and all-gather; a 3-rank mesh with both algorithms; 1M-value messages; mismatched peers; a stray client; connect timeouts; a long sleeping wait woken; thread pinning; the wire format; the slot protocol |
-| `tests/tcp_two_process.rs` | 6 | each rank its own process: messages of every size on every channel with the byte counters; the collectives bit for bit; an abort across processes; a killed peer; a refused digest; reduce-scatter's half bytes |
+| `src/tcp/tests.rs`, `wire.rs`, `mailbox.rs` | 30 | put and get in both receive modes; the protocol checks; abort, sever, close, drop; the stuck put and the lost abort; reuse of a mailbox reported, not summed; peek during streaming; 3,000 rounds of one exchange point bit for bit in each mode; reduce-scatter and all-gather; a 3-rank mesh with both algorithms; 1M-value messages; mismatched peers; a stray client; silent connections, one, many and in a mesh; connect timeouts; a long sleeping wait woken; thread pinning; the wire format; the slot protocol |
+| `tests/tcp_two_process.rs` | 7 | each rank its own process: messages of every size on every channel with the byte counters; the collectives bit for bit; an abort across processes; a killed peer; a refused digest; reduce-scatter's half bytes; a leader without a free descriptor |
 | `tests/bench_binary.rs` | 8 | the binary in both receive modes, as a table and as JSON; `--listen` / `--connect`; different plans refused; the mock; `rdma` and `devinfo`; usage errors; no provider linked |
-| `src/bench.rs` | 4 | nearest-rank percentiles, the values, both patterns on the mock, a wrong echo is an error |
+| `src/bench.rs` | 4 | the summary, the values, both patterns on the mock, a wrong echo is an error that names the fault |
+| `src/histogram.rs` | 5 | the buckets partition the range; percentiles against sorted samples of three distributions; a run in parts; 10⁹ samples |
 | `src/verbs/*`, `tests/verbs_layout.rs` (feature `rdma`) | 7 | the layout against the header; discovery over a fake sysfs tree; models and rates; agreement with the provider probe |
 
 Repeated runs of the final code with no failure `[MEASURED]`, each a test binary run on its own while
@@ -470,9 +489,6 @@ Two bugs were found while these tests were written, and fixed before the first c
 - **Unexplained.** Two effects of §4.3–4.4 are measured and not understood:
   - the slow regime of blocking receive above about 128 KiB;
   - the wider tail of polling receive.
-- **G-T0's 10⁹ checked exchanges.** The benchmark checks every exchange, but it keeps every sample in memory
-  at 8 bytes each. A run of 10⁹ exchanges needs a streaming histogram first, and would take about 3 hours
-  over loopback.
 - **No GPU.** The TCP path moves host memory. For TP = 2 on the GPU it would need copies between the device
   and the host at every exchange, which ADR-009's design exists to avoid. It is a test substrate and the
   shape of a CPU fallback, not a plan.
