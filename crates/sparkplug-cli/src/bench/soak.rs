@@ -414,7 +414,8 @@ struct Got {
     finish: Option<FinishReason>,
     usage: Option<sparkplug_core::engine::Usage>,
     t_first: Option<f64>,
-    /// Tokens that arrived after the cancel was sent.
+    /// Tokens the engine sent after the cancel. Those that waited for the client at that moment do not
+    /// count: a client that got no CPU for a while finds many, however soon the engine stops.
     after_cancel: usize,
     hung: bool,
     failed: Option<String>,
@@ -467,7 +468,9 @@ impl Local<'_> {
     /// arrived and keep reading. `leave_after`: stop reading there, as a client that went away.
     fn collect(&self, rt: &tokio::runtime::Runtime, kind: Kind, g: &mut Generation, cancel_after: Option<usize>, leave_after: Option<usize>) -> Got {
         let (l, name) = (self.ledger, kind.name());
-        let (mut started, mut terminal, mut cancelled_at) = (0u32, false, None::<usize>);
+        let (mut started, mut terminal) = (0u32, false);
+        // Once cancelled: the events that waited then and have not been read yet.
+        let mut waiting = None::<usize>;
         let mut got = Got::default();
         loop {
             let ev = match rt.block_on(async { tokio::time::timeout(EVENT_DEADLINE, g.events.recv()).await }) {
@@ -491,9 +494,14 @@ impl Local<'_> {
                     l.check(!ids.is_empty(), || format!("{name}: a Tokens event without tokens"));
                     got.t_first.get_or_insert_with(|| l.now());
                     got.ids.extend(ids.iter().copied());
-                    if cancelled_at.is_none() && cancel_after.is_some_and(|n| got.ids.len() >= n) {
-                        g.cancel();
-                        cancelled_at = Some(got.ids.len());
+                    match &mut waiting {
+                        None if cancel_after.is_some_and(|n| got.ids.len() >= n) => {
+                            g.cancel();
+                            waiting = Some(g.events.len());
+                        }
+                        None => {}
+                        Some(0) => got.after_cancel += ids.len(),
+                        Some(n) => *n -= 1,
                     }
                     if leave_after.is_some_and(|n| got.ids.len() >= n) {
                         return got;
@@ -511,7 +519,6 @@ impl Local<'_> {
             }
         }
         l.check(terminal, || format!("{name}: the stream closed without a terminal event"));
-        got.after_cancel = cancelled_at.map_or(0, |n| got.ids.len() - n);
         got
     }
 
