@@ -10,6 +10,7 @@ mod admit;
 pub mod batch;
 mod fifo;
 mod host;
+pub mod k;
 mod metrics;
 mod prefill;
 mod prefix;
@@ -22,6 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use batch::{drafts_for_batch, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use k::{KPolicy, StepCosts};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
@@ -109,15 +111,19 @@ impl Default for CacheConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineConfig {
     pub max_context: u32,
+    /// The K of a request that does not name one, or the most the engine picks for it (`k_policy`).
     pub default_k: u8,
     /// Requests active at once (`--max-concurrency`, 1 ..= 16, default 8), bounded by the slots.
     pub max_concurrency: u32,
     /// The most decoding slots one step program advances (`--step-batch`, 1 ..= 8, default 8); 1
     /// runs a program per slot. The tokens are the same either way.
     pub step_batch: u32,
-    /// The most slots of a step program that makes `default_k` (or the request's K) drafts for
-    /// each; a larger one makes one (`--mtp-full-batch`, 0 ..= 8). The tokens are the same either
-    /// way.
+    /// Who picks the K of a request that does not name one: the engine, program by program, or nobody.
+    /// The tokens are the same either way.
+    pub k_policy: KPolicy,
+    /// Where nobody picks it: the most slots of a step program that makes `default_k` (or the request's
+    /// K) drafts for each; a larger one makes one (`--mtp-full-batch`, 0 ..= 8). The tokens are the same
+    /// either way.
     pub full_k_batch: u32,
     /// Requests that may wait while every slot is in use; `submit` refuses the next.
     pub queue_capacity: usize,
@@ -151,6 +157,7 @@ impl Default for EngineConfig {
             default_k: 2,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             step_batch: MAX_STEP_BATCH,
+            k_policy: KPolicy::default(),
             full_k_batch: SPK_FULL_K_ENTRIES,
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
@@ -326,6 +333,9 @@ impl Engine {
         }
         if cfg.step_batch == 0 || cfg.step_batch > MAX_STEP_BATCH {
             return Err(EngineError::Config(format!("step_batch must be in 1..={MAX_STEP_BATCH}")));
+        }
+        if let KPolicy::Priced(costs) = cfg.k_policy {
+            costs.validate().map_err(EngineError::Config)?;
         }
         if parts.weights.arch_id() != parts.arch.id() {
             return Err(EngineError::Config(format!("artifact is for {}, architecture is {}", parts.weights.arch_id().name(), parts.arch.id().name())));

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX};
 use sparkplug_core::engine::{
-    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, Precapture, RouterConfig,
+    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, KPolicy, Precapture, RouterConfig,
 };
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, SampleRewrite, SharedBackend, SharedPool};
@@ -62,8 +62,9 @@ pub struct RigOptions {
     pub fork_threshold: f32,
     /// `EngineConfig::step_batch`: the most slots one step program advances.
     pub step_batch: u32,
-    /// `EngineConfig::full_k_batch`: the most slots of a program that makes `default_k` drafts
-    /// for each; every one here, so that a test decides K by itself.
+    /// `EngineConfig::k_policy` (nobody picks a K here) and `full_k_batch`, the most slots of a program
+    /// that makes `default_k` drafts for each (every one here): a test decides K by itself.
+    pub k_policy: KPolicy,
     pub full_k_batch: u32,
     /// `EngineConfig::dual_stream`, and where the backend logs its lanes (`log_lanes`).
     pub dual_stream: bool,
@@ -94,6 +95,7 @@ impl Default for RigOptions {
             anchor_interval: 4_096,
             fork_threshold: 0.5,
             step_batch: EngineConfig::default().step_batch,
+            k_policy: KPolicy::Fixed,
             full_k_batch: 8,
             dual_stream: EngineConfig::default().dual_stream,
             lanes: None,
@@ -173,6 +175,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         head: o.head,
         precapture: o.precapture,
         step_batch: o.step_batch,
+        k_policy: o.k_policy,
         full_k_batch: o.full_k_batch,
         dual_stream: o.dual_stream,
         ..Default::default()

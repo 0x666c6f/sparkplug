@@ -18,8 +18,9 @@
 //! drafts the previous step left. Verification keeps the leading rows whose draft was the token
 //! sampled for it; the commit is what follows from that — the tokens fed to the kept rows join
 //! the slot's history, `context_len` and `ring_base` move past them — and rollback is that the
-//! other rows' KV rows and ring entries are beyond both. K is the request's, bounded by the drafts
-//! at hand, by the tokens left to generate and by the room left in the slot.
+//! other rows' KV rows and ring entries are beyond both. K is the request's, or what pays in the
+//! program (`k`), bounded by the drafts at hand, by the tokens left to generate and by the room left in
+//! the slot.
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
@@ -33,6 +34,7 @@ use super::admit::Wait;
 use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry};
 use super::fifo::{Next, Queued};
 use super::host::{numeric_fault, HostHead};
+use super::k::{Acceptance, KRule};
 use super::prefill::Turns;
 use super::*;
 use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, ProgramOutputs, ScratchMap, StepPart, StepShape};
@@ -71,6 +73,8 @@ pub(super) struct Runner {
     pub(super) step_batch: usize,
     /// `EngineConfig::full_k_batch`.
     pub(super) full_k: usize,
+    /// What the rows cost where the engine picks the K; `None` if it does so for nobody.
+    pub(super) costs: Option<StepCosts>,
     /// Step programs run so far.
     pub(super) programs: u64,
     /// The requests whose step control blocks and slot records are in control memory, by entry.
@@ -204,6 +208,8 @@ pub(super) struct Trace {
     pub(super) committed: u64,
     pub(super) candidates: u64,
     pub(super) k_max: u8,
+    /// The drafter ran behind a decode step, if only to keep its rows.
+    pub(super) drafter: bool,
     pub(super) max_batch: u32,
 }
 
@@ -245,12 +251,16 @@ pub(super) struct Active {
     pub(super) speculates: bool,
     /// Drafts the last program left in `ctl.window_ids[1…]`.
     pub(super) drafts: u8,
+    /// How often the drafts of the MTP drafter were right.
+    pub(super) mtp: Acceptance,
     /// The number of its last program (`Runner::programs`); of the next one when its prompt was read.
     pub(super) stepped: u64,
     pub(super) usage: Usage,
     pub(super) timings: Timings,
     pub(super) t_admit: Instant,
     pub(super) k_requested: u8,
+    /// Every program runs at `k_requested`; otherwise that is the most, and the engine picks.
+    pub(super) fixed_k: bool,
     pub(super) tr: Trace,
 }
 
@@ -299,8 +309,10 @@ impl Active {
     pub(super) fn state(&self, sh: &Shared, s: RequestState) {
         sh.transition(self.q.id, s);
     }
+    /// The steps of a request whose drafts never paid carried the drafter all the same: their times are
+    /// not those of K = 0.
     pub(super) fn mode(&self, lossy: bool) -> Mode {
-        Mode::of(self.tr.k_max, lossy)
+        Mode::of(self.tr.k_max.max(self.tr.drafter as u8), lossy)
     }
     /// Rows of the prompt still to read: all but the last token's, which is the first step's.
     pub(super) fn prefill_left(&self) -> Position {
@@ -356,6 +368,10 @@ impl Runner {
             kv_per_pos: geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64,
             step_batch: entries as usize,
             full_k: cfg.full_k_batch as usize,
+            costs: match cfg.k_policy {
+                KPolicy::Fixed => None,
+                KPolicy::Priced(costs) => Some(costs),
+            },
             programs: 0,
             residents: vec![None; entries as usize],
             cfg,
@@ -598,7 +614,8 @@ impl Runner {
         }
         let t0 = Instant::now();
         let batch = decoding.len() as u32;
-        let plans = plan_steps(&decoding, self.step_batch, self.full_k);
+        let rule = KRule { full: self.full_k, costs: self.costs.unwrap_or_default(), programs: self.programs };
+        let plans = plan_steps(&decoding, self.step_batch, &rule);
         for plan in &plans {
             let mut run: SmallVec<[&mut Active; 8]> = active.iter_mut().filter(|a| plan.ids.contains(&a.q.id)).collect();
             let outcomes = match self.decode_step(sh, &mut run, plan, batch) {
@@ -639,11 +656,15 @@ impl Runner {
     /// A decoding request as the step plan sees it.
     fn step_entry(&self, a: &Active) -> StepEntry {
         let host = a.sampler.site() == SamplerSite::Host;
+        let chances = a.mtp.chances();
         StepEntry {
             id: a.q.id,
             class: StepClass { host, screened: a.screened, speculates: a.speculates, room: self.room_to_speculate(a.ctl.position) },
             k: a.k_requested.min(self.k_max),
+            fixed: a.fixed_k,
             drafts: a.drafts,
+            at_hand: chances,
+            next: chances,
             left: Self::tokens_left(a),
             stepped: a.stepped,
         }
@@ -681,10 +702,13 @@ impl Runner {
         let sampled = if plan.class.host { self.host_sampled(sh, run, &pre, shape)? } else { self.graph_sampled(sh, run, &pre, shape)? };
         let dur = t.elapsed();
         self.programs += 1;
-        for (a, e) in run.iter_mut().zip(&sampled) {
+        for ((a, e), pre) in run.iter_mut().zip(&sampled).zip(&pre) {
+            // All the drafts that were at hand, whether the program verified them or not.
+            a.mtp.observe(&pre.window_ids[1..1 + a.drafts as usize], &e.ctl.emit_ids[..e.ctl.n_emit as usize]);
             a.ctl = e.ctl;
             a.drafts = plan.drafter.drafts();
             a.stepped = self.programs;
+            a.tr.drafter |= plan.drafter != Drafter::Off && !a.emitted.is_empty();
         }
         let mut out = Outcomes::new();
         for (b, (a, e)) in run.iter_mut().zip(sampled).enumerate() {

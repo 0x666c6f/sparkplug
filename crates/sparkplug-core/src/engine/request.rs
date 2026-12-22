@@ -19,8 +19,10 @@ pub struct GenerateRequest {
     pub max_new_tokens: u32,
     pub sampling: SamplingParams,
     pub stop_token_ids: SmallVec<[TokenId; 4]>,
-    /// `None` → `EngineConfig::default_k`. Bounded by the architecture's K and the batch policy;
-    /// a backend whose kernels do not run the drafter's program runs every request at K = 0.
+    /// The K of every step, as far as the architecture's goes and as many slots share a program
+    /// (`EngineConfig::full_k_batch`). `None` leaves it to the engine (`EngineConfig::k_policy`), up to
+    /// `EngineConfig::default_k`. A backend whose kernels do not run the drafter's program runs every
+    /// request at K = 0.
     pub k: Option<u8>,
     /// Top-N logprobs per emitted token; forces the host sampler.
     pub logprobs: Option<u8>,

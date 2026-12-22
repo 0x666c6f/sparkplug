@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use smallvec::SmallVec;
 
+use super::k::{Acceptance, Average};
 use super::prefill::{pass_rows, Reading};
 use super::prefix::{meeting_point, Offer, WORTH_WAITING};
 use super::step::{Active, Phase, Runner, Stop, Trace};
@@ -80,11 +81,13 @@ impl Runner {
         ctl.n_stop_ids = stops.len() as u32;
         ctl.stop_ids[..stops.len()].copy_from_slice(&stops);
         let k_requested = q.req.k.unwrap_or(self.cfg.default_k);
+        let fixed_k = q.req.k.is_some() || self.costs.is_none();
         let a = Active {
             sampler,
             screened: in_graph && self.screen,
             speculates: k_requested.min(self.k_max) > 0,
             drafts: 0,
+            mtp: Acceptance::of(Average::MTP),
             stepped: 0,
             lease: None,
             slot: 0,
@@ -99,6 +102,7 @@ impl Runner {
             timings: Timings { queue_wait: t_admit - q.enqueued, ..Default::default() },
             t_admit,
             k_requested,
+            fixed_k,
             tr: Trace::default(),
             q,
         };

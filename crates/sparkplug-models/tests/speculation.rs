@@ -1,4 +1,4 @@
-//! X-1…X-16: speculation at seam S1 on the tiny fixture and the reference backend — windows of
+//! X-1…X-21: speculation at seam S1 on the tiny fixture and the reference backend — windows of
 //! `1 + K` rows, verification by equality, commit and rollback (ARCHITECTURE.md §9.3).
 //!
 //! The reference for every test is the same request at K = 0: speculation changes how many
@@ -8,15 +8,16 @@
 //! rows it then has to roll back.
 mod common;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::backend::KernelCall;
-use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest};
+use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, KPolicy, StepCosts};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
-use sparkplug_core::telemetry::Mode;
+use sparkplug_core::telemetry::{Mode, SpanKind, StepShapeWord};
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{CachePolicy, SamplingParams, StatePool};
 
@@ -648,6 +649,117 @@ fn x18_the_dual_stream_order_forks_the_routed_experts_and_keeps_the_tokens() {
             }
             assert!(forks > drafter_forks, "recipe {recipe:?}, K = {k}: no trunk fork");
             assert_eq!(drafter_forks > 0, k > 0, "recipe {recipe:?}, K = {k}: {drafter_forks} drafter forks");
+        }
+    }
+}
+
+/// The drafts each request verified in each of its decode steps, by request id.
+fn verified(r: &Rig) -> HashMap<u64, Vec<u8>> {
+    let mut spans = vec![];
+    assert_eq!(r.engine.telemetry().ring.read_from(&mut 0, &mut spans), 0, "the span ring is too small for this test");
+    let mut out: HashMap<u64, Vec<u8>> = HashMap::new();
+    for s in spans.iter().filter(|s| s.kind == SpanKind::DecodeStep) {
+        out.entry(s.request).or_default().push(StepShapeWord::unpack(s.args[1]).k);
+    }
+    out
+}
+
+/// Runs `requests` side by side, each in the slot of its number, with drafts as `pattern` has them.
+/// Checks that each emits what it emits alone at K = 0, and returns the drafts it verified, step by step.
+fn picked_ks(requests: &[GenerateRequest], pattern: &[[Draft; 2]], o: RigOptions) -> (Rig, DraftScript, Vec<Vec<u8>>) {
+    let on = Arc::new(AtomicBool::new(true));
+    let (r, script) = scripted_rig(2, RigOptions { slots: requests.len() as u32, pause_on: Some(armed(&on, prefill_start())), ..o });
+    let base = k0();
+    let want: Vec<Vec<TokenId>> = requests.iter().map(|q| emitted_tokens(&base.run(q.clone()))).collect();
+    for (i, q) in requests.iter().enumerate() {
+        script.set_slot(i as u32, q.prompt.len(), &want[i], pattern);
+    }
+    let first = r.engine.submit(requests[0].clone()).unwrap();
+    r.gate.wait_paused();
+    let rest: Vec<_> = requests[1..].iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    let mut ids = vec![];
+    for (i, g) in std::iter::once(first).chain(rest).enumerate() {
+        ids.push(g.id.0);
+        assert_eq!(emitted_tokens(&g.collect_blocking()), want[i], "request {i}, {pattern:?}");
+    }
+    let mut ks = verified(&r);
+    let ks = ids.iter().map(|id| ks.remove(id).unwrap_or_default()).collect();
+    (r, script, ks)
+}
+
+fn conversations(n: usize, tokens: u32) -> Vec<GenerateRequest> {
+    let r = k0();
+    (0..n).map(|i| fixed(&r.prompt(&format!("{i}: conversation number {i}")), tokens)).collect()
+}
+
+/// X-19 (ADR-003): a request that names no K has as many drafts as pay, up to `default_k`. Eight slots
+/// start with one; where the drafter turns out to be always right they get two, and where it is
+/// always wrong none. The tokens are those of K = 0 all the same.
+#[test]
+fn x19_the_engine_picks_the_k_that_pays() {
+    let priced = || RigOptions { k_policy: KPolicy::default(), ..Default::default() };
+    let requests = conversations(8, 64);
+    for (pattern, start, end) in [(ALL_RIGHT, 1, 2), (ALL_WRONG, 1, 0)] {
+        let (r, script, ks) = picked_ks(&requests, pattern, priced());
+        for (i, ks) in ks.iter().enumerate() {
+            // The first steps may run beside fewer slots, and the last ones have few tokens left.
+            let ks = &ks[2..ks.len() - 2];
+            let turn = ks.iter().position(|&k| k != start).expect("the engine never changed its mind");
+            assert!((1..16).contains(&turn), "request {i}, {pattern:?}: {ks:?}");
+            assert!(ks[turn..].iter().all(|&k| k == end), "request {i}, {pattern:?}: {ks:?}");
+        }
+        if pattern == ALL_WRONG {
+            // It goes on to look now and then: one program in 17 drafts, for its eight slots.
+            let (programs, made) = (r.engine.stats().graph_programs, script.rewritten().1);
+            assert!((8 * programs / 17..8 * 12 + 8 * programs / 17).contains(&made), "{made} drafts in {programs} programs");
+        }
+    }
+    // A lone slot has two whatever they are like at first, and never more than `default_k`.
+    let (_, _, ks) = picked_ks(&requests[..1], ALL_RIGHT, priced());
+    assert_eq!(ks[0], [vec![2; 21]].concat());
+    let (_, _, ks) = picked_ks(&[GenerateRequest { k: Some(1), ..requests[0].clone() }], ALL_RIGHT, priced());
+    assert_eq!(ks[0][..31], [1; 31], "a K of its own");
+}
+
+/// X-20: where rows are too dear for any draft, every window has one row. The drafter keeps its KV rows
+/// all the while: they are those of a prefill, so a later step can draft again. The steps are not tagged
+/// as those of K = 0, because they carried the drafter.
+#[test]
+fn x20_a_request_whose_drafts_never_pay_keeps_the_drafters_rows() {
+    let costs = StepCosts { pass_ms: 0.0, row_ms: 1.0, batch_ms: 0.0, entry_ms: 0.0, draft_ms: 0.0, draft_entry_ms: 0.0 };
+    let requests = conversations(1, 60);
+    let (r, script, ks) = picked_ks(&requests, ALL_RIGHT, RigOptions { k_policy: KPolicy::Priced(costs), ..Default::default() });
+    assert_eq!(ks[0], vec![0; 59]);
+    assert_eq!(script.rewritten(), (60 / 17, 0), "one program in 17 makes a draft, which nobody verifies");
+    let conversation = [requests[0].prompt.clone(), emitted_tokens(&k0().run(requests[0].clone()))].concat();
+    let n = conversation.len() as Position - 1;
+    let (p, pscript) = scripted_rig(2, RigOptions::default());
+    p.run(fixed(&conversation, 1));
+    let (got, want) = (script.view_of(0), p.slot_view(&pscript));
+    assert!(r.kv(&got, 1, n) == p.kv(&want, 1, n), "the drafter's rows");
+    let again = r.run(GenerateRequest { k: Some(0), ..requests[0].clone() });
+    assert_eq!(mode_of(&again), Mode::LosslessK0);
+    let t = r.engine.telemetry();
+    assert_eq!([Mode::Speculative, Mode::LosslessK0].map(|m| t.requests_by_mode(m)), [1, 1]);
+}
+
+/// X-21: a request with a K of its own has it in every step, whoever is beside it. The windows of the
+/// program are as long for the others, who use them; once it has left, they go by what pays.
+#[test]
+fn x21_a_request_that_names_its_k_has_it_beside_others() {
+    let costs = StepCosts { row_ms: 100.0, ..Default::default() };
+    let mut requests = conversations(4, 48);
+    requests[0] = GenerateRequest { k: Some(2), max_new_tokens: 24, ..requests[0].clone() };
+    for (full_k_batch, own) in [(8, 2), (3, 1)] {
+        let o = RigOptions { k_policy: KPolicy::Priced(costs), full_k_batch, ..Default::default() };
+        let (_, _, ks) = picked_ks(&requests, ALL_WRONG, o);
+        let named = &ks[0];
+        assert!(named[3..named.len() - 2].iter().all(|&k| k == own), "full_k_batch = {full_k_batch}: {named:?}");
+        for ks in &ks[1..] {
+            assert!(ks[4..16].iter().all(|&k| k == own), "beside it: {ks:?}");
+            assert!(ks[25..].iter().all(|&k| k == 0), "without it: {ks:?}");
         }
     }
 }
