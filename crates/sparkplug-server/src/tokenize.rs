@@ -13,7 +13,7 @@ use sparkplug_core::ids::TokenId;
 use crate::chat::{body_of, json_response, read};
 use crate::errors::ApiError;
 use crate::json::Json;
-use crate::prompt::token_text;
+use crate::prompt::{text_of, token_text};
 use crate::schema::{article, conversation, token_ids, Fields, CHAT_FIELDS, COMMON_FIELDS, NATIVE_FIELDS};
 use crate::template::pyjson::Value;
 use crate::AppState;
@@ -83,19 +83,7 @@ pub(crate) async fn detokenize(State(s): State<AppState>, body: Result<Bytes, By
         body.model(&s.limits())?;
         body.only(&s.limits(), &[&["model", "tokens"]])?;
         let ids = token_ids("tokens", body.get("tokens").ok_or_else(|| ApiError::invalid_value("tokens", "`tokens` is required"))?, &s.limits())?;
-        let t = s.tokenizer().as_ref();
-        // Control tokens by name; between them, characters can go over several tokens.
-        let (mut text, mut decoder) = (String::new(), t.decode_stream());
-        for id in ids {
-            if t.is_special(id) {
-                text.push_str(&decoder.finish());
-                text.push_str(&token_text(t, id));
-            } else {
-                text.push_str(&decoder.push(id));
-            }
-        }
-        text.push_str(&decoder.finish());
-        Ok(Json::object([("prompt", text.into())]))
+        Ok(Json::object([("prompt", text_of(s.tokenizer().as_ref(), &ids).into())]))
     })
     .await
 }

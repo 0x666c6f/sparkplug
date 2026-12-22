@@ -6,7 +6,7 @@
 //! - [`prompt`]: the server's use of it — default reasoning effort, where the answer starts;
 //! - [`parser`]: the output parser over token ids (§6.5) — reasoning, content, tool calls;
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
-//! - `tokenize`: `/tokenize` and `/detokenize`;
+//! - `completions`: `/v1/completions`; `tokenize`: `/tokenize` and `/detokenize`;
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
 //!   that left or stopped reading is noticed;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
@@ -32,6 +32,7 @@ use sparkplug_core::{ChatDialect, Health, Rejected, Tokenizer};
 use tokio::sync::Semaphore;
 
 mod chat;
+mod completions;
 mod conn;
 pub mod errors;
 pub mod json;
@@ -319,6 +320,7 @@ pub fn router(state: AppState) -> Router {
         // A name can have slashes in it, which a client may send as they are.
         .route("/v1/models/{*id}", get(model))
         .route("/v1/chat/completions", post(chat::chat_completions))
+        .route("/v1/completions", post(completions::completions))
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize))
         // Before the layer, so that this answer too is for those who have the key.

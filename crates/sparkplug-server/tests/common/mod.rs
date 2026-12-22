@@ -430,23 +430,44 @@ impl<T: Tokenizer> Rig<T> {
     }
 
     pub async fn post(&self, body: &str) -> (StatusCode, Value) {
-        let (status, _, text) = call(&self.app, chat(body)).await;
-        (status, serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}")))
+        self.post_to(CHAT, body).await
     }
 
     /// A non-streaming completion that must succeed.
     pub async fn complete(&self, body: &str) -> Value {
-        let (status, v) = self.post(body).await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        v
+        self.answer(CHAT, body).await
     }
 
     /// A streamed completion: the events of the whole stream.
     pub async fn stream(&self, body: &str) -> Vec<SseEvent> {
-        let (status, headers, text) = call(&self.app, chat(body)).await;
+        sse_events(&self.stream_of(CHAT, body).await)
+    }
+
+    /// What a JSON body gets from an endpoint.
+    pub async fn post_to(&self, path: &str, body: &str) -> (StatusCode, Value) {
+        let (status, _, text) = call(&self.app, to(path, body)).await;
+        (status, serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}")))
+    }
+
+    /// An answer in one piece, to a request that must succeed.
+    pub async fn answer(&self, path: &str, body: &str) -> Value {
+        let (status, v) = self.post_to(path, body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        v
+    }
+
+    /// The text of a whole stream.
+    pub async fn stream_of(&self, path: &str, body: &str) -> String {
+        let (status, headers, text) = call(&self.app, to(path, body)).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert!(headers.iter().any(|(k, v)| k == "content-type" && v == "text/event-stream; charset=utf-8"), "{headers:?}");
-        sse_events(&text)
+        text
+    }
+
+    /// What is wrong with a request: status, `error.code`, `error.param`.
+    pub async fn refusal(&self, path: &str, body: &str) -> (u16, String, Option<String>) {
+        let (status, v) = self.post_to(path, body).await;
+        (status.as_u16(), error_code(&v), v["error"]["param"].as_str().map(str::to_owned))
     }
 
     pub async fn metrics(&self) -> String {
@@ -466,8 +487,14 @@ pub fn get(path: &str) -> Request<Body> {
     Request::get(path).body(Body::empty()).unwrap()
 }
 
+pub const CHAT: &str = "/v1/chat/completions";
+
 pub fn chat(body: &str) -> Request<Body> {
-    Request::post("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+    to(CHAT, body)
+}
+
+pub fn to(path: &str, body: &str) -> Request<Body> {
+    Request::post(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
 }
 
 /// Raw HTTP over a real socket, for the tests that need a client that goes away.

@@ -97,6 +97,40 @@ pub fn token_text(t: &dyn Tokenizer, id: TokenId) -> String {
     }
 }
 
+/// Token ids as a text to read, control tokens by name. Between them, characters can go over several
+/// tokens.
+pub fn text_of(t: &dyn Tokenizer, ids: &[TokenId]) -> String {
+    let (mut text, mut decoder) = (String::new(), t.decode_stream());
+    for &id in ids {
+        if t.is_special(id) {
+            text.push_str(&decoder.finish());
+            text.push_str(&token_text(t, id));
+        } else {
+            text.push_str(&decoder.push(id));
+        }
+    }
+    text.push_str(&decoder.finish());
+    text
+}
+
+/// The longest name of a control token that is looked for in a text.
+const LONGEST_NAME: usize = 64;
+
+/// A text cut at the control tokens it names: pieces of text, each with the token behind it.
+fn at_names<'a>(t: &dyn Tokenizer, text: &'a str) -> Vec<(&'a str, Option<TokenId>)> {
+    let (mut pieces, mut from, mut at) = (vec![], 0, 0);
+    while let Some(open) = text[at..].find('<').map(|i| at + i) {
+        at = open + 1;
+        let Some(close) = text.as_bytes()[open..].iter().take(LONGEST_NAME).position(|&b| b == b'>').map(|i| open + i + 1) else { continue };
+        if let Some(id) = t.special(&text[open..close]) {
+            pieces.push((&text[from..open], Some(id)));
+            (from, at) = (close, close);
+        }
+    }
+    pieces.push((&text[from..], None));
+    pieces
+}
+
 /// Where the model's output begins: the state the output parser starts in (§6.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Start {
@@ -206,14 +240,23 @@ impl Renderer {
 
     /// Tokenises a text that is no conversation (`prompt` of `/v1/completions`), with `special` behind the
     /// token that every text of the model begins with, if there is one. It is held to the same limit.
+    ///
+    /// It is read as the model's own tokenizer reads a text. That of a model with a format of its own
+    /// takes the name of a control token for the token, which is how a prompt that a client has laid out
+    /// itself gets them; `mistral_common` does not, and has such a client send token ids.
     pub fn text(&self, tokenizer: &dyn Tokenizer, text: &str, special: bool, max_context: u32) -> Result<Vec<TokenId>, ApiError> {
         let first = match &self.format {
             Some(format) => format.grammar.bos().and_then(|name| tokenizer.special(name)),
             None => Some(tokenizer.special("<s>").unwrap_or(self.bos)),
         };
         let mut tokens: Vec<TokenId> = first.filter(|_| special).into_iter().collect();
-        self.can_fit("prompt", tokenizer, max_context, |longest| tokens.len() + text.len().div_ceil(longest))?;
-        tokenizer.encode(text, &mut tokens);
+        let pieces = if self.format.is_some() { at_names(tokenizer, text) } else { vec![(text, None)] };
+        let at_least = |longest| pieces.iter().map(|(text, control)| text.len().div_ceil(longest) + control.iter().len()).sum::<usize>();
+        self.can_fit("prompt", tokenizer, max_context, |longest| tokens.len() + at_least(longest))?;
+        for (text, control) in pieces {
+            tokenizer.encode(text, &mut tokens);
+            tokens.extend(control);
+        }
         check_length("prompt", &tokens, max_context)?;
         Ok(tokens)
     }

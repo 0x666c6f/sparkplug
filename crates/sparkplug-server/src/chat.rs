@@ -100,6 +100,15 @@ impl Cut {
     }
 }
 
+/// How the log-probabilities of an answer's tokens are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listing {
+    /// An object for every token: what it is, how likely it was, what else was.
+    Tokens,
+    /// Every token as a row of four columns: the form of `/v1/completions`.
+    Columns,
+}
+
 /// How the output of a request is read.
 #[derive(Debug, Clone)]
 pub(crate) struct Reading {
@@ -109,8 +118,8 @@ pub(crate) struct Reading {
     /// How many tool calls the answer may have.
     pub max_calls: usize,
     pub stop: Vec<String>,
-    /// Whether the log-probabilities of the tokens are asked for.
-    pub logprobs: bool,
+    /// What becomes of the log-probabilities of the tokens, if they are asked for.
+    pub logprobs: Option<Listing>,
 }
 
 /// One response being assembled: tokens go through the output parser, content through the stop
@@ -119,17 +128,21 @@ pub(crate) struct Turn {
     parser: Box<dyn Reader>,
     stop: StopMatcher,
     tok: Arc<dyn Tokenizer>,
-    want_logprobs: bool,
     per_token: bool,
     /// Tokens read from the engine: `completion_tokens`.
     pub consumed: u32,
     pub cut: Option<Cut>,
     /// The answer so far, in the order it was generated.
     pub items: Vec<Item>,
-    /// The log-probabilities of the tokens consumed since they were last taken, when the request
-    /// asked for them: one entry per token, written out, with commas between.
-    logprobs: String,
+    listing: Option<Listing>,
+    /// The log-probabilities of the tokens listed since they were last taken, written out with commas
+    /// between: the objects in the first of these, or a column in each.
+    logprobs: [String; 4],
     logprobs_pending: usize,
+    /// Characters of the text before the next token (`text_offset`).
+    offset: usize,
+    /// The log-probabilities of all tokens consumed, added up, as far as the engine reports them.
+    likelihood: f64,
 }
 
 impl Turn {
@@ -141,13 +154,15 @@ impl Turn {
             parser,
             stop: StopMatcher::new(&reading.stop),
             tok,
-            want_logprobs: reading.logprobs,
             per_token: s.config().stream_granularity == StreamGranularity::Token,
             consumed: 0,
             cut: None,
             items: vec![],
-            logprobs: String::new(),
+            listing: reading.logprobs,
+            logprobs: Default::default(),
             logprobs_pending: 0,
+            offset: 0,
+            likelihood: 0.0,
         };
         let mut out = vec![];
         first.into_iter().for_each(|p| turn.emit(p, &mut out));
@@ -223,15 +238,14 @@ impl Turn {
                 break;
             }
             self.consumed += 1;
-            if let (true, Some(lp)) = (self.want_logprobs, logprobs.and_then(|l| l.get(i))) {
-                let entry = self.logprob_entry(lp);
-                if self.logprobs_pending > 0 {
-                    self.logprobs.push(',');
-                }
-                entry.write(&mut self.logprobs);
-                self.logprobs_pending += 1;
+            if let Some(lp) = logprobs.and_then(|l| l.get(i)) {
+                self.likelihood += reported(lp.logprob);
+                self.list(lp);
             }
             let flow = self.parser.push(id, &mut parsed);
+            if self.listing == Some(Listing::Columns) {
+                self.offset += parsed.iter().map(|p| if let Piece::Content(text) = p { text.chars().count() } else { 0 }).sum::<usize>();
+            }
             let mut pieces = vec![];
             self.route(&mut parsed, &mut pieces);
             if flow == Flow::Enough && self.cut.is_none() {
@@ -269,14 +283,39 @@ impl Turn {
         self.tool_calls().filter(|c| serde_json::from_str::<serde::de::IgnoredAny>(&c.arguments).is_err()).count() as u64
     }
 
-    /// Hands over the entries of the tokens since the last call; `None` if none were asked for.
-    fn take_logprobs(&mut self) -> Option<Json> {
-        if !self.want_logprobs {
-            return None;
+    /// How likely the answer was, token for token, if the engine was asked to say.
+    pub fn mean_logprob(&self) -> f64 {
+        self.likelihood / self.consumed.max(1) as f64
+    }
+
+    /// Lists the log-probabilities of a token that is about to be read, if they were asked for.
+    fn list(&mut self, lp: &TokenLogprobs) {
+        let row = match self.listing {
+            None => return,
+            Some(Listing::Tokens) => vec![self.logprob_entry(lp)],
+            Some(Listing::Columns) => self.logprob_row(lp).into(),
+        };
+        for (written, entry) in self.logprobs.iter_mut().zip(row) {
+            if self.logprobs_pending > 0 {
+                written.push(',');
+            }
+            entry.write(written);
         }
+        self.logprobs_pending += 1;
+    }
+
+    /// Hands over what was listed since the last call, empty or not; `None` if nothing was asked for.
+    pub fn take_logprobs(&mut self) -> Option<Json> {
+        let listing = self.listing?;
         self.logprobs_pending = 0;
-        let entries = std::mem::take(&mut self.logprobs);
-        Some(Json::object([("content", Json::Written(format!("[{entries}]")))]))
+        let [first, second, third, fourth] = std::mem::take(&mut self.logprobs);
+        let list = |entries: String| Json::Written(format!("[{entries}]"));
+        Some(match listing {
+            Listing::Tokens => Json::object([("content", list(first))]),
+            Listing::Columns => {
+                Json::object([("text_offset", list(first)), ("token_logprobs", list(second)), ("tokens", list(third)), ("top_logprobs", list(fourth))])
+            }
+        })
     }
 
     /// `{"token", "logprob", "bytes"}` of a token. A special token has no bytes.
@@ -286,15 +325,45 @@ impl Turn {
             true => Json::Null,
             false => Json::Array(self.tok.token_bytes(id).iter().map(|&b| Json::from(b as u32)).collect()),
         };
-        // A token the sampler had ruled out has no finite log-probability; OpenAI reports -9999.0.
-        let logprob = if logprob.is_finite() { logprob as f64 } else { -9999.0 };
-        Json::object([("token", text.into()), ("logprob", logprob.into()), ("bytes", bytes)])
+        Json::object([("token", text.into()), ("logprob", reported(logprob).into()), ("bytes", bytes)])
     }
 
     fn logprob_entry(&self, lp: &TokenLogprobs) -> Json {
         let mut entry = self.token_json(lp.token, lp.logprob);
         entry.insert("top_logprobs", Json::Array(lp.top.iter().map(|&(id, logprob)| self.token_json(id, logprob)).collect()));
         entry
+    }
+
+    /// `text_offset`, `token_logprobs`, `tokens` and `top_logprobs` of a token. The last is an object with
+    /// the most likely tokens and this one.
+    fn logprob_row(&self, lp: &TokenLogprobs) -> [Json; 4] {
+        let mut top: Vec<(String, Json)> = vec![];
+        for &(id, logprob) in lp.top.iter().chain([&(lp.token, lp.logprob)]) {
+            let name = self.token_name(id);
+            // Two tokens can have one name; the more likely one comes first.
+            if !top.iter().any(|(known, _)| *known == name) {
+                top.push((name, reported(logprob).into()));
+            }
+        }
+        [self.offset.into(), reported(lp.logprob).into(), self.token_name(lp.token).into(), Json::Object(top)]
+    }
+
+    /// A token as a key: one that is no text by itself is `bytes:\xc3`.
+    fn token_name(&self, id: TokenId) -> String {
+        match String::from_utf8(self.tok.token_bytes(id)) {
+            Ok(text) if !self.tok.is_special(id) => text,
+            Ok(_) => token_text(self.tok.as_ref(), id),
+            Err(e) => e.as_bytes().iter().fold("bytes:".to_owned(), |name, byte| format!("{name}\\x{byte:02x}")),
+        }
+    }
+}
+
+/// A token the sampler had ruled out has no finite log-probability; OpenAI reports -9999.0.
+fn reported(logprob: f32) -> f64 {
+    if logprob.is_finite() {
+        logprob as f64
+    } else {
+        -9999.0
     }
 }
 
@@ -411,6 +480,22 @@ pub(crate) struct Choice {
     last_delta: Option<Instant>,
 }
 
+/// Log-probabilities travel with the text of their tokens. After this many tokens without any (the
+/// name of a tool call that does not end) they get a chunk of their own.
+const SILENT_LOGPROBS: usize = 64;
+
+impl Choice {
+    /// Log-probabilities that have waited for a text long enough. At the end of the answer they go with that.
+    pub fn overdue_logprobs(&mut self) -> Option<Json> {
+        (self.finish.is_none() && self.turn.logprobs_pending >= SILENT_LOGPROBS).then(|| self.turn.take_logprobs())?
+    }
+
+    /// Those of the tokens that brought no text any more: the end token, a stop string.
+    pub fn last_logprobs(&mut self) -> Option<Json> {
+        (self.turn.logprobs_pending > 0).then(|| self.turn.take_logprobs())?
+    }
+}
+
 /// What an event was for the choice it came from.
 enum Step {
     /// Its first token is on the way.
@@ -441,7 +526,7 @@ pub(crate) struct Run {
     prompts: Vec<Option<GenerateRequest>>,
     prediction: Vec<TokenId>,
     /// Choices per prompt.
-    n: usize,
+    pub n: usize,
     /// `n` per prompt, prompt by prompt.
     pub choices: Vec<Choice>,
     /// Whether the choices of a prompt go on from the first one's state. A request that leaves
@@ -1067,10 +1152,6 @@ pub(crate) fn usage_chunk(run: &Run, object: &str) -> Bytes {
     sse(&usage)
 }
 
-/// Log-probabilities travel with the text of their tokens. After this many tokens without any (the
-/// name of a tool call that does not end) they get a chunk of their own.
-const SILENT_LOGPROBS: usize = 64;
-
 /// The answers of chat completions (§6.2, §6.3).
 pub(crate) struct Chat {
     field: ReasoningField,
@@ -1102,16 +1183,15 @@ impl Shape for Chat {
             let logprobs = if at == 0 { choice.turn.take_logprobs() } else { None };
             out.push(sse(&chunk_json(&run.meta, i, delta_json(piece, self.field), logprobs, None)));
         }
-        if choice.finish.is_none() && choice.turn.logprobs_pending >= SILENT_LOGPROBS {
-            let logprobs = choice.turn.take_logprobs();
-            out.push(sse(&chunk_json(&run.meta, i, Json::Object(vec![]), logprobs, None)));
+        if let Some(logprobs) = choice.overdue_logprobs() {
+            out.push(sse(&chunk_json(&run.meta, i, Json::Object(vec![]), Some(logprobs), None)));
         }
     }
 
     fn end(&mut self, run: &mut Run, i: usize, out: &mut Vec<Bytes>) {
         let choice = &mut run.choices[i];
         // Log-probabilities of tokens that produced no text (the EOS) travel with the last chunk.
-        let logprobs = if choice.turn.logprobs_pending > 0 { choice.turn.take_logprobs() } else { None };
+        let logprobs = choice.last_logprobs();
         out.push(sse(&chunk_json(&run.meta, i, Json::Object(vec![]), logprobs, choice.finish)));
     }
 
@@ -1128,7 +1208,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let (cfg, info) = (s.config(), s.engine().info());
     let mut req = ChatRequest::parse(body, &s.limits())?;
     let Prompt { tokens, start, markup } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
-    let reading = Reading { markup, start, max_calls: max_tool_calls(&req), stop: req.common.stop.clone(), logprobs: req.logprobs.is_some() };
+    let reading = Reading { markup, start, max_calls: max_tool_calls(&req), stop: req.common.stop.clone(), logprobs: req.logprobs.map(|_| Listing::Tokens) };
     let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
     let generate = s.generate(tokens, req.max_tokens, req.logprobs, &req.common);
     // More than an answer can have is nothing to hold in memory.

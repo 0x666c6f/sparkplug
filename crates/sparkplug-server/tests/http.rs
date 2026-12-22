@@ -338,7 +338,7 @@ async fn api_key_guards_the_api_but_not_health_or_metrics() {
 #[tokio::test]
 async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     let app = app(None);
-    for path in ["/v1/completions", "/v1/embeddings", "/v1/responses", "/v1/messages", "/v1/tokenize", "/"] {
+    for path in ["/v1/embeddings", "/v1/responses", "/v1/messages", "/v1/tokenize", "/"] {
         let (s, _, body) = call(&app, get(path)).await;
         assert_eq!((s, code(&body).as_str()), (StatusCode::NOT_FOUND, "not_found"), "{path}");
     }
