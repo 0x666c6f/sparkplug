@@ -286,7 +286,11 @@ text.
   for each. Beside one stream of any kind of text, one that writes new prose is 8 % slower than if nobody copied, and
   7 % among four, because the others' copies make the windows deeper; among eight and sixteen it is about 1 % slower or
   less, or up to 10 % beside an MTP drafter that is no better at copies than elsewhere `[ESTIMATE]`. No option bounds
-  that yet.
+  that yet. One would go into `plan_steps`, right behind `Search::best`, and has to hold for the round: the time of
+  all its programs for each token of a stream without a copy, against the same in the plan of a round without the
+  copies; while it is too much, the search is made again with windows one draft less deep. A bound for each program
+  alone would do harm. It would part the new text from the copies, and a stream has one step in a round, so it would
+  wait for both programs: of two streams, about 43 ms a round instead of 35 by the engine's table `[ESTIMATE]`.
 - The engine thread still owns all GPU objects; there are no locks around the model.
 - Memory: one KV arena and one GDP ring per slot. With the defaults (8 slots, 131,072 tokens) the arenas
   reserve 6,228,541,440 B, touched lazily, and the rings 909,115,392 B (ARCHITECTURE.md §6).
