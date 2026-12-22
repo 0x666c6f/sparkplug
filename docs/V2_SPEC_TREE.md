@@ -30,8 +30,9 @@ Tags as in [SPEC.md](SPEC.md), plus `[PUBLISHED: source]` as in [V2_IDEAS.md](V2
 
 - **Every figure is `[ESTIMATE]` of the step model**
   (`step = streamed MB ÷ 225 GB/s + launches × 2.5 µs`, [SPEC.md](SPEC.md) §4, with the window as a
-  parameter: §2) unless it carries another tag. No figure here was read on a device, and M1 as built
-  runs exact decode at 60.9 tok/s where the same model gives 66.1 ([M1_NOTES.md](M1_NOTES.md)).
+  parameter: §2) unless it carries another tag or its section says that it goes by the steps main has timed on
+  the device: §2.6 has those, and §7.4 counts with them. M1 as built runs exact decode at 60.9 tok/s where the
+  step model gives 66.1 ([M1_NOTES.md](M1_NOTES.md)).
 - **Every figure is pinned.** `crates/sparkplug-spec/tests/figures.rs` computes each table as printed,
   and a unit test of the module `hybrid` those of §7.4; the tests are named after the sections.
   `[MEASURED]` figures are host timings (§9). Figures from elsewhere say so: those of
@@ -251,13 +252,65 @@ rows in every step (§7.1).
 
 | Where | What it takes | Evidence |
 |---|---|---|
-| One Spark, a chain of lookup drafts | conditional acceptance ≥ 0.85 at K = 6 or 7 | §2.1; the synthetic quoted text of §8 replays at 243.4 tok/s, and at 140.2 once one token in ten is changed |
+| One Spark, a chain of lookup drafts | conditional acceptance ≥ 0.85 at K = 6 or 7; ≥ 0.90 at the measured cost of a row | §2.1, §2.6; the synthetic quoted text of §8 replays at 243.4 tok/s, and at 140.2 once one token in ten is changed |
 | TP = 2, a chain of lookup drafts | conditional acceptance ≥ 0.66 at K = 3 to 5 | §2.1; §8: quoted text 388.8, with changes 221.4, records 216.0, code 164.0 |
 | No lookup match | nothing in this document | the MTP drafter at K = 2: 106.4 tok/s live, 168.6 at TP = 2; the levers of [V2_IDEAS.md](V2_IDEAS.md) §3.6 reach 197.8 at TP = 2, `lossy` |
 | A tree over the MTP drafter's candidates | nothing at the published acceptance; +4.9 to +8.8 tok/s where its first candidate is weak | §4.3 |
 
 Speculation multiplies the tokens of a step and the levers shorten the step, so the two compose; no
 figure for the product is given here because none is pinned.
+
+### 2.6 The step as measured, and the two lines through it
+
+The tables above are the step model's. Main has since timed its steps on the device, for 1 to 8 streams at K = 0, 1
+and 2. Two lines go through them, and they are what the drafters count with:
+
+- **The line** (`StepCosts::measured`), the price list of the hybrid drafter (§7.4): **12.75 ms and 1.913 ms per
+  row**, where a step has streams × (1 + K) rows. It was fitted to the steps of 1, 4 and 8 streams at K = 2, and it
+  is a line through **whole steps**: what the MTP block, an entry and a batch cost is in its two numbers.
+- **The batch fit** (`BatchCosts::device`), the price list of the coordinator (§7.6): **11.4 ms** for a pass over the
+  weights and **1.74 ms per row**, and apart from those 2.1 ms for a program of more than one stream, 0.14 ms for an
+  entry, and 0.85 ms (1 stream) to 1.62 ms (8 streams) for every draft the MTP drafter makes. It was fitted to the
+  steps of 2 to 8 streams at 4546809.
+
+ITL p50 `[MEASURED]`, from main's ADR-003 (4546809), but for one stream (b809f2a) and for 2 streams at K = 0 (one pass,
+`/tmp/sp-gpu2/ab/i1a-c2-k0.json`); the other columns are `[ESTIMATE]`:
+
+| Streams | K | Rows | Measured, ms | Step model | Line | Batch fit |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2 | 3 | 18.45 | 19.31 | 18.49 (+0.2 %) | 18.46 (+0.1 %) |
+| 2 | 0 | 2 | 16.17 | 16.11 | 16.58 (+2.5 %) | 17.26 (+6.7 %) |
+| 2 | 1 | 4 | 22.4 | 20.25 | 20.40 (−8.9 %) | 21.73 (−3.0 %) |
+| 2 | 2 | 6 | 25.5 | 23.92 | 24.23 (−5.0 %) | 26.21 (+2.8 %) |
+| 3 | 1 | 6 | 26.2 | 23.19 | 24.23 (−7.5 %) | 25.48 (−2.7 %) |
+| 3 | 2 | 9 | 30.8 | 27.59 | 29.97 (−2.7 %) | 31.83 (+3.3 %) |
+| 4 | 1 | 8 | 28.9 | 25.71 | 28.05 (−2.9 %) | 29.22 (+1.1 %) |
+| 4 | 2 | 12 | 36.2 | 30.57 | 35.71 (−1.4 %) | 37.43 (+3.4 %) |
+| 5 | 1 | 10 | 33.3 | 27.90 | 31.88 (−4.3 %) | 32.94 (−1.1 %) |
+| 5 | 2 | 15 | 44.5 | 33.01 | 41.45 (−6.9 %) | 43.00 (−3.4 %) |
+| 6 | 1 | 12 | 37.4 | 29.80 | 35.71 (−4.5 %) | 36.66 (−2.0 %) |
+| 6 | 2 | 18 | 49.7 | 35.03 | 47.18 (−5.1 %) | 48.55 (−2.3 %) |
+| 8 | 0 | 8 | 28.0 to 28.5 | 25.02 | 28.05 (−0.7 %) | 28.53 (+1.0 %) |
+| 8 | 1 | 16 | 44.2 | 32.94 | 43.36 (−1.9 %) | 44.06 (−0.3 %) |
+| 8 | 2 | 24 | 59.1 | 38.22 | 58.66 (−0.7 %) | 59.60 (+0.8 %) |
+
+- **1.913 and 1.74 are one measurement, split in two ways.** From the 3 rows of one stream to the 24 of eight, at K = 2,
+  the batch fit climbs by 1.96 ms per row: 1.74 for the row, and 0.22 for its share of the MTP block, the entry and the
+  batch. The line has all of that in the row.
+- **So the MTP drafter must not be added to the line.** A stream alone takes 18.45 ms with its two drafts, and the line
+  has 18.49. With the step model's 0.85 ms per draft on top it would be 20.19, and the MTP drafter would look 8 % slower
+  than it is, to the profit of every lookup window. `StepCosts::measured` has `draft_ms` and `track_ms` at 0. Only drafts
+  made behind a step, in a program of their own, still cost 0.85 ms each: no timed step holds one.
+- **Which to use.** The line is within 3 % at 1, 4 and 8 streams, and up to 9 % low at 2, 3, 5 and 6. The batch fit is
+  within 3.4 % at any number of them, but for the one pass at K = 0. The step model is good for a stream alone and 35 % too
+  fast for 24 rows: rows do not share experts on the device as it has them share. It is still what there is for trees,
+  for TP = 2 and for kernels that do not exist.
+- **Not timed: a window of one stream with more than 3 rows.** For 8 rows the step model has 24.05 ms, the batch fit 25.46,
+  or 26.31 with the MTP block's KV rows, and the line 28.05. The hybrid drafter goes by the dearest of them, because a deep
+  window that pays at that price pays at the others. One timed run of 8-row windows at c1 would settle it (§10.3).
+- **A row pays** where its draft is accepted more often than 0.22 of the time at one stream, 0.44 at four and 0.54 at eight:
+  1.913 ms at the 114.8, 229.3 and 283.5 tok/s that main made with two MTP drafts `[MEASURED]`.
+- **200 tok/s at c1** then takes a conditional acceptance of 0.90 at K = 6 or 7, where the step model has 0.85.
 
 ## 3. The lookup drafter
 
@@ -933,8 +986,8 @@ acceptance pays for. It needs nothing beyond §7.1: no weight, no kernel, no fie
 
 **What a window is worth.** Time is priced at the MTP drafter's own rate `r`: the tokens per ms of its best
 cycle, a step that verifies n drafts and makes n, at the acceptance seen so far. At the published
-acceptance n is 2 and `r` is 106.4 tok/s. A window of n lookup drafts with path probabilities `P₁ … Pₙ` is
-then worth
+acceptance n is 2 and `r` is 111.1 tok/s, on the measured line (§2.6). A window of n lookup drafts with path
+probabilities `P₁ … Pₙ` is then worth
 
 ```text
 1 + P₁ + … + Pₙ − r × (window_ms[n] + track_ms + (1 − Pₙ) × the time of MTP drafts on demand)
@@ -947,25 +1000,25 @@ chain whose every draft holds with the same probability, at the published MTP ac
 
 | Probability | Best window with room for 3 drafts, and its worth in tokens | With room for 7 |
 |---:|---|---|
-| 0.50 | 2 drafts, −0.36 | 2 drafts, −0.36 |
-| 0.60 | 3 drafts, −0.10 | 3 drafts, −0.10 |
-| 0.70 | 3 drafts, +0.28 | 5 drafts, +0.37 |
-| 0.80 | 3 drafts, +0.73 | 7 drafts, +1.36 |
-| 0.90 | 3 drafts, +1.26 | 7 drafts, +2.95 |
-| 0.95 | 3 drafts, +1.56 | 7 drafts, +4.02 |
+| 0.50 | 1 draft, −0.44 | 1 draft, −0.44 |
+| 0.60 | 2 drafts, −0.22 | 2 drafts, −0.22 |
+| 0.70 | 3 drafts, +0.13 | 4 drafts, +0.14 |
+| 0.80 | 3 drafts, +0.59 | 6 drafts, +0.90 |
+| 0.90 | 3 drafts, +1.12 | 7 drafts, +2.47 |
+| 0.95 | 3 drafts, +1.41 | 7 drafts, +3.55 |
 
 | What the window has to beat | Worth in tokens | Probability from which it does |
 |---|---:|---:|
-| the window of two MTP drafts at hand | 0.00 | 0.63 |
-| behind a step of lookup drafts: two MTP drafts made on demand | −0.19 | 0.57 |
-| no MTP draft at hand: a step of one token that makes two | −0.69 | 0.24 |
-| a request without the MTP drafter: a step of one token, 70.5 tok/s | 0.00 | 0.13 |
+| the window of two MTP drafts at hand | 0.00 | 0.67 |
+| behind a step of lookup drafts: two MTP drafts made on demand | −0.20 | 0.61 |
+| no MTP draft at hand: a step of one token that makes two | −0.63 | 0.34 |
+| a request without the MTP drafter: a step of one token, 68.2 tok/s | 0.00 | 0.13 |
 
 **How deep the MTP drafter drafts** is the n of its best cycle, 1 or 2. The second draft pays while, behind a
-right first one, it holds more than 0.376 of the time where the first holds 0.650 (published: 0.621), and
-more than 0.433 where the first holds 0.52. On M2's bench prompt 228 of 438 first drafts held, and behind
-those 99 second ones ([M2_NOTES.md](M2_NOTES.md) §3): 0.521 and 0.434, where one draft and two come to the
-same rate. n is never 0, because a drafter that does not run cannot show that it has recovered.
+right first one, it holds more than 0.293 of the time where the first holds 0.650 (published: 0.621), and
+more than 0.337 where the first holds 0.52. On M2's bench prompt 228 of 438 first drafts held, and behind
+those 99 second ones ([M2_NOTES.md](M2_NOTES.md) §3): 0.521 and 0.434, where a stream alone does better with two.
+n is never 0, because a drafter that does not run cannot show that it has recovered.
 
 **What it learns:**
 
@@ -1023,8 +1076,8 @@ let drafter = HybridDrafter::new(HybridConfig::default())?;
 let engine = Engine::open_with_drafter(cfg, parts, Some(sparkplug_spec::engine::factory(drafter)))?;
 ```
 
-`HybridConfig::costs` (`StepCosts`) holds the step times it weighs tokens against, those of §2 by default.
-On a device the measured time of each step shape belongs there. What the drafter is worth:
+`HybridConfig::costs` (`StepCosts`) holds the step times it weighs tokens against, the measured line of §2.6 by
+default. `StepCosts::of` has those of the step model. What the drafter is worth:
 [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4.
 
 **On main's step loop.** main has no host drafter yet, and its loop (since 3683102, read at 4546809) is not the one
@@ -1497,7 +1550,7 @@ lookup.extend(out.emitted());                                     // out.rollbac
 
 ### 10.2 Tests and what they establish
 
-`cargo test -p sparkplug-spec`: 116 unit tests and 43 integration tests, CPU only, and with `--features engine` one
+`cargo test -p sparkplug-spec`: 117 unit tests and 44 integration tests, CPU only, and with `--features engine` one
 more for the seam of §7.4. The engine's host windows, the hybrid drafter in the engine and the step of a draft tree
 are tested in `sparkplug-models` (§7.1, §7.4, §7.5).
 
@@ -1509,7 +1562,7 @@ are tested in `sparkplug-models` (§7.1, §7.4, §7.5).
 | `tests/batch.rs` | Streams of a batch (§7.6) and windows of every shape (§4.5) on the toy model: every stream emits the tokens of K = 0 whatever shares its programs, and its slot is in the state of its own tokens after every step. The drafter it has from the pool offers, and expects, what a drafter of its own would. No program breaks a bound of its backend. A batch is served the same way twice. | 600 random batches of 1 to 16 streams: over 7,000 streams and 24,000 accepted drafts, greedy, sampled and coupled, with stop tokens, budgets, full slots, streams that wait, 3,000 evictions and 3,000 admissions in the middle of a text. 48 edge cases (empty prompt, one token, one token over and over, short periods) under windows of 1 to 8 rows, three bounds of a program and both packings. 248 requests alone, in 3 shapes and windows of 1 to 8 rows |
 | `tests/seam.rs` | Parity with the engine's reference backend (§7.3). | see §7.3 |
 | `tests/no_alloc.rs` | No allocation after construction; the bytes every structure reports. | 2,000 steps per loop |
-| `tests/figures.rs` | Every figure of this document that was not measured on a machine, those of §7.4 excepted (`hybrid`). | 9 tests, one per section with figures |
+| `tests/figures.rs` | Every figure of this document that was not measured on a machine, those of §7.4 excepted (`hybrid`). | 10 tests, one per section with figures |
 | `lookup` unit tests | The longest match is the longest there is; a running match runs no search; overlapping copies; `truncate`; fixed memory and forgetting; wrap at 2³²; candidate ranking and confidences, whatever the room for them and past 64 continuations; the calibrator. | 12,000 positions against brute force |
 | `automaton` unit tests | The suffix link leads to the longest match there is, and the hash index finds the same one; runs and periods; a cleared automaton is as new. | |
 | `acceptance`, `trace`, `offer`, `shape` unit tests | A rate starts at its prior and follows the text; tokens are marked with what their copy said of them; a copy that broke goes on behind the change, and three tokens are no copy; what was on offer is learned from whether it ran or not; the shape follows the confidence, a prefix of the ranking is priced as the window it is, and a branch learns from the steps that break the spine. | |

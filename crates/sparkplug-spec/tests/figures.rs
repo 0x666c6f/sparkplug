@@ -3,7 +3,7 @@
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, Link, ModelShape, StepModel, Window, LINK, NEMOCHONK};
 use sparkplug_spec::replay::{next_token_hits, replay, synth, DraftPolicy, ReplayConfig};
 use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
-use sparkplug_spec::{BatchConfig, BatchCosts, CoRouter, LookupConfig};
+use sparkplug_spec::{BatchConfig, BatchCosts, CoRouter, LookupConfig, StepCosts};
 
 const M: StepModel = StepModel::REFERENCE;
 const LOOKUP: Drafter = Drafter::None;
@@ -190,6 +190,79 @@ fn section_2_4_windows_that_keep_the_mtp_drafter() {
     // The drafter itself, in a 3-row step.
     let three = Window::chain(2);
     assert_eq!(fig(M.step_ms(&three, MTP, Head::Screen) - M.step_ms(&three, LOOKUP, Head::Screen), 2), "1.70");
+}
+
+#[test]
+fn section_2_6_the_step_as_measured() {
+    // Streams, K, and ms of the step on main: ITL p50, ADR-003 there but for the step of a lone stream
+    // (b809f2a), 2 streams at K = 0 (one pass), and the middle of 28.0 to 28.5 for 8. Then its rows, the
+    // step model, the line and the batch fit, the last two with how far they are off in percent.
+    let want = [
+        (1, 2, 18.45, ["3", "19.31", "18.49", "+0.2", "18.46", "+0.1"]),
+        (2, 0, 16.17, ["2", "16.11", "16.58", "+2.5", "17.26", "+6.7"]),
+        (2, 1, 22.4, ["4", "20.25", "20.40", "-8.9", "21.73", "-3.0"]),
+        (2, 2, 25.5, ["6", "23.92", "24.23", "-5.0", "26.21", "+2.8"]),
+        (3, 1, 26.2, ["6", "23.19", "24.23", "-7.5", "25.48", "-2.7"]),
+        (3, 2, 30.8, ["9", "27.59", "29.97", "-2.7", "31.83", "+3.3"]),
+        (4, 1, 28.9, ["8", "25.71", "28.05", "-2.9", "29.22", "+1.1"]),
+        (4, 2, 36.2, ["12", "30.57", "35.71", "-1.4", "37.43", "+3.4"]),
+        (5, 1, 33.3, ["10", "27.90", "31.88", "-4.3", "32.94", "-1.1"]),
+        (5, 2, 44.5, ["15", "33.01", "41.45", "-6.9", "43.00", "-3.4"]),
+        (6, 1, 37.4, ["12", "29.80", "35.71", "-4.5", "36.66", "-2.0"]),
+        (6, 2, 49.7, ["18", "35.03", "47.18", "-5.1", "48.55", "-2.3"]),
+        (8, 0, 28.25, ["8", "25.02", "28.05", "-0.7", "28.53", "+1.0"]),
+        (8, 1, 44.2, ["16", "32.94", "43.36", "-1.9", "44.06", "-0.3"]),
+        (8, 2, 59.1, ["24", "38.22", "58.66", "-0.7", "59.60", "+0.8"]),
+    ];
+    let (model, line, fit) = (BatchCosts::of(&M, Head::Screen), StepCosts::measured(), BatchCosts::device());
+    let row_ms = line.window_ms[1] - line.window_ms[0];
+    let mut worst = [0.0f64; 3];
+    let mut wrong = vec![];
+    for (streams, k, ms, want) in want {
+        let (rows, mtp) = (streams * (1 + k), Some(k).filter(|&k| k > 0));
+        let on_line = line.window_ms[0] + (rows - 1) as f64 * row_ms;
+        let off = |x: f64| 100.0 * (x / ms - 1.0);
+        let fitted = fit.program_ms(rows, streams, mtp);
+        let got = [
+            rows.to_string(),
+            fig(model.program_ms(rows, streams, mtp), 2),
+            fig(on_line, 2),
+            format!("{:+.1}", off(on_line)),
+            fig(fitted, 2),
+            format!("{:+.1}", off(fitted)),
+        ];
+        if got != want {
+            wrong.push(format!("{streams} streams at K = {k}: {got:?}"));
+        }
+        let at = if [1, 4, 8].contains(&streams) { 0 } else { 1 };
+        worst[at] = worst[at].max(off(on_line).abs());
+        if (streams, k) != (2, 0) {
+            worst[2] = worst[2].max(off(fitted).abs());
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // The line at the numbers of streams it was fitted to, and at the others; the batch fit but for the
+    // step of a single pass.
+    assert_eq!(worst.map(|w| fig(w, 1)), ["2.9", "8.9", "3.4"]);
+    // One stream's window of 8 rows, which nobody has timed: the step model, the batch fit without a
+    // pass of the MTP block and with one, and the line.
+    let eight = [StepCosts::of(&M, Head::Screen).window_ms[7], fit.alone().window_ms[7], fit.program_ms(8, 1, Some(0)), line.window_ms[7]];
+    assert_eq!(eight.map(|ms| fig(ms, 2)), ["24.05", "25.46", "26.31", "28.05"]);
+    // From the 3 rows of one stream to the 24 of eight, at K = 2, by the row: with everything in it, and
+    // without. What else there is: an entry, and an MTP draft for one stream and for eight.
+    let climb = (fit.program_ms(24, 8, Some(2)) - fit.program_ms(3, 1, Some(2))) / 21.0;
+    let row = fit.rows_ms[2] - fit.rows_ms[1];
+    assert_eq!([climb, row, climb - row, row_ms].map(|ms| fig(ms, 2)), ["1.96", "1.74", "0.22", "1.91"]);
+    assert_eq!([fit.entry_ms, fit.draft_ms[1], fit.draft_ms[8]].map(|ms| fig(ms, 2)), ["0.14", "0.85", "1.62"]);
+    // The MTP drafter charged twice.
+    let twice = line.window_ms[2] + 2.0 * line.behind_ms;
+    assert_eq!([fig(twice, 2), fig(100.0 * (1.0 - line.window_ms[2] / twice), 0)], ["20.19", "8"]);
+    // The acceptance that makes 200 tok/s with 6 and with 7 drafts.
+    assert_eq!([6, 7].map(|k| acceptance_for(k, 0.2 * line.window_ms[k])), ["0.90", "0.90"]);
+    // What a row costs next to the tokens of the step as measured: the acceptance a draft needs for its
+    // row, at the tokens per second of one, four and eight streams with two MTP drafts (1, 4: b809f2a and
+    // ADR-003, 8: ADR-003).
+    assert_eq!([114.8, 229.3, 283.5].map(|tok_s| fig(row_ms * tok_s / 1e3, 2)), ["0.22", "0.44", "0.54"]);
 }
 
 /// The candidates of a two-step drafter: the three best tokens after row 0 and after its best draft.

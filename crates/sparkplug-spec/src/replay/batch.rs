@@ -138,7 +138,7 @@ pub fn replay_batch(
 mod tests {
     use super::*;
     use crate::batch::{BatchConfig, Entry, Packing};
-    use crate::hybrid::{HybridConfig, StepCosts};
+    use crate::hybrid::HybridConfig;
     use crate::lookup::LookupConfig;
     use crate::offer::{Chain, Source};
     use crate::pool::DrafterPool;
@@ -175,12 +175,13 @@ mod tests {
     fn a_batch_of_one_stream_is_the_replay_of_its_requests() {
         let texts = texts();
         let requests: Vec<_> = texts.iter().map(|(tokens, prompt_tokens)| Request { tokens, prompt_tokens: *prompt_tokens }).collect();
-        let mut c = coordinator(BatchConfig::new(1));
+        let cfg = BatchConfig::new(1);
+        let mut c = coordinator(cfg);
         let batch = replay_batch(&mut c, &requests, Some(SimulatedMtp { seed: 3, ..SimulatedMtp::LIVE }), mtp_alone).unwrap();
         let mut one = HybridReport::default();
         for (i, r) in requests.iter().enumerate() {
             let mtp = SimulatedMtp { seed: 3 << 32 | i as u64, ..SimulatedMtp::LIVE };
-            replay_mtp(r.tokens, r.prompt_tokens, mtp, &StepCosts::default(), &mut one).unwrap();
+            replay_mtp(r.tokens, r.prompt_tokens, mtp, &cfg.costs.alone(), &mut one).unwrap();
         }
         assert_eq!((batch.mtp, batch.plain, batch.emitted()), (one.mtp, one.plain, one.emitted()));
         assert!((batch.ms - one.ms).abs() < 1e-6 * one.ms, "{} ms, {} ms", batch.ms, one.ms);

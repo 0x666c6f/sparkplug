@@ -45,6 +45,8 @@ pub struct ReplayConfig {
     pub head: Head,
     /// `Some`: the steps are timed at TP = 2 over this link ([`StepModel::tp2_step_ms`]).
     pub link: Option<Link>,
+    /// `Some`: the steps are timed by these and not by the model. On one Spark, up to 7 drafts.
+    pub costs: Option<StepCosts>,
 }
 
 impl ReplayConfig {
@@ -60,11 +62,25 @@ impl ReplayConfig {
             model: StepModel::REFERENCE,
             head: Head::Screen,
             link: None,
+            costs: None,
         }
+    }
+
+    fn validate(&self) -> Result<(), SpecError> {
+        if self.max_drafts >= MAX_ROWS {
+            return Err(SpecError::Config("at most 63 drafts per step"));
+        }
+        if self.costs.is_some() && (self.max_drafts > MAX_WINDOW_DRAFTS || self.link.is_some()) {
+            return Err(SpecError::Config("step costs are of up to 7 drafts on one Spark"));
+        }
+        Ok(())
     }
 
     /// Modelled time in ms of a step whose window is row 0 and a chain of `drafts` lookup drafts.
     pub fn step_ms(&self, drafts: usize) -> f64 {
+        if let Some(costs) = &self.costs {
+            return costs.window_ms[drafts];
+        }
         let w = Window::chain(drafts);
         match &self.link {
             Some(link) => self.model.tp2_step_ms(&w, Drafter::None, self.head, link),
@@ -72,8 +88,11 @@ impl ReplayConfig {
         }
     }
 
-    /// Modelled time in ms of one MTP draft step.
+    /// Modelled time in ms that one MTP draft step adds to a step.
     pub fn draft_step_ms(&self) -> f64 {
+        if let Some(costs) = &self.costs {
+            return costs.draft_ms;
+        }
         let w = Window::chain(2);
         let ms = |drafter| match &self.link {
             Some(link) => self.model.tp2_step_ms(&w, drafter, self.head, link),
@@ -165,12 +184,13 @@ impl ReplayConfig {
     /// The drafter this configuration replays: a fresh index, `max_drafts`, the policy over the
     /// step model's times.
     pub fn drafter(&self) -> Result<LookupDrafter, SpecError> {
+        self.validate()?;
         let d = LookupDrafter::new(self.lookup, self.max_drafts)?.with_min_match(self.min_match);
         match self.policy {
             DraftPolicy::Fixed => Ok(d),
             DraftPolicy::Economic => {
                 let mut step_ms = [0.0f64; MAX_ROWS];
-                for (k, ms) in step_ms.iter_mut().enumerate() {
+                for (k, ms) in step_ms[..=self.max_drafts].iter_mut().enumerate() {
                     *ms = self.step_ms(k);
                 }
                 d.economic(&step_ms[..=self.max_drafts])
@@ -185,9 +205,6 @@ pub fn replay(tokens: &[TokenId], cfg: &ReplayConfig) -> Result<ReplayReport, Sp
     if cfg.prompt_tokens == 0 || cfg.prompt_tokens > tokens.len() {
         return Err(SpecError::Config("the prompt is 1 token to the whole sequence"));
     }
-    if cfg.max_drafts >= MAX_ROWS {
-        return Err(SpecError::Config("at most 63 drafts per step"));
-    }
     let mut drafter = cfg.drafter()?;
     drafter.begin(&tokens[..cfg.prompt_tokens]);
     replay_with(&mut drafter, tokens, cfg)
@@ -199,6 +216,7 @@ pub fn replay_with(drafter: &mut LookupDrafter, tokens: &[TokenId], cfg: &Replay
     if cfg.prompt_tokens == 0 || cfg.prompt_tokens > tokens.len() {
         return Err(SpecError::Config("the prompt is 1 token to the whole sequence"));
     }
+    cfg.validate()?;
     let max_drafts = cfg.max_drafts.min(drafter.max_drafts());
     let observed_before: [(u64, u64); LEN_BUCKETS] = std::array::from_fn(|b| drafter.index().calibrator().observed(b));
     let mut rep = ReplayReport {
@@ -218,7 +236,7 @@ pub fn replay_with(drafter: &mut LookupDrafter, tokens: &[TokenId], cfg: &Replay
     };
     let mut drafted_last = false;
     let mut step_ms = [0.0f64; MAX_ROWS];
-    for (k, ms) in step_ms.iter_mut().enumerate() {
+    for (k, ms) in step_ms[..=max_drafts].iter_mut().enumerate() {
         *ms = cfg.step_ms(k);
     }
     let mut drafts = [0 as TokenId; MAX_ROWS];
@@ -463,7 +481,7 @@ fn replay_steps(
             at_hand = drafter.mtp_on_demand(most(left - accepted - 1));
             if at_hand > 0 {
                 into.on_demand += 1;
-                into.ms += at_hand as f64 * cfg.costs.draft_ms + cfg.costs.on_demand_ms;
+                into.ms += at_hand as f64 * cfg.costs.behind_ms + cfg.costs.on_demand_ms;
             }
         } else {
             at_hand = drafter.mtp_drafts(next);
@@ -780,34 +798,36 @@ mod tests {
     fn the_hybrid_drafter_leaves_new_text_to_the_mtp_drafter() {
         let s = synth::prose(4, 50_000);
         let rep = hybrid(&s, 7, Some(SimulatedMtp::LIVE));
-        // SPEC.md §4.3: 65.0 % of first drafts, 62.1 % of second ones, 2.054 tokens per 19.31 ms.
+        // SPEC.md §4.3: 65.0 % of first drafts, 62.1 % of second ones, so 2.054 tokens; 18.49 ms on the
+        // measured line.
         assert!(rep.lookup.steps * 100 < rep.steps(), "{rep:?}");
-        assert!((rep.mtp.tokens_per_step() - 2.054).abs() < 0.02 && (rep.tok_s() - 106.4).abs() < 1.0, "{} tok/s", rep.tok_s());
+        assert!((rep.mtp.tokens_per_step() - 2.054).abs() < 0.02 && (rep.tok_s() - 111.1).abs() < 1.0, "{} tok/s", rep.tok_s());
         // The MTP drafter alone, over the same draws. The two part where the hybrid drafter drafts
         // less than two deep or takes a step, and meet again at the next position both stand at.
         let mut mtp = HybridReport::default();
         replay_mtp(&s.0, s.1, SimulatedMtp::LIVE, &StepCosts::default(), &mut mtp).unwrap();
         assert_eq!((mtp.emitted(), mtp.lookup.steps, mtp.on_demand), (rep.emitted(), 0, 0));
-        assert!((mtp.mtp.tokens_per_step() - 2.054).abs() < 0.02 && (mtp.tok_s() - 106.4).abs() < 1.0, "{} tok/s", mtp.tok_s());
+        assert!((mtp.mtp.tokens_per_step() - 2.054).abs() < 0.02 && (mtp.tok_s() - 111.1).abs() < 1.0, "{} tok/s", mtp.tok_s());
         assert!((rep.tok_s() / mtp.tok_s() - 1.0).abs() < 0.002, "{} tok/s against {}", rep.tok_s(), mtp.tok_s());
         // Without it every token is a plain step.
         let alone = hybrid(&s, 7, None);
         assert_eq!((alone.mtp.steps, alone.on_demand), (0, 0));
-        assert!((alone.tok_s() - 70.5).abs() < 0.5, "{} tok/s", alone.tok_s());
+        assert!((alone.tok_s() - 68.2).abs() < 0.5, "{} tok/s", alone.tok_s());
     }
 
     #[test]
     fn the_hybrid_drafter_drafts_copies_deep_and_beats_the_gate_it_replaces() {
-        let resume_ms = 14.19 + 2.0 * 0.85;
+        let costs = StepCosts::default();
+        let (mtp_ms, resume_ms) = (costs.window_ms[2] + 2.0 * costs.draft_ms, costs.window_ms[0] + 2.0 * costs.draft_ms);
         // Copies without a change leave the gate little to lose; those that break do. They are
         // drafted as deep as the window goes, and in the records up to the next field that varies.
         let quotes = |noise| synth::quoting(1, 2_000, 40, 48, noise);
-        for (seq, gain, deep) in [(quotes(0.0), 1.04, 6.9), (quotes(0.1), 1.15, 6.8), (synth::records(2, 60, 8), 1.2, 5.9)] {
-            let gate = ReplayConfig::new(seq.1);
-            let beside: Vec<f64> = (0..=7).map(|n| gate.step_ms(n) + if n > 0 { gate.draft_step_ms() } else { 0.0 }).collect();
-            let mut d = LookupDrafter::new(gate.lookup, 7).unwrap().economic_over(&beside, 106.4).unwrap();
+        for (seq, gain, deep) in [(quotes(0.0), 1.04, 6.9), (quotes(0.1), 1.12, 6.6), (synth::records(2, 60, 8), 1.2, 5.6)] {
+            let gate = ReplayConfig { costs: Some(costs), ..ReplayConfig::new(seq.1) };
+            let beside: Vec<f64> = (0..=7).map(|n| gate.step_ms(n) + if n > 0 { costs.track_ms } else { 0.0 }).collect();
+            let mut d = LookupDrafter::new(gate.lookup, 7).unwrap().economic_over(&beside, 2.054e3 / mtp_ms).unwrap();
             d.begin(&seq.0[..seq.1]);
-            let before = replay_with(&mut d, &seq.0, &gate).unwrap().blended_tok_s_without_on_demand(19.31, 2.054, gate.draft_step_ms(), resume_ms);
+            let before = replay_with(&mut d, &seq.0, &gate).unwrap().blended_tok_s_without_on_demand(mtp_ms, 2.054, costs.track_ms, resume_ms);
             let rep = hybrid(&seq, 7, Some(SimulatedMtp::LIVE));
             assert!(rep.tok_s() > gain * before, "{} tok/s against {before}", rep.tok_s());
             assert!(rep.lookup.drafted as f64 > deep * rep.lookup.steps as f64, "{:?}", rep.depths);
@@ -858,6 +878,11 @@ mod tests {
         assert!(mtp(0).is_err() && mtp(101).is_err() && mtp(100).is_ok() && rep == HybridReport::default());
         assert!(replay(&s.0, &ReplayConfig::new(0)).is_err() && replay(&s.0, &ReplayConfig::new(101)).is_err());
         assert!(replay(&s.0, &ReplayConfig { max_drafts: 64, ..ReplayConfig::new(10) }).is_err());
+        // Step costs know windows of up to 7 drafts, and one Spark.
+        let timed = ReplayConfig { costs: Some(StepCosts::default()), ..ReplayConfig::new(10) };
+        assert!(replay(&s.0, &timed).is_ok());
+        let link = Some(crate::projection::LINK);
+        assert!([ReplayConfig { max_drafts: 8, ..timed }, ReplayConfig { link, ..timed }].iter().all(|cfg| replay(&s.0, cfg).is_err()));
         assert!(next_token_hits(&s.0, 0, LookupConfig::default()).is_err());
         // A sequence that is all prompt emits nothing.
         let rep = replay(&s.0, &ReplayConfig::new(100)).unwrap();

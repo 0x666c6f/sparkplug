@@ -34,7 +34,7 @@
 //! Nothing is allocated after construction (`tests/no_alloc.rs`).
 use std::ops::Range;
 
-use crate::hybrid::{mtp_chain, MtpDrafts};
+use crate::hybrid::{mtp_chain, MtpDrafts, StepCosts};
 use crate::offer::{Chain, Source, MAX_CHAINS, MAX_WINDOW_DRAFTS};
 use crate::pool::{DrafterPool, Lease};
 use crate::projection::{Drafter, Head, StepModel, Window};
@@ -110,6 +110,14 @@ impl BatchCosts {
     /// lone slot, 18.45 ms at K = 2 (ITL p50, b809f2a), is faster than such a line has it.
     pub fn device() -> Self {
         BatchCosts { batch_ms: 2.1, ..Self::line(11.4, 1.74) }
+    }
+
+    /// What a step costs a stream that is alone in it. The passes of the MTP block are apart here, where
+    /// [`StepCosts::measured`] has them in its line.
+    pub fn alone(&self) -> StepCosts {
+        let window_ms = std::array::from_fn(|k| self.program_ms(k + 1, 1, None));
+        let draft_ms = self.draft_ms[1];
+        StepCosts { window_ms, draft_ms, track_ms: draft_ms, behind_ms: draft_ms, ..StepCosts::of(&StepModel::REFERENCE, Head::Screen) }
     }
 
     /// A program of `rows` rows over `entries` streams. `mtp`: the drafts the MTP drafter makes behind
@@ -666,7 +674,7 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hybrid::{HybridConfig, StepCosts};
+    use crate::hybrid::HybridConfig;
     use crate::lookup::LookupConfig;
     use crate::rng::SplitMix64;
 
@@ -682,7 +690,7 @@ mod tests {
     fn a_program_costs_what_the_step_model_says() {
         let c = BatchCosts::of(&StepModel::REFERENCE, Head::Screen);
         // One stream: its step.
-        let alone = StepCosts::default();
+        let alone = StepCosts::of(&StepModel::REFERENCE, Head::Screen);
         for (k, ms) in alone.window_ms.iter().enumerate() {
             assert!((c.program_ms(1 + k, 1, None) - ms).abs() < 1e-9, "{k} drafts: {} against {ms}", c.program_ms(1 + k, 1, None));
         }
