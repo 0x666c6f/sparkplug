@@ -1,6 +1,6 @@
 //! K05 on the device at NemoChonk-Nano's router geometry (512 experts, top-10, d 3072): the gate
-//! and the route select for decode windows of 1 … 8 rows, pruned and unpruned, against the
-//! reference backend through the shadow backend (ids, weights, the Groups record and the control
+//! and the route select for decode windows of 1 … 8 rows and for batches of up to eight windows
+//! (`entry_rows`), pruned and unpruned, against the reference backend through the shadow backend (ids, weights, the Groups record and the control
 //! block's route count). Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
 
@@ -36,7 +36,7 @@ fn unit(i: u64) -> f32 {
 /// A router call over `rows` rows of fresh activations: gate [E, D] BF16, a bias in the range the
 /// checkpoint's has, and room for every output. `dup` copies row 0 into the last row, so that a
 /// window holds two rows with the same routes (a draft that repeats the token).
-fn setup<B: Backend>(b: &mut B, rows: u32, prune: bool, salt: u64, dup: bool) -> SpkRouterArgs {
+fn setup<B: Backend>(b: &mut B, rows: u32, entry_rows: u32, prune: bool, salt: u64, dup: bool) -> SpkRouterArgs {
     let gate: Vec<f32> = (0..(E * D) as u64).map(|i| 0.05 * unit(salt * 7919 + i)).collect();
     let bias: Vec<f32> = (0..E as u64).map(|i| 0.02 * unit(salt * 104_729 + i)).collect();
     let mut x: Vec<f32> = (0..(rows * D) as u64).map(|i| unit(salt * 15_485_863 + i)).collect();
@@ -64,7 +64,8 @@ fn setup<B: Backend>(b: &mut B, rows: u32, prune: bool, salt: u64, dup: bool) ->
         ids: put(b, &vec![0u8; (rows * TOP_K * 4) as usize], MemClass::Scratch),
         weights: put(b, &vec![0u8; (rows * TOP_K * 4) as usize], MemClass::Scratch),
         groups: put(b, &vec![0u8; lay.bytes() as usize], MemClass::Scratch),
-        ctl: put(b, &[0u8; SpkStepCtl::BYTES], MemClass::Control),
+        ctl: put(b, &vec![0u8; rows as usize * SpkStepCtl::BYTES], MemClass::Control),
+        entry_rows,
         routed_scale: 2.5,
         cum_mass: if prune { 0.9 } else { 1.0 },
         top_k: TOP_K,
@@ -79,13 +80,13 @@ fn setup<B: Backend>(b: &mut B, rows: u32, prune: bool, salt: u64, dup: bool) ->
 
 #[test]
 fn decode_windows_meet_the_reference() {
-    for rows in [1u32, 2, 3, 4, 8] {
+    for (rows, entry_rows) in [(1u32, 0u32), (2, 0), (3, 0), (4, 0), (8, 0), (6, 3), (9, 3), (16, 2), (24, 3)] {
         for prune in [false, true] {
             for dup in [false, true] {
                 let (mut b, parity) = ShadowBackend::new().expect("backend");
                 // Three calls on one runtime, each judged on its own.
                 for salt in 0..3 {
-                    let a = setup(&mut b, rows, prune, 3 + rows as u64 + 10 * salt, dup);
+                    let a = setup(&mut b, rows, entry_rows, prune, 3 + rows as u64 + 10 * salt, dup);
                     b.launch(&KernelCall::RouterTopk(&a)).unwrap();
                 }
                 b.sync().unwrap();
@@ -104,8 +105,9 @@ fn decode_windows_meet_the_reference() {
 #[ignore = "timing aid"]
 fn time_the_router_by_rows() {
     let mut b = CudaBackend::new().expect("backend");
-    for rows in [1u32, 2, 3] {
-        let calls: Vec<SpkRouterArgs> = (0..8).map(|s| setup(&mut b, rows, true, 100 + s, false)).collect();
+    for rows in [1u32, 2, 3, 6, 12, 24] {
+        let entry_rows = if rows > 3 { 3 } else { 0 };
+        let calls: Vec<SpkRouterArgs> = (0..8).map(|s| setup(&mut b, rows, entry_rows, true, 100 + s, false)).collect();
         for pass in 0..3 {
             const N: usize = 400;
             let t = Instant::now();

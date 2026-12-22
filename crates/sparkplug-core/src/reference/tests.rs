@@ -310,8 +310,8 @@ fn l3_factor_commit_stands_for_the_full_states() {
     // state after row 0.
     let (mut seen, mut chains, mut shortened) = ([0u32; 3], [0u32; 3], 0);
     for n in 0..steps {
-        let rows = 3 - ((n * 2654435761 >> 13) % 5 / 3) as u32;
-        let commit = (n * 2654435761 >> 17) as u32 % rows;
+        let rows = 3 - (((n * 2654435761) >> 13) % 5 / 3) as u32;
+        let commit = ((n * 2654435761) >> 17) as u32 % rows;
         chains[c.factor_chain() as usize] += 1;
         shortened += u32::from(c.factor_chain() < c.commit_row);
         let mut got = vec![];

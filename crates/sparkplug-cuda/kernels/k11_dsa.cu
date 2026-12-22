@@ -10,6 +10,11 @@
  * Indexer scores are sums of exact products taken in the reference's order as well, hence
  * identical, and the selection is an exact radix select with the reference's tie rule (the higher
  * position wins). Only `x_ln` (scratch, tree sums) and K12 (tolerance 1e-4) differ by rounding.
+ *
+ * A step program over several slots makes one call for all of them (`entry_rows`, ADR-003): row r
+ * is row r % entry_rows of the window of entry r / entry_rows, at that entry's position, in that
+ * entry's KV rows and keys. Every kernel here finds a row's entry through `per`, and the bits of a
+ * row do not depend on the other entries (tests/batch.rs).
  */
 #include "common.cuh"
 
@@ -83,18 +88,25 @@ struct DsaP {
   uint16_t* x_ln;           /* [rows, d] */
   int32_t* sel;             /* [rows, topk] */
   float* scores;            /* [group, stride] */
-  const SpkStepCtl* ctl;
-  const SpkSlotView* slot;
+  const SpkStepCtl* ctl;    /* entry e's at e · ctl_stride */
+  const SpkSlotView* slot;  /* entry e's at e · slot_stride */
+  uint64_t ctl_stride, slot_stride;
   uint64_t start_position;
   float hs;
+  uint32_t per;             /* rows of an entry; kOneEntry when the call is one entry */
   uint32_t rows, kv_layer, topk, from_ctl, commit, qh, hd, ih, idim, d;
   uint32_t stride, first, group;
   uint32_t span;           /* positions a scan block takes at a time */
 };
 
-/* The position of row 0: absolute, or an offset from the step's position (0 in the trunk, j − 1
- * in the drafter's pass j). */
-__device__ __forceinline__ uint64_t dsa_base(const DsaP& p) { return p.from_ctl ? p.ctl->position + p.start_position : p.start_position; }
+/* `per` of a call that is one entry: every row r has r / per = 0 and r % per = r. */
+constexpr uint32_t kOneEntry = 0xFFFFFFFFu;
+
+/* The position of row 0 of entry e: absolute, or an offset from the step's position (0 in the
+ * trunk, j − 1 in the drafter's pass j). */
+__device__ __forceinline__ uint64_t dsa_base(const DsaP& p, uint32_t e) {
+  return p.from_ctl ? row_at(p.ctl, p.ctl_stride, e)->position + p.start_position : p.start_position;
+}
 
 /* K11 append, the indexer projection kw = wk_wp · x: grid (outputs / 8, rows of the group), one
  * warp per output. A lane owns elements 2l and 2l + 1 of every 64 — one u32 of the row's 128-byte
@@ -194,8 +206,9 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
   const uint32_t r = p.commit ? p.ctl->commit_row : p.first + blockIdx.x;
   if (r >= p.rows) return;
-  const uint64_t pos = dsa_base(p) + r;
-  const SpkSlotView* sv = p.slot;
+  const uint32_t e = r / p.per;
+  const uint64_t pos = dsa_base(p, e) + r % p.per;
+  const SpkSlotView* sv = row_at(p.slot, p.slot_stride, e);
   /* The reference rejects a position past the capacity; a kernel can only decline to store. */
   const bool store = pos < sv->capacity_tokens && p.kv_layer < sv->kv_layers;
   const uint32_t hd = p.hd, ng = (hd + 127u) / 128u, d = p.d;
@@ -349,33 +362,39 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
  * (R rows, `span` positions) items in turn, so the grid does not depend on the context length,
  * which the launcher cannot read. An item's key records are contiguous: the block copies them into
  * shared memory with whole-line loads (M1_NOTES.md §5.2) and each thread scores its position for
- * the R rows from there, in the reference's order for each (row, head). Neighbouring rows see the
- * same keys, so a copy serves R rows, and a thread keeps R · heads independent sums: one chain per
- * thread left the scan bound by the latency of its adds. Shared: keys[span][idim + 4] |
- * q[R][heads][idim]. */
+ * the R rows from there, in the reference's order for each (row, head). Neighbouring rows of an
+ * entry see the same keys, so a copy serves R rows, and a thread keeps R · heads independent sums:
+ * one chain per thread left the scan bound by the latency of its adds. In a batch every entry has
+ * as many items as the one furthest on; those past an entry's own keys are skipped. Shared:
+ * keys[span][idim + 4] | q[R][heads][idim]. */
 template <uint32_t R>
 __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
   spk_pdl_entry();
   extern __shared__ uint32_t keysm[];
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
-  const uint64_t base = dsa_base(p);
+  /* A batch is one group (p.first = 0). */
   const uint32_t r0 = p.commit ? p.ctl->commit_row : p.first, nrows = p.commit ? 1u : p.group;
   if (r0 >= p.rows) return;
-  const SpkSlotView* sv = p.slot;
-  const uint64_t cap = sv->capacity_tokens;
-  const uint8_t* keys = (const uint8_t*)sv->index_keys[p.kv_layer];
   const uint32_t ikb = p.idim + 4u, span = p.span, ih = p.ih, idim = p.idim;
   float* q = (float*)(keysm + span * (ikb / 4u));
-  const uint32_t nq = (nrows + R - 1u) / R;
-  const uint64_t chunks = (base + r0 + nrows + span - 1u) / span;
+  const uint32_t own = p.per < nrows ? p.per : nrows, ne = nrows / own, nq = (own + R - 1u) / R;
+  uint64_t far = 0u;
+#pragma unroll
+  for (uint32_t e = 0; e < SPK_MAX_ENTRIES; e++) {
+    const uint64_t b = e < ne ? dsa_base(p, e) : 0u;
+    far = b > far ? b : far;
+  }
+  const uint64_t chunks = (far + r0 + own + span - 1u) / span;
   uint32_t staged = 0xFFFFFFFFu;
-  for (uint64_t item = blockIdx.x; item < nq * chunks; item += gridDim.x) {
-    const uint32_t gq = (uint32_t)(item / chunks);
+  for (uint64_t item = blockIdx.x; item < (uint64_t)(ne * nq) * chunks; item += gridDim.x) {
+    const uint32_t g = (uint32_t)(item / chunks), e = g / nq, in = (g % nq) * R;
     const uint64_t c0 = (item % chunks) * span;
-    const uint32_t ra = r0 + gq * R, nr = r0 + nrows - ra < R ? r0 + nrows - ra : R;
+    const uint32_t ra = r0 + e * own + in, nr = own - in < R ? own - in : R;
+    const SpkSlotView* sv = row_at(p.slot, p.slot_stride, e);
+    const uint64_t cap = sv->capacity_tokens;
     /* Positions the item's first row sees, in 64 bits from the start (a 32-bit row index added to
      * the base trips the uniform-LEA tripwire of build.rs). */
-    const uint64_t vis0 = base + (uint64_t)r0 + (uint64_t)gq * R + 1u;
+    const uint64_t vis0 = dsa_base(p, e) + (uint64_t)r0 + (uint64_t)in + 1u;
     /* Rows of the item that score positions of this span; the last one sees the most. */
     uint32_t live = 0u;
 #pragma unroll
@@ -385,14 +404,15 @@ __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
     }
     if (live == 0u) continue;
     const uint64_t vmax = vis0 + (31u - __clz(live));
-    if (gq != staged) {
+    if (g != staged) {
       for (uint32_t i = tid; i < R * ih * idim; i += 256u) {
         const uint32_t k = i / (ih * idim);
         q[i] = k < nr ? bf16_to_f32(p.q_idx[(uint64_t)(ra + k) * ih * idim + i % (ih * idim)]) : 0.0f;
       }
-      staged = gq;
+      staged = g;
     }
     /* The item's key records, line by line; the copy starts the first record at offset 0. */
+    const uint8_t* keys = (const uint8_t*)sv->index_keys[p.kv_layer];
     const uint32_t n = vmax - c0 < span ? (uint32_t)(vmax - c0) : span, bytes = n * ikb;
     const uintptr_t a = (uintptr_t)(keys + c0 * ikb), a0 = a & ~(uintptr_t)127u;
     const uint32_t o = (uint32_t)(a - a0), nl = (o + bytes + 127u) >> 7;
@@ -472,9 +492,10 @@ __global__ void __launch_bounds__(kSelWarps * 32) k_dsa_select(DsaP p) {
   const uint32_t gr = p.commit ? 0u : blockIdx.x;
   const uint32_t r = p.commit ? p.ctl->commit_row : p.first + blockIdx.x;
   if (r >= p.rows) return;
-  const uint64_t visible = dsa_base(p) + r + 1u;
+  const uint32_t en = r / p.per;
+  const uint64_t visible = dsa_base(p, en) + r % p.per + 1u;
   int32_t* sel = p.sel + (uint64_t)r * p.topk;
-  if (visible <= p.topk || visible > p.stride || visible > p.slot->capacity_tokens) {
+  if (visible <= p.topk || visible > p.stride || visible > row_at(p.slot, p.slot_stride, en)->capacity_tokens) {
     /* Everything visible, then −1. (Past the scratch or the capacity: nothing; the reference
      * rejects such a call.) */
     const uint64_t n = visible <= p.topk ? visible : 0u;
@@ -584,8 +605,10 @@ struct SmqaP {
   uint16_t* out;
   float* parts;
   const SpkStepCtl* ctl;
-  const SpkSlotView* slot;
+  const SpkSlotView* slot; /* entry e's at e · slot_stride */
+  uint64_t slot_stride;
   float scale;
+  uint32_t per; /* rows of an entry, as in DsaP */
   uint32_t rows, kv_layer, heads, hd, topk, commit;
   uint32_t nblk, cpb; /* blocks a row is split over; chunks each of them walks */
 };
@@ -630,7 +653,7 @@ __global__ void __launch_bounds__(256, 2) k_smqa(SmqaP p) {
   int32_t* spos = (int32_t*)(wv + ng * kChunk * kSmqaHeads);
   float* run = (float*)(spos + kChunk);
   uint32_t* flag = (uint32_t*)(run + 3u * kSmqaHeads);
-  const SpkSlotView* sv = p.slot;
+  const SpkSlotView* sv = row_at(p.slot, p.slot_stride, r / p.per);
   const uint64_t cap = sv->capacity_tokens;
   const uint8_t* kv = (const uint8_t*)sv->kv_rows[p.kv_layer];
   const uint16_t* qr = p.qkv + (uint64_t)r * (H + 2u) * hd;
@@ -829,7 +852,7 @@ __global__ void __launch_bounds__(256, 2) k_smqa_tc(SmqaP p) {
   int32_t* spos = (int32_t*)(pa + ng * 2u * kSmqaHeads * kPaStride);
   float* run = (float*)(spos + kChunk);
   uint32_t* flag = (uint32_t*)(run + 3u * kSmqaHeads);
-  const SpkSlotView* sv = p.slot;
+  const SpkSlotView* sv = row_at(p.slot, p.slot_stride, r / p.per);
   const uint64_t cap = sv->capacity_tokens;
   const uint8_t* kv = (const uint8_t*)sv->kv_rows[p.kv_layer];
   const uint16_t* qr = p.qkv + (uint64_t)r * (H + 2u) * hd;
@@ -1115,8 +1138,13 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
   SPK_ARGS(rt, a, "K11");
   SPK_REQUIRE(rt, a->slot, "K11: DSA needs the active-slot record");
   SPK_REQUIRE(rt, a->rows > 0 && a->head_dim > 0 && a->idx_dim > 0 && a->idx_heads > 0, "K11: empty geometry");
-  const bool commit = a->row_sel == SPK_ROWS_COMMIT;
+  const bool commit = a->row_sel == SPK_ROWS_COMMIT, batch = a->entry_rows != 0;
   SPK_REQUIRE(rt, !(commit || a->from_ctl) || a->ctl, "K11: null ctl");
+  if (batch) {
+    SPK_REQUIRE(rt, !commit && a->rows % a->entry_rows == 0 && a->rows / a->entry_rows <= SPK_MAX_ENTRIES,
+                "K11: %u rows are not up to %u whole entries of %u", a->rows, (uint32_t)SPK_MAX_ENTRIES, a->entry_rows);
+    SPK_REQUIRE(rt, !(a->ops & SPK_DSA_TOPK) || a->rows <= a->scores_rows, "K11: the scores scratch holds %u rows, the batch has %u", a->scores_rows, a->rows);
+  }
   if (a->head_dim > kMaxHeadDim || a->head_dim % 4u != 0 || a->idx_dim % 4u != 0 || a->idx_heads > kMaxIdxHeads || a->idx_dim + a->idx_heads > kMaxIdx)
     return spk_fail(rt, SPK_E_UNSUPPORTED, "K11: head_dim %u, idx_dim %u or idx_heads %u is outside what the kernel handles", a->head_dim, a->idx_dim, a->idx_heads);
   DsaP p = {};
@@ -1139,6 +1167,9 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
   p.scores = (float*)a->scores;
   p.ctl = a->ctl;
   p.slot = a->slot;
+  p.ctl_stride = sizeof(SpkStepCtl);
+  p.slot_stride = sizeof(SpkSlotView);
+  p.per = batch ? a->entry_rows : kOneEntry;
   p.start_position = a->start_position;
   p.hs = 1.0f / (sqrtf((float)a->idx_dim) * sqrtf((float)a->idx_heads));
   p.rows = a->rows;
@@ -1168,7 +1199,7 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
     for (uint32_t first = 0; first < blocks; first += (uint32_t)(cap < blocks ? cap : blocks)) {
       p.first = first;
       p.group = (uint32_t)(blocks - first < cap ? blocks - first : cap);
-      if (!commit && !a->from_ctl && p.group >= kDotRows && kDotRows * p.d * 2u <= 48u * 1024u)
+      if (!commit && (batch || !a->from_ctl) && p.group >= kDotRows && kDotRows * p.d * 2u <= 48u * 1024u)
         spk_launch(rt, k_dsa_dots_rows, dim3((nout + 7u) / 8u, (p.group + kDotRows - 1u) / kDotRows), 256, kDotRows * p.d * 2u, p);
       else
         spk_launch(rt, k_dsa_dots, dim3((nout + 7u) / 8u, p.group), 256, p.d * 2u, p);
@@ -1185,12 +1216,16 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
       p.first = first;
       p.group = blocks - first < a->scores_rows ? blocks - first : a->scores_rows;
       if (a->from_ctl || commit || a->start_position + first + p.group > a->topk) {
-        /* Four rows per copy when their q fits next to the keys in the default 48 KB. */
-        const size_t keys = (size_t)p.span * (a->idx_dim + 4u), q4 = 4u * a->idx_heads * a->idx_dim * 4u;
-        if (p.group >= 4u && !commit && keys + q4 <= 48u * 1024u)
-          spk_launch(rt, k_dsa_scan<4>, (uint32_t)rt->sm_count * 2u, 256, keys + q4, p);
+        /* As many rows per copy as an entry has, up to four, when their q fits next to the keys in
+         * the default 48 KB. A window on its own fills the device with one row a copy. */
+        const size_t keys = (size_t)p.span * (a->idx_dim + 4u), q1 = a->idx_heads * a->idx_dim * 4u;
+        const uint32_t own = batch ? a->entry_rows : p.group;
+        if (own >= 4u && !commit && keys + 4u * q1 <= 48u * 1024u)
+          spk_launch(rt, k_dsa_scan<4>, (uint32_t)rt->sm_count * 2u, 256, keys + 4u * q1, p);
+        else if (own >= 2u && batch && keys + 3u * q1 <= 48u * 1024u)
+          spk_launch(rt, k_dsa_scan<3>, (uint32_t)rt->sm_count * 2u, 256, keys + 3u * q1, p);
         else
-          spk_launch(rt, k_dsa_scan<1>, (uint32_t)rt->sm_count * 2u, 256, keys + q4 / 4u, p);
+          spk_launch(rt, k_dsa_scan<1>, (uint32_t)rt->sm_count * 2u, 256, keys + q1, p);
         SPK_TRY(spk_launched(rt, "K11 dsa_index_topk scan"));
       }
       spk_launch(rt, k_dsa_select, p.group, kSelWarps * 32u, 0, p);
@@ -1206,6 +1241,7 @@ extern "C" SpkStatus spk_k_smqa_attend(SpkRt* rt, const SpkSmqaArgs* a) {
   SPK_REQUIRE(rt, a->rows > 0 && a->heads > 0 && a->head_dim > 0 && a->topk > 0 && a->qkv && a->sel && a->out, "K12: empty geometry or null buffer");
   const bool commit = a->row_sel == SPK_ROWS_COMMIT;
   SPK_REQUIRE(rt, !commit || a->ctl, "K12: null ctl");
+  SPK_REQUIRE(rt, a->entry_rows == 0 || (!commit && a->rows % a->entry_rows == 0), "K12: %u rows are not whole entries of %u", a->rows, a->entry_rows);
   if (a->head_dim % 4u != 0 || a->head_dim > kMaxHeadDim || a->heads > kSmqaHeads)
     return spk_fail(rt, SPK_E_UNSUPPORTED, "K12: %u heads of %u are outside what the kernel handles (at most %u heads of at most %u, a multiple of 4)",
                     a->heads, a->head_dim, kSmqaHeads, kMaxHeadDim);
@@ -1215,13 +1251,17 @@ extern "C" SpkStatus spk_k_smqa_attend(SpkRt* rt, const SpkSmqaArgs* a) {
    * `parts` holds. Many rows fill the device by themselves: one block each, no second launch.
    * A decode window (the sampled row and up to kSmqaDecodeRows − 1 drafts) is split as one row is:
    * the split is the order of a row's sums, and a row verified in a window has to come out as it
-   * does alone at K = 0 (G-X1). */
-  const uint32_t wide = (uint32_t)rt->sm_count * 2u / (rows <= kSmqaDecodeRows ? 1u : rows);
+   * does alone at K = 0 (G-X1). For the same reason an entry of a batch is split as if it were the
+   * whole call. */
+  const uint32_t own = a->entry_rows ? a->entry_rows : rows;
+  const uint32_t wide = (uint32_t)rt->sm_count * 2u / (own <= kSmqaDecodeRows ? 1u : own);
   uint32_t nblk = !a->parts ? 1u : (wide < nchunks ? wide : nchunks);
-  while (nblk > 1u && (uint64_t)rows * smqa_row_floats(a->heads, a->head_dim, nblk) > a->parts_floats) nblk--;
+  while (nblk > 1u && (uint64_t)own * smqa_row_floats(a->heads, a->head_dim, nblk) > a->parts_floats) nblk--;
   if (nblk < 1u) nblk = 1u;
   const uint32_t cpb = (nchunks + nblk - 1u) / nblk;
   nblk = (nchunks + cpb - 1u) / cpb;
+  SPK_REQUIRE(rt, nblk == 1u || (uint64_t)rows * smqa_row_floats(a->heads, a->head_dim, nblk) <= a->parts_floats,
+              "K12: parts holds %u floats, too few for the batch's %u rows", a->parts_floats, rows);
   SmqaP p = {};
   p.qkv = (const uint16_t*)a->qkv;
   p.sel = (const int32_t*)a->sel;
@@ -1229,6 +1269,8 @@ extern "C" SpkStatus spk_k_smqa_attend(SpkRt* rt, const SpkSmqaArgs* a) {
   p.parts = (float*)a->parts;
   p.ctl = a->ctl;
   p.slot = a->slot;
+  p.slot_stride = sizeof(SpkSlotView);
+  p.per = a->entry_rows ? a->entry_rows : kOneEntry;
   p.scale = 1.0f / sqrtf((float)a->head_dim);
   p.rows = a->rows;
   p.kv_layer = a->kv_layer;

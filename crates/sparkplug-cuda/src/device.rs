@@ -37,6 +37,8 @@ pub const HEAD_PART_CALLS: u32 = 16;
 fn serves_entries(call: &KernelCall<'_>) -> bool {
     match call {
         KernelCall::GdpDecode(_) => true,
+        KernelCall::DsaIndex(a) => a.row_sel == SPK_ROWS_ALL,
+        KernelCall::SmqaAttend(a) => a.row_sel == SPK_ROWS_ALL,
         // The Q2 screens of the main head and of the draft head; the full head runs per entry.
         KernelCall::HeadScreen(a) => a.ops & SPK_HEAD_FULL == 0,
         _ => false,
