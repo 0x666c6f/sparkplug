@@ -909,12 +909,15 @@ token — 75 times the KV arena's 5,940 B per token — so retention is sparse a
 | Kind | Where | Kept | Purpose |
 |---|---|---|---|
 | **Tail** | the two most recent grid positions reached during decode | while the slot lives | continue the same conversation: the next turn's prompt extends this response |
-| **Turn** | `L − 1` and `floor64(prompt end)` of each request, `L` its prompt's length | last `turn_keep` (8) turns per slot | regenerate (`L − 1`: the repeat starts with a decode step, no prefill pass), edit the last message, branch |
+| **Turn** | `L − 1` and `floor64(prompt end)` of each request, `L` its prompt's length | last `turn_keep` (8) turns per slot | regenerate (`L − 1`: the repeat starts with a decode step, no prefill pass), edit the last message |
+| **Branch** | `floor64` of the point where a prompt parts from a cached history that goes on another way | as the request's turn checkpoints, of which it is one, but it outlives the anchors | the next prompt that begins the same way |
 | **Anchor** | every `anchor_interval` (4,096) tokens | within budget | deep rewind without recomputing from 0 |
 
-All checkpoints share one byte budget (`checkpoint_budget`, default 4 GiB). Eviction order: turn
-checkpoints of the least recently used slot, oldest first; then its anchors, coarsest spacing last; a
-slot's tail checkpoints go only with the slot. Slots themselves are evicted least recently used when a
+All checkpoints share one byte budget (`checkpoint_budget`, default 4 GiB). Slot by slot from the least
+recently used, eviction takes the plain turn checkpoints, oldest first; then the anchors, coarsest spacing
+last; then the branch checkpoints, oldest first. The deepest checkpoint before a slot's tails goes after all of
+these, whatever its kind: a prompt that parts from the conversation between it and the tails can resume from
+nothing nearer. The tails go only with the slot. Slots themselves are evicted least recently used when a
 new slot is needed. For a 131,072-token conversation, 32 anchors are 0.91 GB `[ESTIMATE: 32 × 28,409,856 B]`.
 
 How checkpoints are produced:
