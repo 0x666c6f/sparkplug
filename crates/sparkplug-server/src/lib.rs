@@ -523,16 +523,18 @@ async fn own_up(req: Request, next: Next) -> Response {
 
 async fn authenticate(State(s): State<AppState>, headers: HeaderMap, req: Request, next: Next) -> Response {
     if let Some(key) = &s.0.cfg.api_key {
-        let ok = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|t| constant_time_eq(t.as_bytes(), key.as_bytes()));
-        if !ok {
+        if !bearer(&headers).is_some_and(|token| constant_time_eq(token.as_bytes(), key.as_bytes())) {
             return ApiError::invalid_api_key().into_response();
         }
     }
     next.run(req).await
+}
+
+/// The token of `Authorization: Bearer TOKEN`. The name of the scheme may be written in any case
+/// (RFC 9110 §11.1); the token is taken as it stands.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("Bearer").then_some(token)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

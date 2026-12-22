@@ -85,6 +85,7 @@ All notable changes to this project are documented in this file. The format is b
 - A stop no longer gives an engine that hangs time to save.
 - A stop lets the engine finish every request that it has taken. One that it had taken a moment before was refused with
   503 `shutting_down`, or its stream ended with that error, as if it still waited for a slot.
+- `Bearer` in `Authorization: Bearer KEY` may be written in any case, as RFC 9110 has it. `bearer` was refused with 401.
 
 ## [0.1.0] - 2026-12-22
 

@@ -429,9 +429,10 @@ sparkplug convert --base nemochonk-nano.splug \
 ## 6. HTTP contract
 
 Base URL `http://<host>:<port>`. JSON bodies are UTF-8. If `--api-key` is set every endpoint except
-`/healthz`, `/health` and `/metrics` requires `Authorization: Bearer <key>`. A W3C `traceparent` header
-makes the request part of the caller's trace: `--otlp-endpoint` exports its spans there, and the request log
-(`trace_id`) and the flight record name it. A malformed header counts as none, and so do two.
+`/healthz`, `/health` and `/metrics` requires `Authorization: Bearer <key>`. `Bearer` may be written in any
+case; one space and the exact key follow. A W3C `traceparent` header makes the request part of the caller's
+trace: `--otlp-endpoint` exports its spans there, and the request log (`trace_id`) and the flight record name
+it. A malformed `traceparent` counts as none, and so do two.
 
 The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), which a test holds against the server, and
 [SDK.md](SDK.md) shows how to use the server from Python.
