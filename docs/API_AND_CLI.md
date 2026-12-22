@@ -380,6 +380,9 @@ data: [DONE]
   a step whose tokens span reasoning and content yields two chunks.
 - Text is flushed only at complete UTF-8 sequences; a stop-string match holds back at most
   `longest stop − 1` characters.
+- With `logprobs`, a chunk carries the entries of every token since the last one that had any, those
+  without text of their own (markers, `</s>`) included. After 64 tokens without text they come in a
+  chunk with an empty `delta`.
 - The usage chunk is sent only with `stream_options.include_usage`.
 - While a request is queued or prefilling, a comment line `: keep-alive` is sent every 15 s.
 - An error after streaming has begun is sent as `data: {"error":{…}}` and the connection is closed

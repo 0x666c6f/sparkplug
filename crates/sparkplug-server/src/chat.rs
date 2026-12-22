@@ -85,9 +85,10 @@ pub(crate) struct Turn {
     pub consumed: u32,
     pub cut: Option<Cut>,
     pub message: MessageOut,
-    /// One entry per consumed token, when the request asked for log-probabilities.
-    pub logprobs: Vec<Json>,
-    logprobs_sent: usize,
+    /// The log-probabilities of the tokens consumed since they were last taken, when the request
+    /// asked for them: one entry per token, written out, with commas between.
+    logprobs: String,
+    logprobs_pending: usize,
 }
 
 impl Turn {
@@ -105,8 +106,8 @@ impl Turn {
             consumed: 0,
             cut: None,
             message: MessageOut::default(),
-            logprobs: vec![],
-            logprobs_sent: 0,
+            logprobs: String::new(),
+            logprobs_pending: 0,
         };
         let mut out = vec![];
         first.into_iter().for_each(|p| turn.emit(p, &mut out));
@@ -169,7 +170,11 @@ impl Turn {
             self.consumed += 1;
             if let (true, Some(lp)) = (self.want_logprobs, logprobs.and_then(|l| l.get(i))) {
                 let entry = self.logprob_entry(lp);
-                self.logprobs.push(entry);
+                if self.logprobs_pending > 0 {
+                    self.logprobs.push(',');
+                }
+                entry.write(&mut self.logprobs);
+                self.logprobs_pending += 1;
             }
             let flow = self.parser.push(id, &mut parsed);
             let mut pieces = vec![];
@@ -209,14 +214,14 @@ impl Turn {
         self.message.tool_calls.iter().filter(|c| serde_json::from_str::<serde::de::IgnoredAny>(&c.arguments).is_err()).count() as u64
     }
 
-    /// Entries not yet attached to a stream chunk.
+    /// Hands over the entries of the tokens since the last call; `None` if none were asked for.
     fn take_logprobs(&mut self) -> Option<Json> {
         if !self.want_logprobs {
             return None;
         }
-        let pending = self.logprobs[self.logprobs_sent..].to_vec();
-        self.logprobs_sent = self.logprobs.len();
-        Some(Json::object([("content", Json::Array(pending))]))
+        self.logprobs_pending = 0;
+        let entries = std::mem::take(&mut self.logprobs);
+        Some(Json::object([("content", Json::Written(format!("[{entries}]")))]))
     }
 
     /// `{"token", "logprob", "bytes"}` of a token: a regular token is its bytes, a special token
@@ -293,7 +298,8 @@ fn tool_call_json(index: Option<usize>, c: &ToolCallOut) -> Json {
 }
 
 /// The non-streaming body (§6.2).
-fn completion_json(meta: &Meta, turn: &Turn, finish: &str, usage: &UsageOut, field: ReasoningField) -> Json {
+fn completion_json(meta: &Meta, turn: &mut Turn, finish: &str, usage: &UsageOut, field: ReasoningField) -> Json {
+    let logprobs = Json::from(turn.take_logprobs());
     let m = &turn.message;
     let mut message = Json::object([("role", "assistant".into())]);
     // `null` when the model only called tools.
@@ -306,7 +312,6 @@ fn completion_json(meta: &Meta, turn: &Turn, finish: &str, usage: &UsageOut, fie
     if !m.tool_calls.is_empty() {
         message.insert("tool_calls", Json::Array(m.tool_calls.iter().map(|c| tool_call_json(None, c)).collect()));
     }
-    let logprobs = if turn.want_logprobs { Json::object([("content", Json::Array(turn.logprobs.clone()))]) } else { Json::Null };
     let choice = Json::object([("index", 0u32.into()), ("message", message), ("logprobs", logprobs), ("finish_reason", finish.into())]);
     let mut body = meta.envelope("chat.completion");
     body.insert("choices", vec![choice].into());
@@ -345,6 +350,10 @@ fn delta_json(piece: &Piece, field: ReasoningField) -> Json {
 fn sse(json: &Json) -> Bytes {
     Bytes::from(format!("data: {}\n\n", json.compact()))
 }
+
+/// Log-probabilities travel with the text of their tokens. After this many tokens without any (the
+/// name of a tool call that does not end) they get a chunk of their own.
+const SILENT_LOGPROBS: usize = 64;
 
 const SSE_DONE: &[u8] = b"data: [DONE]\n\n";
 const SSE_KEEP_ALIVE: &[u8] = b": keep-alive\n\n";
@@ -631,7 +640,8 @@ async fn blocking(mut run: Run, conn: Option<Conn>) -> Response {
     };
     match finished {
         Ok(f) => {
-            let body = completion_json(&run.meta, &run.turn, f.finish, &f.usage, run.s.config().reasoning_field);
+            let field = run.s.config().reasoning_field;
+            let body = completion_json(&run.meta, &mut run.turn, f.finish, &f.usage, field);
             ([(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body.compact()).into_response()
         }
         Err(e) => e.into_response(),
@@ -714,11 +724,15 @@ async fn deliver(run: &mut Run, first: Vec<Piece>, out: &mut Outbox, conn: Optio
             let logprobs = if i == 0 { run.turn.take_logprobs() } else { None };
             out.push(sse(&chunk_json(&run.meta, delta_json(piece, field), logprobs, None)))?;
         }
+        if end.is_none() && run.turn.logprobs_pending >= SILENT_LOGPROBS {
+            let logprobs = run.turn.take_logprobs();
+            out.push(sse(&chunk_json(&run.meta, Json::Object(vec![]), logprobs, None)))?;
+        }
         match end {
             None => continue,
             Some(Ok(f)) => {
                 // Log-probabilities of tokens that produced no text (the EOS) travel with the last chunk.
-                let logprobs = run.turn.take_logprobs().filter(|lp| lp.get("content").and_then(Json::as_array).is_some_and(|a| !a.is_empty()));
+                let logprobs = if run.turn.logprobs_pending > 0 { run.turn.take_logprobs() } else { None };
                 out.push(sse(&chunk_json(&run.meta, Json::Object(vec![]), logprobs, Some(f.finish))))?;
                 if run.include_usage {
                     let mut usage = run.meta.envelope("chat.completion.chunk");

@@ -293,6 +293,11 @@ impl Rig {
         out
     }
 
+    /// The special token `name`.
+    pub fn tok_id(&self, name: &str) -> TokenId {
+        self.tok.special(name).unwrap_or_else(|| panic!("no special token {name}"))
+    }
+
     /// The token that is the single byte `b`.
     pub fn byte(&self, b: u8) -> TokenId {
         (0..self.tok.vocab_size()).find(|&id| self.tok.token_bytes(id) == [b]).unwrap_or_else(|| panic!("no token for byte {b:#04x}"))
