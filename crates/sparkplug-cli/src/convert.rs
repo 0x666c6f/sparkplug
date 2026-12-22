@@ -51,7 +51,7 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     let recipe = match a.recipe.as_str() {
         "auto" => sparkplug_format::convert::default_recipe(&ckpt)?,
         name => RecipeId::from_name(name)
-            .ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, w25-int4-mxfp8, mxfp4, int4, packed-int4, fp8 or int4-fp8)")))?,
+            .ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, w25-int4-mxfp8, mxfp4, int4, packed-int4, fp8, nvfp4 or int4-fp8)")))?,
     };
     let mut o = ConvertOptions::new(&ckpt, &out);
     o.drafter = a.drafter.clone();

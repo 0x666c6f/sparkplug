@@ -36,7 +36,7 @@ pub use delta::{DeltaState, GatedDeltaNet};
 pub use draft::DraftLayer;
 pub use moe::{Expert, Moe};
 pub use ngram::{MemoryTable, NgramContext, NgramHash, NgramLayer, NgramState, NgramTable};
-pub use program::Qwen4Arch;
+pub use program::{Qwen4Arch, MAX_DRAFTS};
 pub use residual::{GatedResidual, Mixed};
 pub use sparse::{IndexState, Selection, SparseAttention, SparseIndex, SparseState};
 

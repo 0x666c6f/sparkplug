@@ -1,18 +1,20 @@
 //! The tiny Qwen4 MoE fixture: a seeded, scaled-down checkpoint with the names, the shapes and the
 //! `config.json` of the released model — text model, n-gram table, draft layer and vision tower — in
-//! either released form ([`crate::convert::qwen4`]).
+//! any released form ([`crate::convert::qwen4`]).
 //!
 //! Five blocks: three with Gated DeltaNet, the second of them behind the n-gram layer, and two with
 //! sparse attention, whose budget of 16 tokens a prompt of a few dozen exceeds. An expert's matrices
 //! are larger than an FP8 scale's block of 128 × 128 and not a multiple of it in either direction.
 //!
-//! The two forms hold the same numbers: an E4M3 value times a scale of four significant bits is
-//! exact in BF16. `tests/data/qwen4_moe_ref.py` in `sparkplug-models` runs transformers' own model on
-//! the BF16 form; the artifact (arch `tiny_qwen4`) is made of the other.
+//! The BF16 and the FP8 form hold the same numbers: an E4M3 value times a scale of four significant bits
+//! is exact in BF16. `tests/data/qwen4_moe_ref.py` in `sparkplug-models` runs transformers' own model on
+//! the BF16 form; the artifacts (arch `tiny_qwen4`) are made of the others. In the NVFP4 form the blocks'
+//! experts are those numbers in the nearest codes, with ModelOpt's scales, and all else is the same again.
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use sparkplug_core::numerics::{e4m3_to_f32, f32_bytes, f32_to_e4m3, round_bf16};
+use sparkplug_core::layouts::ExpertGeom;
+use sparkplug_core::numerics::{e2m1_to_f32, e4m3_to_f32, f32_bytes, f32_to_e4m3, round_bf16};
 use sparkplug_core::RecipeId;
 
 use super::dense::bf16_bytes;
@@ -106,6 +108,23 @@ pub fn config_json(form: Form) -> Value {
             "weight_block_size": [FP8_BLOCK, FP8_BLOCK], "modules_to_convert": ["ple.ple_embedding.ngram_embedding"], "modules_to_not_convert": ["lm_head"],
         });
     }
+    if form == Form::Nvfp4 {
+        let experts: Vec<String> = (0..LAYERS).map(|l| format!("model.language_model.layers.{l}.mlp.experts")).collect();
+        let table = format!("model.language_model.layers.{NGRAM_BLOCK}.ple.ple_embedding.ngram_embedding");
+        let numbers = |bits: u32| json!({"dynamic": false, "num_bits": bits, "type": "float"});
+        let mut in_groups = numbers(4);
+        in_groups["group_size"] = json!(16);
+        let mut layers: serde_json::Map<String, Value> = experts.iter().map(|e| (e.clone(), json!({"quant_algo": "NVFP4", "group_size": 16}))).collect();
+        layers.insert(table.clone(), json!({"quant_algo": "FP8"}));
+        c["quantization_config"] = json!({
+            "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "producer": {"name": "modelopt", "version": "0.0.0"},
+            "config_groups": {
+                "group_0": {"input_activations": in_groups, "weights": in_groups, "targets": experts},
+                "group_1": {"input_activations": numbers(8), "weights": numbers(8), "targets": [table]},
+            },
+            "quantized_layers": layers, "ignore": ["lm_head", "model.visual*", "mtp*"],
+        });
+    }
     c
 }
 
@@ -138,6 +157,38 @@ impl Fp8 {
         let w: Vec<f32> = self.codes.iter().enumerate().map(|(i, &c)| e4m3_to_f32(c) * scale(i)).collect();
         assert!(w.iter().all(|&x| round_bf16(x) == x), "a value of the FP8 form that BF16 does not hold");
         w
+    }
+}
+
+/// An NVFP4 matrix as ModelOpt makes one (`NVFP4QTensor.quantize`): a scale for the matrix that takes its
+/// largest value to 6 · 448, one per 16 columns that takes theirs to 6, and the nearest code to each.
+struct Nvfp4 {
+    /// Two to a byte, the first in the low half.
+    codes: Vec<u8>,
+    scales: Vec<u8>,
+    scale_2: f32,
+}
+
+impl Nvfp4 {
+    fn of(w: &[f32]) -> Nvfp4 {
+        let largest = |w: &[f32]| w.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let scale_2 = largest(w) / (6.0 * 448.0);
+        let groups = w.chunks_exact(ExpertGeom::NVFP4_GROUP);
+        // No scale is less than the smallest one there is: a block of nothing would have none.
+        let scales: Vec<u8> = groups.clone().map(|g| f32_to_e4m3((largest(g) / (6.0 * scale_2)).max(2f32.powi(-9)))).collect();
+        let nearest = |x: f32| {
+            let magnitude = (1..8).fold(0u8, |best, c| if (e2m1_to_f32(c) - x.abs()).abs() < (e2m1_to_f32(best) - x.abs()).abs() { c } else { best });
+            magnitude | (x.is_sign_negative() as u8) << 3
+        };
+        let codes: Vec<u8> = groups.zip(&scales).flat_map(|(g, &s)| g.iter().map(move |x| nearest(x / (e4m3_to_f32(s) * scale_2)))).collect();
+        Nvfp4 { codes: codes.chunks_exact(2).map(|c| c[0] | c[1] << 4).collect(), scales, scale_2 }
+    }
+
+    /// The tensors of a release for matrix `i` of expert `e`, by the end of their names. Nobody measured
+    /// activations here: their scale is another number for every matrix.
+    fn tensors(self, e: usize, i: usize) -> [(&'static str, Vec<u8>); 4] {
+        let input_scale = 0.001 * (3 * e + i + 1) as f32;
+        [("weight", self.codes), ("weight_scale", self.scales), ("weight_scale_2", f32_bytes(&[self.scale_2])), ("input_scale", f32_bytes(&[input_scale]))]
     }
 }
 
@@ -204,25 +255,40 @@ impl Writer {
         self.matrix(format!("{p}.mlp.shared_expert.gate_proj.weight"), SHARED_HIDDEN, D, 3.0);
         self.matrix(format!("{p}.mlp.shared_expert.up_proj.weight"), SHARED_HIDDEN, D, 3.0);
         self.matrix(format!("{p}.mlp.shared_expert.down_proj.weight"), D, SHARED_HIDDEN, 1.0);
-        self.experts(&format!("{p}.mlp.experts"));
+        self.experts(&format!("{p}.mlp.experts"), p.starts_with("mtp."));
     }
 
-    fn experts(&mut self, p: &str) {
+    fn experts(&mut self, p: &str, draft: bool) {
+        // NVIDIA's release leaves those of the draft layer in BF16.
+        let form = if draft && self.form == Form::Nvfp4 { Form::Bf16 } else { self.form };
         let (mut gate_up, mut down) = (vec![], vec![]);
         for e in 0..EXPERTS {
-            for (name, n, k, gain) in [("gate_proj", HIDDEN, D, 3.0f32), ("up_proj", HIDDEN, D, 3.0), ("down_proj", D, HIDDEN, 1.0)] {
+            for (i, (name, n, k, gain)) in
+                [("gate_proj", HIDDEN, D, 3.0f32), ("up_proj", HIDDEN, D, 3.0), ("down_proj", D, HIDDEN, 1.0)].into_iter().enumerate()
+            {
                 let w = Fp8::random(&mut self.rng, n, k, gain / (k as f32).sqrt());
-                let values = w.values();
-                if self.form == Form::Fp8 {
-                    let b = FP8_BLOCK as usize;
-                    self.put(format!("{p}.{e}.{name}.weight_scale_inv"), "F32", &[n.div_ceil(b), k.div_ceil(b)], f32_bytes(&w.scales));
-                    self.put(format!("{p}.{e}.{name}.weight"), "F8_E4M3", &[n, k], w.codes);
-                } else {
-                    if name == "down_proj" { &mut down } else { &mut gate_up }.extend(values);
+                let name = format!("{p}.{e}.{name}");
+                match form {
+                    Form::Fp8 => {
+                        let b = FP8_BLOCK as usize;
+                        self.put(format!("{name}.weight_scale_inv"), "F32", &[n.div_ceil(b), k.div_ceil(b)], f32_bytes(&w.scales));
+                        self.put(format!("{name}.weight"), "F8_E4M3", &[n, k], w.codes);
+                    }
+                    Form::Nvfp4 => {
+                        for (tensor, bytes) in Nvfp4::of(&w.values()).tensors(e, i) {
+                            let (dtype, shape) = match tensor {
+                                "weight" => ("U8", vec![n, k / 2]),
+                                "weight_scale" => ("F8_E4M3", vec![n, k / ExpertGeom::NVFP4_GROUP]),
+                                _ => ("F32", vec![]),
+                            };
+                            self.put(format!("{name}.{tensor}"), dtype, &shape, bytes);
+                        }
+                    }
+                    Form::Bf16 => if i == 2 { &mut down } else { &mut gate_up }.extend(w.values()),
                 }
             }
         }
-        if self.form == Form::Bf16 {
+        if form == Form::Bf16 {
             self.put(format!("{p}.gate_up_proj"), "BF16", &[EXPERTS, 2 * HIDDEN, D], bf16_bytes(&gate_up));
             self.put(format!("{p}.down_proj"), "BF16", &[EXPERTS, D, HIDDEN], bf16_bytes(&down));
         }
@@ -247,11 +313,13 @@ impl Writer {
         let values = table.values();
         for i in 0..NGRAM_PARTS {
             let at = i * per_part * dim..(i + 1) * per_part * dim;
-            let (dtype, bytes) = if self.form == Form::Fp8 { ("F8_E4M3", table.codes[at].to_vec()) } else { ("BF16", bf16_bytes(&values[at])) };
+            let (dtype, bytes) = if self.form == Form::Bf16 { ("BF16", bf16_bytes(&values[at])) } else { ("F8_E4M3", table.codes[at].to_vec()) };
             self.put(format!("{p}.ngram_embedding.shard_{i}.weight"), dtype, &[per_part, dim], bytes);
         }
-        if self.form == Form::Fp8 {
-            self.put(format!("{p}.ngram_embedding.weight_scale"), "BF16", &[1], bf16_bytes(&table.scales));
+        match self.form {
+            Form::Bf16 => {}
+            Form::Fp8 => self.put(format!("{p}.ngram_embedding.weight_scale"), "BF16", &[1], bf16_bytes(&table.scales)),
+            Form::Nvfp4 => self.put(format!("{p}.ngram_embedding.weight_scale"), "F32", &[1], f32_bytes(&table.scales)),
         }
     }
 
@@ -288,10 +356,14 @@ impl Writer {
     }
 }
 
-/// Writes the checkpoint of `seed` in `form` under `dir` (`tiny-qwen4-bf16/` or `tiny-qwen4-fp8/`), in
+/// Writes the checkpoint of `seed` in `form` under `dir` (`tiny-qwen4-bf16/`, `-fp8/` or `-nvfp4/`), in
 /// two shards with their index, and returns its directory.
 pub fn write_checkpoint(dir: &Path, seed: u64, form: Form) -> Result<PathBuf, FormatError> {
-    let ck = dir.join(if form == Form::Fp8 { "tiny-qwen4-fp8" } else { "tiny-qwen4-bf16" });
+    let ck = dir.join(match form {
+        Form::Bf16 => "tiny-qwen4-bf16",
+        Form::Fp8 => "tiny-qwen4-fp8",
+        Form::Nvfp4 => "tiny-qwen4-nvfp4",
+    });
     std::fs::create_dir_all(&ck).map_err(|e| FormatError::io(ck.display(), e))?;
     let mut w = Writer { form, rng: Rng::new(seed ^ 0x0E3E_4000), list: vec![] };
     w.normal("model.language_model.embed_tokens.weight".into(), &[VOCAB, D], 0.0, 1.0);
@@ -328,10 +400,11 @@ pub fn write_checkpoint(dir: &Path, seed: u64, form: Form) -> Result<PathBuf, Fo
     Ok(ck)
 }
 
-/// Generates the FP8 checkpoint of `seed` under `dir` and converts it (recipe `fp8`, or `int4-fp8`;
-/// reproducible, verified). Returns the checkpoint directory and the report.
+/// Generates the checkpoint of `seed` under `dir` in the form whose codes `recipe` keeps (`nvfp4`; FP8 for
+/// `fp8` and `int4-fp8`) and converts it, reproducible and verified. Returns the checkpoint directory
+/// and the report.
 pub fn build_artifact(dir: &Path, seed: u64, recipe: RecipeId) -> Result<(PathBuf, ConvertReport), FormatError> {
-    let ck = write_checkpoint(dir, seed, Form::Fp8)?;
+    let ck = write_checkpoint(dir, seed, if recipe == RecipeId::NVFP4 { Form::Nvfp4 } else { Form::Fp8 })?;
     let mut o = ConvertOptions::new(&ck, dir.join(format!("tiny-qwen4-{}.splug", recipe.name())));
     (o.recipe, o.reproducible, o.force, o.threads) = (recipe, true, true, Some(2));
     let report = convert(&o)?;

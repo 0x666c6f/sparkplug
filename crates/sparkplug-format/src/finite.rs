@@ -1,6 +1,7 @@
 //! Weights are finite. A NaN or an infinity in a checkpoint is damage, and quantizing hides it: as an
 //! INT4 code it is an ordinary number. So the converter refuses a source that holds one
 //! ([`check_source`]), and neither the converter nor `verify` accepts one in a stored tensor ([`Scan`]).
+use sparkplug_core::layouts::{ExpertGeom, ALIGN_TILE};
 use sparkplug_core::numerics::{bf16_to_f32, e4m3_to_f32, e8m0_to_f32, f16_to_f32};
 use sparkplug_core::weights::TensorFormat;
 
@@ -126,6 +127,14 @@ impl Scan {
                 let planes = [(0, so[1], Elem::E4m3), (so[1], so[2], Elem::F32), (so[2], so[3], Elem::E4m3), (so[3], stride, Elem::F32)];
                 (stride, planes.to_vec())
             }
+            // Every code is a number. The scales of its groups are E4M3, twice, and the record ends with six
+            // FP32. The first plane has as many bytes as a matrix has elements.
+            Some(TensorFormat::Nvfp4) => {
+                let s2_end = so[3].saturating_add(so[1] / ExpertGeom::NVFP4_GROUP as u64).min(stride);
+                let scalars = s2_end.checked_next_multiple_of(ALIGN_TILE).unwrap_or(stride).min(stride);
+                let end = scalars.saturating_add(ExpertGeom::NVFP4_SCALARS).min(stride);
+                (stride, vec![(so[1], so[2], Elem::E4m3), (so[3], s2_end, Elem::E4m3), (scalars, end, Elem::F32)])
+            }
             Some(TensorFormat::RawU32 | TensorFormat::Q2G64Codes) | None => (bytes, vec![]),
         };
         Scan { planes, stride: stride.max(1), pos: 0, bad: 0, first: None }
@@ -173,7 +182,7 @@ pub fn worse(a: f32, b: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::{fp8, int4, mxfp8};
+    use crate::formats::{fp8, int4, mxfp8, nvfp4};
     use sparkplug_core::layouts::{int4_stride, mxfp8_stride, packed_int4, ExpertGeom};
     use sparkplug_core::numerics::f32_to_bf16_bytes;
 
@@ -288,6 +297,20 @@ mod tests {
             // One byte of a scale: it is read as a number of four.
             assert_eq!(scan(TensorFormat::Fp8B128, s, so, at, &nan16[..1]), None);
         }
+        // 48 × 80: planes of 3,840 + 480 + 1,920 + 240 bytes, of which only the first fills its last line.
+        let g = ExpertGeom { n_mid: 48, k_lat: 80 };
+        let (s, (so, size)) = (nvfp4::stride(g), g.nvfp4_sub_offsets());
+        assert_eq!((so, size), ([0, 3_840, 4_352, 6_272], 6_528 + 24));
+        for at in [so[1], s + so[1] + 479, so[3], 2 * s + so[3] + 239] {
+            assert_eq!(scan(TensorFormat::Nvfp4, s, so, at, &nan16[..1]), message(1, at), "a scale of 16 columns");
+        }
+        for at in (0..6).map(|i| s + 6_528 + 4 * i) {
+            let want = format!("non-finite values: 1, the first inf at byte {at}");
+            assert_eq!(scan(TensorFormat::Nvfp4, s, so, at, &f32::INFINITY.to_le_bytes()), Some(want), "a scale of a matrix");
+        }
+        for at in [0, so[1] - 2, so[2], s + so[2] + 1_918] {
+            assert_eq!(scan(TensorFormat::Nvfp4, s, so, at, &nan16), None, "no code of four bits is a NaN");
+        }
         assert_eq!(scan(TensorFormat::RawE4M3, 16, [0; 4], 33, &nan16[..1]), message(1, 33));
         assert_eq!(scan(TensorFormat::RawE4M3, 16, [0; 4], 33, &[0x7E, 0xFE, 0x80]), None, "the largest codes, and minus zero");
         for format in [TensorFormat::RawBf16, TensorFormat::Q2G64Params] {
@@ -314,7 +337,7 @@ mod tests {
     fn nonsense_descriptors_do_not_panic() {
         for (stride, so) in [(0, [0; 4]), (7, [3, 5, 4, 1]), (64, [u64::MAX; 4]), (u64::MAX, [1, 2, 3, u64::MAX])] {
             use TensorFormat::*;
-            for format in [Int4G32T16, Mxfp8T16, PackedInt4G256, W25Q2, Mxfp4, Mxfp4S2, Fp8B128, RawBf16, RawE4M3] {
+            for format in [Int4G32T16, Mxfp8T16, PackedInt4G256, W25Q2, Mxfp4, Mxfp4S2, Fp8B128, Nvfp4, RawBf16, RawE4M3] {
                 let mut s = Scan::new(Some(format), 100, stride, &so);
                 s.feed(&[0xFF; 50]);
                 s.feed(&[0xFF; 50]);

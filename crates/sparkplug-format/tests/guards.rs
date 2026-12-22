@@ -20,7 +20,7 @@ use sparkplug_format::tables::SectionKind;
 use sparkplug_format::{convert, verify, ConvertOptions, FormatError, MmapStore, ResidencyPolicy, TokTab, VerifyReport, VerifySources};
 
 /// The converted fixtures, by name: both recipes of the hybrid, the dense model, Muse-Glimmer's and
-/// both of Qwen4 MoE's.
+/// the three of Qwen4 MoE's.
 fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
     let read = |p: &PathBuf| std::fs::read(p).unwrap();
     let sub = |name: &str| {
@@ -34,6 +34,7 @@ fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
         ("dense", read(&dense::build_artifact(&sub("dense"), 7, dense::Variant::HF).unwrap().1.output)),
         ("muse", read(&muse::build_artifact(&sub("muse"), 7, muse::Variant::default()).unwrap().1.output)),
         ("qwen4", read(&qwen4::build_artifact(&sub("qwen4"), 7, RecipeId::FP8).unwrap().1.output)),
+        ("qwen4 in NVFP4", read(&qwen4::build_artifact(&sub("qwen4-nvfp4"), 7, RecipeId::NVFP4).unwrap().1.output)),
         ("qwen4 in INT4", read(&qwen4::build_artifact(&sub("qwen4-int4"), 7, RecipeId::INT4_FP8).unwrap().1.output)),
     ]
 }
@@ -340,14 +341,16 @@ fn a_muse_weight_that_is_not_finite_is_refused_by_name() {
     refuses_non_finite_weights("muse", dir.path(), path, RecipeId::INT4, &|_| true);
 }
 
-/// FP8 codes and their scales go into the artifact as they are, and in the recipe `fp8` every other
-/// weight does. Of the experts, all alike, two: the first of a block and the last of the draft layer.
+/// The codes of a release and their scales go into the artifact as they are, and in the recipes `fp8` and
+/// `nvfp4` every other weight does. Of the experts, all alike, two: the first of a block and the last of
+/// the draft layer, or in NVFP4 the two tensors that have all of these.
 #[test]
 fn a_qwen4_weight_that_is_not_finite_is_refused_by_name() {
-    for recipe in [RecipeId::FP8, RecipeId::INT4_FP8] {
+    for (recipe, form) in [(RecipeId::FP8, Form::Fp8), (RecipeId::NVFP4, Form::Nvfp4), (RecipeId::INT4_FP8, Form::Fp8)] {
         let dir = tempfile::tempdir().unwrap();
-        let path = qwen4::write_checkpoint(dir.path(), 7, Form::Fp8).unwrap();
-        let of = |name: &str| !name.contains(".experts.") || name.contains("layers.3.mlp.experts.0.") || name.contains("mtp.layers.0.mlp.experts.7.");
+        let path = qwen4::write_checkpoint(dir.path(), 7, form).unwrap();
+        let some = ["layers.3.mlp.experts.0.", "mtp.layers.0.mlp.experts.7.", ".experts.gate_up_proj", ".experts.down_proj"];
+        let of = |name: &str| !name.contains(".experts.") || some.iter().any(|s| name.contains(s));
         refuses_non_finite_weights(&format!("qwen4 in {}", recipe.name()), dir.path(), path, recipe, &of);
     }
 }
@@ -415,7 +418,8 @@ fn verify_finds_a_raw_value_that_is_not_finite() {
     // The FP8 formats: a code has no infinity and one NaN, a scale has both. And what a stock artifact
     // has beside them: matrices in BF16, factors of norms in FP32.
     let good = artifact(qwen4::build_artifact(dir.path(), 7, RecipeId::FP8).unwrap().1.output);
-    let (planes, _) = ExpertGeom { n_mid: qwen4::HIDDEN, k_lat: qwen4::D }.fp8_sub_offsets();
+    let g = ExpertGeom { n_mid: qwen4::HIDDEN, k_lat: qwen4::D };
+    let (planes, _) = g.fp8_sub_offsets();
     let stride = good.clone().tensor("blk.2.moe.experts").0.stride_bytes as usize;
     finds(&good, "blk.1.ngram.table", 16 * 700 + 3, &[0x7F], "NaN");
     finds(&good, "blk.2.moe.experts", 5 * stride + 150 * qwen4::D + 9, &[0xFF], "NaN");
@@ -431,6 +435,16 @@ fn verify_finds_a_raw_value_that_is_not_finite() {
         let e = p.seal().map(|b| check(dir.path(), &b)).and_then(|r| r).map(|_| panic!("a scale of {scale}")).unwrap_err().to_string();
         assert!(e.contains("blk.1.ngram.table") && e.contains("is not the scale of its codes"), "{e}");
     }
+    // In NVFP4 every code is a number. A group's scale is E4M3, a matrix's FP32, and so is that of the
+    // activations, which nothing applies; the draft layer's experts are BF16.
+    let good = artifact(qwen4::build_artifact(dir.path(), 7, RecipeId::NVFP4).unwrap().1.output);
+    let (planes, size) = g.nvfp4_sub_offsets();
+    let stride = good.clone().tensor("blk.2.moe.experts").0.stride_bytes as usize;
+    finds(&good, "blk.2.moe.experts", 5 * stride + planes[1] as usize + 3, &[0x7F], "NaN");
+    finds(&good, "blk.2.moe.experts", planes[3] as usize + 1_727, &[0xFF], "NaN");
+    finds(&good, "blk.4.moe.experts", 7 * stride + size as usize - 24, &f32::INFINITY.to_le_bytes(), "inf");
+    finds(&good, "blk.4.moe.experts", 6 * stride + size as usize - 4, &f32::NAN.to_le_bytes(), "NaN");
+    finds(&good, "mtp.moe.experts", 2 * 77_777, &0x7F80u16.to_le_bytes(), "inf");
 }
 
 /// The formats whose weights share scales, where a tile or a record has integers and floats side by

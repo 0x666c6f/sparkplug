@@ -27,6 +27,10 @@ All notable changes to this project are documented in this file. The format is b
   for the first token and one for the time between tokens.
 - The reports of `sparkplug bench` and `prod-bench` have the load averages of the machine before and after the run, and
   `bench --url` names the commit that the server was built from.
+- Qwen4-35B-A3B from NVIDIA's NVFP4 release with its codes unchanged, as the recipe `nvfp4`. It runs on the reference
+  backend; there are no GPU kernels for it yet ([ADR-016](docs/ADRs/ADR-016-qwen4-release.md)).
+- The Qwen4 program can draft one or two tokens a step with the model's own draft layer (`with_drafts`). No command uses
+  it yet. `sparkplug convert --shortlist` says which tokens the layer may draft.
 
 ### Changed
 

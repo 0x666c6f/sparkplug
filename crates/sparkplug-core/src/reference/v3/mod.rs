@@ -25,6 +25,7 @@ mod head;
 mod linear;
 mod moe;
 mod ngram;
+mod nvfp4;
 mod packed;
 mod qkv;
 mod ring;
@@ -38,6 +39,7 @@ pub fn run(m: &mut dyn Memory, call: &V3Call<'_>) -> Result<(), BackendError> {
         V3Call::EmbedStreams(a) => streams::embed(m, a),
         V3Call::Linear(a) => linear::linear(m, a),
         V3Call::Head(a) => head::head(m, a),
+        V3Call::DraftHead(a) => streams::draft_head(m, a),
         V3Call::Qkv(a) => qkv::qkv(m, a),
         V3Call::Attend(a) => attend::attend(m, a),
         V3Call::GatedDelta(a) => delta::gated_delta(m, a),

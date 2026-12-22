@@ -5,22 +5,23 @@
 //! - [`check`]: every tensor of the checkpoint wanted with its type and shape, left out by name (the
 //!   vision tower), or refused; the stored constants of the n-gram hash against their derivation;
 //! - [`Weights`]: the weights as `f32`, by the names and in the row order a program wants them
-//!   ([`Weights::read`]), from either released form;
+//!   ([`Weights::read`]), from any of the released forms;
 //! - [`Stored`]: how the artifact arranges them.
 //!
-//! **An artifact is made of the FP8 release.** Its experts and its table go in as they are; from the
-//! BF16 one they would have to be quantized here ([`convertible`]).
-use std::collections::HashSet;
+//! **An artifact is made of a release whose experts are quantized**, Qwen's in FP8 or NVIDIA's in NVFP4.
+//! They and the table go in as they are ([`expert_record`]); from the BF16 release they would have to be
+//! quantized here ([`convertible`]).
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use serde_json::Value;
-use sparkplug_core::layouts::fp8_matrix_decode;
+use sparkplug_core::layouts::{fp8_matrix_decode, ExpertGeom};
 use sparkplug_core::numerics::{bf16_slice_to_f32, bf16_to_f32, e4m3_to_f32};
 
 use super::inventory::{account, Dims, LeftOut};
 use super::keys::Keys;
 use super::safetensors::Checkpoint;
-use crate::formats::{first_non_finite, not_finite};
+use crate::formats::{fp8, not_finite, nvfp4, raw};
 use crate::FormatError;
 
 mod config;
@@ -40,10 +41,20 @@ use inventory::{DRAFT, LANGUAGE};
 /// Name prefix of the vision tower.
 pub const VISION: [&str; 1] = ["model.visual."];
 
-/// The form `config.json` declares. The tensors' own types are checked against it.
-fn form(config: &[u8]) -> Result<Form, FormatError> {
-    let v: Value = serde_json::from_slice(config).map_err(|e| FormatError::Inventory(format!("config.json: {e}")))?;
+/// The parameters in `config.json`, and the form it declares, which the tensors' own types are checked
+/// against.
+pub fn declared(config: &[u8], generation_config: Option<&[u8]>) -> Result<(Config, Form), FormatError> {
+    let c = Config::read(config, generation_config)?;
+    let form = form(config, &c)?;
+    Ok((c, form))
+}
+
+fn form(json: &[u8], c: &Config) -> Result<Form, FormatError> {
+    let v: Value = serde_json::from_slice(json).map_err(|e| FormatError::Inventory(format!("config.json: {e}")))?;
     let Some(q) = Keys::of(&v, "config.json")?.object("quantization_config")? else { return Ok(Form::Bf16) };
+    if q.str("quant_method")? == Some("modelopt") {
+        return modelopt(&q, c);
+    }
     q.only(&[
         &["quant_method", "weight_block_size"],
         // How an engine may quantize activations, and names that the tensors' types say again.
@@ -56,11 +67,42 @@ fn form(config: &[u8]) -> Result<Form, FormatError> {
     Ok(Form::Fp8)
 }
 
+/// The quantization ModelOpt declares, if it is that of NVIDIA's release: the experts of every block in
+/// NVFP4, the n-gram table in FP8, and nothing else.
+fn modelopt(q: &Keys, c: &Config) -> Result<Form, FormatError> {
+    q.only(&[
+        &["quant_method", "quant_algo", "quantized_layers"],
+        // The same by number format, and the names it leaves in BF16, which the tensors' types say again.
+        &["config_groups", "ignore", "producer"],
+    ])?;
+    let group = ExpertGeom::NVFP4_GROUP as u64;
+    let algorithm = |name: &str, group: Option<u64>| group.map_or(name.to_string(), |g| format!("{name} in groups of {g}"));
+    let experts = (0..c.mixers.len()).map(|b| (format!("{LANGUAGE}.layers.{b}.mlp.experts"), algorithm("NVFP4", Some(group))));
+    let mut want: BTreeMap<String, String> = experts.chain(c.ngram.iter().map(|n| (ngram_table(n), algorithm("FP8", None)))).collect();
+    if let Some(layers) = q.object("quantized_layers")? {
+        for name in layers.names() {
+            let Some(l) = layers.object(name)? else { continue };
+            l.only(&[&["quant_algo", "group_size"]])?;
+            let is = algorithm(l.str("quant_algo")?.unwrap_or("no format"), l.int("group_size")?);
+            match want.remove(name) {
+                Some(want) if want == is => {}
+                Some(want) => return q.refuse(format!("{name} in {is} ({want} is read)")),
+                None => return q.refuse(format!("{name} in {is} (only the routed experts and the n-gram table are read quantized)")),
+            }
+        }
+    }
+    if let Some((name, want)) = want.first_key_value() {
+        return q.refuse(format!("{name} is not in {want}"));
+    }
+    if [c.dim, c.moe.hidden].iter().any(|side| side % group != 0) {
+        return q.refuse(format!("NVFP4 experts of {} × {}, and a scale covers {group} columns", c.moe.hidden, c.dim));
+    }
+    Ok(Form::Nvfp4)
+}
+
 /// A checkpoint that is complete and understood: its parameters, its form, and what is left out.
 pub fn check(ckpt: &Checkpoint) -> Result<(Config, Form, Option<LeftOut>), FormatError> {
-    let json = ckpt.file("config.json")?;
-    let config = Config::read(&json, ckpt.file("generation_config.json").ok().as_deref())?;
-    let form = form(&json)?;
+    let (config, form) = declared(&ckpt.file("config.json")?, ckpt.file("generation_config.json").ok().as_deref())?;
     let wanted = inventory(&config, form);
     for w in &wanted {
         ckpt.expect(&w.name, &w.shape, w.dtype)?;
@@ -92,12 +134,33 @@ pub(super) fn left_out(c: &Config, form: Form, ckpt: &Checkpoint) -> Result<Opti
 /// [`check`], in the form whose codes the artifact keeps.
 pub fn convertible(ckpt: &Checkpoint) -> Result<Config, FormatError> {
     match check(ckpt)? {
-        (config, Form::Fp8, _) => Ok(config),
+        (config, Form::Fp8 | Form::Nvfp4, _) => Ok(config),
         (config, Form::Bf16, _) => Err(FormatError::Unsupported(format!(
             "Qwen4 MoE: the checkpoint is complete ({} tensors of the text model), but its experts and its n-gram table are BF16, and an artifact holds them \
-             in the FP8 codes they were released with: convert the FP8 release (Qwen/Qwen4-35B-A3B-FP8). Quantizing them here would make another model",
+             in the codes they were released with: convert the FP8 release (Qwen/Qwen4-35B-A3B-FP8), or NVIDIA's in NVFP4 (nvidia/Qwen4-35B-A3B-NVFP4). \
+             Quantizing them here would make another model",
             inventory(&config, Form::Bf16).len()
         ))),
+    }
+}
+
+/// The record of expert `e` of `experts`, their name before the number, as the release has it: codes and
+/// scales, or in BF16 the gate, the up and the down projection, row by row.
+pub(super) fn expert_record(ckpt: &Checkpoint, form: Form, experts: &str, g: ExpertGeom, e: u32) -> Result<Vec<u8>, FormatError> {
+    let tensor = |part: &str| ckpt.read_finite(&format!("{experts}.{e}.{part}"));
+    match form {
+        Form::Bf16 => Ok([entry(ckpt, &format!("{experts}.gate_up_proj"), e as u64)?, entry(ckpt, &format!("{experts}.down_proj"), e as u64)?].concat()),
+        Form::Fp8 => fp8::assemble(g, tensor),
+        Form::Nvfp4 => nvfp4::assemble(g, tensor),
+    }
+}
+
+/// Entry `e` of a BF16 tensor.
+fn entry(ckpt: &Checkpoint, name: &str, e: u64) -> Result<Vec<u8>, FormatError> {
+    let b = ckpt.read_rows(name, e, 1)?;
+    match raw::first_non_finite(&b, 2) {
+        Some((i, v)) => Err(FormatError::Inventory(not_finite(name, &ckpt.entry(name)?.shape, e as usize * b.len() / 2 + i, v))),
+        None => Ok(b),
     }
 }
 
@@ -111,7 +174,7 @@ fn ngram_table(n: &Ngram) -> String {
     format!("{}.ple_embedding.ngram_embedding", ngram_layer(n))
 }
 
-/// The scale of all codes of an FP8 checkpoint's n-gram table.
+/// The scale of all codes of an n-gram table in FP8.
 pub(super) fn ngram_scale(ckpt: &Checkpoint, n: &Ngram) -> Result<f32, FormatError> {
     let name = format!("{}.weight_scale", ngram_table(n));
     match ckpt.read_f32(&name)?[..] {
@@ -184,7 +247,7 @@ impl<'a> Weights<'a> {
     /// The weights an artifact is made of: `ckpt` passed [`convertible`], which gave `dims`.
     pub(super) fn of(dims: &'a Dims, ckpt: &'a Checkpoint) -> Result<Weights<'a>, FormatError> {
         let config = dims.qwen4.as_ref().ok_or_else(|| FormatError::Invalid("parameters of a Qwen4 MoE model asked of another one".into()))?;
-        Ok(Weights { config, form: Form::Fp8, ckpt })
+        Ok(Weights { config, form: Form::of(ckpt), ckpt })
     }
 
     /// The parameter `name`, row-major:
@@ -208,7 +271,7 @@ impl<'a> Weights<'a> {
         let mut w = Vec::new();
         for t in &o.tensors {
             match o.change {
-                Change::Entry(e) => w.extend(self.entry(t, e)?),
+                Change::Entry(e) => w.extend(bf16_slice_to_f32(&entry(self.ckpt, t, e)?)),
                 _ => w.extend(self.values(t)?),
             }
         }
@@ -223,7 +286,8 @@ impl<'a> Weights<'a> {
     /// The tensors of the checkpoint [`Weights::read`] reads for `name`.
     pub fn tensors_of(&self, name: &str) -> Result<Vec<String>, FormatError> {
         let mut t = self.origin(name)?.tensors;
-        let scales: Vec<String> = t.iter().map(|t| format!("{t}_scale_inv")).filter(|s| self.ckpt.tensors.contains_key(s)).collect();
+        let scales = t.iter().flat_map(|t| ["_scale_inv", "_scale", "_scale_2"].map(|s| format!("{t}{s}")));
+        let scales: Vec<String> = scales.filter(|s| self.ckpt.tensors.contains_key(s)).collect();
         t.extend(scales);
         Ok(t)
     }
@@ -235,7 +299,7 @@ impl<'a> Weights<'a> {
         let (table, per_part) = (ngram_table(n), n.table_rows / n.parts);
         let scale = match self.form {
             Form::Bf16 => 1.0,
-            Form::Fp8 => ngram_scale(self.ckpt, n)?,
+            Form::Fp8 | Form::Nvfp4 => ngram_scale(self.ckpt, n)?,
         };
         let mut out = Vec::with_capacity(rows.len() * n.head_dim() as usize);
         for &r in rows {
@@ -245,28 +309,24 @@ impl<'a> Weights<'a> {
             let b = self.ckpt.read_rows(&format!("{table}.shard_{}.weight", r / per_part), r % per_part, 1)?;
             match self.form {
                 Form::Bf16 => out.extend(b.chunks_exact(2).map(|x| bf16_to_f32(u16::from_le_bytes([x[0], x[1]])))),
-                Form::Fp8 => out.extend(b.iter().map(|&c| e4m3_to_f32(c) * scale)),
+                Form::Fp8 | Form::Nvfp4 => out.extend(b.iter().map(|&c| e4m3_to_f32(c) * scale)),
             }
         }
         Ok(out)
     }
 
-    /// A tensor's values: BF16, F32, or FP8 codes times the scale of their block.
+    /// A tensor's values: BF16, F32, or codes times their scales, FP8 or NVFP4.
     fn values(&self, name: &str) -> Result<Vec<f32>, FormatError> {
         let e = self.ckpt.entry(name)?;
-        if e.dtype != "F8_E4M3" {
-            return self.ckpt.read_f32(name);
-        }
-        let (codes, scales) = (self.ckpt.read_finite(name)?, self.ckpt.read_finite(&format!("{name}_scale_inv"))?);
-        Ok(fp8_matrix_decode(&codes, &scales, e.shape[0] as usize, e.shape[1] as usize))
-    }
-
-    /// Entry `e` of a BF16 tensor.
-    fn entry(&self, name: &str, e: u64) -> Result<Vec<f32>, FormatError> {
-        let w = bf16_slice_to_f32(&self.ckpt.read_rows(name, e, 1)?);
-        match first_non_finite(&w) {
-            Some(i) => Err(FormatError::Inventory(not_finite(name, &self.ckpt.entry(name)?.shape, e as usize * w.len() + i, w[i]))),
-            None => Ok(w),
+        let of = |suffix: &str| self.ckpt.read_finite(&format!("{name}{suffix}"));
+        match e.dtype.as_str() {
+            "F8_E4M3" => Ok(fp8_matrix_decode(&of("")?, &of("_scale_inv")?, e.shape[0] as usize, e.shape[1] as usize)),
+            "U8" => {
+                let scale_2 = format!("{name}_scale_2");
+                let scale_2 = nvfp4::positive(&scale_2, self.ckpt.read_f32(&scale_2)?[0])?;
+                Ok(ExpertGeom::nvfp4_matrix_decode(&of("")?, &of("_scale")?, scale_2))
+            }
+            _ => self.ckpt.read_f32(name),
         }
     }
 
@@ -310,11 +370,11 @@ impl<'a> Weights<'a> {
         if let Some(r) = part.strip_prefix("moe.experts.") {
             let (e, which) = r.split_once('.').ok_or_else(unknown)?;
             let entry: u64 = e.parse().map_err(|_| unknown())?;
-            return match (self.form, which) {
+            return match (self.form.experts(top == DRAFT), which) {
                 (Form::Bf16, "in") => of(p, &["mlp.experts.gate_up_proj"], Change::Entry(entry)),
                 (Form::Bf16, "out") => of(p, &["mlp.experts.down_proj"], Change::Entry(entry)),
-                (Form::Fp8, "in") => of(format!("{p}.mlp.experts.{entry}"), &["gate_proj.weight", "up_proj.weight"], Change::None),
-                (Form::Fp8, "out") => of(format!("{p}.mlp.experts.{entry}"), &["down_proj.weight"], Change::None),
+                (_, "in") => of(format!("{p}.mlp.experts.{entry}"), &["gate_proj.weight", "up_proj.weight"], Change::None),
+                (_, "out") => of(format!("{p}.mlp.experts.{entry}"), &["down_proj.weight"], Change::None),
                 _ => Err(unknown()),
             };
         }

@@ -22,7 +22,7 @@ use crate::formats::int4;
 use crate::formats::packed_int4::{rms_factor, unpack_row, unpack_tile};
 use crate::formats::raw::{self, check_shortlist};
 use crate::formats::w25::W25File;
-use crate::formats::{fp8, mxfp4, mxfp8, q2};
+use crate::formats::{mxfp4, mxfp8, q2};
 use crate::header::FOOTER_BYTES;
 use crate::reader::Artifact;
 use crate::tables::SectionKind;
@@ -519,10 +519,11 @@ fn sample_check(
                     checked += 1;
                 }
             }
-            (Src::Fp8(prefix), Some(ck)) => {
+            (Src::Experts(form, prefix), Some(ck)) => {
                 for e in [0, n / 2, n - 1] {
-                    let record = fp8::assemble(dims.expert_geom(), |part| ck.read(&format!("{prefix}.{e}.{part}")))?;
-                    if r.at(t.offset + e as u64 * t.stride_bytes, t.stride_bytes)? != record {
+                    let record = qwen4::expert_record(ck, *form, prefix, dims.expert_geom(), e as u32)?;
+                    let bytes = record.len() as u64;
+                    if r.at(t.offset + e as u64 * bytes, bytes)? != record {
                         return Err(mismatch(t, format!("expert {e}")));
                     }
                     checked += 1;

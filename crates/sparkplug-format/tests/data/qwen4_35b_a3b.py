@@ -1,11 +1,13 @@
-"""The two released Qwen4-35B-A3B checkpoints without their weights: `qwen4_35b_a3b.json`.
+"""The three released Qwen4-35B-A3B checkpoints without their weights: `qwen4_35b_a3b.json`.
 
     python3 -I qwen4_35b_a3b.py > qwen4_35b_a3b.json
 
-Reads the configuration files and the SafeTensors headers of both repositories over HTTP, the latter
-by range requests. Tensors whose names differ in numbers alone are one entry,
+Reads the configuration files and the SafeTensors headers of the repositories over HTTP, the latter by
+range requests. Tensors whose names differ in numbers alone are one entry,
 `[name, dtype, shape, tensors, blocks]`, where `blocks` says which blocks have it. The vision tower is
-one line of totals. The FP8 file's list of 809 unconverted modules is cut to its first two.
+one line of totals. Lists of modules are cut to their first two: the 809 that the FP8 file leaves
+unconverted, the 248 the NVFP4 file ignores, and the targets of its groups, which `quantized_layers`
+has once more.
 """
 import json
 import re
@@ -16,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 REVISIONS = {
     "Qwen/Qwen4-35B-A3B": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
     "Qwen/Qwen4-35B-A3B-FP8": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+    "nvidia/Qwen4-35B-A3B-NVFP4": "00b1f612ea8c24739c2fc38d010d92ce54349e22",
 }
 BLOCK = re.compile(r"language_model\.layers\.(\d+)\.")
 
@@ -60,8 +63,11 @@ def table(repo):
             groups[key][0] = count + 1
             blocks.update(int(b) for b in BLOCK.findall(name))
     config = json.loads(fetch(repo, "config.json"))
-    if "quantization_config" in config:
-        del config["quantization_config"]["modules_to_not_convert"][2:]
+    quantization = config.get("quantization_config", {})
+    for names in [quantization.get("modules_to_not_convert", []), quantization.get("ignore", [])]:
+        del names[2:]
+    for group in quantization.get("config_groups", {}).values():
+        del group["targets"][2:]
     return {
         "revision": REVISIONS[repo],
         "config": config,

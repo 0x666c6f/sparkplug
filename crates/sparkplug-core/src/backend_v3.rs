@@ -22,8 +22,10 @@ use crate::error::BackendError;
 use crate::weights::TensorFormat;
 
 pub mod muse;
+mod qwen4;
 
 pub use muse::*;
+pub use qwen4::SpkDraftHeadArgs;
 
 /// The format of a launch's rows, and of what it keeps of them in the slot (`elem`).
 ///
@@ -84,7 +86,7 @@ pub struct SpkRowsAt {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpkEmbedStreamsArgs {
-    /// `RAW_BF16` `[vocab, d]`.
+    /// `RAW_BF16` `[vocab, d]`; or rows of a launch before, `RAW_F32` too: then this is a gather.
     pub table: SpkWeight,
     pub ctl: Dev,
     /// u32 `[rows]`; NULL: `ctl->window_ids`.
@@ -290,7 +292,7 @@ pub struct SpkStreamMixArgs {
     /// `[rows, d_model]`.
     pub update: Dev,
     /// `[rows, gain_stride]`, of which a row's first `branches` elements are read: the end of the rows
-    /// of `SPK_V3_EPI_MIX_IN`.
+    /// of `SPK_V3_EPI_MIX_IN`. NULL: the update goes into every stream as it is.
     pub gains: Dev,
     /// Factors `[branches, d_model]`.
     pub weight: Dev,
@@ -364,7 +366,8 @@ pub struct SpkRouteV3Args {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpkExpertsV3Args {
-    /// `FP8B128`: a record per expert, `n` hidden elements by `k` of the model.
+    /// A record per expert every `stride_bytes`, `n` hidden elements by `k` of the model, in the codes of a
+    /// release (`FP8B128`, `NVFP4`) or in `RAW_BF16`: G, U and W2 one after another, row by row.
     pub experts: SpkWeight,
     /// `[rows, k]`.
     pub x: Dev,
@@ -489,6 +492,7 @@ pub enum V3Op {
     LinearGate,
     Head,
     Softcap,
+    DraftHead,
     QkNorm,
     QkvAppend,
     AttendWindow,
@@ -520,7 +524,7 @@ pub enum V3Op {
 }
 
 impl V3Op {
-    pub const ALL: [V3Op; 32] = [
+    pub const ALL: [V3Op; 33] = [
         V3Op::EmbedStreams,
         V3Op::Linear,
         V3Op::LinearMixIn,
@@ -529,6 +533,7 @@ impl V3Op {
         V3Op::LinearGate,
         V3Op::Head,
         V3Op::Softcap,
+        V3Op::DraftHead,
         V3Op::QkNorm,
         V3Op::QkvAppend,
         V3Op::AttendWindow,
@@ -565,6 +570,7 @@ impl V3Op {
             V3Op::LinearGate => ("K03", "linear_gate"),
             V3Op::Head => ("K13", "head"),
             V3Op::Softcap => ("K13", "softcap"),
+            V3Op::DraftHead => ("K13", "draft_head"),
             V3Op::QkNorm => ("K15", "qk_norm"),
             V3Op::QkvAppend => ("K15", "qkv_append"),
             V3Op::AttendWindow => ("K16", "attend_window"),
@@ -615,6 +621,7 @@ pub enum V3Call<'a> {
     EmbedStreams(&'a SpkEmbedStreamsArgs),
     Linear(&'a SpkLinearV3Args),
     Head(&'a SpkHeadV3Args),
+    DraftHead(&'a SpkDraftHeadArgs),
     Qkv(&'a SpkQkvArgs),
     Attend(&'a SpkAttendV3Args),
     GatedDelta(&'a SpkGatedDeltaArgs),
@@ -655,6 +662,7 @@ impl V3Call<'_> {
             },
             V3Call::Head(a) if a.head.dev == 0 => V3Op::Softcap,
             V3Call::Head(_) => V3Op::Head,
+            V3Call::DraftHead(_) => V3Op::DraftHead,
             V3Call::Qkv(a) if a.ops == SPK_V3_QKV_NORM => V3Op::QkNorm,
             V3Call::Qkv(_) => V3Op::QkvAppend,
             V3Call::Attend(a) if a.groups == 0 => V3Op::AttendWindow,
@@ -687,6 +695,7 @@ pub enum OwnedV3 {
     EmbedStreams(SpkEmbedStreamsArgs),
     Linear(SpkLinearV3Args),
     Head(SpkHeadV3Args),
+    DraftHead(SpkDraftHeadArgs),
     Qkv(SpkQkvArgs),
     Attend(SpkAttendV3Args),
     GatedDelta(SpkGatedDeltaArgs),
@@ -716,6 +725,7 @@ impl From<&V3Call<'_>> for OwnedV3 {
             V3Call::EmbedStreams(a) => OwnedV3::EmbedStreams(*a),
             V3Call::Linear(a) => OwnedV3::Linear(*a),
             V3Call::Head(a) => OwnedV3::Head(*a),
+            V3Call::DraftHead(a) => OwnedV3::DraftHead(*a),
             V3Call::Qkv(a) => OwnedV3::Qkv(*a),
             V3Call::Attend(a) => OwnedV3::Attend(*a),
             V3Call::GatedDelta(a) => OwnedV3::GatedDelta(*a),
@@ -746,6 +756,7 @@ impl OwnedV3 {
             OwnedV3::EmbedStreams(a) => V3Call::EmbedStreams(a),
             OwnedV3::Linear(a) => V3Call::Linear(a),
             OwnedV3::Head(a) => V3Call::Head(a),
+            OwnedV3::DraftHead(a) => V3Call::DraftHead(a),
             OwnedV3::Qkv(a) => V3Call::Qkv(a),
             OwnedV3::Attend(a) => V3Call::Attend(a),
             OwnedV3::GatedDelta(a) => V3Call::GatedDelta(a),
@@ -793,6 +804,7 @@ mod tests {
         assert_eq!(V3Op::ALL.iter().collect::<BTreeSet<_>>().len(), V3Op::ALL.len());
         assert_eq!(V3Op::ALL.iter().map(|o| o.name()).collect::<BTreeSet<_>>().len(), V3Op::ALL.len());
         let of = |family: &str| V3Op::ALL.iter().filter(|o| o.family() == family).map(|o| o.name()).collect::<Vec<_>>();
+        assert_eq!(of("K13"), ["head", "softcap", "draft_head", "head_packed"]);
         assert_eq!(of("K17"), ["gated_delta"]);
         assert_eq!(of("K18"), ["attend_groups", "group_index", "stream_mix", "route", "experts", "ngram_rows", "ngram_gather", "ngram_mix"]);
         assert_eq!(of("K19"), ["copy_rows", "grouped_conv", "select_drafts", "keep_ring"]);

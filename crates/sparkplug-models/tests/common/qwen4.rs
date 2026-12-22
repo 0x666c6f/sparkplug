@@ -131,7 +131,7 @@ impl Reference {
     /// What a token overwrites: an entry of a slot's ring. The matrices of the DeltaNets come first, in
     /// FP32 whatever the rows are; then, block by block, the window of a DeltaNet's convolution or an
     /// attention block's unfinished group, zeros after it; then the window of the n-gram layer and the
-    /// tokens before the next one, as they differ from the end of a text. Lines of 64 bytes.
+    /// tokens before the next one, as they differ from the end of a text. Whole lines of a device, 128 bytes.
     fn recurrent(&self, st: &State) -> Vec<u8> {
         let i = &self.model.config.attention.index;
         let matrices = st.blocks.iter().map(|b| if let BlockState::DeltaNet(d) = b { f32_bytes(&d.s) } else { vec![] });
@@ -146,7 +146,7 @@ impl Reference {
             entry.extend(self.row(&n.window));
             entry.extend(n.context.0.iter().flat_map(|t| (t ^ dims.eos).to_le_bytes()));
         }
-        entry.resize(entry.len().next_multiple_of(64), 0);
+        entry.resize(entry.len().next_multiple_of(128), 0);
         entry
     }
 

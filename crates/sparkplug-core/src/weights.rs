@@ -213,12 +213,15 @@ pub enum TensorFormat {
     /// 4-bit codes as released, with an FP16 scale and a fractional FP16 offset per row and 256 columns:
     /// tiles of 16 rows for a matrix, of one row for a table ([`crate::layouts::packed_int4`]).
     PackedInt4G256 = 24,
+    /// A SwiGLU expert's E2M1 codes as released, with an E4M3 scale per 16 columns of a row and an FP32
+    /// one per matrix ([`crate::layouts::ExpertGeom::nvfp4_expert_decode`]).
+    Nvfp4 = 25,
 }
 
 impl TensorFormat {
     pub fn from_u16(v: u16) -> Option<TensorFormat> {
         use TensorFormat::*;
-        [RawBf16, RawF32, RawU32, RawE4M3, Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Q2G64Codes, Q2G64Params, Mxfp4S2, Fp8B128, PackedInt4G256]
+        [RawBf16, RawF32, RawU32, RawE4M3, Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Q2G64Codes, Q2G64Params, Mxfp4S2, Fp8B128, PackedInt4G256, Nvfp4]
             .into_iter()
             .find(|f| *f as u16 == v)
     }
@@ -239,6 +242,7 @@ impl TensorFormat {
             Mxfp4S2 => "MXFP4_S2",
             Fp8B128 => "FP8B128",
             PackedInt4G256 => "PACKED_INT4G256",
+            Nvfp4 => "NVFP4",
         }
     }
 
@@ -247,7 +251,7 @@ impl TensorFormat {
     }
 
     pub fn is_expert(self) -> bool {
-        matches!(self, TensorFormat::W25Q2 | TensorFormat::Mxfp4 | TensorFormat::Mxfp4S2 | TensorFormat::Fp8B128)
+        matches!(self, TensorFormat::W25Q2 | TensorFormat::Mxfp4 | TensorFormat::Mxfp4S2 | TensorFormat::Fp8B128 | TensorFormat::Nvfp4)
     }
 }
 
@@ -382,5 +386,7 @@ mod tests {
         assert_eq!((TensorRole::from_u16(0x00C0), TensorRole::from_u16(0x00CD)), (Some(TensorRole::DflashTapProj), Some(TensorRole::DflashSelAfter)));
         assert_eq!(TensorFormat::from_u16(24), Some(TensorFormat::PackedInt4G256));
         assert!(TensorFormat::PackedInt4G256.is_tiled() && !TensorFormat::PackedInt4G256.is_expert());
+        assert_eq!((TensorFormat::from_u16(25), TensorFormat::Nvfp4.name()), (Some(TensorFormat::Nvfp4), "NVFP4"));
+        assert!(TensorFormat::Nvfp4.is_expert() && !TensorFormat::Nvfp4.is_tiled());
     }
 }

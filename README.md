@@ -122,7 +122,7 @@ sparkplug convert --inspect nemochonk-nano.splug
 sparkplug convert --verify nemochonk-nano.splug
 ```
 
-> Without `--shortlist`, the artifact supports `K = 0` only. Use `--recipe` to select `auto` (default), `w25-int4-mxfp8`, `mxfp4`, `int4`, `packed-int4` (Muse-Glimmer's INT4 release), `fp8`, or `int4-fp8`.
+> Without `--shortlist`, the artifact supports `K = 0` only. Use `--recipe` to select `auto` (default), `w25-int4-mxfp8`, `mxfp4`, `int4`, `packed-int4` (Muse-Glimmer's INT4 release), `fp8`, `nvfp4` (Qwen4's NVFP4 release), or `int4-fp8`.
 
 ### 2. Preflight Check (`doctor`)
 

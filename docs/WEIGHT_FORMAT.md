@@ -108,7 +108,7 @@ embeddings, then the sparsely read routed experts. The n-gram table comes last: 
 | 24 | 8 | u64 | `file_bytes` | total file size |
 | 32 | 8 | u64 | `flags` | bit 0 `HAS_MTP`, bit 1 `HAS_Q2_SCREEN`, bit 2 `HAS_TOKTAB`, bit 3 `REPRODUCIBLE`, bit 4 `HAS_VISION` (reserved, 0 in v1); others 0 |
 | 40 | 4 | u32 | `arch_id` | 1 = `nemochonk_nano`; 2 = `dense_gqa` (§4.4); 3 = `qwen4_moe` (§4.6); 0x8000_0001 = `tiny_fixture`, 0x8000_0002 = `tiny_dense`, 0x8000_0003 = `tiny_qwen4` (tests) |
-| 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4`; 3 = `int4` (dense GQA, §4.4); 4 = `int4-fp8`, 5 = `fp8` (Qwen4 MoE, §4.6); 6 = `packed-int4` (Muse-Glimmer, §4.5) |
+| 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4`; 3 = `int4` (dense GQA, §4.4); 4 = `int4-fp8`, 5 = `fp8`, 7 = `nvfp4` (Qwen4 MoE, §4.6); 6 = `packed-int4` (Muse-Glimmer, §4.5) |
 | 48 | 8 | u64 | `section_table_offset` | 4,096 |
 | 56 | 4 | u32 | `section_count` | |
 | 60 | 4 | u32 | `section_entry_bytes` | 64 |
@@ -178,7 +178,7 @@ sections and roles it does not know.
 | 16 | 8 | u64 | `offset` | absolute, `ALIGN_TENSOR`-aligned |
 | 24 | 8 | u64 | `bytes` | stored bytes, including intra-tensor padding |
 | 32 | 16 | u32[4] | `shape` | logical shape, e.g. `[N, K]` |
-| 48 | 4 | u32 | `group` | quantization group size along `K` (32, 64, 128 for `FP8B128`, or 256 for `PACKED_INT4G256`), 0 if none |
+| 48 | 4 | u32 | `group` | quantization group size along `K` (32, 64, 128 for `FP8B128`, 16 for `NVFP4` or 256 for `PACKED_INT4G256`), 0 if none |
 | 52 | 4 | u32 | `tile_rows` | 16 for tiled formats, 1 for a table of `PACKED_INT4G256` (§6.10), 0 otherwise |
 | 56 | 8 | u64 | `stride_bytes` | bytes per tile (tiled formats), per expert (expert formats) or per row (raw formats) |
 | 64 | 32 | u64[4] | `sub_offsets` | plane offsets inside one tile or one expert record |
@@ -465,17 +465,20 @@ of them. The drafter's 153 tensors become 50 of 1,750,402,048 bytes.
 **The tokenizer** is the checkpoint's `tokenizer.json` (§5.2), and only that file: a `tekken.json` next to it is not
 looked at.
 
-### 4.6 Qwen4 MoE artifacts (`qwen4_moe`, recipes `fp8` and `int4-fp8`)
+### 4.6 Qwen4 MoE artifacts (`qwen4_moe`, recipes `fp8`, `nvfp4` and `int4-fp8`)
 
 Qwen4-35B-A3B (`model_type` `qwen4_moe`) has 40 blocks of a recurrent mixer (Gated DeltaNet) or a sparse attention
 and an MoE of full-width SwiGLU experts, a residual of four streams that every sublayer mixes for itself, an
 n-gram table before block 1 and a draft layer. [ADR-014](ADRs/ADR-014-muse-qwen4.md) §3 is the model, this section is
-what an artifact holds of it. **An engine runs an `fp8` artifact on the reference backend only**
-([ADR-014](ADRs/ADR-014-muse-qwen4.md) §3.8; §5.2 is the kernel work owed for a device), and refuses an `int4-fp8` one.
-The model's CPU reference, `sparkplug_models::qwen4`, runs from either.
+what an artifact holds of it. **An engine runs an `fp8` or an `nvfp4` artifact, on the reference backend only**
+([ADR-014](ADRs/ADR-014-muse-qwen4.md) §3.8; §11 is the kernel work owed for a device), and refuses an `int4-fp8` one.
+The model's CPU reference, `sparkplug_models::qwen4`, runs from each.
 
-**The source is the FP8 release** (`Qwen/Qwen4-35B-A3B-FP8`). Its experts and its n-gram table are E4M3 codes and
-go in as they are. Everything else is BF16 there, and two recipes differ in what becomes of it:
+**The source is a quantized release**, `Qwen/Qwen4-35B-A3B-FP8` or `nvidia/Qwen4-35B-A3B-NVFP4`
+([ADR-016](ADRs/ADR-016-qwen4-release.md) compares them). The codes of its experts and of its n-gram table go in as
+they are. Everything else is BF16 there. **`nvfp4` is `fp8` with other experts:** those of the 40 blocks are `NVFP4`
+(§6.11), those of the draft layer `RAW_BF16` [256, 3, 512, 2048], as NVIDIA left them, and the artifact has the same 660
+tensors, 46,011,212,544 B `[TEST]`. Of Qwen's release two recipes can be made, which differ in what becomes of the BF16:
 
 | | `fp8` | `int4-fp8` |
 |---|---|---|
@@ -486,7 +489,8 @@ go in as they are. Everything else is BF16 there, and two recipes differ in what
 | tensors, and their bytes | 660, 59,299,816,192 `[TEST]` | 662, 56,133,456,128 `[TEST]` |
 | of which are not FP8 codes | 5,758,804,736 `[TEST]` | 2,592,444,672 `[TEST]` |
 
-`fp8` is what `--recipe auto` takes. It is the release: nothing is quantized, every tensor has the flag of a lossless
+`--recipe auto` takes `fp8` for Qwen's release and `nvfp4` for NVIDIA's; the other one of the two is refused. `fp8` is the
+release: nothing is quantized, every tensor has the flag of a lossless
 copy, and transformers' logits are the reference for what runs it. `int4-fp8` has to be asked for by name, since a
 linear in INT4 is another one than Qwen released. The BF16 release is checked whole and then refused by name: its
 experts would have to be quantized here, which would make another model.
@@ -513,7 +517,7 @@ Shapes are the released model's. Sources are under `model.language_model.layers.
 | 0x0050 | `MOE_GATE` | block | [257, 2048] | `RAW_BF16` | `mlp.gate.weight` ‖ `mlp.shared_expert_gate.weight` |
 | 0x0055 | `MOE_SHARED_W1` | block | [1024, 2048] | linear | `mlp.shared_expert.gate_proj.weight` ‖ `mlp.shared_expert.up_proj.weight` |
 | 0x0056 | `MOE_SHARED_W2` | block | [2048, 512] | linear | `mlp.shared_expert.down_proj.weight` |
-| 0x0057 | `MOE_EXPERTS` | block | [256, 512, 2048] | `FP8B128` | `mlp.experts.{e}.{gate, up, down}_proj.{weight, weight_scale_inv}` (§6.9) |
+| 0x0057 | `MOE_EXPERTS` | block | [256, 512, 2048] | `FP8B128`; `NVFP4` in `nvfp4` | `mlp.experts.{e}.{gate, up, down}_proj.{weight, weight_scale_inv}` (§6.9); in NVIDIA's release `….{weight, weight_scale, weight_scale_2, input_scale}` (§6.11) |
 | 0x00A9 | `NGRAM_PROJ` | n-gram layer | [10240, 2048] | linear | `ple.key_proj.weight` (a key per stream) ‖ `ple.value_proj.weight` |
 | 0x00AA | `NGRAM_NORMS` | n-gram layer | [3, 8192] | factor | `ple.norm_key.weight` ‖ `ple.norm_query.weight` ‖ `ple.norm_conv.weight`, as `1 + w` |
 | 0x00AB | `NGRAM_CONV` | n-gram layer | [8192, 4] | `RAW_BF16` | `ple.conv1d.weight` |
@@ -530,7 +534,8 @@ Shapes are the released model's. Sources are under `model.language_model.layers.
 
 **The draft layer** has the number after the last block's (40) and the roles of an attention block, from
 `mtp.layers.0.…`, and a last mix of its own, from `mtp.hyper_connection_mixer.…`. It uses the model's embeddings and
-head.
+head. With `--shortlist` the artifact has one tensor more, `mtp.shortlist_ids` (0x0073, `RAW_U32`, §6.8): the tokens it
+may draft. It has no draft head of its own then either: a kernel reads the listed rows where they stand in the head.
 
 **Four rules arrange what the checkpoint has otherwise.** They let kernels that exist read this model
 ([ADR-014](ADRs/ADR-014-muse-qwen4.md) §5.3), and change no value:
@@ -737,8 +742,8 @@ Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 
 | `format` | Name | bpw | Used for |
 |---:|---|---:|---|
-| 1 | `RAW_BF16` | 16 | norms, gates, convs, embeddings; every matrix of Qwen4 MoE's recipe `fp8` |
-| 2 | `RAW_F32` | 32 | `router_biases`; the norms of Qwen4 MoE's recipe `fp8` |
+| 1 | `RAW_BF16` | 16 | norms, gates, convs, embeddings; every matrix of Qwen4 MoE's recipes `fp8` and `nvfp4` beside the experts of the blocks |
+| 2 | `RAW_F32` | 32 | `router_biases`; the norms of Qwen4 MoE's recipes `fp8` and `nvfp4` |
 | 3 | `RAW_U32` | — | shortlist ids |
 | 4 | `RAW_E4M3` | 8 | the n-gram table of Qwen4 MoE |
 | 16 | `INT4G32_T16` | 4.625 | GDP, MLP, shared experts, LM head, draft head, eagle |
@@ -750,6 +755,7 @@ Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 | 22 | `MXFP4_S2` | 4.33 | routed experts: the `MXFP4` record unchanged, then its scales as a base and 2-bit deltas per row, padded to a page; a kernel streams 4.07 bpw when no row falls back ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4.2; written by `sparkplug_mxfp4s2::transcode`, not by `sparkplug convert`) |
 | 23 | `FP8B128` | 8.01 | routed experts of Qwen4 MoE (§6.9) |
 | 24 | `PACKED_INT4G256` | 4.125 | the matrices and embeddings of Muse-Glimmer's INT4 release and of its drafter (§6.10) |
+| 25 | `NVFP4` | 4.50 | routed experts of Qwen4 MoE's recipe `nvfp4` (§6.11) |
 
 ### 6.1 `RAW_*`
 
@@ -1047,6 +1053,28 @@ and zeros to a multiple of 128 B, which is `stride_bytes`; `sub_offsets[3]` = 0.
 
 and zeros to a multiple of 128 B. [MUSE_W7.md](MUSE_W7.md) §2 and §3 have golden vectors and the decode for a kernel.
 
+### 6.11 `NVFP4` — 4.50 bpw routed experts
+
+A SwiGLU expert in the bytes of an NVFP4 release `[HF]`: E2M1 codes, two a byte, an E4M3 scale for every 16 columns of a
+row, and an FP32 scale for each of the three matrices,
+
+`W[n, k] = e2m1(code[n, k]) · (e4m3(scale[n, k / 16]) · scale_2)`, the product in parentheses first, in FP32.
+
+**An even column is the low half of its byte**, as in ModelOpt `[SRC]`; [ADR-016](ADRs/ADR-016-qwen4-release.md) §2 says
+how the released files can confirm it. The record of an expert of Qwen4-35B-A3B:
+
+| Plane | `sub_offsets[i]` | Size | Content |
+|---|---:|---:|---|
+| W1 codes | `[0]` = 0 | 1,048,576 | gate [512, 2048], then up [512, 2048] |
+| S1 | `[1]` = 1,048,576 | 131,072 | [1024, 128], a row of scales for each row of codes |
+| W2 codes | `[2]` = 1,179,648 | 524,288 | down [2048, 512] |
+| S2 | `[3]` = 1,703,936 | 65,536 | [2048, 32] |
+| Scalars | 1,769,472 | 24 | F32: `scale_2` of gate, up and down, then the release's `input_scale` of the same |
+
+1,769,496 B, padded to `stride_bytes` 1,773,568 (433 pages); one MoE is 454,033,408 B. `input_scale` is the scale that an
+engine would quantize activations with. It is kept and nothing reads it. A scale whose code is a NaN is refused as in
+§6.9, and so is an FP32 scale that is not positive and finite.
+
 ---
 
 ## 7. Loading: zero-copy on unified memory
@@ -1095,9 +1123,9 @@ measured **effective bandwidth** on a 256 MiB streaming probe is below 90% of ti
 (the probe costs two reads of 256 MiB). The chosen tier and both measurements are logged and exported as
 `sparkplug_weights_bytes{residency=…}`.
 
-**`NGRAM` is in no tier.** The n-gram table is 20.5 of a Qwen4 artifact's 59 GB, and a token reads 2 KiB of it. In
-every tier it stays in the file mapping, is neither populated, copied, locked nor registered, and is in the page cache
-as far as there is room and use for it. `--verify-payload` reads it like any other section.
+**`NGRAM` is in no tier.** The n-gram table is 20.5 of a Qwen4 artifact's 59 GB (46 in `nvfp4`), and a token reads 2 KiB
+of it. In every tier it stays in the file mapping, is neither populated, copied, locked nor registered, and is in the
+page cache as far as there is room and use for it. `--verify-payload` reads it like any other section.
 
 Tier C is what both existing engines do today: spark.cu's documentation describes host registration, but
 its code allocates with `cudaMalloc` and copies `[SCU: no cudaHostRegister call in src/]`; vLLM copies
@@ -1198,8 +1226,8 @@ changes in this section:
 | Checkpoint directory | `--from-safetensors DIR` | always | `params.json`, `tekken.json`, `consolidated-*.safetensors` — or, for a dense GQA model in Hugging Face's layout (§4.4), `config.json`, `tekken.json`, `model-*.safetensors` (consolidated shards win when a directory holds both); Muse-Glimmer (§4.5) is converted from its INT4 release and has a `tokenizer.json` instead of the `tekken.json`, and Qwen4 MoE's FP8 release (§4.6) a `tokenizer-compat/tokenizer.json`. Only headers are parsed up front; tensors are read by `pread`, one at a time. |
 | Drafter | `--drafter DIR` | nothing | The checkpoint of Muse-Glimmer's DFlash-2 drafter (§4.5): `config.json`, `packed_quant_config.json`, `*.safetensors`. Without it the artifact has no drafter. `--verify` compares an artifact's drafter with it when it is given beside `--from-safetensors`. |
 | W25 expert file | `--w25 FILE` | recipe `w25-int4-mxfp8` | A CHW25V01 file. The converter imports it; it does **not** run Hessian calibration or LDLQ. |
-| Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it the artifact has no draft head and the engine refuses `K > 0`. |
-| Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `packed-int4` for Muse-Glimmer's INT4 release, `fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid), `w25-int4-mxfp8`, `mxfp4`, `int4` (dense GQA only, §4.4), `packed-int4` (Muse-Glimmer only, §4.5), or `fp8` or `int4-fp8` (Qwen4 MoE only, §4.6). |
+| Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it a hybrid's artifact has no draft head and the engine refuses `K > 0`; Qwen4's draft layer then drafts from the whole vocabulary (§4.6). |
+| Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `packed-int4` for Muse-Glimmer's INT4 release, `fp8` or `nvfp4` for Qwen4 MoE, whichever the checkpoint is in, `w25-int4-mxfp8` for the hybrid), `w25-int4-mxfp8`, `mxfp4`, `int4` (dense GQA only, §4.4), `packed-int4` (Muse-Glimmer only, §4.5), or `fp8`, `nvfp4` or `int4-fp8` (Qwen4 MoE only, §4.6). |
 
 "Convert from MXFP4" means recipe `mxfp4`: the checkpoint's packed experts are copied unchanged.
 
@@ -1228,6 +1256,7 @@ changes in this section:
    - `MXFP4`: copy the four checkpoint tensors of each expert into one record.
    - `FP8B128`: copy the six of a SwiGLU expert, codes and scales, into one record (§6.9).
    - `PACKED_INT4G256`: move the codes, scales and offsets of the modules that make a tensor to their places (§6.10).
+   - `NVFP4`: copy the twelve of a SwiGLU expert, codes, scales and scalars, into one record (§6.11).
    - `RAW_E4M3`: copy the parts of the n-gram table one after another, one part in memory at a time.
    - `Q2G64_*`: derive from the INT4 head (§6.7).
    - Draft head: select rows, quantize, pack (§6.8).
@@ -1253,7 +1282,7 @@ changes in this section:
    re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check that every floating-point
    number is finite, raw values, codes and scales alike, check `META_TOKTAB` against `META_TOKENIZER_JSON` and
    the tokenizer against the model (§5.2), and decode a deterministic sample of 4,096 weights per tensor back to
-   floating point to compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`, `FP8B128`, `PACKED_INT4G256`, `RAW_*`;
+   floating point to compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`, `FP8B128`, `PACKED_INT4G256`, `NVFP4`, `RAW_*`;
    `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups). Of an expert tensor these are its first, middle and last
    record; of the n-gram table its scale, rows like any other matrix's, and the first row of every part it came in.
 6. **Publish.** `rename` the verified file to the output's name, then `fsync` the directory. Whatever fails
@@ -1437,13 +1466,14 @@ the release's `-assistant`: random codes from 0 to 15, offsets that are not whol
 Either checkpoint also comes in BF16, with the weights that the codes stand for: that is what the references read
 (`crates/sparkplug-format/tests/muse_packed.rs`, `crates/sparkplug-models/tests/{muse_program, dflash}.rs`).
 
-The tiny Qwen4 fixture (`sparkplug_format::fixture::qwen4`, arch id `0x8000_0003`, either recipe) is a checkpoint of
-five blocks and a draft layer with the released names, in both released forms, which hold the same weights bit for bit;
-the FP8 one converts. Its residual has rank 16, which INT4 stores as 32, and its experts are not a whole number of FP8
-blocks wide or high. transformers' logits on it, the groups its sparse attention picks and the rows its n-gram hash
-names are in `crates/sparkplug-models/tests/data/qwen4_moe_ref.json`. An `fp8` artifact gives the reference model every
-parameter as the checkpoint has it, bit for bit, and with it transformers' logits; an `int4-fp8` one gives it each
-parameter rounded to its format (`crates/sparkplug-models/tests/qwen4.rs`).
+The tiny Qwen4 fixture (`sparkplug_format::fixture::qwen4`, arch id `0x8000_0003`, any recipe) is a checkpoint of five
+blocks and a draft layer with the released names, in the three released forms. BF16 and FP8 hold the same weights bit
+for bit; NVFP4 holds its own experts. The FP8 one and the NVFP4 one convert. Its residual has rank 16, which INT4 stores
+as 32, and its experts are not a whole number of FP8 blocks wide or high. transformers' logits on it, the groups its
+sparse attention picks and the rows its n-gram hash names are in
+`crates/sparkplug-models/tests/data/qwen4_moe_ref.json`. An `fp8` artifact gives the reference model every parameter as
+the checkpoint has it, bit for bit, and with it transformers' logits; an `int4-fp8` one gives it each parameter rounded
+to its format (`crates/sparkplug-models/tests/qwen4.rs`).
 
 What depends on a width is tested on artifacts as wide as the released models (`sparkplug_format::fixture::wide`), with
 their architecture ids: `nemochonk` for any pattern of blocks, among them `wide::BLOCKS`, a GDP and a DSA mixer each

@@ -9,7 +9,8 @@
 //!
 //! then a block with sparse attention and no n-gram layer, a last mix of its own, and the target's
 //! head. Its streams stand in for the target's when it drafts another token. It has a KV cache and
-//! an index of its own, one position per token drafted from. No program runs it, so its rows are FP32.
+//! an index of its own, one position per token drafted from. Its rows are FP32, also beside a [`Model`]
+//! whose rows are not.
 use sparkplug_core::backend_v3::Elem;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::TokenId;

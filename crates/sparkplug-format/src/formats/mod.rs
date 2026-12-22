@@ -3,6 +3,7 @@ pub mod fp8;
 pub mod int4;
 pub mod mxfp4;
 pub mod mxfp8;
+pub mod nvfp4;
 pub mod packed_int4;
 pub mod q2;
 pub mod raw;

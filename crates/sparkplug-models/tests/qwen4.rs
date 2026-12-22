@@ -234,6 +234,62 @@ fn a_stock_artifact_is_the_model_of_its_checkpoint() {
     assert!(worst < 1e-4, "{worst}");
 }
 
+/// So is NVIDIA's release in NVFP4, artifact and checkpoint: every parameter comes back as the codes and
+/// their scales say it. The model is transformers' with other experts, those of the blocks. And of the
+/// checkpoint's tensors it leaves the scales of activations alone, for it does not quantize any.
+#[test]
+fn an_nvfp4_artifact_is_the_model_of_its_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ck, report) = fx::build_artifact(dir.path(), SEED, RecipeId::NVFP4).unwrap();
+    let (s, plain) = (Source::open(&ck).unwrap(), source(dir.path(), Form::Bf16));
+    let store = MmapStore::open(&report.output, ResidencyPolicy::Auto).unwrap();
+    let a = Artifact::open(&store).unwrap();
+    assert_eq!((&a.config, config(&s)), (&config(&plain), config(&plain)));
+    let (mut used, mut others) = (BTreeSet::new(), BTreeSet::new());
+    let mut read = |name: &str| {
+        let got = a.read(name).unwrap();
+        assert!(got == s.read(name).unwrap(), "{name}");
+        used.extend(s.tensors_of(name).unwrap());
+        if got != plain.read(name).unwrap() {
+            others.insert(name.rsplit_once(".moe.experts.").unwrap_or_else(|| panic!("{name}")).0.to_string());
+        }
+        Ok(got)
+    };
+    let model = Model::load(config(&s), &mut read).unwrap();
+    DraftLayer::load(&config(&s), &mut read).unwrap();
+    assert_eq!(others, (0..fx::LAYERS).map(|l| format!("blocks.{l}")).collect());
+    let all: Vec<u64> = (0..fx::NGRAM_ROWS as u64).collect();
+    let mut rows = vec![0f32; fx::NGRAM_ROWS * fx::NGRAM_EMBED / fx::NGRAM_HEADS];
+    a.gather(&all, &mut rows).unwrap();
+    assert_eq!(rows, plain.ngram_rows(&all).unwrap());
+    let left: Vec<String> = inventory(&s.config, s.form)
+        .into_iter()
+        .filter(|t| t.dtype != "I64" && t.part != Part::NgramTable && !used.contains(&t.name))
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(left.len(), 3 * fx::EXPERTS * fx::LAYERS);
+    assert!(left.iter().all(|n| n.ends_with(".input_scale")), "{left:?}");
+
+    // Codes of 4 bits move random weights a lot, but not as far as INT4 linears do.
+    let cosine = cosine_to_transformers(&model, &a);
+    eprintln!("NVFP4 experts against transformers' scores on the weights they were made of: cosine {cosine:.3}");
+    assert!(cosine > 0.9, "{cosine}");
+}
+
+/// The cosine between the scores of `model` and transformers' on the BF16 checkpoint.
+fn cosine_to_transformers(model: &Model, table: &dyn NgramTable) -> f64 {
+    let r = Reference::read();
+    let (mut got, mut want) = (vec![], vec![]);
+    for (i, streams) in run(model, &r.tokens(), table).iter().enumerate() {
+        let Some(at) = r.ints("positions").iter().position(|&p| p == i) else { continue };
+        let logits = model.logits(streams);
+        got.extend(r.ints("ids").iter().map(|&id| logits[id] as f64));
+        want.extend(r.0["logits"][at].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()));
+    }
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    dot(&got, &want) / (dot(&got, &got) * dot(&want, &want)).sqrt()
+}
+
 /// The model of an `int4-fp8` artifact is that of its checkpoint, but for the INT4 of the linears:
 /// every parameter comes back from where the converter put it, bit for bit, and so does every n-gram
 /// row.
@@ -269,16 +325,7 @@ fn an_artifact_is_the_model_of_its_checkpoint_rounded() {
     // The model runs over it. INT4 costs random weights a lot, and a route or a group of tokens is
     // chosen by a hair: the scores are like transformers' (a cosine of 0.88) and no more than that. So
     // this would not notice a matrix whose rows are in another order. The comparison above does.
-    let r = Reference::read();
-    let (mut got, mut want) = (vec![], vec![]);
-    for (i, streams) in run(&model, &r.tokens(), &a).iter().enumerate() {
-        let Some(at) = r.ints("positions").iter().position(|&p| p == i) else { continue };
-        let logits = model.logits(streams);
-        got.extend(r.ints("ids").iter().map(|&id| logits[id] as f64));
-        want.extend(r.0["logits"][at].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()));
-    }
-    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-    let cosine = dot(&got, &want) / (dot(&got, &got) * dot(&want, &want)).sqrt();
+    let cosine = cosine_to_transformers(&model, &a);
     eprintln!("the artifact's scores against transformers' on the unrounded weights: cosine {cosine:.3}");
     assert!(cosine > 0.8, "{cosine}");
 }
@@ -287,14 +334,17 @@ fn an_artifact_is_the_model_of_its_checkpoint_rounded() {
 /// tensor's role and block.
 #[test]
 fn an_artifact_that_lacks_a_tensor_is_no_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = |r| std::fs::read(fx::build_artifact(dir.path(), SEED, r).unwrap().1.output).unwrap();
     // The reference works out the frequencies of its rotations, and scores the whole vocabulary.
-    lacks_a_tensor(RecipeId::FP8, &["rope.inv_freq"]);
-    lacks_a_tensor(RecipeId::INT4_FP8, &["rope.inv_freq", "head.q2.codes", "head.q2.params"]);
+    lacks_a_tensor(&artifact(RecipeId::FP8), &["rope.inv_freq"]);
+    lacks_a_tensor(&artifact(RecipeId::NVFP4), &["rope.inv_freq"]);
+    lacks_a_tensor(&artifact(RecipeId::INT4_FP8), &["rope.inv_freq", "head.q2.codes", "head.q2.params"]);
 }
 
-fn lacks_a_tensor(recipe: RecipeId, never_read: &[&str]) {
-    let dir = tempfile::tempdir().unwrap();
-    let good = Parts::of(&std::fs::read(fx::build_artifact(dir.path(), SEED, recipe).unwrap().1.output).unwrap()).unwrap();
+fn lacks_a_tensor(artifact: &[u8], never_read: &[&str]) {
+    let good = Parts::of(artifact).unwrap();
+    let recipe = good.recipe;
     let whole = |p: &Parts| -> Result<(), ArchError> {
         let store = MemStore::from_bytes(&p.seal().unwrap()).unwrap();
         let a = Artifact::open(&store)?;
@@ -329,7 +379,7 @@ fn lacks_a_tensor(recipe: RecipeId, never_read: &[&str]) {
     // A tensor whose bytes are not those of its shape, which no rule of the reader looks at.
     let mut short = good.clone();
     let (d, b) = short.tensor("blk.2.attn.qk_norm");
-    let takes = if recipe == RecipeId::FP8 { "RAW_F32 [2, 32] takes 256" } else { "RAW_BF16 [2, 32] takes 128" };
+    let takes = if recipe == RecipeId::INT4_FP8 { "RAW_BF16 [2, 32] takes 128" } else { "RAW_F32 [2, 32] takes 256" };
     (d.bytes, *b) = (100, b[..100].to_vec());
     let e = whole(&short).unwrap_err().to_string();
     assert!(e.contains(&format!("blk.2.attn.qk_norm: 100 bytes, {takes}")), "{e}");

@@ -4,9 +4,9 @@
 //!
 //! The artifact arranges some parameters for its kernels: the weights of a mix by element, the rows of
 //! a head that turns in part, and in INT4 matrices filled up to whole tiles (ADR-014 §5.3). Here they
-//! come back in the order of the checkpoint. The values are the artifact's. In the recipe `fp8` those
-//! are the checkpoint's own; in `int4-fp8` a linear is what its INT4 codes say, which is what a kernel
-//! would compute with.
+//! come back in the order of the checkpoint. The values are the artifact's. In the recipes `fp8` and
+//! `nvfp4` those are the checkpoint's own; in `int4-fp8` a linear is what its INT4 codes say, which is
+//! what a kernel would compute with.
 use sparkplug_core::backend_v3::Elem;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{BlockIdx, RecipeId};
@@ -20,8 +20,10 @@ pub struct Artifact<'a> {
     store: &'a dyn WeightStore,
     pub config: Config,
     /// The linears are INT4 and the factors of norms BF16 (`int4-fp8`). Otherwise these are the
-    /// release's BF16 and FP32 (`fp8`).
+    /// release's BF16 and FP32 (`fp8`, `nvfp4`).
     int4: bool,
+    /// The blocks' experts are NVFP4 and the draft layer's BF16 (`nvfp4`). Otherwise all are FP8.
+    nvfp4: bool,
 }
 
 /// The block a tensor belongs to; `None` for the model's own.
@@ -33,7 +35,7 @@ type Found = Result<Option<Vec<f32>>, ArchError>;
 impl<'a> Artifact<'a> {
     pub fn open(store: &'a dyn WeightStore) -> Result<Artifact<'a>, ArchError> {
         let (arch, recipe) = (store.arch_id(), store.recipe());
-        if !arch.is_qwen4() || ![RecipeId::FP8, RecipeId::INT4_FP8].contains(&recipe) {
+        if !arch.is_qwen4() || ![RecipeId::FP8, RecipeId::NVFP4, RecipeId::INT4_FP8].contains(&recipe) {
             return Err(ArchError::Unsupported(format!("not a Qwen4 MoE artifact ({}, recipe {})", arch.name(), recipe.name())));
         }
         let params = store.metadata(MetaKind::Params).ok_or_else(|| ArchError::MissingTensor("the artifact has no parameters".into()))?;
@@ -41,7 +43,7 @@ impl<'a> Artifact<'a> {
         if config.arch != arch {
             return Err(ArchError::BadShape(format!("params.json: {}, in an artifact of {}", config.arch.name(), arch.name())));
         }
-        Ok(Artifact { store, config, int4: recipe == RecipeId::INT4_FP8 })
+        Ok(Artifact { store, config, int4: recipe == RecipeId::INT4_FP8, nvfp4: recipe == RecipeId::NVFP4 })
     }
 
     /// The reference over this artifact. It holds the weights in FP32: those of the released model,
@@ -197,12 +199,24 @@ impl<'a> Artifact<'a> {
     fn expert(&self, e: usize, at: Layer) -> Result<(Vec<f32>, Vec<f32>), ArchError> {
         let (d, m) = (self.config.dim, &self.config.moe);
         let g = ExpertGeom { n_mid: m.hidden, k_lat: d };
-        let (t, record) = (self.tensor(R::MoeExperts, at, TensorFormat::Fp8B128, &[m.experts, m.hidden, d])?, g.fp8_sub_offsets().1);
+        if self.nvfp4 && at == Some(self.config.mixers.len() as BlockIdx) {
+            let shape = [m.experts, 3 * m.hidden, d];
+            let record = 2 * shape[1] * d;
+            let mut w = bf16_slice_to_f32(&self.bytes(R::MoeExperts, at, TensorFormat::RawBf16, &shape, m.experts * record)?[e * record..][..record]);
+            let out = w.split_off(2 * m.hidden * d);
+            return Ok((w, out));
+        }
+        let (format, record) = match self.nvfp4 {
+            true => (TensorFormat::Nvfp4, g.nvfp4_sub_offsets().1),
+            false => (TensorFormat::Fp8B128, g.fp8_sub_offsets().1),
+        };
+        let t = self.tensor(R::MoeExperts, at, format, &[m.experts, m.hidden, d])?;
         let stride = t.desc.stride_bytes;
         if stride < record || t.desc.bytes != stride * m.experts as u64 {
             return Err(ArchError::BadShape(format!("{}: {} bytes, {stride} an expert of {record}", t.desc.name, t.desc.bytes)));
         }
-        Ok(fp8_expert_decode(&t.host[e * stride as usize..], g))
+        let record = &t.host[e * stride as usize..];
+        Ok(if self.nvfp4 { g.nvfp4_expert_decode(record) } else { fp8_expert_decode(record, g) })
     }
 
     fn ngram(&self, name: &str, at: Layer) -> Found {

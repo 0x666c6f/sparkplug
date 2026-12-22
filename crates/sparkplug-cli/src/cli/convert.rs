@@ -15,16 +15,17 @@ pub struct ConvertArgs {
     /// CHW25V01 routed-expert file (required for recipe w25-int4-mxfp8).
     #[arg(long, value_name = "FILE")]
     pub w25: Option<PathBuf>,
-    /// Draft-head shortlist; without it the artifact supports only K = 0.
+    /// The tokens that are drafted. Without it a hybrid's artifact supports only K = 0, and Qwen4's draft
+    /// layer drafts from the whole vocabulary.
     #[arg(long, value_name = "FILE.json")]
     pub shortlist: Option<PathBuf>,
     /// Plan-only stand-in for --shortlist in a dry run (default 44,800 for NemoChonk-Nano).
     #[arg(long, value_name = "N", requires = "dry_run")]
     pub shortlist_rows: Option<u64>,
-    /// w25-int4-mxfp8 or mxfp4 (the hybrid), int4 (a dense GQA model), packed-int4 (Muse-Glimmer's
-    /// INT4 release, whose codes it keeps), fp8 or int4-fp8 (Qwen4 MoE); `auto` picks from the
-    /// checkpoint: int4 without routed experts, packed-int4 for that release, fp8 for Qwen4 MoE,
-    /// w25-int4-mxfp8 for the hybrid.
+    /// w25-int4-mxfp8 or mxfp4 (the hybrid), int4 (a dense GQA model), packed-int4 (Muse-Glimmer's INT4
+    /// release, whose codes it keeps), fp8, nvfp4 or int4-fp8 (Qwen4 MoE); `auto` picks from the
+    /// checkpoint: int4 without routed experts, packed-int4 for that release, fp8 or nvfp4 for Qwen4 MoE as
+    /// it was released, w25-int4-mxfp8 for the hybrid.
     #[arg(long, default_value = "auto")]
     pub recipe: String,
     #[arg(short, long, value_name = "FILE.splug")]

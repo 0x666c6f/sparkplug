@@ -151,6 +151,12 @@ pub fn qwen4_fixture() -> &'static Converted {
     F.get_or_init(|| converted(|dir| fixture::qwen4::write_checkpoint(dir, 7, Form::Fp8)))
 }
 
+/// The tiny Qwen4 MoE, from its NVFP4 release (once per test binary).
+pub fn qwen4_nvfp4_fixture() -> &'static Converted {
+    static F: OnceLock<Converted> = OnceLock::new();
+    F.get_or_init(|| converted(|dir| fixture::qwen4::write_checkpoint(dir, 7, Form::Nvfp4)))
+}
+
 /// One POST of a JSON body on a fresh connection: status and body.
 pub fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();

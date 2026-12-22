@@ -1,8 +1,9 @@
-//! The tensors of a Qwen4 MoE artifact (WEIGHT_FORMAT.md §4.6), in one of two recipes. Both keep the
-//! routed experts and the n-gram table in the codes of the FP8 release.
+//! The tensors of a Qwen4 MoE artifact (WEIGHT_FORMAT.md §4.6), in one of three recipes. All keep the
+//! routed experts and the n-gram table in the codes of a release.
 //!
-//! - `fp8` is the release: every matrix in its BF16, and the norms' factors `1 + w` in FP32, in which
+//! - `fp8` is the FP8 release: every matrix in its BF16, and the norms' factors `1 + w` in FP32, in which
 //!   the model computes them. Nothing is quantized here.
+//! - `nvfp4` is NVIDIA's, in the same way. The draft layer's experts are BF16 in it, and stay so.
 //! - `int4-fp8` quantizes the linears to INT4 here, and rounds the factors to BF16.
 //!
 //! Some rows are arranged otherwise than in the checkpoint, so that kernels which exist can read them
@@ -19,7 +20,7 @@ use sparkplug_core::RecipeId;
 
 use super::config::{Config, Mixer, Ngram};
 use super::inventory::{DRAFT, LANGUAGE};
-use super::{ngram_scale, ngram_table, Weights};
+use super::{ngram_scale, ngram_table, Form, Weights};
 use crate::convert::inventory::{q2_screen, Builder, Dims, Planned, SecKey, Src};
 use crate::convert::safetensors::Checkpoint;
 use crate::formats::raw;
@@ -136,8 +137,12 @@ struct List<'a> {
     b: Builder<'a>,
     dims: &'a Dims,
     c: &'a Config,
-    /// The linears become INT4 (`int4-fp8`); otherwise nothing is quantized (`fp8`).
+    /// The release whose codes these are.
+    form: Form,
+    /// The linears become INT4 (`int4-fp8`); otherwise nothing is quantized.
     int4: bool,
+    /// The tokens the draft layer drafts, so many of the vocabulary; `None`: all of them.
+    shortlist: Option<u64>,
 }
 
 impl List<'_> {
@@ -252,11 +257,26 @@ impl List<'_> {
         self.norm(&at, "norms", R::DraftNorms, &[d + streams], &["embed_norm", "hidden_norm"], Rows::Same);
         self.block(&place("mtp.", "draft.blocks.0."), Mixer::SparseAttention)?;
         self.residual(&place("mtp.final.", "draft.final_residual."), [R::FinalNorm, R::FinalMixIn, R::FinalMixOut], false)?;
-        self.experts("mtp.moe.experts".into(), layer, at.sec, &format!("{DRAFT}.layers.0"))
+        // The rows of the head they name are not stored again: in BF16 each has whole pages to itself.
+        if let Some(rows) = self.shortlist {
+            let mut t = Builder::base("mtp.shortlist_ids".into(), R::MtpShortlistIds, layer, TensorFormat::RawU32, &[rows], at.sec, rows * 4, Src::Shortlist);
+            t.stride = rows * 4;
+            self.b.push(t);
+        }
+        self.experts("mtp.moe.experts".into(), layer, at.sec, &format!("{DRAFT}.layers.0"), self.form.experts(true))
     }
 
-    fn experts(&mut self, name: String, layer: u16, sec: SecKey, block: &str) -> Result<(), FormatError> {
-        self.b.experts(name, layer, sec, self.dims, TensorFormat::Fp8B128, Src::Fp8(format!("{block}.mlp.experts")))
+    fn experts(&mut self, name: String, layer: u16, sec: SecKey, block: &str, form: Form) -> Result<(), FormatError> {
+        let (m, src) = (&self.c.moe, Src::Experts(form, format!("{block}.mlp.experts")));
+        let format = match form {
+            Form::Bf16 => {
+                self.b.bf16(name, R::MoeExperts, layer, sec, &[m.experts, 3 * m.hidden, self.c.dim], src);
+                return Ok(());
+            }
+            Form::Fp8 => TensorFormat::Fp8B128,
+            Form::Nvfp4 => TensorFormat::Nvfp4,
+        };
+        self.b.experts(name, layer, sec, self.dims, format, src)
     }
 }
 
@@ -269,13 +289,26 @@ pub(in crate::convert) fn tensors(
     shortlist_rows: Option<u64>,
     ckpt: Option<&Checkpoint>,
 ) -> Result<Vec<Planned>, FormatError> {
-    if ![RecipeId::FP8, RecipeId::INT4_FP8].contains(&recipe) {
-        return Err(FormatError::Unsupported(format!("recipe {} on a Qwen4 MoE checkpoint (its recipe is fp8, or int4-fp8)", recipe.name())));
+    let keeps = match recipe {
+        RecipeId::FP8 | RecipeId::INT4_FP8 => Some(Form::Fp8),
+        RecipeId::NVFP4 => Some(Form::Nvfp4),
+        _ => None,
+    };
+    // A recipe keeps the codes of one release. Nothing here makes those of the other.
+    let released = ckpt.map(Form::of);
+    let Some(form) = keeps.filter(|form| released.is_none_or(|r| r == *form)) else {
+        let its = match released {
+            Some(Form::Nvfp4) => "nvfp4",
+            Some(_) => "fp8, or int4-fp8",
+            None => "fp8, nvfp4 or int4-fp8",
+        };
+        return Err(FormatError::Unsupported(format!("recipe {} on a Qwen4 MoE checkpoint (its recipe is {its})", recipe.name())));
+    };
+    if let Some(rows) = shortlist_rows.filter(|rows| !c.draft || !(1..=c.vocab).contains(rows)) {
+        let why = if c.draft { format!("of the {} in the vocabulary", c.vocab) } else { "for a model without a draft layer: it does not apply".into() };
+        return Err(FormatError::Inventory(format!("a shortlist of {rows} tokens {why}")));
     }
-    if shortlist_rows.is_some() {
-        return Err(FormatError::Inventory("the draft layer of a Qwen4 MoE artifact uses the model's own head: a shortlist does not apply".into()));
-    }
-    let mut l = List { b: Builder { out: vec![], ckpt }, dims, c, int4: recipe == RecipeId::INT4_FP8 };
+    let mut l = List { b: Builder { out: vec![], ckpt }, dims, c, form, int4: recipe == RecipeId::INT4_FP8, shortlist: shortlist_rows };
     for (i, &mixer) in c.mixers.iter().enumerate() {
         l.block(&Place { name: format!("blk.{i}."), param: format!("blocks.{i}."), layer: i as u16, sec: SecKey::Trunk }, mixer)?;
     }
@@ -297,7 +330,7 @@ pub(in crate::convert) fn tensors(
         l.draft()?;
     }
     for i in 0..c.mixers.len() as u16 {
-        l.experts(format!("blk.{i}.moe.experts"), i, SecKey::Experts(i), &format!("{LANGUAGE}.layers.{i}"))?;
+        l.experts(format!("blk.{i}.moe.experts"), i, SecKey::Experts(i), &format!("{LANGUAGE}.layers.{i}"), form)?;
     }
     Ok(l.b.out)
 }

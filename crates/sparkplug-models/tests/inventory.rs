@@ -30,20 +30,21 @@ use sparkplug_models::{model_from_store, FfnKind, HybridArch, MixerKind, Routing
 
 /// Every kind of artifact, as its converter writes it, with the blocks its model has and the drafts
 /// it can take: both recipes of the hybrid, the dense model, Muse-Glimmer's in this engine's codes and
-/// as released with a drafter, and Qwen4 MoE's.
+/// as released with a drafter, and Qwen4 MoE's as Qwen and as NVIDIA released it.
 fn converted() -> Vec<(&'static str, Vec<u8>, (u16, u8))> {
     let dir = tempfile::tempdir().unwrap();
     let read = |p: &Path| std::fs::read(p).unwrap();
     let muse = read(&muse::build_artifact(&dir.path().join("muse"), 7, muse::Variant::default()).unwrap().1.output);
     let packed = read(&muse_packed::build_artifact(&dir.path().join("packed"), 7, muse_packed::Favourites::None, true).unwrap().1.output);
-    let qwen4 = read(&qwen4::build_artifact(&dir.path().join("qwen4"), 7, RecipeId::FP8).unwrap().1.output);
+    let qwen4 = |recipe: RecipeId| read(&qwen4::build_artifact(&dir.path().join(recipe.name()), 7, recipe).unwrap().1.output);
     vec![
         ("w25", common::artifact(RecipeId::W25_INT4_MXFP8).to_vec(), (2, 2)),
         ("mxfp4", common::artifact(RecipeId::MXFP4).to_vec(), (2, 2)),
         ("dense", common::dense_artifact(Variant::HF), (3, 0)),
         ("muse", muse, (5, 0)),
         ("muse-packed", packed, (5, 7)),
-        ("qwen4", qwen4, (5, 0)),
+        ("qwen4", qwen4(RecipeId::FP8), (5, 0)),
+        ("qwen4 in nvfp4", qwen4(RecipeId::NVFP4), (5, 0)),
     ]
 }
 
@@ -83,6 +84,7 @@ fn artifacts_as_wide_as_the_models_verify_and_start() {
         ("mxfp4", wide::nemochonk(wide::BLOCKS), RecipeId::MXFP4, (2, 2)),
         (GRAFT, wide::nemochonk(wide::EVERY_BLOCK), RecipeId::W25_INT4_MXFP8, (4, 2)),
         ("qwen4", wide::qwen4(), RecipeId::FP8, (2, 0)),
+        ("qwen4 in nvfp4", wide::qwen4(), RecipeId::NVFP4, (2, 0)),
         ("muse", wide::muse(), RecipeId::INT4, (2, 0)),
         ("muse-packed", wide::muse_with_drafter(), RecipeId::PACKED_INT4, (2, 7)),
     ];
@@ -138,7 +140,7 @@ fn first_float(t: &TensorDesc) -> Option<usize> {
     use TensorFormat::*;
     match t.format().unwrap() {
         RawBf16 | RawF32 | RawE4M3 | Mxfp8T16 | Fp8B128 | Q2G64Params => Some(0),
-        Int4G32T16 | W25Q2 | Mxfp4 | Mxfp4S2 | PackedInt4G256 => Some(t.sub_offsets[1] as usize),
+        Int4G32T16 | W25Q2 | Mxfp4 | Mxfp4S2 | PackedInt4G256 | Nvfp4 => Some(t.sub_offsets[1] as usize),
         RawU32 | Q2G64Codes => None,
     }
 }
@@ -190,7 +192,10 @@ fn nothing_starts_or_verifies_with_a_tensor_wrong() {
         all.into_iter().map(|t| t.join().unwrap()).collect()
     });
     // Sections, and the formats with floating-point numbers in each.
-    assert_eq!(seen, [("w25", (5, 13)), ("mxfp4", (5, 13)), ("dense", (3, 6)), ("muse", (3, 6)), ("muse-packed", (4, 8)), ("qwen4", (10, 13))]);
+    assert_eq!(
+        seen,
+        [("w25", (5, 13)), ("mxfp4", (5, 13)), ("dense", (3, 6)), ("muse", (3, 6)), ("muse-packed", (4, 8)), ("qwen4", (10, 13)), ("qwen4 in nvfp4", (10, 12))]
+    );
 }
 
 /// The parts of an artifact, and what opening them says.

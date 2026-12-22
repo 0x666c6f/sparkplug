@@ -174,7 +174,7 @@ unknown or a missing setting is refused.
 | | NemoChonk-Nano | Muse-Glimmer-1.5-30B | Qwen4-35B-A3B |
 |---|---|---|---|
 | File | `nemochonk-nano.json` | `muse-glimmer.json` | `qwen4.json` |
-| Stock recipe | `w25-int4-mxfp8` | `packed-int4` | `fp8` |
+| Stock recipe | `w25-int4-mxfp8` | `packed-int4` | `fp8`, `nvfp4` |
 | For reference only | `mxfp4` | `int4` | `int4-fp8` |
 | Makers' sampling | temperature 1.0, top_p 1.0, min_p 0.005 | temperature 1.0, top_p 0.95, top_k 64 | temperature 1.0, top_p 0.95, top_k 20 |
 | `reasoning_effort` | low, high, max; default high | low, medium, high, xhigh; default xhigh | off, low, high, xhigh; default high |
@@ -184,7 +184,7 @@ unknown or a missing setting is refused.
 | Suites | `tools`, `json`, `quote`, GSM8K | the same | the same |
 | Tokens for an answer | 1,024 | 2,048; GSM8K 1,024 | 2,048; GSM8K 1,024 |
 | Axes | all | `k`, `streams`, `cache` | `streams`, `cache` |
-| Why not the others | – | constraints know only NemoChonk's chat format | the same; sparkplug does not run its draft layer |
+| Why not the others | – | constraints know only NemoChonk's chat format | the same; sparkplug opens it without its draft layer |
 
 The sources of each figure are in the files. An answer that has one of the model's control tokens in it is wrong.
 
@@ -222,6 +222,9 @@ python3 $E/paired_eval.py --url $U --compare none --reference-only --before resu
 
 The last line of each block is not part of the gate: it adds the loss that would have shown. None of this can run
 today. There are no device kernels for the model (G-QW3), and sparkplug converts `int4-fp8` but does not run it.
+
+**G-QW9** ([ADR-016](ADRs/ADR-016-qwen4-release.md) §6) asks the same of `nvfp4`, NVIDIA's release. The commands are those above
+with that artifact, without `--reference-only`: it is a stock recipe.
 
 ## 5. On the GPU: commands and token budgets
 

@@ -23,7 +23,7 @@ impl ArchId {
     /// attention, SwiGLU MLP, no routed experts (ADR-011's `dense` profile).
     pub const DENSE_GQA: ArchId = ArchId(2);
     /// Qwen4 MoE (Qwen4-35B-A3B): Gated DeltaNet and indexed sparse attention under a residual of
-    /// four streams, routed FP8 experts and an n-gram table (ADR-014). Its program
+    /// four streams, routed experts and an n-gram table (ADR-014). Its program
     /// (`sparkplug_models::qwen4`) runs on the reference backend alone.
     pub const QWEN4_MOE: ArchId = ArchId(3);
     pub const TINY_FIXTURE: ArchId = ArchId(0x8000_0001);
@@ -80,6 +80,10 @@ impl RecipeId {
     /// and the fractional offsets of the release, norms in BF16. Nothing is quantized by the converter
     /// (docs/MUSE_W7.md §2).
     pub const PACKED_INT4: RecipeId = RecipeId(6);
+    /// Qwen4 MoE as NVIDIA released it: the routed experts in their NVFP4 codes, those of the draft layer
+    /// and every matrix beside them in BF16, the n-gram table in its FP8 codes. Nothing is quantized by
+    /// the converter (ADR-016).
+    pub const NVFP4: RecipeId = RecipeId(7);
 
     pub fn name(self) -> &'static str {
         match self {
@@ -89,6 +93,7 @@ impl RecipeId {
             RecipeId::INT4_FP8 => "int4-fp8",
             RecipeId::FP8 => "fp8",
             RecipeId::PACKED_INT4 => "packed-int4",
+            RecipeId::NVFP4 => "nvfp4",
             _ => "unknown",
         }
     }
@@ -101,6 +106,7 @@ impl RecipeId {
             "int4-fp8" => Some(RecipeId::INT4_FP8),
             "fp8" => Some(RecipeId::FP8),
             "packed-int4" => Some(RecipeId::PACKED_INT4),
+            "nvfp4" => Some(RecipeId::NVFP4),
             _ => None,
         }
     }

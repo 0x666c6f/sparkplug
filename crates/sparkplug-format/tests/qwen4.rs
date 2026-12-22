@@ -1,9 +1,12 @@
-//! Qwen4 MoE checkpoints: the released files read as they are, every tensor is accounted for in both
-//! forms, and what is read is in the order a program wants. And the artifact made of the FP8 form:
-//! where every tensor went, and what is refused. (That the numbers make the model is
-//! `sparkplug-models`' test, which runs it.)
+//! Qwen4 MoE checkpoints: the released files read as they are, every tensor is accounted for in all
+//! three forms, and what is read is in the order a program wants. And the artifacts made of the two
+//! quantized ones: where every tensor went, and what is refused. (That the numbers make the model is
+//! `sparkplug-models`' test, which runs it. What an NVFP4 code says is in `nvfp4.rs`.)
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, Buf, BufSlice, Dev, DeviceCaps, GraphId, KernelCall, MemClass, SpkDeviceInfo};
@@ -13,6 +16,7 @@ use sparkplug_core::numerics::{bf16_slice_to_f32, e4m3_to_f32, f32_slice, round_
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::weights::{HostRegion, TensorDesc, TensorFormat, TensorRole, WeightStore, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
+use sparkplug_format::checksum::blake3;
 use sparkplug_format::convert::inspect::inspect_json;
 use sparkplug_format::convert::inventory::tensors;
 use sparkplug_format::convert::qwen4::{check, inventory, Config, Form, Mixer, Part, Source, Wanted};
@@ -21,14 +25,17 @@ use sparkplug_format::convert::{default_recipe, Dims, Plan, SecKey, Src};
 use sparkplug_format::fixture::parts::Parts;
 use sparkplug_format::fixture::{self, qwen4 as fx};
 use sparkplug_format::formats::int4::quantize;
+use sparkplug_format::header::{FileFooter, FileHeader};
 use sparkplug_format::reader::{MlockPolicy, OpenOptions};
-use sparkplug_format::{convert, dry_run, verify, Artifact, ConvertOptions, MmapStore, ResidencyPolicy, VerifySources};
+use sparkplug_format::tables::{encode_tensor, SectionEntry, SectionKind};
+use sparkplug_format::{convert, dry_run, pagecache, verify, Artifact, ConvertOptions, MmapStore, ResidencyPolicy, VerifySources};
 
 const SEED: u64 = 7;
-/// The release as it is, and with its linears in INT4.
-const RECIPES: [RecipeId; 2] = [RecipeId::FP8, RecipeId::INT4_FP8];
+/// The FP8 release as it is, NVIDIA's as it is, and the first with its linears in INT4.
+const RECIPES: [RecipeId; 3] = [RecipeId::FP8, RecipeId::NVFP4, RecipeId::INT4_FP8];
 const BF16: &str = "Qwen/Qwen4-35B-A3B";
 const FP8: &str = "Qwen/Qwen4-35B-A3B-FP8";
+const NVFP4: &str = "nvidia/Qwen4-35B-A3B-NVFP4";
 
 /// The released repositories' configuration files and tensor tables (`data/qwen4_35b_a3b.py`).
 fn released(repo: &str) -> Value {
@@ -95,13 +102,13 @@ fn grouped(list: &[Wanted]) -> Vec<Value> {
     groups.into_iter().map(|((name, dtype, shape), (n, blocks))| json!([name, dtype, shape, n, ranges(&blocks)])).collect()
 }
 
-/// Both released checkpoints, tensor for tensor: names, types, shapes and which blocks have them.
+/// The three released checkpoints, tensor for tensor: names, types, shapes and which blocks have them.
 #[test]
 fn the_released_checkpoints_are_the_inventory() {
-    for (repo, form) in [(BF16, Form::Bf16), (FP8, Form::Fp8)] {
+    for (repo, form, tensors) in [(BF16, Form::Bf16, 1466), (FP8, Form::Fp8, 64_361), (NVFP4, Form::Nvfp4, 124_267)] {
         let r = released(repo);
         let list = inventory(&read(&r["config"], &r["generation_config"]).unwrap(), form);
-        assert_eq!(list.len() as u64 + r["vision"]["tensors"].as_u64().unwrap(), if form == Form::Bf16 { 1466 } else { 64_361 });
+        assert_eq!(list.len() as u64 + r["vision"]["tensors"].as_u64().unwrap(), tensors);
         let (got, want) = (grouped(&list), r["tensors"].as_array().unwrap());
         for (g, w) in got.iter().zip(want) {
             assert_eq!(g, w);
@@ -127,8 +134,10 @@ fn the_released_parameters() {
     assert_eq!(p["delta_net"], json!({"key_heads": 16, "value_heads": 32, "key_dim": 128, "value_dim": 128, "conv": 4, "gate": "sigmoid"}));
     assert_eq!(p["ngram"]["multipliers"], json!([23_703_573_157_769u64, 20_109_073_645_365u64, 8_052_911_324_071u64]));
     // How the weights are stored is no part of the model.
-    let q = released(FP8);
-    assert_eq!(read(&q["config"], &q["generation_config"]).unwrap(), c);
+    for repo in [FP8, NVFP4] {
+        let q = released(repo);
+        assert_eq!(read(&q["config"], &q["generation_config"]).unwrap(), c, "{repo}");
+    }
 }
 
 /// The memory and the bandwidth ADR-014 §4 budgets with, from the inventory of the released files.
@@ -140,16 +149,17 @@ fn what_the_released_model_weighs() {
         let mut m: BTreeMap<Part, (u64, u64)> = BTreeMap::new();
         for t in inventory(&c, form).iter().filter(|t| t.dtype != "I64") {
             let e = m.entry(t.part).or_default();
-            // A scale is not a parameter.
-            e.0 += if t.name.contains("weight_scale") { 0 } else { t.elems() };
+            // A scale is not a parameter, and a byte has two codes of NVFP4.
+            let scale = t.name.contains("weight_scale") || t.name.ends_with("input_scale");
+            e.0 += if scale { 0 } else { t.elems() * if t.dtype == "U8" { 2 } else { 1 } };
             e.1 += t.bytes();
         }
         m
     };
-    let (bf16, fp8) = (by_part(Form::Bf16), by_part(Form::Fp8));
+    let (bf16, fp8, nvfp4) = (by_part(Form::Bf16), by_part(Form::Fp8), by_part(Form::Nvfp4));
     for (part, (params, bytes)) in &bf16 {
-        eprintln!("{part:?}: {params} parameters, {bytes} B in BF16, {} B in the FP8 release", fp8[part].1);
-        assert_eq!(*params, fp8[part].0, "{part:?}");
+        eprintln!("{part:?}: {params} parameters, {bytes} B in BF16, {} B in the FP8 release, {} B in the NVFP4 one", fp8[part].1, nvfp4[part].1);
+        assert_eq!((*params, *params), (fp8[part].0, nvfp4[part].0), "{part:?}");
     }
     let params = |parts: &[Part]| parts.iter().map(|p| bf16[p].0).sum::<u64>();
     let text = [Part::Embedding, Part::Head, Part::Residual, Part::DeltaNet, Part::SparseAttention, Part::Router, Part::Experts, Part::Ngram];
@@ -157,6 +167,10 @@ fn what_the_released_model_weighs() {
     assert_eq!(fp8[&Part::NgramTable].1, 20_480_458_754);
     let total = |m: &BTreeMap<Part, (u64, u64)>| m.values().map(|v| v.1).sum::<u64>();
     assert_eq!((total(&bf16), total(&fp8)), (112_753_381_120, 59_263_422_210));
+    // NVIDIA's is BF16 but for the table and the blocks' experts: 38.6 of its 46.0 GB. With the vision
+    // tower and the constants of the hash these are the 46,861,194,748 bytes its index declares.
+    assert_eq!((nvfp4[&Part::Experts].1, nvfp4[&Part::NgramTable].1, nvfp4[&Part::Draft]), (10_240 * 1_769_496, 20_480_458_756, bf16[&Part::Draft]));
+    assert_eq!((total(&nvfp4), total(&nvfp4) + 893_142_496 + 280), (45_968_051_972, 46_861_194_748));
 }
 
 /// What a decoded token reads of the target's weights: the experts it routes to, and everything else
@@ -181,6 +195,21 @@ fn what_a_token_of_the_released_model_reads() {
     assert_eq!((experts(&Wanted::bytes), experts(&int4_experts)), (1_006_878_720, 581_959_680));
     let by_part: Vec<u64> = whole.iter().map(|p| sum(&[*p], &int4)).collect();
     assert_eq!(by_part, [294_010_880, 206_454_784, 591_801_600, 165_207_040, 114_851_840, 12_238_848]);
+
+    // NVIDIA's release: the same but for the experts, of which 16 columns share a byte and a matrix 8 more.
+    let list = inventory(&c, Form::Nvfp4);
+    let sum = |parts: &[Part]| list.iter().filter(|t| parts.contains(&t.part) && t.dtype != "I64").map(Wanted::bytes).sum::<u64>();
+    assert_eq!((sum(&whole), sum(&[Part::Experts]) * c.moe.top_k / c.moe.experts), (4_633_585_920, 8 * 40 * (1_769_472 + 24)));
+
+    // A draft, besides the rows of the head it is chosen from: the draft layer whole, but for the experts it
+    // does not route to. NVIDIA left them in BF16.
+    let draft = |form: Form| {
+        let of = |experts: bool| move |t: &Wanted| t.part == Part::Draft && t.name.contains(".experts.") == experts;
+        let bytes = |experts: bool| inventory(&c, form).iter().filter(|t| of(experts)(t)).map(Wanted::bytes).sum::<u64>();
+        (bytes(false), bytes(true) * c.moe.top_k / c.moe.experts)
+    };
+    assert_eq!((draft(Form::Fp8), draft(Form::Nvfp4)), ((106_636_800, 8 * 3_146_496), (106_636_800, 8 * 6_291_456)));
+    assert_eq!(44_800 * c.dim * 2, 183_500_800);
 }
 
 /// A key that is missing means what it means to the reference class.
@@ -353,14 +382,14 @@ fn options(checkpoint: &Path, output: &Path, recipe: RecipeId) -> ConvertOptions
     o
 }
 
-/// The FP8 form becomes an artifact, every tensor of which `verify` derives again from the checkpoint.
-/// By default no weight becomes another one: the recipe `fp8` quantizes nothing.
+/// The quantized forms become artifacts, every tensor of which `verify` derives again from the
+/// checkpoint. By default no weight becomes another one: `fp8` and `nvfp4` quantize nothing.
 #[test]
-fn the_fp8_release_becomes_an_artifact() {
+fn a_quantized_release_becomes_an_artifact() {
     for recipe in RECIPES {
         let dir = tempfile::tempdir().unwrap();
         let (ck, r) = fx::build_artifact(dir.path(), SEED, recipe).unwrap();
-        assert_eq!(default_recipe(&ck).unwrap(), RecipeId::FP8);
+        assert_eq!(default_recipe(&ck).unwrap(), if recipe == RecipeId::NVFP4 { RecipeId::NVFP4 } else { RecipeId::FP8 });
         let v = r.verify.unwrap();
         assert_eq!((v.tensors, v.sampled_tensors), (r.tensors, r.tensors));
         let (art, _) = Artifact::open(&r.output).unwrap();
@@ -373,8 +402,9 @@ fn the_fp8_release_becomes_an_artifact() {
         // What is copied is copied exactly: the experts, the table, and all that was BF16 and stays so.
         let lossy = |t: &TensorDesc| t.flags & 1 == 0;
         let formats: BTreeSet<&str> = art.tensors.iter().map(|t| t.format().unwrap().name()).collect();
-        if recipe == RecipeId::FP8 {
-            assert_eq!(formats, ["FP8B128", "RAW_BF16", "RAW_E4M3", "RAW_F32"].into());
+        if recipe != RecipeId::INT4_FP8 {
+            assert_eq!(formats, [if recipe == RecipeId::FP8 { "FP8B128" } else { "NVFP4" }, "RAW_BF16", "RAW_E4M3", "RAW_F32"].into());
+            assert_eq!(notes.iter().any(|n| n.contains("its scales of activations are kept, and nothing applies them")), recipe == RecipeId::NVFP4);
             assert_eq!((r.lossless_tensors, art.tensors.iter().any(lossy)), (r.tensors, false));
             assert_eq!(provenance["quantization"], json!({}));
             assert!(notes.iter().any(|n| n.contains("nothing was quantized")), "{notes:?}");
@@ -399,19 +429,20 @@ fn the_fp8_release_becomes_an_artifact() {
 #[test]
 fn every_tensor_of_the_checkpoint_has_a_place() {
     let dir = tempfile::tempdir().unwrap();
-    let ck = fx::write_checkpoint(dir.path(), SEED, Form::Fp8).unwrap();
-    let s = Source::open(&ck).unwrap();
     for recipe in RECIPES {
+        let ck = fx::write_checkpoint(dir.path(), SEED, if recipe == RecipeId::NVFP4 { Form::Nvfp4 } else { Form::Fp8 }).unwrap();
+        let s = Source::open(&ck).unwrap();
         let plan = dry_run(&options(&ck, &dir.path().join("x.splug"), recipe)).unwrap();
         let mut placed = BTreeMap::new();
         for t in &plan.tensors {
             let sources = match &t.src {
                 Src::Raw(names) | Src::Int4(names) => names.clone(),
                 Src::Qwen4(stored) => stored.parts.iter().flat_map(|p| s.tensors_of(p).unwrap()).collect(),
-                Src::Fp8(prefix) => {
-                    let of =
-                        |e: usize| ["gate", "up", "down"].map(|p| [format!("{prefix}.{e}.{p}_proj.weight"), format!("{prefix}.{e}.{p}_proj.weight_scale_inv")]);
-                    (0..fx::EXPERTS).flat_map(of).flatten().collect()
+                Src::Experts(Form::Bf16, prefix) => vec![format!("{prefix}.gate_up_proj"), format!("{prefix}.down_proj")],
+                Src::Experts(form, prefix) => {
+                    let scales: &[&str] = if *form == Form::Fp8 { &["weight_scale_inv"] } else { &["weight_scale", "weight_scale_2", "input_scale"] };
+                    let matrices = (0..fx::EXPERTS).flat_map(|e| ["gate", "up", "down"].map(|p| format!("{prefix}.{e}.{p}_proj")));
+                    matrices.flat_map(|m| scales.iter().chain([&"weight"]).map(move |t| format!("{m}.{t}"))).collect()
                 }
                 Src::RopeInvFreq | Src::Q2Codes | Src::Q2Params => vec![],
                 other => panic!("{}: {other:?}", t.name),
@@ -421,7 +452,7 @@ fn every_tensor_of_the_checkpoint_has_a_place() {
             }
         }
         let table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
-        let want: Vec<String> = inventory(&s.config, Form::Fp8).into_iter().filter(|t| t.dtype != "I64" && t.name != table).map(|t| t.name).collect();
+        let want: Vec<String> = inventory(&s.config, s.form).into_iter().filter(|t| t.dtype != "I64" && t.name != table).map(|t| t.name).collect();
         assert_eq!(placed.len(), want.len());
         want.iter().for_each(|n| assert!(placed.contains_key(n), "{n} has no place"));
         // The scale of the table's codes is in its descriptor.
@@ -431,14 +462,14 @@ fn every_tensor_of_the_checkpoint_has_a_place() {
 }
 
 /// Where a row of the checkpoint went, tensor by tensor, by the rules of WEIGHT_FORMAT.md §4.6 written
-/// out for this fixture, in both recipes.
+/// out for this fixture, in every recipe.
 #[test]
 fn the_rows_of_an_artifact() {
     RECIPES.into_iter().for_each(rows_of);
 }
 
 fn rows_of(recipe: RecipeId) {
-    let stock = recipe == RecipeId::FP8;
+    let stock = recipe != RecipeId::INT4_FP8;
     let dir = tempfile::tempdir().unwrap();
     let (path, r) = fx::build_artifact(dir.path(), SEED, recipe).unwrap();
     let (ck, store) = (Checkpoint::open(&path).unwrap(), MmapStore::open(&r.output, ResidencyPolicy::Host).unwrap());
@@ -530,16 +561,29 @@ fn rows_of(recipe: RecipeId) {
     let gate = bf16_slice_to_f32(tensor(TensorRole::MoeGate, 4).host);
     assert_eq!(gate, [raw("layers.4.mlp.gate"), raw("layers.4.mlp.shared_expert_gate")].concat());
 
-    // The draft layer is block 5: its projections, and an expert, bytes for bytes.
+    // The draft layer is block 5: its projections, and an expert of it and of the last block, code for
+    // code. NVIDIA's release has the draft layer's in BF16.
     let (proj, n, _) = matrix(TensorRole::DraftProj, 5);
     assert_eq!(n, 2 * d);
     same("fc_embedding", &proj[5 * d..][..d], &ck.read_f32("mtp.fc_embedding.weight").unwrap()[5 * d..][..d]);
     same("fc_hidden", &proj[(d + 5) * d..][..d], &ck.read_f32("mtp.fc_hidden.weight").unwrap()[5 * d..][..d]);
-    let experts = tensor(TensorRole::MoeExperts, 5);
-    let g = ExpertGeom { n_mid: fx::HIDDEN, k_lat: d };
-    let (w1, w2) = fp8_expert_decode(&experts.host[7 * experts.desc.stride_bytes as usize..], g);
-    let s = Source::open(&path).unwrap();
-    assert_eq!((w1, w2), (s.read("draft.blocks.0.moe.experts.7.in").unwrap(), s.read("draft.blocks.0.moe.experts.7.out").unwrap()));
+    let (g, s) = (ExpertGeom { n_mid: fx::HIDDEN, k_lat: d }, Source::open(&path).unwrap());
+    for (layer, block) in [(4, "blocks.4"), (5, "draft.blocks.0")] {
+        let t = tensor(TensorRole::MoeExperts, layer);
+        let stride = t.desc.stride_bytes as usize;
+        let got = match t.desc.format().unwrap() {
+            TensorFormat::Fp8B128 => fp8_expert_decode(&t.host[7 * stride..], g),
+            TensorFormat::Nvfp4 => g.nvfp4_expert_decode(&t.host[7 * stride..]),
+            _ => {
+                assert_eq!((recipe, layer, stride), (RecipeId::NVFP4, 5, 2 * d));
+                let mut w = bf16_slice_to_f32(&t.host[7 * 3 * fx::HIDDEN * stride..][..3 * fx::HIDDEN * stride]);
+                let down = w.split_off(2 * fx::HIDDEN * d);
+                (w, down)
+            }
+        };
+        let [up, down] = ["in", "out"].map(|way| s.read(&format!("{block}.moe.experts.7.{way}")).unwrap());
+        assert!(got == (up, down), "{block}");
+    }
 
     // The table in one piece, with the one scale of its codes.
     let table = tensor(TensorRole::NgramTable, 1);
@@ -568,6 +612,8 @@ fn the_released_model_as_an_artifact() {
     // norms in FP32, and the rotation's 512 B.
     released_as(&dims, RecipeId::FP8, [5_755_878_656 + 2_925_568 + 512, 59_299_816_192, 4_634_977_536], 660, 260);
     released_as(&dims, RecipeId::INT4_FP8, [2_592_444_672, 56_133_456_128, 1_384_564_992], 662, 272);
+    // NVIDIA's has the same beside its experts.
+    released_as(&dims, RecipeId::NVFP4, [5_755_878_656 + 2_925_568 + 512, 46_011_212_544, 4_634_977_536], 660, 260);
 }
 
 fn released_as(dims: &Dims, recipe: RecipeId, bytes_in: [u64; 3], count: usize, mix_rows: u32) {
@@ -622,7 +668,14 @@ fn released_as(dims: &Dims, recipe: RecipeId, bytes_in: [u64; 3], count: usize, 
     let aside = ["head.q2.codes", "head.q2.params", "rope.inv_freq"].map(|n| plan.tensors.iter().find(|t| t.name == n).map_or(0, |t| t.bytes));
     let read = bytes(&|s| matches!(s, SecKey::Trunk | SecKey::Head)) - aside.iter().sum::<u64>();
     eprintln!("{}: {} tensors, about {:.1} GB", recipe.name(), plan.tensors.len(), plan.file_bytes as f64 / 1e9);
-    assert_eq!((experts, draft, table), (32_254_197_760, 806_354_944, 20_480_458_752));
+    // A record of NVFP4 fills 433 pages. The draft layer's experts are 3 · 512 · 2048 numbers of BF16 each.
+    let nvfp4 = recipe == RecipeId::NVFP4;
+    let want = if nvfp4 { (40 * 256 * 433 * 4096, 256 * 6_291_456) } else { (32_254_197_760, 806_354_944) };
+    assert_eq!((experts, draft, table), (want.0, want.1, 20_480_458_752));
+    assert_eq!(
+        (t("blk.7.moe.experts").format, t("mtp.moe.experts").format),
+        if nvfp4 { (TensorFormat::Nvfp4, TensorFormat::RawBf16) } else { (TensorFormat::Fp8B128, TensorFormat::Fp8B128) }
+    );
     assert_eq!(([rest, plan.tensor_bytes(), read], plan.tensors.len()), (bytes_in, count), "{}", recipe.name());
 }
 
@@ -673,7 +726,7 @@ fn conversions_that_would_make_another_model_are_refused() {
     // Quantizing the experts and the table here would be another FP8 model than the released one.
     let bf16 = fx::write_checkpoint(dir.path(), SEED, Form::Bf16).unwrap();
     let m = refused(&options(&bf16, &out, RecipeId::FP8));
-    assert!(m.contains("the checkpoint is complete") && m.contains("Qwen/Qwen4-35B-A3B-FP8"), "{m}");
+    assert!(m.contains("the checkpoint is complete") && [FP8, NVFP4].iter().all(|repo| m.contains(repo)), "{m}");
     assert_eq!(default_recipe(&bf16).unwrap_err().to_string(), m);
     // One that is not even complete says that first.
     let broken = rewritten(&dir.path().join("broken"), Form::Bf16, |t| t.retain(|t| t.0 != "lm_head.weight"));
@@ -685,16 +738,22 @@ fn conversions_that_would_make_another_model_are_refused() {
         change(&mut o);
         refused(&o)
     };
-    for recipe in [RecipeId::INT4, RecipeId::MXFP4, RecipeId::W25_INT4_MXFP8] {
+    for recipe in [RecipeId::INT4, RecipeId::MXFP4, RecipeId::W25_INT4_MXFP8, RecipeId::NVFP4] {
         let m = with(&|o| o.recipe = recipe);
         assert!(m.contains(recipe.name()) && m.contains("its recipe is fp8, or int4-fp8"), "{m}");
+    }
+    // Nor are NVIDIA's codes made into Qwen's.
+    let nvfp4 = fx::write_checkpoint(dir.path(), SEED, Form::Nvfp4).unwrap();
+    for recipe in [RecipeId::FP8, RecipeId::INT4_FP8, RecipeId::MXFP4] {
+        let m = refused(&options(&nvfp4, &out, recipe));
+        assert!(m.contains(&format!("recipe {} on", recipe.name())) && m.contains("its recipe is nvfp4)"), "{m}");
     }
     let m = with(&|o| o.w25 = Some("experts.w25".into()));
     assert!(m.contains("--w25") && m.contains("the checkpoint's own"), "{m}");
     let shortlist = dir.path().join("shortlist.json");
-    std::fs::write(&shortlist, json!((0..256).collect::<Vec<u32>>()).to_string()).unwrap();
+    std::fs::write(&shortlist, json!((0..256).rev().collect::<Vec<u32>>()).to_string()).unwrap();
     let m = with(&|o| o.shortlist = Some(shortlist.clone()));
-    assert!(m.contains("a shortlist does not apply"), "{m}");
+    assert!(m.contains("not strictly increasing"), "{m}");
     // The recipes are this model's alone.
     let hybrid = fixture::write_checkpoint(&dir.path().join("hybrid"), SEED).unwrap().checkpoint;
     let dense = fixture::dense::write_checkpoint(&dir.path().join("dense"), SEED, fixture::dense::Variant::HF).unwrap();
@@ -710,6 +769,40 @@ fn conversions_that_would_make_another_model_are_refused() {
     std::fs::remove_file(&tokenizer).unwrap();
     let m = with(&|_| {});
     assert!(m.contains("a Qwen4 MoE checkpoint converts with its tokenizer-compat/tokenizer.json"), "{m}");
+}
+
+/// `--shortlist` says which tokens the draft layer drafts. The artifact holds their ids and no second
+/// copy of their rows of the head; everything else is as without it.
+#[test]
+fn a_shortlist_is_the_ids_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ck, all) = fx::build_artifact(dir.path(), SEED, RecipeId::FP8).unwrap();
+    let ids: Vec<u32> = (0..256).map(|i| 2 * i + 1).collect();
+    let (list, out) = (dir.path().join("shortlist.json"), dir.path().join("listed.splug"));
+    std::fs::write(&list, json!(ids).to_string()).unwrap();
+    let r = convert(&ConvertOptions { shortlist: Some(list), ..options(&ck, &out, RecipeId::FP8) }).unwrap();
+    assert_eq!((r.tensors, r.verify.unwrap().sampled_tensors), (all.tensors + 1, all.tensors));
+    let store = MmapStore::open_host(&out, OpenOptions::default()).unwrap().0;
+    let t = store.tensor(TensorRole::MtpShortlistIds, Some(fx::LAYERS as u16)).unwrap();
+    assert_eq!((t.desc.name.as_str(), t.desc.format(), t.desc.dims()), ("mtp.shortlist_ids", Some(TensorFormat::RawU32), &[256][..]));
+    assert_eq!(t.host, ids.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>());
+    assert_eq!(store.artifact().sections[t.desc.section_index as usize].kind(), Some(SectionKind::Mtp));
+    let before = Artifact::open(&all.output).unwrap().0;
+    for t in &before.tensors {
+        assert_eq!(store.artifact().by_name(&t.name).map(|t| (t.bytes, t.crc32c)), Some((t.bytes, t.crc32c)), "{}", t.name);
+    }
+
+    // The parameters say whether there is a layer it could be for.
+    let canonical = Source::open(&ck).unwrap().config.to_canonical();
+    let refused = |draft: bool, rows: u64| {
+        let mut p = canonical.clone();
+        p["draft"] = json!(draft);
+        let dims = Dims::from_params(&serde_json::to_vec(&p).unwrap()).unwrap();
+        tensors(&dims, RecipeId::FP8, Some(rows), None).unwrap_err().to_string()
+    };
+    assert!(refused(false, 256).contains("a shortlist of 256 tokens for a model without a draft layer"));
+    assert!(refused(true, 0).contains("a shortlist of 0 tokens of the"));
+    assert!(refused(true, 1 << 20).contains("a shortlist of 1048576 tokens of the"));
 }
 
 /// What a faulty converter does to a tensor and its descriptor.
@@ -736,7 +829,7 @@ fn other_weights(recipe: RecipeId) {
         verify(&path, Some(&sources)).map(|_| panic!("{name}: passed")).unwrap_err().to_string()
     };
     // In INT4 the head has a screen, which a changed head no longer fits.
-    let (linear, head) = if recipe == RecipeId::FP8 { ("its values", Some(("head.lm", "raw bytes"))) } else { ("row 0", None) };
+    let (linear, head) = if recipe != RecipeId::INT4_FP8 { ("its values", Some(("head.lm", "raw bytes"))) } else { ("row 0", None) };
     for (name, what) in [
         ("blk.0.gdp.wqkv_gate", linear),
         ("blk.2.attn.index.qk", linear),
@@ -876,4 +969,225 @@ fn the_ngram_table_stays_in_the_mapping() {
     let opened = |verify_payload: bool| MmapStore::open_host(&bad, OpenOptions { verify_payload, ..OpenOptions::default() });
     assert!(opened(false).is_ok(), "the serving path does not read the payload");
     assert!(opened(true).unwrap_err().to_string().contains("NGRAM"));
+}
+
+/// A copy of the artifact `small` whose n-gram table has `rows` rows of 128 codes: noise, but for the
+/// number of each row in its first eight. What the checksums of the payload were, they still say.
+fn with_a_table_of(rows: u64, small: &Path, path: &Path) {
+    let (art, _) = Artifact::open(small).unwrap();
+    let mut head = std::fs::read(small).unwrap();
+    let s = art.sections.iter().position(|s| s.kind() == Some(SectionKind::Ngram)).unwrap();
+    let t = art.tensors.iter().position(|t| t.role == TensorRole::NgramTable as u16).unwrap();
+    let (at, bytes) = (art.sections[s].offset, rows * 128);
+    assert!(art.tensors[t].offset == at && art.sections.iter().all(|other| other.offset <= at), "the table is the last of the file");
+    head.truncate(at as usize);
+    let entry = |table: u64, i: usize, size: usize| table as usize + i * size..table as usize + (i + 1) * size;
+    let section = SectionEntry { bytes, ..art.sections[s].clone() };
+    head[entry(art.header.section_table_offset, s, 64)].copy_from_slice(&section.encode());
+    let tensor = TensorDesc { bytes, shape: [rows as u32, 128, 0, 0], ..art.tensors[t].clone() };
+    let of = entry(art.header.tensor_table_offset, t, 128);
+    let name = u32::from_le_bytes(head[of.start..][..4].try_into().unwrap());
+    head[of].copy_from_slice(&encode_tensor(&tensor, name));
+    let footer_offset = (at + bytes).next_multiple_of(4096);
+    let index_blake3 = blake3(&head[4096..art.header.payload_offset as usize]);
+    let header = FileHeader { file_bytes: footer_offset + 4096, footer_offset, index_blake3, ..art.header.clone() }.encode();
+    head[..256].copy_from_slice(&header);
+    let header_crc32c = u32::from_le_bytes(header[252..].try_into().unwrap());
+    let footer = FileFooter { file_bytes: footer_offset + 4096, header_crc32c, payload_blake3: art.header.payload_blake3 };
+
+    let file = File::create(path).unwrap();
+    file.set_len(footer_offset + 4096).unwrap();
+    file.write_all_at(&head, 0).unwrap();
+    file.write_all_at(&footer.encode(), footer_offset).unwrap();
+    let mut rng = fixture::Rng::new(SEED);
+    let mut piece: Vec<u8> = (0..1 << 20).flat_map(|_| rng.next_u64().to_le_bytes()).collect();
+    for first in (0..rows).step_by(1 << 16) {
+        let n = (rows - first).min(1 << 16) as usize;
+        for (row, codes) in (first..).zip(piece.chunks_exact_mut(128)) {
+            codes[..8].copy_from_slice(&row.to_le_bytes());
+        }
+        file.write_all_at(&piece[..n * 128], at + first * 128).unwrap();
+        // Memory waits for the disk with what is not written yet: never with more than a gigabyte.
+        if first >> 16 & 127 == 127 {
+            file.sync_data().unwrap();
+        }
+    }
+    file.sync_all().unwrap();
+}
+
+/// G-QW5: what the 16 rows of a token cost in the mapping a server reads them from, in memory and on
+/// the disk. By hand, on a machine that does nothing else:
+///
+/// ```text
+/// cargo test --release -p sparkplug-format --test qwen4 --locked -- --ignored --nocapture time_the_pages
+/// ```
+///
+/// The table is as large as the released one, or takes a quarter of the memory or of the disk that is
+/// free: its pages stay in the page cache, and what allocates memory for a GPU competes with them.
+/// `QWEN4_TABLE_ROWS` asks for fewer rows. It is written to `$TMPDIR` and deleted at the end; in a
+/// directory named by `QWEN4_TABLE_DIR` it stays, and the next run finds it there.
+///
+/// Other programs use the machine meanwhile, and two things tell the test what they did to a token. A page
+/// they pushed out of memory costs a major fault: such a token is no measure of memory. Their writes slow
+/// the disk's reads down several times: a token is no measure of the disk within 100 ms of a write, or of
+/// finding the disk at work. The figures of these tokens stand apart.
+#[test]
+#[ignore = "a timing aid: it writes up to 20 GB, and deletes them"]
+fn time_the_pages_of_the_table() {
+    const RELEASED: u64 = 160_003_584;
+    let dir = tempfile::tempdir().unwrap();
+    let kept = std::env::var_os("QWEN4_TABLE_DIR").map(PathBuf::from);
+    let place = kept.as_deref().unwrap_or(dir.path());
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+    let memory = meminfo.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok()).unwrap() * 1024;
+    let name = std::ffi::CString::new(place.to_str().unwrap()).unwrap();
+    // SAFETY: a struct of integers, which the call fills in; the name ends with a zero.
+    let disk = unsafe {
+        let mut fs: libc::statvfs = std::mem::zeroed();
+        assert_eq!(libc::statvfs(name.as_ptr(), &mut fs), 0);
+        fs.f_bavail as u64 * fs.f_frsize as u64
+    };
+    let asked = std::env::var("QWEN4_TABLE_ROWS").map_or(RELEASED, |v| v.parse().unwrap());
+    let table_of = |rows: u64| place.join(format!("qwen4-table-{rows}.splug"));
+    let there = table_of(asked.min(RELEASED)).exists();
+    let rows = asked.min(RELEASED).min(if there { memory } else { memory.min(disk) } / 4 / 128);
+    let gb = |bytes: u64| bytes as f64 / 1e9;
+    println!(
+        "{rows} rows, {:.2} GB of the released {:.2}; free are {:.1} GB of memory and {:.1} of the disk",
+        gb(rows * 128),
+        gb(RELEASED * 128),
+        gb(memory),
+        gb(disk)
+    );
+    let path = table_of(rows);
+    if !path.exists() {
+        let (_, small) = fx::build_artifact(dir.path(), SEED, RecipeId::FP8).unwrap();
+        let (t, unfinished) = (Instant::now(), path.with_extension("tmp"));
+        with_a_table_of(rows, &small.output, &unfinished);
+        std::fs::rename(&unfinished, &path).unwrap();
+        println!("written in {:.1} s", t.elapsed().as_secs_f64());
+    }
+    let file = File::open(&path).unwrap();
+
+    let advise = |bytes: &[u8], advice: i32| {
+        let from = bytes.as_ptr() as usize & !4095;
+        // SAFETY: the pages of a live mapping, of which no advice used here changes a byte.
+        let rc = unsafe { libc::madvise(from as *mut libc::c_void, bytes.as_ptr() as usize + bytes.len() - from, advice) };
+        assert_eq!(rc, 0, "madvise({advice}): {}", std::io::Error::last_os_error());
+    };
+    let in_memory = |table: &[u8]| {
+        let mut pages = vec![0u8; table.len().div_ceil(4096)];
+        // SAFETY: a live mapping that begins with a page, and a byte for each of its pages.
+        let rc = unsafe { libc::mincore(table.as_ptr() as *mut libc::c_void, table.len(), pages.as_mut_ptr()) };
+        assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+        pages.iter().filter(|p| **p & 1 == 1).count() as f64 / pages.len() as f64
+    };
+    let is_there = |row: &[u8]| {
+        let mut page = 0u8;
+        // SAFETY: the page of a live mapping that `row` is in, and a byte for it.
+        let rc = unsafe { libc::mincore((row.as_ptr() as usize & !4095) as *mut libc::c_void, 4096, &mut page) };
+        assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+        page & 1 == 1
+    };
+    // A head of the hash has a part of the table to itself, and every row of it is as likely as the next.
+    let mut rng = fixture::Rng::new(SEED);
+    let mut token = || -> [u64; 16] { std::array::from_fn(|head| (head as u64 * rows + rng.next_u64() % rows) / 16) };
+    // The rows of a few tokens next to each other, as the host puts them where the device reads them.
+    let gather = |table: &[u8], of: &[[u64; 16]], announce: bool| {
+        let mut staged = vec![0u8; of.len() * 16 * 128];
+        let row = |r: u64| &table[r as usize * 128..][..128];
+        let t = Instant::now();
+        if announce {
+            of.as_flattened().iter().for_each(|r| advise(row(*r), libc::MADV_WILLNEED));
+            // One token's rows are watched for. A thread that sleeps until they come waits for a core as well, and
+            // on a busy machine longer than for the disk.
+            while of.len() == 1 && t.elapsed().as_secs() < 1 && !of[0].iter().all(|r| is_there(row(*r))) {
+                std::hint::spin_loop();
+            }
+        }
+        of.as_flattened().iter().zip(staged.chunks_exact_mut(128)).for_each(|(r, to)| to.copy_from_slice(row(*r)));
+        let took = t.elapsed();
+        assert!(of.as_flattened().iter().zip(staged.chunks_exact(128)).all(|(r, got)| got[..8] == r.to_le_bytes()));
+        took.as_secs_f64() * 1e6
+    };
+    // Pages this thread had to wait for because they were not in memory.
+    let major_faults = || {
+        // SAFETY: a struct of integers, which the call fills in.
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &mut usage), 0);
+            usage.ru_majflt
+        }
+    };
+    // The writes the disk has finished and the requests it is at, whoever made them. None: no such file.
+    let device = file.metadata().unwrap().dev();
+    let stat = format!("/sys/dev/block/{}:{}/stat", libc::major(device), libc::minor(device));
+    let company = || {
+        let s = std::fs::read_to_string(&stat).ok()?;
+        let field = |i| s.split_whitespace().nth(i)?.parse::<u64>().ok();
+        Some((field(4)?, field(8)?))
+    };
+    let figures = |mut took: Vec<f64>| {
+        took.sort_by(f64::total_cmp);
+        let at = |q: f64| took.get(((took.len().max(1) - 1) as f64 * q).round() as usize).copied().unwrap_or(f64::NAN);
+        format!("{:>6} times: p50 {:>9.1} µs, p99 {:>9.1}, longest {:>9.1}", took.len(), at(0.5), at(0.99), at(1.0))
+    };
+    // A pass runs until it has as many tokens that count as it wants, or has seen `most`.
+    let mut pass = |what: &str, disk: bool, mapped: bool, announce: bool, pause: Duration, (wanted, most, at_once): (usize, usize, usize)| {
+        if disk {
+            assert!(pagecache::drop_file(&file));
+        }
+        let (store, _) = MmapStore::open_host(&path, OpenOptions { populate: false, mlock: MlockPolicy::Off, ..OpenOptions::default() }).unwrap();
+        let table = store.tensor(TensorRole::NgramTable, Some(1)).unwrap().host;
+        assert_eq!(table.len() as u64, rows * 128);
+        // Other programs push pages out, also while they are read back. With one in a hundred missing, one
+        // token in seven waits for the disk.
+        for _ in 0..3 {
+            if disk || in_memory(table) > 0.999 {
+                break;
+            }
+            // By the file: what is read by the mapping is mapped, too.
+            let mut piece = vec![0u8; 1 << 22];
+            (0..).take_while(|i| file.read_at(&mut piece, i << 22).unwrap() > 0).for_each(drop);
+        }
+        if mapped {
+            advise(table, libc::MADV_POPULATE_READ);
+        }
+        let there = in_memory(table);
+        assert!(if disk { there < 0.01 } else { there > 0.999 }, "{what}: {:.1}% of the table are in memory", there * 100.0);
+        let (mut took, mut aside) = (vec![], vec![]);
+        let (mut writes, mut since) = (company().map(|c| c.0), Instant::now());
+        for _ in 0..most {
+            std::thread::sleep(pause);
+            let of: Vec<_> = (0..at_once).map(|_| token()).collect();
+            let (at_work, before) = (company().is_some_and(|c| c.1 > 0), major_faults());
+            let t = gather(table, &of, announce);
+            let (faults, now) = (major_faults() - before, company().map(|c| c.0));
+            if at_work || now != writes {
+                (writes, since) = (now, Instant::now());
+            }
+            let counts = at_once > 1 || if disk { since.elapsed() > Duration::from_millis(100) } else { faults == 0 };
+            if counts { &mut took } else { &mut aside }.push(t);
+            if took.len() == wanted {
+                break;
+            }
+        }
+        assert!(disk || took.len() == wanted, "{what}: {} of {most} tokens waited for the disk", aside.len());
+        println!("{what:<54} {}", figures(took));
+        if !aside.is_empty() {
+            println!("{:<54} {}", if disk { "  … beside other programs' use of the disk" } else { "  … with a page that was not in memory" }, figures(aside));
+        }
+    };
+    let (at_once, a_step) = (Duration::ZERO, Duration::from_millis(25));
+    pass("in memory, pages mapped", false, true, false, at_once, (20_000, 25_000, 1));
+    pass("in memory, pages mapped, a token every 25 ms", false, true, false, a_step, (400, 500, 1));
+    pass("in memory, not mapped yet", false, false, false, at_once, (4_000, 5_000, 1));
+    pass("in memory, not mapped yet, a token every 25 ms", false, false, false, a_step, (400, 500, 1));
+    pass("in memory, not mapped yet, a prompt of 8,192 tokens", false, false, false, at_once, (1, 1, 8_192));
+    // These drop the table from memory. The first brings in 32 pages for each it needs, so it is short.
+    pass("on the disk, row after row", true, false, false, at_once, (500, 1_000, 1));
+    pass("on the disk, all rows announced first", true, false, true, at_once, (2_000, 10_000, 1));
+    // The one the gate is about: up to two minutes where others keep the disk busy.
+    pass("on the disk, announced, a token every 25 ms", true, false, true, a_step, (400, 4_800, 1));
+    pass("on the disk, announced, a prompt of 8,192 tokens", true, false, true, at_once, (1, 1, 8_192));
 }

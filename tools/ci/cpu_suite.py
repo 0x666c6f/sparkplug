@@ -62,6 +62,12 @@ WAIVED = {
     # `#[ignore]`: they sort whole vocabularies, thousands of them or against the clock: for a release build.
     "h10_host_sampler_timings",
     "h9_whole_vocabularies_are_sampled_as_with_a_sort",
+    # `#[ignore]`: one reads a shard of each quantized release of Qwen4, one writes a table of up to 20 GB.
+    "the_released_codes",
+    "time_the_pages_of_the_table",
+    # Ignored in the test profile, where they take minutes: 150 tokens of Qwen4 at the released widths.
+    "speculation_changes_no_token_at_the_released_widths",
+    "speculation_changes_no_token_of_an_nvfp4_release_at_its_widths",
     # They skip unless a variable names the directory they need: the CUDA toolkit's, or that drafter's headers.
     "inventory::tests::the_real_headers_match_when_given",
     "l2hint::tests::nvcc_compiles_the_blueprint_header",

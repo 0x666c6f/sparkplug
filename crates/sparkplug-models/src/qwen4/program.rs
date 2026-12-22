@@ -1,6 +1,6 @@
 //! Qwen4 MoE's text model as a program over kernel families: the formulas of this module's reference
-//! as launches of `sparkplug_core::backend_v3`, with K14 to sample. It runs the release's own weights,
-//! the recipe `fp8`.
+//! as launches of `sparkplug_core::backend_v3`, with K14 to sample. It runs a release's own weights:
+//! Qwen's in the recipe `fp8`, NVIDIA's in `nvfp4`. They differ in the experts alone.
 //!
 //! ```text
 //! rows of the n-gram table, by the token ids alone               K18 ngram_rows
@@ -18,6 +18,11 @@
 //!   MoE         ids, w = route(x);  s = shared(x)                K18 route, K03 with SwiGLU, K03
 //!               y = w_s · s + Σ w · expert(x)                    K18 experts
 //! h_b += g_b · y;  x = the last mix of h;  logits = head · x     K18, K03, K03, K13
+//!
+//! the draft layer, with the token after each row:
+//!   e = W_e · norm(embed[next]);  h_b = W_h · norm(h)_b + e      K01, K18, K03, K18, K03
+//!   the block above with sparse attention, a last mix            as above
+//!   draft = the best of a list of tokens by the head             K13 draft_head
 //! ```
 //!
 //! **Rows.** Between launches, and in a slot, rows are FP32 or BF16 ([`Qwen4Arch::with_rows`]). In FP32
@@ -25,12 +30,20 @@
 //! is checked by. BF16 is what a device would hold: half the state, and sums in FP32.
 //!
 //! **State.** The attention blocks' K and V are packed into one KV row per position, and their index
-//! keys into one row per group, as the dense program packs its layers. A ring entry holds everything a
-//! token overwrites ([`Ring`]): 64.5 MB a token in the released model with BF16 rows, nearly all of it
-//! the FP32 matrices of 30 DeltaNets.
+//! keys into one row per group, as the dense program packs its layers; the draft layer is one more. A
+//! ring entry holds everything a token overwrites ([`Ring`]): 64.5 MB a token in the released model
+//! with BF16 rows, nearly all of it the FP32 matrices of 30 DeltaNets.
 //!
-//! **Windows.** The draft layer is not part of the program. A window can hold tokens the host drafted
-//! ([`Qwen4Arch::with_window`]), for a ring entry a row.
+//! **Drafts.** The draft layer is part of a program that asks for it ([`Qwen4Arch::with_drafts`]), and
+//! drafts up to [`MAX_DRAFTS`] tokens a step. It has a row for every token but the newest one: the
+//! trunk's streams after the token, paired with the token that followed. A step gives it the rows of
+//! its window with the tokens sampled from them, so a row the verification refuses is a row the next
+//! step writes again. The second draft comes from the draft layer's own streams, one position on, and
+//! leaves nothing either. A request that does not speculate leaves the layer without rows, as the
+//! hybrid does: a later request that goes on from its prefix drafts worse there, and says the same.
+//!
+//! **Windows.** A window can also hold tokens the host drafted ([`Qwen4Arch::with_window`]). It costs a
+//! ring entry a row.
 use sparkplug_core::arch::*;
 use sparkplug_core::backend::*;
 use sparkplug_core::backend_v3::*;
@@ -45,7 +58,7 @@ use crate::check_tensors;
 use crate::dense::MAX_CONTEXT_CAP;
 use crate::hybrid::spk_weight;
 
-/// The operations the program launches. A backend that lacks one runs none.
+/// The operations the program launches, and `draft_head` if it drafts. A backend that lacks one runs none.
 const OPS: [V3Op; 16] = [
     V3Op::NgramRows,
     V3Op::EmbedStreams,
@@ -65,6 +78,10 @@ const OPS: [V3Op; 16] = [
     V3Op::Head,
 ];
 
+/// The most tokens the draft layer drafts in a step. A chained pass begins from the ring entry of the
+/// token it follows; a third draft would have to begin from one that no launch can name.
+pub const MAX_DRAFTS: u8 = 2;
+
 /// Qwen4 MoE as an architecture the engine runs.
 #[derive(Debug, Clone)]
 pub struct Qwen4Arch {
@@ -72,6 +89,12 @@ pub struct Qwen4Arch {
     spec: ArchSpec,
     pub config: Config,
     rows: Elem,
+    /// What the draft layer drafts in a step at most. 0: it is not part of the program.
+    drafts: u8,
+    /// The tokens it can draft: so many, listed in the artifact. None: all.
+    shortlist: Option<u32>,
+    /// Windows for the drafts of the host, and for those and the draft layer's.
+    host: WindowLimits,
     window: WindowLimits,
 }
 
@@ -79,8 +102,8 @@ impl Qwen4Arch {
     /// The architecture of an artifact that has every tensor it needs.
     pub fn from_store(store: &dyn WeightStore) -> Result<Qwen4Arch, ArchError> {
         let config = Artifact::open(store)?.config;
-        if store.recipe() != RecipeId::FP8 {
-            let why = "the program runs the release's own weights (recipe fp8); convert the checkpoint again without --recipe";
+        if ![RecipeId::FP8, RecipeId::NVFP4].contains(&store.recipe()) {
+            let why = "the program runs a release's own weights (recipes fp8 and nvfp4); convert the checkpoint again without --recipe";
             return Err(ArchError::Unsupported(format!("{} in {}: {why}", config.arch.name(), store.recipe().name())));
         }
         // The table the kernels rotate by is the one the parameters describe. One unit in the last place
@@ -94,18 +117,23 @@ impl Qwen4Arch {
                 return Err(ArchError::BadShape("ROPE_INV_FREQ is not the table of the artifact's own parameters; convert the checkpoint again".into()));
             }
         }
-        let arch = Qwen4Arch::from_config(config)?;
+        let mut arch = Qwen4Arch::from_config(config)?;
+        arch.shortlist = store.tensor(R::MtpShortlistIds, Some(arch.draft_layer())).ok().map(|t| t.desc.shape[0]);
         check_tensors(&arch, store)?;
         Ok(arch)
     }
 
-    /// The architecture these parameters describe, with FP32 rows and room for windows of one token.
+    /// The architecture these parameters describe, with FP32 rows. Its draft layer waits to be asked for
+    /// ([`Qwen4Arch::with_drafts`]): nobody has measured yet whether its drafts pay (ADR-014 §4.6).
     pub fn from_config(config: Config) -> Result<Qwen4Arch, ArchError> {
         // What the arguments of a launch and the rows of a slot can say.
         let (a, i, n) = (&config.attention, &config.attention.index, config.ngram.as_ref());
         let limits = [
             (a.head_dim % 2 != 0 || i.dim % 2 != 0 || i.dim > a.head_dim, "heads of odd widths, or an index wider than the attention"),
-            (config.sparse_blocks() * i.dim * 2 % i.group != 0, "index keys that are not whole bytes a token"),
+            ([0, config.draft as usize].iter().any(|d| (config.sparse_blocks() + d) * i.dim * 2 % i.group != 0), "index keys that are not whole bytes a token"),
+            // A pass for a request that does not speculate leaves the draft layer's part of its checkpoints as
+            // it was. On the grid no group is open, so nobody reads it.
+            (config.draft && GRID as usize % i.group != 0, "a draft layer whose groups are open where checkpoints are taken"),
             (n.is_some_and(|n| n.max_n > SPK_V3_NGRAM_MAX_N || n.head_rows.len() > SPK_V3_NGRAM_MAX_HEADS), "n-grams that long, or that many hashes"),
         ];
         if let Some((_, what)) = limits.iter().find(|(over, _)| *over) {
@@ -125,7 +153,8 @@ impl Qwen4Arch {
             // Its chat format is not one this engine renders.
             dialect: ChatDialect::Raw,
         };
-        Ok(Qwen4Arch { id: config.arch, spec, config, rows: Elem::F32, window: WindowLimits::with_ring(0, 2)? })
+        let one = WindowLimits::with_ring(0, 2)?;
+        Ok(Qwen4Arch { id: config.arch, spec, config, rows: Elem::F32, drafts: 0, shortlist: None, host: one, window: one })
     }
 
     /// The same program with rows of another format, between launches and in a slot.
@@ -134,9 +163,40 @@ impl Qwen4Arch {
     }
 
     /// The same program with room for windows of host-drafted tokens (`engine::HostDrafter`).
-    pub fn with_window(mut self, window: WindowLimits) -> Qwen4Arch {
-        self.spec.max_window_k = window.max_k;
-        Qwen4Arch { window, ..self }
+    pub fn with_window(self, window: WindowLimits) -> Qwen4Arch {
+        Qwen4Arch { host: window, ..self }.fitted()
+    }
+
+    /// The same program with at most `drafts` tokens a step from the model's draft layer. With 0, as it
+    /// opens, the layer has no part in it: neither launches nor state.
+    pub fn with_drafts(self, drafts: u8) -> Result<Qwen4Arch, ArchError> {
+        let most = if self.config.draft { MAX_DRAFTS } else { 0 };
+        if drafts > most {
+            return Err(ArchError::Unsupported(format!("{}: {drafts} drafts a step (at most {most})", self.config.arch.name())));
+        }
+        Ok(Qwen4Arch { drafts, ..self }.fitted())
+    }
+
+    /// The windows both kinds of drafts need, and the ring for them.
+    ///
+    /// Row `r` of a window leaves its state in the entry `r + 1` after the window's first one. A chained
+    /// pass leaves the draft layer's one entry after the last row's at most, and may not come round to
+    /// the first either: a step whose tokens the host samples again begins there.
+    fn fitted(mut self) -> Qwen4Arch {
+        let chained = self.drafts > 1;
+        self.window = WindowLimits { max_k: self.host.max_k.max(self.drafts), ring_entries: self.host.ring_entries.max(self.drafts + 2 + chained as u8) };
+        (self.spec.max_k, self.spec.max_window_k) = (self.drafts, self.window.max_k);
+        self
+    }
+
+    /// The layer of the draft layer's tensors: the one after the blocks.
+    fn draft_layer(&self) -> u16 {
+        self.config.mixers.len() as u16
+    }
+
+    /// Attention blocks whose rows a slot holds.
+    fn kv_blocks(&self) -> usize {
+        self.config.sparse_blocks() + (self.drafts > 0) as usize
     }
 
     fn bind_program(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<BoundQwen4, ArchError> {
@@ -149,16 +209,21 @@ impl Qwen4Arch {
             weights.tensor(role, layer).map(|t| spk_weight(&t)).map_err(|e| ArchError::MissingTensor(format!("{role:?} layer {layer:?}: {e}")))
         };
         let at = |role, layer| w(role, layer).map(|w| w.dev);
+        // The tensor's shape says first how many experts there are. A launch wants one of them: `n` hidden
+        // elements by `k` of the model, in a record that is its share of the bytes.
+        let experts = |layer| -> Result<SpkWeight, ArchError> {
+            let all = w(R::MoeExperts, layer)?;
+            Ok(SpkWeight { n: c.moe.hidden as u32, k: c.dim as u32, stride_bytes: all.bytes / c.moe.experts as u64, ..all })
+        };
         let mix = |[norm, mix_in, mix_out]: [R; 3], layer| -> Result<MixW, ArchError> {
             Ok(MixW { norm: at(norm, layer)?, mix_in: w(mix_in, layer)?, mix_out: w(mix_out, layer)? })
         };
-        let ring = Ring::of(c, e);
-        let mut blocks = vec![];
-        for (b, state) in ring.blocks.iter().enumerate() {
+        let ring = Ring::of(c, e, self.drafts > 0);
+        let block = |b: usize, state: BlockState| -> Result<BlockW, ArchError> {
             let l = Some(b as u16);
-            blocks.push(BlockW {
+            Ok(BlockW {
                 mixer_mix: mix([R::ResidMixerNorm, R::ResidMixerMixIn, R::ResidMixerMixOut], l)?,
-                mixer: match *state {
+                mixer: match state {
                     BlockState::DeltaNet { state, window } => MixerW::DeltaNet {
                         input: w(R::GdpWqkvGate, l)?,
                         decay_beta: at(R::GdpDecayBeta, l)?,
@@ -169,7 +234,7 @@ impl Qwen4Arch {
                         state,
                         window,
                     },
-                    BlockState::Sparse { layer, open } => MixerW::Sparse {
+                    BlockState::Sparse { layer, open } => MixerW::Sparse(SparseW {
                         input: w(R::AttnQkv, l)?,
                         norm: at(R::AttnQkNorm, l)?,
                         index: w(R::AttnIdxQk, l)?,
@@ -177,15 +242,35 @@ impl Qwen4Arch {
                         output: w(R::AttnOproj, l)?,
                         layer,
                         open,
-                    },
+                    }),
                 },
                 moe_mix: mix([R::ResidFfnNorm, R::ResidFfnMixIn, R::ResidFfnMixOut], l)?,
-                gate: w(R::MoeGate, l)?,
-                shared_in: w(R::MoeSharedW1, l)?,
-                shared_out: w(R::MoeSharedW2, l)?,
-                experts: w(R::MoeExperts, l)?,
-            });
-        }
+                moe: MoeW { gate: w(R::MoeGate, l)?, shared_in: w(R::MoeSharedW1, l)?, shared_out: w(R::MoeSharedW2, l)?, experts: experts(l)? },
+            })
+        };
+        let mut blocks = ring.blocks.iter().enumerate().map(|(b, state)| block(b, *state)).collect::<Result<Vec<_>, _>>()?;
+        let draft = if self.drafts > 0 {
+            let (b, l) = (blocks.pop().expect("the ring has a part for the draft layer"), Some(self.draft_layer()));
+            let MixerW::Sparse(attention) = b.mixer else { unreachable!("the draft layer's block has sparse attention") };
+            // One matrix over the other, and one row of factors after the other.
+            let (proj, norms, d) = (w(R::DraftProj, l)?, at(R::DraftNorms, l)?, c.dim as u32);
+            let half = SpkWeight { bytes: proj.bytes / 2, n: d, ..proj };
+            Some(DraftW {
+                embed_norm: norms,
+                embed_proj: half,
+                hidden_norm: norms + d as u64 * 4,
+                hidden_proj: SpkWeight { dev: proj.dev + half.bytes, ..half },
+                mixer_mix: b.mixer_mix,
+                attention,
+                moe_mix: b.moe_mix,
+                moe: b.moe,
+                last: mix([R::FinalNorm, R::FinalMixIn, R::FinalMixOut], l)?,
+                shortlist: self.shortlist.map(|n| Ok::<_, ArchError>((at(R::MtpShortlistIds, l)?, n))).transpose()?,
+                most: self.drafts,
+            })
+        } else {
+            None
+        };
         let ngram = c.ngram.as_ref().map(|n| -> Result<NgramW, ArchError> {
             let l = Some(n.block as u16);
             Ok(NgramW { proj: w(R::NgramProj, l)?, norms: at(R::NgramNorms, l)?, conv: at(R::NgramConv, l)?, table: w(R::NgramTable, l)? })
@@ -203,9 +288,11 @@ impl Qwen4Arch {
             last: mix([R::FinalNorm, R::FinalMixIn, R::FinalMixOut], None)?,
             blocks,
             ngram: ngram.transpose()?,
+            kv_blocks: self.kv_blocks() as u32,
             ring,
             bufs: Bufs {
                 streams: s("streams")?,
+                draft_streams: if draft.is_some() { s("draft_streams")? } else { 0 },
                 normed: s("normed")?,
                 low: s("low")?,
                 x: s("x")?,
@@ -225,6 +312,7 @@ impl Qwen4Arch {
                 sampled: s("sampled")?,
                 step_rows,
             },
+            draft,
             control: scratch.control,
         })
     }
@@ -241,7 +329,7 @@ impl ModelArch for Qwen4Arch {
 
     /// Every tensor of the recipe, those of the draft layer too: they are in an artifact of this model,
     /// or it is not whole.
-    fn required_tensors(&self, _recipe: RecipeId) -> Vec<TensorReq> {
+    fn required_tensors(&self, recipe: RecipeId) -> Vec<TensorReq> {
         use TensorFormat::*;
         let (c, w) = (&self.config, Widths::of(&self.config));
         let (d, rank, streams) = (w.d, c.rank as u32, w.streams);
@@ -277,7 +365,13 @@ impl ModelArch for Qwen4Arch {
             all.one(R::MoeGate, l, RawBf16, &[c.moe.experts as u32 + 1, d]);
             all.one(R::MoeSharedW1, l, RawBf16, &[2 * w.shared_hidden, d]);
             all.one(R::MoeSharedW2, l, RawBf16, &[d, w.shared_hidden]);
-            all.one(R::MoeExperts, l, Fp8B128, &[c.moe.experts as u32, c.moe.hidden as u32, d]);
+            let (experts, hidden) = (c.moe.experts as u32, c.moe.hidden as u32);
+            match (recipe, l == Some(self.draft_layer())) {
+                // Its release left the draft layer's in BF16.
+                (RecipeId::NVFP4, true) => all.one(R::MoeExperts, l, RawBf16, &[experts, 3 * hidden, d]),
+                (RecipeId::NVFP4, false) => all.one(R::MoeExperts, l, Nvfp4, &[experts, hidden, d]),
+                _ => all.one(R::MoeExperts, l, Fp8B128, &[experts, hidden, d]),
+            }
         }
         if let Some(n) = &c.ngram {
             let l = Some(n.block as u16);
@@ -291,19 +385,22 @@ impl ModelArch for Qwen4Arch {
             all.one(R::DraftProj, l, RawBf16, &[2 * d, d]);
             all.one(R::DraftNorms, l, RawF32, &[d + streams]);
             all.mix(last, l, 0);
+            if let Some(n) = self.shortlist {
+                all.one(R::MtpShortlistIds, l, RawU32, &[n]);
+            }
         }
         all.list
     }
 
     fn state_geometry(&self) -> StateGeometry {
         let (c, a, bytes) = (&self.config, &self.config.attention, self.rows.bytes() as usize);
-        let layers = c.sparse_blocks();
+        let layers = self.kv_blocks();
         StateGeometry {
             kv_layers: 1,
             kv_row_bytes: (layers * 2 * a.kv_heads * a.head_dim * bytes) as u32,
             index_key_bytes: (layers * a.index.dim * bytes / a.index.group) as u32,
-            recurrent_bytes: Ring::of(c, self.rows).bytes,
-            checkpoint_grid: 64,
+            recurrent_bytes: Ring::of(c, self.rows, self.drafts > 0).bytes,
+            checkpoint_grid: GRID,
             ring_entries: self.window.ring_entries,
         }
     }
@@ -315,6 +412,7 @@ impl ModelArch for Qwen4Arch {
         let (heads, embed) = c.ngram.as_ref().map_or((0, 0), |n| (n.head_rows.len() as u32, n.embed_dim as u32));
         let of = |rows: u32, elements: u32, bytes: u64| rows as u64 * elements as u64 * bytes;
         let row = |elements: u32| of(rows, elements, self.rows.bytes());
+        let draft = (self.drafts > 0).then(|| ("draft_streams", row(w.streams)));
         let buffers = [
             ("streams", row(w.streams)),
             ("normed", row(w.streams)),
@@ -335,7 +433,7 @@ impl ModelArch for Qwen4Arch {
             ("logits", of(step_rows, w.vocab, 4)),
             ("sampled", of(step_rows.max(8), 1, 4)),
         ];
-        ScratchPlan { buffers: buffers.into_iter().map(|(name, bytes)| (name.to_string(), bytes.max(16))).collect() }
+        ScratchPlan { buffers: buffers.into_iter().chain(draft).map(|(name, bytes)| (name.to_string(), bytes.max(16))).collect() }
     }
 
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError> {
@@ -348,9 +446,12 @@ impl ModelArch for Qwen4Arch {
     }
 
     fn needs_v3(&self) -> Vec<V3Op> {
-        OPS.to_vec()
+        OPS.into_iter().chain((self.drafts > 0).then_some(V3Op::DraftHead)).collect()
     }
 }
+
+/// Tokens from one checkpoint of the recurrent state to the next.
+const GRID: u32 = 64;
 
 /// The tensors a program asks for.
 struct Needs {
@@ -428,10 +529,12 @@ impl Widths {
 /// block; the window of the n-gram layer; and the tokens before the next one.
 #[derive(Debug, Clone)]
 struct Ring {
+    /// The blocks', and the draft layer's after them if it takes part.
     blocks: Vec<BlockState>,
     ngram_window: u64,
     context: u64,
-    /// Whole lines of 64 bytes: entries and checkpoints lie one after another.
+    /// Whole lines of a device, 128 bytes: entries and checkpoints lie one after another, and every
+    /// part of one begins at a line, too.
     bytes: u64,
 }
 
@@ -449,13 +552,13 @@ enum BlockState {
 }
 
 impl Ring {
-    fn of(c: &Config, rows: Elem) -> Ring {
+    fn of(c: &Config, rows: Elem, draft: bool) -> Ring {
         let (n, i, w, e) = (&c.delta_net, &c.attention.index, Widths::of(c), rows.bytes());
         let matrices = w.values as u64 * n.key_dim as u64 * 4;
         let (window, open) = (w.channels as u64 * (n.conv as u64 - 1) * e, (i.group as u64 - 1) * i.dim as u64 * e);
         let deltas = c.mixers.iter().filter(|m| **m == MixerKind::DeltaNet).count() as u64;
         let (mut delta, mut layer, mut at) = (0, 0, deltas * matrices);
-        let blocks = c.mixers.iter().map(|m| match m {
+        let blocks = c.mixers.iter().chain(draft.then_some(&MixerKind::SparseAttention)).map(|m| match m {
             MixerKind::DeltaNet => {
                 (delta, at) = (delta + 1, at + window);
                 BlockState::DeltaNet { state: (delta - 1) * matrices, window: at - window }
@@ -468,7 +571,7 @@ impl Ring {
         let blocks = blocks.collect();
         let (held, before) = c.ngram.as_ref().map_or((0, 0), |n| ((n.conv - 1) * n.max_n, n.max_n - 1));
         let context = at + held as u64 * w.streams as u64 * e;
-        Ring { blocks, ngram_window: at, context, bytes: (context + 4 * before as u64).next_multiple_of(64) }
+        Ring { blocks, ngram_window: at, context, bytes: (context + 4 * before as u64).next_multiple_of(128) }
     }
 }
 
@@ -482,17 +585,48 @@ struct MixW {
 
 enum MixerW {
     DeltaNet { input: SpkWeight, decay_beta: Dev, conv: Dev, decay: Dev, norm: Dev, output: SpkWeight, state: u64, window: u64 },
-    Sparse { input: SpkWeight, norm: Dev, index: SpkWeight, index_norm: Dev, output: SpkWeight, layer: u32, open: u64 },
+    Sparse(SparseW),
+}
+
+/// A sparse attention, and where its state lies.
+struct SparseW {
+    input: SpkWeight,
+    norm: Dev,
+    index: SpkWeight,
+    index_norm: Dev,
+    output: SpkWeight,
+    layer: u32,
+    open: u64,
+}
+
+struct MoeW {
+    gate: SpkWeight,
+    shared_in: SpkWeight,
+    shared_out: SpkWeight,
+    experts: SpkWeight,
 }
 
 struct BlockW {
     mixer_mix: MixW,
     mixer: MixerW,
     moe_mix: MixW,
-    gate: SpkWeight,
-    shared_in: SpkWeight,
-    shared_out: SpkWeight,
-    experts: SpkWeight,
+    moe: MoeW,
+}
+
+struct DraftW {
+    embed_norm: Dev,
+    embed_proj: SpkWeight,
+    hidden_norm: Dev,
+    hidden_proj: SpkWeight,
+    mixer_mix: MixW,
+    attention: SparseW,
+    moe_mix: MixW,
+    moe: MoeW,
+    last: MixW,
+    /// The tokens it can draft, and how many; none: every token.
+    shortlist: Option<(Dev, u32)>,
+    /// Drafts a step.
+    most: u8,
 }
 
 struct NgramW {
@@ -503,7 +637,10 @@ struct NgramW {
 }
 
 struct Bufs {
+    /// The trunk's. After its last block they stay as they are to the end of the step: the draft layer
+    /// reads them, and a second time when the host samples the step's tokens again.
     streams: Dev,
+    draft_streams: Dev,
     /// The normalised streams that a mix reads.
     normed: Dev,
     /// Its low rank and its gains, which the write of the sublayer's output needs.
@@ -542,10 +679,32 @@ struct BoundQwen4 {
     inv_freq: Dev,
     last: MixW,
     blocks: Vec<BlockW>,
+    draft: Option<DraftW>,
     ngram: Option<NgramW>,
+    /// Attention blocks in a KV row.
+    kv_blocks: u32,
     ring: Ring,
     bufs: Bufs,
     control: ControlAddrs,
+}
+
+/// Rows of streams, `[rows, branches, d]`: `rows` of them, from row `first` of a buffer on. What a mix
+/// keeps of a row has the same place in its own buffer.
+#[derive(Clone, Copy)]
+struct Streams {
+    at: Dev,
+    first: u32,
+    rows: u32,
+}
+
+/// What the streams get before a mix reads them.
+#[derive(Clone, Copy)]
+enum Update {
+    Nothing,
+    /// The output of the sublayer before, times the gains of its mix.
+    Sublayer,
+    /// The rows at `x`, as they are.
+    Plain,
 }
 
 /// The rows of a pass.
@@ -579,30 +738,54 @@ impl BoundQwen4 {
         Ok(sink.launch_v3(&V3Call::Linear(&a))?)
     }
 
-    /// Gives the streams the output of the sublayer before, if there is one, and mixes the input of the
-    /// next: `rows` rows from row `first` on, whose input goes to `x`.
-    fn mix(&self, sink: &mut dyn Backend, [first, rows]: [u32; 2], m: &MixW, write: bool, x: Dev) -> Result<(), ArchError> {
-        let (c, b, w, elem) = (&self.config, &self.bufs, &self.w, self.rows as u32);
-        let from = |buffer: Dev, width: u32| buffer + first as u64 * self.along(width);
-        let (streams, normed) = (from(b.streams, w.streams), from(b.normed, w.streams));
+    /// The trunk's streams.
+    fn trunk_rows(&self, first: u32, rows: u32) -> Streams {
+        Streams { at: self.bufs.streams, first, rows }
+    }
+
+    /// The draft layer's.
+    fn draft_rows(&self, first: u32, rows: u32) -> Streams {
+        Streams { at: self.bufs.draft_streams, first, rows }
+    }
+
+    /// Row `first` of a buffer whose rows have `width` elements.
+    fn row(&self, buffer: Dev, first: u32, width: u32) -> Dev {
+        buffer + first as u64 * self.along(width)
+    }
+
+    /// Gives the streams `update`, and with the factors of a `norm` leaves them normalised in `normed`.
+    fn update(&self, sink: &mut dyn Backend, s: Streams, update: Update, norm: Option<Dev>) -> Result<(), ArchError> {
+        let (c, b, w) = (&self.config, &self.bufs, &self.w);
+        let (write, update, gains) = match update {
+            Update::Nothing => (0, 0, 0),
+            Update::Sublayer => (SPK_V3_MIX_WRITE, self.row(b.out, s.first, w.d), self.row(b.low, s.first, w.low) + self.along(c.rank as u32)),
+            Update::Plain => (SPK_V3_MIX_WRITE, self.row(b.x, s.first, w.d), 0),
+        };
         let a = SpkStreamMixArgs {
-            streams,
-            update: from(b.out, w.d),
-            gains: from(b.low, w.low) + self.along(c.rank as u32),
-            weight: m.norm,
-            out: normed,
+            streams: self.row(s.at, s.first, w.streams),
+            update,
+            gains,
+            weight: norm.unwrap_or(0),
+            out: if norm.is_some() { self.row(b.normed, s.first, w.streams) } else { 0 },
             eps: c.eps,
-            ops: if write { SPK_V3_MIX_WRITE | SPK_V3_MIX_NORM } else { SPK_V3_MIX_NORM },
-            rows,
+            ops: if norm.is_some() { write | SPK_V3_MIX_NORM } else { write },
+            rows: s.rows,
             branches: w.branches,
             d_model: w.d,
             gain_stride: w.low,
-            elem,
+            elem: self.rows as u32,
             reserved: 0,
         };
-        sink.launch_v3(&V3Call::StreamMix(&a))?;
+        Ok(sink.launch_v3(&V3Call::StreamMix(&a))?)
+    }
+
+    /// Gives the streams `update`, and mixes the input of the next sublayer out of them. The input of the
+    /// first of the rows goes to `x`.
+    fn mix(&self, sink: &mut dyn Backend, s: Streams, m: &MixW, update: Update, x: Dev) -> Result<(), ArchError> {
+        let (c, b, w, rows, elem) = (&self.config, &self.bufs, &self.w, s.rows, self.rows as u32);
+        self.update(sink, s, update, Some(m.norm))?;
         // The rows of a mix without gains are shorter; nobody reads the gains after them.
-        let low = from(b.low, w.low);
+        let (normed, low) = (self.row(b.normed, s.first, w.streams), self.row(b.low, s.first, w.low));
         let (rank, branches) = (c.rank as u32, w.branches);
         let mix_in = SpkLinearV3Args { w: m.mix_in, x: normed, y: low, epilogue: SPK_V3_EPI_MIX_IN, rows, branches, rank, elem, ..Default::default() };
         sink.launch_v3(&V3Call::Linear(&mix_in))?;
@@ -613,7 +796,8 @@ impl BoundQwen4 {
 
     /// The blocks over the rows of `pass`. The output of the last sublayer is still to be written.
     fn trunk(&self, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        sink.require_v3(&OPS)?;
+        let ops = OPS.into_iter().chain(self.draft.as_ref().map(|_| V3Op::DraftHead));
+        sink.require_v3(&ops.collect::<Vec<_>>())?;
         let (c, b, w, at, elem) = (&self.config, &self.bufs, &self.w, self.at(pass), self.rows as u32);
         let rows = at.rows;
         let ids = match pass {
@@ -627,39 +811,22 @@ impl BoundQwen4 {
         }
         let a = SpkEmbedStreamsArgs { table: self.embed, ctl: at.ctl, ids, streams: b.streams, rows, branches: w.branches, elem, reserved: 0 };
         sink.launch_v3(&V3Call::EmbedStreams(&a))?;
+        let all = self.trunk_rows(0, rows);
         for (l, block) in self.blocks.iter().enumerate() {
-            let mut write = l > 0;
+            let mut update = if l > 0 { Update::Sublayer } else { Update::Nothing };
             if let (Some(n), Some(nw)) = (c.ngram.as_ref().filter(|n| n.block == l), &self.ngram) {
-                if write {
-                    self.write(sink, rows)?;
-                    write = false;
+                if l > 0 {
+                    self.update(sink, all, update, None)?;
+                    update = Update::Nothing;
                 }
                 self.ngram_features(sink, n, nw, at)?;
             }
-            self.mix(sink, [0, rows], &block.mixer_mix, write, b.x)?;
+            self.mix(sink, all, &block.mixer_mix, update, b.x)?;
             self.mixer(sink, &block.mixer, at)?;
-            self.mix(sink, [0, rows], &block.moe_mix, true, b.x)?;
-            self.moe(sink, block, rows)?;
+            self.mix(sink, all, &block.moe_mix, Update::Sublayer, b.x)?;
+            self.moe(sink, &block.moe, rows)?;
         }
         Ok(())
-    }
-
-    /// Gives the streams the output of the sublayer before.
-    fn write(&self, sink: &mut dyn Backend, rows: u32) -> Result<(), ArchError> {
-        let (b, w) = (&self.bufs, &self.w);
-        let a = SpkStreamMixArgs {
-            streams: b.streams,
-            update: b.out,
-            gains: b.low + self.along(self.config.rank as u32),
-            ops: SPK_V3_MIX_WRITE,
-            rows,
-            branches: w.branches,
-            d_model: w.d,
-            gain_stride: w.low,
-            elem: self.rows as u32,
-            ..Default::default()
-        };
-        Ok(sink.launch_v3(&V3Call::StreamMix(&a))?)
     }
 
     fn ngram_rows(&self, sink: &mut dyn Backend, n: &NgramDims, at: SpkRowsAt, ids: Dev) -> Result<(), ArchError> {
@@ -705,7 +872,7 @@ impl BoundQwen4 {
     /// A mixer from `x` to `out`.
     fn mixer(&self, sink: &mut dyn Backend, mixer: &MixerW, at: SpkRowsAt) -> Result<(), ArchError> {
         let (c, b, w, rows, elem, eps) = (&self.config, &self.bufs, &self.w, at.rows, self.rows as u32, self.config.eps);
-        let output = match *mixer {
+        match *mixer {
             MixerW::DeltaNet { input, decay_beta, conv, decay, norm, output, state, window } => {
                 let n = &c.delta_net;
                 self.linear(sink, rows, input, b.x, b.wide, SPK_V3_EPI_NONE)?;
@@ -735,77 +902,90 @@ impl BoundQwen4 {
                     reserved: 0,
                 };
                 sink.launch_v3(&V3Call::GatedDelta(&a))?;
-                output
+                self.linear(sink, rows, output, b.mixed, b.out, SPK_V3_EPI_NONE)
             }
-            MixerW::Sparse { input, norm, index, index_norm, output, layer, open } => {
-                let (a, i, layers) = (&c.attention, &c.attention.index, c.sparse_blocks() as u32);
-                let (q_heads, kv_heads, head_dim, stride) = (a.q_heads as u32, a.kv_heads as u32, w.head_dim, w.qkv);
-                self.linear(sink, rows, input, b.x, b.wide, SPK_V3_EPI_NONE)?;
-                self.linear(sink, rows, index, b.x, b.index, SPK_V3_EPI_NONE)?;
-                let qkv = SpkQkvArgs {
-                    at,
-                    qkv: b.wide,
-                    inv_freq: self.inv_freq,
-                    q_weight: norm,
-                    k_weight: norm + head_dim as u64 * 4,
-                    eps,
-                    q_scale: 1.0,
-                    ops: SPK_V3_QKV_NORM | SPK_V3_QKV_ROTATE | SPK_V3_QKV_APPEND,
-                    stride,
-                    layer,
-                    layers,
-                    q_heads,
-                    kv_heads,
-                    head_dim,
-                    elem,
-                };
-                sink.launch_v3(&V3Call::Qkv(&qkv))?;
-                let groups = SpkGroupIndexArgs {
-                    at,
-                    qk: b.index,
-                    weight: index_norm,
-                    // An index head turns by the first frequencies of the table.
-                    inv_freq: self.inv_freq,
-                    groups: b.groups,
-                    ring_offset: open,
-                    eps,
-                    layer,
-                    layers,
-                    heads: i.heads as u32,
-                    dim: i.dim as u32,
-                    group: i.group as u32,
-                    group_cap: w.group_cap,
-                    elem,
-                };
-                sink.launch_v3(&V3Call::GroupIndex(&groups))?;
-                let attend = SpkAttendV3Args {
-                    at,
-                    q: b.wide,
-                    // The gate is the end of a row.
-                    gate: b.wide + self.along(w.qkv - w.queries),
-                    out: b.mixed,
-                    tree: 0,
-                    groups: b.groups,
-                    stride,
-                    window: 0,
-                    group: i.group as u32,
-                    group_cap: w.group_cap,
-                    layer,
-                    layers,
-                    q_heads,
-                    kv_heads,
-                    head_dim,
-                    elem,
-                };
-                sink.launch_v3(&V3Call::Attend(&attend))?;
-                output
+            MixerW::Sparse(ref s) => {
+                self.append(sink, s, at)?;
+                self.attend(sink, s, at, 0)
             }
+        }
+    }
+
+    /// The first half of a sparse attention, from `x`: q, k, v and the gate in `wide`, K, V and index keys
+    /// in the slot, and the groups each row picks.
+    fn append(&self, sink: &mut dyn Backend, s: &SparseW, at: SpkRowsAt) -> Result<(), ArchError> {
+        let (c, b, w, rows, elem, eps) = (&self.config, &self.bufs, &self.w, at.rows, self.rows as u32, self.config.eps);
+        let (a, i, layers, layer) = (&c.attention, &c.attention.index, self.kv_blocks, s.layer);
+        self.linear(sink, rows, s.input, b.x, b.wide, SPK_V3_EPI_NONE)?;
+        self.linear(sink, rows, s.index, b.x, b.index, SPK_V3_EPI_NONE)?;
+        let qkv = SpkQkvArgs {
+            at,
+            qkv: b.wide,
+            inv_freq: self.inv_freq,
+            q_weight: s.norm,
+            k_weight: s.norm + w.head_dim as u64 * 4,
+            eps,
+            q_scale: 1.0,
+            ops: SPK_V3_QKV_NORM | SPK_V3_QKV_ROTATE | SPK_V3_QKV_APPEND,
+            stride: w.qkv,
+            layer,
+            layers,
+            q_heads: a.q_heads as u32,
+            kv_heads: a.kv_heads as u32,
+            head_dim: w.head_dim,
+            elem,
         };
-        self.linear(sink, rows, output, b.mixed, b.out, SPK_V3_EPI_NONE)
+        sink.launch_v3(&V3Call::Qkv(&qkv))?;
+        let groups = SpkGroupIndexArgs {
+            at,
+            qk: b.index,
+            weight: s.index_norm,
+            // An index head turns by the first frequencies of the table.
+            inv_freq: self.inv_freq,
+            groups: b.groups,
+            ring_offset: s.open,
+            eps,
+            layer,
+            layers,
+            heads: i.heads as u32,
+            dim: i.dim as u32,
+            group: i.group as u32,
+            group_cap: w.group_cap,
+            elem,
+        };
+        Ok(sink.launch_v3(&V3Call::GroupIndex(&groups))?)
+    }
+
+    /// The second half, to `out`: the rows `at`, which are those from row `first` on of what
+    /// [`Self::append`] left. Each keeps its place.
+    fn attend(&self, sink: &mut dyn Backend, s: &SparseW, at: SpkRowsAt, first: u32) -> Result<(), ArchError> {
+        let (a, b, w) = (&self.config.attention, &self.bufs, &self.w);
+        let (q, mixed) = (self.row(b.wide, first, w.qkv), self.row(b.mixed, first, w.queries));
+        let attend = SpkAttendV3Args {
+            at,
+            q,
+            // The gate is the end of a row.
+            gate: q + self.along(w.qkv - w.queries),
+            out: mixed,
+            tree: 0,
+            groups: b.groups + first as u64 * w.group_cap as u64 * 4,
+            stride: w.qkv,
+            window: 0,
+            group: a.index.group as u32,
+            group_cap: w.group_cap,
+            layer: s.layer,
+            layers: self.kv_blocks,
+            q_heads: a.q_heads as u32,
+            kv_heads: a.kv_heads as u32,
+            head_dim: w.head_dim,
+            elem: self.rows as u32,
+        };
+        sink.launch_v3(&V3Call::Attend(&attend))?;
+        self.linear(sink, at.rows, s.output, mixed, self.row(b.out, first, w.d), SPK_V3_EPI_NONE)
     }
 
     /// The MoE from `x` to `out`.
-    fn moe(&self, sink: &mut dyn Backend, m: &BlockW, rows: u32) -> Result<(), ArchError> {
+    fn moe(&self, sink: &mut dyn Backend, m: &MoeW, rows: u32) -> Result<(), ArchError> {
         let (b, top_k, elem) = (&self.bufs, self.config.moe.top_k as u32, self.rows as u32);
         let (ids, weights) = (b.route_ids, b.route_weights);
         let route = SpkRouteV3Args { gate: m.gate, x: b.x, ids, weights, rows, top_k, elem, reserved: 0 };
@@ -814,11 +994,6 @@ impl BoundQwen4 {
         self.linear(sink, rows, m.shared_out, b.shared_hidden, b.shared, SPK_V3_EPI_NONE)?;
         let experts = SpkExpertsV3Args { experts: m.experts, x: b.x, shared: b.shared, ids, weights, out: b.out, rows, top_k, elem, reserved: 0 };
         Ok(sink.launch_v3(&V3Call::Experts(&experts))?)
-    }
-
-    /// The last mix of the streams, of `rows` rows from row `first` on, for the head to read.
-    fn read_out(&self, sink: &mut dyn Backend, first: u32, rows: u32) -> Result<(), ArchError> {
-        self.mix(sink, [first, rows], &self.last, true, self.bufs.readout)
     }
 
     /// The logits of `rows` rows of the readout. `ctl` hears of a fault.
@@ -839,12 +1014,12 @@ impl BoundQwen4 {
         Ok(sink.launch_v3(&V3Call::Head(&a))?)
     }
 
-    /// K14 over `rows` rows of logits.
-    fn sample_verify(&self, sink: &mut dyn Backend, ops: u32, rows: u32) -> Result<(), ArchError> {
+    /// K14 over `rows` rows of logits, whose tokens are at `sampled`.
+    fn sample_verify(&self, sink: &mut dyn Backend, ops: u32, rows: u32, sampled: Dev) -> Result<(), ArchError> {
         let a = SpkSampleArgs {
             ctl: self.control.ctl,
             logits: self.bufs.logits,
-            sampled: self.bufs.sampled,
+            sampled,
             ops,
             rows,
             vocab: self.w.vocab,
@@ -854,8 +1029,100 @@ impl BoundQwen4 {
         Ok(sink.launch(&KernelCall::SampleVerify(&a))?)
     }
 
-    fn no_drafter<T>(&self) -> Result<T, ArchError> {
-        Err(ArchError::Unsupported(format!("{}: the draft layer is not part of the program", self.config.arch.name())))
+    /// The draft layer if `d` asks for it, and the drafts it is to make.
+    fn drafter(&self, d: Drafter) -> Result<Option<(&DraftW, u8)>, ArchError> {
+        let refused = |why: String| Err(ArchError::Unsupported(format!("{}: {why}", self.config.arch.name())));
+        match &self.draft {
+            _ if d == Drafter::Off => Ok(None),
+            None => refused("the draft layer is not part of this program".into()),
+            Some(w) if d.drafts() > w.most => refused(format!("{} drafts a step (at most {})", d.drafts(), w.most)),
+            Some(w) => Ok(Some((w, d.drafts()))),
+        }
+    }
+
+    /// The rows `ids` of a table, one after another.
+    fn gather(&self, sink: &mut dyn Backend, table: SpkWeight, ids: Dev, rows: u32, out: Dev) -> Result<(), ArchError> {
+        let a = SpkEmbedStreamsArgs { table, ctl: 0, ids, streams: out, rows, branches: 1, elem: self.rows as u32, reserved: 0 };
+        Ok(sink.launch_v3(&V3Call::EmbedStreams(&a))?)
+    }
+
+    /// `rows` rows of `width` elements over their RMS, times the factors at `weight`.
+    fn norm(&self, sink: &mut dyn Backend, [rows, width]: [u32; 2], x: Dev, weight: Dev, out: Dev) -> Result<(), ArchError> {
+        let (eps, elem) = (self.config.eps, self.rows as u32);
+        let a = SpkStreamMixArgs { streams: x, weight, out, eps, ops: SPK_V3_MIX_NORM, rows, branches: 1, d_model: width, elem, ..Default::default() };
+        Ok(sink.launch_v3(&V3Call::StreamMix(&a))?)
+    }
+
+    /// Gives the draft layer the rows `at`: `streams`, each after a token, paired with the token that
+    /// followed, at `next`. Its K, V and index keys go into the slot, its streams to `draft_streams`, and
+    /// what [`Self::attend`] reads stays where [`Self::append`] left it.
+    fn pair(&self, sink: &mut dyn Backend, d: &DraftW, at: SpkRowsAt, streams: Dev, next: Dev) -> Result<(), ArchError> {
+        let (b, w, rows) = (&self.bufs, &self.w, at.rows);
+        self.gather(sink, self.embed, next, rows, b.x)?;
+        self.norm(sink, [rows, w.d], b.x, d.embed_norm, b.out)?;
+        self.linear(sink, rows, d.embed_proj, b.out, b.x, SPK_V3_EPI_NONE)?;
+        // One norm over all streams, one product for each.
+        self.norm(sink, [rows, w.streams], streams, d.hidden_norm, b.normed)?;
+        self.linear(sink, rows * w.branches, d.hidden_proj, b.normed, b.draft_streams, SPK_V3_EPI_NONE)?;
+        self.mix(sink, self.draft_rows(0, rows), &d.mixer_mix, Update::Plain, b.x)?;
+        self.append(sink, &d.attention, at)
+    }
+
+    /// Draft `j`, into `ctl->window_ids[1 + j]`: the rest of the draft layer after the attention of the
+    /// rows `s`, for the one of them that `ctl->commit_row` names. Its streams end up in row 0.
+    fn draft(&self, sink: &mut dyn Backend, d: &DraftW, s: Streams, j: u8) -> Result<(), ArchError> {
+        let (b, w, ctl) = (&self.bufs, &self.w, self.control.ctl);
+        let mut update = Update::Sublayer;
+        if (s.first, s.rows) != (0, 1) {
+            self.update(sink, s, update, None)?;
+            update = Update::Nothing;
+            let bytes = s.rows as u64 * self.along(w.streams);
+            let rows = SpkWeight { dev: self.row(s.at, s.first, w.streams), bytes, format: self.rows as u32, n: s.rows, k: w.streams, ..Default::default() };
+            self.gather(sink, rows, ctl + SpkStepCtl::COMMIT_ROW_OFFSET, 1, s.at)?;
+        }
+        let one = Streams { first: 0, rows: 1, ..s };
+        self.mix(sink, one, &d.moe_mix, update, b.x)?;
+        self.moe(sink, &d.moe, 1)?;
+        self.mix(sink, one, &d.last, Update::Sublayer, b.x)?;
+        let (ids, count) = d.shortlist.unwrap_or_default();
+        let out = ctl + SpkStepCtl::window_id_offset(1 + j as usize);
+        let a = SpkDraftHeadArgs { head: self.head, ids, x: b.x, out, rows: 1, count, elem: self.rows as u32, reserved: 0 };
+        Ok(sink.launch_v3(&V3Call::DraftHead(&a))?)
+    }
+
+    /// The drafts after the first, up to `n`. The control block has moved on: `position` is the place of
+    /// the newest token, which has no row yet. Pass `j` pairs the draft layer's own streams with draft
+    /// `j − 1`. The next step writes its rows again, with the trunk's streams and the token that came.
+    fn chain(&self, sink: &mut dyn Backend, d: &DraftW, n: u8) -> Result<(), ArchError> {
+        for j in 1..n {
+            let at = SpkRowsAt { start_position: j as u64 - 1, ..self.at(Pass::Step { rows: 1 }) };
+            self.pair(sink, d, at, self.bufs.draft_streams, self.control.ctl + SpkStepCtl::window_id_offset(j as usize))?;
+            self.attend(sink, &d.attention, at, 0)?;
+            self.draft(sink, d, self.draft_rows(0, 1), j)?;
+        }
+        Ok(())
+    }
+
+    /// Everything of a step after its sampling: the draft layer's rows for the window, the verification,
+    /// and the drafts for the next step.
+    fn after_sampling(&self, sink: &mut dyn Backend, rows: u32, drafter: Drafter) -> Result<(), ArchError> {
+        let b = &self.bufs;
+        let Some((d, drafts)) = self.drafter(drafter)? else {
+            return self.sample_verify(sink, SPK_SV_VERIFY, rows, b.sampled);
+        };
+        // Before the verification moves the control block: row `r` is at `position + r`, and which row
+        // it will keep is not known, so all of them attend.
+        let at = self.at(Pass::Step { rows });
+        self.pair(sink, d, at, b.streams, b.sampled)?;
+        if drafts > 0 {
+            self.attend(sink, &d.attention, at, 0)?;
+        }
+        self.sample_verify(sink, SPK_SV_VERIFY, rows, b.sampled)?;
+        if drafts > 0 {
+            self.draft(sink, d, self.draft_rows(0, rows), 0)?;
+            self.chain(sink, d, drafts)?;
+        }
+        Ok(())
     }
 }
 
@@ -864,16 +1131,19 @@ impl BoundArch for BoundQwen4 {
         if rows.len == 0 {
             return Err(ArchError::Unsupported("empty prefill pass".into()));
         }
-        if rows.mtp {
-            return self.no_drafter();
+        let pass = Pass::Prefill(rows);
+        let draft = self.drafter(if rows.mtp { Drafter::Track } else { Drafter::Off })?;
+        self.trunk(pass, sink)?;
+        if let Some((d, _)) = draft {
+            // The draft layer reads the streams of every row after the last block, with the token after it.
+            self.update(sink, self.trunk_rows(0, rows.len), Update::Sublayer, None)?;
+            self.pair(sink, d, self.at(pass), self.bufs.streams, self.control.ids + 4)?;
         }
-        self.trunk(Pass::Prefill(rows), sink)
+        Ok(())
     }
 
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        if shape.drafter != Drafter::Off {
-            return self.no_drafter();
-        }
+        self.drafter(shape.drafter)?;
         if shape.head != HeadMode::Full {
             return Err(ArchError::Unsupported(format!("{}: the artifact has no Q2 screen", self.config.arch.name())));
         }
@@ -884,17 +1154,25 @@ impl BoundArch for BoundQwen4 {
         if rows > room {
             return Err(ArchError::Unsupported(format!("K = {} (at most {})", shape.k, room - 1)));
         }
+        if shape.drafter.drafts() > 1 && rows + 2 > self.window.ring_entries as u32 {
+            // The chained pass would write over the state this step began from.
+            return Err(ArchError::Unsupported(format!("chained drafts after a window of {rows} rows in a ring of {} entries", self.window.ring_entries)));
+        }
         if matches!(shape.part, StepPart::Whole | StepPart::TargetOnly) {
             self.trunk(Pass::Step { rows }, sink)?;
-            self.read_out(sink, 0, rows)?;
+            self.mix(sink, self.trunk_rows(0, rows), &self.last, Update::Sublayer, self.bufs.readout)?;
         }
         if shape.part != StepPart::DraftOnly {
             self.logits(sink, rows, self.control.ctl)?;
         }
         match shape.part {
             StepPart::TargetOnly | StepPart::HeadOnly => Ok(()),
-            StepPart::DraftOnly => self.sample_verify(sink, SPK_SV_VERIFY, rows),
-            StepPart::Whole => self.sample_verify(sink, SPK_SV_SAMPLE | SPK_SV_VERIFY, rows),
+            StepPart::DraftOnly => self.after_sampling(sink, rows, shape.drafter),
+            StepPart::Whole if shape.drafter == Drafter::Off => self.sample_verify(sink, SPK_SV_SAMPLE | SPK_SV_VERIFY, rows, self.bufs.sampled),
+            StepPart::Whole => {
+                self.sample_verify(sink, SPK_SV_SAMPLE, rows, self.bufs.sampled)?;
+                self.after_sampling(sink, rows, shape.drafter)
+            }
         }
     }
 

@@ -10,7 +10,7 @@ use sparkplug_core::{ArchId, RecipeId};
 use super::dense::{self, DenseDims, RopeRows, SourceLayout};
 use super::safetensors::Checkpoint;
 use super::{dflash, muse, muse_packed, qwen4};
-use crate::formats::fp8;
+use crate::formats::{fp8, nvfp4};
 use crate::tables::SectionKind;
 use crate::FormatError;
 
@@ -203,9 +203,9 @@ impl Dims {
         self.blocks.iter().filter(|b| matches!(b.ffn, Ffn::Moe { .. })).map(|b| b.sub).collect()
     }
 
-    /// The layer value of the MTP block.
+    /// The layer value of the MTP block, which is the one after the last block.
     pub fn mtp_layer(&self) -> u16 {
-        self.blocks.len() as u16
+        self.qwen4.as_ref().map_or(self.blocks.len(), |c| c.mixers.len()) as u16
     }
 }
 
@@ -277,8 +277,9 @@ pub enum Src {
     W25(usize),
     /// `<prefix>.experts.{e}.{w1,w2}.{weight,weight_scale}`.
     Mxfp4(String),
-    /// `<prefix>.{e}.{gate,up,down}_proj.{weight,weight_scale_inv}`: FP8 codes and scales, verbatim.
-    Fp8(String),
+    /// The routed experts `<prefix>` of a Qwen4 MoE release, in the form it has them in, verbatim
+    /// ([`qwen4::expert_record`]).
+    Experts(qwen4::Form, String),
     /// Parameters of a Qwen4 MoE model, in the order the artifact has them in: BF16, FP32, or
     /// quantized to INT4-g32.
     Qwen4(qwen4::Stored),
@@ -535,6 +536,7 @@ impl Builder<'_> {
                 (so, s, 64, W25_SIGN_MASK)
             }
             TensorFormat::Fp8B128 => (g.fp8_sub_offsets().0, fp8::stride(g), FP8_BLOCK as u32, 0),
+            TensorFormat::Nvfp4 => (g.nvfp4_sub_offsets().0, nvfp4::stride(g), ExpertGeom::NVFP4_GROUP as u32, 0),
             _ => {
                 let (so, s) = g.mxfp4_sub_offsets();
                 (so, s, 32, 0)

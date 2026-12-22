@@ -18,7 +18,7 @@ use super::verify::{verify_with_drafter, VerifyReport, VerifySources};
 use super::{muse, muse_packed, prepare, qwen4, ConvertOptions, Inputs};
 use crate::checksum::{blake3, crc32c, crc32c_append, hex};
 use crate::formats::int4::{self, Int4Matrix};
-use crate::formats::{fp8, mxfp4, mxfp8, packed_int4, q2, raw};
+use crate::formats::{mxfp4, mxfp8, packed_int4, q2, raw};
 use crate::header::*;
 use crate::tables::{encode_tensor, SectionEntry, SectionKind, SECTION_HOT, SECTION_OPTIONAL};
 use crate::FormatError;
@@ -226,9 +226,9 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             }
             exact(crc)
         }
-        Src::Fp8(prefix) => {
+        Src::Experts(form, prefix) => {
             let g = inp.dims.expert_geom();
-            let record = |e: u32| fp8::assemble(g, |part| inp.ckpt.read_finite(&format!("{prefix}.{e}.{part}")));
+            let record = |e: u32| qwen4::expert_record(&inp.ckpt, *form, prefix, g, e);
             exact(put_all(file, path, t, (0..t.shape[0]).map(record))?)
         }
         Src::Q2Codes | Src::Q2Params => {
@@ -304,11 +304,14 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
         }
     }
     if plan.dims.qwen4.is_some() {
-        notes.push("routed experts and n-gram table in the FP8 codes and with the scales of the source".into());
+        notes.push(match plan.recipe {
+            RecipeId::NVFP4 => "routed experts in the NVFP4 codes and with the scales of the source, those of the draft layer in its BF16; its scales of activations are kept, and nothing applies them; n-gram table in its FP8 codes".into(),
+            _ => "routed experts and n-gram table in the FP8 codes and with the scales of the source".to_string(),
+        });
         notes.push("norm weights stored as 1 + w; the source has w, but for the norm of the recurrent mixer's output, which is as it was".into());
         notes.push("the rows of a gated residual's outer matrix by element, then stream".into());
         notes.push(match plan.recipe {
-            RecipeId::FP8 => "every other matrix in the BF16 of the source: nothing was quantized".into(),
+            RecipeId::FP8 | RecipeId::NVFP4 => "every other matrix in the BF16 of the source: nothing was quantized".into(),
             _ => "the rank of a gated residual filled up with zeros to a multiple of 32".to_string(),
         });
         notes.push("q and k rows of each head, and the elements of their norms, permuted so that a whole head turns, a part of it by nothing".into());
@@ -325,7 +328,7 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
         .collect();
     // What the converter did to a weight, where the recipe has it do something.
     let quantization = match plan.recipe {
-        RecipeId::FP8 | RecipeId::PACKED_INT4 => serde_json::json!({}),
+        RecipeId::FP8 | RecipeId::NVFP4 | RecipeId::PACKED_INT4 => serde_json::json!({}),
         _ => serde_json::json!({
             "int4": {"group": 32, "asymmetric": true, "mse_clip": true, "shrinks": int4::SHRINKS},
             "mxfp8": {"group": 32, "scale": "ue8m0"}

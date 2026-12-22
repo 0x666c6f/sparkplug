@@ -24,7 +24,7 @@
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use sparkplug_core::layouts::{packed_int4::RUN, ExpertGeom, FP8_BLOCK};
-use sparkplug_core::numerics::{f32_bytes, f32_to_bf16, f32_to_bf16_bytes, f32_to_f16_bytes};
+use sparkplug_core::numerics::{f32_bytes, f32_to_bf16, f32_to_bf16_bytes, f32_to_e4m3, f32_to_f16_bytes};
 use sparkplug_core::weights::{TensorFormat, TensorRole as R};
 use sparkplug_core::{ArchId, RecipeId};
 
@@ -36,7 +36,7 @@ use crate::convert::qwen4::{Config, DeltaNet, Mixer, Moe, Ngram, NgramHash, Spar
 use crate::convert::write::{section_flags, select_rows};
 use crate::formats::int4::{self, Int4Matrix};
 use crate::formats::mxfp8::{self, Mxfp8Matrix};
-use crate::formats::{fp8, packed_int4, q2, raw};
+use crate::formats::{fp8, nvfp4, packed_int4, q2, raw};
 use crate::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN, FLAG_HAS_TOKTAB, FLAG_REPRODUCIBLE};
 use crate::image::{desc, ImageBuilder};
 use crate::tables::SectionKind;
@@ -67,7 +67,7 @@ pub fn nemochonk(pattern: &str) -> Value {
     })
 }
 
-/// Qwen4-35B-A3B's parameters for two blocks, one with each mixer, for the recipes `fp8` and
+/// Qwen4-35B-A3B's parameters for two blocks, one with each mixer, for the recipes `fp8`, `nvfp4` and
 /// `int4-fp8`. The first has the n-gram layer, and the draft layer is there.
 pub fn qwen4() -> Value {
     let (vocab, eos) = (VOCAB as u64, tiny_qwen4::EOS as u64);
@@ -350,8 +350,8 @@ fn mxfp8_matrix(rng: &mut Rng, n: usize, k: usize, gain: f32) -> Mxfp8Matrix {
     Mxfp8Matrix { n, k, codes: e4m3(rng, n * k), e8m0, lossless: true, max_abs_err: 0.0 }
 }
 
-/// The record of one expert: `W1` with rows of `k_lat`, then `W2` with rows of `n_mid`. All codes of W25
-/// and of MXFP4 are numbers.
+/// The record of one expert: `W1` with rows of `k_lat`, then `W2` with rows of `n_mid`. All codes of W25,
+/// MXFP4 and NVFP4 are numbers.
 fn expert(rng: &mut Rng, g: ExpertGeom, format: TensorFormat, gain: f32) -> Vec<u8> {
     let weights = g.n_mid * g.k_lat;
     let scales = |rng: &mut Rng, n: usize, width: usize, rms: f32| (0..n).map(|_| scale(rng, width, gain, rms)).collect::<Vec<f32>>();
@@ -376,6 +376,29 @@ fn expert(rng: &mut Rng, g: ExpertGeom, format: TensorFormat, gain: f32) -> Vec<
                 Ok(if name.ends_with("scale_inv") { f32_bytes(&scales(rng, blocks, width, E4M3_RMS)) } else { e4m3(rng, weights) })
             };
             record = fp8::assemble(g, part).expect("parts of the sizes it asks for");
+        }
+        TensorFormat::Nvfp4 => {
+            let part = |name: &str| {
+                let width = if name.starts_with("down_proj") { g.n_mid } else { g.k_lat };
+                // ModelOpt's second scale brings those of the groups near the top of their range.
+                let scale_2 = gain / ((width as f32).sqrt() * E2M1_RMS) / 256.0;
+                Ok(match name.rsplit_once('.').map(|(_, tensor)| tensor) {
+                    Some("weight") => bytes(rng, weights / 2),
+                    Some("weight_scale") => {
+                        scales(rng, weights / ExpertGeom::NVFP4_GROUP, width, E2M1_RMS).into_iter().map(|s| f32_to_e4m3(s / scale_2)).collect()
+                    }
+                    Some("weight_scale_2") => f32_bytes(&[scale_2]),
+                    // Of the activations, for whoever quantizes them: another number than any that is applied.
+                    _ => f32_bytes(&[0.01]),
+                })
+            };
+            record = nvfp4::assemble(g, part).expect("parts of the sizes it asks for");
+        }
+        TensorFormat::RawBf16 => {
+            for (n, width) in [(2 * weights, g.k_lat), (weights, g.n_mid)] {
+                let std = gain / (width as f32).sqrt();
+                record.extend(f32_to_bf16_bytes(&(0..n).map(|_| std * rng.normal()).collect::<Vec<_>>()));
+            }
         }
         other => unreachable!("experts in {}", other.name()),
     }

@@ -4,7 +4,8 @@
   "served_as": ["qwen4", "qwen"],
   "recipes": {
     "stock": {
-      "fp8": "the release's own numbers (Qwen/Qwen4-35B-A3B-FP8), copied bit for bit"
+      "fp8": "the release's own numbers (Qwen/Qwen4-35B-A3B-FP8), copied bit for bit",
+      "nvfp4": "NVIDIA's release (nvidia/Qwen4-35B-A3B-NVFP4), its codes and scales copied bit for bit; activations stay in BF16"
     },
     "reference_only": {
       "int4-fp8": "sparkplug's converter quantizes to it. G-QW4 pairs it with `fp8`, and until that is decided it is out of the stock-only scope"
@@ -25,7 +26,7 @@
   "context": 1048576,
   "suites": {"tools": 2048, "json": 2048, "quote": 2048, "gsm8k": 1024},
   "comparisons": {
-    "k": "the release has a draft layer, but sparkplug's program does not run it yet",
+    "k": "the release has a draft layer, but sparkplug opens the model without it",
     "streams": true,
     "cache": true,
     "constraint": "sparkplug holds only NemoChonk's chat format to a schema"

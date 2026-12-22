@@ -1,7 +1,10 @@
-//! The tensors a Qwen4 MoE checkpoint has, in the two forms it is released in.
-use super::config::{Config, Mixer};
+//! The tensors a Qwen4 MoE checkpoint has, in the three forms it is released in.
+use sparkplug_core::layouts::ExpertGeom;
 
-/// How the routed experts and the n-gram table are stored. Everything else is BF16 in both.
+use super::config::{Config, Mixer};
+use crate::convert::safetensors::Checkpoint;
+
+/// How the routed experts and the n-gram table are stored. Everything else is BF16 in all of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Form {
     /// Two tensors for a block's experts together, BF16.
@@ -9,6 +12,39 @@ pub enum Form {
     /// Three FP8 E4M3 tensors per expert, each with a scale per block of 128 × 128, and one scale
     /// for the whole table.
     Fp8,
+    /// Three NVFP4 tensors per expert of a block, each with an E4M3 scale per 16 columns of a row and
+    /// two numbers for all of it: a second scale, and that of the activations. The draft layer's
+    /// experts are those of [`Form::Bf16`], and the table is that of [`Form::Fp8`].
+    Nvfp4,
+}
+
+impl Form {
+    /// The form of a checkpoint that passed [`super::check`]: its experts' own type says it.
+    pub fn of(ckpt: &Checkpoint) -> Form {
+        match ckpt.tensors.get(&format!("{LANGUAGE}.layers.0.mlp.experts.0.gate_proj.weight")).map(|t| t.dtype.as_str()) {
+            Some("U8") => Form::Nvfp4,
+            Some(_) => Form::Fp8,
+            None => Form::Bf16,
+        }
+    }
+
+    /// How the experts of a block, or those of the draft layer, are stored.
+    pub(super) fn experts(self, draft: bool) -> Form {
+        if draft && self == Form::Nvfp4 {
+            Form::Bf16
+        } else {
+            self
+        }
+    }
+
+    /// The type of the n-gram table, and of the one scale of its codes.
+    pub(super) fn table(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Form::Bf16 => ("BF16", None),
+            Form::Fp8 => ("F8_E4M3", Some("BF16")),
+            Form::Nvfp4 => ("F8_E4M3", Some("F32")),
+        }
+    }
 }
 
 /// Rows and columns that share an FP8 expert's scale.
@@ -48,7 +84,7 @@ impl Wanted {
     pub fn bytes(&self) -> u64 {
         self.elems()
             * match self.dtype {
-                "F8_E4M3" => 1,
+                "F8_E4M3" | "U8" => 1,
                 "BF16" => 2,
                 "F32" => 4,
                 _ => 8,
@@ -122,17 +158,29 @@ impl List {
         self.weight(part, format!("{p}.mlp.shared_expert.up_proj"), &[m.shared_hidden, d]);
         self.weight(part, format!("{p}.mlp.shared_expert.down_proj"), &[d, m.shared_hidden]);
         let part = of(Part::Experts);
-        match self.form {
+        let matrices = [("gate_proj", m.hidden, d), ("up_proj", m.hidden, d), ("down_proj", d, m.hidden)];
+        match self.form.experts(draft) {
             Form::Bf16 => {
                 self.put(part, format!("{p}.mlp.experts.gate_up_proj"), "BF16", &[m.experts, 2 * m.hidden, d]);
                 self.put(part, format!("{p}.mlp.experts.down_proj"), "BF16", &[m.experts, d, m.hidden]);
             }
             Form::Fp8 => {
                 for e in 0..m.experts {
-                    for (name, n, k) in [("gate_proj", m.hidden, d), ("up_proj", m.hidden, d), ("down_proj", d, m.hidden)] {
+                    for (name, n, k) in matrices {
                         let name = format!("{p}.mlp.experts.{e}.{name}.weight");
                         self.put(part, format!("{name}_scale_inv"), "F32", &[n.div_ceil(FP8_BLOCK), k.div_ceil(FP8_BLOCK)]);
                         self.put(part, name, "F8_E4M3", &[n, k]);
+                    }
+                }
+            }
+            Form::Nvfp4 => {
+                for e in 0..m.experts {
+                    for (name, n, k) in matrices {
+                        let name = format!("{p}.mlp.experts.{e}.{name}");
+                        self.put(part, format!("{name}.weight"), "U8", &[n, k / 2]);
+                        self.put(part, format!("{name}.weight_scale"), "F8_E4M3", &[n, k / ExpertGeom::NVFP4_GROUP as u64]);
+                        self.put(part, format!("{name}.weight_scale_2"), "F32", &[]);
+                        self.put(part, format!("{name}.input_scale"), "F32", &[]);
                     }
                 }
             }
@@ -161,12 +209,12 @@ pub fn inventory(c: &Config, form: Form) -> Vec<Wanted> {
         l.put(Part::Ngram, format!("{p}.layer_multipliers"), "I64", &[n.max_n]);
         l.put(Part::Ngram, format!("{p}.ngram_heads_vocab_sizes"), "I64", &[n.heads()]);
         l.put(Part::Ngram, format!("{p}.ngram_heads_offsets"), "I64", &[n.heads()]);
-        let (dtype, table) = (if form == Form::Fp8 { "F8_E4M3" } else { "BF16" }, format!("{p}.ngram_embedding"));
+        let ((dtype, scale), table) = (form.table(), format!("{p}.ngram_embedding"));
         for i in 0..n.parts {
             l.put(Part::NgramTable, format!("{table}.shard_{i}.weight"), dtype, &[n.table_rows / n.parts, n.head_dim()]);
         }
-        if form == Form::Fp8 {
-            l.put(Part::NgramTable, format!("{table}.weight_scale"), "BF16", &[1]);
+        if let Some(scale) = scale {
+            l.put(Part::NgramTable, format!("{table}.weight_scale"), scale, &[1]);
         }
     }
     if c.draft {

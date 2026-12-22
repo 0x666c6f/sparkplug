@@ -147,16 +147,18 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
 }
 
 /// The recipe a checkpoint converts with when none is named: `int4` for a dense model (it has no
-/// routed experts); `packed-int4` for Muse-Glimmer and `fp8` for Qwen4 MoE, which are the releases as
-/// they are; `w25-int4-mxfp8` for the hybrid.
+/// routed experts); `packed-int4` for Muse-Glimmer and `fp8` or `nvfp4` for Qwen4 MoE, which are the
+/// releases as they are; `w25-int4-mxfp8` for the hybrid.
 pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
-    let (_, dims) = read_params(&Checkpoint::open(checkpoint)?)?;
+    let ckpt = Checkpoint::open(checkpoint)?;
+    let (_, dims) = read_params(&ckpt)?;
     Ok(match (&dims.dense, &dims.qwen4) {
         (Some(dd), _) => {
             let recipe = if dd.layout == dense::SourceLayout::MusePacked { RecipeId::PACKED_INT4 } else { RecipeId::INT4 };
             muse::check_recipe(&dims, dd, recipe)?;
             recipe
         }
+        (_, Some(_)) if qwen4::Form::of(&ckpt) == qwen4::Form::Nvfp4 => RecipeId::NVFP4,
         (_, Some(_)) => RecipeId::FP8,
         _ => RecipeId::W25_INT4_MXFP8,
     })
@@ -210,7 +212,10 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.is_hybrid() => {
             return Err(FormatError::Inventory("recipe w25-int4-mxfp8 needs --w25 FILE".into()));
         }
-        (_, r) if ![RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4, RecipeId::INT4, RecipeId::INT4_FP8, RecipeId::FP8, RecipeId::PACKED_INT4].contains(&r) => {
+        (_, r)
+            if ![RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4, RecipeId::INT4, RecipeId::INT4_FP8, RecipeId::FP8, RecipeId::PACKED_INT4, RecipeId::NVFP4]
+                .contains(&r) =>
+        {
             return Err(FormatError::Unsupported(format!("recipe id {}", r.0)));
         }
         _ => None,
@@ -225,7 +230,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     }
     let left_out = match (&dims.dense, &dims.qwen4) {
         (Some(dd), _) => inventory::left_out(dd, &tensors, &ckpt)?,
-        (_, Some(c)) => qwen4::left_out(c, qwen4::Form::Fp8, &ckpt)?,
+        (_, Some(c)) => qwen4::left_out(c, qwen4::Form::of(&ckpt), &ckpt)?,
         _ => None,
     };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];

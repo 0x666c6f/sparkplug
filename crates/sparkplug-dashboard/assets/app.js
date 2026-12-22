@@ -524,7 +524,7 @@ const COMPONENTS = {
 };
 /** Bits that a format takes for one weight (docs/WEIGHT_FORMAT.md, section 6). */
 const FORMATS = {
-  W25Q2: 2.25, MXFP4: 4.25, MXFP4_S2: 4.33, INT4G32_T16: 4.625, PACKED_INT4G256: 4.125, MXFP8_T16: 8.25, FP8B128: 8.01, RAW_E4M3: 8, RAW_BF16: 16, RAW_F32: 32, Q2G64_CODES: 2, Q2G64_PARAMS: 0.5,
+  W25Q2: 2.25, MXFP4: 4.25, MXFP4_S2: 4.33, INT4G32_T16: 4.625, PACKED_INT4G256: 4.125, MXFP8_T16: 8.25, FP8B128: 8.01, NVFP4: 4.5, RAW_E4M3: 8, RAW_BF16: 16, RAW_F32: 32, Q2G64_CODES: 2, Q2G64_PARAMS: 0.5,
 };
 const THROTTLES = {
   sw_power_cap: 'power limit', hw_slowdown: 'slowed by the hardware', sw_thermal: 'too warm', hw_thermal: 'too hot', power_brake: 'power brake',

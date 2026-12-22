@@ -12,7 +12,7 @@ use sparkplug_format::fixture::{self, wide};
 use sparkplug_format::{verify, FormatError};
 
 const HYBRID: [RecipeId; 2] = [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4];
-const QWEN4: [RecipeId; 2] = [RecipeId::FP8, RecipeId::INT4_FP8];
+const QWEN4: [RecipeId; 3] = [RecipeId::FP8, RecipeId::NVFP4, RecipeId::INT4_FP8];
 const MUSE: [RecipeId; 2] = [RecipeId::PACKED_INT4, RecipeId::INT4];
 
 /// NemoChonk-Nano's parameters: those of the released file that the converter or the program reads.
@@ -202,7 +202,7 @@ fn nemochonks_verifies_in_both_recipes() {
 }
 
 #[test]
-fn qwen4s_verifies_in_both_recipes() {
+fn qwen4s_verifies_in_every_recipe() {
     for recipe in QWEN4 {
         verifies(&wide::qwen4(), recipe);
     }

@@ -37,9 +37,10 @@ class FilesTest(unittest.TestCase):
 
     def test_what_is_stock(self):
         stock = {one.name: [*one.recipes["stock"]] for one in model_settings.every()}
-        self.assertEqual(stock, {"nemochonk-nano": ["w25-int4-mxfp8"], "muse-glimmer": ["packed-int4"], "qwen4": ["fp8"]})
+        self.assertEqual(stock, {"nemochonk-nano": ["w25-int4-mxfp8"], "muse-glimmer": ["packed-int4"], "qwen4": ["fp8", "nvfp4"]})
         qwen = model_settings.named("qwen4")
         self.assertIsNone(qwen.not_stock("fp8"))
+        self.assertIsNone(qwen.not_stock("nvfp4"))
         self.assertIsNone(qwen.not_stock(None), "a server that is not sparkplug does not name a recipe")
         self.assertIn("out of the stock-only scope", qwen.not_stock("int4-fp8"))
         self.assertIn("no stock form", model_settings.named("muse-glimmer").not_stock("int4"))

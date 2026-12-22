@@ -12,7 +12,7 @@ use std::ptr::null_mut;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
-use common::{bin, code, dense_fixture, fixture, http_get, http_post, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact, Server};
+use common::{bin, code, dense_fixture, fixture, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, run, s, stderr, stdout, three_tap_artifact, Server};
 use serde_json::Value;
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::Tokenizer;
@@ -903,15 +903,12 @@ fn serve_and_bench_run_the_dense_fixture() {
     assert_eq!((r["runtime_profile"].as_str(), r["runtime_profile_requested"].as_str()), (Some("dense"), Some("auto")));
 }
 
-/// Qwen4 MoE on the command line. Its FP8 release converts with the default recipe (`auto` picks fp8),
-/// and `run` gives the reference model's greedy tokens, on the reference backend alone: K17 and K18
-/// have no CUDA build, and a device backend is refused (exit code 4). So is what the program does not
-/// run: router pruning, and an artifact in int4-fp8.
+/// Qwen4 MoE on the command line. Its releases in FP8 and in NVFP4 convert with the default recipe (`auto`
+/// picks the one that keeps their codes), and `run` gives the reference model's greedy tokens, on the
+/// reference backend alone: K17 and K18 have no CUDA build, and a device backend is refused (exit code 4).
+/// So is what the program does not run: router pruning, and an artifact in int4-fp8.
 #[test]
 fn run_takes_qwen4_on_the_reference_backend_alone() {
-    let f = qwen4_fixture();
-    let inspect = stdout(&run(&["convert", "--inspect", s(&f.artifact)]));
-    assert!(inspect.contains("tiny_qwen4") && inspect.contains("fp8") && !inspect.contains("int4-fp8"), "{inspect}");
     let text = "The quick brown fox";
     let go = |artifact: &Path, extra: &[&str]| {
         let mut a = vec!["run", s(artifact), "--raw", "-p", text, "--temperature", "0", "--max-tokens", "6", "--json"];
@@ -919,31 +916,36 @@ fn run_takes_qwen4_on_the_reference_backend_alone() {
         run(&a)
     };
 
-    let store = MemStore::from_bytes(&std::fs::read(&f.artifact).unwrap()).unwrap();
-    let table = qwen4::Artifact::open(&store).unwrap();
-    let model = table.model().unwrap();
-    // The token that starts a text, then the text's.
-    let mut prompt: Vec<TokenId> = vec![fixture::qwen4::EOS];
-    Tekken::from_store(&store).unwrap().encode(text, &mut prompt);
-    let (mut st, mut streams) = (model.start(), vec![]);
-    for t in prompt {
-        streams = model.step(&mut st, t, &table).unwrap();
-    }
-    let mut want = vec![];
-    while want.len() < 6 {
-        let logits = model.logits(&streams);
-        let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap();
-        want.push(best as u64);
-        streams = model.step(&mut st, best as TokenId, &table).unwrap();
-    }
-    for extra in [&[][..], &["--backend", "reference"]] {
-        let o = go(&f.artifact, extra);
-        assert_eq!(code(&o), 0, "{}", stderr(&o));
-        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-        let got: Vec<u64> = v["token_ids"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap()).collect();
-        assert_eq!((got, v["timings"]["runtime_profile"].as_str()), (want.clone(), Some("moe")), "{extra:?}");
+    for (f, recipe) in [(qwen4_fixture(), "fp8"), (qwen4_nvfp4_fixture(), "nvfp4")] {
+        let inspect = stdout(&run(&["convert", "--inspect", s(&f.artifact)]));
+        assert!(inspect.lines().next().is_some_and(|l| l.ends_with(&format!("arch tiny_qwen4  recipe {recipe}"))), "{inspect}");
+        let store = MemStore::from_bytes(&std::fs::read(&f.artifact).unwrap()).unwrap();
+        let table = qwen4::Artifact::open(&store).unwrap();
+        let model = table.model().unwrap();
+        // The token that starts a text, then the text's.
+        let mut prompt: Vec<TokenId> = vec![fixture::qwen4::EOS];
+        Tekken::from_store(&store).unwrap().encode(text, &mut prompt);
+        let (mut st, mut streams) = (model.start(), vec![]);
+        for t in prompt {
+            streams = model.step(&mut st, t, &table).unwrap();
+        }
+        let mut want = vec![];
+        while want.len() < 6 {
+            let logits = model.logits(&streams);
+            let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap();
+            want.push(best as u64);
+            streams = model.step(&mut st, best as TokenId, &table).unwrap();
+        }
+        for extra in [&[][..], &["--backend", "reference"]] {
+            let o = go(&f.artifact, extra);
+            assert_eq!(code(&o), 0, "{}", stderr(&o));
+            let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+            let got: Vec<u64> = v["token_ids"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap()).collect();
+            assert_eq!((got, v["timings"]["runtime_profile"].as_str()), (want.clone(), Some("moe")), "{recipe}, {extra:?}");
+        }
     }
 
+    let f = qwen4_fixture();
     let int4 = f.dir.path().join("int4.splug");
     let o = run(&["convert", "--from-safetensors", s(&f.checkpoint), "-o", s(&int4), "--recipe", "int4-fp8", "--threads", "2"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -951,7 +953,7 @@ fn run_takes_qwen4_on_the_reference_backend_alone() {
         (&f.artifact, &["--backend", "cuda"][..], "K17, K18"),
         (&f.artifact, &["--backend", "shadow"], "K17, K18"),
         (&f.artifact, &["--router-min-k", "4"], "router pruning"),
-        (&int4, &[], "recipe fp8"),
+        (&int4, &[], "recipes fp8 and nvfp4"),
     ];
     for (artifact, extra, why) in refused {
         let o = go(artifact, extra);
