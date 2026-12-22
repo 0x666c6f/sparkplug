@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 ///
 /// From 5 to 150 ms no bucket is wider than a tenth of its lower bound, so a step that gets 10 %
 /// slower is always counted in another one. That range holds a step of one stream (18 ms with two
-/// drafts), of 4 (36 ms) and 8 (59 ms), and a tick of two programs at 16 (117 ms).
+/// drafts) and of 8 (44 ms with one draft, 59 ms with two), and a tick of two programs at 16.
 pub const STEP_BUCKETS_US: &[u64] = &[
     50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1_000, 1_500, 2_000, 2_500, 3_000, 3_500, 4_000, 4_500, 5_000, 5_500, 6_000, 6_500, 7_000, 7_500, 8_000,
     8_500, 9_000, 9_500, 10_000, 10_500, 11_000, 11_500, 12_000, 12_500, 13_000, 13_500, 14_000, 14_500, 15_000, 16_000, 17_000, 18_000, 19_000, 20_000,

@@ -63,7 +63,7 @@ speculative or lossy ones.
 - **Histograms** are fixed-bucket atomics. Step, ITL, TPOT and SSE-gap buckets (`STEP_BUCKETS_US`) are
   **100 µs wide to 1 ms, 500 µs to 15 ms, 1 ms to 40 ms, 2 ms to 100 ms and 10 ms to 150 ms**. From 5
   to 150 ms none is wider than a tenth of its lower bound, so a step that gets 10 % slower is always
-  counted in another bucket, at one stream (18 ms) as at eight (59 ms). Request-scale latencies use
+  counted in another bucket, at one stream (18 ms) as at eight (44 to 59 ms). Request-scale latencies use
   `LATENCY_BUCKETS_US`, whose bounds include the Track 1 TTFTs (234 ms, 369 ms). TTFT is split by cache
   outcome.
 - **Steps by shape.** The time of a step depends on what it ran, so a change of load moves

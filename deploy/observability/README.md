@@ -53,7 +53,7 @@ Critical: nobody is served. Warning: clients notice. Info: worth a look.
 | Alert | Severity | What to do |
 |---|---|---|
 | `SparkplugDown` | critical | `systemctl status sparkplug`, then its journal. The exit codes are in [OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md). |
-| `SparkplugEngineFailed` | critical | Read the fault in the log and restart the server: a failed engine does not recover, and the process stays up. |
+| `SparkplugEngineFailed` | critical | Read the fault in the log. A failed engine does not recover: restart the server, unless its supervisor has. |
 | `SparkplugEngineStuck` | critical | Look for a hung device with `nvidia-smi` and `dmesg`, then restart. |
 | `SparkplugRestarts` | warning | The journal has how each run ended. A signal 9 is the kernel's, for want of memory. |
 | `SparkplugRejecting` | warning | Fewer clients, more slots (`--max-concurrency`) or a longer queue (`--queue-capacity`). |
