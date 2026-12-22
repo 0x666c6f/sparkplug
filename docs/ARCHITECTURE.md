@@ -113,9 +113,10 @@ header is small enough to mirror by hand and is checked by size/offset assertion
 
 **Build.** `build.rs` compiles each `kernels/*.cu` and `shim/rt.cpp` with
 `nvcc -arch=sm_121a -O3 -std=c++17 -Xcompiler -fPIC` (the baseline's flags `[WT:w25/Makefile]`), archives
-them into one static library, and links `cudart`. The feature `cuda` is on by default; without it the
+them into one static library, and links `cudart`. The feature `cuda` is off by default; without it the
 workspace builds with the reference backend only (CI on machines without a GPU, and all seam-S1 and
-seam-S3 tests).
+seam-S3 tests). With it, `SPARKPLUG_CUDA_CHECK_ONLY=1` skips `nvcc` and type-checks the Rust code behind the
+feature, as CI does ([tools/ci](../tools/ci/README.md)); the kernels are then not compiled.
 
 ---
 
@@ -408,16 +409,18 @@ request the tick is the **B = 1 fast path**: nothing is re-planned, the control 
 rewritten only when the resident request changes. Telemetry is recorded by the engine thread into
 lock-free atomics and a seqlock span ring (< 0.5 % overhead, [ADR-007](ADRs/ADR-007-telemetry.md)). All CUDA calls come from one thread, so no CUDA object is ever shared. The baseline pins
 its server to cores 5–9 and 15–19 (`taskset -c 5-9,15-19` `[STUDY, deploy-vllm-sanitized.json]`), the ten
-cores that report CPU part `0xd85` `[MEASURED: /proc/cpuinfo]`; `--engine-cpu N` pins the engine thread,
-default unpinned until the M2 measurement says otherwise.
+cores that report CPU part `0xd85` `[MEASURED: /proc/cpuinfo]`. sparkplug does not pin: `--engine-cpu N`,
+for the engine thread, is not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
 
 ---
 
 ## 5. The FFI
 
-The complete C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **16 runtime
-functions + 14 launchers = 30 functions** (15 runtime functions as designed, plus the residency probe's
-`spk_rt_stream_read`, added in M0 pass 3). Nothing else crosses the language line. All structs are plain
+The C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **19 runtime
+functions + 14 launchers = 33 functions** (15 runtime functions as designed, the residency probe's
+`spk_rt_stream_read`, added in M0 pass 3, and three for the dual stream, added in M2). `sparkplug_m2.h`
+beside it adds ten: the step-graph glue, the variants of levers L1–L4 and a test's view of K14's weights
+([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)). Nothing else crosses the language line. All structs are plain
 old data, fixed layout, little-endian, with explicit padding; `build.rs` emits `static_assert`s for every
 size and field offset against the Rust `#[repr(C)]` mirrors in `sparkplug-core::backend`.
 
@@ -467,7 +470,7 @@ enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2,    /* CONTRO
 enum { SPK_ADVISE_READ_MOSTLY = 1 };
 ```
 
-### 5.2 Runtime functions (16)
+### 5.2 Runtime functions (19)
 
 ```c
 SpkStatus   spk_rt_probe(SpkDeviceInfo* out);                    /* cudaDeviceGetAttribute only; no context */
@@ -486,6 +489,9 @@ SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);         /* cudaGraphLau
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);                              /* cudaStreamSynchronize */
 const char* spk_rt_last_error(SpkRt* rt);                        /* valid until the next call on rt */
+SpkStatus   spk_rt_fork(SpkRt* rt);                              /* dual stream (ADR-013 §3): fork the side stream */
+SpkStatus   spk_rt_lane(SpkRt* rt, uint32_t side);               /* where launches go: 0 the stream, 1 the side */
+SpkStatus   spk_rt_join(SpkRt* rt);                              /* join the side back, return to lane 0 */
 SpkStatus   spk_rt_stream_read(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t blocks,
                                void* copy_to, uint64_t* checksum, double* seconds);
                                                                  /* streaming read (and copy) of a range; waits */
@@ -966,7 +972,7 @@ baseline's source: until P-12 runs, the pairing is an `[ASSUMPTION]`
 the step control block. Sampling is `GraphSampler` in greedy mode or `HostSampler`. No drafts, no screen,
 no graph. This is the configuration in which kernel parity, model parity and state invariants are
 established, because every intermediate buffer can be read back between launches and compared with the
-reference backend (`--trace-parity`).
+reference backend (`--backend shadow`, `bench --suite parity`).
 
 ### 9.3 M2 — the step graph
 
@@ -984,7 +990,7 @@ control block, slot records, batch views, staging buffer, weights), and everythi
 | `k = 0 / 1, Screen, Whole` at B = 1 | on first use, or at start-up with `--precapture all` |
 | `k = 0…2, Full, TargetOnly` + `DraftOnly` | on first use (host-sampler requests) |
 
-**As built (M2, B = 1).** The engine keeps one graph per `StepShape` it has run, in a map on the engine
+**As built (M2).** The engine keeps one graph per `StepShape` it has run, in a map on the engine
 thread (`Runner::run_step`). A shape is captured the **first time it runs**, not at start-up: `begin_graph`,
 the same `emit_step`, `end_graph`, then the replay of the new graph as that step. Nothing is captured before
 the first request, so the cold start pays nothing; the first step of a shape is 2.2–2.5 ms longer (the
@@ -1063,7 +1069,8 @@ keep — the definition under which the restriction is exact bit for bit
 Any non-zero `SpkStatus`, or `NUMERIC_FAULT` (a kernel saw a non-finite value in logits or state), fails
 every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`. A
 failed capture (`SPK_E_CAPTURE`) for a non-default graph degrades that shape to eager mode and logs a
-warning; a failed capture of the default graph is fatal at start-up unless `--allow-eager` is given.
+warning. As built (§9.3), the default graph is no exception: starting does not depend on a capture, no
+warning is logged, and there is no `--allow-eager`.
 
 ---
 
@@ -1089,8 +1096,10 @@ the recording off (the `/metrics` endpoint stays, reporting `sparkplug_telemetry
 - **Client side (M0).** `sparkplug bench` measures the SSE/event inter-arrival gap p50/p95/p99/max as the
   client sees it, next to the engine's ITL, so transport stalls (Nagle, buffering) are visible; the server
   sets `TCP_NODELAY` on every accepted socket by default.
-- **OTLP (M1).** `--otlp-endpoint` (default `127.0.0.1:4317` when enabled) exports the same spans as OTLP
-  traces over gRPC; off unless given.
-- **GPU (M1–M3).** NVTX ranges are compiled into every launcher and step graph (zero overhead when no
-  profiler is attached). `--profile-kernels` brackets each kernel family K01–K14, per layer, with CUDA
-  events and reports a µs breakdown; it disables graph replay and is a diagnostic mode, never a default.
+- **OTLP (M1, not built).** `--otlp-endpoint` (default `127.0.0.1:4317` when enabled) is to export the same
+  spans as OTLP traces over gRPC; off unless given.
+- **GPU (M1–M3, not built).** NVTX ranges are to be compiled into every launcher and step graph (zero
+  overhead when no profiler is attached). `--profile-kernels` is to bracket each kernel family K01–K14, per
+  layer, with CUDA events and report a µs breakdown; it disables graph replay and is a diagnostic mode, never
+  a default. As built, two tools time the launches, with a sync after each: `bench --suite kernels` (time and
+  bytes per kernel family and weight matrix) and `SPARKPLUG_KERNEL_TRACE=1` (time per kernel, on any command).

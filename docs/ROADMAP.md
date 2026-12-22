@@ -18,11 +18,11 @@ Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`, `[TOOL]`, `[EST
 M1 work items: 1–13, 15 and 17 are built and pass kernel parity on the real artifact; 14 runs on the
 device, the Q2 screen and rescore included (f39ed4a); 19 has `decode`, `prefill`, `exactness`,
 `kernels` and the kernel half of `parity` (plus `residency`); 20 is under way (K = 0 profile on
-390dc3a: K13 212.1 GB/s, K03 188.8, K06 158.7); 21 is done to the gate with 55–59 ms to spare; 16, 18 and
-22 are not started (a per-kernel trace and profile exist in place of NVTX); 23 exists as a memory class but
-token readback goes through `spk_rt_copy`; 24 is done: a step program advances up to eight slots of up to
-three rows each in one pass over the weights (M2 item 3b), and `tests/batch.rs` holds every kernel to the
-bits a slot's rows have alone.
+390dc3a: K13 212.1 GB/s, K03 188.8, K06 158.7); 21 is done to the gate with 55–59 ms to spare; 16, 18,
+22 and 25 are not started (a per-kernel trace and profile exist in place of NVTX and `--profile-kernels`); 23
+exists as a memory class but token readback goes through `spk_rt_copy`; 24 is done: a step program advances up
+to eight slots of up to three rows each in one pass over the weights (M2 item 3b), and `tests/batch.rs` holds
+every kernel to the bits a slot's rows have alone.
 
 ---
 

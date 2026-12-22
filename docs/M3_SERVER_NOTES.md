@@ -242,16 +242,21 @@ without it.
   both backends, but the CUDA path was not run here: the device suite
   (`cargo test --release -p sparkplug-cuda --features cuda`, M1_NOTES.md §2) has to be re-run on this
   branch, and the E-10 scenarios repeated on the device.
-- **Warm TTFT on the device** (ROADMAP item 4 quotes Spark A Track 1: repeat TTFT 369 → 234 ms). Not
-  measured: no GPU benchmark was run.
-- **The `/metrics` audit against the GPU build** (item 6). Seven series of §6.8 are not emitted, on
-  purpose, until something measures them: `cold_start_seconds` and `weights_bytes` (cold-start work,
-  item 8), `router_routes_total`, `router_rows_total`, `head_steps_total`, `head_screen_fallback_total`,
-  `head_audit_disagreements_total` (counters of the CUDA path). The release dashboards are not written.
-- **`/healthz` while `Starting`** answers `{"status":"starting"}` without the `stage` of §6.7: the
-  engine does not expose its cold-start stage yet (item 8).
-- **`--shutdown-grace`** is parsed but not applied: the server stops accepting and lets open responses
-  finish (axum's graceful shutdown); the deadline after which the engine cancels the rest belongs to the
-  lifecycle work under load (item 9, E-tests on GPU).
+- **The `/metrics` audit against the GPU build** (item 6). Two series of §6.8 are not emitted, on purpose,
+  until something counts them: `router_routes_total` and `router_rows_total` (counters of the CUDA path).
+  The release dashboards are not written.
+- **`/healthz` while `Starting`** answers `{"status":"starting"}` without the `stage` of §6.7. No client of
+  `sparkplug serve` sees either: it binds its port once the engine is open.
 - **SSE gap and per-step chunks on the device** (§6.3): `sse_event_gap_seconds` is fed and tested on the
   reference backend only.
+
+Done since, and once on this list:
+
+- **Warm TTFT on the device** (ROADMAP item 4 quotes Spark A Track 1: repeat TTFT 369 → 234 ms): 40.1 ms p50
+  at c1 through HTTP, on a011a9b ([M2_NOTES.md](M2_NOTES.md) §10).
+- **`--shutdown-grace`** is applied (0ea8a8d). After the first signal the active requests get that long to
+  finish and are then cancelled; connections still open 2 s later are dropped. A second signal exits at
+  once (`sparkplug-cli/src/serve.rs`, `tests/lifecycle.rs`).
+- **Five series** that were missing: `cold_start_seconds` and `weights_bytes`, which `sparkplug serve` sets
+  (0ea8a8d), and `head_steps_total`, `head_screen_fallback_total` and `head_audit_disagreements_total`,
+  which the engine counts (2e6e61a).

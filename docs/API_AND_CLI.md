@@ -12,7 +12,8 @@ One binary, `sparkplug`, with four subcommands: `serve`, `run`, `bench`, `conver
 
 ### 1.1 Configuration precedence
 
-`command-line flag` > `environment variable` > `--config FILE` (TOML) > built-in default.
+`command-line flag` > `environment variable` > built-in default. A TOML file (`--config FILE`) is
+specified to come between the last two. It is not built (§1.4).
 
 Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG` and the TOML key
 `some_flag` (under a table named after the subcommand, e.g. `[serve]`). Booleans accept `1/0`,
@@ -22,7 +23,7 @@ Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG`
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--config FILE` | none | TOML configuration file |
+| `--config FILE` | none | TOML configuration file; not built, refused with exit 2 (§1.4) |
 | `--log-level error\|warn\|info\|debug\|trace` | `info` | |
 | `--log-format text\|json` | `text` | logs go to stderr; stdout is reserved for results |
 | `--color auto\|always\|never` | `auto` | |
@@ -47,6 +48,21 @@ Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG`
 
 The first SIGINT or SIGTERM starts a graceful drain (`serve`: stop admitting, finish the active request
 within `--shutdown-grace`); the second exits immediately.
+
+### 1.4 Specified, not built
+
+The binary answers each of these flags with a usage error, exit code 2.
+
+| Flag | Command | Meant for | Today |
+|---|---|---|---|
+| `--config FILE` | all | a TOML configuration file | flags and `SPARKPLUG_*` variables |
+| `--head-margin F`, `--head-cap N` | `serve`, `run`, `bench` | margin and candidate cap of the Q2 screen | fixed at 10.0 and 512 |
+| `--allow-eager` | `serve` | starting although the default step graph cannot be captured | not needed: starting does not depend on a capture, and a shape that cannot be captured runs kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3) |
+| `--engine-cpu N` | `serve` | pinning the engine thread to a CPU | the thread is not pinned |
+| `--otlp-endpoint ADDR` | `serve` | spans as OTLP/gRPC traces | `--trace-out` writes the spans to a file |
+| `--profile-kernels` | `serve` | µs per kernel family and layer, from CUDA events | `bench --suite kernels`, or `SPARKPLUG_KERNEL_TRACE=1` on any command (§4) |
+| `-i`, `--interactive` | `run` | a multi-turn chat that reuses its slot | one prompt per call |
+| `--show-reasoning` | `run` | the reasoning, dimmed, before the answer | the text is printed as it is generated, reasoning included |
 
 ---
 
@@ -82,28 +98,24 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
 | `--precapture default\|all\|none` | `default` | which step graphs to capture at start. As built (M2): `default` and `all` capture the program of a step shape as a CUDA graph the first time the shape runs and replay it afterwards; `none` launches every step kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3). Also `SPARKPLUG_PRECAPTURE`, and on `run` and `bench` |
-| `--allow-eager` | off | start even if the default step graph cannot be captured. As built (M2): not a flag — nothing is captured at start, and a shape that cannot be captured runs kernel by kernel |
 | `--router-min-k N` | `6` | adaptive pruning: routes always kept |
 | `--router-cum-mass F` | `0.90` | adaptive pruning: mass threshold |
 | `--router-unpruned-blocks LIST` | `27` | blocks exempt from pruning (the baseline's effective setting `[STUDY §3.6]`) |
 | `--no-router-pruning` | off | keep all 10 routes everywhere |
-| `--head-margin F` | `10.0` | Q2 screen margin |
-| `--head-cap N` | `512` | Q2 screen candidate cap |
 | `--head-audit N` | `0` | re-score every N-th screened step with the full head and record disagreements; as built, a disagreeing step is also finished from the full head ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.7) |
 | `--no-head-screen` | off | always use the full INT4-g32 head |
+| `--no-draft-screen` | off | the drafter reads its whole head instead of its Q2 screen (lever L1); the drafts may differ, the emitted tokens do not |
+| `--no-dual-stream` | off | run a step's routed experts on the mixer's stream instead of a second one ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3); the tokens are the same either way |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`) |
 | `--default-top-p F` | `1.0` | |
 | `--default-min-p F` | `0.005` | |
 | `--default-reasoning-effort none\|low\|high\|max` | `high` | the tokenizer's `model_settings_builder` default `[CKPT: tekken.json]` |
 | `--reasoning-field reasoning\|reasoning_content\|both` | `reasoning` | response field name for reasoning text |
 | `--stream-granularity step\|token` | `step` | one SSE chunk per step, or one per token |
-| `--engine-cpu N` | unpinned | pin the engine thread to a CPU |
 | `--max-body-bytes SIZE` | `32MiB` | request body limit |
 | `--shutdown-grace SECS` | `30` | drain deadline |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
-| `--otlp-endpoint ADDR` | none (M1; `127.0.0.1:4317` when given without a value) | export spans as OTLP/gRPC traces |
-| `--profile-kernels` | off (M1) | CUDA-event µs breakdown per kernel family K01–K14 and layer; disables graph replay, diagnostic only |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
@@ -124,8 +136,8 @@ sparkplug serve /models/nemochonk-nano.splug --port 18001 --served-model-name sp
 sparkplug run <ARTIFACT.splug> [-p TEXT | --prompt-file FILE | (stdin)] [flags]
 ```
 
-One-shot or interactive generation in the terminal, through the same engine and the same chat template
-as the server.
+One-shot generation in the terminal, through the same engine and the same chat template as the server.
+`--interactive` and `--show-reasoning` are not built (§1.4).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -133,7 +145,6 @@ as the server.
 | `--prompt-file FILE` | | read the user message from a file |
 | `--system TEXT` | none | system prompt |
 | `--raw` | off | no chat template: `<s>` followed by the tokenised text |
-| `-i`, `--interactive` | off | multi-turn chat; each turn reuses the slot through the prefix cache |
 | `--max-tokens N` | `512` | |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed` | server defaults; seed random | sampling |
 | `--mtp-k 0\|1\|2` | `2` | |
@@ -142,6 +153,7 @@ as the server.
 | `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `mean_a`, `cache`, `itl_us`) |
 | `--stats` | off | print TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
+| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, router flags | as `serve` | |
 
@@ -165,9 +177,9 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--suite decode\|prefill\|cold-start\|kernels\|parity\|residency\|soak\|all` | required | |
+| `--suite decode\|prefill\|cold-start\|kernels\|parity\|residency\|soak\|exactness\|all` | required | |
 | `--url URL`, `--model NAME`, `--api-key KEY` | | measure an external server (suites `decode`, `prefill`, `soak`) |
-| `--prompt-file FILE` | required for `decode` unless `--prompt` | the benchmark prompt (the study's prompt is 5,633 tokens `[STUDY §4.3]`) |
+| `--prompt-file FILE` | a fixed text of 38 tokens | the benchmark prompt (the study's prompt is 5,633 tokens `[STUDY §4.3]`) |
 | `--warm-passes N` (alias `--passes`) | `5` | warm passes after the cold one |
 | `--prompt TEXT` | | inline benchmark prompt instead of `--prompt-file` |
 | `--seeds LIST` | `42,43,44,45,46` | one seed per pass |
@@ -176,11 +188,17 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--mtp-k 0\|1\|2` | `2` | |
 | `--prefill-tokens LIST` | `5960,8139` | cold prefill probe lengths, the baseline's probes `[STUDY]` |
 | `--duration SECS` | `1800` | soak length |
+| `--max-concurrency N` | `8` | requests decoded at once in the soak and in the servers `cold-start` spawns; with `--url`, the client streams of the soak |
+| `--checkpoint-budget SIZE` | `4GiB` | checkpoint budget of the soak's engine and of the servers `cold-start` spawns |
+| `--no-cold-disk` | off | `cold-start`: leave out the start after `posix_fadvise(DONTNEED)`, which evicts the artifact for everyone |
+| `--serve-arg ARG` | none | `cold-start`: one more argument for the spawned `serve`; repeatable (`--serve-arg=--warmup`) |
 | `--ref-dir DIR` | | reference logits for `parity` |
 | `--report FILE.json` | none | machine-readable results |
+| `--report-md FILE.md` | none | the same results as Markdown |
 | `--trace-out FILE.jsonl` | none | JSONL flight record of the run, as `serve` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 8 if any gate of the selected suites fails; exit 4 when the backend cannot be judged (the reference backend) |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|
@@ -190,16 +208,18 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `kernels` | (local only) each kernel family in isolation on real tensors | bytes, wall time, effective bandwidth per family and per tensor |
 | `parity` | (local only) kernel parity against the reference backend; model parity against `--ref-dir` | the metrics and verdicts of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6 |
 | `residency` | (local only) loads the artifact in every residency tier and streams the whole payload once per pass | per tier: map, populate, register, allocate and copy times, 2 MiB-mapped bytes, first-pass and best bandwidth, checksum; gate G-C0 |
+| `exactness` | (local only) 32 prompts, each at K = `--mtp-k` and at K = 0 on one engine, at temperature 0 with the full head | per prompt: the first token that differs, tok/s at both K, `mean_a`; gate G-X1 |
 | `soak` | continuous mixed traffic for `--duration` (short and long prompts, tools, stop strings, cancellations) | errors, state-invariant violations, memory growth, tok/s drift |
 
-**As built (M1).** `decode`, `kernels`, `parity` and `residency` run in-process on the CUDA backend
-(`--features cuda`); `prefill`, `cold-start`, `soak`, `all` and `--url` exit 4 or 1 until they exist
-(prefill is measured with `run --prompt-file … --max-tokens 1 --stats` meanwhile). `kernels` profiles a
-real generation with one sync per launch rather than each family in isolation: time, launches and
-weight bytes per family for prefill and decode, and per weight matrix for decode. `parity` is the
-kernel half only (the shadow backend on a short greedy generation); `--ref-dir` model parity is owed.
-`decode` judges G-D0. Setting `SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync after
-every kernel launch and print time per kernel at exit (a debugging aid; it slows the run).
+**As built.** Every suite exists. `kernels`, `parity` and `residency` need a build with `--features cuda`
+and exit 4 without it. `all` runs `decode` (at `--temperature`, then at 0.6), `prefill`, `cold-start`
+(not with `--url`) and `soak`; the other suites are run on their own. `kernels` profiles a real
+generation with one sync per launch rather than each family in isolation: time, launches and weight
+bytes per family for prefill and decode, and per weight matrix for decode. `parity` is the kernel half
+only (the shadow backend on a short greedy generation); `--ref-dir` model parity is owed. `decode` judges
+G-D0 (K = 0, temperature 0), G-D1 (K = 2, temperature 0) or G-D2 (K = 2, temperature 0.6). Setting
+`SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync after every kernel launch and print
+time per kernel at exit (a debugging aid; it slows the run).
 
 Every `bench` header and report carries the **mode tag** — `lossless_k0` (K = 0, exact head, default
 router), `speculative` (MTP K > 0, distribution-preserving) or `lossy` (a router or head setting more
@@ -237,12 +257,14 @@ Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
 | `-o`, `--output FILE.splug` | required | must end in `.splug` |
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
+| `--shortlist-rows N` | 44,800 for NemoChonk-Nano | with `--dry-run` and without `--shortlist`: plan for a shortlist of N rows |
 | `--reproducible` | off | deterministic `uuid` and zero timestamp |
 | `--no-verify` | off | skip the verification pass after writing |
 | `--no-q2-screen` | off | omit the Q2 screen (the engine then always uses the full head) |
 | `--force` | off | overwrite an existing output |
 | `--verify FILE.splug` | | verify an existing artifact (all checksums, padding, tokenizer table, sampled dequantisation where sources are given); exit 0 or 8 |
 | `--inspect FILE.splug` | | print header, sections, tensors, provenance |
+| `--json` | off | JSON output of `--inspect` and `--dry-run` |
 
 ```
 sparkplug convert --from-safetensors ~/hf/nemochonk-nano \

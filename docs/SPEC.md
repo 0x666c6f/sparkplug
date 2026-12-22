@@ -521,6 +521,7 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
     MTP per position, `mean_a`), sub-millisecond histograms, Prometheus `/metrics`, a JSONL flight
     recorder (`--trace-out`), OTLP export (M1), NVTX and `--profile-kernels` (M1–M3). Every number
     carries a mode tag — `lossless_k0`, `speculative`, `lossy` ([ADR-007](ADRs/ADR-007-telemetry.md)).
+    OTLP, NVTX and `--profile-kernels` are not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
 
 **Surface**
 
