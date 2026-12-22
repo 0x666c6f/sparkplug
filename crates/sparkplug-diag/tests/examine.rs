@@ -327,6 +327,12 @@ fn a_report_is_for_a_person_and_for_a_program() {
     assert_eq!((empty.state, empty.steps.len(), empty.findings.len()), (None, 0, 0));
 }
 
+/// How many seconds this thread has been computing. A clock would say more while the machine is busy.
+fn computed_s() -> u64 {
+    let ns = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    ns.split(' ').next().unwrap().parse::<u64>().unwrap() / 1_000_000_000
+}
+
 /// As many requests and silences as a file may have, made to keep the reader busy.
 #[test]
 fn a_long_trace_is_read_in_a_moment() {
@@ -337,9 +343,9 @@ fn a_long_trace_is_read_in_a_moment() {
         text += &line(400_000 * SECOND - i, i);
     }
     let bundle = read(&common::packed(&[Part { path: part::TRACE, bytes: text.into() }])[..]).unwrap();
-    let begin = std::time::Instant::now();
+    let begin = computed_s();
     assert_eq!(examine(&bundle).iter().map(|f| f.kind.as_str()).collect::<Vec<_>>(), ["engine_stuck"]);
-    assert!(begin.elapsed().as_secs() < 10, "{:?}", begin.elapsed());
+    assert!(computed_s() - begin < 10, "{} s", computed_s() - begin);
 }
 
 /// Files that say nonsense, but whose sums are right.
