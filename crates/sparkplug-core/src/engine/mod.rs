@@ -40,6 +40,7 @@ pub use step::control_bytes;
 
 use crate::arch::ModelArch;
 use crate::backend::{Backend, SPK_FULL_K_ENTRIES};
+use crate::cpu_affinity::{pin_current_thread, CpuSet};
 use crate::error::{EngineError, Rejected};
 use crate::ids::{ArchId, RecipeId, RequestId};
 use crate::profile::{ProfileError, ProfileEvidence, ProfileResolution, RuntimeProfile};
@@ -82,6 +83,7 @@ impl RouterConfig {
 pub struct HeadConfig {
     pub margin: f32,
     pub cap: u32,
+    /// Check every N-th screened step against the full head. Zero disables auditing.
     pub audit_every: u32,
     pub screen: bool,
     /// The drafter reads its head through a Q2 screen too (lever L1), with the same margin and
@@ -91,7 +93,7 @@ pub struct HeadConfig {
 
 impl Default for HeadConfig {
     fn default() -> Self {
-        HeadConfig { margin: 10.0, cap: 512, audit_every: 0, screen: true, draft_screen: true }
+        HeadConfig { margin: 10.0, cap: 512, audit_every: 128, screen: true, draft_screen: true }
     }
 }
 
@@ -165,6 +167,9 @@ pub struct EngineConfig {
     /// routed experts beside the mixer, on the backend's second stream. The tokens are the same
     /// either way.
     pub dual_stream: bool,
+    /// The CPUs the engine thread runs on (`--cpu-affinity`). `None` leaves it those of the thread that
+    /// opens the engine. The tokens are the same either way.
+    pub engine_cpus: Option<CpuSet>,
 }
 
 impl EngineConfig {
@@ -196,6 +201,7 @@ impl Default for EngineConfig {
             runtime_profile: RuntimeProfile::Auto,
             packed_scales: false,
             dual_stream: true,
+            engine_cpus: None,
         }
     }
 }
@@ -294,6 +300,8 @@ pub(crate) struct Shared {
     pub tel: Arc<Telemetry>,
     /// The mode of a request that has not run a step.
     pub unrun: Mode,
+    /// What came of [`Shared::pin`].
+    pinned: OnceLock<std::io::Result<()>>,
 }
 
 impl Shared {
@@ -310,6 +318,13 @@ impl Shared {
             stopping: AtomicBool::new(false),
             tel: Arc::new(tel),
             unrun: Mode::of(0, lossy),
+            pinned: OnceLock::new(),
+        }
+    }
+    /// Gives the calling thread, which is the engine's, the CPUs meant for it, if there are any.
+    fn pin(&self, cpus: Option<&CpuSet>) {
+        if let Some(cpus) = cpus {
+            let _ = self.pinned.set(pin_current_thread(cpus));
         }
     }
     pub fn health(&self) -> Health {
@@ -427,7 +442,12 @@ impl Engine {
         let c = cfg.clone();
         let thread = std::thread::Builder::new()
             .name("sparkplug-engine".into())
-            .spawn(move || step::engine_thread(c, parts, runtime_profile.resolved, drafter, sh, ready_tx))
+            .spawn(move || {
+                // First of all: it begins with the CPUs of the thread that opens the engine, and in a server
+                // those are for everybody else.
+                sh.pin(c.engine_cpus.as_ref());
+                step::engine_thread(c, parts, runtime_profile.resolved, drafter, sh, ready_tx)
+            })
             .map_err(|e| EngineError::Config(format!("cannot spawn the engine thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Engine { shared, info, cfg, thread: Mutex::new(Some(thread)) }),
@@ -523,6 +543,12 @@ impl Engine {
         &self.cfg
     }
 
+    /// Whether the engine thread runs on [`EngineConfig::engine_cpus`], or why the system would not have
+    /// it there: then it runs where it would without them. `None` if it was given none.
+    pub fn pinned(&self) -> Option<&std::io::Result<()>> {
+        self.shared.pinned.get()
+    }
+
     pub fn health(&self) -> Health {
         self.shared.health()
     }
@@ -602,6 +628,13 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use crate::telemetry::PanicSite;
+
+    #[test]
+    fn default_head_screen_is_audited() {
+        let head = EngineConfig::default().head;
+        assert!(head.screen);
+        assert_eq!(head.audit_every, 128);
+    }
 
     #[test]
     fn defaults_are_lossless_multi_slot_with_telemetry_on() {
@@ -698,6 +731,32 @@ mod tests {
         sh.stat(|s| s.failed += 1);
         sh.transition(RequestId(7), RequestState::Queued);
         assert_eq!((locked(&sh.stats).failed, locked(&sh.log).of(RequestId(7)).len(), *locked(&sh.deadline)), (1, 1, None));
+    }
+
+    /// `--cpu-affinity`: whoever opens the engine may have left it a mask that is not for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cpu_affinity_of_the_engine_thread_is_its_own() {
+        use crate::cpu_affinity::allowed;
+        let ours = allowed().unwrap();
+        let of = |cpu: u32| cpu.to_string().parse::<CpuSet>().unwrap();
+        let (opener, engine) = (of(ours.iter().next().unwrap()), of(ours.iter().last().unwrap()));
+        // What the thread has when it begins, and what it is left with.
+        let run = |cpus: Option<CpuSet>| {
+            let (sh, opener) = (shared(), opener.clone());
+            let opened = std::thread::spawn(move || {
+                pin_current_thread(&opener).unwrap();
+                let theirs = sh.clone();
+                let had_and_has = move || (allowed().unwrap(), (theirs.pin(cpus.as_ref()), allowed().unwrap()).1);
+                (std::thread::spawn(had_and_has).join().unwrap(), sh)
+            });
+            let ((had, has), sh) = opened.join().unwrap();
+            (had, has, sh.pinned.get().map(|r| r.as_ref().map_err(|e| e.kind()).copied()))
+        };
+        assert_eq!(EngineConfig::default().engine_cpus, None);
+        assert_eq!(run(None), (opener.clone(), opener.clone(), None));
+        assert_eq!(run(Some(engine.clone())), (opener.clone(), engine, Some(Ok(()))));
+        assert_eq!(run(Some(of(1023))), (opener.clone(), opener.clone(), Some(Err(std::io::ErrorKind::InvalidInput))), "it runs all the same");
     }
 
     #[test]

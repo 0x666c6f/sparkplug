@@ -195,15 +195,11 @@ fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
     let (arch, recipe, payload) = (art.arch().name(), art.recipe().name(), art.payload_span());
     let checked = if a.verify_payload { ", every checksum right" } else { "" };
     let detail = format!("{shown}: {arch}, {recipe}, {} of weights{checked}", size(payload));
-    let unfused = model::unfused_drafter(art).filter(|_| m.arch.spec().max_k > 0);
-    let check = match unfused {
-        None => Check::new("artifact", Status::Ok, detail),
-        Some(what) => {
-            Check::new("artifact", Status::Warn, format!("{detail}; {what}")).advise("serve it as it is, or convert the checkpoint without the 3-tap drafter")
-        }
-    };
+    let three_tap = art.tensors.iter().any(|t| t.role() == Some(sparkplug_core::weights::TensorRole::MtpTaps));
+    let detail = if three_tap { format!("{detail}, 3-tap EAGLE-3 drafter") } else { detail };
+    let check = Check::new("artifact", Status::Ok, detail);
     let uuid = sparkplug_format::checksum::hex(&art.header.uuid);
-    let data = json!({"path": path, "arch": arch, "recipe": recipe, "uuid": uuid, "weights_bytes": payload, "unfused_drafter": unfused.is_some()});
+    let data = json!({"path": path, "arch": arch, "recipe": recipe, "uuid": uuid, "weights_bytes": payload, "unfused_drafter": false, "three_tap": three_tap});
     (check.data(data), Some(m))
 }
 

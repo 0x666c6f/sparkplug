@@ -9,9 +9,10 @@ use common::slots::{Options, Slots};
 use common::*;
 use sparkplug_core::backend::{KernelCall, SPK_DSA_APPEND};
 use sparkplug_core::engine::{emitted_tokens, GenerateRequest};
-use sparkplug_core::ids::TokenId;
+use sparkplug_core::ids::{RecipeId, TokenId};
+use sparkplug_core::weights::TensorFormat;
 use sparkplug_core::StatePool;
-use sparkplug_format::fixture::dense::Variant;
+use sparkplug_format::fixture::{self, dense::Variant, parts::Parts, wide};
 use sparkplug_format::MemStore;
 use sparkplug_models::model_from_store;
 
@@ -67,6 +68,23 @@ fn two_restored_dense_tails_and_a_cold_prompt_use_their_own_rope_positions() {
 
 #[test]
 fn hybrid_shares_the_trunk_and_keeps_each_checkpoint_and_mtp_successor() {
+    compare_hybrid(None, [2, 0, 2, 2], &[72, 67, 80]);
+}
+
+/// The drafter of an EAGLE-3 graft fuses three taps of each row. Its two runs begin inside the pack, each
+/// behind a prompt without drafts, and read the taps of their own rows there.
+#[test]
+fn each_packed_run_of_a_three_tap_drafter_fuses_its_own_rows() {
+    let mut params: serde_json::Value = serde_json::from_str(&fixture::params_json()).unwrap();
+    (params["hybrid_layer_pattern"], params["n_layers"]) = ("M-M*E".into(), 5.into());
+    let base = wide::artifact(&params, RecipeId::W25_INT4_MXFP8, 7).unwrap();
+    let graft = Parts::of(&base).unwrap().with_three_taps(TensorFormat::Int4G32T16, [0, 1, 2]);
+    compare_hybrid(Some(graft.seal().unwrap()), [0, 2, 2, 0], &[65, 80]);
+}
+
+/// Four prompts with these K in one pass, against each by itself. `mtp` are the rows of the drafter's segments.
+fn compare_hybrid(artifact: Option<Vec<u8>>, ks: [u8; 4], mtp: &[u32]) {
+    let options = || RigOptions { artifact: artifact.clone(), ..Default::default() };
     let on = Arc::new(AtomicBool::new(true));
     let script = DraftScript::default();
     let mut watch = script.hook();
@@ -83,7 +101,7 @@ fn hybrid_shares_the_trunk_and_keeps_each_checkpoint_and_mtp_successor() {
             _ => {}
         }
     });
-    let r = rig_with(RigOptions { slots: 5, step_batch: 1, pause_on: Some(armed(&on, decode_start())), after: Some(after), ..Default::default() });
+    let r = rig_with(RigOptions { slots: 5, step_batch: 1, pause_on: Some(armed(&on, decode_start())), after: Some(after), ..options() });
     let stream = r.engine.submit(fixed(&[3], 8)).unwrap();
     r.gate.wait_paused();
     let requests: Vec<_> = [73, 66, 81, 68]
@@ -91,7 +109,7 @@ fn hybrid_shares_the_trunk_and_keeps_each_checkpoint_and_mtp_successor() {
         .enumerate()
         .map(|(i, n)| {
             let mut q = fixed(&prompt(i, n), 4);
-            q.k = Some(if i == 1 { 0 } else { 2 });
+            q.k = Some(ks[i]);
             q
         })
         .collect();
@@ -101,7 +119,7 @@ fn hybrid_shares_the_trunk_and_keeps_each_checkpoint_and_mtp_successor() {
     stream.collect_blocking();
     for (q, g) in requests.iter().zip(running) {
         let got = emitted_tokens(&g.collect_blocking());
-        let (single, own) = scripted_rig(0, RigOptions::default());
+        let (single, own) = scripted_rig(0, options());
         assert_eq!(got, emitted_tokens(&single.run(q.clone())));
         let slot = (0..5).find(|&s| r.pool.history(s).starts_with(&q.prompt)).unwrap();
         assert_eq!(r.pool.history(slot), single.pool.history(0));
@@ -120,7 +138,7 @@ fn hybrid_shares_the_trunk_and_keeps_each_checkpoint_and_mtp_successor() {
     assert_eq!(rows("trunk"), [284]);
     assert_eq!(rows("experts"), [284]);
     assert_eq!(rows("kv"), [72, 65, 67, 80]);
-    assert_eq!(rows("mtp"), [72, 67, 80]);
+    assert_eq!(rows("mtp"), mtp);
 }
 
 #[test]

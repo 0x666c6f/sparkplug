@@ -16,6 +16,7 @@ use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{
     Backend, Dev, ExpertRing, KernelCall, SpkEmbedGatherArgs, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_HEAD_FULL, SPK_SV_VERIFY,
 };
+use sparkplug_core::cpu_affinity::CpuSet;
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Constraint, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig,
     HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy, Precapture, Predicted, Proposal, RouterConfig, Timings, Usage, MAX_PROPOSALS,
@@ -64,6 +65,8 @@ pub struct RigOptions {
     pub recipe: RecipeId,
     /// The tiny dense artifact of this variant instead of the hybrid fixture of `recipe`.
     pub dense: Option<Variant>,
+    /// These bytes instead of either.
+    pub artifact: Option<Vec<u8>>,
     /// Not-a-number in the artifact's final norm: no pass computes a finite logit.
     pub nan_norm: bool,
     /// `EngineConfig::runtime_profile` (default `auto`).
@@ -123,6 +126,8 @@ pub struct RigOptions {
     pub program_rows: Option<u32>,
     /// `EngineConfig::expert_ring`, on a backend whose K07 has this ring.
     pub expert_ring: Option<ExpertRing>,
+    /// `EngineConfig::engine_cpus`.
+    pub engine_cpus: Option<CpuSet>,
 }
 
 impl Default for RigOptions {
@@ -130,6 +135,7 @@ impl Default for RigOptions {
         RigOptions {
             recipe: RecipeId::W25_INT4_MXFP8,
             dense: None,
+            artifact: None,
             nan_norm: false,
             runtime_profile: RuntimeProfile::Auto,
             max_prefill_rows: 8_192,
@@ -164,6 +170,7 @@ impl Default for RigOptions {
             window_rows: None,
             program_rows: None,
             expert_ring: None,
+            engine_cpus: None,
         }
     }
 }
@@ -184,9 +191,10 @@ pub fn rig() -> Rig {
 }
 
 pub fn rig_with(o: RigOptions) -> Rig {
-    let mut bytes = match o.dense {
-        Some(v) => dense_artifact(v),
-        None => artifact(o.recipe).to_vec(),
+    let mut bytes = match (o.artifact, o.dense) {
+        (Some(bytes), _) => bytes,
+        (None, Some(v)) => dense_artifact(v),
+        (None, None) => artifact(o.recipe).to_vec(),
     };
     if o.nan_norm {
         let at = MemStore::from_bytes(&bytes).unwrap().tensor(TensorRole::FinalNorm, None).unwrap().desc.offset as usize;
@@ -251,6 +259,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         runtime_profile: o.runtime_profile,
         expert_ring: o.expert_ring.is_some(),
         dual_stream: o.dual_stream,
+        engine_cpus: o.engine_cpus,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {

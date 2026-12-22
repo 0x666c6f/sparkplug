@@ -39,7 +39,7 @@ use super::prefill::Turns;
 use super::window::Drafting;
 use super::*;
 use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PackedScales, ProgramOutputs, ScratchMap, StepPart, StepShape, WindowLimits};
-use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
+use crate::backend::{Backend, GraphCapture, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
 use crate::profile::ResolvedProfile;
 use crate::sampler::{verify_commit, Sampler, SamplerSite};
@@ -647,15 +647,9 @@ impl Runner {
     /// backend, a profiling or an interposed one), or the capture failed. An error of the program
     /// itself is found again, and reported, when the shape then runs launch by launch.
     fn capture(&mut self, shape: StepShape) -> Option<GraphId> {
-        if self.backend.begin_graph().is_err() {
-            return None;
-        }
-        let emitted = self.bound.emit_step(shape, self.backend.as_mut());
-        let ended = self.backend.end_graph();
-        match (emitted, ended) {
-            (Ok(()), Ok(g)) => Some(g),
-            _ => None,
-        }
+        let mut capture = GraphCapture::begin(self.backend.as_mut()).ok()?;
+        self.bound.emit_step(shape, capture.backend()).ok()?;
+        capture.end().ok()
     }
 
     fn write_ctls<'a>(&mut self, ctls: impl Iterator<Item = &'a SpkStepCtl>) -> Result<(), EngineError> {
@@ -924,7 +918,7 @@ impl Runner {
         let mut head = HeadMode::Full;
         if plan.class.screened {
             let every = self.cfg.head.audit_every;
-            self.since_audit += 1;
+            self.since_audit = self.since_audit.saturating_add(1);
             head = if every > 0 && self.since_audit >= every { HeadMode::Audit } else { HeadMode::Screen };
         }
         let shape = StepShape { entries: run.len() as u8, k: plan.k, head, part: StepPart::Whole, drafter: plan.drafter };

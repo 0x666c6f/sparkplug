@@ -260,13 +260,26 @@ fn q5_the_audit_finds_and_repairs_a_lossy_screen() {
     }
 }
 
+#[test]
+fn periodic_audit_repairs_sampled_misses() {
+    let r = screened(RecipeId::W25_INT4_MXFP8, screen(0.0, 512, 2));
+    let prompt = long_prompt(&r, 40);
+    r.run(fixed(&prompt, 200));
+    let tel = r.engine.telemetry();
+    let (audits, misses) = tel.head_audits();
+    assert_eq!(audits, 100);
+    assert!(misses > 0);
+    assert_eq!(tel.head_fallbacks(HeadFallback::Audit), misses);
+    assert_eq!(tel.head_steps(false), misses);
+}
+
 /// Q-6: `audit_every = N` audits every N-th screened step, whatever request it belongs to.
 #[test]
 fn q6_the_audit_runs_every_nth_screened_step() {
     let full = rig();
     let prompt = long_prompt(&full, 40);
     let want = emitted_tokens(&full.run(fixed(&prompt, 100)));
-    for (every, audits) in [(4, 50), (7, 28), (1000, 0)] {
+    for (every, audits) in [(HeadConfig::default().audit_every, 1), (4, 50), (7, 28), (1000, 0)] {
         let r = screened(RecipeId::W25_INT4_MXFP8, HeadConfig { audit_every: every, ..Default::default() });
         // Two requests of 100 screened steps each: the count runs across them.
         assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 100))), want);

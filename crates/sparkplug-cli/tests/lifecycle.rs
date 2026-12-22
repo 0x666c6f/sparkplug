@@ -14,6 +14,8 @@ use common::{
     stdout, Server,
 };
 use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
+use sparkplug_core::cpu_affinity::{allowed, CpuSet, Topology, SYSFS};
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
@@ -489,6 +491,54 @@ fn the_start_up_switches_each_do_what_they_say() {
     let o = run(&["serve", s(&fixture().artifact), "--port", port, "--max-context", "1024", "--checkpoint-budget", "64MiB", "--log-level", "info"]);
     assert_eq!(code(&o), 6, "{}", stderr(&o));
     assert!(stderr(&o).contains("bind 127.0.0.1:") && !stderr(&o).contains("artifact loaded"), "{}", stderr(&o));
+}
+
+/// The threads of a process by their names, of which the system keeps 15 letters, each with the CPUs it may
+/// run on.
+#[cfg(target_os = "linux")]
+fn threads(srv: &Server) -> Vec<(String, CpuSet)> {
+    let tasks = std::fs::read_dir(format!("/proc/{}/task", srv.child.id())).unwrap();
+    // One that has ended since it was listed is none.
+    let of = |task: std::io::Result<std::fs::DirEntry>| std::fs::read_to_string(task.ok()?.path().join("status")).ok();
+    let field = |status: &str, name: &str| status.lines().find_map(|l| l.strip_prefix(name)).unwrap().trim().to_string();
+    tasks.filter_map(of).map(|status| (field(&status, "Name:"), field(&status, "Cpus_allowed_list:").parse().unwrap())).collect()
+}
+
+/// `--cpu-affinity`, as the system has it in its books: the engine thread on its own CPUs, all others on
+/// theirs, whoever made them and whenever.
+#[cfg(target_os = "linux")]
+#[test]
+fn cpu_affinity_tells_the_engine_thread_from_all_others() {
+    let ours = allowed().unwrap();
+    let one: CpuSet = ours.iter().last().unwrap().to_string().parse().unwrap();
+    let runs = |engine: &CpuSet, rest: &CpuSet| format!("the engine thread runs on CPUs {engine}, everything else on {rest}");
+    // What there is to have depends on the machine; that a GB10 gives 15-19 and 5-9 is tested where the
+    // topology is.
+    let (auto, came_of_it) = match Topology::read(Path::new(SYSFS)).place(Some(&ours)) {
+        Ok(p) => (runs(&p.engine, &p.rest), (p.engine, p.rest)),
+        Err(why) => (format!("{why}, so the threads run where the system puts them"), (ours.clone(), ours.clone())),
+    };
+    let some = format!("{one},1023");
+    let mut answers = vec![];
+    // The flag, what the log says of it, and the CPUs of the engine thread and of all others.
+    for (flag, says, (engine, rest)) in [
+        (&[][..], None, (ours.clone(), ours.clone())),
+        (&["--cpu-affinity", "auto"], Some(auto), came_of_it),
+        (&["--cpu-affinity", &some], Some(runs(&one, &one)), (one.clone(), one.clone())),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = Server::start(&[&["--ssd-cache", s(dir.path())], flag].concat());
+        answers.push(chat(&srv, "hello").0);
+        let said: Vec<&String> = srv.log.iter().filter(|l| l.contains("--cpu-affinity")).collect();
+        assert!(said.len() == says.iter().len() && says.iter().all(|says| said[0].ends_with(&format!("{}: {says}", flag.join(" ")))), "{says:?}: {said:?}");
+        let threads = threads(&srv);
+        let has = |name: &str| threads.iter().any(|(n, _)| n.starts_with(name));
+        assert!(has("sparkplug-engin") && has("tokio-r") && has("spk-ssd-writer"), "{threads:?}");
+        for (name, cpus) in &threads {
+            assert_eq!(cpus, if name == "sparkplug-engin" { &engine } else { &rest }, "{flag:?}: {name} of {threads:?}");
+        }
+    }
+    assert!(answers.iter().all(|a| *a == answers[0]), "the same tokens wherever they are made: {answers:?}");
 }
 
 #[test]

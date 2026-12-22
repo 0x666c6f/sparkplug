@@ -19,7 +19,7 @@ use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
 use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
-use sparkplug_core::layouts::q2_gather_rows;
+use sparkplug_core::layouts::{int4_stride, mxfp8_stride, q2_gather_rows};
 use sparkplug_core::numerics::{bf16_slice_to_f32, sigmoid};
 use sparkplug_core::reference::k13::{DRAFT_SCREEN_BLOCKS, DRAFT_SCREEN_CAP, DRAFT_SCREEN_MAX_D, DRAFT_SCREEN_MAX_VOCAB};
 use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
@@ -78,6 +78,63 @@ pub struct MtpPlan {
     pub kv_layer: u32,
     /// Rows of the draft head.
     pub shortlist: u32,
+}
+
+/// The first two HF layer outputs are the next blocks' mixer reads. The
+/// third is always the final readout. A graft can choose custom layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TapPlan {
+    mixer_blocks: [usize; 2],
+    format: TensorFormat,
+}
+
+impl TapPlan {
+    fn load(store: &dyn WeightStore, layer: u16, d: u32) -> Result<Option<Self>, ArchError> {
+        use TensorRole::{MtpFc3Tap, MtpTaps};
+        let mut found = [false; 2];
+        for t in store.tensors() {
+            let i = match t.role() {
+                Some(MtpFc3Tap) => 0,
+                Some(MtpTaps) => 1,
+                _ => continue,
+            };
+            if t.layer != layer || found[i] {
+                return Err(ArchError::BadShape(format!("{}: expected one {:?} at MTP layer {layer}", t.name, t.role())));
+            }
+            found[i] = true;
+        }
+        match found {
+            [false, false] => return Ok(None),
+            [true, true] => (),
+            _ => return Err(ArchError::MissingTensor(format!("MtpFc3Tap and MtpTaps must occur together at layer {layer}"))),
+        }
+        let taps = store.tensor(MtpTaps, Some(layer))?;
+        if taps.desc.format() != Some(TensorFormat::RawU32) || taps.desc.dims() != [3] || taps.host.len() != 12 {
+            return Err(ArchError::BadShape("MtpTaps must be RAW_U32 [3]".into()));
+        }
+        let [a, b, last] = [0, 4, 8].map(|i| u32::from_le_bytes(taps.host[i..i + 4].try_into().unwrap()));
+        if !(a < b && b < last && last == u32::from(layer) - 1) {
+            return Err(ArchError::BadShape(format!("MtpTaps [{a}, {b}, {last}]: expected two increasing layers followed by final layer {}", layer - 1)));
+        }
+        let fc = store.tensor(MtpFc3Tap, Some(layer))?.desc;
+        let k = d.checked_mul(3).filter(|&k| k > 0).ok_or_else(|| ArchError::BadShape(format!("MtpFc3Tap: invalid hidden width {d}")))?;
+        let format = fc.format().ok_or_else(|| ArchError::BadShape(format!("MtpFc3Tap: unknown format {}", fc.format)))?;
+        let bytes = match format {
+            TensorFormat::RawBf16 => 2 * u64::from(d) * u64::from(k),
+            TensorFormat::Int4G32T16 | TensorFormat::Mxfp8T16 if d % 32 == 0 => {
+                let stride = if format == TensorFormat::Int4G32T16 { int4_stride(k.into()) } else { mxfp8_stride(k.into()) };
+                if fc.stride_bytes != stride || fc.tile_rows != 16 || fc.group != 32 {
+                    return Err(ArchError::BadShape("MtpFc3Tap: invalid tile layout".into()));
+                }
+                u64::from(d / 16) * stride
+            }
+            _ => return Err(ArchError::BadShape("MtpFc3Tap requires RAW_BF16, INT4G32_T16 or MXFP8_T16".into())),
+        };
+        if fc.dims() != [d, k] || fc.bytes != bytes {
+            return Err(ArchError::BadShape(format!("MtpFc3Tap: expected [{d}, {k}], {bytes} bytes")));
+        }
+        Ok(Some(Self { mixer_blocks: [a as usize + 1, b as usize + 1], format }))
+    }
 }
 
 /// Dimensions of the hybrid, from `params.json`.
@@ -215,6 +272,7 @@ pub struct HybridArch {
     pub routing: Routing,
     /// The drafter, when the artifact carries all of it.
     pub mtp: Option<MtpPlan>,
+    taps: Option<TapPlan>,
     /// The artifact carries the Q2 screen of the LM head.
     pub screen: bool,
     /// The trunk's experts are W25.
@@ -239,6 +297,7 @@ impl HybridArch {
         // The drafter's tensors carry the layer value after the last block. Without a KV layer left
         // for it, the model runs at K = 0 too.
         let ml = blocks.len() as u16;
+        let taps = TapPlan::load(store, ml, dims.d_model)?;
         let drafts = [TensorRole::MtpDraftHead, TensorRole::MtpShortlistIds].into_iter().find_map(|r| store.tensor(r, Some(ml)).ok());
         let mtp = drafts.filter(|_| dsa < 16).map(|t| MtpPlan { layer: ml, kv_layer: dsa, shortlist: t.desc.shape[0] });
         let screen = [TensorRole::HeadQ2Codes, TensorRole::HeadQ2Params].into_iter().any(|r| store.tensor(r, None).is_ok());
@@ -259,7 +318,7 @@ impl HybridArch {
         };
         let moe = blocks.iter().find(|b| b.ffn == FfnKind::Moe).and_then(|b| store.tensor(TensorRole::MoeExperts, Some(b.index)).ok());
         let w25 = moe.is_some_and(|t| t.desc.format() == Some(TensorFormat::W25Q2));
-        let arch = HybridArch { id, spec, dims, blocks, routing, mtp, screen, w25, window };
+        let arch = HybridArch { id, spec, dims, blocks, routing, mtp, taps, screen, w25, window };
         check_tensors(&arch, store)?;
         Ok(arch)
     }
@@ -401,6 +460,11 @@ impl ModelArch for HybridArch {
             out.push(req(R::MtpDraftHead, l, Int4G32T16, &[m.shortlist, d.d_model]));
             out.push(req(R::MtpShortlistIds, l, RawU32, &[m.shortlist]));
         }
+        if let Some(taps) = self.taps {
+            let l = Some(self.spec.n_blocks);
+            out.push(req(R::MtpTaps, l, RawU32, &[3]));
+            out.push(req(R::MtpFc3Tap, l, taps.format, &[d.d_model, 3 * d.d_model]));
+        }
         if self.screen {
             let (tiles, groups) = (d.vocab / 16, d.d_model / 64);
             out.push(req(R::HeadQ2Codes, None, Q2G64Codes, &[tiles, groups, 64]));
@@ -501,6 +565,10 @@ impl ModelArch for HybridArch {
                 add("mtp_cand_ids", e * DRAFT_SCREEN_CAP as u64 * 4);
                 add("mtp_cand_logits", e * DRAFT_SCREEN_CAP as u64 * F32);
             }
+            if self.taps.is_some() {
+                add("mtp_hcat", m * 3 * dm * BF16);
+                add("mtp_fused", m * dm * BF16);
+            }
         }
         ScratchPlan { buffers: b }
     }
@@ -522,6 +590,9 @@ impl ModelArch for HybridArch {
             return Err(ArchError::Unsupported(format!("binding recipe {} to an artifact of recipe {}", recipe.name(), weights.recipe().name())));
         }
         check_tensors(self, weights)?;
+        if TapPlan::load(weights, self.spec.n_blocks, self.dims.d_model)? != self.taps {
+            return Err(ArchError::BadShape("MtpTaps changed between opening and binding".into()));
+        }
         let get = |role: TensorRole, layer: Option<u16>| -> Result<TensorView<'_>, ArchError> {
             weights.tensor(role, layer).map_err(|e| ArchError::MissingTensor(format!("{role:?} layer {layer:?}: {e}")))
         };
@@ -613,6 +684,10 @@ impl ModelArch for HybridArch {
                 let norms = addr(TensorRole::MtpNorms, l)?;
                 let [norm_e, norm_h, attn_norm, ffn_norm, shortcut_norm, out_norm] = [0, 1, 2, 3, 4, 5].map(|i| norms + i * d as u64 * BF16);
                 Some(Box::new(MtpW {
+                    fusion: match self.taps {
+                        Some(plan) => Some(Fusion { plan, fc: w(TensorRole::MtpFc3Tap, l)?, hcat: scratch.get("mtp_hcat")?, fused: scratch.get("mtp_fused")? }),
+                        None => None,
+                    },
                     kv_layer: plan.kv_layer,
                     norm_e,
                     norm_h,
@@ -790,8 +865,38 @@ struct BoundBlock {
     ffn: FfnW,
 }
 
+struct Fusion {
+    plan: TapPlan,
+    fc: SpkWeight,
+    hcat: Dev,
+    fused: Dev,
+}
+
+impl Fusion {
+    /// The rows of `hcat` from row `first` of the trunk's pass on: three taps side by side.
+    fn hcat_from(&self, first: u32) -> Dev {
+        self.hcat + bf16_rows(first, self.fc.k)
+    }
+
+    /// Tap `slot` of `rows` rows of the trunk's pass from row `first` on, whose vectors are at `input`.
+    fn capture(&self, sink: &mut dyn Backend, first: u32, rows: u32, slot: u32, input: Dev, eps: f32) -> Result<(), ArchError> {
+        let d = self.fc.n;
+        sink.launch(&KernelCall::ResidNorm(&SpkResidNormArgs {
+            ops: SPK_RN_TAP,
+            plain_in: input,
+            out_a: self.hcat_from(first) + bf16_rows(slot, d),
+            rows,
+            d_model: d,
+            eps,
+            ..Default::default()
+        }))?;
+        Ok(())
+    }
+}
+
 /// The drafter's weights. Its norms are plain RMSNorm weights (no wide residual, no gains).
 struct MtpW {
+    fusion: Option<Fusion>,
     kv_layer: u32,
     /// Of the paired token's embedding and of the hidden vector, before `eagle`.
     norm_e: Dev,
@@ -904,6 +1009,7 @@ enum Epi {
     None,
     ClampedRelu2,
     Add(Dev),
+    AddRounded(Dev),
     Wht64Half(u64),
     Half,
     F32,
@@ -1024,6 +1130,7 @@ impl BoundHybrid {
         let (epilogue, add, mask) = match epi {
             Epi::None => (SPK_EPI_NONE, 0, 0),
             Epi::ClampedRelu2 => (SPK_EPI_CLAMPED_RELU2_BF16, 0, 0),
+            Epi::AddRounded(add) => (SPK_EPI_ADD_ROUNDED_BF16, add, 0),
             Epi::Add(add) => (SPK_EPI_ADD_BF16, add, 0),
             Epi::Wht64Half(mask) => (SPK_EPI_WHT64_HALF, 0, mask),
             Epi::Half => (SPK_EPI_HALF, 0, 0),
@@ -1146,7 +1253,7 @@ impl BoundHybrid {
     }
 
     /// The trunk over `pass.rows()` rows, ending with the final readout in `fin`.
-    fn trunk(&self, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
+    fn trunk(&self, pass: Pass, track_mtp: bool, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
         let rows = pass.rows();
         let embed = SpkEmbedGatherArgs {
@@ -1162,12 +1269,19 @@ impl BoundHybrid {
         };
         sink.launch(&KernelCall::EmbedGather(&embed))?;
         let mut pending: Option<Update> = None;
-        for blk in &self.blocks {
+        let fusion = self.mtp.as_ref().filter(|_| track_mtp).and_then(|m| m.fusion.as_ref());
+        for (index, blk) in self.blocks.iter().enumerate() {
             let shortcut = match &blk.ffn {
                 FfnW::Moe(m) => Some((m.shortcut_read, m.shortcut_norm, b.xb)),
                 _ => None,
             };
             self.resid(sink, rows, pending.take(), (blk.mixer_gains.read, blk.mixer_norm, b.xa), shortcut)?;
+            // Capture before the mixer or FFN can reuse xa, and before any fork.
+            if let Some(f) = fusion {
+                if let Some(slot) = f.plan.mixer_blocks.iter().position(|&i| i == index) {
+                    f.capture(sink, 0, rows, slot as u32, b.xa, dm.eps)?;
+                }
+            }
             if let (true, Pass::Step { .. }, FfnW::Moe(m), Some((norm, g))) = (self.dual, pass, &blk.ffn, blk.ffn_rn) {
                 // The routed experts read the shortcut (`xb`) alone, which the read above wrote:
                 // they run on the side lane beside the mixer, the FFN read and the whole shared
@@ -1513,10 +1627,21 @@ impl BoundHybrid {
     }
 
     /// The drafter's rows for `pass`: the embeddings of the `pass.rows()` ids at `ids` (the token
-    /// after each row) paired with the hidden vectors at `hidden`, through `eagle` into the block's
+    /// after each row) paired with the trunk readouts (optionally fused), through `eagle` into the block's
     /// input (`upd`), then the block's KV rows and indexer keys at `at`. Leaves `qkv`, `head_w`
-    /// and `x_ln` for [`Self::mtp_attend`].
-    fn mtp_append(&self, m: &MtpW, pass: Pass, at: KvAt, ids: Ids, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
+    /// and `x_ln` for [`Self::mtp_attend`]. `first` is the row of the trunk's pass that `pass` begins
+    /// at: a run of a packed prefill reads its own readouts and taps there, and writes from row 0.
+    fn mtp_append(&self, m: &MtpW, pass: Pass, first: u32, at: KvAt, ids: Ids, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        // Only trunk rows reach this point. Chained drafts call mtp_input directly.
+        // fin and the first two slots survive sampling, including split step graphs.
+        let fin = self.bufs.fin + bf16_rows(first, self.dims.d_model);
+        let hidden = if let Some(f) = &m.fusion {
+            f.capture(sink, first, pass.rows(), 2, fin, self.dims.eps)?;
+            self.linear(sink, pass, f.fc, f.hcat_from(first), f.fused, Epi::AddRounded(fin))?;
+            f.fused
+        } else {
+            fin
+        };
         self.mtp_input(m, pass, ids, hidden, sink)?;
         self.mtp_kv(m, pass, at, sink)
     }
@@ -1687,7 +1812,7 @@ impl BoundHybrid {
         };
         // Before verification moves the control blocks: row r of a window is at `position + r`, and
         // pairs the trunk's readout of its row with the token sampled from it.
-        self.mtp_append(m, pass, KvAt::FromCtl(0), Ids::consecutive(b.sampled), b.fin, sink)?;
+        self.mtp_append(m, pass, 0, KvAt::FromCtl(0), Ids::consecutive(b.sampled), sink)?;
         if drafts > 0 {
             self.mtp_attend(m, pass, KvAt::FromCtl(0), sink)?;
         }
@@ -1716,13 +1841,15 @@ impl BoundArch for BoundHybrid {
     }
 
     fn emit_prefill_pass(&self, prefill: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        self.trunk(Pass::Prefill(prefill), sink)?;
+        // One prompt that feeds the drafter is enough for the trunk to capture the taps, of all rows at once.
+        let track_mtp = prefill.prompts().iter().any(|p| p.mtp);
+        self.trunk(Pass::Prefill(prefill), track_mtp, sink)?;
+        // Row r pairs with the token after it in its own prompt.
         let successors = self.control.ids + if prefill.prompts().len() == 1 { 4 } else { prefill.rows() as u64 * 4 };
         for (first, run) in prefill.mtp_runs() {
             let Some(m) = &self.mtp else { return Err(ArchError::Unsupported("the artifact has no MTP drafter".into())) };
             let ids = Ids::consecutive(successors + first as u64 * 4);
-            let hidden = self.bufs.fin + bf16_rows(first, self.dims.d_model);
-            self.mtp_append(m, Pass::Prefill(run), KvAt::Prefill, ids, hidden, sink)?;
+            self.mtp_append(m, Pass::Prefill(run), first, KvAt::Prefill, ids, sink)?;
         }
         Ok(())
     }
@@ -1737,7 +1864,7 @@ impl BoundArch for BoundHybrid {
         }
         let pass = Pass::Step { entries, window };
         if matches!(shape.part, StepPart::Whole | StepPart::TargetOnly) {
-            self.trunk(pass, sink)?;
+            self.trunk(pass, shape.drafter != Drafter::Off, sink)?;
         }
         if shape.part != StepPart::DraftOnly {
             self.head(sink, shape.head, pass)?;
