@@ -21,7 +21,7 @@ work on the machine; the load is given with the tables. `[ESTIMATE]` is a projec
 | Correct | 21.6 million random texts got the verdict of an independent validator, 8.4 million of them "conforms" (§6) |
 | One mask, NemoChonk-Nano's 262,144 tokens | p50 1.8 µs, p99 29 µs, no allocation `[MEASURED-CPU]` |
 | One mask, a synthetic BPE vocabulary of 131,072 tokens | p50 1.4 µs, p99 18 µs, no allocation `[MEASURED-CPU]` |
-| The masks of a whole window, 8 rows | p50 17 µs, p99 164 µs `[MEASURED-CPU]`: 0.1 % and 0.8 % of a K = 2 step `[ESTIMATE: against 19.52 ms, M2_NOTES §9]` |
+| The masks of a whole window, 8 rows | p50 17 µs, p99 164 µs; with cold caches and a busy memory p50 0.1 ms, p99 0.5 ms (§5) `[MEASURED-CPU]`. That worst case is 0.6 % and 2.5 % of a K = 2 step `[ESTIMATE: against 19.52 ms, M2_NOTES §9]` |
 | Speculation | changes no token, for chains and for trees (§3.4) |
 | Text that is certain | 44–63 % of the bytes of the sample tool calls and report; it can be drafted without a model (§3.5) |
 | Set-up | the vocabulary once per model: 96 ms and 27 MB; a grammar per request: 2 µs to 0.8 ms `[MEASURED-CPU]` |
@@ -257,6 +257,25 @@ the real ones. A tree is the window of 8 with up to eight more drafts for each p
 Each row covers 4,465 to 5,879 states. The benchmark counts allocations: **0 in 1,155,616 masks.** Making
 the index takes 103 ms and 22 MB for the first vocabulary, 96 ms and 27 MB for the last, once per model.
 
+**When the memory is busy.** With cold caches a mask waits for the memory, which the CPU shares with the
+GPU and with everything else on the machine. The table above is for a quiet memory. When other work kept
+it busy, cold masks took two to four times as long. In µs, at 30fcc41:
+
+| Vocabulary | Memory | 64 MB written in | One mask, cold: p50 / p99 / max | Window of 8 rows, cold: p50 / p99 / max |
+|---|---|---:|---|---|
+| synthetic, 131,072 | quiet | 2.4 ms | 8.3 / 64 / 73 | 49 / 157 / 191 |
+| synthetic, 131,072 | busy | 8.6 ms | 33.9 / 252 / 270 | 110 / 497 / 629 |
+| NemoChonk-Nano | quiet | 2.5 ms | 9.0 / 70 / 96 | 66 / 219 / 291 |
+| NemoChonk-Nano | busy for part of the run | 2.5 ms, p90 7.6 ms | 16.9 / 173 / 313 | 101 / 494 / 589 |
+
+The benchmark writes 64 MB before each cold mask, and the time that takes shows which of the two states
+it met. Ten more runs had numbers like the busy ones: 20 to 43 µs at p50 for one cold mask, 146 to 281 µs
+at p99, and 0.39 ms at most. The longest window of all took 0.72 ms. Warm caches hide all this: there p50
+stays between 1.4 and 1.5 µs.
+
+**Wave 6 should reckon with the busy rows,** because the engine's own work on the GPU uses the same
+memory. But no step has to wait for its masks: they can be made while the GPU works on it (§7.2, item 3).
+
 **By place, synthetic 131,072 tokens, p50 (p99) in µs:**
 
 | Grammar | Between | In a name | In a number | In a string |
@@ -355,6 +374,11 @@ The modes, in the terms of [API_AND_CLI.md](API_AND_CLI.md) §6.5:
 | `ToolName` | every token | `[ARGS]`: from there on the grammar of the tool with that name |
 | `ToolArgs` | the session of that tool | `</s>`, and `[TOOL_CALLS]` unless `parallel_tool_calls` is false |
 
+Where a request starts is known already: `Start` (`prompt.rs` l.68), with which the output parser begins.
+It is `ToolArgs` if `tool_choice` names a function. If the prompt ends in the middle of an answer (a
+prefix message), the session first takes the tokens of that text with `commit`. If it refuses them, the
+request is a 400.
+
 `mask_chain` serves a window within one mode. If a draft switches the mode, go through the window row by
 row on a clone of the mode, with `commit` and `mask`. Both are exact, by the argument of §3.4.
 
@@ -368,9 +392,11 @@ own, depending on it costs nothing.
 2. **`engine/step.rs` l.527, `admit`.** `in_graph` also asks for `constraint.is_none()`. A constrained
    request then takes the host sampler and the full head. The Q2 screen cannot serve it: its candidates
    are the tokens near the best one, and the best allowed one may not be among them.
-3. **`engine/step.rs` l.863, `host_sampled`.** Before the rows of entry `b` are sampled, `masks` is asked
-   with its drafts, `pre[b].window_ids[1..=pre[b].k_drafts]`. Rows after those are padding. Masks belong
-   after `read_logits`, which refuses logits that are not finite.
+3. **`engine/step.rs` l.863, `host_sampled`.** For each entry `b`, `masks` is asked with its drafts,
+   `pre[b].window_ids[1..=pre[b].k_drafts]`. Rows after those are padding. **The place is between
+   `run_step` and `sync()`** (l.866 and 867): masks depend on the drafts and not on the logits, so they
+   can be made while the GPU works on the step, and then they cost no time. They are applied after
+   `read_logits`, which refuses logits that are not finite.
 4. **`engine/step.rs` l.791, `commit_step`.** `constraint.commit(&ids)`, where `ids` joins `a.emitted`.
    The terminators of the session are the stop tokens that the engine has, so the end of the turn must be
    one of them: `ignore_eos` and a constraint exclude each other.
