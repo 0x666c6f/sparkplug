@@ -85,16 +85,16 @@ struct Log {
     behind: Vec<(Vec<usize>, u64)>,
 }
 
-/// A drafter that copies, counting the allocations of each of its calls.
+/// A drafter, counting the allocations of each of its calls.
 struct Counted {
-    inner: Copying,
+    inner: Box<dyn HostDrafter>,
     log: Arc<Mutex<Log>>,
 }
 
 impl Counted {
-    fn measured<R>(&mut self, f: impl FnOnce(&mut Copying) -> R) -> R {
+    fn measured<R>(&mut self, f: impl FnOnce(&mut dyn HostDrafter) -> R) -> R {
         let before = calls();
-        let out = f(&mut self.inner);
+        let out = f(self.inner.as_mut());
         let n = calls() - before;
         let mut log = self.log.lock().unwrap();
         log.inside += n;
@@ -130,11 +130,20 @@ impl HostDrafter for Counted {
         self.measured(|d| d.observe(drafted, accepted, refused));
         self.log.lock().unwrap().accepted += accepted;
     }
+    fn chances(&mut self, out: &mut [f32]) -> bool {
+        self.measured(|d| d.chances(out))
+    }
+    fn mtp_drafts(&mut self, most: u8) -> u8 {
+        self.measured(|d| d.mtp_drafts(most))
+    }
     fn mtp_on_demand(&mut self, most: u8) -> u8 {
         let start = calls();
         let n = self.measured(|d| d.mtp_on_demand(most));
         self.asks(|l| &mut l.asked, start, n as usize);
         n
+    }
+    fn observe_mtp(&mut self, drafted: usize, accepted: usize, refused: bool) {
+        self.measured(|d| d.observe_mtp(drafted, accepted, refused));
     }
 }
 
@@ -159,16 +168,15 @@ fn hooks(log: Arc<Mutex<Log>>) -> (CallFilter, AfterLaunch) {
     (before, after)
 }
 
-/// Runs `requests` side by side on an engine whose host drafters copy from `doc` and ask for `behind`
-/// drafts behind their windows; each has to emit `want`. What the drafters and the engine asked of the
-/// allocator.
-fn quote(requests: &[GenerateRequest], want: &[Vec<TokenId>], doc: &[TokenId], behind: u8, o: RigOptions) -> Log {
+/// Runs `requests` side by side on an engine whose host drafters are `of`'s; each has to emit `want`. What
+/// the drafters and the engine asked of the allocator.
+fn quote(requests: &[GenerateRequest], want: &[Vec<TokenId>], of: HostDrafterFactory, o: RigOptions) -> Log {
     let log = Arc::new(Mutex::new(Log::default()));
     let (mut before, after) = hooks(log.clone());
     let on = Arc::new(AtomicBool::new(true));
     let mut hold = armed(&on, prefill_start());
-    let (doc, l) = (doc.to_vec(), log.clone());
-    let host: HostDrafterFactory = Arc::new(move || Box::new(Counted { inner: Copying::new(&doc, behind), log: l.clone() }));
+    let l = log.clone();
+    let host: HostDrafterFactory = Arc::new(move || Box::new(Counted { inner: of(), log: l.clone() }));
     // Counts first: a launch that waits is a launch.
     let pause_on: CallFilter = Box::new(move |c| before(c) | hold(c));
     let r = rig_with(RigOptions { slots: requests.len() as u32, pause_on: Some(pause_on), after: Some(after), host: Some(host), ..o });
@@ -194,12 +202,12 @@ fn h14_the_host_turn_allocates_nothing() {
     let base = rig();
     let requests: Vec<_> = (0..4).map(|i| fixed(&base.prompt(&format!("{i}: conversation number {i}")), 240)).collect();
     let want: Vec<_> = requests.iter().map(|q| emitted_tokens(&base.run(q.clone()))).collect();
-    let doc = altered(&want.concat(), 11);
+    let copying = Copying::factory(altered(&want.concat(), 11), 0);
     // Alone, and with the MTP drafter in the steps the host drafter has nothing for; one slot, and four in
     // a program, whose K the engine picks.
     for (default_k, n, k_policy) in [(0, 1, KPolicy::Fixed), (2, 1, KPolicy::Fixed), (2, 4, KPolicy::Fixed), (2, 4, KPolicy::default())] {
         let at = format!("K = {default_k}, {n} slots, {k_policy:?}");
-        let log = quote(&requests[..n], &want[..n], &doc, 0, RigOptions { default_k, k_policy, ..Default::default() });
+        let log = quote(&requests[..n], &want[..n], copying.clone(), RigOptions { default_k, k_policy, ..Default::default() });
         assert_eq!(log.inside, 0, "{at}: allocations in {} calls of the drafter", log.calls);
         // At most one entry of the table of step programs for each shape: windows of one to three rows, whose
         // drafter is off, keeps its rows, or makes one draft or two, over one to four slots.
@@ -215,9 +223,9 @@ fn hd10_the_way_to_drafts_on_demand_allocates_nothing() {
     let base = rig();
     let requests: Vec<_> = (0..4).map(|i| fixed(&base.prompt(&format!("{i}: conversation number {i}")), 240)).collect();
     let want: Vec<_> = requests.iter().map(|q| emitted_tokens(&base.run(q.clone()))).collect();
-    let doc = altered(&want.concat(), 7);
+    let copying = Copying::factory(altered(&want.concat(), 7), 2);
     for n in [1, 4] {
-        let log = quote(&requests[..n], &want[..n], &doc, 2, RigOptions { default_k: 2, ..Default::default() });
+        let log = quote(&requests[..n], &want[..n], copying.clone(), RigOptions { default_k: 2, ..Default::default() });
         assert_eq!(log.inside, 0, "allocations in {} calls of the drafter", log.calls);
         // The program is that of the window's length and the drafts asked for: an entry of the table for each,
         // whatever the number of slots.

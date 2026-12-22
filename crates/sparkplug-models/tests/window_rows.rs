@@ -1,4 +1,4 @@
-//! W-1, W-2 and W-5: the rows of a window, and of a step program, against the rows a backend computes
+//! W-1, W-2 and W-4…W-6: the rows of a window, and of a step program, against the rows a backend computes
 //! exactly (finding P1-6 of the version 1 review).
 //!
 //! The reference backend computes every row on its own, so it hides what the CUDA kernels do with more
@@ -8,9 +8,10 @@
 //! K = 0.
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common::*;
 use sparkplug_core::arch::{ControlAddrs, Drafter, HeadMode, Limits, ModelArch, ScratchMap, StepPart, StepShape, WindowLimits};
@@ -97,7 +98,8 @@ fn w1_windows_and_programs_stay_inside_the_rows_the_backend_computes_exactly() {
                     ..Default::default()
                 });
                 assert_eq!(r.engine.config().host_drafts.max_k, 7, "the default asks for windows of 8 rows");
-                assert_eq!((1 + r.engine.info().max_host_k as u32, r.engine.info().max_k), (longest, 2), "{at}: says the engine");
+                let (max_k, max_host_k) = (r.engine.info().max_k as u32, r.engine.info().max_host_k as u32);
+                assert_eq!((max_k, 1 + max_host_k), ((longest - 1).min(window.max_k as u32), longest), "{at}: says the engine");
                 // What a window has in a program over all the slots. One that runs a round ahead of the others
                 // is alone at first, and may have more.
                 let rows = longest.min(1 + drafts_for_rows(slots as usize) as u32);
@@ -140,6 +142,36 @@ fn w2_a_window_or_a_program_that_is_too_wide_fails_the_engine() {
     }
 }
 
+/// W-4: a backend that computes fewer rows exactly than version 1's windows have bounds the MTP drafter's
+/// as it does the host's. With one row nobody drafts, and a request that asks for drafts still runs.
+#[test]
+fn w4_the_rows_of_the_backend_bound_the_mtp_drafter_too() {
+    let base = rig();
+    let request = GenerateRequest { k: Some(2), ..fixed(&long_prompt(&base, 33), 40) };
+    let want = emitted_tokens(&base.run(GenerateRequest { k: Some(0), ..request.clone() }));
+    let whole = [request.prompt.clone(), want.clone()].concat();
+    for rows in 1..=3 {
+        for by_host in [false, true] {
+            let at = format!("{rows} rows, host drafts: {by_host}");
+            let widest = Widest::default();
+            let (host, log) = directed(std::slice::from_ref(&whole), proposals(&[(7, 7)]));
+            let r = rig_with(RigOptions {
+                default_k: 2,
+                fail_on: Some(widest.limit(rows, rows)),
+                host: by_host.then_some(host),
+                window_rows: Some(rows),
+                ..Default::default()
+            });
+            let (max_k, max_host_k) = (r.engine.info().max_k as u32, r.engine.info().max_host_k as u32);
+            assert_eq!((max_k, max_host_k), (rows - 1, rows - 1), "{at}: says the engine");
+            let ev = r.run(request.clone());
+            assert_eq!(emitted_tokens(&ev), want, "{at}: {:?}", ev.last());
+            assert_eq!(widest.rows(), (rows, rows), "{at}: windows as long as the backend allows");
+            assert_eq!(log.observed().0 > 0, by_host && rows > 1, "{at}");
+        }
+    }
+}
+
 /// W-5: the guard below the engine's bounds. A program bound with scratch for two entries of three rows
 /// refuses more before it launches anything, and so it does a window whose rows the state ring cannot
 /// hold: what the engine missed is an error, never other tokens.
@@ -161,6 +193,47 @@ fn w5_the_program_refuses_rows_it_has_no_scratch_for() {
         }
     }
     assert!(backend.0.lock().unwrap().launch_counts().is_empty(), "nothing was launched");
+}
+
+/// W-6: the slots of a program share its rows. While N streams decode with host windows of up to `exact`
+/// rows, each has as many as `exact` and the 24 rows of a program over N slots allow, and every stream gets
+/// the tokens of K = 0.
+#[test]
+fn w6_the_slots_of_a_program_share_its_rows() {
+    let base = rig();
+    let requests: Vec<GenerateRequest> = (0..8).map(|i| fixed(&base.prompt(&format!("{i}: conversation number {i}")), 60)).collect();
+    let want: Vec<_> = requests.iter().map(|q| emitted_tokens(&base.run(q.clone()))).collect();
+    let whole: Vec<_> = requests.iter().zip(&want).map(|(q, w)| [q.prompt.clone(), w.clone()].concat()).collect();
+    for (exact, streams, rows) in [(8, 2, 8), (8, 3, 8), (8, 4, 6), (8, 5, 4), (8, 7, 3), (4, 3, 4), (4, 6, 4), (4, 8, 3)] {
+        let at = format!("{streams} streams, windows of {exact} rows at most");
+        let (ran, on) = (Arc::new(Mutex::new(BTreeSet::new())), Arc::new(AtomicBool::new(true)));
+        let (seen, mut too_wide) = (ran.clone(), Widest::default().limit(exact, SPK_STEP_ROWS));
+        let fail_on: CallFilter = Box::new(move |c| {
+            if matches!(c, KernelCall::SampleVerify(_)) {
+                let (own, all) = decode_rows(c).unwrap();
+                seen.lock().unwrap().insert((all / own, own));
+            }
+            too_wide(c)
+        });
+        let (host, _) = directed(&whole, proposals(&[(7, 7)]));
+        let r = rig_with(RigOptions {
+            slots: streams,
+            default_k: 2,
+            pause_on: Some(armed(&on, prefill_start())),
+            fail_on: Some(fail_on),
+            host: Some(host),
+            window: WindowLimits::with_ring(2, 9).unwrap(),
+            window_rows: Some(exact),
+            ..Default::default()
+        });
+        for (g, want) in start_together(&r, &on, &requests[..streams as usize]).into_iter().zip(&want) {
+            let ev = g.collect_blocking();
+            assert_eq!(emitted_tokens(&ev), *want, "{at}: {:?}", ev.last());
+        }
+        let ran = ran.lock().unwrap();
+        // A program over fewer of them, before all have begun or once some have ended, has room for more.
+        assert_eq!(ran.iter().filter(|p| p.0 == streams).map(|p| p.1).max(), Some(rows), "{at}: {ran:?}");
+    }
 }
 
 /// A number a source file of the CUDA backend gives a name, there or in its header: `kRows = 4;`,
