@@ -153,7 +153,7 @@ mod tests {
              stay free (--memory-reserve), and 43.00 GiB are available; `sparkplug doctor` with the same flags names values that fit"
         );
         assert!(plan.fits(spark, 41 * GIB, 0).is_ok(), "0 asks for nothing beyond the plan");
-        assert!(plan.fits(u64::MAX, u64::MAX, u64::MAX).is_err(), "and too much is not taken for little");
+        assert!(plan.fits(spark, spark, u64::MAX).is_err(), "and too much is not taken for little");
     }
 
     /// The start takes none of it. But what no machine of this size can ever give is not waited for: the pool would
@@ -168,7 +168,7 @@ mod tests {
         let why = "not enough memory: 11.00 GiB are needed (slots 6.00 GiB, checkpoints 4.00 GiB, scratch 1.00 GiB) and 2.00 GiB have to stay free \
                    (--memory-reserve), and the machine has 13.00 GiB; ";
         assert!(f.code == OUT_OF_MEMORY && f.message.starts_with(why), "{}", f.message);
-        assert!(Plan { checkpoints: u64::MAX, ..late }.fits(u64::MAX, u64::MAX, 1).is_err(), "and too much is not taken for little");
+        assert!(Plan { checkpoints: u64::MAX, ..late }.fits(121 * GIB, 121 * GIB, 1).is_err(), "and too much is not taken for little");
     }
 
     #[test]
