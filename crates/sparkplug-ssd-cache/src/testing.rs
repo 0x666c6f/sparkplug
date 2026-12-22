@@ -4,26 +4,92 @@
 //! Because the bytes of a record follow from its key alone, a test can tell whether anything the
 //! store returns — after any crash, in any order — is exactly right, without remembering what it
 //! wrote.
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::key::chain;
-use crate::store::{Chunk, RestoreError, RestoreSink, SpillTxn, SsdPrefixCache};
+use crate::store::{Chunk, Entry, RestoreError, RestoreSink, SpillTxn, SsdPrefixCache};
 use crate::{Key, Kind, Layout};
 
 const STRIP_SALT: u64 = 0x5354_5249_5053;
 const CHECKPOINT_SALT: u64 = 0x434b_5054;
 
-/// Fills `out` with bytes that depend on `key` and `salt` and on nothing else.
-pub fn fill(key: &Key, salt: u64, out: &mut [u8]) {
-    let mut s = u64::from_le_bytes(key.0[8..16].try_into().unwrap()) ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    for chunk in out.chunks_mut(8) {
-        // SplitMix64.
-        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = s;
+/// A seeded generator (SplitMix64): the same seed gives the same random history on every machine.
+#[derive(Clone, Debug)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        z ^ (z >> 31)
+    }
+
+    /// A number in `0..n`; 0 if `n` is 0.
+    pub fn below(&mut self, n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            self.next_u64() % n
+        }
+    }
+
+    /// True once in `n` times.
+    pub fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    pub fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+        &of[self.below(of.len() as u64) as usize]
+    }
+}
+
+/// Replays the random histories `0..count` on up to four threads and panics with the first one that
+/// fails. `SPARKPLUG_SSD_SEED=n` replays the history of that seed alone, and
+/// `SPARKPLUG_SSD_HISTORIES=n` changes how many there are. Returns how many were replayed.
+pub fn replay_histories(count: u64, replay: impl Fn(u64) -> Result<(), String> + Sync) -> u64 {
+    let var = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap_or_else(|_| panic!("{name}={v} is not a number")));
+    if let Some(seed) = var("SPARKPLUG_SSD_SEED") {
+        replay(seed).unwrap_or_else(|e| panic!("{e}"));
+        return 1;
+    }
+    let count = var("SPARKPLUG_SSD_HISTORIES").unwrap_or(count);
+    let next = AtomicU64::new(0);
+    let failures: Mutex<Vec<(u64, String)>> = Mutex::new(vec![]);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= count {
+                    break;
+                }
+                if let Err(e) = replay(seed) {
+                    failures.lock().unwrap().push((seed, e));
+                }
+            });
+        }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort();
+    if let Some((_, first)) = failures.first() {
+        panic!("{} of {count} histories failed; the first:\n{first}", failures.len());
+    }
+    count
+}
+
+/// Fills `out` with bytes that depend on `key` and `salt` and on nothing else.
+pub fn fill(key: &Key, salt: u64, out: &mut [u8]) {
+    let mut rng = Rng::new(u64::from_le_bytes(key.0[8..16].try_into().unwrap()) ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    for chunk in out.chunks_mut(8) {
+        chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
     }
 }
 
@@ -209,11 +275,21 @@ pub fn exact(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, position: u64, 
 /// Checks every record the index holds: it must read back verified and be exactly the bytes its
 /// key implies. Returns how many records there are.
 pub fn audit(cache: &SsdPrefixCache) -> Result<usize, String> {
+    audit_except(cache, |_| false)
+}
+
+/// As [`audit`], where the test damaged some records itself: those may fail their checks. No record
+/// may ever pass them with other bytes.
+pub fn audit_except(cache: &SsdPrefixCache, damaged: impl Fn(&Entry) -> bool) -> Result<usize, String> {
     cache.check()?;
     let layout = cache.layout();
     let entries = cache.entries();
     for e in &entries {
-        let payload = cache.read(e.kind, &e.key).map_err(|err| format!("{} {:?} at {}: {err}", e.kind.name(), e.key, e.position))?;
+        let payload = match cache.read(e.kind, &e.key) {
+            Ok(payload) => payload,
+            Err(_) if damaged(e) => continue,
+            Err(err) => return Err(format!("{} {:?} at {}: {err}", e.kind.name(), e.key, e.position)),
+        };
         let want = match e.kind {
             Kind::Kv => strip_state(&layout, &e.key),
             Kind::Checkpoint => checkpoint_state(&layout, &e.key),

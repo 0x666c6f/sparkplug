@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -70,6 +70,14 @@ pub struct SsdCacheConfig {
     pub manifest_slack_bytes: u64,
     pub io: IoMode,
     pub observer: Option<Arc<dyn Observer>>,
+    /// Tokens a restore must save over the prefix cache in RAM to be worth reading the drive.
+    pub min_gain: u64,
+    /// The engine has to be idle this long before a slot is written: longer than a client takes to
+    /// send the request that follows.
+    pub idle_delay: Duration,
+    /// Host memory KV strips pass through on their way between a slot and a record. As many as fit
+    /// are copied in one unit of idle work.
+    pub staging_bytes: u64,
 }
 
 impl Default for SsdCacheConfig {
@@ -85,6 +93,9 @@ impl Default for SsdCacheConfig {
             manifest_slack_bytes: 1 << 20,
             io: IoMode::Auto,
             observer: None,
+            min_gain: 128,
+            idle_delay: Duration::from_millis(20),
+            staging_bytes: 8 << 20,
         }
     }
 }
@@ -101,6 +112,9 @@ impl std::fmt::Debug for SsdCacheConfig {
             .field("hash_threads", &self.hash_threads)
             .field("manifest_slack_bytes", &self.manifest_slack_bytes)
             .field("io", &self.io)
+            .field("min_gain", &self.min_gain)
+            .field("idle_delay", &self.idle_delay)
+            .field("staging_bytes", &self.staging_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -243,6 +257,20 @@ pub(crate) struct State {
 const MAX_TOUCHED: usize = 4096;
 
 impl State {
+    /// Whether a lookup gets to the node `key`: nothing between the root and it waits to be deleted.
+    fn reachable(&self, key: &Key) -> bool {
+        // A quarantined node is in `drops` until it is deleted, and there is hardly ever one.
+        if self.drops.is_empty() {
+            return self.index.get(key).is_some();
+        }
+        let mut at = *key;
+        while at != self.index.root() {
+            let Some(n) = self.index.usable(&at) else { return false };
+            at = n.parent;
+        }
+        true
+    }
+
     fn touch(&mut self, key: &Key) {
         let tick = self.index.next_tick();
         if self.index.touch(key, tick) && self.touched.len() < MAX_TOUCHED {
@@ -310,6 +338,7 @@ pub(crate) enum Msg {
     Begin {
         txn: u64,
         parent: Key,
+        promise: Promise,
     },
     Data {
         txn: u64,
@@ -589,9 +618,14 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// How many more records of `kind` fit.
+    pub fn room(&self, kind: Kind) -> usize {
+        ((self.sh.sizes.chunk - self.used as u64) / self.sh.layout.stored_bytes(kind)) as usize
+    }
+
     /// Whether one more record of `kind` fits.
     pub fn fits(&self, kind: Kind) -> bool {
-        self.used as u64 + self.sh.layout.stored_bytes(kind) <= self.sh.sizes.chunk
+        self.room(kind) > 0
     }
 
     /// Reserves the next record and returns its payload to fill: for a KV strip, the token ids
@@ -641,15 +675,40 @@ impl Drop for Chunk {
     }
 }
 
+/// The writer's side of a [`Receipt`]. Dropped without an answer, the answer is no.
+pub(crate) struct Promise(Arc<OnceLock<bool>>);
+
+impl Promise {
+    pub fn keep(&self) {
+        let _ = self.0.set(true);
+    }
+}
+
+impl Drop for Promise {
+    fn drop(&mut self) {
+        let _ = self.0.set(false);
+    }
+}
+
+/// What became of a transaction that was handed to the writer.
+#[derive(Clone, Debug)]
+pub struct Receipt(Arc<OnceLock<bool>>);
+
+impl Receipt {
+    /// `None` while the writer is not done with it. `Some(true)` once everything the transaction
+    /// carried is durable and in the index. `Some(false)` if it is not and will not be: there was no
+    /// room for it, the node it was to hang from has gone, or writing has stopped.
+    pub fn committed(&self) -> Option<bool> {
+        self.0.get().copied()
+    }
+}
+
 /// One transaction being spilled: chunks, then `commit`. Dropped uncommitted, it is aborted and
-/// its bytes are punched.
-///
-/// Nothing here waits for the writer or the drive. There is no acknowledgement either: whether a
-/// transaction committed shows in the index ([`SsdPrefixCache::has_checkpoint`]), and a transaction
-/// that did not is simply not there.
+/// its bytes are punched. Nothing here waits for the writer or the drive.
 pub struct SpillTxn {
     id: u64,
     tx: SyncSender<Msg>,
+    receipt: Receipt,
     open: bool,
     /// A chunk could not be handed over: the transaction must not commit without it.
     broken: bool,
@@ -663,20 +722,32 @@ impl SpillTxn {
         }
     }
 
-    /// Asks the writer to make the transaction durable and then publish it.
-    pub fn commit(mut self) {
+    /// Asks the writer to make the transaction durable and then publish it. `None` if its queue is
+    /// full: the transaction is aborted.
+    pub fn commit(mut self) -> Option<Receipt> {
         if !self.broken {
-            // If even this cannot be queued, the writer discards the transaction at the next one.
             self.open = self.tx.try_send(Msg::Commit { txn: self.id }).is_err();
         }
+        (!self.open).then(|| self.receipt.clone())
     }
 }
 
 impl Drop for SpillTxn {
     fn drop(&mut self) {
         if self.open {
+            // If even this cannot be queued, the writer discards the transaction at the next one.
             let _ = self.tx.try_send(Msg::Abort { txn: self.id });
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakSsdPrefixCache(std::sync::Weak<Handle>);
+
+impl WeakSsdPrefixCache {
+    /// `None` once the store is closed.
+    pub fn upgrade(&self) -> Option<SsdPrefixCache> {
+        self.0.upgrade().map(|inner| SsdPrefixCache { inner })
     }
 }
 
@@ -704,7 +775,7 @@ impl SsdPrefixCache {
             .thread_name(|i| format!("spk-ssd-hash-{i}"))
             .build()
             .map_err(|e| SsdCacheError::Config(format!("hash pool: {e}")))?;
-        let recovered = recover::recover(&vfs, dir, ns, cfg.io)?;
+        let (recovered, state) = recover::recover(&vfs, dir, ns, cfg.io)?;
         let mut report = recovered.report.clone();
         let free_chunks = (0..cfg.chunks).map(|_| ChunkBuf { buf: AlignedBuf::new(sizes.chunk as usize), recs: Vec::with_capacity(64) }).collect();
         let sh = Arc::new(Shared {
@@ -716,19 +787,18 @@ impl SsdPrefixCache {
             sizes,
             io: cfg.io,
             observer: cfg.observer.clone(),
-            state: Mutex::new(recovered.state),
+            state: Mutex::new(state),
             counters: Counters::default(),
             free_chunks: Mutex::new(free_chunks),
             read_buf: Mutex::new(AlignedBuf::new(sizes.read_buffer as usize)),
             hash_pool,
             writes_disabled: AtomicBool::new(false),
             next_txn: AtomicU64::new(1),
-            _lock: recovered.lock,
+            _lock: recovered.lock.clone(),
         });
         // Every chunk can be in flight at once, each with its transaction's control messages.
         let (tx, rx) = sync_channel(cfg.chunks * 4 + 16);
-        let mut w =
-            writer::Writer::new(sh.clone(), rx, recovered.manifest, recovered.next_seq, recovered.next_segment, recovered.dead_bytes, report.foreign_bytes);
+        let mut w = writer::Writer::new(sh.clone(), rx, recovered);
         // A budget lowered since the last run is enforced before the first request.
         w.settle();
         w.publish_gauges();
@@ -747,6 +817,11 @@ impl SsdPrefixCache {
 
     fn sh(&self) -> &Arc<Shared> {
         &self.inner.sh
+    }
+
+    /// A reference that does not keep the store open.
+    pub(crate) fn downgrade(&self) -> WeakSsdPrefixCache {
+        WeakSsdPrefixCache(Arc::downgrade(&self.inner))
     }
 
     pub fn namespace(&self) -> &Namespace {
@@ -772,40 +847,57 @@ impl SsdPrefixCache {
         add(&sh.counters.lookups, 1);
         let mut st = sh.lock();
         let mut key = sh.ns.key();
-        let mut best: Option<(u64, Key)> = None;
         let mut position = 0u64;
-        for strip in tokens.chunks_exact(stride as usize) {
-            position += stride;
-            if position > limit {
+        // The records above the floor, down to where the prompt leaves the index. `best` is the
+        // deepest restore point so far: how many of them lead to it, and its GDP checkpoint.
+        let mut plan: Vec<Planned> = vec![];
+        let mut best: Option<(usize, Planned)> = None;
+        // The keys are made a few links ahead of the probes. In a large index every probe waits for
+        // memory, and probes that do not depend on each other wait at the same time. The first
+        // batch is one link: that is all a miss costs.
+        const BATCH: usize = 16;
+        let mut keys = [key; BATCH];
+        let mut ahead = 1;
+        let mut strips = tokens[..limit.min(tokens.len() as u64) as usize].chunks_exact(stride as usize);
+        'walk: loop {
+            let mut n = 0;
+            for (k, strip) in keys[..ahead].iter_mut().zip(strips.by_ref()) {
+                key = child_key(&key, strip);
+                *k = key;
+                n += 1;
+            }
+            if n == 0 {
                 break;
             }
-            key = child_key(&key, strip);
-            let Some(node) = st.index.usable(&key) else { break };
-            if node.position != position {
-                break;
+            // At first only where the nodes are: the shorter the loop, the more of its probes are
+            // under way at once. It counts when the GPU keeps the memory busy.
+            let mut nodes = [None; BATCH];
+            for (node, k) in nodes.iter_mut().zip(&keys[..n]) {
+                *node = st.index.usable(k);
             }
-            if node.ckpt.is_some() && position >= floor + min_gain.max(1) {
-                best = Some((position, key));
+            for (k, node) in keys[..n].iter().zip(nodes) {
+                position += stride;
+                let Some(node) = node.filter(|n| n.position == position) else { break 'walk };
+                let record = |kind, rec: Rec| {
+                    let file = st.segments.get(&rec.loc.segment)?.file.clone();
+                    Some(Planned { kind, key: *k, parent: node.parent, position, rec, file })
+                };
+                if position > floor {
+                    let Some(strip) = node.kv.and_then(|rec| record(Kind::Kv, rec)) else { break 'walk };
+                    plan.push(strip);
+                }
+                if position >= floor + min_gain.max(1) {
+                    if let Some(checkpoint) = node.ckpt.and_then(|c| record(Kind::Checkpoint, c.rec)) {
+                        best = Some((plan.len(), checkpoint));
+                    }
+                }
             }
+            ahead = (2 * ahead).min(BATCH);
         }
-        let (position, key) = best?;
-        // The path back up to the floor, then the GDP checkpoint.
-        let mut plan = Vec::with_capacity(((position - floor) / stride) as usize + 1);
-        let node = st.index.get(&key)?;
-        let ckpt = node.ckpt?;
-        let file = |st: &State, loc: &Loc| st.segments.get(&loc.segment).map(|s| s.file.clone());
-        plan.push(Planned { kind: Kind::Checkpoint, key, parent: node.parent, position, rec: ckpt.rec, file: file(&st, &ckpt.rec.loc)? });
-        let mut at = key;
-        loop {
-            let n = st.index.get(&at)?;
-            if n.position <= floor {
-                break;
-            }
-            let rec = n.kv?;
-            plan.push(Planned { kind: Kind::Kv, key: at, parent: n.parent, position: n.position, rec, file: file(&st, &rec.loc)? });
-            at = n.parent;
-        }
-        plan.reverse();
+        let (strips, checkpoint) = best?;
+        let (position, key) = (checkpoint.position, checkpoint.key);
+        plan.truncate(strips);
+        plan.push(checkpoint);
         if !st.index.pin(&key) {
             return None;
         }
@@ -822,10 +914,11 @@ impl SsdPrefixCache {
         keys.iter().take_while(|k| st.index.usable(k).is_some()).count()
     }
 
-    /// Whether the node `key` holds a GDP checkpoint; if so it counts as used now.
+    /// Whether the node `key` holds a GDP checkpoint a lookup can get to; if so it counts as used
+    /// now.
     pub fn has_checkpoint(&self, key: &Key) -> bool {
         let mut st = self.sh().lock();
-        let has = st.index.usable(key).is_some_and(|n| n.ckpt.is_some());
+        let has = st.index.get(key).is_some_and(|n| n.ckpt.is_some()) && st.reachable(key);
         if has {
             st.touch(key);
         }
@@ -853,8 +946,9 @@ impl SsdPrefixCache {
         let id = self.sh().next_txn.fetch_add(1, Ordering::Relaxed);
         let tx = self.inner.tx.clone();
         // A full queue means the writer is far behind: the caller tries again later.
-        tx.try_send(Msg::Begin { txn: id, parent }).ok()?;
-        Some(SpillTxn { id, tx, open: true, broken: false })
+        let answer = Arc::new(OnceLock::new());
+        tx.try_send(Msg::Begin { txn: id, parent, promise: Promise(answer.clone()) }).ok()?;
+        Some(SpillTxn { id, tx, receipt: Receipt(answer), open: true, broken: false })
     }
 
     /// Whether the whole path to grid position `position` — every KV strip from the root and one

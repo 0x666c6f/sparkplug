@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::*;
 use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE};
 use crate::key::chain;
-use crate::sim::{Fault, OpKind, SimFs};
+use crate::sim::{DirOps, Fault, OpKind, SimFs, Unsynced};
 use crate::testing::{audit, exact, fill_payload, prompt, restore, spill, Collected};
 use crate::NamespaceBuilder;
 
@@ -38,6 +38,7 @@ fn cfg(budget: u64) -> SsdCacheConfig {
         manifest_slack_bytes: 0,
         io: IoMode::Auto,
         observer: None,
+        ..SsdCacheConfig::default()
     }
 }
 
@@ -111,8 +112,9 @@ struct Raw {
     tokens: Vec<u32>,
 }
 
-/// Sends one transaction made of exactly `records`, bypassing the driver's planning.
-fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) {
+/// Sends one transaction made of exactly `records`, bypassing the driver's planning. Returns
+/// whether it is durable.
+fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) -> bool {
     let mut txn = cache.begin(parent).unwrap();
     let mut chunk = cache.chunk().unwrap();
     for r in records {
@@ -120,8 +122,9 @@ fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) {
         fill_payload(r.kind, &r.key, &r.tokens, payload);
     }
     txn.submit(chunk);
-    txn.commit();
+    let receipt = txn.commit().unwrap();
     assert!(cache.flush(WAIT));
+    receipt.committed().expect("the writer is done with it")
 }
 
 /// The records of the first `strips` strips of `tokens`, and optionally the GDP checkpoint at their end.
@@ -185,6 +188,36 @@ fn a_spilled_path_restores_byte_for_byte_and_survives_a_reopen() {
     assert!(!rig.sim.list(&rig.dir()).unwrap().iter().any(|e| e.name == manifest_file_name(generation)), "the replayed generation is removed");
 }
 
+/// A lookup makes its keys in batches of 1, 2, 4, 8 and then 16. Where the prompt leaves the path,
+/// where the limit falls and where the restore points are must make no difference.
+#[test]
+fn a_lookup_finds_the_deepest_restore_point_wherever_it_has_to_stop() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 40);
+    let points = [1, 3, 4, 15, 16, 31, 40].map(|strips| strips * STRIDE);
+    spill(&cache, &tokens, &points);
+    let limits = (1..=41).flat_map(|strips| [strips * STRIDE - 1, strips * STRIDE]).chain([0, u64::MAX]);
+    let floors = [(0, 1), (0, 2 * STRIDE), (3 * STRIDE, 1), (15 * STRIDE, STRIDE), (15 * STRIDE + 1, 2 * STRIDE)];
+    for shared in 0..=40 {
+        let mut prompt = tokens.clone();
+        prompt[(shared * STRIDE) as usize] ^= 1;
+        for limit in limits.clone() {
+            for (floor, gain) in floors {
+                let from = floor - floor % STRIDE;
+                let want = points.into_iter().filter(|&p| p <= shared * STRIDE && p <= limit && p >= from + gain).max();
+                let found = cache.find(&prompt, floor, limit, gain);
+                let case = format!("{shared} strips shared, limit {limit}, floor {floor}, gain {gain}");
+                assert_eq!(found.as_ref().map(|f| f.position()), want, "{case}");
+                // The plan: every strip above the floor once, in order, then the GDP checkpoint.
+                let plan: Vec<_> = found.iter().flat_map(|f| f.plan.iter().map(|r| (r.kind, r.position))).collect();
+                let strips = want.into_iter().flat_map(|p| (from / STRIDE + 1..=p / STRIDE).map(|i| (Kind::Kv, i * STRIDE)));
+                assert_eq!(plan, strips.chain(want.map(|p| (Kind::Checkpoint, p))).collect::<Vec<_>>(), "{case}");
+            }
+        }
+    }
+}
+
 #[test]
 fn what_is_already_there_is_not_spilled_again() {
     let rig = Rig::new();
@@ -227,24 +260,24 @@ fn a_transaction_that_would_break_the_tree_is_discarded_whole() {
     let keys: Vec<Key> = chain(cache.root(), &tokens, STRIDE as usize).collect();
 
     // KV strips that end in no GDP checkpoint lead nowhere.
-    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, false));
+    assert!(!raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, false)));
     // A parent that is not in the index.
     let mut records = raw_path(&cache, &tokens, 4, true);
-    raw_txn(&cache, keys[1], &records.split_off(2));
+    assert!(!raw_txn(&cache, keys[1], &records.split_off(2)));
     // A strip at the wrong position.
     let mut records = raw_path(&cache, &tokens, 4, true);
     records[2].position += STRIDE;
-    raw_txn(&cache, cache.root(), &records);
+    assert!(!raw_txn(&cache, cache.root(), &records));
     // A GDP checkpoint at a position that is not its node's.
     let mut records = raw_path(&cache, &tokens, 4, true);
     records[4].position -= STRIDE;
-    raw_txn(&cache, cache.root(), &records);
+    assert!(!raw_txn(&cache, cache.root(), &records));
     // A GDP checkpoint on a node nobody has.
-    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true)[4..]);
+    assert!(!raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true)[4..]));
     // A hole in the path.
     let mut records = raw_path(&cache, &tokens, 4, true);
     records.remove(1);
-    raw_txn(&cache, cache.root(), &records);
+    assert!(!raw_txn(&cache, cache.root(), &records));
 
     let s = cache.stats();
     assert_eq!((s.txns_committed, s.txns_aborted, s.live_bytes), (0, 6, 0));
@@ -252,8 +285,45 @@ fn a_transaction_that_would_break_the_tree_is_discarded_whole() {
     assert_eq!(rig.log_bytes(), 0, "what was written for them went back to the filesystem");
     cache.check().unwrap();
     // The same records in order are fine.
-    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true));
+    assert!(raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true)));
     assert_eq!(restored(&cache, &tokens), Some(32));
+}
+
+#[test]
+fn a_receipt_says_what_became_of_a_transaction() {
+    let rig = Rig::new();
+    let mut config = cfg(2 * PATH + 8192);
+    config.min_free_bytes = 100_000;
+    rig.sim.set_capacity(1 << 20);
+    let (cache, _) = rig.open(config);
+    let (a, b) = (path(1, 6), path(2, 4));
+    let whole = |tokens: &[u32]| raw_path(&cache, tokens, 4, true);
+    assert!(raw_txn(&cache, cache.root(), &whole(&a)));
+    assert!(raw_txn(&cache, cache.root(), &whole(&a)), "what was there already is as good as written");
+    // Two more paths take the room of the first. What was to hang from its end has nowhere to go.
+    assert!(raw_txn(&cache, cache.root(), &whole(&b)) && raw_txn(&cache, cache.root(), &whole(&path(3, 4))));
+    let mut longer = raw_path(&cache, &a, 6, true);
+    let below = longer.split_off(4);
+    assert!(!raw_txn(&cache, longer[3].key, &below));
+    // The filesystem is full.
+    rig.sim.set_capacity(100_000);
+    assert!(!raw_txn(&cache, cache.root(), &whole(&a)));
+    assert_eq!(cache.stats().txns_refused, 1);
+    rig.sim.set_capacity(1 << 20);
+    // A store that closes finishes what it was given first.
+    let mut txn = cache.begin(cache.root()).unwrap();
+    let mut chunk = cache.chunk().unwrap();
+    for r in whole(&b) {
+        fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    }
+    txn.submit(chunk);
+    let receipt = txn.commit().unwrap();
+    drop(cache);
+    assert_eq!(receipt.committed(), Some(true));
+    // A drive that fails keeps nothing.
+    let (cache, _) = rig.open(cfg(1 << 20));
+    rig.sim.inject(Fault { kind: OpKind::Sync, path_contains: "seg-".into(), nth: 0, error: std::io::ErrorKind::Other });
+    assert!(!raw_txn(&cache, cache.root(), &raw_path(&cache, &a, 4, true)));
 }
 
 #[test]
@@ -335,6 +405,42 @@ fn evicting_a_restore_point_keeps_the_strips_another_one_needs() {
     assert_eq!(audit(&cache).unwrap(), 6 + 1 + 4 + 1);
 }
 
+/// An open transaction pins the node it hangs from, so evicting the conversation beside it leaves
+/// that node alone although nothing else leads through it. A replay knows no pins: it must not
+/// prune the node, or everything committed below it is gone after a restart.
+#[test]
+fn a_conversation_committed_below_a_document_its_neighbour_left_survives_a_restart() {
+    let rig = Rig::new();
+    let mut config = cfg(60_000);
+    // The eviction stays in the manifest as history instead of being compacted into a snapshot.
+    config.manifest_slack_bytes = 1 << 20;
+    let (cache, _) = rig.open(config.clone());
+    // `a` is a document of two strips and a conversation of six about it; `b` another about the same.
+    let a = path(1, 8);
+    let mut b = a[..2 * STRIDE as usize].to_vec();
+    b.extend(path(2, 4));
+    assert_eq!(spill(&cache, &a, &[64]), 1);
+    // Room for `b` means `a` goes, but the document is what the transaction of `b` hangs from.
+    let first_turn = &b[..4 * STRIDE as usize + 1];
+    assert_eq!(spill(&cache, first_turn, &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.evicted_strips, s.txns_committed), (1, 6, 2));
+    // The next turn of `b` hangs from its first.
+    assert_eq!(spill(&cache, &b, &[48]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.txns_committed, s.manifest_rewrites), (1, 3, 0));
+    assert_eq!((s.live_strips, s.live_checkpoints), (6, 2));
+    assert_eq!(restored(&cache, &b), Some(48));
+    drop(cache);
+
+    let (cache, report) = rig.open(config);
+    assert_eq!((report.strips, report.checkpoints, report.dropped_records, report.orphan_segments), (6, 2, 0, 0));
+    assert_eq!(restored(&cache, &b), Some(48));
+    assert_eq!(restored(&cache, first_turn), Some(32));
+    assert_eq!(restored(&cache, &a), None);
+    assert_eq!(audit(&cache).unwrap(), 8);
+}
+
 #[test]
 fn a_restore_point_in_use_is_never_evicted() {
     let rig = Rig::new();
@@ -409,8 +515,11 @@ fn a_damaged_kv_strip_is_a_miss_and_takes_what_hangs_below_it() {
     spill(&cache, &tokens, &[24, 48]);
     // One flipped bit in the state bytes of the fifth strip.
     rig.damage(&entry(&cache, Kind::Kv, 40).loc, |rec| rec[RECORD_HEADER_BYTES + 100] ^= 0x10);
+    let end = entry(&cache, Kind::Checkpoint, 48).key;
+    assert!(cache.has_checkpoint(&end));
     let err = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap_err();
     assert_eq!(err, RestoreError::Corrupt { kind: Kind::Kv, position: 40, error: RecordError::Payload });
+    assert!(!cache.has_checkpoint(&end), "whether or not the writer got to it");
     assert!(cache.flush(WAIT));
     let s = cache.stats();
     assert_eq!((s.corrupt_records, s.restore_failures, s.restores), (1, 1, 0));
@@ -514,6 +623,123 @@ fn a_read_error_is_a_miss_and_the_path_is_dropped() {
     assert_eq!(rig.log_bytes(), 0);
 }
 
+/// A manifest that is there but cannot be read just now names entries all the same: opening without
+/// it would take their log segments for orphans and delete them.
+#[test]
+fn a_manifest_that_cannot_be_read_fails_the_open_and_costs_nothing() {
+    // The drive, the process's file limit, the permissions, the memory.
+    for errno in [libc::EIO, libc::EMFILE, libc::EACCES, libc::ENOMEM] {
+        for kind in [OpKind::Open, OpKind::Stat, OpKind::Read] {
+            let what = format!("{kind:?} fails with {}", std::io::Error::from_raw_os_error(errno));
+            let rig = Rig::new();
+            let (cache, _) = rig.open(cfg(1 << 20));
+            let tokens = path(1, 4);
+            spill(&cache, &tokens, &[16, 32]);
+            drop(cache);
+            let (ops, files) = (rig.sim.ops(), rig.sim.list(&rig.dir()).unwrap());
+            rig.sim.inject(Fault { kind, path_contains: "MANIFEST".into(), nth: 0, error: std::io::Error::from_raw_os_error(errno).kind() });
+            let err = rig.try_open(cfg(1 << 20)).err().unwrap_or_else(|| panic!("{what}: opened without the manifest"));
+            assert!(matches!(&err, SsdCacheError::Io(s) if s.contains("MANIFEST")), "{what}: {err}");
+            assert_eq!(rig.sim.ops(), ops, "{what}: the failed open changed the filesystem");
+            assert_eq!(rig.sim.list(&rig.dir()).unwrap(), files, "{what}");
+            // Once the manifest can be read again, everything is there.
+            let (cache, report) = rig.open(cfg(1 << 20));
+            assert_eq!((report.strips, report.checkpoints, report.dropped_records, report.orphan_segments), (4, 2, 0, 0), "{what}");
+            assert_eq!(restored(&cache, &tokens), Some(32), "{what}");
+            assert_eq!(audit(&cache).unwrap(), 6, "{what}");
+        }
+    }
+}
+
+/// A crash can bring back a manifest that a newer one had replaced. It names records that were
+/// deleted since and none that were added, so it does not stand in for the newer one while that
+/// cannot be read.
+#[test]
+fn an_older_manifest_does_not_stand_in_for_one_that_cannot_be_read() {
+    let mut rig = Rig::new();
+    let tokens = path(1, 4);
+    let (cache, _) = rig.open(cfg(1 << 20));
+    spill(&cache, &tokens, &[32]);
+    let first = cache.stats().manifest_generation;
+    rig.sim.sync_dir(&rig.dir()).unwrap();
+    drop(cache);
+    let (cache, report) = rig.open(cfg(1 << 20));
+    let second = report.generation;
+    drop(cache);
+    let image = rig.sim.image();
+    let (old, new) = (manifest_file_name(first), manifest_file_name(second));
+    // What happens when a look of `kind` at the manifest `name` fails. Both are there again.
+    let mut open_failing = |kind, name: &str, errno| {
+        rig.sim = image.materialize(Unsynced::Kept, DirOps::Undone);
+        let files = rig.sim.list(&rig.dir()).unwrap();
+        assert_eq!(files.iter().filter(|f| f.name == old || f.name == new).count(), 2, "{files:?}");
+        rig.sim.inject(Fault { kind, path_contains: name.into(), nth: 0, error: std::io::Error::from_raw_os_error(errno).kind() });
+        let opened = rig.try_open(cfg(1 << 20));
+        if opened.is_err() {
+            assert_eq!(rig.sim.list(&rig.dir()).unwrap(), files, "the failed open changed the filesystem");
+        }
+        opened.map(|(cache, report)| (report.replayed_generation, restored(&cache, &tokens)))
+    };
+    for kind in [OpKind::Open, OpKind::Stat, OpKind::Read] {
+        let err = open_failing(kind, &new, libc::EIO).expect_err("it opened without the newest manifest");
+        assert!(matches!(&err, SsdCacheError::Io(s) if s.contains(&new)), "{err}");
+        // The older one is not even looked at when the newest is whole.
+        assert_eq!(open_failing(kind, &old, libc::EIO), Ok((Some(second), Some(32))));
+    }
+    // One that is gone by the time it is opened is no reason to wait.
+    assert_eq!(open_failing(OpKind::Open, &new, libc::ENOENT), Ok((Some(first), Some(32))));
+}
+
+/// Whichever look at the filesystem fails while the store opens — an open, a read, a stat, a
+/// listing — nothing that was committed is lost by it.
+#[test]
+fn no_single_failed_look_at_open_loses_an_entry() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let prompts: Vec<Vec<u32>> = (0..4).map(|i| path(i, 6)).collect();
+    for p in &prompts {
+        assert_eq!(spill(&cache, p, &[24, 48]), 2);
+    }
+    // Something to reclaim, so that the open also has log segments to repair.
+    let mut txn = cache.begin(cache.root()).unwrap();
+    let mut chunk = cache.chunk().unwrap();
+    let r = &raw_path(&cache, &path(9, 1), 1, false)[0];
+    fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    txn.submit(chunk);
+    assert!(cache.flush(WAIT));
+    let image = rig.sim.image();
+    drop(txn);
+    drop(cache);
+    let (mut refused, mut survived) = (0, 0);
+    for kind in OpKind::LOOKS {
+        for nth in 0.. {
+            let rig = Rig { sim: image.materialize(Unsynced::Kept, DirOps::Kept), ..Rig::new() };
+            rig.sim.inject(Fault { kind, path_contains: String::new(), nth, error: std::io::Error::from_raw_os_error(libc::EIO).kind() });
+            let first = rig.try_open(cfg(1 << 20));
+            if rig.sim.clear_faults() == 1 {
+                break; // the open looks this way fewer times than that
+            }
+            match first {
+                Ok((cache, _)) => {
+                    assert_eq!(cache.entries().len(), 32, "look {nth} of kind {kind:?} failed");
+                    survived += 1;
+                }
+                Err(e) => {
+                    assert!(matches!(e, SsdCacheError::Io(_)), "look {nth} of kind {kind:?} failed: {e}");
+                    refused += 1;
+                }
+            }
+            let (cache, report) = rig.open(cfg(1 << 20));
+            assert_eq!((report.strips, report.checkpoints, report.dropped_records), (24, 8, 0), "after look {nth} of kind {kind:?} failed");
+            assert_eq!(audit(&cache).unwrap(), 32);
+            for p in &prompts {
+                assert_eq!(restored(&cache, p), Some(48));
+            }
+        }
+    }
+    assert!(refused >= 6 && survived >= 1, "{refused} refused, {survived} survived");
+}
+
 #[test]
 fn a_node_whose_checkpoint_was_dropped_under_a_reader_is_pruned_when_the_reader_lets_go() {
     let rig = Rig::new();
@@ -598,6 +824,50 @@ fn a_failed_flush_is_never_retried() {
         assert_eq!(rig.log_bytes(), report.live_bytes, "{target}");
         audit(&cache).unwrap();
     }
+}
+
+/// The last run wrote a deletion to the manifest and its flush failed: the next open reads it from
+/// the page cache, but a power cut would take it back. The open must not reclaim a byte on its word
+/// alone, or a cut in the middle of it leaves a manifest that names records of zeros.
+#[test]
+fn an_open_reclaims_nothing_before_its_own_manifest_is_durable() {
+    let rig = Rig::new();
+    let mut config = cfg(2 * PATH + PATH / 2 + 8192);
+    config.manifest_slack_bytes = 1 << 20;
+    let (cache, _) = rig.open(config.clone());
+    let (a, b, c) = (path(1, 4), path(2, 4), path(3, 4));
+    // One log segment holds both, so that it outlives `a`: its bytes are punched out of it.
+    spill(&cache, &a, &[32]);
+    spill(&cache, &b, &[32]);
+    assert_eq!(cache.entries().iter().map(|e| e.loc.segment).collect::<std::collections::BTreeSet<_>>().len(), 1);
+    rig.sim.inject(Fault { kind: OpKind::Sync, path_contains: "MANIFEST".into(), nth: 0, error: std::io::ErrorKind::Other });
+    // `c` needs the room of `a`, whose deletion is written and not flushed.
+    spill(&cache, &c, &[32]);
+    assert!(cache.stats().writes_disabled);
+    drop(cache);
+    let left = rig.sim.image();
+    let opening = {
+        let rig = Rig { sim: SimFs::resume(&left), ..Rig::new() };
+        let (cache, _) = rig.open(config.clone());
+        assert_eq!((restored(&cache, &a), restored(&cache, &b)), (None, Some(32)), "the deletion is read back from the page cache");
+        rig.sim.ops()
+    };
+    let mut states = 0;
+    for op in 0..opening {
+        let rig = Rig { sim: SimFs::resume(&left), ..Rig::new() };
+        rig.sim.crash_at(op);
+        let _ = rig.try_open(config.clone());
+        let cut = rig.sim.crash_image().expect("the opening has that many operations");
+        for (bytes, dirs) in cut.variants(16) {
+            let rig = Rig { sim: cut.materialize(bytes, dirs), ..Rig::new() };
+            let (cache, _) = rig.open(config.clone());
+            let state = format!("power cut before operation {op} of the opening, {:?}, with {bytes:?} and {dirs:?}", cut.interrupted);
+            audit(&cache).unwrap_or_else(|e| panic!("{state}: {e}"));
+            assert_eq!(restored(&cache, &b), Some(32), "{state}");
+            states += 1;
+        }
+    }
+    assert!(states > 200, "{states} states");
 }
 
 #[test]
@@ -688,6 +958,26 @@ fn a_stale_namespace_is_emptied_before_anything_live_is_evicted() {
 }
 
 #[test]
+fn a_namespace_that_could_not_be_counted_still_counts_against_the_budget() {
+    let rig = Rig::new();
+    let old = Rig { sim: rig.sim.clone(), root: rig.root.clone(), ns: ns("an older build") };
+    let (cache, _) = old.open(cfg(1 << 20));
+    spill(&cache, &path(1, 4), &[32]);
+    drop(cache);
+    let budget = PATH + PATH / 2 + 8192;
+    // At the open, and at the count before an eviction: the other namespace cannot be listed.
+    rig.sim.inject(Fault { kind: OpKind::List, path_contains: old.ns.dir_name(), nth: 0, error: std::io::ErrorKind::Other });
+    let (cache, report) = rig.open(cfg(budget));
+    assert_eq!(report.foreign_bytes, 0, "the open could not look");
+    assert_eq!(cache.stats().foreign_bytes, PATH + 4096, "the writer looked again");
+    rig.sim.inject(Fault { kind: OpKind::List, path_contains: old.ns.dir_name(), nth: 0, error: std::io::ErrorKind::Other });
+    assert_eq!(spill(&cache, &path(2, 4), &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.stale_namespaces_removed, s.foreign_bytes, s.txns_committed), (1, 0, 1));
+    assert!(rig.log_bytes() + old.log_bytes() <= budget, "{} B and {} B", rig.log_bytes(), old.log_bytes());
+}
+
+#[test]
 fn only_a_directory_that_is_ours_or_empty_is_used() {
     let rig = Rig::new();
     // A directory with someone else's files and no marker is refused, and nothing in it is touched.
@@ -697,6 +987,10 @@ fn only_a_directory_that_is_ours_or_empty_is_used() {
     let err = rig.try_open(cfg(1 << 20)).err().unwrap();
     assert!(matches!(err, SsdCacheError::NotACacheDir(_)), "{err}");
     assert_eq!(rig.sim.list(&rig.root).unwrap().len(), 1);
+    // Nor is a file that only bears the name of the directory every fresh ext filesystem has.
+    rig.sim.rename(&stranger, &rig.root.join("lost+found")).unwrap();
+    assert!(matches!(rig.try_open(cfg(1 << 20)), Err(SsdCacheError::NotACacheDir(_))));
+    rig.sim.rename(&rig.root.join("lost+found"), &stranger).unwrap();
     // With the marker (a directory this code created, to which someone added a file) it opens.
     rig.sim.open(&rig.root.join(MARKER_FILE), crate::vfs::OpenOpts::CREATE).unwrap();
     let (cache, _) = rig.open(cfg(1 << 20));
@@ -709,6 +1003,19 @@ fn only_a_directory_that_is_ours_or_empty_is_used() {
     // A budget that cannot hold one restore point is a configuration error, not a silent no-op.
     let err = rig.try_open(cfg(STRIP + CKPT - 1)).err().unwrap();
     assert!(matches!(err, SsdCacheError::Config(_)), "{err}");
+}
+
+#[test]
+fn the_root_of_a_fresh_ext4_volume_is_an_empty_directory() {
+    let rig = Rig::new();
+    let reserved = rig.root.join("lost+found");
+    rig.sim.create_dir_all(&reserved).unwrap();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    assert_eq!(spill(&cache, &path(1, 4), &[32]), 1);
+    drop(cache);
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!((report.checkpoints, restored(&cache, &path(1, 4))), (1, Some(32)));
+    assert!(rig.sim.list(&rig.root).unwrap().iter().any(|e| e.name == "lost+found" && e.is_dir));
 }
 
 #[test]

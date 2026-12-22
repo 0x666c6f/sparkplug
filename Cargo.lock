@@ -883,9 +883,13 @@ name = "sparkplug-ssd-cache"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "clap",
  "crc32c",
  "libc",
  "rayon",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
  "tempfile",
  "tracing",
 ]

@@ -8,6 +8,9 @@
 //! unsynced bytes kept, dropped, torn block by block or replaced by noise, and unsynced directory
 //! operations kept, undone, or applied up to some point.
 //!
+//! A [`Fault`] makes one chosen operation fail instead of happening: a write or a flush, but also a
+//! read, an open, a stat or a listing. Those only look, so they are no crash points.
+//!
 //! Direct handles check what `O_DIRECT` demands (block-aligned offset, length and buffer), so the
 //! simulation also catches I/O the real drive would refuse.
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +23,8 @@ use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
 
 const B: usize = BLOCK as usize;
 
-/// The kinds of mutating operation; each one is a crash point.
+/// The kinds of operation. The first nine change the filesystem, and each one of them is a crash
+/// point; the others only look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpKind {
     Create,
@@ -32,6 +36,18 @@ pub enum OpKind {
     Remove,
     RemoveDir,
     SyncDir,
+    /// Opening a file that exists.
+    Open,
+    Read,
+    /// A file's length or the storage it occupies.
+    Stat,
+    /// Listing a directory.
+    List,
+}
+
+impl OpKind {
+    /// The operations that only look.
+    pub const LOOKS: [OpKind; 4] = [OpKind::Open, OpKind::Read, OpKind::Stat, OpKind::List];
 }
 
 /// What happens to bytes written since a file's last `sync_data` when the power goes.
@@ -132,6 +148,7 @@ struct Inner {
     locks: BTreeMap<usize, u64>,
     next_handle: u64,
     ops: u64,
+    reads: u64,
     trace: Vec<(OpKind, String)>,
     crash_at: Option<u64>,
     crashed: Option<CrashImage>,
@@ -277,12 +294,19 @@ impl SimFs {
         SimFs::from_tree(Tree::default())
     }
 
+    /// The filesystem of `image` as a process that starts now finds it when only the last process
+    /// went and not the power: every byte is there, and what was not flushed still is not.
+    pub fn resume(image: &CrashImage) -> SimFs {
+        SimFs::from_tree(image.tree.clone())
+    }
+
     fn from_tree(tree: Tree) -> SimFs {
         let inner = Inner {
             tree,
             locks: BTreeMap::new(),
             next_handle: 1,
             ops: 0,
+            reads: 0,
             trace: vec![],
             crash_at: None,
             crashed: None,
@@ -301,9 +325,19 @@ impl SimFs {
         g.crash_at = Some(g.ops + op);
     }
 
+    /// Cancels a scheduled crash that has not happened.
+    pub fn cancel_crash(&self) {
+        self.inner.lock().unwrap().crash_at = None;
+    }
+
     /// Mutating operations executed so far.
     pub fn ops(&self) -> u64 {
         self.inner.lock().unwrap().ops
+    }
+
+    /// File reads executed so far.
+    pub fn reads(&self) -> u64 {
+        self.inner.lock().unwrap().reads
     }
 
     /// The executed mutating operations, in order.
@@ -328,6 +362,24 @@ impl SimFs {
 
     pub fn inject(&self, fault: Fault) {
         self.inner.lock().unwrap().faults.push(fault);
+    }
+
+    /// Injected faults that have not fired.
+    pub fn pending_faults(&self) -> usize {
+        self.inner.lock().unwrap().faults.len()
+    }
+
+    /// Forgets the injected faults that have not fired. Returns how many there were.
+    pub fn clear_faults(&self) -> usize {
+        std::mem::take(&mut self.inner.lock().unwrap().faults).len()
+    }
+
+    /// Forgets the injected faults of `kind` that have not fired. Returns whether there were any.
+    pub fn forget_faults(&self, kind: OpKind) -> bool {
+        let faults = &mut self.inner.lock().unwrap().faults;
+        let before = faults.len();
+        faults.retain(|f| f.kind != kind);
+        faults.len() < before
     }
 
     /// Total bytes the filesystem can hold; `free_bytes` is what is left of it.
@@ -374,6 +426,26 @@ impl Inner {
             self.crashed = Some(CrashImage { tree: self.tree.clone(), ops: self.ops, interrupted: Some((kind, name)) });
             return Err(crashed());
         }
+        self.fault(kind, &name)?;
+        self.ops += 1;
+        self.clock += 1;
+        self.trace.push((kind, name));
+        Ok(())
+    }
+
+    /// Accounts for one operation that only looks: an injected fault, or go ahead.
+    fn look(&mut self, kind: OpKind, path: impl FnOnce(&Inner) -> PathBuf) -> io::Result<()> {
+        self.alive()?;
+        if !self.faults.is_empty() {
+            let name = path(self).to_string_lossy().into_owned();
+            self.fault(kind, &name)?;
+        }
+        self.reads += (kind == OpKind::Read) as u64;
+        Ok(())
+    }
+
+    /// Fails if an injected fault is due.
+    fn fault(&mut self, kind: OpKind, name: &str) -> io::Result<()> {
         if let Some(i) = self.faults.iter().position(|f| f.kind == kind && name.contains(&f.path_contains)) {
             if self.faults[i].nth == 0 {
                 let f = self.faults.remove(i);
@@ -381,9 +453,6 @@ impl Inner {
             }
             self.faults[i].nth -= 1;
         }
-        self.ops += 1;
-        self.clock += 1;
-        self.trace.push((kind, name));
         Ok(())
     }
 
@@ -413,8 +482,8 @@ impl Vfs for SimFs {
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<DirEntry>> {
-        let g = self.inner.lock().unwrap();
-        g.alive()?;
+        let mut g = self.inner.lock().unwrap();
+        g.look(OpKind::List, |_| dir.to_path_buf())?;
         if !g.tree.dirs.contains(dir) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no such directory"));
         }
@@ -437,8 +506,11 @@ impl Vfs for SimFs {
     fn open(&self, path: &Path, opts: OpenOpts) -> io::Result<Arc<dyn VFile>> {
         let mut g = self.inner.lock().unwrap();
         g.alive()?;
-        let id = match g.tree.names.get(path) {
-            Some(&id) => id,
+        let id = match g.tree.names.get(path).copied() {
+            Some(id) => {
+                g.look(OpKind::Open, |_| path.to_path_buf())?;
+                id
+            }
             None if opts.create => {
                 if !path.parent().is_some_and(|d| g.tree.dirs.contains(d)) {
                     return Err(io::Error::new(io::ErrorKind::NotFound, "no such directory"));
@@ -533,8 +605,8 @@ impl SimFile {
 
 impl VFile for SimFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let g = self.fs.lock().unwrap();
-        g.alive()?;
+        let mut g = self.fs.lock().unwrap();
+        g.look(OpKind::Read, |g| g.path_of(self.id))?;
         self.check_direct(offset, buf)?;
         let f = &g.tree.files[self.id];
         let (start, end) = (offset as usize, offset as usize + buf.len());
@@ -589,14 +661,14 @@ impl VFile for SimFile {
     }
 
     fn size(&self) -> io::Result<u64> {
-        let g = self.fs.lock().unwrap();
-        g.alive()?;
+        let mut g = self.fs.lock().unwrap();
+        g.look(OpKind::Stat, |g| g.path_of(self.id))?;
         Ok(g.tree.files[self.id].data.len() as u64)
     }
 
     fn allocated(&self) -> io::Result<u64> {
-        let g = self.fs.lock().unwrap();
-        g.alive()?;
+        let mut g = self.fs.lock().unwrap();
+        g.look(OpKind::Stat, |g| g.path_of(self.id))?;
         Ok(g.tree.files[self.id].allocated())
     }
 
@@ -810,5 +882,45 @@ mod tests {
         assert!(b.sync_data().is_ok(), "other files are not affected");
         assert_eq!(m.sync_data().unwrap_err().kind(), io::ErrorKind::StorageFull);
         assert!(m.sync_data().is_ok(), "a fault fires once");
+    }
+
+    #[test]
+    fn looking_can_fail_too_and_is_no_crash_point() {
+        let (fs, dir) = fs_with_dir();
+        let path = dir.join("MANIFEST-1");
+        let f = fs.open(&path, OpenOpts::CREATE).unwrap();
+        f.write_at(0, b"bytes").unwrap();
+        let ops = fs.ops();
+        let look = |kind: OpKind| -> io::Result<()> {
+            match kind {
+                OpKind::Open => fs.open(&path, OpenOpts::READ).map(drop),
+                OpKind::Read => f.read_at(0, &mut [0u8; 5]),
+                OpKind::Stat => f.size().map(drop),
+                OpKind::List => fs.list(&dir).map(drop),
+                _ => unreachable!("{kind:?} changes the filesystem"),
+            }
+        };
+        for kind in OpKind::LOOKS {
+            let place = if kind == OpKind::List { "ns" } else { "MANIFEST" };
+            fs.inject(Fault { kind, path_contains: place.into(), nth: 0, error: io::ErrorKind::PermissionDenied });
+            for other in OpKind::LOOKS.iter().filter(|k| **k != kind) {
+                look(*other).unwrap();
+            }
+            assert_eq!(look(kind).unwrap_err().kind(), io::ErrorKind::PermissionDenied, "{kind:?}");
+            look(kind).unwrap();
+        }
+        assert_eq!((fs.ops(), fs.trace().len() as u64), (ops, ops));
+        assert_eq!(fs.reads(), 4, "one in each round about another kind, and the one after the fault");
+        fs.inject(Fault { kind: OpKind::Read, path_contains: "elsewhere".into(), nth: 0, error: io::ErrorKind::Other });
+        look(OpKind::Read).unwrap();
+        assert_eq!((fs.forget_faults(OpKind::Stat), fs.pending_faults()), (false, 1));
+        assert_eq!((fs.forget_faults(OpKind::Read), fs.pending_faults()), (true, 0));
+        fs.inject(Fault { kind: OpKind::Read, path_contains: "elsewhere".into(), nth: 0, error: io::ErrorKind::Other });
+        assert_eq!((fs.clear_faults(), fs.pending_faults()), (1, 0));
+        // A crash that was scheduled and cancelled does not happen.
+        fs.crash_at(0);
+        fs.cancel_crash();
+        f.write_at(0, b"after").unwrap();
+        assert!(!fs.has_crashed());
     }
 }

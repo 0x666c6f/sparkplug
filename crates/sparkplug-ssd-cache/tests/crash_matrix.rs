@@ -62,6 +62,7 @@ fn cfg(budget: u64, observer: Option<Arc<dyn Observer>>) -> SsdCacheConfig {
         manifest_slack_bytes: 3 * 4096,
         io: IoMode::Auto,
         observer,
+        ..SsdCacheConfig::default()
     }
 }
 
