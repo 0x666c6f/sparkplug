@@ -134,6 +134,11 @@ pub struct EngineArgs {
     /// The drafts may differ, the emitted tokens do not.
     #[arg(long, env = "SPARKPLUG_NO_DRAFT_SCREEN", value_parser = boolean())]
     pub no_draft_screen: bool,
+    /// Pack the scales of MXFP4 experts in device memory at start-up (MXFP4-S2, ADR-013 §4), so that
+    /// a step reads 4% fewer bytes of them: the trunk's in recipe `mxfp4`, the drafter's in every
+    /// one. The tokens are the same either way. Without effect unless the weights are in device memory.
+    #[arg(long, env = "SPARKPLUG_PACKED_SCALES", value_parser = boolean())]
+    pub packed_scales: bool,
     /// Run every step on one stream instead of running its routed experts beside the mixer on a
     /// second stream (ADR-013 §3). The tokens are the same either way.
     #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM", value_parser = boolean())]

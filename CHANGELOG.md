@@ -14,6 +14,9 @@ All notable changes to this project are documented in this file. The format is b
   `sparkplug convert --drafter DIR` the artifact also has Meta's DFlash-2 drafter, for up to 7 drafts in a step
   (`--mtp-k 7 --k-policy fixed`). Both run on the reference backend; there are no GPU kernels for them yet
   ([docs/MUSE_W7.md](docs/MUSE_W7.md)).
+- `--packed-scales` packs the scales of MXFP4 experts in device memory at start-up, so that a step reads 4% fewer bytes
+  of them. The tokens are the same either way. It is off by default and has not run on a GPU yet
+  ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
 
 ### Changed
 

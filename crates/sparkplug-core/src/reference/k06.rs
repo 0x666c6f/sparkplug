@@ -23,6 +23,9 @@ pub fn experts(m: &mut Mem, a: &SpkExpertArgs, kind: Kind) -> Result<(), Backend
     if a.experts.format != want as u32 {
         return invalid(format!("expert kernel {:?} given format {}", want, a.experts.format));
     }
+    if kind == Kind::Mxfp4 && a.experts.aux != 0 {
+        return invalid("MXFP4 experts with S2 planes: a device's (`Backend::s2_pack`)");
+    }
     let g = ExpertGeom { n_mid: a.experts.n as usize, k_lat: a.experts.k as usize };
     let stride = a.experts.stride_bytes;
     let record = match kind {

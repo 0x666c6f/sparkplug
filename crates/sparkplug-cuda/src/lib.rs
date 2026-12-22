@@ -259,6 +259,14 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     fn crc32c(&mut self, dev: sparkplug_core::backend::Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
         self.inner.crc32c(dev, bytes).map(Some)
     }
+    fn s2_pack(
+        &mut self,
+        experts: &sparkplug_core::backend::SpkWeight,
+        image: sparkplug_core::backend::Dev,
+        install: bool,
+    ) -> Result<Option<sparkplug_core::backend::SpkS2Stats>, BackendError> {
+        self.inner.s2_pack(experts, image, install)
+    }
 }
 
 #[cfg(feature = "cuda")]

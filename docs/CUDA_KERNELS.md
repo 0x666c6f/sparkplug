@@ -573,6 +573,22 @@ copy is lever L2 in [SPEC.md](SPEC.md) §4.
 - One token, ten routes: 185.6 µs (180.1 GB/s) against 306.5 µs (109.0 GB/s) on `k_expert`
   ([M2_NOTES.md](M2_NOTES.md) §9).
 
+**Packed scales (MXFP4-S2, `--packed-scales`, off; not measured on the device yet).** Where the exponents
+of a row lie within 3 of the least one, a base and two bits a group say the same: 58,112 B of scales an
+expert instead of 196,608 B, 4.14% less of its 3,342,336 B (`kernels/k08_s2.cuh`; ADR-013 §4).
+
+- `Backend::s2_pack` packs a tensor when the engine starts, reads every exponent back, and puts the
+  planes where the W1 scales were. The artifact does not change, and no memory is added: the records
+  keep their stride, and the image is freed again.
+- A row that spans more ("far") keeps its original exponents: W2's in the W2 scale plane, which stays,
+  W1's in the rest of the plane, which has room for 1,674 rows an expert. An expert with more of them
+  leaves its whole tensor as it was.
+- `SpkWeight.aux` of an MXFP4 tensor is the address of its planes, or 0. With planes, K08 runs `k_s2_line`
+  (up to eight rows) and `k_s2_wide` instead of `k_expert_line` and `k_expert`: the same MMAs and the
+  same sums in the same order, so `h`, `y` and `out` have the same bits.
+- The copies in device memory no longer have the CRC32C of the artifact's sections. Only residency
+  `device` is packed; a mapped artifact never is.
+
 ### K09 `gdp_decode`
 
 One launch per GDP mixer per step. Math transcribed from

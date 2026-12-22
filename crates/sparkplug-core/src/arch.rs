@@ -315,6 +315,29 @@ pub trait BoundArch: Send {
     fn enable_dual_stream(&mut self) -> bool {
         false
     }
+    /// Packs the scales of the program's MXFP4 experts where they are (`Backend::s2_pack`): K08 then
+    /// reads 4% fewer bytes of an expert, and computes the same bits. Called once, before the first
+    /// launch, and only when the weights are copies of the engine's own
+    /// ([`Residency::Device`](crate::weights::Residency)): it writes into them.
+    fn pack_scales(&mut self, backend: &mut dyn Backend) -> Result<PackedScales, ArchError> {
+        let _ = backend;
+        Ok(PackedScales::default())
+    }
+}
+
+/// What [`BoundArch::pack_scales`] found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PackedScales {
+    /// Tensors of MXFP4 experts the backend looked at, and those whose scales are packed now. The
+    /// others stay as they were loaded.
+    pub tensors: u32,
+    pub packed: u32,
+    /// The experts of all of them, and their rows of W1 and of W2 that keep the original exponents.
+    pub experts: u64,
+    pub w1_far: u64,
+    pub w2_far: u64,
+    /// The most such rows of W1 in one expert.
+    pub most_w1_far: u32,
 }
 
 #[cfg(test)]

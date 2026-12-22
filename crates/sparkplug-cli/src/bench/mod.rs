@@ -110,6 +110,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
             "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "step_batch": e.step_batch, "mtp_full_batch": e.mtp_full_batch,
             "drafts": e.drafts.argv(),
             "head_audit": e.head_audit, "no_telemetry": e.no_telemetry, "precapture": name_of(&e.precapture),
+            "packed_scales": e.packed_scales,
         },
     })
 }
@@ -131,6 +132,7 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--router-cum-mass", e.router_cum_mass != 0.90),
         ("--router-unpruned-blocks", e.router_unpruned_blocks != [27]),
         ("--no-router-pruning", e.no_router_pruning),
+        ("--packed-scales", e.packed_scales),
         ("--no-head-screen", e.no_head_screen),
         ("--no-draft-screen", e.no_draft_screen),
         ("--no-dual-stream", e.no_dual_stream),
@@ -381,6 +383,7 @@ mod tests {
             &["--no-head-screen"],
             &["--no-draft-screen"],
             &["--no-dual-stream"],
+            &["--packed-scales"],
             &["--step-batch", "1"],
             &["--mtp-full-batch", "8"],
             &["--head-audit", "64"],

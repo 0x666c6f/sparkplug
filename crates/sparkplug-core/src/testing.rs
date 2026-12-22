@@ -366,6 +366,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
         self.inner.crc32c(dev, bytes)
     }
+    fn s2_pack(&mut self, experts: &SpkWeight, image: Dev, install: bool) -> Result<Option<SpkS2Stats>, BackendError> {
+        self.inner.s2_pack(experts, image, install)
+    }
     fn has_dense_kernels(&self) -> bool {
         self.inner.has_dense_kernels()
     }

@@ -1703,6 +1703,34 @@ impl BoundArch for BoundHybrid {
         self.dual
     }
 
+    /// The trunk's experts, if the recipe has them in MXFP4, and the drafter's, one tensor after the
+    /// other through one image. A tensor the backend does not find usable stays as it is.
+    fn pack_scales(&mut self, backend: &mut dyn Backend) -> Result<PackedScales, ArchError> {
+        let trunk = self.blocks.iter_mut().filter_map(|b| if let FfnW::Moe(m) = &mut b.ffn { Some(&mut m.experts) } else { None });
+        let all = trunk.chain(self.mtp.iter_mut().map(|m| &mut m.moe.experts));
+        let experts: Vec<&mut SpkWeight> = all.filter(|w| w.format == TensorFormat::Mxfp4 as u32).collect();
+        let planes = |w: &SpkWeight| w.bytes / w.stride_bytes.max(1) * (w.sub_offsets[2] - w.sub_offsets[1]);
+        let Some(bytes) = experts.iter().map(|w| planes(w)).max() else { return Ok(PackedScales::default()) };
+        let image = backend.alloc(bytes, MemClass::Scratch)?;
+        let done = experts.into_iter().try_fold(PackedScales::default(), |mut sum, w| {
+            if let Some(s) = backend.s2_pack(w, image.dev, true)? {
+                sum.tensors += 1;
+                sum.experts += s.experts as u64;
+                sum.w1_far += s.w1_far as u64;
+                sum.w2_far += s.w2_far as u64;
+                sum.most_w1_far = sum.most_w1_far.max(s.most_w1_far);
+                if s.usable != 0 {
+                    sum.packed += 1;
+                    // The planes took the place of the W1 scale planes.
+                    w.aux = w.dev + w.sub_offsets[1];
+                }
+            }
+            Ok(sum)
+        });
+        backend.free(image);
+        done
+    }
+
     /// Lever L1. The draft head is the LM head's rows at the shortlist's ids (the converter
     /// selects them), and the Q2 search runs row by row, so the draft head's Q2 copy is the LM
     /// head's copy at those rows: gathered here once (`layouts::q2_gather_rows`), not searched

@@ -137,6 +137,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--no-head-screen` | off | always use the full INT4-g32 head, for the drafts too. `--no-draft-screen` does it for the drafts alone |
 | `--no-draft-screen` | off | the drafter reads its whole head instead of its Q2 screen (lever L1); the drafts may differ, the emitted tokens do not |
 | `--no-dual-stream` | off | run a step's routed experts on the mixer's stream instead of a second one ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3); the tokens are the same either way |
+| `--packed-scales` | off | pack the scales of MXFP4 experts in device memory at start-up (MXFP4-S2, [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4): 4% fewer bytes an expert, the same tokens; without effect unless the weights are in device memory |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
 | `--default-top-p F` | `1.0` | |
 | `--default-min-p F` | `0.005` | |
@@ -235,7 +236,7 @@ as the server. `--show-reasoning` is not built (§1.4).
 | `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `runtime_profile`, `mean_a`, `cache`, `itl_us`) |
 | `--stats` | off | print the runtime profile, TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
-| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream` | as `serve` | |
+| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
@@ -291,7 +292,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--trace-out FILE.jsonl` | none | JSONL flight record of the run, as `serve` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 0 when at least one gate was judged and all of them passed; 8 when one failed or was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend) |
-| `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--no-telemetry`, router flags | as `serve` | |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|

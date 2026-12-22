@@ -4,7 +4,7 @@ use std::ffi::{c_void, CStr};
 
 use sparkplug_core::backend::*;
 use sparkplug_core::error::BackendError;
-use sparkplug_core::weights::HostRegion;
+use sparkplug_core::weights::{HostRegion, TensorFormat};
 
 use crate::ffi::{self, SpkGraph, SpkRt, SpkStatus};
 
@@ -398,6 +398,19 @@ impl Device {
         // SAFETY: the caller guarantees the range is device-readable; the out pointer is valid.
         self.check(unsafe { ffi::spk_rt_crc32c(self.rt, dev as *const c_void, bytes, &mut crc) }, "spk_rt_crc32c")?;
         Ok(crc)
+    }
+
+    /// S2 planes of MXFP4 experts [4096, 768], the geometry their kernels are built for
+    /// (`kernels/k08_s2.cu`); `None` for any other tensor.
+    pub fn s2_pack(&mut self, experts: &SpkWeight, image: Dev, install: bool) -> Result<Option<SpkS2Stats>, BackendError> {
+        if experts.format != TensorFormat::Mxfp4 as u32 || (experts.n, experts.k) != (4096, 768) {
+            return Ok(None);
+        }
+        let mut stats = SpkS2Stats::default();
+        // SAFETY: the caller guarantees that the experts are device-readable, and with `install` its own
+        // to write, and that `image` has room for their planes; the out pointer is valid.
+        self.check(unsafe { ffi::spk_rt_s2_pack(self.rt, experts, image as *mut c_void, install as u32, &mut stats) }, "spk_rt_s2_pack")?;
+        Ok(Some(stats))
     }
 }
 

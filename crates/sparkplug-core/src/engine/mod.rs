@@ -148,6 +148,10 @@ pub struct EngineConfig {
     pub telemetry: TelemetryConfig,
     /// The runtime profile asked for (`--profile`, ADR-011); `auto` follows the artifact.
     pub runtime_profile: RuntimeProfile,
+    /// MXFP4-S2 (`--packed-scales`; off): the scales of MXFP4 experts are packed in device memory
+    /// when the engine starts (`BoundArch::pack_scales`). Without effect unless the weights are in
+    /// device memory. The tokens are the same either way.
+    pub packed_scales: bool,
     /// Dual stream (ADR-013 §3; on unless `--no-dual-stream`): a step's MoE blocks run their
     /// routed experts beside the mixer, on the backend's second stream. The tokens are the same
     /// either way.
@@ -180,6 +184,7 @@ impl Default for EngineConfig {
             cache: CacheConfig::default(),
             telemetry: TelemetryConfig::default(),
             runtime_profile: RuntimeProfile::Auto,
+            packed_scales: false,
             dual_stream: true,
         }
     }

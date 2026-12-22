@@ -2,6 +2,7 @@
 use std::collections::VecDeque;
 
 use super::request::RequestState;
+use crate::arch::PackedScales;
 use crate::ids::RequestId;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -37,6 +38,8 @@ pub struct EngineStats {
     pub step_graphs: u64,
     pub graph_programs: u64,
     pub graph_capture_us: u64,
+    /// What `EngineConfig::packed_scales` did when the engine started.
+    pub packed_scales: PackedScales,
     /// The largest number of requests ever between `Admitted` and `Finalizing` at once (I1: 1).
     pub max_active: u32,
     /// The requests with a slot and the ones waiting, at one moment: together at most the requests

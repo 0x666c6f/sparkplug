@@ -152,8 +152,27 @@ pub struct SpkWeight {
     pub reserved: u32,
     pub stride_bytes: u64,
     pub sub_offsets: [u64; 4],
+    /// The WHT64 sign mask of W25 experts. For MXFP4 experts 0, or the device address of their S2
+    /// planes ([`Backend::s2_pack`]): K08 then reads the scales from those.
     pub aux: u64,
 }
+
+/// What [`Backend::s2_pack`] found in a tensor of MXFP4 experts (`SpkS2Stats` of sparkplug_s2.h).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpkS2Stats {
+    pub experts: u32,
+    /// Rows of W1 and of W2 that keep their original exponents: they span more than 3.
+    pub w1_far: u32,
+    pub w2_far: u32,
+    /// The most such rows of W1 in one expert, whose plane has room for 1,674.
+    pub most_w1_far: u32,
+    /// Exponents that did not read back as they were.
+    pub changed: u32,
+    /// 1: every scale reads back, and every far row found room.
+    pub usable: u32,
+}
+const _: () = assert!(std::mem::size_of::<SpkS2Stats>() == 24);
 
 /// The 512-byte step control block (ARCHITECTURE.md §5.3).
 #[repr(C)]
@@ -1517,6 +1536,19 @@ pub trait Backend: Send {
     /// has no such kernel.
     fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
         let _ = (dev, bytes);
+        Ok(None)
+    }
+    /// Packs the scales of a tensor of MXFP4 experts into S2 planes (CUDA_KERNELS.md K08) at
+    /// `image`, line-aligned backend memory as large as the experts' W1 scale planes
+    /// (`sub_offsets[2] - sub_offsets[1]` bytes each), and reads every scale back. When the result is
+    /// `usable`, K08 computes the same bits from the planes: from `image` itself, or, with `install`,
+    /// from the place of the W1 scale planes, which they then overwrite. The caller says which in
+    /// [`SpkWeight::aux`]: the address of the first plane.
+    ///
+    /// Experts to `install` in are the caller's own copy, never a mapped artifact. `None`, and
+    /// nothing written, when the backend packs no such tensor.
+    fn s2_pack(&mut self, experts: &SpkWeight, image: Dev, install: bool) -> Result<Option<SpkS2Stats>, BackendError> {
+        let _ = (experts, image, install);
         Ok(None)
     }
     /// Whether [`Backend::launch_dense`] runs the dense GQA families K15 and K16.

@@ -39,7 +39,7 @@ use super::k::{Drafts, KRule};
 use super::prefill::Turns;
 use super::window::Drafting;
 use super::*;
-use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, ProgramOutputs, ScratchMap, StepPart, StepShape, WindowLimits};
+use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PackedScales, ProgramOutputs, ScratchMap, StepPart, StepShape, WindowLimits};
 use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
 use crate::profile::ResolvedProfile;
@@ -103,6 +103,8 @@ pub(super) struct Runner {
     pub(super) graphs: HashMap<StepShape, Option<GraphId>>,
     /// Control blocks and slot records on their way to control memory and back.
     bytes: Vec<u8>,
+    /// What `EngineConfig::packed_scales` did.
+    packed_scales: PackedScales,
     // Keeps adopted weight memory alive for as long as the backend may read it.
     pub(super) _weights: Arc<dyn WeightStore>,
 }
@@ -137,6 +139,7 @@ pub(crate) fn engine_thread(
         }
     };
     runner.publish_state(&sh);
+    sh.stat(|s| s.packed_scales = runner.packed_scales);
     sh.set_health(Health::Ready);
     let _ = ready.send(Ok(()));
     let mut active: Vec<Active> = Vec::new();
@@ -446,6 +449,11 @@ impl Runner {
         if head_screen && cfg.head.draft_screen && k_max > 0 {
             bound.enable_draft_screen(backend.as_mut(), cfg.head.margin, cfg.head.cap)?;
         }
+        // This writes into the weights: into the engine's own copies, never into a mapped file.
+        let packed_scales = match weights.residency() {
+            Residency::Device if cfg.packed_scales => bound.pack_scales(backend.as_mut())?,
+            _ => PackedScales::default(),
+        };
         if cfg.dual_stream {
             bound.enable_dual_stream();
         }
@@ -483,6 +491,7 @@ impl Runner {
             since_audit: 0,
             graphs: HashMap::new(),
             bytes: vec![],
+            packed_scales,
             _weights: weights,
         })
     }

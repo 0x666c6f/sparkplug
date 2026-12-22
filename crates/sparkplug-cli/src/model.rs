@@ -469,6 +469,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
         ..Default::default()
     };
     cfg.head = head_config(e);
+    cfg.packed_scales = e.packed_scales;
     cfg.dual_stream = !e.no_dual_stream;
     cfg.step_batch = e.step_batch;
     cfg.full_k_batch = e.mtp_full_batch;
@@ -489,6 +490,18 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
     let k = engine.info().effective_k(e.mtp_k);
     if k != e.mtp_k {
         tracing::info!("--mtp-k {}: this artifact and backend run K = {k}", e.mtp_k);
+    }
+    if e.packed_scales {
+        let s = engine.stats().packed_scales;
+        tracing::info!(
+            tensors = s.tensors,
+            packed = s.packed,
+            experts = s.experts,
+            w1_far_rows = s.w1_far,
+            w2_far_rows = s.w2_far,
+            most_w1_far_rows = s.most_w1_far,
+            "expert scales packed"
+        );
     }
     // Without a drafter's program (max_k 0) there is no acceptance to lose.
     if let Some(what) = unfused_drafter(art).filter(|_| engine.info().max_k > 0) {

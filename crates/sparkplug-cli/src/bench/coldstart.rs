@@ -78,6 +78,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
     for (on, flag) in [
         (e.serial_start, "--serial-start"),
         (e.no_router_pruning, "--no-router-pruning"),
+        (e.packed_scales, "--packed-scales"),
         (e.no_head_screen, "--no-head-screen"),
         (e.no_draft_screen, "--no-draft-screen"),
         (e.no_dual_stream, "--no-dual-stream"),
