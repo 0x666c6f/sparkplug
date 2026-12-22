@@ -7,6 +7,7 @@ against the mock server in ``mock_openai.py``.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import itertools
 import json
@@ -25,7 +26,8 @@ TOOLS = HERE.parent
 sys.path[:0] = [str(TOOLS), str(HERE)]
 
 import evalkit as kit  # noqa: E402
-from mock_openai import MockServer  # noqa: E402
+import openai_parity as parity  # noqa: E402
+from mock_openai import FAULTS, MAIN_LACKS, MockServer  # noqa: E402
 
 
 class HarnessTest(unittest.TestCase):
@@ -474,6 +476,202 @@ class ReportTest(HarnessTest):
         shown = kit.table(["a", "b"], [["x|y", None], ["1\n2", 0]])
         self.assertEqual(shown, "| a | b |\n|---|---|\n| x\\|y | – |\n| 1 2 | 0 |")
         self.assertEqual((kit.number(1234.56), kit.number(None)), ("1,234.6", None))
+
+
+# --- Conformance --------------------------------------------------------------------------------
+
+# What each fault must be caught by, at least. Every check is here, so every check is known to be able to fail.
+CAUGHT = {
+    "content_type": "models.list chat.sync completions.sync responses.sync tokenize.text",
+    "model_listed_twice": "models.list",
+    "model_page_differs": "models.retrieve",
+    "model_unchecked": "models.unknown errors.unknown_model",
+    "null_finish": "chat.sync",
+    "usage_sum": "chat.sync chat.stream_usage completions.sync responses.sync",
+    "ignores_budget": "chat.budget responses.incomplete",
+    "budget_says_stop": "chat.budget",
+    "ignores_max_completion_tokens": "chat.budget",
+    "parts_differ": "chat.parts",
+    "developer_dropped": "chat.roles",
+    "conversation_forgotten": "chat.roles",
+    "stop_included": "chat.stop",
+    "stop_streamed": "chat.stop",
+    "seed_ignored": "chat.sampling n.sampled",
+    "temperature_ignored": "chat.sampling n.sampled",
+    "logprobs_short": "chat.logprobs",
+    "logprobs_unsorted": "chat.logprobs",
+    "no_done": "chat.stream completions.stream",
+    "event_after_done": "chat.stream",
+    "chunk_ids": "chat.stream",
+    "stream_head": "chat.stream",
+    "no_role": "chat.stream",
+    "finish_twice": "chat.stream",
+    "no_finish": "chat.stream",
+    "cut_streams": "chat.stream",
+    "usage_unasked": "chat.stream",
+    "usage_missing": "chat.stream_usage",
+    "usage_with_choices": "chat.stream_usage",
+    "stream_differs": "chat.stream_equals_sync tools.stream n.stream",
+    "tool_name_wrong": "tools.named tools.stream tools.required tools.auto responses.tools",
+    "tool_index_missing": "tools.stream",
+    "tool_id_repeated": "tools.stream",
+    "arguments_object": "tools.named tools.stream",
+    "arguments_broken": "tools.named tools.stream tools.required tools.auto responses.tools",
+    "tools_despite_none": "tools.none",
+    "call_not_made": "tools.named tools.stream tools.required responses.tools",
+    "two_calls": "tools.parallel",
+    "tool_finish_stop": "tools.named tools.auto",
+    "tool_result_ignored": "tools.roundtrip responses.tool_roundtrip",
+    "choice_unchecked": "tools.unknown_choice",
+    "format_ignored": "format.json_object format.json_schema responses.format",
+    "format_extra_key": "format.json_schema",
+    "format_unchecked": "format.invalid",
+    "format_text_differs": "format.text",
+    "n_ignored": "n.sync n.sampled n.stream",
+    "n_index_zero": "n.sync",
+    "n_prompt_counted_each": "n.sync",
+    "n_same": "n.sampled",
+    "n_unchecked": "n.invalid",
+    "prediction_echoed": "prediction.same_answer",
+    "prediction_param": "prediction.invalid",
+    "completion_default_long": "completions.default_budget",
+    "completion_order": "completions.list",
+    "echo_ignored": "completions.echo",
+    "tokens_miscounted": "completions.tokens",
+    "columns_uneven": "completions.logprobs",
+    "response_sequence": "responses.stream",
+    "response_event_name": "responses.stream",
+    "response_done_marker": "responses.stream",
+    "response_text_differs": "responses.stream",
+    "response_says_completed": "responses.incomplete",
+    "response_no_text": "responses.sync",
+    "previous_ignored": "responses.previous",
+    "instructions_dropped": "responses.items",
+    "input_unchecked": "responses.invalid",
+    "response_call_missing": "responses.tools",
+    "response_format_ignored": "responses.format",
+    "tokenize_count": "tokenize.text",
+    "detokenize_lossy": "tokenize.roundtrip",
+    "detokenize_unchecked": "detokenize.invalid",
+    "chat_count": "tokenize.chat",
+    "error_plain": "errors.wrong_type errors.key models.unknown",
+    "error_200": "errors.wrong_type errors.key models.unknown prediction.invalid",
+    "error_param": "errors.wrong_type errors.out_of_range tools.unknown_choice",
+    "error_stream_200": "errors.before_stream",
+    "key_unchecked": "errors.key",
+    "no_allow": "errors.method",
+    "context_unchecked": "errors.context_length",
+    "json_unchecked": "errors.invalid_json",
+    "messages_unchecked": "errors.missing_messages errors.empty_messages",
+    "path_unchecked": "errors.unknown_path",
+}
+# Faults the conformance suite does not look for: the probe and the needle suite do.
+ELSEWHERE = {"leaks_slots", "abort_breaks_others", "abort_breaks_later", "abort_changes_text", "needle_missed"}
+
+
+class ParityTest(HarnessTest):
+    def outcomes(self, names=None, **server) -> dict[str, dict]:
+        """What the checks say of a mock server set up like this."""
+        with MockServer(max_model_len=2000, **server) as running:
+            suite = parity.Suite(target_of(running))
+            checks = [one for one in parity.CHECKS if names is None or one.name in names]
+            return {one.name: parity.run_check(one, suite) for one in checks}
+
+    def test_a_server_that_keeps_every_promise_passes_every_check(self):
+        for name, result in self.outcomes(api_key="k").items():
+            self.assertEqual((result["outcome"], result["problems"]), (kit.PASS, []), name)
+
+    def test_every_fault_is_caught(self):
+        self.assertEqual(CAUGHT.keys() | ELSEWHERE, FAULTS)
+        for fault, names in CAUGHT.items():
+            with self.subTest(fault):
+                results = self.outcomes(names.split(), api_key="k", faults=[fault])
+                outcomes = {name: result["outcome"] for name, result in results.items()}
+                self.assertEqual(outcomes, dict.fromkeys(names.split(), kit.FAIL))
+                self.assertTrue(all(result["problems"] for result in results.values()))
+
+    def test_every_check_can_fail(self):
+        caught = {name for names in CAUGHT.values() for name in names.split()}
+        self.assertEqual(caught, {one.name for one in parity.CHECKS})
+        self.assertTrue(all(inspect.isgeneratorfunction(one.run) for one in parity.CHECKS))
+
+    def test_a_server_without_a_feature_says_so_and_does_not_fail(self):
+        results = self.outcomes(without=MAIN_LACKS - {"error_bodies"})
+        unsupported = {name for name, r in results.items() if r["outcome"] == parity.UNSUPPORTED}
+        self.assertEqual({name.split(".")[0] for name in unsupported},
+                         {"models", "n", "format", "prediction", "completions", "responses", "tokenize", "detokenize"})
+        others = {r["outcome"] for name, r in results.items() if name not in unsupported}
+        self.assertEqual(others, {kit.PASS, parity.NOT_APPLICABLE})
+        self.assertTrue(all(r["notes"] for name, r in results.items() if name in unsupported))
+        gate = parity.judge(list(results.values()))
+        self.assertEqual(gate.verdict, kit.UNJUDGED)
+        self.assertEqual(kit.exit_code([gate], strict=False), kit.OK)
+
+    def test_the_core_may_not_be_unsupported(self):
+        def refused(_suite):
+            """Never works."""
+            raise parity.Unsupported("no such path")
+            yield
+
+        for core, outcome in ((True, kit.FAIL), (False, parity.UNSUPPORTED)):
+            result = parity.run_check(parity.Check("x", "", refused, core, False), None)
+            self.assertEqual(result["outcome"], outcome)
+        core = {one.name for one in parity.CHECKS if one.core}
+        self.assertGreaterEqual(core, {"models.list", "chat.sync", "chat.stream"})
+
+    def test_sparkplugs_own_promises_are_notes_on_another_server(self):
+        for fault, name in (("error_param", "errors.wrong_type"), ("stream_differs", "chat.stream_equals_sync")):
+            result = self.outcomes([name], owner="vllm", faults=[fault])[name]
+            self.assertEqual((result["outcome"], len(result["notes"])), (kit.PASS, 1), result)
+
+    def test_a_reasoning_model_gets_room_to_answer(self):
+        with MockServer(answers={"Say hello": ""}) as server:
+            suite = parity.Suite(target_of(server))
+            self.assertEqual((suite.room, suite.call_room), (1024, 1024))
+        with MockServer() as server:
+            suite = parity.Suite(target_of(server))
+            self.assertEqual((suite.room, suite.call_room, suite.brief), (64, 256, {"reasoning_effort": "none"}))
+
+    def test_calls_the_model_writes_by_itself_get_more_room(self):
+        with MockServer() as server:
+            suite = parity.Suite(target_of(server))
+            for one in parity.CHECKS:
+                if one.name in ("tools.required", "tools.auto", "tools.parallel"):
+                    self.assertEqual(parity.run_check(one, suite)["outcome"], kit.PASS)
+            self.assertEqual([body["max_tokens"] for body in server.seen if body.get("tools")], [256] * 5)
+
+    def test_shapes(self):
+        for spec, value, expected in (
+            ({"a": int, "b?": str}, {"a": 1, "c": 2}, []),
+            ({"a": int, "b?": str}, {"b": 2}, ["x.a is missing", "x.b is 2, not str"]),
+            ({"a": int}, [], ["x is [], not an object"]),
+            ([{"a": 1}], [{"a": 1}, {"a": 2}], ["x[1].a is 2, not 1"]),
+            ([int], {}, ["x is {}, not an array"]),
+            ({"stop", "length"}, "stop", []),
+            ({"stop", "length"}, None, ["x is null, not one of length, stop"]),
+            ((str, None), None, []),
+            ((str, None), 3, ["x is 3"]),
+            (int, True, ["x is true, not int"]),
+            (None, 0, ["x is 0, not null"]),
+            (1, True, ["x is true, not 1"]),
+            (parity.a_count, -1, ["x is -1, not a count"]),
+        ):
+            self.assertEqual(list(parity.mismatches(value, spec, "x")), expected)
+
+    def test_the_command_line(self):
+        with MockServer(api_key="k", max_model_len=2000, without=["format"]) as server:
+            args = ("--url", server.url + "/v1", "--api-key", "k", "--out-dir", self.scratch / "out", "--overwrite")
+            self.assertEqual(self.run_tool(parity, *args), kit.OK, self.err)
+            self.assertIn(f"parity: not judged**: {len(parity.CHECKS) - 3} pass, 3 unsupported", self.out)
+            self.assertEqual(self.run_tool(parity, *args, "--gate"), kit.NOT_JUDGED)
+            self.assertEqual(self.run_tool(parity, *args, "--gate", "--only", "chat.*,errors.key"), kit.OK)
+            self.assertEqual(self.run_tool(parity, *args, "--gate", "--wire-only"), kit.OK)
+        report = self.report("parity")
+        self.assertIn("tools.auto", report["results"]["left_out"])
+        self.assertNotIn("tools.auto", [one["name"] for one in report["results"]["checks"]])
+        self.assertEqual(self.run_tool(parity, "--only", "nothing.*"), kit.USAGE)
+        self.assertEqual(self.run_tool(parity, "--list"), kit.OK)
+        self.assertEqual(self.out.count("\n"), 2 + len(parity.CHECKS))
 
 
 if __name__ == "__main__":
