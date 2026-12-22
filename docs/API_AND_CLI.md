@@ -145,7 +145,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--reasoning-field reasoning\|reasoning_content\|both` | `reasoning` | response field name for reasoning text |
 | `--stream-granularity step\|token` | `step` | one SSE chunk per step, or one per token |
 | `--max-body-bytes SIZE` | `32MiB` | request body limit, 1 KiB at least |
-| `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
+| `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, stops in the middle of its request for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
 | `--shutdown-grace SECS` | `30` | drain deadline, also for what `--ssd-cache` has not written yet |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
@@ -398,12 +398,14 @@ The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), w
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/v1/chat/completions` | generation, streaming or not |
-| GET | `/v1/models` | served model names |
+| POST | `/v1/responses` | the same in OpenAI's newer form: items in, items out (§6.11) |
+| POST | `/v1/completions` | a text goes on, with no conversation around it (§6.10) |
+| POST | `/tokenize`, `/detokenize` | what a text or a conversation is in tokens, and back (§6.12) |
+| GET | `/v1/models`, `/v1/models/{id}` | served model names |
 | GET | `/healthz` (alias `/health`) | liveness and readiness |
 | GET | `/metrics` | Prometheus text exposition |
 
-Not provided in version 1: `/v1/completions`, `/v1/embeddings`, `/v1/responses`, Anthropic
-`/v1/messages`, `/tokenize` ([SPEC.md](SPEC.md) §11).
+Not provided in version 1: `/v1/embeddings`, Anthropic `/v1/messages` ([SPEC.md](SPEC.md) §11).
 
 ### 6.1 `POST /v1/chat/completions` — request
 
@@ -423,12 +425,14 @@ Not provided in version 1: `/v1/completions`, `/v1/embeddings`, `/v1/responses`,
 | `tools` | array of `{"type":"function","function":{name, description, parameters}}` | yes | |
 | `tool_choice` | `"auto"` \| `"none"` \| `"required"` \| `{"type":"function","function":{"name":…}}` | yes | see §6.5 |
 | `parallel_tool_calls` | boolean | yes | default true |
-| `reasoning_effort` | `"none"` \| `"low"` \| `"high"` \| `"max"` | yes | rendered into the model settings (§6.3) |
+| `reasoning_effort` | `"none"` \| `"low"` \| `"high"` \| `"max"` | yes | rendered into the model settings (§6.3); a model with a chat format of its own has its own words |
+| `chat_template_kwargs` | object | extension | the switches of a chat format of the model's own (§6.4) |
 | `logprobs`, `top_logprobs` (≤ 20) | boolean, integer | yes | host sampler, full head: slower |
 | `logit_bias` | object | yes | host sampler |
 | `presence_penalty`, `frequency_penalty` | number | yes | host sampler |
 | `repetition_penalty` | number | extension | host sampler |
-| `n` | integer | only 1 | else 400 `n_not_supported` |
+| `n` | integer 1–128 | yes | that many answers to one evaluation of the prompt. The first is the one `n: 1` gives; the seeds of the others follow from its seed. A request has no more answers generated at a time than `--max-concurrency` |
+| `prediction` | `{"type":"content","content":…}` | yes | a text the answer will probably repeat, such as the file it edits: a string, or an array of text parts. A hint for the host drafter, and without `--host-drafter` it has no effect; no answer changes |
 | `response_format` | object | only `{"type":"text"}` | `json_object` / `json_schema` → 400 `unsupported_parameter` |
 | `user`, `metadata`, `store` | | accepted, ignored | |
 | `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K |
@@ -476,6 +480,9 @@ rejected with 400 `context_length_exceeded`; `max_tokens` is clamped to the rema
   `tool_calls`.
 - `completion_tokens` counts every emitted token, including reasoning and special tokens.
 - `system_fingerprint` is `spk-` followed by the first 8 hex digits of the artifact UUID.
+- With `n > 1`, `choices` has an entry for each answer, by `index`. `usage` counts the prompt once and the
+  tokens of all answers.
+- An answer ends at every end token of the model, not only at the first of its `eos_token_ids`.
 
 ### 6.3 Streaming (SSE)
 
@@ -501,6 +508,8 @@ data: [DONE]
 ```
 
 - The first chunk (role) is sent when the request is admitted and its first decode step has produced the first token.
+- With `n > 1` the chunks of the answers come as they are generated, told apart by `index`. Each answer
+  begins with its role and ends with its `finish_reason`.
 - With `--stream-granularity step` (default) one chunk carries all text of one step (1 to 1 + K tokens);
   a step whose tokens span reasoning and content yields two chunks.
 - Text is flushed only at complete UTF-8 sequences; a stop-string match holds back at most
@@ -510,13 +519,13 @@ data: [DONE]
   chunk with an empty `delta`.
 - The usage chunk is sent only with `stream_options.include_usage`.
 - While a request is queued or prefilling, a comment line `: keep-alive` is sent every 15 s.
-- An error after streaming has begun is sent as `data: {"error":{…}}` and the connection is closed
-  without `[DONE]`.
+- An error after streaming has begun is sent as `data: {"error":{…}}`. The stream ends there, without
+  `[DONE]`, and the connection stays open.
 - Client disconnect cancels the request, streamed or not; its slot stays valid at the last committed step.
 - A client that stops reading gives up its request too: when it has taken nothing for
   `--client-timeout` seconds with something there to take, or is 8 MiB behind, the request is cancelled
   and the connection reset. A client that reads slowly gets the whole stream. Neither holds up the
-  engine or another stream.
+  engine or another stream. What comes last does not count: a stream that is over is sent to its end.
 - Every accepted socket has `TCP_NODELAY` set (default; `--no-tcp-nodelay` to disable), so a one-step
   chunk is never held back by Nagle's algorithm waiting for the previous segment's ACK. The server records
   the gap between consecutive SSE events in `sparkplug_sse_event_gap_seconds` (populated from M1, when
@@ -673,6 +682,13 @@ Forcing is by prompt prefix, not by grammar: the function name is guaranteed, th
 arguments is not ([SPEC.md](SPEC.md) §11). With `parallel_tool_calls: false`, generation stops when a
 second `[TOOL_CALLS]` is emitted.
 
+**Models with a chat format of their own.** The answers of Qwen4 and Muse-Glimmer are read by parsers of
+their own, over token ids as well, into the same reasoning, content and calls. Both write a call in tags and
+its values bare; the arguments are made a JSON object as they are generated, and the schema of the tool says
+what a value is, so `75001` is a string where one is declared. `tool_choice: "required"` with several tools is
+refused for Muse-Glimmer, which names the function before it begins the call. What was decided where the
+references differ is in [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.4.
+
 ### 6.6 `GET /v1/models`
 
 ```json
@@ -685,6 +701,8 @@ second `[TOOL_CALLS]` is emitted.
                   "runtime_profile": "moe", "runtime_profile_requested": "auto"}
 }]}
 ```
+
+`GET /v1/models/{id}` returns the entry of one name, or 404 `model_not_found`.
 
 One entry per served model name; all entries describe the same artifact. `mtp_k` is the K of a request that
 names none: a number, or `"auto"` where the engine picks it for every step (`--k-policy`). `runtime_profile` is the
@@ -786,18 +804,97 @@ throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
 |---:|---|---|---|
 | 400 | `invalid_request_error` | `invalid_json` | body is not JSON |
 | 400 | `invalid_request_error` | `invalid_value` | a field has the wrong type or range (`param` names it) |
-| 400 | `invalid_request_error` | `unsupported_parameter` | `response_format` other than text; unknown field with `--strict-requests` |
+| 400 | `invalid_request_error` | `unsupported_parameter` | a field, or a value of one, that the server does not implement, such as a `response_format` other than text; unknown field with `--strict-requests` |
 | 400 | `invalid_request_error` | `unsupported_content` | image, audio or file content part |
-| 400 | `invalid_request_error` | `n_not_supported` | `n ≠ 1` |
 | 400 | `invalid_request_error` | `context_length_exceeded` | rendered prompt does not fit; one whose length alone says so is not tokenised, and the message then gives the fewest tokens it can be (`prompt is at least … tokens`) |
 | 401 | `authentication_error` | `invalid_api_key` | missing or wrong bearer token |
 | 404 | `invalid_request_error` | `model_not_found` | `model` is not a served name |
 | 404 | `invalid_request_error` | `not_found` | unknown path |
-| 413 | `invalid_request_error` | `request_too_large` | body exceeds `--max-body-bytes` |
+| 405 | `invalid_request_error` | `method_not_supported` | the path is known, the method is not one it has; `Allow` names those |
+| 408 | `invalid_request_error` | `request_timeout` | the client stopped in the middle of its request for `--client-timeout` seconds; the connection is closed |
+| 413 | `invalid_request_error` | `request_too_large` | body exceeds `--max-body-bytes`; it is not read, and the connection is closed |
 | 429 | `rate_limit_error` | `queue_full` | FIFO queue full; `Retry-After: 1` |
 | 500 | `server_error` | `internal_error` | bug |
 | 500 | `server_error` | `device_fault` | CUDA or numeric fault; the server then exits with code 9 |
 | 503 | `server_error` | `not_ready` / `shutting_down` | engine `Starting` / `Draining` |
+| 503 | `server_error` | `queue_timeout` | the request waited longer for a slot than it may. Not from `sparkplug serve`, which sets no such limit |
+
+### 6.10 `POST /v1/completions`
+
+A text goes on. Sampling, `stop`, `seed`, `stream`, `stream_options`, `logit_bias`, the penalties,
+`x_mtp_k` and `x_cache` are those of §6.1; there is no reasoning and there are no tool calls, and
+control tokens are left out of the text. The rest:
+
+| Field | Type | Notes |
+|---|---|---|
+| `prompt` | string, array of token ids, or an array of either | required, not empty. Each prompt gets `n` answers, in the order of the prompts |
+| `max_tokens` | integer | default 16, as at OpenAI |
+| `n`, `best_of` | integer 1–128 | `best_of` answers are generated per prompt and the `n` likeliest per token returned; not more than `n` with `stream`. A request can have 2,048 answers |
+| `logprobs` | integer 0–20 | the columns `tokens`, `token_logprobs`, `top_logprobs`, `text_offset`. The sampled token is always among the alternatives, and one that is no text by itself is `bytes:\xc3` |
+| `echo` | boolean | the answers begin with the prompt; not together with `logprobs` |
+| `add_special_tokens` | boolean | extension, default true: a text gets the token in front that every text of the model begins with |
+| `suffix` | string | refused unless empty |
+
+The answer is a `text_completion` with `choices[].{index, text, logprobs, finish_reason}` and `usage`; a
+stream is chunks of the same shape and ends with `data: [DONE]`.
+
+A control token spelled in a prompt is ordinary text to a Mistral model, as in `mistral_common`: send
+token ids. The tokenizers of Qwen4 and Muse-Glimmer take the names for the tokens, and so does the
+server for them.
+
+### 6.11 `POST /v1/responses`
+
+A conversation as items instead of messages. The request becomes a chat, so its prompt, checks,
+sampling, cache and usage are those of §6.1 and §6.4.
+
+| Field | Notes |
+|---|---|
+| `input` | required: a string, which is a user message, or an array of items |
+| `instructions` | the first system message |
+| `max_output_tokens` | the budget, reasoning included |
+| `tools`, `tool_choice` | functions, in this endpoint's flat form: `{"type":"function","name":…,"parameters":…}` |
+| `parallel_tool_calls` | as in §6.1 |
+| `reasoning.effort` | as `reasoning_effort` in §6.1. `reasoning.summary` is accepted; there are no summaries |
+| `include`, `top_logprobs` | log-probabilities of the tokens of the texts with `"message.output_text.logprobs"`; the other values of OpenAI's list are accepted and have no effect |
+| sampling, `stream`, `metadata`, `user`, `stop`, `seed`, `x_mtp_k`, `x_cache`, … | as in §6.1 |
+| `store`, `service_tier`, `text.verbosity`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `max_tool_calls` | accepted without effect; `store` is always `false` in the answer |
+
+**Items in**: `message` (roles `user`, `system`, `developer`, `assistant`), `reasoning`,
+`function_call`, `function_call_output`. Reasoning, a message and calls that follow each other are one
+message of the assistant.
+**Items out**: `reasoning` with its text in the open (`reasoning_text`), `message`, `function_call`, in
+the order they were generated. What a client gets it can send back as it is.
+
+**Refused by name** (400 `unsupported_parameter`): `previous_response_id`, `conversation`, `prompt`,
+`background: true` and items of type `item_reference`, since the server keeps nothing between requests;
+tools other than functions, which it would have to run itself; a `text.format` other than text;
+`truncation: "auto"`.
+
+`status` is `completed`, or `incomplete` with `incomplete_details.reason` `max_output_tokens` when the
+budget or the context ended the answer; its last item is then `incomplete` too. An unfinished text or
+reasoning at the end of `input` is continued (Mistral's format only).
+
+A stream is events with a name and a `sequence_number`, and no `[DONE]`:
+
+```
+response.created, response.in_progress
+response.output_item.added                      for each item, in order
+  response.content_part.added                   reasoning and messages
+  response.reasoning_text.delta …, .done    or  response.output_text.delta …, .done
+  response.content_part.done
+  response.function_call_arguments.delta …, .done                       calls
+response.output_item.done
+response.completed | response.incomplete | response.failed              the whole response
+```
+
+### 6.12 `POST /tokenize`, `POST /detokenize`
+
+In the shapes of vLLM's endpoints. `/tokenize` takes `{"prompt": "…"}` (with `add_special_tokens`,
+default true), or the body of a chat request as it is, and returns `{"count", "max_model_len", "tokens",
+"token_strs"}`; `return_token_strs: true` fills the last. A conversation is laid out by the code of the
+chat endpoint, and what that refuses in it is refused here. A prompt may be longer than the context.
+`/detokenize` takes `{"tokens": […]}` and returns `{"prompt": "…"}`, control tokens by name. Neither
+waits for the engine.
 
 ---
 
@@ -812,5 +909,5 @@ throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
 | K | 2 | 2 |
 | Reasoning field | `reasoning` | `reasoning` (`--reasoning-field`) |
 | Tool calls | Mistral parser, auto tool choice | §6.5 |
-| Endpoints | chat completions, completions, responses, Anthropic messages, tokenise, … | chat completions, models, healthz, metrics |
-| `validate.py` (13 checks) | 13 / 13 | the 6 checks that use `/v1/models` and `/v1/chat/completions` (`models`, `chat`, `chat_stream`, `tools`, `tools_roundtrip`, `tools_stream`); the other 7 exercise `/v1/messages` and `/v1/responses`, which are out of scope |
+| Endpoints | chat completions, completions, responses, Anthropic messages, tokenise, … | chat completions, completions, responses, tokenise, models, healthz, metrics |
+| `validate.py` (13 checks) | 13 / 13 | the 6 checks that use `/v1/models` and `/v1/chat/completions` (`models`, `chat`, `chat_stream`, `tools`, `tools_roundtrip`, `tools_stream`); the other 7 exercise `/v1/messages`, which is out of scope, and `/v1/responses`, which is there since W6: they have not been run against it `[UNVERIFIED]` |

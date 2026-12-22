@@ -673,7 +673,7 @@ G-Q1 and G-Q2 still pass with it.
 | Any device other than the GB10; multi-GPU; CPU inference as a serving path | the reference backend is a test oracle only |
 | Architectures other than NemoChonk-Nano | the trait and a tiny second adapter exist; Qwen3-MoE and Llama are version 2 |
 | Vision and audio input | 3,339.2 MB of vision encoder are not converted `[STUDY §2.1]` |
-| `/v1/completions`, `/v1/responses`, `/v1/embeddings`, Anthropic `/v1/messages`, token counting endpoints | 7 of `validate.py`'s 13 checks target these |
+| `/v1/embeddings`, Anthropic `/v1/messages` | some of `validate.py`'s 13 checks target the latter. `/v1/completions`, `/v1/responses` and the tokenizer's endpoints were out of scope too, and are there since W6 |
 | Grammar-constrained decoding: `response_format` JSON modes, guaranteed-valid tool arguments | forced tool choice is by prompt prefix |
 | W25 calibration (Hessians, LDLQ) inside the converter | the W25 file is an input |
 | Quality-changing byte reductions (L6–L8) as defaults | available only behind the quality gates |
@@ -714,7 +714,7 @@ G-Q1 and G-Q2 still pass with it.
 |---|---|---|
 | **Q-1** | Are S1 (engine), S2 (kernel call) and S3 (artifact) the right seams? | yes, as specified |
 | **Q-2** | Is text-only acceptable for version 1 (no vision encoder)? | yes |
-| **Q-3** | Is the HTTP scope right: chat completions only, so that 7 of `validate.py`'s 13 checks do not apply? | yes |
+| **Q-3** | Is the HTTP scope right: chat completions only, so that 7 of `validate.py`'s 13 checks do not apply? | yes; W6 added `/v1/responses`, `/v1/completions` and the tokenizer's endpoints all the same, which leaves the checks on `/v1/messages` out |
 | **Q-4** | Is importing the existing W25 file acceptable, with no re-calibration in the converter? | yes |
 | **Q-5** | Should the router reproduce the baseline's exclude-list bug (only block 27 unpruned) or the intended list? | reproduce the baseline, for parity |
 | **Q-6** | Is "cold start" correctly defined with the artifact in the page cache? | yes; cold-disk reported |
