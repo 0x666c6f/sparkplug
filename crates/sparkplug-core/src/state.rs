@@ -4,23 +4,31 @@
 //! The retention and matching policy is shared code; adapters only provide memory.
 //!
 //! **Matching.** KV rows are positional and GDP state is cumulative, so a prefix can be resumed
-//! only where a GDP checkpoint exists — on the 64-token grid. `acquire` takes the longest common
-//! prefix `H` of the prompt and every slot's token history; a slot's restore point `R` is its
-//! largest checkpoint at or below `min(H, prompt.len − 1)`, and the slot with the largest `R`
-//! wins. A slot another request holds is always *forked*: KV rows `[0, R)` and the checkpoint at
-//! `R` are copied into an idle slot, so every slot shares one prefix cache without aliasing
-//! mutable state. An idle slot is reused *in place* (`context_len ← R`, later checkpoints
-//! dropped) when the prompt continues its conversation — it contains the conversation's first
-//! prompt and shares at least `fork_threshold` of the slot's history — or when the slot is the
-//! one a cold start would evict anyway; otherwise the prefix is forked into the least recently
-//! used idle slot, so two conversations that share only a system prompt keep their own state.
+//! only where a GDP checkpoint exists: on the 64-token grid, and before the last token of a prompt.
+//! One walk through the prefix tree (`tree`) finds the longest common prefix `H` of the prompt and
+//! every slot's token history; a slot's restore point `R` is its largest checkpoint at or below
+//! `min(H, prompt.len − 1)`, and the slot with the largest `R` wins. A slot another request holds is
+//! always *forked*: KV rows `[0, R)` and the checkpoint at `R` are copied into an idle slot, so
+//! every slot shares one prefix cache without aliasing mutable state. An idle slot is reused *in
+//! place* (`context_len ← R`, later checkpoints dropped) when the prompt continues its conversation
+//! — it contains the conversation's first prompt and shares at least `fork_threshold` of the slot's
+//! history — or when the slot is the one a cold start would evict anyway; otherwise the prefix is
+//! forked into the least recently used idle slot, so two conversations that share only a system
+//! prompt keep their own state.
+//!
+//! **The RAM tier** (`tier`, off unless [`HostStatePool::with_ram_tier`] gives it a budget) keeps
+//! what a slot loses when it is recycled or rewound. The same walk finds it, and where it reaches
+//! deeper than every slot, the prefix is copied from it: into the slot whose conversation the prompt
+//! continues, else into the least recently used idle one. Copying takes place in `acquire` only. So
+//! what the checkpoint budget evicts while a request runs is not kept: a step does not wait for it.
 //!
 //! **Only whole states are copied out** of a slot: KV rows of committed positions, and a GDP state
 //! that is stored in full. In a ring, that is the state on the grid, and the one a prefill or a
 //! restore ends with; after a draft row a kernel may leave no more than the factors of its update
 //! (`SPK_GDP_FACTOR_COMMIT`). The pool holds [`StatePool::store_checkpoint`] and
 //! [`StatePool::absorb_checkpoints`] to that and stores nothing else, so every checkpoint, and with
-//! it whatever a fork or the SSD prefix cache copies, is a state some request can resume from.
+//! it whatever a fork, the RAM tier or the SSD prefix cache copies, is a state some request can
+//! resume from.
 //!
 //! **Retention.** A checkpoint is kept for one or more reasons:
 //!
@@ -34,10 +42,19 @@
 //! record, or else evicts, slot by slot from the least recently used: its turn checkpoints, oldest
 //! first, then its anchors, coarsest spacing last. Tails go only with their slot: when nothing
 //! else is left, the tail of an active request evicts the least recently used idle slot whole.
+mod arena;
+mod tier;
+mod tree;
+
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::{Backend, Buf, BufSlice, Dev, MemClass, SpkSlotView};
 use crate::error::StateError;
 use crate::ids::{floor64, Position, SlotId, TokenId};
+
+use arena::Arena;
+pub use tier::TierStats;
+use tier::{Hit, Losing, Tier};
+use tree::{common, NodeId, Tree, STRIP};
 
 /// How a request uses the prefix cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,6 +145,9 @@ pub struct PoolStats {
     pub in_place: u64,
     /// Leases that started from an empty state.
     pub cold: u64,
+    /// The RAM tier. Leases that resumed from it count in `tier.restores`, and not as forks, in
+    /// place or cold.
+    pub tier: TierStats,
 }
 
 /// At most this many prefill checkpoints per pass (staging records).
@@ -192,14 +212,15 @@ const ANCHOR: u8 = 4;
 const TAILS: usize = 2;
 
 struct Slot {
-    kv: Vec<Buf>,
-    keys: Vec<Buf>,
+    arena: Arena,
     /// `ring_entries × recurrent_bytes`: this slot's own GDP state ring.
     ring: Buf,
     history: Vec<TokenId>,
     /// Length of the history before its last commit. The ring entries of older rows may have been
     /// written over.
     committed_from: Position,
+    /// How much of the history requests that store have computed.
+    stored: Position,
     last_used: u64,
     leased: bool,
     /// Storing requests this slot's conversation has served: the clock of turn retention.
@@ -246,6 +267,9 @@ pub struct HostStatePool {
     anchor_interval: Position,
     fork_threshold: f32,
     slots: Vec<Slot>,
+    /// Finds every cached prefix, in the slots and in the RAM tier.
+    tree: Tree,
+    tier: Option<Tier>,
     records: Vec<Record>,
     staging: Option<Buf>,
     /// One recurrent state of zeros a cold acquire copies from, device to device: scratch-class
@@ -265,14 +289,9 @@ impl HostStatePool {
         let mut slots = vec![];
         let rb = geom.recurrent_bytes.max(1);
         for _ in 0..cfg.slots.max(1) {
-            let mut kv = vec![];
-            let mut keys = vec![];
-            for _ in 0..geom.kv_layers {
-                kv.push(backend.alloc(cfg.capacity_tokens * geom.kv_row_bytes as u64, MemClass::State)?);
-                keys.push(backend.alloc(cfg.capacity_tokens * geom.index_key_bytes as u64, MemClass::State)?);
-            }
+            let arena = Arena::new(&geom, cfg.capacity_tokens, backend)?;
             let ring = backend.alloc(geom.ring_entries.max(1) as u64 * rb, MemClass::State)?;
-            slots.push(Slot { kv, keys, ring, history: vec![], committed_from: 0, last_used: 0, leased: false, turn: 0, first_prompt: 0 });
+            slots.push(Slot { arena, ring, history: vec![], committed_from: 0, stored: 0, last_used: 0, leased: false, turn: 0, first_prompt: 0 });
         }
         let mut records = vec![];
         let staging = if geom.recurrent_bytes > 0 {
@@ -291,6 +310,8 @@ impl HostStatePool {
             cfg,
             anchor_interval: DEFAULT_ANCHOR_INTERVAL as Position,
             fork_threshold: DEFAULT_FORK_THRESHOLD,
+            tree: Tree::new(slots.len()),
+            tier: None,
             slots,
             records,
             staging,
@@ -307,6 +328,20 @@ impl HostStatePool {
         self.anchor_interval = (anchor_interval as Position).div_ceil(64) * 64;
         self.fork_threshold = if fork_threshold.is_finite() { fork_threshold.max(0.0) } else { DEFAULT_FORK_THRESHOLD };
         self
+    }
+
+    /// Adds the RAM tier: `budget` bytes, allocated here, for what the slots lose. 1 GiB holds the KV
+    /// rows of 180,608 tokens of NemoChonk-Nano, or fewer and GDP states of 28.4 MB. A budget of 0 is no
+    /// tier, and one too small for a single restore point is an error.
+    pub fn with_ram_tier(mut self, budget: u64, backend: &mut dyn Backend) -> Result<Self, StateError> {
+        self.tier = Tier::new(&self.geom, budget, backend)?;
+        Ok(self)
+    }
+
+    /// The prefixes that end at a restore point of the RAM tier (observability and tests). On an
+    /// architecture without GDP state every part of them that starts at the first token resumes too.
+    pub fn ram_tier_prefixes(&self) -> Vec<Vec<TokenId>> {
+        self.tree.restore_points().map(|n| self.tree.prefix(n)).collect()
     }
 
     /// Whether prefixes resume only at GDP checkpoints (an architecture without recurrent state
@@ -337,20 +372,29 @@ impl HostStatePool {
         self.records.iter().enumerate().filter_map(move |(i, r)| r.owner.filter(|o| o.slot == slot).map(|o| (i, o)))
     }
 
-    fn drop_checkpoints(&mut self, slot: SlotId, above: Option<Position>) {
+    /// Drops the checkpoints of a slot past `upto`.
+    fn drop_checkpoints(&mut self, slot: SlotId, upto: Position) {
         for r in self.records.iter_mut() {
-            if matches!(r.owner, Some(o) if o.slot == slot && above.is_none_or(|a| o.at > a)) {
+            if matches!(r.owner, Some(o) if o.slot == slot && o.at > upto) {
                 r.owner = None;
             }
         }
     }
 
+    /// Cuts a slot back to its first `upto` tokens.
+    fn truncate(&mut self, slot: SlotId, upto: Position) {
+        self.drop_checkpoints(slot, upto);
+        self.tree.cut(slot, upto);
+        let s = &mut self.slots[slot as usize];
+        s.history.truncate(upto as usize);
+        s.committed_from = upto;
+        s.stored = s.stored.min(upto);
+    }
+
     /// Drops everything a slot caches; it becomes the first slot reused.
     fn clear_slot(&mut self, slot: SlotId) {
-        self.drop_checkpoints(slot, None);
+        self.truncate(slot, 0);
         let s = &mut self.slots[slot as usize];
-        s.history.clear();
-        s.committed_from = 0;
         s.last_used = 0;
         s.turn = 0;
         s.first_prompt = 0;
@@ -520,16 +564,13 @@ impl HostStatePool {
     /// Copies positions `[0, upto)` of `src`'s KV arena into `dst`, its checkpoint at `upto` into
     /// `dst`'s ring entry 0 and into a checkpoint of `dst`'s own.
     fn fork(&mut self, src: SlotId, dst: SlotId, upto: Position, sink: &mut dyn Backend) -> Result<(), StateError> {
-        let (kv_row, key_row) = (self.geom.kv_row_bytes as u64, self.geom.index_key_bytes as u64);
-        for l in 0..self.geom.kv_layers as usize {
-            let (s, d) = (&self.slots[src as usize], &self.slots[dst as usize]);
-            sink.copy(d.kv[l].slice(0, upto * kv_row), s.kv[l].slice(0, upto * kv_row))?;
-            sink.copy(d.keys[l].slice(0, upto * key_row), s.keys[l].slice(0, upto * key_row))?;
-        }
+        self.save(dst, 0, None, sink)?;
+        // Committed positions only: the restore point lies in the history.
         let prefix = self.slots[src as usize].history[..upto as usize].to_vec();
+        self.slots[dst as usize].arena.copy(0, &self.slots[src as usize].arena, 0, upto, sink)?;
         self.recycle(dst);
-        self.slots[dst as usize].history = prefix;
-        self.slots[dst as usize].committed_from = upto;
+        self.refill(dst, &prefix);
+        self.slots[dst as usize].stored = self.slots[src as usize].stored.min(upto);
         if self.grid() {
             let rec = self.records[self.find(src, upto).expect("the restore point is a retained checkpoint")].buf.all();
             sink.copy(self.ring_entry(dst, 0), rec)?;
@@ -547,15 +588,120 @@ impl HostStatePool {
     /// Rewinds an idle slot to `upto`: its checkpoint there goes into ring entry 0 and everything
     /// later is dropped.
     fn rewind(&mut self, slot: SlotId, upto: Position, sink: &mut dyn Backend) -> Result<(), StateError> {
+        self.save(slot, upto, None, sink)?;
         if self.grid() {
             let rec = self.records[self.find(slot, upto).expect("the restore point is a retained checkpoint")].buf.all();
             sink.copy(self.ring_entry(slot, 0), rec)?;
         }
-        self.slots[slot as usize].history.truncate(upto as usize);
-        self.slots[slot as usize].committed_from = upto;
-        self.drop_checkpoints(slot, Some(upto));
+        self.truncate(slot, upto);
         self.label(slot, upto, TAIL);
         self.stats.in_place += 1;
+        Ok(())
+    }
+
+    /// The history of a slot goes on with `tokens`, whose state was copied into it.
+    fn refill(&mut self, slot: SlotId, tokens: &[TokenId]) {
+        let s = &mut self.slots[slot as usize];
+        s.history.extend_from_slice(tokens);
+        s.committed_from = s.history.len() as Position;
+        s.stored = s.committed_from;
+    }
+
+    // ---- the prefix tree and the RAM tier --------------------------------------------------------
+
+    /// Everything the prefix cache in RAM knows about a prompt.
+    fn lookup(&mut self, prompt: &[TokenId]) -> Lookup {
+        for (i, s) in self.slots.iter().enumerate() {
+            self.tree.sync(i as SlotId, &s.history);
+        }
+        let limit = (prompt.len() as Position).saturating_sub(1);
+        let path = self.tree.walk(prompt);
+        let mut found = Lookup::default();
+        // Leased slots are looked at too: their committed prefix is shared by forking.
+        for (i, s) in self.slots.iter().enumerate() {
+            let strips = self.tree.shared_strips(i as SlotId, &path) * STRIP;
+            let shared = (strips + common(&s.history[strips..], &prompt[strips..])) as Position;
+            found.shared.push(shared);
+            // At least one prompt token is always recomputed: the last one's logits are needed.
+            let limit = shared.min(limit);
+            let restore = if self.grid() { self.owned(i as SlotId).map(|(_, o)| o.at).filter(|&p| p <= limit).max() } else { Some(limit).filter(|&r| r > 0) };
+            if let Some(restore) = restore {
+                let m = Match { slot: i as SlotId, shared, restore, leased: s.leased, last_used: s.last_used };
+                if found.slot.is_none_or(|b| m.rank() > b.rank()) {
+                    found.slot = Some(m);
+                }
+            }
+        }
+        if let Some(tier) = &self.tier {
+            (found.tier, found.tier_shared) = tier.find(&self.tree, &path, prompt, limit);
+        }
+        found
+    }
+
+    /// Whether a prompt that shares `shared` tokens with an idle slot continues its conversation: it
+    /// contains what the conversation started with, and enough of its history.
+    fn continues(&self, slot: SlotId, shared: Position) -> bool {
+        let s = &self.slots[slot as usize];
+        let len = s.history.len() as Position;
+        shared > 0 && shared >= s.first_prompt.min(len) && shared as f64 >= self.fork_threshold as f64 * len as f64
+    }
+
+    /// Resumes `prompt` from the RAM tier, in the idle slot whose conversation it continues, else in
+    /// the least recently used one. Returns the slot.
+    fn unpack(&mut self, prompt: &[TokenId], hit: Hit, found: &Lookup, sink: &mut dyn Backend) -> Result<SlotId, StateError> {
+        let own = (0..self.slots.len() as SlotId)
+            .filter(|&s| !self.slots[s as usize].leased && self.continues(s, found.shared[s as usize]))
+            .max_by_key(|&s| (found.shared[s as usize], std::cmp::Reverse(self.slots[s as usize].last_used)));
+        let slot = own.or_else(|| self.idle_slot(None)).ok_or_else(|| self.exhausted())?;
+        // The rows of what the slot shares with the prompt are there already.
+        let from = if own.is_some() { found.shared[slot as usize].min(hit.at) } else { 0 };
+        self.save(slot, from, Some(hit.node), sink)?;
+        if own.is_some() {
+            self.truncate(slot, from);
+        } else {
+            self.recycle(slot);
+            self.slots[slot as usize].first_prompt = prompt.len() as Position;
+        }
+        let ring = self.grid().then(|| self.ring_entry(slot, 0));
+        if let Some(tier) = &mut self.tier {
+            tier.load(&mut self.tree, hit, from, &self.slots[slot as usize].arena, ring, sink)?;
+            tier.stats.restores += 1;
+            tier.stats.restored_tokens += hit.at - found.slot.map_or(0, |m| m.restore);
+        }
+        self.refill(slot, &prompt[from as usize..hit.at as usize]);
+        if let Some(state) = ring {
+            // The slot's own checkpoint where it resumes (I4), as after a fork.
+            self.put(slot, hit.at, TAIL | self.anchor_role(hit.at), state, sink)?;
+        }
+        Ok(slot)
+    }
+
+    /// Hands the RAM tier the restore points an idle slot loses when only its first `keep` tokens
+    /// stay: the turn checkpoints, the anchors, and the deepest one, where the next turn would have
+    /// resumed. The deepest goes first and has its room first; from the others, first the shallowest,
+    /// so that each is weighed against the one before it. `pin` is what the tier must not give up for
+    /// them.
+    fn save(&mut self, slot: SlotId, keep: Position, pin: Option<NodeId>, sink: &mut dyn Backend) -> Result<(), StateError> {
+        if self.tier.is_none() {
+            return Ok(());
+        }
+        let mut lost: Vec<(Position, Option<BufSlice>)> = vec![];
+        if self.grid() {
+            let mut points: Vec<(Position, u8, BufSlice)> =
+                self.owned(slot).filter(|(_, o)| o.at > keep).map(|(i, o)| (o.at, o.roles, self.records[i].buf.all())).collect();
+            points.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
+            lost.extend(points.first().map(|p| (p.0, Some(p.2))));
+            lost.extend(points.iter().skip(1).rev().filter(|p| p.1 & (TURN | ANCHOR) != 0).map(|p| (p.0, Some(p.2))));
+        } else {
+            let stored = self.slots[slot as usize].stored;
+            lost.extend((stored > keep).then_some((stored, None)));
+        }
+        let (Some(tier), false) = (&mut self.tier, lost.is_empty()) else { return Ok(()) };
+        let s = &self.slots[slot as usize];
+        debug_assert!(lost.iter().all(|l| l.0 <= s.history.len() as Position), "a checkpoint of tokens the slot does not have");
+        self.tree.sync(slot, &s.history);
+        let path = self.tree.path(slot).to_vec();
+        tier.save(&mut self.tree, &Losing { path: &path, history: &s.history, arena: &s.arena }, &lost, pin, sink)?;
         Ok(())
     }
 
@@ -566,6 +712,18 @@ impl HostStatePool {
         let whole = at % 64 == 0 || at == len && (at + 1 == lease.prompt_len || at == lease.restored_to);
         at > s.committed_from && at <= len && whole
     }
+}
+
+/// What the prefix cache in RAM knows about a prompt.
+#[derive(Default)]
+struct Lookup {
+    /// Leading tokens it shares with every slot.
+    shared: Vec<Position>,
+    /// The best slot to resume from, if any can be.
+    slot: Option<Match>,
+    /// The deepest restore point of the RAM tier, and the tokens it shares with what is there.
+    tier: Option<Hit>,
+    tier_shared: Position,
 }
 
 /// A slot whose history shares a resumable prefix with the prompt.
@@ -596,35 +754,17 @@ impl StatePool for HostStatePool {
         self.clock += 1;
         let l = prompt.len() as Position;
         let stores = policy == CachePolicy::UseAndStore;
-        // The longest common prefix with every slot (leased ones included: their committed prefix
-        // is shared by forking) and the restore point it allows. At least one prompt token is
-        // always recomputed: the last prompt token's logits are needed.
-        let mut best: Option<Match> = None;
-        let mut longest: Position = 0;
-        if policy != CachePolicy::Bypass {
-            for (i, s) in self.slots.iter().enumerate() {
-                let shared = s.history.iter().zip(prompt).take_while(|(a, b)| a == b).count() as Position;
-                longest = longest.max(shared);
-                let limit = shared.min(l.saturating_sub(1));
-                let restore =
-                    if self.grid() { self.owned(i as SlotId).map(|(_, o)| o.at).filter(|&p| p <= limit).max() } else { Some(limit).filter(|&r| r > 0) };
-                if let Some(restore) = restore {
-                    let m = Match { slot: i as SlotId, shared, restore, leased: s.leased, last_used: s.last_used };
-                    if best.is_none_or(|b| m.rank() > b.rank()) {
-                        best = Some(m);
-                    }
-                }
-            }
-        }
-        let (slot, restored_to, shared_prefix) = match best {
-            Some(m) => {
+        let found = if policy == CachePolicy::Bypass { Lookup::default() } else { self.lookup(prompt) };
+        let longest = found.shared.iter().copied().max().unwrap_or(0).max(found.tier_shared);
+        // Out of the RAM tier only what no slot has as far: a slot costs less to copy or nothing.
+        let deeper = found.tier.filter(|hit| found.slot.is_none_or(|m| hit.at > m.restore));
+        let (slot, restored_to, shared_prefix) = match (deeper, found.slot) {
+            (Some(hit), _) => (self.unpack(prompt, hit, &found, sink)?, hit.at, found.tier_shared),
+            (None, Some(m)) => {
                 let other = self.idle_slot(Some(m.slot));
-                let s = &self.slots[m.slot as usize];
-                let len = s.history.len() as Position;
-                // In place: the prompt continues this slot's conversation (it contains what the
-                // conversation started with, and enough of its history), or the slot is the one
-                // a new conversation would evict anyway — nothing is gained by copying out of it.
-                let continues = m.shared >= s.first_prompt.min(len) && m.shared as f64 >= self.fork_threshold as f64 * len as f64;
+                // In place: the prompt continues this slot's conversation, or the slot is the one a
+                // new conversation would evict anyway — nothing is gained by copying out of it.
+                let continues = self.continues(m.slot, m.shared);
                 let evicted_anyway = other.is_none_or(|o| self.slots[o as usize].last_used >= m.last_used);
                 if !m.leased && (continues || evicted_anyway) {
                     self.rewind(m.slot, m.restore, sink)?;
@@ -643,9 +783,10 @@ impl StatePool for HostStatePool {
                     (dst, m.restore, m.shared)
                 }
             }
-            None => {
+            (None, None) => {
                 // Cold: the least recently used idle slot, zero state.
                 let slot = self.idle_slot(None).ok_or_else(|| self.exhausted())?;
+                self.save(slot, 0, None, sink)?;
                 self.recycle(slot);
                 self.slots[slot as usize].first_prompt = l;
                 if let Some(zero) = self.zero {
@@ -770,8 +911,9 @@ impl StatePool for HostStatePool {
         }
         let len = self.slots[slot as usize].history.len() as Position;
         // Those of a pass whose commit never came.
-        self.drop_checkpoints(slot, Some(len));
+        self.drop_checkpoints(slot, len);
         if lease.stores() {
+            self.slots[slot as usize].stored = len;
             // The response end of this turn: regenerate, edit and branch resume from it.
             self.label(slot, floor64(len), TURN);
             self.enforce_retention(slot);
@@ -792,9 +934,9 @@ impl StatePool for HostStatePool {
             recurrent_bytes: self.geom.recurrent_bytes,
             ..Default::default()
         };
-        for (i, (k, ix)) in s.kv.iter().zip(&s.keys).enumerate() {
-            v.kv_rows[i] = k.dev;
-            v.index_keys[i] = ix.dev;
+        for (i, [rows, keys]) in s.arena.layers.iter().enumerate() {
+            v.kv_rows[i] = rows.dev;
+            v.index_keys[i] = keys.dev;
         }
         v
     }
@@ -811,11 +953,12 @@ impl StatePool for HostStatePool {
         }
         s.slots_used = self.slots.iter().filter(|s| !s.history.is_empty()).count() as u32;
         s.slots_leased = self.slots.iter().filter(|s| s.leased).count() as u32;
-        let per_pos = self.geom.kv_layers as u64 * (self.geom.kv_row_bytes + self.geom.index_key_bytes) as u64;
+        let per_pos = self.slots.first().map_or(0, |s| s.arena.position_bytes());
         s.kv_bytes_used = self.slots.iter().map(|x| x.history.len() as u64).sum::<u64>() * per_pos;
         s.kv_bytes_reserved = self.slots.len() as u64 * self.cfg.capacity_tokens * per_pos;
         s.ring_bytes = self.slots.iter().map(|x| x.ring.bytes).sum();
         s.checkpoint_bytes = s.checkpoints as u64 * self.geom.recurrent_bytes;
+        s.tier = self.tier.as_ref().map(Tier::stats).unwrap_or_default();
         s
     }
 
@@ -899,6 +1042,11 @@ mod tests {
 
         fn policy(mut self, anchor_interval: u32, fork_threshold: f32) -> Sim {
             self.p = self.p.with_policy(anchor_interval, fork_threshold);
+            self
+        }
+
+        fn ram_tier(mut self, budget: u64) -> Sim {
+            self.p = self.p.with_ram_tier(budget, &mut self.b).unwrap();
             self
         }
 
@@ -1539,6 +1687,83 @@ mod tests {
         let lease = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
         assert_eq!((lease.restored_to, lease.shared_prefix), (99, 100));
         assert_eq!(p.stats().checkpoints, 0);
+    }
+
+    /// What a slot gives up for another conversation is resumed from the RAM tier, in any slot.
+    #[test]
+    fn a_conversation_pushed_out_of_its_slot_resumes_from_the_ram_tier() {
+        let mut s = Sim::new(1, 64, 8).ram_tier(1 << 20);
+        let (a, answer) = (seq(1, 500), seq(2, 100));
+        s.turn(&a, &answer);
+        assert_eq!(s.kinds(0), vec![(448, Turn), (512, Tail), (576, Tail)]);
+        assert_eq!(s.turn(&seq(3, 300), &seq(4, 5)).restored, 0);
+        // The slot's one turn checkpoint and its deepest one; what they share is held once.
+        let mut held: Vec<usize> = s.p.ram_tier_prefixes().iter().map(Vec::len).collect();
+        held.sort();
+        assert_eq!((held, s.p.stats().tier.strips), (vec![448, 576], 9));
+        // It goes on where it was. `Sim` compares the state it gets with its tokens.
+        let next = cat(&[&a, &answer, &seq(5, 40)]);
+        let ran = s.turn(&next, &seq(6, 5));
+        assert_eq!((ran.slot, ran.restored, ran.shared, ran.passes), (0, 576, 576, vec![(576, 64)]));
+        let st = s.p.stats();
+        assert_eq!((st.tier.restores, st.tier.restored_tokens, st.restored_tokens), (1, 576, 576));
+        assert_eq!((st.cold, st.forks, st.in_place), (2, 0, 0), "a lease from the RAM tier is none of these");
+        // While the slot has it, the slot serves it.
+        assert_eq!(s.turn(&next, &seq(7, 5)).restored, 576);
+        assert_eq!((s.p.stats().tier.restores, s.p.stats().in_place), (1, 1));
+        // The other conversation went the same way.
+        assert_eq!(s.turn(&cat(&[&seq(3, 300), &seq(4, 5)]), &seq(8, 5)).restored, 256);
+    }
+
+    /// The branch an edit leaves behind can be gone back to, and what both have in common stays where
+    /// it is.
+    #[test]
+    fn a_branch_left_by_an_edit_resumes_from_the_ram_tier() {
+        let mut s = Sim::new(2, 64, 8).ram_tier(1 << 20);
+        let (start, one, other) = (seq(1, 400), seq(2, 300), seq(3, 300));
+        s.turn(&start, &seq(9, 2));
+        let branch = |tail: &[u32]| cat(&[&start, tail]);
+        assert_eq!(s.turn(&branch(&one), &seq(4, 5)).restored, 384);
+        // Edited: back to 384, in the same slot.
+        let ran = s.turn(&branch(&other), &seq(5, 5));
+        assert_eq!((ran.slot, ran.restored), (0, 384));
+        // And back again. Only the 300 tokens that differ come from the RAM tier: the slot has the rest.
+        let ran = s.turn(&cat(&[&branch(&one), &seq(6, 30)]), &seq(7, 5));
+        assert_eq!((ran.slot, ran.restored, ran.passes), (0, 640, vec![(640, 90)]));
+        assert_eq!((s.p.stats().tier.restores, s.p.stats().tier.restored_tokens), (1, 640 - 384));
+        assert_eq!((s.p.stats().slots_evicted, s.p.history(1).len()), (0, 0), "no other slot was needed");
+    }
+
+    /// One system prompt, more conversations than slots: each finds the whole of what it had, and the
+    /// system prompt is held once.
+    #[test]
+    fn conversations_beyond_the_slots_share_a_system_prompt_in_the_ram_tier() {
+        let mut s = Sim::new(2, 64, 8).ram_tier(1 << 20);
+        let sys = seq(1, 1000);
+        let mut talks: Vec<Vec<u32>> = (0..8).map(|c| cat(&[&sys, &seq(10 + c, 60)])).collect();
+        let mut len = [0u64; 8];
+        for round in 0..4u32 {
+            for c in 0..8 {
+                let answer = seq(100 + 10 * round + c as u32, 30);
+                let ran = s.turn(&talks[c], &answer);
+                // The second one leaves a checkpoint where it parts from the first; from then on it is
+                // there for everyone.
+                let want = if round > 0 {
+                    floor64(len[c])
+                } else if c < 2 {
+                    0
+                } else {
+                    960
+                };
+                assert_eq!(ran.restored, want, "conversation {c}, round {round}");
+                len[c] = talks[c].len() as u64 + 29;
+                talks[c] = cat(&[&talks[c], &answer, &seq(500 + 10 * round + c as u32, 20)]);
+            }
+        }
+        let st = s.p.stats();
+        assert_eq!((st.tier.evicted, st.tier.refused, st.cold), (0, 0, 2));
+        // 15 strips of the system prompt, and those of each conversation after it.
+        assert!(st.tier.strips < 15 + 8 * 5, "{st:?}");
     }
 
     /// The states a kernel leaves in the ring that are none, or that are another prefix's by now, are
