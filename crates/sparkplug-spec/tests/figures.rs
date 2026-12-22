@@ -338,8 +338,8 @@ fn section_8_replays_of_the_synthetic_sequences() {
         ),
         ("records", synth::records(2, 60, 8), DraftPolicy::Fixed, ["1733", "2.48", "0.498", "0.426", "3.98", "135.0", "155.2", "158.8"]),
         ("records", synth::records(2, 60, 8), DraftPolicy::Economic, ["1739", "2.47", "0.535", "0.428", "3.76", "136.4", "156.9", "160.7"]),
-        ("code", synth::code(3, 600), DraftPolicy::Fixed, ["2210", "2.01", "0.170", "0.851", "6.95", "89.1", "89.0", "92.0"]),
-        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2382", "1.87", "0.394", "0.862", "3.20", "104.6", "104.2", "108.6"]),
+        ("code", synth::code(3, 600), DraftPolicy::Fixed, ["2208", "2.01", "0.170", "0.851", "6.95", "89.2", "89.1", "92.1"]),
+        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2382", "1.87", "0.393", "0.862", "3.20", "104.5", "104.1", "108.6"]),
         ("text that does not repeat", synth::prose(4, 5_000), DraftPolicy::Fixed, ["4000", "1.00", "0.000", "0.000", "1.00", "70.5", "106.4", "106.4"]),
     ];
     let mtp_alone = 2.054e3 / 19.31;
@@ -363,7 +363,7 @@ fn section_8_replays_of_the_synthetic_sequences() {
     }
     // Against the MTP drafter alone (106.4 tok/s): quoted text, with changes, records and code
     // under the economic policy.
-    assert_eq!([&gains[0], &gains[1], &gains[3], &gains[5]], [&["156.4", "163.7"], &["59.6", "63.1"], &["50.6", "54.3"], &["-2.2", "2.3"]]);
+    assert_eq!([&gains[0], &gains[1], &gains[3], &gains[5]], [&["156.4", "163.7"], &["59.6", "63.1"], &["50.6", "54.3"], &["-2.3", "2.2"]]);
     // The same on two Sparks (ADR-009): steps, mean_a, rows per step, tok/s with the lookup drafter
     // alone, tok/s with the MTP drafter on the rest (12.18 ms a step), with and without the
     // upkeep. The economic policy cuts against the step times of two Sparks, hence its other
@@ -377,7 +377,7 @@ fn section_8_replays_of_the_synthetic_sequences() {
             ["826", "2.49", "3.52", "221.4", "266.6", "272.3"],
         ),
         ("records", synth::records(2, 60, 8), DraftPolicy::Economic, ["1738", "2.48", "3.77", "216.0", "252.3", "258.3"]),
-        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2370", "1.88", "3.41", "164.0", "164.0", "170.8"]),
+        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2371", "1.87", "3.41", "164.0", "163.9", "170.8"]),
         ("text that does not repeat", synth::prose(4, 5_000), DraftPolicy::Fixed, ["4000", "1.00", "1.00", "108.6", "168.6", "168.6"]),
     ];
     for (name, seq, policy, want) in cases {
@@ -393,7 +393,7 @@ fn section_8_replays_of_the_synthetic_sequences() {
     }
     // How often the suffix has a match, and how often its first draft is the next token.
     for (seq, want) in
-        [(synth::quoting(1, 2_000, 40, 48, 0.0), ["0.937", "0.970"]), (synth::records(2, 60, 8), ["0.843", "0.777"]), (synth::code(3, 600), ["0.998", "0.525"])]
+        [(synth::quoting(1, 2_000, 40, 48, 0.0), ["0.937", "0.970"]), (synth::records(2, 60, 8), ["0.843", "0.777"]), (synth::code(3, 600), ["0.998", "0.526"])]
     {
         let (matched, right, positions) = next_token_hits(&seq.0, seq.1, LookupConfig::default()).unwrap();
         assert_eq!([fig(matched as f64 / positions as f64, 3), fig(right as f64 / matched as f64, 3)], want);

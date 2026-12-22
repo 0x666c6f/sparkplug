@@ -11,7 +11,7 @@
 //!   token cannot leave as it leaves a ring: a full automaton has to be built again.
 //! - **It is large.** `n` tokens take up to `2n` states and `3n` transitions, and a vocabulary of
 //!   131,072 tokens needs a hash table for the transitions: 108 bytes per token of capacity,
-//!   against 52 for the index.
+//!   against 40 for the index.
 //! - **A push has no bound.** Splitting a state copies its transitions, thousands for a token that
 //!   was followed by thousands of others, and keeping the most recent occurrence walks the suffix
 //!   links, which on a run of one token are as many as the run is long.

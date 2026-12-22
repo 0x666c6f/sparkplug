@@ -59,10 +59,11 @@ pub struct LookupConfig {
 }
 
 impl Default for LookupConfig {
-    /// 65,536 tokens, orders 1, 2, 4 and 8: 3,407,872 B. The other values are where the acceptance
-    /// of the replay corpus stops rising (docs/V2_LOOKUP_ACCEPTANCE.md §5).
+    /// 65,536 tokens, orders 1, 2 and 4: 2,621,440 B. A further order, and more than 8 occurrences
+    /// examined, find nothing over the replay corpus that these do not
+    /// (docs/V2_LOOKUP_ACCEPTANCE.md §5).
     fn default() -> Self {
-        LookupConfig { capacity: 1 << 16, orders: [1, 2, 4, 8], heads_per_token: 2, max_chain: 32, max_match: 64 }
+        LookupConfig { capacity: 1 << 16, orders: [1, 2, 4, 0], heads_per_token: 2, max_chain: 8, max_match: 64 }
     }
 }
 
@@ -838,15 +839,15 @@ mod tests {
     fn memory_is_fixed_and_old_tokens_are_forgotten() {
         let cfg = LookupConfig::default();
         let mut ix = LookupIndex::new(cfg).unwrap();
-        // 4 B × (65,536 tokens + 4 orders × (131,072 heads + 65,536 links)).
-        assert_eq!(ix.memory_bytes(), 3_407_872);
+        // 4 B × (65,536 tokens + 3 orders × (131,072 heads + 65,536 links)).
+        assert_eq!(ix.memory_bytes(), 2_621_440);
         let mut rng = SplitMix64(5);
         let marker: Vec<TokenId> = (0..16).map(|i| 900_000 + i).collect();
         ix.extend(&marker);
         for _ in 0..300_000 {
             ix.push(rng.below(50_000) as TokenId);
         }
-        assert_eq!(ix.memory_bytes(), 3_407_872, "four and a half times the ring later");
+        assert_eq!(ix.memory_bytes(), 2_621_440, "four and a half times the ring later");
         assert_eq!((ix.len(), ix.floor()), (300_016, 300_016 - 65_536));
         // The marker left the ring: repeating it matches nothing but itself.
         ix.extend(&marker[..8]);
@@ -1007,7 +1008,7 @@ mod tests {
             LookupConfig { capacity: 16, orders: [2, 12, 0, 0], ..ok },
             LookupConfig { heads_per_token: 3, ..ok },
             LookupConfig { max_chain: 0, ..ok },
-            LookupConfig { max_match: 4, ..ok },
+            LookupConfig { max_match: 3, ..ok },
         ] {
             assert!(matches!(LookupIndex::new(bad), Err(SpecError::Config(_))), "{bad:?}");
         }

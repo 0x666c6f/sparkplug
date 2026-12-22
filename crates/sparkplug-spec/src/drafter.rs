@@ -13,10 +13,11 @@ use crate::lookup::{LookupConfig, LookupIndex, LookupMatch};
 use crate::{SpecError, TokenId, MAX_ROWS};
 
 /// The shortest match [`LookupDrafter`] drafts from. Behind a single token two drafts in three are
-/// wrong, which a policy that does not weigh them pays for: over the replay corpus, beside the MTP
-/// drafter and 7 drafts deep, every match of two tokens or more makes 133.6 tok/s, and every match
-/// 117.1 `[ESTIMATE]` (docs/V2_LOOKUP_ACCEPTANCE.md §5.2). [`crate::HybridDrafter`] does weigh
-/// them, and drafts behind single tokens where they hold.
+/// wrong, which a policy that does not weigh them pays for. Over the replay corpus, beside the MTP
+/// drafter and 7 drafts deep, the fixed policy makes 117 tok/s from any match, 134 from matches of
+/// two tokens and more, and 151 from four or six on `[ESTIMATE]` (docs/V2_LOOKUP_ACCEPTANCE.md
+/// §5.2): set the threshold there where that policy has to run. [`crate::HybridDrafter`] weighs its
+/// drafts, takes single tokens where they hold, and makes 163.
 pub const MIN_MATCH: u32 = 2;
 
 /// How many drafts a step takes from a match.

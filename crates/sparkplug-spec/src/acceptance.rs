@@ -85,21 +85,23 @@ impl Kind {
 pub struct Priors(pub [f32; Kind::COUNT]);
 
 impl Priors {
-    /// The rates of the replay corpus (docs/V2_LOOKUP_ACCEPTANCE.md §5.5), every scenario with the
-    /// same weight, rounded, and smoothed where a kind is rare. Rows are the marks new, copied and
-    /// changed; columns the buckets of match length 1, 2, 3–4, 5–8, 9–16, 17–32, 33 and more.
+    /// The rates of the replay corpus, every scenario with the same weight, as
+    /// `examples/tune_lookup.rs` prints them (docs/V2_LOOKUP_ACCEPTANCE.md §5.4); where it saw too
+    /// few drafts of a kind, a value between those beside it. Fitted without the kind of text they
+    /// are used on they do as well. Rows are the marks new, copied and changed; columns the buckets
+    /// of match length 1, 2, 3–4, 5–8, 9–16, 17–32, 33 and more.
     pub const CORPUS: Priors = Priors::of(
         [
             // One occurrence, or a draft after the first.
-            [[0.33, 0.45, 0.62, 0.79, 0.88, 0.92, 0.98], [0.50, 0.68, 0.77, 0.87, 0.94, 0.96, 0.98], [0.10, 0.16, 0.25, 0.43, 0.64, 0.75, 0.92]],
+            [[0.34, 0.47, 0.65, 0.79, 0.88, 0.92, 0.98], [0.50, 0.67, 0.78, 0.87, 0.94, 0.96, 0.98], [0.15, 0.22, 0.31, 0.46, 0.64, 0.75, 0.92]],
             // Unanimous, majority, minority.
-            [[0.77, 0.75, 0.83, 0.90, 0.93, 0.98, 0.99], [0.55, 0.69, 0.81, 0.93, 0.97, 0.99, 0.99], [0.50, 0.60, 0.70, 0.80, 0.90, 0.95, 0.98]],
-            [[0.29, 0.35, 0.38, 0.64, 0.84, 0.94, 0.97], [0.34, 0.37, 0.56, 0.78, 0.88, 0.94, 0.98], [0.19, 0.18, 0.31, 0.51, 0.68, 0.79, 0.96]],
-            [[0.13, 0.20, 0.29, 0.50, 0.75, 0.93, 0.99], [0.12, 0.20, 0.36, 0.62, 0.82, 0.89, 0.98], [0.08, 0.11, 0.18, 0.40, 0.62, 0.76, 0.93]],
+            [[0.77, 0.80, 0.83, 0.88, 0.93, 0.98, 0.99], [0.56, 0.69, 0.81, 0.93, 0.97, 0.99, 0.99], [0.50, 0.60, 0.70, 0.80, 0.90, 0.95, 0.98]],
+            [[0.30, 0.34, 0.38, 0.62, 0.84, 0.94, 0.97], [0.34, 0.37, 0.56, 0.77, 0.89, 0.94, 0.98], [0.19, 0.18, 0.31, 0.50, 0.68, 0.79, 0.96]],
+            [[0.13, 0.20, 0.29, 0.47, 0.75, 0.93, 0.99], [0.12, 0.20, 0.36, 0.59, 0.82, 0.89, 0.98], [0.08, 0.11, 0.18, 0.38, 0.62, 0.76, 0.93]],
         ],
         [0.18, 0.23, 0.22],
         // By one more than the tokens that have come back: the first bucket stays empty.
-        [[0.28, 0.41, 0.41, 0.54, 0.67, 0.72, 0.72], [0.38, 0.54, 0.54, 0.72, 0.89, 0.95, 0.95], [0.17, 0.25, 0.25, 0.33, 0.41, 0.44, 0.44]],
+        [[0.50, 0.54, 0.57, 0.60, 0.70, 0.72, 0.72], [0.50, 0.58, 0.68, 0.83, 0.93, 0.93, 0.93], [0.25, 0.27, 0.39, 0.39, 0.52, 0.59, 0.59]],
     );
 
     const fn of(
@@ -218,9 +220,9 @@ mod tests {
     #[test]
     fn the_priors_say_what_the_evidence_is_worth() {
         let p = |kind: Kind| Priors::CORPUS.0[kind.index()];
-        assert_eq!(p(Kind::matched(Agreement::Sole, Mark::Copied, 4)), 0.77);
+        assert_eq!(p(Kind::matched(Agreement::Sole, Mark::Copied, 4)), 0.78);
         assert_eq!(p(Kind::matched(Agreement::Minority, Mark::Changed, 40)), 0.93);
-        assert_eq!((p(Kind::replaced(Mark::Copied)), p(Kind::resumed(Mark::Copied, 1)), p(Kind::resumed(Mark::Changed, 4))), (0.23, 0.54, 0.33));
+        assert_eq!((p(Kind::replaced(Mark::Copied)), p(Kind::resumed(Mark::Copied, 1)), p(Kind::resumed(Mark::Changed, 4))), (0.23, 0.58, 0.39));
         for mark in MARKS {
             let of = |agreement| [1, 2, 3, 5, 9, 17, 33].map(|len| p(Kind::matched(agreement, mark, len)));
             for agreement in [Agreement::Sole, Agreement::Unanimous, Agreement::Majority, Agreement::Minority] {
@@ -240,11 +242,11 @@ mod tests {
     fn a_rate_starts_at_its_prior_and_follows_the_text() {
         let mut a = Acceptance::new(Priors::default()).unwrap();
         let (kind, other) = (Kind::matched(Agreement::Sole, Mark::New, 2), Kind::matched(Agreement::Sole, Mark::Copied, 2));
-        assert!((a.rate(kind) - 0.45).abs() < 1e-6);
+        assert!((a.rate(kind) - 0.47).abs() < 1e-6);
         (0..400).for_each(|_| a.observe(kind, true));
         // 8 observations of prior against the 50 that are remembered.
-        assert!((a.rate(kind) - (0.45 * 8.0 + 50.0) / 58.0).abs() < 1e-3, "{}", a.rate(kind));
-        assert!((a.rate(other) - 0.68).abs() < 1e-6, "no other kind has moved");
+        assert!((a.rate(kind) - (0.47 * 8.0 + 50.0) / 58.0).abs() < 1e-3, "{}", a.rate(kind));
+        assert!((a.rate(other) - 0.67).abs() < 1e-6, "no other kind has moved");
         (0..60).for_each(|_| a.observe(kind, false));
         assert!(a.rate(kind) < 0.35, "{}: what was true 60 drafts ago weighs less", a.rate(kind));
         a.reset();
