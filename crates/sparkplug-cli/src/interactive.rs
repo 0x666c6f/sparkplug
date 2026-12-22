@@ -205,7 +205,7 @@ struct Conversation<'a> {
 
 impl<'a> Conversation<'a> {
     fn new(t: &'a dyn Tokenizer, info: &ModelInfo, a: &'a RunArgs) -> Conversation<'a> {
-        Conversation { t, system: a.system.as_deref(), effort: effort(a), sp: Specials::of(t, info.eos), ids: vec![] }
+        Conversation { t, system: a.system.as_deref(), effort: effort(a), sp: Specials::of(t, &[info.eos]), ids: vec![] }
     }
 
     /// Adds a message of the user: `ids` is then the prompt of its answer.
@@ -221,9 +221,10 @@ impl<'a> Conversation<'a> {
     /// reasoning if that was cut (`reasoning`).
     fn answered(&mut self, ids: &[TokenId], reasoning: bool) {
         self.ids.extend(ids);
-        if ids.last() != Some(&self.sp.eos) {
+        if !ids.last().is_some_and(|id| self.sp.ends.contains(id)) {
             self.ids.extend(self.sp.think.filter(|_| reasoning).map(|(_, close)| close));
-            self.ids.push(self.sp.eos);
+            // The first is the EOS of the architecture.
+            self.ids.push(self.sp.ends[0]);
         }
     }
 }
@@ -361,14 +362,16 @@ async fn answer(m: &Loaded, a: &RunArgs, talk: &mut Conversation<'_>, nth: u64, 
     let room = m.engine.info().max_context.saturating_sub(prompt.len() as u32).max(1);
     let max_tokens = a.max_tokens.unwrap_or(room).min(room);
     let t0 = Instant::now();
-    let mut g = match m.engine.submit(GenerateRequest { sampling: sampling(a, nth), ..GenerateRequest::greedy(prompt, max_tokens) }) {
+    // All of the end tokens, as the server does: by itself the engine stops at the architecture's EOS only.
+    let stop_token_ids = talk.sp.ends.iter().copied().collect();
+    let mut g = match m.engine.submit(GenerateRequest { sampling: sampling(a, nth), stop_token_ids, ..GenerateRequest::greedy(prompt, max_tokens) }) {
         Ok(g) => g,
         Err(Rejected::TooLong { prompt, max_context }) => {
             return Ok(Answer::NoRoom(format!("the conversation would be {prompt} tokens long, and the context holds {max_context}")))
         }
         Err(e) => return Err(Fail::new(USAGE, e.to_string())),
     };
-    let (mut parser, mut pieces) = Parser::new(talk.sp, talk.t.decode_stream(), &Start::Content, usize::MAX, 0);
+    let (mut parser, mut pieces) = Parser::new(talk.sp.clone(), talk.t.decode_stream(), &Start::Content, usize::MAX, 0);
     let (mut ids, mut ttft) = (vec![], None);
     let (reason, usage, timings) = loop {
         tokio::select! {
@@ -460,11 +463,11 @@ mod tests {
     #[test]
     fn a_conversation_equals_the_golden_corpus() {
         let (mini, cases) = crate::chat::tests::golden();
-        let sp = Specials::of(&mini, 2);
+        let sp = Specials::of(&mini, &[2]);
         let (think, unthink) = sp.think.unwrap();
         let (mut checked, mut reasoned, mut only_reasoned) = (0, 0, 0);
         for (case, cut) in cases.iter().filter(|c| c.turns.len() > 1 && c.turns.len() % 2 == 1).flat_map(|c| [(c, false), (c, true)]) {
-            let mut talk = Conversation { t: &mini, system: case.system.as_deref(), effort: Some(&case.effort), sp, ids: vec![] };
+            let mut talk = Conversation { t: &mini, system: case.system.as_deref(), effort: Some(&case.effort), sp: sp.clone(), ids: vec![] };
             for pair in case.turns.chunks(2) {
                 talk.ask(&pair[0].1);
                 let Some((reasoning, text)) = pair.get(1) else { continue };
@@ -478,7 +481,7 @@ mod tests {
                     only_reasoned += u32::from(cut_reasoning);
                 }
                 mini.encode(text, &mut ids);
-                ids.extend((!cut).then_some(sp.eos));
+                ids.extend((!cut).then_some(sp.ends[0]));
                 talk.answered(&ids, cut_reasoning);
             }
             assert_eq!(talk.ids, case.tokens, "{}, cut {cut}", case.id);
