@@ -169,11 +169,13 @@ impl Trie {
     }
 
     /// Visits the tokens that `bytes` begins with, the shortest first and those with the same bytes
-    /// together, with the number of these bytes.
-    fn beginnings(&self, bytes: &[u8], mut visit: impl FnMut(&[u32], usize)) {
+    /// together, with the number of these bytes. Reads no byte where no token goes on.
+    fn beginnings(&self, bytes: impl IntoIterator<Item = u8>, mut visit: impl FnMut(&[u32], usize)) {
         let (mut at, mut end) = (0, self.nodes.len() - 1);
-        for (depth, b) in bytes.iter().enumerate() {
-            while at < end && self.nodes[at].byte != *b {
+        let mut bytes = bytes.into_iter().enumerate();
+        while at < end {
+            let Some((depth, b)) = bytes.next() else { break };
+            while at < end && self.nodes[at].byte != b {
                 at = self.nodes[at].skip as usize;
             }
             if at >= end {
@@ -713,22 +715,40 @@ impl VocabMaskIndex {
 
     /// Writes the text that must follow as tokens, each the longest that fits, and returns how
     /// many. They are drafts: the text is certain and how a model cuts it into tokens is not.
+    ///
+    /// Of this text it looks at 256 bytes at most, and at none that the drafts do not need.
     pub fn fast_forward(&self, state: &mut GrammarState, drafts: &mut [u32]) -> usize {
-        let mut forced = [0; 256];
-        let len = state.forced(&mut forced);
-        self.cut(&forced[..len], drafts)
+        state.read_forced(|bytes| {
+            // Where a longer token might have come, the next one begins with bytes that were read.
+            let (mut text, mut len) = ([0; 256], 0);
+            let byte = |i: usize| {
+                if i == len {
+                    let next = text.get_mut(i)?;
+                    *next = bytes.next()?;
+                    len += 1;
+                }
+                Some(text[i])
+            };
+            self.cut_as_read(byte, drafts)
+        })
     }
 
     /// Cuts a text into tokens, each the longest that fits, as far as there is room for them and
     /// there are such tokens. Returns how many.
-    pub(crate) fn cut(&self, mut text: &[u8], drafts: &mut [u32]) -> usize {
-        let mut n = 0;
+    pub(crate) fn cut(&self, text: &[u8], drafts: &mut [u32]) -> usize {
+        self.cut_as_read(|i| text.get(i).copied(), drafts)
+    }
+
+    /// The same for a text of which `byte` gives the byte at a place. It is asked for one place after the
+    /// other, for some of them again, and for none that no token could reach.
+    fn cut_as_read(&self, mut byte: impl FnMut(usize) -> Option<u8>, drafts: &mut [u32]) -> usize {
+        let (mut n, mut from) = (0, 0);
         while n < drafts.len() {
             let mut longest = None;
-            self.all.beginnings(text, |tokens, bytes| longest = Some((tokens[0], bytes)));
+            self.all.beginnings((from..).map_while(&mut byte), |tokens, bytes| longest = Some((tokens[0], bytes)));
             let Some((token, bytes)) = longest else { break };
             drafts[n] = token;
-            text = &text[bytes..];
+            from += bytes;
             n += 1;
         }
         n
@@ -744,6 +764,37 @@ impl VocabMaskIndex {
 
     /// Adds the tokens that a text begins with to a mask.
     pub(crate) fn allow_beginnings(&self, text: &[u8], mask: &mut [u64]) {
-        self.all.beginnings(text, |tokens, _| tokens.iter().for_each(|t| put(mask, *t, true)));
+        self.all.beginnings(text.iter().copied(), |tokens, _| tokens.iter().for_each(|t| put(mask, *t, true)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every byte of a text that is certain takes a look at all alternatives of a schema.
+    #[test]
+    fn a_text_is_read_no_further_than_a_token_could_go() {
+        let index = VocabMaskIndex::new(&["a", "ab", "abcde", "x"].map(|t| t.as_bytes().to_vec()));
+        let cut = |text: &str, room: usize| {
+            let (mut drafts, mut read) = (vec![0; room], 0);
+            let byte = |i: usize| {
+                assert!(i <= read, "one after the other");
+                read = read.max(i + 1);
+                text.as_bytes().get(i).copied()
+            };
+            let n = index.cut_as_read(byte, &mut drafts);
+            assert_eq!(index.cut(text.as_bytes(), &mut vec![0; room]), n);
+            (drafts[..n].to_vec(), read)
+        };
+        assert_eq!(cut("xxx", 0), (vec![], 0), "nothing without room");
+        // Behind `x` there is no longer token, and behind `ab` there is one up to the `d` that does not come.
+        assert_eq!(cut("xxx", 1), (vec![3], 1));
+        assert_eq!(cut("abcabc", 1), (vec![1], 4));
+        assert_eq!(cut("abcdeabcde", 1), (vec![2], 5));
+        assert_eq!(cut("xabx", 3), (vec![3, 1, 3], 4));
+        // No token begins with `c`, and the text is over.
+        assert_eq!(cut("abcabc", 5), (vec![1], 4));
+        assert_eq!(cut("xab", 5), (vec![3, 1], 4));
     }
 }

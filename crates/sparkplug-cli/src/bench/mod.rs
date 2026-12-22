@@ -32,8 +32,10 @@ mod target;
 
 use clap::ValueEnum;
 use serde_json::{json, Value};
+use sparkplug_core::cpu_affinity::CpuAffinity;
 
 use crate::cli::{BenchArgs, EngineArgs, PrecaptureArg, Suite};
+use crate::cpu_affinity;
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, GATE_FAILED, IO, OK, UNCLASSIFIED, USAGE};
 use k::K;
 use report::{GateOutcome, Section};
@@ -108,7 +110,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
             "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "step_batch": e.step_batch, "mtp_full_batch": e.mtp_full_batch,
             "drafts": e.drafts.argv(),
             "head_audit": e.head_audit, "no_telemetry": e.no_telemetry, "precapture": name_of(&e.precapture),
-            "packed_scales": e.packed_scales,
+            "packed_scales": e.packed_scales, "cpu_affinity": e.cpu_affinity.to_string(),
         },
     })
 }
@@ -134,12 +136,13 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--no-head-screen", e.no_head_screen),
         ("--no-draft-screen", e.no_draft_screen),
         ("--no-dual-stream", e.no_dual_stream),
-        ("--step-batch", e.step_batch != 8),
+        ("--step-batch", e.step_batch != sparkplug_core::engine::DEFAULT_STEP_BATCH),
         ("--mtp-full-batch", e.mtp_full_batch != 3),
-        ("--head-audit", e.head_audit != 0),
+        ("--head-audit", e.head_audit != sparkplug_core::engine::HeadConfig::default().audit_every),
         ("--precapture", e.precapture == PrecaptureArg::None),
         ("--expert-ring", e.expert_ring),
         ("--no-telemetry", e.no_telemetry),
+        ("--cpu-affinity", e.cpu_affinity != CpuAffinity::Off),
     ];
     let drafts = e.drafts.changed();
     let changed: Vec<&str> = engine.iter().chain(&drafts).chain(more).filter(|(flag, changed)| *changed && !own.contains(flag)).map(|x| x.0).collect();
@@ -298,6 +301,8 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
             );
         }
     }
+    // The report names the CPUs of the host, and not what `--cpu-affinity` left this thread of them.
+    cpu_affinity::give_back();
     let run = report::Run { suite: &name_of(&a.suite), config, stamp: started.stamp() };
     let mut json = report::build(&run, &sections);
     let comparison = match &a.compare {
@@ -361,6 +366,8 @@ mod tests {
             off_default(&a.engine, own, &[])
         };
         assert_eq!(off(&[], &[]), None, "the flags' own defaults are the default configuration");
+        assert_eq!(off(&["--step-batch", "16"], &[]), None);
+        assert!(off(&["--step-batch", "9"], &[]).is_some());
         // What the machine chooses, and what only says where to write, changes nothing.
         assert_eq!(off(&["--residency", "pinned", "--mlock", "off", "--backend", "reference", "--trace-out", "t.jsonl", "--precapture", "all"], &[]), None);
         for flag in [
@@ -380,6 +387,7 @@ mod tests {
             &["--precapture", "none"],
             &["--expert-ring"],
             &["--no-telemetry"],
+            &["--cpu-affinity", "auto"],
         ] {
             assert_eq!(off(flag, &[]), Some(format!("the gate is measured at the default configuration, and this run changed {}", flag[0])));
             assert_eq!(off(flag, &[flag[0]]), None, "the gate's own setting");
@@ -419,6 +427,7 @@ mod tests {
         assert_eq!((&c["k"], &config(&a, &[K::Fixed(0), K::Auto])["k"]), (&Value::Null, &json!([0, "auto"])));
         assert_eq!((c["suite"].as_str(), c["seeds"].to_string(), c["prefill_tokens"].to_string()), (Some("cold-start"), "[1,2]".into(), "[64]".into()));
         assert_eq!((c["engine"]["mlock"].as_str(), c["engine"]["backend"].as_str(), c["prompt"].as_str()), (Some("off"), Some("auto"), Some("builtin")));
+        assert_eq!(c["engine"]["cpu_affinity"], "off");
         assert!(!c.to_string().contains("sekrit"));
     }
 

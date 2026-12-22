@@ -29,7 +29,7 @@ L2 is not in the step because the stock artifact carries no sparse copy. L4 is n
 graph gains nothing from the fused entry points (§6). The engine captures its step graphs itself
 (`Runner::run_step`, since 9f6d1cd), one a step shape, with one entry a decoding slot and no padding entries
 ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). It does not drive the control memory, graph keys and graph table
-of §2, and their graph sizes 1, 2, 4 and 8 are not the engine's. The rest of this document describes the
+of §2, and their graph sizes 1, 2, 4, 8 and 16 are not the engine's. The rest of this document describes the
 parts as they were built.
 
 | Part | CPU definition and tests | CUDA | Device test |
@@ -87,8 +87,8 @@ fixed addresses, allocated once by `StepControl`:
 
 | Record | Size | Written by |
 |---|---|---|
-| working control blocks `SpkStepCtl[8]` | 4,096 B | the graph; entry 0 is the fast path's own block |
-| working slot records `SpkSlotView[8]` | 2,304 B | `spk_sg_begin`; the host for entry 0 on the fast path |
+| working control blocks `SpkStepCtl[16]` | 8,192 B | the graph; entry 0 is the fast path's own block |
+| working slot records `SpkSlotView[16]` | 4,608 B | `spk_sg_begin`; the host for entry 0 on the fast path |
 | batch control blocks `SpkStepCtl[16]` | 8,192 B | `spk_sg_end`; the host when a slot joins |
 | slot table `SpkSlotView[slots]` | 288 B per slot | the host, once per slot |
 | batch view `SpkBatchView` | 256 B | the host when the batch changes; `spk_sg_end` (window) |
@@ -100,7 +100,7 @@ Between two steps of an unchanged batch the host writes none of it. It reads one
 ### 2.2 The glue (`step_graph/glue.rs`, `kernels/step_graph_ffi.cu`)
 
 ```text
-fast path (B = 1)                      batched (B = 2, 4, 8)
+fast path (B = 1)                      batched (B = 2, 4, 8, 16)
 ─────────────────                      ─────────────────────
                                        spk_sg_begin   batch window → working records 0..B
 program of entry 0 on ctls[0]          program of entry b on ctls[b], b < B
@@ -113,8 +113,8 @@ spk_sg_end     advance, publish        spk_sg_end     advance, store back, publi
   window token, a guess that verification accepts or rejects like any other.
 * `spk_sg_end` moves the leading proposals of `next_drafts[]` (at most K, none after a stop) into the
   window, stores the live blocks back into the batch, appends one record per live entry to the ring and
-  moves the window by B (back to 0 after the last). Padding entries are dropped. That is how 9 to 16
-  slots run as the same B = 8 graph launched twice with nothing written in between.
+  moves the window by B (back to 0 after the last). Padding entries are dropped. For 9 to 16 slots the
+  B = 16 graph covers every live slot in one launch.
 * On the fast path there is no `spk_sg_begin`: the working block is the slot's block, and K14 advances
   position, context length and ring base in it as in M1.
 
@@ -123,7 +123,7 @@ lane 0 does the scalar bookkeeping, and a record is the 32 words of one line, on
 integer logic transcribed from `glue.rs`, which is the definition. `tests/m2_glue.rs` compares the two
 byte for byte: every record, every working and batch control block (with the one stored device address,
 `ctl.batch`, cleared) and the batch window, for B = 1 at K, L ∈ {0, 1, 2}, B = 2 at K = 2, L ∈ {0, 1, 2},
-B = 4 and B = 8 at K = 0, on 1 to 16 slots over 6 steps; and the pair captured once and replayed for 11
+B = 4, 8 and 16 at K = 0, on 1 to 16 slots over 6 steps; and the pair captured once and replayed for 11
 slots on the B = 8 graph.
 
 ### 2.3 Which graph runs a step (`step_graph/key.rs`)
@@ -135,11 +135,10 @@ slots on the B = 8 graph.
   L = 1, 0 (item 3a: a short draft does not pay for unused verify rows; the record's `next_rows` says
   which the next step needs);
 * with `--max-concurrency > 1`, B = 2 with K = 2, B = 4 with K = 2 (three slots and a padding entry) and
-  with K = 1 (four slots), and B = 8 with K = 1 (item 3b; the engine's rule, `drafts_for_batch`, ADR-003);
+  with K = 1 (four slots), and B = 8 and 16 with K = 1 (item 3b; the engine's rule, `drafts_for_batch`, ADR-003);
 * with `Precapture::All`, every smaller K of the fast path and every shorter L of B = 2.
 
-A batch runs the smallest captured size that holds it (padding), above 8 slots as launches of the B = 8
-graph (`plan`). A batch verifies the longest of its drafts, the shorter ones padded by `spk_sg_begin`.
+A batch runs the smallest captured size that holds it, padding up to that size (`plan`). A batch verifies the longest of its drafts, the shorter ones padded by `spk_sg_begin`.
 Host-sampler shapes (`Full`, `TargetOnly` + `DraftOnly`) are captured on first use.
 
 ### 2.4 The table (`step_graph/table.rs`)
@@ -150,7 +149,7 @@ list, eagerly. For the default graph that is an error unless the policy's `allow
 has no flag for it). An error of the program itself is reported as such and is not mistaken for a capture
 failure. The CPU tests run all of this on `RefM2`, which records and replays launch lists exactly like a
 device graph (host reads, writes and syncs are refused inside a capture): first-use capture, the eager
-fallback giving the same results, padding leaving no trace, more than eight slots as two launches, the
+fallback giving the same results, padding leaving no trace, 9 to 16 slots as one launch, the
 fast path following the draft length, B = 2 keeping MTP, host-sampler steps as two graphs.
 
 ## 3. L1: Q2 screen for the draft head (item 7)

@@ -237,6 +237,37 @@ fn b7_batched_steps_emit_what_each_request_emits_alone() {
     }
 }
 
+#[test]
+fn wide_steps_share_the_trunk_and_preserve_every_stream() {
+    let base = rig();
+    let requests: Vec<_> = (0..16).map(|i| fixed(&base.prompt(&format!("stream {i}")), 10)).collect();
+    let want = alone(&requests);
+    for slots in [1, 8, 9, 16] {
+        let on = Arc::new(AtomicBool::new(true));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let r = rig_with(RigOptions {
+            slots,
+            max_concurrency: Some(slots),
+            queue_capacity: 16,
+            default_k: 1,
+            program_rows: Some(sparkplug_core::backend::SPK_STEP_ROWS),
+            head: HeadConfig { screen: true, ..Default::default() },
+            pause_on: Some(armed(&on, prefill_start())),
+            after: Some(Box::new(move |c, _| {
+                if let (Some(n), KernelCall::EmbedGather(a)) = (step_entries(c), c) {
+                    log.lock().unwrap().push((n, a.rows));
+                }
+            })),
+            ..Default::default()
+        });
+        let n = slots as usize;
+        assert_eq!(side_by_side(&r, &on, &requests[..n]), want[..n]);
+        let programs = seen.lock().unwrap();
+        assert!(programs.contains(&(slots, slots * 2)), "{slots} streams: {programs:?}");
+    }
+}
+
 /// B-8: a program advances every decoding slot of a kind, up to `step_batch` of them; the tokens
 /// do not depend on it. With 1, every slot has its own programs.
 #[test]
@@ -561,7 +592,7 @@ fn max_concurrency_and_step_batch_are_validated() {
         let e = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(b), pool: Box::new(pool) });
         assert!(e.is_err(), "max_concurrency {max_concurrency}, step_batch {step_batch} accepted");
     }
-    assert_eq!((EngineConfig::default().max_concurrency, EngineConfig::default().step_batch), (8, 8));
+    assert_eq!((EngineConfig::default().max_concurrency, EngineConfig::default().step_batch), (8, 16));
 }
 
 /// B-17: what the host finds for a slot does not depend on who draws it. Slots of one program are drawn side by side, by

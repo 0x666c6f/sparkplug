@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 use smallvec::SmallVec;
 
 use super::host::{Drawing, Drawn, Entry, Logits};
-use super::{locked, Constraint, GenerateRequest};
+use super::{locked, Constraint, GenerateRequest, MAX_STEP_BATCH};
 use crate::backend::SpkStepCtl;
 use crate::ids::TokenId;
 use crate::sampler::{GraphSampler, RowSampler, Sampler};
@@ -109,9 +109,9 @@ impl Workers {
 
     /// What the host finds for each of `entries` in `logits`, in their order. `rows` is for those that the calling
     /// thread draws.
-    pub fn draw(&mut self, logits: &Arc<Logits>, rows: &mut RowSampler, entries: &mut [Entry<'_>]) -> SmallVec<[Drawn; 8]> {
+    pub fn draw(&mut self, logits: &Arc<Logits>, rows: &mut RowSampler, entries: &mut [Entry<'_>]) -> SmallVec<[Drawn; MAX_STEP_BATCH as usize]> {
         // With the one that takes longest first.
-        let mut order: SmallVec<[(usize, usize); 8]> = entries.iter().map(Entry::weight).zip(0..).collect();
+        let mut order: SmallVec<[(usize, usize); MAX_STEP_BATCH as usize]> = entries.iter().map(Entry::weight).zip(0..).collect();
         order.sort_unstable_by_key(|&(weight, _)| Reverse(weight));
         let all: usize = order.iter().map(|&(weight, _)| weight).sum();
         let kept = order.partition_point(|&(weight, _)| weight * SLOWER > all).max(1);
@@ -193,7 +193,7 @@ impl Board {
     }
 
     /// All jobs in the order of their entries, once they are done.
-    fn collect(&self) -> SmallVec<[Done; 8]> {
+    fn collect(&self) -> SmallVec<[Done; MAX_STEP_BATCH as usize]> {
         let mut jobs = self.finished.wait_while(locked(&self.jobs), |j| j.done.len() < j.all).unwrap_or_else(PoisonError::into_inner);
         jobs.done.sort_unstable_by_key(|d| d.entry);
         jobs.done.drain(..).collect()
@@ -323,7 +323,7 @@ mod tests {
         (Arc::new(Logits { data, vocab: VOCAB }), likely)
     }
 
-    fn draw(workers: &mut Workers, logits: &Arc<Logits>, requests: &mut [Request], window: usize) -> SmallVec<[Drawn; 8]> {
+    fn draw(workers: &mut Workers, logits: &Arc<Logits>, requests: &mut [Request], window: usize) -> SmallVec<[Drawn; MAX_STEP_BATCH as usize]> {
         let entries = requests.iter_mut().enumerate().map(|(b, (lent, ctl))| Entry { first: b * window, ctl, drawing: lent.drawing() });
         workers.draw(logits, &mut RowSampler::default(), &mut entries.collect::<Vec<_>>())
     }

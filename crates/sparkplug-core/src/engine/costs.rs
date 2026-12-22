@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 use super::batch::MAX_CONCURRENCY;
 use super::k::MAX_DRAFTS;
 use crate::arch::Drafter;
+#[cfg(test)]
 use crate::backend::{SPK_MAX_ENTRIES, SPK_STEP_ROWS};
 
 const SLOTS: usize = MAX_CONCURRENCY as usize;
@@ -92,8 +93,13 @@ impl std::fmt::Debug for StepCosts {
     }
 }
 
-/// The windows that the device's programs have rows for, by their slots (`SPK_MAX_ENTRIES`,
-/// `SPK_STEP_ROWS`): the shapes a table must have.
+/// Shapes covered by the original timing tables. Keep accepting those tables and
+/// extrapolate larger programs until timings for them are supplied.
+fn baseline_shapes() -> impl Iterator<Item = (usize, usize)> {
+    (1..=8).flat_map(|slots| (1..=WINDOWS.min(24 / slots)).map(move |window| (slots, window)))
+}
+
+#[cfg(test)]
 fn on_the_device() -> impl Iterator<Item = (usize, usize)> {
     (1..=SPK_MAX_ENTRIES as usize).flat_map(|slots| (1..=WINDOWS.min(SPK_STEP_ROWS as usize / slots)).map(move |window| (slots, window)))
 }
@@ -127,17 +133,19 @@ impl StepCosts {
     /// The table of `shapes`, corrected by the steps that were `timed`: those take what they took, and what
     /// lies between two of them, or beyond them, is off by as much as they are, in proportion.
     ///
-    /// `shapes` has every program of the device at least, in any order. What a backend with larger programs
-    /// runs beyond these goes on as the last ones do.
+    /// Supply at least the original shapes through eight slots and 24 rows. Larger shapes
+    /// take their supplied times or extend the last two values along each dimension.
     pub fn of(shapes: &[ShapeCosts], timed: &[TimedStep]) -> Result<StepCosts, String> {
         let mut ms = [[[f64::NAN; MAX_DRAFTS + 2]; WINDOWS]; SLOTS];
         let named = |slots: usize, window: usize| format!("{slots} streams with windows of {window} rows");
         for s in shapes {
             let known = (1..=SLOTS).contains(&s.slots) && (1..=WINDOWS).contains(&s.window);
             let times = [s.off, s.track].into_iter().chain(s.draft.iter().copied());
-            if !known || s.draft.len() < 2 || !times.clone().all(|ms| ms.is_finite() && ms > 0.0) {
+            // Above ten slots only one draft fits. Extrapolate from Track and Draft(1).
+            let required = if s.slots > crate::backend::SPK_STEP_ROWS as usize / 3 { 1 } else { 2 };
+            if !known || s.draft.len() < required || !times.clone().all(|ms| ms.is_finite() && ms > 0.0) {
                 return Err(format!(
-                    "{}: 1 to {SLOTS} streams, 1 to {WINDOWS} rows, a time above 0 for each, and for two drafts at least",
+                    "{}: 1 to {SLOTS} streams, 1 to {WINDOWS} rows, a time above 0 for each, and for at least {required} drafts",
                     named(s.slots, s.window)
                 ));
             }
@@ -150,7 +158,7 @@ impl StepCosts {
                 to[n] = onwards(to[n - 2], to[n - 1]);
             }
         }
-        if let Some((slots, window)) = on_the_device().find(|&(slots, window)| ms[slots - 1][window - 1][0].is_nan()) {
+        if let Some((slots, window)) = baseline_shapes().find(|&(slots, window)| ms[slots - 1][window - 1][0].is_nan()) {
             return Err(format!("no step of {}", named(slots, window)));
         }
         for slots in 0..SLOTS {
@@ -364,7 +372,7 @@ mod tests {
         let host = c.program_ms(1, 8, Drafter::Track);
         assert!((24.0..26.0).contains(&host), "{host}");
         // The line of ADR-003 went through steps of the same kernels.
-        for (slots, window) in on_the_device() {
+        for (slots, window) in baseline_shapes() {
             let (table, line) = (c.program_ms(slots, window, Drafter::Draft(1)), CostLine::default().program_ms(slots, window, Drafter::Draft(1)));
             assert!((table / line - 1.0).abs() < 0.12, "{slots} slots, windows of {window}: {table:.2} ms, {line:.2} by the line");
         }

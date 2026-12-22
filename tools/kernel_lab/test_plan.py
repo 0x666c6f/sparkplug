@@ -100,7 +100,7 @@ class Launches(unittest.TestCase):
 
     def test_the_engines_default_drafts(self):
         self.assertEqual([plan.default_k(n) for n in range(1, 9)], [2, 2, 2, 1, 1, 1, 1, 1])
-        self.assertEqual([plan.most_k(n) for n in range(1, 9)], [7, 7, 7, 5, 3, 3, 2, 2])  # 24 rows, windows of eight
+        self.assertEqual([plan.most_k(n) for n in range(1, 9)], [7, 7, 7, 7, 5, 4, 3, 3])  # 32 rows, windows of eight
 
     def test_drafts_made(self):
         """The embeddings of a step tell how many drafts it made, whatever its build."""
@@ -143,9 +143,9 @@ class Launches(unittest.TestCase):
 
     def test_refuses_what_the_source_refuses(self):
         with self.assertRaises(ValueError):
-            Step(Shape(9, 0, -1))
+            Step(Shape(17, 0, -1))
         with self.assertRaises(ValueError):
-            Step(Shape(8, 3, 2))
+            Step(Shape(8, 4, 2))
         with self.assertRaises(plan.DoesNotFit):
             Step(Shape(1, 8, 2))  # nine rows of a window in K09
         with self.assertRaises(plan.DoesNotFit):
@@ -436,9 +436,9 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(len(out.splitlines()), 569 + 4)
 
     def test_says_what_does_not_fit(self):
-        status, out = run("--streams", "1,8", "--k", "2,3,8")
+        status, out = run("--streams", "1,8", "--k", "2,4,8")
         self.assertEqual(status, 0)
-        self.assertIn("streams 8, K 3: 8 x 4 rows: a step has at most 24 rows", out)
+        self.assertIn("streams 8, K 4: 8 x 5 rows: a step has at most 32 rows", out)
         self.assertIn("streams 1, K 8: K09: 9 rows per entry; a window has at most 8", out)
         self.assertEqual(run("--streams", 1, "--k", 8)[0], 2)
 

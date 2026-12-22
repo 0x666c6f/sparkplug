@@ -111,9 +111,9 @@ impl HostHead {
 
     /// What the host finds for each entry of the program that began with the control blocks `pre`, in their
     /// order. Its windows have `window` rows, and the rows read last are all of theirs.
-    pub fn draw(&mut self, run: &mut [&mut Active], pre: &[SpkStepCtl], window: usize) -> SmallVec<[Drawn; 8]> {
+    pub fn draw(&mut self, run: &mut [&mut Active], pre: &[SpkStepCtl], window: usize) -> SmallVec<[Drawn; MAX_STEP_BATCH as usize]> {
         let entries = run.iter_mut().zip(pre).enumerate().map(|(b, (a, ctl))| Entry { first: b * window, ctl, drawing: a.drawing() });
-        self.workers.draw(&self.logits, &mut self.rows, &mut entries.collect::<SmallVec<[Entry<'_>; 8]>>())
+        self.workers.draw(&self.logits, &mut self.rows, &mut entries.collect::<SmallVec<[Entry<'_>; MAX_STEP_BATCH as usize]>>())
     }
 }
 

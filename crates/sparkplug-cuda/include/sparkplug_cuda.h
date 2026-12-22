@@ -1,5 +1,5 @@
 /* sparkplug_cuda.h — the whole C interface between sparkplug and its CUDA kernels
- * (ARCHITECTURE.md §5): 16 runtime functions + 14 launchers = 30 functions.
+ * (ARCHITECTURE.md §5), including the EAGLE-3 specializations of K02 and K03/K04.
  *
  * All structs are plain old data with a fixed, little-endian layout and explicit padding. Their
  * sizes and field offsets are checked at build time against the Rust #[repr(C)] mirrors in
@@ -32,6 +32,7 @@
 #ifndef SPARKPLUG_CUDA_H
 #define SPARKPLUG_CUDA_H
 
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -85,8 +86,8 @@ enum { SPK_ADVISE_READ_MOSTLY = 1 };
 /* Concurrency (ADR-003 revised): up to SPK_MAX_BATCH slots decode in one step. A program over at
  * most SPK_FULL_K_ENTRIES of them drafts at the requests' K, a larger one one token an entry. */
 enum { SPK_MAX_BATCH = 16, SPK_FULL_K_ENTRIES = 3 };
-enum { SPK_MAX_ENTRIES = 8,                             /* entries of one step program */
-       SPK_STEP_ROWS = 24 };                            /* and its rows, all entries' windows of up to 8 together */
+enum { SPK_MAX_ENTRIES = 16,                            /* entries of one step program */
+       SPK_STEP_ROWS = 32 };                            /* and its rows, all entries' windows of up to 8 together */
 #define SPK_STAGING_BYTES 16777216ull                   /* 16 MiB pinned readback staging */
 
 /* Runtime functions (16: the 15 of ARCHITECTURE.md §5.2 and the residency probe's streaming read). */
@@ -100,6 +101,7 @@ SpkStatus   spk_rt_free(SpkRt* rt, void* dev, uint32_t mem_class);
 SpkStatus   spk_rt_copy(SpkRt* rt, void* dst, const void* src, uint64_t bytes);
 SpkStatus   spk_rt_advise(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t advice);
 SpkStatus   spk_rt_graph_begin(SpkRt* rt);
+/* A NULL out ends and discards an interrupted capture without instantiating it. */
 SpkStatus   spk_rt_graph_end(SpkRt* rt, SpkGraph** out);
 SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
@@ -170,7 +172,7 @@ typedef struct SpkSlotView {
  * [batch_size, graph_batch) are padding. */
 typedef struct SpkBatchView {               /* 256 bytes */
   uint32_t batch_size;          /*   0  B, 1..SPK_MAX_BATCH */
-  uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8 */
+  uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8, 16 */
   uint32_t k_drafts;            /*   8  K of every slot this step; at most 1 when B > SPK_FULL_K_ENTRIES */
   uint32_t flags;               /*  12 */
   uint32_t slot_ids[16];        /*  16 */
@@ -193,6 +195,19 @@ typedef struct SpkStagingView {             /* 64 bytes */
   uint8_t  pad[16];             /*  48 */
 } SpkStagingView;
 
+#ifdef __cplusplus
+#define SPK_LAYOUT(T, bytes, field, off) static_assert(sizeof(T) == bytes && alignof(T) == 8 && offsetof(T, field) == off, #T " layout")
+#else
+#define SPK_LAYOUT(T, bytes, field, off) _Static_assert(sizeof(T) == bytes && _Alignof(T) == 8 && offsetof(T, field) == off, #T " layout")
+#endif
+SPK_LAYOUT(SpkStepCtl, 512, batch_index, 196);
+SPK_LAYOUT(SpkStepCtl, 512, batch, 200);
+SPK_LAYOUT(SpkSlotView, 288, ring, 256);
+SPK_LAYOUT(SpkBatchView, 256, slot_ids, 16);
+SPK_LAYOUT(SpkBatchView, 256, ctls, 80);
+SPK_LAYOUT(SpkStagingView, 64, write_seq, 24);
+#undef SPK_LAYOUT
+
 /* Launcher arguments (§5.4). */
 enum { SPK_ROWS_ALL = 0, SPK_ROWS_COMMIT = 1 };
 
@@ -212,7 +227,7 @@ typedef struct SpkEmbedGatherArgs {
  * norm_b(update[r])], 2 · d_model values per row (the input of the drafter's `eagle`).
  * SPK_RN_SUM goes with SPK_RN_WRITE: the update of row r is BF16(plain_in[r] + update[r]), with
  * plain_in f32 rows, added in f32 and rounded once (what SPK_EPI_ADD_BF16 stores). */
-enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8, SPK_RN_PAIR = 16, SPK_RN_SUM = 32 };
+enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8, SPK_RN_PAIR = 16, SPK_RN_SUM = 32, SPK_RN_TAP = 64 };
 typedef struct SpkResidNormArgs {
   void* streams;  const void* update;  void* out_a;  void* out_b;
   const void* plain_in;
@@ -223,7 +238,7 @@ typedef struct SpkResidNormArgs {
 } SpkResidNormArgs;
 
 enum { SPK_EPI_NONE = 0, SPK_EPI_CLAMPED_RELU2_BF16 = 1, SPK_EPI_ADD_BF16 = 2,
-       SPK_EPI_WHT64_HALF = 3, SPK_EPI_F32 = 4, SPK_EPI_HALF = 5 /* M0 */ };
+       SPK_EPI_WHT64_HALF = 3, SPK_EPI_F32 = 4, SPK_EPI_HALF = 5 /* M0 */, SPK_EPI_ADD_ROUNDED_BF16 = 7 };
 typedef struct SpkLinearArgs {
   SpkWeight w;  const void* x;  void* y;  const void* add;
   const SpkStepCtl* ctl;
@@ -350,6 +365,10 @@ typedef struct SpkSampleArgs {
 
 /* Launchers (14). */
 SpkStatus spk_k_embed_gather  (SpkRt*, const SpkEmbedGatherArgs*);    /* K01 */
+/* EAGLE-3 specializations of K02 and K03/K04. TAP writes to the selected slot
+ * (out_a) at pitch 3*d_model. ADD_ROUNDED_BF16 adds fin after BF16 projection. */
+SpkStatus spk_k_eagle3_tap    (SpkRt*, const SpkResidNormArgs*);
+SpkStatus spk_k_eagle3_fuse   (SpkRt*, const SpkLinearArgs*);
 SpkStatus spk_k_resid_norm    (SpkRt*, const SpkResidNormArgs*);      /* K02 */
 SpkStatus spk_k_linear_decode (SpkRt*, const SpkLinearArgs*);         /* K03 */
 SpkStatus spk_k_linear_prefill(SpkRt*, const SpkLinearArgs*);         /* K04 */

@@ -219,7 +219,7 @@ Every CLI flag can also be passed via environment variable or a TOML file (`--co
 | `--mtp-k` | `SPARKPLUG_MTP_K` | `2` | MTP draft depth (`0..=7`; `0` disables speculative decoding) |
 | `--k-policy` | `SPARKPLUG_K_POLICY` | `auto` (`serve`) / `fixed` (`run`, `bench`) | Adaptive (`auto`) or fixed draft count per step |
 | `--drafter` | `SPARKPLUG_DRAFTER` | `mtp` | Who drafts: the MTP drafter alone, or also the text a request has seen so far (`mtp` or `hybrid`) |
-| `--step-batch` | `SPARKPLUG_STEP_BATCH` | `8` | Maximum batch size per decode step (`1..=8`) |
+| `--step-batch` | `SPARKPLUG_STEP_BATCH` | `16` | Maximum streams per decode program (`1..=16`) |
 | `--checkpoint-budget` | `SPARKPLUG_CHECKPOINT_BUDGET` | `4GiB` | In-memory prefix-cache checkpoint budget |
 | `--ram-tier` | `SPARKPLUG_RAM_TIER` | `0` | Optional host-RAM prefix-cache tier size |
 | `--self-check` | `SPARKPLUG_SELF_CHECK` | `auto` | Periodic health self-check (`auto`, `off`, or path) |

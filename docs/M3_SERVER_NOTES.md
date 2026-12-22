@@ -62,12 +62,13 @@ decided on the way in §3.4 and §3.5, what is missing at the end of §4.
   would evict anyway (decision 3); otherwise its prefix is forked into the least recently used idle slot.
   A fork copies KV rows and indexer keys `[0, R)`, puts the checkpoint at `R` into the new slot's ring
   entry 0 **and stores it as the new slot's own checkpoint** (decision 4).
-- **Retention.** One record can be kept for several reasons (tail, turn, anchor); it is freed when none
-  is left. Two tails per slot; turn checkpoints of the last `turn_keep` storing requests of a slot;
-  an anchor at every multiple of `anchor_interval`.
+- **Retention.** One record can be kept for several reasons (tail, turn, branch, anchor); it is freed when
+  none is left. Two tails per slot; turn and branch checkpoints of the last `turn_keep` storing requests of a
+  slot; an anchor at every multiple of `anchor_interval`.
 - **Eviction.** A new checkpoint takes a free record; else, slot by slot from the least recently used
-  (the requesting slot last): turn checkpoints oldest first, then anchors, finest spacing first (an anchor
-  at an odd multiple of the interval goes before one at a multiple of 2, 4, 8 … intervals). A tail then
+  (the requesting slot last): plain turn checkpoints oldest first, then anchors, finest spacing first (an
+  anchor at an odd multiple of the interval goes before one at a multiple of 2, 4, 8 … intervals), then branch
+  checkpoints oldest first, and last the deepest checkpoint before the tails (decision 8). A tail then
   replaces its own slot's older tail, and as the last resort evicts the least recently used *idle* slot
   whole. Anything else is dropped and counted (`PoolStats::checkpoints_dropped`).
 - **Prefill.** `StatePool::prefill_pass_rows` (new, with a default) lets the pool end a pass early, so
@@ -209,8 +210,10 @@ what the references read in them, in `tests/common/answers`.
    exists (the usual case for the second conversation behind a system prompt: the first one kept nothing
    inside it), prefill keeps one more checkpoint at `floor64` of that point, as a turn checkpoint of the
    request. The second conversation still starts cold; from the third on the system prompt is cached.
-   Not in ARCHITECTURE.md §8.2's table. Cost: at most one extra record per request, under the same
-   retention and eviction as any turn checkpoint.
+   Cost: at most one extra record per request. `turn_keep` retires it like any turn checkpoint, but under the
+   budget it outlives the anchors: of all checkpoints it is the one that two requests have already shared.
+   That holds only where the history goes on without the prompt. The next turn of a conversation continues its
+   history, and what it resumes from is a plain turn checkpoint.
 
 6. **Turn checkpoints of a prompt that ends on the grid.** A repeat of a prompt of length `L` can resume
    no higher than `L − 1`. When `L` is a multiple of 64 the pool therefore also keeps `L − 64` as a turn
@@ -222,9 +225,15 @@ what the references read in them, in `tests/common/answers`.
 
 8. **Eviction details the text leaves open.** "Anchors, coarsest spacing last" is implemented as: by the
    number of times the anchor's position divides by two intervals, lowest first; among equals, the lowest
-   position first. A checkpoint that is both a turn checkpoint and an anchor is evicted as an anchor.
+   position first. A checkpoint that is both a turn checkpoint and an anchor is evicted as an anchor, and a branch
+   checkpoint as a branch checkpoint, also where there is an anchor. The deepest checkpoint before a slot's tails
+   goes last, whatever its kind: agents send long prompts that differ only near the end, and with that checkpoint
+   gone such a prompt starts at a coarse anchor, or at 0. "Before the tails" is before the lower of the two: a
+   checkpoint at a prompt's last token can lie above it, and only a prompt that contains that one resumes there.
    An anchor never evicts another checkpoint of its own slot. A leased slot's tails are never evicted;
-   its turn checkpoints and anchors can be.
+   its other checkpoints can be. Tests: `sibling_divergence_retains_last_pre_tail_anchor_under_budget_pressure`,
+   `sibling_branch_checkpoint_survives_anchor_eviction`,
+   `sibling_divergence_with_zero_anchor_interval_keeps_branch`.
 
 9. **`bypass` leaves its slot first in line.** Its history stays (I4) but has no checkpoint, so nothing
    can resume from it; `last_used` is reset so the next cold start takes that slot rather than a useful

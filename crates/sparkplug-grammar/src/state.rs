@@ -108,16 +108,21 @@ impl GrammarState {
     /// How much is certain depends on the [options](crate::GrammarOptions): where whitespace, the
     /// order of members or escapes are free, hardly anything is.
     pub fn forced(&mut self, out: &mut [u8]) -> usize {
+        self.read_forced(|bytes| out.iter_mut().zip(bytes).map(|(out, b)| *out = b).count())
+    }
+
+    /// Has `read` go through the bytes that [must follow](Self::forced). Each is looked for when it is read,
+    /// and for each every alternative of the grammar is asked: whoever needs a few should read no more.
+    pub(crate) fn read_forced<T>(&mut self, read: impl FnOnce(&mut dyn Iterator<Item = u8>) -> T) -> T {
         let (mut cursor, len) = (self.cursor, self.heap.len());
-        let mut n = 0;
-        while n < out.len() {
-            let Some(b) = self.grammar.only_byte(&mut self.heap, &cursor) else { break };
+        let bytes = std::iter::from_fn(|| {
+            let b = self.grammar.only_byte(&mut self.heap, &cursor)?;
             self.grammar.step(&mut self.heap, &mut cursor, b);
-            out[n] = b;
-            n += 1;
-        }
+            Some(b)
+        });
+        let result = read(&mut bytes.fuse());
         self.heap.truncate(len);
-        n
+        result
     }
 
     /// Remembers this position.

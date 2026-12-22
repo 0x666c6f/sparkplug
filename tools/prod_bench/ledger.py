@@ -45,12 +45,13 @@ DEFAULTS = {
     "no_head_screen": False,
     "no_draft_screen": False,
     "no_dual_stream": False,
-    "step_batch": 8,
+    "step_batch": 16,
     "mtp_full_batch": 3,
     "head_audit": 0,
     "precapture": "default",
     "expert_ring": False,
     "no_telemetry": False,
+    "cpu_affinity": "off",
 }
 
 

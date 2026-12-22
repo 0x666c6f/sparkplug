@@ -660,23 +660,19 @@ fn run_speculates_by_default_and_emits_the_tokens_of_k0() {
     assert_eq!(one["token_ids"], exact["token_ids"]);
 }
 
-/// A drafter trained behind a 3-tap fusion drafts worse without it and nothing in the output shows
-/// it, so opening such an artifact says so. The tokens are those of the plain drafter.
 #[test]
-fn a_three_tap_drafter_that_runs_without_its_fusion_is_announced() {
-    let f = fixture();
+fn three_tap_speculation_keeps_the_target_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let grafted = three_tap_artifact(dir.path());
-    let gen = |artifact: &std::path::Path| {
-        let o = run(&["run", s(artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "12", "--json"]);
+    let gen = |k| {
+        let o = run(&["run", s(&grafted), "--mtp-k", k, "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "12", "--json"]);
         assert_eq!(code(&o), 0, "{}", stderr(&o));
-        (serde_json::from_slice::<Value>(&o.stdout).unwrap()["token_ids"].clone(), stderr(&o))
+        assert!(!stderr(&o).contains("does not run its fusion"), "{}", stderr(&o));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["token_ids"].clone()
     };
-    let ((plain_ids, plain_log), (ids, log)) = (gen(&f.artifact), gen(&grafted));
-    assert_eq!(ids, plain_ids);
-    assert_eq!(log.matches("3-tap").count(), 1, "said once: {log}");
-    assert!(log.contains("WARN") && log.contains("mtp.eagle3.fc_3tap"), "{log}");
-    assert!(!plain_log.contains("3-tap"), "{plain_log}");
+    let ids = gen("2");
+    assert_eq!(ids.as_array().unwrap().len(), 12);
+    assert_eq!(ids, gen("0"));
 }
 
 #[test]
