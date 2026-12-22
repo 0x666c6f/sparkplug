@@ -17,7 +17,7 @@ use prod_bench::mock::{Flavor, MockConfig, MockServer};
 use prod_bench::needle::{self, NeedleConfig};
 use prod_bench::openai::{self, Target};
 use prod_bench::prompts;
-use prod_bench::report::{self, Verdict};
+use prod_bench::report::{self, Control, Gate, Verdict};
 
 const FAILURE: u8 = 1;
 const USAGE: u8 = 2;
@@ -345,13 +345,12 @@ fn emit(results: &[Value], out: &Outputs) -> Result<u8> {
         write_file(path, &md)?;
     }
     println!("{md}");
-    Ok(gate_code(results, out.gate))
+    Ok(gate_code(&report::all_gates(results), out.gate))
 }
 
-/// The exit code of `--gate` over a set of results.
-fn gate_code(results: &[Value], gate: bool) -> u8 {
-    let gates = report::all_gates(results);
-    for g in &gates {
+/// Logs every gate and returns the exit code of `--gate` over them.
+fn gate_code(gates: &[Gate], gate: bool) -> u8 {
+    for g in gates {
         log(g.line());
     }
     if !gate {
@@ -431,33 +430,35 @@ fn run_needle(t: &Target, label: &str, cfg: &NeedleConfig) -> Value {
     report::envelope("needle", label, t.describe(), cfg.json(), json!({"cases": cases}), started, t0.elapsed().as_secs_f64())
 }
 
-/// The control rows a GSM8K run pairs with, and the control's label.
-fn baseline_rows(path: &Path) -> Result<(Vec<Value>, String)> {
+/// The control a GSM8K run pairs with.
+fn gsm8k_control(path: &Path) -> Result<Control> {
     let loaded = report::load(&[path.to_path_buf()]).map_err(usage)?;
     let e = loaded.iter().find(|e| e["kind"] == "gsm8k").ok_or_else(|| usage(format!("--gsm8k-baseline {}: no GSM8K result in it", path.display())))?;
-    let rows = e["results"]["rows"].as_array().cloned().unwrap_or_default();
-    Ok((rows, e["label"].as_str().unwrap_or("baseline").to_string()))
+    Ok(Control::of(e))
 }
 
-/// A GSM8K run checked before its first request: the items, and the control rows it pairs with.
+/// A GSM8K run checked before its first request: the items, and the control it pairs with.
 struct GsmPlan {
     dataset: PathBuf,
     dataset_blake3_16: String,
     items: Vec<gsm8k::Item>,
-    baseline: Option<(Vec<Value>, String)>,
+    baseline: Option<Control>,
     opts: GsmOpts,
 }
 
 fn plan_gsm8k(dataset: &Path, o: &GsmOpts) -> Result<GsmPlan> {
     let items = gsm8k::load_dataset(dataset, o.gsm8k_limit).map_err(usage)?;
     let bytes = std::fs::read(dataset).map_err(|e| usage(format!("{}: {e}", dataset.display())))?;
-    let baseline = o.gsm8k_baseline.as_deref().map(baseline_rows).transpose()?;
-    if let Some((control, _)) = &baseline {
+    let baseline = o.gsm8k_baseline.as_deref().map(gsm8k_control).transpose()?;
+    if let Some(control) = &baseline {
         // The same test set or nothing: checked on the gold of every shared idx before the first request.
         let planned: Vec<Value> = items.iter().map(|i| json!({"idx": i.idx, "gold": i.gold, "correct": false})).collect();
-        let p = gsm8k::pair(control, &planned).map_err(|e| usage(format!("--gsm8k-baseline: {e}")))?;
+        let p = gsm8k::pair(&control.rows, &planned).map_err(|e| usage(format!("--gsm8k-baseline: {e}")))?;
         if p.items == 0 {
-            return Err(usage("--gsm8k-baseline shares no idx with the dataset"));
+            return Err(usage("--gsm8k-baseline shares no answered item with the dataset"));
+        }
+        if !p.control_failed.is_empty() {
+            log(format!("gsm8k: {} baseline request(s) failed (idx {:?}): G-Q1 cannot be judged against it", p.control_failed.len(), p.control_failed));
         }
         if !p.only_control.is_empty() || !p.only_candidate.is_empty() {
             log(format!(
@@ -487,12 +488,11 @@ fn run_gsm8k(t: &Target, label: &str, plan: &GsmPlan, extra: Map<String, Value>,
     log(format!("gsm8k: {} items, concurrency {}, max_tokens {}", items.len(), cfg.concurrency, cfg.max_tokens));
     let mut logger = log;
     let (rows, wall_s) = gsm8k::run(t, items, &cfg, file.as_mut().map(|f| f as &mut (dyn Write + Send)), &mut logger);
-    let mut results = json!({"summary": gsm8k::summary(&rows, Some(wall_s)), "rows": gsm8k::compact(&rows)});
-    if let Some((control, control_label)) = &plan.baseline {
+    let mut run = json!({"results": {"summary": gsm8k::summary(&rows, Some(wall_s)), "rows": gsm8k::compact(&rows)}});
+    if let Some(control) = &plan.baseline {
         // Checked before the run, so this does not fail; if it did, the rows are still worth keeping.
-        match gsm8k::pair(control, &rows) {
-            Ok(p) => report::attach_pairing(&mut results, control_label, &p),
-            Err(e) => log(format!("gsm8k: not paired with the baseline: {e}")),
+        if let Err(e) = report::attach_pairing(&mut run, control) {
+            log(format!("gsm8k: not paired with the baseline: {e}"));
         }
     }
     let config = json!({
@@ -500,7 +500,7 @@ fn run_gsm8k(t: &Target, label: &str, plan: &GsmPlan, extra: Map<String, Value>,
         "concurrency": cfg.concurrency, "max_tokens": cfg.max_tokens, "temperature": 0.0, "instruction": gsm8k::INSTRUCTION,
         "baseline": o.gsm8k_baseline.as_ref().map(|p| p.display().to_string()), "extra_body": cfg.extra_body,
     });
-    Ok(report::envelope("gsm8k", label, t.describe(), config, results, started, t0.elapsed().as_secs_f64()))
+    Ok(report::envelope("gsm8k", label, t.describe(), config, run["results"].take(), started, t0.elapsed().as_secs_f64()))
 }
 
 fn run(cli: Cli) -> Result<u8> {
@@ -555,7 +555,7 @@ fn run(cli: Cli) -> Result<u8> {
             write_file(&dir.join("report.md"), &md)?;
             println!("{md}");
             log(format!("results in {}", dir.display()));
-            Ok(gate_code(&results, a.gate))
+            Ok(gate_code(&report::all_gates(&results), a.gate))
         }
         Command::Report(a) => {
             let results = report::load(&a.paths).map_err(usage)?;
@@ -564,7 +564,7 @@ fn run(cli: Cli) -> Result<u8> {
                 write_file(p, &md)?;
             }
             println!("{md}");
-            Ok(gate_code(&results, a.gate))
+            Ok(gate_code(&report::all_gates(&results), a.gate))
         }
         Command::Compare(a) => {
             let (control, candidate) = (report::load(&a.baseline).map_err(usage)?, report::load(&a.candidate).map_err(usage)?);
@@ -576,7 +576,7 @@ fn run(cli: Cli) -> Result<u8> {
                 write_json(p, &c.json)?;
             }
             println!("{}", c.markdown);
-            Ok(gate_code(&candidate, a.gate))
+            Ok(gate_code(&c.gates, a.gate))
         }
         Command::Prompt(a) => {
             let text = match (a.suite, a.needle) {

@@ -31,6 +31,8 @@ pub const GATE_K: u64 = 2;
 pub const GATE_ARCH: &str = "nemochonk_nano";
 pub const GATE_RECIPE: &str = "w25-int4-mxfp8";
 pub const G_A2_CASES: usize = 3;
+/// A server that counts fewer prompt tokens did not read a 32K context (the study's counted 31,729 and 31,730).
+pub const G_A2_MIN_PROMPT_TOKENS: u64 = 31_000;
 
 /// The envelope of one run.
 pub fn envelope(kind: &str, label: &str, target: Value, config: Value, results: Value, started_unix: u64, elapsed_s: f64) -> Value {
@@ -234,7 +236,52 @@ fn decode_gates(e: &Value) -> Vec<Gate> {
     out
 }
 
-/// G-Q1: GSM8K-300, ≥ 285 correct and McNemar p ≥ 0.05 against the baseline's per-item results.
+/// What keeps a GSM8K result from being judged at all: another run than the gate's.
+fn off_gsm8k_protocol(e: &Value) -> Vec<String> {
+    let (cfg, n) = (&e["config"], e["results"]["summary"]["n"].as_u64().unwrap_or(0));
+    let mut why = vec![];
+    if n != gsm8k::GATE_ITEMS as u64 {
+        why.push(format!("the gate is {} items; this run has {n}", gsm8k::GATE_ITEMS));
+    }
+    if cfg["concurrency"].is_null() {
+        why.push("per-item rows alone do not say how they were measured".into());
+    } else {
+        for (field, want) in [("concurrency", json!(gsm8k::GATE_CONCURRENCY)), ("max_tokens", json!(gsm8k::GATE_MAX_TOKENS)), ("temperature", json!(0.0))] {
+            if cfg[field] != want {
+                why.push(format!("{field} {}, not {want}", cfg[field]));
+            }
+        }
+        if cfg["instruction"] != gsm8k::INSTRUCTION {
+            why.push("another instruction than the baseline harness's".into());
+        }
+    }
+    why.extend(off_fields(e, 0.0, false));
+    why.extend(off_model(e));
+    why
+}
+
+/// What keeps a pairing from standing for the baseline: a pairing that does not exist, or one whose
+/// control is incomplete or not the baseline.
+fn off_pairing(paired: &Value) -> Option<String> {
+    let some = |k: &str| list_len(&paired[k]) > 0;
+    if !paired.is_object() {
+        Some("no baseline per-item results to pair with (--gsm8k-baseline FILE)".into())
+    } else if some("only_control") || some("only_candidate") {
+        Some("the baseline's items are not this run's items".into())
+    } else if !paired["control_failed"].is_array() {
+        Some("the pairing does not say whether every baseline request succeeded: pair again with `compare`".into())
+    } else if some("control_failed") {
+        Some(format!("{} baseline request(s) failed, which is not a wrong answer: measure the baseline again", list_len(&paired["control_failed"])))
+    } else if paired["control_server"] == "sparkplug" {
+        Some("the control is a sparkplug server, not the baseline".into())
+    } else {
+        None
+    }
+}
+
+/// G-Q1: GSM8K-300 at concurrency 1, ≥ 285 correct and McNemar p ≥ 0.05 against the baseline's
+/// per-item results. What the run shows by itself (a failed request, too few correct) fails it
+/// without a pairing.
 fn gsm8k_gates(e: &Value) -> Vec<Gate> {
     let r = &e["results"];
     let s = &r["summary"];
@@ -242,8 +289,9 @@ fn gsm8k_gates(e: &Value) -> Vec<Gate> {
     let paired = &r["paired"];
     let p = paired["exact_two_sided_p"].as_f64();
     let criterion = format!(
-        "GSM8K-{}: ≥ {} correct and exact McNemar p ≥ {} against the baseline's per-item results",
+        "GSM8K-{} at concurrency {}: ≥ {} correct and exact McNemar p ≥ {} against the baseline's per-item results",
         gsm8k::GATE_ITEMS,
+        gsm8k::GATE_CONCURRENCY,
         gsm8k::GATE_MIN_CORRECT,
         gsm8k::GATE_ALPHA
     );
@@ -257,19 +305,19 @@ fn gsm8k_gates(e: &Value) -> Vec<Gate> {
             list_len(&paired["gained"])
         );
     }
-    let (verdict, reason) = if n != gsm8k::GATE_ITEMS as u64 {
-        (Verdict::NotJudged, Some(format!("the gate is {} items; this run has {n}", gsm8k::GATE_ITEMS)))
+    let why = off_gsm8k_protocol(e);
+    let (verdict, reason) = if !why.is_empty() {
+        (Verdict::NotJudged, Some(why.join("; ")))
     } else if errors > 0 {
         (Verdict::Fail, Some(format!("{errors} request(s) failed")))
     } else if correct < gsm8k::GATE_MIN_CORRECT {
         (Verdict::Fail, Some(format!("{correct} < {}", gsm8k::GATE_MIN_CORRECT)))
-    } else if paired["only_control"].as_array().is_some_and(|a| !a.is_empty()) || paired["only_candidate"].as_array().is_some_and(|a| !a.is_empty()) {
-        (Verdict::NotJudged, Some("the baseline's items are not this run's items".into()))
     } else {
-        match p {
-            None => (Verdict::NotJudged, Some("no baseline per-item results to pair with (--baseline FILE.jsonl)".into())),
-            Some(p) if p >= gsm8k::GATE_ALPHA => (Verdict::Pass, None),
-            Some(p) => (Verdict::Fail, Some(format!("p = {p:.4} < {}", gsm8k::GATE_ALPHA))),
+        match (off_pairing(paired), p) {
+            (Some(why), _) => (Verdict::NotJudged, Some(why)),
+            (None, None) => (Verdict::NotJudged, Some("the pairing has no p".into())),
+            (None, Some(p)) if p >= gsm8k::GATE_ALPHA => (Verdict::Pass, None),
+            (None, Some(p)) => (Verdict::Fail, Some(format!("p = {p:.4} < {}", gsm8k::GATE_ALPHA))),
         }
     };
     vec![Gate::new("G-Q1", criterion, value, verdict, reason)]
@@ -279,19 +327,32 @@ fn list_len(v: &Value) -> usize {
     v.as_array().map_or(0, Vec::len)
 }
 
-/// G-A2: Needle at 32K, 3 / 3.
+/// G-A2: Needle at 32K, 3 / 3, on the study's three prompts.
 fn needle_gates(e: &Value) -> Vec<Gate> {
+    let cfg = &e["config"];
     let cases = e["results"]["cases"].as_array().cloned().unwrap_or_default();
     let passed = cases.iter().filter(|c| c["passed"] == true).count();
     let errors = cases.iter().filter(|c| c["error"].is_string()).count();
-    let (verdict, reason) = if cases.len() < G_A2_CASES {
-        (Verdict::NotJudged, Some(format!("{} of {G_A2_CASES} cases ran", cases.len())))
+    let mut why = vec![];
+    if cases.len() != G_A2_CASES {
+        why.push(format!("{} of {G_A2_CASES} cases ran", cases.len()));
+    } else if cases.iter().zip(prompts::NEEDLE_BLAKE3_16).any(|(c, pin)| c["prompt_blake3_16"] != pin) {
+        why.push(format!("the prompts are not the gate's (BLAKE3 {})", prompts::NEEDLE_BLAKE3_16.join(", ")));
+    }
+    if cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS) || cfg["temperature"].as_f64() != Some(0.0) {
+        why.push(format!("max_tokens {} and temperature {}, not {GATE_MAX_TOKENS} and 0", cfg["max_tokens"], cfg["temperature"]));
+    }
+    if let Some(n) = cases.iter().filter_map(|c| c["prompt_tokens"].as_u64()).min().filter(|n| *n < G_A2_MIN_PROMPT_TOKENS) {
+        why.push(format!("the server counted {n} prompt tokens: not a 32K context"));
+    }
+    why.extend(off_fields(e, 0.0, false));
+    why.extend(off_model(e));
+    let (verdict, reason) = if !why.is_empty() {
+        (Verdict::NotJudged, Some(why.join("; ")))
     } else if passed == G_A2_CASES {
         (Verdict::Pass, None)
-    } else if errors > 0 {
-        (Verdict::Fail, Some(format!("{errors} request(s) failed")))
     } else {
-        (Verdict::Fail, None)
+        (Verdict::Fail, (errors > 0).then(|| format!("{errors} request(s) failed")))
     };
     vec![Gate::new("G-A2", "Needle at 32K: 3 / 3 (depths 0.1, 0.5, 0.9; temperature 0; 256 tokens)", format!("{passed} / {}", cases.len()), verdict, reason)]
 }
@@ -516,8 +577,11 @@ pub fn gsm8k_markdown(e: &Value) -> String {
 
 fn paired_table(p: &Value, control: &str, candidate: &str) -> String {
     let mut md = String::new();
-    let _ = writeln!(md, "| items paired | {control} correct | {candidate} correct | both correct | both wrong | lost | gained | exact McNemar p |");
-    let _ = writeln!(md, "|---:|---:|---:|---:|---:|---|---|---:|");
+    let _ = writeln!(
+        md,
+        "| items paired | {control} correct | {candidate} correct | both correct | both wrong | lost | gained | {control} failed | exact McNemar p |"
+    );
+    let _ = writeln!(md, "|---:|---:|---:|---:|---:|---|---|---|---:|");
     let ids = |v: &Value| {
         let a: Vec<String> = v.as_array().into_iter().flatten().map(|x| x.to_string()).collect();
         if a.is_empty() {
@@ -528,7 +592,7 @@ fn paired_table(p: &Value, control: &str, candidate: &str) -> String {
     };
     let _ = writeln!(
         md,
-        "| {} | {} | {} | {} | {} | {} | {} | {} |",
+        "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
         p["items"],
         p["control_correct"],
         p["candidate_correct"],
@@ -536,6 +600,7 @@ fn paired_table(p: &Value, control: &str, candidate: &str) -> String {
         p["both_wrong"],
         ids(&p["lost"]),
         ids(&p["gained"]),
+        ids(&p["control_failed"]),
         num(p["exact_two_sided_p"].as_f64(), 4)
     );
     md
@@ -614,6 +679,8 @@ pub fn markdown(results: &[Value]) -> String {
 pub struct Comparison {
     pub json: Value,
     pub markdown: String,
+    /// The candidate's gates, judged with what this comparison measured.
+    pub gates: Vec<Gate>,
 }
 
 fn label_of(side: &[Value]) -> String {
@@ -657,6 +724,8 @@ fn decode_settings(side: &[Value]) -> BTreeMap<String, (&Value, &Value)> {
 
 pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
     let (cl, dl) = (label_of(control), label_of(candidate));
+    // The candidate as it is judged here: its files may hold a pairing with another control.
+    let mut judged: Vec<Value> = candidate.to_vec();
     let mut warnings: Vec<String> = vec![];
     let mut md = format!("# prod-bench comparison — {dl} (candidate) against {cl} (control)\n\n");
     if let (Some(a), Some(b)) = (control.iter().find(|e| e["target"]["url"].is_string()), candidate.iter().find(|e| e["target"]["url"].is_string())) {
@@ -730,8 +799,9 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
     let mut gsm = Value::Null;
     if let (Some(x), Some(y)) = (ga.first(), gb.first()) {
         let _ = writeln!(md, "## GSM8K (paired by idx)\n");
-        let rows = |e: &Value| e["results"]["rows"].as_array().cloned().unwrap_or_default();
-        match gsm8k::pair(&rows(x), &rows(y)) {
+        let against = Control::of(x);
+        let mut paired: Vec<_> = judged.iter_mut().filter(|e| e["kind"] == "gsm8k").map(|e| attach_pairing(e, &against)).collect();
+        match paired.remove(0) {
             Ok(p) => {
                 let _ = writeln!(md, "| | {cl} (control) | {dl} (candidate) |");
                 let _ = writeln!(md, "|---|---:|---:|");
@@ -749,6 +819,10 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
                 md.push_str(&paired_table(&p.json(), "control", "candidate"));
                 if !p.only_control.is_empty() || !p.only_candidate.is_empty() {
                     warnings.push(format!("gsm8k: {} item(s) on the control only, {} on the candidate only", p.only_control.len(), p.only_candidate.len()));
+                }
+                if !p.control_failed.is_empty() {
+                    warnings
+                        .push(format!("gsm8k: {} control request(s) failed and are paired with nothing: measure the control again", p.control_failed.len()));
                 }
                 gsm = json!({"control": sx, "candidate": sy, "paired": p.json()});
             }
@@ -776,7 +850,7 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         md.push('\n');
     }
 
-    let gates = all_gates(candidate);
+    let gates = all_gates(&judged);
     md.push_str(&gates_markdown(&gates).replace("## Gates (SPEC §10)", "## Gates of the candidate (SPEC §10)"));
     if !warnings.is_empty() {
         let _ = writeln!(md, "\n## Warnings\n");
@@ -791,14 +865,42 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         "decode": decode_rows, "gsm8k": gsm, "needle": needle,
         "gates": gates.iter().map(Gate::json).collect::<Vec<_>>(), "warnings": warnings,
     });
-    Comparison { json, markdown: md }
+    Comparison { json, markdown: md, gates }
 }
 
-/// Adds the pairing of a GSM8K run against a control's rows to its results.
-pub fn attach_pairing(results: &mut Value, control_label: &str, p: &Paired) {
-    let mut j = p.json();
-    j["control_label"] = json!(control_label);
-    results["paired"] = j;
+/// The control side of a GSM8K pairing: its per-item rows and what is known of where they are from.
+pub struct Control {
+    pub rows: Vec<Value>,
+    pub label: String,
+    /// The kind of server that gave the answers; a file of bare rows does not say.
+    pub server: Option<String>,
+}
+
+impl Control {
+    /// The control a GSM8K result makes.
+    pub fn of(e: &Value) -> Control {
+        Control { rows: rows_of(e), label: e["label"].as_str().unwrap_or("baseline").to_string(), server: e["target"]["server"].as_str().map(str::to_string) }
+    }
+}
+
+fn rows_of(e: &Value) -> Vec<Value> {
+    e["results"]["rows"].as_array().cloned().unwrap_or_default()
+}
+
+/// Pairs a GSM8K result with a control and keeps the pairing in it, in place of any it had: a
+/// result that cannot be paired with this control is left without one.
+pub fn attach_pairing(e: &mut Value, control: &Control) -> Result<Paired, String> {
+    let paired = gsm8k::pair(&control.rows, &rows_of(e));
+    if let Some(results) = e["results"].as_object_mut() {
+        results.remove("paired");
+        if let Ok(p) = &paired {
+            let mut j = p.json();
+            j["control_label"] = json!(control.label);
+            j["control_server"] = json!(control.server);
+            results.insert("paired".into(), j);
+        }
+    }
+    paired
 }
 
 #[cfg(test)]
@@ -890,33 +992,121 @@ mod tests {
         }
     }
 
-    #[test]
-    fn g_q1_needs_300_items_the_floor_and_the_pairing() {
-        let env = |n: u64, correct: u64, errors: u64, p: Option<f64>| {
-            let mut r = json!({"summary": {"n": n, "correct": correct, "errors": errors}});
-            if let Some(p) = p {
-                r["paired"] = json!({"exact_two_sided_p": p, "lost": [1], "gained": [], "only_control": [], "only_candidate": []});
-            }
-            envelope("gsm8k", "x", json!({}), json!({}), r, 0, 0.0)
-        };
-        let v = |e: Value| gates(&e)[0].verdict;
-        assert_eq!(v(env(300, 289, 0, Some(0.73))), Verdict::Pass);
-        assert_eq!(v(env(300, 289, 0, None)), Verdict::NotJudged);
-        assert_eq!(v(env(300, 284, 0, None)), Verdict::Fail, "below the floor fails without a pairing");
-        assert_eq!(v(env(300, 290, 0, Some(0.01))), Verdict::Fail);
-        assert_eq!(v(env(300, 299, 1, Some(1.0))), Verdict::Fail, "a failed request fails the gate");
-        assert_eq!(v(env(30, 30, 0, Some(1.0))), Verdict::NotJudged);
+    /// GSM8K rows right on every idx but `wrong`.
+    fn gsm_rows(n: u64, wrong: &[u64]) -> Vec<Value> {
+        (0..n).map(|i| json!({"idx": i, "gold": "1", "correct": !wrong.contains(&i), "finish_reason": "stop"})).collect()
+    }
+
+    /// A GSM8K result that follows the protocol of G-Q1, not yet paired.
+    fn gsm_env(server: &str, rows: Vec<Value>) -> Value {
+        envelope(
+            "gsm8k",
+            server,
+            json!({"url": "http://h:1", "server": server, "x_sparkplug": {"arch": GATE_ARCH, "recipe": GATE_RECIPE}}),
+            json!({"concurrency": 1, "max_tokens": 1024, "temperature": 0.0, "instruction": gsm8k::INSTRUCTION, "extra_body": {}}),
+            json!({"summary": gsm8k::summary(&rows, None), "rows": rows}),
+            0,
+            0.0,
+        )
+    }
+
+    fn paired_with(mut e: Value, control: &Value) -> Value {
+        attach_pairing(&mut e, &Control::of(control)).unwrap();
+        e
     }
 
     #[test]
-    fn g_a2_is_three_of_three() {
-        let env = |passed: &[bool]| {
-            let cases: Vec<Value> = passed.iter().map(|p| json!({"passed": p, "depth": 0.5})).collect();
-            envelope("needle", "x", json!({}), json!({}), json!({"cases": cases}), 0, 0.0)
+    fn g_q1_needs_300_items_the_floor_and_the_pairing() {
+        let gate = |e: &Value| gates(e).remove(0);
+        let judge = |e: &Value| (gate(e).verdict, gate(e).reason.unwrap_or_default());
+        let control = gsm_env("vllm", gsm_rows(300, &(0..11).collect::<Vec<_>>()));
+        let good = paired_with(gsm_env("sparkplug", gsm_rows(300, &(5..15).collect::<Vec<_>>())), &control);
+        assert_eq!(judge(&good), (Verdict::Pass, String::new()));
+        let (verdict, reason) = judge(&gsm_env("sparkplug", gsm_rows(300, &[])));
+        assert!(verdict == Verdict::NotJudged && reason.contains("--gsm8k-baseline"), "{reason}");
+        // What the run shows by itself fails without a pairing.
+        assert_eq!(judge(&gsm_env("sparkplug", gsm_rows(300, &(0..16).collect::<Vec<_>>()))), (Verdict::Fail, "284 < 285".into()));
+        let mut broken = gsm_rows(300, &[]);
+        broken[7]["error"] = json!("HTTP 500");
+        assert_eq!(judge(&gsm_env("sparkplug", broken)), (Verdict::Fail, "1 request(s) failed".into()));
+        // Eleven items lost and none gained: p = 2 / 2^11.
+        let perfect = gsm_env("vllm", gsm_rows(300, &[]));
+        let (verdict, reason) = judge(&paired_with(gsm_env("sparkplug", gsm_rows(300, &(0..11).collect::<Vec<_>>())), &perfect));
+        assert!(verdict == Verdict::Fail && reason.starts_with("p = 0.0010 <"), "{reason}");
+        for (changed, value, reason) in [
+            ("/config/concurrency", json!(8), "concurrency 8, not 1"),
+            ("/config/concurrency", Value::Null, "do not say how they were measured"),
+            ("/config/max_tokens", json!(4096), "max_tokens 4096, not 1024"),
+            ("/config/temperature", json!(0.6), "temperature 0.6, not 0"),
+            ("/config/instruction", json!("Think hard."), "another instruction"),
+            ("/config/extra_body", json!({"min_tokens": 5}), "--extra-body changes the requests"),
+            ("/results/summary/n", json!(30), "this run has 30"),
+            ("/target/x_sparkplug/recipe", json!("mxfp4"), "the server runs nemochonk_nano / mxfp4"),
+            ("/results/paired/only_control", json!([300]), "not this run's items"),
+            ("/results/paired/control_failed", json!([1, 2]), "2 baseline request(s) failed"),
+            ("/results/paired/control_failed", Value::Null, "does not say whether every baseline request succeeded"),
+            ("/results/paired/control_server", json!("sparkplug"), "not the baseline"),
+        ] {
+            let (verdict, why) = judge(&with(&good, &[(changed, value.clone())]));
+            assert!(verdict == Verdict::NotJudged && why.contains(reason), "{changed} = {value}: {verdict:?} {why}");
+        }
+    }
+
+    #[test]
+    fn a_comparison_judges_the_pairing_it_makes() {
+        // The file holds a pairing with a control the candidate matches; the control at hand is one
+        // it loses 11 items to.
+        let matched = gsm_env("vllm", gsm_rows(300, &(0..11).collect::<Vec<_>>()));
+        let candidate = paired_with(gsm_env("sparkplug", gsm_rows(300, &(0..11).collect::<Vec<_>>())), &matched);
+        assert_eq!(gates(&candidate)[0].verdict, Verdict::Pass);
+        let gate_against = |control: &Value| {
+            let c = compare(std::slice::from_ref(control), std::slice::from_ref(&candidate));
+            assert_eq!(c.json["gates"][0]["verdict"], c.gates[0].verdict.name());
+            (c.gates[0].verdict, c.gates[0].reason.clone().unwrap_or_default(), c.json["warnings"].to_string())
         };
-        assert_eq!(gates(&env(&[true, true, true]))[0].verdict, Verdict::Pass);
+        assert_eq!(gate_against(&gsm_env("vllm", gsm_rows(300, &[]))).0, Verdict::Fail);
+        // A control that cannot be paired leaves the gate without a pairing, not with the old one.
+        let mut other = gsm_rows(300, &[]);
+        other[3]["gold"] = json!("2");
+        let (verdict, reason, warnings) = gate_against(&gsm_env("vllm", other));
+        assert!(verdict == Verdict::NotJudged && reason.contains("no baseline per-item results") && warnings.contains("not the same test set"), "{reason}");
+        let mut failing = gsm_rows(300, &[]);
+        failing[0] = json!({"idx": 0, "gold": "1", "correct": false, "finish_reason": "error", "error": "HTTP 500"});
+        let (verdict, reason, warnings) = gate_against(&gsm_env("vllm", failing));
+        assert!(
+            verdict == Verdict::NotJudged && reason.contains("1 baseline request(s) failed") && warnings.contains("1 control request(s) failed"),
+            "{reason}"
+        );
+        // Without a GSM8K result on the control's side the candidate's own pairing stands.
+        assert_eq!(compare(&[], std::slice::from_ref(&candidate)).gates[0].verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn g_a2_is_three_of_three_on_the_studys_prompts() {
+        let env = |passed: &[bool]| {
+            let case = |(i, p): (usize, &bool)| json!({"passed": p, "depth": 0.5, "prompt_tokens": 31_730, "prompt_blake3_16": prompts::NEEDLE_BLAKE3_16[i], "error": null});
+            let cases: Vec<Value> = passed.iter().enumerate().map(case).collect();
+            let config = json!({"max_tokens": 256, "temperature": 0.0, "extra_body": {}});
+            envelope("needle", "x", json!({"server": "vllm"}), config, json!({"cases": cases}), 0, 0.0)
+        };
+        let good = env(&[true, true, true]);
+        assert_eq!(gates(&good)[0].verdict, Verdict::Pass);
         assert_eq!(gates(&env(&[true, false, true]))[0].verdict, Verdict::Fail);
         assert_eq!(gates(&env(&[true]))[0].verdict, Verdict::NotJudged);
+        assert_eq!(
+            gates(&with(&env(&[true, true, false]), &[("/results/cases/2/error", json!("HTTP 500"))]))[0].reason.as_deref(),
+            Some("1 request(s) failed")
+        );
+        for (changed, value, reason) in [
+            ("/results/cases/1/prompt_blake3_16", json!("dd3d9ff2d2ea746c"), "the prompts are not the gate's"),
+            ("/results/cases/0/prompt_tokens", json!(4096), "counted 4096 prompt tokens: not a 32K context"),
+            ("/config/max_tokens", json!(4096), "max_tokens 4096"),
+            ("/config/temperature", json!(1.0), "temperature 1"),
+            ("/config/extra_body", json!({"logit_bias": {"1": 9}}), "--extra-body changes the requests"),
+        ] {
+            let g = &gates(&with(&good, &[(changed, value.clone())]))[0];
+            assert!(g.verdict == Verdict::NotJudged && g.reason.as_ref().is_some_and(|r| r.contains(reason)), "{changed} = {value}: {g:?}");
+        }
     }
 
     #[test]

@@ -379,9 +379,26 @@ fn g_q1_is_judged_on_300_items() {
     let ds = dataset(dir.path(), &candidate);
     let base = baseline(dir.path(), &ds, &control);
     let out = dir.path().join("gsm8k.json");
-    let gsm = |ds: &Path, base: &Path| {
-        run(&["gsm8k", "--url", &m.url(), "--dataset", path(ds), "--gsm8k-concurrency", "8", "--gsm8k-baseline", path(base), "--out", path(&out), "--gate"])
+    let gsm_at = |concurrency: &str, ds: &Path, base: &Path| {
+        run(&[
+            "gsm8k",
+            "--url",
+            &m.url(),
+            "--dataset",
+            path(ds),
+            "--gsm8k-concurrency",
+            concurrency,
+            "--gsm8k-baseline",
+            path(base),
+            "--out",
+            path(&out),
+            "--gate",
+        ])
     };
+    let gsm = |ds: &Path, base: &Path| gsm_at("1", ds, base);
+    let o = gsm_at("8", &ds, &base);
+    assert_eq!(code(&o), 4, "the gated run is sequential: {}", stderr(&o));
+    assert!(stderr(&o).contains("concurrency 8, not 1"), "{}", stderr(&o));
     let o = gsm(&ds, &base);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let e = read_json(&out);
@@ -390,7 +407,16 @@ fn g_q1_is_judged_on_300_items() {
     let p = &e["results"]["paired"];
     assert_eq!((p["lost"].as_array().unwrap().len(), p["gained"].as_array().unwrap().len()), (9, 10), "{p}");
     let requests = m.requests();
-    assert_eq!(requests, 300);
+    assert_eq!(requests, 600);
+    // A baseline with a failed request pairs with 299 items and judges nothing.
+    let text = std::fs::read_to_string(&base).unwrap().replacen("\"finish_reason\":\"stop\"", "\"finish_reason\":\"error\"", 1);
+    let incomplete = dir.path().join("incomplete.jsonl");
+    std::fs::write(&incomplete, text).unwrap();
+    let o = gsm(&ds, &incomplete);
+    assert_eq!(code(&o), 4, "{}", stderr(&o));
+    assert!(stderr(&o).contains("1 baseline request(s) failed (idx [0]): G-Q1 cannot be judged against it"), "{}", stderr(&o));
+    assert_eq!(read_json(&out)["results"]["paired"]["items"], 299);
+    let requests = requests + 300;
     // 20 misses: 280 < 285 fails.
     let worse: Vec<bool> = (0..300).map(|i| i % 15 != 7).collect();
     let worse_ds = dataset(dir.path(), &worse);
@@ -528,7 +554,9 @@ fn mock_serve_prints_its_url_and_serves_the_harness() {
     let url = line.trim();
     assert!(url.starts_with("http://127.0.0.1:"), "{line}");
     let o = run(&["needle", "--url", url, "--gate"]);
-    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("3 / 3"), "{}", stdout(&o));
+    assert_eq!(code(&o), 4, "a dry run is never judged: {}", stderr(&o));
+    assert!(stderr(&o).contains("G-A2 not judged") && stderr(&o).contains("the server runs mock / mock"), "{}", stderr(&o));
 }
 
 #[test]

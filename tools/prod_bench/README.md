@@ -177,6 +177,9 @@ baseline*), and use the historical table only as context.
   prod-bench result. Gold must agree on every shared item. A baseline from another test set is
   refused before the first request. The exact two-sided McNemar test over the b and c discordant
   items gives p = min(1, 2 · Σ_{k ≤ min(b,c)} C(b+c, k) ÷ 2^(b+c)).
+- **Failed requests.** A failure never counts in the candidate's favour. An item whose request failed
+  on the baseline isn't a wrong answer: it is left out of the pairing, listed, and keeps G-Q1 from
+  being judged. An item the candidate failed is a wrong answer.
 - **Concurrency.** `--gsm8k-concurrency` defaults to 1, a sequential run. The W25 v3 run used 16.
   Greedy outputs can still change with batch composition, so pair runs made at the same
   concurrency.
@@ -202,8 +205,8 @@ The study measured 31,729 to 31,730 prompt tokens per case and passed 3 / 3.
 |---|---|---|
 | G-D1 | c1, T = 0: tok/s incl. TTFT, mean of 5 warm passes of 256 tokens ≥ 110 | the run followed the decode protocol to the letter (below) on the bench prompt, BLAKE3 `06ea69f672cd1121`, counted as 5,633 tokens |
 | G-D2 | the same at T = 0.6, ≥ 79.74 | as G-D1, with `--temperatures` including 0.6 |
-| G-Q1 | GSM8K-300: ≥ 285 correct and exact McNemar p ≥ 0.05 against the baseline's per-item rows | 300 items, paired against a baseline over the same items. A failed request fails the gate. |
-| G-A2 | Needle at 32K: 3 / 3 | all three cases ran. A failed request fails the gate. |
+| G-Q1 | GSM8K-300: ≥ 285 correct and exact McNemar p ≥ 0.05 against the baseline's per-item rows | 300 items at concurrency 1, `max_tokens 1024`, paired with a baseline over the same items of which no request failed, and which isn't itself a sparkplug server. A request the candidate fails fails the gate, and so does a count below 285 without any pairing. |
+| G-A2 | Needle at 32K: 3 / 3 | the study's three prompts, by fingerprint, each counted as 31,000 tokens or more; `max_tokens 256`, T = 0. A failed request fails the gate. |
 
 A gate that cannot be judged says why. With `--gate` the command exits 4 if any gate wasn't
 judged (or none applies) and 8 if one failed.
@@ -220,7 +223,8 @@ A gate never passes on something else than what it is defined on. A decode gate 
   `reasoning_effort "high"`, `top_p 1.0` and `min_p 0.005`, and at T = 0 any `top_p`, `min_p` or
   `top_k`. A field of the protocol itself (`temperature`, `max_tokens`, …) is refused outright.
 
-The mock server says it runs the model `mock`, so a dry run is never judged.
+The quality gates ask the same of the server's model and of `--extra-body` (where `min_tokens` counts
+as a change). The mock server says it runs the model `mock`, so a dry run is never judged.
 
 ## Comparing two servers
 
@@ -235,7 +239,8 @@ SE = √(sd²ₐ ÷ nₐ + sd²ᵦ ÷ nᵦ):
 - **regression**: it is below by more than 1 % and by more than 2 SE;
 - **parity**: anything else.
 
-GSM8K is paired by `idx`, Needle compared per depth, and the candidate's gates listed. The study's
+GSM8K is paired by `idx`, Needle compared per depth, and the candidate's gates listed. G-Q1 is judged on
+the pairing with *this* control: one the candidate's file holds from its own run is replaced. The study's
 numbers give a sense of scale: the c4 SD is 2.15–3.62 tok/s, so a 5-against-5 difference has an SE
 of about 0.8–1.3 %. Gains under 2 % need more passes (`--warm-passes 10 --seeds 42,…,51`).
 
