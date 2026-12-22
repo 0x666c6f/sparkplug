@@ -11,7 +11,8 @@
 //!   digest). Any difference refuses the connection on both sides: a fallback, not a warning.
 //!   Accepted connections introduce themselves side by side and without blocking the listener:
 //!   one that says nothing, or half a hello, is dropped after [`TcpOptions::hello_timeout`] and
-//!   costs the ranks nothing meanwhile.
+//!   costs the ranks nothing meanwhile. A rank whose connection ends before the answer dials
+//!   again.
 //! - **put** writes one frame — a 32-byte header, then the payload — with one `sendmsg` of two
 //!   buffers: the header on the stack and the caller's values as they lie in memory. Nothing is
 //!   staged or converted on the way out.
@@ -73,8 +74,9 @@ pub struct TcpOptions {
     /// Bound of dialing, accepting and the hello together.
     pub connect_timeout: Duration,
     /// How long an accepted connection may take to say who it is before it is dropped. It bounds
-    /// what a stray client holds, not how long a rank may take to appear: a rank sends its hello
-    /// as soon as it is connected, and has the whole of `connect_timeout` to connect.
+    /// what a stray client holds, not how long a rank may take to appear: a rank has the whole of
+    /// `connect_timeout` to connect, sends its hello at once, and dials again if it is dropped
+    /// all the same.
     pub hello_timeout: Duration,
     /// How long one write may block (`SO_SNDTIMEO`): a put into a peer that has stopped reading
     /// fails after this, or after twice this when the first part of the frame still fitted into
@@ -460,25 +462,39 @@ fn remaining(deadline: Instant) -> Option<Duration> {
     deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
 }
 
-/// Dials `addr` until it accepts or `deadline` passes: the peer may not be listening yet.
-fn dial(addr: SocketAddr, deadline: Instant) -> Result<TcpStream, TpError> {
-    let mut last = String::from("no attempt");
+/// Dials `addr`, says who this rank is and returns the connection with the answer. Tries until
+/// `deadline`: the rank there may not be listening yet, and a connection that ends before the
+/// answer is no refusal, which comes with a hello. The rank was restarted, another process had
+/// its port for a moment, or `ours` reached it late ([`TcpOptions::hello_timeout`]).
+fn dial(addr: SocketAddr, ours: &Hello, deadline: Instant) -> Result<(TcpStream, Hello), String> {
+    let mut last = String::from("no time to dial");
     while let Some(left) = remaining(deadline) {
         match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(1))) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = e.to_string(),
+            Ok(stream) => match exchange_hellos(&stream, ours, deadline) {
+                Ok(answer) => return Hello::decode(&answer).map(|theirs| (stream, theirs)),
+                Err(why) => last = why,
+            },
+            Err(e) => last = format!("did not accept a connection in time: {e}"),
         }
         std::thread::sleep(Duration::from_millis(10).min(remaining(deadline).unwrap_or_default()));
     }
-    Err(unavailable(format!("{addr} did not accept a connection in time: {last}")))
+    Err(last)
 }
 
-fn read_hello(stream: &TcpStream, deadline: Instant) -> Result<Hello, String> {
-    stream.set_read_timeout(Some(remaining(deadline).ok_or("the hello timed out")?)).map_err(|e| e.to_string())?;
-    let mut bytes = [0u8; HELLO_BYTES];
-    (&*stream).read_exact(&mut bytes).map_err(|e| if e.kind() == io::ErrorKind::WouldBlock { "the hello timed out".to_string() } else { e.to_string() })?;
-    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
-    Hello::decode(&bytes)
+/// Sends `ours` and reads as many bytes back.
+fn exchange_hellos(mut stream: &TcpStream, ours: &Hello, deadline: Instant) -> Result<[u8; HELLO_BYTES], String> {
+    let mut answer = [0u8; HELLO_BYTES];
+    let left = remaining(deadline).ok_or("no time for a hello")?;
+    let read = stream
+        .set_read_timeout(Some(left))
+        .and_then(|()| stream.write_all(&ours.encode()))
+        .and_then(|()| stream.read_exact(&mut answer))
+        .and_then(|()| stream.set_read_timeout(None));
+    match read {
+        Ok(()) => Ok(answer),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err("sent no hello in time".into()),
+        Err(e) => Err(format!("ended the connection before its hello: {e}")),
+    }
 }
 
 /// Accepted connections whose hello is not whole yet. A rank's hello follows its connection at
@@ -538,9 +554,7 @@ impl TcpTransport {
         let ours = options.hello(rank, world, false);
         let mut streams: Vec<Option<(TcpStream, SocketAddr)>> = (0..world).map(|_| None).collect();
         for (peer, &addr) in lower.iter().enumerate() {
-            let stream = dial(addr, deadline)?;
-            (&stream).write_all(&ours.encode()).map_err(|e| unavailable(format!("hello to rank {peer} at {addr}: {e}")))?;
-            let theirs = read_hello(&stream, deadline).map_err(|e| unavailable(format!("hello from rank {peer} at {addr}: {e}")))?;
+            let (stream, theirs) = dial(addr, &ours, deadline).map_err(|why| unavailable(format!("rank {peer} at {addr}: {why}")))?;
             if !theirs.welcome || theirs.rank as usize != peer {
                 return Err(unavailable(format!("{addr} answered as rank {} (welcome: {}), not as rank {peer}", theirs.rank, theirs.welcome)));
             }

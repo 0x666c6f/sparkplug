@@ -463,7 +463,8 @@ fn unfinished_hellos(addr: SocketAddr, hello: &Hello) -> Vec<TcpStream> {
 fn a_silent_connection_does_not_block_the_rendezvous() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let options = TcpOptions { connect_timeout: Duration::from_secs(5), ..options(1, 1) };
+    // The strays keep their places all the time, so that waiting for one would show.
+    let options = TcpOptions { hello_timeout: WAIT, ..options(1, 1) };
     let strays = unfinished_hellos(addr, &options.hello(1, 2, false));
     let start = Instant::now();
     let (a, b) = std::thread::scope(|scope| {
@@ -471,7 +472,7 @@ fn a_silent_connection_does_not_block_the_rendezvous() {
         (TcpTransport::leader(&listener, &options), follower.join().unwrap())
     });
     let (a, b) = (a.unwrap(), b.unwrap());
-    assert!(start.elapsed() < Duration::from_secs(1), "the rendezvous waited {:?} with {} silent connections", start.elapsed(), strays.len());
+    assert!(start.elapsed() < WAIT / 3, "the rendezvous waited {:?} with {} silent connections", start.elapsed(), strays.len());
     a.put(1, 0, 1, &[3.0]).unwrap();
     let mut out = [0f32];
     b.get(0, 0, 1, &mut out, WAIT).unwrap();
@@ -484,7 +485,7 @@ fn silent_connections_do_not_block_a_mesh() {
     let world = 3;
     let listeners: Vec<TcpListener> = (0..world - 1).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
     let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
-    let options = TcpOptions { connect_timeout: Duration::from_secs(5), ..options(1, 1) };
+    let options = TcpOptions { hello_timeout: WAIT, ..options(1, 1) };
     let _strays: Vec<_> = addrs.iter().map(|&addr| unfinished_hellos(addr, &options.hello(2, world, false))).collect();
     let start = Instant::now();
     let ranks: Vec<_> = std::thread::scope(|scope| {
@@ -500,7 +501,7 @@ fn silent_connections_do_not_block_a_mesh() {
     for (rank, end) in ranks.into_iter().enumerate() {
         assert_eq!(end.map(|t| t.rank()), Ok(rank));
     }
-    assert!(start.elapsed() < Duration::from_secs(1), "the mesh waited {:?}", start.elapsed());
+    assert!(start.elapsed() < WAIT / 3, "the mesh waited {:?}", start.elapsed());
 }
 
 /// Whether the other side has closed `stream`.
@@ -520,7 +521,7 @@ fn is_closed(mut stream: &TcpStream) -> bool {
 fn an_accepted_connection_has_its_own_time_for_its_hello() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let options = TcpOptions { hello_timeout: Duration::from_millis(300), ..options(1, 1) };
+    let options = TcpOptions { hello_timeout: Duration::from_secs(1), ..options(1, 1) };
     let hello = options.hello(1, 2, false).encode();
     let strays = unfinished_hellos(addr, &options.hello(1, 2, false));
     std::thread::scope(|scope| {
@@ -566,10 +567,53 @@ fn a_flood_of_silent_connections_is_bounded() {
     });
 }
 
+/// A connection that ends before the answer says nothing about the rank at that address, whether
+/// the hello was read or not: the follower dials again until its time is over.
+#[test]
+fn a_connection_that_ends_before_the_answer_is_dialed_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let accept = || {
+        let mut dialed = None;
+        eventually("the follower dials", || {
+            dialed = listener.accept().ok();
+            dialed.is_some()
+        });
+        dialed.unwrap().0
+    };
+    let options = options(1, 1);
+    let (a, b) = std::thread::scope(|scope| {
+        let follower = scope.spawn(|| TcpTransport::follower(addr, &options));
+        drop(accept());
+        accept().read_exact(&mut [0u8; HELLO_BYTES]).unwrap();
+        (TcpTransport::leader(&listener, &options).unwrap(), follower.join().unwrap().unwrap())
+    });
+    a.put(1, 0, 1, &[3.0]).unwrap();
+    let mut out = [0f32];
+    b.get(0, 0, 1, &mut out, WAIT).unwrap();
+    assert_eq!(out, [3.0]);
+    // An address that hangs up every time is given up with the connect timeout, not before.
+    listener.set_nonblocking(true).unwrap();
+    let options = TcpOptions { connect_timeout: Duration::from_millis(200), ..options };
+    let start = Instant::now();
+    let (result, dialed) = std::thread::scope(|scope| {
+        let follower = scope.spawn(|| TcpTransport::follower(addr, &options));
+        let mut dialed = 0;
+        while !follower.is_finished() {
+            dialed += usize::from(listener.accept().is_ok());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (follower.join().unwrap(), dialed)
+    });
+    assert!(matches!(&result, Err(TpError::Unavailable(why)) if why.starts_with(&format!("rank 0 at {addr}: "))), "{result:?}");
+    assert!(start.elapsed() >= options.connect_timeout && dialed > 0, "{dialed} connections in {:?}", start.elapsed());
+}
+
 #[test]
 fn nobody_listening_is_unavailable_after_the_connect_timeout() {
-    // A port that was free a moment ago and has no listener now.
-    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // Port 1 lies below the ports the system hands out, so no other test's listener gets it.
+    let addr = SocketAddr::from(([127, 0, 0, 1], 1));
     let start = Instant::now();
     let result = TcpTransport::follower(addr, &TcpOptions { connect_timeout: Duration::from_millis(200), ..TcpOptions::new(1, 1) });
     assert!(matches!(&result, Err(TpError::Unavailable(why)) if why.contains("did not accept")), "{result:?}");
