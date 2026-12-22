@@ -982,7 +982,7 @@ control block, slot records, batch views, staging buffer, weights), and everythi
 | `k = 0 / 1, Screen, Whole` at B = 1 | on first use, or at start-up with `--precapture all` |
 | `k = 0…2, Full, TargetOnly` + `DraftOnly` | on first use (host-sampler requests) |
 
-**As built (M2, B = 1).** The engine keeps one graph per `StepShape` it has run, in a map on the engine
+**As built (M2).** The engine keeps one graph per `StepShape` it has run, in a map on the engine
 thread (`Runner::run_step`). A shape is captured the **first time it runs**, not at start-up: `begin_graph`,
 the same `emit_step`, `end_graph`, then the replay of the new graph as that step. Nothing is captured before
 the first request, so the cold start pays nothing; the first step of a shape is 2.2–2.5 ms longer (the
@@ -996,9 +996,11 @@ asked to on purpose: the shadow backend (it compares after every launch), the pr
 capture that fails for any other reason degrades that shape the same way; there is no fatal start-up
 capture and no `--allow-eager`. `EngineStats::step_graphs`, `graph_capture_us` and `graph_programs` count
 the graphs captured, the time their captures took and the step programs that were replays; `bench --suite
-decode` prints them. The per-draft-length continuation graphs and the batched graphs below
-are the scaffold of `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)) and
-are not what the engine runs yet.
+decode` prints them. A program advances several decoding slots, up to `--step-batch` (8) (3683102, 94af57b).
+Their number is part of the shape, so each number that runs has its own graph, without padding entries, and
+K is the requests' at every batch size. The per-draft-length continuation graphs and the padded batch sizes
+below are the scaffold of `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md))
+and are not what the engine runs.
 
 **Per-batch-size graphs.** Graphs are captured for B = 1, 2, 4, 8 only; a batch of B′ live requests runs
 the smallest captured size ≥ B′ with padding entries that repeat entry 0 and whose outputs are discarded,

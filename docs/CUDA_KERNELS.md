@@ -101,6 +101,8 @@ the projections below and what M1 measures.
 - **Per-batch-size step graphs.** The full step is captured for B = 1, 2, 4, 8. B = 1 with K = 2 is the
   default graph (the fast path); B = 2 also runs K = 2; B ≥ 3 runs K = 0 (MTP verify rows cost more than
   they return above B = 2 — the oMLX finding). Padding rows repeat entry 0 and their outputs are ignored.
+  As built (94af57b), every number of slots up to 8 has its own graph, none is padding, and K does not
+  depend on it ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3).
 - **MTP verification graph per draft length L.** For L = 0, 1, 2 a verification graph over `1 + L` rows
   is captured as a continuation of the full-step K = 2 graph; the step launches the one matching the draft
   just produced, so short drafts do not pay for unused rows ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3).

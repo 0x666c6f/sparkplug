@@ -631,7 +631,7 @@ throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
 | Served names | `spark`, `nemochonk-nano` | `--served-model-name spark nemochonk-nano` |
 | Port | 18001 | `--port 18001` |
 | Context | `MAX_MODEL_LEN=524288` | `--max-context 524288` (default 131,072) |
-| Concurrency | `MAX_NUM_SEQS=16` | up to 8 active (`--max-concurrency`, max 16) + FIFO of 8; MTP only at B ≤ 2 |
+| Concurrency | `MAX_NUM_SEQS=16` | up to 8 active (`--max-concurrency`, max 16) + FIFO of 8; MTP at every batch size |
 | K | 2 | 2 |
 | Reasoning field | `reasoning` | `reasoning` (`--reasoning-field`) |
 | Tool calls | Mistral parser, auto tool choice | §6.5 |

@@ -302,7 +302,7 @@ _Avoid_: iteration, forward, tick
 One round of the engine thread in which every active request advances by one unit — a prefill pass or a decode step; the decode steps of a tick form one batch.
 
 **Batch**:
-The decoding slots of one tick, B of them, run by the step graph captured for the next size in {1, 2, 4, 8}; MTP runs only at B ≤ 2.
+The decoding slots of one tick, B of them. Slots whose steps need the same program share it, up to 8 of them; each number of slots has its own step graph, and MTP runs at every B.
 _Avoid_: batch (for the rows of one slot's window)
 
 **B = 1 fast path**:

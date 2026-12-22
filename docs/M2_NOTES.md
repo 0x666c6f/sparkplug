@@ -93,7 +93,7 @@ engine's step.
 | 2 | Speculation in the engine | Device: windows of 1 + K rows, verification by equality, commit and rollback; G-X1 passes |
 | 3 | Step graph | Device for B = 1: one CUDA graph per `StepShape`, captured on first use and replayed (c3bc99f), launched as a head of 16 calls and the rest (0edd8aa, §5). `--precapture none` runs eagerly. A step's MoE blocks and its drafts fork a second stream (b3b8fd6, 7a06dff, §9); a capture is not cut inside a fork. The scaffold's control memory, graph keys and graph table (`sparkplug-cuda/src/step_graph/`) pass their device tests, but the engine does not drive them |
 | 3a | Verification graph per draft length | A window of 1 + L rows with L < K has its own `StepShape` and its own capture. That happens when fewer drafts are at hand, or at a request's last tokens. The capture is not a continuation of the K = 2 graph |
-| 3b | Graphs per batch size | Not built. Through the server, B > 1 runs one B = 1 step per decoding slot a tick, at K = 0 above B = 2 (§10) |
+| 3b | Graphs per batch size | Device since 94af57b, after the measurements below: one program advances up to `--step-batch` decoding slots (8) at the requests' K, and each number of slots has its own graph, captured on first use. §10's c4 and c8 ran one B = 1 step per slot, at K = 0 above B = 2 |
 | 4 | Q2 screen in the step, with its audit | Device (f39ed4a, §8) |
 | 5 | Host sampler | Host ([M2_CPU_NOTES.md](M2_CPU_NOTES.md)). K14 draws on the device at 0 < T ≤ 1 with `min_p ≥ 0.005` (9a036e7, §4). Logprobs, logit bias, penalties and T > 1 stay on the host |
 | 6 | Step trace | `bench --suite kernels` (time and GB/s per family and per weight matrix, `--prompt-file`) and nsys over graph replay (§9). The binary does not report a per-launch cost inside a graph |
@@ -586,15 +586,15 @@ Every setting was conformant:
 
 At c1 the MTP acceptance was 52.63%, at 2.05 tokens a chunk. An earlier run had the same CUDA image (a
 build of the working tree that became a011a9b) at a busier host. It gave 100.48, 65.34 and 65.32 tok/s
-incl. TTFT, with a c1 TTFT p50 of 41.5 ms. Above B = 2 the engine runs K = 0 (the MTP
-policy, `mtp_k_for_batch`). The CUDA backend has no per-batch-size step graph (item 3b), so a tick runs
+incl. TTFT, with a c1 TTFT p50 of 41.5 ms. Above B = 2 the engine of a011a9b runs K = 0 (the MTP
+policy, `mtp_k_for_batch`). Its CUDA backend has no per-batch-size step graph (item 3b), so a tick runs
 one B = 1 step per decoding slot. The aggregate at c4 and c8, about 67 tok/s, is therefore close to
 the K = 0 single-stream rate (70.0 decode tok/s in-process, §1).
 
 For context only, the W25 v3 study's vLLM baseline made 92.94 / 180.69 / 237.96 tok/s at c1 / c4 / c8.
 Its `measure()` differs: stream i sends suite prompt i, without `ignore_eos`, non-streaming, the mean of
 two warm passes. So these are not a control; prod-bench's own rule is to measure both sides in one
-session. Batched decode is what c4 and c8 still miss.
+session. Batched decode is what c4 and c8 miss here; it is built since (item 3b).
 
 ## 11. What is owed, in order
 
@@ -617,8 +617,8 @@ session. Batched decode is what c4 and c8 still miss.
 
    L2, L3 and L4 are still not in the step (SPEC §4.5: −0.13, −0.19, −0.19 ms). If G-D1 still fails
    after that, the roadmap's decision applies (ROADMAP.md §5): L6 or L7, through G-Q1 and G-Q2.
-2. **Item 3b**: graphs per batch size. Until they exist, c4 and c8 run one B = 1 step per slot, about
-   67 tok/s aggregate (§10), against the study's 180.69 and 237.96.
+2. **c4 and c8 with item 3b**, which is built since (94af57b). §10's figures, about 67 tok/s aggregate, are
+   from one B = 1 step per slot; the study's are 180.69 and 237.96.
 3. **G-Q2**: the baseline's three `spark-real-bench` runs, then sparkplug's run (ROADMAP.md §8).
 4. **G-D0's bandwidth clause** (§1). It is measured with a sync after every launch, so it charges each
    launch's fixed cost. Meeting the clause, or deciding to measure it differently, needs a decision
