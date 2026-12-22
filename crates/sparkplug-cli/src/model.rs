@@ -17,6 +17,7 @@ use sparkplug_format::{Artifact, Tekken};
 use sparkplug_ssd_cache::SsdMonitor;
 
 use crate::cli::{BackendChoice, EngineArgs, Mlock, Residency};
+use crate::cpu_affinity;
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, UNCLASSIFIED};
 use crate::memory::{self, Plan};
 use crate::startup::{self, Startup};
@@ -399,6 +400,8 @@ fn head_config(e: &EngineArgs) -> HeadConfig {
 /// HTTP bind) is done.
 pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> Result<Loaded> {
     let origin = startup::origin();
+    // First of all: every thread made from here on begins with the CPUs of this one.
+    let engine_cpus = cpu_affinity::apply(&e.cpu_affinity);
     let args_s = origin.elapsed().as_secs_f64();
     let arch_id = declared_arch(path)?;
     let router = router_config(e);
@@ -487,10 +490,14 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
         crate::cli::PrecaptureArg::None => sparkplug_core::engine::Precapture::None,
     };
     cfg.telemetry.enabled = !e.no_telemetry;
+    cfg.engine_cpus = engine_cpus;
     let uuid_hex = sparkplug_format::checksum::hex(&art.header.uuid);
     let t = Instant::now();
     let engine = Engine::open_with_drafter(cfg, EngineParts { arch, weights: store.clone(), backend, pool }, e.drafts.factory()?)?;
     warn_of_forced(&engine.info().runtime_profile);
+    if let Some(Err(refused)) = engine.pinned() {
+        tracing::warn!("--cpu-affinity {}: the system refuses the engine thread its CPUs ({refused}), so it runs on those of all others", e.cpu_affinity);
+    }
     let ssd = caches.ssd();
     caches.publish(engine.telemetry());
     plan.publish(engine.telemetry());

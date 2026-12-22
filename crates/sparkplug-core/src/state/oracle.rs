@@ -368,6 +368,9 @@ impl World {
     /// Every row a slot has committed, every checkpoint, every strip of the RAM tier, every count.
     fn check_everything(&mut self) -> Vec<Prefix> {
         for slot in 0..self.p.slots.len() {
+            for (_, o) in self.p.owned(slot as SlotId) {
+                assert!(o.roles != 0 && (o.roles & BRANCH == 0 || o.roles & TURN != 0), "slot {slot}: the checkpoint at {} has the roles {}", o.at, o.roles);
+            }
             let (history, drafted) = (self.p.slots[slot].history.clone(), self.p.slots[slot].drafted);
             assert!(drafted as usize <= history.len());
             let prefixes = Model::prefixes(&history);

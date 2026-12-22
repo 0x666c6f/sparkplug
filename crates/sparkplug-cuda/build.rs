@@ -116,6 +116,24 @@ fn main() {
             return;
         }
         build_kernels(&out);
+    } else {
+        // Cargo runs the same build script for the library and its unit tests. Only the
+        // tests link the stub archive or require a host C++ compiler.
+        println!("cargo:rerun-if-changed=shim");
+        println!("cargo:rerun-if-changed=tests/capture");
+        println!("cargo:rustc-check-cfg=cfg(capture_stub_failed)");
+        if let Err(e) = cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .include("tests/capture")
+            .include("include")
+            .file("tests/capture/shim.cpp")
+            .cargo_metadata(false)
+            .try_compile("capture_test")
+        {
+            println!("cargo:warning=Could not build the capture test shim: {e}");
+            println!("cargo:rustc-cfg=capture_stub_failed");
+        }
     }
 }
 
