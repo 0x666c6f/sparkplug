@@ -670,11 +670,11 @@ to whatever a run has logged:
 
 | Streams | The second candidate is right, of all windows | Of a sibling's experts, read anyway | Verdict |
 |---|---|---|---|
-| 2 or more | any | any | **NO-GO**. Two streams would need the candidate to make up for 96 % of the wrong first drafts, three or more gain less than 3 % even if it makes up for all of them. |
-| 1 | below 0.18 | any | **NO-GO** |
-| 1 | 0.25 or more | half or more | **GO**: 3 % more tok/s, whichever fit a row is priced by |
-| 1 | 0.22 or more | four fifths or more | **GO** |
-| 1 | in between | | **NO-GO for now**: time a window of 4 rows first, since the two fits differ on it |
+| 4 or more | any | any | **NO-GO**. It gains less than 3 %, were the candidate right wherever the first is wrong and all of its experts read anyway. |
+| 3, 2, 1 | below 0.25, 0.17, 0.09 | any | **NO-GO** |
+| 1 | 0.25 or more | half or more | **GO**: 3 % more tok/s, by the cheapest price of a row and by the dearest |
+| 1 | 0.21 or more | four fifths or more | **GO** |
+| up to 3 | in between | | **NO-GO for now**: time a window of 4 rows and what an expert costs in it first, since the prices differ on that |
 
 **Today the verdict is NO-GO**: the first candidate is right in 67.6 % of the windows `[MEASURED]`, and nobody has counted
 how often the second one is in the rest, nor what experts siblings share.
@@ -952,7 +952,7 @@ without a prediction `[ESTIMATE]`:
 | E-M3 (a), the experts that M rows read | at most 10 % more than the model has at M = 5 and 8; more than 25 % withdraws K > 2 | 3 rows read 11.6 % fewer at T = 0 and 15.5 % fewer at T = 0.6 `[MEASURED]` | no objection as far as 3 rows go; 5 and 8 are open |
 | E-M3 (b), the experts that siblings share | ≥ 50 %; less closes trees | nothing | open |
 | E-M4, drafts by position | the third right ≥ 0.55 of the time; < 0.45 | 0.583 behind 0.615 and 0.554 `[MEASURED]` | passes its bar, and **K = 2 stays** for the MTP drafter: at what a row costs a third draft makes one stream 0.2 % to 3.4 % slower |
-| E-S4, trees | was: 0.08 of all windows at 80 % shared experts, 0.19 at 50 % | no count of second candidates | **NO-GO**; the bars are now 0.22 and 0.25 (§6) |
+| E-S4, trees | was: 0.08 of all windows at 80 % shared experts, 0.19 at 50 % | no count of second candidates | **NO-GO**; the bars are now 0.21 and 0.25, and below 0.09 it is closed (§6) |
 
 The figures of E-M3 and E-M4 are the baseline's, and [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.8 has where they come from.
 

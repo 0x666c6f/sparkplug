@@ -1,6 +1,6 @@
 //! The figures of docs/V2_SPEC_TREE.md, table by table, as the document prints them. A number
 //! there that was not measured on a machine is computed here; change the model and these fail.
-use sparkplug_spec::census::{sibling_ms, Census, Verdict, EXPERT_MS, RANKS};
+use sparkplug_spec::census::{sibling_ms, Census, Verdict, RANKS};
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, Link, ModelShape, StepModel, Window, LINK, NEMOCHONK};
 use sparkplug_spec::replay::{next_token_hits, replay, synth, DraftPolicy, ReplayConfig};
 use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
@@ -452,17 +452,17 @@ fn section_7_8_what_a_tree_has_to_show() {
     };
     // Streams, and the share of a sibling's experts that the rest of its program reads: ms of its row, the
     // path probability that pays for it, and the share of wrong first drafts that the second candidate has
-    // to make up for, to break even and for 3 % more tokens per second. Under both fits.
+    // to make up for, to break even and for 3 % more tokens per second. At the batch fit, and at the line.
     let want = [
-        ("1", 0.0, ["2.04 / 2.21", "0.23 / 0.25", "71 / 77", "90 / 96"]),
-        ("1", 0.5, ["1.58 / 1.75", "0.18 / 0.20", "55 / 61", "72 / 79"]),
-        ("1", 0.8, ["1.31 / 1.48", "0.15 / 0.17", "46 / 51", "61 / 68"]),
-        ("1", 1.0, ["1.12 / 1.30", "0.13 / 0.15", "39 / 45", "54 / 61"]),
-        ("2", 0.8, ["1.46 / 1.63", "0.23 / 0.28", "71 / 86", "90 / -"]),
-        ("2", 1.0, ["1.27 / 1.45", "0.20 / 0.25", "62 / 77", "80 / 96"]),
-        ("3", 1.0, ["1.39 / 1.56", "0.27 / 0.33", "85 / -", "- / -"]),
-        ("4", 1.0, ["1.48 / 1.66", "0.34 / 0.40", "- / -", "- / -"]),
-        ("8", 1.0, ["1.70 / 1.88", "0.52 / 0.58", "- / -", "- / -"]),
+        ("1", 0.0, ["2.20 / 2.25", "0.25 / 0.25", "76 / 78", "96 / 98"]),
+        ("1", 0.5, ["1.35 / 1.70", "0.15 / 0.19", "47 / 59", "63 / 76"]),
+        ("1", 0.8, ["0.85 / 1.37", "0.10 / 0.15", "29 / 48", "43 / 64"]),
+        ("1", 1.0, ["0.51 / 1.15", "0.06 / 0.13", "18 / 40", "30 / 55"]),
+        ("2", 0.8, ["1.12 / 1.55", "0.18 / 0.27", "55 / 82", "72 / -"]),
+        ("2", 1.0, ["0.78 / 1.33", "0.12 / 0.23", "38 / 70", "53 / 89"]),
+        ("3", 1.0, ["1.00 / 1.47", "0.20 / 0.31", "61 / 95", "78 / -"]),
+        ("4", 1.0, ["1.17 / 1.58", "0.27 / 0.38", "83 / -", "- / -"]),
+        ("8", 1.0, ["1.58 / 1.85", "0.48 / 0.57", "- / -", "- / -"]),
     ];
     let mut wrong = vec![];
     for (streams, shared, want) in want {
@@ -481,12 +481,27 @@ fn section_7_8_what_a_tree_has_to_show() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // As shares of all windows, at the dearer line: with half of its experts shared, with four fifths, with
-    // all; and the least of all, at the cheaper one.
-    let of_all = |shared, c: &BatchCosts| fig(Verdict::least_caught(&right, shared, 1, c, Verdict::GO).unwrap() * (1.0 - right[0]), 2);
-    assert_eq!([of_all(0.5, &fits[1]), of_all(0.8, &fits[1]), of_all(1.0, &fits[1]), of_all(1.0, &fits[0])], ["0.25", "0.22", "0.20", "0.18"]);
-    // What an expert more costs, and what the third row of a window is expected to add of them.
-    assert_eq!([fig(EXPERT_MS, 3), fig(M.distinct_experts(3.0) - M.distinct_experts(2.0), 2), fig(fits[0].alone().jump_ms, 2)], ["0.108", "6.72", "0.11"]);
+    // As shares of all windows. GO, at the dearer end: with half of its experts shared, and with four fifths.
+    // NO-GO, at the cheaper end with all of them shared: one stream, two and three.
+    let of_all = |shared, streams, c: &BatchCosts| fig(Verdict::least_caught(&right, shared, streams, c, Verdict::GO).unwrap() * (1.0 - right[0]), 2);
+    assert_eq!([0.5, 0.8].map(|shared| of_all(shared, 1, &fits[1])), ["0.25", "0.21"]);
+    assert_eq!([1, 2, 3].map(|streams| of_all(1.0, streams, &fits[0])), ["0.10", "0.17", "0.25"]);
+    // The same bars at the prices a lone stream's own steps say (§2.6), with the cheaper expert.
+    let own = BatchCosts { expert_ms: fits[1].expert_ms, ..BatchCosts::line(14.91 - 1.22 - fits[0].entry_ms, 1.22) };
+    assert_eq!(fig(own.program_ms(3, 1, Some(2)), 2), "19.05");
+    assert_eq!([1.0, 0.8, 0.5].map(|shared| of_all(shared, 1, &own)), ["0.09", "0.12", "0.16"]);
+    assert_eq!(fig(100.0 * Verdict::least_caught(&right, 1.0, 1, &own, Verdict::GO).unwrap(), 0), "28");
+    // What the third row of a window is expected to add of experts, and a jump.
+    assert_eq!([fig(M.distinct_experts(3.0) - M.distinct_experts(2.0), 2), fig(fits[0].alone().jump_ms, 2)], ["6.72", "0.11"]);
+    // An expert: by K06, by whole steps, by the step model. The second is what main's steps at 617613d are
+    // shorter where four and eight streams with a draft each are at two places of one text, not in a text
+    // each: the experts a block reads fewer, the ms, and those of an expert.
+    assert_eq!([fits[0].expert_ms, fits[1].expert_ms, BatchCosts::of(&M, Head::Screen).expert_ms].map(|ms| fig(ms, 2)), ["0.20", "0.13", "0.22"]);
+    let shorter = [(8.0, 29.25, 25.48), (16.0, 45.55, 40.02)].map(|(rows, apart, one)| {
+        let fewer = M.distinct_experts(rows) - M.distinct_experts(4.0);
+        [fig(fewer, 1), fig(apart - one, 2), fig((apart - one) / fewer, 2)]
+    });
+    assert_eq!(shorter, [["19.6", "3.77", "0.19"], ["42.6", "5.53", "0.13"]]);
     // The experts of three rows, drawn at random, for as many routes as the baseline had at T = 0 and 0.6.
     let gauges = [(8.614, 19.92), (8.468, 18.76)].map(|(routes, distinct)| {
         let mut c = Census::default();

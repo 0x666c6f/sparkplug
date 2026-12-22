@@ -65,6 +65,9 @@ pub struct BatchCosts {
     /// `draft_ms[e]`: one MTP draft for each of `e` entries. Keeping the MTP block's KV rows without
     /// drafting is charged the same, its upper bound.
     pub draft_ms: [f64; MAX_ENTRIES + 1],
+    /// Of one more routed expert in every block, which programs of as many rows need not have: what a
+    /// window that branches saves or adds ([`crate::census`]). Nothing else counts with it.
+    pub expert_ms: f64,
 }
 
 impl BatchCosts {
@@ -99,6 +102,7 @@ impl BatchCosts {
             entry_ms: entry_mb / model.bandwidth_gb_s,
             batch_ms: 0.0,
             draft_ms: std::array::from_fn(|e| if e == 0 { 0.0 } else { draft_ms(e) }),
+            expert_ms: 1.0 / model.experts_per_token(1.0, 1.0),
         }
     }
 
@@ -113,8 +117,12 @@ impl BatchCosts {
     /// timed there, of 2 to 8 streams at K = 0, 1 and 2 (ADR-003), which misses none by more than 4 %.
     /// The step of a lone slot, 18.45 ms at K = 2 (ITL p50, b809f2a), is faster than such a line has
     /// it, so a program of several streams takes 2.1 ms more than its rows and entries.
+    ///
+    /// An expert is what K06 takes for it, in 28 blocks. Its two launches take 99.1 and 98.3 µs for 24
+    /// routes over 24 experts, and 52.7 and 59.0 for 24 over 12 `[MEASURED]` (main at 617613d).
     pub fn device() -> Self {
-        BatchCosts { batch_ms: 2.1, ..Self::line(11.4, 1.74) }
+        let expert_ms = 28.0 * ((0.0991 + 0.0983) - (0.0527 + 0.0590)) / 12.0;
+        BatchCosts { batch_ms: 2.1, expert_ms, ..Self::line(11.4, 1.74) }
     }
 
     /// The line of [`StepCosts::measured`] for any number of streams: whole steps, 12.75 ms for a pass
@@ -122,9 +130,14 @@ impl BatchCosts {
     /// It is within 3 % of the steps of 1, 4 and 8 streams it was fitted to, and up to 9 % short of those
     /// of 2, 3, 5 and 6: [`device`](Self::device) is the better one for a batch, and this one shows what
     /// hangs on the choice.
+    ///
+    /// An expert is what whole steps show at the least. Eight streams with one draft each took 45.55 ms
+    /// with a text of their own and 40.02 when they were at two places of one text `[MEASURED]` (main at
+    /// 617613d): 4 different rows for 16.
     pub fn measured() -> Self {
-        let line = Self::line(12.75, 1.913);
-        BatchCosts { entry_ms: 0.0, draft_ms: [0.0; MAX_ENTRIES + 1], ..line }
+        let (line, model) = (Self::line(12.75, 1.913), &StepModel::REFERENCE);
+        let expert_ms = (45.55 - 40.02) / (model.distinct_experts(16.0) - model.distinct_experts(4.0));
+        BatchCosts { entry_ms: 0.0, draft_ms: [0.0; MAX_ENTRIES + 1], expert_ms, ..line }
     }
 
     /// What a step costs a stream that is alone in it. The passes of the MTP block are apart here, where
@@ -186,8 +199,8 @@ impl BatchCosts {
         if !self.rows_ms[1..].iter().all(|ms| ms.is_finite() && *ms > 0.0) {
             return Err(SpecError::Config("a positive time for every program"));
         }
-        if [self.entry_ms, self.batch_ms].iter().chain(&self.draft_ms).any(|ms| !ms.is_finite() || *ms < 0.0) {
-            return Err(SpecError::Config("no negative time for an entry, a batch or an MTP draft"));
+        if [self.entry_ms, self.batch_ms, self.expert_ms].iter().chain(&self.draft_ms).any(|ms| !ms.is_finite() || *ms < 0.0) {
+            return Err(SpecError::Config("no negative time for an entry, a batch, an MTP draft or an expert"));
         }
         Ok(())
     }

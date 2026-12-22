@@ -121,11 +121,12 @@ fn thresholds(c: &Census) {
     let right = if seen.is_empty() { MTP.to_vec() } else { seen };
     for (name, costs) in &fits() {
         println!(
-            "\nTrees against chains, rows priced at {name}, first candidates right {right:.3?} of the time. Of the drafts that are wrong, the second \
-             candidate has to make up for\n\n| streams | best chain | experts shared | a sibling's row, ms | which pays at a path of | to break even | for +3 % |\n\
-             |--:|--:|--:|--:|--:|--:|--:|"
+            "\nTrees against chains, rows priced at {name} and an expert at {:.2} ms, first candidates right {right:.3?} of the time. Of the drafts \
+             that are wrong, the second candidate has to make up for\n\n| streams | best chain | experts shared | a sibling's row, ms | which pays at a path of | to break even | for +3 % |\n\
+             |--:|--:|--:|--:|--:|--:|--:|",
+            costs.expert_ms
         );
-        for streams in [1, 2, 4, 8] {
+        for streams in [1, 2, 3, 4, 8] {
             for shared in [0.0, 0.5, 0.8, 1.0] {
                 let mut given = [[0.0; RANKS]; 7];
                 right.iter().zip(&mut given).for_each(|(r, g)| g[0] = *r);
@@ -144,7 +145,7 @@ fn thresholds(c: &Census) {
     // Where nobody saw a sibling's experts they are all taken to be shared: the best there is for a tree.
     let shared = c.shared.get().unwrap_or(1.0);
     for (name, costs) in &fits() {
-        for streams in [1, 2, 4, 8] {
+        for streams in [1, 2, 3, 4, 8] {
             let v = Verdict::of(&c.given(), shared, streams, costs);
             let (says, tree) = (if v.go() { "GO" } else { "NO-GO" }, v.tree);
             println!(

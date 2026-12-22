@@ -115,8 +115,9 @@ lets any accepted path, not only a prefix of the window, become the committed st
   before it is verified, and by what its row costs. Chains that join the drafts of both drafters gain 0.2 %
   with windows of up to 3 drafts and 0.4 % with up to 7, and trees no more than that `[ESTIMATE]`
   ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §6). By default a window stays one chain.
-- **Trees against chains: NO-GO** (§7.8). With two streams or more no census can change that. With one, the MTP drafter's
-  second candidate would have to be right in 0.22 to 0.25 of all windows, and nobody has counted how often it is.
+- **Trees against chains: NO-GO** (§7.8). With four streams or more no census can change that. With one, the MTP drafter's
+  second candidate has to be right in 0.21 to 0.25 of all windows for a GO, and in 0.09 for trees to stay open. Nobody has
+  counted how often it is.
 - **In a batch the windows have to be picked together** (§7.6). From four streams on, drafters that each act
   as if they were alone are slower than MTP drafts, by 36 % at eight. A coordinator that picks all windows of a step is
   3 % to 5 % faster than MTP drafts at four streams and 2 % at eight, with step programs as main builds them `[ESTIMATE]`
@@ -1506,38 +1507,54 @@ sparkplug writes neither of the first two yet: that takes a log on the device (�
 
 **What a sibling costs** `[ESTIMATE]`. A sibling is a row that holds another candidate than the first for its position.
 It is a row of main's fits (§2.6) with two things put right. Such a row has the 6.72 experts in it that the third row of
-a window is expected to add. A sibling adds only those that no other row reads, for 0.108 ms each: K06 takes 99.1 µs for
-24 routes over 24 experts and 52.7 µs over 12 `[MEASURED]` (main at 617613d), in 28 blocks. And it starts from another
-GDP state than the row before it left, which is 0.11 ms.
+a window is expected to add, and a sibling adds only those that no other row reads. And it starts from another GDP state
+than the row before it left, which is 0.11 ms.
+
+**What an expert costs**, one more in each of the 28 blocks, is known less well. The two fits take the two ends:
+
+- **0.20 ms by its kernel** goes with the batch fit. K06 reads an expert in two launches. For 24 routes over 24 experts they
+  take 99.1 and 98.3 µs, and for 24 over 12 they take 52.7 and 59.0 `[MEASURED]` (main at 617613d).
+- **0.13 ms by whole steps** goes with the line. In the sweep of §2.6 main also gave all streams one and the same prompt. By
+  the times of their chunks (`/tmp/sp-gpu2/prodbench/f1-std.json`) the streams then were at two places of one text, a step
+  apart. So a step had 4 different rows, not 8 or 16, and in every block some 19.6 or 42.6 experts fewer. It was 3.77 ms
+  shorter at four streams (25.48 ms) and 5.53 at eight (40.02) `[MEASURED]`: 0.19 and 0.13 ms for an expert.
+- **There may be less to save than that.** In five passes of that sweep, at T = 0 and 0.6, all streams were at one place,
+  which halves the different rows once more. Those steps were no shorter: 25.3 ms against 25.6 at four streams, 40.2
+  against 40.1 at eight `[MEASURED]`. The experts' kernels run beside the mixers', and once they are done first, fewer
+  experts save nothing. Where that point is for a stream alone nobody has timed (§10.3).
 
 **What it has to bring in.** The first draft of the baseline's MTP drafter was right in 67.6 % of the windows and the
 second behind it in 59.6 % `[MEASURED]`. So at the first position a sibling can be right in 32.4 % of the windows at most.
-Below, the share of those that it has to make up for. The first number of each pair goes by the batch fit, the second by
-the line; a dash means more than all of them:
+Below, the share of those that it has to make up for. The first number of each pair goes by the batch fit and 0.20 ms for an
+expert, the second by the line and 0.13. A dash means more than all of them:
 
 | Streams | Of its experts, others read | Its row, ms | Pays at a path probability of | To break even, % | For 3 % more tok/s, % |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 0 % | 2.04 / 2.21 | 0.23 / 0.25 | 71 / 77 | 90 / 96 |
-| 1 | 50 % | 1.58 / 1.75 | 0.18 / 0.20 | 55 / 61 | 72 / 79 |
-| 1 | 80 % | 1.31 / 1.48 | 0.15 / 0.17 | 46 / 51 | 61 / 68 |
-| 1 | 100 % | 1.12 / 1.30 | 0.13 / 0.15 | 39 / 45 | 54 / 61 |
-| 2 | 80 % | 1.46 / 1.63 | 0.23 / 0.28 | 71 / 86 | 90 / – |
-| 2 | 100 % | 1.27 / 1.45 | 0.20 / 0.25 | 62 / 77 | 80 / 96 |
-| 3 | 100 % | 1.39 / 1.56 | 0.27 / 0.33 | 85 / – | – / – |
-| 4 | 100 % | 1.48 / 1.66 | 0.34 / 0.40 | – / – | – / – |
-| 8 | 100 % | 1.70 / 1.88 | 0.52 / 0.58 | – / – | – / – |
+| 1 | 0 % | 2.20 / 2.25 | 0.25 / 0.25 | 76 / 78 | 96 / 98 |
+| 1 | 50 % | 1.35 / 1.70 | 0.15 / 0.19 | 47 / 59 | 63 / 76 |
+| 1 | 80 % | 0.85 / 1.37 | 0.10 / 0.15 | 29 / 48 | 43 / 64 |
+| 1 | 100 % | 0.51 / 1.15 | 0.06 / 0.13 | 18 / 40 | 30 / 55 |
+| 2 | 80 % | 1.12 / 1.55 | 0.18 / 0.27 | 55 / 82 | 72 / – |
+| 2 | 100 % | 0.78 / 1.33 | 0.12 / 0.23 | 38 / 70 | 53 / 89 |
+| 3 | 100 % | 1.00 / 1.47 | 0.20 / 0.31 | 61 / 95 | 78 / – |
+| 4 | 100 % | 1.17 / 1.58 | 0.27 / 0.38 | 83 / – | – / – |
+| 8 | 100 % | 1.58 / 1.85 | 0.48 / 0.57 | – / – | – / – |
 
 **The rule** for trees against chains, in the order in which it is cheapest to apply:
 
-1. **Two streams or more: NO-GO, whatever a census shows.** Say the sibling costs no expert of its own. At two streams the
-   second candidate would still have to be right in 96 % of the windows whose first draft is wrong, for 3 % more tokens
-   per second. At three streams it gains less than that if it is right in all of them, and from four on nothing.
-2. **One stream: count the ranks first (E-M4).** NO-GO if the second candidate is right in less than 54 % of the windows
-   whose first draft is wrong, which is 0.18 of all windows. No route census can turn that around, so none is needed.
-3. **Then the routes (E-M3 b).** GO if it is right in 79 % of them and half of a sibling's experts are read anyway, or in
-   68 % and four fifths are: 0.25 and 0.22 of all windows. That is 3 % more tokens per second under both fits.
-4. **In between: NO-GO for now.** `census` gives the gain at the measured share under both fits. If it is 3 % under one of
-   them alone, a timed window of 4 rows at c1 comes first, because that is what the fits differ on.
+1. **Four streams or more: NO-GO, whatever a census shows.** Say a sibling costs no expert of its own, and the second
+   candidate is right wherever the first is wrong. That is still less than 3 % more tokens per second.
+2. **Up to three streams: count the ranks first (E-M4).** With one stream it is NO-GO if the second candidate is right in
+   less than 28 % of the windows whose first draft is wrong, which is 0.09 of all windows. With two the bar is 53 % and with
+   three 78 %, or 0.17 and 0.25 of all windows. No route census can turn that around, so none is needed.
+3. **Then the routes (E-M3 b), for a stream alone.** GO if it is right in 76 % of them and half of a sibling's experts are
+   read anyway, or in 64 % and four fifths are: 0.25 and 0.21 of all windows. That is 3 % more tokens per second at both
+   ends of what is known.
+4. **In between: NO-GO for now.** `census` gives the gain at the measured share at both ends. If it is 3 % at one of them
+   alone, the timings that they differ on come first (§10.3, the second item).
+
+The bar of 0.09 is that of a lone stream's own steps, 1.22 ms for a row (§2.6) and 0.13 for an expert. The batch fit has
+0.10. At those prices 0.16 and 0.12 would do for the GO of the third rule, so the timings may well decide.
 
 `Verdict::go` is that rule for any acceptance, any share and any number of streams. It takes the place of the two bars
 that ADR-012 has for E-S4, 0.08 of all windows at 80 % and 0.19 at 50 %. Those go by the step model, where such a row
@@ -1546,8 +1563,8 @@ costs 0.4 to 0.95 ms, and ask it to break even and no more.
 **What is known already** `[MEASURED]`, from the baseline (vLLM with the same checkpoint and the same MTP drafter, at T = 0
 unless it says otherwise):
 
-- **Ranks: nobody has counted them.** With that, trees are closed, for the MTP drafter's candidates as for the chains of
-  two drafters (§7.5).
+- **Ranks: nobody has counted them.** Until somebody does, trees are closed, for the MTP drafter's candidates as for the
+  chains of two drafters (§7.5).
 - **Three rows share more than planned.** With one stream and two drafts, a block's 3 rows read 19.92 experts together
   where the occupancy model has 22.53 for as many routes (−11.6 %), and 18.76 for 22.20 at T = 0.6 (−15.5 %). So chains
   cost no more than planned, as far as 3 rows go. E-M3 (a) asks about 5 and 8, which have not been seen.
@@ -1807,7 +1824,9 @@ are tested in `sparkplug-models` (§7.1, §7.4, §7.5).
    nearly all of them without the prompts.
 2. **A window of 4 rows and one of 8, timed for a stream alone**, whatever is accepted of it. For 8 rows the two fits of
    §2.6 have 26.3 and 28.1 ms. All that a longer window is worth to a stream alone hangs on it: K = 7 for lookup drafts, a
-   third MTP draft (E-S1), and trees where §7.8 says "NO-GO for now".
+   third MTP draft (E-S1), and trees where §7.8 says "NO-GO for now". For trees, also what an expert costs in a step that
+   small. That takes no new code: two streams with one prompt and one draft each are at one place of the text in some
+   passes and at two in others, which is 2 or 4 different rows of 4. The times of their chunks tell which.
 3. **The hybrid drafter on the device**: E-S2 of
    [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md), GO at ≥ +10% on the grounded set and
    ≥ −1% on the bench prompt. With windows of 3 rows E-M2 has no GO, so it takes windows of 4, an option that opens the

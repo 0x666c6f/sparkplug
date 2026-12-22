@@ -156,11 +156,6 @@ fn metric(text: &str, name: &str, label: &str) -> Option<f64> {
     Some(values.sum())
 }
 
-/// What a step takes longer, in ms, for every further expert that its window reads in each of the 28
-/// blocks: K06 takes 99.1 µs for 24 routes over 24 experts and 52.7 µs for 24 over 12 `[MEASURED]`
-/// (main at 617613d).
-pub const EXPERT_MS: f64 = 28.0 * (0.0991 - 0.0527) / 12.0;
-
 /// The row of a sibling, a candidate that is not the first of its position, in a program of `streams`
 /// windows, in ms `[ESTIMATE]`: what `costs` has for the third row of every window, with the experts it
 /// reads and no other row of its program does for those that such a row is expected to add, and a jump,
@@ -170,7 +165,7 @@ pub fn sibling_ms(shared: f64, streams: usize, costs: &BatchCosts) -> f64 {
     let (each, model) = (streams as f64, &StepModel::REFERENCE);
     let row = (costs.rows_ms[3 * streams] - costs.rows_ms[2 * streams]) / each;
     let expected = (model.distinct_experts(3.0 * each) - model.distinct_experts(2.0 * each)) / each;
-    row + EXPERT_MS * ((1.0 - shared) * model.shape.active_routes - expected) + costs.alone().jump_ms
+    row + costs.expert_ms * ((1.0 - shared) * model.shape.active_routes - expected) + costs.alone().jump_ms
 }
 
 /// The best window of its kind for each of some streams that all draft alike.
@@ -447,7 +442,7 @@ mod tests {
         let (costs, model) = (BatchCosts::device(), StepModel::REFERENCE);
         let expected = (model.distinct_experts(3.0) - model.distinct_experts(2.0)) / model.shape.active_routes;
         assert!((sibling_ms(1.0 - expected, 1, &costs) - 1.74 - costs.alone().jump_ms).abs() < 1e-9);
-        assert!(sibling_ms(1.0, 8, &costs) > 1.6 && sibling_ms(0.0, 1, &costs) < 2.3);
+        assert!(sibling_ms(1.0, 8, &costs) > 1.5 && sibling_ms(0.0, 1, &costs) < 2.3);
     }
 
     #[test]
@@ -465,9 +460,11 @@ mod tests {
                     |caught: f64| std::array::from_fn(|p| right.get(p).map_or([0.0; RANKS], |r| [*r, caught * (1.0 - r), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
                 assert!(Verdict::of(&given(go), shared, 1, &costs).go() && !Verdict::of(&given(go - 0.002), shared, 1, &costs).go());
             }
-            // In a step that others share a ms is worth more, and no second candidate makes up for it.
+            // In a step that others share a ms is worth more. From four streams on no second candidate makes
+            // up for it, were it right wherever the first is wrong and every expert of its row read anyway.
             assert!(least(1.0, 2, 0.0) > least(1.0, 1, 0.0));
-            assert_eq!([4, 5, 6, 8].map(|streams| least(1.0, streams, 0.0)), [None; 4]);
+            assert_eq!([4, 5, 6, 8].map(|streams| least(1.0, streams, Verdict::GO)), [None; 4]);
+            assert_eq!(least(1.0, 8, 0.0), None);
         }
     }
 }
