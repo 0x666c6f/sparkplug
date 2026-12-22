@@ -1,0 +1,42 @@
+{
+  "title": "Muse-Glimmer-1.5-30B",
+  "arch": "dense_gqa",
+  "served_as": ["muse"],
+  "recipes": {
+    "stock": {},
+    "reference_only": {
+      "int4": "sparkplug's converter quantizes the BF16 release to it, and that is no stock form"
+    }
+  },
+  "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+  "reasoning": {
+    "efforts": ["low", "medium", "high", "xhigh"],
+    "default": "xhigh",
+    "suites": "low",
+    "reply_fields": ["reasoning", "reasoning_content"]
+  },
+  "end_tokens": {"<|end_of_text|>": 200001, "<|eot|>": 200008},
+  "markers": [
+    "<|begin_of_text|>", "<|end_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>", "<atem:function_calls>"
+  ],
+  "context": 1048576,
+  "suites": {"tools": 2048, "json": 2048, "quote": 2048, "gsm8k": 1024},
+  "comparisons": {
+    "k": "the release has no draft layer, so there is no K to choose",
+    "streams": true,
+    "cache": true,
+    "constraint": "sparkplug holds only NemoChonk's chat format to a schema"
+  },
+  "notes": [
+    "sparkplug has no device kernels for it yet (G-MG3): `sparkplug serve` runs it on the reference backend, which is for tests. So nothing here has met the model.",
+    "`dense_gqa` is also what a server says that has a Llama or a dense Mistral. For one of those, give --profile a file of its own.",
+    "`<|eom|>` ends a message and not the answer: the reasoning ends on it.",
+    "`tool_choice` \"required\" cannot be rendered with several functions. The suites do not use it.",
+    "The server reads the effort from `reasoning_effort` or from `chat_template_kwargs`."
+  ],
+  "sources": {
+    "sampling": "generation_config.json of meta-models/Muse-Glimmer-1.5-30B at 4bc2b405, and its model card",
+    "reasoning": "docs/API_AND_CLI.md §6.4 and the release's chat_template.jinja",
+    "tokens": "generation_config.json and tokenizer_config.json of the same revision"
+  }
+}

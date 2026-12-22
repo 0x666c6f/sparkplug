@@ -999,7 +999,7 @@ class ParityTest(HarnessTest):
 
 
 class ProcessTest(HarnessTest):
-    SCRIPTS = ("openai_parity.py", "needle_suite.py", "concurrency_probe.py")
+    SCRIPTS = ("openai_parity.py", "paired_eval.py", "needle_suite.py", "concurrency_probe.py")
 
     def test_help_and_usage_errors(self):
         for process in [self.start(script, "--help") for script in self.SCRIPTS]:
@@ -1007,7 +1007,7 @@ class ProcessTest(HarnessTest):
             self.assertEqual((process.returncode, err), (kit.OK, ""))
             self.assertIn("--out-dir", out)
         for process in (
-            self.start("needle_suite.py", "--depths", "120"),
+            self.start("paired_eval.py", "--suites", "essays"), self.start("needle_suite.py", "--depths", "120"),
             self.start("concurrency_probe.py", "--levels", "0"), self.start("openai_parity.py", "--extra-body", "[1]"),
         ):
             _, err = process.communicate(timeout=60)
