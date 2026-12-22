@@ -6,6 +6,9 @@
 //! of a window with seven drafts, and those of a tree of drafts. Without a file it uses a made-up
 //! vocabulary of 131,072 tokens (see `tests/common/bpe.rs`). It uses one thread of the CPU and
 //! nothing else.
+//!
+//! With cold caches a mask waits for the memory, and there CPU and GPU meet. How busy the memory was
+//! shows in the time to write 64 MB, which is printed with the others.
 #[path = "../tests/common/bpe.rs"]
 mod bpe;
 #[path = "../tests/common/counting.rs"]
@@ -153,6 +156,14 @@ fn time(mut call: impl FnMut()) -> f64 {
     batches[batches.len() / 2]
 }
 
+/// Fills the caches with other data, as a step of the model does, and returns the milliseconds.
+fn disturb(others: &mut [u64]) -> f64 {
+    let start = Instant::now();
+    others.iter_mut().for_each(|w| *w = w.wrapping_add(1));
+    black_box(others);
+    start.elapsed().as_secs_f64() * 1e3
+}
+
 /// The drafts of a window, each with others that may stand in its place: tokens and parents of the
 /// rows. `masks` are those of the window.
 fn tree(drafts: &[u32], masks: &[u64], words: usize, rng: &mut Rng) -> (Vec<u32>, Vec<u32>) {
@@ -196,6 +207,7 @@ fn main() {
     println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
     let mut all: (Vec<f64>, Vec<f64>) = (vec![], vec![]);
     let (mut windows, mut checks, mut trees, mut forks, mut returns) = (vec![], vec![], vec![], vec![], vec![]);
+    let (mut cold_windows, mut writes) = (vec![], vec![]);
     let mut window = vec![0u64; MAX_ROWS * index.words()];
     let mut rows = 0;
     let (mut allocations, mut masks) = (0, 0);
@@ -236,13 +248,17 @@ fn main() {
                     let entry = found.entry(place(&text[..at])).or_default();
                     entry.warm.push(warm);
                     entry.allowed.push(allowed.tokens);
-                    // With other data in the caches, as after a step of the model.
                     if rng.one_in(if i == 0 { 4 } else { 12 }) {
-                        others.iter_mut().for_each(|w| *w = w.wrapping_add(1));
-                        black_box(&others);
+                        writes.push(disturb(&mut others));
                         let start = Instant::now();
                         index.mask(&mut state, &mut mask);
                         entry.cold.push(start.elapsed().as_secs_f64() * 1e6);
+                        if let Some(drafts) = tokens.get(n..n + ROWS - 1) {
+                            writes.push(disturb(&mut others));
+                            let start = Instant::now();
+                            session.mask_chain(drafts, &mut window[..ROWS * index.words()]);
+                            cold_windows.push(start.elapsed().as_secs_f64() * 1e6);
+                        }
                     }
                     if let Some(drafts) = tokens.get(n..n + ROWS - 1) {
                         let window = &mut window[..ROWS * index.words()];
@@ -326,10 +342,12 @@ fn main() {
         ("mask", &mut all.0, "µs"),
         ("mask, cold caches", &mut all.1, "µs"),
         ("the masks of a window of 8 rows", &mut windows, "µs"),
+        ("that window, cold caches", &mut cold_windows, "µs"),
         ("which drafts of that window follow", &mut checks, "µs"),
         ("the masks of a tree", &mut trees, "µs"),
         ("checkpoint, a token, rollback", &mut returns, "ns"),
         ("fork into a state that exists", &mut forks, "ns"),
+        ("64 MB written, before each cold one", &mut writes, "ms"),
     ] {
         times.sort_by(f64::total_cmp);
         let at = |p| percentile(times, p);
