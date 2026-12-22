@@ -1,13 +1,14 @@
 //! What a suite measures — the in-process engine or a server behind `--url` — and one generation
 //! against it, timed the same way on both: wall time from the request to its end, time to the
 //! first token, and the gap between consecutive events as the client sees them.
+use std::array;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest};
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::telemetry::{GapTracker, Quantiles, Telemetry};
+use sparkplug_core::telemetry::{GapTracker, Quantiles, Telemetry, MTP_POSITIONS};
 use sparkplug_core::SamplingParams;
 
 use super::http::{Endpoint, HttpError, SseEnd};
@@ -161,15 +162,15 @@ pub fn metric(text: &str, series: &str) -> Option<f64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Drafts {
     pub steps: u64,
-    pub drafted: [u64; 2],
-    pub accepted: [u64; 2],
+    pub drafted: [u64; MTP_POSITIONS],
+    pub accepted: [u64; MTP_POSITIONS],
 }
 
 impl Drafts {
     /// `None` for an engine that took no step, or whose telemetry is off.
     pub fn of(tel: &Telemetry) -> Option<Drafts> {
         let steps = tel.decode_step.snapshot().count;
-        (steps > 0).then(|| Drafts { steps, drafted: [0, 1].map(|p| tel.mtp_drafted(p)), accepted: [0, 1].map(|p| tel.mtp_accepted(p)) })
+        (steps > 0).then(|| Drafts { steps, drafted: array::from_fn(|p| tel.mtp_drafted(p)), accepted: array::from_fn(|p| tel.mtp_accepted(p)) })
     }
 
     pub fn per_step(&self) -> f64 {
@@ -181,10 +182,12 @@ impl Drafts {
         self.drafted.iter().rposition(|n| *n > 0).map_or(0, |p| p as u8 + 1)
     }
 
+    /// Up to the furthest position that was drafted, and the first two in every report.
     pub fn to_json(self) -> Value {
+        let n = usize::from(self.k()).max(2);
         let rate = |p: usize| if self.drafted[p] > 0 { json!(self.accepted[p] as f64 / self.drafted[p] as f64) } else { Value::Null };
-        json!({"steps": self.steps, "drafted": self.drafted, "accepted": self.accepted, "acceptance_by_position": [rate(0), rate(1)],
-               "drafts_per_step": self.per_step()})
+        json!({"steps": self.steps, "drafted": self.drafted[..n], "accepted": self.accepted[..n],
+               "acceptance_by_position": (0..n).map(rate).collect::<Vec<_>>(), "drafts_per_step": self.per_step()})
     }
 }
 
@@ -194,11 +197,13 @@ pub fn drafts_between(before: Option<&str>, after: Option<&str>) -> Option<Draft
     let (before, after) = (before?, after?);
     let count = |series: &str| Some((metric(after, series)? - metric(before, series).unwrap_or(0.0)).max(0.0) as u64);
     let steps = count("sparkplug_decode_step_seconds_count").filter(|n| *n > 0)?;
-    let both = |what: &str| {
+    let by_position = |what: &str| {
         let at = |p: usize| count(&format!("sparkplug_mtp_{what}_total{{position=\"{p}\"}}"));
-        Some([at(0)?, at(1)?])
+        at(0)?;
+        // An older server counts fewer positions: it drafts no further than those.
+        Some(array::from_fn(|p| at(p).unwrap_or(0)))
     };
-    Some(Drafts { steps, drafted: both("drafted")?, accepted: both("accepted")? })
+    Some(Drafts { steps, drafted: by_position("drafted")?, accepted: by_position("accepted")? })
 }
 
 /// The modes of the requests a server finished between two scrapes of its `/metrics`, each once; none
@@ -427,24 +432,29 @@ mod tests {
 
     #[test]
     fn the_k_of_a_remote_run_is_read_from_the_draft_counters() {
-        let scrape = |steps: u64, drafted: [u64; 2], accepted: [u64; 2]| {
+        let scrape = |steps: u64, drafted: &[u64], accepted: &[u64]| {
             let line = |what: &str, p: usize, n: u64| format!("sparkplug_mtp_{what}_total{{position=\"{p}\"}} {n}\n");
-            let drafts: String = (0..2).map(|p| line("drafted", p, drafted[p]) + &line("accepted", p, accepted[p])).collect();
+            let drafts: String = (0..drafted.len()).map(|p| line("drafted", p, drafted[p]) + &line("accepted", p, accepted[p])).collect();
             format!("sparkplug_decode_step_seconds_count {steps}\n{drafts}")
         };
         let ran = |before: &str, after: &str| drafts_between(Some(before), Some(after));
-        let two = ran(&scrape(10, [10, 10], [7, 4]), &scrape(110, [110, 110], [77, 44])).unwrap();
-        assert_eq!((two.k(), two.steps, two.drafted, two.accepted), (2, 100, [100, 100], [70, 40]));
+        let two = ran(&scrape(10, &[10, 10], &[7, 4]), &scrape(110, &[110, 110], &[77, 44])).unwrap();
+        assert_eq!((two.k(), two.steps, two.drafted, two.accepted), (2, 100, [100, 100, 0, 0, 0, 0, 0], [70, 40, 0, 0, 0, 0, 0]));
         assert_eq!(two.to_json()["acceptance_by_position"], json!([0.7, 0.4]));
         assert_eq!((two.per_step(), &two.to_json()["drafts_per_step"]), (2.0, &json!(2.0)));
-        assert_eq!(ran(&scrape(10, [10, 10], [7, 4]), &scrape(110, [110, 10], [77, 4])).unwrap().k(), 1);
+        assert_eq!(ran(&scrape(10, &[10, 10], &[7, 4]), &scrape(110, &[110, 10], &[77, 4])).unwrap().k(), 1);
         // Drafts of earlier requests are not this run's.
-        let none = ran(&scrape(10, [10, 10], [7, 4]), &scrape(90, [10, 10], [7, 4])).unwrap();
+        let none = ran(&scrape(10, &[10, 10], &[7, 4]), &scrape(90, &[10, 10], &[7, 4])).unwrap();
         assert_eq!((none.k(), none.to_json()["acceptance_by_position"].clone()), (0, json!([null, null])));
+        // A server that drafts further than two says so, up to where its drafts ended.
+        let wide = ran(&scrape(10, &[0; 7], &[0; 7]), &scrape(20, &[10, 10, 10, 10, 5, 0, 0], &[9, 8, 6, 4, 1, 0, 0])).unwrap();
+        assert_eq!((wide.k(), wide.per_step()), (5, 4.5));
+        assert_eq!(wide.to_json()["accepted"], json!([9, 8, 6, 4, 1]));
+        assert_eq!(wide.to_json()["acceptance_by_position"], json!([0.9, 0.8, 0.6, 0.4, 0.2]));
         // Nothing moved: --no-telemetry, which is not K = 0.
-        assert_eq!(ran(&scrape(0, [0, 0], [0, 0]), &scrape(0, [0, 0], [0, 0])), None);
+        assert_eq!(ran(&scrape(0, &[0, 0], &[0, 0]), &scrape(0, &[0, 0], &[0, 0])), None);
         assert_eq!(ran("sparkplug_other 1\n", "sparkplug_other 2\n"), None, "a server that does not count them");
-        assert_eq!(drafts_between(None, Some(&scrape(1, [1, 1], [1, 1]))), None);
+        assert_eq!(drafts_between(None, Some(&scrape(1, &[1, 1], &[1, 1]))), None);
     }
 
     #[test]
