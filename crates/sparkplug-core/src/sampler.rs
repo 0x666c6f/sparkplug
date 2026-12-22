@@ -305,6 +305,41 @@ fn places(word: u64, n: usize) -> impl Iterator<Item = usize> {
     })
 }
 
+/// Calls `look` with every word of `mask` that has a token of the vocabulary, with the logits for its bits
+/// and the first of these tokens.
+#[inline(always)]
+fn each_word(row: &[f32], mask: &[u64], mut look: impl FnMut(usize, &[f32; 64], u64)) {
+    /// Words looked at together: most masks have few tokens.
+    const SOME: usize = 8;
+    for (s, (row, words)) in row.chunks(SOME * 64).zip(mask.chunks(SOME)).enumerate() {
+        if words.iter().fold(0, |any, word| any | word) == 0 {
+            continue;
+        }
+        for (w, (logits, &word)) in row.chunks(64).zip(words).enumerate().filter(|(_, (_, word))| **word != 0) {
+            let first = (s * SOME + w) * 64;
+            if let Ok(block) = logits.try_into() {
+                look(first, block, word);
+            } else {
+                let mut block = [f32::NEG_INFINITY; 64];
+                block[..logits.len()].copy_from_slice(logits);
+                look(first, &block, word & ((1 << logits.len()) - 1));
+            }
+        }
+    }
+}
+
+/// Where the logits are for which `is` holds, as bits: the way a mask has its tokens.
+#[inline(always)]
+fn bits_of(block: &[f32; 64], is: impl Fn(f32) -> bool) -> u64 {
+    block.chunks_exact(LANES).enumerate().fold(0, |all, (i, some)| {
+        let mut bits = [0u16; LANES];
+        for (place, (bit, &l)) in bits.iter_mut().zip(some).enumerate() {
+            *bit = if is(l) { 1 << place } else { 0 };
+        }
+        all | (bits.iter().fold(0, |some, bit| some | bit) as u64) << (i * LANES)
+    })
+}
+
 /// The `nth` token of a mask.
 fn token_of(mask: &[u64], mut nth: usize) -> Option<TokenId> {
     let word = mask.iter().position(|w| {
@@ -442,8 +477,10 @@ pub struct RowSampler {
     keys: Vec<u32>,
     spare: Vec<u32>,
     weights: Vec<f64>,
-    /// The logits of the tokens of a mask, one after the other.
+    /// The logits of the tokens of a mask, one after the other, and the tokens where these are only the
+    /// ones near the best.
     allowed: Vec<f32>,
+    near: Vec<TokenId>,
 }
 
 impl RowSampler {
@@ -474,6 +511,13 @@ impl RowSampler {
     pub fn token_among(&mut self, logits: &[f32], mask: &[u64], p: &SamplingParams, position: Position) -> Option<TokenId> {
         let mut allowed = std::mem::take(&mut self.allowed);
         allowed.clear();
+        if p.temperature == 0.0 || p.min_p > 0.0 {
+            // Inside a string nearly the whole vocabulary is allowed, and few tokens of it are near the best.
+            self.near_the_best(logits, mask, p, &mut allowed);
+            let nth = (!allowed.is_empty()).then(|| self.token(&allowed, p, position) as usize);
+            self.allowed = allowed;
+            return Some(self.near[nth?]);
+        }
         for (&word, logits) in mask.iter().zip(logits.chunks(64)) {
             match word {
                 0 => {}
@@ -485,6 +529,36 @@ impl RowSampler {
         let nth = (!allowed.is_empty()).then(|| self.token(&allowed, p, position) as usize);
         self.allowed = allowed;
         token_of(mask, nth?)
+    }
+
+    /// The tokens of `mask` that weigh `min_p` or more beside the best of them, or that one alone at a
+    /// temperature of 0: into `near`, and their logits into `out`. What a sampler draws from these it draws
+    /// from all. None if the mask has none.
+    fn near_the_best(&mut self, logits: &[f32], mask: &[u64], p: &SamplingParams, out: &mut Vec<f32>) {
+        let (mut best, mut token) = (f32::NEG_INFINITY, None);
+        each_word(logits, mask, |first, block, word| {
+            // Of tokens that are all ruled out, the first.
+            token = token.or((word != 0).then(|| first + word.trailing_zeros() as usize));
+            for i in places(word & bits_of(block, |l| l > best), 64) {
+                if block[i] > best {
+                    (best, token) = (block[i], Some(first + i));
+                }
+            }
+        });
+        self.near.clear();
+        let best_over_t = best / p.temperature;
+        if p.temperature == 0.0 || !best_over_t.is_finite() {
+            self.near.extend(token.map(|t| t as TokenId));
+            out.extend(token.map(|_| best));
+            return;
+        }
+        let from = floor_logit(best_over_t, p.temperature, NO_WEIGHT.max(p.min_p as f64));
+        each_word(logits, mask, |first, block, word| {
+            for i in places(word & bits_of(block, |l| l >= from), 64) {
+                self.near.push((first + i) as TokenId);
+                out.push(block[i]);
+            }
+        });
     }
 
     /// The tokens to draw from, if they are few.
