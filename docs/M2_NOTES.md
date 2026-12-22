@@ -19,8 +19,9 @@ carries it, unless it says otherwise, and every deviation names the code that ca
 | G-Q2 | not run: it needs the baseline's three `spark-real-bench` runs, which do not exist |
 | Needle at 32K (SPEC's G-A2, an M3 gate) | passes 3 of 3 |
 
-The step runs levers L1 and L3. Its routed experts run on a second stream beside the mixer (ADR-013 §3, on
-`feat/v2-eagle3-dualstream-mxfp4s2`). L2 and L4 are not in it, for the reasons in §9 ("What is left").
+The step runs levers L1 and L3. Its routed experts run on a second stream beside the mixer
+([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3). L2 and L4 are not in it, for the reasons in §9
+("What is left").
 
 M1's gates on the same code: G-D0 passes on tok/s, with 72.4 decode tok/s, but its bandwidth clause is still
 not met. G-P1 passes at 1.624 s and G-P2 at 2.235 s, the latter by 4%, which a busy host loses (§1).
@@ -483,7 +484,7 @@ for A/B builds. G-D1 protocol:
 
 One family at a time (3 rounds, load 2.3–4.4) was too noisy to separate the two.
 
-**Dual stream** (b3b8fd6; ADR-013 §3, on `feat/v2-eagle3-dualstream-mxfp4s2` at 94b5fef, not on `main`). A MoE block's routed half
+**Dual stream** (b3b8fd6; [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3). A MoE block's routed half
 reads only the shortcut read, `xb`. So a step forks the runtime after K02 and runs it on a second
 stream:
 
@@ -795,10 +796,10 @@ together for 23.6 ms of the step, the mixer's alone for 10.0 and the experts' al
 6. **Speed that is left.** A c1 step takes 18.0 ms and a c8 step 35.9; what they move takes 16.3 and 30.9 ms at
    233 GB/s `[ESTIMATE]` (§13, §14). So faster kernels have little left to give, and only fewer bytes a token help.
    For one stream that means more tokens a step, from drafts that cost nothing: windows of up to eight rows take them
-   (§12), and a drafter that supplies them is not on `main` yet. For sixteen streams it means one program instead of two,
-   so that the weights stream once. Smaller things that were seen and not built: K09 could store its full states less
-   often, about 1% of a c8 step `[ESTIMATE]`; the 16 launches of `k_sample_verify` in a c8 step, 0.06 ms in all, could be
-   fewer.
+   (§12), and `--host-drafter hybrid` supplies them, but nobody has timed that on the device. For sixteen streams it means
+   one program instead of two, so that the weights stream once. Smaller things that were seen and not built: K09 could
+   store its full states less often, about 1% of a c8 step `[ESTIMATE]`; the 16 launches of `k_sample_verify` in a c8
+   step, 0.06 ms in all, could be fewer.
 
 ## 12. Windows of up to eight rows
 
@@ -833,8 +834,8 @@ for each K, host load 3.3–4.0:
 
 A row costs about 2.3 ms of the step, the pass that drafts it included, and the drafter's third and later
 drafts are seldom kept. So the default stays at 2. Longer windows pay when the drafts cost nothing and most
-of them are right, as when a text copies its context. A drafter that looks the context up is on
-`feat/w6-spec-tuning`, not on `main`.
+of them are right, as when a text copies its context. A drafter that looks the context up came later
+(`--host-drafter`, [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.4) and was not measured here.
 
 **Nothing else moved.** 419038a against this change, runs in turn. c1 is the G-D1 protocol with 3 warm passes
 (tok/s including TTFT). The others are decode tok/s through the server on eight different prompts, 128 tokens

@@ -7,18 +7,16 @@ state of the automaton into a mask over the vocabulary, and does that for every 
 drafts. It also follows whole answers, with their reasoning and their calls, and finds the tokens that a
 sampler has to look at under a mask.
 
-**State.** Built on the CPU only: the automaton and its masks in Wave 5, the rest in Wave 6 on
-`feat/w6-constrained-decoding`.
+**State.** Built on the CPU only: the automaton and its masks in Wave 5, the rest in Wave 6.
 
-- The crate is done for the chat format of Mistral. It has no dependencies.
-- The engine has a hook for it, on `feat/w6-engine-scheduler`.
-- `response_format` and `strict` tools in the server are a patch, handed over with this branch, because the
-  server belongs to another lane. It was tested with that engine on the reference backend, with random
-  weights. §7 says how the parts fit together and what is open.
+- The crate is done for the chat format of Mistral. It has no dependencies but `sparkplug-core`, and that
+  only with its feature `engine`.
+- The engine has a hook for it, and holds real sessions of this crate to their schemas in
+  `crates/sparkplug-models/tests/constraint_grammar.rs`.
+- **The server refuses every format but text.** `response_format` and `strict` tools are a patch that is
+  not applied yet (§7.4). It was tested with that engine on the reference backend, with random weights. §7
+  says how the parts fit together and what is open.
 - **No real model has written under a grammar yet, and nothing here was measured on the GPU.**
-
-Outside the crate and the documents, the two branches add a line to the root `Cargo.toml` and an entry to
-`Cargo.lock`.
 
 **Tags.** `[MEASURED-CPU]` was measured on Spark A, on one Cortex-X925 core, with other work on the
 machine; the load is given with the tables. `[ESTIMATE]` is a projection.
@@ -426,16 +424,15 @@ row is the worst case: thousands of tokens weigh enough, and most of the time go
   check that all are numbers, takes 60 to 90 µs per row from the host's memory. How long it takes from the
   device's was not measured.
 
-**The engine has a fast sampler of its own** (`RowSampler`, on `feat/w6-engine-scheduler`). Under a mask it
-first copies the allowed logits together, and inside a string these are a quarter of a million. The optional
-patch of §7.4 lets it look only at the tokens near the best, which is the idea of §3.6 in that sampler. Inside
-a string, model sure / unsure, p50 in µs, at a load of 9, and of 25 for the row with the patch
-`[MEASURED-CPU]`:
+**The engine has a fast sampler of its own** (`RowSampler`). Under a mask it first copied the allowed logits
+together, and inside a string these are a quarter of a million. Now it looks only at the tokens near the best,
+which is the idea of §3.6 in that sampler. Inside a string, model sure / unsure, p50 in µs, at a load of 9, and
+of 25 for the row of today's sampler `[MEASURED-CPU]`:
 
 | | T 0 | T 0.7, `min_p` 0.01 | T 1, `min_p` 0.005 | T 1, `min_p` 0 |
 |---|---:|---:|---:|---:|
-| `RowSampler` under a mask | 144 / 146 | 152 / 169 | 154 / 955 | 983 / 987 |
-| the same with the patch | 19 / 20 | 42 / 51 | 42 / 132 | 976 / 1,013 |
+| `RowSampler` as it was | 144 / 146 | 152 / 169 | 154 / 955 | 983 / 987 |
+| `RowSampler` today | 19 / 20 | 42 / 51 | 42 / 132 | 976 / 1,013 |
 | `Candidates`, then `RowSampler` | 18 / 17 | 40 / 44 | 40 / 121 | 1,364 / 1,356 |
 | `Candidates`, then `sample_candidates` | 19 / 18 | 40 / 49 | 41 / 355 | 17,420 / 16,612 |
 
@@ -600,17 +597,16 @@ several choices and for a crowd of clients, through chat completions and `/v1/re
 
 ### 7.4 The patches
 
-They are handed over with this branch, because their files belong to other lanes. They go on in this order,
-once this branch, `feat/w6-engine-scheduler`, and `feat/w6-openai-parity` or `feat/w7-server-stress` are
-merged. The first patch has a version for each of the last two.
+Written with the crate, for files that belonged to others. The last two are applied; the others go on in this
+order.
 
 | Patch | What it does | Without it |
 |---|---|---|
 | `1-response-format` | §7.3 | formats are refused, and `strict` has no effect |
 | `2-docs` | API_AND_CLI, SPEC, M3_SERVER_NOTES and the README say so | |
 | `optional-a-masks-behind-the-head` | after a refusal the masks are made while the device computes the full head | the step waits for them: 17 µs, or up to 0.5 ms with cold caches |
-| `optional-b-masked-draw` | the engine's sampler looks only at the tokens near the best (§5.2) | a second draw inside a string takes 0.15 to 1 ms. With it, it is 0.02 to 0.13 ms, but at `min_p` 0 still 1 ms |
-| `optional-c-constraint-tests` | six more tests of the engine's hook (§7.2), written independently of its own | |
+| `optional-b-masked-draw`, applied | the engine's sampler looks only at the tokens near the best (§5.2) | a second draw inside a string took 0.15 to 1 ms. Now it is 0.02 to 0.13 ms, but at `min_p` 0 still 1 ms |
+| `optional-c-constraint-tests`, applied | six more tests of the engine's hook (§7.2), written independently of its own | |
 
 ### 7.5 What is open
 

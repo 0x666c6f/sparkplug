@@ -183,11 +183,10 @@ within 15 s, and if a fresh round of N streams goes through. Only sparkplug prom
 server a change is reported and does not fail.
 
 **Sixteen at once need `--max-concurrency 16 --queue-capacity 16`.** The first flag because the default is 8 slots. The
-second because of `main`: its queue also holds the requests that a free slot is there for, until the engine picks them
-up between two steps. With the default queue of 8, every burst of sixteen had seven refused with 429, with 16 slots as
-with 8. With `--queue-capacity 16` none was `[MEASURED-CPU: 419038a, reference backend, a tiny test model]`. Since
-5d1af9c, which is on `feat/w6-openai-parity` and not on `main`, free slots count first, and the default server takes
-sixteen. A level with a 429 is "not judged".
+second for servers older than 5d1af9c: their queue also holds the requests that a free slot is there for, until the
+engine picks them up between two steps. With the default queue of 8, every burst of sixteen had seven refused with 429,
+with 16 slots as with 8. With `--queue-capacity 16` none was `[MEASURED-CPU: 419038a, reference backend, a tiny test
+model]`. Since 5d1af9c free slots count first, and the default server takes sixteen. A level with a 429 is "not judged".
 
 ## 7. Dry runs and tests
 
