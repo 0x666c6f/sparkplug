@@ -29,7 +29,7 @@ pub struct FileRow {
     pub range: Range<u64>,
 }
 
-/// What the engine allocates at its start.
+/// What the engine allocates at its start. The RAM tier is not in here: `/metrics` names its budget.
 #[derive(Clone)]
 pub struct MemoryPlan {
     arch: Arc<dyn ModelArch>,
@@ -134,10 +134,10 @@ impl Ledger {
         Ledger { plan, parts, tensors, ring_per_slot: facts.ring_bytes_per_slot, trend: Trend::default(), next_minute: 0, worked: false }
     }
 
-    /// Bytes that the engine reserved outside the process, the pinned buffer included.
-    fn reserved(&self) -> u64 {
+    /// Bytes that the engine reserved outside the process, the pinned buffer and the budget of the RAM tier included.
+    fn reserved(&self, ram_tier: u64) -> u64 {
         if self.plan.on_device {
-            self.parts.total() + SHIM_BYTES + SPK_STAGING_BYTES
+            self.parts.total() + ram_tier + SHIM_BYTES + SPK_STAGING_BYTES
         } else {
             0
         }
@@ -161,11 +161,7 @@ impl Ledger {
             out.extend([all("shim", Place::Device, SHIM_BYTES), all("staging", Place::Host, SPK_STAGING_BYTES)]);
         }
         out.push(row("host_anon", Place::Host, 0, Some(r.process.anonymous)));
-        let tiers = [
-            ("prefix_ram", Place::Host, ["sparkplug_ram_tier_budget_bytes", RAM_TIER_USED]),
-            ("prefix_ssd", Place::Ssd, ["sparkplug_ssd_prefix_cache_budget_bytes", "sparkplug_ssd_prefix_cache_live_bytes"]),
-        ];
-        for (id, place, [budget, used]) in tiers {
+        for (id, place, [budget, used]) in [("prefix_ram", place, RAM_TIER), ("prefix_ssd", Place::Ssd, SSD_TIER)] {
             if let Some(budget) = r.page.get(budget).filter(|b| *b > 0.0) {
                 out.push(row(id, place, budget as u64, r.page.get(used).map(|v| v as u64)));
             }
@@ -179,8 +175,9 @@ impl Ledger {
     /// The fall of `MemAvailable` since before the first allocation that no row explains: what CUDA and its graphs took, the driver,
     /// and every other program on the machine.
     fn unexplained(&self, r: &Readings) -> Option<i64> {
+        let reserved = self.reserved(ram_tier(r.page));
         // A GPU with memory of its own holds the engine's rows there.
-        let device = if r.vram.is_some() { SPK_STAGING_BYTES.min(self.reserved()) } else { self.reserved() };
+        let device = if r.vram.is_some() { SPK_STAGING_BYTES.min(reserved) } else { reserved };
         Some(self.plan.available_before? as i64 - r.machine.available as i64 - device as i64 - r.process.anonymous as i64)
     }
 
@@ -208,8 +205,7 @@ impl Ledger {
             return;
         }
         (self.worked, self.next_minute) = (worked, now + 60 * SECOND);
-        let tier = r.page.get(RAM_TIER_USED).unwrap_or(0.0);
-        self.trend.push(r.process.anonymous as f64 - tier, self.unexplained(r).map(|b| b as f64), worked);
+        self.trend.push(r.process.anonymous as f64, self.unexplained(r).map(|b| b as f64), worked);
     }
 
     pub fn leak(&self) -> Leak {
@@ -217,8 +213,8 @@ impl Ledger {
     }
 
     /// Whether the start left the machine less than a twentieth of its memory: the memory that was free, and what it took.
-    pub fn tight_start(&self, total: u64) -> Option<(u64, u64)> {
-        let needed = self.parts.total() + total / 20;
+    pub fn tight_start(&self, total: u64, page: &Page) -> Option<(u64, u64)> {
+        let needed = self.parts.total() + ram_tier(page) + total / 20;
         self.plan.available_before.map(|free| (free, needed)).filter(|(free, needed)| free < needed)
     }
 
@@ -242,14 +238,15 @@ impl Ledger {
             mappings: BTreeMap<&'a str, u64>,
         }
         let (slots, context) = (self.plan.slots, self.plan.limits.max_context);
+        let tier = memory.rows.iter().find(|r| r.id == "prefix_ram").map_or(0, |r| r.reserved_bytes);
         // What a new start would find: what is available now, and what this one would give back.
-        let free = memory.available_bytes + self.reserved();
-        let fits = |slots, context| self.plan.parts(slots, context).total() + memory.total_bytes / 20 <= free;
+        let free = memory.available_bytes + self.reserved(tier);
+        let fits = |slots, context| self.plan.parts(slots, context).total() + tier + memory.total_bytes / 20 <= free;
         let longest = self.plan.arch.spec().max_context / 1024;
         let page = Page {
             schema: SCHEMA,
             memory,
-            planned_bytes: self.parts.total(),
+            planned_bytes: self.parts.total() + tier,
             available_before_bytes: self.plan.available_before,
             one_more_slot_bytes: (self.parts.kv + self.parts.rings) / slots.max(1) as u64,
             fits: Fits { slots: (1..=64).rev().find(|&n| fits(n, context)), max_context: (1..=longest).rev().map(|k| k * 1024).find(|&c| fits(slots, c)) },
@@ -260,7 +257,15 @@ impl Ledger {
     }
 }
 
-const RAM_TIER_USED: &str = "sparkplug_ram_tier_used_bytes";
+/// What each tier of the prefix cache may hold, and what it holds.
+const RAM_TIER: [&str; 2] = ["sparkplug_ram_tier_budget_bytes", "sparkplug_ram_tier_used_bytes"];
+const SSD_TIER: [&str; 2] = ["sparkplug_ssd_prefix_cache_budget_bytes", "sparkplug_ssd_prefix_cache_live_bytes"];
+
+/// The budget of the RAM tier. The pool takes all of it at the start, where it has its slots: on a device it is in no figure of the
+/// process, and what the tier holds of it does not count as growth.
+fn ram_tier(page: &Page) -> u64 {
+    page.get(RAM_TIER[0]).unwrap_or(0.0) as u64
+}
 
 /// The memory of the process, as the leak rule sees it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -486,20 +491,19 @@ pub(crate) mod tests {
         assert_eq!(row("control"), (Place::Device, 39_188, Some(39_188)));
         assert_eq!((row("shim").1, row("staging")), (8_131_088, (Place::Host, 16_777_216, Some(16_777_216))));
         assert_eq!(row("host_anon"), (Place::Host, 0, Some(400 << 20)));
-        assert_eq!(row("prefix_ram"), (Place::Host, 8_000_000_000, Some(500_000_000)));
+        assert_eq!(row("prefix_ram"), (Place::Device, 8_000_000_000, Some(500_000_000)));
         assert_eq!(row("artifact_cache"), (Place::PageCache, 31_794_925_568, None));
         assert!(m.rows.iter().all(|r| r.id != "prefix_ssd"), "a tier without a budget is off");
         let device: u64 = m.rows.iter().filter(|r| r.place == Place::Device || r.id == "staging").map(|r| r.reserved_bytes).sum();
         assert_eq!(m.unexplained_bytes, Some((50i64 << 30) - device as i64 - (400 << 20)));
 
+        let needed = |flags: &Flags| doctor(stock().as_ref(), PAYLOAD_SPAN, flags).iter().sum::<u64>() + 8_000_000_000;
         let v: Value = serde_json::from_str(&l.json(&m, &[("Rss".into(), 5)])).unwrap();
+        assert_eq!(v["planned_bytes"], needed(&DEFAULTS));
         assert_eq!((&v["one_more_slot_bytes"], &v["mappings"]["Rss"], &v["schema"]), (&892_207_104u64.into(), &5.into(), &1.into()));
         assert_eq!(v["scratch"]["idx_scores"], 256 * 131_072);
         // 70 GiB are free, and a start would give the plan back: the search is the doctor's, on those figures.
-        let fits = |slots, max_context| {
-            let flags = Flags { slots, max_context, ..DEFAULTS };
-            doctor(stock().as_ref(), PAYLOAD_SPAN, &flags).iter().sum::<u64>() + (128 << 30) / 20 <= (70 << 30) + l.reserved()
-        };
+        let fits = |slots, max_context| needed(&Flags { slots, max_context, ..DEFAULTS }) + (128 << 30) / 20 <= (70 << 30) + l.reserved(8_000_000_000);
         let slots = v["fits"]["slots"].as_u64().unwrap() as u32;
         assert!(fits(slots, 131_072) && (slots == 64 || !fits(slots + 1, 131_072)) && slots > 8, "{slots}");
         assert_eq!(v["fits"]["max_context"], 131_072);
@@ -507,7 +511,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_rows_of_the_reference_backend_are_in_the_process() {
-        let page = Page::default();
+        let page = with_ram_tier(0);
         let l = ledger(MemoryPlan { on_device: false, available_before: Some(71 << 30), ..plan(stock(), PAYLOAD_SPAN, &DEFAULTS) });
         let m = l.memory(readings(&page));
         assert!(m.rows.iter().all(|r| r.place != Place::Device && r.id != "shim" && r.id != "staging"));
@@ -539,14 +543,37 @@ pub(crate) mod tests {
         assert_eq!((m.vram, m.unexplained_bytes), (vram, Some((1i64 << 30) - (16 << 20) - (400 << 20))));
     }
 
+    /// A page of `/metrics` with a RAM tier of 8 GB that holds so many bytes.
+    fn with_ram_tier(used: u64) -> Page {
+        let mut page = Page::default();
+        page.read(&format!("sparkplug_ram_tier_budget_bytes 8000000000\nsparkplug_ram_tier_used_bytes {used}\n"));
+        page
+    }
+
+    #[test]
+    fn a_ram_tier_that_fills_is_no_memory_that_grows() {
+        let mut l = ledger(stock_plan(8));
+        let without = l.memory(readings(&Page::default())).unexplained_bytes.unwrap();
+        for minute in 0..40 {
+            // It fills within a quarter of an hour, and is empty again at the end.
+            let page = with_ram_tier(if minute < 35 { 500_000_000 * minute.min(16) } else { 0 });
+            assert_eq!(l.memory(readings(&page)).unexplained_bytes, Some(without - 8_000_000_000), "it is taken before it is used");
+            l.second(minute * 60 * SECOND, &readings(&page), true);
+            assert_eq!(l.trend.per_hour().unwrap_or(0.0), 0.0);
+        }
+        assert_eq!(l.leak(), Leak { half_hour: Some((0.0, false)), since_first: Some(0.0), machine: None });
+    }
+
     #[test]
     fn a_start_with_little_memory_left_is_tight() {
         let start = |before: u64| ledger(MemoryPlan { available_before: Some(before), ..plan(stock(), PAYLOAD_SPAN, &DEFAULTS) });
         let total = 128u64 << 30;
         let needed = doctor(stock().as_ref(), PAYLOAD_SPAN, &DEFAULTS).iter().sum::<u64>() + total / 20;
-        assert_eq!(start(needed).tight_start(total), None);
-        assert_eq!(start(needed - 1).tight_start(total), Some((needed - 1, needed)));
-        assert_eq!(ledger(plan(stock(), PAYLOAD_SPAN, &DEFAULTS)).tight_start(total), None, "nobody looked");
+        let none = Page::default();
+        assert_eq!(start(needed).tight_start(total, &none), None);
+        assert_eq!(start(needed - 1).tight_start(total, &none), Some((needed - 1, needed)));
+        assert_eq!(start(needed).tight_start(total, &with_ram_tier(0)), Some((needed, needed + 8_000_000_000)));
+        assert_eq!(ledger(plan(stock(), PAYLOAD_SPAN, &DEFAULTS)).tight_start(total, &none), None, "nobody looked");
     }
 
     /// Minutes of `at(minute)` MiB, all with requests.

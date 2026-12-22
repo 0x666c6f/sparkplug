@@ -378,7 +378,7 @@ impl Sampler {
             machine: Some(self.sensed.machine),
             leak: self.ledger.leak(),
             gpu: self.sensed.sensors.as_ref().map(|s| &s.gpu),
-            tight_start: self.ledger.tight_start(self.sensed.machine.total),
+            tight_start: self.ledger.tight_start(self.sensed.machine.total, &self.page),
             totals,
             damaged: self.weights.integrity.mismatches as f64,
             verdicts: &self.sensed.verdicts,
