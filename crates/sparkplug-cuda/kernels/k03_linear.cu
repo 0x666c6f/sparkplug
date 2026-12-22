@@ -332,7 +332,6 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
 
 /* ---- decode of a window over INT4: the rows of the sampled token and its drafts ------------------ */
 
-constexpr uint32_t kU4RowsWarps = 24;      /* per block, at most; one block per SM */
 constexpr uint32_t kU4RowsBlocks = 48;
 constexpr uint32_t kU4RowsAhead = 200;     /* code lines a warp requests into L2 before the PDL wait */
 constexpr uint32_t kU4MaxRows = 4;         /* 1 + K */
@@ -940,8 +939,6 @@ SpkStatus launch_u4(SpkRt* rt, LinP p) {
   return spk_launched(rt, "K03 linear_decode_u4");
 }
 
-uint32_t u4_rows_smem(uint32_t groups, uint32_t rows, uint32_t warps) { return 4u * (((rows + 1u) / 2u) * groups * 64u + rows * groups * 6u + warps * (64u + 16u * rows)); }
-
 template <int R>
 SpkStatus launch_u4_rows(SpkRt* rt, LinP p) {
   static bool allowed = false;
@@ -966,7 +963,9 @@ SpkStatus launch_u4_rows(SpkRt* rt, LinP p) {
 }
 
 /* A decode window over a matrix whose single row takes the 4-bit path: the same arithmetic for
- * every row, as many rows per launch as the staging holds (all of them at the model's shapes). */
+ * every row, as many rows per launch as the staging holds. A step program whose window it does not
+ * hold is with the batch kernels before it comes here (spk_linear_batch_takes: the drafter's
+ * `eagle`, 192 groups, at three rows). */
 SpkStatus launch_u4_window(SpkRt* rt, const LinP& p) {
   const uint32_t groups = p.k / 32u, rows = p.m;
   const uint64_t ybytes = p.epilogue == SPK_EPI_F32 ? 4 : 2;
