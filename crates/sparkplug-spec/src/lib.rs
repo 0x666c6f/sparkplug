@@ -36,6 +36,7 @@
 //! `tests/no_alloc.rs` runs each per-step entry point under a counting allocator.
 #![forbid(unsafe_code)]
 
+pub mod automaton;
 pub mod coroute;
 pub mod drafter;
 #[cfg(feature = "engine")]
@@ -51,6 +52,7 @@ pub mod verify;
 
 mod frontier;
 
+pub use automaton::SuffixAutomaton;
 pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 pub use drafter::{DraftPolicy, LookupDrafter};
 pub use hybrid::{HybridConfig, HybridDrafter, MtpBeside, StepCosts};
