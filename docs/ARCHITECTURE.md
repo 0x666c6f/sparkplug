@@ -313,7 +313,7 @@ pub trait StatePool: Send {
     /// Stores the GDP state currently in ring entry `ring_entry` as the checkpoint at grid position `at`.
     fn store_checkpoint(&mut self, lease: &mut SlotLease, at: Position, kind: CheckpointKind,
                         ring_entry: u8, sink: &mut dyn Backend) -> Result<(), StateError>;
-    /// Ends the lease. `Outcome::Faulted` evicts the slot.
+    /// Ends the lease. `Outcome::Faulted` evicts the slot, and whatever was copied out of it (§9.4).
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
     /// One bounded unit of the work the pool keeps for idle time (ADR-008); by default there is none.
     /// Returns how long the engine may wait for a request before it calls again, `None` if nothing is left.
@@ -791,8 +791,9 @@ Rules:
 `/healthz` is 200 only in `Ready` and `Busy`. `Failed` is terminal: the process exits non-zero after
 flushing error responses; there is no in-process recovery from a CUDA fault.
 
-A *fault* is a device error, a numeric fault (§9.4) or a panic on the engine thread; the engine does not
-tell them apart. The thread has one way out for all of them: it moves the engine to `Failed`, which no
+A *fault* of the engine is a device error, a panic on the engine thread, or numeric faults that keep coming; a
+single numeric fault ends the request whose it is, and the engine goes on (§9.4). The thread has one way out
+for all of the engine's: it moves the engine to `Failed`, which no
 later transition replaces (a drain included), closes the queue, and gives every request — active,
 waiting, or halfway through its admission — its `Failed` event. A thread that ended in any other way
 without being asked to leaves the engine `Failed` too, so `/healthz` never reports an engine nobody runs.
@@ -1113,7 +1114,7 @@ loop {
     backend.run_graph(graph)?;                 // cudaGraphLaunch
     backend.sync()?;                           // cudaStreamSynchronize
     let out = ctl.read_out();                  // unified memory: a plain read
-    if out.flags & NUMERIC_FAULT != 0 { return fault(); }
+    if out.flags & NUMERIC_FAULT != 0 { return fail_this_request(); }      // §9.4: the others go on
     if out.flags & SCREEN_OVERFLOW != 0 { redo_head_full(&mut out)?; }      // rare; counted
     pool.commit(&mut lease, &out.emit_ids[..out.n_emit], out.context_len);
     maybe_store_checkpoint(&out)?;             // §8.2, when a grid position was crossed and accepted
@@ -1149,11 +1150,38 @@ keep — the definition under which the restriction is exact bit for bit
 
 ### 9.4 Faults
 
-Any non-zero `SpkStatus`, or `NUMERIC_FAULT` (a kernel saw a non-finite value in logits or state), fails
-every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`
-(§7.1). The head a prefill ends with raises it as a step's does, so no request — the one-token warm-up of
-`serve --warmup` among them — is given a token sampled from logits that are not numbers. A
-failed capture (`SPK_E_CAPTURE`) for a non-default graph degrades that shape to eager mode and logs a
+**A device fault is the engine's.** Any non-zero `SpkStatus` fails every active request with
+`EngineError::Device`, evicts their slots, and moves the engine to `Failed` (§7.1). Such an error names no
+entry, and what it leaves in the memory of the device is anybody's guess.
+
+**A numeric fault is its request's.** A kernel that sees a non-finite value in logits or state raises
+`NUMERIC_FAULT` in the control block of the entry it belongs to. The entries of a program share neither rows
+nor state, so what it computed for the others is what they would have had without this one. The engine ends the
+request with `EngineError::Numeric` and goes on:
+
+- **Nothing of the window is said or kept.** No request — the one-token warm-up of `serve --warmup` among
+  them — is given a token sampled from logits that are not numbers. A prefill pass has no head: what went wrong
+  there shows in the request's first step, before its first token. The flag stays up when another program runs
+  over the same window (the full head after a screen, the drafts made behind a step), and the host raises it
+  too, for logits that it reads to sample from them, to audit the screen or to make up for it.
+- **Nothing of the slot is used again.** It is released as `Faulted`: history, KV rows, state ring and
+  checkpoints go. Nobody knows in which row it began, so whatever was copied out of the slot while the request
+  ran goes too: the slots that began with a copy of its rows, and the RAM tier, whole, if any of them got there.
+  A request that runs on such a copy keeps its slot, because its own logits say whether it is sound. But nobody
+  else resumes from it, it is cleared when that request ends, and it is never written to the SSD. What the
+  faulted request had resumed from itself stays where it is.
+- **The known answers are asked for at once.** The engine cannot know whether it was the prompt or the device.
+  `Engine::numeric_faults` tells of every such end, and `serve` then makes a self-check with all its prompts
+  together, beside the requests that go on (`Guard::check_after_faults`). One wrong answer, or one that ends in a
+  numeric fault itself, ends the server with exit code 9. A server that drains does this before it stops its
+  engine. Without known answers (`--self-check`) only the next rule holds.
+- **Faults that keep coming are the engine's.** Three are forgiven within 5 minutes. With the fourth the engine is
+  `Failed`, as after a device fault, whatever the self-checks said: they do not see a fault that spares their
+  prompts. What goes wrong once can hit several requests, all that run or all that have read the same document;
+  so a fault counts only if its request was admitted after the last one that counted. The limit lets a client
+  try a bad prompt again, which most do twice by themselves, and is the time in which systemd counts restarts.
+
+**A failed capture** (`SPK_E_CAPTURE`) for a non-default graph degrades that shape to eager mode and logs a
 warning. As built (§9.3), the default graph is no exception: starting does not depend on a capture, no
 warning is logged, and there is no `--allow-eager`.
 

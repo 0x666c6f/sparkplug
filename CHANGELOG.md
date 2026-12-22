@@ -68,6 +68,10 @@ All notable changes to this project are documented in this file. The format is b
   the one for one question at a time.
 - A stop has 20 s to save conversations to the SSD (`--ssd-cache`), not 10 s: a drive that others keep busy needs them.
 - `sparkplug doctor` warns when so little of the drive is free that the SSD prefix cache would save nothing.
+- A request whose logits are not numbers ends alone, with 500 `numeric_fault`, and the others go on. It used to end them
+  all, and the server with them. The server asks for its known answers at once (`--self-check`), and still exits with
+  code 9 if one of them is wrong, or with the fourth such request within five minutes. `/metrics` counts them in
+  `numeric_faults_total`.
 
 ### Fixed
 

@@ -13,6 +13,8 @@ pub struct EngineStats {
     pub completed: u64,
     pub cancelled: u64,
     pub failed: u64,
+    /// Of these, the requests whose logits were not numbers: each ended by itself ([`EngineError::Numeric`](crate::error::EngineError::Numeric)).
+    pub numeric_faults: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     pub generated_tokens: u64,

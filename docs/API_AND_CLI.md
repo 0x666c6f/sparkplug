@@ -64,7 +64,7 @@ warmup = true
 | 6 | I/O error |
 | 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
 | 8 | verification failed (`convert --verify`), or a gate failed or was not established (`bench --gate`) |
-| 9 | device fault during serving: a device error, a non-finite logit or a crash of the engine, while answering requests, while draining, or in the `--warmup` step; an engine that hangs (`--stall-timeout`); a wrong answer in a self-check (`--self-check`) |
+| 9 | device fault during serving: a device error, a crash of the engine or non-finite logits that keep coming (the fourth request within 5 minutes, [ARCHITECTURE.md](ARCHITECTURE.md) §9.4), while answering requests or while draining; any fault in the `--warmup` step; an engine that hangs (`--stall-timeout`); a wrong answer in a self-check (`--self-check`). Also `run` and `bench` whose request had non-finite logits |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
 The first SIGINT or SIGTERM starts a graceful drain; the second exits immediately. While `serve` drains,
@@ -138,8 +138,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
 | `--warmup` | off | run one decode step before reporting ready, so that the first request does not pay for what the device loads lazily; the systemd unit sets it |
-| `--self-check auto\|off\|FILE` | `auto` | prompts with known answers. The engine is asked for them before the server is ready, at every `POST /selfcheck` (§6.13) and at intervals; a wrong answer is logged with the name of its prompt and ends the server with exit code 9. `auto` takes the file beside the artifact that has its name and ends in `.selfcheck.json`, if there is one for this artifact and these router flags. A `FILE` that is not for them exits 2 |
-| `--self-check-interval SECS` | `3600` | seconds between two self-checks of a running server; 0 leaves the ones at the start and on request |
+| `--self-check auto\|off\|FILE` | `auto` | prompts with known answers. The engine is asked for them before the server is ready, at every `POST /selfcheck` (§6.13), at intervals, and at once when a request has ended with `numeric_fault` (§6.9); a wrong answer is logged with the name of its prompt and ends the server with exit code 9. `auto` takes the file beside the artifact that has its name and ends in `.selfcheck.json`, if there is one for this artifact and these router flags. A `FILE` that is not for them exits 2 |
+| `--self-check-interval SECS` | `3600` | seconds between two self-checks of a running server; 0 leaves the ones at the start, on request and after a numeric fault |
 | `--self-check-record` | off | do not serve: verify the checksums of all weights, ask the engine for the answers, write them to the file of `--self-check` and exit. For a machine whose answers are known to be right. A file that is there keeps its prompts and gets new answers |
 | `--stall-timeout SECS` | `120`; `0` on the reference backend | an engine that has work and gets nowhere for this long hangs: the open requests get 500 `device_fault`, and the exit code is 9; 0 waits for ever |
 | `--precapture default\|all\|none` | `default` | which step graphs to capture at start. As built (M2): `default` and `all` capture the program of a step shape as a CUDA graph the first time the shape runs and replay it afterwards; `none` launches every step kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3). Also `SPARKPLUG_PRECAPTURE`, and on `run` and `bench` |
@@ -870,7 +870,8 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `ram_tier_saved_total`, `ram_tier_evicted_total`, `ram_tier_refused_total` | counter | | restore points it took over from slots, gave up, and did not take over |
 | `ssd_prefix_cache_*` | both | | with `--ssd-cache`: what is on the drive, what was read and written, and what went wrong; every series is in [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md), "Telemetry" |
 | `tool_call_invalid_json_total` | counter | | |
-| `device_errors_total` | counter | | |
+| `device_errors_total` | counter | | requests ended by a device or numeric fault |
+| `numeric_faults_total` | counter | | of these, the ones that got 500 `numeric_fault` |
 | `panics_total` | counter | `where` (`engine`, `http`, `background`) | |
 
 Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `decode_step_by_shape`, `batch_step`,
@@ -911,7 +912,8 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 | 429 | `rate_limit_error` | `queue_full` | FIFO queue full; `Retry-After: 1` |
 | 429 | `rate_limit_error` | `memory_full` | the machine has no memory for the request's KV rows, state ring and checkpoints (`--memory-reserve`, reference backend only); `Retry-After: 5` |
 | 500 | `server_error` | `internal_error` | bug |
-| 500 | `server_error` | `device_fault` | CUDA or numeric fault, or an engine that hangs; the server then exits with code 9 |
+| 500 | `server_error` | `numeric_fault` | the logits of this request were not numbers. It ends alone: the server goes on, and checks its known answers at once (`--self-check`). The fourth within 5 minutes ends the server like a `device_fault` |
+| 500 | `server_error` | `device_fault` | CUDA fault, or an engine that hangs, fails or gives wrong answers; the server then exits with code 9 |
 | 500 | `server_error` | `self_check_failed` | `POST /selfcheck` found a wrong answer; the server then exits with code 9 |
 | 503 | `server_error` | `not_ready` / `shutting_down` | engine `Starting` / `Draining` |
 | 503 | `server_error` | `queue_timeout` | the request waited longer for a slot than `--queue-timeout` allows |
