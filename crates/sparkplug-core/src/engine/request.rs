@@ -92,7 +92,8 @@ pub enum Event {
     },
     /// One per step.
     Tokens {
-        ids: SmallVec<[TokenId; 4]>,
+        /// Up to the 8 rows of a window, inline.
+        ids: SmallVec<[TokenId; 8]>,
         logprobs: Option<Vec<TokenLogprobs>>,
     },
     Finished {

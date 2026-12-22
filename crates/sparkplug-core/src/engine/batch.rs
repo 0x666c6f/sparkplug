@@ -58,6 +58,8 @@ pub struct StepEntry {
     pub drafts: u8,
     /// Tokens the request may still emit, at least 1.
     pub left: u32,
+    /// When the slot had its last step: the number of its program.
+    pub stepped: u64,
 }
 
 /// One step program: its entries, in admission order, and its shape.
@@ -111,18 +113,30 @@ fn bounded(n: u32) -> u8 {
     n.min(u8::MAX as u32) as u8
 }
 
-/// The programs of one tick: the decoding slots grouped by class in admission order, at most
-/// `max_entries` to a program. Programs over more than `full` slots make one draft for each.
+/// The programs of one round: the decoding slots grouped by class, at most `max_entries` to a
+/// program, and each slot in one of them. Programs over more than `full` slots make one draft for
+/// each.
+///
+/// The slots that have waited longest are in the first program. By that order the programs keep
+/// their slots from round to round, those of one that has lost a slot move up, and a new stream
+/// comes last — so a slot never waits for more programs than there are others, whoever comes or
+/// goes in between.
 pub fn plan_steps(decoding: &[StepEntry], max_entries: usize, full: usize) -> SmallVec<[BatchPlan; 2]> {
-    type Group<'a> = SmallVec<[&'a StepEntry; 8]>;
-    let mut groups: SmallVec<[(StepClass, Group<'_>); 2]> = SmallVec::new();
-    for e in decoding {
-        match groups.iter_mut().find(|(class, g)| *class == e.class && g.len() < max_entries.max(1)) {
-            Some((_, g)) => g.push(e),
-            None => groups.push((e.class, SmallVec::from_slice(&[e]))),
+    let mut waited: SmallVec<[usize; 16]> = (0..decoding.len()).collect();
+    waited.sort_by_key(|&i| decoding[i].stepped);
+    let mut groups: SmallVec<[(StepClass, SmallVec<[usize; 8]>); 2]> = SmallVec::new();
+    for i in waited {
+        let class = decoding[i].class;
+        match groups.iter_mut().find(|(c, g)| *c == class && g.len() < max_entries.max(1)) {
+            Some((_, g)) => g.push(i),
+            None => groups.push((class, SmallVec::from_slice(&[i]))),
         }
     }
-    groups.iter().map(|(class, g)| BatchPlan::of(*class, g, full)).collect()
+    let plan = |(class, mut g): (StepClass, SmallVec<[usize; 8]>)| {
+        g.sort_unstable();
+        BatchPlan::of(class, &g.iter().map(|&i| &decoding[i]).collect::<SmallVec<[_; 8]>>(), full)
+    };
+    groups.into_iter().map(plan).collect()
 }
 
 #[cfg(test)]
@@ -132,7 +146,7 @@ mod tests {
     const SCREENED: StepClass = StepClass { host: false, screened: true, speculates: true, room: true };
 
     fn entry(id: u64, k: u8, drafts: u8, left: u32) -> StepEntry {
-        StepEntry { id: RequestId(id), class: SCREENED, k, drafts, left }
+        StepEntry { id: RequestId(id), class: SCREENED, k, drafts, left, stepped: 0 }
     }
 
     #[test]
@@ -182,6 +196,23 @@ mod tests {
         // Slots that cannot share a program are counted program by program.
         let e: Vec<StepEntry> = (0..6).map(|i| entry(i, 2, 2, 50)).collect();
         assert_eq!(plan_steps(&e, 3, 3).iter().map(|p| p.drafter).collect::<Vec<_>>(), [Drafter::Draft(2); 2]);
+    }
+
+    #[test]
+    fn the_slot_that_has_waited_longest_is_in_the_first_program() {
+        let host = StepClass { host: true, screened: false, ..SCREENED };
+        let e = |id, class, stepped| StepEntry { class, stepped, ..entry(id, 0, 0, 50) };
+        let order = |entries: &[StepEntry], max| -> Vec<Vec<u64>> { plan_steps(entries, max, 8).iter().map(|p| p.ids.iter().map(|i| i.0).collect()).collect() };
+        // Request 1 was in the first program of the last round, and 2 and 3 in the second. With
+        // request 0 gone, 2 is the first in admission order.
+        assert_eq!(order(&[e(2, host, 7), e(3, host, 7), e(1, SCREENED, 6)], 8), [vec![1], vec![2, 3]]);
+        // Sixteen slots in programs of eight; the first one of them ends.
+        let all: Vec<StepEntry> = (0..16).map(|i| e(i, SCREENED, 1 + i / 8)).collect();
+        assert_eq!(order(&all, 8), [(0..8).collect::<Vec<_>>(), (8..16).collect()]);
+        assert_eq!(order(&all[1..], 8), [(1..9).collect::<Vec<_>>(), (9..16).collect()]);
+        // One that starts now goes last, though it came before most of the others.
+        let late = [&[e(0, SCREENED, 1), e(20, SCREENED, 3)], &all[1..10]].concat();
+        assert_eq!(order(&late, 8), [(0..8).collect::<Vec<_>>(), vec![20, 8, 9]]);
     }
 
     #[test]

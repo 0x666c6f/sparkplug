@@ -316,10 +316,11 @@ fn b10_a_cancelled_entry_leaves_the_batch() {
     }
 }
 
-/// B-11: a tick runs one prefill pass, for the prompt that has had the fewest: a decoding slot
-/// takes a step between any two passes, and a short prompt behind a long one waits for one pass.
+/// B-11: a round runs one long prefill pass, by turns for the first prompt in line and for the
+/// shortest: a decoding slot takes a step between any two passes, and a short prompt behind a long
+/// one waits for one pass at most.
 #[test]
-fn b11_a_tick_runs_one_prefill_pass_between_two_steps() {
+fn b11_a_round_runs_one_long_prefill_pass_between_two_steps() {
     let on = Arc::new(AtomicBool::new(true));
     // The rows of each prefill pass, 0 for a step program.
     let log = Arc::new(Mutex::new(vec![]));
@@ -341,10 +342,10 @@ fn b11_a_tick_runs_one_prefill_pass_between_two_steps() {
     let want = alone(&requests);
     assert_eq!(side_by_side(&r, &on, &requests), want);
     let log = log.lock().unwrap();
-    // The short prompt, queued behind the long one, has its pass after the long one's first.
+    // The first request was read as the first in line; the shortest is next, then by turns.
     let (first, short) = (prompts[0].len() as u32 - 1, prompts[2].len() as u32 - 1);
     let passes: Vec<u32> = log.iter().copied().filter(|&rows| rows > 0).collect();
-    assert_eq!(passes, [first, 64, short, 64, 64, 64, 64, 64, 15]);
+    assert_eq!(passes, [first, short, 64, 64, 64, 64, 64, 64, 15]);
     assert!(!log.windows(2).any(|w| w[0] > 0 && w[1] > 0), "two passes without a step between them: {log:?}");
 }
 
@@ -390,11 +391,13 @@ fn b13_a_large_batch_makes_one_draft_a_slot() {
         let on = Arc::new(AtomicBool::new(true));
         let r = rig_with(RigOptions { slots: 5, default_k: 2, full_k_batch, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
         assert_eq!(side_by_side(&r, &on, &requests), want, "full_k_batch = {full_k_batch}");
-        // A step of five entries verifies what one of four or five drafted.
+        // The short prompts are read in one round, so a program of one is followed by one of five,
+        // which verifies what that one drafted, and then what five drafted.
         let mut spans = vec![];
         r.engine.telemetry().ring.read_from(&mut 0, &mut spans);
         let five: Vec<u64> = spans.iter().filter(|s| s.kind == SpanKind::BatchStep && s.args[1] == 5).map(|s| s.args[2]).collect();
-        assert_eq!(five.iter().max(), Some(&most), "full_k_batch = {full_k_batch}: {five:?}");
+        assert!(five.len() > 5, "full_k_batch = {full_k_batch}: {five:?}");
+        assert_eq!(five[1..].iter().max(), Some(&most), "full_k_batch = {full_k_batch}: {five:?}");
     }
 }
 

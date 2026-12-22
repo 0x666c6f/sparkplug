@@ -11,6 +11,7 @@ use sparkplug_core::engine::{
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
+use sparkplug_core::weights::{TensorRole, WeightStore};
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
 use sparkplug_format::{MemStore, Tekken};
 use sparkplug_models::arch_from_store;
@@ -29,7 +30,13 @@ pub fn artifact(recipe: RecipeId) -> &'static [u8] {
 
 pub struct RigOptions {
     pub recipe: RecipeId,
+    /// Not-a-number in the artifact's final norm: no pass computes a finite logit.
+    pub nan_norm: bool,
     pub max_prefill_rows: u32,
+    /// `EngineConfig::interleaved_prefill_rows`; `None` keeps the default.
+    pub interleaved_prefill_rows: Option<u32>,
+    /// `EngineConfig::queue_capacity`.
+    pub queue_capacity: usize,
     pub slots: u32,
     /// `EngineConfig::max_concurrency`; `None` keeps the default (8, clamped to `slots`).
     pub max_concurrency: Option<u32>,
@@ -67,7 +74,10 @@ impl Default for RigOptions {
     fn default() -> Self {
         RigOptions {
             recipe: RecipeId::W25_INT4_MXFP8,
+            nan_norm: false,
             max_prefill_rows: 8_192,
+            interleaved_prefill_rows: None,
+            queue_capacity: 8,
             slots: 1,
             max_concurrency: None,
             telemetry: true,
@@ -91,7 +101,27 @@ impl Default for RigOptions {
     }
 }
 
+/// Opens the gate again and again when a test fails while the engine is paused at it. The test
+/// drops its rig then, and that waits for the engine thread.
+struct OpenOnPanic(Gate);
+
+impl Drop for OpenOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let gate = self.0.clone();
+            std::thread::spawn(move || {
+                for _ in 0..60_000 {
+                    gate.release();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+        }
+    }
+}
+
 pub struct Rig {
+    /// Dropped before the engine.
+    _opens: OpenOnPanic,
     pub engine: Engine,
     pub backend: SharedBackend,
     pub pool: SharedPool<HostStatePool>,
@@ -105,7 +135,12 @@ pub fn rig() -> Rig {
 }
 
 pub fn rig_with(o: RigOptions) -> Rig {
-    let store = Arc::new(MemStore::from_bytes(artifact(o.recipe)).unwrap());
+    let mut bytes = std::borrow::Cow::Borrowed(artifact(o.recipe));
+    if o.nan_norm {
+        let at = MemStore::from_bytes(&bytes).unwrap().tensor(TensorRole::FinalNorm, None).unwrap().desc.offset as usize;
+        bytes.to_mut()[at..at + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+    }
+    let store = Arc::new(MemStore::from_bytes(&bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
     let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
     let geom = arch.state_geometry();
@@ -133,7 +168,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
     let mut cfg = EngineConfig {
         max_context: o.max_context,
         max_prefill_rows: o.max_prefill_rows,
-        queue_capacity: 8,
+        queue_capacity: o.queue_capacity,
         default_k: o.default_k,
         head: o.head,
         precapture: o.precapture,
@@ -145,10 +180,13 @@ pub fn rig_with(o: RigOptions) -> Rig {
     if let Some(c) = o.max_concurrency {
         cfg.max_concurrency = c;
     }
+    if let Some(rows) = o.interleaved_prefill_rows {
+        cfg.interleaved_prefill_rows = rows;
+    }
     cfg.telemetry.enabled = o.telemetry;
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool.clone()) };
     let engine = Engine::open(cfg, parts).unwrap();
-    Rig { engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes }
+    Rig { _opens: OpenOnPanic(gate.clone()), engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes }
 }
 
 impl Rig {

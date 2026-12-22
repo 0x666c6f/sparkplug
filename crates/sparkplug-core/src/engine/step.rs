@@ -1,10 +1,13 @@
-//! The engine thread: admission, restore, prefill, the step loop and finalisation
-//! (ARCHITECTURE.md §7.2, §9.2), for up to `min(max_concurrency, slots)` active requests.
+//! The engine thread: its rounds, the step loop and finalisation (ARCHITECTURE.md §7.2, §9.2), for
+//! up to `min(max_concurrency, slots)` active requests. (`admit` has the way from the queue to the
+//! first step.)
 //!
-//! Each engine tick runs one prefill pass, for the prefilling request that has had the fewest, and
-//! then one decode step of every decoding request: continuous batching with chunked prefill
-//! interleaved with decode (ADR-003 revised). The decoding slots run in as few step programs as
-//! their needs allow ([`plan_steps`]), each a program over up to `step_batch` entries: the windows
+//! A round is one prefill pass, for a prompt that is not read yet, or a few short ones, and then one
+//! step of every request that decodes: continuous batching with chunked prefill interleaved with
+//! decode (ADR-003 revised). So every stream has as many steps as any other, however many programs a
+//! round takes, and waits for no more than one pass between two of them. The decoding slots run in
+//! as few step programs as their needs allow ([`plan_steps`]), each a program over up to
+//! `step_batch` entries — sixteen streams take two of eight: the windows
 //! of all its slots go through the weights together, and every slot's state is reached through its
 //! own step control block and slot record, entry by entry behind the control addresses. A block is
 //! written only when the host changed it or another request was there, so a stable set of slots
@@ -18,6 +21,7 @@
 //! other rows' KV rows and ring entries are beyond both. K is the request's, bounded by the drafts
 //! at hand, by the tokens left to generate and by the room left in the slot.
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -25,152 +29,132 @@ use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
 
+use super::admit::Wait;
 use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry};
 use super::fifo::{Next, Queued};
 use super::host::{numeric_fault, HostHead};
-use super::prefill::passes_with;
+use super::prefill::Turns;
 use super::*;
-use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PrefillRows, ProgramOutputs, ScratchMap, StepPart, StepShape};
+use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, ProgramOutputs, ScratchMap, StepPart, StepShape};
 use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
-use crate::sampler::{verify_commit, GraphSampler, HostSampler, Sampler, SamplerSite};
+use crate::sampler::{verify_commit, Sampler, SamplerSite};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
     mtp_observe, CacheOutcome, ChunkRecord, HeadFallback, Mode, Quantiles, RequestRecord, SpanKind, StateGauges, StepShapeWord, MTP_POSITIONS,
 };
 use crate::weights::{Residency, WeightStore};
 
-struct Runner {
-    cfg: EngineConfig,
-    backend: Box<dyn Backend>,
-    pool: Box<dyn StatePool>,
-    bound: Box<dyn BoundArch>,
-    control: ControlAddrs,
-    outputs: ProgramOutputs,
-    vocab: usize,
+pub(super) struct Runner {
+    pub(super) cfg: EngineConfig,
+    pub(super) backend: Box<dyn Backend>,
+    pub(super) pool: Box<dyn StatePool>,
+    pub(super) bound: Box<dyn BoundArch>,
+    pub(super) control: ControlAddrs,
+    pub(super) outputs: ProgramOutputs,
+    pub(super) vocab: usize,
     /// The logits the host samples from.
-    head: HostHead,
-    eos: TokenId,
-    ring_entries: u32,
-    capacity: Position,
-    /// Requests active at once: `min(max_concurrency, slots)`.
-    cap: usize,
-    lossy: bool,
+    pub(super) head: HostHead,
+    pub(super) eos: TokenId,
+    pub(super) ring_entries: u32,
+    pub(super) capacity: Position,
+    /// Whose prompt the next prefill pass reads.
+    pub(super) turns: Turns,
+    /// For each slot, the token after the last one of its history: what the drafter's last KV row
+    /// there was made with.
+    pub(super) next_token: Vec<Option<TokenId>>,
+    pub(super) lossy: bool,
     /// KV arena bytes per committed position (all layers, rows + keys).
-    kv_per_pos: u64,
+    pub(super) kv_per_pos: u64,
     /// The most entries of a step program: `EngineConfig::step_batch`, within what the backend
     /// runs and what can be active.
-    step_batch: usize,
+    pub(super) step_batch: usize,
     /// `EngineConfig::full_k_batch`.
-    full_k: usize,
+    pub(super) full_k: usize,
+    /// Step programs run so far.
+    pub(super) programs: u64,
     /// The requests whose step control blocks and slot records are in control memory, by entry.
-    residents: Vec<Option<RequestId>>,
+    pub(super) residents: Vec<Option<RequestId>>,
     /// `DeviceCaps::in_graph_stochastic` of the backend.
-    stochastic_in_graph: bool,
+    pub(super) stochastic_in_graph: bool,
     /// The largest K a step runs with: the architecture's, or 0 on a backend whose kernels do
     /// not run the drafter's program (`DeviceCaps::mtp_drafter`).
-    k_max: u8,
+    pub(super) k_max: u8,
     /// The Q2 screen serves the steps of eligible requests.
-    screen: bool,
+    pub(super) screen: bool,
     /// Screened steps since the last audited one.
-    since_audit: u32,
+    pub(super) since_audit: u32,
     /// The step programs captured as graphs, by shape; `None` for a shape the backend could not
     /// capture, which runs launch by launch.
-    graphs: HashMap<StepShape, Option<GraphId>>,
+    pub(super) graphs: HashMap<StepShape, Option<GraphId>>,
     // Keeps adopted weight memory alive for as long as the backend may read it.
-    _weights: Arc<dyn WeightStore>,
+    pub(super) _weights: Arc<dyn WeightStore>,
 }
 
-pub(crate) fn engine_thread(cfg: EngineConfig, parts: EngineParts, sh: Arc<Shared>, ready: Sender<Result<(), EngineError>>) {
-    let mut runner = match Runner::start(cfg, parts) {
-        Ok(r) => r,
-        Err(e) => {
-            sh.set_health(Health::Failed);
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
-    sh.set_health(Health::Ready);
-    let _ = ready.send(Ok(()));
-    runner.publish_state(&sh);
-    let mut active: Vec<Active> = Vec::new();
-    let mut closed = false;
-    loop {
-        if active.is_empty() && sh.health() == Health::Busy {
-            sh.set_health(Health::Ready);
-        }
-        // Admission, in arrival order, while a slot is free. Blocks only when nothing is active.
-        let mut fatal = None;
-        while !closed && active.len() < runner.cap {
-            // Idle is Ready before the engine waits for work — also when the request just taken
-            // ended inside its admission (a client gone before its slot was leased).
-            if active.is_empty() && sh.health() == Health::Busy {
-                sh.set_health(Health::Ready);
-            }
-            let next = if active.is_empty() { Some(sh.fifo.pop()) } else { sh.fifo.try_pop() };
-            let q = match next {
-                None => break,
-                Some(Next::Stop) => {
-                    closed = true;
-                    break;
-                }
-                Some(Next::Request(q)) => *q,
-            };
-            if q.cancelled() {
-                finish_unrun(&sh, q, FinishReason::Cancelled);
-                continue;
-            }
-            if sh.health() == Health::Ready {
-                sh.set_health(Health::Busy);
-            }
-            let (a, r) = runner.admit(&sh, q);
-            match r {
-                Ok(()) => active.push(a),
-                Err(stop) => {
-                    if let Err(e) = runner.finalize(&sh, a, Err(stop)) {
-                        fatal = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
-        if fatal.is_none() {
-            if active.is_empty() {
-                if closed {
-                    break;
-                }
-                continue;
-            }
-            fatal = runner.tick(&sh, &mut active).err();
-        }
-        if let Some(e) = fatal {
-            sh.set_health(Health::Failed);
-            for a in active.drain(..) {
-                let _ = runner.finalize(&sh, a, Err(Stop::Fatal(e.clone())));
-            }
-            for q in sh.fifo.close() {
-                fail_unrun(&sh, q, e.clone());
-            }
-            break;
+/// On the engine thread's stack from its first statement to its last. However the thread ends, an
+/// engine nobody stopped does not go on looking alive.
+pub(super) struct Ended(pub Arc<Shared>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if std::thread::panicking() || !self.0.stopping.load(Ordering::SeqCst) {
+            self.0.fail(&EngineError::Device("the engine thread ended".into()));
         }
     }
 }
 
+pub(crate) fn engine_thread(cfg: EngineConfig, parts: EngineParts, sh: Arc<Shared>, ready: Sender<Result<(), EngineError>>) {
+    let _ended = Ended(sh.clone());
+    let mut runner = match Runner::start(cfg, parts, sh.fifo.slots) {
+        Ok(r) => r,
+        Err(e) => {
+            sh.fail(&e);
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    runner.publish_state(&sh);
+    sh.set_health(Health::Ready);
+    let _ = ready.send(Ok(()));
+    let mut active: Vec<Active> = Vec::new();
+    // A panic is a fault like a device error: it ends the engine, and nobody is left waiting. The
+    // panic hook has printed what and where; clients learn only that it happened.
+    let served = catch_unwind(AssertUnwindSafe(|| runner.serve(&sh, &mut active)));
+    let fault = match served {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e,
+        Err(_) => EngineError::Device("the engine thread panicked".into()),
+    };
+    sh.fail(&fault);
+    for a in &active {
+        runner.fail(&sh, a, &fault);
+    }
+    // Everyone has their last event. Now the pool forgets what the faulted requests left in their
+    // slots — last, because the pool may be what panicked.
+    for a in active {
+        if let Some(lease) = a.lease {
+            runner.pool.release(lease, Outcome::Faulted);
+        }
+    }
+    runner.publish_state(&sh);
+}
+
 /// Finishes a request that never ran (queued at shutdown).
 pub(crate) fn finish_unrun(sh: &Shared, q: Queued, reason: FinishReason) {
-    sh.transition(q.id, RequestState::Done(DoneReason::Cancelled));
     sh.stat(|s| s.cancelled += 1);
+    sh.transition(q.id, RequestState::Done(DoneReason::Cancelled));
     let _ = q.tx.try_send(Event::Finished { reason, usage: Usage::default(), timings: Timings::default() });
 }
 
-fn fail_unrun(sh: &Shared, q: Queued, e: EngineError) {
-    sh.transition(q.id, RequestState::Done(DoneReason::Failed));
+/// Fails a request that never ran (queued when the engine failed).
+pub(crate) fn fail_unrun(sh: &Shared, q: Queued, e: EngineError) {
     sh.stat(|s| s.failed += 1);
+    sh.transition(q.id, RequestState::Done(DoneReason::Failed));
     let _ = q.tx.try_send(Event::Failed(e));
 }
 
 /// What ended a request early.
-enum Stop {
+pub(super) enum Stop {
     Cancelled,
     Fatal(EngineError),
 }
@@ -197,28 +181,30 @@ impl From<crate::error::StateError> for Stop {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(super) enum Phase {
+    /// Has no slot yet: a request ahead of it reads a prefix of its prompt.
+    Waiting,
     Prefill,
     Decode,
 }
 
 /// What telemetry accumulates about one request (exact samples; folded into a `RequestRecord`).
 #[derive(Default)]
-struct Trace {
-    restore_us: u64,
-    shared_prefix: u64,
-    cache: CacheOutcome,
-    chunks: Vec<ChunkRecord>,
-    step_us: Vec<u64>,
-    itl_us: Vec<u64>,
-    first_emit: Option<Instant>,
-    last_emit: Option<Instant>,
-    drafted: [u32; MTP_POSITIONS],
-    accepted: [u32; MTP_POSITIONS],
-    committed: u64,
-    candidates: u64,
-    k_max: u8,
-    max_batch: u32,
+pub(super) struct Trace {
+    pub(super) restore_us: u64,
+    pub(super) shared_prefix: u64,
+    pub(super) cache: CacheOutcome,
+    pub(super) chunks: Vec<ChunkRecord>,
+    pub(super) step_us: Vec<u64>,
+    pub(super) itl_us: Vec<u64>,
+    pub(super) first_emit: Option<Instant>,
+    pub(super) last_emit: Option<Instant>,
+    pub(super) drafted: [u32; MTP_POSITIONS],
+    pub(super) accepted: [u32; MTP_POSITIONS],
+    pub(super) committed: u64,
+    pub(super) candidates: u64,
+    pub(super) k_max: u8,
+    pub(super) max_batch: u32,
 }
 
 /// What became of the entries of a step program: still decoding, finished, or cancelled.
@@ -236,32 +222,36 @@ struct Sampled {
 }
 
 /// An admitted request.
-struct Active {
-    q: Queued,
-    sampler: Box<dyn Sampler>,
-    lease: Option<SlotLease>,
-    slot: SlotId,
-    view: SpkSlotView,
+pub(super) struct Active {
+    pub(super) q: Queued,
+    pub(super) sampler: Box<dyn Sampler>,
+    pub(super) lease: Option<SlotLease>,
+    pub(super) slot: SlotId,
+    pub(super) view: SpkSlotView,
     /// This request's step control block (authoritative while another request is resident).
-    ctl: SpkStepCtl,
-    phase: Phase,
-    plan: Vec<(Position, u32)>,
-    next_pass: usize,
-    base: u32,
-    emitted: Vec<TokenId>,
+    pub(super) ctl: SpkStepCtl,
+    pub(super) phase: Phase,
+    /// While it waits: for whom.
+    pub(super) wait: Wait,
+    /// The next row of the prompt to read: the rows before it are in the slot.
+    pub(super) read: Position,
+    pub(super) base: u32,
+    pub(super) emitted: Vec<TokenId>,
     /// The Q2 screen serves this request's steps: K14 samples it, from parameters the screen's
     /// candidates are exact for.
-    screened: bool,
+    pub(super) screened: bool,
     /// The request runs steps with K > 0: its prefill and every one of its steps keep the
     /// drafter's KV rows.
-    speculates: bool,
+    pub(super) speculates: bool,
     /// Drafts the last program left in `ctl.window_ids[1…]`.
-    drafts: u8,
-    usage: Usage,
-    timings: Timings,
-    t_admit: Instant,
-    k_requested: u8,
-    tr: Trace,
+    pub(super) drafts: u8,
+    /// The number of its last program (`Runner::programs`); of the next one when its prompt was read.
+    pub(super) stepped: u64,
+    pub(super) usage: Usage,
+    pub(super) timings: Timings,
+    pub(super) t_admit: Instant,
+    pub(super) k_requested: u8,
+    pub(super) tr: Trace,
 }
 
 impl Active {
@@ -270,25 +260,30 @@ impl Active {
             return true;
         }
         if sh.stopping.load(Ordering::SeqCst) {
-            if let Some(d) = *sh.deadline.lock().unwrap() {
+            if let Some(d) = *locked(&sh.deadline) {
                 return Instant::now() >= d;
             }
         }
         false
     }
-    fn check(&self, sh: &Shared) -> Result<(), Stop> {
+    pub(super) fn check(&self, sh: &Shared) -> Result<(), Stop> {
         if self.interrupted(sh) {
             Err(Stop::Cancelled)
         } else {
             Ok(())
         }
     }
+    /// Whether the client's stream has room for all a step may send: how many tokens there are and
+    /// they, and the end. A request whose client does not read waits; nobody waits for that client.
+    fn heard(&self) -> bool {
+        self.q.tx.capacity() >= 3
+    }
     /// Sends an event; a closed stream means the client is gone, which cancels the request.
     fn send(&self, e: Event) -> Result<(), Stop> {
-        self.q.tx.blocking_send(e).map_err(|_| Stop::Cancelled)
+        self.q.tx.try_send(e).map_err(|_| Stop::Cancelled)
     }
     /// Sends token ids, recording the engine-side inter-token latency.
-    fn emit(&mut self, sh: &Shared, ids: SmallVec<[TokenId; 4]>, logprobs: Option<Vec<TokenLogprobs>>) -> Result<(), Stop> {
+    fn emit(&mut self, sh: &Shared, ids: SmallVec<[TokenId; 8]>, logprobs: Option<Vec<TokenLogprobs>>) -> Result<(), Stop> {
         let now = Instant::now();
         match self.tr.last_emit {
             Some(prev) => {
@@ -301,16 +296,21 @@ impl Active {
         self.tr.last_emit = Some(now);
         self.send(Event::Tokens { ids, logprobs })
     }
-    fn state(&self, sh: &Shared, s: RequestState) {
+    pub(super) fn state(&self, sh: &Shared, s: RequestState) {
         sh.transition(self.q.id, s);
     }
-    fn mode(&self, lossy: bool) -> Mode {
+    pub(super) fn mode(&self, lossy: bool) -> Mode {
         Mode::of(self.tr.k_max, lossy)
+    }
+    /// Rows of the prompt still to read: all but the last token's, which is the first step's.
+    pub(super) fn prefill_left(&self) -> Position {
+        self.q.req.prompt.len() as Position - 1 - self.read
     }
 }
 
 impl Runner {
-    fn start(cfg: EngineConfig, parts: EngineParts) -> Result<Runner, EngineError> {
+    /// `slots` requests are active at once, at most.
+    fn start(cfg: EngineConfig, parts: EngineParts, slots: usize) -> Result<Runner, EngineError> {
         let EngineParts { arch, weights, mut backend, pool } = parts;
         let geom = arch.state_geometry();
         if pool.geometry() != &geom {
@@ -319,8 +319,7 @@ impl Runner {
         if weights.residency() == Residency::HostOnly {
             backend.adopt(weights.payload_region(), true)?;
         }
-        let cap = cfg.max_concurrency.min(pool.stats().slots).max(1) as usize;
-        let entries = cfg.step_batch.min(backend.caps().step_entries).clamp(1, cap as u32);
+        let entries = cfg.step_batch.min(backend.caps().step_entries).clamp(1, slots as u32);
         let ctl = backend.alloc(entries as u64 * SpkStepCtl::BYTES as u64, MemClass::Control)?;
         let slot = backend.alloc(entries as u64 * SpkSlotView::BYTES as u64, MemClass::Control)?;
         // One id more than a pass has rows: the drafter pairs each row with the token after it.
@@ -351,11 +350,13 @@ impl Runner {
         }
         Ok(Runner {
             capacity: cfg.max_context.min(spec.max_context) as Position,
-            cap,
+            turns: Turns::default(),
+            next_token: vec![None; pool.stats().slots as usize],
             lossy: cfg.is_lossy(),
             kv_per_pos: geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64,
             step_batch: entries as usize,
             full_k: cfg.full_k_batch as usize,
+            programs: 0,
             residents: vec![None; entries as usize],
             cfg,
             backend,
@@ -374,6 +375,49 @@ impl Runner {
             graphs: HashMap::new(),
             _weights: weights,
         })
+    }
+
+    /// The engine's life while nothing is wrong with it: admission and rounds, until the queue is
+    /// closed and the last active request has ended. An error ends the engine; the requests it
+    /// leaves in `active`, the one it happened in among them, are the caller's to fail.
+    fn serve(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
+        let mut closed = false;
+        loop {
+            // Admission, in arrival order, while a slot is free. Blocks only when nothing is active.
+            while !closed && active.len() < sh.fifo.slots {
+                let next = if active.is_empty() {
+                    // Idle is Ready before the engine waits for work.
+                    sh.turn(Health::Busy, Health::Ready);
+                    Some(sh.fifo.pop())
+                } else {
+                    sh.fifo.try_pop()
+                };
+                let q = match next {
+                    None => break,
+                    Some(Next::Stop) => {
+                        closed = true;
+                        break;
+                    }
+                    Some(Next::Cancelled(q)) => {
+                        finish_unrun(sh, *q, FinishReason::Cancelled);
+                        continue;
+                    }
+                    Some(Next::Request(q)) => *q,
+                };
+                sh.turn(Health::Ready, Health::Busy);
+                active.push(self.admit(sh, q));
+                sh.stat(|s| s.max_active = s.max_active.max(active.len() as u32));
+                self.line_up(active);
+                self.wake(sh, active)?;
+            }
+            if active.is_empty() {
+                if closed {
+                    return Ok(());
+                }
+                continue;
+            }
+            self.round(sh, active)?;
+        }
     }
 
     /// Enqueues the step program of `shape`: the replay of its graph, captured the first time
@@ -427,7 +471,7 @@ impl Runner {
         }
     }
 
-    fn write_ctls(&mut self, ctls: &[SpkStepCtl]) -> Result<(), Stop> {
+    fn write_ctls(&mut self, ctls: &[SpkStepCtl]) -> Result<(), EngineError> {
         let bytes: Vec<u8> = ctls.iter().flat_map(|c| c.to_bytes()).collect();
         self.backend.write(self.control.ctl, &bytes)?;
         Ok(())
@@ -480,7 +524,7 @@ impl Runner {
     /// Puts the slot records and step control blocks of `run` behind the control addresses, entry
     /// by entry, as far as other requests are there — and the blocks if `changed`, when the host
     /// changed one. A set of slots that stays together is written once.
-    fn place<'a>(&mut self, run: impl Iterator<Item = &'a Active> + Clone, mut changed: bool) -> Result<(), Stop> {
+    pub(super) fn place<'a>(&mut self, run: impl Iterator<Item = &'a Active> + Clone, mut changed: bool) -> Result<(), EngineError> {
         let here = run.clone().map(|a| Some(a.q.id));
         if !here.clone().eq(self.residents.iter().copied().take(here.clone().count())) {
             let slots: Vec<u8> = run.clone().flat_map(|a| a.view.to_bytes()).collect();
@@ -501,11 +545,11 @@ impl Runner {
     }
 
     /// `id`'s control block in control memory is no longer the request's.
-    fn displace(&mut self, id: RequestId) {
+    pub(super) fn displace(&mut self, id: RequestId) {
         self.residents.iter_mut().filter(|r| **r == Some(id)).for_each(|r| *r = None);
     }
 
-    fn publish_state(&self, sh: &Shared) {
+    pub(super) fn publish_state(&self, sh: &Shared) {
         if !sh.tel.enabled() {
             return;
         }
@@ -521,118 +565,36 @@ impl Runner {
         });
     }
 
-    /// Admitted → Restoring → Prefilling: configures the control block and the sampler, leases a
-    /// slot and restores the longest cached prefix. Prefill runs in later ticks.
-    fn admit(&mut self, sh: &Shared, q: Queued) -> (Active, Result<(), Stop>) {
-        let t_admit = Instant::now();
-        // K14 samples what it supports (ARCHITECTURE.md §3.5): greedy, and on a device whose K14
-        // draws, temperature > 0 — from the screen's candidates or from the full logits.
-        // Everything else is the host sampler's, from the full logits: the same algorithm, the
-        // same token.
-        let greedy = q.req.sampling.temperature == 0.0;
-        let in_graph = GraphSampler.supports(&q.req.sampling, q.req.logprobs) && (greedy || self.stochastic_in_graph);
-        let sampler: Box<dyn Sampler> = if in_graph { Box::new(GraphSampler) } else { Box::new(HostSampler::default()) };
-        let mut ctl = SpkStepCtl { k_drafts: 0, rows: 1, ..Default::default() };
-        let mut sampler = sampler;
-        sampler.configure(&q.req.sampling, &mut ctl);
-        let mut stops: Vec<TokenId> = q.req.stop_token_ids.to_vec();
-        if !q.req.ignore_eos && !stops.contains(&self.eos) {
-            stops.push(self.eos);
+    /// One round: a prefill pass or a few short ones, then a step for every stream.
+    fn round(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
+        // Requests whose client is gone leave first, whatever they were doing.
+        let mut i = 0;
+        while i < active.len() {
+            match active[i].check(sh) {
+                Ok(()) => i += 1,
+                Err(_) => {
+                    let a = active.remove(i);
+                    self.finalize(sh, a, FinishReason::Cancelled);
+                }
+            }
         }
-        stops.truncate(16);
-        ctl.n_stop_ids = stops.len() as u32;
-        ctl.stop_ids[..stops.len()].copy_from_slice(&stops);
-        let k_requested = q.req.k.unwrap_or(self.cfg.default_k);
-        let mut a = Active {
-            sampler,
-            screened: in_graph && self.screen,
-            speculates: k_requested.min(self.k_max) > 0,
-            drafts: 0,
-            lease: None,
-            slot: 0,
-            view: SpkSlotView::default(),
-            ctl,
-            phase: Phase::Prefill,
-            plan: vec![],
-            next_pass: 0,
-            base: 0,
-            emitted: vec![],
-            usage: Usage { prompt_tokens: q.req.prompt.len() as u32, ..Default::default() },
-            timings: Timings { queue_wait: t_admit - q.enqueued, ..Default::default() },
-            t_admit,
-            k_requested,
-            tr: Trace::default(),
-            q,
-        };
-        a.state(sh, RequestState::Admitted);
-        sh.stat(|s| {
-            s.admitted += 1;
-            s.active += 1;
-            s.max_active = s.max_active.max(s.active);
-        });
-        let mode = a.mode(self.lossy);
-        sh.tel.span(SpanKind::QueueWait, mode, a.q.id.0, 0, a.q.enqueued, a.timings.queue_wait, [a.q.req.prompt.len() as u64, 0, 0, 0]);
-        let r = self.restore(sh, &mut a);
-        (a, r)
-    }
-
-    fn restore(&mut self, sh: &Shared, a: &mut Active) -> Result<(), Stop> {
-        a.check(sh)?;
-        a.state(sh, RequestState::Restoring);
-        let t = Instant::now();
-        let lease = self.pool.acquire(&a.q.req.prompt, a.q.req.cache, self.backend.as_mut())?;
-        a.slot = lease.slot;
-        a.view = self.pool.slot_view(&lease);
-        a.ctl.slot_id = lease.slot;
-        a.ctl.slot_of_row = [lease.slot; 8];
-        let restored = lease.restored_to;
-        let l = a.q.req.prompt.len() as Position;
-        a.base = lease.ring_base;
-        a.tr.shared_prefix = lease.shared_prefix;
-        a.tr.cache = CacheOutcome::classify(restored, lease.shared_prefix, l);
-        // The recompute `[restore point, L − 1)`: the prompt's last token is the first step's. The
-        // pool bounds the checkpoints per pass.
-        a.plan = passes_with(restored, l - 1, self.cfg.max_prefill_rows, |start, max| self.pool.prefill_pass_rows(&lease, start, max));
-        a.lease = Some(lease);
-        a.usage.cached_tokens = restored as u32;
-        sh.stat(|s| {
-            s.prompt_tokens += l;
-            s.cached_tokens += restored;
-        });
-        let dur = t.elapsed();
-        a.tr.restore_us = dur.as_micros() as u64;
-        sh.tel.span(SpanKind::Restore, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [restored, a.tr.shared_prefix, l, a.tr.cache as u64]);
-        self.publish_state(sh);
-        a.check(sh)?;
-        a.state(sh, RequestState::Prefilling);
-        if a.plan.is_empty() {
-            self.prefilled(a)?;
+        self.wake(sh, active)?;
+        let read = self.read_prompts(sh, active)?;
+        // Who waited for a prefix that was read in this round has a slot now, and may decode at once.
+        self.wake(sh, active)?;
+        if !self.step_streams(sh, active)? && !read && !active.is_empty() {
+            // Only streams whose clients do not read.
+            std::thread::sleep(Duration::from_millis(1));
         }
         Ok(())
     }
 
-    /// One engine tick: one prefill pass, then one decode step of every decoding request, the one
-    /// whose last pass this was included. Requests that end are finalized.
-    fn tick(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
-        // One pass between two decode steps, whatever the number of prompts: the running streams
-        // stall for one pass at most, and a short prompt behind a long one waits for one.
-        let prefill = active.iter().filter(|a| a.phase == Phase::Prefill).min_by_key(|a| a.next_pass).map(|a| a.q.id);
-        let mut i = 0;
-        while i < active.len() {
-            let a = &mut active[i];
-            let mut r = a.check(sh);
-            if r.is_ok() && prefill == Some(a.q.id) {
-                r = self.prefill_unit(sh, a);
-            }
-            match r {
-                Ok(()) if a.phase == Phase::Decode && self.budget_left(a).is_some() => self.finalize(sh, active.remove(i), Ok(FinishReason::Length))?,
-                Ok(()) => i += 1,
-                Err(stop) => self.finalize(sh, active.remove(i), Err(stop))?,
-            }
-        }
-        let decoding: SmallVec<[StepEntry; 8]> = active.iter().filter(|a| a.phase == Phase::Decode).map(|a| self.step_entry(a)).collect();
+    /// One step for every request that decodes, in as few programs as that takes. Returns whether
+    /// there was one.
+    fn step_streams(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<bool, EngineError> {
+        let decoding: SmallVec<[StepEntry; 16]> = active.iter().filter(|a| a.phase == Phase::Decode && a.heard()).map(|a| self.step_entry(a)).collect();
         if decoding.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let t0 = Instant::now();
         let batch = decoding.len() as u32;
@@ -647,78 +609,19 @@ impl Runner {
             };
             drop(run);
             for (id, r) in outcomes {
-                let r = match r {
+                let reason = match r {
                     Ok(None) => continue,
-                    Ok(Some(reason)) => Ok(reason),
-                    Err(stop) => Err(stop),
+                    Ok(Some(reason)) => reason,
+                    Err(_) => FinishReason::Cancelled,
                 };
                 let i = active.iter().position(|a| a.q.id == id).expect("an entry of the plan is active");
-                self.finalize(sh, active.remove(i), r)?;
+                let a = active.remove(i);
+                self.finalize(sh, a, reason);
             }
         }
         let (entries, k) = plans.iter().map(|p| (p.entries() as u32, p.k)).max().unwrap_or_default();
         sh.tel.batch(t0, t0.elapsed(), batch, entries, k);
-        Ok(())
-    }
-
-    /// One eager prefill pass; after the last one the request decodes ([`Self::prefilled`]).
-    fn prefill_unit(&mut self, sh: &Shared, a: &mut Active) -> Result<(), Stop> {
-        self.place(std::iter::once(&*a), false)?;
-        let i = a.next_pass;
-        let (start, len) = a.plan[i];
-        let t = Instant::now();
-        // With the drafter, each row pairs with the token after it: one id more.
-        let end = start as usize + len as usize;
-        let ids_end = if a.speculates { end + 1 } else { end };
-        let ids: Vec<u8> = a.q.req.prompt[start as usize..ids_end].iter().flat_map(|t| t.to_le_bytes()).collect();
-        self.backend.write(self.control.ids, &ids)?;
-        let lease = a.lease.as_mut().unwrap();
-        let bitmap = self.pool.wanted_checkpoints(lease, start, len);
-        self.backend.write(self.control.checkpoint_bitmap, &bitmap.0.to_le_bytes())?;
-        let ring_out = (a.base + 1) % self.ring_entries;
-        let rows = PrefillRows { start, len, checkpoints: bitmap, ring_in: a.base, ring_out, mtp: a.speculates };
-        self.bound.emit_prefill(rows, self.backend.as_mut())?;
-        self.backend.sync()?;
-        self.pool.absorb_checkpoints(lease, &bitmap.positions(start), self.backend.as_mut())?;
-        self.pool.commit(lease, &a.q.req.prompt[start as usize..end], end as Position);
-        sh.stat(|s| s.prefill_passes += 1);
-        a.base = ring_out;
-        a.next_pass += 1;
-        let dur = t.elapsed();
-        let us = dur.as_micros() as u64;
-        a.tr.chunks.push(ChunkRecord { start, rows: len, dur_us: us });
-        if sh.tel.enabled() {
-            sh.tel.prefill_chunk.observe(us);
-        }
-        sh.tel.span(SpanKind::PrefillChunk, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [start, len as u64, i as u64, 0]);
-        if a.next_pass == a.plan.len() {
-            self.prefilled(a)?;
-        }
-        Ok(())
-    }
-
-    /// The slot holds the prompt but for its last token: the request decodes from here on. That
-    /// token is the input of its first step — a window of one row at position L − 1, like any other
-    /// step — whose sample is the first token.
-    ///
-    /// The state at L − 1 is worth a checkpoint of its own, off the grid: a repeat of the prompt
-    /// resumes there and starts with that step, instead of the up to 63 rows from the last grid
-    /// position, which cost a prefill pass (ADR-006).
-    fn prefilled(&mut self, a: &mut Active) -> Result<(), Stop> {
-        let end = a.q.req.prompt.len() as Position - 1;
-        let lease = a.lease.as_mut().unwrap();
-        if lease.restored_to < end {
-            self.pool.store_checkpoint(lease, end, CheckpointKind::Turn, a.base as u8, self.backend.as_mut())?;
-        }
-        // `commit_row` 0: the state at `ring_base` is stored in full (`SPK_GDP_FACTOR_COMMIT`).
-        (a.ctl.position, a.ctl.context_len, a.ctl.ring_base, a.ctl.commit_row) = (end, end, a.base, 0);
-        a.ctl.window_ids[0] = a.q.req.prompt[end as usize];
-        (a.ctl.rows, a.ctl.k_drafts) = (1, 0);
-        // The block changed on the host: the first step writes it.
-        self.displace(a.q.id);
-        a.timings.prefill = a.t_admit.elapsed();
-        a.phase = Phase::Decode;
-        Ok(())
+        Ok(true)
     }
 
     /// Tokens the request may still emit.
@@ -742,6 +645,7 @@ impl Runner {
             k: a.k_requested.min(self.k_max),
             drafts: a.drafts,
             left: Self::tokens_left(a),
+            stepped: a.stepped,
         }
     }
 
@@ -776,9 +680,11 @@ impl Runner {
         let shape = StepShape { entries: run.len() as u8, k: plan.k, head, part: StepPart::Whole, drafter: plan.drafter };
         let sampled = if plan.class.host { self.host_sampled(sh, run, &pre, shape)? } else { self.graph_sampled(sh, run, &pre, shape)? };
         let dur = t.elapsed();
+        self.programs += 1;
         for (a, e) in run.iter_mut().zip(&sampled) {
             a.ctl = e.ctl;
             a.drafts = plan.drafter.drafts();
+            a.stepped = self.programs;
         }
         let mut out = Outcomes::new();
         for (b, (a, e)) in run.iter_mut().zip(sampled).enumerate() {
@@ -817,7 +723,8 @@ impl Runner {
             let entry = (pre.ring_base + 1 + (grid - 1 - pre.position) as u32) % self.ring_entries;
             self.pool.store_checkpoint(lease, grid, CheckpointKind::Tail, entry as u8, self.backend.as_mut())?;
         }
-        let ids: SmallVec<[TokenId; 4]> = ctl.emit_ids[..n_emit].iter().copied().collect();
+        let ids: SmallVec<[TokenId; 8]> = ctl.emit_ids[..n_emit].iter().copied().collect();
+        self.next_token[a.slot as usize] = ids.last().copied();
         let first = a.emitted.is_empty();
         a.emitted.extend_from_slice(&ids);
         let k = shape.k;
@@ -1009,61 +916,54 @@ impl Runner {
         }
     }
 
-    /// Finalizing → Done: releases the slot, folds the request into telemetry, sends the last
-    /// event. A fatal stop fails the engine and is returned.
-    fn finalize(&mut self, sh: &Shared, mut a: Active, result: Result<FinishReason, Stop>) -> Result<(), EngineError> {
-        let (reason, outcome, fatal) = match result {
-            Ok(r) => (Some(r), Outcome::Ok, None),
-            Err(Stop::Cancelled) => (Some(FinishReason::Cancelled), Outcome::Cancelled, None),
-            Err(Stop::Fatal(e)) => (None, Outcome::Faulted, Some(e)),
-        };
+    /// Finalizing → Done: releases the slot, folds the request into telemetry and the counters, and
+    /// only then sends the last event: whoever reads them because the request ended finds it there.
+    pub(super) fn finalize(&mut self, sh: &Shared, mut a: Active, reason: FinishReason) {
         a.state(sh, RequestState::Finalizing);
         self.displace(a.q.id);
+        let cancelled = reason == FinishReason::Cancelled;
         if let Some(lease) = a.lease.take() {
-            self.pool.release(lease, outcome);
+            self.pool.release(lease, if cancelled { Outcome::Cancelled } else { Outcome::Ok });
         }
-        sh.stat(|s| {
-            s.active -= 1;
-            s.generated_tokens += a.emitted.len() as u64;
-        });
         self.publish_state(sh);
-        match (reason, fatal) {
-            (Some(reason), _) => {
-                a.usage.completion_tokens = a.emitted.len() as u32;
-                a.timings.decode = a.t_admit.elapsed().saturating_sub(a.timings.ttft);
-                let finish = match reason {
-                    FinishReason::Stop => "stop",
-                    FinishReason::Length => "length",
-                    FinishReason::Cancelled => "cancelled",
-                };
-                let rec = self.record(&a, finish);
-                a.timings.mode = rec.mode;
-                a.timings.mean_a = rec.mean_a;
-                a.timings.itl = rec.itl_us;
-                a.timings.cache = rec.cache;
-                a.timings.max_batch = rec.max_batch;
-                // The record, the state and the counts are final before the client sees the end of
-                // the stream.
-                sh.tel.finish_request(rec);
-                let done = match reason {
-                    FinishReason::Stop => DoneReason::Stop,
-                    FinishReason::Length => DoneReason::Length,
-                    FinishReason::Cancelled => DoneReason::Cancelled,
-                };
-                a.state(sh, RequestState::Done(done));
-                sh.stat(|s| if reason == FinishReason::Cancelled { s.cancelled += 1 } else { s.completed += 1 });
-                let _ = a.send(Event::Finished { reason, usage: a.usage, timings: a.timings });
-                Ok(())
+        a.usage.completion_tokens = a.emitted.len() as u32;
+        a.timings.decode = a.t_admit.elapsed().saturating_sub(a.timings.ttft);
+        let (finish, done) = match reason {
+            FinishReason::Stop => ("stop", DoneReason::Stop),
+            FinishReason::Length => ("length", DoneReason::Length),
+            FinishReason::Cancelled => ("cancelled", DoneReason::Cancelled),
+        };
+        let rec = self.record(&a, finish);
+        a.timings.mode = rec.mode;
+        a.timings.mean_a = rec.mean_a;
+        a.timings.itl = rec.itl_us;
+        a.timings.cache = rec.cache;
+        a.timings.max_batch = rec.max_batch;
+        sh.tel.finish_request(rec);
+        sh.stat(|s| {
+            s.generated_tokens += a.emitted.len() as u64;
+            if cancelled {
+                s.cancelled += 1;
+            } else {
+                s.completed += 1;
             }
-            (None, Some(e)) => {
-                sh.set_health(Health::Failed);
-                sh.tel.finish_request(self.record(&a, "failed"));
-                a.state(sh, RequestState::Done(DoneReason::Failed));
-                sh.stat(|s| s.failed += 1);
-                let _ = a.q.tx.blocking_send(Event::Failed(e.clone()));
-                Err(e)
-            }
-            (None, None) => unreachable!(),
-        }
+        });
+        sh.fifo.give_back();
+        a.state(sh, RequestState::Done(done));
+        let _ = a.send(Event::Finished { reason, usage: a.usage, timings: a.timings });
+    }
+
+    /// Finalizing → Done for a request the engine's fault ends: recorded, counted and told. Asks
+    /// nothing of the pool or the backend, either of which may be what broke.
+    fn fail(&self, sh: &Shared, a: &Active, e: &EngineError) {
+        a.state(sh, RequestState::Finalizing);
+        sh.tel.finish_request(self.record(a, "failed"));
+        sh.stat(|s| {
+            s.generated_tokens += a.emitted.len() as u64;
+            s.failed += 1;
+        });
+        sh.fifo.give_back();
+        a.state(sh, RequestState::Done(DoneReason::Failed));
+        let _ = a.send(Event::Failed(e.clone()));
     }
 }
