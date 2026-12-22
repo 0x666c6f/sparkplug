@@ -426,7 +426,7 @@ async fn tokenize_errors_name_their_field() {
     let strict = scripted(ServerConfig { strict_requests: true, ..server_config() });
     let vocab = strict.engine.info().vocab_size;
     let messages = r#""messages": [{"role": "user", "content": "hi"}]"#;
-    let bad: [(&str, String, u16, &str, Option<&str>); 17] = [
+    let bad: [(&str, String, u16, &str, Option<&str>); 19] = [
         ("/tokenize", "{".into(), 400, "invalid_json", None),
         ("/tokenize", "{}".into(), 400, "invalid_value", Some("prompt")),
         ("/tokenize", r#"{"prompt": ["a"]}"#.into(), 400, "invalid_value", Some("prompt")),
@@ -437,6 +437,9 @@ async fn tokenize_errors_name_their_field() {
         ("/tokenize", r#"{"prompt": "a", "colour": 1}"#.into(), 400, "unsupported_parameter", Some("colour")),
         ("/tokenize", r#"{"messages": []}"#.into(), 400, "invalid_value", Some("messages")),
         ("/tokenize", format!(r#"{{{messages}, "tool_choice": "required"}}"#), 400, "invalid_value", Some("tool_choice")),
+        // What a chat is refused for has no prompt: a model would be told of the format in it.
+        ("/tokenize", format!(r#"{{{messages}, "response_format": {{"type": "json_object"}}}}"#), 400, "unsupported_parameter", Some("response_format")),
+        ("/tokenize", format!(r#"{{{messages}, "response_format": "text"}}"#), 400, "invalid_value", Some("response_format")),
         ("/tokenize", format!(r#"{{{messages}, "add_special_tokens": true}}"#), 400, "unsupported_parameter", Some("add_special_tokens")),
         ("/tokenize", format!(r#"{{{messages}, "add_generation_prompt": false}}"#), 400, "unsupported_parameter", Some("add_generation_prompt")),
         ("/detokenize", "{}".into(), 400, "invalid_value", Some("tokens")),

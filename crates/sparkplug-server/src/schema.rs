@@ -354,20 +354,6 @@ impl ChatRequest {
         let mut body = Fields::read(body)?;
         let common = Common::read(&body, limits, &[CHAT_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
         let n = choices(&body)?;
-        if let Some(format) = body.get("response_format") {
-            match format.get("type").and_then(Value::as_str) {
-                Some("text") => {}
-                Some(t @ ("json_object" | "json_schema")) => {
-                    return Err(ApiError::unsupported_parameter("response_format", format!("response_format type {t:?} is not supported; only \"text\" is")))
-                }
-                _ => {
-                    return Err(ApiError::invalid_value(
-                        "response_format",
-                        "`response_format` must be an object with a `type`; only {\"type\": \"text\"} is supported",
-                    ))
-                }
-            }
-        }
         let max_tokens = match body.budget("max_completion_tokens")? {
             None => body.budget("max_tokens")?,
             // The deprecated name counts for nothing then, but is an integer still.
@@ -499,8 +485,20 @@ fn prediction(v: Option<&Value>) -> Result<String, ApiError> {
     }
 }
 
+/// `response_format`. It belongs to the prompt: a model that is to answer in JSON is told so there.
+fn text_only(body: &Fields) -> Result<(), ApiError> {
+    match body.get("response_format").map(|format| format.get("type").and_then(Value::as_str)) {
+        None | Some(Some("text")) => Ok(()),
+        Some(Some(t @ ("json_object" | "json_schema"))) => {
+            Err(ApiError::unsupported_parameter("response_format", format!("response_format type {t:?} is not supported; only \"text\" is")))
+        }
+        Some(_) => Err(ApiError::invalid_value("response_format", "`response_format` must be an object with a `type`; only {\"type\": \"text\"} is supported")),
+    }
+}
+
 /// The fields that decide the prompt: of a chat, and of whatever is turned into one.
 pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Conversation, ApiError> {
+    text_only(body)?;
     let messages = match body.take("messages") {
         Some(Value::Array(list)) if !list.is_empty() => Value::Array(list),
         Some(Value::Array(_)) => return Err(ApiError::invalid_value("messages", "`messages` must not be empty")),
