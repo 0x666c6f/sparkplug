@@ -1,7 +1,10 @@
 /* K05 router_topk — router scores, top-k, adaptive pruning, weights and route grouping
  * (CUDA_KERNELS.md K05; semantics: sparkplug-core/src/reference/k05.rs).
  *
- *   router_gate    decode: one warp per expert row, FP32 FMA over 16-byte loads, up to 8 rows.
+ *   router_gate    decode: one warp per expert row, FP32 FMA over 16-byte loads, up to 8 rows. A lane
+ *                  has its whole share of the row in flight at once: the kernel runs beside the
+ *                  mixer's first matrix, whose requests fill the memory system's queues, and there
+ *                  every load that waits for another costs microseconds.
  *                  A step program over several slots (`entry_rows`) with more rows takes
  *                  router_gate_rows, one pass over the gate with the operations of router_gate in
  *                  its order: every row has the logits it has alone. Prefill takes the BF16 path of
@@ -61,31 +64,59 @@ __device__ __forceinline__ float gate_dot8(float s, const uint4& w, const uint4&
   return s;
 }
 
-__global__ void __launch_bounds__(256) k_router_gate(RouterP p, uint32_t m_rows) {
-  const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
-  const uint32_t e = blockIdx.x * 8u + warp;
-  /* The expert's gate row into L2 before the wait for the activations (common.cuh). */
-  if (e < p.e) spk_prefetch_l2(p.gate + (uint64_t)e * p.d, (uint64_t)p.d * 2u, lane, 32u);
-  spk_pdl_entry();
-  if (e >= p.e) return;
-  const uint32_t row0 = p.row_sel == SPK_ROWS_COMMIT ? p.ctl->commit_row : 0u;
+/* A block is four warps, so that one fits an SM beside a block of `k_linear_u4_rows` (72 registers a
+ * thread, 24 warps). WORDS: 16-byte words of a gate row a lane has in flight; 12 are all of its share
+ * at d = 3072. They are requested before the wait for the activations, which arrive as whole lines,
+ * all of a block's at once, in the SM's L1, where every warp then finds them. */
+constexpr uint32_t kGateBlockWarps = 4;
+template <uint32_t R, uint32_t WORDS>
+__global__ void __launch_bounds__(kGateBlockWarps * 32) k_router_gate(RouterP p, uint32_t m_rows) {
+  const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+  const uint32_t e = blockIdx.x * kGateBlockWarps + warp, words = p.d / 8u;
   const uint16_t* wr = p.gate + (uint64_t)e * p.d;
+  uint4 wv[WORDS];
+  auto request = [&](uint32_t i0) {
+#pragma unroll
+    for (uint32_t j = 0; j < WORDS; j++) wv[j] = p.wide && e < p.e && i0 + 32u * j < words ? __ldg((const uint4*)wr + i0 + 32u * j) : make_uint4(0u, 0u, 0u, 0u);
+  };
+  request(lane);
+  spk_pdl_entry();
+  const uint32_t row0 = p.row_sel == SPK_ROWS_COMMIT ? p.ctl->commit_row : 0u;
   const uint16_t* x = p.x + (uint64_t)row0 * p.d;
-  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float acc[R];
+#pragma unroll
+  for (uint32_t m = 0; m < R; m++) acc[m] = 0.0f;
   if (p.wide) {
-    const uint32_t words = p.d / 8u;
-    for (uint32_t i = lane; i < words; i += 32u) {
-      const uint4 wv = __ldg((const uint4*)wr + i);
-      for (uint32_t m = 0; m < m_rows; m++) acc[m] = gate_dot8(acc[m], wv, ((const uint4*)(x + (uint64_t)m * p.d))[i]);
+    for (uint32_t l = tid; l < m_rows * ((words + 7u) / 8u); l += kGateBlockWarps * 32u) {
+      uint32_t v;
+      asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(x + (uint64_t)l * 64u));
+    }
+    if (e >= p.e) return;
+    for (uint32_t i0 = lane; i0 < words; i0 += 32u * WORDS) {
+      if (i0 != lane) request(i0);
+#pragma unroll
+      for (uint32_t j = 0; j < WORDS; j++) {
+        const uint32_t i = i0 + 32u * j;
+        if (i >= words) break;
+#pragma unroll
+        for (uint32_t m = 0; m < R; m++)
+          if (m < m_rows) acc[m] = gate_dot8(acc[m], wv[j], ((const uint4*)(x + (uint64_t)m * p.d))[i]);
+      }
     }
   } else {
+    if (e >= p.e) return;
     for (uint32_t i = lane; i < p.d; i += 32u) {
       const float w = bf16_to_f32(__ldg(wr + i));
-      for (uint32_t m = 0; m < m_rows; m++) acc[m] += w * bf16_to_f32(x[(uint64_t)m * p.d + i]);
+#pragma unroll
+      for (uint32_t m = 0; m < R; m++)
+        if (m < m_rows) acc[m] += w * bf16_to_f32(x[(uint64_t)m * p.d + i]);
     }
   }
-  for (uint32_t m = 0; m < m_rows; m++) {
+#pragma unroll
+  for (uint32_t m = 0; m < R; m++) {
+    if (m >= m_rows) break;
     float v = acc[m];
+#pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
     if (lane == 0) p.logits[(uint64_t)(row0 + m) * p.e + e] = v;
   }
@@ -173,6 +204,28 @@ __global__ void __launch_bounds__(256) k_router_select(RouterP p, uint32_t sel_r
   bool keep = false;
   uint32_t kept_n = 0;
 
+  /* The keys of `n` rows of logits, the threads of the block together, eight loads of a thread in
+   * flight: 16 dependent ones a lane were most of a window's select beside a streaming matrix. */
+  auto keys = [&](const float* lg, uint32_t n, uint32_t row_first) {
+    for (uint32_t i0 = tid; i0 < n * E; i0 += 4u * 256u) {
+      float l[4], b[4];
+#pragma unroll
+      for (uint32_t j = 0; j < 4u; j++) {
+        const uint32_t i = i0 + j * 256u;
+        l[j] = i < n * E ? lg[i] : 0.0f;
+        b[j] = i < n * E ? __ldg(p.bias + i % E) : 0.0f;
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < 4u; j++) {
+        const uint32_t i = i0 + j * 256u;
+        if (i >= n * E) break;
+        if (p.logits) p.logits[(uint64_t)row_first * E + i] = l[j];
+        const float v = sigmoidf(l[j]) + b[j];
+        ((float*)smem)[i] = isnan(v) ? -INFINITY : v;
+      }
+    }
+  };
+
   /* One selecting row (decode): the block ranks the row's keys together. An expert's rank is the
    * number of keys better than its own in key_better's total order, so slot s receives the expert
    * of rank s — what the warp's s-th argmax pass below picks. Ten dependent passes of one warp
@@ -182,12 +235,7 @@ __global__ void __launch_bounds__(256) k_router_select(RouterP p, uint32_t sel_r
     const uint32_t row1 = p.row_sel == SPK_ROWS_COMMIT ? p.ctl->commit_row : 0u;
     const float* lg = p.src + (uint64_t)row1 * E;
     float* key0 = (float*)smem;
-    for (uint32_t e = tid; e < E; e += 256u) {
-      const float l = lg[e];
-      if (p.logits) p.logits[(uint64_t)row1 * E + e] = l;
-      const float v = sigmoidf(l) + p.bias[e];
-      key0[e] = isnan(v) ? -INFINITY : v;
-    }
+    keys(lg, 1u, row1);
     __syncthreads();
     for (uint32_t e = tid; e < E; e += 256u) {
       const float v = key0[e];
@@ -196,6 +244,10 @@ __global__ void __launch_bounds__(256) k_router_select(RouterP p, uint32_t sel_r
       if (rank < K) first_s[rank] = e;
     }
     __syncthreads();
+  } else {
+    const uint32_t r0 = blockIdx.x * 8u;
+    keys(p.src + (uint64_t)r0 * E, sel_rows - r0 < 8u ? sel_rows - r0 : 8u, r0);
+    __syncthreads();
   }
 
   if (live) {
@@ -203,12 +255,6 @@ __global__ void __launch_bounds__(256) k_router_select(RouterP p, uint32_t sel_r
     if (coop) {
       if (lane < K) my_id = (int32_t)first_s[lane];
     } else {
-    for (uint32_t e = lane; e < E; e += 32u) {
-      const float l = lg[e];
-      if (p.logits) p.logits[(uint64_t)row * E + e] = l;
-      const float v = sigmoidf(l) + p.bias[e];
-      key[e] = isnan(v) ? -INFINITY : v;
-    }
     uint32_t picked = 0; /* bit j: expert lane + 32·j is taken */
     for (uint32_t s = 0; s < K; s++) {
       float bv = -INFINITY;
@@ -452,7 +498,13 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
         RouterP q = p;
         q.x = p.x + (uint64_t)r * p.d;
         q.logits = p.logits + (uint64_t)r * E;
-        spk_launch(rt, k_router_gate, (E + 7u) / 8u, 256, 0, q, sel - r < 8u ? sel - r : 8u);
+        const uint32_t m = sel - r < 8u ? sel - r : 8u, blocks = (E + kGateBlockWarps - 1u) / kGateBlockWarps;
+        if (m == 1u)
+          spk_launch(rt, k_router_gate<1, 12>, blocks, kGateBlockWarps * 32u, 0, q, m);
+        else if (m <= 3u)
+          spk_launch(rt, k_router_gate<3, 12>, blocks, kGateBlockWarps * 32u, 0, q, m);
+        else
+          spk_launch(rt, k_router_gate<8, 6>, blocks, kGateBlockWarps * 32u, 0, q, m);
         SPK_TRY(spk_launched(rt, "K05 router_gate"));
       }
     } else {
