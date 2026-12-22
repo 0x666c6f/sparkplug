@@ -28,6 +28,10 @@
 //! Behind the windows of a program the MTP drafter makes as many drafts as its streams are likely to
 //! need: one whose copy goes on needs none.
 //!
+//! **The rule without the search.** An engine that builds its programs itself, and asks for nothing but
+//! how many drafts their windows hold, has the answer in [`BatchCosts::depth`]: a row runs where it is
+//! accepted more often than it costs (§7.7). [`Depth::Priced`] has the coordinator go by it.
+//!
 //! **What it cannot do.** A window decides how many tokens a step emits and never which (§5.1). Every
 //! stream runs in every step, with one row at least, so none waits for another.
 //!
@@ -112,6 +116,16 @@ impl BatchCosts {
         BatchCosts { batch_ms: 2.1, ..Self::line(11.4, 1.74) }
     }
 
+    /// The line of [`StepCosts::measured`] for any number of streams: whole steps, 12.75 ms for a pass
+    /// over the weights and 1.913 ms for a row, whatever stream it is of and whatever the MTP block does.
+    /// It is within 3 % of the steps of 1, 4 and 8 streams it was fitted to, and up to 9 % short of those
+    /// of 2, 3, 5 and 6: [`device`](Self::device) is the better one for a batch, and this one shows what
+    /// hangs on the choice.
+    pub fn measured() -> Self {
+        let line = Self::line(12.75, 1.913);
+        BatchCosts { entry_ms: 0.0, draft_ms: [0.0; MAX_ENTRIES + 1], ..line }
+    }
+
     /// What a step costs a stream that is alone in it. The passes of the MTP block are apart here, where
     /// [`StepCosts::measured`] has them in its line.
     pub fn alone(&self) -> StepCosts {
@@ -127,13 +141,52 @@ impl BatchCosts {
         self.rows_ms[rows] + shared + entries as f64 * self.entry_ms + mtp.map_or(0.0, |drafts| drafts.max(1) as f64 * self.draft_ms[entries])
     }
 
-    fn validate(&self) -> Result<(), SpecError> {
-        let positive = |ms: &[f64]| ms.iter().all(|ms| ms.is_finite() && *ms > 0.0);
-        if !positive(&self.rows_ms[1..]) || !positive(&self.draft_ms[1..]) {
-            return Err(SpecError::Config("a positive time for every program and MTP draft"));
+    /// What the `k`-th draft of the windows of a program has to be accepted with, on average over its
+    /// `entries` streams, for the row it takes in each of them to pay: the tokens that could be had in the
+    /// time of such a row, where a ms is worth `rate` of them.
+    pub fn row_price(&self, entries: usize, k: usize, rate: f64) -> f64 {
+        rate * (self.rows_ms[entries * (1 + k)] - self.rows_ms[entries * k]) / entries as f64
+    }
+
+    /// How many drafts the windows of a program of `entries` streams hold, `most` at most, where a ms is
+    /// worth `rate` tokens. `held(k)` is how many of the `k`-th drafts of its streams are expected to be
+    /// accepted: the sum of their path probabilities, to which a stream without such a draft adds nothing
+    /// and for which it runs a row all the same.
+    ///
+    /// The rows it takes pay together and the last of every window by itself, and none behind them would.
+    pub fn depth(&self, entries: usize, most: usize, rate: f64, held: impl Fn(usize) -> f64) -> usize {
+        let (mut best, mut worth, mut depth) = (0.0, 0.0, 0);
+        for k in 1..=most {
+            worth += held(k) - entries as f64 * self.row_price(entries, k, rate);
+            if worth > best {
+                (best, depth) = (worth, k);
+            }
         }
-        if [self.entry_ms, self.batch_ms].iter().any(|ms| !ms.is_finite() || *ms < 0.0) {
-            return Err(SpecError::Config("no negative time for an entry, or for a batch"));
+        depth
+    }
+
+    /// The best `entries` streams do with the MTP drafter alone: the drafts it makes for each in every
+    /// step, `most` at most, and the tokens per ms they emit. The second is what a ms is worth to them,
+    /// the `rate` of [`depth`](Self::depth). `held` is as there, of its drafts.
+    pub fn mtp_cycle(&self, entries: usize, most: usize, held: impl Fn(usize) -> f64) -> (usize, f64) {
+        let mut tokens = entries as f64;
+        let mut best = (0, tokens / self.program_ms(entries, entries, Some(0)));
+        for k in 1..=most {
+            tokens += held(k);
+            let rate = tokens / self.program_ms(entries * (1 + k), entries, Some(k));
+            if rate > best.1 {
+                best = (k, rate);
+            }
+        }
+        best
+    }
+
+    fn validate(&self) -> Result<(), SpecError> {
+        if !self.rows_ms[1..].iter().all(|ms| ms.is_finite() && *ms > 0.0) {
+            return Err(SpecError::Config("a positive time for every program"));
+        }
+        if [self.entry_ms, self.batch_ms].iter().chain(&self.draft_ms).any(|ms| !ms.is_finite() || *ms < 0.0) {
+            return Err(SpecError::Config("no negative time for an entry, a batch or an MTP draft"));
         }
         Ok(())
     }
@@ -150,11 +203,27 @@ pub enum Packing {
     Ragged,
 }
 
+/// Who says how many drafts the windows of a program hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Depth {
+    /// The search, which picks the programs too.
+    #[default]
+    Searched,
+    /// Its rows: the streams share programs in the order of the asks, as many as fit, and each program is
+    /// as deep as pays ([`BatchCosts::depth`]) at what a ms is worth to its streams with the MTP drafter
+    /// alone. What an engine gets that decides on nothing but K.
+    Priced,
+    /// Nobody: every window has all the drafts there are for it, whatever they are worth. To compare with.
+    Full,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BatchConfig {
     /// The most streams of a step.
     pub streams: usize,
     pub packing: Packing,
+    /// Unless it is searched for, windows are packed [`Packing::Uniform`].
+    pub depth: Depth,
     /// Entries of a program, 1 to [`MAX_ENTRIES`]: the backend's `step_entries`.
     pub max_entries: usize,
     /// Rows of a program, one window's at least: `SPK_STEP_ROWS` of the device's kernels.
@@ -169,7 +238,15 @@ impl BatchConfig {
     /// up to 8 rows, at what main has timed ([`BatchCosts::device`]).
     pub fn new(streams: usize) -> Self {
         let max_rows = BatchCosts::ROWS_PER_LAUNCH as usize;
-        BatchConfig { streams, packing: Packing::Uniform, max_entries: 8, max_rows, max_window_rows: WINDOW_ROWS, costs: BatchCosts::device() }
+        BatchConfig {
+            streams,
+            packing: Packing::Uniform,
+            depth: Depth::Searched,
+            max_entries: 8,
+            max_rows,
+            max_window_rows: WINDOW_ROWS,
+            costs: BatchCosts::device(),
+        }
     }
 
     /// The most entries of a program whose windows hold `k` drafts each.
@@ -405,6 +482,9 @@ impl Coordinator {
         if cfg.max_rows < cfg.max_window_rows {
             return Err(SpecError::Config("a program that holds a window"));
         }
+        if cfg.depth != Depth::Searched && cfg.packing != Packing::Uniform {
+            return Err(SpecError::Config("uniform windows unless their depth is searched for"));
+        }
         cfg.costs.validate()?;
         let n = cfg.streams;
         Ok(Coordinator {
@@ -465,14 +545,23 @@ impl Coordinator {
             offer.token_ms = self.token_ms(&offer, asks.len());
             self.offers.push(offer);
         }
-        self.sort();
-        self.search();
+        if self.cfg.depth == Depth::Searched {
+            self.sort();
+            self.search();
+        } else {
+            self.line_up();
+        }
         for g in &self.groups {
             self.write(g, plan);
         }
         let rate = plan.tokens() / plan.ms(&self.cfg.costs);
         for p in plan.programs.iter_mut().filter(|p| p.mtp.is_some()) {
-            p.mtp = Some(self.mtp_drafts(&plan.entries[p.entries.clone()], rate));
+            let entries = &plan.entries[p.entries.clone()];
+            p.mtp = Some(match self.cfg.depth {
+                Depth::Searched => self.mtp_drafts(entries, rate),
+                Depth::Priced => self.mtp_drafts(entries, self.mtp_rate(entries.iter().map(|e| e.ask))),
+                Depth::Full => entries.iter().map(|e| self.offers[e.ask].next.iter().take_while(|p| **p > 0.0).count()).max().unwrap_or(0),
+            });
         }
         // An outcome of the MTP drafts at hand is one of a window of theirs, or of one that could
         // have been: those beside lookup drafts are of text that is easier than theirs.
@@ -521,6 +610,44 @@ impl Coordinator {
         self.order.clear();
         self.order.extend(0..offers.len());
         self.order.sort_unstable_by(|&a, &b| offers[a].class.cmp(&offers[b].class).then(depth(b).total_cmp(&depth(a))).then(a.cmp(&b)));
+    }
+
+    /// Tokens per ms of the streams `of`, which run with the MTP drafter, when it alone drafts for them.
+    fn mtp_rate(&self, of: impl ExactSizeIterator<Item = usize> + Clone) -> f64 {
+        let entries = of.len();
+        self.cfg.costs.mtp_cycle(entries, self.deepest(entries), |k| of.clone().map(|i| self.offers[i].next[k - 1]).sum()).1
+    }
+
+    /// The most drafts of the windows of a program of `entries` streams.
+    fn deepest(&self, entries: usize) -> usize {
+        self.cfg.max_window_rows.min(self.cfg.max_rows / entries) - 1
+    }
+
+    /// The programs without a search: the streams of a class in the order of the asks, as many in each as
+    /// fit, and what [`Depth`] says of their windows.
+    fn line_up(&mut self) {
+        self.order.clear();
+        self.order.extend(0..self.offers.len());
+        self.order.sort_unstable_by_key(|&i| (self.offers[i].class, i));
+        self.groups.clear();
+        let mut from = 0;
+        while from < self.order.len() {
+            let class = self.offers[self.order[from]].class;
+            let rest = self.order[from..].iter().map(|&i| &self.offers[i]).take_while(|o| o.class == class);
+            let full = rest.clone().map(Offer::deepest).max().unwrap_or(0);
+            let fit = self.cfg.entries(if self.cfg.depth == Depth::Full { full } else { 0 });
+            let of = from..from + rest.count().min(fit);
+            let drafts = if self.cfg.depth == Depth::Full { full } else { self.priced(&self.order[of.clone()], class.1) };
+            from = of.end;
+            self.groups.push(Group { of, drafts, work: 0.0, ms: 0.0 });
+        }
+    }
+
+    /// How deep a program of the streams `of` is by [`BatchCosts::depth`].
+    fn priced(&self, of: &[usize], mtp: bool) -> usize {
+        let (costs, entries) = (&self.cfg.costs, of.len());
+        let rate = if mtp { self.mtp_rate(of.iter().copied()) } else { entries as f64 / costs.program_ms(entries, entries, None) };
+        costs.depth(entries, self.deepest(entries), rate, |k| of.iter().map(|&i| self.offers[i].tokens[k] - self.offers[i].tokens[k - 1]).sum())
     }
 
     /// Finds the programs that get the most done per ms, and returns how much that is.
@@ -717,6 +844,61 @@ mod tests {
         assert!((c.program_ms(8, 8, None) - 28.25).abs() < 0.5, "{}", c.program_ms(8, 8, None));
     }
 
+    /// By brute force: no other depth is worth more, and no other cycle of the MTP drafter is faster.
+    #[test]
+    fn a_program_is_as_deep_as_its_rows_pay_for() {
+        let mut rng = SplitMix64(9);
+        let mut depths = [0; WINDOW_ROWS];
+        for costs in [BatchCosts::device(), BatchCosts::measured(), BatchCosts::of(&StepModel::REFERENCE, Head::Screen)] {
+            for _ in 0..600 {
+                let entries = 1 + rng.below(8) as usize;
+                let most = WINDOW_ROWS.min(24 / entries) - 1;
+                // Of the drafts of each stream, fewer and fewer hold.
+                let (mut left, sure) = (entries as f64, rng.unit());
+                let held: Vec<f64> = (0..most)
+                    .map(|_| {
+                        left *= 1.0 - (1.0 - sure) * rng.unit();
+                        left
+                    })
+                    .collect();
+                let (drafts, rate) = costs.mtp_cycle(entries, most.min(2), |k| held[k - 1]);
+                let tokens = |k: usize| entries as f64 + held[..k].iter().sum::<f64>();
+                let of = |k: usize| tokens(k) / costs.program_ms(entries * (1 + k), entries, Some(k));
+                assert!((rate / of(drafts) - 1.0).abs() < 1e-9 && (0..=most.min(2)).all(|k| of(k) <= rate * (1.0 + 1e-9)));
+
+                let k = costs.depth(entries, most, rate, |k| held[k - 1]);
+                let worth = |k: usize| tokens(k) - rate * costs.program_ms(entries * (1 + k), entries, None);
+                assert!((0..=most).all(|other| worth(other) <= worth(k) + 1e-9), "{k} of {most} drafts for {entries} streams, {held:?}");
+                let price = |k: usize| costs.row_price(entries, k, rate);
+                assert!(k == 0 || held[k - 1] / entries as f64 >= price(k) - 1e-9, "the last row pays by itself");
+                assert!(k == most || held[k] / entries as f64 <= price(k + 1) + 1e-9, "and the next one would not");
+                depths[k] += 1;
+            }
+        }
+        assert!(depths.iter().all(|&n| n > 20), "{depths:?}");
+    }
+
+    /// Streams, and the tok/s main measured with one and with two MTP drafts for each (ADR-003).
+    const BY_DRAFTS: [(usize, f64, f64); 6] =
+        [(2, 152.5, 165.8), (3, 192.0, 199.9), (4, 226.6, 219.4), (5, 246.2, 222.7), (6, 264.9, 241.4), (8, 300.4, 272.4)];
+
+    #[test]
+    fn the_rule_makes_the_drafts_main_measured_to_be_best() {
+        for costs in [BatchCosts::device(), BatchCosts::measured()] {
+            for (streams, one, two) in BY_DRAFTS {
+                // Of that suite: 1.69 tokens a step with one draft, 2.06 with two.
+                let (drafts, _) = costs.mtp_cycle(streams, 2, |k| streams as f64 * [0.69, 0.37][k - 1]);
+                // At three streams main has two drafts 4 % ahead and the costs have one ahead by 2 %: they
+                // are 3 % off at both steps, one each way.
+                assert_eq!(drafts, if two > one && streams != 3 { 2 } else { 1 }, "{streams} streams");
+            }
+            // How often the second draft has to hold behind the first for two to be best at eight: 87 % of
+            // the times by these costs, about 82 % by the steps themselves, says ADR-003.
+            let least = (0..100).map(|p| p as f64 / 100.0).find(|p| costs.mtp_cycle(8, 2, |k| 8.0 * [0.69, 0.69 * p][k - 1]).0 == 2);
+            assert_eq!(least, Some(0.87));
+        }
+    }
+
     /// Chains as drafters offer them, most of them short of certain.
     fn chains(rng: &mut SplitMix64) -> Vec<Chain> {
         let sure = rng.unit();
@@ -812,11 +994,13 @@ mod tests {
     fn a_plan_has_every_stream_once_and_no_window_it_cannot_run() {
         let mut rng = SplitMix64(5);
         let (mut plan, mut lookup, mut mtp, mut parted) = (Plan::new(12), 0, 0, 0);
-        for trial in 0..400 {
-            let packing = [Packing::Uniform, Packing::Ragged][trial % 2];
+        for trial in 0..800 {
+            let (packing, depth) =
+                [(Packing::Uniform, Depth::Searched), (Packing::Ragged, Depth::Searched), (Packing::Uniform, Depth::Priced), (Packing::Uniform, Depth::Full)]
+                    [trial % 4];
             let (max_entries, max_window_rows) = (1 + rng.below(8) as usize, 1 + rng.below(8) as usize);
             let max_rows = max_window_rows + rng.below(40) as usize;
-            let cfg = BatchConfig { packing, max_entries, max_rows, max_window_rows, ..BatchConfig::new(12) };
+            let cfg = BatchConfig { packing, depth, max_entries, max_rows, max_window_rows, ..BatchConfig::new(12) };
             let mut c = coordinator(cfg);
             let streams = rng.below(13) as usize;
             let leases: Vec<Option<Lease>> = (0..streams)
@@ -865,7 +1049,7 @@ mod tests {
             assert!(plan.ms(&cfg.costs) > 0.0 || streams == 0);
             assert!(plan.tokens() >= streams as f64);
         }
-        assert!(lookup > 1_000 && mtp > 200 && parted > 100, "{lookup} lookup windows, {mtp} of MTP drafts, {parted} steps of several programs");
+        assert!(lookup > 2_000 && mtp > 400 && parted > 200, "{lookup} lookup windows, {mtp} of MTP drafts, {parted} steps of several programs");
     }
 
     /// A text that repeats `n` tokens, and is about to do so again.
@@ -875,8 +1059,8 @@ mod tests {
 
     #[test]
     fn a_draft_that_pays_alone_need_not_pay_beside_others() {
-        let depths = |streams: usize, copies: usize, packing| {
-            let mut c = coordinator(BatchConfig { packing, ..BatchConfig::new(8) });
+        let planned = |streams: usize, copies: usize, packing, depth| {
+            let mut c = coordinator(BatchConfig { packing, depth, ..BatchConfig::new(8) });
             let mut plan = Plan::new(8);
             let leases: Vec<Lease> = (0..streams)
                 .map(|i| {
@@ -891,6 +1075,7 @@ mod tests {
             plan.programs().iter().flat_map(|p| plan.entries(p)).for_each(|e| drafts[e.ask] = e.window.drafts);
             (drafts, plan.programs().iter().map(|p| p.rows).collect::<Vec<_>>())
         };
+        let depths = |streams, copies, packing| planned(streams, copies, packing, Depth::Searched);
         // A stream that copies runs to the end of the window, alone or among its like: three of them
         // fill a program that way. Eight fill one with 3 rows each: any deeper they would need another
         // program, and another pass over the weights.
@@ -907,6 +1092,16 @@ mod tests {
         // from five on.
         let alone = |streams| depths(streams, 0, Packing::Uniform).0;
         assert_eq!([1, 3, 4, 5, 8].map(|n| alone(n)[0]), [2, 2, 2, 1, 1]);
+        // The rule without the search says the same of streams that are alike.
+        let priced = |streams, copies| planned(streams, copies, Packing::Uniform, Depth::Priced);
+        for streams in 1..=6 {
+            assert_eq!([0, streams].map(|copies| priced(streams, copies)), [0, streams].map(|copies| depths(streams, copies, Packing::Uniform)));
+        }
+        // Where they are not it goes deeper: the tokens of a copy count as much as any there, and in the
+        // search as little as they cost.
+        assert_eq!((depths(2, 1, Packing::Uniform).1, priced(2, 1).1), (vec![6], vec![16]));
+        // Nobody asks what the rows cost: three streams have the whole window in a program.
+        assert_eq!(planned(8, 1, Packing::Uniform, Depth::Full), (vec![7, 2, 2, 2, 2, 2, 2, 2], vec![24, 15]));
     }
 
     #[test]
@@ -992,6 +1187,7 @@ mod tests {
         let mut costs = ok.costs;
         costs.rows_ms[5] = f64::NAN;
         let negative = BatchCosts { batch_ms: -1.0, ..ok.costs };
+        let backwards = BatchCosts { draft_ms: [-1.0; MAX_ENTRIES + 1], ..ok.costs };
         for cfg in [
             BatchConfig { streams: 0, ..ok },
             BatchConfig { max_entries: 0, ..ok },
@@ -1001,6 +1197,9 @@ mod tests {
             BatchConfig { max_rows: 7, ..ok },
             BatchConfig { costs, ..ok },
             BatchConfig { costs: negative, ..ok },
+            BatchConfig { costs: backwards, ..ok },
+            BatchConfig { packing: Packing::Ragged, depth: Depth::Priced, ..ok },
+            BatchConfig { packing: Packing::Ragged, depth: Depth::Full, ..ok },
         ] {
             assert!(matches!(Coordinator::new(pool(), cfg), Err(SpecError::Config(_))));
         }

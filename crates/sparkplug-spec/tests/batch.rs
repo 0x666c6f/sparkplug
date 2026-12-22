@@ -15,7 +15,7 @@ use sparkplug_spec::rng::SplitMix64;
 use sparkplug_spec::tree::{DraftTree, SpkTreeWindow};
 use sparkplug_spec::verify::{DenseRows, Draw, Outcome, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
 use sparkplug_spec::{
-    Ask, BatchConfig, BatchCosts, Coordinator, DrafterPool, HybridConfig, HybridDrafter, Lease, LookupConfig, MtpDrafts, Packing, Plan, Shape, TokenId,
+    Ask, BatchConfig, BatchCosts, Coordinator, Depth, DrafterPool, HybridConfig, HybridDrafter, Lease, LookupConfig, MtpDrafts, Packing, Plan, Shape, TokenId,
 };
 
 mod toy;
@@ -390,13 +390,18 @@ fn edge_cases() -> Vec<Request> {
 fn random_batch(rng: &mut SplitMix64, seen: &mut Seen) {
     let mut one_of = |of: &[usize]| of[rng.below(of.len() as u64) as usize];
     let streams = one_of(&[1, 2, 4, 8, 16]);
+    let policies =
+        [(Packing::Uniform, Depth::Searched), (Packing::Uniform, Depth::Priced), (Packing::Uniform, Depth::Full), (Packing::Ragged, Depth::Searched)];
+    let (packing, depth) = policies[one_of(&[0, 0, 1, 2, 3, 3])];
     let cfg = BatchConfig {
-        packing: [Packing::Uniform, Packing::Uniform, Packing::Ragged][one_of(&[0, 1, 2])],
+        packing,
+        depth,
         max_entries: one_of(&[1, 3, 8, 16]),
         max_rows: one_of(&[8, 13, 24, 24, 128]),
         max_window_rows: one_of(&[1, 2, 3, 4, 8, 8, 8]),
         // With the last of them it is cheap to run a program for every stream.
-        costs: [BatchCosts::of(&StepModel::REFERENCE, Head::Screen), BatchCosts::device(), BatchCosts::line(0.0, 1.0)][one_of(&[0, 1, 2])],
+        costs: [BatchCosts::of(&StepModel::REFERENCE, Head::Screen), BatchCosts::device(), BatchCosts::measured(), BatchCosts::line(0.0, 1.0)]
+            [one_of(&[0, 1, 2, 3])],
         ..BatchConfig::new(streams)
     };
     let (drafters, capacity) = (one_of(&[1, 2, 16]).min(streams), one_of(&[64, 1024]));

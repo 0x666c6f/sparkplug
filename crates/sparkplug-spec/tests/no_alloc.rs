@@ -7,7 +7,7 @@ use std::hint::black_box;
 use std::mem::size_of;
 
 use sparkplug_spec::automaton::Occurrence;
-use sparkplug_spec::batch::{Ask, BatchConfig, Coordinator, Packing, Plan};
+use sparkplug_spec::batch::{Ask, BatchConfig, Coordinator, Depth, Packing, Plan};
 use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 use sparkplug_spec::lookup::{LookupCandidate, LookupConfig, LookupIndex};
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, StepModel, Window, LINK};
@@ -253,13 +253,15 @@ fn a_batch_allocates_nothing() {
     let hybrid = HybridConfig { lookup: LookupConfig { capacity: 4_096, ..LookupConfig::default() }, ..Default::default() };
     let texts: Vec<_> =
         (0..10).flat_map(|i| [synth::records(i, 40, 6), synth::code(i, 200), synth::quoting(i, 400, 4, 40, 0.1), synth::prose(i, 800)]).collect();
-    for packing in [Packing::Uniform, Packing::Ragged] {
+    let policies =
+        [(Packing::Uniform, Depth::Searched), (Packing::Ragged, Depth::Searched), (Packing::Uniform, Depth::Priced), (Packing::Uniform, Depth::Full)];
+    for (packing, depth) in policies {
         const STREAMS: usize = 16;
         let (_, bytes, mut c) = measured(|| {
             let pool = DrafterPool::new(STREAMS, hybrid).unwrap();
-            Coordinator::new(pool, BatchConfig { packing, ..BatchConfig::new(STREAMS) }).unwrap()
+            Coordinator::new(pool, BatchConfig { packing, depth, ..BatchConfig::new(STREAMS) }).unwrap()
         });
-        assert_eq!(bytes as usize, c.memory_bytes(), "{packing:?}");
+        assert_eq!(bytes as usize, c.memory_bytes(), "{packing:?}, {depth:?}");
         let mut plan = Plan::new(STREAMS);
         // Of each stream: its text, its drafter, the position of its next token, and its MTP drafts.
         let mut streams: [Option<(usize, Option<Lease>, usize)>; STREAMS] = [None; STREAMS];
@@ -323,7 +325,7 @@ fn a_batch_allocates_nothing() {
                     }
                 }
             });
-            assert_eq!(n, 0, "{packing:?}: step {steps}");
+            assert_eq!(n, 0, "{packing:?}, {depth:?}: step {steps}");
             steps += 1;
         }
         assert!(steps > 1_000 && lookup > 5_000 && mtp > 1_000 && evicted > 10, "{steps} steps, {lookup} and {mtp} drafts accepted, {evicted} evicted");
