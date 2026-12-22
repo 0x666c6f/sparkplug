@@ -1,0 +1,857 @@
+//! The decode step of the tiny fixture, executed: on one rank, or on one rank of two under the
+//! plan of [`crate::rankview`], with the partial sums meeting in [`Collectives`].
+//!
+//! [`crate::rankops`] compares the operations that a rank view cuts one by one, on synthetic
+//! weights. This is the whole graph on the weights the engine's tests run: prefill, window,
+//! verification, rollback, the drafter and its KV layer, in the arithmetic of the engine's
+//! reference backend — its roundings and the order of its FP32 additions included.
+//! `tests/fixture_step.rs` holds it to values recorded from the engine, and holds two ranks to one.
+//!
+//! What a comparison of TP = 2 with TP = 1 can promise depends on how TP = 1 adds, so there are two
+//! kinds of single rank ([`Sums`]):
+//!
+//! - **as built**: every sum over all columns in one go, as the engine's kernels form it today;
+//! - **rank-root**: every sum that the plan cuts formed as (rank 0's part) + (rank 1's part). Two
+//!   ranks compute exactly that, so they reproduce this one bit for bit.
+//!
+//! The two differ in the last bits of FP32 sums, and on the fixture one sum in some 80,000 then lands
+//! on another BF16 value. What must not differ is where a value is rounded: with the exchanges of
+//! [`Exchanges::AsWritten`], which carry one sum for the update of a latent MoE, a rank cannot round
+//! `latent_up` as the engine does, and most generations of the fixture end in other tokens. With
+//! those of [`Exchanges::AsRun`] none does.
+//!
+//! A rank computes with [`Fixture::rank_view`], where the other rank's weights are NaN, and leaves
+//! NaN in every value it does not compute. A value that should have been exchanged and was not,
+//! or a weight outside the view, therefore ends in a wrong token and not in a small difference.
+use crate::collective::{channel, channels, Collectives, Op, BANKS};
+use crate::fixture::{size::*, Drafter, Dsa, Expert, Fixture, Gdp, Grouped, Moe};
+use crate::rankops::{half, merge_candidates, pack_candidates, rms_norm, top_candidates, unpack_candidates, Matrix};
+use crate::rankview::{Exchanges, Head, Plan, Site, StepShape, CANDIDATES};
+use crate::scalar::{bf16, fp16, fp8_row, relu2_bf16, relu2_f32, sigmoid, silu, softplus, wht64};
+use crate::transport::Transport;
+use crate::TpError;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The most rows one pass carries: what the mailboxes are sized for. A longer prompt goes in windows.
+pub const MAX_ROWS: usize = 16;
+/// The most draft steps of one pass.
+pub const MAX_DRAFTS: usize = 2;
+
+/// The candidates a rank sends of each row of a head.
+const BEST: usize = CANDIDATES as usize;
+/// The scale of the clamp in the feed-forward activations.
+const CLAMP: f32 = 16.0;
+/// The weights of a token's routed experts add up to this.
+const ROUTED_SCALE: f32 = 2.0;
+/// The signs of the W25 experts' rotation (`W25_SIGN_MASK`).
+const SIGN_MASK: u64 = 0x8777_7888_7888_7888;
+
+/// How a single rank forms the sums that a rank view cuts by columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sums {
+    /// Over all columns in one go: the engine today.
+    AsBuilt,
+    /// (rank 0's part) + (rank 1's part), as two ranks have to.
+    RankRoot,
+}
+
+/// When a rank waits for its peer's half of a sum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Schedule {
+    /// At once: the schedule of ADR-009.
+    Blocking,
+    /// When it needs the sum: in a block with a latent MoE the mixer's sum travels while the routed
+    /// experts run, and the latent sum while the shared expert does ([`crate::overlap`]).
+    Overlapped,
+}
+
+/// Where the parts of a cut sum come from.
+enum Mode<'t> {
+    One(Sums),
+    Rank { rank: usize, exchange: Collectives<'t>, timeout: Duration },
+}
+
+/// The columns a partial sum runs over.
+#[derive(Debug, Clone, Copy)]
+enum Share {
+    All,
+    Half(usize),
+}
+
+impl Share {
+    fn of(self, n: usize) -> Range<usize> {
+        match self {
+            Share::All => 0..n,
+            Share::Half(rank) => half(rank, n),
+        }
+    }
+}
+
+/// What an observer is shown ([`Decoder::observe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Shown {
+    /// The outcome of an exchange point of the plan: a sum in FP32, before anything rounds it, or
+    /// the best candidates.
+    Point(usize),
+    /// The normed last hidden state of every row.
+    Hidden,
+    /// The full head's logits of the rows that are sampled; NaN for the other rank's tokens.
+    Logits,
+    /// The draft head's logits; NaN for the other rank's rows.
+    DraftLogits,
+}
+
+/// The exchange points of the graph, by what they carry.
+struct Points {
+    mixer: [usize; 2],
+    mlp: usize,
+    latent: usize,
+    update: usize,
+    head: usize,
+    /// Of each draft step: `eagle`, mixer, latent, update, candidates.
+    draft: [[usize; 5]; MAX_DRAFTS],
+}
+
+/// The graph with every draft step present. A shorter one uses its first points.
+const FULL_GRAPH: StepShape = StepShape { name: "fixture", slots: 1, drafts: MAX_DRAFTS as u32, head: Head::Full, context: 0 };
+
+impl Points {
+    fn of(plan: &Plan) -> Points {
+        let points = plan.exchange_points(&FULL_GRAPH);
+        let find = |site: Site, draft: Option<u32>| {
+            let mut found = points.iter().filter(|p| p.site == site && p.draft == draft);
+            let point = found.next().unwrap_or_else(|| panic!("the plan has no {site:?} exchange"));
+            assert!(found.next().is_none(), "the plan has two {site:?} exchanges");
+            point.point
+        };
+        const DRAFT: [Site; 5] = [Site::Eagle, Site::DraftMixer, Site::DraftLatent, Site::DraftUpdate, Site::DraftCandidates];
+        Points {
+            mixer: [find(Site::GdpMixer, None), find(Site::DsaMixer, None)],
+            mlp: find(Site::MlpUpdate, None),
+            latent: find(Site::MoeLatent, None),
+            update: find(Site::MoeUpdate, None),
+            head: find(Site::HeadCandidates, None),
+            draft: [0, 1].map(|d| DRAFT.map(|site| find(site, Some(d)))),
+        }
+    }
+}
+
+/// The values each exchange point carries at most: a row for each of [`MAX_ROWS`] where the plan has
+/// one for each token of the window.
+fn capacities(plan: &Plan) -> Vec<usize> {
+    let rows = |rows: u32| if rows == FULL_GRAPH.rows() { MAX_ROWS } else { 1 };
+    plan.exchange_points(&FULL_GRAPH).iter().map(|p| p.width as usize * rows(p.rows)).collect()
+}
+
+/// The mailboxes a transport needs for [`Decoder::rank`], per direction: the most values each carries.
+pub fn mailboxes(plan: &Plan) -> Vec<usize> {
+    let capacities = capacities(plan);
+    let mut mailboxes = vec![0; channels(capacities.len())];
+    for (point, &capacity) in capacities.iter().enumerate() {
+        (0..BANKS).for_each(|bank| mailboxes[channel(point, bank)] = capacity);
+    }
+    mailboxes
+}
+
+/// The recurrent state of the GDP mixer. A rank keeps its heads' half; the rest is NaN.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GdpState {
+    /// `[heads, value_dim, key_dim]`.
+    pub s: Vec<f32>,
+    /// The last three inputs of every convolution channel.
+    pub conv: Vec<f32>,
+}
+
+impl GdpState {
+    /// In front of the first token, for the rank that computes `heads`.
+    fn new(heads: &Range<usize>) -> GdpState {
+        let zero = |head: usize| if heads.contains(&head) { 0.0 } else { f32::NAN };
+        GdpState {
+            s: (0..GDP_HEADS * DV * DK).map(|i| zero(i / (DV * DK))).collect(),
+            conv: (0..CHANNELS * (CONV - 1)).map(|i| zero(GdpState::head_of(i / (CONV - 1)))).collect(),
+        }
+    }
+
+    /// The head that a convolution channel belongs to: the queries, the keys and the values lie head by head.
+    pub fn head_of(channel: usize) -> usize {
+        match channel {
+            c if c < GDP_Q => c / DK,
+            c if c < GDP_Q + GDP_K => (c - GDP_Q) / (NH * DK),
+            c => (c - GDP_Q - GDP_K) / (NH * DV),
+        }
+    }
+}
+
+/// One position of a KV layer, as its FP8 codes read back. Both ranks hold all of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvRow {
+    pub key: Vec<f32>,
+    pub value: Vec<f32>,
+    /// The key the sparse indexer scores.
+    pub index: Vec<f32>,
+}
+
+/// What a request leaves behind between passes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    /// Tokens that the state covers.
+    pub position: usize,
+    pub gdp: GdpState,
+    /// The attention layer of the trunk, then the drafter's.
+    pub kv: [Vec<KvRow>; 2],
+}
+
+/// What a generation produced.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Generated {
+    pub tokens: Vec<u32>,
+    /// Decode steps after the first token.
+    pub steps: usize,
+    /// Drafts that were verified, and those of them that were accepted.
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
+/// What attention needs of rows whose KV rows are in place.
+struct Queries {
+    /// Queries of the heads this rank computes.
+    q: Vec<f32>,
+    index_q: Vec<f32>,
+    head_weights: Vec<f32>,
+}
+
+type Observer<'t> = Box<dyn FnMut(Shown, &mut [f32]) + Send + 't>;
+type Rewrite<'t> = Box<dyn FnMut(usize, u32) -> u32 + Send + 't>;
+
+/// The model with the state of one request, on one rank or as one of two.
+pub struct Decoder<'t> {
+    weights: Arc<Fixture>,
+    mode: Mode<'t>,
+    schedule: Schedule,
+    exchanges: Exchanges,
+    points: Points,
+    /// The parts of the sums between [`Decoder::post`] and [`Decoder::wait`].
+    held: Vec<Option<Vec<f32>>>,
+    state: State,
+    /// The recurrent state after each row of the last pass: what a rejected draft rolls back to.
+    ring: Vec<GdpState>,
+    observer: Option<Observer<'t>>,
+    rewrite: Option<Rewrite<'t>>,
+}
+
+impl<'t> Decoder<'t> {
+    /// TP = 1.
+    pub fn one(weights: &Arc<Fixture>, plan: &Plan, sums: Sums) -> Decoder<'t> {
+        Decoder::new(weights.clone(), plan, Mode::One(sums))
+    }
+
+    /// Rank `transport.rank()` of two, with its view of `weights` alone. `transport` has the
+    /// [`mailboxes`] of `plan`; a wait for the peer ends after `timeout`.
+    pub fn rank(weights: &Fixture, plan: &Plan, transport: &'t dyn Transport, timeout: Duration) -> Result<Decoder<'t>, TpError> {
+        let exchange = Collectives::new(transport, &capacities(plan))?;
+        let rank = exchange.rank();
+        Ok(Decoder::new(Arc::new(weights.rank_view(plan, rank)), plan, Mode::Rank { rank, exchange, timeout }))
+    }
+
+    fn new(weights: Arc<Fixture>, plan: &Plan, mode: Mode<'t>) -> Decoder<'t> {
+        let state = State { position: 0, gdp: GdpState { s: Vec::new(), conv: Vec::new() }, kv: [Vec::new(), Vec::new()] };
+        let held = vec![None; plan.exchange_points(&FULL_GRAPH).len()];
+        Decoder {
+            weights,
+            mode,
+            schedule: Schedule::Blocking,
+            exchanges: plan.exchanges,
+            points: Points::of(plan),
+            held,
+            state,
+            ring: Vec::new(),
+            observer: None,
+            rewrite: None,
+        }
+    }
+
+    pub fn with_schedule(mut self, schedule: Schedule) -> Self {
+        self.schedule = schedule;
+        self
+    }
+
+    /// Shows `observer` every value of [`Shown`] as it is formed. The decoder goes on with what the
+    /// observer leaves there, so a test can feed two decoders the same inputs all the way.
+    pub fn observe(&mut self, observer: impl FnMut(Shown, &mut [f32]) + Send + 't) {
+        self.observer = Some(Box::new(observer));
+    }
+
+    /// Puts `rewrite(index, draft)` in the place of every draft, where `index` is the draft's in the
+    /// prompt and the tokens after it. The drafter of the fixture is as random as its weights and
+    /// almost never right; this decides how many drafts a window accepts. Both ranks need the same.
+    pub fn rewrite_drafts(&mut self, rewrite: impl FnMut(usize, u32) -> u32 + Send + 't) {
+        self.rewrite = Some(Box::new(rewrite));
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// Runs `prompt` and `max_new` tokens after it at temperature 0, with up to `k` drafts per step
+    /// (0: no drafter). It never stops early: the end-of-sequence token is one like the others.
+    pub fn generate(&mut self, prompt: &[u32], max_new: usize, k: usize) -> Result<Generated, TpError> {
+        assert!(!prompt.is_empty() && max_new > 0 && k <= MAX_DRAFTS);
+        self.reset();
+        // Drafts worth making when `left` tokens are due before the pass: the pass gives at least one,
+        // and the next window's last row is never a draft that could still count.
+        let worth = |left: usize| left.saturating_sub(2).min(k);
+        let mut out = Generated::default();
+        let mut drafts = Vec::new();
+        for window in prompt.chunks(MAX_ROWS) {
+            let at = self.state.position;
+            let hidden = self.trunk(window)?;
+            let rows = window.len();
+            let last = at + rows == prompt.len();
+            // The token after each row. Behind the prompt it is the first one sampled.
+            let mut next = prompt[at + 1..prompt.len().min(at + rows + 1)].to_vec();
+            if last {
+                out.tokens = self.sample(&hidden[(rows - 1) * D..])?;
+                next.push(out.tokens[0]);
+            }
+            self.commit(rows - 1);
+            if k > 0 {
+                let (fused, queries) = self.feed_drafter(0, &next, &hidden, at)?;
+                if last && worth(max_new) > 0 {
+                    drafts = self.drafts(worth(max_new), &fused, &queries, rows - 1..rows, at, rows - 1)?;
+                }
+            }
+        }
+        while out.tokens.len() < max_new {
+            let left = max_new - out.tokens.len();
+            let at = self.state.position;
+            let mut window = vec![*out.tokens.last().expect("the first token is there")];
+            window.extend(drafts.iter().take(left - 1));
+            let hidden = self.trunk(&window)?;
+            let sampled = self.sample(&hidden)?;
+            // A draft stands if every one before it does and the trunk samples it.
+            let accepted = window[1..].iter().zip(&sampled).take_while(|(draft, token)| draft == token).count();
+            let fed = if k > 0 { Some(self.feed_drafter(0, &sampled, &hidden, at)?) } else { None };
+            self.commit(accepted);
+            drafts = match fed {
+                Some((fused, queries)) if worth(left) > 0 => self.drafts(worth(left), &fused, &queries, 0..window.len(), at, accepted)?,
+                _ => Vec::new(),
+            };
+            out.steps += 1;
+            out.drafted += window.len() - 1;
+            out.accepted += accepted;
+            out.tokens.extend(&sampled[..=accepted]);
+        }
+        Ok(out)
+    }
+
+    /// Teacher forcing: runs the given `tokens` whatever the head says, and returns what it says behind
+    /// each token from number `from` on. Two decoders stay comparable this way, position by position,
+    /// where one other token would send [`Decoder::generate`] down another text.
+    pub fn replay(&mut self, tokens: &[u32], from: usize) -> Result<Vec<u32>, TpError> {
+        self.reset();
+        let mut said = Vec::new();
+        for window in tokens.chunks(MAX_ROWS) {
+            let hidden = self.trunk(window)?;
+            let first = from.saturating_sub(self.state.position).min(window.len());
+            if first < window.len() {
+                said.extend(self.sample(&hidden[first * D..])?);
+            }
+            self.commit(window.len() - 1);
+        }
+        Ok(said)
+    }
+
+    fn reset(&mut self) {
+        self.state = State { position: 0, gdp: GdpState::new(&self.mine(GDP_HEADS)), kv: [Vec::new(), Vec::new()] };
+    }
+
+    /// Keeps the rows of the last pass up to `row`: moves on to the state behind it.
+    fn commit(&mut self, row: usize) {
+        self.state.gdp = self.ring[row].clone();
+        self.state.position += row + 1;
+    }
+
+    /// The token after each row of `hidden`: the highest logit of the full head (K13, K14).
+    fn sample(&mut self, hidden: &[f32]) -> Result<Vec<u32>, TpError> {
+        let mut logits = self.logits(&self.weights.head, hidden);
+        self.show(Shown::Logits, &mut logits);
+        self.best(self.points.head, &logits, VOCAB)
+    }
+
+    /// The two blocks over the tokens `ids` from the state's position on. Returns the normed last
+    /// hidden state of every row; [`Decoder::commit`] decides which rows count.
+    fn trunk(&mut self, ids: &[u32]) -> Result<Vec<f32>, TpError> {
+        let w = self.weights.clone();
+        let at = self.state.position;
+        let [first, second] = &w.residual;
+        let mut wide = Wide::new(&w.embed, ids);
+        // Block 0: the GDP mixer and a dense MLP.
+        let x = wide.read(first.mixer_logits.row(0), &first.mixer_norm.values);
+        let out = self.gdp(&x);
+        let mixer = self.cut(|share| columns(&w.gdp.o_proj, &out, share));
+        let mixer = self.sum(self.points.mixer[0], mixer)?;
+        wide.write(&first.mixer_logits, &round(mixer));
+        let x = wide.read(first.ffn_logits.row(0), &first.ffn_norm.values);
+        let hidden = self.hidden(&w.mlp.w1, &x);
+        let update = self.cut(|share| columns(&w.mlp.w2, &hidden, share));
+        let update = self.sum(self.points.mlp, update)?;
+        wide.write(&first.ffn_logits, &round(update));
+        // Block 1: attention and a latent MoE, whose experts read the streams in front of the mixer.
+        let x = wide.read(second.mixer_logits.row(0), &second.mixer_norm.values);
+        let (shortcut_norm, shortcut_logits) = w.shortcut.values.split_at(D);
+        let routed_x = wide.read(shortcut_logits, shortcut_norm);
+        let queries = self.append(0, &x, at);
+        let mixer = self.attention(0, &queries, 0..ids.len(), at);
+        let points = [self.points.mixer[1], self.points.latent, self.points.update];
+        let behind = |mixer: Vec<f32>| {
+            wide.write(&second.mixer_logits, &round(mixer));
+            let x = wide.read(second.ffn_logits.row(0), &second.ffn_norm.values);
+            (x, None)
+        };
+        let update = self.mixer_and_moe(points, &w.moe, mixer, &routed_x, behind)?;
+        wide.write(&second.ffn_logits, &update);
+        let (norm, logits) = w.final_norm.values.split_at(D);
+        let mut hidden = wide.read(logits, norm);
+        self.show(Shown::Hidden, &mut hidden);
+        Ok(hidden)
+    }
+
+    /// Gives the drafter the rows of a pass: the token `next` after each and its last hidden state,
+    /// fused by `eagle`, as KV rows from position `at` on. `step` is the draft step whose exchange carries them.
+    fn feed_drafter(&mut self, step: usize, next: &[u32], hidden: &[f32], at: usize) -> Result<(Vec<f32>, Queries), TpError> {
+        let w = self.weights.clone();
+        let d = &w.drafter;
+        let pair = |(&token, hidden): (&u32, &[f32])| {
+            [normed(w.embed.row(token as usize), d.norms.row(Drafter::NORM_E)), normed(hidden, d.norms.row(Drafter::NORM_H))].concat()
+        };
+        let pairs: Vec<f32> = next.iter().zip(hidden.chunks(D)).flat_map(pair).collect();
+        let fused = self.cut(|share| columns(&d.eagle, &pairs, share));
+        let fused = round(self.sum(self.points.draft[step][0], fused)?);
+        let x = normed(&fused, d.norms.row(Drafter::NORM_ATTENTION));
+        let queries = self.append(1, &x, at);
+        Ok((fused, queries))
+    }
+
+    /// `count` drafts behind row `row` of a pass that started at position `at`. The first one attends with all
+    /// of `rows`, as the engine does, which only then learns which row counts.
+    fn drafts(&mut self, count: usize, fused: &[f32], queries: &Queries, rows: Range<usize>, at: usize, row: usize) -> Result<Vec<u32>, TpError> {
+        let (mut token, mut hidden) = self.draft(0, fused, queries, rows, at, row)?;
+        let mut drafts = vec![token];
+        for step in 1..count {
+            // The draft before it, with the hidden state it came from, at the place it would take.
+            let at = self.state.position + step - 1;
+            let (fused, queries) = self.feed_drafter(step, &[token], &hidden, at)?;
+            (token, hidden) = self.draft(step, &fused, &queries, 0..1, at, 0)?;
+            drafts.push(token);
+        }
+        Ok(drafts)
+    }
+
+    /// Draft step `step` from row `row`: the token and the hidden state behind it.
+    fn draft(&mut self, step: usize, fused: &[f32], queries: &Queries, rows: Range<usize>, at: usize, row: usize) -> Result<(u32, Vec<f32>), TpError> {
+        let w = self.weights.clone();
+        let d = &w.drafter;
+        let [_, mixer_at, latent_at, update_at, candidates_at] = self.points.draft[step];
+        let first = rows.start;
+        let mixer = self.attention(1, queries, rows, at);
+        let fused = &fused[row * D..][..D];
+        let routed_x = normed(fused, d.norms.row(Drafter::NORM_SHORTCUT));
+        let behind = |mixer: Vec<f32>| {
+            let residual = round(add(&mixer[(row - first) * D..][..D], fused));
+            (normed(&residual, d.norms.row(Drafter::NORM_FFN)), Some(residual))
+        };
+        let update = self.mixer_and_moe([mixer_at, latent_at, update_at], &d.moe, mixer, &routed_x, behind)?;
+        let hidden = normed(&update, d.norms.row(Drafter::NORM_OUT));
+        let mut logits = self.logits(&d.head, &hidden);
+        self.show(Shown::DraftLogits, &mut logits);
+        let best = self.best(candidates_at, &logits, SHORTLIST)?[0];
+        let token = d.shortlist.values[best as usize] as u32;
+        let token = match &mut self.rewrite {
+            Some(rewrite) => rewrite(self.state.position + 1 + step, token),
+            None => token,
+        };
+        Ok((token, hidden))
+    }
+
+    /// The sum of a mixer and the latent MoE behind it, whose routed experts read `routed_x` and do
+    /// not depend on the mixer. `behind` takes the mixer's sum and gives the shared expert's input and
+    /// what is to be added to the block's update. Returns the update, in BF16.
+    fn mixer_and_moe(
+        &mut self,
+        [mixer_at, latent_at, update_at]: [usize; 3],
+        moe: &Moe,
+        mixer: Vec<f32>,
+        routed_x: &[f32],
+        behind: impl FnOnce(Vec<f32>) -> (Vec<f32>, Option<Vec<f32>>),
+    ) -> Result<Vec<f32>, TpError> {
+        let (hidden, residual, latent) = match self.schedule {
+            Schedule::Blocking => {
+                let (x, residual) = behind(self.sum(mixer_at, mixer)?);
+                let routed = self.routed(moe, routed_x);
+                let latent = self.sum(latent_at, routed)?;
+                (self.hidden(&moe.shared.w1, &x), residual, latent)
+            }
+            Schedule::Overlapped => {
+                self.post(mixer_at, mixer)?;
+                let routed = self.routed(moe, routed_x);
+                self.post(latent_at, routed)?;
+                let (x, residual) = behind(self.wait(mixer_at)?);
+                let hidden = self.hidden(&moe.shared.w1, &x);
+                (hidden, residual, self.wait(latent_at)?)
+            }
+        };
+        let latent: Vec<f32> = latent.chunks(LATENT).flat_map(|sum| rms_norm(sum, &moe.latent_norm.values)).map(bf16).collect();
+        let residual = residual.unwrap_or_else(|| vec![0.0; latent.len() / LATENT * D]);
+        let up = |share| columns(&moe.latent_up, &latent, share);
+        let shared = |share| columns(&moe.shared.w2, &hidden, share);
+        Ok(round(if self.exchanges == Exchanges::AsRun || matches!(self.mode, Mode::One(Sums::AsBuilt)) {
+            // Two sums side by side. The engine stores `latent_up` — with the residual, in the drafter —
+            // as BF16, and the shared expert adds its own sum to that.
+            let sums = self.cut(|share| [up(share), shared(share)].concat());
+            let sums = self.sum(update_at, sums)?;
+            let (up, shared) = sums.split_at(sums.len() / 2);
+            add(shared, &round(add(up, &residual)))
+        } else {
+            let sum = self.cut(|share| add(&up(share), &shared(share)));
+            add(&self.sum(update_at, sum)?, &residual)
+        }))
+    }
+
+    fn show(&mut self, what: Shown, values: &mut [f32]) {
+        if let Some(observer) = &mut self.observer {
+            observer(what, values);
+        }
+    }
+
+    /// The units of a row split that this rank computes: heads, hidden units, tokens.
+    fn mine(&self, n: usize) -> Range<usize> {
+        match self.mode {
+            Mode::One(_) => 0..n,
+            Mode::Rank { rank, .. } => half(rank, n),
+        }
+    }
+
+    /// What this rank gives to a sum that the plan cuts: `part` over its share of the columns. A
+    /// single rank gives the whole sum, in its order.
+    fn cut(&self, part: impl Fn(Share) -> Vec<f32>) -> Vec<f32> {
+        match self.mode {
+            Mode::One(Sums::AsBuilt) => part(Share::All),
+            Mode::One(Sums::RankRoot) => add(&part(Share::Half(0)), &part(Share::Half(1))),
+            Mode::Rank { rank, .. } => part(Share::Half(rank)),
+        }
+    }
+
+    /// Sends this rank's part of the sum of `point` on its way.
+    fn post(&mut self, point: usize, part: Vec<f32>) -> Result<(), TpError> {
+        if let Mode::Rank { exchange, .. } = &mut self.mode {
+            exchange.post(point, Op::AllReduce, &part)?;
+        }
+        assert!(self.held[point].replace(part).is_none(), "point {point} is posted twice");
+        Ok(())
+    }
+
+    /// The sum of a posted point.
+    fn wait(&mut self, point: usize) -> Result<Vec<f32>, TpError> {
+        let mut sum = self.held[point].take().expect("a sum is waited for before it is posted");
+        if let Mode::Rank { exchange, timeout, .. } = &mut self.mode {
+            exchange.wait(point, &mut sum, *timeout)?;
+        }
+        self.show(Shown::Point(point), &mut sum);
+        Ok(sum)
+    }
+
+    fn sum(&mut self, point: usize, part: Vec<f32>) -> Result<Vec<f32>, TpError> {
+        self.post(point, part)?;
+        self.wait(point)
+    }
+
+    /// The index of the highest of each row's `n` logits, ties to the lower. A rank knows its half of
+    /// them: the two exchange their [`CANDIDATES`] best.
+    fn best(&mut self, point: usize, logits: &[f32], n: usize) -> Result<Vec<u32>, TpError> {
+        let mine = self.mine(n);
+        let own = logits.chunks(n).map(|row| top_candidates(&row[mine.clone()], mine.start as u32, BEST));
+        let own: Vec<f32> = own.flat_map(|c| pack_candidates(&c)).collect();
+        let row = 2 * BEST;
+        let mut merged = match &mut self.mode {
+            Mode::One(_) => own,
+            Mode::Rank { exchange, timeout, .. } => {
+                let mut both = vec![0.0; 2 * own.len()];
+                exchange.all_gather(point, &own, &mut both, *timeout)?;
+                let (first, second) = both.split_at(own.len());
+                let merge = |(a, b)| pack_candidates(&merge_candidates(&unpack_candidates(a), &unpack_candidates(b), BEST));
+                first.chunks(row).zip(second.chunks(row)).flat_map(merge).collect()
+            }
+        };
+        self.show(Shown::Point(point), &mut merged);
+        Ok(merged.chunks(row).map(|row| unpack_candidates(row)[0].token).collect())
+    }
+
+    /// The logits of this rank's rows of `head` for every row of `x`.
+    fn logits(&self, head: &Grouped, x: &[f32]) -> Vec<f32> {
+        let mine = self.mine(head.rows);
+        x.chunks(D).flat_map(|x| fill(head.rows, &mine, |row| head.dot(row, x, 0..D))).collect()
+    }
+
+    /// The hidden units of a dense network that this rank computes.
+    fn hidden(&self, w1: &Grouped, x: &[f32]) -> Vec<f32> {
+        let mine = self.mine(w1.rows);
+        x.chunks(w1.cols).flat_map(|x| fill(w1.rows, &mine, |unit| relu2_bf16(bf16(w1.dot(unit, x, 0..w1.cols)), CLAMP))).collect()
+    }
+
+    /// The GDP mixer up to its output projection (K03, K09): row after row, the heads of this rank.
+    fn gdp(&mut self, x: &[f32]) -> Vec<f32> {
+        let heads = self.mine(GDP_HEADS);
+        let mut state = self.state.gdp.clone();
+        self.ring.clear();
+        let mut out = Vec::with_capacity(x.len() / D * GDP_OUT);
+        for x in x.chunks(D) {
+            let heads: Vec<_> =
+                (0..GDP_HEADS).map(|h| if heads.contains(&h) { gdp_head(&self.weights.gdp, &mut state, h, x) } else { [f32::NAN; DV] }).collect();
+            out.extend(heads.concat());
+            self.ring.push(state.clone());
+        }
+        out
+    }
+
+    fn dsa(&self, layer: usize) -> &Dsa {
+        if layer == 0 {
+            &self.weights.dsa
+        } else {
+            &self.weights.drafter.dsa
+        }
+    }
+
+    /// Writes the KV rows and indexer keys of the rows `x` from position `at` on (K03, K11). Keys and
+    /// values are on both ranks; a rank computes the queries of its heads.
+    fn append(&mut self, layer: usize, x: &[f32], at: usize) -> Queries {
+        let heads = self.mine(HEADS);
+        let mine = heads.start * HEAD_DIM..heads.end * HEAD_DIM;
+        let mut queries = Queries { q: Vec::new(), index_q: Vec::new(), head_weights: Vec::new() };
+        let mut rows = Vec::new();
+        for x in x.chunks(D) {
+            let w = self.dsa(layer);
+            let project = |rows: Range<usize>| -> Vec<f32> { round(w.qkv_proj.rows_of(rows, x)) };
+            queries.q.extend(fill(HEADS * HEAD_DIM, &mine, |row| bf16(w.qkv_proj.dot(row, x, 0..D))));
+            let (key, value) = (project(HEADS * HEAD_DIM..(HEADS + 1) * HEAD_DIM), project((HEADS + 1) * HEAD_DIM..(HEADS + 2) * HEAD_DIM));
+            let projected: Vec<f32> = (0..IDX_DIM + IDX_HEADS).map(|row| dot_lanes(w.wk_wp.row(row), x)).collect();
+            let index = fp8_row(&layer_norm(&projected[..IDX_DIM], &w.k_norm));
+            rows.push(KvRow { key: fp8_row(&key), value: fp8_row(&value), index });
+            let scale = 1.0 / ((IDX_DIM as f32).sqrt() * (IDX_HEADS as f32).sqrt());
+            queries.head_weights.extend(projected[IDX_DIM..].iter().map(|v| v * scale));
+            queries.index_q.extend(round(w.wq_b.rows_of(0..IDX_HEADS * IDX_DIM, &round(layer_norm(x, &w.q_norm)))));
+        }
+        let kv = &mut self.state.kv[layer];
+        assert!(at <= kv.len(), "a gap in the KV rows");
+        kv.truncate(at);
+        kv.extend(rows);
+        queries
+    }
+
+    /// Attention of the rows `rows` of a pass that started at position `at`, with its output projection.
+    fn attention(&self, layer: usize, queries: &Queries, rows: Range<usize>, at: usize) -> Vec<f32> {
+        let out: Vec<f32> = rows.flat_map(|row| self.attend(&self.state.kv[layer][..at + row + 1], queries, row)).collect();
+        self.cut(|share| columns(&self.dsa(layer).o_proj, &out, share))
+    }
+
+    /// The heads of this rank for one row, over the visible positions that the indexer picks (K11, K12).
+    fn attend(&self, visible: &[KvRow], queries: &Queries, row: usize) -> Vec<f32> {
+        let index_q = &queries.index_q[row * IDX_HEADS * IDX_DIM..][..IDX_HEADS * IDX_DIM];
+        let head_weights = &queries.head_weights[row * IDX_HEADS..][..IDX_HEADS];
+        let mut picked: Vec<usize> = (0..visible.len()).collect();
+        if visible.len() > TOP_K {
+            let score = |kv: &KvRow| -> f32 { index_q.chunks(IDX_DIM).zip(head_weights).map(|(q, w)| w * dot(q, &kv.index).max(0.0)).sum() };
+            let scores: Vec<f32> = visible.iter().map(score).collect();
+            // The highest scores, ties to the later position; then in order of position.
+            picked.sort_by(|&a, &b| compare(scores[b], scores[a]).then(b.cmp(&a)));
+            picked.truncate(TOP_K);
+            picked.sort_unstable();
+        }
+        let mut out = vec![f32::NAN; HEADS * HEAD_DIM];
+        for h in self.mine(HEADS) {
+            let q = &queries.q[(row * HEADS + h) * HEAD_DIM..][..HEAD_DIM];
+            let scores: Vec<f32> = picked.iter().map(|&p| dot(&visible[p].key, q) * (1.0 / (HEAD_DIM as f32).sqrt())).collect();
+            let highest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let shares: Vec<f32> = scores.iter().map(|v| (v - highest).exp()).collect();
+            let total: f32 = shares.iter().sum();
+            let head = &mut out[h * HEAD_DIM..][..HEAD_DIM];
+            head.fill(0.0);
+            for (share, &p) in shares.iter().zip(&picked) {
+                head.iter_mut().zip(&visible[p].value).for_each(|(o, v)| *o += share / total * v);
+            }
+        }
+        round(out)
+    }
+
+    /// The routed experts of the rows `x`, up to the sum over the experts of a row (K05, K03, K06 or K08).
+    fn routed(&self, moe: &Moe, x: &[f32]) -> Vec<f32> {
+        let mine = self.mine(HIDDEN);
+        let row = |x: &[f32]| {
+            let mut input = moe.latent_down.rows_of(0..LATENT, x);
+            if moe.rotated {
+                wht64(&mut input, SIGN_MASK);
+            }
+            input.iter_mut().for_each(|v| *v = fp16(*v));
+            let experts = route(moe, x).into_iter().map(|(expert, weight)| {
+                let expert = &moe.experts[expert];
+                let mut hidden = fill(HIDDEN, &mine, |unit| relu2_f32(dot(expert.w1.row(unit), &input), CLAMP) * 0.25);
+                if moe.rotated {
+                    // Whole blocks of 64 hidden units: a rank rotates its own.
+                    wht64(&mut hidden[mine.clone()], SIGN_MASK);
+                }
+                hidden.iter_mut().for_each(|v| *v = fp16(*v));
+                (expert, hidden, weight)
+            });
+            let experts: Vec<(&Expert, Vec<f32>, f32)> = experts.collect();
+            self.cut(|share| {
+                let units = share.of(HIDDEN);
+                let of = |latent: usize, (expert, hidden, weight): &(&Expert, Vec<f32>, f32)| {
+                    dot(&expert.w2.row(latent)[units.clone()], &hidden[units.clone()]) * weight * 4.0
+                };
+                (0..LATENT).map(|latent| experts.iter().map(|e| of(latent, e)).sum()).collect()
+            })
+        };
+        x.chunks(D).flat_map(row).collect()
+    }
+}
+
+/// The three residual streams of every row, in BF16 (K01, K02).
+struct Wide(Vec<f32>);
+
+impl Wide {
+    /// The embedding of each token, in all three streams.
+    fn new(embed: &Matrix, ids: &[u32]) -> Wide {
+        Wide(ids.iter().flat_map(|&id| [embed.row(id as usize); 3].concat()).collect())
+    }
+
+    /// The streams mixed by `logits`, normed with `weight`.
+    fn read(&self, logits: &[f32], weight: &[f32]) -> Vec<f32> {
+        let g: Vec<f32> = logits.iter().map(|&v| sigmoid(v)).collect();
+        let row = |s: &[f32]| -> Vec<f32> { (0..D).map(|i| g[0] * s[i] + g[1] * s[D + i] + g[2] * s[2 * D + i]).collect() };
+        self.0.chunks(3 * D).flat_map(|streams| normed(&row(streams), weight)).collect()
+    }
+
+    /// Lets a sublayer's update into the streams, by the write and retention logits of `logits`.
+    fn write(&mut self, logits: &Matrix, update: &[f32]) {
+        for (streams, update) in self.0.chunks_mut(3 * D).zip(update.chunks(D)) {
+            for (s, stream) in streams.chunks_mut(D).enumerate() {
+                let (write, retain) = (2.0 * sigmoid(logits.row(1)[s]), 1.0 - 0.1 * sigmoid(-logits.row(2)[s]));
+                stream.iter_mut().zip(update).for_each(|(v, u)| *v = bf16(*v * retain + write * u));
+            }
+        }
+    }
+}
+
+/// One token through head `h` of the GDP mixer (K09): convolution, decay, reflections, read, gate, norm.
+fn gdp_head(w: &Gdp, state: &mut GdpState, h: usize, x: &[f32]) -> [f32; DV] {
+    let input = |channel: usize| bf16(w.wqkv_gate.dot(channel, x, 0..D));
+    let conv = &mut state.conv;
+    let mut mixed = |channels: Range<usize>| -> Vec<f32> {
+        let one = |channel: usize| {
+            let (seen, c, u) = (&mut conv[channel * (CONV - 1)..][..CONV - 1], w.conv1d.row(channel), input(channel));
+            let sum = seen[0] * c[0] + seen[1] * c[1] + seen[2] * c[2] + u * c[3];
+            seen.rotate_left(1);
+            seen[2] = u;
+            silu(sum)
+        };
+        channels.map(one).collect()
+    };
+    // The parts lie one after the other, each head by head.
+    let unit = |vector: &[f32]| -> Vec<f32> {
+        let scale = 1.0 / (vector.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt();
+        vector.iter().map(|v| v * scale).collect()
+    };
+    let part = |first: usize, unit: usize, len: usize| first + unit * len..first + (unit + 1) * len;
+    let query = mixed(part(0, h, DK));
+    let project = |row: usize| dot(w.decay_beta.row(row), x);
+    let s = &mut state.s[h * DV * DK..][..DV * DK];
+    let decay = (-w.decay.row(0)[h].exp() * softplus(project(h) + w.decay.row(1)[h])).exp();
+    s.iter_mut().for_each(|v| *v *= decay);
+    for j in h * NH..(h + 1) * NH {
+        let step = sigmoid(project(GDP_HEADS + j));
+        let key = unit(&mixed(part(GDP_Q, j, DK)));
+        let value = mixed(part(GDP_Q + GDP_K, j, DV));
+        for (row, value) in s.chunks_mut(DK).zip(&value) {
+            let change = (value - dot(row, &key)) * step;
+            row.iter_mut().zip(&key).for_each(|(s, k)| *s += change * k);
+        }
+    }
+    let query: Vec<f32> = unit(&query).into_iter().map(|v| v * (1.0 / (DK as f32).sqrt())).collect();
+    let mut y = [0f32; DV];
+    for (a, (y, row)) in y.iter_mut().zip(s.chunks(DK)).enumerate() {
+        *y = dot(row, &query) * silu(input(CHANNELS + h * DV + a));
+    }
+    let scale = 1.0 / (y.iter().map(|v| v * v).sum::<f32>() / DV as f32 + 1e-5).sqrt();
+    y.iter_mut().zip(&w.o_norm.values[h * DV..]).for_each(|(y, norm)| *y = bf16(*y * scale * norm));
+    y
+}
+
+/// The experts of one token and their weights (K05): the highest `sigmoid(logit) + bias`, ties to the lower id.
+fn route(moe: &Moe, x: &[f32]) -> Vec<(usize, f32)> {
+    let scores: Vec<f32> = (0..EXPERTS).map(|e| sigmoid(dot(moe.gate.row(e), x))).collect();
+    let key = |e: usize| scores[e] + moe.router_biases.values[e];
+    let mut order: Vec<usize> = (0..EXPERTS).collect();
+    order.sort_by(|&a, &b| compare(key(b), key(a)).then(a.cmp(&b)));
+    order.truncate(ROUTED);
+    let total: f32 = order.iter().map(|&e| scores[e]).sum();
+    order.into_iter().map(|e| (e, scores[e] / total * ROUTED_SCALE)).collect()
+}
+
+/// `n` values of which only those of `mine` are computed; NaN for the rest.
+fn fill(n: usize, mine: &Range<usize>, value: impl Fn(usize) -> f32) -> Vec<f32> {
+    (0..n).map(|i| if mine.contains(&i) { value(i) } else { f32::NAN }).collect()
+}
+
+/// The sums of `W·x` over the columns of `share`, for every row of `x`.
+fn columns(w: &Grouped, x: &[f32], share: Share) -> Vec<f32> {
+    x.chunks(w.cols).flat_map(|x| (0..w.rows).map(move |row| w.dot(row, x, share.of(w.cols)))).collect()
+}
+
+/// RMSNorm of every row of `x`, in BF16.
+fn normed(x: &[f32], weight: &[f32]) -> Vec<f32> {
+    x.chunks(weight.len()).flat_map(|x| rms_norm(x, weight)).map(bf16).collect()
+}
+
+/// LayerNorm; `norm` holds the weight and, below it, the bias.
+fn layer_norm(x: &[f32], norm: &Matrix) -> Vec<f32> {
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let variance = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let scale = 1.0 / (variance + 1e-6).sqrt();
+    x.iter().zip(norm.row(0).iter().zip(norm.row(1))).map(|(v, (weight, bias))| (v - mean) * scale * weight + bias).collect()
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// The dot product in the order that K11 defines for the indexer's projection: 64 strided sums, then
+/// neighbours, then pairs at distance 16, 8, 4, 2, 1.
+fn dot_lanes(a: &[f32], b: &[f32]) -> f32 {
+    let mut strided = [0f32; 64];
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        strided[i % 64] += a * b;
+    }
+    let mut lanes: Vec<f32> = strided.chunks(2).map(|pair| pair[0] + pair[1]).collect();
+    while lanes.len() > 1 {
+        let (low, high) = lanes.split_at(lanes.len() / 2);
+        lanes = add(low, high);
+    }
+    lanes[0]
+}
+
+fn add(a: &[f32], b: &[f32]) -> Vec<f32> {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| a + b).collect()
+}
+
+/// Every value in BF16.
+fn round(values: Vec<f32>) -> Vec<f32> {
+    values.into_iter().map(bf16).collect()
+}
+
+/// The order of two values that a rank must know: a NaN here is a weight it may not read.
+fn compare(a: f32, b: f32) -> std::cmp::Ordering {
+    a.partial_cmp(&b).expect("a rank compares a value that only its peer has")
+}

@@ -22,8 +22,10 @@
 //!   machine a test runs on.
 //! - [`rankops`]: the CPU reference of the operations a rank view cuts, on one rank and on two.
 //!   `tests/parity.rs` holds the two against each other.
-//! - [`fixture`] and [`scalar`]: the weights of the engine's tiny fixture and its number formats,
-//!   and what one rank may read of them.
+//! - [`step`], [`fixture`] and [`scalar`]: the whole decode step of the engine's tiny fixture — its
+//!   weights, its number formats, its drafter — on one rank or on two over any [`Transport`].
+//!   `tests/fixture_step.rs` holds one rank to values recorded from the engine and two ranks to
+//!   one: gate G-T2 on a CPU.
 //! - [`overlap`]: a step on one time axis — kernels at the roofline, exchanges over the link —
 //!   under the blocking schedule of ADR-009 and under one that hides exchanges behind work.
 //! - `tcp` (Linux): `TcpTransport`, the [`Transport`] between processes — loopback or LAN —
@@ -56,6 +58,7 @@ pub mod rankview;
 pub mod scalar;
 pub mod session;
 pub mod simlink;
+pub mod step;
 #[cfg(target_os = "linux")]
 pub mod tcp;
 pub mod transport;
