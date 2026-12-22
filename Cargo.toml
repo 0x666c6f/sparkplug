@@ -5,6 +5,7 @@ members = [
     "crates/sparkplug-format",
     "crates/sparkplug-cuda",
     "crates/sparkplug-models",
+    "crates/sparkplug-live",
     "crates/sparkplug-ssd-cache",
     "crates/sparkplug-server",
     "crates/sparkplug-otlp",
@@ -25,6 +26,7 @@ sparkplug-core = { path = "crates/sparkplug-core" }
 sparkplug-format = { path = "crates/sparkplug-format" }
 sparkplug-cuda = { path = "crates/sparkplug-cuda" }
 sparkplug-models = { path = "crates/sparkplug-models" }
+sparkplug-live = { path = "crates/sparkplug-live" }
 sparkplug-server = { path = "crates/sparkplug-server" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
 axum = "0.8"
