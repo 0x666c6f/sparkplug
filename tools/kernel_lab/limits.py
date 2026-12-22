@@ -444,8 +444,12 @@ def factor_bytes(g):
 
 def k09_parts(g, rows, factor=True, max_chain=GDP_MAX_CHAIN, pieces=1):
     """[(what, bytes)] of a k_gdp_step block, in the order of the kernel's layout; each starts at a multiple of 16.
-    pieces: a kernel that stages the gates' operands, weights and x, so many columns of d at a time (today: all)."""
+
+    pieces: a kernel that stages the gates' operands, weights and x, in so many parts of d (today: whole). A gate
+    is a sum over eight segments of d, added in order, so each part's segments can join a running sum before the
+    next part takes their place: the same additions. The recurrence later keeps value_dim floats a role there."""
     roles, channels = g.householder + 1, g.key_dim + g.householder * (g.key_dim + g.value_dim)
+    held = PREP_WARPS * 32 if pieces == 1 else max((ceil_div(PREP_WARPS, pieces) + 1) * 32, g.value_dim)
     return [
         ("gate weights", up(roles * ceil_div(g.d_model, pieces) * 2, 16)),
         ("x", up(rows * ceil_div(g.d_model, pieces) * 2, 16)),
@@ -455,7 +459,7 @@ def k09_parts(g, rows, factor=True, max_chain=GDP_MAX_CHAIN, pieces=1):
         ("o_norm", up(g.value_dim * 2, 16)),
         ("records", up(rows * g.record_floats * 4, 16)),
         ("1/norms", up(rows * roles * 4, 16)),
-        ("segments", up(roles * rows * PREP_WARPS * 32 * 4, 16)),
+        ("segments", up(roles * rows * held * 4, 16)),
         ("factor records", up(max_chain * factor_bytes(g), 16) if factor else 0),
     ]
 
@@ -778,7 +782,7 @@ def main(argv=None):
     ap.add_argument("--rows", type=parse_rows, help="such as 1-8 or 1,3,24")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=N", help="another geometry: " + ", ".join(f.name for f in fields(Geometry)))
     ap.add_argument("--max-chain", type=int, default=GDP_MAX_CHAIN, help="what if K09 staged so many factor records (kMaxChain)")
-    ap.add_argument("--pieces", type=int, default=1, help="what if K09 staged its gate weights and x in so many pieces")
+    ap.add_argument("--pieces", type=int, default=1, help="what if K09 staged its gate weights and x in so many pieces, one after the other")
     a = ap.parse_args(argv)
     try:
         g = replace(NANO, **{k: int(v) for k, _, v in (s.partition("=") for s in a.set)})

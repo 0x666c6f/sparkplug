@@ -521,12 +521,13 @@ class Model(unittest.TestCase):
         self.assertEqual(four.exception.need, 109_296)
 
     def test_k09_eight_rows_need_more_than_halves(self):
-        """R2 of the ideation backlog: eight rows a window, seven factor records, the gates' operands in halves."""
+        """R2 of the ideation backlog: eight rows a window, seven factor records, the gates' operands in halves.
+        Halves take six rows, quarters all eight."""
         most = {}
-        for pieces in (1, 2, 4, 8, 16):
+        for pieces in (1, 2, 4, 8):
             need = [sum(b for _, b in limits.k09_parts(NANO, rows, max_chain=7, pieces=pieces)) for rows in range(1, 9)]
             most[pieces] = sum(n <= limits.GDP_SMEM for n in need), need[-1]
-        self.assertEqual(most, {1: (3, 167_792), 2: (5, 130_928), 4: (6, 112_496), 8: (7, 103_280), 16: (8, 98_672)})
+        self.assertEqual(most, {1: (3, 167_792), 2: (6, 118_640), 4: (8, 92_016), 8: (8, 78_704)})
         self.assertEqual(limits.k09_parts(NANO, 4), limits.k09_parts(NANO, 4, pieces=1))
 
     def test_a_kernel_the_budget_does_not_have(self):
