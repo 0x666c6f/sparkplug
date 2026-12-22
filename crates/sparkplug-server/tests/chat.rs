@@ -241,7 +241,9 @@ async fn a10_invalid_requests_are_refused_before_anything_is_submitted() {
         (r#"{"messages": [{"role": "user", "content": "hi"}]}"#.into(), StatusCode::BAD_REQUEST, "invalid_value", Some("model")),
         (r#"{"model": "spark"}"#.into(), StatusCode::BAD_REQUEST, "invalid_value", Some("messages")),
         (r#"{"model": "spark", "messages": []}"#.into(), StatusCode::BAD_REQUEST, "invalid_value", Some("messages")),
-        (body(r#""n": 2"#), StatusCode::BAD_REQUEST, "n_not_supported", Some("n")),
+        (body(r#""n": 0"#), StatusCode::BAD_REQUEST, "invalid_value", Some("n")),
+        (body(r#""n": 129"#), StatusCode::BAD_REQUEST, "invalid_value", Some("n")),
+        (body(r#""n": "2""#), StatusCode::BAD_REQUEST, "invalid_value", Some("n")),
         (body(r#""response_format": {"type": "json_object"}"#), StatusCode::BAD_REQUEST, "unsupported_parameter", Some("response_format")),
         (body(r#""response_format": {"type": "json_schema", "json_schema": {}}"#), StatusCode::BAD_REQUEST, "unsupported_parameter", Some("response_format")),
         (body(r#""temperature": 3"#), StatusCode::BAD_REQUEST, "invalid_value", Some("temperature")),
@@ -1129,4 +1131,343 @@ async fn a42_streams_feed_the_sse_gap_histogram_and_the_request_counters() {
     assert!(m.contains("sparkplug_sse_event_gap_seconds_count 3\n"), "{m}");
     assert!(m.contains("sparkplug_requests_total{outcome=\"stop\"} 1\n"), "{m}");
     assert!(m.contains("sparkplug_request_seconds_count 1\n"), "{m}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Several choices (`n`).
+// ---------------------------------------------------------------------------------------------
+
+fn started(prompt_tokens: u32) -> Event {
+    Event::Started { prompt_tokens, cached_tokens: 0, queue_wait: Duration::ZERO }
+}
+
+fn tokens(ids: &[u32]) -> Event {
+    Event::Tokens { ids: ids.iter().copied().collect(), logprobs: None }
+}
+
+fn ended(reason: FinishReason) -> Event {
+    Event::Finished { reason, usage: Usage::default(), timings: Timings::default() }
+}
+
+fn submitted(rig: &Rig) -> usize {
+    rig.source.requests.lock().unwrap().len()
+}
+
+/// Whatever the server still wants to submit, it has submitted by now.
+async fn settled(rig: &Rig) -> usize {
+    tokio::time::sleep(20 * MS).await;
+    submitted(rig)
+}
+
+#[tokio::test]
+async fn a50_n_choices_are_n_answers_to_one_prompt() {
+    let rig = scripted(server_config());
+    let scripts: [&[&[&str]]; 3] =
+        [&[&["Red", "."], &["</s>"]], &[&["[THINK]", "Hm", "[/THINK]"], &["Green", "</s>"]], &[&["[TOOL_CALLS]", "get_weather", "[ARGS]", "{}", "</s>"]]];
+    let play = |rig: &Rig| {
+        rig.source.script_cached(rig.steps(scripts[0]), 64);
+        scripts[1..].iter().for_each(|s| rig.say(s));
+    };
+    play(&rig);
+    let ask = body(&format!(r#"{WEATHER}, "n": 3, "seed": 42, "max_tokens": 50, "temperature": 0.7"#));
+    let v = rig.complete(&ask).await;
+    let choices = v["choices"].as_array().unwrap();
+    assert_eq!(choices.iter().map(|c| c["index"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(choices.iter().map(|c| c["finish_reason"].as_str().unwrap()).collect::<Vec<_>>(), ["stop", "stop", "tool_calls"]);
+    assert_eq!(choices[0]["message"], json!({"role": "assistant", "content": "Red."}));
+    assert_eq!(choices[1]["message"], json!({"role": "assistant", "content": "Green", "reasoning": "Hm"}));
+    assert_eq!(choices[2]["message"]["tool_calls"][0]["function"]["name"], "get_weather");
+    // The prompt counts once, the tokens of every choice do.
+    let requests = std::mem::take(&mut *rig.source.requests.lock().unwrap());
+    let completion: usize = scripts.iter().flat_map(|s| rig.steps(s)).map(|step| step.len()).sum();
+    let prompt = requests[0].prompt.len();
+    assert_eq!(
+        v["usage"],
+        json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
+               "prompt_tokens_details": {"cached_tokens": 64}, "completion_tokens_details": {"reasoning_tokens": rig.ids(&["Hm"]).len() + 2}})
+    );
+    // Three requests to the engine, which differ in their seeds only: the first has the client's.
+    assert_eq!(requests.len(), 3);
+    for r in &requests[1..] {
+        assert_eq!((&r.prompt, r.max_new_tokens, &r.stop_token_ids, r.cache), (&requests[0].prompt, 50, &requests[0].stop_token_ids, requests[0].cache));
+        assert_eq!(r.sampling.temperature, 0.7);
+    }
+    let seeds: Vec<u64> = requests.iter().map(|r| r.sampling.seed).collect();
+    assert!(seeds[0] == 42 && seeds[1] != 42 && seeds[2] != 42 && seeds[1] != seeds[2], "{seeds:?}");
+    // The same request draws the same choices again, and more of them begin with the same ones.
+    play(&rig);
+    rig.complete(&ask.replace("\"n\": 3", "\"n\": 4")).await;
+    let again: Vec<u64> = rig.source.requests.lock().unwrap().iter().map(|r| r.sampling.seed).collect();
+    assert_eq!(again[..3], seeds[..]);
+    // One request for the operator, whatever the number of its choices.
+    let m = rig.metrics().await;
+    assert!(m.contains("sparkplug_requests_total{outcome=\"tool_calls\"} 2\n") && m.contains("sparkplug_request_seconds_count 2\n"), "{m}");
+}
+
+/// The first choice reads the prompt; the others go on from its state, so they wait for it. No more
+/// of them are in the engine than it runs side by side.
+#[tokio::test]
+async fn a51_the_other_choices_wait_until_the_first_has_read_the_prompt() {
+    let rig = scripted(server_config());
+    assert_eq!(rig.engine.config().max_concurrency, 2);
+    rig.source.manual();
+    let app = rig.app.clone();
+    let answer = tokio::spawn(async move { answer_to(&app, &body(r#""n": 4"#)).await });
+    let first = rig.source.feed(0).await;
+    assert_eq!(settled(&rig).await, 1, "the prompt is being read");
+    first.send(started(5)).await.unwrap();
+    let second = rig.source.feed(1).await;
+    assert_eq!(settled(&rig).await, 2, "two at a time");
+    // The first one still generates when the second ends: a third goes at once.
+    second.send(started(5)).await.unwrap();
+    second.send(tokens(&rig.ids(&["b", "</s>"]))).await.unwrap();
+    second.send(ended(FinishReason::Stop)).await.unwrap();
+    let third = rig.source.feed(2).await;
+    assert_eq!(settled(&rig).await, 3);
+    first.send(tokens(&rig.ids(&["a", "</s>"]))).await.unwrap();
+    first.send(ended(FinishReason::Stop)).await.unwrap();
+    let fourth = rig.source.feed(3).await;
+    for (feed, text) in [(fourth, "d"), (third, "c")] {
+        feed.send(started(5)).await.unwrap();
+        feed.send(tokens(&rig.ids(&[text]))).await.unwrap();
+        feed.send(ended(FinishReason::Length)).await.unwrap();
+    }
+    let v = answer.await.unwrap();
+    let said: Vec<(&str, &str)> =
+        v["choices"].as_array().unwrap().iter().map(|c| (c["message"]["content"].as_str().unwrap(), c["finish_reason"].as_str().unwrap())).collect();
+    assert_eq!(said, [("a", "stop"), ("b", "stop"), ("c", "length"), ("d", "length")], "in the order of the choices, not of their ends");
+    let m = rig.metrics().await;
+    assert!(m.contains("sparkplug_requests_total{outcome=\"length\"} 1\n") && m.contains("sparkplug_requests_total{outcome=\"stop\"} 0\n"), "{m}");
+}
+
+/// A request that leaves nothing in the cache has no state to share: its choices do not wait.
+#[tokio::test]
+async fn a52_choices_that_share_nothing_do_not_wait_for_each_other() {
+    for policy in ["bypass", "use_only"] {
+        let rig = scripted(server_config());
+        rig.source.manual();
+        let (app, request) = (rig.app.clone(), body(&format!(r#""n": 3, "x_cache": "{policy}""#)));
+        let answer = tokio::spawn(async move { answer_to(&app, &request).await });
+        rig.source.feed(1).await;
+        assert_eq!(settled(&rig).await, 2, "{policy}: both places, before anything was read");
+        for i in 0..3 {
+            let feed = rig.source.feed(i).await;
+            feed.send(started(5)).await.unwrap();
+            feed.send(tokens(&rig.ids(&["x", "</s>"]))).await.unwrap();
+            feed.send(ended(FinishReason::Stop)).await.unwrap();
+        }
+        assert_eq!(answer.await.unwrap()["choices"].as_array().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn a53_a_stream_of_several_choices_tells_them_apart_by_index() {
+    let rig = scripted(server_config());
+    let scripts: [&[&[&str]]; 3] = [
+        &[&["Hel"], &["lo", "</s>"]],
+        &[&["[THINK]", "why"], &["[/THINK]", "So"], &["."]],
+        &[&["[TOOL_CALLS]", "get_weather", "[ARGS]"], &["{", "}", "[TOOL_CALLS]", "now", "[ARGS]", "1", "</s>"]],
+    ];
+    scripts.iter().for_each(|s| rig.say(s));
+    let ask = body(&format!(r#"{WEATHER}, "n": 3, "stream": true, "stream_options": {{"include_usage": true}}"#));
+    let events = rig.stream(&ask).await;
+    let chunks = chunks_of(&events);
+    let id = chunks[0]["id"].clone();
+    assert!(chunks.iter().all(|c| c["id"] == id && c["object"] == "chat.completion.chunk"), "one completion");
+    // The role chunk, the deltas and the finish chunk of each choice, in this order.
+    for i in 0..3 {
+        let own: Vec<&Value> = chunks.iter().filter(|c| c["choices"][0]["index"] == i).collect();
+        assert_eq!(own[0]["choices"][0]["delta"], json!({"role": "assistant", "content": ""}), "choice {i}");
+        assert_eq!(own.iter().filter(|c| c["choices"][0]["delta"].get("role").is_some()).count(), 1);
+        assert!(
+            own[..own.len() - 1].iter().all(|c| c["choices"][0]["finish_reason"].is_null()) && !own[own.len() - 1]["choices"][0]["finish_reason"].is_null()
+        );
+    }
+    let all = assemble_choices(&chunks, 3);
+    assert_eq!((all[0].content.as_str(), all[0].finish_reason.as_deref()), ("Hello", Some("stop")));
+    assert_eq!((all[1].reasoning.as_str(), all[1].content.as_str(), all[1].finish_reason.as_deref()), ("why", "So.", Some("length")));
+    let calls: Vec<(&str, &str)> = all[2].tool_calls.iter().map(|(_, name, args)| (name.as_str(), args.as_str())).collect();
+    assert_eq!((calls, all[2].finish_reason.as_deref()), (vec![("get_weather", "{}"), ("now", "1")], Some("tool_calls")));
+    // One usage chunk, for all of them, after the last choice.
+    let completion: usize = scripts.iter().flat_map(|s| rig.steps(s)).map(|step| step.len()).sum();
+    assert_eq!(chunks.iter().filter(|c| c.get("usage").is_some()).count(), 1);
+    assert_eq!(chunks.last().unwrap()["usage"]["completion_tokens"], completion);
+    assert_eq!(chunks.last().unwrap()["usage"]["prompt_tokens"], rig.source.last().prompt.len());
+}
+
+/// Choices that generate at the same time reach the client as they come, none before another's end.
+#[tokio::test]
+async fn a54_the_choices_of_a_stream_flow_side_by_side() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let rig = scripted(server_config());
+    rig.source.manual();
+    let mut stream = rig.app.clone().oneshot(chat(&body(r#""n": 2, "stream": true"#))).await.unwrap().into_body();
+    let mut next = async || {
+        let frame = tokio::time::timeout(STUCK, stream.frame()).await.expect("nothing comes").unwrap().unwrap();
+        let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+        match &sse_events(&text)[..] {
+            [SseEvent::Data(v)] => {
+                let c = &v["choices"][0];
+                format!("{} {}", c["index"], if c["finish_reason"].is_null() { &c["delta"]["content"] } else { &c["finish_reason"] })
+            }
+            other => format!("{other:?}"),
+        }
+    };
+    let first = rig.source.feed(0).await;
+    first.send(started(5)).await.unwrap();
+    assert_eq!(next().await, r#"0 """#);
+    let second = rig.source.feed(1).await;
+    second.send(started(5)).await.unwrap();
+    assert_eq!(next().await, r#"1 """#);
+    for (feed, text, want) in [(&second, "B", r#"1 "B""#), (&first, "A", r#"0 "A""#), (&first, "a", r#"0 "a""#), (&second, "b", r#"1 "b""#)] {
+        feed.send(tokens(&rig.ids(&[text]))).await.unwrap();
+        assert_eq!(next().await, want);
+    }
+    second.send(ended(FinishReason::Length)).await.unwrap();
+    assert_eq!(next().await, r#"1 "length""#);
+    first.send(tokens(&rig.ids(&["!"]))).await.unwrap();
+    assert_eq!(next().await, r#"0 "!""#, "the other one goes on");
+    first.send(ended(FinishReason::Length)).await.unwrap();
+    assert_eq!((next().await, next().await), (r#"0 "length""#.to_owned(), "[Done]".to_owned()));
+}
+
+/// The queue may be full of other requests when a further choice wants in. The request was taken, so
+/// it waits; only its first choice can be refused.
+#[tokio::test]
+async fn a55_a_full_queue_delays_a_further_choice_and_refuses_the_first() {
+    let rig = scripted(server_config());
+    rig.source.manual();
+    let app = rig.app.clone();
+    let answer = tokio::spawn(async move { answer_to(&app, &body(r#""n": 2"#)).await });
+    let first = rig.source.feed(0).await;
+    rig.source.reject_next(Rejected::QueueFull);
+    first.send(started(5)).await.unwrap();
+    // It is asked again without anything else happening.
+    let second = rig.source.feed(1).await;
+    for (feed, text) in [(first, "a"), (second, "b")] {
+        feed.send(started(5)).await.unwrap();
+        feed.send(tokens(&rig.ids(&[text, "</s>"]))).await.unwrap();
+        feed.send(ended(FinishReason::Stop)).await.unwrap();
+    }
+    let v = answer.await.unwrap();
+    assert_eq!((v["choices"][0]["message"]["content"].as_str(), v["choices"][1]["message"]["content"].as_str()), (Some("a"), Some("b")));
+    rig.source.reject_next(Rejected::QueueFull);
+    let (status, v) = rig.post(&body(r#""n": 2"#)).await;
+    assert_eq!((status, error_code(&v).as_str()), (StatusCode::TOO_MANY_REQUESTS, "queue_full"));
+    let m = rig.metrics().await;
+    assert!(m.contains("sparkplug_requests_total{outcome=\"rejected\"} 1\n") && m.contains("sparkplug_requests_total{outcome=\"stop\"} 1\n"), "{m}");
+}
+
+/// One choice cannot fail alone: the client asked for all of them. And whoever leaves, leaves all.
+#[tokio::test]
+async fn a56_a_failure_or_a_client_that_leaves_ends_every_choice() {
+    let rig = scripted(server_config());
+    rig.source.manual();
+    let app = rig.app.clone();
+    let answer = tokio::spawn(async move { call(&app, chat(&body(r#""n": 3"#))).await });
+    rig.source.feed(0).await.send(started(5)).await.unwrap();
+    let second = rig.source.feed(1).await;
+    second.send(started(5)).await.unwrap();
+    second.send(Event::Failed(EngineError::Device("non-finite logits".into()))).await.unwrap();
+    let (status, _, text) = answer.await.unwrap();
+    assert_eq!((status, error_code(&serde_json::from_str(&text).unwrap()).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"));
+    assert!(rig.source.cancelled(0).await, "the choice that was fine is given up");
+    assert_eq!(settled(&rig).await, 2, "and the third is not asked for any more");
+
+    // The server is shutting down, and takes no further choice.
+    let app = rig.app.clone();
+    let answer = tokio::spawn(async move { call(&app, chat(&body(r#""n": 2, "stream": true"#))).await });
+    let first = rig.source.feed(2).await;
+    rig.source.reject_next(Rejected::NotAccepting);
+    first.send(started(5)).await.unwrap();
+    let events = sse_events(&answer.await.unwrap().2);
+    let Some(SseEvent::Data(last)) = events.last() else { panic!("{events:?}") };
+    assert_eq!(error_code(last), "shutting_down");
+
+    let app = rig.app.clone();
+    let answer = tokio::spawn(async move { call(&app, chat(&body(r#""n": 2"#))).await });
+    rig.source.feed(3).await.send(started(5)).await.unwrap();
+    rig.source.feed(4).await;
+    answer.abort();
+    assert!(rig.source.cancelled(3).await && rig.source.cancelled(4).await);
+    let m = rig.metrics().await;
+    assert!(m.contains("sparkplug_requests_total{outcome=\"failed\"} 2\n") && m.contains("sparkplug_requests_total{outcome=\"cancelled\"} 1\n"), "{m}");
+}
+
+/// Stop strings, budgets and log-probabilities are each choice's own.
+#[tokio::test]
+async fn a57_every_choice_has_its_own_stop_and_log_probabilities() {
+    let rig = scripted(server_config());
+    for stream in [false, true] {
+        rig.say(&[&["one END"], &["more", "</s>"]]);
+        rig.say(&[&["two"], &["2", "</s>"]]);
+        let request = body(&format!(r#""n": 2, "stop": "END", "logprobs": true, "top_logprobs": 1, "stream": {stream}"#));
+        let entries: Vec<Vec<Value>> = if stream {
+            let chunks = chunks_of(&rig.stream(&request).await);
+            let said: Vec<String> = assemble_choices(&chunks, 2).into_iter().map(|a| a.content).collect();
+            assert_eq!(said, ["one ", "two2"]);
+            let of = |i: u64| chunks.iter().filter(move |c| c["choices"][0]["index"] == i);
+            (0..2).map(|i| of(i).flat_map(|c| c["choices"][0]["logprobs"]["content"].as_array().cloned().unwrap_or_default()).collect()).collect()
+        } else {
+            let v = rig.complete(&request).await;
+            assert_eq!([&v["choices"][0], &v["choices"][1]].map(|c| c["message"]["content"].as_str().unwrap()), ["one ", "two2"]);
+            (0..2).map(|i| v["choices"][i]["logprobs"]["content"].as_array().unwrap().clone()).collect()
+        };
+        let names = |i: usize| entries[i].iter().map(|e| e["token"].as_str().unwrap()).collect::<String>();
+        assert_eq!((names(0).as_str(), names(1).as_str()), ("one END", "two2</s>"), "stream: {stream}");
+        assert!(entries.iter().all(|own| own[0]["logprob"].as_f64() == Some(Scripted::logprob(0) as f64)), "each counts from its first token");
+    }
+}
+
+/// The value of a counter of `/metrics`.
+async fn counter(rig: &Rig, series: &str) -> u64 {
+    let page = rig.metrics().await;
+    let line = page.lines().find(|l| l.starts_with(&format!("sparkplug_{series} "))).unwrap_or_else(|| panic!("no {series} in\n{page}"));
+    line.rsplit_once(' ').unwrap().1.parse().unwrap()
+}
+
+/// On the engine: the prompt is evaluated once. Each further choice forks the slot of the first and
+/// computes what follows the last checkpoint, at most 64 tokens; and it says what a request of its own
+/// with its seed would have said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a58_the_choices_share_one_evaluation_of_the_prompt() {
+    const N: usize = 5;
+    // Control characters are a token each.
+    fn ask(salt: u32, extra: &str) -> String {
+        let question: String = (0..300u32).map(|i| char::from_u32(1 + (i * i + salt * i) % 31).unwrap()).collect();
+        let question = json!(question);
+        format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": {question}}}], "max_tokens": 12, {extra}}}"#)
+    }
+    // Seeds as the server derives them, from a source that keeps what it is asked.
+    let probe = scripted(server_config());
+    probe.complete(&ask(0, &format!(r#""n": {N}, "seed": 7"#))).await;
+    let seeds: Vec<u64> = probe.source.requests.lock().unwrap().iter().map(|r| r.sampling.seed).collect();
+    let with = async |slots: u32| {
+        let options = || EngineOptions { slots, max_concurrency: slots, ..Default::default() };
+        let rig = real(server_config(), options());
+        // Two conversations: neither prompt is in the cache when it comes.
+        for (salt, sampling) in [(1, r#""temperature": 0"#), (2, r#""temperature": 1.5, "seed": 7"#)] {
+            let (read, computed) = (counter(&rig, "prompt_tokens_total").await, counter(&rig, "prefix_cache_recomputed_tokens_total").await);
+            let v = rig.complete(&ask(salt, &format!(r#""n": {N}, {sampling}"#))).await;
+            let said: Vec<&Value> = v["choices"].as_array().unwrap().iter().map(|c| &c["message"]).collect();
+            let prompt = v["usage"]["prompt_tokens"].as_u64().unwrap();
+            let (read, computed) = (counter(&rig, "prompt_tokens_total").await - read, counter(&rig, "prefix_cache_recomputed_tokens_total").await - computed);
+            assert_eq!((said.len(), read), (N, N as u64 * prompt), "the engine saw {N} prompts");
+            assert!(prompt > 300, "a prompt of {prompt} tokens shows little");
+            assert!(computed <= prompt + (N as u64 - 1) * 64, "{slots} slots: {computed} of {read} prompt tokens were computed, for a prompt of {prompt}");
+            // Each answer is the one its seed gives, whoever's state it went on from.
+            let alone = real(server_config(), options());
+            for (i, choice) in said.iter().enumerate() {
+                let own = sampling.replace("\"seed\": 7", &format!("\"seed\": {}", seeds[i]));
+                let single = alone.complete(&ask(salt, &format!(r#"{own}, "x_cache": "bypass""#))).await;
+                assert_eq!(**choice, single["choices"][0]["message"], "{slots} slots, {sampling}, choice {i}");
+            }
+            if sampling.contains("seed") {
+                assert!(said.iter().any(|m| **m != *said[0]), "at this temperature the choices differ: {said:?}");
+            }
+        }
+    };
+    // As many slots as leave one free, fewer than there are choices, and only one.
+    tokio::join!(with(6), with(2), with(1));
 }

@@ -46,11 +46,6 @@ impl ApiError {
         ApiError::bad_request("unsupported_content", Some(param), message)
     }
 
-    /// 400: `n` other than 1.
-    pub fn n_not_supported() -> ApiError {
-        ApiError::bad_request("n_not_supported", Some("n"), "only n = 1 is supported")
-    }
-
     /// 400: the rendered prompt does not leave room for one generated token. `param` is the field it
     /// comes from: `messages`, `prompt` or `input`.
     pub fn context_length_exceeded(param: &str, prompt_tokens: usize, max_context: u32) -> ApiError {
@@ -145,12 +140,11 @@ mod tests {
 
     #[test]
     fn every_row_of_the_error_table_has_its_status_type_and_code() {
-        let rows: [(ApiError, u16, &str, &str); 14] = [
+        let rows: [(ApiError, u16, &str, &str); 13] = [
             (ApiError::invalid_json("x"), 400, "invalid_request_error", "invalid_json"),
             (ApiError::invalid_value("temperature", "x"), 400, "invalid_request_error", "invalid_value"),
             (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
             (ApiError::unsupported_content("messages[0].content[1]", "x"), 400, "invalid_request_error", "unsupported_content"),
-            (ApiError::n_not_supported(), 400, "invalid_request_error", "n_not_supported"),
             (ApiError::context_length_exceeded("messages", 140_213, 131_072), 400, "invalid_request_error", "context_length_exceeded"),
             (ApiError::invalid_api_key(), 401, "authentication_error", "invalid_api_key"),
             (ApiError::model_not_found("gpt", &["a".into()]), 404, "invalid_request_error", "model_not_found"),

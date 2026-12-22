@@ -517,6 +517,23 @@ pub struct Assembled {
     pub usage: Option<Value>,
 }
 
+/// The choices of a stream with several, each as [`assemble`] has it; the usage is the last one's.
+pub fn assemble_choices(chunks: &[Value], n: usize) -> Vec<Assembled> {
+    let of = |i: usize| {
+        let own = chunks.iter().filter(|c| c.get("usage").is_some() && i + 1 == n || c["choices"][0]["index"] == i);
+        let as_the_only_one = |mut c: Value| {
+            if c.get("usage").is_none() {
+                c["choices"][0]["index"] = 0.into();
+            }
+            c
+        };
+        assemble(&own.cloned().map(as_the_only_one).collect::<Vec<_>>())
+    };
+    assert!(chunks.iter().all(|c| c["choices"].as_array().unwrap().len() <= 1), "a chunk is about one choice");
+    assert!(chunks.iter().filter_map(|c| c["choices"][0]["index"].as_u64()).all(|i| i < n as u64), "a choice nobody asked for");
+    (0..n).map(of).collect()
+}
+
 pub fn assemble(chunks: &[Value]) -> Assembled {
     let mut a = Assembled::default();
     for c in chunks {

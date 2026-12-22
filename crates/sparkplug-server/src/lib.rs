@@ -270,6 +270,21 @@ impl AppState {
         &self.0.renderer
     }
 
+    /// What a request is held to.
+    pub(crate) fn limits(&self) -> schema::Limits<'_> {
+        schema::Limits { served: &self.0.cfg.served_model_names, strict: self.0.cfg.strict_requests, vocab_size: self.0.engine.info().vocab_size }
+    }
+
+    /// The engine's part of a request: a prompt that leaves room for a token, and a budget cut to that room.
+    pub(crate) fn generate(&self, prompt: Vec<TokenId>, budget: Option<u32>, logprobs: Option<u8>, common: &schema::Common) -> GenerateRequest {
+        let remaining = self.0.engine.info().max_context - prompt.len() as u32;
+        let mut generate = GenerateRequest::greedy(prompt, budget.map_or(remaining, |n| n.min(remaining)));
+        generate.sampling = common.sampling(&self.0.cfg);
+        generate.stop_token_ids = self.0.specials.ends.iter().copied().collect();
+        (generate.k, generate.logprobs, generate.cache) = (common.mtp_k, logprobs, common.cache);
+        generate
+    }
+
     pub(crate) fn large_bodies(&self) -> &Arc<Semaphore> {
         &self.0.large_bodies
     }

@@ -1,16 +1,20 @@
-//! The request of `POST /v1/chat/completions` (API_AND_CLI.md §6.1): every field of the table,
-//! parsed and range-checked into a [`ChatRequest`], or the §6.9 error that names the field.
+//! The requests of the generating endpoints (API_AND_CLI.md §6.1): every field parsed and
+//! range-checked, or the §6.9 error that names the field.
 //!
 //! The body is read once, by the template's own JSON reader (Python's rules: key order kept,
-//! integers exact). The fields that decide the prompt — `messages`, `tools`, `tool_choice` — are
-//! converted by the template's request reader, which follows `mistral_common` and is held to the
-//! T-TOK golden corpus; everything else is the server's and is checked here.
+//! integers exact), into [`Fields`]. What the endpoints have in common is [`Common`]; the request of
+//! `POST /v1/chat/completions` is [`ChatRequest`]. The fields that decide its prompt — `messages`,
+//! `tools`, `tool_choice` — are converted by the template's request reader, which follows
+//! `mistral_common` and is held to the T-TOK golden corpus; everything else is the server's and is
+//! checked here.
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::CachePolicy;
+use sparkplug_core::{CachePolicy, SamplingParams};
 
+use crate::chat::fresh_seed;
 use crate::errors::ApiError;
 use crate::template::pyjson::{self, ParseError, Value};
 use crate::template::{self, ErrorKind, Message, ResponseFormat, TemplateError, ToolChoice};
+use crate::ServerConfig;
 
 /// What validation needs to know about the server.
 #[derive(Debug, Clone, Copy)]
@@ -22,14 +26,10 @@ pub struct Limits<'a> {
     pub vocab_size: u32,
 }
 
-/// Every field of the request table, and `continue_final_message`, which the template's reader
-/// honours as `mistral_common` does (it marks the last message as a prefix). Anything else is
-/// ignored, or rejected with `--strict-requests`.
-const FIELDS: &[&str] = &[
+/// The fields every generating endpoint has. `user`, `metadata` and `store` are accepted and have no
+/// effect.
+const COMMON_FIELDS: &[&str] = &[
     "model",
-    "messages",
-    "max_tokens",
-    "max_completion_tokens",
     "temperature",
     "top_p",
     "top_k",
@@ -38,24 +38,33 @@ const FIELDS: &[&str] = &[
     "stop",
     "stream",
     "stream_options",
+    "logit_bias",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+    "user",
+    "metadata",
+    "store",
+    "x_mtp_k",
+    "x_cache",
+];
+
+/// The rest of the chat request table, and `continue_final_message`, which the template's reader
+/// honours as `mistral_common` does (it marks the last message as a prefix). Anything else is
+/// ignored, or rejected with `--strict-requests`.
+const CHAT_FIELDS: &[&str] = &[
+    "messages",
+    "max_tokens",
+    "max_completion_tokens",
     "tools",
     "tool_choice",
     "parallel_tool_calls",
     "reasoning_effort",
     "logprobs",
     "top_logprobs",
-    "logit_bias",
-    "presence_penalty",
-    "frequency_penalty",
-    "repetition_penalty",
     "n",
     "response_format",
-    "user",
-    "metadata",
-    "store",
     "continue_final_message",
-    "x_mtp_k",
-    "x_cache",
 ];
 
 /// `reasoning_effort` as the API takes it (§6.1).
@@ -89,37 +98,6 @@ impl ReasoningEffort {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChatRequest {
-    pub model: String,
-    /// What decides the prompt: the conversation, the tools and the tool choice. Its
-    /// `reasoning_effort` is left unset here: [`crate::prompt`] fills it from
-    /// [`ChatRequest::reasoning_effort`] and the server's default.
-    pub prompt: template::ChatRequest,
-    /// `max_completion_tokens`, else `max_tokens`.
-    pub max_tokens: Option<u32>,
-    pub temperature: Option<f32>,
-    pub top_p: Option<f32>,
-    pub top_k: Option<u32>,
-    pub min_p: Option<f32>,
-    pub seed: Option<u64>,
-    pub stop: Vec<String>,
-    pub stream: bool,
-    pub include_usage: bool,
-    pub parallel_tool_calls: bool,
-    pub reasoning_effort: Option<ReasoningEffort>,
-    /// `Some(n)`: return log-probabilities with the `n` most likely alternatives per token.
-    pub logprobs: Option<u8>,
-    pub logit_bias: Vec<(TokenId, f32)>,
-    pub presence_penalty: f32,
-    pub frequency_penalty: f32,
-    pub repetition_penalty: f32,
-    /// `x_mtp_k`.
-    pub mtp_k: Option<u8>,
-    /// `x_cache`.
-    pub cache: CachePolicy,
-}
-
 /// The values a sampling field can have, in a request or as the server's default for it.
 pub(crate) struct Range {
     pub says: &'static str,
@@ -145,43 +123,225 @@ pub(crate) fn template_error(param: &str, e: TemplateError) -> ApiError {
     }
 }
 
+/// The fields of a request body. JSON null is an unset field.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Fields(Vec<(String, Value)>);
+
+impl Fields {
+    pub fn read(body: &[u8]) -> Result<Fields, ApiError> {
+        let text = std::str::from_utf8(body).map_err(|e| ApiError::invalid_json(format!("body is not UTF-8: {e}")))?;
+        match pyjson::parse(text) {
+            Ok(Value::Object(fields)) => Ok(Fields(fields)),
+            Ok(v) => Err(ApiError::invalid_json(format!("body must be a JSON object, not {}", article(&v)))),
+            Err(e @ ParseError::Syntax { .. }) => Err(ApiError::invalid_json(format!("body is not JSON: {e}"))),
+            Err(e @ ParseError::TooDeep) => Err(ApiError::invalid_json(format!("body is {e}"))),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, value)| value).filter(|value| !value.is_null())
+    }
+
+    /// Moves a value out: a conversation is not copied.
+    pub fn take(&mut self, key: &str) -> Option<Value> {
+        self.0.iter().position(|(k, _)| k == key).map(|at| self.0.swap_remove(at).1).filter(|value| !value.is_null())
+    }
+
+    /// `model`, if it is there: one of the served names.
+    pub fn model(&self, limits: &Limits<'_>) -> Result<Option<String>, ApiError> {
+        match self.string("model")? {
+            Some(model) if !limits.served.iter().any(|served| served == model) => Err(ApiError::model_not_found(model, limits.served)),
+            model => Ok(model.map(str::to_owned)),
+        }
+    }
+
+    /// With `--strict-requests`, a field that is in none of the lists is an error.
+    pub fn only(&self, limits: &Limits<'_>, known: &[&[&str]]) -> Result<(), ApiError> {
+        match self.0.iter().find(|(k, _)| !known.iter().any(|list| list.contains(&k.as_str()))) {
+            Some((unknown, _)) if limits.strict => {
+                Err(ApiError::unsupported_parameter(unknown, format!("unknown field `{unknown}` (the server runs with --strict-requests)")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn string(&self, key: &str) -> Result<Option<&str>, ApiError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::Str(s)) => Ok(Some(s)),
+            Some(x) => Err(ApiError::invalid_value(key, format!("`{key}` must be a string, not {}", article(x)))),
+        }
+    }
+
+    pub fn int(&self, key: &str) -> Result<Option<i128>, ApiError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(x) => integer(x).map(Some).ok_or_else(|| ApiError::invalid_value(key, format!("`{key}` must be an integer, not {}", article(x)))),
+        }
+    }
+
+    pub fn boolean(&self, key: &str) -> Result<Option<bool>, ApiError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(x) => Err(ApiError::invalid_value(key, format!("`{key}` must be a boolean, not {}", article(x)))),
+        }
+    }
+
+    fn ranged(&self, key: &str, range: &Range) -> Result<Option<f32>, ApiError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(x) => match number(x) {
+                Some(f) if (range.holds)(f) => Ok(Some(f as f32)),
+                _ => Err(ApiError::invalid_value(key, format!("`{key}` must be a number {}", range.says))),
+            },
+        }
+    }
+
+    /// A budget of tokens: at least one, and as large as anybody likes.
+    pub fn budget(&self, key: &str) -> Result<Option<u32>, ApiError> {
+        match self.int(key)? {
+            None => Ok(None),
+            Some(n) if n >= 1 => Ok(Some(n.min(u32::MAX as i128) as u32)),
+            Some(_) => Err(ApiError::invalid_value(key, format!("`{key}` must be at least 1"))),
+        }
+    }
+
+    /// How many alternatives per token: up to 20.
+    pub fn alternatives(&self, key: &str) -> Result<Option<u8>, ApiError> {
+        match self.int(key)? {
+            None => Ok(None),
+            Some(n) if (0..=20).contains(&n) => Ok(Some(n as u8)),
+            Some(_) => Err(ApiError::invalid_value(key, format!("`{key}` must be an integer in [0, 20]"))),
+        }
+    }
+
+    /// `stream_options.include_usage`.
+    pub fn include_usage(&self) -> Result<bool, ApiError> {
+        match self.get("stream_options") {
+            None => Ok(false),
+            Some(options @ Value::Object(_)) => match options.get("include_usage") {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(x) => Err(ApiError::invalid_value(
+                    "stream_options.include_usage",
+                    format!("`stream_options.include_usage` must be a boolean, not {}", article(x)),
+                )),
+            },
+            Some(other) => Err(ApiError::invalid_value("stream_options", format!("`stream_options` must be an object, not {}", article(other)))),
+        }
+    }
+}
+
+/// What every generating endpoint asks for, whatever its prompt and its answer look like.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Common {
+    pub model: String,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f32>,
+    pub seed: Option<u64>,
+    pub stop: Vec<String>,
+    pub stream: bool,
+    pub logit_bias: Vec<(TokenId, f32)>,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
+    /// `x_mtp_k`.
+    pub mtp_k: Option<u8>,
+    /// `x_cache`.
+    pub cache: CachePolicy,
+}
+
+impl Common {
+    /// Reads the fields the endpoints share, after a look at the names of all of them: `fields` are
+    /// the endpoint's own.
+    pub(crate) fn read(body: &Fields, limits: &Limits<'_>, fields: &[&str]) -> Result<Common, ApiError> {
+        let model = body.model(limits)?.ok_or_else(|| ApiError::invalid_value("model", "`model` is required"))?;
+        body.only(limits, &[COMMON_FIELDS, fields])?;
+        let top_k = match body.int("top_k")? {
+            Some(k) if k >= 0 => Some(k.min(u32::MAX as i128) as u32),
+            Some(_) => return Err(ApiError::invalid_value("top_k", "`top_k` must be an integer ≥ 0 (0 turns it off)")),
+            None => None,
+        };
+        let mtp_k = match body.get("x_mtp_k") {
+            None => None,
+            Some(k) => match integer(k) {
+                Some(k @ 0..=2) => Some(k as u8),
+                _ => return Err(ApiError::invalid_value("x_mtp_k", "`x_mtp_k` must be 0, 1 or 2")),
+            },
+        };
+        let cache = match body.get("x_cache") {
+            None => CachePolicy::UseAndStore,
+            Some(c) => match c.as_str() {
+                Some("use_and_store") => CachePolicy::UseAndStore,
+                Some("use_only") => CachePolicy::UseOnly,
+                Some("bypass") => CachePolicy::Bypass,
+                _ => return Err(ApiError::invalid_value("x_cache", "`x_cache` must be \"use_and_store\", \"use_only\" or \"bypass\"")),
+            },
+        };
+        Ok(Common {
+            model,
+            temperature: body.ranged("temperature", &TEMPERATURE)?,
+            top_p: body.ranged("top_p", &TOP_P)?,
+            top_k,
+            min_p: body.ranged("min_p", &MIN_P)?,
+            // Any integer is a seed: it is taken modulo 2^64.
+            seed: body.int("seed")?.map(|s| s as u64),
+            stop: stop(body.get("stop"))?,
+            stream: body.boolean("stream")?.unwrap_or(false),
+            logit_bias: logit_bias(body.get("logit_bias"), limits.vocab_size)?,
+            presence_penalty: body.ranged("presence_penalty", &PENALTY)?.unwrap_or(0.0),
+            frequency_penalty: body.ranged("frequency_penalty", &PENALTY)?.unwrap_or(0.0),
+            repetition_penalty: body.ranged("repetition_penalty", &REPETITION_PENALTY)?.unwrap_or(1.0),
+            mtp_k,
+            cache,
+        })
+    }
+
+    /// How the tokens are drawn: the request's values, else the server's defaults, and a fresh seed for
+    /// a request that names none.
+    pub(crate) fn sampling(&self, cfg: &ServerConfig) -> SamplingParams {
+        SamplingParams {
+            temperature: self.temperature.unwrap_or(cfg.default_temperature),
+            top_p: self.top_p.unwrap_or(cfg.default_top_p),
+            top_k: self.top_k.unwrap_or(0),
+            min_p: self.min_p.unwrap_or(cfg.default_min_p),
+            seed: self.seed.unwrap_or_else(fresh_seed),
+            presence_penalty: self.presence_penalty,
+            frequency_penalty: self.frequency_penalty,
+            repetition_penalty: self.repetition_penalty,
+            logit_bias: self.logit_bias.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRequest {
+    pub common: Common,
+    /// What decides the prompt: the conversation, the tools and the tool choice. Its
+    /// `reasoning_effort` is left unset here: [`crate::prompt`] fills it from
+    /// [`ChatRequest::reasoning_effort`] and the server's default.
+    pub prompt: template::ChatRequest,
+    /// How many answers to the conversation: 1 to [`MOST_CHOICES`].
+    pub n: usize,
+    /// `max_completion_tokens`, else `max_tokens`: the budget of each answer.
+    pub max_tokens: Option<u32>,
+    pub include_usage: bool,
+    pub parallel_tool_calls: bool,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// `Some(n)`: return log-probabilities with the `n` most likely alternatives per token.
+    pub logprobs: Option<u8>,
+}
+
 impl ChatRequest {
     /// Parses and validates a request body.
     pub fn parse(body: &[u8], limits: &Limits<'_>) -> Result<ChatRequest, ApiError> {
-        let text = std::str::from_utf8(body).map_err(|e| ApiError::invalid_json(format!("body is not UTF-8: {e}")))?;
-        let v = match pyjson::parse(text) {
-            Ok(v) => v,
-            Err(e @ ParseError::Syntax { .. }) => return Err(ApiError::invalid_json(format!("body is not JSON: {e}"))),
-            Err(e @ ParseError::TooDeep) => return Err(ApiError::invalid_json(format!("body is {e}"))),
-        };
-        let Value::Object(mut fields) = v else {
-            return Err(ApiError::invalid_json(format!("body must be a JSON object, not {}", article(&v))));
-        };
-        // JSON null is an unset field.
-        let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, value)| value).filter(|value| !value.is_null());
-
-        let model = match get("model") {
-            Some(Value::Str(m)) => m.clone(),
-            Some(other) => return Err(ApiError::invalid_value("model", format!("`model` must be a string, not {}", article(other)))),
-            None => return Err(ApiError::invalid_value("model", "`model` is required")),
-        };
-        if !limits.served.contains(&model) {
-            return Err(ApiError::model_not_found(&model, limits.served));
-        }
-        if limits.strict {
-            if let Some((unknown, _)) = fields.iter().find(|(k, _)| !FIELDS.contains(&k.as_str())) {
-                return Err(ApiError::unsupported_parameter(unknown, format!("unknown field `{unknown}` (the server runs with --strict-requests)")));
-            }
-        }
-        match get("n") {
-            None => {}
-            Some(n) => match integer(n) {
-                Some(1) => {}
-                Some(_) => return Err(ApiError::n_not_supported()),
-                None => return Err(ApiError::invalid_value("n", format!("`n` must be an integer, not {}", article(n)))),
-            },
-        }
-        if let Some(format) = get("response_format") {
+        let mut body = Fields::read(body)?;
+        let common = Common::read(&body, limits, CHAT_FIELDS)?;
+        let n = choices(&body)?;
+        if let Some(format) = body.get("response_format") {
             match format.get("type").and_then(Value::as_str) {
                 Some("text") => {}
                 Some(t @ ("json_object" | "json_schema")) => {
@@ -195,61 +355,12 @@ impl ChatRequest {
                 }
             }
         }
-        let int = |key: &'static str| match get(key) {
-            None => Ok(None),
-            Some(x) => integer(x).map(Some).ok_or_else(|| ApiError::invalid_value(key, format!("`{key}` must be an integer, not {}", article(x)))),
+        let max_tokens = match body.budget("max_completion_tokens")? {
+            None => body.budget("max_tokens")?,
+            // The deprecated name counts for nothing then, but is an integer still.
+            Some(n) => body.int("max_tokens").map(|_| Some(n))?,
         };
-        let boolean = |key: &'static str| match get(key) {
-            None => Ok(None),
-            Some(Value::Bool(b)) => Ok(Some(*b)),
-            Some(x) => Err(ApiError::invalid_value(key, format!("`{key}` must be a boolean, not {}", article(x)))),
-        };
-        let ranged = |key: &'static str, range: &Range| match get(key) {
-            None => Ok(None),
-            Some(x) => match number(x) {
-                Some(f) if (range.holds)(f) => Ok(Some(f as f32)),
-                _ => Err(ApiError::invalid_value(key, format!("`{key}` must be a number {}", range.says))),
-            },
-        };
-
-        let max_tokens = match (int("max_completion_tokens")?, int("max_tokens")?) {
-            (Some(n), _) => Some(("max_completion_tokens", n)),
-            (None, Some(n)) => Some(("max_tokens", n)),
-            (None, None) => None,
-        };
-        let max_tokens = match max_tokens {
-            Some((_, n)) if n >= 1 => Some(n.min(u32::MAX as i128) as u32),
-            Some((name, _)) => return Err(ApiError::invalid_value(name, format!("`{name}` must be at least 1"))),
-            None => None,
-        };
-        let temperature = ranged("temperature", &TEMPERATURE)?;
-        let top_p = ranged("top_p", &TOP_P)?;
-        let min_p = ranged("min_p", &MIN_P)?;
-        let top_k = match int("top_k")? {
-            Some(k) if k >= 0 => Some(k.min(u32::MAX as i128) as u32),
-            Some(_) => return Err(ApiError::invalid_value("top_k", "`top_k` must be an integer ≥ 0 (0 turns it off)")),
-            None => None,
-        };
-        // Any integer is a seed: it is taken modulo 2^64.
-        let seed = int("seed")?.map(|s| s as u64);
-        let stop = stop(get("stop"))?;
-        let stream = boolean("stream")?.unwrap_or(false);
-        let include_usage = match get("stream_options") {
-            None => false,
-            Some(options @ Value::Object(_)) => match options.get("include_usage") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(b)) => *b,
-                Some(x) => {
-                    return Err(ApiError::invalid_value(
-                        "stream_options.include_usage",
-                        format!("`stream_options.include_usage` must be a boolean, not {}", article(x)),
-                    ))
-                }
-            },
-            Some(other) => return Err(ApiError::invalid_value("stream_options", format!("`stream_options` must be an object, not {}", article(other)))),
-        };
-        let parallel_tool_calls = boolean("parallel_tool_calls")?.unwrap_or(true);
-        let reasoning_effort = match get("reasoning_effort") {
+        let reasoning_effort = match body.get("reasoning_effort") {
             None => None,
             Some(e) => Some(
                 e.as_str()
@@ -257,64 +368,32 @@ impl ChatRequest {
                     .ok_or_else(|| ApiError::invalid_value("reasoning_effort", "`reasoning_effort` must be \"none\", \"low\", \"high\" or \"max\""))?,
             ),
         };
-        let top_logprobs = match int("top_logprobs")? {
-            Some(n) if (0..=20).contains(&n) => Some(n as u8),
-            Some(_) => return Err(ApiError::invalid_value("top_logprobs", "`top_logprobs` must be an integer in [0, 20]")),
-            None => None,
-        };
-        let logprobs = match (boolean("logprobs")?.unwrap_or(false), top_logprobs) {
+        let logprobs = match (body.boolean("logprobs")?.unwrap_or(false), body.alternatives("top_logprobs")?) {
             (true, n) => Some(n.unwrap_or(0)),
             (false, Some(_)) => return Err(ApiError::invalid_value("top_logprobs", "`top_logprobs` needs `logprobs: true`")),
             (false, None) => None,
         };
-        let logit_bias = logit_bias(get("logit_bias"), limits.vocab_size)?;
-        let presence_penalty = ranged("presence_penalty", &PENALTY)?.unwrap_or(0.0);
-        let frequency_penalty = ranged("frequency_penalty", &PENALTY)?.unwrap_or(0.0);
-        let repetition_penalty = ranged("repetition_penalty", &REPETITION_PENALTY)?.unwrap_or(1.0);
-        let mtp_k = match get("x_mtp_k") {
-            None => None,
-            Some(k) => match integer(k) {
-                Some(k @ 0..=2) => Some(k as u8),
-                _ => return Err(ApiError::invalid_value("x_mtp_k", "`x_mtp_k` must be 0, 1 or 2")),
-            },
-        };
-        let cache = match get("x_cache") {
-            None => CachePolicy::UseAndStore,
-            Some(c) => match c.as_str() {
-                Some("use_and_store") => CachePolicy::UseAndStore,
-                Some("use_only") => CachePolicy::UseOnly,
-                Some("bypass") => CachePolicy::Bypass,
-                _ => return Err(ApiError::invalid_value("x_cache", "`x_cache` must be \"use_and_store\", \"use_only\" or \"bypass\"")),
-            },
-        };
-        let prompt = conversation(&mut fields)?;
-        Ok(ChatRequest {
-            model,
-            prompt,
-            max_tokens,
-            temperature,
-            top_p,
-            top_k,
-            min_p,
-            seed,
-            stop,
-            stream,
-            include_usage,
-            parallel_tool_calls,
-            reasoning_effort,
-            logprobs,
-            logit_bias,
-            presence_penalty,
-            frequency_penalty,
-            repetition_penalty,
-            mtp_k,
-            cache,
-        })
+        let include_usage = body.include_usage()?;
+        let parallel_tool_calls = body.boolean("parallel_tool_calls")?.unwrap_or(true);
+        let prompt = conversation(&mut body)?;
+        Ok(ChatRequest { common, prompt, n, max_tokens, include_usage, parallel_tool_calls, reasoning_effort, logprobs })
+    }
+}
+
+/// The most choices a prompt can be given, as at OpenAI.
+pub const MOST_CHOICES: usize = 128;
+
+/// `n`: how many choices per prompt.
+pub(crate) fn choices(body: &Fields) -> Result<usize, ApiError> {
+    match body.int("n")? {
+        None => Ok(1),
+        Some(n) if (1..=MOST_CHOICES as i128).contains(&n) => Ok(n as usize),
+        Some(_) => Err(ApiError::invalid_value("n", format!("`n` must be an integer in [1, {MOST_CHOICES}]"))),
     }
 }
 
 /// "a string", "an object": the type of a value in an error message.
-fn article(v: &Value) -> &'static str {
+pub(crate) fn article(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
         Value::Bool(_) => "a boolean",
@@ -378,19 +457,18 @@ fn logit_bias(v: Option<&Value>, vocab_size: u32) -> Result<Vec<(TokenId, f32)>,
 /// The fields that decide the prompt, read by the template's request reader. It is given one
 /// field at a time, so that a refusal names its field; the values are moved out of the body, not
 /// copied.
-fn conversation(fields: &mut Vec<(String, Value)>) -> Result<template::ChatRequest, ApiError> {
-    let mut take = |key: &str| fields.iter().position(|(k, _)| k == key).map(|at| fields.swap_remove(at).1).filter(|value| !value.is_null());
+pub(crate) fn conversation(body: &mut Fields) -> Result<template::ChatRequest, ApiError> {
     let read = |members: Vec<(String, Value)>| template::ChatRequest::from_value(&Value::Object(members));
     let no_messages = || ("messages".to_owned(), Value::Array(Vec::new()));
 
-    let messages = match take("messages") {
+    let messages = match body.take("messages") {
         Some(Value::Array(list)) if !list.is_empty() => Value::Array(list),
         Some(Value::Array(_)) => return Err(ApiError::invalid_value("messages", "`messages` must not be empty")),
         Some(other) => return Err(ApiError::invalid_value("messages", format!("`messages` must be an array, not {}", article(&other)))),
         None => return Err(ApiError::invalid_value("messages", "`messages` is required")),
     };
     let mut members = vec![("messages".to_owned(), messages)];
-    match take("continue_final_message") {
+    match body.take("continue_final_message") {
         None => {}
         Some(flag @ Value::Bool(_)) => members.push(("continue_final_message".to_owned(), flag)),
         Some(other) => {
@@ -402,12 +480,12 @@ fn conversation(fields: &mut Vec<(String, Value)>) -> Result<template::ChatReque
         .map_err(|e| template_error(if e.kind == ErrorKind::InvalidMessageStructure { "continue_final_message" } else { "messages" }, e))?
         .messages;
 
-    let tools = match take("tools") {
+    let tools = match body.take("tools") {
         None => None,
         Some(list @ Value::Array(_)) => read(vec![no_messages(), ("tools".to_owned(), list)]).map_err(|e| template_error("tools", e))?.tools,
         Some(other) => return Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
     };
-    let tool_choice = match take("tool_choice") {
+    let tool_choice = match body.take("tool_choice") {
         None => ToolChoice::Auto,
         Some(choice) => read(vec![no_messages(), ("tool_choice".to_owned(), choice)]).map_err(|e| template_error("tool_choice", e))?.tool_choice,
     };
@@ -472,11 +550,12 @@ mod tests {
         assert_eq!(r.prompt.messages, vec![Message::User { content: text("hi") }]);
         assert_eq!((r.prompt.tools.clone(), r.prompt.tool_choice.clone(), r.prompt.reasoning_effort.clone()), (None, ToolChoice::Auto, None));
         assert_eq!(r.prompt.response_format, ResponseFormat::Text);
-        assert_eq!((r.max_tokens, r.temperature, r.top_p, r.top_k, r.min_p, r.seed), (None, None, None, None, None, None));
-        assert!(r.stop.is_empty() && !r.stream && !r.include_usage && r.logit_bias.is_empty());
-        assert_eq!((r.parallel_tool_calls, r.reasoning_effort, r.logprobs), (true, None, None));
-        assert_eq!((r.presence_penalty, r.frequency_penalty, r.repetition_penalty), (0.0, 0.0, 1.0));
-        assert_eq!((r.mtp_k, r.cache), (None, CachePolicy::UseAndStore));
+        assert_eq!((r.n, r.max_tokens, r.include_usage, r.parallel_tool_calls, r.reasoning_effort, r.logprobs), (1, None, false, true, None, None));
+        let c = &r.common;
+        assert_eq!((c.temperature, c.top_p, c.top_k, c.min_p, c.seed), (None, None, None, None, None));
+        assert!(c.stop.is_empty() && !c.stream && c.logit_bias.is_empty());
+        assert_eq!((c.presence_penalty, c.frequency_penalty, c.repetition_penalty), (0.0, 0.0, 1.0));
+        assert_eq!((c.mtp_k, c.cache), (None, CachePolicy::UseAndStore));
         // JSON null is an unset field.
         let nulls = r#""max_tokens": null, "temperature": null, "stop": null, "tools": null, "tool_choice": null, "seed": null, "stream": null,
                        "stream_options": null, "logit_bias": null, "reasoning_effort": null, "n": null, "response_format": null,
@@ -508,21 +587,23 @@ mod tests {
                "n": 1, "response_format": {"type": "text"}, "user": "u", "metadata": {"a": "b"}, "store": false, "x_mtp_k": 1, "x_cache": "use_only""#,
         )
         .unwrap();
-        assert_eq!((r.max_tokens, r.temperature, r.top_p, r.top_k, r.min_p, r.seed), (Some(9), Some(0.7), Some(0.9), Some(40), Some(0.05), Some(42)));
-        assert!(r.stream && r.include_usage && !r.parallel_tool_calls);
-        assert_eq!((r.reasoning_effort, r.logprobs, r.logit_bias.clone()), (Some(ReasoningEffort::Low), Some(5), vec![(17, -100.0), (300, 2.5)]));
-        assert_eq!((r.presence_penalty, r.frequency_penalty, r.repetition_penalty, r.mtp_k, r.cache), (0.5, -0.5, 1.1, Some(1), CachePolicy::UseOnly));
+        let c = &r.common;
+        assert_eq!((c.temperature, c.top_p, c.top_k, c.min_p, c.seed), (Some(0.7), Some(0.9), Some(40), Some(0.05), Some(42)));
+        assert_eq!((r.max_tokens, r.reasoning_effort, r.logprobs), (Some(9), Some(ReasoningEffort::Low), Some(5)));
+        assert!(c.stream && r.include_usage && !r.parallel_tool_calls);
+        assert_eq!(c.logit_bias, vec![(17, -100.0), (300, 2.5)]);
+        assert_eq!((c.presence_penalty, c.frequency_penalty, c.repetition_penalty, c.mtp_k, c.cache), (0.5, -0.5, 1.1, Some(1), CachePolicy::UseOnly));
         // The effort reaches the prompt through the server's default, not here.
         assert_eq!(r.prompt.reasoning_effort, None);
         // `max_completion_tokens` wins over the deprecated `max_tokens`.
         assert_eq!(with(r#""max_tokens": 9, "max_completion_tokens": 4"#).unwrap().max_tokens, Some(4));
         // `logprobs` alone asks for no alternatives; integral floats are integers.
         assert_eq!(with(r#""logprobs": true"#).unwrap().logprobs, Some(0));
-        assert_eq!(with(r#""max_tokens": 16.0, "seed": -1"#).map(|r| (r.max_tokens, r.seed)).unwrap(), (Some(16), Some(u64::MAX)));
+        assert_eq!(with(r#""max_tokens": 16.0, "seed": -1"#).map(|r| (r.max_tokens, r.common.seed)).unwrap(), (Some(16), Some(u64::MAX)));
         // Integers of any length: the count is clamped, the seed wraps.
         let huge =
             with(r#""max_tokens": 123456789012345678901234567890123456789012345678901234567890, "seed": 18446744073709551617, "top_k": 99999999999"#).unwrap();
-        assert_eq!((huge.max_tokens, huge.seed, huge.top_k), (Some(u32::MAX), Some(1), Some(u32::MAX)));
+        assert_eq!((huge.max_tokens, huge.common.seed, huge.common.top_k), (Some(u32::MAX), Some(1), Some(u32::MAX)));
         // The ends of every range.
         for ok in [
             r#""temperature": 0"#,
@@ -589,8 +670,13 @@ mod tests {
         ] {
             assert_eq!(rejected(with(bad)), invalid(param), "{bad}");
         }
-        assert_eq!(rejected(with(r#""n": 2"#)), (400, "n_not_supported", Some("n".into())));
-        assert_eq!(rejected(with(r#""n": 0"#)), (400, "n_not_supported", Some("n".into())));
+        assert_eq!([r#""n": 1"#, r#""n": 2"#, r#""n": 128"#, r#""n": 3.0"#].map(|n| with(n).unwrap().n), [1, 2, 128, 3]);
+        for bad in [r#""n": 0"#, r#""n": -1"#, r#""n": 129"#, r#""n": 1.5"#, r#""n": 99999999999999999999999999"#] {
+            assert_eq!(rejected(with(bad)), invalid("n"), "{bad}");
+        }
+        // Only the name that counts has to be in range.
+        assert_eq!(with(r#""max_tokens": 0, "max_completion_tokens": 4"#).unwrap().max_tokens, Some(4));
+        assert_eq!(rejected(with(r#""max_tokens": "x", "max_completion_tokens": 4"#)), invalid("max_tokens"));
         for unsupported in ["json_object", "json_schema"] {
             let r = with(&format!(r#""response_format": {{"type": "{unsupported}"}}"#));
             assert_eq!(rejected(r), (400, "unsupported_parameter", Some("response_format".into())));
@@ -599,9 +685,9 @@ mod tests {
 
     #[test]
     fn stop_is_a_string_or_up_to_four_strings() {
-        assert_eq!(with(r#""stop": "END""#).unwrap().stop, vec!["END"]);
-        assert_eq!(with(r#""stop": ["a", "bc", "d", "\n\n"]"#).unwrap().stop, vec!["a", "bc", "d", "\n\n"]);
-        assert!(with(r#""stop": []"#).unwrap().stop.is_empty());
+        assert_eq!(with(r#""stop": "END""#).unwrap().common.stop, vec!["END"]);
+        assert_eq!(with(r#""stop": ["a", "bc", "d", "\n\n"]"#).unwrap().common.stop, vec!["a", "bc", "d", "\n\n"]);
+        assert!(with(r#""stop": []"#).unwrap().common.stop.is_empty());
         for bad in [r#""stop": ["a", "b", "c", "d", "e"]"#, r#""stop": [1]"#, r#""stop": 7"#, r#""stop": """#, r#""stop": ["a", ""]"#] {
             assert_eq!(rejected(with(bad)), invalid("stop"), "{bad}");
         }
@@ -613,7 +699,13 @@ mod tests {
         assert!(parse_with(body, false).is_ok());
         assert_eq!(rejected(parse_with(body, true)), (400, "unsupported_parameter", Some("service_tier".into())));
         // Every documented field passes strict mode.
-        let all = FIELDS.iter().filter(|f| !matches!(**f, "model" | "messages")).map(|f| format!("\"{f}\": null")).collect::<Vec<_>>().join(", ");
+        let all = [COMMON_FIELDS, CHAT_FIELDS]
+            .concat()
+            .iter()
+            .filter(|f| !matches!(**f, "model" | "messages"))
+            .map(|f| format!("\"{f}\": null"))
+            .collect::<Vec<_>>()
+            .join(", ");
         assert!(parse_with(&format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "hi"}}], {all}}}"#), true).is_ok());
     }
 
