@@ -271,7 +271,7 @@ const SHAPES: [Shape; 44] = [
 ];
 
 /// `(slots, K, ms)`: steps timed on a GB10 with the stock artifact and the MTP drafter. One slot at K = 2, 3,
-/// 4, 5 and 7: `[MEASURED: W5-GPU, 2026-12-22]`, kernels of f24d4d4; at K = 0: `[MEASURED: G-D0]`. Four and
+/// 4, 5 and 7: `[MEASURED: M2_NOTES §12, 2026-12-22]`, kernels of f24d4d4; at K = 0: `[MEASURED: G-D0]`. Four and
 /// eight slots: `[MEASURED: ADR-003]`, kernels of 6d795e7.
 const TIMED: [(usize, usize, f64); 9] =
     [(1, 0, 14.4), (1, 2, 18.2), (1, 3, 20.9), (1, 4, 23.2), (1, 5, 26.7), (1, 7, 29.9), (4, 1, 27.4), (8, 1, 38.7), (8, 2, 50.1)];

@@ -3,8 +3,8 @@
 **Status:** accepted (2026-12-20) as "strictly one active request in version 1, with a FIFO queue";
 **revised 2026-12-21** — the strict-c1 lock-in is superseded by multi-slot continuous batching;
 **revised 2026-12-22** — batched steps run on the device, and measurements there replaced the rule
-"K = 0 above B = 2" ([MTP policy](#the-mtp-policy-measured)); then the engine began to pick K for each
-program ([what a row is worth](#what-a-row-is-worth)), to give every stream one step a round, and to read
+"K = 0 above B = 2" ([MTP policy](#the-mtp-policy-measured)); then the engine began to pick the drafts of each program and who
+shares it ([what a row is worth](#what-a-row-is-worth)), to give every stream one step a round, and to read
 a document once for all requests that arrive with it. The filename is kept so that every
 existing link resolves; the original decision is summarised under [History](#history).
 
@@ -54,10 +54,10 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   not the engine has looked yet: as many can arrive at once as there are slots and places in the queue.
   `--max-concurrency 1` is the original strict-c1 FIFO.
 - **The round.** One engine thread runs rounds: a prefill pass, if there is a prompt to read, then one
-  step of *every* decoding stream, in as many programs as that takes. So 16 streams have two programs of
-  8 a round and one step each, and no stream gets ahead of another. The slots that have waited longest
-  are in the first program, which also keeps the programs' slots together from round to round. A stream
-  whose client does not read takes no steps until it does, and holds up nobody.
+  step of *every* decoding stream, in as many programs as that takes, or in one more where that [gets more
+  done](#what-a-row-is-worth). So 16 streams have two programs of 8 a round, now and then three, and one step
+  each, and no stream gets ahead of another. The program with the slot that has waited longest runs first.
+  A stream whose client does not read takes no steps until it does, and holds up nobody.
 - **Prefill between the steps.** A pass has at most 8,192 rows (`--max-prefill-rows`, the Track 2 chunk)
   while nobody decodes, and 1,024 (`--interleaved-prefill-rows`) between two tokens of the streams, about 0.4 s
   `[ESTIMATE: 2.28 s for 8,139 rows, at 70 % of the rows per second]`. The passes go by turns to the
@@ -78,8 +78,8 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   RAM tier or the SSD has more of the prompt than any slot ([ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md),
   [ADR-008](ADR-008-ssd-prefix-cache.md)), the request resumes there all the same: one row of the other
   conversation can make a draft worse, but no token wrong, and costs less than reading the rest again.
-- **The batch step.** The decoding slots of a round that can share a program (same sampler site, head and
-  drafter, and room for a window) run as one, up to `--step-batch` (8, at most 16) entries. A program of B entries
+- **The batch step.** Decoding slots can share a program if they have the same sampler site, head and
+  drafter, and room for a window: up to `--step-batch` (8, at most 16) of them. A program of B entries
   with windows of E rows runs B · E rows. The kernel families that touch only rows (K02–K04, K06–K08)
   see a longer window; the others take `entry_rows` = E: row r is row `r % E` of the window of entry
   `r / E`, whose control block and slot record are elements `r / E` of two arrays in control memory
@@ -92,18 +92,20 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   head — is captured the first time it runs and replayed from then on. B is the exact number of entries:
   no padding entries. Graph addresses (control blocks, slot records, scratch) are engine-lifetime
   constants, so changing the batch composition rewrites data, never a graph.
-- **The K of a program.** The engine picks it for each program, up to `--mtp-k` (2): a draft gets a row if
-  it is right more often than the row costs ([what a row is worth](#what-a-row-is-worth)). A request that
-  names its K has that one, or 1 in a program of more than **three** entries (`SPK_FULL_K_ENTRIES`,
-  `--mtp-full-batch`), and so has every request under `KPolicy::Fixed`: the same requests then run the
-  same programs every time, which is what gates and comparisons need. Whatever K is, a program has at most
-  24 rows (`SPK_STEP_ROWS`), so B entries make at most 24 ÷ B − 1 drafts each. K is recorded per step and per
-  request (`k_effective_max`), and the telemetry mode tag keeps speculative and K = 0 numbers apart
-  ([ADR-007](ADR-007-telemetry.md)).
+- **The K of a program.** The engine picks it: as many drafts as are worth their rows to the slots of the
+  program ([what a row is worth](#what-a-row-is-worth)), up to `--mtp-k` (2) of the MTP drafter's in a window and
+  up to `--host-drafts` (7) of the host's. A request that names its K has that one, or 1 in a program of more
+  than **three** entries (`SPK_FULL_K_ENTRIES`, `--mtp-full-batch`), and so has every request under
+  `KPolicy::Fixed`: the same requests then run the same programs every time, which is what gates and
+  comparisons need. Whatever K is, a program has at most 24 rows (`SPK_STEP_ROWS`), so B entries make at most
+  24 ÷ B − 1 drafts each. K is recorded per step and per request (`k_effective_max`), and the telemetry mode tag
+  keeps speculative and K = 0 numbers apart ([ADR-007](ADR-007-telemetry.md)).
 - **Drafts of the host.** A window can also be written by the host: by a drafter that copies from the text
-  (`HostDrafter`, [V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7), which then says whether the MTP drafter should draft behind its window, or by the
-  constraint of a request (`Constraint`), which drafts the text that is certain and cuts the drafts that
-  would break its rules. They are drafts like any other, under the same rule, and rolled back alike.
+  (`HostDrafter`, [V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7.4, `--drafter hybrid`), or by the constraint of a request
+  (`Constraint`), which drafts the text that is certain and cuts the drafts that would break its rules. They are
+  drafts like any other, under the same rule, and rolled back alike. A drafter says what it would draft and how
+  likely that is right. Whose drafts run, how many of them, and whether the MTP drafter drafts behind them is
+  the engine's to decide, who knows what the other slots of the program have.
 - **Constrained requests.** A sampled token that the constraint of a request does not allow is drawn again
   on the host, among those that are allowed and with a second variate of the seed and the position; all
   others are served as without one, by the screen and K14. Both are functions of the text before, so what a
@@ -176,41 +178,94 @@ prompts brought 1.714 tokens a step at K = 1 and 2.116 at K = 2: 0.71 of the fir
 
 ## What a row is worth
 
-So K follows the text and the program instead of the number of slots alone. K never decides which tokens a
+So K follows the text and the streams instead of the number of slots alone. K never decides which tokens a
 request emits, only how many a step does: the rule is about time, and it may change from one step to the
 next.
 
-- **What rows cost.** A line through the steps of today's kernels (`StepCosts`): a pass over the weights
-  12.7 ms, every row 1.3 ms, 2.7 ms once if there is more than one entry, 0.09 ms for each entry, and 0.85 ms
-  for each draft made for the next step, plus 0.11 ms for every further entry. It misses none of the six
-  steps timed above by more than 3 %, nor three of up to four rows, whose kernels have not changed: 14.4 ms
-  at K = 0 (G-D0) and 20.9 ms at K = 3 for one stream, 22.4 ms at K = 1 for two. The other shapes were
-  weighed in as the first table has them, less what the kernels have gained at as many rows `[ESTIMATE]`.
-  The costs are configuration: another machine, or faster kernels, have others.
-- **How often drafts are right.** For each request and each place in the window, starting from the average
-  (0.71 for the first MTP draft, 0.56 for the next one behind a right one) and following the text; half
-  of what is known is forgotten after 34 windows. A draft counts whether a row verified it or not, because the
-  tokens that came tell. A host drafter may say how sure it is of each proposal.
-- **The rule.** Of all K that a program has rows for, take the one that emits the most tokens per ms if
-  every step makes and verifies that many. That is the best the slots can do, and what a row has to beat:
-  a draft at hand gets one if it brings more tokens per ms than that rate. The slots of a program share one
-  K, so what counts is the sum over them, and a slot with fewer drafts pads.
+- **What rows cost.** A table with a time for every program (`StepCosts`): by its slots, the rows of their
+  windows, and what the drafter does behind them. `tools/step_sim --json` writes one for the kernels of a
+  build, with the steps that were timed on the device beside those of its model, and `--step-costs FILE`
+  reads it (`sparkplug_spec::engine::step_costs`). Without a file the engine has a table of its own. Nine steps
+  in it are as they were timed: for one slot 14.4 ms at K = 0 `[MEASURED: G-D0]` and 18.2, 20.9, 23.2, 26.7 and
+  29.9 ms at K = 2, 3, 4, 5 and 7 `[MEASURED: M2_NOTES §12, 2026-12-22]`, kernels of f24d4d4; for four and eight slots
+  the last three of the table above. The other shapes come from the model of `tools/step_sim` for the kernels of
+  9237063 `[ESTIMATE]`: what lies between two steps that were timed, or beyond them, is off by as much as they
+  are, in proportion. Six numbers do as well for a machine nobody has a model of (`CostLine`, `--step-costs
+  row=1.6,pass=10.9`): a pass over the weights 12.7 ms, every row 1.3 ms, 2.7 ms once if there is more than one
+  entry, 0.09 ms for each entry, and 0.85 ms for each draft made for the next step, plus 0.11 ms for every further
+  entry, which misses none of the steps of 6d795e7 by more than 3 %. Only what the times are in proportion to each
+  other decides a K: a machine that is slower by the same factor everywhere picks the same one.
+- **How often drafts are right.** For each request, each kind of draft and each place in the window, starting
+  from the average (0.71 for the first MTP draft, 0.56 for the next one behind a right one) and following the
+  text; half of what is known is forgotten after 34 windows. A draft counts whether a row verified it or not,
+  because the tokens that came tell. The hybrid drafter says of each of its drafts how likely it is right.
+- **What a slot can do with a window.** It may have several chains of drafts for the same tokens: the MTP
+  drafts that the last program left, and up to two copies that the host drafter proposes, each cut by the
+  request's constraint and carried on where that is certain. For each depth from 0 to 7 the window begins the
+  chain that is expected to emit the most tokens.
+- **The plan of a round** is the one that gets the most *work* done per ms: who shares a program, and how deep
+  its windows are. The work of a slot's tokens is the time that they take it at its best, the least ms per
+  token of a program of slots like it. The most tokens per ms would be the wrong aim: a copy has only so many to give,
+  and they come cheap in any step, so hurrying through them is worth little. The slots stand in the order of what
+  depth is worth to them, and programs are stretches of that order. For a rate `r` the stretches and depths with the
+  most `work − r × ms` are found exactly, by dynamic programming; then `r` is the rate of that plan, until it no
+  longer grows. Of all ways to part up to five slots, those that keep no such order included, the best gets 0.04 %
+  more done on average and 3 % at worst `[MEASURED-CPU: random rounds]`.
+- **The MTP drafts for the step after** are as many as are worth the time of making them and of their rows
+  (`KRule::make`). That time is worth the tokens that the program's slots would have in it with the MTP drafter at
+  its best. A slot that copies needs drafts only if its copy breaks, and counts as likely as that is.
+- **On demand.** A program whose windows are all copies makes none. Once its tokens are known, so is who has
+  nothing to go on with; if it pays, those drafts are made then, in a program of their own that costs their time and
+  0.1 ms `[ASSUMPTION]`.
 - **Probes.** One program in 17 makes one draft more than pays. Nobody verifies it unless it turns out to
   be worth a row, but the next tokens show whether it was right. So a text that has become easy to predict
   is noticed, even by a stream at K = 0.
 
-At the default costs, the first draft pays from this acceptance on, and a second one, if it is right as
-often as the first `[ESTIMATE: the costs above]`:
+At the default costs, for slots alike, the first draft pays from this acceptance on, and a second one, if it is
+right as often as the first `[ESTIMATE: the costs above]`:
 
 | Slots in the program | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| first draft | 0.09 | 0.14 | 0.19 | 0.23 | 0.28 | 0.31 | 0.34 | 0.37 |
-| second draft | 0.44 | 0.49 | 0.56 | 0.61 | 0.65 | 0.69 | 0.71 | 0.74 |
+| first draft | 0.10 | 0.28 | 0.29 | 0.30 | 0.37 | 0.38 | 0.40 | 0.39 |
+| second draft | 0.45 | 0.46 | 0.60 | 0.62 | 0.62 | 0.71 | 0.70 | 0.71 |
 
-At the averages that is K = 2 up to three slots and K = 1 from five on, as with the fixed rule. At four
-slots, where that one has K = 1, the two are within 1 % of each other. It stays K = 2 for a lone slot when
-seven drafts are allowed, and it was K = 2 that was fastest there. What the rule gains over the fixed one, on
-texts that are easier or harder to predict than the average, has not been measured on the device.
+At the averages that is K = 2 up to three slots and K = 1 from four on, as with the fixed rule. It stays K = 2 for
+a lone slot when seven drafts are allowed, and it was K = 2 that was fastest there. Which kernels the table is
+of matters: by the steps of 83323cb, which has faster ones for a batch, a second draft pays up to five slots
+`[ESTIMATE: tools/step_sim]`.
+
+**How the rule was chosen.** There were two before it. The engine had one that asked of every draft whether it paid
+in the program that its slot was in, with the slots in the order they had waited, and every host drafter decided
+alone what to propose. `sparkplug-spec` had a coordinator, which searched as above and which no engine called. Both ran
+over the same requests, beside the same stand-in for the MTP drafter and at the same step times (`compare_policies`,
+e14760e); the search went into the engine and was compared once more (7798403). Tokens per second of all streams
+`[ESTIMATE]`, with the hybrid drafter and up to 7 of its drafts in a window:
+
+| Text | Streams | MTP drafts alone | The engine's first rule | The coordinator | The engine now |
+|---|---:|---:|---:|---:|---:|
+| This repository's | 1 | 126.5 | 157.6 | 157.4 | 157.4 (+24.5 %) |
+| | 4 | 271.8 | 279.5 | 294.1 | 293.9 (+8.1 %) |
+| | 8 | 369.5 | 346.4 | 379.3 | 379.6 (+2.8 %) |
+| | 16 | 375.1 | 350.7 | 396.7 | 397.6 (+6.0 %) |
+| What the model itself wrote | 1 | 112.6 | 116.9 | 116.8 | 117.1 (+4.0 %) |
+| | 4 | 244.4 | 242.7 | 245.6 | 245.7 (+0.5 %) |
+| | 8 | 344.9 | 339.7 | 346.2 | 346.0 (+0.3 %) |
+| | 16 | 344.6 | 340.2 | 346.7 | 346.7 (+0.6 %) |
+
+- **The first rule lost to MTP drafts alone from eight streams on**, because one slot's long copy made a row for
+  everybody, and because nobody asked who should share a program.
+- **It holds at other prices, draws and stand-ins**: on the repository's texts the engine gains 28.4, 6.9, 2.7 and
+  5.8 % at the step times of 83323cb, and 43.3, 22.5, 11.9 and 17.2 % beside an MTP drafter that is no better at copies
+  than elsewhere.
+- **Tried and left out** `[ESTIMATE]`, in the same replays: at least one MTP draft behind every program, no probes
+  (0.3 % more on new text at eight and sixteen streams, but nothing would notice a text that has become easy), three
+  orders of the slots instead of one (0.4 % more at sixteen streams, for three searches), programs that never part
+  (0.4 % less at eight), and rows of the next step priced for all slots of the program at one depth (0.7 % to 0.9 % less at
+  eight and sixteen).
+
+None of this has been timed on the device, and neither has what the rule gains over the fixed K on texts that are easier
+or harder to predict than the average. [V2_LOOKUP_ACCEPTANCE.md](../V2_LOOKUP_ACCEPTANCE.md) §7 has the gains by kind of
+text.
 
 ## Consequences
 
@@ -224,7 +279,14 @@ texts that are easier or harder to predict than the average, has not been measur
   priority or pre-emption. A long prompt delays the streams by 1,024 rows a round, not by the whole of it, and
   takes longer to read itself: about 70 % of the rows per second of 8,192-row passes `[ESTIMATE]`.
 - Where the engine picks K, two runs of the same requests may run different programs, because they arrive
-  differently; their tokens are the same. What has to run the same programs names its K.
+  differently; their tokens are the same. What has to run the same programs names its K. A host drafter also keeps
+  what it learned of its last request about how often each kind of copy holds, so the programs of a request, and
+  never its tokens, depend on those before it.
+- **Copies are paid for by the new text beside them.** The plan is the best for all streams together, and not
+  for each. Beside one stream of any kind of text, one that writes new prose is 8 % slower than if nobody copied, and
+  7 % among four, because the others' copies make the windows deeper; among eight and sixteen it is about 1 % slower or
+  less, or up to 10 % beside an MTP drafter that is no better at copies than elsewhere `[ESTIMATE]`. No option bounds
+  that yet.
 - The engine thread still owns all GPU objects; there are no locks around the model.
 - Memory: one KV arena and one GDP ring per slot. With the defaults (8 slots, 131,072 tokens) the arenas
   reserve 6,228,541,440 B, touched lazily, and the rings 909,115,392 B (ARCHITECTURE.md §6).
@@ -236,3 +298,7 @@ bounded FIFO queue; no batching, scheduler, pre-emption, priority or time slicin
 that c2 could be added later without changing existing structures. Its c2-readiness provisions —
 self-contained slots, the slot record, `slot_of_row[8]`, 8-row decode kernels, per-control-block
 sampling parameters — are exactly what this revision builds on.
+
+The rule for K has had four forms: K = 0 above two slots, on the strength of the `oMLX` finding; `--mtp-k` up to three
+slots and 1 above, from measurements (4546809), which is what `KPolicy::Fixed` still does; a price for each draft in the
+program that its slot is in (1f13177 to a852bba); and the plan of a whole round, above.

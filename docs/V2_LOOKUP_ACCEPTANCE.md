@@ -13,8 +13,8 @@ device are involved. Two tags keep what was counted apart from what was modelled
 
 - **`[MEASURED-CPU-REPLAY]`**: what the text accepts of lookup drafts, counted token by token (§2.1).
 - **`[ESTIMATE]`**: every rate in tok/s, and **everything that depends on the MTP drafter**, tokens per step included.
-  A step costs what a line through the steps that main has timed has for it. The MTP drafter is a random one that is
-  right as often as the real one, because only the model can run that (§2.2).
+  A step costs what a line through the steps that main has timed has for it, and in §7 what the engine's own table has.
+  The MTP drafter is a random one that is right as often as the real one, because only the model can run that (§2.2).
 
 ## 1. Summary
 
@@ -38,16 +38,16 @@ The gain is that of the hybrid drafter over the MTP drafter alone, which makes 1
 |  | Math | 2 | 1.07 to 1.41 | 1.08 to 1.47 | 105.9 to 112.4 | 105.9 to 113.1 | −0.5 % to −0.4 % | −0.4 % to +0.2 % |
 |  | Geometric mean | 7 |  |  | 114.8 | 117.1 | +1.6 % | +3.7 % |
 
-**The best K** by kind of text and number of streams, and what a drafter that finds the depth by itself gains over the
-MTP drafter alone (§7.5) `[ESTIMATE]`:
+**The best K** by kind of text and number of streams, and what the engine gains with the hybrid drafter, which finds the
+depth from step to step, over the MTP drafter alone at its best fixed K (§7.5) `[ESTIMATE]`:
 
 | Kind of text | 1 stream | 4 streams | 8 streams |
 |---|---:|---:|---:|
-| Edits, renames and quotes | 7: +58 % | 3 or 4: +11 % | 2: +5 % |
-| JSON | 5 or 6: +28 % to +30 % | 2: +5 % to +6 % | 1: +3 % to +4 % |
-| Other code | 2 or 3: +1 % to +6 % | 1: 0 % | 1: 0 % |
-| Prose | 2 or 3: −1 % to +2 % | 1: 0 % | 1: 0 % |
-| Math | 2: +1 % | 1: 0 % | 1: 0 % |
+| Edits, renames and quotes | 7: +63 % | 5 to 7: +27 % | 2 or more: +8 % |
+| JSON | 7: +27 % to +30 % | 5 to 7: +12 % to +13 % | 2 or more: +4 % to +5 % |
+| Other code | 2 to 4: +2 % to +7 % | 1 or 2: 0 % to +2 % | 1: 0 % |
+| Prose | 2 or 3: 0 % to +4 % | 1 or 2: 0 % to +1 % | 1: 0 % |
+| Math | 3: +5 % | 2: 0 % | 1: 0 % |
 
 - **Copies pay, new text does not.** Whole-file edits, renames and revised answers accept 0.79 to 0.95 of the lookup
   drafts: 3.3 to 3.7 tokens per step with K ≤ 3 and 5.2 to 6.9 with K ≤ 7 `[MEASURED-CPU-REPLAY]`. They gain 25 % to
@@ -60,14 +60,14 @@ MTP drafter alone (§7.5) `[ESTIMATE]`:
   of 42.8 % with K ≤ 7 `[ESTIMATE]`.
 - **E-M2 of [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) says GO for one stream, with windows of 4 rows or
   more** (§4.6). Grounded work gains 17.0 % on this repository and 10.3 % on the model's own JSON answers, and 42.8 % and
-  21.4 % with windows of 8 rows, which main's kernels take since f24d4d4. With its default of 3 rows it is 4.2 % and
-  1.8 %, which is no GO `[ESTIMATE]`. It takes 0.2 µs of CPU per step, where E-M2 allows 50.
-- **In a batch a row has to bring in more** (§7). With step programs as main builds them, windows picked for all streams
-  together gain 3 % to 5 % at four streams and 2 % at eight, and at eight 3 rows are all they can use. If programs need
-  not pad their windows to one depth it is 14 % to 18 % and 9 % to 11 %. Drafters that each act as if they were alone
-  lose 36 % at eight `[ESTIMATE]`.
+  21.4 % with windows of 8 rows, which `--drafter hybrid` opens. With windows of 3 rows it is 4.2 % and 1.8 %, which is no
+  GO `[ESTIMATE]`. It takes 0.9 µs of CPU per step, the engine's plan included, where E-M2 allows 50.
+- **In a batch a row has to bring in more** (§7). The engine picks the windows for all streams together. With the hybrid
+  drafter that gains 8 % at four streams, 3 % at eight and 6 % at sixteen on this repository's texts, and 0.3 % to 0.6 %
+  on the model's own. With a fixed K the same drafts lose up to 12 %. New text loses 0.5 % at most among its like; in mixed
+  traffic a stream of prose is up to 8 % slower for the copies beside it `[ESTIMATE]`.
 - **A request's prediction of its answer pays where the prompt does not have the text** (§7.6): a file, a task or a
-  question that is answered again gains 56 % to 145 % at one stream and 17 % to 33 % at eight. Where the prompt has the
+  question that is answered again gains 58 % to 153 % at one stream and 24 % to 47 % at eight. Where the prompt has the
   text, a prediction changes nothing `[ESTIMATE]`.
 - **Trees against chains: NO-GO** (§6). Trees gain 0.2 % with K ≤ 3 and 0.4 % with K ≤ 7, and chains that can start with
   the MTP drafts gain as much `[ESTIMATE]`. What could change that is a count of the MTP drafter's second candidates,
@@ -92,8 +92,8 @@ cannot say whether a model would emit them (§8).
 
 Each drafter runs over a scenario's sequences in turn, as one engine slot serves its requests. The index has the
 default `LookupConfig`: 65,536 tokens, n-gram orders 1, 2 and 4, 2,621,440 B; the marks of its tokens (§5.4)
-take another 65,536 B. It starts afresh with each prompt. What was learned of acceptance carries over, but for
-§7, where a drafter that changes streams forgets it.
+take another 65,536 B. It starts afresh with each prompt. What was learned of acceptance carries over, as it does in
+the engine.
 
 | In the tables | What drafts |
 |---|---|
@@ -118,22 +118,25 @@ them. Ten other sets of draws move the gain of a repository scenario by 0.6 poin
 new code and prose. Five others move `long-prompt` and `answer-json`, the shortest scenarios of the model's own, by up to
 1.4 points, and the rest by 0.2.
 
-**The steps are the engine's.** On the same tokens with the same MTP drafts, `replay_hybrid` and `replay_mtp`
-count the steps, drafts and acceptances that the engine reports on the reference backend (`hybrid_drafter.rs`,
-HD-11).
+**Who picks the windows.** In §3 to §6 it is the drafter by itself, at prices of its own (`HybridConfig::costs`):
+`replay_hybrid`, for one stream. In the engine it is the engine, for all streams together and by its own table of step
+costs. That loop is `replay_engine` (§7), and HD-11 holds it to the steps, drafts and acceptances that the engine reports on
+the reference backend for the same tokens and MTP drafts (`hybrid_drafter.rs`). For one stream they come to nearly the same:
+a gain of 24.8 % and 3.7 % by the drafter itself (§4.2, §4.6), and of 24.5 % and 4.0 % by the engine (§7.2).
 
 **Time** is a line through the steps main has timed, 12.75 ms and 1.913 ms per row, with what the MTP block does in a
 step included ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6): 14.66 ms without drafts, 18.49 ms with 2, 20.40 ms with 3 and
 28.05 ms with 7. Main has timed a lone stream's windows of 3 to 8 rows with MTP drafts, and none with lookup drafts. For
 those the line is the dearest of three price lists (§4.6). MTP drafts made on demand add 0.85 ms each and 0.1 ms once
-`[ASSUMPTION]`. The gate and "every match" take the MTP drafter at its mean, 2.054 tokens per step. The time of a batch
-is in §7.1.
+`[ASSUMPTION]`. The gate and "every match" take the MTP drafter at its mean, 2.054 tokens per step. §7 goes by the
+engine's table instead (§7.1).
 
 ### 2.3 Tokenizers
 
 | Name | What | Bytes per token here |
 |---|---|---:|
-| `tekken` | The checkpoint's own `tekken.json`: 262,144 tokens. Every table uses it unless it says otherwise. | 2.73 to 3.61 |
+| `tekken` | The checkpoint's own `tekken.json`: 262,144 tokens. Every table but those of §7 uses it unless it says otherwise. | 2.73 to 3.61 |
+| `tekken_240911` | The public Tekken vocabulary of `mistral_common`, 131,072 tokens, for the tables of §7 (§7.1). | 2.43 to 3.39 |
 | `pieces` | The Tekken split pattern (`sparkplug_format::tekken::TEKKEN_PATTERN`), each distinct piece interned as one token. The coarsest tokenization a Tekken vocabulary could give, since no token crosses a piece. | 2.94 to 3.95 |
 | `tiny` | The 512-token BPE of the tiny fixture (`sparkplug_format::fixture`), over the same pattern. Close to bytes. | 1.16 to 1.44 |
 
@@ -467,7 +470,7 @@ the model's `answer-json`:
 
 | Windows of | This repository, grounded: gain | At most | The model's JSON answers: gain | At most | Verdict |
 |---|---:|---:|---:|---:|---|
-| 3 rows (K ≤ 2, main's default) | +4.2 % | +27.5 % | +1.8 % | +17.4 % | **no GO** |
+| 3 rows (K ≤ 2) | +4.2 % | +27.5 % | +1.8 % | +17.4 % | **no GO** |
 | 4 rows (K ≤ 3) | +17.0 % | +43.4 % | +10.3 % | +26.2 % | **GO** |
 | 8 rows (K ≤ 7) | +42.8 % | +75.4 % | +21.4 % | +40.2 % | **GO** |
 
@@ -500,7 +503,8 @@ The gains are those with K ≤ 3 and K ≤ 7 `[ESTIMATE]`:
 
 Where one of the cheaper lists holds, going by the line is 0.1 % to 0.4 % ahead of going by the list that holds. Where the
 line holds, going by another is 0.2 % to 1.0 % behind. Three other sets of draws say the same. So the line stays the
-drafter's default, even if steps with lookup drafts turn out cheaper.
+drafter's default, even if steps with lookup drafts turn out cheaper. The engine does not ask for the drafter's prices: it has
+a table of its own (§7.1).
 
 **E-S2**, the run on the device that follows, also allows no more than 1 % of loss on the bench prompt. `long-prompt` is
 text behind the prompts that main times its batches with, and it is short, so the draws decide. Over six sets of them
@@ -657,8 +661,8 @@ occurrence of the same suffix, and from the MTP drafter. §4 runs the best of th
 ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §4.5) make more of the rest:
 
 - **Joined**: one chain of all that the drafts at hand agree on. It can start with the MTP drafts and go on with
-  lookup drafts, and takes the word of the surer one where they say the same. It runs on any backend: the
-  engine's seam tells the drafter the MTP drafts.
+  lookup drafts, and takes the word of the surer one where they say the same. It runs on any backend, but the
+  drafter has to be shown the MTP drafts, which the engine does not do ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §4.5).
 - **Trees**: branches too, where another chain goes on differently, each priced with the row and the jump it
   costs. They need tree kernels ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.2).
 
@@ -715,201 +719,195 @@ how often the second one is in the rest, nor what experts siblings share.
 
 ### 7.1 What is replayed
 
-Concurrent streams, each with a request of its own and all of them in every step (`replay_batch`). A stream whose
-request ends takes the next one at once. Steps are counted while every stream is busy; prefill is left out. The
-requests are those of this repository (§2.4), one of every scenario in turn, cut at 384 emitted tokens: 408 of them, or
-160 to 162 of one kind of text. A drafter starts over with every request, as the pool gives it out
-([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.6).
+Concurrent streams, each with a request of its own and all of them in every step (`replay_batch`). **The engine's own code
+picks the windows and the programs** (`replay_engine`, [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.6). Only the model is not
+there: its tokens are the recorded ones. For one stream HD-11 holds what it counts to the steps that the engine runs. A
+stream whose request ends takes the next one at once, with the drafter of the one that has ended, which still knows how
+often each kind of copy was right. Steps are counted while every stream is busy; prefill is left out. The requests are one of
+every scenario in turn (§2.4), cut at 384 emitted tokens: 408 of this repository's and 406 of the model's own, or 160 to 162
+of one kind of text.
 
-| In the tables | Who picks the windows |
+| In the tables | What runs |
 |---|---|
-| MTP, K = 2 and K = 1 | Every stream verifies the MTP drafts at hand, two or one, and as many are made for the next step. Main's loop makes two for up to three streams and one for more (`4546809`). |
-| Uncoordinated | Every stream's hybrid drafter fills its window as it does when it is alone, up to 7 drafts. A program pads its windows to the deepest, and makes two MTP drafts for each of its streams. |
-| Row rule | Programs take the streams in turn, and each is as deep as its rows pay for ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.7). One number per program, and no search. |
-| Uniform | The coordinator's search, which also picks who shares a program. Windows of a program are all as deep, as main builds them. |
-| Ragged | The same search, with programs that hold the rows their windows ask for and no padding. No kernel does this today. |
+| MTP drafts, fixed K | The MTP drafter alone, with two drafts in programs of up to three streams and one in larger ones. That was the engine's rule at 4546809, and gates still go by it (`KPolicy::Fixed`). |
+| MTP drafts | The MTP drafter alone, up to two drafts, under the engine's plan: `--drafter mtp`, the default. **Every gain is over this one**, unless it says otherwise. |
+| Hybrid, fixed K | Every draft that the hybrid drafter has, up to seven, in programs of up to three streams, and one in larger ones. |
+| Hybrid | The hybrid drafter under the engine's plan: `--drafter hybrid`. It opens windows of up to 7 drafts; fewer are `--host-drafts`. |
 
-Programs hold up to 8 entries and 24 rows, and windows up to 8 rows: the bounds of the device's kernels, where the
-engine's default is windows of 3 rows (§7.4). A step's time is that of one of two fits to the steps main has timed
-([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6) `[ESTIMATE]`:
+**A step takes what the engine's own table has for it** `[ESTIMATE]`: nine steps in it were timed on the device, and the others
+come from a model of its kernels ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md#what-a-row-is-worth)). For a stream alone it has
+24.7 ms for a window of 7 lookup drafts, where the line of §2.2 has 28.05. ADR-003 also has the comparison of all kinds of text
+at the step times of newer kernels, with other draws, and beside the simple stand-in.
 
-- **The batch fit** has every part of a step apart: 11.4 ms for a pass over the weights, 1.74 ms for a row, 2.1 ms for a
-  program of more than one stream, 0.14 ms for an entry, and 0.85 to 1.62 ms for each MTP draft. It is within 3.4 % of
-  every step with drafts that main has timed, for 1 to 8 streams. This is the one to go by.
-- **The line** of §2.2 has them all in 12.75 ms and 1.913 ms per row. It is within 3 % at 1, 4 and 8 streams, and up to 9 %
-  low at 2, 3, 5 and 6. It shows what hangs on the choice.
+**The vocabulary is another one than in the sections above**: the public Tekken vocabulary of `mistral_common`
+(`tekken_240911.json`), which cuts these texts into 5 % to 16 % more tokens than the checkpoint's own. That changes little:
+with it the geometric means over one stream (K ≤ 3 and K ≤ 7) are 138.8 and 156.4 tok/s for this repository, where §4.2 has
+138.4 and 156.3, and 116.9 and 119.4 for the model's own texts, where §4.6 has 114.8 and 117.1.
 
 ### 7.2 All kinds of text
 
-Tokens per second of all streams together, with the difference from the better of the two MTP columns. On the batch
-fit `[ESTIMATE]`:
+Tokens per second of all streams together `[ESTIMATE]`:
 
-| Streams | MTP, K = 2 | MTP, K = 1 | Uncoordinated | Row rule | Uniform | Ragged |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 | 124.6 | 111.4 | 151.9 | 153.8 (+23.4 %) | 154.2 (+23.7 %) | 154.2 (+23.7 %) |
-| 2 | 175.3 | 162.7 | 188.0 | 194.5 (+10.9 %) | 195.2 (+11.3 %) | 209.5 (+19.5 %) |
-| 4 | 245.5 | 242.0 | 201.9 | 253.3 (+3.2 %) | 257.9 (+5.0 %) | 289.4 (+17.9 %) |
-| 8 | 308.4 | 321.0 | 205.5 | 325.3 (+1.4 %) | 327.0 (+1.9 %) | 356.0 (+10.9 %) |
-| 16 | 308.7 | 321.1 | 204.4 | 326.3 (+1.6 %) | 338.2 (+5.3 %) | 355.7 (+10.8 %) |
+| Text | Streams | MTP drafts, fixed K | MTP drafts | Hybrid, fixed K | Hybrid, up to 2 drafts | Up to 3 | Up to 5 | Up to 7 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Repository | 1 | 126.8 (+0.2 %) | 126.5 | 148.9 (+17.7 %) | 133.7 (+5.7 %) | 142.0 (+12.3 %) | 150.3 (+18.8 %) | 157.4 (+24.5 %) |
+|  | 2 | 194.9 (0.0 %) | 194.9 | 199.5 (+2.4 %) | 202.4 (+3.8 %) | 212.3 (+8.9 %) | 216.9 (+11.3 %) | 223.8 (+14.8 %) |
+|  | 4 | 258.0 (−5.1 %) | 271.8 | 263.1 (−3.2 %) | 277.6 (+2.1 %) | 285.3 (+4.9 %) | 293.8 (+8.1 %) | 293.9 (+8.1 %) |
+|  | 8 | 363.3 (−1.7 %) | 369.5 | 371.2 (+0.5 %) | 378.5 (+2.5 %) | 378.8 (+2.5 %) | 378.9 (+2.6 %) | 379.6 (+2.8 %) |
+|  | 16 | 363.5 (−3.1 %) | 375.1 | 371.5 (−1.0 %) | 399.0 (+6.4 %) | 398.2 (+6.2 %) | 398.3 (+6.2 %) | 397.6 (+6.0 %) |
+| Model's own | 1 | 113.1 (+0.5 %) | 112.6 | 111.2 (−1.2 %) | 113.6 (+0.9 %) | 115.1 (+2.3 %) | 116.4 (+3.4 %) | 117.1 (+4.0 %) |
+|  | 2 | 173.9 (0.0 %) | 173.9 | 153.5 (−11.7 %) | 174.0 (+0.1 %) | 175.3 (+0.8 %) | 175.5 (+0.9 %) | 175.7 (+1.1 %) |
+|  | 4 | 243.6 (−0.3 %) | 244.4 | 244.7 (+0.1 %) | 245.2 (+0.3 %) | 245.4 (+0.4 %) | 245.3 (+0.4 %) | 245.7 (+0.5 %) |
+|  | 8 | 342.6 (−0.7 %) | 344.9 | 344.8 (0.0 %) | 346.0 (+0.3 %) | 346.1 (+0.4 %) | 346.0 (+0.3 %) | 346.0 (+0.3 %) |
+|  | 16 | 342.8 (−0.5 %) | 344.6 | 344.7 (0.0 %) | 347.0 (+0.7 %) | 347.0 (+0.7 %) | 346.9 (+0.7 %) | 346.7 (+0.6 %) |
 
-On the line `[ESTIMATE]`:
+What the engine's steps run with the hybrid drafter and windows of up to 7 drafts, and beside it what they run with the MTP
+drafter alone `[ESTIMATE]`:
 
-| Streams | MTP, K = 2 | MTP, K = 1 | Uncoordinated | Row rule | Uniform | Ragged |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 | 124.4 | 106.7 | 150.1 | 151.1 (+21.5 %) | 151.2 (+21.5 %) | 151.2 (+21.5 %) |
-| 2 | 189.7 | 173.3 | 195.6 | 204.5 (+7.8 %) | 206.5 (+8.8 %) | 218.6 (+15.2 %) |
-| 4 | 257.3 | 252.1 | 202.4 | 258.7 (+0.5 %) | 265.1 (+3.0 %) | 292.3 (+13.6 %) |
-| 8 | 313.3 | 326.2 | 208.9 | 329.6 (+1.0 %) | 331.2 (+1.5 %) | 354.0 (+8.5 %) |
-| 16 | 313.7 | 326.3 | 206.5 | 330.3 (+1.2 %) | 339.3 (+4.0 %) | 353.4 (+8.3 %) |
+| Text | Streams | Step, ms | With MTP alone | Tokens per stream | With MTP alone | Programs | Mean K | Windows of copies | Accepted | Windows of MTP drafts | Accepted | MTP drafts on demand |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Repository | 1 | 20.0 | 18.1 | 3.15 | 2.29 | 1.00 | 3.38 | 39 % | 72 % | 60 % | 47 % | 0.13 |
+|  | 2 | 27.1 | 23.6 | 3.03 | 2.30 | 1.00 | 3.47 | 41 % | 75 % | 59 % | 47 % | 0.12 |
+|  | 4 | 34.2 | 33.2 | 2.51 | 2.26 | 1.00 | 2.53 | 48 % | 74 % | 51 % | 55 % | 0.07 |
+|  | 8 | 43.3 | 47.0 | 2.05 | 2.17 | 1.05 | 1.56 | 55 % | 90 % | 45 % | 57 % | 0.02 |
+|  | 16 | 88.4 | 88.9 | 2.20 | 2.08 | 2.08 | 1.71 | 56 % | 83 % | 43 % | 59 % | 0.23 |
+| Model's own | 1 | 18.5 | 18.0 | 2.17 | 2.03 | 1.00 | 2.30 | 18 % | 58 % | 82 % | 47 % | 0.10 |
+|  | 2 | 24.1 | 23.6 | 2.11 | 2.05 | 1.00 | 2.18 | 19 % | 71 % | 80 % | 47 % | 0.03 |
+|  | 4 | 28.6 | 29.3 | 1.75 | 1.79 | 1.00 | 1.20 | 25 % | 83 % | 75 % | 57 % | 0.00 |
+|  | 8 | 39.0 | 38.9 | 1.69 | 1.68 | 1.00 | 1.02 | 27 % | 91 % | 73 % | 59 % | 0.00 |
+|  | 16 | 79.0 | 78.7 | 1.71 | 1.70 | 2.00 | 1.07 | 26 % | 85 % | 74 % | 59 % | 0.04 |
 
-What the coordinator's steps run, on the batch fit `[ESTIMATE]`:
-
-| Streams | Packing | Step, ms | With MTP alone | Tokens per stream | With MTP alone | Programs | Rows per stream | Windows of lookup drafts | Accepted | MTP drafts accepted |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | uniform | 20.1 | 18.4 | 3.11 | 2.30 | 1.00 | 4.15 | 39 % | 78 % | 47 % |
-| 1 | ragged | 20.1 | 18.4 | 3.11 | 2.30 | 1.00 | 4.15 | 39 % | 78 % | 47 % |
-| 2 | uniform | 28.0 | 26.2 | 2.74 | 2.30 | 1.07 | 3.55 | 44 % | 78 % | 52 % |
-| 2 | ragged | 27.7 | 26.2 | 2.90 | 2.30 | 1.00 | 3.63 | 40 % | 82 % | 52 % |
-| 4 | uniform | 33.3 | 37.4 | 2.14 | 2.30 | 1.00 | 2.58 | 54 % | 84 % | 59 % |
-| 4 | ragged | 37.0 | 37.4 | 2.68 | 2.30 | 1.00 | 3.12 | 42 % | 87 % | 59 % |
-| 8 | uniform | 45.8 | 44.1 | 1.87 | 1.77 | 1.00 | 2.12 | 58 % | 91 % | 59 % |
-| 8 | ragged | 53.8 | 44.1 | 2.39 | 1.77 | 1.00 | 2.70 | 42 % | 91 % | 58 % |
-| 16 | uniform | 99.6 | 88.1 | 2.10 | 1.77 | 2.00 | 2.41 | 55 % | 88 % | 59 % |
-| 16 | ragged | 106.5 | 88.1 | 2.37 | 1.77 | 2.00 | 2.66 | 42 % | 92 % | 58 % |
-
-- **Alone, a stream gains most**, 22 % to 24 %: its drafts share a pass over the weights that a batch shares already.
-- **Uncoordinated drafters lose to MTP drafts from four streams on**, by 18 % to 21 % at four and by 36 % at eight. A
-  program pads its windows to the deepest, so a stream with 7 drafts leaves its program room for two others.
-- **The row rule does without a search.** At one and two streams it has nearly all of the gain. At four and eight it has 3.2
-  of 5.0 points and 1.4 of 1.9 on the batch fit, and 0.5 of 3.0 and 1.0 of 1.5 on the line. At 16, where there are two
-  programs, it matters who shares one, and the search is 2.8 to 3.7 points ahead.
-- **Eight streams can have 9 % to 11 % if padding goes**, and four 14 % to 18 %. That takes kernels that look up the entry
-  of a row in a table ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.6).
+- **The hybrid drafter is ahead for every number of streams, on both kinds of text.** Alone, a stream gains most, 24.5 % and
+  4.0 %: its drafts share a pass over the weights that a batch shares already. That is what the drafter gains by its own
+  prices and with every scenario weighed alike, too: 24.8 % (§4.2) and 3.7 % (§4.6).
+- **It takes the engine's plan for that.** With a fixed K a copy makes rows for all streams of its program, however unsure it
+  is: that loses 11.7 % at two streams of the model's own texts, and 3.2 % at four of this repository's.
+- **The plan is worth something without lookup.** Where the MTP drafter is good at a text, two of its drafts pay in larger
+  programs as well. On this repository's texts that makes 5.3 %, 1.7 % and 3.2 % at 4, 8 and 16 streams. A stream alone has
+  two drafts under either rule, and the plan is 0.2 % to 0.5 % behind there, since it gives them up now and then.
+- **From eight streams on 3 rows to a window are enough**, because a program has three for each of its entries. Four streams
+  use 6, and a stream alone uses all 8.
 - **Streams beyond a program take another one**: 16 streams need two passes over the weights and make hardly more than 8.
-- **Where text is copied, two MTP drafts hold out longer.** At four streams they are 1.4 % ahead of one on this mix, where
-  main's rule goes over to one. At eight, one is 4.1 % ahead.
-
-Beside the simple stand-in the uniform programs gain 42 %, 26 %, 15 %, 9 % and 13 % at 1, 2, 4, 8 and 16 streams on the
-batch fit, and 39 %, 24 %, 13 %, 9 % and 12 % on the line. Its MTP columns are close to what main measured: 219 and 226
-tok/s at 4 streams with two drafts and one, 275 and 299 at 8, against 219 and 227, 272 and 300 (`4546809`, on other
-prompts). Other draws move a difference by 0.2 points (1σ) or less over all text, and by 0.3 or less for any kind of it.
+- **Draws.** Two other sets move a gain by 0.4 points or less.
 
 ### 7.3 By kind of text
 
-Eight streams, all of one kind, against the better of the two MTP columns `[ESTIMATE]`:
+All streams write the same kind of text, with up to 7 drafts to a window. Tokens per second of all streams together, and the
+gain over MTP drafts under the same plan `[ESTIMATE]`:
 
-| Kind of text | Batch fit: MTP | Row rule | Uniform | Ragged | Line: MTP | Row rule | Uniform | Ragged |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Code | 328.2 | 334.3 (+1.9 %) | 337.8 (+2.9 %) | 377.8 (+15.1 %) | 333.5 | 337.0 (+1.0 %) | 340.8 (+2.2 %) | 374.5 (+12.3 %) |
-| JSON | 324.3 | 333.7 (+2.9 %) | 334.1 (+3.0 %) | 353.3 (+9.0 %) | 329.5 | 336.0 (+2.0 %) | 336.1 (+2.0 %) | 349.7 (+6.1 %) |
-| RAG | 305.9 | 305.7 (−0.1 %) | 305.7 (−0.1 %) | 313.3 (+2.4 %) | 310.9 | 310.6 (−0.1 %) | 310.7 (−0.1 %) | 315.4 (+1.5 %) |
-| Prose | 298.8 | 298.7 (0.0 %) | 298.7 (0.0 %) | 299.5 (+0.2 %) | 303.6 | 303.5 (0.0 %) | 303.6 (0.0 %) | 303.4 (−0.1 %) |
-| Prose, edited | 345.0 | 364.2 (+5.6 %) | 366.7 (+6.3 %) | 403.4 (+16.9 %) | 350.5 | 362.2 (+3.4 %) | 365.5 (+4.3 %) | 398.8 (+13.8 %) |
+| Text | Kind | 1 stream | 2 streams | 4 streams | 8 streams | 16 streams |
+|---|---|---:|---:|---:|---:|---:|
+| Repository | Code | 182.3 (+37.9 %) | 253.1 (+24.3 %) | 318.8 (+12.5 %) | 399.4 (+4.1 %) | 429.2 (+10.7 %) |
+|  | JSON | 163.8 (+26.9 %) | 231.5 (+16.4 %) | 310.1 (+11.9 %) | 391.7 (+4.5 %) | 404.0 (+8.3 %) |
+|  | RAG | 119.9 (+4.8 %) | 179.2 (+1.4 %) | 248.7 (+0.8 %) | 348.5 (+0.3 %) | 349.7 (+0.9 %) |
+|  | Prose | 111.1 (+0.9 %) | 169.8 (+0.2 %) | 240.9 (+0.2 %) | 341.1 (+0.1 %) | 341.0 (+0.1 %) |
+|  | Prose, edited | 236.1 (+66.8 %) | 311.4 (+43.0 %) | 395.2 (+30.2 %) | 446.0 (+8.6 %) | 486.1 (+18.6 %) |
+| Model's own | Code | 108.4 (0.0 %) | 166.9 (−0.3 %) | 237.9 (−0.1 %) | 337.2 (−0.1 %) | 337.2 (−0.1 %) |
+|  | Prose | 114.5 (+2.6 %) | 173.1 (+0.6 %) | 243.2 (+0.3 %) | 342.9 (+0.2 %) | 343.0 (+0.2 %) |
+|  | JSON | 168.9 (+30.9 %) | 240.7 (+21.2 %) | 318.3 (+15.0 %) | 394.9 (+5.4 %) | 412.0 (+9.3 %) |
+|  | Math | 110.0 (+0.3 %) | 168.6 (−0.5 %) | 239.9 (0.0 %) | 339.3 (−0.1 %) | 339.4 (0.0 %) |
+
+**One stream in mixed traffic**: here the streams write all kinds of text, one request of every scenario in turn. The tokens
+per second of one stream, from the first token of its requests to their last, and what it gains or loses if all streams have
+the hybrid drafter `[ESTIMATE]`:
+
+| Text | Kind | 1 stream | 2 streams | 4 streams | 8 streams | 16 streams |
+|---|---|---:|---:|---:|---:|---:|
+| Repository | Code | 181.7 (+37.9 %) | 126.5 (+24.7 %) | 80.3 (+13.6 %) | 50.4 (+5.1 %) | 27.4 (+10.4 %) |
+|  | JSON | 160.8 (+25.3 %) | 112.7 (+14.0 %) | 75.4 (+9.3 %) | 46.9 (+1.1 %) | 25.6 (+6.1 %) |
+|  | RAG | 119.0 (+3.1 %) | 90.3 (+1.3 %) | 61.8 (−0.5 %) | 43.4 (+1.5 %) | 20.5 (−0.2 %) |
+|  | Prose | 109.3 (−0.3 %) | 77.6 (−8.2 %) | 55.2 (−7.0 %) | 40.5 (−1.2 %) | 19.0 (−0.4 %) |
+|  | Prose, edited | 247.8 (+73.3 %) | 170.2 (+54.6 %) | 96.4 (+26.2 %) | 53.4 (+4.5 %) | 31.9 (+12.3 %) |
+| Model's own | Code | 107.8 (−0.8 %) | 83.1 (−0.9 %) | 59.3 (−0.1 %) | 42.2 (−0.2 %) | 20.9 (−0.5 %) |
+|  | Prose | 113.4 (+2.4 %) | 85.3 (−0.4 %) | 60.9 (+0.8 %) | 42.8 (+0.2 %) | 21.4 (+0.5 %) |
+|  | JSON | 168.7 (+31.1 %) | 115.8 (+16.8 %) | 69.3 (+1.8 %) | 47.2 (+2.2 %) | 24.4 (+3.9 %) |
+|  | Math | 109.4 (−0.8 %) | 83.3 (−2.2 %) | 59.8 (−0.1 %) | 42.5 (−0.1 %) | 21.2 (−0.1 %) |
+
+- **Among their like, copies gain and new text loses next to nothing**: new code, prose and math move by −0.5 % to +2.6 %.
+- **In mixed traffic the new text pays for the copies beside it.** The plan is the best one for all streams together, and not
+  for each. A stream of prose is 8.2 % slower beside one other stream of this repository's texts, 7.0 % among four and
+  1.2 % or less among eight and sixteen, because the others' copies make the windows deeper. Among the model's own texts,
+  which copy less, nobody loses more than 2.2 %. No option of the engine bounds that yet
+  ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md#consequences)).
 
 ### 7.4 What the backend's bounds are worth
 
-**The rows of a window**, in uniform programs: tokens per second, with the difference from the better of the two
-MTP columns of §7.2 `[ESTIMATE]`. The engine's default is 3 rows. Longer windows take a longer state ring, and the MTP
-drafter keeps a bound of its own there ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
+**The rows of a window**: the last four columns of the first table of §7.2. The MTP drafter has two drafts at most in all of
+them. Longer windows take a longer state ring ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1): one more GDP state for windows of 4
+rows than for those of 3, and five more for those of 8. At one stream windows of 4 rows have half of what there is to gain.
 
-| Streams | Batch fit: windows of 3 rows | 4 rows | 8 rows | Line: windows of 3 rows | 4 rows | 8 rows |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 | 130.3 (+4.6 %) | 139.6 (+12.0 %) | 154.2 (+23.7 %) | 127.8 (+2.7 %) | 137.0 (+10.1 %) | 151.2 (+21.5 %) |
-| 2 | 180.2 (+2.8 %) | 187.1 (+6.7 %) | 195.2 (+11.3 %) | 193.3 (+1.9 %) | 198.9 (+4.8 %) | 206.5 (+8.8 %) |
-| 4 | 254.0 (+3.5 %) | 257.0 (+4.7 %) | 257.9 (+5.0 %) | 262.2 (+1.9 %) | 264.0 (+2.6 %) | 265.1 (+3.0 %) |
-| 8 | 326.9 (+1.8 %) | 326.8 (+1.8 %) | 327.0 (+1.9 %) | 331.1 (+1.5 %) | 331.1 (+1.5 %) | 331.2 (+1.5 %) |
-| 16 | 339.3 (+5.7 %) | 338.8 (+5.5 %) | 338.2 (+5.3 %) | 340.3 (+4.3 %) | 339.9 (+4.2 %) | 339.3 (+4.0 %) |
+**The bounds of a program.** What follows was replayed before the search moved into the engine, on the two fits to the steps of
+4546809 ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6). The code for it is gone since; it is in the history up to 7798403 `[ESTIMATE]`:
 
-- **From eight streams on, 3 rows are enough**: a program has three for each of its entries anyway. So all of the
-  gain is there with main's default state ring.
-- **At four streams** windows of 3 rows lose 1.1 % to 1.5 % against windows of 8, and windows of 4 rows 0.3 % to 0.4 %.
-- **Alone, a stream uses the room.** With windows of 3 rows it loses 15.5 %, with windows of 4 rows 9.4 % to 9.5 %.
-
-**The bounds of a program**, with windows of up to 8 rows `[ESTIMATE]`. Main has 8 entries and 24 rows.
-
-| Streams | Packing | Batch fit: as above | Any number of rows | 16 entries | Line: as above | Any number of rows | 16 entries |
-|---|---|---:|---:|---:|---:|---:|---:|
-| 4 | uniform | 257.9 | 258.2 | 257.9 | 265.1 | 265.1 | 265.1 |
-| 4 | ragged | 289.4 | 289.4 | 289.4 | 292.3 | 292.3 | 292.3 |
-| 8 | uniform | 327.0 | 327.0 | 327.0 | 331.2 | 331.2 | 331.2 |
-| 8 | ragged | 356.0 | 356.2 | 356.0 | 354.0 | 354.0 | 354.0 |
-| 16 | uniform | 338.2 | 338.2 | 365.1 | 339.3 | 339.3 | 373.2 |
-| 16 | ragged | 355.7 | 356.0 | 397.2 | 353.4 | 353.4 | 403.3 |
-
-- **More than 24 rows are worth nothing**, since they take another pass over the weights.
-- **Ragged programs** would add 12 % and 10 % to uniform ones at four streams (batch fit, line), and 9 % and 7 % at eight.
-  With windows of 4 rows it would be 7 % to 8 % at four, and 5 % to 7 % at eight.
+- **Windows as deep as each stream asks for**, without the padding to the deepest of the program, would add 10 % to 12 % at four
+  streams and 7 % to 9 % at eight. The kernels would have to look up the entry of a row in a table.
+- **More than 24 rows** are worth nothing, since they take another pass over the weights.
 - **16 entries** would add 8 % to 14 % at 16 streams.
 
 ### 7.5 The best K by kind of text
 
 How deep windows should be depends on what the text copies, and on how many streams share a step. Here all streams write
-the same kind of text (`replay_rows`). A bound K lets every window hold as many drafts as there are for it, up to K: a
-copy's where the text copies, the MTP drafter's elsewhere. The **row rule** sets no bound. It gives every program the
-depth its rows pay for: a row runs only if its draft, on average over the streams of the program, is accepted more often
-than the row costs ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.7).
+the same kind of text (`replay_rows`). A bound K lets every window hold as many drafts as there are for it, up to K and
+whatever they cost: a copy's where the text copies, the MTP drafter's elsewhere, of which there are two at most. **The engine**
+has no such bound but its plan.
 
 - **Edits and copies** are `edit-rs`, `edit-md`, `blocks-rs`, `blocks-md`, `chat-rename`, `chat-follow-up` and
   `chat-quote`. **Code** is `file-rs`, `file-rs-dir` and `code-tests`. **JSON** is the three `json` scenarios. **Prose** is
-  `prose-md`, `file-md`, `doc-summary` and `commit-message`. The model's own texts are grouped as in §2.4.
-- **Best K** is the bound that makes the most tok/s, on the batch fit and, behind a stroke where it differs, on the line.
-- **Mean K** is what the row rule runs on average, and **tok/s** what it makes, all streams together, with the gain over
-  the MTP drafter alone at its best depth. Both are on the batch fit.
+  `prose-md`, `file-md`, `doc-summary` and `commit-message`. The model's own texts are grouped as in §2.4, and taken whole.
+- **Best K** is the bound that makes the most tok/s, with the others that come within 0.2 % of it.
+- **Mean K** is how deep the engine's windows are on average, and **tok/s** what it makes, all streams together, with the gain
+  over the MTP drafter alone at its best fixed K.
 
 | Kind of text | Text | 1 stream: best K | Mean K | tok/s | 4 streams: best K | Mean K | tok/s | 8 streams: best K | Mean K | tok/s |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Code | repository | 3 | 2.7 | 121.9 (+6.3 %) | 1 | 1.3 | 232.2 (+0.1 %) | 1 | 1.0 | 307.3 (−0.2 %) |
-| Edits and copies | repository | 7 | 4.7 | 218.6 (+57.8 %) | 4 / 3 | 4.1 | 302.3 (+10.7 %) | 2 | 1.9 | 360.5 (+5.2 %) |
-| JSON | repository | 6 / 5 | 4.2 | 162.7 (+27.7 %) | 2 | 2.6 | 266.1 (+6.0 %) | 1 | 1.5 | 333.7 (+2.9 %) |
-| Prose | repository | 2 | 2.2 | 107.7 (−1.0 %) | 1 | 1.0 | 224.8 (−0.3 %) | 1 | 1.0 | 298.1 (−0.3 %) |
-| Code | model's own | 3 / 2 | 2.3 | 112.9 (+1.3 %) | 1 | 1.0 | 228.8 (−0.1 %) | 1 | 1.0 | 303.4 (−0.1 %) |
-| JSON | model's own | 5 | 4.0 | 165.9 (+29.8 %) | 2 | 2.7 | 263.9 (+5.4 %) | 1 | 1.5 | 334.9 (+3.7 %) |
-| Prose | model's own | 3 / 2 | 2.3 | 114.7 (+2.1 %) | 1 | 1.1 | 230.3 (+0.2 %) | 1 | 1.0 | 305.5 (+0.2 %) |
-| Math | model's own | 2 | 2.4 | 114.3 (+1.2 %) | 1 | 1.1 | 230.0 (−0.2 %) | 1 | 1.0 | 305.1 (−0.2 %) |
+| Code | repository | 3 or 4 | 2.8 | 125.6 (+7.3 %) | 2 | 1.6 | 255.1 (+1.7 %) | 1 | 1.1 | 353.2 (+0.4 %) |
+| Edits and copies | repository | 7 | 4.9 | 229.2 (+62.6 %) | 5 to 7 | 4.4 | 384.0 (+27.1 %) | 2 to 7 | 3.1 | 440.6 (+7.7 %) |
+| JSON | repository | 7 | 4.4 | 163.8 (+26.7 %) | 5 to 7 | 3.4 | 310.1 (+11.9 %) | 2 to 7 | 1.7 | 391.7 (+4.3 %) |
+| Prose | repository | 2 or 3 | 2.1 | 111.6 (+0.4 %) | 1 | 1.1 | 241.0 (−0.3 %) | 1 | 1.0 | 340.9 (−0.3 %) |
+| Code | model's own | 2 or 3 | 2.3 | 116.4 (+2.2 %) | 1 | 1.2 | 246.3 (+0.5 %) | 1 | 1.0 | 346.9 (−0.1 %) |
+| Prose | model's own | 2 or 3 | 2.4 | 119.1 (+3.5 %) | 1 or 2 | 1.3 | 249.2 (+1.0 %) | 1 | 1.0 | 350.1 (+0.5 %) |
+| JSON | model's own | 7 | 4.2 | 169.7 (+30.0 %) | 5 to 7 | 3.2 | 314.9 (+13.0 %) | 2 to 5 | 1.7 | 397.4 (+5.0 %) |
+| Math | model's own | 3 | 2.9 | 126.7 (+5.0 %) | 2 | 1.8 | 259.2 (+0.1 %) | 1 | 1.1 | 357.7 (+0.2 %) |
 
-What every bound makes, the best in bold. "Search" is the coordinator, which also picks who shares a program:
+What every bound makes, the best in bold `[ESTIMATE]`:
 
-| Kind of text | Text | Streams | No drafts | MTP alone | K ≤ 1 | K ≤ 2 | K ≤ 3 | K ≤ 4 | K ≤ 5 | K ≤ 6 | K ≤ 7 | Row rule | Search |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Code | repository | 1 | 75.3 | 114.7 (K = 2) | 106.7 | 114.9 | **117.4** | 116.9 | 116.0 | 113.3 | 111.2 | 121.9 | 122.4 |
-| Code | repository | 4 | 190.4 | 232.0 (K = 1) | **231.7** | 226.3 | 206.7 | 187.3 | 171.1 | 141.7 | 134.0 | 232.2 | 233.2 |
-| Code | repository | 8 | 280.4 | 307.8 (K = 1) | **307.4** | 284.3 | 207.2 | 187.9 | 172.2 | 147.8 | 138.7 | 307.3 | 307.4 |
-| Edits and copies | repository | 1 | 75.3 | 138.6 (K = 2) | 120.3 | 146.9 | 168.5 | 183.7 | 194.7 | 203.0 | **209.3** | 218.6 | 218.7 |
-| Edits and copies | repository | 4 | 190.4 | 273.0 (K = 2) | 261.3 | 289.5 | 299.6 | **299.6** | 295.1 | 248.3 | 247.6 | 302.3 | 312.5 |
-| Edits and copies | repository | 8 | 280.4 | 342.8 (K = 2) | 346.5 | **363.5** | 300.4 | 299.8 | 296.0 | 264.1 | 261.4 | 360.5 | 362.9 |
-| JSON | repository | 1 | 75.3 | 127.4 (K = 2) | 114.2 | 132.2 | 143.8 | 151.6 | 155.2 | **155.5** | 154.4 | 162.7 | 164.5 |
-| JSON | repository | 4 | 190.4 | 250.9 (K = 2) | 247.9 | **260.4** | 254.9 | 246.7 | 235.0 | 194.1 | 187.1 | 266.1 | 268.8 |
-| JSON | repository | 8 | 280.4 | 324.3 (K = 1) | **328.8** | 327.0 | 257.2 | 247.3 | 235.3 | 204.4 | 195.7 | 333.7 | 334.1 |
-| Prose | repository | 1 | 75.3 | 108.8 (K = 2) | 103.5 | **107.7** | 106.9 | 105.2 | 103.1 | 101.3 | 99.3 | 107.7 | 107.8 |
-| Prose | repository | 4 | 190.4 | 225.5 (K = 1) | **224.8** | 212.2 | 195.1 | 177.3 | 161.2 | 142.3 | 133.9 | 224.8 | 224.8 |
-| Prose | repository | 8 | 280.4 | 299.0 (K = 1) | **298.1** | 266.4 | 201.8 | 183.2 | 166.5 | 149.0 | 138.8 | 298.1 | 298.1 |
-| Code | model's own | 1 | 75.3 | 111.5 (K = 2) | 105.3 | 110.9 | **110.9** | 109.6 | 107.8 | 105.8 | 103.7 | 112.9 | 112.8 |
-| Code | model's own | 4 | 190.4 | 229.0 (K = 1) | **228.8** | 218.7 | 198.8 | 180.2 | 164.0 | 140.0 | 132.5 | 228.8 | 228.9 |
-| Code | model's own | 8 | 280.4 | 303.6 (K = 1) | **303.4** | 274.5 | 202.4 | 183.8 | 166.8 | 147.8 | 138.6 | 303.4 | 303.4 |
-| JSON | model's own | 1 | 75.3 | 127.8 (K = 2) | 114.8 | 132.1 | 144.6 | 151.2 | **155.6** | 155.3 | 153.3 | 165.9 | 167.7 |
-| JSON | model's own | 4 | 190.4 | 250.3 (K = 2) | 248.8 | **258.6** | 254.2 | 244.3 | 234.0 | 191.1 | 182.0 | 263.9 | 270.7 |
-| JSON | model's own | 8 | 280.4 | 323.0 (K = 1) | **329.9** | 325.4 | 257.0 | 244.9 | 235.7 | 201.1 | 190.8 | 334.9 | 334.9 |
-| Prose | model's own | 1 | 75.3 | 112.3 (K = 2) | 106.1 | 112.1 | **112.3** | 110.9 | 108.9 | 106.6 | 104.3 | 114.7 | 114.8 |
-| Prose | model's own | 4 | 190.4 | 229.9 (K = 1) | **230.4** | 221.1 | 199.8 | 180.0 | 163.2 | 137.8 | 130.0 | 230.3 | 230.6 |
-| Prose | model's own | 8 | 280.4 | 304.8 (K = 1) | **305.5** | 277.7 | 201.7 | 182.1 | 164.6 | 144.5 | 135.1 | 305.5 | 305.5 |
-| Math | model's own | 1 | 75.3 | 113.0 (K = 2) | 105.9 | **112.1** | 111.8 | 110.0 | 107.4 | 104.7 | 101.9 | 114.3 | 114.2 |
-| Math | model's own | 4 | 190.4 | 230.4 (K = 1) | **230.1** | 221.2 | 198.2 | 177.2 | 159.5 | 132.5 | 124.3 | 230.0 | 230.3 |
-| Math | model's own | 8 | 280.4 | 305.6 (K = 1) | **305.1** | 277.7 | 199.5 | 178.1 | 160.2 | 138.7 | 129.0 | 305.1 | 305.1 |
+| Kind of text | Text | Streams | No drafts | MTP alone | K ≤ 1 | K ≤ 2 | K ≤ 3 | K ≤ 4 | K ≤ 5 | K ≤ 6 | K ≤ 7 | The engine |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Code | repository | 1 | 69.4 | 117.1 (K = 2) | 107.8 | 119.1 | 120.8 | **120.9** | 116.9 | 116.5 | 116.1 | 125.6 |
+| Code | repository | 4 | 191.0 | 250.8 (K = 2) | 249.6 | **251.6** | 241.6 | 225.8 | 218.7 | 218.1 | 217.7 | 255.1 |
+| Code | repository | 8 | 290.1 | 351.9 (K = 1) | **353.3** | 340.7 | 340.7 | 340.7 | 340.7 | 340.7 | 340.7 | 353.2 |
+| Edits and copies | repository | 1 | 69.4 | 141.0 (K = 2) | 123.6 | 157.9 | 177.7 | 194.5 | 199.2 | 211.5 | **222.4** | 229.2 |
+| Edits and copies | repository | 4 | 191.0 | 302.2 (K = 2) | 283.6 | 326.7 | 355.4 | 365.9 | **384.8** | 384.5 | 384.4 | 384.0 |
+| Edits and copies | repository | 8 | 290.1 | 409.1 (K = 2) | 397.3 | 434.8 | **435.2** | 435.0 | 435.0 | 435.1 | 435.2 | 440.6 |
+| JSON | repository | 1 | 69.4 | 129.3 (K = 2) | 115.6 | 139.0 | 147.9 | 155.2 | 153.1 | 155.9 | **157.5** | 163.8 |
+| JSON | repository | 4 | 191.0 | 277.3 (K = 2) | 264.7 | 287.9 | 296.4 | 293.4 | 297.1 | 297.1 | **297.1** | 310.1 |
+| JSON | repository | 8 | 290.1 | 375.4 (K = 2) | 374.2 | 388.2 | **388.9** | 388.9 | 388.4 | 388.4 | 388.5 | 391.7 |
+| Prose | repository | 1 | 69.4 | 111.1 (K = 2) | 103.7 | **111.0** | 111.0 | 110.2 | 108.0 | 107.4 | 106.8 | 111.6 |
+| Prose | repository | 4 | 191.0 | 241.6 (K = 1) | **241.7** | 237.6 | 227.6 | 215.5 | 208.2 | 207.3 | 206.7 | 241.0 |
+| Prose | repository | 8 | 290.1 | 342.1 (K = 1) | **342.0** | 321.1 | 321.1 | 321.1 | 321.1 | 321.1 | 321.1 | 340.9 |
+| Code | model's own | 1 | 69.4 | 113.9 (K = 2) | 105.5 | **114.3** | 114.1 | 113.2 | 110.1 | 109.2 | 108.3 | 116.4 |
+| Code | model's own | 4 | 191.0 | 245.2 (K = 1) | **245.6** | 244.0 | 231.2 | 215.5 | 207.5 | 206.6 | 206.1 | 246.3 |
+| Code | model's own | 8 | 290.1 | 347.1 (K = 1) | **347.8** | 330.4 | 330.4 | 330.4 | 330.4 | 330.4 | 330.4 | 346.9 |
+| Prose | model's own | 1 | 69.4 | 115.0 (K = 2) | 106.6 | 116.1 | **116.2** | 115.1 | 111.4 | 110.4 | 109.5 | 119.1 |
+| Prose | model's own | 4 | 191.0 | 246.7 (K = 2) | **247.9** | 247.5 | 234.4 | 217.5 | 209.1 | 208.4 | 208.0 | 249.2 |
+| Prose | model's own | 8 | 290.1 | 348.5 (K = 1) | **350.9** | 335.0 | 335.0 | 335.0 | 335.0 | 335.0 | 335.0 | 350.1 |
+| JSON | model's own | 1 | 69.4 | 130.5 (K = 2) | 117.0 | 138.9 | 151.4 | 159.7 | 155.4 | 159.6 | **161.4** | 169.7 |
+| JSON | model's own | 4 | 191.0 | 278.8 (K = 2) | 267.3 | 286.6 | 300.9 | 297.8 | 302.7 | **302.9** | 302.5 | 314.9 |
+| JSON | model's own | 8 | 290.1 | 378.3 (K = 2) | 377.2 | 390.1 | 390.1 | 390.1 | **390.6** | 389.7 | 389.7 | 397.4 |
+| Math | model's own | 1 | 69.4 | 120.6 (K = 2) | 108.9 | 121.5 | **122.5** | 121.8 | 116.9 | 115.8 | 114.9 | 126.7 |
+| Math | model's own | 4 | 191.0 | 258.8 (K = 2) | 252.7 | **258.4** | 246.5 | 229.2 | 221.3 | 220.7 | 220.2 | 259.2 |
+| Math | model's own | 8 | 290.1 | 356.9 (K = 1) | **357.7** | 349.5 | 349.5 | 349.5 | 349.5 | 349.5 | 349.5 | 357.7 |
 
-- **A lone stream should go as deep as its copy.** Edits are best at 7 drafts, the most a window holds, and JSON at 5 or 6.
-  Text that copies little is best at 2 or 3, and 5 % to 9 % slower at 7.
-- **Four streams want half of that, eight a quarter**: edits 3 or 4 and 2, JSON 2 and 1, all else 1.
-- **Past the rows of a program it falls off.** 24 rows hold 8 windows of 3 or 4 of 6. One draft more takes a second pass over
-  the weights: from 363.5 to 300.4 tok/s for eight streams of edits.
-- **The row rule needs no table like this one.** It is ahead of the best fixed bound by up to 7 % and never more than 0.8 %
-  behind it, because it changes the depth from step to step. The search beats it by 3.4 % on edits and 2.6 % on the model's
-  JSON at four streams, and by 1.1 % or less elsewhere.
-- **This repository's prose loses 1 % at one stream**, for the reason in §4.1, and because a drafter here starts over with
-  every request and has to learn first that the text does not copy.
-- **Beside the simple stand-in** the best K is the same or one more, and the gains are the most there can be: 99 %, 35 % and
-  21 % on this repository's edits, 47 %, 18 % and 11 % on its JSON.
-- **Draws.** Over three sets a rate moves by 0.8 % at most on this repository and 1.7 % on the model's texts, and the best K
-  only between neighbours that are as good.
+- **A lone stream should go as deep as its copy.** Edits and JSON are best at 7 drafts, the most a window holds. Text that
+  copies little is best at 2 to 4, and 4 % to 6 % slower at 7.
+- **For copies, four streams want 5 drafts and eight want 2**, which is what 24 rows hold for so many windows. All other text
+  is best at 1 or 2 with four streams, and at 1 with eight.
+- **The engine needs no table like this one.** In three sets of draws it is ahead of the best fixed bound by up to 6 %
+  and never more than 0.4 % behind it, because it changes the depth from step to step and knows which copies are sure.
+- **Beside the simple stand-in** the best K is the same or one more, the engine is 0.9 % behind it at worst, and the gains are
+  the most there can be: 106 %, 59 % and 30 % on this repository's edits, 46 %, 28 % and 15 % on its JSON.
+- **Draws.** Two other sets move a rate by 1.3 % at most and a gain by 1.1 points, most of all on the model's own JSON, of
+  which there is least. The best K stays the same, but for bounds that come within 0.2 % of it.
 
 ### 7.6 Predictions
 
@@ -920,56 +918,58 @@ emitted tokens `[MEASURED-CPU-REPLAY]`:
 
 | Request | What the client predicts | In the prompt too | Requests | Tokens emitted | Copied from the prediction | From another request's | Tokens predicted | Accepted |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| `edit-rs` | the `.rs` file before the edit | yes | 293 | 284,246 | 91.0 % | 3.4 % | 1,232,215 | 21.0 % |
-| `edit-md` | the `.md` file before the edit | yes | 69 | 70,402 | 93.0 % | 13.9 % | 726,250 | 9.0 % |
-| `chat-rename` | the lines before the renaming | yes | 64 | 50,971 | 95.1 % | 1.4 % | 56,492 | 85.8 % |
-| `chat-follow-up` | the lines of the first turn | yes | 64 | 50,538 | 96.3 % | 1.3 % | 59,085 | 82.4 % |
-| `again-rs` | the last version of a `.rs` file that is generated again | no | 293 | 284,246 | 91.0 % | 3.4 % | 1,232,215 | 21.0 % |
-| `again-md` | the same of a `.md` file | no | 69 | 70,402 | 93.0 % | 13.9 % | 726,250 | 9.0 % |
-| `again-task` | what an earlier run answered to the task | no | 48 | 13,299 | 86.8 % | 3.6 % | 12,962 | 89.1 % |
-| `again-math` | what an earlier run answered to the question | no | 290 | 18,451 | 80.3 % | 4.3 % | 18,745 | 79.1 % |
+| `edit-rs` | the `.rs` file before the edit | yes | 293 | 285,422 | 91.1 % | 3.7 % | 1,292,416 | 20.1 % |
+| `edit-md` | the `.md` file before the edit | yes | 69 | 70,443 | 92.8 % | 15.0 % | 789,848 | 8.3 % |
+| `chat-rename` | the lines before the renaming | yes | 64 | 52,502 | 95.4 % | 1.6 % | 59,589 | 84.0 % |
+| `chat-follow-up` | the lines of the first turn | yes | 64 | 52,019 | 96.4 % | 1.5 % | 62,588 | 80.1 % |
+| `again-rs` | the last version of a `.rs` file that is generated again | no | 293 | 285,422 | 91.1 % | 3.7 % | 1,292,416 | 20.1 % |
+| `again-md` | the same of a `.md` file | no | 69 | 70,443 | 92.8 % | 15.0 % | 789,848 | 8.3 % |
+| `again-task` | what an earlier run answered to the task | no | 48 | 14,442 | 86.9 % | 3.7 % | 14,119 | 88.9 % |
+| `again-math` | what an earlier run answered to the question | no | 290 | 21,755 | 81.7 % | 5.5 % | 22,092 | 80.5 % |
 
-What it is worth: tokens per second of all streams together, on the batch fit, with the difference from the hybrid drafter
-without a prediction `[ESTIMATE]`:
+What it is worth under the engine's plan: tokens per second of all streams together, with the difference from the hybrid
+drafter without a prediction `[ESTIMATE]`:
 
 | Request | Streams | MTP alone | No prediction | The prediction | Another request's | The answer itself | Drafts per window |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `edit-rs` | 1 | 144.1 | 255.5 | 256.5 (+0.4 %) | −0.7 % | +18.9 % | 5.67 |
-| `edit-rs` | 4 | 284.2 | 356.4 | 356.6 (0.0 %) | −0.4 % | +17.7 % | 3.98 |
-| `edit-rs` | 8 | 357.0 | 387.8 | 388.3 (+0.1 %) | −0.1 % | +8.4 % | 2.84 |
-| `edit-md` | 1 | 144.7 | 261.5 | 262.2 (+0.3 %) | +0.2 % | +16.2 % | 5.77 |
-| `edit-md` | 4 | 285.4 | 362.1 | 361.1 (−0.3 %) | +0.2 % | +16.1 % | 4.03 |
-| `edit-md` | 8 | 359.7 | 393.1 | 393.6 (+0.1 %) | +0.3 % | +6.9 % | 3.08 |
-| `chat-rename` | 1 | 146.3 | 275.2 | 274.7 (−0.2 %) | 0.0 % | +10.3 % | 6.34 |
-| `chat-rename` | 4 | 288.6 | 385.5 | 384.6 (−0.2 %) | −0.1 % | +8.8 % | 4.70 |
-| `chat-rename` | 8 | 362.4 | 400.6 | 400.3 (−0.1 %) | 0.0 % | +4.8 % | 2.46 |
-| `chat-follow-up` | 1 | 147.6 | 282.9 | 282.5 (−0.1 %) | 0.0 % | +7.3 % | 6.40 |
-| `chat-follow-up` | 4 | 291.1 | 392.2 | 391.3 (−0.2 %) | +0.1 % | +6.9 % | 4.66 |
-| `chat-follow-up` | 8 | 365.3 | 404.9 | 404.4 (−0.1 %) | +0.1 % | +3.7 % | 3.08 |
-| `again-rs` | 1 | 109.8 | 111.2 | 256.9 (+131.1 %) | −0.3 % | +173.3 % | 5.67 |
-| `again-rs` | 4 | 227.0 | 227.2 | 357.2 (+57.2 %) | −0.2 % | +84.6 % | 3.98 |
-| `again-rs` | 8 | 301.1 | 301.3 | 389.2 (+29.1 %) | −0.2 % | +39.5 % | 2.81 |
-| `again-md` | 1 | 108.0 | 107.6 | 263.3 (+144.7 %) | +5.9 % | +182.4 % | 5.78 |
-| `again-md` | 4 | 225.1 | 224.6 | 363.6 (+61.9 %) | +1.8 % | +87.1 % | 4.01 |
-| `again-md` | 8 | 298.6 | 297.8 | 394.6 (+32.5 %) | +1.8 % | +41.2 % | 3.12 |
-| `again-task` | 1 | 123.4 | 156.8 | 244.2 (+55.7 %) | −0.5 % | +92.8 % | 5.54 |
-| `again-task` | 4 | 243.7 | 262.9 | 352.2 (+34.0 %) | 0.0 % | +58.5 % | 4.22 |
-| `again-task` | 8 | 320.8 | 328.8 | 384.9 (+17.1 %) | +0.3 % | +26.9 % | 2.13 |
-| `again-math` | 1 | 107.0 | 105.2 | 192.9 (+83.4 %) | −1.9 % | +181.7 % | 4.28 |
-| `again-math` | 4 | 223.2 | 222.4 | 294.8 (+32.6 %) | +0.1 % | +82.3 % | 2.66 |
-| `again-math` | 8 | 295.9 | 294.9 | 350.8 (+18.9 %) | +0.1 % | +38.4 % | 1.60 |
+| `edit-rs` | 1 | 146.3 | 269.9 | 271.3 (+0.5 %) | −0.8 % | +19.8 % | 5.76 |
+| `edit-rs` | 4 | 313.9 | 457.6 | 459.1 (+0.3 %) | −0.4 % | +22.9 % | 4.78 |
+| `edit-rs` | 8 | 424.9 | 486.5 | 487.7 (+0.2 %) | −0.3 % | +15.6 % | 4.13 |
+| `edit-md` | 1 | 146.9 | 276.2 | 277.3 (+0.4 %) | +0.2 % | +17.1 % | 5.84 |
+| `edit-md` | 4 | 315.0 | 462.4 | 462.0 (−0.1 %) | +0.3 % | +21.8 % | 4.86 |
+| `edit-md` | 8 | 427.6 | 496.0 | 497.7 (+0.3 %) | +0.2 % | +13.6 % | 4.32 |
+| `chat-rename` | 1 | 148.5 | 294.6 | 294.3 (−0.1 %) | 0.0 % | +9.7 % | 6.55 |
+| `chat-rename` | 4 | 318.7 | 512.3 | 512.0 (−0.1 %) | 0.0 % | +9.7 % | 4.98 |
+| `chat-rename` | 8 | 431.4 | 519.4 | 519.4 (0.0 %) | 0.0 % | +8.2 % | 4.67 |
+| `chat-follow-up` | 1 | 149.4 | 301.1 | 301.1 (0.0 %) | −0.1 % | +7.3 % | 6.50 |
+| `chat-follow-up` | 4 | 320.7 | 521.5 | 519.9 (−0.3 %) | 0.0 % | +7.8 % | 4.98 |
+| `chat-follow-up` | 8 | 433.8 | 526.6 | 523.9 (−0.5 %) | −0.3 % | +6.7 % | 4.72 |
+| `again-rs` | 1 | 111.4 | 113.2 | 271.3 (+139.7 %) | +0.4 % | +185.6 % | 5.78 |
+| `again-rs` | 4 | 242.0 | 243.1 | 459.9 (+89.2 %) | 0.0 % | +131.3 % | 4.75 |
+| `again-rs` | 8 | 342.3 | 343.2 | 487.1 (+41.9 %) | +0.1 % | +63.9 % | 4.16 |
+| `again-md` | 1 | 110.0 | 110.0 | 278.0 (+152.7 %) | +6.7 % | +194.1 % | 5.81 |
+| `again-md` | 4 | 240.1 | 240.0 | 462.1 (+92.6 %) | +2.9 % | +134.6 % | 4.91 |
+| `again-md` | 8 | 339.8 | 339.6 | 497.9 (+46.6 %) | +2.0 % | +66.0 % | 4.31 |
+| `again-task` | 1 | 126.7 | 162.0 | 255.8 (+57.9 %) | −1.4 % | +98.4 % | 5.91 |
+| `again-task` | 4 | 272.9 | 307.2 | 460.0 (+49.7 %) | +0.7 % | +82.2 % | 4.95 |
+| `again-task` | 8 | 370.3 | 389.6 | 484.7 (+24.4 %) | −0.2 % | +43.6 % | 3.48 |
+| `again-math` | 1 | 107.7 | 107.0 | 209.7 (+96.0 %) | −0.1 % | +195.1 % | 5.07 |
+| `again-math` | 4 | 236.0 | 235.6 | 372.4 (+58.1 %) | 0.0 % | +131.6 % | 4.27 |
+| `again-math` | 8 | 335.8 | 335.0 | 428.9 (+28.0 %) | 0.0 % | +62.4 % | 2.24 |
 
-- **Where the prompt has the text, a prediction changes nothing**: −0.3 % to +0.4 %. Lookup finds the text there.
-- **Where only the client has it, it is worth more than anything else in this document**: 131 % and 145 % for a file that is
-  generated again, 56 % for a task and 83 % for a question of GSM8K at one stream; 33 % to 62 % at four, 17 % to 33 % at
-  eight. On the line it is 53 % to 132 %, 27 % to 52 % and 14 % to 29 %.
-- **A prediction that is wrong costs little.** That of another request changes the rate by −1.9 % to +5.9 %. The gain comes
+- **Where the prompt has the text, a prediction changes nothing**: −0.5 % to +0.5 %. Lookup finds the text there.
+- **Where only the client has it, it is worth more than anything else in this document**: 140 % and 153 % for a file that is
+  generated again, 58 % for a task and 96 % for a question of GSM8K at one stream; 50 % to 93 % at four, 24 % to 47 % at
+  eight. A stream alone then makes 210 to 278 tok/s.
+- **A prediction that is wrong costs little.** That of another request changes the rate by −1.4 % to +6.7 %. The gain comes
   from documents that share text with one another.
-- **The share accepted** is what a client would be told ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §3.6 has how it is counted). Of a
+- **The answer itself is the most there can be**: a stream alone makes 316 to 323 tok/s with it, a full window of 8 rows in
+  every step.
+- **The share accepted** is what a client is told ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §3.6 has how it is counted). Of a
   whole-file edit that is cut at 1,024 tokens most of the prediction is never reached.
 - **It is taken as what comes next, not as text that came before.** In front of the prompt, like any other text, it would
-  make 173.3 tok/s on the questions of GSM8K instead of 181.5, and within 1 % of the same on the others (one stream, on the
-  line).
+  make 179.2 tok/s on the questions of GSM8K instead of 186.8, 231.4 instead of 236.6 on the tasks, and within 1 % of the same
+  on the others (one stream, at the drafter's own prices).
 - **The tasks and the questions are the model's own.** 14 tasks and 290 questions were answered in two runs. The second
   answer is replayed, and the first one is its prediction, alike or not.
 
@@ -979,7 +979,7 @@ without a prediction `[ESTIMATE]`:
 
 | Experiment | GO, and NO-GO | What there is | Verdict |
 |---|---|---|---|
-| E-M2, lookup drafts on grounded work | ≥ +10 % at ≤ 50 µs of CPU per step; < +3 % | §4.6: +4.2 % and +1.8 % with windows of 3 rows, +17.0 % and +10.3 % with 4, +42.8 % and +21.4 % with 8; 0.2 µs per step | **GO for one stream with windows of 4 rows or more**, not with main's default of 3 |
+| E-M2, lookup drafts on grounded work | ≥ +10 % at ≤ 50 µs of CPU per step; < +3 % | §4.6: +4.2 % and +1.8 % with windows of 3 rows, +17.0 % and +10.3 % with 4, +42.8 % and +21.4 % with 8; 0.9 µs per step | **GO for one stream with windows of 4 rows or more**, as `--drafter hybrid` has them; not with 3 |
 | E-S2, lookup drafts on the device | ≥ +10 % on grounded work and ≥ −1 % on the bench prompt | §4.6: −0.4 %, +0.8 % and +1.3 % on text behind that prompt with windows of 3, 4 and 8 rows, over six sets of draws | to be run, with windows of 4 rows or more |
 | E-S1, more MTP drafts | K = 3 where it is faster; otherwise K = 2 stays | main has run it with a stream alone: 114.8 tok/s with three drafts and 111.8 with four, against 116.6 with two `[MEASURED]` (f24d4d4) | **K = 2 stays** |
 | E-M3 (a), the experts that M rows read | at most 10 % more than the model has at M = 5 and 8; more than 25 % withdraws K > 2 | 3 rows read 11.6 % fewer at T = 0 and 15.5 % fewer at T = 0.6 `[MEASURED]` | no objection as far as 3 rows go; 5 and 8 are open |
@@ -1017,9 +1017,9 @@ The figures of E-M3 and E-M4 are the baseline's, and [V2_SPEC_TREE.md](V2_SPEC_T
   `[ASSUMPTION]`. The model's own texts have no edits and no tool calls, and mostly no prompts. What E-M2 asks for is a
   quality run that keeps its prompts, on code edits, quoting and tool calls. `replay_corpus --text` reads it as it is.
 - **No step with lookup drafts has been timed.** The windows of up to 8 rows that main has timed hold MTP drafts. For 8 rows
-  of lookup drafts the step model has 24.90 ms, the batch fit 26.31 and the line 28.05. The gains here go by the dearest of
-  them, and §4.6 has them at the others. The MTP block's KV rows in such a step and MTP drafts on demand have not run on
-  a device either.
+  of lookup drafts the step model has 24.90 ms, the batch fit 26.31 and the line 28.05. The gains of §3 to §6 go by the
+  dearest of them, and §4.6 has them at the others. §7 goes by the engine's table, which has 24.7. The MTP block's KV rows in
+  such a step and MTP drafts on demand have not run on a device either.
 - **The fitted stand-in is a fit** (§4.5), to two runs of one set of tasks. Beside a drafter that is less good at copies
   lookup gains more, up to what stands under "at most". Only a run on the device can tell: E-S2 of
   [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md).
@@ -1029,12 +1029,14 @@ The figures of E-M3 and E-M4 are the baseline's, and [V2_SPEC_TREE.md](V2_SPEC_T
   flatters lookup on the template text. They show the shape of each kind of turn, not how often it occurs in a
   workload. The geometric means weigh every scenario alike for the same reason: they compare drafters, they do
   not predict a server. The batches of §7 mix the scenarios evenly, which no server's traffic does.
+- **The tables of §7 have another vocabulary** than the checkpoint's (§7.1). It cuts copies and new text alike into more
+  tokens, and moves the means over one stream by 0.1 % to 2 %.
 - **One Spark.** TP = 2 changes every step time.
 
 ## 9. Reproduce
 
 ```text
-run() { cargo run --release -p sparkplug-spec --example "$@"; }
+run() { cargo run --release -p sparkplug-spec --features engine --example "$@"; }
 TEK="--tekken path/to/tekken.json"; REPO="--rev d2bea75 $TEK"
 TEXTS="$TEK --text $RUN1 --text $RUN2 --text $PASS --prompts $PROMPTS --text math=$GSM8K --text $BENCH"
 
@@ -1049,8 +1051,8 @@ run census -- --utc-offset 1 --run $LOG1 $RUN1 --run $LOG2 $RUN2 $TEK   # §4.5
 run tune_lookup -- $REPO                         # §5; with $TEXTS what it says of the model's own
 run replay_shapes -- $REPO                       # §6; with $TEXTS its last row
 run census                                       # the rule of §6, and what a census has to show
-run replay_batch -- $REPO --fitted               # §7.2 to §7.4; without --fitted the simple stand-in
-run replay_rows -- $REPO                         # §7.5; with $TEXTS the model's own
+run replay_batch -- $REPO                        # §7.2 and §7.3, with $TEXTS the model's own; --live is the simple stand-in
+run replay_rows -- $REPO                         # §7.5, with both stand-ins; with $TEXTS the model's own
 run replay_prediction -- $REPO                   # §7.6
 run replay_prediction -- $TEK --text $RUN1 --text $RUN2 --text math=$MATH1 --text math=$MATH2   # §7.6, the model's own
 ```
@@ -1070,9 +1072,14 @@ What the examples take:
 
 - `--rev REV` (default `HEAD`) for this repository, or `--text [KIND=]PATH`, once per file, for what a model wrote. `KIND` is
   `code`, `prose`, `JSON` or `math` for answers whose file does not say. `--prompts DIR` has the prompts of a pass;
-- `--tekken PATH`: a `tekken.json`, in place of `pieces` and `tiny`;
+- `--tekken PATH`: a `tekken.json`, in place of `pieces` and `tiny`. For §7 that is `tekken_240911.json` of `mistral_common`,
+  with a list of its 1,000 special tokens added, which the reader asks for, and for the other sections the checkpoint's own;
 - `--threads N` (default 8);
 - `--seed N` draws the simulated MTP drafter anew (all but `tune_lookup` and `census`).
+
+`replay_batch`, `replay_rows` and `replay_prediction` run the engine's own planner, and need the feature `engine` for it. They
+go by its table of step costs. Instead they take `--step-costs FILE`, a table that `tools/step_sim --json` wrote, or `--line`,
+the line of ADR-003.
 
 `replay_corpus` also takes:
 
@@ -1085,5 +1092,5 @@ What the examples take:
 
 A run prints its tables as Markdown and the same ones every time. It reads the corpus with `git` from the current
 repository. On a machine that was doing other work `replay_corpus` took 8 s with `--tekken` and 20 s without,
-`tune_lookup` 23 s, `replay_shapes` 14 s and the other three 8 to 11 s. On the model's own texts they took 1 to 10 s
-`[MEASURED-CPU]`.
+`tune_lookup` 23 s, `replay_shapes` 14 s, and the three of §7 15 to 20 s with 6 threads. On the model's own texts they took
+1 to 15 s `[MEASURED-CPU]`.
