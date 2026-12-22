@@ -29,12 +29,19 @@ fn a_step_of_a_decoder_allocates_nothing() {
     let canonical = GrammarOptions::canonical();
     let object = |options| Grammar::json_object(options);
     let schema = |text| Grammar::json_schema(text, &canonical).unwrap();
+    let tagged = |tags| {
+        // What a vocabulary knows of the tags is made once, and a server does it before the first request.
+        index.prepare(tags);
+        Grammar::tagged_arguments(SEARCH_TOOL, &canonical, tags).unwrap()
+    };
     for (grammar, document) in [
         (object(&canonical), REPORT),
         (object(&GrammarOptions::complete()), SEARCH),
         (schema(WEATHER_TOOL), WEATHER),
         (schema(SEARCH_TOOL), SEARCH),
         (schema(REPORT_SCHEMA), REPORT),
+        (tagged(Tags::Qwen4), SEARCH_QWEN4),
+        (tagged(Tags::Muse), SEARCH_MUSE),
     ] {
         let grammar = Arc::new(grammar);
         let tokens = tokenizer.encode(document.as_bytes());
@@ -106,9 +113,9 @@ fn an_answer_allocates_nothing_within_its_parts() {
     let index = Arc::new(VocabMaskIndex::new(&vocab));
     let words = index.words();
     let grammar = |schema| Some(Arc::new(Grammar::json_schema(schema, &GrammarOptions::canonical()).unwrap()));
-    let marks = Marks { ends: vec![2], think: Some((34, 35)), call: Some((9, 32)) };
+    let marks = Marks { ends: vec![2], layout: Layout::Mistral { think: Some((34, 35)), call: Some((9, 32)) } };
     let rules = AnswerRules::new(&index, marks).text(grammar(REPORT_SCHEMA).unwrap());
-    let rules = Arc::new(rules.tool("search", grammar(SEARCH_TOOL)).tool("get_weather", grammar(WEATHER_TOOL)));
+    let rules = Arc::new(rules.tool("search", grammar(SEARCH_TOOL)).unwrap().tool("get_weather", grammar(WEATHER_TOOL)).unwrap());
     let encode = |text: &str| tokenizer.encode(text.as_bytes());
     // Every part with the mark before it: a copy of the JSON is made at its beginning and its end.
     let calls = [(9, encode("search")), (32, encode(SEARCH)), (9, encode("get_weather")), (32, encode(WEATHER))];

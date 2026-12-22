@@ -26,7 +26,11 @@ fn grammar(rng: &mut Rng) -> (Schema, Arc<Grammar>) {
             1 => GrammarOptions { max_depth: 5, ..GrammarOptions::canonical() },
             _ => GrammarOptions { whitespace: Whitespace::AtMost(1), max_depth: 5, ..GrammarOptions::complete() },
         };
-        if let Ok(grammar) = Grammar::json_schema(&schema.to_string(), &options) {
+        // Now and then it is for the arguments of a call that stand between tags.
+        let text = schema.to_string();
+        let tags = rng.one_in(4).then(|| *rng.pick(&[Tags::Qwen4, Tags::Muse]));
+        let grammar = tags.map_or_else(|| Grammar::json_schema(&text, &options), |tags| Grammar::tagged_arguments(&text, &options, tags));
+        if let Ok(grammar) = grammar {
             return (schema, Arc::new(grammar));
         }
     }
@@ -75,7 +79,7 @@ fn a_state_is_what_its_text_makes_it_whatever_happened_before() {
                     // What cannot follow changes nothing, however much of it could.
                     let (next, _) = view(&mut state);
                     let mut piece: Vec<u8> = next.first().into_iter().copied().collect();
-                    piece.push(0);
+                    piece.push(0xff);
                     assert!(!state.advance(&piece));
                 }
                 8 | 9 => marks.push((state.checkpoint(), text.len())),

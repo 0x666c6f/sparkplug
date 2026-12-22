@@ -331,8 +331,31 @@ fn what_has_no_force_is_reported() {
     }"##;
     let grammar = Grammar::json_schema(schema, &GrammarOptions::complete()).unwrap();
     let ignored: Vec<String> = grammar.ignored().iter().map(|i| format!("{} {}", i.pointer, i.keyword)).collect();
-    assert_eq!(ignored, ["#/properties/by minLength", "#/properties/at format", "#/properties/x-order x-order"]);
-    assert!(takes(&Arc::new(grammar), br#"{"at":"noon","by":"X"}"#));
+    assert_eq!(ignored, ["#/properties/at format", "#/properties/x-order x-order"]);
+    assert!(takes(&Arc::new(grammar), br#"{"at":"noon","by":"Eve"}"#));
+}
+
+#[test]
+fn what_stands_next_to_a_reference_holds_as_well() {
+    check(
+        r##"{
+            "type": "object",
+            "properties": {
+                "by": {"$ref": "#/$defs/person", "description": "who", "minLength": 3},
+                "at": {"$ref": "#/$defs/person", "type": ["string", "null"], "enum": ["home", "", null]}
+            },
+            "$defs": {"person": {"type": "string", "maxLength": 4, "minLength": 1}}
+        }"##,
+        &[r#"{"by":"Eve"}"#, r#"{"by":"Adam","at":"home"}"#, "{}"],
+        &[r#"{"by":"X"}"#, r#"{"by":"Maria"}"#, r#"{"at":""}"#, r#"{"at":null}"#, r#"{"at":"hom"}"#],
+    );
+    // Also around the whole, where the definitions stand next to the reference themselves.
+    check(
+        r##"{"$ref": "#/$defs/a", "required": ["n"], "$defs": {"a": {"type": "object", "properties": {"n": {"type": "integer"}}}}}"##,
+        &[r#"{"n":1}"#, r#"{"n":1,"m":""}"#],
+        &["{}", r#"{"n":""}"#, "1"],
+    );
+    check(r##"{"items": {"$ref": "#", "maxItems": 1}, "type": "array"}"##, &["[]", "[[],[[]]]"], &["[[[],[]]]", "[1]"]);
 }
 
 #[test]

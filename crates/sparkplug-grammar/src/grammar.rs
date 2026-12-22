@@ -8,7 +8,8 @@ use crate::error::SchemaError;
 use crate::number::{Digits, Interval, Num, Point};
 use crate::options::GrammarOptions;
 use crate::schema::Ignored;
-use crate::text::Strings;
+use crate::tags::{Kinds, Tags};
+use crate::text::{Strings, ROOT};
 use crate::NONE;
 
 /// The words that the threads of one level may take. A container that would need more cannot
@@ -98,6 +99,16 @@ pub(crate) struct Object {
     pub tallest: u32,
 }
 
+/// What the text of arguments between tags needs besides the tables of JSON.
+#[derive(Debug)]
+pub(crate) struct Tagged {
+    pub tags: Tags,
+    /// The kinds of values that each argument may have, by the rank of its name, ascending.
+    pub kinds: Vec<(u32, u8)>,
+    /// Those of an argument that the schema does not name.
+    pub other: u8,
+}
+
 /// A JSON grammar, compiled from a schema.
 ///
 /// It is immutable and is shared by the states of all requests that use it.
@@ -105,6 +116,10 @@ pub(crate) struct Object {
 pub struct Grammar {
     pub(crate) options: GrammarOptions,
     pub(crate) root: u32,
+    /// If the root is an object that stands between tags.
+    pub(crate) tagged: Option<Tagged>,
+    /// What no string of JSON may contain as it is written, if anything: the tag that would end it.
+    pub(crate) never: &'static [u8],
     pub(crate) nodes: Vec<Node>,
     pub(crate) leaves: Vec<Leaf>,
     pub(crate) formulas: Vec<Op>,
@@ -118,40 +133,104 @@ pub struct Grammar {
     pub(crate) strings: Strings,
     /// Words of the largest set of names.
     pub(crate) name_words: usize,
-    /// No level can need more than [`MAX_LEVEL`].
-    pub(crate) roomy: bool,
+    /// Why a state may have no continuation, if that is not ruled out.
+    pub(crate) obstacle: Option<SchemaError>,
     pub(crate) ignored: Vec<Ignored>,
 }
 
 impl Grammar {
     /// The values that conform to a Draft 7 schema: OpenAI's `json_schema`.
     pub fn json_schema(schema: &str, options: &GrammarOptions) -> Result<Grammar, SchemaError> {
-        crate::compile::compile(schema, options, false)
+        crate::compile::compile(schema, options, false, None)
     }
 
     /// The objects that conform to a Draft 7 schema: the arguments of a tool with these
     /// `parameters`. `{}` allows any object. A tool that takes nothing has
     /// `{"additionalProperties": false}`, which allows only the empty one.
     pub fn tool_arguments(parameters: &str, options: &GrammarOptions) -> Result<Grammar, SchemaError> {
-        crate::compile::compile(parameters, options, true)
+        crate::compile::compile(parameters, options, true, None)
+    }
+
+    /// The same where a chat format writes each argument between tags and its value bare. The text goes
+    /// from behind the name of the tool to the end of the call:
+    ///
+    /// ```
+    /// use sparkplug_grammar::*;
+    /// use std::sync::Arc;
+    ///
+    /// let parameters = r#"{"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": ["integer", "string"]}}, "required": ["city"]}"#;
+    /// let grammar = Arc::new(Grammar::tagged_arguments(parameters, &GrammarOptions::canonical(), Tags::Qwen4)?);
+    /// let ends = |text: &str| {
+    ///     let mut state = GrammarState::new(&grammar);
+    ///     state.advance(text.as_bytes()) && state.end()
+    /// };
+    /// assert!(ends("<parameter=city>\nSão \"Paulo\"\n</parameter>\n</function>\n"));
+    /// assert!(ends("<parameter=city>\n75001\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"));
+    /// assert!(!ends("<parameter=days>\n3\n</parameter>\n</function>\n"), "no city");
+    ///
+    /// // Whoever reads the call needs to know what a bare text can be.
+    /// assert!(grammar.argument("days").is_json("3") && !grammar.argument("days").is_json("3 or 4"));
+    /// assert!(!grammar.argument("city").is_json("75001"), "it is a string");
+    /// # Ok::<(), sparkplug_grammar::SchemaError>(())
+    /// ```
+    ///
+    /// Not every text can stand between tags: a string that contains the tag after it cannot, and a name
+    /// may not be written at all. Where the schema leaves nothing else, the error says so.
+    pub fn tagged_arguments(parameters: &str, options: &GrammarOptions, tags: Tags) -> Result<Grammar, SchemaError> {
+        crate::compile::compile(parameters, options, true, Some(tags))
+    }
+
+    /// Any arguments between tags: any names, each once, with any texts that can stand there. For a tool
+    /// whose arguments are not held to a schema, in an answer whose other parts are held to something: the
+    /// call is one call, and it ends.
+    pub fn tagged_texts(tags: Tags) -> Grammar {
+        let texts = r#"{"additionalProperties": {"type": "string"}}"#;
+        crate::compile::compile(texts, &GrammarOptions::canonical(), true, Some(tags)).expect("objects of strings exist")
     }
 
     /// All JSON objects: OpenAI's `json_object`.
     pub fn json_object(options: &GrammarOptions) -> Grammar {
-        crate::compile::compile("true", options, true).expect("objects exist")
+        crate::compile::compile("true", options, true, None).expect("objects exist")
+    }
+
+    /// The tags that the text has if it is one of [arguments between tags](Self::tagged_arguments).
+    pub fn tags(&self) -> Option<Tags> {
+        self.tagged.as_ref().map(|tagged| tagged.tags)
+    }
+
+    /// The kinds of JSON values that an argument of this name may have, which tell what its text between
+    /// tags is. None if the grammar is not one of [arguments between tags](Self::tagged_arguments).
+    pub fn argument(&self, name: &str) -> Kinds {
+        let Some(tagged) = &self.tagged else { return Kinds::default() };
+        let spelled = tagged.tags.spelled(name).unwrap_or_default();
+        let node = spelled.chars().fold(ROOT, |node, c| self.strings.child(node, c as u32));
+        self.kinds(self.strings.rank(node))
+    }
+
+    /// The kinds of the argument whose name has this rank, if it is one of the declared ones.
+    pub(crate) fn kinds(&self, rank: u32) -> Kinds {
+        let Some(tagged) = &self.tagged else { return Kinds::default() };
+        let declared = tagged.kinds.binary_search_by_key(&rank, |(rank, _)| *rank);
+        Kinds(declared.map_or(tagged.other, |i| tagged.kinds[i].1))
     }
 
     /// Keywords of the schema that the grammar does not enforce because Draft 7 gives them no
-    /// force: `format`, what stands next to a `$ref`, and words it does not know.
+    /// force: `format`, and words it does not know.
     pub fn ignored(&self) -> &[Ignored] {
         &self.ignored
     }
 
-    /// Whether it is certain that every state has a continuation. If not — a `oneOf` has branches
-    /// that could not be told apart while compiling, or there are thousands of alternatives — what
-    /// the grammar accepts still conforms, but a text may reach a point where nothing can follow.
+    /// Whether it is certain that every state has a continuation. If not, what the grammar accepts still
+    /// conforms, but a text may reach a point where nothing can follow. [`Self::obstacle`] says why.
     pub fn is_free_of_dead_ends(&self) -> bool {
-        self.formulas.is_empty() && self.roomy
+        self.obstacle.is_none()
+    }
+
+    /// What in the schema can lead to a point where nothing can follow: a `oneOf` with branches that could
+    /// not be told apart while compiling ([`Reason::Undecided`](crate::Reason::Undecided)), or thousands of
+    /// alternatives. Whoever promises an answer that conforms has to refuse such a schema.
+    pub fn obstacle(&self) -> Option<&SchemaError> {
+        self.obstacle.as_ref()
     }
 
     /// How many of the leaves are for arrays, and how many for objects.

@@ -9,12 +9,18 @@
 //! The levels live in a heap that is only appended to. A level that changes is written anew, so a
 //! cursor and the length of the heap are the whole state: copying the cursor saves it, and
 //! truncating the heap brings it back.
+//!
+//! The arguments of a call may also stand between tags instead of in braces: see [`bare`].
+mod bare;
+
 use crate::grammar::{has, part, Array, Grammar, Leaf, Object, MAX_LEVEL};
 use crate::number::Num;
 use crate::options::Whitespace;
-use crate::schema::{FALSE, NULL, TRUE};
+use crate::schema::{FALSE, NULL, NUMBER, STRING, TRUE};
+use crate::tags::Kinds;
 use crate::text::{Chars, Strings, Turn, ROOT as TRIE_ROOT};
 use crate::NONE;
+pub(crate) use bare::Bare;
 
 /// Words of a level before its threads: the level around it, what it is, how many threads it has,
 /// and for an array the index of the item, for an object the last of its undeclared names.
@@ -22,6 +28,8 @@ const HEADER: usize = 4;
 const ROOT: u32 = 0;
 const ARRAY: u32 = 1;
 const OBJECT: u32 = 2;
+/// An object whose members stand between tags.
+const TAGGED: u32 = 3;
 /// Words of an undeclared name: the one before it, its hash and its length.
 const NAME: usize = 4;
 
@@ -57,6 +65,17 @@ pub(crate) enum At {
         word: u8,
         read: u8,
     },
+    /// Between the names and values of arguments: `read` bytes of one of the [`Tags::texts`](crate::tags::Tags::texts),
+    /// any of those in `could`. `kinds` are of the argument whose name is known.
+    Tag {
+        could: u8,
+        read: u8,
+        kinds: Kinds,
+    },
+    /// In the name of an argument in its tag.
+    InTagName(Text),
+    /// In the value of an argument, or before it.
+    Bare(Bare),
 }
 
 /// A place inside a string or a name.
@@ -65,6 +84,8 @@ pub(crate) struct Text {
     pub chars: Chars,
     /// Some character was written with an escape it does not need.
     pub odd: bool,
+    /// How many bytes of [`Grammar::never`] it ends with.
+    pub never: u8,
     /// The node of the trie of declared strings, or [`NONE`].
     pub node: u32,
     /// How many characters may follow if this is not a declared string, plus one; 0 if it must be
@@ -77,7 +98,7 @@ pub(crate) struct Text {
 
 impl Text {
     fn new(node: u32, room: u32) -> Text {
-        Text { chars: Chars::default(), odd: false, node, room, count: 0, hash: 0 }
+        Text { chars: Chars::default(), odd: false, never: 0, node, room, count: 0, hash: 0 }
     }
 
     /// Takes one byte, and may then have to be a declared string.
@@ -85,15 +106,26 @@ impl Text {
     pub fn step(&mut self, b: u8, strings: &Strings) -> Turn {
         let turn = self.chars.step(b);
         if let Turn::Char { char, short } = turn {
-            self.node = strings.child(self.node, char);
-            self.count = self.count.saturating_add(1);
+            self.take(char, strings);
             self.odd |= !short;
-            self.hash = mix(self.hash, char);
-            if self.room != NONE {
-                self.room = self.room.saturating_sub(1);
-            }
         }
         turn
+    }
+
+    #[inline]
+    fn take(&mut self, char: u32, strings: &Strings) {
+        self.node = strings.child(self.node, char);
+        self.count = self.count.saturating_add(1);
+        self.hash = mix(self.hash, char);
+        if self.room != NONE {
+            self.room = self.room.saturating_sub(1);
+        }
+    }
+
+    /// Whether the text ends with all of `never` after this byte, of which no end is a beginning.
+    fn completes(&mut self, b: u8, never: &[u8]) -> bool {
+        self.never = if b == never[self.never as usize] { self.never + 1 } else { (b == never[0]) as u8 };
+        self.never as usize == never.len()
     }
 
     /// Whether the text may go on as something else than a declared string.
@@ -156,7 +188,12 @@ impl Grammar {
     /// The state before the first byte. The heap must be empty.
     pub(crate) fn start(&self, heap: &mut Vec<u32>) -> Cursor {
         heap.extend([NONE, ROOT, 1, 0, NONE, self.root]);
-        Cursor { at: At::Start, level: 0, depth: 0, space: 0 }
+        let mut c = Cursor { at: At::Start, level: 0, depth: 0, space: 0 };
+        if self.tagged.is_some() {
+            let begins = self.open_container(heap, &mut c, TAGGED) && self.next_tag(heap, &mut c);
+            debug_assert!(begins, "some object conforms");
+        }
+        c
     }
 
     /// Takes one byte. If it returns false, the byte cannot follow, the cursor is spoiled and the
@@ -169,6 +206,7 @@ impl Grammar {
                     let text = *text;
                     self.close_text(heap, c, &text)
                 }
+                _ if !self.never.is_empty() && text.completes(b, self.never) => false,
                 _ => text.is_free() || self.leads_to_declared(heap, c),
             },
             At::InNumber(n) => {
@@ -186,6 +224,9 @@ impl Grammar {
                 *read += 1;
                 (*read as usize) < text.len() || self.finish(heap, c, |_, leaf| self.leaves[leaf as usize].literals & literal != 0)
             }
+            At::Tag { .. } => self.step_tag(heap, c, b),
+            At::InTagName(_) => self.step_tag_name(heap, c, b),
+            At::Bare(_) => self.step_bare(heap, c, b),
             _ => self.structure(heap, c, b),
         }
     }
@@ -207,6 +248,8 @@ impl Grammar {
     /// The whitespace that may stand here, least and most.
     fn space(&self, at: &At) -> (u8, u8) {
         match self.options.whitespace {
+            // The last tag is the end of a call.
+            _ if *at == At::Done && self.tagged.is_some() => (0, 0),
             Whitespace::Any => (0, u8::MAX),
             Whitespace::AtMost(n) => (0, n),
             Whitespace::Spaced if matches!(at, At::Item | At::Name | At::Member) => (1, 1),
@@ -218,7 +261,7 @@ impl Grammar {
     fn structure(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
         let (least, most) = self.space(&c.at);
         if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-            let any = self.options.whitespace == Whitespace::Any;
+            let any = self.options.whitespace == Whitespace::Any && most > 0;
             let allowed = c.at != At::Ended && (any || c.space < most && (b == b' ' || self.options.whitespace != Whitespace::Spaced));
             c.space = c.space.saturating_add(1);
             return allowed;
@@ -253,7 +296,7 @@ impl Grammar {
 
     fn level(&self, heap: &[u32], at: u32) -> Level {
         let words = &heap[at as usize..at as usize + HEADER];
-        let stride = if words[1] == OBJECT { 2 + self.name_words } else { 2 };
+        let stride = if words[1] >= OBJECT { 2 + self.name_words } else { 2 };
         Level { at: at as usize, around: words[0], kind: words[1], threads: words[2] as usize, last: words[3], stride }
     }
 
@@ -295,16 +338,7 @@ impl Grammar {
     fn begin_value(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
         match b {
             b'"' => {
-                let (mut room, mut constants, mut hopeful) = (0, false, false);
-                self.expected(heap, c.level).for_each(|leaf| {
-                    let has_constants = leaf.constants.0 < leaf.constants.1;
-                    constants |= has_constants;
-                    if !leaf.hopeless {
-                        // The last range of lengths reaches the farthest.
-                        room = room.max(part(&self.lengths, leaf.lengths).last().map_or(0, |(_, most)| most.saturating_add(1)));
-                        hopeful |= has_constants;
-                    }
-                });
+                let (room, constants, hopeful) = self.strings_expected(heap, c.level);
                 c.at = At::InString(Text::new(if constants { TRIE_ROOT } else { NONE }, room));
                 room > 0 || hopeful
             }
@@ -332,13 +366,29 @@ impl Grammar {
         }
     }
 
+    /// What the value now being written may be as a string: the [room](Text::room) that it has at its
+    /// beginning, whether there are declared ones, and whether to go on to one of these is of use.
+    fn strings_expected(&self, heap: &[u32], level: u32) -> (u32, bool, bool) {
+        let (mut room, mut constants, mut hopeful) = (0, false, false);
+        self.expected(heap, level).for_each(|leaf| {
+            let has_constants = leaf.constants.0 < leaf.constants.1;
+            constants |= has_constants;
+            if !leaf.hopeless {
+                // The last range of lengths reaches the farthest.
+                room = room.max(part(&self.lengths, leaf.lengths).last().map_or(0, |(_, most)| most.saturating_add(1)));
+                hopeful |= has_constants;
+            }
+        });
+        (room, constants, hopeful)
+    }
+
     /// Whether some string or name that a leaf or a thread declares begins with the text so far.
     fn leads_to_declared(&self, heap: &[u32], c: &Cursor) -> bool {
-        let (At::InString(text) | At::InName(text)) = &c.at else { return false };
+        let (At::InString(text) | At::InName(text) | At::InTagName(text)) = &c.at else { return false };
         if text.node == NONE {
             return false;
         }
-        if let At::InName(_) = c.at {
+        if let At::InName(_) | At::InTagName(_) = c.at {
             return self.level(heap, c.level).threads().any(|t| {
                 let object = self.object_of(heap[t]);
                 let open = |lo, hi| object.open_within(self.open(heap, t), lo, hi);
@@ -392,7 +442,11 @@ impl Grammar {
                 c.level = at as u32;
             }
         }
-        c.at = if level.kind == ROOT { At::Done } else { At::After };
+        c.at = match level.kind {
+            ROOT => At::Done,
+            TAGGED => At::Tag { could: 1 << crate::tags::CLOSE, read: 0, kinds: Kinds::default() },
+            _ => At::After,
+        };
         kept > 0
     }
 
@@ -407,7 +461,7 @@ impl Grammar {
         }
         heap[nodes..].sort_unstable();
         let at = heap.len();
-        heap.extend([c.level, kind, 0, if kind == OBJECT { NONE } else { 0 }]);
+        heap.extend([c.level, kind, 0, if kind == ARRAY { 0 } else { NONE }]);
         let mut threads = 0;
         for i in nodes..at {
             let node = heap[i];
@@ -423,7 +477,7 @@ impl Grammar {
                         heap.extend([id, self.item(array, 0, left - 1)]);
                         threads += 1;
                     }
-                } else if kind == OBJECT && leaf.object != NONE {
+                } else if kind != ARRAY && leaf.object != NONE {
                     let object = &self.objects[leaf.object as usize];
                     if object.height <= left {
                         heap.extend([id, NONE]);
@@ -437,7 +491,7 @@ impl Grammar {
             }
         }
         heap[at + 2] = threads;
-        c.at = if kind == OBJECT { At::FirstName } else { At::FirstItem };
+        c.at = if kind == ARRAY { At::FirstItem } else { At::FirstName };
         c.level = at as u32;
         c.depth += 1;
         threads > 0
@@ -530,7 +584,7 @@ impl Grammar {
             heap.extend([level.last, text.hash as u32, (text.hash >> 32) as u32, text.count]);
         }
         let at = heap.len();
-        heap.extend([level.around, OBJECT, 0, names]);
+        heap.extend([level.around, level.kind, 0, names]);
         let mut threads = 0;
         for t in level.threads() {
             let leaf = heap[t];
@@ -632,13 +686,19 @@ impl Grammar {
                     })
             }
             At::InString(_) | At::InName(_) => (0..=255).all(visit),
+            At::Tag { .. } | At::InTagName(_) | At::Bare(_) => self.tag_candidates(at, visit),
             _ => b" \t\n\r\"{}[],:-+.0123456789nulfasetrE".iter().all(|b| visit(*b)),
         }
     }
 
     /// The only byte that may follow, if there is no other and the text cannot end here.
     pub(crate) fn only_byte(&self, heap: &mut Vec<u32>, c: &Cursor) -> Option<u8> {
-        if matches!(&c.at, At::InString(text) | At::InName(text) if text.chars.at_boundary() && text.room > 1) {
+        let is_open = match &c.at {
+            At::InString(text) | At::InName(text) | At::InTagName(text) => text.chars.at_boundary() && text.room > 1,
+            At::Bare(bare) => bare.is_open(),
+            _ => false,
+        };
+        if is_open {
             // Any letter may follow.
             return None;
         }
@@ -670,7 +730,7 @@ impl Grammar {
             let level = self.level(heap, at);
             let next = level.around;
             let mut names = level.last;
-            if level.kind == OBJECT {
+            if level.kind >= OBJECT {
                 // The same for the names of the level, of which the first comes first.
                 let (mut later, mut name) = (NONE, level.last);
                 while name != NONE {

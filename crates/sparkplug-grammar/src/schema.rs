@@ -1,9 +1,9 @@
 //! What a schema says, one place of it at a time.
 //!
 //! A *place* is a schema within the document, or a value that a `const` spells out. References are
-//! followed when a place is named, so two references to one definition are one place. The
-//! assertions of a place are read once, when it is first asked for: a definition nothing refers to
-//! is never looked at.
+//! followed when a place is named, so two references to one definition are one place; one that has
+//! other assertions next to it is a place of its own. The assertions of a place are read once, when it
+//! is first asked for: a definition nothing refers to is never looked at.
 use crate::decimal::{Bound, Range};
 use crate::error::{Reason, SchemaError};
 use crate::json::Value;
@@ -226,6 +226,9 @@ impl<'a> Schemas<'a> {
     }
 
     /// The place of a schema, after its references.
+    ///
+    /// Draft 7 ignores what stands next to a `$ref`, and later drafts do not. Nobody writes it there to
+    /// have it ignored, so it holds: what conforms then does so by either reading.
     fn schema(&mut self, mut value: &'a Value, mut pointer: String) -> Result<Place, SchemaError> {
         let mut followed = vec![];
         let place = loop {
@@ -238,22 +241,20 @@ impl<'a> Schemas<'a> {
                 Some(place) => break *place,
                 None => {}
             }
-            let (Value::Object(members), Some(to)) = (value, value.get("$ref")) else {
+            let is_alone = |members: &[(String, Value)]| members.iter().all(|(keyword, _)| ANNOTATIONS.contains(&keyword.as_str()));
+            let to = match value {
+                Value::Object(members) if is_alone(members) => members.get("$ref"),
+                _ => None,
+            };
+            let Some(to) = to else {
                 let place = self.add(Source::Schema(value), pointer);
                 self.by_address.insert((false, value), place);
                 break place;
             };
-            let Value::String(to) = to else {
-                return fail(&pointer, Reason::Malformed { keyword: "$ref".into(), wants: "a string" });
-            };
-            // Draft 7 ignores what stands next to a reference.
-            for (keyword, _) in members.iter().filter(|(k, _)| !ANNOTATIONS.contains(&k.as_str())) {
-                self.ignore(&pointer, keyword)?;
-            }
-            let Some(target) = self.resolve(to) else { return fail(&pointer, Reason::Reference(to.clone())) };
+            let (target, to) = self.referred(to, &pointer)?;
             self.by_address.insert((false, value), FOLLOWING);
             followed.push(value);
-            (value, pointer) = (target, to.clone());
+            (value, pointer) = (target, to);
         };
         for value in followed {
             self.by_address.insert((false, value), place);
@@ -298,6 +299,17 @@ impl<'a> Schemas<'a> {
             return fail(pointer, Reason::TooComplex);
         }
         Ok(())
+    }
+
+    /// The schema that a `$ref` with this value refers to, and its pointer.
+    fn referred(&self, to: &'a Value, pointer: &str) -> Result<(&'a Value, String), SchemaError> {
+        let Value::String(to) = to else {
+            return fail(pointer, Reason::Malformed { keyword: "$ref".into(), wants: "a string" });
+        };
+        match self.resolve(to) {
+            Some(target) => Ok((target, to.clone())),
+            None => fail(pointer, Reason::Reference(to.clone())),
+        }
     }
 
     /// The schema at a JSON pointer in a URI fragment.
@@ -346,6 +358,10 @@ impl<'a> Schemas<'a> {
                 _ => Err(malformed("a non-negative integer")),
             };
             match keyword.as_str() {
+                "$ref" => {
+                    let (target, to) = self.referred(value, pointer)?;
+                    rule.all_of.push(self.schema(target, to)?);
+                }
                 "type" => {
                     let names = match value {
                         Value::Array(names) if !names.is_empty() => names.as_slice(),
@@ -427,7 +443,7 @@ impl<'a> Schemas<'a> {
                     let places = schemas.iter().enumerate().map(|(i, s)| self.schema(s, below(&i.to_string())));
                     let places = places.collect::<Result<Vec<_>, _>>()?;
                     match keyword.as_str() {
-                        "allOf" => rule.all_of = places,
+                        "allOf" => rule.all_of.extend(places),
                         "anyOf" => rule.any_of = Some(places),
                         _ => rule.one_of = Some(places),
                     }
@@ -577,19 +593,32 @@ mod tests {
 
     #[test]
     fn a_reference_in_a_circle_is_an_error() {
-        for schema in [r##"{"$ref": "#"}"##, r##"{"$ref": "#/a", "a": {"$ref": "#/b"}, "b": {"$ref": "#/a"}}"##, r##"{"allOf": [{"$ref": "#"}]}"##] {
+        for schema in [
+            r##"{"$ref": "#"}"##,
+            r##"{"$ref": "#", "minLength": 1}"##,
+            r##"{"$ref": "#/a", "a": {"$ref": "#/b"}, "b": {"$ref": "#/a"}}"##,
+            r##"{"$ref": "#/a", "title": "x", "$defs": {}, "a": {"$ref": "#/b", "minimum": 0}, "b": {"$ref": "#/a"}}"##,
+            r##"{"allOf": [{"$ref": "#"}]}"##,
+        ] {
             assert_eq!(conforms(schema, "1").map_err(|e| e.reason), Err(Reason::Circular), "{schema}");
         }
     }
 
     #[test]
-    fn what_stands_next_to_a_reference_is_ignored_and_reported() {
+    fn what_stands_next_to_a_reference_holds_as_well() {
         let schema = Value::parse(r##"{"$ref": "#/a", "a": {"type": "string", "format": "date"}, "minLength": 3, "description": "x"}"##).unwrap();
         let mut s = Schemas::new(&schema);
         let root = s.root().unwrap();
-        assert!(s.conforms(root, &Value::String("x".into()), 0).unwrap());
+        for (value, want) in [(Value::String("x".into()), false), (Value::String("xyz".into()), true), (Value::Null, false)] {
+            assert_eq!(s.conforms(root, &value, 0), Ok(want), "{value:?}");
+        }
         let ignored: Vec<(&str, &str)> = s.ignored.iter().map(|i| (i.pointer.as_str(), i.keyword.as_str())).collect();
-        assert_eq!(ignored, [("#", "a"), ("#", "minLength"), ("#/a", "format")]);
+        assert_eq!(ignored, [("#", "a"), ("#/a", "format")]);
+        // With words beside it that only describe, a reference is the place that it leads to.
+        let schema = r##"{"properties": {"x": {"$ref": "#/d", "title": "X"}, "y": {"$ref": "#/d", "allOf": [{"minimum": 2}], "maximum": 5}}, "d": {"type": "integer"}}"##;
+        for (value, want) in [(r#"{"x": 9}"#, true), (r#"{"y": 9}"#, false), (r#"{"y": 1}"#, false), (r#"{"y": 3}"#, true), (r#"{"y": 3.5}"#, false)] {
+            assert_eq!(conforms(schema, value), Ok(want), "{value}");
+        }
     }
 
     #[test]

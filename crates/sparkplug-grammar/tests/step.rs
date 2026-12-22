@@ -3,6 +3,8 @@
 #[path = "common/bpe.rs"]
 mod bpe;
 mod common;
+#[path = "common/tagged.rs"]
+mod tagged;
 
 use common::*;
 use serde_json::Value as Schema;
@@ -10,6 +12,7 @@ use sparkplug_core::sampler::{sample_candidates, Sampled};
 use sparkplug_grammar::*;
 use std::sync::Arc;
 use std::time::Duration;
+use tagged::*;
 
 /// `GRAMMAR_FUZZ=n` tries n times as much, and `GRAMMAR_SEED` other things.
 fn setting(name: &str, default: usize) -> usize {
@@ -29,7 +32,10 @@ fn grammar(rng: &mut Rng) -> (Schema, Arc<Grammar>) {
     loop {
         let schema = document(rng);
         let options = if rng.one_in(3) { GrammarOptions::complete() } else { GrammarOptions::canonical() };
-        if let Ok(grammar) = Grammar::json_schema(&schema.to_string(), &GrammarOptions { max_depth: 5, ..options }) {
+        let (text, options) = (schema.to_string(), GrammarOptions { max_depth: 5, ..options });
+        let tags = rng.one_in(4).then(|| *rng.pick(&[Tags::Qwen4, Tags::Muse]));
+        let grammar = tags.map_or_else(|| Grammar::json_schema(&text, &options), |tags| Grammar::tagged_arguments(&text, &options, tags));
+        if let Ok(grammar) = grammar {
             return (schema, Arc::new(grammar));
         }
     }
@@ -212,7 +218,12 @@ fn an_engine_writes_the_same_whatever_its_windows_and_batches_are() {
             plainly(&model, stream, *p, most);
             let end = stream.text.last().is_some_and(|t| TERMINATORS.contains(t));
             let text: Vec<u8> = stream.text.iter().flat_map(|t| index.bytes(*t)).copied().collect();
-            assert!(!end || should_accept(&stream.schema, &text) != Some(false), "{} for {}", text.escape_ascii(), stream.schema);
+            let form = FORMS.into_iter().find(|form| Some(form.tags) == stream.grammar.tags());
+            let conforms = match form {
+                Some(form) => should_accept_call(form, &stream.grammar, &stream.schema, &text).0,
+                None => should_accept(&stream.schema, &text) != Some(false),
+            };
+            assert!(!end || conforms, "{} for {}", text.escape_ascii(), stream.schema);
             ended += end as usize;
         }
 
