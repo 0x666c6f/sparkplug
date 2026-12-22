@@ -1,0 +1,149 @@
+/* harness.h — what the tests share: guarded buffers, random experts, routes and activations, a runtime
+ * record for the launchers, and a plain implementation of the experts to hold the emulator against. */
+#ifndef P4P5_HARNESS_H
+#define P4P5_HARNESS_H
+
+#include "cuda_emu.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+
+#include "rt_internal.h"
+
+constexpr uint32_t kMid = 4096, kLat = 768;
+
+#define CHECK(cond, ...)                                                     \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      printf("FAILED %s:%d: %s — ", __FILE__, __LINE__, #cond);              \
+      printf(__VA_ARGS__);                                                   \
+      printf("\n");                                                          \
+      exit(1);                                                               \
+    }                                                                        \
+  } while (0)
+
+struct Rng {
+  uint64_t s;
+  explicit Rng(uint64_t seed) : s(seed * 0x9E3779B97F4A7C15ull + 0x1234567ull) {}
+  uint64_t next() {
+    s += 0x9E3779B97F4A7C15ull;
+    uint64_t x = s;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+  }
+  uint32_t below(uint32_t n) { return (uint32_t)((next() >> 32) * n >> 32); }
+  double unit() { return (double)(next() >> 11) * 0x1p-53; }
+};
+
+/* Memory on a page of its own, garbage to begin with, between two guards. */
+class Memory {
+ public:
+  explicit Memory(size_t bytes) : bytes_(bytes), room_((bytes + 127) / 128 * 128) {
+    base_ = (uint8_t*)aligned_alloc(4096, 2 * kGuard + (room_ + 4095) / 4096 * 4096);
+    fill(0xC5);
+    memset(base_, 0xA7, kGuard);
+    memset(base_ + kGuard + room_, 0xA7, kGuard);
+  }
+  Memory(const Memory&) = delete;
+  ~Memory() {
+    for (size_t i = 0; i < kGuard; i++) CHECK(base_[i] == 0xA7 && base_[kGuard + room_ + i] == 0xA7, "something wrote outside a buffer of %zu bytes", bytes_);
+    free(base_);
+  }
+  void fill(int byte) { memset(base_ + kGuard, byte, room_); }
+  template <class T = uint8_t>
+  T* as() const { return (T*)(base_ + kGuard); }
+  size_t bytes() const { return bytes_; }
+
+ private:
+  static constexpr size_t kGuard = 4096;
+  size_t bytes_, room_;
+  uint8_t* base_;
+};
+
+/* What spk_rt_create would make, as far as the expert launchers look at it. */
+struct Runtime {
+  SpkRt rt;
+  Memory next, probe;
+  Runtime() : next(4 * SPK_EXPERT_NEXT_BYTES), probe(16) {
+    memset(&rt, 0, sizeof rt);
+    next.fill(0);
+    rt.expert_next = next.as();
+    rt.probe_out = probe.as<unsigned long long>();
+    rt.sm_count = 3;
+    rt.pdl = 1;
+  }
+};
+
+struct Route { uint32_t token, expert, slot; float weight; };
+
+/* A Groups record as K05 writes it: experts in increasing order, the routes of each by (token, slot). */
+struct Groups {
+  std::vector<Route> routes; /* in the record's order: entry i is routes[i] */
+  uint32_t rows, top_k, n_experts, groups = 0, most = 0;
+  Memory mem;
+  Groups(std::vector<Route> r, uint32_t n_experts, uint32_t rows, uint32_t top_k);
+  uint32_t slot_of(size_t entry) const { return routes[entry].token * top_k + routes[entry].slot; }
+};
+
+/* Every row draws between `least` and top_k experts of the first `pool`; they take its first slots, as the
+ * router leaves them, or (`scattered`) any. */
+std::vector<Route> random_routes(Rng& rng, uint32_t rows, uint32_t top_k, uint32_t pool, uint32_t least, uint32_t most, bool scattered);
+
+enum Format { W25, MXFP4 };
+constexpr uint64_t kRecord[2] = {1769472, 3342336};
+constexpr uint64_t kSignMask = 0x8777788878887888ull; /* sparkplug-core layouts::W25_SIGN_MASK */
+
+/* How the exponents of MXFP4 experts are spread. A share of `far` rows spans more than 3; with `odd`, rows
+ * of 255 (NaN), of 0, and rows that end at either end of the byte appear too. */
+struct Spread { double far = 0.15; bool odd = false; };
+
+struct Experts {
+  Format format;
+  uint32_t n;
+  Memory mem;
+  Experts(Format f, uint32_t n, Rng& rng, Spread spread = {});
+  Experts(const Experts& o) : format(o.format), n(o.n), mem(o.mem.bytes()) { memcpy(mem.as(), o.mem.as(), o.mem.bytes()); }
+  SpkWeight weight() const;
+  uint8_t* scales(uint32_t e, int matrix) const; /* matrix 1 or 2 */
+};
+void random_exponents(Rng& rng, uint8_t* row, uint32_t groups, const Spread& s);
+
+/* One call's buffers and arguments. `wide`: activations of sizes 2^-14 … 2^2, whose sums show their order. */
+struct Call {
+  uint32_t rows, top_k;
+  Memory a, h, y, out, norm;
+  SpkExpertArgs args;
+  Call(const Experts& e, const Groups& g, Rng& rng, bool wide);
+  Call(const Call& o); /* the same input, scratch of its own */
+  void scribble() { h.fill(0xC5), y.fill(0xC5), out.fill(0xC5); }
+};
+
+/* h, y, out by the definition (FP32 sums in the order of the columns). */
+void reference(const Experts& e, const Groups& g, const Call& c, std::vector<float>& y, std::vector<float>& out);
+/* Bits of BF16 rows as FP32. */
+std::vector<float> values(const Memory& bf16, size_t n);
+/* KL(p ‖ q) in nats of the next-token distributions two outputs give through one fixed random head. */
+double kl_of_outputs(const Memory& p, const Memory& q, uint32_t rows);
+
+/* The launchers under test: one set of names per source tree (proto.py renames them at compile time). */
+#define DECLARE_LAUNCHERS(tree)                                                  \
+  extern "C" SpkStatus tree##_k_w25_decode(SpkRt*, const SpkExpertArgs*);  \
+  extern "C" SpkStatus tree##_k_w25_prefill(SpkRt*, const SpkExpertArgs*); \
+  extern "C" SpkStatus tree##_k_mxfp4_moe(SpkRt*, const SpkExpertArgs*);
+DECLARE_LAUNCHERS(main)
+typedef SpkStatus (*Launcher)(SpkRt*, const SpkExpertArgs*);
+
+/* Runs a launcher; anything but SPK_OK, or a work queue in a state the next call cannot use, ends the test. */
+void run(Runtime& rt, Launcher launch, Call& c, const char* what);
+
+/* Whether two buffers hold the same bits; otherwise says where they part. */
+bool same(const Memory& a, const Memory& b, size_t bytes, const char* what);
+
+void ok(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* Runs the parts of a test, which share nothing, in processes of their own, a few at a time (P4P5_JOBS); a part
+ * that fails ends the test. */
+void parallel(const std::vector<std::function<void()>>& parts);
+#endif

@@ -1,0 +1,19 @@
+diff --git a/crates/sparkplug-cuda/kernels/k06_experts.cu b/crates/sparkplug-cuda/kernels/k06_experts.cu
+index 045f6fb..f7ddd6d 100644
+--- a/crates/sparkplug-cuda/kernels/k06_experts.cu
++++ b/crates/sparkplug-cuda/kernels/k06_experts.cu
+@@ -42,6 +42,7 @@
+  * kernel. MXFP4 stays with the line kernel at any number of rows.
+  */
+ #include "k06_experts.cuh"
++#include "sparkplug_s2.h"
+ 
+ namespace {
+ 
+@@ -1042,5 +1043,6 @@ extern "C" SpkStatus spk_k_w25_prefill(SpkRt* rt, const SpkExpertArgs* a) {
+ 
+ extern "C" SpkStatus spk_k_mxfp4_moe(SpkRt* rt, const SpkExpertArgs* a) {
+   SPK_ARGS(rt, a, "K08");
++  if (a->experts.aux != 0) return spk_s2_experts(rt, a, kDraftRows); /* packed scales: k08_s2.cu */
+   return launch_experts<X_MXFP4>(rt, a, "K08 mxfp4_moe", kDraftRows);
+ }

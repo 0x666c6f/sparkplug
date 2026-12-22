@@ -1,0 +1,183 @@
+/* cuda_emu.h — enough of CUDA to run the expert kernels of crates/sparkplug-cuda on the CPU, bit for
+ * bit and without a GPU.
+ *
+ * Every CUDA thread is a fiber. A thread runs until it has to wait for others: at a barrier, a
+ * shuffle or an MMA. Several blocks of a grid are resident at once and take turns at their barriers;
+ * the order of blocks, warps and lanes is random (emu::cfg.seed), so code that needs a barrier it does
+ * not have gives different results from seed to seed. What a run checks on the way:
+ *
+ *   - all 32 lanes of a warp meet in the same shuffle or MMA (else: "a warp diverged");
+ *   - shared memory starts as garbage, has the size the launcher asked for, and has guards around it;
+ *   - cp.async data arrives when it is waited for and not before.
+ *
+ * What it does not model: time, caches, and how the tensor core rounds. NVIDIA does not document the
+ * latter; emu::cfg.rounding chooses one of three rules, all of them functions of the operands of an element
+ * and never of its place. That is what the kernels assume of the device (docs/CUDA_KERNELS.md K06) and what
+ * crates/sparkplug-cuda/tests/experts.rs checks there. */
+#ifndef P4P5_CUDA_EMU_H
+#define P4P5_CUDA_EMU_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+using std::max;
+using std::min;
+
+#define __global__
+#define __device__
+#define __host__
+#define __forceinline__ inline __attribute__((always_inline))
+#define __launch_bounds__(...)
+
+struct dim3 {
+  uint32_t x, y, z;
+  dim3(uint32_t a = 1, uint32_t b = 1, uint32_t c = 1) : x(a), y(b), z(c) {}
+};
+struct uint4 { uint32_t x, y, z, w; };
+
+/* The running thread. */
+extern dim3 threadIdx, blockIdx, gridDim, blockDim;
+
+namespace emu {
+
+struct Config {
+  uint32_t seed = 1;
+  int rounding = 0;      /* 0: FP32 additions in order; 1: summed in FP64, rounded once; 2: a tree of FP32 additions */
+  int resident = 5;      /* blocks on the device at once */
+  int per_sm = 2;        /* what cudaOccupancyMaxActiveBlocksPerMultiprocessor answers */
+};
+extern Config cfg;
+
+char* smem();                                       /* dynamic shared memory of the running block */
+void barrier();
+uint32_t shuffle(uint32_t v, uint32_t from_lane);   /* the v of another lane of the warp */
+void mma(float* c[4], const uint32_t a[4], const uint32_t b[2], const float in[4]);
+void cp_async(uint32_t shared_offset, const void* src, uint32_t bytes, uint32_t from_src);
+void cp_commit();
+void cp_wait(int groups);
+[[noreturn]] void fail(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* One launch. Runs to its end. */
+void launch(dim3 grid, dim3 block, size_t smem_bytes, const std::function<void()>& body);
+struct Launch { uint32_t blocks, threads; size_t smem_bytes; };
+extern std::vector<Launch> launches;
+
+/* Loads of weights (__ldg and spk_ld_weight) from watched ranges, by the 128-byte line. */
+struct Watch {
+  const char* name;
+  const uint8_t* base;
+  uint64_t bytes;
+  std::vector<bool> lines;
+  uint64_t loads = 0;
+  uint64_t touched() const { return (uint64_t)std::count(lines.begin(), lines.end(), true); }
+};
+extern std::vector<Watch> watches;
+void watch(const char* name, const void* base, uint64_t bytes);
+void loaded(const void* p, size_t bytes);
+
+template <class To, class From>
+inline To bits(From v) {
+  static_assert(sizeof(To) == sizeof(From), "a copy of bits");
+  To r;
+  memcpy(&r, &v, sizeof r);
+  return r;
+}
+template <class T>
+inline T load(const T* p) {
+  loaded(p, sizeof(T));
+  return *p;
+}
+
+}  // namespace emu
+
+inline void __syncthreads() { emu::barrier(); }
+inline void __threadfence() {}
+inline float __uint_as_float(uint32_t v) { return emu::bits<float>(v); }
+inline uint32_t __float_as_uint(float v) { return emu::bits<uint32_t>(v); }
+inline int __popc(uint32_t v) { return __builtin_popcount(v); }
+inline uint32_t __byte_perm(uint32_t x, uint32_t y, uint32_t s) {
+  uint32_t r = 0;
+  for (int i = 0; i < 4; i++) r |= (uint32_t)(((uint64_t)y << 32 | x) >> (8 * (s >> (4 * i) & 7)) & 255) << (8 * i);
+  return r;
+}
+inline uint32_t atomicAdd(uint32_t* at, uint32_t v) {
+  const uint32_t old = *at;
+  *at = old + v;
+  return old;
+}
+inline uint32_t atomicOr(uint32_t* at, uint32_t v) {
+  const uint32_t old = *at;
+  *at = old | v;
+  return old;
+}
+inline uint32_t atomicMax(uint32_t* at, uint32_t v) {
+  const uint32_t old = *at;
+  *at = max(old, v);
+  return old;
+}
+inline uint32_t __shfl_sync(uint32_t mask, uint32_t v, uint32_t lane) {
+  if (mask != 0xFFFFFFFFu) emu::fail("a shuffle of part of a warp");
+  return emu::shuffle(v, lane & 31u);
+}
+inline uint32_t __shfl_xor_sync(uint32_t mask, uint32_t v, uint32_t o) { return __shfl_sync(mask, v, (threadIdx.x & 31u) ^ o); }
+inline float __shfl_xor_sync(uint32_t mask, float v, uint32_t o) { return __uint_as_float(__shfl_xor_sync(mask, __float_as_uint(v), o)); }
+inline float __fmul_rn(float x, float y) { return x * y; }
+inline float __fadd_rn(float x, float y) { return x + y; }
+template <class T>
+inline T __ldg(const T* p) { return emu::load(p); }
+inline uint32_t __cvta_generic_to_shared(const void* p) { return (uint32_t)((const char*)p - emu::smem()); }
+
+typedef _Float16 half;
+inline half __ushort_as_half(uint16_t v) { return emu::bits<half>(v); }
+inline uint16_t __half_as_ushort(half v) { return emu::bits<uint16_t>(v); }
+inline float __half2float(half v) { return (float)v; }
+inline half __float2half_rn(float v) { return (half)v; }
+
+/* ---- the host's side ------------------------------------------------------------------------ */
+
+typedef int cudaError_t;
+typedef void* cudaStream_t;
+typedef void* cudaEvent_t;
+enum { cudaSuccess = 0, cudaFuncAttributeMaxDynamicSharedMemorySize = 1 };
+enum { cudaLaunchAttributeProgrammaticStreamSerialization = 1, cudaLaunchAttributePriority = 2 };
+struct cudaLaunchAttribute {
+  int id;
+  struct { int programmaticStreamSerializationAllowed, priority; } val;
+};
+struct cudaLaunchConfig_t {
+  dim3 gridDim, blockDim;
+  size_t dynamicSmemBytes;
+  cudaStream_t stream;
+  cudaLaunchAttribute* attrs;
+  unsigned numAttrs;
+};
+inline const char* cudaGetErrorString(cudaError_t) { return "an error of the emulator"; }
+template <class F>
+cudaError_t cudaFuncSetAttribute(F, int, int) { return cudaSuccess; }
+template <class F>
+cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* n, F, int, size_t) { *n = emu::cfg.per_sm; return cudaSuccess; }
+enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cudaMemcpyDeviceToDevice = 3 };
+inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaMemcpy(void* to, const void* from, size_t n, cudaMemcpyKind) { memcpy(to, from, n); return cudaSuccess; }
+inline cudaError_t cudaMemcpy2DAsync(void* to, size_t to_pitch, const void* from, size_t from_pitch, size_t width, size_t height, cudaMemcpyKind, cudaStream_t) {
+  for (size_t i = 0; i < height; i++) memcpy((char*)to + i * to_pitch, (const char*)from + i * from_pitch, width);
+  return cudaSuccess;
+}
+inline cudaError_t cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { memset(p, v, n); return cudaSuccess; }
+template <class... P, class... A>
+cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* c, void (*kernel)(P...), A&&... args) {
+  const std::tuple<std::decay_t<P>...> params(std::forward<A>(args)...);
+  emu::launch(c->gridDim, c->blockDim, c->dynamicSmemBytes, [&] { std::apply(kernel, params); });
+  return cudaSuccess;
+}
+
+#endif
