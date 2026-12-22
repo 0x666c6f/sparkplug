@@ -484,6 +484,15 @@ class Model(unittest.TestCase):
             limits.k09(NANO, 4, max_chain=7)
         self.assertEqual(four.exception.need, 109_296)
 
+    def test_k09_eight_rows_need_more_than_halves(self):
+        """R2 of the ideation backlog: eight rows a window, seven factor records, the gates' operands in halves."""
+        most = {}
+        for pieces in (1, 2, 4, 8, 16):
+            need = [sum(b for _, b in limits.k09_parts(NANO, rows, max_chain=7, pieces=pieces)) for rows in range(1, 9)]
+            most[pieces] = sum(n <= limits.GDP_SMEM for n in need), need[-1]
+        self.assertEqual(most, {1: (3, 167_792), 2: (5, 130_928), 4: (6, 112_496), 8: (7, 103_280), 16: (8, 98_672)})
+        self.assertEqual(limits.k09_parts(NANO, 4), limits.k09_parts(NANO, 4, pieces=1))
+
     def test_occupancy(self):
         """Blocks on the device for 128 threads, as nsys saw k_expert_line's grids at these registers and bytes."""
         for registers, dynamic, blocks in [(40, 2140, 576), (40, 8412, 480), (40, 9052, 480), (40, 9292, 432), (40, 10012, 432), (40, 10252, 384), (64, 6324, 384)]:

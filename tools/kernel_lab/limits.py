@@ -3,7 +3,7 @@
 
     python3 -IB tools/kernel_lab/limits.py                 bytes per block, every launcher, by rows
     python3 -IB tools/kernel_lab/limits.py k09 [k13 …]     each launch of these launchers in detail
-    python3 -IB tools/kernel_lab/limits.py k09 --rows 1-8 --max-chain 7 --set key_dim=64
+    python3 -IB tools/kernel_lab/limits.py k09 --rows 1-8 --max-chain 7 --pieces 2
 
 Each function below is the launch plan of one launcher of crates/sparkplug-cuda, with the names it has
 there, and gives what that launcher would hand to CUDA: kernel, grid, threads per block and dynamic
@@ -437,12 +437,13 @@ def factor_bytes(g):
     return up(b, 16) if up(b, 16) <= g.value_dim * g.key_dim * 4 else b
 
 
-def k09_parts(g, rows, factor=True, max_chain=GDP_MAX_CHAIN):
-    """[(what, bytes)] of a k_gdp_step block, in the order of the kernel's layout; each starts at a multiple of 16."""
+def k09_parts(g, rows, factor=True, max_chain=GDP_MAX_CHAIN, pieces=1):
+    """[(what, bytes)] of a k_gdp_step block, in the order of the kernel's layout; each starts at a multiple of 16.
+    pieces: a kernel that stages the gates' operands, weights and x, so many columns of d at a time (today: all)."""
     roles, channels = g.householder + 1, g.key_dim + g.householder * (g.key_dim + g.value_dim)
     return [
-        ("gate weights", up(roles * g.d_model * 2, 16)),
-        ("x", up(rows * g.d_model * 2, 16)),
+        ("gate weights", up(roles * ceil_div(g.d_model, pieces) * 2, 16)),
+        ("x", up(rows * ceil_div(g.d_model, pieces) * 2, 16)),
         ("u", up(rows * (channels + g.value_dim) * 2, 16)),
         ("conv window", up(channels * 6, 16)),
         ("conv weights", up(channels * 8, 16)),
@@ -454,11 +455,11 @@ def k09_parts(g, rows, factor=True, max_chain=GDP_MAX_CHAIN):
     ]
 
 
-def k09(g, rows, entries=1, factor=True, max_chain=GDP_MAX_CHAIN):
+def k09(g, rows, entries=1, factor=True, max_chain=GDP_MAX_CHAIN, pieces=1):
     per_row, threads = gdp_threads(g)
     if rows > GDP_MAX_ROWS:
         raise DoesNotFit(f"K09: {rows} rows per entry; a window has at most {GDP_MAX_ROWS}")
-    need = sum(b for _, b in k09_parts(g, rows, factor, max_chain))
+    need = sum(b for _, b in k09_parts(g, rows, factor, max_chain, pieces))
     if g.value_dim > PREP_WARPS * 32 or need > GDP_SMEM:
         raise DoesNotFit(f"K09: {rows} rows need {need:,} B of shared memory; a block has {GDP_SMEM:,}", need)
     special = per_row == 16 and rows in (1, 3)
@@ -649,7 +650,7 @@ def _batched(rows):
     return 0 if rows <= 4 else next((w for w in (3, 2, 1) if rows % w == 0 and rows // w <= MAX_ENTRIES), 1)
 
 
-def launchers(max_chain=GDP_MAX_CHAIN):
+def launchers(max_chain=GDP_MAX_CHAIN, pieces=1):
     """{name: (what one call's rows are, plan(geometry, rows))}, in kernel order; prefill's last."""
     out = {
         "k01 embed": ("step", k01),
@@ -661,7 +662,7 @@ def launchers(max_chain=GDP_MAX_CHAIN):
         "k05 router": ("step", lambda g, r: k05(g, r, _batched(r))),
         "k06 W25 experts": ("step", k06),
         "k08 MXFP4 experts": ("step", k08),
-        "k09 gdp": ("window", lambda g, r: k09(g, r, max_chain=max_chain)),
+        "k09 gdp": ("window", lambda g, r: k09(g, r, max_chain=max_chain, pieces=pieces)),
         "k11 append": ("window", k11_append),
         "k11 top-k": ("window", k11_topk),
         "k12 attention": ("window", k12),
@@ -759,13 +760,16 @@ def main(argv=None):
     ap.add_argument("only", nargs="*", help="launchers, by the start of their name: k09, 'k03 mlp', …")
     ap.add_argument("--rows", type=parse_rows, help="such as 1-8 or 1,3,24")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=N", help="another geometry: " + ", ".join(f.name for f in fields(Geometry)))
-    ap.add_argument("--max-chain", type=int, default=GDP_MAX_CHAIN, help="factor records K09 stages (kMaxChain)")
+    ap.add_argument("--max-chain", type=int, default=GDP_MAX_CHAIN, help="what if K09 staged so many factor records (kMaxChain)")
+    ap.add_argument("--pieces", type=int, default=1, help="what if K09 staged its gate weights and x in so many pieces")
     a = ap.parse_args(argv)
     try:
         g = replace(NANO, **{k: int(v) for k, _, v in (s.partition("=") for s in a.set)})
     except (TypeError, ValueError) as e:
         ap.error(f"--set: {e}")
-    plans = launchers(a.max_chain)
+    if a.pieces < 1 or a.max_chain < 1:
+        ap.error("--pieces and --max-chain are at least 1")
+    plans = launchers(a.max_chain, a.pieces)
     chosen = {n: p for n, p in plans.items() if n.startswith(tuple(a.only))} if a.only else plans
     if not chosen:
         ap.error(f"no launcher starts with {' or '.join(a.only)}; there are: {', '.join(plans)}")
@@ -777,7 +781,7 @@ def main(argv=None):
     for i, (name, (kind, plan)) in enumerate(chosen.items()):
         print(("\n" if i else "") + detail(g, a.rows or (PASS_ROWS if kind == "pass" else range(1, MOST_ROWS[kind] + 1)), name, kind, plan))
         if name.startswith("k09"):
-            one, two = (dict(k09_parts(g, r, max_chain=a.max_chain)) for r in (1, 2))
+            one, two = (dict(k09_parts(g, r, max_chain=a.max_chain, pieces=a.pieces)) for r in (1, 2))
             print("\n" + table(["part of a block, bytes", "fixed", "per row"], [[p, f"{2 * one[p] - two[p]:,}", f"{two[p] - one[p]:,}"] for p in one] + [["total", f"{2 * sum(one.values()) - sum(two.values()):,}", f"{sum(two.values()) - sum(one.values()):,}"]]))
     return 0
 
