@@ -4,6 +4,7 @@ members = [
     "crates/sparkplug-core",
     "crates/sparkplug-format",
     "crates/sparkplug-cuda",
+    "crates/sparkplug-dashboard",
     "crates/sparkplug-models",
     "crates/sparkplug-ssd-cache",
     "crates/sparkplug-server",
@@ -31,6 +32,7 @@ rust-version = "1.85"
 sparkplug-core = { path = "crates/sparkplug-core" }
 sparkplug-format = { path = "crates/sparkplug-format" }
 sparkplug-cuda = { path = "crates/sparkplug-cuda" }
+sparkplug-dashboard = { path = "crates/sparkplug-dashboard" }
 sparkplug-models = { path = "crates/sparkplug-models" }
 sparkplug-server = { path = "crates/sparkplug-server" }
 sparkplug-spec = { path = "crates/sparkplug-spec" }

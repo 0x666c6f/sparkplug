@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sparkplug</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAAAP1BMVEVZnOcAAADR4/gmeN0le9wlfeIAqv+oy/IkfN8ngOaLuu4lfeD8/f4pguUYdd4je94AAAAAAAAAAAAAAAAAAADkzpxjAAAAEHRSTlP/AP8aTtgD/4uJ//7//P/9XtJ4MgAAANdJREFUeNqFk1kWwyAIRVEzy7D/3VaS0xTQJu9TbsJjgrSkss91oHkvLQhLmohoBLTnKS2gcZERIKIElErD8IlQLbCFOAOwITaYfX6mbL+gGcL/OaPPAt44H5jZPUEwgLg+ATU/A7wiIjD9AzSBAqIaAEx4AnRpAGT8KXd/0AqN7naCN9DFb0CqTWBKBVthZ8CmgEshgfXQJN9O0J9OXpX4XodhNSfZb1A/LHgaVrNw+Fl1QFiXBoi3EFdc3NJyDgZ0ac3aC8W4rr09HBodzuvpvR/vy/l/APPtKpU63xsIAAAAAElFTkSuQmCC">
+<link rel="stylesheet" href="dashboard/app.css">
+<script type="module" src="dashboard/app.js"></script>
+</head>
+<body>
+<svg id="icons" width="0" height="0" aria-hidden="true">
+  <symbol id="i-good" viewBox="0 0 16 16"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm3.6 5.4-4.1 4.3a.8.8 0 0 1-1.1 0L4.4 8.8l1.1-1.1L7 9.1l3.5-3.7z"/></symbol>
+  <symbol id="i-info" viewBox="0 0 16 16"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm-.9 3.2h1.8v1.7H7.1zm0 2.8h1.8v4.8H7.1z"/></symbol>
+  <symbol id="i-warning" viewBox="0 0 16 16"><path d="M8 1.2 15.4 14H.6zM7.2 6v4h1.6V6zm0 5v1.6h1.6V11z"/></symbol>
+  <symbol id="i-serious" viewBox="0 0 16 16"><path d="M8 .8 15.2 8 8 15.2.8 8zM7.1 4.4v4.8h1.8V4.4zm0 5.8V12h1.8v-1.8z"/></symbol>
+  <symbol id="i-critical" viewBox="0 0 16 16"><path d="M5.1 1h5.8L15 5.1v5.8L10.9 15H5.1L1 10.9V5.1zm.5 3.4L4.4 5.6 6.8 8l-2.4 2.4 1.2 1.2L8 9.2l2.4 2.4 1.2-1.2L9.2 8l2.4-2.4-1.2-1.2L8 6.8z"/></symbol>
+  <symbol id="i-wait" viewBox="0 0 16 16"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm-.8 3h1.6v3.7l2.7 1.6-.8 1.4-3.5-2.1z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 16 16"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zM5.4 5.4h5.2v5.2H5.4z"/></symbol>
+</svg>
+
+<header>
+  <div class="who"><h1 id="model">sparkplug</h1><p id="recipe"></p></div>
+  <p id="state"></p>
+  <p id="about"></p>
+</header>
+<div class="bar">
+  <nav aria-label="Views">
+    <a href="#overview">Overview</a>
+    <a href="#memory">Memory<span class="long"> &amp; KV</span></a>
+    <a href="#weights">Weights<span class="long"> &amp; hardware</span></a>
+    <a href="#speed"><span class="long">Throughput &amp; latency</span><span class="short">Speed</span></a>
+    <a href="#requests">Requests<span class="long"> &amp; diagnostics</span></a>
+  </nav>
+  <div class="tools">
+    <div class="set" role="group" aria-label="Time shown">
+      <button type="button" data-set="range" data-value="10">10 min</button>
+      <button type="button" data-set="range" data-value="60">1 h</button>
+      <button type="button" data-set="range" data-value="1440">24 h</button>
+    </div>
+    <button type="button" id="pause" class="button" aria-pressed="false">Pause</button>
+    <div class="set" role="group" aria-label="Colours">
+      <button type="button" data-set="theme" data-value="auto">Auto</button>
+      <button type="button" data-set="theme" data-value="light">Light</button>
+      <button type="button" data-set="theme" data-value="dark">Dark</button>
+    </div>
+  </div>
+</div>
+<p id="paused"></p>
+<div id="banner" class="notice" role="status" hidden></div>
+<div id="missing" class="notice" hidden></div>
+<noscript><p class="notice">This page needs JavaScript.</p></noscript>
+
+<form id="key" class="card" hidden>
+  <h2>This server asks for its key</h2>
+  <p>It is the one that was given to the server with <code>--api-key</code>. The page keeps it until this tab is closed.</p>
+  <p id="key-wrong" hidden>That key was not the right one.</p>
+  <label for="key-field">Key</label>
+  <div class="field"><input id="key-field" type="password" autocomplete="off" spellcheck="false" required><button type="submit" class="button">Open</button></div>
+</form>
+
+<main id="main" hidden>
+
+<section id="overview" aria-labelledby="overview-title" hidden>
+  <h2 id="overview-title">Overview</h2>
+  <p class="lead">Is the server well, and how fast is it?</p>
+  <div id="o-tiles" class="tiles"></div>
+  <div class="cards">
+    <section id="o-decode" class="card w8">
+      <div class="card-head"><div><h3>Decode</h3><p>Tokens written per second, for all requests together</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section class="card w4 r2">
+      <div class="card-head"><h3>Needs attention</h3></div>
+      <div id="o-attention"></div>
+    </section>
+    <section id="o-prefill" class="card w8">
+      <div class="card-head"><div><h3>Prefill</h3><p>Prompt tokens read per second, while a prompt is read</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section class="card w12">
+      <div class="card-head"><div><h3>Streams</h3><p>A row for each slot: its request, and where the time of that request went</p></div>
+        <ul class="legend"><li><i class="key c-grey"></i>Waiting</li><li><i class="key c-aqua"></i>Restoring</li><li><i class="key c-orange"></i>Reading</li><li><i class="key c-blue"></i>Writing</li></ul></div>
+      <div id="o-streams"></div>
+    </section>
+  </div>
+</section>
+
+<section id="memory" aria-labelledby="memory-title" hidden>
+  <h2 id="memory-title">Memory &amp; KV</h2>
+  <p class="lead">What fills the memory, and what would still fit?</p>
+  <div class="cards">
+    <section class="card w4"><div class="card-head"><h3>Free memory</h3></div><div id="m-free"></div></section>
+    <section class="card w8"><div class="card-head"><h3>Where the memory is</h3></div><div id="m-where"></div></section>
+    <section class="card w7 r2">
+      <div class="card-head"><div><h3>What the server holds</h3><p>Light: set aside when it started. Strong: in use now.</p></div></div>
+      <div id="m-rows" class="tower"></div>
+    </section>
+    <section id="m-available" class="card w5">
+      <div class="card-head"><div><h3>Available memory</h3><p>What programs can still get</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section id="m-host" class="card w5">
+      <div class="card-head"><div><h3>Host memory of this process</h3><p><span id="m-trend"></span></p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section class="card w7">
+      <div class="card-head"><div><h3>Prefix cache</h3><p>Beginnings of prompts that are kept, so that nobody has to compute them again</p></div></div>
+      <div id="m-cache"></div>
+    </section>
+    <section class="card w5">
+      <div class="card-head"><div><h3>Memory of each slot</h3><p>What the conversation in it takes (KV)</p></div></div>
+      <div id="m-slots"></div>
+    </section>
+  </div>
+</section>
+
+<section id="weights" aria-labelledby="weights-title" hidden>
+  <h2 id="weights-title">Weights &amp; hardware</h2>
+  <p class="lead">What does the model consist of, and how does the machine cope with it?</p>
+  <div class="cards">
+    <section class="card w6"><div class="card-head"><h3>Memory bandwidth</h3></div><div id="w-bandwidth"></div></section>
+    <section class="card w6 r2"><div class="card-head"><div><h3>GPU</h3><p id="w-gpu-name"></p></div></div><div id="w-gpu" class="tower"></div></section>
+    <section class="card w6"><div class="card-head"><div><h3>Integrity</h3><p>Whether the weights in memory are those of the file</p></div></div><div id="w-integrity"></div></section>
+    <section class="card w12">
+      <div class="card-head"><div><h3>Weights</h3><p>What the parts of the model take</p></div>
+        <div class="set" role="group" aria-label="Weights by">
+          <button type="button" data-set="weights" data-value="component">By part</button>
+          <button type="button" data-set="weights" data-value="block">By block</button>
+          <button type="button" data-set="weights" data-value="format">By format</button>
+        </div></div>
+      <div id="w-parts"></div>
+    </section>
+    <section id="w-experts-card" class="card w12" hidden>
+      <div class="card-head"><div><h3>Experts</h3><p>Which experts of each block do the work</p></div></div>
+      <p id="w-experts-off" class="nothing" hidden>Not switched on. Start the server with <code>--profile-experts</code> and it counts how often each expert is used.</p>
+      <div id="w-experts">
+        <div class="sets">
+          <div class="set" role="group" aria-label="Colour shows">
+            <button type="button" data-set="counts" data-value="share">Share of the routes</button>
+            <button type="button" data-set="counts" data-value="against">Against even use</button>
+          </div>
+          <div class="set" role="group" aria-label="Work">
+            <button type="button" data-set="phase" data-value="decode">Writing</button>
+            <button type="button" data-set="phase" data-value="prefill">Reading</button>
+          </div>
+          <div class="set" role="group" aria-label="Time counted">
+            <button type="button" data-set="window" data-value="60s">Last 60 s</button>
+            <button type="button" data-set="window" data-value="all">Since the start</button>
+          </div>
+        </div>
+        <div class="plot"></div>
+        <p id="w-experts-note" class="note"></p>
+      </div>
+    </section>
+  </div>
+</section>
+
+<section id="speed" aria-labelledby="speed-title" hidden>
+  <h2 id="speed-title">Throughput &amp; latency</h2>
+  <p class="lead">How long do people wait for the first word, and for each one after it?</p>
+  <div class="cards">
+    <section class="card w4"><div class="card-head"><div><h3>Time between tokens</h3><p>The median of the last minute</p></div></div><div id="s-median"></div></section>
+    <section id="s-distribution" class="card w8">
+      <div class="card-head"><div><h3>How the pauses spread</h3><p>Number of pauses of each length in the last 60 s</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section id="s-between" class="card w8">
+      <div class="card-head"><div><h3>Between tokens</h3><p>p95 means that 95 of 100 pauses were shorter</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section id="s-slowest" class="card w4">
+      <div class="card-head"><div><h3>The slowest pauses</h3><p>99 of 100 were shorter: in the engine, and as sent to the reader. Since this page was opened.</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section id="s-first-miss" class="card w4">
+      <div class="card-head"><div><h3>First token, new prompt</h3><p><span class="in-chart">A dot</span><span class="in-table">A row</span> is one of the last 256 requests</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section id="s-first-repeat" class="card w4">
+      <div class="card-head"><div><h3>First token, prompt seen before</h3><p><span class="in-chart">A dot</span><span class="in-table">A row</span> is one of the last 256 requests</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section id="s-first-continuation" class="card w4">
+      <div class="card-head"><div><h3>First token, next turn</h3><p><span class="in-chart">A dot</span><span class="in-table">A row</span> is one of the last 256 requests</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section class="card w12">
+      <div class="card-head"><div><h3>Steps by shape</h3><p>Of the last 60 s. A step writes for several streams at once, and tries up to so many drafts for each.</p></div></div>
+      <div id="s-shapes" class="scroll tall"></div>
+    </section>
+    <section id="s-drafts" class="card w6 r2">
+      <div class="card-head"><div><h3>Drafts</h3><p>How many of the guessed tokens were right. <span id="s-drafts-pays" class="in-chart" hidden>Below the dashed line guessing costs more time than it saves.</span></p></div></div>
+      <div class="plot"></div>
+      <div id="s-drafts-by" class="pair"></div>
+    </section>
+    <section id="s-streams" class="card w6">
+      <div class="card-head"><div><h3>Streams per step</h3><p>For how many requests a step writes at once</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section id="s-waiting" class="card w6">
+      <div class="card-head"><div><h3>Waiting</h3><p>Requests that no slot was free for</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section id="s-prompt" class="card w8">
+      <div class="card-head"><div><h3>Prompt tokens</h3><p>Per second, over <span id="s-prompt-over">ten seconds</span> each: restored from the prefix cache, or computed</p></div></div>
+      <div class="plot"></div>
+    </section>
+    <section id="s-masks-card" class="card w4" hidden>
+      <div class="card-head"><div><h3>Fixed forms</h3><p>Choosing the tokens that a grammar or a schema allows</p></div></div>
+      <div id="s-masks"></div>
+    </section>
+  </div>
+</section>
+
+<section id="requests" aria-labelledby="requests-title" hidden>
+  <h2 id="requests-title">Requests &amp; diagnostics</h2>
+  <p class="lead">What is the server doing, how did the last requests end, and what went wrong?</p>
+  <div class="cards">
+    <section id="r-one-card" class="card w12" hidden>
+      <div class="card-head"><div><h3 id="r-one-title"></h3><p>What happened to it, from its arrival on</p></div><a class="button" href="#requests">Close</a></div>
+      <div id="r-one-facts"></div>
+      <div id="r-one" class="inner"><div class="card-head"><div><h3>Passes and steps</h3><p class="in-chart">The taller a block of “Writing”, the longer that step took</p></div></div><div class="plot"></div></div>
+      <p id="r-one-note" class="note"></p>
+    </section>
+    <section class="card w12"><div class="card-head"><div><h3>In the server now</h3><p>Requests that wait, are read or are being answered</p></div></div><div id="r-now" class="scroll tall"></div></section>
+    <section class="card w12">
+      <div class="card-head"><div><h3>Finished</h3><p>The last 256. Click on one to see where its time went.</p></div>
+        <div class="set" role="group" aria-label="Ended">
+          <button type="button" data-set="ending" data-value="all">All</button>
+          <button type="button" data-set="ending" data-value="answered">Answered</button>
+          <button type="button" data-set="ending" data-value="cancelled">Cancelled</button>
+          <button type="button" data-set="ending" data-value="failed">Refused or failed</button>
+        </div></div>
+      <div id="r-finished" class="scroll tall"></div>
+    </section>
+    <section id="r-endings" class="card w6">
+      <div class="card-head"><div><h3>How requests ended</h3><p id="r-endings-note"></p></div></div>
+      <ul class="legend in-chart"><li><i class="key c-blue"></i>Answered</li><li><i class="key c-grey"></i>Cancelled</li><li><i class="key c-red"></i>Refused or failed</li></ul>
+      <div class="plot"></div>
+    </section>
+    <section class="card w6">
+      <div class="card-head"><div><h3>For a bug report</h3><p>No prompt, no answer and no key is in either of them</p></div></div>
+      <div class="actions"><button type="button" id="r-bundle" class="button">Download bundle</button><button type="button" id="r-copy" class="button">Copy as JSON</button></div>
+      <p id="r-action" class="note" role="status"></p>
+      <p class="note">The bundle has the last minute of the engine's work, its settings, the state of this machine and what this page shows, about 3 MB. The JSON is only what this page shows.</p>
+    </section>
+    <section class="card w12"><div class="card-head"><div><h3>Anomalies</h3><p>What the server found out of the ordinary. Open ones come first.</p></div></div><div id="r-anomalies"></div></section>
+    <section class="card w6"><div class="card-head"><div><h3>Head and sampling</h3><p>The last part of each step, in which the next token is chosen</p></div></div><div id="r-head"></div></section>
+    <section class="card w6"><div class="card-head"><div><h3>Telemetry</h3><p>What this page and the traces are made of</p></div></div><div id="r-telemetry"></div><p id="r-spans-lost" class="note"></p></section>
+    <section class="card w12">
+      <div class="card-head"><div><h3>All series</h3><p>Every number of <code>/metrics</code></p></div><input id="r-search" type="search" placeholder="Search by name" aria-label="Search the series by name" autocomplete="off" spellcheck="false"></div>
+      <div id="r-series" class="scroll tall"></div>
+      <p id="r-series-note" class="note"></p>
+    </section>
+  </div>
+</section>
+
+</main>
+<div id="tip" hidden></div>
+<p id="spoken" class="unseen" aria-live="polite"></p>
+</body>
+</html>
