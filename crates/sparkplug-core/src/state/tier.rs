@@ -409,6 +409,39 @@ impl Tier {
         self.stats.evicted += 1;
     }
 
+    /// Everything the tier holds, read off the tree and not looked up in it.
+    #[cfg(test)]
+    pub fn contents(&self, tree: &Tree, read: &dyn Fn(BufSlice) -> Vec<u8>) -> Vec<Held> {
+        let mut out = vec![];
+        for (id, node) in tree.iter() {
+            let Some(point) = &node.point else { continue };
+            let mut path = vec![];
+            let mut n = id;
+            while n != ROOT {
+                path.push(n);
+                n = tree[n].parent;
+            }
+            path.reverse();
+            let rows = |layer: &[crate::backend::Buf; 2], part: usize| -> Vec<u8> {
+                let w = self.arena.width[part];
+                let strip = |&n: &NodeId| read(layer[part].slice(tree[n].frame.unwrap() as u64 * GRID * w, tree[n].tokens.len() as u64 * w));
+                path.iter().flat_map(strip).collect()
+            };
+            let layers = self.arena.layers.iter().map(|l| [rows(l, 0), rows(l, 1)]).collect();
+            let mut state = vec![];
+            if self.grid() {
+                let whole = BufSlice { dev: 0, bytes: self.recurrent_bytes };
+                let gather = |piece: BufSlice, _| {
+                    state.extend(read(piece));
+                    Ok(())
+                };
+                self.state(point, whole, gather).unwrap();
+            }
+            out.push(Held { tokens: tree.prefix(id), layers, state });
+        }
+        out
+    }
+
     /// Checks the tier from scratch: every frame is free or holds one thing, the counters are right,
     /// and every path ends at a restore point.
     #[cfg(test)]
@@ -448,6 +481,15 @@ pub(super) struct Losing<'a> {
     pub path: &'a [NodeId],
     pub history: &'a [TokenId],
     pub arena: &'a Arena,
+}
+
+/// A restore point of the tier, with its bytes as kernels would find them in a slot: per layer the KV
+/// rows and the indexer keys, and the GDP state.
+#[cfg(test)]
+pub(super) struct Held {
+    pub tokens: Vec<TokenId>,
+    pub layers: Vec<[Vec<u8>; 2]>,
+    pub state: Vec<u8>,
 }
 
 // ---- what an eviction would leave ----------------------------------------------------------------

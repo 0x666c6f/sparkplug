@@ -43,6 +43,8 @@
 //! first, then its anchors, coarsest spacing last. Tails go only with their slot: when nothing
 //! else is left, the tail of an active request evicts the least recently used idle slot whole.
 mod arena;
+#[cfg(test)]
+mod oracle;
 mod tier;
 mod tree;
 
