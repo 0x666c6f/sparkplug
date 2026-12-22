@@ -857,7 +857,7 @@ mod tests {
             ("[server]\nport = 1", "FILE:2: no command has a table [server]: there are [serve], [run], [bench], [convert]"),
             ("[bench]\nsuite = \"decoding\"", "FILE:2: suite: \"decoding\" is not a value it takes: it is one of decode, prefill"),
             ("[serve]\nport = 70000", "FILE:2: port: \"70000\" is not a value it takes: 70000 is not in 0..=65535"),
-            ("[serve]\nmtp_k = 3", "3 is not in 0..=2"),
+            ("[serve]\nmtp_k = 8", "8 is not in 0..=7"),
             ("[serve]\nmax_context = \"many\"", "invalid digit"),
             ("[serve]\ncheckpoint_budget = \"4GB\"", "is not a size"),
             ("[serve]\nport = [1, 2]", "FILE:2: port: it takes one value, not a list"),
