@@ -237,8 +237,9 @@ except TransportError as e:
 | `TimedOut` | nothing came for `timeout` seconds (600 unless set). It is a `TimeoutError` too |
 | `TransportError` | the server was not reached, or the connection broke |
 
-All of them are a `SparkplugError`, those with a status an `ApiError`. One that ends a stream has in `answer` what had
-arrived until then.
+All of them are a `SparkplugError`, those with a status an `ApiError`. A status that is not in the table is just that,
+such as 408 when the client got stuck in the middle of its request (`--client-timeout`). An error that ends a stream has
+in `answer` what had arrived until then.
 
 **What is sent again.** A request that the server refuses with 429 or 503 is sent again, up to `retries` times (5
 unless set). The pauses before that are 0.5 s, 1 s, 2 s and so on up to 8 s, or as long as the server asks for in
@@ -262,15 +263,16 @@ every 15 s, however long the queue or the prompt is.
 - **Tools are functions of yours.** There is no web search and no code interpreter. `strict` has no effect: the
   arguments of a call may not fit the schema.
 - **The reasoning is there to read**, in `reasoning` of a message and as an item of a response. Send it back with the
-  conversation, as `answer.message` and `response.output` do, or the cache does not find the prompt again.
-  `reasoning_effort` is `none`, `low`, `high` or `max`. There are no summaries.
+  conversation, as `answer.message` and `response.output` do, or the cache does not find the prompt again. Which
+  `reasoning_effort` there is depends on [the model](#prompts-as-the-model-reads-them). There are no summaries.
 - **The same `seed` gives the same answer** to the same request. OpenAI's API makes no promise of that.
 - **`usage` has no `accepted_prediction_tokens`** and no `rejected_prediction_tokens`.
 - **Fields the server does not know are ignored**, unless it runs with `--strict-requests`. The client checks the names
   of its options for that reason. `extra={...}` sends a field that it does not know.
 - **There is more**: `top_k`, `min_p`, `repetition_penalty`, `continue_final_message`, the prefix cache (`x_cache`), the
-  number of drafted tokens (`x_mtp_k`), `/tokenize` and `/detokenize`. Note that `min_p` is 0.005 unless a request or
-  `--default-min-p` says otherwise.
+  number of drafted tokens (`x_mtp_k`), `/tokenize` and `/detokenize`.
+- **Every model answers with NemoChonk's settings**: `top_p` is 1 and `min_p` 0.005 unless a request, `--default-top-p` or
+  `--default-min-p` says otherwise. Qwen4 comes with `top_p=0.95, top_k=20`; for that, send both with each request.
 
 ## The official `openai` package
 

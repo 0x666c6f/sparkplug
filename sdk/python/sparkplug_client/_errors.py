@@ -86,7 +86,7 @@ class ServerError(ApiError):
 
 
 class UnavailableError(ServerError):
-    """503: the server is starting or shutting down."""
+    """503: the server is starting or shutting down, or the request waited too long for its turn."""
 
 
 _BY_CODE = {
