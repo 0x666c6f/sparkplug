@@ -24,9 +24,11 @@ from safetensors import safe_open
 from transformers import Qwen4MoeForConditionalGeneration
 from transformers.models.qwen4_moe import modeling_qwen4_moe as q4
 
-EOS = 2
-# Two ends of text in a row and a third one: n-grams do not reach across them.
-TOKENS = [EOS if i in (9, 10, 25) else 16 + (i * 37 + 11) % 496 for i in range(44)]
+# `<|endoftext|>` of the fixture's tokenizer, the first of its special tokens.
+EOS = 496
+# Two ends of text in a row and a third one: n-grams do not reach across them. With these tokens the
+# index has to choose between groups of equal scores twice (`ties`).
+TOKENS = [EOS if i in (9, 10, 25) else 16 + (i * 53 + 5) % 480 for i in range(44)]
 # Alone, in the first group of four, at the last full budget, just past it, and far past it.
 POSITIONS = [0, 1, 3, 10, 18, 19, 22, 43]
 IDS = list(range(0, 512, 32)) + [511]
@@ -48,6 +50,7 @@ def main(checkpoint):
     logits = model(input_ids=torch.tensor([TOKENS]), use_cache=False).logits[0]
     rows, groups, streams, ties = seen.rows[0], [seen.groups[l] for l in SPARSE], seen.streams, seen.ties
     assert min(seen.margins) > 1e-4, f"a choice too close to call: {min(seen.margins)}"
+    assert ties, "no choice between equal scores"
 
     # Token by token, over the cache.
     cache, steps = None, []

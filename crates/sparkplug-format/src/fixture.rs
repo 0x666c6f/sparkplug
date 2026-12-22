@@ -2,7 +2,7 @@
 //! model's own format (`params.json`, `tekken.json`, SafeTensors, a CHW25V01 file, a shortlist),
 //! so the same inventory and converter produce the `tiny_fixture` artifact (arch `0x8000_0001`).
 //! Nothing binary is committed: tests generate it. The dense GQA fixture is [`dense`], the one with
-//! Muse-Glimmer's block [`muse`]; [`qwen4`] writes a checkpoint that has no artifact yet.
+//! Muse-Glimmer's block [`muse`], and Qwen4 MoE's [`qwen4`].
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice};
 
 use super::dense::SourceLayout;
-use crate::formats::{not_finite, raw};
+use crate::formats::{fp8, not_finite, raw};
 use crate::FormatError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,17 +151,21 @@ impl Checkpoint {
         Ok(buf)
     }
 
-    /// The bytes of a tensor whose values go into the artifact: a BF16 or F32 tensor with a NaN or
-    /// an infinity is refused, by name and position.
+    /// The bytes of a tensor whose values go into the artifact: a BF16, F32 or E4M3 tensor with a
+    /// NaN or an infinity is refused, by name and position.
     pub fn read_finite(&self, name: &str) -> Result<Vec<u8>, FormatError> {
         let e = self.entry(name)?;
         let b = self.read(name)?;
-        if let Some(width) = dtype_size(&e.dtype).filter(|_| matches!(e.dtype.as_str(), "BF16" | "F32")) {
-            if let Some((i, v)) = raw::first_non_finite(&b, width as usize) {
-                return Err(FormatError::Inventory(not_finite(name, &e.shape, i, v)));
-            }
+        let found = match e.dtype.as_str() {
+            "BF16" => raw::first_non_finite(&b, 2),
+            "F32" => raw::first_non_finite(&b, 4),
+            "F8_E4M3" => fp8::first_nan(&b).map(|i| (i, f32::NAN)),
+            _ => None,
+        };
+        match found {
+            Some((i, v)) => Err(FormatError::Inventory(not_finite(name, &e.shape, i, v))),
+            None => Ok(b),
         }
-        Ok(b)
     }
 
     /// Reads a BF16 or F32 tensor as FP32, refusing values that are not finite.

@@ -12,7 +12,7 @@ pub enum Form {
 }
 
 /// Rows and columns that share an FP8 expert's scale.
-pub const FP8_BLOCK: u64 = 128;
+pub const FP8_BLOCK: u64 = sparkplug_core::layouts::FP8_BLOCK as u64;
 
 /// The part of the model a tensor belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

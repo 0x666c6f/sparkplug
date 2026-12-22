@@ -2,10 +2,7 @@
 //! `sparkplug_format::convert::qwen4` writes them.
 use serde_json::{Map, Value};
 use sparkplug_core::error::ArchError;
-use sparkplug_core::ids::TokenId;
-
-/// `sparkplug_arch` of the canonical parameters.
-pub const ARCH: &str = "qwen4_moe";
+use sparkplug_core::ids::{ArchId, TokenId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MixerKind {
@@ -15,6 +12,7 @@ pub enum MixerKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    pub arch: ArchId,
     pub vocab: usize,
     pub dim: usize,
     /// ε of every norm.
@@ -159,9 +157,9 @@ fn token(v: &Value) -> Option<TokenId> {
 impl Config {
     pub fn from_params(json: &[u8]) -> Result<Config, ArchError> {
         let v: Value = serde_json::from_slice(json).map_err(|e| ArchError::BadShape(format!("params.json: {e}")))?;
-        if v["sparkplug_arch"] != ARCH {
-            return Err(ArchError::Unsupported(format!("params.json: sparkplug_arch {} is not {ARCH}", v["sparkplug_arch"])));
-        }
+        let Some(arch) = [ArchId::QWEN4_MOE, ArchId::TINY_QWEN4].into_iter().find(|a| v["sparkplug_arch"] == a.name()) else {
+            return Err(ArchError::Unsupported(format!("params.json: sparkplug_arch {} is not a Qwen4 MoE model", v["sparkplug_arch"])));
+        };
         let p = Object::of(
             &v,
             "the model",
@@ -193,6 +191,7 @@ impl Config {
         let i = Object::of(a.get("index"), "index", &["heads", "dim", "group", "budget"])?;
         let m = Object::of(p.get("moe"), "moe", &["experts", "top_k", "hidden", "shared_hidden"])?;
         let c = Config {
+            arch,
             vocab: p.int("vocab_size")?,
             dim: p.int("dim")?,
             eps: p.num("norm_eps")? as f32,
@@ -312,7 +311,7 @@ mod tests {
 
     fn params() -> Value {
         json!({
-            "sparkplug_arch": ARCH, "vocab_size": 8, "dim": 2, "norm_eps": 1e-6, "max_position_embeddings": 16, "bos_token_id": null, "eos_token_ids": [2],
+            "sparkplug_arch": "qwen4_moe", "vocab_size": 8, "dim": 2, "norm_eps": 1e-6, "max_position_embeddings": 16, "bos_token_id": null, "eos_token_ids": [2],
             "mixers": ["delta_net", "sparse_attention"], "residual": {"branches": 2, "rank": 1}, "draft": false,
             "delta_net": {"key_heads": 1, "value_heads": 2, "key_dim": 2, "value_dim": 2, "conv": 2, "gate": "silu"},
             "sparse_attention": {
@@ -337,8 +336,11 @@ mod tests {
     fn parameters_are_read_or_refused() {
         let c = read(&params()).unwrap();
         assert_eq!((c.bos, c.eos.as_slice(), c.delta_net.gate, c.ngram.as_ref().unwrap().head_dim()), (None, &[2][..], Gate::Silu, 2));
+        let mut tiny = params();
+        tiny["sparkplug_arch"] = json!("tiny_qwen4");
+        assert_eq!((c.arch, read(&tiny).unwrap()), (ArchId::QWEN4_MOE, Config { arch: ArchId::TINY_QWEN4, ..c }));
         for (path, value, why) in [
-            ("/sparkplug_arch", json!("dense_gqa"), "\"dense_gqa\" is not qwen4_moe"),
+            ("/sparkplug_arch", json!("dense_gqa"), "\"dense_gqa\" is not a Qwen4 MoE model"),
             ("/residual", json!({"branches": 2, "rank": 1, "skip": 1}), "residual: `skip` is not known to this runtime"),
             ("/residual/rank", json!(0), "residual: `rank` is 0"),
             ("/norm_eps", json!("1e-6"), "`norm_eps` is \"1e-6\""),

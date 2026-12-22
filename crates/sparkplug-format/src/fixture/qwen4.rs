@@ -8,16 +8,17 @@
 //!
 //! The two forms hold the same numbers: an E4M3 value times a scale of four significant bits is
 //! exact in BF16. `tests/data/qwen4_moe_ref.py` in `sparkplug-models` runs transformers' own model on
-//! the BF16 form.
+//! the BF16 form; the artifact (arch `tiny_qwen4`) is made of the other.
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use sparkplug_core::numerics::{e4m3_to_f32, f32_bytes, f32_to_e4m3, round_bf16};
+use sparkplug_core::RecipeId;
 
 use super::dense::bf16_bytes;
-use super::{tekken_json, Rng, VOCAB};
+use super::{Rng, VOCAB};
 use crate::convert::qwen4::{Form, NgramHash, FP8_BLOCK};
-use crate::convert::safetensors;
+use crate::convert::{convert, safetensors, ConvertOptions, ConvertReport};
 use crate::FormatError;
 
 pub const D: usize = 192;
@@ -47,9 +48,13 @@ pub const NGRAM_HEADS: usize = 4;
 pub const NGRAM_ROWS: usize = 896;
 const NGRAM_ROWS_FROM: u64 = 200;
 const NGRAM_PARTS: usize = 4;
-/// The end of a text, across which no n-gram reaches, and the end of a chat turn.
-pub const EOS: u32 = 2;
-pub const TURN_END: u32 = 4;
+/// The checkpoint's tokenizer: 510 ids, with the settings and the names of the released file's
+/// (`tests/data/tokenizer_json/generate.py`).
+pub const TOKENIZER_JSON: &str = include_str!("../../tests/data/tokenizer_json/qwen4_mini.json");
+/// `<|endoftext|>`, the end of a text, across which no n-gram reaches; and `<|im_end|>`, the end of a
+/// chat turn.
+pub const EOS: u32 = 496;
+pub const TURN_END: u32 = 498;
 /// Tensors of the vision tower in the fixture's checkpoint.
 pub const VISION_TENSORS: u64 = 21;
 /// Width of the tiny vision tower.
@@ -85,8 +90,9 @@ pub fn config_json(form: Form) -> Value {
     });
     text.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
     let mut c = json!({
-        "architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe", "language_model_only": false, "tie_word_embeddings": false,
-        "image_token_id": 11, "video_token_id": 12, "vision_start_token_id": 13, "vision_end_token_id": 14, "transformers_version": "5.26.0.dev0",
+        "architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe", "sparkplug_arch": "tiny_qwen4",
+        "language_model_only": false, "tie_word_embeddings": false, "transformers_version": "5.26.0.dev0",
+        "image_token_id": 11, "video_token_id": 12, "vision_start_token_id": 13, "vision_end_token_id": 14,
         "text_config": text,
         "vision_config": {
             "model_type": "qwen4_moe_vision", "depth": 1, "hidden_size": VISION_D, "intermediate_size": 24, "num_heads": 2, "in_channels": 3, "patch_size": 2,
@@ -316,6 +322,18 @@ pub fn write_checkpoint(dir: &Path, seed: u64, form: Form) -> Result<PathBuf, Fo
     file("model.safetensors.index.json", json!({"metadata": {"total_size": total}, "weight_map": map}).to_string().as_bytes())?;
     file("config.json", serde_json::to_string_pretty(&config_json(form)).unwrap().as_bytes())?;
     file("generation_config.json", json!({"bos_token_id": EOS, "eos_token_id": [TURN_END, EOS], "do_sample": true, "top_k": 20}).to_string().as_bytes())?;
-    file("tekken.json", tekken_json().as_bytes())?;
+    let compat = ck.join("tokenizer-compat");
+    std::fs::create_dir_all(&compat).map_err(|e| FormatError::io(compat.display(), e))?;
+    file("tokenizer-compat/tokenizer.json", TOKENIZER_JSON.as_bytes())?;
     Ok(ck)
+}
+
+/// Generates the FP8 checkpoint of `seed` under `dir` and converts it (recipe `int4-fp8`,
+/// reproducible, verified). Returns the checkpoint directory and the report.
+pub fn build_artifact(dir: &Path, seed: u64) -> Result<(PathBuf, ConvertReport), FormatError> {
+    let ck = write_checkpoint(dir, seed, Form::Fp8)?;
+    let mut o = ConvertOptions::new(&ck, dir.join("tiny-qwen4.splug"));
+    (o.recipe, o.reproducible, o.force, o.threads) = (RecipeId::INT4_FP8, true, true, Some(2));
+    let report = convert(&o)?;
+    Ok((ck, report))
 }

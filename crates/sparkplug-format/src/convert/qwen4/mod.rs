@@ -1,34 +1,39 @@
 //! Qwen4 MoE checkpoints (`model_type` `qwen4_moe`, Qwen4-35B-A3B): the text model, its n-gram table
-//! and its draft layer, checked and read.
-//!
-//! **There is no artifact of this model yet.** The tensor roles, the expert format and the
-//! architecture id it needs belong to `sparkplug-core` and are specified in
-//! `docs/ADR-014-MUSE-QWEN4.md` §4; until they exist, [`refusal`] is what `sparkplug convert` says.
-//! Everything before that is here:
+//! and its draft layer, checked, read and planned as an artifact (WEIGHT_FORMAT.md §4.6, ADR-014).
 //!
 //! - [`Config`]: the parameters, every key of `config.json` read or refused;
 //! - [`check`]: every tensor of the checkpoint wanted with its type and shape, left out by name (the
 //!   vision tower), or refused; the stored constants of the n-gram hash against their derivation;
-//! - [`Source`]: the weights as `f32`, by the names and in the row order a program wants them
-//!   ([`Source::read`]), from either released form.
+//! - [`Weights`]: the weights as `f32`, by the names and in the row order a program wants them
+//!   ([`Weights::read`]), from either released form;
+//! - [`Stored`]: how the artifact arranges them.
+//!
+//! **An artifact is made of the FP8 release.** Its experts and its table go in as they are; from the
+//! BF16 one they would have to be quantized here ([`convertible`]).
 use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::Value;
-use sparkplug_core::numerics::{bf16_slice_to_f32, bf16_to_f32, e4m3_to_f32, f32_slice};
+use sparkplug_core::layouts::fp8_matrix_decode;
+use sparkplug_core::numerics::{bf16_slice_to_f32, bf16_to_f32, e4m3_to_f32};
 
-use super::inventory::{account, LeftOut};
+use super::inventory::{account, Dims, LeftOut};
 use super::keys::Keys;
 use super::safetensors::Checkpoint;
+use crate::formats::{first_non_finite, not_finite};
 use crate::FormatError;
 
 mod config;
 mod hash;
 mod inventory;
+mod plan;
 
-pub use config::{is_qwen4, Config, DeltaNet, Mixer, Moe, Ngram, SparseAttention, ARCH};
+pub use config::{is_canonical, is_qwen4, Config, DeltaNet, Mixer, Moe, Ngram, SparseAttention};
 pub use hash::NgramHash;
 pub use inventory::{inventory, Form, Part, Wanted, FP8_BLOCK};
+pub use plan::{Rows, Stored};
+
+pub(super) use plan::tensors;
 
 use inventory::{DRAFT, LANGUAGE};
 
@@ -60,10 +65,9 @@ pub fn check(ckpt: &Checkpoint) -> Result<(Config, Form, Option<LeftOut>), Forma
     for w in &wanted {
         ckpt.expect(&w.name, &w.shape, w.dtype)?;
     }
-    let read: HashSet<String> = wanted.into_iter().map(|w| w.name).collect();
-    let left_out = account(ckpt, &read, "the vision tower, left out", &VISION)?;
+    let left_out = left_out(&config, form, ckpt)?;
     if let Some(n) = &config.ngram {
-        let p = format!("{LANGUAGE}.layers.{}.ple.ple_embedding", n.block);
+        let p = format!("{}.ple_embedding", ngram_layer(n));
         for (name, want) in
             [("layer_multipliers", &n.hash.multipliers), ("ngram_heads_vocab_sizes", &n.hash.head_rows), ("ngram_heads_offsets", &n.hash.head_offsets)]
         {
@@ -78,16 +82,41 @@ pub fn check(ckpt: &Checkpoint) -> Result<(Config, Form, Option<LeftOut>), Forma
     Ok((config, form, left_out))
 }
 
-/// Why `sparkplug convert` writes nothing for this checkpoint: what is wrong with it, or that there
-/// is no artifact for it to become.
-pub fn refusal(ckpt: &Checkpoint) -> FormatError {
-    match check(ckpt) {
-        Err(e) => e,
-        Ok((c, form, _)) => FormatError::Unsupported(format!(
-            "Qwen4 MoE: the checkpoint is complete ({} tensors of the text model, {form:?} experts), but .splug has no place yet for its mixers, its \
-             four-stream residual and its n-gram table (docs/ADR-014-MUSE-QWEN4.md §4)",
-            inventory(&c, form).len()
-        )),
+/// Accounts for every tensor of a checkpoint in `form`: read, or of the vision tower.
+pub(super) fn left_out(c: &Config, form: Form, ckpt: &Checkpoint) -> Result<Option<LeftOut>, FormatError> {
+    let read: HashSet<String> = inventory(c, form).into_iter().map(|w| w.name).collect();
+    account(ckpt, &read, "the vision tower, left out", &VISION)
+}
+
+/// The parameters of a checkpoint that `sparkplug convert` can make an artifact of: one that passes
+/// [`check`], in the form whose codes the artifact keeps.
+pub fn convertible(ckpt: &Checkpoint) -> Result<Config, FormatError> {
+    match check(ckpt)? {
+        (config, Form::Fp8, _) => Ok(config),
+        (config, Form::Bf16, _) => Err(FormatError::Unsupported(format!(
+            "Qwen4 MoE: the checkpoint is complete ({} tensors of the text model), but its experts and its n-gram table are BF16, and an artifact holds them \
+             in the FP8 codes they were released with: convert the FP8 release (Qwen/Qwen4-35B-A3B-FP8). Quantizing them here would make another model",
+            inventory(&config, Form::Bf16).len()
+        ))),
+    }
+}
+
+/// The name of the n-gram layer in the checkpoint.
+fn ngram_layer(n: &Ngram) -> String {
+    format!("{LANGUAGE}.layers.{}.ple", n.block)
+}
+
+/// The name of the n-gram table, before the number of its part.
+fn ngram_table(n: &Ngram) -> String {
+    format!("{}.ple_embedding.ngram_embedding", ngram_layer(n))
+}
+
+/// The scale of all codes of an FP8 checkpoint's n-gram table.
+pub(super) fn ngram_scale(ckpt: &Checkpoint, n: &Ngram) -> Result<f32, FormatError> {
+    let name = format!("{}.weight_scale", ngram_table(n));
+    match ckpt.read_f32(&name)?[..] {
+        [s] if s > 0.0 => Ok(s),
+        ref s => Err(FormatError::Inventory(format!("{name} holds {s:?}, a positive number is needed"))),
     }
 }
 
@@ -108,7 +137,7 @@ enum Change {
     Entry(u64),
 }
 
-/// A checkpoint that passed [`check`], read by parameter.
+/// A checkpoint that passed [`check`].
 pub struct Source {
     pub config: Config,
     pub form: Form,
@@ -121,6 +150,41 @@ impl Source {
         let ckpt = Checkpoint::open(dir)?;
         let (config, form, left_out) = check(&ckpt)?;
         Ok(Source { config, form, left_out, ckpt })
+    }
+
+    pub fn weights(&self) -> Weights<'_> {
+        Weights { config: &self.config, form: self.form, ckpt: &self.ckpt }
+    }
+
+    /// [`Weights::read`].
+    pub fn read(&self, name: &str) -> Result<Vec<f32>, FormatError> {
+        self.weights().read(name)
+    }
+
+    /// [`Weights::tensors_of`].
+    pub fn tensors_of(&self, name: &str) -> Result<Vec<String>, FormatError> {
+        self.weights().tensors_of(name)
+    }
+
+    /// [`Weights::ngram_rows`].
+    pub fn ngram_rows(&self, rows: &[u64]) -> Result<Vec<f32>, FormatError> {
+        self.weights().ngram_rows(rows)
+    }
+}
+
+/// The weights of a checkpoint that passed [`check`], by parameter.
+#[derive(Clone, Copy)]
+pub struct Weights<'a> {
+    pub config: &'a Config,
+    pub form: Form,
+    pub ckpt: &'a Checkpoint,
+}
+
+impl<'a> Weights<'a> {
+    /// The weights an artifact is made of: `ckpt` passed [`convertible`], which gave `dims`.
+    pub(super) fn of(dims: &'a Dims, ckpt: &'a Checkpoint) -> Result<Weights<'a>, FormatError> {
+        let config = dims.qwen4.as_ref().ok_or_else(|| FormatError::Invalid("parameters of a Qwen4 MoE model asked of another one".into()))?;
+        Ok(Weights { config, form: Form::Fp8, ckpt })
     }
 
     /// The parameter `name`, row-major:
@@ -138,13 +202,13 @@ impl Source {
     /// | `blocks.{i}.ngram.{input,key_norm,query_norm,conv_norm,conv}` | `input`: a key per stream, the value |
     /// | `draft.{embed_norm,embed_proj,hidden_norm,hidden_proj}`, `draft.final_residual.…`, `draft.blocks.0.…` | |
     ///
-    /// Norms are the factors the model multiplies by.
+    /// Norms are the factors the model multiplies by. A weight that is not finite is refused.
     pub fn read(&self, name: &str) -> Result<Vec<f32>, FormatError> {
         let o = self.origin(name)?;
         let mut w = Vec::new();
         for t in &o.tensors {
             match o.change {
-                Change::Entry(e) => w.extend(bf16_slice_to_f32(&self.ckpt.read_rows(t, e, 1)?)),
+                Change::Entry(e) => w.extend(self.entry(t, e)?),
                 _ => w.extend(self.values(t)?),
             }
         }
@@ -156,7 +220,7 @@ impl Source {
         Ok(w)
     }
 
-    /// The tensors of the checkpoint [`Source::read`] reads for `name`.
+    /// The tensors of the checkpoint [`Weights::read`] reads for `name`.
     pub fn tensors_of(&self, name: &str) -> Result<Vec<String>, FormatError> {
         let mut t = self.origin(name)?.tensors;
         let scales: Vec<String> = t.iter().map(|t| format!("{t}_scale_inv")).filter(|s| self.ckpt.tensors.contains_key(s)).collect();
@@ -168,10 +232,10 @@ impl Source {
     /// from the file costs.
     pub fn ngram_rows(&self, rows: &[u64]) -> Result<Vec<f32>, FormatError> {
         let Some(n) = &self.config.ngram else { return Err(FormatError::Inventory("the model has no n-gram table".into())) };
-        let (table, per_part) = (format!("{LANGUAGE}.layers.{}.ple.ple_embedding.ngram_embedding", n.block), n.table_rows / n.parts);
+        let (table, per_part) = (ngram_table(n), n.table_rows / n.parts);
         let scale = match self.form {
             Form::Bf16 => 1.0,
-            Form::Fp8 => self.ckpt.read_f32(&format!("{table}.weight_scale"))?[0],
+            Form::Fp8 => ngram_scale(self.ckpt, n)?,
         };
         let mut out = Vec::with_capacity(rows.len() * n.head_dim() as usize);
         for &r in rows {
@@ -193,10 +257,17 @@ impl Source {
         if e.dtype != "F8_E4M3" {
             return self.ckpt.read_f32(name);
         }
-        let (codes, k) = (self.ckpt.read(name)?, e.shape[1] as usize);
-        let scales = f32_slice(&self.ckpt.read(&format!("{name}_scale_inv"))?);
-        let (b, across) = (FP8_BLOCK as usize, k.div_ceil(FP8_BLOCK as usize));
-        Ok(codes.iter().enumerate().map(|(i, &c)| e4m3_to_f32(c) * scales[i / k / b * across + i % k / b]).collect())
+        let (codes, scales) = (self.ckpt.read_finite(name)?, self.ckpt.read_finite(&format!("{name}_scale_inv"))?);
+        Ok(fp8_matrix_decode(&codes, &scales, e.shape[0] as usize, e.shape[1] as usize))
+    }
+
+    /// Entry `e` of a BF16 tensor.
+    fn entry(&self, name: &str, e: u64) -> Result<Vec<f32>, FormatError> {
+        let w = bf16_slice_to_f32(&self.ckpt.read_rows(name, e, 1)?);
+        match first_non_finite(&w) {
+            Some(i) => Err(FormatError::Inventory(not_finite(name, &self.ckpt.entry(name)?.shape, e as usize * w.len() + i, w[i]))),
+            None => Ok(w),
+        }
     }
 
     fn gates_last(&self, w: &[f32]) -> Vec<f32> {

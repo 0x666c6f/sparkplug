@@ -1,13 +1,14 @@
-//! The parameters of a Qwen4 MoE `config.json`, read strictly ([`Keys`]).
+//! The parameters of a Qwen4 MoE `config.json`, read strictly ([`Keys`]), and the canonical form an
+//! artifact stores.
 use serde_json::{json, Value};
+use sparkplug_core::weights::LAYER_GLOBAL;
+use sparkplug_core::ArchId;
 
 use super::hash::NgramHash;
 use crate::convert::dense::HF_INERT;
 use crate::convert::keys::{eos_ids, Keys};
+use crate::convert::rope::Rope;
 use crate::FormatError;
-
-/// `sparkplug_arch` of the canonical parameters.
-pub const ARCH: &str = "qwen4_moe";
 
 /// What mixes the positions of a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub enum Mixer {
 /// The text model, its n-gram layer and its draft layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// `QWEN4_MOE`, or `TINY_QWEN4` for the test fixture.
+    pub arch: ArchId,
     pub vocab: u64,
     pub dim: u64,
     /// ε of every norm.
@@ -96,7 +99,7 @@ pub struct Ngram {
     /// The token n-grams do not reach across: `config.json`'s end of text. A chat turn ends on
     /// another one (`generation_config.json`'s), which is a token like any other here.
     pub eos: u64,
-    /// Tensors the checkpoint splits the table's rows into.
+    /// Tensors the checkpoint splits the table's rows into. An artifact has the table in one.
     pub parts: u64,
 }
 
@@ -112,6 +115,16 @@ impl Ngram {
 /// Whether a parsed `config.json` is Qwen4 MoE's.
 pub fn is_qwen4(config: &Value) -> bool {
     config["model_type"].as_str().is_some_and(|t| t.starts_with("qwen4_moe"))
+}
+
+/// The architecture canonical parameters are of, if it is Qwen4 MoE.
+fn arch_named(name: &str) -> Option<ArchId> {
+    [ArchId::QWEN4_MOE, ArchId::TINY_QWEN4].into_iter().find(|a| a.name() == name)
+}
+
+/// Whether parsed canonical parameters are Qwen4 MoE's.
+pub fn is_canonical(params: &Value) -> bool {
+    params["sparkplug_arch"].as_str().and_then(arch_named).is_some()
 }
 
 /// A number the reference class has a default for. A null is not a missing key: the class refuses it.
@@ -149,8 +162,12 @@ impl Config {
         if c.str("model_type")? != Some("qwen4_moe") {
             return c.refuse(format!("model_type {} (qwen4_moe has the text model's parameters in text_config)", v["model_type"]));
         }
+        let arch = match c.str("sparkplug_arch")? {
+            None => ArchId::QWEN4_MOE,
+            Some(a) => arch_named(a).map_or_else(|| c.refuse(format!("sparkplug_arch {a:?}")), Ok)?,
+        };
         c.only(&[
-            &["model_type", "text_config", "tie_word_embeddings", "quantization_config"],
+            &["model_type", "sparkplug_arch", "text_config", "tie_word_embeddings", "quantization_config"],
             // The vision tower's, which is not read.
             &["vision_config", "language_model_only", "image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id"],
             &HF_INERT,
@@ -202,6 +219,7 @@ impl Config {
         let vocab = positive(&t, "vocab_size")?;
         let dim = positive(&t, "hidden_size")?;
         Ok(Config {
+            arch,
             vocab,
             dim,
             norm_eps: t.num("rms_norm_eps")?.unwrap_or(1e-6),
@@ -224,7 +242,7 @@ impl Config {
     pub fn to_canonical(&self) -> Value {
         let (d, a, m) = (&self.delta_net, &self.attention, &self.moe);
         json!({
-            "sparkplug_arch": ARCH,
+            "sparkplug_arch": self.arch.name(),
             "vocab_size": self.vocab,
             "dim": self.dim,
             "norm_eps": self.norm_eps,
@@ -248,6 +266,122 @@ impl Config {
             "draft": self.draft,
         })
     }
+
+    /// Reads what [`Config::to_canonical`] wrote: the parameters of an artifact, which its tensors are
+    /// held to. The checks are those that a list of tensors needs; what the numbers mean is the
+    /// runtime's to check (`sparkplug_models::qwen4::Config`).
+    pub fn from_canonical(params: &Value) -> Result<Config, FormatError> {
+        let p = Keys::of(params, "params.json")?;
+        let Some(arch) = p.str("sparkplug_arch")?.and_then(arch_named) else {
+            return p.refuse(format!("sparkplug_arch {} is not a Qwen4 MoE model", params["sparkplug_arch"]));
+        };
+        p.only(&[
+            &["sparkplug_arch", "vocab_size", "dim", "norm_eps", "max_position_embeddings", "bos_token_id", "eos_token_ids"],
+            &["mixers", "residual", "delta_net", "sparse_attention", "moe", "ngram", "draft"],
+        ])?;
+        let mixers = p.list("mixers")?.unwrap_or(&[]).iter().map(|m| match m.as_str() {
+            Some("delta_net") => Ok(Mixer::DeltaNet),
+            Some("sparse_attention") => Ok(Mixer::SparseAttention),
+            _ => p.refuse(format!("a mixer of type {m}")),
+        });
+        let mixers = mixers.collect::<Result<Vec<_>, _>>()?;
+        if mixers.is_empty() || mixers.len() >= LAYER_GLOBAL as usize {
+            return p.shape_error(format!("{} blocks", mixers.len()));
+        }
+        let residual = part(&p, "residual", &["branches", "rank"])?;
+        let d = part(&p, "delta_net", &["key_heads", "value_heads", "key_dim", "value_dim", "conv", "gate"])?;
+        let a = part(&p, "sparse_attention", &["q_heads", "kv_heads", "head_dim", "rotary_dim", "rope_theta", "index"])?;
+        let i = part(&a, "index", &["heads", "dim", "group", "budget"])?;
+        let m = part(&p, "moe", &["experts", "top_k", "hidden", "shared_hidden"])?;
+        let attention = SparseAttention {
+            q_heads: positive(&a, "q_heads")?,
+            kv_heads: positive(&a, "kv_heads")?,
+            head_dim: positive(&a, "head_dim")?,
+            rotary_dim: positive(&a, "rotary_dim")?,
+            rope_theta: a.need_num("rope_theta")?,
+            index_heads: positive(&i, "heads")?,
+            index_dim: positive(&i, "dim")?,
+            index_group: positive(&i, "group")?,
+            index_budget: positive(&i, "budget")?,
+        };
+        let turned = attention.rotary_dim;
+        if turned % 2 != 0 || [attention.head_dim, attention.index_dim].iter().any(|h| h % 2 != 0 || turned > *h) {
+            return a.shape_error(format!("{turned} elements turn, of heads of {} and {}", attention.head_dim, attention.index_dim));
+        }
+        Ok(Config {
+            arch,
+            vocab: positive(&p, "vocab_size")?,
+            dim: positive(&p, "dim")?,
+            norm_eps: p.need_num("norm_eps")?,
+            max_position: positive(&p, "max_position_embeddings")?,
+            bos: p.int("bos_token_id")?,
+            eos: ints(&p, "eos_token_ids")?,
+            branches: positive(&residual, "branches")?,
+            rank: positive(&residual, "rank")?,
+            delta_net: DeltaNet {
+                key_heads: positive(&d, "key_heads")?,
+                value_heads: positive(&d, "value_heads")?,
+                key_dim: positive(&d, "key_dim")?,
+                value_dim: positive(&d, "value_dim")?,
+                conv: positive(&d, "conv")?,
+                gate: d.str("gate")?.map_or_else(|| d.refuse("no `gate`"), |g| Ok(g.to_string()))?,
+            },
+            attention,
+            moe: Moe {
+                experts: positive(&m, "experts")?,
+                top_k: positive(&m, "top_k")?,
+                hidden: positive(&m, "hidden")?,
+                shared_hidden: positive(&m, "shared_hidden")?,
+            },
+            ngram: p.object("ngram")?.map(|n| canonical_ngram(&n, &mixers)).transpose()?,
+            draft: p.flag("draft")?.map_or_else(|| p.refuse("no `draft`"), Ok)?,
+            mixers,
+        })
+    }
+
+    /// The inverse frequencies of the elements of a head that turn, then zeros for those that do not:
+    /// half as many as the wider of an attention's and an index's heads has elements.
+    pub fn rope_table(&self) -> (Vec<u64>, Vec<f32>) {
+        let a = &self.attention;
+        let mut f = Rope::plain(a.rope_theta).inv_freq(a.rotary_dim);
+        f.resize((a.head_dim.max(a.index_dim) / 2) as usize, 0.0);
+        (vec![f.len() as u64], f)
+    }
+}
+
+/// The object `key`, which has the keys `known` and no others.
+fn part<'a>(k: &Keys<'a>, key: &str, known: &[&str]) -> Result<Keys<'a>, FormatError> {
+    let Some(o) = k.object(key)? else { return k.refuse(format!("no `{key}`")) };
+    o.only(&[known])?;
+    Ok(o)
+}
+
+fn ints(k: &Keys, key: &str) -> Result<Vec<u64>, FormatError> {
+    let list = k.list(key)?.unwrap_or(&[]);
+    list.iter().map(|v| v.as_u64().map_or_else(|| k.shape_error(format!("`{key}` holds {v}")), Ok)).collect()
+}
+
+fn canonical_ngram(n: &Keys, mixers: &[Mixer]) -> Result<Ngram, FormatError> {
+    n.only(&[&["block", "embed_dim", "heads_per_n", "max_n", "conv", "table_rows", "multipliers", "head_rows", "head_offsets", "eos"]])?;
+    let hash = NgramHash { multipliers: ints(n, "multipliers")?, head_rows: ints(n, "head_rows")?, head_offsets: ints(n, "head_offsets")? };
+    let g = Ngram {
+        block: n.need_int("block")?,
+        embed_dim: positive(n, "embed_dim")?,
+        heads_per_n: positive(n, "heads_per_n")?,
+        max_n: positive(n, "max_n")?,
+        conv: positive(n, "conv")?,
+        table_rows: positive(n, "table_rows")?,
+        eos: n.need_int("eos")?,
+        parts: 1,
+        hash,
+    };
+    if g.max_n < 2 || g.hash.head_rows.len() as u64 != g.heads() || g.embed_dim % g.heads() != 0 {
+        return n.shape_error(format!("{} heads for n-grams of up to {} tokens, {} values", g.hash.head_rows.len(), g.max_n, g.embed_dim));
+    }
+    if mixers.get(g.block as usize) != Some(&Mixer::DeltaNet) {
+        return n.shape_error(format!("block {} is not a delta_net block", g.block));
+    }
+    Ok(g)
 }
 
 fn delta_net(t: &Keys) -> Result<DeltaNet, FormatError> {

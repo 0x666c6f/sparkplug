@@ -1,14 +1,16 @@
 //! Inventory (§8.2 step 1): what tensors an artifact holds for a NemoChonk-format checkpoint,
 //! where each comes from and how it is transformed. Dimensions come from `params.json`, so the
 //! same code converts the 95B reference checkpoint and the tiny fixture. A dense GQA checkpoint
-//! (`Dims::dense`) has its own list ([`super::dense`]).
-use sparkplug_core::layouts::{int4_stride, mxfp8_stride, ExpertGeom, W25_SIGN_MASK};
+//! (`Dims::dense`) has its own list ([`super::dense`]), and so has a Qwen4 MoE one (`Dims::qwen4`,
+//! [`super::qwen4`]).
+use sparkplug_core::layouts::{int4_stride, mxfp8_stride, ExpertGeom, FP8_BLOCK, W25_SIGN_MASK};
 use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
 
 use super::dense::{self, DenseDims, RopeRows, SourceLayout};
-use super::muse;
 use super::safetensors::Checkpoint;
+use super::{muse, qwen4};
+use crate::formats::fp8;
 use crate::tables::SectionKind;
 use crate::FormatError;
 
@@ -60,6 +62,9 @@ pub struct Dims {
     pub has_mtp: bool,
     /// A dense GQA model: no blocks of the hybrid pattern, and every hybrid field 0.
     pub dense: Option<DenseDims>,
+    /// A Qwen4 MoE model: no blocks of the hybrid pattern either, and of the hybrid's fields the
+    /// experts alone.
+    pub qwen4: Option<qwen4::Config>,
 }
 
 /// Parses the hybrid layer pattern: `M` GDP mixer, `*` DSA mixer, `-` dense MLP, `E` latent MoE.
@@ -94,25 +99,17 @@ impl Dims {
         let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Inventory(format!("params.json: {e}")))?;
         if dense::is_dense(&v) {
             let (arch, d, vocab, hidden, dd) = dense::parse(&v)?;
+            let (dsa_q, dsa_kv) = (dd.q_heads * dd.head_dim, dd.kv_heads * dd.head_dim);
+            return Ok(Dims { hidden, dsa_q, dsa_kv, dense: Some(dd), ..Dims::without_blocks(arch, d, vocab) });
+        }
+        if qwen4::is_canonical(&v) {
+            let c = qwen4::Config::from_canonical(&v)?;
             return Ok(Dims {
-                arch,
-                d,
-                vocab,
-                blocks: vec![],
-                hidden,
-                gdp_heads: 0,
-                gdp_dk: 0,
-                gdp_dv: 0,
-                gdp_householder: 0,
-                dsa_q: dd.q_heads * dd.head_dim,
-                dsa_kv: dd.kv_heads * dd.head_dim,
-                idx_heads: 0,
-                idx_dim: 0,
-                experts: 0,
-                expert_hidden: 0,
-                expert_latent: 0,
-                has_mtp: false,
-                dense: Some(dd),
+                experts: c.moe.experts,
+                expert_hidden: c.moe.hidden,
+                expert_latent: c.dim,
+                has_mtp: c.draft,
+                ..Dims { qwen4: Some(c.clone()), ..Dims::without_blocks(c.arch, c.dim, c.vocab) }
             });
         }
         let get = |path: &str| -> Result<u64, FormatError> {
@@ -150,8 +147,45 @@ impl Dims {
             expert_latent: get("moe.expert_latent_dim")?,
             has_mtp: v["mtp"]["n_layers"].as_u64().unwrap_or(0) > 0,
             dense: None,
+            qwen4: None,
         };
         Ok(d)
+    }
+
+    /// A model of another family than the hybrid, before what it has instead.
+    fn without_blocks(arch: ArchId, d: u64, vocab: u64) -> Dims {
+        Dims {
+            arch,
+            d,
+            vocab,
+            blocks: vec![],
+            hidden: 0,
+            gdp_heads: 0,
+            gdp_dk: 0,
+            gdp_dv: 0,
+            gdp_householder: 0,
+            dsa_q: 0,
+            dsa_kv: 0,
+            idx_heads: 0,
+            idx_dim: 0,
+            experts: 0,
+            expert_hidden: 0,
+            expert_latent: 0,
+            has_mtp: false,
+            dense: None,
+            qwen4: None,
+        }
+    }
+
+    /// Whether the blocks are those of the hybrid's layer pattern.
+    pub fn is_hybrid(&self) -> bool {
+        self.dense.is_none() && self.qwen4.is_none()
+    }
+
+    /// Shape and values of `ROPE_INV_FREQ`, in a model that has the table: they follow from the
+    /// parameters.
+    pub fn rope_table(&self) -> Option<(Vec<u64>, Vec<f32>)> {
+        self.dense.as_ref().map(DenseDims::rope_table).or_else(|| self.qwen4.as_ref().map(qwen4::Config::rope_table))
     }
 
     pub fn gdp_dims(&self) -> (u64, u64, u64, u64) {
@@ -180,8 +214,10 @@ pub enum SecKey {
     Head,
     Mtp,
     Embed,
-    /// The routed experts of the latent MoE of this block.
+    /// The routed experts of this block's MoE.
     Experts(u16),
+    /// The n-gram table, which no tier makes resident: last, so that what is resident is one range.
+    Ngram,
 }
 
 impl SecKey {
@@ -193,6 +229,7 @@ impl SecKey {
             SecKey::Mtp => (SectionKind::Mtp, 0),
             SecKey::Embed => (SectionKind::Embed, 0),
             SecKey::Experts(b) => (SectionKind::Experts, b as u32),
+            SecKey::Ngram => (SectionKind::Ngram, 0),
         }
     }
 }
@@ -210,7 +247,7 @@ pub enum Src {
         parts: Vec<String>,
         rope: RopeRows,
     },
-    /// The RoPE inverse frequencies, derived from the parameters ([`DenseDims::rope_table`]).
+    /// The RoPE inverse frequencies, derived from the parameters ([`Dims::rope_table`]).
     RopeInvFreq,
     /// Norm weights the checkpoint stores around zero, as the factors `1 + w` ([`muse::centered`]).
     Centered(Vec<String>),
@@ -229,6 +266,11 @@ pub enum Src {
     W25(usize),
     /// `<prefix>.experts.{e}.{w1,w2}.{weight,weight_scale}`.
     Mxfp4(String),
+    /// `<prefix>.{e}.{gate,up,down}_proj.{weight,weight_scale_inv}`: FP8 codes and scales, verbatim.
+    Fp8(String),
+    /// Parameters of a Qwen4 MoE model, in the order the artifact has them in: BF16, or quantized to
+    /// INT4-g32.
+    Qwen4(qwen4::Stored),
     Q2Codes,
     Q2Params,
     Shortlist,
@@ -264,9 +306,9 @@ pub struct Planned {
     pub offset: u64,
 }
 
-struct Builder<'a> {
-    out: Vec<Planned>,
-    ckpt: Option<&'a Checkpoint>,
+pub(super) struct Builder<'a> {
+    pub out: Vec<Planned>,
+    pub ckpt: Option<&'a Checkpoint>,
 }
 
 fn names(prefix: &str, parts: &[&str]) -> Vec<String> {
@@ -274,12 +316,12 @@ fn names(prefix: &str, parts: &[&str]) -> Vec<String> {
 }
 
 impl Builder<'_> {
-    fn push(&mut self, p: Planned) {
+    pub fn push(&mut self, p: Planned) {
         self.out.push(p);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn base(name: String, role: TensorRole, layer: u16, format: TensorFormat, shape: &[u64], section: SecKey, bytes: u64, src: Src) -> Planned {
+    pub fn base(name: String, role: TensorRole, layer: u16, format: TensorFormat, shape: &[u64], section: SecKey, bytes: u64, src: Src) -> Planned {
         Planned {
             name,
             role,
@@ -332,23 +374,31 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn raw(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], parts: Vec<String>) -> Result<(), FormatError> {
-        let elems: u64 = shape.iter().product();
-        self.check_concat(&parts, "BF16", elems, &name)?;
-        let mut p = Self::base(name, role, layer, TensorFormat::RawBf16, shape, sec, elems * 2, Src::Raw(parts));
-        p.stride = shape.last().copied().unwrap_or(1) * 2;
-        self.push(p);
+    pub fn raw(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], parts: Vec<String>) -> Result<(), FormatError> {
+        self.derived(name, role, layer, sec, shape, Src::Raw(parts))
+    }
+
+    /// BF16 values from BF16 sources that hold as many elements: theirs, or computed from them.
+    fn derived(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) -> Result<(), FormatError> {
+        self.check_concat(&src.dense_sources(), "BF16", shape.iter().product(), &name)?;
+        self.bf16(name, role, layer, sec, shape, src);
         Ok(())
     }
 
-    /// BF16 values computed from BF16 sources that hold as many elements.
-    fn derived(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) -> Result<(), FormatError> {
+    pub fn bf16(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) {
         let elems: u64 = shape.iter().product();
-        self.check_concat(&src.dense_sources(), "BF16", elems, &name)?;
         let mut p = Self::base(name, role, layer, TensorFormat::RawBf16, shape, sec, elems * 2, src);
         p.stride = shape.last().copied().unwrap_or(1) * 2;
         self.push(p);
-        Ok(())
+    }
+
+    /// The frequencies of the model's rotation ([`Dims::rope_table`]).
+    pub fn rope_table(&mut self, (shape, table): (Vec<u64>, Vec<f32>)) {
+        let bytes = table.len() as u64 * 4;
+        let (role, sec) = (TensorRole::RopeInvFreq, SecKey::Trunk);
+        let mut f = Self::base("rope.inv_freq".into(), role, LAYER_GLOBAL, TensorFormat::RawF32, &shape, sec, bytes, Src::RopeInvFreq);
+        f.stride = shape[shape.len() - 1] * 4;
+        self.push(f);
     }
 
     fn raw_f32(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, part: String) -> Result<(), FormatError> {
@@ -367,7 +417,7 @@ impl Builder<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn int4(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, k: u64, src: Src) -> Result<(), FormatError> {
+    pub fn int4(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, k: u64, src: Src) -> Result<(), FormatError> {
         Self::check_tile(&name, n, k)?;
         if let Src::Int4(parts) | Src::Int4Rope { parts, .. } = &src {
             self.check_rows(parts, n, k, &name)?;
@@ -409,13 +459,14 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn experts(&mut self, name: String, layer: u16, sec: SecKey, dims: &Dims, format: TensorFormat, src: Src) -> Result<(), FormatError> {
+    pub fn experts(&mut self, name: String, layer: u16, sec: SecKey, dims: &Dims, format: TensorFormat, src: Src) -> Result<(), FormatError> {
         let g = dims.expert_geom();
         let (so, stride, group, aux) = match format {
             TensorFormat::W25Q2 => {
                 let (so, s) = g.w25_sub_offsets();
                 (so, s, 64, W25_SIGN_MASK)
             }
+            TensorFormat::Fp8B128 => (g.fp8_sub_offsets().0, fp8::stride(g), FP8_BLOCK as u32, 0),
             _ => {
                 let (so, s) = g.mxfp4_sub_offsets();
                 (so, s, 32, 0)
@@ -447,7 +498,7 @@ impl Builder<'_> {
 }
 
 /// The Q2 screen of a `[v, d]` LM head (HEAD section).
-fn q2_screen(b: &mut Builder, v: u64, d: u64) -> Result<(), FormatError> {
+pub(super) fn q2_screen(b: &mut Builder, v: u64, d: u64) -> Result<(), FormatError> {
     use TensorRole as R;
     let h = SecKey::Head;
     if v % 16 != 0 || d % 64 != 0 {
@@ -518,11 +569,7 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
     }
     let names = dd.layout.globals();
     b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[d], vec![names.norm.into()])?;
-    let (shape, table) = dd.rope_table();
-    let bytes = table.len() as u64 * 4;
-    let mut f = Builder::base("rope.inv_freq".into(), R::RopeInvFreq, LAYER_GLOBAL, TensorFormat::RawF32, &shape, t, bytes, Src::RopeInvFreq);
-    f.stride = shape[shape.len() - 1] * 4;
-    b.push(f);
+    b.rope_table(dd.rope_table());
 
     let head = if dd.tied { names.embed } else { names.head };
     b.int4("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, v, d, Src::Int4(vec![head.into()]))?;
@@ -600,8 +647,14 @@ pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt:
     if let Some(dd) = &dims.dense {
         return dense_tensors(dims, dd, recipe, shortlist_rows, ckpt);
     }
-    if recipe == RecipeId::INT4 {
-        return Err(FormatError::Unsupported("recipe int4 has no expert format: a hybrid checkpoint converts with w25-int4-mxfp8 or mxfp4".into()));
+    if let Some(c) = &dims.qwen4 {
+        return qwen4::tensors(dims, c, recipe, shortlist_rows, ckpt);
+    }
+    if !matches!(recipe, RecipeId::W25_INT4_MXFP8 | RecipeId::MXFP4) {
+        return Err(FormatError::Unsupported(format!(
+            "recipe {} has no format for a hybrid checkpoint's experts: it converts with w25-int4-mxfp8 or mxfp4",
+            recipe.name()
+        )));
     }
     let mut b = Builder { out: Vec::new(), ckpt };
     let (d, v) = (dims.d, dims.vocab);

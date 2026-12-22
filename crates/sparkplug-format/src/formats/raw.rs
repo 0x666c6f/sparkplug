@@ -1,5 +1,5 @@
 //! `RAW_*` (§6.1): row-major, native element type, no padding between rows.
-use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice};
+use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, f32_to_bf16, round_bf16};
 
 use crate::FormatError;
 
@@ -13,13 +13,15 @@ pub fn first_non_finite(bytes: &[u8], width: usize) -> Option<(usize, f32)> {
     })
 }
 
-/// Concatenates source tensors verbatim (the §4.1 stacking of small parameters).
-pub fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
-    for p in parts {
-        out.extend_from_slice(p);
+/// Encodes `values` as BF16 (`RAW_BF16` tensors computed by the converter), and says how far from
+/// them the worst one ends up.
+pub fn rounded_bf16(values: impl Iterator<Item = f64>) -> (Vec<u8>, f32) {
+    let (mut out, mut err) = (Vec::new(), 0f64);
+    for v in values {
+        out.extend(f32_to_bf16(v as f32).to_le_bytes());
+        err = err.max((round_bf16(v as f32) as f64 - v).abs());
     }
-    out
+    (out, err as f32)
 }
 
 /// Encodes u32 values little-endian (the shortlist).

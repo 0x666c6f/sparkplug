@@ -6,18 +6,17 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
-use sparkplug_core::weights::TensorRole;
+use sparkplug_core::weights::{TensorFormat, TensorRole};
 use sparkplug_core::ArchId;
 
 use super::dense;
 use super::inventory::{Planned, SecKey, Src};
-use super::muse;
 use super::plan::Plan;
 use super::verify::{verify, VerifyReport, VerifySources};
-use super::{prepare, ConvertOptions, Inputs};
+use super::{muse, prepare, qwen4, ConvertOptions, Inputs};
 use crate::checksum::{blake3, crc32c, crc32c_append, hex};
 use crate::formats::int4::{self, Int4Matrix};
-use crate::formats::{mxfp4, mxfp8, q2, raw};
+use crate::formats::{fp8, mxfp4, mxfp8, q2, raw};
 use crate::header::*;
 use crate::tables::{encode_tensor, SectionEntry, SectionKind, SECTION_HOT, SECTION_OPTIONAL};
 use crate::FormatError;
@@ -87,43 +86,62 @@ fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
 }
 
 fn put(file: &File, path: &Path, t: &Planned, bytes: &[u8]) -> Result<u32, FormatError> {
-    if bytes.len() as u64 != t.bytes {
-        return Err(FormatError::Inventory(format!("{}: produced {} bytes, planned {}", t.name, bytes.len(), t.bytes)));
+    put_all(file, path, t, std::iter::once(Ok(bytes)))
+}
+
+/// Writes a tensor piece by piece (all of an n-gram table are 20 GB) and returns its CRC32C.
+fn put_all<B: AsRef<[u8]>>(file: &File, path: &Path, t: &Planned, pieces: impl Iterator<Item = Result<B, FormatError>>) -> Result<u32, FormatError> {
+    let (mut crc, mut done) = (0u32, 0u64);
+    for piece in pieces {
+        let piece = piece?;
+        let b = piece.as_ref();
+        // What would not fit belongs to the next tensor's place.
+        if done + b.len() as u64 <= t.bytes {
+            file.write_all_at(b, t.offset + done).map_err(io(path))?;
+        }
+        crc = crc32c_append(crc, b);
+        done += b.len() as u64;
     }
-    file.write_all_at(bytes, t.offset).map_err(io(path))?;
-    Ok(crc32c(bytes))
+    if done != t.bytes {
+        return Err(FormatError::Inventory(format!("{}: produced {done} bytes, planned {}", t.name, t.bytes)));
+    }
+    Ok(crc)
 }
 
 fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File, path: &Path) -> Result<Written, FormatError> {
     let exact = |crc| Ok(Written { crc, lossless: true, max_abs_err: 0.0 });
     let (n, k) = (t.shape[0] as usize, t.shape.get(1).copied().unwrap_or(0) as usize);
+    let quantized = |w: &[f32]| -> Result<Written, FormatError> {
+        let m = int4::try_quantize(w, n, k)?;
+        let err = int4_error(&m, w);
+        measured(t, put(file, path, t, &int4::pack(&m))?, err == 0.0, err)
+    };
     match &t.src {
-        Src::Raw(parts) => {
-            let chunks: Vec<Vec<u8>> = parts.iter().map(|p| inp.ckpt.read_finite(p)).collect::<Result<_, _>>()?;
-            exact(put(file, path, t, &raw::concat(&chunks))?)
-        }
+        Src::Raw(parts) => exact(put_all(file, path, t, parts.iter().map(|p| inp.ckpt.read_finite(p)))?),
         Src::Int4(parts) => {
             let w = read_stack_f32(inp, parts)?;
-            let owned;
-            let m = match hd {
-                Some(h) if t.role == TensorRole::HeadInt4 => &h.head,
-                _ => {
-                    owned = int4::try_quantize(&w, n, k)?;
-                    &owned
+            match hd {
+                Some(h) if t.role == TensorRole::HeadInt4 => {
+                    let err = int4_error(&h.head, &w);
+                    measured(t, put(file, path, t, &int4::pack(&h.head))?, err == 0.0, err)
                 }
-            };
-            let err = int4_error(m, &w);
-            measured(t, put(file, path, t, &int4::pack(m))?, err == 0.0, err)
+                _ => quantized(&w),
+            }
         }
-        Src::Int4Rope { parts, rope } => {
-            let w = rope.apply(&read_stack_f32(inp, parts)?, k);
-            let m = int4::try_quantize(&w, n, k)?;
-            let err = int4_error(&m, &w);
-            measured(t, put(file, path, t, &int4::pack(&m))?, err == 0.0, err)
+        Src::Int4Rope { parts, rope } => quantized(&rope.apply(&read_stack_f32(inp, parts)?, k)),
+        Src::Qwen4(stored) => {
+            let weights = qwen4::Weights::of(&inp.dims, &inp.ckpt)?;
+            if t.format == TensorFormat::Int4G32T16 {
+                return quantized(&stored.arrange(&stored.read(&weights, n)?, 0..n, k));
+            }
+            let values = t.bytes as usize / 2;
+            let w = stored.arrange(&stored.read(&weights, values)?, 0..values, 1);
+            let (b, err) = raw::rounded_bf16(w.into_iter().map(f64::from));
+            measured(t, put(file, path, t, &b)?, err == 0.0, err)
         }
         Src::RopeInvFreq => {
-            let dd = inp.dims.dense.as_ref().ok_or_else(|| FormatError::Invalid("RoPE frequencies of a model that is not dense".into()))?;
-            exact(put(file, path, t, &raw::f32_bytes(&dd.rope_table().1))?)
+            let (_, table) = inp.dims.rope_table().ok_or_else(|| FormatError::Invalid("RoPE frequencies of a model that has no table of them".into()))?;
+            exact(put(file, path, t, &raw::f32_bytes(&table))?)
         }
         Src::Centered(parts) => {
             let (b, err) = muse::centered(&read_stack_f32(inp, parts)?);
@@ -184,6 +202,11 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
                 crc = crc32c_append(crc, &rec);
             }
             exact(crc)
+        }
+        Src::Fp8(prefix) => {
+            let g = inp.dims.expert_geom();
+            let record = |e: u32| fp8::assemble(g, |part| inp.ckpt.read_finite(&format!("{prefix}.{e}.{part}")));
+            exact(put_all(file, path, t, (0..t.shape[0]).map(record))?)
         }
         Src::Q2Codes | Src::Q2Params => {
             let (codes, params) = hd.and_then(|h| h.q2.as_ref()).ok_or_else(|| FormatError::Invalid("Q2 screen without the LM head".into()))?;
@@ -246,6 +269,12 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
             notes.push(format!("embedding rows divided by their RMS (epsilon {}), as the model does after looking one up", dd.norm_eps));
         }
     }
+    if plan.dims.qwen4.is_some() {
+        notes.push("routed experts and n-gram table in the FP8 codes and with the scales of the source".into());
+        notes.push("norm weights stored as 1 + w; the source has w, but for the norm of the recurrent mixer's output, which is as it was".into());
+        notes.push("the rows of a gated residual's outer matrix by element, then stream; its rank filled up with zeros to a multiple of 32".into());
+        notes.push("q and k rows of each head, and the elements of their norms, permuted so that a whole head turns, a part of it by nothing".into());
+    }
     notes.extend(plan.left_out.iter().map(|l| l.to_string()));
     let per_tensor: Vec<_> = plan
         .tensors
@@ -284,7 +313,7 @@ fn section_flags(key: SecKey) -> u32 {
     match key {
         SecKey::Trunk | SecKey::Head => SECTION_HOT,
         SecKey::Mtp => SECTION_HOT | SECTION_OPTIONAL,
-        SecKey::Embed | SecKey::Experts(_) => 0,
+        SecKey::Embed | SecKey::Experts(_) | SecKey::Ngram => 0,
     }
 }
 

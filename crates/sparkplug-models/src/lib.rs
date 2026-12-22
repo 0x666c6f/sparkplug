@@ -27,6 +27,10 @@ pub fn model_from_store(store: &dyn WeightStore, router: &RouterConfig) -> Resul
     if store.arch_id().is_dense() {
         return Ok(dense::dense_from_store(store)?);
     }
+    if store.arch_id().is_qwen4() {
+        let why = "the engine has no program for Qwen4 MoE yet; `sparkplug_models::qwen4` is its CPU reference";
+        return Err(ArchError::Unsupported(format!("{}: {why}", store.arch_id().name())));
+    }
     Ok(arch_from_store(store, router)?)
 }
 

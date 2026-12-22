@@ -92,15 +92,19 @@ pub fn read_shortlist(path: &Path) -> Result<Vec<u32>, FormatError> {
 }
 
 /// The parameters `META_PARAMS` stores, and the dimensions read from them: a hybrid checkpoint's
-/// `params.json` verbatim; a dense checkpoint's canonical parameters, from its `params.json` or its
-/// Hugging Face `config.json` ([`dense`]).
+/// `params.json` verbatim; any other checkpoint's canonical parameters, from its `params.json` or its
+/// Hugging Face `config.json` ([`dense`], [`muse`], [`qwen4`]).
 fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
     let (params, layout) = match ckpt.layout {
         dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer => {
             let config = ckpt.file("config.json")?;
             let v = serde_json::from_slice(&config).unwrap_or_default();
             if qwen4::is_qwen4(&v) {
-                return Err(qwen4::refusal(ckpt));
+                let c = qwen4::convertible(ckpt)?;
+                let params = serde_json::to_vec_pretty(&c.to_canonical()).expect("serialisable");
+                // The canonical parameters do not say in how many parts the checkpoint has the table.
+                let dims = Dims { qwen4: Some(c), ..Dims::from_params(&params)? };
+                return Ok((params, dims));
             }
             if muse::is_muse(&v) {
                 let generation = ckpt.file("generation_config.json").ok();
@@ -127,10 +131,14 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
 }
 
 /// The recipe a checkpoint converts with when none is named: `int4` for a dense model (it has no
-/// routed experts), `w25-int4-mxfp8` for the hybrid.
+/// routed experts), `int4-fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid.
 pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
     let (_, dims) = read_params(&Checkpoint::open(checkpoint)?)?;
-    Ok(if dims.dense.is_some() { RecipeId::INT4 } else { RecipeId::W25_INT4_MXFP8 })
+    Ok(match (&dims.dense, &dims.qwen4) {
+        (Some(_), _) => RecipeId::INT4,
+        (_, Some(_)) => RecipeId::INT4_FP8,
+        _ => RecipeId::W25_INT4_MXFP8,
+    })
 }
 
 /// Inventory (§8.2 step 1) and plan (step 2). `dry` allows a missing W25 file and a
@@ -138,8 +146,9 @@ pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
 pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), FormatError> {
     let ckpt = Checkpoint::open(&opts.checkpoint)?;
     let (params, dims) = read_params(&ckpt)?;
-    if dims.dense.is_some() && opts.w25.is_some() {
-        return Err(FormatError::Inventory("--w25 holds routed experts; a dense checkpoint has none".into()));
+    if opts.w25.is_some() && !dims.is_hybrid() {
+        let why = if dims.qwen4.is_some() { "a Qwen4 MoE artifact has the checkpoint's own" } else { "a dense checkpoint has none" };
+        return Err(FormatError::Inventory(format!("--w25 holds routed experts; {why}")));
     }
     let (tokenizer_json, toktab) = tokenizer::read(&ckpt, &dims, &params)?;
     let shortlist = match &opts.shortlist {
@@ -159,7 +168,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         (None, None) => None,
     };
     let w25 = match (&opts.w25, opts.recipe) {
-        (Some(p), RecipeId::W25_INT4_MXFP8) if dims.dense.is_none() => {
+        (Some(p), RecipeId::W25_INT4_MXFP8) if dims.is_hybrid() => {
             let f = W25File::open(p)?;
             f.validate(&W25Expect {
                 num_experts: dims.experts as u32,
@@ -169,10 +178,10 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
             })?;
             Some(f)
         }
-        (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.dense.is_none() => {
+        (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.is_hybrid() => {
             return Err(FormatError::Inventory("recipe w25-int4-mxfp8 needs --w25 FILE".into()));
         }
-        (_, r) if r != RecipeId::W25_INT4_MXFP8 && r != RecipeId::MXFP4 && r != RecipeId::INT4 => {
+        (_, r) if ![RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4, RecipeId::INT4, RecipeId::INT4_FP8].contains(&r) => {
             return Err(FormatError::Unsupported(format!("recipe id {}", r.0)));
         }
         _ => None,
@@ -181,7 +190,11 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     if !opts.q2_screen {
         tensors.retain(|t| !matches!(t.src, Src::Q2Codes | Src::Q2Params));
     }
-    let left_out = dims.dense.as_ref().map(|dd| inventory::left_out(dd, &tensors, &ckpt)).transpose()?.flatten();
+    let left_out = match (&dims.dense, &dims.qwen4) {
+        (Some(dd), _) => inventory::left_out(dd, &tensors, &ckpt)?,
+        (_, Some(c)) => qwen4::left_out(c, qwen4::Form::Fp8, &ckpt)?,
+        _ => None,
+    };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
     let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };
     Ok((Inputs { ckpt, dims, params, tokenizer_json, toktab, w25, shortlist }, plan))

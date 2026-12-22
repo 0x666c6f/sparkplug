@@ -50,7 +50,7 @@ pub struct Plan {
 impl Plan {
     /// `meta` are the sizes of `params.json`, `tekken.json` and `META_TOKTAB`.
     pub fn layout(dims: Dims, recipe: RecipeId, mut tensors: Vec<Planned>, meta: [u64; 3]) -> Plan {
-        // Payload order of §3: TRUNK, HEAD, MTP, EMBED, then EXPERTS in block order.
+        // Payload order of §3: TRUNK, HEAD, MTP, EMBED, EXPERTS in block order, NGRAM.
         tensors.sort_by_key(|t| t.section);
         let mut keys: Vec<SecKey> = tensors.iter().map(|t| t.section).collect();
         keys.dedup();

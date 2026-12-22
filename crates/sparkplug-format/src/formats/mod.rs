@@ -1,4 +1,5 @@
 //! Tensor format transforms (WEIGHT_FORMAT.md §6): quantizers, tile packers, expert importers.
+pub mod fp8;
 pub mod int4;
 pub mod mxfp4;
 pub mod mxfp8;

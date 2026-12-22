@@ -5,18 +5,21 @@
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use sparkplug_core::layouts::ExpertGeom;
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 use sparkplug_core::RecipeId;
+use sparkplug_format::convert::qwen4::Form;
 use sparkplug_format::convert::safetensors::Checkpoint;
 use sparkplug_format::convert::stage;
 use sparkplug_format::fixture::parts::Parts;
-use sparkplug_format::fixture::{self, dense, muse};
+use sparkplug_format::fixture::{self, dense, muse, qwen4};
 use sparkplug_format::formats::w25::W25File;
 use sparkplug_format::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN};
 use sparkplug_format::tables::SectionKind;
 use sparkplug_format::{convert, verify, ConvertOptions, FormatError, TokTab, VerifyReport, VerifySources};
 
-/// The converted fixtures, by name: both recipes of the hybrid, the dense model and Muse-Glimmer's.
+/// The converted fixtures, by name: both recipes of the hybrid, the dense model, Muse-Glimmer's and
+/// Qwen4 MoE's.
 fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
     let read = |p: &PathBuf| std::fs::read(p).unwrap();
     let sub = |name: &str| {
@@ -29,6 +32,7 @@ fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
         ("mxfp4", read(&fixture::build_artifact(&sub("mxfp4"), 7, RecipeId::MXFP4).unwrap().1.output)),
         ("dense", read(&dense::build_artifact(&sub("dense"), 7, dense::Variant::HF).unwrap().1.output)),
         ("muse", read(&muse::build_artifact(&sub("muse"), 7, muse::Variant::default()).unwrap().1.output)),
+        ("qwen4", read(&qwen4::build_artifact(&sub("qwen4"), 7).unwrap().1.output)),
     ]
 }
 
@@ -61,7 +65,8 @@ fn verify_names_the_tensor_an_artifact_lacks() {
             assert!(m.contains(&format!("{name} is missing")), "{which} without {name}: {m}");
         }
         // All of the last block: the parameters say how many blocks there are.
-        let last: Vec<String> = parts.names().into_iter().filter(|n| n.starts_with(if which == "muse" { "blk.4." } else { "blk.1." })).collect();
+        let last = if ["muse", "qwen4"].contains(&which) { "blk.4." } else { "blk.1." };
+        let last: Vec<String> = parts.names().into_iter().filter(|n| n.starts_with(last)).collect();
         let m = refusal(dir.path(), &parts.without(&last.iter().map(String::as_str).collect::<Vec<_>>()));
         assert!(m.contains("is missing") && m.contains("more"), "{which}: {m}");
     }
@@ -208,13 +213,14 @@ fn overwrite(path: &Path, at: u64, bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Where element `i` of a checkpoint tensor is, and `v` as an element of its type. An MXFP4 scale
-/// has one value that is not a number, 0xFF.
+/// has one value that is not a number, 0xFF, and E4M3 one per sign.
 fn element(ck: &Checkpoint, name: &str, i: u64, v: f32) -> (PathBuf, u64, Vec<u8>) {
     let e = ck.entry(name).unwrap();
     let bytes = match e.dtype.as_str() {
         "BF16" => ((v.to_bits() >> 16) as u16).to_le_bytes().to_vec(),
         "F32" => v.to_le_bytes().to_vec(),
         "U8" => vec![0xFF],
+        "F8_E4M3" => vec![if v < 0.0 { 0xFF } else { 0x7F }],
         d => panic!("{name}: {d}"),
     };
     (ck.shards[e.shard].path.clone(), e.start + i * bytes.len() as u64, bytes)
@@ -236,7 +242,7 @@ fn listing(dir: &Path) -> Vec<String> {
 /// P2-14. A NaN or an infinity in any tensor the converter reads, in whatever format it is stored:
 /// the conversion stops, names the tensor and the element, and writes nothing. (INT4 has no code for
 /// a NaN: one in `output.weight` was stored as −0.2153, the error folds ignored it, `verify` passed.)
-fn refuses_non_finite_weights(which: &str, dir: &Path, path: PathBuf, recipe: RecipeId) {
+fn refuses_non_finite_weights(which: &str, dir: &Path, path: PathBuf, recipe: RecipeId, of: &dyn Fn(&str) -> bool) {
     let out = dir.join("out");
     std::fs::create_dir(&out).unwrap();
     let ck = Checkpoint::open(&path).unwrap();
@@ -244,8 +250,9 @@ fn refuses_non_finite_weights(which: &str, dir: &Path, path: PathBuf, recipe: Re
     names.sort();
     let mut refused = 0;
     for (j, name) in names.into_iter().enumerate() {
-        // Muse-Glimmer's vision tower is left out; every E2M1 code is a number.
-        if name.contains("vision") || (name.contains(".experts.") && name.ends_with(".weight")) {
+        // Vision towers are left out, every E2M1 code is a number, and so is every integer.
+        let e2m1 = ck.entry(name).unwrap().dtype == "U8" && name.ends_with(".weight");
+        if name.contains("vision") || name.contains(".visual.") || e2m1 || ck.entry(name).unwrap().dtype == "I64" || !of(name) {
             continue;
         }
         let last = ck.entry(name).unwrap().elems() - 1;
@@ -270,21 +277,31 @@ fn refuses_non_finite_weights(which: &str, dir: &Path, path: PathBuf, recipe: Re
 fn a_hybrid_weight_that_is_not_finite_is_refused_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let paths = fixture::write_checkpoint(dir.path(), 7).unwrap();
-    refuses_non_finite_weights("hybrid", dir.path(), paths.checkpoint, RecipeId::MXFP4);
+    refuses_non_finite_weights("hybrid", dir.path(), paths.checkpoint, RecipeId::MXFP4, &|_| true);
 }
 
 #[test]
 fn a_dense_weight_that_is_not_finite_is_refused_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let path = dense::write_checkpoint(dir.path(), 7, dense::Variant::NATIVE).unwrap();
-    refuses_non_finite_weights("dense", dir.path(), path, RecipeId::INT4);
+    refuses_non_finite_weights("dense", dir.path(), path, RecipeId::INT4, &|_| true);
 }
 
 #[test]
 fn a_muse_weight_that_is_not_finite_is_refused_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let path = muse::write_checkpoint(dir.path(), 7, muse::Variant::default()).unwrap();
-    refuses_non_finite_weights("muse", dir.path(), path, RecipeId::INT4);
+    refuses_non_finite_weights("muse", dir.path(), path, RecipeId::INT4, &|_| true);
+}
+
+/// FP8 codes and their scales go into the artifact as they are. Of the experts, all alike, two: the
+/// first of a block and the last of the draft layer.
+#[test]
+fn a_qwen4_weight_that_is_not_finite_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = qwen4::write_checkpoint(dir.path(), 7, Form::Fp8).unwrap();
+    let of = |name: &str| !name.contains(".experts.") || name.contains("layers.3.mlp.experts.0.") || name.contains("mtp.layers.0.mlp.experts.7.");
+    refuses_non_finite_weights("qwen4", dir.path(), path, RecipeId::INT4_FP8, &of);
 }
 
 /// The message says which element, as an index into the tensor's own shape.
@@ -347,6 +364,28 @@ fn verify_finds_a_raw_value_that_is_not_finite() {
         p.tensor(name).1[at..at + bytes.len()].copy_from_slice(bytes);
         let m = refusal(dir.path(), &p);
         assert!(m.contains(&format!("{name}{place}")), "{m}");
+    }
+    // The FP8 formats: a code has no infinity and one NaN, a scale has both.
+    let good = Parts::of(&std::fs::read(qwen4::build_artifact(dir.path(), 7).unwrap().1.output).unwrap()).unwrap();
+    let (planes, _) = ExpertGeom { n_mid: qwen4::HIDDEN, k_lat: qwen4::D }.fp8_sub_offsets();
+    let stride = good.clone().tensor("blk.2.moe.experts").0.stride_bytes as usize;
+    for (name, at, bytes, place) in [
+        ("blk.1.ngram.table", 16 * 700 + 3, vec![0x7F], "[700, 3] is NaN"),
+        ("blk.2.moe.experts", 5 * stride + 150 * qwen4::D + 9, vec![0xFF], "[5].W1[150, 9] is NaN"),
+        ("blk.2.moe.experts", 7 * stride + planes[1] as usize + 12, f32::INFINITY.to_le_bytes().to_vec(), "[7].S1[3] is inf"),
+        ("mtp.moe.experts", planes[2] as usize, vec![0x7F], "[0].W2[0, 0] is NaN"),
+    ] {
+        let mut p = good.clone();
+        p.tensor(name).1[at..at + bytes.len()].copy_from_slice(&bytes);
+        let m = refusal(dir.path(), &p);
+        assert!(m.contains(&format!("{name}{place}")), "{m}");
+    }
+    // The one scale of the table is in its descriptor, and the reader looks at it.
+    for scale in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+        let mut p = good.clone();
+        p.tensor("blk.1.ngram.table").0.aux = scale.to_bits() as u64;
+        let e = p.seal().map(|b| check(dir.path(), &b)).and_then(|r| r).map(|_| panic!("a scale of {scale}")).unwrap_err().to_string();
+        assert!(e.contains("blk.1.ngram.table") && e.contains("is not the scale of its codes"), "{e}");
     }
 }
 

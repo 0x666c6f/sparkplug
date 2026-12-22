@@ -24,11 +24,11 @@
 //!
 //! The vision tower and its projector are not converted ([`VISION`]): the artifact is a text model.
 use serde_json::{json, Value};
-use sparkplug_core::numerics::{f32_to_bf16, round_bf16};
 
 use super::dense::{arch_name, canonical, HF_INERT};
 use super::keys::{eos_ids, Keys};
 use super::rope::Rope;
+use crate::formats::raw::rounded_bf16;
 use crate::FormatError;
 
 /// Name prefixes of the vision tower, its adapter and its projection into the text model.
@@ -237,26 +237,16 @@ pub fn canonical_from_config(json: &[u8], generation: Option<&[u8]>) -> Result<V
     Ok(serde_json::to_vec_pretty(&p).expect("serialisable"))
 }
 
-/// The BF16 bytes of `values`, and the largest rounding error.
-fn bf16(values: impl Iterator<Item = f64>) -> (Vec<u8>, f32) {
-    let (mut out, mut err) = (Vec::new(), 0f64);
-    for v in values {
-        out.extend(f32_to_bf16(v as f32).to_le_bytes());
-        err = err.max((round_bf16(v as f32) as f64 - v).abs());
-    }
-    (out, err as f32)
-}
-
 /// Norm weights stored around zero, as the factors `1 + w` the model multiplies by. BF16 holds a
 /// factor to within 2⁻⁸ of itself, like every activation it multiplies.
 pub fn centered(w: &[f32]) -> (Vec<u8>, f32) {
-    bf16(w.iter().map(|&x| 1.0 + x as f64))
+    rounded_bf16(w.iter().map(|&x| 1.0 + x as f64))
 }
 
 /// Rows of `d` over their RMS: `x / √(mean(x²) + ε)`. The model normalises an embedding when it
 /// looks it up and rounds the result to BF16, so the table it comes from can hold the result.
 pub fn normed_rows(w: &[f32], d: usize, eps: f64) -> (Vec<u8>, f32) {
-    bf16(w.chunks(d).flat_map(|row| {
+    rounded_bf16(w.chunks(d).flat_map(|row| {
         let ms = row.iter().map(|&x| x as f64 * x as f64).sum::<f64>() / d as f64;
         let r = (ms + eps).sqrt().recip();
         row.iter().map(move |&x| x as f64 * r)

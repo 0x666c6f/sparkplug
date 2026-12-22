@@ -26,7 +26,7 @@ mod ngram;
 mod residual;
 mod sparse;
 
-pub use config::{AttentionDims, Config, DeltaNetDims, Gate, IndexDims, MixerKind, MoeDims, NgramDims, ARCH};
+pub use config::{AttentionDims, Config, DeltaNetDims, Gate, IndexDims, MixerKind, MoeDims, NgramDims};
 pub use delta::{DeltaState, GatedDeltaNet};
 pub use draft::DraftLayer;
 pub use moe::{Expert, Moe};
