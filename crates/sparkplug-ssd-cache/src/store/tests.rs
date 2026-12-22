@@ -335,6 +335,42 @@ fn evicting_a_restore_point_keeps_the_strips_another_one_needs() {
     assert_eq!(audit(&cache).unwrap(), 6 + 1 + 4 + 1);
 }
 
+/// An open transaction pins the node it hangs from, so evicting the conversation beside it leaves
+/// that node alone although nothing else leads through it. A replay knows no pins: it must not
+/// prune the node, or everything committed below it is gone after a restart.
+#[test]
+fn a_conversation_committed_below_a_document_its_neighbour_left_survives_a_restart() {
+    let rig = Rig::new();
+    let mut config = cfg(60_000);
+    // The eviction stays in the manifest as history instead of being compacted into a snapshot.
+    config.manifest_slack_bytes = 1 << 20;
+    let (cache, _) = rig.open(config.clone());
+    // `a` is a document of two strips and a conversation of six about it; `b` another about the same.
+    let a = path(1, 8);
+    let mut b = a[..2 * STRIDE as usize].to_vec();
+    b.extend(path(2, 4));
+    assert_eq!(spill(&cache, &a, &[64]), 1);
+    // Room for `b` means `a` goes, but the document is what the transaction of `b` hangs from.
+    let first_turn = &b[..4 * STRIDE as usize + 1];
+    assert_eq!(spill(&cache, first_turn, &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.evicted_strips, s.txns_committed), (1, 6, 2));
+    // The next turn of `b` hangs from its first.
+    assert_eq!(spill(&cache, &b, &[48]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.txns_committed, s.manifest_rewrites), (1, 3, 0));
+    assert_eq!((s.live_strips, s.live_checkpoints), (6, 2));
+    assert_eq!(restored(&cache, &b), Some(48));
+    drop(cache);
+
+    let (cache, report) = rig.open(config);
+    assert_eq!((report.strips, report.checkpoints, report.dropped_records, report.orphan_segments), (6, 2, 0, 0));
+    assert_eq!(restored(&cache, &b), Some(48));
+    assert_eq!(restored(&cache, first_turn), Some(32));
+    assert_eq!(restored(&cache, &a), None);
+    assert_eq!(audit(&cache).unwrap(), 8);
+}
+
 #[test]
 fn a_restore_point_in_use_is_never_evicted() {
     let rig = Rig::new();
