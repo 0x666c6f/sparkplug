@@ -68,6 +68,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--max-context N` | `131072` | tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64 |
 | `--mtp-k 0\|1\|2` | `2` | default K |
 | `--max-concurrency N` | `8` | requests decoded at once, 1 ≤ N ≤ 16 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised); 1 = the B = 1 fast path only |
+| `--step-batch N` | `8` | the most decoding slots one step program advances together, 1 ≤ N ≤ 8; 1 = a program per slot, one after the other. The tokens are the same either way. Also on `run` and `bench` |
+| `--mtp-full-batch N` | `3` | the most slots of a step program that makes `--mtp-k` drafts for each, 0 ≤ N ≤ 8; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are the same either way. Also on `run` and `bench` |
 | `--slots N` | `--max-concurrency` | slots in the prefix cache, including the ones active requests hold; active requests ≤ min(max-concurrency, slots) |
 | `--checkpoint-budget SIZE` | `4GiB` | bytes for GDP checkpoints |
 | `--anchor-interval N` | `4096` | tokens between anchors; multiple of 64; 0 disables anchors |
@@ -608,7 +610,7 @@ throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
 | Served names | `spark`, `nemochonk-nano` | `--served-model-name spark nemochonk-nano` |
 | Port | 18001 | `--port 18001` |
 | Context | `MAX_MODEL_LEN=524288` | `--max-context 524288` (default 131,072) |
-| Concurrency | `MAX_NUM_SEQS=16` | up to 8 active (`--max-concurrency`, max 16) + FIFO of 8; MTP only at B ≤ 2 |
+| Concurrency | `MAX_NUM_SEQS=16` | up to 8 active (`--max-concurrency`, max 16) + FIFO of 8; K = 2 for up to 3 decoding slots, K = 1 for more |
 | K | 2 | 2 |
 | Reasoning field | `reasoning` | `reasoning` (`--reasoning-field`) |
 | Tool calls | Mistral parser, auto tool choice | §6.5 |

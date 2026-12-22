@@ -553,7 +553,7 @@ typedef struct SpkSlotView {                /* one per slot, rewritten by the ho
 typedef struct SpkBatchView {               /* 256 bytes; one per captured batch size B ∈ {1, 2, 4, 8} */
   uint32_t batch_size;          /*   0  B, 1..SPK_MAX_BATCH (16) */
   uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8 */
-  uint32_t k_drafts;            /*   8  K of every slot this step; 0 when B > SPK_MTP_MAX_BATCH (2) */
+  uint32_t k_drafts;            /*   8  K of every slot this step; at most 1 when B > SPK_FULL_K_ENTRIES (3) */
   uint32_t flags;               /*  12 */
   uint32_t slot_ids[16];        /*  16  slot of batch entry i; padding entries repeat entry 0 */
   SpkStepCtl* ctls;             /*  80  SpkStepCtl[SPK_MAX_BATCH] */
@@ -724,10 +724,10 @@ There is one physical pool; the design decides *who owns which pages*, not where
 | GDP checkpoints | 28,409,856 B each | budget 4 GiB → 151 checkpoints `[ESTIMATE: 2³² ÷ 28,409,856]` | pool of fixed-size records |
 | State rings | per slot: 4 entries × 28,409,856 B | 113,639,424 B per slot; 909,115,392 B for 8 | once |
 | Prefill scratch | W25 936.6 MB + GDP records 556.8 MB + activations | ≈ 2.5 GB `[ESTIMATE: sum of the buffers listed in CUDA_KERNELS.md K07, K10 plus [8192 × 18432] BF16 302 MB, wide residual 151 MB, dense hidden 201 MB, selection lists 67 MB and smaller ones]` | once |
-| Decode scratch, control | activations for ≤ 16 rows (B ≤ 2 × 3 rows with MTP, B ≤ 16 × 1 row without), logits ≤ 16 × 262,144 × 4 B, 16 control blocks, 4 batch views | < 40 MB | once |
+| Decode scratch, control | for ≤ 24 rows (a program of ≤ 8 entries × ≤ 3 rows): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
 | Staging | pinned host buffer (§5.3) | 16,777,216 B | once |
 
-Total ≈ 29.6 GiB of weights + ≈ 13.0 GiB of state and scratch `[ESTIMATE: 5.80 + 4.00 + 0.85 + 2.33 + 0.04 + 0.02 GiB]`, against 51.1 GiB of GPU memory
+Total ≈ 29.6 GiB of weights + ≈ 13.1 GiB of state and scratch `[ESTIMATE: 5.80 + 4.00 + 0.85 + 2.33 + 0.07 + 0.02 GiB]`, against 51.1 GiB of GPU memory
 held by the baseline's engine process `[STUDY §4.1]`. At the 524,288-token maximum a slot's arena is
 3,114,270,720 B (2.90 GiB) `[TOOL]`, so a long-context deployment lowers `--slots` (four 524,288-token
 slots are 11.6 GiB of arenas); `--max-concurrency` is then capped by the slot count.
@@ -807,18 +807,20 @@ flushing error responses; there is no in-process recovery from a CUDA fault.
 The FIFO is bounded (`queue_capacity`, default 8, counting *waiting* requests). `submit` on a full queue
 returns `Rejected::QueueFull` (HTTP 429 with `Retry-After`). Up to `max_concurrency` (default 8, 1..16)
 requests are active at once, each on its own leased slot. There is no priority and no pre-emption; the
-only fairness rule is the tick: every active request advances by exactly one unit per tick (a prefill pass
-of ≤ 8,192 rows or one decode step), so a long prefill delays other requests' next token by at most one
-pass. A client that disconnects while queued is removed; one that disconnects while active is cancelled
+only fairness rule is the tick: one prefill pass (≤ 8,192 rows, of the prompt that has had the fewest),
+then one decode step of every decoding slot, so prefills delay the other requests' next token by at most
+one pass, however many prompts wait. A client that disconnects while queued is removed; one that disconnects while active is cancelled
 at the next tick and its slot released.
 
-| Active decoding requests B | Graph | MTP K | Note |
+| Decoding requests B | Graph | Drafts a slot | Note |
 |---:|---|---:|---|
 | 1 | B = 1 full-step graph | 2 | the fast path; identical to the single-user engine |
-| 2 | B = 2 | 2 | 6 rows |
-| 3–4 | B = 4 (padded) | 0 | oMLX finding: MTP stops paying above B = 2 |
-| 5–8 | B = 8 (padded) | 0 | |
-| 9–16 | B = 8 + B = remainder, two launches | 0 | |
+| 2–3 | one of B entries | 2 | 6 or 9 rows |
+| 4–8 | one of B entries | 1 | 8 to 16 rows; the second draft stops paying at 4 (ADR-003) |
+| 9–16 | one of 8 entries, one of the rest | 1, or 2 for a rest of up to 3 | two programs, one after the other |
+
+Slots share a program when they need the same one: host or graph sampler, screened or full head, with
+the drafter or without, and room for a window (`StepClass`).
 
 ---
 
@@ -996,15 +998,19 @@ asked to on purpose: the shadow backend (it compares after every launch), the pr
 capture that fails for any other reason degrades that shape the same way; there is no fatal start-up
 capture and no `--allow-eager`. `EngineStats::step_graphs`, `graph_capture_us` and `graph_programs` count
 the graphs captured, the time their captures took and the step programs that were replays; `bench --suite
-decode` prints them. The per-draft-length continuation graphs and the batched graphs below
-are the scaffold of `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)) and
-are not what the engine runs yet.
+decode` prints them.
 
-**Per-batch-size graphs.** Graphs are captured for B = 1, 2, 4, 8 only; a batch of B′ live requests runs
-the smallest captured size ≥ B′ with padding entries that repeat entry 0 and whose outputs are discarded,
-and B′ > 8 runs as two launches. The slot ids are data in the batch view, so one graph serves any set of
-slots. MTP runs only at B ≤ 2 (K = 2); above that K = 0, because at B > 2 the verify rows cost more than
-the accepted drafts return (the oMLX finding, ADR-003).
+**Per-batch-size graphs.** `StepShape::entries` is part of the shape, so every number of decoding slots
+from 1 to 8 that share a program has its own graphs, captured like the others the first time they run. A
+program of B entries is one launch list over B windows, not B lists: each kernel streams its weights
+once for all rows ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). There are no padding entries, and more than
+`--step-batch` (8) decoding slots run as two programs. The control blocks and slot records are data in
+control memory, so one graph serves any set of slots. Programs of up to three entries draft at K = 2,
+larger ones at K = 1 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md) has the measurements).
+
+**The scaffold of `step_graph`.** The next paragraph and the graph sizes 1, 2, 4 and 8 with padding entries
+describe `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)), a table of graphs
+that needs no host write between steps. The engine does not run it.
 
 **MTP verification per draft length.** The drafter's proposed length L ≤ K varies per step (a draft is cut
 when its probability falls under the threshold). Instead of always verifying K rows, one verification

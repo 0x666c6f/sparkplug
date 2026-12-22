@@ -34,8 +34,8 @@
 //! * A batch runs the smallest captured size that holds it. Padding entries repeat the first
 //!   entry of the window and are marked (`SPK_CTL_IN_PADDING`); their results are dropped.
 //!   More than eight slots are two launches, and `spk_sg_end` moves the window between them.
-//! * B = 2 keeps MTP (K = 2) and verifies the longer of the two drafts, the shorter padded with a
-//!   guess; B ≥ 3 runs K = 0.
+//! * A batch verifies the longest of its drafts, the shorter ones padded with a guess. Up to three
+//!   slots draft at K = 2, more at K = 1.
 //! * A shape whose capture fails runs as the same launch list, eagerly; for the default graph that
 //!   is an error unless the policy allows it.
 pub mod control;
