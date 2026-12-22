@@ -320,6 +320,7 @@ async fn half_a_request_does_not_hold_a_server_that_stops() {
         format!("{head}Transfer-Encoding: chunked\r\n\r\n8\r\n{{\"mod"),
         whole.into(),
         format!("{whole}{head}"),
+        format!("{whole}{head}Content-Length: 100\r\n\r\n{{\"model\""),
     ];
     let stops = |sent: String, client_timeout| async move {
         let rig = scripted(ServerConfig { client_timeout, ..server_config() });
@@ -392,6 +393,10 @@ async fn a_client_that_stops_in_the_middle_of_a_request_is_given_up() {
             assert_eq!(error_code(&serde_json::from_str(body).unwrap()), "request_timeout");
         }
     }
+    // The same of the second request of a pipeline, all of which came with the first.
+    let whole = format!("{}Content-Length: 2\r\n\r\n{{}}", head("/tokenize"));
+    let answer = given_up(whole + &head(CHAT) + "Content-Length: 100\r\n\r\n{\"model\"").await;
+    assert!(answer.starts_with("HTTP/1.1 400 ") && answer.contains("HTTP/1.1 408 "), "{answer}");
     assert_eq!(rig.state.metrics().outcome(Outcome::Rejected), 0, "none of these was a request");
     let _ = stop.send(());
     server.await.unwrap().unwrap();

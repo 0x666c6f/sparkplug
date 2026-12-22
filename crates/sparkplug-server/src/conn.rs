@@ -82,6 +82,12 @@ impl Shared {
 pub(crate) struct Conn(Arc<Shared>);
 
 impl Conn {
+    /// The rest of the request is waited for. Of one whose beginning came along with the request before it,
+    /// [`Io`] cannot tell.
+    pub fn arriving(&self) {
+        self.0.arriving.store(true, Ordering::SeqCst);
+    }
+
     /// Nothing more of the request is expected: all of it has arrived, or it is answered without the rest.
     /// Until then the client may not be silent for longer than [`ServerConfig::client_timeout`].
     pub fn arrived(&self) {

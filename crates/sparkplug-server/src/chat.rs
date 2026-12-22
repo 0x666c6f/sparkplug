@@ -959,6 +959,9 @@ impl FromRequest<AppState> for Received {
         if req.body().size_hint().lower() > most as u64 {
             return Err(ApiError::request_too_large(most));
         }
+        if let Some(conn) = &conn {
+            conn.arriving();
+        }
         let body = Bytes::from_request(req, s).await.map_err(|e| match e.status() {
             StatusCode::PAYLOAD_TOO_LARGE => ApiError::request_too_large(most),
             _ if conn.as_ref().is_some_and(Conn::late) => ApiError::request_timeout(),
