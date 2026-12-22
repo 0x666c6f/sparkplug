@@ -125,11 +125,15 @@ impl Fifo {
         g.items.drain(..).collect()
     }
 
-    /// The requests that wait and the active ones, at one moment.
+    /// The requests that wait for another one to end, and the active ones, at one moment. One that a
+    /// free slot is there for is active, though the engine has yet to take it: so no more than
+    /// `capacity` ever wait, and no more than `slots` are active.
     pub fn depth(&self) -> (usize, usize) {
         // Cancelled entries stay queued until the engine pops and finishes them (I2).
         let g = locked(&self.inner);
-        (g.items.iter().filter(|x| !x.cancelled()).count(), g.active)
+        let live = g.items.iter().filter(|x| !x.cancelled()).count();
+        let taken_next = live.min(self.slots.saturating_sub(g.active));
+        (live - taken_next, g.active + taken_next)
     }
 }
 
@@ -157,14 +161,14 @@ mod tests {
         for id in 1..=5 {
             assert_eq!(push(id), Ok(0), "request {id}");
         }
-        assert_eq!((push(6), f.depth()), (Err(Rejected::QueueFull), (5, 0)));
+        assert_eq!((push(6), f.depth()), (Err(Rejected::QueueFull), (3, 2)));
         // Taking a request moves it from the queue to a slot; it makes no room for another.
         let taken = |n| matches!(n, Some(Next::Request(_)));
         assert!(taken(f.try_pop()) && matches!(f.pop(), Next::Request(q) if q.id == RequestId(2)));
         assert_eq!((push(7), f.depth()), (Err(Rejected::QueueFull), (3, 2)));
         // An active request that ends does.
         f.give_back();
-        assert_eq!((push(8), push(9), f.depth()), (Ok(0), Err(Rejected::QueueFull), (4, 1)));
+        assert_eq!((f.depth(), push(8), push(9), f.depth()), ((2, 2), Ok(0), Err(Rejected::QueueFull), (3, 2)));
     }
 
     #[test]
@@ -172,10 +176,11 @@ mod tests {
         let f = Fifo::new(1, 1);
         let ((a, gone, _a), (b, _, closed), (c, _, _c)) = (request(1), request(2), request(3));
         assert!(f.push(a, |_| ()).is_ok() && f.push(b, |_| ()).is_ok());
+        assert_eq!(f.depth(), (1, 1));
         gone.store(true, Ordering::SeqCst);
-        assert_eq!(f.depth(), (1, 0));
+        assert_eq!(f.depth(), (0, 1));
         assert!(matches!(f.pop(), Next::Cancelled(q) if q.id == RequestId(1)));
-        assert_eq!(f.depth(), (1, 0));
+        assert_eq!(f.depth(), (0, 1));
         // A closed stream is a client that left as well; the next to come takes its place in the queue.
         drop(closed);
         assert!(f.push(c, |_| ()).is_ok_and(|purged| purged.len() == 1 && purged[0].id == RequestId(2)));

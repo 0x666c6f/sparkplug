@@ -315,7 +315,8 @@ fn s5_a_cancelled_request_leaves_without_a_prefill_turn() {
 }
 
 /// S-6 (P1-5): requests that arrive together are taken as long as the free slots and the queue hold
-/// them, however long the engine is busy with the first one; only one more is refused.
+/// them, however long the engine is busy with the first one; only one more is refused. The counters
+/// never show more active ones than slots, nor more waiting ones than the queue holds.
 #[test]
 fn s6_a_burst_fills_the_slots_and_the_queue_before_anyone_is_refused() {
     const CAPACITY: usize = 8;
@@ -335,10 +336,12 @@ fn s6_a_burst_fills_the_slots_and_the_queue_before_anyone_is_refused() {
         r.gate.wait_paused();
         for i in 1..at_once + CAPACITY {
             gs.push(r.engine.submit(q.clone()).unwrap_or_else(|e| panic!("request {i} of a burst on {at_once} slots: {e}")));
+            let st = r.engine.stats();
+            assert_eq!((st.active as usize, st.queued as usize), ((i + 1).min(at_once), (i + 1).saturating_sub(at_once)));
         }
         assert!(matches!(r.engine.submit(q.clone()), Err(Rejected::QueueFull)));
         let st = r.engine.stats();
-        assert_eq!((st.active, st.queued as usize, st.rejected_queue_full), (1, at_once + CAPACITY - 1, 1));
+        assert_eq!((st.active as usize, st.queued as usize, st.rejected_queue_full), (at_once, CAPACITY, 1));
         on.store(false, Ordering::SeqCst);
         r.gate.release();
         for g in gs {
