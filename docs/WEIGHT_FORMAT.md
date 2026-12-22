@@ -767,7 +767,7 @@ changes in this section:
 ### 8.2 Pipeline
 
 ```
- inventory ──► plan ──► transform + write ──► seal ──► verify
+ inventory ──► plan ──► transform + write ──► seal ──► verify ──► publish
 ```
 
 1. **Inventory.** Parse SafeTensors headers (8-byte length + JSON) of every shard; parse `params.json`;
@@ -791,13 +791,16 @@ changes in this section:
    - Draft head: select rows, quantize, pack (§6.8).
    - `META_TOKTAB`: parse `tekken.json`, build §5.3.
    Each worker computes the tensor's CRC32C; a per-section BLAKE3 is computed over the written bytes.
-4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`, then `rename` to the
-   final name. A crash at any point leaves no file with a valid header and footer.
+4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`. A crash before that
+   leaves no file with a valid header and footer.
 5. **Verify** (`--verify`, on by default after a conversion; also `sparkplug convert --verify FILE.splug`
    on an existing artifact): re-read the whole file, check every CRC32C and BLAKE3, check zero padding,
    check `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights
    per tensor back to floating point to compare against the source within the format's bound (exact for
    `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
+6. **Publish.** `rename` to the final name, then `fsync` the directory. Steps 3–5 work on
+   `<output>.tmp.<pid>`, so an artifact that `--force` replaces is untouched until the new one has
+   verified, and a conversion that fails deletes its temporary file. Only a killed one leaves it behind.
 
 The converter needs **no GPU**. It is the first deliverable (M0) precisely because it can be built and
 verified while the GPU of Spark A is in use.

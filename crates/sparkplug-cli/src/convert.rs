@@ -1,7 +1,8 @@
 //! `sparkplug convert` (API_AND_CLI.md §5, WEIGHT_FORMAT.md §8).
 use sparkplug_core::ids::RecipeId;
 use sparkplug_format::convert::inspect::{inspect_json, inspect_text};
-use sparkplug_format::{convert, dry_run, verify, ConvertOptions, FormatError, VerifySources};
+use sparkplug_format::convert::{stage, staged::Staged};
+use sparkplug_format::{dry_run, verify, ConvertOptions, FormatError, VerifyReport, VerifySources};
 
 use crate::cli::ConvertArgs;
 use crate::fail::{Fail, Result, GATE_FAILED, IO, OK};
@@ -56,14 +57,69 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         }
         return Ok(OK);
     }
-    // The verification pass runs separately so that its failure maps to exit code 8.
-    o.verify = false;
-    let r = convert(&o)?;
+    let (staged, r) = stage(&o)?;
+    let verified = finish(staged, (!a.no_verify).then_some(&sources))?;
     println!("wrote {} ({} bytes, {} tensors, {} lossless)", r.output.display(), r.file_bytes, r.tensors, r.lossless_tensors);
     println!("payload_blake3 {}", sparkplug_format::checksum::hex(&r.payload_blake3));
-    if !a.no_verify {
-        let v = verify(&out, Some(&sources)).map_err(verification)?;
+    if let Some(v) = verified {
         println!("verified: {} tensors, {} sections, {} tensors re-derived from sources", v.tensors, v.sections, v.sampled_tensors);
     }
     Ok(OK)
+}
+
+/// Verifies a sealed conversion against `sources` (`None`: `--no-verify`) and gives it its final
+/// name. A failure exits with 8 rather than a conversion's code, and the output is as it was.
+fn finish(staged: Staged, sources: Option<&VerifySources>) -> Result<Option<VerifyReport>> {
+    let report = match sources {
+        Some(s) => Some(verify(staged.path(), Some(s)).map_err(verification).map_err(|f| Fail::new(f.code, format!("{}; nothing was written", f.message)))?),
+        None => None,
+    };
+    staged.publish()?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkplug_format::fixture;
+    use std::os::unix::fs::FileExt;
+
+    /// A conversion that does not verify exits with 8 and changes nothing: not the artifact it was
+    /// to replace (`--force`), and no temporary file is left.
+    #[test]
+    fn a_conversion_that_fails_verification_exits_8_and_keeps_the_old_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, built) = fixture::build_artifact(dir.path(), 7, RecipeId::MXFP4).unwrap();
+        let old = std::fs::read(&built.output).unwrap();
+        let mut o = ConvertOptions::new(&paths.checkpoint, &built.output);
+        o.recipe = RecipeId::MXFP4;
+        o.force = true;
+        let sources = VerifySources { checkpoint: Some(paths.checkpoint.clone()), w25: None };
+        let names = || std::fs::read_dir(dir.path()).unwrap().count();
+        let before = names();
+
+        let (staged, r) = stage(&o).unwrap();
+        assert_eq!(names(), before + 1, "the new artifact has a temporary name");
+        // One bit of the payload flips on its way to the disk.
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(staged.path()).unwrap();
+        let (at, mut byte) = (r.file_bytes / 2, [0u8]);
+        file.read_exact_at(&mut byte, at).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+        let e = finish(staged, Some(&sources)).unwrap_err();
+        assert_eq!(e.code, GATE_FAILED, "{}", e.message);
+        assert!(e.message.contains("verification failed") && e.message.contains("nothing was written"), "{}", e.message);
+        assert_eq!(std::fs::read(&built.output).unwrap(), old);
+        assert_eq!(names(), before);
+
+        // The same conversion, undamaged.
+        let (staged, _) = stage(&o).unwrap();
+        let v = finish(staged, Some(&sources)).unwrap().expect("verified");
+        assert!(v.sampled_tensors > 20);
+        assert_ne!(std::fs::read(&built.output).unwrap(), old, "without a shortlist the artifact differs");
+        assert_eq!(names(), before);
+        // `--no-verify` publishes what was sealed.
+        let (staged, _) = stage(&o).unwrap();
+        assert!(finish(staged, None).unwrap().is_none());
+        verify(&built.output, Some(&sources)).unwrap();
+    }
 }

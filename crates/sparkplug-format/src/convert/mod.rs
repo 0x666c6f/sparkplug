@@ -1,8 +1,10 @@
-//! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify.
+//! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify
+//! → publish.
 pub mod inspect;
 pub mod inventory;
 pub mod plan;
 pub mod safetensors;
+pub mod staged;
 pub mod verify;
 pub mod write;
 
@@ -13,7 +15,7 @@ use sparkplug_core::{ArchId, RecipeId};
 pub use inventory::{Dims, Planned, SecKey, Src};
 pub use plan::Plan;
 pub use verify::{verify, VerifyReport, VerifySources};
-pub use write::{convert, ConvertReport};
+pub use write::{convert, stage, ConvertReport};
 
 use crate::formats::raw::check_shortlist;
 use crate::formats::w25::{W25Expect, W25File};

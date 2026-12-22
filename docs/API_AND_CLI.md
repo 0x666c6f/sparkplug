@@ -224,7 +224,8 @@ sparkplug convert --verify  FILE.splug
 sparkplug convert --inspect FILE.splug [--json]
 ```
 
-Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
+Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only. The output is written under a temporary
+name beside `OUT.splug` and renamed once it has verified: a conversion that fails changes nothing.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -236,9 +237,9 @@ Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
 | `--reproducible` | off | deterministic `uuid` and zero timestamp |
-| `--no-verify` | off | skip the verification pass after writing |
+| `--no-verify` | off | skip the verification pass: the output gets its name unverified |
 | `--no-q2-screen` | off | omit the Q2 screen (the engine then always uses the full head) |
-| `--force` | off | overwrite an existing output |
+| `--force` | off | replace an existing output, once the new one has verified |
 | `--verify FILE.splug` | | verify an existing artifact (all checksums, padding, tokenizer table, sampled dequantisation where sources are given); exit 0 or 8 |
 | `--inspect FILE.splug` | | print header, sections, tensors, provenance |
 

@@ -1,6 +1,6 @@
 //! Transform + write (§8.2 step 3) and seal (step 4). Workers `pwrite` each tensor at its planned
 //! offset into a sparse temporary file; the header is written last, after the footer and `fsync`.
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,7 @@ use sparkplug_core::ArchId;
 
 use super::inventory::{Planned, SecKey, Src};
 use super::plan::Plan;
+use super::staged::Staged;
 use super::verify::{verify, VerifyReport, VerifySources};
 use super::{prepare, ConvertOptions, Inputs};
 use crate::checksum::{blake3, crc32c, crc32c_append, hex};
@@ -233,28 +234,33 @@ fn section_flags(key: SecKey) -> u32 {
     }
 }
 
-fn tmp_path(out: &Path) -> PathBuf {
-    let mut s = out.as_os_str().to_owned();
-    s.push(format!(".tmp.{}", std::process::id()));
-    PathBuf::from(s)
+/// Converts a checkpoint into a `.splug` artifact (§8.2) and verifies it, unless disabled, before it
+/// gets its final name: a conversion that fails anywhere leaves `opts.output` as it was.
+pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
+    let (staged, mut report) = stage(opts)?;
+    if opts.verify {
+        let src = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
+        report.verify = Some(verify(staged.path(), Some(&src))?);
+    }
+    staged.publish()?;
+    Ok(report)
 }
 
-/// Converts a checkpoint into a `.splug` artifact (§8.2), then verifies it unless disabled.
-pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
+/// The conversion up to the seal (§8.2 steps 1–4): the artifact is complete at [`Staged::path`]
+/// and waits for [`Staged::publish`]. The caller verifies in between; `opts.verify` is not read.
+pub fn stage(opts: &ConvertOptions) -> Result<(Staged, ConvertReport), FormatError> {
     if opts.output.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(FormatError::Invalid(format!("output {} must end in .splug", opts.output.display())));
     }
-    if opts.output.exists() && !opts.force {
-        return Err(FormatError::Io(format!("{} exists (use --force to overwrite)", opts.output.display())));
-    }
+    Staged::check_free(&opts.output, opts.force)?;
     let (inp, plan) = prepare(opts, false)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.threads.unwrap_or(0))
         .thread_name(|i| format!("convert-{i}"))
         .build()
         .map_err(|e| FormatError::Io(e.to_string()))?;
-    let tmp = tmp_path(&opts.output);
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp).map_err(io(&tmp))?;
+    let (staged, file) = Staged::create(&opts.output, opts.force)?;
+    let tmp = staged.path().to_path_buf();
     // Sparse preallocation: every byte not written is a zero (padding is zero by construction).
     file.set_len(plan.file_bytes).map_err(io(&tmp))?;
 
@@ -274,29 +280,20 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
     let written: Vec<Written> = pool.install(|| plan.tensors.par_iter().map(|t| write_tensor(t, &inp, hd.as_ref(), &file, &tmp)).collect::<Result<_, _>>())?;
     drop(hd);
     if opts.crash_before_seal {
+        // A process that dies runs no destructor: the temporary file stays.
+        std::mem::forget(staged);
         return Err(FormatError::Io(format!("simulated crash before seal; {} left unsealed", tmp.display())));
     }
     let payload_blake3 = seal(opts, &inp, &plan, &written, &file, &tmp)?;
-    std::fs::rename(&tmp, &opts.output).map_err(io(&opts.output))?;
-    if let Some(dir) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    let verify = if opts.verify {
-        let src = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
-        Some(verify(&opts.output, Some(&src))?)
-    } else {
-        None
-    };
-    Ok(ConvertReport {
+    let report = ConvertReport {
         output: opts.output.clone(),
         file_bytes: plan.file_bytes,
         tensors: plan.tensors.len(),
         lossless_tensors: written.iter().filter(|w| w.lossless).count(),
         payload_blake3,
-        verify,
-    })
+        verify: None,
+    };
+    Ok((staged, report))
 }
 
 fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], file: &File, path: &Path) -> Result<[u8; 32], FormatError> {
