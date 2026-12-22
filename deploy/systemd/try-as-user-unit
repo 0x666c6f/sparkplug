@@ -9,8 +9,8 @@ under a name of its own. Left out is what only the system's manager can do: User
 
 The cases: a start is over when the server is ready; a wrong answer, a fault and a kill bring it back; a fault that
 stays and a mistake in the configuration do not; a stop drains; a restart costs no conversation. They take about two
-minutes. The exit code is 0 if
-systemd did what the unit is written for, 1 if not, and 2 if there is no user manager to ask.
+minutes. The exit code is 0 if systemd did what the unit is written for, 1 if not, and 2 if there is no user manager
+to ask.
 
 The artifact is copied, and the copy is damaged. A tiny one:
     cargo run --release -p sparkplug-format --example loadprobe -- make TINY.splug --index-mib 1 --sections 0

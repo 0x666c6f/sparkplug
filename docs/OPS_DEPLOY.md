@@ -194,6 +194,40 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 target/release/prod-bench needle --url http://127.0.0.1:8000 --gate   # three 32K prompts, gate G-A2
 ```
 
+**After the first installation**, before anybody depends on the service, try what it does when something goes wrong.
+A user's manager has done all of this (§6). The system's has not, and only that one knows `User=`, the sandbox and the
+directories. As root, with the known answers of §3 in place:
+
+```sh
+systemd-analyze verify /etc/systemd/system/sparkplug.service          # says nothing about this unit
+systemctl show sparkplug -p User -p LimitMEMLOCK -p TimeoutStopUSec -p Restart -p NRestarts
+                                                                      # sparkplug, infinity, 1min 15s, on-failure, 0
+curl -s -X POST http://127.0.0.1:8000/selfcheck                       # "status":"passed"
+
+# A crash: systemd starts it again.
+systemctl kill -s KILL sparkplug
+until curl -sf -o /dev/null http://127.0.0.1:8000/healthz; do sleep 1; done
+systemctl show sparkplug -p NRestarts                                 # 1
+
+# A wrong answer: three servers end with 9, then the unit stays down.
+cd /var/lib/sparkplug && cp -p nemochonk-nano.selfcheck.json right.json
+python3 -c 'import json, sys; f = open(sys.argv[1], "r+"); known = json.load(f); known["prompts"][0]["tokens"][0] ^= 1
+f.seek(0); json.dump(known, f); f.truncate()' nemochonk-nano.selfcheck.json
+systemctl reset-failed sparkplug                                      # systemd counts the starts so far as well
+systemctl restart sparkplug                                           # fails
+until systemctl is-failed -q sparkplug; do sleep 1; done
+systemctl show sparkplug -p NRestarts -p ExecMainStatus               # 3, 9
+journalctl -u sparkplug -o cat | grep 'is wrong'                      # names the prompt and the token
+mv right.json nemochonk-nano.selfcheck.json
+systemctl reset-failed sparkplug
+systemctl start sparkplug
+
+# A stop: it drains, saves the conversations and ends with 0.
+systemctl stop sparkplug
+systemctl show sparkplug -p Result -p ExecMainStatus                  # success, 0
+systemctl start sparkplug
+```
+
 To watch it, [deploy/observability](../deploy/observability/README.md) has a Prometheus scrape job, alert
 rules and a Grafana dashboard. `SPARKPLUG_OTLP_ENDPOINT` sends a trace of each request to an OpenTelemetry
 collector.
