@@ -1207,27 +1207,13 @@ in `sparkplug-cuda/tests` (`gdp.rs`, `dsa.rs`, `sample.rs`).
 - `TreeSink::committing_only` for MTP drafts on demand behind a tree, or the trunk's rows move twice (TV-4);
 - `SpeculationConfig`, which refuses trees under the `moe` profile until E-S4.
 
-**What trees are worth here** `[ESTIMATE]`. A second candidate for the first draft of a 3-row window is a
-fourth row behind a jump. Its price depends on how many of the routed experts it adds (§2.2) the window
-streams already, which is not measured:
+**What trees are worth.** Their branches can come from two places:
 
-| Of the routed experts it adds, already in the window | ms | Path probability that pays for it | The same, as how often the second candidate is right where the first is wrong |
-|---:|---:|---:|---:|
-| none | 1.62 | 0.17 (0.15) | 0.49 (0.31) |
-| 0.5 | 0.94 | 0.10 (0.09) | 0.29 (0.18) |
-| 0.8 | 0.54 | 0.06 (0.05) | 0.16 (0.10) |
-
-In parentheses, at the acceptance of M2's bench prompt instead of the published one. The candidates can come
-from two places:
-
-- **The lookup drafter's chains beside the MTP drafter's** (§4.5). Over the replay corpus such trees make 0.4 %
-  more tokens per second than windows of one chain with up to 4 rows and 0.8 % more with up to 8, in the geometric
-  mean ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §6). Chains that join both drafters have 0.3 % and 0.5 %
-  of that without a tree kernel. This does not justify the kernels, and `HybridConfig::shape` is `Chain` unless it
-  is set.
-- **The draft head's second choice.** How often it is right where the first is wrong, and how many routed
-  experts siblings share, are what E-M4 and E-M3 of
-  [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) measure, both on the device. E-S4 decides from them.
+- **The lookup drafter's chains beside the MTP drafter's** (§4.5). Over the replay corpus such trees make 0.2 % more tokens
+  per second than windows of one chain with up to 4 rows, and 0.4 % more with up to 8 `[ESTIMATE]`
+  ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §6). Chains that join both drafters gain as much, without a tree
+  kernel. This does not justify the kernels, and `HybridConfig::shape` is `Chain` unless it is set.
+- **The draft head's second choice.** What it would have to bring in, what is known of it, and the rule that decides: §7.8.
 
 ### 7.6 Several streams in one step: the drafter pool and the coordinator
 
@@ -1240,11 +1226,9 @@ belong to. A lone stream pays 14 ms before its first draft, so a few more rows a
 the others share those 14 ms, and every row is time that all of them wait. And all windows of a step program on
 main have one depth: beside seven streams with one draft each, a stream with 7 would turn 16 rows into 64, 42 of
 them padding, and one program into three. What programs cost `[ESTIMATE]`, on the step model of §2 with the rows of
-other streams for those of one window (`BatchCosts::of`), and on a line through the steps main has timed
-(`BatchCosts::device`): 11.4 ms for a pass over the weights, 1.74 ms for every row and 2.1 ms for a program of more
-than one stream:
+other streams for those of one window (`BatchCosts::of`), and on the batch fit of §2.6 (`BatchCosts::device`):
 
-| Program | Rows | Step model, ms | Device's line, ms |
+| Program | Rows | Step model, ms | Batch fit, ms |
 |---|---:|---:|---:|
 | 1 stream with two MTP drafts, and two more made | 3 | 19.31 | 18.46 |
 | 1 stream with 7 lookup drafts, `Track` | 8 | 24.90 | 26.31 |
@@ -1256,22 +1240,22 @@ than one stream:
 | 8 streams with two MTP drafts each, and two more made | 24 | 38.22 | 59.60 |
 
 The two agree on one stream and part with the rows. The 24th row of a program costs 0.37 ms on the step model,
-where it shares routed experts with 23 others, and 1.74 ms on the line. **The line is the one to go by.** It is
-fitted to 18.45 ms for a stream alone with two MTP drafts (b809f2a) and to the thirteen steps that main's ADR-003
-has for 2 to 8 streams with none, one or two (4546809), and misses none of them by more than 4 %. For eight streams
-with two MTP drafts each the step model has 38 ms and main measured 59. A 25th row would take another pass over the
-weights, and main's kernels refuse it.
+where it shares routed experts with 23 others, and 1.74 ms on the batch fit. **The batch fit is the one to go by.** It
+misses none of the steps with drafts that main has timed, for 1 to 8 streams, by more than 3.4 %. For eight streams with
+two MTP drafts each the step model has 38 ms and main measured 59. A 25th row would take another pass over the weights,
+and main's kernels refuse it.
 
 **The pool.** `DrafterPool::new(streams, HybridConfig)` makes a hybrid drafter of 2.7 MB for every stream, and
 allocates nothing later.
 
 | When | Call | What happens |
 |---|---|---|
-| a request gets its slot | `admit(tokens)` returns a `Lease` | A free drafter forgets everything of its last stream, what it learned about acceptance included, and indexes the prompt: 88 to 115 µs for 5,633 tokens `[MEASURED]`. With none free: `SpecError::Capacity`. |
+| a request gets its slot | `admit(tokens)` returns a `Lease` | A free drafter forgets everything of its last stream, what it learned about acceptance included, and indexes the prompt: 78 to 121 µs for 5,633 tokens `[MEASURED]`. With none free: `SpecError::Capacity`. |
+| a request says what its answer will be | `get_mut(lease)?.predict(prediction)` | It is drafted from its first token on (§3.6). |
 | after its first token and after every step | `extend(lease, emitted)` | The drafter compares what was on offer with the tokens, learns from it and indexes them. |
 | it ends, in whatever way | `release(lease)` | The drafter is free. |
 | another stream is to have its drafter | `evict_idle()` returns a `Lease` | The stream that has gone longest without emitting loses its drafter. The lease returned names it. |
-| it is to have one again | `admit` with all of its tokens | as for a new request |
+| it is to have one again | `admit` with all of its tokens | as for a new request. With a prediction: `admit` with the tokens before the answer, `predict`, and `extend` with what it has emitted. |
 
 - **No stream sees another one's drafts.** A lease is a slot and the count of leases given out for it. Once the
   drafter has gone to another stream, every call with the old lease fails (`SpecError::Lease`). And what a drafter
@@ -1300,23 +1284,27 @@ it, and fills a `Plan` with programs that hold each stream once:
 - **Bounds**: 8 entries and 24 rows to a program and 8 rows to a window by default (`BatchConfig`), and 16 entries
   at most. Every stream has one row at least.
 
+`BatchConfig::depth` says who sets how deep a program is: the search above (`Depth::Searched`, the default), or the rows'
+price alone (`Depth::Priced`, §7.7).
+
 For eight streams the plan takes 1.7 µs on an X925 core and 3.4 µs on an A725 core, and the whole turn of the host,
-with what the streams emitted, 2.9 and 6.1 µs `[MEASURED]` (§9).
+with what the streams emitted, 3.1 and 5.9 µs `[MEASURED]` (§9).
 
-**What it is worth** `[ESTIMATE]`: tokens per second of all streams together, over the replay corpus beside the
-simulated MTP drafter, with the difference from the better of one and two MTP drafts for every stream
-([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §7):
+**What it is worth** `[ESTIMATE]`: tokens per second of all streams together, over the replay corpus beside a stand-in for
+the MTP drafter that is as good at copies as the baseline's logs have it, with the difference from the better of one and
+two MTP drafts for every stream ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §7.2):
 
-| Streams | Step model: MTP drafts | Every drafter alone | Uniform | Ragged | Device's line: MTP drafts | Every drafter alone | Uniform | Ragged |
+| Streams | Batch fit: MTP drafts | Every drafter alone | Uniform | Ragged | Line: MTP drafts | Every drafter alone | Uniform | Ragged |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 106.3 | 152.8 | 155.4 (+46.2 %) | 155.4 (+46.2 %) | 111.2 | 154.4 | 157.5 (+41.7 %) | 157.5 (+41.7 %) |
-| 4 | 268.2 | 261.7 | 343.4 (+28.0 %) | 380.5 (+41.9 %) | 225.7 | 200.2 | 258.9 (+14.7 %) | 290.3 (+28.6 %) |
-| 8 | 429.1 | 280.5 | 493.6 (+15.0 %) | 553.9 (+29.1 %) | 299.4 | 203.9 | 327.5 (+9.4 %) | 356.9 (+19.2 %) |
-| 16 | 429.2 | 280.8 | 506.1 (+17.9 %) | 549.8 (+28.1 %) | 299.4 | 204.6 | 339.1 (+13.3 %) | 356.3 (+19.0 %) |
+| 1 | 124.6 | 151.9 | 154.2 (+23.7 %) | 154.2 (+23.7 %) | 124.4 | 150.1 | 151.2 (+21.5 %) | 151.2 (+21.5 %) |
+| 4 | 245.5 | 201.9 | 257.9 (+5.0 %) | 289.4 (+17.9 %) | 257.3 | 202.4 | 265.1 (+3.0 %) | 292.3 (+13.6 %) |
+| 8 | 321.0 | 205.5 | 327.0 (+1.9 %) | 356.0 (+10.9 %) | 326.2 | 208.9 | 331.2 (+1.5 %) | 354.0 (+8.5 %) |
+| 16 | 321.1 | 204.4 | 338.2 (+5.3 %) | 355.7 (+10.8 %) | 326.3 | 206.5 | 339.3 (+4.0 %) | 353.4 (+8.3 %) |
 
-These are windows of up to 8 rows. With 3, which is what main's state ring holds and its device tests cover,
-uniform programs gain 19 %, 13 %, 9 % and 14 % at 1, 4, 8 and 16 streams on the device's line, and 19 %, 15 %, 15 %
-and 18 % on the step model.
+These are windows of up to 8 rows. With 3, which is what main's state ring holds and its device tests cover, uniform
+programs gain 4.6 %, 3.5 %, 1.8 % and 5.7 % at 1, 4, 8 and 16 streams on the batch fit, and 2.7 %, 1.9 %, 1.5 % and
+4.3 % on the line. Beside an MTP drafter that is no better at copies than elsewhere, windows of up to 8 rows would gain
+42 %, 15 %, 9 % and 13 % on the batch fit.
 
 **The seam to main's step loop**, read from the sources at 4546809 and not built. The coordinator takes the place
 of `plan_steps`, and with it of main's rule that a program of more than three streams makes one MTP draft for each
@@ -1340,17 +1328,83 @@ the same one for themselves.
 **In what order to go about it on the device:**
 
 1. **The coordinator in main's loop, with windows of up to 3 rows.** Neither a kernel nor the state ring changes
-   for that, and most of what a batch gains is there already: the figures above.
+   for that, and most of what a batch gains is there already: the figures above. Smaller still is the rule of §7.7 in the
+   place of `drafts_for_batch`: one number for a program, and no search.
 2. **Costs from measured steps**, in `BatchCosts::rows_ms` for programs of 1 to 24 rows, `entry_ms`, `batch_ms` and
-   `draft_ms`. The plans are as good as these times are. The line knows steps with MTP drafts and without any, of
+   `draft_ms`. The plans are as good as these times are. The two fits know steps with MTP drafts and without any, of
    up to 3 rows a stream. Those with `Track` and those with 4 rows a stream have not been timed.
-3. **Windows of 4 rows**: a state ring of 5 entries, and the device tests of §7.1. They bring 7 % to 8 % more than
-   windows of 3 to a stream alone, 5 % (step model) or 1 % (line) to four, and nothing to eight `[ESTIMATE]`.
+3. **Windows of 4 rows**: a state ring of 5 entries, and the device tests of §7.1. They bring 7 % more than windows of 3 to
+   a stream alone, 1 % to four, and nothing to eight `[ESTIMATE]`.
 4. **More step graphs.** Uniform programs of up to 24 rows come in 44 combinations of entries and depth, or 30 with
    windows of up to 4 rows, where K ≤ 2 has 24; each of them with `Track`, `Draft(1)` and `Draft(2)`. A shape is
    captured the first time it runs, for 2.2 to 2.5 ms at c1 (c3bc99f). For batches this is `[UNVERIFIED]`.
-5. **Ragged programs** would be worth another 9 % to 12 % at four and eight streams `[ESTIMATE]`. The kernels find
+5. **Ragged programs** would be worth another 7 % to 12 % at four and eight streams `[ESTIMATE]`. The kernels find
    the entry of a row as `row ÷ entry_rows`; they would have to look it up in a table.
+
+### 7.7 What a row has to bring in, and the best K
+
+**The rule: a row runs only if its draft is accepted more often than the row costs**, on average over the streams of its
+program:
+
+```text
+mean path probability of the k-th drafts of its streams  >  rate × ms of one more row in every window ÷ streams
+```
+
+- **The right side is a price in tokens** (`BatchCosts::row_price`): what the streams would emit in the time of the row.
+  They emit `rate` tokens per ms with the MTP drafter alone, at the depth that is best for them (`BatchCosts::mtp_cycle`).
+- **The left side is what the drafters know anyway** (§3.3). A stream that has no k-th draft counts as 0, because its window
+  is padded and it runs the row all the same.
+- `BatchCosts::depth` applies it row by row. A row that does not pay by itself still runs where it pays together with the
+  ones behind it. The result is one number, the K of the program.
+
+On both fits of §2.6 a row costs the same however many there are, so there is one price for each number of streams. Below,
+the first number of each pair goes by the batch fit and the second by the line, beside an MTP drafter that is as good as the
+baseline's was at T = 0: 67.6 % of its first drafts, and 59.6 % of the second ones behind them (§7.8) `[ESTIMATE]`:
+
+| Streams | The best number of MTP drafts | All streams with them, tok/s | A row pays from |
+|---:|---:|---:|---:|
+| 1 | 2 / 2 | 112.6 / 112.4 | 0.20 / 0.22 |
+| 2 | 2 / 2 | 158.6 / 171.6 | 0.28 / 0.33 |
+| 3 | 1 / 2 | 197.3 / 208.1 | 0.34 / 0.40 |
+| 4 | 1 / 1 | 229.4 / 239.0 | 0.40 / 0.46 |
+| 6 | 1 / 1 | 274.3 / 281.6 | 0.48 / 0.54 |
+| 8 | 1 / 1 | 304.3 / 309.2 | 0.53 / 0.59 |
+
+What that makes of copies: how many drafts pay when every stream of a program copies, and a copy goes on at each token with
+the same probability `[ESTIMATE]`. The 8 rows of a window bound the last line up to three streams, and the 24 rows of a
+program from four on:
+
+| A copy goes on | 1 stream | 2 | 3 | 4 | 6 | 8 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.6 | 3 / 3 | 2 / 2 | 2 / 1 | 1 / 1 | 1 / 1 | 1 / 1 |
+| 0.7 | 4 / 4 | 3 / 3 | 2 / 2 | 2 / 2 | 2 / 1 | 1 / 1 |
+| 0.8 | 7 / 6 | 5 / 4 | 4 / 4 | 4 / 3 | 3 / 2 | 2 / 2 |
+| 0.9 and more | 7 / 7 | 7 / 7 | 7 / 7 | 5 / 5 | 3 / 3 | 2 / 2 |
+
+**The best K on real text**, all streams writing the same kind of it, and what the rule gains over the MTP drafter alone on
+the batch fit `[ESTIMATE]` ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §7.5 has every K from 0 to 7):
+
+| Kind of text | 1 stream | 4 streams | 8 streams |
+|---|---:|---:|---:|
+| Edits, renames and quotes | 7: +58 % | 3 or 4: +11 % | 2: +5 % |
+| JSON | 5 or 6: +28 % to +30 % | 2: +5 % to +6 % | 1: +3 % to +4 % |
+| Other code | 2 or 3: +1 % to +6 % | 1: 0 % | 1: 0 % |
+| Prose | 2 or 3: −1 % to +2 % | 1: 0 % | 1: 0 % |
+| Math | 2: +1 % | 1: 0 % | 1: 0 % |
+
+- **Against a fixed K** the rule is up to 7 % ahead of the best one and never more than 0.8 % behind it, because it changes
+  the depth from step to step. Nobody has to say what kind of text a request will write.
+- **Against main's rule**, two MTP drafts up to three streams and one for more (`drafts_for_batch`, 4546809): with the
+  acceptance of that suite, 1.69 tokens per step with one draft and 2.06 with two, `mtp_cycle` makes the same drafts, but at
+  three streams. There the fits have one draft 2 % ahead and main measured two 4 % ahead
+  (`the_rule_makes_the_drafts_main_measured_to_be_best`). For two drafts to be best at eight streams, the second would have
+  to hold behind 87 % of the right first ones.
+- **Against the search** of §7.6 it gives up who shares a program. That matters where some streams copy and others do
+  not: over all kinds of text the rule gains 3.2 %, 1.4 % and 1.6 % at 4, 8 and 16 streams on the batch fit, and the
+  search 5.0 %, 1.9 % and 5.3 %.
+- **In an engine** it takes the place of a constant: `costs.depth(entries, most, rate, held)`, with the path probabilities
+  of the drafts at hand in `held` and `rate` from the acceptance of the MTP drafter so far. `Depth::Priced` has the
+  coordinator do just that.
 
 ### 7.8 The census, and when trees are built
 
@@ -1391,8 +1445,9 @@ the line; a dash means more than all of them:
 
 **The rule** for trees against chains, in the order in which it is cheapest to apply:
 
-1. **Three streams or more: NO-GO, whatever a census shows.** A sibling would gain less than 3 % at three streams, and
-   nothing from four on, if it were right every time the first draft is wrong and cost no expert of its own.
+1. **Two streams or more: NO-GO, whatever a census shows.** Say the sibling costs no expert of its own. At two streams the
+   second candidate would still have to be right in 96 % of the windows whose first draft is wrong, for 3 % more tokens
+   per second. At three streams it gains less than that if it is right in all of them, and from four on nothing.
 2. **One stream: count the ranks first (E-M4).** NO-GO if the second candidate is right in less than 54 % of the windows
    whose first draft is wrong, which is 0.18 of all windows. No route census can turn that around, so none is needed.
 3. **Then the routes (E-M3 b).** GO if it is right in 79 % of them and half of a sibling's experts are read anyway, or in
