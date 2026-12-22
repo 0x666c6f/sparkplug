@@ -295,11 +295,11 @@ class Collector:
         self.address = "127.0.0.1:%d" % self.socket.getsockname()[1]
 
     def become(self, behaviour):
-        if self.behaviour == "refuse":
+        before, self.behaviour = self.behaviour, behaviour
+        if before == "refuse":
             self.socket.listen(16)
-        if behaviour != "hang" and self.behaviour in ("refuse", "hang"):
+        if behaviour != "hang" and before in ("refuse", "hang"):
             threading.Thread(target=self.serve, daemon=True).start()
-        self.behaviour = behaviour
 
     def serve(self):
         while True:
@@ -418,6 +418,9 @@ class Sampler(threading.Thread):
         return self.samples
 
 
+ACCEPTED = 'trace_export_spans_total{result="accepted"}'
+
+
 def value(page, series):
     return page.get(f"sparkplug_{series}", 0.0)
 
@@ -440,15 +443,22 @@ def steady(o, result, server, collector):
                 return
             time.sleep(min(left, 0.2))
 
-    def asked():
-        status, answer = server.call("POST", "/selfcheck")
-        result.check("self-check on request", status == 200, f"{status} {json.dumps(answer)}")
+    check = ["no answer"]
+
+    def ask():
+        try:
+            check[:] = server.call("POST", "/selfcheck")
+        except (OSError, http.client.HTTPException) as e:
+            check[:] = [repr(e)]
+
+    # Beside everything else: on a busy machine it waits for a check that has begun, and takes its time.
+    asker = threading.Thread(target=ask, daemon=True)
 
     try:
         # The first and the last sixth are the windows whose speed is compared. Nothing changes in them.
         for at, what, act in [
             (0.20, "the trace collector takes connections and never answers", lambda: collector.become("hang")),
-            (0.40, "somebody asks for a self-check", asked),
+            (0.40, "somebody asks for a self-check", asker.start),
             (0.50, "the trace collector answers 503", lambda: collector.become(503)),
             (0.60, "the trace collector is back", lambda: collector.become(200)),
         ]:
@@ -467,6 +477,11 @@ def steady(o, result, server, collector):
         rude.join(10)
     if not server.alive():
         raise Stop("there is nothing left to look at")
+    if asker.ident:
+        asker.join(STUCK)
+    result.check("self-check on request", check[0] == 200, " ".join(str(part) for part in check))
+    # The exporter comes back to a collector that has failed it after a pause, which may be 24 s after five times.
+    becomes(lambda: value(server.metrics(), ACCEPTED) > 0, STUCK)
     samples = sampler.finish()
     last = samples[-1][1]
 
@@ -494,7 +509,7 @@ def steady(o, result, server, collector):
     passed, wrong = (value(last, f'self_checks_total{{result="{r}"}}') for r in ("passed", "wrong"))
     result.check("self-checks", passed >= 3 and wrong == 0, f"{passed:.0f} passed, {wrong:.0f} wrong")
 
-    accepted, failures = value(last, 'trace_export_spans_total{result="accepted"}'), value(last, "trace_export_failures_total")
+    accepted, failures = value(last, ACCEPTED), value(last, "trace_export_failures_total")
     dropped = value(last, 'trace_export_spans_total{result="dropped"}')
     detail = f"{failures:.0f} failed attempts, then {accepted:.0f} spans accepted; {dropped:.0f} dropped meanwhile"
     result.check("trace collector", failures > 0 and accepted > 0 and collector.answered > 0, detail)
@@ -555,6 +570,12 @@ def full_disk(o, result, server, disk):
         result.check("full disk", status == 200, f"{seen}; 4 requests answered, /healthz {status}")
     else:
         result.add("FAIL" if o.cache_has_room else "note", "full disk", "the SSD prefix cache wrote nothing in that time")
+    # A write that fails ends the saving until a restart. A file system without room does not: the cache looks first.
+    if disk.filling and o.cache_has_room:
+        began = time.monotonic()
+        again = becomes(lambda: cache("unsaved_slots") == 0, SAVED)
+        detail = f"{cache('unsaved_slots'):.0f} slots unsaved {time.monotonic() - began:.0f} s later, writes_disabled {cache('writes_disabled'):.0f}"
+        result.check("room again", again and cache("writes_disabled") == 0 and cache("live_checkpoints") > 0, detail)
 
 
 def restarts(o, result, server, start):
@@ -665,19 +686,20 @@ def main():
             recorded = subprocess.run([*command, "--self-check-record"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if recorded.returncode != 0:
                 raise Stop(f"the answers for the self-check could not be recorded (exit code {recorded.returncode}):\n{recorded.stderr[-2000:]}")
-        interval = str(max(1, round(o.minutes * 60 / 12)))
         command += ["--host", "127.0.0.1", "--port", "0", "--log-level", "info", "--max-concurrency", str(o.clients)]
-        command += ["--shutdown-grace", str(GRACE), "--self-check-interval", interval, "--ssd-cache", str(cache), "--otlp-endpoint", collector.address]
+        command += ["--shutdown-grace", str(GRACE), "--ssd-cache", str(cache), "--otlp-endpoint", collector.address]
 
-        def start():
-            server = Server(command, o.out)
+        def start(interval=0):
+            server = Server([*command, "--self-check-interval", str(interval)], o.out)
             servers.append(server)
             took = server.wait_ready()
             result.say(f"{server.name} is ready after {took:.2f} s, process {server.process.pid}")
             result.facts.setdefault("ready_s", []).append(round(took, 3))
             return server
 
-        server = start()
+        # The servers after it check themselves at the start and at the end only: a check takes a slot, and theirs
+        # have a conversation each.
+        server = start(max(1, round(o.minutes * 60 / 12)))
         o.reference = bool(server.said("backend reference"))
         free = os.statvfs(cache)
         o.cache_has_room = free.f_bavail * free.f_frsize > CACHE_RESERVE + GIB
