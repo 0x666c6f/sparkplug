@@ -102,11 +102,11 @@ impl BatchCosts {
         BatchCosts { rows_ms: std::array::from_fn(|r| passes(r) * pass_ms + r as f64 * row_ms), ..Self::of(&StepModel::REFERENCE, Head::Screen) }
     }
 
-    /// The device as main had it at 38a3be6 `[ESTIMATE]`: the line through its c1 step of 18.74 ms
-    /// (ITL p50, b809f2a) and its 219 tok/s at c4 and 270 at c8, at K = 2 and with 2.054 tokens to a
-    /// step `[ASSUMPTION]`.
+    /// The device as main has it at 20abb17 `[ESTIMATE]`: the line through a c1 step of 18.45 ms (ITL
+    /// p50, b809f2a) and through 235 tok/s at c4 and 290 at c8 (it measured 234–236 and 288–292), at
+    /// K = 2 and with 2.054 tokens to a step `[ASSUMPTION]`.
     pub fn device() -> Self {
-        Self::line(11.5, 1.88)
+        Self::line(11.5, 1.7)
     }
 
     /// A program of `rows` rows over `entries` streams. `mtp`: the drafts the MTP drafter makes behind
@@ -671,9 +671,9 @@ mod tests {
     #[test]
     fn the_device_s_line_goes_through_what_main_measured() {
         let c = BatchCosts::device();
-        for (streams, ms) in [(1, 18.74), (4, 4.0 * 2.054e3 / 219.0), (8, 8.0 * 2.054e3 / 270.0)] {
+        for (streams, ms) in [(1, 18.45), (4, 4.0 * 2.054e3 / 235.0), (8, 8.0 * 2.054e3 / 290.0)] {
             let line = c.program_ms(3 * streams, streams, Some(2));
-            assert!((line / ms - 1.0).abs() < 0.015, "{streams} streams: {line} against {ms}");
+            assert!((line / ms - 1.0).abs() < 0.001, "{streams} streams: {line} against {ms}");
         }
     }
 
