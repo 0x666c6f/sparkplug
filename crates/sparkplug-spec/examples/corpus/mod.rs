@@ -22,7 +22,8 @@ use texts::Texts;
 const CONTEXT_BYTES: usize = 48 << 10;
 
 fn git(args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git").args(args).output().map_err(|e| format!("git: {e}"))?;
+    // How far git abbreviates the hashes in a diff goes by the size of the repository, which grows.
+    let out = Command::new("git").args(["-c", "core.abbrev=7"]).args(args).output().map_err(|e| format!("git: {e}"))?;
     if !out.status.success() {
         return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
     }
