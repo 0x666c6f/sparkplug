@@ -3,6 +3,7 @@
 //! over from K14 — on the tiny fixture and the reference backend, alone and under speculation.
 //! C-1…C-4: the tokens of a request under a [`Constraint`](sparkplug_core::engine::Constraint).
 //! (`lookup`, `hybrid_drafter` and `faults` have C-5…C-7: its drafts, its neighbours, its dead ends.)
+//! C-8: how likely the model finds a text that is known ([`Dictation`]).
 //!
 //! A request the graph sampler declines runs split steps: the trunk and the full head, the host
 //! sampler over the rows' logits, then verification and the drafter. What it emits must not
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, HeadConfig, KPolicy, TokenLogprobs};
+use sparkplug_core::engine::{emitted_tokens, finish_reason, Dictation, Event, FinishReason, GenerateRequest, HeadConfig, KPolicy, TokenLogprobs};
 use sparkplug_core::ids::{Position, TokenId};
 use sparkplug_core::{Rejected, SamplingParams};
 
@@ -443,6 +444,37 @@ fn c4_a_request_takes_its_constraint_along() {
     assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), (first, Some(FinishReason::Stop)));
     let refused = r.engine.submit(GenerateRequest { ignore_eos: true, ..request }).err();
     assert!(matches!(&refused, Some(Rejected::Invalid(why)) if why.contains("ignore_eos")), "{refused:?}");
+}
+
+/// C-8: a text that is dictated comes as it stands, in full windows, each token with the log-probability that
+/// the model has for it behind the ones before; and then the request goes on as behind a prompt.
+#[test]
+fn c8_a_dictated_text_comes_with_its_log_probabilities() {
+    let base = rig();
+    let text = long_prompt(&base, 60);
+    let dictated = |prompt: &[TokenId], rest: &[TokenId], n: u32| GenerateRequest {
+        logprobs: Some(3),
+        constraint: Some(Box::new(Dictation::of(rest))),
+        ..GenerateRequest::greedy(prompt.to_vec(), n)
+    };
+    // Token by token, each behind a prompt of its own.
+    let want: Vec<TokenLogprobs> = (1..text.len()).map(|i| logprobs_of(&base.run(dictated(&text[..i], &text[i..=i], 1))).remove(0)).collect();
+    assert!(want.iter().filter(|l| l.token != l.top[0].0).count() > 30, "a text the model would not have written");
+    let on = emitted_tokens(&base.run(GenerateRequest::greedy(text.clone(), 9)));
+    let whole = [&text[1..], &on[..]].concat();
+    for (window, default_k, steps) in [(WindowLimits::V1, 0, [1, 3, 3]), (WindowLimits::V1, 2, [1, 3, 3]), (WindowLimits::for_k(7).unwrap(), 2, [1, 8, 8])] {
+        let at = format!("{window:?}, K = {default_k}");
+        let r = rig_with(RigOptions { window, default_k, ..Default::default() });
+        let ev = r.run(dictated(&text[..1], &text[1..], whole.len() as u32));
+        assert_eq!((emitted_tokens(&ev), &token_events(&ev)[..3]), (whole.clone(), &steps[..]), "{at}");
+        for (i, (got, want)) in logprobs_of(&ev).iter().zip(&want).enumerate() {
+            let same = |a: &(TokenId, f32), b: &(TokenId, f32)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-4;
+            assert!(same(&(got.token, got.logprob), &(want.token, want.logprob)), "{at}, token {i}: {got:?} for {want:?}");
+            assert!(got.top.iter().zip(&want.top).all(|(a, b)| same(a, b)), "{at}, token {i}: {got:?} for {want:?}");
+        }
+        let s = r.engine.stats();
+        assert!(s.forced_drafted == s.forced_accepted && s.forced_accepted > 35, "{at}: nothing of it is refused: {s:?}");
+    }
 }
 
 /// The vocabulary of Mistral's Tekken tokenizer.
