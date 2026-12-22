@@ -65,7 +65,7 @@ Critical: nobody is served. Warning: clients notice. Info: worth a look.
 | `SparkplugMemoryGrows` | warning | Restart it before the machine runs out, and keep the metrics: a server on a GPU takes all its memory at the start. |
 | `SparkplugSelfCheckOverdue` | warning | `curl -X POST` its `/selfcheck`. If the answer comes, the server was busy; if it does not, the engine hangs. |
 | `SparkplugNoKnownAnswers` | info | Record them once ([OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md) §6). Without them a server that computes nonsense goes on. |
-| `SparkplugSsdCacheNotSaving` | info | Make room on the drive or raise `--ssd-cache-budget`. After a failed write saving resumes with the next start. |
+| `SparkplugSsdCacheNotSaving` | info | Make room on the drive (16 GiB have to stay free) or raise `--ssd-cache-budget`: saving goes on by itself within 30 s. If `writes_disabled` is 1, a write failed or the start found no room at all, and it takes a restart. |
 | `SparkplugHeadScreenWrong` | warning | Serve with `--no-head-screen` and keep the prompt. Only a server with `--head-audit N` can notice. |
 | `SparkplugRecordsLost` | info | The disk of `--trace-out` or the trace exporter is too slow. Serving is not affected. |
 | `SparkplugTracesLost` | info | The collector's address and its own log. Serving is not affected. |

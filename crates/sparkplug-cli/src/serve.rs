@@ -56,6 +56,10 @@ const CHECK_GRACE: Duration = Duration::from_secs(5);
 /// The SSD prefix cache of a server whose self-check has failed has this long to forget what is in doubt.
 const DISTRUST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often what found no room on the drive of `--ssd-cache` is tried again: soon after somebody has made
+/// room it is safe, and until then a try costs an idle engine a few milliseconds.
+const ROOM_RETRY: Duration = Duration::from_secs(30);
+
 /// The end of a server that may not go on: exit code 9, which a supervisor restarts. Starts the clock
 /// on [`FAULT_EXIT`] as well: closing connections, the flight record and the device's own teardown
 /// are done long before it, unless the device no longer answers.
@@ -261,6 +265,8 @@ async fn save(m: &Loaded, guard: &Guard, a: &ServeArgs, grace_ends: Instant, sta
     if !becomes(idle, grace_ends).await {
         guard.cut_off();
     }
+    // What found no room when it was refused may find some now.
+    ssd.retry_now();
     let time_is_up = grace_ends + SAVE_GRACE;
     if !becomes(idle, given_up(grace_ends, stall).unwrap_or(time_is_up)).await {
         // It hangs, or takes its time, and will save nothing. The drain finds out.
@@ -334,6 +340,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     let mut m = model::open(artifact, &a.engine, &pool, Some(reserve))?;
     if let Some(ssd) = &m.ssd {
         ssd.set_write_rate(a.guard.ssd_cache_write_rate);
+        ssd.retry_every(ROOM_RETRY);
     }
     let guard = guard(&m, &a, selfcheck::answers_for(&m, &a, known)?, reserve);
     // The reference backend may take longer than any limit for a step.

@@ -157,7 +157,7 @@ systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=in
 | `huge_pages` | the THP mode (§7) |
 | `memlock` | the locked-memory limit against what `--mlock` has to lock (§7) |
 | `memory` | the available memory against the weights, the slots, the prefix cache and the scratch space, and what has to stay free (§7) |
-| `ssd_cache` | with `--ssd-cache` only: that directory can be used. A cache that another server has open is not noticed |
+| `ssd_cache` | with `--ssd-cache` only: that directory can be used, and 16 GiB are free on its drive. A cache that another server has open is not noticed |
 | `trace_out` | with `--trace-out` only: that file can be written |
 | `port` | the address is free |
 | `self_check` | there are known answers, and they are this artifact's (§6) |
@@ -209,6 +209,7 @@ collector.
 | an engine that hangs | It has requests and gets nowhere for `SPARKPLUG_STALL_TIMEOUT` seconds (120 on a GPU): the same as a device fault. |
 | a wrong answer | The self-check fails: the same again. The last line of the log names the prompt and the token. What the SSD prefix cache has saved since the last check that passed is deleted first. |
 | crash | `Restart=on-failure` after 5 s, at most 3 starts in 5 minutes, then the unit stays failed. Clear it with `systemctl reset-failed sparkplug` once the cause is fixed. What was not on the SSD yet is computed again (below). |
+| a full drive | Everybody is answered. The SSD prefix cache leaves 16 GiB of the drive to others: while less is free it gives up what it has and saves nothing. It tries again every 30 s, so there is nothing to do but make room. A restart meanwhile works too. Only if the drive does not have the few blocks that a start needs does the server go on without the cache: the log has an `ERROR` with `no room`, and it takes a restart with room to have it back. The alert for all of this is `SparkplugSsdCacheNotSaving`. |
 | exit that a restart can't fix | No restart for exits 2, 3, 4, 5, 6, 7 (below). |
 
 **What a crash costs.** The engine saves conversations while it has nothing else to do, 20 ms after the last request
@@ -412,6 +413,7 @@ usual way.
 | mlock warnings | `LimitMEMLOCK=infinity` must be in effect: `systemctl show sparkplug -p LimitMEMLOCK` |
 | slow starts after copying the artifact | the copy left small folios: drop its page cache once (§3) |
 | `/healthz` says `draining` | a stop or restart is in progress |
+| conversations start over after a restart | the log says what the stop did not save and why; `SparkplugSsdCacheNotSaving`: is there room on the drive and in the budget (§6, "a full drive")? |
 | prod-bench: *not comparable* | the report's protocol notes: an early EOS, or a prompt-token count that isn't 5,633 |
 
 ## 11. Soak: will it last?

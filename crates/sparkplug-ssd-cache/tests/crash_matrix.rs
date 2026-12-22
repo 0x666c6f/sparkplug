@@ -60,6 +60,8 @@ fn cfg(budget: u64, observer: Option<Arc<dyn Observer>>) -> SsdCacheConfig {
         hash_threads: 1,
         // A few appended frames (each on its own block), then a rewrite.
         manifest_slack_bytes: 3 * 4096,
+        // An eviction takes more than one of them, and a crash comes in between.
+        deletions_per_frame: 2,
         io: IoMode::Auto,
         observer,
         ..SsdCacheConfig::default()
@@ -229,7 +231,7 @@ fn calibrate(base: &CrashImage) -> Vec<(OpKind, String)> {
     finished = sim.image().materialize(Unsynced::Dropped, DirOps::Undone);
     check_state(&finished, &acks.get(), "the uninterrupted run, unsynced state lost");
     let trace = sim.trace();
-    for kind in [OpKind::Create, OpKind::Write, OpKind::Sync, OpKind::Punch, OpKind::Rename, OpKind::Remove, OpKind::SyncDir] {
+    for kind in [OpKind::Create, OpKind::Write, OpKind::Sync, OpKind::Punch, OpKind::Reserve, OpKind::Rename, OpKind::Remove, OpKind::SyncDir] {
         assert!(trace.iter().any(|(k, _)| *k == kind), "the workload never does a {kind:?}");
     }
     trace

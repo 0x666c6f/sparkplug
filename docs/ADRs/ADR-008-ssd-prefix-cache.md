@@ -171,7 +171,8 @@ that tears the block it is writing when the power goes cannot take a committed t
 crash matrix, G-K2, found this: with frames packed, a noisy tear of the shared block lost one). The
 price is one block per transaction until the next rewrite. A new generation is written as
 `MANIFEST-<n>.tmp` (a snapshot of the live index), `fdatasync`, `rename`, `fsync` of the directory, and
-only then is the previous generation unlinked.
+only then is the previous generation unlinked. Behind its end the file holds storage for the frames to
+come, which changes neither its length nor what a reader sees ([A full filesystem](#a-full-filesystem)).
 
 ### The commit protocol
 
@@ -181,9 +182,9 @@ restore point's GDP checkpoint. On the writer thread, for one transaction:
 
 1. **Make room.** If the bytes in use plus the incoming chunk exceed the budget (or would breach the
    free-space reserve): delete stale namespaces, then choose least-recently-used GDP checkpoints and the
-   KV strips no surviving GDP checkpoint needs, remove them from the RAM index, append a transaction of
-   `Del`s, `fdatasync` the manifest, and only then punch their bytes out of their log segments
-   (`FALLOC_FL_PUNCH_HOLE`) and unlink log segments left with no live record.
+   KV strips no surviving GDP checkpoint needs, remove them from the RAM index, append a frame of up to
+   4,096 `Del`s, `fdatasync` the manifest, and only then punch their bytes out of their log segments
+   (`FALLOC_FL_PUNCH_HOLE`) and unlink log segments left with no live record; then the next frame.
 2. **Write.** For each chunk (up to 32 MiB of consecutive records, filled by the engine thread): compute
    every record's BLAKE3, fill in the headers, append the chunk to the active log segment with one
    `O_DIRECT` `pwrite`. A new log segment is created, `fsync`ed and its directory `fsync`ed before any
@@ -200,6 +201,7 @@ What a crash leaves, by where it lands:
 |---|---|---|
 | in step 1, before the `Del` frame is durable | victims intact, manifest unchanged or with a torn tail | torn tail ignored; victims still indexed and intact |
 | in step 1, after it is durable, before or during the punch | victims deleted in the manifest, bytes partly present | the bytes are no live record's: punched again |
+| in step 1, between two frames of `Del`s | the first victims deleted, the others intact | what no longer leads to a GDP checkpoint, or has lost a strip above it, goes too |
 | in step 2 or 3 | new bytes in a log segment, no manifest entry | bytes no live record covers are truncated or punched away; the spill never happened |
 | in step 4, frame partly written | data durable, frame fails its CRC | frame ignored; data reclaimed as above |
 | in step 4, frame written, `fdatasync` not returned | data durable, frame durable or not | the whole transaction exists or none of it |
@@ -207,6 +209,7 @@ What a crash leaves, by where it lands:
 | during a manifest rewrite | `.tmp` partial or complete; the old generation is present until the new one is durable | the highest complete generation wins; `.tmp` removed |
 | in an open, before its new generation is durable | nothing reclaimed yet | the open starts over |
 | in an open, after it is durable | bytes that generation does not name, partly reclaimed | reclaimed as above |
+| in an open that goes on with the old generation | that generation, with or without the `Del`s of what was lost | the open starts over |
 
 The writer answers each transaction with a **receipt**: durable and in the index, or not there and not
 going to be. A transaction fails without a crash too: refused for want of room, left without its parent
@@ -245,8 +248,8 @@ Three rules, each found by a review or by the random crash histories of G-K2:
 - *An open that cannot look deletes nothing.* A manifest is skipped only if it does not exist. Any other
   error (`EIO`, `EMFILE`, `EACCES`, `ENOMEM`), also while listing the directory, fails the open.
 - *Nothing is reclaimed before the new generation is durable.* What an open reads is in the page cache,
-  not necessarily on the drive. The price: on a completely full filesystem the manifest must fit before
-  anything is freed.
+  not necessarily on the drive. Where there is no room for a new generation, the open makes the old one
+  durable instead ([A full filesystem](#a-full-filesystem)).
 
 ### Reading
 
@@ -275,7 +278,38 @@ progress pins its node; a pinned node is never evicted, and with it none of its 
   oldest first, whole, when the active namespace needs their room — never while another process holds
   their lock, and only files of this format are removed.
 - **A free-space reserve** (default 16 GiB): no chunk is written that would leave the filesystem with
-  less. `DIR` shares the root filesystem on Spark A.
+  less, and restore points are given up for it as for the budget, also by an open. `DIR` shares the root
+  filesystem on Spark A, and when others fill that, the SSD prefix cache makes way.
+
+### A full filesystem
+
+Sooner or later somebody fills the drive. The budget and the reserve keep the store from doing it, and do not help it
+then: a deletion needs room to be recorded, and an open needs room for its new generation. Until 2026-12-22 the first
+ended the writing until the next restart, and the second kept the server from starting at all (Q12). The commit protocol
+is as it was. What is new:
+
+- **A deletion can be recorded.** The manifest holds storage behind its end (`fallocate` with `FALLOC_FL_KEEP_SIZE`):
+  1 MiB, on top of the budget, topped up when half of it is used and again after every deletion. A frame of 4,096 `Del`s
+  takes 224 KiB, and the storage of what it names goes back before the next frame is written.
+- **Without that storage nothing is given up, and nothing has failed.** A manifest may hold none: a server from before
+  this wrote it, or the power went before the reservation was on the drive, and the filesystem has been full since. The
+  store then refuses what it is to save and evicts nothing. A record that a reader found corrupt waits for its deletion,
+  out of reach of every lookup.
+- **An open goes on with the old generation** if there is no room for a new one, provided its snapshot is whole. Then
+  what it has read must be on the drive before anything builds on it, and the last frame may be in the page cache only:
+  the process before was killed ahead of its flush, or that flush failed, and after a flush that failed Linux takes the
+  pages for written. So the open writes that frame once more, in place, which needs no room, and flushes the file and
+  the directory. What it found to be lost it appends as `Del`s.
+- **A rewrite that finds no room is put off** until the manifest has grown by another 1 MiB. The LRU ticks that it would
+  have taken along are kept for the next frame.
+- **What was refused is tried again**, by `serve` every 30 s and once more when it stops: `SsdMonitor::retry_every` and
+  `retry_now`. A command that ends by itself does not wait for room.
+- **An open that lacks its last few blocks** (a new directory; a loss that must be recorded where no storage is held; a
+  filesystem that writes nothing in place) fails with `SsdCacheError::Full`. The program goes on without the SSD
+  prefix cache, says so at level ERROR, and `/metrics` has `writes_disabled 1`.
+
+On a filesystem that cannot hold storage for a file the first deletion that finds no room still ends the writing, as any
+write or flush does that fails otherwise (Q10).
 
 ### How the engine meets it
 
@@ -354,8 +388,9 @@ has no active request and an empty queue.
 | `--ssd-cache-write-rate SIZE` | `256MiB` | bytes a second a running `serve` saves at most; 0 is no limit |
 
 Failure to open `DIR` (not an SSD prefix cache directory, locked by another process for the same
-namespace, no permission) fails start-up with exit code 6: the operator asked for it. Further knobs (log
-segment size 256 MiB, chunk size 32 MiB, reserve 16 GiB, `min_gain` 128 tokens, idle delay 20 ms, hash
+namespace, no permission) fails start-up with exit code 6: the operator asked for it. A drive without room
+does not ([A full filesystem](#a-full-filesystem)). Further knobs (log segment size 256 MiB, chunk size
+32 MiB, reserve 16 GiB, storage held by the manifest 1 MiB, `min_gain` 128 tokens, idle delay 20 ms, hash
 threads 4, I/O mode `auto | direct | buffered`) are `SsdCacheConfig` fields, not flags, until a
 measurement asks for one.
 
@@ -377,7 +412,7 @@ each as `sparkplug_ssd_prefix_cache_…`:
 | `corrupt_records_total`, `write_errors_total`, `manifest_rewrites_total` | counter | |
 | `unsaved_slots` | gauge | slots with restore points that are not on the SSD, once their request has ended: what a crash would lose now, besides the running requests (`sparkplug_active_requests`) |
 | `write_rate_limit_bytes` | gauge | bytes a second that saving may write now; 0 for no limit, as during a shutdown |
-| `writes_disabled` | gauge | 1 once a write or a flush has failed; the alert `SparkplugSsdCacheNotSaving` watches it |
+| `writes_disabled` | gauge | 1 once a write or a flush has failed, or if an open found no room at all: nothing is saved until a restart. The alert `SparkplugSsdCacheNotSaving` watches this and `txns_refused_total` |
 | `budget_bytes`, `live_bytes`, `live_strips`, `live_checkpoints`, `dead_bytes`, `foreign_bytes`, `segments`, `manifest_bytes`, `manifest_generation` | gauge | what is on the drive |
 
 The existing `restore` span and `restore_us` include the SSD restore; `cached_tokens` is `R_ssd`.
@@ -390,7 +425,7 @@ one to two orders above a RAM hit's).
 
 | Gate | Criterion | Needs the GPU |
 |---|---|---|
-| **G-K2** | Crash matrix: the reference workload (spills, evictions, a manifest rewrite) is crashed at *every* file operation; the unsynced bytes of every file are then, in turn, kept, dropped, torn and overwritten with noise, and unsynced directory operations undone. Each of those states reopens; every entry it returns is byte-identical to what was spilled; every acknowledged transaction is present unless evicted; the tree invariants and the budget hold; the store accepts and returns new spills. The same after every step of random histories (spills, evictions, several namespaces, kills, power cuts, failing calls), of the store and of `SsdStatePool`. | no |
+| **G-K2** | Crash matrix: the reference workload (spills, evictions, a manifest rewrite) is crashed at *every* file operation; the unsynced bytes of every file are then, in turn, kept, dropped, torn and overwritten with noise, and unsynced directory operations undone. Each of those states reopens; every entry it returns is byte-identical to what was spilled; every acknowledged transaction is present unless evicted; the tree invariants and the budget hold; the store accepts and returns new spills. The same after every step of random histories (spills, evictions, several namespaces, kills, power cuts, failing calls, and for the store a filesystem that others fill), of the store and of `SsdStatePool`. A flush that fails leaves what it was to write in memory for good, as on Linux; and a full filesystem alone never ends the writing. | no |
 | **G-K3** | Restart ≡ uninterrupted, at seam S1 on the tiny fixture: generate; drop the engine; open a new engine on the same `DIR`; the same prompt and a continuation both report `cached_tokens` > 0 and emit exactly the tokens of an engine that never stopped. | no |
 | **G-K4** | Lookup: a miss ≤ 10 µs and the full walk of a 131,072-token prompt ≤ 1 ms, both p99 `[GATE]`, in CPU time and with cold caches. Spill: ≥ 1.5 GB/s from a filled chunk to the durable commit on a drive that writes 3.2 GB/s `[GATE: half of the raw rate measured on 2026-12-21]`: for the 91.9 MB of the bench conversation, everything but the drive's own time takes ≤ 32.5 ms `[ESTIMATE: 91.87 MB ÷ 1.5 GB/s − 91.87 MB ÷ 3.2 GB/s]`. | no |
 | **G-K5** | No tax: `bench --suite decode` with and without `--ssd-cache` — decode tok/s and warm TTFT within 0.5 % `[GATE]`. | yes — owed |
@@ -613,6 +648,18 @@ back this way: the records since the last check that passed stay if a server is 
 is not such a case, it checks first. The interval between two checks (`--self-check-interval`) bounds what a
 kill can leave.
 
+❓ **Q12 — A full drive at a restart.** Q10 gives the operator an exit code for a cache that cannot be opened, and
+ends the writing after any write that fails. On a drive that somebody else fills, the two together meant: nothing is
+saved any more, and after the next crash or reboot there is no server either, because its open finds no room for a
+manifest, and exit code 6 is none that systemd restarts. Does a server come up on a full drive?
+
+➡️ **Yes, and with its cache if the drive lets it.** A directory that is no cache, or that another process has, is a
+mistake: a person made it and can correct it, and it shows at the first start. A full drive is not a mistake of whoever
+starts the server. It comes and goes, and it may be there at a restart that nobody asked for. "Degraded is never silent"
+holds: a line at level ERROR, a metric, an alert that watches it. But most of the time nothing needs to be degraded at
+all, and so the store learned to work on a full drive instead of only surviving it. Nothing was given up for that:
+every acknowledged transaction is there after a crash, on a full drive too, and G-K2 has both.
+
 ## Consequences
 
 - A restart costs a conversation one SSD restore instead of one cold prefill: for the bench prompt, 88 KV
@@ -620,7 +667,8 @@ kill can leave.
   reading at 4.2 GB/s plus verification and the copy into the slot, against 1.61 s at the prefill gate.
   The first request after a restart is slower than a prefix hit in RAM; the second is one.
 - Disk is spent deliberately: 5,952 B per token and 28.4 MB per restore point, within one budget that the
-  operator sets and the store never exceeds.
+  operator sets and the store never exceeds, but for the 1 MiB that the manifest holds. An open that can record no
+  deletion keeps what it finds until it can, also if the budget is lower now.
 - The step path and the B = 1 fast path are untouched; the SSD prefix cache costs TTFT only when it saves
   a prefill, and idle time otherwise. Until G-K5 runs on the GPU this is a design property, not a
   measurement.
@@ -696,3 +744,13 @@ By the bench of this track, on the same machine, with a load average of about 9 
   "Reading". The copy into device memory is not measured yet (G-K6).
 - **G-K4's walk is not far from its limit when the machine is busy.** At a load average of 13 its p99 was 1.02
   and 1.14 ms in two runs; it has held in every run since.
+
+On a filesystem of 20 GiB that something else fills to the last byte, with `sparkplug serve` and the tiny model
+`[MEASURED-CPU: a FUSE filesystem with a capacity, debug build, Spark A, 2026-12-22]`:
+
+- A server that was killed on the full filesystem starts again on it, going on with the manifest that is there, and
+  answers. It counts no write error. Its four restore points were given up for the free-space reserve before that.
+- 27 s after there is room again, both conversations that were refused are saved, without a request from anybody. A
+  server that is stopped as soon as there is room saves them at the stop, and the next one has 272 of 273 and 279 of 280
+  prompt tokens.
+- With a new directory the server starts without the SSD prefix cache, answers, and has it after the next start.

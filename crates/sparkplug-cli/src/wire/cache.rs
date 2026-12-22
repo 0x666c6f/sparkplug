@@ -3,6 +3,10 @@
 //! A full SSD prefix cache takes 0.15 s to open, and its one flush takes longer when the drive is
 //! busy. So [`open_ssd`] starts that on a thread of its own as soon as the artifact is checked, and
 //! [`pool`], which needs the result, comes after the weights: they take longer still.
+//!
+//! A directory that cannot be used is a mistake, and the program does not start. A drive that is full is
+//! none, and it may be so at any restart: if not even the few blocks are left that an open has to write, the
+//! program goes on without the SSD prefix cache.
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -15,7 +19,7 @@ use sparkplug_core::telemetry::Telemetry;
 use sparkplug_core::HostStatePool;
 use sparkplug_format::reader::MmapStore;
 use sparkplug_ssd_cache::pool::{namespace, this_build};
-use sparkplug_ssd_cache::{OpenReport, SsdCacheConfig, SsdCacheError, SsdMonitor, SsdPrefixCache, SsdStatePool};
+use sparkplug_ssd_cache::{OpenReport, SsdCacheConfig, SsdCacheError, SsdMonitor, SsdPoolStats, SsdPrefixCache, SsdStatePool, Stats};
 
 use crate::cli::EngineArgs;
 use crate::fail::{Fail, Result, UNCLASSIFIED};
@@ -59,10 +63,18 @@ pub fn pool(slots: HostStatePool, e: &EngineArgs, ssd: Option<Opening>, backend:
         StateError::Exhausted(why) => Fail::usage(format!("--ram-tier: {why}")),
         other => other.into(),
     })?;
-    let mut monitors = Monitors { ram: ram.ram_tier_monitor(), ssd: None };
+    let mut monitors = Monitors { ram: ram.ram_tier_monitor(), ssd: None, without: None };
     let Some(Opening { dir, cfg, thread }) = ssd else { return Ok((Box::new(ram), monitors)) };
     let asked = Instant::now();
-    let (cache, r) = thread.join().map_err(|_| Fail::new(UNCLASSIFIED, "--ssd-cache: opening it panicked"))??;
+    let (cache, r) = match thread.join().map_err(|_| Fail::new(UNCLASSIFIED, "--ssd-cache: opening it panicked"))? {
+        Err(e @ SsdCacheError::Full(_)) => {
+            tracing::error!("{e}; going on without it: nothing is saved before a start that finds room");
+            let store = Stats { budget_bytes: cfg.budget_bytes, writes_disabled: true, ..Stats::default() };
+            monitors.without = Some(SsdPoolStats { store, ..SsdPoolStats::default() });
+            return Ok((Box::new(ram), monitors));
+        }
+        opened => opened?,
+    };
     tracing::info!(
         "SSD prefix cache {}: restore points {}, {:.3} of {:.3} GiB, opened in {:.3} s beside the weights, which held up the start for {:.3} s",
         dir.display(),
@@ -85,6 +97,8 @@ fn gib(bytes: u64) -> f64 {
 pub struct Monitors {
     ram: Option<TierMonitor>,
     ssd: Option<SsdMonitor>,
+    /// What `/metrics` says for an SSD prefix cache that found no room: it saves nothing.
+    without: Option<SsdPoolStats>,
 }
 
 impl Monitors {
@@ -100,6 +114,9 @@ impl Monitors {
         }
         if let Some(ssd) = self.ssd {
             telemetry.add_source(Box::new(move |page| ssd.stats().iter().for_each(|s| s.render_prometheus(page))));
+        }
+        if let Some(stats) = self.without {
+            telemetry.add_source(Box::new(move |page| stats.render_prometheus(page)));
         }
     }
 }

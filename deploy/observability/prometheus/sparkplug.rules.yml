@@ -171,7 +171,7 @@ groups:
           severity: info
         annotations:
           summary: "Conversations on {{ $labels.instance }} are not saved on the SSD"
-          description: "The next restart forgets them, and nothing else is lost. Either a write to --ssd-cache failed, and nothing is written until the next start, or there is no room: in --ssd-cache-budget, or on a drive with less than 16 GiB free. The log says which."
+          description: "The next restart forgets them, and nothing else is lost. Either there is no room, in --ssd-cache-budget or on a drive with less than 16 GiB free: they are saved as soon as there is. Or writes_disabled is 1, because a write failed or the start found no room at all: then nothing is saved until the next start. The log says which."
 
       # ------------------------------------------------------------------------- does it tell all
       - alert: SparkplugRecordsLost

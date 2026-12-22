@@ -17,7 +17,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::manifest::{read_all, replay, snapshot_ops, write_generation, Manifest, Replayed};
+use super::manifest::{read_all, replay, resume_generation, snapshot_ops, write_generation, Manifest, Replayed};
 use super::{IoMode, OpenReport, Segment, State};
 use crate::format::{
     manifest_file_name, parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, BLOCK, LOCK_FILE, MARKER_FILE, TMP_SUFFIX,
@@ -25,7 +25,7 @@ use crate::format::{
 use crate::index::{Index, Rec};
 use crate::key::Namespace;
 use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
-use crate::SsdCacheError;
+use crate::{is_full, SsdCacheError};
 
 /// What recovery hands to the writer, besides the state it shares with the readers.
 pub(crate) struct Recovered {
@@ -234,10 +234,17 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     ids.sort_unstable();
     next_segment = next_segment.max(ids.last().map_or(0, |last| last + 1));
     let generation = generations.first().copied().unwrap_or(0) + 1;
-    let manifest = write_generation(vfs, &dir, ns.key(), layout, generation, next_txn, next_seq, next_segment, snapshot_ops(&index))
-        .map_err(|e| io_err("writing the manifest", e))?;
-    report.generation = generation;
-    for g in generations {
+    let manifest = match (write_generation(vfs, &dir, ns.key(), layout, generation, next_txn, next_seq, next_segment, snapshot_ops(&index)), &chosen) {
+        (Ok(manifest), _) => manifest,
+        // The one that is there says the same, but for what was found to be lost.
+        (Err(e), Some(old)) if is_full(&e) && old.complete => {
+            tracing::warn!(dir = %dir.display(), "SSD prefix cache: the filesystem is full; going on with the manifest that is there");
+            resume_generation(vfs, &dir, old, &gone, next_seq, next_segment).map_err(|e| io_err("going on with the manifest", e))?
+        }
+        (Err(e), _) => return Err(io_err("writing the manifest", e)),
+    };
+    report.generation = manifest.generation;
+    for g in generations.into_iter().filter(|&g| g != manifest.generation) {
         let _ = vfs.remove_file(&dir.join(manifest_file_name(g)));
     }
     for name in leftovers {

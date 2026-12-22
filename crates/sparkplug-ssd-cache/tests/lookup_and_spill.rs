@@ -174,6 +174,9 @@ impl VFile for MeteredFile {
     fn punch(&self, offset: u64, len: u64) -> io::Result<bool> {
         self.file.punch(offset, len)
     }
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<bool> {
+        self.file.reserve(offset, len)
+    }
     fn try_lock(&self) -> io::Result<bool> {
         self.file.try_lock()
     }

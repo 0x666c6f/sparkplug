@@ -11,6 +11,9 @@ use sparkplug_core::ids::ArchId;
 use sparkplug_core::telemetry::Telemetry;
 use sparkplug_diag::{Meta, Reason, Redactor};
 use sparkplug_format::header::FileHeader;
+use sparkplug_ssd_cache::os::OsVfs;
+use sparkplug_ssd_cache::vfs::Vfs;
+use sparkplug_ssd_cache::SsdCacheConfig;
 
 fn doctor(args: &[&str]) -> (i32, Value) {
     let o = run(&[&["doctor", "--json"], args].concat());
@@ -169,9 +172,12 @@ fn the_cache_directory_is_left_alone() {
     std::fs::create_dir(&empty).unwrap();
     let first = run(&["run", s(&fixture().artifact), "-p", "hello", "--max-tokens", "2", "--ssd-cache", s(&used)]);
     assert_eq!(code(&first), 0, "{}", stderr(&first));
+    // On a drive with less than that free the cache would save nothing.
+    let room = OsVfs.free_bytes(dir.path()).unwrap() >= SsdCacheConfig::default().min_free_bytes;
+    let expected = if room { "ok" } else { "warn" };
     for cache in [&new, &empty, &used] {
         let (exit, v) = doctor(&[s(&fixture().artifact), "--port", "0", "--ssd-cache", s(cache)]);
-        assert_eq!((exit, check(&v, "ssd_cache")["status"].as_str()), (0, Some("ok")), "{v}");
+        assert_eq!((exit, check(&v, "ssd_cache")["status"].as_str()), (0, Some(expected)), "{v}");
     }
     assert!(!dir.path().join("a").exists() && std::fs::read_dir(&empty).unwrap().next().is_none());
 }

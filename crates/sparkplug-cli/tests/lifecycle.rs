@@ -698,6 +698,44 @@ fn a_directory_that_cannot_be_used_fails_the_start_with_exit_code_6() {
     refused(&cache, "SSD prefix cache is in use");
 }
 
+/// A drive that is full is nobody's mistake, and it may be so at any restart: a server that can save nothing serves
+/// all the same. A process that may write no byte to any file stands in for the drive, and is worse than one: there
+/// a file can still be written where it has storage, and the cache goes on (`store::tests` in sparkplug-ssd-cache).
+#[test]
+fn a_full_drive_does_not_keep_a_server_from_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (used, new) = (dir.path().join("used"), dir.path().join("new"));
+    let text = "A tiny model reads the text and writes it back. ".repeat(8);
+    let stopped = |mut srv: Server| {
+        srv.signal(SIGTERM);
+        assert_eq!(srv.wait(Duration::from_secs(60)), Some(0), "{}", srv.log.join("\n"));
+        srv.log.join("\n")
+    };
+    let on_a_full_drive = |cache: &Path| {
+        let mut c = common::bin_under("trap '' XFSZ; ulimit -f 0");
+        c.args(["serve", s(&fixture().artifact), "--port", "0", "--max-context", "1024", "--checkpoint-budget", "64MiB", "--ssd-cache", s(cache)]);
+        Server::try_start(c).unwrap_or_else(|(code, log)| panic!("exit code {code:?}: {log}"))
+    };
+    let ssd = |srv: &Server, name: &str| metric(&srv.get("/metrics").1, &format!("sparkplug_ssd_prefix_cache_{name}"));
+
+    let srv = Server::start(&["--ssd-cache", s(&used)]);
+    let (answer, prompt, _) = chat(&srv, &text);
+    stopped(srv);
+    for cache in [&used, &new] {
+        let srv = on_a_full_drive(cache);
+        assert_eq!(chat(&srv, &text), (answer.clone(), prompt, 0));
+        assert_eq!((ssd(&srv, "writes_disabled"), ssd(&srv, "budget_bytes")), (Some(1.0), Some((64u64 << 30) as f64)));
+        let log = stopped(srv);
+        assert!(log.contains("ERROR") && log.contains("no room: ") && log.contains(s(cache)), "{log}");
+    }
+    // With room again both are caches like any other, and what was saved is there.
+    for (cache, cached) in [(&used, prompt - 1), (&new, 0), (&new, prompt - 1)] {
+        let srv = Server::start(&["--ssd-cache", s(cache)]);
+        assert_eq!((chat(&srv, &text), ssd(&srv, "writes_disabled")), ((answer.clone(), prompt, cached), Some(0.0)));
+        stopped(srv);
+    }
+}
+
 /// `run` leaves its prefix for the next `run`.
 #[test]
 fn a_run_resumes_from_the_run_before() {

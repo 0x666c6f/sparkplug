@@ -26,10 +26,7 @@ use crate::format::{
 use crate::index::{KeyMap, Rec, Removed};
 use crate::key::Key;
 use crate::vfs::OpenOpts;
-use crate::SsdCacheError;
-
-/// Deletions per manifest frame. A deletion is durable on its own, so a long list may be split.
-const DEL_FRAME_OPS: usize = 1 << 16;
+use crate::{is_full, SsdCacheError};
 
 /// How stale the count of other namespaces' bytes may be while this one is within its budget.
 const FOREIGN_SCAN_INTERVAL: Duration = Duration::from_secs(1);
@@ -73,6 +70,8 @@ pub(crate) struct Writer {
     sh: Arc<Shared>,
     rx: Receiver<Msg>,
     manifest: Manifest,
+    /// Not rewritten before it is longer than this: the last time there was no room for a new one.
+    rewrite_past: u64,
     /// The log segment appended to. A new one is started after every open.
     active: Option<u32>,
     next_seq: u64,
@@ -85,12 +84,22 @@ pub(crate) struct Writer {
     scratch: Vec<u8>,
 }
 
+/// Where the records are, in the order [`Writer::punch_all`] wants.
+fn locs_of(removed: &[Removed]) -> Vec<Loc> {
+    let mut locs: Vec<Loc> = removed.iter().map(|r| r.loc).collect();
+    locs.sort_unstable_by_key(|l| (l.segment, l.offset));
+    locs
+}
+
 impl Writer {
     pub fn new(sh: Arc<Shared>, rx: Receiver<Msg>, r: Recovered) -> Writer {
+        let mut manifest = r.manifest;
+        manifest.hold_room(sh.sizes.manifest_slack);
         Writer {
             sh,
             rx,
-            manifest: r.manifest,
+            manifest,
+            rewrite_past: 0,
             active: None,
             next_seq: r.next_seq,
             next_segment: r.next_segment,
@@ -134,7 +143,7 @@ impl Writer {
         self.housekeeping();
         // The LRU order of this run, for the next one.
         let touches = self.take_touches();
-        if !touches.is_empty() && !self.disabled() {
+        if !touches.is_empty() && !self.disabled() && self.manifest.hold() {
             if let Err(e) = self.manifest.append(touches, self.next_seq, self.next_segment, &mut self.scratch) {
                 self.fail("saving the LRU order", &e);
             }
@@ -186,7 +195,7 @@ impl Writer {
                 let st = self.sh.lock();
                 st.index.strips() + st.index.checkpoints()
             };
-            if self.manifest.len > self.sh.sizes.manifest_slack + 2 * snapshot_bytes(records) {
+            if self.manifest.len > self.rewrite_past.max(self.sh.sizes.manifest_slack + 2 * snapshot_bytes(records)) {
                 self.rewrite_manifest();
             }
         }
@@ -195,7 +204,7 @@ impl Writer {
     /// Enforces the budget on what recovery found (it may have been lowered since the last run).
     pub fn settle(&mut self) {
         if !self.make_room(0) {
-            tracing::warn!("SSD prefix cache: over its budget at open with nothing left to evict");
+            tracing::warn!("SSD prefix cache: over the budget or too little free on the filesystem, and nothing more to give up: nothing is saved for now");
         }
     }
 
@@ -570,38 +579,51 @@ impl Writer {
         if removed.is_empty() {
             return;
         }
-        {
-            let mut st = self.sh.lock();
-            for r in &removed {
-                if let Some(s) = st.segments.get_mut(&r.loc.segment) {
-                    s.live = s.live.saturating_sub(1);
-                }
-            }
-        }
         if evicted {
             let c = &self.sh.counters;
             add(&c.evicted_checkpoints, removed.iter().filter(|r| r.kind == Kind::Checkpoint).count() as u64);
             add(&c.evicted_strips, removed.iter().filter(|r| r.kind == Kind::Kv).count() as u64);
             add(&c.evicted_bytes, removed.iter().map(|r| r.loc.stored_bytes).sum());
         }
-        let mut locs: Vec<Loc> = removed.iter().map(|r| r.loc).collect();
-        locs.sort_unstable_by_key(|l| (l.segment, l.offset));
         if self.disabled() {
             // Nothing can be made durable any more: the records stay on disk and come back at the next open.
-            return self.account_dead(&locs);
+            return self.leave(&removed);
         }
         if let Some(o) = &self.sh.observer {
             o.deleting(&removed.iter().map(|r| (r.kind, r.key)).collect::<Vec<_>>());
         }
-        let mut ops: Vec<Op> = removed.iter().map(|r| Op::Del { kind: r.kind, key: r.key, loc: r.loc }).collect();
+        let mut ops: Vec<Op> = removed.iter().map(Removed::op).collect();
         ops.extend(self.take_touches());
-        for frame in ops.chunks(DEL_FRAME_OPS) {
+        // Every deletion is durable on its own, so a long list may be split.
+        let mut named = &removed[..];
+        for frame in ops.chunks(self.sh.sizes.del_frame) {
             if let Err(e) = self.manifest.append(frame.to_vec(), self.next_seq, self.next_segment, &mut self.scratch) {
                 self.fail("recording deletions in the manifest", &e);
-                return self.account_dead(&locs);
+                return self.leave(named);
+            }
+            let (gone, rest) = named.split_at(frame.len().min(named.len()));
+            named = rest;
+            self.release(gone);
+            // At once: on a full filesystem the next frame needs what this one gives back.
+            self.punch_all(&locs_of(gone));
+            self.manifest.hold();
+        }
+    }
+
+    /// Their log segments do not have to stay for these records any longer.
+    fn release(&mut self, removed: &[Removed]) {
+        let mut st = self.sh.lock();
+        for r in removed {
+            if let Some(s) = st.segments.get_mut(&r.loc.segment) {
+                s.live = s.live.saturating_sub(1);
             }
         }
-        self.punch_all(&locs);
+    }
+
+    /// Records that left the index and stay on disk.
+    fn leave(&mut self, removed: &[Removed]) {
+        self.release(removed);
+        self.account_dead(&locs_of(removed));
     }
 
     /// Evicts least-recently-used GDP checkpoints, and the KV strips only they needed, until
@@ -623,7 +645,7 @@ impl Writer {
     }
 
     /// Ensures `need` more bytes fit within the budget and above the free-space reserve, evicting
-    /// if they do not. `false` if they cannot be made to fit.
+    /// if they do not. `false` if they cannot be made to fit, or if nothing can be recorded for now.
     fn make_room(&mut self, need: u64) -> bool {
         let sizes = self.sh.sizes;
         // Other namespaces are counted from a listing at most this old while there is room, and
@@ -634,6 +656,8 @@ impl Writer {
                 self.scan_foreign();
                 fresh = true;
             }
+            // Before anything is counted: it may take some of what is free.
+            let recordable = self.disabled() || self.manifest.hold();
             let live = self.sh.lock().index.live_bytes();
             let open = self.txn.as_ref().map_or(0, |t| t.bytes);
             let used = live + open + self.dead_bytes + self.foreign_bytes + self.manifest.len;
@@ -641,7 +665,7 @@ impl Writer {
             // A filesystem that cannot say how much is free is not a reason to stop.
             let free = self.sh.vfs.free_bytes(&self.sh.dir).unwrap_or(u64::MAX);
             let short = sizes.min_free.saturating_add(need).saturating_sub(free);
-            if over == 0 && short == 0 {
+            if over == 0 && short == 0 && recordable {
                 return true;
             }
             if self.disabled() {
@@ -657,7 +681,7 @@ impl Writer {
             }
             // A little more than asked, so that the next chunks do not each pay a manifest flush.
             let headroom = if over > 0 { (sizes.budget / 32).min(sizes.segment) } else { 0 };
-            if self.evict(over.max(short) + headroom) == 0 {
+            if !recordable || self.evict(over.max(short) + headroom) == 0 {
                 return false;
             }
         }
@@ -712,14 +736,19 @@ impl Writer {
     // ---- readers' findings --------------------------------------------------------------------
 
     /// Deletes what readers found corrupt — a KV strip takes everything below it, a GDP checkpoint
-    /// only itself and the strips nothing else needs — and prunes the nodes they left unpinned.
+    /// only itself and the strips nothing else needs — and prunes the nodes they left unpinned. No lookup
+    /// finds any of it, so it can wait until it can be recorded.
     fn process_drops(&mut self) {
         let mut removed = vec![];
+        let none = {
+            let st = self.sh.lock();
+            st.drops.is_empty() && st.prune.is_empty()
+        };
+        if none || !(self.disabled() || self.manifest.hold()) {
+            return;
+        }
         {
             let mut st = self.sh.lock();
-            if st.drops.is_empty() && st.prune.is_empty() {
-                return;
-            }
             for (kind, key) in std::mem::take(&mut st.drops) {
                 match kind {
                     Kind::Kv => {
@@ -806,11 +835,11 @@ impl Writer {
 
     /// Replaces a manifest that is mostly history by a snapshot of the live index.
     fn rewrite_manifest(&mut self) {
-        let ops = {
+        let (ops, touched) = {
             let mut st = self.sh.lock();
             // Their ticks are in the snapshot.
-            st.touched.clear();
-            snapshot_ops(&st.index)
+            let touched = std::mem::take(&mut st.touched);
+            (snapshot_ops(&st.index), touched)
         };
         let sh = self.sh.clone();
         let old = self.manifest.generation;
@@ -819,7 +848,14 @@ impl Writer {
                 self.manifest = m;
                 // Not flushed: if the unlink is lost, the next open finds two generations and takes the newer.
                 let _ = sh.vfs.remove_file(&sh.dir.join(manifest_file_name(old)));
+                self.manifest.hold_room(sh.sizes.manifest_slack);
+                self.rewrite_past = 0;
                 add(&sh.counters.manifest_rewrites, 1);
+            }
+            // The old one is as it was. It gets longer, and there may be room when it has grown by as much again.
+            Err(e) if is_full(&e) => {
+                sh.lock().touched.extend(touched);
+                self.rewrite_past = self.manifest.len + sh.sizes.manifest_slack;
             }
             Err(e) => self.fail("rewriting the manifest", &e),
         }

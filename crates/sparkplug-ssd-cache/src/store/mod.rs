@@ -66,8 +66,14 @@ pub struct SsdCacheConfig {
     pub read_buffer_bytes: u64,
     /// Threads of the BLAKE3 pool.
     pub hash_threads: usize,
-    /// The manifest is rewritten as a snapshot once it exceeds twice a snapshot's size by this much.
+    /// The manifest is rewritten as a snapshot once it exceeds twice a snapshot's size by this much. It
+    /// also holds storage for that much more, on top of the budget: a filesystem that has nothing left
+    /// must still take the frame that says what is deleted, or nothing could ever be given back.
     pub manifest_slack_bytes: u64,
+    /// Deletions the manifest records at a time. Their storage goes back before the next ones are recorded.
+    /// A frame of them (56 B each) has to fit into a quarter of `manifest_slack_bytes`: without that much in
+    /// hand nothing is deleted.
+    pub deletions_per_frame: usize,
     pub io: IoMode,
     pub observer: Option<Arc<dyn Observer>>,
     /// Tokens a restore must save over the prefix cache in RAM to be worth reading the drive. One that
@@ -96,6 +102,7 @@ impl Default for SsdCacheConfig {
             read_buffer_bytes: 32 << 20,
             hash_threads: 4,
             manifest_slack_bytes: 1 << 20,
+            deletions_per_frame: 1 << 12,
             io: IoMode::Auto,
             observer: None,
             min_gain: 128,
@@ -117,6 +124,7 @@ impl std::fmt::Debug for SsdCacheConfig {
             .field("read_buffer_bytes", &self.read_buffer_bytes)
             .field("hash_threads", &self.hash_threads)
             .field("manifest_slack_bytes", &self.manifest_slack_bytes)
+            .field("deletions_per_frame", &self.deletions_per_frame)
             .field("io", &self.io)
             .field("min_gain", &self.min_gain)
             .field("idle_delay", &self.idle_delay)
@@ -135,6 +143,7 @@ pub(crate) struct Sizes {
     pub chunk: u64,
     pub read_buffer: u64,
     pub manifest_slack: u64,
+    pub del_frame: usize,
 }
 
 impl Sizes {
@@ -156,6 +165,7 @@ impl Sizes {
             chunk,
             read_buffer: align_up(cfg.read_buffer_bytes, BLOCK).max(record),
             manifest_slack: cfg.manifest_slack_bytes,
+            del_frame: cfg.deletions_per_frame.max(1),
         })
     }
 }

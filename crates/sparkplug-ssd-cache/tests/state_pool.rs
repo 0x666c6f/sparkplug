@@ -655,6 +655,62 @@ fn a_spill_there_is_no_room_for_is_given_up_and_stays_counted() {
     assert_eq!((e.restore_points(), e.ssd().unsaved_slots), (vec![960, 999, 1_088, 1_099], 0));
 }
 
+/// Whoever serves for weeks sees a full drive come and go. What was refused meanwhile is saved without a
+/// request to its slot: after a while, or at once if it is asked for because the process ends.
+#[test]
+fn what_found_no_room_is_tried_again() {
+    let full = |retry: Duration| {
+        let mut setup = Setup::default();
+        setup.ssd.min_free_bytes = 1 << 20;
+        let mut e = Engine::with(setup);
+        e.fs.set_capacity(1 << 20);
+        let monitor = e.pool.monitor().unwrap();
+        monitor.retry_every(retry);
+        for seed in 1..3 {
+            e.request(&stream(seed, 1_000), &[]);
+        }
+        while e.unit().unwrap() < Duration::from_secs(1) {}
+        assert_eq!((e.ssd().unsaved_slots, monitor.has_work()), (2, false));
+        (e, monitor)
+    };
+    let until = |e: &mut Engine, done: &dyn Fn(&SsdPoolStats) -> bool| {
+        let started = Instant::now();
+        while !done(&e.ssd()) {
+            e.unit();
+            assert!(started.elapsed() < WAIT, "it is not tried again: {:?}", e.ssd());
+        }
+        started.elapsed()
+    };
+    let (mut e, _) = full(Duration::from_millis(50));
+    let refused = e.ssd().store.txns_refused;
+    let took = until(&mut e, &|s| s.store.txns_refused == refused + 4);
+    assert!(took >= Duration::from_millis(50), "both slots twice in {took:?}");
+    e.fs.set_capacity(64 << 20);
+    until(&mut e, &|s| s.unsaved_slots == 0);
+    assert_eq!((e.unit(), e.restore_points()), (None, vec![960, 960, 999, 999]));
+
+    // At the end of the process, with room and without.
+    for (capacity, unsaved) in [(64 << 20, 0), (1 << 20, 2)] {
+        let (mut e, monitor) = full(Duration::from_secs(3_600));
+        assert_eq!(e.unit(), Some(Duration::from_secs(1)), "somebody may ask for it at any time");
+        e.fs.set_capacity(capacity);
+        monitor.retry_now();
+        assert!(monitor.has_work());
+        e.idle();
+        assert_eq!((e.ssd().unsaved_slots, monitor.has_work(), e.unit()), (unsaved, false, None), "it was the last time");
+        monitor.retry_now();
+        assert!(!monitor.has_work(), "nobody would come to it");
+    }
+    // A slot that its next request takes waits for nothing.
+    let (mut e, _) = full(Duration::from_secs(3_600));
+    e.fs.set_capacity(64 << 20);
+    for seed in 1..3 {
+        e.request(&stream(seed, 1_000), &[]);
+    }
+    e.idle();
+    assert_eq!(e.ssd().unsaved_slots, 0);
+}
+
 #[test]
 fn the_engine_never_waits_for_a_writer_that_falls_behind() {
     let mut setup = Setup { anchor_interval: 128, ..Setup::default() };

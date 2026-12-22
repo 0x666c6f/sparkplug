@@ -4,23 +4,59 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::format::{align_up, manifest_file_name, Frame, Kind, Layout, ManifestHeader, Op, BLOCK, MANIFEST_HEADER_BYTES, TMP_SUFFIX};
-use crate::index::Index;
+use crate::index::{Index, Removed};
+use crate::is_full;
 use crate::key::Key;
 use crate::vfs::{OpenOpts, VFile, Vfs};
 
 /// Operations per frame of a snapshot: bounds what one damaged frame can cost.
 const SNAPSHOT_FRAME_OPS: usize = 4096;
 
-/// The manifest generation this process appends to. It wrote every byte of it.
+/// The manifest generation this process appends to. It wrote every byte of it, unless there was no room for a
+/// generation of its own ([`resume_generation`]).
 pub(crate) struct Manifest {
     pub file: Arc<dyn VFile>,
     pub len: u64,
     pub generation: u64,
     /// The transaction number of the next frame.
     pub next_txn: u64,
+    /// The storage it takes at a time for the frames to come, and up to where it has some.
+    room: u64,
+    held: u64,
 }
 
 impl Manifest {
+    fn new(file: Arc<dyn VFile>, len: u64, generation: u64, next_txn: u64) -> Manifest {
+        Manifest { file, len, generation, next_txn, room: 0, held: 0 }
+    }
+
+    /// Holds storage for the frames to come from here on: `room` bytes at a time, and more when half of it is
+    /// used. A filesystem that has nothing left then still takes the frame that says what is deleted, and the
+    /// deletion gives it storage back.
+    pub fn hold_room(&mut self, room: u64) {
+        self.room = room;
+        self.hold();
+    }
+
+    /// Looks after that storage. Returns whether a quarter of `room` is there at least, or this filesystem
+    /// holds none for anybody: whether the next deletions can be recorded.
+    pub fn hold(&mut self) -> bool {
+        let end = align_up(self.len, BLOCK);
+        // On a full filesystem there may be as much as the last process has left.
+        for part in [self.room, self.room / 2, self.room / 4] {
+            if self.room == 0 || self.held >= end + self.room / 2 {
+                break;
+            }
+            match self.file.reserve(end, part) {
+                Ok(true) => self.held = self.held.max(end + part),
+                Err(e) if is_full(&e) => {}
+                // It never will.
+                _ => self.room = 0,
+            }
+        }
+        self.room == 0 || self.held >= end + self.room / 4
+    }
+
     /// Appends one frame and makes it durable: the commit point of whatever `ops` say. On an
     /// error nothing may be assumed about the frame; the caller stops writing for good.
     ///
@@ -36,6 +72,7 @@ impl Manifest {
         self.file.sync_data()?;
         self.len = at + scratch.len() as u64;
         self.next_txn += 1;
+        self.hold();
         Ok(())
     }
 }
@@ -78,6 +115,8 @@ pub(crate) fn snapshot_bytes(records: u64) -> u64 {
 
 /// Writes generation `generation` holding `ops` as its snapshot: to a temporary file, flushed,
 /// renamed into place, and the directory flushed. Only then does the generation exist.
+///
+/// If it fails for want of room ([`is_full`]), everything is as it was before.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_generation(
     vfs: &Arc<dyn Vfs>,
@@ -109,16 +148,50 @@ pub(crate) fn write_generation(
     }
     let name = manifest_file_name(generation);
     let (tmp, path) = (dir.join(format!("{name}{TMP_SUFFIX}")), dir.join(&name));
-    let file = vfs.open(&tmp, OpenOpts::CREATE)?;
-    if file.size()? != 0 {
-        // Left by a crash in the middle of an earlier rewrite.
-        file.set_len(0)?;
+    let write = || {
+        let file = vfs.open(&tmp, OpenOpts::CREATE)?;
+        if file.size()? != 0 {
+            // Left by a crash in the middle of an earlier rewrite.
+            file.set_len(0)?;
+        }
+        file.write_at(0, &buf)?;
+        file.sync_data()?;
+        vfs.rename(&tmp, &path)?;
+        Ok(file)
+    };
+    let file = write().inspect_err(|e| {
+        if is_full(e) {
+            // What there is of it takes room that others need.
+            let _ = vfs.remove_file(&tmp);
+        }
+    })?;
+    // From here on it may be there after a crash, or not. That is no question of room, whatever the error says.
+    vfs.sync_dir(dir).map_err(io::Error::other)?;
+    Ok(Manifest::new(file, buf.len() as u64, generation, txn))
+}
+
+/// Goes on with the whole generation `old` where the last process left it, because there is no room for a new
+/// one. `gone` is what it names and the index does not hold.
+///
+/// A torn tail stays until the next frame is written over it: to cut it off would give away the storage that the
+/// last process held behind it.
+pub(crate) fn resume_generation(vfs: &Arc<dyn Vfs>, dir: &Path, old: &Replayed, gone: &[Removed], next_seq: u64, next_segment: u32) -> io::Result<Manifest> {
+    let file = vfs.open(&dir.join(manifest_file_name(old.header.generation)), OpenOpts::WRITE)?;
+    // What was read is not all on the drive if the last process was killed before a flush, or if one failed: then
+    // the frame stays in memory, and no later flush takes it along. That can be the last frame only, and it lies
+    // in blocks of its own. The snapshot was flushed before it got its name.
+    let mut scratch = vec![];
+    if let Some(last) = old.frames[old.header.snapshot_frames as usize..].last() {
+        last.encode(&mut scratch);
+        file.write_at(old.end - scratch.len() as u64, &scratch)?;
     }
-    file.write_at(0, &buf)?;
     file.sync_data()?;
-    vfs.rename(&tmp, &path)?;
     vfs.sync_dir(dir)?;
-    Ok(Manifest { file, len: buf.len() as u64, generation, next_txn: txn })
+    let mut manifest = Manifest::new(file, old.end, old.header.generation, old.header.first_txn + old.frames.len() as u64);
+    if !gone.is_empty() {
+        manifest.append(gone.iter().map(Removed::op).collect(), next_seq, next_segment, &mut scratch)?;
+    }
+    Ok(manifest)
 }
 
 /// A manifest generation as read back.
@@ -126,6 +199,8 @@ pub(crate) struct Replayed {
     pub header: ManifestHeader,
     /// The valid frames, in order, up to the first that is not.
     pub frames: Vec<Frame>,
+    /// Where the last of them ends.
+    pub end: u64,
     /// Whether every frame of the snapshot was among them.
     pub complete: bool,
     /// Whether bytes followed the last valid frame.
@@ -155,7 +230,7 @@ pub(crate) fn replay(bytes: &[u8]) -> Option<Replayed> {
         frames.push(frame);
     }
     let complete = frames.len() >= header.snapshot_frames as usize;
-    Some(Replayed { header, frames, complete, torn_tail: at < bytes.len() })
+    Some(Replayed { header, frames, end: at as u64, complete, torn_tail: at < bytes.len() })
 }
 
 /// Reads a whole file.

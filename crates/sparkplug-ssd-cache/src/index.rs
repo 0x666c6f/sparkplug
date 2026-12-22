@@ -12,7 +12,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::format::{strip_start, Kind, Loc};
+use crate::format::{strip_start, Kind, Loc, Op};
 use crate::key::Key;
 
 /// Prefix keys are SHA-256 output: their first eight bytes are already a perfect hash.
@@ -91,6 +91,13 @@ pub(crate) struct Removed {
     pub kind: Kind,
     pub key: Key,
     pub loc: Loc,
+}
+
+impl Removed {
+    /// What the manifest says about it.
+    pub fn op(&self) -> Op {
+        Op::Del { kind: self.kind, key: self.key, loc: self.loc }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

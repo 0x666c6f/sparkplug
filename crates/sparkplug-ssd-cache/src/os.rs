@@ -104,6 +104,27 @@ impl Vfs for OsVfs {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl OsFile {
+    /// `Ok(false)` if the filesystem does not know `mode`.
+    fn fallocate(&self, mode: libc::c_int, offset: u64, len: u64) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return Ok(true);
+        }
+        // SAFETY: the descriptor is open for the duration of the call; fallocate touches no memory.
+        let rc = unsafe { libc::fallocate(self.file.as_raw_fd(), mode, offset as libc::off_t, len as libc::off_t) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => Ok(false),
+            _ => Err(e),
+        }
+    }
+}
+
 impl VFile for OsFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.file.read_exact_at(buf, offset)
@@ -129,31 +150,24 @@ impl VFile for OsFile {
         Ok(self.file.metadata()?.blocks() * 512)
     }
 
+    #[cfg(target_os = "linux")]
     fn punch(&self, offset: u64, len: u64) -> io::Result<bool> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            if len == 0 {
-                return Ok(true);
-            }
-            // SAFETY: the descriptor is open for the duration of the call; fallocate touches no memory.
-            let rc = unsafe {
-                libc::fallocate(self.file.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, offset as libc::off_t, len as libc::off_t)
-            };
-            if rc == 0 {
-                return Ok(true);
-            }
-            let e = io::Error::last_os_error();
-            match e.raw_os_error() {
-                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => Ok(false),
-                _ => Err(e),
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (offset, len);
-            Ok(false)
-        }
+        self.fallocate(libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, offset, len)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<bool> {
+        self.fallocate(libc::FALLOC_FL_KEEP_SIZE, offset, len)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn punch(&self, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn reserve(&self, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
     }
 
     fn try_lock(&self) -> io::Result<bool> {
@@ -245,6 +259,31 @@ mod tests {
         assert!(r[40 * BLOCK as usize..].iter().all(|&b| b == 0xA5));
         // Punching the same range again is harmless.
         assert!(f.punch(8 * BLOCK, 32 * BLOCK).unwrap());
+    }
+
+    #[test]
+    fn reserved_storage_changes_nothing_that_a_reader_sees() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest");
+        let f = OsVfs.open(&path, OpenOpts::CREATE).unwrap();
+        f.write_at(0, b"frame").unwrap();
+        f.sync_data().unwrap();
+        let before = f.allocated().unwrap();
+        if !f.reserve(BLOCK, 32 * BLOCK).unwrap() {
+            assert_eq!(f.allocated().unwrap(), before, "a filesystem that cannot says so, and leaves the file as it was");
+            return;
+        }
+        let held = f.allocated().unwrap();
+        assert!(f.size().unwrap() == 5 && held >= before + 32 * BLOCK, "{before} and then {held} bytes");
+        drop(f);
+        // Another process finds it, and what it writes there takes no more.
+        let f = OsVfs.open(&path, OpenOpts::WRITE).unwrap();
+        f.write_at(BLOCK, &[7; 3 * BLOCK as usize]).unwrap();
+        f.sync_data().unwrap();
+        assert_eq!((f.size().unwrap(), f.allocated().unwrap()), (4 * BLOCK, held));
+        let mut start = [1; BLOCK as usize];
+        f.read_at(0, &mut start).unwrap();
+        assert!(start.starts_with(b"frame") && start[5..].iter().all(|&b| b == 0));
     }
 
     #[test]

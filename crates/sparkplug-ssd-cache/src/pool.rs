@@ -54,6 +54,9 @@ const WRITER_IS_BUSY: Duration = Duration::from_millis(1);
 /// rest saved now, however low it was.
 const RATE_IS_KEPT: Duration = Duration::from_millis(100);
 
+/// How soon idle work that waits for room looks whether somebody wants it tried now.
+const NO_ROOM: Duration = Duration::from_secs(1);
+
 /// The namespace of an engine's slots: everything their bytes depend on besides the tokens
 /// (ADR-008, "Names"). `build` names the binary that computes them: [`this_build`].
 pub fn namespace(
@@ -138,6 +141,7 @@ impl<P: StatePool> SsdStatePool<P> {
             device_failed: false,
             last_request: Instant::now(),
             not_before: Instant::now(),
+            refused: None,
             counters: Arc::new(counters),
         };
         Ok(SsdStatePool { inner, ssd: Some(ssd) })
@@ -239,9 +243,17 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
     fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
         let inner = self.inner.maintain(backend);
         let spill = self.ssd.as_mut().and_then(|ssd| {
+            let now = ssd.counters.retry_now.load(Ordering::Relaxed);
+            ssd.retry(now);
             let next = ssd.maintain(&self.inner, backend);
+            let waits = ssd.waits_for_room();
             ssd.counters.has_work.store(next.is_some(), Ordering::Relaxed);
-            next
+            ssd.counters.waits_for_room.store(waits, Ordering::Relaxed);
+            if now {
+                // Last: until the line above, whoever asked could take it for done.
+                ssd.counters.retry_now.store(false, Ordering::Relaxed);
+            }
+            next.or(waits.then_some(NO_ROOM))
         });
         [inner, spill].into_iter().flatten().min()
     }
@@ -280,6 +292,12 @@ struct Counters {
     write_rate: AtomicU64,
     /// Not a count either: [`SsdMonitor::has_work`].
     has_work: AtomicBool,
+    /// Milliseconds until what found no room is tried again, 0 for not before the slot's next request.
+    retry_after: AtomicU64,
+    /// Whether anything waits for that.
+    waits_for_room: AtomicBool,
+    /// [`SsdMonitor::retry_now`] was called, and the pool has not come to it.
+    retry_now: AtomicBool,
 }
 
 /// What the SSD prefix cache does for an engine (`sparkplug_ssd_prefix_cache_*`).
@@ -351,7 +369,11 @@ impl SsdPoolStats {
             ("manifest_generation", "Number of the manifest in use; each rewrite raises it by one.", manifest_generation),
             ("unsaved_slots", "Slots of ended requests that are not on the SSD: what a crash would lose now, besides the running requests.", unsaved_slots),
             ("write_rate_limit_bytes", "Bytes a second that saving may write; 0 for no limit, as during a shutdown.", write_rate),
-            ("writes_disabled", "1 once a write or flush has failed: nothing more is written until a restart.", writes_disabled as u64),
+            (
+                "writes_disabled",
+                "1 once a write or flush has failed, or if there was no room at the start: nothing is saved until a restart.",
+                writes_disabled as u64,
+            ),
         ];
         let counters = [
             ("restores_total", "Requests that resumed from the SSD.", restores),
@@ -422,7 +444,24 @@ impl SsdMonitor {
     /// Whether the engine would save something now if it had nothing else to do. Not the same as an unsaved
     /// slot: one that found no room, or that a failed drive no longer takes, stays unsaved and is no work.
     pub fn has_work(&self) -> bool {
-        self.pool.has_work.load(Ordering::Relaxed)
+        self.pool.has_work.load(Ordering::Relaxed) || self.pool.retry_now.load(Ordering::Relaxed)
+    }
+
+    /// Has the engine try again this often to save what found no room. Until it is told so, such a slot waits
+    /// for its next request: the engine of a process that is about to end has no time to lose.
+    pub fn retry_every(&self, interval: Duration) {
+        set(&self.pool.retry_after, interval.as_millis() as u64);
+    }
+
+    /// Has it try once more now, and never again: for the end of a process that called
+    /// [`SsdMonitor::retry_every`]. It is done when [`SsdMonitor::has_work`] says so.
+    pub fn retry_now(&self) {
+        let c = &self.pool;
+        if c.retry_after.load(Ordering::Relaxed) > 0 && c.waits_for_room.load(Ordering::Relaxed) {
+            c.retry_now.store(true, Ordering::Relaxed);
+        }
+        // Not before that: a pool that waits for nothing any more is not asked again.
+        self.retry_every(Duration::ZERO);
     }
 
     /// [`SsdPrefixCache::mark`]: take one before a test of the device, for [`SsdMonitor::distrust`] once a
@@ -458,6 +497,8 @@ struct SlotNote {
     sent: Vec<Receipt>,
     /// One of them did not commit since the slot was released, and the slot was planned again.
     lost: bool,
+    /// Nor did it then: there is no room.
+    refused: bool,
 }
 
 impl SlotNote {
@@ -470,6 +511,7 @@ impl SlotNote {
     /// Nothing the slot holds waits to be written.
     fn settle(&mut self) {
         self.unsaved = false;
+        self.refused = false;
         self.sent.clear();
         self.ends.clear();
     }
@@ -495,6 +537,8 @@ struct Ssd {
     last_request: Instant,
     /// When the write rate allows the next unit.
     not_before: Instant,
+    /// Since when a slot waits for room.
+    refused: Option<Instant>,
     counters: Arc<Counters>,
 }
 
@@ -536,7 +580,7 @@ impl Ssd {
         note.policy = policy;
         // Whatever the writer still has of it, the next plan looks at the index again.
         note.sent.clear();
-        note.lost = false;
+        (note.lost, note.refused) = (false, false);
         // Where earlier turns ended, as far as this one continues them.
         note.ends.retain(|&p| p <= lease.restored_to);
         if policy == CachePolicy::Bypass {
@@ -710,13 +754,36 @@ impl Ssd {
 
     /// A transaction of the slot did not commit. If an eviction, or a record that failed its checks,
     /// took the path it was to extend, a second plan sees the index without it. If there was no room
-    /// there is still none, and the slot stays as it is until its next request.
+    /// there is still none, and the slot stays as it is until its next request, or until [`Ssd::retry`].
     fn lost(&mut self, slot: SlotId) {
         let note = self.note(slot);
         note.sent.clear();
-        if !std::mem::replace(&mut note.lost, true) {
+        if std::mem::replace(&mut note.lost, true) {
+            note.refused = true;
+            self.refused.get_or_insert_with(Instant::now);
+        } else {
             self.queue.push_back(slot);
         }
+    }
+
+    /// Gives what found no room one more try: `now`, or when it has waited for long enough.
+    fn retry(&mut self, now: bool) {
+        let after = Duration::from_millis(self.counters.retry_after.load(Ordering::Relaxed));
+        if !now && (after.is_zero() || self.refused.is_none_or(|since| since.elapsed() < after)) {
+            return;
+        }
+        self.refused = None;
+        for (slot, note) in self.slots.iter_mut().enumerate() {
+            if std::mem::take(&mut note.refused) {
+                self.queue.push_back(slot as SlotId);
+            }
+        }
+    }
+
+    /// Whether [`Ssd::retry`] will have something to do some day.
+    fn waits_for_room(&self) -> bool {
+        let given_up = self.device_failed || !self.cache.writes_enabled();
+        !given_up && self.counters.retry_after.load(Ordering::Relaxed) > 0 && self.slots.iter().any(|note| note.refused)
     }
 
     /// What of an idle slot is worth writing: the restore points the prefix cache keeps past the

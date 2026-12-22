@@ -1844,7 +1844,7 @@
       "id": 44,
       "type": "timeseries",
       "title": "SSD prefix cache, what is not saved",
-      "description": "Slots whose conversations a crash would lose now, saves refused for want of room in the budget or on the disk, and whether a failed write has ended saving until the next start.",
+      "description": "Slots whose conversations a crash would lose now, saves refused for want of room in the budget or on the disk (tried again every 30 s), and whether saving is off until the next start, after a failed write or a start that found no room at all.",
       "gridPos": {"h": 8, "w": 6, "x": 18, "y": 78},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {

@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE};
+use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE, TMP_SUFFIX};
 use crate::key::{chain, key_of};
 use crate::sim::{DirOps, Fault, OpKind, SimFs, Unsynced};
 use crate::testing::{audit, exact, fill_node, prompt, restore, spill, Collected};
+use crate::vfs::{OpenOpts, Vfs};
 use crate::NamespaceBuilder;
 
 const STRIDE: u64 = 8;
@@ -1288,6 +1289,295 @@ fn a_manifest_that_is_mostly_history_is_rewritten() {
     assert_eq!((report.replayed_generation, report.generation, report.checkpoints), (Some(2), 3, 1));
     assert_eq!(restored(&cache, &b), Some(32));
     assert_eq!(restored(&cache, &a), None);
+}
+
+/// A deletion has to be recorded before it gives anything back. The manifest holds storage for that.
+#[test]
+fn a_filesystem_with_nothing_left_does_not_stop_the_writing() {
+    let mut config = cfg(4 << 20);
+    config.manifest_slack_bytes = 16 * BLOCK;
+    config.deletions_per_frame = 2;
+    let run = |punch: bool| {
+        let rig = Rig::new();
+        rig.sim.set_punch_supported(punch);
+        let (cache, _) = rig.open(config.clone());
+        for seed in 0..40 {
+            spill(&cache, &path(seed, 4), &[32]);
+        }
+        rig.sim.fill();
+        // Each one takes the room of older ones, and the manifest more frames than it held storage for at first.
+        let new = (100..130).filter(|&seed| {
+            spill(&cache, &path(seed, 4), &[32]);
+            restored(&cache, &path(seed, 4)) == Some(32)
+        });
+        let new = new.count();
+        audit(&cache).unwrap();
+        let s = cache.stats();
+        (new, s.write_errors, s.writes_disabled, [0, 39].map(|seed| restored(&cache, &path(seed, 4))))
+    };
+    assert_eq!(run(true), (30, 0, false, [None, Some(32)]));
+    // A filesystem that holds nothing for a file cannot take the first deletion. What is there can be read.
+    assert_eq!(run(false), (0, 1, true, [None, Some(32)]));
+}
+
+#[test]
+fn what_finds_no_room_is_refused_until_there_is_some() {
+    let rig = Rig::new();
+    let mut config = cfg(1 << 20);
+    config.min_free_bytes = 100_000;
+    let (cache, _) = rig.open(config);
+    rig.sim.fill();
+    spill(&cache, &path(1, 4), &[32]);
+    let s = cache.stats();
+    assert_eq!((s.txns_refused, s.txns_committed, s.write_errors, s.writes_disabled), (1, 0, 0, false));
+    rig.sim.set_capacity(u64::MAX);
+    spill(&cache, &path(1, 4), &[32]);
+    assert_eq!(restored(&cache, &path(1, 4)), Some(32));
+}
+
+/// What a process can leave to one that starts on a full filesystem.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    Whole,
+    /// It ended in the middle of a frame.
+    Torn,
+    /// A log segment is gone, with the restore point of `path(1, 4)`.
+    Holed,
+}
+
+/// Restore points, each in a log segment of its own, on a filesystem that somebody else has filled since.
+fn left_full(left: Left) -> (Rig, SsdCacheConfig) {
+    let rig = Rig::new();
+    let mut config = cfg(1 << 20);
+    config.manifest_slack_bytes = 16 * BLOCK;
+    config.segment_bytes = 32 << 10;
+    let (cache, _) = rig.open(config.clone());
+    spill(&cache, &path(1, 4), &[32]);
+    let segment = cache.entries()[0].loc;
+    for seed in 2..8 {
+        spill(&cache, &path(seed, 4), &[32]);
+    }
+    assert_eq!(cache.stats().segments, 7);
+    drop(cache);
+    match left {
+        Left::Whole => {}
+        Left::Torn => {
+            let file = rig.sim.open(&rig.dir().join(manifest_file_name(1)), OpenOpts::WRITE).unwrap();
+            file.write_at(crate::format::align_up(file.size().unwrap(), BLOCK), &[7; 100]).unwrap();
+        }
+        Left::Holed => {
+            rig.sim.remove_file(&rig.segment_path(&segment)).unwrap();
+            rig.sim.sync_dir(&rig.dir()).unwrap();
+        }
+    }
+    rig.sim.fill();
+    (rig, config)
+}
+
+/// An open writes a manifest of its own, and goes on with the last one where there is no room for it.
+#[test]
+fn an_open_on_a_full_filesystem_goes_on_with_the_manifest_that_is_there() {
+    for left in [Left::Whole, Left::Torn, Left::Holed] {
+        let (rig, config) = left_full(left);
+        let first = (left != Left::Holed).then_some(32);
+        let manifests = || -> Vec<String> { rig.sim.list(&rig.dir()).unwrap().into_iter().map(|e| e.name).filter(|n| n.starts_with("MANIFEST")).collect() };
+        for torn in [left == Left::Torn, false] {
+            let (cache, report) = rig.open(config.clone());
+            assert_eq!((report.replayed_generation, report.generation, report.torn_tail), (Some(1), 1, torn), "{left:?}");
+            assert_eq!((restored(&cache, &path(1, 4)), restored(&cache, &path(2, 4))), (first, Some(32)), "{left:?}");
+            assert_eq!(manifests(), vec![manifest_file_name(1)], "{left:?}");
+            audit(&cache).unwrap();
+        }
+        // It is a manifest like any other: the next restore point takes the room of an older one.
+        let (cache, _) = rig.open(config.clone());
+        spill(&cache, &path(8, 4), &[32]);
+        assert!(!cache.stats().writes_disabled);
+        let there: Vec<Option<u64>> = (1..9).map(|seed| restored(&cache, &path(seed, 4))).collect();
+        assert!(there[7].is_some() && there.contains(&None), "{left:?}: {there:?}");
+        drop(cache);
+        rig.sim.set_capacity(u64::MAX);
+        let (cache, report) = rig.open(config);
+        assert_eq!((report.replayed_generation, report.generation, report.dropped_records), (Some(1), 2, 0), "{left:?}");
+        assert_eq!((1..9).map(|seed| restored(&cache, &path(seed, 4))).collect::<Vec<_>>(), there, "{left:?}");
+        audit(&cache).unwrap();
+    }
+}
+
+#[test]
+fn no_crash_of_an_open_on_a_full_filesystem_loses_an_entry() {
+    let mut states = 0;
+    for left in [Left::Whole, Left::Torn, Left::Holed] {
+        let (rig, config) = left_full(left);
+        let image = rig.sim.image();
+        let first = (left != Left::Holed).then_some(32);
+        for op in 0.. {
+            let rig = Rig { sim: SimFs::resume(&image), ..Rig::new() };
+            rig.sim.fill();
+            rig.sim.crash_at(op);
+            drop(rig.try_open(config.clone()));
+            let Some(cut) = rig.sim.crash_image() else { break };
+            for (bytes, dirs) in cut.variants(8) {
+                let rig = Rig { sim: cut.materialize(bytes, dirs), ..Rig::new() };
+                let state = format!("{left:?}, cut before operation {op} ({:?}), {bytes:?}, {dirs:?}", cut.interrupted);
+                let check = |cache: SsdPrefixCache| {
+                    audit(&cache).unwrap_or_else(|e| panic!("{state}: {e}"));
+                    assert_eq!((restored(&cache, &path(1, 4)), restored(&cache, &path(2, 4))), (first, Some(32)), "{state}");
+                };
+                rig.sim.fill();
+                match rig.try_open(config.clone()) {
+                    Ok((cache, _)) => check(cache),
+                    // The power cut took the storage that was held, and what is lost has to be recorded.
+                    Err(e) => assert!(left == Left::Holed && matches!(e, SsdCacheError::Full(_)), "{state}: {e}"),
+                }
+                rig.sim.set_capacity(u64::MAX);
+                check(rig.open(config.clone()).0);
+                states += 1;
+            }
+        }
+    }
+    assert!(states > 250, "{states} states");
+}
+
+/// What an open reads need not be on the drive: a process was killed before it flushed it, or the flush failed. On a
+/// full filesystem the open goes on with it all the same, and what it adds is worth nothing without it.
+#[test]
+fn what_an_open_on_a_full_filesystem_goes_on_with_is_on_the_drive_first() {
+    let (rig, config) = left_full(Left::Whole);
+    let (image, seeds) = (rig.sim.image(), 1..10);
+    let there = |cache: &SsdPrefixCache| seeds.clone().map(|seed| restored(cache, &path(seed, 4))).collect::<Vec<_>>();
+    let goes_on = |sim: SimFs, state: String| {
+        let rig = Rig { sim, ..Rig::new() };
+        rig.sim.fill();
+        // It gives up older restore points at once, and more for the new one.
+        let config = SsdCacheConfig { min_free_bytes: 64 << 10, ..config.clone() };
+        let (cache, report) = rig.open(config.clone());
+        for new in [false, true] {
+            if new {
+                spill(&cache, &path(9, 4), &[32]);
+            }
+            let left = there(&cache);
+            let rig = Rig { sim: rig.sim.image().materialize(Unsynced::Dropped, DirOps::Undone), ..Rig::new() };
+            let (cache, _) = rig.open(config.clone());
+            assert_eq!((there(&cache), cache.stats().corrupt_records), (left, 0), "{state}, new: {new}");
+        }
+        let saved = there(&cache)[8].is_some();
+        assert_eq!(there(&cache)[..7].contains(&None), saved, "{state}: it gives up nothing for nothing");
+        rig.sim.set_capacity(u64::MAX);
+        spill(&cache, &path(9, 4), &[32]);
+        assert_eq!((there(&cache)[8], cache.stats().write_errors), (Some(32), 0), "{state}");
+        (report.generation, saved)
+    };
+    let mut outcomes = vec![];
+    for op in 0.. {
+        let rig = Rig { sim: SimFs::resume(&image), ..Rig::new() };
+        rig.sim.crash_at(op);
+        drop(rig.try_open(config.clone()));
+        let Some(cut) = rig.sim.crash_image() else { break };
+        outcomes.push(goes_on(SimFs::resume(&cut), format!("the open before was killed before operation {op} ({:?})", cut.interrupted)));
+    }
+    // Between the removal of the old manifest and the reservation for the new one there is a moment with neither, and
+    // then nothing can be recorded. Everything else goes on.
+    assert_eq!(outcomes.iter().filter(|o| !o.1).collect::<Vec<_>>(), [&(2, false)], "{outcomes:?}");
+    assert!(outcomes.contains(&(1, true)) && outcomes.contains(&(2, true)), "{outcomes:?}");
+    for nth in 0..2 {
+        let rig = Rig { sim: SimFs::resume(&image), ..Rig::new() };
+        let (cache, _) = rig.open(config.clone());
+        rig.sim.inject(Fault { kind: OpKind::Sync, path_contains: "MANIFEST".into(), nth, error: std::io::ErrorKind::Other });
+        for seed in [8, 9] {
+            spill(&cache, &path(seed, 4), &[32]);
+        }
+        assert!(cache.stats().writes_disabled);
+        drop(cache);
+        assert_eq!(goes_on(SimFs::resume(&rig.sim.image()), format!("flush {nth} of the manifest failed")), (2, true));
+    }
+}
+
+/// The manifest of a server from before it held storage, on a filesystem that is full: a deletion cannot be recorded.
+#[test]
+fn without_storage_for_the_record_nothing_is_given_up_and_nothing_fails() {
+    let rig = Rig::new();
+    let mut config = cfg(1 << 20);
+    let (cache, _) = rig.open(config.clone());
+    for seed in 1..4 {
+        spill(&cache, &path(seed, 4), &[32]);
+    }
+    drop(cache);
+    rig.sim.fill();
+    config.manifest_slack_bytes = 16 * BLOCK;
+    let (cache, _) = rig.open(config.clone());
+    spill(&cache, &path(4, 4), &[32]);
+    assert_eq!([1, 2, 3, 4].map(|seed| restored(&cache, &path(seed, 4))), [Some(32), Some(32), Some(32), None]);
+    let s = cache.stats();
+    assert_eq!((s.txns_refused, s.evicted_checkpoints, s.write_errors, s.writes_disabled), (1, 0, 0, false));
+    // Nor does the end try to save the order of use.
+    let writes = || rig.sim.trace().iter().filter(|(kind, _)| *kind == OpKind::Write).count();
+    let before = writes();
+    drop(cache);
+    assert_eq!(writes(), before);
+
+    let (cache, _) = rig.open(config);
+    rig.sim.set_capacity(u64::MAX);
+    spill(&cache, &path(4, 4), &[32]);
+    assert_eq!([1, 2, 3, 4].map(|seed| restored(&cache, &path(seed, 4))), [Some(32); 4]);
+}
+
+/// A new directory needs a few blocks. With fewer it says so, and with room again nothing is in its way.
+#[test]
+fn an_open_that_finds_no_room_at_all_says_that_the_filesystem_is_full() {
+    let mut opened = 0;
+    for blocks in 0..6 {
+        let rig = Rig::new();
+        rig.sim.set_capacity(blocks * BLOCK);
+        match rig.try_open(cfg(1 << 20)) {
+            Ok(_) => opened += 1,
+            Err(e) => assert!(matches!(e, SsdCacheError::Full(_)) && opened == 0, "with {blocks} blocks: {e}"),
+        }
+        rig.sim.set_capacity(u64::MAX);
+        let (cache, _) = rig.open(cfg(1 << 20));
+        spill(&cache, &path(1, 4), &[32]);
+        assert_eq!(restored(&cache, &path(1, 4)), Some(32));
+    }
+    assert!((1..6).contains(&opened), "{opened} of 6 opened");
+}
+
+/// Until there is room for a new manifest the old one gets longer, and has the LRU order that the new one would have had.
+#[test]
+fn a_rewrite_of_the_manifest_that_finds_no_room_is_put_off() {
+    let rig = Rig::new();
+    let mut config = cfg(1 << 20);
+    config.manifest_slack_bytes = 1 << 20;
+    let (cache, _) = rig.open(config);
+    for seed in 1..=12 {
+        spill(&cache, &path(seed, 4), &[32]);
+    }
+    drop(cache);
+    rig.sim.fill();
+    let attempts = || rig.sim.trace().iter().filter(|(kind, file)| *kind == OpKind::Create && file.ends_with(TMP_SUFFIX)).count();
+    // Without slack, twelve frames are too long.
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!(report.generation, 1);
+    let before = attempts();
+    assert_eq!(restored(&cache, &path(1, 4)), Some(32));
+    for _ in 0..3 {
+        assert!(cache.flush(WAIT));
+        assert_eq!(attempts(), before + 1, "once, until it has grown");
+    }
+    let s = cache.stats();
+    assert_eq!((s.manifest_rewrites, s.write_errors, s.writes_disabled), (0, 0, false));
+    drop(cache);
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let last_used = cache.entries().into_iter().filter(|e| e.kind == Kind::Checkpoint).max_by_key(|e| e.tick).unwrap();
+    assert_eq!(last_used.key, key_of(cache.root(), &path(1, 4)[..32], STRIDE as usize));
+    assert!(cache.flush(WAIT));
+    rig.sim.set_capacity(u64::MAX);
+    spill(&cache, &path(13, 4), &[32]);
+    let s = cache.stats();
+    assert_eq!((s.manifest_rewrites, s.manifest_generation, s.live_checkpoints), (1, 2, 13));
+    // The next one comes when the new one is long, not when it is as long as the old one was.
+    for seed in 14..=18 {
+        spill(&cache, &path(seed, 4), &[32]);
+    }
+    assert_eq!(cache.stats().manifest_rewrites, 2);
 }
 
 #[test]

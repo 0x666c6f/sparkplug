@@ -9,7 +9,9 @@
 //! operations kept, undone, or applied up to some point.
 //!
 //! A [`Fault`] makes one chosen operation fail instead of happening: a write or a flush, but also a
-//! read, an open, a stat or a listing. Those only look, so they are no crash points.
+//! read, an open, a stat or a listing. Those only look, so they are no crash points. After a flush that
+//! failed, everybody still reads what was written, and no later flush brings it to the drive: Linux takes
+//! such pages for written.
 //!
 //! Direct handles check what `O_DIRECT` demands (block-aligned offset, length and buffer), so the
 //! simulation also catches I/O the real drive would refuse.
@@ -23,7 +25,7 @@ use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
 
 const B: usize = BLOCK as usize;
 
-/// The kinds of operation. The first nine change the filesystem, and each one of them is a crash
+/// The kinds of operation. The first ten change the filesystem, and each one of them is a crash
 /// point; the others only look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpKind {
@@ -32,6 +34,7 @@ pub enum OpKind {
     Sync,
     SetLen,
     Punch,
+    Reserve,
     Rename,
     Remove,
     RemoveDir,
@@ -86,18 +89,44 @@ pub struct Fault {
 struct FileObj {
     data: Vec<u8>,
     durable: Vec<u8>,
-    /// Per block: occupies storage (written and not punched).
+    /// Per block: occupies storage (written and not punched, or reserved, which may be past the end).
     alloc: Vec<bool>,
+    /// The blocks that a flush that failed has left in memory only. They get to the drive when somebody writes
+    /// them once more.
+    stranded: BTreeSet<usize>,
     modified: u64,
 }
 
 impl FileObj {
+    /// The blocks in which the process sees something else than the drive has.
+    fn unflushed(&self) -> impl Iterator<Item = usize> + '_ {
+        let block = |of: &[u8], i: usize| of.get(i * B..).map(|rest| rest[..rest.len().min(B)].to_vec()).unwrap_or_default();
+        (0..self.data.len().div_ceil(B)).filter(move |&i| block(&self.data, i) != block(&self.durable, i))
+    }
+
+    fn flush(&mut self) {
+        let mut flushed = self.data.clone();
+        for &i in &self.stranded {
+            let there = i * B..((i + 1) * B).min(flushed.len());
+            for at in there {
+                flushed[at] = self.durable.get(at).copied().unwrap_or(0);
+            }
+        }
+        self.durable = flushed;
+    }
+
     fn allocated(&self) -> u64 {
         self.alloc.iter().filter(|a| **a).count() as u64 * BLOCK
     }
 
-    fn fit_alloc(&mut self) {
-        self.alloc.resize(self.data.len().div_ceil(B), false);
+    fn has(&self, block: usize) -> bool {
+        self.alloc.get(block).is_some_and(|a| *a)
+    }
+
+    /// Gives storage to `blocks`.
+    fn allocate(&mut self, blocks: std::ops::Range<usize>) {
+        self.alloc.resize(self.alloc.len().max(blocks.end), false);
+        self.alloc[blocks].fill(true);
     }
 }
 
@@ -213,7 +242,7 @@ impl CrashImage {
                 Unsynced::Noise(seed) => tear(f, &mut Rng::new(seed ^ (id as u64) << 32), true),
             };
             let alloc = content.chunks(B).map(|b| b.iter().any(|&x| x != 0)).collect();
-            files.push(FileObj { durable: content.clone(), data: content, alloc, modified: f.modified });
+            files.push(FileObj { durable: content.clone(), data: content, alloc, stranded: BTreeSet::new(), modified: f.modified });
         }
         let tree = Tree { files, durable_names: names.clone(), names, dirs: self.tree.dirs.clone(), journal: vec![] };
         SimFs::from_tree(tree)
@@ -287,6 +316,10 @@ impl Default for SimFs {
 
 fn crashed() -> io::Error {
     io::Error::other("simulated crash: the filesystem is gone")
+}
+
+fn full_up() -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, "the simulated filesystem is full")
 }
 
 impl SimFs {
@@ -382,12 +415,19 @@ impl SimFs {
         faults.len() < before
     }
 
-    /// Total bytes the filesystem can hold; `free_bytes` is what is left of it.
+    /// Total bytes the filesystem can hold; `free_bytes` is what is left of it, and a write that needs more fails with
+    /// as much of it done as there was room for.
     pub fn set_capacity(&self, bytes: u64) {
         self.inner.lock().unwrap().capacity = Some(bytes);
     }
 
-    /// Whether `punch` works (a filesystem without hole punching answers `Ok(false)`).
+    /// Somebody else takes all that is left.
+    pub fn fill(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.capacity = Some(g.used());
+    }
+
+    /// Whether `punch` and `reserve` work (a filesystem without them answers `Ok(false)`).
     pub fn set_punch_supported(&self, yes: bool) {
         self.inner.lock().unwrap().punch_supported = yes;
     }
@@ -406,6 +446,7 @@ impl SimFs {
         f.alloc = bytes.chunks(B).map(|b| b.iter().any(|&x| x != 0)).collect();
         f.durable = bytes.clone();
         f.data = bytes;
+        f.stranded.clear();
     }
 
     /// Storage occupied by every file under `dir`.
@@ -464,6 +505,15 @@ impl Inner {
         }
     }
 
+    fn used(&self) -> u64 {
+        self.tree.names.values().map(|&id| self.tree.files[id].allocated()).sum()
+    }
+
+    /// Bytes that are left.
+    fn free(&self) -> u64 {
+        self.capacity.map_or(u64::MAX / 4, |c| c.saturating_sub(self.used()))
+    }
+
     fn path_of(&self, id: usize) -> PathBuf {
         self.tree.names.iter().find(|(_, &i)| i == id).map(|(p, _)| p.clone()).unwrap_or_else(|| PathBuf::from(format!("<unlinked #{id}>")))
     }
@@ -518,7 +568,7 @@ impl Vfs for SimFs {
                 g.begin(OpKind::Create, path)?;
                 let id = g.tree.files.len();
                 let modified = g.clock;
-                g.tree.files.push(FileObj { data: vec![], durable: vec![], alloc: vec![], modified });
+                g.tree.files.push(FileObj { data: vec![], durable: vec![], alloc: vec![], stranded: BTreeSet::new(), modified });
                 g.tree.names.insert(path.to_path_buf(), id);
                 g.tree.journal.push(DirOp::Create(path.to_path_buf(), id));
                 id
@@ -580,8 +630,7 @@ impl Vfs for SimFs {
     fn free_bytes(&self, _dir: &Path) -> io::Result<u64> {
         let g = self.inner.lock().unwrap();
         g.alive()?;
-        let used: u64 = g.tree.names.values().map(|&id| g.tree.files[id].allocated()).sum();
-        Ok(g.capacity.map_or(u64::MAX / 4, |c| c.saturating_sub(used)))
+        Ok(g.free())
     }
 }
 
@@ -626,27 +675,43 @@ impl VFile for SimFile {
         self.check_direct(offset, data)?;
         let path = g.path_of(self.id);
         g.begin(OpKind::Write, &path)?;
-        let clock = g.clock;
+        let (clock, mut left) = (g.clock, g.free() / BLOCK);
         let f = &mut g.tree.files[self.id];
         let (start, end) = (offset as usize, offset as usize + data.len());
-        if f.data.len() < end {
-            f.data.resize(end, 0);
+        // The first block that there is no storage for.
+        let full = (start / B..end.div_ceil(B)).find(|&i| {
+            let new = !f.has(i);
+            let none = new && left == 0;
+            left -= (new && !none) as u64;
+            none
+        });
+        let done = full.map_or(end, |i| (i * B).max(start));
+        if done > start {
+            f.data.resize(f.data.len().max(done), 0);
+            f.data[start..done].copy_from_slice(&data[..done - start]);
+            f.allocate(start / B..done.div_ceil(B));
+            f.stranded.retain(|i| !(start / B..done.div_ceil(B)).contains(i));
+            f.modified = clock;
         }
-        f.data[start..end].copy_from_slice(data);
-        f.fit_alloc();
-        f.alloc[start / B..end.div_ceil(B)].fill(true);
-        f.modified = clock;
-        Ok(())
+        match full {
+            Some(_) => Err(full_up()),
+            None => Ok(()),
+        }
     }
 
     fn sync_data(&self) -> io::Result<()> {
         let mut g = self.fs.lock().unwrap();
         g.alive()?;
         let path = g.path_of(self.id);
-        g.begin(OpKind::Sync, &path)?;
+        let begun = g.begin(OpKind::Sync, &path);
+        g.alive()?;
         let f = &mut g.tree.files[self.id];
-        f.durable = f.data.clone();
-        Ok(())
+        if begun.is_ok() {
+            f.flush();
+        } else {
+            f.stranded = f.unflushed().collect();
+        }
+        begun
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
@@ -656,7 +721,10 @@ impl VFile for SimFile {
         g.begin(OpKind::SetLen, &path)?;
         let f = &mut g.tree.files[self.id];
         f.data.resize(len as usize, 0);
-        f.fit_alloc();
+        // What was reserved past the end goes too.
+        let blocks = f.data.len().div_ceil(B);
+        f.alloc.resize(blocks, false);
+        f.stranded.retain(|&i| i < blocks);
         Ok(())
     }
 
@@ -688,6 +756,27 @@ impl VFile for SimFile {
         let (first, last) = (start.div_ceil(B), end / B);
         if first < last {
             f.alloc[first..last].fill(false);
+            f.stranded.retain(|i| !(first..last).contains(i));
+        }
+        Ok(true)
+    }
+
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<bool> {
+        let mut g = self.fs.lock().unwrap();
+        g.alive()?;
+        if !g.punch_supported {
+            return Ok(false);
+        }
+        let path = g.path_of(self.id);
+        g.begin(OpKind::Reserve, &path)?;
+        let mut left = g.free() / BLOCK;
+        let f = &mut g.tree.files[self.id];
+        for i in offset as usize / B..((offset + len) as usize).div_ceil(B) {
+            if !f.has(i) {
+                // As ext4 does it: what there was room for stays reserved.
+                left = left.checked_sub(1).ok_or_else(full_up)?;
+                f.allocate(i..i + 1);
+            }
         }
         Ok(true)
     }
@@ -882,6 +971,35 @@ mod tests {
         assert!(b.sync_data().is_ok(), "other files are not affected");
         assert_eq!(m.sync_data().unwrap_err().kind(), io::ErrorKind::StorageFull);
         assert!(m.sync_data().is_ok(), "a fault fires once");
+    }
+
+    #[test]
+    fn after_a_flush_that_failed_only_a_new_write_gets_to_the_drive() {
+        let (fs, dir) = fs_with_dir();
+        let path = dir.join("m");
+        let f = fs.open(&path, OpenOpts::CREATE).unwrap();
+        f.write_at(0, &[1; 3 * B]).unwrap();
+        f.sync_data().unwrap();
+        fs.sync_dir(&dir).unwrap();
+        f.write_at(BLOCK, &[2; 3 * B]).unwrap();
+        fs.inject(Fault { kind: OpKind::Sync, path_contains: "m".into(), nth: 0, error: io::ErrorKind::Other });
+        assert!(f.sync_data().is_err());
+        f.write_at(BLOCK, &[3; 1]).unwrap();
+        f.sync_data().unwrap();
+        // Of the four blocks the second was written again, and the last was never there.
+        let blocks = |fs: &SimFs| fs.read_file(&path).unwrap().chunks(B).map(|b| (b[0], b[1])).collect::<Vec<_>>();
+        assert_eq!(blocks(&fs), [(1, 1), (3, 2), (2, 2), (2, 2)]);
+        let on_the_drive = |fs: &SimFs| blocks(&fs.image().materialize(Unsynced::Dropped, DirOps::Undone));
+        assert_eq!(on_the_drive(&fs), [(1, 1), (3, 2), (1, 1), (0, 0)]);
+        // The next process sees what this one saw, and its flush does as little.
+        let next = SimFs::resume(&fs.image());
+        let f = next.open(&path, OpenOpts::WRITE).unwrap();
+        f.sync_data().unwrap();
+        assert_eq!((blocks(&next), on_the_drive(&next)), (blocks(&fs), on_the_drive(&fs)));
+        f.punch(2 * BLOCK, BLOCK).unwrap();
+        f.write_at(3 * BLOCK, &[4; B]).unwrap();
+        f.sync_data().unwrap();
+        assert_eq!(on_the_drive(&next), [(1, 1), (3, 2), (0, 0), (4, 4)]);
     }
 
     #[test]

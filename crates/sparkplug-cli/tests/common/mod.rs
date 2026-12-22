@@ -23,6 +23,20 @@ pub fn bin() -> Command {
     c
 }
 
+/// The program as a shell starts it that has done `first`.
+pub fn bin_under(first: &str) -> Command {
+    let plain = bin();
+    let mut c = Command::new("sh");
+    c.args(["-c", &format!("{first}; exec \"$0\" \"$@\"")]).arg(plain.get_program());
+    for (name, value) in plain.get_envs() {
+        match value {
+            Some(value) => c.env(name, value),
+            None => c.env_remove(name),
+        };
+    }
+    c
+}
+
 pub fn run(args: &[&str]) -> Output {
     bin().args(args).output().unwrap()
 }

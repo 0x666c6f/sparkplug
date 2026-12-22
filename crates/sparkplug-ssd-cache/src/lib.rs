@@ -28,6 +28,8 @@ pub use store::{Chunk, Entry, IoMode, Observer, OpenReport, Receipt, Restore, Re
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsdCacheError {
     Io(String),
+    /// The filesystem has no room for what an open has to write.
+    Full(String),
     /// The directory exists, is not empty and is not an SSD prefix cache directory.
     NotACacheDir(String),
     /// Another process holds this namespace.
@@ -40,6 +42,7 @@ impl std::fmt::Display for SsdCacheError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SsdCacheError::Io(s) => write!(f, "SSD prefix cache I/O error: {s}"),
+            SsdCacheError::Full(s) => write!(f, "SSD prefix cache: no room: {s}"),
             SsdCacheError::NotACacheDir(s) => write!(f, "not an SSD prefix cache directory: {s}"),
             SsdCacheError::Locked(s) => write!(f, "SSD prefix cache is in use: {s}"),
             SsdCacheError::Config(s) => write!(f, "SSD prefix cache configuration: {s}"),
@@ -52,6 +55,17 @@ impl std::error::Error for SsdCacheError {}
 
 impl SsdCacheError {
     pub fn io(ctx: impl std::fmt::Display, e: std::io::Error) -> SsdCacheError {
-        SsdCacheError::Io(format!("{ctx}: {e}"))
+        let what = format!("{ctx}: {e}");
+        if is_full(&e) {
+            SsdCacheError::Full(what)
+        } else {
+            SsdCacheError::Io(what)
+        }
     }
+}
+
+/// Whether an operation failed for want of room, which says nothing against the drive.
+pub(crate) fn is_full(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+    matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge)
 }

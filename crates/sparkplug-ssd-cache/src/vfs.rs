@@ -56,6 +56,10 @@ pub trait VFile: Send + Sync {
     /// Returns `[offset, offset + len)` to the filesystem without changing the file's length;
     /// `Ok(false)` where the filesystem cannot.
     fn punch(&self, offset: u64, len: u64) -> io::Result<bool>;
+    /// Gives `[offset, offset + len)` storage, and changes neither the file's length nor what is in it: what
+    /// is written there later needs no more. After an error a part of it may have some. `Ok(false)` where the
+    /// filesystem cannot.
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<bool>;
     /// Takes an exclusive advisory lock without waiting; `Ok(false)` if another holder has it. The
     /// lock lasts as long as this handle.
     fn try_lock(&self) -> io::Result<bool>;

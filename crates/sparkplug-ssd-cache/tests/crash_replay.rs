@@ -5,7 +5,8 @@
 //! is random: conversations that share documents, branch, take turns and repeat a prompt, with restore
 //! points on the grid and where a prompt ended, under budgets small enough to evict all the time, with restores (some held open while the writer evicts around them),
 //! abandoned transactions, bit rot, failing reads and writes, clean restarts under another
-//! configuration, another build that serves its own namespace from the same directory in between, and
+//! configuration, another build that serves its own namespace from the same directory in between,
+//! somebody else who fills the filesystem and leaves room again, and
 //! ends at random file operations, in the middle of an opening too: power cuts, and processes that
 //! are killed and leave unflushed bytes for the next one to see and a later power cut to take.
 //!
@@ -16,12 +17,13 @@
 //! - every allocated byte of the log is accounted for, within the budget, and what was evicted was
 //!   used less recently than everything that stayed;
 //! - a power cut *now* that loses every unsynced byte and directory operation reopens to the same
-//!   entries.
+//!   entries;
+//! - a full filesystem alone has not stopped the writing.
 //!
-//! A clean restart loses nothing and keeps the LRU order. After a power cut everything acknowledged
-//! is there. An open that fails because the drive could not be read costs nothing. Opening is the one
-//! time the store deletes on the word of what it reads, so some openings are ended at every one of
-//! their file operations, not at one.
+//! A clean restart loses nothing and keeps the LRU order, unless the filesystem was full from one opening
+//! to the next. After a power cut everything acknowledged is there. An open that fails because the drive
+//! could not be read costs nothing. Opening is the one time the store deletes on the word of what it
+//! reads, so some openings are ended at every one of their file operations, not at one.
 //!
 //! "Everything" is every record that leads to a restore point. KV strips whose GDP checkpoint was
 //! dropped as corrupt lead nowhere; they stay only while a reader holds them.
@@ -51,6 +53,9 @@ use sparkplug_ssd_cache::{
 /// The geometry of the crash matrix: a KV strip is one stored block, a GDP checkpoint two.
 const STRIDE: u64 = 8;
 const WAIT: Duration = Duration::from_secs(30);
+
+/// A manifest that holds this much records any deletion of these histories on a full filesystem.
+const ROOM: u64 = 16 * 4096;
 
 /// Histories per run: about two seconds of work on four threads.
 const HISTORIES: u64 = 400;
@@ -126,7 +131,9 @@ fn config(rng: &mut Rng) -> SsdCacheConfig {
         hash_threads: 1,
         // Rewritten at once, after a few frames, or never: what is history in the manifest and what
         // is snapshot differs.
-        manifest_slack_bytes: *rng.pick(&[0, 3 * 4096, 1 << 20]),
+        manifest_slack_bytes: *rng.pick(&[0, 3 * 4096, ROOM, 1 << 20]),
+        // A frame takes a block, and one deletion gives back no more than that here.
+        deletions_per_frame: *rng.pick(&[4, 1 << 12]),
         io: *rng.pick(&[IoMode::Auto, IoMode::Auto, IoMode::Buffered]),
         observer: None,
         ..SsdCacheConfig::default()
@@ -155,6 +162,13 @@ struct Tally {
     other_builds: AtomicU64,
     failed_opens: AtomicU64,
     write_failures: AtomicU64,
+    /// Times that somebody else filled the filesystem.
+    fillings: AtomicU64,
+    /// Restore points that were saved, and openings that went on with the old manifest, while it was full.
+    saved_when_full: AtomicU64,
+    opened_when_full: AtomicU64,
+    /// Openings that did not find the little room they need.
+    no_room: AtomicU64,
 }
 
 fn count(c: &AtomicU64) {
@@ -189,6 +203,18 @@ struct History<'a> {
     damaged: Records,
     /// A transaction was abandoned without a word: its bytes are neither live nor dead.
     orphan_txn: bool,
+    /// Somebody else has taken all the room there was.
+    full: bool,
+    /// The last open went on with the old manifest.
+    resumed: bool,
+    /// The filesystem was full at the last open. The manifest may hold no storage then, and as long as there is
+    /// none a deletion waits.
+    opened_full: bool,
+    /// A restore since then found a record that it could not read or that was damaged.
+    found_bad: bool,
+    /// Something else than that may have stopped the writing since the last open, or this store cannot hold
+    /// storage for its manifest.
+    may_stop: bool,
     next_seed: u64,
     log: String,
     tally: &'a Tally,
@@ -250,6 +276,11 @@ impl<'a> History<'a> {
             held: vec![],
             damaged: Records::new(),
             orphan_txn: false,
+            full: false,
+            resumed: false,
+            opened_full: false,
+            found_bad: false,
+            may_stop: false,
             next_seed: seed.wrapping_mul(1000) + 100,
             log: String::new(),
             rng,
@@ -290,14 +321,19 @@ impl<'a> History<'a> {
 
     /// The filesystem the next process finds after a run that ended at `image`.
     fn next_mount(&mut self, image: &CrashImage) -> SimFs {
-        if self.rng.one_in(2) {
+        let sim = if self.rng.one_in(2) {
             note!(self, "the process was killed before {:?}", image.interrupted);
             count(&self.tally.kills);
-            return self.resume(image);
+            self.resume(image)
+        } else {
+            let (bytes, dirs) = self.some_loss();
+            note!(self, "the power went before {:?}, with unsynced bytes {bytes:?} and directory operations {dirs:?}", image.interrupted);
+            self.mount(image, bytes, dirs)
+        };
+        if self.full {
+            sim.fill();
         }
-        let (bytes, dirs) = self.some_loss();
-        note!(self, "the power went before {:?}, with unsynced bytes {bytes:?} and directory operations {dirs:?}", image.interrupted);
-        self.mount(image, bytes, dirs)
+        sim
     }
 
     /// Whatever a power cut at `image` does, what `acks` holds is there afterwards.
@@ -305,9 +341,20 @@ impl<'a> History<'a> {
         for _ in 0..states {
             let loss = self.some_loss();
             let sim = self.mount(image, loss.0, loss.1);
+            let full = self.full && self.rng.one_in(2);
+            if full {
+                sim.fill();
+            }
             let acks = Acks::with(acks.get());
-            let when = || format!("after a power cut before {:?} ({loss:?})", image.interrupted);
-            let (cache, _) = self.open_on(&sim, self.cfg.clone(), &acks).map_err(|e| format!("{}, it does not open: {e}", when()))?;
+            let when = || format!("after a power cut before {:?} ({loss:?}, full: {full})", image.interrupted);
+            let opened = match self.open_on(&sim, self.cfg.clone(), &acks) {
+                Err(SsdCacheError::Full(_)) if full => {
+                    sim.set_capacity(u64::MAX);
+                    self.open_on(&sim, self.cfg.clone(), &acks)
+                }
+                opened => opened,
+            };
+            let (cache, _) = opened.map_err(|e| format!("{}, it does not open: {e}", when()))?;
             self.audit(&cache).map_err(|e| format!("{}: {e}", when()))?;
             self.is_there(&cache, &acks, &when())?;
         }
@@ -320,6 +367,9 @@ impl<'a> History<'a> {
         let left = self.sim.image();
         for op in 0.. {
             let sim = self.resume(&left);
+            if self.full {
+                sim.fill();
+            }
             sim.crash_at(op);
             // What this opening evicts under a lower budget is no loss.
             let acks = Acks::with(self.acks.get());
@@ -382,8 +432,13 @@ impl<'a> History<'a> {
 
     fn step(&mut self) -> Checked {
         count(&self.tally.steps);
+        if self.full && self.rng.one_in(2) {
+            // What the store has given back is gone again.
+            self.sim.fill();
+        }
         match self.rng.below(100) {
-            0..=41 => self.turn()?,
+            0..=38 => self.turn()?,
+            39..=41 => self.fill_or_make_room(),
             42..=55 => self.look_up()?,
             56..=66 => self.hold(),
             67..=77 => self.let_go()?,
@@ -454,7 +509,15 @@ impl<'a> History<'a> {
             // The next transaction makes the writer discard one whose owner vanished.
             self.orphan_txn = false;
         }
-        if self.sim.has_crashed() || cache.stats().evicted_checkpoints == evicted_before {
+        if self.sim.has_crashed() {
+            return Ok(());
+        }
+        if self.full {
+            let have = records(&cache.entries());
+            let old = records(&before);
+            self.tally.saved_when_full.fetch_add(have.difference(&old).filter(|r| r.0 == Kind::Checkpoint).count() as u64, Ordering::Relaxed);
+        }
+        if cache.stats().evicted_checkpoints == evicted_before {
             return Ok(());
         }
         count(&self.tally.evictions);
@@ -512,10 +575,13 @@ impl<'a> History<'a> {
             let nth = self.rng.below(3);
             self.sim.inject(Fault { kind: OpKind::Read, path_contains: "seg-".into(), nth, error: std::io::ErrorKind::Other });
         }
+        // A bad record is an entry until its deletion is recorded, and no lookup finds it.
+        let hidden = self.opened_full && self.found_bad;
         let got = restore(&cache, &tokens, floor, limit, min_gain);
         let unreadable = unreadable && !self.sim.forget_faults(OpKind::Read);
+        self.found_bad |= matches!(got, Some(Err(_)));
         match got {
-            None => ensure!(want.is_none(), "a lookup missed the restore point at {want:?}"),
+            None => ensure!(want.is_none() || hidden, "a lookup missed the restore point at {want:?}"),
             Some(Ok(_)) if unreadable => return Err("a restore did not notice that a read failed".into()),
             Some(Err(RestoreError::Io(_))) if unreadable => {
                 note!(self, "a read of it fails");
@@ -526,14 +592,14 @@ impl<'a> History<'a> {
                 }
             }
             Some(Ok((position, got))) => {
-                ensure!(want == Some(position), "a restore to {position}, expected {want:?}");
-                ensure!(!reads_damage, "a restore to {position} read a damaged record and did not notice");
+                ensure!(want == Some(position) || (hidden && Some(position) < want), "a restore to {position}, expected {want:?}");
+                ensure!(!reads_damage || hidden, "a restore to {position} read a damaged record and did not notice");
                 exact(&cache, &tokens, floor, position, &got)?;
                 count(&self.tally.restores);
                 self.tally.restored_ends.fetch_add((position % STRIDE != 0) as u64, Ordering::Relaxed);
             }
             Some(Err(e)) => {
-                ensure!(reads_damage, "a restore over intact records failed: {e}");
+                ensure!(reads_damage || hidden, "a restore over intact records failed: {e}");
                 ensure!(matches!(e, RestoreError::Corrupt { .. }), "damage was reported as {e}");
                 count(&self.tally.damaged_restores);
             }
@@ -574,6 +640,7 @@ impl<'a> History<'a> {
                 count(&self.tally.held_restores);
             }
             Err(e) => {
+                self.found_bad = true;
                 let damaged = path.iter().any(|k| self.damaged.contains(&(Kind::Kv, *k)) || self.damaged.contains(&(Kind::Checkpoint, *k)));
                 ensure!(damaged || dropped, "a held restore point went away: {e}");
             }
@@ -618,13 +685,34 @@ impl<'a> History<'a> {
         self.damaged.insert((e.kind, e.key));
     }
 
+    /// Somebody else takes all the room there is, or gives it back.
+    fn fill_or_make_room(&mut self) {
+        self.full = !self.full;
+        if self.full {
+            note!(self, "somebody else fills the filesystem");
+            count(&self.tally.fillings);
+            self.sim.fill();
+        } else {
+            self.make_room();
+        }
+    }
+
+    fn make_room(&mut self) {
+        note!(self, "there is room");
+        self.full = false;
+        self.sim.set_capacity(u64::MAX);
+    }
+
     /// Some write or flush will fail.
     fn break_the_drive(&mut self) {
-        let kind = *self.rng.pick(&[OpKind::Write, OpKind::Sync, OpKind::Create, OpKind::SyncDir, OpKind::Rename, OpKind::Punch, OpKind::List]);
+        let kind =
+            *self.rng.pick(&[OpKind::Write, OpKind::Sync, OpKind::Create, OpKind::SyncDir, OpKind::Rename, OpKind::Punch, OpKind::Reserve, OpKind::List]);
         let place = if kind == OpKind::List { "" } else { *self.rng.pick(&["", "seg-", "MANIFEST"]) };
         let nth = self.rng.below(5);
-        note!(self, "the drive will fail a {kind:?} of {place:?}, after {nth} of them");
-        self.sim.inject(Fault { kind, path_contains: place.into(), nth, error: std::io::ErrorKind::Other });
+        let error = *self.rng.pick(&[std::io::ErrorKind::Other, std::io::ErrorKind::StorageFull]);
+        note!(self, "the drive will fail a {kind:?} of {place:?} with {error:?}, after {nth} of them");
+        self.may_stop = true;
+        self.sim.inject(Fault { kind, path_contains: place.into(), nth, error });
     }
 
     fn restart(&mut self) -> Checked {
@@ -642,11 +730,14 @@ impl<'a> History<'a> {
             return self.crash();
         }
         let fired = self.sim.clear_faults() < armed;
-        let failed = had_failed || fired;
+        let failed = had_failed || fired || (self.full && self.may_stop);
+        // Then its manifest may hold no storage, not even for the order.
+        let full_all_along = self.full && self.opened_full;
         if self.rng.one_in(3) {
             self.cfg = config(&mut self.rng);
         }
-        if self.rng.one_in(4) {
+        // On a full filesystem it would empty this namespace to make room for its own.
+        if self.rng.one_in(4) && !self.full {
             self.another_build_runs();
         }
         note!(self, "restart with a budget of {} B", self.cfg.budget_bytes);
@@ -659,7 +750,7 @@ impl<'a> History<'a> {
             ensure!(have == want, "a clean restart lost {} records and invented {}", want.difference(&have).count(), have.difference(&want).count());
             // What a lower budget evicted at open was the old end of the order the last run left.
             let (order, after): (Vec<Key>, Vec<Key>) = (order.iter().map(|c| c.1).collect(), after.iter().map(|c| c.1).collect());
-            ensure!(order.ends_with(&after), "the LRU order changed over a restart: {order:?}, then {after:?}");
+            ensure!(full_all_along || order.ends_with(&after), "the LRU order changed over a restart: {order:?}, then {after:?}");
         }
         self.settle_in(cache)
     }
@@ -696,6 +787,13 @@ impl<'a> History<'a> {
             self.sim.inject(Fault { kind, path_contains: place, nth, error: std::io::ErrorKind::Other });
             clean = false;
         }
+        if self.rng.one_in(8) {
+            let kind = *self.rng.pick(&[OpKind::Create, OpKind::Write, OpKind::Sync, OpKind::Rename, OpKind::SyncDir]);
+            let nth = self.rng.below(2);
+            note!(self, "there will be no room for a {kind:?} while opening, after {nth} of them");
+            self.sim.inject(Fault { kind, path_contains: String::new(), nth, error: std::io::ErrorKind::StorageFull });
+            clean = false;
+        }
         if self.rng.one_in(5) {
             let after = self.rng.below(10);
             note!(self, "the opening will end after {after} file operations");
@@ -703,6 +801,7 @@ impl<'a> History<'a> {
             clean = false;
         }
         loop {
+            let armed = self.sim.pending_faults();
             let opened = self.open_on(&self.sim, self.cfg.clone(), &self.acks);
             if self.sim.has_crashed() {
                 // Scheduled just now, or by an earlier step.
@@ -715,12 +814,24 @@ impl<'a> History<'a> {
             }
             match opened {
                 Ok((cache, report)) => {
-                    self.sim.clear_faults();
+                    let fired = self.sim.clear_faults() < armed;
+                    self.resumed = report.replayed_generation == Some(report.generation);
+                    if self.full && self.resumed {
+                        count(&self.tally.opened_when_full);
+                    }
+                    (self.opened_full, self.found_bad) = (self.full, false);
+                    self.may_stop = fired || !self.punch || self.cfg.manifest_slack_bytes < ROOM;
                     return Ok((cache, report, clean));
                 }
+                Err(e @ SsdCacheError::Full(_)) if self.full => {
+                    note!(self, "the open failed: {e}");
+                    count(&self.tally.no_room);
+                    clean = false;
+                    self.make_room();
+                }
                 Err(e) => {
-                    ensure!(!clean && matches!(e, SsdCacheError::Io(_)), "does not open: {e}");
-                    ensure!(self.sim.clear_faults() == 0, "the open failed without a fault: {e}");
+                    ensure!(!clean && matches!(e, SsdCacheError::Io(_) | SsdCacheError::Full(_)), "does not open: {e}");
+                    ensure!(self.sim.clear_faults() < armed, "the open failed without a fault: {e}");
                     note!(self, "the open failed: {e}");
                     count(&self.tally.failed_opens);
                 }
@@ -766,6 +877,7 @@ impl<'a> History<'a> {
         }
         if stats.writes_disabled {
             ensure!(stats.write_errors > 0, "writing stopped without an error");
+            ensure!(self.may_stop, "a full filesystem stopped the writing");
         }
 
         // Space: every allocated byte is live or known to be dead, and all of it within the budget.
@@ -782,7 +894,13 @@ impl<'a> History<'a> {
             ensure!(used == stats.live_bytes + stats.dead_bytes, "{used} B allocated, {} live and {} dead", stats.live_bytes, stats.dead_bytes);
         }
         let all = used + log_bytes(other_build());
-        ensure!(all <= self.cfg.budget_bytes, "{all} B allocated with a budget of {}", self.cfg.budget_bytes);
+        // Where a drive does not take the deletions that a lower budget asks for, or not yet, what the last run
+        // left stays, and nothing comes to it.
+        ensure!(
+            all <= self.cfg.budget_bytes || ((stats.writes_disabled || self.opened_full) && stats.txns_committed == 0),
+            "{all} B allocated with a budget of {}",
+            self.cfg.budget_bytes
+        );
 
         // A power cut now, and everything not flushed is lost.
         if cache.writes_enabled() {
@@ -812,15 +930,23 @@ impl<'a> History<'a> {
     fn still_works(&mut self) -> Checked {
         self.sim.clear_faults();
         self.sim.cancel_crash();
-        self.restart()?;
-        self.sim.cancel_crash();
-        let cache = self.cache();
+        self.make_room();
+        // An old manifest, or the deletions that a lower budget took, can use up all of these little budgets.
+        let cache = loop {
+            self.restart()?;
+            self.sim.cancel_crash();
+            let cache = self.cache();
+            ensure!(cache.flush(WAIT), "the writer does not answer");
+            if !self.resumed && cache.writes_enabled() && cache.stats().evicted_checkpoints == 0 {
+                break cache;
+            }
+        };
         let tokens = self.fresh_tokens(2 * STRIDE as usize + 3);
         self.path_of(&tokens[..18]);
         ensure!(spill(&cache, &tokens, &[18]) == 1, "a new conversation was not taken");
         match restore(&cache, &tokens, 0, 18, STRIDE) {
             Some(Ok((18, got))) => exact(&cache, &tokens, 0, 18, &got)?,
-            other => return Err(format!("a new conversation does not come back: {other:?}")),
+            other => return Err(format!("a new conversation does not come back: {other:?}; {:?}", cache.stats())),
         }
         self.quiet_point()
     }
@@ -858,7 +984,8 @@ fn random_histories_lose_nothing_that_was_acknowledged() {
     eprintln!(
         "{histories} histories, {} steps: {} restarts, {} crashes and {} while opening ({} of them kills), {} openings swept, {} opens failed by a read, \
          {} spills that evicted, {} restores ({} of them to where a prompt ended) and {} held ones, {} restores refused over damage and {} over a failed read, \
-         {} runs of another build in between, {} runs that ended with writing stopped",
+         {} runs of another build in between, {} runs that ended with writing stopped, {} times a full filesystem, on which {} restore points were saved, \
+         {} openings went on with the old manifest and {} found no room",
         n(&t.steps),
         n(&t.restarts),
         n(&t.crashes),
@@ -873,7 +1000,11 @@ fn random_histories_lose_nothing_that_was_acknowledged() {
         n(&t.damaged_restores),
         n(&t.unreadable_restores),
         n(&t.other_builds),
-        n(&t.write_failures)
+        n(&t.write_failures),
+        n(&t.fillings),
+        n(&t.saved_when_full),
+        n(&t.opened_when_full),
+        n(&t.no_room)
     );
     if histories >= HISTORIES {
         for (what, c, least) in [
@@ -891,6 +1022,10 @@ fn random_histories_lose_nothing_that_was_acknowledged() {
             ("restores refused over a failed read", &t.unreadable_restores, histories / 20),
             ("runs of another build", &t.other_builds, histories / 4),
             ("runs that ended with writing stopped", &t.write_failures, histories / 10),
+            ("times a full filesystem", &t.fillings, histories / 4),
+            ("restore points saved on a full filesystem", &t.saved_when_full, histories / 4),
+            ("openings that went on with the old manifest", &t.opened_when_full, histories / 10),
+            ("openings that found no room", &t.no_room, histories / 100),
         ] {
             assert!(n(c) >= least, "only {} {what} in {histories} histories", n(c));
         }

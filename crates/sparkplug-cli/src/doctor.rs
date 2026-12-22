@@ -23,6 +23,9 @@ use sparkplug_core::telemetry::MemInfo;
 use sparkplug_core::{ModelArch, WeightStore};
 use sparkplug_format::reader::{MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::tables::SECTION_HOT;
+use sparkplug_ssd_cache::os::OsVfs;
+use sparkplug_ssd_cache::vfs::Vfs;
+use sparkplug_ssd_cache::SsdCacheConfig;
 
 use crate::cli::serve::guard::SelfCheckArg;
 use crate::cli::{BackendChoice, DoctorArgs, EngineArgs, Mlock, ServeArgs};
@@ -512,10 +515,11 @@ fn trace_out(path: &Path) -> Check {
 }
 
 /// Whether `--ssd-cache` could use its directory: one with its marker, an empty one, or one that it can
-/// make. Doctor makes nothing and takes no lock, so it does not see that another server has the cache open.
+/// make, and with room on its drive. Doctor makes nothing and takes no lock, so it does not see that another
+/// server has the cache open.
 fn ssd_cache(dir: &Path) -> Check {
+    let there = dir.ancestors().find(|p| p.exists()).unwrap_or(Path::new("."));
     let stranger = || {
-        let there = dir.ancestors().find(|p| p.exists()).unwrap_or(Path::new("."));
         if !there.is_dir() {
             return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
         }
@@ -528,7 +532,12 @@ fn ssd_cache(dir: &Path) -> Check {
         Ok(names.into_iter().find(|n| !marked && n != "lost+found" && !n.as_bytes().starts_with(b"ns-")))
     };
     let shown = dir.display();
+    let (free, least) = (OsVfs.free_bytes(there).unwrap_or(u64::MAX), SsdCacheConfig::default().min_free_bytes);
     match stranger() {
+        Ok(None) if free < least => {
+            Check::new("ssd_cache", Status::Warn, format!("{shown} can be used, but {} are free on its drive: nothing would be saved", size(free)))
+                .advise(format!("make room: the SSD prefix cache leaves {} of the drive to others, and gives up what it has for that", size(least)))
+        }
         Ok(None) => Check::new("ssd_cache", Status::Ok, format!("{shown} can be used")),
         Ok(Some(name)) => Check::new("ssd_cache", Status::Fail(IO), format!("{shown} holds {name:?} and is not an SSD prefix cache"))
             .advise("--ssd-cache must name an empty directory, one that it has used before, or a new one"),
