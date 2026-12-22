@@ -47,6 +47,7 @@ pub mod projection;
 pub mod replay;
 pub mod rng;
 pub mod stats;
+pub mod trace;
 pub mod tree;
 pub mod verify;
 
