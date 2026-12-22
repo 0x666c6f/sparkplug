@@ -215,6 +215,7 @@ impl Device {
     }
 
     /// One M2 entry point (`step_graph::ffi`), checked like a launcher call.
+    #[cfg(feature = "cuda")]
     pub fn launch_m2(&mut self, call: &crate::step_graph::M2Call) -> Result<(), BackendError> {
         // SAFETY: `rt` is live; the pointers inside the call are device addresses from this
         // runtime or adopted regions, as for `launch`.
@@ -234,18 +235,13 @@ impl Device {
         if !parts.is_empty() || *calls < HEAD_PART_CALLS || self.forked {
             return Ok(());
         }
-        let mut g = std::ptr::null_mut();
-        // SAFETY: a capture is open on `rt`; valid out pointer.
-        self.check(unsafe { ffi::spk_rt_graph_end(self.rt, &mut g) }, "spk_rt_graph_end")?;
-        let Some((parts, calls)) = &mut self.capture else { unreachable!("checked above") };
-        parts.push(g);
-        *calls = 0;
-        // SAFETY: `rt` is live and no capture is open.
-        self.check(unsafe { ffi::spk_rt_graph_begin(self.rt) }, "spk_rt_graph_begin")
+        let parts = self.end_part()?;
+        self.begin_part(parts)
     }
 
     /// `spk_m2_sample_weights`: the weights K14 gives the `n` f32 logits at `logits`, at
     /// `temperature` and relative to `best`, as `n` f64 at `weights`.
+    #[cfg(feature = "cuda")]
     pub fn sample_weights(&mut self, logits: Dev, weights: Dev, n: u32, temperature: f32, best: f32) -> Result<(), BackendError> {
         // SAFETY: `rt` is live; the caller's two device ranges hold `n` f32 and `n` f64.
         let s = unsafe { crate::step_graph::ffi::spk_m2_sample_weights(self.rt, logits as *const f32, weights as *mut f64, n, temperature, best) };
@@ -285,25 +281,55 @@ impl Device {
     }
 
     pub fn begin_graph(&mut self) -> Result<(), BackendError> {
+        if self.forked {
+            return Err(BackendError::Capture("cannot begin capture inside a fork".into()));
+        }
+        self.begin_part(vec![])
+    }
+
+    fn begin_part(&mut self, parts: Vec<*mut SpkGraph>) -> Result<(), BackendError> {
         // SAFETY: `rt` is live.
-        self.check(unsafe { ffi::spk_rt_graph_begin(self.rt) }, "spk_rt_graph_begin")?;
-        self.capture = Some((vec![], 0));
+        if let Err(e) = self.check(unsafe { ffi::spk_rt_graph_begin(self.rt) }, "spk_rt_graph_begin") {
+            self.destroy_parts(parts);
+            return Err(e);
+        }
+        self.capture = Some((parts, 0));
         Ok(())
     }
 
-    pub fn end_graph(&mut self) -> Result<GraphId, BackendError> {
-        let (mut parts, _) = self.capture.take().unwrap_or_default();
+    fn destroy_parts(&self, parts: Vec<*mut SpkGraph>) {
+        for p in parts {
+            // SAFETY: each part came from `spk_rt_graph_end` on this runtime.
+            unsafe { ffi::spk_rt_graph_destroy(self.rt, p) };
+        }
+    }
+
+    // Consume the open part even on failure. If a split fails there is no second
+    // capture for the caller's cleanup to end.
+    fn end_part(&mut self) -> Result<Vec<*mut SpkGraph>, BackendError> {
+        let (mut parts, _) = self.capture.take().ok_or_else(|| BackendError::Capture("no capture is open".into()))?;
+        self.forked = false;
         let mut g = std::ptr::null_mut();
-        // SAFETY: valid out pointer.
-        let ended = self.check(unsafe { ffi::spk_rt_graph_end(self.rt, &mut g) }, "spk_rt_graph_end");
-        if let Err(e) = ended {
-            for p in parts {
-                // SAFETY: each part came from `spk_rt_graph_end` on this runtime.
-                unsafe { ffi::spk_rt_graph_destroy(self.rt, p) };
-            }
+        // SAFETY: a capture is open on `rt`; valid out pointer.
+        if let Err(e) = self.check(unsafe { ffi::spk_rt_graph_end(self.rt, &mut g) }, "spk_rt_graph_end") {
+            self.destroy_parts(parts);
             return Err(e);
         }
         parts.push(g);
+        Ok(parts)
+    }
+
+    pub fn abort_graph(&mut self) {
+        if let Some((parts, _)) = self.capture.take() {
+            self.forked = false;
+            // SAFETY: a capture is open on `rt`; null discards it before any synchronisation.
+            unsafe { ffi::spk_rt_graph_end(self.rt, std::ptr::null_mut()) };
+            self.destroy_parts(parts);
+        }
+    }
+
+    pub fn end_graph(&mut self) -> Result<GraphId, BackendError> {
+        let parts = self.end_part()?;
         self.graphs.push(parts);
         Ok(GraphId(self.graphs.len() as u32 - 1))
     }
@@ -416,10 +442,9 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        let open = self.capture.take().map(|(parts, _)| parts).unwrap_or_default();
-        for g in self.graphs.drain(..).flatten().chain(open) {
-            // SAFETY: each part came from `spk_rt_graph_end` on this runtime.
-            unsafe { ffi::spk_rt_graph_destroy(self.rt, g) };
+        self.abort_graph();
+        for parts in std::mem::take(&mut self.graphs) {
+            self.destroy_parts(parts);
         }
         for addr in self.adopted.drain(..) {
             // SAFETY: registered by `adopt` on this runtime; the owner of the memory outlives the
@@ -430,3 +455,7 @@ impl Drop for Device {
         unsafe { ffi::spk_rt_destroy(self.rt) };
     }
 }
+
+#[cfg(all(test, not(feature = "cuda")))]
+#[path = "../tests/capture/device.rs"]
+mod tests;
