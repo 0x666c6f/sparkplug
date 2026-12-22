@@ -1,7 +1,7 @@
 //! Gate G-K2 (ADR-008): the crash matrix.
 //!
-//! A reference workload (spills that share a prefix, a restore, a stale namespace emptied for
-//! room, evictions, manifest rewrites, a restart) runs on the simulated filesystem and is crashed
+//! A reference workload (spills that share a prefix, on the grid and to where a prompt ended, a
+//! restore, a stale namespace emptied for room, evictions, manifest rewrites, a restart) runs on the simulated filesystem and is crashed
 //! at *every* mutating file operation in turn. Each crash image is then materialized with the
 //! unsynced bytes of every file kept, dropped, torn block by block and overwritten with noise,
 //! and with unsynced directory operations kept, undone or applied up to a point. Every one of
@@ -136,11 +136,12 @@ struct Ran {
 fn workload(sim: &SimFs, acks: &Arc<Acks>) -> Option<Ran> {
     let [p1, p2, p3, p4, p5] = prompts();
     let cache = open(sim, acks)?;
-    spill(&cache, &p1, &[16, 32]);
+    // Its first two strips and a GDP checkpoint, then the rest up to its end, between two strips.
+    spill(&cache, &p1, &[16, 34]);
     // Its first two strips are there: one transaction of two strips and a GDP checkpoint.
     spill(&cache, &p2, &[32]);
     // Already there: nothing is written.
-    spill(&cache, &p1, &[32]);
+    spill(&cache, &p1, &[34]);
     // `p1` becomes the most recently used restore point.
     restore_checked(&cache, &p1);
     // The stale namespace goes first, then the least recently used restore point.
@@ -152,7 +153,7 @@ fn workload(sim: &SimFs, acks: &Arc<Acks>) -> Option<Ran> {
     let cache = open(sim, acks)?;
     restore_checked(&cache, &p2);
     spill(&cache, &p4, &[32]);
-    spill(&cache, &p5, &[24]);
+    spill(&cache, &p5, &[26]);
     let second = cache.stats();
     drop(cache);
     Some(Ran { first, second })
@@ -192,8 +193,8 @@ fn check_state(sim: &SimFs, acked: &HashSet<(Kind, Key)>, what: &str) {
     }
     // It still takes and returns new spills.
     let new = path(77, 4);
-    assert_eq!(spill(&cache, &new, &[32]), 1, "{what}: a new spill was not taken");
-    assert_eq!(restore_checked(&cache, &new), Some(32), "{what}: a new spill does not restore");
+    assert_eq!(spill(&cache, &new, &[34]), 1, "{what}: a new spill was not taken");
+    assert_eq!(restore_checked(&cache, &new), Some(34), "{what}: a new spill does not restore");
     assert!(!cache.stats().writes_disabled, "{what}: writes disabled after reopening");
     assert!(cache.flush(WAIT));
     audit(&cache).unwrap_or_else(|e| panic!("{what}, after a new spill: {e}"));

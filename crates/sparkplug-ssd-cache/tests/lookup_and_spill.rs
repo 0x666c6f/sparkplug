@@ -216,7 +216,7 @@ fn a_spill_keeps_up_with_the_drive() {
             let mut chunk = cache.chunk().unwrap();
             for (kind, n) in strips.map(|n| (Kind::Kv, n + 1)).chain(checkpoint.map(|n| (Kind::Checkpoint, n))) {
                 let payload = chunk.push(kind, node(n), node(n - 1), (n * GRID) as u64).unwrap();
-                fill_payload(kind, &node(n), &tokens[(n - 1) * GRID..n * GRID], payload);
+                fill_payload(&cache.layout(), kind, &node(n), &tokens[(n - 1) * GRID..n * GRID], payload);
             }
             chunk
         };

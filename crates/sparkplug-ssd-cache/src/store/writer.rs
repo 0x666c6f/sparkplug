@@ -319,7 +319,7 @@ impl Writer {
 
         // What of it is new, and whether the tree stays prefix-closed and checkpoint-terminated
         // with it. Nothing but this thread changes the tree, so what holds here holds at publish.
-        let stride = self.sh.layout.stride as u64;
+        let layout = self.sh.layout;
         let mut st = self.sh.lock();
         let mut fresh: KeyMap<u64> = KeyMap::default();
         let mut with_ckpt: HashSet<Key> = HashSet::new();
@@ -331,7 +331,7 @@ impl Writer {
                 Kind::Kv if existing.is_some() || fresh.contains_key(&p.key) => {}
                 Kind::Kv => {
                     let above = st.index.get(&p.parent).map(|n| n.position).or_else(|| fresh.get(&p.parent).copied());
-                    valid &= above.is_some_and(|a| a + stride == p.position);
+                    valid &= p.position > 0 && above == Some(layout.strip_start(p.position));
                     fresh.insert(p.key, p.position);
                     keep[i] = true;
                 }

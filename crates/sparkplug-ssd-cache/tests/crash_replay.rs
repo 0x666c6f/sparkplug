@@ -2,8 +2,8 @@
 //!
 //! The crash matrix (`crash_matrix.rs`, gate G-K2) crashes one fixed history at every file
 //! operation. A fixed history only visits the states its author thought of. Here the history itself
-//! is random: conversations that share documents, branch and take turns, under budgets small enough
-//! to evict all the time, with restores (some held open while the writer evicts around them),
+//! is random: conversations that share documents, branch, take turns and repeat a prompt, with restore
+//! points on the grid and where a prompt ended, under budgets small enough to evict all the time, with restores (some held open while the writer evicts around them),
 //! abandoned transactions, bit rot, failing reads and writes, clean restarts under another
 //! configuration, another build that serves its own namespace from the same directory in between, and
 //! ends at random file operations, in the middle of an opening too: power cuts, and processes that
@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sparkplug_ssd_cache::format::{segment_file_name, RECORD_HEADER_BYTES};
-use sparkplug_ssd_cache::key::chain;
+use sparkplug_ssd_cache::key::{chain, child_key, key_of};
 use sparkplug_ssd_cache::sim::{CrashImage, DirOps, Fault, OpKind, SimFs, Unsynced};
 use sparkplug_ssd_cache::testing::{audit_except, exact, fill_payload, prompt, replay_histories, restore, spill, Collected, Rng};
 use sparkplug_ssd_cache::vfs::Vfs;
@@ -147,6 +147,8 @@ struct Tally {
     swept_openings: AtomicU64,
     evictions: AtomicU64,
     restores: AtomicU64,
+    /// Those to where a prompt ended, off the grid.
+    restored_ends: AtomicU64,
     held_restores: AtomicU64,
     damaged_restores: AtomicU64,
     unreadable_restores: AtomicU64,
@@ -178,6 +180,8 @@ struct History<'a> {
     acks: Arc<Acks>,
     documents: Vec<Vec<u32>>,
     talks: Vec<Vec<u32>>,
+    /// The prompts of the last few turns.
+    prompts: Vec<Vec<u32>>,
     /// The parent of every node any conversation of this history has.
     parents: HashMap<Key, Key>,
     held: Vec<Held>,
@@ -202,21 +206,26 @@ fn lru(entries: &[Entry]) -> Vec<(u64, Key)> {
     order
 }
 
-/// What a lookup has to find, from the entries alone.
+/// The nodes that lead to the end of `tokens`: whole strips, and a shorter last one if it does not lie
+/// on the grid.
+fn path_to(root: Key, tokens: &[u32]) -> Vec<Key> {
+    let mut path: Vec<Key> = chain(root, tokens, STRIDE as usize).collect();
+    if tokens.len() as u64 % STRIDE != 0 {
+        path.push(key_of(root, tokens, STRIDE as usize));
+    }
+    path
+}
+
+/// What a lookup has to find, from the entries alone: every position is tried, from the limit down.
 fn deepest(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, limit: u64, min_gain: u64) -> Option<u64> {
     let have = records(&cache.entries());
-    let floor = floor - floor % STRIDE;
-    let mut best = None;
-    for (i, key) in chain(cache.root(), tokens, STRIDE as usize).enumerate() {
-        let position = (i as u64 + 1) * STRIDE;
-        if position > limit || !have.contains(&(Kind::Kv, key)) {
-            break;
-        }
-        if position >= floor + min_gain && have.contains(&(Kind::Checkpoint, key)) {
-            best = Some(position);
-        }
-    }
-    best
+    let grid: Vec<Key> = chain(cache.root(), tokens, STRIDE as usize).collect();
+    let whole = grid.iter().take_while(|k| have.contains(&(Kind::Kv, **k))).count();
+    (floor + 1..=limit).rev().filter(|&p| p >= floor + min_gain || p == limit).find(|&p| {
+        let above = (p - 1) as usize / STRIDE as usize;
+        let key = || child_key(&if above == 0 { cache.root() } else { grid[above - 1] }, &tokens[above * STRIDE as usize..p as usize]);
+        above <= whole && [Kind::Kv, Kind::Checkpoint].map(|kind| have.contains(&(kind, key()))) == [true, true]
+    })
 }
 
 impl<'a> History<'a> {
@@ -236,6 +245,7 @@ impl<'a> History<'a> {
             acks: Arc::default(),
             documents,
             talks: vec![],
+            prompts: vec![],
             parents: HashMap::new(),
             held: vec![],
             damaged: Records::new(),
@@ -326,10 +336,10 @@ impl<'a> History<'a> {
         SsdPrefixCache::open_on(Arc::new(sim.clone()), &root(), &ns("live"), SsdCacheConfig { observer: Some(observer), ..cfg })
     }
 
-    /// The keys of the whole strips of `tokens`, whose parents are known from now on.
+    /// The nodes that lead to the end of `tokens`, whose parents are known from now on.
     fn path_of(&mut self, tokens: &[u32]) -> Vec<Key> {
         let mut parent = ns("live").key();
-        let keys: Vec<Key> = chain(parent, tokens, STRIDE as usize).collect();
+        let keys = path_to(parent, tokens);
         for key in &keys {
             self.parents.insert(*key, parent);
             parent = *key;
@@ -416,18 +426,27 @@ impl<'a> History<'a> {
         };
         let more = 1 + self.rng.below(4 * STRIDE) as usize;
         let more = self.fresh_tokens(more);
-        // The end of the prompt and the end of the response: up to two restore points.
+        // Up to three restore points: before the last token of the prompt, and the last position on the
+        // grid of the prompt and of the response.
         let prompt_end = self.talks[talk].len() as u64 + self.rng.below(more.len() as u64);
         self.talks[talk].extend(more);
         let tokens = self.talks[talk].clone();
-        let mut points: Vec<u64> = [prompt_end, tokens.len() as u64].iter().map(|p| p - p % STRIDE).filter(|&p| p > 0).collect();
+        let on_grid = |p: u64| p - p % STRIDE;
+        let mut points: Vec<u64> = [on_grid(prompt_end), prompt_end, on_grid(tokens.len() as u64)].into_iter().filter(|&p| p > 0).collect();
+        points.sort_unstable();
         points.dedup();
-        if self.rng.one_in(2) && points.len() == 2 {
-            points.remove(0);
+        while points.len() > 1 && self.rng.one_in(2) {
+            let i = self.rng.below(points.len() as u64) as usize;
+            points.remove(i);
         }
         note!(self, "turn of conversation {talk}: {} tokens, restore points {points:?}", tokens.len());
+        if self.prompts.len() == 8 {
+            self.prompts.remove(0);
+        }
+        self.prompts.push(tokens[..=prompt_end as usize].to_vec());
 
-        let path = self.path_of(&tokens);
+        let mut path = self.path_of(&tokens);
+        path.extend(self.path_of(&tokens[..prompt_end as usize]));
         let cache = self.cache();
         let before = cache.entries();
         let evicted_before = cache.stats().evicted_checkpoints;
@@ -453,10 +472,14 @@ impl<'a> History<'a> {
         Ok(())
     }
 
-    /// A prompt as a request would bring it: a conversation, cut, continued, or neither.
+    /// A prompt as a request would bring it: the prompt of an earlier turn again, or a conversation,
+    /// cut, continued, or neither.
     fn some_prompt(&mut self) -> Option<Vec<u32>> {
         if self.talks.is_empty() {
             return None;
+        }
+        if self.rng.one_in(3) {
+            return Some(self.rng.pick(&self.prompts).clone());
         }
         let mut tokens = self.rng.pick(&self.talks).clone();
         if self.rng.one_in(3) {
@@ -478,13 +501,11 @@ impl<'a> History<'a> {
         let want = deepest(&cache, &tokens, floor, limit, min_gain);
         note!(self, "a prompt of {} tokens with {floor} in RAM: {want:?} on the SSD", tokens.len());
         // Whether a record the restore reads is one the test damaged.
-        let floor = floor - floor % STRIDE;
         let mut bad = records(&cache.entries());
         bad.retain(|r| self.damaged.contains(r) && cache.read(r.0, &r.1).is_err());
         let reads_damage = want.is_some_and(|want| {
-            let strips = (floor / STRIDE) as usize..(want / STRIDE) as usize;
-            let keys: Vec<Key> = chain(cache.root(), &tokens, STRIDE as usize).collect();
-            bad.contains(&(Kind::Checkpoint, keys[strips.end - 1])) || strips.into_iter().any(|i| bad.contains(&(Kind::Kv, keys[i])))
+            let path = path_to(cache.root(), &tokens[..want as usize]);
+            bad.contains(&(Kind::Checkpoint, path[path.len() - 1])) || path[(floor / STRIDE) as usize..].iter().any(|k| bad.contains(&(Kind::Kv, *k)))
         });
         let unreadable = self.rng.one_in(10);
         if unreadable {
@@ -499,7 +520,7 @@ impl<'a> History<'a> {
             Some(Err(RestoreError::Io(_))) if unreadable => {
                 note!(self, "a read of it fails");
                 count(&self.tally.unreadable_restores);
-                let path: HashSet<Key> = chain(cache.root(), &tokens, STRIDE as usize).collect();
+                let path: HashSet<Key> = path_to(cache.root(), &tokens[..want.unwrap_or(0) as usize]).into_iter().collect();
                 for held in &mut self.held {
                     held.dropped |= held.path.iter().any(|k| path.contains(k));
                 }
@@ -509,6 +530,7 @@ impl<'a> History<'a> {
                 ensure!(!reads_damage, "a restore to {position} read a damaged record and did not notice");
                 exact(&cache, &tokens, floor, position, &got)?;
                 count(&self.tally.restores);
+                self.tally.restored_ends.fetch_add((position % STRIDE != 0) as u64, Ordering::Relaxed);
             }
             Some(Err(e)) => {
                 ensure!(reads_damage, "a restore over intact records failed: {e}");
@@ -527,7 +549,7 @@ impl<'a> History<'a> {
         let cache = self.cache();
         if let Some(restore) = cache.find(&tokens, 0, tokens.len() as u64 - 1, 1) {
             note!(self, "holding the restore point at {}", restore.position());
-            let path = chain(cache.root(), &tokens, STRIDE as usize).take((restore.position() / STRIDE) as usize).collect();
+            let path = path_to(cache.root(), &tokens[..restore.position() as usize]);
             self.held.push(Held { restore, tokens, path, dropped: false });
         }
     }
@@ -565,7 +587,7 @@ impl<'a> History<'a> {
         let cache = self.cache();
         let key = chain(cache.root(), &tokens, STRIDE as usize).next().unwrap();
         let (Some(mut txn), Some(mut chunk)) = (cache.begin(cache.root()), cache.chunk()) else { return };
-        fill_payload(Kind::Kv, &key, &tokens, chunk.push(Kind::Kv, key, cache.root(), STRIDE).expect("a fresh chunk holds any record"));
+        fill_payload(&cache.layout(), Kind::Kv, &key, &tokens, chunk.push(Kind::Kv, key, cache.root(), STRIDE).expect("a fresh chunk holds any record"));
         txn.submit(chunk);
         self.orphan_txn = self.rng.one_in(2);
         note!(self, "a transaction is {}", if self.orphan_txn { "forgotten" } else { "aborted" });
@@ -794,10 +816,10 @@ impl<'a> History<'a> {
         self.sim.cancel_crash();
         let cache = self.cache();
         let tokens = self.fresh_tokens(2 * STRIDE as usize + 3);
-        self.path_of(&tokens);
-        ensure!(spill(&cache, &tokens, &[16]) == 1, "a new conversation was not taken");
+        self.path_of(&tokens[..18]);
+        ensure!(spill(&cache, &tokens, &[18]) == 1, "a new conversation was not taken");
         match restore(&cache, &tokens, 0, 18, STRIDE) {
-            Some(Ok((16, got))) => exact(&cache, &tokens, 0, 16, &got)?,
+            Some(Ok((18, got))) => exact(&cache, &tokens, 0, 18, &got)?,
             other => return Err(format!("a new conversation does not come back: {other:?}")),
         }
         self.quiet_point()
@@ -835,7 +857,7 @@ fn random_histories_lose_nothing_that_was_acknowledged() {
     let t = &tally;
     eprintln!(
         "{histories} histories, {} steps: {} restarts, {} crashes and {} while opening ({} of them kills), {} openings swept, {} opens failed by a read, \
-         {} spills that evicted, {} restores and {} held ones, {} restores refused over damage and {} over a failed read, \
+         {} spills that evicted, {} restores ({} of them to where a prompt ended) and {} held ones, {} restores refused over damage and {} over a failed read, \
          {} runs of another build in between, {} runs that ended with writing stopped",
         n(&t.steps),
         n(&t.restarts),
@@ -846,6 +868,7 @@ fn random_histories_lose_nothing_that_was_acknowledged() {
         n(&t.failed_opens),
         n(&t.evictions),
         n(&t.restores),
+        n(&t.restored_ends),
         n(&t.held_restores),
         n(&t.damaged_restores),
         n(&t.unreadable_restores),
@@ -862,6 +885,7 @@ fn random_histories_lose_nothing_that_was_acknowledged() {
             ("opens a read failed", &t.failed_opens, histories / 8),
             ("spills that evicted", &t.evictions, histories),
             ("restores", &t.restores, histories),
+            ("restores to where a prompt ended", &t.restored_ends, histories / 4),
             ("held restores", &t.held_restores, histories / 4),
             ("restores refused over damage", &t.damaged_restores, histories / 20),
             ("restores refused over a failed read", &t.unreadable_restores, histories / 20),

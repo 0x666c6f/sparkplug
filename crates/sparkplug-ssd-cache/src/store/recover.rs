@@ -102,7 +102,7 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
         }
         let marker = vfs.open(&root.join(MARKER_FILE), OpenOpts::CREATE).map_err(|e| SsdCacheError::io(at("creating the marker"), e))?;
         marker
-            .write_at(0, b"sparkplug SSD prefix cache, format 1 (ADR-008)\n")
+            .write_at(0, b"sparkplug SSD prefix cache (ADR-008)\n")
             .and_then(|_| marker.sync_data())
             .and_then(|_| vfs.sync_dir(root))
             .map_err(|e| SsdCacheError::io(at("writing the marker"), e))?;
