@@ -12,6 +12,11 @@ All notable changes to this project are documented in this file. The format is b
   with `strict: true`, for the chat formats of Mistral, Qwen4 and Muse-Glimmer. The answer conforms to the schema, or the
   request is refused with the keyword that cannot be enforced.
 - `ignore_eos` for measurements, on the three endpoints that generate.
+- `usage.completion_tokens_details` says how many tokens of a `prediction` the answer had, and how many not.
+- A `prediction` is drafted from the first token of the answer on. Its drafts have a `source` of their own in the
+  metrics.
+- `/v1/completions` answers `echo` with `logprobs`: how likely the model finds the tokens of a prompt.
+- `--step-costs` also takes a file: the times of a machine's decode steps, which `--k-policy auto` goes by.
 - `sparkplug doctor --bundle FILE.tar.gz [--json]` reads a diagnostic bundle on any machine: the state of the server that
   it is from, what was wrong with it, and how long its last steps took.
 - Muse-Glimmer-1.5-30B from Meta's INT4 release with every number unchanged, as the recipe `packed-int4`. With
@@ -38,6 +43,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- `--host-drafter off|hybrid` is now `--drafter mtp|hybrid`. The old flag still works. The variable is now
+  `SPARKPLUG_DRAFTER`, and the key in a configuration file `drafter`.
+- `--k-policy auto` plans the steps of all requests together: which of them share a step, and how many drafts it checks.
 - Diagnostic bundles hold no IP address and no name given with `--host` any more: they become `address` and `host`. The
   addresses that every machine has stay, such as 127.0.0.1 and 0.0.0.0.
 - A bundle that is written after a fault has 6 s to get to the disk, not 2 s (`Shelf::FAULT_GRACE` in `sparkplug-diag`),
