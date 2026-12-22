@@ -1,0 +1,79 @@
+# Watching a sparkplug server
+
+`GET /metrics` serves Prometheus text, and an OTLP collector can receive a trace of each request
+([ADR-007](../../docs/ADRs/ADR-007-telemetry.md)). This directory has what reads them:
+
+| File | What it is |
+|---|---|
+| [`grafana/sparkplug.json`](grafana/sparkplug.json) | A Grafana dashboard for one server at a time |
+| [`prometheus/sparkplug.rules.yml`](prometheus/sparkplug.rules.yml) | Alert rules |
+
+## Set up
+
+**Prometheus.** `/metrics` needs no API key. The rules expect the job name `sparkplug`:
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: sparkplug
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["127.0.0.1:8000"]
+rule_files:
+  - sparkplug.rules.yml
+```
+
+`promtool check rules sparkplug.rules.yml` before a reload costs nothing.
+
+**Grafana.** Dashboards → New → Import, and choose the JSON file; or put it in a provisioned folder. Pick the
+Prometheus data source and the server at the top. Set the data source's scrape interval to that of the job: the
+rates follow it.
+
+**Traces.** Run a collector on the same machine and start the server with `--otlp-endpoint` (by default
+`127.0.0.1:4318`, OTLP over HTTP with JSON). A request that carries a `traceparent` header joins its caller's trace.
+
+## Reading the decode panels
+
+- **Compare steps of one shape.** A step's time depends on the slots that decode together (`streams`), the drafts
+  in the window (`k`) and little else. More load moves every unlabelled step metric without anything being slower.
+  The table "Steps by shape" and `sparkplug_decode_step_by_shape_seconds` keep the shapes apart.
+- **When a draft pays.** On the GB10 a step takes about 12.75 ms + 1.913 ms per row, with `streams × (1 + K)` rows
+  (fit to K = 2 runs of 1, 4 and 8 streams, December 2026). One more draft per slot adds `streams` rows, so it pays
+  once it is accepted more often than `tokens per step × streams × 1.913 ms ÷ step time`. At 2.1 tokens per step
+  that is 0.22 with 1 stream, 0.45 with 4 and 0.55 with 8.
+- **Live and final counts.** `sparkplug_generation_tokens_total` takes a request's tokens when it ends. The panel
+  "Tokens per second" adds up steps and accepted drafts instead, which move with every step.
+- **Quantiles are estimates** from buckets. Between 5 and 150 ms no step bucket is wider than a tenth of its lower
+  bound. The mean is exact, and `SparkplugStepSlower` uses it.
+
+## Alerts
+
+Critical: nobody is served. Warning: clients notice. Info: worth a look.
+
+| Alert | Severity | What to do |
+|---|---|---|
+| `SparkplugDown` | critical | `systemctl status sparkplug`, then its journal. The exit codes are in [OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md). |
+| `SparkplugEngineFailed` | critical | Read the fault in the log and restart the server: a failed engine does not recover, and the process stays up. |
+| `SparkplugEngineStuck` | critical | Look for a hung device with `nvidia-smi` and `dmesg`, then restart. |
+| `SparkplugRestarts` | warning | The journal has how each run ended. A signal 9 is the kernel's, for want of memory. |
+| `SparkplugRejecting` | warning | Fewer clients, more slots (`--max-concurrency`) or a longer queue (`--queue-capacity`). |
+| `SparkplugBacklog` | info | As above, before clients are turned away. |
+| `SparkplugStreamsStall` | warning | See "One prefill pass". Running streams wait for each pass of a long prompt; lower `--max-prefill-rows`. |
+| `SparkplugStepSlower` | warning | Look at the shape it names in "Steps by shape". Longer contexts, other load on the machine and a lower clock come before a slower build. |
+| `SparkplugDraftsRejected` | warning | Try the same prompts with `x_mtp_k` 0 and 2. If the text is not to blame, the drafter is broken. |
+| `SparkplugLowMemory` | warning | Find what else uses the unified memory; `--max-context` and `--max-concurrency` set the KV space. |
+| `SparkplugHeadScreenWrong` | warning | Serve with `--no-head-screen` and keep the prompt. Only a server with `--head-audit N` can notice. |
+| `SparkplugRecordsLost` | info | The disk of `--trace-out` or the trace exporter is too slow. Serving is not affected. |
+| `SparkplugTracesLost` | info | The collector's address and its own log. Serving is not affected. |
+
+`SparkplugStepSlower` compares the last hour with the 24 hours before it, for each shape by itself. It needs a
+thousand steps of the shape in the hour and any in the day before, and it falls silent once the slow steps have
+become the day before.
+
+## Changing a metric
+
+`cargo test -p sparkplug-server --test metrics` runs a small engine and reads its `/metrics`. Every series, label and
+label value that the dashboard or the rules name must be there, and every query must be one that can match. The test
+is a check of names and labels, not a Prometheus: it does not say whether a threshold is right.
+
+Edit the dashboard in Grafana, export it with "Export for sharing externally" off, and replace the file.

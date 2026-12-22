@@ -1,15 +1,16 @@
 # ADR-007: High-precision telemetry, on by default from M0
 
-**Status:** accepted (2026-12-21), amended (2026-12-22: step buckets as fine up to 150 ms, steps by streams, K and
-draft source, and traces over OTLP/HTTP with JSON where this ADR said gRPC)
+**Status:** accepted (2026-12-21), amended (2026-12-22: step buckets as fine up to 150 ms, steps by
+streams, K and draft source, traces over OTLP/HTTP with JSON where this ADR said gRPC, and a dashboard
+and alert rules that a test holds to `/metrics`)
 
 sparkplug measures itself all the time, not only in a profiling build: every request and every step
 is recorded with microsecond timestamps into a lock-free ring off the engine's hot path, aggregated
 into fine-grained histograms, exported as Prometheus `/metrics`, and optionally written as a JSONL
-flight record (`--trace-out`) or sent to an OpenTelemetry collector as traces. Telemetry is **enabled by default from M0/M1**;
-the earlier plan deferred it to M3. Every number carries a **mode tag** — `lossless_k0`,
-`speculative` or `lossy` — so that K = 0 lossless numbers are never mixed with speculative or lossy
-ones.
+flight record (`--trace-out`) or sent to an OpenTelemetry collector as traces. Telemetry is **enabled by
+default from M0/M1**; the earlier plan deferred it to M3. Every number carries a **mode tag** —
+`lossless_k0`, `speculative` or `lossy` — so that K = 0 lossless numbers are never mixed with
+speculative or lossy ones.
 
 ## Context
 
@@ -81,6 +82,10 @@ ones.
   (KV used / reserved, GDP rings, checkpoints, leased slots), unified-memory figures from
   `/proc/meminfo` (total, available, page cache, dirty) and the HTTP connection counters
   (`TCP_NODELAY` applied). Names: [API_AND_CLI.md](../API_AND_CLI.md) §6.8.
+- **Dashboard and alerts** (`deploy/observability`): a Grafana dashboard and Prometheus alert rules. A
+  renamed series would leave an empty panel and an alert that never fires, so a test runs a server and
+  checks every query against its page: that the series, labels and label values exist, that `rate` gets a
+  counter, and that the two sides of an operator can match (`sparkplug-server`, `tests/metrics.rs`).
 - **JSONL flight recorder** (`--trace-out FILE` on `run`, `serve` and `bench`): a reader thread drains
   the ring every 2 ms and writes one JSON object per line — a `meta` header (clock, epoch), `span`
   lines, `request` lines and an `end` trailer with lost/dropped counts. The engine never formats or
@@ -127,4 +132,5 @@ ones.
 - Quantiles in `/metrics` are histogram estimates; exact quantiles are per request (records, `bench`).
 - Records lost by a slow reader are counted, not hidden.
 - M0 implements the core (`sparkplug-core::telemetry`), the engine wiring, `/metrics`, `--trace-out`
-  and `bench --suite decode` on the reference backend; traces, NVTX and `--profile-kernels` came later.
+  and `bench --suite decode` on the reference backend; NVTX and `--profile-kernels` are M1. Traces came
+  with `sparkplug-otlp`.

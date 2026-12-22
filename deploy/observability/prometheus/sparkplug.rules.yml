@@ -1,0 +1,144 @@
+# Prometheus alert rules for sparkplug. ../README.md has the scrape job and what to do about each alert.
+#
+# crates/sparkplug-server/tests/metrics.rs reads this file: every series, label and label value an
+# expression names must be on /metrics. It knows the YAML used here (a rule starts with `- alert:`,
+# an expression is one line or a `|` block) and no Grafana variables.
+#
+# severity: critical, nobody is served; warning, clients notice; info, worth a look.
+groups:
+  - name: sparkplug
+    rules:
+      # ------------------------------------------------------------------------- is it serving
+      - alert: SparkplugDown
+        expr: up{job="sparkplug"} == 0
+        # A start may take the 300 s of the unit's TimeoutStartSec.
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "sparkplug on {{ $labels.instance }} does not answer"
+          description: "/metrics has not answered for 5 minutes. See systemctl status sparkplug and its journal."
+
+      - alert: SparkplugEngineFailed
+        expr: sparkplug_engine_state{state="failed"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "The engine on {{ $labels.instance }} has failed"
+          description: "The process is up and answers every request with 503. The log has the device or numeric fault; restart the server."
+
+      - alert: SparkplugEngineStuck
+        expr: |
+          sparkplug_active_requests > 0
+            and rate(sparkplug_telemetry_spans_total[5m]) == 0
+            and sparkplug_telemetry_enabled == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The engine on {{ $labels.instance }} makes no progress"
+          description: "Requests are active, but no prefill pass and no decode step has ended for 5 minutes. A pass takes 2 to 3 seconds. Look for a hung device (nvidia-smi, dmesg)."
+
+      - alert: SparkplugRestarts
+        expr: resets(sparkplug_telemetry_spans_total[1h]) > 1
+        labels:
+          severity: warning
+        annotations:
+          summary: "sparkplug on {{ $labels.instance }} keeps restarting"
+          description: "It restarted {{ $value }} times within an hour. The journal has how each run ended."
+
+      # ------------------------------------------------------------------------ what clients see
+      - alert: SparkplugRejecting
+        expr: increase(sparkplug_requests_total{outcome="rejected"}[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "sparkplug on {{ $labels.instance }} turns requests away"
+          description: "The queue is full (429), or the engine is not accepting (503). More slots (--max-concurrency) cost each stream speed, a longer queue (--queue-capacity) costs waiting time."
+
+      - alert: SparkplugBacklog
+        expr: min_over_time(sparkplug_queue_depth[10m]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "Requests on {{ $labels.instance }} always wait"
+          description: "The queue has not been empty for 10 minutes. The wait is part of every client's time to first token."
+
+      - alert: SparkplugStreamsStall
+        expr: |
+          1 - rate(sparkplug_itl_seconds_bucket{le="1"}[15m])
+            / ignoring (le) rate(sparkplug_itl_seconds_count[15m]) > 0.05
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Streams on {{ $labels.instance }} stall"
+          description: "{{ $value | humanizePercentage }} of the gaps between tokens are longer than a second. Running streams wait for the prefill passes of long prompts; a smaller --max-prefill-rows shortens each wait."
+
+      # ------------------------------------------------------------------------- is it still fast
+      # The mean, which no bucket rounds, of each shape against its own day before: a change of load
+      # moves steps to other shapes and leaves these ratios alone.
+      - alert: SparkplugStepSlower
+        expr: |
+          (rate(sparkplug_decode_step_by_shape_seconds_sum[1h])
+              / rate(sparkplug_decode_step_by_shape_seconds_count[1h]))
+            / (rate(sparkplug_decode_step_by_shape_seconds_sum[1d] offset 1h)
+              / rate(sparkplug_decode_step_by_shape_seconds_count[1d] offset 1h)) > 1.1
+            and increase(sparkplug_decode_step_by_shape_seconds_count[1h]) > 1000
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Decode steps on {{ $labels.instance }} got slower"
+          description: "A step of {{ $labels.streams }} streams at K = {{ $labels.k }} ({{ $labels.source }}) takes {{ $value | humanizePercentage }} of its time of the day before. Look for longer contexts, other load on the machine, a lower clock, then a new build."
+
+      # The stock drafter's first draft was accepted 65 % of the time on the baseline (SPEC.md §3.3).
+      # Its row pays from 22 % on with one stream, and from more with more (../README.md).
+      - alert: SparkplugDraftsRejected
+        expr: |
+          increase(sparkplug_mtp_accepted_total{position="0"}[1h])
+            / increase(sparkplug_mtp_drafted_total{position="0"}[1h]) < 0.3
+            and increase(sparkplug_mtp_drafted_total{position="0"}[1h]) > 1000
+        labels:
+          severity: warning
+        annotations:
+          summary: "The MTP drafts on {{ $labels.instance }} are mostly wrong"
+          description: "{{ $value | humanizePercentage }} of the first drafts are accepted, against 65 % measured on the baseline. The output stays right; the drafts cost more than they bring. Unusual text, or a broken drafter: compare with x_mtp_k = 0."
+
+      - alert: SparkplugLowMemory
+        expr: |
+          sparkplug_unified_memory_bytes{kind="available"}
+            / ignoring (kind) sparkplug_unified_memory_bytes{kind="total"} < 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} runs out of memory"
+          description: "{{ $value | humanizePercentage }} of the unified memory is available. CPU and GPU share it: the kernel drops the weights' page cache next, and then kills processes."
+
+      # ------------------------------------------------------------------------------ is it right
+      - alert: SparkplugHeadScreenWrong
+        expr: increase(sparkplug_head_audit_disagreements_total[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The head screen on {{ $labels.instance }} lost a token"
+          description: "The audit found steps whose tokens the full head does not sample, and redid them. The steps between two audits went out as they were. Serve with --no-head-screen until it is understood."
+
+      # ------------------------------------------------------------------------- does it tell all
+      - alert: SparkplugRecordsLost
+        expr: increase(sparkplug_telemetry_records_dropped_total[15m]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "Request records on {{ $labels.instance }} are lost"
+          description: "The flight recorder or the trace exporter does not keep up. The metrics are complete; the flight record or the traces are not."
+
+      - alert: SparkplugTracesLost
+        expr: increase(sparkplug_trace_export_spans_total{result!="accepted"}[15m]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "Traces of {{ $labels.instance }} do not arrive"
+          description: "The collector rejected spans, or was out of reach for so long that they were dropped (result = {{ $labels.result }}). The log target sparkplug::otlp has its answer."
