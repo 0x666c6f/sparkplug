@@ -1,7 +1,7 @@
 //! K, the most drafts a step verifies, as the suites ask for it and report it: a number, or `auto`
 //! where the engine picks it for each program.
 //!
-//! `SPARKPLUG_BENCH_K=0,1,2,auto` makes K an axis of the decode suite. The suite then runs once for
+//! `--k 0,1,2,auto` makes K an axis of the decode suite. The suite then runs once for
 //! each, as sections `decode-k0`, `decode-k1` and so on: in process on an engine opened as `--mtp-k`
 //! and `--k-policy` would open it, over HTTP with the K in every request (`x_mtp_k`). A request cannot
 //! ask for the engine's choice, it gets that by naming no K. So `auto` is refused where the engine does
@@ -18,8 +18,8 @@ use crate::cli::EngineArgs;
 use crate::fail::{Fail, Result, USAGE};
 use crate::wire::drafter::KPolicyArg;
 
-/// The environment variable that names the axis.
-pub const AXIS: &str = "SPARKPLUG_BENCH_K";
+/// The flag that names the axis.
+pub const AXIS: &str = "--k";
 /// The largest K a request may name.
 const MAX: u8 = 2;
 /// The K of the gates on an engine that is given one: the default of `--mtp-k`.
@@ -151,22 +151,12 @@ pub fn gated_of(axis: &[K]) -> Option<K> {
     [K::Auto, GATE_K, K::Fixed(0)].into_iter().find(|k| axis.contains(k))
 }
 
-/// The axis this command was given; empty for none, when every suite runs at the K of its target.
-pub fn axis() -> Result<Vec<K>> {
-    std::env::var(AXIS).map_or(Ok(vec![]), |v| parse(&v))
-}
-
-fn parse(text: &str) -> Result<Vec<K>> {
-    let usage = |why: String| Fail::new(USAGE, format!("{AXIS}={text}: {why}"));
-    let mut axis: Vec<K> = vec![];
-    for k in text.split(',') {
-        let k = k.trim().parse().map_err(usage)?;
-        if axis.contains(&k) {
-            return Err(usage(format!("each K once, and {k} is there twice")));
-        }
-        axis.push(k);
+/// The axis of a list as `--k` was given it; empty for none, when every suite runs at the K of its target.
+pub fn axis(list: &[K]) -> Result<Vec<K>> {
+    match list.iter().enumerate().find(|(i, k)| list[..*i].contains(k)) {
+        Some((_, k)) => Err(Fail::new(USAGE, format!("{AXIS}: each K once, and {k} is there twice"))),
+        None => Ok(list.to_vec()),
     }
-    Ok(axis)
 }
 
 #[cfg(test)]
@@ -175,12 +165,12 @@ mod tests {
 
     #[test]
     fn an_axis_is_a_list_of_numbers_and_the_engines_choice() {
-        assert_eq!(parse("0,1, 2,auto").unwrap(), [K::Fixed(0), K::Fixed(1), GATE_K, K::Auto]);
-        for (bad, says) in [("3", "`3` is not one of 0 to 2, or auto"), ("", "`` is not one of"), ("0,,2", "`` is not one of"), ("2,0,2", "2 is there twice")] {
-            let e = parse(bad).unwrap_err();
-            assert!(e.code == USAGE && e.message.starts_with(&format!("SPARKPLUG_BENCH_K={bad}: ")) && e.message.contains(says), "{}", e.message);
-        }
-        for k in parse("0,1,2,auto").unwrap() {
+        let list = [K::Fixed(0), K::Fixed(1), GATE_K, K::Auto];
+        assert_eq!((["0", "1", "2", "auto"].map(|k| k.parse()), axis(&list).unwrap()), (list.map(Ok), list.to_vec()));
+        assert_eq!(["3", "", "-1"].map(|bad| bad.parse::<K>()), ["3", "", "-1"].map(|bad| Err(format!("`{bad}` is not one of 0 to 2, or auto"))));
+        let twice = axis(&[GATE_K, K::Auto, GATE_K]).unwrap_err();
+        assert_eq!((twice.code, twice.message.as_str()), (USAGE, "--k: each K once, and 2 is there twice"));
+        for k in list {
             assert_eq!((K::from_json(&k.json()), k.to_string().parse()), (Some(k), Ok(k)));
         }
         assert_eq!([json!(null), json!("2"), json!(-1), json!(300)].map(|v| K::from_json(&v)), [None; 4]);
@@ -202,7 +192,7 @@ mod tests {
 
     #[test]
     fn an_axis_carries_the_gate_of_the_k_its_users_get() {
-        let of = |axis: &str| gated_of(&parse(axis).unwrap());
+        let of = |axis: &str| gated_of(&axis.split(',').map(|k| k.parse().unwrap()).collect::<Vec<K>>());
         assert_eq!([of("0,1,2,auto"), of("0,1,2"), of("1,0"), of("1")], [Some(K::Auto), Some(GATE_K), Some(K::Fixed(0)), None]);
         assert_eq!([K::Fixed(0), K::Fixed(1), GATE_K, K::Auto].map(K::is_gated), [false, false, true, true]);
     }

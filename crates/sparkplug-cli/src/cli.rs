@@ -472,6 +472,10 @@ pub struct BenchArgs {
     /// Sampling temperature of the decode suite; `--suite all` also runs it at 0.6.
     #[arg(long, default_value_t = 0.0)]
     pub temperature: f32,
+    /// Runs the decode suite once for each K of the list: 0, 1, 2, or auto for the engine's choice
+    /// (default: once, at --mtp-k or at the server's own).
+    #[arg(long, value_delimiter = ',', env = "SPARKPLUG_BENCH_K", value_name = "LIST")]
+    pub k: Vec<crate::bench::k::K>,
     /// Cold prefill probe lengths, in tokens.
     #[arg(long, value_delimiter = ',', default_value = "5960,8139", value_name = "LIST")]
     pub prefill_tokens: Vec<u32>,
