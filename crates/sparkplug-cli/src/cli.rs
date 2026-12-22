@@ -17,7 +17,8 @@ pub const LONG_VERSION: &str = concat!(
 #[derive(Debug, Parser)]
 #[command(name = "sparkplug", version, long_version = LONG_VERSION, about = "Single-request inference for NemoChonk-Nano on GB10")]
 pub struct Cli {
-    /// TOML configuration file.
+    /// TOML file with the flags that are not typed: `max_context = 65536` under `[serve]` is `serve
+    /// --max-context 65536`. A flag wins over its variable, a variable over the file.
     #[arg(long, global = true, env = "SPARKPLUG_CONFIG", value_name = "FILE")]
     pub config: Option<PathBuf>,
     #[arg(long, global = true, env = "SPARKPLUG_LOG_LEVEL", default_value = "info")]

@@ -15,7 +15,7 @@ use sparkplug_format::fixture::{self, TinyPaths};
 
 pub fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_sparkplug"));
-    c.env_remove("SPARKPLUG_MODEL").env_remove("SPARKPLUG_API_KEY").env("SPARKPLUG_LOG_LEVEL", "warn");
+    c.env_remove("SPARKPLUG_CONFIG").env_remove("SPARKPLUG_MODEL").env_remove("SPARKPLUG_API_KEY").env("SPARKPLUG_LOG_LEVEL", "warn");
     c
 }
 
