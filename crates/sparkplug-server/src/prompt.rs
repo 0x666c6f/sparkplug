@@ -182,6 +182,27 @@ impl Renderer {
         Ok(Prompt { tokens, start: Start::of(&rendered) })
     }
 
+    /// The most bytes a token stands for.
+    fn longest_token(&self, tokenizer: &dyn Tokenizer) -> usize {
+        *self.longest_token.get_or_init(|| (0..tokenizer.vocab_size()).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(0).max(1))
+    }
+
+    /// The first `most` tokens of a text that is no part of the prompt (`prediction`). Of a text that
+    /// has more whatever its tokens are, no more is read than they can stand for.
+    pub fn hint(&self, tokenizer: &dyn Tokenizer, text: &str, most: usize) -> Vec<TokenId> {
+        let mut end = text.len();
+        if end > most {
+            end = end.min(most.saturating_mul(self.longest_token(tokenizer)));
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+        }
+        let mut tokens = vec![];
+        tokenizer.encode(&text[..end], &mut tokens);
+        tokens.truncate(most);
+        tokens
+    }
+
     /// Tokenising takes a second for 32 MiB of text: that is not spent on a prompt whose length alone
     /// says that it is too long, whatever its tokens are. `at_least(n)`: the fewest tokens it can be
     /// if none stands for more than `n` bytes.
@@ -190,8 +211,7 @@ impl Renderer {
         if at_least(1) < max_context as usize {
             return Ok(());
         }
-        let longest = *self.longest_token.get_or_init(|| (0..tokenizer.vocab_size()).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(0).max(1));
-        match at_least(longest) {
+        match at_least(self.longest_token(tokenizer)) {
             n if n >= max_context as usize => Err(ApiError::context_length_exceeded_by_far("messages", n, max_context)),
             _ => Ok(()),
         }

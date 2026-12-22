@@ -64,6 +64,7 @@ const CHAT_FIELDS: &[&str] = &[
     "top_logprobs",
     "n",
     "response_format",
+    "prediction",
     "continue_final_message",
 ];
 
@@ -333,6 +334,9 @@ pub struct ChatRequest {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// `Some(n)`: return log-probabilities with the `n` most likely alternatives per token.
     pub logprobs: Option<u8>,
+    /// `prediction`: what the answer probably is, for the most part. A hint for the drafter, which
+    /// changes no answer. Empty: none.
+    pub prediction: String,
 }
 
 impl ChatRequest {
@@ -375,8 +379,9 @@ impl ChatRequest {
         };
         let include_usage = body.include_usage()?;
         let parallel_tool_calls = body.boolean("parallel_tool_calls")?.unwrap_or(true);
+        let prediction = prediction(body.get("prediction"))?;
         let prompt = conversation(&mut body)?;
-        Ok(ChatRequest { common, prompt, n, max_tokens, include_usage, parallel_tool_calls, reasoning_effort, logprobs })
+        Ok(ChatRequest { common, prompt, n, max_tokens, include_usage, parallel_tool_calls, reasoning_effort, logprobs, prediction })
     }
 }
 
@@ -452,6 +457,33 @@ fn logit_bias(v: Option<&Value>, vocab_size: u32) -> Result<Vec<(TokenId, f32)>,
         }
     }
     Ok(out)
+}
+
+/// `prediction` (OpenAI's Predicted Outputs): `{"type": "content", "content": …}`, the content a
+/// string or a list of text parts, which are one text.
+fn prediction(v: Option<&Value>) -> Result<String, ApiError> {
+    let invalid = |param: &str, message: &str| Err(ApiError::invalid_value(param, message));
+    let Some(v) = v else { return Ok(String::new()) };
+    if v.as_object().is_none() {
+        return invalid("prediction", "`prediction` must be an object: {\"type\": \"content\", \"content\": …}");
+    }
+    if v.get("type").and_then(Value::as_str) != Some("content") {
+        return invalid("prediction.type", "`prediction.type` must be \"content\"");
+    }
+    match v.get("content") {
+        Some(Value::Str(text)) => Ok(text.clone()),
+        Some(Value::Array(parts)) => {
+            let text = |part: &Value| match part.get("type").and_then(Value::as_str) {
+                Some("text") => part.get("text").and_then(Value::as_str).map(str::to_owned),
+                _ => None,
+            };
+            match parts.iter().map(text).collect::<Option<String>>() {
+                Some(text) => Ok(text),
+                None => invalid("prediction.content", "every part of `prediction.content` must be {\"type\": \"text\", \"text\": …}"),
+            }
+        }
+        _ => invalid("prediction.content", "`prediction.content` must be a string or an array of text parts"),
+    }
 }
 
 /// The fields that decide the prompt, read by the template's request reader. It is given one
@@ -555,11 +587,11 @@ mod tests {
         assert_eq!((c.temperature, c.top_p, c.top_k, c.min_p, c.seed), (None, None, None, None, None));
         assert!(c.stop.is_empty() && !c.stream && c.logit_bias.is_empty());
         assert_eq!((c.presence_penalty, c.frequency_penalty, c.repetition_penalty), (0.0, 0.0, 1.0));
-        assert_eq!((c.mtp_k, c.cache), (None, CachePolicy::UseAndStore));
+        assert_eq!((c.mtp_k, c.cache, r.prediction.as_str()), (None, CachePolicy::UseAndStore, ""));
         // JSON null is an unset field.
         let nulls = r#""max_tokens": null, "temperature": null, "stop": null, "tools": null, "tool_choice": null, "seed": null, "stream": null,
                        "stream_options": null, "logit_bias": null, "reasoning_effort": null, "n": null, "response_format": null,
-                       "continue_final_message": null, "x_cache": null"#;
+                       "continue_final_message": null, "x_cache": null, "prediction": null"#;
         assert_eq!(with(nulls).unwrap(), with(r#""user": "u""#).unwrap());
     }
 
@@ -680,6 +712,35 @@ mod tests {
         for unsupported in ["json_object", "json_schema"] {
             let r = with(&format!(r#""response_format": {{"type": "{unsupported}"}}"#));
             assert_eq!(rejected(r), (400, "unsupported_parameter", Some("response_format".into())));
+        }
+    }
+
+    #[test]
+    fn a_prediction_is_a_text_in_one_piece_or_in_parts() {
+        let read = |v: &str| with(&format!(r#""prediction": {v}"#)).map(|r| r.prediction);
+        assert_eq!(read(r#"{"type": "content", "content": "fn main() {}\n"}"#).unwrap(), "fn main() {}\n");
+        let parts = r#"{"type": "content", "content": [{"type": "text", "text": "fn main"}, {"type": "text", "text": "() {}"}]}"#;
+        assert_eq!(read(parts).unwrap(), "fn main() {}");
+        // Nothing predicted is nothing to complain about.
+        for nothing in [r#"{"type": "content", "content": ""}"#, r#"{"type": "content", "content": []}"#] {
+            assert_eq!(read(nothing).unwrap(), "", "{nothing}");
+        }
+        for (bad, param) in [
+            (r#""fn main() {}""#, "prediction"),
+            (r#"["fn main() {}"]"#, "prediction"),
+            (r#"{}"#, "prediction.type"),
+            (r#"{"content": "x"}"#, "prediction.type"),
+            (r#"{"type": "text", "content": "x"}"#, "prediction.type"),
+            (r#"{"type": 1, "content": "x"}"#, "prediction.type"),
+            (r#"{"type": "content"}"#, "prediction.content"),
+            (r#"{"type": "content", "content": null}"#, "prediction.content"),
+            (r#"{"type": "content", "content": 5}"#, "prediction.content"),
+            (r#"{"type": "content", "content": {"type": "text", "text": "x"}}"#, "prediction.content"),
+            (r#"{"type": "content", "content": ["x"]}"#, "prediction.content"),
+            (r#"{"type": "content", "content": [{"type": "text"}]}"#, "prediction.content"),
+            (r#"{"type": "content", "content": [{"type": "text", "text": "x"}, {"type": "image_url", "image_url": {}}]}"#, "prediction.content"),
+        ] {
+            assert_eq!(rejected(with(&format!(r#""prediction": {bad}"#))), invalid(param), "{bad}");
         }
     }
 

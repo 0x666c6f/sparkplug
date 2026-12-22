@@ -199,3 +199,29 @@ async fn a_few_large_bodies_are_read_at_a_time_and_everybody_else_is_served_mean
         assert_eq!(answer.await.unwrap(), StatusCode::OK);
     }
 }
+
+/// A prediction is a hint: one that is longer than any answer is cut, not refused, and what nobody
+/// can use of it is not tokenised.
+#[tokio::test]
+async fn of_a_prediction_no_more_is_read_than_an_answer_can_have() {
+    const CONTEXT: usize = 1024;
+    let (rig, tok) = watched(CONTEXT as u32);
+    let longest = (0..rig.tok.vocab_size()).map(|id| rig.tok.token_bytes(id).len()).max().unwrap();
+    let predicted = async |text: &str| {
+        let body = json!({"model": "spark", "messages": [{"role": "user", "content": "hi"}], "prediction": {"type": "content", "content": text}});
+        assert_eq!(rig.post(&body.to_string()).await.0, StatusCode::OK);
+        (rig.source.predictions.lock().unwrap().pop().unwrap(), tok.seen().into_iter().map(|(len, _)| len).collect::<Vec<_>>())
+    };
+    // Four megabytes, of which the tokenizer sees what 1,024 of the longest tokens can stand for; the
+    // two-byte characters are not cut in half.
+    for unit in ["x y ", "\u{e9}t\u{e9} "] {
+        let text = unit.repeat(1 << 20);
+        let (tokens, seen) = predicted(&text).await;
+        assert_eq!(tokens, rig.tok_text(&text[..8 * CONTEXT])[..CONTEXT], "{unit:?}");
+        assert!(seen.len() == 1 && (CONTEXT * longest - 1..=CONTEXT * longest).contains(&seen[0]), "{seen:?} bytes were tokenised, {longest} a token");
+    }
+    // One that fits is taken whole.
+    let text = "x y ".repeat(LONG / 4);
+    let (tokens, seen) = predicted(&text).await;
+    assert_eq!((tokens, seen), (rig.tok_text(&text)[..CONTEXT.min(rig.tok_text(&text).len())].to_vec(), vec![text.len()]));
+}

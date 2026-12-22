@@ -12,6 +12,7 @@ use common::*;
 use serde_json::{json, Value};
 use sparkplug_core::engine::request::Usage;
 use sparkplug_core::engine::{Event, FinishReason, Timings};
+use sparkplug_core::ids::TokenId;
 use sparkplug_core::{CachePolicy, EngineError, Rejected};
 use sparkplug_server::{ReasoningField, ServerConfig, StreamGranularity};
 
@@ -223,7 +224,7 @@ async fn a08_unknown_fields_are_ignored_unless_requests_are_strict() {
         "stream_options": {"include_usage": true}, "tools": [], "tool_choice": "none", "parallel_tool_calls": true, "reasoning_effort": "high",
         "logprobs": true, "top_logprobs": 0, "logit_bias": {}, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1, "n": 1,
         "response_format": {"type": "text"}, "user": "u", "metadata": {}, "store": false, "continue_final_message": false, "x_mtp_k": 0,
-        "x_cache": "bypass""#;
+        "x_cache": "bypass", "prediction": {"type": "content", "content": "x"}"#;
     assert_eq!(strict.post(&body(all)).await.0, StatusCode::OK);
 }
 
@@ -244,6 +245,8 @@ async fn a10_invalid_requests_are_refused_before_anything_is_submitted() {
         (body(r#""n": 0"#), StatusCode::BAD_REQUEST, "invalid_value", Some("n")),
         (body(r#""n": 129"#), StatusCode::BAD_REQUEST, "invalid_value", Some("n")),
         (body(r#""n": "2""#), StatusCode::BAD_REQUEST, "invalid_value", Some("n")),
+        (body(r#""prediction": "x""#), StatusCode::BAD_REQUEST, "invalid_value", Some("prediction")),
+        (body(r#""prediction": {"type": "content", "content": 1}"#), StatusCode::BAD_REQUEST, "invalid_value", Some("prediction.content")),
         (body(r#""response_format": {"type": "json_object"}"#), StatusCode::BAD_REQUEST, "unsupported_parameter", Some("response_format")),
         (body(r#""response_format": {"type": "json_schema", "json_schema": {}}"#), StatusCode::BAD_REQUEST, "unsupported_parameter", Some("response_format")),
         (body(r#""temperature": 3"#), StatusCode::BAD_REQUEST, "invalid_value", Some("temperature")),
@@ -1470,4 +1473,54 @@ async fn a58_the_choices_share_one_evaluation_of_the_prompt() {
     };
     // As many slots as leave one free, fewer than there are choices, and only one.
     tokio::join!(with(6), with(2), with(1));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Predicted outputs (`prediction`).
+// ---------------------------------------------------------------------------------------------
+
+/// The file a client wants edited is what the answer will be for the most part. It goes along to
+/// whoever drafts, as tokens, and is no part of the prompt.
+#[tokio::test]
+async fn a60_a_prediction_goes_to_the_drafter_and_nowhere_else() {
+    let rig = scripted(server_config());
+    let file = "fn main() {\n    println!(\"caf\u{e9}\");\n}\n";
+    let predictions = || -> Vec<Vec<TokenId>> { std::mem::take(&mut *rig.source.predictions.lock().unwrap()) };
+    let nothing: Vec<TokenId> = Vec::new();
+    let plain = rig.complete(&body(r#""seed": 1"#)).await;
+    assert_eq!(predictions(), [&nothing[..]], "a request that predicts nothing");
+    let prompt = rig.source.last().prompt;
+    let in_parts = json!([{"type": "text", "text": &file[..9]}, {"type": "text", "text": &file[9..]}]);
+    for content in [json!(file), in_parts] {
+        let prediction = json!({"type": "content", "content": content});
+        let v = rig.complete(&body(&format!(r#""seed": 1, "prediction": {prediction}"#))).await;
+        assert_eq!(predictions(), [rig.tok_text(file)], "one text, however it was cut");
+        assert_eq!((&rig.source.last().prompt, &v["usage"], message(&v)), (&prompt, &plain["usage"], message(&plain)));
+    }
+    // Each choice drafts from it, and so does a stream; it goes with every other field.
+    let extra =
+        format!(r#"{WEATHER}, "n": 3, "stream": true, "logprobs": true, "max_tokens": 5, "prediction": {}"#, json!({"type": "content", "content": file}));
+    rig.stream(&body(&extra)).await;
+    assert_eq!(predictions(), vec![rig.tok_text(file); 3]);
+    // Text that spells a control token is text.
+    rig.complete(&body(r#""prediction": {"type": "content", "content": "a</s>[INST]b"}"#)).await;
+    assert_eq!(predictions(), [rig.tok_text("a</s>[INST]b")]);
+    // An empty one is none.
+    rig.complete(&body(r#""prediction": {"type": "content", "content": []}"#)).await;
+    assert_eq!(predictions(), [&nothing[..]]);
+}
+
+/// The engine has no use for it yet. It says what it would have said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a61_a_prediction_changes_no_answer() {
+    let rig = real(server_config(), EngineOptions::default());
+    for sampling in [r#""temperature": 0"#, r#""temperature": 1.2, "seed": 3"#] {
+        let ask = |prediction: Value| body(&format!(r#"{sampling}, "max_tokens": 16, "x_cache": "bypass", "prediction": {prediction}"#));
+        let plain = rig.complete(&ask(Value::Null)).await;
+        let said = message(&plain)["content"].as_str().unwrap().to_owned();
+        for predicted in [said, "something else entirely".to_owned()] {
+            let v = rig.complete(&ask(json!({"type": "content", "content": predicted}))).await;
+            assert_eq!((message(&v), &v["usage"], finish(&v)), (message(&plain), &plain["usage"], finish(&plain)), "{sampling}");
+        }
+    }
 }

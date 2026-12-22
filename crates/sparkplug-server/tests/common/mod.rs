@@ -109,6 +109,8 @@ pub struct Scripted {
     scripts: Mutex<VecDeque<Script>>,
     /// Every request submitted, in order.
     pub requests: Mutex<Vec<GenerateRequest>>,
+    /// What the client of each of them predicted, as tokens.
+    pub predictions: Mutex<Vec<Vec<TokenId>>>,
     reject: Mutex<Option<Rejected>>,
     manual: Mutex<bool>,
     /// The feeding ends of generations submitted in manual mode.
@@ -123,6 +125,7 @@ impl Scripted {
             vocab,
             scripts: Mutex::default(),
             requests: Mutex::default(),
+            predictions: Mutex::default(),
             reject: Mutex::default(),
             manual: Mutex::new(false),
             held: Mutex::default(),
@@ -228,11 +231,16 @@ impl Scripted {
 
 impl TokenSource for Scripted {
     fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
+        self.submit_predicted(req, &[])
+    }
+
+    fn submit_predicted(&self, req: GenerateRequest, prediction: &[TokenId]) -> Result<Generation, Rejected> {
         if let Some(r) = self.reject.lock().unwrap().take() {
             return Err(r);
         }
         let (generation, feed) = scripted_generation(self.next_id.fetch_add(1, Ordering::SeqCst), 4096);
         self.requests.lock().unwrap().push(req.clone());
+        self.predictions.lock().unwrap().push(prediction.to_vec());
         if *self.manual.lock().unwrap() {
             self.held.lock().unwrap().push(feed);
         } else {

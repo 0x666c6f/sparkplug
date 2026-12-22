@@ -182,10 +182,17 @@ impl ServerConfig {
     }
 }
 
-/// Where chat completions get their tokens: the engine, or a scripted source in tests of the
-/// HTTP layer.
+/// Where answers get their tokens: the engine, or a scripted source in tests of the HTTP layer.
 pub trait TokenSource: Send + Sync {
     fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected>;
+
+    /// [`TokenSource::submit`] of a request whose client says what the answer probably is
+    /// (`prediction`, §6.1), as tokens. It is a hint for the drafter and never changes the answer, so
+    /// a source may leave it: the engine does, until its request has a field for it.
+    fn submit_predicted(&self, req: GenerateRequest, prediction: &[TokenId]) -> Result<Generation, Rejected> {
+        let _ = prediction;
+        self.submit(req)
+    }
 }
 
 impl TokenSource for Engine {

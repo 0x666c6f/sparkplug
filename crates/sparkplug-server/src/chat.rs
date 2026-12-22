@@ -383,6 +383,8 @@ pub(crate) struct Asked<S> {
     pub prompts: Vec<GenerateRequest>,
     /// Choices per prompt.
     pub n: usize,
+    /// What the client says the answer probably is, as tokens. Empty: nothing.
+    pub prediction: Vec<TokenId>,
     pub reading: Reading,
 }
 
@@ -439,6 +441,7 @@ pub(crate) struct Run {
     stream: bool,
     /// Per prompt, until its last choice is in the engine.
     prompts: Vec<Option<GenerateRequest>>,
+    prediction: Vec<TokenId>,
     /// Choices per prompt.
     n: usize,
     /// `n` per prompt, prompt by prompt.
@@ -475,7 +478,10 @@ impl Run {
         let prompt = &mut self.prompts[at];
         let mut request = if only_try { prompt.take() } else { prompt.clone() }.expect("kept for the choices that wait");
         request.sampling.seed = seed_of_choice(request.sampling.seed, nth);
-        let generation = self.s.source().submit(request)?;
+        let generation = match &self.prediction[..] {
+            [] => self.s.source().submit(request)?,
+            prediction => self.s.source().submit_predicted(request, prediction)?,
+        };
         if nth + 1 == self.n {
             *prompt = None;
         }
@@ -767,7 +773,7 @@ pub(crate) async fn read<T: Send + 'static>(s: &AppState, body: Bytes, ask: fn(&
 
 /// Submits a request; `Err` is the response of one that never ran.
 fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiError> {
-    let Asked { shape, model, stream, prompts, n, reading } = asked;
+    let Asked { shape, model, stream, prompts, n, prediction, reading } = asked;
     let mut ids = fresh_seed();
     let meta = Meta {
         id: format!("{}{}", S::ID, random_alphanumeric(&mut ids, 22)),
@@ -788,6 +794,7 @@ fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiError> 
         stream,
         shared: prompts.iter().all(|p| p.cache == CachePolicy::UseAndStore),
         prompts: prompts.into_iter().map(Some).collect(),
+        prediction,
         n,
         waiting: choices.len(),
         choices,
@@ -1127,7 +1134,9 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let reading = Reading { start, max_calls: max_tool_calls(&req), stop: req.common.stop.clone(), logprobs: req.logprobs.is_some() };
     let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
     let generate = s.generate(tokens, req.max_tokens, req.logprobs, &req.common);
-    Ok(Asked { shape, model: req.common.model, stream: req.common.stream, prompts: vec![generate], n: req.n, reading })
+    // More than an answer can have is nothing to hold in memory.
+    let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
+    Ok(Asked { shape, model: req.common.model, stream: req.common.stream, prompts: vec![generate], n: req.n, prediction, reading })
 }
 
 pub(crate) async fn chat_completions(s: State<AppState>, conn: Option<Extension<ConnectInfo<Conn>>>, body: Result<Bytes, BytesRejection>) -> Response {
