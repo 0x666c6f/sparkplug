@@ -1286,9 +1286,11 @@ impl Busy {
                 (client, take)
             }
         }));
+        let depth = || (stage.rig.engine.stats().active, stage.rig.engine.stats().queued);
+        // The engine stands still at the first step of the first of them, so none is over before the last is there.
+        until("the engine has them all", || depth().0 + depth().1 == slots).await;
         let streams = stage.steps_until(streams).await;
         let queued = stage.six_ask(addr, "q").await;
-        let depth = || (stage.rig.engine.stats().active, stage.rig.engine.stats().queued);
         until("every slot is taken, and six wait", || depth() == (slots, 6)).await;
         Busy { stage, addr, stop, server, streams, queued, idle }
     }
