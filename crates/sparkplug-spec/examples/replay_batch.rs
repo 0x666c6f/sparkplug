@@ -12,12 +12,13 @@
 //! is counted; every time is a model's, so tokens per second are `[ESTIMATE]`: of the two lines through
 //! what main has timed, the one fitted to batches of 2 to 8 streams (`BatchCosts::device`) and the one of
 //! whole steps (`BatchCosts::measured`; docs/V2_SPEC_TREE.md §2.6 has both). `--seed N` redraws the
-//! simulated MTP drafter.
+//! simulated MTP drafter, and `--fitted` takes the one that is as good at copies as the baseline's logs
+//! have it.
 use std::process::ExitCode;
 
 use sparkplug_spec::batch::{Ask, BatchConfig, BatchCosts, Coordinator, Depth, Entry, Packing, Plan};
 use sparkplug_spec::offer::{Chain, Source, MAX_WINDOW_DRAFTS};
-use sparkplug_spec::replay::{replay_batch, BatchReport, Request, SimulatedMtp};
+use sparkplug_spec::replay::{replay_batch, BatchReport, Request, StandIn};
 use sparkplug_spec::{DrafterPool, HybridConfig, MtpBeside, SpecError};
 
 mod corpus;
@@ -85,7 +86,7 @@ struct Run {
     cfg: BatchConfig,
 }
 
-fn measure(traffic: &[Vec<Request<'_>>], runs: &[Run], mtp: SimulatedMtp, threads: usize) -> Vec<BatchReport> {
+fn measure(traffic: &[Vec<Request<'_>>], runs: &[Run], mtp: StandIn, threads: usize) -> Vec<BatchReport> {
     each(
         runs,
         threads,
@@ -127,7 +128,7 @@ fn rates(of: &[BatchReport]) -> String {
 
 const RATES: [&str; 10] = ["", "MTP, K = 2", "MTP, K = 1", "uncoordinated", "by row price", "Δ", "uniform", "Δ", "ragged", "Δ"];
 
-fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
+fn print(all: &[Scenario], mtp: StandIn, threads: usize) {
     let mut kinds: Vec<&str> = all.iter().map(|s| s.kind).collect();
     kinds.dedup();
     let mut requests = vec![traffic(&all.iter().collect::<Vec<_>>(), 400, BUDGET)];
@@ -217,20 +218,21 @@ fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
 }
 
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let (mut input, mut mtp) = (Input::default(), SimulatedMtp::LIVE);
+    let (mut input, mut mtp, mut seed) = (Input::default(), StandIn::LIVE, 0);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} takes a value"));
         match arg.as_str() {
-            "--seed" => mtp.seed = value()?.parse::<u32>().map_err(|_| "--seed takes a number")?.into(),
+            "--seed" => seed = value()?.parse::<u32>().map_err(|_| "--seed takes a number")?.into(),
+            "--fitted" => mtp = StandIn::FITTED,
             _ if input.take(&arg, &mut value)? => {}
-            _ => return Err(format!("usage: replay_batch {} [--seed N]", Input::USAGE)),
+            _ => return Err(format!("usage: replay_batch {} [--seed N] [--fitted]", Input::USAGE)),
         }
     }
     let (mut tokenizers, source) = input.load()?;
     for tok in &mut tokenizers {
         let all = source.scenarios(64, tok);
         println!("# Tokenizer `{}`: {source}; {} scenarios", tok.name(), all.len());
-        print(&all, mtp, input.threads);
+        print(&all, mtp.seeded(seed), input.threads);
         println!();
     }
     Ok(())

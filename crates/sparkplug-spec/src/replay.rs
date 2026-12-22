@@ -280,8 +280,8 @@ pub fn replay_with(drafter: &mut LookupDrafter, tokens: &[TokenId], cfg: &Replay
 
 /// A stand-in for the stock MTP drafter, which a replay cannot run: its drafts are right with a
 /// fixed probability by depth, drawn from the position of the text they are for, so that every
-/// policy over one text meets the same drafter. A real one is right more often where the text is
-/// easy, which is where lookup drafts are right as well: [`StandIn`] is one that is.
+/// policy over one text meets the same drafter. The real one is right more often where the text copies
+/// itself, which is where lookup drafts are right as well: [`StandIn`] is one that is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SimulatedMtp {
     /// Of the first draft, and of the second where the first is right.
@@ -307,9 +307,9 @@ impl SimulatedMtp {
     pub const WRONG_TOKEN: TokenId = TokenId::MAX;
 }
 
-/// A [`SimulatedMtp`] that need not be right as often on a copy as elsewhere. How much more often the
-/// real one is nobody has measured on such text: [`LIVE`](Self::LIVE) and [`AT_COPIES`](Self::AT_COPIES)
-/// are the two ends, over the same draws, and what holds at both does not hang on it.
+/// A [`SimulatedMtp`] that need not be right as often on a copy as elsewhere. [`FITTED`](Self::FITTED) is
+/// the better likeness. [`LIVE`](Self::LIVE) is as good on every text, so a lookup drafter gains more
+/// beside it than it can hope for. Both have the same draws.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StandIn {
     pub mtp: SimulatedMtp,
@@ -327,14 +327,20 @@ impl From<SimulatedMtp> for StandIn {
 impl StandIn {
     pub const LIVE: StandIn = StandIn { mtp: SimulatedMtp::LIVE, copied: None };
 
-    /// Nearly always right on a copy `[ASSUMPTION]`. The one thing measured is a prompt that repeats a
-    /// sentence: there the stock drafter had 75 of 84 first drafts right on the baseline, and every
-    /// second one behind those (docs/V2_LOOKUP_ACCEPTANCE.md §4.5).
-    pub const AT_COPIES: StandIn = StandIn { copied: Some([0.95, 0.95]), ..Self::LIVE };
+    /// The stock drafter as the baseline's logs have it `[ESTIMATE]`, fitted to 349,677 windows
+    /// ([`AtCopies`](crate::census::AtCopies), docs/V2_LOOKUP_ACCEPTANCE.md §4.5): 92.4 % of its first
+    /// drafts are right where the text copies itself and 63.6 % elsewhere, and of the second ones behind
+    /// those 90.2 % and 52.8 %.
+    pub const FITTED: StandIn = StandIn { mtp: SimulatedMtp { acceptance: [0.636, 0.528], seed: 0 }, copied: Some([0.924, 0.902]) };
+
+    /// The same drafter with other draws.
+    pub fn seeded(self, seed: u64) -> Self {
+        StandIn { mtp: SimulatedMtp { seed, ..self.mtp }, ..self }
+    }
 
     /// The same drafter with the draws of request `i`: every request has its own, and every seed.
     pub fn of_request(self, i: usize) -> Self {
-        StandIn { mtp: SimulatedMtp { seed: self.mtp.seed << 32 | i as u64, ..self.mtp }, ..self }
+        self.seeded(self.mtp.seed << 32 | i as u64)
     }
 
     /// Its drafts for `tokens`, of which the first `prompt_tokens` are given.
@@ -946,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stand_in_that_is_good_at_copies_is_so_on_copies_alone() {
+    fn the_fitted_stand_in_is_better_at_copies_and_there_alone() {
         // 20 new tokens, 100 of the document, 20 new ones.
         let doc = synth::prose(7, 2_000).0;
         let text = [&doc[..], &synth::prose(8, 20).0, &doc[300..400], &synth::prose(9, 20).0].concat();
@@ -965,20 +971,21 @@ mod tests {
             let share = |k: usize| held.iter().filter(|&&n| n >= k).count() as f64 / held.len() as f64;
             assert!((share(1) - want[0]).abs() < 0.02 && (share(2) - want[1]).abs() < 0.02, "{} and {}, not {want:?}", share(1), share(2));
         };
-        near(&drafts(StandIn::AT_COPIES, 2_024..2_119), [0.95, 0.9025]);
+        near(&drafts(StandIn::FITTED, 2_024..2_119), [0.924, 0.924 * 0.902]);
         for elsewhere in [2_000..2_018, 2_121..2_138] {
-            let held = drafts(StandIn::AT_COPIES, elsewhere.clone());
-            near(&held, [0.6501, 0.404]);
-            assert_eq!(held, drafts(StandIn::LIVE, elsewhere), "over the same draws");
+            let held = drafts(StandIn::FITTED, elsewhere.clone());
+            near(&held, [0.636, 0.636 * 0.528]);
+            let flat = StandIn { copied: None, ..StandIn::FITTED };
+            assert_eq!(held, drafts(flat, elsewhere), "over the same draws");
         }
         // The hybrid drafter gains on such a one too, though less: it goes deeper than two.
         let quote = synth::quoting(1, 2_000, 40, 48, 0.0);
-        let gain = [StandIn::LIVE, StandIn::AT_COPIES].map(|mtp| {
+        let gain = [StandIn::LIVE, StandIn::FITTED].map(|mtp| {
             let mut alone = HybridReport::default();
             replay_mtp(&quote.0, quote.1, mtp, &StepCosts::default(), &mut alone).unwrap();
             hybrid(&quote, 7, Some(mtp)).tok_s() / alone.tok_s()
         });
-        assert!(gain[0] > 1.8 && gain[1] > 1.3 && gain[1] < 0.8 * gain[0], "{gain:?}");
+        assert!(gain[0] > 1.8 && gain[1] > 1.3 && gain[1] < 0.85 * gain[0], "{gain:?}");
     }
 
     #[test]

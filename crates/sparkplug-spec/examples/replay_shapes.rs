@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use sparkplug_spec::acceptance::Priors;
 use sparkplug_spec::lookup::{len_bucket, LookupConfig, LEN_BUCKETS};
 use sparkplug_spec::offer::{Chain, Copies, Evidence, Source};
-use sparkplug_spec::replay::{replay_trees, SimulatedMtp, StandIn, TreeReport};
+use sparkplug_spec::replay::{replay_trees, StandIn, TreeReport};
 use sparkplug_spec::{HybridConfig, HybridDrafter, Shape, StepCosts};
 
 mod corpus;
@@ -156,12 +156,11 @@ fn row(name: &str, all: &[Scenario], runs: &Runs, of: impl Fn(&Scenario) -> bool
 
 fn print_shapes(all: &[Scenario], seed: u64, threads: usize) {
     let costs = StepCosts::default();
-    let seeded = |m: StandIn| StandIn { mtp: SimulatedMtp { seed, ..m.mtp }, ..m };
-    let beside = Some(seeded(StandIn::LIVE));
+    let beside = Some(StandIn::LIVE.seeded(seed));
     for (title, mtp) in [
         ("The lookup drafter alone, tok/s [ESTIMATE]", None),
         ("Beside the MTP drafter, tok/s [ESTIMATE]", beside),
-        ("Beside an MTP drafter that is right at 95 % of what the text copies, tok/s [ESTIMATE]", Some(seeded(StandIn::AT_COPIES))),
+        ("Beside the MTP drafter as the logs of the baseline have it, better at what the text copies, tok/s [ESTIMATE]", Some(StandIn::FITTED.seeded(seed))),
     ] {
         let runs = |costs| runs(all, threads, costs, mtp);
         let timed = runs(costs);

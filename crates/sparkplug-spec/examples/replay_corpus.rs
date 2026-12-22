@@ -25,8 +25,8 @@
 //!   is in neither. `--seed N` makes other draws.
 //!
 //! The real drafter is right more often where the text copies itself, which is where lookup drafts are
-//! right as well. How much more often nobody has measured on such text, so a second table has a stand-in
-//! that nearly always is ([`StandIn::AT_COPIES`]): the gain is between the two.
+//! right as well. A second table has a stand-in that is, fitted to what the baseline logged
+//! ([`StandIn::FITTED`]): that is the gain to go by, and the first table has the most there can be.
 //!
 //! Two bounds on a window run over each scenario: `--k` drafts, and at most 3 of them, which is what
 //! the device's kernels compute exactly today and what a batch of two leaves a slot. Each drafter
@@ -95,9 +95,9 @@ fn model(k: usize) -> ReplayConfig {
     ReplayConfig { max_drafts: k, costs: Some(StepCosts::default()), ..ReplayConfig::new(1) }
 }
 
-/// The drafter `mtp`, but nearly always right where the text copies itself.
-fn at_copies(mtp: &SimulatedMtp) -> StandIn {
-    StandIn { mtp: *mtp, ..StandIn::AT_COPIES }
+/// The two stand-ins for the MTP drafter: `mtp`, and the one fitted to the baseline's logs.
+fn stand_ins(mtp: &SimulatedMtp) -> [StandIn; 2] {
+    [(*mtp).into(), StandIn::FITTED.seeded(mtp.seed)]
 }
 
 /// Replays of one scenario under one bound on the lookup drafts of a window.
@@ -106,9 +106,9 @@ struct Bounded {
     every_match: ReplayReport,
     /// The hybrid drafter without MTP: windows as deep as they pay against plain steps.
     alone: HybridReport,
-    /// The hybrid drafter beside the simulated MTP drafter, and beside one that is good at copies.
+    /// The hybrid drafter beside the simulated MTP drafter, and beside the fitted one.
     beside: HybridReport,
-    at_copies: HybridReport,
+    fitted: HybridReport,
     /// What ran before it: the lookup drafter, drafting only where it beats an MTP step.
     gate: ReplayReport,
 }
@@ -119,10 +119,9 @@ struct Totals {
     prompt: u64,
     device: Bounded,
     full: Bounded,
-    /// The simulated MTP drafter alone, over the draws the hybrid drafter had beside it, and the one that
-    /// is good at copies.
+    /// The simulated MTP drafter alone, over the draws the hybrid drafter had beside it, and the fitted one.
     mtp: HybridReport,
-    mtp_at_copies: HybridReport,
+    mtp_fitted: HybridReport,
     /// `(matched, right, positions)` of the first draft, position by position.
     hits: (u64, u64, u64),
     /// Tokens per step of each sequence, drafting at every match with full windows, sorted.
@@ -199,17 +198,17 @@ fn bounded(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Bounded, String
     let mut every_match = LookupDrafter::new(model.lookup, k).map_err(e)?;
     let mut gate = LookupDrafter::new(model.lookup, k).map_err(e)?.economic_over(&beside, MtpAlone::of(mtp).tok_s()).map_err(e)?;
     let hybrid = || HybridDrafter::new(HybridConfig { max_drafts: k, ..HybridConfig::default() }).map_err(e);
-    let (mut alone, mut both, mut rival) = (hybrid()?, hybrid()?, hybrid()?);
+    let (mut alone, mut both, mut fitted) = (hybrid()?, hybrid()?, hybrid()?);
     let none = HybridReport::default();
-    let mut b = Bounded { every_match: empty(), alone: none, beside: none, at_copies: none, gate: empty() };
+    let mut b = Bounded { every_match: empty(), alone: none, beside: none, fitted: none, gate: empty() };
     for (i, s) in seqs.iter().enumerate() {
         let (prompt, cfg) = (&s.tokens[..s.prompt], ReplayConfig { prompt_tokens: s.prompt, ..model });
         for (d, into) in [(&mut every_match, &mut b.every_match), (&mut gate, &mut b.gate)] {
             d.begin(prompt);
             add(into, &replay_with(d, &s.tokens, &cfg).map_err(e)?);
         }
-        let [live, copies] = [StandIn::from(*mtp), at_copies(mtp)].map(|m| Some(m.of_request(i)));
-        for (d, mtp, into) in [(&mut alone, None, &mut b.alone), (&mut both, live, &mut b.beside), (&mut rival, copies, &mut b.at_copies)] {
+        let [live, logged] = stand_ins(mtp).map(|m| Some(m.of_request(i)));
+        for (d, mtp, into) in [(&mut alone, None, &mut b.alone), (&mut both, live, &mut b.beside), (&mut fitted, logged, &mut b.fitted)] {
             d.begin(prompt);
             replay_hybrid(d, &s.tokens, s.prompt, mtp, into).map_err(e)?;
         }
@@ -220,11 +219,11 @@ fn bounded(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Bounded, String
 fn measure(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Totals, String> {
     let e = |e: sparkplug_spec::SpecError| e.to_string();
     let (device, full, none) = (bounded(seqs, on_device(k), mtp)?, bounded(seqs, k, mtp)?, HybridReport::default());
-    let mut t = Totals { seqs: seqs.len(), prompt: 0, device, full, mtp: none, mtp_at_copies: none, hits: (0, 0, 0), mean_a: vec![], bytes: 0, tokens: 0 };
+    let mut t = Totals { seqs: seqs.len(), prompt: 0, device, full, mtp: none, mtp_fitted: none, hits: (0, 0, 0), mean_a: vec![], bytes: 0, tokens: 0 };
     let cfg = model(k);
     let mut every_match = LookupDrafter::new(cfg.lookup, k).map_err(e)?;
     for (i, s) in seqs.iter().enumerate() {
-        for (mtp, into) in [(StandIn::from(*mtp), &mut t.mtp), (at_copies(mtp), &mut t.mtp_at_copies)] {
+        for (mtp, into) in stand_ins(mtp).into_iter().zip([&mut t.mtp, &mut t.mtp_fitted]) {
             replay_mtp(&s.tokens, s.prompt, mtp.of_request(i), &StepCosts::default(), into).map_err(e)?;
         }
         every_match.begin(&s.tokens[..s.prompt]);
@@ -319,7 +318,7 @@ fn print_estimates(measured: &Measured<'_>, tok: &str, k: usize, mtp: &MtpAlone)
         let every = t.full.every_match.blended_tok_s_without_on_demand(mtp.step_ms, mtp.tokens, upkeep, resume_ms);
         println!("| {kind} | `{name}` | {:.1} | {} | {} | {every:.1} |", t.mtp.tok_s(), side(&t.device), side(&t.full));
     }
-    print_at_copies(measured, tok, k);
+    print_fitted(measured, tok, k);
     println!("\n## Tokenizer `{tok}`: by kind of text\n");
     let measure = |k| format!("K ≤ {k}: tokens per step at every match [MEASURED-CPU-REPLAY] | with MTP, tokens per step [ESTIMATE] | tok/s [ESTIMATE]");
     println!("| kind | scenarios | {} | {} |", measure(on_device(k)), measure(k));
@@ -348,24 +347,24 @@ fn print_estimates(measured: &Measured<'_>, tok: &str, k: usize, mtp: &MtpAlone)
     );
 }
 
-/// The same beside a stand-in for the MTP drafter that is good at copies itself.
-fn print_at_copies(measured: &Measured<'_>, tok: &str, k: usize) {
+/// The same beside the fitted stand-in, which is good at copies itself.
+fn print_fitted(measured: &Measured<'_>, tok: &str, k: usize) {
     let near = on_device(k);
-    println!("\n## Tokenizer `{tok}`: beside an MTP drafter that is right at 95 % of what the text copies [ESTIMATE]\n");
+    println!("\n## Tokenizer `{tok}`: beside the MTP drafter as the logs of the baseline have it, better at what the text copies [ESTIMATE]\n");
     println!("| kind | scenario | its drafts accepted | MTP alone, tok/s | K ≤ {near}: lookup steps | tok/s | Δ | K ≤ {k}: lookup steps | tok/s | Δ |");
     println!("|---|---|{}", "---:|".repeat(8));
-    let gain = |r: &HybridReport, t: &Totals| 100.0 * (r.tok_s() / t.mtp_at_copies.tok_s() - 1.0);
+    let gain = |r: &HybridReport, t: &Totals| 100.0 * (r.tok_s() / t.mtp_fitted.tok_s() - 1.0);
     for (name, kind, t) in measured {
         let side = |r: &HybridReport| format!("{} | {:.1} | {:+.1} %", pct(r.lookup.steps, r.steps()), r.tok_s(), gain(r, t));
-        let accepted = pct(t.mtp_at_copies.mtp.accepted, t.mtp_at_copies.mtp.drafted);
-        println!("| {kind} | `{name}` | {accepted} | {:.1} | {} | {} |", t.mtp_at_copies.tok_s(), side(&t.device.at_copies), side(&t.full.at_copies));
+        let accepted = pct(t.mtp_fitted.mtp.accepted, t.mtp_fitted.mtp.drafted);
+        println!("| {kind} | `{name}` | {accepted} | {:.1} | {} | {} |", t.mtp_fitted.tok_s(), side(&t.device.fitted), side(&t.full.fitted));
     }
     let mean = |f: &dyn Fn(&Totals) -> f64| geomean(measured.iter().map(|m| f(&m.2)));
     println!(
         "\nGeometric mean, tok/s [ESTIMATE]: K ≤ {near} {:.1}, K ≤ {k} {:.1}, MTP alone {:.1}.",
-        mean(&|t| t.device.at_copies.tok_s()),
-        mean(&|t| t.full.at_copies.tok_s()),
-        mean(&|t| t.mtp_at_copies.tok_s()),
+        mean(&|t| t.device.fitted.tok_s()),
+        mean(&|t| t.full.fitted.tok_s()),
+        mean(&|t| t.mtp_fitted.tok_s()),
     );
 }
 
