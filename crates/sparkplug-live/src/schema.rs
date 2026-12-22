@@ -152,6 +152,7 @@ pub struct Decode {
     pub tokens_total: u64,
     pub tokens_per_step: Option<f64>,
     pub busy_ratio: f64,
+    /// Without the drafts that a constraint was certain of.
     pub acceptance: Option<f64>,
     /// The acceptance above which one more draft pays for its row.
     pub pays_above: Option<f64>,
@@ -327,6 +328,7 @@ pub struct Request {
     /// `stream`, `constrained`, `logprobs`, `ignore_eos`, `stalled`, `repeats`.
     pub flags: Vec<String>,
     pub tokens_per_s: Option<f64>,
+    /// Counted as in [`Decode`].
     pub acceptance: Option<f64>,
     pub ttft_ms: Option<f64>,
     pub itl_p95_us: Option<u32>,

@@ -4,7 +4,7 @@
 //! span, the engine's own count of its requests says that a row is left over, and its log how the request ended.
 use std::collections::{BTreeMap, VecDeque};
 
-use sparkplug_core::telemetry::{CacheOutcome, Mode};
+use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Mode};
 
 use crate::dist::dist;
 use crate::events::{Event, Step, What, CONSTRAINED, IGNORE_EOS, LOGPROBS, STREAM};
@@ -96,6 +96,7 @@ struct Row {
     output: u32,
     /// Tokens that were seen, which are fewer after a loss.
     counted: u32,
+    /// Without the forced drafts, as in the figure of the whole server.
     drafted: u32,
     accepted: u32,
     steps: u32,
@@ -272,7 +273,10 @@ impl Table {
         };
         r.counted += s.emitted;
         r.k = r.k.max(s.drafted);
-        (r.drafted, r.accepted, r.steps) = (r.drafted + s.drafted, r.accepted + s.accepted, r.steps + 1);
+        r.steps += 1;
+        if s.source != DraftSource::Forced {
+            (r.drafted, r.accepted) = (r.drafted + s.drafted, r.accepted + s.accepted);
+        }
         let gap = micros(e.end.saturating_sub(r.last));
         r.last = e.end;
         let trail = r.trail.get_or_insert_with(|| self.spare.pop().unwrap_or_else(Trail::new));
@@ -562,6 +566,18 @@ mod tests {
 
     fn row(t: &Table, id: u64, now: u64) -> Request {
         t.request(id, now * MS).unwrap()
+    }
+
+    #[test]
+    fn what_a_constraint_was_certain_of_was_not_guessed() {
+        let mut t = table();
+        begin(&mut t, 7, 2, 10);
+        let forced = Step { position: 100, streams: 1, rows: 5, drafted: 4, accepted: 4, emitted: 5, source: DraftSource::Forced };
+        t.apply(&event(7, 2, [50, 60], What::Step(forced)));
+        let r = row(&t, 7, 60);
+        assert_eq!((r.output_tokens, r.k, r.acceptance), (6, 4, None));
+        t.apply(&event(7, 2, [60, 70], step(105, 2)));
+        assert_eq!((row(&t, 7, 70).output_tokens, row(&t, 7, 70).acceptance), (8, Some(0.5)));
     }
 
     #[test]
