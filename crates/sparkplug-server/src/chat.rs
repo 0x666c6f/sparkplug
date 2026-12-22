@@ -12,15 +12,14 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{ConnectInfo, Extension, State};
+use axum::extract::{FromRequest, Request};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Generation, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
 
-use crate::conn::Conn;
+use crate::conn::{self, Conn};
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
@@ -912,12 +911,28 @@ fn accepting(s: &AppState, name: &str) -> Result<(), ApiError> {
     Err(error)
 }
 
-/// The body of a request, or why there is none.
-pub(crate) fn body_of(s: &AppState, body: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
-    body.map_err(|e| match e.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => ApiError::request_too_large(s.config().max_body_bytes),
-        _ => ApiError::invalid_json(e.body_text()),
-    })
+/// A request with a body, all of which is there.
+pub(crate) struct Received {
+    pub s: AppState,
+    pub conn: Option<Conn>,
+    pub body: Bytes,
+}
+
+impl FromRequest<AppState> for Received {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, s: &AppState) -> Result<Received, ApiError> {
+        let conn = conn::of(&req);
+        let body = Bytes::from_request(req, s).await.map_err(|e| match e.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => ApiError::request_too_large(s.config().max_body_bytes),
+            _ if conn.as_ref().is_some_and(Conn::late) => ApiError::request_timeout(),
+            _ => ApiError::invalid_json(e.body_text()),
+        })?;
+        if let Some(conn) = &conn {
+            conn.arrived();
+        }
+        Ok(Received { s: s.clone(), conn, body })
+    }
 }
 
 /// Bodies up to this size are read by the worker of the runtime that received them. A larger one
@@ -1006,16 +1021,8 @@ async fn left(conn: Option<&Conn>) {
     }
 }
 
-/// What the handler of a generating endpoint gets from axum.
-pub(crate) type Received = (State<AppState>, Option<Extension<ConnectInfo<Conn>>>, Result<Bytes, BytesRejection>);
-
 /// Answers a request. `ask` reads its body: validates it, lays the prompts out and tokenises them.
-pub(crate) async fn answer<S: Shape>((State(s), conn, body): Received, ask: fn(&AppState, &[u8]) -> Result<Asked<S>, ApiError>) -> Response {
-    let conn = conn.map(|Extension(ConnectInfo(conn))| conn);
-    let body = match body_of(&s, body) {
-        Ok(body) => body,
-        Err(e) => return e.into_response(),
-    };
+pub(crate) async fn answer<S: Shape>(Received { s, conn, body }: Received, ask: fn(&AppState, &[u8]) -> Result<Asked<S>, ApiError>) -> Response {
     let started = match accepting(&s, S::NAME) {
         Ok(()) => match read(&s, body, ask).await {
             Ok(asked) => start(&s, asked).await,
@@ -1325,8 +1332,8 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     Ok(Asked { shape, model, stream, prompts, logit_bias, n: req.n, prediction, reading })
 }
 
-pub(crate) async fn chat_completions(s: State<AppState>, conn: Option<Extension<ConnectInfo<Conn>>>, body: Result<Bytes, BytesRejection>) -> Response {
-    answer((s, conn, body), ask).await
+pub(crate) async fn chat_completions(received: Received) -> Response {
+    answer(received, ask).await
 }
 
 #[cfg(test)]

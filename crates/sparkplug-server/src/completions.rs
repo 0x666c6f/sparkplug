@@ -7,13 +7,10 @@
 use std::cmp::Ordering;
 
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{ConnectInfo, Extension, State};
 use axum::response::Response;
 use sparkplug_core::ids::TokenId;
 
-use crate::chat::{answer, sse, usage_chunk, Asked, Choice, Listing, Reading, Run, Shape, SSE_DONE};
-use crate::conn::Conn;
+use crate::chat::{answer, sse, usage_chunk, Asked, Choice, Listing, Reading, Received, Run, Shape, SSE_DONE};
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::parser::{Markup, Piece};
@@ -195,6 +192,6 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
     Ok(Asked { shape, model, stream, prompts, logit_bias, n: candidates, prediction: vec![], reading })
 }
 
-pub(crate) async fn completions(s: State<AppState>, conn: Option<Extension<ConnectInfo<Conn>>>, body: Result<Bytes, BytesRejection>) -> Response {
-    answer((s, conn, body), ask).await
+pub(crate) async fn completions(received: Received) -> Response {
+    answer(received, ask).await
 }

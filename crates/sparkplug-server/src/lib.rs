@@ -17,7 +17,7 @@
 //! Every accepted socket gets `TCP_NODELAY` (on by default) so an SSE event leaves as soon as it
 //! is written.
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Request, State};
@@ -116,7 +116,8 @@ pub struct ServerConfig {
     /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling.
     pub keep_alive: Duration,
     /// `--client-timeout`: a client that takes nothing for this long while there is something for
-    /// it, or that has vanished for this long, has given up its request. `None`: never.
+    /// it, that stops for this long in the middle of a request, or that has vanished for this long,
+    /// has given up its request. `None`: never.
     pub client_timeout: Option<Duration>,
     /// The most a stream may hold for a client that reads more slowly than the model writes.
     pub max_stream_backlog_bytes: usize,
@@ -369,8 +370,9 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Serves `router(state)` on `listener` until `shutdown` resolves, then closes the listener and ends
-/// once the open connections have. Accepted sockets get the options of [`configure_socket`]
-/// (`TCP_NODELAY` by default, and the client timeout).
+/// once the open connections have: those without a request at once, the others with its answer. A client
+/// that is in the middle of sending one has a second for the rest. Accepted sockets get the options of
+/// [`configure_socket`] (`TCP_NODELAY` by default, and the client timeout).
 ///
 /// To stop without leaving anybody without an answer, drain the engine first ([`Engine::drain`]) and
 /// resolve `shutdown` when that is done: a draining server tells new requests 503 `shutting_down` and
@@ -380,7 +382,12 @@ pub async fn serve(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let listener = conn::Accept { listener, cfg: state.0.cfg.clone(), counters: state.0.conn.clone() };
+    let closing = Arc::new(OnceLock::new());
+    let listener = conn::Accept { listener, cfg: state.0.cfg.clone(), counters: state.0.conn.clone(), closing: closing.clone() };
+    let shutdown = async move {
+        shutdown.await;
+        let _ = closing.set(tokio::time::Instant::now());
+    };
     axum::serve(listener, router(state).into_make_service_with_connect_info::<conn::Conn>()).with_graceful_shutdown(shutdown).await
 }
 
@@ -388,7 +395,11 @@ pub async fn serve(
 /// asks next goes over a new one, to whichever server a balancer picks, and not into a socket that is
 /// closed under it.
 async fn say_goodbye(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let conn = conn::of(&req);
     let mut answer = next.run(req).await;
+    if let Some(conn) = conn {
+        conn.arrived();
+    }
     if matches!(s.0.engine.health(), Health::Draining | Health::Stopped | Health::Failed) {
         answer.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
     }

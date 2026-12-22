@@ -4,13 +4,10 @@
 //! A conversation is laid out as `/v1/chat/completions` lays it out, by the same code: the body of a chat
 //! request, sent here as it is, says how long its prompt will be. Neither endpoint asks the engine for
 //! anything; they answer while it is busy, and count as no request.
-use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
-use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use sparkplug_core::ids::TokenId;
 
-use crate::chat::{body_of, json_response, read};
+use crate::chat::{json_response, read, Received};
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::prompt::{text_of, token_text};
@@ -21,16 +18,12 @@ use crate::AppState;
 /// What `/tokenize` has of its own. A chat request may bring all it has.
 const TOKENIZE_FIELDS: &[&str] = &["prompt", "add_special_tokens", "return_token_strs", "add_generation_prompt"];
 
-async fn answer(s: &AppState, body: Result<Bytes, BytesRejection>, ask: fn(&AppState, &[u8]) -> Result<Json, ApiError>) -> Response {
-    let answer = match body_of(s, body) {
-        Ok(body) => read(s, body, ask).await,
-        Err(e) => Err(e),
-    };
-    answer.map_or_else(IntoResponse::into_response, |body| json_response(&body))
+async fn answer(Received { s, body, .. }: Received, ask: fn(&AppState, &[u8]) -> Result<Json, ApiError>) -> Response {
+    read(&s, body, ask).await.map_or_else(IntoResponse::into_response, |body| json_response(&body))
 }
 
-pub(crate) async fn tokenize(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
-    answer(&s, body, |s, body| {
+pub(crate) async fn tokenize(received: Received) -> Response {
+    answer(received, |s, body| {
         let mut body = Fields::read(body)?;
         body.model(&s.limits())?;
         body.only(&s.limits(), &[TOKENIZE_FIELDS, COMMON_FIELDS, CHAT_FIELDS, NATIVE_FIELDS])?;
@@ -82,8 +75,8 @@ fn list<T: Into<Json>>(items: impl ExactSizeIterator<Item = T>) -> Json {
     Json::Written(out)
 }
 
-pub(crate) async fn detokenize(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
-    answer(&s, body, |s, body| {
+pub(crate) async fn detokenize(received: Received) -> Response {
+    answer(received, |s, body| {
         let body = Fields::read(body)?;
         body.model(&s.limits())?;
         body.only(&s.limits(), &[&["model", "tokens"]])?;

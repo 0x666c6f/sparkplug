@@ -5,19 +5,25 @@
 //! and it stops looking until the answer is written. Of a client that stays and does not read it
 //! says nothing at all. So hyper drives the socket through [`Io`], and a handler watches it, and
 //! if need be closes it, through [`Conn`].
+//!
+//! Nor does hyper mind a client that stops in the middle of a request, which would keep its connection
+//! for ever, and with it a server that wants to stop: [`Io`] does.
+use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::{Shutdown, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{ready, Context, Poll, Waker};
 use std::time::Duration;
 
-use axum::extract::connect_info::Connected;
+use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::Request;
 use axum::serve::{IncomingStream, Listener};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Instant, Sleep};
 
 use crate::{ConnCounters, ServerConfig};
 
@@ -31,9 +37,17 @@ const RECHECK: Duration = Duration::from_millis(200);
 #[cfg(target_os = "linux")]
 const UNSENT_BYTES: u32 = 128 << 10;
 
+/// How long a server that closes waits for the rest of a request. Shorter than what `serve` of the CLI
+/// gives it for its end.
+const LAST_CHANCE: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 struct Shared {
     tcp: TcpStream,
+    /// Whether a request has begun to arrive, and not all of it is there.
+    arriving: AtomicBool,
+    /// Whether the client took too long with that.
+    late: AtomicBool,
     aborted: AtomicBool,
     /// hyper, while it waits for room to write.
     writer: Mutex<Option<Waker>>,
@@ -43,7 +57,14 @@ struct Shared {
 
 impl Shared {
     fn new(tcp: TcpStream) -> Shared {
-        Shared { tcp, aborted: AtomicBool::new(false), writer: Mutex::new(None), timed_out: Mutex::new(false) }
+        Shared {
+            tcp,
+            arriving: AtomicBool::new(false),
+            late: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
+            writer: Mutex::new(None),
+            timed_out: Mutex::new(false),
+        }
     }
 
     /// Makes a call on the socket. The kernel tells once why a connection failed, to whoever makes
@@ -61,6 +82,17 @@ impl Shared {
 pub(crate) struct Conn(Arc<Shared>);
 
 impl Conn {
+    /// Nothing more of the request is expected: all of it has arrived, or it is answered without the rest.
+    /// Until then the client may not be silent for longer than [`ServerConfig::client_timeout`].
+    pub fn arrived(&self) {
+        self.0.arriving.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the client was silent for too long, and the request is not going to be complete.
+    pub fn late(&self) -> bool {
+        self.0.late.load(Ordering::SeqCst)
+    }
+
     /// Resolves once the client has closed the connection or lost it.
     pub async fn left(&self) {
         loop {
@@ -94,9 +126,14 @@ impl Conn {
     }
 }
 
+/// The connection that a request came over. An application that is called without a server has none.
+pub(crate) fn of(req: &Request) -> Option<Conn> {
+    req.extensions().get::<ConnectInfo<Conn>>().map(|ConnectInfo(conn)| conn.clone())
+}
+
 impl Connected<IncomingStream<'_, Accept>> for Conn {
     fn connect_info(stream: IncomingStream<'_, Accept>) -> Conn {
-        stream.io().0.clone()
+        stream.io().conn.clone()
     }
 }
 
@@ -105,6 +142,8 @@ pub(crate) struct Accept {
     pub listener: TcpListener,
     pub cfg: ServerConfig,
     pub counters: Arc<ConnCounters>,
+    /// Since when the server closes.
+    pub closing: Arc<OnceLock<Instant>>,
 }
 
 impl Listener for Accept {
@@ -115,7 +154,8 @@ impl Listener for Accept {
         // axum's own accept, which outlives a failed one.
         let (tcp, addr) = Listener::accept(&mut self.listener).await;
         configure_socket(&tcp, &self.cfg, &self.counters);
-        (Io(Conn(Arc::new(Shared::new(tcp)))), addr)
+        let conn = Conn(Arc::new(Shared::new(tcp)));
+        (Io { conn, patience: self.cfg.client_timeout, closing: self.closing.clone(), moved: Instant::now(), alarm: None }, addr)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -159,20 +199,68 @@ fn watch_for_silence(tcp: &TcpStream, timeout: Option<Duration>) -> io::Result<(
 }
 
 /// hyper's end of a connection.
-pub(crate) struct Io(Conn);
+pub(crate) struct Io {
+    conn: Conn,
+    /// [`ServerConfig::client_timeout`].
+    patience: Option<Duration>,
+    closing: Arc<OnceLock<Instant>>,
+    /// When the client last sent or took something.
+    moved: Instant,
+    /// Goes off at the [`Io::deadline`].
+    alarm: Option<Pin<Box<Sleep>>>,
+}
 
 impl Io {
     fn tcp(&self) -> &TcpStream {
-        &self.0 .0.tcp
+        &self.conn.0.tcp
+    }
+
+    /// `bytes` have come from the client.
+    fn heard(&mut self, bytes: &[u8]) {
+        self.moved = Instant::now();
+        // Empty lines may go before a request, and are no part of it. What comes while a request is being
+        // answered belongs to the next: hyper has a look at that, and at the socket again, when the answer
+        // is written.
+        if bytes.iter().any(|b| !b"\r\n".contains(b)) {
+            self.conn.0.arriving.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// By when the client must have sent something more. One that is not in the middle of a request need
+    /// not send anything.
+    fn deadline(&self) -> Option<Instant> {
+        if !self.conn.0.arriving.load(Ordering::SeqCst) {
+            return None;
+        }
+        let patient = self.patience.and_then(|patience| self.moved.checked_add(patience));
+        let closing = self.closing.get().map(|&since| since + LAST_CHANCE);
+        patient.into_iter().chain(closing).min()
+    }
+
+    /// There is nothing to read: an error if the client is late with it.
+    fn poll_late(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(deadline) = self.deadline() else {
+            self.alarm = None;
+            return Poll::Pending;
+        };
+        let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+        if alarm.deadline() != deadline {
+            alarm.as_mut().reset(deadline);
+        }
+        ready!(alarm.as_mut().poll(cx));
+        self.conn.0.late.store(true, Ordering::SeqCst);
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
 }
 
 impl AsyncRead for Io {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         loop {
-            ready!(self.tcp().poll_read_ready(cx))?;
-            match self.0 .0.call(|tcp| tcp.try_read(buf.initialize_unfilled())) {
+            let Poll::Ready(ready) = self.tcp().poll_read_ready(cx) else { return self.poll_late(cx) };
+            ready?;
+            match self.conn.0.call(|tcp| tcp.try_read(buf.initialize_unfilled())) {
                 Ok(n) => {
+                    self.heard(&buf.initialize_unfilled()[..n]);
                     buf.advance(n);
                     return Poll::Ready(Ok(()));
                 }
@@ -184,8 +272,8 @@ impl AsyncRead for Io {
 }
 
 impl Io {
-    fn poll_send(&self, cx: &mut Context<'_>, send: impl Fn(&TcpStream) -> io::Result<usize>) -> Poll<io::Result<usize>> {
-        let shared = &self.0 .0;
+    fn poll_send(&mut self, cx: &mut Context<'_>, send: impl Fn(&TcpStream) -> io::Result<usize>) -> Poll<io::Result<usize>> {
+        let shared = &self.conn.0;
         let aborted = || shared.aborted.load(Ordering::SeqCst).then(|| io::Error::from(io::ErrorKind::ConnectionAborted));
         loop {
             if let Some(e) = aborted() {
@@ -199,18 +287,21 @@ impl Io {
             ready?;
             match shared.call(&send) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                sent => return Poll::Ready(sent),
+                sent => {
+                    self.moved = Instant::now();
+                    return Poll::Ready(sent);
+                }
             }
         }
     }
 }
 
 impl AsyncWrite for Io {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         self.poll_send(cx, |tcp| tcp.try_write(buf))
     }
 
-    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
         self.poll_send(cx, |tcp| tcp.try_write_vectored(bufs))
     }
 
@@ -230,8 +321,6 @@ impl AsyncWrite for Io {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
 
     /// Far more than anything here takes; what is not over by then is stuck.
@@ -243,7 +332,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let counters = Arc::new(ConnCounters::default());
         let cfg = |client_timeout| ServerConfig { client_timeout, ..Default::default() };
-        let mut accept = Accept { listener, cfg: cfg(Some(Duration::from_secs(30))), counters: counters.clone() };
+        let mut accept = Accept { listener, cfg: cfg(Some(Duration::from_secs(30))), counters: counters.clone(), closing: Arc::default() };
         let (_client, (io, _)) = tokio::join!(TcpStream::connect(addr), Listener::accept(&mut accept));
         let s = SockRef::from(io.tcp());
         assert!(s.tcp_nodelay().unwrap() && s.keepalive().unwrap());
@@ -269,9 +358,9 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut accept = Accept { listener, cfg: ServerConfig::default(), counters: Arc::default() };
+        let mut accept = Accept { listener, cfg: ServerConfig::default(), counters: Arc::default(), closing: Arc::default() };
         let (client, (io, _)) = tokio::join!(TcpStream::connect(addr), Listener::accept(&mut accept));
-        let (mut client, conn) = (client.unwrap(), io.0.clone());
+        let (mut client, conn) = (client.unwrap(), io.conn.clone());
         let within = |ms| Duration::from_millis(ms);
         assert!(tokio::time::timeout(within(50), conn.left()).await.is_err(), "it is there and says nothing");
         // Bytes nobody reads: they keep the socket readable, and say nothing about the client.
@@ -290,7 +379,7 @@ mod tests {
         let within = |ms| Duration::from_millis(ms);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut accept = Accept { listener, cfg: ServerConfig::default(), counters: Arc::default() };
+        let mut accept = Accept { listener, cfg: ServerConfig::default(), counters: Arc::default(), closing: Arc::default() };
         let block = vec![b'x'; 64 << 10];
         for (closes, hyper_writes) in [(false, true), (false, false), (true, true), (true, false)] {
             // Of one that closes the server hears long before the limit.
@@ -298,7 +387,7 @@ mod tests {
             accept.cfg.client_timeout = Some(limit);
             let since = Instant::now();
             let (client, (mut io, _)) = tokio::join!(TcpStream::connect(addr), Listener::accept(&mut accept));
-            let (mut client, conn) = (client.ok(), io.0.clone());
+            let (mut client, conn) = (client.ok(), io.conn.clone());
             while let Ok(Ok(())) = tokio::time::timeout(within(50), io.write_all(&block)).await {}
             assert!(!conn.timed_out() || since.elapsed() > limit, "it has read nothing, but not for long");
             if closes {
@@ -324,9 +413,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut accept = Accept { listener, cfg: ServerConfig::default(), counters: Arc::default() };
+        let mut accept = Accept { listener, cfg: ServerConfig::default(), counters: Arc::default(), closing: Arc::default() };
         let (client, (mut io, _)) = tokio::join!(TcpStream::connect(addr), Listener::accept(&mut accept));
-        let (mut client, conn) = (client.unwrap(), io.0.clone());
+        let (mut client, conn) = (client.unwrap(), io.conn.clone());
         // The client does not read: the writer gets stuck.
         let writer = tokio::spawn(async move {
             let block = vec![b'x'; 64 << 10];

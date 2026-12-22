@@ -7,12 +7,9 @@
 //! ([`Responses`]). The server keeps nothing between requests: whoever goes on with a conversation sends all
 //! of it, and what would need an earlier response is refused, as are tools that the server would have to run.
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{ConnectInfo, Extension, State};
 use axum::response::Response;
 
-use crate::chat::{answer, fresh_seed, max_tool_calls, unix_now, Asked, Choice, Item, Listing, Reading, Run, Shape, Turn, UsageOut};
-use crate::conn::Conn;
+use crate::chat::{answer, fresh_seed, max_tool_calls, unix_now, Asked, Choice, Item, Listing, Reading, Received, Run, Shape, Turn, UsageOut};
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::parser::{random_alphanumeric, Piece};
@@ -720,6 +717,6 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     Ok(Asked { shape, model, stream, prompts: vec![generate], logit_bias, n: 1, prediction: vec![], reading })
 }
 
-pub(crate) async fn responses(s: State<AppState>, conn: Option<Extension<ConnectInfo<Conn>>>, body: Result<Bytes, BytesRejection>) -> Response {
-    answer((s, conn, body), ask).await
+pub(crate) async fn responses(received: Received) -> Response {
+    answer(received, ask).await
 }

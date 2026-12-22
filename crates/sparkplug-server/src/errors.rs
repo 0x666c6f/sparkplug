@@ -89,6 +89,11 @@ impl ApiError {
         ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "invalid_request_error", "method_not_supported", message)
     }
 
+    /// 408: the client stopped in the middle of its request.
+    pub fn request_timeout() -> ApiError {
+        ApiError::new(StatusCode::REQUEST_TIMEOUT, "invalid_request_error", "request_timeout", "the rest of the request did not come in time")
+    }
+
     /// 413.
     pub fn request_too_large(limit: usize) -> ApiError {
         ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", "request_too_large", format!("the body exceeds {limit} bytes"))
@@ -133,9 +138,13 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut r = (self.status, Json(self.body())).into_response();
-        if self.code == "queue_full" {
-            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        }
+        let (name, value) = match self.status {
+            StatusCode::TOO_MANY_REQUESTS => (header::RETRY_AFTER, "1"),
+            // What is left of the request is not read, so the connection is of no use for another.
+            StatusCode::REQUEST_TIMEOUT | StatusCode::PAYLOAD_TOO_LARGE => (header::CONNECTION, "close"),
+            _ => return r,
+        };
+        r.headers_mut().insert(name, HeaderValue::from_static(value));
         r
     }
 }
@@ -146,7 +155,7 @@ mod tests {
 
     #[test]
     fn every_row_of_the_error_table_has_its_status_type_and_code() {
-        let rows: [(ApiError, u16, &str, &str); 14] = [
+        let rows: [(ApiError, u16, &str, &str); 15] = [
             (ApiError::invalid_json("x"), 400, "invalid_request_error", "invalid_json"),
             (ApiError::invalid_value("temperature", "x"), 400, "invalid_request_error", "invalid_value"),
             (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
@@ -156,6 +165,7 @@ mod tests {
             (ApiError::model_not_found("gpt", &["a".into()]), 404, "invalid_request_error", "model_not_found"),
             (ApiError::not_found(), 404, "invalid_request_error", "not_found"),
             (ApiError::method_not_allowed("GET", "/v1/completions"), 405, "invalid_request_error", "method_not_supported"),
+            (ApiError::request_timeout(), 408, "invalid_request_error", "request_timeout"),
             (ApiError::request_too_large(10), 413, "invalid_request_error", "request_too_large"),
             (ApiError::queue_full(), 429, "rate_limit_error", "queue_full"),
             (ApiError::internal("x"), 500, "server_error", "internal_error"),
@@ -173,7 +183,11 @@ mod tests {
             assert_eq!(e.body()["error"]["param"], param);
             assert_eq!(ApiError::context_length_exceeded_by_far(param, 200_000, 131_072).body()["error"]["param"], param);
         }
-        assert!(ApiError::queue_full().into_response().headers().get(header::RETRY_AFTER).is_some_and(|v| v == "1"));
-        assert!(ApiError::not_ready().into_response().headers().get(header::RETRY_AFTER).is_none());
+        let header = |e: ApiError, name| e.into_response().headers().get(name).map(|v| v.to_str().unwrap().to_owned());
+        assert_eq!(header(ApiError::queue_full(), header::RETRY_AFTER).as_deref(), Some("1"));
+        assert_eq!(header(ApiError::not_ready(), header::RETRY_AFTER), None);
+        for (e, close) in [(ApiError::request_timeout(), Some("close")), (ApiError::request_too_large(1), Some("close")), (ApiError::queue_full(), None)] {
+            assert_eq!(header(e, header::CONNECTION).as_deref(), close);
+        }
     }
 }
