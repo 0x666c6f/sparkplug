@@ -76,6 +76,16 @@ engine depends on it.
 - A client that connects and does not send a valid hello (a port scanner, a stale benchmark) is dropped,
   and the listener keeps waiting for the real rank `[MEASURED:
   "a_stray_client_does_not_take_the_place_of_a_rank"]`.
+- Accepted connections introduce themselves side by side: the listening rank reads all of them without
+  blocking. One that says nothing, or stops in the middle of a hello, delays nobody. It is dropped after
+  `hello_timeout` (2 s by default), and at most 64 wait at a time; beyond that the one that has been quiet
+  the longest makes room `[MEASURED: "a_silent_connection_does_not_block_the_rendezvous",
+  "silent_connections_do_not_block_a_mesh", "an_accepted_connection_has_its_own_time_for_its_hello",
+  "a_flood_of_silent_connections_is_bounded"]`. Before 2026-12-22 the hellos were read one at a time, each
+  with the whole connect timeout, and one silent client kept every rank out (review finding P2-21).
+- An `accept` that fails (the connection is gone again, no descriptor is left) is retried until
+  `connect_timeout`; the last such error is named if a rank does not arrive `[MEASURED:
+  "a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again"]`.
 
 ### 2.2 The bytes
 
