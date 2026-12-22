@@ -1,0 +1,171 @@
+//! The flags of the engine and the model, which `serve`, `run` and `bench` share.
+use std::path::PathBuf;
+
+use clap::{Args, ValueEnum};
+use sparkplug_core::backend::SPK_FULL_K_ENTRIES;
+
+use super::{boolean, parse_size};
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum Residency {
+    Auto,
+    /// Trunk, head and MTP in device memory; embedding and experts zero-copy from the page cache.
+    Hybrid,
+    Registered,
+    Pageable,
+    Pinned,
+    Device,
+}
+
+impl Residency {
+    pub fn name(self) -> &'static str {
+        match self {
+            Residency::Auto => "auto",
+            Residency::Hybrid => "hybrid",
+            Residency::Registered => "registered",
+            Residency::Pageable => "pageable",
+            Residency::Pinned => "pinned",
+            Residency::Device => "device",
+        }
+    }
+}
+
+/// `--mlock` (WEIGHT_FORMAT.md §7.4 step 7).
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum Mlock {
+    /// Lock the pages a device reads from the page cache when nothing else pins them, if
+    /// RLIMIT_MEMLOCK allows; nothing on the device tier or the reference backend.
+    Auto,
+    /// Lock every artifact page the kernels read from the mapping; fail if the kernel refuses.
+    On,
+    Off,
+}
+
+/// `--precapture`: step programs as CUDA graphs (ARCHITECTURE.md §9.3).
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum PrecaptureArg {
+    /// Capture the program of a step shape the first time it runs and replay it afterwards.
+    Default,
+    /// As `default` (every shape is captured on first use).
+    All,
+    /// No graphs: every step is launched kernel by kernel.
+    None,
+}
+
+/// Which backend runs the kernels.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum BackendChoice {
+    /// CUDA for NemoChonk-Nano; the reference backend for the tiny fixtures, for dense GQA and for
+    /// Qwen4 MoE artifacts (their kernels, K15 to K18, are the reference backend's alone so far).
+    Auto,
+    /// The CPU FP32 oracle (tiny fixtures only at useful speed).
+    Reference,
+    Cuda,
+    /// Every launch on CUDA and on the reference backend over the same memory, each output held
+    /// to its tolerance (CUDA_KERNELS.md §6.1). Slow; needs `--residency registered`.
+    Shadow,
+}
+
+/// The runtime profile of ADR-011: which execution path the engine runs over the weights.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum ProfileChoice {
+    /// Follow the artifact: `moe` if any block holds a router or routed experts, `dense` otherwise.
+    Auto,
+    /// The sparse routed-expert path.
+    Moe,
+    /// The dense path: no router and no expert gather. Refused on an artifact with routed experts.
+    Dense,
+}
+
+impl ProfileChoice {
+    pub fn name(self) -> &'static str {
+        sparkplug_core::RuntimeProfile::from(self).name()
+    }
+}
+
+impl From<ProfileChoice> for sparkplug_core::RuntimeProfile {
+    fn from(c: ProfileChoice) -> Self {
+        match c {
+            ProfileChoice::Auto => sparkplug_core::RuntimeProfile::Auto,
+            ProfileChoice::Moe => sparkplug_core::RuntimeProfile::Moe,
+            ProfileChoice::Dense => sparkplug_core::RuntimeProfile::Dense,
+        }
+    }
+}
+
+/// Engine and model flags shared by `serve`, `run` and `bench`.
+#[derive(Debug, Clone, Args)]
+pub struct EngineArgs {
+    #[arg(long, env = "SPARKPLUG_BACKEND", default_value = "auto")]
+    pub backend: BackendChoice,
+    /// Runtime profile (ADR-011). Not the kernel profiler: that is `bench --suite kernels`.
+    #[arg(long = "profile", env = "SPARKPLUG_PROFILE", default_value = "auto", value_name = "PROFILE")]
+    pub runtime_profile: ProfileChoice,
+    /// Tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64.
+    #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072, value_parser = clap::value_parser!(u32).range(64..))]
+    pub max_context: u32,
+    /// Default K (draft tokens per step), the most of them where `--k-policy` is `auto`; 0 is exact
+    /// decode without the drafter. Above 2 a slot
+    /// keeps a state ring of K + 2 entries, and a step program its 24 rows: K drafts a slot for up
+    /// to 24 ÷ (1 + K) of them. The tokens are the same at every K.
+    #[arg(long, env = "SPARKPLUG_MTP_K", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=7))]
+    pub mtp_k: u8,
+    #[arg(long, env = "SPARKPLUG_RESIDENCY", default_value = "auto")]
+    pub residency: Residency,
+    /// Lock artifact pages in memory (mlock2 with MLOCK_ONFAULT).
+    #[arg(long, env = "SPARKPLUG_MLOCK", default_value = "auto")]
+    pub mlock: Mlock,
+    /// Prepare the artifact after the device context instead of beside it (to compare start-up times).
+    #[arg(long, env = "SPARKPLUG_SERIAL_START", value_parser = boolean(), hide = true)]
+    pub serial_start: bool,
+    #[arg(long, env = "SPARKPLUG_ROUTER_MIN_K", default_value_t = 6)]
+    pub router_min_k: u32,
+    #[arg(long, env = "SPARKPLUG_ROUTER_CUM_MASS", default_value_t = 0.90)]
+    pub router_cum_mass: f32,
+    #[arg(long, env = "SPARKPLUG_ROUTER_UNPRUNED_BLOCKS", value_delimiter = ',', default_value = "27")]
+    pub router_unpruned_blocks: Vec<u16>,
+    #[arg(long, env = "SPARKPLUG_NO_ROUTER_PRUNING", value_parser = boolean())]
+    pub no_router_pruning: bool,
+    /// Run the LM head and the draft head in full, without their Q2 screens: the baseline of an A/B
+    /// against the screens.
+    #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN", value_parser = boolean())]
+    pub no_head_screen: bool,
+    /// Draft from the full draft head instead of its Q2 screen (lever L1); the LM head keeps its own.
+    /// The drafts may differ, the emitted tokens do not.
+    #[arg(long, env = "SPARKPLUG_NO_DRAFT_SCREEN", value_parser = boolean())]
+    pub no_draft_screen: bool,
+    /// Run every step on one stream instead of running its routed experts beside the mixer on a
+    /// second stream (ADR-013 §3). The tokens are the same either way.
+    #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM", value_parser = boolean())]
+    pub no_dual_stream: bool,
+    /// The most decoding slots one step program advances together; 1 runs a program per slot, one
+    /// after the other. The tokens are the same either way.
+    #[arg(long, env = "SPARKPLUG_STEP_BATCH", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=8))]
+    pub step_batch: u32,
+    /// With `--k-policy fixed`, and for requests that name their K: the most slots a step program makes
+    /// so many drafts for; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are
+    /// the same either way.
+    #[arg(long, env = "SPARKPLUG_MTP_FULL_BATCH", default_value_t = SPK_FULL_K_ENTRIES, value_parser = clap::value_parser!(u32).range(0..=8))]
+    pub mtp_full_batch: u32,
+    #[command(flatten)]
+    pub drafts: crate::wire::drafter::DraftArgs,
+    /// Audit every N-th screened step against the full head (0: never); a step that disagrees is
+    /// finished from the full logits and counted as a host step.
+    #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = 0)]
+    pub head_audit: u32,
+    /// Step programs as replayed CUDA graphs, or (`none`) launched kernel by kernel.
+    #[arg(long, env = "SPARKPLUG_PRECAPTURE", default_value = "default")]
+    pub precapture: PrecaptureArg,
+    /// Turn off the default-on telemetry (histograms, span ring, /metrics series of ADR-007).
+    #[arg(long, env = "SPARKPLUG_NO_TELEMETRY", value_parser = boolean())]
+    pub no_telemetry: bool,
+    /// JSONL flight recorder: one JSON object per span and per request (ADR-007).
+    #[arg(long, env = "SPARKPLUG_TRACE_OUT", value_name = "FILE.jsonl")]
+    pub trace_out: Option<PathBuf>,
+    /// Keep what the slots lose in this much RAM, taken at start-up; 0 is off. 1GiB holds 180,000
+    /// tokens of KV rows.
+    #[arg(long, env = "SPARKPLUG_RAM_TIER", value_name = "SIZE", default_value = "0", value_parser = parse_size)]
+    pub ram_tier: u64,
+    #[command(flatten)]
+    pub ssd_cache: sparkplug_ssd_cache::flags::SsdCacheFlags,
+}

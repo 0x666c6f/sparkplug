@@ -631,7 +631,7 @@ mod tests {
     use sparkplug_format::fixture;
 
     fn serve(flags: &[&str]) -> ServeArgs {
-        match crate::cli::Cli::parse_from([&["sparkplug", "serve"], flags].concat()).command {
+        match crate::cli::Cli::try_parse_from([&["sparkplug", "serve"], flags].concat()).unwrap().command {
             crate::cli::Command::Serve(a) => a,
             other => panic!("{other:?}"),
         }
@@ -694,7 +694,7 @@ mod tests {
             &["--mtp-k", "7", "--max-context", "1024"],
             &["--ram-tier", "8MiB", "--max-context", "1024"],
             &["--host-drafter", "hybrid", "--host-drafts", "4", "--max-context", "1024"],
-            &["--mtp-k", "7", "--max-context", "1024", "--max-concurrency", "16", "--step-batch", "16", "--max-prefill-rows", "64"],
+            &["--mtp-k", "7", "--max-context", "1024", "--max-concurrency", "16", "--step-batch", "8", "--max-prefill-rows", "64"],
         ] {
             let (a, m) = tiny(dir.path(), flags);
             let slots = a.slots.unwrap_or(a.max_concurrency);

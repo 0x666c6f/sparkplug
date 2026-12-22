@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub use crate::constraint::Constraint;
 pub use batch::{drafts_for_batch, drafts_for_rows, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
-pub use constraint::Constraint;
 pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow};
 pub use k::{KPolicy, StepCosts};
 pub use metrics::{EngineStats, TransitionLog};

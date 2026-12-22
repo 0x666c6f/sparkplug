@@ -14,6 +14,7 @@ use crate::errors::ApiError;
 use crate::json::Json;
 use crate::parser::{random_alphanumeric, Piece};
 use crate::prompt::Prompt;
+use crate::response_format;
 use crate::schema::{article, conversation, Common, Fields, NATIVE_FIELDS};
 use crate::template::is_media;
 use crate::template::pyjson::Value;
@@ -594,13 +595,7 @@ fn served(body: &Fields) -> Result<(), ApiError> {
         }
         Some(_) => return Err(ApiError::invalid_value("truncation", "`truncation` must be \"disabled\"")),
     }
-    match member(body, "text", "format")?.map(|format| format.get("type").and_then(Value::as_str)) {
-        None | Some(Some("text")) => {}
-        Some(Some(kind @ ("json_object" | "json_schema"))) => {
-            return Err(ApiError::unsupported_parameter("text.format", format!("a `text.format` of type {kind:?} is not supported; only \"text\" is")))
-        }
-        Some(_) => return Err(ApiError::invalid_value("text.format", "`text.format` must be an object with a `type`; only {\"type\": \"text\"} is supported")),
-    }
+    response_format::parse(member(body, "text", "format")?, "text.format")?;
     Ok(())
 }
 

@@ -201,9 +201,12 @@ mod tests {
     #[test]
     fn an_engine_gets_the_k_it_is_configured_with() {
         use clap::Parser;
-        let given = |flags: &[&str]| match crate::cli::Cli::parse_from([&["sparkplug", "bench", "x.splug"], flags].concat()).command {
-            crate::cli::Command::Bench(a) => a.engine,
-            other => panic!("{other:?}"),
+        let given = |flags: &[&str]| {
+            let argv = [&["sparkplug", "bench", "x.splug", "--suite", "decode"], flags].concat();
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Command::Bench(a) => a.engine,
+                other => panic!("{other:?}"),
+            }
         };
         let auto = ["--k-policy", "auto"];
         assert_eq!([given(&[]), given(&auto), given(&["--k-policy", "fixed", "--mtp-k", "1"])].map(|e| K::of(&e)), [GATE_K, K::Auto, K::Fixed(1)]);

@@ -408,10 +408,11 @@ fn the_engine_serves_it() {
                 assert!((z[t as usize] as f64 - sum - l as f64).abs() < 1e-5, "{t}: {l}");
             }
         }
-        // The next turn repeats the first prompt and its answer. It goes on from position 64.
+        // The next turn repeats the first prompt and its answer. It goes on from that prompt's last token, where the
+        // engine keeps a checkpoint of every prompt it has read.
         let next: Vec<TokenId> = prompt.iter().chain(&want).copied().chain(tokens()[90..110].iter().copied()).collect();
         let (said, cached) = answer(&e.submit(fixed(&next, 8)).unwrap().collect_blocking());
-        assert_eq!((said, cached), (greedy(&next, 8).0, 64));
+        assert_eq!((said, cached), (greedy(&next, 8).0, 69));
         // Another prompt in the same slot starts from nothing.
         let other = &tokens()[95..130];
         assert_eq!(answer(&e.submit(fixed(other, 6)).unwrap().collect_blocking()), (greedy(other, 6).0, 0));

@@ -8,9 +8,10 @@
 //! In every step of the request, in this order: [`look`](Drafting::look), and the plan of the round picks
 //! how many of the drafts run; [`write`](Drafting::write); then, with the tokens the step emitted,
 //! [`observe`](Drafting::observe) and [`leave`](Drafting::leave).
-use super::constraint::{allowed, Constraint};
+use super::constraint::allowed;
 use super::draft::{HostDrafter, MtpWindow};
 use super::k::{Acceptance, Average, Drafts, MAX_DRAFTS};
+use crate::constraint::Constraint;
 use crate::ids::TokenId;
 
 /// Whose drafts a window begins with.

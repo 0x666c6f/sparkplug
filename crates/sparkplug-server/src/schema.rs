@@ -13,6 +13,7 @@ use sparkplug_core::{CachePolicy, SamplingParams};
 use crate::chat::fresh_seed;
 use crate::errors::ApiError;
 use crate::prompt::Conversation;
+use crate::response_format;
 use crate::template::pyjson::{self, ParseError, Value};
 use crate::template::{self, ErrorKind, Grammar, Message, NativeRequest, ResponseFormat, TemplateError, ToolChoice};
 use crate::ServerConfig;
@@ -485,20 +486,10 @@ fn prediction(v: Option<&Value>) -> Result<String, ApiError> {
     }
 }
 
-/// `response_format`. It belongs to the prompt: a model that is to answer in JSON is told so there.
-fn text_only(body: &Fields) -> Result<(), ApiError> {
-    match body.get("response_format").map(|format| format.get("type").and_then(Value::as_str)) {
-        None | Some(Some("text")) => Ok(()),
-        Some(Some(t @ ("json_object" | "json_schema"))) => {
-            Err(ApiError::unsupported_parameter("response_format", format!("response_format type {t:?} is not supported; only \"text\" is")))
-        }
-        Some(_) => Err(ApiError::invalid_value("response_format", "`response_format` must be an object with a `type`; only {\"type\": \"text\"} is supported")),
-    }
-}
-
 /// The fields that decide the prompt: of a chat, and of whatever is turned into one.
 pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Conversation, ApiError> {
-    text_only(body)?;
+    // It belongs to the prompt: a model that is to answer in JSON is told so there.
+    let format = response_format::parse(body.get("response_format"), "response_format")?;
     let messages = match body.take("messages") {
         Some(Value::Array(list)) if !list.is_empty() => Value::Array(list),
         Some(Value::Array(_)) => return Err(ApiError::invalid_value("messages", "`messages` must not be empty")),
@@ -506,7 +497,7 @@ pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Con
         None => return Err(ApiError::invalid_value("messages", "`messages` is required")),
     };
     match limits.grammar {
-        None => mistral(messages, body),
+        None => mistral(messages, format, body),
         Some(grammar) => native(grammar, messages, body),
     }
 }
@@ -543,7 +534,7 @@ fn tool_choice(body: &mut Fields, declared: &[&str]) -> Result<ToolChoice, ApiEr
 
 /// A conversation for the template of this crate, read by its request reader. That is given one field
 /// at a time, so that a refusal names its field; the values are moved out of the body, not copied.
-fn mistral(messages: Value, body: &mut Fields) -> Result<Conversation, ApiError> {
+fn mistral(messages: Value, response_format: ResponseFormat, body: &mut Fields) -> Result<Conversation, ApiError> {
     let read = |members: Vec<(String, Value)>| template::ChatRequest::from_value(&Value::Object(members));
     let effort = match body.get("reasoning_effort") {
         None => None,
@@ -574,7 +565,7 @@ fn mistral(messages: Value, body: &mut Fields) -> Result<Conversation, ApiError>
             return Err(ApiError::invalid_value("messages", "a prefix message cannot have `tool_calls`"));
         }
     }
-    let request = template::ChatRequest { messages, tools, tool_choice, reasoning_effort: None, response_format: ResponseFormat::Text };
+    let request = template::ChatRequest { messages, tools, tool_choice, reasoning_effort: None, response_format };
     Ok(Conversation::Mistral { request, effort })
 }
 

@@ -368,7 +368,7 @@ test fails if one more appears or one disappears. Behind them are these decision
 Since W6:
 
 - **What came of a `prediction`.** The usage fields `accepted_prediction_tokens` and `rejected_prediction_tokens`
-  need numbers from the engine.
+  need numbers from the engine. Its `Usage` has the fields, but it does not count yet and leaves them at 0.
 - **`echo` with `logprobs`**, which evaluation harnesses use to score a text, needs the log-probabilities of
   the prompt's tokens from the engine.
 - **JSON output** (`response_format`, `text.format`) and `strict` tools need constrained decoding.
