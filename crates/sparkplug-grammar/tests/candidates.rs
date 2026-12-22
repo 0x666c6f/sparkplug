@@ -11,7 +11,7 @@ mod rng;
 
 use documents::*;
 use rng::Rng;
-use sparkplug_core::sampler::{kept_candidates, sample_candidates, weight, Kept, Sampled};
+use sparkplug_core::sampler::{draw, kept_candidates, sample_candidates, weight, Kept, Sampled};
 use sparkplug_grammar::*;
 use std::sync::Arc;
 
@@ -251,49 +251,199 @@ fn probabilities(row: &[f32], mask: &[u64], p: Params) -> Vec<f64> {
     probabilities
 }
 
+/// Pearson's test of how often every token came, with tokens that hardly ever come taken together:
+/// chi², and what it stays below if `expected` are the probabilities, but for one time in three
+/// million (five standard deviations, by the approximation of Wilson and Hilferty).
+fn pearson(expected: &[f64], counts: &[u64]) -> (f64, f64) {
+    let draws = counts.iter().sum::<u64>() as f64;
+    let (mut chi, mut classes, mut rare) = (0.0, 0, (0.0, 0));
+    for (expected, count) in expected.iter().map(|p| p * draws).zip(counts) {
+        assert!(expected > 0.0 || *count == 0, "a token that cannot come");
+        if expected >= 10.0 {
+            chi += (*count as f64 - expected).powi(2) / expected;
+            classes += 1;
+        } else {
+            rare = (rare.0 + expected, rare.1 + count);
+        }
+    }
+    if rare.0 > 0.0 {
+        chi += (rare.1 as f64 - rare.0).powi(2) / rare.0.max(1.0);
+        classes += 1;
+    }
+    assert!(classes > 1, "all draws are the same");
+    let freedom = classes as f64 - 1.0;
+    let part = 2.0 / (9.0 * freedom);
+    (chi, freedom * (1.0 - part + 5.0 * part.sqrt()).powi(3))
+}
+
+const DRAWS: u64 = 60_000;
+
+/// Whether so many draws of these probabilities say something: one token does not have it all.
+fn is_telling(probabilities: &[f64]) -> bool {
+    probabilities.iter().filter(|p| **p > 1e-3).count() > 5
+}
+
+/// Parameters that cut the tail in every way there is, or not at all.
+fn all_ways() -> impl Iterator<Item = Params> {
+    [(1.0, 0, 1.0, 0.0), (0.7, 0, 1.0, 0.01), (1.3, 0, 0.9, 0.0), (1.0, 12, 1.0, 0.0), (0.9, 20, 0.8, 0.02)]
+        .into_iter()
+        .map(|(temperature, top_k, top_p, min_p)| Params { temperature, top_k, top_p, min_p })
+}
+
 #[test]
 fn tokens_come_as_often_as_the_model_and_the_mask_say() {
-    const DRAWS: u64 = 60_000;
     let mut rng = seed(33);
     let mut found = Candidates::new();
-    for (i, (temperature, top_k, top_p, min_p)) in
-        [(1.0, 0, 1.0, 0.0), (0.7, 0, 1.0, 0.01), (1.3, 0, 0.9, 0.0), (1.0, 12, 1.0, 0.0), (0.9, 20, 0.8, 0.02)].into_iter().enumerate()
-    {
-        let p = Params { temperature, top_k, top_p, min_p };
-        let mut row: Vec<f32> = (0..300).map(|_| 1.5 * logits::gauss(&mut rng).0).collect();
-        let mut mask = vec![0; 5];
-        (0..60).for_each(|_| mask[rng.below(4)] |= 1 << rng.below(64));
-        // The model would rather have something else.
-        for t in (0..300).filter(|t| !mask_has(&mask, *t)).step_by(3) {
-            row[t as usize] += 6.0;
-        }
-        let expected = probabilities(&row, &mask, p);
+    for (i, p) in all_ways().enumerate() {
+        let (row, mask, expected) = loop {
+            let mut row: Vec<f32> = (0..300).map(|_| 1.5 * logits::gauss(&mut rng).0).collect();
+            let mut mask = vec![0; 5];
+            (0..60).for_each(|_| mask[rng.below(4)] |= 1 << rng.below(64));
+            // The model would rather have something else.
+            for t in (0..300).filter(|t| !mask_has(&mask, *t)).step_by(3) {
+                row[t as usize] += 6.0;
+            }
+            let expected = probabilities(&row, &mask, p);
+            if is_telling(&expected) {
+                break (row, mask, expected);
+            }
+        };
         let mut counts = vec![0u64; row.len()];
-        assert!(found.find(&row, &mask, temperature, min_p));
+        assert!(found.find(&row, &mask, p.temperature, p.min_p));
         let some: Vec<_> = found.iter().collect();
         for position in 0..DRAWS {
             let drawn = sample(&some, p, i as u64, position);
             counts[drawn.token as usize] += 1;
             assert!((drawn.logprob as f64 - expected[drawn.token as usize].ln()).abs() < 1e-5, "its probability");
         }
-        // Pearson's test, with tokens that hardly ever come taken together.
-        let (mut chi, mut classes, mut rare) = (0.0, 0, (0.0, 0));
-        for (expected, count) in expected.iter().map(|p| p * DRAWS as f64).zip(&counts) {
-            assert!(expected > 0.0 || *count == 0, "a token that cannot come");
-            if expected >= 10.0 {
-                chi += (*count as f64 - expected).powi(2) / expected;
-                classes += 1;
-            } else {
-                rare = (rare.0 + expected, rare.1 + count);
-            }
-        }
-        if rare.0 > 0.0 {
-            chi += (rare.1 as f64 - rare.0).powi(2) / rare.0.max(1.0);
-            classes += 1;
-        }
-        let freedom = classes as f64 - 1.0;
-        assert!(classes > 5 && chi < freedom + 4.0 * (2.0 * freedom).sqrt(), "chi² {chi:.1} for {freedom} degrees of freedom at {p:?}");
+        let (chi, most) = pearson(&expected, &counts);
+        assert!(chi < most, "chi² {chi:.1}, of {most:.1} at most, at {p:?}");
     }
+}
+
+/// What a request under a grammar emits, by ADR-015: the token sampled as without one, if the
+/// grammar allows it. If not, one of those it allows, drawn with a second variate. That is the
+/// variate of `position + second`, a position that no text has.
+struct Rule {
+    of_all: Vec<Kept>,
+    allowed: Vec<Kept>,
+}
+
+impl Rule {
+    const SECOND: u64 = 1 << 63;
+
+    fn new(row: &[f32], mask: &[u64], p: Params) -> Rule {
+        let mut found = Candidates::new();
+        assert!(found.find(row, mask, p.temperature, p.min_p));
+        let all = (0..row.len() as u32).zip(row.iter().copied());
+        Rule { of_all: kept_candidates(all, p.temperature, p.min_p), allowed: kept_candidates(found.iter(), p.temperature, p.min_p) }
+    }
+
+    /// The token, and whether it is the first one drawn.
+    fn token(&self, mask: &[u64], p: Params, seed: u64, position: u64, second: u64) -> (u32, bool) {
+        let first = draw(&self.of_all, p.top_k, p.top_p, seed, position).token;
+        if mask_has(mask, first) {
+            return (first, true);
+        }
+        (draw(&self.allowed, p.top_k, p.top_p, seed, position + second).token, false)
+    }
+}
+
+/// How far apart two distributions are: the share of the draws that differ, at best.
+fn distance(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f64>() / 2.0
+}
+
+#[test]
+fn a_refused_token_is_drawn_again_among_the_allowed_ones() {
+    let mut rng = seed(34);
+    let everything = [u64::MAX, u64::MAX, u64::MAX, u64::MAX, (1 << 44) - 1];
+    let (mut apart, mut skewed) = (0, 0);
+    for (i, p) in all_ways().enumerate() {
+        for best_is_allowed in [true, false] {
+            // A row and a mask with which both draws matter.
+            let (row, mask, is_allowed, kept, second, expected) = loop {
+                let row: Vec<f32> = (0..300).map(|_| 1.5 * logits::gauss(&mut rng).0).collect();
+                let mut mask: Vec<u64> = everything.iter().map(|all| rng.next() & rng.next() & all).collect();
+                let best = best(&allowed(&row, &everything)).0 as usize;
+                mask[best / 64] = mask[best / 64] & !(1 << (best % 64)) | (best_is_allowed as u64) << (best % 64);
+                // What of the first draw is allowed, and for all the rest a second one.
+                let (first, second) = (probabilities(&row, &everything, p), probabilities(&row, &mask, p));
+                let kept: Vec<f64> = (0..300).map(|t| if mask_has(&mask, t) { first[t as usize] } else { 0.0 }).collect();
+                let is_allowed: f64 = kept.iter().sum();
+                let expected: Vec<f64> = kept.iter().zip(&second).map(|(k, s)| k + (1.0 - is_allowed) * s).collect();
+                assert!((expected.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+                if (0.1..0.9).contains(&is_allowed) && is_telling(&expected) {
+                    break (row, mask, is_allowed, kept, second, expected);
+                }
+            };
+
+            // Were the mask there from the start, the second distribution would be all there is. The
+            // two are the same if nothing is cut off, or only by min_p and the best token is allowed.
+            let from = distance(&expected, &second);
+            let among: Vec<f64> = kept.iter().map(|k| k / is_allowed).collect();
+            assert!((from - is_allowed * distance(&among, &second)).abs() < 1e-9);
+            let cuts = (p.top_k > 0 || p.top_p < 1.0, p.min_p > 0.0);
+            assert!(from <= is_allowed);
+            if cuts == (false, false) || cuts == (false, true) && best_is_allowed {
+                assert!(from < 1e-9, "{from} at {p:?}");
+            } else {
+                apart += (from > 1e-3) as usize;
+            }
+
+            let rule = Rule::new(&row, &mask, p);
+            let count = |second: u64| {
+                let (mut counts, mut again) = (vec![0u64; row.len()], 0);
+                for position in 0..DRAWS {
+                    let (token, is_first) = rule.token(&mask, p, i as u64, position, second);
+                    counts[token as usize] += 1;
+                    again += !is_first as u64;
+                }
+                (counts, again as f64 / DRAWS as f64)
+            };
+            let (counts, again) = count(Rule::SECOND);
+            assert!((again - (1.0 - is_allowed)).abs() < 0.01, "{again} drawn again, of {} expected", 1.0 - is_allowed);
+            let (chi, most) = pearson(&expected, &counts);
+            assert!(chi < most, "chi² {chi:.1}, of {most:.1} at most, at {p:?}");
+            // With the first variate once more it would be another distribution: where that one points
+            // is known to be a place with a refused token.
+            let (chi, most) = pearson(&expected, &count(0).0);
+            skewed += (chi > 2.0 * most) as usize;
+        }
+    }
+    assert!(apart >= 5, "{apart} of 7 cases with a difference");
+    assert_eq!(skewed, 10, "the test sees a second draw that depends on the first");
+}
+
+#[test]
+fn a_grammar_that_allows_what_the_model_says_changes_nothing() {
+    let mut rng = seed(35);
+    let mut found = Candidates::new();
+    let (mut kept, mut others) = (0, 0);
+    for case in 0..2_000 {
+        let p = params(&mut rng);
+        if p.temperature > 0.0 && p.temperature < 1e-3 {
+            continue;
+        }
+        let row = row(&mut rng, 320, p);
+        let mask = mask(&mut rng, 320);
+        if !found.find(&row, &mask, p.temperature, p.min_p) {
+            continue;
+        }
+        let all: Vec<(u32, f32)> = (0..320).zip(row.iter().copied()).collect();
+        let first = sample(&all, p, case, 9).token;
+        let some: Vec<_> = found.iter().collect();
+        let second = sample(&some, p, case, 9 + Rule::SECOND).token;
+        let token = if mask_has(&mask, first) { first } else { second };
+        assert!(mask_has(&mask, token));
+        if p.temperature == 0.0 {
+            // The best of all, if it is allowed, is the best of the allowed ones.
+            assert_eq!(token, best(&allowed(&row, &mask)).0);
+        }
+        kept += (token == first) as usize;
+        others += (token != first) as usize;
+    }
+    assert!(kept > 200 && others > 200, "{kept} tokens kept, {others} drawn again");
 }
 
 #[test]
