@@ -169,6 +169,16 @@ class Bytes(unittest.TestCase):
         self.assertGreater(plan.groups_of_three(203), plan.distinct_experts(203))
         self.assertAlmostEqual(plan.groups_of_three(9200) / 9200, 1 / 3, places=2)  # many routes fill their groups
 
+    def test_against_measured_steps(self):
+        """docs/ADRs/ADR-003, "The MTP policy, measured": ms a step on the GB10, by streams, K = 1 and K = 2. What a
+        step loads takes 86 to 94 % of that at 225 GB/s, from 4 rows to 24."""
+        measured = {2: (22.4, 25.5), 3: (26.2, 30.8), 4: (28.9, 36.2), 5: (33.3, 44.5), 6: (37.4, 49.7), 8: (44.2, 59.1)}
+        for streams, steps in measured.items():
+            for k, ms in zip((1, 2), steps):
+                calls = Step(Shape(streams, k, k)).calls
+                planned = (total(calls, "read") + total(calls, "state")) / plan.PRACTICAL_BW * 1e3
+                self.assertTrue(0.86 <= planned / ms <= 0.945, (streams, k, planned, ms))
+
     def test_a_single_row_reads_nothing_twice(self):
         for c in Step(Shape(1, 0, -1)).calls:
             self.assertEqual(c.once, c.read, c.what)
