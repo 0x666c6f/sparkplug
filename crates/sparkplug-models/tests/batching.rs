@@ -1,4 +1,4 @@
-//! B-1…B-14: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
+//! B-1…B-16: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
 //! `min(max_concurrency, slots)` requests between `Admitted` and `Finalizing`, each in its own
 //! slot with its own GDP ring, decoding side by side in shared step programs, with outputs
 //! identical to isolated runs.
@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use sparkplug_core::arch::{ArchSpec, BoundArch, Limits, ModelArch, ScratchMap, ScratchPlan, StateGeometry, TensorReq};
 use sparkplug_core::backend::{KernelCall, SpkStepCtl};
-use sparkplug_core::engine::{emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RequestState as S};
+use sparkplug_core::engine::{
+    emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, KPolicy, RequestState as S, TokenLogprobs,
+    Usage,
+};
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::telemetry::{HeadFallback, Mode, SpanKind};
@@ -442,6 +445,103 @@ fn b14_an_architecture_that_does_not_batch_gets_one_slot_a_step() {
     });
     assert_eq!(side_by_side(&r, &on, &requests), want);
     assert_eq!(seen.lock().unwrap().iter().max(), Some(&1));
+}
+
+/// What a client gets of a request, but for the times: the tokens, their log-probabilities, why it ended, and
+/// what it used.
+fn answer(ev: &[Event]) -> (Vec<TokenId>, Vec<TokenLogprobs>, Option<FinishReason>, Usage) {
+    let logprobs = |e: &Event| if let Event::Tokens { logprobs, .. } = e { logprobs.clone() } else { None };
+    (emitted_tokens(ev), ev.iter().filter_map(logprobs).flatten().collect(), finish_reason(ev), usage_of(ev))
+}
+
+/// The rounds in which `n` slots of `r` decoded: how many of them the largest program had.
+fn largest_programs(r: &Rig, n: u64) -> Vec<u64> {
+    let mut spans = vec![];
+    r.engine.telemetry().ring.read_from(&mut 0, &mut spans);
+    spans.iter().filter(|s| s.kind == SpanKind::BatchStep && s.args[0] == n).map(|s| s.args[1]).collect()
+}
+
+/// B-15: requests that K14 can sample go through the program of one that the host samples: a round of both is one
+/// pass over the weights. Each gets what it gets alone — the tokens, how many in a step, their log-probabilities,
+/// why it ends, and what it used — for every reason to sample on the host, at any K, with the screen and without.
+/// Once the host's request is gone, K14 samples the others again.
+#[test]
+fn b15_a_request_that_the_host_samples_shares_its_programs_with_the_others() {
+    let base = rig();
+    let warm = |seed| SamplingParams { temperature: 0.8, min_p: 0.05, seed, ..SamplingParams::greedy() };
+    let request = |prompt: &[TokenId], sampling, n| GenerateRequest { sampling, cache: CachePolicy::Bypass, ..fixed(prompt, n) };
+    let sampling = |i| if i % 2 == 0 { SamplingParams::greedy() } else { warm(i) };
+    let mut seven: Vec<GenerateRequest> = (0..7).map(|i| request(&long_prompt(&base, 5 + 9 * i), sampling(i as u64), 24 + i as u32)).collect();
+    // One of them ends before its budget.
+    let stop = alone(&seven[5..6])[0][20];
+    seven[5].stop_token_ids.push(stop);
+    let odd = |sampling| request(&base.prompt("a request that is not like the others"), sampling, 16);
+    let screened = HeadConfig::default();
+    let full = HeadConfig { screen: false, ..Default::default() };
+    for (k, k_policy, head, odd) in [
+        (0, KPolicy::Fixed, &full, GenerateRequest { logprobs: Some(2), ..odd(SamplingParams::greedy()) }),
+        (2, KPolicy::Fixed, &full, odd(SamplingParams { logit_bias: vec![(300, 4.0), (17, -4.0)], ..warm(11) })),
+        (2, KPolicy::default(), &screened, odd(SamplingParams { repetition_penalty: 1.3, presence_penalty: 0.4, frequency_penalty: 0.1, ..warm(12) })),
+        (0, KPolicy::Fixed, &screened, odd(SamplingParams { temperature: 1.6, ..warm(13) })),
+        (2, KPolicy::Fixed, &screened, GenerateRequest { logprobs: Some(1), ..odd(SamplingParams { min_p: 0.0, ..warm(14) }) }),
+    ] {
+        let on = Arc::new(AtomicBool::new(true));
+        let options = |slots| RigOptions { slots, default_k: k, k_policy, head: head.clone(), ..Default::default() };
+        let side_by_side = |requests: &[GenerateRequest]| {
+            on.store(true, Ordering::SeqCst);
+            let r = rig_with(RigOptions { pause_on: Some(armed(&on, prefill_start())), ..options(8) });
+            let events: Vec<Vec<Event>> = start_together(&r, &on, requests).into_iter().map(|g| g.collect_blocking()).collect();
+            (r, events)
+        };
+        let why = format!("K = {k}, {k_policy:?}, {head:?}, {:?}", odd.sampling);
+        let mut requests = seven.clone();
+        requests.insert(3, odd);
+        let by_itself = rig_with(options(1));
+        let want: Vec<Vec<Event>> = requests.iter().map(|q| by_itself.run(q.clone())).collect();
+        assert_eq!(alone(&requests), want.iter().map(|ev| emitted_tokens(ev)).collect::<Vec<_>>());
+        assert_eq!(finish_reason(&want[6]), Some(FinishReason::Stop));
+
+        let (r, got) = side_by_side(&requests);
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(answer(got), answer(want), "{why}, request {i}");
+            // The K that the engine picks goes by who else is there.
+            assert!(k_policy != KPolicy::Fixed || token_events(got) == token_events(want), "{why}, request {i}");
+        }
+        let largest = largest_programs(&r, 8);
+        assert!(largest.len() > 3 && largest.iter().all(|&n| n == 8), "{why}: {largest:?}");
+        // The host sampled all eight in those rounds, and only the others after them.
+        let t = r.engine.telemetry();
+        assert!(t.sampler_steps(true) >= 8 * largest.len() as u64 && t.sampler_steps(false) > 0, "{why}");
+        assert_eq!(t.sampler_steps(true), r.engine.stats().host_sampler_steps, "{why}");
+
+        // Without it they are K14's from the first step to the last.
+        requests.remove(3);
+        let (r, got) = side_by_side(&requests);
+        for (got, want) in got.iter().zip(want[..3].iter().chain(&want[4..])) {
+            assert_eq!(answer(got), answer(want), "{why}");
+        }
+        let largest = largest_programs(&r, 7);
+        assert!(largest.len() > 3 && largest.iter().all(|&n| n == 7), "{why}: {largest:?}");
+        assert_eq!((r.engine.telemetry().sampler_steps(true), r.engine.stats().host_sampler_steps), (0, 0), "{why}");
+    }
+}
+
+/// B-16: behind a screen that may miss a token the two kinds keep their own programs. The full head of the host's
+/// finds the tokens that such a screen misses, so what a request says would depend on who else is there.
+#[test]
+fn b16_behind_a_lossy_screen_the_samplers_keep_their_own_programs() {
+    let base = rig();
+    let mut requests: Vec<GenerateRequest> = [90, 20, 33, 64, 7, 41].iter().map(|&n| fixed(&long_prompt(&base, n), 60)).collect();
+    requests[2].logprobs = Some(1);
+    let on = Arc::new(AtomicBool::new(true));
+    let head = HeadConfig { margin: 0.0, ..Default::default() };
+    let lossy = rig_with(RigOptions { head: head.clone(), ..Default::default() });
+    let want: Vec<Vec<TokenId>> = requests.iter().map(|q| emitted_tokens(&lossy.run(q.clone()))).collect();
+    assert_ne!(want, alone(&requests), "the screen misses no token of these requests");
+    let r = rig_with(RigOptions { slots: 6, head, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+    assert_eq!(side_by_side(&r, &on, &requests), want);
+    let largest = largest_programs(&r, 6);
+    assert!(largest.len() > 5 && largest.iter().all(|&n| n == 5), "{largest:?}");
 }
 
 /// `max_concurrency` and `step_batch` outside 1..=16 are configuration errors.

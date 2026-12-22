@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 pub use crate::constraint::Constraint;
 pub use batch::{drafts_for_batch, drafts_for_rows, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
-pub use costs::{CostLine, ShapeCosts, StepCosts, TimedStep};
+pub use costs::{CostLine, HostCosts, ShapeCosts, StepCosts, TimedStep};
 pub use dictation::Dictation;
 pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, Predicted, Proposal, MAX_PROPOSALS};
 pub use k::KPolicy;

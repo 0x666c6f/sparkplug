@@ -879,8 +879,14 @@ next tick and its slot released, whether or not it had a turn.
 | 4–8 | one of B entries | 1 | 8 to 16 rows; the second draft stops paying at 4 (ADR-003) |
 | 9–16 | one of 8 entries, one of the rest | 1, or 2 for a rest of up to 3 | two programs, one after the other |
 
-Slots share a program when they need the same one: host or graph sampler, screened or full head, with
-the drafter or without, and room for a window (`StepClass`).
+Slots share a program when they need the same one: with the drafter or without, and room for a window
+(`StepClass`). Who samples them need not be the same. Where the host samples some of them (§9.3), the others can
+share its program, with the full head: the host draws the tokens for them that K14 would. That costs the rest of the
+head and the host's time for every row, and saves a pass over the weights, so the planner compares the two
+([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md#what-a-row-is-worth)): one request with `logprobs` beside seven others
+takes 42 ms a round at K = 1 instead of 54 `[ESTIMATE: the built-in step costs]`. Slots of one kind have the programs
+they would have without the other. Behind a screen that is not exact (§9.3) the kinds stay apart: the full head finds
+tokens that such a screen misses, and what a request says would depend on who else is there.
 
 ---
 
@@ -1133,7 +1139,9 @@ It is not part of the M2 gate.
 fields `verify_commit` would, then `DraftOnly`. As built (M2, reference backend): with a drafter the host
 writes its samples to `ProgramOutputs::sampled` and K14 verifies them inside `DraftOnly`, after the
 drafter's pass over the window (§9.1); without one the host verifies and there is no second part. A step
-whose screen overflowed, or whose audit disagreed, is finished the same way after `HeadOnly`.
+whose screen overflowed, or whose audit disagreed, is finished the same way after `HeadOnly`. Such a step may have
+entries that K14 could sample (§7.3). The host draws for them with K14's definition of a sample, from the same seed
+and position, so the tokens are the same and there is no state to hand over: the next step may be K14's again.
 
 **Exactness.** Verification accepts a draft only if the token sampled from the trunk's own distribution
 at that position equals it ([CUDA_KERNELS.md](CUDA_KERNELS.md) K14), so MTP changes speed, never the

@@ -126,7 +126,8 @@ pub struct KRule {
     pub full: usize,
     /// The most rows of a program, over the windows of all its slots.
     pub rows: usize,
-    /// Where the engine picks it: what a row has to be worth.
+    /// Where the engine picks it: what a row has to be worth. And for whoever has its K: what slots of both
+    /// sampler sites take in one program, and what they take in two.
     pub costs: StepCosts,
     /// Step programs run so far.
     pub programs: u64,

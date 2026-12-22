@@ -54,6 +54,9 @@ All notable changes to this project are documented in this file. The format is b
 - `--host-drafter off|hybrid` is now `--drafter mtp|hybrid`. The old flag still works. The variable is now
   `SPARKPLUG_DRAFTER`, and the key in a configuration file `drafter`.
 - `--k-policy auto` plans the steps of all requests together: which of them share a step, and how many drafts it checks.
+- A request with `logprobs`, `logit_bias`, a penalty, a temperature above 1 or a small `min_p` no longer makes the other
+  requests wait for a step of its own: they share its step when that is faster. Every request gets the same tokens as
+  before.
 - Diagnostic bundles hold no IP address and no name given with `--host` any more: they become `address` and `host`. The
   addresses that every machine has stay, such as 127.0.0.1 and 0.0.0.0.
 - A bundle that is written after a fault has 6 s to get to the disk, not 2 s (`Shelf::FAULT_GRACE` in `sparkplug-diag`),

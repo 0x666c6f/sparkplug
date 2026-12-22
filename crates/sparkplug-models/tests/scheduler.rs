@@ -486,18 +486,20 @@ fn s9_short_prompts_that_arrive_together_share_a_round() {
 
 /// S-10: sixteen streams in programs of eight take their steps together, while some end and others come
 /// from the queue: nobody has two steps to another's one, and nobody waits for more programs than the
-/// others need for one step each. Also when some need a program of another kind.
+/// others need for one step each. Those that the host samples take no program more: they share them with the
+/// rest. Some that run without the drafter need programs of their own.
 #[test]
 fn s10_sixteen_streams_in_programs_of_eight_advance_together() {
-    for (k, mixed) in [(0, false), (2, false), (0, true), (2, true)] {
+    type Other = fn(GenerateRequest, u64) -> GenerateRequest;
+    let (host, plain): (Other, Other) = (sampled, |q, _| GenerateRequest { k: Some(0), ..q });
+    for (k, other, most) in [(0, None, 2), (2, None, 2), (0, Some(host), 2), (2, Some(host), 2), (2, Some(plain), 3)] {
         let o = RigOptions { slots: 16, max_concurrency: Some(16), queue_capacity: 8, default_k: k, ..Default::default() };
         let (r, stream, go) = held_stream(o, 30);
         let request = |i: usize| {
             let q = fixed(&distinct(&r, i, 12 + 5 * i), 20 + 3 * (i as u32 * 7 % 11));
-            if mixed && i % 5 > 1 {
-                sampled(q, i as u64)
-            } else {
-                q
+            match other {
+                Some(other) if i % 5 > 1 => other(q, i as u64),
+                _ => q,
             }
         };
         answers(&r, go, &(1..24).map(request).collect::<Vec<_>>());
@@ -507,10 +509,13 @@ fn s10_sixteen_streams_in_programs_of_eight_advance_together() {
         let sizes = |r: &Round| r.programs.iter().map(Vec::len).collect::<Vec<_>>();
         let full = rounds.iter().filter(|r| r.streams().len() == 16).count();
         assert!(full > 10, "K = {k}: sixteen decoded together in {full} rounds");
-        if mixed {
-            assert!(rounds.iter().any(|r| sizes(r).len() == 3), "K = {k}: two kinds, one of them more than eight");
-        } else {
-            // As few programs as hold them all, and full ones first.
+        let programs = |r: &Round| r.programs.len();
+        assert_eq!(rounds.iter().map(programs).max(), Some(most), "K = {k}: the most programs of a round");
+        if most == 2 {
+            assert!(rounds.iter().all(|r| programs(r) == r.streams().len().div_ceil(8)), "K = {k}: more programs than have to be");
+        }
+        if other.is_none() {
+            // Full ones first.
             let want = |n: usize| [vec![8; n / 8], if n % 8 > 0 { vec![n % 8] } else { vec![] }].concat();
             assert!(rounds.iter().all(|r| sizes(r) == want(r.streams().len())), "K = {k}: {:?}", rounds.iter().map(sizes).collect::<Vec<_>>());
         }

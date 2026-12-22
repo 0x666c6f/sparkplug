@@ -278,7 +278,7 @@ fn again((pre, after): (&SpkStepCtl, &SpkStepCtl)) -> SpkStepCtl {
 struct Sampled {
     /// Its control block after the program.
     ctl: SpkStepCtl,
-    /// The host drew its tokens; otherwise K14 did.
+    /// The host drew its tokens, for whatever reason; otherwise K14 did.
     host: bool,
     /// The Q2 screen served it.
     screened: bool,
@@ -837,9 +837,13 @@ impl Runner {
         position + 2 * self.k_max.max(self.host_k_max) as Position + 2 < self.capacity
     }
 
-    /// What the K of the next programs goes by.
+    /// What the next programs go by: who shares them, and their K.
     fn rule(&self) -> KRule {
-        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.unwrap_or_default(), programs: self.programs }
+        let costs = self.costs.unwrap_or_default();
+        // A program of the host's has the full head. That one finds tokens which a lossy screen misses, so behind
+        // such a screen a request would emit other tokens for sharing a program with one that the host samples.
+        let costs = if self.screen && self.cfg.head.is_lossy() { costs.apart() } else { costs };
+        KRule { full: self.full_k, rows: self.step_rows, costs, programs: self.programs }
     }
 
     /// Gives the request a host drafter, if the engine has them and the request takes what they draft. It
@@ -1067,8 +1071,9 @@ impl Runner {
         Ok(self.budget_left(a))
     }
 
-    /// The step program of requests the host samples: the full head's logits, each request's
-    /// sampler, then verification of what they drew.
+    /// The step program of requests the host samples, and of those that share it with them though K14 could
+    /// sample them (`batch`): the full head's logits, each request's sampler, then verification of what they
+    /// drew.
     fn host_sampled(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], shape: StepShape) -> Result<Samples, Stop> {
         let (n, window) = (run.len(), 1 + shape.k as usize);
         sh.stat(|s| s.host_sampler_steps += n as u64);
