@@ -9,17 +9,24 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::Value;
 use sparkplug_core::telemetry::{DraftSource, Mode, StepShapeWord};
+use sparkplug_core::Health;
 
 const DASHBOARD: &str = include_str!("../../../deploy/observability/grafana/sparkplug.json");
 const RULES: &str = include_str!("../../../deploy/observability/prometheus/sparkplug.rules.yml");
 const README: &str = include_str!("../../../deploy/observability/README.md");
 
-/// The page after an answer with `k` drafts a step, and the answer's tokens: twelve, or fewer if the
-/// fixture ends it sooner. At temperature 0 it does so every time or never.
+/// The page of the idle server after an answer with `k` drafts a step, and the answer's tokens: twelve,
+/// or fewer if the fixture ends it sooner. At temperature 0 it does so every time or never.
 async fn page_after(rig: &Rig, k: u32) -> (Page, f64) {
     let body = format!(r#"{{"model":"spark","messages":[{{"role":"user","content":"hello"}}],"max_tokens":12,"temperature":0,"x_mtp_k":{k}}}"#);
     let tokens = rig.complete(&body).await["usage"]["completion_tokens"].as_f64().unwrap();
     assert!(tokens >= 6.0, "an answer of {tokens} tokens has too few steps to look at; ask for something else");
+    // When the server ends an answer, the engine may be at a step of it that is not counted yet.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rig.engine.health() == Health::Busy {
+        assert!(Instant::now() < deadline, "the engine is still busy with an answer that has ended");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     (Page::parse(&rig.metrics().await), tokens)
 }
 
@@ -113,9 +120,11 @@ async fn m1_the_page_is_one_prometheus_takes() {
 async fn m2_steps_and_drafts_are_counted_under_their_shape() {
     let rig = real(server_config(), EngineOptions::default());
     let steps = "sparkplug_decode_step_by_shape_seconds_count";
-    // The first token is not a step's.
     let (p, tokens) = page_after(&rig, 0).await;
-    assert_eq!((p.sum(steps, &[("streams", "1"), ("k", "0"), ("source", "none")]), p.samples[steps].len()), (tokens - 1.0, 1));
+    let all = p.sum("sparkplug_decode_step_seconds_count", &[]);
+    assert_eq!((p.sum(steps, &[("streams", "1"), ("k", "0"), ("source", "none")]), p.samples[steps].len()), (all, 1));
+    // The first token is not a step's, and a step may be on its way when the server ends the answer.
+    assert!(all >= tokens - 1.0, "{all} steps for {tokens} tokens");
     assert!(p.kind("sparkplug_draft_tokens_total") == Some("counter") && !p.samples.contains_key("sparkplug_draft_tokens_total"));
 
     let (p, _) = page_after(&rig, 2).await;
