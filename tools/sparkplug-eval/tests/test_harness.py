@@ -25,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 sys.path[:0] = [str(TOOLS), str(HERE)]
 
+import batched_gsm8k as gsm8k  # noqa: E402
 import evalkit as kit  # noqa: E402
 import openai_parity as parity  # noqa: E402
 from mock_openai import FAULTS, MAIN_LACKS, MockServer  # noqa: E402
@@ -476,6 +477,260 @@ class ReportTest(HarnessTest):
         shown = kit.table(["a", "b"], [["x|y", None], ["1\n2", 0]])
         self.assertEqual(shown, "| a | b |\n|---|---|\n| x\\|y | – |\n| 1 2 | 0 |")
         self.assertEqual((kit.number(1234.56), kit.number(None)), ("1,234.6", None))
+
+
+# --- GSM8K --------------------------------------------------------------------------------------
+
+
+class Gsm8kScoringTest(unittest.TestCase):
+    def test_numbers(self):
+        for text, expected in (
+            ("18", "18"), ("1,000", "1000"), ("$1,234.50", "1234.5"), ("0.000", "0"), ("+5", "5"), (".5", "0.5"),
+            ("007", "7"), ("5.", "5"), (" 42 ", "42"), ("1000000", "1000000"), ("-7", "-7"), (12, "12"),
+            ("", None), (".", None), ("abc", None), ("1.2.3", None), ("NaN", None), ("Infinity", None), (None, None),
+        ):
+            self.assertEqual(gsm8k.normalize(text), expected, repr(text))
+
+    def test_answers(self):
+        for content, expected in (
+            ("Total: 2 + 1 = 3 bolts\n\n#### 3", ("3", "hash")),
+            ("#### 5\nthen later #### $1,200.00", ("1200", "hash")),
+            ("####   -7", ("-7", "hash")),
+            ("#####9", ("9", "hash")),
+            ("So the answer is \\boxed{ 42 }.", ("42", "boxed")),
+            ("\\boxed{41} #### 42", ("42", "hash")),
+            ("\\boxed{x} but 12 and then 13.", ("13", "last_number")),
+            ("1,2345", ("5", "last_number")),
+            ("costs .75 each", ("0.75", "last_number")),
+            ("#### none, so 8", ("8", "last_number")),
+            ("no digits at all", (None, None)),
+            ("", (None, None)),
+        ):
+            self.assertEqual(gsm8k.extract(content), expected, repr(content))
+
+    def test_correct_is_equal_as_a_number(self):
+        self.assertTrue(gsm8k.is_correct("1000", "1,000.00"))
+        self.assertTrue(gsm8k.is_correct("-0", "0"))
+        self.assertFalse(gsm8k.is_correct("10", "100"))
+        self.assertFalse(gsm8k.is_correct(None, "3"))
+
+    def test_the_prompt_is_the_baseline_harnesss(self):
+        self.assertEqual(
+            gsm8k.prompt("How many?"),
+            "Solve the math problem concisely step-by-step. End with a final line of the form #### <number> with no "
+            "units or commas in the number.\n\nHow many?",
+        )
+
+
+def rows_of(*correct: bool | None, first: int = 0, gold: str = "1") -> list[dict]:
+    """Result rows; ``None`` stands for a request that failed."""
+    return [
+        {"idx": first + i, "gold": gold, "pred": gold if ok else "0", "correct": bool(ok), "content": f"#### {ok}",
+         "finish_reason": "error" if ok is None else "stop", "completion_tokens": 10}
+        for i, ok in enumerate(correct)
+    ]
+
+
+class Gsm8kPairingTest(HarnessTest):
+    def test_discordant_items_are_counted_both_ways(self):
+        paired = gsm8k.pair(rows_of(True, True, False, False, True), rows_of(True, False, True, False, True))
+        self.assertEqual((paired["lost"], paired["gained"]), ([1], [2]))
+        self.assertEqual((paired["both_correct"], paired["both_wrong"]), (2, 1))
+        self.assertEqual((paired["control_correct"], paired["candidate_correct"], paired["items"]), (3, 3, 5))
+        self.assertEqual((paired["exact_two_sided_p"], paired["same_content"]), (1.0, 3))
+
+    def test_a_failed_request_is_no_wrong_answer_on_the_baseline(self):
+        paired = gsm8k.pair(rows_of(None, True, True), rows_of(True, None, True))
+        self.assertEqual((paired["control_failed"], paired["items"]), ([0], 2))
+        self.assertEqual((paired["lost"], paired["gained"]), ([1], []), "but it is one on the candidate")
+
+    def test_other_questions(self):
+        paired = gsm8k.pair(rows_of(True, True), rows_of(True, True, first=1))
+        self.assertEqual((paired["only_control"], paired["only_candidate"], paired["items"]), ([0], [2], 1))
+        with self.assertRaisesRegex(kit.UsageError, "two test sets"):
+            gsm8k.pair(rows_of(True), rows_of(True, gold="2"))
+        with self.assertRaisesRegex(kit.UsageError, "no question in common"):
+            gsm8k.pair(rows_of(True), rows_of(True, first=9))
+
+    def test_p_is_that_of_the_discordant_pairs(self):
+        base = rows_of(*[True] * 289, *[False] * 11)
+        # The run of docs/M2_NOTES.md §10: 3 lost, 4 gained, 290 correct.
+        run = rows_of(*[False] * 3, *[True] * 286, *[True] * 4, *[False] * 7)
+        paired = gsm8k.pair(base, run)
+        self.assertEqual((paired["candidate_correct"], len(paired["lost"]), len(paired["gained"])), (290, 3, 4))
+        self.assertEqual(paired["exact_two_sided_p"], 1.0)
+
+    def test_saved_results_are_read_in_every_form(self):
+        rows = rows_of(True, False)
+        envelope = {"label": "w25", "results": {"rows": rows}, "config": {}, "target": {"server": "vllm"}}
+        for name, text in (
+            ("lines.jsonl", "\n".join(map(json.dumps, rows)) + "\n\n"),
+            ("report.json", json.dumps(envelope, indent=1)),
+            ("list.json", json.dumps(rows)),
+            ("object.json", json.dumps({"rows": rows})),
+        ):
+            path = self.scratch / name
+            path.write_text(text, encoding="utf-8")
+            loaded = gsm8k.load_rows(str(path))
+            self.assertEqual(loaded.rows, rows, name)
+            self.assertEqual(loaded.label, "w25" if name == "report.json" else name)
+        self.assertEqual(gsm8k.load_rows(str(self.write("one.jsonl", rows[0]))).rows, rows[:1])
+
+    def test_only_a_line_feed_ends_a_row(self):
+        # JSON lets these stand inside a string, and prod-bench and this tool write them as they are.
+        rows = [{**row, "content": "a\u2028b\u2029c\u0085d"} for row in rows_of(True, False)]
+        path = self.scratch / "rows.jsonl"
+        path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\r\n" for row in rows), encoding="utf-8")
+        self.assertEqual(gsm8k.load_rows(str(path)).rows, rows)
+
+    def test_files_that_are_no_results_are_refused(self):
+        for expected, rows in (
+            ("no per-item GSM8K results", []),
+            ("no per-item GSM8K results", [{"results": {"cases": []}}]),
+            ("without an integer `idx`", [{"idx": True, "correct": True}, {"idx": 1, "correct": True}]),
+            ("a true or false `correct`", [{"idx": 0}, {"idx": 1}]),
+            ("occurs twice", rows_of(True) * 2),
+        ):
+            with self.subTest(expected), self.assertRaisesRegex(kit.UsageError, expected):
+                gsm8k.load_rows(str(self.write("rows.jsonl", *rows)))
+        with self.assertRaisesRegex(kit.UsageError, "No such file"):
+            gsm8k.load_rows(str(self.scratch / "missing"))
+
+    def test_the_verdict_is_g_q1s_and_nothing_passes_off_its_protocol(self):
+        config = {"concurrency": 8, "max_tokens": 1024, "extra_body": {}}
+        base = rows_of(*[True] * 289, *[False] * 11)
+
+        def verdict(run: list[dict], baseline: list[dict] | None = base, server: str = "vllm", **changed):
+            paired = None if baseline is None else {**gsm8k.pair(baseline, run), "control_server": server}
+            return gsm8k.judge(gsm8k.summarize(run, 1.0), {**config, **changed}, paired)
+
+        good = rows_of(*[True] * 285, *[False] * 15)
+        self.assertEqual((verdict(good).id, verdict(good).verdict), ("G-Q1@c8", kit.PASS))
+        self.assertEqual(verdict(good, concurrency=1).id, "G-Q1")
+        self.assertEqual(verdict(good, extra_body={"x_mtp_k": 2}).verdict, kit.PASS)
+        for expected, reason, gate in (
+            (kit.FAIL, "284 is below 285", verdict(rows_of(*[True] * 284, *[False] * 16))),
+            (kit.FAIL, "284 is below 285", verdict(rows_of(*[True] * 284, *[False] * 16), None)),
+            (kit.FAIL, "p is below 0.05: the baseline is better", verdict(good, rows_of(*[True] * 300))),
+            (kit.FAIL, "p is below 0.05: this run is better", verdict(rows_of(*[True] * 300))),
+            (kit.FAIL, "1 requests failed", verdict(rows_of(*[True] * 299, None))),
+            (kit.FAIL, "2 requests failed", verdict(rows_of(True, None, None), None)),
+            (kit.UNJUDGED, "no --baseline", verdict(good, None)),
+            (kit.UNJUDGED, "299 questions, not 300", verdict(good[:299], base[:299])),
+            (kit.UNJUDGED, "max_tokens 512", verdict(good, max_tokens=512)),
+            (kit.UNJUDGED, "--extra-body set top_p", verdict(good, extra_body={"top_p": 0.9, "x_mtp_k": 2})),
+            (kit.UNJUDGED, "do not say how they were measured", verdict(good, concurrency=None)),
+            (kit.UNJUDGED, "other questions", verdict(good, [*base, *rows_of(True, first=300)])),
+            (kit.UNJUDGED, "measure it again", verdict(good, rows_of(None, *[True] * 299))),
+            (kit.UNJUDGED, "is a sparkplug run", verdict(good, server="sparkplug")),
+        ):
+            with self.subTest(reason):
+                self.assertEqual(gate.verdict, expected, gate)
+                self.assertIn(reason, gate.reason)
+
+
+class Gsm8kRunTest(HarnessTest):
+    def questions(self, count: int) -> list[dict]:
+        return [
+            {"idx": i, "question": f"Ada has {i} and {2 * i} more. How many?", "gold": str(3 * i)} for i in range(count)
+        ]
+
+    def run_gsm8k(self, server: MockServer, items: list[dict], *args) -> int:
+        return self.run_tool(
+            gsm8k, "--url", server.url, "--dataset", self.write("test.jsonl", *items), "--limit", len(items),
+            "--out-dir", self.scratch / "out", *args,
+        )
+
+    def test_eight_at_a_time_and_paired_with_the_baseline(self):
+        items = self.questions(300)
+        base = [{**row, "gold": item["gold"]} for item, row in zip(items, rows_of(*[True] * 295, *[False] * 5))]
+        with MockServer(gather=8) as server:
+            baseline = self.write("base.jsonl", *base)
+            code = self.run_gsm8k(server, items, "--baseline", baseline, "--extra-body", '{"x_mtp_k": 2}', "--gate")
+            self.assertEqual(server.peak, 8, "eight at once, and never more")
+            sent = {body["messages"][0]["content"]: body for body in server.seen}
+        self.assertEqual(code, kit.OK, self.err)
+        self.assertEqual(len(sent), 300)
+        text = gsm8k.prompt(items[7]["question"])
+        self.assertEqual(sent[text], {
+            "model": "mock", "messages": [{"role": "user", "content": text}], "temperature": 0.0, "max_tokens": 1024,
+            "x_mtp_k": 2,
+        })
+        report = self.report("gsm8k")
+        self.assertEqual((report["gates"][0]["id"], report["gates"][0]["verdict"]), ("G-Q1@c8", kit.PASS))
+        self.assertEqual(report["results"]["summary"]["correct"], 300)
+        self.assertEqual(report["results"]["paired"]["gained"], list(range(295, 300)))
+        self.assertEqual([row["idx"] for row in report["results"]["rows"]], list(range(300)))
+        self.assertGreater(report["results"]["run"]["mean_batch"], 1)
+        self.assertIn("exact McNemar p = 0.0625", self.out)
+        with (self.scratch / "out/gsm8k.jsonl").open(encoding="utf-8") as file:
+            lines = [json.loads(line) for line in file]
+        self.assertEqual({tuple(line) for line in lines}, {gsm8k.ROW_KEYS}, "the baseline harness's keys, in its order")
+        row = next(line for line in lines if line["idx"] == 7)
+        read = (row["pred"], row["correct"], row["method"], row["finish_reason"])
+        self.assertEqual(read, ("21", True, "hash", "stop"))
+        self.assertGreater(row["reasoning_len"], 0)
+        # The rows alone pair again without a server, but do not say how they were measured.
+        saved, base_file = self.scratch / "out/gsm8k.jsonl", self.scratch / "base.jsonl"
+        self.assertEqual(self.run_tool(gsm8k, "--candidate", saved, "--baseline", base_file, "--gate"), kit.NOT_JUDGED)
+        report_file = self.scratch / "out/gsm8k.json"
+        self.assertEqual(self.run_tool(gsm8k, "--candidate", report_file, "--baseline", base_file, "--gate"), kit.OK)
+        self.assertIn("exact McNemar p = 0.0625", self.out)
+
+    def test_a_wrong_answer_and_a_missing_one(self):
+        with MockServer(answers={"Ada has 2 and": "I cannot say.", "Ada has 3 and": "#### 8"}) as server:
+            code = self.run_gsm8k(server, self.questions(4))
+        self.assertEqual(code, kit.OK, "four questions are not the gate's 300, so nothing failed")
+        summary = self.report("gsm8k")["results"]["summary"]
+        self.assertEqual((summary["correct"], summary["no_extract_count"], summary["errors"]), (2, 1, 0))
+        self.assertIn("4 questions, not 300", self.out)
+
+    def test_a_full_queue_is_waited_for(self):
+        with MockServer(refuse=5) as server, mock.patch.object(time, "sleep", wraps=time.sleep) as sleep:
+            code = self.run_gsm8k(server, self.questions(6))
+        self.assertEqual(sleep.call_args_list.count(mock.call(0.01)), 5, "as long as Retry-After says")
+        results = self.report("gsm8k")["results"]
+        self.assertEqual((code, results["run"]["refusals_429"]), (kit.OK, 5))
+        self.assertEqual((results["summary"]["correct"], results["summary"]["errors"]), (6, 0))
+        for headers, seconds in (({}, 1), ({"retry-after": "3"}, 3), ({"retry-after": "3600"}, 30),
+                                 ({"retry-after": "-1"}, 0), ({"retry-after": "Tue, 22 Dec 2026 07:28:00 GMT"}, 1)):
+            self.assertEqual(gsm8k.retry_after(kit.Reply(429, headers, b"", 0.0)), seconds)
+
+    def test_failed_requests_are_rows_too(self):
+        items = [gsm8k.Item(i, "Ada has 1 and 2 more.", "3") for i in range(2)]
+        target = kit.Target(kit.Client("http://127.0.0.1:9", timeout=5), {"id": "m"})
+        with mock.patch.object(kit, "log"):
+            rows, _ = gsm8k.run(target, items, 2, 16)
+        self.assertEqual([(row["idx"], row["correct"], row["finish_reason"]) for row in rows],
+                         [(0, False, "error"), (1, False, "error")])
+        self.assertIn("127.0.0.1:9", rows[0]["error"])
+        self.assertEqual(gsm8k.summarize(rows, 1.0)["errors"], 2)
+        for body in (b"[]", b'{"choices": []}', b'{"choices": [{"message": null}]}',
+                     b'{"choices": [{"message": {"content": ["3"]}}]}'):
+            reply = kit.Reply(200, {}, body, 0.1)
+            with mock.patch.object(kit.Client, "post", return_value=reply):
+                self.assertIn("not a chat completion", gsm8k.ask(target, items[0], 16)[0]["error"], body)
+
+    def test_datasets(self):
+        upstream = {"question": "b?", "answer": "x <<1+1=2>>\n#### 1,002"}
+        path = self.write("test.jsonl", {"idx": 4, "question": "a?", "gold": 3}, upstream)
+        self.assertEqual(gsm8k.load_dataset(str(path), 2), [gsm8k.Item(4, "a?", "3"), gsm8k.Item(1, "b?", "1002")])
+        self.assertEqual(len(gsm8k.load_dataset(str(path), 1)), 1)
+        for expected, rows in (
+            ("has 1 questions, not the 2 asked for", [upstream]),
+            (":1: no `question`", [{"gold": "1"}]),
+            ("'many' is not a number", [{"question": "c?", "gold": "many"}]),
+            ("occurs twice", [{**upstream, "idx": 1}] * 2),
+        ):
+            with self.subTest(expected), self.assertRaisesRegex(kit.UsageError, expected):
+                gsm8k.load_dataset(str(self.write("bad.jsonl", *rows)), 2)
+
+    def test_another_test_set_is_refused_before_the_first_request(self):
+        base = self.write("base.jsonl", *rows_of(True, True, True, gold="77"))
+        with MockServer() as server:
+            code = self.run_gsm8k(server, self.questions(3), "--baseline", base)
+            self.assertEqual((code, server.seen), (kit.USAGE, []))
+        self.assertIn("two test sets", self.err)
 
 
 # --- Conformance --------------------------------------------------------------------------------
