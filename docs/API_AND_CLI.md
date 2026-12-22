@@ -82,7 +82,6 @@ The binary answers each of these flags with a usage error, exit code 2.
 | `--head-margin F`, `--head-cap N` | `serve`, `run`, `bench` | margin and candidate cap of the Q2 screen | fixed at 10.0 and 512 |
 | `--allow-eager` | `serve` | starting although the default step graph cannot be captured | not needed: starting does not depend on a capture, and a shape that cannot be captured runs kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3) |
 | `--engine-cpu N` | `serve` | pinning the engine thread to a CPU | the thread is not pinned |
-| `--otlp-endpoint ADDR` | `serve` | spans as OTLP/gRPC traces | `--trace-out` writes the spans to a file |
 | `--profile-kernels` | `serve` | µs per kernel family and layer, from CUDA events | `bench --suite kernels`, or `SPARKPLUG_KERNEL_TRACE=1` on any command (§4) |
 | `--show-reasoning` | `run` | the reasoning, dimmed, before the answer | the text is printed as it is generated, reasoning included; a chat (`-i`) prints the reasoning to stderr, dimmed |
 
@@ -149,6 +148,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--shutdown-grace SECS` | `30` | drain deadline, also for what `--ssd-cache` has not written yet |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
+| `--otlp-endpoint ADDR` | none | send a trace of each request to the OpenTelemetry collector at `HOST[:PORT]` or `http://HOST[:PORT][/BASE]`: OTLP over HTTP with JSON, port 4318, `POST /v1/traces`. No TLS: run a collector on the same machine and let that one use it. A collector that is slow or gone does not slow serving. Not with `--no-telemetry` |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
@@ -390,7 +390,9 @@ sparkplug convert --base nemochonk-nano.splug \
 ## 6. HTTP contract
 
 Base URL `http://<host>:<port>`. JSON bodies are UTF-8. If `--api-key` is set every endpoint except
-`/healthz`, `/health` and `/metrics` requires `Authorization: Bearer <key>`.
+`/healthz`, `/health` and `/metrics` requires `Authorization: Bearer <key>`. A W3C `traceparent` header
+makes the request part of the caller's trace: `--otlp-endpoint` exports its spans there, and the request log
+(`trace_id`) and the flight record name it. A malformed header counts as none, and so do two.
 
 The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), which a test holds against the server, and
 [SDK.md](SDK.md) shows how to use the server from Python.
@@ -747,7 +749,10 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `requests_by_mode_total` | counter | `mode` (`lossless_k0`, `speculative`, `lossy`) | |
 | `runtime_profile` | gauge (0/1) | `runtime_profile` (`moe`, `dense`), `requested` (`auto`, `moe`, `dense`) | one series per profile, 1 on the one the engine runs ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)); reported with telemetry off too |
 | `telemetry_enabled` | gauge (0/1) | | |
-| `telemetry_spans_total`, `telemetry_records_dropped_total` | counter | | flight-recorder ring health |
+| `telemetry_spans_total` | counter | | spans written to the ring |
+| `telemetry_records_dropped_total` | counter | | finished requests that the flight recorder or the trace exporter did not take in time |
+| `trace_export_spans_total` | counter | `result` (`accepted`, `rejected`, `dropped`) | spans of `--otlp-endpoint`: taken by the collector, refused by it, never delivered |
+| `trace_export_failures_total` | counter | | attempts to reach the collector that failed |
 | `http_connections_total`, `http_connections_nodelay_total` | counter | | accepted sockets; those with `TCP_NODELAY` |
 | `prompt_tokens_total` | counter | | |
 | `prompt_tokens_cached_total` | counter | | |
@@ -760,8 +765,10 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `decode_step_seconds`, `batch_step_seconds` | histogram | | one slot's decode step; the decode steps of one tick over all decoding slots, without the tick's prefill pass |
 | `decode_tokens_per_second` | gauge | | last finished request, decode only |
 | `prefill_tokens_per_second` | gauge | | last finished request |
-| `mtp_drafted_total` | counter | `position` (`0`, `1`) | |
-| `mtp_accepted_total` | counter | `position` (`0`, `1`) | |
+| `decode_step_by_shape_seconds` | histogram | `streams`, `k`, `source` (`none`, `mtp`, `lookup`, `forced`) | `decode_step_seconds` by the decoding slots of the tick, the drafts in the window and who proposed them; shapes that ran |
+| `draft_tokens_total`, `draft_tokens_accepted_total` | counter | `streams`, `k`, `source`, `position` (`0` … `6`) | drafts verified, and those accepted, from any source |
+| `mtp_drafted_total` | counter | `position` (`0` … `6`) | drafts of the MTP drafter verified |
+| `mtp_accepted_total` | counter | `position` (`0` … `6`) | those accepted |
 | `mean_accepted_tokens` | gauge | | `mean_a`: tokens committed per decode step (1 at K = 0) |
 | `router_routes_total`, `router_rows_total` | counter | | mean active k = routes ÷ rows |
 | `head_steps_total` | counter | `mode` (`screen`, `full`) | |
@@ -781,9 +788,10 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `tool_call_invalid_json_total` | counter | | |
 | `device_errors_total` | counter | | |
 
-Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `batch_step`,
-`sse_event_gap`): 0.00005 s, then 100 µs resolution to 0.001 s, 500 µs to 0.015 s, then coarser up to
-1 s — sub-millisecond, because a decode step is ≈ 10–25 ms and a regression of 0.5 ms must be visible.
+Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `decode_step_by_shape`, `batch_step`,
+`sse_event_gap`): 0.00005 s, then 100 µs apart to 0.001 s, 500 µs to 0.015 s, 1 ms to 0.04 s, 2 ms to 0.1 s,
+10 ms to 0.15 s and coarser up to 1 s. From 5 to 150 ms no bucket is wider than a tenth of its lower bound: a
+step takes ≈ 18 ms with one stream and ≈ 44 ms with eight, and one 10 % slower must be counted in another bucket.
 **Latency-class** (`ttft`, `queue_wait`, `restore`, `prefill_chunk`, `prefill`): 100 µs to 60 s, with 0.234 and 0.369 s as
 explicit bounds (the Spark A Track 1 repeat-TTFT figures). Exact bounds are in
 `sparkplug-core::telemetry::hist`; p50/p95/p99 reported by `bench` and `run --stats` are exact
@@ -791,7 +799,8 @@ nearest-rank quantiles of the recorded samples, not bucket interpolations.
 
 The acceptance rate (`mtp_accepted_total ÷ mtp_drafted_total`), the mean active k and the cached-token
 ratio are the three numbers the study had to dig out of the baseline's counters to explain its
-throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
+throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class. A Grafana dashboard and alert rules
+for these series are in [deploy/observability](../deploy/observability/README.md).
 
 ### 6.9 Errors
 

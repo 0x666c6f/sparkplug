@@ -519,9 +519,9 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 27c. Telemetry is on by default from M0: µs span records in a lock-free ring off the hot path, exact
     per-request records (queue wait, restore, cache outcome, prefill chunks, TTFT, ITL/TPOT quantiles,
     MTP per position, `mean_a`), sub-millisecond histograms, Prometheus `/metrics`, a JSONL flight
-    recorder (`--trace-out`), OTLP export (M1), NVTX and `--profile-kernels` (M1–M3). Every number
+    recorder (`--trace-out`), OTLP traces (`--otlp-endpoint`), NVTX and `--profile-kernels` (M1–M3). Every number
     carries a mode tag — `lossless_k0`, `speculative`, `lossy` ([ADR-007](ADRs/ADR-007-telemetry.md)).
-    OTLP, NVTX and `--profile-kernels` are not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
+    NVTX and `--profile-kernels` are not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
 
 **Surface**
 

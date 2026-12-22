@@ -163,6 +163,10 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 target/release/prod-bench needle --url http://127.0.0.1:8000 --gate   # three 32K prompts, gate G-A2
 ```
 
+To watch it, [deploy/observability](../deploy/observability/README.md) has a Prometheus scrape job, alert
+rules and a Grafana dashboard. `SPARKPLUG_OTLP_ENDPOINT` sends a trace of each request to an OpenTelemetry
+collector.
+
 ## 6. Lifecycle
 
 | event | what happens |

@@ -156,7 +156,7 @@ thresholds; cold prefill meets its gate.
 | 22 | GPU instrumentation: NVTX ranges compiled into every launcher (per kernel family and layer; zero overhead with no profiler attached); `--profile-kernels`: CUDA-event µs breakdown per family K01–K14 and per layer, reported by `run --stats`, `bench` and `--trace-out` | bench | M |
 | 23 | 16 MiB pinned host staging buffer (`SPK_MEM_STAGING`, `SpkStagingView`): per-step token records for the streamer, host-sampler logits | S2 | L |
 | 24 | Batched decode kernels: every per-row access through `slot_of_row[]` / `SpkBatchView.slot_ids[]`, eager runs at B = 1…16; KP tests at B = 1, 2, 4, 8 | KP-03, KP-09, KP-12, KP-14 | M |
-| 25 | OTLP exporter (`--otlp-endpoint`, default `127.0.0.1:4317`): the telemetry spans as OTLP/gRPC traces | — | L |
+| 25 | OTLP exporter (`--otlp-endpoint HOST:PORT`, crate `sparkplug-otlp`): a trace of each request over HTTP with JSON, part of the caller's trace if it sends a `traceparent` | — | L |
 
 **Exit gates.**
 

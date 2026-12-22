@@ -111,9 +111,9 @@ place and orders the work so that each unknown is measured as early as possible.
   → [ADR-003](docs/ADRs/ADR-003-strict-c1-v1-fifo.md) (revised)
 - **Telemetry on by default, from M0.** µs span records in a lock-free ring off the hot path, exact
   per-request records (TTFT by cache outcome, ITL/TPOT p50/p95/p99, MTP acceptance by position,
-  `mean_a`), sub-millisecond Prometheus histograms, a JSONL flight recorder (`--trace-out`), and a mode
-  tag (`lossless_k0` / `speculative` / `lossy`) on every number.
-  → [ADR-007](docs/ADRs/ADR-007-telemetry.md)
+  `mean_a`), sub-millisecond Prometheus histograms, a JSONL flight recorder (`--trace-out`), OpenTelemetry
+  traces (`--otlp-endpoint`), and a mode tag (`lossless_k0` / `speculative` / `lossy`) on every number.
+  → [ADR-007](docs/ADRs/ADR-007-telemetry.md), [Grafana dashboard and alerts](deploy/observability/README.md)
 
 ## Architecture
 
