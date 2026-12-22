@@ -162,10 +162,17 @@ curl http://127.0.0.1:8000/v1/chat/completions \
        "messages":[{"role":"user","content":"Why is single-stream decoding bandwidth-bound?"}]}'
 ```
 
-Generate in the terminal:
+Generate in the terminal, or chat there (`-i`):
 
 ```
 sparkplug run nemochonk-nano.splug -p "Explain the bandwidth roofline in two sentences." --stats
+sparkplug run nemochonk-nano.splug -i
+```
+
+Before a first start, ask what would stop the server on this machine, or slow it down:
+
+```
+sparkplug doctor nemochonk-nano.splug
 ```
 
 Measure the gates, or the baseline with the same protocol:
@@ -229,7 +236,7 @@ target/release/prod-bench suite --url http://127.0.0.1:8000 --gsm8k-dataset <tes
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crates, traits, the C interface, memory plan, state machines, prefix cache, the decode step |
 | [docs/WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md) | The `.splug` format byte by byte, tensor formats, zero-copy loading, the converter, the exact byte budget |
 | [docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md) | The 14 kernel families, the step as a kernel program, streamed bytes, parity tolerances |
-| [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | `serve`, `run`, `bench`, `convert`; the HTTP contract; prompt rendering; metrics; errors |
+| [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | `serve`, `run`, `bench`, `convert`, `doctor`; the HTTP contract; prompt rendering; metrics; errors |
 | [docs/SDK.md](docs/SDK.md) | Using the server from Python: the client in `sdk/python`, its examples, what differs from OpenAI's API |
 | [docs/OPS_DEPLOY.md](docs/OPS_DEPLOY.md) | `sparkplug serve` as a systemd service on a DGX Spark; operating it; benchmarking it against the baseline with prod-bench |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | The project's vocabulary |

@@ -4,7 +4,7 @@ Status: specification, implementation-ready. Date: 2026-12-20.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Engine behaviour behind these surfaces:
 [ARCHITECTURE.md](ARCHITECTURE.md). Source tags: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 
-One binary, `sparkplug`, with four subcommands: `serve`, `run`, `bench`, `convert`. No web UI.
+One binary, `sparkplug`, with five subcommands: `serve`, `run`, `bench`, `convert`, `doctor`. No web UI.
 
 ---
 
@@ -12,8 +12,7 @@ One binary, `sparkplug`, with four subcommands: `serve`, `run`, `bench`, `conver
 
 ### 1.1 Configuration precedence
 
-`command-line flag` > `environment variable` > built-in default. A TOML file (`--config FILE`) is
-specified to come between the last two. It is not built (§1.4).
+`command-line flag` > `environment variable` > `--config FILE` (TOML) > built-in default.
 
 Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG` and the TOML key
 `some_flag` (under a table named after the subcommand, e.g. `[serve]`). Boolean variables accept
@@ -21,11 +20,31 @@ Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG`
 the command line a boolean flag takes no value. Sizes accept a plain byte count or the suffixes `KiB`,
 `MiB`, `GiB`.
 
+A key of the file is a flag that nobody has to type, and takes the values that the flag takes:
+
+```toml
+log_level = "warn"                                  # a global flag: above the tables, or in one of them
+
+[serve]
+artifact = "/models/nemochonk-nano.splug"           # the positional argument
+served_model_name = ["spark", "nemochonk-nano"]     # a flag that can be repeated
+checkpoint_budget = "4GiB"
+warmup = true
+```
+
+- Every command but `doctor` has a table; `doctor` reads `[serve]`.
+- The file is TOML without dates, tables in tables and strings over several lines.
+- The whole file is checked, whichever command runs. An unknown key or a value that the flag does not take
+  is a usage error that names the line (exit 2). A file that cannot be read is exit 6.
+- A key is ignored when its flag, or one that excludes it, is typed or set by a variable. The first line of
+  the log names the keys that count and those that a variable overrides.
+- The servers that `bench` starts do not read the file: the report lists all the flags they ran with.
+
 ### 1.2 Global flags
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--config FILE` | none | TOML configuration file; not built, refused with exit 2 (§1.4) |
+| `--config FILE` | none (`SPARKPLUG_CONFIG`) | TOML configuration file (§1.1) |
 | `--log-level error\|warn\|info\|debug\|trace` | `info` | |
 | `--log-format text\|json` | `text` | logs go to stderr; stdout is reserved for results |
 | `--color auto\|always\|never` | `auto` | |
@@ -60,14 +79,12 @@ The binary answers each of these flags with a usage error, exit code 2.
 
 | Flag | Command | Meant for | Today |
 |---|---|---|---|
-| `--config FILE` | all | a TOML configuration file | flags and `SPARKPLUG_*` variables |
 | `--head-margin F`, `--head-cap N` | `serve`, `run`, `bench` | margin and candidate cap of the Q2 screen | fixed at 10.0 and 512 |
 | `--allow-eager` | `serve` | starting although the default step graph cannot be captured | not needed: starting does not depend on a capture, and a shape that cannot be captured runs kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3) |
 | `--engine-cpu N` | `serve` | pinning the engine thread to a CPU | the thread is not pinned |
 | `--otlp-endpoint ADDR` | `serve` | spans as OTLP/gRPC traces | `--trace-out` writes the spans to a file |
 | `--profile-kernels` | `serve` | µs per kernel family and layer, from CUDA events | `bench --suite kernels`, or `SPARKPLUG_KERNEL_TRACE=1` on any command (§4) |
-| `-i`, `--interactive` | `run` | a multi-turn chat that reuses its slot | one prompt per call |
-| `--show-reasoning` | `run` | the reasoning, dimmed, before the answer | the text is printed as it is generated, reasoning included |
+| `--show-reasoning` | `run` | the reasoning, dimmed, before the answer | the text is printed as it is generated, reasoning included; a chat (`-i`) prints the reasoning to stderr, dimmed |
 
 ---
 
@@ -118,7 +135,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--router-unpruned-blocks LIST` | `27` | blocks exempt from pruning (the baseline's effective setting `[STUDY §3.6]`) |
 | `--no-router-pruning` | off | keep all 10 routes everywhere |
 | `--head-audit N` | `0` | re-score every N-th screened step with the full head and record disagreements; as built, a disagreeing step is also finished from the full head ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.7) |
-| `--no-head-screen` | off | always use the full INT4-g32 head |
+| `--no-head-screen` | off | always use the full INT4-g32 head, for the drafts too. `--no-draft-screen` does it for the drafts alone |
 | `--no-draft-screen` | off | the drafter reads its whole head instead of its Q2 screen (lever L1); the drafts may differ, the emitted tokens do not |
 | `--no-dual-stream` | off | run a step's routed experts on the mixer's stream instead of a second one ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3); the tokens are the same either way |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
@@ -152,6 +169,32 @@ Example:
 sparkplug serve /models/nemochonk-nano.splug --port 18001 --served-model-name spark nemochonk-nano
 ```
 
+### 2.1 `sparkplug doctor`
+
+```
+sparkplug doctor [ARTIFACT.splug] [--json] [flags of serve]
+```
+
+Says what would stop `serve` with these flags on this machine, or slow it down, without starting it. It
+loads no weights and needs no GPU.
+
+| Check | Looks at |
+|---|---|
+| `driver` | the NVIDIA driver, its device nodes, and that CUDA starts |
+| `artifact` | the header and the tables; the payload with `--verify-payload` |
+| `page_cache` | how much of the weights is cached, and in 2 MiB folios. Only the owner of the file and root can see it |
+| `huge_pages` | the transparent huge page mode |
+| `memlock` | `RLIMIT_MEMLOCK` against what `--mlock` has to lock |
+| `memory` | the available memory against weights, slots, checkpoints and scratch |
+| `ssd_cache` | with `--ssd-cache` only: whether that directory can be used. It does not see that another server has the cache open |
+| `trace_out` | with `--trace-out` only: whether that file can be written |
+| `port` | `--host` and `--port` |
+
+A check is `ok`, `warn`, `fail` or `skipped`; what cannot be known without the artifact is skipped when none
+is named. A finding comes with one line of advice. The exit code is that of the first check that fails, which
+is the one `serve` would end with, and 0 when none does. `--json` prints one object: `ok`, `exit_code`,
+`version`, `git_sha`, and `checks`, each with `check`, `status`, `detail`, `advice` and `data`.
+
 ---
 
 ## 3. `sparkplug run`
@@ -160,8 +203,8 @@ sparkplug serve /models/nemochonk-nano.splug --port 18001 --served-model-name sp
 sparkplug run <ARTIFACT.splug> [-p TEXT | --prompt-file FILE | (stdin)] [flags]
 ```
 
-One-shot generation in the terminal, through the same engine and the same chat template as the server.
-`--interactive` and `--show-reasoning` are not built (§1.4).
+One-shot or interactive generation in the terminal, through the same engine and the same chat template
+as the server. `--show-reasoning` is not built (§1.4).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -169,7 +212,8 @@ One-shot generation in the terminal, through the same engine and the same chat t
 | `--prompt-file FILE` | | read the user message from a file |
 | `--system TEXT` | none | system prompt |
 | `--raw` | off | no chat template: the token a text starts with (`<s>`; `<\|begin_of_text\|>` for Muse-Glimmer, `<\|endoftext\|>` for Qwen4), then the tokenised text |
-| `--max-tokens N` | `512` | |
+| `-i`, `--interactive` | off | multi-turn chat; each turn reuses the slot through the prefix cache (below). Not with `--raw` or `--json` |
+| `--max-tokens N` | `512`; with `-i` what the context leaves | the most tokens of an answer |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed` | server defaults; seed random | sampling |
 | `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
 | `--reasoning-effort none\|low\|high\|max` | `high` | |
@@ -180,7 +224,16 @@ One-shot generation in the terminal, through the same engine and the same chat t
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
-Output text goes to stdout as it is generated. Exit code 0 on a normal stop or length stop.
+Output text goes to stdout as it is generated, reasoning included. Exit code 0 on a normal stop or length stop.
+
+**The chat (`-i`).** Every line of stdin is a message; `-p` or `--prompt-file` gives the first one. `"""` opens
+and closes a message of several lines. `/reset` begins a new conversation, `/help` lists the commands, `/exit`
+or the end of the input leaves. The answers go to stdout. The reasoning goes to stderr (dimmed, by `--color`),
+as do hints and the `--stats` line of each answer. The conversation is kept as token ids, reasoning included,
+so the prefix cache resumes it at most 63 tokens before its end. Answer n (from 0) draws with `--seed` + n.
+At a terminal Ctrl-C stops the answer, and what there is of it stays in the conversation; a second one at the
+prompt leaves. With messages from a file or a pipe Ctrl-C ends the program. When the context is full, a chat at
+a terminal says so and goes on; one that reads a file or a pipe ends with exit 2.
 
 ```
 sparkplug run nemochonk-nano.splug -p "Explain the bandwidth roofline in two sentences." --stats

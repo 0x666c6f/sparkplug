@@ -407,7 +407,7 @@ pool (slots). Text handling sits above the engine; CUDA sits below one small C h
 | `sparkplug-cuda` | the build of the 14 `.cu` files, the FFI, the CUDA backend, device state memory |
 | `sparkplug-models` | architecture adapters: `NemoChonkNano`, `TinyFixture` |
 | `sparkplug-server` | OpenAI schema, chat template, reasoning and tool-call parsers, SSE, metrics |
-| `sparkplug-cli` | the `sparkplug` binary: `serve`, `run`, `bench`, `convert` |
+| `sparkplug-cli` | the `sparkplug` binary: `serve`, `run`, `bench`, `convert`, `doctor` |
 
 ### 6.2 The three seams tests are written at
 
