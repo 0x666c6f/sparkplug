@@ -4,6 +4,8 @@
 //! Because the bytes of a record follow from its key alone, a test can tell whether anything the
 //! store returns — after any crash, in any order — is exactly right, without remembering what it
 //! wrote.
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::key::chain;
@@ -47,6 +49,40 @@ impl Rng {
     pub fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
         &of[self.below(of.len() as u64) as usize]
     }
+}
+
+/// Replays the random histories `0..count` on up to four threads and panics with the first one that
+/// fails. A history is a function of its seed: `SPARKPLUG_SSD_SEED=n` replays that one alone, and
+/// `SPARKPLUG_SSD_HISTORIES=n` changes how many there are. Returns how many were replayed.
+pub fn replay_histories(count: u64, replay: impl Fn(u64) -> Result<(), String> + Sync) -> u64 {
+    let var = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap_or_else(|_| panic!("{name}={v} is not a number")));
+    if let Some(seed) = var("SPARKPLUG_SSD_SEED") {
+        replay(seed).unwrap_or_else(|e| panic!("{e}"));
+        return 1;
+    }
+    let count = var("SPARKPLUG_SSD_HISTORIES").unwrap_or(count);
+    let next = AtomicU64::new(0);
+    let failures: Mutex<Vec<(u64, String)>> = Mutex::new(vec![]);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= count {
+                    break;
+                }
+                if let Err(e) = replay(seed) {
+                    failures.lock().unwrap().push((seed, e));
+                }
+            });
+        }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort();
+    if let Some((_, first)) = failures.first() {
+        panic!("{} of {count} histories failed; the first:\n{first}", failures.len());
+    }
+    count
 }
 
 /// Fills `out` with bytes that depend on `key` and `salt` and on nothing else.

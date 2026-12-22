@@ -38,7 +38,7 @@ use std::time::Duration;
 use sparkplug_ssd_cache::format::{segment_file_name, RECORD_HEADER_BYTES};
 use sparkplug_ssd_cache::key::chain;
 use sparkplug_ssd_cache::sim::{CrashImage, DirOps, Fault, OpKind, SimFs, Unsynced};
-use sparkplug_ssd_cache::testing::{audit_except, exact, fill_payload, prompt, restore, spill, Collected, Rng};
+use sparkplug_ssd_cache::testing::{audit_except, exact, fill_payload, prompt, replay_histories, restore, spill, Collected, Rng};
 use sparkplug_ssd_cache::vfs::Vfs;
 use sparkplug_ssd_cache::{
     Entry, IoMode, Key, Kind, Namespace, NamespaceBuilder, Observer, OpenReport, Restore, RestoreError, SsdCacheConfig, SsdCacheError, SsdPrefixCache,
@@ -823,33 +823,8 @@ fn replay(seed: u64, tally: &Tally) -> Checked {
 
 #[test]
 fn random_histories_lose_nothing_that_was_acknowledged() {
-    let var = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap_or_else(|_| panic!("{name}={v} is not a number")));
     let tally = Tally::default();
-    if let Some(seed) = var("SPARKPLUG_SSD_SEED") {
-        return replay(seed, &tally).unwrap_or_else(|e| panic!("{e}"));
-    }
-    let histories = var("SPARKPLUG_SSD_HISTORIES").unwrap_or(HISTORIES);
-    let next = AtomicU64::new(0);
-    let failures: Mutex<Vec<(u64, String)>> = Mutex::new(vec![]);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                let seed = next.fetch_add(1, Ordering::Relaxed);
-                if seed >= histories {
-                    break;
-                }
-                if let Err(e) = replay(seed, &tally) {
-                    failures.lock().unwrap().push((seed, e));
-                }
-            });
-        }
-    });
-    let mut failures = failures.into_inner().unwrap();
-    failures.sort();
-    if let Some((_, first)) = failures.first() {
-        panic!("{} of {histories} histories failed; the first:\n{first}", failures.len());
-    }
+    let histories = replay_histories(HISTORIES, |seed| replay(seed, &tally));
     // Enough of everything these histories are for.
     let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
     let t = &tally;
