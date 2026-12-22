@@ -23,6 +23,7 @@ pub enum State {
     Content,
     Reasoning,
     ToolName,
+    /// Text that is dropped: the id the model gave the call, or the arguments of a call without a name.
     ToolCallId,
     ToolArgs,
     End,
@@ -102,8 +103,7 @@ impl Parser {
             Start::Reasoning => p.state = State::Reasoning,
             Start::ToolName => p.state = State::ToolName,
             Start::ToolArgs { name } => {
-                p.name = name.clone();
-                p.announce(&mut first);
+                p.announce(name.clone(), &mut first);
                 p.state = State::ToolArgs;
             }
         }
@@ -145,20 +145,29 @@ impl Parser {
         self.state = to;
     }
 
-    /// The call whose name was read becomes call `calls`.
-    fn announce(&mut self, out: &mut Vec<Piece>) {
-        out.push(Piece::ToolCall { index: self.calls, id: self.ids.next_id(), name: std::mem::take(&mut self.name) });
+    /// The call named `name` becomes call `calls`.
+    fn announce(&mut self, name: String, out: &mut Vec<Piece>) {
+        out.push(Piece::ToolCall { index: self.calls, id: self.ids.next_id(), name });
         self.calls += 1;
     }
 
-    /// A call that ends without `[ARGS]` has no arguments: `{}`. A blank name is no call.
-    fn close_name(&mut self, out: &mut Vec<Piece>) {
-        if self.name.trim().is_empty() {
-            self.name.clear();
-            return;
+    /// The model is done with the name: announces the call and says so. Whitespace around a name is
+    /// not part of it, since no function can be declared under such a name; a blank one is no call.
+    fn name_read(&mut self, out: &mut Vec<Piece>) -> bool {
+        let name = std::mem::take(&mut self.name);
+        let name = name.trim();
+        if !name.is_empty() {
+            self.announce(name.to_owned(), out);
         }
-        self.announce(out);
-        out.push(Piece::ToolArgs { index: self.calls - 1, text: "{}".into() });
+        !name.is_empty()
+    }
+
+    /// The call being read ends without `[ARGS]`: it has no arguments, `{}`.
+    fn close_call(&mut self, out: &mut Vec<Piece>) {
+        self.switch(self.state, out);
+        if self.name_read(out) {
+            out.push(Piece::ToolArgs { index: self.calls - 1, text: "{}".into() });
+        }
     }
 
     /// Feeds one generated token.
@@ -169,21 +178,14 @@ impl Parser {
         let sp = self.sp;
         let is = |marker: Option<TokenId>| marker == Some(id);
         if id == sp.eos {
-            if self.state == State::ToolName {
-                self.switch(State::ToolName, out);
-                self.close_name(out);
-            }
-            self.switch(State::End, out);
+            self.finish(true, out);
             return Flow::Done;
         }
         if is(sp.tool_calls) {
-            match self.state {
-                State::ToolName => {
-                    self.switch(State::ToolName, out);
-                    self.close_name(out);
-                }
-                _ => self.switch(State::ToolName, out),
+            if matches!(self.state, State::ToolName | State::ToolCallId) {
+                self.close_call(out);
             }
+            self.switch(State::ToolName, out);
             if self.calls >= self.max_calls {
                 self.state = State::End;
                 return Flow::Done;
@@ -201,15 +203,15 @@ impl Parser {
             }
             State::ToolName if is(sp.args) => {
                 self.switch(State::ToolName, out);
-                self.announce(out);
-                self.state = State::ToolArgs;
+                self.state = if self.name_read(out) { State::ToolArgs } else { State::ToolCallId };
             }
             State::ToolName if is(sp.call_id) => self.switch(State::ToolCallId, out),
             State::ToolCallId if is(sp.args) => {
-                // The id's bytes are dropped with the state; the name was complete before it.
-                let _ = self.decoder.finish();
-                self.announce(out);
-                self.state = State::ToolArgs;
+                // The name was complete before the id. Without one the arguments are dropped as well.
+                self.switch(State::ToolCallId, out);
+                if self.name_read(out) {
+                    self.state = State::ToolArgs;
+                }
             }
             state => {
                 if state == State::Reasoning {
@@ -229,11 +231,8 @@ impl Parser {
         if self.state == State::End {
             return;
         }
-        if self.state == State::ToolName {
-            self.switch(State::ToolName, out);
-            if complete {
-                self.close_name(out);
-            }
+        if complete && matches!(self.state, State::ToolName | State::ToolCallId) {
+            self.close_call(out);
         }
         self.switch(State::End, out);
     }
@@ -469,9 +468,37 @@ mod tests {
         // The generation ended there by itself: a call.
         let p = parse_with(&tekken_like(), Start::Content, ANY, true, &["[TOOL_CALLS]", "now"]);
         assert_eq!(no_ids(&p.pieces), vec![call(0, "now"), args(0, "{}")]);
-        // A blank name is no call.
-        assert_eq!(parse(&["[TOOL_CALLS]", "</s>"]), vec![]);
-        assert_eq!(parse(&["[TOOL_CALLS]", " ", "[TOOL_CALLS]", "</s>"]), vec![]);
+        // A call that ends after the model's id for it has no arguments either.
+        assert_eq!(
+            no_ids(&parse(&["[TOOL_CALLS]", "f", "[CALL_ID]", "abc", "[TOOL_CALLS]", "g", "[CALL_ID]", "def", "</s>"])),
+            vec![call(0, "f"), args(0, "{}"), call(1, "g"), args(1, "{}")]
+        );
+    }
+
+    #[test]
+    fn a_name_comes_without_the_whitespace_around_it_and_a_blank_one_is_no_call() {
+        for end in [&["[ARGS]", "1", "</s>"][..], &["[CALL_ID]", "abc", "[ARGS]", "1", "</s>"]] {
+            for written in [" get_weather", "get_weather\n", " \t get_weather \u{a0}"] {
+                let pieces = parse(&[&["[TOOL_CALLS]", written], end].concat());
+                assert_eq!(no_ids(&pieces), vec![call(0, "get_weather"), args(0, "1")], "{written:?}");
+            }
+        }
+        assert_eq!(no_ids(&parse(&["[TOOL_CALLS]", " now ", "</s>"])), vec![call(0, "now"), args(0, "{}")]);
+        // Inside a name it is what the model wrote.
+        assert_eq!(no_ids(&parse(&["[TOOL_CALLS]", " get weather ", "</s>"])), vec![call(0, "get weather"), args(0, "{}")]);
+        for blank in ["", " ", "\n"] {
+            assert_eq!(parse(&["[TOOL_CALLS]", blank, "</s>"]), vec![], "{blank:?}");
+            assert_eq!(parse(&["[TOOL_CALLS]", blank, "[TOOL_CALLS]", blank, "</s>"]), vec![], "{blank:?}");
+            // Nobody can run a call without a name: its arguments go with it, the next call does not.
+            for id in [&[][..], &["[CALL_ID]", "abc"]] {
+                let script = [&["Hm", "[TOOL_CALLS]", blank], id, &["[ARGS]", "{}", "[ARGS]", "x", "[TOOL_CALLS]", "f", "[ARGS]", "1", "</s>"]].concat();
+                assert_eq!(no_ids(&parse(&script)), vec![content("Hm"), call(0, "f"), args(0, "1")], "{script:?}");
+            }
+        }
+        // A forced call is announced under the name the client declared, as it is.
+        let start = Start::ToolArgs { name: "f\n".into() };
+        let (_, first) = Parser::new(Specials::of(&tekken_like(), 2), tekken_like().decode_stream(), &start, ANY, 1);
+        assert_eq!(no_ids(&first), vec![call(0, "f\n")]);
     }
 
     #[test]

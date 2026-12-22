@@ -293,6 +293,13 @@ impl Rig {
         out
     }
 
+    /// The tokens of `text`, even where it spells a special token.
+    pub fn tok_text(&self, text: &str) -> Vec<TokenId> {
+        let mut out = vec![];
+        self.tok.encode(text, &mut out);
+        out
+    }
+
     /// The special token `name`.
     pub fn tok_id(&self, name: &str) -> TokenId {
         self.tok.special(name).unwrap_or_else(|| panic!("no special token {name}"))

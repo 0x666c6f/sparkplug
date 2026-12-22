@@ -120,8 +120,9 @@ impl Renderer {
         // have NemoChonk-Nano's, and one without them renders no settings at all.
         let has_settings = tokenizer.special("[MODEL_SETTINGS]").is_some() && tokenizer.special("[/MODEL_SETTINGS]").is_some();
         let settings = if has_settings { SettingsBuilder::nemochonk() } else { SettingsBuilder::none() };
-        // `reasoning_effort: "none"` is part of the API (§6.1): it leaves the effort out.
-        Renderer { dialect, template: MistralV15 { settings, effort_none: true }, bos, default_effort }
+        // `reasoning_effort: "none"` is part of the API (§6.1): it leaves the effort out. So are the
+        // server's own answers in the history.
+        Renderer { dialect, template: MistralV15 { settings, effort_none: true, own_answers: true }, bos, default_effort }
     }
 
     /// Lays `request` out and tokenises it. `effort` is the request's `reasoning_effort`; the

@@ -530,6 +530,54 @@ async fn a25_without_parallel_tool_calls_the_second_call_ends_the_generation() {
     assert!(rig.source.cancelled(0).await, "the engine's request was cancelled");
 }
 
+/// P2-6: a client that sends back what it got is never refused for it.
+#[tokio::test]
+async fn a44_the_servers_answers_are_accepted_as_history() {
+    let rig = scripted(server_config());
+    let history =
+        |answer: &Value, rest: &str| format!(r#"{{"model": "spark", {WEATHER}, "messages": [{{"role": "user", "content": "q"}}, {answer}, {rest}]}}"#);
+    let go_on = r#"{"role": "user", "content": "go on"}"#;
+    let prompt = |rig: &Rig| rig.show(&rig.source.last().prompt).replace(WEATHER_BLOCK, "");
+
+    // The budget ran out while the model was reasoning, and the client keeps the standard fields only.
+    rig.say(&[&["[THINK]", "Hm"]]);
+    let mut answer = message(&rig.complete(&body(r#""max_tokens": 9"#)).await).clone();
+    assert_eq!(answer, json!({"role": "assistant", "content": "", "reasoning": "Hm"}));
+    rig.complete(&history(&answer, go_on)).await;
+    assert_eq!(prompt(&rig), "<s>[INST]q[/INST][THINK]Hm[/THINK]</s>[INST]go on[/INST]");
+    answer.as_object_mut().unwrap().remove("reasoning");
+    for content in [json!(""), Value::Null, json!([]), json!([{"type": "text", "text": ""}])] {
+        answer["content"] = content;
+        rig.complete(&history(&answer, go_on)).await;
+        assert_eq!(prompt(&rig), "<s>[INST]q[/INST]</s>[INST]go on[/INST]", "an empty turn, not a missing one: {answer}");
+    }
+    // Clients that fill every field of the message in.
+    let filled = json!({"role": "assistant", "content": "", "refusal": null, "annotations": [], "audio": null, "function_call": null, "tool_calls": null});
+    rig.complete(&history(&filled, go_on)).await;
+    assert_eq!(prompt(&rig), "<s>[INST]q[/INST]</s>[INST]go on[/INST]");
+
+    // A name with whitespace around it is returned without, one no function can have as it is.
+    let deep = "[".repeat(300) + &"]".repeat(300);
+    for (written, name, arguments, rendered) in [
+        (" get_weather", "get_weather", r#"{"city":"Paris"}"#, r#"{"city": "Paris"}"#.to_owned()),
+        ("get weather\n", "get weather", "", "{}".to_owned()),
+        ("weather.get", "weather.get", r#"{"city": "Par"#, r#""{\"city\": \"Par""#.to_owned()),
+        ("get_weather", "get_weather", &deep, format!("\"{deep}\"")),
+    ] {
+        rig.say(&[&["[TOOL_CALLS]", written, "[ARGS]", arguments, "</s>"]]);
+        let answer = message(&rig.complete(&body(WEATHER)).await).clone();
+        let call = &answer["tool_calls"][0];
+        assert_eq!((call["function"]["name"].as_str(), call["function"]["arguments"].as_str()), (Some(name), Some(arguments)));
+        let result = json!({"role": "tool", "tool_call_id": call["id"], "name": name, "content": "22"});
+        rig.complete(&history(&answer, &result.to_string())).await;
+        assert_eq!(prompt(&rig), format!("<s>[INST]q[/INST][TOOL_CALLS]{name}[ARGS]{rendered}</s>[TOOL_RESULTS]22[/TOOL_RESULTS]"));
+    }
+
+    // What the server cannot have answered is refused as before.
+    let (status, v) = rig.post(&history(&json!({"role": "assistant", "content": null, "tool_calls": [{"id": "abcdefghi", "type": "function", "function": {"name": " ", "arguments": "{}"}}]}), go_on)).await;
+    assert_eq!((status, error_code(&v).as_str()), (StatusCode::BAD_REQUEST, "invalid_value"));
+}
+
 /// P2-7: `tool_choice: "none"` holds for what the client gets, not only for what the model is shown.
 #[tokio::test]
 async fn a43_where_no_tool_call_is_allowed_none_comes_back() {

@@ -440,6 +440,11 @@ tool        := [TOOL_RESULTS] T(content) [/TOOL_RESULTS]
 - A final assistant message with `"prefix": true` is rendered without `</s>` and with trailing spaces
   removed, and generation continues it.
 - A reasoning part inside a system message is rejected (400), as `mistral_common` does for v15.
+- What the server answered is accepted back as history, whatever the client kept of it, where
+  `mistral_common` would refuse it: an assistant message with neither content nor tool calls (an answer
+  cut while reasoning, sent back without its `reasoning`) is an empty turn, `</s>` alone; the function of
+  a call may have any name that is not blank; arguments nested deeper than 256 levels are rendered like
+  arguments that are not JSON, as one JSON string.
 
 **Arbiter.** The rules above are a transcription; the binding definition is a golden corpus of
 (request → token ids) pairs produced offline with `mistral_common` 2.0.0rc1 on the CPU, covering every
@@ -479,10 +484,12 @@ The parser consumes **token ids**, not text, so content that merely looks like a
 | `Content` | `delta.content` | `[THINK]` → `Reasoning`; `[TOOL_CALLS]` → `ToolName`; `</s>` → `End` |
 | `Reasoning` | `delta.reasoning` | `[/THINK]` → `Content`; `[TOOL_CALLS]` → `ToolName` (a tool call implicitly ends reasoning); `</s>` → `End` |
 | `ToolName` | the name of tool call *i* | `[ARGS]` → `ToolArgs`; `[CALL_ID]` → `ToolCallId` |
-| `ToolCallId` | discarded | `[ARGS]` → `ToolArgs` |
+| `ToolCallId` | discarded | `[ARGS]` → `ToolArgs`; `[TOOL_CALLS]` → `ToolName` for call *i+1*; `</s>` → `End` |
 | `ToolArgs` | `delta.tool_calls[i].function.arguments` | `[TOOL_CALLS]` → `ToolName` for call *i+1*; `</s>` → `End` |
 
 - Special tokens are never returned as text.
+- A function's name is returned without the whitespace around it. A call whose name is blank is no call,
+  and its arguments are dropped.
 - A tool call's first delta (index, `id`, `type`, `function.name`, empty `arguments`) is sent when
   `[ARGS]` arrives; argument text follows as it is generated.
 - Tool-call ids are 9 random alphanumeric characters, the format the baseline's Mistral parser produces

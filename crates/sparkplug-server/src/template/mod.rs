@@ -211,12 +211,18 @@ pub struct MistralV15 {
     /// in it). `mistral_common` has no such prompt: it refuses `none` for a model whose builder does
     /// not list it, and renders the default effort for a request that names none.
     pub effort_none: bool,
+    /// sparkplug's extension (API_AND_CLI.md §6.4): what the server answered is taken back as
+    /// history, whatever the client kept of it. An assistant message with neither content nor tool
+    /// calls is an empty turn, the name of a call may be anything but blank, and arguments nested
+    /// too deeply to be read are rendered as text, like arguments that are not JSON.
+    /// `mistral_common` refuses all three.
+    pub own_answers: bool,
 }
 
 impl MistralV15 {
     /// The template exactly as `mistral_common` renders it with this settings builder.
     pub fn reference(settings: SettingsBuilder) -> Self {
-        MistralV15 { settings, effort_none: false }
+        MistralV15 { settings, effort_none: false, own_answers: false }
     }
 
     /// The model settings as the JSON text of the `[MODEL_SETTINGS]` block, if there is any setting
@@ -257,9 +263,9 @@ impl MistralV15 {
         // `tool_choice: "none"`: the tools are checked like any others but the model is not shown them.
         let shown: &[Tool] = if request.tool_choice == ToolChoice::None { &[] } else { declared };
 
-        let messages = normalize::aggregate(&request.messages)?;
+        let messages = normalize::aggregate(&request.messages, self.own_answers)?;
         let settings = self.settings_json(request)?;
-        normalize::validate(&messages)?;
+        normalize::validate(&messages, self.own_answers)?;
         normalize::validate_tools(declared)?;
 
         let first_user = messages.iter().position(|m| matches!(m, Agg::User { .. }));
@@ -435,7 +441,7 @@ mod tests {
     fn effort_none_is_an_extension() {
         let mut req = ChatRequest::single_turn(None, "hi");
         req.reasoning_effort = Some("none".into());
-        let lenient = MistralV15 { settings: SettingsBuilder::nemochonk(), effort_none: true };
+        let lenient = MistralV15 { effort_none: true, ..reference() };
         assert_eq!(lenient.render(&req).unwrap().to_string(), "<s>[INST]hi[/INST]");
         // The other settings stay.
         req.response_format = ResponseFormat::JsonObject;
