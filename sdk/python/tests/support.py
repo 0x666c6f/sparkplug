@@ -11,6 +11,7 @@ import inspect
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -272,12 +273,20 @@ class Stub:
 
 
 def forward(server: Server) -> Answer:
-    """Makes a stub hand its requests on to a server: `received` then has what a program asks for."""
+    """Makes a stub hand its requests on to a server: `received` then has what a program asks for.
+
+    How long an answer may take is for the program to say. A stub that gave up before it would close the
+    connection, and the program would report a server that did."""
 
     def answer(connection: socket.socket, received: Received) -> None:
-        with socket.create_connection(urlsplit(server.url).netloc.split(":"), 60) as onward:
+        with socket.create_connection(urlsplit(server.url).netloc.split(":")) as onward:
             onward.sendall(received.head.encode() + b"\r\n\r\n" + received.body)
-            while data := onward.recv(65536):
-                connection.sendall(data)
+            while True:
+                ready = select.select([onward, connection], [], [])[0][0]
+                data = ready.recv(65536)
+                if not data:
+                    return  # The server is done, or the program has gone: the server is to see that too.
+                if ready is onward:
+                    connection.sendall(data)
 
     return answer

@@ -98,12 +98,11 @@ class Examples(unittest.TestCase):
     def test_json_output(self):
         for says in [
             ['{"name": "Ada', ' Lovelace"', ', "born": ', "1815}"],
-            # What does not fit the schema is not said: here a word before the object, and one in place of the number.
+            # What does not fit the schema is not said: here a word before the object, and one before the number.
             ["Sure: ", '{"name": "Ada', ' Lovelace"', ', "born": ', "in ", "1815}"],
         ]:
             done, _ = self.run_example("json_output.py", "Ada Lovelace was born in London in 1815.", model=scripted_model(says))
-            self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertRegex(done.stdout, r"(?s)^.*, born in -?\d+\n$" if says[0] == "Sure: " else "^Ada Lovelace, born in 1815\n$")
+            self.assertEqual((done.returncode, done.stdout), (0, "Ada Lovelace, born in 1815\n"), done.stderr)
 
 
 if __name__ == "__main__":
