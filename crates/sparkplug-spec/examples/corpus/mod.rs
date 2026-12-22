@@ -101,10 +101,15 @@ pub struct Corpus {
     pub commits: Vec<Commit>,
 }
 
+/// Whether a line of a commit message is a trailer such as `Signed-off-by: …`.
+fn names_a_person(line: &str) -> bool {
+    line.split_once(": ").is_some_and(|(key, _)| !key.contains(' ') && key.to_ascii_lowercase().ends_with("-by"))
+}
+
 fn commit(hash: &str) -> Result<Commit, String> {
     let show = |args: &[&str]| git(&[&["show", "--no-color"], args, &[hash]].concat()).map(|b| String::from_utf8_lossy(&b).into_owned());
     let message = show(&["-s", "--format=%B"])?;
-    let message: Vec<&str> = message.lines().filter(|l| !l.starts_with(concat!("Co-Authored", "-By:")) && !l.starts_with("Signed-off-by:")).collect();
+    let message: Vec<&str> = message.lines().filter(|l| !names_a_person(l)).collect();
     let files = show(&["--format=", "--numstat"])?
         .lines()
         .filter_map(|l| {
