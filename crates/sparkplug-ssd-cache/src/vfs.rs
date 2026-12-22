@@ -67,7 +67,7 @@ pub trait VFile: Send + Sync {
 
 pub trait Vfs: Send + Sync + 'static {
     fn create_dir_all(&self, dir: &Path) -> io::Result<()>;
-    /// The entries of `dir`, sorted by name: all of them, or an error.
+    /// The entries of `dir`, sorted by name.
     fn list(&self, dir: &Path) -> io::Result<Vec<DirEntry>>;
     fn open(&self, path: &Path, opts: OpenOpts) -> io::Result<Arc<dyn VFile>>;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;

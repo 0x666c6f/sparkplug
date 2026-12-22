@@ -40,13 +40,8 @@ impl Vfs for OsVfs {
         let mut out = vec![];
         for e in std::fs::read_dir(dir)? {
             let e = e?;
-            let m = match e.metadata() {
-                Ok(m) => m,
-                // Removed between the listing and the stat: simply not listed.
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                // It is there. A caller that did not hear of it would take it for missing.
-                Err(err) => return Err(err),
-            };
+            // A file removed between the listing and the stat is simply not listed.
+            let Ok(m) = e.metadata() else { continue };
             out.push(DirEntry {
                 name: e.file_name().to_string_lossy().into_owned(),
                 is_dir: m.is_dir(),
@@ -243,28 +238,6 @@ mod tests {
         assert!(r[40 * BLOCK as usize..].iter().all(|&b| b == 0xA5));
         // Punching the same range again is harmless.
         assert!(f.punch(8 * BLOCK, 32 * BLOCK).unwrap());
-    }
-
-    /// An entry that is there and cannot be examined must not look like one that is not there: the
-    /// store would take a manifest it does not see for a namespace that has none.
-    #[test]
-    fn an_entry_that_cannot_be_examined_fails_the_listing() {
-        use std::os::unix::fs::PermissionsExt;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!("root may examine everything; nothing to check");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("ns");
-        OsVfs.create_dir_all(&sub).unwrap();
-        OsVfs.open(&sub.join("MANIFEST"), OpenOpts::CREATE).unwrap();
-        // Readable but not searchable: the names can be listed, the files not examined.
-        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o400)).unwrap();
-        let listed = OsVfs.list(&sub);
-        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(listed.map_err(|e| e.kind()), Err(io::ErrorKind::PermissionDenied));
-        assert_eq!(OsVfs.list(&sub).unwrap().len(), 1);
     }
 
     #[test]

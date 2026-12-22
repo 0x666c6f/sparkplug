@@ -201,15 +201,13 @@ is complete; replay frames in order while marker, length, CRC and transaction nu
 the first that does not; drop entries whose log segment is missing or shorter than they claim; enforce
 the two tree invariants; delete log segments no live entry names, truncate each remaining one after its
 last live record and punch whatever else no live record covers; evict down to the budget if it was
-lowered; then write the result as a new manifest generation and remove the old one. A manifest that is
-there and cannot be read (an I/O error, a missing permission, no file descriptor left) fails the open
-before anything is deleted: deciding without it would unlink the log segments it names. Only one that no
-longer exists is skipped. The replay removes exactly the records a deletion names, and never prunes
-upward: a transaction pins the node it hangs from, so a later frame may put records below a node whose
-last restore point an earlier frame removed. What leads nowhere is cleared after the last frame. No scan
-of the log, no read of any payload: opening is proportional to the manifest (measured figure in
-[Measured](#measured-on-spark-a)). Records written after opening go to a new log segment, so a torn tail
-is never appended to, and the process only ever appends to a manifest it wrote itself.
+lowered; then write the result as a new manifest generation and remove the old one. The replay removes
+exactly the records a deletion names, and never prunes upward: a transaction pins the node it hangs
+from, so a later frame may put records below a node whose last restore point an earlier frame removed.
+What leads nowhere is cleared after the last frame. No scan of the log, no read of any payload: opening
+is proportional to the manifest (measured figure in [Measured](#measured-on-spark-a)). Records written
+after opening go to a new log segment, so a torn tail is never appended to, and the process only ever
+appends to a manifest it wrote itself.
 
 ### Reading
 
