@@ -107,7 +107,7 @@ fn differing(got: &[u8], want: &[u8], width: usize, half: bool) -> usize {
     got.chunks_exact(width).zip(want.chunks_exact(width)).filter(|(a, b)| a != b && !(nan(a) && nan(b))).count()
 }
 
-const ROWS: [usize; 11] = [2, 3, 5, 6, 8, 9, 12, 15, 16, 21, 24];
+const ROWS: [usize; 12] = [2, 3, 4, 5, 6, 8, 9, 12, 15, 16, 21, 24];
 
 fn rows_have_their_bits_alone(format: TensorFormat, shapes: &[(usize, usize)], epilogues: &[(u32, &str)]) {
     let mut cuda = CudaBackend::new().unwrap();
