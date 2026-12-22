@@ -194,7 +194,13 @@ fn sass_written_registers(mnemonic: &str, dest: &str) -> Vec<String> {
     } else {
         1
     };
-    let (prefix, digits) = if let Some(n) = dest.strip_prefix("UR") { ("UR", n) } else if let Some(n) = dest.strip_prefix('R') { ("R", n) } else { ("", "") };
+    let (prefix, digits) = if let Some(n) = dest.strip_prefix("UR") {
+        ("UR", n)
+    } else if let Some(n) = dest.strip_prefix('R') {
+        ("R", n)
+    } else {
+        ("", "")
+    };
     match digits.parse::<u32>() {
         Ok(n) => (n..n + width).map(|i| format!("{prefix}{i}")).collect(),
         Err(_) => vec![dest.to_string()],
