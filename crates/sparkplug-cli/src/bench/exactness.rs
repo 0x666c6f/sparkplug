@@ -148,7 +148,7 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     let m = model::open_ready(artifact, &a.engine, &PoolArgs::single())?;
     let info = target::local_info(&m, artifact);
     // `--mtp-k 0` names what every K is held against, so the gate's is held against it.
-    let k = Some(K::of(&a.engine)).filter(|k| *k != K::Fixed(0)).unwrap_or(k::GATE_K).on(m.engine.info());
+    let k = Some(K::of(&a.engine)).filter(|k| *k != K::Fixed(0)).unwrap_or(k::GATE_K).on(m.engine.info().max_k);
     let mut s = Section { name: "exactness".into(), target: info.clone(), mode: "speculative".into(), k: Some(k), ..Section::default() };
     s.headline = format!(
         "sparkplug bench · suite exactness · {} · K = {k} against K = 0 · temperature 0 · {} head · {} prompts × {} tokens",

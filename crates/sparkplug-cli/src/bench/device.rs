@@ -117,7 +117,7 @@ pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
     let profile = m.profile.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "bench --suite kernels measures the CUDA backend"))?;
     let (text, source) = target::bench_prompt(&a)?;
     let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
-    let k = K::of(&a.engine).on(m.engine.info());
+    let k = K::of(&a.engine).on(m.engine.info().max_k);
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,

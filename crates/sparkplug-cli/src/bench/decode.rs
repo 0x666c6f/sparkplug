@@ -131,7 +131,7 @@ fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Resul
                 .into(),
         );
     }
-    let (wanted, k) = (K::of(&a.engine), K::of(&a.engine).on(m.engine.info()));
+    let (wanted, k) = (K::of(&a.engine), K::of(&a.engine).on(m.engine.info().max_k));
     if asked.is_some() && k != wanted {
         notes.push(format!("asked for K = {wanted}: this artifact and backend run K = {k}"));
     }

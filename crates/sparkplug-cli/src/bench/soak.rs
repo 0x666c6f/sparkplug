@@ -833,7 +833,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
     });
     let drain_s = t.elapsed().as_secs_f64();
     m.finish_trace()?;
-    let k = K::of(&a.engine).on(m.engine.info());
+    let k = K::of(&a.engine).on(m.engine.info().max_k);
     let modes = ledger.inner.lock().unwrap().modes.clone();
     let mode = match modes.len() {
         0 => "none".to_string(),

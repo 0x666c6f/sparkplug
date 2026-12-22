@@ -13,7 +13,6 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde_json::{json, Value};
-use sparkplug_core::engine::ModelInfo;
 
 use crate::cli::EngineArgs;
 use crate::fail::{Fail, Result, USAGE};
@@ -48,12 +47,12 @@ impl K {
         Ok(())
     }
 
-    /// What an engine makes of it: at most the K its artifact and backend run, and without a drafter
-    /// there is nothing to choose.
-    pub fn on(self, info: &ModelInfo) -> K {
+    /// What an engine makes of it: at most `max_k`, the largest K its artifact and backend run
+    /// (`ModelInfo::max_k`), and without a drafter there is nothing to choose.
+    pub fn on(self, max_k: u8) -> K {
         match self {
-            K::Fixed(k) => K::Fixed(info.effective_k(k)),
-            K::Auto if info.max_k == 0 => K::Fixed(0),
+            K::Fixed(k) => K::Fixed(k.min(max_k)),
+            K::Auto if max_k == 0 => K::Fixed(0),
             K::Auto => K::Auto,
         }
     }
@@ -166,21 +165,6 @@ fn parse(text: &str) -> Result<Vec<K>> {
 mod tests {
     use super::*;
 
-    fn info(max_k: u8) -> ModelInfo {
-        use sparkplug_core::ids::{ArchId, RecipeId};
-        ModelInfo {
-            name: "tiny".into(),
-            arch: ArchId::TINY_FIXTURE,
-            recipe: RecipeId(0),
-            vocab_size: 1,
-            max_context: 64,
-            bos: 1,
-            eos: 2,
-            backend: "reference".into(),
-            max_k,
-        }
-    }
-
     #[test]
     fn an_axis_is_a_list_of_numbers_and_the_engines_choice() {
         assert_eq!(parse("0,1, 2,auto").unwrap(), [K::Fixed(0), K::Fixed(1), GATE_K, K::Auto]);
@@ -217,10 +201,7 @@ mod tests {
 
     #[test]
     fn an_engine_without_a_drafter_has_nothing_to_choose() {
-        assert_eq!(
-            [K::Fixed(2).on(&info(2)), K::Fixed(2).on(&info(0)), K::Auto.on(&info(2)), K::Auto.on(&info(0))],
-            [GATE_K, K::Fixed(0), K::Auto, K::Fixed(0)]
-        );
+        assert_eq!([GATE_K.on(2), GATE_K.on(0), K::Auto.on(2), K::Auto.on(0)], [GATE_K, K::Fixed(0), K::Auto, K::Fixed(0)]);
         let modes = ["lossless_k0", "speculative", "lossy"];
         let allowed = |k: K| modes.map(|m| k.allows_mode(m));
         assert_eq!((allowed(K::Fixed(0)), allowed(K::Fixed(1)), allowed(K::Auto)), ([true, false, false], [false, true, false], [true, true, false]));
