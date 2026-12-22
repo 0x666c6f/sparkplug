@@ -2,7 +2,7 @@
 
 **High-throughput, low-latency LLM inference engine for the NVIDIA DGX Spark (GB10, `sm_121a`) — Rust host, minimal CUDA, single binary, single-file `.splug` weights.**
 
-`sparkplug` runs stock open-weight models with zero-KL engine-side optimizations: a memory-mapped `.splug` weight layout ordered for kernel streaming, full-step CUDA Graphs, Multi-Token Prediction (MTP) speculative decoding, prefix caching, structured outputs, and an OpenAI-compatible HTTP server with a zero-dependency Python client.
+`sparkplug` runs stock open-weight models with zero-KL engine-side optimizations: a memory-mapped `.splug` weight layout ordered for kernel streaming, full-step CUDA Graphs, Multi-Token Prediction (MTP) speculative decoding, prefix caching, and an OpenAI-compatible HTTP server with a zero-dependency Python client.
 
 > **Status:** Active development (`v0.1.0`). Verified end-to-end on a single **NVIDIA DGX Spark (GB10, `sm_121a`, 128 GB LPDDR5X unified memory)** running stock `NemoChonk-Nano-95B-A7B`. CPU-only builds and the scalar reference backend run on any Linux host without a GPU.
 
@@ -14,15 +14,15 @@
 - **Full-step CUDA Graphs & custom `sm_121a` kernels** — minimal host overhead in Rust (`sparkplug-core`, `sparkplug-cuda`), keeping decode bound by GB10 memory bandwidth.
 - **Exact speculative decoding** — MTP (`--mtp-k 0..=7`), adaptive `--k-policy auto`, and optional `--host-drafter hybrid` (zero-KL: identical output tokens at `T = 0`).
 - **Continuous batching & prefix cache** — up to 16 concurrent slots (`--max-concurrency`), in-memory KV checkpoints, optional RAM tier (`--ram-tier`) and SSD prefix cache (`--ssd-cache-*`).
-- **OpenAI-compatible HTTP server** — `/v1/chat/completions` (SSE streaming, reasoning, tool calls, JSON Schema / regex constrained decoding), `/v1/completions`, `/v1/responses`, `/v1/models`, `/tokenize`, `/detokenize`, `/healthz`, `/readyz`, `/metrics` (Prometheus), and `/openapi.json`.
-- **Built-in diagnostics & observability** — `sparkplug doctor` preflight checks, Prometheus metrics, OTLP traces (`--otlp-endpoint`), live telemetry dashboard (`sparkplug-dashboard`), and production self-check guards (`--self-check`).
+- **OpenAI-compatible HTTP server** — `/v1/chat/completions` (SSE streaming, reasoning, tool calls), `/v1/completions`, `/v1/responses`, `/v1/models`, `/tokenize`, `/detokenize`, `/healthz`, `/metrics` (Prometheus), and `/openapi.json`.
+- **Built-in diagnostics & observability** — `sparkplug doctor` preflight checks, Prometheus metrics, OTLP traces (`--otlp-endpoint`), and production self-check guards (`--self-check`).
 - **Zero-dependency Python SDK** — stdlib-only `sparkplug-client` (Python ≥ 3.10) under `sdk/python`.
 
 ---
 
 ## Verified Benchmarks
 
-All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `sm_121a`)** running stock `NemoChonk-Nano-95B-A7B` (CUDA 13.0.88, commit `83323cb`, except cold prefill measured on `6d795e7`):
+All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `sm_121a`)** running stock `NemoChonk-Nano-95B-A7B` (CUDA 13.0.88, commit `83323cb`, except cold prefill measured on `617613d`):
 
 | Workload | Configuration | Result | Latency / Notes |
 |---|---|---:|---|
@@ -31,11 +31,11 @@ All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `s
 | **Decode `c8`** | 8 concurrent streams, `K = 1`, `T = 0` | **362.5 tok/s** | Aggregate; ITL p50 **37.18 ms** (24-row `--mtp-full-batch 8`: **347.8 tok/s**) |
 | **Decode `c16`** | 16 distinct prompts, `K = 1`, `T = 0` | **366.5 tok/s** | Aggregate; ITL p50 **74.37 ms** |
 | **`prod-bench` `c8`** | Shared prompt across 8 streams | **505 tok/s** | Aggregate decode throughput |
-| **Cold prefill** | G-P1 / G-P2 (`6d795e7`) | **3,625 / 3,585 tok/s** | Meets ≥ 3,500 tok/s gate |
+| **Cold prefill** | G-P1 / G-P2 (`617613d`) | **3,625 / 3,585 tok/s** | Meets ≥ 3,500 tok/s gate |
 
 **Verification gates on `83323cb` `[MEASURED]`:**
 - Numerical parity: **5,542 / 5,542** comparisons passed (0 failures).
-- Long-context retrieval (Needle 32K, G-Q2): **3 / 3** pass (31,730 prompt tokens per case).
+- Long-context retrieval (Needle 32K, G-A2): **3 / 3** pass (31,729–31,730 prompt tokens per case).
 - Cross-build determinism: **1,768** identical generated texts across `K`, batch sizes, and 7 builds.
 - Test suite: **727** CPU tests and **156** GPU tests passing, `clippy` clean.
 
@@ -224,7 +224,7 @@ Every CLI flag can also be passed via environment variable or a TOML file (`--co
 | `--ram-tier` | `SPARKPLUG_RAM_TIER` | `0` | Optional host-RAM prefix-cache tier size |
 | `--self-check` | `SPARKPLUG_SELF_CHECK` | `auto` | Periodic health self-check (`auto`, `off`, or path) |
 | `--otlp-endpoint` | `SPARKPLUG_OTLP_ENDPOINT` | — | OpenTelemetry OTLP trace export endpoint |
-| `--warmup` | `SPARKPLUG_WARMUP` | `false` | Run a warmup pass before marking `/readyz` ready |
+| `--warmup` | `SPARKPLUG_WARMUP` | `false` | Run one decode step before reporting ready |
 
 Full CLI and HTTP contract: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) · Python client guide: [docs/SDK.md](docs/SDK.md).
 
@@ -232,13 +232,13 @@ Full CLI and HTTP contract: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) · Python
 
 | Method & Path | Purpose |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI Chat Completions (SSE streaming, tools, reasoning, structured outputs) |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (SSE streaming, tools, reasoning) |
 | `POST /v1/completions` | OpenAI legacy text completions |
 | `POST /v1/responses` | OpenAI Responses API |
 | `GET /v1/models`, `GET /v1/models/{id}` | List or inspect served models |
 | `POST /tokenize`, `POST /detokenize` | Tokenizer utilities |
 | `POST /selfcheck` | Trigger an on-demand self-check |
-| `GET /health`, `GET /healthz`, `GET /readyz` | Liveness and readiness probes |
+| `GET /health`, `GET /healthz` | Liveness and readiness probe |
 | `GET /metrics` | Prometheus metrics scrape endpoint |
 | `GET /openapi.json` | OpenAPI schema |
 
@@ -247,14 +247,15 @@ Full CLI and HTTP contract: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) · Python
 ## Workspace Architecture
 
 ```
-HTTP clients ──► sparkplug-server    OpenAI API · chat templates · SSE · structured output
+HTTP clients ──► sparkplug-server    OpenAI API · chat templates · SSE · tool calls
 terminal     ──► sparkplug-cli       serve · run · bench · convert · doctor
                        │
                  sparkplug-core      engine · scheduler · prefix cache · reference backend
           ┌────────────┼────────────────────┐
    sparkplug-models  sparkplug-format  sparkplug-cuda
-   model configs &   .splug layout &   build.rs · sm_121a kernels · C FFI
-   Tekken tokenizer  converter         (CUDA isolated to this crate)
+   model programs &  .splug layout,    build.rs · sm_121a kernels · C FFI
+   configurations    converter &       (CUDA isolated to this crate)
+                     Tekken tokenizer
 ```
 
 | Crate / Directory | Role |
@@ -263,13 +264,14 @@ terminal     ──► sparkplug-cli       serve · run · bench · convert · d
 | `crates/sparkplug-server` | Axum HTTP server, OpenAI-compatible routes, SSE, parsers |
 | `crates/sparkplug-core` | Inference engine, continuous batching, prefix cache, telemetry, CPU reference backend |
 | `crates/sparkplug-cuda` | CUDA C++ kernels for `sm_121a`, `build.rs` nvcc + SASS lint, C FFI shim |
-| `crates/sparkplug-format` | `.splug` binary container format, converter, checksums |
-| `crates/sparkplug-models` | Model architectures (`NemoChonkNano`, `TinyFixture`), Tekken tokenizer |
-| `crates/sparkplug-grammar` | Constrained decoding (JSON Schema, regex, grammar masks) |
+| `crates/sparkplug-format` | `.splug` binary container format, converter, checksums, Tekken tokenizer |
+| `crates/sparkplug-models` | Model architectures (`NemoChonkNano`, `TinyFixture`, dense GQA, Qwen4 MoE) |
+| `crates/sparkplug-grammar` | Constrained decoding for JSON and JSON Schema (library; not offered by `serve` yet) |
 | `crates/sparkplug-spec` | Speculative decoding policies and hybrid host drafter |
 | `crates/sparkplug-ssd-cache` | Optional SSD-backed prefix cache |
-| `crates/sparkplug-dashboard` | Live telemetry web dashboard (`/dashboard`, `/v1/telemetry/*`, `/debug/*`) |
-| `crates/sparkplug-diag`, `sparkplug-live`, `sparkplug-otlp` | Diagnostics, live profiling, and OTLP trace export |
+| `crates/sparkplug-dashboard` | Live telemetry web dashboard (library; not mounted by `serve` yet) |
+| `crates/sparkplug-otlp` | OTLP trace export |
+| `crates/sparkplug-diag`, `sparkplug-live` | Diagnostic bundles and live metrics (libraries; not used by `serve` yet) |
 | `crates/sparkplug-tp`, `sparkplug-exl3`, `sparkplug-mxfp4s2`, `sparkplug-eagle3`, `sparkplug-prune`, `sparkplug-shortlist`, `sparkplug-dualstream` | Version-2 / experimental tracks (TP2 RDMA, quantization, drafters, pruning) |
 | `sdk/python` | Zero-dependency Python client (`sparkplug-client`) |
 | `tools/prod_bench` | `prod-bench` HTTP load, decode, prefill, and Needle-in-a-Haystack benchmark tool |
@@ -306,6 +308,7 @@ Available `--suite` values: `decode`, `prefill`, `cold-start`, `kernels`, `parit
 - **Hardware target:** GPU kernels are built and tuned for **NVIDIA DGX Spark (GB10, `sm_121a`)**. Other CUDA architectures are not tested.
 - **Model scope:** End-to-end GPU inference is currently verified on stock `NemoChonk-Nano-95B-A7B`. Additional architectures (dense GQA, Qwen4 MoE, Pixtral vision) are in CPU/spec stages.
 - **Concurrency:** Up to 16 concurrent requests per instance (`--max-concurrency 1..=16`).
+- **Text output only:** `sparkplug serve` refuses every `response_format` but `text`. Structured output, the dashboard, live metrics, and diagnostic bundles exist as libraries that are not wired into the server yet.
 - **Weights not included:** Model weights are not distributed with this repository.
 
 ---
