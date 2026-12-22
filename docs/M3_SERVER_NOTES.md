@@ -32,6 +32,10 @@ branches. What the merge decided where the branches met:
   blocks on the queue (`engine/step.rs`); the test polls for the settled state instead of sampling it
   once. 14 of 14 runs pass.
 
+**Extended on 2026-12-22 on `feat/w6-openai-parity`**, on the CPU too: the other endpoints of OpenAI's API,
+`n`, `prediction`, and models with a chat format of their own. What there is now is in §2.4, what was
+decided on the way in §3.4 and §3.5, what is missing at the end of §4.
+
 ## 1. Status
 
 | Item | What | State | Tests |
@@ -135,6 +139,44 @@ contract, and that the absent ones stay absent rather than being faked. New on t
 `completed` is gone), `checkpoints{kind}` by tail / turn / anchor, `tool_call_invalid_json_total`,
 `request_seconds`, `decode_tokens_per_second`, `prefill_tokens_per_second`, and
 `sse_event_gap_seconds` fed by chat streams.
+
+### 2.4 The rest of OpenAI's API (W6)
+
+| Module | Carries |
+|---|---|
+| `chat` | besides its own endpoint what the three that generate share: `answer` (from the body of a request to its response), `Run` (one request: its choices, their generations, the accounting), `Turn` (the tokens of one choice, read), and `Shape` (how an endpoint writes its answer, in one piece or as events) |
+| `completions` | `POST /v1/completions`: a text, token ids, or a list of either; `n`, `best_of`, `echo`, `logprobs` in columns |
+| `responses` | `POST /v1/responses`: turns the items of a request into the same chat, and the answer into items; the event stream |
+| `tokenize` | `POST /tokenize` and `POST /detokenize`, in the shapes of vLLM's |
+| `template::{format, calls, qwen4, muse}` | models that do not speak Mistral's format: the seam for their renderer (`ChatFormat`), and the readers of their answers |
+| `lib` | `/v1/models/{id}`; a 405 in the format of the other errors; `ServerConfig::{format, end_tokens}` |
+
+A new endpoint that generates is a `Shape` and a function from a body to an `Asked`. Streams, clients that
+leave, keep-alives, the queue, metrics and the log are the same for all of them, and tested with the chat.
+
+**Several choices, one evaluation of the prompt.** The first choice of a prompt goes to the engine alone.
+When its first token is there, the state of the prompt is in its slot, and the other choices go on from a
+copy of that: each recomputes at most the 64 tokens behind the last checkpoint. The engine needs nothing
+new for this; to it, each choice is a request that finds its prompt in the cache. A request never has more
+generations in the engine than the engine runs side by side (`--max-concurrency`). The rest wait in the
+server, so that `n: 128` cannot fill the queue for everybody else.
+
+**Every end token.** `eos_token_ids` of an artifact can have several, and `ModelInfo` has the first. The
+server passes the engine all it knows of as `stop_token_ids`: the engine's own, those of
+`ServerConfig::end_tokens`, and those the tokenizer has under a name that ends a turn in one of the formats
+(`prompt::END_TOKENS`). The readers end at any of them.
+
+**A model with a chat format of its own.** The renderers of Qwen4 and Muse-Glimmer live in
+`sparkplug-format`, which this crate does not depend on. Whoever embeds the server hands it one: a function
+from the text of a chat request to a prompt (`ServerConfig::format`). How the answers are read is here,
+because that is part of the stream. Without a `format` everything is as before.
+
+**`prediction`** is checked, turned into tokens and handed to `TokenSource::submit_predicted`. The engine's
+implementation of that leaves it unused until `GenerateRequest` has a field for it.
+
+Tests: `tests/{completions,responses}.rs`; A29, A50–A58, A60, A61 and A70–A75 in `tests/chat.rs`;
+`tests/http.rs` for `/v1/models/{id}`, the tokenizer's endpoints and the 405; answers of the two formats, and
+what the references read in them, in `tests/common/answers`.
 
 ## 3. Deviations and decisions
 
@@ -240,6 +282,75 @@ corpus is checked without it, rejections included.
 `[TOOL_CALLS] T(name) [ARGS]`); `mistral_common` ignores the field, so the corpus checks the layout
 without it.
 
+### 3.4 Reading the answers of Qwen4 and Muse-Glimmer (W6)
+
+Each reader is held to a set of answers and to what the models' own code reads in them: transformers'
+response templates for both, `encoding_qwen4.py` and SGLang's detector for Qwen4. 196 of 243 readings are
+the same. The other 47 are listed one by one, with the reason, in `DIFFERENCES` (`template/format.rs`), and a
+test fails if one more appears or one disappears. Behind them are these decisions:
+
+23. **Text is returned as it was written.** transformers strips the whitespace around reasoning and content.
+24. **Muse-Glimmer: whatever is not reasoning and not a call is content**, also a message sent as
+    `commentary` and one that says no recipient. transformers has no field for them and drops them. Several
+    messages of a kind are paragraphs of one text; transformers keeps the last.
+25. **Qwen4: text after a call is dropped**, as `encoding_qwen4.py` does. transformers returns it.
+26. **The schema of the tool says what an argument is.** Both formats write values bare, so `75001` may be a
+    number or a string. It is of the first declared type that it is a value of, and any text is a string: a
+    declared string is never read as something else. `null` (and Python's `None`) is null wherever the schema
+    allows it, and that is looked at first. `$ref` and `allOf` are followed. Without a declared type, JSON is
+    taken for what it says and any other text for a string.
+27. **Numbers are read as leniently as the references read them** (`007`, `1.`, `+5`, and `3.0` for an
+    integer) and written as JSON. `NaN` is a string.
+28. **A call the budget cuts stays open.** Its arguments are then no valid JSON, which is how a client can
+    tell. The references return the arguments that were complete as if they were all, leave the call out, or
+    refuse the answer. Where the model itself ends its calls and only the closing tags are missing, the
+    arguments are completed, unless it stopped in the middle of a value.
+29. **A forced call is begun in the prompt**, as with Mistral's format. Muse-Glimmer says the function's name
+    before anything else, so it can be made to call one that is named, or the only one there is; `required`
+    with several functions is refused as `unsupported_parameter`.
+30. **The model's own default effort counts.** `--default-reasoning-effort` is not applied to these models:
+    the flag always has a value, so the server cannot tell the operator's wish from the default.
+31. **`prefix: true` and `continue_final_message` are refused**: the formats have no open messages.
+
+### 3.5 The other endpoints, `n` and `prediction` (W6)
+
+32. **Seeds.** The first choice has the request's `seed`: it is the answer the request would get with
+    `n: 1`. The seeds of the others are derived from it, so a request with a seed can be repeated as a whole.
+33. **A full queue** refuses a request at its first choice (429). A later choice that finds no room waits.
+34. **One request is one request.** `n`, several prompts and `best_of` make one line in the log and one count
+    in `requests_total`, with the usage of all choices. A prompt counts once.
+35. **`/v1/completions`.** `max_tokens` is 16 unless given, as at OpenAI. A request can have 2,048 answers,
+    prompts times candidates. `best_of` goes up to 128 (OpenAI: 20), ranks by the mean log-probability of the
+    tokens, and in a stream cannot be more than `n`. `text_offset` counts characters of the returned text,
+    the sampled token is always among `top_logprobs`, and a token that is half a character is
+    `bytes:\xc3`. `suffix`, and `echo` together with `logprobs`, are refused: the engine has no
+    log-probabilities of a prompt.
+36. **Control tokens in a text prompt.** `mistral_common` never reads the name of a control token as the
+    token, so for its models a prompt that has some is sent as token ids. The tokenizers of the other two
+    formats do, and so does the server for them.
+37. **`/v1/responses` keeps nothing.** `store` is accepted and answered with `false`. What needs an earlier
+    response is refused by name: `previous_response_id`, `conversation`, `prompt`, `background: true`, items
+    of type `item_reference`. So are tools the server would have to run, and `truncation: "auto"`.
+38. **A conversation in items is the same chat.** Reasoning, a message and calls that follow each other are
+    one message of the assistant; anything out of that order begins the next, so that nothing is moved.
+    Muse-Glimmer does speak after a call, and its template takes neighbouring messages for one turn. A test
+    compares what the engine is asked with what the same chat asks, for all three formats.
+39. **The items of an answer** come in the order they were generated, each with its status. Reasoning is
+    returned in the open, as `reasoning_text`; `reasoning.summary` is accepted, and there is no summary. An
+    answer that ran out of budget is `incomplete`, and so is its last item. Sent back as the last item of
+    the next request, an unfinished text or reasoning is continued (Mistral's format only).
+40. **Log-probabilities of a response** are those of the tokens of its texts. A control token has
+    `bytes: []`, since the field cannot be null there.
+41. **The events of a response** have no `[DONE]` after them, as at OpenAI. A failure is `response.failed`
+    with what there was of the answer.
+42. **The end of a stream does not count as falling behind.** The last events of a response repeat all of it
+    up to four times, which can be more than `max_stream_backlog_bytes` for a client that has kept up.
+    Nothing comes after them, so what a client can make the server hold is bounded by its answer.
+43. **`/tokenize` takes the body of a chat request as it is** and lays it out with the same code. It answers
+    for prompts of any length: whoever asks may want to know by how much one is too long.
+44. **405.** A known path with a method it does not have answers `method_not_supported` with `Allow`, behind
+    the API key like everything else.
+
 ## 4. What is owed
 
 - **E-10 on the GPU** (SPEC: "no (and yes, repeated on GPU)", gate G-K1). The pool is the same code on
@@ -259,3 +370,17 @@ without it.
   lifecycle work under load (item 9, E-tests on GPU).
 - **SSE gap and per-step chunks on the device** (§6.3): `sse_event_gap_seconds` is fed and tested on the
   reference backend only.
+
+Since W6:
+
+- **`GenerateRequest.prediction`.** The core has no field for it yet, so a `prediction` changes nothing. The
+  usage fields `accepted_prediction_tokens` and `rejected_prediction_tokens` need numbers from the engine.
+- **The renderers of Qwen4 and Muse-Glimmer in `serve`.** They are on `feat/w5-models-tokenizer-qwen4-muse`;
+  the command has to put them into `ServerConfig::format`, and `eos_token_ids` into `end_tokens`.
+- **`echo` with `logprobs`**, which evaluation harnesses use to score a text, needs the log-probabilities of
+  the prompt's tokens from the engine.
+- **JSON output** (`response_format`, `text.format`) and `strict` tools need constrained decoding.
+- **A drain while choices of a request still wait in the server** fails that request with `shutting_down`:
+  the engine takes no more.
+- **`n > 1` with `x_cache: "use_only"` or `"bypass"`** reads the prompt once per choice, since nothing of it
+  is kept.
