@@ -154,6 +154,9 @@ class OfBench(unittest.TestCase):
         self.assertTrue(method("auto", 2, "--host-drafter", "off", "--k-policy", "auto").endswith("K = auto, 2 warm passes"))
         self.assertTrue(method("auto", 4, "--host-drafter", "off", "--k-policy", "auto").endswith("K = auto, 2 warm passes, --mtp-k 4"))
         self.assertTrue(method(2, 2, "--host-drafter", "hybrid", "--host-drafts", "5").endswith("K = 2, 2 warm passes, --host-drafter hybrid, --host-drafts 5"))
+        # The flag is called `--drafter` since, and its default is `mtp`.
+        self.assertTrue(method("auto", 2, "--drafter", "mtp", "--k-policy", "auto").endswith("K = auto, 2 warm passes"))
+        self.assertTrue(method(2, 2, "--drafter", "hybrid", "--host-drafts", "5").endswith("K = 2, 2 warm passes, --drafter hybrid, --host-drafts 5"))
 
     def test_the_flags_are_those_of_the_command_line(self):
         source = (ledger.ROOT / "crates/sparkplug-cli/src/bench/mod.rs").read_text(encoding="utf-8")

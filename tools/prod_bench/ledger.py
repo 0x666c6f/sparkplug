@@ -276,7 +276,7 @@ def changed_flags(engine):
     for flag, v in zip(drafts[::2], drafts[1::2]):
         if (flag, v) == ("--k-policy", "auto") and engine["mtp_k"] != 2:
             yield f"--mtp-k {engine['mtp_k']}"
-        elif flag != "--k-policy" and (flag, v) != ("--host-drafter", "off"):
+        elif flag != "--k-policy" and (flag, v) not in (("--drafter", "mtp"), ("--host-drafter", "off")):
             yield f"{flag} {v}"
 
 
