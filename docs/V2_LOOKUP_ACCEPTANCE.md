@@ -56,8 +56,9 @@ the device's kernels compute exactly today; K ≤ 7 is what the control block ho
   `[ESTIMATE]`.
 - **In a batch the windows have to be picked together (§7).** Eight streams with one coordinator make 9 % more
   than the better fixed number of MTP drafts on a line through main's measurements and 15 % more on the step
-  model, with step programs as main builds them. Where a program need not pad its windows to one depth it is
-  18 % and 29 %. Drafters that each act as if they were alone make 32 % to 35 % less `[ESTIMATE]`.
+  model, with step programs and windows of 3 rows, as main runs them today. Where a program need not pad its
+  windows to one depth, and they hold up to 8 rows, it is 19 % and 29 %. Drafters that each act as if they were
+  alone make 32 % to 35 % less `[ESTIMATE]`.
 - **The 4-row bound of the kernels costs one stream's copies the most.** Windows of up to 7 drafts would give
   17 % more than windows of up to 3 in the geometric mean, 42 % more on whole-file code edits, and nothing on
   prose (§4.2). A batch of eight loses less than 0.1 % to it with today's programs (§7.4) `[ESTIMATE]`.
@@ -511,20 +512,24 @@ of one kind of text. A drafter starts over with every request, as the pool gives
 
 | In the tables | Who picks the windows |
 |---|---|
-| MTP, K = 2 and K = 1 | Main's loop: every stream verifies the MTP drafts at hand, two or one, and as many are made for the next step. |
+| MTP, K = 2 and K = 1 | Every stream verifies the MTP drafts at hand, two or one, and as many are made for the next step. Main's loop makes two for up to three streams and one for more (`4546809`). |
 | Uncoordinated | Every stream's hybrid drafter fills its window as it does when it is alone, up to 7 drafts. A program pads its windows to the deepest. |
 | Uniform | The coordinator, with programs whose windows are all as deep, as main builds them. |
 | Ragged | The coordinator, with programs that hold the rows their windows ask for and no padding. No kernel does this today. |
 
-Programs hold up to 8 entries and 24 rows, main's bounds, and windows of up to 8 rows. A step's time is that of
-one of two models `[ESTIMATE]`:
+Programs hold up to 8 entries and 24 rows, main's bounds, and windows of up to 8 rows, where main has 3 (§7.4). A
+step's time is that of one of two models `[ESTIMATE]`:
 
 - **The step model** of §2.2, with rows of other streams for those of one window. A program reads the trunk's
   weights once.
-- **The device's line**: 11.5 ms for a pass over the weights and 1.7 ms for every row, MTP drafts and the state of
-  an entry as in the step model. It goes through what main measured: 18.45 ms per step at c1 (`b809f2a`), 234 to
-  236 tok/s at c4 and 288 to 292 at c8 (`20abb17`), all with two MTP drafts, taken to emit 2.054 tokens per step
-  `[ASSUMPTION]`. A row costs more than in the step model, so drafts have to be better to pay.
+- **The device's line**: 11.4 ms for a pass over the weights, 1.74 ms for every row and 2.1 ms for a program of
+  more than one stream, MTP drafts and the state of an entry as in the step model. It is fitted to the steps main
+  has timed: 18.45 ms at c1 (`b809f2a`), and those of 2 to 8 streams with none, one or two MTP drafts each
+  (`4546809`), none of which it misses by more than 4 %. A row costs more than in the step model, so drafts have to
+  be better to pay.
+
+Where the two part, the line is the one to go by: for eight streams with two MTP drafts each the step model has
+38.2 ms, and main measured 59.1.
 
 ### 7.2 All kinds of text
 
@@ -543,38 +548,44 @@ On the device's line `[ESTIMATE]`:
 
 | Streams | MTP, K = 2 | MTP, K = 1 | Uncoordinated | Uniform | Ragged |
 |---|---:|---:|---:|---:|---:|
-| 1 | 111.3 | 103.8 | 155.0 | 158.0 (+42.0 %) | 158.0 (+42.0 %) |
-| 2 | 171.0 | 168.5 | 203.6 | 214.2 (+25.2 %) | 230.9 (+35.0 %) |
-| 4 | 234.6 | 245.2 | 209.4 | 279.1 (+13.8 %) | 311.1 (+26.9 %) |
-| 8 | 289.6 | 318.4 | 217.0 | 347.9 (+9.2 %) | 376.7 (+18.3 %) |
-| 16 | 289.6 | 318.5 | 216.1 | 359.3 (+12.8 %) | 376.1 (+18.1 %) |
+| 1 | 111.2 | 103.9 | 154.4 | 157.5 (+41.7 %) | 157.5 (+41.7 %) |
+| 2 | 156.4 | 151.7 | 189.1 | 197.7 (+26.4 %) | 212.2 (+35.7 %) |
+| 4 | 219.1 | 225.7 | 200.2 | 258.9 (+14.7 %) | 290.3 (+28.6 %) |
+| 8 | 275.2 | 299.4 | 203.9 | 327.5 (+9.4 %) | 356.9 (+19.2 %) |
+| 16 | 275.2 | 299.4 | 204.6 | 339.1 (+13.3 %) | 356.3 (+19.0 %) |
 
 What the coordinator's steps run, on the device's line `[ESTIMATE]`:
 
-| Streams | Packing | Step, ms | With MTP, K = 2 | Tokens per stream | Programs | Rows per stream | Windows of lookup drafts | Accepted | MTP drafts accepted |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | uniform | 20.3 | 18.4 | 3.20 | 1.00 | 4.23 | 38 % | 78 % | 50 % |
-| 1 | ragged | 20.3 | 18.4 | 3.20 | 1.00 | 4.23 | 38 % | 78 % | 50 % |
-| 2 | uniform | 24.1 | 24.0 | 2.58 | 1.00 | 3.28 | 48 % | 77 % | 56 % |
-| 2 | ragged | 25.1 | 24.0 | 2.90 | 1.00 | 3.56 | 40 % | 83 % | 55 % |
-| 4 | uniform | 30.4 | 34.9 | 2.12 | 1.00 | 2.51 | 54 % | 85 % | 60 % |
-| 4 | ragged | 34.2 | 34.9 | 2.66 | 1.00 | 3.07 | 42 % | 88 % | 60 % |
-| 8 | uniform | 42.9 | 56.6 | 1.86 | 1.01 | 2.10 | 58 % | 92 % | 59 % |
-| 8 | ragged | 50.6 | 56.6 | 2.38 | 1.00 | 2.67 | 42 % | 92 % | 59 % |
-| 16 | uniform | 93.6 | 113.3 | 2.10 | 2.00 | 2.39 | 54 % | 89 % | 60 % |
-| 16 | ragged | 100.1 | 113.3 | 2.35 | 2.00 | 2.63 | 42 % | 92 % | 59 % |
+| Streams | Packing | Step, ms | With MTP alone | Tokens per stream | With MTP alone | Programs | Rows per stream | Windows of lookup drafts | Accepted | MTP drafts accepted |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | uniform | 20.3 | 18.4 | 3.20 | 2.05 | 1.00 | 4.22 | 38 % | 78 % | 50 % |
+| 1 | ragged | 20.3 | 18.4 | 3.20 | 2.05 | 1.00 | 4.22 | 38 % | 78 % | 50 % |
+| 2 | uniform | 28.8 | 26.2 | 2.85 | 2.05 | 1.07 | 3.72 | 44 % | 78 % | 53 % |
+| 2 | ragged | 28.4 | 26.2 | 3.01 | 2.05 | 1.00 | 3.79 | 40 % | 82 % | 52 % |
+| 4 | uniform | 33.2 | 29.2 | 2.15 | 1.65 | 1.00 | 2.57 | 53 % | 84 % | 60 % |
+| 4 | ragged | 37.0 | 29.2 | 2.69 | 1.65 | 1.00 | 3.12 | 41 % | 87 % | 60 % |
+| 8 | uniform | 45.8 | 44.1 | 1.88 | 1.65 | 1.01 | 2.12 | 58 % | 92 % | 60 % |
+| 8 | ragged | 53.8 | 44.1 | 2.40 | 1.65 | 1.00 | 2.70 | 42 % | 91 % | 59 % |
+| 16 | uniform | 99.6 | 88.1 | 2.11 | 1.65 | 2.00 | 2.41 | 55 % | 88 % | 60 % |
+| 16 | ragged | 106.6 | 88.1 | 2.37 | 1.65 | 2.00 | 2.66 | 42 % | 92 % | 59 % |
 
 - **Alone, a stream gains most** (42 % to 46 %): its drafts share a pass over the weights that a batch shares
   already.
-- **Uncoordinated drafters lose to MTP drafts from four streams on**, by 2 % and 15 % at 4 and by 35 % and 32 %
+- **Uncoordinated drafters lose to MTP drafts from four streams on**, by 2 % and 11 % at 4 and by 35 % and 32 %
   at 8 (step model, device's line). A program pads its windows to the deepest, so a stream with 7 drafts leaves
   its program room for two others.
-- **From four streams on no stream waits longer for its next tokens.** At 8 a step takes 42.9 ms with uniform
-  windows and 50.6 ms with ragged ones, against 56.6 ms with two MTP drafts for everyone.
+- **Steps get longer, by less than they bring.** At 8 streams one takes 45.8 ms with uniform windows and 53.8 ms
+  with ragged ones, against 44.1 ms with one MTP draft for everyone. It gives a stream 1.88 and 2.40 tokens,
+  against 1.65.
 - **Streams beyond a program take another one**: 16 streams need two passes over the weights and make hardly
   more than 8.
-- **One MTP draft may beat two in a batch.** On the device's line K = 1 makes 4.5 % more than K = 2 at 4 streams
-  and 9.9 % more at 8; on the step model it makes 4 % and 7 % less. Main can tell which: K is the request's.
+- **One MTP draft beats two from four streams on.** On the device's line it makes 3 % more at 4 and 9 % more at 8.
+  Main measured 3 % and 10 %, and drafts that way since (`4546809`). The step model has it the other way round, 4 %
+  and 7 % less.
+- **The MTP columns are close to what main measured**, on the device's line: 219 and 226 tok/s at 4 streams with
+  two drafts and one, 275 and 299 at 8, against 219 and 227, 272 and 300 (`4546809`, on other prompts). At 2
+  streams with two drafts it is 156 against 166. Since the line is fitted to main's steps, this speaks for the
+  simulated MTP drafter: it makes 2.05 and 1.65 tokens per step, the real one made 2.06 and 1.69.
 
 Over six sets of draws (`--seed`) the differences move by 0.3 points (1σ) or less over all text, and by less than
 0.5 for any kind of it.
@@ -585,32 +596,48 @@ Eight streams, all of one kind, against the better of the two MTP columns `[ESTI
 
 | Kind of text | Step model: MTP | Uniform | Ragged | Device's line: MTP | Uniform | Ragged |
 |---|---:|---:|---:|---:|---:|---:|
-| Code | 430.5 | 516.5 (+20.0 %) | 593.5 (+37.9 %) | 318.9 | 359.0 (+12.6 %) | 399.3 (+25.2 %) |
-| JSON | 430.5 | 517.0 (+20.1 %) | 554.4 (+28.8 %) | 319.2 | 353.6 (+10.8 %) | 372.6 (+16.7 %) |
-| RAG | 427.3 | 445.5 (+4.3 %) | 457.9 (+7.2 %) | 318.7 | 326.6 (+2.5 %) | 333.9 (+4.8 %) |
-| Prose | 430.8 | 432.7 (+0.4 %) | 432.8 (+0.5 %) | 318.5 | 319.8 (+0.4 %) | 320.4 (+0.6 %) |
-| Prose, edited | 429.3 | 575.6 (+34.1 %) | 627.7 (+46.2 %) | 318.3 | 387.2 (+21.7 %) | 424.8 (+33.5 %) |
+| Code | 430.5 | 516.5 (+20.0 %) | 593.5 (+37.9 %) | 299.8 | 338.6 (+13.0 %) | 378.1 (+26.1 %) |
+| JSON | 430.5 | 517.0 (+20.1 %) | 554.4 (+28.8 %) | 300.1 | 333.2 (+11.0 %) | 353.9 (+17.9 %) |
+| RAG | 427.3 | 445.5 (+4.3 %) | 457.9 (+7.2 %) | 299.6 | 307.0 (+2.5 %) | 314.6 (+5.0 %) |
+| Prose | 430.8 | 432.7 (+0.4 %) | 432.8 (+0.5 %) | 299.4 | 300.6 (+0.4 %) | 301.6 (+0.7 %) |
+| Prose, edited | 429.3 | 575.6 (+34.1 %) | 627.7 (+46.2 %) | 299.2 | 367.0 (+22.7 %) | 402.9 (+34.7 %) |
 
 ### 7.4 What the backend's bounds are worth
 
-Tokens per second `[ESTIMATE]`. "As above" is 8 entries, 24 rows and windows of up to 8; each other column changes
-one of the three.
+**The rows of a window**, in uniform programs: tokens per second, with the difference from the better of the two
+MTP columns of §7.2 `[ESTIMATE]`. Main runs windows of 3 rows today. Windows of 4 take a longer state ring and
+device tests, windows of 8 a kernel as well ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
 
-| Streams | Packing | Step model: as above | Windows of 4 rows | Any number of rows | 16 entries | Device's line: as above | Windows of 4 rows | Any number of rows | 16 entries |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 4 | uniform | 343.4 | 322.9 | 343.1 | 343.4 | 279.1 | 277.7 | 279.0 | 279.1 |
-| 4 | ragged | 380.5 | 338.8 | 380.3 | 380.5 | 311.1 | 298.1 | 311.1 | 311.1 |
-| 8 | uniform | 493.6 | 493.6 | 493.9 | 493.6 | 347.9 | 347.8 | 347.9 | 347.9 |
-| 8 | ragged | 553.9 | 532.0 | 553.5 | 553.9 | 376.7 | 370.3 | 376.8 | 376.7 |
-| 16 | uniform | 506.1 | 506.1 | 506.0 | 554.1 | 359.3 | 359.5 | 359.1 | 385.9 |
-| 16 | ragged | 549.8 | 531.7 | 550.1 | 593.9 | 376.1 | 370.5 | 376.2 | 417.9 |
+| Streams | Step model: windows of 3 rows | 4 rows | 8 rows | Device's line: windows of 3 rows | 4 rows | 8 rows |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 126.5 (+19.0 %) | 136.9 (+28.8 %) | 155.4 (+46.2 %) | 132.4 (+19.1 %) | 142.2 (+27.9 %) | 157.5 (+41.7 %) |
+| 2 | 200.5 (+16.9 %) | 212.1 (+23.7 %) | 235.9 (+37.6 %) | 182.2 (+16.5 %) | 189.5 (+21.1 %) | 197.7 (+26.4 %) |
+| 4 | 308.0 (+14.8 %) | 322.9 (+20.4 %) | 343.4 (+28.0 %) | 254.8 (+12.9 %) | 257.5 (+14.1 %) | 258.9 (+14.7 %) |
+| 8 | 493.6 (+15.0 %) | 493.6 (+15.0 %) | 493.6 (+15.0 %) | 327.6 (+9.4 %) | 327.6 (+9.4 %) | 327.5 (+9.4 %) |
+| 16 | 504.5 (+17.5 %) | 506.1 (+17.9 %) | 506.1 (+17.9 %) | 340.0 (+13.6 %) | 339.5 (+13.4 %) | 339.1 (+13.3 %) |
 
-- **Windows of 4 rows are enough for a batch.** With uniform programs they cost 6 % and 0.5 % at 4 streams, and
-  nothing at 8 and 16, where a program has three rows for each of its entries anyway. That is what the kernels
-  compute exactly today.
+- **From eight streams on, 3 rows are enough**: a program has three for each of its entries anyway. So all of the
+  gain is there with the kernels and the state ring main has.
+- **At four streams** windows of 3 rows lose 10 % and 1.6 % (step model, device's line) against windows of 8, and
+  windows of 4 rows 6 % and 0.5 %.
+- **Alone, a stream uses the room.** With windows of 3 rows it loses 19 % and 16 %, with windows of 4 rows 12 %
+  and 10 %.
+
+**The bounds of a program**, with windows of up to 8 rows `[ESTIMATE]`. Main has 8 entries and 24 rows.
+
+| Streams | Packing | Step model: as above | Any number of rows | 16 entries | Device's line: as above | Any number of rows | 16 entries |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 4 | uniform | 343.4 | 343.1 | 343.4 | 258.9 | 258.9 | 258.9 |
+| 4 | ragged | 380.5 | 380.3 | 380.5 | 290.3 | 290.3 | 290.3 |
+| 8 | uniform | 493.6 | 493.9 | 493.6 | 327.5 | 327.5 | 327.5 |
+| 8 | ragged | 553.9 | 553.5 | 553.9 | 356.9 | 357.1 | 356.9 |
+| 16 | uniform | 506.1 | 506.0 | 554.1 | 339.1 | 339.2 | 365.0 |
+| 16 | ragged | 549.8 | 550.1 | 593.9 | 356.3 | 356.5 | 397.3 |
+
 - **More than 24 rows are worth nothing**, since they take another pass over the weights.
-- **Ragged programs** would add 11 % to uniform ones at 4 streams and 8 % to 12 % at 8.
-- **16 entries** would add 7 % to 11 % at 16 streams.
+- **Ragged programs** would add 11 % and 12 % to uniform ones at 4 streams, and 12 % and 9 % at 8. With windows of
+  4 rows it would be 5 % and 8 % at 4 streams, and 8 % and 7 % at 8.
+- **16 entries** would add 8 % to 12 % at 16 streams.
 
 ## 8. What this says, and what it does not
 
@@ -646,11 +673,10 @@ one of the three.
   which is where lookup drafts hold too, and worse on what is left `[ASSUMPTION]`. Then lookup gains less than
   these tables say, and branches and joined chains too. Only a run on the device can tell: E-S2 of
   [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md).
-- **No step of these tables was timed.** Main's step with two MTP drafts takes 18.45 ms at c1 (`b809f2a`), where
-  the step model has 19.31. Windows of 4 rows, the MTP block's KV rows in a step of lookup drafts and MTP drafts
-  on demand have not been timed on a device. The device's line of §7 rests on three measurements, all of them
-  with two MTP drafts for everyone: that a row costs 1.7 ms whoever it belongs to is what a line says, not what
-  main has measured.
+- **No step with lookup drafts has been timed.** The times of one stream (§4 to §6) are the step model's, which has
+  19.31 ms for the step with two MTP drafts where main takes 18.45 (`b809f2a`). The device's line of §7 is fitted
+  to fourteen steps of main's, none with more than 3 rows a stream, and drawn out from there. Windows of 4 rows,
+  the MTP block's KV rows in a step of lookup drafts and MTP drafts on demand have not run on a device.
 - **One repository.** 95 of its 96 non-merge commits are co-authored by a coding model, over two days, in one
   style. Another code base may repeat less.
 - **The chat turns are templated.** Their framing sentences and the edits they ask for are fixed forms, which

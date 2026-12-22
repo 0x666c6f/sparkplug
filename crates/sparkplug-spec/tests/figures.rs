@@ -323,14 +323,14 @@ fn section_7_6_what_a_program_costs() {
     let models = [BatchCosts::of(&M, Head::Screen), BatchCosts::device()];
     // Streams, drafts per window, MTP drafts made behind it; its rows, and its ms under both.
     let want = [
-        (1, 2, Some(2), 3, ["19.31", "18.44"]),
-        (1, 7, Some(0), 8, ["24.90", "26.09"]),
-        (3, 7, Some(0), 24, ["35.42", "53.84"]),
-        (4, 2, Some(2), 12, ["30.57", "34.95"]),
-        (4, 3, Some(0), 16, ["32.01", "40.50"]),
-        (8, 0, None, 8, ["25.02", "26.21"]),
-        (8, 1, Some(1), 16, ["32.94", "41.42"]),
-        (8, 2, Some(2), 24, ["38.22", "56.64"]),
+        (1, 2, Some(2), 3, ["19.31", "18.46"]),
+        (1, 7, Some(0), 8, ["24.90", "26.31"]),
+        (3, 7, Some(0), 24, ["35.42", "56.80"]),
+        (4, 2, Some(2), 12, ["30.57", "37.43"]),
+        (4, 3, Some(0), 16, ["32.01", "43.14"]),
+        (8, 0, None, 8, ["25.02", "28.53"]),
+        (8, 1, Some(1), 16, ["32.94", "44.06"]),
+        (8, 2, Some(2), 24, ["38.22", "59.60"]),
     ];
     let c = BatchConfig::new(16);
     for (streams, k, mtp, rows, ms) in want {
@@ -341,7 +341,7 @@ fn section_7_6_what_a_program_costs() {
     // What a row adds: to a program of one, of 11, and of 23. The 25th opens another pass.
     let row = |m: &BatchCosts, r: usize| fig(m.rows_ms[r] - m.rows_ms[r - 1], 2);
     assert_eq!([2, 12, 24, 25].map(|r| row(&models[0], r)), ["1.78", "0.80", "0.37", "21.93"]);
-    assert_eq!([2, 12, 24, 25].map(|r| row(&models[1], r)), ["1.70", "1.70", "1.70", "13.20"]);
+    assert_eq!([2, 12, 24, 25].map(|r| row(&models[1], r)), ["1.74", "1.74", "1.74", "13.14"]);
     // The entries a program of 24 rows holds, and with that the shapes of uniform programs.
     let entries: Vec<usize> = (0..8).map(|k| c.entries(k)).collect();
     assert_eq!(entries, [8, 8, 8, 6, 4, 4, 3, 3]);

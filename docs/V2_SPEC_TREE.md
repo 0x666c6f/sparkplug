@@ -769,7 +769,7 @@ record of the ABI changes.
 **The kernels as written take 4 rows of a window.** Beyond 4 rows a window either fails on the device or is
 computed in another arithmetic than K = 0, which breaks the parity this document rests on (finding P1-6 of the
 version 1 review). Main has widened three of the four kernels since. Read from the sources of this branch and of
-main 3abf9e1, nothing run:
+main 4546809, nothing run:
 
 | Kernel | Bound on this branch | A window of 5 to 8 rows here | On main |
 |---|---|---|---|
@@ -1027,13 +1027,14 @@ let engine = Engine::open_with_drafter(cfg, parts, Some(sparkplug_spec::engine::
 On a device the measured time of each step shape belongs there. What the drafter is worth:
 [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4.
 
-**On main's step loop.** main has no host drafter yet, and its loop (since 3683102, read at 3abf9e1) is not the one
+**On main's step loop.** main has no host drafter yet, and its loop (since 3683102, read at 4546809) is not the one
 this was built on: up to `step_batch` slots decode in one program, and the first token is a step like any other.
 What the host's turn needs there, read from the source and not built:
 
 | Part of the turn | On main's loop |
 |---|---|
 | The proposal | It comes before `plan_steps`, which fixes one K and one drafter program for all entries of a program. For one slot, `StepEntry` has to say how many drafts the host brings, and that step wants `Track`. For several, drafters that each propose alone lose to MTP drafts, and the coordinator takes the place of `plan_steps` (§7.6). |
+| K in a batch | `host_k_for_batch` of this branch reads `SPK_MTP_MAX_BATCH`, which is gone since 4546809. With the coordinator nothing needs that function; for one slot it returns the K it is given. |
 | The window | The drafts go into the entry's control block before `place`, which has to write the blocks even where rows and K are those of the step before. |
 | `mtp_drafts` | Bounds what the entry adds to `usable` in `BatchPlan::of`, not its `k`, which also bounds what it verifies. The program drafts as deep as the entry that asks for most. |
 | `observe`, `observe_mtp`, `extend` | In `commit_step`, with the entry's own K, and before it returns behind the first token. |
@@ -1186,25 +1187,27 @@ belong to. A lone stream pays 14 ms before its first draft, so a few more rows a
 the others share those 14 ms, and every row is time that all of them wait. And all windows of a step program on
 main have one depth: beside seven streams with one draft each, a stream with 7 would turn 16 rows into 64, 42 of
 them padding, and one program into three. What programs cost `[ESTIMATE]`, on the step model of §2 with the rows of
-other streams for those of one window (`BatchCosts::of`), and on a line through main's measurements, 11.5 ms for a
-pass over the weights and 1.7 ms for every row (`BatchCosts::device`):
+other streams for those of one window (`BatchCosts::of`), and on a line through the steps main has timed
+(`BatchCosts::device`): 11.4 ms for a pass over the weights, 1.74 ms for every row and 2.1 ms for a program of more
+than one stream:
 
 | Program | Rows | Step model, ms | Device's line, ms |
 |---|---:|---:|---:|
-| 1 stream with two MTP drafts, and two more made | 3 | 19.31 | 18.44 |
-| 1 stream with 7 lookup drafts, `Track` | 8 | 24.90 | 26.09 |
-| 3 such streams | 24 | 35.42 | 53.84 |
-| 4 streams with two MTP drafts each, and two more made | 12 | 30.57 | 34.95 |
-| 4 streams with 3 lookup drafts each, `Track` | 16 | 32.01 | 40.50 |
-| 8 streams without drafts and drafter | 8 | 25.02 | 26.21 |
-| 8 streams with one MTP draft each, and one more made | 16 | 32.94 | 41.42 |
-| 8 streams with two MTP drafts each, and two more made | 24 | 38.22 | 56.64 |
+| 1 stream with two MTP drafts, and two more made | 3 | 19.31 | 18.46 |
+| 1 stream with 7 lookup drafts, `Track` | 8 | 24.90 | 26.31 |
+| 3 such streams | 24 | 35.42 | 56.80 |
+| 4 streams with two MTP drafts each, and two more made | 12 | 30.57 | 37.43 |
+| 4 streams with 3 lookup drafts each, `Track` | 16 | 32.01 | 43.14 |
+| 8 streams without drafts and drafter | 8 | 25.02 | 28.53 |
+| 8 streams with one MTP draft each, and one more made | 16 | 32.94 | 44.06 |
+| 8 streams with two MTP drafts each, and two more made | 24 | 38.22 | 59.60 |
 
 The two agree on one stream and part with the rows. The 24th row of a program costs 0.37 ms on the step model,
-where it shares routed experts with 23 others, and 1.70 ms on the line. The line goes through three measurements of
-main, all with two MTP drafts: 18.45 ms per step at c1 (b809f2a), 234 to 236 tok/s at c4 and 288 to 292 at c8
-(20abb17), with 2.054 tokens per step `[ASSUMPTION]`. A 25th row would take another pass over the weights, and
-main's kernels refuse it.
+where it shares routed experts with 23 others, and 1.74 ms on the line. **The line is the one to go by.** It is
+fitted to 18.45 ms for a stream alone with two MTP drafts (b809f2a) and to the thirteen steps that main's ADR-003
+has for 2 to 8 streams with none, one or two (4546809), and misses none of them by more than 4 %. For eight streams
+with two MTP drafts each the step model has 38 ms and main measured 59. A 25th row would take another pass over the
+weights, and main's kernels refuse it.
 
 **The pool.** `DrafterPool::new(streams, HybridConfig)` makes a hybrid drafter of 2.7 MB for every stream, and
 allocates nothing later.
@@ -1253,13 +1256,19 @@ simulated MTP drafter, with the difference from the better of one and two MTP dr
 
 | Streams | Step model: MTP drafts | Every drafter alone | Uniform | Ragged | Device's line: MTP drafts | Every drafter alone | Uniform | Ragged |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 106.3 | 152.8 | 155.4 (+46.2 %) | 155.4 (+46.2 %) | 111.3 | 155.0 | 158.0 (+42.0 %) | 158.0 (+42.0 %) |
-| 4 | 268.2 | 261.7 | 343.4 (+28.0 %) | 380.5 (+41.9 %) | 245.2 | 209.4 | 279.1 (+13.8 %) | 311.1 (+26.9 %) |
-| 8 | 429.1 | 280.5 | 493.6 (+15.0 %) | 553.9 (+29.1 %) | 318.4 | 217.0 | 347.9 (+9.2 %) | 376.7 (+18.3 %) |
-| 16 | 429.2 | 280.8 | 506.1 (+17.9 %) | 549.8 (+28.1 %) | 318.5 | 216.1 | 359.3 (+12.8 %) | 376.1 (+18.1 %) |
+| 1 | 106.3 | 152.8 | 155.4 (+46.2 %) | 155.4 (+46.2 %) | 111.2 | 154.4 | 157.5 (+41.7 %) | 157.5 (+41.7 %) |
+| 4 | 268.2 | 261.7 | 343.4 (+28.0 %) | 380.5 (+41.9 %) | 225.7 | 200.2 | 258.9 (+14.7 %) | 290.3 (+28.6 %) |
+| 8 | 429.1 | 280.5 | 493.6 (+15.0 %) | 553.9 (+29.1 %) | 299.4 | 203.9 | 327.5 (+9.4 %) | 356.9 (+19.2 %) |
+| 16 | 429.2 | 280.8 | 506.1 (+17.9 %) | 549.8 (+28.1 %) | 299.4 | 204.6 | 339.1 (+13.3 %) | 356.3 (+19.0 %) |
 
-**The seam to main's step loop**, read from the sources at 3abf9e1 and not built. The coordinator takes the place
-of `plan_steps`:
+These are windows of up to 8 rows. With 3, which is what main's state ring holds and its device tests cover,
+uniform programs gain 19 %, 13 %, 9 % and 14 % at 1, 4, 8 and 16 streams on the device's line, and 19 %, 15 %, 15 %
+and 18 % on the step model.
+
+**The seam to main's step loop**, read from the sources at 4546809 and not built. The coordinator takes the place
+of `plan_steps`, and with it of main's rule that a program of more than three streams makes one MTP draft for each
+(`drafts_for_batch`). ADR-003 there leaves open a rule that follows each stream's acceptance, for texts whose
+drafts hold more often. The coordinator is one, and it has the lookup drafts besides.
 
 | Here | On main |
 |---|---|
@@ -1277,18 +1286,17 @@ the same one for themselves.
 
 **In what order to go about it on the device:**
 
-1. **K = 1 against K = 2 on main as it is**, at four and at eight streams. K is the request's, so this needs no
-   code. On the device's line K = 1 is 4.5 % and 9.9 % faster, on the step model 4 % and 7 % slower `[ESTIMATE]`.
-   The answer says which of the two has the price of a row right, and what the coordinator can be worth.
-2. **Costs from measured steps.** `BatchCosts::rows_ms` for programs of 1 to 24 rows, `entry_ms`, and `draft_ms`
-   for 1 to 8 entries. The plans are as good as these times are.
-3. **The coordinator in main's loop**, with windows of up to 3 rows: no kernel and no state ring changes for that.
-4. **Windows of 4 rows**: a state ring of 5 entries, and the device tests of §7.1. With uniform programs more than
-   4 rows are worth 6 % (step model) or 0.5 % (line) at four streams, and nothing at eight `[ESTIMATE]`.
-5. **More step graphs.** Uniform programs of up to 24 rows come in 44 combinations of entries and depth, or 30 with
+1. **The coordinator in main's loop, with windows of up to 3 rows.** Neither a kernel nor the state ring changes
+   for that, and most of what a batch gains is there already: the figures above.
+2. **Costs from measured steps**, in `BatchCosts::rows_ms` for programs of 1 to 24 rows, `entry_ms`, `batch_ms` and
+   `draft_ms`. The plans are as good as these times are. The line knows steps with MTP drafts and without any, of
+   up to 3 rows a stream. Those with `Track` and those with 4 rows a stream have not been timed.
+3. **Windows of 4 rows**: a state ring of 5 entries, and the device tests of §7.1. They bring 7 % to 8 % more than
+   windows of 3 to a stream alone, 5 % (step model) or 1 % (line) to four, and nothing to eight `[ESTIMATE]`.
+4. **More step graphs.** Uniform programs of up to 24 rows come in 44 combinations of entries and depth, or 30 with
    windows of up to 4 rows, where K ≤ 2 has 24; each of them with `Track`, `Draft(1)` and `Draft(2)`. A shape is
    captured the first time it runs, for 2.2 to 2.5 ms at c1 (c3bc99f). For batches this is `[UNVERIFIED]`.
-6. **Ragged programs** would be worth another 8 % to 12 % at four and eight streams `[ESTIMATE]`. The kernels find
+5. **Ragged programs** would be worth another 9 % to 12 % at four and eight streams `[ESTIMATE]`. The kernels find
    the entry of a row as `row ÷ entry_rows`; they would have to look it up in a table.
 
 ## 8. Replay: what the lookup drafter would have drafted
@@ -1525,11 +1533,10 @@ are tested in `sparkplug-models` (§7.1, §7.4, §7.5).
 3. **Windows of 5 to 8 rows on the device**: on main K12 exact over 8 rows, on this branch K03, K06 and K13 as
    well, then `max_window_rows` (§7.1). [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §4 has what they are
    worth beside windows of 4.
-4. **What a row costs, and speculation in a batch** (§7.6): K = 1 against K = 2 at four and eight streams on main
-   as it is; the time of programs of 1 to 24 rows, for `BatchCosts`; then the coordinator in main's step loop. The
-   step model charges every row at the practical bandwidth, while K06 as built was compute-bound at one row, 140
-   GB/s ([CUDA_KERNELS.md](CUDA_KERNELS.md) K06). Main's batches put a row at 1.7 ms, the step model the 24th at
-   0.37.
+4. **Speculation in a batch** (§7.6): the coordinator in main's step loop, and the time of programs with lookup
+   drafts for `BatchCosts`. Main's steps put a row at 1.74 ms, the step model the 24th at 0.37. The step model
+   charges every row at the practical bandwidth, while K06 as built was compute-bound at one row, 140 GB/s
+   ([CUDA_KERNELS.md](CUDA_KERNELS.md) K06).
 5. **How many routed experts the rows of a tree share** (§6.2), from the routes of recorded windows
    through `CoRouter::set_routes`. With item 6 it decides whether the kernels of §7.5 are built (E-S4).
 6. **The calibration of the draft head's probabilities** as confidences (§4.2), and the acceptance of

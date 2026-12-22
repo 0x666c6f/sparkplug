@@ -31,7 +31,7 @@ const STREAMS: [usize; 5] = [1, 2, 4, 8, 16];
 /// Who says what a step runs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Planner {
-    /// `K` MTP drafts for every stream: main's loop.
+    /// `K` MTP drafts for every stream. Main's loop makes two for up to three streams and one for more.
     Mtp(usize),
     /// Every stream's drafter fills its window as it does when it is alone, and the program pads them
     /// to the deepest one.
@@ -127,12 +127,20 @@ fn table(title: &str, columns: &[&str]) {
     println!("|---|{}", "---:|".repeat(columns.len() - 1));
 }
 
-/// Rates of [`PLANNERS`], those of the coordinator with what they gain over the better number of MTP
-/// drafts.
+/// The better of one and two MTP drafts for every stream.
+fn mtp_alone(of: &[BatchReport]) -> &BatchReport {
+    &of[usize::from(of[1].tok_s() > of[0].tok_s())]
+}
+
+/// The rate of a run, and what it gains over MTP drafts `alone`.
+fn gain(r: &BatchReport, alone: &BatchReport) -> String {
+    format!("{:.1} | {:+.1} %", r.tok_s(), 100.0 * (r.tok_s() / alone.tok_s() - 1.0))
+}
+
+/// Rates of [`PLANNERS`], those of the coordinator with their gain.
 fn rates(of: &[BatchReport]) -> String {
-    let best = of[0].tok_s().max(of[1].tok_s());
-    let gain = |r: &BatchReport| format!("{:.1} | {:+.1} %", r.tok_s(), 100.0 * (r.tok_s() / best - 1.0));
-    format!("{:.1} | {:.1} | {:.1} | {} | {}", of[0].tok_s(), of[1].tok_s(), of[2].tok_s(), gain(&of[3]), gain(&of[4]))
+    let alone = mtp_alone(of);
+    format!("{:.1} | {:.1} | {:.1} | {} | {}", of[0].tok_s(), of[1].tok_s(), of[2].tok_s(), gain(&of[3], alone), gain(&of[4], alone))
 }
 
 const RATES: [&str; 8] = ["", "MTP, K = 2", "MTP, K = 1", "uncoordinated", "uniform", "Δ", "ragged", "Δ"];
@@ -153,14 +161,14 @@ fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
         for kind in 0..kinds.len() {
             runs.extend(PLANNERS.map(|planner| Run { traffic: 1 + kind, planner, cfg: cfg(8, planner, costs) }));
         }
-        // What the bounds of the backend are worth.
-        for streams in [4, 8, 16] {
+        // The backend's bounds, one changed at a time.
+        for streams in STREAMS {
             for packing in [Packing::Uniform, Packing::Ragged] {
                 let planner = Planner::Coordinated(packing);
                 let cfg = cfg(streams, planner, costs);
-                let windows = BatchConfig { max_window_rows: 4, ..cfg };
+                let windows = |rows| BatchConfig { max_window_rows: rows, ..cfg };
                 let (rows, entries) = (BatchConfig { max_rows: 128, ..cfg }, BatchConfig { max_entries: 16, ..cfg });
-                runs.extend([cfg, windows, rows, entries].map(|cfg| Run { traffic: 0, planner, cfg }));
+                runs.extend([windows(3), windows(4), rows, entries].map(|cfg| Run { traffic: 0, planner, cfg }));
             }
         }
     }
@@ -180,16 +188,19 @@ fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
         }
         table(
             &format!("What a step runs, on {name}"),
-            &["", "packing", "ms", "ms at MTP K = 2", "tokens per stream", "programs", "rows per stream", "lookup windows", "accepted", "MTP accepted"],
+            &["", "packing", "ms", "MTP alone", "tokens per stream", "MTP alone", "programs", "rows per stream", "lookup windows", "accepted", "MTP accepted"],
         );
         for (streams, r) in STREAMS.iter().zip(&by_streams) {
+            let alone = mtp_alone(r);
+            let emitted = |x: &BatchReport| x.emitted() as f64 / (x.steps * *streams as u64) as f64;
             for (packing, x) in [("uniform", &r[3]), ("ragged", &r[4])] {
                 let steps = (x.steps * *streams as u64) as f64;
                 println!(
-                    "| c{streams} | {packing} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.0} % | {:.0} % | {:.0} % |",
+                    "| c{streams} | {packing} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.2} | {:.0} % | {:.0} % | {:.0} % |",
                     x.step_ms(),
-                    r[0].step_ms(),
-                    x.emitted() as f64 / steps,
+                    alone.step_ms(),
+                    emitted(x),
+                    emitted(alone),
                     x.programs as f64 / x.steps as f64,
                     x.rows as f64 / steps,
                     100.0 * x.lookup.steps as f64 / steps,
@@ -202,15 +213,24 @@ fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
         for kind in &kinds {
             println!("| {kind} | {} |", rates(take(PLANNERS.len())));
         }
+        let bounds: Vec<&[BatchReport]> = (0..2 * STREAMS.len()).map(|_| take(4)).collect();
+        // Of a row: its streams and packing, the run within all bounds, and MTP drafts alone.
+        let of_row = |i: usize| (STREAMS[i / 2], ["uniform", "ragged"][i % 2], &by_streams[i / 2][3 + i % 2], mtp_alone(by_streams[i / 2]));
         table(
-            &format!("What the backend's bounds are worth, on {name} [ESTIMATE]"),
-            &["", "packing", "8 entries, 24 rows, windows of 8", "windows of 4", "any number of rows", "16 entries"],
+            &format!("What the rows of a window are worth, on {name} [ESTIMATE]"),
+            &["", "packing", "windows of 3 rows", "Δ", "windows of 4", "Δ", "windows of 8", "Δ"],
         );
-        for streams in [4, 8, 16] {
-            for packing in ["uniform", "ragged"] {
-                let rates: Vec<String> = take(4).iter().map(|r| format!("{:.1}", r.tok_s())).collect();
-                println!("| c{streams} | {packing} | {} |", rates.join(" | "));
-            }
+        for (i, r) in bounds.iter().enumerate() {
+            let (streams, packing, within, alone) = of_row(i);
+            println!("| c{streams} | {packing} | {} | {} | {} |", gain(&r[0], alone), gain(&r[1], alone), gain(within, alone));
+        }
+        table(
+            &format!("What the bounds of a program are worth, on {name} [ESTIMATE]"),
+            &["", "packing", "8 entries, 24 rows", "any number of rows", "16 entries"],
+        );
+        for (i, r) in bounds.iter().enumerate() {
+            let (streams, packing, within, _) = of_row(i);
+            println!("| c{streams} | {packing} | {:.1} | {:.1} | {:.1} |", within.tok_s(), r[2].tok_s(), r[3].tok_s());
         }
     }
 }

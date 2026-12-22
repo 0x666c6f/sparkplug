@@ -56,6 +56,8 @@ pub struct BatchCosts {
     pub rows_ms: [f64; MAX_PROGRAM_ROWS + 1],
     /// Of every entry besides its rows: the GDP state and the index keys it reads once.
     pub entry_ms: f64,
+    /// Of a program with more than one entry, once: a lone slot can have a faster step of its own.
+    pub batch_ms: f64,
     /// `draft_ms[e]`: one MTP draft for each of `e` entries. Keeping the MTP block's KV rows without
     /// drafting is charged the same, its upper bound.
     pub draft_ms: [f64; MAX_ENTRIES + 1],
@@ -91,6 +93,7 @@ impl BatchCosts {
         BatchCosts {
             rows_ms: std::array::from_fn(rows_ms),
             entry_ms: entry_mb / model.bandwidth_gb_s,
+            batch_ms: 0.0,
             draft_ms: std::array::from_fn(|e| if e == 0 { 0.0 } else { draft_ms(e) }),
         }
     }
@@ -102,23 +105,27 @@ impl BatchCosts {
         BatchCosts { rows_ms: std::array::from_fn(|r| passes(r) * pass_ms + r as f64 * row_ms), ..Self::of(&StepModel::REFERENCE, Head::Screen) }
     }
 
-    /// The device as main has it at 20abb17 `[ESTIMATE]`: the line through a c1 step of 18.45 ms (ITL
-    /// p50, b809f2a) and through 235 tok/s at c4 and 290 at c8 (it measured 234–236 and 288–292), at
-    /// K = 2 and with 2.054 tokens to a step `[ASSUMPTION]`.
+    /// The device as main has it at 4546809 `[ESTIMATE]`: a line through the steps it timed there, of
+    /// 2 to 8 streams at K = 0, 1 and 2 (ADR-003), which misses none by more than 4 %. The step of a
+    /// lone slot, 18.45 ms at K = 2 (ITL p50, b809f2a), is faster than such a line has it.
     pub fn device() -> Self {
-        Self::line(11.5, 1.7)
+        BatchCosts { batch_ms: 2.1, ..Self::line(11.4, 1.74) }
     }
 
     /// A program of `rows` rows over `entries` streams. `mtp`: the drafts the MTP drafter makes behind
     /// it for each of them, `None` where it does not run.
     pub fn program_ms(&self, rows: usize, entries: usize, mtp: Option<usize>) -> f64 {
-        self.rows_ms[rows] + entries as f64 * self.entry_ms + mtp.map_or(0.0, |drafts| drafts.max(1) as f64 * self.draft_ms[entries])
+        let shared = if entries > 1 { self.batch_ms } else { 0.0 };
+        self.rows_ms[rows] + shared + entries as f64 * self.entry_ms + mtp.map_or(0.0, |drafts| drafts.max(1) as f64 * self.draft_ms[entries])
     }
 
     fn validate(&self) -> Result<(), SpecError> {
         let positive = |ms: &[f64]| ms.iter().all(|ms| ms.is_finite() && *ms > 0.0);
-        if !positive(&self.rows_ms[1..]) || !positive(&self.draft_ms[1..]) || !self.entry_ms.is_finite() || self.entry_ms < 0.0 {
+        if !positive(&self.rows_ms[1..]) || !positive(&self.draft_ms[1..]) {
             return Err(SpecError::Config("a positive time for every program and MTP draft"));
+        }
+        if [self.entry_ms, self.batch_ms].iter().any(|ms| !ms.is_finite() || *ms < 0.0) {
+            return Err(SpecError::Config("no negative time for an entry, or for a batch"));
         }
         Ok(())
     }
@@ -690,10 +697,17 @@ mod tests {
     #[test]
     fn the_device_s_line_goes_through_what_main_measured() {
         let c = BatchCosts::device();
-        for (streams, ms) in [(1, 18.45), (4, 4.0 * 2.054e3 / 235.0), (8, 8.0 * 2.054e3 / 290.0)] {
-            let line = c.program_ms(3 * streams, streams, Some(2));
-            assert!((line / ms - 1.0).abs() < 0.001, "{streams} streams: {line} against {ms}");
+        assert!((c.program_ms(3, 1, Some(2)) - 18.45).abs() < 0.02, "{}", c.program_ms(3, 1, Some(2)));
+        // Streams, and their steps at K = 1 and K = 2 (ADR-003 at 4546809).
+        let steps = [(2, 22.4, 25.5), (3, 26.2, 30.8), (4, 28.9, 36.2), (5, 33.3, 44.5), (6, 37.4, 49.7), (8, 44.2, 59.1)];
+        for (streams, one, two) in steps {
+            for (k, ms) in [(1, one), (2, two)] {
+                let line = c.program_ms(streams * (1 + k), streams, Some(k));
+                assert!((line / ms - 1.0).abs() < 0.04, "{streams} streams, K = {k}: {line} against {ms}");
+            }
         }
+        // Without drafts it measured 28.0 to 28.5 ms at 8.
+        assert!((c.program_ms(8, 8, None) - 28.25).abs() < 0.5, "{}", c.program_ms(8, 8, None));
     }
 
     /// Chains as drafters offer them, most of them short of certain.
@@ -966,6 +980,7 @@ mod tests {
         let ok = BatchConfig::new(1);
         let mut costs = ok.costs;
         costs.rows_ms[5] = f64::NAN;
+        let negative = BatchCosts { batch_ms: -1.0, ..ok.costs };
         for cfg in [
             BatchConfig { streams: 0, ..ok },
             BatchConfig { max_entries: 0, ..ok },
@@ -974,6 +989,7 @@ mod tests {
             BatchConfig { max_window_rows: 9, ..ok },
             BatchConfig { max_rows: 7, ..ok },
             BatchConfig { costs, ..ok },
+            BatchConfig { costs: negative, ..ok },
         ] {
             assert!(matches!(Coordinator::new(pool(), cfg), Err(SpecError::Config(_))));
         }
