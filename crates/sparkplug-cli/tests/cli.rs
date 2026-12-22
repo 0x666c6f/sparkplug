@@ -12,11 +12,13 @@ use std::ptr::null_mut;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
-use common::{bin, code, dense_fixture, fixture, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, run, s, stderr, stdout, three_tap_artifact, Server};
+use common::{
+    bin, code, dense_fixture, fixture, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s, stderr, stdout, three_tap_artifact, Server,
+};
 use serde_json::Value;
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::Tokenizer;
-use sparkplug_format::{fixture, MemStore, Tekken};
+use sparkplug_format::{fixture, ConvertOptions, MemStore, Tekken};
 use sparkplug_models::qwen4;
 
 #[test]
@@ -176,7 +178,10 @@ fn convert_writes_the_same_artifact_as_the_library() {
     let f = fixture();
     assert!(f.convert_output.contains("verified:"), "{}", f.convert_output);
     let dir = tempfile::tempdir().unwrap();
-    let (_, lib) = fixture::build_artifact(dir.path(), 7, RecipeId::W25_INT4_MXFP8).unwrap();
+    let mut o = ConvertOptions::new(&f.paths.checkpoint, dir.path().join("library.splug"));
+    (o.w25, o.shortlist) = (Some(f.paths.w25.clone()), Some(f.paths.shortlist.clone()));
+    (o.reproducible, o.git_sha) = (true, revision());
+    let lib = sparkplug_format::convert(&o).unwrap();
     assert_eq!(std::fs::read(&f.artifact).unwrap(), std::fs::read(&lib.output).unwrap());
 }
 
@@ -247,7 +252,8 @@ fn inspect_prints_text_and_json() {
     let j = run(&["convert", "--inspect", s(&f.artifact), "--json"]);
     assert_eq!(code(&j), 0);
     let v: Value = serde_json::from_slice(&j.stdout).unwrap();
-    assert!(v.is_object());
+    let made_by = serde_json::json!({"name": "sparkplug", "version": env!("CARGO_PKG_VERSION"), "git_sha": revision()});
+    assert_eq!(v["provenance"]["converter"], made_by, "an artifact names the build that made it");
 }
 
 /// Muse-Glimmer's INT4 release and its drafter's are two directories and make one artifact, which verifies
@@ -660,23 +666,19 @@ fn run_speculates_by_default_and_emits_the_tokens_of_k0() {
     assert_eq!(one["token_ids"], exact["token_ids"]);
 }
 
-/// A drafter trained behind a 3-tap fusion drafts worse without it and nothing in the output shows
-/// it, so opening such an artifact says so. The tokens are those of the plain drafter.
 #[test]
-fn a_three_tap_drafter_that_runs_without_its_fusion_is_announced() {
-    let f = fixture();
+fn three_tap_speculation_keeps_the_target_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let grafted = three_tap_artifact(dir.path());
-    let gen = |artifact: &std::path::Path| {
-        let o = run(&["run", s(artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "12", "--json"]);
+    let gen = |k| {
+        let o = run(&["run", s(&grafted), "--mtp-k", k, "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "12", "--json"]);
         assert_eq!(code(&o), 0, "{}", stderr(&o));
-        (serde_json::from_slice::<Value>(&o.stdout).unwrap()["token_ids"].clone(), stderr(&o))
+        assert!(!stderr(&o).contains("does not run its fusion"), "{}", stderr(&o));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["token_ids"].clone()
     };
-    let ((plain_ids, plain_log), (ids, log)) = (gen(&f.artifact), gen(&grafted));
-    assert_eq!(ids, plain_ids);
-    assert_eq!(log.matches("3-tap").count(), 1, "said once: {log}");
-    assert!(log.contains("WARN") && log.contains("mtp.eagle3.fc_3tap"), "{log}");
-    assert!(!plain_log.contains("3-tap"), "{plain_log}");
+    let ids = gen("2");
+    assert_eq!(ids.as_array().unwrap().len(), 12);
+    assert_eq!(ids, gen("0"));
 }
 
 #[test]
@@ -809,7 +811,9 @@ fn convert_picks_int4_for_a_dense_checkpoint_in_either_layout() {
     let f = dense_fixture();
     assert!(f.convert_output.contains("verified:"), "{}", f.convert_output);
     let dir = tempfile::tempdir().unwrap();
-    let (_, lib) = fx::build_artifact(dir.path(), 7, Variant::NATIVE).unwrap();
+    let mut o = ConvertOptions::new(&f.checkpoint, dir.path().join("library.splug"));
+    (o.recipe, o.reproducible, o.git_sha) = (RecipeId::INT4, true, revision());
+    let lib = sparkplug_format::convert(&o).unwrap();
     assert_eq!(std::fs::read(&f.artifact).unwrap(), std::fs::read(&lib.output).unwrap());
     let hf = fx::write_checkpoint(dir.path(), 7, Variant::HF).unwrap();
     let out = dir.path().join("hf.splug");

@@ -6,7 +6,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{code, fixture, run, s, stderr, stdout};
+use common::{code, fixture, revision, run, s, stderr, stdout};
 use serde_json::Value;
 use sparkplug_core::weights::{MetaKind, WeightStore};
 use sparkplug_core::ArchId;
@@ -73,6 +73,7 @@ fn a_plain_drafter_grafted_by_the_cli_verifies_and_run_speculates_losslessly_wit
     let e = &i["provenance"]["eagle3"];
     let sha = sparkplug_format::checksum::hex(&sparkplug_eagle3::sha256::sha256(&std::fs::read(&plain).unwrap()));
     assert_eq!(e["drafter"]["sha256"].as_str(), Some(sha.as_str()), "{e}");
+    assert_eq!(e["grafted_by"]["git_sha"], revision(), "{e}");
     let base = json(&run(&["convert", "--inspect", s(&f.artifact), "--json"]));
     assert_eq!(e["base"]["file_bytes"], base["header"]["file_bytes"], "{e}");
     assert_eq!(e["base"]["payload_blake3"], base["header"]["payload_blake3"], "{e}");
@@ -133,8 +134,7 @@ fn a_3tap_drafter_is_grafted_with_its_fusion_and_taps() {
     let o = run(&[&base_args[..], &["--eagle3-taps", "3,1,5"]].concat());
     assert_eq!(code(&o), 2, "{}", stderr(&o));
     let o = run(&[&base_args[..], &["--eagle3-taps", "1,3,5", "--eagle3-fc", "bf16", "--json"]].concat());
-    // No program runs the fusion yet (ADR-013 §8.4): whoever writes such an artifact is told, once.
-    assert_eq!(stderr(&o).lines().filter(|l| l.contains("WARN") && l.contains("3-tap")).count(), 1, "{}", stderr(&o));
+    assert!(!stderr(&o).contains("does not run its fusion"), "{}", stderr(&o));
     let r = json(&o);
     assert_eq!(r["kind"], "3-tap EAGLE-3");
     assert_eq!(r["taps"], serde_json::json!([1, 3, 5]));

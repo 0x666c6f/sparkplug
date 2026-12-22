@@ -11,7 +11,7 @@
 //!   the graph verifies;
 //! * [`sg_end`] moves the drafter's proposals into the next window, stores the live records
 //!   back, appends one [`SpkSgRecord`] per live entry to the pinned staging ring, and moves the
-//!   batch window on, so a batch of more than 8 slots is the same graph launched twice.
+//!   batch window on if the caller chose a graph smaller than the batch.
 //!
 //! Everything here is integer logic on control records, so the kernels (`step_graph_ffi.cu`) and
 //! these functions agree bit for bit; `tests/m2_glue.rs` compares them on the device.
@@ -35,9 +35,9 @@ pub const SPK_BV_FIRST_MASK: u32 = 0x1F;
 pub const SPK_CTL_IN_PADDING: u32 = 0x8000_0000;
 /// The staging buffer starts with its `SpkStagingView`; the record ring follows at this offset.
 pub const SPK_SG_RING_OFFSET: u64 = 128;
-/// Largest batch of one graph here. The engine's own step programs take up to 8 entries of up to 3
-/// rows (`entry_rows` in the launcher structs).
-pub const SPK_SG_MAX_ENTRIES: u32 = 8;
+/// Largest batch of one graph, with room for one draft per slot.
+pub const SPK_SG_MAX_ENTRIES: u32 = SPK_MAX_ENTRIES;
+const _: () = assert!(std::mem::align_of::<SpkSgArgs>() == 8 && std::mem::align_of::<SpkSgRecord>() == 8);
 /// Drafts a window can hold besides the committed token.
 pub const MAX_DRAFTS: u32 = 7;
 
@@ -53,7 +53,7 @@ pub struct SpkSgArgs {
     pub entry_slots: Dev,
     /// The `SpkStagingView`; 0 = nothing is published.
     pub staging: Dev,
-    /// B of the graph: 1, 2, 4 or 8.
+    /// B of the graph: 1, 2, 4, 8 or 16.
     pub entries: u32,
     /// K: drafts the graph's drafter proposes per slot.
     pub k: u32,
@@ -540,8 +540,8 @@ mod tests {
 
     fn rig(batch_size: u32, slot_ids: &[u32], records: u32) -> Rig {
         let mut m = Mem::default();
-        let work = m.alloc(8 * CTL);
-        let slots = m.alloc(8 * SLOT);
+        let work = m.alloc(u64::from(SPK_SG_MAX_ENTRIES) * CTL);
+        let slots = m.alloc(u64::from(SPK_SG_MAX_ENTRIES) * SLOT);
         let batch = m.alloc(256);
         let ctls = m.alloc(16 * CTL);
         let table = m.alloc(16 * SLOT);
@@ -650,7 +650,7 @@ mod tests {
         for bad in [
             SpkSgArgs { ctls: 0, ..good },
             SpkSgArgs { entries: 0, ..good },
-            SpkSgArgs { entries: 9, ..good },
+            SpkSgArgs { entries: 17, ..good },
             SpkSgArgs { verify: 8, ..good },
             SpkSgArgs { batch: 0, ..good },
             SpkSgArgs { entry_slots: 0, ..good },

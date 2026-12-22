@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, CTL_NUMERIC_FAULT, SPK_HEAD_FULL};
+use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, CTL_NUMERIC_FAULT, SPK_HEAD_FULL, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, DoneReason, Event, GenerateRequest, Generation, HeadConfig, HostDrafter, RequestState};
 use sparkplug_core::ids::{Position, SlotId, TokenId};
 use sparkplug_core::telemetry::PanicSite;
@@ -317,20 +317,20 @@ fn four(r: &Rig, budgets: [u32; 4]) -> [GenerateRequest; 4] {
     std::array::from_fn(|i| fixed(prompts[i], budgets[i]))
 }
 
-/// Of four requests side by side the second one ends in a numeric fault, and nothing else happens: it has said what was
+/// Of requests side by side the one in slot `bad` ends in a numeric fault, and nothing else happens: it has said what was
 /// right, and nothing of it is left; the others say all of `whole`. Returns how much it said.
-fn assert_the_second_ends_alone(what: &str, r: &Rig, ev: &[Vec<Event>], whole: &[Vec<TokenId>]) -> usize {
-    let said = emitted_tokens(&ev[1]);
-    assert!(no_numbers(&ev[1]) && whole[1].starts_with(&said), "{what}: {:?}", ev[1]);
-    assert_eq!(ev[1].iter().filter(|e| matches!(e, Event::Started { .. })).count(), !said.is_empty() as usize, "{what}");
-    for i in [0, 2, 3] {
+fn assert_one_ends_alone(what: &str, r: &Rig, ev: &[Vec<Event>], whole: &[Vec<TokenId>], bad: usize) -> usize {
+    let said = emitted_tokens(&ev[bad]);
+    assert!(no_numbers(&ev[bad]) && whole[bad].starts_with(&said), "{what}: {:?}", ev[bad]);
+    assert_eq!(ev[bad].iter().filter(|e| matches!(e, Event::Started { .. })).count(), !said.is_empty() as usize, "{what}");
+    for i in (0..ev.len()).filter(|&i| i != bad) {
         assert_eq!(emitted_tokens(&ev[i]), whole[i], "{what}: request {i}");
         assert!(finish_reason(&ev[i]).is_some(), "{what}: request {i} ended with {:?}", ev[i].last());
         assert!(!is_empty(r, i as SlotId), "{what}: slot {i} had no part in it");
     }
-    assert!(is_empty(r, 1), "{what}");
+    assert!(is_empty(r, bad as SlotId), "{what}");
     let (s, tokens) = (r.engine.stats(), ev.iter().map(|e| emitted_tokens(e).len() as u64).sum());
-    assert_eq!((s.failed, s.numeric_faults, s.completed, s.active, s.generated_tokens), (1, 1, 3, 0, tokens), "{what}: {s:?}");
+    assert_eq!((s.failed, s.numeric_faults, s.completed, s.active, s.generated_tokens), (1, 1, ev.len() as u64 - 1, 0, tokens), "{what}: {s:?}");
     assert_ne!(r.engine.health(), Health::Failed, "{what}");
     said.len()
 }
@@ -386,7 +386,7 @@ fn the_logits_of_one_entry_are_the_fault_of_its_request() {
             });
             let (r, hold) = held(RigOptions { slots: 4, default_k: k, head: head.clone(), dense, after: Some(after), ..Default::default() });
             let ev = hold.together(&r, &requests);
-            let said = assert_the_second_ends_alone(&what, &r, &ev, &whole);
+            let said = assert_one_ends_alone(&what, &r, &ev, &whole, 1);
             assert!((at..=at + k as usize).contains(&said), "{what}: {said} tokens");
             // By then all four decode, and nobody's window is of another kind. The dense model has a program for each.
             let (entry, second) = (flags.entries(), if dense.is_some() { (0, 1) } else { (1, 4) });
@@ -399,6 +399,43 @@ fn the_logits_of_one_entry_are_the_fault_of_its_request() {
         }
     }
     assert!(inside > 0, "no window began behind the token it was to be flagged at");
+}
+
+/// The same in the widest program there is, 16 requests with two rows each: whichever entry it is, one of the first eight or
+/// one behind them, and whoever samples or finds the fault, the other fifteen say what they say alone.
+#[test]
+fn an_entry_of_the_widest_program_ends_alone() {
+    const AT: usize = 12;
+    // No two of them begin with the same token.
+    let plain: Vec<_> = (0..SPK_MAX_ENTRIES).map(|i| fixed(&[100 + i, 200 + i, 300 + i], 32)).collect();
+    let whole = alone(None, &plain);
+    for (what, logprobs, host_only) in [("screen", None, false), ("host sampler", Some(1), false), ("only the host", Some(1), true)] {
+        let requests: Vec<_> = plain.iter().map(|q| GenerateRequest { logprobs, ..q.clone() }).collect();
+        for bad in [0, 7, 8, 15] {
+            let what = format!("{what}, entry {bad}");
+            let (flags, slot, from) = (Flags::default(), bad as SlotId, (requests[bad].prompt.len() - 1 + AT) as Position);
+            flags.set(slot, from);
+            let (r, hold) = held(RigOptions {
+                slots: SPK_MAX_ENTRIES,
+                max_concurrency: Some(SPK_MAX_ENTRIES),
+                queue_capacity: requests.len(),
+                default_k: 1,
+                program_rows: Some(SPK_STEP_ROWS),
+                head: HeadConfig { screen: true, ..Default::default() },
+                after: Some(if host_only { spoiled(slot, from) } else { flags.hook() }),
+                ..Default::default()
+            });
+            let ev = hold.together(&r, &requests);
+            let said = assert_one_ends_alone(&what, &r, &ev, &whole, bad);
+            assert!((AT..=AT + 1).contains(&said), "{what}: {said} tokens");
+            if !host_only {
+                assert_eq!(flags.entries(), [(bad, requests.len())], "{what}");
+                // A flag is raised once: the same prompt takes the slot, begins at its first token, and says all of it.
+                let again = hold.together(&r, &requests[bad..=bad]);
+                assert_eq!((cached(&again[0]), emitted_tokens(&again[0])), (0, whole[bad].clone()), "{what}");
+            }
+        }
+    }
 }
 
 /// The same where the windows are copies and the MTP drafts are made behind the step: the second program over the windows
@@ -422,7 +459,7 @@ fn a_fault_outlasts_the_drafts_made_behind_its_step() {
             });
             let (r, hold) = held(RigOptions { slots: 4, default_k: 2, host: Some(host), after: Some(after), ..Default::default() });
             let ev = hold.together(&r, &requests);
-            assert_the_second_ends_alone(&what, &r, &ev, &whole);
+            assert_one_ends_alone(&what, &r, &ev, &whole, 1);
             assert!(!script.on_demand().is_empty(), "{what}: no drafts were made behind a step");
             let again = hold.together(&r, &requests[1..2]);
             assert_eq!((cached(&again[0]), emitted_tokens(&again[0])), (0, whole[1].clone()), "{what}");
@@ -448,7 +485,7 @@ fn logits_that_only_the_host_finds_wrong_end_their_request_alone() {
             let from = (requests[1].prompt.len() - 1 + at) as Position;
             let (r, hold) = held(RigOptions { slots: 4, default_k: k, head: head.clone(), after: Some(spoiled(1, from)), ..Default::default() });
             let ev = hold.together(&r, &requests);
-            let said = assert_the_second_ends_alone(&what, &r, &ev, &whole);
+            let said = assert_one_ends_alone(&what, &r, &ev, &whole, 1);
             assert!(said >= at && (head.cap == 90 || said <= at + k as usize), "{what}: {said} tokens");
         }
     }
@@ -491,7 +528,7 @@ fn a_text_that_gives_no_numbers_ends_its_request_alone() {
             let what = format!("K = {k}, {head:?}, logprobs {logprobs:?}, dense {dense:?}: token {bad} {place}");
             let (r, hold) = held(o(Some(bad)));
             let ev = hold.together(&r, asked);
-            let said = assert_the_second_ends_alone(&what, &r, &ev, &whole);
+            let said = assert_one_ends_alone(&what, &r, &ev, &whole, 1);
             match least {
                 None => assert_eq!(said, 0, "{what}"),
                 Some(least) => assert!((least..=j + 1).contains(&said), "{what}: {said} tokens, and it is token {j}"),

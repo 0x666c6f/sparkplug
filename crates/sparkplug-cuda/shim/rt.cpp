@@ -216,6 +216,7 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
 
 extern "C" void spk_rt_destroy(SpkRt* rt) {
   if (!rt) return;
+  if (rt->capturing) spk_rt_graph_end(rt, nullptr);
   cudaStreamSynchronize(rt->side);
   cudaStreamSynchronize(rt->stream);
   trace_report(rt);
@@ -263,14 +264,14 @@ extern "C" SpkStatus spk_rt_register(SpkRt* rt, void* host, uint64_t bytes, uint
 }
 
 extern "C" SpkStatus spk_rt_unregister(SpkRt* rt, void* host) {
-  if (!rt || !host) return SPK_E_INVALID;
+  if (!rt || !host) return spk_fail(rt, SPK_E_INVALID, "spk_rt_unregister: null argument");
   SPK_CUDA(rt, cudaStreamSynchronize(rt->stream));
   SPK_CUDA(rt, cudaHostUnregister(host));
   return SPK_OK;
 }
 
 extern "C" SpkStatus spk_rt_alloc(SpkRt* rt, uint64_t bytes, uint32_t mem_class, void** host, void** dev) {
-  if (!rt || !host || !dev) return SPK_E_INVALID;
+  if (!rt || !host || !dev) return spk_fail(rt, SPK_E_INVALID, "spk_rt_alloc: null argument");
   if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "allocation during a graph capture");
   *host = nullptr;
   *dev = nullptr;
@@ -341,7 +342,7 @@ extern "C" SpkStatus spk_rt_copy(SpkRt* rt, void* dst, const void* src, uint64_t
 }
 
 extern "C" SpkStatus spk_rt_advise(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t advice) {
-  if (!rt || !dev) return SPK_E_INVALID;
+  if (!rt || !dev) return spk_fail(rt, SPK_E_INVALID, "spk_rt_advise: null argument");
   if (advice != SPK_ADVISE_READ_MOSTLY) return spk_fail(rt, SPK_E_INVALID, "unknown advice %u", advice);
   cudaMemLocation loc;
   loc.type = cudaMemLocationTypeDevice;
@@ -354,11 +355,15 @@ extern "C" SpkStatus spk_rt_advise(SpkRt* rt, const void* dev, uint64_t bytes, u
   return SPK_OK;
 }
 
+static void reset_lanes(SpkRt* rt) {
+  rt->lane = 0;
+  rt->forked = rt->room = 0;
+}
+
 extern "C" SpkStatus spk_rt_graph_begin(SpkRt* rt) {
   if (!rt) return SPK_E_INVALID;
   if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "a capture is already open");
-  rt->lane = 0;
-  rt->forked = rt->room = 0;
+  reset_lanes(rt);
   cudaError_t e = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeThreadLocal);
   if (e != cudaSuccess) {
     cudaGetLastError();
@@ -393,20 +398,29 @@ extern "C" SpkStatus spk_rt_join(SpkRt* rt) {
   cudaEvent_t ev = rt->ev[rt->ev_next++ % SPK_LANE_EVENTS];
   SPK_CUDA(rt, cudaEventRecord(ev, rt->side));
   SPK_CUDA(rt, cudaStreamWaitEvent(rt->stream, ev, 0));
-  rt->lane = 0;
-  rt->forked = rt->room = 0;
+  reset_lanes(rt);
   return SPK_OK;
 }
 
 extern "C" SpkStatus spk_rt_graph_end(SpkRt* rt, SpkGraph** out) {
-  if (!rt || !out) return SPK_E_INVALID;
+  if (!rt) return spk_fail(rt, SPK_E_INVALID, "spk_rt_graph_end: null argument");
   if (!rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "no capture is open");
+  /* Even an invalidated capture must end on the origin. Eager launches can follow
+   * immediately, without another graph_begin to restore the main lane. */
+  const bool unjoined = rt->forked;
   rt->capturing = 0;
+  reset_lanes(rt);
   cudaGraph_t g = nullptr;
   cudaError_t e = cudaStreamEndCapture(rt->stream, &g);
   if (e != cudaSuccess || !g) {
+    if (g) cudaGraphDestroy(g);
     cudaGetLastError();
     return spk_fail(rt, SPK_E_CAPTURE, "cudaStreamEndCapture: %s", cudaGetErrorString(e));
+  }
+  if (!out || unjoined) {
+    cudaGraphDestroy(g);
+    cudaGetLastError();  /* A failed event operation can still be pending after a successful end. */
+    return out ? spk_fail(rt, SPK_E_CAPTURE, "capture ended inside a fork") : SPK_OK;
   }
   cudaGraphExec_t x = nullptr;
   e = cudaGraphInstantiate(&x, g, rt->side_prio ? cudaGraphInstantiateFlagUseNodePriority : 0);
@@ -428,7 +442,7 @@ extern "C" SpkStatus spk_rt_graph_end(SpkRt* rt, SpkGraph** out) {
 }
 
 extern "C" SpkStatus spk_rt_graph_launch(SpkRt* rt, SpkGraph* g) {
-  if (!rt || !g) return SPK_E_INVALID;
+  if (!rt || !g) return spk_fail(rt, SPK_E_INVALID, "spk_rt_graph_launch: null argument");
   if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "graph launch during a capture");
   SPK_CUDA(rt, cudaGraphLaunch(g->exec, rt->stream));
   return SPK_OK;

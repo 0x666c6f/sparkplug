@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 use sparkplug_core::backend::SPK_FULL_K_ENTRIES;
+use sparkplug_core::cpu_affinity::CpuAffinity;
+use sparkplug_core::engine::{DEFAULT_STEP_BATCH, MAX_STEP_BATCH};
 
 use super::{boolean, parse_size};
 
@@ -106,7 +108,7 @@ pub struct EngineArgs {
     pub max_context: u32,
     /// Default K (draft tokens per step), the most of them where `--k-policy` is `auto`; 0 is exact
     /// decode without the drafter. Above 2 a slot keeps a state ring of K + 2 entries, and a step
-    /// program its 24 rows: K drafts a slot for up to 24 ÷ (1 + K) of them. The tokens are the same
+    /// program has room for 32 rows across all slots. The tokens are the same
     /// at every K.
     #[arg(long, env = "SPARKPLUG_MTP_K", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=7))]
     pub mtp_k: u8,
@@ -118,6 +120,12 @@ pub struct EngineArgs {
     /// Prepare the artifact after the device context instead of beside it (to compare start-up times).
     #[arg(long, env = "SPARKPLUG_SERIAL_START", value_parser = boolean(), hide = true)]
     pub serial_start: bool,
+    /// The CPUs the threads run on. `off` leaves that to the system. `auto` takes the fast ones where Linux
+    /// says which those are: the best cluster of them for the engine thread, the others for everything
+    /// else. A list such as `5-9,15-19` is for all threads alike. What cannot be had here is left out, and
+    /// the log says what came of it. The tokens are the same either way.
+    #[arg(long, env = "SPARKPLUG_CPU_AFFINITY", default_value = "off", value_name = "off|auto|LIST")]
+    pub cpu_affinity: CpuAffinity,
     #[arg(long, env = "SPARKPLUG_ROUTER_MIN_K", default_value_t = 6)]
     pub router_min_k: u32,
     #[arg(long, env = "SPARKPLUG_ROUTER_CUM_MASS", default_value_t = 0.90)]
@@ -149,12 +157,12 @@ pub struct EngineArgs {
     pub no_dual_stream: bool,
     /// The most decoding slots one step program advances together; 1 runs a program per slot, one
     /// after the other. The tokens are the same either way.
-    #[arg(long, env = "SPARKPLUG_STEP_BATCH", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=8))]
+    #[arg(long, env = "SPARKPLUG_STEP_BATCH", default_value_t = DEFAULT_STEP_BATCH, value_parser = clap::value_parser!(u32).range(1..=MAX_STEP_BATCH as i64))]
     pub step_batch: u32,
     /// With `--k-policy fixed`, and for requests that name their K: the most slots a step program makes
     /// so many drafts for; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are
     /// the same either way.
-    #[arg(long, env = "SPARKPLUG_MTP_FULL_BATCH", default_value_t = SPK_FULL_K_ENTRIES, value_parser = clap::value_parser!(u32).range(0..=8))]
+    #[arg(long, env = "SPARKPLUG_MTP_FULL_BATCH", default_value_t = SPK_FULL_K_ENTRIES, value_parser = clap::value_parser!(u32).range(0..=MAX_STEP_BATCH as i64))]
     pub mtp_full_batch: u32,
     /// Send the experts' hidden activations of a prefill pass through a ring that fits the device's L2
     /// instead of writing all of them to memory first: 622 MiB less scratch. The tokens are the same
@@ -165,7 +173,7 @@ pub struct EngineArgs {
     pub drafts: crate::wire::drafter::DraftArgs,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is
     /// finished from the full logits and counted as a host step.
-    #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = 0)]
+    #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = sparkplug_core::engine::HeadConfig::default().audit_every)]
     pub head_audit: u32,
     /// Step programs as replayed CUDA graphs, or (`none`) launched kernel by kernel.
     #[arg(long, env = "SPARKPLUG_PRECAPTURE", default_value = "default")]

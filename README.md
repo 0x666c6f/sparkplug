@@ -108,7 +108,7 @@ sparkplug convert \
   --from-safetensors /path/to/nemochonk-nano \
   --w25 /path/to/moe_wht64_ldlq_225.bin \
   --shortlist /path/to/shortlist.json \
-  --dry-run
+  -o nemochonk-nano.splug --dry-run
 
 # Convert and verify checksums
 sparkplug convert \
@@ -122,7 +122,23 @@ sparkplug convert --inspect nemochonk-nano.splug
 sparkplug convert --verify nemochonk-nano.splug
 ```
 
-> Without `--shortlist`, the artifact supports `K = 0` only. Use `--recipe` to select `auto` (default), `w25-int4-mxfp8`, `mxfp4`, `int4`, `packed-int4` (Muse-Glimmer's INT4 release), `fp8`, `nvfp4` (Qwen4's NVFP4 release), or `int4-fp8`.
+#### Where the inputs come from
+
+| Input | Source |
+|---|---|
+| Checkpoint, 63 GB | `hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir DIR` |
+| `--w25`: the routed experts at 2.25 bits per weight, 25 GB | `hf download andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw moe_wht64_ldlq_225.bin --local-dir DIR`. The author of [spark.cu](https://github.com/andginja/spark.cu) made it and publishes it, not this project; it falls under the licence of the weights. `convert` imports such a file and cannot make one |
+| `--shortlist`: the tokens that the drafter may draft | A JSON array of token ids, strictly increasing, its length a multiple of 256. The benchmarks above used a list of 44,800, which this project has not published |
+
+- **To check the W25 file:** on 2026-12-22 Hugging Face lists it with 25,367,181,120 bytes and the SHA-256 `d58c8434686697d03febe30220b7c1012bd8f3db1103b4fa64bef95a345beadc`.
+- **Without a W25 file**, `--recipe mxfp4` keeps the checkpoint's own experts at 4.25 bits. The artifact then has 54 GB, not 32, and decodes more slowly.
+- **Without a shortlist**, the artifact supports `K = 0` only: no speculative decoding. A list decides which tokens can be drafted, and so how often a draft is right, but never the text. For a start, take the first 44,800 ids: the special tokens and the lowest ranks of the tokenizer. How often its drafts are accepted has not been measured.
+
+  ```bash
+  python3 -c 'import json; print(json.dumps(list(range(44800))))' > shortlist.json
+  ```
+
+> Use `--recipe` to select `auto` (default), `w25-int4-mxfp8`, `mxfp4`, `int4`, `packed-int4` (Muse-Glimmer's INT4 release), `fp8`, `nvfp4` (Qwen4's NVFP4 release), or `int4-fp8`.
 
 ### 2. Preflight Check (`doctor`)
 
@@ -194,7 +210,7 @@ print("\n", stream.answer.usage)
 
 ## Configuration & Common Flags
 
-Every CLI flag can also be passed via environment variable or a TOML file (`--config FILE` / `SPARKPLUG_CONFIG`). Precedence: **CLI flag > environment variable > config file**.
+Every flag can also stand in a TOML file (`--config FILE` / `SPARKPLUG_CONFIG`). The global flags and all flags of `serve` have an environment variable as well, which `run`, `bench` and `doctor` read for the flags they share with `serve`. The flags of `convert` have none. Precedence: **CLI flag > environment variable > config file**.
 
 ### Global Flags
 
@@ -219,7 +235,7 @@ Every CLI flag can also be passed via environment variable or a TOML file (`--co
 | `--mtp-k` | `SPARKPLUG_MTP_K` | `2` | MTP draft depth (`0..=7`; `0` disables speculative decoding) |
 | `--k-policy` | `SPARKPLUG_K_POLICY` | `auto` (`serve`) / `fixed` (`run`, `bench`) | Adaptive (`auto`) or fixed draft count per step |
 | `--drafter` | `SPARKPLUG_DRAFTER` | `mtp` | Who drafts: the MTP drafter alone, or also the text a request has seen so far (`mtp` or `hybrid`) |
-| `--step-batch` | `SPARKPLUG_STEP_BATCH` | `8` | Maximum batch size per decode step (`1..=8`) |
+| `--step-batch` | `SPARKPLUG_STEP_BATCH` | `16` | Maximum streams per decode program (`1..=16`) |
 | `--checkpoint-budget` | `SPARKPLUG_CHECKPOINT_BUDGET` | `4GiB` | In-memory prefix-cache checkpoint budget |
 | `--ram-tier` | `SPARKPLUG_RAM_TIER` | `0` | Optional host-RAM prefix-cache tier size |
 | `--self-check` | `SPARKPLUG_SELF_CHECK` | `auto` | Periodic health self-check (`auto`, `off`, or path) |

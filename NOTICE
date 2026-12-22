@@ -7,9 +7,30 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 Third-party notices
 -------------------------------------------------------------------------------
 
-spark.cu
-  Kernels in crates/sparkplug-cuda/kernels/ that are derived from spark.cu
-  (W25 / MXFP4 routed-expert decode and prefill paths) carry this notice:
+spark.cu (https://github.com/andginja/spark.cu)
+  These files are derived in part from spark.cu. Each says at its head what it
+  takes from there, with the copyright line of the licence below:
+
+  W25 experts: the codebook and the lookup in it, the rotation, decode, prefill
+    crates/sparkplug-cuda/kernels/k03_linear.cu
+    crates/sparkplug-cuda/kernels/k03_linear.cuh
+    crates/sparkplug-cuda/kernels/k06_batch.cu
+    crates/sparkplug-cuda/kernels/k06_experts.cu
+    crates/sparkplug-cuda/kernels/k06_experts.cuh
+    crates/sparkplug-cuda/kernels/k07_ring.cu
+    crates/sparkplug-cuda/kernels/k13_screen.cu
+  MXFP4 experts with packed scales
+    crates/sparkplug-cuda/kernels/k08_s2.cu
+    crates/sparkplug-cuda/kernels/k08_s2.cuh
+    crates/sparkplug-mxfp4s2/src/scales.rs
+  The 3-tap drafter
+    crates/sparkplug-eagle3/src/arch.rs
+    crates/sparkplug-eagle3/src/forward.rs
+    crates/sparkplug-eagle3/src/inventory.rs
+  Copies of three of the kernels
+    tools/p4_p5_proto/kernels/k07_ring.cu
+    tools/p4_p5_proto/kernels/k08_s2.cu
+    tools/p4_p5_proto/kernels/k08_s2.cuh
 
     MIT License
     Copyright (c) 2026 André Ginja
@@ -31,6 +52,93 @@ spark.cu
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+Results of other projects
+  sparkplug has to give the same prompts, tokens and numbers as the projects
+  below, and to read their files. What is named here is sparkplug's own code,
+  written after the source or the output of the project.
+
+  mistral_common (https://github.com/mistralai/mistral-common)
+  Apache License 2.0, Copyright 2024 Mistral AI
+  The prompts of Mistral's models; its output is the golden data of the tests
+    crates/sparkplug-core/src/chat.rs
+    crates/sparkplug-server/src/template/
+    sdk/python/sparkplug_client/_mistral.py
+    crates/sparkplug-format/tests/data/tok_golden_v15.json
+    tests/golden/ttok/
+
+  tiktoken (https://github.com/openai/tiktoken)
+  MIT License
+  The order in which a tokenizer merges the bytes of a word
+    crates/sparkplug-format/src/tekken.rs
+
+  transformers (https://github.com/huggingface/transformers)
+  Apache License 2.0, Copyright 2018- The Hugging Face team
+  The formulae of rotary embeddings and the defaults of configurations; its
+  output is reference data of the tests
+    crates/sparkplug-format/src/convert/dense.rs
+    crates/sparkplug-format/src/convert/muse.rs
+    crates/sparkplug-format/src/convert/rope.rs
+    crates/sparkplug-format/tests/data/
+    crates/sparkplug-models/tests/data/
+
+  tokenizers (https://github.com/huggingface/tokenizers)
+  Apache License 2.0
+  The file format of its tokenizers
+    crates/sparkplug-format/src/tokenizer_json.rs
+
+  vLLM (https://github.com/vllm-project/vllm)
+  Apache License 2.0
+  The activation of an expert, and the quantizers of a fork of vLLM, the
+  baseline of docs/SPEC.md
+    crates/sparkplug-core/src/numerics.rs
+    crates/sparkplug-format/src/formats/int4.rs
+    crates/sparkplug-format/src/formats/mxfp8.rs
+    crates/sparkplug-format/src/formats/q2.rs
+
+  Qwen4 (https://huggingface.co/Qwen/Qwen4-35B-A3B)
+  Apache License 2.0, Copyright 2026 Alibaba Cloud
+  The prompts of Qwen4 (encoding_qwen4.py)
+    crates/sparkplug-format/src/chat/qwen4.rs
+    crates/sparkplug-server/src/template/qwen4.rs
+    sdk/python/sparkplug_client/_qwen4.py
+
+  SGLang (https://github.com/sgl-project/sglang)
+  Apache License 2.0, Copyright 2023-2024 SGLang Team
+  How the arguments of Qwen4's tool calls are read (qwen4_detector.py)
+    crates/sparkplug-server/src/template/calls.rs
+
+  Muse-Glimmer (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+  Apache License 2.0
+  The prompts of Muse-Glimmer (chat_template.jinja)
+    crates/sparkplug-format/src/chat/muse.rs
+    crates/sparkplug-server/src/template/muse.rs
+    sdk/python/sparkplug_client/_muse.py
+
+  DFlash (https://github.com/z-lab/dflash)
+  MIT License, Copyright (c) 2026 Z Lab
+  The DFlash-2 drafter of Muse-Glimmer
+    crates/sparkplug-core/src/reference/v3/dflash.rs
+    crates/sparkplug-models/src/dflash.rs
+
+  NVIDIA Model Optimizer (https://github.com/NVIDIA/Model-Optimizer)
+  Apache License 2.0
+  The layout of NVFP4
+    crates/sparkplug-core/src/layouts/nvfp4.rs
+    crates/sparkplug-format/tests/data/nvfp4_ref.json
+
+  cuda-rust (https://github.com/NVIDIA/cuda-rust)
+  Apache License 2.0, Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES
+  The layout of padded expert groups, and ideas for narrow products, in two
+  prototypes
+    crates/sparkplug-cuda/prototypes/k03_small_m/
+    crates/sparkplug-cuda/prototypes/p1_mxf4/
+
+  CUTLASS (https://github.com/NVIDIA/cutlass)
+  BSD 3-Clause License,
+  Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES
+  The layout of an operand of the tensor cores, in an emulator for tests
+    crates/sparkplug-cuda/prototypes/hosttest/emu/mxf4_emu.h
 
 Model weights
   sparkplug distributes no model weights and no .splug artifact of any real

@@ -48,9 +48,16 @@ All notable changes to this project are documented in this file. The format is b
   backend; there are no GPU kernels for it yet ([ADR-016](docs/ADRs/ADR-016-qwen4-release.md)).
 - The Qwen4 program can draft one or two tokens a step with the model's own draft layer (`with_drafts`). No command uses
   it yet. `sparkplug convert --shortlist` says which tokens the layer may draft.
+- `--cpu-affinity off|auto|LIST` (`SPARKPLUG_CPU_AFFINITY`) says which CPUs the threads of `serve`, `run` and `bench` run
+  on. `auto` finds the fast ones of a machine that has slower ones too and gives the engine thread a cluster of its own:
+  15-19 on a GB10, and 5-9 to all other threads. It is off by default, and what it is worth has not been measured on a
+  GPU yet ([docs/OPS_DEPLOY.md](docs/OPS_DEPLOY.md) §4).
 
 ### Changed
 
+- When its memory is full, the prefix cache keeps longest what the next request with the same beginning resumes from: the
+  points where requests have parted from a cached conversation go after its regular checkpoints, and the deepest
+  checkpoint before the end of a conversation goes last.
 - `--host-drafter off|hybrid` is now `--drafter mtp|hybrid`. The old flag still works. The variable is now
   `SPARKPLUG_DRAFTER`, and the key in a configuration file `drafter`.
 - `--k-policy auto` plans the steps of all requests together: which of them share a step, and how many drafts it checks.
@@ -89,6 +96,14 @@ All notable changes to this project are documented in this file. The format is b
 - A stop no longer gives an engine that hangs time to save.
 - A stop lets the engine finish every request that it has taken. One that it had taken a moment before was refused with
   503 `shutting_down`, or its stream ended with that error, as if it still waited for a slot.
+- `Bearer` in `Authorization: Bearer KEY` may be written in any case, as RFC 9110 has it. `bearer` was refused with 401.
+- An artifact names the commit of the `sparkplug` that wrote it (`converter.git_sha` in its provenance, and
+  `eagle3.grafted_by.git_sha` after a graft), which was always `unknown`. With `--reproducible`, two commits that convert
+  alike therefore write files that differ there; the payload, its digest and the `uuid` are the same.
+- An error of the CUDA backend gives the shim's reason also for a call that is invalid or not supported. It had named
+  the kernel alone.
+- The files derived from spark.cu carry its copyright and licence at their head, and NOTICE lists them. It also names the
+  projects whose prompts, tokens, numbers and file formats sparkplug reproduces.
 
 ## [0.1.0] - 2026-12-22
 

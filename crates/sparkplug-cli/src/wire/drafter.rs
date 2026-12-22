@@ -234,9 +234,8 @@ mod tests {
     fn step_sim() -> Value {
         let line = CostLine::default();
         let ms = |slots, window, drafter| line.program_ms(slots, window, drafter);
-        let steps = (1..=8).flat_map(|slots| (1..=8.min(24 / slots)).map(move |window| (slots, window))).map(|(slots, window)| {
-            let draft: Vec<f64> = (1..=24 / slots - 1).take(7).map(|n| ms(slots, window, Drafter::Draft(n as u8))).collect();
-            let draft = if draft.len() < 2 { vec![draft[0], draft[0] + 1.0] } else { draft };
+        let steps = (1..=16).flat_map(|slots| (1..=8.min(32 / slots)).map(move |window| (slots, window))).map(|(slots, window)| {
+            let draft: Vec<f64> = (1..=32 / slots - 1).take(7).map(|n| ms(slots, window, Drafter::Draft(n as u8))).collect();
             json!({"streams": slots, "window": window, "rows": slots * window, "off": ms(slots, window, Drafter::Off), "track": ms(slots, window, Drafter::Track), "draft": draft})
         });
         json!({"format": "sparkplug-step-costs/1", "unit": "ms", "kind": "[ESTIMATE]", "measured": [], "steps": steps.collect::<Vec<_>>()})
@@ -251,7 +250,9 @@ mod tests {
             given(&["--step-costs", path.to_str().unwrap()]).map(|d| d.costs())
         };
         let (table, line) = (of(&step_sim()).unwrap(), CostLine::default());
-        for (slots, window, drafter) in [(1, 8, Drafter::Track), (1, 3, Drafter::Draft(2)), (8, 2, Drafter::Draft(1)), (3, 8, Drafter::Off)] {
+        for (slots, window, drafter) in
+            [(1, 8, Drafter::Track), (1, 3, Drafter::Draft(2)), (8, 2, Drafter::Draft(1)), (16, 2, Drafter::Draft(1)), (3, 8, Drafter::Off)]
+        {
             assert_eq!(table.program_ms(slots, window, drafter), line.program_ms(slots, window, drafter));
         }
         // A step that was timed takes what it took.

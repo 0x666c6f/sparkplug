@@ -93,11 +93,12 @@ def cost(call, rows, streams, reread=REREAD, build=Build()):
     elif call.what == "router":
         more = ROUTER_US
     elif call.what == "head screen":
-        more = by_kernel(HEAD_US, rows)
+        # No timings above 24 rows. Scale the last tile by the new tile width.
+        more = by_kernel(HEAD_US, rows) if rows <= 24 else HEAD_US[24] * 32 / 24
         if build.heads != "once":
-            more += by_kernel(OLDER_HEAD_US["512 threads" if build.heads == "512 threads" else "spilling"], rows)
+            more += by_kernel(OLDER_HEAD_US["512 threads" if build.heads == "512 threads" else "spilling"], min(rows, 24))
     elif call.what == "draft head":
-        more = by_kernel(DRAFT_HEAD_US, rows)
+        more = sum(by_kernel(DRAFT_HEAD_US, n) for n in limits.split_rows(rows, 8))
     return moved, LAUNCH_US * len(call.launches) + moved / GB_S / 1e3 + more
 
 

@@ -2,7 +2,8 @@
 
 **Status:** accepted (2026-12-20), amended (2026-12-22: one checkpoint per request off the grid, at its
 prompt's last token), amended (2026-12-22: one prefix tree over all slots, a RAM tier for what they lose,
-and only whole states are copied out)
+and only whole states are copied out), amended (2026-12-22: the budget takes branch checkpoints after the
+anchors, and the deepest checkpoint before the tails last)
 
 Each slot keeps contiguous, position-indexed KV rows and indexer keys for every position, and GDP
 checkpoints only at selected multiples of 64 tokens: the two most recent (tail), the ends of recent
@@ -45,7 +46,10 @@ a previous one.
   are a length. A 131,072-token slot is 778,567,680 B; a 524,288-token slot 3,114,270,720 B `[TOOL]`.
 - **Retention.** Tail: 2 per slot, never evicted while the slot lives. Turn: last 8 turns per slot.
   Anchor: every 4,096 tokens. One budget (default 4 GiB, 151 checkpoints `[ESTIMATE: 2³² ÷ 28,409,856]`);
-  eviction takes turn checkpoints of the least recently used slot first.
+  eviction begins with the least recently used slot, and there with turn checkpoints, then anchors, the finest
+  spacing first. The turn checkpoints where prompts have parted from a cached history (branch) go after those, and
+  the deepest checkpoint before the tails goes last. Both are what the next prompt with the same beginning resumes
+  from: without them it falls back to a coarse anchor.
 - **Production.** In prefill the GDP scan writes exactly the grid positions the pool asks for. In decode,
   the state ring already holds the state after each row of the window, so a checkpoint at a crossed grid
   position is one copy of a ring entry (28.4 MB once per 64 tokens).

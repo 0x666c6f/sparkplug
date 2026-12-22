@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT
+ *
+ * Derived in part from spark.cu (https://github.com/andginja/spark.cu): the packed scales of MXFP4 experts.
+ * Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE. */
+
 /* k08_s2.cuh — MXFP4-S2: the scales of an MXFP4 expert as a base and 2-bit deltas a row (ADR-013 §4).
  *
  * An MXFP4 row has an E8M0 exponent, a byte, per 32 columns: 24 a row of W1 [4096, 768], 128 a row of

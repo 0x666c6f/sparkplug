@@ -145,6 +145,9 @@ impl Backend for RefM2 {
         self.graphs.push(list);
         Ok(GraphId(self.graphs.len() as u32 - 1))
     }
+    fn abort_graph(&mut self) {
+        self.recording = None;
+    }
     fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
         if self.recording.is_some() {
             return Err(BackendError::Capture("a graph cannot be launched inside a capture".into()));

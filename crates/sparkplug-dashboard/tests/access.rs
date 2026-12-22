@@ -37,9 +37,11 @@ async fn with_a_key_the_page_loads_and_the_data_needs_it() {
         assert_eq!(status(&app, uri, &[]).await, 200, "{uri}");
     }
     for uri in DATA.into_iter().chain([STREAM]) {
-        assert_eq!(status(&app, uri, &[("authorization", "Bearer s3cret")]).await, 200, "{uri}");
+        for right in ["Bearer s3cret", "bearer s3cret", "BEARER s3cret"] {
+            assert_eq!(status(&app, uri, &[("authorization", right)]).await, 200, "{uri} with {right:?}");
+        }
         assert_eq!(status(&app, uri, &[]).await, 401, "{uri}");
-        for wrong in ["Bearer s3cre", "Bearer s3cret2", "Bearer ", "Bearer", "bearer s3cret", "s3cret", "Basic s3cret", "Bearer  s3cret"] {
+        for wrong in ["Bearer s3cre", "Bearer s3cret2", "bearer S3CRET", "Bearer ", "Bearer", "s3cret", "Basic s3cret", "Bearer  s3cret"] {
             assert_eq!(status(&app, uri, &[("authorization", wrong)]).await, 401, "{uri} with {wrong:?}");
         }
     }

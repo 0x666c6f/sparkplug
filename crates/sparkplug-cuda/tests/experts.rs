@@ -319,7 +319,7 @@ fn step_bits<B: Backend>(fmt: Fmt, b: &mut B, args: &SpkExpertArgs, n: u32, x: &
 }
 
 fn window_rows_have_their_bits_alone(fmt: Fmt) {
-    // K06 takes up to 24 rows (the windows of several slots), K08 a row per slot.
+    // K06 takes up to 32 rows (the windows of several slots), K08 a row per slot.
     let most = if fmt == Fmt::W25 { SPK_STEP_ROWS } else { SPK_MAX_ENTRIES };
     let mut b = CudaBackend::new().expect("backend");
     let (window, n) = setup_rows(fmt, &mut b, most);
@@ -347,7 +347,7 @@ fn window_rows_have_their_bits_alone(fmt: Fmt) {
 /// The same steps against the reference, through the shadow backend.
 #[test]
 fn a_window_whose_rows_share_experts_meets_the_reference() {
-    for (fmt, counts) in [(Fmt::W25, &[2u32, 3, 4, 5, 6, 7, 8, 12, 16, 24][..]), (Fmt::Fp4, &[2, 3, 4, 5, 6, 7, 8][..])] {
+    for (fmt, counts) in [(Fmt::W25, &[2u32, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32][..]), (Fmt::Fp4, &[2, 3, 4, 5, 6, 7, 8, 9, 16][..])] {
         let (mut b, parity) = ShadowBackend::new().expect("backend");
         let (args, n) = setup_rows(fmt, &mut b, *counts.last().unwrap());
         for &rows in counts {
@@ -487,7 +487,7 @@ fn time_a_batch_of_windows() {
 
 /// Timing aid, not a check: the experts of one block over the rows of a step program. A row of the
 /// trunk takes 8 or 9 routes (8.46 on average) to experts drawn evenly from 92, the occupancy model of
-/// CUDA_KERNELS.md K06; one of the drafter (`SPK_TIME_FP4=1`, up to eight rows) ten from 128.
+/// CUDA_KERNELS.md K06; one of the drafter (`SPK_TIME_FP4=1`, up to sixteen rows) ten from 128.
 #[test]
 #[ignore = "timing aid"]
 fn time_the_rows_of_a_step() {
@@ -496,7 +496,7 @@ fn time_the_rows_of_a_step() {
     let (pool, fewest, more) = if fmt == Fmt::W25 { (92u32, 8usize, 46) } else { (128, 10, 0) };
     let mut b = CudaBackend::new().expect("backend");
     let (mut args, n) = setup_as(fmt, &mut b, 0, 43, 1);
-    for rows in only.unwrap_or(vec![3, 4, 6, 8, 12, 16, 24]).into_iter().filter(|&r| fmt == Fmt::W25 || r <= 8) {
+    for rows in only.unwrap_or(vec![3, 4, 6, 8, 12, 16, 24, 32]).into_iter().filter(|&r| fmt == Fmt::W25 || r <= SPK_MAX_ENTRIES) {
         let r = rows as usize;
         let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(91 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
         args.a = put(&mut b, &f32_to_f16_bytes(&x), MemClass::Scratch);

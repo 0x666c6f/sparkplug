@@ -317,6 +317,21 @@ fn bench_decode_speculates_by_default() {
     assert!(r["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", r["mtp"]);
 }
 
+/// `--cpu-affinity` takes CPUs from the threads of the run. The report says what was asked for, and of the
+/// host how many it has, not how many were left.
+#[cfg(target_os = "linux")]
+#[test]
+fn bench_names_the_cpus_of_the_host_whatever_it_ran_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("pinned.json");
+    let one = sparkplug_core::cpu_affinity::allowed().unwrap().iter().last().unwrap().to_string();
+    let o = bench(&fixture().artifact, "decode", &["--max-tokens", "4", "--warm-passes", "1", "--cpu-affinity", &one, "--report", s(&report)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let r = json(&report);
+    assert_eq!(r["config"]["engine"]["cpu_affinity"], one);
+    assert_eq!(r["host"]["cpus"], std::thread::available_parallelism().unwrap().get());
+}
+
 /// `bench` with K as its axis: `--k 0,1,2,auto`.
 fn bench_over_k(axis: &str, args: &[&str]) -> std::process::Output {
     run(&[&["bench", "--k", axis], args].concat())

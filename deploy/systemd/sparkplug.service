@@ -67,6 +67,13 @@ RestartPreventExitStatus=2 3 4 5 6 7
 LimitMEMLOCK=infinity
 LimitNOFILE=65536
 
+# Not set: Linux may run the server on any CPU. On a GB10 the ten fast ones (Cortex-X925) are 5-9 and 15-19, one
+# range to an L3, and this line keeps all processes of the unit on them. The numbers are for a GB10 alone: on
+# another machine they are other CPUs, and where there are none of these the unit does not start.
+# SPARKPLUG_CPU_AFFINITY=auto (sparkplug.env) finds the fast ones on any machine, gives one cluster to the engine
+# thread and the other to the rest, and goes together with this line (OPS_DEPLOY.md section 4).
+#CPUAffinity=5-9 15-19
+
 StateDirectory=sparkplug
 StateDirectoryMode=0750
 CacheDirectory=sparkplug

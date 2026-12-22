@@ -411,6 +411,9 @@ impl Backend for TreeSink<'_> {
     fn end_graph(&mut self) -> Result<GraphId, BackendError> {
         self.inner.end_graph()
     }
+    fn abort_graph(&mut self) {
+        self.inner.abort_graph()
+    }
     fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
         self.inner.run_graph(g)
     }

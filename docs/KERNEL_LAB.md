@@ -28,15 +28,14 @@ windows of eight rows, one read per expert for all rows, and a faster head scree
 - **R2:** K09 takes a window of eight rows, because parts of its block share memory (§3.1).
 - **R4:** the kernel that reads each expert once keeps five things, and so gives every row the bits it had (§3.2).
   It saved 37 to 50 % of what its bytes promise at 8 rows, 43 to 46 % at 16 and 36 % at 24 (§3.3).
-- **R6** brought the head screen of 24 rows from 3.6 to 3.3 ms. The steps the engine runs by default have at most 16.
+- **R6** brought the head screen of 24 rows from 3.6 to 3.3 ms. At the default concurrency of eight, K = 1 gives 16 rows.
 - **Bytes explain a step's time:** what `plan.py` counts, at 225 GB/s, is 82 to 99 % of the measured step from 3
   rows to 24 (§3.4). `tools/step_sim` makes a time of them, within 5 % of 48 of the 49 steps timed so far.
 - **A step of eight streams needs 75 different experts a layer** for its 135 routes. That was counted. This document
   used to say about 85, read off the time of the forks (§3.4).
 - **At eight streams the experts end last:** for 2.8 of 36.1 ms only they run. It was 5.7 of 37.2 before they started
   earlier in a block, 5fcf539 (§3.5).
-- **16 streams in one step:** three launchers the engine uses refuse 16 × 1 rows, two more refuse 16 × 2, and K03
-  and K08 change to other kernels without a word (§3.7).
+- **16 streams in one step:** the launchers accept 16 × 1 and 16 × 2 on the CPU recorder (§3.7).
 
 ## 1. The tools
 
@@ -202,7 +201,7 @@ rows it took 36.0 µs a launch, against 29.6 for layout 3 `[MEASURED: 3a718e6]`.
 `k_expert_line` reads an expert's W2 once per route and its W1 once per three routes. R4, `k06_batch.cu`, reads each
 once for up to eight. A stream's tokens must not depend on its company, so every row must keep its bits.
 
-The model finds R4's sums equal to the line kernel's for 1 to 24 rows in K06 and 1 to 8 in K08, whoever shares
+The model finds R4's sums equal to the line kernel's for 1 to 32 rows in K06 and 1 to 16 in K08, whoever shares
 an expert `[MEASURED: CPU model]`. The kernel keeps:
 
 1. the columns that share an MMA, and their K slots (`k06_order.py` prints them);
@@ -347,7 +346,7 @@ Shared memory `[MEASURED: the launchers on the CPU, and the compiler]`:
 |---|---:|---:|
 | K09, window of 6, 8 and 3 rows | 96,880, 96,000 and 94,672 | 101,376 |
 | K13 screen, 5 to 8 and 13 to 24 rows | 98,688 to 99,072 | 101,376 |
-| Draft head screen, 5 to 8 streams | 99,328 | 101,376 |
+| Draft head screen, 5 to 8 streams per launch | 99,328 | 101,376 |
 | K03 `mlp_w2`, 3 or 4 rows | 97,280 | 98,304, K03's own limit |
 | `k_router_gate_rows`, `k_w2_sparse` | 49,152 | 49,152 without asking for more |
 
@@ -363,33 +362,33 @@ Spills, bytes per thread, stores and loads `[MEASURED: nvcc 13.0.88]`. They say 
 K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 8 and 12 bytes. The index scan no longer spills (6562d82),
 and the shapes of K13 and K03 that spilled the most are gone (7a314ff, 5b6fe71). The head screen's few bytes are the
 price of 6687771, which keeps a line of parameters in registers and is faster all the same: three rows 1,194 → 1,098
-µs. For more than 16 rows K13 has 240 registers a thread; 255 is the most.
+µs. K13 uses 240 registers a thread for 17–24 rows and 255 for 25–32.
 
 ### 3.7 Steps of 16 streams and of 32 rows
 
-`limits.py --steps 16x1,16x2` `[MEASURED: the launchers, on the CPU]`. Today 16 streams take turns in two programs
-of eight. What one program would need:
+One program takes up to 16 entries and 32 rows total. A window still has up to eight rows.
+The CPU recorder in `test_limits.py` accepts all 29 launchers for both 16 × 1 and 16 × 2.
+The table combines the Nano launch shapes with `ptxas` output for `sm_121a` in `budget.json`.
 
-| Launcher | 16 × 1 row | 16 × 2 rows | Why, and what would change it |
-|---|---|---|---|
-| K11, DSA | refuses | refuses | Its scan loops over `SPK_MAX_ENTRIES` = 8 entries |
-| L1, draft screen | refuses | refuses | `kDraftRows` = 8. A block of eight rows takes 99,328 of 101,376 B, so 16 rows need a second launch or another layout |
-| K13, head screen | takes it | refuses | `SPK_STEP_ROWS` = 24. A block for 24 rows takes 99,456 B |
-| K12, attention | takes it | refuses | `hybrid.rs` plans the scratch for partial sums for 24 rows. K12 itself has no limit |
-| K03 | takes it | takes it, slower | Its batch kernels end at 24 rows. A step of 32 then reads each matrix 4 to 16 times, not once |
-| K08, the drafter's experts | takes it, other bits | the same | More than `kDraftRows` = 8 rows go to `k_expert`, which adds up in another order |
-| K01, K02, K05, K06, K09, K14 | take it | take it | K06 has room for 32 rows, K09 no limit on streams, and K14 runs once a stream |
+| Kernel | Shared bytes per block | Threads per block | Registers per thread |
+|---|---:|---:|---:|
+| K03 U4, 25–32 rows | up to 75,776 | 256 | 204 |
+| K03 FP16, 25–32 rows, INT4 / MXFP8 | up to 70,656 / 66,560 | 512 | 124 / 109 |
+| K11 two-row index scan | 37,920 | 256 | 64 |
+| K13 screen, 25–32 rows | (768 + 8) × 32 × 4 = 99,328 | 256 | 255 |
+| L1 screen, 8 entries, 44,800 tokens | (3,072 + 32) × 8 × 4 = 99,328 | 960 | 64 |
+| Step graph begin / end, 16 entries | 16 × 512 = 8,192 | 512 | 19 / 38 |
 
-- **The engine stops before the launchers do.** `step_batch` is at most 8, and a program's scratch has 24 rows.
-- **`SPK_MAX_ENTRIES` = 16 alone does not make 16 × 1 work.** Compiled with it, no launcher the engine uses refuses
-  the step, and K08 keeps its line kernel `[MEASURED: the launchers, on the CPU]`. But L1 then starts
-  `k_q2_screen<8>` once for 16 rows. That kernel scores eight, so the other eight streams would pick their drafts
-  from scores nobody computed. L1 has to stay at eight rows a launch. And `core/src/backend.rs` asserts that the
-  limit is below `SPK_MAX_BATCH`, which is 16.
-- **K08's change is easy to miss.** Nothing refuses, and no text changes, since the target checks every draft. But
-  a stream's drafts would then depend on how many others share the step.
-- Four streams with windows of eight are 32 rows as well: K12 and K13 refuse them for the same reasons.
-- The step graph's glue (`k_sg_begin`, `SPK_SG_MAX_ENTRIES` = 8) refuses 16 streams too. The engine does not use it.
+GB10 permits 101,376 shared bytes per block with opt-in. K13 uses eight warps so that even
+with register allocation rounded to 256 registers per lane the block fits in 65,536 registers.
+The dense layers and the main head each stream their weights once across 32 rows. L1 tiles the
+draft Q2 copy in groups of eight entries, with a second launch for entries 9 to 16. The draft
+experts keep their line kernel through 16 entries. K11 visits the live entries in a loop.
+
+At 32 rows the linear partial sums need 32 × 16 × 2,304 × 4 = 4,718,592 bytes per lane.
+The head screen uses 32 × (4 × (1,093 + 2) + 8 × 4,096) = 1,188,736 bytes.
+K12 at 64 chunks needs 32 × (2,048 + 64 × 16 × 256) × 4 = 33,816,576 bytes.
+These are capacity checks. Throughput at 16 streams remains unmeasured here.
 
 ## 4. What is still open
 

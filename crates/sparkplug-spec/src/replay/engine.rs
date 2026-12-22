@@ -223,9 +223,8 @@ mod tests {
             // Without the MTP drafter it is copies or nothing.
             let plain = serve(Some(&hybrid), 0);
             assert!(plain.mtp.steps == 0 && plain.on_demand == 0 && plain.lookup.steps > 100 && plain.plain > 100);
-            // A step has a program for every eight streams at least, of 24 rows at most.
-            let programs = streams.div_ceil(8) as u64;
-            assert!([&alone, &beside, &plain].iter().all(|r| r.programs >= r.steps * programs && r.rows <= 24 * r.programs));
+            let programs = streams.div_ceil(SPK_MAX_ENTRIES as usize) as u64;
+            assert!([&alone, &beside, &plain].iter().all(|r| r.programs >= r.steps * programs && r.rows <= u64::from(SPK_STEP_ROWS) * r.programs));
         }
     }
 
