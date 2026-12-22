@@ -156,8 +156,8 @@ pub enum SecKey {
 }
 
 impl SecKey {
-    /// The kind and index of its entry in the section table.
-    pub fn section(self) -> (SectionKind, u32) {
+    /// The section's kind and index in the section table (§3.2).
+    pub fn kind_and_index(self) -> (SectionKind, u32) {
         match self {
             SecKey::Trunk => (SectionKind::Trunk, 0),
             SecKey::Head => (SectionKind::Head, 0),

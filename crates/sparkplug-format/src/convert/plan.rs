@@ -87,7 +87,7 @@ impl Plan {
                 off += tensors[i].bytes;
                 i += 1;
             }
-            let (kind, index) = key.section();
+            let (kind, index) = key.kind_and_index();
             sections.push(PlannedSection { kind, index, key: Some(key), offset: start, bytes: off - start, tensors: i - first });
         }
         let footer_offset = up(off, page);

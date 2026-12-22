@@ -104,7 +104,7 @@ fn difference(art: &Artifact, t: &TensorDesc, p: &Planned) -> Option<String> {
         (stored != planned).then(|| format!("{what} is {stored:?}, not {planned:?}"))
     }
     let s = &art.sections[t.section_index as usize];
-    let (kind, index) = p.section.section();
+    let (kind, index) = p.section.kind_and_index();
     field("name", t.name.as_str(), p.name.as_str())
         .or_else(|| field("format", t.format, p.format as u16))
         .or_else(|| field("shape", t.dims(), &p.shape))
