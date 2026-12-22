@@ -10,10 +10,12 @@
 //! - [`long`]: Needle and decode in a context of 131,072 or 524,288 tokens (G-L128, G-L512).
 //! - [`real_bench`]: `spark-real-bench` run by its own harness, against three baseline runs (G-Q2).
 //! - [`report`]: JSON envelopes, Markdown, gates, and the comparison of a candidate with a control.
+//! - [`diff`]: what got worse between two results of a server, before and after a change.
 //! - [`mock`]: a CPU-only stand-in server for the tests and for dry runs.
 //!
 //! Standalone: no sparkplug crate is a dependency, and nothing here touches a GPU.
 pub mod decode;
+pub mod diff;
 pub mod gsm8k;
 pub mod http;
 pub mod long;

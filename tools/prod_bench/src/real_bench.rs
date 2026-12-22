@@ -119,13 +119,29 @@ pub fn envelope_of_run_file(run: &Value) -> Value {
     report::envelope("real-bench", meta["label"].as_str().unwrap_or("spark-real-bench"), target, config, results, 0, meta["run_wall_s"].as_f64().unwrap_or(0.0))
 }
 
-fn count(e: &Value, field: &str) -> u64 {
+pub(crate) fn count(e: &Value, field: &str) -> u64 {
     e["results"]["summary"][field].as_u64().unwrap_or(0)
 }
 
 /// Every task of a run and whether it was passed.
-fn tasks(e: &Value) -> BTreeMap<&str, bool> {
+pub(crate) fn tasks(e: &Value) -> BTreeMap<&str, bool> {
     e["results"]["rows"].as_array().into_iter().flatten().filter_map(|r| Some((r["task_id"].as_str()?, passed(r)))).collect()
+}
+
+/// Every task of several runs and whether most of them pass it.
+pub(crate) fn majority<'a>(runs: &[&'a Value]) -> BTreeMap<&'a str, bool> {
+    let mut passes: BTreeMap<&str, usize> = BTreeMap::new();
+    for (id, ok) in runs.iter().copied().flat_map(tasks) {
+        *passes.entry(id).or_default() += ok as usize;
+    }
+    passes.into_iter().map(|(id, n)| (id, 2 * n > runs.len())).collect()
+}
+
+/// The median of how many tasks the runs passed; of an even number of them, the higher middle one.
+pub(crate) fn median(runs: &[&Value]) -> u64 {
+    let mut counts: Vec<u64> = runs.iter().map(|r| count(r, "passed")).collect();
+    counts.sort_unstable();
+    counts.get(counts.len() / 2).copied().unwrap_or(0)
 }
 
 /// What keeps a run from being one of the gate's.
@@ -174,7 +190,6 @@ fn off_baseline(e: &Value, runs: &[&Value]) -> Vec<String> {
 /// judges it again.
 pub fn attach_baseline(e: &mut Value, runs: &[&Value]) {
     let mine: BTreeMap<String, bool> = tasks(e).into_iter().map(|(id, ok)| (id.to_string(), ok)).collect();
-    let theirs: Vec<BTreeMap<&str, bool>> = runs.iter().map(|r| tasks(r)).collect();
     // The tasks a judge passes and this run does not, and the other way round.
     let against = |judge: &dyn Fn(&str) -> bool| {
         let differ = |theirs: bool| mine.iter().filter(|(id, ok)| judge(id) == theirs && **ok != theirs).map(|(id, _)| id.clone()).collect::<Vec<_>>();
@@ -182,18 +197,17 @@ pub fn attach_baseline(e: &mut Value, runs: &[&Value]) {
         let p = stats::mcnemar_exact(lost.len() as u64, gained.len() as u64);
         json!({"lost": lost, "gained": gained, "exact_two_sided_p": p})
     };
-    let mut paired = against(&|id| 2 * theirs.iter().filter(|r| r.get(id) == Some(&true)).count() > theirs.len());
-    let mut counts: Vec<u64> = runs.iter().map(|r| count(r, "passed")).collect();
+    let most = majority(runs);
+    let mut paired = against(&|id| most.get(id) == Some(&true));
     paired["runs"] = runs
         .iter()
-        .zip(&theirs)
-        .map(|(r, theirs)| {
+        .map(|r| {
+            let theirs = tasks(r);
             let p = against(&|id| theirs.get(id) == Some(&true))["exact_two_sided_p"].take();
             json!({"label": r["label"], "server": r["target"]["server"], "started_at": r["config"]["started_at"], "passed": count(r, "passed"), "exact_two_sided_p": p})
         })
         .collect();
-    counts.sort_unstable();
-    paired["median"] = json!(counts.get(counts.len() / 2));
+    paired["median"] = json!(median(runs));
     paired["off"] = json!(off_baseline(e, runs));
     e["results"]["paired"] = paired;
     e["gates"] = gates(e).iter().map(Gate::json).collect();

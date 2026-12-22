@@ -19,6 +19,7 @@ results carry the gates of [SPEC §10](../../docs/SPEC.md) and [those it doesn't
 - **spark-real-bench**: its own harness, run against the server and paired by task with three runs
   of the baseline (gate G-Q2).
 - **Report and compare**: JSON and Markdown, and the study's win/parity/regression verdicts.
+- **Diff**: what got worse between two results of the same server, before and after a change.
 
 It is standalone: it doesn't depend on any sparkplug crate and never touches a GPU. It builds in
 seconds anywhere Rust does, and its tests run against a mock server on 127.0.0.1. Deploying and
@@ -62,6 +63,12 @@ prod-bench compare --baseline results/vllm-w25v3 --candidate results/sparkplug \
   --out-md results/compare.md --out-json results/compare.json
 ```
 
+After a change to the server, measure it again and ask what got worse:
+
+```sh
+prod-bench diff --before results/sparkplug-old --after results/sparkplug --gate
+```
+
 ## Commands
 
 | command | does |
@@ -74,6 +81,7 @@ prod-bench compare --baseline results/vllm-w25v3 --candidate results/sparkplug \
 | `suite` | decode, the batch sweep, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `batch.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-batch`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag. `--batch-concurrency 4,8` leaves out c16. `long` and `real-bench` aren't part of it: one needs a server with a larger context, the other half an hour a run |
 | `report PATHS…` | renders saved results (files or directories) as Markdown and judges their gates |
 | `compare --baseline PATHS… --candidate PATHS…` | candidate against control: decode verdicts, paired GSM8K, Needle, the candidate's gates |
+| `diff --before PATHS… --after PATHS…` | [what got worse](#what-got-worse) between two results of a server; `--out-md`, `--out-json`, `--gate` |
 | `prompt` | prints the bench prompt (`--suite N`, `--needle N`; `--info` for size and BLAKE3) |
 | `mock-serve` | the CPU-only mock server (`--flavor sparkplug\|vllm`, timing flags, the limits it announces) |
 
@@ -95,8 +103,8 @@ Exit codes:
 | 0 | success |
 | 1 | a run failed: server unreachable, a request failed, an output file could not be written |
 | 2 | usage: bad flags, unreadable inputs, or a baseline from a different test set |
-| 4 | with `--gate`: a gate could not be judged and none failed, or no gate applies |
-| 8 | with `--gate`: a judged gate failed |
+| 4 | with `--gate`: a gate could not be judged and none failed, or no gate applies. `diff`: nothing got worse, but not everything could be compared |
+| 8 | with `--gate`: a judged gate failed. `diff`: something got worse |
 
 ## Decode protocol
 
@@ -329,6 +337,36 @@ baseline and changes nothing there.
 
 The study's numbers give a sense of scale: the c4 SD is 2.15–3.62 tok/s, so a 5-against-5 difference has an SE
 of about 0.8–1.3 %. Gains under 2 % need more passes (`--warm-passes 10 --seeds 42,…,51`).
+
+## What got worse
+
+`compare` asks whether a candidate beats a control. `diff` asks what a change did to one server. It
+matches everything the two sides measured: decode settings by key, GSM8K items and `spark-real-bench`
+tasks by id, Needle and long-context questions by prompt, gates by name. Each is worse, better, the same
+or not compared.
+
+| what | worse | better |
+|---|---|---|
+| decode tok/s, tok/s incl. TTFT | below by more than 1 % and 2 SE | above by more than 2 % and 2 SE |
+| TTFT p50, ITL p50 and p99, one value a warm pass | above by more than 5 % and 2 SE | below by more than 5 % and 2 SE |
+| cold prefill of a long context, measured once | above by more than 10 % | below by more than 10 % |
+| GSM8K | more items lost than gained, exact McNemar p < 0.05; or from 285 or more down to fewer | more gained than lost, p < 0.05 |
+| `spark-real-bench` | the same test on what most runs of each side pass; or a median more than 2 tasks lower | the reverse |
+| Needle and long-context answers | one that was right is wrong | the reverse |
+| streams that leave the text of their prompt alone (sparkplug) | a larger share | a smaller share |
+| failed requests | more | fewer |
+| a gate | passed, now fails | failed or wasn't judged, now passes |
+
+- **Not compared.** Two results that differ in the client's protocol: `max_tokens`, `ignore_eos`,
+  prompts, warm-up, concurrency, data set, `--extra-body`, or passes that failed conformance. Also what
+  only the earlier side measured, and a gate that is no longer judged. The numbers are shown and the
+  reason is named. With `--gate` this exits 4: a setting that vanished could hide a regression.
+- **What changed besides.** The server's revision, artifact, K and concurrency are what a diff is
+  about, so they are listed and withhold no verdict. So are the mode, the drafts/step, the acceptance
+  and, at temperature 0, whether the streams emit another text than before.
+- **One session.** The report says how far apart the two were measured, and whether they were given in
+  the wrong order. A machine drifts by more than 1 % over days: after a surprise, measure the old
+  revision again next to the new one.
 
 ## Result files
 

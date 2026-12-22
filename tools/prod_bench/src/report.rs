@@ -112,7 +112,7 @@ pub fn gates(e: &Value) -> Vec<Gate> {
     }
 }
 
-fn settings(e: &Value) -> Vec<&Value> {
+pub(crate) fn settings(e: &Value) -> Vec<&Value> {
     e["results"]["settings"].as_array().map(|a| a.iter().collect()).unwrap_or_default()
 }
 
@@ -802,7 +802,7 @@ pub struct Comparison {
     pub gates: Vec<Gate>,
 }
 
-fn label_of(side: &[Value]) -> String {
+pub(crate) fn label_of(side: &[Value]) -> String {
     side.iter().find_map(|e| e["label"].as_str()).unwrap_or("?").to_string()
 }
 

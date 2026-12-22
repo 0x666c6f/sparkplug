@@ -631,6 +631,66 @@ fn real_bench_runs_the_harness_and_pairs_with_three_baseline_runs() {
 }
 
 #[test]
+fn a_diff_names_what_got_worse_and_its_exit_code_says_so() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let write = |name: &str, v: &Value| std::fs::write(file(name), v.to_string()).unwrap();
+    let one = |name: &str| ["--url", &m.url(), "--out", path(&file(name))].map(str::to_string);
+    let (decode, needle) = (one("decode.json"), one("needle.json"));
+    let args = |kind: &'static str, a: &[String], more: &[&str]| code(&run(&[&[kind], &a.iter().map(String::as_str).collect::<Vec<_>>()[..], more].concat()));
+    assert_eq!(args("decode", &decode, &["--concurrency", "1,2", "--warm-passes", "2", "--seeds", "42,43", "--max-tokens", "16"]), 0);
+    assert_eq!(args("needle", &needle, &[]), 0);
+    let (before, needles) = (read_json(&file("decode.json")), read_json(&file("needle.json")));
+
+    let diff = |before: &[&str], after: &[&str]| {
+        let (md, js) = (file("diff.md"), file("diff.out"));
+        let mut a = vec!["diff", "--gate", "--out-md", path(&md), "--out-json", path(&js), "--before"];
+        let (b, c): (Vec<_>, Vec<_>) = (before.iter().map(|f| file(f)).collect(), after.iter().map(|f| file(f)).collect());
+        a.extend(b.iter().map(|p| path(p)));
+        a.push("--after");
+        a.extend(c.iter().map(|p| path(p)));
+        let o = run(&a);
+        assert_eq!(stdout(&o).trim_end(), std::fs::read_to_string(&md).unwrap().trim_end());
+        (code(&o), stdout(&o), read_json(&js))
+    };
+    let both = ["decode.json", "needle.json"];
+    let (exit, md, json) = diff(&both, &both);
+    assert_eq!((exit, json["kind"].as_str()), (0, Some("diff")), "{md}");
+    assert!(md.contains("**0 worse, 0 not compared, 0 better, ") && !md.contains("## Worse"), "{md}");
+
+    // One rate 10 % down and one wrong answer.
+    let (mut slower, mut wrong) = (before.clone(), needles.clone());
+    let rate = &mut slower["results"]["settings"][1]["summary"]["tok_s_incl_ttft"]["values"];
+    let steady = values(rate)[0];
+    *rate = json!([0.9 * steady, 0.9 * steady]);
+    let mut steadier = before.clone();
+    steadier["results"]["settings"][1]["summary"]["tok_s_incl_ttft"]["values"] = json!([steady, steady]);
+    wrong["results"]["cases"][2]["passed"] = json!(false);
+    wrong["results"]["cases"][2]["answer"] = json!("no idea");
+    write("steadier.json", &steadier);
+    write("slower.json", &slower);
+    write("wrong.json", &wrong);
+    let (exit, md, json) = diff(&["steadier.json", "needle.json"], &["slower.json", "wrong.json"]);
+    assert_eq!(exit, 8, "{md}");
+    let worse: Vec<String> = json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["verdict"] == "worse")
+        .map(|r| format!("{} {}", r["of"].as_str().unwrap(), r["metric"].as_str().unwrap()))
+        .collect();
+    assert!(["decode c2_t0 tok/s incl. TTFT", "needle depth 0.9"].iter().all(|w| worse.iter().any(|x| x == w)), "{worse:?}");
+    assert!(md.contains("| **FAIL**: `no idea` |"), "{md}");
+
+    // Something that was measured before and is not now, and nothing in common at all.
+    assert_eq!(diff(&both, &["decode.json"]).0, 4);
+    assert_eq!(diff(&["decode.json"], &["needle.json"]).0, 4);
+    let o = run(&["diff", "--before", path(&file("decode.json")), "--after", path(&file("none.json"))]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+}
+
+#[test]
 fn the_api_key_is_sent_and_never_written() {
     let key = "s3cret-key-for-the-mock";
     let m = MockServer::start(MockConfig { api_key: Some(key.into()), ..quick() }, 0).unwrap();

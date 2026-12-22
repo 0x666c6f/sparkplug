@@ -139,7 +139,7 @@ pub fn gates(e: &Value) -> Vec<Gate> {
 }
 
 /// The TTFT of the first question, and the rate of the prefill it waited for.
-fn cold(e: &Value) -> (Option<f64>, Option<f64>) {
+pub(crate) fn cold(e: &Value) -> (Option<f64>, Option<f64>) {
     let c = cases(e).first().unwrap_or(&Value::Null);
     let fresh = c["prompt_tokens"].as_f64().map(|p| p - c["cached_tokens"].as_f64().unwrap_or(0.0));
     let ttft = c["ttft_s"].as_f64();

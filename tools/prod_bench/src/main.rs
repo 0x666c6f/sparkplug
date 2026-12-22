@@ -2,7 +2,8 @@
 //!
 //! Exit codes: 0 success; 1 a run failed (server unreachable, a request failed, a file could not
 //! be written); 2 usage; with `--gate`, 8 when a judged gate failed and 4 when a gate of what ran
-//! could not be judged (and none failed).
+//! could not be judged (and none failed). `diff --gate`: 8 when something got worse, 4 when nothing
+//! did but not everything could be compared.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,6 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
 
 use prod_bench::decode::{self, DecodeConfig, ExpectTokens, PromptSet};
+use prod_bench::diff;
 use prod_bench::gsm8k::{self, GsmConfig};
 use prod_bench::long::{self, LongConfig};
 use prod_bench::mock::{Flavor, MockConfig, MockServer};
@@ -56,6 +58,8 @@ enum Command {
     Report(ReportArgs),
     /// Compare a candidate's results with a control's measured the same way.
     Compare(CompareArgs),
+    /// What got worse between two results of a server: before and after a change.
+    Diff(DiffArgs),
     /// Print a protocol prompt (the bench prompt by default).
     Prompt(PromptArgs),
     /// Serve the CPU-only mock server (dry runs of the harness; no model, no GPU).
@@ -296,6 +300,23 @@ struct CompareArgs {
     #[arg(long, value_name = "FILE.json")]
     out_json: Option<PathBuf>,
     /// Exit 8 if a gate of the candidate fails, 4 if one cannot be judged.
+    #[arg(long)]
+    gate: bool,
+}
+
+#[derive(Args)]
+struct DiffArgs {
+    /// The earlier results (files or directories).
+    #[arg(long, num_args = 1.., required = true, value_name = "PATH")]
+    before: Vec<PathBuf>,
+    /// The later results (files or directories), measured the same way.
+    #[arg(long, num_args = 1.., required = true, value_name = "PATH")]
+    after: Vec<PathBuf>,
+    #[arg(long, value_name = "FILE.md")]
+    out_md: Option<PathBuf>,
+    #[arg(long, value_name = "FILE.json")]
+    out_json: Option<PathBuf>,
+    /// Exit 8 if anything got worse, 4 if something that was measured before cannot be compared, or nothing can.
     #[arg(long)]
     gate: bool,
 }
@@ -725,6 +746,27 @@ fn run(cli: Cli) -> Result<u8> {
             }
             println!("{}", c.markdown);
             Ok(gate_code(&c.gates, a.gate))
+        }
+        Command::Diff(a) => {
+            let (before, after) = (report::load(&a.before).map_err(usage)?, report::load(&a.after).map_err(usage)?);
+            let d = diff::diff(&before, &after);
+            if let Some(p) = &a.out_md {
+                write_file(p, &d.markdown)?;
+            }
+            if let Some(p) = &a.out_json {
+                write_json(p, &d.json)?;
+            }
+            println!("{}", d.markdown);
+            log(format!("diff: {}", d.summary));
+            Ok(if !a.gate {
+                0
+            } else if d.worse > 0 {
+                GATE_FAILED
+            } else if d.not_compared > 0 || d.compared == 0 {
+                NOT_JUDGED
+            } else {
+                0
+            })
         }
         Command::Prompt(a) => {
             let text = match (a.suite, a.needle) {
