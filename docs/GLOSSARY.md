@@ -418,6 +418,10 @@ A GDP checkpoint kept at a coarse fixed interval so that deep rewinds stay cheap
 **Turn checkpoint**:
 The GDP checkpoint at the last grid position at or before the end of a prompt or of a response, before the last token of a prompt, or where a prompt leaves the closest cached history.
 
+**Branch checkpoint**:
+The turn checkpoint where a prompt parts from a cached history that goes on another way: the end of a prefix that two requests have shared.
+_Avoid_: fork checkpoint
+
 **Prefix cache**:
 What is kept of finished requests so that a later request sharing a token prefix can resume instead of recompute: their slots, and where they are on, the RAM tier and the SSD prefix cache.
 _Avoid_: KV cache, session cache, context cache

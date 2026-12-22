@@ -260,6 +260,15 @@ impl Tier {
         (hit, shared)
     }
 
+    /// Whether something the tier holds begins with the first `shared` tokens of `prompt`, as many as
+    /// [`Tier::find`] says it shares, and goes on after them.
+    pub fn goes_on(&self, tree: &Tree, path: &[NodeId], prompt: &[TokenId], shared: Position) -> bool {
+        let (strips, more) = (shared as usize / STRIP, shared as usize % STRIP);
+        let node = if strips == 0 { ROOT } else { path[strips - 1] };
+        let part = &prompt[strips * STRIP..shared as usize];
+        tree[node].children.iter().any(|&c| tree[c].frame.is_some() && tree[c].tokens.len() > more && tree[c].tokens.starts_with(part))
+    }
+
     /// The restore point `tail` after `last`, if the tier has it.
     fn has(&self, tree: &Tree, last: NodeId, tail: &[TokenId]) -> Option<NodeId> {
         if tail.is_empty() {
@@ -973,6 +982,35 @@ mod tests {
         // The same restore points again: nothing is copied, nothing is counted.
         r.lose(&a, &[704]);
         assert_eq!(r.counts(), (14, 3, 3, 0, 0));
+    }
+
+    /// A prompt parts from what the tier holds, or continues it: whether anything comes after the
+    /// tokens they share.
+    #[test]
+    fn what_the_tier_holds_goes_on_or_ends_where_a_prompt_leaves_it() {
+        let mut r = Rig::new(64, 1);
+        let shares = |r: &Rig, prompt: &[TokenId]| {
+            let path = r.tree.walk(prompt);
+            let shared = r.tier.find(&r.tree, &path, prompt, prompt.len() as Position - 1).1;
+            (shared, r.tier.goes_on(&r.tree, &path, prompt, shared))
+        };
+        let (a, more) = (seq(1, 300), seq(2, 100));
+        assert_eq!(shares(&r, &a), (0, false), "an empty tier");
+        r.lose(&a, &[299, 192]);
+        // Past its end; and within it, on the grid, inside a whole strip, inside the last and short one.
+        assert_eq!(shares(&r, &cat(&[&a[..299], &more])), (299, false));
+        for at in [0, 128, 200, 256, 270] {
+            assert_eq!(shares(&r, &cat(&[&a[..at], &more])), (at as Position, true), "at {at}");
+        }
+        // A prompt that ends inside.
+        assert_eq!((shares(&r, &a[..128]), shares(&r, &a[..270])), ((128, true), (270, true)));
+        // Another conversation went on from where that prompt ended, by a strip.
+        r.lose(&cat(&[&a, &seq(3, 100)]), &[320]);
+        assert_eq!(shares(&r, &cat(&[&a[..299], &more])), (299, true));
+        assert_eq!(shares(&r, &cat(&[&a, &seq(3, 100)])), (320, false));
+        // What a slot holds is not the tier's.
+        r.tree.sync(0, &cat(&[&a, &seq(3, 100)]));
+        assert_eq!(shares(&r, &cat(&[&a, &seq(3, 100)])), (320, false));
     }
 
     /// A prompt that ended off the grid is found by whoever repeats it or goes on from it, and by

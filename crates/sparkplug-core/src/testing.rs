@@ -237,6 +237,9 @@ impl Backend for SharedBackend {
     fn end_graph(&mut self) -> Result<GraphId, BackendError> {
         self.0.lock().unwrap().end_graph()
     }
+    fn abort_graph(&mut self) {
+        self.0.lock().unwrap().abort_graph()
+    }
     fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
         self.0.lock().unwrap().run_graph(g)
     }
@@ -348,7 +351,12 @@ impl<B: Backend> Backend for InterposedBackend<B> {
         self.inner.begin_graph()
     }
     fn end_graph(&mut self) -> Result<GraphId, BackendError> {
+        self.side = false;
         self.inner.end_graph()
+    }
+    fn abort_graph(&mut self) {
+        self.side = false;
+        self.inner.abort_graph()
     }
     fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
         self.inner.run_graph(g)

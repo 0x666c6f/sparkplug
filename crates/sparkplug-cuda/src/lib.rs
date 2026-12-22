@@ -9,9 +9,10 @@ use sparkplug_core::backend::SpkDeviceInfo;
 use sparkplug_core::error::BackendError;
 
 pub mod abi;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod device;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 pub mod ffi;
 #[cfg(feature = "cuda")]
 pub mod shadow;
@@ -206,6 +207,9 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     }
     fn end_graph(&mut self) -> Result<sparkplug_core::backend::GraphId, BackendError> {
         self.inner.end_graph()
+    }
+    fn abort_graph(&mut self) {
+        self.inner.abort_graph()
     }
     fn run_graph(&mut self, g: sparkplug_core::backend::GraphId) -> Result<(), BackendError> {
         self.inner.run_graph(g)

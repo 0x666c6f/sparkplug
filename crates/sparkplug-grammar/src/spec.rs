@@ -246,6 +246,9 @@ impl SpecGrammarSession {
     /// They are drafts like any other, to be verified: the text is certain, and how the model cuts
     /// it into tokens is not.
     pub fn fast_forward(&mut self, drafts: &mut [u32], len: usize) -> usize {
+        if len == drafts.len() {
+            return len;
+        }
         let (from, heap) = (self.state.cursor, self.state.heap.len());
         let mut at = Some(from);
         for token in &drafts[..len] {

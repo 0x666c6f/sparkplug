@@ -214,6 +214,38 @@ fn e5_device_fault_fails_the_request_and_the_engine() {
     assert!(r.pool.history(0).is_empty());
 }
 
+/// `EngineConfig::engine_cpus`: in a server the thread that opens the engine has the CPUs of everybody else, and
+/// the engine thread would keep them.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_engine_thread_runs_on_its_own_cpus_and_not_on_those_of_the_thread_that_opens_it() {
+    use sparkplug_core::cpu_affinity::{allowed, pin_current_thread, CpuSet};
+    let ours = allowed().unwrap();
+    let of = |cpu: Option<u32>| cpu.unwrap().to_string().parse::<CpuSet>().unwrap();
+    let (openers, engines) = (of(ours.iter().next()), of(ours.iter().last()));
+    let mut answers = vec![];
+    for (engine_cpus, runs_on) in [(None, &openers), (Some(engines.clone()), &engines)] {
+        let given = engine_cpus.is_some();
+        // The thread that launches the kernels says itself where it may run, at every launch.
+        let seen = Arc::new(Mutex::new(vec![]));
+        let log = seen.clone();
+        let look: CallFilter = Box::new(move |_: &KernelCall<'_>| {
+            log.lock().unwrap().push(allowed().unwrap());
+            false
+        });
+        let run = || {
+            pin_current_thread(&openers).unwrap();
+            let r = rig_with(RigOptions { fail_on: Some(look), engine_cpus, ..Default::default() });
+            assert_eq!(r.engine.pinned().map(|p| p.is_ok()), given.then_some(true));
+            r.greedy(&long_prompt(&r, 30), 4)
+        };
+        answers.push(std::thread::scope(|s| s.spawn(run).join().unwrap()));
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|cpus| cpus == runs_on), "{runs_on} of {seen:?}");
+    }
+    assert_eq!(answers[0], answers[1], "the same tokens wherever they are made");
+}
+
 /// E-6 (I6): KV rows at positions below a restored slot's context are never rewritten.
 #[test]
 fn e6_kv_rows_below_the_context_are_never_rewritten() {

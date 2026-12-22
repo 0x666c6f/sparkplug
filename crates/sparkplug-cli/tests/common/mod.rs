@@ -96,11 +96,13 @@ pub fn fixture() -> &'static Fixture {
     })
 }
 
-/// The tiny artifact with what a graft adds for a 3-tap drafter (ADR-013 §2.4), written to `dir`: the
-/// fusion of its taps, and their list. No program reads the two.
+/// A tiny hybrid with three distinct trunk outputs and a grafted fusion.
 pub fn three_tap_artifact(dir: &Path) -> PathBuf {
-    let plain = std::fs::read(&fixture().artifact).unwrap();
-    let grafted = Parts::of(&plain).unwrap().with_three_taps(TensorFormat::Int4G32T16, [0, 0, 1]);
+    let mut params: Value = serde_json::from_str(&fixture::params_json()).unwrap();
+    params["hybrid_layer_pattern"] = json!("M-M*E");
+    params["n_layers"] = json!(5);
+    let plain = fixture::wide::artifact(&params, sparkplug_core::RecipeId::MXFP4, 7).unwrap();
+    let grafted = Parts::of(&plain).unwrap().with_three_taps(TensorFormat::Int4G32T16, [0, 1, 2]);
     let path = dir.join("three-tap.splug");
     std::fs::write(&path, grafted.seal().unwrap()).unwrap();
     path

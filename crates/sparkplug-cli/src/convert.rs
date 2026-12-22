@@ -117,10 +117,6 @@ fn graft(a: &ConvertArgs) -> Result<u8> {
         return Ok(OK);
     }
     let r = sparkplug_eagle3::graft(&o).map_err(graft_failure)?;
-    // The drafter is in the file, and no program runs its fusion before ADR-013 §8.4 lands.
-    if let Some(what) = crate::model::unfused_drafter(&sparkplug_format::Artifact::open(&out)?.0) {
-        tracing::warn!("{what}");
-    }
     if a.json {
         println!("{}", serde_json::to_string_pretty(&r.to_json()).unwrap());
         return Ok(OK);
