@@ -4,12 +4,14 @@
 //! fixture cannot reach this path: its expert rows have fewer than eight scale groups. The same
 //! records placed off a line boundary take the general kernel and must agree as well. K08 (MXFP4,
 //! the drafter's experts at the same geometry) is held to the same checks.
+//! The rows of a step program take the line kernel up to four, the batch kernel (`k06_batch.cu`: one
+//! read of an expert for eight routes) from five on: bit for bit the same row either way.
 //! A window of many tokens (K07) takes the blocked GEMM (`k_expert_gemm`) and is held to the
 //! reference the same way, with experts of 1 to more than 96 routes and pruned slots.
 //! Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
 
-use sparkplug_core::backend::{Backend, Dev, KernelCall, MemClass, SpkExpertArgs, SpkWeight};
+use sparkplug_core::backend::{Backend, Dev, KernelCall, MemClass, SpkExpertArgs, SpkWeight, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
 use sparkplug_core::geometry::GroupsLayout;
 use sparkplug_core::layouts::{ExpertGeom, W25_SIGN_MASK};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes, f32_to_f16_bytes};
@@ -271,69 +273,88 @@ fn shared_routes(rows: u32) -> Vec<(u32, u32, u32, f32)> {
     routes
 }
 
-/// A decode window through the line kernel gives every row the bits that row gets alone, when the
-/// rows share experts (an item of W1 then takes all routes of its expert): `h`, `y` and `out` of
-/// every routed slot, compared bit for bit with the row run as a window of one. The window is also
-/// held to the reference through the shadow backend.
+/// A step gives every row the bits that row gets alone, whichever kernel takes it (the line kernel
+/// for few rows, the batch kernel for more) and however the rows share experts: `h`, `y` and `out` of
+/// every routed slot, compared bit for bit with the row run as a window of one.
 #[test]
 fn a_window_whose_rows_share_experts_gives_every_row_the_bits_it_has_alone() {
     window_rows_have_their_bits_alone(Fmt::W25);
     window_rows_have_their_bits_alone(Fmt::Fp4);
 }
 
+/// Activations of like size (`wide` false), or of sizes 2^-14 … 2^3: there the order of a sum shows
+/// in its bits.
+fn activations(rows: u32, wide: bool) -> Vec<f32> {
+    let even = |i: u64| (hash(313 + i) % 4001) as f32 / 1000.0 - 2.0;
+    let spread = |i: u64| even(i) * 0.5f32.powi((hash(77 + i) % 18) as i32 - 2);
+    (0..rows as u64 * K_LAT as u64).map(|i| if wide { spread(i) } else { even(i) }).collect()
+}
+
+/// `setup_as` with an input, the scratch and an output of `rows` tokens.
+fn setup_rows<B: Backend>(fmt: Fmt, b: &mut B, rows: u32) -> (SpkExpertArgs, u32) {
+    let (args, n) = setup_as(fmt, b, 0, 1, 7);
+    let r = rows as usize;
+    let mut room = |bytes: usize| b.alloc(bytes as u64, MemClass::Scratch).unwrap().dev;
+    let (a, h) = (room(r * K_LAT * 2), room(r * TOP_K as usize * N_MID * 2));
+    let (y, out) = (room(r * TOP_K as usize * K_LAT * 4), room(r * K_LAT * 2));
+    (SpkExpertArgs { a, h, y, out, rows, chunk_rows: rows, ..args }, n)
+}
+
+/// One call over the rows of `x`: `h`, `y` and `out` as it leaves them, over scratch that was zero.
+fn step_bits<B: Backend>(fmt: Fmt, b: &mut B, args: &SpkExpertArgs, n: u32, x: &[f32], routes: &[(u32, u32, u32, f32)]) -> [Vec<u8>; 3] {
+    let r = x.len() / K_LAT;
+    let args = SpkExpertArgs { rows: r as u32, chunk_rows: r as u32, groups: window_groups(b, n, r as u32, routes), ..*args };
+    let sizes = [(args.h, r * TOP_K as usize * N_MID * 2), (args.y, r * TOP_K as usize * K_LAT * 4), (args.out, r * K_LAT * 2)];
+    b.write(args.a, &f32_to_f16_bytes(x)).unwrap();
+    for (dev, bytes) in sizes {
+        b.write(dev, &vec![0u8; bytes]).unwrap();
+    }
+    b.launch(&fmt.call(&args)).unwrap();
+    b.sync().unwrap();
+    sizes.map(|(dev, bytes)| {
+        let mut v = vec![0u8; bytes];
+        b.read(dev, &mut v).unwrap();
+        v
+    })
+}
+
 fn window_rows_have_their_bits_alone(fmt: Fmt) {
-    // Every window (1 + K rows, at most eight), and for K06 the step programs over several slots.
-    let programs: &[u32] = if fmt == Fmt::W25 { &[12, 16, 24] } else { &[] };
-    for rows in (2..=8).chain(programs.iter().copied()) {
-        let r = rows as usize;
+    // K06 takes up to 24 rows (the windows of several slots), K08 a row per slot.
+    let most = if fmt == Fmt::W25 { SPK_STEP_ROWS } else { SPK_MAX_ENTRIES };
+    let mut b = CudaBackend::new().expect("backend");
+    let (window, n) = setup_rows(fmt, &mut b, most);
+    let (one, _) = setup_rows(fmt, &mut b, 1);
+    for rows in 1..=most {
         let routes = shared_routes(rows);
-        let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(313 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
-        fn window<B: Backend>(fmt: Fmt, b: &mut B, args: &mut SpkExpertArgs, n: u32, rows: u32, x: &[f32], routes: &[(u32, u32, u32, f32)]) {
-            let r = rows as usize;
-            args.a = put(b, &f32_to_f16_bytes(x), MemClass::Scratch);
-            args.h = put(b, &vec![0u8; r * TOP_K as usize * N_MID * 2], MemClass::Scratch);
-            args.y = put(b, &vec![0u8; r * TOP_K as usize * K_LAT * 4], MemClass::Scratch);
-            args.out = put(b, &vec![0u8; r * K_LAT * 2], MemClass::Scratch);
-            args.rows = rows;
-            args.chunk_rows = rows;
-            args.groups = window_groups(b, n, rows, routes);
-            b.launch(&fmt.call(args)).unwrap();
-            b.sync().unwrap();
+        for wide in [false, true] {
+            let x = activations(rows, wide);
+            let [wh, wy, wo] = step_bits(fmt, &mut b, &window, n, &x, &routes);
+            for t in 0..rows as usize {
+                let mine: Vec<_> = routes.iter().filter(|q| q.0 as usize == t).map(|&(_, e, s, w)| (0, e, s, w)).collect();
+                let [oh, oy, oo] = step_bits(fmt, &mut b, &one, n, &x[t * K_LAT..(t + 1) * K_LAT], &mine);
+                assert!(oo == wo[t * K_LAT * 2..(t + 1) * K_LAT * 2], "{fmt:?}, {rows} rows: out of row {t}");
+                for &(_, _, s, _) in &mine {
+                    let s = s as usize;
+                    let (wslot, hb, yb) = (t * TOP_K as usize + s, N_MID * 2, K_LAT * 4);
+                    assert!(wh[wslot * hb..(wslot + 1) * hb] == oh[s * hb..(s + 1) * hb], "{fmt:?}, {rows} rows: h of row {t}, slot {s}");
+                    assert!(wy[wslot * yb..(wslot + 1) * yb] == oy[s * yb..(s + 1) * yb], "{fmt:?}, {rows} rows: y of row {t}, slot {s}");
+                }
+            }
         }
-        {
-            let (mut b, parity) = ShadowBackend::new().expect("backend");
-            let (mut args, n) = setup_as(fmt, &mut b, 0, 1, 7);
-            window(fmt, &mut b, &mut args, n, rows, &x, &routes);
-            let rep = parity.snapshot();
-            assert!(rep.failures.is_empty(), "{fmt:?}, {rows} rows: {} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
-        }
-        let mut b = CudaBackend::new().expect("backend");
-        let (mut args, n) = setup_as(fmt, &mut b, 0, 1, 7);
-        window(fmt, &mut b, &mut args, n, rows, &x, &routes);
-        let read = |b: &mut CudaBackend, dev: Dev, bytes: usize| {
-            let mut v = vec![0u8; bytes];
-            b.read(dev, &mut v).unwrap();
-            v
-        };
-        let (wh, wy, wo) =
-            (read(&mut b, args.h, r * TOP_K as usize * N_MID * 2), read(&mut b, args.y, r * TOP_K as usize * K_LAT * 4), read(&mut b, args.out, r * K_LAT * 2));
-        for t in 0..rows {
-            let mine: Vec<(u32, u32, u32, f32)> = routes.iter().filter(|q| q.0 == t).map(|&(_, e, s, w)| (0, e, s, w)).collect();
-            let (mut one, _) = setup_as(fmt, &mut b, 0, 1, 7);
-            let xt = &x[t as usize * K_LAT..(t as usize + 1) * K_LAT];
-            one.a = put(&mut b, &f32_to_f16_bytes(xt), MemClass::Scratch);
-            one.groups = window_groups(&mut b, n, 1, &mine);
-            b.launch(&fmt.call(&one)).unwrap();
-            b.sync().unwrap();
-            let (oh, oy, oo) =
-                (read(&mut b, one.h, TOP_K as usize * N_MID * 2), read(&mut b, one.y, TOP_K as usize * K_LAT * 4), read(&mut b, one.out, K_LAT * 2));
-            let t = t as usize;
-            assert_eq!(&wo[t * K_LAT * 2..(t + 1) * K_LAT * 2], &oo[..], "{fmt:?}, {rows} rows: out of row {t}");
-            for &(_, _, s, _) in &mine {
-                let s = s as usize;
-                let (wslot, hb, yb) = (t * TOP_K as usize + s, N_MID * 2, K_LAT * 4);
-                assert_eq!(&wh[wslot * hb..(wslot + 1) * hb], &oh[s * hb..(s + 1) * hb], "{fmt:?}, {rows} rows: h of row {t}, slot {s}");
-                assert_eq!(&wy[wslot * yb..(wslot + 1) * yb], &oy[s * yb..(s + 1) * yb], "{fmt:?}, {rows} rows: y of row {t}, slot {s}");
+    }
+}
+
+/// The same steps against the reference, through the shadow backend.
+#[test]
+fn a_window_whose_rows_share_experts_meets_the_reference() {
+    for (fmt, counts) in [(Fmt::W25, &[2u32, 3, 4, 5, 6, 7, 8, 12, 16, 24][..]), (Fmt::Fp4, &[2, 3, 4, 5, 6, 7, 8][..])] {
+        let (mut b, parity) = ShadowBackend::new().expect("backend");
+        let (args, n) = setup_rows(fmt, &mut b, *counts.last().unwrap());
+        for &rows in counts {
+            for wide in [false, true] {
+                step_bits(fmt, &mut b, &args, n, &activations(rows, wide), &shared_routes(rows));
+                let rep = parity.snapshot();
+                assert!(rep.failures.is_empty(), "{fmt:?}, {rows} rows: {} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
             }
         }
     }
@@ -461,6 +482,73 @@ fn time_a_batch_of_windows() {
         let experts = named as f64 / calls.len() as f64;
         let mb = experts * args.experts.stride_bytes as f64 / 1e6;
         eprintln!("{windows} windows: {:>5.1} experts, {best:>6.1} µs per call, {mb:>5.1} MB, {:>5.1} GB/s", experts, mb / best * 1e3);
+    }
+}
+
+/// Timing aid, not a check: the experts of one block over the rows of a step program. A row of the
+/// trunk takes 8 or 9 routes (8.46 on average) to experts drawn evenly from 92, the occupancy model of
+/// CUDA_KERNELS.md K06; one of the drafter (`SPK_TIME_FP4=1`, up to eight rows) ten from 128.
+#[test]
+#[ignore = "timing aid"]
+fn time_the_rows_of_a_step() {
+    let only = std::env::var("SPK_TIME_ROWS").ok().map(|v| v.split(',').map(|x| x.parse::<u32>().unwrap()).collect::<Vec<_>>());
+    let fmt = if std::env::var_os("SPK_TIME_FP4").is_some() { Fmt::Fp4 } else { Fmt::W25 };
+    let (pool, fewest, more) = if fmt == Fmt::W25 { (92u32, 8usize, 46) } else { (128, 10, 0) };
+    let mut b = CudaBackend::new().expect("backend");
+    let (mut args, n) = setup_as(fmt, &mut b, 0, 43, 1);
+    for rows in only.unwrap_or(vec![3, 4, 6, 8, 12, 16, 24]).into_iter().filter(|&r| fmt == Fmt::W25 || r <= 8) {
+        let r = rows as usize;
+        let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(91 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
+        args.a = put(&mut b, &f32_to_f16_bytes(&x), MemClass::Scratch);
+        args.h = put(&mut b, &vec![0u8; r * TOP_K as usize * N_MID * 2], MemClass::Scratch);
+        args.y = put(&mut b, &vec![0u8; r * TOP_K as usize * K_LAT * 4], MemClass::Scratch);
+        args.out = put(&mut b, &vec![0u8; r * K_LAT * 2], MemClass::Scratch);
+        args.rows = rows;
+        args.chunk_rows = rows;
+        let (mut named, mut routed) = (0usize, 0usize);
+        let calls: Vec<SpkExpertArgs> = (0..20u64)
+            .map(|j| {
+                let base = pool * (j % (n / pool) as u64) as u32;
+                let mut routes: Vec<(u32, u32, u32, f32)> = vec![];
+                for t in 0..rows {
+                    let mut own: Vec<u32> = vec![];
+                    let mut i = 1_000_003 * j + 1009 * t as u64;
+                    let count = fewest + usize::from(hash(i ^ 0x55) % 100 < more);
+                    while own.len() < count {
+                        let e = base + (hash(i) % pool as u64) as u32;
+                        i += 1;
+                        if !own.contains(&e) {
+                            own.push(e);
+                        }
+                    }
+                    routes.extend(own.iter().enumerate().map(|(s, &e)| (t, e, s as u32, 0.1)));
+                }
+                routes.sort_by_key(|r| (r.1, r.0));
+                let mut distinct: Vec<u32> = routes.iter().map(|r| r.1).collect();
+                distinct.dedup();
+                (named, routed) = (named + distinct.len(), routed + routes.len());
+                SpkExpertArgs { groups: window_groups(&mut b, n, rows, &routes), ..args }
+            })
+            .collect();
+        let mut times: Vec<f64> = (0..15)
+            .map(|_| {
+                let t = Instant::now();
+                for a in &calls {
+                    b.launch(&fmt.call(a)).unwrap();
+                }
+                b.sync().unwrap();
+                t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        let (experts, routes) = (named as f64 / calls.len() as f64, routed as f64 / calls.len() as f64);
+        let mb = experts * args.experts.stride_bytes as f64 / 1e6;
+        eprintln!(
+            "{rows:>2} rows: {routes:>5.1} routes, {experts:>4.1} experts, {mb:>5.1} MB: median {:>6.1} µs a call (best {:.1}), {:>5.1} GB/s",
+            times[7],
+            times[0],
+            mb / times[7] * 1e3
+        );
     }
 }
 

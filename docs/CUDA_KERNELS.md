@@ -143,7 +143,7 @@ the projections below and what M1 measures.
 | K03 | `linear_decode` | `linear_decode_int4`, `linear_decode_mxfp8`, `linear_decode_bf16` | Weight-stationary dense linear for windows of ≤ 8 rows |
 | K04 | `linear_prefill` | `linear_prefill_int4`, `linear_prefill_mxfp8`, `linear_prefill_bf16` | Tensor-core dense linear for up to 8,192 rows |
 | K05 | `router_topk` | `router_gate`, `router_select` | Router scores, top-10, adaptive pruning, weights, route grouping |
-| K06 | `w25_decode` | `w25_w1`, `w25_w2`, `w25_reduce_norm` | W25 routed experts for ≤ 16 rows |
+| K06 | `w25_decode` | `w25_w1`, `w25_w2`, `w25_reduce_norm` | W25 routed experts for the rows of a step program (≤ 24) |
 | K07 | `w25_prefill` | `w25_mm_w1`, `w25_mm_w2` | W25 routed experts, single-chunk tensor-core path |
 | K08 | `mxfp4_moe` | `mxfp4_w1`, `mxfp4_w2`, `mxfp4_mm_w1`, `mxfp4_mm_w2` | MXFP4 routed experts (MTP drafter; trunk in recipe `mxfp4`) |
 | K09 | `gdp_decode` | `gdp_decode` | GDP conv, gates, delta-product recurrence, gated norm, state-ring write |
@@ -304,6 +304,13 @@ and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, 
 
 - `k_linear_u4_batch` is for INT4 matrices whose single row takes the integer path. The integers come
   from the 8-bit tensor core, two rows an MMA, and are the exact ones of `k_linear_u4`.
+- One of its blocks has an SM to itself, and with it the SM's registers: 80 a thread with 24 warps, up to 128
+  with 16. Up to eight rows it runs 24 warps. From 9 to 16 rows it runs 16, because the sums no longer fit 80
+  registers beside what is in flight (at 16 rows the build for 24 warps spilled). `[18432 × 3072]` at 16 rows
+  took 185–190 µs instead of 199–205, `[3072 × 1536]` 22–23 instead of 26–27
+  (`time_the_int4_layers_of_a_step`).
+  With 16 warps held to 80 registers the times are those of 24 warps, so it is the registers that count. Rows
+  above 16 have always had 16 warps.
 - `k_linear_fp16_batch` is for MXFP8, and for `[3072 × 12288]`, which has too many columns for that path.
 - A window that `k_linear_u4_rows` cannot stage takes `k_linear_u4_batch` as well: the drafter's `eagle`
   `[3072 × 6144]`, which would need 120 KB at three rows. It used to be streamed twice (two rows, then
@@ -440,9 +447,49 @@ it then still had its whole share to do when the others had left. The blocks now
 counter in device memory (`rt->expert_next`, one per lane and stage), one atomic an item, while they finish
 the item before. Block 0 of a stage sets the other stage's counter back to zero. Which block runs an item
 changes no bit of it. At c1 a block of the trunk with experts became 8–12 µs shorter, and a step 0.35 ms
-([M2_NOTES.md](M2_NOTES.md) §9). Every step program takes the line kernel, up to 24 rows. W1 shares an
-item between up to three routes of an expert; W2 leaves the lines that routes share to the L2 cache, where
-its time falls nearly with the number of distinct experts (98 µs for 24 of them, 72 µs for 16).
+([M2_NOTES.md](M2_NOTES.md) §9). In this kernel W1 shares an item between up to three routes of an
+expert; W2 leaves the lines that routes share to the L2 cache.
+
+**As built (M2, the rows of several slots).** From five rows on a call takes the kernels of
+`k06_batch.cu`, which stream an expert once for up to eight of the routes that chose it. By the study's
+occupancy model (above) the 135 routes of 16 rows name about 71 different experts, so nearly half of what
+the line kernel reads of W2 it has read before. Here one `mma.m16n8k16` multiplies sixteen output rows of a
+scale group by the same columns of eight routes, and all of its 128 sums are used; the line kernel uses
+the diagonals.
+
+- `k_expert_batch_w1`: an item is a rotation block of 64 rows, sixteen a warp, for up to eight routes,
+  whose activations the block stages whole. 128 threads, 72 registers, four blocks an SM.
+- `k_expert_batch_w2`: an item is 128 rows, sixteen a warp. Eight routes of 4,096 activations are 64 KB,
+  so they pass through two windows of 512 columns, one read while the other is filled. 256 threads, 80
+  registers, one block an SM.
+- Code and scale lines are loaded whole, as in the line kernel. An MMA wants the same scale group of
+  eight (sixteen) rows; `quad_transpose` turns eight lines into eight such registers a lane with twelve
+  shuffles.
+- An SM would hold five blocks of W1 and two of W2. They are no faster alone, and in the step they take
+  registers and shared memory from the mixer's kernels on the other lane.
+
+A route's arithmetic is the line kernel's: the columns that share an MMA, the chain of a group's MMAs, the
+product with the scale rounded on its own, eight sums by the group's index modulo 8 and the tree that
+closes them. So a row keeps the bits it has alone, provided that a result of an MMA does not depend on the
+place of its row and column. The PTX documentation leaves the order of accumulation open and does not
+promise that; `tests/experts.rs` holds the device to it, at every number of rows from 1 to 24, with
+activations of like and of widely different sizes.
+
+| Rows | Routes, distinct experts | Line kernel | Batch kernel |
+|---:|---|---:|---:|
+| 3 | 25.4, 22.9 | 196–199 µs | not used |
+| 5 | 42.2, 34.7 | 293–296 µs | 294–299 µs |
+| 8 | 67.5, 49.5 | 407–410 µs | 402–403 µs |
+| 12 | 101.2, 62.8 | 512–523 µs | 500–502 µs |
+| 16 | 135.0, 72.5 | 609–635 µs | 572–573 µs |
+| 24 | 202.2, 82.4 | 823–851 µs | 648–651 µs |
+
+(`time_the_rows_of_a_step`: a call alone, queued back to back, with routes drawn evenly from 92 experts, 8.46 a
+row, as that model has it; medians of two rounds at a host load of 3)
+
+Up to four rows (a stream alone at K ≤ 3) nothing changed: the line kernel is the same machine code. The
+drafter's experts (K08) stay with it at any number of rows. Written for MXFP4 as well, the batch kernel
+gained their one call a step 1 to 2 % at eight rows.
 
 ### K07 `w25_prefill`
 
@@ -766,6 +813,20 @@ entries, and counts and flags go to each entry's own control block. The draft he
 (`l1_draft_screen.cu`) takes up to eight rows, one per entry. An entry's window has up to eight rows, one
 `cand_count` each. At 16 rows the main head's screen is no longer
 bound by the stream of codes but by its FP32 sums: 2.0 ms against 1.2–1.3 ms for one to three rows (nsys).
+
+Its blocks are as many warps as an SM's registers hold without a spill, each on eight tiles (T = 2). The
+earlier shapes for 8, 12 and 24 rows spilled. A call alone, medians of three (`time_the_screen_of_a_step`):
+
+| Rows | Before | Now |
+|---:|---|---|
+| 5 … 8 | 32 warps, T = 1: 1,514 µs | 12 warps, T = 2: 1,462 µs |
+| 9 … 12 | 16 warps: 1,815 µs | 12 warps: 1,721 µs |
+| 13 … 16 | 12 warps: 2,196 µs | the same |
+| 17 … 24 | 12 warps: 3,615 µs | 8 warps: 3,264 µs |
+
+The FP32 units are the bound, and their rate depends on what they multiply. A kernel of nothing but fused
+multiply-adds with one operand in shared memory made 11.1 · 10^12 a second on zeros and 8.2 · 10^12 on
+ordinary numbers, 7.4 · 10^12 with the 2-bit table lookup. Time such kernels on real activations.
 
 ### K14 `sample_verify`
 

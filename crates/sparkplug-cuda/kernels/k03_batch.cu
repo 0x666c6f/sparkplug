@@ -509,6 +509,9 @@ SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a) {
   bp.parts = (float*)rt->linear_parts[rt->lane ? 1 : 0];
   if (a->w.format == SPK_FMT_INT4G32_T16 && u4_applies(bp.l, 1u, false)) {
     bp.l.ksplit = u4_ksplit(tiles, groups);
+    /* One block has an SM and its registers: 80 a thread with 24 warps, 128 with 16. Up to eight rows the
+     * warps are worth more. With more rows the sums do not fit 80 registers beside what is in flight, and
+     * the in-projection of a GDP block takes 185 to 190 µs with 16 warps, 199 to 205 with 24 (16 rows). */
     if (rows <= 4u) {
       SPK_TRY((launch_u4_batch<2, 24>(rt, bp)));
     } else if (rows <= 6u) {
@@ -516,9 +519,9 @@ SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a) {
     } else if (rows <= 8u) {
       SPK_TRY((launch_u4_batch<4, 24>(rt, bp)));
     } else if (rows <= 12u) {
-      SPK_TRY((launch_u4_batch<6, 24>(rt, bp)));
+      SPK_TRY((launch_u4_batch<6, 16>(rt, bp)));
     } else if (rows <= 16u) {
-      SPK_TRY((launch_u4_batch<8, 24>(rt, bp)));
+      SPK_TRY((launch_u4_batch<8, 16>(rt, bp)));
     } else {
       SPK_TRY((launch_u4_batch<12, 16>(rt, bp)));
     }

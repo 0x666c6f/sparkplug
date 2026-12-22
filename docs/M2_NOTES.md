@@ -810,3 +810,78 @@ a stream at temperature 0. Medians:
 
 K13's full head used to run 5 … 8 rows as a prefill launch, whose sums run in another order. No window had
 that many rows before, so no text was affected.
+
+## 13. Several slots: experts read once, and block shapes
+
+A step of eight slots has 16 rows (K = 1), one of four slots 8. By the study's occupancy model 16 rows take 135
+routes a block to about 71 different experts. The line kernel worked route by route: it read W2 of an
+expert once for each of its routes, and W1 once for every three.
+
+**One read for up to eight routes** (K06, `k06_batch.cu`; the design is in [CUDA_KERNELS.md](CUDA_KERNELS.md)).
+A call of 16 rows alone went from 609–635 to 572–573 µs, one of 24 rows from 823–851 to 648–651 µs. A step
+of up to four rows keeps the line kernel, whose machine code did not change, and so does the drafter
+(MXFP4).
+
+**Every row has the bits it has alone**, at every number of rows from 1 to 24 (`tests/experts.rs`: `h`, `y` and the
+output, with activations of like size and of sizes from 2^-14 to 2^3). Three kernels made wrong on purpose fail
+that test at five rows: the closing sums in another order, the scale fused into the sum, the rotation's
+additions in another order.
+
+**In the server and at c1**, f24d4d4 against this change, runs in turn, medians. The rows with streams are
+decode tok/s with distinct prompts, 128 tokens a stream, at temperature 0. Up to eight of them are the
+suite's; for sixteen, eight more were built by the suite's rule. The c1 row is the G-D1 protocol, tok/s
+including TTFT. No kernel that ran there changed.
+
+| | f24d4d4 | experts read once | Runs, load |
+|---|---:|---:|---|
+| c1, K = 2 (3 rows) | 115.6 | 115.7 | 4 each, 3–4 |
+| c4 (8 rows) | 239.3 | 247.1 | 3 each, 9–11 |
+| c8 (16 rows) | 318.3 | 337.5 | 3 each, 4–31 |
+| c8 with `--mtp-full-batch 8` (24 rows) | 288.4 | 326.5 | 3 each, 9–25 |
+| c16, two programs of eight | 306.1 | 345.7 | 3 each, 5–26 |
+
+Two streams that send the same prompt at temperature 0 choose the same experts row by row. With each of
+the eight suite prompts sent twice, c16 made 375–382 tok/s in two of the runs. Such a figure says more
+about the prompts than about the engine.
+
+**How many blocks an SM gets matters more in the step than alone.** An SM holds five blocks of W1 and two of
+W2. Alone, one W2 block is as fast as two (603–611 against 605–620 µs a call at 16 rows). In the step the
+mixer's kernels run beside them. With four blocks of W1 and one of W2 a step of 16 rows took 37.6 ms (nsys,
+one run each); with five of W1 it took 38.3, with three 40.0, with two 40.7.
+
+**K03 has 16 warps a block for 9 to 16 rows** (`k_linear_u4_batch`; it had 24). A block of 24 warps leaves a
+thread 80 registers, and at 16 rows the sums and what is in flight do not fit them. With 16 warps the
+in-projection of a GDP block takes 185–190 µs instead of 199–205 at 16 rows. The step at c8 went from 40.9 to
+37.7 ms (nsys, one run each, load 19–22). In the server, in turn with the build above, c8 went from 337.5 to
+347.1 decode tok/s (medians of three, load 5–22).
+
+The first explanation was another one: that 24 warps fill the registers of an SM, so that nothing of the
+experts' lane fits beside them. It was wrong. The build for 16 warps uses 118 to 122 registers a thread and
+fills an SM just as well. Held to 80 registers, 16 warps are as slow as 24 alone. At c4 (8 rows) 16 warps
+gained nothing (243.1 against 247.1), so up to eight rows it stays at 24.
+
+**The head screen has fewer warps a block** (`k_head_screen_rows`, K13). The shapes for up to 8, 12 and 24 rows
+spilled registers. Blocks of 12 warps, 8 at 24 rows, do not. A call alone went from 1,514 to 1,462 µs at 8
+rows, from 1,815 to 1,721 at 12 and from 3,615 to 3,264 at 24. The shape for 16 rows, that of c8, was
+already the best of those tried. In the server 0.05 to 0.35 ms of a step is within the noise.
+
+**Where a c8 step goes now** (nsys, the build of this section, 30 steps of eight slots at K = 1, host load 19). The
+step takes 37.7 ms, 41.4 before this section. Each kernel is given the time for which it holds its lane, so
+the lanes add up to more than the step:
+
+| Kernel | Launches / step | ms / step |
+|---|---:|---:|
+| `k_expert_batch_w1`, `_w2` (K06) | 56 | 20.40 |
+| `k_linear_u4_batch` (K03, INT4) | 126 | 15.61 |
+| `k_linear_fp16_batch` (K03) | 87 | 3.61 |
+| `k_gdp_step` (K09) | 32 | 3.57 |
+| `k_smqa_tc`, `k_smqa_merge` (K12) | 18 | 3.71 |
+| `k_head_screen_rows` (K13) | 1 | 1.76 |
+| K05 | 85 | 2.15 |
+| `k_dsa_scan`, `k_dsa_select` (K11) | 18 | 1.57 |
+| `k_linear_parts` | 164 | 0.99 |
+| `k_expert_line` (the drafter's) | 2 | 0.95 |
+
+Such a step reads 6.25 GB of weights and moves 0.70 GB of state and keys, 29.9 ms at 233 GB/s `[ESTIMATE]`. So
+about 8 ms are lost, and in no one place: about 1.2 in the in-projections, 0.8 in W2 of the experts, 0.7 in the
+head's screen, and the rest in the many small kernels.
