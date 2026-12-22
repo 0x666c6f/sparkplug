@@ -14,7 +14,7 @@ use sparkplug_core::backend::KernelCall;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected};
-use sparkplug_server::{router, AppState, ServerConfig, TokenSource};
+use sparkplug_server::{router, AppState, Outcome, ServerConfig, TokenSource};
 
 fn app(api_key: Option<&str>) -> axum::Router {
     let cfg = ServerConfig { api_key: api_key.map(Into::into), artifact_uuid: "3f9a1c2e".into(), max_body_bytes: 4096, ..server_config() };
@@ -183,9 +183,13 @@ async fn a_burst_of_slots_plus_queue_is_answered_and_one_more_gets_429() {
     }
     assert_eq!(post(16).await.unwrap().0, StatusCode::OK);
     let m = rig.metrics().await;
-    for line in ["sparkplug_requests_total{outcome=\"rejected\"} 1\n", "sparkplug_requests_total{outcome=\"length\"} 17\n", "sparkplug_queue_depth 0\n"] {
+    for line in ["sparkplug_requests_total{outcome=\"rejected\"} 1\n", "sparkplug_queue_depth 0\n"] {
         assert!(m.contains(line), "missing {line:?} in\n{m}");
     }
+    // What the tiny model says is random, and may begin a tool call before the third token. Nobody
+    // offered it a tool, so that answer ends there.
+    let ended = |o| rig.state.metrics().outcome(o);
+    assert_eq!(ended(Outcome::Length) + ended(Outcome::Stop), 17, "{m}");
 }
 
 /// A source behind which the engine fails while a request is on its way to it.

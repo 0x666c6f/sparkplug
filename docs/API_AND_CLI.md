@@ -498,7 +498,7 @@ The parser consumes **token ids**, not text, so content that merely looks like a
 | Value | Behaviour |
 |---|---|
 | `"auto"` (default with tools) | tools rendered; the model decides |
-| `"none"` (default without tools) | tools are not rendered |
+| `"none"` (default without tools) | tools are not rendered; if the model begins a call all the same, the answer ends there: `finish_reason` `stop`, no `tool_calls` |
 | `"required"` | tools rendered; `[TOOL_CALLS]` is appended to the prompt, so the output starts in `ToolName` |
 | named function | tools rendered; `[TOOL_CALLS] T(name) [ARGS]` appended, so the output starts in `ToolArgs` of that function |
 

@@ -59,7 +59,10 @@ async fn end(feed: &Sender<Event>) {
 }
 
 fn request(stream: bool) -> String {
-    format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "hi"}}], "stream": {stream}, "logprobs": true, "top_logprobs": 20}}"#)
+    let tools = r#"[{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]"#;
+    format!(
+        r#"{{"model": "spark", "messages": [{{"role": "user", "content": "hi"}}], "tools": {tools}, "stream": {stream}, "logprobs": true, "top_logprobs": 20}}"#
+    )
 }
 
 /// A stream of tokens `ids(i)`, read as it comes; `live()` after each `every` tokens, once the

@@ -24,6 +24,7 @@ use crate::parser::{push_piece, random_alphanumeric, Flow, Parser, Piece, State 
 use crate::prompt::{control_token_name, Prompt, Specials, Start};
 use crate::schema::{ChatRequest, Limits};
 use crate::stop::StopMatcher;
+use crate::template::ToolChoice;
 use crate::{AppState, ReasoningField, StreamGranularity};
 
 /// A fresh 64-bit value: request ids, tool-call ids, and the sampling seed of a request that
@@ -68,8 +69,30 @@ pub(crate) struct MessageOut {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cut {
     StopString,
-    /// A second `[TOOL_CALLS]` with `parallel_tool_calls: false`.
-    SecondToolCall,
+    /// A `[TOOL_CALLS]` beyond the calls the request allows.
+    ToolCall,
+}
+
+impl Cut {
+    fn name(self) -> &'static str {
+        match self {
+            Cut::StopString => "stop_string",
+            Cut::ToolCall => "tool_call",
+        }
+    }
+}
+
+/// How many tool calls the answer may have: none with `tool_choice: "none"`, which is also what a
+/// request without tools means, and one with `parallel_tool_calls: false` (§6.5).
+fn max_tool_calls(req: &ChatRequest) -> usize {
+    let tools = req.prompt.tools.as_deref().unwrap_or_default();
+    if tools.is_empty() || req.prompt.tool_choice == ToolChoice::None {
+        0
+    } else if req.parallel_tool_calls {
+        usize::MAX
+    } else {
+        1
+    }
 }
 
 /// One response being assembled: tokens go through the output parser, content through the stop
@@ -95,7 +118,7 @@ impl Turn {
     /// The turn and the pieces known before the first token (a tool call forced by name).
     pub(crate) fn new(s: &AppState, req: &ChatRequest, start: &Start, seed: u64) -> (Turn, Vec<Piece>) {
         let tok = s.tokenizer().clone();
-        let (parser, first) = Parser::new(*s.specials(), tok.decode_stream(), start, req.parallel_tool_calls, seed);
+        let (parser, first) = Parser::new(*s.specials(), tok.decode_stream(), start, max_tool_calls(req), seed);
         let mut turn = Turn {
             parser,
             stop: StopMatcher::new(&req.stop),
@@ -180,7 +203,7 @@ impl Turn {
             let mut pieces = vec![];
             self.route(&mut parsed, &mut pieces);
             if flow == Flow::Done && id != self.sp.eos && self.cut.is_none() {
-                self.cut = Some(Cut::SecondToolCall);
+                self.cut = Some(Cut::ToolCall);
             }
             if self.per_token {
                 out.append(&mut pieces);
@@ -405,7 +428,7 @@ impl Run {
             }
             Some(Event::Tokens { ids, logprobs }) => {
                 self.turn.feed(&ids, logprobs.as_deref(), out);
-                // A stop string or a second tool call: the answer is complete, the engine need not go on.
+                // A stop string, or a tool call too many: the answer is complete, the engine need not go on.
                 self.turn.cut.is_some().then(|| Ok(self.complete(None)))
             }
             Some(Event::Finished { reason: FinishReason::Cancelled, .. }) => Some(Err(self.fail(Outcome::Cancelled, ApiError::shutting_down()))),
@@ -469,6 +492,7 @@ impl Run {
             reasoning_tokens = usage.reasoning,
             tool_calls = self.turn.message.tool_calls.len(),
             tool_calls_invalid_json = invalid_json,
+            cut = self.turn.cut.map(Cut::name),
             queue_wait_ms = self.queue_wait.as_secs_f64() * 1e3,
             ttft_ms = (first - self.t_submit).as_secs_f64() * 1e3,
             total_ms = total.as_secs_f64() * 1e3,
