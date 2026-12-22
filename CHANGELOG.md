@@ -57,7 +57,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - When its memory is full, the prefix cache keeps longest what the next request with the same beginning resumes from: the
   points where requests have parted from a cached conversation go after its regular checkpoints, and the deepest
-  checkpoint before the end of a conversation goes last.
+  checkpoint before the end of its last prompt goes last.
 - `--host-drafter off|hybrid` is now `--drafter mtp|hybrid`. The old flag still works. The variable is now
   `SPARKPLUG_DRAFTER`, and the key in a configuration file `drafter`.
 - `--k-policy auto` plans the steps of all requests together: which of them share a step, and how many drafts it checks.

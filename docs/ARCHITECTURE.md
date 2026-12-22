@@ -936,9 +936,9 @@ token — 75 times the KV arena's 5,940 B per token — so retention is sparse a
 
 All checkpoints share one byte budget (`checkpoint_budget`, default 4 GiB). Slot by slot from the least
 recently used, eviction takes the plain turn checkpoints, oldest first; then the anchors, coarsest spacing
-last; then the branch checkpoints, oldest first. The deepest checkpoint before a slot's tails goes after all of
-these, whatever its kind: a prompt that parts from the conversation between it and the tails can resume from
-nothing nearer. The tails go only with the slot. Slots themselves are evicted least recently used when a
+last; then the branch checkpoints, oldest first. The deepest checkpoint before the end of a slot's last prompt
+goes after all of these, whatever its kind: a prompt that begins like that one and ends in another way can resume
+from nothing nearer. The tails go only with the slot. Slots themselves are evicted least recently used when a
 new slot is needed. For a 131,072-token conversation, 32 anchors are 0.91 GB `[ESTIMATE: 32 × 28,409,856 B]`.
 
 How checkpoints are produced:
