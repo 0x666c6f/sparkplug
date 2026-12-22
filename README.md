@@ -111,9 +111,9 @@ place and orders the work so that each unknown is measured as early as possible.
   → [ADR-003](docs/ADRs/ADR-003-strict-c1-v1-fifo.md) (revised)
 - **Telemetry on by default, from M0.** µs span records in a lock-free ring off the hot path, exact
   per-request records (TTFT by cache outcome, ITL/TPOT p50/p95/p99, MTP acceptance by position,
-  `mean_a`), sub-millisecond Prometheus histograms, a JSONL flight recorder (`--trace-out`), and a mode
-  tag (`lossless_k0` / `speculative` / `lossy`) on every number.
-  → [ADR-007](docs/ADRs/ADR-007-telemetry.md)
+  `mean_a`), sub-millisecond Prometheus histograms, a JSONL flight recorder (`--trace-out`), OpenTelemetry
+  traces (`--otlp-endpoint`), and a mode tag (`lossless_k0` / `speculative` / `lossy`) on every number.
+  → [ADR-007](docs/ADRs/ADR-007-telemetry.md), [Grafana dashboard and alerts](deploy/observability/README.md)
 
 ## Architecture
 
@@ -162,10 +162,17 @@ curl http://127.0.0.1:8000/v1/chat/completions \
        "messages":[{"role":"user","content":"Why is single-stream decoding bandwidth-bound?"}]}'
 ```
 
-Generate in the terminal:
+Generate in the terminal, or chat there (`-i`):
 
 ```
 sparkplug run nemochonk-nano.splug -p "Explain the bandwidth roofline in two sentences." --stats
+sparkplug run nemochonk-nano.splug -i
+```
+
+Before a first start, ask what would stop the server on this machine, or slow it down:
+
+```
+sparkplug doctor nemochonk-nano.splug
 ```
 
 Measure the gates, or the baseline with the same protocol:
@@ -208,6 +215,10 @@ python3 -I tools/byte_budget.py <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin>
 <venv>/bin/python -B tools/cv4_baseline_quant.py …   # torch, numpy, safetensors and a baseline source tree; usage in its header
 ```
 
+The [Kernel Lab](docs/KERNEL_LAB.md) (`tools/kernel_lab`) looks at the CUDA kernels without a GPU: registers and
+spills against a budget, shared memory by rows, the launches and bytes of a step, and where a traced step's
+time went.
+
 [prod-bench](tools/prod_bench/README.md) measures any OpenAI-compatible server, `sparkplug serve` or the
 vLLM baseline, with the W25 v3 protocol (decode at c1/c4/c8, GSM8K-300, Needle 32K) and reports the gates
 of SPEC §10. It is a standalone Rust binary, and its tests run CPU-only against a mock server:
@@ -225,7 +236,7 @@ target/release/prod-bench suite --url http://127.0.0.1:8000 --gsm8k-dataset <tes
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crates, traits, the C interface, memory plan, state machines, prefix cache, the decode step |
 | [docs/WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md) | The `.splug` format byte by byte, tensor formats, zero-copy loading, the converter, the exact byte budget |
 | [docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md) | The 14 kernel families, the step as a kernel program, streamed bytes, parity tolerances |
-| [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | `serve`, `run`, `bench`, `convert`; the HTTP contract; prompt rendering; metrics; errors |
+| [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | `serve`, `run`, `bench`, `convert`, `doctor`; the HTTP contract; prompt rendering; metrics; errors |
 | [docs/SDK.md](docs/SDK.md) | Using the server from Python: the client in `sdk/python`, its examples, what differs from OpenAI's API |
 | [docs/OPS_DEPLOY.md](docs/OPS_DEPLOY.md) | `sparkplug serve` as a systemd service on a DGX Spark; operating it; benchmarking it against the baseline with prod-bench |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | The project's vocabulary |

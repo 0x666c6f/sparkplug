@@ -562,8 +562,16 @@ A place in a step where the ranks combine their halves: an all-reduce of FP32 pa
 _Avoid_: sync point, barrier
 
 **Exchange window**:
-The page-locked host memory of a rank that holds the receive area and the flag of every exchange point, registered once with the network adapter and once with CUDA.
+The page-locked host memory of a rank that holds both banks of every exchange point, registered once with the network adapter and once with CUDA.
 _Avoid_: shared buffer
+
+**Bank**:
+One of the two sets of send area, receive area and flag that an exchange point uses in turn, so that a message is read before its place is written again.
+_Avoid_: buffer (alone), slot
+
+**Rank-root order**:
+The summation order in which every sum that a rank view cuts is formed as (rank 0's part) + (rank 1's part). TP = 2 always adds this way; a TP = 1 run that does so too has the same bits.
+_Avoid_: tree reduction
 
 **One-shot all-reduce**:
 An all-reduce in which every rank writes its partial sum to every peer in one round and all ranks add in rank order.

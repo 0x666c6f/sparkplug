@@ -317,9 +317,9 @@ fn bench_decode_speculates_by_default() {
     assert!(r["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", r["mtp"]);
 }
 
-/// `bench` with K as its axis: `SPARKPLUG_BENCH_K=0,1,2,auto`.
+/// `bench` with K as its axis: `--k 0,1,2,auto`.
 fn bench_over_k(axis: &str, args: &[&str]) -> std::process::Output {
-    bin().arg("bench").args(args).env("SPARKPLUG_BENCH_K", axis).output().unwrap()
+    run(&[&["bench", "--k", axis], args].concat())
 }
 
 #[test]
@@ -367,7 +367,7 @@ fn bench_decode_over_k_measures_each_on_an_engine_of_its_own() {
     let o = bench_over_k("0,auto", &none);
     assert!(code(&o) == 2 && stderr(&o).contains("leaves the engine nothing to choose") && stdout(&o).is_empty(), "{}\n{}", stdout(&o), stderr(&o));
     for (axis, suite, says) in [
-        ("2,3", "decode", "SPARKPLUG_BENCH_K=2,3: `3` is not one of 0 to 2, or auto"),
+        ("2,3", "decode", "`3` is not one of 0 to 2, or auto"),
         ("2,2", "all", "2 is there twice"),
         ("0,2", "soak", "it goes with --suite decode or all, not soak"),
     ] {

@@ -8,7 +8,7 @@
 //! compares two runs of one in-process engine. `kernels`, `parity` and `residency` measure the
 //! device itself and exist in builds with the CUDA backend.
 //!
-//! `SPARKPLUG_BENCH_K=0,1,2,auto` runs the decode suite once for each K ([`k`]).
+//! `--k 0,1,2,auto` runs the decode suite once for each K ([`k`]).
 //!
 //! `--gate` exits 0 only when at least one gate was judged and all of them passed. A run no gate
 //! applies to, or one that left the protocol of its gate, establishes nothing and exits 8.
@@ -261,7 +261,7 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
         // The gate's protocol: the full head. Set before `config` so the report says what ran.
         a.engine.no_head_screen = true;
     }
-    let axis = k::axis()?;
+    let axis = k::axis(&a.k)?;
     check_axis(&a, &axis)?;
     let (started, t0) = (SystemTime::now(), Instant::now());
     let config = config(&a, &axis);

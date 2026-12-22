@@ -56,7 +56,7 @@ sparkplug/
 ├── LICENSE                          # Apache-2.0
 ├── README.md
 ├── docs/
-├── tools/                           # ckpt_inventory.py, byte_budget.py (CPU-only, stdlib-only)
+├── tools/                           # ckpt_inventory.py, byte_budget.py, kernel_lab/ (CPU-only, stdlib-only)
 └── crates/
     ├── sparkplug-core/
     │   └── src/
@@ -94,6 +94,8 @@ sparkplug/
     ├── sparkplug-server/
     │   └── src/                     # routes.rs schema.rs template.rs reasoning.rs toolcall.rs
     │                                # sse.rs metrics.rs errors.rs
+    ├── sparkplug-otlp/
+    │   └── src/                     # lib.rs trace.rs http.rs endpoint.rs
     └── sparkplug-cli/
         └── src/                     # main.rs serve.rs run.rs convert.rs bench/
 ```
@@ -105,6 +107,7 @@ sparkplug/
 | `sparkplug-cuda` | `CudaBackend::new(DeviceSelect)`; `DeviceStatePool::new` | all `unsafe`, all CUDA API use, graph handles, registration bookkeeping, the build of `.cu` files |
 | `sparkplug-models` | `NemoChonkNano::from_params(&[u8])`; `TinyFixture::new(seed)` | the block program: which kernel family runs with which tensors, scratch buffers and epilogues, in what order |
 | `sparkplug-server` | `serve(Arc<Engine>, Arc<dyn Tokenizer>, ServerConfig)`; `ChatDialect::render` | OpenAI JSON schema, Tekken v15 prompt rendering, reasoning and tool-call parsing, SSE framing, stop strings, Prometheus text |
+| `sparkplug-otlp` | `Exporter::start(Arc<Telemetry>, ExporterConfig)`, `finish(grace)` | OpenTelemetry traces from the span ring, OTLP over HTTP with JSON, batching, retries, a bounded queue (ADR-007) |
 | `sparkplug-cli` | the `sparkplug` binary | argument parsing, wiring, bench suites, exit codes |
 
 **External dependencies** (deliberately few): `tokio`, `hyper`/`axum`, `serde`/`serde_json`, `clap`,
@@ -408,6 +411,7 @@ pub trait Tokenizer: Send + Sync {
 | Tokio workers | HTTP connections, tokenizer use, parsers | render prompts, tokenise, detokenise, frame SSE |
 | Converter pool (`convert` only) | — | CPU quantisation and packing |
 | Flight recorder (`--trace-out` only) | the JSONL file | drains the telemetry span ring every 2 ms; never blocks the engine thread |
+| Trace exporter (`--otlp-endpoint` only), two threads | the connection to the collector | one reads the span ring every 50 ms and builds traces, the other sends them; neither blocks the engine thread |
 
 The FIFO queue is the bounded command channel into the engine thread: there is no lock around the model.
 The engine thread admits requests from it in arrival order while fewer than
@@ -1160,21 +1164,23 @@ the recording off (the `/metrics` endpoint stays, reporting `sparkplug_telemetry
   64-byte µs spans into a lock-free seqlock ring (16,384 entries, overwrite-oldest, lost spans counted).
   Per request: queue wait, prefix-cache lookup class and exact cached tokens, restore, each prefill chunk,
   TTFT by cache class (`miss`, `repeat`, `continuation`), ITL and TPOT with exact p50/p95/p99, MTP drafted
-  and accepted per position (pos = 0, pos = 1), `mean_a`, head rescore candidates, the **mode tag**
-  (`lossless_k0`, `speculative`, `lossy`). Per step: decode wall time and the batch shape (B, graph B, K,
-  rows, `n_emit`, `n_acc`). State: KV bytes used/reserved, ring and checkpoint bytes, leased slots, and
-  unified-memory totals from `/proc/meminfo` (available, page cache, dirty). Overhead budget < 0.5 % of a
-  decode step; measured per record in the unit tests.
+  and accepted per position (0 … 6), `mean_a`, head rescore candidates, the **mode tag**
+  (`lossless_k0`, `speculative`, `lossy`). Per step: decode wall time, the batch shape (B, graph B, K,
+  rows, `n_emit`, `n_acc`) and who proposed its drafts. State: KV bytes used/reserved, ring and checkpoint
+  bytes, leased slots, and unified-memory totals from `/proc/meminfo` (available, page cache, dirty).
+  Overhead budget < 0.5 % of a decode step; measured per record in the unit tests.
 - **Prometheus (M0).** `/metrics` exports all of the above with sub-millisecond buckets (100 µs resolution
-  below 1 ms). Series names are in [API_AND_CLI.md](API_AND_CLI.md) §6.8.
+  below 1 ms), step times and acceptance also by decoding slots, K and draft source. Series names are in
+  [API_AND_CLI.md](API_AND_CLI.md) §6.8, a Grafana dashboard and alert rules in
+  [deploy/observability](../deploy/observability/README.md).
 - **Flight recorder (M0).** `--trace-out FILE.jsonl` on `run`, `serve` and `bench` streams every span and a
   per-request record as JSON lines from a separate thread; replaces the binary `--trace-steps` sketch. It
   is the instrument for decomposing the **step residual** `[STUDY §5, open questions]`.
 - **Client side (M0).** `sparkplug bench` measures the SSE/event inter-arrival gap p50/p95/p99/max as the
   client sees it, next to the engine's ITL, so transport stalls (Nagle, buffering) are visible; the server
   sets `TCP_NODELAY` on every accepted socket by default.
-- **OTLP (M1, not built).** `--otlp-endpoint` (default `127.0.0.1:4317` when enabled) is to export the same
-  spans as OTLP traces over gRPC; off unless given.
+- **OTLP.** `serve --otlp-endpoint HOST:PORT` sends a trace of each finished request to a collector, as OTLP
+  over HTTP with JSON (`sparkplug-otlp`); off unless given. A `traceparent` header makes it part of the caller's.
 - **GPU (M1–M3, not built).** NVTX ranges are to be compiled into every launcher and step graph (zero
   overhead when no profiler is attached). `--profile-kernels` is to bracket each kernel family K01–K14, per
   layer, with CUDA events and report a µs breakdown; it disables graph replay and is a diagnostic mode, never

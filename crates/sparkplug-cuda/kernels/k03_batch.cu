@@ -26,6 +26,12 @@ namespace {
 constexpr uint32_t kBatchRows = SPK_STEP_ROWS;
 constexpr uint32_t kWindowRows = 4;        /* the most a kernel of k03_linear.cu serves in one launch */
 constexpr uint32_t kBatchBlocks = 48;      /* one block per SM: the staging takes most of its shared memory */
+/* The stream's first matrix behind a fork, a mixer's in-projection or q ‖ k ‖ v, starts together with the
+ * router, which feeds the experts on the side. With a block on every SM the router's four short kernels waited
+ * for blocks of the matrix to end, and at 16 rows the experts started 283 µs into a GDP block. They start after
+ * 132 with 36 blocks here, no kernel placed early on the SMs this leaves (`k_linear_parts`, K09) and no memset
+ * in the router's chain (k05_router.cu). */
+constexpr uint32_t kFirstBlocks = 36;
 constexpr uint32_t kBatchKs = 12;          /* the largest column split */
 
 struct BatchP {
@@ -446,14 +452,14 @@ __global__ void __launch_bounds__(512) k_linear_parts(BatchP bp) {
 
 /* ---- launch plans ------------------------------------------------------------------------------------ */
 
-/* The units of a matrix, tiles × column ranges, over at most one block per SM: `rb` ranges and `tb`
+/* The units of a matrix, tiles × column ranges, over at most `blocks` blocks: `rb` ranges and `tb`
  * tiles a block and round, in as few rounds of at most `warps` warps as there are, all equally full.
  * Which block computes a unit does not change what it computes. `cap`: groups a block can stage. */
-dim3 plan_units(BatchP& bp, uint32_t tiles, uint32_t groups, uint32_t warps, uint32_t cap) {
+dim3 plan_units(BatchP& bp, uint32_t blocks, uint32_t tiles, uint32_t groups, uint32_t warps, uint32_t cap) {
   const uint32_t ks = bp.l.ksplit, range = (groups + ks - 1u) / ks;
   uint32_t rb = min(ks, warps);
   while (rb > 1u && (rb * range > cap || ks % rb != 0u || warps % rb != 0u)) rb--;
-  const uint32_t jb = (ks + rb - 1u) / rb, ib = max(kBatchBlocks / jb, 1u), most = warps / rb;
+  const uint32_t jb = (ks + rb - 1u) / rb, ib = max(blocks / jb, 1u), most = warps / rb;
   bp.rb = rb;
   bp.l.rounds = (tiles + ib * most - 1u) / (ib * most);
   bp.tb = (tiles + ib * bp.l.rounds - 1u) / (ib * bp.l.rounds);
@@ -463,21 +469,21 @@ dim3 plan_units(BatchP& bp, uint32_t tiles, uint32_t groups, uint32_t warps, uin
 }
 
 template <int NS, int W>
-SpkStatus launch_u4_batch(SpkRt* rt, BatchP bp) {
+SpkStatus launch_u4_batch(SpkRt* rt, BatchP bp, uint32_t blocks) {
   static bool allowed = false;
   if (!allowed) {
     SPK_CUDA(rt, cudaFuncSetAttribute(k_linear_u4_batch<NS, W>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemLimit));
     allowed = true;
   }
   const uint32_t per_group = (uint32_t)NS * (64u + 8u) * 4u, scr = (uint32_t)W * 256u;
-  const dim3 grid = plan_units(bp, bp.l.n / 16u, bp.l.k / 32u, (uint32_t)W, (kSmemLimit - scr) / per_group);
+  const dim3 grid = plan_units(bp, blocks, bp.l.n / 16u, bp.l.k / 32u, (uint32_t)W, (kSmemLimit - scr) / per_group);
   const uint32_t warps = bp.rb * bp.tb;
   spk_launch(rt, k_linear_u4_batch<NS, W>, grid, warps * 32u, bp.win * per_group + warps * 256u, bp);
   return spk_launched(rt, "K03 linear_u4_batch");
 }
 
 template <int FMT, int NB>
-SpkStatus launch_fp16_batch(SpkRt* rt, BatchP bp) {
+SpkStatus launch_fp16_batch(SpkRt* rt, BatchP bp, uint32_t blocks) {
   constexpr int W = 16;
   static bool allowed = false;
   if (!allowed) {
@@ -485,7 +491,7 @@ SpkStatus launch_fp16_batch(SpkRt* rt, BatchP bp) {
     allowed = true;
   }
   const uint32_t per_group = (uint32_t)NB * (512u + (FMT == W_INT4 ? 32u : 0u));
-  const dim3 grid = plan_units(bp, bp.l.n / 16u, bp.l.k / 32u, (uint32_t)W, (kSmemLimit - 1024u) / per_group);
+  const dim3 grid = plan_units(bp, blocks, bp.l.n / 16u, bp.l.k / 32u, (uint32_t)W, (kSmemLimit - 1024u) / per_group);
   spk_launch(rt, k_linear_fp16_batch<FMT, NB, W>, grid, bp.rb * bp.tb * 32u, 1024u + bp.win * per_group, bp);
   return spk_launched(rt, "K03 linear_fp16_batch");
 }
@@ -507,8 +513,8 @@ bool spk_linear_batch_takes(const SpkLinearArgs* a) {
   return u4 || a->rows > 8u || decode_smem(fmt, ks, a->rows, w.k) > kSmemLimit;
 }
 
-SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a) {
-  const uint32_t tiles = a->w.n / 16u, groups = a->w.k / 32u, rows = a->rows;
+SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a, bool first) {
+  const uint32_t tiles = a->w.n / 16u, groups = a->w.k / 32u, rows = a->rows, blocks = first ? kFirstBlocks : kBatchBlocks;
   BatchP bp;
   bp.l = linear_params(a);
   bp.parts = (float*)rt->linear_parts[rt->lane ? 1 : 0];
@@ -518,29 +524,34 @@ SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a) {
      * warps are worth more. With more rows the sums do not fit 80 registers beside what is in flight, and
      * the in-projection of a GDP block takes 185 to 190 µs with 16 warps, 199 to 205 with 24 (16 rows). */
     if (rows <= 4u) {
-      SPK_TRY((launch_u4_batch<2, 24>(rt, bp)));
+      SPK_TRY((launch_u4_batch<2, 24>(rt, bp, blocks)));
     } else if (rows <= 6u) {
-      SPK_TRY((launch_u4_batch<3, 24>(rt, bp)));
+      SPK_TRY((launch_u4_batch<3, 24>(rt, bp, blocks)));
     } else if (rows <= 8u) {
-      SPK_TRY((launch_u4_batch<4, 24>(rt, bp)));
+      SPK_TRY((launch_u4_batch<4, 24>(rt, bp, blocks)));
     } else if (rows <= 12u) {
-      SPK_TRY((launch_u4_batch<6, 16>(rt, bp)));
+      SPK_TRY((launch_u4_batch<6, 16>(rt, bp, blocks)));
     } else if (rows <= 16u) {
-      SPK_TRY((launch_u4_batch<8, 16>(rt, bp)));
+      SPK_TRY((launch_u4_batch<8, 16>(rt, bp, blocks)));
     } else {
-      SPK_TRY((launch_u4_batch<12, 16>(rt, bp)));
+      SPK_TRY((launch_u4_batch<12, 16>(rt, bp, blocks)));
     }
   } else {
     const bool int4 = a->w.format == SPK_FMT_INT4G32_T16;
     bp.l.ksplit = decode_ksplit(int4 ? W_INT4 : W_MXFP8, a->ksplit, tiles, groups, a->w.k);
     if (rows <= 8u) {
-      SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 1>(rt, bp)) : (launch_fp16_batch<W_MXFP8, 1>(rt, bp)));
+      SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 1>(rt, bp, blocks)) : (launch_fp16_batch<W_MXFP8, 1>(rt, bp, blocks)));
     } else if (rows <= 16u) {
-      SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 2>(rt, bp)) : (launch_fp16_batch<W_MXFP8, 2>(rt, bp)));
+      SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 2>(rt, bp, blocks)) : (launch_fp16_batch<W_MXFP8, 2>(rt, bp, blocks)));
     } else {
-      SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 3>(rt, bp)) : (launch_fp16_batch<W_MXFP8, 3>(rt, bp)));
+      SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 3>(rt, bp, blocks)) : (launch_fp16_batch<W_MXFP8, 3>(rt, bp, blocks)));
     }
   }
-  spk_launch(rt, k_linear_parts, (a->w.n + 63u) / 64u, 512, 0, bp);
+  if (first) rt->room = 2;
+  /* Beside the other lane not a dependent launch: placed early, its blocks hold SMs that the other lane can use,
+   * and only wait there for the units. */
+  const dim3 grid((a->w.n + 63u) / 64u);
+  if (rt->forked) spk_launch_alone(rt, k_linear_parts, grid, 512, 0, bp);
+  else spk_launch(rt, k_linear_parts, grid, 512, 0, bp);
   return spk_launched(rt, "K03 linear_parts");
 }

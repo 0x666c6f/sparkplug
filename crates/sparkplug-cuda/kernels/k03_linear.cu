@@ -1051,15 +1051,17 @@ SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what,
   SPK_REQUIRE(rt, a->epilogue != SPK_EPI_WHT64_HALF || w.n % 64u == 0, "%s: the WHT64 epilogue needs N multiple of 64", what);
   const bool commit = a->row_sel == SPK_ROWS_COMMIT;
   SPK_REQUIRE(rt, !commit || a->ctl, "%s: ROWS_COMMIT needs the step control block", what);
+  const bool first = rt->room == 1 && !rt->lane;
+  if (first) rt->room = 0;
   LinP p = linear_params(a);
   switch (w.format) {
     case SPK_FMT_INT4G32_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 296u, "%s: malformed INT4G32_T16 [%u, %u]", what, w.n, w.k);
-      if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a);
+      if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
       return launch_tiles<W_INT4>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_MXFP8_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 528u, "%s: malformed MXFP8_T16 [%u, %u]", what, w.n, w.k);
-      if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a);
+      if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
       return launch_tiles<W_MXFP8>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_RAW_BF16:
       /* More than 8 rows: the tensor-core GEMM over 16-row "tiles" (the router gate in prefill). */

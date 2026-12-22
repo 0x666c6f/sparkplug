@@ -4,7 +4,7 @@ Status: specification, implementation-ready. Date: 2026-12-20.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Engine behaviour behind these surfaces:
 [ARCHITECTURE.md](ARCHITECTURE.md). Source tags: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 
-One binary, `sparkplug`, with four subcommands: `serve`, `run`, `bench`, `convert`. No web UI.
+One binary, `sparkplug`, with five subcommands: `serve`, `run`, `bench`, `convert`, `doctor`. No web UI.
 
 ---
 
@@ -12,8 +12,7 @@ One binary, `sparkplug`, with four subcommands: `serve`, `run`, `bench`, `conver
 
 ### 1.1 Configuration precedence
 
-`command-line flag` > `environment variable` > built-in default. A TOML file (`--config FILE`) is
-specified to come between the last two. It is not built (§1.4).
+`command-line flag` > `environment variable` > `--config FILE` (TOML) > built-in default.
 
 Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG` and the TOML key
 `some_flag` (under a table named after the subcommand, e.g. `[serve]`). Boolean variables accept
@@ -21,11 +20,31 @@ Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG`
 the command line a boolean flag takes no value. Sizes accept a plain byte count or the suffixes `KiB`,
 `MiB`, `GiB`.
 
+A key of the file is a flag that nobody has to type, and takes the values that the flag takes:
+
+```toml
+log_level = "warn"                                  # a global flag: above the tables, or in one of them
+
+[serve]
+artifact = "/models/nemochonk-nano.splug"           # the positional argument
+served_model_name = ["spark", "nemochonk-nano"]     # a flag that can be repeated
+checkpoint_budget = "4GiB"
+warmup = true
+```
+
+- Every command but `doctor` has a table; `doctor` reads `[serve]`.
+- The file is TOML without dates, tables in tables and strings over several lines.
+- The whole file is checked, whichever command runs. An unknown key or a value that the flag does not take
+  is a usage error that names the line (exit 2). A file that cannot be read is exit 6.
+- A key is ignored when its flag, or one that excludes it, is typed or set by a variable. The first line of
+  the log names the keys that count and those that a variable overrides.
+- The servers that `bench` starts do not read the file: the report lists all the flags they ran with.
+
 ### 1.2 Global flags
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--config FILE` | none | TOML configuration file; not built, refused with exit 2 (§1.4) |
+| `--config FILE` | none (`SPARKPLUG_CONFIG`) | TOML configuration file (§1.1) |
 | `--log-level error\|warn\|info\|debug\|trace` | `info` | |
 | `--log-format text\|json` | `text` | logs go to stderr; stdout is reserved for results |
 | `--color auto\|always\|never` | `auto` | |
@@ -44,7 +63,7 @@ the command line a boolean flag takes no value. Sizes accept a plain byte count 
 | 5 | insufficient memory for the requested configuration |
 | 6 | I/O error |
 | 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
-| 8 | verification or gate failed (`convert --verify`, `bench --gate`) |
+| 8 | verification failed (`convert --verify`), or a gate failed or was not established (`bench --gate`) |
 | 9 | device fault during serving: a device error, a non-finite logit or a crash of the engine, while answering requests, while draining, or in the `--warmup` step |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
@@ -60,14 +79,11 @@ The binary answers each of these flags with a usage error, exit code 2.
 
 | Flag | Command | Meant for | Today |
 |---|---|---|---|
-| `--config FILE` | all | a TOML configuration file | flags and `SPARKPLUG_*` variables |
 | `--head-margin F`, `--head-cap N` | `serve`, `run`, `bench` | margin and candidate cap of the Q2 screen | fixed at 10.0 and 512 |
 | `--allow-eager` | `serve` | starting although the default step graph cannot be captured | not needed: starting does not depend on a capture, and a shape that cannot be captured runs kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3) |
 | `--engine-cpu N` | `serve` | pinning the engine thread to a CPU | the thread is not pinned |
-| `--otlp-endpoint ADDR` | `serve` | spans as OTLP/gRPC traces | `--trace-out` writes the spans to a file |
 | `--profile-kernels` | `serve` | µs per kernel family and layer, from CUDA events | `bench --suite kernels`, or `SPARKPLUG_KERNEL_TRACE=1` on any command (§4) |
-| `-i`, `--interactive` | `run` | a multi-turn chat that reuses its slot | one prompt per call |
-| `--show-reasoning` | `run` | the reasoning, dimmed, before the answer | the text is printed as it is generated, reasoning included |
+| `--show-reasoning` | `run` | the reasoning, dimmed, before the answer | the text is printed as it is generated, reasoning included; a chat (`-i`) prints the reasoning to stderr, dimmed |
 
 ---
 
@@ -118,7 +134,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--router-unpruned-blocks LIST` | `27` | blocks exempt from pruning (the baseline's effective setting `[STUDY §3.6]`) |
 | `--no-router-pruning` | off | keep all 10 routes everywhere |
 | `--head-audit N` | `0` | re-score every N-th screened step with the full head and record disagreements; as built, a disagreeing step is also finished from the full head ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.7) |
-| `--no-head-screen` | off | always use the full INT4-g32 head |
+| `--no-head-screen` | off | always use the full INT4-g32 head, for the drafts too. `--no-draft-screen` does it for the drafts alone |
 | `--no-draft-screen` | off | the drafter reads its whole head instead of its Q2 screen (lever L1); the drafts may differ, the emitted tokens do not |
 | `--no-dual-stream` | off | run a step's routed experts on the mixer's stream instead of a second one ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3); the tokens are the same either way |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
@@ -128,10 +144,11 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--reasoning-field reasoning\|reasoning_content\|both` | `reasoning` | response field name for reasoning text |
 | `--stream-granularity step\|token` | `step` | one SSE chunk per step, or one per token |
 | `--max-body-bytes SIZE` | `32MiB` | request body limit, 1 KiB at least |
-| `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
+| `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, stops in the middle of its request for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
 | `--shutdown-grace SECS` | `30` | drain deadline, also for what `--ssd-cache` has not written yet |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
+| `--otlp-endpoint ADDR` | none | send a trace of each request to the OpenTelemetry collector at `HOST[:PORT]` or `http://HOST[:PORT][/BASE]`: OTLP over HTTP with JSON, port 4318, `POST /v1/traces`. No TLS: run a collector on the same machine and let that one use it. A collector that is slow or gone does not slow serving. Not with `--no-telemetry` |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
@@ -152,6 +169,32 @@ Example:
 sparkplug serve /models/nemochonk-nano.splug --port 18001 --served-model-name spark nemochonk-nano
 ```
 
+### 2.1 `sparkplug doctor`
+
+```
+sparkplug doctor [ARTIFACT.splug] [--json] [flags of serve]
+```
+
+Says what would stop `serve` with these flags on this machine, or slow it down, without starting it. It
+loads no weights and needs no GPU.
+
+| Check | Looks at |
+|---|---|
+| `driver` | the NVIDIA driver, its device nodes, and that CUDA starts |
+| `artifact` | the header and the tables; the payload with `--verify-payload` |
+| `page_cache` | how much of the weights is cached, and in 2 MiB folios. Only the owner of the file and root can see it |
+| `huge_pages` | the transparent huge page mode |
+| `memlock` | `RLIMIT_MEMLOCK` against what `--mlock` has to lock |
+| `memory` | the available memory against weights, slots, checkpoints and scratch |
+| `ssd_cache` | with `--ssd-cache` only: whether that directory can be used. It does not see that another server has the cache open |
+| `trace_out` | with `--trace-out` only: whether that file can be written |
+| `port` | `--host` and `--port` |
+
+A check is `ok`, `warn`, `fail` or `skipped`; what cannot be known without the artifact is skipped when none
+is named. A finding comes with one line of advice. The exit code is that of the first check that fails, which
+is the one `serve` would end with, and 0 when none does. `--json` prints one object: `ok`, `exit_code`,
+`version`, `git_sha`, and `checks`, each with `check`, `status`, `detail`, `advice` and `data`.
+
 ---
 
 ## 3. `sparkplug run`
@@ -160,8 +203,8 @@ sparkplug serve /models/nemochonk-nano.splug --port 18001 --served-model-name sp
 sparkplug run <ARTIFACT.splug> [-p TEXT | --prompt-file FILE | (stdin)] [flags]
 ```
 
-One-shot generation in the terminal, through the same engine and the same chat template as the server.
-`--interactive` and `--show-reasoning` are not built (§1.4).
+One-shot or interactive generation in the terminal, through the same engine and the same chat template
+as the server. `--show-reasoning` is not built (§1.4).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -169,7 +212,8 @@ One-shot generation in the terminal, through the same engine and the same chat t
 | `--prompt-file FILE` | | read the user message from a file |
 | `--system TEXT` | none | system prompt |
 | `--raw` | off | no chat template: the token a text starts with (`<s>`; `<\|begin_of_text\|>` for Muse-Glimmer, `<\|endoftext\|>` for Qwen4), then the tokenised text |
-| `--max-tokens N` | `512` | |
+| `-i`, `--interactive` | off | multi-turn chat; each turn reuses the slot through the prefix cache (below). Not with `--raw` or `--json` |
+| `--max-tokens N` | `512`; with `-i` what the context leaves | the most tokens of an answer |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed` | server defaults; seed random | sampling |
 | `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
 | `--reasoning-effort none\|low\|high\|max` | `high` | |
@@ -180,7 +224,16 @@ One-shot generation in the terminal, through the same engine and the same chat t
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
-Output text goes to stdout as it is generated. Exit code 0 on a normal stop or length stop.
+Output text goes to stdout as it is generated, reasoning included. Exit code 0 on a normal stop or length stop.
+
+**The chat (`-i`).** Every line of stdin is a message; `-p` or `--prompt-file` gives the first one. `"""` opens
+and closes a message of several lines. `/reset` begins a new conversation, `/help` lists the commands, `/exit`
+or the end of the input leaves. The answers go to stdout. The reasoning goes to stderr (dimmed, by `--color`),
+as do hints and the `--stats` line of each answer. The conversation is kept as token ids, reasoning included,
+so the prefix cache resumes it at most 63 tokens before its end. Answer n (from 0) draws with `--seed` + n.
+At a terminal Ctrl-C stops the answer, and what there is of it stays in the conversation; a second one at the
+prompt leaves. With messages from a file or a pipe Ctrl-C ends the program. When the context is full, a chat at
+a terminal says so and goes on; one that reads a file or a pipe ends with exit 2.
 
 ```
 sparkplug run nemochonk-nano.splug -p "Explain the bandwidth roofline in two sentences." --stats
@@ -210,6 +263,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--temperature F` | `0` | also run with `0.6` when `--suite all` |
 | `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
 | `--profile auto\|moe\|dense` | `auto` | runtime profile, as `serve`: of the engine a local run opens, and of the `serve` that `cold-start` spawns. With `--url` the flag has no effect and the report names the profile the server's `/v1/models` gives, if any |
+| `--k LIST` | none | K as an axis of `decode`, which then runs once for each K of the list, as sections `decode-k0`, `decode-k2` and so on; `auto` is the engine's own choice, refused where it makes none. One of them carries the gate: `auto`, else 2, else 0. Also `SPARKPLUG_BENCH_K` |
 | `--prefill-tokens LIST` | `5960,8139` | cold prefill probe lengths, the baseline's probes `[STUDY]` |
 | `--duration SECS` | `1800` | soak length |
 | `--max-concurrency N` | `8` | requests decoded at once in the soak and in the servers `cold-start` spawns; with `--url`, the client streams of the soak |
@@ -221,7 +275,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--report-md FILE.md` | none | the same results as Markdown |
 | `--trace-out FILE.jsonl` | none | JSONL flight record of the run, as `serve` |
 | `--compare FILE.json` | none | print deltas against a saved report |
-| `--gate` | off | exit 8 if any gate of the selected suites fails; exit 4 when the backend cannot be judged (the reference backend) |
+| `--gate` | off | exit 0 when at least one gate was judged and all of them passed; 8 when one failed or was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend) |
 | `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
@@ -241,9 +295,9 @@ and exit 4 without it. `all` runs `decode` (at `--temperature`, then at 0.6), `p
 generation with one sync per launch rather than each family in isolation: time, launches and weight
 bytes per family for prefill and decode, and per weight matrix for decode. `parity` is the kernel half
 only (the shadow backend on a short greedy generation); `--ref-dir` model parity is owed. `decode` judges
-G-D0 (K = 0, temperature 0), G-D1 (K = 2, temperature 0) or G-D2 (K = 2, temperature 0.6). Setting
-`SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync after every kernel launch and print
-time per kernel at exit (a debugging aid; it slows the run).
+G-D0 (K = 0, temperature 0) or, at K = 2 or the K the engine chooses, G-D1 (temperature 0) or G-D2
+(temperature 0.6). Setting `SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync after every
+kernel launch and print time per kernel at exit (a debugging aid; it slows the run).
 
 Every `bench` header and report carries the **mode tag** — `lossless_k0` (K = 0, exact head, default
 router), `speculative` (MTP K > 0, distribution-preserving) or `lossy` (a router or head setting more
@@ -337,7 +391,9 @@ sparkplug convert --base nemochonk-nano.splug \
 ## 6. HTTP contract
 
 Base URL `http://<host>:<port>`. JSON bodies are UTF-8. If `--api-key` is set every endpoint except
-`/healthz`, `/health` and `/metrics` requires `Authorization: Bearer <key>`.
+`/healthz`, `/health` and `/metrics` requires `Authorization: Bearer <key>`. A W3C `traceparent` header
+makes the request part of the caller's trace: `--otlp-endpoint` exports its spans there, and the request log
+(`trace_id`) and the flight record name it. A malformed header counts as none, and so do two.
 
 The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), which a test holds against the server, and
 [SDK.md](SDK.md) shows how to use the server from Python.
@@ -345,12 +401,14 @@ The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), w
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/v1/chat/completions` | generation, streaming or not |
-| GET | `/v1/models` | served model names |
+| POST | `/v1/responses` | the same in OpenAI's newer form: items in, items out (§6.11) |
+| POST | `/v1/completions` | a text goes on, with no conversation around it (§6.10) |
+| POST | `/tokenize`, `/detokenize` | what a text or a conversation is in tokens, and back (§6.12) |
+| GET | `/v1/models`, `/v1/models/{id}` | served model names |
 | GET | `/healthz` (alias `/health`) | liveness and readiness |
 | GET | `/metrics` | Prometheus text exposition |
 
-Not provided in version 1: `/v1/completions`, `/v1/embeddings`, `/v1/responses`, Anthropic
-`/v1/messages`, `/tokenize` ([SPEC.md](SPEC.md) §11).
+Not provided in version 1: `/v1/embeddings`, Anthropic `/v1/messages` ([SPEC.md](SPEC.md) §11).
 
 ### 6.1 `POST /v1/chat/completions` — request
 
@@ -370,15 +428,17 @@ Not provided in version 1: `/v1/completions`, `/v1/embeddings`, `/v1/responses`,
 | `tools` | array of `{"type":"function","function":{name, description, parameters}}` | yes | |
 | `tool_choice` | `"auto"` \| `"none"` \| `"required"` \| `{"type":"function","function":{"name":…}}` | yes | see §6.5 |
 | `parallel_tool_calls` | boolean | yes | default true |
-| `reasoning_effort` | `"none"` \| `"low"` \| `"high"` \| `"max"` | yes | rendered into the model settings (§6.3) |
+| `reasoning_effort` | `"none"` \| `"low"` \| `"high"` \| `"max"` | yes | rendered into the model settings (§6.3); a model with a chat format of its own has its own words |
+| `chat_template_kwargs` | object | extension | the switches of a chat format of the model's own (§6.4) |
 | `logprobs`, `top_logprobs` (≤ 20) | boolean, integer | yes | host sampler, full head: slower |
 | `logit_bias` | object | yes | host sampler |
 | `presence_penalty`, `frequency_penalty` | number | yes | host sampler |
 | `repetition_penalty` | number | extension | host sampler |
-| `n` | integer | only 1 | else 400 `n_not_supported` |
+| `n` | integer 1–128 | yes | that many answers to one evaluation of the prompt. The first is the one `n: 1` gives; the seeds of the others follow from its seed. A request has no more answers generated at a time than `--max-concurrency` |
+| `prediction` | `{"type":"content","content":…}` | yes | a text the answer will probably repeat, such as the file it edits: a string, or an array of text parts. A hint for the host drafter, and without `--host-drafter` it has no effect; no answer changes |
 | `response_format` | object | only `{"type":"text"}` | `json_object` / `json_schema` → 400 `unsupported_parameter` |
 | `user`, `metadata`, `store` | | accepted, ignored | |
-| `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K |
+| `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K; without it the server's `mtp_k` (§6.6) |
 | `x_cache` | `"use_and_store"` \| `"use_only"` \| `"bypass"` | extension | prefix-cache policy |
 
 Requests whose sampling parameters the in-graph sampler supports (temperature 0, or 0 < temperature ≤ 1
@@ -423,6 +483,9 @@ rejected with 400 `context_length_exceeded`; `max_tokens` is clamped to the rema
   `tool_calls`.
 - `completion_tokens` counts every emitted token, including reasoning and special tokens.
 - `system_fingerprint` is `spk-` followed by the first 8 hex digits of the artifact UUID.
+- With `n > 1`, `choices` has an entry for each answer, by `index`. `usage` counts the prompt once and the
+  tokens of all answers.
+- An answer ends at every end token of the model, not only at the first of its `eos_token_ids`.
 
 ### 6.3 Streaming (SSE)
 
@@ -448,6 +511,8 @@ data: [DONE]
 ```
 
 - The first chunk (role) is sent when the request is admitted and its first decode step has produced the first token.
+- With `n > 1` the chunks of the answers come as they are generated, told apart by `index`. Each answer
+  begins with its role and ends with its `finish_reason`.
 - With `--stream-granularity step` (default) one chunk carries all text of one step (1 to 1 + K tokens);
   a step whose tokens span reasoning and content yields two chunks.
 - Text is flushed only at complete UTF-8 sequences; a stop-string match holds back at most
@@ -457,13 +522,13 @@ data: [DONE]
   chunk with an empty `delta`.
 - The usage chunk is sent only with `stream_options.include_usage`.
 - While a request is queued or prefilling, a comment line `: keep-alive` is sent every 15 s.
-- An error after streaming has begun is sent as `data: {"error":{…}}` and the connection is closed
-  without `[DONE]`.
+- An error after streaming has begun is sent as `data: {"error":{…}}`. The stream ends there, without
+  `[DONE]`, and the connection stays open.
 - Client disconnect cancels the request, streamed or not; its slot stays valid at the last committed step.
 - A client that stops reading gives up its request too: when it has taken nothing for
   `--client-timeout` seconds with something there to take, or is 8 MiB behind, the request is cancelled
   and the connection reset. A client that reads slowly gets the whole stream. Neither holds up the
-  engine or another stream.
+  engine or another stream. What comes last does not count: a stream that is over is sent to its end.
 - Every accepted socket has `TCP_NODELAY` set (default; `--no-tcp-nodelay` to disable), so a one-step
   chunk is never held back by Nagle's algorithm waiting for the previous segment's ACK. The server records
   the gap between consecutive SSE events in `sparkplug_sse_event_gap_seconds` (populated from M1, when
@@ -620,6 +685,13 @@ Forcing is by prompt prefix, not by grammar: the function name is guaranteed, th
 arguments is not ([SPEC.md](SPEC.md) §11). With `parallel_tool_calls: false`, generation stops when a
 second `[TOOL_CALLS]` is emitted.
 
+**Models with a chat format of their own.** The answers of Qwen4 and Muse-Glimmer are read by parsers of
+their own, over token ids as well, into the same reasoning, content and calls. Both write a call in tags and
+its values bare; the arguments are made a JSON object as they are generated, and the schema of the tool says
+what a value is, so `75001` is a string where one is declared. `tool_choice: "required"` with several tools is
+refused for Muse-Glimmer, which names the function before it begins the call. What was decided where the
+references differ is in [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.4.
+
 ### 6.6 `GET /v1/models`
 
 ```json
@@ -633,10 +705,15 @@ second `[TOOL_CALLS]` is emitted.
 }]}
 ```
 
+`GET /v1/models/{id}` returns the entry of one name, or 404 `model_not_found`.
+
 One entry per served model name; all entries describe the same artifact. `mtp_k` is the K of a request that
 names none: a number, or `"auto"` where the engine picks it for every step (`--k-policy`). `runtime_profile` is the
 profile the engine runs, `runtime_profile_requested` what `--profile` asked for
 ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)).
+
+`prod-bench` and `sparkplug bench --url` judge the speed gates at K = 2, or at the engine's choice where
+`mtp_k` is `"auto"`.
 
 ### 6.7 `GET /healthz`
 
@@ -676,7 +753,10 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `requests_by_mode_total` | counter | `mode` (`lossless_k0`, `speculative`, `lossy`) | |
 | `runtime_profile` | gauge (0/1) | `runtime_profile` (`moe`, `dense`), `requested` (`auto`, `moe`, `dense`) | one series per profile, 1 on the one the engine runs ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)); reported with telemetry off too |
 | `telemetry_enabled` | gauge (0/1) | | |
-| `telemetry_spans_total`, `telemetry_records_dropped_total` | counter | | flight-recorder ring health |
+| `telemetry_spans_total` | counter | | spans written to the ring |
+| `telemetry_records_dropped_total` | counter | | finished requests that the flight recorder or the trace exporter did not take in time |
+| `trace_export_spans_total` | counter | `result` (`accepted`, `rejected`, `dropped`) | spans of `--otlp-endpoint`: taken by the collector, refused by it, never delivered |
+| `trace_export_failures_total` | counter | | attempts to reach the collector that failed |
 | `http_connections_total`, `http_connections_nodelay_total` | counter | | accepted sockets; those with `TCP_NODELAY` |
 | `prompt_tokens_total` | counter | | |
 | `prompt_tokens_cached_total` | counter | | |
@@ -689,8 +769,10 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `decode_step_seconds`, `batch_step_seconds` | histogram | | one slot's decode step; the decode steps of one tick over all decoding slots, without the tick's prefill pass |
 | `decode_tokens_per_second` | gauge | | last finished request, decode only |
 | `prefill_tokens_per_second` | gauge | | last finished request |
-| `mtp_drafted_total` | counter | `position` (`0`, `1`) | |
-| `mtp_accepted_total` | counter | `position` (`0`, `1`) | |
+| `decode_step_by_shape_seconds` | histogram | `streams`, `k`, `source` (`none`, `mtp`, `lookup`, `forced`) | `decode_step_seconds` by the decoding slots of the tick, the drafts in the window and who proposed them; shapes that ran |
+| `draft_tokens_total`, `draft_tokens_accepted_total` | counter | `streams`, `k`, `source`, `position` (`0` … `6`) | drafts verified, and those accepted, from any source |
+| `mtp_drafted_total` | counter | `position` (`0` … `6`) | drafts of the MTP drafter verified |
+| `mtp_accepted_total` | counter | `position` (`0` … `6`) | those accepted |
 | `mean_accepted_tokens` | gauge | | `mean_a`: tokens committed per decode step (1 at K = 0) |
 | `router_routes_total`, `router_rows_total` | counter | | mean active k = routes ÷ rows |
 | `head_steps_total` | counter | `mode` (`screen`, `full`) | |
@@ -710,9 +792,10 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `tool_call_invalid_json_total` | counter | | |
 | `device_errors_total` | counter | | |
 
-Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `batch_step`,
-`sse_event_gap`): 0.00005 s, then 100 µs resolution to 0.001 s, 500 µs to 0.015 s, then coarser up to
-1 s — sub-millisecond, because a decode step is ≈ 10–25 ms and a regression of 0.5 ms must be visible.
+Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `decode_step_by_shape`, `batch_step`,
+`sse_event_gap`): 0.00005 s, then 100 µs apart to 0.001 s, 500 µs to 0.015 s, 1 ms to 0.04 s, 2 ms to 0.1 s,
+10 ms to 0.15 s and coarser up to 1 s. From 5 to 150 ms no bucket is wider than a tenth of its lower bound: a
+step takes ≈ 18 ms with one stream and ≈ 44 ms with eight, and one 10 % slower must be counted in another bucket.
 **Latency-class** (`ttft`, `queue_wait`, `restore`, `prefill_chunk`, `prefill`): 100 µs to 60 s, with 0.234 and 0.369 s as
 explicit bounds (the Spark A Track 1 repeat-TTFT figures). Exact bounds are in
 `sparkplug-core::telemetry::hist`; p50/p95/p99 reported by `bench` and `run --stats` are exact
@@ -720,7 +803,8 @@ nearest-rank quantiles of the recorded samples, not bucket interpolations.
 
 The acceptance rate (`mtp_accepted_total ÷ mtp_drafted_total`), the mean active k and the cached-token
 ratio are the three numbers the study had to dig out of the baseline's counters to explain its
-throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
+throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class. A Grafana dashboard and alert rules
+for these series are in [deploy/observability](../deploy/observability/README.md).
 
 ### 6.9 Errors
 
@@ -733,18 +817,97 @@ throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
 |---:|---|---|---|
 | 400 | `invalid_request_error` | `invalid_json` | body is not JSON |
 | 400 | `invalid_request_error` | `invalid_value` | a field has the wrong type or range (`param` names it) |
-| 400 | `invalid_request_error` | `unsupported_parameter` | `response_format` other than text; unknown field with `--strict-requests` |
+| 400 | `invalid_request_error` | `unsupported_parameter` | a field, or a value of one, that the server does not implement, such as a `response_format` other than text; unknown field with `--strict-requests` |
 | 400 | `invalid_request_error` | `unsupported_content` | image, audio or file content part |
-| 400 | `invalid_request_error` | `n_not_supported` | `n ≠ 1` |
 | 400 | `invalid_request_error` | `context_length_exceeded` | rendered prompt does not fit; one whose length alone says so is not tokenised, and the message then gives the fewest tokens it can be (`prompt is at least … tokens`) |
 | 401 | `authentication_error` | `invalid_api_key` | missing or wrong bearer token |
 | 404 | `invalid_request_error` | `model_not_found` | `model` is not a served name |
 | 404 | `invalid_request_error` | `not_found` | unknown path |
-| 413 | `invalid_request_error` | `request_too_large` | body exceeds `--max-body-bytes` |
+| 405 | `invalid_request_error` | `method_not_supported` | the path is known, the method is not one it has; `Allow` names those |
+| 408 | `invalid_request_error` | `request_timeout` | the client stopped in the middle of its request for `--client-timeout` seconds; the connection is closed |
+| 413 | `invalid_request_error` | `request_too_large` | body exceeds `--max-body-bytes`; it is not read, and the connection is closed |
 | 429 | `rate_limit_error` | `queue_full` | FIFO queue full; `Retry-After: 1` |
 | 500 | `server_error` | `internal_error` | bug |
 | 500 | `server_error` | `device_fault` | CUDA or numeric fault; the server then exits with code 9 |
 | 503 | `server_error` | `not_ready` / `shutting_down` | engine `Starting` / `Draining` |
+| 503 | `server_error` | `queue_timeout` | the request waited longer for a slot than it may. Not from `sparkplug serve`, which sets no such limit |
+
+### 6.10 `POST /v1/completions`
+
+A text goes on. Sampling, `stop`, `seed`, `stream`, `stream_options`, `logit_bias`, the penalties,
+`x_mtp_k` and `x_cache` are those of §6.1; there is no reasoning and there are no tool calls, and
+control tokens are left out of the text. The rest:
+
+| Field | Type | Notes |
+|---|---|---|
+| `prompt` | string, array of token ids, or an array of either | required, not empty. Each prompt gets `n` answers, in the order of the prompts |
+| `max_tokens` | integer | default 16, as at OpenAI |
+| `n`, `best_of` | integer 1–128 | `best_of` answers are generated per prompt and the `n` likeliest per token returned; not more than `n` with `stream`. A request can have 2,048 answers |
+| `logprobs` | integer 0–20 | the columns `tokens`, `token_logprobs`, `top_logprobs`, `text_offset`. The sampled token is always among the alternatives, and one that is no text by itself is `bytes:\xc3` |
+| `echo` | boolean | the answers begin with the prompt; not together with `logprobs` |
+| `add_special_tokens` | boolean | extension, default true: a text gets the token in front that every text of the model begins with |
+| `suffix` | string | refused unless empty |
+
+The answer is a `text_completion` with `choices[].{index, text, logprobs, finish_reason}` and `usage`; a
+stream is chunks of the same shape and ends with `data: [DONE]`.
+
+A control token spelled in a prompt is ordinary text to a Mistral model, as in `mistral_common`: send
+token ids. The tokenizers of Qwen4 and Muse-Glimmer take the names for the tokens, and so does the
+server for them.
+
+### 6.11 `POST /v1/responses`
+
+A conversation as items instead of messages. The request becomes a chat, so its prompt, checks,
+sampling, cache and usage are those of §6.1 and §6.4.
+
+| Field | Notes |
+|---|---|
+| `input` | required: a string, which is a user message, or an array of items |
+| `instructions` | the first system message |
+| `max_output_tokens` | the budget, reasoning included |
+| `tools`, `tool_choice` | functions, in this endpoint's flat form: `{"type":"function","name":…,"parameters":…}` |
+| `parallel_tool_calls` | as in §6.1 |
+| `reasoning.effort` | as `reasoning_effort` in §6.1. `reasoning.summary` is accepted; there are no summaries |
+| `include`, `top_logprobs` | log-probabilities of the tokens of the texts with `"message.output_text.logprobs"`; the other values of OpenAI's list are accepted and have no effect |
+| sampling, `stream`, `metadata`, `user`, `stop`, `seed`, `x_mtp_k`, `x_cache`, … | as in §6.1 |
+| `store`, `service_tier`, `text.verbosity`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `max_tool_calls` | accepted without effect; `store` is always `false` in the answer |
+
+**Items in**: `message` (roles `user`, `system`, `developer`, `assistant`), `reasoning`,
+`function_call`, `function_call_output`. Reasoning, a message and calls that follow each other are one
+message of the assistant.
+**Items out**: `reasoning` with its text in the open (`reasoning_text`), `message`, `function_call`, in
+the order they were generated. What a client gets it can send back as it is.
+
+**Refused by name** (400 `unsupported_parameter`): `previous_response_id`, `conversation`, `prompt`,
+`background: true` and items of type `item_reference`, since the server keeps nothing between requests;
+tools other than functions, which it would have to run itself; a `text.format` other than text;
+`truncation: "auto"`.
+
+`status` is `completed`, or `incomplete` with `incomplete_details.reason` `max_output_tokens` when the
+budget or the context ended the answer; its last item is then `incomplete` too. An unfinished text or
+reasoning at the end of `input` is continued (Mistral's format only).
+
+A stream is events with a name and a `sequence_number`, and no `[DONE]`:
+
+```
+response.created, response.in_progress
+response.output_item.added                      for each item, in order
+  response.content_part.added                   reasoning and messages
+  response.reasoning_text.delta …, .done    or  response.output_text.delta …, .done
+  response.content_part.done
+  response.function_call_arguments.delta …, .done                       calls
+response.output_item.done
+response.completed | response.incomplete | response.failed              the whole response
+```
+
+### 6.12 `POST /tokenize`, `POST /detokenize`
+
+In the shapes of vLLM's endpoints. `/tokenize` takes `{"prompt": "…"}` (with `add_special_tokens`,
+default true), or the body of a chat request as it is, and returns `{"count", "max_model_len", "tokens",
+"token_strs"}`; `return_token_strs: true` fills the last. A conversation is laid out by the code of the
+chat endpoint, and what that refuses in it is refused here. A prompt may be longer than the context.
+`/detokenize` takes `{"tokens": […]}` and returns `{"prompt": "…"}`, control tokens by name. Neither
+waits for the engine.
 
 ---
 
@@ -759,5 +922,5 @@ throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
 | K | 2 | 2 |
 | Reasoning field | `reasoning` | `reasoning` (`--reasoning-field`) |
 | Tool calls | Mistral parser, auto tool choice | §6.5 |
-| Endpoints | chat completions, completions, responses, Anthropic messages, tokenise, … | chat completions, models, healthz, metrics |
-| `validate.py` (13 checks) | 13 / 13 | the 6 checks that use `/v1/models` and `/v1/chat/completions` (`models`, `chat`, `chat_stream`, `tools`, `tools_roundtrip`, `tools_stream`); the other 7 exercise `/v1/messages` and `/v1/responses`, which are out of scope |
+| Endpoints | chat completions, completions, responses, Anthropic messages, tokenise, … | chat completions, completions, responses, tokenise, models, healthz, metrics |
+| `validate.py` (13 checks) | 13 / 13 | the 6 checks that use `/v1/models` and `/v1/chat/completions` (`models`, `chat`, `chat_stream`, `tools`, `tools_roundtrip`, `tools_stream`); the other 7 exercise `/v1/messages`, which is out of scope, and `/v1/responses`, which is there since W6: they have not been run against it `[UNVERIFIED]` |

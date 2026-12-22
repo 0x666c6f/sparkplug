@@ -25,6 +25,9 @@ struct SpkRt {
   int          side_prio; /* the side's launch priority: the device's greatest */
   int          lane;
   int          forked;    /* between spk_rt_fork and spk_rt_join */
+  /* The start of a forked region: 1 until the stream's first matrix. In a batch that one (K03, spk_linear_batch)
+   * leaves SMs to the side's short kernels and sets 2, for the kernel behind it not to take them only to wait there. */
+  int          room;
   unsigned     ev_next;
   cudaEvent_t  ev[SPK_LANE_EVENTS];
   int          capturing;

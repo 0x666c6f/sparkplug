@@ -156,7 +156,7 @@ thresholds; cold prefill meets its gate.
 | 22 | GPU instrumentation: NVTX ranges compiled into every launcher (per kernel family and layer; zero overhead with no profiler attached); `--profile-kernels`: CUDA-event µs breakdown per family K01–K14 and per layer, reported by `run --stats`, `bench` and `--trace-out` | bench | M |
 | 23 | 16 MiB pinned host staging buffer (`SPK_MEM_STAGING`, `SpkStagingView`): per-step token records for the streamer, host-sampler logits | S2 | L |
 | 24 | Batched decode kernels: every per-row access through `slot_of_row[]` / `SpkBatchView.slot_ids[]`, eager runs at B = 1…16; KP tests at B = 1, 2, 4, 8 | KP-03, KP-09, KP-12, KP-14 | M |
-| 25 | OTLP exporter (`--otlp-endpoint`, default `127.0.0.1:4317`): the telemetry spans as OTLP/gRPC traces | — | L |
+| 25 | OTLP exporter (`--otlp-endpoint HOST:PORT`, crate `sparkplug-otlp`): a trace of each request over HTTP with JSON, part of the caller's trace if it sends a `traceparent` | — | L |
 
 **Exit gates.**
 
@@ -219,7 +219,7 @@ Lever deltas are the `[ESTIMATE]`s of [SPEC.md](SPEC.md) §4.5 at 225 GB/s. Meas
 | Gate | Criterion |
 |---|---|
 | G-X1 | temperature 0, full head: K = 2 and K = 0 emit identical tokens on 32 prompts × 256 tokens |
-| G-D1 | decode at c1 ≥ 110 tok/s on the baseline's protocol (temperature 0, K = 2, 256 tokens, seeds 42–46, mean of 5 warm passes, TTFT included); baseline 92.94 `[STUDY §1.7]` |
+| G-D1 | decode at c1 ≥ 110 tok/s on the baseline's protocol (temperature 0, K = 2 or the K the engine chooses, 256 tokens, seeds 42–46, mean of 5 warm passes, TTFT included); baseline 92.94 `[STUDY §1.7]` |
 | G-D2 | the same at temperature 0.6: ≥ 79.74 tok/s |
 | G-Q1 | GSM8K-300: McNemar p ≥ 0.05 against the baseline's per-item results and ≥ 285 correct |
 | G-Q2 | `spark-real-bench`: ≥ the baseline's median of three runs − 2, and McNemar p ≥ 0.05 |
@@ -383,8 +383,9 @@ them changes a version 1 interface.
    keeps no link-time dependency on them. The TP = 2 step is captured as one CUDA Graph per batch size,
    like the TP = 1 graphs. Gate to define: tok/s at c1 and c8 against TP = 1, with the same
    `lossless_k0`/`speculative` mode tags. → [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) (proposed);
-   prototype of the transport seam: `crates/sparkplug-tp`, with its TCP transport, verbs discovery and
-   link benchmark in [V2_RDMA_TRANSPORT.md](V2_RDMA_TRANSPORT.md).
+   CPU side in `crates/sparkplug-tp`: rank views, collectives, the tiny fixture's step on two ranks and the
+   step's timing in [V2_TP2_NOTES.md](V2_TP2_NOTES.md); the TCP transport, the RDMA data plane (on mock
+   adapters so far) and the link benchmark in [V2_RDMA_TRANSPORT.md](V2_RDMA_TRANSPORT.md).
 2. **Crash-safe persistent SSD prefix cache** (`--ssd-cache DIR`). The 64-token prefix grid and its GDP
    checkpoints spill to a radix tree on SSD, keyed by the SHA-256 of the token prefix (and the artifact
    UUID), written append-only with checksums and an fsync'd index so a crash loses at most the last

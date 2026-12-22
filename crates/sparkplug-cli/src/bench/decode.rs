@@ -551,7 +551,7 @@ mod tests {
     fn the_throughput_gates_are_judged_on_the_k_the_engine_chooses() {
         let chosen = |change: &dyn Fn(&mut Measured)| {
             let mut m = measured(None);
-            (m.k, m.drafts) = (Some(K::Auto), Some(Drafts { steps: 100, drafted: [90, 40], accepted: [70, 20] }));
+            (m.k, m.drafts) = (Some(K::Auto), Some(Drafts { steps: 100, drafted: [90, 40, 0, 0, 0, 0, 0], accepted: [70, 20, 0, 0, 0, 0, 0] }));
             change(&mut m);
             m
         };

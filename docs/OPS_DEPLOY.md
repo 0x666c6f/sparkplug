@@ -163,6 +163,10 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 target/release/prod-bench needle --url http://127.0.0.1:8000 --gate   # three 32K prompts, gate G-A2
 ```
 
+To watch it, [deploy/observability](../deploy/observability/README.md) has a Prometheus scrape job, alert
+rules and a Grafana dashboard. `SPARKPLUG_OTLP_ENDPOINT` sends a trace of each request to an OpenTelemetry
+collector.
+
 ## 6. Lifecycle
 
 | event | what happens |
@@ -278,7 +282,8 @@ Check that the two sides are comparable before reading the numbers:
    differ, pin both sides with `--extra-body '{"top_p": 1.0, "min_p": 0.005}'`. Both servers accept
    these fields.
 4. **K.** The baseline ran MTP = 2 `[MEASURED: stage3-v3/evidence/serving.md]`. The report shows
-   sparkplug's `mtp_k`, and G-D1/G-D2 are judged only at K = 2.
+   sparkplug's `mtp_k`. G-D1 and G-D2 are judged at K = 2, or at the K the engine chooses where it
+   does (`mtp_k` is `"auto"` then).
 
 **Record keeping.** Keep the whole `$R` directory. The JSON files hold every stream's chunk
 timings, the full configuration and both servers' self-descriptions. Quote a number from it with

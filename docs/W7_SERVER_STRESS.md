@@ -126,10 +126,6 @@ and the order of the parts of an answer.
 ## 5. Open
 
 - **`queue_timeout` has no flag.** The command line is another crate. `sparkplug serve` leaves it off.
-- **`API_AND_CLI.md` lacks** 408 `request_timeout` and 503 `queue_timeout` in the table of errors (§6.9), and at
-  `--client-timeout` the client that stops in the middle of its request. It also says that the connection is
-  closed after an error in a stream (§6.3). The stream ends properly then, without `[DONE]`, and the connection
-  stays.
 - **What hyper refuses itself** (no HTTP, a head that is too long) gets its status with an empty body.
 - **A client that sends a byte now and then** is waited for: `--client-timeout` counts from the last one. Each
   such connection costs little, but nothing limits their number.
