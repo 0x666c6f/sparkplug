@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{FromRequest, Request};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -954,9 +954,13 @@ impl FromRequest<AppState> for Received {
     type Rejection = ApiError;
 
     async fn from_request(req: Request, s: &AppState) -> Result<Received, ApiError> {
-        let conn = conn::of(&req);
+        let (conn, most) = (conn::of(&req), s.config().max_body_bytes);
+        // A client that says so much is told before it sends it, and is not asked to (`Expect: 100-continue`).
+        if req.body().size_hint().lower() > most as u64 {
+            return Err(ApiError::request_too_large(most));
+        }
         let body = Bytes::from_request(req, s).await.map_err(|e| match e.status() {
-            StatusCode::PAYLOAD_TOO_LARGE => ApiError::request_too_large(s.config().max_body_bytes),
+            StatusCode::PAYLOAD_TOO_LARGE => ApiError::request_too_large(most),
             _ if conn.as_ref().is_some_and(Conn::late) => ApiError::request_timeout(),
             _ => ApiError::invalid_json(e.body_text()),
         })?;

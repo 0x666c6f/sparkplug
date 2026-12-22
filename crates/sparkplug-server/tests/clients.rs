@@ -337,6 +337,35 @@ async fn half_a_request_does_not_hold_a_server_that_stops() {
     }
 }
 
+/// Whoever says that more comes than the server takes is told before any of it has come. A client that asks
+/// first whether it may send its body, as curl does with a large one, does not send it for nothing.
+#[tokio::test]
+async fn a_body_that_is_too_large_is_refused_by_its_length() {
+    let rig = scripted(ServerConfig { max_body_bytes: 4096, ..server_config() });
+    let (addr, stop, server) = serve_rig(&rig).await;
+    for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/tokenize", "/detokenize"] {
+        for asks in ["", "Expect: 100-continue\r\n"] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\n{asks}Content-Length: 4097\r\n\r\n").as_bytes()).await.unwrap();
+            let answer = tokio::time::timeout(5_000 * MS, rest(&mut s)).await.unwrap_or_else(|_| panic!("{path} {asks:?}: it waits for the body"));
+            assert!(answer.starts_with("HTTP/1.1 413 ") && answer.contains("\r\nconnection: close\r\n") && answer.contains("request_too_large"), "{answer}");
+        }
+    }
+    // One that it takes is asked for.
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let request = request(addr, &body(false)).replacen("\r\n", "\r\nExpect: 100-continue\r\n", 1);
+    let (head, body) = request.split_at(request.find('{').unwrap());
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut raw = vec![];
+    read_until(&mut s, &mut raw, "\r\n\r\n").await;
+    assert_eq!(String::from_utf8_lossy(&raw), "HTTP/1.1 100 Continue\r\n\r\n");
+    s.write_all(body.as_bytes()).await.unwrap();
+    read_until(&mut s, &mut raw, "chat.completion").await;
+    drop(s);
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
 /// A client that says nothing for `client_timeout` in the middle of a request has given it up. If the
 /// server knows by then what it is asked, it answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
