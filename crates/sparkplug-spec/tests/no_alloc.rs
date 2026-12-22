@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::hint::black_box;
 use std::mem::size_of;
 
+use sparkplug_spec::automaton::Occurrence;
 use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 use sparkplug_spec::lookup::{LookupCandidate, LookupConfig, LookupIndex};
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, StepModel, Window, LINK};
@@ -15,7 +16,7 @@ use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilde
 use sparkplug_spec::verify::{
     gumbel_top_k, sample_children, DenseRows, DraftDists, Draw, Outcome, Row, Rule, SamplingParams, SparseRows, StepState, Verifier, VerifyInput,
 };
-use sparkplug_spec::{HybridConfig, HybridDrafter, LookupDrafter, MtpBeside, SpecError, TokenId, MAX_ROWS};
+use sparkplug_spec::{HybridConfig, HybridDrafter, LookupDrafter, MtpBeside, SpecError, SuffixAutomaton, TokenId, MAX_ROWS};
 
 thread_local! {
     static CALLS: Cell<u64> = const { Cell::new(0) };
@@ -173,6 +174,28 @@ fn the_hybrid_drafter_allocates_nothing() {
         }
     }
     assert!(accepted > 700 && proposed > accepted && behind > 50, "{accepted} of {proposed} drafts accepted, MTP drafts on demand {behind} times");
+}
+
+/// The automaton the index is compared with (§3.5).
+#[test]
+fn the_suffix_automaton_allocates_nothing() {
+    let (recorded, _) = synth::code(4, 600);
+    let (_, bytes, mut a) = measured(|| SuffixAutomaton::new(recorded.len(), Occurrence::Newest).unwrap());
+    assert_eq!(bytes as usize, a.memory_bytes());
+    let mut out = [0 as TokenId; 7];
+    for _ in 0..2 {
+        let (n, _, drafted) = measured(|| {
+            a.clear();
+            let mut drafted = 0;
+            for &t in &recorded {
+                a.push(t).unwrap();
+                drafted += a.longest_match().map_or(0, |m| a.continuation(&m, &mut out));
+            }
+            drafted
+        });
+        assert_eq!(n, 0);
+        assert!(drafted > recorded.len(), "{drafted} drafts");
+    }
 }
 
 const CANDS: usize = 8;
