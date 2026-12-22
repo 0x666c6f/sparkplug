@@ -2,7 +2,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::locked;
 use super::request::{Event, GenerateRequest};
@@ -102,6 +102,13 @@ impl Fifo {
         }
     }
 
+    /// [`Fifo::pop`] that waits for `wait` at most: `None` if the queue is still empty and open.
+    pub fn pop_within(&self, wait: Duration) -> Option<Next> {
+        let g = locked(&self.inner);
+        drop(self.cv.wait_timeout_while(g, wait, |g| g.items.is_empty() && g.open).unwrap_or_else(PoisonError::into_inner));
+        self.try_pop()
+    }
+
     /// The next request without blocking: `None` if the queue is empty and open.
     pub fn try_pop(&self) -> Option<Next> {
         let mut g = locked(&self.inner);
@@ -182,5 +189,27 @@ mod tests {
         assert!(matches!(f.try_pop(), Some(Next::Request(q)) if q.id == RequestId(3)));
         assert_eq!((f.depth(), f.try_pop().is_none()), ((0, 1), true));
         assert!(f.close().is_empty() && matches!(f.pop(), Next::Stop) && matches!(f.try_pop(), Some(Next::Stop)));
+    }
+
+    #[test]
+    fn a_bounded_wait_ends_with_a_request_with_the_stop_or_with_its_time() {
+        const LONG: Duration = Duration::from_secs(600);
+        let started = Instant::now();
+        let f = Fifo::new(1, 1);
+        assert!(f.pop_within(Duration::from_millis(5)).is_none());
+        assert!(started.elapsed() >= Duration::from_millis(5));
+        assert!(f.pop_within(Duration::ZERO).is_none());
+        let (q, _, _client) = request(7);
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| f.pop_within(LONG));
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(f.push(q, |_| ()).is_ok());
+            assert!(matches!(waiting.join().unwrap(), Some(Next::Request(q)) if q.id == RequestId(7)));
+            let waiting = s.spawn(|| f.pop_within(LONG));
+            std::thread::sleep(Duration::from_millis(20));
+            f.close();
+            assert!(matches!(waiting.join().unwrap(), Some(Next::Stop)));
+        });
+        assert!(started.elapsed() < LONG);
     }
 }

@@ -428,7 +428,7 @@ impl Runner {
                 let next = if active.is_empty() {
                     // Idle is Ready before the engine waits for work.
                     sh.turn(Health::Busy, Health::Ready);
-                    Some(sh.fifo.pop())
+                    Some(self.next_when_idle(sh))
                 } else {
                     sh.fifo.try_pop()
                 };
@@ -456,6 +456,7 @@ impl Runner {
             }
             if active.is_empty() {
                 // Closed: the admission loop ends without a request only then.
+                self.finish_idle_work(sh);
                 return Ok(());
             }
             self.tick(sh, active)?;
@@ -599,6 +600,36 @@ impl Runner {
     /// `id`'s control block in control memory is no longer the request's.
     fn displace(&mut self, id: RequestId) {
         self.residents.iter_mut().filter(|r| **r == Some(id)).for_each(|r| *r = None);
+    }
+
+    /// The next request, for an engine with nothing active. The work the pool keeps for idle time
+    /// ([`StatePool::maintain`]) runs unit by unit while the queue is empty, so a request that
+    /// arrives meanwhile waits for one unit at most.
+    fn next_when_idle(&mut self, sh: &Shared) -> Next {
+        loop {
+            if let Some(next) = sh.fifo.try_pop() {
+                return next;
+            }
+            let next = match self.pool.maintain(self.backend.as_mut()) {
+                Some(wait) => sh.fifo.pop_within(wait),
+                None => return sh.fifo.pop(),
+            };
+            if let Some(next) = next {
+                return next;
+            }
+        }
+    }
+
+    /// The same work once the last request has ended at a shutdown, until none is left or the
+    /// deadline of the shutdown has come: what the pool has put off is lost otherwise.
+    fn finish_idle_work(&mut self, sh: &Shared) {
+        let deadline = locked(&sh.deadline).unwrap_or_else(Instant::now);
+        while Instant::now() < deadline {
+            match self.pool.maintain(self.backend.as_mut()) {
+                Some(wait) => std::thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now()))),
+                None => return,
+            }
+        }
     }
 
     fn publish_state(&self, sh: &Shared) {

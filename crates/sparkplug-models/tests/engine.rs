@@ -1,18 +1,19 @@
 //! E-1…E-8: the request-state-machine invariants I1–I8 (ARCHITECTURE.md §7.2, SPEC §6.2 S1) on
 //! the tiny fixture, the reference backend and the host state pool, including cancellation in
-//! every state that runs work and an injected device fault.
+//! every state that runs work and an injected device fault; then the pool's idle work.
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::*;
-use sparkplug_core::backend::{KernelCall, SpkSlotView, SPK_DSA_APPEND};
+use sparkplug_core::backend::{Backend, KernelCall, SpkSlotView, SPK_DSA_APPEND};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, DoneReason, Event, FinishReason, GenerateRequest, Generation, RequestState as S};
 use sparkplug_core::geometry::kv_row_bytes;
 use sparkplug_core::ids::{Position, TokenId};
 use sparkplug_core::testing::CallFilter;
-use sparkplug_core::{CachePolicy, Health, SamplingParams, StatePool};
+use sparkplug_core::{CachePolicy, Health, HostStatePool, SamplingParams, StatePool};
 
 /// Pauses on `f` while `armed` is set, so a test can always let the engine run to completion.
 fn armed(flag: &Arc<AtomicBool>, mut f: CallFilter) -> CallFilter {
@@ -286,4 +287,64 @@ fn e8_tokens_depend_only_on_prompt_params_and_seed() {
     assert_eq!(emitted_tokens(&again), first);
     assert_eq!(emitted_tokens(&rig().run(sampled(42)(prompt.clone()))), first);
     assert_ne!(emitted_tokens(&a.run(sampled(43)(prompt.clone()))), first);
+}
+
+/// Idle work of `units` units, each followed by a wait of `pause`; counts what is left.
+fn idle_work(units: u64, pause: Duration) -> (Arc<AtomicU64>, RigOptions) {
+    let left = Arc::new(AtomicU64::new(units));
+    let counter = left.clone();
+    let work = move |pool: &mut HostStatePool, _: &mut dyn Backend| {
+        assert_eq!(pool.stats().slots_leased, 0, "a request is active");
+        let n = counter.load(Ordering::SeqCst);
+        counter.store(n.saturating_sub(1), Ordering::SeqCst);
+        (n > 0).then_some(pause)
+    };
+    (left, RigOptions { on_idle: Some(Box::new(work)), ..Default::default() })
+}
+
+/// More of it than any of these tests waits for: a minute.
+const A_MINUTE: [(u64, Duration); 2] = [(60_000, Duration::from_millis(1)), (10, Duration::from_secs(60))];
+
+/// The engine does the pool's idle work while it has no request, and leaves it for the next one,
+/// however much is left of it.
+#[test]
+fn a_request_goes_before_idle_work() {
+    let plain = rig();
+    for (units, pause) in A_MINUTE {
+        let started = Instant::now();
+        let at_once = || assert!(started.elapsed() < Duration::from_secs(30), "it waited for idle work ({pause:?} between units)");
+        let (left, options) = idle_work(units, pause);
+        let r = rig_with(options);
+        for text in ["the first request", "the second request"] {
+            let before = left.load(Ordering::SeqCst);
+            let prompt = r.prompt(text);
+            assert_eq!(r.greedy(&prompt, 6), plain.greedy(&prompt, 6));
+            at_once();
+            while left.load(Ordering::SeqCst) == before {
+                assert!(started.elapsed() < Duration::from_secs(60), "the engine is idle and does nothing");
+                std::thread::yield_now();
+            }
+        }
+        drop(r);
+        at_once();
+    }
+}
+
+/// A shutdown finishes the idle work, for as long as its deadline allows.
+#[test]
+fn a_shutdown_finishes_idle_work_until_its_deadline() {
+    let (left, options) = idle_work(20, Duration::from_millis(5));
+    rig_with(options).engine.shutdown(Duration::from_secs(60)).unwrap();
+    assert_eq!(left.load(Ordering::SeqCst), 0);
+
+    for (units, pause) in A_MINUTE {
+        for deadline in [Duration::ZERO, Duration::from_millis(50)] {
+            let (left, options) = idle_work(units, pause);
+            let r = rig_with(options);
+            let started = Instant::now();
+            r.engine.shutdown(deadline).unwrap();
+            assert!(started.elapsed() >= deadline && started.elapsed() < Duration::from_secs(30), "{deadline:?}: {:?}", started.elapsed());
+            assert!(left.load(Ordering::SeqCst) > 0);
+        }
+    }
 }

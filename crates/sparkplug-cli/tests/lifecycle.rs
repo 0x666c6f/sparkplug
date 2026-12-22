@@ -1,13 +1,16 @@
 //! `sparkplug serve` as a process at `--max-concurrency 8` (ROADMAP M3 items 8 and 9): the
 //! start-up timeline it logs and exports, the drain on the first signal, the exit on the second,
-//! and clients that go away or never finish what they began.
+//! clients that go away or never finish what they began, and what `--ssd-cache` brings over a
+//! restart.
 mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{code, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, run, s, says_close, status, stderr, Server};
+use serde_json::{json, Value};
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
@@ -357,4 +360,94 @@ fn verify_payload_catches_a_damaged_payload_that_a_normal_start_does_not_read() 
     // On a sound artifact the check passes and is reported outside the budget.
     let ok = Server::try_start_on(&f.artifact, &["--verify-payload"]).unwrap_or_else(|(c, l)| panic!("exit {c:?}:\n{l}"));
     assert!(ok.log.iter().any(|l| l.contains("startup verify-payload") && l.contains("outside the budget")), "{}", ok.log.join("\n"));
+}
+
+/// The answer to one chat request, and how many tokens of its prompt came from the prefix cache.
+fn chat(srv: &Server, text: &str) -> (Value, u64) {
+    let body = json!({"model": "nemochonk-nano", "max_tokens": 24, "temperature": 0, "messages": [{"role": "user", "content": text}]}).to_string();
+    let mut c = TcpStream::connect(&srv.addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json";
+    write!(c, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut answer = String::new();
+    c.read_to_string(&mut answer).unwrap();
+    let answer: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap_or_else(|e| panic!("{e}: {answer}"));
+    let cached = answer["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or_else(|| panic!("{answer}"));
+    (answer["choices"][0]["message"].clone(), cached)
+}
+
+/// `--ssd-cache` (ADR-008): what a server had in its prefix cache when it was stopped is there for
+/// the next one.
+#[test]
+fn a_conversation_resumes_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("prefixes");
+    let text = "A tiny model reads the text and writes it back. ".repeat(8);
+    let mut answers = vec![];
+    for start in 0..3 {
+        let mut srv = Server::start(&["--ssd-cache", s(&cache)]);
+        let opened = srv.log.iter().find(|l| l.contains("SSD prefix cache ")).unwrap_or_else(|| panic!("{}", srv.log.join("\n")));
+        assert_eq!(opened.contains("restore points 0,"), start == 0, "{opened}");
+        let (answer, cached) = chat(&srv, &text);
+        assert_eq!(cached >= 128, start > 0, "start {start}: {cached} tokens cached");
+        answers.push(answer);
+        // At once: the drain writes what is not on the drive yet.
+        srv.signal(SIGTERM);
+        assert_eq!(srv.wait(Duration::from_secs(60)), Some(0), "{}", srv.log.join("\n"));
+    }
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:#?}");
+}
+
+/// The operator asked for the SSD prefix cache: a server that cannot use the directory does not
+/// start without it.
+#[test]
+fn a_directory_that_cannot_be_used_fails_the_start_with_exit_code_6() {
+    let dir = tempfile::tempdir().unwrap();
+    let refused = |dir: &Path, why: &str| {
+        let (code, log) = Server::try_start_on(&fixture().artifact, &["--ssd-cache", s(dir)]).err().expect("it started");
+        assert_eq!(code, Some(6), "{log}");
+        assert!(log.contains(why) && log.contains(s(dir)), "{log}");
+    };
+    // Somebody's files.
+    let mine = dir.path().join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(mine.join("notes.txt"), "not a cache").unwrap();
+    refused(&mine, "not an SSD prefix cache directory");
+    assert_eq!(std::fs::read_dir(&mine).unwrap().count(), 1, "it is left as it was");
+    // The same model, served twice.
+    let cache = dir.path().join("prefixes");
+    let _first = Server::start(&["--ssd-cache", s(&cache)]);
+    refused(&cache, "SSD prefix cache is in use");
+}
+
+/// `run` leaves its prefix for the next `run`.
+#[test]
+fn a_run_resumes_from_the_run_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "A tiny model reads the text and writes it back. ".repeat(8);
+    let runs: Vec<Value> = (0..2)
+        .map(|_| {
+            let artifact = s(&fixture().artifact);
+            let o = run(&[
+                "run",
+                artifact,
+                "--max-context",
+                "1024",
+                "--ssd-cache",
+                s(dir.path()),
+                "--json",
+                "--max-tokens",
+                "24",
+                "--temperature",
+                "0",
+                "-p",
+                &text,
+            ]);
+            assert_eq!(code(&o), 0, "{}", stderr(&o));
+            serde_json::from_slice(&o.stdout).unwrap()
+        })
+        .collect();
+    let cached: Vec<_> = runs.iter().map(|r| r["usage"]["cached_tokens"].as_u64().unwrap()).collect();
+    assert!(cached[0] == 0 && cached[1] >= 128, "{cached:?}");
+    assert_eq!(runs[0]["token_ids"], runs[1]["token_ids"]);
 }

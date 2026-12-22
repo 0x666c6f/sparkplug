@@ -132,16 +132,6 @@ impl<P: StatePool> SsdStatePool<P> {
         Ok(SsdStatePool { inner, ssd: Some(ssd) })
     }
 
-    /// One bounded unit of the work that waits for the engine to be idle. The engine calls it while
-    /// no request is active and the queue is empty; when it shuts down, it goes on until `None`.
-    ///
-    /// Returns how long the engine may wait for a request before it calls again: not at all while
-    /// there is more to do. `None` when nothing is left until the next request: what can be on the
-    /// drive is durable.
-    pub fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
-        self.ssd.as_mut()?.maintain(&self.inner, backend)
-    }
-
     pub fn inner(&self) -> &P {
         &self.inner
     }
@@ -223,6 +213,14 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
             ssd.released(lease.slot, view, outcome);
         }
         self.inner.release(lease, outcome)
+    }
+
+    /// One unit of a spill. `None` when nothing is left until the next request: what can be on the
+    /// drive is durable.
+    fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
+        let inner = self.inner.maintain(backend);
+        let spill = self.ssd.as_mut().and_then(|ssd| ssd.maintain(&self.inner, backend));
+        [inner, spill].into_iter().flatten().min()
     }
 
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {

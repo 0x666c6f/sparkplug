@@ -93,6 +93,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--mtp-full-batch N` | `3` | the most slots of a step program that makes `--mtp-k` drafts for each, 0 ≤ N ≤ 8; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are the same either way. Also on `run` and `bench` |
 | `--slots N` | `--max-concurrency` | slots in the prefix cache, including the ones active requests hold; active requests ≤ min(max-concurrency, slots) |
 | `--checkpoint-budget SIZE` | `4GiB` | bytes for GDP checkpoints |
+| `--ssd-cache DIR` | none | continue the prefix cache on an SSD, in `DIR` ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)): a conversation resumes after a restart. A directory that cannot be used exits 6. Also `SPARKPLUG_SSD_CACHE`, and on `run` and `bench` |
+| `--ssd-cache-budget SIZE` | `64GiB` | bytes the SSD prefix cache may occupy in `DIR` |
 | `--anchor-interval N` | `4096` | tokens between anchors; multiple of 64; 0 disables anchors |
 | `--turn-keep N` | `8` | turn checkpoints kept per slot |
 | `--fork-threshold F` | `0.5` | reuse a slot in place if the shared prefix is at least this fraction of it |
@@ -122,7 +124,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--stream-granularity step\|token` | `step` | one SSE chunk per step, or one per token |
 | `--max-body-bytes SIZE` | `32MiB` | request body limit, 1 KiB at least |
 | `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
-| `--shutdown-grace SECS` | `30` | drain deadline |
+| `--shutdown-grace SECS` | `30` | drain deadline, also for what `--ssd-cache` has not written yet |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |

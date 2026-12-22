@@ -21,6 +21,7 @@ sparkplug-models = { workspace = true }
 sparkplug-cuda = { workspace = true }
 sparkplug-server = { workspace = true }
 sparkplug-eagle3 = { workspace = true }
+sparkplug-ssd-cache = { workspace = true, features = ["flags"] }
 clap = { workspace = true }
 tokio = { workspace = true }
 libc = { workspace = true }

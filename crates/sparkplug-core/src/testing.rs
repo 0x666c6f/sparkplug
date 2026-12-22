@@ -3,6 +3,7 @@
 //! engine.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::*;
@@ -352,22 +353,32 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
 }
 
+/// What [`SharedPool::on_idle`] puts in the place of [`StatePool::maintain`].
+pub type IdleWork<P> = Box<dyn FnMut(&mut P, &mut dyn Backend) -> Option<Duration> + Send>;
+
 /// A state pool shared between the engine and the test.
 pub struct SharedPool<P: StatePool> {
     pub inner: Arc<Mutex<P>>,
     geom: StateGeometry,
+    idle: Option<Arc<Mutex<IdleWork<P>>>>,
 }
 
 impl<P: StatePool> SharedPool<P> {
     pub fn new(p: P) -> Self {
         let geom = *p.geometry();
-        SharedPool { inner: Arc::new(Mutex::new(p)), geom }
+        SharedPool { inner: Arc::new(Mutex::new(p)), geom, idle: None }
+    }
+
+    /// The engine's idle time goes to `work` instead of [`StatePool::maintain`] of the pool: the
+    /// test scripts it, or does the pool's own work itself, through `inner`.
+    pub fn on_idle(self, work: IdleWork<P>) -> Self {
+        SharedPool { idle: Some(Arc::new(Mutex::new(work))), ..self }
     }
 }
 
 impl<P: StatePool> Clone for SharedPool<P> {
     fn clone(&self) -> Self {
-        SharedPool { inner: self.inner.clone(), geom: self.geom }
+        SharedPool { inner: self.inner.clone(), geom: self.geom, idle: self.idle.clone() }
     }
 }
 
@@ -405,6 +416,13 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     }
     fn release(&mut self, lease: SlotLease, outcome: Outcome) {
         self.inner.lock().unwrap().release(lease, outcome)
+    }
+    fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
+        let mut pool = self.inner.lock().unwrap();
+        match &self.idle {
+            None => pool.maintain(backend),
+            Some(work) => (work.lock().unwrap())(&mut *pool, backend),
+        }
     }
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
         self.inner.lock().unwrap().slot_view(lease)

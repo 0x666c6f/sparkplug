@@ -799,6 +799,7 @@ dependencies = [
  "sparkplug-format",
  "sparkplug-models",
  "sparkplug-server",
+ "sparkplug-ssd-cache",
  "tempfile",
  "tokio",
  "tracing",

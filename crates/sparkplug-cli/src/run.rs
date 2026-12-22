@@ -1,6 +1,6 @@
 //! `sparkplug run` (API_AND_CLI.md §3): one-shot generation through the engine.
 use std::io::{Read, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest};
@@ -10,6 +10,9 @@ use sparkplug_core::SamplingParams;
 use crate::cli::{ReasoningEffort, RunArgs};
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, USAGE};
 use crate::model::{self, PoolArgs};
+
+/// `--ssd-cache`: how long the end of a run may take to save its prefix.
+const SAVE_GRACE: Duration = Duration::from_secs(30);
 
 pub fn run(a: RunArgs) -> Result<u8> {
     let text = match (&a.prompt, &a.prompt_file) {
@@ -97,6 +100,10 @@ pub fn run(a: RunArgs) -> Result<u8> {
             u.cached_tokens,
             ids.len()
         );
+    }
+    if a.engine.ssd_cache.dir.is_some() {
+        // The next run resumes from what this one leaves on the drive.
+        m.engine.drain(SAVE_GRACE).map_err(|e| Fail::new(DEVICE_FAULT, format!("--ssd-cache: {e}")))?;
     }
     Ok(OK)
 }

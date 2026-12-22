@@ -305,6 +305,9 @@ pub trait StatePool: Send {
                         ring_entry: u8, sink: &mut dyn Backend) -> Result<(), StateError>;
     /// Ends the lease. `Outcome::Faulted` evicts the slot.
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
+    /// One bounded unit of the work the pool keeps for idle time (ADR-008); by default there is none.
+    /// Returns how long the engine may wait for a request before it calls again, `None` if nothing is left.
+    fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> { None }
     fn slot_view(&self, lease: &SlotLease) -> SlotView;        // device addresses written to the slot's record
     fn stats(&self) -> PoolStats;
 }

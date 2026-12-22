@@ -246,6 +246,8 @@ pub struct EngineArgs {
     /// JSONL flight recorder: one JSON object per span and per request (ADR-007).
     #[arg(long, env = "SPARKPLUG_TRACE_OUT", value_name = "FILE.jsonl")]
     pub trace_out: Option<PathBuf>,
+    #[command(flatten)]
+    pub ssd_cache: sparkplug_ssd_cache::flags::SsdCacheFlags,
 }
 
 #[derive(Debug, Args)]

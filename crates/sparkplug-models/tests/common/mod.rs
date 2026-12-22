@@ -15,7 +15,7 @@ use sparkplug_core::engine::{
 use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::reference::k09::{committed_state, GdpState};
-use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, OpenOnDrop, SampleRewrite, SharedBackend, SharedPool};
+use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, IdleWork, InterposedBackend, LaneLog, OpenOnDrop, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::weights::{TensorRole, WeightStore};
 use sparkplug_core::{HostStatePool, PoolConfig, RuntimeProfile};
@@ -96,6 +96,8 @@ pub struct RigOptions {
     /// `EngineConfig::dual_stream`, and where the backend logs its lanes (`log_lanes`).
     pub dual_stream: bool,
     pub lanes: Option<LaneLog>,
+    /// What the pool does in the engine's idle time; `None` keeps the pool's own work, which is none.
+    pub on_idle: Option<IdleWork<HostStatePool>>,
 }
 
 impl Default for RigOptions {
@@ -130,6 +132,7 @@ impl Default for RigOptions {
             host_drafts: HostDraftConfig::default(),
             dual_stream: EngineConfig::default().dual_stream,
             lanes: None,
+            on_idle: None,
         }
     }
 }
@@ -170,6 +173,10 @@ pub fn rig_with(o: RigOptions) -> Rig {
     let mut shared = SharedBackend::new();
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
     let pool = SharedPool::new(HostStatePool::new(geom, pool_cfg, &mut shared).unwrap().with_policy(o.anchor_interval, o.fork_threshold));
+    let pool = match o.on_idle {
+        Some(work) => pool.on_idle(work),
+        None => pool,
+    };
     let mut ib = InterposedBackend::new(shared.clone());
     if let Some(f) = o.pause_on {
         ib = ib.pause_on(f);

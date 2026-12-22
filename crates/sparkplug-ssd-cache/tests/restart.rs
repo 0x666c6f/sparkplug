@@ -6,15 +6,15 @@
 //! compared by the tokens they emit and by the bits of their log-probabilities: one wrong bit in a
 //! KV row rarely changes a token of this model, but it does change those.
 //!
-//! The engine does not call [`SsdStatePool::maintain`] yet: the `StatePool` trait has no such call.
-//! Until it does, the tests call it in the engine's place, while the engine is idle.
+//! The engine writes to the drive by itself, while it is idle and when it shuts down. One test does
+//! that in its place, to stop after every single unit of it.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, RouterConfig};
 use sparkplug_core::ids::{floor64, RecipeId, TokenId};
@@ -49,6 +49,15 @@ struct Life {
 impl Life {
     /// Opens the engine, with the SSD prefix cache in `dir` if there is one.
     fn start(seed: u64, slots: u32, dir: Option<&Path>) -> Life {
+        Life::open(seed, slots, dir, false)
+    }
+
+    /// Opens an engine that leaves its idle work to [`Life::idle_once`].
+    fn start_by_hand(dir: &Path) -> Life {
+        Life::open(0, 1, Some(dir), true)
+    }
+
+    fn open(seed: u64, slots: u32, dir: Option<&Path>, by_hand: bool) -> Life {
         let weights = Arc::new(MemStore::from_bytes(artifact(seed)).unwrap());
         let router = RouterConfig::default();
         let arch = arch_from_store(weights.as_ref(), &router).unwrap();
@@ -75,6 +84,7 @@ impl Life {
                 let (pool, report) = SsdStatePool::open(ram, dir, &ns, cfg).unwrap();
                 assert!(report.is_some(), "the fixture has GDP state");
                 let pool = SharedPool::new(pool);
+                let pool = if by_hand { pool.on_idle(Box::new(|_, _| None)) } else { pool };
                 (Box::new(pool.clone()), Some(pool))
             }
         };
@@ -86,15 +96,20 @@ impl Life {
         Reply::of(&self.engine.submit(request.clone()).unwrap().collect_blocking())
     }
 
-    /// One unit of what the engine does while it has no request. Whether there is more to do.
+    /// One unit of what an engine does while it has no request. Whether there is more to do.
     fn idle_once(&self) -> bool {
         let wait = self.ssd.as_ref().unwrap().inner.lock().unwrap().maintain(&mut self.backend.clone());
         std::thread::sleep(wait.unwrap_or_default());
         wait.is_some()
     }
 
+    /// Waits until the engine has saved what it has.
     fn idle(&self) {
-        while self.idle_once() {}
+        let started = Instant::now();
+        while self.stats().unsaved_slots > 0 {
+            assert!(started.elapsed() < Duration::from_secs(60), "idle work without end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn stats(&self) -> SsdPoolStats {
@@ -104,10 +119,9 @@ impl Life {
     /// The engine stops as soon as it can. What is not on the drive by now is lost.
     fn stop(self) {}
 
-    /// Stops an engine that had nothing left to do.
-    fn idle_and_stop(self) {
-        self.idle();
-        self.stop();
+    /// The engine stops when it has nothing left to do.
+    fn shut_down(self) {
+        self.engine.shutdown(Duration::from_secs(60)).unwrap();
     }
 }
 
@@ -205,7 +219,7 @@ fn a_restarted_engine_generates_what_one_that_never_stopped_generates() {
         let prompt = prompt_of(&[&stream(1, 299)]);
         let first = start();
         let answer = compare(&first, &mode.request(&prompt, 60), 0, "the first turn");
-        first.idle_and_stop();
+        first.shut_down();
 
         // The same prompt resumes at the last multiple of 64 tokens before its last token, which is
         // always computed.
@@ -235,7 +249,7 @@ fn a_request_resumes_what_one_with_another_k_left() {
         let first = Life::start(0, 1, Some(dir.path()));
         let answer = first.run(&before.request(&prompt, 60));
         never_stopped.run(&before.request(&prompt, 60)).assert_same_as(&answer, "the first turn");
-        first.idle_and_stop();
+        first.shut_down();
 
         let next = after.request(&[&prompt[..], &answer.tokens, &stream(2, 20)].concat(), 60);
         let got = Life::start(0, 1, Some(dir.path())).run(&next);
@@ -267,7 +281,7 @@ fn every_conversation_goes_on_after_every_restart() {
             prompts[c].extend(got.tokens.iter().copied().chain(stream(100 + 10 * turn as u32 + c as u32, 25)));
         }
         assert_eq!(life.stats().restores, if turn == 0 { 0 } else { 3 });
-        life.idle_and_stop();
+        life.shut_down();
     }
 }
 
@@ -284,7 +298,7 @@ fn an_engine_stopped_in_the_middle_of_a_spill_loses_only_what_it_had_not_written
     let mut resumed_at = vec![];
     for units in 0.. {
         let dir = tempfile::tempdir().unwrap();
-        let life = Life::start(0, 1, Some(dir.path()));
+        let life = Life::start_by_hand(dir.path());
         life.run(&first);
         let finished = !(0..units).all(|_| life.idle_once());
         life.stop();
@@ -313,7 +327,7 @@ fn another_model_on_the_same_directory_starts_cold() {
         let got = life.run(&request);
         assert_eq!(got.cached, cached, "model {seed}");
         got.assert_same_as(&Life::start(seed, 1, None).run(&request), &format!("model {seed}"));
-        life.idle_and_stop();
+        life.shut_down();
         replies.push(got);
     }
     assert_ne!(replies[0].logprobs, replies[1].logprobs, "the test needs two models that differ");
@@ -331,7 +345,7 @@ fn next_turn(life: &Life, id: u32, turn: u32, conversation: &mut Vec<TokenId>) -
     got
 }
 
-/// What [`SsdStatePool::maintain`] reports as finished survives `SIGKILL`, at whatever moment it
+/// What the engine reports as saved survives `SIGKILL`, at whatever moment it
 /// comes: no destructor runs, the writer thread stops in the middle of a transaction, and the lock
 /// on the directory goes with the process.
 #[test]

@@ -6,14 +6,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use sparkplug_core::backend::Backend;
+use sparkplug_core::backend::{Backend, DeviceCaps};
 use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::state::StatePool;
 use sparkplug_core::{HostStatePool, PoolConfig, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
-use sparkplug_format::Tekken;
+use sparkplug_format::{Artifact, Tekken};
+use sparkplug_ssd_cache::pool::{namespace, this_build};
+use sparkplug_ssd_cache::SsdStatePool;
 
 use crate::cli::{BackendChoice, EngineArgs, Mlock, Residency};
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, UNCLASSIFIED};
@@ -280,6 +282,25 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
+/// The pool of the engine: `pool`, continued on the SSD if `--ssd-cache` says so (ADR-008).
+fn with_ssd_cache(pool: HostStatePool, e: &EngineArgs, art: &Artifact, caps: &DeviceCaps, router: &RouterConfig) -> Result<Box<dyn StatePool>> {
+    let Some((dir, cfg)) = e.ssd_cache.config() else { return Ok(Box::new(pool)) };
+    let ns = namespace(art.header.uuid, art.arch(), art.recipe(), pool.geometry(), caps, &this_build()?, router)?;
+    let budget = cfg.budget_bytes;
+    let (pool, report) = SsdStatePool::open(pool, dir, &ns, cfg)?;
+    if let Some(r) = report {
+        let (used, opened_s) = (r.live_bytes + r.foreign_bytes, r.open_micros as f64 / 1e6);
+        tracing::info!(
+            "SSD prefix cache {}: restore points {}, {:.3} of {:.3} GiB, opened in {opened_s:.3} s",
+            dir.display(),
+            r.checkpoints,
+            gib(used),
+            gib(budget)
+        );
+    }
+    Ok(Box::new(pool))
+}
+
 /// Opens the artifact into a ready engine. The timeline stays open: the caller closes it with
 /// [`Loaded::ready`] once whatever it does before serving (a warm-up, the HTTP bind) is done.
 pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
@@ -335,10 +356,11 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let t = Instant::now();
     let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
+    let art = store.artifact();
+    let pool = with_ssd_cache(pool, e, art, backend.caps(), &router)?;
     st.add("state", t.elapsed().as_secs_f64());
     let ps = pool.stats();
     tracing::info!(stage = "state", elapsed_s = startup::since_process_start(), "state pool allocated");
-    let art = store.artifact();
     let payload = art.payload_span();
     let from_page_cache = if load.device_bytes + load.pinned_bytes == 0 { payload } else { load.zero_copy_bytes };
     let memory_plan = format!(
@@ -381,7 +403,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     cfg.telemetry.enabled = !e.no_telemetry;
     let uuid_hex = sparkplug_format::checksum::hex(&art.header.uuid);
     let t = Instant::now();
-    let engine = Engine::open(cfg, EngineParts { arch, weights: store.clone(), backend, pool: Box::new(pool) })?;
+    let engine = Engine::open(cfg, EngineParts { arch, weights: store.clone(), backend, pool })?;
     let k = engine.info().effective_k(e.mtp_k);
     if k != e.mtp_k {
         tracing::info!("--mtp-k {}: this artifact and backend run K = {k}", e.mtp_k);

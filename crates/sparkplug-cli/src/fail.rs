@@ -1,6 +1,7 @@
 //! Failures and their exit codes (API_AND_CLI.md §1.3).
 use sparkplug_core::error::{ArchError, BackendError, EngineError, StateError};
 use sparkplug_format::FormatError;
+use sparkplug_ssd_cache::SsdCacheError;
 
 pub const OK: u8 = 0;
 pub const UNCLASSIFIED: u8 = 1;
@@ -69,6 +70,14 @@ impl From<ArchError> for Fail {
 impl From<StateError> for Fail {
     fn from(e: StateError) -> Fail {
         Fail::new(OUT_OF_MEMORY, e.to_string())
+    }
+}
+
+/// `--ssd-cache`: the operator asked for it, so a directory that cannot be used fails the start.
+impl From<SsdCacheError> for Fail {
+    fn from(e: SsdCacheError) -> Fail {
+        let code = if matches!(e, SsdCacheError::Config(_)) { USAGE } else { IO };
+        Fail::new(code, e.to_string())
     }
 }
 

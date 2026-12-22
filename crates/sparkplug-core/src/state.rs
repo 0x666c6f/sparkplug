@@ -27,6 +27,8 @@
 //! record, or else evicts, slot by slot from the least recently used: its turn checkpoints, oldest
 //! first, then its anchors, coarsest spacing last. Tails go only with their slot: when nothing
 //! else is left, the tail of an active request evicts the least recently used idle slot whole.
+use std::time::Duration;
+
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::{Backend, Buf, BufSlice, Dev, MemClass, SpkSlotView};
 use crate::error::StateError;
@@ -143,6 +145,13 @@ pub trait StatePool: Send {
     /// Moves checkpoints a prefill pass wrote to staging into the store.
     fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError>;
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
+    /// One bounded unit of the work the pool keeps for idle time. The engine calls it while no
+    /// request is active and the queue is empty; a request that arrives meanwhile waits for one
+    /// unit at most. Returns how long the engine may wait for a request before it calls again,
+    /// `None` if nothing is left until the next request.
+    fn maintain(&mut self, _backend: &mut dyn Backend) -> Option<Duration> {
+        None
+    }
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView;
     fn stats(&self) -> PoolStats;
     /// The committed token history of a slot (observability and tests).
