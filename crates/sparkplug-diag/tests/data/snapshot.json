@@ -81,8 +81,11 @@
     "spans_lost": 0
   },
   "recent": [
-    {"id": 811, "state": "done", "slot": null, "submitted_unix_ms": 1797926380000, "age_ms": 4100, "prompt_tokens": 210, "cached_tokens": 0,
-     "output_tokens": 240, "max_new_tokens": 512, "cache": "miss", "flags": ["stream"], "finish": "stop"}
+    {"id": 811, "state": "done", "slot": null, "submitted_unix_ms": 1797926380000, "age_ms": 3000, "prompt_tokens": 210,
+     "cached_tokens": 0, "prefilled_tokens": 210, "output_tokens": 240, "max_new_tokens": 512, "k": 2, "mode": "speculative",
+     "cache": "miss", "flags": ["stream"], "tokens_per_s": 81.9, "acceptance": 0.55, "ttft_ms": 62.0, "itl_p95_us": 18700,
+     "kv_bytes": 2673000, "ring_bytes": 113639424, "queue_ms": 0.1, "restore_ms": 0.0, "prefill_ms": 58.0, "decode_ms": 2938.0,
+     "finish": "stop"}
   ],
   "anomalies": [
     {"kind": "step_stall", "severity": "info", "since_unix_ms": 1797920000000, "ended_unix_ms": 1797920010000, "request": null, "value": 61000.0,

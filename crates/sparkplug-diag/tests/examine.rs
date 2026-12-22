@@ -17,6 +17,8 @@ struct Server {
     metrics: String,
     meminfo: String,
     tel: Telemetry,
+    /// Lines of the trace that this telemetry cannot write yet.
+    more: String,
     /// The end of the last span.
     now_us: u64,
     /// From there to the bundle.
@@ -30,24 +32,43 @@ fn healthy() -> Server {
         reason: Reason::Asked,
         snapshot: Some(serde_json::from_str(include_str!("data/snapshot.json")).unwrap()),
         doctor: serde_json::from_str(include_str!("data/doctor.json")).unwrap(),
-        metrics: "sparkplug_engine_state{state=\"busy\"} 1\nsparkplug_requests_total{outcome=\"failed\"} 0\n".into(),
+        metrics: "sparkplug_engine_state{state=\"busy\"} 1\nsparkplug_active_requests 2\nsparkplug_requests_total{outcome=\"failed\"} 0\n".into(),
         meminfo: "MemTotal:       127533224 kB\nMemFree:         9000000 kB\nMemAvailable:   64160156 kB\n".into(),
         tel: Telemetry::default(),
+        more: String::new(),
         now_us: 60 * SECOND,
         later_us: 30 * MS,
         fault: None,
     };
-    s.span(SpanKind::QueueWait, 100, [500, 0, 0, 0]);
-    s.span(SpanKind::PrefillChunk, 1_500 * MS, [0, 8192, 0, 0]);
+    s.span(812, SpanKind::QueueWait, 100, [500, 0, 0, 0]);
+    s.span(812, SpanKind::PrefillChunk, 1_500 * MS, [0, 8192, 0, 0]);
     s.steps(1, 6000, |i| 18_000 + i * 7 % 900);
     s.steps(2, 600, |i| 25_000 + i * 11 % 1500);
     s
 }
 
 impl Server {
-    fn span(&mut self, kind: SpanKind, dur_us: u64, args: [u64; 4]) {
-        self.tel.ring.push(&Span { kind, mode: 1, slot: 0, request: 812, start_us: self.now_us, dur_us, args });
+    fn span(&mut self, request: u64, kind: SpanKind, dur_us: u64, args: [u64; 4]) {
+        self.tel.ring.push(&Span { kind, mode: 1, slot: 0, request, start_us: self.now_us, dur_us, args });
         self.now_us += dur_us + 20;
+    }
+
+    /// What a handler notes of a request that belongs to a trace of its caller, before the queue has taken it.
+    fn noted(&mut self, request: u64, at: u64) {
+        let line = json!({"type": "span", "kind": "trace_parent", "t_us": at, "dur_us": 0, "request": request, "slot": 0});
+        self.more += &format!("{line}\n");
+    }
+
+    /// The first and the last span of a request, which come with `feat/w7-live`. The first one is written by a
+    /// handler, and so is the last one of a request that never ran.
+    fn came(&mut self, request: u64, at: u64) {
+        self.noted(request, at);
+        let line = json!({"type": "span", "kind": "submitted", "t_us": at, "dur_us": 0, "request": request, "slot": 0, "prompt_tokens": 900, "stream": 1});
+        self.more += &format!("{line}\n");
+    }
+    fn went(&mut self, request: u64, came: u64, at: u64, finish: &str) {
+        let line = json!({"type": "span", "kind": "finished", "t_us": came, "dur_us": at - came, "request": request, "slot": 0, "finish": finish});
+        self.more += &format!("{line}\n");
     }
 
     /// `n` steps of 812 and, with two streams, of 813. The last argument says that the MTP drafter proposed.
@@ -71,12 +92,27 @@ impl Server {
         Meta { created_unix_ms, ..meta(self.reason.clone()) }
     }
 
+    /// How many requests the engine works on, as the snapshot and the metrics say.
+    fn active(&mut self, n: u64) {
+        self.set("/frame/load/active", json!(n));
+        self.metrics = self.metrics.replace("active_requests 2", &format!("active_requests {n}"));
+    }
+
+    /// The state of the engine, where both say it.
+    fn state(&mut self, state: &str) {
+        self.set("/frame/state", json!(state));
+        self.metrics = self.metrics.replace("busy", state);
+    }
+
     fn parts(&self) -> Vec<Part> {
+        let mut trace = trace(&self.tel, &[]);
+        let last_line = trace.bytes[..trace.bytes.len() - 1].iter().rposition(|b| *b == b'\n').unwrap() + 1;
+        trace.bytes.splice(last_line..last_line, self.more.bytes());
         let mut parts = vec![
             Part { path: part::DOCTOR, bytes: self.doctor.to_string().into() },
             Part { path: part::METRICS, bytes: self.metrics.clone().into() },
             Part { path: part::MEMINFO, bytes: self.meminfo.clone().into() },
-            trace(&self.tel, &[]),
+            trace,
         ];
         parts.extend(self.snapshot.as_ref().map(|s| Part { path: part::SNAPSHOT, bytes: s.to_string().into() }));
         parts.extend(self.fault.as_ref().map(|error| fault(error, &self.tel)));
@@ -113,6 +149,12 @@ fn a_healthy_server_has_no_findings() {
     assert_eq!(s.findings(), []);
     let empty = Server { doctor: json!({}), metrics: String::new(), meminfo: String::new(), ..s };
     assert_eq!(empty.findings(), []);
+    // Nor one whose trace has lost its first line: it does not say when that was.
+    let mut parts = healthy().parts();
+    let trace = parts.iter_mut().find(|p| p.path == part::TRACE).unwrap();
+    let first = trace.bytes.iter().position(|b| *b == b'\n').unwrap();
+    trace.bytes.drain(..=first);
+    assert_eq!(examine(&read(&common::packed(&parts)[..]).unwrap()), []);
 }
 
 #[test]
@@ -120,17 +162,24 @@ fn an_engine_that_failed() {
     let mut s = healthy();
     s.reason = Reason::Fault { message: "K05: the device does not answer".into() };
     s.fault = Some("K05: the device does not answer".into());
-    s.set("/frame/state", json!("failed"));
+    s.state("failed");
     let f = s.finding("engine_failed", Severity::Critical);
     assert_eq!(f.text, "the engine failed: K05: the device does not answer");
     assert_eq!(f.advice.as_deref(), Some("fault.json has the last spans before it"));
     // By the state alone.
     s = healthy();
-    s.set("/frame/state", json!("failed"));
+    s.state("failed");
     assert_eq!(s.finding("engine_failed", Severity::Critical).text, "the engine has failed and answers no request any more");
+    // The snapshot is from a second before.
     s = healthy();
-    s.snapshot = None;
     s.metrics = "sparkplug_engine_state{state=\"busy\"} 0\nsparkplug_engine_state{state=\"failed\"} 1\n".into();
+    s.finding("engine_failed", Severity::Critical);
+    assert_eq!(Report::of(&s.bundle()).state.as_deref(), Some("failed"));
+    s.snapshot = None;
+    s.finding("engine_failed", Severity::Critical);
+    s = healthy();
+    s.metrics = String::new();
+    s.set("/frame/state", json!("failed"));
     s.finding("engine_failed", Severity::Critical);
 }
 
@@ -138,17 +187,58 @@ fn an_engine_that_failed() {
 fn an_engine_that_is_stuck() {
     let mut s = healthy();
     s.later_us = 34 * SECOND;
-    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, "no span for 34.0 s, and 2 requests are active");
-    // Without a request it only waits, and a pass over a long prompt takes a while.
-    s.set("/frame/load/active", json!(0));
+    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, "no sign of the engine for 34.0 s, and 2 requests are active");
+    // Requests that come in meanwhile are no sign of the engine, nor is one that is given up.
+    let hangs = s.now_us;
+    s.came(900, hangs + 8 * SECOND);
+    s.came(901, hangs + 20 * SECOND);
+    s.went(901, hangs + 20 * SECOND, hangs + 29 * SECOND, "cancelled");
+    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, "no sign of the engine for 34.0 s, and 2 requests are active");
+    // A server without the live page has no snapshot.
+    s.snapshot = None;
+    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, "no sign of the engine for 34.0 s, and 2 requests are active");
+    // It had nothing to do when that began. Then somebody waits since the first one came.
+    s.metrics = s.metrics.replace("active_requests 2", "active_requests 0");
+    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, "no sign of the engine for 26.0 s, and a request is waiting");
+    s.later_us = 17 * SECOND;
     assert_eq!(s.findings(), []);
+    // It was stuck, and then went on.
+    let text = "no sign of the engine for 12.0 s while a request was open; then it went on";
+    s = healthy();
+    s.now_us += 12 * SECOND;
+    s.steps(1, 5, |_| 18_300);
+    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, text);
+    // In a pass: then its span covers all of that time.
+    s = healthy();
+    s.span(900, SpanKind::PrefillChunk, 12 * SECOND, [0, 8192, 0, 0]);
+    s.steps(1, 5, |_| 18_300);
+    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, text);
+    s = healthy();
+    s.steps(1, 1, |_| 12 * SECOND);
+    s.steps(1, 5, |_| 18_300);
+    let found: Vec<(String, String)> = s.findings().into_iter().map(|f| (f.kind, f.text)).collect();
+    let stall = "1 step took more than three times as long as usual: 12.0 s with 1 stream, K = 2, where 18.4 ms is usual";
+    assert_eq!(found, [("engine_stuck".into(), text.into()), ("step_stall".to_string(), stall.to_string())]);
+}
+
+#[test]
+fn an_engine_that_has_nothing_to_do_or_much_is_not_stuck() {
+    let mut s = healthy();
+    s.active(0);
+    s.later_us = 34 * SECOND;
+    assert_eq!(s.findings(), []);
+    // The queue was full for a request, and only the note about its trace is left.
+    s.noted(899, s.now_us + SECOND);
+    assert_eq!(s.findings(), []);
+    // A pass over a long prompt takes a while.
     s = healthy();
     s.later_us = 3 * SECOND;
     assert_eq!(s.findings(), []);
-    // It was stuck, and then went on.
-    s.now_us += 12 * SECOND;
-    s.steps(1, 5, |_| 18_300);
-    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, "no span for 12.0 s while a request was open; then it went on");
+    // Also when it is the first thing to do for five minutes.
+    s.now_us += 300 * SECOND;
+    s.span(900, SpanKind::QueueWait, 100, [8192, 0, 0, 0]);
+    s.active(1);
+    assert_eq!(s.findings(), []);
 }
 
 #[test]
@@ -157,12 +247,17 @@ fn a_gap_in_the_trace() {
     s.now_us += 2500 * MS;
     s.steps(1, 5, |_| 18_300);
     assert_eq!(s.finding("trace_gap", Severity::Warning).text, "the trace has no span for 2.5 s while a request was open");
+    // The last span of a request goes from its beginning to its end, and hides nothing.
+    s.went(812, 60 * SECOND, s.now_us, "stop");
+    assert_eq!(s.finding("trace_gap", Severity::Warning).text, "the trace has no span for 2.5 s while a request was open");
     // Between two requests there is nothing to do.
     s = healthy();
     s.now_us += 2500 * MS;
-    let (start_us, dur_us) = (s.now_us, 70 * MS);
-    s.tel.ring.push(&Span { kind: SpanKind::PrefillChunk, mode: 1, slot: 0, request: 900, start_us, dur_us, args: [0, 64, 0, 0] });
+    s.span(900, SpanKind::PrefillChunk, 70 * MS, [0, 64, 0, 0]);
     assert_eq!(s.findings(), []);
+    // Unless the second one was there already.
+    s.came(900, s.now_us - 1600 * MS);
+    assert_eq!(s.finding("trace_gap", Severity::Warning).text, "the trace has no span for 1.5 s while a request was open");
 }
 
 #[test]
@@ -193,6 +288,11 @@ fn a_step_that_stalled() {
         s.finding("step_stall", Severity::Info).text,
         "1 step took more than three times as long as usual: 71.0 ms with 1 stream, K = 2, where 18.4 ms is usual"
     );
+    s.steps(1, 1, |_| 62_000);
+    assert_eq!(
+        s.finding("step_stall", Severity::Info).text,
+        "2 steps took more than three times as long as usual: the longest 71.0 ms with 1 stream, K = 2, where 18.4 ms is usual"
+    );
     // The first step of a graph builds it.
     s = healthy();
     s.steps(4, 1, |_| 500_000);
@@ -218,6 +318,8 @@ fn what_the_snapshot_and_the_metrics_say() {
     s = healthy();
     s.set("/frame/decode/by_source", json!({"mtp": {"drafted": 8720, "accepted": 1000}}));
     assert_eq!(s.finding("drafts_wasted", Severity::Warning).text, "11 % of 8720 drafts were accepted, and they pay above 22 %");
+    s.set("/frame/decode/by_source", json!({"mtp": {"drafted": 8720, "accepted": 1000}, "forced": {"drafted": 9000, "accepted": 9000}}));
+    assert_eq!(s.finding("drafts_wasted", Severity::Warning).text, "11 % of 8720 drafts were accepted, and they pay above 22 %");
     s.set("/frame/decode/by_source", json!({"mtp": {"drafted": 300, "accepted": 10}}));
     assert_eq!(s.findings(), []);
 
@@ -226,10 +328,19 @@ fn what_the_snapshot_and_the_metrics_say() {
     assert_eq!(s.finding("weights_damaged", Severity::Critical).text, "1 part of weights in memory does not match its checksum");
     s = healthy();
     s.set("/frame/gpu/throttle", json!(["sw_thermal", "low_clock"]));
-    assert_eq!(s.finding("gpu_throttled", Severity::Serious).text, "the GPU is slowed down: sw_thermal, low_clock");
+    assert_eq!(s.finding("gpu_throttled", Severity::Info).text, "the GPU was slowed down at that moment: sw_thermal, low_clock");
+    let since_unix_ms = s.meta().created_unix_ms - 8000;
+    s.set("/anomalies/0", json!({"kind": "gpu_throttled", "severity": "serious", "since_unix_ms": since_unix_ms, "ended_unix_ms": null, "text": "It is hot."}));
+    assert_eq!(s.finding("gpu_throttled", Severity::Serious).text, "It is hot (open for 8.0 s)");
     s = healthy();
     s.set("/frame/spans_lost", json!(40));
-    s.finding("spans_lost", Severity::Info);
+    let of_the_page = "40 spans came too fast for the live page: its figures leave them out";
+    assert_eq!(s.finding("spans_lost", Severity::Info).text, of_the_page);
+    s.metrics += "sparkplug_telemetry_records_dropped_total 3\n";
+    let of_the_file = "3 finished requests did not get into the trace file, or to a collector";
+    assert_eq!(s.finding("spans_lost", Severity::Info).text, format!("{of_the_page}; {of_the_file}"));
+    s.snapshot = None;
+    assert_eq!(s.finding("spans_lost", Severity::Info).text, of_the_file);
 
     s = healthy();
     s.set("/series/sparkplug_head_audit_disagreements_total", json!(2.0));
@@ -256,7 +367,14 @@ fn requests_that_failed_and_open_anomalies() {
     let mut s = healthy();
     let recent = s.snapshot.as_mut().unwrap()["recent"].as_array_mut().unwrap();
     recent.extend([json!({"id": 810, "finish": "failed"}), json!({"id": 809, "finish": "failed"})]);
-    assert_eq!(s.finding("request_failed", Severity::Serious).text, "2 requests failed; the last: 810, 809");
+    assert_eq!(s.finding("request_failed", Severity::Serious).text, "2 requests failed; the last: request 810, request 809");
+    // The trace knows one of them too, and another one.
+    s.went(808, 61 * SECOND, 63 * SECOND, "failed");
+    s.went(809, 61 * SECOND, 64 * SECOND, "failed");
+    s.went(807, 61 * SECOND, 65 * SECOND, "cancelled");
+    assert_eq!(s.finding("request_failed", Severity::Serious).text, "3 requests failed; the last: request 810, request 809, request 808");
+    s.snapshot = None;
+    assert_eq!(s.finding("request_failed", Severity::Serious).text, "2 requests failed; the last: request 809, request 808");
 
     s = healthy();
     // The trace has it as well, but once is enough.
@@ -265,7 +383,7 @@ fn requests_that_failed_and_open_anomalies() {
     let open = json!({"kind": "step_slow", "severity": "warning", "since_unix_ms": since, "ended_unix_ms": null, "request": 812,
                       "value": 21.0, "limit": 20.9, "text": "Steps take 21 ms."});
     s.snapshot.as_mut().unwrap()["anomalies"].as_array_mut().unwrap().insert(0, open);
-    assert_eq!(s.finding("step_slow", Severity::Warning).text, "Steps take 21 ms (for 90.0 s, request 812)");
+    assert_eq!(s.finding("step_slow", Severity::Warning).text, "Steps take 21 ms (open for 90.0 s, request 812)");
 }
 
 #[test]
@@ -278,7 +396,7 @@ fn what_the_doctor_found() {
     let memlock = ("doctor_memlock".to_string(), Severity::Warning, "mend it".to_string());
     // The server runs: that there is no room for another one, and that its port is taken, is as it should be.
     assert_eq!(of(&s), [driver.clone(), memlock.clone()]);
-    s.set("/frame/state", json!("starting"));
+    s.state("starting");
     let other = |name: &str| (name.to_string(), Severity::Serious, "mend it".to_string());
     assert_eq!(of(&s), [driver, other("doctor_memory"), other("doctor_port"), memlock]);
 }
@@ -298,7 +416,7 @@ fn the_worst_comes_first_and_files_that_cannot_be_read_last() {
 fn a_report_is_for_a_person_and_for_a_program() {
     let mut s = healthy();
     s.reason = Reason::Fault { message: "K05: the device\ndoes \u{1b}[31mnot answer".into() };
-    s.set("/frame/state", json!("failed"));
+    s.state("failed");
     s.doctor["checks"][4] = json!({"check": "memlock", "status": "warn", "detail": "the limit is 8.0 MiB", "advice": "raise it", "data": {}});
     let report = Report::of(&s.bundle());
     let text = report.to_string();
@@ -323,6 +441,13 @@ fn a_report_is_for_a_person_and_for_a_program() {
 
     let text = Report::of(&healthy().bundle()).to_string();
     assert!(text.contains("\nnothing here is wrong\n"), "{text}");
+    // Of a server without the live page there is /metrics.
+    let mut s = healthy();
+    s.snapshot = None;
+    s.metrics += "sparkplug_queue_depth 3\n\
+                  sparkplug_build_info{version=\"0.1.0\",git_sha=\"6d795e7\",arch=\"nemochonk_nano\",recipe=\"w25-int4-mxfp8\",artifact_uuid=\"3f9a1c2e\"} 1\n";
+    let text = Report::of(&s.bundle()).to_string();
+    assert!(text.contains("\nserves   nemochonk_nano by the recipe w25-int4-mxfp8\nstate    busy; 2 requests active, 3 waiting\n"), "{text}");
     let empty = Report::of(&read(&common::packed(&[])[..]).unwrap());
     assert_eq!((empty.state, empty.steps.len(), empty.findings.len()), (None, 0, 0));
 }
@@ -355,6 +480,8 @@ fn nonsense_in_a_bundle_does_no_harm() {
     s.fault = Some("it stopped".into());
     s.tel = Telemetry::default();
     s.steps(2, 40, |i| 18_000 + i);
+    (0..9).for_each(|i| s.came(900 + i, s.now_us + i * SECOND));
+    (0..5).for_each(|i| s.went(900 + i, s.now_us + i * SECOND, s.now_us + i * 2 * SECOND, "failed"));
     let parts = s.parts();
     let odd: [&[u8]; 10] = [b"18446744073709551615", b"-1", b"1e308", b"null", b"\"\\u0000\"", b"[]", b"{}", b"0", b"", b"\xff"];
     let mut random = Random(3);
@@ -381,4 +508,12 @@ fn nonsense_in_a_bundle_does_no_harm() {
         let text = report.to_string() + &report.to_json().to_string();
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text:?}");
     }
+    // Many steps, each as long as a number can say.
+    s = healthy();
+    for i in 0..30 {
+        let line = json!({"type": "span", "kind": "decode_step", "t_us": s.now_us + i, "dur_us": u64::MAX, "request": 812, "batch": 1, "k": 2, "rows": 3});
+        s.more += &format!("{line}\n");
+    }
+    let kinds: Vec<String> = s.findings().into_iter().map(|f| f.kind).collect();
+    assert_eq!(kinds, ["engine_stuck", "step_slow", "step_stall"]);
 }

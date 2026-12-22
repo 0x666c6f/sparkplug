@@ -1,12 +1,12 @@
 //! One file with what a person needs to understand a problem of a sparkplug server:
-//! `sparkplug-bundle-<utc>-<commit>.tar.gz`. `tar -xzf` opens it, and so does [`read`].
+//! `sparkplug-bundle-<utc>-<commit>.tar.gz`. `tar -xzf` opens it, and so does [`read()`].
 //!
 //! - The server collects [`Part`]s: [`trace`], [`host_parts`], the answers of `/v1/telemetry/*`, the text of
 //!   `/metrics`, its settings, the report of `sparkplug doctor`, and after a fault [`fault`].
-//! - [`write`] packs them. A [`Redactor`] goes over every part first, so that nothing private is in the file:
+//! - [`write()`] packs them. A [`Redactor`] goes over every part first, so that nothing private is in the file:
 //!   no key, no home directory, no name of the host and no text of a request.
 //! - A [`Shelf`] keeps the last ones on disk. The server puts one there by itself when its engine fails.
-//! - [`examine`] says what is wrong in a bundle, and [`Report`] is all of it for `sparkplug doctor --bundle`.
+//! - [`examine()`] says what is wrong in a bundle, and [`Report`] is all of it for `sparkplug doctor --bundle`.
 //!
 //! `tests/after_a_fault.rs` does all of that in the order in which a server does it.
 //!
@@ -36,7 +36,7 @@ pub use report::{Report, StepRow};
 pub use shelf::Shelf;
 pub use spans::{fault, trace};
 
-/// The files of a bundle that [`examine`] knows. A bundle may lack any of them and have others.
+/// The files of a bundle that [`examine()`] knows. A bundle may lack any of them and have others.
 pub mod part {
     /// What `sparkplug doctor --json` prints on the server's machine.
     pub const DOCTOR: &str = "doctor.json";

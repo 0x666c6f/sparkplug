@@ -14,7 +14,7 @@ const LAST: u64 = 64;
 ///
 /// `labels` are what the recorder says besides at the end of its first line, such as the runtime profile.
 ///
-/// Of all parts take this one last, and [`crate::Meta::now`] right after it: [`crate::examine`] compares the end
+/// Of all parts take this one last, and [`crate::Meta::now`] right after it: [`crate::examine()`] compares the end
 /// of the trace with the time of the bundle to find an engine that is stuck.
 pub fn trace(tel: &Telemetry, labels: &[(&str, &str)]) -> Part {
     let (mut cursor, mut spans) = (0, Vec::with_capacity(tel.ring.capacity()));

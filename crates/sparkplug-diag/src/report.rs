@@ -15,7 +15,7 @@ pub struct Report {
     pub uptime_s: Option<f64>,
     pub active: Option<u64>,
     pub queued: Option<u64>,
-    /// The architecture and the backend.
+    /// The architecture, and the backend or the recipe.
     pub serves: Option<String>,
     /// What is wrong, the worst first.
     pub findings: Vec<Finding>,
@@ -64,13 +64,15 @@ impl Report {
         steps.sort_by_key(|s| std::cmp::Reverse(s.p50_us));
         let field = |path: &str| case.snapshot.pointer(path);
         let word = |path: &str| field(path).and_then(Value::as_str).map(plain);
+        let serves = word("/engine/arch").map(|arch| format!("{arch} on {}", word("/engine/backend").unwrap_or("an unknown backend".into())));
+        let by_metrics = || Some(format!("{} by the recipe {}", plain(case.build("arch")?), plain(case.build("recipe")?)));
         Report {
             manifest: bundle.manifest.clone(),
             state: case.state().map(plain),
             uptime_s: field("/frame/uptime_s").and_then(Value::as_f64),
-            active: field("/frame/load/active").and_then(Value::as_u64),
-            queued: field("/frame/load/queued").and_then(Value::as_u64),
-            serves: word("/engine/arch").map(|arch| format!("{arch} on {}", word("/engine/backend").unwrap_or("an unknown backend".into()))),
+            active: case.active(),
+            queued: case.queued(),
+            serves: serves.or_else(by_metrics),
             findings: case.findings(),
             trace_s: case.trace.lasted() as f64 / 1e6,
             steps,

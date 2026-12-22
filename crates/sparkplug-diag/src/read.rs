@@ -112,7 +112,8 @@ fn parse(text: &[u8]) -> Result<Manifest, ReadError> {
     match v["format"].as_str() {
         Some(FORMAT) => {}
         Some(f) if f.starts_with("sparkplug-bundle/") => {
-            return Err(ReadError::NotABundle(format!("its format is {f:.40?}, and this sparkplug knows {FORMAT:?}")))
+            let f: String = f.chars().take(40).collect();
+            return Err(ReadError::NotABundle(format!("its format is {f:?}, and this sparkplug knows {FORMAT:?}")));
         }
         _ => return Err(ReadError::NotABundle(format!("{MANIFEST} is of another program"))),
     }
@@ -125,9 +126,11 @@ fn parse(text: &[u8]) -> Result<Manifest, ReadError> {
     if list.len() > MAX_FILES {
         return Err(ReadError::TooLarge(format!("{} files, and a bundle has at most {MAX_FILES}", list.len())));
     }
+    // Only paths that an archive may have: an error may show one on somebody's terminal.
     let entry = |f: &Value| {
+        let path = string(&f["path"]).filter(|p| tar::is_path(p))?;
         let crc32 = u32::from_str_radix(f["crc32"].as_str()?, 16).ok()?;
-        Some(FileEntry { path: string(&f["path"])?, bytes: f["bytes"].as_u64()?, crc32 })
+        Some(FileEntry { path, bytes: f["bytes"].as_u64()?, crc32 })
     };
     Ok(Manifest {
         reason,

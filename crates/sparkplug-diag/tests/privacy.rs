@@ -30,7 +30,8 @@ fn the_value_beside_the_name_of_a_secret_goes() {
         ("SPARKPLUG_API_KEY=hunter2", "SPARKPLUG_API_KEY=set"),
         ("A=1\nSPARKPLUG_API_KEY=correct horse battery\nB=2\n", "A=1\nSPARKPLUG_API_KEY=set\nB=2\n"),
         ("env HF_TOKEN=abc RUST_LOG=info sparkplug serve", "env HF_TOKEN=set RUST_LOG=info sparkplug serve"),
-        ("Environment=\"DB_PASSWORD=a b\" \"PORT=1\"", "Environment=\"DB_PASSWORD=set b\" \"PORT=1\""),
+        ("Environment=\"DB_PASSWORD=a b\" \"PORT=1\"", "Environment=\"DB_PASSWORD=set\" \"PORT=1\""),
+        ("env PGPASSWORD=a HFTOKEN=b sparkplugadminpassword=c", "env PGPASSWORD=set HFTOKEN=set sparkplugadminpassword=set"),
         // As /proc/<pid>/environ and /proc/<pid>/cmdline have them.
         ("PATH=/bin\0MY_SECRET=a b\nc\0TERM=xterm\0", "PATH=/bin\0MY_SECRET=set\0TERM=xterm\0"),
         ("sparkplug\0serve\0--api-key\0a b\0--port\x008080\0", "sparkplug\0serve\0--api-key\0set\0--port\x008080\0"),
@@ -39,6 +40,8 @@ fn the_value_beside_the_name_of_a_secret_goes() {
         ("sparkplug serve --api-key letmein --port 8080", "sparkplug serve --api-key set --port 8080"),
         ("sparkplug serve --api-key=letmein --port 8080", "sparkplug serve --api-key=set --port 8080"),
         ("sparkplug serve --api-key 'let me in' --port 8080", "sparkplug serve --api-key 'set' --port 8080"),
+        ("sparkplug serve '--api-key=let me in' --port 8080", "sparkplug serve '--api-key=set' --port 8080"),
+        ("[\"serve\", \"--api-key=let me in\", \"--port\"", "[\"serve\", \"--api-key=set\", \"--port\""),
         ("[\"serve\", \"--hf-token\", \"let me in\", \"--port\"", "[\"serve\", \"--hf-token\", \"set\", \"--port\""),
         ("sparkplug serve --api-key \\\n  letmein \\\n  --port 8080", "sparkplug serve --api-key \\\n  set \\\n  --port 8080"),
         ("give it --api-key\nThe next line", "give it --api-key\nThe next line"),
@@ -47,6 +50,9 @@ fn the_value_beside_the_name_of_a_secret_goes() {
         ("Authorization: Bearer abc def\r\nAccept: */*\r\n", "Authorization: set\r\nAccept: */*\r\n"),
         ("curl -H \"X-API-Key: abc\" -H 'authorization: Basic YTpi' http://localhost", "curl -H \"X-API-Key: set\" -H 'authorization: set' http://localhost"),
         ("Cookie: a=b; c=d\nHost: x", "Cookie: set\nHost: x"),
+        ("the header authorization=Bearer abc was refused", "the header authorization=set was refused"),
+        ("serve --otlp-headers authorization=Basic  YTpi, --port 80", "serve --otlp-headers set, --port 80"),
+        ("serve --auth basic --port 80, or --hf-token TOKEN or HF_TOKEN", "serve --auth set --port 80, or --hf-token TOKEN or HF_TOKEN"),
         // What a program prints of its settings.
         ("Args { api_key: Some(\"let me in\"), port: 8080 }", "Args { api_key: Some(\"set\"), port: 8080 }"),
         ("{\"authorization\": b\"Bearer abc\", \"accept\": \"*/*\"", "{\"authorization\": b\"set\", \"accept\": \"*/*\""),
@@ -74,6 +80,8 @@ fn json_is_read_as_json() {
         (r#"{"password": 4711471147114711, "n": 4711471147114711, "m": 4711}"#, r#"{"password": "set", "n": "set", "m": 4711}"#),
         (r#"{"api_keys": ["a", "b"], "credentials": {"id": "x", "n": 5}}"#, r#"{"api_keys": ["set", "set"], "credentials": {"id": "set", "n": "set"}}"#),
         (r#"{"args": ["serve", "--api-key", "a b", "--port", "8080"]}"#, r#"{"args": ["serve", "--api-key", "set", "--port", "8080"]}"#),
+        (r#"["serve", "--api-key=a b", "--port=8080"]"#, r#"["serve", "--api-key=set", "--port=8080"]"#),
+        (r#"{"dbpassword": "a", "HFTOKEN": "b", "bearer": "c"}"#, r#"{"dbpassword": "set", "HFTOKEN": "set", "bearer": "set"}"#),
         (r#"[["authorization", "Bearer x"], ["accept", "*/*"]]"#, r#"[["authorization", "set"], ["accept", "*/*"]]"#),
         (
             r#"[{"name": "MY_KEY", "value": "a"}, {"name": "PORT", "value": "8080"}]"#,

@@ -80,7 +80,8 @@ pub fn panics() -> Panics {
 /// Counts every panic from now on, tells `also` of it, and then does what was done before, which is to
 /// print it. To be called once, at the start; a second call changes nothing.
 ///
-/// `also` is for a counter: it runs within the panic and must neither panic nor wait.
+/// `also` is for a counter: it runs within the panic and must neither panic nor wait. Where the engine counts its
+/// own panics, leave out [`Where::Engine`].
 pub fn count_panics(also: impl Fn(Where) + Send + Sync + 'static) {
     static SET: Once = Once::new();
     SET.call_once(|| {

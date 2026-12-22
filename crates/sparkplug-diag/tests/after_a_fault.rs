@@ -12,7 +12,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(30);
 
 #[tokio::test]
 async fn a_server_whose_engine_fails_leaves_a_bundle() {
-    // At the start, once. This runs within the panic: it counts, and neither waits nor panics.
+    // At the start, once. This runs within the panic: it counts, and neither waits nor panics. Where the engine counts
+    // its own panics, a server leaves them out here.
     static OF_THE_ENGINE: AtomicU64 = AtomicU64::new(0);
     count_panics(|place| {
         if place == Where::Engine {

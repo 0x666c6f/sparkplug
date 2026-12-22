@@ -3,7 +3,8 @@
 //!
 //! A secret is known in one of three ways: the caller names it, it stands beside a name that says so
 //! (`api_key`, `--api-key`, `Authorization:`), or it has a shape that nothing else has (`sk-…`, a JWT). One that
-//! was found in one part is taken out of all of them, also where nothing gives it away, as in a path.
+//! was found in one part is taken out of all of them, also where nothing gives it away, as in a path, unless it
+//! might be a word.
 //!
 //! JSON is read as JSON, so that a value ends where it ends. Anything else, and JSON that cannot be read, is
 //! searched as text. What is not private stays as it is, byte for byte.
@@ -42,7 +43,8 @@ impl Redactor {
     }
 
     /// Knows this process as well: its home directory, its host, and the secrets among its arguments and
-    /// variables. A key that comes from a file has to be added with [`Redactor::secret`].
+    /// variables. Add the key of the server with [`Redactor::secret`] in any case: it may have come from a file, and
+    /// one that might be a word is otherwise only taken out beside its name.
     pub fn of_this_process() -> Redactor {
         let mut r = Redactor::new();
         if let Some(home) = std::env::var_os("HOME") {
@@ -65,8 +67,8 @@ impl Redactor {
         r
     }
 
-    /// A value that must not be in a bundle, such as the key of the server. One of four to seven characters
-    /// is taken out where it stands as a word; a shorter one only beside its name.
+    /// A value that must not be in a bundle, such as the key of the server. One that might be a word is taken out
+    /// where it stands as one, and one of less than four characters only beside its name.
     pub fn secret(mut self, value: impl AsRef<str>) -> Redactor {
         self.secrets.push(value.as_ref().trim().into());
         self
@@ -122,12 +124,19 @@ enum Name {
 impl Name {
     /// By the last word, and the one before it where that decides: `SPARKPLUG_API_KEY`, `apiKey`, `x-api-key`.
     fn of(name: &[u8]) -> Name {
+        // These also with something before them in the same word: `PGPASSWORD`, `dbpassword`.
+        const ENDS: [&[u8]; 10] =
+            [b"password", b"passwd", b"passphrase", b"passcode", b"secret", b"credential", b"apikey", b"secretkey", b"accesskey", b"privatekey"];
         let mut buf = [0; 16];
         let (word, rest) = last_word(name, &mut buf);
+        let one = word.strip_suffix(b"s").unwrap_or(word);
+        if ENDS.iter().any(|end| one.ends_with(end)) {
+            return Name::Secret;
+        }
         match word {
-            b"password" | b"passwords" | b"passwd" | b"passphrase" | b"passcode" | b"secret" | b"secrets" | b"credential" | b"credentials" | b"apikey"
-            | b"apikeys" | b"authtoken" | b"accesstoken" | b"secretkey" | b"accesskey" | b"privatekey" | b"authorization" | b"auth" | b"cookie"
-            | b"cookies" | b"jwt" | b"signature" | b"headers" => Name::Secret,
+            b"authtoken" | b"accesstoken" | b"authorization" | b"auth" | b"bearer" | b"cookie" | b"cookies" | b"jwt" | b"signature" | b"headers" => {
+                Name::Secret
+            }
             // PWD and OLDPWD are directories, and an engine has passes.
             b"pwd" if rest.iter().any(u8::is_ascii_alphabetic) => Name::Secret,
             b"pass" if rest.iter().any(u8::is_ascii_alphabetic) => Name::Token,
@@ -156,6 +165,7 @@ impl Name {
                     _ => Name::Nothing,
                 }
             }
+            _ if word.ends_with(b"token") => Name::Token,
             _ => Name::Nothing,
         }
     }
@@ -197,7 +207,7 @@ impl Name {
 }
 
 /// The last word of `name`, in lower case, and what is before it. Words end at anything that is no letter, and
-/// where a capital follows a small one. A word that does not fit into `buf` is none that is asked for.
+/// where a capital follows a small one. Of a word that does not fit into `buf` it is the end.
 fn last_word<'n, 'b>(name: &'n [u8], buf: &'b mut [u8; 16]) -> (&'b [u8], &'n [u8]) {
     let end = name.iter().rposition(u8::is_ascii_alphabetic).map_or(0, |p| p + 1);
     let mut start = end;
@@ -213,8 +223,8 @@ fn last_word<'n, 'b>(name: &'n [u8], buf: &'b mut [u8; 16]) -> (&'b [u8], &'n [u
             start -= 1;
         }
     }
-    let n = if end - start <= buf.len() { end - start } else { 0 };
-    for (to, from) in buf.iter_mut().zip(&name[start..start + n]) {
+    let n = (end - start).min(buf.len());
+    for (to, from) in buf.iter_mut().zip(&name[end - n..end]) {
         *to = from.to_ascii_lowercase();
     }
     (&buf[..n], &name[..start])
@@ -460,13 +470,17 @@ fn percent(text: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The word before the secret in `Authorization: Bearer …`.
+fn is_scheme(word: &[u8]) -> bool {
+    [&b"bearer"[..], b"basic", b"token", b"digest", b"apikey"].iter().any(|s| word.eq_ignore_ascii_case(s))
+}
+
 /// Notes a secret, so that it goes from the other places too, without the word before it in a header.
 fn find(found: &mut Vec<Vec<u8>>, value: &[u8]) {
     let mut v = value.trim_ascii();
-    for scheme in [&b"bearer "[..], b"basic ", b"token "] {
-        if v.get(..scheme.len()).is_some_and(|w| w.eq_ignore_ascii_case(scheme)) {
-            v = v[scheme.len()..].trim_ascii();
-        }
+    let first = until(v, 0, |b| b.is_ascii_whitespace());
+    if is_scheme(&v[..first]) {
+        v = v[first..].trim_ascii();
     }
     if is_distinct(v) && found.len() < MAX_FOUND && !found.iter().any(|f| f == v) {
         found.push(v.into());
@@ -506,6 +520,18 @@ fn word_end(t: &[u8], start: usize) -> usize {
         end -= 1;
     }
     end
+}
+
+/// The end of a value that has no quotes: a word, and after `Bearer` the next one too.
+fn value_end(t: &[u8], start: usize) -> usize {
+    let end = word_end(t, start);
+    let last = t[start..end].rsplit(|b| matches!(b, b'=' | b':')).next().unwrap_or_default();
+    let next = end + t[end..].iter().take_while(|b| **b == b' ').count();
+    if next > end && is_scheme(last) && !t[next..].starts_with(b"--") {
+        word_end(t, next)
+    } else {
+        end
+    }
 }
 
 /// The value of `name=value`, `name: value`, `"name":"value"` and the like, with the separator at `i`.
@@ -549,14 +575,15 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, 
     }
 
     let variable = !colon && !name.iter().any(u8::is_ascii_lowercase);
-    if name.starts_with(b"-") || variable {
+    let given = variable || name.starts_with(b"-");
+    if given {
         kind = kind.given();
     }
     let list = !opened && matches!(t.get(start), Some(b'[' | b'{'));
     match kind {
         // Prose has these words before a colon. JSON that cannot be read has quotes around them.
         Name::Text | Name::Tokens if !quoted || !opened && !list => return None,
-        Name::Person if !quoted && !variable && !name.starts_with(b"-") => return None,
+        Name::Person if !quoted && !given => return None,
         _ => {}
     }
     let end = if opened {
@@ -568,14 +595,14 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, 
         until(t, start, |b| b == 0)
     } else if matches!(before, Some(b'?' | b'&')) {
         until(t, start, |b| b.is_ascii_whitespace() || is_quote(b) || b"&#".contains(&b))
-    } else if variable && matches!(before, None | Some(b'\n')) {
+    } else if !quoted && before.is_some_and(is_quote) && (!colon || kind == Name::Secret) {
+        // "DB_PASSWORD=a b" and 'X-API-Key: a b': the quotes are around the whole of it.
+        closing(t, from).min(line_end(t, start))
+    } else if given && matches!(before, None | Some(b'\n')) || colon && kind == Name::Secret && !quoted {
+        // A line of its own, an argument of its own or a header: several words.
         line_end(t, start)
-    } else if colon && kind == Name::Secret && !quoted {
-        // A header: several words, up to the quote around the whole of it.
-        let around = before.filter(|b| is_quote(*b));
-        until(t, start, |b| Some(b) == around || matches!(b, b'\n' | b'\r' | 0))
     } else {
-        word_end(t, start)
+        value_end(t, start)
     };
     let value = &t[start..end];
     // "invalid token: expected a string"
@@ -623,12 +650,14 @@ fn flag(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, &
         if between.is_empty() || ended || start == t.len() || t[start..].starts_with(b"--") {
             return None;
         }
-        end = if is_quote(t[start - 1]) { closing(t, start) } else { word_end(t, start) };
+        let quoted = is_quote(t[start - 1]);
+        let word = if quoted { closing(t, start) } else { word_end(t, start) };
         // Advice names the flag in a sentence.
         let prose = [&b"KEY"[..], b"TOKEN", b"and", b"for", b"has", b"if", b"in", b"is", b"needs", b"or", b"the", b"to", b"with"];
-        if prose.contains(&&t[start..end]) {
+        if prose.contains(&&t[start..word]) {
             return None;
         }
+        end = if quoted { word } else { value_end(t, start) };
     }
     let value = &t[start..end];
     if !kind.hides(value) {

@@ -260,6 +260,15 @@ fn a_hostile_file_is_refused_within_the_limits() {
         t.splice(end..end, again);
     })
     .contains("the manifest does not name doctor.json"));
+    let last = second + 1024..second + 2048;
+    assert_eq!(refused(&|t| drop(t.drain(last.clone()))), "damaged: host/kernel is not in it");
+    // The same for a name that would colour the terminal on which it is shown.
+    let said = refused(&|t| {
+        t.drain(last.clone());
+        let at = t.windows(11).position(|w| w == b"host/kernel").unwrap();
+        t[at..at + 11].copy_from_slice(br"\u001b[31mx");
+    });
+    assert_eq!(said, "damaged: manifest.json has no list of files");
     assert!(refused(&|t| t.extend([0; 512])).contains("goes on after its end"));
 }
 
@@ -299,6 +308,14 @@ fn what_is_no_bundle_gets_a_word_on_why() {
     assert_eq!(with_manifest("\"version\"", "\"verfion\""), "damaged: manifest.json has no version");
     assert_eq!(with_manifest("\"asked\"", "\"askfd\""), "damaged: manifest.json has no reason");
     assert!(with_manifest("\"files\":[]", "\"files\":[ ").starts_with("damaged: manifest.json: "));
+    // A version as long as a manifest may be. What is said about it is short.
+    let text = format!("{{\"format\":\"sparkplug-bundle/{}\"}}", "9".repeat(60_000));
+    let mut long = tar.clone();
+    with_field(&mut long, 0, 124, format!("{:011o}", text.len()).as_bytes());
+    let padding = text.len().next_multiple_of(512) - text.len();
+    long.splice(512..1024, text.bytes().chain(std::iter::repeat_n(0, padding)));
+    let said = error(&repacked(&long));
+    assert!(said.starts_with("not a bundle of sparkplug: its format is \"sparkplug-bundle/999") && said.len() < 200, "{said}");
 
     // Any bytes at all.
     let mut random = Random(5);

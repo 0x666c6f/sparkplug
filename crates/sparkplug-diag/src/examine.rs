@@ -3,7 +3,7 @@
 //! A server that watches itself has written its open anomalies into the snapshot, and they come first. The same
 //! rules then go over the trace and the other files, as far as these say enough: a bundle may be from a
 //! server without the live page, and one from a server that hangs has no anomaly for that.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -16,7 +16,8 @@ const MAX_LINE: usize = 64 << 10;
 const MAX_SPANS: usize = 1 << 18;
 
 const SECOND: u64 = 1_000_000;
-/// So long without a span while a request is open, and the engine is stuck. Its longest pass takes 2.3 s.
+/// So long without a sign of the engine while a request is there, and it is stuck. Its longest pass takes 2.3 s.
+/// No client can make it wait: the server takes the tokens as they come, whether they are read or not.
 const STUCK: u64 = 10 * SECOND;
 /// Not stuck yet, but nothing that the engine does takes as long without leaving a span.
 const SILENT: u64 = SECOND;
@@ -165,18 +166,44 @@ impl<'b> Case<'b> {
         self.snapshot.pointer(path)?.as_f64()
     }
 
-    /// A sample by its name and labels, as they stand in `/metrics`.
-    fn sample(&self, key: &str) -> Option<f64> {
+    /// A list in the snapshot, empty without one.
+    fn list(&self, path: &str) -> &[Value] {
+        self.snapshot.pointer(path).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// A sample of `/metrics` by its name and labels. This text was made for the bundle. The snapshot is from up to
+    /// some seconds before, and older if what makes it hangs as well.
+    fn metric(&self, key: &str) -> Option<f64> {
         let line = |l: &str| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok();
-        self.snapshot.get("series").and_then(|s| s.get(key)?.as_f64()).or_else(|| self.metrics.lines().find_map(line))
+        self.metrics.lines().find_map(line)
+    }
+
+    /// The same, or else what the snapshot has of it.
+    fn sample(&self, key: &str) -> Option<f64> {
+        self.metric(key).or_else(|| self.snapshot.get("series")?.get(key)?.as_f64())
     }
 
     /// `ready`, `busy`, `failed` and so on, if the bundle says it.
     pub fn state(&self) -> Option<&str> {
-        let of_snapshot = self.snapshot.pointer("/frame/state").and_then(Value::as_str);
         let states = ["starting", "ready", "busy", "draining", "stopped", "failed"];
-        let of_metrics = || states.into_iter().find(|s| self.sample(&format!("sparkplug_engine_state{{state=\"{s}\"}}")) == Some(1.0));
-        of_snapshot.or_else(of_metrics)
+        let of_metrics = states.into_iter().find(|s| self.metric(&format!("sparkplug_engine_state{{state=\"{s}\"}}")) == Some(1.0));
+        of_metrics.or_else(|| self.snapshot.pointer("/frame/state")?.as_str())
+    }
+
+    /// Requests that the engine works on.
+    pub fn active(&self) -> Option<u64> {
+        self.metric("sparkplug_active_requests").or_else(|| self.number("/frame/load/active")).map(|n| n as u64)
+    }
+
+    /// Requests that wait for their turn.
+    pub fn queued(&self) -> Option<u64> {
+        self.metric("sparkplug_queue_depth").or_else(|| self.number("/frame/load/queued")).map(|n| n as u64)
+    }
+
+    /// A label of `sparkplug_build_info`, such as `arch`.
+    pub fn build(&self, label: &str) -> Option<&str> {
+        let labels = self.metrics.lines().find_map(|l| l.strip_prefix("sparkplug_build_info{"))?;
+        labels.split_once(&format!("{label}=\""))?.1.split('"').next()
     }
 
     fn engine_failed(&self) -> Option<Finding> {
@@ -197,12 +224,11 @@ impl<'b> Case<'b> {
     }
 
     fn anomalies(&self) -> impl Iterator<Item = Finding> + '_ {
-        let all = self.snapshot["anomalies"].as_array().map(Vec::as_slice).unwrap_or_default();
-        all.iter().filter(|a| a["ended_unix_ms"].is_null()).filter_map(|a| {
+        self.list("/anomalies").iter().filter(|a| a["ended_unix_ms"].is_null()).filter_map(|a| {
             let since = self.bundle.manifest.created_unix_ms.saturating_sub(a["since_unix_ms"].as_u64()?);
             let request = a["request"].as_u64().map(|id| format!(", request {id}")).unwrap_or_default();
             let text = plain(a["text"].as_str().unwrap_or("the server gave no text"));
-            let text = format!("{} (for {}{request})", text.trim_end_matches('.'), time(since.saturating_mul(1000)));
+            let text = format!("{} (open for {}{request})", text.trim_end_matches('.'), time(since.saturating_mul(1000)));
             finding(&plain(a["kind"].as_str()?), Severity::of(a["severity"].as_str().unwrap_or_default()), text)
         })
     }
@@ -213,15 +239,28 @@ impl<'b> Case<'b> {
     }
 
     fn engine_stuck(&self) -> Option<Finding> {
-        // Within the trace a request is open that has spans on both sides. At its end only the snapshot knows.
-        let active = self.number("/frame/load/active").unwrap_or(0.0) as u64;
-        let since = (self.bundle.manifest.created_unix_ms.saturating_mul(1000)).saturating_sub(self.trace.last_unix_us()?);
-        if active > 0 && since >= STUCK && !matches!(self.state(), Some("failed" | "stopped")) {
-            let active = if active == 1 { "a request is".into() } else { format!("{active} requests are") };
-            return finding("engine_stuck", Severity::Critical, format!("no span for {}, and {active} active", time(since)));
-        }
-        let gap = self.trace.silence.filter(|g| *g >= STUCK)?;
-        finding("engine_stuck", Severity::Critical, format!("no span for {} while a request was open; then it went on", time(gap)))
+        let text = self.silent_at_the_end().or_else(|| {
+            let gap = self.trace.silence.filter(|g| *g >= STUCK)?;
+            Some(format!("no sign of the engine for {} while a request was open; then it went on", time(gap)))
+        })?;
+        finding("engine_stuck", Severity::Critical, text)
+    }
+
+    /// Whether the engine still gives no sign when the bundle is made, and somebody waits for it.
+    fn silent_at_the_end(&self) -> Option<String> {
+        let t = &self.trace;
+        // The engine leaves a span when it takes a request. Of one that it has not taken, the trace says when it came.
+        let (n, are, since) = match (self.active().unwrap_or(0), t.waiting) {
+            (0, (0, _)) => return None,
+            (0, (n, came)) => (n, "waiting", t.last.max(came)),
+            (n, _) => (n, "active", Some(t.last).filter(|l| *l > 0)?),
+        };
+        // A trace that has lost its first line does not say when it was.
+        let epoch = Some(t.epoch_unix_us).filter(|e| *e > 0)?;
+        let now = self.bundle.manifest.created_unix_ms.saturating_mul(1000).saturating_sub(epoch);
+        let silent = Some(now.saturating_sub(since)).filter(|s| *s >= STUCK && !matches!(self.state(), Some("failed" | "stopped")))?;
+        let requests = if n == 1 { "a request is".into() } else { format!("{n} requests are") };
+        Some(format!("no sign of the engine for {}, and {requests} {are}", time(silent)))
     }
 
     fn trace_gap(&self) -> Option<Finding> {
@@ -273,20 +312,20 @@ impl<'b> Case<'b> {
         finding("memory_low", if share < 0.02 { Severity::Critical } else { Severity::Warning }, text)
     }
 
+    /// A bundle shows one moment, and a clock may be low while it rises. After some seconds the server says it itself.
     fn gpu_throttled(&self) -> Option<Finding> {
         let why = self.snapshot.pointer("/frame/gpu/throttle")?.as_array()?;
         let why: Vec<String> = why.iter().filter_map(|w| w.as_str().map(plain)).collect();
-        (!why.is_empty()).then(|| finding("gpu_throttled", Severity::Serious, format!("the GPU is slowed down: {}", why.join(", "))))?
+        (!why.is_empty()).then(|| finding("gpu_throttled", Severity::Info, format!("the GPU was slowed down at that moment: {}", why.join(", "))))?
     }
 
     fn request_failed(&self) -> Option<Finding> {
-        let of = |path: &str| self.snapshot.pointer(path).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        let failed = of("/recent").iter().chain(of("/frame/requests")).filter(|r| r["finish"] == "failed");
-        let ids: std::collections::BTreeSet<u64> = failed.filter_map(|r| r["id"].as_u64()).collect();
+        let failed = self.list("/recent").iter().chain(self.list("/frame/requests")).filter(|r| r["finish"] == "failed");
+        let ids: BTreeSet<u64> = failed.filter_map(|r| r["id"].as_u64()).chain(self.trace.failed.iter().copied()).collect();
         let counted = self.sample("sparkplug_requests_total{outcome=\"failed\"}").unwrap_or(0.0) as u64;
         let n = counted.max(ids.len() as u64);
         let mut text = format!("{} failed", count(n, "request"));
-        let last: Vec<String> = ids.iter().rev().take(5).map(u64::to_string).collect();
+        let last: Vec<String> = ids.iter().rev().take(5).map(|id| format!("request {id}")).collect();
         if !last.is_empty() {
             text += &format!("; the last: {}", last.join(", "));
         }
@@ -294,7 +333,7 @@ impl<'b> Case<'b> {
     }
 
     fn step_slow(&self) -> Option<Finding> {
-        let steps = self.snapshot.pointer("/frame/latency/steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let steps = self.list("/frame/latency/steps");
         let best = |shape: &Shape| {
             let same = |s: &&Value| s["streams"] == shape.streams && s["k"] == shape.k && s["source"] == shape.source;
             steps.iter().find(same)?["best_p50_us"].as_u64()
@@ -313,13 +352,16 @@ impl<'b> Case<'b> {
 
     fn step_stall(&self) -> Option<Finding> {
         let (n, shape, longest, usual) = self.trace.stalls()?;
-        let text = format!("{} took more than three times as long as usual: {} with {shape}, where {} is usual", count(n, "step"), time(longest), time(usual));
+        let longest = if n == 1 { time(longest) } else { format!("the longest {}", time(longest)) };
+        let text = format!("{} took more than three times as long as usual: {longest} with {shape}, where {} is usual", count(n, "step"), time(usual));
         finding("step_stall", Severity::Info, text)
     }
 
     fn drafts_wasted(&self) -> Option<Finding> {
         let sources = self.snapshot.pointer("/frame/decode/by_source")?.as_object()?;
-        let sum = |what: &str| sources.values().filter_map(|s| s[what].as_f64()).sum::<f64>();
+        // What a grammar was certain of is right every time, and says nothing about those who guess.
+        let guessed = || sources.iter().filter(|(from, _)| *from != "forced").map(|(_, s)| s);
+        let sum = |what: &str| guessed().filter_map(|s| s[what].as_f64()).sum::<f64>();
         let (drafted, pays) = (sum("drafted"), self.number("/frame/decode/pays_above")?);
         let acceptance = sum("accepted") / drafted;
         if drafted < 500.0 || acceptance > pays - 0.03 {
@@ -329,10 +371,14 @@ impl<'b> Case<'b> {
         finding("drafts_wasted", Severity::Warning, text)
     }
 
-    /// That the ring of a bundle does not go back to the start is no loss. This is about spans that a reader missed.
+    /// That the ring of a bundle does not go back to the start is no loss. This is about what a reader missed.
     fn spans_lost(&self) -> Option<Finding> {
-        let n = self.number("/frame/spans_lost").filter(|n| *n >= 1.0)?;
-        finding("spans_lost", Severity::Info, format!("{} came too fast for the live page: its figures leave them out", count(n as u64, "span")))
+        let some = |n: Option<f64>, what: &str, missed: &str| n.filter(|n| *n >= 1.0).map(|n| format!("{} {missed}", count(n as u64, what)));
+        let of_the_page = some(self.number("/frame/spans_lost"), "span", "came too fast for the live page: its figures leave them out");
+        let dropped = self.sample("sparkplug_telemetry_records_dropped_total");
+        let of_the_file = some(dropped, "finished request", "did not get into the trace file, or to a collector");
+        let text: Vec<String> = [of_the_page, of_the_file].into_iter().flatten().collect();
+        (!text.is_empty()).then(|| finding("spans_lost", Severity::Info, text.join("; ")))?
     }
 
     fn by_the_doctor(&self) -> Vec<Finding> {
@@ -399,8 +445,12 @@ pub(crate) struct Trace {
     last: u64,
     /// In the order of time.
     pub steps: Vec<Step>,
-    /// The longest time without a span while a request was open.
+    /// The longest time without a sign of the engine while a request was there, from [`SILENT`] on.
     silence: Option<u64>,
+    /// How many requests it has not taken yet, and when the first of them came.
+    waiting: (u64, u64),
+    /// The requests that failed.
+    failed: BTreeSet<u64>,
     damaged: bool,
 }
 
@@ -414,9 +464,11 @@ struct Slow {
 impl Trace {
     fn of(text: &[u8]) -> Trace {
         let mut t = Trace::default();
-        // What the engine did, from and to; and from when to when each request was there.
+        // What the engine did, from and to. And from when to when each request was there, and whether there is more
+        // of it than that it came.
         let mut work: Vec<(u64, u64)> = vec![];
-        let mut open: HashMap<u64, (u64, u64)> = HashMap::new();
+        let mut requests: HashMap<u64, (u64, u64, bool)> = HashMap::new();
+        let mut spans = 0;
         for line in text.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
             let v: Option<Value> = if line.len() <= MAX_LINE { serde_json::from_slice(line).ok() } else { None };
             let Some(v) = v else {
@@ -426,22 +478,31 @@ impl Trace {
             if let Some(epoch) = v["epoch_unix_us"].as_u64() {
                 t.epoch_unix_us = epoch;
             }
-            if v["type"] != "span" || work.len() == MAX_SPANS {
+            if v["type"] != "span" || spans == MAX_SPANS {
                 continue;
             }
+            spans += 1;
             let (Some(start), Some(us)) = (v["t_us"].as_u64(), v["dur_us"].as_u64()) else {
                 t.damaged = true;
                 continue;
             };
             let end = start.saturating_add(us);
             let kind = v["kind"].as_str().unwrap_or_default();
-            if let Some(id) = v["request"].as_u64().filter(|_| kind != "batch_step") {
-                let (from, to) = open.entry(id).or_insert((start, end));
-                (*from, *to) = (start.min(*from), end.max(*to));
+            // Whose trace a request belongs to is noted before the queue has taken it, or has not.
+            if let Some(id) = v["request"].as_u64().filter(|_| !matches!(kind, "batch_step" | "trace_parent")) {
+                let r = requests.entry(id).or_insert((start, end, false));
+                *r = (start.min(r.0), end.max(r.1), r.2 || kind != "submitted");
+                if kind == "finished" && v["finish"] == "failed" {
+                    t.failed.insert(id);
+                }
             }
-            // While a request waits, the engine need not work.
-            if kind != "queue_wait" {
-                work.push((start, end));
+            match kind {
+                // A span is written when its pass ends. In one of such a length the engine hung, and gave no sign until then.
+                "restore" | "prefill_chunk" | "first_token" | "decode_step" | "batch_step" => work.push((if us < STUCK { start } else { end }, end)),
+                // The engine writes it when it takes the request.
+                "queue_wait" => work.push((end, end)),
+                // Other threads write `submitted` and some of `finished`, also while the engine hangs.
+                _ => {}
             }
             if kind == "decode_step" {
                 t.steps.push(step(&v, start, us));
@@ -450,18 +511,28 @@ impl Trace {
         work.sort_unstable();
         t.first = work.first().map_or(0, |w| w.0);
         t.last = t.first;
-        let mut open: Vec<(u64, u64)> = open.into_values().collect();
-        open.sort_unstable();
-        let mut open = open.into_iter().peekable();
-        // How long the requests are there that had come before the silence.
-        let mut until = 0;
+        let mut requests: Vec<(u64, u64, bool)> = requests.into_values().collect();
+        requests.sort_unstable();
+        let waiting: Vec<u64> = requests.iter().filter(|r| !r.2).map(|r| r.0).collect();
+        t.waiting = (waiting.len() as u64, waiting.first().copied().unwrap_or(0));
+        // When some request was there, whichever.
+        let mut there: Vec<(u64, u64)> = vec![];
+        for (from, to, _) in requests {
+            match there.last_mut() {
+                Some(l) if from <= l.1 => l.1 = l.1.max(to),
+                _ => there.push((from, to)),
+            }
+        }
+        let mut there = there.into_iter().peekable();
         for (start, end) in work {
             if start > t.last.saturating_add(SILENT) {
-                while let Some((_, to)) = open.next_if(|(from, _)| *from <= t.last) {
-                    until = until.max(to);
-                }
-                if until >= start {
-                    t.silence = t.silence.max(Some(start - t.last));
+                while let Some(&(from, to)) = there.peek().filter(|p| p.0 < start) {
+                    let waited = to.min(start).saturating_sub(from.max(t.last));
+                    t.silence = t.silence.max(Some(waited).filter(|w| *w >= SILENT));
+                    if to > start {
+                        break;
+                    }
+                    there.next();
                 }
             }
             t.last = t.last.max(end);
@@ -479,11 +550,6 @@ impl Trace {
             same
         });
         t
-    }
-
-    /// The end of the last span as a time of day; `None` without spans.
-    fn last_unix_us(&self) -> Option<u64> {
-        (self.last > 0).then(|| self.epoch_unix_us.saturating_add(self.last))
     }
 
     /// From the first span to the last.
@@ -512,7 +578,7 @@ impl Trace {
                 let median = quantile(window.iter().map(|s| s.us), 0.5);
                 let r = median as f64 / lowest.unwrap_or(median).max(1) as f64;
                 if r > limit {
-                    lasted += window.iter().map(|s| s.us).sum::<u64>();
+                    lasted = window.iter().fold(lasted, |sum: u64, s| sum.saturating_add(s.us));
                     if r > ratio {
                         (now, ratio) = (median, r);
                     }
