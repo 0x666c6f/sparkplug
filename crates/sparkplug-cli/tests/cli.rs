@@ -6,7 +6,7 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::process::Stdio;
 
-use common::{bin, code, dense_fixture, fixture, http_get, http_post, run, s, stderr, stdout, Server};
+use common::{bin, code, dense_fixture, fixture, http_get, http_post, run, s, stderr, stdout, three_tap_artifact, Server};
 use serde_json::Value;
 use sparkplug_core::ids::RecipeId;
 use sparkplug_format::fixture;
@@ -405,6 +405,25 @@ fn run_speculates_by_default_and_emits_the_tokens_of_k0() {
     assert_eq!(default["token_ids"].as_array().unwrap().len(), 24);
     assert_eq!(default["token_ids"], exact["token_ids"]);
     assert_eq!(one["token_ids"], exact["token_ids"]);
+}
+
+/// A drafter trained behind a 3-tap fusion drafts worse without it and nothing in the output shows
+/// it, so opening such an artifact says so. The tokens are those of the plain drafter.
+#[test]
+fn a_three_tap_drafter_that_runs_without_its_fusion_is_announced() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let grafted = three_tap_artifact(dir.path());
+    let gen = |artifact: &std::path::Path| {
+        let o = run(&["run", s(artifact), "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "12", "--json"]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        (serde_json::from_slice::<Value>(&o.stdout).unwrap()["token_ids"].clone(), stderr(&o))
+    };
+    let ((plain_ids, plain_log), (ids, log)) = (gen(&f.artifact), gen(&grafted));
+    assert_eq!(ids, plain_ids);
+    assert_eq!(log.matches("3-tap").count(), 1, "said once: {log}");
+    assert!(log.contains("WARN") && log.contains("mtp.eagle3.fc_3tap"), "{log}");
+    assert!(!plain_log.contains("3-tap"), "{plain_log}");
 }
 
 #[test]
