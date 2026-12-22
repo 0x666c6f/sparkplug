@@ -1,0 +1,398 @@
+P2, patch 1 of 3. In a program of one window K14 verifies first; the drafter's attention then runs for the
+commit row only, beside draft 0's routed experts, where it ran for every row before K14.
+
+No bit changes, not even in a draft. Base: main 83323cb. Tests: x18 and x19 in tests/speculation.rs.
+
+diff --git a/crates/sparkplug-core/src/backend.rs b/crates/sparkplug-core/src/backend.rs
+index f671ade..685cb45 100644
+--- a/crates/sparkplug-core/src/backend.rs
++++ b/crates/sparkplug-core/src/backend.rs
+@@ -685,8 +685,9 @@ pub struct SpkDsaIndexArgs {
+     pub sel: Dev,
+     pub ctl: Dev,
+     pub slot: Dev,
+-    /// Position of row 0 (`from_ctl == 0`). M2: with `from_ctl != 0` it is an offset added to
+-    /// `ctl->position` (draft pass `j ≥ 1` runs at `position + j − 1`); the trunk passes 0.
++    /// Position of row 0 (`from_ctl == 0`). M2: with `from_ctl == 1` it is an offset added to
++    /// `ctl->position` (draft pass `j ≥ 1` runs at `position + j − 1`); the trunk passes 0. With
++    /// `from_ctl == 2` it is added to `ctl->prev_position`, where the window K14 has just verified starts.
+     pub start_position: u64,
+     pub ops: u32,
+     pub rows: u32,
+diff --git a/crates/sparkplug-core/src/reference/k11.rs b/crates/sparkplug-core/src/reference/k11.rs
+index db1c5ca..ce80320 100644
+--- a/crates/sparkplug-core/src/reference/k11.rs
++++ b/crates/sparkplug-core/src/reference/k11.rs
+@@ -55,7 +55,13 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
+     let kvb = kv_row_bytes(a.head_dim) as u64;
+     let ikb = index_key_bytes(a.idx_dim) as u64;
+     // From the control block, `start_position` is an offset (0 in the trunk; `j − 1` in draft pass j).
+-    let base = if a.from_ctl != 0 { read_ctl(m, a.ctl)?.position + a.start_position } else { a.start_position };
++    let base = a.start_position
++        + match a.from_ctl {
++            0 => 0,
++            1 => read_ctl(m, a.ctl)?.position,
++            2 => read_ctl(m, a.ctl)?.prev_position,
++            f => return invalid(format!("from_ctl {f}")),
++        };
+     let rows = selected_rows(m, a.rows, a.row_sel, a.ctl)?;
+     let qkv_w = qh * hd + 2 * hd;
+     if a.ops & SPK_DSA_APPEND != 0 {
+diff --git a/crates/sparkplug-cuda/include/sparkplug_cuda.h b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+index 1315831..96b60ff 100644
+--- a/crates/sparkplug-cuda/include/sparkplug_cuda.h
++++ b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+@@ -290,8 +290,8 @@ typedef struct SpkGdpPrefillArgs {
+ /* M2: SPK_DSA_PACKED_NORMS goes with SPK_DSA_APPEND. The two indexer norms are the rows of one
+  * [2, d_model + idx_dim] tensor (the weights q ‖ k, then the biases q ‖ k): q_norm points at it,
+  * k_norm at its element d_model, and each bias is d_model + idx_dim values after its weight.
+- * M2: with from_ctl != 0, start_position is an offset added to ctl->position (0 in the trunk,
+- * j − 1 in draft pass j). */
++ * M2: with from_ctl == 1, start_position is an offset added to ctl->position (0 in the trunk,
++ * j − 1 in draft pass j); with from_ctl == 2, to ctl->prev_position (the window K14 has verified). */
+ enum { SPK_DSA_APPEND = 1, SPK_DSA_TOPK = 2, SPK_DSA_PACKED_NORMS = 4 };
+ typedef struct SpkDsaIndexArgs {
+   const void* qkv;  const void* x;  const void* q_idx;
+diff --git a/crates/sparkplug-cuda/kernels/k11_dsa.cu b/crates/sparkplug-cuda/kernels/k11_dsa.cu
+index 8db14c6..50af249 100644
+--- a/crates/sparkplug-cuda/kernels/k11_dsa.cu
++++ b/crates/sparkplug-cuda/kernels/k11_dsa.cu
+@@ -103,9 +103,11 @@ struct DsaP {
+ constexpr uint32_t kOneEntry = 0xFFFFFFFFu;
+ 
+ /* The position of row 0 of entry e: absolute, or an offset from the step's position (0 in the
+- * trunk, j − 1 in the drafter's pass j). */
++ * trunk, j − 1 in the drafter's pass j) or, once K14 has moved that, from where the window began. */
+ __device__ __forceinline__ uint64_t dsa_base(const DsaP& p, uint32_t e) {
+-  return p.from_ctl ? row_at(p.ctl, p.ctl_stride, e)->position + p.start_position : p.start_position;
++  if (!p.from_ctl) return p.start_position;
++  const SpkStepCtl* ctl = row_at(p.ctl, p.ctl_stride, e);
++  return (p.from_ctl == 2u ? ctl->prev_position : ctl->position) + p.start_position;
+ }
+ 
+ /* K11 append, the indexer projection kw = wk_wp · x: grid (outputs / 8, rows of the group), one
+@@ -1155,6 +1157,7 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
+   SPK_REQUIRE(rt, a->rows > 0 && a->head_dim > 0 && a->idx_dim > 0 && a->idx_heads > 0, "K11: empty geometry");
+   const bool commit = a->row_sel == SPK_ROWS_COMMIT, batch = a->entry_rows != 0;
+   SPK_REQUIRE(rt, !(commit || a->from_ctl) || a->ctl, "K11: null ctl");
++  SPK_REQUIRE(rt, a->from_ctl <= 2u, "K11: from_ctl %u", a->from_ctl);
+   if (batch) {
+     SPK_REQUIRE(rt, !commit && a->rows % a->entry_rows == 0 && a->rows / a->entry_rows <= SPK_MAX_ENTRIES,
+                 "K11: %u rows are not up to %u whole entries of %u", a->rows, (uint32_t)SPK_MAX_ENTRIES, a->entry_rows);
+diff --git a/crates/sparkplug-cuda/src/shadow.rs b/crates/sparkplug-cuda/src/shadow.rs
+index 085d11d..1fd25b3 100644
+--- a/crates/sparkplug-cuda/src/shadow.rs
++++ b/crates/sparkplug-cuda/src/shadow.rs
+@@ -441,7 +441,12 @@ impl ShadowBackend {
+                 let sv = self.slot(a.slot)?;
+                 let (first, count) = self.rows(a.rows, a.row_sel, a.ctl)?;
+                 // From the control block, `start_position` is an offset (draft pass j: j − 1).
+-                let base = if a.from_ctl != 0 { self.ctl(a.ctl)?.position + a.start_position } else { a.start_position };
++                let base = a.start_position
++                    + match a.from_ctl {
++                        0 => 0,
++                        2 => self.ctl(a.ctl)?.prev_position,
++                        _ => self.ctl(a.ctl)?.position,
++                    };
+                 let l = a.kv_layer as usize;
+                 if a.ops & SPK_DSA_APPEND != 0 {
+                     // State is bit-exact; x_ln is scratch whose LayerNorm sums are trees on the
+diff --git a/crates/sparkplug-models/src/hybrid.rs b/crates/sparkplug-models/src/hybrid.rs
+index 89c0d54..ae1106f 100644
+--- a/crates/sparkplug-models/src/hybrid.rs
++++ b/crates/sparkplug-models/src/hybrid.rs
+@@ -870,7 +870,16 @@ enum Epi {
+ #[derive(Clone, Copy)]
+ enum Pass {
+     Prefill(PrefillRows),
+-    Step { entries: u32, window: u32 },
++    Step {
++        entries: u32,
++        window: u32,
++    },
++    /// The commit row of the one window of a step, once K14 has verified it: the kernels take row
++    /// `ctl->commit_row` of the window's buffers, whose rows start at `ctl->prev_position`. The row has
++    /// the bits it has among the others of its window (G-X1).
++    Commit {
++        window: u32,
++    },
+ }
+ 
+ impl Pass {
+@@ -878,14 +887,22 @@ impl Pass {
+         match self {
+             Pass::Prefill(p) => p.len,
+             Pass::Step { entries, window } => entries * window,
++            Pass::Commit { window } => window,
+         }
+     }
+     fn entries(self) -> u32 {
+         match self {
+-            Pass::Prefill(_) => 1,
++            Pass::Prefill(_) | Pass::Commit { .. } => 1,
+             Pass::Step { entries, .. } => entries,
+         }
+     }
++    /// Which of the rows a launch computes.
++    fn row_sel(self) -> u32 {
++        match self {
++            Pass::Commit { .. } => SPK_ROWS_COMMIT,
++            _ => SPK_ROWS_ALL,
++        }
++    }
+     /// `entry_rows` of the kernels that find a row's slot by its entry: 0 with one entry.
+     fn entry_rows(self) -> u32 {
+         match self {
+@@ -901,7 +918,7 @@ impl Pass {
+     fn ctl(self, c: &ControlAddrs) -> Dev {
+         match self {
+             Pass::Prefill(_) => 0,
+-            Pass::Step { .. } => c.ctl,
++            Pass::Step { .. } | Pass::Commit { .. } => c.ctl,
+         }
+     }
+     /// Where K11 finds the position of row 0.
+@@ -909,6 +926,7 @@ impl Pass {
+         match self {
+             Pass::Prefill(p) => KvAt::Absolute(p.start),
+             Pass::Step { .. } => KvAt::FromCtl(0),
++            Pass::Commit { .. } => KvAt::Verified,
+         }
+     }
+ }
+@@ -919,6 +937,8 @@ enum KvAt {
+     Absolute(Position),
+     /// `ctl->position` plus this offset.
+     FromCtl(u64),
++    /// `ctl->prev_position`: where the window K14 has just verified starts.
++    Verified,
+ }
+ 
+ impl KvAt {
+@@ -927,6 +947,7 @@ impl KvAt {
+         match self {
+             KvAt::Absolute(p) => (p, 0),
+             KvAt::FromCtl(o) => (o, 1),
++            KvAt::Verified => (0, 2),
+         }
+     }
+ }
+@@ -995,13 +1016,13 @@ impl BoundHybrid {
+             clamp: self.dims.clamp,
+             epilogue,
+             rows: pass.rows(),
+-            row_sel: SPK_ROWS_ALL,
++            row_sel: pass.row_sel(),
+             ksplit: 1,
+             reserved: 0,
+         };
+         let call = match pass {
+             Pass::Prefill(_) => KernelCall::LinearPrefill(&a),
+-            Pass::Step { .. } => KernelCall::LinearDecode(&a),
++            Pass::Step { .. } | Pass::Commit { .. } => KernelCall::LinearDecode(&a),
+         };
+         sink.launch(&call)?;
+         Ok(())
+@@ -1192,7 +1213,7 @@ impl BoundHybrid {
+                         };
+                         sink.launch(&KernelCall::GdpPrefill(&a))?;
+                     }
+-                    Pass::Step { .. } => {
++                    Pass::Step { .. } | Pass::Commit { .. } => {
+                         let a = SpkGdpDecodeArgs {
+                             u: b.gdp_u,
+                             x: b.xa,
+@@ -1256,7 +1277,7 @@ impl BoundHybrid {
+             kv_layer: w.kv_layer,
+             topk: dm.idx_topk,
+             from_ctl,
+-            row_sel: SPK_ROWS_ALL,
++            row_sel: pass.row_sel(),
+             q_heads: dm.attn_heads,
+             head_dim: dm.head_dim,
+             idx_heads: dm.idx_heads,
+@@ -1286,7 +1307,7 @@ impl BoundHybrid {
+             heads: dm.attn_heads,
+             head_dim: dm.head_dim,
+             topk: dm.idx_topk,
+-            row_sel: SPK_ROWS_ALL,
++            row_sel: pass.row_sel(),
+             parts: b.attn_parts,
+             parts_floats: b.attn_parts_floats,
+             entry_rows: pass.entry_rows(),
+@@ -1361,7 +1382,7 @@ impl BoundHybrid {
+         let call = match (m.w25, pass) {
+             (false, _) => KernelCall::Mxfp4Moe(&e),
+             (true, Pass::Prefill(_)) => KernelCall::W25Prefill(&e),
+-            (true, Pass::Step { .. }) => KernelCall::W25Decode(&e),
++            (true, Pass::Step { .. } | Pass::Commit { .. }) => KernelCall::W25Decode(&e),
+         };
+         sink.launch(&call)?;
+         Ok(())
+@@ -1487,7 +1508,7 @@ impl BoundHybrid {
+     /// The drafter's latent MoE for one row per entry, from the residual after attention `r1` and
+     /// the block's input `h`, into the block's output: the shared expert on the normed residual,
+     /// the routed experts on the normed input, `r1` added. `beside` is what computes `r1` (the
+-    /// attention of a pass j ≥ 1; nothing at j = 0), launched first.
++    /// pass's attention; nothing at j = 0 of several windows), launched first.
+     ///
+     /// With dual stream (ADR-013 §3) the routed experts need only `h`: they run on the side lane
+     /// from their input norm to the experts' output, beside `beside`, the FFN read and the shared
+@@ -1605,17 +1626,34 @@ impl BoundHybrid {
+         // Before verification moves the control blocks: row r of a window is at `position + r`, and
+         // pairs the trunk's readout of its row with the token sampled from it.
+         self.mtp_append(m, pass, KvAt::FromCtl(0), Ids::consecutive(b.sampled), b.fin, sink)?;
+-        if drafts > 0 {
++        // Only the commit row drafts. With one window its attention waits for K14 and runs for that
++        // row alone, beside its routed experts. K11 and K12 find the commit row of one window only:
++        // in a program of several, every row's attention runs first.
++        let commit = match pass {
++            Pass::Step { entries: 1, window } => Some(Pass::Commit { window }),
++            _ => None,
++        };
++        if drafts > 0 && commit.is_none() {
+             self.mtp_attend(m, pass, KvAt::FromCtl(0), sink)?;
+         }
+         self.sample_verify(sink, SPK_SV_VERIFY, pass, false)?;
+         if drafts > 0 {
+             let one = pass.single();
+             let (r1, h) = (self.mtp_rows(one, 0), self.mtp_rows(one, 1));
+-            self.commit_rows(sink, b.xb, pass, r1)?;
+             self.commit_rows(sink, b.upd, pass, h)?;
+             // Draft 0 of each entry, from its commit row.
+-            self.mtp_ffn(m, one, r1, h, &|_| Ok(()), sink)?;
++            let attention = |sink: &mut dyn Backend| -> Result<(), ArchError> {
++                if let Some(row) = commit {
++                    self.mtp_attend(m, row, row.at(), sink)?;
++                }
++                self.commit_rows(sink, b.xb, pass, r1)
++            };
++            if commit.is_some() {
++                self.mtp_ffn(m, one, r1, h, &attention, sink)?;
++            } else {
++                attention(sink)?;
++                self.mtp_ffn(m, one, r1, h, &|_| Ok(()), sink)?;
++            }
+             self.mtp_head(m, one, 0, sink)?;
+             self.mtp_more_drafts(m, one, drafts, sink)?;
+         }
+diff --git a/crates/sparkplug-models/tests/common/mod.rs b/crates/sparkplug-models/tests/common/mod.rs
+index c9fe494..b7e6c8c 100644
+--- a/crates/sparkplug-models/tests/common/mod.rs
++++ b/crates/sparkplug-models/tests/common/mod.rs
+@@ -1,7 +1,7 @@
+ //! A tiny-fixture engine rig for tests at seam S1: the real artifact, `MemStore`, the reference
+ //! backend and the host state pool, with the backend and pool shared so a test can observe them.
+ #![allow(dead_code)]
+-use std::collections::HashMap;
++use std::collections::{BTreeMap, HashMap};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use sparkplug_core::arch::WindowLimits;
+@@ -349,6 +349,42 @@ impl DraftScript {
+     }
+ }
+ 
++/// Drafts by slot, position and index.
++type Drafts = BTreeMap<(SlotId, Position, u64), TokenId>;
++
++/// What the drafter wrote, before any script: draft `j` of the step that left slot `slot` at
++/// `position`, by `(slot, position, j)`.
++#[derive(Clone, Default)]
++pub struct DraftLog(Arc<Mutex<Drafts>>);
++
++impl DraftLog {
++    /// Logs each draft, then runs `then`.
++    pub fn hook(&self, mut then: AfterLaunch) -> AfterLaunch {
++        let (log, mut ctl) = (self.0.clone(), 0);
++        Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| {
++            match call {
++                KernelCall::SampleVerify(a) => ctl = a.ctl,
++                KernelCall::HeadScreen(a) if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 => {
++                    let j = (a.argmax_out - ctl - SpkStepCtl::window_id_offset(1)) / 4;
++                    for e in 0..a.rows as u64 {
++                        let mut bytes = [0u8; SpkStepCtl::BYTES];
++                        backend.read(ctl + e * SpkStepCtl::BYTES as u64, &mut bytes).unwrap();
++                        let c = SpkStepCtl::from_bytes(&bytes);
++                        log.lock().unwrap().insert((c.slot_id, c.position, j), c.window_ids[1 + j as usize]);
++                    }
++                }
++                _ => {}
++            }
++            then(call, backend)
++        })
++    }
++
++    /// The drafts of one slot, by `(position, j)`.
++    pub fn of(&self, slot: SlotId) -> BTreeMap<(Position, u64), TokenId> {
++        self.0.lock().unwrap().iter().filter(|(at, _)| at.0 == slot).map(|(at, &draft)| ((at.1, at.2), draft)).collect()
++    }
++}
++
+ /// A rig that speculates at `k`, with its drafts scripted.
+ pub fn scripted_rig(k: u8, o: RigOptions) -> (Rig, DraftScript) {
+     let script = DraftScript::default();
+diff --git a/crates/sparkplug-models/tests/speculation.rs b/crates/sparkplug-models/tests/speculation.rs
+index abda17a..afaf899 100644
+--- a/crates/sparkplug-models/tests/speculation.rs
++++ b/crates/sparkplug-models/tests/speculation.rs
+@@ -596,8 +596,8 @@ fn x17_the_draft_head_screen_drafts_what_the_full_draft_head_drafts() {
+ /// experts (K06 or K08), `latent_up` (K03) — beside the mixer, the FFN read and the shared
+ /// expert, and joins before the K02 that adds the two outputs. The drafter forks once a draft: its side
+ /// lane runs the routed experts from their input norm — K02, K05, K03, K08 — beside the pass's
+-/// attention (none at draft 0), the FFN read and the shared expert's first matrix; `latent_up`
+-/// and the second matrix follow the join. Prefill never forks. On the reference, which runs the
++/// attention (which a step of several windows runs before K14 for draft 0), the FFN read and the
++/// shared expert's first matrix; `latent_up` and the second matrix follow the join. Prefill never forks. On the reference, which runs the
+ /// calls in issue order, the order emits K = 0's tokens at K = 0 and 2.
+ #[test]
+ fn x18_the_dual_stream_order_forks_the_routed_experts_and_keeps_the_tokens() {
+@@ -636,7 +636,7 @@ fn x18_the_dual_stream_order_forks_the_routed_experts_and_keeps_the_tokens() {
+                     // follow the join.
+                     drafter_forks += 1;
+                     assert_eq!(side, ["K02", "K05", "K03", "K08"], "the side lane of fork {forks}");
+-                    assert!(origin.ends_with(&["K02", "K03"]), "the origin lane of fork {forks}: {origin:?}");
++                    assert!(origin.contains(&"K12") && origin.ends_with(&["K02", "K03"]), "the origin lane of fork {forks}: {origin:?}");
+                     assert_eq!(log[end + 1..end + 3], [k03, k03], "latent_up and the shared expert's second matrix after the join");
+                 } else {
+                     assert_eq!(side, ["K05", "K03", expert, "K03"], "the side lane of fork {forks}");
+@@ -651,3 +651,39 @@ fn x18_the_dual_stream_order_forks_the_routed_experts_and_keeps_the_tokens() {
+         }
+     }
+ }
++
++/// X-19: a step of one window drafts what a step of several does. The first verifies the window and
++/// then runs the drafter's attention for the commit row alone; the second has K11 and K12 find
++/// a row by its entry, runs the attention of every row and verifies after it. A request gets the
++/// same drafts either way, whichever row its windows commit.
++#[test]
++fn x19_a_request_gets_the_same_drafts_alone_and_beside_another() {
++    let base = k0();
++    let prompts = [long_prompt(&base, 90), base.prompt("a completely different second request about foxes")];
++    let truths = prompts.clone().map(|p| emitted_tokens(&k0().run(fixed(&p, 28))));
++    let rig = |slots: u32, requests: &[usize], pause_on: Option<CallFilter>| {
++        let (drafts, script) = (DraftLog::default(), DraftScript::default());
++        for (slot, &i) in requests.iter().enumerate() {
++            script.set_slot(slot as u32, prompts[i].len(), &truths[i], MIXED);
++        }
++        (rig_with(RigOptions { slots, default_k: 2, after: Some(drafts.hook(script.hook())), pause_on, ..Default::default() }), drafts)
++    };
++    let on = Arc::new(AtomicBool::new(true));
++    let (both, beside) = rig(2, &[0, 1], Some(armed(&on, prefill_start())));
++    let ga = both.engine.submit(fixed(&prompts[0], 28)).unwrap();
++    both.gate.wait_paused();
++    let gb = both.engine.submit(fixed(&prompts[1], 28)).unwrap();
++    on.store(false, Ordering::SeqCst);
++    both.gate.release();
++    for (i, g) in [ga, gb].into_iter().enumerate() {
++        let ev = g.collect_blocking();
++        assert_eq!((emitted_tokens(&ev), timings(&ev).max_batch), (truths[i].clone(), 2));
++        let (one, alone) = rig(1, &[i], None);
++        let ev = one.run(fixed(&prompts[i], 28));
++        assert_eq!(emitted_tokens(&ev), truths[i]);
++        let sizes = token_events(&ev);
++        assert!((1..=3).all(|n| sizes.contains(&n)), "windows that commit each of their rows: {sizes:?}");
++        assert!(alone.of(0).len() > 20, "{:?}", alone.of(0));
++        assert_eq!(beside.of(i as u32), alone.of(0), "request {i}");
++    }
++}

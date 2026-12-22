@@ -1,0 +1,31 @@
+K08, MXFP4 experts over more than 8 rows (recipe `mxfp4`): no more blocks than an SM holds at once.
+
+launch_stage asks for 8 blocks an SM. At NB = 4 the device holds 4 of W1 (21,512 B of shared memory each) and 6 of W2
+(80 registers a thread), and the items are dealt out in advance: the last two blocks of W2 an SM do their share after the other six
+have left. launch_line_ep of the same file already asks the device for the number; this does the same, with 8 as the
+limit it was. NB = 1 (up to 8 rows, the drafter's K08) fits 8 and launches what it launched.
+
+The numbers are arithmetic from [MEASURED-COMPILE] registers and the launch's shared memory. Not run. If a block's time does not
+depend on its neighbours, W2 goes from two rounds to 4/3 of one, a third less; if the SM was saturated, nothing changes
+[ESTIMATE]. No bit of a result depends on the grid. The recipe `w25-int4-mxfp8` does not run this path in prefill.
+Measure the K08 baseline of P1 with this patch applied. Applies to main at 9237063.
+
+--- a/crates/sparkplug-cuda/kernels/k06_experts.cu
++++ b/crates/sparkplug-cuda/kernels/k06_experts.cu
+@@ -895,9 +895,14 @@
+   const uint32_t subs = STAGE == 1 ? (p.n + 63u) / 64u : p.n / 16u;
+   /* Most items a record can hold: one chunk per group plus one per CAP routes. */
+   const uint64_t worst = ((uint64_t)p.maxg + (uint64_t)p.rows * p.top_k / CAP) * subs;
+-  const uint32_t cap = (uint32_t)rt->sm_count * 8u;
+-  const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
+   const uint32_t smem = 4u * (256u + 4u * 32u * NB * 4u + CAP * 16u * TILES + 2u * (p.maxg + 1u));
++  /* Items are dealt out in advance (item += gridDim.x), so a block the device cannot hold with the others
++   * does its whole share after they have left, on an almost empty SM. At NB = 4 it holds four of W1 (shared
++   * memory) and six of W2 (registers), not eight. */
++  int per_sm = 0;
++  SPK_CUDA(rt, cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_expert<FMT, STAGE, NB>, 128, smem));
++  const uint32_t cap = (uint32_t)rt->sm_count * (per_sm < 1 ? 1u : per_sm < 8 ? (uint32_t)per_sm : 8u);
++  const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
+   /* Not a dependent launch, like the line stages below (the drafter's K08 runs here: a K = 2 step
+    * is 0.10 ms shorter for it). */
+   spk_launch_alone(rt, k_expert<FMT, STAGE, NB>, blocks, 128, smem, p);

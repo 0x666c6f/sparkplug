@@ -1,0 +1,26 @@
+# CPU tests of the prototypes beside this directory. They run the prototypes' own kernel source under
+# emu/cuda_emu.h: no GPU, no CUDA runtime. Not a member of the workspace; ../check.sh runs them.
+[package]
+name = "sparkplug-prototype-tests"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+sparkplug-core = { path = "../../../sparkplug-core" }
+
+[build-dependencies]
+cc = "1"
+
+[workspace]
+
+[profile.dev]
+opt-level = 2
+
+[profile.test]
+opt-level = 2

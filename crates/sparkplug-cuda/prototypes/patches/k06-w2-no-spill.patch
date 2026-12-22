@@ -1,0 +1,22 @@
+K06, W25 prefill: the scale-group loop of k_expert_gemm is not unrolled.
+
+W2 (two tiles a warp) keeps 48 accumulators in registers; with the loop unrolled ptxas 13.0 spills four of
+them inside the loop. One pragma, no operation and no order of sums changes, so no bit does.
+[MEASURED-COMPILE], sm_121a, CUDA 13.0:            before          after
+  k_expert_gemm<2, 2, 256, 1>  stack frame         48 B            16 B
+                               spill stores/loads  188 / 172 B     32 / 16 B
+                               LDL + STL in the tensor loop  36    0
+                               instructions an MMA 8.93            8.33
+  k_expert_gemm<1, 1, 256, 1>  unchanged
+Not run. Decide by G-P1 and G-P2 (docs/PTXAS_SPILL_AUDIT_SM121A.md §2). Applies to main at 9237063.
+
+--- a/crates/sparkplug-cuda/kernels/k06_experts.cu
++++ b/crates/sparkplug-cuda/kernels/k06_experts.cu
+@@ -451,6 +451,7 @@
+         if (sub * (kXgW * TPW) + lt >= tiles) continue;
+         const uint32_t* cs = buf + lt * (16u * X::Steps);
+         const uint16_t* ss = (const uint16_t*)(buf + X::Cs) + lt * (16u * X::Gw);
++#pragma unroll 1
+         for (uint32_t gl = 0; gl < kw / 64u; gl++) {
+           const float sl = f16_to_f32(ss[r_lo * X::Gw + gl]), sh = f16_to_f32(ss[(r_lo + 8u) * X::Gw + gl]);
+           uint32_t a[4][4];
