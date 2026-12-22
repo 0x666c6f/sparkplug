@@ -264,7 +264,7 @@ impl Tier {
     }
 
     /// Whether something the tier holds begins with the first `shared` tokens of `prompt`, as many as
-    /// [`Tier::find`] says it shares, and goes on after them.
+    /// [`Tier::find`] says it shares for a request that does not draft, and goes on after them.
     pub fn goes_on(&self, tree: &Tree, path: &[NodeId], prompt: &[TokenId], shared: Position) -> bool {
         let (strips, more) = (shared as usize / STRIP, shared as usize % STRIP);
         let node = if strips == 0 { ROOT } else { path[strips - 1] };

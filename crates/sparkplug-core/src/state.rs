@@ -705,14 +705,18 @@ impl HostStatePool {
                 }
             }
         }
+        let mut in_tier = (0, false);
         if let Some(tier) = &self.tier {
             (found.tier, found.tier_shared) = tier.find(&self.tree, &path, prompt, limit, drafts);
+            // Where the prompt parts from a history is a matter of its tokens, here as in the slots: for that,
+            // strips without the drafter's rows count as well.
+            let shared = if drafts { tier.find(&self.tree, &path, prompt, limit, false).1 } else { found.tier_shared };
+            in_tier = (shared, tier.goes_on(&self.tree, &path, prompt, shared));
         }
-        found.longest = found.shared.iter().copied().max().unwrap_or(0).max(found.tier_shared);
+        found.longest = found.shared.iter().copied().max().unwrap_or(0).max(in_tier.0);
         // A slot at work goes on with tokens it does not have yet.
         let goes_on = |(s, &shared): (&Slot, &Position)| shared == found.longest && (s.leased || s.history.len() as Position > shared);
-        found.parts = self.slots.iter().zip(&found.shared).any(goes_on)
-            || found.tier_shared == found.longest && self.tier.as_ref().is_some_and(|t| t.goes_on(&self.tree, &path, prompt, found.longest));
+        found.parts = self.slots.iter().zip(&found.shared).any(goes_on) || in_tier == (found.longest, true);
         found
     }
 
@@ -803,11 +807,12 @@ struct Lookup {
     shared: Vec<Position>,
     /// The best slot to resume from, if any can be.
     slot: Option<Match>,
-    /// The deepest restore point of the RAM tier, and the tokens it shares with what is there.
+    /// The deepest restore point of the RAM tier, and the tokens it shares with what is there: for a request
+    /// that drafts, with the drafter's rows.
     tier: Option<Hit>,
     tier_shared: Position,
-    /// The most it shares with any of them, and whether one that shares as much goes on after that,
-    /// where the prompt goes its own way.
+    /// The most it shares with any of them, whatever rows they have, and whether one that shares as much
+    /// goes on after that, where the prompt goes its own way.
     longest: Position,
     parts: bool,
 }
@@ -1772,6 +1777,34 @@ mod tests {
         // Another one begins like it.
         assert_eq!((s.turn(&cat(&[&a, &seq(7, 40)]), &seq(8, 5)).restored, s.branch_checkpoints(0)), (448, vec![448]));
         assert_eq!(s.p.stats().tier.restores, 3);
+    }
+
+    /// Where a prompt parts from a history is a matter of its tokens, whatever rows the RAM tier has of them.
+    /// One that drafts computes again what has none of the drafter's, and leaves its branch checkpoint where any
+    /// other prompt would.
+    #[test]
+    fn a_prompt_that_drafts_parts_from_a_history_without_the_drafters_rows() {
+        let mut s = Sim::new(1, 64, 8).ram_tier(1 << 20);
+        // Where a request resumes, and its branch checkpoints. Another conversation takes the slot after it.
+        let mut turn = |drafts: bool, prompt: &[u32], answer: u32| {
+            s.drafts = drafts;
+            let ran = (s.turn(prompt, &seq(answer, 100)).restored, s.branch_checkpoints(0));
+            s.turn(&seq(3, 300), &seq(4, 5));
+            ran
+        };
+        // Nothing to resume from for the second one, and the third one that begins alike has what it left.
+        let a = seq(1, 500);
+        let begins_like_it = |id: u32| cat(&[&a[..400], &seq(id, 300)]);
+        assert_eq!(turn(false, &a, 2), (0, vec![]));
+        assert_eq!(turn(true, &begins_like_it(5), 6), (0, vec![384]));
+        assert_eq!(turn(true, &begins_like_it(7), 8), (384, vec![384]));
+        // The end of the drafter's rows is no such place: this conversation goes on, with drafts, without and with.
+        let first = seq(10, 200);
+        let second = cat(&[&first, &seq(11, 100), &seq(12, 100)]);
+        let third = cat(&[&second, &seq(13, 100), &seq(14, 50)]);
+        assert_eq!(turn(true, &first, 11), (0, vec![]));
+        assert_eq!(turn(false, &second, 13), (256, vec![]));
+        assert_eq!(turn(true, &third, 15), (256, vec![]));
     }
 
     /// E-9 (eviction order): tails go only with their slot — the tail of an active request evicts
