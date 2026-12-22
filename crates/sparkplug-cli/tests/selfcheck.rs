@@ -263,8 +263,9 @@ fn a_restart_costs_no_conversation() {
     });
     until("both are being answered", || page(&srv, "sparkplug_active_requests") == 2.0);
     let answers = ["Cyd", "Dee"].map(|who| chat(&srv, &text(who)).0);
-    let before = (page(&srv, "sparkplug_ssd_prefix_cache_unsaved_slots"), page(&srv, "sparkplug_ssd_prefix_cache_txns_committed_total"));
-    assert_eq!(before, (2.0, 0.0), "the test proves nothing");
+    // An answer that the server ends is there before the engine has given up its slot.
+    until("two wait to be saved", || page(&srv, "sparkplug_ssd_prefix_cache_unsaved_slots") == 2.0);
+    assert_eq!(page(&srv, "sparkplug_ssd_prefix_cache_txns_committed_total"), 0.0, "the test proves nothing");
     srv.signal(SIGTERM);
     for stream in streams {
         let raw = stream.join().unwrap();

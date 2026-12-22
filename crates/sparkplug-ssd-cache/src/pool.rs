@@ -291,7 +291,8 @@ pub struct SsdPoolStats {
     pub restored_tokens: u64,
     /// Restore points that were found and could not be used: the request computed its prefix.
     pub failed_restores: u64,
-    /// Slots with restore points that are not on the SSD: what a crash would lose now.
+    /// Slots with restore points that are not on the SSD, once their request has ended: what a crash would
+    /// lose now, besides the running requests.
     pub unsaved_slots: u64,
     /// Spills given up because a request needed the slot, or evicted it, before the last byte was
     /// copied.
@@ -348,7 +349,7 @@ impl SsdPoolStats {
             ("segments", "Log segments of the SSD prefix cache.", segments),
             ("manifest_bytes", "Bytes of the manifest of the SSD prefix cache.", manifest_bytes),
             ("manifest_generation", "Number of the manifest in use; each rewrite raises it by one.", manifest_generation),
-            ("unsaved_slots", "Slots with restore points that are not on the SSD: what a crash would lose now.", unsaved_slots),
+            ("unsaved_slots", "Slots of ended requests that are not on the SSD: what a crash would lose now, besides the running requests.", unsaved_slots),
             ("write_rate_limit_bytes", "Bytes a second that saving may write; 0 for no limit, as during a shutdown.", write_rate),
             ("writes_disabled", "1 once a write or flush has failed: nothing more is written until a restart.", writes_disabled as u64),
         ];

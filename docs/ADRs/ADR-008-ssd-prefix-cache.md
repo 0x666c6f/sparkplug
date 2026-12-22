@@ -313,9 +313,9 @@ has no active request and an empty queue.
   (`SsdMonitor::has_work` says when nothing is left), has it checked once more, and shuts it down then. The
   check comes last because its prompts take slots, and what they evict has to be on the drive by then. A drive
   that nobody else uses needs up to 1.3 s `[ESTIMATE: 8 bench conversations of 91.9 MB at 0.58 to 3.2 GB/s]`. Beside
-  several builds a stop took 9.3 s for 20 small restore points, 7.2 s of it in their 41 flushes `[MEASURED-CPU:
-  strace, Spark A, 2026-12-22]`. What does not fit into the time is computed again, and the log says how many slots
-  that is.
+  several builds a stop took 9 to 18 s for 20 small restore points, 7 to 14 s of it in their 41 flushes
+  `[MEASURED-CPU: strace, three stops, Spark A, 2026-12-22]`. What does not fit into the time is computed again, and
+  the log says how many slots that is.
 - **After a device error nothing more is written.** A slot may then hold anything, and an entry on the
   drive would outlive the doubt.
 - **A device can also compute wrong things and report no error**, and then what was saved is wrong with intact
@@ -375,7 +375,7 @@ each as `sparkplug_ssd_prefix_cache_…`:
 | `txns_committed_total`, `txns_aborted_total`, `txns_refused_total`, `duplicate_records_total` | counter | transactions, and records the SSD had already |
 | `evicted_checkpoints_total`, `evicted_strips_total`, `evicted_bytes_total`, `stale_namespaces_removed_total` | counter | what went to make room |
 | `corrupt_records_total`, `write_errors_total`, `manifest_rewrites_total` | counter | |
-| `unsaved_slots` | gauge | slots with restore points that are not on the SSD: what a crash would lose now |
+| `unsaved_slots` | gauge | slots with restore points that are not on the SSD, once their request has ended: what a crash would lose now, besides the running requests (`sparkplug_active_requests`) |
 | `write_rate_limit_bytes` | gauge | bytes a second that saving may write now; 0 for no limit, as during a shutdown |
 | `writes_disabled` | gauge | 1 once a write or a flush has failed; the alert `SparkplugSsdCacheNotSaving` watches it |
 | `budget_bytes`, `live_bytes`, `live_strips`, `live_checkpoints`, `dead_bytes`, `foreign_bytes`, `segments`, `manifest_bytes`, `manifest_generation` | gauge | what is on the drive |

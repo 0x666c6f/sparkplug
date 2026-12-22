@@ -166,6 +166,7 @@ fn label(v: &str) -> String {
 /// The whole exposition.
 pub(crate) fn render(s: &AppState) -> String {
     let (e, cfg, m) = (s.engine(), s.config(), s.metrics());
+    // Before the engine's own series: a page without active requests has in those what each of them left.
     let st = e.stats();
     let info = e.info();
     let mut p = Page(String::with_capacity(16 << 10));

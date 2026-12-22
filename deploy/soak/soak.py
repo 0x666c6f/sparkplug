@@ -533,7 +533,8 @@ def mib(size):
 def full_disk(o, result, server, disk):
     """The disk takes no more bytes when conversations are to be saved. They are answered all the same."""
     cache = lambda series: value(server.metrics(), f"ssd_prefix_cache_{series}")  # noqa: E731
-    saved = becomes(lambda: cache("unsaved_slots") == 0, SAVED)
+    # A slot waits to be saved once its request has ended, which can be after the answer.
+    saved = becomes(lambda: value(server.metrics(), "active_requests") == 0 and cache("unsaved_slots") == 0, SAVED)
     if o.cache_has_room:
         detail = f"{cache('unsaved_slots'):.0f} slots unsaved, {cache('live_checkpoints'):.0f} restore points on the drive"
         result.check("the server saves when it is idle", saved and cache("live_checkpoints") > 0, detail)

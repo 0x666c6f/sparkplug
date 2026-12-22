@@ -214,8 +214,9 @@ collector.
 **What a crash costs.** The engine saves conversations while it has nothing else to do, 20 ms after the last request
 at the earliest. A server that always has a request saves nothing until it is told to stop: then it saves what is in
 the slots, and what the slots have lost to other conversations by then is gone. `/metrics` says how many slots wait
-(`sparkplug_ssd_prefix_cache_unsaved_slots`). No answer depends on it. A conversation that is not there is read from
-its beginning, which takes as long as the first time.
+(`sparkplug_ssd_prefix_cache_unsaved_slots`). A slot counts once its request has ended, which can be a moment after the
+answer: everything is on the drive when `sparkplug_active_requests` is 0 as well. No answer depends on it. A conversation
+that is not there is read from its beginning, which takes as long as the first time.
 
 **What `try-as-user-unit` found**, with systemd 255 on a DGX Spark that was busy with other work, a tiny model on the
 reference backend and a debug build `[MEASURED-CPU]`. The times are those of the unit's rules; a real model adds its own.

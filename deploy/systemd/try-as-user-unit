@@ -264,7 +264,9 @@ def killed(o, unit):
     assert unit.start(), unit.said
     text = "The harbour master kept two books, and the captains told him what was seldom the same. " * 8
     before = unit.chat(text, 16)
-    wait("the conversation is on the SSD", 30, lambda: unit.metric("sparkplug_ssd_prefix_cache_unsaved_slots") == 0)
+    # In this order: a slot waits to be saved once its request has ended, which can be after the answer.
+    waiting = ("sparkplug_active_requests", "sparkplug_ssd_prefix_cache_unsaved_slots")
+    wait("the conversation is on the SSD", 30, lambda: all(unit.metric(series) == 0 for series in waiting))
     os.kill(int(unit.show()["MainPID"]), signal.SIGKILL)
     wait("it is back", 60, lambda: unit.ends() and unit.state() == "active" and unit.ready())
     assert unit.ends() == ["killed KILL"], unit.ends()
