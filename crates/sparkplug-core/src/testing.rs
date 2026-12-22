@@ -479,8 +479,8 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     fn checkpoint_staging(&self) -> Dev {
         self.inner.lock().unwrap().checkpoint_staging()
     }
-    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
-        self.inner.lock().unwrap().absorb_checkpoints(lease, positions, sink)
+    fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+        self.inner.lock().unwrap().absorb_checkpoints_at(lease, record, positions, sink)
     }
     fn release(&mut self, lease: SlotLease, outcome: Outcome) {
         self.inner.lock().unwrap().release(lease, outcome)

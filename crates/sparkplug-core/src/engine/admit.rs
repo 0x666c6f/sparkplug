@@ -12,12 +12,12 @@ use super::prefix::{meeting_point, Offer, WORTH_WAITING};
 use super::step::{Active, Phase, Runner, Stop, Trace, ROOM};
 use super::window::Drafting;
 use super::*;
-use crate::arch::PrefillRows;
+use crate::arch::{PrefillPass, PrefillRows, PrefillSegment};
 use crate::backend::{SpkSlotView, SpkStepCtl};
 use crate::engine::fifo::Queued;
 use crate::ids::{Position, TokenId};
 use crate::sampler::{GraphSampler, HostSampler, Sampler};
-use crate::state::{CachePolicy, CheckpointKind};
+use crate::state::{CachePolicy, CheckpointKind, MAX_PASS_CHECKPOINTS};
 use crate::telemetry::{CacheOutcome, ChunkRecord, LiveCounters, SpanKind};
 
 /// A request admitted before another, whose prompt begins as the other's does.
@@ -234,9 +234,8 @@ impl Runner {
         Ok(())
     }
 
-    /// The prefill passes of a round: one, for the request whose turn it is, or a few that take no
-    /// longer. While anything decodes they are short ones (`interleaved_prefill_rows`), because every
-    /// stream waits for them. Returns whether there was a prompt to read.
+    /// One pass per round. Every stream waits for the entire pass, so all segments
+    /// share the shorter interleaved budget while anything decodes.
     pub(super) fn read_prompts(&mut self, sh: &Shared, active: &mut [Active]) -> Result<bool, EngineError> {
         // For each request, the prompt length its rows are needed for first, and where the next one that
         // waits for it wants its passes to end. Whoever waits comes after the one it waits for, and
@@ -251,44 +250,88 @@ impl Runner {
         }
         let share = active.iter().any(|a| a.phase == Phase::Decode).then_some(self.cfg.max_prefill_rows.min(self.cfg.interleaved_prefill_rows));
         let reading = active.iter().enumerate().filter(|(_, a)| a.phase == Phase::Prefill);
-        let reading = reading.map(|(i, a)| Reading { id: (a.q.id, stop[i]), left: a.prefill_left(), first: need[i] - a.read, awaited: stop[i].is_some() });
-        let turns = self.turns.next(reading, share);
-        let max_rows = share.unwrap_or(self.cfg.max_prefill_rows);
-        for &(id, stop) in &turns {
-            let i = active.iter().position(|a| a.q.id == id).expect("a prompt that is read is active");
-            self.prefill_unit(sh, &mut active[i], max_rows, stop)?;
+        let reading = reading.map(|(i, a)| Reading { id: i, left: a.prefill_left(), first: need[i] - a.read });
+        let mut remaining = share.unwrap_or(self.cfg.max_prefill_rows);
+        let mut records = MAX_PASS_CHECKPOINTS;
+        let mut indices = SmallVec::<[usize; 16]>::new();
+        let mut prompts = SmallVec::<[PrefillRows; 16]>::new();
+        for i in self.turns.next(reading) {
+            let a = &active[i];
+            let lease = a.lease.as_ref().expect("a request that reads has a slot");
+            let start = a.read;
+            let last = stop[i].unwrap_or(a.q.req.prompt.len() as Position - 1);
+            let len = pass_rows(start, last, remaining, |s, max| self.pool.prefill_pass_rows(lease, s, max));
+            let checkpoints = self.pool.wanted_checkpoints(lease, start, len);
+            // The pool sizes a segment for an empty staging buffer. Defer it if earlier
+            // segments used the records it needs, without discarding any checkpoints.
+            let Some(left) = records.checked_sub(checkpoints.count() as usize) else { continue };
+            records = left;
+            let ring_out = (a.base + 1) % self.ring_entries;
+            prompts.push(PrefillRows { start, len, checkpoints, ring_in: a.base, ring_out, mtp: a.speculates });
+            indices.push(i);
+            remaining -= len;
+            if remaining == 0 || !self.bound.packs_prefill() {
+                break;
+            }
         }
-        Ok(!turns.is_empty())
+        if prompts.is_empty() {
+            return Ok(false);
+        }
+        let pass = PrefillPass::new(&prompts)?;
+        self.place(indices.iter().map(|&i| &active[i]), false)?;
+        let t = Instant::now();
+        self.stage_prefill(pass, &indices, active)?;
+        self.bound.emit_prefill_pass(pass, self.backend.as_mut())?;
+        self.backend.sync()?;
+        sh.stat(|s| s.prefill_passes += 1);
+        for (&i, segment) in indices.iter().zip(pass.segments()) {
+            self.commit_segment(sh, &mut active[i], segment, stop[i], t)?;
+        }
+        Ok(true)
     }
 
-    /// One eager prefill pass of at most `max_rows`, which ends at `stop` if it gets there; after the
-    /// last one the request decodes ([`Self::prefilled`]).
-    fn prefill_unit(&mut self, sh: &Shared, a: &mut Active, max_rows: u32, stop: Option<Position>) -> Result<(), EngineError> {
-        self.place(std::iter::once(&*a), false)?;
-        let (i, start, last) = (a.tr.chunks.len(), a.read, a.q.req.prompt.len() as Position - 1);
-        let lease = a.lease.as_mut().expect("a request that reads has a slot");
-        // The pool bounds the checkpoints per pass.
-        let len = pass_rows(start, stop.unwrap_or(last), max_rows, |start, max| self.pool.prefill_pass_rows(lease, start, max));
-        let t = Instant::now();
-        // With the drafter, each row pairs with the token after it: one id more.
-        let end = start as usize + len as usize;
-        let ids_end = if a.speculates { end + 1 } else { end };
-        let ids: Vec<u8> = a.q.req.prompt[start as usize..ids_end].iter().flat_map(|t| t.to_le_bytes()).collect();
+    /// Pack input rows in the same order as the slot records placed for the pass.
+    fn stage_prefill(&mut self, pass: PrefillPass<'_>, indices: &[usize], active: &[Active]) -> Result<(), EngineError> {
+        let prompts = pass.prompts();
+        let mtp = prompts.iter().any(|p| p.mtp);
+        let mut ids = Vec::with_capacity(pass.rows() as usize * if mtp { 8 } else { 4 });
+        let mut bitmaps = Vec::with_capacity(prompts.len() * 16);
+        let tokens = |i: usize, p: &PrefillRows, shift: usize| {
+            let start = p.start as usize + shift;
+            active[i].q.req.prompt[start..start + p.len as usize].iter().flat_map(|t| t.to_le_bytes())
+        };
+        for (&i, p) in indices.iter().zip(prompts) {
+            ids.extend(tokens(i, p, 0));
+            bitmaps.extend(p.checkpoints.0.to_le_bytes());
+        }
+        if mtp {
+            // A packed successor array must never pair a tail with the next slot's first id.
+            if let [p] = prompts {
+                ids.extend(active[indices[0]].q.req.prompt[p.start as usize + p.len as usize].to_le_bytes());
+            } else {
+                for (&i, p) in indices.iter().zip(prompts) {
+                    ids.extend(tokens(i, p, 1));
+                }
+            }
+        }
         self.backend.write(self.control.ids, &ids)?;
-        let bitmap = self.pool.wanted_checkpoints(lease, start, len);
-        self.backend.write(self.control.checkpoint_bitmap, &bitmap.0.to_le_bytes())?;
-        let ring_out = (a.base + 1) % self.ring_entries;
-        let rows = PrefillRows { start, len, checkpoints: bitmap, ring_in: a.base, ring_out, mtp: a.speculates };
-        self.bound.emit_prefill(rows, self.backend.as_mut())?;
-        self.backend.sync()?;
-        self.pool.absorb_checkpoints(lease, &bitmap.positions(start), self.backend.as_mut())?;
+        self.backend.write(self.control.checkpoint_bitmap, &bitmaps)?;
+        Ok(())
+    }
+
+    fn commit_segment(&mut self, sh: &Shared, a: &mut Active, segment: PrefillSegment, stop: Option<Position>, t: Instant) -> Result<(), EngineError> {
+        let PrefillRows { start, len, checkpoints, ring_out, .. } = segment.prompt;
+        let end = start as usize + len as usize;
+        let last = a.q.req.prompt.len() as Position - 1;
+        let i = a.tr.chunks.len();
+        let lease = a.lease.as_mut().unwrap();
+        self.pool.absorb_checkpoints_at(lease, segment.record, &checkpoints.positions(start), self.backend.as_mut())?;
         self.pool.commit(lease, &a.q.req.prompt[start as usize..end], end as Position);
         self.next_token[a.slot as usize] = Some(a.q.req.prompt[end]);
         if stop == Some(end as Position) && end as Position != last {
             // Others start here, now and later: more than the tail checkpoint a pass leaves.
             self.pool.store_checkpoint(lease, end as Position, CheckpointKind::Turn, ring_out as u8, self.backend.as_mut())?;
         }
-        sh.stat(|s| s.prefill_passes += 1);
         a.base = ring_out;
         a.read = end as Position;
         let dur = t.elapsed();

@@ -733,13 +733,23 @@ impl BoundDense {
         if let Some(m) = &self.dims.block {
             return self.muse_trunk(m, pass, drafter, sink);
         }
+        self.plain_trunk(pass, std::iter::once((pass, self.control.slot, 0)), sink)
+    }
+
+    /// The projections share all rows. K15 and K16 see only one slot and its own
+    /// absolute position range, even when that range starts in a restored prefix.
+    fn plain_trunk(&self, pass: Pass, segments: impl Iterator<Item = (Pass, Dev, u32)> + Clone, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, rows) = (&self.bufs, pass.rows());
         self.embed(sink, pass, 0, b.x)?;
         for w in &self.layers {
             self.norm(sink, rows, b.x, w.attn_norm, b.xn)?;
             self.linear(sink, pass, w.qkv, b.xn, b.qkv, Epi::None)?;
-            sink.launch_dense(&DenseCall::GqaKv(&self.kv_args(pass, w.kv)))?;
-            sink.launch_dense(&DenseCall::GqaAttend(&self.attend_args(pass, w.kv)))?;
+            for (local, slot, first) in segments.clone() {
+                let qkv = b.qkv + bf16_rows(first, self.dims.qkv_rows());
+                let out = b.attn + bf16_rows(first, self.dims.q_heads * self.dims.head_dim);
+                sink.launch_dense(&DenseCall::GqaKv(&SpkGqaKvArgs { slot, qkv, ..self.kv_args(local, w.kv) }))?;
+                sink.launch_dense(&DenseCall::GqaAttend(&SpkGqaAttendArgs { slot, qkv, out, ..self.attend_args(local, w.kv) }))?;
+            }
             self.linear(sink, pass, w.o_proj, b.attn, b.x, Epi::Add(b.x))?;
             self.norm(sink, rows, b.x, w.ffn_norm, b.xn)?;
             self.linear(sink, pass, w.w1, b.xn, b.gate, Epi::None)?;
@@ -813,6 +823,22 @@ impl BoundDense {
 }
 
 impl BoundArch for BoundDense {
+    fn packs_prefill(&self) -> bool {
+        self.dims.block.is_none() && self.dflash.is_none() && self.dims.kv_ring == 0
+    }
+
+    fn emit_prefill_pass(&self, prefill: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        if let &[rows] = prefill.prompts() {
+            return self.emit_prefill(rows, sink);
+        }
+        if !self.packs_prefill() || prefill.prompts().iter().any(|p| p.mtp) {
+            return Err(ArchError::Unsupported("packed prefill requires plain dense GQA".into()));
+        }
+        let pass = Pass::Prefill(PrefillRows { len: prefill.rows(), ..prefill.prompts()[0] });
+        let segments = prefill.segments().map(|s| (Pass::Prefill(s.prompt), s.slot(&self.control), s.first));
+        self.plain_trunk(pass, segments, sink)
+    }
+
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError> {
         if rows.len == 0 {
             return Err(ArchError::Unsupported("empty prefill pass".into()));
