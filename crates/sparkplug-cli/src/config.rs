@@ -873,7 +873,8 @@ mod tests {
     }
 
     /// Every flag of every command can be written in the file: a value its own default shows to be
-    /// one, or `true`. The list is clap's, so a new flag is covered the day it is added.
+    /// one, or `true`. The list is clap's, so a new flag is covered the day it is added. One that shows
+    /// no value and refuses the `1` given for want of a better is found, and was asked.
     #[test]
     fn every_flag_has_a_key() {
         let root = Cli::command();
@@ -891,9 +892,13 @@ mod tests {
                 };
                 let source = format!("[{}]\n{} = {value}\n", command.get_name(), key_of(arg));
                 let entry = toml::parse(&source).unwrap().remove(0);
-                let setting = Setting::new(&root, entry).unwrap_or_else(|e| panic!("{source}: {e:?}"));
-                assert_eq!((setting.arg.get_id(), setting.flags.len()), (arg.get_id(), 1), "{source}");
-                checked += 1;
+                match Setting::new(&root, entry) {
+                    Ok(setting) => {
+                        assert_eq!((setting.arg.get_id(), setting.flags.len()), (arg.get_id(), 1), "{source}");
+                        checked += 1;
+                    }
+                    Err((_, says)) => assert!(value == "\"1\"" && says.contains("is not a value it takes"), "{source}: {says}"),
+                }
             }
         }
         assert!(checked > 100, "{checked} flags");
