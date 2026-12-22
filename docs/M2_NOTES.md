@@ -859,3 +859,29 @@ The first explanation was another one: that 24 warps fill the registers of an SM
 experts' lane fits beside them. It was wrong. The build for 16 warps uses 118 to 122 registers a thread and
 fills an SM just as well. Held to 80 registers, 16 warps are as slow as 24 alone. At c4 (8 rows) 16 warps
 gained nothing (243.1 against 247.1), so up to eight rows it stays at 24.
+
+**The head screen has fewer warps a block** (`k_head_screen_rows`, K13). The shapes for up to 8, 12 and 24 rows
+spilled registers. Blocks of 12 warps, 8 at 24 rows, do not. A call alone went from 1,514 to 1,462 µs at 8
+rows, from 1,815 to 1,721 at 12 and from 3,615 to 3,264 at 24. The shape for 16 rows, that of c8, was
+already the best of those tried. In the server 0.05 to 0.35 ms of a step is within the noise.
+
+**Where a c8 step goes now** (nsys, the build of this section, 30 steps of eight slots at K = 1, host load 19). The
+step takes 37.7 ms, 41.4 before this section. Each kernel is given the time for which it holds its lane, so
+the lanes add up to more than the step:
+
+| Kernel | Launches / step | ms / step |
+|---|---:|---:|
+| `k_expert_batch_w1`, `_w2` (K06) | 56 | 20.40 |
+| `k_linear_u4_batch` (K03, INT4) | 126 | 15.61 |
+| `k_linear_fp16_batch` (K03) | 87 | 3.61 |
+| `k_gdp_step` (K09) | 32 | 3.57 |
+| `k_smqa_tc`, `k_smqa_merge` (K12) | 18 | 3.71 |
+| `k_head_screen_rows` (K13) | 1 | 1.76 |
+| K05 | 85 | 2.15 |
+| `k_dsa_scan`, `k_dsa_select` (K11) | 18 | 1.57 |
+| `k_linear_parts` | 164 | 0.99 |
+| `k_expert_line` (the drafter's) | 2 | 0.95 |
+
+Such a step reads 6.25 GB of weights and moves 0.70 GB of state and keys, 29.9 ms at 233 GB/s `[ESTIMATE]`. So
+about 8 ms are lost, and in no one place: about 1.2 in the in-projections, 0.8 in W2 of the experts, 0.7 in the
+head's screen, and the rest in the many small kernels.

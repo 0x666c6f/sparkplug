@@ -814,6 +814,20 @@ entries, and counts and flags go to each entry's own control block. The draft he
 `cand_count` each. At 16 rows the main head's screen is no longer
 bound by the stream of codes but by its FP32 sums: 2.0 ms against 1.2–1.3 ms for one to three rows (nsys).
 
+Its blocks are as many warps as an SM's registers hold without a spill, each on eight tiles (T = 2). The
+earlier shapes for 8, 12 and 24 rows spilled. A call alone, medians of three (`time_the_screen_of_a_step`):
+
+| Rows | Before | Now |
+|---:|---|---|
+| 5 … 8 | 32 warps, T = 1: 1,514 µs | 12 warps, T = 2: 1,462 µs |
+| 9 … 12 | 16 warps: 1,815 µs | 12 warps: 1,721 µs |
+| 13 … 16 | 12 warps: 2,196 µs | the same |
+| 17 … 24 | 12 warps: 3,615 µs | 8 warps: 3,264 µs |
+
+The FP32 units are the bound, and their rate depends on what they multiply. A kernel of nothing but fused
+multiply-adds with one operand in shared memory made 11.1 · 10^12 a second on zeros and 8.2 · 10^12 on
+ordinary numbers, 7.4 · 10^12 with the 2-bit table lookup. Time such kernels on real activations.
+
 ### K14 `sample_verify`
 
 **`sample_rows`** — one token per row of the window, from the candidates (screen mode) or by argmax

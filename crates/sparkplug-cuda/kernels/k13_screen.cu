@@ -36,7 +36,8 @@
  *   k_head_screen_rows<RB, T, W>  <<<48, 32·W>>>  up to RB rows, the same sums in the same order.
  *                     What bounds it is no longer the stream of codes but the FP32 units and the
  *                     loads of x from shared memory; a load of four rows' x serves the 2·T head
- *                     rows of a thread, so T = 2 halves those.
+ *                     rows of a thread, so T = 2 halves those. W is what an SM's registers hold
+ *                     without a spill: 12 warps, 8 at 24 rows.
  *   k_head_collect    <<<(16, rows), 1024>>>  best = the largest block maximum; lo = min(best −
  *                     margin, the min_rank-th largest block maximum). min_rank blocks reach that
  *                     maximum, so the min_rank best rows are >= lo, as is every row within the
@@ -713,13 +714,13 @@ SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a) {
       default: SPK_TRY(launch_head_screen<4>(rt, sp, blocks)); break;
     }
   } else if (rows <= 8u) {
-    SPK_TRY((launch_head_screen_rows<8, 1, 32>(rt, sp, parts)));
+    SPK_TRY((launch_head_screen_rows<8, 2, 12>(rt, sp, parts)));
   } else if (rows <= 12u) {
-    SPK_TRY((launch_head_screen_rows<12, 2, 16>(rt, sp, parts)));
+    SPK_TRY((launch_head_screen_rows<12, 2, 12>(rt, sp, parts)));
   } else if (rows <= 16u) {
     SPK_TRY((launch_head_screen_rows<16, 2, 12>(rt, sp, parts)));
   } else {
-    SPK_TRY((launch_head_screen_rows<24, 2, 12>(rt, sp, parts)));
+    SPK_TRY((launch_head_screen_rows<24, 2, 8>(rt, sp, parts)));
   }
   if (!rescore) return SPK_OK;
 
