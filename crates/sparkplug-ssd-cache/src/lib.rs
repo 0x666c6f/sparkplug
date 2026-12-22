@@ -22,8 +22,9 @@ pub use key::{Key, Namespace, NamespaceBuilder};
 pub use pool::{SsdMonitor, SsdPoolStats, SsdStatePool};
 pub use store::{Chunk, Entry, IoMode, Observer, OpenReport, Receipt, Restore, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdPrefixCache, Stats};
 
-/// Why the SSD prefix cache could not be opened or configured. Nothing at run time returns this:
-/// once open, a failure is a miss and a counter, never an error to the engine.
+/// Why the SSD prefix cache could not be opened or configured. Nothing at run time returns this to the
+/// engine: once open, a failure is a miss and a counter. Only [`SsdPrefixCache::distrust`] can fail, for
+/// whoever ends the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsdCacheError {
     Io(String),

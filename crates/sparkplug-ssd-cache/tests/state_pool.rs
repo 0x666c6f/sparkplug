@@ -438,6 +438,51 @@ fn a_slot_is_not_written_until_the_engine_has_been_idle_for_a_while() {
     assert_eq!(e.restore_points(), [256, 299]);
 }
 
+#[test]
+fn saving_keeps_to_its_rate_until_it_is_lifted() {
+    let mut setup = Setup::default();
+    setup.ssd.write_rate = 1;
+    let mut e = Engine::with(setup);
+    let monitor = e.pool.monitor().unwrap();
+    assert_eq!(e.ssd().write_rate, 1);
+    e.request(&stream(1, 300), &[]);
+    e.device.read.clear();
+    // The first unit goes out whole. At a byte a second the next one is hours away.
+    while e.device.read.is_empty() {
+        assert_eq!(e.unit(), Some(Duration::ZERO));
+    }
+    e.device.read.clear();
+    for _ in 0..3 {
+        let wait = e.unit().unwrap();
+        assert!(wait > Duration::from_secs(3_600), "{wait:?}");
+    }
+    assert!(e.device.read.is_empty());
+    // Requests do not wait for it, and neither does what they leave.
+    assert_eq!(e.request(&stream(2, 300), &[]), 0);
+    assert_eq!((e.unit().is_some(), e.ssd().unsaved_slots), (true, 2));
+    monitor.set_write_rate(0);
+    e.idle();
+    assert_eq!((e.ssd().unsaved_slots, e.ssd().write_rate), (0, 0));
+    assert_eq!(e.restore_points(), [256, 256, 299, 299]);
+}
+
+#[test]
+fn a_rate_is_kept_over_many_units() {
+    let mut setup = Setup { anchor_interval: 256, ..Setup::default() };
+    let rate = 8 << 20;
+    setup.ssd.write_rate = rate;
+    let mut e = Engine::with(setup);
+    e.request(&stream(1, 1_500), &[]);
+    let started = Instant::now();
+    e.idle();
+    let took = started.elapsed();
+    // All but the last unit have been waited for.
+    let bytes = e.ssd().store.spilled_bytes;
+    let unit = e.setup.ssd.chunk_bytes;
+    assert!(bytes > 2 * unit, "{bytes}");
+    assert!(took >= Duration::from_secs_f64((bytes - unit) as f64 / rate as f64), "{bytes} B in {took:?}");
+}
+
 /// Holds the writer thread at the end of a commit, for as long as it is closed. Not forever: an
 /// engine waits for its writer when it is dropped, also by a test that fails.
 #[derive(Default)]
@@ -697,6 +742,36 @@ fn nothing_is_written_once_the_device_has_failed_a_call() {
 
 // ---- opening, and what the operator sees -------------------------------------------------------
 
+/// A device that computes wrong things reports no error. When it is found out, what it saved since it was
+/// last known to be right goes, and what it still has in its slots is not saved.
+#[test]
+fn a_device_that_is_found_out_takes_back_what_it_saved() {
+    let mut e = Engine::new();
+    let monitor = e.pool.monitor().unwrap();
+    let (before, after) = (stream(1, 300), stream(2, 300));
+    let longer = cat(&[&before, &stream(3, 100)]);
+    e.request(&before, &[]);
+    e.idle();
+    let mark = monitor.mark().unwrap();
+    e.request(&longer, &[]);
+    e.request(&after, &[]);
+    e.idle();
+    assert_eq!(e.restore_points(), [256, 256, 299, 299, 384, 399]);
+    e.request(&stream(4, 300), &[]);
+    // Three strips and three restore points of the one, five strips and two restore points of the other.
+    let gone = monitor.distrust(mark, WAIT).unwrap();
+    assert_eq!((gone, e.restore_points()), (3 + 2 + 5 + 2, vec![256, 299]));
+    assert_eq!((e.unit(), e.ssd().unsaved_slots), (None, 1), "the slot that is not saved stays so");
+    assert!(e.ssd().store.writes_disabled);
+
+    let mut e = e.restart();
+    assert_eq!((monitor.mark(), monitor.distrust(mark, WAIT).is_err()), (None, true), "that engine is gone");
+    assert_eq!(e.request(&after, &[]), 0);
+    assert_eq!(e.request(&longer, &[]), 299);
+    e.idle();
+    assert_eq!(e.restore_points().len(), 6, "the next process saves again");
+}
+
 #[test]
 fn a_store_for_slots_of_another_geometry_is_refused() {
     let setup = Setup::default();
@@ -917,7 +992,7 @@ fn every_counter_has_its_series() {
         manifest_rewrites: 33,
         stale_namespaces_removed: 34,
     };
-    let stats = SsdPoolStats { unsaved_slots: 10, restores: 11, restored_tokens: 12, failed_restores: 13, aborted_spills: 14, store };
+    let stats = SsdPoolStats { unsaved_slots: 10, restores: 11, restored_tokens: 12, failed_restores: 13, aborted_spills: 14, write_rate: 35, store };
     let mut page = String::new();
     stats.render_prometheus(&mut page);
     let gauges = [
@@ -931,6 +1006,7 @@ fn every_counter_has_its_series() {
         "manifest_bytes 8",
         "manifest_generation 9",
         "unsaved_slots 10",
+        "write_rate_limit_bytes 35",
         "writes_disabled 1",
     ];
     let counters = [

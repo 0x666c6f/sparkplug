@@ -26,6 +26,7 @@ use crate::format::{
 use crate::index::{KeyMap, Rec, Removed};
 use crate::key::Key;
 use crate::vfs::OpenOpts;
+use crate::SsdCacheError;
 
 /// Deletions per manifest frame. A deletion is durable on its own, so a long list may be split.
 const DEL_FRAME_OPS: usize = 1 << 16;
@@ -115,6 +116,9 @@ impl Writer {
                     }
                 }
                 Msg::Wake => {}
+                Msg::Distrust { since, done } => {
+                    let _ = done.send(self.distrust(since));
+                }
                 Msg::Barrier(reply) => waiter = Some(reply),
                 Msg::Shutdown => break,
             }
@@ -142,6 +146,11 @@ impl Writer {
         self.sh.writes_disabled.load(Ordering::Relaxed)
     }
 
+    /// Whether what the engine computes is in doubt: nothing commits any more. Deletions still do.
+    fn distrusted(&self) -> bool {
+        self.sh.distrusted.load(Ordering::Relaxed)
+    }
+
     /// A write or flush failed: stop writing, for good.
     fn fail(&mut self, what: &str, e: &io::Error) {
         add(&self.sh.counters.write_errors, 1);
@@ -154,6 +163,7 @@ impl Writer {
     }
 
     pub fn publish_gauges(&self) {
+        self.sh.next_record.store(self.next_seq, Ordering::Release);
         let c = &self.sh.counters;
         let st = self.sh.lock();
         set(&c.live_bytes, st.index.live_bytes());
@@ -196,7 +206,8 @@ impl Writer {
             // Its owner went away without committing or aborting.
             self.discard(old, Fate::Aborted);
         }
-        let mut t = OpenTxn { id, parent, pinned: false, doomed: self.disabled(), puts: vec![], bytes: 0, dirty: vec![], promise };
+        let doomed = self.disabled() || self.distrusted();
+        let mut t = OpenTxn { id, parent, pinned: false, doomed, puts: vec![], bytes: 0, dirty: vec![], promise };
         if !t.doomed {
             // The parent may have been evicted since the caller looked: then there is nothing to hang from.
             t.pinned = self.sh.lock().index.pin(&parent);
@@ -206,9 +217,13 @@ impl Writer {
     }
 
     fn data(&mut self, id: u64, mut chunk: Chunk) {
-        match self.txn.as_ref() {
-            Some(t) if t.id == id && !t.doomed => {}
+        let distrusted = self.distrusted();
+        match self.txn.as_mut() {
+            Some(t) if t.id == id && !t.doomed => t.doomed = distrusted,
             _ => return,
+        }
+        if distrusted {
+            return;
         }
         let need = chunk.bytes();
         if !self.make_room(need) {
@@ -302,7 +317,7 @@ impl Writer {
             return;
         }
         let t = self.txn.take().unwrap();
-        if t.doomed || t.puts.is_empty() || self.disabled() {
+        if t.doomed || t.puts.is_empty() || self.disabled() || self.distrusted() {
             return self.discard(t, Fate::Aborted);
         }
         // The data is durable before anything names it.
@@ -728,6 +743,63 @@ impl Writer {
             }
         }
         self.delete(removed, false);
+    }
+
+    // ---- state in doubt -----------------------------------------------------------------------
+
+    /// Deletes the records from number `since` on, with everything that hangs from them, for this process
+    /// and every later one. Returns how many there were.
+    ///
+    /// A record's number says when it was written, and state is written after it was computed: what was
+    /// computed since a moment is in the records since that moment. What hangs from a node was written after
+    /// it, so nothing goes that is not in doubt itself.
+    fn distrust(&mut self, since: u64) -> Result<u64, SsdCacheError> {
+        if let Some(t) = self.txn.take() {
+            self.discard(t, Fate::Aborted);
+        }
+        // Once a write has failed, a manifest frame may be on the drive that the index does not show, and
+        // no other can take it back.
+        let unknown = self.disabled() && self.next_seq > since;
+        let mut removed = vec![];
+        {
+            let mut st = self.sh.lock();
+            let in_doubt = |rec: &Rec| rec.seq >= since;
+            let nodes: Vec<(Key, bool)> = st
+                .index
+                .nodes()
+                .filter_map(|(key, n)| {
+                    let strip = n.kv.as_ref().is_some_and(in_doubt);
+                    (strip || n.ckpt.is_some_and(|c| in_doubt(&c.rec))).then_some((*key, strip))
+                })
+                .collect();
+            for (key, strip) in nodes {
+                if strip {
+                    st.index.remove_subtree(&key, &mut removed);
+                } else {
+                    st.index.remove_ckpt(&key, &mut removed);
+                }
+            }
+        }
+        let n = removed.len() as u64;
+        self.delete(removed, false);
+        if unknown || (n > 0 && self.disabled()) {
+            self.forget_all()?;
+        }
+        Ok(n)
+    }
+
+    /// The last resort, for a drive that takes no write: removing a file needs no room. Without a manifest
+    /// the namespace is empty for the next open, which deletes the rest.
+    fn forget_all(&mut self) -> Result<(), SsdCacheError> {
+        let sh = &self.sh;
+        let failed = |e| SsdCacheError::io(format!("records that are in doubt may still be in {}", sh.dir.display()), e);
+        for f in sh.vfs.list(&sh.dir).map_err(failed)? {
+            let stem = f.name.strip_suffix(TMP_SUFFIX).unwrap_or(&f.name);
+            if !f.is_dir && parse_manifest_file_name(stem).is_some() {
+                sh.vfs.remove_file(&sh.dir.join(&f.name)).map_err(failed)?;
+            }
+        }
+        sh.vfs.sync_dir(&sh.dir).map_err(failed)
     }
 
     // ---- the manifest -------------------------------------------------------------------------

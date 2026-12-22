@@ -21,7 +21,9 @@
 //!
 //! What it writes outlives the process, and no check on the drive can tell right state from wrong
 //! state that was written with care. So a slot is written only if its state is beyond doubt: not
-//! after its lease ended in a fault, and none at all once the device has failed a call.
+//! after its lease ended in a fault, and none at all once the device has failed a call. Doubt can also
+//! come late, from a device that computes wrong things and reports no error. For that there is
+//! [`SsdMonitor::distrust`], which takes back what was written.
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -106,7 +108,7 @@ impl<P: StatePool> SsdStatePool<P> {
     }
 
     /// Puts an open SSD prefix cache behind `inner`. Of `cfg`, only what concerns the pool is read:
-    /// `min_gain`, `idle_delay` and `staging_bytes`.
+    /// `min_gain`, `idle_delay`, `staging_bytes` and `write_rate`.
     pub fn new(inner: P, cache: SsdPrefixCache, cfg: &SsdCacheConfig) -> Result<Self, SsdCacheError> {
         let g = *inner.geometry();
         let strip_bytes = g.kv_layers as u64 * g.checkpoint_grid as u64 * (g.kv_row_bytes as u64 + g.index_key_bytes as u64);
@@ -118,6 +120,7 @@ impl<P: StatePool> SsdStatePool<P> {
             return Err(SsdCacheError::Config("a restore needs a second entry in the GDP state ring".into()));
         }
         let slots = vec![SlotNote::default(); inner.stats().slots as usize];
+        let counters = Counters { write_rate: cfg.write_rate.into(), ..Default::default() };
         let ssd = Ssd {
             spill: None,
             cache,
@@ -130,7 +133,8 @@ impl<P: StatePool> SsdStatePool<P> {
             epoch: 0,
             device_failed: false,
             last_request: Instant::now(),
-            counters: Arc::default(),
+            not_before: Instant::now(),
+            counters: Arc::new(counters),
         };
         Ok(SsdStatePool { inner, ssd: Some(ssd) })
     }
@@ -264,6 +268,8 @@ struct Counters {
     failed_restores: AtomicU64,
     unsaved_slots: AtomicU64,
     aborted_spills: AtomicU64,
+    /// Not a count: bytes a second that idle work may hand to the drive, 0 for no limit.
+    write_rate: AtomicU64,
 }
 
 /// What the SSD prefix cache does for an engine (`sparkplug_ssd_prefix_cache_*`).
@@ -280,6 +286,8 @@ pub struct SsdPoolStats {
     /// Spills given up because a request needed the slot, or evicted it, before the last byte was
     /// copied.
     pub aborted_spills: u64,
+    /// Bytes a second that spills may write now; 0 for as many as they can.
+    pub write_rate: u64,
     pub store: Stats,
 }
 
@@ -287,7 +295,7 @@ impl SsdPoolStats {
     /// Writes them to a page of `/metrics`: `sparkplug_ssd_prefix_cache_*`.
     pub fn render_prometheus(&self, out: &mut String) {
         // Every field by name: one that is added later has to find its place here.
-        let &SsdPoolStats { restores, restored_tokens, failed_restores, unsaved_slots, aborted_spills, ref store } = self;
+        let &SsdPoolStats { restores, restored_tokens, failed_restores, unsaved_slots, aborted_spills, write_rate, ref store } = self;
         let &Stats {
             lookups,
             lookup_hits,
@@ -331,6 +339,7 @@ impl SsdPoolStats {
             ("manifest_bytes", "Bytes of the manifest of the SSD prefix cache.", manifest_bytes),
             ("manifest_generation", "Number of the manifest in use; each rewrite raises it by one.", manifest_generation),
             ("unsaved_slots", "Slots with restore points that are not on the SSD: what a crash would lose now.", unsaved_slots),
+            ("write_rate_limit_bytes", "Bytes a second that saving may write; 0 for no limit, as during a shutdown.", write_rate),
             ("writes_disabled", "1 once a write or flush has failed: nothing more is written until a restart.", writes_disabled as u64),
         ];
         let counters = [
@@ -388,8 +397,27 @@ impl SsdMonitor {
             failed_restores: get(&c.failed_restores),
             unsaved_slots: get(&c.unsaved_slots),
             aborted_spills: get(&c.aborted_spills),
+            write_rate: get(&c.write_rate),
             store,
         })
+    }
+
+    /// Holds saving to this many bytes a second from now on; 0 lifts the limit. At a shutdown nobody else
+    /// is served by the wait, and what is not saved by its deadline is lost.
+    pub fn set_write_rate(&self, bytes: u64) {
+        set(&self.pool.write_rate, bytes);
+    }
+
+    /// [`SsdPrefixCache::mark`]: take one before a test of the device, for [`SsdMonitor::distrust`] once a
+    /// later test fails. `None` once the engine is gone.
+    pub fn mark(&self) -> Option<u64> {
+        Some(self.store.upgrade()?.mark())
+    }
+
+    /// [`SsdPrefixCache::distrust`]: what was saved since `mark` is not to be used again.
+    pub fn distrust(&self, mark: u64, timeout: Duration) -> Result<u64, SsdCacheError> {
+        let store = self.store.upgrade().ok_or_else(|| SsdCacheError::Io("the engine is gone, and the SSD prefix cache with it".into()))?;
+        store.distrust(mark, timeout)
     }
 }
 
@@ -448,6 +476,8 @@ struct Ssd {
     device_failed: bool,
     /// When the last request ended.
     last_request: Instant,
+    /// When the write rate allows the next unit.
+    not_before: Instant,
     counters: Arc<Counters>,
 }
 
@@ -580,6 +610,10 @@ impl Ssd {
         if idle < self.idle_delay {
             return Some(self.idle_delay - idle);
         }
+        let (now, rate) = (Instant::now(), self.counters.write_rate.load(Ordering::Relaxed));
+        if rate > 0 && now < self.not_before {
+            return Some(self.not_before - now);
+        }
         let Some(mut spill) = self.spill.take() else {
             if let Some(slot) = self.queue.pop_front() {
                 self.spill = self.plan(inner, slot);
@@ -598,7 +632,12 @@ impl Ssd {
             }
             spill.epoch = self.epoch;
         }
-        match spill.advance(&self.cache, &mut self.staging, backend) {
+        let before = spill.bytes;
+        let progress = spill.advance(&self.cache, &mut self.staging, backend);
+        if rate > 0 {
+            self.not_before = now + Duration::from_secs_f64((spill.bytes - before) as f64 / rate as f64);
+        }
+        match progress {
             Ok(Progress::More) => self.spill = Some(spill),
             Ok(Progress::WriterIsBehind) => {
                 self.spill = Some(spill);
@@ -699,6 +738,7 @@ impl Ssd {
             txn: None,
             chunk: None,
             sent: vec![],
+            bytes: 0,
             epoch: self.epoch,
         })
     }
@@ -854,6 +894,8 @@ struct Spill {
     chunk: Option<Chunk>,
     /// The transactions of the restore points before it.
     sent: Vec<Receipt>,
+    /// What the records copied so far take on the drive.
+    bytes: u64,
     /// [`Ssd::epoch`] when the slot was last known to hold all this.
     epoch: u64,
 }
@@ -927,6 +969,7 @@ impl Spill {
             let first = self.next;
             let batch = staging.capacity.min(chunk.room(Kind::Kv)) as Position * grid;
             let n = (at - first).min(batch);
+            let before = chunk.bytes();
             staging.copy_from_slot(&self.view, first, n as usize, backend)?;
             for (i, start) in (first..first + n).step_by(grid as usize).enumerate() {
                 let end = (start + grid).min(at);
@@ -939,13 +982,16 @@ impl Spill {
                 self.next = end;
             }
             self.written = self.written.max(self.next - self.next % grid);
+            self.bytes += chunk.bytes() - before;
             self.chunk = Some(chunk);
             return Ok(Progress::More);
         }
         let Some(mut chunk) = self.chunk_for(Kind::Checkpoint, cache) else { return Ok(Progress::WriterIsBehind) };
+        let before = chunk.bytes();
         if let Some(payload) = chunk.push(Kind::Checkpoint, self.node(at), self.node(strip_start(at, grid)), at) {
             backend.read(state, payload)?;
         }
+        self.bytes += chunk.bytes() - before;
         let Some(mut txn) = self.txn.take() else { return Ok(Progress::Lost) };
         txn.submit(chunk);
         match txn.commit() {

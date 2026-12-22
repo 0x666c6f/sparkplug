@@ -18,7 +18,7 @@ mod writer;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -79,6 +79,10 @@ pub struct SsdCacheConfig {
     /// Host memory KV strips pass through on their way between a slot and a record. As many as fit
     /// are copied in one unit of idle work.
     pub staging_bytes: u64,
+    /// Bytes a second that idle work may hand to the drive, 0 for as many as it can: the drive has other
+    /// users. A unit goes out whole, and the next one waits until the rate has caught up with it.
+    /// [`crate::SsdMonitor::set_write_rate`] changes it in a running engine.
+    pub write_rate: u64,
 }
 
 impl Default for SsdCacheConfig {
@@ -97,6 +101,7 @@ impl Default for SsdCacheConfig {
             min_gain: 128,
             idle_delay: Duration::from_millis(20),
             staging_bytes: 8 << 20,
+            write_rate: 0,
         }
     }
 }
@@ -116,6 +121,7 @@ impl std::fmt::Debug for SsdCacheConfig {
             .field("min_gain", &self.min_gain)
             .field("idle_delay", &self.idle_delay)
             .field("staging_bytes", &self.staging_bytes)
+            .field("write_rate", &self.write_rate)
             .finish_non_exhaustive()
     }
 }
@@ -165,7 +171,8 @@ macro_rules! counters {
         #[derive(Clone, Debug, Default, PartialEq, Eq)]
         pub struct Stats {
             $($(#[$doc])* pub $name: u64,)*
-            /// A write or flush failed: nothing is written for the rest of the process's life.
+            /// A write or flush failed, or what the engine computes is in doubt: nothing is written for the
+            /// rest of the process's life.
             pub writes_disabled: bool,
             pub budget_bytes: u64,
         }
@@ -310,8 +317,13 @@ pub(crate) struct Shared {
     pub free_chunks: Mutex<Vec<ChunkBuf>>,
     pub read_buf: Mutex<AlignedBuf>,
     pub hash_pool: rayon::ThreadPool,
+    /// A write or flush failed.
     pub writes_disabled: AtomicBool,
+    /// [`SsdPrefixCache::distrust`]: nothing is committed any more.
+    pub distrusted: AtomicBool,
     pub next_txn: AtomicU64,
+    /// The number the next record gets, as the writer last said. Never more than it is.
+    pub next_record: AtomicU64,
     /// Held for the life of the store: one process per namespace.
     pub _lock: Arc<dyn VFile>,
 }
@@ -353,6 +365,11 @@ pub(crate) enum Msg {
     },
     /// Readers left work for the writer (corrupt records to delete).
     Wake,
+    /// The records from number `since` on hold state nobody may use.
+    Distrust {
+        since: u64,
+        done: std::sync::mpsc::Sender<Result<u64, SsdCacheError>>,
+    },
     Barrier(std::sync::mpsc::Sender<()>),
     Shutdown,
 }
@@ -793,7 +810,9 @@ impl SsdPrefixCache {
             read_buf: Mutex::new(AlignedBuf::new(sizes.read_buffer as usize)),
             hash_pool,
             writes_disabled: AtomicBool::new(false),
+            distrusted: AtomicBool::new(false),
             next_txn: AtomicU64::new(1),
+            next_record: AtomicU64::new(recovered.next_seq),
             _lock: recovered.lock.clone(),
         });
         // Every chunk can be in flight at once, each with its transaction's control messages.
@@ -959,9 +978,44 @@ impl SsdPrefixCache {
         has
     }
 
-    /// Whether the store still writes (it stops for good at the first write or flush error).
+    /// Whether the store still writes. It stops for good at the first write or flush error, and with
+    /// [`SsdPrefixCache::distrust`].
     pub fn writes_enabled(&self) -> bool {
-        !self.sh().writes_disabled.load(Ordering::Relaxed)
+        let sh = self.sh();
+        !sh.writes_disabled.load(Ordering::Relaxed) && !sh.distrusted.load(Ordering::Relaxed)
+    }
+
+    /// A mark in the order of the writes: every record handed over from now on has this number or a
+    /// higher one.
+    pub fn mark(&self) -> u64 {
+        self.sh().next_record.load(Ordering::Acquire)
+    }
+
+    /// The state in the records written since `mark` is in doubt: whoever computed it turned out to compute
+    /// wrong things. No byte of a record says so, therefore the records go, with everything that hangs from
+    /// them, and nothing more is written. Returns how many went, once no later open can find one of them.
+    ///
+    /// An error means that a later open can: the drive took nothing any more, or did not answer within
+    /// `timeout`. Then the namespace has to be deleted by hand.
+    pub fn distrust(&self, mark: u64, timeout: Duration) -> Result<u64, SsdCacheError> {
+        let sh = self.sh();
+        // What is on its way to the writer does not commit.
+        sh.distrusted.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + timeout;
+        let failed = |why: &str| SsdCacheError::Io(format!("{why}; records that are in doubt may still be in {}", sh.dir.display()));
+        let (done, answer) = std::sync::mpsc::channel();
+        let mut msg = Msg::Distrust { since: mark, done };
+        // The queue may be full, and its writer stuck in a write.
+        while let Err(refused) = self.inner.tx.try_send(msg) {
+            msg = match refused {
+                TrySendError::Full(msg) if std::time::Instant::now() < deadline => msg,
+                TrySendError::Full(_) => return Err(failed("the writer did not get to it in time")),
+                TrySendError::Disconnected(_) => return Err(failed("the writer is gone")),
+            };
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        answer.recv_timeout(left).unwrap_or_else(|_| Err(failed("the writer did not get to it in time")))
     }
 
     /// A free chunk to fill, if there is one. With none, the writer is behind: try again later.
@@ -1006,7 +1060,7 @@ impl SsdPrefixCache {
     pub fn stats(&self) -> Stats {
         let sh = self.sh();
         let mut s = sh.counters.snapshot();
-        s.writes_disabled = sh.writes_disabled.load(Ordering::Relaxed);
+        s.writes_disabled = !self.writes_enabled();
         s.budget_bytes = sh.sizes.budget;
         s
     }

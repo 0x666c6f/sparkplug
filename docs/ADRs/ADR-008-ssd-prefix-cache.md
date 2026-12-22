@@ -311,6 +311,17 @@ has no active request and an empty queue.
   the process.
 - **After a device error nothing more is written.** A slot may then hold anything, and an entry on the
   drive would outlive the doubt.
+- **A device can also compute wrong things and report no error**, and then what was saved is wrong with intact
+  checksums. `sparkplug serve` finds that out with its self-check, some time after the fact. So the store has
+  marks: `SsdMonitor::mark` before each check, and `distrust(mark)` once a later one fails. A record's
+  number says when it was written, and state is written after it was computed; so the records since the last mark
+  whose check passed are exactly those in doubt. They go, with everything that hangs from them, durably, before
+  the process exits, and nothing is written any more. If the drive takes no write either, the manifests are
+  removed, which needs no room, and the next open finds an empty namespace. Without this the restart that a
+  failed check causes would continue every conversation from the wrong state.
+- **Saving has a rate.** `write_rate` bounds the bytes a second that idle work hands to the drive, so that
+  others can use it too: after each unit the next one waits until the rate has caught up. Shutting down
+  lifts it (`SsdMonitor::set_write_rate(0)`), because what is not saved by the deadline is lost.
 - **What never changes.** `commit`, `store_checkpoint`, `absorb_checkpoints`, `wanted_checkpoints` and
   `slot_view` pass straight through: the decode step and the prefill pass do not know the SSD prefix
   cache exists. A slot released as `Faulted` is never spilled. `CachePolicy::Bypass` neither looks up
@@ -332,6 +343,7 @@ has no active request and an empty queue.
 |---|---|---|
 | `--ssd-cache DIR` | none | enables the SSD prefix cache in `DIR`; absent, nothing changes |
 | `--ssd-cache-budget SIZE` | `64GiB` | bytes of `DIR` the SSD prefix cache may occupy |
+| `--ssd-cache-write-rate SIZE` | `256MiB` | bytes a second a running `serve` saves at most; 0 is no limit |
 
 Failure to open `DIR` (not an SSD prefix cache directory, locked by another process for the same
 namespace, no permission) fails start-up with exit code 6: the operator asked for it. Further knobs (log
@@ -356,7 +368,8 @@ each as `sparkplug_ssd_prefix_cache_…`:
 | `evicted_checkpoints_total`, `evicted_strips_total`, `evicted_bytes_total`, `stale_namespaces_removed_total` | counter | what went to make room |
 | `corrupt_records_total`, `write_errors_total`, `manifest_rewrites_total` | counter | |
 | `unsaved_slots` | gauge | slots with restore points that are not on the SSD: what a crash would lose now |
-| `writes_disabled` | gauge | 1 once a write or a flush has failed; an alert belongs here |
+| `write_rate_limit_bytes` | gauge | bytes a second that saving may write now; 0 for no limit, as during a shutdown |
+| `writes_disabled` | gauge | 1 once a write or a flush has failed; the alert `SparkplugSsdCacheNotSaving` watches it |
 | `budget_bytes`, `live_bytes`, `live_strips`, `live_checkpoints`, `dead_bytes`, `foreign_bytes`, `segments`, `manifest_bytes`, `manifest_generation` | gauge | what is on the drive |
 
 The existing `restore` span and `restore_us` include the SSD restore; `cached_tokens` is `R_ssd`.
@@ -576,6 +589,22 @@ caught on read, by identity and BLAKE3. The reserve (16 GiB) and the budget are 
 is written. Nothing in the SSD prefix cache can panic the engine thread or return an error from
 `acquire`: the decorator's contract is the inner pool's lease, or a better one.
 
+### Later — a server that runs for weeks
+
+❓ **Q11 — A device that lies.** All of the above assumes that what the engine saves is right. M2 met a server that
+computed coherent nonsense for its whole life and reported nothing ([M2_NOTES.md](../M2_NOTES.md) §11, item 5).
+With an SSD prefix cache its state survives the restart that was meant to end it. Do we delete what was saved
+since the engine was last known to be right, rather than the whole namespace, or nothing?
+
+➡️ **Yes, what is in doubt and no more.** Deleting nothing makes the restart worthless. Deleting everything costs
+every conversation its state for one check that failed, and a fault of the check itself would cost the same.
+The order of the records already says when each was written, so the line can be drawn without a new
+format: a mark is the number the next record gets. A mark is taken before a check begins, not when it passes:
+what is computed beside a running check has not been vouched for. What a crash leaves behind cannot be taken
+back this way: the records since the last check that passed stay if a server is killed while it is wrong. A drain
+is not such a case, it checks first. The interval between two checks (`--self-check-interval`) bounds what a
+kill can leave.
+
 ## Consequences
 
 - A restart costs a conversation one SSD restore instead of one cold prefill: for the bench prompt, 88 KV
@@ -599,6 +628,8 @@ is written. Nothing in the SSD prefix cache can panic the engine thread or retur
   what it held: the spill reads slots only.
 - The drafter's KV rows are written by requests that draft. A prefix that a request without drafts computed
   has none, on the SSD as in a slot. That can cost the next request some accepted drafts, never a token.
+- After a self-check that failed, the records since the last one that passed are gone, and with them the
+  conversations of up to one interval; what is older is there for the next server.
 - Linux is the only platform the store is tested on; elsewhere it builds with buffered I/O and without
   hole punching.
 - Under load without a pause of `idle_delay` nothing is spilled, and a conversation evicted from RAM
