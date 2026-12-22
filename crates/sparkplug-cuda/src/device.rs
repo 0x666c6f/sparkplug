@@ -391,6 +391,14 @@ impl Device {
         )?;
         Ok(StreamRead { seconds, checksum })
     }
+
+    /// CRC32C of `[dev, dev + bytes)` as a kernel reads it.
+    pub fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<u32, BackendError> {
+        let mut crc = 0u32;
+        // SAFETY: the caller guarantees the range is device-readable; the out pointer is valid.
+        self.check(unsafe { ffi::spk_rt_crc32c(self.rt, dev as *const c_void, bytes, &mut crc) }, "spk_rt_crc32c")?;
+        Ok(crc)
+    }
 }
 
 impl Drop for Device {

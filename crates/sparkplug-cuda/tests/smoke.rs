@@ -116,6 +116,28 @@ fn the_streaming_probe_reads_every_byte_of_device_and_host_memory() {
     }
 }
 
+/// The loader's check of its copies: CRC32C on the device is CRC32C on the host, whatever the length
+/// (nothing for the kernel, less than one round of a block, many blocks) and wherever the range starts.
+#[test]
+fn the_crc32c_of_device_memory_is_the_hosts() {
+    let mut b = CudaBackend::new().expect("backend");
+    let n = (24usize << 20) + 4096;
+    let data: Vec<u8> = (0..n as u64 / 8).flat_map(|i| (i ^ 0x5bd1_e995).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes()).collect();
+    let buf = b.alloc(n as u64, MemClass::State).expect("alloc");
+    b.write(buf.dev, &data).expect("write");
+    for bytes in [1usize, 9, 15, 16, 17, 4095, 4096, 4112, 1 << 20, (1 << 20) + 13, 9_437_184, 24 << 20, (24 << 20) + 15] {
+        for at in [0usize, 16, 4080] {
+            let want = sparkplug_format::checksum::crc32c(&data[at..at + bytes]);
+            assert_eq!(b.crc32c(buf.dev + at as u64, bytes as u64).unwrap(), Some(want), "{bytes} bytes at {at}");
+        }
+    }
+    // One flipped bit is another checksum.
+    let want = b.crc32c(buf.dev, n as u64).unwrap();
+    b.write(buf.dev + 7_654_321, &[data[7_654_321] ^ 1]).expect("write");
+    assert_ne!(b.crc32c(buf.dev, n as u64).unwrap(), want);
+    b.free(buf);
+}
+
 #[test]
 fn an_empty_graph_can_be_captured_and_run() {
     let mut b = CudaBackend::new().expect("backend");

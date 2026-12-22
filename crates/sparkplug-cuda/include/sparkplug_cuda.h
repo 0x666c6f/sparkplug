@@ -116,6 +116,9 @@ SpkStatus   spk_rt_join(SpkRt* rt);
  * host mapping into device memory. */
 SpkStatus   spk_rt_stream_read(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t blocks,
                                void* copy_to, uint64_t* checksum, double* seconds);
+/* CRC32C of [dev, dev + bytes) as a kernel reads it, `dev` 16-byte aligned: what the loader holds
+ * against the checksums the artifact stores (WEIGHT_FORMAT.md §7.4). Waits for the result. */
+SpkStatus   spk_rt_crc32c(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t* crc);
 
 /* The step control block and the active-slot record (§5.3). */
 typedef struct SpkStepCtl {                 /* 512 bytes */

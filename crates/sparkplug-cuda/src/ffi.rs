@@ -44,6 +44,7 @@ unsafe extern "C" {
         checksum: *mut u64,
         seconds: *mut f64,
     ) -> SpkStatus;
+    pub fn spk_rt_crc32c(rt: *mut SpkRt, dev: *const c_void, bytes: u64, crc: *mut u32) -> SpkStatus;
 
     pub fn spk_k_embed_gather(rt: *mut SpkRt, a: *const SpkEmbedGatherArgs) -> SpkStatus;
     pub fn spk_k_resid_norm(rt: *mut SpkRt, a: *const SpkResidNormArgs) -> SpkStatus;

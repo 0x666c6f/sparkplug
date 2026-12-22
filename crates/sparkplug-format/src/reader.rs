@@ -14,7 +14,7 @@ use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, Tenso
 use sparkplug_core::{ArchId, BlockIdx, RecipeId, WeightError};
 
 use crate::checksum::{blake3, crc32c};
-use crate::header::{FileFooter, FileHeader, FOOTER_BYTES, HEADER_BYTES};
+use crate::header::{FileFooter, FileHeader, CHECKSUM_CRC32C, FOOTER_BYTES, HEADER_BYTES};
 use crate::tables::{decode_tensor, SectionEntry, SectionKind, SECTION_HOT};
 use crate::FormatError;
 
@@ -538,6 +538,8 @@ pub struct LoadReport {
     pub alloc_s: f64,
     /// Filling those allocations from the file.
     pub copy_s: f64,
+    /// Holding the device's copies against the artifact's CRC32C (tier C); not part of `copy_s`.
+    pub check_s: f64,
     /// First streaming pass over the zero-copy sections (device page-table entries).
     pub prefault_s: f64,
     /// `mlock2(MLOCK_ONFAULT)` (step 7).
@@ -709,6 +711,58 @@ impl MmapStore {
             0 => Ok(()),
             errno => Err(FormatError::Io(format!("MADV_POPULATE_READ: {}", std::io::Error::from_raw_os_error(errno)))),
         }
+    }
+
+    /// Copies the bytes of section `s` from the mapping to backend memory at `dst`.
+    fn copy_section(&self, backend: &mut dyn Backend, dst: u64, s: &SectionEntry, kernel_copy: bool) -> Result<(), FormatError> {
+        let src = &self.map.bytes()[s.offset as usize..(s.offset + s.bytes) as usize];
+        // Whole 16-byte words through the streaming kernel when the device can read the mapping;
+        // the rest (or everything, elsewhere) as ordered host writes.
+        let mut done = 0u64;
+        if kernel_copy {
+            let n16 = s.bytes / 16 * 16;
+            if n16 > 0 && backend.stream_copy(dst, src.as_ptr() as u64, n16).map_err(backend_err)?.is_some() {
+                done = n16;
+            }
+        }
+        const CHUNK: u64 = 256 << 20;
+        for (k, c) in src[done as usize..].chunks(CHUNK as usize).enumerate() {
+            backend.write(dst + done + k as u64 * CHUNK, c).map_err(backend_err)?;
+        }
+        Ok(())
+    }
+
+    /// Holds the backend's copy of section `i` against the CRC32C the artifact stores of each of its
+    /// tensors, and copies the section once more when one differs. A program that runs on damaged
+    /// weights still answers, only with other tokens, so nothing later would notice. Returns the
+    /// seconds taken; does nothing on a backend without the kernel.
+    fn check_copy(&self, backend: &mut dyn Backend, dst: u64, i: usize, s: &SectionEntry, kernel_copy: bool) -> Result<f64, FormatError> {
+        let t0 = Instant::now();
+        if self.art.header.checksum_kind & CHECKSUM_CRC32C != 0 {
+            if let Some(what) = self.damaged_copy(backend, dst, i, s)? {
+                tracing::warn!("device memory holds a damaged copy of {what}; copying section {i} again");
+                self.copy_section(backend, dst, s, kernel_copy)?;
+                if let Some(what) = self.damaged_copy(backend, dst, i, s)? {
+                    return Err(FormatError::Checksum(format!("device memory holds a damaged copy of {what} (`--verify-payload` checks the file itself)")));
+                }
+            }
+        }
+        Ok(t0.elapsed().as_secs_f64())
+    }
+
+    /// The first tensor of section `i` whose copy, at `dst` for the section's first byte, does not
+    /// have the artifact's CRC32C.
+    fn damaged_copy(&self, backend: &mut dyn Backend, dst: u64, i: usize, s: &SectionEntry) -> Result<Option<String>, FormatError> {
+        for t in self.art.tensors.iter().filter(|t| t.section_index as usize == i) {
+            match backend.crc32c(dst + (t.offset - s.offset), t.bytes).map_err(backend_err)? {
+                None => break,
+                Some(crc) if crc != t.crc32c => {
+                    return Ok(Some(format!("tensor {}: its CRC32C is {crc:#010x}, the artifact has {:#010x}", t.name, t.crc32c)));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Step 7: `mlock2(MLOCK_ONFAULT)` on `sections`; returns the bytes locked and the seconds
@@ -915,26 +969,14 @@ impl MmapStore {
                         .ok_or_else(|| FormatError::Unsupported("pinned memory is not host-visible on this backend".into()))?;
                     store.fill_pinned(host, s)?;
                 } else {
-                    let src = &store.map.bytes()[s.offset as usize..(s.offset + s.bytes) as usize];
-                    // Whole 16-byte words through the streaming kernel when the device can read
-                    // the mapping; the rest (or everything, elsewhere) as ordered host writes.
-                    let mut done = 0u64;
-                    if kernel_copy {
-                        let n16 = s.bytes / 16 * 16;
-                        if n16 > 0 && backend.stream_copy(buf.dev, src.as_ptr() as u64, n16).map_err(backend_err)?.is_some() {
-                            done = n16;
-                        }
-                    }
-                    const CHUNK: u64 = 256 << 20;
-                    for (k, c) in src[done as usize..].chunks(CHUNK as usize).enumerate() {
-                        backend.write(buf.dev + done + k as u64 * CHUNK, c).map_err(backend_err)?;
-                    }
+                    store.copy_section(backend, buf.dev, s, kernel_copy)?;
+                    rep.check_s += store.check_copy(backend, buf.dev, *i, s, kernel_copy)?;
                 }
                 if opts.drop_page_cache {
                     crate::pagecache::drop_range(&store.file, s.offset, s.bytes);
                 }
             }
-            rep.copy_s = t.elapsed().as_secs_f64();
+            rep.copy_s = t.elapsed().as_secs_f64() - rep.check_s;
             let total: u64 = copied.iter().map(|(_, s)| s.bytes).sum();
             if pinned {
                 rep.pinned_bytes = total;
@@ -965,6 +1007,7 @@ impl MmapStore {
             register_s = rep.register_s,
             alloc_s = rep.alloc_s,
             copy_s = rep.copy_s,
+            check_s = rep.check_s,
             prefault_s = rep.prefault_s,
             mlock_s = rep.mlock_s,
             total_s = rep.total_s,

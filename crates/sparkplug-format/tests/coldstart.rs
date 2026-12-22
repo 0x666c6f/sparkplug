@@ -3,8 +3,10 @@
 //! and the scaled fixture the cold-start measurements use.
 use std::path::{Path, PathBuf};
 
+use sparkplug_core::backend::{Backend, Buf, BufSlice, Dev, DeviceCaps, GraphId, KernelCall, MemClass, SpkDeviceInfo, StreamRead};
+use sparkplug_core::error::BackendError;
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::weights::{MetaKind, Residency, TensorRole, WeightStore};
+use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorRole, WeightStore, LAYER_GLOBAL};
 use sparkplug_core::{RecipeId, Tokenizer};
 use sparkplug_format::checksum::{blake3, crc32c};
 use sparkplug_format::fixture::{self, Scale};
@@ -169,6 +171,105 @@ fn prepare_then_place_is_open_on() {
         assert!(matches!(prepared.place_on(o, &mut backend, rep), Err(FormatError::Unsupported(_))), "{tier:?}");
     }
     assert!(matches!(MmapStore::open_on(Path::new("/nonexistent/x.splug"), opts, &mut backend), Err(FormatError::Io(_))));
+}
+
+/// A device that reads the host's page tables, on the reference backend: the copy kernel stores what
+/// it reads, except that each of the first `damaged` copies comes out with one bit flipped.
+struct FlakyDevice {
+    inner: ReferenceBackend,
+    damaged: usize,
+    copies: usize,
+}
+
+impl Backend for FlakyDevice {
+    fn device_info(&self) -> Option<SpkDeviceInfo> {
+        // SAFETY: a record of integers and bytes, for which zero is a value.
+        let info: SpkDeviceInfo = unsafe { std::mem::zeroed() };
+        Some(SpkDeviceInfo { pageable_memory_access: 1, pageable_uses_host_page_tables: 1, ..info })
+    }
+    fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
+        // SAFETY: the loader passes a range of its own mapping.
+        let mut data = unsafe { std::slice::from_raw_parts(src as *const u8, bytes as usize) }.to_vec();
+        if self.copies < self.damaged {
+            data[0] ^= 0x40;
+        }
+        self.copies += 1;
+        self.inner.write(dst, &data)?;
+        Ok(Some(StreamRead { seconds: 0.0, checksum: 0 }))
+    }
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        let mut data = vec![0u8; bytes as usize];
+        self.inner.read(dev, &mut data)?;
+        Ok(Some(crc32c(&data)))
+    }
+    fn caps(&self) -> &DeviceCaps {
+        self.inner.caps()
+    }
+    fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        self.inner.alloc(bytes, class)
+    }
+    fn free(&mut self, buf: Buf) {
+        self.inner.free(buf)
+    }
+    fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
+        self.inner.adopt(region, read_only)
+    }
+    fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
+        self.inner.copy(dst, src)
+    }
+    fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch(call)
+    }
+    fn begin_graph(&mut self) -> Result<(), BackendError> {
+        self.inner.begin_graph()
+    }
+    fn end_graph(&mut self) -> Result<GraphId, BackendError> {
+        self.inner.end_graph()
+    }
+    fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
+        self.inner.run_graph(g)
+    }
+    fn sync(&mut self) -> Result<(), BackendError> {
+        self.inner.sync()
+    }
+    fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {
+        self.inner.write(dst, data)
+    }
+    fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
+        self.inner.read(src, out)
+    }
+}
+
+/// Weights are copied into device memory once and never read by the host again: the loader holds
+/// every copy against the artifact's checksums, repeats a damaged one, and gives up on a device
+/// that damages it again.
+#[test]
+fn a_damaged_device_copy_is_repeated_and_then_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = tiny(dir.path());
+    let opts = OpenOptions { residency: ResidencyPolicy::Device, ..OpenOptions::default() };
+    let sections = |damaged: usize| {
+        let mut device = FlakyDevice { inner: ReferenceBackend::new(), damaged, copies: 0 };
+        let opened = MmapStore::open_on(&path, opts, &mut device);
+        (opened, device)
+    };
+    let (sound, device) = sections(0);
+    let copies = device.copies;
+    let n_sections = sound.unwrap().0.artifact().sections.iter().filter(|s| s.kind().is_some_and(|k| !k.is_meta())).count();
+    assert_eq!(copies, n_sections, "a sound copy is made once");
+
+    let (repaired, mut device) = sections(1);
+    let (store, rep) = repaired.unwrap();
+    assert_eq!((device.copies, rep.residency), (copies + 1, "device"));
+    for t in store.tensors() {
+        let v = store.tensor(t.role().unwrap(), (t.layer != LAYER_GLOBAL).then_some(t.layer)).unwrap();
+        let mut on_device = vec![0u8; t.bytes as usize];
+        device.read(v.device_addr, &mut on_device).unwrap();
+        assert_eq!(crc32c(&on_device), t.crc32c, "{}", t.name);
+    }
+
+    let (refused, _) = sections(usize::MAX);
+    assert!(matches!(refused, Err(FormatError::Checksum(ref m)) if m.contains("damaged copy of tensor")), "{:?}", refused.err());
 }
 
 fn vm_lck_bytes() -> u64 {

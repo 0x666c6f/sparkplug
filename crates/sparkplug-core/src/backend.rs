@@ -1381,6 +1381,13 @@ pub trait Backend: Send {
         let _ = (dst, src, bytes);
         Ok(None)
     }
+    /// CRC32C of the `bytes` bytes of backend memory at `dev`, 16-byte aligned, as a kernel reads
+    /// them: the loader holds its copies against the artifact's checksums. `None` when the backend
+    /// has no such kernel.
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        let _ = (dev, bytes);
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

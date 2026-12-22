@@ -860,4 +860,7 @@ impl Backend for ShadowBackend {
     fn stream_read(&mut self, dev: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
         self.cuda.stream_read(dev, bytes)
     }
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        self.cuda.crc32c(dev, bytes)
+    }
 }
