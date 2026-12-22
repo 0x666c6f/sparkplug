@@ -8,6 +8,8 @@
 
 mod decimal;
 mod json;
+mod number;
+mod text;
 
 pub use json::JsonError;
 
