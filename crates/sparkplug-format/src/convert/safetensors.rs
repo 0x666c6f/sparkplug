@@ -118,6 +118,7 @@ impl Checkpoint {
         Ok(e)
     }
 
+    /// Reads a tensor. A floating-point one that holds a NaN or an infinity is refused.
     pub fn read(&self, name: &str) -> Result<Vec<u8>, FormatError> {
         let e = self.entry(name)?;
         let mut buf = vec![0u8; e.len as usize];
@@ -125,10 +126,11 @@ impl Checkpoint {
         sh.file.read_exact_at(&mut buf, e.start).map_err(|err| FormatError::io(sh.path.display(), err))?;
         // Each source tensor is streamed once: keep its pages out of the page cache.
         crate::pagecache::drop_range(&sh.file, e.start, e.len);
+        crate::finite::check_source(name, &e.dtype, &e.shape, 0, &buf)?;
         Ok(buf)
     }
 
-    /// Reads rows `[r0, r0 + rows)` of a 2-D tensor.
+    /// Reads rows `[r0, r0 + rows)` of a 2-D tensor, with the check of [`Checkpoint::read`].
     pub fn read_rows(&self, name: &str, r0: u64, rows: u64) -> Result<Vec<u8>, FormatError> {
         let e = self.entry(name)?;
         let row = e.len / e.shape[0];
@@ -136,7 +138,15 @@ impl Checkpoint {
         let sh = &self.shards[e.shard];
         sh.file.read_exact_at(&mut buf, e.start + r0 * row).map_err(|err| FormatError::io(sh.path.display(), err))?;
         crate::pagecache::drop_range(&sh.file, e.start + r0 * row, rows * row);
+        crate::finite::check_source(name, &e.dtype, &e.shape, r0, &buf)?;
         Ok(buf)
+    }
+
+    /// Reads the E8M0 scales of a packed expert matrix, which the checkpoint declares as U8.
+    pub fn read_e8m0(&self, name: &str) -> Result<Vec<u8>, FormatError> {
+        let b = self.read(name)?;
+        crate::finite::check_source(name, "F8_E8M0", &self.entry(name)?.shape, 0, &b)?;
+        Ok(b)
     }
 
     /// Reads a BF16 or F32 tensor as FP32.

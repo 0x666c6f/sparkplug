@@ -791,10 +791,13 @@ changes in this section:
    - Draft head: select rows, quantize, pack (§6.8).
    - `META_TOKTAB`: parse `tekken.json`, build §5.3.
    Each worker computes the tensor's CRC32C; a per-section BLAKE3 is computed over the written bytes.
+   A NaN or an infinity stops the conversion (exit 7) with the name of the tensor and the position:
+   in a source tensor as it is read, and in the floating-point planes of a tensor as it is written.
 4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`. A crash before that
    leaves no file with a valid header and footer.
 5. **Verify** (`--verify`, on by default after a conversion; also `sparkplug convert --verify FILE.splug`
    on an existing artifact): re-read the whole file, check every CRC32C and BLAKE3, check zero padding,
+   check that every stored floating-point value is finite,
    check `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights
    per tensor back to floating point to compare against the source within the format's bound (exact for
    `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).

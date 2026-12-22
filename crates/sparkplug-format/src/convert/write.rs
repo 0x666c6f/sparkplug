@@ -13,6 +13,7 @@ use super::staged::Staged;
 use super::verify::{verify, VerifyReport, VerifySources};
 use super::{prepare, ConvertOptions, Inputs};
 use crate::checksum::{blake3, crc32c, crc32c_append, hex};
+use crate::finite::{worse, Scan};
 use crate::formats::int4::{self, Int4Matrix};
 use crate::formats::{mxfp4, mxfp8, q2, raw};
 use crate::header::*;
@@ -55,7 +56,7 @@ fn read_stack_f32(inp: &Inputs, parts: &[String]) -> Result<Vec<f32>, FormatErro
 }
 
 fn int4_error(m: &Int4Matrix, w: &[f32]) -> f32 {
-    (0..m.n).flat_map(|r| (0..m.k).map(move |c| (r, c))).fold(0f32, |a, (r, c)| a.max((m.value(r, c) - w[r * m.k + c]).abs()))
+    (0..m.n).flat_map(|r| (0..m.k).map(move |c| (r, c))).fold(0f32, |a, (r, c)| worse(a, (m.value(r, c) - w[r * m.k + c]).abs()))
 }
 
 fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
@@ -71,10 +72,23 @@ fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
     m
 }
 
+fn scan_of(t: &Planned) -> Scan {
+    Scan::new(Some(t.format), t.bytes, t.stride, &t.sub_offsets)
+}
+
+/// Checkpoint tensors are finite when they are read, but a scale computed from them can overflow
+/// its type, and a W25 file brings scales of its own.
+fn check_finite(t: &Planned, scan: &Scan) -> Result<(), FormatError> {
+    scan.found().map_or(Ok(()), |what| Err(FormatError::Inventory(format!("{} as {}: {what}", t.name, t.format.name()))))
+}
+
 fn put(file: &File, path: &Path, t: &Planned, bytes: &[u8]) -> Result<u32, FormatError> {
     if bytes.len() as u64 != t.bytes {
         return Err(FormatError::Inventory(format!("{}: produced {} bytes, planned {}", t.name, bytes.len(), t.bytes)));
     }
+    let mut scan = scan_of(t);
+    scan.feed(bytes);
+    check_finite(t, &scan)?;
     file.write_all_at(bytes, t.offset).map_err(io(path))?;
     Ok(crc32c(bytes))
 }
@@ -126,12 +140,14 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             let rec = w25.header.record_bytes();
             let experts = t.shape[0] as u64;
             let per = (64u64 << 20).div_ceil(rec).clamp(1, experts);
-            let mut crc = 0u32;
+            let (mut crc, mut scan) = (0u32, scan_of(t));
             let mut e = 0;
             while e < experts {
                 let cnt = per.min(experts - e);
                 let mut buf = vec![0u8; (cnt * rec) as usize];
                 w25.read_records(*layer, e, &mut buf)?;
+                scan.feed(&buf);
+                check_finite(t, &scan)?;
                 file.write_all_at(&buf, t.offset + e * rec).map_err(io(path))?;
                 crc = crc32c_append(crc, &buf);
                 e += cnt;
@@ -144,8 +160,9 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             for e in 0..t.shape[0] as u64 {
                 let x = format!("{prefix}.experts.{e}");
                 let mut rec = Vec::with_capacity(t.stride as usize);
-                let r = |s: &str| inp.ckpt.read(&format!("{x}.{s}"));
-                mxfp4::assemble(g, &r("w1.weight")?, &r("w1.weight_scale")?, &r("w2.weight")?, &r("w2.weight_scale")?, &mut rec)?;
+                let codes = |w: &str| inp.ckpt.read(&format!("{x}.{w}.weight"));
+                let scales = |w: &str| inp.ckpt.read_e8m0(&format!("{x}.{w}.weight_scale"));
+                mxfp4::assemble(g, &codes("w1")?, &scales("w1")?, &codes("w2")?, &scales("w2")?, &mut rec)?;
                 file.write_all_at(&rec, t.offset + e * t.stride).map_err(io(path))?;
                 crc = crc32c_append(crc, &rec);
             }

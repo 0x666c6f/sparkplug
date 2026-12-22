@@ -40,7 +40,7 @@ Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG`
 | 4 | device unsupported or CUDA initialisation failed |
 | 5 | insufficient memory for the requested configuration |
 | 6 | I/O error |
-| 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares) |
+| 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, or a weight is NaN or infinite) |
 | 8 | verification or gate failed (`convert --verify`, `bench --gate`) |
 | 9 | device fault during serving |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |

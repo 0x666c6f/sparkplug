@@ -3,6 +3,7 @@ use sparkplug_core::layouts::mxfp8_stride;
 use sparkplug_core::numerics::{e4m3_to_f32, f32_to_e4m3};
 
 use super::frag;
+use crate::finite::worse;
 use crate::FormatError;
 
 /// A quantized matrix before packing.
@@ -61,13 +62,14 @@ fn finish(w: &[f32], n: usize, k: usize, scales: &[f32], e8m0: Vec<u8>) -> Mxfp8
         for c in 0..k {
             let s = scales[r * g + c / 32];
             let x = w[r * k + c];
-            let q = f32_to_e4m3((x / s).clamp(-448.0, 448.0));
+            // The clamp is for finite weights: an infinity must not become the largest one.
+            let q = f32_to_e4m3(if x.is_finite() { (x / s).clamp(-448.0, 448.0) } else { f32::NAN });
             codes[r * k + c] = q;
             let back = e4m3_to_f32(q) * s;
             if back != x {
                 lossless = false;
             }
-            max_abs_err = max_abs_err.max((back - x).abs());
+            max_abs_err = worse(max_abs_err, (back - x).abs());
         }
     }
     Mxfp8Matrix { n, k, codes, e8m0, lossless, max_abs_err }
@@ -195,6 +197,20 @@ mod tests {
         let m2 = from_checkpoint(&w2, &vec![0.25; n], n, k).unwrap();
         assert!(!m2.lossless);
         assert!(from_checkpoint(&w, &vec![0.3; n], n, k).is_err());
+    }
+
+    #[test]
+    fn a_weight_that_is_not_finite_stays_nan_and_so_does_the_error() {
+        let (n, k) = (16, 32);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut w = vec![0.25f32; n * k];
+            w[5 * k + 7] = bad;
+            for m in [online(&w, n, k), from_checkpoint(&w, &vec![1.0; n], n, k).unwrap()] {
+                assert!(m.max_abs_err.is_nan() && !m.lossless, "{bad}: error {}", m.max_abs_err);
+                let dec = mxfp8_decode(&pack(&m), n, k).dense();
+                assert_eq!(dec.iter().position(|v| v.is_nan()), Some(5 * k + 7), "{bad}");
+            }
+        }
     }
 
     #[test]

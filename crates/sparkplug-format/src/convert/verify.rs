@@ -13,6 +13,7 @@ use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
 use super::inventory::{tensors, Dims, Src};
 use super::safetensors::Checkpoint;
 use crate::checksum::{blake3, crc32c_append};
+use crate::finite::Scan;
 use crate::formats::int4;
 use crate::formats::w25::W25File;
 use crate::formats::{mxfp4, mxfp8, q2};
@@ -166,12 +167,17 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
                 hasher.update(&gap);
             }
             let mut crc = 0u32;
+            let mut scan = Scan::new(t.format(), t.bytes, t.stride_bytes, &t.sub_offsets);
             r.stream(t.offset, t.bytes, &mut |b| {
                 crc = crc32c_append(crc, b);
                 hasher.update(b);
+                scan.feed(b);
             })?;
             if crc != t.crc32c {
                 return Err(bad(format!("tensor {} CRC32C", t.name)));
+            }
+            if let Some(what) = scan.found() {
+                return Err(FormatError::Invalid(format!("{}: {what}", t.name)));
             }
             cur = t.offset + t.bytes;
         }
