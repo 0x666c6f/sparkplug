@@ -226,6 +226,7 @@ target/release/prod-bench suite --url http://127.0.0.1:8000 --gsm8k-dataset <tes
 | [docs/WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md) | The `.splug` format byte by byte, tensor formats, zero-copy loading, the converter, the exact byte budget |
 | [docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md) | The 14 kernel families, the step as a kernel program, streamed bytes, parity tolerances |
 | [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | `serve`, `run`, `bench`, `convert`; the HTTP contract; prompt rendering; metrics; errors |
+| [docs/SDK.md](docs/SDK.md) | Using the server from Python: the client in `sdk/python`, its examples, what differs from OpenAI's API |
 | [docs/OPS_DEPLOY.md](docs/OPS_DEPLOY.md) | `sparkplug serve` as a systemd service on a DGX Spark; operating it; benchmarking it against the baseline with prod-bench |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | The project's vocabulary |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Milestones M0–M3, work items, exit gates, effort estimate |

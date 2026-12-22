@@ -339,6 +339,9 @@ sparkplug convert --base nemochonk-nano.splug \
 Base URL `http://<host>:<port>`. JSON bodies are UTF-8. If `--api-key` is set every endpoint except
 `/healthz`, `/health` and `/metrics` requires `Authorization: Bearer <key>`.
 
+The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), which a test holds against the server, and
+[SDK.md](SDK.md) shows how to use the server from Python.
+
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/v1/chat/completions` | generation, streaming or not |

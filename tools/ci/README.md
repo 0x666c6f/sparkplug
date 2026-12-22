@@ -14,6 +14,7 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 | `cuda` | the same clippy with every feature on: the FFI layer and the device tests type-check, and so does the code behind `rdma` and other opt-in features. `SPARKPLUG_CUDA_CHECK_ONLY=1` keeps `build.rs` from calling nvcc, so the kernels are not compiled |
 | `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
 | `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc; without nvcc it says what it leaves out |
+| `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models. One test skips by name for as long as the server refuses `response_format` |
 
 ## Skipping is a failure
 

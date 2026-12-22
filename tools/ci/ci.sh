@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What has to pass on a machine without a GPU. Every stage runs, also after one has failed.
 #
-#   tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels]      (no stage named: all five)
+#   tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels] [sdk]      (no stage named: all six)
 #
 # See tools/ci/README.md.
 set -uo pipefail
@@ -13,15 +13,15 @@ stages=()
 suite_args=()
 for arg in "$@"; do
   case $arg in
-    fmt | clippy | cuda | test | kernels) stages+=("$arg") ;;
+    fmt | clippy | cuda | test | kernels | sdk) stages+=("$arg") ;;
     --no-model-files) suite_args+=("$arg") ;;
     *)
-      echo "usage: tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels]" >&2
+      echo "usage: tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels] [sdk]" >&2
       exit 2
       ;;
   esac
 done
-((${#stages[@]})) || stages=(fmt clippy cuda test kernels)
+((${#stages[@]})) || stages=(fmt clippy cuda test kernels sdk)
 
 stage() {
   case $1 in
@@ -41,6 +41,7 @@ stage() {
         echo "no nvcc: the kernel budget was not checked"
       fi
       ;;
+    sdk) python3 -B -m unittest discover -s sdk/python/tests ;;
   esac
 }
 
