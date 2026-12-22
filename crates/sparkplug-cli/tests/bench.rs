@@ -564,16 +564,22 @@ fn bench_over_http_records_the_k_a_sparkplug_server_drafted_at() {
         assert_eq!(code(&o), 4, "the reference backend is measured and not judged: {}\n{}", stdout(&o), stderr(&o));
         json(&report)
     };
-    let two = measure(&[]);
+    let two = measure(&["--k-policy", "fixed"]);
     assert_eq!((two["k"].as_u64(), two["mode"].as_str(), two["artifact"]["arch"].as_str()), (Some(2), Some("speculative"), Some("tiny_fixture")));
     assert!(two["mtp"]["steps"].as_u64().unwrap() > 0 && two["mtp"]["drafted"][1].as_u64().unwrap() > 0, "{}", two["mtp"]);
+    // Where the engine picks K, as `serve` lets it unless told otherwise, the counters say what became of it.
+    let auto = measure(&[]);
+    assert_eq!(auto["k"], "auto");
+    assert!(auto["mtp"]["steps"].as_u64().unwrap() > 0 && auto["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", auto["mtp"]);
     let zero = measure(&["--mtp-k", "0"]);
     assert_eq!((zero["k"].as_u64(), zero["mode"].as_str(), zero["mtp"]["drafted"].to_string()), (Some(0), Some("lossless_k0"), "[0,0]".into()));
-    // Without telemetry its counters stand still: that is not K = 0, and the K it names is all there is.
-    let silent = measure(&["--no-telemetry", "--k-policy", "fixed"]);
-    assert_eq!((silent["k"].as_u64(), silent.get("mtp").is_none()), (Some(2), true), "{}", silent["mtp"]);
-    // Where the engine picks K it names none.
-    assert!(measure(&["--no-telemetry"])["k"].is_null());
+    // Without telemetry its counters stand still: that is not K = 0, and what it says of K is all there is.
+    let silent = |policy: &str| {
+        let r = measure(&["--no-telemetry", "--k-policy", policy]);
+        assert!(r.get("mtp").is_none(), "{}", r["mtp"]);
+        r["k"].clone()
+    };
+    assert_eq!((silent("fixed"), silent("auto")), (2.into(), "auto".into()));
 }
 
 #[test]
