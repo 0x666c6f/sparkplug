@@ -8,13 +8,13 @@
 //! Every chain on offer is compared with the tokens that were emitted, whether it ran or not: a
 //! kind of match that stopped paying is taken up again when it would have paid.
 use crate::acceptance::{Acceptance, Agreement, Kind, Priors};
-use crate::lookup::{LookupConfig, LookupIndex};
+use crate::lookup::{LookupConfig, LookupIndex, LookupMatch};
 use crate::trace::{CopyTrace, Mark};
 use crate::{SpecError, TokenId};
 
 /// The most drafts one window holds: the step control block has 8 rows (`SpkStepCtl`).
 pub const MAX_WINDOW_DRAFTS: usize = 7;
-/// Chains a sequence can have on offer at once.
+/// Chains a sequence can have on offer at once ([`Copies::offer`]).
 pub const MAX_CHAINS: usize = 2;
 
 /// Where a chain of drafts comes from.
@@ -24,22 +24,34 @@ pub enum Source {
     Match = 0,
     /// The rest of a copy that broke.
     Resumed = 1,
+    /// Behind another occurrence of the suffix, which went on differently ([`Copies::other`]).
+    Other = 2,
     /// The model's own drafter.
-    Mtp = 2,
+    Mtp = 3,
+}
+
+impl Source {
+    pub const COUNT: usize = 4;
 }
 
 /// Drafts one after the other, each with the probability that it holds given the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Chain {
     pub source: Source,
+    /// Tokens before the first draft that speak for it: of the match, or of the copy that came
+    /// back and one more.
+    pub len: u32,
     pub drafts: usize,
     pub tokens: [TokenId; MAX_WINDOW_DRAFTS],
     pub given: [f64; MAX_WINDOW_DRAFTS],
 }
 
 impl Chain {
-    pub const NONE: Chain = Chain { source: Source::Match, drafts: 0, tokens: [0; MAX_WINDOW_DRAFTS], given: [0.0; MAX_WINDOW_DRAFTS] };
+    pub const NONE: Chain = Chain { source: Source::Match, len: 0, drafts: 0, tokens: [0; MAX_WINDOW_DRAFTS], given: [0.0; MAX_WINDOW_DRAFTS] };
 }
+
+/// The kinds of a chain's drafts.
+type Kinds = [Kind; MAX_WINDOW_DRAFTS];
 
 /// What the drafts go by besides the longest match. Without either, no token but the last of a
 /// step is looked up.
@@ -68,7 +80,7 @@ pub struct Copies {
     known: bool,
     n: usize,
     chains: [Chain; MAX_CHAINS],
-    kinds: [[Kind; MAX_WINDOW_DRAFTS]; MAX_CHAINS],
+    kinds: [Kinds; MAX_CHAINS],
 }
 
 impl Copies {
@@ -154,23 +166,34 @@ impl Copies {
     }
 
     /// The kinds of the drafts of each chain in [`offered`](Self::offered).
-    pub fn kinds(&self) -> &[[Kind; MAX_WINDOW_DRAFTS]] {
+    pub fn kinds(&self) -> &[Kinds] {
         &self.kinds[..self.offered().len()]
+    }
+
+    /// The chain behind the longest earlier occurrence of the suffix that went on with none of the
+    /// tokens `not`: a guess for the case that those are wrong. How often its first draft is right
+    /// *then* is not in `given[0]`, which is the rate of its kind at large.
+    pub fn other(&self, not: &[TokenId]) -> Option<Chain> {
+        let m = self.index.other_match(not)?;
+        Some(self.behind(Source::Other, &m).0)
     }
 
     fn look_up(&mut self) {
         self.n = 0;
         let matched = self.index.longest_match();
         if let Some(m) = matched {
-            let first = self.index.token(m.source).unwrap_or_default();
-            let agreement = Agreement::of(self.index.followed_by(first, m.len));
-            self.add(Source::Match, m.source, m.len, Kind::matched(agreement, self.mark(m.source), m.len));
+            self.add(self.behind(Source::Match, &m));
         }
         if let Some(r) = self.trace.resumption(&self.index).filter(|r| self.evidence.resume && matched.is_none_or(|m| m.source != r.source)) {
             let mark = self.mark(r.source);
             let first = if r.again == 0 { Kind::replaced(mark) } else { Kind::resumed(mark, r.again) };
-            self.add(Source::Resumed, r.source, 1 + r.again, first);
+            self.add(self.chain(Source::Resumed, r.source, 1 + r.again, first));
         }
+    }
+
+    fn add(&mut self, (chain, kinds): (Chain, Kinds)) {
+        (self.chains[self.n], self.kinds[self.n]) = (chain, kinds);
+        self.n += 1;
     }
 
     fn mark(&self, position: u64) -> Mark {
@@ -181,21 +204,28 @@ impl Copies {
         }
     }
 
+    /// The chain behind the match `m`.
+    fn behind(&self, source: Source, m: &LookupMatch) -> (Chain, Kinds) {
+        let first = self.index.token(m.source).unwrap_or_default();
+        let agreement = Agreement::of(self.index.followed_by(first, m.len));
+        self.chain(source, m.source, m.len, Kind::matched(agreement, self.mark(m.source), m.len))
+    }
+
     /// The chain copied from position `from` on, behind `len` tokens that match. One that reaches
     /// the end of the sequence goes on from its own start.
-    fn add(&mut self, source: Source, from: u64, len: u32, first: Kind) {
+    fn chain(&self, source: Source, from: u64, len: u32, first: Kind) -> (Chain, Kinds) {
         let period = self.index.len() - from;
-        let mut chain = Chain { source, drafts: MAX_WINDOW_DRAFTS, ..Chain::NONE };
-        let kinds = &mut self.kinds[self.n];
+        let mut chain = Chain { source, len, drafts: MAX_WINDOW_DRAFTS, ..Chain::NONE };
+        let mut kinds = [first; MAX_WINDOW_DRAFTS];
         for (i, kind) in kinds.iter_mut().enumerate() {
             let at = from + i as u64 % period;
-            let mark = if self.evidence.marks { self.trace.mark(at) } else { Mark::New };
-            *kind = if i == 0 { first } else { Kind::matched(Agreement::Sole, mark, len.saturating_add(i as u32)) };
+            if i > 0 {
+                *kind = Kind::matched(Agreement::Sole, self.mark(at), len.saturating_add(i as u32));
+            }
             chain.tokens[i] = self.index.token(at).unwrap_or_default();
             chain.given[i] = self.acceptance.rate(*kind);
         }
-        self.chains[self.n] = chain;
-        self.n += 1;
+        (chain, kinds)
     }
 }
 

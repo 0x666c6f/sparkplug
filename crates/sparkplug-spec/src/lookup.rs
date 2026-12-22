@@ -414,7 +414,16 @@ impl LookupIndex {
         if self.len == 0 || self.len - 1 < self.floor {
             return Cursor::Missing;
         }
+        let (found, steps) = self.longest(&[]);
+        self.stats.chain_steps += steps;
+        found.map_or(Cursor::Missing, |(len, end)| Cursor::At { end, len })
+    }
+
+    /// Length and end of the longest earlier occurrence of the suffix that none of `not` followed,
+    /// the most recent among equals, and the occurrences examined.
+    fn longest(&self, not: &[TokenId]) -> (Option<(u32, u64)>, u64) {
         let max_match = self.cfg.max_match;
+        let mut examined = 0;
         for j in (0..self.n_orders).rev() {
             let o = self.orders[j];
             if self.len < o as u64 {
@@ -424,17 +433,27 @@ impl LookupIndex {
             // first: the longest of them is the longest match there is.
             let mut best = (0u32, 0u64);
             let (_, steps) = self.walk(j, |pos, len| {
-                if len >= o && len > best.0 {
+                if len >= o && len > best.0 && !not.contains(&self.tok(pos + 1)) {
                     best = (len, pos);
                 }
                 best.0 < max_match
             });
-            self.stats.chain_steps += steps as u64;
+            examined += steps as u64;
             if best.0 > 0 {
-                return Cursor::At { end: best.1, len: best.0 };
+                return (Some(best), examined);
             }
         }
-        Cursor::Missing
+        (None, examined)
+    }
+
+    /// The longest earlier occurrence of the current suffix that went on with none of the tokens
+    /// `not`, the most recent among equals: the next guess where the longest match's is wrong.
+    pub fn other_match(&self, not: &[TokenId]) -> Option<LookupMatch> {
+        if self.len == 0 || self.len - 1 < self.floor {
+            return None;
+        }
+        let (len, end) = self.longest(not).0?;
+        Some(LookupMatch { source: end + 1, len, distance: self.len - 1 - end })
     }
 
     /// The longest earlier occurrence of the current suffix, the most recent among equals.
