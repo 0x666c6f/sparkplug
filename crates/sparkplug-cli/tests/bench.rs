@@ -343,6 +343,7 @@ fn bench_all_runs_every_suite_into_one_report() {
     let (report, md, trace) = (dir.path().join("all.json"), dir.path().join("all.md"), dir.path().join("all.jsonl"));
     let flags = ["--mtp-k", "0", "--passes", "1", "--max-tokens", "4", "--prefill-tokens", "64", "--duration", "2", "--max-concurrency", "2", "--no-cold-disk"];
     let mut with_reports = flags.to_vec();
+    with_reports.extend(["--prompt", "Tell me about rivers."]);
     with_reports.extend(["--report", s(&report), "--report-md", s(&md), "--trace-out", s(&trace), "--gate"]);
     let o = bench(&artifact, "all", &with_reports);
     // Nothing failed; on the reference backend nothing is judged either.
@@ -353,21 +354,32 @@ fn bench_all_runs_every_suite_into_one_report() {
         "temperature 0.6",
         "suite prefill",
         "suite cold-start",
+        "suite exactness",
         "suite soak",
-        "suite all ran decode (temperature 0 and 0.6), prefill, cold-start, soak",
+        "suite all ran decode (temperature 0 and 0.6), prefill, cold-start, exactness, soak",
     ] {
         assert!(out.contains(suite), "missing {suite:?} in\n{out}");
     }
     let r = json(&report);
     assert_eq!(r["suite"], "all");
-    assert_eq!(r["suites"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["cold-start", "decode", "decode-t0.6", "prefill", "soak"]);
+    assert_eq!(
+        r["suites"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
+        ["cold-start", "decode", "decode-t0.6", "exactness", "prefill", "soak"]
+    );
     assert!(r.get("passes").is_none(), "with several suites nothing sits at the top level");
-    assert_eq!((r["mode"].as_str(), r["k"].as_u64()), (Some("lossless_k0"), Some(0)), "the starts of cold-start generate nothing and name no mode");
+    let mode = |suite: &str| (r["suites"][suite]["mode"].as_str().unwrap(), r["suites"][suite]["k"].as_u64());
+    assert_eq!((mode("decode"), mode("cold-start"), mode("exactness")), (("lossless_k0", Some(0)), ("none", None), ("speculative", Some(2))));
+    assert_eq!((r["mode"].as_str(), r["k"].is_null()), (Some("mixed"), true), "exactness speculates whatever --mtp-k says");
+    // Its gate has its own prompts and the full head, whatever the other suites were given.
+    let x = &r["suites"]["exactness"];
+    assert_eq!((x["prompt_source"].as_str(), x["prompts"].as_array().unwrap().len(), x["full_head"].as_bool()), (Some("builtin"), 32, Some(true)));
+    assert_eq!((x["differing_prompts"].as_u64(), r["suites"]["decode"]["prompt_source"].as_str()), (Some(0), Some("flag")));
+    assert_eq!(r["config"]["engine"]["no_head_screen"], false, "the other suites ran as asked");
     assert_eq!(r["suites"]["decode-t0.6"]["temperature"].as_f64().map(|t| (t * 10.0).round()), Some(6.0));
     assert_eq!(r["suites"]["soak"]["errors"], 0);
     assert_eq!(r["suites"]["soak"]["invariant_violations"], 0);
     let ids: Vec<&str> = r["gates"].as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["G-D0", "G-C3", "G-S1"], "decode at 0.6 and a 64-token probe carry no gate at K = 0");
+    assert_eq!(ids, ["G-D0", "G-C3", "G-X1", "G-S1"], "decode at 0.6 and a 64-token probe carry no gate at K = 0");
     assert_eq!(r["verdict"], "not_judged");
     for key in ["decode.warm.decode_tok_s", "decode-t0.6.warm.decode_tok_s", "prefill.64.ttft_median_s", "cold-start.total_median_s", "soak.requests"] {
         assert!(r["metrics"][key].is_number(), "{key} in {}", r["metrics"]);
@@ -424,6 +436,7 @@ fn bench_over_http_measures_any_openai_compatible_server() {
     let o = bench_url(&open.url, "all", &flags);
     assert_eq!(code(&o), 8, "{}\n{}", stdout(&o), stderr(&o));
     assert!(stdout(&o).contains("suite all ran decode (temperature 0 and 0.6), prefill, soak;"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("cold-start and exactness need the artifact"), "{}", stdout(&o));
     assert!(stderr(&o).contains("not established by this run") && stderr(&o).contains("gate G-S1"), "{}", stderr(&o));
     let r = json(&all);
     assert_eq!(

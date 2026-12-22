@@ -24,9 +24,10 @@ const GATE_PROMPTS: usize = 32;
 const GATE_MAX_TOKENS: u32 = 256;
 const GATE_K: u8 = 2;
 
-/// The built-in prompt set: prose, lists, code, arithmetic, dialogue and languages other than
-/// English — texts whose continuations have confident stretches (where drafts are accepted) and
-/// open ones (where they are not).
+/// The built-in prompt set, and the gate's: prose, lists, code, arithmetic, dialogue and languages
+/// other than English — texts whose continuations have confident stretches (where drafts are
+/// accepted) and open ones (where they are not). Any 32 lines of a file would not be: 32 times the
+/// same line is one prompt.
 const PROMPTS: [&str; GATE_PROMPTS] = [
     "Write a detailed, step-by-step explanation of how a hybrid state-space and attention language model generates text one token at a time, including what is cached between steps and why.",
     "Write a Python function that parses a CSV file with a header row and returns a list of dictionaries, handling quoted fields and embedded commas. Include a short docstring and an example of use.",
@@ -102,19 +103,40 @@ fn prompts(a: &BenchArgs) -> Result<(Vec<String>, String)> {
     }
 }
 
+/// What G-X1 is judged from.
+#[derive(Clone, Copy)]
+struct Compared {
+    /// Prompts whose tokens differ.
+    differing: usize,
+    k: u8,
+    prompts: usize,
+    /// They are the built-in set.
+    builtin: bool,
+    max_tokens: u32,
+    /// Generations that stopped before `max_tokens`.
+    short: usize,
+    full_head: bool,
+}
+
 /// The verdict of G-X1 from what ran: a difference fails it whatever the protocol; identical
 /// tokens establish it only as the gate's protocol on a judged backend.
-fn gate(differing: usize, k: u8, prompts: usize, max_tokens: u32, short: usize, unjudged: Option<Why>) -> Gate {
-    let protocol = if k == 0 {
+fn gate(c: Compared, unjudged: Option<Why>) -> Gate {
+    let protocol = if c.k == 0 {
         Some(Why::Protocol("this artifact and backend run K = 0: there is no speculation to compare".into()))
-    } else if k != GATE_K || prompts != GATE_PROMPTS || max_tokens != GATE_MAX_TOKENS || short > 0 {
+    } else if c.k != GATE_K || !c.builtin || c.max_tokens != GATE_MAX_TOKENS || c.short > 0 || !c.full_head {
         Some(Why::Protocol(format!(
-            "the gate is K = {GATE_K} on {GATE_PROMPTS} prompts × {GATE_MAX_TOKENS} tokens; this run: K = {k}, {prompts} prompts, max_tokens {max_tokens}, {short} generations stopped early"
+            "the gate is K = {GATE_K} with the full head on the {GATE_PROMPTS} built-in prompts × {GATE_MAX_TOKENS} tokens; this run: K = {}, {} head, {} {} prompts, max_tokens {}, {} generations stopped early",
+            c.k,
+            if c.full_head { "full" } else { "screened" },
+            c.prompts,
+            if c.builtin { "built-in" } else { "other" },
+            c.max_tokens,
+            c.short
         )))
     } else {
         None
     };
-    let c = Criterion::new("prompts whose tokens differ from K = 0", differing as f64, Cmp::AtMost, 0.0, "").withheld_if_held(unjudged.or(protocol));
+    let c = Criterion::new("prompts whose tokens differ from K = 0", c.differing as f64, Cmp::AtMost, 0.0, "").withheld_if_held(unjudged.or(protocol));
     Gate::new("G-X1", "temperature 0, full head: K = 2 and K = 0 emit identical tokens on 32 prompts × 256 tokens", vec![c])
 }
 
@@ -126,8 +148,9 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     let k = m.engine.info().effective_k(if a.engine.mtp_k == 0 { GATE_K } else { a.engine.mtp_k });
     let mut s = Section { name: "exactness".into(), target: info.clone(), mode: "speculative".into(), k: Some(k), ..Section::default() };
     s.headline = format!(
-        "sparkplug bench · suite exactness · {} · K = {k} against K = 0 · temperature 0 · full head · {} prompts × {} tokens",
+        "sparkplug bench · suite exactness · {} · K = {k} against K = 0 · temperature 0 · {} head · {} prompts × {} tokens",
         info.describe(),
+        if a.engine.no_head_screen { "full" } else { "screened" },
         texts.len(),
         a.max_tokens
     );
@@ -169,8 +192,11 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
         tokens,
         mean_a
     ));
-    s.gates = vec![gate(differing, k, texts.len(), a.max_tokens, short, info.unjudged())];
+    let builtin = texts.iter().map(String::as_str).eq(PROMPTS);
+    let full_head = a.engine.no_head_screen;
+    s.gates = vec![gate(Compared { differing, k, prompts: texts.len(), builtin, max_tokens: a.max_tokens, short, full_head }, info.unjudged())];
     let b = &mut s.body;
+    b.insert("full_head".into(), json!(full_head));
     b.insert("prompt_source".into(), json!(source));
     b.insert("prompts".into(), json!(rows));
     b.insert("max_tokens".into(), json!(a.max_tokens));
@@ -190,19 +216,26 @@ mod tests {
 
     #[test]
     fn a_difference_fails_the_gate_whatever_ran_and_identity_needs_the_protocol() {
-        let v = |differing, k, prompts, max_tokens, short, unjudged| gate(differing, k, prompts, max_tokens, short, unjudged).verdict();
-        assert_eq!(v(0, 2, 32, 256, 0, None), Verdict::Pass);
-        assert_eq!(v(1, 2, 32, 256, 0, None), Verdict::Fail);
-        // Fewer prompts, fewer tokens, another K, a generation that stopped early, the reference
-        // backend: identical tokens are reported, the gate is not established.
-        assert_eq!(v(0, 2, 3, 256, 0, None), Verdict::NotJudged);
-        assert_eq!(v(0, 2, 32, 64, 0, None), Verdict::NotJudged);
-        assert_eq!(v(0, 1, 32, 256, 0, None), Verdict::NotJudged);
-        assert_eq!(v(0, 2, 32, 256, 1, None), Verdict::NotJudged);
-        assert_eq!(v(0, 2, 32, 256, 0, Some(Why::Backend)), Verdict::NotJudged);
-        assert_eq!(v(0, 0, 32, 256, 0, None), Verdict::NotJudged, "no drafter: nothing was compared");
+        let protocol = Compared { differing: 0, k: 2, prompts: 32, builtin: true, max_tokens: 256, short: 0, full_head: true };
+        assert_eq!(gate(protocol, None).verdict(), Verdict::Pass);
+        assert_eq!(gate(Compared { differing: 1, ..protocol }, None).verdict(), Verdict::Fail);
+        // Identical tokens off the protocol are reported; the gate is not established.
+        for (off, says) in [
+            (Compared { prompts: 3, builtin: false, ..protocol }, "3 other prompts"),
+            (Compared { builtin: false, ..protocol }, "32 other prompts"),
+            (Compared { max_tokens: 64, ..protocol }, "max_tokens 64"),
+            (Compared { k: 1, ..protocol }, "this run: K = 1"),
+            (Compared { short: 1, ..protocol }, "1 generations stopped early"),
+            (Compared { full_head: false, ..protocol }, "screened head"),
+            (Compared { k: 0, ..protocol }, "there is no speculation to compare"),
+        ] {
+            let g = gate(off, None);
+            assert!(g.verdict() == Verdict::NotJudged && g.line().contains(says), "{}", g.line());
+        }
+        assert_eq!(gate(protocol, Some(Why::Backend)).why(), Some(Why::Backend));
         // A difference is a defect on any backend and at any size.
-        assert_eq!(v(2, 2, 3, 64, 0, Some(Why::Backend)), Verdict::Fail);
+        let small = Compared { differing: 2, prompts: 3, builtin: false, max_tokens: 64, ..protocol };
+        assert_eq!(gate(small, Some(Why::Backend)).verdict(), Verdict::Fail);
     }
 
     #[test]
@@ -211,5 +244,6 @@ mod tests {
         p.sort_unstable();
         p.dedup();
         assert_eq!(p.len(), GATE_PROMPTS);
+        assert_eq!(target::fingerprint(&PROMPTS.join("\n")), "200b51c892e94487", "another set is another gate: its results do not compare with M2_NOTES.md §1");
     }
 }

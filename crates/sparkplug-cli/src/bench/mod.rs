@@ -143,6 +143,15 @@ fn gate_exit(sections: &[Section]) -> Result<u8> {
     }
 }
 
+/// The exactness suite within `--suite all`: its gate has its own prompts and its own head, whatever
+/// the other suites were given.
+fn exactness_of_all(a: &mut BenchArgs) -> Result<Section> {
+    let (prompt, file, no_screen) = (a.prompt.take(), a.prompt_file.take(), std::mem::replace(&mut a.engine.no_head_screen, true));
+    let s = exactness::run(a);
+    (a.prompt, a.prompt_file, a.engine.no_head_screen) = (prompt, file, no_screen);
+    s
+}
+
 pub fn run(mut a: BenchArgs) -> Result<u8> {
     if a.seeds.is_empty() {
         return Err(Fail::new(USAGE, "--seeds needs at least one seed"));
@@ -191,12 +200,14 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
             emit(prefill::run(&a)?);
             if a.url.is_none() {
                 emit(coldstart::run(&a)?);
+                emit(exactness_of_all(&mut a)?);
             }
             emit(soak::run(&a)?);
             println!(
-                "suite all ran decode (temperature {} and 0.6), prefill, {}soak; kernels, parity and residency profile, shadow or reload the device and are run on their own\n",
+                "suite all ran decode (temperature {} and 0.6), prefill, {}soak; kernels, parity and residency profile, shadow or reload the device and are run on their own{}\n",
                 a.temperature,
-                if a.url.is_none() { "cold-start, " } else { "" }
+                if a.url.is_none() { "cold-start, exactness, " } else { "" },
+                if a.url.is_none() { "" } else { ", and cold-start and exactness need the artifact" }
             );
         }
     }
