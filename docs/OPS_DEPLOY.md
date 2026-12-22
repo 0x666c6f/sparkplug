@@ -473,7 +473,9 @@ model is the version for a machine without a GPU.
   bytes when conversations are to be saved. They have to be answered all the same. Without `--disk` "full" means that
   every write of the server to a file fails, after which it saves nothing until the restart. With `--disk DIR`, the root
   of a file system that nobody else uses and that has 17 GiB free, the soak puts the SSD prefix cache there and fills it
-  to the last byte. When it has room again the server has to save by itself what it could not.
+  to the last byte. When it has room again the server has to save by itself what it could not. As root, an image makes one:
+  `truncate -s 20G soak.img && mkfs.ext4 -q soak.img && mount -o loop soak.img /mnt`. (Not done here for want of root: the
+  figures below are from a FUSE file system of that size.)
 - **The restarts**: a drain with a conversation in every slot, half of them in the middle of an answer, and a SIGKILL.
   Both times the conversations have to go on: the same answers as before, and their prompts from the SSD.
 - **What it looks at**: the clients' errors and invariants, `/healthz` and `/metrics` every few seconds, the committed
