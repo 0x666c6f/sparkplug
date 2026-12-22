@@ -197,7 +197,7 @@ __device__ __forceinline__ int digit_pair(uint32_t u, uint32_t t) {
 
 constexpr uint32_t kU4Warps = 24;          /* per block; two blocks per SM */
 constexpr uint32_t kU4Blocks = 96;
-
+constexpr uint32_t kU4RowsWarps = 24;      /* of a window's kernel (`k_linear_u4_rows`), at most; one block per SM */
 
 /* The codes of a lane's two tile rows in a stored word, a byte each and in column order: row g
  * from nibbles 0, 1, 4, 5 and row g + 8 from nibbles 2, 3, 6, 7 (WEIGHT_FORMAT.md §6.2). */
@@ -219,6 +219,11 @@ uint32_t decode_ksplit(int fmt, uint32_t hint, uint32_t tiles, uint32_t groups, 
 }
 
 uint32_t u4_smem(uint32_t groups) { return 4u * (groups * 70u + kU4Warps * 80u); }
+
+/* The same for a window (`k_linear_u4_rows`). */
+uint32_t u4_rows_smem(uint32_t groups, uint32_t rows, uint32_t warps) {
+  return 4u * (((rows + 1u) / 2u) * groups * 64u + rows * groups * 6u + warps * (64u + 16u * rows));
+}
 
 /* One activation row over INT4 whose scale and zero-point arrays are whole lines: the 4-bit path. */
 bool u4_applies(const LinP& p, uint32_t rows, bool commit) {
@@ -275,7 +280,7 @@ SpkLinearArgs linear_rows(const SpkLinearArgs& a, uint32_t r, uint32_t m) {
 /* ---- the rows of a step program over several slots (k03_batch.cu) --------------------------------- */
 
 /* Whether the batch kernels take the call: tiles, more rows than the kernels of k03_linear.cu
- * serve in one launch, and no more than SPK_STEP_ROWS. */
+ * serve in one launch over this matrix, and no more than SPK_STEP_ROWS. */
 bool spk_linear_batch_takes(const SpkLinearArgs* a);
 SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a);
 

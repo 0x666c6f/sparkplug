@@ -1,5 +1,6 @@
 /* k03_batch.cu — K03 over the rows of a step program for several slots: 5 … 24 of them, 1 + K per
- * slot (ADR-003). The weights are streamed once for all rows.
+ * slot (ADR-003), and one slot's window over a matrix too wide for the kernel of a window. The
+ * weights are streamed once for all rows.
  *
  * Every row comes out bit for bit as it does alone (k03_linear.cu), which is what makes a slot's
  * tokens independent of the company it decodes in. So a row's arithmetic is that file's: the same
@@ -23,7 +24,7 @@
 namespace {
 
 constexpr uint32_t kBatchRows = SPK_STEP_ROWS;
-constexpr uint32_t kWindowRows = 4;        /* the most a kernel of k03_linear.cu serves in one launch, whatever the matrix */
+constexpr uint32_t kWindowRows = 4;        /* the most a kernel of k03_linear.cu serves in one launch */
 constexpr uint32_t kBatchBlocks = 48;      /* one block per SM: the staging takes most of its shared memory */
 constexpr uint32_t kBatchKs = 12;          /* the largest column split */
 
@@ -488,13 +489,15 @@ SpkStatus launch_fp16_batch(SpkRt* rt, BatchP bp) {
 
 bool spk_linear_batch_takes(const SpkLinearArgs* a) {
   const SpkWeight& w = a->w;
-  if (a->row_sel == SPK_ROWS_COMMIT || a->rows <= kWindowRows || a->rows > kBatchRows || w.n % 16u || w.k % 32u) return false;
+  if (a->row_sel == SPK_ROWS_COMMIT || a->rows < 2u || a->rows > kBatchRows || w.n % 16u || w.k % 32u) return false;
   if (w.format != SPK_FMT_INT4G32_T16 && w.format != SPK_FMT_MXFP8_T16) return false;
   const int fmt = w.format == SPK_FMT_INT4G32_T16 ? W_INT4 : W_MXFP8;
   const uint32_t tiles = w.n / 16u, groups = w.k / 32u;
   const bool u4 = fmt == W_INT4 && u4_applies(linear_params(a), 1u, false);
   const uint32_t ks = u4 ? u4_ksplit(tiles, groups) : decode_ksplit(fmt, a->ksplit, tiles, groups, w.k);
   if ((uint64_t)w.n * a->rows * ks * 4u > SPK_LINEAR_PARTS_BYTES) return false;
+  /* A window is with `k_linear_u4_rows` as long as that kernel stages all of it. */
+  if (a->rows <= kWindowRows) return u4 && u4_rows_smem(groups, a->rows, kU4RowsWarps) > kSmemLimit;
   /* The FP16 path serves as many rows as its block stages, up to 8, in one launch already. */
   return u4 || a->rows > 8u || decode_smem(fmt, ks, a->rows, w.k) > kSmemLimit;
 }
@@ -506,7 +509,9 @@ SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a) {
   bp.parts = (float*)rt->linear_parts[rt->lane ? 1 : 0];
   if (a->w.format == SPK_FMT_INT4G32_T16 && u4_applies(bp.l, 1u, false)) {
     bp.l.ksplit = u4_ksplit(tiles, groups);
-    if (rows <= 6u) {
+    if (rows <= 4u) {
+      SPK_TRY((launch_u4_batch<2, 24>(rt, bp)));
+    } else if (rows <= 6u) {
       SPK_TRY((launch_u4_batch<3, 24>(rt, bp)));
     } else if (rows <= 8u) {
       SPK_TRY((launch_u4_batch<4, 24>(rt, bp)));
