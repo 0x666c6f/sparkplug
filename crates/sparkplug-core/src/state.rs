@@ -186,7 +186,11 @@ pub trait StatePool: Send {
     fn checkpoint_staging(&self) -> Dev;
     /// Moves checkpoints a prefill pass wrote to staging into the store, after the pass has
     /// completed and before it is committed.
-    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError>;
+    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+        self.absorb_checkpoints_at(lease, 0, positions, sink)
+    }
+    /// Absorb only this segment's records, starting at `record` in the shared staging buffer.
+    fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError>;
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
     /// One bounded unit of the work the pool keeps for idle time. The engine calls it while no
     /// request is active and the queue is empty; a request that arrives meanwhile waits for one
@@ -911,10 +915,10 @@ impl StatePool for HostStatePool {
         self.staging.map_or(0, |b| b.dev)
     }
 
-    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+    fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
         let Some(staging) = self.staging else { return Ok(()) };
         let rb = self.geom.recurrent_bytes;
-        let n = positions.len().min(MAX_PASS_CHECKPOINTS);
+        let n = positions.len().min(MAX_PASS_CHECKPOINTS.saturating_sub(record));
         let from = self.slots[lease.slot as usize].history.len() as Position;
         // Ascending: the last two are the slot's most recent grid positions, its tails.
         for (k, &p) in positions.iter().enumerate().take(n) {
@@ -924,7 +928,7 @@ impl StatePool for HostStatePool {
                 continue;
             }
             let tail = if k + TAILS >= n { TAIL } else { 0 };
-            self.put(lease.slot, p, tail | self.roles_at(lease, p), staging.slice(k as u64 * rb, rb), sink)?;
+            self.put(lease.slot, p, tail | self.roles_at(lease, p), staging.slice((record + k) as u64 * rb, rb), sink)?;
         }
         Ok(())
     }

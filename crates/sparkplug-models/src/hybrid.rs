@@ -18,7 +18,7 @@ use sparkplug_core::backend::*;
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
-use sparkplug_core::ids::{ArchId, Position, RecipeId, TokenId};
+use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::layouts::q2_gather_rows;
 use sparkplug_core::numerics::{bf16_slice_to_f32, sigmoid};
 use sparkplug_core::reference::k13::{DRAFT_SCREEN_BLOCKS, DRAFT_SCREEN_CAP, DRAFT_SCREEN_MAX_D, DRAFT_SCREEN_MAX_VOCAB};
@@ -683,6 +683,7 @@ impl ModelArch for HybridArch {
         Ok(Box::new(BoundHybrid {
             dims: self.dims.clone(),
             ring_entries: self.window.ring_entries as u32,
+            recurrent_bytes: self.state_geometry().recurrent_bytes,
             embed: w(TensorRole::EmbedTok, None)?,
             head: w(TensorRole::HeadInt4, None)?,
             final_norm: addr(TensorRole::FinalNorm, None)?,
@@ -879,6 +880,7 @@ struct Screen {
 struct BoundHybrid {
     dims: HybridDims,
     ring_entries: u32,
+    recurrent_bytes: u64,
     embed: SpkWeight,
     head: SpkWeight,
     final_norm: Dev,
@@ -910,15 +912,15 @@ enum Epi {
 /// How one pass is run: a prefill window, or the windows of a decode step's entries, one after
 /// the other.
 #[derive(Clone, Copy)]
-enum Pass {
-    Prefill(PrefillRows),
+enum Pass<'a> {
+    Prefill(PrefillPass<'a>),
     Step { entries: u32, window: u32 },
 }
 
-impl Pass {
+impl Pass<'_> {
     fn rows(self) -> u32 {
         match self {
-            Pass::Prefill(p) => p.len,
+            Pass::Prefill(p) => p.rows(),
             Pass::Step { entries, window } => entries * window,
         }
     }
@@ -936,7 +938,7 @@ impl Pass {
         }
     }
     /// One row per entry of this step.
-    fn single(self) -> Pass {
+    fn single(self) -> Self {
         Pass::Step { entries: self.entries(), window: 1 }
     }
     /// The control blocks for kernels that may read them: prefill kernels run without one.
@@ -949,7 +951,7 @@ impl Pass {
     /// Where K11 finds the position of row 0.
     fn at(self) -> KvAt {
         match self {
-            Pass::Prefill(p) => KvAt::Absolute(p.start),
+            Pass::Prefill(_) => KvAt::Prefill,
             Pass::Step { .. } => KvAt::FromCtl(0),
         }
     }
@@ -958,7 +960,7 @@ impl Pass {
 /// The position of row 0 of a K11 launch.
 #[derive(Clone, Copy)]
 enum KvAt {
-    Absolute(Position),
+    Prefill,
     /// `ctl->position` plus this offset.
     FromCtl(u64),
 }
@@ -967,7 +969,7 @@ impl KvAt {
     /// `(start_position, from_ctl)`.
     fn args(self) -> (u64, u32) {
         match self {
-            KvAt::Absolute(p) => (p, 0),
+            KvAt::Prefill => (0, 0), // Absolute positions come from the individual segments.
             KvAt::FromCtl(o) => (o, 1),
         }
     }
@@ -1208,31 +1210,34 @@ impl BoundHybrid {
                 self.linear(sink, pass, *wqkv, b.xa, b.gdp_u, Epi::None)?;
                 let g = dm.gdp;
                 match pass {
-                    Pass::Prefill(p) => {
-                        let a = SpkGdpPrefillArgs {
-                            u: b.gdp_u,
-                            x: b.xa,
-                            out: b.gdp_o,
-                            records: b.gdp_rec,
-                            decay_beta: *decay_beta,
-                            conv: *conv,
-                            decay_params: *decay_params,
-                            o_norm_weight: *o_norm,
-                            slot: c.slot,
-                            ring_offset: *ring_offset,
-                            ring_in: p.ring_in,
-                            ring_out: p.ring_out,
-                            checkpoint_bitmap: c.checkpoint_bitmap,
-                            checkpoint_out: c.checkpoint_out,
-                            start_position: p.start,
-                            rows,
-                            heads: g.heads,
-                            key_dim: g.key_dim,
-                            value_dim: g.value_dim,
-                            householder: g.householder,
-                            d_model: dm.d_model,
-                        };
-                        sink.launch(&KernelCall::GdpPrefill(&a))?;
+                    Pass::Prefill(prefill) => {
+                        for segment in prefill.segments() {
+                            let (p, first) = (segment.prompt, segment.first);
+                            let a = SpkGdpPrefillArgs {
+                                u: b.gdp_u + bf16_rows(first, g.conv_channels() + g.o_dim()),
+                                x: b.xa + bf16_rows(first, dm.d_model),
+                                out: b.gdp_o + bf16_rows(first, g.o_dim()),
+                                records: b.gdp_rec,
+                                decay_beta: *decay_beta,
+                                conv: *conv,
+                                decay_params: *decay_params,
+                                o_norm_weight: *o_norm,
+                                slot: segment.slot(c),
+                                ring_offset: *ring_offset,
+                                ring_in: p.ring_in,
+                                ring_out: p.ring_out,
+                                checkpoint_bitmap: c.checkpoint_bitmap + 16 * segment.entry as u64,
+                                checkpoint_out: c.checkpoint_out + segment.record as u64 * self.recurrent_bytes,
+                                start_position: p.start,
+                                rows: p.len,
+                                heads: g.heads,
+                                key_dim: g.key_dim,
+                                value_dim: g.value_dim,
+                                householder: g.householder,
+                                d_model: dm.d_model,
+                            };
+                            sink.launch(&KernelCall::GdpPrefill(&a))?;
+                        }
                     }
                     Pass::Step { .. } => {
                         let a = SpkGdpDecodeArgs {
@@ -1309,7 +1314,28 @@ impl BoundHybrid {
             entry_rows: pass.entry_rows(),
             reserved: 0,
         };
-        sink.launch(&KernelCall::DsaIndex(&idx))?;
+        if let Pass::Prefill(prefill) = pass {
+            // Slot-local absolute positions bound both the append and the causal top-k.
+            // Score tiles are temporary and can be reused by the next launch.
+            for segment in prefill.segments() {
+                let r = segment.first;
+                let local = SpkDsaIndexArgs {
+                    slot: segment.slot(c),
+                    start_position: segment.prompt.start,
+                    rows: segment.prompt.len,
+                    qkv: b.qkv + bf16_rows(r, (dm.attn_heads + 2) * dm.head_dim),
+                    x: b.xa + bf16_rows(r, dm.d_model),
+                    q_idx: b.q_idx + bf16_rows(r, dm.idx_heads * dm.idx_dim),
+                    head_w: b.head_w + r as u64 * dm.idx_heads as u64 * F32,
+                    x_ln: b.x_ln + bf16_rows(r, dm.d_model),
+                    sel: b.sel + r as u64 * dm.idx_topk as u64 * 4,
+                    ..idx
+                };
+                sink.launch(&KernelCall::DsaIndex(&local))?;
+            }
+        } else {
+            sink.launch(&KernelCall::DsaIndex(&idx))?;
+        }
         Ok(())
     }
 
@@ -1333,7 +1359,22 @@ impl BoundHybrid {
             parts_floats: b.attn_parts_floats,
             entry_rows: pass.entry_rows(),
         };
-        sink.launch(&KernelCall::SmqaAttend(&att))?;
+        if let Pass::Prefill(prefill) = pass {
+            for segment in prefill.segments() {
+                let r = segment.first;
+                let local = SpkSmqaArgs {
+                    slot: segment.slot(c),
+                    rows: segment.prompt.len,
+                    qkv: b.qkv + bf16_rows(r, (dm.attn_heads + 2) * dm.head_dim),
+                    sel: b.sel + r as u64 * dm.idx_topk as u64 * 4,
+                    out: b.attn + bf16_rows(r, dm.attn_heads * dm.head_dim),
+                    ..att
+                };
+                sink.launch(&KernelCall::SmqaAttend(&local))?;
+            }
+        } else {
+            sink.launch(&KernelCall::SmqaAttend(&att))?;
+        }
         Ok(())
     }
 
@@ -1667,15 +1708,21 @@ impl BoundHybrid {
 
 impl BoundArch for BoundHybrid {
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError> {
-        if rows.len == 0 {
-            return Err(ArchError::Unsupported("empty prefill pass".into()));
-        }
-        let pass = Pass::Prefill(rows);
-        self.trunk(pass, sink)?;
-        if rows.mtp {
+        self.emit_prefill_pass(PrefillPass::new(&[rows])?, sink)
+    }
+
+    fn packs_prefill(&self) -> bool {
+        true
+    }
+
+    fn emit_prefill_pass(&self, prefill: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        self.trunk(Pass::Prefill(prefill), sink)?;
+        let successors = self.control.ids + if prefill.prompts().len() == 1 { 4 } else { prefill.rows() as u64 * 4 };
+        for (first, run) in prefill.mtp_runs() {
             let Some(m) = &self.mtp else { return Err(ArchError::Unsupported("the artifact has no MTP drafter".into())) };
-            // Row r pairs with the token after it: the id buffer, one id on.
-            self.mtp_append(m, pass, pass.at(), Ids::consecutive(self.control.ids + 4), self.bufs.fin, sink)?;
+            let ids = Ids::consecutive(successors + first as u64 * 4);
+            let hidden = self.bufs.fin + bf16_rows(first, self.dims.d_model);
+            self.mtp_append(m, Pass::Prefill(run), KvAt::Prefill, ids, hidden, sink)?;
         }
         Ok(())
     }

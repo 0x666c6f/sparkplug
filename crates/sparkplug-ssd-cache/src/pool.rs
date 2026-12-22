@@ -221,8 +221,8 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
         self.inner.checkpoint_staging()
     }
 
-    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
-        let absorbed = self.inner.absorb_checkpoints(lease, positions, sink);
+    fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+        let absorbed = self.inner.absorb_checkpoints_at(lease, record, positions, sink);
         let Some(ssd) = &mut self.ssd else { return absorbed };
         ssd.epoch += 1;
         ssd.checked(absorbed)
