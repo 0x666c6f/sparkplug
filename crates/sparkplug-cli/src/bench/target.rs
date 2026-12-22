@@ -139,6 +139,40 @@ pub fn metric(text: &str, series: &str) -> Option<f64> {
     text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.trim().parse().ok())
 }
 
+/// The decode steps a server took between two scrapes of its `/metrics`, and the drafts it verified
+/// and accepted in them, by position in the step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drafts {
+    pub steps: u64,
+    pub drafted: [u64; 2],
+    pub accepted: [u64; 2],
+}
+
+impl Drafts {
+    /// The K the steps ran at: the furthest position that was drafted.
+    pub fn k(&self) -> u8 {
+        self.drafted.iter().rposition(|n| *n > 0).map_or(0, |p| p as u8 + 1)
+    }
+
+    pub fn to_json(self) -> Value {
+        let rate = |p: usize| if self.drafted[p] > 0 { json!(self.accepted[p] as f64 / self.drafted[p] as f64) } else { Value::Null };
+        json!({"steps": self.steps, "drafted": self.drafted, "accepted": self.accepted, "acceptance_by_position": [rate(0), rate(1)]})
+    }
+}
+
+/// `None` for a server that does not count its steps: without telemetry a sparkplug server still
+/// exports these series, and they stand still.
+pub fn drafts_between(before: Option<&str>, after: Option<&str>) -> Option<Drafts> {
+    let (before, after) = (before?, after?);
+    let count = |series: &str| Some((metric(after, series)? - metric(before, series).unwrap_or(0.0)).max(0.0) as u64);
+    let steps = count("sparkplug_decode_step_seconds_count").filter(|n| *n > 0)?;
+    let both = |what: &str| {
+        let at = |p: usize| count(&format!("sparkplug_mtp_{what}_total{{position=\"{p}\"}}"));
+        Some([at(0)?, at(1)?])
+    };
+    Some(Drafts { steps, drafted: both("drafted")?, accepted: both("accepted")? })
+}
+
 /// The mode tag of the requests a server finished between two scrapes of its `/metrics`:
 /// `external` for a server that does not count requests by mode.
 pub fn mode_between(before: Option<&str>, after: Option<&str>) -> String {
@@ -349,6 +383,27 @@ mod tests {
         assert_eq!(mode_between(Some(&scrape(3, 1)), Some(&scrape(4, 7))), "mixed");
         assert_eq!(mode_between(Some(&scrape(3, 1)), Some(&scrape(3, 1))), "external", "nothing counted: not a server that says");
         assert_eq!(mode_between(None, Some(&scrape(1, 1))), "external");
+    }
+
+    #[test]
+    fn the_k_of_a_remote_run_is_read_from_the_draft_counters() {
+        let scrape = |steps: u64, drafted: [u64; 2], accepted: [u64; 2]| {
+            let line = |what: &str, p: usize, n: u64| format!("sparkplug_mtp_{what}_total{{position=\"{p}\"}} {n}\n");
+            let drafts: String = (0..2).map(|p| line("drafted", p, drafted[p]) + &line("accepted", p, accepted[p])).collect();
+            format!("sparkplug_decode_step_seconds_count {steps}\n{drafts}")
+        };
+        let ran = |before: &str, after: &str| drafts_between(Some(before), Some(after));
+        let two = ran(&scrape(10, [10, 10], [7, 4]), &scrape(110, [110, 110], [77, 44])).unwrap();
+        assert_eq!((two.k(), two.steps, two.drafted, two.accepted), (2, 100, [100, 100], [70, 40]));
+        assert_eq!(two.to_json()["acceptance_by_position"], json!([0.7, 0.4]));
+        assert_eq!(ran(&scrape(10, [10, 10], [7, 4]), &scrape(110, [110, 10], [77, 4])).unwrap().k(), 1);
+        // Drafts of earlier requests are not this run's.
+        let none = ran(&scrape(10, [10, 10], [7, 4]), &scrape(90, [10, 10], [7, 4])).unwrap();
+        assert_eq!((none.k(), none.to_json()["acceptance_by_position"].clone()), (0, json!([null, null])));
+        // Nothing moved: --no-telemetry, which is not K = 0.
+        assert_eq!(ran(&scrape(0, [0, 0], [0, 0]), &scrape(0, [0, 0], [0, 0])), None);
+        assert_eq!(ran("sparkplug_other 1\n", "sparkplug_other 2\n"), None, "a server that does not count them");
+        assert_eq!(drafts_between(None, Some(&scrape(1, [1, 1], [1, 1]))), None);
     }
 
     #[test]
