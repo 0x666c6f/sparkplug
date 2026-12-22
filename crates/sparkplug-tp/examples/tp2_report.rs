@@ -8,7 +8,7 @@
 //! launches × 2.5 µs, but in section 7, which starts from times that the GPU lane measured.
 //! Everything that involves the link is an `[ESTIMATE]` on ADR-009's assumptions about it.
 use sparkplug_tp::collective::Collectives;
-use sparkplug_tp::measured::{self, one_spark, two_sparks, Lanes, Profile, A011A9B, B809F2A, B809F2A_STREAMS, GRAPH_CREDIT_US, K0, K2};
+use sparkplug_tp::measured::{self, one_spark, two_sparks, Lanes, Profile, A011A9B, B809F2A, GRAPH_CREDIT_US, K0, K2, STREAMS};
 use sparkplug_tp::overlap::{
     as_built_ms, base_us_for_rate, break_even_base_us, roce_v2_payload_share, run, sampled, steady, sublayers, trace, Machine, Program, Recurrence, Sampling,
     Schedule,
@@ -33,7 +33,9 @@ fn main() {
     exchange_points(&plan);
     parity();
     timing(&plan);
-    measured_kernels(&plan.as_run());
+    let plan = plan.as_run();
+    tables_of_adr_009(&plan);
+    measured_kernels(&plan);
 }
 
 fn split_name(split: &Split) -> &'static str {
@@ -645,7 +647,8 @@ fn timing(plan: &Plan) {
 
     println!("### 6.9 As built\n");
     let k0 = StepShape::C1_K0;
-    for (name, measured, at_bound) in [("ADR-009's row (M1 before its performance pass)", 19.2, 12.7), ("M1_NOTES.md today (60.9 tok/s)", 16.4, 12.7)] {
+    for (name, measured, at_bound) in [("the first ADR-009's row (M1 before its performance pass)", 19.2, 12.7), ("M1_NOTES.md today (60.9 tok/s)", 16.4, 12.7)]
+    {
         let old = projection::as_built_tp2_ms(&projection::c1_k0(), measured, at_bound, &LINK);
         let blocking = as_built_ms(
             plan,
@@ -664,13 +667,50 @@ fn timing(plan: &Plan) {
             &steady(plan, &k0, Schedule::Overlapped, Accounting::Lines, &machine, wire_of(&LINK), 16),
         );
         println!(
-            "- {name}: TP = 1 {measured} ms ({:.1} tok/s) -> ADR-009's formula {old:.2} ms ({:.1} tok/s); whole lines, blocking {blocking:.2} ms ({:.1} tok/s); overlapped {overlapped:.2} ms ({:.1} tok/s) [ESTIMATE]",
+            "- {name}: TP = 1 {measured} ms ({:.1} tok/s) -> its formula {old:.2} ms ({:.1} tok/s); whole lines, blocking {blocking:.2} ms ({:.1} tok/s); overlapped {overlapped:.2} ms ({:.1} tok/s) [ESTIMATE]",
             1e3 / measured,
             1e3 / old,
             1e3 / blocking,
             1e3 / overlapped
         );
     }
+}
+
+/// §6.10: the roofline tables of ADR-009, on the exchanges that keep the engine's tokens (`plan`).
+fn tables_of_adr_009(plan: &Plan) {
+    let both = [Schedule::Blocking, Schedule::Overlapped];
+    let step = |shape: &StepShape, gb_per_s: f64, link: &LinkModel| {
+        both.map(|s| steady(plan, shape, s, Accounting::Lines, &Machine { gb_per_s, ..Machine::GB10 }, wire_of(link), 16).step_ms())
+    };
+    println!("\n### 6.10 The roofline tables of ADR-009: two sums behind every latent MoE, whole-line bytes\n");
+    println!("| Step | GB/s | Payload B | TP = 1 ms | tok/s | Blocking ms | tok/s | Ratio | Overlapped ms | tok/s | Ratio |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    // The second row has the live acceptance of 52.71%, 2.054 tokens per step.
+    let k2 = StepShape::C1_K2;
+    let rows = [(k2, 225.0, 2.143), (k2, 225.0, 2.054), (k2, 273.0, 2.143), (StepShape::C1_K0, 225.0, 1.0), (StepShape::C8_K0, 225.0, 8.0)];
+    for (shape, gb_per_s, tokens) in rows {
+        let ledger = plan.ledger(&shape);
+        let (one, [blocking, overlapped]) = (ledger.tp1_ms(gb_per_s), step(&shape, gb_per_s, &LINK));
+        println!(
+            "| {}, {tokens} tokens | {gb_per_s} | {} | {one:.2} | {:.1} | {blocking:.2} | {:.1} | {:.3} | {overlapped:.2} | {:.1} | {:.3} |",
+            shape.name,
+            ledger.payload_bytes,
+            tokens * 1e3 / one,
+            tokens * 1e3 / blocking,
+            one / blocking,
+            tokens * 1e3 / overlapped,
+            one / overlapped
+        );
+    }
+    println!("\n| c1, K = 2 | Blocking tok/s | Overlapped tok/s |\n|---|---:|---:|");
+    let line = |name: &str, [blocking, overlapped]: [f64; 2]| println!("| {name} | {blocking:.1} | {overlapped:.1} |");
+    for (name, link) in [("a base of 4.4 µs, both rails", LINK_FAST), ("a base of 26 µs, one rail", LINK_SLOW)] {
+        line(name, step(&k2, PRACTICAL_GB_S, &link).map(|ms| 2.143e3 / ms));
+    }
+    for context in [131_072, 524_288] {
+        line(&format!("{context} tokens of context"), step(&StepShape { context, ..k2 }, PRACTICAL_GB_S, &LINK).map(|ms| 2.143e3 / ms));
+    }
+    line("break-even with TP = 1 at a base of, µs", both.map(|s| break_even_base_us(plan, &k2, s, Accounting::Lines, &Machine::GB10, 98e9)));
 }
 
 /// §7: the same step on the kernel times of today's engine. `plan` has the exchanges that keep its tokens.
@@ -734,14 +774,17 @@ fn measured_kernels(plan: &Plan) {
     }
 
     println!("\n### 7.4 Several streams: gate G-T4\n");
-    let [_, (_, c4, _), (slots, c8, ms)] = B809F2A_STREAMS;
+    let [_, (_, _, c4, _), (slots, drafts, c8, ms)] = STREAMS;
     let needed = 1.15 * 2.0 * c4;
-    println!("- K = 2 on one Spark, b809f2a [MEASURED]: {c4} tok/s at c4, {c8} at c8 ({ms} ms per step)");
+    let shape = StepShape { slots, drafts, ..K2.shape };
+    let gain = |s| plan.ledger(&shape).tp1_ms(PRACTICAL_GB_S) / steady(plan, &shape, s, Accounting::Lines, &Machine::GB10, wire_of(&LINK), 16).step_ms();
+    println!("- one Spark, 617613d, different prompts, one draft a slot [MEASURED]: {c4} tok/s at c4, {c8} at c8 ({ms} ms per step)");
     println!("- the gate at c8: 1.5 × TP = 1 is {:.0} tok/s, a step of {:.1} ms", 1.5 * c8, ms / 1.5);
     println!("- 1.15 × two engines at c4 is {needed:.0} tok/s, a step of {:.1} ms: {:.2} × TP = 1", ms * c8 / needed, needed / c8);
+    println!("- the roofline of this step gains × {:.2} blocking, × {:.2} overlapped [ESTIMATE]", gain(Schedule::Blocking), gain(Schedule::Overlapped));
     println!(
         "- half of today's step is {:.1} ms, and the payload keeps the rail busy for {:.1} ms [ESTIMATE]",
         ms / 2.0,
-        ms_from_ps(wire_of(&LINK).payload_ps(payload(&StepShape { slots, ..K2.shape })))
+        ms_from_ps(wire_of(&LINK).payload_ps(payload(&shape)))
     );
 }

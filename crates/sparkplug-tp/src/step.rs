@@ -60,7 +60,7 @@ pub enum Sums {
 /// When a rank waits for its peer's half of a sum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Schedule {
-    /// At once: the schedule of ADR-009.
+    /// At once, in the launch order of TP = 1.
     Blocking,
     /// When it needs the sum: in a block with a latent MoE the mixer's sum travels while the routed
     /// experts run, and the latent sum while the shared expert does ([`crate::overlap`]).

@@ -32,7 +32,7 @@ use std::time::Duration;
 
 /// Mailboxes of an exchange point per direction.
 pub const BANKS: usize = 2;
-/// Distance between the flag values of two rounds of one point (ADR-009: `step · 128 + point + 1`).
+/// Distance between the flag values of two rounds of one point (ADR-009: `round · 128 + point + 1`).
 pub const SEQ_STRIDE: u64 = 128;
 /// The collectives are written for the world ADR-009 plans.
 pub const WORLD: usize = 2;

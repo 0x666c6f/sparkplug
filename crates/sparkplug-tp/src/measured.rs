@@ -200,11 +200,14 @@ pub enum Lanes {
 /// profile.
 pub const A011A9B: Lanes = Lanes::Two { gb_per_s: 186.3, experts: 2.0 };
 /// `main` at b809f2a, fitted to 18.45 ms at K = 2 `[MEASURED]`. Some of its kernels are faster than
-/// the ones timed here; that is in the bandwidth too.
+/// the ones timed here; that is in the bandwidth too. The commits since then, up to 617613d, were
+/// measured at 18.50 ms and more, on a busier host.
 pub const B809F2A: Lanes = Lanes::Two { gb_per_s: 213.8, experts: 2.0 };
 
-/// `(streams, tokens/s of all, ms between events)` of `main` at b809f2a with K = 2 `[MEASURED]`.
-pub const B809F2A_STREAMS: [(u32, f64, f64); 3] = [(1, 114.8, 18.45), (4, 229.3, 35.9), (8, 283.5, 58.6)];
+/// What `main` at 617613d serves to one, four and eight streams with different prompts, two drafts a
+/// slot in the first case and one in the others `[MEASURED: docs/M2_NOTES.md §10 on `main`]`:
+/// `(streams, drafts, decode tokens/s of all, median ms between the events of a stream)`.
+pub const STREAMS: [(u32, u32, f64, f64); 3] = [(1, 2, 111.6, 19.18), (4, 1, 225.78, 29.25), (8, 1, 292.64, 45.55)];
 
 /// What a launch costs in a step graph: a time in which it streams nothing, and MB at its rate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -498,9 +501,9 @@ pub fn base_us_at(profile: &Profile, lanes: Lanes, plan: &Plan, bits_per_s: f64,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overlap;
+    use crate::overlap::{self, steady, Machine};
     use crate::projection::LINK;
-    use crate::rankview::{Collective, Site};
+    use crate::rankview::{Accounting, Collective, Site};
     use crate::simlink::Ps;
 
     const ONE_LANE: Lanes = Lanes::One(Schedule::Blocking);
@@ -631,7 +634,7 @@ mod tests {
     #[test]
     fn two_lanes_share_the_memory_as_the_engine_does() {
         close(one_spark(&K2, A011A9B).ms, 19.42, 0.01);
-        close(one_spark(&K2, B809F2A).ms, B809F2A_STREAMS[0].2, 0.01);
+        close(one_spark(&K2, B809F2A).ms, 18.45, 0.01);
         // Not fitted: the same build at K = 0, 70.0 tok/s `[MEASURED]`.
         close(one_spark(&K0, A011A9B).ms, 14.20, 0.01);
         close(one_spark(&K0, A011A9B).ms / (1e3 / 70.0), 1.0, 0.007);
@@ -758,19 +761,34 @@ mod tests {
         close(rates.iter().copied().fold(0.0, f64::max), 193.2, 0.1);
     }
 
-    /// Gate G-T4 wants c8 on two Sparks to be 1.15 times two engines at c4. A further row costs the
-    /// engine the same wherever it runs, so two engines are hard to beat.
+    /// Gate G-T4 wants c8 on two Sparks to be 1.5 times one Spark and 1.15 times two engines at c4.
     #[test]
-    fn two_engines_leave_no_room_at_c8() {
-        let [_, (4, c4, _), (8, c8, ms)] = B809F2A_STREAMS else { panic!("c4 and c8") };
-        let needed = 1.15 * 2.0 * c4;
-        close(needed, 527.4, 0.1);
-        close(needed / c8, 1.86, 0.001);
-        // Two Sparks have 31.5 ms for the step, of which a perfect half of today's takes 29.3 and its
-        // payload keeps the rail busy for 2.7.
-        close(ms * c8 / needed, 31.5, 0.01);
-        let shape = StepShape { slots: 8, ..K2.shape };
-        let payload: u64 = plan().exchange_points(&shape).iter().map(|p| p.bytes()).sum();
-        close(Wire::from_model(&LINK).payload_ps(payload) as f64 / 1e9, 2.68, 0.01);
+    fn two_engines_are_hard_to_beat_at_c8() {
+        let [(1, 2, _, c1_ms), (4, 1, c4, c4_ms), (8, 1, c8, c8_ms)] = STREAMS else { panic!("c1, c4 and c8") };
+        let needed = 1.15 * 2.0 * c4 / c8;
+        close(needed, 1.77, 0.005);
+        // What two Sparks gain at c1 on measured kernels, and at this shape on the roofline.
+        let (plan, wire) = (plan(), Wire::from_model(&LINK));
+        for lanes in [A011A9B, B809F2A] {
+            let gain = one_spark(&K2, lanes).ms / two_sparks(&K2, lanes, &plan, wire).ms;
+            assert!((1.63..1.67).contains(&gain), "{gain}");
+        }
+        let shape = StepShape { slots: 8, drafts: 1, ..K2.shape };
+        let gain = |schedule| {
+            let step = steady(&plan, &shape, schedule, Accounting::Lines, &Machine::GB10, wire, 16);
+            plan.ledger(&shape).tp1_ms(Machine::GB10.gb_per_s) / step.step_ms()
+        };
+        close(gain(Schedule::Blocking), 1.559, 0.001);
+        close(gain(Schedule::Overlapped), 1.642, 0.001);
+        // No step can do better than a perfect half and its payload on the rail.
+        let payload: u64 = plan.exchange_points(&shape).iter().map(|p| p.bytes()).sum();
+        let least = c8_ms / 2.0 + wire.payload_ps(payload) as f64 / 1e9;
+        close(least, 24.54, 0.01);
+        close(c8_ms / least, 1.86, 0.005);
+        // Why two engines lose little by sharing the rows: a step is 12.95 ms and 2.04 ms a row, at
+        // 3 rows as at 8 and 16.
+        let per_row = (c8_ms - c4_ms) / 8.0;
+        close(per_row, 2.04, 0.005);
+        close((c4_ms - 5.0 * per_row) / c1_ms, 1.0, 0.007);
     }
 }

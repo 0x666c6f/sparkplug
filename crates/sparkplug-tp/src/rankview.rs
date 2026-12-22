@@ -780,7 +780,7 @@ pub struct StatePartition {
     pub gdp_slot_bytes: u64,
     /// A rank's half of it: what the follower mirrors to the leader on the 64-token grid.
     pub gdp_rank_bytes: u64,
-    /// The recurrent part of that half alone: ADR-009's "12.6 MB per slot".
+    /// The recurrent part of that half alone: the "12.6 MB per slot" ADR-009 first had.
     pub gdp_rank_recurrent_bytes: u64,
     /// KV row and indexer key of one token in all DSA mixers, the drafter's included. Both ranks hold them.
     pub kv_bytes_per_token: u64,
@@ -1659,14 +1659,14 @@ mod tests {
         assert_eq!((ledger.launches, ledger.exchanges, ledger.payload_bytes), (526, 111, 2_994_688));
         close(ledger.tp1_ms(PRACTICAL_GB_S), 19.31, 0.006, "SPEC.md §4.3 step");
 
-        // What both ranks read in full: ADR-009's list, 245.6 MB to the byte …
+        // What both ranks read in full: the first ADR-009's list, 245.6 MB to the byte …
         let rescore = state("head.lm (rescore)");
         assert_eq!(ledger.both_bytes() - rescore, 245_626_152.0);
-        close((ledger.both_bytes() - rescore) / MB, 245.7, 0.1, "ADR-009: read in full by both ranks");
-        // … and the rescore, which ADR-009 halves and which cannot be halved without an exchange.
+        close((ledger.both_bytes() - rescore) / MB, 245.7, 0.1, "the first ADR-009: read in full by both ranks");
+        // … and the rescore, which it halved and which cannot be halved without an exchange.
         let rank = ledger.rank_bytes(0, Accounting::Exact);
         assert_eq!(rank, ledger.rank_bytes(1, Accounting::Exact));
-        close((rank - rescore / 2.0) / MB, 2_147.7, 0.06, "ADR-009: MB a rank streams");
+        close((rank - rescore / 2.0) / MB, 2_147.7, 0.06, "the first ADR-009: MB a rank streams");
         close(rank / MB, 2_149.4, 0.06, "MB a rank streams, with the whole rescore");
 
         // The same step in the terms of the projection.
@@ -1675,7 +1675,7 @@ mod tests {
         close(step.tp2_mb(), adr.tp2_mb() + rescore / 2.0 / MB, 0.06, "TP = 2 MB");
         assert_eq!((step.launches, step.exchanges, step.payload_bytes), (adr.launches, adr.exchanges, adr.payload_bytes));
         close(step.tokens_per_step, adr.tokens_per_step, 0.0005, "tokens per step");
-        close(ledger.tp2_ms(Accounting::Exact, PRACTICAL_GB_S, &LINK), 12.18, 0.015, "ADR-009: TP = 2 step");
+        close(ledger.tp2_ms(Accounting::Exact, PRACTICAL_GB_S, &LINK), 12.18, 0.015, "the first ADR-009: TP = 2 step");
     }
 
     #[test]
@@ -1700,7 +1700,7 @@ mod tests {
         }
     }
 
-    /// What the whole-line rule adds to ADR-009's figure, and where.
+    /// What the whole-line rule adds to the exact bytes, and where.
     #[test]
     fn whole_lines_cost_a_rank_32_mb_per_k2_step() {
         let plan = Plan::nemochonk_nano();
@@ -1797,7 +1797,7 @@ mod tests {
         assert_eq!((count(&k2, Site::GdpMixer), count(&k2, Site::DsaMixer), count(&k2, Site::MlpUpdate)), (32, 8, 4));
         assert_eq!((count(&k2, Site::MoeLatent), count(&k2, Site::MoeUpdate), count(&k2, Site::HeadCandidates)), (28, 28, 1));
         assert_eq!((count(&k2, Site::Eagle), count(&k2, Site::DraftCandidates)), (2, 2));
-        // ADR-009: 72 × 36,864 + 28 × 9,216 + 1,536 + 2 × 40,448 B.
+        // ADR-009 first had 72 × 36,864 + 28 × 9,216 + 1,536 + 2 × 40,448 B.
         let bytes = |points: &[ExchangePoint]| points.iter().map(|p| p.bytes()).sum::<u64>();
         assert_eq!(bytes(&k2), 72 * 36_864 + 28 * 9_216 + 1_536 + 2 * 40_448);
         assert_eq!((bytes(&k0), bytes(&plan.exchange_points(&StepShape::C8_K0))), (971_264, 7_770_112));
@@ -1849,6 +1849,12 @@ mod tests {
         // 28 areas of 16 rows, two of 2 rows, and 14 rows more in the two of the first draft; two
         // banks, to send and to receive.
         assert_eq!(run.exchange_window_bytes(&Deployment::DEFAULT), 62_812_160 + 4 * (28 * 16 + 2 * 2 + 2 * 14) * 12_288);
+        // A draft for each of eight slots, as the engine's batches make since 2026-12-22, adds 6 rows to
+        // what carries a row per slot: latent sum, two sums and candidates, and the second Eagle and mixer.
+        let eight = Deployment { max_draft_rows: 8, ..Deployment::DEFAULT };
+        let more = 4 * 6 * (2 * (3_072 + 24_576 + 512) + 2 * 12_288);
+        assert_eq!(run.exchange_window_bytes(&eight), (run.exchange_window_bytes(&Deployment::DEFAULT) + more).next_multiple_of(4096));
+        assert_eq!(run.exchange_window_bytes(&eight), 88_346_624);
         assert_ne!(run.digest(), written.digest());
     }
 
@@ -1858,10 +1864,10 @@ mod tests {
         let s = plan.state();
         assert_eq!((s.gdp_recurrent_per_mixer, s.gdp_conv_per_mixer, s.gdp_slot_bytes), (786_432, 101_376, 28_409_856));
         // A rank's half of the GDP state is 14.2 MB with the convolution windows that a
-        // checkpoint record holds (ARCHITECTURE.md §8: 887,808 B per mixer). ADR-009 mirrors
-        // "12.6 MB per slot": the recurrent part alone.
+        // checkpoint record holds (ARCHITECTURE.md §8: 887,808 B per mixer). ADR-009 first
+        // mirrored "12.6 MB per slot": the recurrent part alone.
         assert_eq!((s.gdp_rank_bytes, s.gdp_rank_recurrent_bytes), (14_204_928, 12_582_912));
-        close(s.gdp_rank_recurrent_bytes as f64 * 8.0 / 98e9 * 1e3, 1.03, 0.005, "ADR-009: ms of one rail per checkpoint");
+        close(s.gdp_rank_recurrent_bytes as f64 * 8.0 / 98e9 * 1e3, 1.03, 0.005, "ms of one rail for the recurrent part");
         close(s.gdp_rank_bytes as f64 * 8.0 / 98e9 * 1e3, 1.16, 0.005, "ms of one rail per whole half");
         assert_eq!(s.kv_bytes_per_token, 5_940);
     }
@@ -1876,7 +1882,7 @@ mod tests {
             // Ten scans per step: eight DSA mixers and the drafter's, twice.
             close(scan / MB, scan_mb, 0.05, "MB of indexer keys per rank");
             assert_eq!(scan, 10.0 * context as f64 * 132.0);
-            // ADR-009 halves the rescore; with that its figures follow.
+            // The first ADR-009 halved the rescore; with that its figures follow.
             let rescore = ledger.entries.iter().find(|e| e.name == "head.lm (rescore)").unwrap().tp1;
             let ms = ledger.tp2_ms(Accounting::Exact, PRACTICAL_GB_S, &LINK) - rescore / 2.0 / MB / PRACTICAL_GB_S;
             close(ledger.shape.tokens_per_step() * 1e3 / ms, adr_tps, 0.06, &format!("tok/s at {context} tokens"));

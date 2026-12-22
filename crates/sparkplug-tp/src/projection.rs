@@ -207,9 +207,9 @@ mod tests {
         close(c8_k0().tp2_mb(), 2_934.3, 0.2, "MB per rank at c8, K = 0");
     }
 
-    /// The projection table of ADR-009, row by row.
+    /// The projection table of ADR-009 as first written, row by row.
     #[test]
-    fn the_projections_of_adr_009() {
+    fn the_first_projections_of_adr_009() {
         // (step, bandwidth, TP = 1 ms, TP = 1 tok/s, exchange ms, TP = 2 ms, TP = 2 tok/s, ratio)
         let rows = [
             (c1_k2(), PRACTICAL_GB_S, 19.31, 111.0, 1.32, 12.18, 175.9, 1.585),
@@ -258,9 +258,9 @@ mod tests {
         close(as_built, 11.52, 0.006, "as built, TP = 2");
         close(1e3 / as_built, 86.8, 0.06, "as built, TP = 2 tok/s");
         close(16.4 / as_built, 1.42, 0.006, "as built, TP = 2 over TP = 1");
-        // ADR-009's row: the 19.2 ms step from before M1's performance pass.
+        // The first ADR-009's row: the 19.2 ms step from before M1's performance pass.
         let adr_009 = as_built_tp2_ms(&k0, 19.2, 12.7, &LINK);
-        close(adr_009, 14.32, 0.006, "ADR-009's row, TP = 2");
-        close(1e3 / adr_009, 69.8, 0.06, "ADR-009's row, TP = 2 tok/s");
+        close(adr_009, 14.32, 0.006, "the first ADR-009's row, TP = 2");
+        close(1e3 / adr_009, 69.8, 0.06, "the first ADR-009's row, TP = 2 tok/s");
     }
 }

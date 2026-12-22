@@ -1,4 +1,4 @@
-//! All-reduce (sum) of a partial result over the ranks (ADR-009 "Decision details: all-reduce").
+//! All-reduce (sum) of a partial result over the ranks (ADR-009 "Exchange protocol").
 //!
 //! Both algorithms add the partials in rank order, `((p0 + p1) + p2) + …`, in FP32, so every
 //! rank ends with the same bits and the two algorithms agree bit for bit. They differ in depth:

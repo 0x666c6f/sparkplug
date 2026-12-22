@@ -512,7 +512,7 @@ impl Discovery {
 
     /// The rails that are up: every ConnectX-7 port that is active, is Ethernet and has a RoCE v2
     /// address, ordered by device name. With one cable between two Sparks that is one port seen
-    /// through two PCIe functions, `rocep1s0f0` and `roceP2p1s0f0` (ADR-009 "Topology").
+    /// through two PCIe functions, `rocep1s0f0` and `roceP2p1s0f0` (ADR-009 "Context").
     pub fn rails(&self) -> Vec<RailSpec> {
         let up = |p: &&PortInfo| p.attr.state == ffi::IBV_PORT_ACTIVE && p.attr.link_layer == ffi::IBV_LINK_LAYER_ETHERNET && p.roce_v2_gid().is_some();
         let mut rails: Vec<RailSpec> =
