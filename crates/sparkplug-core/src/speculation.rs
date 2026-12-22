@@ -5,7 +5,7 @@
 //! All windows of a step program have as many rows, so a slot of a program over B slots gets
 //! `⌊R ÷ B⌋` of its R rows ([`k_for_batch`]): one for its emitted token and the rest for drafts. What
 //! the profiles disagree on is R ([`program_rows`]). Under `moe` it is what the backend's kernels
-//! take, 24 rows on the device, and a row must pay for its routed experts, so a program over many
+//! take, 32 rows on the device, and a row must pay for its routed experts, so a program over many
 //! slots makes fewer drafts than fit (`engine::batch::drafts_for_batch`) and its windows are chains.
 //! Under `dense` every step reads the whole model whatever its rows, so the activation operand is
 //! filled: R = 8 with one operand and 16 with two, and the drafts may form a tree, since a sibling
@@ -287,8 +287,8 @@ mod tests {
             let rows = program_rows(profile, SPK_STEP_ROWS, operands);
             batches.iter().map(|&b| k_for_batch(15, b, rows)).collect()
         };
-        // Under moe the 24 rows of the device's kernels: eight slots have room for two drafts each.
-        assert_eq!(ks(ResolvedProfile::Moe, Operands::One, &[1, 2, 3, 4, 6, 8, 9, 16, 24, 32]), [15, 11, 7, 5, 3, 2, 1, 0, 0, 0]);
+        // The 32 rows of a MoE step leave room for one draft at sixteen slots.
+        assert_eq!(ks(ResolvedProfile::Moe, Operands::One, &[1, 2, 3, 4, 6, 8, 9, 16, 24, 32]), [15, 15, 9, 7, 4, 3, 2, 1, 0, 0]);
         // ADR-011: B = 1 → K ≤ 15 with two operands; B = 2 → 7; B = 4 → 3; B = 8 → 1; B = 16 → 0.
         assert_eq!(ks(ResolvedProfile::Dense, Operands::Two, &[1, 2, 3, 4, 8, 16]), [15, 7, 4, 3, 1, 0]);
         assert_eq!(ks(ResolvedProfile::Dense, Operands::One, &[1, 2, 4, 8]), [7, 3, 1, 0]);

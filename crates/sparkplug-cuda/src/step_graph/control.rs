@@ -4,8 +4,8 @@
 //!
 //! | Record | Size | Who writes |
 //! |---|---|---|
-//! | working control blocks `SpkStepCtl[8]` | 4,096 B | the graph (entry 0 is the fast path's own block) |
-//! | working slot records `SpkSlotView[8]` | 2,304 B | `spk_sg_begin`; the host for entry 0 on the fast path |
+//! | working control blocks `SpkStepCtl[16]` | 8,192 B | the graph (entry 0 is the fast path's own block) |
+//! | working slot records `SpkSlotView[16]` | 4,608 B | `spk_sg_begin`; the host for entry 0 on the fast path |
 //! | batch control blocks `SpkStepCtl[16]` | 8,192 B | `spk_sg_end`; the host when a slot joins |
 //! | slot table `SpkSlotView[slots]` | 288 B per slot | the host, once per slot |
 //! | batch view `SpkBatchView` | 256 B | the host when the batch changes; `spk_sg_end` (window) |
@@ -30,9 +30,9 @@ pub const DEFAULT_RING_RECORDS: u32 = 1023;
 /// The addresses a step graph bakes: what an emitter binds its programs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ControlMap {
-    /// `SpkStepCtl[8]`, the working control blocks.
+    /// `SpkStepCtl[16]`, the working control blocks.
     pub work_ctls: Dev,
-    /// `SpkSlotView[8]`, the working slot records.
+    /// `SpkSlotView[16]`, the working slot records.
     pub entry_slots: Dev,
     /// The batch view.
     pub batch: Dev,

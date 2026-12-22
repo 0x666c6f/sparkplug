@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+//
+// Derived in part from spark.cu (https://github.com/andginja/spark.cu): the packed scales of MXFP4 experts.
+// Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE.
+
 //! The two row packings of MXFP4-S2, bit for bit what spark.cu v7 builds at load time
 //! (`pack_mxfp4_s2_w1_kernel`, `pack_mxfp4_s2_w2_kernel`, `decode_mxfp4_s2_*` in
 //! `src/kernels_mxfp4.cuh`, MIT, © 2026 André Ginja).

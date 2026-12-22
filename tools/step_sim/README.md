@@ -5,8 +5,8 @@ would a faster kernel save, and what should the engine reckon with when it picks
 standard library, and `tools/kernel_lab` beside it.
 
 ```sh
-python3 -IB tools/step_sim/step_sim.py                               # 1 to 8 streams with every window
-python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1             # one step: where its time goes
+python3 -IB tools/step_sim/step_sim.py                               # selected stream counts with every window
+python3 -IB tools/step_sim/step_sim.py --streams 16 --k 1            # one 32-row step
 python3 -IB tools/step_sim/step_sim.py --streams 1 --k 7 --drafts 0  # eight rows that the host drafted
 python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1 --if "head screen=0.5"   # a call in half its time
 python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1 --build 3a718e6 --if experts=once   # each byte read once
@@ -118,7 +118,7 @@ M2_NOTES.md §12; all others stand in docs/PERF_LEDGER.md.
   drafter that only keeps its KV rows, 15.2 to 15.3 ms with nsys where the model has 15.4. Eight rows would take
   22.4 ms.
 - **Not in it:** what the host does between steps, prefill, windows that are trees, the full LM head, and more than
-  8 streams or 24 rows, which no step program takes (docs/KERNEL_LAB.md §3.7).
+  16 streams or 32 rows, which no step program takes (docs/KERNEL_LAB.md §3.7).
 
 ## The costs, as JSON
 
@@ -135,8 +135,9 @@ choice of K:
 }
 ```
 
-- `window`: the rows of each stream, that is one token and `window - 1` drafts to verify. All 44 shapes of up to 8
-  streams and 24 rows are there, in this order: streams, then window.
+- `window`: the rows of each stream, that is one token and `window - 1` drafts to verify. All 69 shapes of up to 16
+  streams and 32 rows are ordered by stream count, then window. Costs above 24 rows extrapolate
+  from the 24-row model. The draft screen charges for launches of up to eight entries each.
 - `off`: no drafter in the program. `track`: the drafter only keeps its KV rows, which is what a window drafted by
   the host needs. `draft[n - 1]`: the MTP drafter makes `n` drafts for the next step, as many as the next window has
   room for.

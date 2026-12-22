@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT
+ *
+ * Derived in part from spark.cu (https://github.com/andginja/spark.cu): prefill of W25 experts.
+ * Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE. */
+
 /* k07_ring.cu — K07 with the experts' hidden activations in a ring that fits L2 (docs/P4_P5_SPECS.md, P4).
  *
  * k_expert_gemm (k06_experts.cu) runs W1 for every route of a pass, then W2. Between the two lies h, 8 KB a

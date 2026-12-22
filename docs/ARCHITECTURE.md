@@ -24,7 +24,7 @@ in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
         ModelArch       │     WeightStore │              Backend │                         ◄── seam S2
    ┌────────────────────▼───┐  ┌──────────▼───────────┐  ┌───────▼───────────────────┐
    │ sparkplug-models       │  │ sparkplug-format     │  │ sparkplug-cuda            │
-   │ NemoChonkNano          │  │ .splug reader/writer │  │ build.rs · 14 × .cu       │
+   │ NemoChonkNano          │  │ .splug reader/writer │  │ build.rs · kernels/*.cu   │
    │ TinyFixture            │  │ converter · Tekken   │  │ extern "C" · CudaBackend  │
    └────────────────────────┘  └──────────┬───────────┘  └───────────────────────────┘
                                           │  .splug file                                   ◄── seam S3
@@ -42,8 +42,8 @@ CUDA symbol; everything above the FFI compiles and tests on a machine without a 
 | S2 | `Backend` (14 launcher calls + runtime calls) | `CudaBackend` | `ReferenceBackend` |
 | S3 | the `.splug` format behind `WeightStore` | `MmapStore` | `MemStore` |
 
-Further trait seams, also with two adapters each: `ModelArch` (`NemoChonkNano`, `TinyFixture`),
-`StatePool` (`DeviceStatePool`, `HostStatePool`), `Sampler` (`GraphSampler`, `HostSampler`),
+Further trait seams, with two adapters or more each: `ModelArch` (`HybridArch`, `DenseArch`,
+`Qwen4Arch`), `StatePool` (`HostStatePool`, `SsdStatePool`), `Sampler` (`GraphSampler`, `HostSampler`),
 `Tokenizer` (`Tekken`, `ByteTokenizer`).
 
 ---
@@ -53,10 +53,14 @@ Further trait seams, also with two adapters each: `ModelArch` (`NemoChonkNano`, 
 ```
 sparkplug/
 ├── Cargo.toml                       # workspace, edition 2021, resolver 2
-├── LICENSE                          # Apache-2.0
+├── LICENSE  NOTICE                  # Apache-2.0, and what comes from other projects
 ├── README.md
 ├── docs/
-├── tools/                           # ckpt_inventory.py, byte_budget.py, kernel_lab/ (CPU-only, stdlib-only)
+├── deploy/                          # systemd/ observability/ soak/
+├── sdk/                             # openapi.json python/
+├── tests/golden/                    # what prompts and tokens are held to
+├── tools/                           # ckpt_inventory.py, byte_budget.py, kernel_lab/, step_sim/ (CPU-only, stdlib-only),
+│                                    # prod_bench/, sparkplug-eval/, ci/
 └── crates/
     ├── sparkplug-core/
     │   └── src/
@@ -67,56 +71,69 @@ sparkplug/
     │       ├── sampler.rs           # Sampler, SamplingParams, HostSampler, GraphSampler
     │       ├── backend.rs           # Backend, KernelCall, *Args (#[repr(C)]), StepCtl
     │       ├── tokenizer.rs         # Tokenizer, ByteTokenizer
-    │       ├── engine/              # mod.rs fifo.rs request.rs prefill.rs step.rs metrics.rs
-    │       └── reference/           # ReferenceBackend: k01.rs … k14.rs
+    │       ├── engine/              # mod.rs fifo.rs admit.rs request.rs prefill.rs batch.rs step.rs host.rs metrics.rs
+    │       ├── telemetry/           # the span ring, histograms, the JSONL sink
+    │       └── reference/           # ReferenceBackend: k01.rs … k16.rs
     ├── sparkplug-diag/
     │   └── src/                     # lib.rs tar.rs gzip.rs redact.rs shelf.rs spans.rs host.rs panics.rs
     │                                # read.rs examine.rs report.rs
     ├── sparkplug-format/
     │   └── src/
     │       ├── lib.rs  header.rs  tables.rs  checksum.rs
-    │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs fp8.rs q2.rs
+    │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs fp8.rs nvfp4.rs packed_int4.rs q2.rs
     │       ├── reader.rs            # MmapStore (residency tiers)     memstore.rs  # MemStore
     │       ├── tekken.rs  toktab.rs # the tokenizer over META_TOKTAB  tokenizer_json.rs  # Hugging Face's file
     │       ├── chat/                # muse.rs qwen4.rs: the prompts of the models without Mistral's format
-    │       └── convert/             # safetensors.rs chw25.rs plan.rs write.rs verify.rs
+    │       └── convert/             # safetensors.rs plan.rs write.rs verify.rs inspect.rs
     ├── sparkplug-cuda/
     │   ├── build.rs                 # nvcc -arch=sm_121a -O3 -std=c++17 → libsparkplug_kernels.a
-    │   ├── include/sparkplug_cuda.h # the whole C interface (§5)
-    │   ├── shim/rt.cpp              # the only file that calls the CUDA runtime API
-    │   ├── kernels/                 # 14 files, one per kernel family + common/*.cuh
-    │   │   ├── embed_gather.cu  resid_norm.cu  linear_decode.cu  linear_prefill.cu
-    │   │   ├── router_topk.cu   w25_decode.cu  w25_prefill.cu    mxfp4_moe.cu
-    │   │   ├── gdp_decode.cu    gdp_prefill.cu dsa_index.cu      smqa_attend.cu
-    │   │   └── head_screen.cu   sample_verify.cu
-    │   └── src/                     # ffi.rs backend.rs graph.rs state_pool.rs
+    │   ├── include/                 # the whole C interface (§5): sparkplug_cuda.h, sparkplug_m2.h (the step graph),
+    │   │                            # sparkplug_s2.h (packed scales)
+    │   ├── shim/rt.cpp              # memory, registration, copies, graph capture; a kernel file only launches
+    │   ├── kernels/                 # one .cu file or more for a kernel family (Kxx of CUDA_KERNELS.md); what they share
+    │   │   │                        # is in .cuh files
+    │   │   ├── k01_embed.cu         k02_resid_norm.cu
+    │   │   ├── k03_linear.cu        k03_batch.cu        # K03, K04
+    │   │   ├── k05_router.cu
+    │   │   ├── k06_experts.cu       k06_batch.cu        # K06, K07, K08
+    │   │   ├── k07_ring.cu          k08_s2.cu           # --expert-ring, --packed-scales
+    │   │   ├── k09_decode.cu        k10_prefill.cu
+    │   │   ├── k11_dsa.cu                               # K11, K12
+    │   │   ├── k13_head.cu          k13_screen.cu
+    │   │   ├── k14_sample.cu        step_graph_ffi.cu   # sampling; the step graph's own kernels
+    │   │   ├── l1_draft_screen.cu   l2_sparse_w2.cu     l4_fused.cu   # levers of ROADMAP.md §5
+    │   │   └── stream.cu                                # the residency probe, the loader's bulk copy
+    │   └── src/                     # lib.rs ffi.rs abi.rs device.rs step_graph.rs levers.rs shadow.rs
     ├── sparkplug-models/
     │   └── src/
-    │       ├── nemochonk_nano/      # spec.rs bind.rs prefill.rs decode.rs mtp.rs
-    │       └── tiny_fixture.rs
+    │       ├── lib.rs               # model_from_store: the program that an artifact's architecture names
+    │       ├── hybrid.rs            # HybridArch: NemoChonk-Nano, the tiny fixture
+    │       ├── dense.rs  dflash.rs  # DenseArch: dense GQA models, Muse-Glimmer and its drafter
+    │       └── qwen4/               # Qwen4Arch: Qwen4 MoE
     ├── sparkplug-server/
-    │   └── src/                     # routes.rs schema.rs template.rs reasoning.rs toolcall.rs
-    │                                # sse.rs metrics.rs errors.rs
+    │   └── src/                     # lib.rs schema.rs template/ prompt.rs parser.rs response_format.rs chat.rs
+    │                                # completions.rs responses.rs tokenize.rs outbox.rs metrics.rs errors.rs
     ├── sparkplug-otlp/
     │   └── src/                     # lib.rs trace.rs http.rs endpoint.rs
-    └── sparkplug-cli/
-        └── src/                     # main.rs serve.rs run.rs convert.rs bench/
+    ├── sparkplug-cli/
+    │   └── src/                     # main.rs cli/ config.rs serve.rs run.rs convert.rs doctor.rs bench/
+    └── …                            # the other crates: the table in README.md, "Workspace Architecture"
 ```
 
 | Crate | Interface (what callers must know) | Hides |
 |---|---|---|
 | `sparkplug-core` | `Engine::open/submit/stats/health/shutdown`; the six traits; `KernelCall` | FIFO admission, slot table and batch planning, request state machine, prefill planning, step loop, MTP bookkeeping, prefix-cache policy, checkpoint retention, telemetry (ADR-007); the CPU oracle |
 | `sparkplug-diag` | `write(parts, meta, redactor, out)`; `Shelf::put`; `count_panics`; `read`, `examine`, `Report` | the bundle of a server that somebody has to understand: tar and gzip without a compressor, what is private and goes, the newest five on disk, the limits for a file from elsewhere, the rules over its trace and snapshot |
-| `sparkplug-format` | `MmapStore::open(path, ResidencyPolicy)`; `convert(ConvertPlan)`; `Tekken::from_store` | every byte offset, alignment, checksum, quantizer, tile packing, residency tiering, `madvise`/`mmap` calls |
-| `sparkplug-cuda` | `CudaBackend::new(DeviceSelect)`; `DeviceStatePool::new` | all `unsafe`, all CUDA API use, graph handles, registration bookkeeping, the build of `.cu` files |
-| `sparkplug-models` | `NemoChonkNano::from_params(&[u8])`; `TinyFixture::new(seed)` | the block program: which kernel family runs with which tensors, scratch buffers and epilogues, in what order |
-| `sparkplug-server` | `serve(Arc<Engine>, Arc<dyn Tokenizer>, ServerConfig)`; `ChatDialect::render` | OpenAI JSON schema, Tekken v15 prompt rendering, reasoning and tool-call parsing, SSE framing, stop strings, Prometheus text |
+| `sparkplug-format` | `MmapStore::open(path, ResidencyPolicy)`; `convert(&ConvertOptions)`; `Tekken::from_store` | every byte offset, alignment, checksum, quantizer, tile packing, residency tiering, `madvise`/`mmap` calls |
+| `sparkplug-cuda` | `CudaBackend::new()` | all `unsafe`, all CUDA API use, graph handles, registration bookkeeping, the build of `.cu` files |
+| `sparkplug-models` | `model_from_store(&dyn WeightStore, &RouterConfig)` | the block program: which kernel family runs with which tensors, scratch buffers and epilogues, in what order |
+| `sparkplug-server` | `serve(TcpListener, AppState, shutdown)`; `router(AppState)` | OpenAI JSON schema, Tekken v15 prompt rendering, reasoning and tool-call parsing, SSE framing, stop strings, Prometheus text |
 | `sparkplug-otlp` | `Exporter::start(Arc<Telemetry>, ExporterConfig)`, `finish(grace)` | OpenTelemetry traces from the span ring, OTLP over HTTP with JSON, batching, retries, a bounded queue (ADR-007) |
 | `sparkplug-cli` | the `sparkplug` binary | argument parsing, wiring, bench suites, exit codes |
 
-**External dependencies** (deliberately few): `tokio`, `hyper`/`axum`, `serde`/`serde_json`, `clap`,
-`memmap2`, `blake3`, `crc32c`, `fancy-regex` (the Tekken split pattern uses look-ahead), `rayon`
-(converter only), `tracing`. Build-time: `cc` to drive `nvcc`. No Python, no PyTorch, no bindgen (the C
+**External dependencies** (deliberately few): `tokio`, `axum`, `serde`/`serde_json`, `clap`, `libc`
+(`mmap`, `mlock2`, `madvise`), `blake3`, `crc32c`, `fancy-regex` (the Tekken split pattern uses look-ahead),
+`rayon`, `tracing`. Build-time: `cc` to drive `nvcc`. No Python, no PyTorch, no bindgen (the C
 header is small enough to mirror by hand and is checked by size/offset assertions generated in `build.rs`).
 
 **Build.** `build.rs` compiles each `kernels/*.cu` and `shim/rt.cpp` with
@@ -168,7 +185,7 @@ pub struct EngineConfig {
     pub interleaved_prefill_rows: u32, // default 1_024: rows read between two tokens of the streams (§7.3)
     pub precapture: Precapture,    // Default | All | None
     pub router: RouterConfig,      // min_k 6, cum_mass 0.90, unpruned_blocks [27]
-    pub head: HeadConfig,          // screen margin 10.0, cap 512, audit_every 0
+    pub head: HeadConfig,          // screen margin 10.0, cap 512, audit_every 128
     pub cache: CacheConfig,        // slots 8, checkpoint_budget 4 GiB, anchor_interval 4_096, turn_keep 8
     pub telemetry: TelemetryConfig,// enabled: true, ring_capacity 16_384 spans (ADR-007)
 }
@@ -329,9 +346,9 @@ pub struct SlotLease { pub slot: SlotId, pub restored_to: Position, pub shared_p
 pub enum CheckpointKind { Tail, Turn, Anchor }
 ```
 
-Adapters: `DeviceStatePool` (arenas in GPU-addressable unified memory) and `HostStatePool` (plain heap
-memory for the reference backend). The retention and matching *policy* is shared code in
-`sparkplug-core::state`; adapters only provide memory.
+Adapters: `HostStatePool` (arenas from the backend's own allocator: device memory on CUDA, plain heap
+memory on the reference backend) and `SsdStatePool` (`sparkplug-ssd-cache`), which puts the SSD prefix cache
+behind another pool. The retention and matching *policy* is in `sparkplug-core::state`.
 
 ### 3.5 `Sampler`
 
@@ -350,8 +367,9 @@ pub trait Sampler: Send {
 }
 ```
 
-Adapters: `GraphSampler` (kernel family K14; `sample` is never called) and `HostSampler` (reads FP32
-logits in place from unified memory — no copy). The engine picks `GraphSampler` when it `supports` the
+Adapters: `GraphSampler` (kernel family K14; `sample` is never called) and `HostSampler`, which samples
+from FP32 logits in host memory: the head writes them to device memory, and `HostHead::read`
+(`engine/host.rs`) copies them, a megabyte a row. The engine picks `GraphSampler` when it `supports` the
 request and the Q2 screen is eligible, otherwise `HostSampler` with `HeadMode::Full` and a split step.
 Both draw the uniform variate for position `p` from Philox4x32-10 keyed by the request seed with counter
 `p`, so the two adapters produce the same token from the same distribution and seed.
@@ -582,9 +600,9 @@ typedef struct SpkSlotView {                /* one per slot, rewritten by the ho
   uint64_t recurrent_bytes;
 } SpkSlotView;
 
-typedef struct SpkBatchView {               /* 256 bytes; one per captured batch size B ∈ {1, 2, 4, 8} */
+typedef struct SpkBatchView {               /* 256 bytes; one per captured batch size B ∈ {1, 2, 4, 8, 16} */
   uint32_t batch_size;          /*   0  B, 1..SPK_MAX_BATCH (16) */
-  uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8 */
+  uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8, 16 */
   uint32_t k_drafts;            /*   8  K of every slot this step; at most 1 when B > SPK_FULL_K_ENTRIES (3) */
   uint32_t flags;               /*  12 */
   uint32_t slot_ids[16];        /*  16  slot of batch entry i; padding entries repeat entry 0 */
@@ -756,7 +774,7 @@ There is one physical pool; the design decides *who owns which pages*, not where
 | GDP checkpoints | 28,409,856 B each | budget 4 GiB → 151 checkpoints `[ESTIMATE: 2³² ÷ 28,409,856]` | pool of fixed-size records |
 | State rings | per slot: 4 entries × 28,409,856 B (K + 2 entries when `--mtp-k` is above 2) | 113,639,424 B per slot; 909,115,392 B for 8 | once |
 | Prefill scratch | W25 936.6 MB + GDP records 556.8 MB + activations | ≈ 2.5 GB `[ESTIMATE: sum of the buffers listed in CUDA_KERNELS.md K07, K10 plus [8192 × 18432] BF16 302 MB, wide residual 151 MB, dense hidden 201 MB, selection lists 67 MB and smaller ones]` | once |
-| Decode scratch, control | for ≤ 24 rows (`SPK_STEP_ROWS`: a program of ≤ 8 entries × ≤ 3 rows, or fewer entries with longer windows): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
+| Decode scratch, control | for 24 rows at these defaults (8 slots × 3 rows, up to `SPK_STEP_ROWS` = 32 with other settings): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
 | Staging | pinned host buffer (§5.3) | 16,777,216 B | once |
 
 Total ≈ 29.6 GiB of weights + ≈ 13.1 GiB of state and scratch `[ESTIMATE: 5.80 + 4.00 + 0.85 + 2.33 + 0.07 + 0.02 GiB]`, against 51.1 GiB of GPU memory
@@ -883,7 +901,7 @@ next tick and its slot released, whether or not it had a turn.
 | 1 | B = 1 full-step graph | 2 | the fast path; identical to the single-user engine |
 | 2–3 | one of B entries | 2 | 6 or 9 rows |
 | 4–8 | one of B entries | 1 | 8 to 16 rows; the second draft stops paying at 4 (ADR-003) |
-| 9–16 | one of 8 entries, one of the rest | 1, or 2 for a rest of up to 3 | two programs, one after the other |
+| 9–16 | one of B entries | 1 | 18 to 32 rows in one program |
 
 Slots share a program when they need the same one: host or graph sampler, screened or full head, with
 the drafter or without, and room for a window (`StepClass`).
@@ -1094,12 +1112,13 @@ the graphs captured, the time their captures took and the step programs that wer
 decode` prints them.
 
 **Per-batch-size graphs.** `StepShape::entries` is part of the shape, so every number of decoding slots
-from 1 to 8 that share a program has its own graphs, captured like the others the first time they run. A
-program of B entries is one launch list over B windows, not B lists: each kernel streams its weights
-once for all rows ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). There are no padding entries, and more than
-`--step-batch` (8) decoding slots run as two programs. The control blocks and slot records are data in
-control memory, so one graph serves any set of slots. Programs of up to three entries draft at K = 2,
-larger ones at K = 1 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md) has the measurements).
+from 1 to 16 that share a program has its own graphs, captured on first use. A program of B entries
+runs one launch list over B windows without padding. At 16 streams with one draft each, the dense
+layers serve all 32 rows in one pass over their weights. The draft screen processes eight streams
+per tile ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). The planner can still split by step class, cost,
+`--step-batch` (default 16) or backend row capacity. Control blocks and slot records live in control
+memory, so one graph serves any set of slots. The default draft rule uses K = 2 for up to three
+entries and K = 1 for larger programs ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)).
 
 **Longer windows.** A window has up to eight rows, what `SpkStepCtl` holds. `WindowLimits` ties the drafts to
 the state ring: row r writes ring entry `ring_base + 1 + r`, and the entry at `ring_base` has to outlive the
@@ -1107,7 +1126,7 @@ window, so K drafts need K + 2 entries. The engine's K is the smallest of three 
 `max_k`, the rows the backend computes with the bits they have alone (`Backend::max_window_rows`: 8 on the
 GB10 and on the reference backend), and what a program of B entries has rows for (`drafts_for_rows`).
 
-**The scaffold of `step_graph`.** The next paragraph and the graph sizes 1, 2, 4 and 8 with padding entries
+**The scaffold of `step_graph`.** The next paragraph and the graph sizes 1, 2, 4, 8 and 16 with padding entries
 describe `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)), a table of graphs
 that needs no host write between steps. The engine does not run it.
 

@@ -30,7 +30,7 @@ from lab import LAB, table  # noqa: E402
 SM_REGISTERS, SM_THREADS, SM_SHARED = 65536, 1536, 102400
 BLOCK_SHARED = 101376  # with cudaFuncAttributeMaxDynamicSharedMemorySize; static and dynamic together
 BLOCK_SHARED_DEFAULT = 49152
-STEP_ROWS, MAX_ENTRIES = 24, 8  # sparkplug_cuda.h: rows and entries of one step program
+STEP_ROWS, MAX_ENTRIES = 32, 16  # sparkplug_cuda.h: rows and entries of one step program
 MAX_WINDOW = 8  # arch.rs WindowLimits::MAX_ROWS: a sampled token and seven drafts
 
 
@@ -315,12 +315,12 @@ def plan_units(tiles, groups, ks, warps, cap, blocks=BATCH_LINEAR_BLOCKS):
 def linear_batch(m, rows, hint=1, warps=16, first=False):
     tiles, groups, blocks = m.n // 16, m.k // 32, FIRST_BLOCKS if first else BATCH_LINEAR_BLOCKS
     if u4_applies(m, 1):
-        ns, w = next(v for most, v in [(4, (2, 24)), (6, (3, 24)), (8, (4, 24)), (12, (6, warps)), (16, (8, warps)), (STEP_ROWS, (12, 16))] if rows <= most)
+        ns, w = next(v for most, v in [(4, (2, 24)), (6, (3, 24)), (8, (4, 24)), (12, (6, warps)), (16, (8, warps)), (24, (12, 16)), (STEP_ROWS, (16, 8))] if rows <= most)
         per_group = ns * 72 * 4
         grid, rb, tb, window = plan_units(tiles, groups, u4_ksplit(tiles, groups), w, (LINEAR_SMEM - w * 256) // per_group, blocks)
         units = launch(f"k_linear_u4_batch<{ns},{w}>", grid, rb * tb * 32, window * per_group + rb * tb * 256, LINEAR_SMEM)
     else:
-        nb = 1 if rows <= 8 else 2 if rows <= 16 else 3
+        nb = ceil_div(rows, 8)
         per_group = nb * (512 + (32 if m.fmt == "int4" else 0))
         grid, rb, tb, window = plan_units(tiles, groups, decode_ksplit(m, hint), 16, (LINEAR_SMEM - 1024) // per_group, blocks)
         units = launch(f"k_linear_fp16_batch<{FMT[m.fmt]},{nb},16>", grid, rb * tb * 32, 1024 + window * per_group, LINEAR_SMEM)
@@ -681,8 +681,8 @@ def rescore(m, rows, cap):
 
 
 # k_head_screen_rows<rows, tiles a warp, warps>, by the most rows it takes; and what it was before 7a314ff.
-SCREEN_ROWS = {8: (8, 2, 12), 12: (12, 2, 12), 16: (16, 2, 12), STEP_ROWS: (24, 2, 8)}
-SCREEN_ROWS_THAT_SPILL = {8: (8, 1, 32), 12: (12, 2, 16), 16: (16, 2, 12), STEP_ROWS: (24, 2, 12)}
+SCREEN_ROWS = {8: (8, 2, 12), 12: (12, 2, 12), 16: (16, 2, 12), 24: (24, 2, 8), STEP_ROWS: (32, 2, 8)}
+SCREEN_ROWS_THAT_SPILL = {8: (8, 1, 32), 12: (12, 2, 16), 16: (16, 2, 12), 24: (24, 2, 12), STEP_ROWS: (32, 2, 8)}
 
 
 def k13_screen(g, rows, entry_rows=0, cap=SCREEN_CAP, collect=True, shapes=SCREEN_ROWS, threads=SCREEN_THREADS):
@@ -692,7 +692,7 @@ def k13_screen(g, rows, entry_rows=0, cap=SCREEN_CAP, collect=True, shapes=SCREE
     window, blocks = entry_rows or rows, ceil_div(tiles, threads // 8)
     if m.n % 16 or d % 64 or d > SCREEN_MAX_D or blocks > SCREEN_BLOCKS:
         raise DoesNotFit(f"K13 screen: head [{m.n} x {d}]")
-    if rows > STEP_ROWS or window > MAX_WINDOW or rows % window:
+    if rows > STEP_ROWS or window > MAX_WINDOW or rows % window or rows // window > MAX_ENTRIES:
         raise DoesNotFit(f"K13 screen: {rows} rows, {window} per entry; at most {STEP_ROWS} (SPK_STEP_ROWS) and {MAX_WINDOW}")
     if rows <= 4:
         out = [launch(f"k_head_screen<{rows}>", blocks, threads, d * (1, 2, 4, 4)[rows - 1] * 4, SCREEN_MAX_D * 16)]
@@ -729,12 +729,12 @@ def l1(g, rows, entry_rows=0, cap=SCREEN_CAP):
     if m.n % 16 or d % 64 or m.n > 65536 or d > SCREEN_MAX_D:
         raise DoesNotFit(f"L1: head [{m.n} x {d}]")
     if rows > (MAX_ENTRIES if entry_rows else 4) or rows % (entry_rows or rows):
-        raise DoesNotFit(f"L1: {rows} rows; at most {MAX_ENTRIES} of several entries (kDraftRows), 4 of one")
+        raise DoesNotFit(f"L1: {rows} rows; at most {MAX_ENTRIES} of several entries, 4 of one")
     wide = BLOCK_SHARED - 32 * 4 * 8
     out = []
     for r in split_rows(rows, 8 if d * 32 <= wide and rows > 4 else 4):
         width = r if r <= 4 else 8
-        blocks = 64 if r <= 4 else 48
+        blocks = 64 if r <= 4 or m.n > 48 * 1024 else 48
         smem = d * (1 if r == 1 else 2 if r == 2 else 4 if r <= 4 else 8) * 4
         out.append(launch(f"k_q2_screen<{width}>", blocks, up(16 * ceil_div(m.n // 16, blocks), 32), smem, SCREEN_MAX_D * 16 if r <= 4 else wide))
     return [*out, launch("k_q2_select", rows, 1024), rescore(m, rows, cap), launch("k_pick", rows, 128)]
@@ -824,14 +824,14 @@ PASS = {
 
 def step_of(kind, rows):
     """(entries, window) of a step that gives a launcher so many rows, or None. For rows of a whole step: one stream
-    up to eight, or else at most eight streams of the narrowest window."""
+    up to eight, or else at most sixteen streams of the narrowest window."""
     if kind == "window":
         return 1, rows
     if kind == "entries":
         return rows, 1
     if rows <= MAX_WINDOW:
         return 1, rows
-    return next(((rows // w, w) for w in range(2, MAX_WINDOW + 1) if rows % w == 0 and rows // w <= MAX_ENTRIES), None)
+    return next(((rows // w, w) for w in range(1, MAX_WINDOW + 1) if rows % w == 0 and rows // w <= MAX_ENTRIES), None)
 
 
 def _by_rows(kind, plan):
@@ -849,7 +849,7 @@ def launchers():
 
 
 MOST_ROWS = {"step": STEP_ROWS, "window": MAX_WINDOW, "entries": MAX_ENTRIES, "pass": 8192}
-DECODE_ROWS, PASS_ROWS = [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24], [16, 256, 1024, 4096, 8192]
+DECODE_ROWS, PASS_ROWS = [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32], [16, 256, 1024, 4096, 8192]
 
 
 ROWS_ARE = {

@@ -48,10 +48,21 @@ fn converted() -> Vec<(&'static str, Vec<u8>, (u16, u8))> {
     ]
 }
 
-/// The hybrid with what a graft adds for a 3-tap drafter. It has two blocks, one too few for three
-/// taps: nothing that opens an artifact reads which layers they are.
+/// The two-block fixture has too few layers for a valid graft.
+#[test]
+fn a_three_tap_drafter_needs_three_distinct_layers() {
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        let p = Parts::of(common::artifact(recipe)).unwrap().with_three_taps(TensorFormat::Int4G32T16, [0, 0, 1]);
+        assert!(matches!(open(&p), Err(ArchError::BadShape(m)) if m.contains("MtpTaps")));
+    }
+}
+
 fn grafted(recipe: RecipeId) -> Vec<u8> {
-    Parts::of(common::artifact(recipe)).unwrap().with_three_taps(TensorFormat::Int4G32T16, [0, 0, 1]).seal().unwrap()
+    let mut params: serde_json::Value = serde_json::from_str(&sparkplug_format::fixture::params_json()).unwrap();
+    params["hybrid_layer_pattern"] = json!("M-M*E");
+    params["n_layers"] = json!(5);
+    let base = wide::artifact(&params, recipe, 7).unwrap();
+    Parts::of(&base).unwrap().with_three_taps(TensorFormat::Int4G32T16, [0, 1, 2]).seal().unwrap()
 }
 
 /// What starting on a file says, as `serve` does it: the index and the tables of the mapped file,
@@ -67,7 +78,7 @@ fn every_kind_of_artifact_verifies_and_starts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("model.splug");
     let grafts = [("w25 with three taps", RecipeId::W25_INT4_MXFP8), ("mxfp4 with three taps", RecipeId::MXFP4)];
-    for (which, bytes, spec) in converted().into_iter().chain(grafts.map(|(w, recipe)| (w, grafted(recipe), (2, 2)))) {
+    for (which, bytes, spec) in converted().into_iter().chain(grafts.map(|(w, recipe)| (w, grafted(recipe), (3, 2)))) {
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(verify(&path, None).unwrap().tensors, Parts::of(&bytes).unwrap().names().len(), "{which}");
         assert_eq!(start(&path), Ok(spec), "{which}");

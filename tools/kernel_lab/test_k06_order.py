@@ -97,9 +97,9 @@ class Launches(unittest.TestCase):
         cls.orders = Orders()
 
     def test_every_number_of_rows(self):
-        text, good = order.rows_table(self.orders, range(1, 25), random.Random(3))
+        text, good = order.rows_table(self.orders, range(1, order.STEP_ROWS + 1), random.Random(3))
         self.assertTrue(good)
-        self.assertEqual(text.count("  yes"), 24 + 8)
+        self.assertEqual(text.count("  yes"), 32 + 16)
 
     def test_a_route_out_of_step_is_seen(self):
         """One route of a full batch with a sum of its own: rows that share it lose their bits, others do not."""
@@ -205,7 +205,7 @@ using std::min;
 #define __forceinline__ inline
 #define __shared__
 #define __launch_bounds__(n)
-#define SPK_MAX_ENTRIES 8
+#define SPK_MAX_ENTRIES 16
 #define K06_LDW(at) (*(at))
 
 constexpr int kMostThreads = 256;
@@ -552,10 +552,10 @@ class Source(unittest.TestCase):
                 self.assertNotEqual(other[0, 0], line[0, 0])
 
     def test_a_row_does_not_depend_on_the_others(self):
-        """The source, 24 rows at once (8 for the drafter) and each alone: W1 then takes another kernel."""
+        """The source, 32 rows at once (16 for the drafter) and each alone: W1 then takes another kernel."""
         rng = random.Random(11)
         for s in map(self.small, STAGES):
-            rows, top_k = (24, 9) if s.fmt == "W25" else (8, 10)
+            rows, top_k = (order.STEP_ROWS, 9) if s.fmt == "W25" else (order.MAX_ENTRIES, 10)
             groups = routing(rows, rng, trunk=s.fmt == "W25")
             case = m, _, _, _, weights, x = self.case(s, groups, rows, top_k, rng)
             alone = []
@@ -632,7 +632,7 @@ class CommandLine(unittest.TestCase):
         self.assertRegex(out, r"(?m)^K06 +3 .* NO$")
 
     def test_refuses_rows_no_step_has(self):
-        for args in (("--rows", 0), ("--rows", 25), ("--samples", 0)):
+        for args in (("--rows", 0), ("--rows", 33), ("--samples", 0)):
             with self.assertRaises(SystemExit):
                 self.run_main(*args)
 

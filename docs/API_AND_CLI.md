@@ -14,11 +14,17 @@ One binary, `sparkplug`, with five subcommands: `serve`, `run`, `bench`, `conver
 
 `command-line flag` > `environment variable` > `--config FILE` (TOML) > built-in default.
 
-Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG` and the TOML key
-`some_flag` (under a table named after the subcommand, e.g. `[serve]`). Boolean variables accept
-`1/0`, `true/false`, `yes/no` and `on/off`; anything else, an empty value included, is a usage error. On
-the command line a boolean flag takes no value. Sizes accept a plain byte count or the suffixes `KiB`,
-`MiB`, `GiB`.
+Every long flag `--some-flag` has the TOML key `some_flag` (under a table named after the subcommand, e.g.
+`[serve]`). The global flags and every flag of `serve` also have the environment variable
+`SPARKPLUG_SOME_FLAG`. So has a flag that another subcommand shares with `serve`, such as `run --mtp-k` or
+`bench --api-key`. Of the others only `bench --k` has one (`SPARKPLUG_BENCH_K`): the flags of `convert` have
+none, nor have `bench --max-concurrency` and `bench --checkpoint-budget`, which are about what `bench` starts.
+`SPARKPLUG_MODEL` is the artifact of `serve`, `run` and `doctor`; `bench` wants it typed. `--help` shows the
+variable of every flag that has one.
+
+Boolean variables accept `1/0`, `true/false`, `yes/no` and `on/off`; anything else, an empty value included,
+is a usage error. On the command line a boolean flag takes no value. Sizes accept a plain byte count or the
+suffixes `KiB`, `MiB`, `GiB`.
 
 A key of the file is a flag that nobody has to type, and takes the values that the flag takes:
 
@@ -148,7 +154,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--router-cum-mass F` | `0.90` | adaptive pruning: mass threshold |
 | `--router-unpruned-blocks LIST` | `27` | blocks exempt from pruning (the baseline's effective setting `[STUDY §3.6]`) |
 | `--no-router-pruning` | off | keep all 10 routes everywhere |
-| `--head-audit N` | `0` | re-score every N-th screened step with the full head and record disagreements; as built, a disagreeing step is also finished from the full head ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.7) |
+| `--head-audit N` | `128` | Set `0` to disable or `1` to audit every screened step. `SPARKPLUG_HEAD_AUDIT` sets the same interval. Re-score every N-th screened step with the full head and record disagreements; as built, a disagreeing step is also finished from the full head ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.7) |
 | `--no-head-screen` | off | always use the full INT4-g32 head, for the drafts too. `--no-draft-screen` does it for the drafts alone |
 | `--no-draft-screen` | off | the drafter reads its whole head instead of its Q2 screen (lever L1); the drafts may differ, the emitted tokens do not |
 | `--no-dual-stream` | off | run a step's routed experts on the mixer's stream instead of a second one ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3); the tokens are the same either way |
@@ -430,9 +436,10 @@ sparkplug convert --base nemochonk-nano.splug \
 ## 6. HTTP contract
 
 Base URL `http://<host>:<port>`. JSON bodies are UTF-8. If `--api-key` is set every endpoint except
-`/healthz`, `/health` and `/metrics` requires `Authorization: Bearer <key>`. A W3C `traceparent` header
-makes the request part of the caller's trace: `--otlp-endpoint` exports its spans there, and the request log
-(`trace_id`) and the flight record name it. A malformed header counts as none, and so do two.
+`/healthz`, `/health` and `/metrics` requires `Authorization: Bearer <key>`. `Bearer` may be written in any
+case; one space and the exact key follow. A W3C `traceparent` header makes the request part of the caller's
+trace: `--otlp-endpoint` exports its spans there, and the request log (`trace_id`) and the flight record name
+it. A malformed `traceparent` counts as none, and so do two.
 
 The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), which a test holds against the server, and
 [SDK.md](SDK.md) shows how to use the server from Python.

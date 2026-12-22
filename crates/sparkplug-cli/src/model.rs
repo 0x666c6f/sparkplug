@@ -13,7 +13,7 @@ use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, ProfileResolution, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
-use sparkplug_format::{Artifact, Tekken};
+use sparkplug_format::Tekken;
 use sparkplug_ssd_cache::SsdMonitor;
 
 use crate::cli::{BackendChoice, EngineArgs, Mlock, Residency};
@@ -367,21 +367,6 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
-/// `mtp.eagle3.fc_3tap` and `mtp.eagle3.taps` (ADR-013 §2.4), by number: `TensorRole` names them
-/// only where the EAGLE-3 graft is merged.
-const THREE_TAP_ROLES: [u16; 2] = [0x0075, 0x0076];
-
-/// What there is to say about a drafter that was trained behind a 3-tap fusion: no program runs the
-/// fusion yet (ADR-013 §8.4), and the drafter goes on without it. Nothing else would tell, because
-/// verification keeps the output right and only the acceptance suffers. `open` and `doctor` say it;
-/// this goes when §8.4 lands.
-pub fn unfused_drafter(art: &Artifact) -> Option<&'static str> {
-    art.tensors.iter().any(|t| THREE_TAP_ROLES.contains(&t.role)).then_some(
-        "this artifact has a 3-tap drafter (mtp.eagle3.fc_3tap) and this build does not run its fusion: \
-         it drafts from the last layer alone, so fewer drafts are accepted; the output is the same",
-    )
-}
-
 /// The Q2 screens as the flags set them. `--no-head-screen` is the full-head side of an A/B, so it
 /// takes the screen off the draft head as well; `--no-draft-screen` takes it off that one alone, and
 /// `full_lm_head`, which is no flag, off the LM head alone.
@@ -517,10 +502,6 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
             "expert scales packed"
         );
     }
-    // Without a drafter's program (max_k 0) there is no acceptance to lose.
-    if let Some(what) = unfused_drafter(art).filter(|_| engine.info().max_k > 0) {
-        tracing::warn!("{what}");
-    }
     // Binding and the engine's own start; the step graphs of M2 are captured in this stage.
     st.add("graph", bind_s + t.elapsed().as_secs_f64());
     let ready_s = origin.elapsed().as_secs_f64();
@@ -654,20 +635,6 @@ mod tests {
         match Cli::try_parse_from(argv).unwrap().command {
             Command::Run(a) => a.engine,
             other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_drafter_with_a_three_tap_fusion_is_told_from_a_plain_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_, built) = sparkplug_format::fixture::build_artifact(dir.path(), 7, sparkplug_core::ids::RecipeId::W25_INT4_MXFP8).unwrap();
-        let (mut art, _) = Artifact::open(&built.output).unwrap();
-        assert_eq!(unfused_drafter(&art), None, "the plain MTP drafter has nothing to fuse");
-        let plain = art.tensors.clone();
-        for role in THREE_TAP_ROLES {
-            art.tensors = plain.clone();
-            art.tensors[0].role = role;
-            assert!(unfused_drafter(&art).is_some_and(|what| what.contains("3-tap")), "{role:#06x}");
         }
     }
 

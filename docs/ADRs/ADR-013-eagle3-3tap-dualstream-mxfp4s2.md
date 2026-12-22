@@ -561,24 +561,23 @@ order.
 
 ### 8.4 Taps and fusion
 
-- **Scratch:** `hcat` `[m, 3·d]` BF16 and `h_fused` `[m, d]` BF16, with
-  `m = max(max_prefill_rows, max_step_rows)`. For four step rows that is 73,728 + 24,576 B.
-- **Captures:** a new K02 op bit `SPK_RN_TAP` (32) writes `u(out_a)` into the slot's third of each `hcat`
-  row in the same launch: blocks `taps[0] + 1` and `taps[1] + 1` (3 and 21) for slots 0 and 1, and the
-  final K02 (`fin`) for slot 2. The `u` arithmetic is `forward.rs::unit_rms_bf16`. With separate
-  capture and concatenation kernels the drafter adds four launches instead of one; the +0.084 ms of §2.5
-  counts four.
-- **Fusion:** K03 `fc_3tap` over `hcat` → `h_fused` with a new epilogue `SPK_EPI_ADD_ROUNDED_BF16`,
-  `y = bf16(bf16(acc) + add)`. The existing `SPK_EPI_ADD_BF16` rounds once, `bf16(acc + add)`, and would
-  differ from the reference in the last bit.
-- **Use:** every `mtp_append(…, b.fin, …)` (prefill, first token, decode window) passes `h_fused` when
-  the loader found `MtpTaps`. Chained drafts are unchanged.
-- **Load:** `HybridArch::from_store` looks up `MtpFc3Tap` and `MtpTaps` at the MTP layer (40), with the
-  rule of `sparkplug_eagle3::splug::load`. `mtp.eagle3.fc_3tap` is used only when `mtp.eagle3.taps` is
-  present. The taps are RAW_U32 [3] and must equal the taps the trunk captures. Taps without
-  `fc_3tap`, or other taps, are refused rather than run without the fusion. `mtp.eagle3.fc_3tap` is
-  [3072, 9216], and its columns are `[u(t0) ‖ u(t1) ‖ u(fin)]`, 3,072 each. It is INT4G32_T16 by default, or MXFP8_T16 / RAW_BF16 when grafted with `--eagle3-fc`. K03 has
-  a variant for each (`linear_decode_int4` / `_mxfp8` / `_bf16`).
+The hybrid program uses four additional launches per trunk pass that feeds the drafter. The
+implementation in `sparkplug-cuda/kernels/eagle3.cu` preserves the FP32 addition order of
+`forward.rs`. Each activation row has its own projection work. The single weight pass in §2.5
+is a budget assumption, and G-TAP2 and G-TAP3 remain open.
+
+- `HybridArch::from_store` and `bind` check the pair at the MTP layer. The indices in
+  `MtpTaps` must increase strictly and end at the last trunk layer. The matrix can be
+  INT4G32_T16, MXFP8_T16 or RAW_BF16.
+- Only a three-tap drafter needs the BF16 scratch buffers `mtp_hcat` [m, 3·d] and `mtp_fused`
+  [m, d]. Both hold the larger of the largest prefill pass and the largest step across all entries.
+- Standalone K02 operation `SPK_RN_TAP` (64, since 32 is `SPK_RN_SUM`) writes one unit-normalized
+  third of each row. Slots 0 and 1 read `xa` immediately after the mixer reads of blocks 3 and 21
+  for the stock taps. They survive host sampling and head retries. Slot 2 reads `fin` in
+  `mtp_append`, leaving the target head's input intact.
+- K03 and K04 dispatch `SPK_EPI_ADD_ROUNDED_BF16` to the same projection kernel for each format.
+  It rounds the dot to BF16, adds `fin` in FP32, then rounds again. Only trunk rows reach
+  `mtp_append`. Chained drafts keep calling `mtp_input` with the block's own output.
 
 ### 8.5 MXFP4-S2 in K08 (`kernels/k06_experts.cu`, where K06–K08 share `launch_experts<FMT>`)
 
@@ -632,13 +631,11 @@ every byte.
 
 Then, on the device:
 
-1. **Before §8.4:** `sparkplug bench $A/nemochonk-nano-eagle3.splug --suite exactness` and `--suite decode`
-   run the fine-tuned block without its fusion. Speculation stays lossless, but the acceptance is not
-   G-TAP3's (§2.6). It is a smoke test that the grafted artifact loads and binds on the GB10.
-2. **G-TAP2:** the captures, the fusion epilogue and the load rule of §8.4. Check them against
-   `forward::unit_rms_bf16`, `forward::Taps::capture` / `hcat`, `forward::fuse`, `forward::block` and
-   `forward::draft` on the synthetic artifacts that `tests/parity.rs` and `tests/graft.rs` write.
-   `sparkplug_eagle3::fixture::base_artifact` and `fixture::safetensors` make more.
+1. Run `sparkplug bench $A/nemochonk-nano-eagle3.splug --suite exactness` to check speculative output.
+2. **G-TAP2** checks device parity. The CUDA-only test `device_graph_matches_the_ordered_reference`
+   in `sparkplug-cuda/tests/eagle3.rs` isolates the captures and fusion for all three formats.
+   The full drafter also needs comparison with `forward::block` and `forward::draft` on synthetic
+   artifacts (§6).
 3. **G-TAP3:** `bench --suite decode` with `--mtp-k 2` and, once the engine allows it, K = 3, on
    `nemochonk-nano.splug` (the MTP head), `nemochonk-nano-eagle3.splug` and
    `nemochonk-nano-eagle3-fcbf16.splug`.

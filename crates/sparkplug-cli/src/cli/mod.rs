@@ -4,6 +4,7 @@ pub mod bench;
 pub mod convert;
 pub mod doctor;
 pub mod engine;
+pub mod export_taps;
 pub mod run;
 pub mod serve;
 
@@ -15,6 +16,7 @@ pub use bench::{BenchArgs, Suite};
 pub use convert::ConvertArgs;
 pub use doctor::DoctorArgs;
 pub use engine::{BackendChoice, EngineArgs, Mlock, PrecaptureArg, Residency};
+pub use export_taps::ExportTapsArgs;
 pub use run::{ReasoningEffort, RunArgs};
 pub use serve::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
 
@@ -30,7 +32,7 @@ pub const LONG_VERSION: &str = concat!(
 );
 
 #[derive(Debug, Parser)]
-#[command(name = "sparkplug", version, long_version = LONG_VERSION, about = "Single-request inference for NemoChonk-Nano on GB10")]
+#[command(name = "sparkplug", version, long_version = LONG_VERSION, about = "LLM inference engine for the NVIDIA DGX Spark (GB10)")]
 pub struct Cli {
     /// TOML file with the flags that are not typed: `max_context = 65536` under `[serve]` is `serve
     /// --max-context 65536`. A flag wins over its variable, a variable over the file.
@@ -79,6 +81,8 @@ pub enum Command {
     Bench(BenchArgs),
     /// Convert a checkpoint into a .splug artifact, or verify / inspect one.
     Convert(ConvertArgs),
+    /// Export EAGLE-3 prefill taps and teacher logits (requires a GPU capture hook).
+    ExportTaps(ExportTapsArgs),
     /// Say what would stop or slow `serve` on this machine, without starting it.
     ///
     /// Takes the flags of `serve`. Loads no weights and needs no GPU; the exit code is the one `serve`
@@ -167,14 +171,51 @@ mod tests {
         }
     }
 
+    /// A flag that another command shares with `serve` has its variable (API_AND_CLI.md §1.1). These differ: three
+    /// have only the name in common with one of `serve`, `bench` wants its artifact typed, and `--k` is its own.
+    #[test]
+    fn the_flags_of_the_other_commands_have_the_variables_of_serve() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let variables = |command: &str| {
+            let args = cli.find_subcommand(command).unwrap().get_arguments();
+            args.map(|a| (a.get_long().unwrap_or(a.get_id().as_str()), a.get_env().and_then(|e| e.to_str()))).collect::<Vec<_>>()
+        };
+        let serve = variables("serve");
+        let mut differ = Vec::new();
+        for command in ["run", "bench", "convert", "doctor"] {
+            for (flag, variable) in variables(command) {
+                if variable != serve.iter().find(|(name, _)| *name == flag).and_then(|(_, variable)| *variable) {
+                    differ.push((command, flag, variable));
+                }
+            }
+        }
+        let want = [
+            ("bench", "artifact", None),
+            ("bench", "k", Some("SPARKPLUG_BENCH_K")),
+            ("bench", "max-concurrency", None),
+            ("bench", "checkpoint-budget", None),
+            ("convert", "drafter", None),
+        ];
+        assert_eq!(differ, want);
+    }
+
     fn engine_args(argv: &[&str]) -> EngineArgs {
         use clap::Parser;
         match Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}")).command {
             Command::Serve(a) => a.engine,
             Command::Run(a) => a.engine,
             Command::Bench(a) => a.engine,
-            Command::Convert(_) => panic!("convert has no engine flags"),
+            Command::Convert(_) | Command::ExportTaps(_) => panic!("command has no engine flags"),
             Command::Doctor(a) => a.serve.engine,
+        }
+    }
+
+    #[test]
+    fn head_audit_defaults_and_overrides() {
+        assert_eq!(engine_args(&["sparkplug", "serve", "m.splug"]).head_audit, 128);
+        for n in [0, 1, 17] {
+            assert_eq!(engine_args(&["sparkplug", "serve", "m.splug", "--head-audit", &n.to_string()]).head_audit, n);
         }
     }
 

@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT
+ *
+ * Derived in part from spark.cu (https://github.com/andginja/spark.cu): the rotation of W25's activations.
+ * Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE. */
+
 /* k03_linear.cuh — what K03's kernel files share (k03_linear.cu: one row, a window, prefill;
  * k03_batch.cu: the rows of a step program over several slots): the launch parameters, the tile
  * formats as tensor-core operands, the fixed-point activations of the integer path, the epilogues,

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use sparkplug_core::arch::{ControlAddrs, Drafter, HeadMode, Limits, ModelArch, ScratchMap, StepPart, StepShape, WindowLimits};
-use sparkplug_core::backend::{Backend, KernelCall, MemClass, EXACT_WINDOW_ROWS, SPK_STEP_ROWS};
+use sparkplug_core::backend::{smqa_parts_floats, Backend, KernelCall, MemClass, EXACT_WINDOW_ROWS, SPK_STEP_ROWS};
 use sparkplug_core::engine::{drafts_for_rows, emitted_tokens, Event, GenerateRequest, HeadConfig, RouterConfig};
 use sparkplug_core::ids::RecipeId;
 use sparkplug_core::testing::{CallFilter, SharedBackend};
@@ -126,7 +126,7 @@ fn w1_windows_and_programs_stay_inside_the_rows_the_backend_computes_exactly() {
 fn w2_a_window_or_a_program_that_is_too_wide_fails_the_engine() {
     let base = rig();
     let requests: Vec<GenerateRequest> = (0..8).map(|i| fixed(&base.prompt(&format!("{i}: conversation number {i}")), 28)).collect();
-    for (slots, own, all) in [(1, 2, SPK_STEP_ROWS), (8, EXACT_WINDOW_ROWS, SPK_STEP_ROWS - 1)] {
+    for (slots, own, all) in [(1, 2, SPK_STEP_ROWS), (8, EXACT_WINDOW_ROWS, 8 * 3 - 1)] {
         let (widest, on) = (Widest::default(), Arc::new(AtomicBool::new(true)));
         let r = rig_with(RigOptions {
             slots,
@@ -173,6 +173,25 @@ fn w4_the_rows_of_the_backend_bound_the_mtp_drafter_too() {
     }
 }
 
+#[test]
+fn scratch_covers_trunk_rows_and_one_draft_row_per_entry() {
+    let store = MemStore::from_bytes(artifact(RecipeId::W25_INT4_MXFP8)).unwrap();
+    let arch = arch_from_store(&store, &RouterConfig::default()).unwrap();
+    let d = &arch.dims;
+    for entries in [1, 8, 9, 16] {
+        for window in [1, 2, 3, 8] {
+            let limits = Limits { max_prefill_rows: 1, max_step_entries: entries, max_step_rows: window, max_program_rows: SPK_STEP_ROWS, max_context: 1024 };
+            let buffers: std::collections::HashMap<_, _> = arch.scratch_plan(&limits).buffers.into_iter().collect();
+            let rows = (entries * window).min(32);
+            assert_eq!(buffers["logits"], u64::from(rows * d.vocab) * 4);
+            assert_eq!(buffers["approx"], buffers["logits"]);
+            assert_eq!(buffers["attn_parts"], 4 * smqa_parts_floats(rows.max(8), d.idx_topk.div_ceil(32), d.attn_heads, d.head_dim));
+            assert_eq!(buffers["mtp_row"], u64::from(entries * 5 * d.d_model) * 2);
+            assert_eq!(buffers["mtp_approx"], u64::from(entries * (arch.mtp.unwrap().shortlist + 64)) * 4);
+        }
+    }
+}
+
 /// W-5: the guard below the engine's bounds. A program bound with scratch for two entries of three rows
 /// refuses more before it launches anything, and so it does a window whose rows the state ring cannot
 /// hold: what the engine missed is an error, never other tokens.
@@ -187,7 +206,7 @@ fn w5_the_program_refuses_rows_it_has_no_scratch_for() {
         scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch).unwrap());
     }
     let bound = arch.bind(&store, &scratch, store.recipe()).unwrap();
-    for (entries, k) in [(3, 2), (4, 1), (7, 0), (1, 3), (1, 7), (0, 0)] {
+    for (entries, k) in [(3, 0), (3, 2), (4, 1), (7, 0), (1, 3), (1, 7), (0, 0)] {
         for drafter in [Drafter::Off, Drafter::Track] {
             let shape = StepShape { entries, k, head: HeadMode::Full, part: StepPart::Whole, drafter };
             assert!(bound.emit_step(shape, &mut backend).is_err(), "{entries} entries at K = {k}");
@@ -197,7 +216,7 @@ fn w5_the_program_refuses_rows_it_has_no_scratch_for() {
 }
 
 /// W-6: the slots of a program share its rows. While N streams decode with host windows of up to `exact`
-/// rows, each has as many as `exact` and the 24 rows of a program over N slots allow, and every stream gets
+/// rows, each has as many as `exact` and the 32 rows of a program over N slots allow, and every stream gets
 /// the tokens of K = 0.
 #[test]
 fn w6_the_slots_of_a_program_share_its_rows() {
@@ -205,7 +224,7 @@ fn w6_the_slots_of_a_program_share_its_rows() {
     let requests: Vec<GenerateRequest> = (0..8).map(|i| fixed(&base.prompt(&format!("{i}: conversation number {i}")), 60)).collect();
     let want: Vec<_> = requests.iter().map(|q| emitted_tokens(&base.run(q.clone()))).collect();
     let whole: Vec<_> = requests.iter().zip(&want).map(|(q, w)| [q.prompt.clone(), w.clone()].concat()).collect();
-    for (exact, streams, rows) in [(8, 2, 8), (8, 3, 8), (8, 4, 6), (8, 5, 4), (8, 7, 3), (4, 3, 4), (4, 6, 4), (4, 8, 3)] {
+    for (exact, streams, rows) in [(8, 2, 8), (8, 3, 8), (8, 4, 8), (8, 5, 6), (8, 7, 4), (4, 3, 4), (4, 6, 4), (4, 8, 4)] {
         let at = format!("{streams} streams, windows of {exact} rows at most");
         let (ran, on) = (Arc::new(Mutex::new(BTreeSet::new())), Arc::new(AtomicBool::new(true)));
         let (seen, mut too_wide) = (ran.clone(), Widest::default().limit(exact, SPK_STEP_ROWS));

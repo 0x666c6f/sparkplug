@@ -21,7 +21,10 @@ pub fn linear(m: &mut Mem, a: &SpkLinearArgs) -> Result<(), BackendError> {
                 let v: Vec<f32> = y.iter().map(|&v| clamped_relu2_bf16(round_bf16(v), clamp)).collect();
                 m.put_bf16(a.y + (r * n * 2) as u64, &v)?
             }
-            SPK_EPI_ADD_BF16 => {
+            SPK_EPI_ADD_BF16 | SPK_EPI_ADD_ROUNDED_BF16 => {
+                if a.epilogue == SPK_EPI_ADD_ROUNDED_BF16 {
+                    y.iter_mut().for_each(|v| *v = round_bf16(*v));
+                }
                 let add = m.bf16(a.add + (r * n * 2) as u64, n)?;
                 let v: Vec<f32> = y.iter().zip(&add).map(|(p, q)| p + q).collect();
                 m.put_bf16(a.y + (r * n * 2) as u64, &v)?

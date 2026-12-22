@@ -6,22 +6,21 @@ use sparkplug_core::arch::{Drafter, HeadMode, StepPart, StepShape};
 use sparkplug_core::backend::{SPK_FULL_K_ENTRIES, SPK_MAX_BATCH};
 use sparkplug_core::engine::{drafts_for_batch, Precapture};
 
-use super::glue::{MAX_DRAFTS, SPK_SG_ADVANCE, SPK_SG_PUBLISH};
+use super::glue::{MAX_DRAFTS, SPK_SG_ADVANCE, SPK_SG_MAX_ENTRIES, SPK_SG_PUBLISH};
 use crate::levers::Levers;
 
 /// Batch sizes with a captured step graph.
-pub const GRAPH_BATCHES: [u32; 4] = [1, 2, 4, 8];
+pub const GRAPH_BATCHES: [u32; 5] = [1, 2, 4, 8, SPK_SG_MAX_ENTRIES];
 
-/// The smallest captured graph batch that holds `b` slots (8 for any `b > 8`; see [`graph_launches`]).
+/// The smallest captured graph batch that holds `b` slots up to the graph limit.
 pub fn graph_batch(b: u32) -> u32 {
-    GRAPH_BATCHES.iter().copied().find(|&g| g >= b).unwrap_or(8)
+    GRAPH_BATCHES.iter().copied().find(|&g| g >= b).unwrap_or(SPK_SG_MAX_ENTRIES)
 }
 
-/// The graph launches of one batch step: one launch for `b ≤ 8`; above, launches of the B = 8 graph
-/// and one for the remainder.
+/// Fill whole graphs and round the remainder up to its smallest graph.
 pub fn graph_launches(b: u32) -> Vec<u32> {
-    let mut out = vec![8; (b.saturating_sub(1) / 8) as usize];
-    let left = b - 8 * out.len() as u32;
+    let mut out = vec![SPK_SG_MAX_ENTRIES; (b.saturating_sub(1) / SPK_SG_MAX_ENTRIES) as usize];
+    let left = b - SPK_SG_MAX_ENTRIES * out.len() as u32;
     if left > 0 {
         out.push(graph_batch(left));
     }
@@ -31,7 +30,7 @@ pub fn graph_launches(b: u32) -> Vec<u32> {
 /// The shape of one captured step graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphKey {
-    /// B: entries of the graph — 1 (the fast path), 2, 4 or 8.
+    /// B: entries of the graph — 1 (the fast path), 2, 4, 8 or 16.
     pub batch: u8,
     /// K: drafts the graph's drafter proposes per slot.
     pub k: u8,
@@ -97,7 +96,7 @@ impl GraphKey {
     /// Why the key cannot name a graph, if it cannot.
     pub fn check(&self) -> Result<(), String> {
         if !GRAPH_BATCHES.contains(&(self.batch as u32)) {
-            return Err(format!("B = {} (graphs exist for B = 1, 2, 4, 8)", self.batch));
+            return Err(format!("B = {} (graphs exist for B = 1, 2, 4, 8, 16)", self.batch));
         }
         if self.k as u32 > MAX_DRAFTS || self.verify as u32 > MAX_DRAFTS {
             return Err(format!("k = {}, L = {} (a window holds at most {MAX_DRAFTS} drafts)", self.k, self.verify));
@@ -184,7 +183,7 @@ impl GraphPolicy {
     ///
     /// * the default graph, and the fast path's graph for every shorter draft length L < K;
     /// * with `max_concurrency > 1`, the batch graphs a batch can reach: B = 2 with K, B = 4 with
-    ///   K (three slots) and with one draft (four), B = 8 with one draft;
+    ///   K (three slots) and with one draft (four), B = 8 and 16 with one draft;
     /// * with `Precapture::All`, the fast path at every smaller K and the B = 2 graph at every
     ///   shorter draft length.
     ///
@@ -195,7 +194,7 @@ impl GraphPolicy {
         }
         let mut keys = vec![self.default_key()];
         keys.extend((0..self.k).rev().map(|l| GraphKey::fast(self.k, l, self.head)));
-        let largest = self.max_concurrency.clamp(1, SPK_MAX_BATCH).min(8);
+        let largest = self.max_concurrency.clamp(1, SPK_MAX_BATCH);
         for b in 2..=largest {
             let k = self.k_for_batch(b);
             keys.push(GraphKey::batched(graph_batch(b) as u8, k, k, self.head));
@@ -224,8 +223,7 @@ impl GraphPolicy {
     /// drafts (one per batch entry; missing entries count as 0).
     ///
     /// One slot runs the fast path. Otherwise the batch runs the smallest graph size that holds
-    /// it, more than 8 slots as launches of the B = 8 graph and one for the rest; `spk_sg_end`
-    /// moves the batch window from one launch to the next. A batch verifies the longest draft any
+    /// it. A batch verifies the longest draft any
     /// of its slots holds, capped by its K: `spk_sg_begin` pads the shorter windows.
     pub fn plan(&self, batch_size: u32, drafts: &[u32]) -> Vec<PlannedLaunch> {
         let b = batch_size.min(SPK_MAX_BATCH);
@@ -284,8 +282,10 @@ mod tests {
         assert_eq!(graph_launches(1), vec![1]);
         assert_eq!(graph_launches(5), vec![8]);
         assert_eq!(graph_launches(8), vec![8]);
-        assert_eq!(graph_launches(11), vec![8, 4]);
-        assert_eq!(graph_launches(16), vec![8, 8]);
+        assert_eq!(graph_launches(11), vec![16]);
+        assert_eq!(graph_launches(16), vec![16]);
+        assert_eq!(graph_launches(17), vec![16, 1]);
+        assert_eq!(graph_launches(33), vec![16, 16, 1]);
         assert!(graph_launches(0).is_empty());
         let k = |k, batch| GraphPolicy { k, ..Default::default() }.k_for_batch(batch);
         assert_eq!([k(2, 3), k(2, 4), k(1, 8), k(0, 1), k(0, 8)], [2, 1, 1, 0, 0]);
@@ -320,7 +320,7 @@ mod tests {
         assert!(GraphKey::batched(8, 2, 0, HeadMode::Screen).check().is_err(), "one draft above three slots");
         assert!(GraphKey::fast(8, 0, HeadMode::Screen).check().is_err());
         let mut codes = vec![];
-        for batch in [1u8, 2, 4, 8] {
+        for batch in [1u8, 2, 4, 8, 16] {
             for k in 0..=2 {
                 for verify in 0..=2 {
                     for head in [HeadMode::Screen, HeadMode::Full, HeadMode::Audit] {
@@ -358,11 +358,12 @@ mod tests {
         assert_eq!(p.plan(3, &[2, 2, 2]), [PlannedLaunch { key: GraphKey::batched(4, 2, 2, HeadMode::Screen), first: 0, live: 3 }]);
         assert_eq!(p.plan(4, &[2, 1, 0, 2]), [PlannedLaunch { key: GraphKey::batched(4, 1, 1, HeadMode::Screen), first: 0, live: 4 }]);
         assert_eq!(p.plan(5, &[]), [PlannedLaunch { key: GraphKey::batched(8, 1, 0, HeadMode::Screen), first: 0, live: 5 }]);
-        // Eleven slots: the B = 8 graph, then the B = 4 graph on entries 8..11.
-        let eleven = p.plan(11, &[]);
-        assert_eq!(eleven.iter().map(|l| (l.key.batch, l.first, l.live)).collect::<Vec<_>>(), [(8, 0, 8), (4, 8, 3)]);
-        let sixteen = p.plan(16, &[]);
-        assert_eq!(sixteen.iter().map(|l| (l.key.batch, l.first, l.live)).collect::<Vec<_>>(), [(8, 0, 8), (8, 8, 8)]);
-        assert_eq!(p.plan(40, &[]).len(), 2, "a batch is at most 16 slots");
+        for live in 9..=16 {
+            let policy = GraphPolicy { max_concurrency: live, ..p };
+            let key = GraphKey::batched(16, 1, 1, HeadMode::Screen);
+            assert!(policy.startup_keys().contains(&key));
+            assert_eq!(policy.plan(live, &[1; 16]), [PlannedLaunch { key, first: 0, live }]);
+        }
+        assert_eq!(p.plan(40, &[])[0].live, 16, "a batch view holds at most 16 slots");
     }
 }

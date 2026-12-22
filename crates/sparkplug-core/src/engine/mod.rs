@@ -82,6 +82,7 @@ impl RouterConfig {
 pub struct HeadConfig {
     pub margin: f32,
     pub cap: u32,
+    /// Check every N-th screened step against the full head. Zero disables auditing.
     pub audit_every: u32,
     pub screen: bool,
     /// The drafter reads its head through a Q2 screen too (lever L1), with the same margin and
@@ -91,7 +92,7 @@ pub struct HeadConfig {
 
 impl Default for HeadConfig {
     fn default() -> Self {
-        HeadConfig { margin: 10.0, cap: 512, audit_every: 0, screen: true, draft_screen: true }
+        HeadConfig { margin: 10.0, cap: 512, audit_every: 128, screen: true, draft_screen: true }
     }
 }
 
@@ -126,7 +127,7 @@ pub struct EngineConfig {
     pub default_k: u8,
     /// Requests active at once (`--max-concurrency`, 1 ..= 16, default 8), bounded by the slots.
     pub max_concurrency: u32,
-    /// The most decoding slots one step program advances (`--step-batch`, default 8): 1 ..= 16,
+    /// The most decoding slots one step program advances (`--step-batch`, default 16): 1 ..= 16,
     /// bounded by what the backend takes (`DeviceCaps::step_entries`) and the architecture's program
     /// (`ModelArch::max_step_entries`). 1 runs a program per slot. The tokens are the same either way.
     pub step_batch: u32,
@@ -134,7 +135,7 @@ pub struct EngineConfig {
     /// The tokens are the same either way.
     pub k_policy: KPolicy,
     /// Where nobody picks it: the most slots of a step program that makes `default_k` (or the request's
-    /// K) drafts for each; a larger one makes one (`--mtp-full-batch`, 0 ..= 8). The tokens are the same
+    /// K) drafts for each; a larger one makes one (`--mtp-full-batch`, 0 ..= 16). The tokens are the same
     /// either way.
     pub full_k_batch: u32,
     /// Windows of drafts the host writes.
@@ -626,6 +627,13 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use crate::telemetry::PanicSite;
+
+    #[test]
+    fn default_head_screen_is_audited() {
+        let head = EngineConfig::default().head;
+        assert!(head.screen);
+        assert_eq!(head.audit_every, 128);
+    }
 
     #[test]
     fn defaults_are_lossless_multi_slot_with_telemetry_on() {

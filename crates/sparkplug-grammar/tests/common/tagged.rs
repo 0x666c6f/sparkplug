@@ -319,7 +319,7 @@ pub fn parameters(rng: &mut Rng) -> Schema {
     spice(rng, &mut root);
     if rng.one_in(4) {
         // Characters that are special in a tag.
-        let odd = root.to_string().replace("\"names\"", rng.pick(&["\"n&a<m>e's\"", "\"&amp;\"", "\"n m\"", "\"</parameter\"", "\"n\\nm\""]));
+        let odd = root.to_string().replace("\"names\"", rng.pick::<&str>(&["\"n&a<m>e's\"", "\"&amp;\"", "\"n m\"", "\"</parameter\"", "\"n\\nm\""]));
         root = serde_json::from_str(&odd).expect("only names are others");
     }
     root

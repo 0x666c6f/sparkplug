@@ -396,9 +396,10 @@ __global__ void __launch_bounds__(256, R < 4 ? 4 : 2) k_dsa_scan(DsaP p) {
   float* hw = q + R * ih * idim;
   const uint32_t own = p.per < nrows ? p.per : nrows, ne = nrows / own, nq = (own + R - 1u) / R;
   uint64_t far = 0u;
-#pragma unroll
-  for (uint32_t e = 0; e < SPK_MAX_ENTRIES; e++) {
-    const uint64_t b = e < ne ? dsa_base(p, e) : 0u;
+  /* Only visit live entries. Keep the 16 base addresses out of the scan's register set. */
+#pragma unroll 1
+  for (uint32_t e = 0; e < ne; e++) {
+    const uint64_t b = dsa_base(p, e);
     far = b > far ? b : far;
   }
   const uint64_t chunks = (far + r0 + own + span - 1u) / span;

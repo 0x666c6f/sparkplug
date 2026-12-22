@@ -1,4 +1,4 @@
-//! The kernels of a step program over several slots (ADR-003), up to eight entries of 1 + K rows:
+//! The kernels of a step program over several slots (ADR-003), up to sixteen entries of 1 + K rows:
 //! every row has bit for bit what it has alone, at NemoChonk-Nano's shapes. That is what keeps a
 //! slot's tokens independent of the company it decodes in (invariant I8), and it is checked here
 //! kernel by kernel, where a difference still has an address.
@@ -14,7 +14,7 @@ use sparkplug_cuda::levers::l1_draft_screen::q2_weights;
 use sparkplug_cuda::CudaBackend;
 use sparkplug_format::formats::{int4, mxfp8};
 
-const MAX_ROWS: usize = 24;
+const MAX_ROWS: usize = SPK_STEP_ROWS as usize;
 
 fn put<B: Backend>(b: &mut B, bytes: &[u8], class: MemClass) -> Dev {
     let buf = b.alloc(bytes.len().max(16) as u64, class).unwrap();
@@ -107,7 +107,7 @@ fn differing(got: &[u8], want: &[u8], width: usize, half: bool) -> usize {
     got.chunks_exact(width).zip(want.chunks_exact(width)).filter(|(a, b)| a != b && !(nan(a) && nan(b))).count()
 }
 
-const ROWS: [usize; 13] = [2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 21, 24];
+const ROWS: [usize; 16] = [2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 21, 24, 25, 30, 32];
 
 fn rows_have_their_bits_alone(format: TensorFormat, shapes: &[(usize, usize)], epilogues: &[(u32, &str)]) {
     let mut cuda = CudaBackend::new().unwrap();
@@ -234,7 +234,7 @@ fn time_the_int4_layers_of_a_step() {
             row_sel: SPK_ROWS_ALL,
             ..Default::default()
         };
-        for &rows in only.as_ref().unwrap_or(&vec![1, 3, 4, 6, 8, 12, 16, 24]) {
+        for &rows in only.as_ref().unwrap_or(&vec![1, 3, 4, 6, 8, 12, 16, 24, 32]) {
             let calls = copies * (72 / copies);
             let mut times: Vec<f64> = (0..9)
                 .map(|_| {
@@ -297,9 +297,9 @@ fn the_router_of_a_batch_gives_a_row_its_own_routes() {
     let alone: Vec<_> = (0..MAX_ROWS).map(|m| route(m, 1, 0)).collect();
     // One window (no `entry_rows`), then batches of windows.
     for (rows, entry_rows) in
-        [(5, 0), (6, 0), (7, 0), (8, 0), (2, 1), (6, 3), (8, 1), (9, 3), (12, 2), (15, 3), (24, 3), (24, 1), (15, 5), (18, 6), (21, 7), (24, 8)]
+        [(5, 0), (6, 0), (7, 0), (8, 0), (2, 1), (6, 3), (8, 1), (9, 3), (12, 2), (15, 3), (24, 3), (32, 2), (24, 1), (15, 5), (18, 6), (21, 7), (24, 8)]
     {
-        // Entries are as many as the control blocks above hold; a step program has at most eight.
+        // Entries are as many as the control blocks above hold; a step program has at most sixteen.
         let first = rows * 5 % (MAX_ROWS - rows + 1);
         let (logits, ids, weights, counts) = route(first, rows, entry_rows);
         for r in 0..rows {
@@ -386,10 +386,22 @@ fn the_mixer_step_of_a_batch_is_its_entries_steps() {
         let s = (0..(g.recurrent_bytes() / 4) as usize).flat_map(|i| (0.1 * noise(i + 31 * e)).to_le_bytes());
         s.chain(f32_to_bf16_bytes(&(0..g.conv_channels() as usize * 3).map(|i| noise(i + 17 * e)).collect::<Vec<_>>())).collect()
     };
-    let before: Vec<u8> = (0..4 * 9).flat_map(state).collect();
-    for (entries, rows, ring) in
-        [(2usize, 3usize, 4usize), (3, 2, 4), (5, 3, 4), (8, 1, 4), (8, 3, 4), (4, 3, 9), (3, 4, 9), (4, 5, 9), (3, 6, 9), (2, 7, 9), (3, 8, 9)]
-    {
+    let before: Vec<u8> = (0..4 * SPK_MAX_ENTRIES as usize).flat_map(state).collect();
+    for (entries, rows, ring) in [
+        (2usize, 3usize, 4usize),
+        (3, 2, 4),
+        (5, 3, 4),
+        (8, 1, 4),
+        (8, 3, 4),
+        (9, 2, 4),
+        (16, 2, 4),
+        (4, 3, 9),
+        (3, 4, 9),
+        (4, 5, 9),
+        (3, 6, 9),
+        (2, 7, 9),
+        (3, 8, 9),
+    ] {
         let ring_bytes = ring * g.state_bytes() as usize;
         // Every commit row the ring allows (up to two or seven records to replay), positions on,
         // before and after the checkpoint grid.
@@ -431,7 +443,7 @@ fn the_mixer_step_of_a_batch_is_its_entries_steps() {
     }
 }
 
-/// K11 and K12 at NemoChonk-Nano's shape over up to eight slots, each with its own KV rows, indexer
+/// K11 and K12 at NemoChonk-Nano's shape over up to sixteen slots, each with its own KV rows, indexer
 /// keys and position.
 struct Attention {
     b: CudaBackend,
@@ -462,7 +474,7 @@ impl Attention {
             put(b, &f32_to_bf16_bytes(&(0..n).map(|i| bias + s * noise(i + seed)).collect::<Vec<_>>()), MemClass::Scratch)
         };
         let records = |bytes: usize, codes: usize, seed: u64| -> Vec<u8> {
-            let mut v = random(8 * Self::CAPACITY * bytes, seed);
+            let mut v = random(SPK_MAX_ENTRIES as usize * Self::CAPACITY * bytes, seed);
             for rec in v.chunks_exact_mut(bytes) {
                 rec[..codes].iter_mut().filter(|c| **c & 0x7F == 0x7F).for_each(|c| *c ^= 1);
                 rec[codes..].chunks_exact_mut(4).for_each(|s| s.copy_from_slice(&0.0078125f32.to_le_bytes()));
@@ -568,9 +580,11 @@ impl Attention {
 fn the_attention_of_a_batch_is_its_entries_attentions() {
     const TOPK: usize = Attention::TOPK;
     let mut a = Attention::new();
-    for (entries, rows, start_position) in [(2usize, 3usize, 0u64), (3, 2, 0), (8, 3, 0), (8, 1, 0), (5, 1, 1), (4, 5, 0), (4, 6, 0), (3, 7, 0), (3, 8, 0)] {
+    for (entries, rows, start_position) in
+        [(2usize, 3usize, 0u64), (3, 2, 0), (8, 3, 0), (9, 1, 0), (16, 2, 0), (8, 1, 0), (5, 1, 1), (4, 5, 0), (4, 6, 0), (3, 7, 0), (3, 8, 0)]
+    {
         let last = (Attention::CAPACITY - rows) as u64 - start_position;
-        let positions = [2300, 37, 2046, last, 2100, 0, 2590 - rows as u64, 2048];
+        let positions = [2300, 37, 2046, last, 2100, 0, 2590 - rows as u64, 2048, 2331, 0, 1700, 2111, 2060, 42, 2250, last];
         let got = [Split::Whole, Split::Entries].map(|split| a.run(&positions[..entries], rows, start_position, split));
         for (i, what) in Attention::PARTS.iter().enumerate() {
             assert!(got[0][i] == got[1][i], "{entries} entries of {rows} rows at + {start_position}: {what}");
@@ -679,7 +693,9 @@ fn the_head_screen_of_a_batch_is_its_entries_screens() {
     let mut b = CudaBackend::new().unwrap();
     for (v, d) in [(81920usize, 3072usize), (1040, 1088)] {
         let h = head(&mut b, v, d, 3);
-        for (entries, e) in [(2usize, 3usize), (3, 3), (4, 3), (5, 3), (8, 3), (5, 1), (8, 1), (8, 2), (1, 3), (1, 5), (1, 8), (4, 5), (3, 7), (3, 8)] {
+        for (entries, e) in
+            [(2usize, 3usize), (3, 3), (4, 3), (5, 3), (8, 3), (5, 1), (8, 1), (8, 2), (9, 2), (16, 2), (1, 3), (1, 5), (1, 8), (4, 5), (3, 7), (3, 8)]
+        {
             let (rows, cap) = (entries * e, 256usize);
             let x = put(&mut b, &head_activations(rows, d), MemClass::Scratch);
             let mut run = |split: bool| {
@@ -724,7 +740,7 @@ fn the_draft_screen_of_a_batch_is_its_entries_screens() {
     for (v, d) in [(44800usize, 3072usize), (512, 4096)] {
         let h = head(&mut b, v, d, 9);
         let shortlist = put(&mut b, &(0..v as u32).flat_map(|i| (5 * i + 1).to_le_bytes()).collect::<Vec<_>>(), MemClass::Scratch);
-        for (entries, e) in [(2usize, 1usize), (4, 1), (5, 1), (8, 1), (4, 2), (1, 3)] {
+        for (entries, e) in [(2usize, 1usize), (4, 1), (5, 1), (8, 1), (9, 1), (16, 1), (4, 2), (1, 3)] {
             let (rows, cap, pitch) = (entries * e, 256usize, v + SPK_M2_SCREEN_BLOCKS as usize);
             let x = put(&mut b, &head_activations(rows, d), MemClass::Scratch);
             let mut run = |split: bool| {

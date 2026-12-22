@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT
+ *
+ * Derived in part from spark.cu (https://github.com/andginja/spark.cu): the rotation of W25's activations.
+ * Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE. */
+
 /* K03 linear_decode / K04 linear_prefill — y[m] = W · x[m] with an epilogue (CUDA_KERNELS.md K03, K04).
  *
  * Tile formats (INT4G32_T16, MXFP8_T16) go through `mma.m16n8k16`: the tile order of
