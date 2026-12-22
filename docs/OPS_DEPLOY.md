@@ -5,19 +5,23 @@ it, and benchmarking it against the vLLM W25 v3 baseline with
 [prod-bench](../tools/prod_bench/README.md). The unit and its files are in
 [`deploy/systemd/`](../deploy/systemd/).
 
-> **Status: written, not yet run on a GPU.**
+> **Status: tried under systemd on the CPU, not yet run on a GPU.**
 >
-> - The unit passes `systemd-analyze verify` (systemd 255).
+> - systemd 255 has run the unit's rules for starting, restarting and stopping, on a DGX Spark, as units of a user
+>   and with a tiny model on the reference backend:
+>   [`deploy/systemd/try-as-user-unit`](../deploy/systemd/try-as-user-unit) does it again, without root and
+>   without installing anything. §6 has what it found. What only the system's manager does is untried: `User=`,
+>   the sandbox, the directories. The unit file itself passes `systemd-analyze verify`.
 > - `cargo test -p sparkplug-cli --test deploy` reads the unit and the environment example as systemd
->   does and runs the real binary with them, on the reference backend and a tiny model: the server
->   starts, `sparkplug-wait-ready` sees it, SIGTERM drains it, and the restart rules match the exit
->   codes. systemd itself has never run the unit.
+>   does and runs the real binary with them: the server starts, `sparkplug-wait-ready` sees it, SIGTERM drains it,
+>   the restart rules match the exit codes, and every series that the dashboard and the alerts read is there.
 > - `sparkplug serve` has run on the GPU by hand ([M2_NOTES.md](M2_NOTES.md) §10), never as this service.
 > - The first deployment on a Spark is therefore also the first test of this document.
 > - Every number below is tagged with its source. This document makes no performance claim of its
 >   own.
 > - `sparkplug doctor` (§5) has run on a DGX Spark, but only as a build without CUDA. Its test of the
 >   CUDA driver has never been executed.
+> - No known answers for the self-check (§3) have been recorded with the real model yet: that needs the GPU.
 
 ## 1. Prerequisites
 
@@ -84,6 +88,20 @@ start logs `artifact pages: X of Y GiB mapped with 2 MiB entries (FilePmdMapped)
 gauge `sparkplug_weights_pmd_mapped_bytes`. X close to Y is the good state. Without a start,
 `sparkplug doctor` (§5) tells which state the file is in. Only the file's owner and root can see it.
 
+**Then record the known answers, once**, when the environment file is as you want it (§4) and the server has passed
+its gates (§5, §9). They are what the server checks itself with (§6). The service must not run meanwhile:
+
+```sh
+systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=infinity \
+  -p EnvironmentFile=/etc/sparkplug/sparkplug.env \
+  /opt/sparkplug/bin/sparkplug serve '$SPARKPLUG_EXTRA_ARGS' --self-check-record
+```
+
+It verifies the checksums of all weights, asks the engine, asks it again for all answers at once and one by one, and
+writes `/var/lib/sparkplug/nemochonk-nano.selfcheck.json`, which the server finds by itself. The file belongs to
+one artifact and one setting of the `--router-*` flags. Record it again after a change of either, and after an upgrade
+that is meant to change what the model says; the prompts in the file stay as they are, so you can add your own.
+
 ## 4. Configure
 
 The configuration lives in `/etc/sparkplug/sparkplug.env`, edited with `sudoedit`. The example file
@@ -103,6 +121,10 @@ documents every entry. In short:
 - **Served names.** `SPARKPLUG_SERVED_MODEL_NAME` carries one name. For several (say, to answer to
   `spark` as the baseline did), set
   `SPARKPLUG_EXTRA_ARGS="--served-model-name nemochonk-nano spark"`.
+- **Restarts that cost nobody a conversation.** `SPARKPLUG_SSD_CACHE=/var/cache/sparkplug/prefix` keeps the
+  prefix cache on the SSD as well ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)). It takes up to
+  `SPARKPLUG_SSD_CACHE_BUDGET` there and writes nothing while less than 16 GiB are free. While the server runs it saves
+  no more than `SPARKPLUG_SSD_CACHE_WRITE_RATE` in a second, and only when the engine is idle.
 - **Other flags.** Anything else goes in `SPARKPLUG_EXTRA_ARGS`, which is split on white space.
 - **A file of flags.** `SPARKPLUG_CONFIG=/etc/sparkplug/sparkplug.toml` adds a TOML file, which can
   hold lists and comments, and which `sparkplug run` and `bench` can share (`--config`). The
@@ -134,10 +156,11 @@ systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=in
 | `page_cache` | how much of the weights is cached, and how much of that in 2 MiB folios (§3) |
 | `huge_pages` | the THP mode (§7) |
 | `memlock` | the locked-memory limit against what `--mlock` has to lock (§7) |
-| `memory` | the available memory against the weights, the slots, the prefix cache and the scratch space |
+| `memory` | the available memory against the weights, the slots, the prefix cache and the scratch space, and what has to stay free (§7) |
 | `ssd_cache` | with `--ssd-cache` only: that directory can be used. A cache that another server has open is not noticed |
 | `trace_out` | with `--trace-out` only: that file can be written |
 | `port` | the address is free |
+| `self_check` | there are known answers, and they are this artifact's (§6) |
 
 Every finding comes with one line of advice. The exit code is the one `serve` would end with (§6), or 0
 if it would start. `--json` prints the same for a program. While the service runs, the doctor finds
@@ -179,14 +202,59 @@ collector.
 
 | event | what happens |
 |---|---|
-| start | The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server exits or reports `failed`, or if 300 s (`TimeoutStartSec`) pass. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
-| stop | `systemctl stop` sends SIGTERM and the server drains: new requests get 503 `shutting_down` and `/healthz` says `draining`, the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30) and are then cancelled, connections get 2 s to close, and serve exits 0. `TimeoutStopSec=45` leaves room for that before systemd's SIGKILL. Raise it with the grace. |
-| restart, config change | `systemctl restart sparkplug` drains, then starts. There is no reload. |
+| start | The server checks itself (below) before it listens. The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server exits or reports `failed`, or if 300 s (`TimeoutStartSec`) pass. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
+| stop | `systemctl stop` sends SIGTERM and the server drains. New requests and those in the queue get 503 `shutting_down`, `/healthz` says `draining`, and the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30); what is not done by then ends with the same error. After that the SSD prefix cache saves what is in the slots (10 s at most), the self-check looks at the engine once more (5 s), connections get 2 s to close, and serve exits 0. An engine that hangs is given up some 10 s after the grace, and the process then ends with 9 within 10 s more. `TimeoutStopSec=75` leaves room for all of that before systemd's SIGKILL. Raise it with the grace: the grace and 30 s at least. |
+| restart, config change | `systemctl restart sparkplug` drains, then starts. With `SPARKPLUG_SSD_CACHE` the conversations that were in the slots go on from the SSD, also those whose answer was cut off. There is no reload. |
 | device fault | The server ends itself. The requests it had are answered with 500 `device_fault`, `/healthz` says `failed`, and the process exits 9: within 2 s or so, 10 s at most. systemd then restarts it as after a crash. A fault in the warm-up step ends the start the same way, before the port opens. |
-| crash | `Restart=on-failure` after 5 s, at most 3 starts in 5 minutes, then the unit stays failed. Clear it with `systemctl reset-failed sparkplug` once the cause is fixed. |
+| an engine that hangs | It has requests and gets nowhere for `SPARKPLUG_STALL_TIMEOUT` seconds (120 on a GPU): the same as a device fault. |
+| a wrong answer | The self-check fails: the same again. The last line of the log names the prompt and the token. What the SSD prefix cache has saved since the last check that passed is deleted first. |
+| crash | `Restart=on-failure` after 5 s, at most 3 starts in 5 minutes, then the unit stays failed. Clear it with `systemctl reset-failed sparkplug` once the cause is fixed. What was not on the SSD yet is computed again (below). |
 | exit that a restart can't fix | No restart for exits 2, 3, 4, 5, 6, 7 (below). |
 
-Exit codes ([API_AND_CLI.md](API_AND_CLI.md) §1.3):
+**What a crash costs.** The engine saves conversations while it has nothing else to do, 20 ms after the last request
+at the earliest. A server that always has a request saves nothing until it is told to stop: then it saves what is in
+the slots, and what the slots have lost to other conversations by then is gone. `/metrics` says how many slots wait
+(`sparkplug_ssd_prefix_cache_unsaved_slots`). No answer depends on it. A conversation that is not there is read from
+its beginning, which takes as long as the first time.
+
+**What `try-as-user-unit` found**, with systemd 255 on a DGX Spark that was busy with other work, a tiny model on the
+reference backend and a debug build `[MEASURED-CPU]`. The times are those of the unit's rules; a real model adds its own.
+
+| case | result |
+|---|---|
+| a start | active and ready after 2.1 s; stopped while idle, it ends in 0.5 s with 0 |
+| a wrong answer | the request for a check gets `self_check_failed`, the process ends with 9, one restart; serving again 7.5 s after the wrong answer, of which `RestartSec` is 5 s |
+| a fault that stays | three servers end with 9, then the unit stays failed, 19.6 s after the first wrong answer; the journal names the prompt |
+| a mistake in the configuration | exit code 2 and no restart |
+| a kill (SIGKILL) | back by itself, with the same answer and 444 of 445 prompt tokens from the SSD |
+| a stop under load | 8 answers under way, a grace of 5 s: all 8 are cut off and told so, exit code 0 after 5.5 s |
+| a restart | 8 conversations, half of them in the middle of an answer, a grace of 2 s: ready again after 7.5 s, and all 8 go on from the SSD (3,280 of 3,288 prompt tokens) |
+
+### Is it still right?
+
+Checksums protect the weights on their way to the device. They do not show a kernel that computes something else on
+this machine, or a server that started while the memory was full and gives coherent nonsense since then: that
+happened once in development ([M2_NOTES.md](M2_NOTES.md) §11, item 5). The tokens show it. With the known answers of §3
+the server asks its engine for them
+
+- before it listens, all at once,
+- every `SPARKPLUG_SELF_CHECK_INTERVAL` seconds (an hour), one after the other and beside the other requests,
+- whenever somebody asks: `curl -X POST http://127.0.0.1:8000/selfcheck` (with the API key, if there is one) answers
+  200 `passed`, or 500 `self_check_failed` with the reason,
+- and before the end of a server that has saved anything to the SSD since the last check. If the answer is wrong,
+  that is deleted again.
+
+One wrong token ends the server with exit code 9. The answers are greedy and were cut before the first token that was
+not clearly the likeliest, so load and batching do not change them. `/metrics` counts the checks and says when one
+last passed; two alerts watch that (§5). Without the file nothing of this happens, and the log and the doctor say so.
+
+**What it does not see:** a fault that spares these prompts, and what was served between the fault and the next
+check. A server that is killed while it is wrong leaves what it saved since the last check on the SSD: delete the
+directory of `SPARKPLUG_SSD_CACHE` if you have reason to doubt it.
+
+### Exit codes
+
+From [API_AND_CLI.md](API_AND_CLI.md) §1.3:
 
 | code | meaning | first thing to check |
 |---:|---|---|
@@ -195,14 +263,24 @@ Exit codes ([API_AND_CLI.md](API_AND_CLI.md) §1.3):
 | 2 | usage: bad flag or value | the env file, `SPARKPLUG_EXTRA_ARGS`, the file in `SPARKPLUG_CONFIG` |
 | 3 | invalid artifact: magic, version, checksum, truncation, architecture or recipe | `SPARKPLUG_MODEL`; reconvert with `--verify` |
 | 4 | device unsupported or CUDA initialisation failed | `nvidia-smi`, `ls -l /dev/nvidia*`, `sparkplug --version` says `cuda=on`; see §10 for the sandbox |
-| 5 | not enough memory for the configuration | another process on the unified memory, e.g. a vLLM still running (§8); `sparkplug doctor` (§5) names smaller values that fit |
+| 5 | not enough memory for the configuration and what has to stay free (§7) | another process on the unified memory, e.g. a vLLM still running (§8); `sparkplug doctor` (§5) names smaller values that fit |
 | 6 | I/O: the port is taken, or the artifact or the file in `SPARKPLUG_CONFIG` is unreadable | `ss -ltnp 'sport = :8000'`; `sparkplug` may read both files |
 | 7 | conversion source mismatch | (convert only) |
-| 9 | device fault while serving | journal, `dmesg` (Xid errors); the unit restarts |
+| 9 | device fault while serving, an engine that hangs, or a wrong answer in the self-check | the last line of the journal, `dmesg` (Xid errors); the unit restarts |
 | 130 / 143 | a second SIGINT / SIGTERM during a drain | |
 
 ## 7. Memory
 
+- **The plan.** On a GPU the server takes all its memory at the start: weights, slots, prefix cache, scratch space.
+  `sparkplug_memory_plan_bytes` has the parts. After that nothing should grow, and a request cannot run the
+  machine out of memory. A start that would leave less than `SPARKPLUG_MEMORY_RESERVE` (2 GiB) free ends with 5 before
+  it has loaded anything, because a server that starts on a full machine may answer nonsense for its whole life (§6).
+- **On the reference backend** the slots take their memory when they are first used. There the server works out what
+  the KV rows, the state ring and the checkpoints of a request take, and answers 429 `memory_full` with `Retry-After` if
+  the reserve would not be left. A start ends with 5 only if its plan is larger than the machine.
+- **What to watch.** `sparkplug_process_memory_bytes{kind="committed"}` and `{kind="anonymous"}` are the server's own
+  memory, and `sparkplug_unified_memory_bytes{kind="available"}` is the machine's, where a leak on the device would
+  show. The alerts `SparkplugMemoryGrows` and `SparkplugLowMemory` watch them.
 - **mlock.** `--mlock auto` (the default) locks the pages the device reads from the page cache,
   but only where nothing else pins them and only if `RLIMIT_MEMLOCK` allows it. The unit sets
   `LimitMEMLOCK=infinity`.
@@ -334,3 +412,45 @@ usual way.
 | slow starts after copying the artifact | the copy left small folios: drop its page cache once (§3) |
 | `/healthz` says `draining` | a stop or restart is in progress |
 | prod-bench: *not comparable* | the report's protocol notes: an early EOS, or a prompt-token count that isn't 5,633 |
+
+## 11. Soak: will it last?
+
+[`deploy/soak/soak.py`](../deploy/soak/soak.py) runs a server under mixed traffic while things go wrong around it, and
+holds it to gate G-S1 ([SPEC.md](SPEC.md)): no error, no broken invariant, no memory beyond the start-up plan, no loss
+of speed. Run it after an upgrade of the binary, the driver or the kernel, on a machine that does nothing else:
+
+```sh
+systemctl stop sparkplug
+deploy/soak/soak.py /var/lib/sparkplug/nemochonk-nano.splug --sparkplug /opt/sparkplug/bin/sparkplug --out soak
+```
+
+It needs Python 3.9 and nothing else, starts servers of its own on a free port, and takes 30 minutes and about two for
+what comes after. What stands behind `--` goes to `serve`; give it the flags of the service. `--minutes 5` with a tiny
+model is the version for a machine without a GPU.
+
+- **The clients** are those of `sparkplug bench --suite soak`: conversations of every shape whose answers are
+  checked. Beside them others send half a request, leave in the middle of an answer, or stop reading.
+- **What goes wrong meanwhile**: the trace collector is out of reach, takes connections and never answers, answers 503,
+  and is back.
+- **The full disk** comes when the clients have left, because a busy server saves nothing: the disk takes no more
+  bytes when conversations are to be saved. They have to be answered all the same. Without `--disk` "full" means that
+  every write of the server to a file fails. With `--disk DIR`, the root of a file system that nobody else uses, the
+  soak puts the SSD prefix cache there and fills it to the last byte.
+- **The restarts**: a drain with a conversation in every slot, half of them in the middle of an answer, and a SIGKILL.
+  Both times the conversations have to go on: the same answers as before, and their prompts from the SSD.
+- **What it looks at**: the clients' errors and invariants, `/healthz` and `/metrics` every few seconds, the committed
+  and anonymous memory of the process against the plan and between the two halves, the machine's available memory, the
+  speed of the last sixth against the first (2 % at most, judged on a device and from 30 minutes on), the
+  self-checks, the traces that arrive in the end, exit codes, and panics in the logs.
+
+Each line of the output is one check with its figures. The exit code is 0 if all held, 1 if one did not, and 2 if there
+was no soak because the server did not start. `--out` has `soak.json` with the verdicts, `samples.jsonl` with the
+memory and cache series over time, `bench.json` with the clients' report, and each server's log.
+
+**What five minutes on the CPU gave** `[MEASURED-CPU: --minutes 5, a tiny model, a debug build, on a DGX Spark that was
+busy with other work]`: no error in 33,647 requests with 514,121 tokens, beside 560 clients that left or stopped reading,
+and none of 201,869 invariants broken. All 13 self-checks passed. The server's anonymous memory grew by 53 MiB, all of it
+in the first minutes: over the second half it was 2.5 MiB less. A full disk cost nobody an answer. After the restart and
+after the kill the four conversations that had an answer got the same again, and all eight had their prompts from the SSD
+but for the last token. **The 30 minutes on a device, which gate G-S1 asks for, are still to be done**, and with them the
+only word on speed.

@@ -307,8 +307,11 @@ has no active request and an empty queue.
   after a request on another slot, and is planned anew if a request took its slot or evicted one of its
   GDP checkpoints. `maintain` returns how long the engine may wait for a request before it calls again;
   `None` means that everything that can be on the drive is durable. At shutdown the engine thread goes on
-  until `None`, or until the shutdown's deadline (`--shutdown-grace`): a drive that hangs must not hold
-  the process.
+  until `None`, or until the shutdown's deadline: a drive that hangs must not hold the process.
+  `sparkplug serve` does not leave it at that, because requests that last as long as `--shutdown-grace`
+  would leave no time to save anything. It ends them itself, gives the idle engine up to 10 s to save
+  (`SsdMonitor::has_work` says when nothing is left), has it checked once more, and shuts it down then. The
+  check comes last because its prompts take slots, and what they evict has to be on the drive by then.
 - **After a device error nothing more is written.** A slot may then hold anything, and an entry on the
   drive would outlive the doubt.
 - **A device can also compute wrong things and report no error**, and then what was saved is wrong with intact
@@ -320,8 +323,9 @@ has no active request and an empty queue.
   removed, which needs no room, and the next open finds an empty namespace. Without this the restart that a
   failed check causes would continue every conversation from the wrong state.
 - **Saving has a rate.** `write_rate` bounds the bytes a second that idle work hands to the drive, so that
-  others can use it too: after each unit the next one waits until the rate has caught up. Shutting down
-  lifts it (`SsdMonitor::set_write_rate(0)`), because what is not saved by the deadline is lost.
+  others can use it too: after each unit the next one waits until the rate has caught up, and looks at the
+  rate again every 100 ms. Shutting down lifts it (`SsdMonitor::set_write_rate(0)`), because what is not
+  saved by the deadline is lost.
 - **What never changes.** `commit`, `store_checkpoint`, `absorb_checkpoints`, `wanted_checkpoints` and
   `slot_view` pass straight through: the decode step and the prefill pass do not know the SSD prefix
   cache exists. A slot released as `Faulted` is never spilled. `CachePolicy::Bypass` neither looks up
@@ -633,7 +637,10 @@ kill can leave.
 - Linux is the only platform the store is tested on; elsewhere it builds with buffered I/O and without
   hole punching.
 - Under load without a pause of `idle_delay` nothing is spilled, and a conversation evicted from RAM
-  meanwhile never is. That is Q4's answer taken to its end; the gauge of unsaved slots shows it.
+  meanwhile never is. That is Q4's answer taken to its end; the gauge of unsaved slots shows it. A soak
+  of `serve` with eight clients that never paused kept six to eight slots unsaved for as long as it lasted, and
+  had all of them on the drive at its first pause `[MEASURED-CPU: deploy/soak/soak.py, tiny model]`. A
+  shutdown is such a pause; a crash is not.
 - Owed, in order: G-K5 and G-K6 on the GPU (this track was built on the CPU only); an
   SSD cache outcome in telemetry; a device-side staging copy so that a GDP checkpoint leaves the slot at
   GPU bandwidth instead of through a host read.

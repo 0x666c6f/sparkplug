@@ -125,7 +125,7 @@ and the order of the parts of an answer.
 
 ## 5. Open
 
-- **`queue_timeout` has no flag.** The command line is another crate. `sparkplug serve` leaves it off.
+- **`queue_timeout` has a flag now**, `sparkplug serve --queue-timeout SECONDS` (0, the default, leaves it off).
 - **What hyper refuses itself** (no HTTP, a head that is too long) gets its status with an empty body.
 - **A client that sends a byte now and then** is waited for: `--client-timeout` counts from the last one. Each
   such connection costs little, but nothing limits their number.

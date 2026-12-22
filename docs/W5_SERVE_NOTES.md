@@ -86,7 +86,8 @@ As the branches were on 2026-12-22:
 - **A client whose machine is gone** is given up by TCP keep-alive and the user timeout. The tests check
   that both are set and that the kernel gives up a client that does not read, all on one machine; nobody has
   pulled a cable.
-- **The unit under systemd** is still untried, as after W4.
+- **The unit under systemd** is still untried, as after W4. (W7 has tried it on the CPU, as a unit of a user:
+  [OPS_DEPLOY.md](OPS_DEPLOY.md) §6.)
 - **Two servers that start at the same moment on one port** both read their model; the second fails when it
   starts to listen.
 - The other P2 findings of the review: P2-1, P2-9, P2-11 to P2-19 and P2-21.

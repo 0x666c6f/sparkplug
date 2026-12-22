@@ -87,6 +87,13 @@ speculative or lossy ones.
   renamed series would leave an empty panel and an alert that never fires, so a test runs a server and
   checks every query against its page: that the series, labels and label values exist, that `rate` gets a
   counter, and that the two sides of an operator can match (`sparkplug-server`, `tests/metrics.rs`).
+- **Memory, the self-check and the prefix cache over weeks.** `sparkplug_process_memory_bytes{kind}` is the
+  server's own memory (committed, anonymous, file, swap), read when the page is asked for;
+  `sparkplug_memory_plan_bytes{part}` is what it said at the start that it would take. Gate G-S1 compares the
+  two. On a GPU the plan is taken in one piece at the start, so growth means a leak, in the process or, on the
+  device, in the machine's available memory. `sparkplug_self_checks_total{result}` and the time of the last pass
+  say whether the server still gives the known answers. They are on the page without known answers too, as zeros:
+  an alert has to be able to tell "never checked" from "no such series".
 - **JSONL flight recorder** (`--trace-out FILE` on `run`, `serve` and `bench`): a reader thread drains
   the ring every 2 ms and writes one JSON object per line — a `meta` header (clock, epoch), `span`
   lines, `request` lines and an `end` trailer with lost/dropped counts. The engine never formats or

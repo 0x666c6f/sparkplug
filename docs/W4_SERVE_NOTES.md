@@ -64,7 +64,8 @@ The middle column is what the review proposes and `5d1af9c` did. It is why short
   (`engine/prefill.rs`), the 192 rows a pass counts for itself.
 - **Several slots in the device suite.** Its tests run one request at a time; c4 and c8 have only been run
   by prod-bench, on a011a9b.
-- **The unit under systemd**: a start, a stop, and a restart after exit code 9.
+- **The unit under systemd**: a start, a stop, and a restart after exit code 9. (Done in W7 on the CPU, as a
+  unit of a user: [OPS_DEPLOY.md](OPS_DEPLOY.md) §6.)
 
 ## 4. Open
 
