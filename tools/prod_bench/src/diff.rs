@@ -293,7 +293,7 @@ impl Rows {
                 off.push(format!("the passes {side} did not follow the protocol ({})", notes.join("; ")));
             }
         }
-        // A setting of a sweep over K is named after its K, so it must have run at it.
+        // A setting of a sweep over K is named after its K, so it must be what a server makes of that K.
         for (side, (e, s)) in [("before", x), ("after", y)] {
             off.extend(report::off_asked_k(e, s).filter(|_| !s["k"].is_null()).map(|why| format!("{side}: {why}")));
         }
@@ -709,6 +709,11 @@ mod tests {
         let judge = |after: Value| row(&diff(&[at(json!(1), 0.99)], &[after]), "decode c1_t0", "decode tok/s");
         assert_eq!(judge(at(json!(1), 0.98)).0, "the same");
         assert_eq!(judge(at(json!(1), 1.98)).2, "after: the server drafted 1.98 tokens a step, not 1");
+        // How many drafts a batch gets for K = 2 is the engine's to decide: a new rule is held against the old one.
+        let batch = |drafts: f64| with(at(json!(2), drafts), "/results/settings/0/concurrency", json!(8));
+        let d = diff(&[batch(1.98)], &[with(batch(1.01), "/results/settings/0/key", json!("c1_t0"))]);
+        assert_eq!((d.worse, d.not_compared), (0, 0), "{}", d.markdown);
+        assert!(d.markdown.contains("decode c1_t0: drafts/step") && d.markdown.contains("1.98") && d.markdown.contains("1.01"), "{}", d.markdown);
     }
 
     #[test]

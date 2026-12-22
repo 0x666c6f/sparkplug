@@ -9,8 +9,9 @@
 //! `#### <its last integer>`, a Needle prompt with the identifier it asks for. A request that sets
 //! `ignore_eos` gets placeholder tokens whatever it asks. Its prefix cache never forgets a prompt.
 //!
-//! A request runs at the K it names (`x_mtp_k`), else at the mock's own. One that chooses for itself
-//! ([`K::Auto`]) drafts two tokens for up to four streams at once and one for more.
+//! A request runs at the K it names (`x_mtp_k`), else at the mock's own. With more than
+//! [`FULL_K_STREAMS`] streams at once each of them gets one draft at most, as sparkplug does it. A mock
+//! that chooses for itself ([`K::Auto`]) draws that line one stream later, so that the two differ.
 //!
 //! The mock says it runs the model `mock`, on which no gate is judged ([`crate::report`]): a dry
 //! run passes nothing. The tests give it the real model's name.
@@ -25,6 +26,9 @@ use serde_json::{json, Value};
 use crate::gsm8k::INSTRUCTION;
 use crate::k::{self, K};
 use crate::prompts;
+
+/// The most streams at once that get two drafts a step (`--mtp-full-batch` of `sparkplug serve`).
+pub const FULL_K_STREAMS: usize = 3;
 
 /// Whose dialect the mock speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,9 +349,11 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K) -
     let tag = prompts::fingerprint(&prompt)[..4].to_string();
     let mut sent = 0u64;
     while sent < n {
+        let streams = st.in_flight.load(Ordering::SeqCst);
         let drafts = match k {
-            K::Fixed(k) => k,
-            K::Auto if st.in_flight.load(Ordering::SeqCst) <= 4 => 2,
+            K::Fixed(k) if streams <= FULL_K_STREAMS => k,
+            K::Fixed(k) => k.min(1),
+            K::Auto if streams <= FULL_K_STREAMS + 1 => 2,
             K::Auto => 1,
         };
         let per = cfg.tokens_per_chunk.clamp(1, 1 + drafts);

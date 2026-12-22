@@ -137,10 +137,16 @@ fn decode_follows_the_protocol_at_c1_and_c4() {
                 assert!(sum[k][q].as_f64().is_some(), "{k} {q}: {sum}");
             }
         }
-        // 32 tokens in 12 chunks; 20 of 22 drafts accepted (the last chunk carries one token).
-        assert!(sum["tokens_per_chunk"].as_f64().unwrap() > 2.5, "{sum}");
-        assert!((sum["acceptance"].as_f64().unwrap() - 20.0 / 22.0).abs() < 1e-9, "{sum}");
-        assert_eq!((sum["drafts_per_step"].as_f64(), &sum["modes"]), (Some(2.0), &json!(["speculative"])), "the K that ran, from the server's counters");
+        let drafts = sum["drafts_per_step"].as_f64().unwrap();
+        if s["concurrency"] == 1 {
+            // 32 tokens in 12 chunks; 20 of 22 drafts accepted (the last chunk carries one token).
+            assert!(sum["tokens_per_chunk"].as_f64().unwrap() > 2.5, "{sum}");
+            assert!((sum["acceptance"].as_f64().unwrap() - 20.0 / 22.0).abs() < 1e-9, "{sum}");
+            assert_eq!(drafts, 2.0, "the K that ran, from the server's counters");
+        } else {
+            assert!((1.0..1.5).contains(&drafts), "one draft a stream, and two once some have ended: {drafts}");
+        }
+        assert_eq!(sum["modes"], json!(["speculative"]));
         assert_eq!(s["passes"].as_array().unwrap().len(), 3, "one warm-up pass and two warm passes");
         for p in s["passes"].as_array().unwrap() {
             for st in p["streams"].as_array().unwrap() {
@@ -442,6 +448,7 @@ fn the_matrix_is_held_against_a_reference_and_its_exit_code_says_what_got_worse(
             let ks = |c: u64| (0..3).map(move |k| format!("c{c}_t0_suite_k{k}"));
             assert_eq!(keys(&e).into_iter().map(String::from).collect::<std::collections::BTreeSet<_>>(), [1, 2, 4, 8, 16].into_iter().flat_map(ks).collect());
             assert!(md.contains("| streams | K = 0 | K = 1 | K = 2 |") && md.contains("**No reference** for c1_t0_suite_k0, "), "{md}");
+            assert!(md.contains("Drafts a step the engine made at K = 2: 1.") && md.contains(" at c16.\n"), "a batch gets one draft a stream: {md}");
             assert!(err.contains("G-I1") || md.contains("| G-I1 |"), "the gates of a batch are shown with it: {md}");
         });
         s.spawn(|| {

@@ -154,7 +154,7 @@ counted chunks when the server reports no usage (a lower bound).
 | ITL | Gap between consecutive text chunks. With MTP one chunk can carry several tokens (see *tokens/chunk*), so ITL is per chunk. |
 | TPOT | (t_last − t_first) ÷ (nᵢ − 1) per stream: per token. |
 | MTP acceptance | Accepted ÷ drafted tokens, from `/metrics` deltas around each pass. vLLM: `vllm:spec_decode_num_accepted_tokens_total` ÷ `vllm:spec_decode_num_draft_tokens_total`. sparkplug: `sparkplug_mtp_accepted_total` ÷ `sparkplug_mtp_drafted_total`. sparkplug's decode mode comes from `sparkplug_requests_by_mode_total`. |
-| drafts/step | The K that ran, as the server counted it: drafted tokens ÷ decode steps over the warm passes. 2 at K = 2, or a little less, since a stream's last steps have no use for two drafts; 0 at K = 0. vLLM: ÷ `vllm:spec_decode_num_drafts_total`. sparkplug: ÷ `sparkplug_decode_step_seconds_count`. |
+| drafts/step | The K that ran, as the server counted it: drafted tokens ÷ decode steps over the warm passes. 2 at K = 2, or a little less, since a stream's last steps have no use for two drafts; about 1 from four streams on, where sparkplug [makes one draft a stream](#k); 0 at K = 0. vLLM: ÷ `vllm:spec_decode_num_drafts_total`. sparkplug: ÷ `sparkplug_decode_step_seconds_count`. |
 
 A setting reports the mean ± sample SD of its warm passes. TTFT, ITL and TPOT pool every stream of
 every warm pass. Percentiles interpolate linearly, as numpy's default does.
@@ -183,8 +183,11 @@ These settings are named `c4_t0_suite`, so `compare` never confuses them with `c
 
 ### K
 
-K is how many MTP drafts a step may verify. No K is the best everywhere. Two drafts pay off for one
-stream; with many streams in flight, the extra rows can cost more than the steps they save.
+K is the most MTP drafts a step verifies. No K is the best everywhere. A second draft pays off for one
+stream; with many streams in flight, its rows cost more than the steps they save. So for more than three
+streams sparkplug makes one draft each, even where a request asks for two
+([ADR-003](../../docs/ADRs/ADR-003-strict-c1-v1-fifo.md)). `sparkplug serve --mtp-full-batch 8` turns that
+rule off, for measuring what the second draft would do there.
 
 `--k 0,1,2` runs every setting at each K, in one interleaved sweep. The requests ask for it
 (`x_mtp_k`), and the settings are named after it: `c4_t0_suite_k1`. Without `--k` they name none, and
@@ -195,7 +198,9 @@ by naming no K, so `auto` is refused on a server that doesn't say `"mtp_k": "aut
 a column called `auto` that ran at K = 2 would mislead.
 
 - **Asked and ran.** The report shows both: the K of the setting, and the drafts/step the server
-  counted. Where they disagree, no gate is judged and `diff` compares nothing.
+  counted. A batch may have run at fewer drafts than it asked for. More than that, none at all, or
+  fewer for a stream alone, means the server didn't do what it was asked: then no gate is judged and
+  `diff` compares nothing.
 - **Same text.** Speculation changes no token at temperature 0. So the prompts of a batch run alone at
   the first K only, and the streams of every K are held against that text. Put 0 first: it is the K
   that can't be wrong.
@@ -238,7 +243,8 @@ against theirs.
 
 - **What it says.** First a grid, streams × K, of tok/s including TTFT. Each cell has its change
   against the reference, the fastest K of a row is bold, and `auto` is put against the best fixed K.
-  Then what got worse, by the [rules of `diff`](#what-got-worse), and the full table.
+  Below it stands how many drafts a step made where K doesn't say: at `auto`, and at K = 2 from four
+  streams on. Then what got worse, by the [rules of `diff`](#what-got-worse), and the full table.
 - **Slower twice.** Some twenty rates are compared, each at two standard errors. On a server whose
   passes vary by 1 %, noise alone puts one of them beyond that in 46 runs of 100. So what came out
   slower is measured once more, and only what is slower both times counts. That leaves 11 runs of 100,
@@ -399,7 +405,7 @@ A gate never passes on something else than what it is defined on. A decode gate 
 - there was a warm-up pass, then 5 warm passes with seeds 42–46, and `max_tokens` was 256;
 - every warm stream emitted exactly 256 tokens by the server's own `usage`;
 - the run is known to have used K = 2, or the K the engine chose. The K asked for (`--k` or `x_mtp_k`,
-  else the server's `mtp_k`) and the drafts/step of its counters agree where both exist, and at least
+  else the server's `mtp_k`) and the drafts/step of its counters [agree](#k) where both exist, and at least
   one of them does. For the engine's choice the counters must say what it was. A gate promises a rate,
   not a K: where the engine chooses, that is what its users get. Of a sweep over K the gate takes
   `auto`, else K = 2, and never 0 or 1;

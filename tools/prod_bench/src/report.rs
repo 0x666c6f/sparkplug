@@ -151,14 +151,24 @@ fn asked_k(e: &Value, setting: &Value) -> Option<K> {
     [&setting["k"], &e["config"]["extra_body"]["x_mtp_k"], &e["target"]["mtp_k"]].into_iter().find_map(K::from_json)
 }
 
+/// Whether steps that drafted `ran` tokens on average can be those of requests for K = `k`. K is the most
+/// a step drafts, not a promise: in a program over many streams the engine makes one draft for each,
+/// because a second does not pay there (ADR-003). It never makes more than it was asked for, nor none,
+/// and a stream alone gets its K.
+fn drafted_for(k: u64, ran: f64, streams: u64) -> bool {
+    let ran = ran.round() as u64;
+    ran == k || (streams > 1 && (1..k).contains(&ran))
+}
+
 /// Why a setting is not known to have run at the K it asked for. What was asked for and what the
 /// server's counters saw must agree, where there is both; where there is neither, nothing says which
 /// K the numbers belong to. What the engine chose, only its counters can say.
 pub(crate) fn off_asked_k(e: &Value, setting: &Value) -> Option<String> {
+    let streams = setting["concurrency"].as_u64().unwrap_or(1);
     match (asked_k(e, setting), setting["summary"]["drafts_per_step"].as_f64()) {
         (None, None) => Some("K is not known: the server does not say it, and no counter of its steps was read".into()),
         (Some(K::Auto), None) => Some("the server chose K, and no counter of its steps was read to say which".into()),
-        (Some(K::Fixed(k)), Some(ran)) if ran.round() != k as f64 => Some(format!("the server drafted {ran:.2} tokens a step, not {k}")),
+        (Some(K::Fixed(k)), Some(ran)) if !drafted_for(k, ran, streams) => Some(format!("the server drafted {ran:.2} tokens a step, not {k}")),
         _ => None,
     }
 }
@@ -189,12 +199,19 @@ fn off_mode(e: &Value, setting: &Value) -> Option<String> {
     }
 }
 
-/// A rate as a gate shows it: with the K, when the engine chose it.
+/// The drafts a step of a setting made, where its K does not say: the engine chose them, or made fewer
+/// than it was asked for.
+pub(crate) fn chosen_drafts(e: &Value, setting: &Value) -> Option<(K, f64)> {
+    let (k, ran) = (asked_k(e, setting)?, setting["summary"]["drafts_per_step"].as_f64()?);
+    (k == K::Auto || k != K::Fixed(ran.round() as u64)).then_some((k, ran))
+}
+
+/// A rate as a gate shows it: with the drafts a step made, where K does not say.
 fn rate_value(e: &Value, setting: &Value) -> String {
-    let summary = &setting["summary"];
-    let rate = summary["tok_s_incl_ttft"]["mean"].as_f64().map_or("—".into(), |m| format!("{m:.2} tok/s"));
-    match asked_k(e, setting) {
-        Some(K::Auto) => format!("{rate} at K = auto, {} drafts a step", num(summary["drafts_per_step"].as_f64(), 2)),
+    let rate = setting["summary"]["tok_s_incl_ttft"]["mean"].as_f64().map_or("—".into(), |m| format!("{m:.2} tok/s"));
+    match (chosen_drafts(e, setting), asked_k(e, setting)) {
+        (Some((k, ran)), _) => format!("{rate} at K = {k}, {ran:.2} drafts a step"),
+        (None, Some(K::Auto)) => format!("{rate} at K = auto"),
         _ => rate,
     }
 }
@@ -1282,6 +1299,20 @@ mod tests {
         assert_eq!(judge(&sweep(&[k1])), (Verdict::NotJudged, "109.00 tok/s".into(), "the server ran K = 1".into()));
         let ignored = judge(&sweep(&[(json!(2), 0.99, 115.0)]));
         assert_eq!((ignored.0, ignored.2.as_str()), (Verdict::NotJudged, "the server drafted 0.99 tokens a step, not 2"), "it was asked for 2 and ran 1");
+    }
+
+    #[test]
+    fn in_a_batch_the_engine_may_draft_less_than_it_was_asked_for() {
+        let streams = [1, 8];
+        let ran = |k: u64, ran: f64| streams.map(|c| drafted_for(k, ran, c));
+        assert_eq!((ran(2, 1.98), ran(1, 0.99), ran(0, 0.0)), ([true, true], [true, true], [true, true]));
+        assert_eq!(ran(2, 1.02), [false, true], "one draft a slot in a large program; a stream alone gets both");
+        assert_eq!((ran(2, 0.0), ran(1, 1.98), ran(0, 0.99), ran(0, 1.98)), ([false; 2], [false; 2], [false; 2], [false; 2]), "none, or more than asked for");
+
+        // The rate is then judged, with the drafts next to it.
+        let c8 = "/results/settings/1/summary/drafts_per_step";
+        let g = &gates(&with(&batch_env("sparkplug", [181.0, 290.0, 290.0]), &[(c8, json!(1.02))]))[1];
+        assert_eq!((g.verdict, g.value.as_str()), (Verdict::Pass, "290.00 tok/s at K = 2, 1.02 drafts a step"));
     }
 
     /// A sweep of c4, c8 and c16 on the suite prompts that follows the protocol of the batch gates in everything.

@@ -9,7 +9,7 @@
 //! server whose passes vary by 1 %, noise alone puts one of them beyond it in every second run. So what
 //! came out slower is measured once more, and only what is slower both times counts: one run in nine
 //! then, and one in a thousand at 0.5 %, while a loss of 3 % is still found in 99 of 100 (simulated).
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -194,6 +194,17 @@ fn grid(reference: &Value, e: &Value) -> String {
     md
 }
 
+/// The drafts a step made in the cells whose K does not say it, a line for each such K.
+fn drafts(e: &Value) -> String {
+    let mut of: BTreeMap<K, Vec<String>> = BTreeMap::new();
+    for s in report::settings(e) {
+        if let Some((k, ran)) = report::chosen_drafts(e, s) {
+            of.entry(k).or_default().push(format!("{ran:.2} at c{}", s["concurrency"]));
+        }
+    }
+    of.iter().map(|(k, cells)| format!("Drafts a step the engine made at K = {k}: {}.\n", cells.join(", "))).collect()
+}
+
 /// The settings the reference does not have, by key.
 pub fn without_reference(d: &Diff) -> Vec<&str> {
     d.after_only.iter().map(|name| name.strip_prefix("decode ").unwrap_or(name)).collect()
@@ -207,6 +218,10 @@ pub fn markdown(reference: &Value, e: &Value, d: &Diff) -> String {
         "tok/s incl. TTFT at temperature 0, stream i on suite prompt i. In brackets the change against the reference; the fastest K of a row is bold.\n\n{}",
         grid(reference, e)
     );
+    let chosen = drafts(e);
+    if !chosen.is_empty() {
+        let _ = writeln!(md, "{chosen}");
+    }
     if !d.after_only.is_empty() {
         let _ = writeln!(md, "**No reference** for {}: record one with `--write-reference FILE`.\n", without_reference(d).join(", "));
     }
@@ -333,5 +348,16 @@ mod tests {
                     | 4 | 245.00 (-2.00 %) | 230.00 | **246.00** | +0.41 % (K = 1) |\n";
         assert_eq!(grid(&reference, &now), want);
         assert_eq!(grid(&reference, &reference).lines().next(), Some("| streams | K = 1 | K = 2 |"), "nothing to choose from");
+    }
+
+    #[test]
+    fn what_the_engine_drafted_is_said_where_k_does_not_say_it() {
+        let cell = |c: u64, k: K, drafts: f64| json!({"concurrency": c, "k": k.json(), "summary": {"drafts_per_step": drafts}});
+        let e = |cells: &[Value]| json!({"results": {"settings": cells}});
+        let as_asked = [cell(1, K::Fixed(0), 0.0), cell(8, K::Fixed(1), 0.99), cell(1, K::Fixed(2), 1.98)];
+        assert_eq!(drafts(&e(&as_asked)), "");
+        let chosen = [cell(4, K::Fixed(2), 1.04), cell(8, K::Fixed(2), 1.01), cell(1, K::Auto, 1.98), cell(8, K::Auto, 0.99)];
+        let want = "Drafts a step the engine made at K = 2: 1.04 at c4, 1.01 at c8.\nDrafts a step the engine made at K = auto: 1.98 at c1, 0.99 at c8.\n";
+        assert_eq!(drafts(&e(&[&as_asked[..], &chosen].concat())), want);
     }
 }
