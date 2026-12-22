@@ -1,4 +1,4 @@
-//! B-1…B-13: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
+//! B-1…B-14: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
 //! `min(max_concurrency, slots)` requests between `Admitted` and `Finalizing`, each in its own
 //! slot with its own GDP ring, decoding side by side in shared step programs, with outputs
 //! identical to isolated runs.
@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use sparkplug_core::arch::{ArchSpec, BoundArch, Limits, ModelArch, ScratchMap, ScratchPlan, StateGeometry, TensorReq};
 use sparkplug_core::backend::{KernelCall, SpkStepCtl};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RequestState as S};
-use sparkplug_core::ids::TokenId;
+use sparkplug_core::error::ArchError;
+use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::telemetry::{HeadFallback, Mode, SpanKind};
-use sparkplug_core::{CachePolicy, Engine, SamplingParams, StatePool};
+use sparkplug_core::{CachePolicy, Engine, SamplingParams, StatePool, WeightStore};
 
 fn cached(ev: &[Event]) -> u32 {
     match ev[0] {
@@ -398,6 +400,51 @@ fn b13_a_large_batch_makes_one_draft_a_slot() {
         let five: Vec<u64> = spans.iter().filter(|s| s.kind == SpanKind::BatchStep && s.args[1] == 5).map(|s| s.args[2]).collect();
         assert_eq!(five[1..].iter().max(), Some(&most), "full_k_batch = {full_k_batch}: {five:?}");
     }
+}
+
+/// The hybrid, but as an architecture that says nothing of several slots in a step.
+struct Silent(Arc<dyn ModelArch>);
+
+impl ModelArch for Silent {
+    fn id(&self) -> ArchId {
+        self.0.id()
+    }
+    fn spec(&self) -> &ArchSpec {
+        self.0.spec()
+    }
+    fn required_tensors(&self, recipe: RecipeId) -> Vec<TensorReq> {
+        self.0.required_tensors(recipe)
+    }
+    fn state_geometry(&self) -> StateGeometry {
+        self.0.state_geometry()
+    }
+    fn scratch_plan(&self, limits: &Limits) -> ScratchPlan {
+        self.0.scratch_plan(limits)
+    }
+    fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError> {
+        self.0.bind(weights, scratch, recipe)
+    }
+}
+
+/// B-14: an architecture that does not say how many slots its steps advance gets one at a time,
+/// whatever the engine and the backend could do; the requests still decode side by side.
+#[test]
+fn b14_an_architecture_that_does_not_batch_gets_one_slot_a_step() {
+    let r = rig();
+    let requests: Vec<GenerateRequest> = [90, 20, 33].iter().map(|&n| fixed(&long_prompt(&r, n), 12)).collect();
+    let want = alone(&requests);
+    let on = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(Mutex::new(vec![]));
+    let log = seen.clone();
+    let r = rig_with(RigOptions {
+        slots: 3,
+        arch: Some(|a| Arc::new(Silent(a))),
+        pause_on: Some(armed(&on, prefill_start())),
+        after: Some(Box::new(move |c, _| log.lock().unwrap().extend(step_entries(c)))),
+        ..Default::default()
+    });
+    assert_eq!(side_by_side(&r, &on, &requests), want);
+    assert_eq!(seen.lock().unwrap().iter().max(), Some(&1));
 }
 
 /// `max_concurrency` and `step_batch` outside 1..=16 are configuration errors.

@@ -409,6 +409,10 @@ impl ModelArch for HybridArch {
         }
     }
 
+    fn max_step_entries(&self) -> u32 {
+        SPK_MAX_BATCH
+    }
+
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan {
         let d = &self.dims;
         let entries = limits.max_step_entries.max(1);

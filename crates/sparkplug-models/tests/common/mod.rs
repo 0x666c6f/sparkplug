@@ -6,7 +6,7 @@ pub mod dense;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sparkplug_core::arch::WindowLimits;
+use sparkplug_core::arch::{ModelArch, WindowLimits};
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX};
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, HostDraftConfig, HostDrafterFactory,
@@ -46,6 +46,9 @@ pub fn dense_artifact(variant: Variant) -> Vec<u8> {
     std::fs::read(&report.output).unwrap()
 }
 
+/// Makes another architecture of one.
+pub type WrapArch = fn(Arc<dyn ModelArch>) -> Arc<dyn ModelArch>;
+
 pub struct RigOptions {
     pub recipe: RecipeId,
     /// The tiny dense artifact of this variant instead of the hybrid fixture of `recipe`.
@@ -84,6 +87,8 @@ pub struct RigOptions {
     pub fork_threshold: f32,
     /// `EngineConfig::step_batch`: the most slots one step program advances.
     pub step_batch: u32,
+    /// What the engine gets instead of the artifact's architecture.
+    pub arch: Option<WrapArch>,
     /// `EngineConfig::full_k_batch`: the most slots of a program that makes `default_k` drafts
     /// for each; every one here, so that a test decides K by itself.
     pub full_k_batch: u32,
@@ -130,6 +135,7 @@ impl Default for RigOptions {
             anchor_interval: 4_096,
             fork_threshold: 0.5,
             step_batch: EngineConfig::default().step_batch,
+            arch: None,
             full_k_batch: 8,
             host: None,
             host_drafts: HostDraftConfig::default(),
@@ -170,6 +176,10 @@ pub fn rig_with(o: RigOptions) -> Rig {
     let store = Arc::new(MemStore::from_bytes(&bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
     let arch = model_with_window(store.as_ref(), &RouterConfig::default(), o.window).unwrap();
+    let arch = match o.arch {
+        Some(f) => f(arch),
+        None => arch,
+    };
     let geom = arch.state_geometry();
     let mut shared = SharedBackend::new();
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };

@@ -1,7 +1,7 @@
 //! `ModelArch`: an architecture is a program over kernel families (ARCHITECTURE.md §3.2).
 use std::collections::HashMap;
 
-use crate::backend::{Backend, Buf, Dev, SPK_MAX_BATCH};
+use crate::backend::{Backend, Buf, Dev};
 use crate::error::ArchError;
 use crate::ids::{ArchId, Position, RecipeId, TokenId};
 use crate::weights::{TensorFormat, TensorRole, WeightStore};
@@ -269,10 +269,11 @@ pub trait ModelArch: Send + Sync + 'static {
         false
     }
     /// The most slots one step program of this architecture advances (`StepShape::entries`); the
-    /// engine forms no larger one, whatever the backend takes (`DeviceCaps::step_entries`). 1 for a
-    /// program with a kernel that has no entries.
+    /// engine forms no larger one, whatever the backend takes (`DeviceCaps::step_entries`). One that
+    /// says nothing gets one slot at a time, because a program that overlooks `entries` would leave
+    /// the other slots whatever its scratch held.
     fn max_step_entries(&self) -> u32 {
-        SPK_MAX_BATCH
+        1
     }
 }
 
