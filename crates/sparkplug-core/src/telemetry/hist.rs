@@ -1,12 +1,19 @@
 //! Lock-free fixed-bucket histograms and exact quantiles (ADR-007).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Upper bounds (µs, `le`) of the step and ITL histograms: 100 µs resolution below 1 ms and 500 µs
-/// resolution from 1 ms to 30 ms — the range in which an M2 step (≈ 9 ms) and its jitter live.
+/// Upper bounds (µs, `le`) of the step and ITL histograms: 100 µs apart to 1 ms, 500 µs to 15 ms,
+/// 1 ms to 40 ms, 2 ms to 100 ms and 10 ms to 150 ms.
+///
+/// From 5 to 150 ms no bucket is wider than a tenth of its lower bound, so a step that gets 10 %
+/// slower is always counted in another one. That range holds a step of one stream (18 ms with two
+/// drafts), of 4 (36 ms) and 8 (59 ms), and a tick of two programs at 16 (117 ms).
 pub const STEP_BUCKETS_US: &[u64] = &[
     50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1_000, 1_500, 2_000, 2_500, 3_000, 3_500, 4_000, 4_500, 5_000, 5_500, 6_000, 6_500, 7_000, 7_500, 8_000,
     8_500, 9_000, 9_500, 10_000, 10_500, 11_000, 11_500, 12_000, 12_500, 13_000, 13_500, 14_000, 14_500, 15_000, 16_000, 17_000, 18_000, 19_000, 20_000,
-    22_500, 25_000, 30_000, 40_000, 50_000, 75_000, 100_000, 150_000, 250_000, 500_000, 1_000_000,
+    21_000, 22_000, 23_000, 24_000, 25_000, 26_000, 27_000, 28_000, 29_000, 30_000, 31_000, 32_000, 33_000, 34_000, 35_000, 36_000, 37_000, 38_000, 39_000,
+    40_000, 42_000, 44_000, 46_000, 48_000, 50_000, 52_000, 54_000, 56_000, 58_000, 60_000, 62_000, 64_000, 66_000, 68_000, 70_000, 72_000, 74_000, 76_000,
+    78_000, 80_000, 82_000, 84_000, 86_000, 88_000, 90_000, 92_000, 94_000, 96_000, 98_000, 100_000, 110_000, 120_000, 130_000, 140_000, 150_000, 200_000,
+    250_000, 500_000, 1_000_000,
 ];
 
 /// Upper bounds (µs) of request-scale latencies: queue wait, restore, prefill, TTFT.
@@ -181,6 +188,36 @@ mod tests {
         }
         // The measured Track 1 TTFTs (369 ms → 234 ms) are bucket bounds, so the split is visible.
         assert!(LATENCY_BUCKETS_US.contains(&369_000) && LATENCY_BUCKETS_US.contains(&234_000));
+    }
+
+    /// A step 10 % slower than `lo < t ≤ hi` leaves the bucket for every `t` in it exactly when
+    /// `hi ≤ 1.1 × lo`.
+    #[test]
+    fn from_5_to_150_ms_a_step_ten_percent_slower_is_in_another_bucket() {
+        let range: Vec<_> = STEP_BUCKETS_US.windows(2).filter(|w| w[1] > 5_000 && w[0] < 150_000).collect();
+        assert_eq!((range[0][0], range[range.len() - 1][1]), (5_000, 150_000), "both ends are bounds");
+        for w in range {
+            assert!(10 * w[1] <= 11 * w[0], "{w:?}");
+        }
+    }
+
+    /// The median a dashboard draws (`histogram_quantile`, which knows the buckets and nothing
+    /// else) follows a 10 % regression of the step times measured at 1, 4 and 8 streams, and of
+    /// a tick of two programs at 16.
+    #[test]
+    fn the_median_step_time_follows_a_ten_percent_regression() {
+        let promql_median = |us: u64| {
+            let h = Histogram::new(STEP_BUCKETS_US);
+            (0..1_000).for_each(|_| h.observe(us));
+            let i = h.snapshot().counts.iter().position(|&c| c > 0).unwrap();
+            (STEP_BUCKETS_US[i - 1] + STEP_BUCKETS_US[i]) as f64 / 2.0
+        };
+        for us in [18_450, 35_900, 58_600, 117_200] {
+            let (before, after) = (promql_median(us), promql_median(us * 11 / 10));
+            assert!((before / us as f64 - 1.0).abs() < 0.05, "{us} µs reads as {before}");
+            let seen = after / before;
+            assert!((1.05..1.15).contains(&seen), "{us} µs + 10 % reads as × {seen:.3}");
+        }
     }
 
     #[test]
