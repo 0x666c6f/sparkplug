@@ -68,7 +68,7 @@ impl Chain {
 type Kinds = [Kind; MAX_WINDOW_DRAFTS];
 
 /// What the drafts go by besides the longest match. Without either, no token but the last of a
-/// step is looked up.
+/// step is looked up, unless there is a prediction whose tokens are counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Evidence {
     /// What became of the token a draft is copied from ([`Mark`]).
@@ -142,6 +142,12 @@ impl Copies {
         self.acceptance.reset();
     }
 
+    /// What is expected behind the last token ([`CopyTrace::predict`]): from here on it is on offer.
+    pub fn predict(&mut self, prediction: &[TokenId]) {
+        self.trace.predict(&mut self.index, prediction);
+        self.known = false;
+    }
+
     /// Tokens the sequence goes on with. The chains that were on offer for them, if they were
     /// looked at, are compared with them.
     pub fn extend(&mut self, tokens: &[TokenId]) {
@@ -156,7 +162,7 @@ impl Copies {
             }
             self.known = false;
         }
-        if self.evidence.marks || self.evidence.resume {
+        if self.evidence.marks || self.evidence.resume || self.trace.predicts() {
             tokens.iter().for_each(|&t| self.trace.push(&mut self.index, t));
         } else {
             self.index.extend(tokens);
@@ -247,6 +253,7 @@ impl Copies {
 mod tests {
     use super::*;
     use crate::rng::SplitMix64;
+    use crate::trace::Predicted;
 
     fn copies() -> Copies {
         Copies::new(LookupConfig { capacity: 1 << 10, ..Default::default() }, Evidence::default(), Priors::default()).unwrap()
@@ -298,6 +305,44 @@ mod tests {
         c.extend(&[900, 118]);
         let chains = c.offer().to_vec();
         assert_eq!(chains.iter().map(|c| (c.source, c.tokens[0])).collect::<Vec<_>>(), [(Source::Match, 700), (Source::Resumed, 119)]);
+    }
+
+    #[test]
+    fn a_prediction_is_on_offer_at_once() {
+        let mut c = copies();
+        let doc = text(100, 60);
+        // The old text, a copy of it that breaks, and what the request expects: the text with one token changed.
+        c.extend(&[&doc[..], &doc[30..40], &[900]].concat());
+        let [broken] = *c.offer() else { panic!("the copy that broke") };
+        let prediction = [&doc[..3], &[800], &doc[4..20]].concat();
+        c.predict(&prediction);
+        assert!(c.offered().is_empty(), "the sequence goes on elsewhere");
+        let [chain, still] = *c.offer() else { panic!("two chains") };
+        assert_eq!((chain.source, chain.len, &chain.tokens[..]), (Source::Match, 16, &prediction[..7]));
+        assert_eq!(still, broken, "the copy is where it was");
+        // Its tokens are new, the one the prompt has another for too.
+        assert_eq!(c.kinds()[0], std::array::from_fn(|i| Kind::matched(Agreement::Sole, Mark::New, 16 + i as u32)));
+        c.extend(&prediction);
+        assert_eq!(c.trace().predicted(), Predicted { accepted: 20, rejected: 0 });
+        // A sequence that is forgotten takes its prediction along.
+        c.clear();
+        c.extend(&doc[..5]);
+        assert!(c.offer().is_empty() && c.trace().predicted() == Predicted::default());
+    }
+
+    #[test]
+    fn a_prediction_is_counted_without_the_evidence_too() {
+        let cfg = LookupConfig { capacity: 256, ..Default::default() };
+        let mut plain = Copies::new(cfg, Evidence { marks: false, resume: false }, Priors::default()).unwrap();
+        let prediction = text(300, 50);
+        plain.extend(&text(100, 60));
+        plain.predict(&prediction);
+        for step in prediction.chunks(8) {
+            let [chain] = *plain.offer() else { panic!("the prediction alone") };
+            assert!(chain.tokens.starts_with(&step[..step.len().min(7)]));
+            plain.extend(step);
+        }
+        assert_eq!(plain.trace().predicted(), Predicted { accepted: 50, rejected: 0 });
     }
 
     #[test]

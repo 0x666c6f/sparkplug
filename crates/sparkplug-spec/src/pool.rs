@@ -77,6 +77,10 @@ impl DrafterPool {
 
     /// A drafter for a stream whose tokens so far are `tokens`: its prompt, and what it has emitted
     /// if it was here before. `Err(SpecError::Capacity)` when every drafter is held.
+    ///
+    /// The prediction of a request ([`HybridDrafter::predict`]) belongs where the stream was when it was
+    /// told: one that comes back is admitted with the tokens up to there, told it, and then
+    /// [`extend`](Self::extend)ed by the rest.
     pub fn admit(&mut self, tokens: &[TokenId]) -> Result<Lease, SpecError> {
         let Some(at) = self.slots.iter().position(|s| !s.held) else {
             return Err(SpecError::Capacity("every drafter of the pool is held"));

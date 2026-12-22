@@ -3,6 +3,7 @@ use super::{SimulatedDrafts, SimulatedMtp, StandIn, Windows, MAX_WINDOW_DRAFTS};
 use crate::batch::{Ask, Coordinator, Plan};
 use crate::hybrid::MtpDrafts;
 use crate::pool::Lease;
+use crate::trace::Predicted;
 use crate::{SpecError, TokenId};
 
 /// A recorded request: its prompt, then the tokens it emitted.
@@ -10,6 +11,15 @@ use crate::{SpecError, TokenId};
 pub struct Request<'a> {
     pub tokens: &'a [TokenId],
     pub prompt_tokens: usize,
+    /// What it said it would emit ([`HybridDrafter::predict`](crate::HybridDrafter::predict)).
+    pub prediction: &'a [TokenId],
+}
+
+impl<'a> Request<'a> {
+    /// One that predicts nothing.
+    pub fn new(tokens: &'a [TokenId], prompt_tokens: usize) -> Self {
+        Request { tokens, prompt_tokens, prediction: &[] }
+    }
 }
 
 /// What [`replay_batch`] counted.
@@ -26,6 +36,8 @@ pub struct BatchReport {
     pub mtp: Windows,
     /// Windows without a draft.
     pub plain: u64,
+    /// What came of the predictions of the requests that ended.
+    pub predicted: Predicted,
     /// Modelled time of the programs.
     pub ms: f64,
 }
@@ -97,6 +109,7 @@ pub fn replay_batch(
             };
             let r = &requests[request];
             let lease = coordinator.pool_mut().admit(&r.tokens[..r.prompt_tokens])?;
+            coordinator.pool_mut().get_mut(lease)?.predict(r.prediction);
             // The first token is the prefill's, whose program makes drafts as a step's does.
             coordinator.extend(lease, &r.tokens[r.prompt_tokens..=r.prompt_tokens])?;
             let at = r.prompt_tokens + 1;
@@ -139,6 +152,9 @@ pub fn replay_batch(
         }
         let ended = |r: &Running| r.at >= requests[r.request].tokens.len();
         for r in running.iter().filter(|r| ended(r)) {
+            let came = coordinator.pool().get(r.lease)?.copies().trace().predicted();
+            report.predicted.accepted += came.accepted;
+            report.predicted.rejected += came.rejected;
             coordinator.pool_mut().release(r.lease)?;
         }
         running.retain(|r| !ended(r));
@@ -185,7 +201,7 @@ mod tests {
     #[test]
     fn a_batch_of_one_stream_is_the_replay_of_its_requests() {
         let texts = texts();
-        let requests: Vec<_> = texts.iter().map(|(tokens, prompt_tokens)| Request { tokens, prompt_tokens: *prompt_tokens }).collect();
+        let requests: Vec<_> = texts.iter().map(|(tokens, prompt_tokens)| Request::new(tokens, *prompt_tokens)).collect();
         let cfg = BatchConfig::new(1);
         let mut c = coordinator(cfg);
         let batch = replay_batch(&mut c, &requests, Some(SimulatedMtp { seed: 3, ..SimulatedMtp::LIVE }), mtp_alone).unwrap();
@@ -204,7 +220,7 @@ mod tests {
     #[test]
     fn the_coordinator_emits_more_than_mtp_drafts_alone() {
         let texts = texts();
-        let requests: Vec<_> = texts.iter().map(|(tokens, prompt_tokens)| Request { tokens, prompt_tokens: *prompt_tokens }).collect();
+        let requests: Vec<_> = texts.iter().map(|(tokens, prompt_tokens)| Request::new(tokens, *prompt_tokens)).collect();
         for streams in [2, 4, 8] {
             let mtp = Some(SimulatedMtp::LIVE);
             let alone = replay_batch(&mut coordinator(BatchConfig::new(streams)), &requests, mtp, mtp_alone).unwrap();
@@ -218,12 +234,35 @@ mod tests {
             let plain = replay_batch(&mut coordinator(BatchConfig::new(streams)), &requests, None::<StandIn>, Coordinator::plan).unwrap();
             assert!(plain.mtp.steps == 0 && plain.lookup.steps > 100 && plain.plain > 100);
         }
-        let short = [Request { tokens: &[1, 2, 3], prompt_tokens: 4 }];
+        let short = [Request::new(&[1, 2, 3], 4)];
         assert!(replay_batch(&mut coordinator(BatchConfig::new(1)), &short, None::<StandIn>, Coordinator::plan).is_err());
         // An empty prompt is one, and a request that ends with its first token takes no step.
         let tokens = [5, 6, 5, 6, 5, 6];
-        let requests = [Request { tokens: &tokens, prompt_tokens: 0 }, Request { tokens: &tokens, prompt_tokens: 5 }];
+        let requests = [Request::new(&tokens, 0), Request::new(&tokens, 5)];
         let report = replay_batch(&mut coordinator(BatchConfig::new(1)), &requests, None::<StandIn>, Coordinator::plan).unwrap();
         assert_eq!(report.emitted(), 5);
+    }
+
+    #[test]
+    fn requests_that_predict_their_answers_take_the_deepest_windows() {
+        let texts = texts();
+        let mut requests: Vec<_> = texts.iter().map(|(tokens, prompt_tokens)| Request::new(tokens, *prompt_tokens)).collect();
+        let answers: Vec<usize> = requests.iter().map(|r| r.tokens.len() - r.prompt_tokens).collect();
+        let serve = |requests: &[Request<'_>]| replay_batch(&mut coordinator(BatchConfig::new(1)), requests, Some(StandIn::FITTED), Coordinator::plan).unwrap();
+        let without = serve(&requests);
+        requests.iter_mut().for_each(|r| r.prediction = &r.tokens[r.prompt_tokens..]);
+        let with = serve(&requests);
+        assert_eq!((without.emitted(), without.predicted), (with.emitted(), Predicted::default()));
+        // The first token is the prefill's. Behind it nearly every window holds 7 drafts, all of them right.
+        let best = answers.iter().map(|n| (n - 1).div_ceil(8) as u64).sum::<u64>();
+        assert!(with.steps * 100 <= best * 104 && with.tok_s() > 1.5 * without.tok_s(), "{best} steps at best, {with:?}, {without:?}");
+        // The ring of 4,096 takes 2,048 tokens of a prediction, and every one it took came true.
+        let (all, taken) = (answers.iter().sum::<usize>() as u64, answers.iter().map(|&n| n.min(2_048)).sum::<usize>() as u64);
+        assert_eq!(with.predicted, Predicted { accepted: taken, rejected: all - taken });
+        assert!(all > taken);
+        // A stream's drafter forgets a prediction with its stream: another request's is what is not right.
+        let others: Vec<_> = requests.iter().zip(requests.iter().cycle().skip(2)).map(|(r, other)| Request { prediction: other.prediction, ..*r }).collect();
+        let wrong = serve(&others);
+        assert!(wrong.predicted.accepted * 20 < wrong.predicted.rejected && wrong.tok_s() > 0.97 * without.tok_s(), "{wrong:?}, {without:?}");
     }
 }

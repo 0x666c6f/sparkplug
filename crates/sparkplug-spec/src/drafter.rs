@@ -115,6 +115,11 @@ impl LookupDrafter {
         self.matched = None;
     }
 
+    /// The answer that is expected behind the tokens it was given ([`LookupIndex::predict`]).
+    pub fn predict(&mut self, prediction: &[TokenId]) {
+        self.index.predict(prediction);
+    }
+
     /// Tokens the sequence emitted, in order.
     pub fn extend(&mut self, emitted: &[TokenId]) {
         self.index.extend(emitted);
@@ -180,6 +185,20 @@ mod tests {
 
     fn drafter() -> LookupDrafter {
         LookupDrafter::new(LookupConfig { capacity: 1 << 10, ..Default::default() }, 7).unwrap()
+    }
+
+    #[test]
+    fn a_prediction_is_drafted_from_its_first_token() {
+        let mut d = drafter();
+        d.begin(&(100..140).collect::<Vec<_>>());
+        d.predict(&(500..520).collect::<Vec<_>>());
+        let mut out = [0; 7];
+        assert_eq!((d.propose(&mut out), out), (7, [500, 501, 502, 503, 504, 505, 506]));
+        d.observe(0, true);
+        d.extend(&[600]);
+        assert_eq!(d.propose(&mut out), 0, "the sequence went elsewhere");
+        d.extend(&[507, 508]);
+        assert_eq!((d.propose(&mut out[..3]), &out[..3]), (3, &[509, 510, 511][..]), "and came back");
     }
 
     #[test]

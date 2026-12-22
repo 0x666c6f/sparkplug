@@ -266,6 +266,15 @@ impl HybridDrafter {
         }
     }
 
+    /// The answer that is expected behind the tokens it was given: what a request sent along as its
+    /// Predicted Outputs (docs/V2_SPEC_TREE.md §3.6). It is drafted from like text that came before, its
+    /// first token next. Between two steps it can be told at any time: behind [`begin`](Self::begin), or, for a model
+    /// that thinks first, once the thinking has ended.
+    /// [`CopyTrace::predicted`](crate::trace::CopyTrace::predicted) says what came of it.
+    pub fn predict(&mut self, prediction: &[TokenId]) {
+        self.copies.predict(prediction);
+    }
+
     /// Forgets everything: what it does from here on is what a new drafter would do.
     pub fn reset(&mut self) {
         self.copies.reset();
@@ -677,6 +686,33 @@ mod tests {
         assert_eq!(out[..], doc[130..137]);
         assert_eq!(d.propose(MTP, &mut out[..3]), 3, "the room of a 4-row window");
         assert_eq!(d.propose(MTP, &mut out[..0]), 0);
+    }
+
+    #[test]
+    fn an_answer_that_was_predicted_is_drafted_from_its_first_token() {
+        let answer = text(5_000, 160);
+        let came_of = |d: &HybridDrafter| (d.copies().trace().predicted().accepted, d.copies().trace().predicted().rejected);
+        let mut d = drafter();
+        d.begin(&text(1_000, 300));
+        d.predict(&answer);
+        assert_eq!(walk(&mut d, &answer), [7; 20], "a window of 7 drafts at every step, and every draft right");
+        assert_eq!(came_of(&d), (160, 0));
+        // One that is wrong costs a window. The rest is the MTP drafter's, as without it.
+        d.reset();
+        d.begin(&text(1_000, 300));
+        d.predict(&text(8_000, 160));
+        let steps = walk(&mut d, &answer);
+        assert_eq!((steps[0], steps[1..].iter().sum::<usize>(), steps.len()), (7, 0, 160));
+        assert_eq!(came_of(&d), (0, 160));
+        // Told behind some text of its own, a model's thinking, it is what comes next there.
+        d.reset();
+        d.begin(&text(1_000, 300));
+        d.extend(&text(9_000, 500));
+        d.predict(&answer);
+        assert_eq!(walk(&mut d, &answer), [7; 20]);
+        // It ends with its request.
+        d.begin(&text(1_000, 300));
+        assert_eq!((came_of(&d), walk(&mut d, &answer)), ((0, 0), vec![0; 160]));
     }
 
     #[test]

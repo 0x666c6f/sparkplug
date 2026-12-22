@@ -119,9 +119,9 @@ fn a_structure_holds_the_bytes_it_reports() {
 }
 
 /// The host turn of the engine's decode loop (`sparkplug_core::engine::HostDrafter`): a new
-/// request's prompt, then per step a proposal of up to 7 drafts, the feedback of verification and
-/// the tokens the step emitted, for requests one after the other on the same drafter — the
-/// economic policy included, whose cut reads the calibration the feedback writes.
+/// request's prompt and what it predicts, then per step a proposal of up to 7 drafts, the feedback of
+/// verification and the tokens the step emitted, for requests one after the other on the same drafter —
+/// the economic policy included, whose cut reads the calibration the feedback writes.
 #[test]
 fn the_host_drafter_of_the_engine_allocates_nothing() {
     let step_ms: Vec<f64> = (0..8).map(|k| 17.6 + 0.9 * k as f64).collect();
@@ -134,8 +134,11 @@ fn the_host_drafter_of_the_engine_allocates_nothing() {
         let mut out = [0 as TokenId; 7];
         let (mut proposed, mut accepted) = (0usize, 0usize);
         for (recorded, prompt) in &requests {
-            let (n, _, ()) = measured(|| d.begin(&recorded[..*prompt]));
-            assert_eq!(n, 0, "begin");
+            let (n, _, ()) = measured(|| {
+                d.begin(&recorded[..*prompt]);
+                d.predict(&recorded[*prompt + 9..]);
+            });
+            assert_eq!(n, 0, "begin and predict");
             let mut pos = *prompt;
             while pos < recorded.len() {
                 let room = 7.min(recorded.len() - pos - 1);
@@ -162,17 +165,23 @@ fn the_hybrid_drafter_allocates_nothing() {
     let lookup = LookupConfig { capacity: 4_096, ..LookupConfig::default() };
     let (_, bytes, mut d) = measured(|| HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap());
     assert_eq!((bytes as usize, d.memory_bytes()), (d.memory_bytes(), d.copies().index().memory_bytes() + 4_096), "the index and a mark per token");
-    let requests = [synth::records(3, 120, 6), synth::code(4, 300), synth::quoting(5, 600, 6, 40, 0.1), synth::prose(6, 1_500)];
+    let mut requests = vec![synth::records(3, 120, 6), synth::code(4, 300), synth::quoting(5, 600, 6, 40, 0.1), synth::prose(6, 1_500)];
+    // One that predicts its answer, but for the first tokens, and more than the ring takes behind them.
+    requests.push(synth::prose(7, 1_500));
+    let (_, _, longer) = measured(|| [&requests[4].0[requests[4].1 + 9..], &[1; 4_096]].concat());
     let mut out = [0 as TokenId; 7];
     let (mut proposed, mut accepted, mut behind) = (0usize, 0usize, 0usize);
     for (r, (recorded, prompt)) in requests.iter().enumerate() {
-        let (n, _, ()) = measured(|| d.begin(&recorded[..*prompt]));
-        assert_eq!(n, 0, "begin");
+        let (n, _, ()) = measured(|| {
+            d.begin(&recorded[..*prompt]);
+            d.predict(if r == 4 { &longer } else { &[] });
+        });
+        assert_eq!(n, 0, "begin and predict");
         let (mut pos, mut at_hand) = (*prompt, 2);
         while pos < recorded.len() {
             let room = 7.min(recorded.len() - pos - 1);
-            // The last request runs without the MTP drafter.
-            let mtp = (r < 3).then_some(MtpBeside { at_hand, most: 2 });
+            // One request runs without the MTP drafter.
+            let mtp = (r != 3).then_some(MtpBeside { at_hand, most: 2 });
             let (n, _, k) = measured(|| d.propose(mtp, &mut out[..room]));
             assert_eq!(n, 0, "propose at {pos}");
             let ok = out[..k].iter().zip(&recorded[pos..]).take_while(|(a, b)| a == b).count();
@@ -194,6 +203,9 @@ fn the_hybrid_drafter_allocates_nothing() {
         }
     }
     assert!(accepted > 700 && proposed > accepted && behind > 50, "{accepted} of {proposed} drafts accepted, MTP drafts on demand {behind} times");
+    let (recorded, prompt) = &requests[4];
+    let (n, _, came) = measured(|| d.copies().trace().predicted());
+    assert!(n == 0 && came.accepted as usize > (recorded.len() - prompt) * 9 / 10 && came.accepted + came.rejected == longer.len() as u64, "{came:?}");
 }
 
 /// The same turn where the drafter is told the MTP drafts and its windows take every shape (§4.5):
@@ -208,8 +220,11 @@ fn windows_of_every_shape_allocate_nothing() {
         assert_eq!(bytes as usize, d.memory_bytes(), "{shape:?}");
         let (mut windows, mut branched, mut accepted) = (0usize, 0usize, 0usize);
         for (recorded, prompt) in &requests {
-            let (n, _, ()) = measured(|| d.begin(&recorded[..*prompt]));
-            assert_eq!(n, 0, "begin");
+            let (n, _, ()) = measured(|| {
+                d.begin(&recorded[..*prompt]);
+                d.predict(&recorded[*prompt + 9..prompt + 60]);
+            });
+            assert_eq!(n, 0, "begin and predict");
             let mut pos = *prompt;
             while pos < recorded.len() {
                 let room = 7.min(recorded.len() - pos - 1);
@@ -273,7 +288,12 @@ fn a_batch_allocates_nothing() {
                     // Every third step a slot may be taken again, so that batches of all sizes run.
                     if s.is_none() && next < texts.len() && steps % 3 == 0 {
                         let (tokens, prompt) = &texts[next];
-                        *s = Some((next, Some(c.pool_mut().admit(&tokens[..*prompt]).unwrap()), *prompt));
+                        let lease = c.pool_mut().admit(&tokens[..*prompt]).unwrap();
+                        // Every other one predicts its answer, or somebody else's.
+                        if next % 2 == 0 {
+                            c.pool_mut().get_mut(lease).unwrap().predict(&texts[next + next % 4 / 2].0[*prompt..]);
+                        }
+                        *s = Some((next, Some(lease), *prompt));
                         next += 1;
                         break;
                     }

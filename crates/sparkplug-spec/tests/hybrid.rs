@@ -5,7 +5,7 @@
 //! drafts its most probable tokens. Whatever windows the drafter fills, from either source:
 //!
 //! - under the equality rule (K14's, the engine's) the sequence *is* the K = 0 sequence, windows that
-//!   branch included;
+//!   branch included, and whatever the request predicted;
 //! - under rejection sampling the joint distribution of the first tokens is the trunk's (χ² and
 //!   total variation), and a draft is accepted as often as under equality, with the trunk's own
 //!   probability of the token — its drafts are functions of the context, not draws;
@@ -113,7 +113,13 @@ impl<'a> Decoder<'a> {
 
     /// Decodes `n` tokens after `prompt`, window by window as an engine does.
     fn decode(&mut self, prompt: &[TokenId], n: usize, params: &SamplingParams) -> Vec<TokenId> {
+        self.decode_predicted(prompt, &[], n, params)
+    }
+
+    /// [`decode`](Self::decode) of a request that expects `prediction`.
+    fn decode_predicted(&mut self, prompt: &[TokenId], prediction: &[TokenId], n: usize, params: &SamplingParams) -> Vec<TokenId> {
         self.drafter.begin(prompt);
+        self.drafter.predict(prediction);
         let mut ctx = prompt.to_vec();
         let mut mtp: Vec<TokenId> = vec![];
         let mut tree = DraftTree::new(0);
@@ -210,6 +216,48 @@ fn plain(world: &World, prompt: &[TokenId], n: usize, params: &SamplingParams) -
 
 /// A prompt that repeats itself, so that its suffix has been seen before.
 const PROMPT: [TokenId; 14] = [0, 1, 2, 3, 4, 0, 2, 4, 1, 3, 0, 1, 2, 3];
+
+/// The answer as somebody might expect it: one token in eight is another, or is missing.
+fn disturbed(answer: &[TokenId], seed: u64) -> Vec<TokenId> {
+    let mut rng = SplitMix64(seed);
+    let mut token = |t: TokenId| match rng.below(16) {
+        0 => Some(rng.below(V as u64) as TokenId),
+        1 => None,
+        _ => Some(t),
+    };
+    answer.iter().filter_map(|&t| token(t)).collect()
+}
+
+/// A prediction changes how many steps an answer takes, and no token of it.
+#[test]
+fn whatever_is_predicted_the_k0_sequence_is_emitted() {
+    const N: usize = 300;
+    // Windows without a prediction, with the answer itself, with one disturbed and with one of random tokens.
+    let mut windows = [0; 4];
+    for seed in 1..=4u64 {
+        let world = World::new(seed);
+        let mut rng = SplitMix64(seed ^ 0x77);
+        let random: Vec<TokenId> = (0..N).map(|_| rng.below(V as u64) as TokenId).collect();
+        for temperature in [0.0, 0.7, 1.3] {
+            let params = SamplingParams { temperature, seed, ..Default::default() };
+            let want = plain(&world, &PROMPT, N, &params);
+            let predictions = [vec![], want.clone(), disturbed(&want, seed), random.clone()];
+            for (with_mtp, shape) in [(false, Shape::Chain), (true, Shape::Chain), (true, Shape::Joined), (true, Shape::Tree)] {
+                for (prediction, windows) in predictions.iter().zip(&mut windows) {
+                    let mut d = Decoder::with(&world, Accept::Equality, with_mtp, shape);
+                    let at = format!("seed {seed}, {params:?}, MTP {with_mtp}, {shape:?}");
+                    assert_eq!(d.decode_predicted(&PROMPT, prediction, N, &params), want, "{at}");
+                    *windows += N as u64 - d.seen.lookup_accepted - d.seen.mtp_accepted;
+                    let came = d.drafter.copies().trace().predicted();
+                    assert_eq!(came.accepted + came.rejected, prediction.len() as u64, "{at}");
+                }
+            }
+        }
+    }
+    let [none, right, nearly, wrong] = windows.map(|w| w as f64 / (4 * 3 * 4) as f64);
+    assert_eq!(right, 38.0, "every window but the last emits 8 tokens of {N}");
+    assert!(nearly < 0.75 * none && wrong < 1.05 * none, "{none} windows without a prediction, {nearly} with most of it right, {wrong} with none");
+}
 
 #[test]
 fn its_windows_emit_the_k0_sequence() {

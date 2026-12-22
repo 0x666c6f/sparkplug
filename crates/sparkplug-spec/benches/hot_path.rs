@@ -256,6 +256,9 @@ fn main() {
         let (ns, _) = bench(&format!("hybrid: begin a prompt of 5,633 tokens, {name}"), 20, || (), |_, _| drafter.begin(&text[..5_633]));
         println!("    {:.0} ns per token", ns / 5_633.0);
     }
+    // What a request expects to be answered goes into the index as it is.
+    let (ns, _) = bench("hybrid: take a prediction of 1,024 tokens, code", 20, || (), |_, _| drafter.predict(&code[5_633..6_657]));
+    println!("    {:.0} ns per token", ns / 1_024.0);
     // The hybrid drafter's whole turn, per step.
     for shape in [Shape::Chain, Shape::Joined, Shape::Tree] {
         for (name, text, prompt) in [("quoted text", &quoted, prompt), ("records", &records, 2_000), ("code", &code, 20_000)] {
@@ -269,6 +272,14 @@ fn main() {
             );
         }
     }
+    // The dearest prediction is a wrong one: the trace looks for the text in it at every token.
+    let steps = ((code.len() - 20_000 - 8) / 8) as u64;
+    let wrong = || {
+        let mut t = Turns::new(&code, 20_000, Shape::Chain);
+        t.drafter.predict(&quoted[..1_024]);
+        t
+    };
+    bench("hybrid: a step's turn, code, behind a wrong prediction, Chain", steps, wrong, |t, _| t.step());
 
     // The coordinator's, for all streams of a batch: a quarter of them of every kind of text.
     let texts: Vec<Vec<TokenId>> = (0..MAX_ENTRIES as u64)
