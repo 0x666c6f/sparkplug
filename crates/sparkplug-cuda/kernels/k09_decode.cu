@@ -29,24 +29,27 @@ namespace {
 
 using namespace gdp;
 
-const uint32_t kMaxRows = 8;       /* rows of an entry's window (SpkStepCtl.window_ids) */
-const uint32_t kMaxChain = 3;      /* factor records before a start state: ring_entries <= 5 */
+const uint32_t kMaxRows = 8;             /* rows of an entry's window (SpkStepCtl.window_ids) */
+const uint32_t kMaxChain = kMaxRows - 1; /* factor records before a start state: a commit row at most */
 const uint32_t kSmemLimit = 101376;
 
-/* Byte offsets of a block's arrays in its shared memory. */
+/* Byte offsets of a block's arrays in its shared memory. The gates' weights and x are the largest
+ * and the first a block is done with. A window of more than three rows has no room for everything
+ * at once: seg, vec and rinv then take the place of gate_w and x (GdpStepP::reuse), and past six
+ * rows the factor records lie where x will be (GdpStepP::fac_n). */
 struct StepSmem {
-  uint32_t gate_w;   /* [1 + nh][d] bf16: the head's rows of decay_beta */
-  uint32_t x;        /* [rows][d] bf16 */
-  uint32_t u;        /* [rows][hch + dv] bf16: the head's q ‖ k ‖ v ‖ gate */
   uint32_t win;      /* [hch][3] bf16: the source state's conv window */
   uint32_t conv;     /* [hch][4] bf16 */
   uint32_t o_norm;   /* [dv] bf16 */
-  uint32_t vec;      /* [rows][rech] f32: the record of a (head, row) */
-  uint32_t rinv;     /* [rows][1 + nh] f32: what normalises q and the k_j */
+  uint32_t u;        /* [rows][hch + dv] bf16: the head's q ‖ k ‖ v ‖ gate */
+  uint32_t x;        /* [rows][d] bf16 */
+  uint32_t gate_w;   /* [1 + nh][d] bf16: the head's rows of decay_beta */
   uint32_t seg;      /* [1 + nh][rows][kPrepWarps][32] f32: segments of the gates' dot products */
   uint32_t y;        /* [rows][dv] f32: the gated reads (over seg) */
   uint32_t vp;       /* [rows][nh·dv] f32: v' */
-  uint32_t fac;      /* [kMaxChain][factor_bytes]: the records the start state needs */
+  uint32_t vec;      /* [rows][rech] f32: the record of a (head, row) */
+  uint32_t rinv;     /* [rows][1 + nh] f32: what normalises q and the k_j */
+  uint32_t fac;      /* [fac_n][factor_bytes]: records the start state needs */
   uint32_t bytes;
 };
 
@@ -69,6 +72,8 @@ struct GdpStepP {
   uint32_t koff, voff, qoff, rech;
   uint32_t tpr, tpr_log2;
   uint32_t factor, factor_bytes;  /* factor commit; its record, rounded up for whole copies */
+  uint32_t fac_n;                 /* records `fac` holds at a time: all of a chain, unless it lies over x */
+  uint32_t reuse;                 /* seg and vec lie over gate_w and x: nothing is stored there before all is read */
   StepSmem at;
 };
 
@@ -123,11 +128,26 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_step(GdpStepP p) {
   }
   float S[kEpt];
   load8(S, (const float*)(g.entry(base + g.entries - chain) + soff), tpr);
-  for (uint32_t t = 0; t < chain; t++) stage(sm, p.at.fac + t * p.factor_bytes, g.entry(base + g.entries - chain + 1u + t) + hoff, p.factor_bytes);
   const uint16_t* win = (const uint16_t*)(g.entry(base) + p.s_bytes);
   stage(sm, p.at.win, win + (uint64_t)q0 * 3u, p.dk * 6u);
   stage(sm, p.at.win + p.dk * 6u, win + (uint64_t)k0 * 3u, kc * 6u);
   stage(sm, p.at.win + (p.dk + kc) * 6u, win + (uint64_t)v0 * 3u, vc * 6u);
+  auto record = [&](uint32_t t) { return g.entry(base + g.entries - chain + 1u + t) + hoff; };
+  if (p.fac_n >= kMaxChain) {
+    for (uint32_t t = 0; t < chain; t++) stage(sm, p.at.fac + t * p.factor_bytes, record(t), p.factor_bytes);
+  } else {
+    /* The records lie where x will: they are applied before it is asked for, as many at a time as
+     * its rows make room for. */
+    for (uint32_t t0 = 0; t0 < chain; t0 += p.fac_n) {
+      const uint32_t n = min(chain - t0, p.fac_n);
+      for (uint32_t t = 0; t < n; t++) stage(sm, p.at.fac + t * p.factor_bytes, record(t0 + t), p.factor_bytes);
+      cp_commit();
+      cp_wait<0>();
+      __syncthreads();
+      for (uint32_t t = 0; t < n; t++) replay(S, (const float*)(sm + p.at.fac + t * p.factor_bytes), arow, part, tpr, p.dk, p.dv, p.nh);
+      __syncthreads();
+    }
+  }
 
   /* ---- u and x */
   spk_pdl_entry();
@@ -148,7 +168,8 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_step(GdpStepP p) {
   /* Every load from the ring precedes the first store to it: the destinations may be sources.
    * Other blocks own other heads' shares and channels, or other rings. */
   __syncthreads();
-  for (uint32_t t = 0; t < chain; t++) replay(S, (const float*)(sm + p.at.fac + t * p.factor_bytes), arow, part, tpr, p.dk, p.dv, p.nh);
+  if (p.fac_n >= kMaxChain)
+    for (uint32_t t = 0; t < chain; t++) replay(S, (const float*)(sm + p.at.fac + t * p.factor_bytes), arow, part, tpr, p.dk, p.dv, p.nh);
 
   float* const vec = (float*)(sm + p.at.vec);
   float* const rinv = (float*)(sm + p.at.rinv);
@@ -162,10 +183,16 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_step(GdpStepP p) {
   {
     const uint32_t hw = p.d / 2u, iters = (hw + 31u) / 32u, per = (iters + kPrepWarps - 1u) / kPrepWarps;
     const uint32_t* const xw = (const uint32_t*)(sm + p.at.x);
+    float acc[kRows];
+    auto put = [&](uint32_t item) {
+      const uint32_t w = item / kPrepWarps, s = item % kPrepWarps;
+#pragma unroll
+      for (uint32_t r = 0; r < kRows; r++)
+        if (r < rows) seg[((w * rows + r) * kPrepWarps + s) * 32u + lane] = acc[r];
+    };
     for (uint32_t item = warp; item < roles * kPrepWarps; item += warps) {
       const uint32_t w = item / kPrepWarps, s = item % kPrepWarps;
       const uint32_t* const ww = (const uint32_t*)(sm + p.at.gate_w) + w * hw;
-      float acc[kRows];
 #pragma unroll
       for (uint32_t r = 0; r < kRows; r++) acc[r] = 0.0f;
       for (uint32_t i = s * per * 32u + lane; i < min((s + 1u) * per * 32u, hw); i += 32u) {
@@ -179,9 +206,12 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_step(GdpStepP p) {
           }
         }
       }
-#pragma unroll
-      for (uint32_t r = 0; r < kRows; r++)
-        if (r < rows) seg[((w * rows + r) * kPrepWarps + s) * 32u + lane] = acc[r];
+      if (!p.reuse) put(item);
+    }
+    /* From here on gate_w and x are free. */
+    if (p.reuse) {
+      __syncthreads();
+      if (warp < roles * kPrepWarps) put(warp);
     }
   }
   /* Per channel: the causal conv (kernel 4) and SiLU of every row, into its place in the record,
@@ -370,30 +400,51 @@ extern "C" SpkStatus spk_k_gdp_decode(SpkRt* rt, const SpkGdpDecodeArgs* a) {
   p.factor_bytes = (uint32_t)factor_floats(p.nh, p.dk, p.dv) * 4u;
   if (((p.factor_bytes + 15u) & ~15u) <= p.dv * p.dk * 4u) p.factor_bytes = (p.factor_bytes + 15u) & ~15u;
   const uint32_t roles = p.nh + 1u, hch = p.dk + p.nh * (p.dk + p.dv);
-  uint64_t at = 0;
-  auto take = [&](uint64_t bytes) {
-    const uint64_t off = at;
-    at = spk_up(at + bytes, 16);
-    return (uint32_t)off;
+  auto lay_out = [&](bool reuse, uint32_t fac_n) {
+    uint64_t at = 0;
+    auto take = [&](uint64_t bytes) {
+      const uint64_t off = at;
+      at = spk_up(at + bytes, 16);
+      return (uint32_t)off;
+    };
+    p.at.win = take((uint64_t)hch * 6u);
+    p.at.conv = take((uint64_t)hch * 8u);
+    p.at.o_norm = take((uint64_t)p.dv * 2u);
+    p.at.u = take((uint64_t)p.rows * (hch + p.dv) * 2u);
+    const uint64_t first = at;
+    p.at.x = take((uint64_t)p.rows * p.d * 2u);
+    p.at.gate_w = take((uint64_t)roles * p.d * 2u);
+    const uint64_t last = at;
+    if (reuse) at = first;
+    p.at.seg = take((uint64_t)roles * p.rows * kPrepWarps * 32u * 4u);
+    p.at.vec = take((uint64_t)p.rows * p.rech * 4u);
+    p.at.rinv = take((uint64_t)p.rows * roles * 4u);
+    if (at < last) at = last;
+    /* The recurrence's results take the place of the segments, which nothing reads by then: per
+     * row and role dv floats, against the kPrepWarps · 32 of a gate's segments. */
+    p.at.y = p.at.seg;
+    p.at.vp = p.at.y + p.rows * p.dv * 4u;
+    p.at.fac = fac_n < kMaxChain ? p.at.x : take(p.factor ? (uint64_t)kMaxChain * p.factor_bytes : 0u);
+    p.reuse = reuse;
+    p.fac_n = fac_n;
+    return at;
   };
-  p.at.gate_w = take((uint64_t)roles * p.d * 2u);
-  p.at.x = take((uint64_t)p.rows * p.d * 2u);
-  p.at.u = take((uint64_t)p.rows * (hch + p.dv) * 2u);
-  p.at.win = take((uint64_t)hch * 6u);
-  p.at.conv = take((uint64_t)hch * 8u);
-  p.at.o_norm = take((uint64_t)p.dv * 2u);
-  p.at.vec = take((uint64_t)p.rows * p.rech * 4u);
-  p.at.rinv = take((uint64_t)p.rows * roles * 4u);
-  p.at.seg = take((uint64_t)roles * p.rows * kPrepWarps * 32u * 4u);
-  /* The recurrence's results take the place of the segments, which nothing reads by then: per row
-   * and role dv floats, against the kPrepWarps · 32 of a gate's segments. */
-  p.at.y = p.at.seg;
-  p.at.vp = p.at.y + p.rows * p.dv * 4u;
-  p.at.fac = take(p.factor ? (uint64_t)kMaxChain * p.factor_bytes : 0u);
-  if (p.dv > kPrepWarps * 32u || at > kSmemLimit)
-    return spk_fail(rt, SPK_E_UNSUPPORTED, "K09: a head's inputs for %u rows (%llu bytes) do not fit the shared memory of a block", p.rows, (unsigned long long)at);
-  p.at.bytes = (uint32_t)at;
-  if (p.tpr == 16u && p.rows == 3u) return launch_step<16, 3>(rt, p, entries, threads);
-  if (p.tpr == 16u && p.rows == 1u) return launch_step<16, 1>(rt, p, entries, threads);
+  uint64_t bytes = lay_out(false, kMaxChain);
+  /* With a warp for every segment, all of them are in registers when the first is stored. */
+  if (bytes > kSmemLimit && threads / 32u >= roles * kPrepWarps) {
+    bytes = lay_out(true, kMaxChain);
+    const uint32_t over_x = p.rows * p.d * 2u / p.factor_bytes;
+    if (bytes > kSmemLimit && p.factor && over_x > 0u) bytes = lay_out(true, over_x < kMaxChain ? over_x : kMaxChain - 1u);
+  }
+  if (p.dv > kPrepWarps * 32u || bytes > kSmemLimit)
+    return spk_fail(rt, SPK_E_UNSUPPORTED, "K09: a head's inputs for %u rows (%llu bytes) do not fit the shared memory of a block", p.rows, (unsigned long long)bytes);
+  p.at.bytes = (uint32_t)bytes;
+  if (p.tpr == 16u) {
+    switch (p.rows) {
+      case 1: return launch_step<16, 1>(rt, p, entries, threads);
+      case 2: return launch_step<16, 2>(rt, p, entries, threads);
+      case 3: return launch_step<16, 3>(rt, p, entries, threads);
+    }
+  }
   return launch_step<0, 0>(rt, p, entries, threads);
 }

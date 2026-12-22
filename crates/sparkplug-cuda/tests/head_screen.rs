@@ -174,13 +174,25 @@ fn outputs<B: Backend>(b: &mut B, a: &SpkHeadArgs) -> Out {
     }
 }
 
-/// The device full head on the call's activations, with the same `rows`.
+/// The device full head on the call's activations, with the same `rows`, whose every row has the
+/// bits of a call of its own.
 fn full_head(b: &mut CudaBackend, a: &SpkHeadArgs) -> Vec<f32> {
     let (v, rows) = (a.head.n as usize, a.rows as usize);
-    let logits = put(b, &vec![0u8; rows * v * 4]);
-    let full = SpkHeadArgs { head: a.head, x: a.x, logits, ops: SPK_HEAD_FULL, rows: a.rows, row_sel: SPK_ROWS_ALL, ..Default::default() };
-    b.launch(&KernelCall::HeadScreen(&full)).unwrap();
-    f32s(&read(b, logits, rows * v * 4))
+    let mut run = |first: usize, n: usize| {
+        let (logits, x) = (put(b, &vec![0u8; n * v * 4]), a.x + (first * a.head.k as usize * 2) as u64);
+        let full = SpkHeadArgs { head: a.head, x, logits, ops: SPK_HEAD_FULL, rows: n as u32, row_sel: SPK_ROWS_ALL, ..Default::default() };
+        b.launch(&KernelCall::HeadScreen(&full)).unwrap();
+        f32s(&read(b, logits, n * v * 4))
+    };
+    let window = run(0, rows);
+    for r in 0..rows {
+        let alone = run(r, 1);
+        assert!(
+            window[r * v..(r + 1) * v].iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "the full head: row {r} of {rows} against the row alone"
+        );
+    }
+    window
 }
 
 fn rel(x: &[f32], reference: &[f32]) -> f64 {
@@ -241,7 +253,7 @@ fn check(dev: &mut CudaBackend, c: &Case) -> Seen {
 fn the_screen_keeps_the_candidates_of_the_reference() {
     let mut dev = CudaBackend::new().unwrap();
     let (mut few, mut many, mut overflowed) = (0, 0, 0);
-    // The 4-bit integer path of K03 (D a multiple of 512) and its MMA path, windows of 1 … 4
+    // The 4-bit integer path of K03 (D a multiple of 512) and its MMA path, windows of 1 … 8
     // rows, margins from none to everything, and heads of 1 to 64 screen blocks.
     for (k, &(v, d, rows, cap, margin)) in [
         (512usize, 512usize, 1u32, 512u32, 10.0f32),
@@ -254,6 +266,11 @@ fn the_screen_keeps_the_candidates_of_the_reference() {
         (65_536, 256, 3, 16, 1.0),
         (8192, 3072, 3, 512, 0.75),
         (8192, 3072, 1, 1, 0.0),
+        (16_384, 1024, 5, 512, 1.0),
+        (65_536, 256, 6, 64, 0.5),
+        (8192, 3072, 7, 512, 0.75),
+        (65_536, 512, 8, 512, 1.5),
+        (4096, 256, 8, 16, 0.0),
     ]
     .iter()
     .enumerate()
@@ -292,6 +309,7 @@ fn ties_flat_rows_and_wide_margins_take_the_exact_order() {
     check(&mut dev, &Case { min_rank: 100, ..Case::new(16_384, 512, 3, 512, 0.5, 11) });
     // The audit: the full head and the screen in one call.
     check(&mut dev, &Case { full: true, ..Case::new(8192, 512, 3, 512, 1.0, 12) });
+    check(&mut dev, &Case { full: true, ..Case::new(8192, 1024, 7, 512, 1.0, 13) });
 }
 
 #[test]

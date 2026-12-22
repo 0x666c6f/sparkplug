@@ -20,7 +20,8 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::{rig, rig_cfg, rig_on, Rig, Which};
+use common::{rig, rig_cfg, rig_on, rig_window, Rig, Which};
+use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSampleArgs, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_SV_SAMPLE};
 use sparkplug_core::engine::{emitted_tokens, EngineConfig, Event, GenerateRequest, HeadConfig, Precapture, Timings};
 use sparkplug_core::ids::{RecipeId, TokenId};
@@ -49,8 +50,9 @@ struct ScriptState {
     prompt_len: usize,
     /// The tokens the request emits (from a run without drafts).
     truth: Vec<TokenId>,
-    /// Per program that drafts (the first token, then each step), its two drafts; cycled.
-    pattern: Vec<[Draft; 2]>,
+    /// Per program that drafts (the first token, then each step), its drafts, the last of which
+    /// goes for those after it; cycled.
+    pattern: Vec<Vec<Draft>>,
     programs: usize,
     ctl: Dev,
     /// Drafts rewritten, `[right, wrong]`.
@@ -61,9 +63,15 @@ struct ScriptState {
 struct Script(Arc<Mutex<ScriptState>>);
 
 impl Script {
-    fn set(&self, prompt_len: usize, truth: &[TokenId], pattern: &[[Draft; 2]]) {
+    fn set(&self, prompt_len: usize, truth: &[TokenId], pattern: &[impl AsRef<[Draft]>]) {
         let mut s = self.0.lock().unwrap();
-        (s.prompt_len, s.truth, s.pattern, s.programs, s.rewritten) = (prompt_len, truth.to_vec(), pattern.to_vec(), 0, [0, 0]);
+        let pattern = pattern.iter().map(|drafts| drafts.as_ref().to_vec()).collect();
+        (s.prompt_len, s.truth, s.pattern, s.programs, s.rewritten) = (prompt_len, truth.to_vec(), pattern, 0, [0, 0]);
+    }
+
+    /// No drafts rewritten, for a run without any.
+    fn clear(&self) {
+        *self.0.lock().unwrap() = ScriptState::default();
     }
 
     fn rewritten(&self) -> (u64, u64) {
@@ -92,7 +100,8 @@ impl Script {
                     let mut bytes = [0u8; SpkStepCtl::BYTES];
                     backend.read(st.ctl, &mut bytes).unwrap();
                     let ctl = SpkStepCtl::from_bytes(&bytes);
-                    let kind = st.pattern[(st.programs - 1) % st.pattern.len()][j.min(1)];
+                    let drafts = &st.pattern[(st.programs - 1) % st.pattern.len()];
+                    let kind = drafts[j.min(drafts.len() - 1)];
                     let at = (ctl.position as usize + 1 + j).checked_sub(st.prompt_len);
                     let Some(&truth) = at.and_then(|i| st.truth.get(i)) else { return };
                     let token = match kind {
@@ -160,7 +169,7 @@ fn scripted_drafts_of_every_outcome_commit_and_roll_back_exactly_on_the_device()
         let device = rig_on(Box::new(InterposedBackend::new(CudaBackend::new().unwrap()).after(script.hook())), recipe, 8_192);
         for len in [40usize, 63] {
             let prompt = device.long_prompt(len);
-            script.set(len, &[], &[]);
+            script.clear();
             let (truth, _) = generate(&device, &prompt, 64, 0, None);
             assert_eq!(truth.len(), 64);
             for (name, pattern) in patterns() {
@@ -227,6 +236,61 @@ fn the_shadow_backend_holds_every_launch_of_scripted_speculation() {
     }
 }
 
+/// Windows that commit 1, 2, … 1 + K rows in turn, then one of the drafter's own drafts.
+fn ladder(k: u8) -> Vec<Vec<Draft>> {
+    let first_right = |n: u8| (0..k).map(|j| if j < n { Draft::Right } else { Draft::Wrong }).collect();
+    (0..=k).map(first_right).chain([vec![Draft::Natural]]).collect()
+}
+
+/// Windows of four to eight rows on the device (K = 3 … 7 over a ring of K + 2 states), committing
+/// any number of their rows: the tokens of K = 0, greedy and sampled, drawn by K14 and by the host.
+#[test]
+fn windows_of_up_to_eight_rows_on_the_device_emit_the_tokens_of_k0() {
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        for k in 3..=7u8 {
+            let script = Script::default();
+            let cuda = InterposedBackend::new(CudaBackend::new().unwrap()).after(script.hook());
+            let cfg = EngineConfig { max_prefill_rows: 8_192, ..Default::default() };
+            let device = rig_window(Box::new(cuda), recipe, WindowLimits::for_k(k).unwrap(), cfg);
+            assert_eq!(device.engine.info().max_k, k);
+            for (len, logprobs, sampling) in
+                [(40usize, None, SamplingParams::greedy()), (63, None, warm(k as u64).remove(0)), (17, Some(1), SamplingParams::greedy())]
+            {
+                let prompt = device.long_prompt(len);
+                script.clear();
+                let (truth, _) = generate_with(&device, &prompt, 90, 0, logprobs, sampling.clone());
+                script.set(len, &truth, &ladder(k));
+                let (got, t) = generate_with(&device, &prompt, 90, k, logprobs, sampling);
+                let what = format!("{}: prompt {len}, K = {k}, host-sampled {}", recipe.name(), logprobs.is_some());
+                assert_eq!(got, truth, "{what}");
+                // A ladder commits 1 + 2 + … + (1 + K) tokens in 1 + K steps, and a few more in one.
+                assert!(t.mean_a > 0.8 * (2.0 + k as f64) / 2.0, "{what}: mean_a {} over {} steps", t.mean_a, t.steps);
+            }
+        }
+    }
+}
+
+/// Every launch of windows of eight rows on the device and on the reference backend over the same
+/// memory, each output within its tolerance.
+#[test]
+fn the_shadow_backend_holds_every_launch_of_windows_of_eight_rows() {
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        let script = Script::default();
+        let (shadow, parity) = ShadowBackend::new().unwrap();
+        let cfg = EngineConfig { max_prefill_rows: 8_192, ..Default::default() };
+        let r = rig_window(Box::new(InterposedBackend::new(shadow).after(script.hook())), recipe, WindowLimits::for_k(7).unwrap(), cfg);
+        let prompt = r.long_prompt(40);
+        let (truth, _) = generate(&r, &prompt, 45, 0, None);
+        script.set(40, &truth, &ladder(7));
+        let (got, t) = generate(&r, &prompt, 45, 7, None);
+        assert_eq!(got, truth, "{}", recipe.name());
+        assert!(t.mean_a > 3.0, "{}: mean_a {}", recipe.name(), t.mean_a);
+        let rep = parity.snapshot();
+        assert!(rep.failures.is_empty(), "{}: {} parity failures, first:\n{}", recipe.name(), rep.failed, rep.failures.join("\n"));
+        assert!(rep.reference_only().is_empty(), "{}: families on the reference only: {:?}", recipe.name(), rep.reference_only());
+    }
+}
+
 /// The parameters K14 draws with in these tests, by seed.
 fn warm(seed: u64) -> Vec<SamplingParams> {
     vec![
@@ -281,7 +345,7 @@ fn sampled_speculation_commits_and_rolls_back_exactly_on_the_device() {
     let script = Script::default();
     let device = rig_on(Box::new(InterposedBackend::new(CudaBackend::new().unwrap()).after(script.hook())), recipe, 8_192);
     let prompt = device.long_prompt(50);
-    script.set(50, &[], &[]);
+    script.clear();
     let (truth, _) = generate_with(&device, &prompt, 64, 0, None, sampling.clone());
     for (name, pattern) in patterns() {
         script.set(50, &truth, &pattern);
@@ -329,7 +393,7 @@ fn a_draw_that_overflows_k14_on_the_device_is_redone_on_the_host() {
             }
         });
         let device = rig_cfg(Box::new(InterposedBackend::new(CudaBackend::new().unwrap()).after(script.hook()).rewrite_sample(narrow)), recipe, full_head());
-        script.set(40, &[], &[]);
+        script.clear();
         let (got, _) = generate_with(&device, &prompt, 48, 0, None, sampling.clone());
         assert_eq!(got, truth, "every {every}, K = 0");
         let tel = device.engine.telemetry();

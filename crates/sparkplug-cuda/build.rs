@@ -41,7 +41,7 @@ fn main() {
     }
     use sparkplug_core::backend as b;
     use sparkplug_core::weights::TensorFormat as f;
-    let constants: [(&str, i64); 56] = [
+    let constants: [(&str, i64); 57] = [
         ("SPK_ABI_VERSION", b::SPK_ABI_VERSION as i64),
         ("SPK_OK", b::SPK_OK as i64),
         ("SPK_E_CUDA", b::SPK_E_CUDA as i64),
@@ -59,6 +59,7 @@ fn main() {
         ("SPK_MAX_BATCH", b::SPK_MAX_BATCH as i64),
         ("SPK_FULL_K_ENTRIES", b::SPK_FULL_K_ENTRIES as i64),
         ("SPK_MAX_ENTRIES", b::SPK_MAX_ENTRIES as i64),
+        ("SPK_STEP_ROWS", b::SPK_STEP_ROWS as i64),
         ("SPK_STAGING_BYTES", b::SPK_STAGING_BYTES as i64),
         ("SPK_ADVISE_READ_MOSTLY", b::SPK_ADVISE_READ_MOSTLY as i64),
         ("SPK_ROWS_ALL", b::SPK_ROWS_ALL as i64),

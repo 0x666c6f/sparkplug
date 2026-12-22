@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
 
-use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry};
+use super::batch::{max_k, plan_steps, BatchPlan, StepClass, StepEntry};
 use super::fifo::{Next, Queued};
 use super::prefill::passes_with;
 use super::*;
@@ -325,8 +325,14 @@ impl Runner {
         let bitmap = backend.alloc(16, MemClass::Control)?;
         let control = ControlAddrs { ctl: ctl.dev, slot: slot.dev, ids: ids.dev, checkpoint_bitmap: bitmap.dev, checkpoint_out: pool.checkpoint_staging() };
         let spec = arch.spec().clone();
+        // Row `r` of a window writes ring entry `ring_base + 1 + r`, and the entry at `ring_base`
+        // has to outlive the window (`WindowLimits`).
+        if geom.recurrent_bytes > 0 && (geom.ring_entries as u32) < spec.max_k as u32 + 2 {
+            return Err(EngineError::Config(format!("windows of {} drafts over {} ring entries", spec.max_k, geom.ring_entries)));
+        }
+        let k_max = max_k(&spec, backend.as_ref());
         let limits =
-            Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows: 1 + spec.max_k as u32, max_step_entries: entries, max_context: cfg.max_context };
+            Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows: 1 + k_max as u32, max_step_entries: entries, max_context: cfg.max_context };
         let mut scratch = ScratchMap { control, ..Default::default() };
         for (name, bytes) in arch.scratch_plan(&limits).buffers {
             scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch)?);
@@ -336,8 +342,7 @@ impl Runner {
         let stochastic_in_graph = backend.caps().in_graph_stochastic;
         // The drafter's program and the screened head use kernel operations a backend may lack
         // (docs/M2_NOTES.md): without them a device runs K = 0, or the full head.
-        let (drafter, head_screen) = (backend.caps().mtp_drafter, backend.caps().head_screen);
-        let k_max = if drafter { spec.max_k } else { 0 };
+        let head_screen = backend.caps().head_screen;
         let screen = head_screen && cfg.head.screen && bound.enable_screen(cfg.head.margin, cfg.head.cap);
         // Lever L1 builds the draft head's Q2 copy here, once, through the backend.
         if head_screen && cfg.head.draft_screen && k_max > 0 {

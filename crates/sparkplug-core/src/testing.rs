@@ -112,11 +112,27 @@ pub struct InterposedBackend<B: Backend> {
     rewrite_sample: Option<SampleRewrite>,
     lanes: Option<LaneLog>,
     side: bool,
+    window_rows: Option<u32>,
 }
 
 impl<B: Backend> InterposedBackend<B> {
     pub fn new(inner: B) -> Self {
-        InterposedBackend { inner, gate: Gate::default(), pause_on: None, fail_on: None, after: None, rewrite_sample: None, lanes: None, side: false }
+        InterposedBackend {
+            inner,
+            gate: Gate::default(),
+            pause_on: None,
+            fail_on: None,
+            after: None,
+            rewrite_sample: None,
+            lanes: None,
+            side: false,
+            window_rows: None,
+        }
+    }
+    /// Says that the kernels compute windows of up to `rows` rows exactly, whatever `inner` says.
+    pub fn window_rows(mut self, rows: u32) -> Self {
+        self.window_rows = Some(rows);
+        self
     }
     /// Records forks, joins and each launch's lane into `log` (no hook: graphs still capture,
     /// so a replay is not seen).
@@ -164,6 +180,9 @@ impl Backend for SharedBackend {
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         self.0.lock().unwrap().adopt(region, read_only)
     }
+    fn max_window_rows(&self) -> u32 {
+        self.0.lock().unwrap().max_window_rows()
+    }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.0.lock().unwrap().copy(dst, src)
     }
@@ -202,6 +221,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         self.inner.adopt(region, read_only)
+    }
+    fn max_window_rows(&self) -> u32 {
+        self.window_rows.unwrap_or_else(|| self.inner.max_window_rows())
     }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.inner.copy(dst, src)

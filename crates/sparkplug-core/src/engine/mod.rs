@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use batch::{drafts_for_batch, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use batch::{drafts_for_batch, drafts_for_rows, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::DEFAULT_PREFILL_CHUNK_ROWS;
 pub use request::*;
@@ -172,8 +172,9 @@ pub struct ModelInfo {
     pub bos: u32,
     pub eos: u32,
     pub backend: String,
-    /// The largest K a step runs with: the architecture's, or 0 when the artifact has no drafter
-    /// or the backend's kernels do not run its program.
+    /// The largest K a step runs with: the architecture's, within the rows the backend computes
+    /// exactly ([`Backend::max_window_rows`]), or 0 when the artifact has no drafter or the
+    /// backend's kernels do not run its program.
     pub max_k: u8,
 }
 
@@ -267,7 +268,7 @@ impl Engine {
             bos: spec.bos,
             eos: spec.eos,
             backend: parts.backend.caps().name.clone(),
-            max_k: if parts.backend.caps().mtp_drafter { spec.max_k } else { 0 },
+            max_k: batch::max_k(&spec, parts.backend.as_ref()),
         };
         let shared = Arc::new(Shared {
             fifo: Fifo::new(cfg.queue_capacity),

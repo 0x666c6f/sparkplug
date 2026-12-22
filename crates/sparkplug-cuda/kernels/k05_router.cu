@@ -515,7 +515,7 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
       l.epilogue = SPK_EPI_F32;
       l.rows = a->rows;
       l.row_sel = SPK_ROWS_ALL;
-      SPK_TRY(spk_linear_launch(rt, &l, "K05 router_gate"));
+      SPK_TRY(spk_linear_launch(rt, &l, "K05 router_gate", false));
     }
     p.src = (const float*)a->logits;
     p.logits = nullptr;

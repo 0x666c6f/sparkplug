@@ -59,9 +59,6 @@ struct SpkRt {
   } trace[64];
 };
 
-/* The most rows of a step program: SPK_MAX_ENTRIES entries of 1 + K, K <= 2. */
-#define SPK_STEP_ROWS 24
-
 #define SPK_EXPERT_NEXT_BYTES 128
 #define SPK_PICK_PARTS 64
 #define SPK_PICK_ROWS 8

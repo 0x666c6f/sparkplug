@@ -760,3 +760,53 @@ more than once.
 6. **Speed that is left**: §9 for one stream. For eight, `k_head_screen_rows` is bound by its sums and not by
    the memory (2.0 ms against 1.3 for one window), and `k_smqa_tc` is the longest kernel of an attention
    block (0.5 ms).
+
+## 12. Windows of up to eight rows
+
+A window now has up to eight rows, one token and K = 7 drafts, which is what a control block holds
+(`window_ids`, `emit_ids`, `cand_count`). `--mtp-k` takes 0 … 7 and sizes the state ring with it (K + 2
+entries). A step program still has at most 24 rows. What changed in the kernels is in
+[CUDA_KERNELS.md](CUDA_KERNELS.md) under K03, K09, K12 and K13.
+
+**The tokens stay those of K = 0.** `bench --suite exactness` with the full head, 32 prompts × 256 tokens at
+temperature 0:
+
+| K | Prompts identical to K = 0 | Tokens a step |
+|---:|---:|---:|
+| 2 (gate G-X1) | 32 of 32 | 1.927 |
+| 7 | 32 of 32 | 2.196 |
+
+The device tests hold each kernel to the same rule: a row of a window of 1 … 8 rows, alone or among the
+windows of other slots, has the bits it has in a step of its own (`tests/batch.rs`, `gdp.rs`, `gdp_factor.rs`,
+`linear.rs`, `experts.rs`, `head_screen.rs`, `sample.rs`). `tests/m2_drafter.rs` generates with K = 3 … 7 on the
+device, greedy and sampled, for both recipes, and runs every launch at K = 7 against the reference backend.
+
+**With the MTP drafter two drafts stay the fastest.** The c1 prompt at temperature 0, one run of 3 warm passes
+for each K, host load 3.3–4.0:
+
+| K | tok/s incl. TTFT | ITL p50 | Tokens a step |
+|---:|---:|---:|---:|
+| 2 | 116.6 | 18.15 ms | 2.12 |
+| 3 | 114.8 | 20.89 ms | 2.41 |
+| 4 | 111.8 | 23.21 ms | 2.60 |
+| 5 | 98.7 | 26.66 ms | 2.63 |
+| 7 | 89.5 | 29.87 ms | 2.66 |
+
+A row costs about 2.3 ms of the step, the pass that drafts it included, and the drafter's third and later
+drafts are seldom kept. So the default stays at 2. Longer windows pay when the drafts cost nothing and most
+of them are right, as when a text copies its context. A drafter that looks the context up is on
+`feat/w6-spec-tuning`, not on `main`.
+
+**Nothing else moved.** 419038a against this change, runs in turn. c1 is the G-D1 protocol with 3 warm passes
+(tok/s including TTFT). The others are decode tok/s through the server on eight different prompts, 128 tokens
+a stream at temperature 0. Medians:
+
+| | 419038a | with windows of eight | Runs, load |
+|---|---:|---:|---|
+| c1 | 109.7 | 110.5 | 3 each, 19–27 |
+| c4 | 240.6 | 239.9 | 4 each, 4–10 |
+| c8 | 325.1 | 327.2 | 3 each, 2–5 |
+| c16, two programs of eight | 338.0 | 338.3 | 3 each, 2–4 |
+
+K13's full head used to run 5 … 8 rows as a prefill launch, whose sums run in another order. No window had
+that many rows before, so no text was affected.

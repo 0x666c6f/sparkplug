@@ -39,6 +39,9 @@ pub const SPK_MAX_BATCH: u32 = 16;
 /// `r / E`, whose control block and slot record are elements `r / E` of the arrays at `ctl` and
 /// `slot`. `entry_rows` = 0 — a program of one entry — is every row of the one block and record.
 pub const SPK_MAX_ENTRIES: u32 = 8;
+/// The most rows of one step program, all entries' windows together: what the kernels of a batch
+/// stage. Eight entries of three rows, or three of eight (`engine::plan_steps` keeps to it).
+pub const SPK_STEP_ROWS: u32 = 24;
 /// The most entries of a step program that drafts at the requests' K. In a larger one the rows of a
 /// second draft cost more than its tokens bring (ADR-003), and every entry gets one draft.
 pub const SPK_FULL_K_ENTRIES: u32 = 3;
@@ -1311,6 +1314,10 @@ pub fn stream_checksum(bytes: &[u8]) -> u64 {
     x as u64 | (s as u64) << 32
 }
 
+/// Rows of one decode launch a backend is held to that does not say how many it computes exactly
+/// ([`Backend::max_window_rows`]): the sampled row and three drafts.
+pub const EXACT_WINDOW_ROWS: u32 = 4;
+
 /// Who executes kernel calls: the CUDA backend or the CPU reference backend.
 pub trait Backend: Send {
     fn caps(&self) -> &DeviceCaps;
@@ -1381,6 +1388,15 @@ pub trait Backend: Send {
     fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
         let _ = (dst, src, bytes);
         Ok(None)
+    }
+    /// The most rows one decode launch may hold and still compute, for each of them, what a launch
+    /// of that row alone computes. The engine keeps its windows within it: a longer window could
+    /// fail on the device, or emit other tokens than K = 0.
+    ///
+    /// A backend whose kernels are exact over more rows than the default says so; nothing else has
+    /// to change for longer windows.
+    fn max_window_rows(&self) -> u32 {
+        EXACT_WINDOW_ROWS
     }
     /// CRC32C of the `bytes` bytes of backend memory at `dev`, 16-byte aligned, as a kernel reads
     /// them: the loader holds its copies against the artifact's checksums. `None` when the backend

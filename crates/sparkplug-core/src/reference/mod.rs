@@ -117,6 +117,10 @@ impl Backend for ReferenceBackend {
         self.mem.adopt(region.addr, region.bytes, !read_only);
         Ok(region.addr)
     }
+    /// Every row is computed on its own, whatever the launch holds.
+    fn max_window_rows(&self) -> u32 {
+        crate::arch::WindowLimits::MAX_ROWS
+    }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         if dst.bytes != src.bytes {
             return Err(BackendError::Invalid("copy size mismatch".into()));

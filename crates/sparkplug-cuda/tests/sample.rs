@@ -93,7 +93,7 @@ fn launch<B: Backend>(b: &mut B, c: &Case) -> (Vec<u32>, Ctl) {
         rows: c.rows as u32,
         cap: c.cap,
         vocab: c.vocab as u32,
-        ring_entries: 8,
+        ring_entries: 9,
         entry_rows: 0,
     };
     b.launch(&KernelCall::SampleVerify(&a)).unwrap();
@@ -197,7 +197,7 @@ fn k14_draws_the_token_of_the_reference_from_full_logits() {
     let (mut drawn, mut most_kept, mut accepted) = (0, 0, 0);
     for case in 0..260u32 {
         let vocab = if case % 65 == 64 { 262_144 } else { rng.pick(&[5usize, 33, 1000, 4097, 40_000]) };
-        let rows = 1 + (rng.next() % 4) as usize;
+        let rows = 1 + (rng.next() % 8) as usize;
         let shape = case % 5;
         let logits: Vec<f32> = (0..rows).flat_map(|_| row(&mut rng, vocab, shape)).collect();
         let mut ctl = params(&mut rng, rows);
@@ -245,7 +245,7 @@ fn k14_draws_the_token_of_the_reference_from_candidates() {
     let mut dev = CudaBackend::new().unwrap();
     let mut rng = Rng(23);
     for case in 0..120u32 {
-        let rows = 1 + (rng.next() % 4) as usize;
+        let rows = 1 + (rng.next() % 8) as usize;
         let cap = rng.pick(&[8u32, 64, 256]);
         let vocab = 50_000u32;
         let (mut ids, mut lg, mut counts) = (vec![0u32; rows * cap as usize], vec![0f32; rows * cap as usize], vec![0u32; rows]);
