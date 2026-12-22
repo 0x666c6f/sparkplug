@@ -16,6 +16,12 @@ All notable changes to this project are documented in this file. The format is b
 - A `prediction` is drafted from the first token of the answer on. Its drafts have a `source` of their own in the
   metrics.
 - `/v1/completions` answers `echo` with `logprobs`: how likely the model finds the tokens of a prompt.
+- `/metrics` has totals that move while a request runs: `decode_tokens_total`, `prefill_rows_total`,
+  `router_routes_total` and `router_rows_total`. `panics_total` says where a thread panicked.
+- A flight record and an exported trace have the moment a request came in and the moment it ended (`submitted` and
+  `finished`), also for one that never ran.
+- `sparkplug-server` serves a program's own routes beside the API (`serve_with`, `router_with`), as the dashboard needs
+  it, and has the text of `/metrics` for the program itself (`metrics::render`).
 - `--step-costs` also takes a file: the times of a machine's decode steps, which `--k-policy auto` goes by.
 - `sparkplug doctor --bundle FILE.tar.gz [--json]` reads a diagnostic bundle on any machine: the state of the server that
   it is from, what was wrong with it, and how long its last steps took.
