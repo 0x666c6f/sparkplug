@@ -30,8 +30,11 @@
 use crate::acceptance::{Cell, Priors};
 use crate::lookup::LookupConfig;
 pub use crate::offer::MAX_WINDOW_DRAFTS;
-use crate::offer::{Chain, Copies, Evidence};
+use crate::offer::{Chain, Copies, Evidence, Source};
 use crate::projection::{Drafter, Head, StepModel, Window};
+pub use crate::shape::Shape;
+use crate::shape::{Filled, Rescues, Shapes, MAX_FILLING};
+use crate::tree::{DraftTree, Sources};
 use crate::{SpecError, TokenId};
 
 /// What an observation of the MTP drafter keeps of its weight at the next MTP window: a memory of
@@ -50,6 +53,9 @@ pub struct StepCosts {
     /// What MTP drafts cost on top when they are made behind a step instead of in it: a second
     /// submission and a second read of the control block.
     pub on_demand_ms: f64,
+    /// A row whose parent is not the row before it, on top of the row: one more read of the GDP
+    /// state.
+    pub jump_ms: f64,
 }
 
 impl StepCosts {
@@ -59,7 +65,8 @@ impl StepCosts {
     pub fn of(model: &StepModel, head: Head) -> Self {
         let ms = |k: usize, drafter| model.step_ms(&Window::chain(k), drafter, head);
         let draft_ms = ms(2, Drafter::Mtp { steps: 1 }) - ms(2, Drafter::None);
-        StepCosts { window_ms: std::array::from_fn(|k| ms(k, Drafter::None)), draft_ms, track_ms: draft_ms, on_demand_ms: 0.1 }
+        let jump_ms = model.step_ms(&Window { jumps: 1.0, ..Window::chain(2) }, Drafter::None, head) - ms(2, Drafter::None);
+        StepCosts { window_ms: std::array::from_fn(|k| ms(k, Drafter::None)), draft_ms, track_ms: draft_ms, on_demand_ms: 0.1, jump_ms }
     }
 
     fn validate(&self) -> Result<(), SpecError> {
@@ -67,8 +74,8 @@ impl StepCosts {
         if !self.window_ms.iter().all(|&ms| positive(ms)) || !positive(self.draft_ms) {
             return Err(SpecError::Config("a positive time for every window and for an MTP draft"));
         }
-        if [self.track_ms, self.on_demand_ms].iter().any(|&ms| !ms.is_finite() || ms < 0.0) {
-            return Err(SpecError::Config("no negative time for the MTP block's upkeep"));
+        if [self.track_ms, self.on_demand_ms, self.jump_ms].iter().any(|&ms| !ms.is_finite() || ms < 0.0) {
+            return Err(SpecError::Config("no negative time for the MTP block's upkeep, or for a jump"));
         }
         Ok(())
     }
@@ -93,6 +100,9 @@ pub struct HybridConfig {
     /// What the MTP drafter's draft of each depth is taken to be accepted with, given the one
     /// before it, until its windows have shown it.
     pub mtp_acceptance: [f32; MAX_WINDOW_DRAFTS],
+    /// What a window may be: a chain of lookup drafts, unless the engine is told otherwise. What the
+    /// other shapes are worth is in docs/V2_LOOKUP_ACCEPTANCE.md §6.
+    pub shape: Shape,
 }
 
 impl Default for HybridConfig {
@@ -108,6 +118,7 @@ impl Default for HybridConfig {
             max_drafts: MAX_WINDOW_DRAFTS,
             costs: StepCosts::default(),
             mtp_acceptance,
+            shape: Shape::Chain,
         }
     }
 }
@@ -119,6 +130,20 @@ pub struct MtpBeside {
     pub at_hand: usize,
     /// The most drafts it may make for the step after.
     pub most: usize,
+}
+
+/// The MTP drafts at hand by their tokens, for a window that can hold them too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MtpDrafts<'a> {
+    pub tokens: &'a [TokenId],
+    /// The most drafts the MTP drafter may make for the step after.
+    pub most: usize,
+}
+
+impl From<MtpDrafts<'_>> for MtpBeside {
+    fn from(m: MtpDrafts<'_>) -> Self {
+        MtpBeside { at_hand: m.tokens.len(), most: m.most }
+    }
 }
 
 /// The cycle of the MTP drafter at its best depth: a step that verifies `drafts` drafts and makes
@@ -133,6 +158,14 @@ struct Cycle {
     draft_ms: f64,
     track_ms: f64,
     on_demand_ms: f64,
+}
+
+impl Cycle {
+    /// What a step with a window of host drafts is worth beside the cycle, in tokens.
+    fn worth(&self, w: &Filled, costs: &StepCosts) -> f64 {
+        let ms = costs.window_ms[w.drafts] + w.jumps as f64 * costs.jump_ms + self.track_ms + (1.0 - w.runs_on) * self.on_demand_ms;
+        w.tokens - self.rate * ms
+    }
 }
 
 /// A window of host drafts: the first `drafts` of a chain, and what they are worth beside the MTP
@@ -152,6 +185,9 @@ pub struct HybridDrafter {
     /// The room of the last proposal: what the next one will have, short of a request's end.
     room: usize,
     mtp: [Cell; MAX_WINDOW_DRAFTS],
+    shapes: Option<Shapes>,
+    /// The MTP drafts that the window proposed last could hold.
+    beside: Option<Chain>,
 }
 
 impl HybridDrafter {
@@ -163,7 +199,14 @@ impl HybridDrafter {
         if cfg.mtp_acceptance.iter().any(|a| !(0.0..=1.0).contains(a)) {
             return Err(SpecError::Config("MTP acceptance between 0 and 1"));
         }
-        Ok(HybridDrafter { copies: Copies::new(cfg.lookup, cfg.evidence, cfg.priors)?, room: cfg.max_drafts, mtp: Default::default(), cfg })
+        Ok(HybridDrafter {
+            copies: Copies::new(cfg.lookup, cfg.evidence, cfg.priors)?,
+            room: cfg.max_drafts,
+            mtp: Default::default(),
+            shapes: (cfg.shape != Shape::Chain).then(Shapes::new),
+            beside: None,
+            cfg,
+        })
     }
 
     pub fn config(&self) -> &HybridConfig {
@@ -177,7 +220,12 @@ impl HybridDrafter {
 
     /// Bytes held outside the value itself, fixed at construction.
     pub fn memory_bytes(&self) -> usize {
-        self.copies.memory_bytes()
+        self.copies.memory_bytes() + self.shapes.as_ref().map_or(0, Shapes::memory_bytes)
+    }
+
+    /// What was learned about branches, unless windows are chains of lookup drafts.
+    pub fn rescues(&self) -> Option<&Rescues> {
+        self.shapes.as_ref().map(Shapes::rescues)
     }
 
     /// The acceptance expected of the MTP drafter's draft `i` (0 is the first), given the one
@@ -191,6 +239,10 @@ impl HybridDrafter {
     pub fn begin(&mut self, prompt: &[TokenId]) {
         self.copies.clear();
         self.copies.extend(prompt);
+        self.beside = None;
+        if let Some(shapes) = &mut self.shapes {
+            shapes.clear();
+        }
     }
 
     /// Forgets everything: what it does from here on is what a new drafter would do.
@@ -198,12 +250,23 @@ impl HybridDrafter {
         self.copies.reset();
         self.mtp = Default::default();
         self.room = self.cfg.max_drafts;
+        self.beside = None;
+        if let Some(shapes) = &mut self.shapes {
+            shapes.reset();
+        }
     }
 
     /// Tokens the sequence emitted, in order: the first one, then each step's. If the lookup
     /// drafts for them are known, they are compared, whether or not the step ran them.
     pub fn extend(&mut self, emitted: &[TokenId]) {
         self.copies.extend(emitted);
+        if let Some(shapes) = &mut self.shapes {
+            shapes.learn(emitted);
+        }
+        if let Some(mtp) = self.beside.take() {
+            let right = mtp.tokens[..mtp.drafts].iter().zip(emitted).take_while(|(a, b)| a == b).count();
+            self.observe_mtp(right, right < mtp.drafts.min(emitted.len()));
+        }
     }
 
     /// The chains the sequence offers for the tokens after the last one.
@@ -221,8 +284,7 @@ impl HybridDrafter {
             return 0;
         }
         let cycle = self.cycle(mtp.map(|m| m.most));
-        let at_hand = mtp.map_or(0, |m| m.at_hand.min(MAX_WINDOW_DRAFTS));
-        let otherwise = 1.0 + self.mtp_tokens(at_hand) - cycle.rate * (self.cfg.costs.window_ms[at_hand] + cycle.draft_ms);
+        let otherwise = self.otherwise(mtp.map_or(0, |m| m.at_hand), &cycle);
         match self.best_window(&cycle) {
             Some(best) if best.value > otherwise => {
                 out[..best.drafts].copy_from_slice(&best.chain.tokens[..best.drafts]);
@@ -230,6 +292,56 @@ impl HybridDrafter {
             }
             _ => 0,
         }
+    }
+
+    /// [`propose`](Self::propose) told the MTP drafts at hand. Unless windows are chains of lookup
+    /// drafts ([`HybridConfig::shape`]), this one can start with them.
+    ///
+    /// After a step that ran the window, [`extend`](Self::extend) tells what became of the MTP
+    /// drafts in it too: [`observe_mtp`](Self::observe_mtp) is for windows of MTP drafts alone.
+    pub fn propose_chain(&mut self, mtp: Option<MtpDrafts<'_>>, out: &mut [TokenId]) -> usize {
+        if self.shapes.is_none() {
+            return self.propose(mtp.map(Into::into), out);
+        }
+        let mut window = DraftTree::new(0);
+        let drafts = self.window(mtp, out.len(), false, &mut window);
+        out[..drafts].copy_from_slice(&window.tokens()[1..]);
+        drafts
+    }
+
+    /// [`propose_chain`](Self::propose_chain) for a backend that runs trees: a window of up to
+    /// `room` drafts, laid out in `out` behind the last token. It branches where that pays, under
+    /// [`Shape::Tree`] only. Returns how many drafts it holds, 0 when the step runs without host
+    /// drafts.
+    pub fn propose_tree(&mut self, mtp: Option<MtpDrafts<'_>>, room: usize, out: &mut DraftTree) -> usize {
+        self.window(mtp, room, self.cfg.shape == Shape::Tree, out)
+    }
+
+    fn window(&mut self, mtp: Option<MtpDrafts<'_>>, room: usize, branches: bool, out: &mut DraftTree) -> usize {
+        let index = self.copies.index();
+        let root = index.len().checked_sub(1).and_then(|last| index.token(last)).unwrap_or_default();
+        out.reset(root);
+        self.room = room.min(self.cfg.max_drafts);
+        self.beside = None;
+        if self.room == 0 {
+            return 0;
+        }
+        let cycle = self.cycle(mtp.map(|m| m.most));
+        let otherwise = self.otherwise(mtp.map_or(0, |m| m.tokens.len()), &cycle);
+        let alone = self.best_window(&cycle).filter(|best| best.value > otherwise);
+        let at_hand = self.mtp_chain(mtp.map_or(&[], |m| m.tokens));
+        if let Some((drafts, value)) = self.fill(root, at_hand.as_ref(), branches, &cycle) {
+            if value > alone.map_or(otherwise, |best| best.value) {
+                self.shapes.as_mut().expect("it was filled").build(drafts, out);
+                self.beside = at_hand;
+                return drafts;
+            }
+        }
+        let Some(best) = alone else { return 0 };
+        for i in 0..best.drafts {
+            out.push(i, best.chain.tokens[i], best.chain.given[i] as f32, Sources::LOOKUP).expect("a chain of at most 7 drafts");
+        }
+        best.drafts
     }
 
     /// How many drafts, up to `most`, the MTP drafter should make for the next step: 1 where the
@@ -269,17 +381,55 @@ impl HybridDrafter {
         }
     }
 
+    /// What a step without host drafts is worth: `at_hand` MTP drafts, or one token.
+    fn otherwise(&self, at_hand: usize, cycle: &Cycle) -> f64 {
+        let at_hand = at_hand.min(MAX_WINDOW_DRAFTS);
+        1.0 + self.mtp_tokens(at_hand) - cycle.rate * (self.cfg.costs.window_ms[at_hand] + cycle.draft_ms)
+    }
+
     /// The best prefix of a chain on offer within the room. `None` when nothing is on offer.
     fn best_window(&mut self, cycle: &Cycle) -> Option<Best> {
         let (costs, room) = (self.cfg.costs, self.room);
-        let mut best: Option<Best> = None;
-        for chain in self.copies.offer() {
-            let (drafts, value) = best_prefix(&chain.given[..chain.drafts.min(room)], &costs, cycle);
-            if drafts > 0 && best.is_none_or(|b| value > b.value) {
-                best = Some(Best { chain: *chain, drafts, value });
+        best_of(self.copies.offer(), room, &costs, cycle)
+    }
+
+    /// The MTP drafts as a chain.
+    fn mtp_chain(&self, tokens: &[TokenId]) -> Option<Chain> {
+        let mut chain = Chain { source: Source::Mtp, len: 1, drafts: tokens.len().min(MAX_WINDOW_DRAFTS), ..Chain::NONE };
+        for (i, &token) in tokens.iter().take(chain.drafts).enumerate() {
+            (chain.tokens[i], chain.given[i]) = (token, self.mtp_acceptance(i));
+        }
+        (chain.drafts > 0).then_some(chain)
+    }
+
+    /// Ranks the drafts of all there is to go on with, and returns the best window of them: its
+    /// drafts, and what it is worth. `None` when there is only one chain, or none.
+    fn fill(&mut self, root: TokenId, mtp: Option<&Chain>, branches: bool, cycle: &Cycle) -> Option<(usize, f64)> {
+        let (costs, room) = (self.cfg.costs, self.room);
+        let shapes = self.shapes.as_mut()?;
+        let mut chains = [Chain::NONE; MAX_FILLING];
+        let mut n = 0;
+        for chain in self.copies.offer().iter().chain(mtp) {
+            chains[n] = *chain;
+            n += 1;
+        }
+        // The spine first, the others in their order. What `other` finds is no spine: it is a guess
+        // for the case that the rest is wrong.
+        let spine = best_of(&chains[..n], room, &costs, cycle)?.chain.source;
+        let at = chains[..n].iter().position(|c| c.source == spine)?;
+        chains[..=at].rotate_right(1);
+        if branches {
+            let first = chains.map(|c| c.tokens[0]);
+            if let Some(other) = self.copies.other(&first[..n]) {
+                chains[n] = other;
+                n += 1;
             }
         }
-        best
+        if n < 2 {
+            return None;
+        }
+        shapes.fill(root, &chains[..n], room, branches);
+        Some(shapes.best(|w| cycle.worth(w, &costs)))
     }
 
     /// The tokens a window of `drafts` MTP drafts is expected to emit besides its own one.
@@ -309,18 +459,33 @@ impl HybridDrafter {
     }
 }
 
-/// How many drafts of a chain to run, and what they are worth beside `cycle`: `given[i]` is the
-/// probability that draft `i + 1` holds given the ones before it. `(0, _)` for an empty chain.
-fn best_prefix(given: &[f64], costs: &StepCosts, cycle: &Cycle) -> (usize, f64) {
+/// The best of `chains`, cut where it is worth most, at `room` drafts at the latest.
+fn best_of(chains: &[Chain], room: usize, costs: &StepCosts, cycle: &Cycle) -> Option<Best> {
+    let mut best: Option<Best> = None;
+    for chain in chains {
+        let (drafts, value) = best_prefix(chain, room, costs, cycle);
+        if drafts > 0 && best.is_none_or(|b| value > b.value) {
+            best = Some(Best { chain: *chain, drafts, value });
+        }
+    }
+    best
+}
+
+/// How many drafts of `chain` to run, `room` at most, and what they are worth beside `cycle`.
+/// `(0, _)` for an empty chain.
+fn best_prefix(chain: &Chain, room: usize, costs: &StepCosts, cycle: &Cycle) -> (usize, f64) {
     let mut best = (0, f64::NEG_INFINITY);
-    let (mut path, mut tokens) = (1.0, 1.0);
-    for (i, p) in given.iter().enumerate() {
+    let mut w = Filled { drafts: 0, jumps: 0, tokens: 1.0, runs_on: 0.0 };
+    let mut path = 1.0;
+    for p in &chain.given[..chain.drafts.min(room)] {
         path *= p;
-        tokens += path;
-        let ms = costs.window_ms[i + 1] + cycle.track_ms + (1.0 - path) * cycle.on_demand_ms;
-        let value = tokens - cycle.rate * ms;
+        w.drafts += 1;
+        w.tokens += path;
+        // Behind MTP drafts there is nothing to copy.
+        w.runs_on = if chain.source == Source::Mtp { 0.0 } else { path };
+        let value = cycle.worth(&w, costs);
         if value > best.1 {
-            best = (i + 1, value);
+            best = (w.drafts, value);
         }
     }
     best
@@ -330,6 +495,7 @@ fn best_prefix(given: &[f64], costs: &StepCosts, cycle: &Cycle) -> (usize, f64) 
 mod tests {
     use super::*;
     use crate::acceptance::{Agreement, Kind};
+    use crate::rng::SplitMix64;
     use crate::trace::Mark;
 
     const MTP: Option<MtpBeside> = Some(MtpBeside { at_hand: 2, most: 2 });
@@ -382,7 +548,8 @@ mod tests {
     #[test]
     fn section_7_4_what_a_window_is_worth() {
         let d = drafter();
-        let best = |a: f64, room: usize, cycle: &Cycle| best_prefix(&[a; MAX_WINDOW_DRAFTS][..room], &d.cfg.costs, cycle);
+        let chain = |a: f64| Chain { drafts: MAX_WINDOW_DRAFTS, given: [a; MAX_WINDOW_DRAFTS], ..Chain::NONE };
+        let best = |a: f64, room: usize, cycle: &Cycle| best_prefix(&chain(a), room, &d.cfg.costs, cycle);
         let beside = d.cycle(Some(2));
         // Probability; then drafts and worth in tokens with room for 3 drafts, and for 7.
         let want = [
@@ -556,6 +723,107 @@ mod tests {
         }
         assert_eq!(walk(&mut used, &doc[40..240]), walk(&mut fresh, &doc[40..240]));
         assert_eq!((used.copies().acceptance(), used.mtp, used.room), (fresh.copies().acceptance(), fresh.mtp, fresh.room));
+    }
+
+    /// Text that repeats parts of itself, with changes, over few tokens.
+    fn patchwork(seed: u64, n: usize) -> Vec<TokenId> {
+        let mut rng = SplitMix64(seed);
+        let mut t = vec![0; 1];
+        while t.len() < n {
+            let from = rng.below(t.len() as u64) as usize;
+            for i in from..from + 2 + rng.below(12) as usize {
+                let copied = t.get(i).copied().filter(|_| rng.below(8) > 0);
+                t.push(copied.unwrap_or(rng.below(40) as TokenId));
+            }
+        }
+        t.truncate(n);
+        t
+    }
+
+    #[test]
+    fn without_trees_the_window_is_the_chain() {
+        let (mut chains, mut windows) = (drafter(), drafter());
+        let text = patchwork(3, 3_000);
+        let mut tree = DraftTree::new(0);
+        let mut proposed = 0;
+        for d in [&mut chains, &mut windows] {
+            d.begin(&text[..100]);
+        }
+        for (at, &t) in text.iter().enumerate().skip(100) {
+            let mtp = (at % 3 > 0).then_some([t, 41]);
+            let (at_hand, room) = (at / 3 % 3, at % 8);
+            let mut out = [0; MAX_WINDOW_DRAFTS];
+            let n = chains.propose(mtp.map(|_| MtpBeside { at_hand, most: 2 }), &mut out[..room]);
+            let m = windows.propose_tree(mtp.as_ref().map(|d| MtpDrafts { tokens: &d[..at_hand], most: 2 }), room, &mut tree);
+            assert_eq!((m, tree.is_chain(), tree.tokens()), (n, true, &[&[text[at - 1]], &out[..n]].concat()[..]));
+            proposed += n;
+            for d in [&mut chains, &mut windows] {
+                d.extend(&[t]);
+            }
+        }
+        assert!(proposed > 2_000, "{proposed}");
+        assert_eq!((chains.memory_bytes(), chains.rescues()), (windows.memory_bytes(), None));
+    }
+
+    #[test]
+    fn a_tree_holds_what_the_two_drafters_disagree_on() {
+        let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
+        let cfg = HybridConfig { lookup, shape: Shape::Tree, ..Default::default() };
+        let prompt = [7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 7, 8];
+        let beside = |tokens| Some(MtpDrafts { tokens, most: 2 });
+        let mut t = DraftTree::new(0);
+        let mut d = HybridDrafter::new(cfg).unwrap();
+        d.begin(&prompt);
+        assert_eq!(d.propose_tree(beside(&[30, 31]), 7, &mut t), 0, "a match of two is not worth a row beside MTP drafts");
+        // Where a row costs next to nothing it is.
+        let costs = StepCosts { window_ms: std::array::from_fn(|k| 14.2 + 0.1 * k as f64), jump_ms: 0.0, ..cfg.costs };
+        let mut d = HybridDrafter::new(HybridConfig { costs, ..cfg }).unwrap();
+        d.begin(&prompt);
+        assert_eq!(d.propose_tree(beside(&[30, 31]), 7, &mut t), 7);
+        t.validate().unwrap();
+        let children: Vec<_> = t.children(0).map(|r| (t.token(r), t.sources(r))).collect();
+        assert_eq!(children, [(9, Sources::LOOKUP), (30, Sources::MTP)]);
+        // What became of its drafts is seen from the tokens.
+        let before = d.mtp_acceptance(0);
+        d.extend(&[30, 31, 5]);
+        assert!(d.mtp_acceptance(0) > before);
+        // They agree: one chain, that goes on where the MTP drafts end.
+        d.extend(&[11, 12]);
+        assert_eq!(d.propose_tree(beside(&[13, 14]), 7, &mut t), 7);
+        assert!(t.sources(1) == Sources::LOOKUP | Sources::MTP && t.sources(3) == Sources::LOOKUP, "{t:?}");
+        // Windows of MTP drafts alone are `observe_mtp`'s to tell.
+        d.extend(&[50]);
+        assert_eq!(d.propose_tree(beside(&[60, 61]), 7, &mut t), 0);
+        let before = d.mtp_acceptance(0);
+        d.extend(&[60, 61, 62]);
+        assert_eq!(d.mtp_acceptance(0), before);
+        assert_eq!((d.propose_tree(beside(&[1, 2]), 0, &mut t), t.rows()), (0, 1));
+        assert!(d.memory_bytes() > drafter().memory_bytes());
+    }
+
+    #[test]
+    fn a_reset_drafter_of_trees_is_a_new_one() {
+        let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
+        let new = || HybridDrafter::new(HybridConfig { lookup, shape: Shape::Tree, ..Default::default() }).unwrap();
+        let run = |d: &mut HybridDrafter, seed: u64| {
+            let text = patchwork(seed, 2_000);
+            d.begin(&text[..50]);
+            let (mut t, mut windows, mut at) = (DraftTree::new(0), vec![], 50);
+            while at < text.len() {
+                d.propose_tree(Some(MtpDrafts { tokens: &[text[at], 41], most: 2 }), 7.min(text.len() - at - 1), &mut t);
+                windows.push((t.tokens().to_vec(), t.parents().to_vec()));
+                let step = (1 + at % 3).min(text.len() - at);
+                d.extend(&text[at..at + step]);
+                at += step;
+            }
+            windows
+        };
+        let (mut used, mut fresh) = (new(), new());
+        let first = run(&mut used, 1);
+        assert!(first.iter().filter(|w| w.1.windows(2).any(|p| p[1] != p[0].wrapping_add(1))).count() > 50, "some of them branch");
+        used.reset();
+        assert_eq!(run(&mut used, 2), run(&mut fresh, 2));
+        assert_eq!(used.rescues(), fresh.rescues());
     }
 
     #[test]

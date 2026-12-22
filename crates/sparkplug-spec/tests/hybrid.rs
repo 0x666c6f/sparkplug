@@ -4,7 +4,8 @@
 //! A toy trunk gives every context a fixed distribution; a toy MTP drafter, the same one disturbed,
 //! drafts its most probable tokens. Whatever windows the drafter fills, from either source:
 //!
-//! - under the equality rule (K14's, the engine's) the sequence *is* the K = 0 sequence;
+//! - under the equality rule (K14's, the engine's) the sequence *is* the K = 0 sequence, windows that
+//!   branch included;
 //! - under rejection sampling the joint distribution of the first tokens is the trunk's (χ² and
 //!   total variation), and a draft is accepted as often as under equality, with the trunk's own
 //!   probability of the token — its drafts are functions of the context, not draws;
@@ -13,7 +14,7 @@ use sparkplug_spec::rng::SplitMix64;
 use sparkplug_spec::stats::fit;
 use sparkplug_spec::tree::DraftTree;
 use sparkplug_spec::verify::{DenseRows, DraftDists, Draw, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
-use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig, MtpBeside, TokenId};
+use sparkplug_spec::{HybridConfig, HybridDrafter, LookupConfig, MtpDrafts, Shape, TokenId, MAX_ROWS};
 
 const V: usize = 5;
 /// The trunk depends on the last two tokens and on the position modulo this, so that a greedy
@@ -74,6 +75,9 @@ struct Seen {
     mtp_accepted: u64,
     on_demand: u64,
     deepest: usize,
+    /// Windows with more than one path, and those of which a branch was accepted.
+    branched: u64,
+    rescued: u64,
     /// First lookup drafts, and the sum of the probabilities the trunk gave them.
     first: u64,
     first_accepted: u64,
@@ -91,8 +95,12 @@ struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     fn new(world: &'a World, accept: Accept, with_mtp: bool) -> Self {
+        Decoder::with(world, accept, with_mtp, Shape::Chain)
+    }
+
+    fn with(world: &'a World, accept: Accept, with_mtp: bool, shape: Shape) -> Self {
         let lookup = LookupConfig { capacity: 1 << 11, ..Default::default() };
-        let drafter = HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap();
+        let drafter = HybridDrafter::new(HybridConfig { lookup, shape, ..Default::default() }).unwrap();
         Decoder { world, drafter, verifier: Verifier::new(V), accept, with_mtp, seen: Seen::default() }
     }
 
@@ -108,28 +116,40 @@ impl<'a> Decoder<'a> {
         self.drafter.begin(prompt);
         let mut ctx = prompt.to_vec();
         let mut mtp: Vec<TokenId> = vec![];
+        let mut tree = DraftTree::new(0);
         while ctx.len() < prompt.len() + n {
             let left = prompt.len() + n - ctx.len();
             mtp.truncate(left - 1);
-            let mut out = [0; 7];
-            let beside = self.with_mtp.then_some(MtpBeside { at_hand: mtp.len(), most: 2.min(left.saturating_sub(2)) });
-            let k = self.drafter.propose(beside, &mut out[..7.min(left - 1)]);
-            let drafts = if k > 0 { out[..k].to_vec() } else { std::mem::take(&mut mtp) };
+            let (room, most) = (7.min(left - 1), 2.min(left.saturating_sub(2)));
+            let beside = self.with_mtp.then_some(MtpDrafts { tokens: &mtp, most });
+            let k = if self.drafter.config().shape == Shape::Tree {
+                self.drafter.propose_tree(beside, room, &mut tree)
+            } else {
+                let mut out = [0; 7];
+                let k = self.drafter.propose_chain(beside, &mut out[..room]);
+                tree = DraftTree::chain(ctx[ctx.len() - 1], &out[..k]).unwrap();
+                k
+            };
+            if k == 0 {
+                tree = DraftTree::chain(ctx[ctx.len() - 1], &std::mem::take(&mut mtp)).unwrap();
+            }
             if k > 0 {
                 self.seen.first += 1;
-                self.seen.first_probability += self.probability(&ctx, params, drafts[0]);
+                self.seen.first_probability += self.probability(&ctx, params, tree.token(1));
             }
-            let emitted = self.step(&ctx, &drafts, left, params);
+            let emitted = self.step(&ctx, &tree, left, params);
             let accepted = emitted.len() - 1;
             if k > 0 {
                 self.seen.lookup_windows += 1;
                 self.seen.lookup_accepted += accepted as u64;
                 self.seen.first_accepted += (accepted > 0) as u64;
                 self.seen.deepest = self.seen.deepest.max(accepted);
-            } else if !drafts.is_empty() {
+                self.seen.branched += (tree.jumps() > 0) as u64;
+                self.seen.rescued += (accepted > 0 && tree.token(1) != emitted[0]) as u64;
+            } else if tree.drafts() > 0 {
                 self.seen.mtp_windows += 1;
                 self.seen.mtp_accepted += accepted as u64;
-                self.drafter.observe_mtp(accepted, accepted < drafts.len());
+                self.drafter.observe_mtp(accepted, accepted < tree.drafts());
             }
             self.drafter.extend(&emitted);
             ctx.extend(&emitted);
@@ -143,11 +163,11 @@ impl<'a> Decoder<'a> {
         ctx.split_off(prompt.len())
     }
 
-    /// The tokens a window of `drafts` emits after `ctx`.
-    fn step(&mut self, ctx: &[TokenId], drafts: &[TokenId], left: usize, params: &SamplingParams) -> Vec<TokenId> {
+    /// The tokens a window emits after `ctx`, whose last token is its row 0.
+    fn step(&mut self, ctx: &[TokenId], tree: &DraftTree, left: usize, params: &SamplingParams) -> Vec<TokenId> {
         let mut spelled = ctx.to_vec();
         if self.accept == Accept::Likely {
-            for &d in drafts {
+            for &d in &tree.tokens()[1..] {
                 if self.probability(&spelled, params, d) < 0.4 {
                     break;
                 }
@@ -157,12 +177,15 @@ impl<'a> Decoder<'a> {
             spelled.push(self.verifier.sample_row(row, params, spelled.len() as u64).unwrap());
             return spelled.split_off(ctx.len());
         }
-        let mut data = self.world.trunk[World::at(ctx)].to_vec();
-        for &d in drafts {
-            spelled.push(d);
+        // A row's logits are those of the tokens on its path.
+        let mut data = vec![];
+        for row in 0..tree.rows() {
+            let mut path = [0; MAX_ROWS];
+            let n = tree.path(row, &mut path);
+            spelled.truncate(ctx.len());
+            spelled.extend(path[1..n].iter().map(|&r| tree.token(r as usize)));
             data.extend(self.world.trunk[World::at(&spelled)]);
         }
-        let tree = DraftTree::chain(ctx[ctx.len() - 1], drafts).unwrap();
         let input = VerifyInput {
             params: *params,
             rule: if self.accept == Accept::Equality { Rule::Equality } else { Rule::Residual(&Fixed) },
@@ -171,7 +194,7 @@ impl<'a> Decoder<'a> {
             live: tree.all_rows(),
             state: StepState { position: ctx.len() as u64 - 1, ring_base: 0, ring_entries: 9, checkpoint_grid: 64 },
         };
-        self.verifier.verify(&tree, &DenseRows { data: &data, vocab: V }, &input).unwrap().emitted().to_vec()
+        self.verifier.verify(tree, &DenseRows { data: &data, vocab: V }, &input).unwrap().emitted().to_vec()
     }
 }
 
@@ -197,22 +220,26 @@ fn its_windows_emit_the_k0_sequence() {
             for draw in [Draw::InverseCdf, Draw::GumbelMax] {
                 let params = SamplingParams { temperature, top_k, top_p, min_p, seed, draw };
                 let want = plain(&world, &PROMPT, 400, &params);
-                for with_mtp in [false, true] {
-                    let mut d = Decoder::new(&world, Accept::Equality, with_mtp);
+                for (with_mtp, shape) in [(false, Shape::Chain), (true, Shape::Chain), (true, Shape::Joined), (false, Shape::Tree), (true, Shape::Tree)] {
+                    let mut d = Decoder::with(&world, Accept::Equality, with_mtp, shape);
                     // A second request on the same drafter: what it learned moves windows, not tokens.
                     for _ in 0..2 {
-                        assert_eq!(d.decode(&PROMPT, 400, &params), want, "seed {seed}, {params:?}, MTP {with_mtp}");
+                        assert_eq!(d.decode(&PROMPT, 400, &params), want, "seed {seed}, {params:?}, MTP {with_mtp}, {shape:?}");
                     }
-                    assert!(d.seen.lookup_windows > 0, "seed {seed}, {params:?}, MTP {with_mtp}: {:?}", d.seen);
+                    assert!(d.seen.lookup_windows > 0, "seed {seed}, {params:?}, MTP {with_mtp}, {shape:?}: {:?}", d.seen);
+                    assert!(shape == Shape::Tree || d.seen.branched == 0, "{shape:?}: {:?}", d.seen);
                     total.lookup_accepted += d.seen.lookup_accepted;
                     total.mtp_accepted += d.seen.mtp_accepted;
                     total.on_demand += d.seen.on_demand;
                     total.deepest = total.deepest.max(d.seen.deepest);
+                    total.branched += d.seen.branched;
+                    total.rescued += d.seen.rescued;
                 }
             }
         }
     }
     assert!(total.lookup_accepted > 5_000 && total.mtp_accepted > 5_000 && total.on_demand > 500 && total.deepest == 7, "{total:?}");
+    assert!(total.branched > 5_000 && total.rescued > 1_000, "{total:?}");
 }
 
 /// The joint distribution of the first three tokens after the prompt: cell `x₀ + 5·x₁ + 25·x₂`.

@@ -16,13 +16,15 @@
 //!
 //! [`replay_hybrid`] does the same for [`HybridDrafter`]. What the MTP drafter would have drafted
 //! needs the model: [`SimulatedMtp`] stands in for it, and what depends on it is `[ESTIMATE]` too.
-//! [`replay_mtp`] is the MTP drafter alone, to compare with.
+//! [`replay_mtp`] is the MTP drafter alone, to compare with, and [`replay_trees`] the same drafter
+//! with windows that may branch.
 pub use crate::drafter::DraftPolicy;
 use crate::drafter::{LookupDrafter, MIN_MATCH};
-use crate::hybrid::{HybridDrafter, MtpBeside, StepCosts, MAX_WINDOW_DRAFTS};
+use crate::hybrid::{HybridDrafter, MtpBeside, MtpDrafts, StepCosts, MAX_WINDOW_DRAFTS};
 use crate::lookup::{LookupConfig, LookupIndex, LEN_BUCKETS};
 use crate::projection::{Drafter, Head, Link, StepModel, Window};
 use crate::rng::{uniform_at, SplitMix64};
+use crate::tree::DraftTree;
 use crate::{Position, SpecError, TokenId, MAX_ROWS};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -273,6 +275,17 @@ impl SimulatedMtp {
         let held = |(i, a): (u64, &f32)| uniform_at(self.seed, 2 * position + i) < *a;
         (0..).zip(&self.acceptance).take(drafts).take_while(|&d| held(d)).count()
     }
+
+    /// The drafts themselves for the tokens `ahead`, the first of which is at `position`: as many as
+    /// `out` holds. One that is wrong is [`WRONG_TOKEN`](Self::WRONG_TOKEN).
+    pub fn drafts(&self, position: Position, ahead: &[TokenId], out: &mut [TokenId]) {
+        let right = self.right(position, out.len());
+        out.fill(Self::WRONG_TOKEN);
+        out[..right].copy_from_slice(&ahead[..right]);
+    }
+
+    /// No token of any vocabulary: a wrong draft of this drafter is never the lookup drafter's too.
+    pub const WRONG_TOKEN: TokenId = TokenId::MAX;
 }
 
 /// Steps whose window held drafts of one drafter.
@@ -350,6 +363,75 @@ pub fn replay_hybrid(
     mtp: Option<SimulatedMtp>,
     into: &mut HybridReport,
 ) -> Result<(), SpecError> {
+    let window_ms = drafter.config().costs.window_ms;
+    let mut drafts = [0 as TokenId; MAX_WINDOW_DRAFTS];
+    replay_steps(drafter, tokens, prompt_tokens, mtp, into, |d, beside, room, at| {
+        let n = d.propose(beside, &mut drafts[..room]);
+        let accepted = drafts[..n].iter().zip(&tokens[at..]).take_while(|(d, t)| d == t).count();
+        HostWindow { drafts: n, accepted, ms: window_ms[n] }
+    })
+}
+
+/// What [`replay_trees`] counted.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TreeReport {
+    /// As for chains; `lookup` are the windows of host drafts, whatever else is in them.
+    pub steps: HybridReport,
+    /// Windows with more than one path, and the rows in them whose parent is not the row before.
+    pub branched: u64,
+    pub jumps: u64,
+    /// Windows of which another path than the first one was accepted.
+    pub rescued: u64,
+}
+
+/// [`replay_hybrid`] with windows that may branch ([`HybridDrafter::propose_tree`]), on a backend
+/// that runs them. Of the drafter's [`Shape`](crate::shape::Shape), chains count as they do there.
+pub fn replay_trees(
+    drafter: &mut HybridDrafter,
+    tokens: &[TokenId],
+    prompt_tokens: usize,
+    mtp: Option<SimulatedMtp>,
+    into: &mut TreeReport,
+) -> Result<(), SpecError> {
+    let costs = drafter.config().costs;
+    let mut tree = DraftTree::new(0);
+    let TreeReport { steps, branched, jumps, rescued } = into;
+    replay_steps(drafter, tokens, prompt_tokens, mtp, steps, |d, beside, room, at| {
+        let mut ids = [0 as TokenId; MAX_WINDOW_DRAFTS];
+        let at_hand = &mut ids[..beside.map_or(0, |b| b.at_hand)];
+        if let Some(m) = mtp {
+            m.drafts(at as Position, &tokens[at..], at_hand);
+        }
+        let n = d.propose_tree(beside.map(|b| MtpDrafts { tokens: at_hand, most: b.most }), room, &mut tree);
+        let (mut row, mut accepted) = (0, 0);
+        while let Some(next) = tree.child_with_token(row, tokens[at + accepted]) {
+            (row, accepted) = (next, accepted + 1);
+        }
+        *branched += u64::from(tree.jumps() > 0);
+        *jumps += tree.jumps() as u64;
+        *rescued += u64::from(row != accepted);
+        HostWindow { drafts: n, accepted, ms: costs.window_ms[n] + tree.jumps() as f64 * costs.jump_ms }
+    })
+}
+
+/// A window of host drafts that ran; none when it holds none.
+struct HostWindow {
+    drafts: usize,
+    accepted: usize,
+    /// Without the MTP block.
+    ms: f64,
+}
+
+/// The steps of a request. `host(drafter, MTP drafter beside the step, room, position of the next
+/// token)` proposes and verifies the step's window of host drafts.
+fn replay_steps(
+    drafter: &mut HybridDrafter,
+    tokens: &[TokenId],
+    prompt_tokens: usize,
+    mtp: Option<SimulatedMtp>,
+    into: &mut HybridReport,
+    mut host: impl FnMut(&mut HybridDrafter, Option<MtpBeside>, usize, usize) -> HostWindow,
+) -> Result<(), SpecError> {
     if prompt_tokens == 0 || prompt_tokens > tokens.len() {
         return Err(SpecError::Config("the prompt is 1 token to the whole sequence"));
     }
@@ -359,7 +441,6 @@ pub fn replay_hybrid(
     let cfg = *drafter.config();
     // The most drafts the MTP drafter may make for a window that is to emit at most `left` tokens.
     let most = |left: usize| if mtp.is_some() { left.saturating_sub(1).min(SimulatedMtp::LIVE.acceptance.len()) } else { 0 };
-    let mut drafts = [0 as TokenId; MAX_WINDOW_DRAFTS];
     // The prefill's program drafts as a step's does, for the window behind the token it emits.
     let mut at_hand = drafter.mtp_drafts(most(tokens.len() - prompt_tokens - 1));
     drafter.extend(&tokens[prompt_tokens..=prompt_tokens]);
@@ -367,13 +448,13 @@ pub fn replay_hybrid(
     while at < tokens.len() {
         let left = tokens.len() - at;
         let (k, next) = (at_hand.min(left - 1), most(left - 1));
-        let n = drafter.propose(mtp.map(|_| MtpBeside { at_hand: k, most: next }), &mut drafts[..cfg.max_drafts.min(left - 1)]);
+        let window = host(drafter, mtp.map(|_| MtpBeside { at_hand: k, most: next }), cfg.max_drafts.min(left - 1), at);
         let accepted;
-        if n > 0 {
-            accepted = drafts[..n].iter().zip(&tokens[at..]).take_while(|(d, t)| d == t).count();
-            into.lookup.add(n, accepted);
-            into.depths[n] += 1;
-            into.ms += cfg.costs.window_ms[n] + if mtp.is_some() { cfg.costs.track_ms } else { 0.0 };
+        if window.drafts > 0 {
+            accepted = window.accepted;
+            into.lookup.add(window.drafts, accepted);
+            into.depths[window.drafts] += 1;
+            into.ms += window.ms + if mtp.is_some() { cfg.costs.track_ms } else { 0.0 };
             drafter.extend(&tokens[at..=at + accepted]);
             at_hand = drafter.mtp_on_demand(most(left - accepted - 1));
             if at_hand > 0 {
@@ -560,6 +641,7 @@ mod tests {
     use super::*;
     use crate::drafter::economic_prefix;
     use crate::hybrid::HybridConfig;
+    use crate::shape::Shape;
 
     fn run(seq: &synth::Sequence, policy: DraftPolicy) -> ReplayReport {
         replay(&seq.0, &ReplayConfig { policy, ..ReplayConfig::new(seq.1) }).unwrap()
@@ -725,6 +807,39 @@ mod tests {
             let rep = hybrid(&seq, 7, Some(SimulatedMtp::LIVE));
             assert!(rep.tok_s() > gain * before, "{} tok/s against {before}", rep.tok_s());
             assert!(rep.lookup.drafted as f64 > deep * rep.lookup.steps as f64, "{:?}", rep.depths);
+        }
+    }
+
+    #[test]
+    fn trees_are_accounted_for_like_chains() {
+        let replay = |seq: &synth::Sequence, shape, mtp| {
+            let mut d = HybridDrafter::new(HybridConfig { shape, ..Default::default() }).unwrap();
+            let mut r = TreeReport::default();
+            d.begin(&seq.0[..seq.1]);
+            replay_trees(&mut d, &seq.0, seq.1, mtp, &mut r).unwrap();
+            r
+        };
+        for seq in [synth::records(2, 60, 8), synth::code(3, 600), synth::quoting(1, 2_000, 40, 48, 0.05)] {
+            for mtp in [None, Some(SimulatedMtp::LIVE)] {
+                let chains = replay(&seq, Shape::Chain, mtp);
+                assert_eq!(chains, TreeReport { steps: hybrid(&seq, MAX_WINDOW_DRAFTS, mtp), ..Default::default() }, "chains are the other replay's");
+                let joined = replay(&seq, Shape::Joined, mtp);
+                assert_eq!((joined.steps.emitted(), joined.branched), (chains.steps.emitted(), 0));
+                assert!(mtp.is_none() || joined != chains, "the simulated drafter's drafts are in some of its windows");
+                let trees = replay(&seq, Shape::Tree, mtp);
+                assert_eq!(trees.steps.emitted(), chains.steps.emitted());
+                assert!(trees.jumps >= trees.branched && trees.branched >= trees.rescued && trees.steps.lookup.steps >= trees.branched, "{trees:?}");
+                assert!(trees.rescued > 0, "{trees:?}");
+            }
+        }
+        // The simulated drafter's drafts by their tokens.
+        let ahead = [5, 6, 7];
+        for position in 0..200 {
+            let mut ids = [0; 2];
+            SimulatedMtp::LIVE.drafts(position, &ahead, &mut ids);
+            let right = ids.iter().zip(&ahead).take_while(|(a, b)| a == b).count();
+            assert_eq!(right, SimulatedMtp::LIVE.right(position, 2));
+            assert!(ids[right..].iter().all(|&t| t == SimulatedMtp::WRONG_TOKEN));
         }
     }
 

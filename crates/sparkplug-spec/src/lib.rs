@@ -48,6 +48,7 @@ pub mod offer;
 pub mod projection;
 pub mod replay;
 pub mod rng;
+pub mod shape;
 pub mod stats;
 pub mod trace;
 pub mod tree;
@@ -58,8 +59,9 @@ mod frontier;
 pub use automaton::SuffixAutomaton;
 pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 pub use drafter::{DraftPolicy, LookupDrafter};
-pub use hybrid::{HybridConfig, HybridDrafter, MtpBeside, StepCosts};
+pub use hybrid::{HybridConfig, HybridDrafter, MtpBeside, MtpDrafts, StepCosts};
 pub use lookup::{LookupConfig, LookupIndex, LookupMatch};
+pub use shape::Shape;
 pub use tree::{DraftTree, NodeId, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
 pub use verify::{Draw, Outcome, Rollback, Row, Rule, SamplingParams, StepState, TargetRows, Verifier, VerifyInput};
 

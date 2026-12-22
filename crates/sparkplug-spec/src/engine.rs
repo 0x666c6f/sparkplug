@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sparkplug_core::engine::{HostDrafter, HostDrafterFactory, MtpWindow};
 
 use crate::drafter::LookupDrafter;
-use crate::hybrid::{HybridDrafter, MtpBeside, MAX_WINDOW_DRAFTS};
+use crate::hybrid::{HybridDrafter, MtpDrafts, MAX_WINDOW_DRAFTS};
 use crate::TokenId;
 
 // The hybrid drafter's deepest window is the engine's.
@@ -44,11 +44,11 @@ impl HostDrafter for HybridDrafter {
     }
 
     fn propose_beside(&mut self, mtp: Option<MtpWindow<'_>>, out: &mut [TokenId]) -> usize {
-        HybridDrafter::propose(self, mtp.map(|m| MtpBeside { at_hand: m.drafts.len(), most: m.most as usize }), out)
+        HybridDrafter::propose_chain(self, mtp.map(|m| MtpDrafts { tokens: m.drafts, most: m.most as usize }), out)
     }
 
     /// Nothing: [`HybridDrafter::extend`] compares the drafts with the tokens emitted, those of
-    /// steps that did not run them included.
+    /// steps that did not run them included, and the MTP drafts of a window that held some.
     fn observe(&mut self, _drafted: usize, _accepted: usize, _refused: bool) {}
 
     fn mtp_drafts(&mut self, most: u8) -> u8 {
