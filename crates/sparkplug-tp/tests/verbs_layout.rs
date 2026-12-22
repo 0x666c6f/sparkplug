@@ -1,6 +1,7 @@
 //! The `#[repr(C)]` mirrors of `sparkplug_tp::verbs::ffi` against the `<infiniband/verbs.h>` of
-//! this machine: every size and offset that `ffi::layout()` computes becomes one
-//! `_Static_assert`, and the C compiler checks them all (`cc -fsyntax-only`). A mirror that drifts
+//! this machine: every size and offset that `ffi::layout()` computes, and every constant that
+//! `ffi::constants()` lists, becomes one `_Static_assert`, and the C compiler checks them all
+//! (`cc -fsyntax-only`). A mirror that drifts
 //! from the header fails here with the C type and the member named, before any pointer crosses
 //! the FFI boundary.
 //!
@@ -10,7 +11,7 @@
 //! to make a missing compiler or header a failure instead.
 #![cfg(feature = "rdma")]
 
-use sparkplug_tp::verbs::ffi::layout;
+use sparkplug_tp::verbs::ffi::{constants, layout};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -57,6 +58,10 @@ fn skip(why: &str) {
 fn assertions() -> (String, usize) {
     let mut c = String::from("#include <stddef.h>\n#include <infiniband/verbs.h>\n\n");
     let mut count = 0;
+    for (name, value) in constants() {
+        writeln!(c, "_Static_assert({name} == {value}, \"{name} is {value} in the Rust mirror\");").unwrap();
+        count += 1;
+    }
     for l in layout() {
         writeln!(c, "_Static_assert(sizeof({0}) == {1}, \"sizeof({0}) is {1} in the Rust mirror\");", l.c_type, l.size).unwrap();
         count += 1;
@@ -82,7 +87,7 @@ fn every_mirror_has_the_size_and_offsets_of_the_installed_header() {
     let checks = Scratch::new("layout.c", &source);
     let out = syntax_check(&checks).expect("the compiler ran a moment ago");
     assert!(out.status.success(), "the Rust mirrors differ from <infiniband/verbs.h>:\n{}", String::from_utf8_lossy(&out.stderr));
-    eprintln!("verbs_layout: {count} sizes and offsets agree with <infiniband/verbs.h>");
+    eprintln!("verbs_layout: {count} sizes, offsets and constants agree with <infiniband/verbs.h>");
 }
 
 /// The check is only worth something if a wrong number fails it.
