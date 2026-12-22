@@ -18,6 +18,17 @@ pub struct EngineStats {
     pub prefill_passes: u64,
     pub steps: u64,
     pub host_sampler_steps: u64,
+    /// Steps with drafts of a [`HostDrafter`](super::HostDrafter), the drafts that ran and the ones kept.
+    pub host_draft_steps: u64,
+    pub host_drafted: u64,
+    pub host_accepted: u64,
+    /// The same of the tokens a [`Constraint`](super::Constraint) was certain of. They are counted by
+    /// themselves: nearly all are kept, which says nothing of the drafters.
+    pub forced_drafted: u64,
+    pub forced_accepted: u64,
+    /// Programs that made MTP drafts behind a step of host drafts
+    /// ([`HostDrafter::mtp_on_demand`](super::HostDrafter::mtp_on_demand)).
+    pub mtp_on_demand: u64,
     /// Step programs captured as graphs (one per shape that ran), and step programs run as the
     /// replay of one; the others ran launch by launch. `graph_capture_us` is the time the captures
     /// took, failed ones included: what the first step of each shape paid on top of its launches.

@@ -7,10 +7,10 @@ use std::time::Instant;
 
 use smallvec::SmallVec;
 
-use super::k::{Acceptance, Average};
 use super::prefill::{pass_rows, Reading};
 use super::prefix::{meeting_point, Offer, WORTH_WAITING};
 use super::step::{Active, Phase, Runner, Stop, Trace};
+use super::window::Drafting;
 use super::*;
 use crate::arch::PrefillRows;
 use crate::backend::{SpkSlotView, SpkStepCtl};
@@ -82,12 +82,15 @@ impl Runner {
         ctl.stop_ids[..stops.len()].copy_from_slice(&stops);
         let k_requested = q.req.k.unwrap_or(self.cfg.default_k);
         let fixed_k = q.req.k.is_some() || self.costs.is_none();
+        let mtp_k = k_requested.min(self.k_max);
+        // The host writes as many drafts as the engine allows, and the K of a request that names one: at
+        // K = 0 it writes none.
+        let host_k = self.host_k_max.min(q.req.k.unwrap_or(u8::MAX));
         let a = Active {
             sampler,
             screened: in_graph && self.screen,
-            speculates: k_requested.min(self.k_max) > 0,
-            drafts: 0,
-            mtp: Acceptance::of(Average::MTP),
+            speculates: mtp_k > 0,
+            drafting: Drafting::new(mtp_k, host_k, None),
             stepped: 0,
             lease: None,
             slot: 0,

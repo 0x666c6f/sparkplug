@@ -8,6 +8,8 @@
 //! model.
 mod admit;
 pub mod batch;
+mod constraint;
+mod draft;
 mod fifo;
 mod host;
 pub mod k;
@@ -16,6 +18,7 @@ mod prefill;
 mod prefix;
 pub mod request;
 mod step;
+mod window;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -23,6 +26,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use batch::{drafts_for_batch, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use constraint::Constraint;
+pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow, EXACT_WINDOW_ROWS};
 pub use k::{KPolicy, StepCosts};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
@@ -125,6 +130,8 @@ pub struct EngineConfig {
     /// K) drafts for each; a larger one makes one (`--mtp-full-batch`, 0 ..= 8). The tokens are the same
     /// either way.
     pub full_k_batch: u32,
+    /// Windows of drafts the host writes.
+    pub host_drafts: HostDraftConfig,
     /// Requests that may wait while every slot is in use; `submit` refuses the next.
     pub queue_capacity: usize,
     /// Rows per prefill pass, 1 ..= 8,192.
@@ -159,6 +166,7 @@ impl Default for EngineConfig {
             step_batch: MAX_STEP_BATCH,
             k_policy: KPolicy::default(),
             full_k_batch: SPK_FULL_K_ENTRIES,
+            host_drafts: HostDraftConfig::default(),
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
@@ -193,6 +201,9 @@ pub struct ModelInfo {
     /// The largest K a step runs with: the architecture's, or 0 when the artifact has no drafter
     /// or the backend's kernels do not run its program.
     pub max_k: u8,
+    /// The most drafts of a window the host writes, a host drafter's or forced ones: 0 on a backend whose
+    /// kernels cannot verify drafts.
+    pub max_host_k: u8,
 }
 
 impl ModelInfo {
@@ -321,6 +332,13 @@ impl Engine {
     /// Wires the engine from its adapters and starts the engine thread. Returns once the
     /// architecture is bound and the engine is `Ready`, or with the start-up error.
     pub fn open(cfg: EngineConfig, parts: EngineParts) -> Result<Engine, EngineError> {
+        Self::open_with_drafter(cfg, parts, None)
+    }
+
+    /// [`Engine::open`] with a host drafter: `drafter` builds one [`HostDrafter`] for every request that
+    /// can be active, at start-up, and the engine lends one to each it admits. Its drafts fill windows of
+    /// up to [`ModelInfo::max_host_k`] drafts, as many as pay; the tokens emitted are those of K = 0.
+    pub fn open_with_drafter(cfg: EngineConfig, parts: EngineParts, drafter: Option<HostDrafterFactory>) -> Result<Engine, EngineError> {
         if cfg.max_context < 64 || cfg.max_context > 524_288 || cfg.max_context % 64 != 0 {
             return Err(EngineError::Config("max_context must be a multiple of 64 in [64, 524288]".into()));
         }
@@ -337,10 +355,12 @@ impl Engine {
         if let KPolicy::Priced(costs) = cfg.k_policy {
             costs.validate().map_err(EngineError::Config)?;
         }
+        cfg.host_drafts.validate().map_err(EngineError::Config)?;
         if parts.weights.arch_id() != parts.arch.id() {
             return Err(EngineError::Config(format!("artifact is for {}, architecture is {}", parts.weights.arch_id().name(), parts.arch.id().name())));
         }
         let spec = parts.arch.spec().clone();
+        let (max_k, max_host_k) = draft::window_ks(parts.arch.as_ref(), parts.backend.as_ref(), cfg.host_drafts.max_k);
         let info = ModelInfo {
             name: spec.name.to_string(),
             arch: parts.arch.id(),
@@ -350,7 +370,8 @@ impl Engine {
             bos: spec.bos,
             eos: spec.eos,
             backend: parts.backend.caps().name.clone(),
-            max_k: if parts.backend.caps().mtp_drafter { spec.max_k } else { 0 },
+            max_k,
+            max_host_k,
         };
         let slots = cfg.max_concurrency.min(parts.pool.stats().slots).max(1) as usize;
         let shared = Arc::new(Shared::new(slots, cfg.queue_capacity, Telemetry::new(cfg.telemetry)));
@@ -359,7 +380,7 @@ impl Engine {
         let c = cfg.clone();
         let thread = std::thread::Builder::new()
             .name("sparkplug-engine".into())
-            .spawn(move || step::engine_thread(c, parts, sh, ready_tx))
+            .spawn(move || step::engine_thread(c, parts, drafter, sh, ready_tx))
             .map_err(|e| EngineError::Config(format!("cannot spawn the engine thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Engine { shared, info, cfg, thread: Mutex::new(Some(thread)) }),

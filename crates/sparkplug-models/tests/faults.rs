@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use sparkplug_core::backend::KernelCall;
-use sparkplug_core::engine::{DoneReason, Event, Generation, RequestState};
+use sparkplug_core::engine::{DoneReason, Event, Generation, HostDrafter, RequestState};
+use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{EngineError, Health, Rejected, StatePool};
 
@@ -84,6 +85,29 @@ fn a_panic_on_the_engine_thread_fails_every_request_and_the_engine() {
         assert_eq!(r.engine.stats().admitted, 2);
         assert_failed_for_good(&r, 3);
     }
+}
+
+/// Panics over the first prompt it is given.
+struct BrokenDrafter;
+
+impl HostDrafter for BrokenDrafter {
+    fn begin(&mut self, _prompt: &[TokenId]) {
+        panic!("injected");
+    }
+    fn extend(&mut self, _emitted: &[TokenId]) {}
+    fn propose(&mut self, _out: &mut [TokenId]) -> usize {
+        0
+    }
+    fn observe(&mut self, _drafted: usize, _accepted: usize, _refused: bool) {}
+}
+
+/// Nor is the request that was being admitted, neither queued any more nor running yet.
+#[test]
+fn a_panic_while_a_request_is_admitted_fails_that_request_too() {
+    let r = rig_with(RigOptions { host: Some(Arc::new(|| Box::new(BrokenDrafter) as Box<dyn HostDrafter>)), ..Default::default() });
+    let ev = events_of(r.engine.submit(fixed(&long_prompt(&r, 20), 4)).unwrap());
+    assert!(ended_by_the_panic(&ev), "{ev:?}");
+    assert_failed_for_good(&r, 1);
 }
 
 /// The engine's own state may be what broke: here every later call into the state pool panics too,

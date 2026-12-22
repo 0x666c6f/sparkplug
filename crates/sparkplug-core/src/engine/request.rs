@@ -23,6 +23,9 @@ pub struct GenerateRequest {
     /// (`EngineConfig::full_k_batch`). `None` leaves it to the engine (`EngineConfig::k_policy`), up to
     /// `EngineConfig::default_k`. A backend whose kernels do not run the drafter's program runs every
     /// request at K = 0.
+    ///
+    /// It bounds the drafts the host writes as well (`EngineConfig::host_drafts`): at 0 there are none of
+    /// any kind. For `None` their windows are as long as they can be, or as pays.
     pub k: Option<u8>,
     /// Top-N logprobs per emitted token; forces the host sampler.
     pub logprobs: Option<u8>,

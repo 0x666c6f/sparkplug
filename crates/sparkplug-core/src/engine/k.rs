@@ -12,6 +12,7 @@
 //!
 //! K decides how many tokens a step emits and never which: verification keeps a draft only where it is
 //! the token sampled for its position.
+use super::batch::drafts_for_batch;
 use crate::ids::TokenId;
 
 /// Drafts of the longest window: `SpkStepCtl::window_ids` holds eight tokens.
@@ -19,6 +20,27 @@ pub const MAX_DRAFTS: usize = 7;
 
 /// How likely the first draft of a window is right, the first two are, and so on.
 pub type Chances = [f32; MAX_DRAFTS];
+
+/// Drafts a slot has a use for.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Drafts {
+    pub most: u8,
+    pub chances: Chances,
+    /// The request has a K of its own, and these are what goes with it: it has them whatever they cost.
+    pub fixed: bool,
+}
+
+impl Drafts {
+    /// How many of the `k`-th drafts of `slots` are expected to be right: a slot that has fewer adds
+    /// nothing to that and a row to the program.
+    fn right(slots: &[Drafts], k: usize) -> f64 {
+        slots.iter().filter(|d| d.most as usize >= k).map(|d| d.chances[k - 1] as f64).sum()
+    }
+
+    fn most(slots: &[Drafts], of: impl Fn(&Drafts) -> bool) -> usize {
+        slots.iter().filter(|d| of(d)).map(|d| d.most).max().unwrap_or(0) as usize
+    }
+}
 
 /// Who picks the K of a request that does not name one ([`GenerateRequest::k`]).
 ///
@@ -115,6 +137,8 @@ pub struct KRule {
     pub full: usize,
     /// Where the engine picks it: what a row has to be worth.
     pub costs: StepCosts,
+    /// The most rows of a program, those of all its slots together.
+    pub rows: usize,
     /// Step programs run so far.
     pub programs: u64,
 }
@@ -129,6 +153,33 @@ impl KRule {
     /// Whether the `i`-th program of the round makes that draft.
     pub(super) fn probes(&self, i: usize) -> bool {
         (self.programs + i as u64 + 1) % Self::PROBE_EVERY == 0
+    }
+
+    /// How many drafts the drafter makes for every slot of a program, and how many tokens per ms the
+    /// slots are then expected to emit. `next`: what each has a use for in its next window. `probe`: one
+    /// draft more than pays.
+    pub(super) fn make(&self, next: &[Drafts], probe: bool) -> (u8, f64) {
+        let n = next.len();
+        let own = drafts_for_batch(Drafts::most(next, |d| d.fixed) as u8, n, self.full) as usize;
+        let most = Drafts::most(next, |_| true);
+        let (best, rate) = self.costs.cycle(n, most, |k| Drafts::right(next, k));
+        let picked = if next.iter().all(|d| d.fixed) { 0 } else { (best + probe as usize).min(most) };
+        (own.max(picked).min(self.deepest(n)) as u8, rate)
+    }
+
+    /// How many drafts the windows of a program verify, at `rate` tokens per ms. `at_hand`: what each
+    /// slot has.
+    pub(super) fn verify(&self, at_hand: &[Drafts], rate: f64) -> u8 {
+        let n = at_hand.len();
+        let own = Drafts::most(at_hand, |d| d.fixed);
+        let picked =
+            if at_hand.iter().all(|d| d.fixed) { 0 } else { self.costs.depth(n, Drafts::most(at_hand, |_| true), rate, |k| Drafts::right(at_hand, k)) };
+        own.max(picked).min(self.deepest(n)) as u8
+    }
+
+    /// The most drafts of a window in a program over `slots` slots.
+    fn deepest(&self, slots: usize) -> usize {
+        (self.rows / slots.max(1)).saturating_sub(1).min(MAX_DRAFTS)
     }
 }
 
@@ -145,6 +196,13 @@ impl Average {
     /// behind them `[PUBLISHED]` — 0.54 on the prompts of ADR-003, and 0.64 on the c1 prompt of the
     /// decode suite.
     pub const MTP: Average = Average { first: 0.69, later: 0.62 };
+    /// A host drafter that copies from the text and does not say how sure it is: the mean of the 17 kinds
+    /// of text in docs/V2_LOOKUP_ACCEPTANCE.md §3.2 `[MEASURED-CPU-REPLAY]`, which are far apart (0.22 to
+    /// 0.97 for the first draft).
+    pub const COPY: Average = Average { first: 0.61, later: 0.73 };
+    /// Text a constraint is certain of: right as far as the model cuts it into the same tokens
+    /// `[ASSUMPTION]`.
+    pub const FORCED: Average = Average { first: 0.9, later: 0.9 };
 }
 
 /// How often the drafts for a request are right, by their place in the window, as far as the ones
@@ -343,7 +401,7 @@ mod tests {
         for programs in 1..=16usize {
             let mut probed = vec![0; programs];
             for round in 0..17 {
-                let rule = KRule { full: 3, costs: COSTS, programs: (round * programs) as u64 };
+                let rule = KRule { full: 3, costs: COSTS, rows: 24, programs: (round * programs) as u64 };
                 (0..programs).filter(|&i| rule.probes(i)).for_each(|i| probed[i] += 1);
             }
             assert_eq!(probed, vec![1; programs], "rounds of {programs}");

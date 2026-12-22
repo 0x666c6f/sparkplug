@@ -195,12 +195,7 @@ fn together(r: &Rig, requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
 /// Like [`together`], but the first request's prefill waits until all are queued: they decode
 /// side by side from the first ticks on. `r` pauses at `prefill_start` while `on` is set.
 fn side_by_side(r: &Rig, on: &AtomicBool, requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
-    let first = r.engine.submit(requests[0].clone()).unwrap();
-    r.gate.wait_paused();
-    let rest: Vec<_> = requests[1..].iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
-    on.store(false, Ordering::SeqCst);
-    r.gate.release();
-    std::iter::once(first).chain(rest).map(|g| emitted_tokens(&g.collect_blocking())).collect()
+    start_together(r, on, requests).into_iter().map(|g| emitted_tokens(&g.collect_blocking())).collect()
 }
 
 /// B-7: slots that share a step program emit what each emits alone — greedy and sampled, drawn

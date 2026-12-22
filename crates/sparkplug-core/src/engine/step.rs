@@ -14,11 +14,11 @@
 //! writes nothing between steps. What a program computes for a slot does not depend on the
 //! others: a request emits what it emits alone.
 //!
-//! A step is a window of `1 + K` rows (ARCHITECTURE.md §9.3): the request's last token and the K
-//! drafts the previous step left. Verification keeps the leading rows whose draft was the token
-//! sampled for it; the commit is what follows from that — the tokens fed to the kept rows join
-//! the slot's history, `context_len` and `ring_base` move past them — and rollback is that the
-//! other rows' KV rows and ring entries are beyond both. K is the request's, or what pays in the
+//! A step is a window of `1 + K` rows (ARCHITECTURE.md §9.3): the request's last token and K drafts,
+//! which the previous step left or the host wrote (`window`). Verification keeps the leading rows whose
+//! draft was the token sampled for it; the commit is what follows from that — the tokens fed to the
+//! kept rows join the slot's history, `context_len` and `ring_base` move past them — and rollback is that
+//! the other rows' KV rows and ring entries are beyond both. K is the request's, or what pays in the
 //! program (`k`), bounded by the drafts at hand, by the tokens left to generate and by the room left in
 //! the slot.
 use std::collections::HashMap;
@@ -32,10 +32,12 @@ use smallvec::SmallVec;
 
 use super::admit::Wait;
 use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry};
+use super::draft::window_ks;
 use super::fifo::{Next, Queued};
 use super::host::{numeric_fault, HostHead};
-use super::k::{Acceptance, KRule};
+use super::k::{Drafts, KRule};
 use super::prefill::Turns;
+use super::window::Drafting;
 use super::*;
 use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, ProgramOutputs, ScratchMap, StepPart, StepShape};
 use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
@@ -81,9 +83,14 @@ pub(super) struct Runner {
     pub(super) residents: Vec<Option<RequestId>>,
     /// `DeviceCaps::in_graph_stochastic` of the backend.
     pub(super) stochastic_in_graph: bool,
-    /// The largest K a step runs with: the architecture's, or 0 on a backend whose kernels do
-    /// not run the drafter's program (`DeviceCaps::mtp_drafter`).
+    /// The largest K of a step, with drafts of the MTP drafter's and with the host's ([`window_ks`]).
     pub(super) k_max: u8,
+    pub(super) host_k_max: u8,
+    /// The most rows of a step program: windows of the architecture's K for all entries, which is what
+    /// the kernels are made for, or one of the host's.
+    pub(super) step_rows: usize,
+    /// The host drafters nobody has: there is one for every request that can be active.
+    pub(super) drafters: Vec<Box<dyn HostDrafter>>,
     /// The Q2 screen serves the steps of eligible requests.
     pub(super) screen: bool,
     /// Screened steps since the last audited one.
@@ -91,6 +98,8 @@ pub(super) struct Runner {
     /// The step programs captured as graphs, by shape; `None` for a shape the backend could not
     /// capture, which runs launch by launch.
     pub(super) graphs: HashMap<StepShape, Option<GraphId>>,
+    /// Control blocks and slot records on their way to control memory and back.
+    bytes: Vec<u8>,
     // Keeps adopted weight memory alive for as long as the backend may read it.
     pub(super) _weights: Arc<dyn WeightStore>,
 }
@@ -107,9 +116,15 @@ impl Drop for Ended {
     }
 }
 
-pub(crate) fn engine_thread(cfg: EngineConfig, parts: EngineParts, sh: Arc<Shared>, ready: Sender<Result<(), EngineError>>) {
+pub(crate) fn engine_thread(
+    cfg: EngineConfig,
+    parts: EngineParts,
+    drafter: Option<HostDrafterFactory>,
+    sh: Arc<Shared>,
+    ready: Sender<Result<(), EngineError>>,
+) {
     let _ended = Ended(sh.clone());
-    let mut runner = match Runner::start(cfg, parts, sh.fifo.slots) {
+    let mut runner = match Runner::start(cfg, parts, drafter, sh.fifo.slots) {
         Ok(r) => r,
         Err(e) => {
             sh.fail(&e);
@@ -216,6 +231,15 @@ pub(super) struct Trace {
 /// What became of the entries of a step program: still decoding, finished, or cancelled.
 type Outcomes = SmallVec<[(RequestId, Result<Option<FinishReason>, Stop>); 8]>;
 
+/// The control blocks of a program's entries.
+type Ctls = SmallVec<[SpkStepCtl; 8]>;
+
+/// The control block a program found, with what the trunk and the head counted in it since: for another
+/// program over the same window.
+fn again((pre, after): (&SpkStepCtl, &SpkStepCtl)) -> SpkStepCtl {
+    SpkStepCtl { active_routes: after.active_routes, cand_count: after.cand_count, ..*pre }
+}
+
 /// One entry of a step program after sampling and verification.
 struct Sampled {
     /// Its control block after the program.
@@ -225,6 +249,19 @@ struct Sampled {
     /// The Q2 screen served it.
     screened: bool,
     logprobs: Option<Vec<TokenLogprobs>>,
+}
+
+impl Sampled {
+    fn emitted(&self) -> &[TokenId] {
+        &self.ctl.emit_ids[..self.ctl.n_emit as usize]
+    }
+    fn stopped(&self) -> bool {
+        self.ctl.flags_out & CTL_STOP_HIT != 0
+    }
+    /// How many of the `k` drafts its window had were kept.
+    fn kept(&self, k: u8) -> usize {
+        self.ctl.n_acc.min(k as u32) as usize
+    }
 }
 
 /// An admitted request.
@@ -246,13 +283,11 @@ pub(super) struct Active {
     /// The Q2 screen serves this request's steps: K14 samples it, from parameters the screen's
     /// candidates are exact for.
     pub(super) screened: bool,
-    /// The request runs steps with K > 0: its prefill and every one of its steps keep the
-    /// drafter's KV rows.
+    /// The request runs steps with drafts of the MTP drafter: its prefill and every one of its steps keep
+    /// that one's KV rows.
     pub(super) speculates: bool,
-    /// Drafts the last program left in `ctl.window_ids[1…]`.
-    pub(super) drafts: u8,
-    /// How often the drafts of the MTP drafter were right.
-    pub(super) mtp: Acceptance,
+    /// The drafts of its windows.
+    pub(super) drafting: Drafting,
     /// The number of its last program (`Runner::programs`); of the next one when its prompt was read.
     pub(super) stepped: u64,
     pub(super) usage: Usage,
@@ -322,7 +357,7 @@ impl Active {
 
 impl Runner {
     /// `slots` requests are active at once, at most.
-    fn start(cfg: EngineConfig, parts: EngineParts, slots: usize) -> Result<Runner, EngineError> {
+    fn start(cfg: EngineConfig, parts: EngineParts, drafter: Option<HostDrafterFactory>, slots: usize) -> Result<Runner, EngineError> {
         let EngineParts { arch, weights, mut backend, pool } = parts;
         let geom = arch.state_geometry();
         if pool.geometry() != &geom {
@@ -339,8 +374,11 @@ impl Runner {
         let bitmap = backend.alloc(16, MemClass::Control)?;
         let control = ControlAddrs { ctl: ctl.dev, slot: slot.dev, ids: ids.dev, checkpoint_bitmap: bitmap.dev, checkpoint_out: pool.checkpoint_staging() };
         let spec = arch.spec().clone();
-        let limits =
-            Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows: 1 + spec.max_k as u32, max_step_entries: entries, max_context: cfg.max_context };
+        // The drafter's program uses kernel operations a backend may lack (docs/M2_NOTES.md): without
+        // them it runs K = 0.
+        let (k_max, host_k_max) = window_ks(arch.as_ref(), backend.as_ref(), cfg.host_drafts.max_k);
+        let max_step_rows = 1 + spec.max_k.max(host_k_max) as u32;
+        let limits = Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows, max_step_entries: entries, max_context: cfg.max_context };
         let mut scratch = ScratchMap { control, ..Default::default() };
         for (name, bytes) in arch.scratch_plan(&limits).buffers {
             scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch)?);
@@ -348,10 +386,8 @@ impl Runner {
         let mut bound = arch.bind(weights.as_ref(), &scratch, weights.recipe())?;
         let outputs = bound.outputs();
         let stochastic_in_graph = backend.caps().in_graph_stochastic;
-        // The drafter's program and the screened head use kernel operations a backend may lack
-        // (docs/M2_NOTES.md): without them a device runs K = 0, or the full head.
-        let (drafter, head_screen) = (backend.caps().mtp_drafter, backend.caps().head_screen);
-        let k_max = if drafter { spec.max_k } else { 0 };
+        // So does the screened head: without them a device runs the full one.
+        let head_screen = backend.caps().head_screen;
         let screen = head_screen && cfg.head.screen && bound.enable_screen(cfg.head.margin, cfg.head.cap);
         // Lever L1 builds the draft head's Q2 copy here, once, through the backend.
         if head_screen && cfg.head.draft_screen && k_max > 0 {
@@ -386,9 +422,13 @@ impl Runner {
             ring_entries: geom.ring_entries as u32,
             stochastic_in_graph,
             k_max,
+            host_k_max,
+            step_rows: (entries * (1 + spec.max_k as u32)).max(max_step_rows) as usize,
+            drafters: drafter.filter(|_| host_k_max > 0).map_or(vec![], |new| (0..slots).map(|_| new()).collect()),
             screen,
             since_audit: 0,
             graphs: HashMap::new(),
+            bytes: vec![],
             _weights: weights,
         })
     }
@@ -422,6 +462,9 @@ impl Runner {
                 };
                 sh.turn(Health::Ready, Health::Busy);
                 active.push(self.admit(sh, q));
+                if let Some(a) = active.last_mut() {
+                    self.lend(a);
+                }
                 sh.stat(|s| s.max_active = s.max_active.max(active.len() as u32));
                 self.line_up(active);
                 self.wake(sh, active)?;
@@ -487,9 +530,10 @@ impl Runner {
         }
     }
 
-    fn write_ctls(&mut self, ctls: &[SpkStepCtl]) -> Result<(), EngineError> {
-        let bytes: Vec<u8> = ctls.iter().flat_map(|c| c.to_bytes()).collect();
-        self.backend.write(self.control.ctl, &bytes)?;
+    fn write_ctls<'a>(&mut self, ctls: impl Iterator<Item = &'a SpkStepCtl>) -> Result<(), EngineError> {
+        self.bytes.clear();
+        ctls.for_each(|c| self.bytes.extend_from_slice(&c.to_bytes()));
+        self.backend.write(self.control.ctl, &self.bytes)?;
         Ok(())
     }
 
@@ -527,10 +571,10 @@ impl Runner {
 
     /// The control blocks of the first `n` entries after a program ran; a numeric fault of its
     /// head is the engine's.
-    fn ctls_after(&mut self, n: usize) -> Result<Vec<SpkStepCtl>, Stop> {
-        let mut b = vec![0u8; n * SpkStepCtl::BYTES];
-        self.backend.read(self.control.ctl, &mut b)?;
-        let ctls: Vec<SpkStepCtl> = b.chunks_exact(SpkStepCtl::BYTES).map(SpkStepCtl::from_bytes).collect();
+    fn ctls_after(&mut self, n: usize) -> Result<Ctls, Stop> {
+        self.bytes.resize(n * SpkStepCtl::BYTES, 0);
+        self.backend.read(self.control.ctl, &mut self.bytes)?;
+        let ctls: Ctls = self.bytes.chunks_exact(SpkStepCtl::BYTES).map(SpkStepCtl::from_bytes).collect();
         if ctls.iter().any(|c| c.flags_out & CTL_NUMERIC_FAULT != 0) {
             return Err(numeric_fault().into());
         }
@@ -543,8 +587,9 @@ impl Runner {
     pub(super) fn place<'a>(&mut self, run: impl Iterator<Item = &'a Active> + Clone, mut changed: bool) -> Result<(), EngineError> {
         let here = run.clone().map(|a| Some(a.q.id));
         if !here.clone().eq(self.residents.iter().copied().take(here.clone().count())) {
-            let slots: Vec<u8> = run.clone().flat_map(|a| a.view.to_bytes()).collect();
-            self.backend.write(self.control.slot, &slots)?;
+            self.bytes.clear();
+            run.clone().for_each(|a| self.bytes.extend_from_slice(&a.view.to_bytes()));
+            self.backend.write(self.control.slot, &self.bytes)?;
             for a in run.clone() {
                 self.displace(a.q.id);
             }
@@ -554,8 +599,7 @@ impl Runner {
             changed = true;
         }
         if changed {
-            let ctls: Vec<SpkStepCtl> = run.map(|a| a.ctl).collect();
-            self.write_ctls(&ctls)?;
+            self.write_ctls(run.map(|a| &a.ctl))?;
         }
         Ok(())
     }
@@ -608,14 +652,13 @@ impl Runner {
     /// One step for every request that decodes, in as few programs as that takes. Returns whether
     /// there was one.
     fn step_streams(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<bool, EngineError> {
-        let decoding: SmallVec<[StepEntry; 16]> = active.iter().filter(|a| a.phase == Phase::Decode && a.heard()).map(|a| self.step_entry(a)).collect();
+        let decoding: SmallVec<[StepEntry; 16]> = active.iter_mut().filter(|a| a.phase == Phase::Decode && a.heard()).map(|a| self.step_entry(a)).collect();
         if decoding.is_empty() {
             return Ok(false);
         }
         let t0 = Instant::now();
         let batch = decoding.len() as u32;
-        let rule = KRule { full: self.full_k, costs: self.costs.unwrap_or_default(), programs: self.programs };
-        let plans = plan_steps(&decoding, self.step_batch, &rule);
+        let plans = plan_steps(&decoding, self.step_batch, &self.rule());
         for plan in &plans {
             let mut run: SmallVec<[&mut Active; 8]> = active.iter_mut().filter(|a| plan.ids.contains(&a.q.id)).collect();
             let outcomes = match self.decode_step(sh, &mut run, plan, batch) {
@@ -650,22 +693,37 @@ impl Runner {
     /// window writes KV rows up to `position + K`, and the passes that draft for the next window
     /// up to K − 1 rows past the furthest position that window can start at.
     fn room_to_speculate(&self, position: Position) -> bool {
-        position + 2 * self.k_max as Position + 2 < self.capacity
+        position + 2 * self.k_max.max(self.host_k_max) as Position + 2 < self.capacity
     }
 
-    /// A decoding request as the step plan sees it.
-    fn step_entry(&self, a: &Active) -> StepEntry {
+    /// What the K of the next programs goes by.
+    fn rule(&self) -> KRule {
+        KRule { full: self.full_k, costs: self.costs.unwrap_or_default(), rows: self.step_rows, programs: self.programs }
+    }
+
+    /// Gives the request a host drafter, if the engine has them and the request takes what they draft. It
+    /// is among the active ones by now: a drafter that panics over its prompt fails it with the others.
+    fn lend(&mut self, a: &mut Active) {
+        if a.drafting.takes_host_drafts() {
+            a.drafting.host = self.drafters.pop();
+            if let Some(h) = a.drafting.host.as_mut() {
+                h.begin(&a.q.req.prompt);
+            }
+        }
+    }
+
+    /// A decoding request as the step plan sees it, with the drafts for its next window: to be asked for
+    /// once in every step.
+    fn step_entry(&self, a: &mut Active) -> StepEntry {
         let host = a.sampler.site() == SamplerSite::Host;
-        let chances = a.mtp.chances();
+        let room = self.room_to_speculate(a.ctl.position);
+        let (at_hand, written, next) = a.drafting.look(Self::tokens_left(a), room, a.emitted.is_empty());
         StepEntry {
             id: a.q.id,
-            class: StepClass { host, screened: a.screened, speculates: a.speculates, room: self.room_to_speculate(a.ctl.position) },
-            k: a.k_requested.min(self.k_max),
-            fixed: a.fixed_k,
-            drafts: a.drafts,
-            at_hand: chances,
-            next: chances,
-            left: Self::tokens_left(a),
+            class: StepClass { host, screened: a.screened, speculates: a.speculates, room },
+            at_hand: Drafts { fixed: a.fixed_k, ..at_hand },
+            written,
+            next: Drafts { fixed: a.fixed_k, ..next },
             stepped: a.stepped,
         }
     }
@@ -682,15 +740,17 @@ impl Runner {
     /// tick. A request's first step samples its first token, from the prompt's last
     /// ([`Self::prefilled`]). Returns what became of each entry; an error is the program's.
     fn decode_step(&mut self, sh: &Shared, run: &mut [&mut Active], plan: &BatchPlan, batch: u32) -> Result<Outcomes, Stop> {
-        // The control blocks name the windows; the host writes them only when a window changes.
-        let mut reshaped = false;
+        // The control blocks name the windows; the host writes them only when a window changes, or when
+        // the drafts are its own.
+        let mut changed = false;
         for (a, &k) in run.iter_mut().zip(&plan.drafts) {
             let shape = (plan.window() as u32, k as u32);
-            reshaped |= (a.ctl.rows, a.ctl.k_drafts) != shape;
+            changed |= (a.ctl.rows, a.ctl.k_drafts) != shape;
             (a.ctl.rows, a.ctl.k_drafts) = shape;
+            changed |= a.drafting.write(&mut a.ctl.window_ids, k as usize);
         }
-        self.place(run.iter().map(|a| &**a), reshaped)?;
-        let pre: Vec<SpkStepCtl> = run.iter().map(|a| a.ctl).collect();
+        self.place(run.iter().map(|a| &**a), changed)?;
+        let pre: Ctls = run.iter().map(|a| a.ctl).collect();
         let t = Instant::now();
         let mut head = HeadMode::Full;
         if plan.class.screened {
@@ -699,19 +759,22 @@ impl Runner {
             head = if every > 0 && self.since_audit >= every { HeadMode::Audit } else { HeadMode::Screen };
         }
         let shape = StepShape { entries: run.len() as u8, k: plan.k, head, part: StepPart::Whole, drafter: plan.drafter };
-        let sampled = if plan.class.host { self.host_sampled(sh, run, &pre, shape)? } else { self.graph_sampled(sh, run, &pre, shape)? };
-        let dur = t.elapsed();
+        let mut sampled = if plan.class.host { self.host_sampled(sh, run, &pre, shape)? } else { self.graph_sampled(sh, run, &pre, shape)? };
         self.programs += 1;
-        for ((a, e), pre) in run.iter_mut().zip(&sampled).zip(&pre) {
-            // All the drafts that were at hand, whether the program verified them or not.
-            a.mtp.observe(&pre.window_ids[1..1 + a.drafts as usize], &e.ctl.emit_ids[..e.ctl.n_emit as usize]);
-            a.ctl = e.ctl;
-            a.drafts = plan.drafter.drafts();
-            a.stepped = self.programs;
-            a.tr.drafter |= plan.drafter != Drafter::Off && !a.emitted.is_empty();
+        for ((a, e), &k) in run.iter_mut().zip(&sampled).zip(&plan.drafts) {
+            a.drafting.observe(k as usize, e.kept(k), e.stopped(), e.emitted());
         }
+        let left = match plan.drafter {
+            Drafter::Track => self.draft_on_demand(sh, run, &pre, &mut sampled, plan)?,
+            made => made.drafts(),
+        };
+        let dur = t.elapsed();
         let mut out = Outcomes::new();
         for (b, (a, e)) in run.iter_mut().zip(sampled).enumerate() {
+            a.ctl = e.ctl;
+            a.drafting.leave(&a.ctl.window_ids, left);
+            a.stepped = self.programs;
+            a.tr.drafter |= plan.drafter != Drafter::Off && !a.emitted.is_empty();
             let word =
                 StepShapeWord { batch: batch as u8, graph_batch: plan.entries() as u8, k: plan.drafts[b], rows: plan.window() as u8, n_emit: 0, n_acc: 0 };
             match self.commit_step(sh, a, &pre[b], e, word, (t, dur)) {
@@ -720,6 +783,44 @@ impl Runner {
             }
         }
         Ok(out)
+    }
+
+    /// MTP drafts behind a program that made none, for the slots whose windows were a host drafter's: as
+    /// many as it asks for now ([`HostDrafter::mtp_on_demand`]), if they pay for the slots of the
+    /// program. Returns how many there are.
+    ///
+    /// The drafter reads the readout of the windows' rows and the tokens sampled for them, which the
+    /// program left and nothing has overwritten: what runs is the drafter's half of a step's own program,
+    /// as it runs behind host-sampled tokens ([`Self::verify`]). It writes the MTP block's KV rows of the
+    /// windows again, with the same values, and verifies the windows again, with the same result; the
+    /// drafts follow the token each slot emitted last.
+    fn draft_on_demand(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], sampled: &mut [Sampled], plan: &BatchPlan) -> Result<u8, Stop> {
+        let asked = |(b, (a, e)): (usize, (&mut &mut Active, &Sampled))| {
+            let left = Self::tokens_left(a).saturating_sub(e.ctl.n_emit);
+            let goes_on = !e.stopped() && self.room_to_speculate(e.ctl.position);
+            let drafts = if goes_on { a.drafting.on_demand(plan.drafts[b] as usize, left) } else { Drafts::default() };
+            Drafts { fixed: a.fixed_k, ..drafts }
+        };
+        let asked: SmallVec<[Drafts; 8]> = run.iter_mut().zip(&*sampled).enumerate().map(asked).collect();
+        let (n, _) = self.rule().make(&asked, false);
+        if n == 0 {
+            return Ok(0);
+        }
+        let blocks: Ctls = pre.iter().zip(sampled.iter().map(|e| &e.ctl)).map(again).collect();
+        self.write_ctls(blocks.iter())?;
+        self.run_step(sh, StepShape { entries: run.len() as u8, k: plan.k, head: HeadMode::Full, part: StepPart::DraftOnly, drafter: Drafter::Draft(n) })?;
+        self.backend.sync()?;
+        // The tokens stand: a second verification that came to another end would leave a slot at a
+        // position they did not reach.
+        let end = |c: &SpkStepCtl| (c.n_emit, c.n_acc, c.commit_row, c.position, c.context_len, c.ring_base, c.window_ids[0]);
+        for (e, ctl) in sampled.iter_mut().zip(self.ctls_after(run.len())?) {
+            if end(&ctl) != end(&e.ctl) || ctl.emit_ids[..ctl.n_emit as usize] != *e.emitted() {
+                return Err(EngineError::Device("the drafter behind a step verified its window differently".into()).into());
+            }
+            e.ctl = ctl;
+        }
+        sh.stat(|s| s.mtp_on_demand += 1);
+        Ok(n)
     }
 
     /// The commit of one entry's step: the tokens fed to its kept rows join the slot's history, a
@@ -733,6 +834,7 @@ impl Runner {
         mut shape: StepShapeWord,
         (t, dur): (Instant, Duration),
     ) -> Result<Option<FinishReason>, Stop> {
+        let (k, kept, stopped) = (shape.k, step.kept(shape.k), step.stopped());
         let Sampled { ctl, host, screened, logprobs } = step;
         let n_emit = ctl.n_emit as usize;
         // Commit: the tokens fed to the kept rows — the input and the accepted drafts before the
@@ -751,12 +853,10 @@ impl Runner {
         self.next_token[a.slot as usize] = ids.last().copied();
         let first = a.emitted.is_empty();
         a.emitted.extend_from_slice(&ids);
-        let k = shape.k;
         let candidates: u64 = if screened { ctl.cand_count[..=k as usize].iter().map(|&c| c as u64).sum() } else { 0 };
         a.tr.candidates += candidates;
         sh.tel.sampler_step(host);
         sh.tel.head_step(screened, candidates);
-        let stopped = ctl.flags_out & CTL_STOP_HIT != 0;
         if first {
             // Its time is the first token's, not a decode step's: `steps` and what is averaged
             // over it begin with the next one.
@@ -772,20 +872,32 @@ impl Runner {
             return Ok(self.budget_left(a));
         }
         a.timings.steps += 1;
+        let (hosts, forced) = a.drafting.shares(k as usize, kept);
         sh.stat(|s| {
             s.steps += 1;
             s.step_time_total_s += dur.as_secs_f64();
+            s.host_draft_steps += (hosts.ran > 0) as u64;
+            s.host_drafted += hosts.ran as u64;
+            s.host_accepted += hosts.kept as u64;
+            s.forced_drafted += forced.ran as u64;
+            s.forced_accepted += forced.kept as u64;
         });
         // Telemetry: one decode-step record, exact per-request samples.
         a.tr.k_max = a.tr.k_max.max(k);
         a.tr.max_batch = a.tr.max_batch.max(shape.batch as u32);
-        (shape.n_emit, shape.n_acc) = (n_emit as u8, ctl.n_acc.min(k as u32) as u8);
-        let (d, acc) = mtp_observe(k, shape.n_acc);
-        for p in 0..MTP_POSITIONS {
-            a.tr.drafted[p] += d[p];
-            a.tr.accepted[p] += acc[p];
+        (shape.n_emit, shape.n_acc) = (n_emit as u8, kept as u8);
+        if a.drafting.written(k as usize) {
+            // How often the MTP drafter is right, place by place, is counted over its own windows, and so
+            // is the K of a record: one the host wrote is of K = 0 and more rows than one.
+            shape.k = 0;
+        } else {
+            let (d, acc) = mtp_observe(k, kept as u8);
+            for p in 0..MTP_POSITIONS {
+                a.tr.drafted[p] += d[p];
+                a.tr.accepted[p] += acc[p];
+            }
         }
-        a.tr.committed += 1 + shape.n_acc as u64;
+        a.tr.committed += 1 + kept as u64;
         a.tr.step_us.push(dur.as_micros() as u64);
         sh.tel.step(a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
         a.emit(sh, ids, logprobs)?;
@@ -847,9 +959,8 @@ impl Runner {
             // counts of the trunk's routes and the screen's candidates stand), the full logits over
             // the readout the trunk left, the host's samples from them — K14's tokens where the
             // screen served — then verification and the drafter as for any host-sampled step.
-            let count = |(p, c): (&SpkStepCtl, &SpkStepCtl)| SpkStepCtl { active_routes: c.active_routes, cand_count: c.cand_count, ..*p };
-            let mut redo: Vec<SpkStepCtl> = pre.iter().zip(&ctls).map(count).collect();
-            self.write_ctls(&redo)?;
+            let mut redo: Ctls = pre.iter().zip(&ctls).map(again).collect();
+            self.write_ctls(redo.iter())?;
             if head == HeadMode::Screen {
                 self.run_step(sh, StepShape { head: HeadMode::Full, part: StepPart::HeadOnly, ..shape })?;
                 self.backend.sync()?;
@@ -887,12 +998,12 @@ impl Runner {
     /// Verification of the tokens sampled for the windows `ctls` describe (`tokens`: every
     /// entry's rows): K14's, in the program that also runs the drafter (ARCHITECTURE.md §9.3), or
     /// the host's when there is no drafter to run.
-    fn verify(&mut self, sh: &Shared, mut ctls: Vec<SpkStepCtl>, tokens: &[TokenId], shape: StepShape) -> Result<Vec<SpkStepCtl>, Stop> {
+    fn verify(&mut self, sh: &Shared, mut ctls: Ctls, tokens: &[TokenId], shape: StepShape) -> Result<Ctls, Stop> {
         if shape.drafter == Drafter::Off {
             for (ctl, sampled) in ctls.iter_mut().zip(tokens.chunks_exact(1 + shape.k as usize)) {
                 verify_commit(ctl, sampled, self.ring_entries);
             }
-            self.write_ctls(&ctls)?;
+            self.write_ctls(ctls.iter())?;
             return Ok(ctls);
         }
         // The drafter pairs the rows with these tokens before K14 verifies them.
@@ -945,6 +1056,7 @@ impl Runner {
     pub(super) fn finalize(&mut self, sh: &Shared, mut a: Active, reason: FinishReason) {
         a.state(sh, RequestState::Finalizing);
         self.displace(a.q.id);
+        self.drafters.extend(a.drafting.host.take());
         let cancelled = reason == FinishReason::Cancelled;
         if let Some(lease) = a.lease.take() {
             self.pool.release(lease, if cancelled { Outcome::Cancelled } else { Outcome::Ok });

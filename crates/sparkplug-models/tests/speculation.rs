@@ -30,18 +30,6 @@ fn k0() -> Rig {
     rig()
 }
 
-/// The steps a finished event list took: one `Tokens` event per program, the first token included.
-fn token_events(ev: &[Event]) -> Vec<usize> {
-    ev.iter().filter_map(|e| if let Event::Tokens { ids, .. } = e { Some(ids.len()) } else { None }).collect()
-}
-
-fn mode_of(ev: &[Event]) -> Mode {
-    match ev.last() {
-        Some(Event::Finished { timings, .. }) => timings.mode,
-        other => panic!("{other:?}"),
-    }
-}
-
 /// X-1 (the logic of G-X1): at temperature 0, K = 1 and K = 2 emit the tokens K = 0 emits, with
 /// the drafter's own drafts, for both recipes and prompts on either side of the checkpoint grid.
 #[test]
@@ -138,22 +126,6 @@ fn x3_slot_history_follows_every_commit() {
     assert!(sizes.contains(&3) && sizes.contains(&2) && sizes.contains(&1), "{sizes:?}");
 }
 
-/// What a finished request left in slot 0: the trunk's and the drafter's KV rows and indexer keys
-/// of the committed positions, and the GDP state the next step would start from.
-struct SlotState {
-    context_len: Position,
-    trunk: (Vec<u8>, Vec<u8>),
-    drafter: (Vec<u8>, Vec<u8>),
-    gdp: Vec<f32>,
-}
-
-fn slot_state(r: &Rig, script: &DraftScript) -> SlotState {
-    let (ctl, view) = (r.ctl(script), r.slot_view(script));
-    assert_eq!(view.kv_layers, 2, "the trunk's DSA mixer and the drafter's");
-    let gdp = r.gdp_state(&view, &ctl);
-    SlotState { context_len: ctl.context_len, trunk: r.kv(&view, 0, ctl.context_len), drafter: r.kv(&view, 1, ctl.context_len), gdp }
-}
-
 /// X-4 (rollback, I6): after a run whose windows were rolled back again and again, the committed
 /// KV rows, indexer keys and GDP state are byte for byte those of a run that never drafted a
 /// wrong token — rows written past a commit row are rewritten before anything reads them.
@@ -202,11 +174,6 @@ fn x5_drafter_rows_of_decode_equal_those_of_a_prefill() {
     assert_eq!(n as usize, conversation.len() - 1);
     assert!(p.kv(&view, 1, n) == decoded.drafter, "the drafter's rows of positions [0, {n})");
     assert!(p.kv(&view, 0, n) == decoded.trunk, "the trunk's rows of positions [0, {n})");
-}
-
-fn checkpoint_bytes(r: &Rig, at: Position) -> Vec<u8> {
-    let (_, _, dev) = *r.pool.checkpoints(0).iter().find(|c| c.0 == at).unwrap_or_else(|| panic!("no checkpoint at {at}"));
-    r.backend.read_bytes(dev, r.recurrent_bytes as usize)
 }
 
 /// X-6 (I7 under speculation): a window that crosses the checkpoint grid stores the state after
@@ -674,13 +641,8 @@ fn picked_ks(requests: &[GenerateRequest], pattern: &[[Draft; 2]], o: RigOptions
     for (i, q) in requests.iter().enumerate() {
         script.set_slot(i as u32, q.prompt.len(), &want[i], pattern);
     }
-    let first = r.engine.submit(requests[0].clone()).unwrap();
-    r.gate.wait_paused();
-    let rest: Vec<_> = requests[1..].iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
-    on.store(false, Ordering::SeqCst);
-    r.gate.release();
     let mut ids = vec![];
-    for (i, g) in std::iter::once(first).chain(rest).enumerate() {
+    for (i, g) in start_together(&r, &on, requests).into_iter().enumerate() {
         ids.push(g.id.0);
         assert_eq!(emitted_tokens(&g.collect_blocking()), want[i], "request {i}, {pattern:?}");
     }
@@ -712,7 +674,7 @@ fn x19_the_engine_picks_the_k_that_pays() {
         }
         if pattern == ALL_WRONG {
             // It goes on to look now and then: one program in 17 drafts, for its eight slots.
-            let (programs, made) = (r.engine.stats().graph_programs, script.rewritten().1);
+            let (programs, made) = (r.engine.telemetry().batch_size.snapshot().count, script.rewritten().1);
             assert!((8 * programs / 17..8 * 12 + 8 * programs / 17).contains(&made), "{made} drafts in {programs} programs");
         }
     }
