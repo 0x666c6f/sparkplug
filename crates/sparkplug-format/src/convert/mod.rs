@@ -1,4 +1,5 @@
-//! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify.
+//! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify →
+//! publish.
 pub mod dense;
 pub mod inspect;
 pub mod inventory;
@@ -18,7 +19,7 @@ use sparkplug_core::{ArchId, RecipeId};
 pub use inventory::{Dims, LeftOut, Planned, SecKey, Src};
 pub use plan::Plan;
 pub use verify::{verify, VerifyReport, VerifySources};
-pub use write::{convert, ConvertReport};
+pub use write::{convert, stage, ConvertReport, Staged};
 
 use crate::formats::raw::check_shortlist;
 use crate::formats::w25::{W25Expect, W25File};
@@ -46,6 +47,10 @@ pub struct ConvertOptions {
     /// Test hook: stop after the payload, before sealing (simulates a crash; CV-6).
     #[doc(hidden)]
     pub crash_before_seal: bool,
+    /// Test hook: flip a payload byte of the sealed file, as a bad disk would, so that its
+    /// verification fails.
+    #[doc(hidden)]
+    pub damage_before_verify: bool,
 }
 
 impl ConvertOptions {
@@ -63,6 +68,7 @@ impl ConvertOptions {
             q2_screen: true,
             force: false,
             crash_before_seal: false,
+            damage_before_verify: false,
         }
     }
 }

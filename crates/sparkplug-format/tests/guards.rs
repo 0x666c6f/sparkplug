@@ -1,15 +1,17 @@
 //! What the converter and `verify` refuse, so that an incomplete or damaged model never passes for a
-//! good one (docs/WEIGHT_FORMAT.md §8.2): an artifact that lacks a tensor. Finding P2-13 of the W4
-//! review; each test here failed before its fix.
+//! good one (docs/WEIGHT_FORMAT.md §8.2): an artifact that lacks a tensor, and an output
+//! replaced before its replacement has verified. Findings P2-13 and P2-15 of the W4 review; each test
+//! here failed before its fix.
 use std::path::{Path, PathBuf};
 
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 use sparkplug_core::RecipeId;
+use sparkplug_format::convert::stage;
 use sparkplug_format::fixture::parts::Parts;
 use sparkplug_format::fixture::{self, dense, muse};
 use sparkplug_format::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN};
 use sparkplug_format::tables::SectionKind;
-use sparkplug_format::{convert, verify, ConvertOptions, FormatError, VerifyReport};
+use sparkplug_format::{convert, verify, ConvertOptions, FormatError, VerifyReport, VerifySources};
 
 /// The converted fixtures, by name: both recipes of the hybrid, the dense model and Muse-Glimmer's.
 fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
@@ -163,4 +165,107 @@ fn verify_needs_both_tokenizer_blobs() {
         let m = refusal(dir.path(), &p);
         assert!(m.contains(kind.name()), "{m}");
     }
+}
+
+fn options(checkpoint: &Path, output: &Path, recipe: RecipeId) -> ConvertOptions {
+    let mut o = ConvertOptions::new(checkpoint, output);
+    (o.recipe, o.reproducible, o.threads) = (recipe, true, Some(2));
+    o
+}
+
+/// The names of the files in `dir`, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
+}
+
+/// P2-15. The new artifact verifies under a temporary name before it takes the output's: when it does
+/// not, the artifact that was there is untouched, and nothing else is left behind.
+#[test]
+fn a_replacement_that_does_not_verify_replaces_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dense::write_checkpoint(&dir.path().join("a"), 7, dense::Variant::NATIVE).unwrap();
+    let other = dense::write_checkpoint(&dir.path().join("b"), 8, dense::Variant::NATIVE).unwrap();
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir(&out_dir).unwrap();
+    let out = out_dir.join("model.splug");
+    convert(&options(&path, &out, RecipeId::INT4)).unwrap();
+    let old = std::fs::read(&out).unwrap();
+    let same = |why: &str| {
+        assert!(std::fs::read(&out).unwrap() == old, "{why}: the output changed");
+        assert_eq!(listing(&out_dir), ["model.splug"], "{why}");
+    };
+
+    // A byte of the sealed file goes bad on the way to the disk.
+    let mut o = options(&other, &out, RecipeId::INT4);
+    (o.force, o.damage_before_verify) = (true, true);
+    let e = convert(&o).unwrap_err();
+    assert!(matches!(e, FormatError::Checksum(_)), "{e}");
+    same("a verification that fails");
+    // Without the verification there is nothing to replace it with.
+    (o.damage_before_verify, o.verify) = (false, false);
+    let e = convert(&o).unwrap_err().to_string();
+    assert!(e.contains("model.splug exists") && e.contains("verif"), "{e}");
+    same("an unverified replacement");
+    // Without --force either.
+    (o.verify, o.force) = (true, false);
+    assert!(convert(&o).unwrap_err().to_string().contains("--force"));
+    same("no --force");
+
+    o.force = true;
+    let r = convert(&o).unwrap();
+    assert!(r.verify.is_some());
+    assert!(std::fs::read(&out).unwrap() != old, "seed 8 is another model");
+    assert_eq!(listing(&out_dir), ["model.splug"]);
+    verify(&out, Some(&VerifySources { checkpoint: Some(other), w25: None })).unwrap();
+}
+
+/// The same under a new name: a file that did not verify never has it.
+#[test]
+fn an_artifact_that_does_not_verify_never_has_the_output_s_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dense::write_checkpoint(&dir.path().join("a"), 7, dense::Variant::NATIVE).unwrap();
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir(&out_dir).unwrap();
+    let mut o = options(&path, &out_dir.join("model.splug"), RecipeId::INT4);
+    o.damage_before_verify = true;
+    assert!(convert(&o).is_err());
+    assert_eq!(listing(&out_dir), Vec::<String>::new());
+}
+
+/// The steps one by one, as `sparkplug convert` takes them: until it is published the artifact is
+/// beside the output, and publishing asks again what is there by then.
+#[test]
+fn a_staged_artifact_is_published_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dense::write_checkpoint(&dir.path().join("a"), 7, dense::Variant::NATIVE).unwrap();
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir(&out_dir).unwrap();
+    let out = out_dir.join("model.splug");
+    let mut o = options(&path, &out, RecipeId::INT4);
+
+    let mut staged = stage(&o).unwrap();
+    let tmp = staged.path().to_path_buf();
+    assert!(tmp.exists() && tmp.parent() == out.parent() && !out.exists());
+    staged.verify().unwrap();
+    assert!(!out.exists());
+    let r = staged.publish().unwrap();
+    assert_eq!((r.verify.map(|v| v.tensors), listing(&out_dir)), (Some(r.tensors), vec!["model.splug".to_string()]));
+
+    // Another conversion took the name in the meantime: it keeps it.
+    std::fs::remove_file(&out).unwrap();
+    o.verify = false;
+    let staged = stage(&o).unwrap();
+    std::fs::write(&out, b"the other one").unwrap();
+    let e = staged.publish().unwrap_err().to_string();
+    assert!(e.contains("--force"), "{e}");
+    assert_eq!((std::fs::read(&out).unwrap(), listing(&out_dir)), (b"the other one".to_vec(), vec!["model.splug".to_string()]));
+    // With --force it is replaced, by an artifact that verified and by no other.
+    (o.force, o.verify) = (true, true);
+    let e = stage(&o).unwrap().publish().unwrap_err().to_string();
+    assert!(e.contains("verified"), "{e}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"the other one");
+    convert(&o).unwrap();
+    verify(&out, None).unwrap();
 }

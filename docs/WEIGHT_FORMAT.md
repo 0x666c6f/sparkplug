@@ -943,7 +943,7 @@ changes in this section:
 ### 8.2 Pipeline
 
 ```
- inventory ──► plan ──► transform + write ──► seal ──► verify
+ inventory ──► plan ──► transform + write ──► seal ──► verify ──► publish
 ```
 
 1. **Inventory.** Parse SafeTensors headers (8-byte length + JSON) of every shard; parse `params.json`;
@@ -967,19 +967,24 @@ changes in this section:
    - Draft head: select rows, quantize, pack (§6.8).
    - `META_TOKTAB`: parse `tekken.json`, build §5.3.
    Each worker computes the tensor's CRC32C; a per-section BLAKE3 is computed over the written bytes.
-4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`, then `rename` to the
-   final name. A crash at any point leaves no file with a valid header and footer.
-5. **Verify** (on by default after a conversion; also `sparkplug convert --verify FILE.splug` on an existing
-   artifact). Hold the tensor table against the inventory that the converter plans for the artifact's own
-   `META_PARAMS` and recipe: a tensor that is missing, one the model does not have, and one whose role, layer,
-   format, shape, section, size, strides or `aux` differ are each refused by name, before anything is
-   streamed. (Tensors of roles this version does not know are passed over, §3.1; so are the two that an
-   EAGLE-3 drafter adds, [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4. The Q2 screen and the
-   draft head may be left out by choice, each as a whole; the header's flags and the provenance say whether
-   they were.) Then re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check
-   `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights per tensor
-   back to floating point to compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`,
-   `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
+4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`. A crash up to here
+   leaves no file with a valid header and footer. The artifact is complete now and has its temporary name.
+5. **Verify** (on by default; also `sparkplug convert --verify FILE.splug` on an existing artifact). Hold the
+   tensor table against the inventory that the converter plans for the artifact's own `META_PARAMS` and
+   recipe: a tensor that is missing, one the model does not have, and one whose role, layer, format, shape,
+   section, size, strides or `aux` differ are each refused by name, before anything is streamed. (Tensors of
+   roles this version does not know are passed over, §3.1; so are the two that an EAGLE-3 drafter adds,
+   [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4. The Q2 screen and the draft head may be
+   left out by choice, each as a whole; the header's flags and the provenance say whether they were.) Then
+   re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check `META_TOKTAB` against
+   `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights per tensor back to floating point
+   to compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤
+   scale/2` for unclipped `INT4G32_T16` groups).
+6. **Publish.** `rename` the verified file to the output's name, then `fsync` the directory. Whatever fails
+   before that, the output is what it was: absent, or the artifact it held; the temporary file is removed (a
+   process that is killed leaves `OUT.splug.tmp.<pid>`, never a broken `OUT.splug`). An existing output is
+   replaced only with `--force` **and** only by an artifact that has verified: `--force --no-verify` onto an
+   existing file is refused before any work is done.
 
 The converter needs **no GPU**. It is the first deliverable (M0) precisely because it can be built and
 verified while the GPU of Spark A is in use.

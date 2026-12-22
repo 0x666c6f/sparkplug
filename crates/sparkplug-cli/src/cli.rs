@@ -467,10 +467,13 @@ pub struct ConvertArgs {
     pub dry_run: bool,
     #[arg(long)]
     pub reproducible: bool,
+    /// Skip the verification pass. Refused with --force when the output exists: an artifact is
+    /// replaced only by one that has verified.
     #[arg(long)]
     pub no_verify: bool,
     #[arg(long)]
     pub no_q2_screen: bool,
+    /// Replace the output if it exists, once the new artifact has verified.
     #[arg(long)]
     pub force: bool,
     /// Verify an existing artifact; exit 0 or 8.

@@ -1,7 +1,8 @@
 //! `sparkplug convert` (API_AND_CLI.md §5, WEIGHT_FORMAT.md §8).
 use sparkplug_core::ids::RecipeId;
 use sparkplug_format::convert::inspect::{inspect_json, inspect_text};
-use sparkplug_format::{convert, dry_run, verify, ConvertOptions, FormatError, VerifySources};
+use sparkplug_format::convert::stage;
+use sparkplug_format::{dry_run, verify, ConvertOptions, FormatError, VerifySources};
 
 use crate::cli::ConvertArgs;
 use crate::fail::{Fail, Result, GATE_FAILED, IO, OK};
@@ -59,13 +60,17 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         }
         return Ok(OK);
     }
-    // The verification pass runs separately so that its failure maps to exit code 8.
-    o.verify = false;
-    let r = convert(&o)?;
+    // The artifact verifies under a temporary name and only then takes the output's, so a failure of
+    // either pass leaves the output as it was. Verification runs as its own step for its exit code, 8.
+    o.verify = !a.no_verify;
+    let mut staged = stage(&o)?;
+    if o.verify {
+        staged.verify().map_err(verification)?;
+    }
+    let r = staged.publish()?;
     println!("wrote {} ({} bytes, {} tensors, {} lossless)", r.output.display(), r.file_bytes, r.tensors, r.lossless_tensors);
     println!("payload_blake3 {}", sparkplug_format::checksum::hex(&r.payload_blake3));
-    if !a.no_verify {
-        let v = verify(&out, Some(&sources)).map_err(verification)?;
+    if let Some(v) = &r.verify {
         println!("verified: {} tensors, {} sections, {} tensors re-derived from sources", v.tensors, v.sections, v.sampled_tensors);
     }
     Ok(OK)

@@ -1,5 +1,6 @@
-//! Transform + write (§8.2 step 3) and seal (step 4). Workers `pwrite` each tensor at its planned
-//! offset into a sparse temporary file; the header is written last, after the footer and `fsync`.
+//! Transform + write (§8.2 step 3), seal (step 4) and publish (step 6). Workers `pwrite` each tensor
+//! at its planned offset into a sparse temporary file; the header is written last, after the footer
+//! and `fsync`. The file takes the output's name only once it has verified ([`Staged`]).
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -281,14 +282,87 @@ fn tmp_path(out: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Converts a checkpoint into a `.splug` artifact (§8.2), then verifies it unless disabled.
+/// The converter's temporary file, which goes with the conversion that needed it: a full-size file
+/// that nobody will read is not left on the disk.
+struct TmpFile {
+    path: PathBuf,
+    /// It has the output's name now, or a test wants to look at it.
+    keep: bool,
+}
+
+impl Drop for TmpFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// A converted and sealed artifact, still under a temporary name beside its output. [`verify`] it,
+/// then [`publish`] it; dropped before that it is removed, and the output is what it was.
+///
+/// [`verify`]: Staged::verify
+/// [`publish`]: Staged::publish
+pub struct Staged {
+    tmp: TmpFile,
+    force: bool,
+    sources: VerifySources,
+    report: ConvertReport,
+}
+
+impl Staged {
+    /// Where the artifact is until it is published.
+    pub fn path(&self) -> &Path {
+        &self.tmp.path
+    }
+
+    /// Verifies the artifact against its sources (§8.2 step 5).
+    pub fn verify(&mut self) -> Result<(), FormatError> {
+        self.report.verify = Some(verify(&self.tmp.path, Some(&self.sources))?);
+        Ok(())
+    }
+
+    /// Gives the artifact the output's name, atomically (§8.2 step 6). Whatever has that name by
+    /// now is replaced only with `force`, and only by an artifact that verified.
+    pub fn publish(mut self) -> Result<ConvertReport, FormatError> {
+        let out = &self.report.output;
+        may_write(out, self.force, self.report.verify.is_some())?;
+        std::fs::rename(&self.tmp.path, out).map_err(io(out))?;
+        self.tmp.keep = true;
+        if let Some(d) = out.parent().filter(|p| !p.as_os_str().is_empty()).and_then(|dir| File::open(dir).ok()) {
+            let _ = d.sync_all();
+        }
+        Ok(self.report.clone())
+    }
+}
+
+/// Whether an artifact may take the name `out`.
+fn may_write(out: &Path, force: bool, verified: bool) -> Result<(), FormatError> {
+    let refuse = |why: &str| Err(FormatError::Io(format!("{} exists ({why})", out.display())));
+    match (out.exists(), force, verified) {
+        (true, false, _) => refuse("use --force to overwrite"),
+        (true, true, false) => refuse("only an artifact that has verified replaces it: convert without --no-verify, or to another file"),
+        _ => Ok(()),
+    }
+}
+
+/// Converts a checkpoint into a `.splug` artifact (§8.2), verified unless disabled. On any failure
+/// the output is what it was: absent, or the artifact it held.
 pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
+    let mut staged = stage(opts)?;
+    if opts.verify {
+        staged.verify()?;
+    }
+    staged.publish()
+}
+
+/// Steps 1 to 4 of §8.2: the sealed artifact, under a temporary name.
+pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
     if opts.output.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(FormatError::Invalid(format!("output {} must end in .splug", opts.output.display())));
     }
-    if opts.output.exists() && !opts.force {
-        return Err(FormatError::Io(format!("{} exists (use --force to overwrite)", opts.output.display())));
-    }
+    // Asked again when the artifact is published; minutes of work earlier, here.
+    may_write(&opts.output, opts.force, opts.verify)?;
     let (inp, plan) = prepare(opts, false)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.threads.unwrap_or(0))
@@ -297,6 +371,7 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
         .map_err(|e| FormatError::Io(e.to_string()))?;
     let tmp = tmp_path(&opts.output);
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp).map_err(io(&tmp))?;
+    let mut guard = TmpFile { path: tmp.clone(), keep: false };
     // Sparse preallocation: every byte not written is a zero (padding is zero by construction).
     file.set_len(plan.file_bytes).map_err(io(&tmp))?;
 
@@ -320,29 +395,30 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
     let written: Vec<Written> = pool.install(|| plan.tensors.par_iter().map(|t| write_tensor(t, &inp, hd.as_ref(), &file, &tmp)).collect::<Result<_, _>>())?;
     drop(hd);
     if opts.crash_before_seal {
+        guard.keep = true;
         return Err(FormatError::Io(format!("simulated crash before seal; {} left unsealed", tmp.display())));
     }
     let payload_blake3 = seal(opts, &inp, &plan, &written, &file, &tmp)?;
-    std::fs::rename(&tmp, &opts.output).map_err(io(&opts.output))?;
-    if let Some(dir) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
+    if opts.damage_before_verify {
+        damage(&file, &tmp, &plan)?;
     }
-    let verify = if opts.verify {
-        let src = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
-        Some(verify(&opts.output, Some(&src))?)
-    } else {
-        None
-    };
-    Ok(ConvertReport {
+    let report = ConvertReport {
         output: opts.output.clone(),
         file_bytes: plan.file_bytes,
         tensors: plan.tensors.len(),
         lossless_tensors: written.iter().filter(|w| w.lossless).count(),
         payload_blake3,
-        verify,
-    })
+        verify: None,
+    };
+    let sources = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
+    Ok(Staged { tmp: guard, force: opts.force, sources, report })
+}
+
+/// [`ConvertOptions::damage_before_verify`]: the first payload byte, flipped.
+fn damage(file: &File, path: &Path, plan: &Plan) -> Result<(), FormatError> {
+    let mut b = [0u8];
+    file.read_exact_at(&mut b, plan.payload_offset).map_err(io(path))?;
+    file.write_all_at(&[b[0] ^ 1], plan.payload_offset).map_err(io(path))
 }
 
 fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], file: &File, path: &Path) -> Result<[u8; 32], FormatError> {
