@@ -17,6 +17,12 @@ macro_rules! constraint {
                 self.fast_forward(drafts, follow)
             }
 
+            /// By the tokens alone. What is certain behind them is asked of every alternative of the schema, byte
+            /// by byte, and of these there can be thousands.
+            fn allowed(&mut self, tokens: &[TokenId]) -> usize {
+                self.check_chain(tokens)
+            }
+
             /// The engine emits only what was allowed. If one of them cannot come here it has gone wrong, and what
             /// follows is not what the request was promised. Then nothing is allowed any more: the request ends
             /// with an error, and the others go on.
