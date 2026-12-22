@@ -180,6 +180,11 @@ fn tool_name(tool: &Value) -> Result<String> {
     }
 }
 
+/// Whether a content part of type `kind` is something to see or to hear, or a file.
+pub(crate) fn is_media(kind: &str) -> bool {
+    ["image", "audio", "video", "file"].iter().any(|media| kind.trim_start_matches("input_").starts_with(media))
+}
+
 /// Refuses what no renderer can lay out, or would leave out without a word.
 fn served(messages: &[Value]) -> Result<()> {
     for message in messages {
@@ -188,7 +193,7 @@ fn served(messages: &[Value]) -> Result<()> {
         }
         for part in message.get("content").and_then(Value::as_array).unwrap_or_default() {
             let kind = part.get("type").and_then(Value::as_str).unwrap_or("text");
-            if ["image", "audio", "video", "file"].iter().any(|media| kind.trim_start_matches("input_").starts_with(media)) {
+            if is_media(kind) {
                 return fail(ErrorKind::Unsupported, format!("a content part of type {kind:?}: this model is served for text only"));
             }
         }

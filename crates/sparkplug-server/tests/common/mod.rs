@@ -299,7 +299,8 @@ pub fn native(grammar: Grammar, cfg: ServerConfig) -> Rig<ByteTokenizer> {
 }
 
 /// The renderers of the native formats are in another crate and have their tests there. This one stands
-/// in for them: the marks around a message, the names of the tools, the end of the prompt, and refusals.
+/// in for them: the marks around a message, what is in it, the names of the tools, the end of the prompt,
+/// and refusals.
 fn small_format(grammar: Grammar) -> ChatFormat {
     let (before, between, after): (&[&str], &str, &[&str]) = match grammar {
         Grammar::Qwen4 => (&["<|im_start|>"], "\n", &["<|im_end|>"]),
@@ -327,13 +328,22 @@ fn small_format(grammar: Grammar) -> ChatFormat {
             if names.contains(&"unspeakable") {
                 return Err("a tool cannot be called that".into());
             }
-            message("system", &format!("tools: {}", names.join(", ")));
+            // With all that was said of them.
+            message("system", &format!("tools: {}, {}", names.join(", "), request["tools"]));
         }
         for m in request["messages"].as_array().ok_or("no messages")? {
-            match (m["role"].as_str(), m["content"].as_str()) {
-                (Some(role @ ("system" | "user" | "assistant" | "tool")), Some(text)) => message(role, text),
-                _ => return Err(format!("no such message: {m}")),
+            let role = m["role"].as_str().filter(|role| ["system", "developer", "user", "assistant", "tool"].contains(role));
+            let mut text = m["reasoning_content"].as_str().map(|t| format!("({t})")).unwrap_or_default();
+            match &m["content"] {
+                Value::String(content) => text.push_str(content),
+                Value::Array(parts) => parts.iter().for_each(|p| text.push_str(p["text"].as_str().unwrap_or("?"))),
+                _ => {}
             }
+            for call in m["tool_calls"].as_array().into_iter().flatten() {
+                text.push_str(&format!("{}: {}({})", call["id"], call["function"]["name"], call["function"]["arguments"]));
+            }
+            text.push_str(&m["tool_call_id"].as_str().map(|id| format!(" for {id}")).unwrap_or_default());
+            message(role.ok_or_else(|| format!("no such message: {m}"))?, &text);
         }
         let known = ["current_date", "add_generation_prompt"];
         if let Some((name, _)) = request["chat_template_kwargs"].as_object().and_then(|all| all.iter().find(|(name, _)| !known.contains(&name.as_str()))) {
@@ -355,6 +365,51 @@ fn small_format(grammar: Grammar) -> ChatFormat {
         Ok(Rendered { segments })
     })
 }
+
+/// What a model says in its own format: an answer after some reasoning, and one with two calls.
+pub fn answers(grammar: Grammar) -> [Vec<Vec<&'static str>>; 2] {
+    match grammar {
+        Grammar::Qwen4 => [
+            vec![vec!["Two pl"], vec!["us two.", "</think>", "It is"], vec![" four.", "<|im_end|>"]],
+            vec![
+                vec!["I need it.", "</think>", "Let me see.", "<tool_call>", "\n<function=ed"],
+                vec!["it>\n<parameter=path>\n75"],
+                vec!["001\n</parameter>\n<parameter=line>\n1", "2\n</parameter>\n</function>\n", "</tool_call>", "\n", "<tool_call>"],
+                vec!["\n<function=now>\n</function>\n", "</tool_call>", "<|im_end|>"],
+            ],
+        ],
+        Grammar::MuseGlimmer => [
+            vec![
+                vec![" to=se"],
+                vec!["lf", "<|message|>", "Two plus two.", "<|eom|>", "<|start|>", "assistant to=user", "<|message|>", "It is"],
+                vec![" four.", "<|eot|>"],
+            ],
+            vec![
+                vec![" to=self", "<|message|>", "I need it.", "<|eom|>", "<|start|>", "assistant to=commentary", "<|message|>", "Let me see."],
+                vec!["<|eom|>", "<|start|>", "assistant to=edit", "<|message|>", "<atem:function_calls>\n<atem:invoke name=\"edit\">\n<atem:para"],
+                vec![
+                    "meter name=\"path\">75001</atem:parameter>\n<atem:parameter name=\"line\">1",
+                    "2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+                ],
+                vec![
+                    "<|eom|>",
+                    "<|start|>",
+                    "assistant to=now",
+                    "<|message|>",
+                    "<atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>",
+                    "<|eot|>",
+                ],
+            ],
+        ],
+    }
+}
+
+pub fn script<'a>(steps: &'a [Vec<&'static str>]) -> Vec<&'a [&'static str]> {
+    steps.iter().map(Vec::as_slice).collect()
+}
+
+/// The formats besides Mistral's.
+pub const FORMATS: [Grammar; 2] = [Grammar::Qwen4, Grammar::MuseGlimmer];
 
 /// A server over the real engine.
 pub fn real(cfg: ServerConfig, o: EngineOptions) -> Rig {
@@ -488,6 +543,13 @@ pub fn get(path: &str) -> Request<Body> {
 }
 
 pub const CHAT: &str = "/v1/chat/completions";
+
+/// A request with these fields besides the model.
+pub fn body(fields: Value) -> String {
+    let mut body = serde_json::json!({"model": "spark"});
+    body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+    body.to_string()
+}
 
 pub fn chat(body: &str) -> Request<Body> {
     to(CHAT, body)

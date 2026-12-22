@@ -136,6 +136,11 @@ pub(crate) fn template_error(param: &str, e: TemplateError) -> ApiError {
 pub(crate) struct Fields(Vec<(String, Value)>);
 
 impl Fields {
+    /// The members of an object that is not the whole body.
+    pub fn of(members: Vec<(String, Value)>) -> Fields {
+        Fields(members)
+    }
+
     pub fn read(body: &[u8]) -> Result<Fields, ApiError> {
         let text = std::str::from_utf8(body).map_err(|e| ApiError::invalid_json(format!("body is not UTF-8: {e}")))?;
         match pyjson::parse(text) {

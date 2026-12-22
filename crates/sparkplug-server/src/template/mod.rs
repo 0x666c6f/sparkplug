@@ -36,6 +36,7 @@ use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
 
 pub use calls::Signatures;
+pub(crate) use format::is_media;
 pub use format::{ChatFormat, Grammar, Request as NativeRequest};
 pub use request::{ChatRequest, Chunk, Content, Message, ResponseFormat, Tool, ToolCall, ToolChoice};
 

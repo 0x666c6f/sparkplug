@@ -132,6 +132,21 @@ impl From<f64> for Json {
     }
 }
 
+/// A value of a request, to be repeated in its answer: the same numbers, the same order of keys.
+impl From<&pyjson::Value> for Json {
+    fn from(v: &pyjson::Value) -> Json {
+        match v {
+            pyjson::Value::Null => Json::Null,
+            pyjson::Value::Bool(b) => Json::Bool(*b),
+            pyjson::Value::Int(digits) => Json::Written(digits.clone()),
+            pyjson::Value::Float(f) => Json::Float(*f),
+            pyjson::Value::Str(s) => Json::Str(s.clone()),
+            pyjson::Value::Array(list) => Json::Array(list.iter().map(Json::from).collect()),
+            pyjson::Value::Object(members) => Json::Object(members.iter().map(|(k, v)| (k.clone(), v.into())).collect()),
+        }
+    }
+}
+
 impl From<Vec<Json>> for Json {
     fn from(a: Vec<Json>) -> Json {
         Json::Array(a)
@@ -166,6 +181,14 @@ mod tests {
         assert_eq!(v.get("list").and_then(Json::as_array).map(<[Json]>::len), Some(2));
         assert_eq!(Json::from(String::from("s")).compact(), "\"s\"");
         assert_eq!(Json::object([("a", Json::Written(v.compact())), ("b", 1u32.into())]).compact(), format!("{{\"a\":{text},\"b\":1}}"));
+    }
+
+    #[test]
+    fn a_value_of_a_request_is_written_as_it_was_sent() {
+        let sent = r#"{"z":1,"a":[null,true,"é\n",123456789012345678901234567890,0.1,-2.5],"m":{}}"#;
+        assert_eq!(Json::from(&pyjson::parse(sent).unwrap()).compact(), sent);
+        // What only Python's JSON has is null in an answer, which has to be JSON for everybody.
+        assert_eq!(Json::from(&pyjson::parse("[NaN, Infinity, 1e2]").unwrap()).compact(), "[null,null,100.0]");
     }
 
     #[test]

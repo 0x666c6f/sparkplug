@@ -93,6 +93,13 @@ impl Outbox {
         Ok(())
     }
 
+    /// Takes a frame of the end of the stream, however long. The limit is for a client that falls further
+    /// and further behind; what comes last can repeat the whole answer, and nothing comes after it.
+    pub fn push_last(&mut self, frame: Bytes) -> Result<(), Gone> {
+        self.limit = usize::MAX;
+        self.push(frame)
+    }
+
     /// Whether the connection has taken everything there was.
     pub fn is_clear(&self) -> bool {
         self.held.is_empty()

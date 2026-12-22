@@ -16,6 +16,9 @@ use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected};
 use sparkplug_server::{router, AppState, Grammar, Outcome, ServerConfig, TokenSource};
 
+/// The endpoints that take a body.
+const POSTED: [&str; 5] = ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/tokenize", "/detokenize"];
+
 fn app(api_key: Option<&str>) -> axum::Router {
     let cfg = ServerConfig { api_key: api_key.map(Into::into), artifact_uuid: "3f9a1c2e".into(), max_body_bytes: 4096, ..server_config() };
     real(cfg, EngineOptions::default()).app
@@ -287,14 +290,15 @@ async fn a_model_is_found_by_its_name() {
 async fn a_wrong_method_is_a_405_that_names_the_right_one() {
     let app = app(None);
     let ask = |method: &str, path: &str| Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
-    for (method, path, allowed) in [
-        ("GET", "/v1/chat/completions", "POST"),
+    let read = POSTED.map(|path| ("GET", path, "POST"));
+    let others = [
         ("DELETE", "/v1/chat/completions?x=1", "POST"),
         ("POST", "/v1/models", "GET,HEAD"),
         ("DELETE", "/v1/models/spark", "GET,HEAD"),
         ("POST", "/healthz", "GET,HEAD"),
         ("PUT", "/metrics", "GET,HEAD"),
-    ] {
+    ];
+    for (method, path, allowed) in read.into_iter().chain(others) {
         let (status, headers, body) = call(&app, ask(method, path)).await;
         assert_eq!((status, code(&body).as_str()), (StatusCode::METHOD_NOT_ALLOWED, "method_not_supported"), "{method} {path}: {body}");
         assert!(headers.iter().any(|(k, v)| k == "allow" && v == allowed), "{method} {path}: {headers:?}");
@@ -327,26 +331,29 @@ async fn api_key_guards_the_api_but_not_health_or_metrics() {
     assert_eq!(call(&app, get("/healthz")).await.0, StatusCode::OK);
     assert_eq!(call(&app, get("/health")).await.0, StatusCode::OK);
     assert_eq!(call(&app, get("/metrics")).await.0, StatusCode::OK);
-    // Chat completions are guarded like the model list, before the body is looked at.
-    let (s, _, body) = call(&app, chat("{not json")).await;
-    assert_eq!((s, code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"));
-    let authorised = Request::post("/v1/chat/completions").header("authorization", "Bearer s3cret").body(Body::from("{not json")).unwrap();
-    let (s, _, body) = call(&app, authorised).await;
-    assert_eq!((s, code(&body).as_str()), (StatusCode::BAD_REQUEST, "invalid_json"));
+    // What takes a body is guarded like the model list, before the body is looked at.
+    for path in POSTED {
+        let sent = || Request::post(path).header("content-type", "application/json");
+        let (s, _, body) = call(&app, sent().body(Body::from("{not json")).unwrap()).await;
+        assert_eq!((s, code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"), "{path}");
+        let (s, _, body) = call(&app, sent().header("authorization", "Bearer s3cret").body(Body::from("{not json")).unwrap()).await;
+        assert_eq!((s, code(&body).as_str()), (StatusCode::BAD_REQUEST, "invalid_json"), "{path}");
+    }
 }
 
 #[tokio::test]
 async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     let app = app(None);
-    for path in ["/v1/embeddings", "/v1/responses", "/v1/messages", "/v1/tokenize", "/"] {
+    for path in ["/v1/embeddings", "/v1/responses/resp_1", "/v1/messages", "/v1/tokenize", "/"] {
         let (s, _, body) = call(&app, get(path)).await;
         assert_eq!((s, code(&body).as_str()), (StatusCode::NOT_FOUND, "not_found"), "{path}");
     }
     let big = format!(r#"{{"model":"spark","messages":[{{"role":"user","content":"{}"}}]}}"#, "x".repeat(8192));
-    let (s, _, body) = call(&app, chat(&big)).await;
-    assert_eq!((s, code(&body).as_str()), (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"));
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!((v["error"]["type"].as_str(), v["error"]["message"].as_str()), (Some("invalid_request_error"), Some("the body exceeds 4096 bytes")));
+    for path in POSTED {
+        let (s, v) = post(&app, path, &big).await;
+        assert_eq!((s, &v["error"]["code"]), (StatusCode::PAYLOAD_TOO_LARGE, &json!("request_too_large")), "{path}");
+        assert_eq!((&v["error"]["type"], &v["error"]["message"]), (&json!("invalid_request_error"), &json!("the body exceeds 4096 bytes")), "{path}");
+    }
 }
 
 async fn post(app: &axum::Router, path: &str, body: &str) -> (StatusCode, Value) {

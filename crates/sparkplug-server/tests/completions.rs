@@ -11,13 +11,6 @@ use sparkplug_server::{Grammar, ServerConfig, StreamGranularity};
 
 const PATH: &str = "/v1/completions";
 
-/// A request with these fields besides the model.
-fn body(fields: Value) -> String {
-    let mut body = json!({"model": "spark"});
-    body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
-    body.to_string()
-}
-
 /// A server that has one answer generated after the other: the first script is for the first choice.
 fn one_by_one(cfg: ServerConfig) -> Rig {
     scripted_over(cfg, EngineOptions { max_concurrency: 1, ..Default::default() })

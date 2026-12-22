@@ -1532,50 +1532,6 @@ async fn a61_a_prediction_changes_no_answer() {
 const EDIT: &str = r#""tools": [{"type": "function", "function": {"name": "edit", "parameters": {"type": "object",
     "properties": {"path": {"type": "string"}, "line": {"type": "integer"}}}}}]"#;
 
-/// What a model says in its own format: an answer after some reasoning, and one with two calls.
-fn answers(grammar: Grammar) -> [Vec<Vec<&'static str>>; 2] {
-    match grammar {
-        Grammar::Qwen4 => [
-            vec![vec!["Two pl"], vec!["us two.", "</think>", "It is"], vec![" four.", "<|im_end|>"]],
-            vec![
-                vec!["I need it.", "</think>", "Let me see.", "<tool_call>", "\n<function=ed"],
-                vec!["it>\n<parameter=path>\n75"],
-                vec!["001\n</parameter>\n<parameter=line>\n1", "2\n</parameter>\n</function>\n", "</tool_call>", "\n", "<tool_call>"],
-                vec!["\n<function=now>\n</function>\n", "</tool_call>", "<|im_end|>"],
-            ],
-        ],
-        Grammar::MuseGlimmer => [
-            vec![
-                vec![" to=se"],
-                vec!["lf", "<|message|>", "Two plus two.", "<|eom|>", "<|start|>", "assistant to=user", "<|message|>", "It is"],
-                vec![" four.", "<|eot|>"],
-            ],
-            vec![
-                vec![" to=self", "<|message|>", "I need it.", "<|eom|>", "<|start|>", "assistant to=commentary", "<|message|>", "Let me see."],
-                vec!["<|eom|>", "<|start|>", "assistant to=edit", "<|message|>", "<atem:function_calls>\n<atem:invoke name=\"edit\">\n<atem:para"],
-                vec![
-                    "meter name=\"path\">75001</atem:parameter>\n<atem:parameter name=\"line\">1",
-                    "2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
-                ],
-                vec![
-                    "<|eom|>",
-                    "<|start|>",
-                    "assistant to=now",
-                    "<|message|>",
-                    "<atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>",
-                    "<|eot|>",
-                ],
-            ],
-        ],
-    }
-}
-
-fn script<'a>(steps: &'a [Vec<&'static str>]) -> Vec<&'a [&'static str]> {
-    steps.iter().map(Vec::as_slice).collect()
-}
-
-const FORMATS: [Grammar; 2] = [Grammar::Qwen4, Grammar::MuseGlimmer];
-
 /// The prompt comes from the format's renderer, the answer is read in the format's marks, and the engine
 /// is told both tokens a turn can end with.
 #[tokio::test]

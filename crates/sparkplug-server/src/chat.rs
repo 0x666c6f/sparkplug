@@ -26,7 +26,7 @@ use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
 use crate::outbox::{outbox, Gone, Outbox};
 use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Markup, Piece, Reader};
-use crate::prompt::{token_text, Prompt, Start};
+use crate::prompt::{token_text, Conversation, Prompt, Start};
 use crate::schema::ChatRequest;
 use crate::stop::StopMatcher;
 use crate::{AppState, ReasoningField, StreamGranularity};
@@ -105,6 +105,8 @@ impl Cut {
 pub(crate) enum Listing {
     /// An object for every token: what it is, how likely it was, what else was.
     Tokens,
+    /// The same, for the tokens of the texts only, and by text: the form of `/v1/responses`.
+    Texts,
     /// Every token as a row of four columns: the form of `/v1/completions`.
     Columns,
 }
@@ -120,6 +122,16 @@ pub(crate) struct Reading {
     pub stop: Vec<String>,
     /// What becomes of the log-probabilities of the tokens, if they are asked for.
     pub logprobs: Option<Listing>,
+}
+
+/// The log-probabilities of the tokens of one text of an answer.
+struct TextLogprobs {
+    /// Which item of the answer the text is.
+    item: usize,
+    /// All of them, written out with commas between.
+    entries: String,
+    /// How much of that was handed over.
+    sent: usize,
 }
 
 /// One response being assembled: tokens go through the output parser, content through the stop
@@ -139,6 +151,8 @@ pub(crate) struct Turn {
     /// between: the objects in the first of these, or a column in each.
     logprobs: [String; 4],
     logprobs_pending: usize,
+    /// With [`Listing::Texts`]: those of each text of the answer, in order.
+    text_logprobs: Vec<TextLogprobs>,
     /// Characters of the text before the next token (`text_offset`).
     offset: usize,
     /// The log-probabilities of all tokens consumed, added up, as far as the engine reports them.
@@ -161,6 +175,7 @@ impl Turn {
             listing: reading.logprobs,
             logprobs: Default::default(),
             logprobs_pending: 0,
+            text_logprobs: vec![],
             offset: 0,
             likelihood: 0.0,
         };
@@ -292,6 +307,7 @@ impl Turn {
     fn list(&mut self, lp: &TokenLogprobs) {
         let row = match self.listing {
             None => return,
+            Some(Listing::Texts) => return self.list_text(lp),
             Some(Listing::Tokens) => vec![self.logprob_entry(lp)],
             Some(Listing::Columns) => self.logprob_row(lp).into(),
         };
@@ -304,24 +320,57 @@ impl Turn {
         self.logprobs_pending += 1;
     }
 
-    /// Hands over what was listed since the last call, empty or not; `None` if nothing was asked for.
+    /// Lists a token with the text it goes on with, or the one that begins with it.
+    fn list_text(&mut self, lp: &TokenLogprobs) {
+        if !self.parser.in_content() || self.tok.is_special(lp.token) {
+            return;
+        }
+        let item = self.items.len() - usize::from(matches!(self.items.last(), Some(Item::Content(_))));
+        let entry = self.logprob_entry(lp);
+        match self.text_logprobs.last_mut() {
+            Some(text) if text.item == item => {
+                text.entries.push(',');
+                entry.write(&mut text.entries);
+            }
+            _ => self.text_logprobs.push(TextLogprobs { item, entries: entry.compact(), sent: 0 }),
+        }
+    }
+
+    /// The log-probabilities of the text that is item `item` of the answer: a list, empty if nobody asked.
+    pub fn text_logprobs(&self, item: usize) -> Json {
+        let text = self.text_logprobs.binary_search_by_key(&item, |text| text.item);
+        Json::Written(format!("[{}]", text.map_or("", |at| &self.text_logprobs[at].entries)))
+    }
+
+    /// Those that have come since the last call.
+    pub fn new_text_logprobs(&mut self, item: usize) -> Json {
+        let Ok(at) = self.text_logprobs.binary_search_by_key(&item, |text| text.item) else { return Json::Array(vec![]) };
+        let text = &mut self.text_logprobs[at];
+        let new = &text.entries[std::mem::replace(&mut text.sent, text.entries.len())..];
+        Json::Written(format!("[{}]", new.strip_prefix(',').unwrap_or(new)))
+    }
+
+    /// Hands over what was listed since the last call, empty or not; `None` if nothing was asked for, or
+    /// if it is kept by text.
     pub fn take_logprobs(&mut self) -> Option<Json> {
-        let listing = self.listing?;
         self.logprobs_pending = 0;
         let [first, second, third, fourth] = std::mem::take(&mut self.logprobs);
         let list = |entries: String| Json::Written(format!("[{entries}]"));
-        Some(match listing {
-            Listing::Tokens => Json::object([("content", list(first))]),
+        match self.listing? {
+            Listing::Texts => None,
+            Listing::Tokens => Some(Json::object([("content", list(first))])),
             Listing::Columns => {
-                Json::object([("text_offset", list(first)), ("token_logprobs", list(second)), ("tokens", list(third)), ("top_logprobs", list(fourth))])
+                Some(Json::object([("text_offset", list(first)), ("token_logprobs", list(second)), ("tokens", list(third)), ("top_logprobs", list(fourth))]))
             }
-        })
+        }
     }
 
-    /// `{"token", "logprob", "bytes"}` of a token. A special token has no bytes.
+    /// `{"token", "logprob", "bytes"}` of a token. A special token has no bytes, which `/v1/responses` has
+    /// no `null` for.
     fn token_json(&self, id: TokenId, logprob: f32) -> Json {
         let text = token_text(self.tok.as_ref(), id);
         let bytes = match self.tok.is_special(id) {
+            true if self.listing == Some(Listing::Texts) => Json::Array(vec![]),
             true => Json::Null,
             false => Json::Array(self.tok.token_bytes(id).iter().map(|&b| Json::from(b as u32)).collect()),
         };
@@ -428,7 +477,7 @@ pub(crate) trait Shape: Send + Sync + 'static {
     /// The stream is open; nothing is generated yet.
     fn open(&mut self, _run: &mut Run, _out: &mut Vec<Bytes>) {}
     /// The first token of choice `i` is on the way.
-    fn begin(&mut self, run: &mut Run, i: usize, out: &mut Vec<Bytes>);
+    fn begin(&mut self, _run: &mut Run, _i: usize, _out: &mut Vec<Bytes>) {}
     /// What a step brought for choice `i`: maybe nothing to read.
     fn pieces(&mut self, run: &mut Run, i: usize, pieces: &[Piece], out: &mut Vec<Bytes>);
     /// Choice `i` is complete.
@@ -476,6 +525,8 @@ pub(crate) struct Choice {
     cached_tokens: u32,
     /// `finish_reason`, once it is complete.
     pub finish: Option<&'static str>,
+    /// Whether it ends where its budget, or the context, did.
+    pub cut_short: bool,
     /// When its last delta was sent.
     last_delta: Option<Instant>,
 }
@@ -677,6 +728,7 @@ impl Run {
         let choice = &mut self.choices[i];
         choice.stage = Stage::Over;
         choice.finish = Some(choice.turn.finish_reason(engine));
+        choice.cut_short = engine == Some(FinishReason::Length);
         self.live.retain(|&live| live != i);
         // There is room in the engine now.
         self.ask_again = None;
@@ -867,7 +919,7 @@ fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiError> 
     let choice = |prompt: &GenerateRequest, seed: u64| {
         let (turn, first) = Turn::new(s, &reading, seed);
         let prompt_tokens = prompt.prompt.len() as u32;
-        Choice { turn, first, stage: Stage::Waiting, begun: false, prompt_tokens, cached_tokens: 0, finish: None, last_delta: None }
+        Choice { turn, first, stage: Stage::Waiting, begun: false, prompt_tokens, cached_tokens: 0, finish: None, cut_short: false, last_delta: None }
     };
     let choices: Vec<Choice> = prompts.iter().flat_map(|p| std::iter::repeat_n(p, n)).map(|p| choice(p, next_random(&mut ids))).collect();
     let mut run = Run {
@@ -1053,7 +1105,7 @@ async fn deliver<S: Shape>(run: &mut Run, shape: &mut S, out: &mut Outbox, conn:
             Err(e) => shape.fail(run, &e, &mut frames),
         }
         for frame in frames.drain(..) {
-            out.push(frame)?;
+            out.push_last(frame)?;
         }
         // The request is over and its slots free; the client still gets what it has not taken yet.
         return tokio::select! {
@@ -1075,10 +1127,10 @@ pub(crate) const SSE_DONE: &[u8] = b"data: [DONE]\n\n";
 
 /// How many tool calls the answer may have: none with `tool_choice: "none"`, which is also what a
 /// request without tools means, and one with `parallel_tool_calls: false` (§6.5).
-fn max_tool_calls(req: &ChatRequest) -> usize {
-    if !req.prompt.has_tools() {
+pub(crate) fn max_tool_calls(prompt: &Conversation, parallel: bool) -> usize {
+    if !prompt.has_tools() {
         0
-    } else if req.parallel_tool_calls {
+    } else if parallel {
         usize::MAX
     } else {
         1
@@ -1208,7 +1260,13 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let (cfg, info) = (s.config(), s.engine().info());
     let mut req = ChatRequest::parse(body, &s.limits())?;
     let Prompt { tokens, start, markup } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
-    let reading = Reading { markup, start, max_calls: max_tool_calls(&req), stop: req.common.stop.clone(), logprobs: req.logprobs.map(|_| Listing::Tokens) };
+    let reading = Reading {
+        markup,
+        start,
+        max_calls: max_tool_calls(&req.prompt, req.parallel_tool_calls),
+        stop: req.common.stop.clone(),
+        logprobs: req.logprobs.map(|_| Listing::Tokens),
+    };
     let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
     let generate = s.generate(tokens, req.max_tokens, req.logprobs, &req.common);
     // More than an answer can have is nothing to hold in memory.
