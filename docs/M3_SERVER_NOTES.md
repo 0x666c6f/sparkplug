@@ -412,8 +412,6 @@ the decisions a client meets:
 
 Since W6:
 
-- **What came of a `prediction`.** The usage fields `accepted_prediction_tokens` and `rejected_prediction_tokens`
-  need numbers from the engine. Its `Usage` has the fields, but it does not count yet and leaves them at 0.
 - **`echo` with `logprobs`**, which evaluation harnesses use to score a text, needs the log-probabilities of
   the prompt's tokens from the engine.
 - **A drain while choices of a request still wait in the server** fails that request with `shutting_down`:
@@ -432,3 +430,5 @@ Done since, and once on this list:
 - **Five series** that were missing: `cold_start_seconds` and `weights_bytes`, which `sparkplug serve` sets
   (0ea8a8d), and `head_steps_total`, `head_screen_fallback_total` and `head_audit_disagreements_total`,
   which the engine counts (2e6e61a).
+- **What came of a `prediction`**: `usage` has `accepted_prediction_tokens` and `rejected_prediction_tokens`.
+  The engine's host drafter counts them, so both are 0 without `--drafter hybrid`.

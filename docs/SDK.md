@@ -90,9 +90,10 @@ change = "Double the timeout. Answer with the whole file, and with nothing else.
 print(client.chat(f"{change}\n\n{code}", prediction=code, temperature=0).text)
 ```
 
-The prediction never changes the answer. It makes it faster on a server that runs with `--host-drafter hybrid`: that
+The prediction never changes the answer. It makes it faster on a server that runs with `--drafter hybrid`: that
 drafter copies from it, so a step can emit several tokens where the answer goes as predicted. Without that option, the
-default, the server reads and checks a prediction and does nothing with it.
+default, the server reads and checks a prediction and does nothing with it. How many of its tokens the answer had is
+`accepted_prediction_tokens`, in `answer.raw["usage"]["completion_tokens_details"]`.
 
 [`edit_file.py`](../sdk/python/examples/edit_file.py) shows the difference, and writes the file with `--write`:
 
@@ -278,7 +279,6 @@ every 15 s, however long the queue or the prompt is.
   conversation, as `answer.message` and `response.output` do, or the cache does not find the prompt again. Which
   `reasoning_effort` there is depends on [the model](#prompts-as-the-model-reads-them). There are no summaries.
 - **The same `seed` gives the same answer** to the same request. OpenAI's API makes no promise of that.
-- **`usage` has no `accepted_prediction_tokens`** and no `rejected_prediction_tokens`.
 - **Fields the server does not know are ignored**, unless it runs with `--strict-requests`. The client checks the names
   of its options for that reason. `extra={...}` sends a field that it does not know.
 - **There is more**: `top_k`, `min_p`, `repetition_penalty`, `continue_final_message`, the prefix cache (`x_cache`), the

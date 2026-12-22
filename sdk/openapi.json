@@ -1768,7 +1768,7 @@
             "$ref": "#/components/schemas/Content"
           }
         },
-        "description": "What the answer is going to be for the most part, e.g. the file that is to be edited. It is there to make the answer faster and never changes it. A server without `--host-drafter hybrid` does nothing with it."
+        "description": "What the answer is going to be for the most part, e.g. the file that is to be edited. It is there to make the answer faster and never changes it. A server without `--drafter hybrid` does nothing with it."
       },
       "ChatCompletionRequest": {
         "allOf": [

@@ -346,9 +346,9 @@ not (invariant I8). On any other server these are notes.
 53 checks pass, and 54 on a server with an API key. In Muse's format 49 pass and four are not judged, because that model
 never says a word. Beyond that:
 
-- **Two differences from OpenAI are reported as notes.** A tool call cut off by `max_tokens` ends with `tool_calls`, not
-  `length`, which is on purpose ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md), item 10). And `usage` does not say how much
-  of a prediction was accepted (`accepted_prediction_tokens`).
+- **Two differences from OpenAI were reported as notes.** A tool call cut off by `max_tokens` ends with `tool_calls`, not
+  `length`, which is on purpose ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md), item 10). And `usage` did not say how much
+  of a prediction was accepted (`accepted_prediction_tokens`); since then it does.
 - **One is not looked at**: `created` in `/v1/models` is the time of the request, so it changes from call to call.
 
 ## 8. The needle: `needle_suite.py`

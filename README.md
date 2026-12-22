@@ -12,7 +12,7 @@
 
 - **Single-file `.splug` artifacts** — convert SafeTensors checkpoints once; inspect or verify integrity with `sparkplug convert --inspect` / `--verify`.
 - **Full-step CUDA Graphs & custom `sm_121a` kernels** — minimal host overhead in Rust (`sparkplug-core`, `sparkplug-cuda`), keeping decode bound by GB10 memory bandwidth.
-- **Exact speculative decoding** — MTP (`--mtp-k 0..=7`), adaptive `--k-policy auto`, and optional `--host-drafter hybrid` (zero-KL: identical output tokens at `T = 0`).
+- **Exact speculative decoding** — MTP (`--mtp-k 0..=7`), adaptive `--k-policy auto`, and optional `--drafter hybrid` (zero-KL: identical output tokens at `T = 0`).
 - **Continuous batching & prefix cache** — up to 16 concurrent slots (`--max-concurrency`), in-memory KV checkpoints, optional RAM tier (`--ram-tier`) and SSD prefix cache (`--ssd-cache-*`).
 - **OpenAI-compatible HTTP server** — `/v1/chat/completions` (SSE streaming, reasoning, tool calls, structured output), `/v1/completions`, `/v1/responses`, `/v1/models`, `/tokenize`, `/detokenize`, `/healthz`, `/metrics` (Prometheus), and `/openapi.json`.
 - **Built-in diagnostics & observability** — `sparkplug doctor` preflight checks, Prometheus metrics, OTLP traces (`--otlp-endpoint`), and production self-check guards (`--self-check`).
@@ -218,7 +218,7 @@ Every CLI flag can also be passed via environment variable or a TOML file (`--co
 | `--max-concurrency` | `SPARKPLUG_MAX_CONCURRENCY` | `8` | Concurrent active requests (`1..=16`) |
 | `--mtp-k` | `SPARKPLUG_MTP_K` | `2` | MTP draft depth (`0..=7`; `0` disables speculative decoding) |
 | `--k-policy` | `SPARKPLUG_K_POLICY` | `auto` (`serve`) / `fixed` (`run`, `bench`) | Adaptive (`auto`) or fixed draft count per step |
-| `--host-drafter` | `SPARKPLUG_HOST_DRAFTER` | `off` | Host-side drafter alongside MTP (`off` or `hybrid`) |
+| `--drafter` | `SPARKPLUG_DRAFTER` | `mtp` | Who drafts: the MTP drafter alone, or also the text a request has seen so far (`mtp` or `hybrid`) |
 | `--step-batch` | `SPARKPLUG_STEP_BATCH` | `8` | Maximum batch size per decode step (`1..=8`) |
 | `--checkpoint-budget` | `SPARKPLUG_CHECKPOINT_BUDGET` | `4GiB` | In-memory prefix-cache checkpoint budget |
 | `--ram-tier` | `SPARKPLUG_RAM_TIER` | `0` | Optional host-RAM prefix-cache tier size |

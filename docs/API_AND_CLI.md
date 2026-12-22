@@ -107,10 +107,10 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--max-concurrency N` | `8` | requests decoded at once, 1 ≤ N ≤ 16 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised); 1 = the B = 1 fast path only |
 | `--step-batch N` | `8` | the most decoding slots one step program advances together, 1 ≤ N ≤ 8; 1 = a program per slot, one after the other. The tokens are the same either way. Also on `run` and `bench` |
 | `--k-policy auto\|fixed` | `auto`; `fixed` on `run` and `bench` | who picks how many drafts a step verifies: the engine, for each step program, by what a row brings and costs ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)), or nobody. A request that names its K (`x_mtp_k`) has that one. The tokens are the same either way |
-| `--step-costs NAME=MS,…` | a GB10's | what a step takes on this machine, for `--k-policy auto`: any of `pass`, `row`, `batch`, `entry`, `draft`, `draft-entry` (ADR-003). Also on `run` and `bench` |
+| `--step-costs FILE\|NAME=MS,…` | a GB10's | what the steps take on this machine, for `--k-policy auto`: a JSON file with a time for every step program, as `tools/step_sim --json` writes it, or a line through them, any of `pass`, `row`, `batch`, `entry`, `draft`, `draft-entry` ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)). Also `SPARKPLUG_STEP_COSTS`, and on `run` and `bench` |
 | `--mtp-full-batch N` | `3` | with `--k-policy fixed`, and for requests that name their K: the most slots of a step program that makes so many drafts for each, 0 ≤ N ≤ 8; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are the same either way. Also on `run` and `bench` |
-| `--host-drafter off\|hybrid` | `off` | `hybrid`: where a request's text repeats itself, the host drafts the rest of the repetition ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.4). The tokens are the same either way. Also on `run` and `bench` |
-| `--host-drafts N` | `7` with a host drafter | the most drafts of a window that the host writes, 1 ≤ N ≤ 7: the host drafter's, and the text a response format leaves no choice about. Beyond 2, every slot keeps a state ring of N + 2 entries of 28.4 MB instead of 4. Also on `run` and `bench` |
+| `--drafter mtp\|hybrid` | `mtp` | who drafts: the model's MTP drafter, or `hybrid`, beside it the text that a request has seen: where that repeats itself, or goes as the request's `prediction` has it, the host drafts how it goes on ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.4). The tokens are the same either way. Also `SPARKPLUG_DRAFTER`, and on `run` and `bench`. Its earlier name, `--host-drafter off\|hybrid`, still works |
+| `--host-drafts N` | `7` with `--drafter hybrid` | the most drafts of a window that the host writes, 1 ≤ N ≤ 7: the host drafter's, and the text a response format leaves no choice about. Beyond 2, every slot keeps a state ring of N + 2 entries of 28.4 MB instead of 4. Also on `run` and `bench` |
 | `--slots N` | `--max-concurrency` | slots in the prefix cache, including the ones active requests hold; active requests ≤ min(max-concurrency, slots) |
 | `--checkpoint-budget SIZE` | `4GiB` | bytes for GDP checkpoints |
 | `--ram-tier SIZE` | `0` (off) | RAM, taken at start-up, for what the slots lose ([ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)): a conversation pushed out of its slot goes on where it was. What conversations share is kept once. `1GiB` holds 180,608 tokens of KV rows, or fewer and GDP checkpoints; a size too small for one restore point exits 2. Also `SPARKPLUG_RAM_TIER`, and on `run` and `bench` |
@@ -237,7 +237,7 @@ as the server. `--show-reasoning` is not built (§1.4).
 | `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `runtime_profile`, `mean_a`, `cache`, `itl_us`) |
 | `--stats` | off | print the runtime profile, TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
-| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring` | as `serve` | |
+| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
@@ -293,7 +293,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--trace-out FILE.jsonl` | none | JSONL flight record of the run, as `serve` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 0 when at least one gate was judged and all of them passed; 8 when one failed or was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend) |
-| `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--no-telemetry`, router flags | as `serve` | |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|
@@ -459,7 +459,7 @@ Not provided in version 1: `/v1/embeddings`, Anthropic `/v1/messages` ([SPEC.md]
 | `presence_penalty`, `frequency_penalty` | number | yes | host sampler |
 | `repetition_penalty` | number | extension | host sampler |
 | `n` | integer 1–128 | yes | that many answers to one evaluation of the prompt. The first is the one `n: 1` gives; the seeds of the others follow from its seed. A request has no more answers generated at a time than `--max-concurrency` |
-| `prediction` | `{"type":"content","content":…}` | yes | a text the answer will probably repeat, such as the file it edits: a string, or an array of text parts. A hint for the host drafter, and without `--host-drafter` it has no effect; no answer changes |
+| `prediction` | `{"type":"content","content":…}` | yes | a text the answer will probably repeat, such as the file it edits: a string, or an array of text parts. The host drafts from it, from the first token on, where the server runs with `--drafter hybrid`; otherwise it has no effect. No answer changes. `usage` says how much of it the answer had (§6.2) |
 | `response_format` | `{"type":"text"}` \| `{"type":"json_object"}` \| `{"type":"json_schema","json_schema":{name, schema, strict}}` | yes | the content is JSON that conforms, or the request is refused (§6.5) |
 | `user`, `metadata`, `store` | | accepted, ignored | |
 | `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K; without it the server's `mtp_k` (§6.6) |
@@ -498,7 +498,7 @@ rejected with 400 `context_length_exceeded`; `max_tokens` is clamped to the rema
   "usage": {
     "prompt_tokens": 5633, "completion_tokens": 256, "total_tokens": 5889,
     "prompt_tokens_details": {"cached_tokens": 5632},
-    "completion_tokens_details": {"reasoning_tokens": 120}
+    "completion_tokens_details": {"reasoning_tokens": 120, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0}
   }
 }
 ```
@@ -508,6 +508,10 @@ rejected with 400 `context_length_exceeded`; `max_tokens` is clamped to the rema
 - `finish_reason`: `stop` (EOS or a stop string), `length` (`max_tokens` or context exhausted),
   `tool_calls` (§6.5).
 - `completion_tokens` counts every emitted token, including reasoning and special tokens.
+- `accepted_prediction_tokens` are the tokens of the request's `prediction` that the answer has, and
+  `rejected_prediction_tokens` the others; the latter are not in `completion_tokens`. Both are 0 without a
+  prediction, on a server without `--drafter hybrid`, and where the server ends the answer itself, at a string
+  of `stop` or a tool call too many.
 - `system_fingerprint` is `spk-` followed by the first 8 hex digits of the artifact UUID.
 - With `n > 1`, `choices` has an entry for each answer, by `index`. `usage` counts the prompt once and the
   tokens of all answers.
@@ -820,7 +824,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `decode_step_seconds`, `batch_step_seconds` | histogram | | one slot's decode step; the decode steps of one tick over all decoding slots, without the tick's prefill pass |
 | `decode_tokens_per_second` | gauge | | last finished request, decode only |
 | `prefill_tokens_per_second` | gauge | | last finished request |
-| `decode_step_by_shape_seconds` | histogram | `streams`, `k`, `source` (`none`, `mtp`, `lookup`, `forced`) | `decode_step_seconds` by the decoding slots of the tick, the drafts in the window and who proposed them; shapes that ran |
+| `decode_step_by_shape_seconds` | histogram | `streams`, `k`, `source` (`none`, `mtp`, `lookup`, `prediction`, `forced`) | `decode_step_seconds` by the decoding slots of the tick, the drafts in the window and who proposed them; shapes that ran |
 | `draft_tokens_total`, `draft_tokens_accepted_total` | counter | `streams`, `k`, `source`, `position` (`0` … `6`) | drafts verified, and those accepted, from any source |
 | `mtp_drafted_total` | counter | `position` (`0` … `6`) | drafts of the MTP drafter verified |
 | `mtp_accepted_total` | counter | `position` (`0` … `6`) | those accepted |
