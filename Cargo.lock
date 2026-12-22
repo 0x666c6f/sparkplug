@@ -828,6 +828,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-dashboard"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "futures-core",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "sparkplug-diag"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
+ "sparkplug-server",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "sparkplug-dualstream"
 version = "0.1.0"
 dependencies = [
@@ -885,6 +915,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-live"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "libc",
+ "serde",
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "sparkplug-models"
 version = "0.1.0"
 dependencies = [
@@ -905,6 +950,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-otlp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "sparkplug-prune"
 version = "0.1.0"
 dependencies = [
@@ -917,19 +975,6 @@ dependencies = [
  "sparkplug-core",
  "sparkplug-format",
  "tempfile",
-]
-
-[[package]]
-name = "sparkplug-otlp"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "sparkplug-core",
- "sparkplug-format",
- "sparkplug-models",
- "tempfile",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
