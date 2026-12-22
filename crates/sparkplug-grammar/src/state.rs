@@ -78,6 +78,24 @@ impl GrammarState {
         self.cursor.at == At::Ended
     }
 
+    /// Writes the bytes that must follow, up to the first place where there is a choice or where the
+    /// text may end, and returns how many. The state does not move.
+    ///
+    /// How much is certain depends on the [options](crate::GrammarOptions): where whitespace, the
+    /// order of members or escapes are free, hardly anything is.
+    pub fn forced(&mut self, out: &mut [u8]) -> usize {
+        let (mut cursor, len) = (self.cursor, self.heap.len());
+        let mut n = 0;
+        while n < out.len() {
+            let Some(b) = self.grammar.only_byte(&mut self.heap, &cursor) else { break };
+            self.grammar.step(&mut self.heap, &mut cursor, b);
+            out[n] = b;
+            n += 1;
+        }
+        self.heap.truncate(len);
+        n
+    }
+
     /// Remembers this position.
     pub fn checkpoint(&mut self) -> Checkpoint {
         self.serial += 1;

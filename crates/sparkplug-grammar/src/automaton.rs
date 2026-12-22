@@ -13,7 +13,7 @@ use crate::grammar::{has, part, Array, Grammar, Leaf, Object};
 use crate::number::Num;
 use crate::options::Whitespace;
 use crate::schema::{FALSE, NULL, TRUE};
-use crate::text::{Chars, Turn, ROOT as TRIE_ROOT};
+use crate::text::{Chars, Strings, Turn, ROOT as TRIE_ROOT};
 use crate::NONE;
 
 /// Words of a level before its threads: the level around it, what it is, how many threads it has,
@@ -80,6 +80,22 @@ impl Text {
         Text { chars: Chars::default(), odd: false, node, room, count: 0, hash: 0 }
     }
 
+    /// Takes one byte, and may then have to be a declared string.
+    #[inline]
+    pub fn step(&mut self, b: u8, strings: &Strings) -> Turn {
+        let turn = self.chars.step(b);
+        if let Turn::Char { char, short } = turn {
+            self.node = strings.child(self.node, char);
+            self.count = self.count.saturating_add(1);
+            self.odd |= !short;
+            self.hash = mix(self.hash, char);
+            if self.room != NONE {
+                self.room = self.room.saturating_sub(1);
+            }
+        }
+        turn
+    }
+
     /// Whether the text may go on as something else than a declared string.
     pub fn is_free(&self) -> bool {
         self.room > !self.chars.at_boundary() as u32
@@ -134,16 +150,7 @@ impl Grammar {
     pub(crate) fn step(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
         match &mut c.at {
             At::InString(text) | At::InName(text) => {
-                let turn = text.chars.step(b);
-                if let Turn::Char { char, short } = turn {
-                    text.node = self.strings.child(text.node, char);
-                    text.count = text.count.saturating_add(1);
-                    text.odd |= !short;
-                    text.hash = mix(text.hash, char);
-                    if text.room != NONE {
-                        text.room = text.room.saturating_sub(1);
-                    }
-                }
+                let turn = text.step(b, &self.strings);
                 let text = *text;
                 match turn {
                     Turn::Broken => false,
@@ -528,6 +535,79 @@ impl Grammar {
         c.level = at as u32;
         c.at = At::Colon;
         threads > 0
+    }
+
+    /// The number of characters after which the text, if it ends there, may be one that the state
+    /// tells from others: a declared string, or a name the object already has. Bit n is for n more
+    /// characters, and bit 63 also for more than that.
+    pub(crate) fn known_ahead(&self, heap: &[u32], c: &Cursor, text: &Text) -> u64 {
+        let mut ahead = self.strings.ahead(text.node);
+        if let At::InName(_) = c.at {
+            let names = undeclared(heap, self.level(heap, c.level).last);
+            ahead |= names.filter_map(|name| name[3].checked_sub(text.count)).fold(0, |bits, n| bits | 1 << n.min(63));
+        }
+        ahead
+    }
+
+    /// Whether the text, if it ends here, is one that the state tells from others.
+    pub(crate) fn is_known(&self, heap: &[u32], c: &Cursor, text: &Text) -> bool {
+        self.strings.rank(text.node) != NONE || matches!(c.at, At::InName(_)) && self.seen(heap, self.level(heap, c.level).last, text)
+    }
+
+    /// The text of `c`, a string or a name, when it has ended after `more` characters as one that
+    /// the state does not tell from others.
+    pub(crate) fn unknown(&self, c: &Cursor, text: &Text, more: u32) -> Text {
+        // No name has so many characters, so this one is not one of those before it.
+        let count = if let At::InName(_) = c.at { u32::MAX } else { text.count.saturating_add(more) };
+        Text { chars: Chars::default(), node: NONE, count, hash: 0, ..*text }
+    }
+
+    /// Splits sets of numbers of characters, given as bits, until a string that is not a declared
+    /// one ends in the same state after any number of a set.
+    pub(crate) fn split_by_length(&self, heap: &[u32], c: &Cursor, text: &Text, sets: &mut [u64; 64], len: &mut usize) {
+        if let At::InName(_) = c.at {
+            return;
+        }
+        self.each_leaf(heap, c.level, |leaf| {
+            let mut passing = 0u64;
+            for (least, most) in part(&self.lengths, leaf.lengths) {
+                let (from, to) = (least.saturating_sub(text.count), most.checked_sub(text.count).map(|n| n.min(63)));
+                if let Some(to) = to.filter(|to| from <= *to) {
+                    passing |= u64::MAX << from & u64::MAX >> (63 - to);
+                }
+            }
+            for i in 0..*len {
+                let (inside, outside) = (sets[i] & passing, sets[i] & !passing);
+                if inside != 0 && outside != 0 {
+                    (sets[i], sets[*len]) = (inside, outside);
+                    *len += 1;
+                }
+            }
+        });
+    }
+
+    /// The only byte that may follow, if there is no other and the text cannot end here.
+    pub(crate) fn only_byte(&self, heap: &mut Vec<u32>, c: &Cursor) -> Option<u8> {
+        let mut only = None;
+        // Whether the byte is not a second one that may follow.
+        let mut test = |b: u8| {
+            let len = heap.len();
+            let follows = only != Some(b) && self.step(heap, &mut c.clone(), b);
+            heap.truncate(len);
+            if follows && only.is_some() {
+                return false;
+            }
+            only = if follows { Some(b) } else { only };
+            true
+        };
+        let single = match c.at {
+            // At least the other letters may follow.
+            At::InString(text) | At::InName(text) if text.chars.at_boundary() && text.room > 1 => false,
+            At::InString(text) | At::InName(text) if text.chars.at_boundary() => test(b'"') && test(b'\\') && self.strings.first_bytes(text.node).all(test),
+            At::InString(_) | At::InName(_) => (0..=255).all(test),
+            _ => b" \t\n\r\"{}[],:-+.0123456789nulfasetrE".iter().all(|b| test(*b)),
+        };
+        only.filter(|_| single && !self.can_end(heap, c))
     }
 
     /// Drops from the heap everything that is not part of the state.

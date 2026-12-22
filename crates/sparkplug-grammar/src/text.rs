@@ -263,8 +263,8 @@ pub(crate) struct Strings {
     /// Per node: the ranks below it, the first being the string that ends here if `ends`.
     below: Vec<(u32, u32)>,
     ends: Vec<bool>,
-    /// Characters per string.
-    lengths: Vec<u32>,
+    /// Per node: bit n if a string ends n characters further on; bit 63 also for more than that.
+    ahead: Vec<u64>,
 }
 
 pub(crate) const ROOT: u32 = 0;
@@ -274,7 +274,7 @@ impl Strings {
     pub fn new(sorted: &[&str]) -> Strings {
         debug_assert!(sorted.windows(2).all(|w| w[0] < w[1]));
         let text: Vec<Vec<u32>> = sorted.iter().map(|s| s.chars().map(|c| c as u32).collect()).collect();
-        let mut s = Strings { lengths: text.iter().map(|t| t.len() as u32).collect(), ..Strings::default() };
+        let mut s = Strings::default();
         s.chars.push(0);
         s.below.push((0, text.len() as u32));
         // Breadth first, so that the children of a node are consecutive.
@@ -298,6 +298,14 @@ impl Strings {
             node += 1;
         }
         s.children.push(s.below.len() as u32);
+        s.ahead = s.ends.iter().map(|ends| *ends as u64).collect();
+        // Children come after their parents.
+        for node in (0..s.ends.len()).rev() {
+            for child in s.children[node]..s.children[node + 1] {
+                let further = s.ahead[child as usize];
+                s.ahead[node] |= further << 1 | further & 1 << 63;
+            }
+        }
         s
     }
 
@@ -318,13 +326,15 @@ impl Strings {
         }
     }
 
-    /// The ranks of the strings that begin with the content up to `node`.
+    /// How many characters after the content up to `node` a string ends: bit n for n, and bit 63
+    /// also for more.
     #[inline]
-    pub fn below(&self, node: u32) -> (u32, u32) {
+    pub fn ahead(&self, node: u32) -> u64 {
         if node == NONE {
-            return (0, 0);
+            0
+        } else {
+            self.ahead[node as usize]
         }
-        self.below[node as usize]
     }
 
     /// The rank of the string that ends at `node`, or [`NONE`].
@@ -334,10 +344,6 @@ impl Strings {
             return self.below[node as usize].0;
         }
         NONE
-    }
-
-    pub fn length(&self, rank: u32) -> u32 {
-        self.lengths[rank as usize]
     }
 
     /// Whether `wanted` holds for some range of ranks that, together, are the strings that the
@@ -365,17 +371,11 @@ impl Strings {
         })
     }
 
-    /// The first bytes that lead from `node` to a declared string, at a boundary between
-    /// characters: one per child if `short`, and the backslash of an escape.
-    pub fn first_bytes(&self, node: u32, mut push: impl FnMut(u8)) {
-        if node == NONE {
-            return;
-        }
-        let (start, end) = self.children(node);
-        for c in &self.chars[start..end] {
-            let c = char::from_u32(*c).expect("characters of a string");
-            push(c.encode_utf8(&mut [0; 4]).as_bytes()[0]);
-        }
+    /// The first bytes of the characters that lead from `node` to a string, in ascending order and
+    /// perhaps repeated.
+    pub fn first_bytes(&self, node: u32) -> impl Iterator<Item = u8> + '_ {
+        let (start, end) = if node == NONE { (0, 0) } else { self.children(node) };
+        self.chars[start..end].iter().map(|c| char::from_u32(*c).expect("a character of a string").encode_utf8(&mut [0; 4]).as_bytes()[0])
     }
 }
 
@@ -511,23 +511,30 @@ mod tests {
 
     #[test]
     fn the_trie_finds_every_string_and_no_other() {
-        let mut list = vec!["", "a", "ab", "abc", "b", "name", "names", "né", "né€", "😀", "\"q\""];
+        let long = "n".repeat(100);
+        let mut list = vec!["", "a", "ab", "abc", "b", "name", "names", "né", "né€", "😀", "\"q\"", &long];
         list.sort();
         let s = Strings::new(&list);
         let walk = |text: &str| text.chars().fold(ROOT, |n, c| s.child(n, c as u32));
         for (rank, text) in list.iter().enumerate() {
-            assert_eq!((s.rank(walk(text)), s.length(rank as u32)), (rank as u32, text.chars().count() as u32), "{text}");
+            assert_eq!(s.rank(walk(text)), rank as u32, "{text}");
         }
-        for text in ["n", "nam", "namesx", "c", "é", "\""] {
+        for text in ["nam", "namesx", "c", "é", "\""] {
             assert_eq!(s.rank(walk(text)), NONE, "{text}");
         }
-        for text in ["", "a", "n", "na", "né", "x"] {
-            let (lo, hi) = s.below(walk(text));
-            let want: Vec<&str> = list.iter().copied().filter(|t| t.starts_with(text)).collect();
-            assert_eq!(&list[lo as usize..hi as usize], want, "{text}");
+        for text in ["", "a", "n", "na", "né", "x", &long[..36], &long[..37], &long[..38]] {
+            let below: Vec<&str> = list.iter().filter_map(|t| t.strip_prefix(text)).collect();
+            let ahead = below.iter().fold(0, |bits, rest| bits | 1u64 << rest.chars().count().min(63));
+            assert_eq!(s.ahead(walk(text)), ahead, "{text}");
+            let mut first: Vec<u8> = s.first_bytes(walk(text)).collect();
+            first.dedup();
+            let mut want: Vec<u8> = below.iter().filter_map(|rest| rest.bytes().next()).collect();
+            want.sort();
+            want.dedup();
+            assert_eq!(first, want, "{text}");
         }
-        assert_eq!(Strings::new(&[]).below(ROOT), (0, 0));
-        assert_eq!(Strings::new(&[]).child(ROOT, 97), NONE);
+        let none = Strings::new(&[]);
+        assert_eq!((none.ahead(ROOT), none.child(ROOT, 97), none.rank(ROOT), none.first_bytes(ROOT).count()), (0, NONE, NONE, 0));
     }
 
     #[test]
