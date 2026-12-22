@@ -200,6 +200,54 @@ fn a_conversation_that_lost_its_slot_goes_on_where_it_stopped() {
     }
 }
 
+/// Conversations under one system prompt take turns in a slot, and what they share ends exactly at a checkpoint.
+/// A request that drafts does not start there, because the drafter's row before that place was made with the
+/// other conversation's token. What the tier has of the request behind it is there all the same.
+#[test]
+fn where_conversations_part_a_slot_does_not_hide_what_the_tier_has() {
+    for shared in [190, 192] {
+        let w = Warm::new(Setup::default());
+        let sys = stream(1, shared - 1);
+        let mut conversations = [2, 3].map(|c| prompt_of(&[&sys, &stream(c, 300)]));
+        let mut resume = [0; 2];
+        for turn in 0..3u32 {
+            for (c, prompt) in conversations.iter_mut().enumerate() {
+                let got = w.turn(prompt, 10);
+                println!("{shared} shared, turn {turn}, conversation {c}: resumed at {} of {}", got.cached, prompt.len());
+                assert!(turn == 0 || got.cached == resume[c], "{shared} shared, conversation {c}, turn {turn}: {} for {}", got.cached, resume[c]);
+                resume[c] = resume_point(prompt, &got);
+                *prompt = cat(&[prompt, &got.tokens, &stream(10 + turn, 8)]);
+            }
+        }
+    }
+}
+
+/// Two requests arrive together and begin alike. One is new and has to read that; the other's conversation is in
+/// the tier, so it has nothing to wait for, and the new prompt is read in one pass instead of two.
+#[test]
+fn a_conversation_the_tier_has_does_not_wait_for_another_prompt_to_be_read() {
+    let on = Arc::new(AtomicBool::new(false));
+    let w = Warm::new(Setup { slots: 2, hold: Some(armed(&on, prefill_start())), ..Default::default() });
+    let sys = stream(1, 500);
+    let [known, new] = [2, 3].map(|c| prompt_of(&[&sys, &stream(c, 100)]));
+    w.turn(&known, 4);
+    for c in [4, 5] {
+        w.turn(&prompt_of(&[&stream(c, 300)]), 2);
+    }
+    assert_eq!((w.deepest(&known), w.deepest(&new)), ((0, 600), (0, 0)), "no slot has any of it");
+    let passes = w.rig.engine.stats().prefill_passes;
+    // While the engine reads a third prompt, both get into the queue.
+    on.store(true, Ordering::SeqCst);
+    let requests = [request(&prompt_of(&[&stream(6, 20)]), 1), request(&new, 9), request(&known, 9)];
+    let running = start_together(&w.rig, &on, &requests);
+    let got: Vec<Reply> = running.into_iter().map(|g| reply(&g.collect_blocking())).collect();
+    assert_eq!((got[1].cached, got[2].cached), (0, 600));
+    assert_eq!(w.rig.engine.stats().prefill_passes - passes, 2, "the third prompt's and the new one's");
+    for (req, got) in requests.iter().zip(&got) {
+        w.assert_as_cold(req, got);
+    }
+}
+
 /// A prompt that comes again after its slot went to another one computes nothing of it: it resumes at
 /// its last token, which the first step takes.
 #[test]
@@ -347,10 +395,12 @@ fn random_conversations_resume_at_the_deepest_point_there_is() {
                 conversations.remove(0);
             }
         }
-        // What the tier holds in the end resumes too.
+        // What the tier holds in the end resumes too. Without drafts: with them, a request does not start right
+        // where the conversation in a slot parts from it.
         for prefix in w.tier() {
             if w.deepest(&cat(&[&prefix, &[17]])).1 == prefix.len() as Position {
-                assert!(w.turn(&cat(&[&prefix, &[17]]), 3).cached >= prefix.len() as Position);
+                let got = w.run(GenerateRequest { k: Some(0), ..request(&cat(&[&prefix, &[17]]), 3) });
+                assert!(got.cached >= prefix.len() as Position);
             }
         }
         evicted += w.rig.pool.stats().tier.evicted;

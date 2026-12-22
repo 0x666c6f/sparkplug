@@ -129,13 +129,31 @@ impl Runner {
         let shares = reading.map(|x| Shares { with: x.q.id, upto: meeting_point(&x.q.req.prompt, &a.q.req.prompt) });
         a.wait.shares = shares.filter(|s| s.upto >= WORTH_WAITING).collect();
         if !a.wait.shares.is_empty() {
-            a.wait.cached = self.offer(a).best(a.speculates).0;
+            let cached = self.offer(a).best(a.speculates).0;
+            a.wait.cached = self.pool.beyond_slots(&a.q.req.prompt, cached).unwrap_or(cached);
         }
     }
 
     /// What the slots hold of the prompt of `a`.
     fn offer(&self, a: &Active) -> Offer {
         Offer::of(self.pool.as_ref(), &self.next_token, &a.q.req.prompt)
+    }
+
+    /// How many tokens of its prompt the pool gets to see: all of them, unless the best its slots have for a
+    /// request that drafts ends at the token where another conversation parts from it ([`Offer::best`]) — and
+    /// all of them there too if the pool has more of the prompt besides its slots. One row of the drafter is
+    /// not worth reading that again.
+    fn shown(&self, a: &Active) -> usize {
+        let prompt = &a.q.req.prompt;
+        if !a.speculates || a.q.req.cache == CachePolicy::Bypass || self.pool.stats().slots_used == 0 {
+            return prompt.len();
+        }
+        let offer = self.offer(a);
+        let shown = offer.best(true).1;
+        if shown < prompt.len() && self.pool.beyond_slots(prompt, offer.best(false).0).is_some() {
+            return prompt.len();
+        }
+        shown
     }
 
     /// Gives a slot to every request that waits for one and has no longer anybody to wait for, in
@@ -175,8 +193,7 @@ impl Runner {
         let prompt = &a.q.req.prompt;
         // Where the drafter's rows would not be this prompt's own, the pool sees less of the prompt:
         // up to an id that no history has.
-        let drafts = a.speculates && a.q.req.cache != CachePolicy::Bypass && self.pool.stats().slots_used > 0;
-        let shown = if drafts { self.offer(a).best(true).1 } else { prompt.len() };
+        let shown = self.shown(a);
         let lease = if shown < prompt.len() {
             let mut less = prompt.clone();
             less[shown] = TokenId::MAX;

@@ -412,6 +412,9 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
         self.inner.lock().unwrap().acquire(prompt, policy, sink)
     }
+    fn beyond_slots(&self, prompt: &[TokenId], at: Position) -> Option<Position> {
+        self.inner.lock().unwrap().beyond_slots(prompt, at)
+    }
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
         self.inner.lock().unwrap().commit(lease, tokens, upto)
     }

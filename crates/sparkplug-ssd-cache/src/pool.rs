@@ -167,6 +167,14 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
         Ok(lease)
     }
 
+    fn beyond_slots(&self, prompt: &[TokenId], at: Position) -> Option<Position> {
+        // As in `acquire`: first the pool below, then what the drive has above that.
+        let ram = self.inner.beyond_slots(prompt, at);
+        let limit = (prompt.len() as Position).saturating_sub(1);
+        let found = self.ssd.as_ref().and_then(|ssd| ssd.cache.find(prompt, ram.unwrap_or(at), limit, ssd.min_gain));
+        found.map(|found| found.position()).or(ram)
+    }
+
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
         if let Some(ssd) = &mut self.ssd {
             ssd.epoch += 1;

@@ -74,7 +74,10 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   resumes *before* the position where a cached conversation parts from its prompt, not at it. The MTP
   drafter's KV row of a position is made with the token after it, so the row at the very end of the shared
   part belongs to the other conversation. The first request to part there may have to read some rows again;
-  the pool keeps a checkpoint 64 positions before that place then, and the next ones resume at it.
+  the pool keeps a checkpoint 64 positions before that place then, and the next ones resume at it. Where the
+  RAM tier or the SSD has more of the prompt than any slot ([ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md),
+  [ADR-008](ADR-008-ssd-prefix-cache.md)), the request resumes there all the same: one row of the other
+  conversation can make a draft worse, but no token wrong, and costs less than reading the rest again.
 - **The batch step.** The decoding slots of a round that can share a program (same sampler site, head and
   drafter, and room for a window) run as one, up to `--step-batch` (8, at most 16) entries. A program of B entries
   with windows of E rows runs B · E rows. The kernel families that touch only rows (K02–K04, K06–K08)

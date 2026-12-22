@@ -160,6 +160,12 @@ pub const MAX_PASS_CHECKPOINTS: usize = 4;
 pub trait StatePool: Send {
     fn geometry(&self) -> &StateGeometry;
     fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError>;
+    /// Where [`StatePool::acquire`] would resume `prompt` from what the pool keeps besides its slots — a RAM
+    /// tier, an SSD — if that is further than `at`, where a slot has it. What the slots have,
+    /// [`StatePool::history`] and [`StatePool::checkpoints`] tell.
+    fn beyond_slots(&self, _prompt: &[TokenId], _at: Position) -> Option<Position> {
+        None
+    }
     /// Records that positions `< upto` of the leased slot are final: `tokens` are the ids of the
     /// positions committed since the last call.
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position);
@@ -829,6 +835,12 @@ impl StatePool for HostStatePool {
             self.enforce_retention(slot);
         }
         Ok(lease)
+    }
+
+    fn beyond_slots(&self, prompt: &[TokenId], at: Position) -> Option<Position> {
+        let limit = (prompt.len() as Position).saturating_sub(1);
+        let (hit, _) = self.tier.as_ref()?.find(&self.tree, &self.tree.walk(prompt), prompt, limit);
+        hit.map(|hit| hit.at).filter(|&p| p > at)
     }
 
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
