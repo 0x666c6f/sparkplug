@@ -157,6 +157,14 @@ fn a_healthy_server_has_no_findings() {
     assert_eq!(examine(&read(&common::packed(&parts)[..]).unwrap()), []);
 }
 
+/// The sample with which all of these begin is what a live page sends: the same names, and no other.
+#[test]
+fn the_sample_is_a_snapshot_of_the_live_page() {
+    let text = include_str!("data/snapshot.json");
+    let snapshot: sparkplug_live::schema::Snapshot = serde_json::from_str(text).unwrap();
+    assert_eq!(serde_json::to_value(snapshot).unwrap(), serde_json::from_str::<Value>(text).unwrap());
+}
+
 #[test]
 fn an_engine_that_failed() {
     let mut s = healthy();
