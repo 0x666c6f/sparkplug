@@ -239,11 +239,11 @@ pub fn is_finite(number: &str) -> bool {
     compare(number, "1.7976931348623157e308") != Ordering::Greater && compare(number, "-1.7976931348623157e308") != Ordering::Less
 }
 
-fn all_finite(doc: &Doc) -> bool {
+pub fn is_finite_throughout(doc: &Doc) -> bool {
     match doc {
         Doc::Number(n) => is_finite(n),
-        Doc::Array(items) => items.iter().all(all_finite),
-        Doc::Object(members) => members.iter().all(|(_, v)| all_finite(v)),
+        Doc::Array(items) => items.iter().all(is_finite_throughout),
+        Doc::Object(members) => members.iter().all(|(_, v)| is_finite_throughout(v)),
         _ => true,
     }
 }
@@ -299,8 +299,11 @@ impl Validator<'_> {
             _ => panic!("not a schema: {schema}"),
         };
         if let Some(to) = members.get("$ref") {
+            // As later drafts have it: what stands next to a reference holds as well.
             let to = to.as_str().unwrap().strip_prefix('#').unwrap();
-            return self.valid(self.root.pointer(to).unwrap(), value);
+            if !self.valid(self.root.pointer(to).unwrap(), value) {
+                return false;
+            }
         }
         let get = |keyword: &str| members.get(keyword);
         let list = |keyword: &str| get(keyword).map(|v| v.as_array().unwrap());
@@ -363,7 +366,7 @@ impl Validator<'_> {
 pub fn should_accept(schema: &Schema, text: &[u8]) -> Option<bool> {
     let Some(doc) = read(text) else { return Some(false) };
     let conforms = Validator::new(schema).judge(schema, &doc)?;
-    Some(conforms && all_finite(&doc) && doc.names_are_unique())
+    Some(conforms && is_finite_throughout(&doc) && doc.names_are_unique())
 }
 
 pub fn state(schema: &Schema, options: &GrammarOptions) -> GrammarState {
@@ -444,7 +447,13 @@ pub fn constant(rng: &mut Rng, depth: usize) -> Schema {
 /// A random schema of supported keywords. `definitions` of them, if any, can be referred to.
 pub fn schema(rng: &mut Rng, depth: usize, definitions: usize) -> Schema {
     if definitions > 0 && rng.one_in(8) {
-        return json!({"$ref": format!("#/definitions/d{}", rng.below(definitions))});
+        let mut s = json!({"$ref": format!("#/definitions/d{}", rng.below(definitions))});
+        if depth > 0 && rng.one_in(4) {
+            if let Schema::Object(beside) = schema(rng, depth - 1, 0) {
+                beside.into_iter().for_each(|(keyword, value)| s[keyword] = value);
+            }
+        }
+        return s;
     }
     if depth == 0 || rng.one_in(12) {
         return match rng.below(8) {

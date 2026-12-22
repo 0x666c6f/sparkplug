@@ -121,6 +121,15 @@ pub(crate) fn after(state: u8, b: u8) -> u8 {
     NEXT[state as usize][b as usize]
 }
 
+/// The same for a text that stands as it is, without quotes and escapes: it is UTF-8 and nothing else.
+pub(crate) fn after_bare(state: u8, b: u8) -> u8 {
+    if state == PLAIN && b < 0x80 {
+        PLAIN
+    } else {
+        after(state, b)
+    }
+}
+
 /// A place inside a string: the state of the automaton, and the bits of the character that the
 /// bytes since the last boundary have fixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -212,6 +221,14 @@ impl Chars {
                 }
             }
         }
+    }
+
+    /// The same where the text stands as it is, without quotes and escapes, and has no end of its own.
+    pub fn step_bare(&mut self, b: u8) -> Turn {
+        if self.state == PLAIN && b < 0x80 {
+            return Turn::Char { char: b as u32, short: true };
+        }
+        self.step(b)
     }
 
     /// The characters that the one begun can still become, as one or two ranges (the second may be

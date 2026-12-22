@@ -616,18 +616,192 @@ order.
   and that needs rules of its own. A `response_format` alone would need nothing new here, since the control
   tokens around their reasoning can be `Marks`. But their renderers have no place that shows the model the
   schema, so the server refuses it.
-- **Masks on the device.** K13's screen and K14 could take a mask, 32 KB per row, and then nothing would have
-  to be done again after a refusal. Whether that pays depends on how often there is one. `StepMasks` has the
-  masks ready in time (§3.7). Greedy decoding may keep the screen even so: if an allowed token is among the
-  candidates and lies above the screen's bound, the best allowed token is among them too. ADR-015 would have
-  to be looked at again.
+- **Masks on the device.** §8 is the specification: 32 KB per row, and nothing would have to be done again after
+  a refusal. Whether that pays depends on how often there is one.
 - **`/metrics`** should show `redrawn` and the forced drafts. A model that keeps writing what the grammar
   refuses is slow, and this is where one would see it.
 
 A constrained answer can still be cut: by `max_tokens` (`finish_reason: "length"`), by a `stop` string of the
 client, or by a cancellation. Only a text that ended by itself is certain to be complete.
 
-## 8. What it does not do
+## 8. The mask on the device: a specification
+
+For the GPU lane. **None of this is built.** It says what K13 and K14 have to do so that a refused token is
+drawn again inside the step's own program, and what has to hold so that the answer stays the one the host
+gives today. The names are those of `backend.rs`, `sparkplug_cuda.h` and
+[CUDA_KERNELS.md](CUDA_KERNELS.md) K13 and K14, at bf3c36e.
+
+**What it gains.** A refused token costs about 2.6 ms today: the full head, two more waits, and the host's work
+on every row (§7.2). With the mask in the program that would be about 0.05 ms (§8.4). Steps without a refusal
+gain nothing. At one refusal in twenty steps the gain is 0.7 %, so **count first**: `EngineStats::redrawn`
+over the steps, for a real model that is shown its schema.
+
+### 8.1 What has to come out
+
+For row `r` of the window of an entry, with the full INT4 head's logits `l`, the mask `M` of the row and
+`at = position + 1 + r`:
+
+```
+y = draw(l, every token, at)                    # what K14 does today
+if y is not in M:  y = draw(l, M, at | 1 << 63)   # ADR-015; there is none if M is empty
+```
+
+`draw(l, S, at)` is the sampler of today over the tokens of `S` alone: `min_p`, `top_k` and `top_p` count among
+them and are relative to the best token of `S`; at temperature 0 that token is drawn, ties to the lower id.
+Bit 63 of the position is bit 31 of the second word of the Philox counter. On the host this is
+`RowSampler::token_among`, and the device has to draw the same token, bit for bit, because the host goes on
+drawing wherever the device does not serve a row.
+
+**The mask does not come first.** The first draw stays what it is without a grammar, so a grammar that has
+nothing to object to changes nothing, and the screen's usual list serves it.
+
+### 8.2 The data
+
+| What | Where and how |
+|---|---|
+| The mask of a row | bit `t % 64` of the 64-bit word `t / 64` is token `t`, words little-endian, which is also bit `t % 32` of the 32-bit word `t / 32`. Bits from `vocab` on are not looked at |
+| Its size | `mask_stride` = `vocab.div_ceil(64) * 8` bytes, rounded up to 64: **32,768 for 262,144 tokens** |
+| The masks of a window | row `r` at `ctl.mask + r * ctl.mask_stride`, for `r` in `0 ..= k_drafts`. Rows after these are padding and have none |
+| The buffer | `step entries × (1 + the largest K) × mask_stride` bytes of `MemClass::Control`, made at start: 2 MB for eight entries of eight rows. An entry's place in it never changes |
+| In the control block, written by the host | out of `pad0`: `mask: Dev` at offset 208, 0 for a request without a constraint, and `mask_stride: u32` at 216 |
+| In the control block, written by K14 | out of `pad1`: `refused: u32` at 384, `unserved: u32` at 388, `dead: u32` at 392, with bit `r` for row `r`, and `mask_count: [u32; 8]` at 396, the length of the second list |
+| `flags_out` | two new bits: `CTL_MASK_UNSERVED` = 8 and `CTL_DEAD_END` = 16 |
+| The step's shape | `StepShape::masked`, so programs without a constrained entry keep the graphs they have |
+
+An entry with `mask == 0` in a masked program is treated as if all its bits were set.
+
+### 8.3 K14
+
+**`SAMPLE`** clears the three words, and then does for every row of an entry with a mask:
+
+1. The first draw, as today. If its bit is set, that is all.
+2. Else bit `r` of `refused` is set, and the row is drawn again: from the full logits if the head is the full
+   one, and else from a list of candidates that is complete for `M` (§8.4, §8.5).
+3. If `M` has no token, bit `r` of `dead` is set. `sampled[r]` keeps the first draw, so whoever reads it next
+   (K01, for the drafter) finds a token.
+4. If the row cannot be drawn here, bit `r` of `unserved` is set and `sampled[r]` keeps the first draw. That is
+   so if the list was cut to `cap`, if `min_p` keeps more than `SPK_SV_KEEP_MAX` tokens, or if the list is not
+   known to be complete.
+
+**`VERIFY`** ends a window before the first row `r` that is `dead` or `unserved`, if it comes that far. Then
+`n_emit = r`, **which may be 0**, `emit_ids` has the tokens before it, `commit_row` is `r − 1` or 0, and
+`flags_out` gets the bit of the reason. Nothing else in the block counts then, since the host goes back to the
+block the step began with, or ends the request. Rows behind the first wrong draft count for nothing, as today,
+whatever their bits say.
+
+**The engine** treats `CTL_MASK_UNSERVED` as it treats a refused token now: the tokens emitted stand, and
+the host draws the rest from the full head (`graph_sampled`, with `failed[b] = Some(n_emit)`).
+`CTL_DEAD_END` ends this request with the error it has today, behind the tokens emitted. The other entries
+of the program go on.
+
+**The host still looks at every token** before it goes out, with `Constraint::draft` (0.2 µs). What a client
+is promised never rests on a kernel.
+
+### 8.4 K13: a second list
+
+K13 leaves `approx`, the approximate logit of every token, and nobody writes there before the next step. The
+second list is made from it by the rule of the first, among the tokens of `M`:
+
+```
+best  = max approx[t]  for t in M
+list  = the t in M with rank < min_rank or approx[t] >= best - margin,   by approx descending, then id
+        cut to cap;  mask_count[r] = its length;  the exact logits as for the first list
+```
+
+- **When.** Between K14's first draw and its second one, for the rows with a bit in `refused` that §8.5 does
+  not serve. The launches are always there in a masked program, and a row without work returns at once.
+- **How.** The block maxima of `k_head_screen` are of all tokens and do not help. A small launch makes them
+  again under the mask; `k_head_collect` takes a token only if its bit is set; `k_head_order` and the
+  rescore stay as they are.
+- **What it costs** `[ESTIMATE: two passes over 1 MB of approx and 32 KB of mask at 225 GB/s, 16 to 40
+  candidates of 28 KB, five launches at 2 to 5 µs (CUDA_KERNELS.md §1.3)]`: 20 to 40 µs in a step with one
+  refused row, 10 to 25 µs in one without. The mask first, for every row of every constrained step, would
+  cost about as much as a refusal does here, and give other tokens for the same seed.
+
+**Is the list complete?** For the first draw it is, because the exact best token has never been found further
+than `margin` below the approximate best one. For the tokens of `M` that is a new claim: where the model's
+favourites are all refused, the best allowed token can lie far down, where nobody has looked at how far
+`approx` is off. §8.7 asks for the measurement.
+
+### 8.5 When the screen's first list will do
+
+Often no second list is needed: the first one, without its refused tokens, is enough. Let `bound = best −
+margin`, so that every token with `approx >= bound` is on the first list, unless that was cut to `cap`. Let
+`e = approx − l` be how far off a token's approximate logit is, and `spread` the most by which `e` of one token
+exceeds `e` of another.
+
+> **Rule.** The first list serves the second draw if one of its allowed tokens, `a`, has
+> `approx[a] >= bound + spread + T · ln(1 / min_p)`. At temperature 0 the last term is 0.
+
+*Why.* Take an allowed token `t` that is not on the list. Then `approx[t] < bound`, and so
+
+```
+l[t] = approx[t] − e[t]  <  approx[a] − spread − T·ln(1/min_p) − e[t]
+                         =  l[a] + (e[a] − e[t]) − spread − T·ln(1/min_p)   <=  l[a] − T·ln(1/min_p)
+```
+
+At temperature 0, `t` is not the best allowed token. Above 0 it weighs less than `min_p` beside `a`, and
+even less beside the best allowed token, so the sampler drops it. Either way the draw does not see that it is
+missing.
+
+**That an allowed token is on the list is not enough,** greedy or not. Right below the bound there may be an
+allowed token with a larger exact logit, and nobody would know. The token has to lie above the bound by as much
+as the approximation can be off.
+
+**How large is `spread`?** The screen relies on one already. At temperature 1 and `min_p` 0.005, which it
+serves, a margin of 10 is enough only if `spread <= 10 − ln 200 = 4.7`. With that number, the rule says how
+near the largest `approx` of the row an allowed token has to be:
+
+| Request | `T · ln(1 / min_p)` | An allowed token within |
+|---|---:|---:|
+| greedy | 0 | **5.3** |
+| T 0.6, `min_p` 0.05 | 1.8 | 3.5 |
+| T 0.7, `min_p` 0.01 | 3.2 | 2.1 |
+| T 1, `min_p` 0.005 | 5.3 | 0: only if the approximate best token itself is allowed |
+
+So **greedy keeps the screen as long as one of the list's allowed tokens lies within 5.3 of the row's largest
+approximate logit**, and K14 can tell by itself: it has the list, the mask and `approx`, and K13's scratch has
+`bound`.
+
+### 8.6 How the masks get there in time
+
+A mask depends on the tokens before its row and not on the logits (§3.7), so it can be made once the drafts of
+the window are known, which is when the step begins:
+
+```
+device            |------------- trunk -------------|- head, K14, drafter -|
+host       launch | masks into the buffer | launch  |        waits         | the tokens: are they allowed?
+```
+
+- **The program is cut in two**, behind the trunk (`StepPart` has no such part yet). The host launches the
+  trunk, lets `Constraint::masks` write straight into the buffer, launches the rest and waits once. For the
+  usual schemas the masks take 0.04 ms for one stream and 0.25 ms for sixteen (§5.3), of a trunk of 13 ms or
+  more, so the second launch is in the queue long before the device gets there.
+- **The control block is written before the trunk** and not touched in between. That is why it holds only the
+  address of the masks, which never changes.
+- **A mask that is not ready gets all its bits set.** The first draw then stands, the host finds out whether it is
+  allowed, and goes the way it goes today. A hard schema can so never hold the device up.
+- **A first version may do without the cut**, and make the masks before the step: it is longer by their time.
+
+### 8.7 What has to hold
+
+| | What | How to see it |
+|---|---|---|
+| M-1 | A mask of ones changes nothing | `sampled` and the control block, but for the new fields, byte for byte those of the unmasked program |
+| M-2 | The second draw is the host's | random masks of 1, 16, 2,000 and 250,000 of 262,144 tokens, and all but the first draw; T 0, 0.6 and 1, with `top_k` and `top_p`: the token of `RowSampler::token_among` from the full logits |
+| M-3 | An empty mask ends one entry alone | in row 0, 1 and K: the tokens before it stand, and the bytes of the other entries do not change |
+| M-4 | The edges of the mask | tokens 0, 63, 64 and `vocab − 1`; a vocabulary that is no multiple of 64, with garbage in the bits behind it |
+| M-5 | An answer is the same with the mask on the device and without | the engine, at every K, for 1 to 8 streams, with the screen and with the full head, next to unconstrained ones |
+| M-6 | The screen is exact for refused rows as well | the audit: at least 10,000 refused rows of a real model's answers, by the rule of §8.5 and by the second list, against the full head. **No token may differ.** Report the largest `e[a] − e[t]` found, since 4.7 is assumed and not measured `[ASSUMPTION]` |
+| M-7 | The time | a step with a refusal at most 0.1 ms longer than one without; a masked step without a refusal at most 0.03 ms longer than an unmasked one |
+
+M-1 to M-4 belong on the reference backend first, as for every kernel, so that the shadow backend can compare.
+
+**In this order.** (1) Count the refusals. (2) K14 with the mask and the rule of §8.5; K13 stays as it is, and what
+the rule does not serve is `unserved`. (3) The second list, if step 2 leaves enough of them. The cut behind the
+trunk can come before or after.
+
+## 9. What it does not do
 
 - **`pattern`, `format` and `multipleOf`** are the keywords that clients will miss first. `pattern` and
   `multipleOf` are refused, `format` has no effect. `pattern` needs a regular expression automaton next to

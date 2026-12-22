@@ -50,6 +50,10 @@ fn case(name: &'static str, options: &GrammarOptions, schema: Option<&str>, docu
         Some(schema) => Grammar::json_schema(schema, options).unwrap_or_else(|e| panic!("{name}: {e}")),
         None => Grammar::json_object(options),
     };
+    timed(name, compile, documents)
+}
+
+fn timed(name: &'static str, compile: impl Fn() -> Grammar, documents: &[&str]) -> Case {
     let mut times: Vec<f64> = (0..21)
         .map(|_| {
             let start = Instant::now();
@@ -76,7 +80,15 @@ fn cases() -> Vec<Case> {
         case("schema: report", &canonical, Some(REPORT_SCHEMA), &[REPORT]),
         case("enum of 1,000", &canonical, Some(&codes), &[&code]),
         case("union of 150 types", &canonical, Some(&union(150)), &[NESTED]),
+        tagged("search between Qwen4's tags", Tags::Qwen4, SEARCH_QWEN4),
+        tagged("search between Muse's tags", Tags::Muse, SEARCH_MUSE),
     ]
+}
+
+/// The arguments of a call as they stand between the tags of a chat format.
+fn tagged(name: &'static str, tags: Tags, document: &str) -> Case {
+    let compile = || Grammar::tagged_arguments(SEARCH_TOOL, &GrammarOptions::canonical(), tags).unwrap();
+    timed(name, compile, &[document])
 }
 
 /// What was measured at one kind of place.
@@ -163,7 +175,8 @@ fn main() {
                     let (warm, counted) = measured(|| time(|| allowed = index.mask(black_box(&mut state), black_box(&mut mask))));
                     allocations += counted.allocations;
                     masks += 56;
-                    let entry = found.entry(place(&text[..at])).or_default();
+                    let place = if grammar.tags().is_some() { place_in_call(&text[..at]) } else { place(&text[..at]) };
+                    let entry = found.entry(place).or_default();
                     entry.warm.push(warm);
                     entry.allowed.push(allowed.tokens);
                     if rng.one_in(if i == 0 { 4 } else { 12 }) {

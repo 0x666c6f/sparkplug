@@ -63,10 +63,11 @@ mod schema;
 mod spec;
 mod state;
 mod step;
+mod tags;
 mod text;
 mod vocab;
 
-pub use answer::{AnswerRules, AnswerSession, AnswerStart, Marks};
+pub use answer::{AnswerRules, AnswerSession, AnswerStart, Layout, Marks};
 pub use candidates::Candidates;
 pub use error::{Reason, SchemaError};
 pub use grammar::Grammar;
@@ -76,6 +77,7 @@ pub use schema::Ignored;
 pub use spec::{SpecGrammarSession, MAX_ROWS};
 pub use state::{Checkpoint, GrammarState};
 pub use step::{Follower, StepMasks, StepWindow, MAX_STREAMS};
+pub use tags::{Kinds, Tags};
 pub use vocab::{mask_has, mask_tokens, Allowed, VocabMaskIndex};
 
 /// No index: no node, no leaf, no string.

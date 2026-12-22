@@ -8,13 +8,18 @@
 //! closing quote are few. What decides about them is what follows the quote, so they make a small
 //! trie of those rests, which is walked from the state after the string. The same goes for the
 //! strings that open within a token.
-use crate::automaton::{At, Cursor, Text};
+//!
+//! A string that stands bare between tags has no quote. There only the tokens count that a tag ends in
+//! or goes through, and these are found by their bytes ([`Between`]).
+use crate::automaton::{At, Bare, Cursor, Text};
 use crate::grammar::Grammar;
 use crate::state::GrammarState;
-use crate::text::{after, BROKEN, CLOSED, PLAIN, STATES};
+use crate::tags::{contains, Tags, OPENED};
+use crate::text::{after, after_bare, BROKEN, CLOSED, PLAIN, STATES};
 use crate::NONE;
 use std::fmt;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 /// Bits of a token number. The others hold the characters before a closing quote.
 const TOKEN_BITS: u32 = 26;
@@ -146,6 +151,23 @@ impl Trie {
         }
     }
 
+    /// Visits the tokens that `bytes` begins with, and those that begin with `bytes`.
+    fn along(&self, bytes: &[u8], mut visit: impl FnMut(u32)) {
+        let (mut at, mut end) = (0, self.nodes.len() - 1);
+        for (depth, b) in bytes.iter().enumerate() {
+            while at < end && self.nodes[at].byte != *b {
+                at = self.nodes[at].skip as usize;
+            }
+            if at >= end {
+                break;
+            }
+            let below = self.nodes[at].skip as usize;
+            let to = if depth + 1 == bytes.len() { below } else { at + 1 };
+            self.tokens[self.nodes[at].tokens as usize..self.nodes[to].tokens as usize].iter().for_each(|t| visit(*t));
+            (at, end) = (at + 1, below);
+        }
+    }
+
     /// Visits the tokens that `bytes` begins with, the shortest first and those with the same bytes
     /// together, with the number of these bytes.
     fn beginnings(&self, bytes: &[u8], mut visit: impl FnMut(&[u32], usize)) {
@@ -225,8 +247,8 @@ struct Inside {
 }
 
 impl Inside {
-    /// The tokens at `nodes` from their byte `start` on.
-    fn new(state: u8, index: &VocabMaskIndex, nodes: Range<usize>, start: usize) -> Inside {
+    /// The tokens at `nodes` from their byte `start` on. `after` is the automaton of the text they are in.
+    fn new(after: impl Fn(u8, u8) -> u8, state: u8, index: &VocabMaskIndex, nodes: Range<usize>, start: usize) -> Inside {
         let (from, to) = (index.all.nodes[nodes.start].tokens, index.all.nodes[nodes.end].tokens);
         let mut inside = Inside { nodes, start, ..Inside::default() };
         let mut staying: Vec<(u32, u32)> = vec![];
@@ -308,6 +330,63 @@ impl Inside {
     }
 }
 
+/// What tokens do where arguments stand between tags of one form.
+#[derive(Debug)]
+struct Between {
+    /// In a bare text, from between two characters on. It has no end of its own, so none closes it.
+    text: Inside,
+    /// Those that have the whole tag in them that ends a value.
+    whole: Vec<u32>,
+    /// Those that end with a beginning of that tag, those with a last byte that the tag would swallow, and
+    /// those that numbers and the words of JSON can have in them: each with the characters it needs as text,
+    /// in this order.
+    tails: Vec<(u32, u32)>,
+    swallowed: Vec<(u32, u32)>,
+    scalars: Vec<(u32, u32)>,
+    /// A mask of those that can stand in a name which the schema does not declare.
+    in_name: Vec<u64>,
+    /// Those that end such a name.
+    after_name: Vec<u32>,
+}
+
+impl Between {
+    fn new(tags: Tags, index: &VocabMaskIndex) -> Between {
+        let text = Inside::new(after_bare, PLAIN, index, index.all.all(), 0);
+        let (tag, ends_name) = (tags.after_value(), tags.texts()[OPENED][0]);
+        let whole = (0..index.tokens() as u32).filter(|t| contains(index.bytes(*t), tag)).collect();
+        let mut between = Between { text, whole, tails: vec![], swallowed: vec![], scalars: vec![], in_name: vec![0; index.words()], after_name: vec![] };
+        // From the shortest text on.
+        for n in 0..between.text.need.len() - 1 {
+            for i in between.text.need[n]..between.text.need[n + 1] {
+                let token = between.text.by_need[i as usize];
+                let (bytes, counted) = (index.bytes(token), (n as u32, token));
+                if (1..tag.len()).any(|n| bytes.ends_with(&tag[..n])) {
+                    between.tails.push(counted);
+                }
+                if bytes.last().is_some_and(|last| tags.swallows(*last)) {
+                    between.swallowed.push(counted);
+                }
+                if bytes.iter().all(|b| b"-+.0123456789eE".contains(b)) || [&b"null"[..], b"true", b"false"].iter().any(|word| contains(word, bytes)) {
+                    between.scalars.push(counted);
+                }
+                let is_plain = |b: &u8| *b >= 0x80 || tags.is_plain_in_name(*b as u32);
+                match bytes.iter().position(|b| !is_plain(b)) {
+                    None => put(&mut between.in_name, token, true),
+                    Some(at) if bytes[at] == ends_name => between.after_name.push(token),
+                    Some(_) => {}
+                }
+            }
+        }
+        between
+    }
+}
+
+/// Those of tokens with the characters they need that need so many.
+fn needing(tokens: &[(u32, u32)], which: Range<u32>) -> impl Iterator<Item = u32> + '_ {
+    let at = |n: u32| tokens.partition_point(|(need, _)| *need < n);
+    tokens[at(which.start)..at(which.end)].iter().map(|(_, token)| *token)
+}
+
 /// Whether the bytes, after a string, contain another one.
 fn closes_a_string(bytes: &[u8]) -> bool {
     let mut state = None;
@@ -328,7 +407,7 @@ fn closes_a_string(bytes: &[u8]) -> bool {
 /// An index over a vocabulary, which finds the tokens that may follow a [`GrammarState`].
 ///
 /// It does not depend on the grammar: one index serves all requests. It is made once per
-/// vocabulary, and nothing it does afterwards allocates.
+/// vocabulary, and nothing it does afterwards allocates, but for what [`prepare`](Self::prepare) makes.
 pub struct VocabMaskIndex {
     /// The bytes of all tokens, and where those of each begin.
     bytes: Vec<u8>,
@@ -340,6 +419,8 @@ pub struct VocabMaskIndex {
     /// By state of the string automaton.
     inside: Vec<Inside>,
     openings: Vec<Inside>,
+    /// By form of the tags. Most models have none.
+    between: [OnceLock<Between>; Tags::ALL.len()],
 }
 
 /// Its size alone. Sessions have the index in them, and requests have sessions: whoever writes one of
@@ -359,8 +440,16 @@ impl VocabMaskIndex {
     pub fn new(vocab: &[Vec<u8>]) -> VocabMaskIndex {
         assert!(vocab.len() <= 1 << TOKEN_BITS, "{} tokens", vocab.len());
         assert!(vocab.iter().all(|t| t.len() < 1 << 16), "a token of 64 KB");
-        let mut index =
-            VocabMaskIndex { bytes: vec![], starts: vec![0], longest: 0, all: Trie::default(), first: vec![NONE; 256], inside: vec![], openings: vec![] };
+        let mut index = VocabMaskIndex {
+            bytes: vec![],
+            starts: vec![0],
+            longest: 0,
+            all: Trie::default(),
+            first: vec![NONE; 256],
+            inside: vec![],
+            openings: vec![],
+            between: Default::default(),
+        };
         for token in vocab {
             index.bytes.extend(token);
             index.starts.push(u32::try_from(index.bytes.len()).expect("less than 4 GB of tokens"));
@@ -369,7 +458,7 @@ impl VocabMaskIndex {
         let mut sorted: Vec<u32> = (0..vocab.len() as u32).filter(|t| !vocab[*t as usize].is_empty()).collect();
         sorted.sort_by_key(|t| &vocab[*t as usize]);
         index.all = Trie::new(sorted.iter().map(|t| (&vocab[*t as usize][..], *t)));
-        index.inside = (0..STATES as u8).map(|state| Inside::new(state, &index, index.all.all(), 0)).collect();
+        index.inside = (0..STATES as u8).map(|state| Inside::new(after, state, &index, index.all.all(), 0)).collect();
         let mut at = 0;
         while at < index.all.all().end {
             index.first[index.all.nodes[at].byte as usize] = at as u32;
@@ -378,12 +467,22 @@ impl VocabMaskIndex {
         for at in index.all.all() {
             let below = index.all.below(at);
             if index.all.nodes[at].byte == b'"' && below.len() >= MANY {
-                let opening = Inside::new(PLAIN, &index, below, index.all.nodes[at].depth as usize + 1);
+                let opening = Inside::new(after, PLAIN, &index, below, index.all.nodes[at].depth as usize + 1);
                 index.all.nodes[at].opens = index.openings.len() as u32;
                 index.openings.push(opening);
             }
         }
         index
+    }
+
+    /// Makes what masks need for [arguments between tags](Grammar::tagged_arguments) of this form.
+    /// Otherwise the first mask that needs it does, and takes as long.
+    pub fn prepare(&self, tags: Tags) {
+        self.between(tags);
+    }
+
+    fn between(&self, tags: Tags) -> &Between {
+        self.between[tags as usize].get_or_init(|| Between::new(tags, self))
     }
 
     /// The number of tokens.
@@ -425,6 +524,8 @@ impl VocabMaskIndex {
         match at.at {
             At::Ended => mask.fill(0),
             At::InString(text) | At::InName(text) if text.is_free() => self.text(&mut on, at, &text, &self.inside[text.chars.state as usize], mask),
+            At::InTagName(text) if text.is_free() && text.chars.at_boundary() => self.tag_name(&mut on, at, &text, mask),
+            At::Bare(bare) if bare.is_open() => self.bare(&mut on, at, &bare, mask),
             _ => {
                 mask.fill(0);
                 grammar.candidates(&at.at, |b| {
@@ -436,7 +537,64 @@ impl VocabMaskIndex {
                 });
             }
         }
+        if let Some(tagged) = grammar.tagged.as_ref().filter(|_| !grammar.never.is_empty()) {
+            // The tables of JSON know nothing of a text that a string must not have in it.
+            let mut check = |token: u32| put(mask, token, on.allows(at, self.bytes(token)));
+            self.between(tagged.tags).whole.iter().for_each(|t| check(*t));
+            if let At::InString(Text { never: begun @ 1.., .. }) | At::InName(Text { never: begun @ 1.., .. }) = at.at {
+                self.all.along(&grammar.never[begun as usize..], check);
+            }
+        }
         Allowed { tokens: mask.iter().map(|w| w.count_ones() as usize).sum(), end }
+    }
+
+    /// The mask in the name of an argument in its tag, if it need not be a declared one.
+    fn tag_name(&self, on: &mut Walk, at: Cursor, text: &Text, mask: &mut [u64]) {
+        let Some(tagged) = &on.grammar.tagged else { return };
+        let between = self.between(tagged.tags);
+        mask.copy_from_slice(&between.in_name);
+        for token in &between.after_name {
+            put(mask, *token, on.allows(at, self.bytes(*token)));
+        }
+        if text.node != NONE {
+            // Of a declared name the tag may have more characters than of the others.
+            let declared = Cursor { at: At::InTagName(Text { room: 0, ..*text }), ..at };
+            self.walk(on, &self.all, self.all.all(), declared, 1, mask);
+        }
+    }
+
+    /// The mask in a value that stands bare, where any character may follow.
+    fn bare(&self, on: &mut Walk, at: Cursor, bare: &Bare, mask: &mut [u64]) {
+        let Some(tagged) = &on.grammar.tagged else { return };
+        let (between, tag) = (self.between(tagged.tags), tagged.tags.after_value());
+        let most = if bare.room == NONE { NONE } else { bare.room - 1 };
+        between.text.stay(most, mask);
+
+        // The tag may end within a token, and then the value has.
+        let mut check = |token: u32| put(mask, token, on.allows(at, self.bytes(token)));
+        between.whole.iter().for_each(|t| check(*t));
+        self.all.along(&tag[bare.tag as usize..], &mut check);
+        if most != NONE {
+            // It may begin at the end of one that has more characters than the value; and a value of as many
+            // as it may have must be one that can end there.
+            needing(&between.tails, most + 1..NONE).for_each(&mut check);
+            needing(&between.swallowed, most..most + 1).for_each(&mut check);
+            if bare.may_be_json() {
+                needing(&between.scalars, most..most + 1).for_each(&mut check);
+            }
+            // Declared strings, numbers and words may be longer than the others.
+            let others = Cursor { at: At::Bare(bare.without_room()), ..at };
+            self.walk(on, &self.all, self.all.all(), others, 1, mask);
+        }
+        for bracket in b"{[".iter().copied().filter(|b| bare.opens(*b)) {
+            let node = self.first[bracket as usize];
+            if node != NONE {
+                let nodes = node as usize..self.all.nodes[node as usize].skip as usize;
+                let tokens = self.all.nodes[nodes.start].tokens as usize..self.all.nodes[nodes.end].tokens as usize;
+                self.all.tokens[tokens].iter().for_each(|t| put(mask, *t, false));
+                self.walk(on, &self.all, nodes, at, 1, mask);
+            }
+        }
     }
 
     /// Sets the bit of every token at `nodes` of a trie whose bytes, from the depth of the first

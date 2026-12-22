@@ -368,11 +368,37 @@ fn a_level_without_room_for_all_alternatives_is_not_begun() {
     let large = list(3200, |i| format!(r#""n{i}": {{}}"#));
     let schema = format!(r#"{{"anyOf": [{outer}, {{"type": "array", "items": {{"properties": {{{large}}}}}}}]}}"#);
     let grammar = Arc::new(compile(&schema).unwrap());
-    // It is known before that this may happen.
+    // It is known before that this may happen, and why.
     assert!(!grammar.is_free_of_dead_ends());
+    assert_eq!(grammar.obstacle().map(|e| &e.reason), Some(&Reason::TooComplex));
     assert!(!takes(&grammar, br#"{"v":{"p7":3},"t":7}"#));
     // Nothing else is lost, and nothing wrong is let in.
     assert!(takes(&grammar, br#"{"t":7,"v":{"p7":3}}"#) && !takes(&grammar, br#"{"t":7,"v":{"p7":30}}"#) && takes(&grammar, br#"[{"n1":{"n2":[]}}]"#));
+}
+
+#[test]
+fn a_one_of_that_can_get_stuck_is_named_with_its_place() {
+    // A text of three to five characters passes both branches, and whether more come is not known.
+    let late = r#"{"oneOf": [{"type": "string", "maxLength": 5}, {"type": "string", "minLength": 3}]}"#;
+    for (schema, place) in [
+        (late.to_string(), "#"),
+        (format!(r#"{{"properties": {{"a": {late}}}}}"#), "#/properties/a"),
+        (format!(r##"{{"items": {{"$ref": "#/$defs/late"}}, "$defs": {{"late": {late}}}}}"##), "#/$defs/late"),
+        (format!(r#"{{"anyOf": [{{"type": "null"}}, {late}]}}"#), "#/anyOf/1"),
+    ] {
+        let grammar = compile(&schema).unwrap();
+        let obstacle = grammar.obstacle().expect("it may get stuck");
+        assert_eq!((obstacle.pointer.as_str(), &obstacle.reason), (place, &Reason::Undecided), "{schema}");
+        assert!(obstacle.to_string().contains("`oneOf`") && !grammar.is_free_of_dead_ends());
+    }
+    // These are told apart: by the kind of value, by a tag, by the length.
+    for schema in [
+        r#"{"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]}"#,
+        r#"{"oneOf": [{"properties": {"k": {"const": 1}}, "required": ["k"], "type": "object"}, {"properties": {"k": {"const": 2}}, "required": ["k"], "type": "object"}]}"#,
+        r#"{"oneOf": [{"type": "string", "maxLength": 2}, {"type": "string", "minLength": 3}]}"#,
+    ] {
+        assert_eq!(compile(schema).unwrap().obstacle(), None, "{schema}");
+    }
 }
 
 #[test]

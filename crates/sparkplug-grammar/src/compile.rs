@@ -9,13 +9,15 @@
 //! it, and sets are nodes: the same set is the same node, which is what closes the recursion.
 use crate::decimal::{Decimal, Range};
 use crate::error::{Reason, SchemaError};
-use crate::grammar::{insert, Array, Grammar, Leaf, Node, Object, Op, Span, MAX_LEVEL};
+use crate::grammar::{insert, Array, Grammar, Leaf, Node, Object, Op, Span, Tagged, MAX_LEVEL};
 use crate::json::Value;
 use crate::number::{finite, Digits, Interval, Point};
 use crate::options::{Escapes, GrammarOptions, MemberOrder, NumberForm, Undeclared};
 use crate::schema::{kind, Place, Rule, Schemas, ARRAY, EVERY, FALSE, KINDS, NULL, NUMBER, OBJECT, STRING, TRUE};
+use crate::tags::{contains, Kinds, Tags};
 use crate::text::Strings;
 use crate::NONE;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -43,12 +45,13 @@ struct Cell {
     hopeless: bool,
 }
 
-/// Alternatives. `Any` of nothing is what no value conforms to.
+/// Alternatives. `Any` of nothing is what no value conforms to. `One` knows the place whose `oneOf` it
+/// is.
 #[derive(Debug, Clone, PartialEq)]
 enum Tree {
     Cell(Cell),
     Any(Vec<Tree>),
-    One(Vec<Tree>),
+    One(Place, Vec<Tree>),
 }
 
 impl Tree {
@@ -77,19 +80,19 @@ impl Tree {
     }
 
     /// Exactly one of the trees.
-    fn one(mut trees: Vec<Tree>) -> Tree {
+    fn one(place: Place, mut trees: Vec<Tree>) -> Tree {
         trees.retain(|t| !t.is_never());
         match trees.len() {
             0 => Tree::never(),
             1 => trees.remove(0),
-            _ => Tree::One(trees),
+            _ => Tree::One(place, trees),
         }
     }
 
     fn cells<'t>(&'t self, out: &mut Vec<&'t Cell>) {
         match self {
             Tree::Cell(cell) => out.push(cell),
-            Tree::Any(trees) | Tree::One(trees) => trees.iter().for_each(|t| t.cells(out)),
+            Tree::Any(trees) | Tree::One(_, trees) => trees.iter().for_each(|t| t.cells(out)),
         }
     }
 
@@ -102,7 +105,7 @@ impl Tree {
     fn count(&self) -> usize {
         match self {
             Tree::Cell(_) => 1,
-            Tree::Any(trees) | Tree::One(trees) => trees.iter().map(Tree::count).sum(),
+            Tree::Any(trees) | Tree::One(_, trees) => trees.iter().map(Tree::count).sum(),
         }
     }
 
@@ -111,7 +114,7 @@ impl Tree {
         Ok(match self {
             Tree::Cell(cell) => f(cell)?,
             Tree::Any(trees) => Tree::any(trees.iter().map(|t| t.map(f)).collect::<Result<Vec<_>, _>>()?),
-            Tree::One(trees) => Tree::one(trees.iter().map(|t| t.map(f)).collect::<Result<Vec<_>, _>>()?),
+            Tree::One(place, trees) => Tree::one(*place, trees.iter().map(|t| t.map(f)).collect::<Result<Vec<_>, _>>()?),
         })
     }
 
@@ -126,15 +129,16 @@ impl Tree {
         match self {
             Tree::Cell(_) => true,
             Tree::Any(trees) => trees.iter().any(Tree::passes_everywhere),
-            Tree::One(trees) => trees.iter().filter(|t| t.passes_everywhere()).count() == 1,
+            Tree::One(_, trees) => trees.iter().filter(|t| t.passes_everywhere()).count() == 1,
         }
     }
 
-    fn has_one(&self) -> bool {
+    /// The place of the first `oneOf` in it that is not decided.
+    fn undecided(&self) -> Option<Place> {
         match self {
-            Tree::Cell(_) => false,
-            Tree::Any(trees) => trees.iter().any(Tree::has_one),
-            Tree::One(_) => true,
+            Tree::Cell(_) => None,
+            Tree::Any(trees) => trees.iter().find_map(Tree::undecided),
+            Tree::One(place, _) => Some(*place),
         }
     }
 }
@@ -219,11 +223,30 @@ impl LeafDraft<'_> {
     fn has_scalars(&self) -> bool {
         self.literals != 0 || !self.intervals.is_empty() || !self.points.is_empty() || !self.lengths.is_empty() || !self.constants.is_empty()
     }
+
+    /// The kinds of the values that pass, by the height of nodes.
+    fn kinds(&self, height: impl Fn(u32) -> u32) -> u8 {
+        let has = |some: bool, kind: u8| if some { kind } else { 0 };
+        self.literals
+            | has(!self.intervals.is_empty() || !self.points.is_empty(), NUMBER)
+            | has(!self.lengths.is_empty() || !self.constants.is_empty(), STRING)
+            | has(self.array.as_ref().is_some_and(|a| a.height(&height) != NONE), ARRAY)
+            | has(self.object.as_ref().is_some_and(|o| o.height(&height) != NONE), OBJECT)
+    }
 }
 
+#[derive(Clone)]
 struct Draft<'a> {
     leaves: Vec<LeafDraft<'a>>,
     formula: Vec<Op>,
+}
+
+/// The arguments of a call that stand between tags.
+struct TaggedDraft<'a> {
+    tags: Tags,
+    /// Per name that some alternative declares, and for the others.
+    kinds: HashMap<&'a str, u8>,
+    other: u8,
 }
 
 struct Compiler<'a> {
@@ -236,11 +259,14 @@ struct Compiler<'a> {
     numbers: HashMap<(Vec<Place>, bool), u32>,
     /// The nodes to make, by number.
     sets: Vec<(Vec<Place>, bool)>,
+    /// The first `oneOf` that could not be decided.
+    undecided: Option<Place>,
     work: usize,
     comparing: usize,
 }
 
-pub(crate) fn compile(schema: &str, options: &GrammarOptions, objects_only: bool) -> Result<Grammar, SchemaError> {
+/// `tags`: the object is not written as JSON but as arguments between tags.
+pub(crate) fn compile(schema: &str, options: &GrammarOptions, objects_only: bool, tags: Option<Tags>) -> Result<Grammar, SchemaError> {
     let parsed = Value::parse(schema).map_err(|e| SchemaError { pointer: "#".into(), reason: Reason::NotJson(e) })?;
     let mut c = Compiler {
         schemas: Schemas::new(&parsed),
@@ -253,6 +279,7 @@ pub(crate) fn compile(schema: &str, options: &GrammarOptions, objects_only: bool
         merged: HashMap::new(),
         numbers: HashMap::new(),
         sets: vec![],
+        undecided: None,
         work: 0,
         comparing: 0,
     };
@@ -261,21 +288,34 @@ pub(crate) fn compile(schema: &str, options: &GrammarOptions, objects_only: bool
     if objects_only {
         set.push(c.schemas.objects());
     }
-    let root = c.node(set, false)?;
+    let mut root = c.node(set, false)?;
     let mut drafts = vec![];
     while drafts.len() < c.sets.len() {
         let (set, exact) = c.sets[drafts.len()].clone();
         drafts.push(c.draft(&set, exact)?);
     }
-    let heights = heights(&drafts, options.max_depth as u32);
+    let mut heights = heights(&drafts, options.max_depth as u32);
+    let unsatisfiable = || Err(SchemaError { pointer: "#".into(), reason: Reason::Unsatisfiable });
     if heights[root as usize] == NONE {
-        return Err(SchemaError { pointer: "#".into(), reason: Reason::Unsatisfiable });
+        return unsatisfiable();
     }
-    let grammar = build(drafts, &heights, root, options, std::mem::take(&mut c.schemas.ignored));
-    match grammar.nodes.iter().position(|node| grammar.words(node.leaves) > MAX_LEVEL) {
-        Some(node) => c.too_complex(&c.sets[node].0),
-        None => Ok(grammar),
+    let mut tagged = None;
+    if let Some(tags) = tags {
+        let (between_tags, draft) = c.between_tags(&mut drafts, &heights, root, tags)?;
+        (root, tagged) = (between_tags, Some(draft));
+        heights = self::heights(&drafts, options.max_depth as u32);
+        if heights[root as usize] == NONE {
+            return unsatisfiable();
+        }
     }
+    let mut grammar = build(drafts, &heights, root, options, std::mem::take(&mut c.schemas.ignored), tagged);
+    if let Some(node) = grammar.nodes.iter().position(|node| grammar.words(node.leaves) > MAX_LEVEL) {
+        return c.too_complex(&c.sets[node].0);
+    }
+    if let Some(place) = c.undecided {
+        grammar.obstacle = Some(SchemaError { pointer: c.schemas.pointer(place).into(), reason: Reason::Undecided });
+    }
+    Ok(grammar)
 }
 
 fn union(a: &[Place], b: &[Place]) -> Vec<Place> {
@@ -338,7 +378,7 @@ impl<'a> Compiler<'a> {
         }
         if let Some(places) = &rule.one_of {
             let branches = self.branches(places, within)?;
-            let one = self.one_required(places)?.unwrap_or_else(|| Tree::one(branches));
+            let one = self.one_required(places)?.unwrap_or_else(|| Tree::one(place, branches));
             tree = self.both(&tree, &one)?;
         }
         within.pop();
@@ -502,12 +542,12 @@ impl<'a> Compiler<'a> {
                 Ok(if kinds == 0 { Tree::never() } else { Tree::Cell(Cell { kinds, ..cell.clone() }) })
             }
             Tree::Any(trees) => Ok(Tree::any(trees.iter().map(|t| self.settle(t)).collect::<Result<Vec<_>, _>>()?)),
-            Tree::One(trees) => {
+            Tree::One(place, trees) => {
                 let cells = tree.all_cells();
                 self.spend(cells.len() * KINDS.len(), &cells[0].parts)?;
                 let branches = trees.iter().map(|t| self.settle(t)).collect::<Result<Vec<_>, _>>()?;
-                let branches = match Tree::one(branches) {
-                    Tree::One(branches) => branches,
+                let branches = match Tree::one(*place, branches) {
+                    Tree::One(_, branches) => branches,
                     decided => return Ok(decided),
                 };
                 if self.exclusive(&branches)? {
@@ -516,14 +556,14 @@ impl<'a> Compiler<'a> {
                 // The first byte of a value tells its kind, so each kind is a `oneOf` by itself.
                 let mut settled = vec![];
                 for kind in KINDS {
-                    let of_kind = Tree::one(branches.iter().map(|t| t.restricted(kind)).collect());
+                    let of_kind = Tree::one(*place, branches.iter().map(|t| t.restricted(kind)).collect());
                     settled.push(match of_kind {
-                        Tree::One(branches) if self.exclusive(&branches)? => Tree::any(branches),
-                        Tree::One(branches) if kind & LITERALS != 0 => {
+                        Tree::One(_, branches) if self.exclusive(&branches)? => Tree::any(branches),
+                        Tree::One(_, branches) if kind & LITERALS != 0 => {
                             let mut passing = branches.into_iter().filter(Tree::passes_everywhere);
                             passing.next().filter(|_| passing.next().is_none()).unwrap_or(Tree::never())
                         }
-                        Tree::One(branches) => self.without_hopeless(branches)?,
+                        Tree::One(place, branches) => self.without_hopeless(place, branches)?,
                         decided => decided,
                     });
                 }
@@ -533,7 +573,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Marks the branches whose values all conform to another branch.
-    fn without_hopeless(&mut self, branches: Vec<Tree>) -> Result<Tree, SchemaError> {
+    fn without_hopeless(&mut self, place: Place, branches: Vec<Tree>) -> Result<Tree, SchemaError> {
         let mut hopeless = vec![false; branches.len()];
         for (i, a) in branches.iter().enumerate() {
             for (_, b) in branches.iter().enumerate().filter(|(j, _)| *j != i) {
@@ -541,14 +581,14 @@ impl<'a> Compiler<'a> {
                 if hopeless[i] || self.comparing > MAX_COMPARING {
                     break;
                 }
-                hopeless[i] = !b.has_one() && self.within(a, b)?;
+                hopeless[i] = b.undecided().is_none() && self.within(a, b)?;
             }
         }
         if !hopeless.contains(&false) {
             return Ok(Tree::never());
         }
         let mark = |(tree, hopeless): (&Tree, &bool)| tree.map(&mut |c| Ok(Tree::Cell(Cell { hopeless: *hopeless || c.hopeless, ..c.clone() })));
-        Ok(Tree::One(branches.iter().zip(&hopeless).map(mark).collect::<Result<_, _>>()?))
+        Ok(Tree::One(place, branches.iter().zip(&hopeless).map(mark).collect::<Result<_, _>>()?))
     }
 
     /// Whether every value of `a` is known to be one of `b`. Both are of one kind.
@@ -683,6 +723,7 @@ impl<'a> Compiler<'a> {
     fn draft(&mut self, set: &[Place], exact: bool) -> Result<Draft<'a>, SchemaError> {
         let tree = self.tree(set)?;
         let tree = self.settle(&tree)?;
+        self.undecided = self.undecided.or(tree.undecided());
         let (mut decided, mut undecided) = (vec![], vec![]);
         for tree in if let Tree::Any(trees) = tree { trees } else { vec![tree] } {
             if let Tree::Cell(cell) = tree {
@@ -713,7 +754,7 @@ impl<'a> Compiler<'a> {
                 draft.formula.extend(leaves.iter().map(|_| Op::Leaf));
                 draft.leaves.extend(leaves);
             }
-            Tree::Any(trees) | Tree::One(trees) => {
+            Tree::Any(trees) | Tree::One(_, trees) => {
                 let n = trees.len() as u32;
                 draft.formula.push(if matches!(tree, Tree::Any(_)) { Op::Any(n) } else { Op::One(n) });
                 for tree in trees {
@@ -797,6 +838,84 @@ impl<'a> Compiler<'a> {
         let forbidden = self.options.undeclared == Undeclared::Forbidden && !exact && m.declares && !m.says;
         Ok(ObjectDraft { names, extra: if forbidden { NONE } else { self.node(m.extra.clone(), exact)? } })
     }
+
+    /// Adds the node of the objects of `root` as they are written between tags, where the values of the
+    /// members stand bare. Returns its number.
+    ///
+    /// What a bare text is depends on the kinds that the member may have by any of the alternatives, and
+    /// on nothing else: whoever reads it knows the name and no more. So a constant that would be read as
+    /// something else, or that the tags do not hold, is none in the nodes of these members.
+    fn between_tags(&mut self, drafts: &mut Vec<Draft<'a>>, heights: &[u32], root: u32, tags: Tags) -> Result<(u32, TaggedDraft<'a>), SchemaError> {
+        let height = |node: u32| if node == NONE { NONE } else { heights[node as usize] };
+        let kinds_of = |drafts: &[Draft], node: u32| match height(node) {
+            NONE => 0,
+            _ => drafts[node as usize].leaves.iter().fold(0, |kinds, leaf| kinds | leaf.kinds(height)),
+        };
+        let unwritable = |text: &str| SchemaError { pointer: "#".into(), reason: Reason::Unwritable(text.into()) };
+        let mut draft = drafts[root as usize].clone();
+        draft.leaves.retain_mut(|leaf| leaf.object.as_ref().is_some_and(|o| o.height(height) != NONE));
+
+        let mut tagged = TaggedDraft { tags, kinds: HashMap::new(), other: 0 };
+        for object in draft.leaves.iter().filter_map(|leaf| leaf.object.as_ref()) {
+            tagged.other |= kinds_of(drafts, object.extra);
+            for (name, node, _) in &object.names {
+                *tagged.kinds.entry(name).or_default() |= kinds_of(drafts, *node);
+            }
+        }
+        for object in draft.leaves.iter().filter_map(|leaf| leaf.object.as_ref()).filter(|o| height(o.extra) != NONE) {
+            // It may have the names that only others declare all the same.
+            self.spend(tagged.kinds.len() + object.names.len(), &[])?;
+            let declared: HashSet<&str> = object.names.iter().map(|(name, _, _)| *name).collect();
+            let kinds = kinds_of(drafts, object.extra);
+            tagged.kinds.iter_mut().filter(|(name, _)| !declared.contains(**name)).for_each(|(_, all)| *all |= kinds);
+        }
+
+        // What a schema spells out has one form in the JSON of a value, which may have the tag in it.
+        let never = tags.never_in_json();
+        let nested = drafts.iter().flat_map(|draft| &draft.leaves);
+        let names = nested.clone().filter_map(|leaf| leaf.object.as_ref()).flat_map(|object| object.names.iter().map(|(name, _, _)| *name));
+        let mut texts = names.chain(nested.flat_map(|leaf| leaf.constants.iter().copied()));
+        if let Some(text) = texts.find(|text| !never.is_empty() && contains(text.as_bytes(), never)) {
+            return Err(unwritable(text));
+        }
+
+        let mut copies = HashMap::new();
+        for object in draft.leaves.iter_mut().filter_map(|leaf| leaf.object.as_mut()) {
+            for (name, node, required) in &mut object.names {
+                if tags.spelled(name).is_none() {
+                    return Err(unwritable(name));
+                }
+                let all = drafts.get(*node as usize).and_then(|draft| draft.leaves.iter().find_map(|leaf| leaf.constants.first().copied()));
+                let possible = height(*node) != NONE;
+                *node = self.bare(drafts, *node, Kinds(tagged.kinds[name]), tags, &mut copies);
+                let is_empty = drafts[*node as usize].leaves.iter().all(|leaf| leaf.kinds(height) == 0);
+                if let Some(constant) = all.filter(|_| possible && is_empty && *required) {
+                    return Err(unwritable(constant));
+                }
+            }
+            if object.extra != NONE {
+                object.extra = self.bare(drafts, object.extra, Kinds(tagged.other), tags, &mut copies);
+            }
+        }
+        drafts.push(draft);
+        self.sets.push(self.sets[root as usize].clone());
+        Ok((drafts.len() as u32 - 1, tagged))
+    }
+
+    /// The node of a value as it stands bare: `node` without the constants that cannot.
+    fn bare(&mut self, drafts: &mut Vec<Draft<'a>>, node: u32, kinds: Kinds, tags: Tags, copies: &mut HashMap<(u32, u8), u32>) -> u32 {
+        let holds = |constant: &&'a str| tags.can_hold(constant, kinds);
+        if drafts[node as usize].leaves.iter().all(|leaf| leaf.constants.iter().all(holds)) {
+            return node;
+        }
+        *copies.entry((node, kinds.0)).or_insert_with(|| {
+            let mut draft = drafts[node as usize].clone();
+            draft.leaves.iter_mut().for_each(|leaf| leaf.constants.retain(holds));
+            drafts.push(draft);
+            self.sets.push(self.sets[node as usize].clone());
+            drafts.len() as u32 - 1
+        })
+    }
 }
 
 /// Sorts ranges of lengths and joins those that touch.
@@ -853,10 +972,19 @@ fn heights(drafts: &[Draft], limit: u32) -> Vec<u32> {
     }
 }
 
-fn build(drafts: Vec<Draft>, heights: &[u32], root: u32, options: &GrammarOptions, ignored: Vec<crate::schema::Ignored>) -> Grammar {
+fn build(
+    drafts: Vec<Draft>,
+    heights: &[u32],
+    root: u32,
+    options: &GrammarOptions,
+    ignored: Vec<crate::schema::Ignored>,
+    tagged: Option<TaggedDraft>,
+) -> Grammar {
     let leaves = || drafts.iter().flat_map(|d| &d.leaves);
+    let in_tags: Vec<_> = tagged.iter().flat_map(|t| t.kinds.keys().map(|name| spelled(name, t.tags))).collect();
     let mut texts: Vec<&str> = leaves().flat_map(|l| l.constants.iter().copied()).collect();
     texts.extend(leaves().filter_map(|l| l.object.as_ref()).flat_map(|o| o.names.iter().map(|(name, _, _)| *name)));
+    texts.extend(in_tags.iter().map(|name| &**name));
     texts.sort_unstable();
     texts.dedup();
     let rank = |text: &str| texts.binary_search(&text).expect("a string of the grammar") as u32;
@@ -865,9 +993,16 @@ fn build(drafts: Vec<Draft>, heights: &[u32], root: u32, options: &GrammarOption
     let of = |node: u32| if node == NONE { NONE } else { heights[node as usize] };
     let usable = |node: u32| if of(node) == NONE { NONE } else { node };
 
+    let in_tags = tagged.as_ref().map(|t| {
+        let mut kinds: Vec<(u32, u8)> = t.kinds.iter().map(|(name, kinds)| (rank(&spelled(name, t.tags)), *kinds)).collect();
+        kinds.sort_unstable();
+        Tagged { tags: t.tags, kinds, other: t.other }
+    });
     let mut g = Grammar {
         options: *options,
         root,
+        never: tagged.as_ref().map(|t| t.tags.never_in_json()).unwrap_or_default(),
+        tagged: in_tags,
         nodes: vec![],
         leaves: vec![],
         formulas: vec![],
@@ -878,7 +1013,7 @@ fn build(drafts: Vec<Draft>, heights: &[u32], root: u32, options: &GrammarOption
         arrays: vec![],
         objects: vec![],
         name_words: 0,
-        roomy: true,
+        obstacle: None,
         ignored,
         strings: Strings::new(&texts),
         digits,
@@ -888,8 +1023,9 @@ fn build(drafts: Vec<Draft>, heights: &[u32], root: u32, options: &GrammarOption
         list.extend(items);
         (from, list.len() as u32)
     }
-    for (draft, height) in drafts.iter().zip(heights) {
+    for (i, (draft, height)) in drafts.iter().zip(heights).enumerate() {
         let first = g.leaves.len() as u32;
+        let tags = tagged.as_ref().map(|t| t.tags).filter(|_| i as u32 == root);
         for leaf in &draft.leaves {
             let array = leaf.array.as_ref().filter(|a| of_limit(a.height(of), options)).map(|a| {
                 // An item that no value conforms to ends the array before it.
@@ -900,7 +1036,10 @@ fn build(drafts: Vec<Draft>, heights: &[u32], root: u32, options: &GrammarOption
                 g.arrays.len() as u32 - 1
             });
             let object = leaf.object.as_ref().filter(|o| of_limit(o.height(of), options)).map(|o| {
-                let object = object(o, leaf.exact, options, &rank, &of, &usable);
+                let object = match tags {
+                    Some(tags) => object(o, leaf.exact, options, &|name| rank(&spelled(name, tags)), &of, &usable),
+                    None => object(o, leaf.exact, options, &rank, &of, &usable),
+                };
                 g.name_words = g.name_words.max(object.open.len());
                 g.objects.push(object);
                 g.objects.len() as u32 - 1
@@ -932,8 +1071,15 @@ fn build(drafts: Vec<Draft>, heights: &[u32], root: u32, options: &GrammarOption
     // Where no node has two leaves of a kind a level has one thread. Otherwise it may have any of
     // the leaves, as far as is known here.
     let one_each = |node: &Node| matches!(g.containers(node.leaves), (0 | 1, 0 | 1));
-    g.roomy = g.nodes.iter().all(one_each) || g.words((0, g.leaves.len() as u32)) <= MAX_LEVEL;
+    if !g.nodes.iter().all(one_each) && g.words((0, g.leaves.len() as u32)) > MAX_LEVEL {
+        g.obstacle = Some(SchemaError { pointer: "#".into(), reason: Reason::TooComplex });
+    }
     g
+}
+
+/// The name of an argument as its tag has it.
+fn spelled(name: &str, tags: Tags) -> Cow<'_, str> {
+    tags.spelled(name).expect("a name that can be written")
 }
 
 fn of_limit(height: u32, options: &GrammarOptions) -> bool {

@@ -11,7 +11,7 @@ use sparkplug_core::engine::{emitted_tokens, finish_reason, FinishReason, Genera
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::SamplingParams;
-use sparkplug_grammar::{AnswerRules, AnswerStart, Grammar, GrammarOptions, Marks, SpecGrammarSession, VocabMaskIndex};
+use sparkplug_grammar::{AnswerRules, AnswerStart, Grammar, GrammarOptions, Layout, Marks, SpecGrammarSession, VocabMaskIndex};
 
 /// Objects with members in order, an array of objects, constants, and a string with an end.
 const SCHEMAS: [&str; 4] = [
@@ -39,7 +39,7 @@ fn a_schema_holds_at_every_k_and_beside_other_requests() {
     let (mut texts, mut answers) = (vec![], vec![]);
     for (i, schema) in SCHEMAS.iter().enumerate() {
         let grammar = Arc::new(Grammar::json_schema(schema, &GrammarOptions::canonical()).unwrap());
-        let marks = Marks { ends: vec![END], think: None, call: None };
+        let marks = Marks { ends: vec![END], layout: Layout::Mistral { think: None, call: None } };
         let rules = Arc::new(AnswerRules::new(&index, marks).text(grammar.clone()));
         let prompt = base.prompt(&format!("{i}: a value of the schema, please"));
         for sampling in [SamplingParams::greedy(), warm(i as u64), penal(i as u64)] {

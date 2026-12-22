@@ -27,6 +27,12 @@ pub enum Reason {
     Circular,
     /// No JSON value conforms, or none within the allowed nesting.
     Unsatisfiable,
+    /// A `oneOf` with branches of which a value might conform to two, which shows only at its end: until
+    /// then a text may have come to where nothing can follow. See
+    /// [`Grammar::obstacle`](crate::Grammar::obstacle).
+    Undecided,
+    /// A name, or the only values there are, that cannot stand between the [tags](crate::Tags) of a call.
+    Unwritable(String),
     /// The alternatives multiply, or nest, beyond the limits of the compiler.
     TooComplex,
 }
@@ -40,6 +46,11 @@ impl fmt::Display for SchemaError {
             Reason::Reference(to) => write!(f, "`$ref` to {to:?} is not a place in this schema")?,
             Reason::Circular => write!(f, "the schema refers to itself for the same value")?,
             Reason::Unsatisfiable => write!(f, "no JSON value conforms to the schema")?,
+            Reason::Undecided => {
+                write!(f, "the branches of `oneOf` cannot be told apart before a value is complete: ")?;
+                write!(f, "use `anyOf`, or require a member with another `const` in each")?
+            }
+            Reason::Unwritable(text) => write!(f, "{text:?} cannot be written in a call of this model")?,
             Reason::TooComplex => write!(f, "the schema is too complex: too many alternatives, or too deep")?,
         }
         write!(f, " (at {})", self.pointer)

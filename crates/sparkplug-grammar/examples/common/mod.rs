@@ -60,6 +60,15 @@ pub fn place(text: &[u8]) -> &'static str {
     }
 }
 
+/// Where the text of a call stops whose arguments stand between tags.
+pub fn place_in_call(text: &[u8]) -> &'static str {
+    let last = |tags: [&str; 2]| tags.iter().filter_map(|tag| text.windows(tag.len()).rposition(|w| w == tag.as_bytes())).max();
+    match (last(["<parameter=", "<atem:parameter name="]), last(["</parameter>", "</atem:parameter>"])) {
+        (Some(opened), closed) if closed.is_none_or(|closed| closed < opened) && text[opened..].contains(&b'>') => "in a value",
+        _ => "in a tag",
+    }
+}
+
 /// How many processes want to run, on average over the last minute.
 pub fn load() -> String {
     let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
