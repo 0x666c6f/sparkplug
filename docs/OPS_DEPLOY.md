@@ -463,7 +463,7 @@ deploy/soak/soak.py /var/lib/sparkplug/nemochonk-nano.splug --sparkplug /opt/spa
 
 It needs Python 3.9 and nothing else, starts servers of its own on a free port, and takes 30 minutes and about two for
 what comes after. What stands behind `--` goes to `serve`; give it the flags of the service. `--minutes 5` with a tiny
-model is the version for a machine without a GPU.
+model is the version for a machine without a GPU; `tools/ci/ci.sh soak` runs it.
 
 - **The clients** are those of `sparkplug bench --suite soak`: conversations of every shape whose answers are
   checked. Beside them others send half a request, leave in the middle of an answer, or stop reading.
