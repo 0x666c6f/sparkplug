@@ -4,8 +4,6 @@
 //! A bound architecture emits into `&mut dyn Backend` (seam S2). The sink is such a backend: it
 //! forwards every call to the real one, except that
 //!
-//! * a K09 decode becomes `spk_m2_gdp_decode_factor` when L3 is on, or when the program set
-//!   `SPK_GDP_FACTOR_COMMIT` itself;
 //! * a K13 call tagged `SPK_M2_HEAD_DRAFT` with `SPK_HEAD_SCREEN` becomes
 //!   `spk_m2_draft_head_screen` (L1);
 //! * a K08 call on a weight of format `SPK_M2_FMT_MXFP4_W2T` becomes `spk_m2_mxfp4_w2_sparse` (L2);
@@ -18,7 +16,7 @@ use sparkplug_core::error::{ArchError, BackendError};
 use sparkplug_core::weights::HostRegion;
 
 use super::l4_fusion::{classify, Fusion};
-use super::{Levers, SPK_GDP_FACTOR_COMMIT, SPK_M2_FMT_MXFP4_W2T, SPK_M2_HEAD_DRAFT};
+use super::{Levers, SPK_M2_FMT_MXFP4_W2T, SPK_M2_HEAD_DRAFT};
 use crate::step_graph::launch::{M2Backend, M2Call, OwnedCall};
 
 /// What a sink did to one launch list.
@@ -31,7 +29,6 @@ pub struct SinkStats {
     pub router_latent: u32,
     pub dsa_select: u32,
     pub experts_latent_up: u32,
-    pub factor_commit: u32,
     pub draft_screen: u32,
     pub sparse_w2: u32,
 }
@@ -69,10 +66,6 @@ impl<'a> LeverSink<'a> {
     fn single(&mut self, c: &OwnedCall) -> Result<(), BackendError> {
         self.stats.launched += 1;
         match c {
-            OwnedCall::GdpDecode(a) if self.levers.l3_factor_commit || a.flags & SPK_GDP_FACTOR_COMMIT != 0 => {
-                self.stats.factor_commit += 1;
-                self.inner.launch_m2(&M2Call::GdpDecodeFactor(SpkGdpDecodeArgs { flags: a.flags | SPK_GDP_FACTOR_COMMIT, ..*a }))
-            }
             OwnedCall::HeadScreen(a) if a.reserved == SPK_M2_HEAD_DRAFT && a.ops & SPK_HEAD_SCREEN != 0 => {
                 self.stats.draft_screen += 1;
                 self.inner.launch_m2(&M2Call::DraftHeadScreen(SpkHeadArgs { reserved: 0, ..*a }))
@@ -249,7 +242,7 @@ mod tests {
 
     #[test]
     fn fusion_replaces_the_three_runs() {
-        let (names, stats) = list(Levers { l4_fusion: true, ..Levers::NONE }, moe_and_dsa);
+        let (names, stats) = list(Levers { l4_fusion: true }, moe_and_dsa);
         assert_eq!(names, ["K02", "spk_m2_router_latent", "spk_m2_experts_latent_up", "spk_m2_dsa_select", "K12"]);
         assert_eq!((stats.emitted, stats.launched, stats.fused_away()), (9, 5, 4));
         assert_eq!((stats.router_latent, stats.dsa_select, stats.experts_latent_up), (1, 1, 1));
@@ -299,18 +292,11 @@ mod tests {
             sink.launch(&KernelCall::Mxfp4Moe(&SpkExpertArgs { experts: w2t, ..Default::default() }))?;
             Ok(())
         };
-        let (names, stats) = list(Levers::NONE, emit);
-        assert_eq!(names, ["K09", "spk_m2_draft_head_screen", "K13", "spk_m2_mxfp4_w2_sparse"]);
-        assert_eq!((stats.factor_commit, stats.draft_screen, stats.sparse_w2), (0, 1, 1));
-        let (names, stats) = list(Levers::ALL, emit);
-        assert_eq!(names, ["spk_m2_gdp_decode_factor", "spk_m2_draft_head_screen", "K13", "spk_m2_mxfp4_w2_sparse"]);
-        assert_eq!(stats.factor_commit, 1);
-        // A program may ask for the factor commit itself.
-        let (names, _) = list(Levers::NONE, |sink| {
-            sink.launch(&KernelCall::GdpDecode(&SpkGdpDecodeArgs { flags: SPK_GDP_FACTOR_COMMIT, ..Default::default() }))?;
-            Ok(())
-        });
-        assert_eq!(names, ["spk_m2_gdp_decode_factor"]);
+        for levers in [Levers::NONE, Levers::ALL] {
+            let (names, stats) = list(levers, emit);
+            assert_eq!(names, ["K09", "spk_m2_draft_head_screen", "K13", "spk_m2_mxfp4_w2_sparse"]);
+            assert_eq!((stats.draft_screen, stats.sparse_w2), (1, 1));
+        }
     }
 
     #[test]

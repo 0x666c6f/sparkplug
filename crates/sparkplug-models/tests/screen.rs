@@ -263,9 +263,14 @@ fn q7_screened_windows_commit_what_the_full_head_commits() {
         let (ctl, view) = (r.ctl(&script), r.slot_view(&script));
         let n = ctl.context_len;
         assert_eq!(n as usize, prompt.len() + 60);
-        let ring = r.backend.read_bytes(view.ring + ctl.ring_base as u64 * r.recurrent_bytes, r.recurrent_bytes as usize);
         let tel = r.engine.telemetry();
-        ((r.kv(&view, 0, n), r.kv(&view, 1, n), ring), steps_of(&ev), tel.head_candidates(), tel.head_audits(), tel.head_fallbacks(HeadFallback::Audit))
+        (
+            (r.kv(&view, 0, n), r.kv(&view, 1, n), r.gdp_state(&view, &ctl)),
+            steps_of(&ev),
+            tel.head_candidates(),
+            tel.head_audits(),
+            tel.head_fallbacks(HeadFallback::Audit),
+        )
     };
     let (reference, steps, ..) = state(HeadConfig { screen: false, ..Default::default() }, ALL_RIGHT);
     assert_eq!(steps, [vec![1], vec![3; 20]].concat());

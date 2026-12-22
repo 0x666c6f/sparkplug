@@ -26,10 +26,6 @@ pub enum M2Call {
     DraftHeadScreen(SpkHeadArgs),
     /// `spk_m2_mxfp4_w2_sparse` (L2).
     SparseW2(SpkExpertArgs),
-    /// `spk_m2_gdp_decode_factor` (L3).
-    GdpDecodeFactor(SpkGdpDecodeArgs),
-    /// `spk_m2_gdp_materialize` (L3).
-    GdpMaterialize(SpkGdpDecodeArgs),
     /// `spk_m2_router_latent` (L4): K05, then K03 `latent_down`.
     RouterLatent(SpkRouterArgs, SpkLinearArgs),
     /// `spk_m2_dsa_select` (L4): K11 append, K03 `wq_b`, K11 top-k. `ops` is `APPEND | TOPK`.
@@ -46,8 +42,6 @@ impl M2Call {
             M2Call::SgEnd(_) => "spk_sg_end",
             M2Call::DraftHeadScreen(_) => "spk_m2_draft_head_screen",
             M2Call::SparseW2(_) => "spk_m2_mxfp4_w2_sparse",
-            M2Call::GdpDecodeFactor(_) => "spk_m2_gdp_decode_factor",
-            M2Call::GdpMaterialize(_) => "spk_m2_gdp_materialize",
             M2Call::RouterLatent(..) => "spk_m2_router_latent",
             M2Call::DsaSelect(..) => "spk_m2_dsa_select",
             M2Call::ExpertsLatentUp(..) => "spk_m2_experts_latent_up",

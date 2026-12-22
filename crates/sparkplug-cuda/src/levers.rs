@@ -5,16 +5,15 @@
 //! |---|---|---|---|
 //! | L1 Q2 screen for the draft head | [`l1_draft_screen`] | `spk_m2_draft_head_screen` | builder of the Q2 copy, the screen rule |
 //! | L2 sparse-W2 copy of the drafter's experts | [`l2_sparse_w2`] | `spk_m2_mxfp4_w2_sparse` | layout, builder, segmented sum |
-//! | L3 factor commit of the GDP state ring | [`l3_factor_commit`] | `spk_m2_gdp_decode_factor`, `spk_m2_gdp_materialize` | factor record, replay, ring protocol |
+//! | L3 factor commit of the GDP state ring | K09 itself | `SPK_GDP_FACTOR_COMMIT` in its flags | `sparkplug_core::reference::k09` |
 //! | L4 launch fusion | [`l4_fusion`] | `spk_m2_router_latent`, `spk_m2_dsa_select`, `spk_m2_experts_latent_up` | fusion patterns, launch model |
 //!
 //! L1 and L2 are properties of a bound program: it calls their entry points when it bound their
-//! tensors. L3 and L4 are rewrites of a launch list, switched by [`Levers`] and applied by
-//! [`sink::LeverSink`], which is also how a program that only knows the 14-family `Backend`
-//! reaches the L1 and L2 entry points (see the routing rules there).
+//! tensors. So is L3: every step program sets the flag. L4 is a rewrite of a launch list, switched
+//! by [`Levers`] and applied by [`sink::LeverSink`], which is also how a program that only knows
+//! the 14-family `Backend` reaches the L1 and L2 entry points (see the routing rules there).
 pub mod l1_draft_screen;
 pub mod l2_sparse_w2;
-pub mod l3_factor_commit;
 pub mod l4_fusion;
 pub mod sink;
 
@@ -23,24 +22,19 @@ pub mod sink;
 pub use sparkplug_core::backend::SPK_M2_HEAD_DRAFT;
 /// `SpkWeight::format` of the sparse-W2 copy (L2).
 pub const SPK_M2_FMT_MXFP4_W2T: u32 = 0x113;
-/// `SpkGdpDecodeArgs::flags` bit 0: factor commit (L3).
-pub const SPK_GDP_FACTOR_COMMIT: u32 = 1;
 
 /// The launch-list rewrites in force.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Levers {
-    /// L3: every K09 decode commits factors. The engine must then materialise the state before
-    /// anything but a decode step reads the ring ([`l3_factor_commit`]).
-    pub l3_factor_commit: bool,
     /// L4: runs of launchers the step emits back to back become one fused call.
     pub l4_fusion: bool,
 }
 
 impl Levers {
     /// Every rewrite on: the configuration of the M2 gate.
-    pub const ALL: Levers = Levers { l3_factor_commit: true, l4_fusion: true };
+    pub const ALL: Levers = Levers { l4_fusion: true };
     /// No rewrite: the launch list of M1.
-    pub const NONE: Levers = Levers { l3_factor_commit: false, l4_fusion: false };
+    pub const NONE: Levers = Levers { l4_fusion: false };
 }
 
 #[cfg(test)]
@@ -53,7 +47,6 @@ mod tests {
         for (name, v) in [
             ("SPK_M2_HEAD_DRAFT", SPK_M2_HEAD_DRAFT as u64),
             ("SPK_M2_FMT_MXFP4_W2T", SPK_M2_FMT_MXFP4_W2T as u64),
-            ("SPK_GDP_FACTOR_COMMIT", SPK_GDP_FACTOR_COMMIT as u64),
             ("SPK_M2_SCREEN_ROWS", l1_draft_screen::SPK_M2_SCREEN_ROWS as u64),
             ("SPK_M2_SCREEN_BLOCKS", l1_draft_screen::SPK_M2_SCREEN_BLOCKS as u64),
             ("SPK_M2_SCREEN_LEVELS", l1_draft_screen::SPK_M2_SCREEN_LEVELS as u64),
@@ -76,8 +69,6 @@ mod tests {
             M2Call::SgEnd(Default::default()),
             M2Call::DraftHeadScreen(Default::default()),
             M2Call::SparseW2(Default::default()),
-            M2Call::GdpDecodeFactor(Default::default()),
-            M2Call::GdpMaterialize(Default::default()),
             M2Call::RouterLatent(Default::default(), Default::default()),
             M2Call::DsaSelect(Default::default(), Default::default()),
             M2Call::ExpertsLatentUp(Default::default(), Default::default()),

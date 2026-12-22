@@ -36,6 +36,7 @@ pub const HEAD_PART_CALLS: u32 = 16;
 /// of [`KernelCall::split_entries`]'s calls bit for bit (tests/batch.rs).
 fn serves_entries(call: &KernelCall<'_>) -> bool {
     match call {
+        KernelCall::GdpDecode(_) => true,
         // The Q2 screens of the main head and of the draft head; the full head runs per entry.
         KernelCall::HeadScreen(a) => a.ops & SPK_HEAD_FULL == 0,
         _ => false,

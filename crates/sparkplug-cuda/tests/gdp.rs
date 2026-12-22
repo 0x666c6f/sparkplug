@@ -117,7 +117,7 @@ struct Run {
 }
 
 /// The gated reads of `rows` rows from a records buffer laid out `[head][row][record]`: they sit
-/// in the slot of v_0 (k09_gdp.cu).
+/// in the slot of v_0 (k10_prefill.cu).
 fn gated_reads(records: &[u8], rows: usize) -> Vec<f32> {
     let g = G;
     let rec = f32_slice(records);

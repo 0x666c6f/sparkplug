@@ -399,12 +399,18 @@ impl ShadowBackend {
                 let g = GdpGeom { heads: a.heads, key_dim: a.key_dim, value_dim: a.value_dim, householder: a.householder };
                 o.push(Out { label: "out", dev: a.out, bytes: a.rows as u64 * g.o_dim() as u64 * 2, check: GDP_OUT });
                 let sv = self.slot(a.slot)?;
-                let base = self.ctl(a.ctl)?.ring_base;
+                let ctl = self.ctl(a.ctl)?;
                 // One step from the same state: the drift bound of §6.1 (1e-4 after 256 steps)
                 // is checked free-running by tests/gdp.rs.
+                let check = Check::F32 { rel: 1e-5, cos: 0.0 };
                 for r in 0..a.rows.min(sv.ring_entries) {
-                    let at = sv.ring + ((base + 1 + r) % sv.ring_entries) as u64 * sv.recurrent_bytes + a.ring_offset;
-                    o.push(Out { label: "state", dev: at, bytes: g.recurrent_bytes(), check: Check::F32 { rel: 1e-5, cos: 0.0 } });
+                    let at = sv.ring + ((ctl.ring_base + 1 + r) % sv.ring_entries) as u64 * sv.recurrent_bytes + a.ring_offset;
+                    if a.flags & SPK_GDP_FACTOR_COMMIT == 0 || ctl.stores_full(r) {
+                        o.push(Out { label: "state", dev: at, bytes: g.recurrent_bytes(), check });
+                    } else {
+                        let factors = |hh: u64| Out { label: "factors", dev: at + hh * g.head_bytes(), bytes: g.factor_floats() * 4, check };
+                        o.extend((0..g.heads as u64).map(factors));
+                    }
                     o.push(Out { label: "conv_window", dev: at + g.recurrent_bytes(), bytes: g.conv_bytes(), check: Check::Exact });
                 }
             }

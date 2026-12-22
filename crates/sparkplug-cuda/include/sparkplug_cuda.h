@@ -249,6 +249,7 @@ typedef struct SpkExpertArgs {                        /* K06, K07, K08 */
 /* K09 and K10 on CUDA need `records`: f32 scratch of heads × rows × R floats, with
  * R = roundup(householder + 1, 4) + householder × (key_dim + value_dim) + key_dim
  * (67,968 B per row for NemoChonk-Nano). The reference backend ignores it. */
+enum { SPK_GDP_FACTOR_COMMIT = 1 };                   /* SpkGdpDecodeArgs.flags bit 0, see below */
 typedef struct SpkGdpDecodeArgs {
   const void* u;  const void* x;  void* out;
   const void* decay_beta;  const void* conv;  const void* decay_params;  const void* o_norm_weight;
@@ -259,6 +260,18 @@ typedef struct SpkGdpDecodeArgs {
   void* records;                                      /* M1: see above */
   uint32_t entry_rows, reserved2;
 } SpkGdpDecodeArgs;
+/* Factor commit (lever L3). The state after row r of a window goes to ring entry base + 1 + r. With
+ * the flag it is stored in full when r = 0 or when its position, ctl->position + r + 1, is a
+ * multiple of 64 (a checkpoint copies it); otherwise the entry holds, at the start of each head's
+ * share of the recurrent block, the factors of the row's update, k̂[nh][dk] | v'[nh][dv] | e. The
+ * conv window is stored in full either way. A step then starts from the last full entry among the
+ * rows 0 .. ctl->commit_row the step before committed, with the factors after it replayed: the
+ * operations of the original update on its operands, so the same bits. commit_row is therefore an
+ * input: a host that installs a state at ring_base leaves it 0.
+ *
+ * Needs nh * (dk + dv) + 1 <= dv * dk, and rows and commit_row that fit the ring: rows <
+ * ring_entries, commit_row <= ring_entries - 2, else the device stores nothing and raises
+ * NUMERIC_FAULT (the slot record is device memory; the reference reports an error). */
 
 typedef struct SpkGdpPrefillArgs {
   const void* u;  const void* x;  void* out;  void* records;

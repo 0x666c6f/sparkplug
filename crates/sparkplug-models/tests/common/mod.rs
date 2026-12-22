@@ -349,6 +349,21 @@ impl Rig {
         SpkSlotView::from_bytes(&self.backend.read_bytes(script.slot_addr(), SpkSlotView::BYTES))
     }
 
+    /// The GDP state the next step of the slot starts from, mixer by mixer: recurrent state, then
+    /// conv window. The ring's own bytes depend on how the last step's rows were stored
+    /// (`SPK_GDP_FACTOR_COMMIT`), so two runs are compared by this.
+    pub fn gdp_state(&self, view: &SpkSlotView, ctl: &SpkStepCtl) -> Vec<f32> {
+        use sparkplug_core::geometry::GdpGeom;
+        use sparkplug_core::reference::k09::committed_state;
+        use sparkplug_format::fixture::{GDP_DK, GDP_DV, GDP_HEADS, GDP_NH};
+        let g = GdpGeom { heads: GDP_HEADS as u32, key_dim: GDP_DK as u32, value_dim: GDP_DV as u32, householder: GDP_NH as u32 };
+        assert!(view.recurrent_bytes == self.recurrent_bytes && view.recurrent_bytes % g.state_bytes() == 0);
+        let backend = self.backend.0.lock().unwrap();
+        let mixers = 0..view.recurrent_bytes / g.state_bytes();
+        let state = |i: u64| committed_state(backend.mem(), view, ctl, i * g.state_bytes(), &g, true).unwrap();
+        mixers.map(state).flat_map(|st| [st.s, st.conv].concat()).collect()
+    }
+
     /// The KV rows and indexer keys of positions `[0, upto)` of one KV layer.
     pub fn kv(&self, view: &SpkSlotView, layer: usize, upto: Position) -> (Vec<u8>, Vec<u8>) {
         use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes};

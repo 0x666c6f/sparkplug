@@ -2,9 +2,20 @@
 //!
 //! Both run the same per-token function `step`, in the same order, so a state reached by prefill
 //! is bit-identical to the one decode reaches (P-11).
+//!
+//! **Factor commit** (`SPK_GDP_FACTOR_COMMIT`). `step` changes the recurrent state by a decay and
+//! `nh` rank-one updates,
+//!
+//! ```text
+//! S ← e·S;   for j < nh:  S[a, ·] += v'[j][a] · k̂[j]        (a < dv)
+//! ```
+//!
+//! and `e`, `k̂`, `v'` are numbers it computes on the way. Applying them again in the same order
+//! ([`replay`]) performs the same operations on the same operands, so a stored set of factors and
+//! the state before it stand for the state after it, bit for bit.
 use super::common::{invalid, read_ctl};
 use super::Mem;
-use crate::backend::{SpkGdpDecodeArgs, SpkGdpPrefillArgs, SpkSlotView};
+use crate::backend::{SpkGdpDecodeArgs, SpkGdpPrefillArgs, SpkSlotView, SpkStepCtl, SPK_GDP_FACTOR_COMMIT};
 use crate::error::BackendError;
 use crate::geometry::GdpGeom;
 use crate::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes, sigmoid, silu, softplus};
@@ -23,7 +34,41 @@ impl GdpState {
     }
     pub fn store(&self, m: &mut Mem, at: u64, g: &GdpGeom) -> Result<(), BackendError> {
         m.put_f32(at, &self.s)?;
+        self.store_window(m, at, g)
+    }
+    fn store_window(&self, m: &mut Mem, at: u64, g: &GdpGeom) -> Result<(), BackendError> {
         m.write(at + g.recurrent_bytes(), &f32_to_bf16_bytes(&self.conv))
+    }
+}
+
+/// The factors of one token's state update, per head: `[k̂[nh][dk] | v'[nh][dv] | e]`.
+pub struct Factors(pub Vec<Vec<f32>>);
+
+impl Factors {
+    fn new(g: &GdpGeom) -> Factors {
+        Factors(vec![vec![0.0; g.factor_floats() as usize]; g.heads as usize])
+    }
+    /// The records of the mixer block at `at`: one at the start of each head's share.
+    pub fn load(m: &Mem, at: u64, g: &GdpGeom) -> Result<Factors, BackendError> {
+        (0..g.heads as u64).map(|hh| m.f32s(at + hh * g.head_bytes(), g.factor_floats() as usize)).collect::<Result<_, _>>().map(Factors)
+    }
+    fn store(&self, m: &mut Mem, at: u64, g: &GdpGeom) -> Result<(), BackendError> {
+        self.0.iter().zip(0u64..).try_for_each(|(f, hh)| m.put_f32(at + hh * g.head_bytes(), f))
+    }
+}
+
+/// The state update of [`step`], from its factors.
+pub fn replay(s: &mut [f32], f: &Factors, g: &GdpGeom) {
+    let (dk, dv, nh) = (g.key_dim as usize, g.value_dim as usize, g.householder as usize);
+    for (s, f) in s.chunks_exact_mut(dv * dk).zip(&f.0) {
+        let (kh, rest) = f.split_at(nh * dk);
+        let (vp, e) = rest.split_at(nh * dv);
+        s.iter_mut().for_each(|v| *v *= e[0]);
+        for (kh, vp) in kh.chunks_exact(dk).zip(vp.chunks_exact(dv)) {
+            for (row, vp) in s.chunks_exact_mut(dk).zip(vp) {
+                row.iter_mut().zip(kh).for_each(|(s, k)| *s += vp * k);
+            }
+        }
     }
 }
 
@@ -59,6 +104,11 @@ fn l2n(v: &[f32]) -> Vec<f32> {
 /// One token through one GDP mixer: `u` is the projection row (q ‖ k ‖ v ‖ gate), `x` the normed
 /// mixer input. Returns the gated, normed output `[o_dim]`.
 pub fn step(st: &mut GdpState, u: &[f32], x: &[f32], w: &GdpWeights, g: &GdpGeom) -> Vec<f32> {
+    step_factors(st, u, x, w, g).0
+}
+
+/// [`step`], with the factors of its state update.
+pub fn step_factors(st: &mut GdpState, u: &[f32], x: &[f32], w: &GdpWeights, g: &GdpGeom) -> (Vec<f32>, Factors) {
     let (h, dk, dv, nh) = (g.heads as usize, g.key_dim as usize, g.value_dim as usize, g.householder as usize);
     let ch = g.conv_channels() as usize;
     let d = x.len();
@@ -78,18 +128,22 @@ pub fn step(st: &mut GdpState, u: &[f32], x: &[f32], w: &GdpWeights, g: &GdpGeom
     let proj = |row: usize| -> f32 { w.decay_beta[row * d..(row + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum() };
     let qscale = 1.0 / (dk as f32).sqrt();
     let mut out = vec![0.0f32; h * dv];
-    for hh in 0..h {
+    let mut f = Factors::new(g);
+    for (hh, f) in f.0.iter_mut().enumerate() {
         let gdecay = -w.a_log[hh].exp() * softplus(proj(hh) + w.dt_bias[hh]);
         let s = &mut st.s[hh * dv * dk..(hh + 1) * dv * dk];
         let e = gdecay.exp();
         s.iter_mut().for_each(|v| *v *= e);
+        f[nh * (dk + dv)] = e;
         for j in 0..nh {
             let beta = sigmoid(proj(h + hh * nh + j));
             let kh = l2n(&k_all[(hh * nh + j) * dk..(hh * nh + j + 1) * dk]);
             let vj = &v_all[(hh * nh + j) * dv..(hh * nh + j + 1) * dv];
+            f[j * dk..(j + 1) * dk].copy_from_slice(&kh);
             for a in 0..dv {
                 let sk: f32 = s[a * dk..(a + 1) * dk].iter().zip(&kh).map(|(p, q)| p * q).sum();
                 let vp = (vj[a] - sk) * beta;
+                f[nh * dk + j * dv + a] = vp;
                 for b in 0..dk {
                     s[a * dk + b] += vp * kh[b];
                 }
@@ -105,7 +159,23 @@ pub fn step(st: &mut GdpState, u: &[f32], x: &[f32], w: &GdpWeights, g: &GdpGeom
             out[hh * dv + a] = y[a] * r * w.o_norm[hh * dv + a];
         }
     }
-    out
+    (out, f)
+}
+
+/// The state at `ctl.position` of the mixer block at `ring_offset`, as the last step left it: the
+/// one stored at `ctl.ring_base`, or — under factor commit — the last full one among the rows that
+/// step committed, with the factors after it applied.
+pub fn committed_state(m: &Mem, sv: &SpkSlotView, ctl: &SpkStepCtl, ring_offset: u64, g: &GdpGeom, factor: bool) -> Result<GdpState, BackendError> {
+    let mut st = GdpState::load(m, entry_addr(sv, ctl.ring_base, ring_offset)?, g)?;
+    let chain = if factor { ctl.factor_chain() } else { 0 };
+    if chain > 0 {
+        let entry = |back: u32| entry_addr(sv, (ctl.ring_base + sv.ring_entries - back) % sv.ring_entries, ring_offset);
+        st.s = m.f32s(entry(chain)?, (g.recurrent_bytes() / 4) as usize)?;
+        for back in (0..chain).rev() {
+            replay(&mut st.s, &Factors::load(m, entry(back)?, g)?, g);
+        }
+    }
+    Ok(st)
 }
 
 fn slot_view(m: &Mem, at: u64) -> Result<SpkSlotView, BackendError> {
@@ -129,14 +199,30 @@ pub fn gdp_decode(m: &mut Mem, a: &SpkGdpDecodeArgs) -> Result<(), BackendError>
     let ctl = read_ctl(m, a.ctl)?;
     let sv = slot_view(m, a.slot)?;
     let width = (g.conv_channels() + g.o_dim()) as usize;
-    let mut st = GdpState::load(m, entry_addr(&sv, ctl.ring_base, a.ring_offset)?, &g)?;
-    for r in 0..a.rows as usize {
-        let u = m.bf16(a.u + (r * width * 2) as u64, width)?;
-        let x = m.bf16(a.x + (r * d * 2) as u64, d)?;
-        let o = step(&mut st, &u, &x, &w, &g);
-        m.put_bf16(a.out + (r * g.o_dim() as usize * 2) as u64, &o)?;
-        let entry = (ctl.ring_base + 1 + r as u32) % sv.ring_entries;
-        st.store(m, entry_addr(&sv, entry, a.ring_offset)?, &g)?;
+    let factor = a.flags & SPK_GDP_FACTOR_COMMIT != 0;
+    if factor && (a.rows >= sv.ring_entries || ctl.commit_row + 2 > sv.ring_entries) {
+        return invalid(format!(
+            "K09: {} rows after commit row {} do not fit a ring of {} entries under factor commit",
+            a.rows, ctl.commit_row, sv.ring_entries
+        ));
+    }
+    if factor && g.factor_floats() * 4 > g.head_bytes() {
+        return invalid("K09: a factor record does not fit its head's share of the state");
+    }
+    // Every load of the ring precedes every store: the destinations may be the sources.
+    let mut st = committed_state(m, &sv, &ctl, a.ring_offset, &g, factor)?;
+    for r in 0..a.rows {
+        let u = m.bf16(a.u + r as u64 * width as u64 * 2, width)?;
+        let x = m.bf16(a.x + r as u64 * d as u64 * 2, d)?;
+        let (o, f) = step_factors(&mut st, &u, &x, &w, &g);
+        m.put_bf16(a.out + r as u64 * g.o_dim() as u64 * 2, &o)?;
+        let at = entry_addr(&sv, (ctl.ring_base + 1 + r) % sv.ring_entries, a.ring_offset)?;
+        if !factor || ctl.stores_full(r) {
+            st.store(m, at, &g)?;
+        } else {
+            f.store(m, at, &g)?;
+            st.store_window(m, at, &g)?;
+        }
     }
     Ok(())
 }

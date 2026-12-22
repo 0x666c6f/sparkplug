@@ -143,14 +143,14 @@ struct SlotState {
     context_len: Position,
     trunk: (Vec<u8>, Vec<u8>),
     drafter: (Vec<u8>, Vec<u8>),
-    ring: Vec<u8>,
+    gdp: Vec<f32>,
 }
 
 fn slot_state(r: &Rig, script: &DraftScript) -> SlotState {
     let (ctl, view) = (r.ctl(script), r.slot_view(script));
     assert_eq!(view.kv_layers, 2, "the trunk's DSA mixer and the drafter's");
-    let ring = r.backend.read_bytes(view.ring + ctl.ring_base as u64 * r.recurrent_bytes, r.recurrent_bytes as usize);
-    SlotState { context_len: ctl.context_len, trunk: r.kv(&view, 0, ctl.context_len), drafter: r.kv(&view, 1, ctl.context_len), ring }
+    let gdp = r.gdp_state(&view, &ctl);
+    SlotState { context_len: ctl.context_len, trunk: r.kv(&view, 0, ctl.context_len), drafter: r.kv(&view, 1, ctl.context_len), gdp }
 }
 
 /// X-4 (rollback, I6): after a run whose windows were rolled back again and again, the committed
@@ -172,10 +172,10 @@ fn x4_rolled_back_rows_leave_no_trace() {
     for other in [&wrong, &mixed] {
         assert_eq!(other.context_len, right.context_len);
         assert!(other.trunk == right.trunk, "trunk KV rows and indexer keys");
-        assert!(other.ring == right.ring, "GDP state");
+        assert!(other.gdp == right.gdp, "GDP state");
         assert!(other.drafter == right.drafter, "the drafter's KV rows and indexer keys");
     }
-    assert!(right.trunk.0.iter().any(|&b| b != 0) && right.drafter.0.iter().any(|&b| b != 0) && right.ring.iter().any(|&b| b != 0));
+    assert!(right.trunk.0.iter().any(|&b| b != 0) && right.drafter.0.iter().any(|&b| b != 0) && right.gdp.iter().any(|&v| v != 0.0));
 }
 
 /// X-5: the drafter's KV rows are a function of the tokens alone. What prefill passes, the first

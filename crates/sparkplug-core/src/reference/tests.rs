@@ -289,6 +289,78 @@ fn p11_gdp_prefill_state_is_bit_identical_to_repeated_decode_steps() {
     assert!(final_p.iter().any(|&v| v != 0));
 }
 
+/// Lever L3 (`SPK_GDP_FACTOR_COMMIT`): over windows of one to three rows that commit any of their
+/// rows, a slot stepped with factor commit produces the outputs of one that stores every state in
+/// full, and the state it stands for is that slot's, bit for bit; the rows `stores_full` names,
+/// and only those, are stored in full.
+#[test]
+fn l3_factor_commit_stands_for_the_full_states() {
+    let g = GdpGeom { heads: 2, key_dim: 16, value_dim: 8, householder: 3 };
+    let (d, steps, entries) = (32usize, 150usize, 4u32);
+    let width = (g.conv_channels() + g.o_dim()) as u64;
+    let mut sides: Vec<(ReferenceBackend, SpkGdpDecodeArgs, Dev)> = (0..2)
+        .map(|_| {
+            let mut b = ReferenceBackend::new();
+            let (a, ring) = gdp_setup(&mut b, &g, d, 3 * steps, entries);
+            (b, a, ring)
+        })
+        .collect();
+    let mut c = SpkStepCtl { position: 50, ..Default::default() };
+    // Steps by the row they commit and by the factors they replay; those that found the grid's full
+    // state after row 0.
+    let (mut seen, mut chains, mut shortened) = ([0u32; 3], [0u32; 3], 0);
+    for n in 0..steps {
+        let rows = 3 - ((n * 2654435761 >> 13) % 5 / 3) as u32;
+        let commit = (n * 2654435761 >> 17) as u32 % rows;
+        chains[c.factor_chain() as usize] += 1;
+        shortened += u32::from(c.factor_chain() < c.commit_row);
+        let mut got = vec![];
+        for ((b, a, ring), flags) in sides.iter_mut().zip([0, SPK_GDP_FACTOR_COMMIT]) {
+            let ctl = ctl_buf(b, &c);
+            let at = 3 * n as u64;
+            let step = SpkGdpDecodeArgs { u: a.u + at * width * 2, x: a.x + at * d as u64 * 2, ctl, rows, flags, ..*a };
+            b.launch(&KernelCall::GdpDecode(&step)).unwrap();
+            let out = b.mem().read(a.out, rows as usize * g.o_dim() as usize * 2).unwrap();
+            let row_entry = |r: u32| *ring + ((c.ring_base + 1 + r) % entries) as u64 * g.state_bytes();
+            let stored: Vec<Vec<u8>> = (0..rows).map(|r| b.mem().read(row_entry(r), g.state_bytes() as usize).unwrap()).collect();
+            got.push((out, stored));
+        }
+        assert!(got[0].0 == got[1].0, "step {n}: outputs");
+        for r in 0..rows {
+            let (full, factored) = (&got[0].1[r as usize], &got[1].1[r as usize]);
+            let s = g.recurrent_bytes() as usize;
+            assert_eq!(full[..s] == factored[..s], c.stores_full(r), "step {n}, row {r}");
+            assert!(full[s..] == factored[s..], "step {n}, row {r}: conv window");
+        }
+        // What `verify_commit` does to the block when row `commit` is the last one kept.
+        (c.position, c.ring_base, c.commit_row) = (c.position + 1 + commit as u64, (c.ring_base + 1 + commit) % entries, commit);
+        seen[commit as usize] += 1;
+        let state = |i: usize, factor: bool| {
+            let (b, _, ring) = &sides[i];
+            let sv = SpkSlotView { ring: *ring, ring_entries: entries, recurrent_bytes: g.state_bytes(), ..Default::default() };
+            let st = k09::committed_state(b.mem(), &sv, &c, 0, &g, factor).unwrap();
+            (st.s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), st.conv)
+        };
+        assert!(state(0, false) == state(1, true), "step {n}: committed state");
+    }
+    assert!(seen.iter().chain(&chains).all(|&n| n > 20) && shortened > 0, "{seen:?} {chains:?} {shortened}");
+}
+
+/// A ring too small for the step's rows, or a commit row the ring cannot have kept, is refused.
+#[test]
+fn l3_factor_commit_needs_an_entry_more_than_rows() {
+    let g = GdpGeom { heads: 2, key_dim: 16, value_dim: 8, householder: 3 };
+    let mut b = ReferenceBackend::new();
+    let (a, _) = gdp_setup(&mut b, &g, 32, 4, 4);
+    for (rows, commit_row, flags, ok) in
+        [(3, 2, SPK_GDP_FACTOR_COMMIT, true), (4, 0, SPK_GDP_FACTOR_COMMIT, false), (1, 3, SPK_GDP_FACTOR_COMMIT, false), (4, 3, 0, true)]
+    {
+        let ctl = ctl_buf(&mut b, &SpkStepCtl { position: 20, commit_row, ..Default::default() });
+        let step = SpkGdpDecodeArgs { ctl, rows, flags, ..a };
+        assert_eq!(b.launch(&KernelCall::GdpDecode(&step)).is_ok(), ok, "rows {rows}, commit row {commit_row}, flags {flags}");
+    }
+}
+
 #[test]
 fn k11_k12_single_visible_position_attends_to_its_own_value() {
     let mut b = ReferenceBackend::new();

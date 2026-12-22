@@ -45,8 +45,9 @@ enum { SPK_SG_ADVANCE = 1u,   /* move next_drafts[] into the window: the next st
 
 /* SpkStepCtl.flags_in, bit 31: set by spk_sg_begin on the working block of a padding entry. A
  * padding entry repeats a live one on the same slot, which is harmless for a kernel whose state
- * writes are idempotent (K09, K11: same inputs, same bytes, same place); one whose writes are
- * not — the factor commit of L3 — skips them when the bit is set. */
+ * writes depend only on state older than the step (K09, K11): it stores the same bytes again. K09
+ * under SPK_GDP_FACTOR_COMMIT overwrites what it started from, so a padded batch cannot use it;
+ * the engine's step programs have as many entries as live slots and no padding. */
 #define SPK_CTL_IN_PADDING 0x80000000u
 
 /* The staging buffer starts with its SpkStagingView; the record ring follows at this offset. */
@@ -192,40 +193,6 @@ enum { SPK_M2_W2_MAX_MID = 4096 };
  * order of the reference K08 over all rows, whose skipped terms are zeros. rows <= 16,
  * top_k <= 64, n_mid <= SPK_M2_W2_MAX_MID. */
 SpkStatus spk_m2_mxfp4_w2_sparse(SpkRt*, const SpkExpertArgs*);
-
-/* ---- L3: factor commit of the GDP state ring (item 9) ------------------------------------- */
-
-enum { SPK_GDP_FACTOR_COMMIT = 1u };  /* SpkGdpDecodeArgs.flags bit 0 */
-
-/* K09 with factor commit. Row 0 stores its full state in ring entry base + 1 as K09 does. A later
- * row r stores, at the start of each head's share of entry base + 1 + r, the factors of its
- * update — k̂[nh][dk] | v'[nh][dv] | e, nh·(dk + dv) + 1 floats — and its conv window in full.
- *
- * The state a step starts from is the full entry ring_base − commit_row with the factors of the
- * commit_row entries after it applied in order: the multiplications and fused multiply-adds of
- * the original update, on the same values, in the same order — bit-identical to the state K09
- * would have stored. ctl->commit_row is therefore an input here: it is what K14 left, and a host
- * that installs a full state at ring_base (prefill, restore) must leave it 0.
- *
- * Every ring load precedes every ring store (with 4 entries and K = 2 the destinations are the
- * sources), and an entry whose control block carries SPK_CTL_IN_PADDING stores nothing: its
- * sources were overwritten by the live entry it repeats.
- *
- * Unsupported when a head's factors do not fit its share of an entry (nh·(dk + dv) + 1 > dv·dk)
- * or rows > 8. The ring size lives in device memory, out of the launcher's reach under the
- * capture rules, so the device checks it: a step with rows > ring_entries − 1, or a commit_row
- * the ring cannot hold, stores nothing and raises NUMERIC_FAULT in ctl->flags_out (the CPU
- * definition, which can read the slot record, reports these as errors instead). */
-SpkStatus spk_m2_gdp_decode_factor(SpkRt*, const SpkGdpDecodeArgs*);
-
-/* Writes the full state after a row of the last factor-commit step: row `reserved − 1`, or the
- * commit row when `reserved` is 0. `out` is the mixer's record in the destination (recurrent
- * state, then conv window); NULL means in place, into the ring entry at ctl->ring_base, legal for
- * the commit row only — the host then sets commit_row to 0, once every mixer of the slot is done.
- * Uses ctl, slot, ring_offset, heads, key_dim, value_dim and householder; everything else is
- * ignored. On the device a row past the commit row, or NULL `out` for any other row, stores
- * nothing and raises NUMERIC_FAULT (the same device-side checks as above). */
-SpkStatus spk_m2_gdp_materialize(SpkRt*, const SpkGdpDecodeArgs*);
 
 /* ---- L4: launch fusion (item 10) ---------------------------------------------------------- */
 

@@ -232,6 +232,21 @@ impl SpkStepCtl {
         (std::mem::offset_of!(SpkStepCtl, window_ids) + 4 * i) as u64
     }
 
+    /// Under [`SPK_GDP_FACTOR_COMMIT`], whether K09 stores the GDP state after row `r` of this
+    /// block's window in full: row 0, which is always committed, and a state on the checkpoint
+    /// grid, which the engine copies out.
+    pub const fn stores_full(&self, r: u32) -> bool {
+        r == 0 || (self.position + r as u64 + 1) % 64 == 0
+    }
+
+    /// Under [`SPK_GDP_FACTOR_COMMIT`], how many ring entries up to and including `ring_base` hold
+    /// factors: the entry before them is the last one [`SpkStepCtl::stores_full`] kept whole among
+    /// the rows `0 ..= commit_row` the step before committed. `ring_base` holds the state at
+    /// `position`.
+    pub fn factor_chain(&self) -> u32 {
+        (0..self.commit_row).find(|&t| (self.position - t as u64) % 64 == 0).unwrap_or(self.commit_row)
+    }
+
     pub fn to_bytes(&self) -> [u8; 512] {
         let mut out = [0u8; 512];
         let mut w = Writer { buf: &mut out, at: 0 };
@@ -578,6 +593,19 @@ pub struct SpkExpertArgs {
     /// M0 addition (in the former tail padding): routes per row.
     pub top_k: u32,
 }
+
+/// [`SpkGdpDecodeArgs::flags`] bit 0: factor commit (lever L3, CUDA_KERNELS.md K09). A state differs from the
+/// one before it by a decay and `householder` rank-one updates, so a row whose state nobody copies
+/// stores those instead of the whole block: the state after row `r` of a window is stored in full
+/// when `r = 0` or when its position is on the checkpoint grid ([`SpkStepCtl::stores_full`]), and
+/// as the factors `k̂ | v' | e` at the start of each head's share otherwise. The conv window is
+/// stored in full either way. The next step starts from the last full state among the committed
+/// rows and replays the factors after it ([`SpkStepCtl::factor_chain`]), with the bits of the
+/// stored state.
+///
+/// Needs `rows < ring_entries` and leaves two obligations to the host: a state it installs at
+/// `ring_base` comes with `commit_row = 0`, and only entries stored in full may be copied out.
+pub const SPK_GDP_FACTOR_COMMIT: u32 = 1;
 
 /// K09 arguments.
 #[repr(C)]

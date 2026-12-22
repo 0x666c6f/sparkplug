@@ -704,7 +704,8 @@ impl Runner {
         if lease.restored_to < end {
             self.pool.store_checkpoint(lease, end, CheckpointKind::Turn, a.base as u8, self.backend.as_mut())?;
         }
-        (a.ctl.position, a.ctl.context_len, a.ctl.ring_base) = (end, end, a.base);
+        // `commit_row` 0: the state at `ring_base` is stored in full (`SPK_GDP_FACTOR_COMMIT`).
+        (a.ctl.position, a.ctl.context_len, a.ctl.ring_base, a.ctl.commit_row) = (end, end, a.base, 0);
         a.ctl.window_ids[0] = a.q.req.prompt[end as usize];
         (a.ctl.rows, a.ctl.k_drafts) = (1, 0);
         // The block changed on the host: the first step writes it.

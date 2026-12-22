@@ -6,6 +6,7 @@
 #![cfg(feature = "cuda")]
 
 use sparkplug_core::backend::*;
+use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::layouts::{int4_stride, mxfp8_stride};
 use sparkplug_core::numerics::{f32_to_bf16_bytes, f32_to_f16_bytes};
 use sparkplug_core::weights::TensorFormat;
@@ -188,6 +189,79 @@ fn launch(b: &mut CudaBackend, call: KernelCall, split: bool) {
         b.launch(&call).unwrap();
     }
     b.sync().unwrap();
+}
+
+/// K09 over several slots, each with its own ring, ring base and position and, under factor commit,
+/// its own chain of factors to replay: every output row and every byte of every ring is what one
+/// launch per slot writes.
+#[test]
+fn the_mixer_step_of_a_batch_is_its_entries_steps() {
+    const D: usize = 3072;
+    let g = GdpGeom { heads: 24, key_dim: 128, value_dim: 64, householder: 3 };
+    let (h, width) = (g.heads as usize, (g.conv_channels() + g.o_dim()) as usize);
+    let mut b = CudaBackend::new().unwrap();
+    let bf = |b: &mut CudaBackend, n: usize, seed: usize, s: f32, bias: f32| {
+        put(b, &f32_to_bf16_bytes(&(0..n).map(|i| bias + s * noise(i + seed)).collect::<Vec<_>>()), MemClass::Scratch)
+    };
+    let base = SpkGdpDecodeArgs {
+        u: bf(&mut b, MAX_ROWS * width, 1, 1.0, 0.0),
+        x: bf(&mut b, MAX_ROWS * D, 2, 0.5, 0.0),
+        decay_beta: bf(&mut b, (h + h * g.householder as usize) * D, 3, 0.05, 0.0),
+        conv: bf(&mut b, g.conv_channels() as usize * 4, 5, 0.5, 0.0),
+        decay_params: bf(&mut b, 2 * h, 11, 0.5, 0.0),
+        o_norm_weight: bf(&mut b, g.o_dim() as usize, 13, 0.1, 1.0),
+        records: put(&mut b, &vec![0u8; MAX_ROWS * g.record_bytes() as usize], MemClass::Scratch),
+        heads: g.heads,
+        key_dim: g.key_dim,
+        value_dim: g.value_dim,
+        householder: g.householder,
+        d_model: D as u32,
+        ..Default::default()
+    };
+    // The rings before the step: small numbers wherever a state or a factor record may be read.
+    let ring_bytes = 4 * g.state_bytes() as usize;
+    let state = |e: usize| -> Vec<u8> {
+        let s = (0..(g.recurrent_bytes() / 4) as usize).flat_map(|i| (0.1 * noise(i + 31 * e)).to_le_bytes());
+        s.chain(f32_to_bf16_bytes(&(0..g.conv_channels() as usize * 3).map(|i| noise(i + 17 * e)).collect::<Vec<_>>())).collect()
+    };
+    let before: Vec<u8> = (0..4 * 8).flat_map(state).collect();
+    for (entries, rows) in [(2usize, 3usize), (3, 2), (5, 3), (8, 1), (8, 3)] {
+        // Commit rows 0, 1 and 2, positions on, before and after the checkpoint grid.
+        let ctl: Vec<u8> = (0..entries)
+            .flat_map(|e| {
+                let (ring_base, commit_row, position) = ((e * 3 % 4) as u32, (e % 3) as u32, 62 + (e * 5 % 7) as u64);
+                SpkStepCtl { ring_base, commit_row, position, ..Default::default() }.to_bytes()
+            })
+            .collect();
+        let ctl = put(&mut b, &ctl, MemClass::Control);
+        for flags in [0, SPK_GDP_FACTOR_COMMIT] {
+            let mut got = vec![];
+            for split in [false, true] {
+                let ring = put(&mut b, &before[..entries * ring_bytes], MemClass::Scratch);
+                let views: Vec<u8> = (0..entries as u64)
+                    .flat_map(|e| {
+                        SpkSlotView { ring: ring + e * ring_bytes as u64, ring_entries: 4, recurrent_bytes: g.state_bytes(), ..Default::default() }.to_bytes()
+                    })
+                    .collect();
+                let out_bytes = entries * rows * g.o_dim() as usize * 2;
+                let a = SpkGdpDecodeArgs {
+                    out: put(&mut b, &vec![0u8; out_bytes], MemClass::Scratch),
+                    ctl,
+                    slot: put(&mut b, &views, MemClass::Control),
+                    rows: (entries * rows) as u32,
+                    entry_rows: rows as u32,
+                    flags,
+                    ..base
+                };
+                launch(&mut b, KernelCall::GdpDecode(&a), split);
+                got.push((read(&mut b, a.out, out_bytes), read(&mut b, ring, entries * ring_bytes)));
+            }
+            let what = format!("{entries} entries of {rows} rows, flags {flags}");
+            assert!(got[0].0 == got[1].0, "{what}: outputs");
+            assert!(got[0].1 == got[1].1, "{what}: rings");
+            assert!(got[0].0.chunks_exact(2).any(|v| v != [0, 0]) && got[0].1 != before[..entries * ring_bytes], "{what}: nothing written");
+        }
+    }
 }
 
 /// The first `n` f32 of both buffers are the same bits, or both NaN.

@@ -1,30 +1,30 @@
-/* k09_gdp.cu — K09 gdp_decode and K10 gdp_prefill: the gated delta-product mixer
- * (CUDA_KERNELS.md K09/K10; sparkplug-core::reference::k09 is the oracle).
+/* k10_prefill.cu — K10 gdp_prefill: the gated delta-product mixer over a prefill window
+ * (CUDA_KERNELS.md K10; sparkplug-core::reference::k09 is the oracle). K09, the same mixer over the
+ * windows of a step, is k09_decode.cu; both take their arithmetic from k09_gdp.cuh, so a state
+ * reached by prefill is bit-identical to the one decode reaches (P-11).
  *
- * Both entry points launch the same two kernels with the same thread-to-element mapping, so no
- * floating-point operation depends on which path ran: a state reached by prefill is bit-identical
- * to the one decode reaches (P-11). They differ only in where states are loaded and stored.
- *
- *   k_gdp_prep  parallel over tokens. One block of eight warps per (head, token, role): role 0
- *               computes the decay exp(g) and q̂, role j+1 computes β_j, k̂_j and v_j. Writes the
- *               record. The gate's dot product over d is eight segments, one per warp, read as
- *               whole lines and added in segment order; the vectors are 32-channel chunks, one
- *               per warp. A single warp would be served one line at a time (M1_NOTES.md §5.2).
- *   k_gdp_scan  one block per head, sequential over tokens: the recurrence with the state in
- *               registers, the state stores, then, for all tokens in parallel, the conv windows
- *               of the stored states and the gated RMSNorm. A state row of dk values belongs to
- *               dk/8 threads, and thread `part` of them holds the values part, part + dk/8, …:
- *               one load instruction of a warp then reads 16 consecutive values of each of its
- *               rows, half a line, instead of one value from each of 32 places (M1_NOTES.md §5.2).
- *
+ *   k_gdp_gates / k_gdp_prep_rows
+ *               what the recurrence needs of every (head, token), into the records: the decay and
+ *               the β_j, then q̂, the k̂_j and the v_j.
  *   k_gdp_scan_rows / k_gdp_norm
- *               the scan of a prefill window. The rows of a state are independent of one another,
- *               so a head is two blocks of dv/2 rows on two SMs — a head per SM leaves half the
- *               device idle — and the norm, which needs every row of a token, is its own launch.
- *               Each row runs the same operations in the same order as in k_gdp_scan. What bounds
- *               a sequential scan is the round trips to memory inside a token: every load of a
- *               token is issued before the first value is used, and the lines of the record four
- *               tokens ahead are requested while the current one runs (M1_NOTES.md §5.5).
+ *               the recurrence, sequential over tokens. The rows of a state are independent of one
+ *               another, so a head is several blocks of dv/parts rows on as many SMs — a head per
+ *               SM leaves half the device idle — and the norm, which needs every row of a token, is
+ *               its own launch. What bounds a sequential scan is the round trips to memory inside a
+ *               token: every load of a token is issued before the first value is used, and the lines
+ *               of the records of the next tokens are requested while the current one runs
+ *               (M1_NOTES.md §5.5).
+ *   k_gdp_prep / k_gdp_scan
+ *               the same work for windows under 16 rows and geometries outside the kernels above.
+ *               prep: one block of eight warps per (head, token, role) — role 0 computes the decay
+ *               and q̂, role j + 1 computes β_j, k̂_j and v_j; the gate's dot product over d is eight
+ *               segments, one per warp, read as whole lines and added in segment order. scan: one
+ *               block per head with the state in registers, then the conv windows of the stored
+ *               states and the norm.
+ *
+ * A state row of dk values belongs to dk/8 threads, and thread `part` of them holds the values
+ * part, part + dk/8, …: one load instruction of a warp then reads 16 consecutive values of each of
+ * its rows, half a line, instead of one value from each of 32 places (M1_NOTES.md §5.2).
  *
  * Record of one (head, token), f32:   e | β[nh] | pad to 4 | k̂[nh][dk] | v[nh][dv] | q̂[dk]
  * (24 × 708 × 4 B = 67,968 B per token for NemoChonk-Nano). Once the scan has consumed v_0 its
@@ -33,20 +33,12 @@
  * Operation order is fixed with __fmaf_rn / __fmul_rn / __fadd_rn. Sums are trees (per lane, then
  * across lanes), so values differ from the reference's sequential sums by rounding only. The conv
  * is exact: products of two BF16 values are exact in FP32.
- *
- * Lever L3 (spk_m2_gdp_decode_factor, l3_gdp_factor.cu) is this file's scan instantiated with
- * kFactor = true: it loads its start state as the full entry ring_base − commit_row with the
- * factor entries after it replayed (k09_gdp.cuh), stores row 0 in full and later rows as the
- * factors k̂ | v' | e of their update, and stores nothing for a padding entry. The kFactor = false
- * instantiation is K09 as it was; every difference sits behind `if constexpr (kFactor)`.
  */
 #include "k09_gdp.cuh"
 
 namespace {
 
-using gdp::kEpt;
-using gdp::kScanThreads;
-const uint32_t kPrepWarps = 8;   /* warps of a prep block: segments of the gate's dot product */
+using namespace gdp;
 const uint32_t kPrepChunks = 8;  /* 32-channel chunks of q̂ or k̂: key dimension ≤ 256 */
 
 struct GdpP {
@@ -58,49 +50,18 @@ struct GdpP {
   const uint16_t* conv;          /* [channels, 4] */
   const uint16_t* decay_params;  /* a_log[heads] ‖ dt_bias[heads] */
   const uint16_t* o_norm;        /* [heads·dv] */
-  const SpkStepCtl* ctl;         /* decode: ring_base */
   const SpkSlotView* slot;
-  const uint64_t* bitmap;        /* prefill: 128 grid positions, may be null */
-  uint8_t* ckpt;                 /* prefill: checkpoint buffer, may be null */
+  const uint64_t* bitmap;        /* 128 grid positions, may be null */
+  uint8_t* ckpt;                 /* checkpoint buffer, may be null */
   uint64_t ring_offset, start_position, s_bytes;
   float qscale;
-  uint32_t ring_in, ring_out, decode;
+  uint32_t ring_in, ring_out;
   uint32_t rows, heads, dk, dv, nh, d;
   uint32_t width, ch, qd, kd, od;      /* row of u; conv channels; q and k channel counts; out row */
   uint32_t koff, voff, qoff, rech;     /* record layout */
   uint32_t tpr, tpr_log2;              /* threads per state row */
   uint32_t gated;                      /* the gates are in the records already (k_gdp_gates) */
 };
-
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
-  return v;
-}
-
-/* Sum over the aligned group of `n` lanes (a power of two) this lane belongs to. */
-__device__ __forceinline__ float group_sum(float v, uint32_t n) {
-  if (n == 16u) {
-#pragma unroll
-    for (uint32_t o = 8u; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
-    return v;
-  }
-  for (uint32_t o = n >> 1; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
-  return v;
-}
-
-/* A thread's share of a row's dot product: four chains over its kEpt elements. */
-__device__ __forceinline__ float dot_part(const float* s, const float* k) {
-  float a0 = __fmul_rn(s[0], k[0]), a1 = __fmul_rn(s[1], k[1]), a2 = __fmul_rn(s[2], k[2]), a3 = __fmul_rn(s[3], k[3]);
-#pragma unroll
-  for (int i = 4; i < (int)kEpt; i += 4) {
-    a0 = __fmaf_rn(s[i], k[i], a0);
-    a1 = __fmaf_rn(s[i + 1], k[i + 1], a1);
-    a2 = __fmaf_rn(s[i + 2], k[i + 2], a2);
-    a3 = __fmaf_rn(s[i + 3], k[i + 3], a3);
-  }
-  return __fadd_rn(__fadd_rn(a0, a1), __fadd_rn(a2, a3));
-}
 
 /* The ring as this launch sees it. Entry indices are reduced modulo ring_entries: a kernel cannot
  * report "ring entry out of range" as the reference does. */
@@ -115,9 +76,9 @@ __device__ __forceinline__ GdpRing gdp_ring(const GdpP& p) {
   g.ring = (uint8_t*)p.slot->ring;
   g.stride = p.slot->recurrent_bytes;
   g.entries = p.slot->ring_entries;
-  g.base = (p.decode ? p.ctl->ring_base : p.ring_in) % g.entries;
+  g.base = p.ring_in % g.entries;
   g.lo = g.hi = 0;
-  if (!p.decode && p.bitmap && p.ckpt) {
+  if (p.bitmap && p.ckpt) {
     g.lo = p.bitmap[0];
     g.hi = p.bitmap[1];
   }
@@ -129,10 +90,9 @@ __device__ __forceinline__ uint8_t* gdp_entry(const GdpP& p, const GdpRing& g, u
   return g.ring + (uint64_t)(entry % g.entries) * g.stride + p.ring_offset;
 }
 
-/* Where the state after row r goes, or null. Decode: the next ring entry, every row. Prefill: the
- * k-th record of the checkpoint buffer when the position is a requested grid position. */
+/* Where the state after row r goes besides ring_out, or null: the k-th record of the checkpoint
+ * buffer when the position is a requested grid position. */
 __device__ __forceinline__ uint8_t* gdp_dst(const GdpP& p, const GdpRing& g, uint32_t r) {
-  if (p.decode) return gdp_entry(p, g, g.base + 1u + r);
   const uint64_t pos = p.start_position + r + 1u;
   if ((pos & 63u) != 0 || pos < g.first_grid) return nullptr;
   const uint64_t bit = (pos - g.first_grid) >> 6;
@@ -152,11 +112,7 @@ __device__ __forceinline__ float gdp_tap(const GdpP& p, const uint16_t* win, uin
 /* Causal conv (kernel 4) of channel i at row r, then SiLU. The four weights are one 8-byte load. */
 __device__ __forceinline__ float conv_silu(const GdpP& p, const uint16_t* win, uint32_t i, uint32_t r) {
   const uint64_t cw = *(const uint64_t*)(p.conv + (uint64_t)i * 4u);
-  float c = __fmul_rn(gdp_tap(p, win, i, r), bf16_to_f32((uint16_t)cw));
-  c = __fmaf_rn(gdp_tap(p, win, i, r + 1u), bf16_to_f32((uint16_t)(cw >> 16)), c);
-  c = __fmaf_rn(gdp_tap(p, win, i, r + 2u), bf16_to_f32((uint16_t)(cw >> 32)), c);
-  c = __fmaf_rn(bf16_to_f32(p.u[(uint64_t)r * p.width + i]), bf16_to_f32((uint16_t)(cw >> 48)), c);
-  return siluf(c);
+  return siluf(conv4(gdp_tap(p, win, i, r), gdp_tap(p, win, i, r + 1u), gdp_tap(p, win, i, r + 2u), bf16_to_f32(p.u[(uint64_t)r * p.width + i]), cw));
 }
 
 const uint32_t kGateRows = 8, kGateOuts = 8; /* k_gdp_gates: tokens × gate rows per block */
@@ -218,9 +174,7 @@ __global__ void __launch_bounds__(kPrepWarps * 32) k_gdp_gates(GdpP p) {
         const uint32_t hh = ri < p.heads ? ri : (ri - p.heads) / p.nh, w = ri < p.heads ? 0u : 1u + (ri - p.heads) % p.nh;
         float gate;
         if (w == 0) {
-          const float t = __fadd_rn(tot, bf16_to_f32(p.decay_params[p.heads + hh]));
-          const float sp = t > 20.0f ? t : log1pf(expf(t));
-          gate = expf(__fmul_rn(-expf(bf16_to_f32(p.decay_params[hh])), sp));
+          gate = decay_gate(tot, bf16_to_f32(p.decay_params[hh]), bf16_to_f32(p.decay_params[p.heads + hh]));
         } else {
           gate = sigmoidf(tot);
         }
@@ -284,9 +238,7 @@ __global__ void __launch_bounds__(kPrepWarps * 32) k_gdp_prep(GdpP p) {
       tot = warp_sum(tot);
       float gate;
       if (w == 0) {
-        const float t = __fadd_rn(tot, bf16_to_f32(p.decay_params[p.heads + hh]));
-        const float sp = t > 20.0f ? t : log1pf(expf(t));
-        gate = expf(__fmul_rn(-expf(bf16_to_f32(p.decay_params[hh])), sp));
+        gate = decay_gate(tot, bf16_to_f32(p.decay_params[hh]), bf16_to_f32(p.decay_params[p.heads + hh]));
       } else {
         gate = sigmoidf(tot);
       }
@@ -353,12 +305,6 @@ __global__ void __launch_bounds__(kPrepWarps * 32) k_gdp_prep_rows(GdpP p) {
   }
 }
 
-__device__ __forceinline__ void gdp_store(uint8_t* dst, uint64_t soff, uint32_t tpr, const float* S) {
-  float* s = (float*)(dst + soff);
-#pragma unroll
-  for (uint32_t i = 0; i < kEpt; i++) s[i * tpr] = S[i];
-}
-
 /* The conv window after row r of channel i: the three most recent raw inputs, oldest first.
  * s1 and s2 are the source window's newer two, read before any store (a destination may be the
  * source entry). */
@@ -383,7 +329,6 @@ __device__ __forceinline__ void gdp_norm_row(const GdpP& p, uint32_t hh, uint32_
   for (uint32_t a = lane; a < p.dv; a += 32u) o[a] = f32_to_bf16(__fmul_rn(__fmul_rn(y[a], rinv), bf16_to_f32(on[a])));
 }
 
-template <bool kFactor>
 __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
   spk_pdl_entry();
   const uint32_t tid = threadIdx.x, hh = blockIdx.x, lane = tid & 31u;
@@ -394,110 +339,52 @@ __global__ void __launch_bounds__(kScanThreads) k_gdp_scan(GdpP p) {
   const uint32_t arow = live ? row : 0u, tpr = p.tpr; /* the thread's elements: part + i · tpr */
   const GdpRing g = gdp_ring(p);
   const uint8_t* src = gdp_entry(p, g, g.base);
+  uint8_t* const last = gdp_entry(p, g, p.ring_out);
   const uint64_t soff = ((uint64_t)(hh * p.dv + arow) * p.dk + part) * 4u;
   float S[kEpt];
-  /* Factor commit: whether this launch stores (not a padding entry, and a ring the step fits),
-   * and the factor record of the current row's destination. */
-  bool store = true;
-  const uint64_t hoff = gdp::head_share(hh, p.dk, p.dv);
-  if constexpr (kFactor) {
-    const uint32_t cr = p.ctl->commit_row;
-    /* rows ≤ entries − 1 keeps the base entry (the conv source) out of the destinations; a
-     * chain depth c ≤ entries − 2 is one a step of this ring can have left. */
-    const bool fits = g.entries >= 2u && p.rows <= g.entries - 1u && cr <= g.entries - 2u;
-    store = fits && (p.ctl->flags_in & SPK_CTL_IN_PADDING) == 0u;
-    if (!fits && hh == 0u && tid == 0u) atomicOr((uint32_t*)&p.ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
-    /* The full entry F = base − c, then the factor entries F + 1 … base in order. */
-    const uint32_t c = fits ? cr : 0u, full = g.base + g.entries - c;
-    const float* s = (const float*)(gdp_entry(p, g, full) + soff);
-#pragma unroll
-    for (uint32_t i = 0; i < kEpt; i++) S[i] = s[i * tpr];
-    for (uint32_t t = 1; t <= c; t++) gdp::replay(S, (const float*)(gdp_entry(p, g, full + t) + hoff), arow, part, tpr, p.dk, p.dv, p.nh);
-    /* Every ring load of this block precedes its first ring store: the destinations may be the
-     * sources. Other blocks own other heads' shares and channels, so the block is the scope. */
-    __syncthreads();
-  } else {
-    const float* s = (const float*)(src + soff);
-#pragma unroll
-    for (uint32_t i = 0; i < kEpt; i++) S[i] = s[i * tpr];
-  }
-  float* const rec0 = p.rec + (uint64_t)hh * p.rows * p.rech;
-  float* rec = rec0;
+  load8(S, (const float*)(src + soff), tpr);
+  float* rec = p.rec + (uint64_t)hh * p.rows * p.rech;
   const uint16_t* gate = p.u + p.ch + hh * p.dv + arow;
   for (uint32_t r = 0; r < p.rows; r++, rec += p.rech, gate += p.width) {
     /* Decay once per token, before the updates. */
     const float e = rec[0];
 #pragma unroll
     for (uint32_t i = 0; i < kEpt; i++) S[i] = __fmul_rn(S[i], e);
-    float* fac = nullptr; /* factor commit, row r ≥ 1: this head's record k̂[nh][dk] | v'[nh][dv] | e */
-    if constexpr (kFactor) {
-      if (store && r > 0u) fac = (float*)(gdp_dst(p, g, r) + hoff);
-      if (fac != nullptr && tid == 0u) fac[(uint64_t)p.nh * (p.dk + p.dv)] = e;
-    }
     for (uint32_t j = 0; j < p.nh; j++) {
-      const float* kp = rec + p.koff + j * p.dk + part;
       float k[kEpt];
-#pragma unroll
-      for (uint32_t i = 0; i < kEpt; i++) k[i] = kp[i * tpr];
+      load8(k, rec + p.koff + j * p.dk + part, tpr);
       const float sk = group_sum(dot_part(S, k), tpr);
       const float vp = __fmul_rn(__fsub_rn(rec[p.voff + j * p.dv + arow], sk), rec[1u + j]);
 #pragma unroll
       for (uint32_t i = 0; i < kEpt; i++) S[i] = __fmaf_rn(vp, k[i], S[i]);
-      if constexpr (kFactor) {
-        if (fac != nullptr) {
-          /* v' of every row (the group's lanes hold the same value), k̂ from row 0's threads. */
-          if (live && part == 0u) fac[p.nh * p.dk + j * p.dv + arow] = vp;
-          if (row == 0u) {
-#pragma unroll
-            for (uint32_t i = 0; i < kEpt; i++) fac[j * p.dk + part + i * tpr] = k[i];
-          }
-        }
-      }
     }
     /* The read uses the state after all updates; the output gate comes before the norm. */
-    const float* qp = rec + p.qoff + part;
     float q[kEpt];
-#pragma unroll
-    for (uint32_t i = 0; i < kEpt; i++) q[i] = qp[i * tpr];
+    load8(q, rec + p.qoff + part, tpr);
     const float o = group_sum(dot_part(S, q), tpr);
     if (live && part == 0) rec[p.voff + arow] = __fmul_rn(o, siluf(bf16_to_f32(*gate)));
-    if constexpr (kFactor) {
-      if (store && r == 0u && live) gdp_store(gdp_dst(p, g, 0u), soff, tpr, S);
-    } else {
-      uint8_t* dst = gdp_dst(p, g, r);
-      if (dst != nullptr && live) gdp_store(dst, soff, tpr, S);
-    }
+    uint8_t* dst = gdp_dst(p, g, r);
+    if (dst != nullptr && live) store8((float*)(dst + soff), tpr, S);
   }
-  uint8_t* const last = p.decode ? nullptr : gdp_entry(p, g, p.ring_out);
-  if (last != nullptr && live) gdp_store(last, soff, tpr, S);
+  if (live) store8((float*)(last + soff), tpr, S);
   __syncthreads();
 
-  /* Conv windows of every stored state (factor commit: of every row, unless nothing is stored). */
+  /* Conv windows of every stored state. */
   const uint32_t kc = p.nh * p.dk, hch = p.dk + kc + p.nh * p.dv;
   const uint16_t* swin = (const uint16_t*)(src + p.s_bytes);
-  const uint32_t first = p.decode ? 0u : (uint32_t)((64u - ((p.start_position + 1u) & 63u)) & 63u);
-  const uint32_t step = p.decode ? 1u : 64u;
+  const uint32_t first = (uint32_t)((64u - ((p.start_position + 1u) & 63u)) & 63u);
   for (uint32_t c = tid; c < hch; c += blockDim.x) {
     const uint32_t i = c < p.dk ? hh * p.dk + c : c < p.dk + kc ? p.qd + hh * kc + (c - p.dk) : p.qd + p.kd + hh * p.nh * p.dv + (c - p.dk - kc);
     const uint16_t s1 = swin[(uint64_t)i * 3u + 1u], s2 = swin[(uint64_t)i * 3u + 2u];
-    for (uint32_t r = first; r < p.rows; r += step) {
-      if constexpr (kFactor) {
-        if (!store) break;
-      }
+    for (uint32_t r = first; r < p.rows; r += 64u) {
       uint8_t* dst = gdp_dst(p, g, r);
       if (dst != nullptr) gdp_put_window(p, dst, i, r, s1, s2);
     }
-    if (last != nullptr) gdp_put_window(p, last, i, p.rows - 1u, s1, s2);
+    gdp_put_window(p, last, i, p.rows - 1u, s1, s2);
   }
 
   /* Gated per-head RMSNorm (eps 1e-5), one warp per token. */
   for (uint32_t t = tid >> 5; t < p.rows; t += blockDim.x >> 5) gdp_norm_row(p, hh, t, lane);
-}
-
-/* The lane's two values of a state row group: the elements a thread holds are part + i · tpr. */
-__device__ __forceinline__ void gdp_load8(float v[kEpt], const float* src, uint32_t tpr) {
-#pragma unroll
-  for (uint32_t i = 0; i < kEpt; i++) v[i] = src[i * tpr];
 }
 
 const uint32_t kScanMaxNh = 4;   /* updates per token whose vectors the row scan holds in registers */
@@ -533,7 +420,7 @@ __global__ void __launch_bounds__(kScanThreads / 2u) k_gdp_scan_rows(GdpP p) {
   const uint8_t* src = gdp_entry(p, g, g.base);
   const uint64_t soff = ((uint64_t)(hh * p.dv + arow) * p.dk + part) * 4u;
   float S[kEpt];
-  gdp_load8(S, (const float*)(src + soff), tpr);
+  load8(S, (const float*)(src + soff), tpr);
   float* const rec0 = p.rec + (uint64_t)hh * p.rows * p.rech;
   const uint16_t* const gate0 = p.u + p.ch + hh * p.dv + half * hrows;
   const uint32_t nh = p.nh, rech16 = p.rech / 4u;
@@ -567,12 +454,12 @@ __global__ void __launch_bounds__(kScanThreads / 2u) k_gdp_scan_rows(GdpP p) {
 #pragma unroll
     for (uint32_t j = 0; j < kScanMaxNh; j++) {
       if (j < nh) {
-        gdp_load8(k[j], cur + p.koff + j * p.dk + part, tpr);
+        load8(k[j], cur + p.koff + j * p.dk + part, tpr);
         beta[j] = cur[1u + j];
         v[j] = cur[p.voff + j * p.dv + arow];
       }
     }
-    gdp_load8(q, cur + p.qoff + part, tpr);
+    load8(q, cur + p.qoff + part, tpr);
 #pragma unroll
     for (uint32_t i = 0; i < kEpt; i++) S[i] = __fmul_rn(S[i], e);
 #pragma unroll
@@ -588,7 +475,7 @@ __global__ void __launch_bounds__(kScanThreads / 2u) k_gdp_scan_rows(GdpP p) {
     if (live && part == 0) ys[(r & 1u) * hrows + lrow] = __fmul_rn(o, siluf(gt));
     if (((p.start_position + r + 1u) & 63u) == 0) {
       uint8_t* dst = gdp_dst(p, g, r);
-      if (dst != nullptr && live) gdp_store(dst, soff, tpr, S);
+      if (dst != nullptr && live) store8((float*)(dst + soff), tpr, S);
     }
   }
   cp_wait<0>();
@@ -597,7 +484,7 @@ __global__ void __launch_bounds__(kScanThreads / 2u) k_gdp_scan_rows(GdpP p) {
     for (uint32_t a = lane; a < hrows; a += 32u) (rec0 + (uint64_t)(p.rows - 1u) * p.rech)[p.voff + half * hrows + a] = ys[((p.rows - 1u) & 1u) * hrows + a];
   }
   uint8_t* const last = gdp_entry(p, g, p.ring_out);
-  if (live) gdp_store(last, soff, tpr, S);
+  if (live) store8((float*)(last + soff), tpr, S);
   __syncthreads();
 
   /* Conv windows of every stored state: the head's channels, split between its blocks. */
@@ -622,7 +509,7 @@ __global__ void __launch_bounds__(256) k_gdp_norm(GdpP p) {
   if (t < p.rows) gdp_norm_row(p, blockIdx.x, t, threadIdx.x & 31u);
 }
 
-SpkStatus launch_gdp(SpkRt* rt, GdpP p, const char* fam, bool factor = false) {
+SpkStatus launch_prefill(SpkRt* rt, GdpP p, const char* fam) {
   SPK_REQUIRE(rt, p.rows > 0 && p.heads > 0 && p.dk > 0 && p.dv > 0 && p.nh > 0 && p.d > 0, "%s: empty geometry", fam);
   SPK_REQUIRE(rt, p.u && p.x && p.out && p.decay_beta && p.conv && p.decay_params && p.o_norm && p.slot, "%s: null buffer", fam);
   SPK_REQUIRE(rt, p.rec, "%s: the CUDA mixer needs the records scratch (heads × rows × record floats)", fam);
@@ -647,7 +534,7 @@ SpkStatus launch_gdp(SpkRt* rt, GdpP p, const char* fam, bool factor = false) {
   p.rech = p.qoff + p.dk;
   const uint32_t items = p.rows * (p.nh + 1u);
   /* A window of 16 rows or more takes its gates from k_gdp_gates. */
-  p.gated = !p.decode && p.rows >= 16u ? 1u : 0u;
+  p.gated = p.rows >= 16u ? 1u : 0u;
   if (p.gated) {
     spk_launch(rt, k_gdp_gates, dim3((p.heads * (p.nh + 1u) + kGateOuts - 1u) / kGateOuts, (p.rows + kGateRows - 1u) / kGateRows), kPrepWarps * 32u, 0, p);
     SPK_TRY(spk_launched(rt, "K10 gdp_prefill_gates"));
@@ -658,13 +545,13 @@ SpkStatus launch_gdp(SpkRt* rt, GdpP p, const char* fam, bool factor = false) {
   } else {
     spk_launch(rt, k_gdp_prep, dim3(p.heads, items < 16384u ? items : 16384u), kPrepWarps * 32u, 0, p);
   }
-  SPK_TRY(spk_launched(rt, factor ? "L3 gdp_decode_factor prep" : p.decode ? "K09 gdp prep" : "K10 gdp_prefill_prep"));
+  SPK_TRY(spk_launched(rt, "K10 gdp_prefill_prep"));
   /* A window: blocks of dv/parts rows per head (two such blocks share an SM), and the norm as
    * its own launch. */
   const uint32_t parts = 4u; /* 2: 7.7 ms per window of 5,961 tokens, 4: 6.2, 8: 6.4 (cp.async ring) */
   const bool aligned = p.rech % 4u == 0 && p.ch % 2u == 0 && p.width % 2u == 0 && (p.dv / parts) % 2u == 0;
   const uint32_t part_threads = (uint32_t)spk_up((uint64_t)(p.dv / parts) * p.tpr, 32);
-  if (!p.decode && aligned && p.rows >= 16u && p.dv % parts == 0 && p.dv / parts <= 64u && p.nh <= kScanMaxNh && part_threads <= kScanThreads / 2u) {
+  if (aligned && p.rows >= 16u && p.dv % parts == 0 && p.dv / parts <= 64u && p.nh <= kScanMaxNh && part_threads <= kScanThreads / 2u) {
     if (p.tpr == 16u)
       spk_launch(rt, k_gdp_scan_rows<16>, dim3(p.heads, parts), part_threads, scan_rows_smem(p.rech, p.dv / parts), p);
     else
@@ -673,46 +560,13 @@ SpkStatus launch_gdp(SpkRt* rt, GdpP p, const char* fam, bool factor = false) {
     spk_launch(rt, k_gdp_norm, dim3(p.heads, (p.rows + 7u) / 8u), 256, 0, p);
     return spk_launched(rt, "K10 gdp_prefill_norm");
   }
-  if (factor) {
-    spk_launch(rt, k_gdp_scan<true>, p.heads, threads, 0, p);
-    return spk_launched(rt, "L3 gdp_decode_factor scan");
-  }
-  spk_launch(rt, k_gdp_scan<false>, p.heads, threads, 0, p);
-  return spk_launched(rt, p.decode ? "K09 gdp scan" : "K10 gdp_prefill_scan");
+  spk_launch(rt, k_gdp_scan, p.heads, threads, 0, p);
+  return spk_launched(rt, "K10 gdp_prefill_scan");
 }
 
 }  // namespace
 
-SpkStatus spk_gdp_decode_launch(SpkRt* rt, const SpkGdpDecodeArgs* a, bool factor, const char* fam) {
-  SPK_REQUIRE(rt, a->ctl, "%s: null ctl", fam);
-  GdpP p = {};
-  p.u = (const uint16_t*)a->u;
-  p.x = (const uint16_t*)a->x;
-  p.out = (uint16_t*)a->out;
-  p.rec = (float*)a->records;
-  p.decay_beta = (const uint16_t*)a->decay_beta;
-  p.conv = (const uint16_t*)a->conv;
-  p.decay_params = (const uint16_t*)a->decay_params;
-  p.o_norm = (const uint16_t*)a->o_norm_weight;
-  p.ctl = a->ctl;
-  p.slot = a->slot;
-  p.ring_offset = a->ring_offset;
-  p.decode = 1;
-  p.rows = a->rows;
-  p.heads = a->heads;
-  p.dk = a->key_dim;
-  p.dv = a->value_dim;
-  p.nh = a->householder;
-  p.d = a->d_model;
-  return launch_gdp(rt, p, fam, factor);
-}
-
 /* Record floats per (head, token): what `records` must hold is heads × rows × this × 4 bytes. */
-extern "C" SpkStatus spk_k_gdp_decode(SpkRt* rt, const SpkGdpDecodeArgs* a) {
-  SPK_ARGS(rt, a, "K09");
-  return spk_gdp_decode_launch(rt, a, false, "K09");
-}
-
 extern "C" SpkStatus spk_k_gdp_prefill(SpkRt* rt, const SpkGdpPrefillArgs* a) {
   SPK_ARGS(rt, a, "K10");
   GdpP p = {};
@@ -737,5 +591,5 @@ extern "C" SpkStatus spk_k_gdp_prefill(SpkRt* rt, const SpkGdpPrefillArgs* a) {
   p.dv = a->value_dim;
   p.nh = a->householder;
   p.d = a->d_model;
-  return launch_gdp(rt, p, "K10");
+  return launch_prefill(rt, p, "K10");
 }

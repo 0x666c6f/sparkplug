@@ -287,8 +287,7 @@ fn h8_a_draw_that_overflows_k14_is_redone_on_the_host() {
             let (ctl, view) = (r.ctl(&script), r.slot_view(&script));
             let n = ctl.context_len;
             assert_eq!(n as usize, prompt.len() + 60);
-            let ring = r.backend.read_bytes(view.ring + ctl.ring_base as u64 * r.recurrent_bytes, r.recurrent_bytes as usize);
-            ((r.kv(&view, 0, n), r.kv(&view, 1, n), ring), step_sizes(&ev), r.engine.telemetry().head_fallbacks(HeadFallback::Overflow))
+            ((r.kv(&view, 0, n), r.kv(&view, 1, n), r.gdp_state(&view, &ctl)), step_sizes(&ev), r.engine.telemetry().head_fallbacks(HeadFallback::Overflow))
         };
         let (reference, windows, redone) = state(None);
         assert_eq!(redone, 0);

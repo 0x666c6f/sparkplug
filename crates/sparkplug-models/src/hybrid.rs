@@ -1189,7 +1189,7 @@ impl BoundHybrid {
                             key_dim: g.key_dim,
                             value_dim: g.value_dim,
                             householder: g.householder,
-                            flags: 0,
+                            flags: SPK_GDP_FACTOR_COMMIT,
                             d_model: dm.d_model,
                             records: b.gdp_rec,
                             entry_rows: pass.entry_rows(),

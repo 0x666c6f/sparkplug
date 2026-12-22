@@ -57,6 +57,16 @@ impl GdpGeom {
     pub const fn record_bytes(&self) -> u64 {
         self.heads as u64 * self.record_floats() * 4
     }
+    /// f32 values of one head's factor record (`SPK_GDP_FACTOR_COMMIT`): the operands of one
+    /// token's state update, `k̂[nh][dk] | v'[nh][dv] | e` — 577 for NemoChonk-Nano.
+    pub const fn factor_floats(&self) -> u64 {
+        self.householder as u64 * (self.key_dim as u64 + self.value_dim as u64) + 1
+    }
+    /// Bytes from one head's share of a mixer's recurrent block to the next; a factor record sits
+    /// at the start of its head's share.
+    pub const fn head_bytes(&self) -> u64 {
+        self.value_dim as u64 * self.key_dim as u64 * 4
+    }
 }
 
 /// Layout of the `Groups` route-grouping record of K05 (CUDA_KERNELS.md K05):

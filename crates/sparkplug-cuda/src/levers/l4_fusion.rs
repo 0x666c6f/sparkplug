@@ -221,6 +221,6 @@ mod tests {
             .map(|experts| expand(&M2Call::ExpertsLatentUp(SpkExpertArgs { experts, ..Default::default() }, up)).unwrap()[0].family())
             .collect();
         assert_eq!(kinds, ["K08", "K06"]);
-        assert!(expand(&M2Call::GdpMaterialize(Default::default())).is_none());
+        assert!(expand(&M2Call::SparseW2(Default::default())).is_none());
     }
 }

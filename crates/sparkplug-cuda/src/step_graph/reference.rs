@@ -14,7 +14,7 @@ use sparkplug_core::weights::HostRegion;
 
 use super::glue;
 use super::launch::{Launch, M2Backend, M2Call, OwnedCall};
-use crate::levers::{l1_draft_screen, l2_sparse_w2, l3_factor_commit, l4_fusion};
+use crate::levers::{l1_draft_screen, l2_sparse_w2, l4_fusion};
 
 pub struct RefM2 {
     inner: ReferenceBackend,
@@ -84,8 +84,6 @@ impl RefM2 {
             M2Call::SgEnd(a) => glue::sg_end(m, a),
             M2Call::DraftHeadScreen(a) => l1_draft_screen::screen(m, a),
             M2Call::SparseW2(a) => l2_sparse_w2::sparse_w2(m, a),
-            M2Call::GdpDecodeFactor(a) => l3_factor_commit::decode_factor(m, a),
-            M2Call::GdpMaterialize(a) => l3_factor_commit::materialize(m, a),
             M2Call::RouterLatent(..) | M2Call::DsaSelect(..) | M2Call::ExpertsLatentUp(..) => unreachable!("fused calls expand"),
         }
     }
