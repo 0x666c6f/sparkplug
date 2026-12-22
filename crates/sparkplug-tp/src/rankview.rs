@@ -96,6 +96,31 @@ impl Geometry {
         shortlist_rows: 44_800,
     };
 
+    /// The tiny fixture of `sparkplug-format`, which the engine's tests run on a CPU: every kind
+    /// of tensor and sublayer of the model above, small.
+    pub const TINY_FIXTURE: Geometry = Geometry {
+        d_model: 64,
+        vocab: 512,
+        pattern: "M-*E",
+        gdp_heads: 4,
+        gdp_key_dim: 16,
+        gdp_value_dim: 8,
+        gdp_householder: 3,
+        gdp_conv_kernel: 4,
+        dsa_query_heads: 2,
+        dsa_head_dim: 32,
+        dsa_kv_dim: 32,
+        dsa_indexer_heads: 2,
+        dsa_indexer_dim: 16,
+        dsa_top_k: 16,
+        moe_experts: 8,
+        moe_top_k: 2,
+        moe_latent: 64,
+        moe_hidden: 128,
+        mlp_hidden: 128,
+        shortlist_rows: 256,
+    };
+
     /// The blocks of the trunk, in order.
     pub fn blocks(&self) -> Vec<Block> {
         let mut blocks: Vec<Block> = Vec::new();
@@ -146,10 +171,10 @@ impl Geometry {
         (q + k + v) as u64 * (self.gdp_conv_kernel as u64 - 1) * 2
     }
 
-    /// Bytes of one KV row of one DSA mixer: key and value as E4M3 codes and four FP32 scales
-    /// (CUDA_KERNELS.md K11).
+    /// Bytes of one KV row of one DSA mixer: key and value as E4M3 codes, each with one FP32
+    /// scale per 128 values: four scales for the 256 values of NemoChonk-Nano (CUDA_KERNELS.md K11).
     pub fn kv_row_bytes(&self) -> u64 {
-        2 * self.dsa_kv_dim as u64 + 4 * 4
+        2 * (self.dsa_kv_dim as u64 + 4 * self.dsa_kv_dim.div_ceil(128) as u64)
     }
 
     /// Bytes of one indexer key of one DSA mixer: FP8 codes and one FP32 scale.
@@ -485,8 +510,18 @@ impl Tensor {
                 View { exact: ranges.iter().map(|&(_, len)| len).sum(), lines: line_bytes(ranges) }
             }
             Split::Columns => {
-                let ranges: Vec<(u64, u64)> =
-                    tile_planes(self.format, self.cols).iter().map(|&(offset, len)| (offset + rank as u64 * (len / 2), len / 2)).collect();
+                let groups = self.cols as u64 / 32;
+                let ranges: Vec<(u64, u64)> = tile_planes(self.format, self.cols)
+                    .iter()
+                    .enumerate()
+                    .map(|(plane, &(offset, len))| {
+                        // Codes are cut anywhere on a 16-column border; the scales and zero points
+                        // of a group that the cut goes through are needed on both sides.
+                        let (parts, per) = if plane == 0 { (2 * groups, len / (2 * groups)) } else { (groups, len / groups) };
+                        let (first, end) = if rank == 0 { (0, parts.div_ceil(2)) } else { (parts / 2, parts) };
+                        (offset + first * per, (end - first) * per)
+                    })
+                    .collect();
                 let tiles = (self.rows / TILE_ROWS) as u64;
                 View { exact: tiles * ranges.iter().map(|&(_, len)| len).sum::<u64>(), lines: tiles * line_bytes(ranges) }
             }
@@ -500,6 +535,11 @@ impl Tensor {
             Split::Rows(runs) => {
                 let per = if self.is_tiled() { TILE_ROWS as u64 } else { 1 };
                 runs.iter().filter(|r| !r.halved).map(|r| r.rows as u64 / per * self.unit_bytes(g)).sum()
+            }
+            // An odd number of 32-column groups: the scales and zero points of the middle one.
+            Split::Columns if (self.cols / 32) % 2 == 1 => {
+                let per_group: u64 = tile_planes(self.format, self.cols)[1..].iter().map(|&(_, len)| len / (self.cols as u64 / 32)).sum();
+                (self.rows / TILE_ROWS) as u64 * per_group
             }
             _ => 0,
         }
@@ -820,23 +860,39 @@ impl Plan {
         plan
     }
 
-    /// Every run of a row split is whole units of whole tiles, and a halved run is an even
-    /// number of them: no head is cut and no tile is shared.
+    /// Every run of a row split is whole tiles and whole units, and the cut of a halved run lies
+    /// between two units and between two tiles: no head is cut and no tile is shared. (A unit
+    /// need not be whole tiles: a value head of the tiny fixture has 24 rows, half of its run 48.)
+    /// A column split cuts between two 16-column halves of a group, and a routed expert between
+    /// two blocks of the 64-value rotation its hidden units go through.
     fn check(&self) {
         for t in &self.tensors {
-            let Split::Rows(runs) = &t.split else { continue };
+            let runs = match &t.split {
+                Split::Rows(runs) => runs,
+                Split::Columns => {
+                    assert!(t.cols % 32 == 0, "{}: {} columns are not whole groups", t.role, t.cols);
+                    continue;
+                }
+                Split::Hidden => {
+                    assert!(self.geometry.moe_hidden % 128 == 0, "{}: half of {} hidden units is not whole blocks of 64", t.role, self.geometry.moe_hidden);
+                    continue;
+                }
+                _ => continue,
+            };
             let tile = if t.is_tiled() { TILE_ROWS } else { 1 };
             let mut next = 0;
             for run in runs {
                 assert_eq!(run.first, next, "{}: the runs do not tile the rows", t.role);
                 assert!(
-                    run.unit > 0 && run.unit % tile == 0 && run.first % tile == 0 && run.rows % run.unit == 0,
-                    "{}: a unit of {} rows is not whole tiles of a run of {}",
+                    run.unit > 0 && run.first % tile == 0 && run.rows % tile == 0 && run.rows % run.unit == 0,
+                    "{}: a run of {} rows from row {} is not whole tiles and whole units of {} rows",
                     t.role,
-                    run.unit,
-                    run.rows
+                    run.rows,
+                    run.first,
+                    run.unit
                 );
                 assert!(!run.halved || (run.rows / run.unit) % 2 == 0, "{}: {} units of {} rows cannot be cut in two", t.role, run.rows / run.unit, run.unit);
+                assert!(!run.halved || run.rows / 2 % tile == 0, "{}: half of a run of {} rows is not whole tiles", t.role, run.rows);
                 next = run.first + run.rows;
             }
             assert_eq!(next, t.rows, "{}: the runs do not cover the rows", t.role);
@@ -1451,17 +1507,25 @@ mod tests {
     /// by both only where the plan says so.
     #[test]
     fn the_two_views_of_every_tensor_cover_it() {
-        for moe in [MoeSplit::Hidden, MoeSplit::ExpertsById, MoeSplit::ExpertsBalanced] {
-            let plan = Plan::new(Geometry::NEMOCHONK_NANO, moe);
+        let geometries = [Geometry::NEMOCHONK_NANO, Geometry::TINY_FIXTURE];
+        for (geometry, moe) in geometries.iter().flat_map(|&g| [MoeSplit::Hidden, MoeSplit::ExpertsById, MoeSplit::ExpertsBalanced].map(|moe| (g, moe))) {
+            let plan = Plan::new(geometry, moe);
             let g = &plan.geometry;
             for t in &plan.tensors {
                 let (v0, v1) = (t.view(0, g), t.view(1, g));
                 let both = t.both(g);
                 assert_eq!(v0.exact, v1.exact, "{}: the ranks read the same amount", t.role);
                 assert!(v0.lines >= v0.exact && v1.lines >= v1.exact, "{}", t.role);
+                // A tile is padded to whole lines, and nobody reads the padding of a column split.
+                // The widths of NemoChonk-Nano need none.
+                let padding = match t.split {
+                    Split::Columns => (t.rows / TILE_ROWS) as u64 * (t.unit_bytes(g) - tile_planes(t.format, t.cols).iter().map(|&(_, len)| len).sum::<u64>()),
+                    _ => 0,
+                };
+                assert!(padding == 0 || geometry == Geometry::TINY_FIXTURE, "{}", t.role);
                 match &t.split {
                     Split::ExpertsBalanced => assert_eq!(v0.exact, t.bytes, "{}", t.role),
-                    _ => assert_eq!(v0.exact + v1.exact - both, t.bytes, "{}", t.role),
+                    _ => assert_eq!(v0.exact + v1.exact - both + padding, t.bytes, "{}", t.role),
                 }
                 if let Split::Rows(_) = &t.split {
                     // Every row belongs to rank 0, to rank 1 or to both, and the ranges say which.
@@ -1796,6 +1860,45 @@ mod tests {
         assert_ne!(cut.digest(), a.digest());
         // Pinned: a change of the plan must be a decision.
         assert_eq!(format!("{:016x}", a.digest()), "8eb5634589238883");
+    }
+
+    /// The plan of the tiny fixture, whose heads are smaller than a tile and whose `gdp.o_proj`
+    /// has one group of columns: the cut lies between heads and between tiles all the same.
+    #[test]
+    fn the_plan_of_the_tiny_fixture_cuts_between_heads_and_between_tiles() {
+        let plan = Plan::new(Geometry::TINY_FIXTURE, MoeSplit::Hidden);
+        let g = &plan.geometry;
+        assert_eq!((g.blocks().len(), g.gdp_parts(), g.kv_row_bytes(), g.indexer_key_bytes()), (2, [64, 192, 96, 32], 72, 20));
+        let wqkv = plan.tensor("gdp.wqkv_gate");
+        assert_eq!(wqkv.rank_rows(0), [0..32, 64..160, 256..304, 352..368]);
+        assert_eq!(wqkv.rank_rows(1), [32..64, 160..256, 304..352, 368..384]);
+        let o_proj = plan.tensor("gdp.o_proj");
+        // One group: 256 B of codes per tile are cut, 32 B of scales and 8 B of zero points are not.
+        assert_eq!((o_proj.bytes, o_proj.both(g)), (4 * 384, 4 * 40));
+        for rank in 0..RANKS {
+            assert_eq!(o_proj.view(rank, g), View { exact: 4 * (128 + 40), lines: 4 * (128 + 128) }, "rank {rank}");
+        }
+        assert_eq!(o_proj.rank_columns(1), 16..32);
+        let points = |drafts| plan.exchange_points(&StepShape { name: "fixture", slots: 1, drafts, head: Head::Full, context: 0 });
+        assert_eq!((points(0).len(), points(2).len()), (6, 16));
+        assert_ne!(plan.digest(), Plan::nemochonk_nano().digest());
+    }
+
+    #[test]
+    #[should_panic(expected = "gdp.wqkv_gate: half of a run of 48 rows is not whole tiles")]
+    fn a_cut_inside_a_tile_is_refused() {
+        // Four queries of 12 rows: the cut lies between two heads, at row 24.
+        let mut odd = Geometry::TINY_FIXTURE;
+        odd.gdp_key_dim = 12;
+        let _ = Plan::new(odd, MoeSplit::Hidden);
+    }
+
+    #[test]
+    #[should_panic(expected = "moe.experts: half of 64 hidden units is not whole blocks of 64")]
+    fn a_cut_inside_a_block_of_the_rotation_is_refused() {
+        let mut narrow = Geometry::TINY_FIXTURE;
+        narrow.moe_hidden = 64;
+        let _ = Plan::new(narrow, MoeSplit::Hidden);
     }
 
     #[test]
