@@ -68,8 +68,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `<ARTIFACT.splug>` | required (`SPARKPLUG_MODEL`) | the artifact to serve |
 | `--host ADDR` | `127.0.0.1` | bind address |
 | `--port N` | `8000` | bind port (the baseline deployment uses 18001 `[STUDY]`) |
-| `--served-model-name NAME…` | `nemochonk-nano` | names accepted in the `model` field and listed by `/v1/models`; repeatable (the baseline serves `spark` and `nemochonk-nano`) |
-| `--api-key KEY` | none | if set, requests need `Authorization: Bearer KEY` |
+| `--served-model-name NAME…` | `nemochonk-nano` | names accepted in the `model` field and listed by `/v1/models`, one word each; repeatable (the baseline serves `spark` and `nemochonk-nano`) |
+| `--api-key KEY` | none | if set, requests need `Authorization: Bearer KEY`; visible ASCII, not empty |
 | `--max-context N` | `131072` | tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64 |
 | `--mtp-k 0\|1\|2` | `2` | default K |
 | `--max-concurrency N` | `8` | requests decoded at once, 1 ≤ N ≤ 16 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised); 1 = the B = 1 fast path only |
@@ -99,14 +99,14 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--no-head-screen` | off | always use the full INT4-g32 head |
 | `--no-draft-screen` | off | the drafter reads its whole head instead of its Q2 screen (lever L1); the drafts may differ, the emitted tokens do not |
 | `--no-dual-stream` | off | run a step's routed experts on the mixer's stream instead of a second one ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3); the tokens are the same either way |
-| `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`) |
+| `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
 | `--default-top-p F` | `1.0` | |
 | `--default-min-p F` | `0.005` | |
 | `--default-reasoning-effort none\|low\|high\|max` | `high` | the tokenizer's `model_settings_builder` default `[CKPT: tekken.json]` |
 | `--reasoning-field reasoning\|reasoning_content\|both` | `reasoning` | response field name for reasoning text |
 | `--stream-granularity step\|token` | `step` | one SSE chunk per step, or one per token |
 | `--engine-cpu N` | unpinned | pin the engine thread to a CPU |
-| `--max-body-bytes SIZE` | `32MiB` | request body limit |
+| `--max-body-bytes SIZE` | `32MiB` | request body limit, 1 KiB at least |
 | `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
 | `--shutdown-grace SECS` | `30` | drain deadline |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
@@ -115,6 +115,12 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--profile-kernels` | off (M1) | CUDA-event µs breakdown per kernel family K01–K14 and layer; disables graph replay, diagnostic only |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
+
+The configuration is checked before the artifact is read. One that would come up and then answer every
+request with an error (an empty API key, a default no request could ask for, a body limit no request fits)
+is a usage error, exit code 2. A port or an address that cannot be bound and a trace file that cannot be
+written are I/O errors, exit code 6. The port is taken at that point, but connections are refused until the
+server is ready.
 
 Start-up prints one line per cold-start stage with its duration, the residency tier chosen and why, the
 runtime profile (what it resolved to, what was requested, and the routed and dense-MLP block counts it

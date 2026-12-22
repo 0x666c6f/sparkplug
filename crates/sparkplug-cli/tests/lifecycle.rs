@@ -330,11 +330,11 @@ fn the_start_up_switches_each_do_what_they_say() {
     assert!(locked.log.iter().any(|l| l.contains("memory plan: ") && l.contains(" locked)")), "{}", locked.log.join("\n"));
     let unlocked = Server::start(&["--mlock", "off"]);
     assert!(unlocked.log.iter().any(|l| l.contains("memory plan: ")) && !unlocked.log.iter().any(|l| l.contains(" locked)")), "{}", unlocked.log.join("\n"));
-    // A port already taken is an I/O error, reported after the engine was ready.
+    // A port already taken is an I/O error, reported before the artifact is read.
     let port = warm.addr.rsplit(':').next().unwrap();
-    let o = run(&["serve", s(&fixture().artifact), "--port", port, "--max-context", "1024", "--checkpoint-budget", "64MiB"]);
+    let o = run(&["serve", s(&fixture().artifact), "--port", port, "--max-context", "1024", "--checkpoint-budget", "64MiB", "--log-level", "info"]);
     assert_eq!(code(&o), 6, "{}", stderr(&o));
-    assert!(stderr(&o).contains("bind 127.0.0.1:"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("bind 127.0.0.1:") && !stderr(&o).contains("artifact loaded"), "{}", stderr(&o));
 }
 
 #[test]

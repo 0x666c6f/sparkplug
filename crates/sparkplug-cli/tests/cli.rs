@@ -44,6 +44,74 @@ fn usage_errors_exit_2() {
     }
 }
 
+/// API_AND_CLI.md §2: a configuration that would come up and then answer every request with an error is
+/// refused, before the artifact is read. Here there is none, which is the next thing to be said.
+#[test]
+fn serve_refuses_what_could_not_work_before_it_reads_the_artifact() {
+    let serve = |env: &[(&str, &str)], flags: &[&str]| {
+        let o = bin().args(["serve", "/nonexistent.splug"]).args(flags).envs(env.iter().copied()).output().unwrap();
+        (code(&o), stderr(&o))
+    };
+    let port_0 = ("SPARKPLUG_PORT", "0");
+    let (exit, said) = serve(&[port_0, ("SPARKPLUG_API_KEY", "s3cret")], &[]);
+    assert!(exit == 6 && said.contains("/nonexistent.splug"), "{exit}: {said}");
+    for (variable, value, flag) in [
+        ("SPARKPLUG_API_KEY", "", "--api-key"),
+        ("SPARKPLUG_API_KEY", "s3cret\r", "--api-key"),
+        ("SPARKPLUG_API_KEY", " s3cret", "--api-key"),
+        ("SPARKPLUG_API_KEY", "s3cr\u{e9}t", "--api-key"),
+        ("SPARKPLUG_SERVED_MODEL_NAME", "", "--served-model-name"),
+        ("SPARKPLUG_SERVED_MODEL_NAME", "nemochonk-nano spark", "--served-model-name"),
+        ("SPARKPLUG_DEFAULT_TEMPERATURE", "5", "--default-temperature"),
+        ("SPARKPLUG_DEFAULT_TEMPERATURE", "nan", "--default-temperature"),
+        ("SPARKPLUG_DEFAULT_TOP_P", "7", "--default-top-p"),
+        ("SPARKPLUG_DEFAULT_MIN_P", "1", "--default-min-p"),
+        ("SPARKPLUG_MAX_BODY_BYTES", "32", "--max-body-bytes"),
+        ("SPARKPLUG_HOST", "", "--host"),
+        ("SPARKPLUG_QUEUE_CAPACITY", "0", "--queue-capacity"),
+        ("SPARKPLUG_QUEUE_CAPACITY", "18446744073709551615", "--queue-capacity"),
+        ("SPARKPLUG_MAX_CONTEXT", "10", "--max-context"),
+        ("SPARKPLUG_SHUTDOWN_GRACE", "18446744073709551615", "--shutdown-grace"),
+    ] {
+        let (exit, said) = serve(&[port_0, (variable, value)], &[]);
+        assert!(exit == 2 && said.contains(flag), "{variable}={value:?}, exit {exit}: {said}");
+        assert!(!said.contains("s3cr"), "the key is in the log: {said}");
+    }
+    // What only the system knows is asked early too: the port, the address, the trace file.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    for (flags, says) in [
+        (&["--port", &port][..], format!("bind 127.0.0.1:{port}: ")),
+        (&["--port", "0", "--host", "192.0.2.1"], "bind 192.0.2.1:0: ".into()),
+        (&["--port", "0", "--trace-out", "/nonexistent/trace.jsonl"], "--trace-out /nonexistent/trace.jsonl: ".into()),
+    ] {
+        let (exit, said) = serve(&[], flags);
+        assert!(exit == 6 && said.contains(&says), "{flags:?}, exit {exit}: {said}");
+    }
+}
+
+/// While the model is read the port is taken, and whoever connects is refused at once: a socket that
+/// already listened would let them wait. The artifact is a pipe here, so the server waits for it as
+/// long as it is told to.
+#[test]
+fn nobody_gets_through_to_a_server_that_is_not_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("slow.splug");
+    let path = std::ffi::CString::new(s(&pipe)).unwrap();
+    // SAFETY: the path is a string that lives until the call returns.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let server = bin().args(["serve", s(&pipe), "--port", &addr.port().to_string()]).stderr(Stdio::piped()).spawn().unwrap();
+    // Opens once the server opens the other end, so the server is at its artifact.
+    let artifact = std::fs::File::options().write(true).open(&pipe).unwrap();
+    assert_eq!(std::net::TcpStream::connect(addr).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    assert_eq!(other.bind(addr).unwrap_err().kind(), std::io::ErrorKind::AddrInUse, "the port is the server's already");
+    drop(artifact);
+    let o = server.wait_with_output().unwrap();
+    assert!(code(&o) == 3 && stderr(&o).contains("shorter than a .splug header"), "{}", stderr(&o));
+}
+
 #[test]
 fn convert_writes_the_same_artifact_as_the_library() {
     let f = fixture();

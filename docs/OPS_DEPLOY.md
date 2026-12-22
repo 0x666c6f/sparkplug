@@ -89,8 +89,8 @@ documents every entry. In short:
 - **Variables.** Every flag of `sparkplug serve` has a `SPARKPLUG_*` variable (`sparkplug serve
   --help`), and the artifact is `SPARKPLUG_MODEL`. Booleans take 1 or 0 (or true/false). One
   `KEY=VALUE` a line, with no comment after a value. To unset a variable, comment its line out. An
-  empty value is an error, except for the host, the API key and the served name, which take it as it
-  is: with an empty API key every `/v1` request gets 401.
+  empty value is an error. So is any other that would let the server start and then refuse every
+  request: it exits with 2 and names the flag before it reads the artifact.
 - **Defaults.** The unit sets `SPARKPLUG_HOST=127.0.0.1`, `SPARKPLUG_PORT=8000`, JSON logs,
   `SPARKPLUG_WARMUP=1` and a 30 s shutdown grace. The env file overrides any of them.
 - **Address.** There is no TLS. Keep `127.0.0.1` unless a TLS proxy or a trusted network is in

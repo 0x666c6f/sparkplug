@@ -139,6 +139,44 @@ impl Default for ServerConfig {
     }
 }
 
+/// The smallest `max_body_bytes`: with less, a server would refuse requests of a line or two.
+const SMALLEST_BODY_LIMIT: usize = 1 << 10;
+
+impl ServerConfig {
+    /// Refuses a configuration a server would start with and then answer every request with an error,
+    /// or every request that leaves a field to its default. The message names the flag, and never says
+    /// the API key.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.served_model_names.is_empty() {
+            return Err("--served-model-name: at least one name".into());
+        }
+        if let Some(name) = self.served_model_names.iter().find(|n| n.is_empty() || n.contains(char::is_whitespace)) {
+            return Err(format!("--served-model-name {name:?}: a name is one word (several names are several values of the flag; its variable holds one)"));
+        }
+        match self.api_key.as_deref() {
+            Some("") => return Err("--api-key: the key is empty, which no request can match; leave it out to serve without one".into()),
+            // Header values are visible ASCII, and lose the spaces around them.
+            Some(key) if key.trim() != key || !key.bytes().all(|b| (b' '..=b'~').contains(&b)) => {
+                return Err("--api-key: no request can match a key with a space or a line end around it, or with characters other than visible ASCII".into())
+            }
+            _ => {}
+        }
+        for (flag, value, range) in [
+            ("--default-temperature", self.default_temperature, &schema::TEMPERATURE),
+            ("--default-top-p", self.default_top_p, &schema::TOP_P),
+            ("--default-min-p", self.default_min_p, &schema::MIN_P),
+        ] {
+            if !(range.holds)(value.into()) {
+                return Err(format!("{flag} {value}: must be a number {}", range.says));
+            }
+        }
+        if self.max_body_bytes < SMALLEST_BODY_LIMIT {
+            return Err(format!("--max-body-bytes {}: must be at least {SMALLEST_BODY_LIMIT}", self.max_body_bytes));
+        }
+        Ok(())
+    }
+}
+
 /// Where chat completions get their tokens: the engine, or a scripted source in tests of the
 /// HTTP layer.
 pub trait TokenSource: Send + Sync {
@@ -337,4 +375,62 @@ async fn models(State(s): State<AppState>) -> axum::Json<Value> {
 
 async fn metrics_page(State(s): State<AppState>) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], metrics::render(&s)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_configuration_that_would_refuse_every_request_is_refused_itself() {
+        type Change = fn(&mut ServerConfig);
+        let with = |change: Change| {
+            let mut cfg = ServerConfig::default();
+            change(&mut cfg);
+            cfg.validate()
+        };
+        let good: [Change; 9] = [
+            |_| {},
+            |c| c.api_key = Some("s3cret".into()),
+            |c| c.api_key = Some("two words ~!".into()),
+            |c| c.served_model_names = vec!["spark".into(), "org/nemochonk-nano:latest".into()],
+            |c| c.default_temperature = 0.0,
+            |c| c.default_temperature = 2.0,
+            |c| c.default_top_p = 1e-6,
+            |c| c.default_min_p = 0.0,
+            |c| c.max_body_bytes = 1024,
+        ];
+        for (i, change) in good.into_iter().enumerate() {
+            assert_eq!(with(change), Ok(()), "{i}");
+        }
+        let bad: [(&str, Change); 22] = [
+            ("--api-key", |c| c.api_key = Some("".into())),
+            ("--api-key", |c| c.api_key = Some("s3cret ".into())),
+            ("--api-key", |c| c.api_key = Some(" s3cret".into())),
+            ("--api-key", |c| c.api_key = Some("s3cret\r".into())),
+            ("--api-key", |c| c.api_key = Some("s3\ncret".into())),
+            ("--api-key", |c| c.api_key = Some("s3cr\u{e9}t".into())),
+            ("--served-model-name", |c| c.served_model_names = vec![]),
+            ("--served-model-name", |c| c.served_model_names = vec!["".into()]),
+            ("--served-model-name", |c| c.served_model_names = vec!["spark".into(), "nemochonk-nano ".into()]),
+            ("--served-model-name", |c| c.served_model_names = vec!["nemochonk-nano spark".into()]),
+            ("--default-temperature", |c| c.default_temperature = 5.0),
+            ("--default-temperature", |c| c.default_temperature = -0.1),
+            ("--default-temperature", |c| c.default_temperature = f32::NAN),
+            ("--default-temperature", |c| c.default_temperature = f32::INFINITY),
+            ("--default-top-p", |c| c.default_top_p = 7.0),
+            ("--default-top-p", |c| c.default_top_p = 0.0),
+            ("--default-top-p", |c| c.default_top_p = f32::NAN),
+            ("--default-min-p", |c| c.default_min_p = 1.0),
+            ("--default-min-p", |c| c.default_min_p = -0.005),
+            ("--default-min-p", |c| c.default_min_p = f32::NAN),
+            ("--max-body-bytes", |c| c.max_body_bytes = 0),
+            ("--max-body-bytes", |c| c.max_body_bytes = 32),
+        ];
+        for (i, (flag, change)) in bad.into_iter().enumerate() {
+            let why = with(change).expect_err(&format!("{flag} {i} is accepted"));
+            assert!(why.starts_with(flag), "{why}");
+            assert!(!why.contains("cr"), "the key is shown: {why}");
+        }
+    }
 }

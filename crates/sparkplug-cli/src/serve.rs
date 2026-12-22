@@ -5,18 +5,23 @@
 //! 143. A fault of the engine ends the process with exit code 9 as soon as the requests it failed
 //! are answered: there is no recovery inside the process (ARCHITECTURE.md §7.1), so whatever
 //! supervises it has to see it end.
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::engine::{Event, GenerateRequest};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::EngineError;
-use sparkplug_server::{ReasoningEffort, ReasoningField, StreamGranularity};
+use sparkplug_server::{ReasoningEffort, ReasoningField, ServerConfig, StreamGranularity};
+use tokio::net::TcpSocket;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::cli::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED, USAGE};
 use crate::model::{self, Loaded, PoolArgs};
+
+/// Connections the kernel completes before the server accepts them.
+const BACKLOG: u32 = 1024;
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
@@ -70,32 +75,12 @@ async fn next_signal(int: &mut Signal, term: &mut Signal) -> i32 {
     }
 }
 
-pub fn run(a: ServeArgs) -> Result<u8> {
-    let pool = PoolArgs {
-        slots: a.slots.unwrap_or(a.max_concurrency),
-        max_concurrency: a.max_concurrency,
-        checkpoint_budget: a.checkpoint_budget,
-        turn_keep: a.turn_keep,
-        anchor_interval: a.anchor_interval,
-        fork_threshold: a.fork_threshold,
-        queue_capacity: a.queue_capacity,
-        max_prefill_rows: a.max_prefill_rows,
-        interleaved_prefill_rows: a.interleaved_prefill_rows,
-        profile: false,
-        verify_payload: a.verify_payload,
-    };
-    let mut m = model::open(&a.artifact, &a.engine, &pool)?;
-    let t_warm = Instant::now();
-    if a.warmup {
-        warm_up(&m)?;
-    }
-    let cfg = sparkplug_server::ServerConfig {
+/// What the flags say about the HTTP surface; what the model adds to it is known once it is open.
+fn server_config(a: &ServeArgs) -> ServerConfig {
+    ServerConfig {
         served_model_names: a.served_model_name.clone(),
         api_key: a.api_key.clone(),
         max_body_bytes: a.max_body_bytes as usize,
-        artifact_uuid: m.uuid_hex.clone(),
-        residency: m.residency.into(),
-        mtp_k: m.engine.info().effective_k(a.engine.mtp_k),
         tcp_nodelay: !a.no_tcp_nodelay,
         max_concurrency: a.max_concurrency,
         default_temperature: a.default_temperature,
@@ -118,13 +103,66 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         },
         strict_requests: a.strict_requests,
         client_timeout: (a.client_timeout > 0).then(|| Duration::from_secs(a.client_timeout)),
-        ..sparkplug_server::ServerConfig::default()
+        ..ServerConfig::default()
+    }
+}
+
+/// Binds the first address of `host` that can be bound, without listening on it: the port is this
+/// server's, or known to be another's, before the model is read. Of two servers that start at the same
+/// time both may get this far; the second then fails when it is ready to listen.
+fn take_port(host: &str, port: u16) -> std::io::Result<TcpSocket> {
+    let bind = |addr: SocketAddr| {
+        let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+        // As every listener has it: the last connections of the server before this one do not hold the port.
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        Ok(socket)
     };
+    let mut failed = std::io::Error::new(std::io::ErrorKind::InvalidInput, "the name has no address");
+    for addr in (host, port).to_socket_addrs()? {
+        match bind(addr) {
+            Ok(socket) => return Ok(socket),
+            Err(e) => failed = e,
+        }
+    }
+    Err(failed)
+}
+
+pub fn run(a: ServeArgs) -> Result<u8> {
+    let pool = PoolArgs {
+        slots: a.slots.unwrap_or(a.max_concurrency),
+        max_concurrency: a.max_concurrency,
+        checkpoint_budget: a.checkpoint_budget,
+        turn_keep: a.turn_keep,
+        anchor_interval: a.anchor_interval,
+        fork_threshold: a.fork_threshold,
+        queue_capacity: a.queue_capacity,
+        max_prefill_rows: a.max_prefill_rows,
+        interleaved_prefill_rows: a.interleaved_prefill_rows,
+        profile: false,
+        verify_payload: a.verify_payload,
+    };
+    // What can be known to be wrong is said now, and not when the model has been read.
+    let cfg = server_config(&a);
+    cfg.validate().map_err(Fail::usage)?;
+    if let Some(trace) = &a.engine.trace_out {
+        let writable = std::fs::OpenOptions::new().append(true).create(true).open(trace);
+        writable.map_err(|e| Fail::new(IO, format!("--trace-out {}: {e}", trace.display())))?;
+    }
+    let bind_failed = |e: std::io::Error| Fail::new(IO, format!("bind {}:{}: {e}", a.host, a.port));
+    let socket = take_port(&a.host, a.port).map_err(bind_failed)?;
+    let mut m = model::open(&a.artifact, &a.engine, &pool)?;
+    let t_warm = Instant::now();
+    if a.warmup {
+        warm_up(&m)?;
+    }
+    let cfg = ServerConfig { artifact_uuid: m.uuid_hex.clone(), residency: m.residency.into(), mtp_k: m.engine.info().effective_k(a.engine.mtp_k), ..cfg };
     let state = sparkplug_server::AppState::new(m.engine.clone(), Arc::new(m.tokenizer.clone()), cfg);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| Fail::new(UNCLASSIFIED, format!("tokio runtime: {e}")))?;
     let grace = Duration::from_secs(a.shutdown_grace);
     let ended = rt.block_on(async {
-        let listener = tokio::net::TcpListener::bind((a.host.as_str(), a.port)).await.map_err(|e| Fail::new(IO, format!("bind {}:{}: {e}", a.host, a.port)))?;
+        // Until here whoever connects is refused, as if there were no server yet.
+        let listener = socket.listen(BACKLOG).map_err(bind_failed)?;
         let addr = listener.local_addr().map_err(|e| Fail::new(IO, e.to_string()))?;
         let sig = |kind| signal(kind).map_err(|e| Fail::new(UNCLASSIFIED, format!("signal handler: {e}")));
         let (mut int, mut term) = (sig(SignalKind::interrupt())?, sig(SignalKind::terminate())?);

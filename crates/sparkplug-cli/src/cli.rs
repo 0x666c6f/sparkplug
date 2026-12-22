@@ -193,7 +193,7 @@ pub struct EngineArgs {
     #[arg(long = "profile", env = "SPARKPLUG_PROFILE", default_value = "auto", value_name = "PROFILE")]
     pub runtime_profile: ProfileChoice,
     /// Tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64.
-    #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072)]
+    #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072, value_parser = clap::value_parser!(u32).range(64..))]
     pub max_context: u32,
     /// Default K (draft tokens per step); 0 is exact decode without the drafter.
     #[arg(long, env = "SPARKPLUG_MTP_K", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=2))]
@@ -244,7 +244,7 @@ pub struct ServeArgs {
     /// The artifact to serve.
     #[arg(env = "SPARKPLUG_MODEL", value_name = "ARTIFACT.splug")]
     pub artifact: PathBuf,
-    #[arg(long, env = "SPARKPLUG_HOST", default_value = "127.0.0.1")]
+    #[arg(long, env = "SPARKPLUG_HOST", default_value = "127.0.0.1", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub host: String,
     #[arg(long, env = "SPARKPLUG_PORT", default_value_t = 8000)]
     pub port: u16,
@@ -270,7 +270,7 @@ pub struct ServeArgs {
     #[arg(long, env = "SPARKPLUG_FORK_THRESHOLD", default_value_t = 0.5, value_parser = parse_fraction)]
     pub fork_threshold: f32,
     /// Requests that may wait while --max-concurrency others are active; the next one gets 429.
-    #[arg(long, env = "SPARKPLUG_QUEUE_CAPACITY", default_value_t = 8)]
+    #[arg(long, env = "SPARKPLUG_QUEUE_CAPACITY", default_value_t = 8, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=u32::MAX as u64))]
     pub queue_capacity: usize,
     /// Rows per prefill pass.
     #[arg(long, env = "SPARKPLUG_MAX_PREFILL_ROWS", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..=8192))]
@@ -286,7 +286,7 @@ pub struct ServeArgs {
     #[arg(long, env = "SPARKPLUG_CLIENT_TIMEOUT", default_value_t = 30, value_name = "SECS")]
     pub client_timeout: u64,
     /// Seconds the active requests get to finish after the first SIGINT or SIGTERM.
-    #[arg(long, env = "SPARKPLUG_SHUTDOWN_GRACE", default_value_t = 30)]
+    #[arg(long, env = "SPARKPLUG_SHUTDOWN_GRACE", default_value_t = 30, value_parser = clap::value_parser!(u64).range(..=u32::MAX as u64))]
     pub shutdown_grace: u64,
     /// Verify every payload checksum at start (slow; breaks the cold-start gate by design).
     #[arg(long, env = "SPARKPLUG_VERIFY_PAYLOAD", value_parser = boolean())]
