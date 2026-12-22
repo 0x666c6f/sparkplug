@@ -1,6 +1,7 @@
 //! `deploy/soak/soak.py` against the real binary, on the reference backend and the tiny model: the clients, the
 //! accidents and the restarts of the 30-minute soak in half a minute, so that a flag, a series or an exit code that
-//! changes fails here and not at the end of a night. CI gives it five minutes: `SPARKPLUG_SOAK_MINUTES=5`.
+//! changes fails here and not at the end of a night. `SPARKPLUG_SOAK_MINUTES=5` makes it the soak for a machine
+//! without a GPU (docs/OPS_DEPLOY.md §11).
 mod common;
 
 use std::io::{BufRead, BufReader};
@@ -12,10 +13,12 @@ use serde_json::Value;
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/soak/soak.py");
 
-/// The soak of `artifact` with `minutes` of steady load; its files go to `out`.
+/// The soak of `artifact` with `minutes` of steady load; its files go to `out`. A short one has half the clients: a stop
+/// saves a conversation for each, and a disk that builds keep busy needs two seconds for one.
 fn soak(artifact: &Path, out: &Path, minutes: &str) -> Command {
+    let clients = if minutes.parse::<f64>().unwrap() < 1.0 { "4" } else { "8" };
     let mut c = Command::new("python3");
-    c.args(["-IB", SCRIPT, s(artifact), "--sparkplug", env!("CARGO_BIN_EXE_sparkplug"), "--minutes", minutes, "--out", s(out)]);
+    c.args(["-IB", SCRIPT, s(artifact), "--sparkplug", env!("CARGO_BIN_EXE_sparkplug"), "--minutes", minutes, "--clients", clients, "--out", s(out)]);
     c.args(["--", "--max-context", "4096", "--checkpoint-budget", "64MiB", "--ram-tier", "64MiB"]);
     c
 }

@@ -337,6 +337,29 @@ fn an_engine_that_hangs_does_not_hold_up_the_drain() {
     assert!(srv.log.iter().any(|l| l.contains("sparkplug: the engine hangs: it has not stopped at the end of the drain")), "{}", srv.log.join("\n"));
 }
 
+/// Nor does an answer that was under way, with a conversation to save: an engine that hangs saves nothing, so it does
+/// not get the time for it.
+#[test]
+fn an_engine_that_hangs_gets_no_time_to_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut srv = Server::start(&["--stall-timeout", "4", "--shutdown-grace", "1", "--ssd-cache", s(dir.path())]);
+    let addr = srv.addr.clone();
+    let client = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &long_answer(3_900, false)));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while metric(&srv.get("/metrics").1, "sparkplug_active_requests") != Some(1.0) {
+        assert!(Instant::now() < deadline, "the request never ran");
+    }
+    let Some(engine) = Held::engine(&srv) else { return };
+    let t = Instant::now();
+    srv.signal(SIGTERM);
+    assert!(engine.changes(Duration::from_secs(40)), "the process does not end:\n{}", srv.log.join("\n"));
+    assert_eq!(srv.wait(Duration::from_secs(10)), Some(9), "{}", srv.log.join("\n"));
+    // The grace, the four seconds after which it hangs, and two until nobody waits for it. Saving would have had twenty.
+    assert!(t.elapsed() < Duration::from_secs(16), "{:?}", t.elapsed());
+    let (status, body) = client.join().unwrap();
+    assert!(status == 503 && body.contains("\"shutting_down\""), "{status}: {body}");
+}
+
 /// The disk of the flight record is full. No request suffers for that: what is lost is counted, and the exit code
 /// says that the file is not what was asked for.
 #[test]

@@ -238,13 +238,18 @@ async fn becomes(so: impl Fn() -> bool, up: Instant) -> bool {
     true
 }
 
+/// When an engine that had to end its requests by the end of the grace hangs; `None` if a step may take any time.
+fn given_up(grace_ends: Instant, stall: Option<Duration>) -> Option<Instant> {
+    stall.map(|limit| grace_ends + limit.min(DRAIN_OVERRUN))
+}
+
 /// The next server finds the conversations of this one on the SSD: what is in the slots is saved as soon as
 /// the requests have ended, which is at the end of the grace at the latest.
 ///
 /// Then the engine gets a last look, if anything is there that no self-check has vouched for: whoever restarts a
 /// server because of its answers must not get them back from the drive. In this order, because a check takes
 /// slots like any request, and what it evicts before it is saved is lost.
-async fn save(m: &Loaded, guard: &Guard, a: &ServeArgs, grace_ends: Instant) {
+async fn save(m: &Loaded, guard: &Guard, a: &ServeArgs, grace_ends: Instant, stall: Option<Duration>) {
     let Some(ssd) = &m.ssd else { return };
     // Nobody else is served any more.
     ssd.set_write_rate(0);
@@ -256,11 +261,12 @@ async fn save(m: &Loaded, guard: &Guard, a: &ServeArgs, grace_ends: Instant) {
     if !becomes(idle, grace_ends).await {
         guard.cut_off();
     }
-    let tried = becomes(|| idle() && !ssd.has_work(), grace_ends + SAVE_GRACE).await;
-    if !idle() {
-        // It hangs, or takes its time. The drain finds out.
+    let time_is_up = grace_ends + SAVE_GRACE;
+    if !becomes(idle, given_up(grace_ends, stall).unwrap_or(time_is_up)).await {
+        // It hangs, or takes its time, and will save nothing. The drain finds out.
         return;
     }
+    let tried = becomes(|| !ssd.has_work(), time_is_up).await;
     let unsaved = ssd.stats().map_or(0, |stats| stats.unsaved_slots);
     if unsaved > 0 {
         let why = if tried { "the drive takes no more" } else { "the drive has not taken it in time" };
@@ -270,7 +276,7 @@ async fn save(m: &Loaded, guard: &Guard, a: &ServeArgs, grace_ends: Instant) {
         return;
     }
     let check = guard.self_check(a.max_concurrency as usize);
-    if tokio::time::timeout_at((grace_ends + SAVE_GRACE + CHECK_GRACE).into(), check).await.is_err() {
+    if tokio::time::timeout_at((time_is_up + CHECK_GRACE).into(), check).await.is_err() {
         tracing::warn!("self-check: no time for it before the end; what was saved since the last one is unchecked");
     }
 }
@@ -280,12 +286,9 @@ async fn drain(m: &Loaded, guard: &Guard, grace_ends: Instant, stall: Option<Dur
     let engine = m.engine.clone();
     let drained = tokio::task::spawn_blocking(move || engine.drain(grace_ends.saturating_duration_since(Instant::now())));
     let hangs = async {
-        match stall {
-            Some(limit) => {
-                let overrun = grace_ends + limit.min(DRAIN_OVERRUN);
-                // Saving may have used up that time.
-                tokio::time::sleep_until(overrun.max(Instant::now() + CLOSE_GRACE).into()).await
-            }
+        match given_up(grace_ends, stall) {
+            // Saving may have used up that time.
+            Some(overrun) => tokio::time::sleep_until(overrun.max(Instant::now() + CLOSE_GRACE).into()).await,
             None => std::future::pending().await,
         }
     };
@@ -391,7 +394,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         guard.close();
         let finish = async {
             tokio::select! {
-                () = save(&m, &guard, &a, grace_ends) => {}
+                () = save(&m, &guard, &a, grace_ends, stall) => {}
                 // Nothing of it is worth saving. What has happened is said below.
                 _ = guard.condemned() => {}
                 _ = m.engine.failed() => {}
