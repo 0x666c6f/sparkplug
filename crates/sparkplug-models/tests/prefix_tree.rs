@@ -14,11 +14,11 @@ use std::sync::Arc;
 use common::*;
 use sparkplug_core::arch::StateGeometry;
 use sparkplug_core::backend::KernelCall;
-use sparkplug_core::engine::{emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, RouterConfig};
+use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, RouterConfig};
 use sparkplug_core::ids::{floor64, Position, RecipeId, SlotId, TokenId};
-use sparkplug_core::testing::{CallFilter, InterposedBackend, SharedBackend, SharedPool};
+use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{CachePolicy, HostStatePool, ModelArch, PoolConfig, SamplingParams, StatePool};
-use sparkplug_format::{MemStore, Tekken};
+use sparkplug_format::MemStore;
 use sparkplug_models::arch_from_store;
 
 const BOS: TokenId = 1;
@@ -84,6 +84,14 @@ impl Default for Setup {
     }
 }
 
+/// Gives the pool of `rig`, which holds nothing yet, a RAM tier of `budget` bytes.
+fn put_under(rig: &Rig, geom: &StateGeometry, budget: u64) {
+    let (mut pool, mut backend) = (rig.pool.inner.lock().unwrap(), rig.backend.clone());
+    let stand_in = PoolConfig { slots: 1, capacity_tokens: 64, checkpoint_budget: geom.recurrent_bytes, turn_keep: 1 };
+    let slots = std::mem::replace(&mut *pool, HostStatePool::new(*geom, stand_in, &mut backend).unwrap());
+    *pool = slots.with_ram_tier(budget, &mut backend).unwrap();
+}
+
 /// An engine whose pool has a RAM tier, and one that only ever runs cold.
 struct Warm {
     rig: Rig,
@@ -96,14 +104,8 @@ struct Warm {
 
 impl Warm {
     fn new(s: Setup) -> Warm {
-        let store = Arc::new(MemStore::from_bytes(artifact(RecipeId::W25_INT4_MXFP8)).unwrap());
-        let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
-        let geom = arch.state_geometry();
-        let mut backend = SharedBackend::new();
-        let cfg = PoolConfig { slots: s.slots, capacity_tokens: 1024, checkpoint_budget: s.checkpoints * geom.recurrent_bytes, turn_keep: 8 };
-        let pool = HostStatePool::new(geom, cfg, &mut backend).unwrap();
-        let pool = SharedPool::new(pool.with_ram_tier(room(&geom, s.tier.0, s.tier.1), &mut backend).unwrap());
-
+        let store = MemStore::from_bytes(artifact(RecipeId::W25_INT4_MXFP8)).unwrap();
+        let geom = arch_from_store(&store, &RouterConfig::default()).unwrap().state_geometry();
         let (script, prefill_rows, mut hold) = (DraftScript::default(), Arc::new(AtomicU64::new(0)), s.hold);
         let rows = prefill_rows.clone();
         let seen: CallFilter = Box::new(move |c: &KernelCall<'_>| {
@@ -115,12 +117,15 @@ impl Warm {
             }
             hold.as_mut().is_some_and(|f| f(c))
         });
-        let interposed = InterposedBackend::new(backend.clone()).pause_on(seen).after(script.hook());
-        let gate = interposed.gate.clone();
-        let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-        let cfg = EngineConfig { max_context: 1024, queue_capacity: 8, default_k: 0, ..Default::default() };
-        let engine = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(interposed), pool: Box::new(pool.clone()) }).unwrap();
-        let rig = Rig { engine, backend, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes };
+        let options = RigOptions {
+            slots: s.slots,
+            checkpoint_budget: s.checkpoints * geom.recurrent_bytes,
+            pause_on: Some(seen),
+            after: Some(script.hook()),
+            ..Default::default()
+        };
+        let rig = rig_with(options);
+        put_under(&rig, &geom, room(&geom, s.tier.0, s.tier.1));
         Warm { rig, script, slots: s.slots, prefill_rows, cold: rig_with(RigOptions::default()) }
     }
 
