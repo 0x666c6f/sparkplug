@@ -33,8 +33,9 @@ pub const SPK_ADVISE_READ_MOSTLY: u32 = 1;
 
 /// Largest `--max-concurrency`.
 pub const SPK_MAX_BATCH: u32 = 16;
-/// The most entries (decoding slots) one step program runs. A program of B entries runs B · E
-/// rows, E per entry, entry by entry. The families that touch only rows (K02–K04, K06–K08) see a
+/// The most entries (decoding slots) one step program runs on the device (a backend says what it
+/// takes: `DeviceCaps::step_entries`). A program of B entries runs B · E rows, E per entry, entry
+/// by entry. The families that touch only rows (K02–K04, K06–K08) see a
 /// longer window. The others take `entry_rows` = E: row r is row `r % E` of the window of entry
 /// `r / E`, whose control block and slot record are elements `r / E` of the arrays at `ctl` and
 /// `slot`. `entry_rows` = 0 — a program of one entry — is every row of the one block and record.
@@ -1283,8 +1284,9 @@ pub struct DeviceCaps {
     pub mtp_drafter: bool,
     /// K13 screens with the Q2 head and rescores its candidates (`SPK_HEAD_SCREEN | SPK_HEAD_RESCORE`).
     pub head_screen: bool,
-    /// The most entries of a step program (`SPK_MAX_ENTRIES`): 1 on a backend whose kernels take
-    /// one control block, which then runs one program per decoding slot.
+    /// The most entries of a step program: `SPK_MAX_ENTRIES` on the device, `SPK_MAX_BATCH` —
+    /// every slot — on the reference, which computes each row on its own; 1 on a backend whose
+    /// kernels take one control block, which then runs one program per decoding slot.
     pub step_entries: u32,
 }
 

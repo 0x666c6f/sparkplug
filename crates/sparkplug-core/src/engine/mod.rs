@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use batch::{drafts_for_batch, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use batch::{drafts_for_batch, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::DEFAULT_PREFILL_CHUNK_ROWS;
 pub use request::*;
@@ -107,8 +107,9 @@ pub struct EngineConfig {
     pub default_k: u8,
     /// Requests active at once (`--max-concurrency`, 1 ..= 16, default 8), bounded by the slots.
     pub max_concurrency: u32,
-    /// The most decoding slots one step program advances (`--step-batch`, 1 ..= 8, default 8); 1
-    /// runs a program per slot. The tokens are the same either way.
+    /// The most decoding slots one step program advances (`--step-batch`, default 8): 1 ..= 16,
+    /// bounded by what the backend takes (`DeviceCaps::step_entries`). 1 runs a program per slot.
+    /// The tokens are the same either way.
     pub step_batch: u32,
     /// The most slots of a step program that makes `default_k` (or the request's K) drafts for
     /// each; a larger one makes one (`--mtp-full-batch`, 0 ..= 8). The tokens are the same either
@@ -140,7 +141,7 @@ impl Default for EngineConfig {
             max_context: 131_072,
             default_k: 2,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
-            step_batch: MAX_STEP_BATCH,
+            step_batch: DEFAULT_STEP_BATCH,
             full_k_batch: SPK_FULL_K_ENTRIES,
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,

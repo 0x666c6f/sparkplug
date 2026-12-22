@@ -2,6 +2,7 @@
 //! tested against (seam S2). Calls execute immediately; `begin_graph`/`end_graph`/`run_graph`
 //! record and replay the call list, so graph-shaped control flow is testable without a GPU.
 mod common;
+mod guard;
 mod k01;
 mod k02;
 mod k03;
@@ -54,7 +55,7 @@ impl ReferenceBackend {
                 in_graph_stochastic: true,
                 mtp_drafter: true,
                 head_screen: true,
-                step_entries: SPK_MAX_ENTRIES,
+                step_entries: SPK_MAX_BATCH,
             },
             recording: None,
             graphs: vec![],
@@ -77,11 +78,12 @@ impl ReferenceBackend {
 
     fn execute(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
         *self.launches.entry(call.family()).or_default() += 1;
-        // A batched call is, by definition, the calls of its entries.
-        if let Some(entries) = call.split_entries()? {
-            return entries.iter().try_for_each(|c| Self::run(&mut self.mem, &c.as_call()));
+        // A batched call is, by definition, the calls of its entries. A kernel that would reach the
+        // state of another slot is refused (`guard`).
+        match call.split_entries()? {
+            Some(entries) => guard::entries(&mut self.mem, &entries, Self::run),
+            None => guard::call(&mut self.mem, call, Self::run),
         }
-        Self::run(&mut self.mem, call)
     }
 
     fn run(m: &mut Mem, call: &KernelCall<'_>) -> Result<(), BackendError> {
@@ -106,9 +108,12 @@ impl Backend for ReferenceBackend {
     fn caps(&self) -> &DeviceCaps {
         &self.caps
     }
-    fn alloc(&mut self, bytes: u64, _class: MemClass) -> Result<Buf, BackendError> {
-        let class = _class;
-        Ok(Buf { dev: self.mem.alloc(bytes), bytes, class })
+    fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        let dev = self.mem.alloc(bytes);
+        if class == MemClass::State {
+            self.mem.hold_state(dev);
+        }
+        Ok(Buf { dev, bytes, class })
     }
     fn free(&mut self, buf: Buf) {
         self.mem.free(buf.dev);
@@ -172,5 +177,7 @@ impl Backend for ReferenceBackend {
     }
 }
 
+#[cfg(test)]
+mod batched;
 #[cfg(test)]
 mod tests;

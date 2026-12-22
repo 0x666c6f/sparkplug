@@ -8,7 +8,9 @@ use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl,
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, Precapture, RouterConfig,
 };
+use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
+use sparkplug_core::reference::k09::{committed_state, GdpState};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
@@ -343,6 +345,18 @@ pub fn scripted_rig(k: u8, o: RigOptions) -> (Rig, DraftScript) {
     (r, script)
 }
 
+/// The GDP state the next step of a slot starts from, mixer by mixer, when `ctl` is its control
+/// block. The ring's own bytes depend on how the last step's rows were stored
+/// (`SPK_GDP_FACTOR_COMMIT`), so two runs are compared by this.
+pub fn committed_gdp_state(backend: &SharedBackend, view: &SpkSlotView, ctl: &SpkStepCtl) -> Vec<GdpState> {
+    use sparkplug_format::fixture::{GDP_DK, GDP_DV, GDP_HEADS, GDP_NH};
+    let g = GdpGeom { heads: GDP_HEADS as u32, key_dim: GDP_DK as u32, value_dim: GDP_DV as u32, householder: GDP_NH as u32 };
+    assert_eq!(view.recurrent_bytes % g.state_bytes(), 0);
+    let backend = backend.0.lock().unwrap();
+    let mixer = |i: u64| committed_state(backend.mem(), view, ctl, i * g.state_bytes(), &g, true).unwrap();
+    (0..view.recurrent_bytes / g.state_bytes()).map(mixer).collect()
+}
+
 impl Rig {
     /// The step control block as the last program left it.
     pub fn ctl(&self, script: &DraftScript) -> SpkStepCtl {
@@ -354,19 +368,10 @@ impl Rig {
         SpkSlotView::from_bytes(&self.backend.read_bytes(script.slot_addr(), SpkSlotView::BYTES))
     }
 
-    /// The GDP state the next step of the slot starts from, mixer by mixer: recurrent state, then
-    /// conv window. The ring's own bytes depend on how the last step's rows were stored
-    /// (`SPK_GDP_FACTOR_COMMIT`), so two runs are compared by this.
+    /// [`committed_gdp_state`] as numbers: recurrent state, then conv window, mixer by mixer.
     pub fn gdp_state(&self, view: &SpkSlotView, ctl: &SpkStepCtl) -> Vec<f32> {
-        use sparkplug_core::geometry::GdpGeom;
-        use sparkplug_core::reference::k09::committed_state;
-        use sparkplug_format::fixture::{GDP_DK, GDP_DV, GDP_HEADS, GDP_NH};
-        let g = GdpGeom { heads: GDP_HEADS as u32, key_dim: GDP_DK as u32, value_dim: GDP_DV as u32, householder: GDP_NH as u32 };
-        assert!(view.recurrent_bytes == self.recurrent_bytes && view.recurrent_bytes % g.state_bytes() == 0);
-        let backend = self.backend.0.lock().unwrap();
-        let mixers = 0..view.recurrent_bytes / g.state_bytes();
-        let state = |i: u64| committed_state(backend.mem(), view, ctl, i * g.state_bytes(), &g, true).unwrap();
-        mixers.map(state).flat_map(|st| [st.s, st.conv].concat()).collect()
+        assert_eq!(view.recurrent_bytes, self.recurrent_bytes);
+        committed_gdp_state(&self.backend, view, ctl).into_iter().flat_map(|st| [st.s, st.conv].concat()).collect()
     }
 
     /// The KV rows and indexer keys of positions `[0, upto)` of one KV layer.

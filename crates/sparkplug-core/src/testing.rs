@@ -152,7 +152,7 @@ impl Backend for SharedBackend {
             in_graph_stochastic: true,
             mtp_drafter: true,
             head_screen: true,
-            step_entries: SPK_MAX_ENTRIES,
+            step_entries: SPK_MAX_BATCH,
         })
     }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
