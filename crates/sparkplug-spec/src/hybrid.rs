@@ -44,14 +44,17 @@ const MTP_DECAY: f32 = 0.97;
 /// What the steps of a request cost, in ms: the prices the drafter weighs tokens against.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepCosts {
-    /// `window_ms[k]`: a step whose window holds `k` drafts, without any pass of the MTP block.
+    /// `window_ms[k]`: a step whose window holds `k` drafts, but for what the MTP block adds to it.
     pub window_ms: [f64; MAX_WINDOW_DRAFTS + 1],
-    /// One draft of the MTP drafter, the KV rows of the window it follows included.
+    /// What each draft of the MTP drafter adds to the step that makes it, the KV rows of the window it
+    /// follows included. 0 where `window_ms` holds it already ([`line`](Self::line)).
     pub draft_ms: f64,
-    /// The MTP block's KV rows alone, in a step that makes no MTP drafts.
+    /// What the MTP block's KV rows alone add to a step that makes no MTP drafts.
     pub track_ms: f64,
-    /// What MTP drafts cost on top when they are made behind a step instead of in it: a second
-    /// submission and a second read of the control block.
+    /// One draft of the MTP drafter in a program of its own, behind a step instead of in it.
+    pub behind_ms: f64,
+    /// What such a program costs besides its drafts: a second submission and a second read of the
+    /// control block.
     pub on_demand_ms: f64,
     /// A row whose parent is not the row before it, on top of the row: one more read of the GDP
     /// state.
@@ -59,6 +62,25 @@ pub struct StepCosts {
 }
 
 impl StepCosts {
+    /// The device as main has it since b809f2a: the line 12.75 ms + 1.913 ms per row (docs/V2_SPEC_TREE.md
+    /// §2.6). It was fitted to the steps timed at K = 2 with 1, 4 and 8 streams, and is within 3 % of
+    /// those timed along with them for that many at K = 0 and 1. A row in it has the time of its MTP
+    /// draft, which a lookup draft does not take. So the 28.05 ms it has for 7 lookup drafts are the
+    /// dearest `[ESTIMATE]` there is: [`BatchCosts::alone`](crate::batch::BatchCosts::alone) and
+    /// [`of`](Self::of) have less. The drafter does best by the line even where one of those holds
+    /// (docs/V2_LOOKUP_ACCEPTANCE.md §4.6).
+    pub fn measured() -> Self {
+        Self::line(12.75, 1.913)
+    }
+
+    /// Whole steps along a line: `step_ms`, and `row_ms` for every row. A step is timed with whatever the
+    /// MTP block did in it, so `draft_ms` and `track_ms` are 0: to add them would be to charge the MTP
+    /// drafter twice. What no step holds, a program behind it and a jump, is as in [`of`](Self::of).
+    pub fn line(step_ms: f64, row_ms: f64) -> Self {
+        let window_ms = std::array::from_fn(|k| step_ms + (k + 1) as f64 * row_ms);
+        StepCosts { window_ms, draft_ms: 0.0, track_ms: 0.0, ..Self::of(&StepModel::REFERENCE, Head::Screen) }
+    }
+
     /// The times of `model` `[ESTIMATE]`. Keeping the KV rows is charged as a whole draft step,
     /// its upper bound. `on_demand_ms` is an `[ASSUMPTION]`: 0.1 ms, somewhat more than the
     /// 0.07 ms the device was measured idle per host round trip.
@@ -66,25 +88,25 @@ impl StepCosts {
         let ms = |k: usize, drafter| model.step_ms(&Window::chain(k), drafter, head);
         let draft_ms = ms(2, Drafter::Mtp { steps: 1 }) - ms(2, Drafter::None);
         let jump_ms = model.step_ms(&Window { jumps: 1.0, ..Window::chain(2) }, Drafter::None, head) - ms(2, Drafter::None);
-        StepCosts { window_ms: std::array::from_fn(|k| ms(k, Drafter::None)), draft_ms, track_ms: draft_ms, on_demand_ms: 0.1, jump_ms }
+        let window_ms = std::array::from_fn(|k| ms(k, Drafter::None));
+        StepCosts { window_ms, draft_ms, track_ms: draft_ms, behind_ms: draft_ms, on_demand_ms: 0.1, jump_ms }
     }
 
     fn validate(&self) -> Result<(), SpecError> {
-        let positive = |ms: f64| ms.is_finite() && ms > 0.0;
-        if !self.window_ms.iter().all(|&ms| positive(ms)) || !positive(self.draft_ms) {
-            return Err(SpecError::Config("a positive time for every window and for an MTP draft"));
+        if !self.window_ms.iter().all(|ms| ms.is_finite() && *ms > 0.0) {
+            return Err(SpecError::Config("a positive time for every window"));
         }
-        if [self.track_ms, self.on_demand_ms, self.jump_ms].iter().any(|&ms| !ms.is_finite() || ms < 0.0) {
-            return Err(SpecError::Config("no negative time for the MTP block's upkeep, or for a jump"));
+        if [self.draft_ms, self.track_ms, self.behind_ms, self.on_demand_ms, self.jump_ms].iter().any(|ms| !ms.is_finite() || *ms < 0.0) {
+            return Err(SpecError::Config("no negative time for the MTP block, or for a jump"));
         }
         Ok(())
     }
 }
 
 impl Default for StepCosts {
-    /// [`StepModel::REFERENCE`] with the screened head.
+    /// [`measured`](Self::measured).
     fn default() -> Self {
-        StepCosts::of(&StepModel::REFERENCE, Head::Screen)
+        Self::measured()
     }
 }
 
@@ -106,7 +128,7 @@ pub struct HybridConfig {
 }
 
 impl Default for HybridConfig {
-    /// Up to 7 drafts, the reference step model, and the stock MTP drafter as SPEC.md §4.3 has
+    /// Up to 7 drafts, the steps main has measured, and the stock MTP drafter as SPEC.md §4.3 has
     /// it: 65.0 % of its first drafts accepted and 62.1 % of the second ones behind them.
     fn default() -> Self {
         let mut mtp_acceptance = [0.6214; MAX_WINDOW_DRAFTS];
@@ -244,6 +266,15 @@ impl HybridDrafter {
         if let Some(shapes) = &mut self.shapes {
             shapes.clear();
         }
+    }
+
+    /// The answer that is expected behind the tokens it was given: what a request sent along as its
+    /// Predicted Outputs (docs/V2_SPEC_TREE.md §3.6). It is drafted from like text that came before, its
+    /// first token next. Between two steps it can be told at any time: behind [`begin`](Self::begin), or, for a model
+    /// that thinks first, once the thinking has ended.
+    /// [`CopyTrace::predicted`](crate::trace::CopyTrace::predicted) says what came of it.
+    pub fn predict(&mut self, prediction: &[TokenId]) {
+        self.copies.predict(prediction);
     }
 
     /// Forgets everything: what it does from here on is what a new drafter would do.
@@ -455,7 +486,7 @@ impl HybridDrafter {
             let draft_ms = k as f64 * c.draft_ms;
             let rate = (1.0 + self.mtp_tokens(k)) / (c.window_ms[k] + draft_ms);
             if k == 1 || rate > best.rate {
-                best = Cycle { drafts: k, rate, draft_ms, track_ms, on_demand_ms: draft_ms + c.on_demand_ms };
+                best = Cycle { drafts: k, rate, draft_ms, track_ms, on_demand_ms: k as f64 * c.behind_ms + c.on_demand_ms };
             }
         }
         best
@@ -542,17 +573,41 @@ mod tests {
         proposals
     }
 
+    /// The cycle of a drafter with other prices, and its rate in tokens per second.
+    fn cycle_of(costs: StepCosts) -> (Cycle, f64) {
+        let cycle = HybridDrafter::new(HybridConfig { costs, ..Default::default() }).unwrap().cycle(Some(2));
+        (cycle, cycle.rate * 1e3)
+    }
+
     #[test]
-    fn the_costs_are_the_step_model_s() {
-        let c = StepCosts::default();
+    fn the_step_model_s_costs_are_its_steps() {
+        let c = StepCosts::of(&StepModel::REFERENCE, Head::Screen);
         for (k, ms) in [14.19, 15.97, 17.61, 19.12, 20.50, 21.78, 22.96, 24.05].into_iter().enumerate() {
             assert!((c.window_ms[k] - ms).abs() < 0.006, "{k} drafts: {}", c.window_ms[k]);
         }
-        assert!((c.draft_ms - 0.85).abs() < 0.005 && c.track_ms == c.draft_ms);
+        assert!((c.draft_ms - 0.85).abs() < 0.005 && c.track_ms == c.draft_ms && c.behind_ms == c.draft_ms);
         // The cycle at the published acceptance is version 1's step: 2.054 tokens in 19.31 ms.
-        let cycle = drafter().cycle(Some(2));
+        let (cycle, tok_s) = cycle_of(c);
         assert_eq!(cycle.drafts, 2);
-        assert!((cycle.rate * 1e3 - 106.4).abs() < 0.1, "{} tok/s", cycle.rate * 1e3);
+        assert!((tok_s - 106.4).abs() < 0.1, "{tok_s} tok/s");
+    }
+
+    #[test]
+    fn a_step_costs_what_main_measured() {
+        let c = StepCosts::default();
+        assert_eq!(c, StepCosts::measured());
+        for (k, ms) in [14.66, 16.58, 18.49, 20.40, 22.32, 24.23, 26.14, 28.05].into_iter().enumerate() {
+            assert!((c.window_ms[k] - ms).abs() < 0.006, "{k} drafts: {}", c.window_ms[k]);
+        }
+        // The step of a lone stream with its two MTP drafts was timed at 18.45 ms, b809f2a. The line has
+        // the drafts in it; the step model's price for them on top would make it 20.19 ms.
+        let (cycle, tok_s) = cycle_of(c);
+        let model = StepCosts::of(&StepModel::REFERENCE, Head::Screen);
+        assert_eq!((cycle.drafts, c.draft_ms, c.track_ms, c.behind_ms), (2, 0.0, 0.0, model.draft_ms));
+        assert!((c.window_ms[2] - 18.45).abs() < 0.05 && (tok_s - 111.1).abs() < 0.1, "{} ms, {tok_s} tok/s", c.window_ms[2]);
+        assert!((c.window_ms[2] + 2.0 * model.draft_ms - 20.19).abs() < 0.01);
+        // Behind a step the drafts are a program of their own, which no line of steps holds.
+        assert!((cycle.on_demand_ms - 1.80).abs() < 0.01, "{}", cycle.on_demand_ms);
     }
 
     /// The figures of docs/V2_SPEC_TREE.md §7.4: the best window of a chain whose every draft holds
@@ -565,12 +620,12 @@ mod tests {
         let beside = d.cycle(Some(2));
         // Probability; then drafts and worth in tokens with room for 3 drafts, and for 7.
         let want = [
-            ["0.50", "2 -0.36", "2 -0.36"],
-            ["0.60", "3 -0.10", "3 -0.10"],
-            ["0.70", "3 +0.28", "5 +0.37"],
-            ["0.80", "3 +0.73", "7 +1.36"],
-            ["0.90", "3 +1.26", "7 +2.95"],
-            ["0.95", "3 +1.56", "7 +4.02"],
+            ["0.50", "1 -0.44", "1 -0.44"],
+            ["0.60", "2 -0.22", "2 -0.22"],
+            ["0.70", "3 +0.13", "4 +0.14"],
+            ["0.80", "3 +0.59", "6 +0.90"],
+            ["0.90", "3 +1.12", "7 +2.47"],
+            ["0.95", "3 +1.41", "7 +3.55"],
         ];
         for want in want {
             let a: f64 = want[0].parse().unwrap();
@@ -581,7 +636,7 @@ mod tests {
         let least = |worth: f64, room, cycle: &Cycle| (1..1_000).map(|m| m as f64 / 1e3).find(|&a| best(a, room, cycle).1 > worth).unwrap();
         let mtp_window = |at_hand: usize| 1.0 + d.mtp_tokens(at_hand) - beside.rate * (d.cfg.costs.window_ms[at_hand] + beside.draft_ms);
         let on_demand = -beside.rate * beside.on_demand_ms;
-        for (worth, tokens, probability) in [(mtp_window(2), "0.00", "0.63"), (on_demand, "-0.19", "0.57"), (mtp_window(0), "-0.69", "0.24")] {
+        for (worth, tokens, probability) in [(mtp_window(2), "0.00", "0.67"), (on_demand, "-0.20", "0.61"), (mtp_window(0), "-0.63", "0.34")] {
             // Adding 0.0 keeps a worth of nothing from printing as `-0.00`.
             assert_eq!(format!("{:.2}", (worth * 1e2).round() / 1e2 + 0.0), tokens);
             for room in [3, 7] {
@@ -592,7 +647,7 @@ mod tests {
         assert_eq!(format!("{:.2}", least(0.0, 7, &d.cycle(None))), "0.13");
         // The second MTP draft pays while it holds more often than this behind a right first one:
         // at the published acceptance of the first, and at that of the bench prompt (M2_NOTES.md §3).
-        for (first, second) in [(0.6501f32, 0.376f32), (0.5205, 0.433)] {
+        for (first, second) in [(0.6501f32, 0.293f32), (0.5205, 0.337)] {
             let depth = |second: f32| {
                 let mut mtp_acceptance = [second; MAX_WINDOW_DRAFTS];
                 mtp_acceptance[0] = first;
@@ -633,6 +688,33 @@ mod tests {
         assert_eq!(out[..], doc[130..137]);
         assert_eq!(d.propose(MTP, &mut out[..3]), 3, "the room of a 4-row window");
         assert_eq!(d.propose(MTP, &mut out[..0]), 0);
+    }
+
+    #[test]
+    fn an_answer_that_was_predicted_is_drafted_from_its_first_token() {
+        let answer = text(5_000, 160);
+        let came_of = |d: &HybridDrafter| (d.copies().trace().predicted().accepted, d.copies().trace().predicted().rejected);
+        let mut d = drafter();
+        d.begin(&text(1_000, 300));
+        d.predict(&answer);
+        assert_eq!(walk(&mut d, &answer), [7; 20], "a window of 7 drafts at every step, and every draft right");
+        assert_eq!(came_of(&d), (160, 0));
+        // One that is wrong costs a window. The rest is the MTP drafter's, as without it.
+        d.reset();
+        d.begin(&text(1_000, 300));
+        d.predict(&text(8_000, 160));
+        let steps = walk(&mut d, &answer);
+        assert_eq!((steps[0], steps[1..].iter().sum::<usize>(), steps.len()), (7, 0, 160));
+        assert_eq!(came_of(&d), (0, 160));
+        // Told behind some text of its own, a model's thinking, it is what comes next there.
+        d.reset();
+        d.begin(&text(1_000, 300));
+        d.extend(&text(9_000, 500));
+        d.predict(&answer);
+        assert_eq!(walk(&mut d, &answer), [7; 20]);
+        // It ends with its request.
+        d.begin(&text(1_000, 300));
+        assert_eq!((came_of(&d), walk(&mut d, &answer)), ((0, 0), vec![0; 160]));
     }
 
     #[test]
@@ -816,7 +898,9 @@ mod tests {
     #[test]
     fn a_reset_drafter_of_trees_is_a_new_one() {
         let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
-        let new = || HybridDrafter::new(HybridConfig { lookup, shape: Shape::Tree, ..Default::default() }).unwrap();
+        // The step model's rows: at what they cost on the device, few of these windows branch.
+        let costs = StepCosts::of(&StepModel::REFERENCE, Head::Screen);
+        let new = || HybridDrafter::new(HybridConfig { lookup, costs, shape: Shape::Tree, ..Default::default() }).unwrap();
         let run = |d: &mut HybridDrafter, seed: u64| {
             let text = patchwork(seed, 2_000);
             d.begin(&text[..50]);

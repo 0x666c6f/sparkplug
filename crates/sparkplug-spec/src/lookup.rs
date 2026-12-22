@@ -16,6 +16,8 @@
 //! **Cost.** A push is `O(sum of the orders)`. While the model keeps emitting what the match
 //! predicted, the match is extended in place and the next query costs nothing; a search runs only
 //! after a miss and examines at most `max_chain` earlier occurrences per order.
+use std::ops::Range;
+
 use crate::tree::{Sources, TreeBuilder};
 use crate::{SpecError, TokenId, MAX_ROWS};
 
@@ -27,6 +29,8 @@ pub const LEN_BUCKETS: usize = 7;
 pub const MAX_BRANCHES: usize = 8;
 /// Distinct continuations [`LookupIndex::candidates`] tells apart in one query.
 pub const MAX_CANDIDATES: usize = 64;
+/// The most tokens of a sequence that stand behind a prediction once more ([`LookupIndex::predict`]).
+const ANCHOR: u64 = 16;
 
 /// The bucket of a match length.
 pub fn len_bucket(len: u32) -> usize {
@@ -335,6 +339,30 @@ impl LookupIndex {
         }
     }
 
+    /// Indexes `prediction` as what is expected behind the last token: the answer that a request says it
+    /// will get (docs/V2_SPEC_TREE.md §3.6). The ring holds it like text that came before, and behind it the
+    /// last tokens of the sequence once more, 16 at most, so that the sequence ends as it did. The match
+    /// from here on is the one with that end, whatever else would match: its first draft is the first token
+    /// of the prediction.
+    ///
+    /// Returns the positions of the prediction. The ring takes the first tokens of one that is longer than
+    /// half of it: what came before keeps its place, and a copy that is in step with the prediction finds it
+    /// in the ring however long it runs. Before the first token of a sequence there is nothing to match, and
+    /// a prediction is left out.
+    pub fn predict(&mut self, prediction: &[TokenId]) -> Range<u64> {
+        let end = self.len;
+        let again = ANCHOR.min(self.cap / 4).min(end - self.floor);
+        let kept = if again == 0 { 0 } else { prediction.len().min(self.cap as usize / 2) };
+        if kept > 0 {
+            self.extend(&prediction[..kept]);
+            for at in end - again..end {
+                self.push(self.tok(at));
+            }
+            self.cur = Cursor::At { end: end - 1, len: self.match_len(end - 1, self.len - 1) };
+        }
+        end..end + kept as u64
+    }
+
     /// Takes back the most recent pushes, leaving `len` tokens: the sequence returns to a prefix
     /// (an answer asked for again, an edited turn). At most `capacity − largest order` tokens can be
     /// taken back, and not past [`LookupIndex::floor`]; beyond that, clear and push again.
@@ -414,14 +442,14 @@ impl LookupIndex {
         if self.len == 0 || self.len - 1 < self.floor {
             return Cursor::Missing;
         }
-        let (found, steps) = self.longest(&[]);
+        let (found, steps) = self.longest(|_| true);
         self.stats.chain_steps += steps;
         found.map_or(Cursor::Missing, |(len, end)| Cursor::At { end, len })
     }
 
-    /// Length and end of the longest earlier occurrence of the suffix that none of `not` followed,
-    /// the most recent among equals, and the occurrences examined.
-    fn longest(&self, not: &[TokenId]) -> (Option<(u32, u64)>, u64) {
+    /// Length and end of the longest earlier occurrence of the suffix of those whose end `fits`, the
+    /// most recent among equals, and the occurrences examined.
+    fn longest(&self, fits: impl Fn(u64) -> bool) -> (Option<(u32, u64)>, u64) {
         let max_match = self.cfg.max_match;
         let mut examined = 0;
         for j in (0..self.n_orders).rev() {
@@ -433,7 +461,7 @@ impl LookupIndex {
             // first: the longest of them is the longest match there is.
             let mut best = (0u32, 0u64);
             let (_, steps) = self.walk(j, |pos, len| {
-                if len >= o && len > best.0 && !not.contains(&self.tok(pos + 1)) {
+                if len >= o && len > best.0 && fits(pos) {
                     best = (len, pos);
                 }
                 best.0 < max_match
@@ -449,10 +477,20 @@ impl LookupIndex {
     /// The longest earlier occurrence of the current suffix that went on with none of the tokens
     /// `not`, the most recent among equals: the next guess where the longest match's is wrong.
     pub fn other_match(&self, not: &[TokenId]) -> Option<LookupMatch> {
+        self.match_where(|end| !not.contains(&self.tok(end + 1)))
+    }
+
+    /// The longest earlier occurrence of the current suffix that goes on at one of `sources`, the most
+    /// recent among equals: where a text that is held there says the sequence is.
+    pub fn match_within(&self, sources: &Range<u64>) -> Option<LookupMatch> {
+        self.match_where(|end| sources.contains(&(end + 1)))
+    }
+
+    fn match_where(&self, fits: impl Fn(u64) -> bool) -> Option<LookupMatch> {
         if self.len == 0 || self.len - 1 < self.floor {
             return None;
         }
-        let (len, end) = self.longest(not).0?;
+        let (len, end) = self.longest(fits).0?;
         Some(LookupMatch { source: end + 1, len, distance: self.len - 1 - end })
     }
 
@@ -818,6 +856,75 @@ mod tests {
         assert_eq!((m.source, m.len, m.distance), (2, 2, 1));
         assert_eq!(ix.continuation(&m, &mut out), 7);
         assert_eq!(out, [7; 7]);
+    }
+
+    #[test]
+    fn a_prediction_is_what_comes_next() {
+        let mut rng = SplitMix64(31);
+        let mut text = |n: usize| -> Vec<TokenId> { (0..n).map(|_| rng.below(6) as TokenId).collect() };
+        for capacity in [16, 64, 4096] {
+            for told in [1, 2, 3, 15, 16, 17, 200] {
+                for len in [1, 2, 7, 8, 9, 31, 32, 33, 500] {
+                    let at = format!("a ring of {capacity}, {told} tokens, {len} predicted");
+                    let (prompt, prediction) = (text(told), text(len));
+                    let mut ix = index(capacity, [1, 2, 4, 0]);
+                    ix.extend(&prompt);
+                    let (end, kept, again) = (told as u64, len.min(capacity / 2), told.min(16).min(capacity / 4));
+                    assert_eq!(ix.predict(&prediction), end..end + kept as u64, "{at}");
+                    // The match is the end of the prompt, although six tokens are followed by others elsewhere.
+                    let seq = [&prompt, &prediction[..kept], &prompt[told - again..]].concat();
+                    let m = ix.longest_match().unwrap();
+                    assert!(m.source == end && m.len as usize >= again && m.distance as usize == kept + again, "{at}: {m:?}");
+                    assert_eq!(ix.len() as usize, seq.len(), "{at}");
+                    check_match(&ix, &m, &seq);
+                    // While the sequence goes on as predicted, the ring holds what is next. Where the match has room to
+                    // grow, that is what it says, without a search.
+                    let (roomy, searches) = (kept + again + 24 <= capacity, ix.stats().searches);
+                    for (i, &t) in prediction[..kept].iter().enumerate() {
+                        assert_eq!(ix.token(end + i as u64), Some(t), "{at}: token {i}");
+                        assert!(!roomy || ix.longest_match().unwrap().source == end + i as u64, "{at}: token {i}");
+                        ix.push(t);
+                    }
+                    assert!(!roomy || ix.stats().searches == searches, "{at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn behind_a_prediction_the_index_is_one_of_these_tokens() {
+        let mut rng = SplitMix64(32);
+        let mut text = |n: usize| -> Vec<TokenId> { (0..n).map(|_| rng.below(5) as TokenId).collect() };
+        for told in [5, 40, 300] {
+            let (prompt, prediction, answer) = (text(told), text(90), text(400));
+            let (mut ix, mut plain) = (index(256, [1, 2, 4, 0]), index(256, [1, 2, 4, 0]));
+            ix.extend(&prompt);
+            ix.predict(&prediction);
+            plain.extend(&[&prompt, &prediction, &prompt[told - told.min(16)..]].concat());
+            // The first token is not the predicted one: from there on the match is looked for like any other.
+            for t in [9].into_iter().chain(answer) {
+                ix.push(t);
+                plain.push(t);
+                assert_eq!(ix.longest_match(), plain.longest_match(), "behind {told} tokens");
+            }
+        }
+    }
+
+    #[test]
+    fn a_prediction_needs_a_token_to_follow() {
+        let mut ix = index(64, [1, 2, 4, 0]);
+        assert_eq!(ix.predict(&[1, 2, 3]), 0..0);
+        assert!(ix.is_empty() && ix.longest_match().is_none());
+        ix.extend(&[7, 8, 7]);
+        let m = ix.longest_match();
+        assert_eq!((ix.predict(&[]), ix.len(), ix.longest_match()), (3..3, 3, m), "an empty one changes nothing");
+        // Another one takes over from the first, and the memory is what it was.
+        let bytes = ix.memory_bytes();
+        for round in 0..50 {
+            let at = ix.predict(&[round, 40, 41]);
+            assert_eq!((ix.token(at.start), ix.longest_match().unwrap().source), (Some(round), at.start));
+        }
+        assert_eq!(ix.memory_bytes(), bytes);
     }
 
     #[test]

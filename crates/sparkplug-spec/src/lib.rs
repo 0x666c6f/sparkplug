@@ -39,6 +39,8 @@
 //! [`replay`] measures what any of these would have drafted on recorded token sequences, without a
 //! model. [`projection`] is the step model of SPEC.md §4 with the window as a parameter, [`rng`] is
 //! the counter-based generator of the engine and [`stats`] the tests' goodness-of-fit arithmetic.
+//! [`census`] reads what a run wrote down about its drafts and its routes and says what that decides,
+//! and [`json`] is what it reads files with.
 //!
 //! **No allocation after construction.** Every structure takes its capacities when it is built;
 //! `tests/no_alloc.rs` runs each per-step entry point under a counting allocator.
@@ -47,11 +49,13 @@
 pub mod acceptance;
 pub mod automaton;
 pub mod batch;
+pub mod census;
 pub mod coroute;
 pub mod drafter;
 #[cfg(feature = "engine")]
 pub mod engine;
 pub mod hybrid;
+pub mod json;
 pub mod lookup;
 pub mod offer;
 pub mod pool;
@@ -67,7 +71,7 @@ pub mod verify;
 mod frontier;
 
 pub use automaton::SuffixAutomaton;
-pub use batch::{Ask, BatchConfig, BatchCosts, Coordinator, Packing, Plan};
+pub use batch::{Ask, BatchConfig, BatchCosts, Coordinator, Depth, Packing, Plan};
 pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 pub use drafter::{DraftPolicy, LookupDrafter};
 pub use hybrid::{HybridConfig, HybridDrafter, MtpBeside, MtpDrafts, StepCosts};

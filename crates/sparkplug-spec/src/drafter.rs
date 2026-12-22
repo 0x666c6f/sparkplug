@@ -14,10 +14,10 @@ use crate::{SpecError, TokenId, MAX_ROWS};
 
 /// The shortest match [`LookupDrafter`] drafts from. Behind a single token two drafts in three are
 /// wrong, which a policy that does not weigh them pays for. Over the replay corpus, beside the MTP
-/// drafter and 7 drafts deep, the fixed policy makes 117 tok/s from any match, 134 from matches of
-/// two tokens and more, and 151 from four or six on `[ESTIMATE]` (docs/V2_LOOKUP_ACCEPTANCE.md
-/// §5.2): set the threshold there where that policy has to run. [`crate::HybridDrafter`] weighs its
-/// drafts, takes single tokens where they hold, and makes 163.
+/// drafter and 7 drafts deep, the fixed policy makes 106 tok/s from any match, 125 from matches of
+/// two tokens and more, and 149 from six on `[ESTIMATE]` (docs/V2_LOOKUP_ACCEPTANCE.md §5.2): set
+/// the threshold there where that policy has to run. [`crate::HybridDrafter`] weighs its drafts,
+/// takes single tokens where they hold, and makes 159.
 pub const MIN_MATCH: u32 = 2;
 
 /// How many drafts a step takes from a match.
@@ -73,10 +73,12 @@ impl LookupDrafter {
     /// [`economic`](Self::economic) beside another drafter: a chain is proposed only where its
     /// tokens per second beat `floor_tok_s`, what the step would do without it. That is
     /// `1e3 / step_ms[0]` when the step would be a plain one, and the other drafter's rate when it
-    /// drafts the steps lookup leaves — the MTP drafter of version 1, 2.054 tokens per 19.31 ms
-    /// step, sets a floor of 106.4 tok/s, a third above a plain step's 70.5 `[ESTIMATE]`.
-    /// `step_ms[k]` for `k ≥ 1` then includes what that drafter spends in a step it does not
-    /// draft (the MTP block keeps its KV rows: [`crate::replay::ReplayConfig::draft_step_ms`]).
+    /// drafts the steps lookup leaves. The MTP drafter, 2.054 tokens per step of 18.49 ms on the line
+    /// through main's steps ([`crate::StepCosts::measured`]), sets a floor of 111.1 tok/s, where plain
+    /// steps make 68.2 `[ESTIMATE]`.
+    /// `step_ms[k]` for `k ≥ 1` then includes what that drafter spends in a step it does not draft:
+    /// the MTP block keeps its KV rows. The line has that in it, the step model has it apart
+    /// ([`crate::replay::ReplayConfig::draft_step_ms`]).
     pub fn economic_over(mut self, step_ms: &[f64], floor_tok_s: f64) -> Result<Self, SpecError> {
         if step_ms.len() <= self.max_drafts || step_ms.len() > MAX_ROWS || step_ms.iter().any(|&ms| !(ms.is_finite() && ms > 0.0)) {
             return Err(SpecError::Config("a positive step time for 0 to max_drafts drafts"));
@@ -113,6 +115,11 @@ impl LookupDrafter {
         self.index.clear();
         self.index.extend(prompt);
         self.matched = None;
+    }
+
+    /// The answer that is expected behind the tokens it was given ([`LookupIndex::predict`]).
+    pub fn predict(&mut self, prediction: &[TokenId]) {
+        self.index.predict(prediction);
     }
 
     /// Tokens the sequence emitted, in order.
@@ -180,6 +187,20 @@ mod tests {
 
     fn drafter() -> LookupDrafter {
         LookupDrafter::new(LookupConfig { capacity: 1 << 10, ..Default::default() }, 7).unwrap()
+    }
+
+    #[test]
+    fn a_prediction_is_drafted_from_its_first_token() {
+        let mut d = drafter();
+        d.begin(&(100..140).collect::<Vec<_>>());
+        d.predict(&(500..520).collect::<Vec<_>>());
+        let mut out = [0; 7];
+        assert_eq!((d.propose(&mut out), out), (7, [500, 501, 502, 503, 504, 505, 506]));
+        d.observe(0, true);
+        d.extend(&[600]);
+        assert_eq!(d.propose(&mut out), 0, "the sequence went elsewhere");
+        d.extend(&[507, 508]);
+        assert_eq!((d.propose(&mut out[..3]), &out[..3]), (3, &[509, 510, 511][..]), "and came back");
     }
 
     #[test]

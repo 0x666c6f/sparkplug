@@ -2,7 +2,8 @@
 //! (docs/V2_SPEC_TREE.md §4.5), and beside other streams in the programs of a batch (§7.6).
 //!
 //! A small engine runs requests of every kind on the toy model of `toy/mod.rs`: they arrive when they
-//! like, wait a step now and then, have a drafter or lose it to another stream, end and make room.
+//! like, predict their answer or something else, wait a step now and then, have a drafter or lose it to
+//! another stream, end and make room.
 //! What each has to emit is defined without any of that ([`Request::answer`]): token after token,
 //! sampled at its position from the logits of all tokens before it. After every step
 //!
@@ -15,7 +16,7 @@ use sparkplug_spec::rng::SplitMix64;
 use sparkplug_spec::tree::{DraftTree, SpkTreeWindow};
 use sparkplug_spec::verify::{DenseRows, Draw, Outcome, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
 use sparkplug_spec::{
-    Ask, BatchConfig, BatchCosts, Coordinator, DrafterPool, HybridConfig, HybridDrafter, Lease, LookupConfig, MtpDrafts, Packing, Plan, Shape, TokenId,
+    Ask, BatchConfig, BatchCosts, Coordinator, Depth, DrafterPool, HybridConfig, HybridDrafter, Lease, LookupConfig, MtpDrafts, Packing, Plan, Shape, TokenId,
 };
 
 mod toy;
@@ -36,6 +37,8 @@ struct Request {
     k: usize,
     /// Whether it takes a lookup drafter.
     lookup: bool,
+    /// What it says its answer will be: how many of 8 tokens are right. `None` when it says nothing.
+    predicts: Option<u64>,
     /// The most drafts the MTP drafter makes for it at once, and how many of 8 are right. `None` when it
     /// runs without that drafter.
     mtp: Option<(usize, u64)>,
@@ -60,7 +63,16 @@ impl Request {
         let k = one_of(&[0, 2, 7, 7, 7]) as usize;
         let mtp = [None, Some((1, 5)), Some((2, 5)), Some((2, 0)), Some((3, 8))][one_of(&[0, 1, 2, 3, 4]) as usize];
         let (lookup, class, stops) = (one_of(&[0, 1, 1, 1, 1]) == 1, one_of(&[0, 0, 0, 1]) as u32, one_of(&[0, 0, 0, 1]));
-        Request { prompt: prompt(rng, lean.stride), params, lean, emit, stop: (0..stops).map(|_| token(rng)).collect(), k, lookup, mtp, class }
+        let predicts = [None, None, None, Some(0), Some(7), Some(8)][one_of(&[0, 1, 2, 3, 4, 5]) as usize];
+        let stop = (0..stops).map(|_| token(rng)).collect();
+        Request { prompt: prompt(rng, lean.stride), params, lean, emit, stop, k, lookup, predicts, mtp, class }
+    }
+
+    /// Its prediction, given its answer: some tokens are others, some are missing.
+    fn prediction(&self, answer: &[TokenId]) -> Vec<TokenId> {
+        let mut rng = SplitMix64(mix(self.params.seed, answer.len() as u64));
+        let mut say = |t: TokenId, right: u64| if rng.below(8) < right { Some(t) } else { Some(token(&mut rng)).filter(|t| t % 3 > 0) };
+        self.predicts.map_or(vec![], |right| answer.iter().filter_map(|&t| say(t, right)).collect())
     }
 
     /// What the model has read before it emits.
@@ -116,6 +128,7 @@ fn prompt(rng: &mut SplitMix64, stride: u32) -> Vec<TokenId> {
 struct Stream<'a> {
     of: &'a Request,
     answer: &'a [TokenId],
+    prediction: Vec<TokenId>,
     slot: Slot,
     /// Rows its slot has room for.
     positions: usize,
@@ -136,12 +149,23 @@ impl<'a> Stream<'a> {
         let (before, positions) = (tokens.len(), tokens.len() + of.emit + spare);
         let slot = Slot::of(&tokens, positions, of.lean);
         slot.check(&tokens);
-        Stream { of, answer, slot, positions, tokens, before, mtp: vec![], verifier: Verifier::new(V), lease: None }
+        let prediction = of.prediction(answer);
+        Stream { of, answer, prediction, slot, positions, tokens, before, mtp: vec![], verifier: Verifier::new(V), lease: None }
     }
 
-    /// The tokens its drafter knows.
-    fn text(&self) -> &[TokenId] {
-        &self.tokens[self.before - self.of.prompt.len()..]
+    /// Tells `d`, which has read the prompt, the rest of what the drafter of this stream knows: what it
+    /// predicts, and what it has emitted.
+    fn tell(&self, d: &mut HybridDrafter) {
+        d.predict(&self.prediction);
+        d.extend(self.emitted());
+    }
+
+    /// What came of the prediction adds up, if its drafter was told it.
+    fn check_prediction(&self, d: &HybridDrafter) -> u64 {
+        let came = d.copies().trace().predicted();
+        assert_eq!(came.accepted + came.rejected, self.prediction.len() as u64);
+        assert!(came.accepted <= self.emitted().len() as u64);
+        came.accepted
     }
 
     fn emitted(&self) -> &[TokenId] {
@@ -232,6 +256,8 @@ struct Seen {
     readmitted: usize,
     /// Windows of streams that take a drafter and had none.
     bare: usize,
+    /// Tokens copied from predictions, by streams when they ended.
+    predicted: u64,
 }
 
 /// Serves `requests` on the streams of a batch, with `drafters` drafters among them that remember
@@ -269,9 +295,12 @@ fn serve(requests: &[Request], cfg: BatchConfig, drafters: usize, capacity: usiz
             }
             let s = &mut running[i];
             let mut own = HybridDrafter::new(hybrid).unwrap();
-            own.begin(s.text());
+            own.begin(&s.of.prompt);
+            s.tell(&mut own);
             seen.readmitted += usize::from(!s.emitted().is_empty());
-            s.lease = Some((c.pool_mut().admit(s.text()).unwrap(), own));
+            let lease = c.pool_mut().admit(&s.of.prompt).unwrap();
+            s.tell(c.pool_mut().get_mut(lease).unwrap());
+            s.lease = Some((lease, own));
         }
 
         // The streams of the step, in any order: some wait for the next one.
@@ -323,8 +352,13 @@ fn serve(requests: &[Request], cfg: BatchConfig, drafters: usize, capacity: usiz
                 s.make_mtp_drafts(p.mtp.unwrap_or(0));
             }
         }
-        for (lease, _) in running.iter_mut().filter(|s| s.ended()).filter_map(|s| s.lease.take()) {
-            c.pool_mut().release(lease).unwrap();
+        for s in running.iter_mut().filter(|s| s.ended()) {
+            if let Some((lease, own)) = s.lease.take() {
+                let trace = c.pool().get(lease).unwrap().copies().trace();
+                assert_eq!(trace.predicted(), own.copies().trace().predicted());
+                seen.predicted += s.check_prediction(&own);
+                c.pool_mut().release(lease).unwrap();
+            }
         }
         running.retain(|s| !s.ended());
     }
@@ -336,7 +370,8 @@ fn alone(of: &Request, shape: Shape, max_window_rows: usize, seen: &mut Seen) {
     let mut s = Stream::new(of, &answer, 0);
     let lookup = LookupConfig { capacity: 64, ..Default::default() };
     let mut d = HybridDrafter::new(HybridConfig { lookup, shape, ..Default::default() }).unwrap();
-    d.begin(s.text());
+    d.begin(&of.prompt);
+    s.tell(&mut d);
     seen.streams += 1;
     while !s.ended() {
         let (root, room) = (s.slot.root, max_window_rows.min(1 + of.k).min(s.left()) - 1);
@@ -365,6 +400,7 @@ fn alone(of: &Request, shape: Shape, max_window_rows: usize, seen: &mut Seen) {
         seen.deepest = seen.deepest.max(outcome.accepted());
         seen.rescued += usize::from(!outcome.rollback.moves().is_empty());
     }
+    seen.predicted += s.check_prediction(&d);
 }
 
 /// The cases that are easiest to get wrong: each greedy and drawn, copying itself and not.
@@ -379,7 +415,8 @@ fn edge_cases() -> Vec<Request> {
             {
                 let lean = Lean { stride: 1, by };
                 let mtp = [None, Some((2, 5))][(i + j) % 2];
-                cases.push(Request { prompt: prompt.clone(), params, lean, emit, stop: vec![], k: 7, lookup: true, mtp, class: 0 });
+                let predicts = [None, Some(7), Some(8)][cases.len() % 3];
+                cases.push(Request { prompt: prompt.clone(), params, lean, emit, stop: vec![], k: 7, lookup: true, predicts, mtp, class: 0 });
             }
         }
     }
@@ -390,13 +427,18 @@ fn edge_cases() -> Vec<Request> {
 fn random_batch(rng: &mut SplitMix64, seen: &mut Seen) {
     let mut one_of = |of: &[usize]| of[rng.below(of.len() as u64) as usize];
     let streams = one_of(&[1, 2, 4, 8, 16]);
+    let policies =
+        [(Packing::Uniform, Depth::Searched), (Packing::Uniform, Depth::Priced), (Packing::Uniform, Depth::Full), (Packing::Ragged, Depth::Searched)];
+    let (packing, depth) = policies[one_of(&[0, 0, 1, 2, 3, 3])];
     let cfg = BatchConfig {
-        packing: [Packing::Uniform, Packing::Uniform, Packing::Ragged][one_of(&[0, 1, 2])],
+        packing,
+        depth,
         max_entries: one_of(&[1, 3, 8, 16]),
         max_rows: one_of(&[8, 13, 24, 24, 128]),
         max_window_rows: one_of(&[1, 2, 3, 4, 8, 8, 8]),
         // With the last of them it is cheap to run a program for every stream.
-        costs: [BatchCosts::of(&StepModel::REFERENCE, Head::Screen), BatchCosts::device(), BatchCosts::line(0.0, 1.0)][one_of(&[0, 1, 2])],
+        costs: [BatchCosts::of(&StepModel::REFERENCE, Head::Screen), BatchCosts::device(), BatchCosts::measured(), BatchCosts::line(0.0, 1.0)]
+            [one_of(&[0, 1, 2, 3])],
         ..BatchConfig::new(streams)
     };
     let (drafters, capacity) = (one_of(&[1, 2, 16]).min(streams), one_of(&[64, 1024]));
@@ -410,7 +452,7 @@ fn a_stream_of_a_batch_emits_what_it_would_alone() {
     (0..600).for_each(|_| random_batch(&mut rng, &mut seen));
     assert!(seen.streams > 7_000 && seen.lookup > 12_000 && seen.mtp > 12_000 && seen.deepest == 7, "{seen:?}");
     assert!(seen.padding > 3_000 && seen.full > 1_500 && seen.parted > 15_000, "{seen:?}");
-    assert!(seen.evicted > 3_000 && seen.readmitted > 3_000 && seen.bare > 15_000, "{seen:?}");
+    assert!(seen.evicted > 3_000 && seen.readmitted > 3_000 && seen.bare > 15_000 && seen.predicted > 12_000, "{seen:?}");
 }
 
 #[test]
@@ -448,6 +490,7 @@ fn windows_of_every_shape_emit_what_single_rows_do() {
     let mut rng = SplitMix64(43);
     let mut requests = edge_cases();
     requests.extend((0..200).map(|_| Request::any(&mut rng)));
+    let mut predicted = None;
     for shape in [Shape::Chain, Shape::Joined, Shape::Tree] {
         for max_window_rows in 1..=8 {
             let mut seen = Seen::default();
@@ -456,6 +499,8 @@ fn windows_of_every_shape_emit_what_single_rows_do() {
             assert_eq!(seen.deepest, max_window_rows - 1, "{at}");
             assert!(max_window_rows == 1 || (seen.lookup > 500 && seen.mtp > 500), "{at}");
             assert_eq!(seen.rescued > 0, shape == Shape::Tree && max_window_rows > 2, "{at}");
+            // What came of the predictions is a matter of the tokens, not of the windows.
+            assert!(seen.predicted > 1_000 && seen.predicted == *predicted.get_or_insert(seen.predicted), "{at}");
         }
     }
 }

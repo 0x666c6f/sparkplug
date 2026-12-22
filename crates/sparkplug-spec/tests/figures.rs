@@ -1,9 +1,10 @@
 //! The figures of docs/V2_SPEC_TREE.md, table by table, as the document prints them. A number
 //! there that was not measured on a machine is computed here; change the model and these fail.
+use sparkplug_spec::census::{sibling_ms, Census, Verdict, RANKS};
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, Link, ModelShape, StepModel, Window, LINK, NEMOCHONK};
 use sparkplug_spec::replay::{next_token_hits, replay, synth, DraftPolicy, ReplayConfig};
 use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
-use sparkplug_spec::{BatchConfig, BatchCosts, CoRouter, LookupConfig};
+use sparkplug_spec::{BatchConfig, BatchCosts, CoRouter, LookupConfig, StepCosts};
 
 const M: StepModel = StepModel::REFERENCE;
 const LOOKUP: Drafter = Drafter::None;
@@ -192,6 +193,104 @@ fn section_2_4_windows_that_keep_the_mtp_drafter() {
     assert_eq!(fig(M.step_ms(&three, MTP, Head::Screen) - M.step_ms(&three, LOOKUP, Head::Screen), 2), "1.70");
 }
 
+#[test]
+fn section_2_6_the_step_as_measured() {
+    // Streams, K, and ms of the step on main: ITL p50, ADR-003 there but for the steps of a lone stream
+    // (617613d, b809f2a, and f24d4d4 from K = 3 on), 2 streams at K = 0 (one pass), and the middle of 28.0 to 28.5 for
+    // 8. Then its rows, the step model, the line and the batch fit, the last two with how far they are off in percent.
+    let want = [
+        (1, 0, 14.91, ["1", "14.19", "14.66", "-1.7", "13.28", "-10.9"]),
+        (1, 2, 18.45, ["3", "19.31", "18.49", "+0.2", "18.46", "+0.1"]),
+        (1, 3, 20.89, ["4", "21.67", "20.40", "-2.3", "21.05", "+0.8"]),
+        (1, 4, 23.21, ["5", "23.91", "22.32", "-3.9", "23.65", "+1.9"]),
+        (1, 5, 26.66, ["6", "26.04", "24.23", "-9.1", "26.24", "-1.6"]),
+        (1, 7, 29.87, ["8", "30.02", "28.05", "-6.1", "31.42", "+5.2"]),
+        (2, 0, 16.17, ["2", "16.11", "16.58", "+2.5", "17.26", "+6.7"]),
+        (2, 1, 22.4, ["4", "20.25", "20.40", "-8.9", "21.73", "-3.0"]),
+        (2, 2, 25.5, ["6", "23.92", "24.23", "-5.0", "26.21", "+2.8"]),
+        (3, 1, 26.2, ["6", "23.19", "24.23", "-7.5", "25.48", "-2.7"]),
+        (3, 2, 30.8, ["9", "27.59", "29.97", "-2.7", "31.83", "+3.3"]),
+        (4, 1, 28.9, ["8", "25.71", "28.05", "-2.9", "29.22", "+1.1"]),
+        (4, 2, 36.2, ["12", "30.57", "35.71", "-1.4", "37.43", "+3.4"]),
+        (5, 1, 33.3, ["10", "27.90", "31.88", "-4.3", "32.94", "-1.1"]),
+        (5, 2, 44.5, ["15", "33.01", "41.45", "-6.9", "43.00", "-3.4"]),
+        (6, 1, 37.4, ["12", "29.80", "35.71", "-4.5", "36.66", "-2.0"]),
+        (6, 2, 49.7, ["18", "35.03", "47.18", "-5.1", "48.55", "-2.3"]),
+        (8, 0, 28.25, ["8", "25.02", "28.05", "-0.7", "28.53", "+1.0"]),
+        (8, 1, 44.2, ["16", "32.94", "43.36", "-1.9", "44.06", "-0.3"]),
+        (8, 2, 59.1, ["24", "38.22", "58.66", "-0.7", "59.60", "+0.8"]),
+    ];
+    let (model, line, fit) = (BatchCosts::of(&M, Head::Screen), StepCosts::measured(), BatchCosts::device());
+    let row_ms = line.window_ms[1] - line.window_ms[0];
+    let mut worst = [0.0f64; 5];
+    let mut wrong = vec![];
+    for (streams, k, ms, want) in want {
+        let (rows, mtp) = (streams * (1 + k), Some(k).filter(|&k| k > 0));
+        let on_line = line.window_ms[0] + (rows - 1) as f64 * row_ms;
+        let off = |x: f64| 100.0 * (x / ms - 1.0);
+        let (modelled, fitted) = (model.program_ms(rows, streams, mtp), fit.program_ms(rows, streams, mtp));
+        let got = [rows.to_string(), fig(modelled, 2), fig(on_line, 2), format!("{:+.1}", off(on_line)), fig(fitted, 2), format!("{:+.1}", off(fitted))];
+        if got != want {
+            wrong.push(format!("{streams} streams at K = {k}: {got:?}"));
+        }
+        let at = if [1, 4, 8].contains(&streams) && k <= 2 { 0 } else { 1 };
+        worst[at] = worst[at].max(off(on_line).abs());
+        if ![(1, 0), (2, 0), (1, 7)].contains(&(streams, k)) {
+            worst[2] = worst[2].max(off(fitted).abs());
+        }
+        let at = if streams == 1 { 3 } else { 4 };
+        worst[at] = worst[at].max(off(modelled).abs());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // The line at the numbers of streams it was fitted to with up to two drafts each, and elsewhere; the batch fit
+    // but for the two smallest steps without drafts and a lone stream's 8 rows; the step model for a stream alone, and
+    // for several.
+    assert_eq!(worst.map(|w| fig(w, 1)), ["2.9", "9.1", "3.4", "4.8", "35.3"]);
+    // Main's sweep at 617613d, a prompt of its own for every stream: how far off the batch fit and the line are.
+    let sweep = [(1, 2, 19.18), (4, 1, 29.25), (8, 1, 45.55)].map(|(streams, k, ms)| {
+        let rows = streams * (1 + k);
+        [fit.program_ms(rows, streams, Some(k)), line.window_ms[0] + (rows - 1) as f64 * row_ms].map(|x| format!("{:+.1}", 100.0 * (x / ms - 1.0)))
+    });
+    assert_eq!(sweep, [["-3.7", "-3.6"], ["-0.1", "-4.1"], ["-3.3", "-4.8"]]);
+    // One stream's window of 7 lookup drafts, which nobody has timed: the step model and the batch fit without a
+    // pass of the MTP block and with one, and the line.
+    let of_model = StepCosts::of(&M, Head::Screen);
+    let eight = [of_model.window_ms[7], of_model.window_ms[7] + of_model.track_ms, fit.alone().window_ms[7], fit.program_ms(8, 1, Some(0)), line.window_ms[7]];
+    assert_eq!(eight.map(|ms| fig(ms, 2)), ["24.05", "24.90", "25.46", "26.31", "28.05"]);
+    // From the 3 rows of one stream to the 24 of eight, at K = 2, by the row: with everything in it, and
+    // without. What else there is: an entry, and an MTP draft for one stream and for eight.
+    let climb = (fit.program_ms(24, 8, Some(2)) - fit.program_ms(3, 1, Some(2))) / 21.0;
+    let row = fit.rows_ms[2] - fit.rows_ms[1];
+    assert_eq!([climb, row, climb - row, row_ms].map(|ms| fig(ms, 2)), ["1.96", "1.74", "0.22", "1.91"]);
+    assert_eq!([fit.entry_ms, fit.draft_ms[1], fit.draft_ms[8]].map(|ms| fig(ms, 2)), ["0.14", "0.85", "1.62"]);
+    // Main's run of longer windows (f24d4d4): a row and its MTP draft, from 3 rows to 8. If a draft costs what the
+    // step model has for it: a row by itself, and the step of 8 rows without its drafts, then with the KV rows of the
+    // MTP block.
+    let (short, long) = (18.15, 29.87);
+    let climb = (long - short) / 5.0;
+    assert_eq!([climb, climb - line.behind_ms].map(|ms| fig(ms, 2)), ["2.34", "1.49"]);
+    assert_eq!([long - 7.0 * line.behind_ms, long - 6.0 * line.behind_ms].map(|ms| fig(ms, 1)), ["23.9", "24.8"]);
+    // The same from a lone stream over eight prompts, without drafts and with two (617613d).
+    let (none, two) = (14.91, 19.06);
+    let row = (two - none) / 2.0 - line.behind_ms;
+    assert_eq!([(two - none) / 2.0, row].map(|ms| fig(ms, 2)), ["2.07", "1.22"]);
+    assert_eq!([none + 7.0 * row, none + 7.0 * row + line.behind_ms].map(|ms| fig(ms, 1)), ["23.5", "24.3"]);
+    assert_eq!([line.window_ms[0] / none, line.window_ms[2] / two].map(|x| format!("{:+.1}", 100.0 * (x - 1.0))), ["-1.7", "-3.0"]);
+    // Where the step model falls short: of the 16 rows of eight streams, the experts and all the rest. Main's
+    // profile charges the expert kernels 12.67 ms of 42.5 (110b3c2).
+    let (rows, experts) = (BatchCosts::of(&M, Head::Screen).program_ms(16, 8, Some(1)), M.distinct_experts(16.0) * BatchCosts::of(&M, Head::Screen).expert_ms);
+    assert_eq!([experts, rows - experts, 42.5 - 12.67].map(|ms| fig(ms, 1)), ["15.6", "17.3", "29.8"]);
+    // The MTP drafter charged twice.
+    let twice = line.window_ms[2] + 2.0 * line.behind_ms;
+    assert_eq!([fig(twice, 2), fig(100.0 * (1.0 - line.window_ms[2] / twice), 0)], ["20.19", "8"]);
+    // The acceptance that makes 200 tok/s with 6 and with 7 drafts.
+    assert_eq!([6, 7].map(|k| acceptance_for(k, 0.2 * line.window_ms[k])), ["0.90", "0.90"]);
+    // What a row costs next to the tokens of the step as measured: the acceptance a draft needs for its
+    // row, at the tokens per second of one, four and eight streams with two MTP drafts (1, 4: b809f2a and
+    // ADR-003, 8: ADR-003).
+    assert_eq!([114.8, 229.3, 283.5].map(|tok_s| fig(row_ms * tok_s / 1e3, 2)), ["0.22", "0.44", "0.54"]);
+}
+
 /// The candidates of a two-step drafter: the three best tokens after row 0 and after its best draft.
 fn two_step_candidates(b: &mut TreeBuilder, rank_accept: &[f32; 3]) {
     b.begin(0);
@@ -269,6 +368,8 @@ fn section_7_what_the_seam_costs() {
     const ENTRY: u64 = 32 * (786_432 + 101_376);
     assert_eq!([4, 9, 17].map(|entries| entries * ENTRY), [113_639_424, 255_688_704, 482_967_552]);
     assert_eq!([4, 9, 17].map(|entries| fig((entries * ENTRY) as f64 / 1e6, 1)), ["113.6", "255.7", "483.0"]);
+    // What windows of 4 and of 8 rows take more than version 1's four entries, a slot; and eight slots of the latter.
+    assert_eq!([1, 5, 8 * 5].map(|entries| fig((entries * ENTRY) as f64 / 1e6, 1)), ["28.4", "142.0", "1136.4"]);
     // The step model streams the recurrent part of it per read and per write.
     assert_eq!(fig(NEMOCHONK.gdp_state_mb, 1), fig(32.0 * 786_432.0 / 1e6, 1));
     // The conv windows a jump reloads with the state: 32 × 101,376 B, which the step model leaves out.
@@ -284,38 +385,12 @@ fn section_7_what_the_seam_costs() {
     });
     assert_eq!(bytes, [201_708, 202_708, 208_708]);
     assert_eq!(std::mem::size_of::<SpkTreeWindow>(), 1_152);
-    // The host's turn against the shortest step of §2.1 (K = 0 at TP = 2), in percent: 0.40 µs of
-    // CPU measured (§9), 3.62 µs with the verification, each with one write of the control block
+    // The host's turn against the shortest step of §2.1 (K = 0 at TP = 2), in percent: 0.42 µs of
+    // CPU measured (§9), 3.64 µs with the verification, each with one write of the control block
     // through `spk_rt_copy` (about 4 µs as built, ARCHITECTURE.md §5.2).
     let shortest = M.tp2_step_ms(&Window::chain(0), LOOKUP, Head::Screen, &LINK);
     assert_eq!(fig(shortest, 2), "9.21");
-    assert_eq!([0.40e-3 + 4e-3, 3.62e-3 + 4e-3].map(|ms| fig(100.0 * ms / shortest, 2)), ["0.05", "0.08"]);
-}
-
-#[test]
-fn section_7_5_a_fourth_row_behind_a_jump() {
-    // What it takes for a second candidate beside a chain of two drafts to pay for its row. The
-    // share of the routed experts the row would add that are in the window already; its ms; then,
-    // at the acceptance the MTP drafter is published with and at the bench prompt's (M2_NOTES.md
-    // §3): the path probability that is worth it, and for a second candidate of the first draft
-    // how often it has to be right where the first one is wrong.
-    let want =
-        [["0.0", "1.62", "0.17", "0.49", "0.15", "0.31"], ["0.5", "0.94", "0.10", "0.29", "0.09", "0.18"], ["0.8", "0.54", "0.06", "0.16", "0.05", "0.10"]];
-    let three = Window::chain(2);
-    let four = Window::of(&DraftTree::from_parents(0, &[1, 2, 3], &[0, 1, 0]).unwrap());
-    assert_eq!((four.rows, four.jumps), (4.0, 1.0));
-    let mtp_ms = M.step_ms(&three, MTP, Head::Screen);
-    for want in want {
-        let shared: f64 = want[0].parse().unwrap();
-        let experts = M.distinct_experts(3.0) + (1.0 - shared) * (M.distinct_experts(4.0) - M.distinct_experts(3.0));
-        let ms = M.step_ms(&four.with_experts(experts), LOOKUP, Head::Screen) - M.step_ms(&three, LOOKUP, Head::Screen);
-        let mut got = vec![fig(shared, 1), fig(ms, 2)];
-        for [first, second] in [[0.6501, 0.6214], [228.0 / 438.0, 99.0 / 228.0]] {
-            let needed = ms * (1.0 + first + first * second) / mtp_ms;
-            got.extend([fig(needed, 2), fig(needed / (1.0 - first), 2)]);
-        }
-        assert_eq!(got, want);
-    }
+    assert_eq!([0.42e-3 + 4e-3, 3.64e-3 + 4e-3].map(|ms| fig(100.0 * ms / shortest, 2)), ["0.05", "0.08"]);
 }
 
 #[test]
@@ -346,6 +421,133 @@ fn section_7_6_what_a_program_costs() {
     let entries: Vec<usize> = (0..8).map(|k| c.entries(k)).collect();
     assert_eq!(entries, [8, 8, 8, 6, 4, 4, 3, 3]);
     assert_eq!((entries.iter().sum::<usize>(), entries[..4].iter().sum::<usize>()), (44, 30));
+}
+
+#[test]
+fn section_7_7_what_a_row_has_to_bring_in() {
+    let fits = [BatchCosts::device(), BatchCosts::measured()];
+    let both = |f: &dyn Fn(&BatchCosts) -> String| fits.map(|c| f(&c)).join(" / ");
+    // What the baseline's MTP drafter had at T = 0, by path. What a ms is worth goes by it.
+    let mtp = |c: &BatchCosts, streams: usize| c.mtp_cycle(streams, 2, |k| streams as f64 * [0.676, 0.676 * 0.596][k - 1]);
+    // Streams; the drafts that drafter does best with alone, the tokens per second of all streams then,
+    // and how often a draft has to be accepted for its row to pay. Under both fits.
+    let want = [
+        (1, ["2 / 2", "112.6 / 112.4", "0.20 / 0.22"]),
+        (2, ["2 / 2", "158.6 / 171.6", "0.28 / 0.33"]),
+        (3, ["1 / 2", "197.3 / 208.1", "0.34 / 0.40"]),
+        (4, ["1 / 1", "229.4 / 239.0", "0.40 / 0.46"]),
+        (6, ["1 / 1", "274.3 / 281.6", "0.48 / 0.54"]),
+        (8, ["1 / 1", "304.3 / 309.2", "0.53 / 0.59"]),
+    ];
+    for (streams, want) in want {
+        let got = [
+            both(&|c| mtp(c, streams).0.to_string()),
+            both(&|c| fig(1e3 * mtp(c, streams).1, 1)),
+            both(&|c| fig(c.row_price(streams, 2, mtp(c, streams).1), 2)),
+        ];
+        assert_eq!(got, want, "{streams} streams");
+    }
+    // The drafts that pay when every stream copies, and each copy goes on with this probability a token:
+    // 1, 2, 3, 4, 6 and 8 streams to a program of 24 rows.
+    let want = [
+        (0.6, ["3 / 3", "2 / 2", "2 / 1", "1 / 1", "1 / 1", "1 / 1"]),
+        (0.7, ["4 / 4", "3 / 3", "2 / 2", "2 / 2", "2 / 1", "1 / 1"]),
+        (0.8, ["7 / 6", "5 / 4", "4 / 4", "4 / 3", "3 / 2", "2 / 2"]),
+        (0.9, ["7 / 7", "7 / 7", "7 / 7", "5 / 5", "3 / 3", "2 / 2"]),
+        (1.0f64, ["7 / 7", "7 / 7", "7 / 7", "5 / 5", "3 / 3", "2 / 2"]),
+    ];
+    for (goes_on, want) in want {
+        let depth = |c: &BatchCosts, streams: usize| {
+            let most = 7.min(24 / streams - 1);
+            c.depth(streams, most, mtp(c, streams).1, |k| streams as f64 * goes_on.powi(k as i32))
+        };
+        assert_eq!([1, 2, 3, 4, 6, 8].map(|streams| both(&|c| depth(c, streams).to_string())), want, "{goes_on}");
+    }
+}
+
+#[test]
+fn section_7_8_what_a_tree_has_to_show() {
+    // What a run of the baseline had at T = 0: the first and the second draft of the MTP drafter, each
+    // behind right ones (V2_LOOKUP_ACCEPTANCE.md §4.5).
+    let right = [0.676, 0.596];
+    let fits = [BatchCosts::device(), BatchCosts::measured()];
+    let both = |f: &dyn Fn(&BatchCosts) -> String| fits.map(|c| f(&c)).join(" / ");
+    let chain = |right: &[f64], drafts, streams, costs: &BatchCosts| {
+        let mut given = [[0.0; RANKS]; 7];
+        right.iter().zip(&mut given).for_each(|(r, g)| g[0] = *r);
+        Verdict::chain(&given, drafts, streams, costs)
+    };
+    // Streams, and the share of a sibling's experts that the rest of its program reads: ms of its row, the
+    // path probability that pays for it, and the share of wrong first drafts that the second candidate has
+    // to make up for, to break even and for 3 % more tokens per second. At the batch fit, and at the line.
+    let want = [
+        ("1", 0.0, ["2.20 / 2.25", "0.25 / 0.25", "76 / 78", "96 / 98"]),
+        ("1", 0.5, ["1.35 / 1.70", "0.15 / 0.19", "47 / 59", "63 / 76"]),
+        ("1", 0.8, ["0.85 / 1.37", "0.10 / 0.15", "29 / 48", "43 / 64"]),
+        ("1", 1.0, ["0.51 / 1.15", "0.06 / 0.13", "18 / 40", "30 / 55"]),
+        ("2", 0.8, ["1.12 / 1.55", "0.18 / 0.27", "55 / 82", "72 / -"]),
+        ("2", 1.0, ["0.78 / 1.33", "0.12 / 0.23", "38 / 70", "53 / 89"]),
+        ("3", 1.0, ["1.00 / 1.47", "0.20 / 0.31", "61 / 95", "78 / -"]),
+        ("4", 1.0, ["1.17 / 1.58", "0.27 / 0.38", "83 / -", "- / -"]),
+        ("8", 1.0, ["1.58 / 1.85", "0.48 / 0.57", "- / -", "- / -"]),
+    ];
+    let mut wrong = vec![];
+    for (streams, shared, want) in want {
+        let n = streams.parse().unwrap();
+        let best =
+            |c: &BatchCosts| Verdict::of(&std::array::from_fn(|p| std::array::from_fn(|r| if r == 0 && p < 2 { right[p] } else { 0.0 })), shared, n, c).chain;
+        let caught = |c: &BatchCosts, gain| Verdict::least_caught(&right, shared, n, c, gain).map_or("-".into(), |c| fig(c * 100.0, 0));
+        let got = [
+            both(&|c| fig(sibling_ms(shared, n, c), 2)),
+            both(&|c| fig(sibling_ms(shared, n, c) * best(c).rate(), 2)),
+            both(&|c| caught(c, 0.0)),
+            both(&|c| caught(c, Verdict::GO)),
+        ];
+        if got != want {
+            wrong.push(format!("{streams} streams, {shared} shared: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // As shares of all windows. GO, at the dearer end: with half of its experts shared, and with four fifths.
+    // NO-GO, at the cheaper end with all of them shared: one stream, two and three.
+    let of_all = |shared, streams, c: &BatchCosts| fig(Verdict::least_caught(&right, shared, streams, c, Verdict::GO).unwrap() * (1.0 - right[0]), 2);
+    assert_eq!([0.5, 0.8].map(|shared| of_all(shared, 1, &fits[1])), ["0.25", "0.21"]);
+    assert_eq!([1, 2, 3].map(|streams| of_all(1.0, streams, &fits[0])), ["0.10", "0.17", "0.25"]);
+    // The same bars at the prices a lone stream's own steps say (§2.6), with the cheaper expert.
+    let own = BatchCosts { expert_ms: fits[1].expert_ms, ..BatchCosts::line(14.91 - 1.22 - fits[0].entry_ms, 1.22) };
+    assert_eq!(fig(own.program_ms(3, 1, Some(2)), 2), "19.05");
+    assert_eq!([1.0, 0.8, 0.5].map(|shared| of_all(shared, 1, &own)), ["0.09", "0.12", "0.16"]);
+    assert_eq!(fig(100.0 * Verdict::least_caught(&right, 1.0, 1, &own, Verdict::GO).unwrap(), 0), "28");
+    // And at those of main's longer windows.
+    let longer = BatchCosts { expert_ms: fits[1].expert_ms, ..BatchCosts::line(18.15 - 2.0 * fits[0].draft_ms[1] - fits[0].entry_ms - 3.0 * 1.49, 1.49) };
+    assert_eq!(fig(longer.program_ms(3, 1, Some(2)), 2), "18.15");
+    assert_eq!([1.0, 0.8, 0.5].map(|shared| of_all(shared, 1, &longer)), ["0.13", "0.16", "0.20"]);
+    // What the third row of a window is expected to add of experts, and a jump.
+    assert_eq!([fig(M.distinct_experts(3.0) - M.distinct_experts(2.0), 2), fig(fits[0].alone().jump_ms, 2)], ["6.72", "0.11"]);
+    // An expert: by K06, by whole steps, by the step model. The second is what main's steps at 617613d are
+    // shorter where four and eight streams with a draft each are at two places of one text, not in a text
+    // each: the experts a block reads fewer, the ms, and those of an expert.
+    assert_eq!([fits[0].expert_ms, fits[1].expert_ms, BatchCosts::of(&M, Head::Screen).expert_ms].map(|ms| fig(ms, 2)), ["0.20", "0.13", "0.22"]);
+    let shorter = [(8.0, 29.25, 25.48), (16.0, 45.55, 40.02)].map(|(rows, apart, one)| {
+        let fewer = M.distinct_experts(rows) - M.distinct_experts(4.0);
+        [fig(fewer, 1), fig(apart - one, 2), fig((apart - one) / fewer, 2)]
+    });
+    assert_eq!(shorter, [["19.6", "3.77", "0.19"], ["42.6", "5.53", "0.13"]]);
+    // The experts of three rows, drawn at random, for as many routes as the baseline had at T = 0 and 0.6.
+    let gauges = [(8.614, 19.92), (8.468, 18.76)].map(|(routes, distinct)| {
+        let mut c = Census::default();
+        c.routed(&format!("vllm:moe_active_k {routes}\nvllm:moe_distinct_experts_per_step {distinct}\n"), 3);
+        let expected = c.expected_distinct(3).unwrap();
+        [fig(expected, 2), format!("{:+.1}", 100.0 * (distinct / expected - 1.0))]
+    });
+    assert_eq!(gauges, [["22.53", "-11.6"], ["22.20", "-15.5"]]);
+    // A third MTP draft that is right as often as the baseline's was, against two.
+    let third = |c: &BatchCosts| format!("{:+.1}", 100.0 * (chain(&[0.615, 0.554, 0.583], 3, 1, c).rate() / chain(&[0.615, 0.554], 2, 1, c).rate() - 1.0));
+    assert_eq!(both(&third), "-3.4 / -0.2");
+    let third = |c: &BatchCosts| format!("{:+.1}", 100.0 * (chain(&[0.676, 0.596, 0.583], 3, 1, c).rate() / chain(&right, 2, 1, c).rate() - 1.0));
+    assert_eq!(both(&third), "-2.4 / +0.9");
+    // What main timed: tok/s of a lone stream with 3, 4, 5 and 7 drafts against two (f24d4d4).
+    assert_eq!([114.8, 111.8, 98.7, 89.5].map(|tok_s| format!("{:+.1}", 100.0 * (tok_s / 116.6 - 1.0))), ["-1.5", "-4.1", "-15.4", "-23.2"]);
 }
 
 #[test]

@@ -8,19 +8,48 @@
 //! - a draft tree is described by the record the engine's tree launches read, byte for byte, and
 //!   committed as `verify_commit_tree` commits it;
 //! - routes are selected as K05 selects them and grouped into the same `Groups` bytes, by the
-//!   reference backend itself.
+//!   reference backend itself;
+//! - the census reads the draft counters that the engine's telemetry writes.
+use std::time::{Duration, Instant};
+
 use sparkplug_core::backend::{Backend, KernelCall, SpkRouterArgs, SpkStepCtl, SpkWeight, CTL_STOP_HIT, SPK_ROWS_ALL, SPK_TREE_ROOT};
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::sampler::{sample_candidates, sample_logits, verify_commit};
 use sparkplug_core::speculation::WindowShape;
+use sparkplug_core::telemetry::{Mode, StepShapeWord, Telemetry};
 use sparkplug_core::tree::{verify_commit_tree, SpkTreeWindow, TREE_NO_ROW};
+use sparkplug_spec::census::{Census, Mean};
 use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 use sparkplug_spec::projection::NEMOCHONK;
 use sparkplug_spec::rng::{exp64, uniform_at, weight, SplitMix64};
 use sparkplug_spec::tree::{self, DraftTree, SPK_TREE_WINDOW_BYTES};
 use sparkplug_spec::verify::{DenseRows, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
 use sparkplug_spec::{TokenId, MAX_ROWS};
+
+#[test]
+fn the_census_reads_the_counters_the_engine_writes() {
+    let t = Telemetry::default();
+    let read = || {
+        let mut s = String::new();
+        t.render_prometheus(&mut s);
+        s
+    };
+    let step = |k, n_acc| {
+        let shape = StepShapeWord { batch: 1, graph_batch: 1, k, rows: k + 1, n_emit: n_acc + 1, n_acc };
+        t.step(Mode::Speculative, 1, 0, Instant::now(), Duration::from_millis(1), 0, shape, 0);
+    };
+    // Before the first reading: windows that do not count.
+    (0..5).for_each(|_| step(2, 2));
+    let before = read();
+    for (windows, k, n_acc) in [(9, 0, 0), (30, 2, 0), (30, 2, 1), (40, 2, 2)] {
+        (0..windows).for_each(|_| step(k, n_acc));
+    }
+    let mut c = Census::default();
+    c.counted(&before, &read());
+    let right = |sum, of| Mean { sum, of };
+    assert_eq!(c.right[..3], [right(70.0, 100.0), right(40.0, 70.0), Mean::default()]);
+}
 
 #[test]
 fn the_variate_of_a_position_is_the_one_k14_draws() {

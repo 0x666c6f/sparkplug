@@ -1,6 +1,7 @@
 //! What speculation is worth to a batch over the replay corpus (docs/V2_LOOKUP_ACCEPTANCE.md §7):
 //! concurrent streams whose windows the coordinator picks together, against the same streams with
-//! the stock MTP drafter alone, and against drafters that each act as if theirs were the only one.
+//! the stock MTP drafter alone, against drafters that each act as if theirs were the only one, and
+//! against programs that are as deep as their rows pay for (docs/V2_SPEC_TREE.md §7.7).
 //!
 //! ```text
 //! cargo run --release -p sparkplug-spec --example replay_batch -- --rev d2bea75 --tekken path/to/tekken.json
@@ -8,22 +9,20 @@
 //!
 //! The requests are those of `replay_corpus`, cut at 384 tokens: one of every scenario in turn, or
 //! those of one kind of text. A drafter is forgotten between two of them. How often drafts are right
-//! is counted; every time is a model's, so tokens per second are `[ESTIMATE]`: of the step model, and
-//! of a line through what main measured on the device. `--seed N` redraws the simulated MTP drafter.
+//! is counted; every time goes by one of the two fits to what main has timed (docs/V2_SPEC_TREE.md §2.6),
+//! so tokens per second are `[ESTIMATE]`: the batch fit (`BatchCosts::device`), to batches of 2 to 8
+//! streams, and the line (`BatchCosts::measured`), through whole steps. `--seed N` redraws the simulated
+//! MTP drafter, and `--fitted` takes the one that is as good at copies as the baseline's logs have it.
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
-use sparkplug_spec::batch::{Ask, BatchConfig, BatchCosts, Coordinator, Entry, Packing, Plan};
+use sparkplug_spec::batch::{Ask, BatchConfig, BatchCosts, Coordinator, Depth, Entry, Packing, Plan};
 use sparkplug_spec::offer::{Chain, Source, MAX_WINDOW_DRAFTS};
-use sparkplug_spec::projection::{Head, StepModel};
-use sparkplug_spec::replay::{replay_batch, BatchReport, Request, SimulatedMtp};
+use sparkplug_spec::replay::{replay_batch, BatchReport, Request, StandIn};
 use sparkplug_spec::{DrafterPool, HybridConfig, MtpBeside, SpecError};
 
 mod corpus;
-use corpus::{load, scenarios, tokenizers, Scenario};
+use corpus::{each, table, traffic, Input, Scenario};
 
-const USAGE: &str = "usage: replay_batch [--rev REV] [--tekken PATH] [--seed N] [--threads N]";
 /// Tokens a request emits at most.
 const BUDGET: usize = 384;
 const STREAMS: [usize; 5] = [1, 2, 4, 8, 16];
@@ -37,10 +36,12 @@ enum Planner {
     /// to the deepest one.
     Uncoordinated,
     Coordinated(Packing),
+    /// Programs in the order of the streams, each as deep as its rows pay for.
+    Priced,
 }
 
-const PLANNERS: [Planner; 5] =
-    [Planner::Mtp(2), Planner::Mtp(1), Planner::Uncoordinated, Planner::Coordinated(Packing::Uniform), Planner::Coordinated(Packing::Ragged)];
+const PLANNERS: [Planner; 6] =
+    [Planner::Mtp(2), Planner::Mtp(1), Planner::Uncoordinated, Planner::Coordinated(Packing::Uniform), Planner::Coordinated(Packing::Ragged), Planner::Priced];
 
 fn window(source: Source, tokens: &[u32]) -> Chain {
     let mut w = Chain { source, drafts: tokens.len(), ..Chain::NONE };
@@ -51,7 +52,7 @@ fn window(source: Source, tokens: &[u32]) -> Chain {
 impl Planner {
     fn plan(self, c: &mut Coordinator, asks: &[Ask<'_>], plan: &mut Plan) -> Result<(), SpecError> {
         let depth = match self {
-            Planner::Coordinated(_) => return c.plan(asks, plan),
+            Planner::Coordinated(_) | Planner::Priced => return c.plan(asks, plan),
             Planner::Mtp(k) => k,
             Planner::Uncoordinated => MAX_WINDOW_DRAFTS,
         };
@@ -84,47 +85,26 @@ struct Run {
     cfg: BatchConfig,
 }
 
-/// The requests of `of`, one of every scenario in turn, at least `n`.
-fn traffic<'a>(of: &[&'a Scenario], n: usize) -> Vec<Request<'a>> {
-    let mut out = vec![];
-    for i in 0.. {
-        for s in of {
-            // A stride that shares no factor with the number of sequences goes through all of them.
-            let q = &s.seqs[i * 7_919 % s.seqs.len()];
-            out.push(Request { tokens: &q.tokens[..q.tokens.len().min(q.prompt + BUDGET)], prompt_tokens: q.prompt });
-        }
-        if out.len() >= n {
-            break;
-        }
-    }
-    out
-}
-
-fn measure(traffic: &[Vec<Request<'_>>], runs: &[Run], mtp: SimulatedMtp, threads: usize) -> Vec<BatchReport> {
-    let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![BatchReport::default(); runs.len()]));
-    std::thread::scope(|s| {
-        for _ in 0..threads.clamp(1, runs.len()) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(run) = runs.get(i) else { break };
-                let pool = DrafterPool::new(run.cfg.streams, HybridConfig::default()).unwrap();
-                let mut c = Coordinator::new(pool, run.cfg).unwrap();
-                let report = replay_batch(&mut c, &traffic[run.traffic], Some(mtp), |c, asks, plan| run.planner.plan(c, asks, plan)).unwrap();
-                out.lock().unwrap()[i] = report;
-            });
-        }
-    });
-    out.into_inner().unwrap()
+fn measure(traffic: &[Vec<Request<'_>>], runs: &[Run], mtp: StandIn, threads: usize) -> Vec<BatchReport> {
+    each(
+        runs,
+        threads,
+        |_| 1,
+        |run| {
+            let pool = DrafterPool::new(run.cfg.streams, HybridConfig::default()).unwrap();
+            let mut c = Coordinator::new(pool, run.cfg).unwrap();
+            replay_batch(&mut c, &traffic[run.traffic], Some(mtp), |c, asks, plan| run.planner.plan(c, asks, plan)).unwrap()
+        },
+    )
 }
 
 fn cfg(streams: usize, planner: Planner, costs: BatchCosts) -> BatchConfig {
-    let packing = if let Planner::Coordinated(packing) = planner { packing } else { Packing::Uniform };
-    BatchConfig { packing, costs, ..BatchConfig::new(streams) }
-}
-
-fn table(title: &str, columns: &[&str]) {
-    println!("\n## {title}\n\n| {} |", columns.join(" | "));
-    println!("|---|{}", "---:|".repeat(columns.len() - 1));
+    let (packing, depth) = match planner {
+        Planner::Coordinated(packing) => (packing, Depth::Searched),
+        Planner::Priced => (Packing::Uniform, Depth::Priced),
+        _ => (Packing::Uniform, Depth::Searched),
+    };
+    BatchConfig { packing, depth, costs, ..BatchConfig::new(streams) }
 }
 
 /// The better of one and two MTP drafts for every stream.
@@ -140,19 +120,20 @@ fn gain(r: &BatchReport, alone: &BatchReport) -> String {
 /// Rates of [`PLANNERS`], those of the coordinator with their gain.
 fn rates(of: &[BatchReport]) -> String {
     let alone = mtp_alone(of);
-    format!("{:.1} | {:.1} | {:.1} | {} | {}", of[0].tok_s(), of[1].tok_s(), of[2].tok_s(), gain(&of[3], alone), gain(&of[4], alone))
+    let [two, one, uncoordinated, uniform, ragged, priced] = of else { unreachable!("one run of every planner") };
+    let own = format!("{:.1} | {:.1} | {:.1}", two.tok_s(), one.tok_s(), uncoordinated.tok_s());
+    format!("{own} | {} | {} | {}", gain(priced, alone), gain(uniform, alone), gain(ragged, alone))
 }
 
-const RATES: [&str; 8] = ["", "MTP, K = 2", "MTP, K = 1", "uncoordinated", "uniform", "Δ", "ragged", "Δ"];
+const RATES: [&str; 10] = ["", "MTP, K = 2", "MTP, K = 1", "uncoordinated", "by row price", "Δ", "uniform", "Δ", "ragged", "Δ"];
 
-fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
+fn print(all: &[Scenario], mtp: StandIn, threads: usize) {
     let mut kinds: Vec<&str> = all.iter().map(|s| s.kind).collect();
     kinds.dedup();
-    let of_kind = |kind: &str| all.iter().filter(|s| s.kind == kind && !s.seqs.is_empty()).collect::<Vec<_>>();
-    let mut requests = vec![traffic(&all.iter().filter(|s| !s.seqs.is_empty()).collect::<Vec<_>>(), 400)];
-    requests.extend(kinds.iter().map(|k| traffic(&of_kind(k), 160)));
+    let mut requests = vec![traffic(&all.iter().collect::<Vec<_>>(), 400, BUDGET)];
+    requests.extend(kinds.iter().map(|k| traffic(&all.iter().filter(|s| s.kind == *k).collect::<Vec<_>>(), 160, BUDGET)));
 
-    let costs = [("the step model", BatchCosts::of(&StepModel::REFERENCE, Head::Screen)), ("the device's line", BatchCosts::device())];
+    let costs = [("the batch fit", BatchCosts::device()), ("the line", BatchCosts::measured())];
     let mut runs = vec![];
     for (_, costs) in costs {
         for streams in STREAMS {
@@ -236,23 +217,21 @@ fn print(all: &[Scenario], mtp: SimulatedMtp, threads: usize) {
 }
 
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let (mut rev, mut tekken, mut mtp, mut threads) = ("HEAD".to_string(), None, SimulatedMtp::LIVE, 8);
+    let (mut input, mut mtp, mut seed) = (Input::default(), StandIn::LIVE, 0);
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(format!("{arg} takes a value\n{USAGE}"));
+        let mut value = || args.next().ok_or(format!("{arg} takes a value"));
         match arg.as_str() {
-            "--rev" => rev = value()?,
-            "--tekken" => tekken = Some(value()?),
-            "--seed" => mtp.seed = value()?.parse::<u32>().map_err(|_| "--seed takes a number")?.into(),
-            "--threads" => threads = value()?.parse().map_err(|_| "--threads takes a number")?,
-            _ => return Err(USAGE.into()),
+            "--seed" => seed = value()?.parse::<u32>().map_err(|_| "--seed takes a number")?.into(),
+            "--fitted" => mtp = StandIn::FITTED,
+            _ if input.take(&arg, &mut value)? => {}
+            _ => return Err(format!("usage: replay_batch {} [--seed N] [--fitted]", Input::USAGE)),
         }
     }
-    let mut tokenizers = tokenizers(tekken.as_deref())?;
-    let corpus = load(&rev)?;
+    let (mut tokenizers, source) = input.load()?;
     for tok in &mut tokenizers {
-        let all = scenarios(&corpus, 64, tok);
-        println!("# Tokenizer `{}`, revision `{}`: {} scenarios", tok.name(), corpus.rev, all.len());
-        print(&all, mtp, threads);
+        let all = source.scenarios(64, tok);
+        println!("# Tokenizer `{}`: {source}; {} scenarios", tok.name(), all.len());
+        print(&all, mtp.seeded(seed), input.threads);
         println!();
     }
     Ok(())
