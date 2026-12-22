@@ -10,7 +10,7 @@ use crate::error::EngineError;
 use crate::ids::{RequestId, TokenId};
 use crate::sampler::SamplingParams;
 use crate::state::CachePolicy;
-use crate::telemetry::{CacheOutcome, Mode, Quantiles};
+use crate::telemetry::{CacheOutcome, Mode, Quantiles, TraceContext};
 
 /// A fully rendered token prompt and how to continue it.
 #[derive(Debug, Clone)]
@@ -40,6 +40,8 @@ pub struct GenerateRequest {
     /// What the text may be, for structured output. It ends with a stop token, where the constraint
     /// allows one, so `ignore_eos` does not go with it.
     pub constraint: Option<Box<dyn Constraint>>,
+    /// The caller's span, which the exported trace of this request continues (ADR-007).
+    pub trace: Option<TraceContext>,
 }
 
 impl GenerateRequest {
@@ -55,6 +57,7 @@ impl GenerateRequest {
             cache: CachePolicy::UseAndStore,
             ignore_eos: false,
             constraint: None,
+            trace: None,
         }
     }
 }

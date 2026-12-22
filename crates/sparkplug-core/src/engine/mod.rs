@@ -443,7 +443,14 @@ impl Engine {
         let cancel = Arc::new(AtomicBool::new(false));
         let q = Queued { id, req, tx, cancel: cancel.clone(), enqueued: Instant::now() };
         self.shared.stat(|s| s.submitted += 1);
-        match self.shared.fifo.push(q, |q| self.shared.transition(q.id, RequestState::Queued)) {
+        let accepted = |q: &Queued| {
+            // Before the engine can see the request, so that this comes before all of its spans.
+            if let Some(caller) = q.req.trace {
+                self.shared.tel.trace_parent(q.id.0, caller);
+            }
+            self.shared.transition(q.id, RequestState::Queued);
+        };
+        match self.shared.fifo.push(q, accepted) {
             Ok(cancelled) => {
                 for c in cancelled {
                     step::finish_unrun(&self.shared, c, FinishReason::Cancelled);
