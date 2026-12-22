@@ -377,6 +377,42 @@ pub fn accepts(state: &GrammarState, text: &[u8]) -> bool {
     s.advance(text) && s.end()
 }
 
+/// Whether the grammar accepts a text, which must not depend on how it is cut: it is given whole,
+/// byte by byte, and in two pieces cut at every place.
+#[track_caller]
+pub fn takes(grammar: &Arc<Grammar>, text: &[u8]) -> bool {
+    let start = GrammarState::new(grammar);
+    let whole = accepts(&start, text);
+    let mut s = start.fork();
+    assert_eq!(text.iter().all(|b| s.advance(&[*b])) && s.end(), whole, "byte by byte: {}", text.escape_ascii());
+    for cut in 0..=text.len() {
+        let mut s = start.fork();
+        let (before, after) = text.split_at(cut);
+        assert_eq!(s.advance(before) && s.advance(after) && s.end(), whole, "cut at {cut}: {}", text.escape_ascii());
+    }
+    whole
+}
+
+/// Checks that a schema lets through the texts in `good` and none of those in `bad`. The validator
+/// must be of the same opinion.
+#[track_caller]
+pub fn check(schema: &str, good: &[&str], bad: &[&str]) {
+    let parsed: Schema = serde_json::from_str(schema).unwrap_or_else(|e| panic!("{e}: {schema}"));
+    for text in good.iter().chain(bad) {
+        assert_eq!(should_accept(&parsed, text.as_bytes()), Some(!bad.contains(text)), "the validator on {text} for {schema}");
+    }
+    check_with(&GrammarOptions::complete(), schema, good, bad);
+}
+
+/// The same for some options, and without the validator: it knows nothing of them.
+#[track_caller]
+pub fn check_with(options: &GrammarOptions, schema: &str, good: &[&str], bad: &[&str]) {
+    let grammar = Arc::new(Grammar::json_schema(schema, options).unwrap_or_else(|e| panic!("{e}: {schema}")));
+    for text in good.iter().chain(bad) {
+        assert_eq!(takes(&grammar, text.as_bytes()), !bad.contains(text), "{text} for {schema}");
+    }
+}
+
 /// Names and strings that share prefixes, need escapes, and have characters of 1 to 4 bytes.
 pub const WORDS: [&str; 16] = ["a", "ab", "abc", "b", "name", "names", "n", "", "é", "è", "€", "😀", "😁x", "a\"b", "a\\", "\n"];
 
