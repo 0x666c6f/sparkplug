@@ -3,7 +3,7 @@ use sparkplug_core::ids::RecipeId;
 use sparkplug_eagle3::{FcFormat, GraftError, GraftOptions};
 use sparkplug_format::convert::inspect::{inspect_json, inspect_text};
 use sparkplug_format::convert::{stage, Staged};
-use sparkplug_format::{dry_run, verify, ConvertOptions, ConvertReport, FormatError, VerifySources};
+use sparkplug_format::{dry_run, verify_with_drafter, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
 use crate::cli::ConvertArgs;
 use crate::fail::{Fail, Result, GATE_FAILED, IO, OK, SOURCE_MISMATCH, USAGE};
@@ -27,7 +27,7 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     }
     let sources = VerifySources { checkpoint: a.from_safetensors.clone(), w25: a.w25.clone() };
     if let Some(path) = &a.verify {
-        let r = verify(path, Some(&sources)).map_err(verification)?;
+        let r = verify_with_drafter(path, Some(&sources), a.drafter.as_deref()).map_err(verification)?;
         println!(
             "ok: {} tensors in {} sections, {} bytes checked, {} tensors re-derived from sources ({} rows)",
             r.tensors, r.sections, r.bytes_read, r.sampled_tensors, r.sampled_rows
@@ -50,11 +50,11 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     }
     let recipe = match a.recipe.as_str() {
         "auto" => sparkplug_format::convert::default_recipe(&ckpt)?,
-        name => {
-            RecipeId::from_name(name).ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, w25-int4-mxfp8, mxfp4, int4, fp8 or int4-fp8)")))?
-        }
+        name => RecipeId::from_name(name)
+            .ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, w25-int4-mxfp8, mxfp4, int4, packed-int4, fp8 or int4-fp8)")))?,
     };
     let mut o = ConvertOptions::new(&ckpt, &out);
+    o.drafter = a.drafter.clone();
     o.w25 = a.w25.clone();
     o.shortlist = a.shortlist.clone();
     o.shortlist_rows = a.shortlist_rows;
@@ -163,7 +163,7 @@ pub fn parse_taps(s: &str) -> std::result::Result<[u16; 3], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparkplug_format::fixture;
+    use sparkplug_format::{fixture, verify};
     use std::os::unix::fs::FileExt;
 
     /// A conversion that does not verify exits with 8 and changes nothing: not the artifact it was

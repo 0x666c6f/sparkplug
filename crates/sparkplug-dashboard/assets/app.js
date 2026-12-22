@@ -519,12 +519,12 @@ const ROWS = {
 };
 const COMPONENTS = {
   experts: 'Routed experts', drafter_experts: 'Experts of the drafter', embedding: 'Embedding', gdp: 'GDP mixers', lm_head: 'LM head', shared_experts: 'Shared experts',
-  head_screen: 'Screen of the LM head', dsa: 'DSA mixers', dense_mlp: 'Dense MLP blocks', drafter: 'Drafter without its experts', latent: 'Latent projections',
+  head_screen: 'Screen of the LM head', dsa: 'DSA mixers', dense_mlp: 'Dense MLP blocks', drafter: 'Drafter without its experts', drafter_dflash: 'DFlash drafter', latent: 'Latent projections',
   routers: 'Routers', norms: 'Residuals and norms', residual: 'Residual mixes', attention: 'Attention', ngram: 'N-gram layer', ngram_table: 'N-gram table',
 };
 /** Bits that a format takes for one weight (docs/WEIGHT_FORMAT.md, section 6). */
 const FORMATS = {
-  W25Q2: 2.25, MXFP4: 4.25, MXFP4_S2: 4.33, INT4G32_T16: 4.625, MXFP8_T16: 8.25, FP8B128: 8.01, RAW_E4M3: 8, RAW_BF16: 16, RAW_F32: 32, Q2G64_CODES: 2, Q2G64_PARAMS: 0.5,
+  W25Q2: 2.25, MXFP4: 4.25, MXFP4_S2: 4.33, INT4G32_T16: 4.625, PACKED_INT4G256: 4.125, MXFP8_T16: 8.25, FP8B128: 8.01, RAW_E4M3: 8, RAW_BF16: 16, RAW_F32: 32, Q2G64_CODES: 2, Q2G64_PARAMS: 0.5,
 };
 const THROTTLES = {
   sw_power_cap: 'power limit', hw_slowdown: 'slowed by the hardware', sw_thermal: 'too warm', hw_thermal: 'too hot', power_brake: 'power brake',

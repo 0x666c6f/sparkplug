@@ -1,10 +1,12 @@
 //! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify →
 //! publish.
 pub mod dense;
+pub mod dflash;
 pub mod inspect;
 pub mod inventory;
 pub mod keys;
 pub mod muse;
+pub mod muse_packed;
 pub mod plan;
 pub mod qwen4;
 pub mod rope;
@@ -20,7 +22,7 @@ use sparkplug_core::{ArchId, RecipeId};
 
 pub use inventory::{Dims, LeftOut, Planned, SecKey, Src};
 pub use plan::Plan;
-pub use verify::{verify, VerifyReport, VerifySources};
+pub use verify::{verify, verify_with_drafter, VerifyReport, VerifySources};
 pub use write::{convert, stage, ConvertReport, Staged};
 
 use crate::formats::raw::check_shortlist;
@@ -35,6 +37,8 @@ pub const DEFAULT_SHORTLIST_ROWS: u64 = 44_800;
 #[derive(Debug, Clone)]
 pub struct ConvertOptions {
     pub checkpoint: PathBuf,
+    /// The checkpoint of the model's drafter, which then is a part of the artifact ([`dflash`]).
+    pub drafter: Option<PathBuf>,
     pub w25: Option<PathBuf>,
     pub shortlist: Option<PathBuf>,
     /// Plan-only stand-in for `--shortlist` (dry run); ignored when `shortlist` is given.
@@ -59,6 +63,7 @@ impl ConvertOptions {
     pub fn new(checkpoint: impl Into<PathBuf>, output: impl Into<PathBuf>) -> ConvertOptions {
         ConvertOptions {
             checkpoint: checkpoint.into(),
+            drafter: None,
             w25: None,
             shortlist: None,
             shortlist_rows: None,
@@ -78,6 +83,7 @@ impl ConvertOptions {
 /// Everything the inventory read: checkpoint headers, metadata, W25 directory, shortlist.
 pub struct Inputs {
     pub ckpt: Checkpoint,
+    pub drafter: Option<Checkpoint>,
     pub dims: Dims,
     pub params: Vec<u8>,
     /// The checkpoint's tokenizer file, stored as it is, and the table made of it.
@@ -85,6 +91,13 @@ pub struct Inputs {
     pub toktab: TokTab,
     pub w25: Option<W25File>,
     pub shortlist: Option<Vec<u32>>,
+}
+
+impl Inputs {
+    /// The checkpoint that a tensor of the plan comes from.
+    fn source_of(&self, t: &Planned) -> &Checkpoint {
+        self.drafter.as_ref().filter(|_| t.section == SecKey::Mtp).unwrap_or(&self.ckpt)
+    }
 }
 
 pub fn read_shortlist(path: &Path) -> Result<Vec<u32>, FormatError> {
@@ -97,7 +110,7 @@ pub fn read_shortlist(path: &Path) -> Result<Vec<u32>, FormatError> {
 /// Hugging Face `config.json` ([`dense`], [`muse`], [`qwen4`]).
 fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
     let (params, layout) = match ckpt.layout {
-        dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer => {
+        dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer | dense::SourceLayout::MusePacked => {
             let config = ckpt.file("config.json")?;
             let v = serde_json::from_slice(&config).unwrap_or_default();
             if qwen4::is_qwen4(&v) {
@@ -109,7 +122,9 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
             }
             if muse::is_muse(&v) {
                 let generation = ckpt.file("generation_config.json").ok();
-                (muse::canonical_from_config(&config, generation.as_deref())?, dense::SourceLayout::MuseGlimmer)
+                let packed = muse_packed::declared(&keys::Keys::of(&v, "config.json")?)?;
+                let layout = if packed { dense::SourceLayout::MusePacked } else { dense::SourceLayout::MuseGlimmer };
+                (muse::canonical_from_config(&config, generation.as_deref())?, layout)
             } else {
                 (dense::canonical_from_hf(&config)?, dense::SourceLayout::Hf)
             }
@@ -132,12 +147,16 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
 }
 
 /// The recipe a checkpoint converts with when none is named: `int4` for a dense model (it has no
-/// routed experts), `fp8` for Qwen4 MoE, which is the release as it is, `w25-int4-mxfp8` for the
-/// hybrid.
+/// routed experts); `packed-int4` for Muse-Glimmer and `fp8` for Qwen4 MoE, which are the releases as
+/// they are; `w25-int4-mxfp8` for the hybrid.
 pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
     let (_, dims) = read_params(&Checkpoint::open(checkpoint)?)?;
     Ok(match (&dims.dense, &dims.qwen4) {
-        (Some(_), _) => RecipeId::INT4,
+        (Some(dd), _) => {
+            let recipe = if dd.layout == dense::SourceLayout::MusePacked { RecipeId::PACKED_INT4 } else { RecipeId::INT4 };
+            muse::check_recipe(&dims, dd, recipe)?;
+            recipe
+        }
         (_, Some(_)) => RecipeId::FP8,
         _ => RecipeId::W25_INT4_MXFP8,
     })
@@ -147,7 +166,15 @@ pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
 /// rows-only shortlist.
 pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), FormatError> {
     let ckpt = Checkpoint::open(&opts.checkpoint)?;
-    let (params, dims) = read_params(&ckpt)?;
+    let (mut params, mut dims) = read_params(&ckpt)?;
+    if let Some(dd) = &dims.dense {
+        muse::check_recipe(&dims, dd, opts.recipe)?;
+    }
+    let drafter = opts.drafter.as_deref().map(Checkpoint::open).transpose()?;
+    if let Some(d) = &drafter {
+        let read = dflash::read(&dims, d)?;
+        (params, dims) = dflash::attach((params, dims), &read)?;
+    }
     if opts.w25.is_some() && !dims.is_hybrid() {
         let why = if dims.qwen4.is_some() { "a Qwen4 MoE artifact has the checkpoint's own" } else { "a dense checkpoint has none" };
         return Err(FormatError::Inventory(format!("--w25 holds routed experts; {why}")));
@@ -183,7 +210,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.is_hybrid() => {
             return Err(FormatError::Inventory("recipe w25-int4-mxfp8 needs --w25 FILE".into()));
         }
-        (_, r) if ![RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4, RecipeId::INT4, RecipeId::INT4_FP8, RecipeId::FP8].contains(&r) => {
+        (_, r) if ![RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4, RecipeId::INT4, RecipeId::INT4_FP8, RecipeId::FP8, RecipeId::PACKED_INT4].contains(&r) => {
             return Err(FormatError::Unsupported(format!("recipe id {}", r.0)));
         }
         _ => None,
@@ -192,6 +219,10 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     if !opts.q2_screen {
         tensors.retain(|t| !matches!(t.src, Src::Q2Codes | Src::Q2Params));
     }
+    if opts.recipe == RecipeId::PACKED_INT4 {
+        let modules = tensors.iter().filter(|t| t.section != SecKey::Mtp).map(|t| t.src.modules().len() as u64).sum();
+        muse_packed::check_layout(&ckpt, Some("language_model"), modules)?;
+    }
     let left_out = match (&dims.dense, &dims.qwen4) {
         (Some(dd), _) => inventory::left_out(dd, &tensors, &ckpt)?,
         (_, Some(c)) => qwen4::left_out(c, qwen4::Form::Fp8, &ckpt)?,
@@ -199,7 +230,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
     let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };
-    Ok((Inputs { ckpt, dims, params, tokenizer_json, toktab, w25, shortlist }, plan))
+    Ok((Inputs { ckpt, drafter, dims, params, tokenizer_json, toktab, w25, shortlist }, plan))
 }
 
 /// `convert --dry-run`: the plan, nothing written. Reads SafeTensors headers, the parameters, the

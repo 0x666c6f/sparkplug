@@ -264,6 +264,13 @@ pub trait ModelArch: Send + Sync + 'static {
     fn state_geometry(&self) -> StateGeometry;
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan;
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError>;
+    /// Whether every row of the recurrent state stands where its position says, as in a ring of the K and V
+    /// of layers with a window. A refused draft then leaves nothing to put back, and the state ring has one
+    /// entry. Any other state needs an entry for each row of a window and one for the state before it
+    /// ([`WindowLimits`]).
+    fn state_by_position(&self) -> bool {
+        false
+    }
     /// Whether the program launches the dense GQA families K15 and K16 ([`Backend::launch_dense`]),
     /// which a backend has only if [`Backend::has_dense_kernels`] says so.
     fn needs_dense_kernels(&self) -> bool {

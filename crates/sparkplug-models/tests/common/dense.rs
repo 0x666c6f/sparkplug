@@ -6,8 +6,8 @@ use std::sync::Arc;
 use sparkplug_core::arch::{BoundArch, ControlAddrs, GridBitmap, HeadMode, Limits, ModelArch, PrefillRows, ScratchMap};
 use sparkplug_core::backend::*;
 use sparkplug_core::engine::{Event, GenerateRequest, TokenLogprobs};
-use sparkplug_core::error::BackendError;
-use sparkplug_core::ids::{RecipeId, TokenId};
+use sparkplug_core::error::{ArchError, BackendError};
+use sparkplug_core::ids::TokenId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::speculation::{verify_tree, WindowShape};
 use sparkplug_core::weights::{HostRegion, WeightStore};
@@ -54,12 +54,14 @@ pub fn against_oracle(lps: &[TokenLogprobs], oracle: &[Vec<f64>], tol: f64) -> (
 }
 
 /// One slot of a tiny dense model on the reference backend, driven directly: prefill, then windows
-/// at a position the host sets.
+/// at a position the host sets, or steps as the engine runs them.
 pub struct Seam {
     pub b: ReferenceBackend,
     pub bound: BoundDense,
-    control: ControlAddrs,
-    arena: Dev,
+    pub scratch: ScratchMap,
+    pub control: ControlAddrs,
+    /// The slot's record.
+    pub slot: SpkSlotView,
     row_bytes: u64,
     vocab: usize,
     _store: Arc<MemStore>,
@@ -74,6 +76,11 @@ impl Seam {
 
     /// The model of `bytes` as `edit` changes it.
     pub fn with(bytes: &[u8], edit: impl FnOnce(&mut DenseArch)) -> Seam {
+        Seam::open(bytes, CAPACITY as u32, edit).unwrap()
+    }
+
+    /// The same with scratch for passes of `max_prefill_rows`, if the program can be bound to it.
+    pub fn open(bytes: &[u8], max_prefill_rows: u32, edit: impl FnOnce(&mut DenseArch)) -> Result<Seam, ArchError> {
         let store = Arc::new(MemStore::from_bytes(bytes).unwrap());
         let mut arch = DenseArch::from_store(store.as_ref()).unwrap();
         edit(&mut arch);
@@ -82,9 +89,20 @@ impl Seam {
         let ctl = b.alloc(SpkStepCtl::BYTES as u64, MemClass::Control).unwrap();
         let slot = b.alloc(SpkSlotView::BYTES as u64, MemClass::Control).unwrap();
         let ids = b.alloc(4 * CAPACITY, MemClass::Scratch).unwrap();
-        let control = ControlAddrs { ctl: ctl.dev, slot: slot.dev, ids: ids.dev, checkpoint_bitmap: 0, checkpoint_out: 0 };
+        let (geom, mut view) = (arch.state_geometry(), SpkSlotView { capacity_tokens: CAPACITY, kv_layers: 1, ring_entries: 1, ..Default::default() });
+        let (row_bytes, recurrent_bytes) = (geom.kv_row_bytes as u64, geom.recurrent_bytes);
+        view.kv_rows[0] = b.alloc(CAPACITY * row_bytes, MemClass::State).unwrap().dev;
+        // A ring, and records for the copies of one pass.
+        let (mut checkpoint_bitmap, mut checkpoint_out) = (0, 0);
+        if recurrent_bytes > 0 {
+            (view.ring, view.recurrent_bytes) = (b.alloc(recurrent_bytes, MemClass::State).unwrap().dev, recurrent_bytes);
+            checkpoint_bitmap = b.alloc(16, MemClass::Control).unwrap().dev;
+            checkpoint_out = b.alloc(2 * recurrent_bytes, MemClass::State).unwrap().dev;
+        }
+        b.write(slot.dev, &view.to_bytes()).unwrap();
+        let control = ControlAddrs { ctl: ctl.dev, slot: slot.dev, ids: ids.dev, checkpoint_bitmap, checkpoint_out };
         let limits = Limits {
-            max_prefill_rows: CAPACITY as u32,
+            max_prefill_rows,
             max_step_rows: SPK_MAX_WINDOW_ROWS,
             max_step_entries: 1,
             max_program_rows: SPK_MAX_WINDOW_ROWS,
@@ -94,23 +112,35 @@ impl Seam {
         for (name, bytes) in arch.scratch_plan(&limits).buffers {
             scratch.buffers.insert(name, b.alloc(bytes, MemClass::Scratch).unwrap());
         }
-        let bound = arch.bind_dense(store.as_ref(), &scratch, RecipeId::INT4).unwrap();
+        let bound = arch.bind_dense(store.as_ref(), &scratch, store.recipe())?;
         assert_eq!(bound.window_buffers().rows, SPK_MAX_WINDOW_ROWS);
-        let geom = arch.state_geometry();
-        let row_bytes = geom.kv_row_bytes as u64;
-        let arena = b.alloc(CAPACITY * row_bytes, MemClass::State).unwrap().dev;
-        let mut kv_rows = [0; 16];
-        kv_rows[0] = arena;
-        let view = SpkSlotView { kv_rows, index_keys: [0; 16], ring: 0, capacity_tokens: CAPACITY, kv_layers: 1, ring_entries: 1, recurrent_bytes: 0 };
-        b.write(slot.dev, &view.to_bytes()).unwrap();
-        Seam { b, bound, control, arena, row_bytes, vocab: arch.dims.vocab as usize, _store: store }
+        Ok(Seam { b, bound, scratch, control, slot: view, row_bytes, vocab: arch.dims.vocab as usize, _store: store })
     }
 
-    fn logits(&mut self, rows: usize) -> Vec<Vec<f32>> {
+    pub fn logits(&mut self, rows: usize) -> Vec<Vec<f32>> {
+        self.scores_at(self.bound.outputs().logits, rows)
+    }
+
+    /// `rows` rows of a score for every token.
+    pub fn scores_at(&mut self, at: Dev, rows: usize) -> Vec<Vec<f32>> {
         let mut bytes = vec![0u8; rows * self.vocab * 4];
-        let at = self.bound.outputs().logits;
         self.b.read(at, &mut bytes).unwrap();
         sparkplug_core::numerics::f32_slice(&bytes).chunks(self.vocab).map(<[f32]>::to_vec).collect()
+    }
+
+    /// The control block, as the last program left it.
+    pub fn ctl(&mut self) -> SpkStepCtl {
+        let mut bytes = [0u8; SpkStepCtl::BYTES];
+        self.b.read(self.control.ctl, &mut bytes).unwrap();
+        SpkStepCtl::from_bytes(&bytes)
+    }
+
+    pub fn set_ctl(&mut self, ctl: &SpkStepCtl) {
+        self.b.write(self.control.ctl, &ctl.to_bytes()).unwrap();
+    }
+
+    pub fn write_tokens(&mut self, at: Dev, tokens: &[TokenId]) {
+        self.b.write(at, &tokens.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
     }
 
     /// Reads `tokens` at positions `0..len` and returns the logits after the last.
@@ -123,12 +153,26 @@ impl Seam {
     pub fn prefill_at(&mut self, start: u64, tokens: &[TokenId]) -> Vec<f32> {
         let (&last, before) = tokens.split_last().unwrap();
         if !before.is_empty() {
-            let ids: Vec<u8> = before.iter().flat_map(|t| t.to_le_bytes()).collect();
-            self.b.write(self.control.ids, &ids).unwrap();
-            let rows = PrefillRows { start, len: before.len() as u32, checkpoints: GridBitmap(0), ring_in: 0, ring_out: 0, mtp: false };
-            self.bound.emit_prefill(rows, &mut self.b).unwrap();
+            self.pass(start, before, false);
         }
         self.window(start + before.len() as u64, &[last], None).remove(0)
+    }
+
+    /// A pass of a prompt; `mtp` is for a request that has a drafter.
+    pub fn pass(&mut self, start: u64, tokens: &[TokenId], mtp: bool) -> PrefillRows {
+        self.pass_keeping(start, tokens, mtp, &[])
+    }
+
+    /// The same, and a copy of the slot's ring at each of the positions `keep` on the grid of 64.
+    pub fn pass_keeping(&mut self, start: u64, tokens: &[TokenId], mtp: bool, keep: &[u64]) -> PrefillRows {
+        self.write_tokens(self.control.ids, tokens);
+        let checkpoints = GridBitmap(keep.iter().map(|p| 1 << ((p - GridBitmap::first_grid(start)) / 64)).sum());
+        if self.control.checkpoint_bitmap != 0 {
+            self.b.write(self.control.checkpoint_bitmap, &checkpoints.0.to_le_bytes()).unwrap();
+        }
+        let rows = PrefillRows { start, len: tokens.len() as u32, checkpoints, ring_in: 0, ring_out: 0, mtp };
+        self.bound.emit_prefill(rows, &mut self.b).unwrap();
+        rows
     }
 
     /// Runs a window of `tokens` at `position` (a chain without `parents`), returning every row's
@@ -163,7 +207,7 @@ impl Seam {
 
     pub fn kv_rows(&mut self, from: u64, n: u64) -> Vec<u8> {
         let mut out = vec![0u8; (n * self.row_bytes) as usize];
-        self.b.read(self.arena + from * self.row_bytes, &mut out).unwrap();
+        self.b.read(self.slot.kv_rows[0] + from * self.row_bytes, &mut out).unwrap();
         out
     }
 }

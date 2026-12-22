@@ -17,7 +17,7 @@ pub mod tekken;
 pub mod tokenizer_json;
 pub mod toktab;
 
-pub use convert::{convert, dry_run, verify, ConvertOptions, ConvertReport, Plan, VerifyReport, VerifySources};
+pub use convert::{convert, dry_run, verify, verify_with_drafter, ConvertOptions, ConvertReport, Plan, VerifyReport, VerifySources};
 pub use memstore::MemStore;
 pub use reader::{Artifact, LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy, Validation};
 pub use tekken::Tekken;

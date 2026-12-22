@@ -105,11 +105,23 @@ impl Json {
 /// Python's `repr` of a float: the shortest digits that read back as `x`, with an exponent of two
 /// digits or more below 1e-4 and from 1e16 on.
 fn repr(x: f64) -> String {
-    let scientific = format!("{x:e}");
-    let (digits, exponent) = scientific.split_once('e').expect("`{:e}` writes an exponent");
+    let shortest = format!("{x:e}");
+    // `x` can lie halfway between two texts of that length. Rust writes the upper one; Python writes the one
+    // that ends in an even digit, as Rust does when it is told how many digits to write.
+    let digits = shortest.split('e').next().map_or(0, |d| d.bytes().filter(u8::is_ascii_digit).count());
+    let even = format!("{x:.*e}", digits - 1);
+    let scientific = if even.parse() == Ok(x) { even } else { shortest };
+    let (mantissa, exponent) = scientific.split_once('e').expect("`{:e}` writes an exponent");
     match exponent.parse::<i32>().expect("a number") {
-        -4..=15 => format!("{x:?}"),
-        e => format!("{digits}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs()),
+        e @ -4..=15 => {
+            let plain = format!("{x:.*}", (digits as i32 - 1 - e).max(1) as usize);
+            if plain.parse() == Ok(x) {
+                plain
+            } else {
+                format!("{x:?}")
+            }
+        }
+        e => format!("{mantissa}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs()),
     }
 }
 
@@ -212,6 +224,8 @@ mod tests {
                 "[1.0, -0.0, 0.1, 100000.0, 1000000000000000.0, 1e+16, 1.5e+300, 0.0001, 1e-05, 123456789.125, 0, 5e-324]",
             ),
             ("[123456789012345678901234567890, 1e2, 100000000000000000000.0]", "[123456789012345678901234567890, 100.0, 1e+20]"),
+            // Halfway between two texts: the even digit.
+            ("[1673880298484098.25,1673880298484098.75,-108868734838530.125]", "[1673880298484098.2, 1673880298484098.8, -108868734838530.12]"),
             ("[ ]", "[]"),
             ("{ }", "{}"),
             (r#"["\u0001\u007f\t\b\f\ud83d\ude00"]"#, "[\"\\u0001\u{7f}\\t\\b\\f😀\"]"),

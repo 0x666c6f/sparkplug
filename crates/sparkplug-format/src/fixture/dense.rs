@@ -118,7 +118,7 @@ impl Variant {
             (SourceLayout::Consolidated, _) => "native",
             (SourceLayout::Hf, ConfigStyle::V4) => "hf",
             (SourceLayout::Hf, ConfigStyle::V5) => "hf5",
-            (SourceLayout::MuseGlimmer, _) => "muse",
+            (SourceLayout::MuseGlimmer | SourceLayout::MusePacked, _) => "muse",
         };
         format!("{layout}{}{}", if self.tied { "-tied" } else { "" }, self.rope.tag())
     }
@@ -264,7 +264,7 @@ pub fn config_json(v: Variant) -> String {
 /// Writes the checkpoint of `seed` in `variant` under `dir` (`tiny-dense-<tag>/`) and returns its
 /// directory.
 pub fn write_checkpoint(dir: &Path, seed: u64, variant: Variant) -> Result<PathBuf, FormatError> {
-    if variant.layout == SourceLayout::MuseGlimmer {
+    if matches!(variant.layout, SourceLayout::MuseGlimmer | SourceLayout::MusePacked) {
         return Err(FormatError::Unsupported("Muse-Glimmer has a fixture of its own, fixture::muse".into()));
     }
     let ck = dir.join(format!("tiny-dense-{}", variant.tag()));

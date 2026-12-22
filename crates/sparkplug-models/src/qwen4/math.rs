@@ -1,38 +1,66 @@
-//! The arithmetic of the reference: values in f32, sums accumulated in f64 and rounded once.
+//! The arithmetic of the reference: values in f32, and sums as the format of the rows ([`Elem`]) has
+//! them. With FP32 rows they are accumulated in f64 and rounded once: that is the model. With BF16 rows
+//! they are a device's, in f32 and in the order of the elements, and a row that one kernel leaves for
+//! another, or in a slot, is rounded ([`held`]).
+use sparkplug_core::backend_v3::Elem;
+use sparkplug_core::numerics::round_bf16;
 
-pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn dot(e: Elem, a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum::<f64>() as f32
+    sum_products(e, a.iter().zip(b))
+}
+
+fn sum_products<'a>(e: Elem, terms: impl Iterator<Item = (&'a f32, &'a f32)>) -> f32 {
+    match e {
+        Elem::F32 => terms.map(|(&x, &y)| x as f64 * y as f64).sum::<f64>() as f32,
+        Elem::Bf16 => terms.map(|(x, y)| x * y).sum(),
+    }
 }
 
 /// `w · x` for a row-major `w`.
-pub(super) fn matvec(w: &[f32], x: &[f32]) -> Vec<f32> {
-    w.chunks_exact(x.len()).map(|row| dot(row, x)).collect()
+pub(super) fn matvec(e: Elem, w: &[f32], x: &[f32]) -> Vec<f32> {
+    w.chunks_exact(x.len()).map(|row| dot(e, row, x)).collect()
+}
+
+/// `Σ taps[j] · rows[j · stride]`: one channel of a depthwise convolution over rows of `stride`.
+pub(super) fn tap_sum(e: Elem, taps: &[f32], rows: &[f32], stride: usize) -> f32 {
+    sum_products(e, taps.iter().zip(rows.iter().step_by(stride)))
+}
+
+/// A row as its format holds it.
+pub(super) fn held(e: Elem, mut row: Vec<f32>) -> Vec<f32> {
+    if e == Elem::Bf16 {
+        row.iter_mut().for_each(|x| *x = round_bf16(*x));
+    }
+    row
 }
 
 /// `x / √(mean(x²) + ε) · w`, the mean taken over each run of `group` elements. A `w` shorter than
 /// `x` is one that heads share, and is repeated.
-pub(super) fn rms_norm(x: &[f32], w: &[f32], group: usize, eps: f32) -> Vec<f32> {
+pub(super) fn rms_norm(e: Elem, x: &[f32], w: &[f32], group: usize, eps: f32) -> Vec<f32> {
     debug_assert!(x.len() % w.len() == 0 && w.len() % group == 0);
     let mut out = Vec::with_capacity(x.len());
     for (run, w) in x.chunks_exact(group).zip(w.chunks_exact(group).cycle()) {
-        let r = 1.0 / (dot(run, run) / group as f32 + eps).sqrt();
+        let r = 1.0 / (dot(e, run, run) / group as f32 + eps).sqrt();
         out.extend(run.iter().zip(w).map(|(x, w)| x * r * w));
     }
     out
 }
 
 /// `x / √(Σx² + 10⁻⁶)`.
-pub(super) fn unit(x: &[f32]) -> Vec<f32> {
-    let r = 1.0 / (dot(x, x) + 1e-6).sqrt();
+pub(super) fn unit(e: Elem, x: &[f32]) -> Vec<f32> {
+    let r = 1.0 / (dot(e, x, x) + 1e-6).sqrt();
     x.iter().map(|x| x * r).collect()
 }
 
-pub(super) fn softmax(scores: &[f32]) -> Vec<f32> {
+pub(super) fn softmax(e: Elem, scores: &[f32]) -> Vec<f32> {
     let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let e: Vec<f32> = scores.iter().map(|s| (s - top).exp()).collect();
-    let sum = e.iter().map(|&x| x as f64).sum::<f64>() as f32;
-    e.into_iter().map(|x| x / sum).collect()
+    let p: Vec<f32> = scores.iter().map(|s| (s - top).exp()).collect();
+    let sum = match e {
+        Elem::F32 => p.iter().map(|&x| x as f64).sum::<f64>() as f32,
+        Elem::Bf16 => p.iter().sum(),
+    };
+    p.into_iter().map(|x| x / sum).collect()
 }
 
 /// RoPE on the first elements of a head, in the rotate-half order: elements `i` and `i + n` turn
@@ -44,6 +72,12 @@ pub(super) struct Rotation(Vec<f32>);
 impl Rotation {
     pub fn new(theta: f64, rotary_dim: usize) -> Rotation {
         Rotation((0..rotary_dim / 2).map(|i| (1.0 / theta.powf(2.0 * i as f64 / rotary_dim as f64)) as f32).collect())
+    }
+
+    /// The same rotation of whole heads of `dim` elements, in the order that puts next to each other
+    /// what K15 turns together (`partial_rotation_order`): an artifact's, and a slot's.
+    pub fn of_heads(self, dim: usize) -> Rotation {
+        Rotation(self.0.into_iter().chain(std::iter::repeat(0.0)).take(dim / 2).collect())
     }
 
     pub fn frequencies(&self) -> &[f32] {
@@ -82,7 +116,7 @@ mod tests {
         let (hd, turned) = (128, 64);
         let part = Rotation::new(1e7, turned);
         let order = partial_rotation_order(hd, turned);
-        let whole = Rotation(part.0.iter().copied().chain(std::iter::repeat(0.0)).take(hd / 2).collect());
+        let whole = part.clone().of_heads(hd);
         let mut x: Vec<f32> = (0..hd).map(|i| ((i * 37 + 11) % 101) as f32 / 50.0 - 1.0).collect();
         for position in [0, 1, 77, 1_048_575] {
             let mut y: Vec<f32> = order.iter().map(|&i| x[i]).collect();

@@ -20,11 +20,14 @@ use crate::weights::TensorFormat;
 
 mod attend;
 mod delta;
+mod dflash;
 mod head;
 mod linear;
 mod moe;
 mod ngram;
+mod packed;
 mod qkv;
+mod ring;
 mod streams;
 #[cfg(test)]
 mod tests;
@@ -45,6 +48,16 @@ pub fn run(m: &mut dyn Memory, call: &V3Call<'_>) -> Result<(), BackendError> {
         V3Call::NgramRows(a) => ngram::rows(m, a),
         V3Call::NgramGather(a) => ngram::gather(m, a),
         V3Call::NgramMix(a) => ngram::mix(m, a),
+        V3Call::EmbedPacked(a) => packed::embed(m, a),
+        V3Call::CenteredNorm(a) => packed::centered_norm(m, a),
+        V3Call::AttendBlock(a) => dflash::attend_block(m, a),
+        V3Call::CopyRows(a) => dflash::copy_rows(m, a),
+        V3Call::GroupedConv(a) => dflash::grouped_conv(m, a),
+        V3Call::SelectDrafts(a) => dflash::select_drafts(m, a),
+        V3Call::QkvInRing(a) => ring::qkv(m, a),
+        V3Call::AttendInRing(a) => ring::attend(m, a),
+        V3Call::BlockInRing(a) => ring::attend_block(m, a),
+        V3Call::KeepRing(a) => ring::keep(m, a),
     }
 }
 
@@ -130,6 +143,7 @@ impl dyn Memory + '_ {
             Some(TensorFormat::Int4G32T16) if n % 16 == 0 && k % 32 == 0 && bytes.len() as u64 == (n / 16) as u64 * layouts::int4_stride(k as u64) => {
                 Ok(Matrix::Group(layouts::int4_decode(&bytes, n, k)))
             }
+            Some(TensorFormat::PackedInt4G256) => super::common::packed_int4(w, &bytes),
             f => invalid(format!("{} bytes of {f:?} are no matrix [{n}, {k}]", bytes.len())),
         }
     }

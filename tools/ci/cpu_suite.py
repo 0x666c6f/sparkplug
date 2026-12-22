@@ -46,6 +46,7 @@ NEED_MODEL_FILES = {
     "the_reference_model_s_plan_has_what_the_program_needs_if_present",
     "the_released_models_ids_are_their_own_renderers_if_present",
     "the_released_tokenizers_encode_as_the_reference_does_if_present",
+    "the_released_vocabulary_goes_through_an_artifact_if_present",
     "token_ids_equal_mistral_common_with_the_model_tokenizer",
     "toktab::tests::real_tekken_json_if_present",
 }

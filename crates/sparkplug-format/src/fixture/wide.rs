@@ -23,19 +23,20 @@
 //! routing, the choice of a backend) does what it does for the model; its provenance says what it is.
 use rayon::prelude::*;
 use serde_json::{json, Value};
-use sparkplug_core::layouts::{ExpertGeom, FP8_BLOCK};
+use sparkplug_core::layouts::{packed_int4::RUN, ExpertGeom, FP8_BLOCK};
 use sparkplug_core::numerics::{f32_bytes, f32_to_bf16, f32_to_bf16_bytes, f32_to_f16_bytes};
 use sparkplug_core::weights::{TensorFormat, TensorRole as R};
 use sparkplug_core::{ArchId, RecipeId};
 
 use super::{muse as tiny_muse, qwen4 as tiny_qwen4, tekken_json, Rng, N_SPECIAL, SHORTLIST, VOCAB};
+use crate::convert::dflash::Drafter;
 use crate::convert::inventory::{tensors, Dims, Planned, SecKey};
 use crate::convert::muse::MuseBlock;
 use crate::convert::qwen4::{Config, DeltaNet, Mixer, Moe, Ngram, NgramHash, SparseAttention};
 use crate::convert::write::{section_flags, select_rows};
 use crate::formats::int4::{self, Int4Matrix};
 use crate::formats::mxfp8::{self, Mxfp8Matrix};
-use crate::formats::{fp8, q2, raw};
+use crate::formats::{fp8, packed_int4, q2, raw};
 use crate::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN, FLAG_HAS_TOKTAB, FLAG_REPRODUCIBLE};
 use crate::image::{desc, ImageBuilder};
 use crate::tables::SectionKind;
@@ -101,8 +102,9 @@ pub fn qwen4() -> Value {
     c.to_canonical()
 }
 
-/// Muse-Glimmer-1.5-30B's parameters for two layers, for the recipe `int4`: one attends to a window
-/// and turns its queries and keys, the other attends to everything and has no positions.
+/// Muse-Glimmer-1.5-30B's parameters for two layers, for the recipes `packed-int4`, which is the release,
+/// and `int4`: one attends to a window and turns its queries and keys, the other attends to everything and
+/// has no positions.
 pub fn muse() -> Value {
     let block = MuseBlock {
         post_norm_eps: 1e-8,
@@ -120,6 +122,30 @@ pub fn muse() -> Value {
     })
 }
 
+/// [`muse`] with its DFlash-2 drafter, for the recipe `packed-int4`: one layer of the released drafter's
+/// five, which reads the output of the first of the model's two.
+pub fn muse_with_drafter() -> Value {
+    let drafter = Drafter {
+        layers: 1,
+        q_heads: 32,
+        kv_heads: 8,
+        head_dim: 128,
+        hidden: 19968,
+        norm_eps: 1e-5,
+        windows: vec![Some(2048)],
+        taps: vec![0],
+        mask_token: VOCAB as u64 - 1,
+        block: 16,
+        conv_taps: 2,
+        conv_groups: 416,
+        selector_rank: 256,
+        selector_top_k: 16,
+    };
+    let mut params = muse();
+    params["drafter"] = drafter.to_canonical();
+    params
+}
+
 /// The file of an artifact with every tensor that `params` and `recipe` call for, full of random
 /// numbers: the same for the same `seed`. `params` are those of a function of this module, with
 /// whatever a test changes in them. Most tests of a sparse attention want a smaller budget for its
@@ -131,7 +157,7 @@ pub fn artifact(params: &Value, recipe: RecipeId, seed: u64) -> Result<Vec<u8>, 
     let mut planned = tensors(&dims, recipe, shortlist, None)?;
     planned.sort_by_key(|t| t.section);
 
-    let numbers = Numbers::new(&dims, seed);
+    let numbers = Numbers::new(&dims, recipe, seed);
     let bytes: Vec<Vec<u8>> = planned.par_iter().enumerate().map(|(i, t)| numbers.tensor(t, &mut Rng::new(seed << 32 | i as u64))).collect();
 
     let mut flags = FLAG_HAS_TOKTAB | FLAG_REPRODUCIBLE;
@@ -185,6 +211,7 @@ const W25_RMS: f32 = 1.12;
 /// What the tensors are made of.
 struct Numbers<'a> {
     dims: &'a Dims,
+    recipe: RecipeId,
     /// The head in INT4, with the two parts that are made of it: its screen and the draft head's rows.
     head: Int4Matrix,
     screen: (Vec<u8>, Vec<u8>),
@@ -192,11 +219,11 @@ struct Numbers<'a> {
 }
 
 impl Numbers<'_> {
-    fn new(dims: &Dims, seed: u64) -> Numbers<'_> {
+    fn new(dims: &Dims, recipe: RecipeId, seed: u64) -> Numbers<'_> {
         let head = int4_matrix(&mut Rng::new(!seed), dims.vocab as usize, dims.d as usize, gain(dims, R::HeadInt4));
         // Regular tokens, about every other one.
         let shortlist = (0..SHORTLIST).map(|i| (N_SPECIAL + i * (VOCAB - N_SPECIAL) / SHORTLIST) as u32).collect();
-        Numbers { dims, screen: q2::build(&head), head, shortlist }
+        Numbers { dims, recipe, screen: q2::build(&head), head, shortlist }
     }
 
     fn tensor(&self, t: &Planned, rng: &mut Rng) -> Vec<u8> {
@@ -212,6 +239,8 @@ impl Numbers<'_> {
             (R::MoeExperts, format) => (0..n).flat_map(|_| expert(rng, self.dims.expert_geom(), format, gain)).collect(),
             (_, Int4G32T16) => int4::pack(&int4_matrix(rng, n, k, gain)),
             (_, Mxfp8T16) => mxfp8::pack(&mxfp8_matrix(rng, n, k, gain)),
+            (_, PackedInt4G256) if t.tile_rows == 1 => packed_int4::pack_rows(&packed_rows(rng, n, k, gain), 1e-5),
+            (_, PackedInt4G256) => packed_int4::pack_tiles(&packed_rows(rng, n, k, gain)),
             (_, RawE4M3) => e4m3(rng, n * k),
             (_, RawBf16) => f32_to_bf16_bytes(&self.values(t, rng)),
             (_, RawF32) => f32_bytes(&self.values(t, rng)),
@@ -239,8 +268,15 @@ impl Numbers<'_> {
                 normal(width, 0.0, 1.0);
                 normal(width, -3.0, 1.0);
             }
+            // As Muse-Glimmer's release has them: the program adds one.
+            R::ResidMixerNorm | R::ResidFfnNorm if self.recipe == RecipeId::PACKED_INT4 => normal(all, 0.0, 0.1),
             R::ResidMixerNorm | R::ResidFfnNorm | R::FinalNorm | R::GdpOnorm | R::MoeLatentNorm | R::MtpNorms => normal(all, 1.0, 0.1),
-            R::AttnQkNorm | R::AttnIdxNorm | R::NgramNorms | R::DraftNorms => normal(all, 1.0, 0.1),
+            R::AttnQkNorm | R::AttnIdxNorm | R::NgramNorms | R::DraftNorms | R::DflashNorms | R::DflashLayerNorms => normal(all, 1.0, 0.1),
+            // As in `super::muse_packed`.
+            R::DflashQkNorm => normal(all, 1.3, 0.2),
+            R::DflashConvBase => normal(all, 0.5, 0.3),
+            R::DflashSelBefore => normal(all, 0.0, 1.0),
+            R::DflashSelAfter => normal(all, 0.0, 3.0),
             R::ResidMixerLogits | R::ResidFfnLogits | R::EmbedTok => normal(all, 0.0, 1.0),
             R::GdpConv | R::NgramConv => normal(all, 0.0, 0.5),
             R::MoeRouterBias => normal(all, 0.0, 0.1),
@@ -255,6 +291,7 @@ impl Numbers<'_> {
 fn gain(dims: &Dims, role: R) -> f32 {
     match role {
         R::HeadInt4 if dims.dense.is_some() => 24.0,
+        R::DflashConvProj => 0.3,
         _ if dims.qwen4.is_none() => 1.0,
         R::HeadInt4 => 6.0,
         R::ResidMixerMixIn | R::ResidFfnMixIn | R::FinalMixIn | R::MoeGate => 4.0,
@@ -298,6 +335,14 @@ fn int4_matrix(rng: &mut Rng, n: usize, k: usize, gain: f32) -> Int4Matrix {
         scale: (0..groups).map(|_| f32_to_bf16(scale(rng, k, gain, INT4_RMS))).collect(),
         clipped: vec![false; groups],
     }
+}
+
+/// The same as a release has them: in runs of 256, around offsets that are no whole numbers.
+fn packed_rows(rng: &mut Rng, n: usize, k: usize, gain: f32) -> packed_int4::Rows {
+    let runs = n * k / RUN;
+    let scales: Vec<f32> = (0..runs).map(|_| scale(rng, k, gain, INT4_RMS)).collect();
+    let offsets: Vec<f32> = (0..runs).map(|_| -7.0 - rng.uniform()).collect();
+    packed_int4::Rows { k, codes: bytes(rng, n * k / 2), scales: f32_to_f16_bytes(&scales), offsets: f32_to_f16_bytes(&offsets) }
 }
 
 fn mxfp8_matrix(rng: &mut Rng, n: usize, k: usize, gain: f32) -> Mxfp8Matrix {

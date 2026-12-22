@@ -107,6 +107,12 @@ impl Scan {
             Some(TensorFormat::Q2G64Params) => (bytes, vec![(0, bytes, Elem::F16)]),
             Some(TensorFormat::Int4G32T16) => (stride, vec![(so[1], so[2], Elem::Bf16)]),
             Some(TensorFormat::Mxfp8T16) => (stride, vec![(0, so[1], Elem::E4m3), (so[1], stride, Elem::E8m0)]),
+            // The scales and the offsets of a tile, side by side; at the end of a table's row, its factor.
+            Some(TensorFormat::PackedInt4G256) => {
+                let end = so[2].saturating_add(so[2].saturating_sub(so[1])).min(stride);
+                let factor = if so[3] == 0 { (0, 0, Elem::F32) } else { (so[3], so[3].saturating_add(4).min(stride), Elem::F32) };
+                (stride, vec![(so[1], end, Elem::F16), factor])
+            }
             Some(TensorFormat::W25Q2) => (stride, vec![(so[1], so[2], Elem::F16), (so[3], stride, Elem::F16)]),
             Some(TensorFormat::Mxfp4) => (stride, vec![(so[1], so[2], Elem::E8m0), (so[3], stride, Elem::E8m0)]),
             // The MXFP4 record, then planes derived from its scales (ADR-013 §4). Both scale planes have one size.
@@ -168,7 +174,7 @@ pub fn worse(a: f32, b: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::formats::{fp8, int4, mxfp8};
-    use sparkplug_core::layouts::{int4_stride, mxfp8_stride, ExpertGeom};
+    use sparkplug_core::layouts::{int4_stride, mxfp8_stride, packed_int4, ExpertGeom};
     use sparkplug_core::numerics::f32_to_bf16_bytes;
 
     #[test]
@@ -244,6 +250,22 @@ mod tests {
                 assert_eq!(scan(format, s, so, at, &nan16), None, "{format:?} codes");
             }
         }
+        // The codes of a release: the scales and the offsets of a tile, 32 bytes a run each.
+        let k = 512;
+        let (s, so) = (packed_int4::tile_stride(k), packed_int4::tile_sub_offsets(k));
+        for at in [so[1], s + so[2] - 2, s + so[2], s + so[2] + 62] {
+            assert_eq!(scan(TensorFormat::PackedInt4G256, s, so, at, &nan16), message(1, at), "a scale or an offset");
+        }
+        for at in [0, so[1] - 2, so[2] + 64] {
+            assert_eq!(scan(TensorFormat::PackedInt4G256, s, so, at, &nan16), None, "codes, and the end of a tile");
+        }
+        // And of a row of a table, which ends with a factor in FP32.
+        let (s, so) = (packed_int4::row_stride(k), packed_int4::row_sub_offsets(k));
+        for at in [so[1], s + so[2] + 2] {
+            assert_eq!(scan(TensorFormat::PackedInt4G256, s, so, at, &nan16), message(1, at), "a scale or an offset of a row");
+        }
+        assert_eq!(scan(TensorFormat::PackedInt4G256, s, so, s + so[3], &f32::NAN.to_le_bytes()), message(1, s + so[3]), "a factor");
+        assert_eq!(scan(TensorFormat::PackedInt4G256, s, so, s + so[3] + 4, &nan16), None, "what comes after it");
         // The same planes in a longer record: the rest of it is derived from the scales, in integers.
         let (so, s) = (g.mxfp4_sub_offsets().0, 12_288);
         for at in [so[1], s + so[2] - 2, s + so[3], 2 * s + so[3] + 254] {
@@ -292,7 +314,7 @@ mod tests {
     fn nonsense_descriptors_do_not_panic() {
         for (stride, so) in [(0, [0; 4]), (7, [3, 5, 4, 1]), (64, [u64::MAX; 4]), (u64::MAX, [1, 2, 3, u64::MAX])] {
             use TensorFormat::*;
-            for format in [Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Mxfp4S2, Fp8B128, RawBf16, RawE4M3] {
+            for format in [Int4G32T16, Mxfp8T16, PackedInt4G256, W25Q2, Mxfp4, Mxfp4S2, Fp8B128, RawBf16, RawE4M3] {
                 let mut s = Scan::new(Some(format), 100, stride, &so);
                 s.feed(&[0xFF; 50]);
                 s.feed(&[0xFF; 50]);

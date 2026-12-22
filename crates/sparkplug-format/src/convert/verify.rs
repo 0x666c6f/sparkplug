@@ -1,22 +1,25 @@
 //! `convert --verify` (§8.2 step 5): check that the artifact holds exactly the tensors its own
 //! parameters call for, re-read the whole file, check every CRC32C and BLAKE3 and all zero padding,
 //! check `META_TOKTAB` against `META_TOKENIZER_JSON`, and re-derive a deterministic sample of every
-//! tensor from its sources (exact equality: the converter is deterministic).
+//! tensor from its sources (exact equality: the converter is deterministic). Codes that a release made
+//! are compared to the last one.
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use sparkplug_core::layouts::{int4_decode, mxfp8_decode, GroupMatrix};
+use rayon::prelude::*;
+use sparkplug_core::layouts::{int4_decode, mxfp8_decode, packed_int4, GroupMatrix};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 
-use super::inventory::{tensors, Dims, Src};
+use super::inventory::{tensors, Dims, Planned, SecKey, Src};
 use super::safetensors::Checkpoint;
-use super::{muse, qwen4, tokenizer};
+use super::{dflash, muse, muse_packed, qwen4, tokenizer};
 use crate::checksum::{blake3, crc32c_append};
 use crate::finite::Scan;
 use crate::formats::int4;
+use crate::formats::packed_int4::{rms_factor, unpack_row, unpack_tile};
 use crate::formats::raw::{self, check_shortlist};
 use crate::formats::w25::W25File;
 use crate::formats::{fp8, mxfp4, mxfp8, q2};
@@ -163,8 +166,57 @@ fn check_provenance(art: &Artifact, json: &[u8]) -> Result<(), FormatError> {
     }
 }
 
+/// Holds a tensor of packed INT4 codes to its source, all of it: every tile (or row of a table) gives
+/// back the bytes of the release, and every weight that a kernel reads in it is the release's formula on
+/// those bytes. Returns the number of rows, or what differs.
+fn check_packed(r: &mut Reader, t: &TensorDesc, ck: &Checkpoint, src: &Src) -> Result<Result<usize, String>, FormatError> {
+    let (n, k, per) = (t.shape[0] as usize, t.shape[1] as usize, t.tile_rows as usize);
+    // As many bytes as the converter packs at a time.
+    let rows = 1024 / per * per;
+    for first in (0..n).step_by(rows) {
+        let rows = rows.min(n - first);
+        let stored = r.at(t.offset + (first / per) as u64 * t.stride_bytes, (rows / per) as u64 * t.stride_bytes)?;
+        let source = muse_packed::read(ck, src.modules(), first as u64, rows as u64)?;
+        let (codes, params) = (per * k / 2, per * k / packed_int4::RUN * 2);
+        let differs = |(i, tile): (usize, &[u8])| {
+            let own = crate::formats::packed_int4::Rows {
+                k,
+                codes: source.codes[i * codes..][..codes].to_vec(),
+                scales: source.scales[i * params..][..params].to_vec(),
+                offsets: source.offsets[i * params..][..params].to_vec(),
+            };
+            let (back, weights) = match per {
+                1 => (unpack_row(tile, k), packed_int4::decode_row(tile, k)),
+                _ => (unpack_tile(tile, k), packed_int4::decode(tile, per, k)),
+            };
+            let at = first + i * per;
+            let want = muse_packed::dequantize(&own);
+            if back != own {
+                return Some(format!("the codes of rows {at} to {}", at + per));
+            }
+            if let Some(j) = (0..want.len()).find(|&j| weights[j].to_bits() != want[j].to_bits()) {
+                return Some(format!("row {} col {}: {} vs {}", at + j / k, j % k, weights[j], want[j]));
+            }
+            match src {
+                Src::PackedRows { eps, .. } if packed_int4::row_factor(tile, k) != rms_factor(&want, *eps) => Some(format!("the factor of row {at}")),
+                _ => None,
+            }
+        };
+        if let Some(what) = stored.par_chunks(t.stride_bytes as usize).enumerate().find_map_first(differs) {
+            return Ok(Err(what));
+        }
+    }
+    Ok(Ok(n))
+}
+
 /// Verifies an artifact. With `sources`, also re-derives a sample of every tensor.
 pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyReport, FormatError> {
+    verify_with_drafter(path, sources, None)
+}
+
+/// [`verify`], with the checkpoint of the drafter that the artifact has as well. Without it, the
+/// drafter's tensors are checked as far as an artifact can be by itself.
+pub fn verify_with_drafter(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Path>) -> Result<VerifyReport, FormatError> {
     let (art, file) = Artifact::open(path)?;
     let h = art.header.clone();
     let mut r = Reader { f: &file, path, read: 0 };
@@ -283,7 +335,7 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
 
     let (tensors, sections) = (art.tensors.len(), art.sections.len());
     let mut report = VerifyReport { tensors, unknown: held.unknown, sections, bytes_read: 0, sampled_tensors: 0, sampled_rows: 0 };
-    sample_check(&art, &mut r, &params, shortlist.as_deref(), sources, &mut report)?;
+    sample_check(&art, &mut r, &params, shortlist.as_deref(), sources, drafter, &mut report)?;
     report.bytes_read = r.read;
     Ok(report)
 }
@@ -294,9 +346,22 @@ fn sample_check(
     params: &[u8],
     shortlist: Option<&[u32]>,
     sources: Option<&VerifySources>,
+    drafter: Option<&Path>,
     rep: &mut VerifyReport,
 ) -> Result<(), FormatError> {
     let mut dims = Dims::from_params(params)?;
+    let own = dims.dense.as_ref().and_then(|dd| dd.drafter.clone());
+    let drafter = match (drafter, &own) {
+        (None, _) => None,
+        (Some(_), None) => return Err(FormatError::Inventory("the artifact has no drafter to compare with this one".into())),
+        (Some(dir), Some(own)) => {
+            let ck = Checkpoint::open(dir)?;
+            if dflash::read(&dims, &ck)? != *own {
+                return Err(FormatError::Invalid("META_PARAMS has another drafter than this checkpoint: convert it again".into()));
+            }
+            Some(ck)
+        }
+    };
     let ck = match sources.and_then(|s| s.checkpoint.as_ref()) {
         Some(p) => Some(Checkpoint::open(p)?),
         None => None,
@@ -304,12 +369,16 @@ fn sample_check(
     // The sources of an artifact with canonical parameters are named as the checkpoint at hand names
     // them, and the parameters are the ones the checkpoint's own file gives.
     if let (false, Some(ck)) = (dims.is_hybrid(), &ck) {
-        let (source, read) = super::read_params(ck)?;
+        // What the artifact says of its drafter, the model's checkpoint does not know.
+        let (source, read) = match &own {
+            Some(own) => dflash::attach(super::read_params(ck)?, own)?,
+            None => super::read_params(ck)?,
+        };
         same_params(params, &source)?;
         dims = read;
     }
     let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), None)?;
-    let src_of: HashMap<&str, &Src> = planned.iter().map(|p| (p.name.as_str(), &p.src)).collect();
+    let of: HashMap<&str, &Planned> = planned.iter().map(|p| (p.name.as_str(), p)).collect();
     let w25 = match sources.and_then(|s| s.w25.as_ref()) {
         Some(p) => Some(W25File::open(p)?),
         None => None,
@@ -317,10 +386,13 @@ fn sample_check(
     let head = art.tensors.iter().find(|t| t.role == TensorRole::HeadInt4 as u16).cloned();
     let mismatch = |t: &TensorDesc, what: String| FormatError::Checksum(format!("{}: sampled dequantisation differs from the source ({what})", t.name));
     for (ti, t) in art.tensors.iter().enumerate() {
-        let Some(src) = src_of.get(t.name.as_str()) else { continue };
+        let Some(p) = of.get(t.name.as_str()) else { continue };
+        let src = &p.src;
+        // A drafter for a dense model comes from a checkpoint of its own.
+        let ck = if own.is_some() && p.section == SecKey::Mtp { &drafter } else { &ck };
         let (n, k) = (t.shape[0] as usize, t.shape.get(1).copied().unwrap_or(1) as usize);
         let mut checked = 0;
-        match (src, &ck) {
+        match (src, ck) {
             (Src::Raw(parts), Some(ck)) => {
                 if let (Some(TensorFormat::RawE4M3), Some(n)) = (t.format(), dims.qwen4.as_ref().and_then(|c| c.ngram.as_ref())) {
                     let scale = qwen4::ngram_scale(ck, n)?;
@@ -347,6 +419,16 @@ fn sample_check(
                         checked += 1;
                     }
                 }
+            }
+            (Src::Packed(_) | Src::PackedRows { .. }, Some(ck)) => {
+                checked = check_packed(r, t, ck, src)?.map_err(|what| mismatch(t, what))?;
+            }
+            (Src::Widened(parts), Some(ck)) => {
+                let values = parts.iter().map(|p| ck.read_f32(p)).collect::<Result<Vec<_>, _>>()?;
+                if r.at(t.offset, t.bytes)? != raw::f32_bytes(&values.concat()) {
+                    return Err(mismatch(t, "its values".into()));
+                }
+                checked = parts.len();
             }
             (Src::Centered(parts), Some(ck)) => {
                 let mut w = Vec::new();
@@ -474,7 +556,7 @@ fn sample_check(
                     let m = decode_tile(r, hd, tile)?;
                     let dense = m.dense();
                     let (codes, params) = q2::build_tile(&|row, c| round_bf16(dense[row * m.k + c]), groups);
-                    let want = if **src == Src::Q2Codes { codes } else { params };
+                    let want = if *src == Src::Q2Codes { codes } else { params };
                     if r.at(t.offset + tile as u64 * t.stride_bytes, t.stride_bytes)? != want {
                         return Err(mismatch(t, format!("tile {tile}")));
                     }

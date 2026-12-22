@@ -37,7 +37,7 @@ class FilesTest(unittest.TestCase):
 
     def test_what_is_stock(self):
         stock = {one.name: [*one.recipes["stock"]] for one in model_settings.every()}
-        self.assertEqual(stock, {"nemochonk-nano": ["w25-int4-mxfp8"], "muse-glimmer": [], "qwen4": ["fp8"]})
+        self.assertEqual(stock, {"nemochonk-nano": ["w25-int4-mxfp8"], "muse-glimmer": ["packed-int4"], "qwen4": ["fp8"]})
         qwen = model_settings.named("qwen4")
         self.assertIsNone(qwen.not_stock("fp8"))
         self.assertIsNone(qwen.not_stock(None), "a server that is not sparkplug does not name a recipe")
@@ -48,8 +48,8 @@ class FilesTest(unittest.TestCase):
     def test_every_comparison_applies_or_says_why_not(self):
         for one in model_settings.every():
             reasons = {name for name, applies in one.comparisons.items() if applies is not True}
-            expected = set() if one.name == "nemochonk-nano" else {"k", "constraint"}
-            self.assertEqual(reasons, expected, one.name)
+            expected = {"nemochonk-nano": set(), "muse-glimmer": {"constraint"}, "qwen4": {"k", "constraint"}}
+            self.assertEqual(reasons, expected[one.name], one.name)
 
 
 class BrokenFilesTest(HarnessTest):

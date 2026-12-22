@@ -7,6 +7,7 @@
 //! come back in the order of the checkpoint. The values are the artifact's. In the recipe `fp8` those
 //! are the checkpoint's own; in `int4-fp8` a linear is what its INT4 codes say, which is what a kernel
 //! would compute with.
+use sparkplug_core::backend_v3::Elem;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{BlockIdx, RecipeId};
 use sparkplug_core::layouts::{fp8_expert_decode, int4_decode, int4_stride, partial_rotation_order, ExpertGeom};
@@ -46,7 +47,11 @@ impl<'a> Artifact<'a> {
     /// The reference over this artifact. It holds the weights in FP32: those of the released model,
     /// its draft layer included, take 144 GB.
     pub fn model(&self) -> Result<Model, ArchError> {
-        Model::load(self.config.clone(), &mut |name| self.read(name))
+        self.model_with_rows(Elem::F32)
+    }
+
+    pub fn model_with_rows(&self, rows: Elem) -> Result<Model, ArchError> {
+        Model::with_rows(rows, self.config.clone(), &mut |name| self.read(name))
     }
 
     pub fn draft_layer(&self) -> Result<DraftLayer, ArchError> {

@@ -3,13 +3,13 @@
 //! same code converts the 95B reference checkpoint and the tiny fixture. A dense GQA checkpoint
 //! (`Dims::dense`) has its own list ([`super::dense`]), and so has a Qwen4 MoE one (`Dims::qwen4`,
 //! [`super::qwen4`]).
-use sparkplug_core::layouts::{int4_stride, mxfp8_stride, ExpertGeom, FP8_BLOCK, W25_SIGN_MASK};
+use sparkplug_core::layouts::{int4_stride, mxfp8_stride, packed_int4, ExpertGeom, FP8_BLOCK, W25_SIGN_MASK};
 use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
 
 use super::dense::{self, DenseDims, RopeRows, SourceLayout};
 use super::safetensors::Checkpoint;
-use super::{muse, qwen4};
+use super::{dflash, muse, muse_packed, qwen4};
 use crate::formats::fp8;
 use crate::tables::SectionKind;
 use crate::FormatError;
@@ -100,7 +100,8 @@ impl Dims {
         if dense::is_dense(&v) {
             let (arch, d, vocab, hidden, dd) = dense::parse(&v)?;
             let (dsa_q, dsa_kv) = (dd.q_heads * dd.head_dim, dd.kv_heads * dd.head_dim);
-            return Ok(Dims { hidden, dsa_q, dsa_kv, dense: Some(dd), ..Dims::without_blocks(arch, d, vocab) });
+            let has_mtp = dd.drafter.is_some();
+            return Ok(Dims { hidden, dsa_q, dsa_kv, has_mtp, dense: Some(dd), ..Dims::without_blocks(arch, d, vocab) });
         }
         if qwen4::is_canonical(&v) {
             let c = qwen4::Config::from_canonical(&v)?;
@@ -249,13 +250,23 @@ pub enum Src {
     },
     /// The RoPE inverse frequencies, derived from the parameters ([`Dims::rope_table`]).
     RopeInvFreq,
-    /// Norm weights the checkpoint stores around zero, as the factors `1 + w` ([`muse::centered`]).
+    /// Norm weights the checkpoint stores around zero, as the factors `1 + w` ([`muse::centered`]). Those of
+    /// a release that is taken as it is are [`Src::Raw`].
     Centered(Vec<String>),
     /// The rows of a BF16 matrix over their RMS ([`muse::normed_rows`]).
     NormedRows {
         part: String,
         eps: f64,
     },
+    /// Row-stacked modules of an INT4 release, in its codes ([`muse_packed`]). Names without `.weight`.
+    Packed(Vec<String>),
+    /// The rows of one such module, for a table: each with the reciprocal of its RMS.
+    PackedRows {
+        part: String,
+        eps: f64,
+    },
+    /// Concatenation of BF16 tensors, as FP32.
+    Widened(Vec<String>),
     /// Rows of the LM head selected by the shortlist (`MTP_DRAFT_HEAD`).
     DraftHead,
     /// Row-stacked BF16 matrices with their `qscale_weight`, converted to MXFP8. Names without `.weight`.
@@ -280,9 +291,18 @@ impl Src {
     /// The checkpoint tensors a dense artifact's tensor is made from.
     pub fn dense_sources(&self) -> Vec<String> {
         match self {
-            Src::Raw(p) | Src::Int4(p) | Src::Int4Rope { parts: p, .. } | Src::Centered(p) => p.clone(),
+            Src::Raw(p) | Src::Int4(p) | Src::Int4Rope { parts: p, .. } | Src::Centered(p) | Src::Widened(p) => p.clone(),
             Src::NormedRows { part, .. } => vec![part.clone()],
-            _ => vec![],
+            _ => self.modules().iter().flat_map(|m| muse_packed::tensors_of(m)).collect(),
+        }
+    }
+
+    /// The modules of an INT4 release whose codes the tensor holds.
+    pub fn modules(&self) -> &[String] {
+        match self {
+            Src::Packed(parts) => parts,
+            Src::PackedRows { part, .. } => std::slice::from_ref(part),
+            _ => &[],
         }
     }
 }
@@ -438,6 +458,48 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// The 4-bit codes of a release: the modules `parts` of `k` columns, stacked, each with its rows.
+    pub fn packed(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, k: u64, parts: Vec<(String, u64)>) -> Result<(), FormatError> {
+        let n: u64 = parts.iter().map(|(_, n)| n).sum();
+        if n % 16 != 0 {
+            return Err(FormatError::Inventory(format!("{name}: {n} rows are no whole number of tiles of 16")));
+        }
+        self.expect_packed(&name, k, &parts)?;
+        let (stride, so) = (packed_int4::tile_stride(k), packed_int4::tile_sub_offsets(k));
+        let src = Src::Packed(parts.into_iter().map(|(module, _)| module).collect());
+        self.push_packed(Self::base(name, role, layer, TensorFormat::PackedInt4G256, &[n, k], sec, n / 16 * stride, src), stride, so, 16);
+        Ok(())
+    }
+
+    /// The same for a table `[n, k]` that is looked up by the row.
+    fn packed_rows(&mut self, name: String, role: TensorRole, sec: SecKey, [n, k]: [u64; 2], part: String, eps: f64) -> Result<(), FormatError> {
+        self.expect_packed(&name, k, &[(part.clone(), n)])?;
+        let (stride, so) = (packed_int4::row_stride(k), packed_int4::row_sub_offsets(k));
+        let src = Src::PackedRows { part, eps };
+        self.push_packed(Self::base(name, role, LAYER_GLOBAL, TensorFormat::PackedInt4G256, &[n, k], sec, n * stride, src), stride, so, 1);
+        Ok(())
+    }
+
+    fn expect_packed(&self, name: &str, k: u64, parts: &[(String, u64)]) -> Result<(), FormatError> {
+        if k == 0 || k % packed_int4::RUN as u64 != 0 {
+            return Err(FormatError::Inventory(format!("{name}: {k} columns are no whole number of runs of {}", packed_int4::RUN)));
+        }
+        let Some(c) = self.ckpt else { return Ok(()) };
+        parts.iter().try_for_each(|(module, n)| muse_packed::expect(c, module, *n, k))
+    }
+
+    fn push_packed(&mut self, mut p: Planned, stride: u64, sub_offsets: [u64; 4], tile_rows: u32) {
+        (p.stride, p.sub_offsets, p.tile_rows, p.group) = (stride, sub_offsets, tile_rows, packed_int4::RUN as u32);
+        self.push(p);
+    }
+
+    /// BF16 values from as many of the source's, in FP32.
+    pub fn widened(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) -> Result<(), FormatError> {
+        self.check_concat(&src.dense_sources(), "BF16", shape.iter().product(), &name)?;
+        self.floats(name, role, layer, sec, TensorFormat::RawF32, shape, src);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mxfp8(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, k: u64, src: Src) -> Result<(), FormatError> {
         Self::check_tile(&name, n, k)?;
@@ -545,10 +607,21 @@ pub(super) fn q2_screen(b: &mut Builder, v: u64, d: u64) -> Result<(), FormatErr
 /// the SwiGLU MLP's gate (`w1`), up (`w3`) and down (`w2`) projections; the final norm and the RoPE
 /// inverse frequencies; the head and its Q2 screen; the embeddings. In Muse-Glimmer's block a norm
 /// tensor has two rows, before and after its sublayer, and the QKV projection ends with the gate's.
+///
+/// With the recipe `packed-int4` the matrices and the embeddings are the codes of Muse-Glimmer's INT4
+/// release and the norms its own weights, the head has no screen, and the drafter's tensors ([`dflash`]) come
+/// after it, if there is one.
 fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt: Option<&Checkpoint>) -> Result<Vec<Planned>, FormatError> {
     use TensorRole as R;
-    if recipe != RecipeId::INT4 {
+    let packed = recipe == RecipeId::PACKED_INT4;
+    if recipe != RecipeId::INT4 && !packed {
         return Err(FormatError::Unsupported(format!("recipe {} on a dense checkpoint, which has no routed experts (its recipe is int4)", recipe.name())));
+    }
+    if packed && dd.block.is_none() {
+        return Err(FormatError::Unsupported("recipe packed-int4 keeps the codes of Muse-Glimmer's INT4 release, and this is another model".into()));
+    }
+    if !packed && dd.drafter.is_some() {
+        return Err(FormatError::Unsupported("the drafter goes with Muse-Glimmer's INT4 release (recipe packed-int4)".into()));
     }
     if shortlist_rows.is_some() {
         return Err(FormatError::Inventory("a dense artifact has no draft head: a shortlist does not apply".into()));
@@ -558,6 +631,7 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
     let (qkv_rows, rope) = (dd.qkv_rows().0, dd.rope_rows());
     let t = SecKey::Trunk;
     let norm = |b: &mut Builder, name: String, role, layer, parts: Vec<String>| match muse {
+        true if packed => b.raw(name, role, layer, t, &[2, d], parts),
         true => b.derived(name, role, layer, t, &[2, d], Src::Centered(parts)),
         false => b.raw(name, role, layer, t, &[d], parts),
     };
@@ -565,18 +639,37 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
         let (bi, s) = (l as u16, dd.layout.block(l));
         let n = |r: &str| format!("blk.{bi}.{r}");
         norm(&mut b, n("attn_norm"), R::ResidMixerNorm, bi, s.attn_norm)?;
-        let qkv = if rope.is_identity() { Src::Int4(s.qkv) } else { Src::Int4Rope { parts: s.qkv, rope } };
-        b.int4(n("attn.qkv"), R::AttnQkv, bi, t, qkv_rows, d, qkv)?;
-        b.int4(n("attn.o_proj"), R::AttnOproj, bi, t, d, dd.q_heads * dd.head_dim, Src::Int4(vec![s.wo]))?;
+        let matrix = |b: &mut Builder, name: String, role, rows: u64, k: u64, part: String| match packed {
+            true => b.packed(name, role, bi, t, k, vec![(module(&part), rows)]),
+            false => b.int4(name, role, bi, t, rows, k, Src::Int4(vec![part])),
+        };
+        if packed {
+            let (q, kv) = (dd.q_heads * dd.head_dim, dd.kv_heads * dd.head_dim);
+            let parts = s.qkv.iter().map(|p| module(p)).zip([q, kv, kv, q]).collect();
+            b.packed(n("attn.qkv"), R::AttnQkv, bi, t, d, parts)?;
+        } else {
+            let qkv = if rope.is_identity() { Src::Int4(s.qkv) } else { Src::Int4Rope { parts: s.qkv, rope } };
+            b.int4(n("attn.qkv"), R::AttnQkv, bi, t, qkv_rows, d, qkv)?;
+        }
+        matrix(&mut b, n("attn.o_proj"), R::AttnOproj, d, dd.q_heads * dd.head_dim, s.wo)?;
         norm(&mut b, n("ffn_norm"), R::ResidFfnNorm, bi, s.ffn_norm)?;
-        b.int4(n("mlp.w1"), R::MlpW1, bi, t, dims.hidden, d, Src::Int4(vec![s.w1]))?;
-        b.int4(n("mlp.w3"), R::MlpW3, bi, t, dims.hidden, d, Src::Int4(vec![s.w3]))?;
-        b.int4(n("mlp.w2"), R::MlpW2, bi, t, d, dims.hidden, Src::Int4(vec![s.w2]))?;
+        matrix(&mut b, n("mlp.w1"), R::MlpW1, dims.hidden, d, s.w1)?;
+        matrix(&mut b, n("mlp.w3"), R::MlpW3, dims.hidden, d, s.w3)?;
+        matrix(&mut b, n("mlp.w2"), R::MlpW2, d, dims.hidden, s.w2)?;
     }
     let names = dd.layout.globals();
     b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[d], vec![names.norm.into()])?;
     b.rope_table(dd.rope_table());
 
+    if packed {
+        b.packed("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, d, vec![(module(names.head), v)])?;
+        b.packed_rows("embed.tok".into(), R::EmbedTok, SecKey::Embed, [v, d], module(names.embed), dd.norm_eps)?;
+        if let Some(drafter) = &dd.drafter {
+            // Its sources are in a checkpoint of its own: `dflash::read` has looked at them.
+            b.out.extend(dflash::tensors(dims, drafter, None)?);
+        }
+        return Ok(b.out);
+    }
     let head = if dd.tied { names.embed } else { names.head };
     b.int4("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, v, d, Src::Int4(vec![head.into()]))?;
     q2_screen(&mut b, v, d)?;
@@ -587,6 +680,11 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
         b.raw("embed.tok".into(), R::EmbedTok, LAYER_GLOBAL, sec, &[v, d], vec![embed])?;
     }
     Ok(b.out)
+}
+
+/// The module whose weight the checkpoint would call `weight`, if it were not quantized.
+fn module(weight: &str) -> String {
+    weight.strip_suffix(".weight").unwrap_or(weight).to_string()
 }
 
 /// The two tensors that grafting a 3-tap EAGLE-3 drafter on adds to the MTP block (ADR-013 §2.4); the
@@ -627,8 +725,10 @@ impl std::fmt::Display for LeftOut {
 
 /// Accounts for every tensor of a dense checkpoint ([`account`]).
 pub fn left_out(dd: &DenseDims, planned: &[Planned], ckpt: &Checkpoint) -> Result<Option<LeftOut>, FormatError> {
-    let read = planned.iter().flat_map(|p| p.src.dense_sources()).collect();
-    let vision: &[&'static str] = if dd.layout == SourceLayout::MuseGlimmer { &muse::VISION } else { &[] };
+    // A drafter's are in its own checkpoint.
+    let read = planned.iter().filter(|p| p.section != SecKey::Mtp).flat_map(|p| p.src.dense_sources()).collect();
+    let muse = matches!(dd.layout, SourceLayout::MuseGlimmer | SourceLayout::MusePacked);
+    let vision: &[&'static str] = if muse { &muse::VISION } else { &[] };
     account(ckpt, &read, "the vision encoder and its projection, left out", vision)
 }
 

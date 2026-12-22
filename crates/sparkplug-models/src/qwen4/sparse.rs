@@ -13,12 +13,17 @@
 //! The attention itself is GQA with normalised queries and keys, RoPE on the first quarter of a
 //! head, and a sigmoid gate on its output. With a context within the budget it attends to
 //! everything.
+//!
+//! The heads that turn, q, k and the index's, are held in the order an artifact and a slot have their
+//! elements in (`partial_rotation_order`), not the checkpoint's: sums in f32 depend on it.
 use std::ops::Range;
 
+use sparkplug_core::backend_v3::Elem;
 use sparkplug_core::error::ArchError;
+use sparkplug_core::layouts::partial_rotation_order;
 use sparkplug_core::numerics::sigmoid;
 
-use super::math::{dot, matvec, rms_norm, softmax, Rotation};
+use super::math::{dot, held, matvec, rms_norm, softmax, Rotation};
 use super::{Config, Loader};
 
 /// The positions one query attends to.
@@ -51,6 +56,7 @@ impl Selection {
 
 /// The index of one block.
 pub struct SparseIndex {
+    rows: Elem,
     heads: usize,
     dim: usize,
     group: usize,
@@ -66,38 +72,41 @@ pub struct SparseIndex {
 #[derive(Debug, Clone, Default)]
 pub struct IndexState {
     /// A key per complete group.
-    keys: Vec<f32>,
+    pub keys: Vec<f32>,
     /// `k` of the tokens after the last complete group. A key is the norm of a mean, so it cannot be
     /// taken apart again: going back into a group needs these ([`super::Checkpoint`]).
-    pub(super) open: Vec<f32>,
+    pub open: Vec<f32>,
 }
 
 impl SparseIndex {
     fn load(c: &Config, w: &mut Loader) -> Result<SparseIndex, ArchError> {
         let (a, i) = (&c.attention, &c.attention.index);
+        let order = partial_rotation_order(i.dim, a.rotary_dim);
         Ok(SparseIndex {
+            rows: w.rows,
             heads: i.heads,
             dim: i.dim,
             group: i.group,
             budget: i.budget,
             eps: c.eps,
-            rotation: Rotation::new(a.rope_theta, a.rotary_dim),
-            input: w.get("index.input", &[(i.heads + 1) * i.dim, c.dim])?,
-            q_norm: w.get("index.q_norm", &[i.dim])?,
-            k_norm: w.get("index.k_norm", &[i.dim])?,
+            rotation: Rotation::new(a.rope_theta, a.rotary_dim).of_heads(i.dim),
+            input: turning(w.get("index.input", &[(i.heads + 1) * i.dim, c.dim])?, c.dim, i.heads + 1, &order),
+            q_norm: turning(w.get("index.q_norm", &[i.dim])?, 1, 1, &order),
+            k_norm: turning(w.get("index.k_norm", &[i.dim])?, 1, 1, &order),
         })
     }
 
     /// Takes in the token at `position` and says which positions it attends to. A group is visible to
     /// the token that completes it.
     pub fn step(&self, st: &mut IndexState, position: usize, x: &[f32]) -> Selection {
-        let mut q = matvec(&self.input, x);
+        let e = self.rows;
+        let mut q = held(e, matvec(e, &self.input, x));
         st.open.extend(q.split_off(self.heads * self.dim));
         if st.open.len() == self.group * self.dim {
             let mean: Vec<f32> = (0..self.dim).map(|i| st.open.iter().skip(i).step_by(self.dim).sum::<f32>() / self.group as f32).collect();
-            let mut key = rms_norm(&mean, &self.k_norm, self.dim, self.eps);
+            let mut key = rms_norm(e, &mean, &self.k_norm, self.dim, self.eps);
             self.rotation.apply(&mut key, position + 1 - self.group);
-            st.keys.extend(key);
+            st.keys.extend(held(e, key));
             st.open.clear();
         }
         Selection::best(&self.scores(st, position, &q), position + 1, self.group, self.budget)
@@ -105,15 +114,27 @@ impl SparseIndex {
 
     /// What the query heads `q` at `position` make of every complete group.
     fn scores(&self, st: &IndexState, position: usize, q: &[f32]) -> Vec<f32> {
-        let mut q = rms_norm(q, &self.q_norm, self.dim, self.eps);
+        let mut q = rms_norm(self.rows, q, &self.q_norm, self.dim, self.eps);
         q.chunks_exact_mut(self.dim).for_each(|head| self.rotation.apply(head, position));
         let scale = (self.dim as f32).sqrt();
-        let score = |key: &[f32]| q.chunks_exact(self.dim).map(|head| dot(head, key).max(0.0)).sum::<f32>() / scale;
+        let score = |key: &[f32]| q.chunks_exact(self.dim).map(|head| dot(self.rows, head, key).max(0.0)).sum::<f32>() / scale;
         st.keys.chunks_exact(self.dim).map(score).collect()
     }
 }
 
+/// Puts the rows, `width` values each, of the first `heads` heads of a matrix in this order.
+fn turning(w: Vec<f32>, width: usize, heads: usize, order: &[usize]) -> Vec<f32> {
+    let mut ordered = w.clone();
+    for (h, head) in ordered.chunks_exact_mut(order.len() * width).take(heads).enumerate() {
+        for (row, element) in head.chunks_exact_mut(width).zip(order) {
+            row.copy_from_slice(&w[(h * order.len() + element) * width..][..width]);
+        }
+    }
+    ordered
+}
+
 pub struct SparseAttention {
+    rows: Elem,
     q_heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -131,8 +152,8 @@ pub struct SparseAttention {
 #[derive(Debug, Clone, Default)]
 pub struct SparseState {
     /// `kv_heads · head_dim` values of K and of V per position.
-    k: Vec<f32>,
-    v: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
     pub index: IndexState,
     /// What the last token attended to.
     pub selected: Selection,
@@ -142,15 +163,17 @@ impl SparseAttention {
     pub(super) fn load(c: &Config, w: &mut Loader) -> Result<SparseAttention, ArchError> {
         let a = &c.attention;
         let (q, kv) = (a.q_heads * a.head_dim, a.kv_heads * a.head_dim);
+        let order = partial_rotation_order(a.head_dim, a.rotary_dim);
         Ok(SparseAttention {
+            rows: w.rows,
             q_heads: a.q_heads,
             kv_heads: a.kv_heads,
             head_dim: a.head_dim,
             eps: c.eps,
-            rotation: Rotation::new(a.rope_theta, a.rotary_dim),
-            input: w.get("input", &[2 * q + 2 * kv, c.dim])?,
-            q_norm: w.get("q_norm", &[a.head_dim])?,
-            k_norm: w.get("k_norm", &[a.head_dim])?,
+            rotation: Rotation::new(a.rope_theta, a.rotary_dim).of_heads(a.head_dim),
+            input: turning(w.get("input", &[2 * q + 2 * kv, c.dim])?, c.dim, a.q_heads + a.kv_heads, &order),
+            q_norm: turning(w.get("q_norm", &[a.head_dim])?, 1, 1, &order),
+            k_norm: turning(w.get("k_norm", &[a.head_dim])?, 1, 1, &order),
             output: w.get("output", &[c.dim, q])?,
             index: SparseIndex::load(c, w)?,
         })
@@ -158,16 +181,16 @@ impl SparseAttention {
 
     /// The mixer's output for the next token.
     pub fn step(&self, st: &mut SparseState, x: &[f32]) -> Vec<f32> {
-        let (hd, kv) = (self.head_dim, self.kv_heads * self.head_dim);
+        let (e, hd, kv) = (self.rows, self.head_dim, self.kv_heads * self.head_dim);
         let position = st.k.len() / kv;
-        let mut q = matvec(&self.input, x);
+        let mut q = held(e, matvec(e, &self.input, x));
         let gate = q.split_off(self.q_heads * hd + 2 * kv);
         let v = q.split_off(self.q_heads * hd + kv);
         let k = q.split_off(self.q_heads * hd);
         let place = |x: Vec<f32>, norm: &[f32]| {
-            let mut x = rms_norm(&x, norm, hd, self.eps);
+            let mut x = rms_norm(e, &x, norm, hd, self.eps);
             x.chunks_exact_mut(hd).for_each(|head| self.rotation.apply(head, position));
-            x
+            held(e, x)
         };
         let q = place(q, &self.q_norm);
         st.k.extend(place(k, &self.k_norm));
@@ -175,19 +198,22 @@ impl SparseAttention {
 
         st.selected = self.index.step(&mut st.index, position, x);
         let seen: Vec<usize> = st.selected.positions(self.index.group).collect();
+        // The model divides by the root, a device's K16 multiplies by its inverse.
+        let root = (hd as f32).sqrt();
+        let scale = |z: f32| if e == Elem::F32 { z / root } else { z * (1.0 / root) };
         let mut out = Vec::with_capacity(q.len());
         for (h, q) in q.chunks_exact(hd).enumerate() {
             let head = h * self.kv_heads / self.q_heads * hd;
             let at = |p: usize| p * kv + head..p * kv + head + hd;
-            let scores: Vec<f32> = seen.iter().map(|&s| dot(q, &st.k[at(s)]) / (hd as f32).sqrt()).collect();
+            let scores: Vec<f32> = seen.iter().map(|&s| scale(dot(e, q, &st.k[at(s)]))).collect();
             let mut o = vec![0f32; hd];
-            for (p, &s) in softmax(&scores).iter().zip(&seen) {
+            for (p, &s) in softmax(e, &scores).iter().zip(&seen) {
                 o.iter_mut().zip(&st.v[at(s)]).for_each(|(o, v)| *o += p * v);
             }
             out.extend(o);
         }
         out.iter_mut().zip(gate).for_each(|(o, g)| *o *= sigmoid(g));
-        matvec(&self.output, &out)
+        held(e, matvec(e, &self.output, &held(e, out)))
     }
 
     /// Forgets the tokens from `position` on. `open` is the index's unfinished group at that position.
@@ -209,6 +235,7 @@ mod tests {
     /// a matrix has a column per token.
     fn index(rotary: usize, tokens: usize) -> SparseIndex {
         SparseIndex {
+            rows: Elem::F32,
             heads: 2,
             dim: 2,
             group: 2,
@@ -264,6 +291,7 @@ mod tests {
     #[test]
     fn two_tokens_through_the_attention_by_hand() {
         let mut a = SparseAttention {
+            rows: Elem::F32,
             q_heads: 2,
             kv_heads: 1,
             head_dim: 2,

@@ -9,12 +9,15 @@
 //!
 //! then a block with sparse attention and no n-gram layer, a last mix of its own, and the target's
 //! head. Its streams stand in for the target's when it drafts another token. It has a KV cache and
-//! an index of its own, one position per token drafted from.
+//! an index of its own, one position per token drafted from. No program runs it, so its rows are FP32.
+use sparkplug_core::backend_v3::Elem;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::TokenId;
 
 use super::math::{matvec, rms_norm};
 use super::{Block, BlockState, Config, GatedResidual, Loader, MixerKind, Model};
+
+const ROWS: Elem = Elem::F32;
 
 pub struct DraftLayer {
     dim: usize,
@@ -33,7 +36,7 @@ impl DraftLayer {
         if !c.draft {
             return Err(ArchError::Unsupported("the model has no draft layer".into()));
         }
-        let mut w = Loader { read, prefix: "draft.".into() };
+        let mut w = Loader { read, prefix: "draft.".into(), rows: ROWS };
         Ok(DraftLayer {
             dim: c.dim,
             eps: c.eps,
@@ -52,9 +55,9 @@ impl DraftLayer {
 
     /// The draft layer's streams, given `streams` after a token and the `next` one.
     pub fn step(&self, target: &Model, st: &mut BlockState, streams: &[f32], next: TokenId) -> Result<Vec<f32>, ArchError> {
-        let e = matvec(&self.embed_proj, &rms_norm(target.embedding(next)?, &self.embed_norm, self.dim, self.eps));
-        let h = rms_norm(streams, &self.hidden_norm, streams.len(), self.eps);
-        let mut mixed: Vec<f32> = h.chunks_exact(self.dim).flat_map(|h| matvec(&self.hidden_proj, h)).collect();
+        let e = matvec(ROWS, &self.embed_proj, &rms_norm(ROWS, target.embedding(next)?, &self.embed_norm, self.dim, self.eps));
+        let h = rms_norm(ROWS, streams, &self.hidden_norm, streams.len(), self.eps);
+        let mut mixed: Vec<f32> = h.chunks_exact(self.dim).flat_map(|h| matvec(ROWS, &self.hidden_proj, h)).collect();
         mixed.chunks_exact_mut(self.dim).for_each(|h| h.iter_mut().zip(&e).for_each(|(h, e)| *h += e));
         self.block.step(st, &mut mixed);
         Ok(mixed)

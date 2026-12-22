@@ -3,10 +3,12 @@
 //! NemoChonk-Nano and the tiny fixture are one hybrid program ([`HybridArch`]) over different
 //! dimensions; the block structure comes from the artifact's parameters. Dense GQA models (the
 //! Llama-3 / Mistral-dense family, and Muse-Glimmer's text model) and the tiny dense fixtures are
-//! one dense program ([`DenseArch`], ADR-011's `dense` runtime profile). Qwen4 MoE has a program of
-//! its own ([`Qwen4Arch`]), next to the reference model it is held to ([`qwen4`]).
+//! one dense program ([`DenseArch`], ADR-011's `dense` runtime profile), beside which Muse-Glimmer has a
+//! drafter ([`dflash`]). Qwen4 MoE has a program of its own ([`Qwen4Arch`]), next to the reference model
+//! it is held to ([`qwen4`]).
 //! [`model_from_store`] picks the program an artifact's architecture id names.
 pub mod dense;
+pub mod dflash;
 pub mod hybrid;
 pub mod qwen4;
 pub mod rope;
@@ -19,6 +21,7 @@ use sparkplug_core::error::ArchError;
 use sparkplug_core::weights::WeightStore;
 
 pub use dense::{BoundDense, DenseArch, DenseDims, MuseBlock, WindowBuffers};
+pub use dflash::DflashDims;
 pub use hybrid::{arch_from_store, arch_with_window, BlockPlan, FfnKind, HybridArch, HybridDims, MixerKind, Routing};
 pub use qwen4::Qwen4Arch;
 pub use rope::{RopeParams, RopeScaling};
@@ -30,8 +33,8 @@ pub fn model_from_store(store: &dyn WeightStore, router: &RouterConfig) -> Resul
 }
 
 /// [`model_from_store`] with the windows `window` and the state ring they need, for the hybrid
-/// program ([`arch_with_window`]). The dense one has no recurrent state, and the engine gives it no
-/// drafts.
+/// program ([`arch_with_window`]). The dense one has the windows of the drafter in its artifact
+/// ([`DflashDims::max_drafts`]), or none.
 pub fn model_with_window(store: &dyn WeightStore, router: &RouterConfig, window: WindowLimits) -> Result<Arc<dyn ModelArch>, ArchError> {
     if store.arch_id().is_dense() {
         return Ok(dense::dense_from_store(store)?);

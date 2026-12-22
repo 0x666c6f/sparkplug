@@ -250,6 +250,44 @@ fn inspect_prints_text_and_json() {
     assert!(v.is_object());
 }
 
+/// Muse-Glimmer's INT4 release and its drafter's are two directories and make one artifact, which verifies
+/// against both. The model's BF16 weights are refused, with the name of the release to convert.
+#[test]
+fn convert_takes_muse_glimmers_release_and_its_drafter() {
+    use fixture::muse_packed::{self as muse, Favourites, Form};
+    let dir = tempfile::tempdir().unwrap();
+    let model = muse::write_checkpoint(dir.path(), 7, Favourites::None, Form::Int4).unwrap();
+    let (drafter, other) = (muse::write_drafter(dir.path(), 7, Form::Int4).unwrap(), tempfile::tempdir().unwrap());
+    let other = muse::write_drafter(other.path(), 8, Form::Int4).unwrap();
+    let target = dir.path().join("muse.splug");
+    let convert = |flags: &[&str]| run(&[&["convert", "--from-safetensors", s(&model), "--drafter", s(&drafter), "-o", s(&target)], flags].concat());
+
+    let plan = convert(&["--dry-run", "--json"]);
+    assert_eq!(code(&plan), 0, "{}", stderr(&plan));
+    let o = convert(&["--reproducible", "--threads", "2"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("verified:"), "{}", stdout(&o));
+    let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["file_bytes"].as_u64(), Some(std::fs::metadata(&target).unwrap().len()));
+
+    let verify = |flags: &[&str]| run(&[&["convert", "--verify", s(&target)], flags].concat());
+    let from = |drafter| ["--from-safetensors", s(&model), "--drafter", s(drafter)];
+    for sources in [&[][..], &from(&drafter)[..2], &from(&drafter)] {
+        let o = verify(sources);
+        assert_eq!(code(&o), 0, "{sources:?}: {}", stderr(&o));
+    }
+    let o = verify(&from(&other));
+    assert!(code(&o) == 8 && stderr(&o).contains("dflash"), "{}", stderr(&o));
+
+    let bf16 = muse::write_checkpoint(dir.path(), 7, Favourites::None, Form::Bf16).unwrap();
+    // A fixture says that it is none of the released models, and converts all the same. This one keeps quiet.
+    let mut config: Value = serde_json::from_slice(&std::fs::read(bf16.join("config.json")).unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("sparkplug_arch");
+    std::fs::write(bf16.join("config.json"), config.to_string()).unwrap();
+    let o = run(&["convert", "--from-safetensors", s(&bf16), "-o", s(&dir.path().join("x.splug"))]);
+    assert!(code(&o) != 0 && stderr(&o).contains("Muse-Glimmer-1.5-30B-INT4"), "{}: {}", code(&o), stderr(&o));
+}
+
 #[test]
 fn a_checkpoint_that_differs_from_its_params_exits_7() {
     let f = fixture();

@@ -1,7 +1,7 @@
 //! Helpers shared by the reference kernels.
 use crate::backend::{Dev, SpkStepCtl, SpkWeight, SPK_ROWS_COMMIT};
 use crate::error::BackendError;
-use crate::layouts::{self, GroupMatrix};
+use crate::layouts::{self, packed_int4, GroupMatrix};
 use crate::numerics::{e4m3_to_f32, f32_to_e4m3};
 use crate::weights::TensorFormat;
 
@@ -30,6 +30,7 @@ impl Matrix {
                 }
                 Ok(Matrix::Dense { n, k, w: layouts::bf16_decode(&bytes[..n * k * 2]) })
             }
+            Some(TensorFormat::PackedInt4G256) => packed_int4(w, &bytes),
             other => invalid(format!("format {other:?} is not a dense linear format")),
         }
     }
@@ -82,6 +83,16 @@ impl Matrix {
             Matrix::Dense { k, w, .. } => dot(&w[r * k..(r + 1) * k], x),
         }
     }
+}
+
+/// A `PACKED_INT4G256` matrix as the BF16 matrix it stands for: a kernel applies the two alike.
+pub fn packed_int4(w: &SpkWeight, bytes: &[u8]) -> Result<Matrix, BackendError> {
+    let (n, k) = (w.n as usize, w.k as usize);
+    let whole = n % 16 == 0 && k % packed_int4::RUN == 0 && bytes.len() as u64 == (n / 16) as u64 * packed_int4::tile_stride(k as u64);
+    if w.tile_rows != 16 || !whole {
+        return invalid(format!("{} bytes in tiles of {} rows are no packed INT4 matrix [{n}, {k}]", bytes.len(), w.tile_rows));
+    }
+    Ok(Matrix::Dense { n, k, w: packed_int4::decode(bytes, n, k) })
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {

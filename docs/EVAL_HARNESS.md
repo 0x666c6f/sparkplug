@@ -173,7 +173,7 @@ unknown or a missing setting is refused.
 | | NemoChonk-Nano | Muse-Glimmer-1.5-30B | Qwen4-35B-A3B |
 |---|---|---|---|
 | File | `nemochonk-nano.json` | `muse-glimmer.json` | `qwen4.json` |
-| Stock recipe | `w25-int4-mxfp8` | none yet | `fp8` |
+| Stock recipe | `w25-int4-mxfp8` | `packed-int4` | `fp8` |
 | For reference only | `mxfp4` | `int4` | `int4-fp8` |
 | Makers' sampling | temperature 1.0, top_p 1.0, min_p 0.005 | temperature 1.0, top_p 0.95, top_k 64 | temperature 1.0, top_p 0.95, top_k 20 |
 | `reasoning_effort` | low, high, max; default high | low, medium, high, xhigh; default xhigh | off, low, high, xhigh; default high |
@@ -182,8 +182,8 @@ unknown or a missing setting is refused.
 | End tokens | `</s>` (2) | `<\|end_of_text\|>` (200001), `<\|eot\|>` (200008) | `<\|im_end\|>` (248046), `<\|endoftext\|>` (248044) |
 | Suites | `tools`, `json`, `quote`, GSM8K | the same | the same |
 | Tokens for an answer | 1,024 | 2,048; GSM8K 1,024 | 2,048; GSM8K 1,024 |
-| Axes | all | `streams`, `cache` | `streams`, `cache` |
-| Why not the others | – | no draft layer in the release; constraints know only NemoChonk's chat format | sparkplug does not run its draft layer; the same |
+| Axes | all | `k`, `streams`, `cache` | `streams`, `cache` |
+| Why not the others | – | constraints know only NemoChonk's chat format | the same; sparkplug does not run its draft layer |
 
 The sources of each figure are in the files. An answer that has one of the model's control tokens in it is wrong.
 
@@ -194,9 +194,9 @@ same. Then the report has every figure and **every criterion is "not judged"**.
 
 - **Qwen4 `int4-fp8`** is sparkplug's own re-quantization, so it is out of the stock-only scope. It is there for gate
   G-QW4 and for nothing else.
-- **Muse-Glimmer `int4`** is one too: sparkplug's converter makes it from the BF16 release. So the model has no stock
-  recipe until there is one for the INT4 release of its makers. Its name then goes under `stock` in
-  `muse-glimmer.json`.
+- **Muse-Glimmer `int4`** is one too: sparkplug's converter made it from the BF16 release, and refuses to now. The stock
+  form is `packed-int4`, the INT4 release of its makers with every number unchanged ([MUSE_W7](MUSE_W7.md) §1). `k` needs
+  their drafter in the artifact (`convert --drafter`); without it the server says K = 0, and `k` is not judged.
 - **NemoChonk `mxfp4`** is another quantization than the baseline's, to which G-Q1 and G-Q2 are held.
 
 ### 4.2 G-QW4: `int4-fp8` against the stock form

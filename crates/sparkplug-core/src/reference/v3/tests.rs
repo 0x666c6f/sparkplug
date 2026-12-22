@@ -10,6 +10,8 @@ use crate::numerics::{bf16_slice_to_f32, f32_bytes, f32_slice, f32_to_bf16_bytes
 use crate::testing::SharedBackend;
 use crate::weights::TensorFormat;
 
+mod muse;
+
 const BOTH: [Elem; 2] = [Elem::F32, Elem::Bf16];
 const CAPACITY: u64 = 320;
 const RING: u32 = 4;

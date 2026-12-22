@@ -408,8 +408,11 @@ impl Runner {
         let spec = arch.spec().clone();
         // Row `r` of a window writes ring entry `ring_base + 1 + r`, and the entry at `ring_base`
         // has to outlive the window (`WindowLimits`). The ring holds the recurrent (GDP) state
-        // only: an architecture without any (the dense GQA program) has nothing to outlive.
-        let ring_short = geom.recurrent_bytes > 0 && (geom.ring_entries as u32) < spec.max_window_k as u32 + 2;
+        // only: an architecture without any (the dense GQA program) has nothing to outlive. One that
+        // keeps its state by position has it in one entry, which every program and copy goes by.
+        let ring = geom.ring_entries as u32;
+        let ring_holds = if arch.state_by_position() { ring == 1 } else { ring >= spec.max_window_k as u32 + 2 };
+        let ring_short = geom.recurrent_bytes > 0 && !ring_holds;
         if spec.max_k > spec.max_window_k || spec.max_window_k as u32 >= WindowLimits::MAX_ROWS || ring_short {
             return Err(EngineError::Config(format!(
                 "windows of {} drafts ({} for the MTP drafter) over {} ring entries",

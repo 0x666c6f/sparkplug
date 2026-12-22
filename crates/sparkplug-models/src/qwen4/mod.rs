@@ -5,7 +5,8 @@
 //! callable by itself: a kernel's test can feed both the same numbers. `tests/qwen4.rs` holds it to
 //! what transformers computes. [`Qwen4Arch`] is the same formulas as launches of kernels, with the
 //! state in a slot (docs/ADRs/ADR-014-muse-qwen4.md §4 and §5); `tests/qwen4_program.rs` holds it to the
-//! reference, bit for bit. Only the reference backend has all of the kernels.
+//! reference, bit for bit: to the model, and with BF16 rows to the model rounded where a device rounds
+//! ([`Model::with_rows`]). Only the reference backend has all of the kernels.
 //!
 //! ```text
 //! h = [embed[id]; 4]                                        four streams
@@ -14,6 +15,7 @@
 //!                  x, g = mix(h);  h_b += g_b · moe(x)      residual, moe
 //! logits = head · mix(h)
 //! ```
+use sparkplug_core::backend_v3::Elem;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::TokenId;
 
@@ -38,17 +40,19 @@ pub use program::Qwen4Arch;
 pub use residual::{GatedResidual, Mixed};
 pub use sparse::{IndexState, Selection, SparseAttention, SparseIndex, SparseState};
 
-use math::matvec;
+use math::{held, matvec};
 
 /// Asks for parameters by name and checks how many values come back.
 struct Loader<'a> {
     read: &'a mut dyn FnMut(&str) -> Result<Vec<f32>, ArchError>,
     prefix: String,
+    /// How the part that loads is to hold its rows.
+    rows: Elem,
 }
 
 impl Loader<'_> {
     fn within(&mut self, part: &str) -> Loader<'_> {
-        Loader { read: self.read, prefix: format!("{}{part}.", self.prefix) }
+        Loader { read: self.read, prefix: format!("{}{part}.", self.prefix), rows: self.rows }
     }
 
     fn get(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>, ArchError> {
@@ -116,6 +120,7 @@ impl Block {
 
 pub struct Model {
     pub config: Config,
+    rows: Elem,
     embed: Vec<f32>,
     pub ngram: Option<NgramLayer>,
     pub blocks: Vec<Block>,
@@ -153,14 +158,22 @@ impl Model {
     /// Reads the text model, asking `read` for each parameter by its name (row-major values; the
     /// names and row orders of `sparkplug_format::convert::qwen4::Source::read`).
     pub fn load(config: Config, read: &mut dyn FnMut(&str) -> Result<Vec<f32>, ArchError>) -> Result<Model, ArchError> {
+        Model::with_rows(Elem::F32, config, read)
+    }
+
+    /// The model with its rows held in another format. With BF16 rows it computes what the reference
+    /// backend does with a program whose rows are ([`Qwen4Arch::with_rows`]), bit for bit: sums in FP32,
+    /// and a rounding wherever a row goes from one launch to the next or into a slot. (That is for the
+    /// recipe `fp8`. The kernels add up the groups of an INT4 matrix one by one.)
+    pub fn with_rows(rows: Elem, config: Config, read: &mut dyn FnMut(&str) -> Result<Vec<f32>, ArchError>) -> Result<Model, ArchError> {
         let c = &config;
-        let mut w = Loader { read, prefix: String::new() };
+        let mut w = Loader { read, prefix: String::new(), rows };
         let embed = w.get("embed", &[c.vocab, c.dim])?;
         let head = w.get("head", &[c.vocab, c.dim])?;
         let last = GatedResidual::load(c, &mut w.within("final_residual"), false)?;
         let blocks = c.mixers.iter().enumerate().map(|(i, &m)| Block::load(c, &mut w.within(&format!("blocks.{i}")), m)).collect::<Result<_, _>>()?;
         let ngram = c.ngram.as_ref().map(|n| NgramLayer::load(c, n, &mut w.within(&format!("blocks.{}.ngram", n.block)))).transpose()?;
-        Ok(Model { embed, ngram, blocks, last, head, config })
+        Ok(Model { embed, ngram, blocks, last, head, config, rows })
     }
 
     pub fn start(&self) -> State {
@@ -173,7 +186,7 @@ impl Model {
     }
 
     fn head(&self, x: &[f32]) -> Vec<f32> {
-        matvec(&self.head, x)
+        matvec(self.rows, &self.head, x)
     }
 
     /// Runs the next token and returns its streams after the last block: what [`Model::logits`] and
@@ -196,7 +209,7 @@ impl Model {
                     let mut embed = vec![0f32; d.embed_dim];
                     table.gather(&rows, &mut embed)?;
                     let features = layer.step(n, &embed, &streams);
-                    streams.iter_mut().zip(features).for_each(|(h, f)| *h += f);
+                    streams = held(self.rows, streams.iter().zip(features).map(|(h, f)| h + f).collect());
                     layer.hash.push(&mut n.context, token);
                 }
             }

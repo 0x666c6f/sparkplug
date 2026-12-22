@@ -10,6 +10,10 @@ All notable changes to this project are documented in this file. The format is b
 
 - `sparkplug doctor --bundle FILE.tar.gz [--json]` reads a diagnostic bundle on any machine: the state of the server that
   it is from, what was wrong with it, and how long its last steps took.
+- Muse-Glimmer-1.5-30B from Meta's INT4 release with every number unchanged, as the recipe `packed-int4`. With
+  `sparkplug convert --drafter DIR` the artifact also has Meta's DFlash-2 drafter, for up to 7 drafts in a step
+  (`--mtp-k 7 --k-policy fixed`). Both run on the reference backend; there are no GPU kernels for them yet
+  ([docs/MUSE_W7.md](docs/MUSE_W7.md)).
 
 ### Changed
 
@@ -17,6 +21,13 @@ All notable changes to this project are documented in this file. The format is b
   addresses that every machine has stay, such as 127.0.0.1 and 0.0.0.0.
 - A bundle that is written after a fault has 6 s to get to the disk, not 2 s (`Shelf::FAULT_GRACE` in `sparkplug-diag`),
   as the disk may be busy.
+- `sparkplug convert` refuses the BF16 release of Muse-Glimmer, which it used to quantize to `int4` itself, and names
+  the INT4 release instead. Artifacts made that way still open.
+
+### Fixed
+
+- A float in a tool's schema or arguments that lies exactly between two shortest forms is written as Python writes
+  it, so that the prompt is what the model's own template makes.
 
 ## [0.1.0] - 2026-12-22
 

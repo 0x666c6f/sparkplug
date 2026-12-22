@@ -81,10 +81,35 @@ pub enum TensorRole {
     /// The draft layer's projections of the next token's embedding and of the streams.
     DraftProj = 0x00AD,
     DraftNorms = 0x00AE,
+    /// The DFlash-2 drafter (docs/MUSE_W7.md §4); its layers count from 0. `[d_model, taps · d_model]`:
+    /// the outputs of the tapped layers of the target, side by side, to the drafter's context.
+    DflashTapProj = 0x00C0,
+    /// `[2, d_model]`: the norm of the context, then the one before the head.
+    DflashNorms = 0x00C1,
+    /// `[(q_heads + 2·kv_heads)·head_dim, d_model]`, the rows as in `ATTN_QKV`.
+    DflashQkv = 0x00C2,
+    /// RAW_F32 `[2, head_dim]`: the norm weights that the q heads share, then the k heads'.
+    DflashQkNorm = 0x00C3,
+    DflashOproj = 0x00C4,
+    /// `[2, d_model]`: the norms before the attention and before the MLP.
+    DflashLayerNorms = 0x00C5,
+    /// The SwiGLU's gate, up and down projections.
+    DflashW1 = 0x00C6,
+    DflashW3 = 0x00C7,
+    DflashW2 = 0x00C8,
+    /// `[2, 2, taps, d_model]`: the fixed part of the convolutions around the attention and around the
+    /// MLP, each before and after it.
+    DflashConvBase = 0x00C9,
+    /// `[2 · 2 · taps · groups, d_model]`: the projections to their other part, the attention's first.
+    DflashConvProj = 0x00CA,
+    /// The candidate selector: `[rank, d_model]`, and two tables `[vocab, rank]`.
+    DflashSelHidden = 0x00CB,
+    DflashSelBefore = 0x00CC,
+    DflashSelAfter = 0x00CD,
 }
 
 impl TensorRole {
-    pub const ALL: [TensorRole; 58] = [
+    pub const ALL: [TensorRole; 72] = [
         TensorRole::EmbedTok,
         TensorRole::FinalNorm,
         TensorRole::ResidMixerNorm,
@@ -143,6 +168,20 @@ impl TensorRole {
         TensorRole::NgramTable,
         TensorRole::DraftProj,
         TensorRole::DraftNorms,
+        TensorRole::DflashTapProj,
+        TensorRole::DflashNorms,
+        TensorRole::DflashQkv,
+        TensorRole::DflashQkNorm,
+        TensorRole::DflashOproj,
+        TensorRole::DflashLayerNorms,
+        TensorRole::DflashW1,
+        TensorRole::DflashW3,
+        TensorRole::DflashW2,
+        TensorRole::DflashConvBase,
+        TensorRole::DflashConvProj,
+        TensorRole::DflashSelHidden,
+        TensorRole::DflashSelBefore,
+        TensorRole::DflashSelAfter,
     ];
 
     pub fn from_u16(v: u16) -> Option<TensorRole> {
@@ -171,12 +210,17 @@ pub enum TensorFormat {
     /// A SwiGLU expert's E4M3 codes as released, with an FP32 scale per block of 128 × 128
     /// ([`crate::layouts::fp8_expert_decode`]).
     Fp8B128 = 23,
+    /// 4-bit codes as released, with an FP16 scale and a fractional FP16 offset per row and 256 columns:
+    /// tiles of 16 rows for a matrix, of one row for a table ([`crate::layouts::packed_int4`]).
+    PackedInt4G256 = 24,
 }
 
 impl TensorFormat {
     pub fn from_u16(v: u16) -> Option<TensorFormat> {
         use TensorFormat::*;
-        [RawBf16, RawF32, RawU32, RawE4M3, Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Q2G64Codes, Q2G64Params, Mxfp4S2, Fp8B128].into_iter().find(|f| *f as u16 == v)
+        [RawBf16, RawF32, RawU32, RawE4M3, Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Q2G64Codes, Q2G64Params, Mxfp4S2, Fp8B128, PackedInt4G256]
+            .into_iter()
+            .find(|f| *f as u16 == v)
     }
 
     pub fn name(self) -> &'static str {
@@ -194,11 +238,12 @@ impl TensorFormat {
             Q2G64Params => "Q2G64_PARAMS",
             Mxfp4S2 => "MXFP4_S2",
             Fp8B128 => "FP8B128",
+            PackedInt4G256 => "PACKED_INT4G256",
         }
     }
 
     pub fn is_tiled(self) -> bool {
-        matches!(self, TensorFormat::Int4G32T16 | TensorFormat::Mxfp8T16)
+        matches!(self, TensorFormat::Int4G32T16 | TensorFormat::Mxfp8T16 | TensorFormat::PackedInt4G256)
     }
 
     pub fn is_expert(self) -> bool {
@@ -334,5 +379,8 @@ mod tests {
         assert_eq!((TensorRole::from_u16(0x00A0), TensorRole::from_u16(0x00AE)), (Some(TensorRole::ResidMixerMixIn), Some(TensorRole::DraftNorms)));
         assert_eq!((TensorFormat::from_u16(4), TensorFormat::from_u16(23)), (Some(TensorFormat::RawE4M3), Some(TensorFormat::Fp8B128)));
         assert!(TensorFormat::Fp8B128.is_expert() && !TensorFormat::RawE4M3.is_expert() && !TensorFormat::RawE4M3.is_tiled());
+        assert_eq!((TensorRole::from_u16(0x00C0), TensorRole::from_u16(0x00CD)), (Some(TensorRole::DflashTapProj), Some(TensorRole::DflashSelAfter)));
+        assert_eq!(TensorFormat::from_u16(24), Some(TensorFormat::PackedInt4G256));
+        assert!(TensorFormat::PackedInt4G256.is_tiled() && !TensorFormat::PackedInt4G256.is_expert());
     }
 }

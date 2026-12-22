@@ -2,8 +2,9 @@
 //! [`Backend::launch_v3`] (docs/ADRs/ADR-014-muse-qwen4.md §5).
 //!
 //! An operation is a family that exists with arguments it does not have yet (K01, K03, K13, K15,
-//! K16), or belongs to one of two new families: **K17**, the linear recurrence of Gated DeltaNet, and
-//! **K18**, gated attention over the groups an index picks and the other operations of Qwen4's block.
+//! K16), or belongs to one of three new families: **K17**, the linear recurrence of Gated DeltaNet,
+//! **K18**, gated attention over the groups an index picks and the other operations of Qwen4's block,
+//! and **K19**, those of a drafter that proposes a block of tokens at once.
 //! The 14 families of the C ABI and the dense families are untouched. A backend answers for each
 //! operation by itself ([`Backend::supports_v3`]): a device can gain them one at a time, and an engine
 //! says which ones it lacks when it opens (`ModelArch::needs_v3`).
@@ -12,11 +13,17 @@
 //!
 //! Addresses, NULL and `reserved` fields are as in [`crate::backend`]; the structs are not in the C
 //! header. "Factors" are the weights of a norm, `RAW_F32` as the release stores them.
+//!
+//! Muse-Glimmer's INT4 release and its drafter have their operations in [`muse`].
 use std::fmt;
 
-use crate::backend::{Backend, Dev, SpkWeight};
+use crate::backend::{Backend, Dev, SpkResidNormArgs, SpkWeight};
 use crate::error::BackendError;
 use crate::weights::TensorFormat;
+
+pub mod muse;
+
+pub use muse::*;
 
 /// The format of a launch's rows, and of what it keeps of them in the slot (`elem`).
 ///
@@ -108,7 +115,7 @@ pub const SPK_V3_EPI_GATE: u32 = 4;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpkLinearV3Args {
-    /// `RAW_BF16` or `INT4G32_T16`, `[n, k]`.
+    /// `RAW_BF16` or `INT4G32_T16`, `[n, k]`; with [`V3Op::LinearPacked`] `PACKED_INT4G256`, too.
     pub w: SpkWeight,
     /// The first `k` elements of each row are read.
     pub x: Dev,
@@ -129,8 +136,8 @@ pub struct SpkLinearV3Args {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpkHeadV3Args {
-    /// `RAW_BF16` or `INT4G32_T16`, `[vocab, d]`. `dev == 0`: `logits` holds the products already,
-    /// from K13, and only the softcap is left to do.
+    /// `RAW_BF16` or `INT4G32_T16`, `[vocab, d]`; with [`V3Op::HeadPacked`] `PACKED_INT4G256`, too.
+    /// `dev == 0`: `logits` holds the products already, from K13, and only the softcap is left to do.
     pub head: SpkWeight,
     /// `[rows, d]`.
     pub x: Dev,
@@ -494,10 +501,26 @@ pub enum V3Op {
     NgramRows,
     NgramGather,
     NgramMix,
+    EmbedPacked,
+    CenteredNorm,
+    /// K03 and K04 on a `PACKED_INT4G256` matrix: with the epilogues of the C ABI in `launch`, and with
+    /// those of [`SpkLinearV3Args`] that the backend has.
+    LinearPacked,
+    /// K13's full head on one.
+    HeadPacked,
+    AttendBlock,
+    CopyRows,
+    GroupedConv,
+    SelectDrafts,
+    /// `QkvAppend`, `AttendWindow` and `AttendBlock` where a slot keeps K and V in a ring ([`SpkInRing`]).
+    QkvInRing,
+    WindowInRing,
+    BlockInRing,
+    KeepRing,
 }
 
 impl V3Op {
-    pub const ALL: [V3Op; 20] = [
+    pub const ALL: [V3Op; 32] = [
         V3Op::EmbedStreams,
         V3Op::Linear,
         V3Op::LinearMixIn,
@@ -518,6 +541,18 @@ impl V3Op {
         V3Op::NgramRows,
         V3Op::NgramGather,
         V3Op::NgramMix,
+        V3Op::EmbedPacked,
+        V3Op::CenteredNorm,
+        V3Op::LinearPacked,
+        V3Op::HeadPacked,
+        V3Op::AttendBlock,
+        V3Op::CopyRows,
+        V3Op::GroupedConv,
+        V3Op::SelectDrafts,
+        V3Op::QkvInRing,
+        V3Op::WindowInRing,
+        V3Op::BlockInRing,
+        V3Op::KeepRing,
     ];
 
     const fn entry(self) -> (&'static str, &'static str) {
@@ -542,6 +577,18 @@ impl V3Op {
             V3Op::NgramRows => ("K18", "ngram_rows"),
             V3Op::NgramGather => ("K18", "ngram_gather"),
             V3Op::NgramMix => ("K18", "ngram_mix"),
+            V3Op::EmbedPacked => ("K01", "embed_packed"),
+            V3Op::CenteredNorm => ("K02", "centered_norm"),
+            V3Op::LinearPacked => ("K03", "linear_packed"),
+            V3Op::HeadPacked => ("K13", "head_packed"),
+            V3Op::AttendBlock => ("K16", "attend_block"),
+            V3Op::CopyRows => ("K19", "copy_rows"),
+            V3Op::GroupedConv => ("K19", "grouped_conv"),
+            V3Op::SelectDrafts => ("K19", "select_drafts"),
+            V3Op::QkvInRing => ("K15", "qkv_in_ring"),
+            V3Op::WindowInRing => ("K16", "window_in_ring"),
+            V3Op::BlockInRing => ("K16", "block_in_ring"),
+            V3Op::KeepRing => ("K19", "keep_ring"),
         }
     }
 
@@ -578,6 +625,20 @@ pub enum V3Call<'a> {
     NgramRows(&'a SpkNgramRowsArgs),
     NgramGather(&'a SpkNgramGatherArgs),
     NgramMix(&'a SpkNgramMixArgs),
+    EmbedPacked(&'a SpkEmbedPackedArgs),
+    /// K02 with a weight that a release keeps around zero: the factors are `1 + weight_a`, a sum in FP32
+    /// that is not rounded again. `ops` is `SPK_RN_PLAIN`, or `SPK_RN_READ_A` with `SPK_RN_WRITE` or without.
+    CenteredNorm(&'a SpkResidNormArgs),
+    AttendBlock(&'a SpkAttendBlockArgs),
+    CopyRows(&'a SpkCopyRowsArgs),
+    GroupedConv(&'a SpkGroupedConvArgs),
+    SelectDrafts(&'a SpkSelectDraftsArgs),
+    QkvInRing(&'a SpkInRing<SpkQkvArgs>),
+    AttendInRing(&'a SpkInRing<SpkAttendV3Args>),
+    BlockInRing(&'a SpkInRing<SpkAttendBlockArgs>),
+    /// K19 `keep_ring`: the ring of a slot that has one entry, as it is after the rows of a pass, into the
+    /// record of every checkpoint that the pass was asked for ([`SpkRowsAt::checkpoint_out`]).
+    KeepRing(&'a SpkRowsAt),
 }
 
 impl V3Call<'_> {
@@ -606,6 +667,16 @@ impl V3Call<'_> {
             V3Call::NgramRows(_) => V3Op::NgramRows,
             V3Call::NgramGather(_) => V3Op::NgramGather,
             V3Call::NgramMix(_) => V3Op::NgramMix,
+            V3Call::EmbedPacked(_) => V3Op::EmbedPacked,
+            V3Call::CenteredNorm(_) => V3Op::CenteredNorm,
+            V3Call::AttendBlock(_) => V3Op::AttendBlock,
+            V3Call::CopyRows(_) => V3Op::CopyRows,
+            V3Call::GroupedConv(_) => V3Op::GroupedConv,
+            V3Call::SelectDrafts(_) => V3Op::SelectDrafts,
+            V3Call::QkvInRing(_) => V3Op::QkvInRing,
+            V3Call::AttendInRing(_) => V3Op::WindowInRing,
+            V3Call::BlockInRing(_) => V3Op::BlockInRing,
+            V3Call::KeepRing(_) => V3Op::KeepRing,
         }
     }
 }
@@ -627,6 +698,16 @@ pub enum OwnedV3 {
     NgramRows(Box<SpkNgramRowsArgs>),
     NgramGather(SpkNgramGatherArgs),
     NgramMix(SpkNgramMixArgs),
+    EmbedPacked(SpkEmbedPackedArgs),
+    CenteredNorm(SpkResidNormArgs),
+    AttendBlock(SpkAttendBlockArgs),
+    CopyRows(SpkCopyRowsArgs),
+    GroupedConv(SpkGroupedConvArgs),
+    SelectDrafts(SpkSelectDraftsArgs),
+    QkvInRing(SpkInRing<SpkQkvArgs>),
+    AttendInRing(SpkInRing<SpkAttendV3Args>),
+    BlockInRing(SpkInRing<SpkAttendBlockArgs>),
+    KeepRing(SpkRowsAt),
 }
 
 impl From<&V3Call<'_>> for OwnedV3 {
@@ -645,6 +726,16 @@ impl From<&V3Call<'_>> for OwnedV3 {
             V3Call::NgramRows(a) => OwnedV3::NgramRows(Box::new(*a)),
             V3Call::NgramGather(a) => OwnedV3::NgramGather(*a),
             V3Call::NgramMix(a) => OwnedV3::NgramMix(*a),
+            V3Call::EmbedPacked(a) => OwnedV3::EmbedPacked(*a),
+            V3Call::CenteredNorm(a) => OwnedV3::CenteredNorm(*a),
+            V3Call::AttendBlock(a) => OwnedV3::AttendBlock(*a),
+            V3Call::CopyRows(a) => OwnedV3::CopyRows(*a),
+            V3Call::GroupedConv(a) => OwnedV3::GroupedConv(*a),
+            V3Call::SelectDrafts(a) => OwnedV3::SelectDrafts(*a),
+            V3Call::QkvInRing(a) => OwnedV3::QkvInRing(*a),
+            V3Call::AttendInRing(a) => OwnedV3::AttendInRing(*a),
+            V3Call::BlockInRing(a) => OwnedV3::BlockInRing(*a),
+            V3Call::KeepRing(a) => OwnedV3::KeepRing(*a),
         }
     }
 }
@@ -665,6 +756,16 @@ impl OwnedV3 {
             OwnedV3::NgramRows(a) => V3Call::NgramRows(a),
             OwnedV3::NgramGather(a) => V3Call::NgramGather(a),
             OwnedV3::NgramMix(a) => V3Call::NgramMix(a),
+            OwnedV3::EmbedPacked(a) => V3Call::EmbedPacked(a),
+            OwnedV3::CenteredNorm(a) => V3Call::CenteredNorm(a),
+            OwnedV3::AttendBlock(a) => V3Call::AttendBlock(a),
+            OwnedV3::CopyRows(a) => V3Call::CopyRows(a),
+            OwnedV3::GroupedConv(a) => V3Call::GroupedConv(a),
+            OwnedV3::SelectDrafts(a) => V3Call::SelectDrafts(a),
+            OwnedV3::QkvInRing(a) => V3Call::QkvInRing(a),
+            OwnedV3::AttendInRing(a) => V3Call::AttendInRing(a),
+            OwnedV3::BlockInRing(a) => V3Call::BlockInRing(a),
+            OwnedV3::KeepRing(a) => V3Call::KeepRing(a),
         }
     }
 }
@@ -694,6 +795,7 @@ mod tests {
         let of = |family: &str| V3Op::ALL.iter().filter(|o| o.family() == family).map(|o| o.name()).collect::<Vec<_>>();
         assert_eq!(of("K17"), ["gated_delta"]);
         assert_eq!(of("K18"), ["attend_groups", "group_index", "stream_mix", "route", "experts", "ngram_rows", "ngram_gather", "ngram_mix"]);
+        assert_eq!(of("K19"), ["copy_rows", "grouped_conv", "select_drafts", "keep_ring"]);
         assert_eq!(V3Op::QkNorm.to_string(), "qk_norm (K15)");
     }
 

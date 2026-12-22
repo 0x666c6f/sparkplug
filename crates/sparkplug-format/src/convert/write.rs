@@ -12,12 +12,13 @@ use sparkplug_core::{ArchId, RecipeId};
 use super::dense;
 use super::inventory::{Planned, SecKey, Src};
 use super::plan::Plan;
+use super::safetensors::Checkpoint;
 use super::staged;
-use super::verify::{verify, VerifyReport, VerifySources};
-use super::{muse, prepare, qwen4, ConvertOptions, Inputs};
+use super::verify::{verify_with_drafter, VerifyReport, VerifySources};
+use super::{muse, muse_packed, prepare, qwen4, ConvertOptions, Inputs};
 use crate::checksum::{blake3, crc32c, crc32c_append, hex};
 use crate::formats::int4::{self, Int4Matrix};
-use crate::formats::{fp8, mxfp4, mxfp8, q2, raw};
+use crate::formats::{fp8, mxfp4, mxfp8, packed_int4, q2, raw};
 use crate::header::*;
 use crate::tables::{encode_tensor, SectionEntry, SectionKind, SECTION_HOT, SECTION_OPTIONAL};
 use crate::FormatError;
@@ -109,6 +110,20 @@ fn put_all<B: AsRef<[u8]>>(file: &File, path: &Path, t: &Planned, pieces: impl I
     Ok(crc)
 }
 
+/// Rows of a release's codes that are converted at a time: at most 17 MB of a drafter's widest matrix.
+const PACKED_ROWS: usize = 1024;
+
+/// The rows of the modules `parts`, as `pack` lays them out.
+fn packed_pieces<'a>(
+    ck: &'a Checkpoint,
+    parts: &'a [String],
+    n: usize,
+    pack: impl Fn(&packed_int4::Rows) -> Vec<u8> + 'a,
+) -> impl Iterator<Item = Result<Vec<u8>, FormatError>> + 'a {
+    let rows = move |first: usize| muse_packed::read(ck, parts, first as u64, PACKED_ROWS.min(n - first) as u64);
+    (0..n).step_by(PACKED_ROWS).map(move |first| rows(first).map(|m| pack(&m)))
+}
+
 fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File, path: &Path) -> Result<Written, FormatError> {
     let exact = |crc| Ok(Written { crc, lossless: true, max_abs_err: 0.0 });
     let (n, k) = (t.shape[0] as usize, t.shape.get(1).copied().unwrap_or(0) as usize);
@@ -118,7 +133,16 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
         measured(t, put(file, path, t, &int4::pack(&m))?, err == 0.0, err)
     };
     match &t.src {
-        Src::Raw(parts) => exact(put_all(file, path, t, parts.iter().map(|p| inp.ckpt.read_finite(p)))?),
+        Src::Raw(parts) => exact(put_all(file, path, t, parts.iter().map(|p| inp.source_of(t).read_finite(p)))?),
+        Src::Packed(parts) => exact(put_all(file, path, t, packed_pieces(inp.source_of(t), parts, n, packed_int4::pack_tiles))?),
+        Src::PackedRows { part, eps } => {
+            let table = std::slice::from_ref(part);
+            exact(put_all(file, path, t, packed_pieces(inp.source_of(t), table, n, |m| packed_int4::pack_rows(m, *eps)))?)
+        }
+        Src::Widened(parts) => {
+            let values = parts.iter().map(|p| inp.source_of(t).read_f32(p)).collect::<Result<Vec<_>, _>>()?;
+            exact(put(file, path, t, &raw::f32_bytes(&values.concat()))?)
+        }
         Src::Int4(parts) => {
             let w = read_stack_f32(inp, parts)?;
             match hd {
@@ -240,12 +264,19 @@ fn hash_file(path: &Path) -> Result<(u64, String), FormatError> {
 }
 
 fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written]) -> Result<Vec<u8>, FormatError> {
-    let mut shards = Vec::new();
-    for s in &inp.ckpt.shards {
-        let (bytes, b3) = hash_file(&s.path)?;
-        shards.push(serde_json::json!({"name": s.path.file_name().map(|n| n.to_string_lossy().into_owned()), "bytes": bytes, "blake3": b3}));
+    let named = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    let checkpoint = |dir: &Path, ck: &Checkpoint| -> Result<serde_json::Value, FormatError> {
+        let mut shards = Vec::new();
+        for s in &ck.shards {
+            let (bytes, b3) = hash_file(&s.path)?;
+            shards.push(serde_json::json!({"name": named(&s.path), "bytes": bytes, "blake3": b3}));
+        }
+        Ok(serde_json::json!({"dir_name": named(dir), "shards": shards}))
+    };
+    let mut sources = serde_json::json!({"checkpoint": checkpoint(&opts.checkpoint, &inp.ckpt)?});
+    if let (Some(ck), Some(dir)) = (&inp.drafter, &opts.drafter) {
+        sources["drafter"] = checkpoint(dir, ck)?;
     }
-    let mut sources = serde_json::json!({"checkpoint": {"dir_name": opts.checkpoint.file_name().map(|n| n.to_string_lossy().into_owned()), "shards": shards}});
     if let (Some(w), Some(p)) = (&inp.w25, &opts.w25) {
         let (bytes, b3) = hash_file(p)?;
         sources["w25"] = serde_json::json!({"magic": "CHW25V01", "bytes": bytes, "blake3": b3, "wht64_sign_mask": format!("{:#018x}", w.header.sign_mask)});
@@ -257,13 +288,17 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
     if let Some(dd) = &plan.dims.dense {
         notes.push(match dd.layout {
             dense::SourceLayout::Consolidated => "q and k rows of each head permuted from interleaved RoPE pairs to rotate-half".into(),
-            dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer => "rotate-half RoPE rows as in the source".into(),
+            dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer | dense::SourceLayout::MusePacked => "rotate-half RoPE rows as in the source".into(),
         });
         let gain = dd.rope_rows().gain;
         if gain != 1.0 {
             notes.push(format!("q and k rows multiplied by YaRN's attention factor {gain}"));
         }
-        if dd.block.is_some() {
+        if plan.recipe == RecipeId::PACKED_INT4 {
+            notes.push("every matrix in the 4-bit codes, scales and offsets of the source, in the order kernels read them: nothing was quantized".into());
+            notes.push("the weights of the norms as in the source: those of the layers are around zero, and the model adds one".into());
+            notes.push(format!("the reciprocal RMS (epsilon {}) of each embedding row after its codes: the model multiplies the row by it", dd.norm_eps));
+        } else if dd.block.is_some() {
             notes.push("norm weights stored as 1 + w; the source has w".into());
             notes.push(format!("embedding rows divided by their RMS (epsilon {}), as the model does after looking one up", dd.norm_eps));
         }
@@ -290,7 +325,7 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
         .collect();
     // What the converter did to a weight, where the recipe has it do something.
     let quantization = match plan.recipe {
-        RecipeId::FP8 => serde_json::json!({}),
+        RecipeId::FP8 | RecipeId::PACKED_INT4 => serde_json::json!({}),
         _ => serde_json::json!({
             "int4": {"group": 32, "asymmetric": true, "mse_clip": true, "shrinks": int4::SHRINKS},
             "mxfp8": {"group": 32, "scale": "ue8m0"}
@@ -334,6 +369,7 @@ pub struct Staged {
     file: staged::Staged,
     force: bool,
     sources: VerifySources,
+    drafter: Option<PathBuf>,
     report: ConvertReport,
 }
 
@@ -345,7 +381,7 @@ impl Staged {
 
     /// Verifies the artifact against its sources (§8.2 step 5).
     pub fn verify(&mut self) -> Result<(), FormatError> {
-        self.report.verify = Some(verify(self.file.path(), Some(&self.sources))?);
+        self.report.verify = Some(verify_with_drafter(self.file.path(), Some(&self.sources), self.drafter.as_deref())?);
         Ok(())
     }
 
@@ -433,7 +469,7 @@ pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
         verify: None,
     };
     let sources = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
-    Ok(Staged { file: staged, force: opts.force, sources, report })
+    Ok(Staged { file: staged, force: opts.force, sources, drafter: opts.drafter.clone(), report })
 }
 
 /// [`ConvertOptions::damage_before_verify`]: the first payload byte, flipped.

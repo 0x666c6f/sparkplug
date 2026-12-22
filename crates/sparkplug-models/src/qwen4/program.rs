@@ -87,8 +87,8 @@ impl Qwen4Arch {
         // is let through, as `RopeParams::check_table` does.
         if let Ok(t) = store.tensor(R::RopeInvFreq, None) {
             let (a, stored) = (&config.attention, f32_slice(t.host));
-            let turning = Rotation::new(a.rope_theta, a.rotary_dim);
-            let mut want = turning.frequencies().iter().copied().chain(std::iter::repeat(0.0)).take(a.head_dim / 2);
+            let turning = Rotation::new(a.rope_theta, a.rotary_dim).of_heads(a.head_dim);
+            let mut want = turning.frequencies().iter();
             let same = |s: &f32| want.next().is_some_and(|w| s.to_bits().abs_diff(w.to_bits()) <= 1);
             if !stored.iter().all(same) {
                 return Err(ArchError::BadShape("ROPE_INV_FREQ is not the table of the artifact's own parameters; convert the checkpoint again".into()));

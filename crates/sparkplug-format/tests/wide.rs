@@ -13,6 +13,7 @@ use sparkplug_format::{verify, FormatError};
 
 const HYBRID: [RecipeId; 2] = [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4];
 const QWEN4: [RecipeId; 2] = [RecipeId::FP8, RecipeId::INT4_FP8];
+const MUSE: [RecipeId; 2] = [RecipeId::PACKED_INT4, RecipeId::INT4];
 
 /// NemoChonk-Nano's parameters: those of the released file that the converter or the program reads.
 fn nemochonk() -> Value {
@@ -32,6 +33,17 @@ fn qwen4_35b() -> Value {
     let all: Value = serde_json::from_str(include_str!("data/qwen4_35b_a3b.json")).unwrap();
     let file = |name: &str| serde_json::to_vec(&all["Qwen/Qwen4-35B-A3B-FP8"][name]).unwrap();
     qwen4::Config::read(&file("config"), Some(&file("generation_config"))).unwrap().to_canonical()
+}
+
+/// [`muse_30b`] with its drafter's.
+fn muse_30b_with_drafter() -> Value {
+    let mut params = muse_30b();
+    params["drafter"] = json!({
+        "kind": "dflash2", "n_layers": 5, "n_heads": 32, "n_kv_heads": 8, "head_dim": 128, "hidden_dim": 19968, "norm_eps": 1e-5,
+        "layer_windows": [2048, 2048, 2048, 2048, 2048], "target_layers": [1, 13, 25, 37, 49], "mask_token_id": 201818, "block_size": 16,
+        "conv_taps": 2, "conv_groups": 416, "selector": {"rank": 256, "top_k": 16},
+    });
+    params
 }
 
 /// Muse-Glimmer-1.5-30B's, from what its released configuration sets otherwise than the reference
@@ -79,6 +91,8 @@ fn the_parameters_are_the_released_ones_but_for_what_is_cut() {
     assert_eq!(differing(&qwen4_35b(), &wide::qwen4()), cut);
     let cut = ["block.layer_rotary", "block.layer_windows", "bos_token_id", "eos_token_ids", "n_layers", "vocab_size"];
     assert_eq!(differing(&muse_30b(), &wide::muse()), cut);
+    let cut = ["layer_windows", "mask_token_id", "n_layers", "target_layers"];
+    assert_eq!(differing(&muse_30b_with_drafter()["drafter"], &wide::muse_with_drafter()["drafter"]), cut);
 }
 
 /// Where the checkpoint is (`SPARKPLUG_NEMOCHONK_DIR`), its own file says so.
@@ -99,7 +113,20 @@ fn nemochonks_parameters_are_the_checkpoints_if_present() {
 /// record. Of the roles that have a row per token, per expert or per n-gram, without their number.
 fn seen(params: &Value, recipe: RecipeId) -> BTreeSet<String> {
     use TensorRole::*;
-    let cut = [EmbedTok, HeadInt4, HeadQ2Codes, HeadQ2Params, MtpDraftHead, MtpShortlistIds, MoeGate, MoeRouterBias, MoeExperts, NgramTable];
+    let cut = [
+        EmbedTok,
+        HeadInt4,
+        HeadQ2Codes,
+        HeadQ2Params,
+        MtpDraftHead,
+        MtpShortlistIds,
+        MoeGate,
+        MoeRouterBias,
+        MoeExperts,
+        NgramTable,
+        DflashSelBefore,
+        DflashSelAfter,
+    ];
     let of = |t: &Planned| {
         let shape = if cut.contains(&t.role) { &t.shape[1..] } else { &t.shape[..] };
         let stride = if shape.is_empty() { 0 } else { t.stride };
@@ -121,7 +148,13 @@ fn a_tile_and_a_record_are_the_released_models() {
     for recipe in QWEN4 {
         assert_eq!(seen(&wide::qwen4(), recipe), seen(&qwen4_35b(), recipe), "{}", recipe.name());
     }
-    assert_eq!(seen(&wide::muse(), RecipeId::INT4), seen(&muse_30b(), RecipeId::INT4));
+    for recipe in MUSE {
+        assert_eq!(seen(&wide::muse(), recipe), seen(&muse_30b(), recipe), "{}", recipe.name());
+    }
+    // Of the drafter, the matrix that takes the outputs of five layers takes that of one.
+    let (model, ours) = (seen(&muse_30b_with_drafter(), RecipeId::PACKED_INT4), seen(&wide::muse_with_drafter(), RecipeId::PACKED_INT4));
+    let other = |a: &BTreeSet<String>, b: &BTreeSet<String>| a.difference(b).map(|s| s.split(' ').next().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((other(&model, &ours), other(&ours, &model)), (vec!["DflashTapProj".into()], vec!["DflashTapProj".to_string()]));
 }
 
 /// The conditions under which the device takes its production kernels (`k03_linear.cu`,
@@ -188,6 +221,19 @@ fn muses_verifies_and_a_nan_in_its_last_tile_is_found() {
     b[at..at + 2].fill(0xFF);
     let m = verified(&p.seal().unwrap()).unwrap_err().to_string();
     assert!(m.contains("blk.1.mlp.w1") && m.contains(&format!("byte {at}")), "{m}");
+}
+
+/// The same model from its INT4 release, with the drafter: 0.7 GB.
+#[test]
+fn muses_release_verifies_and_an_offset_that_is_infinite_is_found() {
+    let bytes = verifies(&wide::muse_with_drafter(), RecipeId::PACKED_INT4);
+    let mut p = Parts::of(&bytes).unwrap();
+    drop(bytes);
+    let (t, b) = p.tensor("dflash.0.mlp.w2");
+    let at = b.len() - t.stride_bytes as usize + t.sub_offsets[2] as usize;
+    b[at..at + 2].copy_from_slice(&0x7C00u16.to_le_bytes());
+    let m = verified(&p.seal().unwrap()).unwrap_err().to_string();
+    assert!(m.contains("dflash.0.mlp.w2") && m.contains(&format!("byte {at}")), "{m}");
 }
 
 #[test]

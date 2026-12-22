@@ -79,17 +79,17 @@ logits = 20 · tanh(0.19612 · W_head · (rms(h, ε) · w_final) / 20)      afte
 
 | Part | Folded into the artifact by the converter | Left to the program |
 |---|---|---|
-| Embedding norm | each row of `EMBED_TOK` over its RMS | nothing |
-| Norm weights | stored as `1 + w`, two rows per sublayer: before it, after it | K02, twice per sublayer |
+| Embedding norm | behind each row of `EMBED_TOK`, one over its RMS | K01 `embed_packed` multiplies by it |
+| Norm weights | two rows per sublayer: before it, after it; `w` as released | K02 `centered_norm`, twice per sublayer: it adds the one in FP32 |
 | Attention gate | the last rows of `ATTN_QKV` | `a ⊙ σ(g)`: K03 `linear_gate` |
 | Layers without positions | row 1 of `ROPE_INV_FREQ` is zeros, and a rotation by zero is none | which row a layer takes |
 | QK-norm, query scale | — | `qk_norm`, before K15 |
 | Sliding window | — | `attend_window` in the sliding layers; K16 runs the global ones |
 | Output multiplier, softcap | — | `softcap`, after K13 |
 
-The four operations with a name are §5.1's. [WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.5 and §5.1 are the exact
-layout. The vision tower (809 tensors) is left out by name, and any other tensor the converter does not read is an
-error.
+Four of the operations with a name are §5.1's. `embed_packed` and `centered_norm` read what the INT4 release has
+([MUSE_W7.md](../MUSE_W7.md) §3.6, §3.7). [WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.5 and §5.1 are the exact layout. The
+vision tower (1,309 tensors) is left out by name, and any other tensor the converter does not read is an error.
 
 ### 2.2 How it was checked
 
@@ -108,19 +108,24 @@ chat format, its end of turn `[TEST]`.
 | | |
 |---|---:|
 | Text parameters | 27,854,780,928 |
-| Artifact, recipe `int4`: 370 tensors `[TEST]` | 18,437,965,824 B |
-| Read per step `[TEST]` | 15,328,042,496 B |
-| … at 233 GB/s | 15.2 steps/s `[ROOFLINE]` |
+| Artifact, recipe `packed-int4`: 368 tensors `[TEST]` | 14,369,536,000 B |
+| Read per step `[TEST]` | 13,671,257,600 B |
+| … at 233 GB/s | 17.0 steps/s `[ROOFLINE]` |
 | KV rows | 53,248 B per token |
 
-**One token per step is about 15 tokens per second at best.** The dense profile's windows are what makes this
+The recipe is the INT4 release with its codes unchanged. sparkplug's own `int4`, made of the BF16 release, read 15,328,042,496 B
+per step; it re-rounded weights that were trained for other codes, and is retired for this model ([MUSE_W7.md](../MUSE_W7.md)
+§1). That document also has Meta's drafter, the ring of §2.3 and what a kernel has to do for each.
+
+**One token per step is about 17 tokens per second at best.** The dense profile's windows are what makes this
 model usable: a pass over 8 rows reads the weights once, like a pass over one, and 16 are planned
 ([ADR-011](ADR-011-dual-runtime-profiles-moe-dense.md)).
 
 **Three quarters of the KV rows die young.** 39 of the 52 layers never look back more than 2,048 positions, and
-the arena keeps all their rows. A context of 131,072 tokens costs 6.98 GB per slot; with a ring of 2,048
-rows for the sliding layers it would cost 1.83 GB. At the model's limit of 1,048,576 tokens it is 55.8 GB
-against 14.0 GB.
+the arena keeps all their rows. A context of 131,072 tokens costs 6.98 GB per slot; with a ring for the sliding
+layers it costs 1.87 GB (`DenseArch::with_kv_ring`, [MUSE_W7.md](../MUSE_W7.md) §6): 2,048 rows and as many more as a pass
+has. At the model's limit of 1,048,576 tokens it is 55.8 GB against 14.1 GB. A prefix then resumes only where a copy
+of the ring was kept.
 
 **The Q2 screen stays off** `[TEST]`. Its margin is a distance between raw logits, and the program caps them
 before anyone compares. K13 with the softcap built in (§5.1) can screen first and cap last, which saves
@@ -415,8 +420,9 @@ of them (§5.4). What is owed is each of them on the device.
 | `linear_gate` | K03/K04: the epilogue `y = add ⊙ σ(W·x)` | |
 | `softcap` | K13: `cap · tanh(z · multiplier / cap)` on the logits it writes, after the screen and the rescore | two floats; a logit that is not finite must stay so `[TEST]` |
 
-K03's `SWIGLU_BF16` epilogue and K15/K16 themselves are still ADR-011's debt on the device. After these, a KV
-ring for the sliding layers (§2.3) is the change that matters most.
+K03's `SWIGLU_BF16` epilogue and K15/K16 themselves are still ADR-011's debt on the device. The codes of the INT4
+release are a format of K03, K04 and K13 and an operation of K01, and its norms one of K02; the drafter needs K19 and
+two more launches of K15 and K16; the ring needs three. [MUSE_W7.md](../MUSE_W7.md) §3, §5 and §6.3 specify them.
 
 ### 5.2 For Qwen4
 
@@ -480,7 +486,7 @@ artifact, undoes them and has the checkpoint's order back `[TEST]`.
 | Gate | Where | Passes when | Status |
 |---|---|---|---|
 | G-MG1 | CPU | transformers = oracle = engine on the fixture, and no part of the block can be missing | **passed** |
-| G-MG2 | CPU | the released checkpoint converts and `--verify` holds it to its source; 18,437,965,824 B of tensors | open: needs the weights. The tokenizer is read and compared `[TEST]` |
+| G-MG2 | CPU | the released INT4 checkpoint converts and `--verify` holds it to its source; 14,369,536,000 B of tensors, and 1,750,402,048 B of its drafter | open: needs the weights. The tokenizer is read and compared `[TEST]` |
 | G-MG3 | GPU | the four operations as kernels, against `reference::v3` on the fixture and at the released widths | open |
 | G-MG4 | GPU | on the released model, a pass of 8 rows takes at most 10% longer than a pass of one (16 rows: ADR-012's G-W16) | open |
 | G-QW1 | CPU | both released inventories, the hash constants, and transformers' logits, groups and rows on the fixture | **passed** |
@@ -497,7 +503,8 @@ artifact, undoes them and has the checkpoint's order back `[TEST]`.
    model lacks is a chat format other than Mistral's ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.4).
 2. **K03's epilogues** (GPU), behind the seam of §5.4: SwiGLU for every dense model and for Qwen4's shared expert, the
    gate for Muse, the two of a mix for Qwen4.
-3. **K15, K16 and K13 for Muse** (GPU, G-MG3), then G-MG4. Muse is a dense program that already runs, so this is
+3. **K15, K16 and K13 for Muse, and K01, K03, K04 and K13 for the codes of its INT4 release** (GPU, G-MG3; the order is
+   in [MUSE_W7.md](../MUSE_W7.md) §8), then G-MG4. Muse is a dense program that already runs, so this is
    the shortest way to a second stock model.
 4. ~~Core ids, converter and program for Qwen4 (CPU, G-QW2).~~ **Done.**
 5. **Qwen4's kernels**, by the bytes they read per token in `fp8`: DeltaNet (2,023 MB), head (1,017), experts
@@ -585,9 +592,9 @@ intuition does not carry over.
 convolution alone, or its keys alone, the fixture's logits move by 5.3 and by 2.4 `[TEST]`. It costs capacity, and
 there is room for it.
 
-**8. Is Muse-Glimmer worth running at 15 steps per second?** One token at a time, hardly. With windows of
+**8. Is Muse-Glimmer worth running at 17 steps per second?** One token at a time, hardly. With windows of
 accepted lookup or drafter tokens a step returns several for the same bytes, and that is what the dense profile
-is for. A drafter that shares the target's embeddings needs the raw ones: the artifact stores them normalised.
+is for. Meta's drafter shares the target's embeddings, and the artifact has them as they are released.
 
 **9. The program runs on the reference backend. What does the device still lack?** The operations of §5.2. The
 program, the artifact and the slot's layout are there, and are the same for a device, with BF16 rows. Each operation has

@@ -76,6 +76,10 @@ impl RecipeId {
     /// Qwen4 MoE as released: the routed experts and the n-gram table in their FP8 codes, everything
     /// else in the release's BF16. Nothing is quantized by the converter (ADR-014 §4).
     pub const FP8: RecipeId = RecipeId(5);
+    /// Muse-Glimmer as released in INT4: every matrix and the embeddings in the 4-bit codes, the scales
+    /// and the fractional offsets of the release, norms in BF16. Nothing is quantized by the converter
+    /// (docs/MUSE_W7.md §2).
+    pub const PACKED_INT4: RecipeId = RecipeId(6);
 
     pub fn name(self) -> &'static str {
         match self {
@@ -84,6 +88,7 @@ impl RecipeId {
             RecipeId::INT4 => "int4",
             RecipeId::INT4_FP8 => "int4-fp8",
             RecipeId::FP8 => "fp8",
+            RecipeId::PACKED_INT4 => "packed-int4",
             _ => "unknown",
         }
     }
@@ -95,6 +100,7 @@ impl RecipeId {
             "int4" => Some(RecipeId::INT4),
             "int4-fp8" => Some(RecipeId::INT4_FP8),
             "fp8" => Some(RecipeId::FP8),
+            "packed-int4" => Some(RecipeId::PACKED_INT4),
             _ => None,
         }
     }

@@ -95,14 +95,15 @@ pub fn config_json(v: Variant) -> String {
 /// Width of the tiny vision tower.
 const VISION_D: usize = 8;
 
-type Tensors = Vec<(String, &'static str, Vec<u64>, Vec<u8>)>;
+/// Name, type, shape and bytes of the tensors of a checkpoint.
+pub(super) type Tensors = Vec<(String, &'static str, Vec<u64>, Vec<u8>)>;
 
-fn put(list: &mut Tensors, name: impl Into<String>, shape: &[usize], w: &[f32]) {
+pub(super) fn put(list: &mut Tensors, name: impl Into<String>, shape: &[usize], w: &[f32]) {
     assert_eq!(shape.iter().product::<usize>(), w.len());
     list.push((name.into(), "BF16", shape.iter().map(|&x| x as u64).collect(), bf16_bytes(w)));
 }
 
-fn normal(rng: &mut Rng, n: usize, mean: f32, std: f32) -> Vec<f32> {
+pub(super) fn normal(rng: &mut Rng, n: usize, mean: f32, std: f32) -> Vec<f32> {
     (0..n).map(|_| mean + std * rng.normal()).collect()
 }
 
@@ -140,8 +141,9 @@ fn text_tensors(rng: &mut Rng) -> Tensors {
     list
 }
 
-/// The vision tower of [`config_json`], every tensor the released checkpoint has.
-fn vision_tensors(rng: &mut Rng) -> Tensors {
+/// The vision tower of [`config_json`], every tensor the released checkpoint has. It projects to the `d_text`
+/// columns of the text model.
+pub(super) fn vision_tensors(rng: &mut Rng, d_text: usize) -> Tensors {
     let mut list = Tensors::new();
     let (d, mlp, out, proj) = (VISION_D, 16, 4 * VISION_D, 16);
     let mut random = |name: &str, shape: &[usize]| {
@@ -164,7 +166,7 @@ fn vision_tensors(rng: &mut Rng) -> Tensors {
     }
     random("model.vision_adapter.fc1.weight", &[proj, out]);
     random("model.vision_adapter.fc2.weight", &[proj, proj]);
-    random("model.vision_projection.weight", &[D, proj]);
+    random("model.vision_projection.weight", &[d_text, proj]);
     list
 }
 
@@ -174,11 +176,15 @@ pub const VISION_TENSORS: u64 = 25;
 /// Writes the checkpoint of `seed` under `dir` (`tiny-muse-<tag>/`), in two shards with their
 /// index, and returns its directory.
 pub fn write_checkpoint(dir: &Path, seed: u64, variant: Variant) -> Result<PathBuf, FormatError> {
-    let ck = dir.join(format!("tiny-muse-{}", variant.tag()));
-    std::fs::create_dir_all(&ck).map_err(|e| FormatError::io(ck.display(), e))?;
     let mut rng = Rng::new(seed ^ 0x6715_3E00);
     let mut list = text_tensors(&mut rng);
-    list.extend(vision_tensors(&mut rng));
+    list.extend(vision_tensors(&mut rng, D));
+    write_files(dir.join(format!("tiny-muse-{}", variant.tag())), &list, &config_json(variant))
+}
+
+/// Writes a checkpoint of `list` with the files that every one of the model's has.
+pub(super) fn write_files(ck: PathBuf, list: &Tensors, config: &str) -> Result<PathBuf, FormatError> {
+    std::fs::create_dir_all(&ck).map_err(|e| FormatError::io(ck.display(), e))?;
     let w = |name: &str, b: &[u8]| {
         let p = ck.join(name);
         std::fs::write(&p, b).map_err(|e| FormatError::io(p.display(), e))
@@ -192,7 +198,7 @@ pub fn write_checkpoint(dir: &Path, seed: u64, variant: Variant) -> Result<PathB
     }
     let total: usize = list.iter().map(|t| t.3.len()).sum();
     w("model.safetensors.index.json", json!({"metadata": {"total_size": total}, "weight_map": map}).to_string().as_bytes())?;
-    w("config.json", config_json(variant).as_bytes())?;
+    w("config.json", config.as_bytes())?;
     w("generation_config.json", json!({"bos_token_id": BOS, "eos_token_id": EOS, "do_sample": true, "top_p": 0.95}).to_string().as_bytes())?;
     w("tokenizer.json", TOKENIZER_JSON.as_bytes())?;
     Ok(ck)

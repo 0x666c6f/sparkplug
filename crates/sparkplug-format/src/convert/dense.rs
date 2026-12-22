@@ -21,6 +21,7 @@
 use serde_json::{json, Value};
 use sparkplug_core::ArchId;
 
+use super::dflash::{Drafter, Model};
 use super::keys::Keys;
 use super::muse::MuseBlock;
 use super::rope::Rope;
@@ -37,6 +38,9 @@ pub enum SourceLayout {
     Hf,
     /// Hugging Face's for Muse-Glimmer: rotate-half too, the text model one level down.
     MuseGlimmer,
+    /// The same names in its INT4 release, where a module has three tensors in the place of its
+    /// `.weight` ([`super::muse_packed`]).
+    MusePacked,
 }
 
 /// What the checkpoint calls the parts of one block. A list is stacked in its order.
@@ -75,8 +79,8 @@ impl SourceLayout {
                     w2: format!("{p}.feed_forward.w2.weight"),
                 }
             }
-            SourceLayout::Hf | SourceLayout::MuseGlimmer => {
-                let muse = self == SourceLayout::MuseGlimmer;
+            SourceLayout::Hf | SourceLayout::MuseGlimmer | SourceLayout::MusePacked => {
+                let muse = self != SourceLayout::Hf;
                 let p = if muse { format!("model.language_model.layers.{l}") } else { format!("model.layers.{l}") };
                 let (q, k, v, g) = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj");
                 BlockNames {
@@ -102,7 +106,7 @@ impl SourceLayout {
         match self {
             SourceLayout::Consolidated => GlobalNames { norm: "norm.weight", embed: "tok_embeddings.weight", head: "output.weight" },
             SourceLayout::Hf => GlobalNames { norm: "model.norm.weight", embed: "model.embed_tokens.weight", head: "lm_head.weight" },
-            SourceLayout::MuseGlimmer => {
+            SourceLayout::MuseGlimmer | SourceLayout::MusePacked => {
                 GlobalNames { norm: "model.language_model.norm.weight", embed: "model.language_model.embed_tokens.weight", head: "lm_head.weight" }
             }
         }
@@ -123,6 +127,8 @@ pub struct DenseDims {
     pub tied: bool,
     /// Muse-Glimmer's block; `None` is the Llama block.
     pub block: Option<MuseBlock>,
+    /// The drafter whose tensors the artifact has as well.
+    pub drafter: Option<Drafter>,
     /// The source's layout: tensor names, and whether q and k rows are permuted. Not part of the
     /// artifact; set from the checkpoint being read.
     pub layout: SourceLayout,
@@ -426,26 +432,29 @@ pub fn parse(v: &Value) -> Result<(ArchId, u64, u64, u64, DenseDims), FormatErro
     k.only(&[
         &["sparkplug_arch", "dim", "n_layers", "head_dim", "hidden_dim", "n_heads", "n_kv_heads", "norm_eps", "vocab_size"],
         &["rope_theta", "rope_scaling", "rope_layout", "max_position_embeddings", "tied_embeddings"],
-        &["block", "bos_token_id", "eos_token_ids"],
+        &["block", "bos_token_id", "eos_token_ids", "drafter"],
     ])?;
     let (dim, n_heads) = (k.need_int("dim")?, k.need_int("n_heads")?);
-    let layers = k.need_int("n_layers")?;
+    let (layers, vocab) = (k.need_int("n_layers")?, k.need_int("vocab_size")?);
     let block = k.object("block")?.map(|b| MuseBlock::from_canonical(&b, layers)).transpose()?;
+    let head_dim = k.int("head_dim")?.unwrap_or(dim / n_heads.max(1));
+    let drafter = k.object("drafter")?.map(|r| Drafter::from_canonical(&r, Model { d: dim, vocab, layers, head_dim })).transpose()?;
     let dd = DenseDims {
         layers,
         q_heads: n_heads,
         kv_heads: k.int("n_kv_heads")?.unwrap_or(n_heads),
-        head_dim: k.int("head_dim")?.unwrap_or(dim / n_heads.max(1)),
+        head_dim,
         norm_eps: k.num("norm_eps")?.unwrap_or(1e-5),
         rope: Rope::from_canonical(v)?,
         tied: k.flag("tied_embeddings")?.unwrap_or(false),
         layout: if block.is_some() { SourceLayout::MuseGlimmer } else { SourceLayout::Consolidated },
         block,
+        drafter,
     };
     if dd.layers == 0 || dd.kv_heads == 0 || dd.q_heads % dd.kv_heads != 0 || dd.head_dim % 2 != 0 || dd.layers > u16::MAX as u64 / 2 {
         return k.shape_error(format!("{} q heads over {} KV heads of {} in {} layers", dd.q_heads, dd.kv_heads, dd.head_dim, dd.layers));
     }
-    Ok((arch, dim, k.need_int("vocab_size")?, k.need_int("hidden_dim")?, dd))
+    Ok((arch, dim, vocab, k.need_int("hidden_dim")?, dd))
 }
 
 /// The source row of artifact row `row` of a consolidated checkpoint's stacked `[wq; wk; wv]`:

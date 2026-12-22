@@ -6,13 +6,13 @@
 //! [`NgramTable`] that the caller provides, and never pass through the weights. Which rows a token
 //! needs depends on token ids alone ([`NgramHash::rows`]): they are known when the token is, before
 //! its embedding is looked up, and for a whole prompt at once.
+use sparkplug_core::backend_v3::Elem;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::numerics::{sigmoid, silu};
 
 use super::config::NgramDims;
-use super::delta::tap_sum;
-use super::math::{dot, matvec, rms_norm};
+use super::math::{dot, held, matvec, rms_norm, tap_sum};
 use super::{Config, Loader};
 
 /// Where the rows of the n-gram table come from: a mapped artifact, a buffer, a file.
@@ -45,7 +45,7 @@ impl NgramTable for MemoryTable {
 /// The tokens before the current one that its n-grams reach, the last one first. Beyond the end of a
 /// text there is nothing but ends of text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NgramContext(Vec<TokenId>);
+pub struct NgramContext(pub Vec<TokenId>);
 
 /// Which rows of the table stand for the n-grams that end in a token.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +87,7 @@ impl NgramHash {
 }
 
 pub struct NgramLayer {
+    rows: Elem,
     pub hash: NgramHash,
     branches: usize,
     dim: usize,
@@ -104,13 +105,14 @@ pub struct NgramState {
     pub context: NgramContext,
     /// Normalised gated values, all streams, of the last `(conv − 1) · max_n` tokens, the oldest
     /// first.
-    window: Vec<f32>,
+    pub window: Vec<f32>,
 }
 
 impl NgramLayer {
     pub(super) fn load(c: &Config, n: &NgramDims, w: &mut Loader) -> Result<NgramLayer, ArchError> {
         let streams = c.branches * c.dim;
         Ok(NgramLayer {
+            rows: w.rows,
             hash: NgramHash::new(n.clone()),
             branches: c.branches,
             dim: c.dim,
@@ -137,20 +139,21 @@ impl NgramLayer {
     /// out    = y + silu(conv(norm(y)))         depthwise, over the tokens 0, 3, 6 and 9 back
     /// ```
     pub fn step(&self, st: &mut NgramState, embed: &[f32], streams: &[f32]) -> Vec<f32> {
-        let mut key = matvec(&self.input, embed);
+        let e = self.rows;
+        let mut key = held(e, matvec(e, &self.input, &held(e, embed.to_vec())));
         let value = key.split_off(streams.len());
-        let key = rms_norm(&key, &self.key_norm, self.dim, self.eps);
-        let query = rms_norm(streams, &self.query_norm, self.dim, self.eps);
+        let key = rms_norm(e, &key, &self.key_norm, self.dim, self.eps);
+        let query = rms_norm(e, streams, &self.query_norm, self.dim, self.eps);
         let mut out = Vec::with_capacity(streams.len());
         for (k, q) in key.chunks_exact(self.dim).zip(query.chunks_exact(self.dim)) {
-            let g = sigmoid(signed_root(dot(k, q) / (self.dim as f32).sqrt()));
+            let g = sigmoid(signed_root(dot(e, k, q) / (self.dim as f32).sqrt()));
             out.extend(value.iter().map(|v| g * v));
         }
         let width = out.len();
-        st.window.extend(rms_norm(&out, &self.conv_norm, self.dim, self.eps));
+        st.window.extend(held(e, rms_norm(e, &out, &self.conv_norm, self.dim, self.eps)));
         let taps = self.conv.len() / width;
         for (i, o) in out.iter_mut().enumerate() {
-            *o += silu(tap_sum(&self.conv[i * taps..][..taps], &st.window[i..], width * self.hash.dims.max_n));
+            *o += silu(tap_sum(e, &self.conv[i * taps..][..taps], &st.window[i..], width * self.hash.dims.max_n));
         }
         st.window.drain(..width);
         out
@@ -215,6 +218,7 @@ mod tests {
     fn what_is_added_to_the_streams_by_hand() {
         let d = dims();
         let mut layer = NgramLayer {
+            rows: Elem::F32,
             hash: NgramHash::new(d.clone()),
             branches: 2,
             dim: 4,

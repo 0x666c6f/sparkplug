@@ -11,13 +11,15 @@
 //! ```
 //!
 //! After the last block one more mix, without gains, is what the head reads.
+use sparkplug_core::backend_v3::Elem;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::numerics::{sigmoid, silu};
 
-use super::math::{matvec, rms_norm};
+use super::math::{held, matvec, rms_norm};
 use super::{Config, Loader};
 
 pub struct GatedResidual {
+    rows: Elem,
     branches: usize,
     dim: usize,
     rank: usize,
@@ -34,12 +36,14 @@ pub struct Mixed {
     pub input: Vec<f32>,
     /// Empty after the last block.
     pub gains: Vec<f32>,
+    rows: Elem,
 }
 
 impl GatedResidual {
     pub(super) fn load(c: &Config, w: &mut Loader, gains: bool) -> Result<GatedResidual, ArchError> {
         let streams = c.branches * c.dim;
         Ok(GatedResidual {
+            rows: w.rows,
             branches: c.branches,
             dim: c.dim,
             rank: c.rank,
@@ -52,16 +56,16 @@ impl GatedResidual {
 
     /// Mixes `streams` (`branches · dim` values, one stream after another).
     pub fn read(&self, streams: &[f32]) -> Mixed {
-        let n = rms_norm(streams, &self.norm, self.dim, self.eps);
-        let b = self.branches as f32;
-        let mut low: Vec<f32> = matvec(&self.mix_in, &n).into_iter().map(|x| x / b).collect();
-        let gains = low.split_off(self.rank).into_iter().map(|g| 2.0 * sigmoid(g)).collect();
-        low.iter_mut().for_each(|x| *x = silu(*x));
+        let (e, b) = (self.rows, self.branches as f32);
+        let n = held(e, rms_norm(e, streams, &self.norm, self.dim, self.eps));
+        let mut low: Vec<f32> = matvec(e, &self.mix_in, &n).into_iter().map(|x| x / b).collect();
+        let gains = held(e, low.split_off(self.rank).into_iter().map(|g| 2.0 * sigmoid(g)).collect());
+        let low = held(e, low.into_iter().map(silu).collect());
         let mut input = vec![0f32; self.dim];
-        for (i, (w, n)) in matvec(&self.mix_out, &low).into_iter().zip(&n).enumerate() {
+        for (i, (w, n)) in matvec(e, &self.mix_out, &low).into_iter().zip(&n).enumerate() {
             input[i % self.dim] += sigmoid(w) * n / b;
         }
-        Mixed { input, gains }
+        Mixed { input: held(e, input), gains, rows: e }
     }
 }
 
@@ -69,7 +73,7 @@ impl Mixed {
     /// Adds the output of the sublayer that read this mix to every stream, times its gain.
     pub fn write(&self, streams: &mut [f32], out: &[f32]) {
         for (stream, g) in streams.chunks_exact_mut(out.len()).zip(&self.gains) {
-            stream.iter_mut().zip(out).for_each(|(h, x)| *h += g * x);
+            stream.copy_from_slice(&held(self.rows, stream.iter().zip(out).map(|(h, x)| h + g * x).collect()));
         }
     }
 }
@@ -83,6 +87,7 @@ mod tests {
     #[test]
     fn two_streams_by_hand() {
         let r = GatedResidual {
+            rows: Elem::F32,
             branches: 2,
             dim: 2,
             rank: 1,

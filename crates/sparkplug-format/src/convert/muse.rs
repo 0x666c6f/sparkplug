@@ -16,17 +16,25 @@
 //! logits = cap · tanh(W_head·(rms(h, ε) · w_final) · multiplier / cap)
 //! ```
 //!
-//! What a table can hold is folded into it here, so that the program launches ordinary kernels:
-//! the norm weights are stored as `1 + w` ([`centered`]; the final norm's is not centred and is
+//! The recipe `int4` folds into a table what a table can hold, so that the program launches ordinary
+//! kernels: the norm weights are stored as `1 + w` ([`centered`]; the final norm's is not centred and is
 //! copied), the embedding rows over their RMS ([`normed_rows`]), and the gate projection as the
 //! last rows of `ATTN_QKV`. What is left for the program is the canonical `block` object
 //! ([`MuseBlock`]).
 //!
+//! The model is released in BF16 and in INT4, and the INT4 release converts ([`check_recipe`]), with the
+//! recipe `packed-int4`. That one computes nothing that BF16 would have to round: norm weights and
+//! embeddings stay as they are released, and the program does the rest. What is different in the
+//! release, [`muse_packed`] reads.
+//!
 //! The vision tower and its projector are not converted ([`VISION`]): the artifact is a text model.
 use serde_json::{json, Value};
+use sparkplug_core::RecipeId;
 
-use super::dense::{arch_name, canonical, HF_INERT};
+use super::dense::{arch_name, canonical, DenseDims, SourceLayout, HF_INERT};
+use super::inventory::Dims;
 use super::keys::{eos_ids, Keys};
+use super::muse_packed;
 use super::rope::Rope;
 use crate::formats::raw::rounded_bf16;
 use crate::FormatError;
@@ -116,6 +124,27 @@ impl MuseBlock {
     }
 }
 
+/// Where the model's releases come together with a recipe. Muse-Glimmer is released in BF16 and in INT4,
+/// and the INT4 codes were trained: another set of codes, made here from the BF16 weights, would be
+/// another model. So the INT4 release converts, with the recipe that keeps its codes, and the BF16
+/// release does not (docs/MUSE_W7.md §1). The test fixture may be quantized: nobody released it.
+pub fn check_recipe(dims: &Dims, dd: &DenseDims, recipe: RecipeId) -> Result<(), FormatError> {
+    let refuse = |why: String| Err(FormatError::Unsupported(why));
+    match (dd.layout, recipe) {
+        (SourceLayout::MusePacked, RecipeId::PACKED_INT4) => Ok(()),
+        (SourceLayout::MusePacked, r) => {
+            refuse(format!("recipe {} on Muse-Glimmer's INT4 release: its codes go into an artifact as they are, with the recipe packed-int4", r.name()))
+        }
+        (SourceLayout::MuseGlimmer, r) if r != RecipeId::INT4 || !dims.arch.is_test_fixture() => refuse(format!(
+            "the checkpoint is Muse-Glimmer in BF16, and an artifact holds the model in the INT4 codes it was released with: convert the INT4 release \
+             ({}). Quantizing it here would make another model",
+            muse_packed::RELEASE
+        )),
+        (_, RecipeId::PACKED_INT4) => refuse("recipe packed-int4 keeps the codes of Muse-Glimmer's INT4 release, and this checkpoint has none".into()),
+        _ => Ok(()),
+    }
+}
+
 /// Whether a parsed `config.json` is Muse-Glimmer's.
 pub fn is_muse(config: &Value) -> bool {
     config["model_type"].as_str().is_some_and(|t| t.starts_with("muse_glimmer"))
@@ -150,6 +179,8 @@ pub fn canonical_from_config(json: &[u8], generation: Option<&[u8]>) -> Result<V
     }
     c.only(&[
         &["model_type", "sparkplug_arch", "text_config", "tie_word_embeddings"],
+        // Read by `muse_packed`: how the weights are stored, and not what the model computes.
+        &["quantization_config"],
         // The vision tower's, which is left out.
         &["vision_config", "image_token_id", "video_token_id", "out_hidden_size", "projector_hidden_size", "projector_hidden_act"],
         &HF_INERT,

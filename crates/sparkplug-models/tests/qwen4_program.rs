@@ -8,6 +8,8 @@ use std::sync::{Arc, OnceLock};
 
 use common::dense::{argmax, logprobs, same_bits, AsDevice};
 use common::fixed;
+use common::qwen4::{artifact, stock, BOTH, SEED};
+use common::slots::apart;
 use serde_json::{json, Value};
 use sparkplug_core::arch::*;
 use sparkplug_core::backend::*;
@@ -29,23 +31,9 @@ use sparkplug_models::dense::MAX_CONTEXT_CAP;
 use sparkplug_models::model_from_store;
 use sparkplug_models::qwen4::{Artifact, BlockState, Config, Model, Qwen4Arch};
 
-const SEED: u64 = 7;
 const CAPACITY: u64 = 256;
-const BOTH: [Elem; 2] = [Elem::F32, Elem::Bf16];
 /// The last block with an index.
 const LAST_SPARSE: usize = 4;
-
-fn artifact(recipe: RecipeId) -> Vec<u8> {
-    let dir = tempfile::tempdir().unwrap();
-    let (_, report) = fx::build_artifact(dir.path(), SEED, recipe).unwrap();
-    std::fs::read(&report.output).unwrap()
-}
-
-/// The stock artifact, converted once.
-fn stock() -> &'static Arc<MemStore> {
-    static STOCK: OnceLock<Arc<MemStore>> = OnceLock::new();
-    STOCK.get_or_init(|| Arc::new(MemStore::from_bytes(&artifact(RecipeId::FP8)).unwrap()))
-}
 
 fn arch() -> Qwen4Arch {
     Qwen4Arch::from_store(stock().as_ref()).unwrap()
@@ -67,10 +55,11 @@ struct Said {
     groups: Vec<Vec<u32>>,
 }
 
-/// The reference model of `store` says `tokens`; `sparse` is the block whose index it tells of.
-fn say(store: &MemStore, tokens: &[TokenId], sparse: usize) -> Said {
+/// The reference model of `store`, with rows of `e`, says `tokens`; `sparse` is the block whose index it
+/// tells of.
+fn say(store: &MemStore, e: Elem, tokens: &[TokenId], sparse: usize) -> Said {
     let table = Artifact::open(store).unwrap();
-    let model = table.model().unwrap();
+    let model = table.model_with_rows(e).unwrap();
     let mut st = model.start();
     let (mut streams, mut logits, mut rows, mut groups) = (vec![], vec![], vec![], vec![]);
     for &t in tokens {
@@ -84,16 +73,10 @@ fn say(store: &MemStore, tokens: &[TokenId], sparse: usize) -> Said {
     Said { model, streams, logits, rows, groups }
 }
 
-/// What the stock model says of [`tokens`].
-fn said() -> &'static Said {
-    static SAID: OnceLock<Said> = OnceLock::new();
-    SAID.get_or_init(|| say(stock(), &tokens(), LAST_SPARSE))
-}
-
-/// The largest difference between two lists of numbers.
-fn apart(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+/// What the stock model says of [`tokens`], with rows of `e`.
+fn said(e: Elem) -> &'static Said {
+    static SAID: [OnceLock<Said>; 2] = [OnceLock::new(), OnceLock::new()];
+    SAID[(e == Elem::Bf16) as usize].get_or_init(|| say(stock(), e, &tokens(), LAST_SPARSE))
 }
 
 /// One slot of the program, driven directly.
@@ -210,33 +193,37 @@ impl Slot {
 }
 
 /// Gate G-QW2. Every token's streams after the last block and its scores are the reference model's, bit
-/// for bit, and so are the rows of the n-gram table and the groups it attends to. Against
-/// transformers itself both are as far off as `tests/qwen4.rs` says.
+/// for bit, and so are the rows of the n-gram table and the groups it attends to: with FP32 rows, and
+/// with BF16 rows a reference's that rounds where they do. Against transformers itself FP32 rows are as
+/// far off as `tests/qwen4.rs` says.
 #[test]
 fn the_program_is_the_reference_model() {
-    let (want, mut s) = (said(), Slot::new(arch(), Elem::F32));
     let golden: Value = serde_json::from_str(include_str!("data/qwen4_moe_ref.json")).unwrap();
     let ints = |key: &str| golden[key].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect::<Vec<_>>();
     assert_eq!(ints("tokens"), tokens()[..44].iter().map(|&t| t as usize).collect::<Vec<_>>());
-    let mut worst = 0f64;
-    for (p, &t) in tokens().iter().enumerate() {
-        let logits = s.window(p as u64, p as u32 % 2, &[t]).remove(0);
-        let streams = s.streams();
-        // The scratch of a step holds a pass; its first row is the token.
-        let streams = &streams[..want.streams[p].len()];
-        assert!(same_bits(streams, &want.streams[p]), "the streams of position {p} are up to {} off", apart(streams, &want.streams[p]));
-        assert!(same_bits(&logits, &want.logits[p]), "the scores of position {p} are up to {} off", apart(&logits, &want.logits[p]));
-        let rows: Vec<u64> = s.scratch("ngram_rows").chunks(8).take(want.rows[p].len()).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
-        assert_eq!(rows, want.rows[p], "the n-grams that end at {p}");
-        let groups = s.scratch("groups").chunks(4).take(fx::IDX_BUDGET / fx::IDX_GROUP).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
-        assert_eq!(groups.into_iter().filter(|&g| g != u32::MAX).collect::<Vec<_>>(), want.groups[p], "what position {p} attends to");
-        if let Some(i) = ints("positions").iter().position(|&q| q == p) {
-            let far = |(&id, w): (&usize, &Value)| (logits[id] as f64 - w.as_f64().unwrap()).abs();
-            worst = ints("ids").iter().zip(golden["logits"][i].as_array().unwrap()).map(far).fold(worst, f64::max);
+    for e in BOTH {
+        let (want, mut s) = (said(e), Slot::new(arch(), e));
+        let mut worst = 0f64;
+        for (p, &t) in tokens().iter().enumerate() {
+            let logits = s.window(p as u64, p as u32 % 2, &[t]).remove(0);
+            let streams = s.streams();
+            // The scratch of a step holds a pass; its first row is the token.
+            let streams = &streams[..want.streams[p].len()];
+            assert!(same_bits(streams, &want.streams[p]), "{e:?}: the streams of position {p} are up to {} off", apart(streams, &want.streams[p]));
+            assert!(same_bits(&logits, &want.logits[p]), "{e:?}: the scores of position {p} are up to {} off", apart(&logits, &want.logits[p]));
+            let rows = s.scratch("ngram_rows").chunks(8).take(want.rows[p].len()).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+            assert_eq!(rows, want.rows[p], "the n-grams that end at {p}");
+            let most = fx::IDX_BUDGET / fx::IDX_GROUP;
+            let groups = s.scratch("groups").chunks(4).take(most).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+            assert_eq!(groups.into_iter().filter(|&g| g != u32::MAX).collect::<Vec<_>>(), want.groups[p], "{e:?}: what position {p} attends to");
+            if let Some(i) = ints("positions").iter().position(|&q| q == p) {
+                let far = |(&id, w): (&usize, &Value)| (logits[id] as f64 - w.as_f64().unwrap()).abs();
+                worst = ints("ids").iter().zip(golden["logits"][i].as_array().unwrap()).map(far).fold(worst, f64::max);
+            }
         }
+        eprintln!("{e:?}: the program is the reference over {} tokens; against transformers {}: at most {worst:.2e}", tokens().len(), golden["commit"]);
+        assert!(e == Elem::Bf16 || worst < 1e-4, "{worst}");
     }
-    eprintln!("the program is the reference over {} tokens; against transformers {}: at most {worst:.2e}", tokens().len(), golden["commit"]);
-    assert!(worst < 1e-4, "{worst}");
 }
 
 /// So it is as wide as the released model, in two blocks with one mixer each: over a pass that fills
@@ -247,15 +234,17 @@ fn at_the_released_widths_it_is_the_reference_model_too() {
     params["sparse_attention"]["index"]["budget"] = json!(8);
     let store = MemStore::from_bytes(&wide::artifact(&params, RecipeId::FP8, SEED).unwrap()).unwrap();
     let tokens = &tokens()[..16];
-    let want = say(&store, tokens, 1);
-    assert!(want.groups[13..].iter().all(|g| g.len() == 2) && want.groups[13] != want.groups[15], "{:?}", want.groups);
-    let mut s = Slot::of(&store, Qwen4Arch::from_store(&store).unwrap(), Elem::F32);
-    s.prefill(0, &tokens[..13], [0, 1], 0);
-    for p in 13..tokens.len() {
-        let logits = s.window(p as u64, p as u32 % 2, &tokens[p..=p]).remove(0);
-        let streams = &s.streams()[..want.streams[p].len()];
-        assert!(same_bits(streams, &want.streams[p]), "the streams of position {p} are up to {} off", apart(streams, &want.streams[p]));
-        assert!(same_bits(&logits, &want.logits[p]), "the scores of position {p} are up to {} off", apart(&logits, &want.logits[p]));
+    for e in BOTH {
+        let want = say(&store, e, tokens, 1);
+        assert!(want.groups[13..].iter().all(|g| g.len() == 2) && want.groups[13] != want.groups[15], "{:?}", want.groups);
+        let mut s = Slot::of(&store, Qwen4Arch::from_store(&store).unwrap(), e);
+        s.prefill(0, &tokens[..13], [0, 1], 0);
+        for p in 13..tokens.len() {
+            let logits = s.window(p as u64, p as u32 % 2, &tokens[p..=p]).remove(0);
+            let streams = &s.streams()[..want.streams[p].len()];
+            assert!(same_bits(streams, &want.streams[p]), "{e:?}: the streams of position {p} are up to {} off", apart(streams, &want.streams[p]));
+            assert!(same_bits(&logits, &want.logits[p]), "{e:?}: the scores of position {p} are up to {} off", apart(&logits, &want.logits[p]));
+        }
     }
 }
 
@@ -320,24 +309,20 @@ fn windows_are_decoding_and_leave_nothing_behind() {
             (p, base) = (p + accepted, (base + accepted as u32) % window.ring_entries as u32);
         }
         assert_eq!(p, 42);
-        if e == Elem::F32 {
-            // The windows' own rows are the reference's, too.
-            let last = s.window(p as u64, base, &truth[p..p + 1]).remove(0);
-            assert!(same_bits(&last, &said().logits[p]));
-        }
+        // The windows' own rows are the reference's, too.
+        let last = s.window(p as u64, base, &truth[p..p + 1]).remove(0);
+        assert!(same_bits(&last, &said(e).logits[p]));
     }
 }
 
 /// With BF16 rows, a device's, the scores move by hundredths of what they are apart from each other.
 #[test]
 fn rows_in_bf16_are_close() {
-    let (want, mut s) = (said(), Slot::new(arch(), Elem::Bf16));
     let (mut worst, mut moved, mut total) = (0f32, 0f64, 0f64);
-    for (p, &t) in tokens().iter().enumerate() {
-        let got = s.window(p as u64, p as u32 % 2, &[t]).remove(0);
-        worst = worst.max(apart(&got, &want.logits[p]));
-        let mean = want.logits[p].iter().sum::<f32>() / got.len() as f32;
-        for (a, b) in got.iter().zip(&want.logits[p]) {
+    for (got, want) in said(Elem::Bf16).logits.iter().zip(&said(Elem::F32).logits) {
+        worst = worst.max(apart(got, want));
+        let mean = want.iter().sum::<f32>() / got.len() as f32;
+        for (a, b) in got.iter().zip(want) {
             moved += ((a - b) as f64).powi(2);
             total += ((b - mean) as f64).powi(2);
         }
@@ -375,7 +360,7 @@ fn answer(events: &[Event]) -> (Vec<TokenId>, u32) {
 /// The reference model's greedy continuation of `prompt`, and its scores of every token of it.
 fn greedy(prompt: &[TokenId], n: usize) -> (Vec<TokenId>, Vec<Vec<f32>>) {
     let table = Artifact::open(stock().as_ref()).unwrap();
-    let (model, mut streams, mut out) = (&said().model, vec![], (vec![], vec![]));
+    let (model, mut streams, mut out) = (&said(Elem::F32).model, vec![], (vec![], vec![]));
     let mut st = model.start();
     for &t in prompt {
         streams = model.step(&mut st, t, &table).unwrap();

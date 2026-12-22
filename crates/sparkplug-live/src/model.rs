@@ -17,6 +17,7 @@ const EMBEDDING: &str = "embedding";
 const HEAD: &str = "lm_head";
 const SCREEN: &str = "head_screen";
 const DRAFTER: &str = "drafter";
+const DRAFTER_DFLASH: &str = "drafter_dflash";
 const NGRAM_TABLE: &str = "ngram_table";
 
 /// The component a tensor belongs to, by the number of its role (WEIGHT_FORMAT.md §4): the file fixes that, and a role may be newer
@@ -40,6 +41,7 @@ fn component(t: &TensorDesc, n_blocks: u16) -> &'static str {
         0x60 => HEAD,
         0x61..=0x62 => SCREEN,
         0x70..=0x76 | 0xAD..=0xAE => DRAFTER,
+        0xC0..=0xCD => DRAFTER_DFLASH,
         0x80..=0x82 | 0xA6..=0xA8 => "attention",
         0xA0..=0xA5 => "residual",
         0xA9..=0xAB => "ngram",
@@ -172,6 +174,8 @@ pub(crate) struct StepModel {
     /// Once per draft: the drafter without its experts, and one of them.
     drafter: u64,
     drafter_expert: u64,
+    /// Once per program that drafts: Muse-Glimmer's drafter, of which one pass makes all the drafts.
+    dflash: u64,
     /// One recurrent state of a stream: read once, and written for every row.
     state: u64,
     /// What a layer reads of every position: its index key, or without an index the keys and values themselves.
@@ -183,8 +187,8 @@ pub(crate) struct StepModel {
 
 impl StepModel {
     pub fn new(facts: &EngineFacts, weights: &Weights, geometry: &StateGeometry) -> StepModel {
-        let special = [EXPERTS, DRAFTER_EXPERTS, EMBEDDING, HEAD, SCREEN, DRAFTER, NGRAM_TABLE].map(|c| weights.component(c));
-        let [_, drafter_experts, _, head, screen, drafter, _] = special;
+        let special = [EXPERTS, DRAFTER_EXPERTS, EMBEDDING, HEAD, SCREEN, DRAFTER, DRAFTER_DFLASH, NGRAM_TABLE].map(|c| weights.component(c));
+        let [_, drafter_experts, _, head, screen, drafter, dflash, _] = special;
         let moe = facts.moe.as_ref();
         let drafter_scans = (drafter > 0 && geometry.kv_layers > 1) as u64;
         StepModel {
@@ -194,6 +198,7 @@ impl StepModel {
             routing: Routing::of(&facts.arch),
             drafter,
             drafter_expert: moe.map_or(0, |m| drafter_experts / m.experts.max(1) as u64),
+            dflash,
             state: geometry.recurrent_bytes,
             key: if geometry.index_key_bytes > 0 { geometry.index_key_bytes } else { geometry.kv_row_bytes } as u64,
             scans: geometry.kv_layers as u64 - drafter_scans,
@@ -214,8 +219,9 @@ impl StepModel {
         };
         let experts = self.blocks as f64 * distinct(p.entries * p.window)? * self.expert as f64;
         let drafts = p.drafts as f64 * (self.drafter as f64 + distinct(p.entries)? * self.drafter_expert as f64);
+        let dflash = if p.drafts > 0 { self.dflash } else { 0 };
         let state = p.entries as u64 * (1 + p.window as u64) * self.state;
-        Some(self.dense + experts as u64 + drafts as u64 + state + self.keys(p))
+        Some(self.dense + experts as u64 + drafts as u64 + dflash + state + self.keys(p))
     }
 }
 
@@ -362,6 +368,16 @@ pub(crate) mod tests {
         let dense = StepModel::new(&EngineFacts { moe: None, ..other }, &weights(), &GEOMETRY);
         // The trunk and the screen once; for each stream a state read and one written; eight scans over ten positions.
         assert_eq!(dense.bytes(&p), Some(2_205_295_038 + 251_658_240 + 2 * 2 * 28_409_856 + 8 * 132 * 10));
+    }
+
+    /// Unlike NemoChonk-Nano's, which makes one draft a pass (MUSE_W7.md §4.3).
+    #[test]
+    fn a_step_reads_the_drafter_of_muse_glimmer_once_for_all_its_drafts() {
+        let mut tensors = nemochonk();
+        tensors.iter_mut().filter(|t| component(t, 40) == DRAFTER).for_each(|t| (t.role, t.layer) = (0xC2, 0));
+        let m = StepModel::new(&EngineFacts { moe: None, ..facts() }, &Weights::of(&tensors, 40, FILE_BYTES), &GEOMETRY);
+        let bytes = |drafts| m.bytes(&Program { entries: 1, window: 8, drafts, positions: 0 }).unwrap();
+        assert_eq!([1, 7].map(|drafts| bytes(drafts) - bytes(0)), [143_277_056; 2]);
     }
 
     /// As with Muse-Glimmer: one row holds the keys and values of all blocks, and there is no index, no state and no drafter.
