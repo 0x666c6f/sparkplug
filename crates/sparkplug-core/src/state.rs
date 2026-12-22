@@ -15,6 +15,13 @@
 //! one a cold start would evict anyway; otherwise the prefix is forked into the least recently
 //! used idle slot, so two conversations that share only a system prompt keep their own state.
 //!
+//! **Only whole states are copied out** of a slot: KV rows of committed positions, and a GDP state
+//! that is stored in full. In a ring, that is the state on the grid, and the one a prefill or a
+//! restore ends with; after a draft row a kernel may leave no more than the factors of its update
+//! (`SPK_GDP_FACTOR_COMMIT`). The pool holds [`StatePool::store_checkpoint`] and
+//! [`StatePool::absorb_checkpoints`] to that and stores nothing else, so every checkpoint, and with
+//! it whatever a fork or the SSD prefix cache copies, is a state some request can resume from.
+//!
 //! **Retention.** A checkpoint is kept for one or more reasons:
 //!
 //! - *tail* — the two most recent grid positions of the slot: the next turn extends them;
@@ -94,6 +101,9 @@ pub struct PoolStats {
     pub checkpoint_capacity: u32,
     /// Checkpoints not stored because no record could be freed for them.
     pub checkpoints_dropped: u64,
+    /// Checkpoints not stored because the state was not one to resume from: not committed, or not
+    /// stored in full. The caller broke the contract of [`StatePool::store_checkpoint`].
+    pub checkpoints_refused: u64,
     pub restored_tokens: u64,
     /// Slots currently leased to active requests.
     pub slots_leased: u32,
@@ -136,11 +146,16 @@ pub trait StatePool: Send {
         lease.prompt_len.saturating_sub(start).min(max_rows as Position) as u32
     }
     fn wanted_checkpoints(&self, lease: &SlotLease, start: Position, len: u32) -> GridBitmap;
+    /// Copies the state after exactly tokens `[0, at)` out of a ring entry. It has to be a whole one:
+    /// `at` lies in what the last [`StatePool::commit`] of the lease committed, and either on the
+    /// grid, or it is the slot's current length and prefill ends there (before the prompt's last
+    /// token) or a restore did. Anything else is not stored.
     fn store_checkpoint(&mut self, lease: &mut SlotLease, at: Position, kind: CheckpointKind, ring_entry: u8, sink: &mut dyn Backend)
         -> Result<(), StateError>;
     /// Address of the staging records prefill writes its checkpoints to (`MAX_PASS_CHECKPOINTS`).
     fn checkpoint_staging(&self) -> Dev;
-    /// Moves checkpoints a prefill pass wrote to staging into the store.
+    /// Moves checkpoints a prefill pass wrote to staging into the store, after the pass has
+    /// completed and before it is committed.
     fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError>;
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView;
@@ -182,6 +197,9 @@ struct Slot {
     /// `ring_entries × recurrent_bytes`: this slot's own GDP state ring.
     ring: Buf,
     history: Vec<TokenId>,
+    /// Length of the history before its last commit. The ring entries of older rows may have been
+    /// written over.
+    committed_from: Position,
     last_used: u64,
     leased: bool,
     /// Storing requests this slot's conversation has served: the clock of turn retention.
@@ -254,7 +272,7 @@ impl HostStatePool {
                 keys.push(backend.alloc(cfg.capacity_tokens * geom.index_key_bytes as u64, MemClass::State)?);
             }
             let ring = backend.alloc(geom.ring_entries.max(1) as u64 * rb, MemClass::State)?;
-            slots.push(Slot { kv, keys, ring, history: vec![], last_used: 0, leased: false, turn: 0, first_prompt: 0 });
+            slots.push(Slot { kv, keys, ring, history: vec![], committed_from: 0, last_used: 0, leased: false, turn: 0, first_prompt: 0 });
         }
         let mut records = vec![];
         let staging = if geom.recurrent_bytes > 0 {
@@ -332,6 +350,7 @@ impl HostStatePool {
         self.drop_checkpoints(slot, None);
         let s = &mut self.slots[slot as usize];
         s.history.clear();
+        s.committed_from = 0;
         s.last_used = 0;
         s.turn = 0;
         s.first_prompt = 0;
@@ -510,6 +529,7 @@ impl HostStatePool {
         let prefix = self.slots[src as usize].history[..upto as usize].to_vec();
         self.recycle(dst);
         self.slots[dst as usize].history = prefix;
+        self.slots[dst as usize].committed_from = upto;
         if self.grid() {
             let rec = self.records[self.find(src, upto).expect("the restore point is a retained checkpoint")].buf.all();
             sink.copy(self.ring_entry(dst, 0), rec)?;
@@ -532,10 +552,19 @@ impl HostStatePool {
             sink.copy(self.ring_entry(slot, 0), rec)?;
         }
         self.slots[slot as usize].history.truncate(upto as usize);
+        self.slots[slot as usize].committed_from = upto;
         self.drop_checkpoints(slot, Some(upto));
         self.label(slot, upto, TAIL);
         self.stats.in_place += 1;
         Ok(())
+    }
+
+    /// Whether the ring holds a whole state after exactly `[0, at)` ([`StatePool::store_checkpoint`]).
+    fn is_whole(&self, lease: &SlotLease, at: Position) -> bool {
+        let s = &self.slots[lease.slot as usize];
+        let len = s.history.len() as Position;
+        let whole = at % 64 == 0 || at == len && (at + 1 == lease.prompt_len || at == lease.restored_to);
+        at > s.committed_from && at <= len && whole
     }
 }
 
@@ -647,9 +676,10 @@ impl StatePool for HostStatePool {
     }
 
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
-        let h = &mut self.slots[lease.slot as usize].history;
-        h.extend_from_slice(tokens);
-        assert_eq!(h.len() as Position, upto, "history must equal the committed length");
+        let s = &mut self.slots[lease.slot as usize];
+        s.committed_from = s.history.len() as Position;
+        s.history.extend_from_slice(tokens);
+        assert_eq!(s.history.len() as Position, upto, "history must equal the committed length");
     }
 
     fn prefill_pass_rows(&self, lease: &SlotLease, start: Position, max_rows: u32) -> u32 {
@@ -696,6 +726,10 @@ impl StatePool for HostStatePool {
         if !self.grid() || !lease.stores() {
             return Ok(());
         }
+        if !self.is_whole(lease, at) {
+            self.stats.checkpoints_refused += 1;
+            return Ok(());
+        }
         let role = match kind {
             CheckpointKind::Tail => TAIL,
             CheckpointKind::Turn => TURN,
@@ -713,8 +747,14 @@ impl StatePool for HostStatePool {
         let Some(staging) = self.staging else { return Ok(()) };
         let rb = self.geom.recurrent_bytes;
         let n = positions.len().min(MAX_PASS_CHECKPOINTS);
+        let from = self.slots[lease.slot as usize].history.len() as Position;
         // Ascending: the last two are the slot's most recent grid positions, its tails.
         for (k, &p) in positions.iter().enumerate().take(n) {
+            // What the scan wrote: whole states on the grid, within this pass over the prompt.
+            if p % 64 != 0 || p <= from || p > lease.prompt_len {
+                self.stats.checkpoints_refused += 1;
+                continue;
+            }
             let tail = if k + TAILS >= n { TAIL } else { 0 };
             self.put(lease.slot, p, tail | self.roles_at(lease, p), staging.slice(k as u64 * rb, rb), sink)?;
         }
@@ -728,10 +768,12 @@ impl StatePool for HostStatePool {
             self.clear_slot(slot);
             return;
         }
+        let len = self.slots[slot as usize].history.len() as Position;
+        // Those of a pass whose commit never came.
+        self.drop_checkpoints(slot, Some(len));
         if lease.stores() {
             // The response end of this turn: regenerate, edit and branch resume from it.
-            let end = floor64(self.slots[slot as usize].history.len() as Position);
-            self.label(slot, end, TURN);
+            self.label(slot, floor64(len), TURN);
             self.enforce_retention(slot);
         }
         if lease.policy == CachePolicy::Bypass {
@@ -792,6 +834,7 @@ impl StatePool for HostStatePool {
 mod tests {
     use super::*;
     use crate::reference::ReferenceBackend;
+    use CheckpointKind::{Anchor, Tail, Turn};
 
     const RB: u64 = 256;
 
@@ -810,6 +853,15 @@ mod tests {
 
     fn cat(parts: &[&[u32]]) -> Vec<u32> {
         parts.concat()
+    }
+
+    /// Commits `tokens` up to `at`, unless the slot is that far already, and stores a checkpoint there.
+    fn reach(p: &mut HostStatePool, lease: &mut SlotLease, tokens: &[u32], at: Position, kind: CheckpointKind, b: &mut ReferenceBackend) {
+        let from = p.history(lease.slot).len();
+        if from < at as usize {
+            p.commit(lease, &tokens[from..at as usize], at);
+        }
+        p.store_checkpoint(lease, at, kind, 0, b).unwrap();
     }
 
     /// A stand-in for the model: the GDP state after tokens `[0, p)` is a fingerprint of them.
@@ -930,8 +982,6 @@ mod tests {
         }
     }
 
-    use CheckpointKind::{Anchor, Tail, Turn};
-
     #[test]
     fn wanted_checkpoints_are_the_turn_and_the_last_two_grid_positions() {
         let mut b = ReferenceBackend::new();
@@ -961,8 +1011,8 @@ mod tests {
         // Pretend prefill left a recognisable state in ring entry 1 and commit the prompt.
         let ring1 = p.ring_entry(lease.slot, 1);
         b.write(ring1.dev, &[7u8; 256]).unwrap();
-        p.store_checkpoint(&mut lease, 64, CheckpointKind::Tail, 1, &mut b).unwrap();
         p.commit(&mut lease, &prompt, 100);
+        p.store_checkpoint(&mut lease, 64, CheckpointKind::Tail, 1, &mut b).unwrap();
         let slot = lease.slot;
         p.release(lease, Outcome::Ok);
         // A prompt extending the history resumes at 64, with the state copied into entry 0.
@@ -1002,8 +1052,8 @@ mod tests {
         let va = p.slot_view(&a);
         b.write(va.kv_rows[0], &[9u8; 64 * 72]).unwrap();
         b.write(p.ring_entry(a.slot, 1).dev, &[5u8; 256]).unwrap();
-        p.store_checkpoint(&mut a, 64, CheckpointKind::Tail, 1, &mut b).unwrap();
         p.commit(&mut a, &prompt, 100);
+        p.store_checkpoint(&mut a, 64, CheckpointKind::Tail, 1, &mut b).unwrap();
         // `a` is still leased: a second request with the same prefix forks it.
         let mut longer = prompt.clone();
         longer.extend(200..210);
@@ -1028,17 +1078,17 @@ mod tests {
         let mut p = pool(&mut b, 4);
         let mut a = p.acquire(&[1; 10], CachePolicy::UseAndStore, &mut b).unwrap();
         for at in [64, 128, 192] {
-            p.store_checkpoint(&mut a, at, CheckpointKind::Tail, 0, &mut b).unwrap();
+            reach(&mut p, &mut a, &[1; 1024], at, Tail, &mut b);
         }
         assert_eq!(p.checkpoints(a.slot).iter().map(|c| c.0).collect::<Vec<_>>(), vec![128, 192]);
-        p.store_checkpoint(&mut a, 256, CheckpointKind::Turn, 0, &mut b).unwrap();
-        p.store_checkpoint(&mut a, 320, CheckpointKind::Turn, 0, &mut b).unwrap();
+        reach(&mut p, &mut a, &[1; 1024], 256, Turn, &mut b);
+        reach(&mut p, &mut a, &[1; 1024], 320, Turn, &mut b);
         assert_eq!(p.stats().checkpoints, 4);
         let sa = a.slot;
         p.release(a, Outcome::Ok);
         let mut c = p.acquire(&[2; 10], CachePolicy::UseAndStore, &mut b).unwrap();
         assert_ne!(c.slot, sa);
-        p.store_checkpoint(&mut c, 64, CheckpointKind::Tail, 0, &mut b).unwrap();
+        reach(&mut p, &mut c, &[2; 1024], 64, Tail, &mut b);
         // The oldest turn checkpoint of the other slot made room; its tails survive.
         let left: Vec<_> = p.checkpoints(sa).iter().map(|x| x.0).collect();
         assert_eq!(left, vec![128, 192, 320]);
@@ -1245,19 +1295,19 @@ mod tests {
         let mut a = p.acquire(&[1; 10], CachePolicy::UseAndStore, &mut b).unwrap();
         let sa = a.slot;
         for (at, kind) in [(64, Turn), (128, Tail), (192, Turn), (192, Tail), (256, Tail), (320, Tail), (384, Tail), (448, Tail)] {
-            p.store_checkpoint(&mut a, at, kind, 0, &mut b).unwrap();
+            reach(&mut p, &mut a, &[1; 1024], at, kind, &mut b);
         }
         assert_eq!(kinds(&p, sa), vec![(64, Turn), (128, Anchor), (192, Turn), (256, Anchor), (384, Tail), (448, Tail)]);
         p.release(a, Outcome::Ok);
         let mut c = p.acquire(&[2; 10], CachePolicy::UseAndStore, &mut b).unwrap();
         let sc = c.slot;
         for (at, kind) in [(64, Tail), (64, Turn), (128, Tail), (192, Tail)] {
-            p.store_checkpoint(&mut c, at, kind, 0, &mut b).unwrap();
+            reach(&mut p, &mut c, &[2; 1024], at, kind, &mut b);
         }
         assert_eq!(kinds(&p, sc), vec![(64, Turn), (128, Tail), (192, Tail)]);
         assert_eq!((p.stats().checkpoints, p.stats().checkpoint_capacity), (9, 9));
         let left = |p: &HostStatePool, slot: SlotId| p.checkpoints(slot).iter().map(|c| c.0).collect::<Vec<_>>();
-        let mut grow = |p: &mut HostStatePool, at: Position| p.store_checkpoint(&mut c, at, CheckpointKind::Tail, 0, &mut b).unwrap();
+        let mut grow = |p: &mut HostStatePool, at: Position| reach(p, &mut c, &[2; 1024], at, Tail, &mut b);
         // The other slot's turn checkpoints, oldest first …
         grow(&mut p, 256);
         assert_eq!(left(&p, sa), vec![128, 192, 256, 384, 448]);
@@ -1311,20 +1361,20 @@ mod tests {
         assert_eq!(p.stats().checkpoints, 4);
         let mut c = p.acquire(&seq(3, 10), CachePolicy::UseAndStore, &mut b).unwrap();
         // A turn checkpoint finds only tails: it is dropped.
-        p.store_checkpoint(&mut c, 64, CheckpointKind::Turn, 0, &mut b).unwrap();
+        reach(&mut p, &mut c, &seq(3, 200), 64, Turn, &mut b);
         assert_eq!((p.stats().checkpoints_dropped, p.checkpoints(c.slot).len(), p.history(idle_slot).len()), (1, 0, 200));
         // A tail evicts the idle slot — never the busy one.
-        p.store_checkpoint(&mut c, 64, CheckpointKind::Tail, 0, &mut b).unwrap();
+        reach(&mut p, &mut c, &seq(3, 200), 64, Tail, &mut b);
         assert_eq!(p.checkpoints(c.slot).len(), 1);
         assert!(p.history(idle_slot).is_empty() && p.checkpoints(idle_slot).is_empty());
         assert_eq!(p.checkpoints(busy.slot).len(), 2);
         assert_eq!(p.stats().slots_evicted, 1);
         // With every other slot busy, a new tail replaces the slot's own older one.
         let mut d = p.acquire(&seq(4, 10), CachePolicy::UseAndStore, &mut b).unwrap();
-        p.store_checkpoint(&mut d, 64, CheckpointKind::Tail, 0, &mut b).unwrap();
+        reach(&mut p, &mut d, &seq(4, 200), 64, Tail, &mut b);
         assert_eq!(p.stats().checkpoints, 4);
-        p.store_checkpoint(&mut d, 128, CheckpointKind::Tail, 0, &mut b).unwrap();
-        p.store_checkpoint(&mut c, 128, CheckpointKind::Tail, 0, &mut b).unwrap();
+        reach(&mut p, &mut d, &seq(4, 200), 128, Tail, &mut b);
+        reach(&mut p, &mut c, &seq(3, 200), 128, Tail, &mut b);
         let at = |p: &HostStatePool, slot: SlotId| p.checkpoints(slot).iter().map(|c| c.0).collect::<Vec<_>>();
         assert_eq!((at(&p, c.slot), at(&p, d.slot), at(&p, busy.slot)), (vec![128], vec![128], vec![64, 128]));
         assert_eq!((p.stats().checkpoints, p.stats().checkpoints_dropped), (4, 1));
@@ -1489,5 +1539,59 @@ mod tests {
         let lease = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
         assert_eq!((lease.restored_to, lease.shared_prefix), (99, 100));
         assert_eq!(p.stats().checkpoints, 0);
+    }
+
+    /// The states a kernel leaves in the ring that are none, or that are another prefix's by now, are
+    /// not stored, whoever asks.
+    #[test]
+    fn only_whole_states_are_stored() {
+        let mut b = ReferenceBackend::new();
+        let mut p = pool(&mut b, 8);
+        let prompt = seq(1, 300);
+        let mut lease = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
+        let slot = lease.slot;
+        let mut store = |p: &mut HostStatePool, lease: &mut SlotLease, at: Position, kind: CheckpointKind| {
+            let before = (p.checkpoints(slot).len(), p.stats().checkpoints_refused);
+            p.store_checkpoint(lease, at, kind, 0, &mut b).unwrap();
+            let after = (p.checkpoints(slot).len(), p.stats().checkpoints_refused);
+            assert_eq!(after.0 + after.1 as usize, before.0 + before.1 as usize + 1, "stored or refused");
+            after.0 > before.0
+        };
+        assert!(!store(&mut p, &mut lease, 64, Tail), "nobody has committed anything");
+        p.commit(&mut lease, &prompt[..299], 299);
+        // The state prefill leaves is whole wherever it ends, but only that one is there.
+        assert!(!store(&mut p, &mut lease, 298, Turn));
+        assert!(store(&mut p, &mut lease, 299, Turn));
+        // A window of three rows, all accepted: after the second and the third there are factors.
+        p.commit(&mut lease, &[7; 3], 302);
+        assert!(!store(&mut p, &mut lease, 302, Tail), "a draft row");
+        assert!(!store(&mut p, &mut lease, 256, Tail), "on the grid, but the ring has moved on");
+        assert!(!store(&mut p, &mut lease, 320, Tail), "not there yet");
+        // One that crosses the grid: the kernel stores that state in full, whichever row it is.
+        p.commit(&mut lease, &[7; 17], 319);
+        p.commit(&mut lease, &[7; 3], 322);
+        assert!(store(&mut p, &mut lease, 320, Tail));
+        assert!(!store(&mut p, &mut lease, 321, Tail));
+        assert_eq!(p.checkpoints(slot).iter().map(|c| c.0).collect::<Vec<_>>(), vec![299, 320]);
+    }
+
+    /// Prefill checkpoints are stored before their pass is committed. If it never is, they go.
+    #[test]
+    fn checkpoints_of_a_pass_nobody_committed_are_dropped() {
+        let mut b = ReferenceBackend::new();
+        let mut p = pool(&mut b, 8);
+        let prompt = seq(1, 300);
+        let mut lease = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
+        let slot = lease.slot;
+        let at = |p: &HostStatePool| p.checkpoints(slot).iter().map(|c| c.0).collect::<Vec<_>>();
+        p.absorb_checkpoints(&mut lease, &[64, 128], &mut b).unwrap();
+        p.commit(&mut lease, &prompt[..150], 150);
+        // Off the grid, past the prompt, before the pass: no scan writes that.
+        p.absorb_checkpoints(&mut lease, &[200, 320, 128], &mut b).unwrap();
+        assert_eq!((p.stats().checkpoints_refused, at(&p)), (3, vec![64, 128]));
+        p.absorb_checkpoints(&mut lease, &[192, 256], &mut b).unwrap();
+        assert_eq!(at(&p), vec![192, 256]);
+        p.release(lease, Outcome::Cancelled);
+        assert_eq!((p.history(slot).len(), at(&p)), (150, vec![]));
     }
 }
