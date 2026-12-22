@@ -21,6 +21,57 @@ fn version_names_the_features_and_the_abi() {
     assert!(v.contains(cuda) && v.contains("abi 1"), "{v}");
 }
 
+#[path = "../build.rs"]
+#[allow(dead_code)]
+mod build_script;
+
+/// `--version` and the reports name the commit of the build, so cargo has to run the build script
+/// again after every commit: one of the files it watches must change, in a clone, in a worktree
+/// and with packed refs, and each must exist (a missing one would rebuild the binary every time).
+#[test]
+fn a_commit_always_changes_a_file_the_build_script_watches() {
+    use std::path::{Path, PathBuf};
+    let git = |dir: &Path, args: &[&str]| {
+        let identity = ["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false"];
+        let o = std::process::Command::new("git").current_dir(dir).args(identity).args(args).output().expect("git");
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    let read = |files: &[PathBuf]| -> Vec<Vec<u8>> { files.iter().map(|f| std::fs::read(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()))).collect() };
+    let commit_shows = |dir: &Path, state: &str| {
+        let files = build_script::commit_files(dir);
+        let before = read(&files);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "next"]);
+        assert_ne!(before, read(&files), "{state}: no watched file tells of the commit: {files:?}");
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, tree) = (tmp.path().join("repo"), tmp.path().join("tree"));
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    assert!(build_script::commit_files(&repo).iter().all(|f| f.is_file()), "a repository without a commit");
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    commit_shows(&repo, "a clone");
+    git(&repo, &["worktree", "add", "-q", "-b", "feat/side", tree.to_str().unwrap()]);
+    commit_shows(&tree, "a worktree");
+    git(&repo, &["pack-refs", "--all"]);
+    commit_shows(&repo, "a clone with packed refs");
+    git(&repo, &["pack-refs", "--all"]);
+    commit_shows(&tree, "a worktree with packed refs");
+    git(&tree, &["checkout", "-q", "--detach"]);
+    commit_shows(&tree, "a detached HEAD");
+    // A repository without reflogs: the branch itself is watched.
+    let bare_log = tmp.path().join("no-log");
+    std::fs::create_dir(&bare_log).unwrap();
+    git(&bare_log, &["init", "-q"]);
+    git(&bare_log, &["config", "core.logAllRefUpdates", "false"]);
+    git(&bare_log, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    commit_shows(&bare_log, "a repository without reflogs");
+    // Sources git cannot read a commit of: nothing to watch, and nothing that fails.
+    let unreadable = tmp.path().join("unreadable");
+    std::fs::create_dir(&unreadable).unwrap();
+    std::fs::write(unreadable.join(".git"), "not a repository").unwrap();
+    assert_eq!(build_script::commit_files(&unreadable), Vec::<PathBuf>::new());
+}
+
 #[test]
 fn usage_errors_exit_2() {
     assert_eq!(code(&run(&["convert", "--no-such-flag"])), 2);
