@@ -368,8 +368,9 @@ has no active request and an empty queue.
   saved by the deadline is lost.
 - **What never changes.** `commit`, `store_checkpoint`, `absorb_checkpoints`, `wanted_checkpoints` and
   `slot_view` pass straight through: the decode step and the prefill pass do not know the SSD prefix
-  cache exists. A slot released as `Faulted` is never spilled. `CachePolicy::Bypass` neither looks up
-  nor spills; `UseOnly` restores but does not spill.
+  cache exists. A slot released as `Faulted` is never spilled, and neither is one that began with a copy of its
+  rows (ARCHITECTURE.md §9.4). `CachePolicy::Bypass` neither looks up nor spills; `UseOnly` restores but does not
+  spill.
 - **Memory.** Everything is allocated when the store opens: three 32 MiB chunks, one 32 MiB read buffer,
   8 MiB of copy staging, and the index: 365 B per KV strip, 65 MB for 64 GiB of them
   ([Measured](#measured-on-spark-a)).

@@ -279,6 +279,29 @@ fn a_faulted_slot_is_never_written() {
     assert_eq!(e.restore_points(), [256, 299]);
 }
 
+/// Nor is a slot that began with a copy of it, whether its request had ended by then or ends later, and well.
+#[test]
+fn what_was_copied_from_a_faulted_request_is_never_written() {
+    let mut setup = Setup::default();
+    setup.pool.slots = 4;
+    let mut e = Engine::with(setup);
+    let doc = stream(1, 300);
+    let with = |id: u32| cat(&[&doc, &stream(id, 50)]);
+    let mut bad = e.acquire(&with(2), UseAndStore).unwrap();
+    while e.pass(&mut bad).unwrap() {}
+    assert_eq!(e.request(&with(3), &stream(4, 70)), 256);
+    let runs = e.acquire(&with(5), UseAndStore).unwrap();
+    assert_eq!((runs.restored, e.ssd().unsaved_slots), (256, 1), "one waits to be written");
+    e.finish(bad, &stream(6, 5), Outcome::Faulted);
+    e.finish(runs, &stream(7, 70), Outcome::Ok);
+    e.idle();
+    assert_eq!((e.restore_points(), e.ssd().unsaved_slots), (vec![], 0));
+    // Whoever reads the document again starts from the first token, and is written.
+    assert_eq!(e.request(&with(3), &stream(4, 70)), 0);
+    e.idle();
+    assert_eq!(e.restore_points(), [320, 349, 384]);
+}
+
 #[test]
 fn a_request_that_stores_nothing_does_not_cost_the_slot_its_spill() {
     for policy in [UseOnly, Bypass] {
