@@ -5,6 +5,8 @@
 #![allow(dead_code)]
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_format::tekken::TEKKEN_PATTERN;
@@ -644,6 +646,47 @@ pub fn build(name: &str, c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Seq> {
         "commit-message" => messages(&c.commits, tok),
         _ => unreachable!(),
     }
+}
+
+/// The sequences of one scenario.
+pub struct Scenario {
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub seqs: Vec<Seq>,
+}
+
+/// Every scenario in the vocabulary of `tok`, without the sequences that lack a prompt or an
+/// answer. `n` is the number of conversations made for the `chat` scenarios.
+pub fn scenarios(c: &Corpus, n: usize, tok: &mut Tok) -> Vec<Scenario> {
+    let mut all: Vec<Scenario> = SCENARIOS.iter().map(|&(name, kind, _)| Scenario { name, kind, seqs: build(name, c, n, tok) }).collect();
+    for s in &mut all {
+        s.seqs.retain(|q| q.prompt > 0 && q.prompt < q.tokens.len());
+    }
+    all
+}
+
+/// `f` of every scenario on `threads` threads, in the order of the scenarios.
+pub fn each<R: Send>(of: &[Scenario], threads: usize, f: impl Fn(&Scenario) -> R + Sync) -> Vec<R> {
+    let mut largest_first: Vec<usize> = (0..of.len()).collect();
+    largest_first.sort_by_key(|&i| std::cmp::Reverse(of[i].seqs.iter().map(|q| q.tokens.len()).sum::<usize>()));
+    let next = AtomicUsize::new(0);
+    let done: Vec<Mutex<Option<R>>> = of.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..threads.max(1) {
+            sc.spawn(|| {
+                while let Some(&i) = largest_first.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let r = f(&of[i]);
+                    *done[i].lock().expect("no thread panicked with it") = Some(r);
+                }
+            });
+        }
+    });
+    done.into_iter().map(|r| r.into_inner().expect("as above").expect("every scenario ran")).collect()
+}
+
+pub fn geomean(v: impl IntoIterator<Item = f64>) -> f64 {
+    let (sum, n) = v.into_iter().fold((0.0, 0), |(s, n), x| (s + x.ln(), n + 1));
+    (sum / n.max(1) as f64).exp()
 }
 
 pub fn tokenizers(tekken: Option<&str>) -> Result<Vec<Tok>, String> {

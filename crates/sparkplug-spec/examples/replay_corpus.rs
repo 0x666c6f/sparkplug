@@ -37,7 +37,7 @@ use sparkplug_spec::replay::{next_token_hits, replay_hybrid, replay_mtp, replay_
 use sparkplug_spec::{HybridConfig, HybridDrafter, LookupDrafter, StepCosts, MAX_ROWS};
 
 mod corpus;
-use corpus::{build, load, tokenizers, File, Seq, SCENARIOS};
+use corpus::{build, geomean, load, tokenizers, File, Seq, SCENARIOS};
 
 const USAGE: &str = "usage: replay_corpus [--rev REV] [--tekken PATH] [--k 1..7] [--mtp A1,A2] [--seed N] [--only SCENARIO] [--conversations N]";
 
@@ -243,11 +243,6 @@ fn range(v: impl Iterator<Item = f64> + Clone, digits: usize) -> String {
     format!("{lo:.digits$} to {hi:.digits$}")
 }
 
-fn geomean(v: impl Iterator<Item = f64>) -> f64 {
-    let (sum, n) = v.fold((0.0, 0), |(s, n), x| (s + x.ln(), n + 1));
-    (sum / n.max(1) as f64).exp()
-}
-
 type Measured<'a> = Vec<(&'a str, &'a str, Totals)>;
 
 /// What the text accepts of lookup drafts: at every match, then in the hybrid drafter's windows.
@@ -348,7 +343,7 @@ fn print_depths(measured: &Measured<'_>, tok: &str, k: usize) {
         let by_depth: Vec<String> = (0..k)
             .map(|d| if f.drafted_by_depth[d] > 0 { format!("{:.2}", f.accepted_by_depth[d] as f64 / f.drafted_by_depth[d] as f64) } else { "–".into() })
             .collect();
-        // The smallest order is 2: no match is shorter.
+        // The drafter takes no match of one token.
         let by_len: Vec<String> =
             f.by_match_len[1..].iter().map(|&(acc, ver)| if ver > 0 { format!("{:.2} ({ver})", acc as f64 / ver as f64) } else { "–".into() }).collect();
         println!("| `{name}` | {} | {} |", by_depth.join(" | "), by_len.join(" | "));

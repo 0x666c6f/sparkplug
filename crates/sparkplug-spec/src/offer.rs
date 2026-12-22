@@ -153,6 +153,11 @@ impl Copies {
         &self.chains[..if self.known { self.n } else { 0 }]
     }
 
+    /// The kinds of the drafts of each chain in [`offered`](Self::offered).
+    pub fn kinds(&self) -> &[[Kind; MAX_WINDOW_DRAFTS]] {
+        &self.kinds[..self.offered().len()]
+    }
+
     fn look_up(&mut self) {
         self.n = 0;
         let matched = self.index.longest_match();
