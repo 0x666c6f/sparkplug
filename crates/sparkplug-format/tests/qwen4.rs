@@ -562,14 +562,15 @@ fn the_released_model_as_an_artifact() {
     let r = released(FP8);
     let c = read(&r["config"], &r["generation_config"]).unwrap();
     let dims = Dims::from_params(&serde_json::to_vec(&c.to_canonical()).unwrap()).unwrap();
-    // Everything but the FP8 codes, and the whole; tensors; and the rows of a mix with gains, whole
-    // tiles in INT4. As released, everything but the codes is the BF16 of the checkpoint, 5,755,878,656 B
-    // without the scale of the table, the 2,925,568 B of the norms in FP32, and the rotation's 512 B.
-    released_as(&dims, RecipeId::FP8, [5_755_878_656 + 2_925_568 + 512, 59_299_816_192], 660, 260);
-    released_as(&dims, RecipeId::INT4_FP8, [2_592_444_672, 56_133_456_128], 662, 272);
+    // Everything but the FP8 codes, the whole, and what a token reads besides its experts; tensors; and
+    // the rows of a mix with gains, whole tiles in INT4. As released, everything but the codes is the
+    // BF16 of the checkpoint, 5,755,878,656 B without the scale of the table, the 2,925,568 B of the
+    // norms in FP32, and the rotation's 512 B.
+    released_as(&dims, RecipeId::FP8, [5_755_878_656 + 2_925_568 + 512, 59_299_816_192, 4_634_977_536], 660, 260);
+    released_as(&dims, RecipeId::INT4_FP8, [2_592_444_672, 56_133_456_128, 1_384_564_992], 662, 272);
 }
 
-fn released_as(dims: &Dims, recipe: RecipeId, bytes_in: [u64; 2], count: usize, mix_rows: u32) {
+fn released_as(dims: &Dims, recipe: RecipeId, bytes_in: [u64; 3], count: usize, mix_rows: u32) {
     let list = tensors(dims, recipe, None, None).unwrap();
     // The sizes of the metadata move the payload by less than a section's alignment.
     let plan = Plan::layout(dims.clone(), recipe, list, [2_000, 14_000_000, 4_000_000]);
@@ -617,9 +618,12 @@ fn released_as(dims: &Dims, recipe: RecipeId, bytes_in: [u64; 2], count: usize, 
     let (experts, table) = (bytes(&|s| matches!(s, SecKey::Experts(_))), bytes(&|s| s == SecKey::Ngram));
     let draft: u64 = t("mtp.moe.experts").bytes;
     let rest = plan.tensor_bytes() - experts - table - draft;
+    // The rotation is a table of 128 numbers, and the full head does without its screen.
+    let aside = ["head.q2.codes", "head.q2.params", "rope.inv_freq"].map(|n| plan.tensors.iter().find(|t| t.name == n).map_or(0, |t| t.bytes));
+    let read = bytes(&|s| matches!(s, SecKey::Trunk | SecKey::Head)) - aside.iter().sum::<u64>();
     eprintln!("{}: {} tensors, about {:.1} GB", recipe.name(), plan.tensors.len(), plan.file_bytes as f64 / 1e9);
     assert_eq!((experts, draft, table), (32_254_197_760, 806_354_944, 20_480_458_752));
-    assert_eq!(([rest, plan.tensor_bytes()], plan.tensors.len()), (bytes_in, count), "{}", recipe.name());
+    assert_eq!(([rest, plan.tensor_bytes(), read], plan.tensors.len()), (bytes_in, count), "{}", recipe.name());
 }
 
 /// The parameters an artifact stores say all that its tensors depend on, and are read strictly.
