@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stage: [fmt, clippy, cuda, test, kernels, sdk, tools, soak]
+        stage: [fmt, clippy, cuda, test, kernels, sdk, tools, hygiene, soak]
     env:
       RUST: 1.100.1
       CARGO_INCREMENTAL: 0
@@ -28,7 +28,8 @@ jobs:
           persist-credentials: false
           # The ledger names commits: `tools` looks them up in the whole history.
           fetch-depth: ${{ matrix.stage == 'tools' && '0' || '1' }}
-      - if: matrix.stage != 'tools'
+      # These two are Python alone.
+      - if: matrix.stage != 'tools' && matrix.stage != 'hygiene'
         run: rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt && rustup default "$RUST"
       # The tests of sparkplug-tp's `rdma` feature hold its declarations against <infiniband/verbs.h>.
       - if: matrix.stage == 'test'

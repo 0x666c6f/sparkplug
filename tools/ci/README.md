@@ -17,6 +17,7 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 | `soak` | [deploy/soak/soak.py](../../deploy/soak/soak.py) for five minutes on the reference backend and a tiny model: gate G-S1 but for its last clause, the speed, which means something on a device only. `test` has the same for half a minute |
 | `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models |
 | `tools` | the tests of [step_sim](../step_sim) and of the [ledger](../prod_bench/ledger.py), whose rows are checked too |
+| `hygiene` | [hygiene.py](hygiene.py) over every tracked file, after [its tests](test_hygiene.py): the documents of an open-source project are there, the files derived from spark.cu carry its MIT notice and are listed in [NOTICE](../../NOTICE), and no file names somebody's home directory or an address in a Tailscale network. It takes a second and needs neither Rust nor the toolkit |
 
 ## Skipping is a failure
 
