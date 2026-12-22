@@ -6,23 +6,23 @@ of [SPEC.md](SPEC.md) §6.2 (S1 engine, S2 kernel call, S3 artifact, and the HTT
 Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`, `[TOOL]`, `[ESTIMATE: derivation]`,
 `[ASSUMPTION]`, `[UNVERIFIED]`, `[GATE]`.
 
-**Status (2026-12-21).** The plan below is unchanged; what has been built and measured against it:
+**Status (2026-12-22).** The plan below is unchanged; what has been built and measured against it:
 
 | Milestone | State | Gates | Notes |
 |---|---|---|---|
 | M0 | done | G-F2 pass; G-F1 pass with CV-4 read as "INT4 equal except in exact-tie cells" (accepted for now, decision of 2026-12-21); G-C0 pass by re-plan (device tier, weights load in 1.35–1.45 s) | [M0_NOTES.md](M0_NOTES.md) |
-| M1 | in progress | G-N1 pass (P-11 read at kernel level, decision of 2026-12-21); G-N2 owed (no baseline dumps); G-D0 pass on tok/s (70.0 against 60 on a011a9b; 66.07 on 390dc3a, 60.9 at M1), its bandwidth clause not met (K03 187.3 GB/s, K06 161.8, K13 208.7 in the profile); G-P1 pass (1.648 s against 1.703 s on a011a9b; 1.692–1.698 s at M1); G-P2 pass (2.276 s against 2.325 s on a011a9b, a 2% margin that a busy host loses: 2.343 s at load 4–7; 2.314–2.319 s at M1) | [M1_NOTES.md](M1_NOTES.md), [M2_NOTES.md](M2_NOTES.md) §1 |
-| M2 | in progress | G-X1 pass (32 of 32 prompts identical); G-D1 fail (108.1 tok/s incl. TTFT against 110 on the baseline's c1 prompt, decode 111.1; baseline 92.94); G-D2 pass (101.8 against 79.74) — on a011a9b; G-Q1 pass (290 of 300, exact McNemar p = 1.0 against the baseline's 289, through the server on 4c5d14a); G-Q2 not run (the baseline's three `spark-real-bench` runs do not exist, §8) | [M2_NOTES.md](M2_NOTES.md) (device), [M2_CPU_NOTES.md](M2_CPU_NOTES.md), [M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md); L1 in the step (c1c672a), routed experts on a second stream (b3b8fd6, 7a06dff), K08 as lines (a011a9b); L2–L4 built, not in the step |
-| M3 | in progress | G-A2 pass (Needle at 32K, 3 of 3, through the server on 4c5d14a) | the server, its OpenAI contract and the prefix cache, built and tested on the reference backend ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md)). On the device through prod-bench (a011a9b): c1 103.99 tok/s incl. TTFT on its bench prompt; c4 and c8 about 67 tok/s aggregate, one B = 1 step per slot ([M2_NOTES.md](M2_NOTES.md) §10) |
+| M1 | in progress | G-N1 pass (P-11 read at kernel level, decision of 2026-12-21); G-N2 owed (no baseline dumps); G-D0 pass on tok/s (68.0 against 60 on 617613d at a host load of 8–11, 70.9 on 3abf9e1 at load 4; 60.9 at M1), its bandwidth clause not met (K03 187.3 GB/s, K06 161.8, K13 208.7 in the profile of a011a9b on a quiet host); G-P1 pass (1.644 s against 1.703 s on 617613d; 1.692–1.698 s at M1); G-P2 pass (2.270 s against 2.325 s on 617613d, a 2% margin that a busy host loses: 2.445 s while compile jobs ran; 2.314–2.319 s at M1) | [M1_NOTES.md](M1_NOTES.md), [M2_NOTES.md](M2_NOTES.md) §1 |
+| M2 | G-Q2 owed | G-X1 pass (32 of 32 prompts identical); **G-D1 pass** (112.8 tok/s incl. TTFT against 110 on the baseline's c1 prompt, decode 113.2; baseline 92.94); G-D2 pass (107.9 against 79.74) — on 617613d; G-Q1 pass (290 of 300, exact McNemar p = 1.0 against the baseline's 289, through the server on 4c5d14a, not repeated since); G-Q2 not run (the baseline's three `spark-real-bench` runs do not exist, §8) | [M2_NOTES.md](M2_NOTES.md) (device), [M2_CPU_NOTES.md](M2_CPU_NOTES.md), [M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md); L1 (c1c672a) and L3 (b809f2a) in the step, routed experts on a second stream (b3b8fd6, 7a06dff, de9ca23), step programs over up to eight slots (3682102 … 4546809). L2 needs a second copy of the drafter's experts in the artifact; L4 saves nothing in a replayed graph (M2_NOTES.md §9) |
+| M3 | in progress | G-A2 pass (Needle at 32K, 3 of 3, through the server on 617613d) | the server, its OpenAI contract and the prefix cache, built and tested on the reference backend ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md)). On the device through prod-bench (617613d, host load 13–21), incl. TTFT on its bench prompt: c1 105.30 tok/s, c4 256.43 and c8 329.33 aggregate; on distinct prompts 110.23, 224.06 and 290.51 ([M2_NOTES.md](M2_NOTES.md) §10) |
 
 M1 work items: 1–13, 15 and 17 are built and pass kernel parity on the real artifact; 14 runs on the
 device, the Q2 screen and rescore included (f39ed4a); 19 has `decode`, `prefill`, `exactness`,
 `kernels` and the kernel half of `parity` (plus `residency`); 20 is under way (K = 0 profile on
-390dc3a: K13 212.1 GB/s, K03 188.8, K06 158.7); 21 is done to the gate with 88–99 ms to spare; 16, 18 and 22 are not started (a per-kernel trace and profile
-exist in place of NVTX); 23 exists as a memory class but token readback goes through `spk_rt_copy`; 24: the kernels index rows through the
-slot records and decode windows of up to 8 rows are tested. Through the server, B > 1 runs end to end
-on the device as one B = 1 step per decoding slot a tick; the per-batch-size graphs (M2 item 3b) are
-not built.
+390dc3a: K13 212.1 GB/s, K03 188.8, K06 158.7); 21 is done to the gate with 55–59 ms to spare; 16, 18 and
+22 are not started (a per-kernel trace and profile exist in place of NVTX); 23 exists as a memory class but
+token readback goes through `spk_rt_copy`; 24 is done: a step program advances up to eight slots of up to
+three rows each in one pass over the weights (M2 item 3b), and `tests/batch.rs` holds every kernel to the
+bits a slot's rows have alone.
 
 ---
 
@@ -94,7 +94,7 @@ memory-mapped file from a kernel without a copy".
 | 12 | Residency spike: the runtime functions needed to probe, register, allocate and copy, plus one streaming-read kernel; every tier of [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3 timed on the real artifact | G-C0 | M |
 | 13 | Converter end to end on the real inputs: determinism, atomic write, `--verify`, `--inspect` | S3; CV-2, CV-6; G-F1 | M |
 | 14 | **Telemetry, default on** ([ADR-007](ADRs/ADR-007-telemetry.md)): `sparkplug-core::telemetry` (lock-free span ring, sub-ms histograms, exact quantiles, mode tag, `mean_a`, per-position MTP counters, prefix-cache outcome and exact cached tokens, KV and unified-memory gauges), Prometheus `/metrics`, `--trace-out` JSONL flight recorder on `run`/`serve`/`bench`, `bench --suite decode` with client-side event gaps | S1, HTTP; T-1…T-5 | M |
-| 15 | **Multi-slot continuous batching** ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised): `--max-concurrency` 1..16 (default 8), slot leases and prefix fork from busy slots, per-slot GDP rings, `BatchPlan` with graph sizes 1, 2, 4, 8 and the MTP policy (K = 2 at B ≤ 2, K = 0 above), `slot_ids[]`/`batch_size` in the C ABI and `SpkBatchView`/`SpkStagingView`; the B = 1 fast path unchanged | S1, S2; B-1…B-6 | M |
+| 15 | **Multi-slot continuous batching** ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised): `--max-concurrency` 1..16 (default 8), slot leases and prefix fork from busy slots, per-slot GDP rings, `BatchPlan` with graph sizes 1, 2, 4, 8 and the MTP policy (K = 2 at B ≤ 2, K = 0 above; since 2026-12-22 a graph per size and K = 2 up to three slots, one draft above), `slot_ids[]`/`batch_size` in the C ABI and `SpkBatchView`/`SpkStagingView`; the B = 1 fast path unchanged | S1, S2; B-1…B-6 | M |
 | 16 | Spark A trio carried in: `posix_fadvise(DONTNEED)` on every streamed converter read and on the sealed output (Track 2, −22.06 GiB page cache), prefill chunk default 8,192 rows (Track 2, +4.25 % at 8K), `TCP_NODELAY` on by default | S3, HTTP | L |
 
 Items 14–16 were added in M0 pass 2. They put the instruments in place *before* the first GPU number,
@@ -190,7 +190,7 @@ the prefill gate.
 | 2 | Speculation in the engine: windows of 1 + K rows, verification by equality, state-ring commit and rollback, position-keyed randomness; first on the reference backend | S1; G-X1 logic on the tiny fixture | M |
 | 3 | Step graph: capture and replay, step control block, slot records and batch views, fused and split shapes, start-up capture, eager fallback; the **B = 1 full-step graph with K = 2** is the default | S2, S1 | H |
 | 3a | **MTP verification graph per draft length L** (L = 0, 1, 2), captured as a continuation of the full-step K = 2 graph, so a short draft does not pay for unused verify rows | S2; G-X1 | M |
-| 3b | **Per-batch-size step graphs** B = 1, 2, 4, 8 (B = 2 with K = 2; B ≥ 3 with K = 0, the oMLX finding), padding to the next captured size, two launches above 8 | S2, S1; B-tests on GPU | M |
+| 3b | **Per-batch-size step graphs** B = 1, 2, 4, 8 (B = 2 with K = 2; B ≥ 3 with K = 0, the oMLX finding), padding to the next captured size, two launches above 8. As built: B = 1 … 8 without padding, K = 2 up to three slots and K = 1 above, by measurement ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)) | S2, S1; B-tests on GPU | M |
 | 4 | Q2 screen in the step, with its audit | P-13 | M |
 | 5 | Host sampler: logprobs, logit bias, penalties, temperature above 1 | S1 | M |
 | 6 | Step trace: time per kernel family, per-launch cost inside a graph, attribution of the residual — built on the M0 telemetry and the M1 `--profile-kernels` / NVTX instruments | bench | M |
@@ -203,7 +203,8 @@ the prefill gate.
 | 13 | Quality runs and paired analysis | G-Q1, G-Q2 | L |
 | 14 | Decode tuning to the gate | G-D1, G-D2 | H |
 
-Lever deltas are the `[ESTIMATE]`s of [SPEC.md](SPEC.md) §4.5 at 225 GB/s.
+Lever deltas are the `[ESTIMATE]`s of [SPEC.md](SPEC.md) §4.5 at 225 GB/s. Measured in the step
+([M2_NOTES.md](M2_NOTES.md) §9): L1 took 0.30 ms off the ITL p50, L3 0.29 ms. L2 and L4 are not in the step.
 
 **The arithmetic M2 has to make true** `[ESTIMATE, SPEC.md §4.3–4.5]`:
 

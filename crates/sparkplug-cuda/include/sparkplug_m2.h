@@ -53,7 +53,8 @@ enum { SPK_SG_ADVANCE = 1u,   /* move next_drafts[] into the window: the next st
 /* The staging buffer starts with its SpkStagingView; the record ring follows at this offset. */
 #define SPK_SG_RING_OFFSET 128u
 
-/* Largest batch of one graph: decode kernels take at most 8 rows per launch. */
+/* Largest batch of one graph here. The engine's own step programs take up to 8 entries of up to 3
+ * rows (SpkStepCtl per entry, `entry_rows` in the launcher structs). */
 enum { SPK_SG_MAX_ENTRIES = 8 };
 
 /* Arguments of the two glue launchers. `ctls` and `entry_slots` are the working records a step
@@ -141,7 +142,7 @@ SpkStatus spk_sg_end(SpkRt*, const SpkSgArgs*);
  * belongs to spk_m2_draft_head_screen (levers::sink routes it there). */
 #define SPK_M2_HEAD_DRAFT 1u
 
-enum { SPK_M2_SCREEN_ROWS = 4,            /* activation rows of one call */
+enum { SPK_M2_SCREEN_ROWS = 4,            /* activation rows of a call of one entry */
        SPK_M2_SCREEN_BLOCKS = 64,         /* blocks of the screen kernel: one running maximum each */
        SPK_M2_SCREEN_LEVELS = 6,          /* margins tried: m, m/2, m/4, m/8, m/16, then 0 (ties of the best) */
        SPK_M2_SCREEN_CAP = 512,           /* largest `cap` */
@@ -165,7 +166,8 @@ enum { SPK_M2_SCREEN_ROWS = 4,            /* activation rows of one call */
  *   logits, min_rank are ignored.
  *
  * It never sets SCREEN_OVERFLOW: a draft the screen misses costs an accepted token, never a wrong
- * one, because the trunk verifies every draft. rows <= SPK_M2_SCREEN_ROWS, cap <= SPK_M2_SCREEN_CAP,
+ * one, because the trunk verifies every draft. rows <= SPK_M2_SCREEN_ROWS, or up to
+ * SPK_MAX_ENTRIES rows of several entries (entry_rows != 0); cap <= SPK_M2_SCREEN_CAP,
  * V <= SPK_M2_SCREEN_MAX_VOCAB in sixteens, D <= SPK_M2_SCREEN_MAX_D in sixty-fours. */
 SpkStatus spk_m2_draft_head_screen(SpkRt*, const SpkHeadArgs*);
 

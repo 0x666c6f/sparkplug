@@ -35,7 +35,8 @@ pub const SPK_BV_FIRST_MASK: u32 = 0x1F;
 pub const SPK_CTL_IN_PADDING: u32 = 0x8000_0000;
 /// The staging buffer starts with its `SpkStagingView`; the record ring follows at this offset.
 pub const SPK_SG_RING_OFFSET: u64 = 128;
-/// Largest batch of one graph: decode kernels take at most 8 rows per launch.
+/// Largest batch of one graph here. The engine's own step programs take up to 8 entries of up to 3
+/// rows (`entry_rows` in the launcher structs).
 pub const SPK_SG_MAX_ENTRIES: u32 = 8;
 /// Drafts a window can hold besides the committed token.
 pub const MAX_DRAFTS: u32 = 7;
