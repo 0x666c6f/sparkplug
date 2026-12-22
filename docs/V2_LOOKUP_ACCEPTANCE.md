@@ -473,6 +473,19 @@ Other draws move the first column by 0.2 points. They move the model's answers, 
 +1.8 % and +4.1 % with 3 rows, +9.4 % and +12.3 % with 4, and +21.1 % and +24.9 % with 8. So 4 rows are right at the bar
 there. What is still missing for a final word is in §8.
 
+**The verdict is the same at every price a row may have.** §4 goes by the line, the dearest of the three price lists there
+are for a window of more than 3 rows ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6). The same replays at the two others
+(`--costs`), the gains with windows of 3, 4 and 8 rows beside the fitted stand-in `[ESTIMATE]`:
+
+| Price list | 8 rows, ms | This repository, 17 scenarios | The model's own texts | E-M2: grounded, this repository | E-M2: the model's JSON answers |
+|---|---:|---|---|---|---|
+| The line | 28.05 | +2.7 %, +10.5 %, +24.8 % | −0.3 %, +1.6 %, +3.7 % | +4.2 %, +17.0 %, +42.8 % | +1.8 %, +10.3 %, +21.4 % |
+| The batch fit | 26.31 | +5.1 %, +13.3 %, +28.3 % | +0.5 %, +2.4 %, +4.5 % | +7.7 %, +21.2 %, +48.5 % | +5.5 %, +13.7 %, +26.1 % |
+| The step model | 24.90 | +5.0 %, +14.0 %, +33.4 % | +0.4 %, +2.7 %, +5.7 % | +7.6 %, +22.4 %, +57.6 % | +5.5 %, +14.8 %, +32.4 % |
+
+So the gains of §4 are the least of the three. The steps of a lone stream speak for the cheaper lists: the line has the time
+of the MTP drafter in its rows, and a lookup row needs none of it.
+
 **E-S2**, the run on the device that follows, also allows no more than 1 % of loss on the bench prompt. `long-prompt` is
 text behind the prompts that main times its batches with, and it is short, so the draws decide. Over six sets of them
 lookup changes its rate by −1.7 % to +0.9 % with windows of 3 rows, by −1.2 % to +2.6 % with 4 and by −0.7 % to +2.7 %
@@ -987,8 +1000,8 @@ The figures of E-M3 and E-M4 are the baseline's, and [V2_SPEC_TREE.md](V2_SPEC_T
   `[ASSUMPTION]`. The model's own texts have no edits and no tool calls, and mostly no prompts. What E-M2 asks for is a
   quality run that keeps its prompts, on code edits, quoting and tool calls. `replay_corpus --text` reads it as it is.
 - **No window of one stream with more than 3 rows has been timed**, and no step with lookup drafts at all. The times past 3
-  rows are the line's, drawn on. For 8 rows the step model has 24.05 ms, the batch fit 26.31 and the line 28.05. The gains
-  of K ≤ 7 go by the dearest of them.
+  rows are the line's, drawn on. For 8 rows the step model has 24.90 ms, the batch fit 26.31 and the line 28.05. The gains
+  of K ≤ 7 go by the dearest of them, and §4.6 has them at the others.
 - **The fitted stand-in is a fit** (§4.5), to two runs of one set of tasks. Beside a drafter that is less good at copies
   lookup gains more, up to what stands under "at most". Only a run on the device can tell: E-S2 of
   [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md).
@@ -1010,6 +1023,7 @@ TEXTS="$TEK --text $RUN1 --text $RUN2 --text $PASS --prompts $PROMPTS --text mat
 run replay_corpus -- $REPO                       # §3.1 to §3.3, §4.1, and K ≤ 3 and K ≤ 7 of §4.2 and §4.6
 run replay_corpus -- $REPO --k 2                 # K ≤ 2 of §4.2 and §4.6
 run replay_corpus -- $REPO --mtp 0.5205,0.4342   # §4.3
+run replay_corpus -- $REPO --costs fit           # the price lists of §4.6: also `model`, with $TEXTS, and with --k 2
 run replay_corpus -- --rev d2bea75               # pieces and tiny of §4.4
 run replay_corpus -- $TEXTS                      # §3.4 and §4.6; with --k 2 its first line
 run census -- --utc-offset 1 --run $LOG1 $RUN1 --run $LOG2 $RUN2 $TEK   # §4.5

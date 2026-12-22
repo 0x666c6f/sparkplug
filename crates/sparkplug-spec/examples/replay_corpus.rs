@@ -18,7 +18,8 @@
 //! - `[ESTIMATE]`: everything in ms or tokens per second, and everything that depends on the MTP
 //!   drafter. A step costs what main has timed, a line of 12.75 ms and 1.913 ms per row
 //!   (`StepCosts::measured`, docs/V2_SPEC_TREE.md §2.6): measured up to 3 rows for a lone stream, an
-//!   estimate beyond. The MTP drafter only the model can run: [`SimulatedMtp`] stands in for it at the
+//!   estimate beyond. `--costs fit` and `--costs model` have the two cheaper price lists there are for a
+//!   window of more rows, the batch fit and the step model. The MTP drafter only the model can run: [`SimulatedMtp`] stands in for it at the
 //!   acceptance `--mtp A1,A2` gives: `A1` of the first drafts, and `A2` of the second drafts behind a
 //!   first one that is right. A rate counted over every second draft made is `A1 × A2`. What the hybrid
 //!   drafter gains is against the MTP drafter alone over the same draws, so that the luck of the draws
@@ -38,14 +39,16 @@
 //! `tekken.json` of the real vocabulary instead of both.
 use std::process::ExitCode;
 
+use sparkplug_spec::batch::BatchCosts;
 use sparkplug_spec::lookup::{LookupConfig, LEN_BUCKETS};
+use sparkplug_spec::projection::{Head, StepModel};
 use sparkplug_spec::replay::{next_token_hits, replay_hybrid, replay_mtp, replay_with, HybridReport, ReplayConfig, ReplayReport, SimulatedMtp, StandIn};
 use sparkplug_spec::{HybridConfig, HybridDrafter, LookupDrafter, StepCosts, MAX_ROWS};
 
 mod corpus;
 use corpus::{each, geomean, Input, Scenario, Seq};
 
-const USAGE: &str = "[--k 1..7] [--mtp A1,A2] [--seed N] [--only SCENARIO] [--conversations N]";
+const USAGE: &str = "[--k 1..7] [--mtp A1,A2] [--seed N] [--costs line|fit|model] [--only SCENARIO] [--conversations N]";
 
 /// The windows the device's kernels compute exactly today, and those of a batch of two.
 const K_DEVICE: usize = 3;
@@ -59,12 +62,20 @@ struct Args {
     input: Input,
     k: usize,
     mtp: SimulatedMtp,
+    costs: StepCosts,
     only: Option<String>,
     conversations: usize,
 }
 
+impl Args {
+    /// Up to `k` drafts per window, and what a step of them costs.
+    fn model(&self, k: usize) -> ReplayConfig {
+        ReplayConfig { max_drafts: k, costs: Some(self.costs), ..ReplayConfig::new(1) }
+    }
+}
+
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { input: Input::default(), k: 7, mtp: SimulatedMtp::LIVE, only: None, conversations: 64 };
+    let mut a = Args { input: Input::default(), k: 7, mtp: SimulatedMtp::LIVE, costs: StepCosts::measured(), only: None, conversations: 64 };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} takes a value"));
         match arg.as_str() {
@@ -78,6 +89,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .ok_or("--mtp takes the acceptance of the first draft, and of the second where the first is right: 0.65,0.62")?;
             }
             "--seed" => a.mtp.seed = value()?.parse::<u32>().map_err(|_| "--seed takes a number")?.into(),
+            "--costs" => {
+                a.costs = match value()?.as_str() {
+                    "line" => StepCosts::measured(),
+                    "fit" => BatchCosts::device().alone(),
+                    "model" => StepCosts::of(&StepModel::REFERENCE, Head::Screen),
+                    other => return Err(format!("--costs is line, fit or model, not {other}")),
+                }
+            }
             "--conversations" => a.conversations = value()?.parse().map_err(|_| "--conversations takes a number")?,
             "-h" | "--help" => return Err(String::new()),
             _ if a.input.take(&arg, &mut value)? => {}
@@ -88,11 +107,6 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         return Err("--k is 1 to 7: the drafts of one window".into());
     }
     Ok(a)
-}
-
-/// Up to `k` drafts per window, and what a step of them costs.
-fn model(k: usize) -> ReplayConfig {
-    ReplayConfig { max_drafts: k, costs: Some(StepCosts::default()), ..ReplayConfig::new(1) }
 }
 
 /// The two stand-ins for the MTP drafter: `mtp`, and the one fitted to the baseline's logs.
@@ -178,8 +192,8 @@ struct MtpAlone {
 }
 
 impl MtpAlone {
-    fn of(mtp: &SimulatedMtp) -> MtpAlone {
-        let ([a, b], cfg) = (mtp.acceptance.map(f64::from), model(2));
+    fn of(args: &Args) -> MtpAlone {
+        let ([a, b], cfg) = (args.mtp.acceptance.map(f64::from), args.model(2));
         MtpAlone { tokens: 1.0 + a + a * b, step_ms: cfg.step_ms(2) + 2.0 * cfg.draft_step_ms() }
     }
 
@@ -190,14 +204,14 @@ impl MtpAlone {
 
 /// Each drafter runs over the scenario's sequences in turn, as one engine slot serves its requests:
 /// the index starts afresh with each prompt, what was learned of acceptance carries over.
-fn bounded(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Bounded, String> {
+fn bounded(seqs: &[Seq], k: usize, args: &Args) -> Result<Bounded, String> {
     let e = |e: sparkplug_spec::SpecError| e.to_string();
-    let model = model(k);
+    let model = args.model(k);
     // Beside MTP a step with lookup drafts also keeps the MTP block's KV rows, where they are not in its cost.
     let beside: Vec<f64> = (0..=k).map(|n| model.step_ms(n) + if n > 0 { model.draft_step_ms() } else { 0.0 }).collect();
     let mut every_match = LookupDrafter::new(model.lookup, k).map_err(e)?;
-    let mut gate = LookupDrafter::new(model.lookup, k).map_err(e)?.economic_over(&beside, MtpAlone::of(mtp).tok_s()).map_err(e)?;
-    let hybrid = || HybridDrafter::new(HybridConfig { max_drafts: k, ..HybridConfig::default() }).map_err(e);
+    let mut gate = LookupDrafter::new(model.lookup, k).map_err(e)?.economic_over(&beside, MtpAlone::of(args).tok_s()).map_err(e)?;
+    let hybrid = || HybridDrafter::new(HybridConfig { max_drafts: k, costs: args.costs, ..HybridConfig::default() }).map_err(e);
     let (mut alone, mut both, mut fitted) = (hybrid()?, hybrid()?, hybrid()?);
     let none = HybridReport::default();
     let mut b = Bounded { every_match: empty(), alone: none, beside: none, fitted: none, gate: empty() };
@@ -207,7 +221,7 @@ fn bounded(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Bounded, String
             d.begin(prompt);
             add(into, &replay_with(d, &s.tokens, &cfg).map_err(e)?);
         }
-        let [live, logged] = stand_ins(mtp).map(|m| Some(m.of_request(i)));
+        let [live, logged] = stand_ins(&args.mtp).map(|m| Some(m.of_request(i)));
         for (d, mtp, into) in [(&mut alone, None, &mut b.alone), (&mut both, live, &mut b.beside), (&mut fitted, logged, &mut b.fitted)] {
             d.begin(prompt);
             replay_hybrid(d, &s.tokens, s.prompt, mtp, into).map_err(e)?;
@@ -216,15 +230,16 @@ fn bounded(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Bounded, String
     Ok(b)
 }
 
-fn measure(seqs: &[Seq], k: usize, mtp: &SimulatedMtp) -> Result<Totals, String> {
+fn measure(seqs: &[Seq], args: &Args) -> Result<Totals, String> {
+    let k = args.k;
     let e = |e: sparkplug_spec::SpecError| e.to_string();
-    let (device, full, none) = (bounded(seqs, on_device(k), mtp)?, bounded(seqs, k, mtp)?, HybridReport::default());
+    let (device, full, none) = (bounded(seqs, on_device(k), args)?, bounded(seqs, k, args)?, HybridReport::default());
     let mut t = Totals { seqs: seqs.len(), prompt: 0, device, full, mtp: none, mtp_fitted: none, hits: (0, 0, 0), mean_a: vec![], bytes: 0, tokens: 0 };
-    let cfg = model(k);
+    let cfg = args.model(k);
     let mut every_match = LookupDrafter::new(cfg.lookup, k).map_err(e)?;
     for (i, s) in seqs.iter().enumerate() {
-        for (mtp, into) in stand_ins(mtp).into_iter().zip([&mut t.mtp, &mut t.mtp_fitted]) {
-            replay_mtp(&s.tokens, s.prompt, mtp.of_request(i), &StepCosts::default(), into).map_err(e)?;
+        for (mtp, into) in stand_ins(&args.mtp).into_iter().zip([&mut t.mtp, &mut t.mtp_fitted]) {
+            replay_mtp(&s.tokens, s.prompt, mtp.of_request(i), &args.costs, into).map_err(e)?;
         }
         every_match.begin(&s.tokens[..s.prompt]);
         t.mean_a.push(replay_with(&mut every_match, &s.tokens, &ReplayConfig { prompt_tokens: s.prompt, ..cfg }).map_err(e)?.mean_a());
@@ -298,8 +313,9 @@ fn print_acceptance(measured: &Measured<'_>, tok: &str, k: usize) {
 }
 
 /// The hybrid drafter beside the simulated MTP drafter.
-fn print_estimates(measured: &Measured<'_>, tok: &str, k: usize, mtp: &MtpAlone) {
-    let (alone, cfg) = (mtp.tok_s(), model(2));
+fn print_estimates(measured: &Measured<'_>, tok: &str, args: &Args) {
+    let (k, mtp, cfg) = (args.k, MtpAlone::of(args), args.model(2));
+    let alone = mtp.tok_s();
     println!("\n## Tokenizer `{tok}`: the hybrid drafter beside a simulated MTP drafter [ESTIMATE]\n");
     println!("Δ is against the MTP drafter alone over the same draws: {alone:.1} tok/s but for their luck. \"Gate\" is the drafter before it, `LookupDrafter::economic_over`, in an engine that makes no MTP drafts on demand; \"every match\" drafts whenever there is one. Both take the MTP drafter at its mean.\n");
     let columns = |k| format!("K ≤ {k}: lookup steps | tokens per lookup step | tokens per step | tok/s | Δ | gate, tok/s");
@@ -414,15 +430,16 @@ fn print_depths(measured: &Measured<'_>, tok: &str, k: usize) {
 fn run(a: &Args) -> Result<(), String> {
     let (mut toks, source) = a.input.load()?;
     println!("Corpus: {source}.\n");
-    let (lookup, model, alone) = (LookupConfig::default(), model(a.k), MtpAlone::of(&a.mtp));
+    let (lookup, model, alone) = (LookupConfig::default(), a.model(a.k), MtpAlone::of(a));
     println!(
-        "Lookup index of {} tokens, orders {:?}. A step of one stream [ESTIMATE past 3 rows]: {:.2} ms at K = 0, {:.2} ms at K = {K_DEVICE}, {:.2} ms at K = {}, what the MTP block does in it included. MTP drafter simulated at {:.1} % and {:.1} %: alone {:.3} tokens per {:.2} ms step, {:.1} tok/s [ESTIMATE].\n",
+        "Lookup index of {} tokens, orders {:?}. A step of one stream [ESTIMATE past 3 rows]: {:.2} ms at K = 0, {:.2} ms at K = {K_DEVICE}, {:.2} ms at K = {}{}. MTP drafter simulated at {:.1} % and {:.1} %: alone {:.3} tokens per {:.2} ms step, {:.1} tok/s [ESTIMATE].\n",
         lookup.capacity,
         lookup.orders,
         model.step_ms(0),
-        StepCosts::default().window_ms[K_DEVICE],
+        a.costs.window_ms[K_DEVICE],
         model.step_ms(a.k),
         a.k,
+        if model.draft_step_ms() > 0.0 { "" } else { ", what the MTP block does in it included" },
         100.0 * a.mtp.acceptance[0],
         100.0 * a.mtp.acceptance[1],
         alone.tokens,
@@ -436,10 +453,10 @@ fn run(a: &Args) -> Result<(), String> {
         if all.is_empty() {
             return Err("no such scenario".into());
         }
-        let totals = each(&all, a.input.threads, Scenario::tokens, |s| measure(&s.seqs, a.k, &a.mtp));
+        let totals = each(&all, a.input.threads, Scenario::tokens, |s| measure(&s.seqs, a));
         let measured = all.iter().zip(totals).map(|(s, t)| Ok((s.name, s.kind, t?))).collect::<Result<Vec<_>, String>>()?;
         print_acceptance(&measured, tok.name(), a.k);
-        print_estimates(&measured, tok.name(), a.k, &alone);
+        print_estimates(&measured, tok.name(), a);
         print_depths(&measured, tok.name(), a.k);
         scenarios = all.iter().map(|s| (s.name, s.kind)).collect();
     }

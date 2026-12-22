@@ -110,7 +110,7 @@ lets any accepted path, not only a prefix of the window, become the committed st
   | of that, its JSON answers | 126.9 | 140.0: +10.3 % | 154.0: +21.4 % |
 
   So E-M2 of ADR-012 says GO for one stream with windows of 4 rows or more. With 3 rows, as the engine runs today, the
-  grounded scenarios gain 4.2 % and the JSON answers 1.8 %, which is no GO.
+  grounded scenarios gain 4.2 % and the JSON answers 1.8 %, which is no GO. It says the same at every price a row may have.
 - **The depth and the shape of a window are picked anew every step** (§4.5): by what is known of each draft
   before it is verified, and by what its row costs. Chains that join the drafts of both drafters gain 0.2 %
   with windows of up to 3 drafts and 0.4 % with up to 7, and trees no more than that `[ESTIMATE]`
