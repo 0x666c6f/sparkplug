@@ -315,7 +315,7 @@ fn metrics_fill_in_what_no_span_says() {
 }
 
 #[test]
-fn without_telemetry_the_rates_are_unknown_and_not_zero() {
+fn what_nobody_records_is_unknown_and_not_zero() {
     let mut b = Bench::new();
     b.s.records = false;
     // It has a request, and says nothing.
@@ -323,8 +323,9 @@ fn without_telemetry_the_rates_are_unknown_and_not_zero() {
     b.run(20, SECOND, &mut |f| f.rest(SECOND));
     let f = b.s.frame();
     assert_eq!((f.decode.tokens_per_s, f.prefill.tokens_per_s, f.latency.itl_us), (Rate::default(), Rate::default(), None));
+    let unknown = |id: &str| f.memory.rows.iter().find(|r| r.id == id).is_some_and(|r| r.reserved_bytes > 0 && r.used_bytes.is_none());
+    assert!(["kv", "checkpoints"].into_iter().all(unknown) && f.memory.available_bytes > 0, "{:?}", f.memory);
     assert_eq!(b.opened, Vec::<String>::new(), "nobody can say that it is stuck");
-    assert!(f.memory.available_bytes > 0);
 }
 
 /// The requirement: a tick at sixteen streams with a viewer takes less than 2 ms on this machine. And its memory does not grow.
@@ -392,7 +393,7 @@ impl Watching {
     fn new(engine: &Arc<Engine>) -> Watching {
         let Sources { exposition, facts, weights, plan, .. } = sources(engine);
         let telemetry = engine.telemetry();
-        let fixed = Fixed { facts, weights, plan, records: true, epoch_unix_us: telemetry.epoch_unix_us() };
+        let fixed = Fixed { facts, weights, plan, records: telemetry.enabled(), epoch_unix_us: telemetry.epoch_unix_us() };
         let probe = Probe {
             engine: engine.clone(),
             exposition,
@@ -513,6 +514,30 @@ fn requests_that_wait_are_counted_and_where_the_engine_tells_of_them_shown() {
     assert_eq!((ended(waited), ended(left)), (Some("length"), tells.then_some("cancelled")));
     let refused: Vec<_> = w.s.table.recent().filter(|r| r.finish.as_deref() == Some("rejected")).map(|r| (r.prompt_tokens, r.output_tokens, r.slot)).collect();
     assert_eq!(refused.last().copied(), tells.then_some((50, 0, None)), "{refused:?}");
+}
+
+/// `--no-telemetry`: the engine still counts its requests and their tokens, and each request that runs holds one slot.
+#[test]
+fn an_engine_that_records_nothing_still_counts() {
+    let engine = Arc::new(engine_with(|c| c.telemetry.enabled = false));
+    let mut w = Watching::new(&engine);
+    (0..2).for_each(|_| _ = engine.submit(request(1, 40, 8)).unwrap().collect_blocking());
+    w.settle();
+    let f = w.s.frame();
+    assert_eq!((f.decode.tokens_total, f.prefill.computed_total + f.prefill.restored_total), (16, 80));
+    assert_eq!(f.prefill.restored_total, engine.stats().cached_tokens);
+    assert_eq!((f.load.slots_leased, f.requests.len(), f.decode.tokens_per_s), (0, 0, Rate::default()));
+    // Once more if the machine was so slow that the request was done before the sampler looked.
+    let seen = (0..20).any(|_| {
+        let mut g = engine.submit(request(2, 40, 1_000)).unwrap();
+        while g.next_blocking().is_none() {}
+        w.tick();
+        let f = w.s.frame();
+        let rings = f.memory.rows.iter().find(|r| r.id == "rings").unwrap();
+        assert_eq!((f.load.slots_leased, rings.used_bytes), (f.load.active, Some(f.load.active as u64 * w.s.facts.ring_bytes_per_slot)));
+        f.load.active == 1
+    });
+    assert!(seen, "a moment in which one request runs");
 }
 
 /// The requirement: a reader that falls a whole ring behind says so, and shows no request that is over.

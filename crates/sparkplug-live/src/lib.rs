@@ -464,7 +464,8 @@ impl Probe {
         input.second = every(1);
         if input.second {
             // After the spans: a request that this count leaves out is over.
-            let (stats, state) = (self.engine.stats(), telemetry.state());
+            let (stats, state, recorded) = (self.engine.stats(), telemetry.state(), telemetry.enabled());
+            let computed = stats.prompt_tokens.saturating_sub(stats.cached_tokens);
             let mut of_streams = std::mem::take(&mut input.sensed.verdicts);
             verdicts.of_now(&mut of_streams);
             input.sensed = Sensed {
@@ -472,7 +473,9 @@ impl Probe {
                 queued: stats.queued,
                 graphs: stats.step_graphs,
                 checkpoints: state.checkpoints,
-                leased: state.slots_leased as u32,
+                // One that records nothing does not publish this either. Each request that runs holds one slot.
+                leased: if recorded { state.slots_leased as u32 } else { stats.active },
+                totals: if recorded { [0; 3] } else { [stats.generated_tokens, computed, stats.cached_tokens] },
                 machine: self.host.machine().unwrap_or_default(),
                 process: self.host.process().unwrap_or_default(),
                 sensors: self.sensor.as_mut().map(Sensor::read),

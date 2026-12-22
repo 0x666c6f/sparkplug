@@ -102,6 +102,8 @@ impl MemoryPlan {
 
 /// What the rows are filled from.
 pub(crate) struct Readings<'a> {
+    /// Whether the engine records anything (`--no-telemetry`): what its slots and checkpoints hold is not known otherwise.
+    pub records: bool,
     pub machine: Machine,
     pub process: Process,
     pub vram: Option<Vram>,
@@ -148,11 +150,12 @@ impl Ledger {
         let place = if self.plan.on_device { Place::Device } else { Place::Host };
         let row = |id: &str, place, reserved_bytes, used_bytes| MemoryRow { id: id.into(), place, reserved_bytes, used_bytes };
         let all = |id: &str, place, bytes| row(id, place, bytes, Some(bytes));
+        let recorded = |bytes: u64| r.records.then_some(bytes);
         let mut out = vec![
             if self.plan.on_device { row("weights", place, p.weights, Some(self.tensors)) } else { row("weights", Place::PageCache, p.weights, None) },
-            row("kv", place, p.kv, Some(r.slots.iter().map(|s| s.kv_bytes).sum())),
+            row("kv", place, p.kv, recorded(r.slots.iter().map(|s| s.kv_bytes).sum())),
             row("rings", place, p.rings, Some(r.leased as u64 * self.ring_per_slot)),
-            row("checkpoints", place, p.checkpoints, Some(r.checkpoints)),
+            row("checkpoints", place, p.checkpoints, recorded(r.checkpoints)),
             all("pass_records", place, p.pass_records),
             all("scratch", place, p.scratch()),
             all("control", place, p.control),
@@ -443,6 +446,7 @@ pub(crate) mod tests {
 
     fn readings(page: &Page) -> Readings<'_> {
         Readings {
+            records: true,
             machine: Machine { total: 128 << 30, available: 70 << 30, ..Default::default() },
             process: Process { anonymous: 400 << 20, ..Default::default() },
             vram: None,

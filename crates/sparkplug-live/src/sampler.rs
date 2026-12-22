@@ -63,6 +63,9 @@ pub(crate) struct Sensed {
     pub graphs: u64,
     pub checkpoints: u64,
     pub leased: u32,
+    /// Tokens written, computed and restored, as an engine that records nothing still counts them: those written at the end of each
+    /// request, and with the last token of each prompt among the computed.
+    pub totals: [u64; 3],
     pub machine: Machine,
     pub process: Process,
     pub sensors: Option<Sensors>,
@@ -310,11 +313,12 @@ impl Sampler {
             self.prompts.track.total().max(of("sparkplug_prefill_rows_total")),
             self.table.restored().max(of("sparkplug_prompt_tokens_cached_total")),
         ];
-        self.totals = std::array::from_fn(|i| self.totals[i].max(now[i]));
+        self.totals = std::array::from_fn(|i| self.totals[i].max(now[i]).max(self.sensed.totals[i]));
     }
 
-    fn readings<'a>(sensed: &Sensed, table: &Table, page: &'a Page, mapped: &'a Mapped) -> Readings<'a> {
+    fn readings<'a>(records: bool, sensed: &Sensed, table: &Table, page: &'a Page, mapped: &'a Mapped) -> Readings<'a> {
         Readings {
+            records,
             machine: sensed.machine,
             process: sensed.process,
             vram: sensed.sensors.as_ref().and_then(|s| s.vram),
@@ -327,7 +331,7 @@ impl Sampler {
     }
 
     fn memory(&self) -> Memory {
-        self.ledger.memory(Self::readings(&self.sensed, &self.table, &self.page, &self.mapped))
+        self.ledger.memory(Self::readings(self.records, &self.sensed, &self.table, &self.page, &self.mapped))
     }
 
     fn second(&mut self, ending: &Ending) {
@@ -343,7 +347,7 @@ impl Sampler {
         let work = running > 0 || self.table.rows() > 0;
         self.worked |= work;
         self.work_since = self.work_since.or(Some(now)).filter(|_| work);
-        self.ledger.second(now, &Self::readings(&self.sensed, &self.table, &self.page, &self.mapped), self.worked);
+        self.ledger.second(now, &Self::readings(self.records, &self.sensed, &self.table, &self.page, &self.mapped), self.worked);
         self.judge(running);
         let column = self.column();
         self.history.push(&column, self.unix_ms);
@@ -414,7 +418,7 @@ impl Sampler {
             itl_p95_us: us(itl, |d| d.p95),
             itl_p99_us: us(itl, |d| d.p99),
             available_bytes: known.then_some(m.available_bytes as f64),
-            kv_used_bytes: used("kv").filter(|_| self.records),
+            kv_used_bytes: used("kv"),
             host_anon_bytes: used("host_anon").filter(|b| *b > 0.0),
             page_cache_bytes: known.then_some(m.page_cache_bytes as f64),
             bandwidth_bytes_per_s: self.bandwidth().map(|b| b.bytes_per_s),
