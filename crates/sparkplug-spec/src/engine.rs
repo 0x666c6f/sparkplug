@@ -79,15 +79,19 @@ pub fn factory<D: HostDrafter + Clone + Sync + 'static>(proto: D) -> HostDrafter
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hybrid::HybridConfig;
+    use crate::hybrid::{HybridConfig, StepCosts};
     use crate::lookup::LookupConfig;
+    use crate::projection::{Head, StepModel};
     use crate::shape::Shape;
 
     #[test]
     fn a_joined_window_holds_the_mtp_drafts_the_engine_hands_over() {
+        // At the prices of the step model. By the line a third draft pays behind no match this short, and
+        // behind a longer one the copy needs no MTP drafts to be worth the step.
+        let costs = StepCosts::of(&StepModel::REFERENCE, Head::Screen);
         let propose = |shape, mtp: &[TokenId]| {
             let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
-            let mut d = HybridDrafter::new(HybridConfig { lookup, shape, ..Default::default() }).unwrap();
+            let mut d = HybridDrafter::new(HybridConfig { lookup, shape, costs, ..Default::default() }).unwrap();
             HostDrafter::begin(&mut d, &[7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 7, 8]);
             let mut out = [0; MAX_WINDOW_DRAFTS];
             let n = d.propose_beside(Some(MtpWindow { drafts: mtp, most: 2 }), &mut out);
