@@ -131,6 +131,12 @@ static SpkStatus call(SpkRt* rt, const char* op) {
     a.plain_in = mem(), a.weight_a = mem(), a.out_a = mem();
     return spk_k_resid_norm(rt, &a);
   }
+  if (!std::strcmp(op, "first")) { /* the stream's first matrix behind a fork */
+    rt->forked = rt->room = 1;
+    const SpkStatus st = call(rt, "linear");
+    rt->forked = rt->room = 0;
+    return st;
+  }
   if (!std::strcmp(op, "linear")) {
     SpkLinearArgs a = {};
     const uint32_t fmt = u(), n = u(), k = u();
@@ -314,9 +320,9 @@ EPILOGUES = {"none": 0, "wht64": 3, "f32": 4, "half": 5}
 FORMATS = {"int4": 16, "mxfp8": 17, "bf16": 1}
 
 
-def linear_call(m, rows, steps=True, commit=False, hint=1):
-    line = f"linear {FORMATS[m.fmt]} {m.n} {m.k} {EPILOGUES['wht64' if m.wht64 else 'none']} {rows} {int(steps)} {int(commit)} {hint}"
-    return line, lambda: limits.linear(m, rows, steps, commit, hint)
+def linear_call(m, rows, steps=True, commit=False, hint=1, first=False):
+    line = f"{'first' if first else 'linear'} {FORMATS[m.fmt]} {m.n} {m.k} {EPILOGUES['wht64' if m.wht64 else 'none']} {rows} {int(steps)} {int(commit)} {hint}"
+    return line, lambda: limits.linear(m, rows, steps, commit, hint, first=first)
 
 
 MOST_STREAMS, MOST_ROWS = 16, 32  # beyond what the launchers take today, to see who refuses
@@ -335,6 +341,7 @@ def step_calls(g):
         for m in named.values():
             if m.name not in ("head", "draft_head"):
                 yield linear_call(m, rows)
+                yield linear_call(m, rows, first=True)
         yield f"experts 6 {moe} {rows} {g.top_k}", lambda r=rows: limits.k06(g, r)
         yield f"experts 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r)
         for window in (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16):
@@ -486,7 +493,7 @@ class AgainstTheLaunchers(unittest.TestCase):
             m = m._replace(wht64=m.n % 64 == 0 and m.fmt != "bf16" and rng.random() < 0.3)
             steps = rng.random() < 0.7
             rows = rng.randint(1, 30) if steps or rng.random() < 0.5 else rng.randint(1, 8192)
-            calls.append(linear_call(m, rows, steps, rng.random() < 0.1, rng.choice([0, 1, 2, 4, 8])))
+            calls.append(linear_call(m, rows, steps, rng.random() < 0.1, rng.choice([0, 1, 2, 4, 8]), first=steps and rng.random() < 0.3))
         self.compare(calls)
 
 

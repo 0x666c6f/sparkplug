@@ -80,8 +80,8 @@ at `top_k` 20, `top_p` 0.8 and `min_p` 0.02 together `[MEASURED-CPU: tests/candi
   counter and needs no other code. Another independent variate would serve as well, but it must be the
   same on the host, in the reference backend and in a kernel.
 
-**Where it is.** The engine does this on `feat/w6-engine-scheduler` (`engine/constraint.rs` and
-`engine/host.rs` in `sparkplug-core`), with this second variate. V2_GRAMMAR_CONSTRAINED.md §7.2 follows a step
+**Where it is.** The engine does this (`constraint.rs`, `engine/constraint.rs` and `engine/host.rs` in
+`sparkplug-core`), with this second variate. V2_GRAMMAR_CONSTRAINED.md §7.2 follows a step
 through it.
 
 **Tests.** `tests/candidates.rs` in `sparkplug-grammar` draws 60,000 tokens for each of ten cases and

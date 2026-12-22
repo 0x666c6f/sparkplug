@@ -242,7 +242,7 @@ impl Scripted {
                 break 'steps;
             }
         }
-        let usage = Usage { prompt_tokens, completion_tokens: emitted, cached_tokens: script.cached_tokens };
+        let usage = Usage { prompt_tokens, completion_tokens: emitted, cached_tokens: script.cached_tokens, ..Usage::default() };
         send(Event::Finished { reason, usage, timings: Timings::default() });
     }
 }

@@ -6,6 +6,7 @@ pub mod arch;
 pub mod backend;
 pub mod backend_v3;
 pub mod chat;
+pub mod constraint;
 pub mod engine;
 pub mod error;
 pub mod geometry;

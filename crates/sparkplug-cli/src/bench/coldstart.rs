@@ -526,7 +526,7 @@ mod tests {
         let mut full = vec!["sparkplug".to_string()];
         full.extend(dense);
         match crate::cli::Cli::try_parse_from(full).map(|c| c.command) {
-            Ok(crate::cli::Command::Serve(s)) => assert_eq!(s.engine.runtime_profile, crate::cli::ProfileChoice::Dense),
+            Ok(crate::cli::Command::Serve(s)) => assert_eq!(s.engine.runtime_profile, crate::cli::engine::ProfileChoice::Dense),
             _ => panic!("the child's command line is not a serve command"),
         }
     }

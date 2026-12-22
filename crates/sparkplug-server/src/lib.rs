@@ -5,6 +5,7 @@
 //!   formats of the models that do not speak it;
 //! - [`prompt`]: the server's use of it — default reasoning effort, where the answer starts;
 //! - [`parser`]: the output parser over token ids (§6.5) — reasoning, content, tool calls;
+//! - `response_format`: the format an answer is asked for in;
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
 //! - `completions`: `/v1/completions`; `responses`: `/v1/responses`; `tokenize`: `/tokenize` and `/detokenize`;
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
@@ -12,7 +13,7 @@
 //!   ends an answer; `panics`: what a bug costs, and whom;
 //! - [`guard`]: a server that may not go on, an engine that hangs, and memory for the next request;
 //!   [`selfcheck`]: an engine that computes the wrong tokens;
-//! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
+//! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8); `openapi`: `/openapi.json`;
 //! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models` and
 //!   `/v1/models/{id}`.
 //!
@@ -34,6 +35,7 @@ use sparkplug_core::engine::{Engine, GenerateRequest, Generation};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::telemetry::TraceContext;
 use sparkplug_core::{ChatDialect, Health, Rejected, Tokenizer};
+use sparkplug_grammar::VocabMaskIndex;
 use tokio::sync::Semaphore;
 
 mod chat;
@@ -43,11 +45,13 @@ pub mod errors;
 pub mod guard;
 pub mod json;
 pub mod metrics;
+mod openapi;
 mod outbox;
 mod panics;
 pub mod parser;
 mod places;
 pub mod prompt;
+mod response_format;
 mod responses;
 pub mod schema;
 pub mod selfcheck;
@@ -260,6 +264,8 @@ struct Inner {
     metrics: ServerMetrics,
     large_bodies: Arc<Semaphore>,
     places: places::Places,
+    /// Made when it is first asked for ([`AppState::vocabulary`]).
+    vocabulary: OnceLock<Arc<VocabMaskIndex>>,
 }
 
 /// Large request bodies read at the same time. Each takes a core, which the engine's thread needs
@@ -301,7 +307,8 @@ impl AppState {
         let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort).with_format(cfg.format.clone());
         let (started, conn, metrics) = (Instant::now(), Arc::default(), ServerMetrics::default());
         let (large_bodies, places) = (Arc::new(Semaphore::new(LARGE_BODIES)), places::Places::default());
-        AppState(Arc::new(Inner { engine, guard, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies, places }))
+        let vocabulary = OnceLock::new();
+        AppState(Arc::new(Inner { engine, guard, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies, places, vocabulary }))
     }
 
     pub fn connections(&self) -> &ConnCounters {
@@ -354,6 +361,13 @@ impl AppState {
         generate.stop_token_ids = self.0.specials.ends.iter().copied().collect();
         (generate.k, generate.logprobs, generate.cache) = (common.mtp_k, logprobs, common.cache);
         generate
+    }
+
+    /// What structured output has to know of the tokens: the bytes of each.
+    #[allow(dead_code)] // `response_format` takes no format yet that needs it
+    pub(crate) fn vocabulary(&self) -> &Arc<VocabMaskIndex> {
+        let inner = &self.0;
+        inner.vocabulary.get_or_init(|| Arc::new(response_format::index(inner.tokenizer.as_ref(), &inner.specials, inner.engine.info().vocab_size)))
     }
 
     pub(crate) fn large_bodies(&self) -> &Arc<Semaphore> {
@@ -430,6 +444,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/metrics", get(metrics_page))
+        .route("/openapi.json", openapi::route())
         .method_not_allowed_fallback(method_not_allowed)
         .merge(api)
         .fallback(|| async { ApiError::not_found() })
@@ -452,6 +467,7 @@ pub async fn serve(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    response_format::prepare(&state);
     let closing = Arc::new(OnceLock::new());
     let listener = conn::Accept { listener, cfg: state.0.cfg.clone(), counters: state.0.conn.clone(), closing: closing.clone() };
     let shutdown = async move {

@@ -8,7 +8,12 @@ rust-version.workspace = true
 
 # The library has no dependency: the server and the engine can both take it without taking each
 # other, and its reader of schemas keeps what serde_json drops (member order, the digits of numbers).
+# Feature `engine` makes its sessions constraints of the engine (`sparkplug_core::constraint::Constraint`).
 [dependencies]
+sparkplug-core = { workspace = true, optional = true }
+
+[features]
+engine = ["dep:sparkplug-core"]
 
 [dev-dependencies]
 # A JSON reader that is not this crate's: what the soundness tests ask whether an output is JSON.

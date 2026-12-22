@@ -1281,11 +1281,10 @@ K11 with the same semantics. Nothing here was compiled or run. Main has changed 
 | K01, K02, K03, K05, K06, K12, K13 | – | Unchanged, up to the rows they compute exactly (§7.1). |
 
 - **L3 stays off.** `k_gdp_scan<true>` stores the rows after row 0 as the factors of a chain.
-- **The dual stream.** main's `Backend` has `fork`, `lane` and `join`, whose defaults run the calls in issue
-  order. `TreeSink` has to forward them after the merge; until then a tree's step is right and loses the
-  overlap.
-- **Several slots in one program.** main's 3683102 gives the calls that `TreeSink` rewrites an `entry_rows`. A
-  tree's step is a program of one entry (`entry_rows` = 0). After the merge the sink has to refuse any other.
+- **The dual stream.** `Backend` has `fork`, `lane` and `join`, whose defaults run the calls in issue order.
+  `TreeSink` forwards them, so a tree's step keeps the overlap.
+- **Several slots in one program.** Since 3683102 the calls that `TreeSink` rewrites have an `entry_rows`. A
+  tree's step is a program of one entry, and the sink refuses any other.
 
 **The tests a lowering has to pass** are in `crates/sparkplug-models/tests/tree_window.rs`: nine shapes of up
 to 8 rows, four of them within 4, both recipes, contexts on both sides of `topk`. The oracle is the same

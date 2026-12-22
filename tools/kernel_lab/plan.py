@@ -68,8 +68,13 @@ HISTORY = {
         "by route",  # 5368f1c: k_expert_line for any number of rows
         "by route, dealt out",  # a738908: its blocks had their items from the start and not from a queue, in K08 too
     ),
+    "k11": (
+        "one to four rows a copy",  # of the keys, in the scan
+        "one, three or four rows a copy",  # 83323cb: and the head weights were not beside the queries
+    ),
     "k03": (
-        "once",  # a matrix is read once a step
+        "once",  # a matrix is read once a step, and the first one behind a fork leaves SMs to the side lane
+        "48 blocks",  # 4b12075: that one took them all too
         "24 warps",  # 571e5f4: other blocks for 9 to 16 rows
         "reads eagle twice",  # b6f4d18: the one window that is too wide for its kernel
         "by window",  # the batch had no kernels of its own
@@ -92,13 +97,14 @@ class Build:
     k09: str = "step"
     k05: str = "in flight"
     k06: str = "batch"
+    k11: str = "one to four rows a copy"
     k03: str = "once"
     heads: str = "once"
     draft_screen: bool = True
 
     def __str__(self):
         flags = {"dual": "one lane", "draft_screen": "whole draft head"}
-        names = {"k09": "K09 as ", "k05": "K05 and DSA ", "k06": "K06 ", "k03": "K03 ", "heads": "heads "}
+        names = {"k09": "K09 as ", "k05": "K05 and DSA ", "k06": "K06 ", "k11": "DSA scan with ", "k03": "K03 ", "heads": "heads "}
         said = [flags.get(name) or names[name] + getattr(self, name) for name, ways in HISTORY.items() if getattr(self, name) != ways[0]]
         return "; ".join(said) or "today's source"
 
@@ -179,10 +185,11 @@ def different_experts(texts, rows, per_row=MEAN_ROUTES):
 
 
 @functools.lru_cache(maxsize=None)
-def linear_launches(m, rows, steps, k03):
+def linear_launches(m, rows, steps, k03, first):
     if steps and k03 == "by window":
         return tuple(limits.launch_tiles(m, rows, commit=False, steps=True))
-    return tuple(limits.linear(m, rows, steps, wide_window=k03 != "reads eagle twice", warps=16 if k03 == "once" else 24))
+    warps = 16 if k03 in ("once", "48 blocks") else 24
+    return tuple(limits.linear(m, rows, steps, wide_window=k03 != "reads eagle twice", warps=warps, first=first and k03 == "once"))
 
 
 class Program:
@@ -193,6 +200,14 @@ class Program:
         self.m = limits.matrices(g)
         self.calls = []
         self.lane, self.block, self.forked = "main", "", False
+        self.room = False  # from a fork to the main lane's first matrix (rt_internal.h `room`)
+
+    def fork(self):
+        """The side lane comes first; the caller goes on to the main one."""
+        self.lane, self.forked, self.room = "side", True, True
+
+    def join(self):
+        self.forked = self.room = False
 
     def call(self, what, launches, once=0, read=None, state=0, guess=False):
         self.calls.append(Call(self.lane, self.block, self.forked, what, tuple(launches), once, once if read is None else read, state, guess))
@@ -208,7 +223,9 @@ class Program:
 
     def linear(self, name, rows=None):
         m, rows = self.m[name], rows or self.rows
-        launches = linear_launches(m, rows, self.steps, self.build.k03)
+        first = self.room and self.lane == "main"
+        self.room = self.room and not first
+        launches = linear_launches(m, rows, self.steps, self.build.k03, first)
         passes = sum(x.kernel != "k_linear_parts" for x in launches)
         self.call(name.removeprefix("mtp_"), launches, weight_bytes(m), passes * weight_bytes(m))
 
@@ -245,11 +262,11 @@ class Step(Program):
         self.block = "embed"
         self.embed()
         for b in parse_pattern(PATTERN):
-            self.block, self.forked = f"b{b['block']:02d}", False
+            self.join()
+            self.block = f"b{b['block']:02d}"
             self.norm("mixer norm")
-            self.forked = self.build.dual and b["ffn"] == "E"
-            if self.forked:
-                self.lane = "side"
+            if self.build.dual and b["ffn"] == "E":
+                self.fork()
                 self.moe_routed()
                 self.lane = "main"
             self.mixer(b["mixer"])
@@ -264,7 +281,8 @@ class Step(Program):
                 self.moe_routed()
             self.linear("shared_w1")
             self.linear("shared_w2")
-        self.block, self.forked = "readout", False
+        self.join()
+        self.block = "readout"
         self.norm("readout norm")
 
     def mixer(self, kind):
@@ -319,7 +337,8 @@ class Step(Program):
         rows = self.streams * window
         self.linear("wq_b", rows)
         batch = self.dsa_batch
-        self.call("dsa top-k", self.by_batch(limits.k11_topk, window, batch), state=self.streams * self.context * self.index_key)
+        topk = functools.partial(limits.k11_topk, pairs=self.build.k11 == "one to four rows a copy")
+        self.call("dsa top-k", self.by_batch(topk, window, batch), state=self.streams * self.context * self.index_key)
         self.call("attention", self.by_batch(limits.k12, window, batch), state=rows * min(self.g.idx_topk, self.context) * self.kv_row)
         self.linear("dsa_o_proj", rows)
 
@@ -427,14 +446,14 @@ class Step(Program):
     def mtp_ffn(self, beside):
         n = self.streams
         if self.build.dual:
-            self.lane, self.forked = "side", True
+            self.fork()
             self.norm("shortcut norm", n)
             self.mtp_experts()
             self.lane = "main"
             beside()
             self.norm("ffn norm", n)
             self.linear("shared_w1", n)
-            self.forked = False
+            self.join()
             self.linear("latent_up", n)
         else:
             beside()

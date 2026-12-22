@@ -1322,8 +1322,9 @@ A conforming reader MUST:
    (§4.1, §4.3), in both directions. Reject a tensor that is missing, one the inventory does not have, a
    second one with the same role and layer, and one that differs in name, format, shape, section, size,
    stride, sub-offsets, group, tile height or `aux`. Two pairs may be absent, each only as a whole: the Q2
-   screen, and the draft head with its shortlist. Header flags must agree with the content. A tensor whose
-   role the reader does not know is ignored (§3.1).
+   screen, and the draft head with its shortlist. Another belongs to the inventory only where one of the two
+   is there: what a graft adds for an EAGLE-3 drafter (§8.2, step 5). Header flags must agree with the
+   content. A tensor whose role the reader does not know is ignored (§3.1).
    The number of layers comes from the parameters and never from the tensors that happen to be there: read
    off the table, an artifact with its last block missing is a smaller model that runs.
 

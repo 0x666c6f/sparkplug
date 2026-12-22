@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::Args;
 
-use super::{boolean, parse_size};
+use crate::cli::{boolean, parse_size};
 
 /// `--self-check`: where the known answers come from.
 #[derive(Debug, Clone, PartialEq, Eq)]

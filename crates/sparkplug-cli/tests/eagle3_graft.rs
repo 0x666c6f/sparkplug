@@ -146,7 +146,7 @@ fn a_3tap_drafter_is_grafted_with_its_fusion_and_taps() {
     let v = run(&["convert", "--verify", s(&out)]);
     assert_eq!(code(&v), 0, "{}", stderr(&v));
     // The store that `run` and `serve` open holds the file against the inventory (WEIGHT_FORMAT.md §9
-    // rule 8), which has no such tensors. The loader reads the fusion back from it, at the taps written.
+    // rule 8), these two tensors with the others. The loader reads the fusion back from it, at the taps written.
     let w = sparkplug_eagle3::load(&MmapStore::open(&out, ResidencyPolicy::Auto).unwrap(), &a).unwrap();
     assert!(w.fc_3tap.is_some());
 }

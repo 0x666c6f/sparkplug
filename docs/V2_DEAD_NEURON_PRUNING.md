@@ -176,9 +176,9 @@ experts: 978.9 MB of 47,915.7 MB as `MXFP4` (986.2 MB of records less 7.3 MB of 
 25,367.2 MB as `W25Q2` rows. At aligned granularity (§7) nothing is removed in either kind, because no
 group is entirely dead.
 
-The counts reproduce `tools/dead_units.py` and ADR-012 (branch `feat/v2-200tps-profiles`, not merged
-here) on the same expert ids: 1,248,176 units, 18.56% in block 3, 93.6% in the first eight blocks, a
-maximum of 3,101.
+The counts reproduce `tools/dead_units.py` and
+[ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) on the same expert ids: 1,248,176 units, 18.56%
+in block 3, 93.6% in the first eight blocks, a maximum of 3,101.
 
 ## 3. The compact record
 

@@ -4569,9 +4569,17 @@
                 "type": "string"
               },
               "mtp_k": {
-                "type": "integer",
-                "minimum": 0,
-                "description": "Tokens drafted per step, unless a request says otherwise."
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                ],
+                "description": "Tokens drafted per step, unless a request says otherwise. `auto`: the engine picks the number for every step."
               },
               "residency": {
                 "type": "string",

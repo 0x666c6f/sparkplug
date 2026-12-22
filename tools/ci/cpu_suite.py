@@ -39,6 +39,7 @@ NEED_MODEL_FILES = {
     "cv1_real_checkpoint_dry_run_if_present",
     "formats::w25::tests::real_w25_file_validates_if_present",
     "long_texts_equal_mistral_common_with_the_model_tokenizer",
+    "nemochonks_parameters_are_the_checkpoints_if_present",
     "real_mistral_metadata_canonicalizes_if_present",
     "t_tok_corpus_without_tools",
     "tekken::tests::real_tokenizer_round_trips_if_present",

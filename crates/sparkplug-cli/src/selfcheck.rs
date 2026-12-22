@@ -16,7 +16,7 @@ use sparkplug_core::state::CachePolicy;
 use sparkplug_core::{EngineError, Tokenizer};
 use sparkplug_server::{Checked, Guard, KnownAnswer};
 
-use crate::cli::guard::SelfCheckArg;
+use crate::cli::serve::guard::SelfCheckArg;
 use crate::cli::{EngineArgs, ServeArgs};
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED};
 use crate::model::{self, Loaded, PoolArgs};

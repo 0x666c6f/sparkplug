@@ -42,6 +42,8 @@
 //! # Ok::<(), sparkplug_grammar::SchemaError>(())
 //! ```
 //!
+//! With feature `engine` both sessions are constraints of the engine (`sparkplug_core::constraint::Constraint`).
+//!
 //! See `docs/V2_GRAMMAR_CONSTRAINED.md`.
 #![forbid(unsafe_code)]
 
@@ -50,6 +52,8 @@ mod automaton;
 mod candidates;
 mod compile;
 mod decimal;
+#[cfg(feature = "engine")]
+mod engine;
 mod error;
 mod grammar;
 mod json;
