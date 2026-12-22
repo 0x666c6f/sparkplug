@@ -111,8 +111,9 @@ struct Raw {
     tokens: Vec<u32>,
 }
 
-/// Sends one transaction made of exactly `records`, bypassing the driver's planning.
-fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) {
+/// Sends one transaction made of exactly `records`, bypassing the driver's planning. Returns
+/// whether it is durable.
+fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) -> bool {
     let mut txn = cache.begin(parent).unwrap();
     let mut chunk = cache.chunk().unwrap();
     for r in records {
@@ -120,8 +121,9 @@ fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) {
         fill_payload(r.kind, &r.key, &r.tokens, payload);
     }
     txn.submit(chunk);
-    txn.commit();
+    let receipt = txn.commit().unwrap();
     assert!(cache.flush(WAIT));
+    receipt.committed().expect("the writer is done with it")
 }
 
 /// The records of the first `strips` strips of `tokens`, and optionally the GDP checkpoint at their end.
@@ -227,24 +229,24 @@ fn a_transaction_that_would_break_the_tree_is_discarded_whole() {
     let keys: Vec<Key> = chain(cache.root(), &tokens, STRIDE as usize).collect();
 
     // KV strips that end in no GDP checkpoint lead nowhere.
-    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, false));
+    assert!(!raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, false)));
     // A parent that is not in the index.
     let mut records = raw_path(&cache, &tokens, 4, true);
-    raw_txn(&cache, keys[1], &records.split_off(2));
+    assert!(!raw_txn(&cache, keys[1], &records.split_off(2)));
     // A strip at the wrong position.
     let mut records = raw_path(&cache, &tokens, 4, true);
     records[2].position += STRIDE;
-    raw_txn(&cache, cache.root(), &records);
+    assert!(!raw_txn(&cache, cache.root(), &records));
     // A GDP checkpoint at a position that is not its node's.
     let mut records = raw_path(&cache, &tokens, 4, true);
     records[4].position -= STRIDE;
-    raw_txn(&cache, cache.root(), &records);
+    assert!(!raw_txn(&cache, cache.root(), &records));
     // A GDP checkpoint on a node nobody has.
-    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true)[4..]);
+    assert!(!raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true)[4..]));
     // A hole in the path.
     let mut records = raw_path(&cache, &tokens, 4, true);
     records.remove(1);
-    raw_txn(&cache, cache.root(), &records);
+    assert!(!raw_txn(&cache, cache.root(), &records));
 
     let s = cache.stats();
     assert_eq!((s.txns_committed, s.txns_aborted, s.live_bytes), (0, 6, 0));
@@ -252,8 +254,45 @@ fn a_transaction_that_would_break_the_tree_is_discarded_whole() {
     assert_eq!(rig.log_bytes(), 0, "what was written for them went back to the filesystem");
     cache.check().unwrap();
     // The same records in order are fine.
-    raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true));
+    assert!(raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true)));
     assert_eq!(restored(&cache, &tokens), Some(32));
+}
+
+#[test]
+fn a_receipt_says_what_became_of_a_transaction() {
+    let rig = Rig::new();
+    let mut config = cfg(2 * PATH + 8192);
+    config.min_free_bytes = 100_000;
+    rig.sim.set_capacity(1 << 20);
+    let (cache, _) = rig.open(config);
+    let (a, b) = (path(1, 6), path(2, 4));
+    let whole = |tokens: &[u32]| raw_path(&cache, tokens, 4, true);
+    assert!(raw_txn(&cache, cache.root(), &whole(&a)));
+    assert!(raw_txn(&cache, cache.root(), &whole(&a)), "what was there already is as good as written");
+    // Two more paths take the room of the first. What was to hang from its end has nowhere to go.
+    assert!(raw_txn(&cache, cache.root(), &whole(&b)) && raw_txn(&cache, cache.root(), &whole(&path(3, 4))));
+    let mut longer = raw_path(&cache, &a, 6, true);
+    let below = longer.split_off(4);
+    assert!(!raw_txn(&cache, longer[3].key, &below));
+    // The filesystem is full.
+    rig.sim.set_capacity(100_000);
+    assert!(!raw_txn(&cache, cache.root(), &whole(&a)));
+    assert_eq!(cache.stats().txns_refused, 1);
+    rig.sim.set_capacity(1 << 20);
+    // A store that closes finishes what it was given first.
+    let mut txn = cache.begin(cache.root()).unwrap();
+    let mut chunk = cache.chunk().unwrap();
+    for r in whole(&b) {
+        fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    }
+    txn.submit(chunk);
+    let receipt = txn.commit().unwrap();
+    drop(cache);
+    assert_eq!(receipt.committed(), Some(true));
+    // A drive that fails keeps nothing.
+    let (cache, _) = rig.open(cfg(1 << 20));
+    rig.sim.inject(Fault { kind: OpKind::Sync, path_contains: "seg-".into(), nth: 0, error: std::io::ErrorKind::Other });
+    assert!(!raw_txn(&cache, cache.root(), &raw_path(&cache, &a, 4, true)));
 }
 
 #[test]

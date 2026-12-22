@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use super::manifest::{snapshot_bytes, snapshot_ops, write_generation, Manifest};
 use super::recover::{foreign_namespaces, Recovered};
-use super::{add, set, Chunk, ChunkRec, IoMode, Msg, Segment, Shared};
+use super::{add, set, Chunk, ChunkRec, IoMode, Msg, Promise, Segment, Shared};
 use crate::format::{
     manifest_file_name, parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, RecordHeader, LOCK_FILE, MAX_FRAME_BODY,
     RECORD_HEADER_BYTES, TMP_SUFFIX,
@@ -54,6 +54,8 @@ struct OpenTxn {
     bytes: u64,
     /// Log segments holding its records, to flush before the commit.
     dirty: Vec<u32>,
+    /// Answers its owner, at the latest when this is dropped.
+    promise: Promise,
 }
 
 /// How a transaction that does not commit ended.
@@ -103,7 +105,7 @@ impl Writer {
         while let Ok(msg) = self.rx.recv() {
             let mut waiter = None;
             match msg {
-                Msg::Begin { txn, parent } => self.begin(txn, parent),
+                Msg::Begin { txn, parent, promise } => self.begin(txn, parent, promise),
                 Msg::Data { txn, chunk } => self.data(txn, chunk),
                 Msg::Commit { txn } => self.commit(txn),
                 Msg::Abort { txn } => {
@@ -189,12 +191,12 @@ impl Writer {
 
     // ---- transactions -------------------------------------------------------------------------
 
-    fn begin(&mut self, id: u64, parent: Key) {
+    fn begin(&mut self, id: u64, parent: Key, promise: Promise) {
         if let Some(old) = self.txn.take() {
             // Its owner went away without committing or aborting.
             self.discard(old, Fate::Aborted);
         }
-        let mut t = OpenTxn { id, parent, pinned: false, doomed: self.disabled(), puts: vec![], bytes: 0, dirty: vec![] };
+        let mut t = OpenTxn { id, parent, pinned: false, doomed: self.disabled(), puts: vec![], bytes: 0, dirty: vec![], promise };
         if !t.doomed {
             // The parent may have been evicted since the caller looked: then there is nothing to hang from.
             t.pinned = self.sh.lock().index.pin(&parent);
@@ -378,6 +380,7 @@ impl Writer {
             return self.discard(t, Fate::Aborted);
         }
         if ops.is_empty() {
+            t.promise.keep();
             return self.discard(t, Fate::Duplicate);
         }
         ops.extend(self.take_touches());
@@ -427,6 +430,7 @@ impl Writer {
         if let Some(o) = &self.sh.observer {
             o.committed(&named);
         }
+        t.promise.keep();
         self.punch_all(&duplicates);
         self.delete(orphaned, false);
     }

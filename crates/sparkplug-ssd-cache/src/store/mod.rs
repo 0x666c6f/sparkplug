@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -324,6 +324,7 @@ pub(crate) enum Msg {
     Begin {
         txn: u64,
         parent: Key,
+        promise: Promise,
     },
     Data {
         txn: u64,
@@ -655,15 +656,40 @@ impl Drop for Chunk {
     }
 }
 
+/// The writer's side of a [`Receipt`]. Dropped without an answer, the answer is no.
+pub(crate) struct Promise(Arc<OnceLock<bool>>);
+
+impl Promise {
+    pub fn keep(&self) {
+        let _ = self.0.set(true);
+    }
+}
+
+impl Drop for Promise {
+    fn drop(&mut self) {
+        let _ = self.0.set(false);
+    }
+}
+
+/// What became of a transaction that was handed to the writer.
+#[derive(Clone, Debug)]
+pub struct Receipt(Arc<OnceLock<bool>>);
+
+impl Receipt {
+    /// `None` while the writer is not done with it. `Some(true)` once everything the transaction
+    /// carried is durable and in the index. `Some(false)` if it is not and will not be: there was no
+    /// room for it, the node it was to hang from has gone, or writing has stopped.
+    pub fn committed(&self) -> Option<bool> {
+        self.0.get().copied()
+    }
+}
+
 /// One transaction being spilled: chunks, then `commit`. Dropped uncommitted, it is aborted and
-/// its bytes are punched.
-///
-/// Nothing here waits for the writer or the drive. There is no acknowledgement either: whether a
-/// transaction committed shows in the index ([`SsdPrefixCache::has_checkpoint`]), and a transaction
-/// that did not is simply not there.
+/// its bytes are punched. Nothing here waits for the writer or the drive.
 pub struct SpillTxn {
     id: u64,
     tx: SyncSender<Msg>,
+    receipt: Receipt,
     open: bool,
     /// A chunk could not be handed over: the transaction must not commit without it.
     broken: bool,
@@ -677,18 +703,20 @@ impl SpillTxn {
         }
     }
 
-    /// Asks the writer to make the transaction durable and then publish it.
-    pub fn commit(mut self) {
+    /// Asks the writer to make the transaction durable and then publish it. `None` if its queue is
+    /// full: the transaction is aborted.
+    pub fn commit(mut self) -> Option<Receipt> {
         if !self.broken {
-            // If even this cannot be queued, the writer discards the transaction at the next one.
             self.open = self.tx.try_send(Msg::Commit { txn: self.id }).is_err();
         }
+        (!self.open).then(|| self.receipt.clone())
     }
 }
 
 impl Drop for SpillTxn {
     fn drop(&mut self) {
         if self.open {
+            // If even this cannot be queued, the writer discards the transaction at the next one.
             let _ = self.tx.try_send(Msg::Abort { txn: self.id });
         }
     }
@@ -867,8 +895,9 @@ impl SsdPrefixCache {
         let id = self.sh().next_txn.fetch_add(1, Ordering::Relaxed);
         let tx = self.inner.tx.clone();
         // A full queue means the writer is far behind: the caller tries again later.
-        tx.try_send(Msg::Begin { txn: id, parent }).ok()?;
-        Some(SpillTxn { id, tx, open: true, broken: false })
+        let answer = Arc::new(OnceLock::new());
+        tx.try_send(Msg::Begin { txn: id, parent, promise: Promise(answer.clone()) }).ok()?;
+        Some(SpillTxn { id, tx, receipt: Receipt(answer), open: true, broken: false })
     }
 
     /// Whether the whole path to grid position `position` — every KV strip from the root and one
