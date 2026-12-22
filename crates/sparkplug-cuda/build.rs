@@ -57,7 +57,7 @@ fn main() {
         ("SPK_MEM_CONTROL", b::SPK_MEM_CONTROL as i64),
         ("SPK_MEM_STAGING", b::SPK_MEM_STAGING as i64),
         ("SPK_MAX_BATCH", b::SPK_MAX_BATCH as i64),
-        ("SPK_MTP_MAX_BATCH", b::SPK_MTP_MAX_BATCH as i64),
+        ("SPK_FULL_K_ENTRIES", b::SPK_FULL_K_ENTRIES as i64),
         ("SPK_MAX_ENTRIES", b::SPK_MAX_ENTRIES as i64),
         ("SPK_STAGING_BYTES", b::SPK_STAGING_BYTES as i64),
         ("SPK_ADVISE_READ_MOSTLY", b::SPK_ADVISE_READ_MOSTLY as i64),

@@ -451,9 +451,10 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 2. Version 1 is text-only. The vision encoder is not converted, stored or served.
 3. Multi-slot continuous batching: up to `--max-concurrency` requests (default 8, 1 … 16) are active at
    once, one slot each, admitted in arrival order from a bounded FIFO queue; one engine thread advances
-   every active request by one prefill pass or one decode step per tick. Decode runs per-batch-size CUDA
-   graphs (B = 1, 2, 4, 8); MTP is active for B ≤ 2 and off (K = 0) for B > 2; a single active request
-   runs the dedicated B = 1 fast path (the full-step graph with K = 2). No pre-emption or priority
+   the active requests by one prefill pass and one decode step of every decoding slot per tick. Decode
+   runs a CUDA graph per batch size (B = 1 … 8), with K = 2 for up to three slots and K = 1 for more; a
+   single active request runs the dedicated B = 1 fast path (the full-step graph with K = 2). No
+   pre-emption or priority
    ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
 4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a 30-function
    C interface ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).

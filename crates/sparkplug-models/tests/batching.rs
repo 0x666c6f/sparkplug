@@ -1,4 +1,4 @@
-//! B-1…B-12: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
+//! B-1…B-13: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
 //! `min(max_concurrency, slots)` requests between `Admitted` and `Finalizing`, each in its own
 //! slot with its own GDP ring, decoding side by side in shared step programs, with outputs
 //! identical to isolated runs.
@@ -11,7 +11,7 @@ use common::*;
 use sparkplug_core::backend::{KernelCall, SpkStepCtl};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RequestState as S};
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::telemetry::{HeadFallback, Mode};
+use sparkplug_core::telemetry::{HeadFallback, Mode, SpanKind};
 use sparkplug_core::{CachePolicy, Engine, SamplingParams, StatePool};
 
 fn cached(ev: &[Event]) -> u32 {
@@ -377,6 +377,25 @@ fn b12_entries_of_one_program_verify_different_numbers_of_drafts() {
     assert_eq!(sizes(&events[0]), [vec![1], vec![3; 10]].concat());
     assert_eq!(sizes(&events[1]), [vec![1], vec![2; 11], vec![1]].concat(), "K = 1 in windows of three rows");
     assert_eq!(sizes(&events[2]), [vec![1], vec![3; 3], vec![1]].concat());
+}
+
+/// B-13: a program over more than `full_k_batch` slots makes one draft for each, whatever the
+/// requests' K; the tokens do not depend on it.
+#[test]
+fn b13_a_large_batch_makes_one_draft_a_slot() {
+    let r = rig();
+    let requests: Vec<GenerateRequest> = [90, 20, 33, 64, 7].iter().map(|&n| fixed(&long_prompt(&r, n), 24)).collect();
+    let want = alone(&requests);
+    for (full_k_batch, most) in [(8, 2), (3, 1), (0, 1)] {
+        let on = Arc::new(AtomicBool::new(true));
+        let r = rig_with(RigOptions { slots: 5, default_k: 2, full_k_batch, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+        assert_eq!(side_by_side(&r, &on, &requests), want, "full_k_batch = {full_k_batch}");
+        // A step of five entries verifies what one of four or five drafted.
+        let mut spans = vec![];
+        r.engine.telemetry().ring.read_from(&mut 0, &mut spans);
+        let five: Vec<u64> = spans.iter().filter(|s| s.kind == SpanKind::BatchStep && s.args[1] == 5).map(|s| s.args[2]).collect();
+        assert_eq!(five.iter().max(), Some(&most), "full_k_batch = {full_k_batch}: {five:?}");
+    }
 }
 
 /// `max_concurrency` outside 1..=16 and `step_batch` outside 1..=8 are configuration errors.

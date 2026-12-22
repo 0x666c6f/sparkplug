@@ -394,6 +394,67 @@ fn time_a_decode_window() {
     }
 }
 
+/// Timing aid, not a check: a batch of windows of three rows, eight routes a row. The rows of a
+/// window choose 18 experts between them, and the windows choose theirs independently, so that a
+/// batch of eight names about 127 of the 512.
+#[test]
+#[ignore = "timing aid"]
+fn time_a_batch_of_windows() {
+    let mut b = CudaBackend::new().expect("backend");
+    let (mut args, n) = setup(&mut b, 0, 43, 1);
+    for windows in [1u32, 2, 4, 6, 8] {
+        let rows = 3 * windows;
+        let r = rows as usize;
+        let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(91 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
+        args.a = put(&mut b, &f32_to_f16_bytes(&x), MemClass::Scratch);
+        args.h = put(&mut b, &vec![0u8; r * TOP_K as usize * N_MID * 2], MemClass::Scratch);
+        args.y = put(&mut b, &vec![0u8; r * TOP_K as usize * K_LAT * 4], MemClass::Scratch);
+        args.out = put(&mut b, &vec![0u8; r * K_LAT * 2], MemClass::Scratch);
+        args.rows = rows;
+        args.chunk_rows = rows;
+        let mut named = 0usize;
+        let calls: Vec<SpkExpertArgs> = (0..24u64)
+            .map(|j| {
+                let mut routes: Vec<(u32, u32, u32, f32)> = vec![];
+                for w in 0..windows {
+                    let mut own: Vec<u32> = vec![];
+                    let mut i = 0u64;
+                    while own.len() < 18 {
+                        let e = (hash(1_000_003 * j + 1009 * w as u64 + i) % 512) as u32;
+                        i += 1;
+                        if !own.contains(&e) {
+                            own.push(e);
+                        }
+                    }
+                    // Six of the 18 are chosen by two rows.
+                    for m in 0..3u32 {
+                        for s in 0..8u32 {
+                            routes.push((3 * w + m, own[((m * 6 + s) % 18) as usize], s, 0.1));
+                        }
+                    }
+                }
+                let mut distinct: Vec<u32> = routes.iter().map(|r| r.1).collect();
+                distinct.sort_unstable();
+                distinct.dedup();
+                named += distinct.len();
+                SpkExpertArgs { groups: window_groups(&mut b, n, rows, &routes), ..args }
+            })
+            .collect();
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let t = Instant::now();
+            for a in &calls {
+                b.launch(&KernelCall::W25Decode(a)).unwrap();
+            }
+            b.sync().unwrap();
+            best = best.min(t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
+        }
+        let experts = named as f64 / calls.len() as f64;
+        let mb = experts * args.experts.stride_bytes as f64 / 1e6;
+        eprintln!("{windows} windows: {:>5.1} experts, {best:>6.1} µs per call, {mb:>5.1} MB, {:>5.1} GB/s", experts, mb / best * 1e3);
+    }
+}
+
 /// Timing aid, not a check: the decode call by rows of the window and routes per row, every route
 /// on a different expert, queued back to back. How a stage's items spread over the grid depends on
 /// the number of routes, so one count does not speak for the others.

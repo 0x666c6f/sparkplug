@@ -65,6 +65,8 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         e.head_audit.to_string(),
         "--step-batch".into(),
         e.step_batch.to_string(),
+        "--mtp-full-batch".into(),
+        e.mtp_full_batch.to_string(),
     ];
     if !e.router_unpruned_blocks.is_empty() {
         v.extend(["--router-unpruned-blocks".into(), e.router_unpruned_blocks.iter().map(u16::to_string).collect::<Vec<_>>().join(",")]);

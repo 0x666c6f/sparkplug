@@ -16,13 +16,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use batch::{DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use batch::{drafts_for_batch, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::DEFAULT_PREFILL_CHUNK_ROWS;
 pub use request::*;
 
 use crate::arch::ModelArch;
-use crate::backend::Backend;
+use crate::backend::{Backend, SPK_FULL_K_ENTRIES};
 use crate::error::{EngineError, Rejected};
 use crate::ids::{ArchId, RecipeId, RequestId};
 use crate::state::StatePool;
@@ -110,6 +110,10 @@ pub struct EngineConfig {
     /// The most decoding slots one step program advances (`--step-batch`, 1 ..= 8, default 8); 1
     /// runs a program per slot. The tokens are the same either way.
     pub step_batch: u32,
+    /// The most slots of a step program that makes `default_k` (or the request's K) drafts for
+    /// each; a larger one makes one (`--mtp-full-batch`, 0 ..= 8). The tokens are the same either
+    /// way.
+    pub full_k_batch: u32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
     pub precapture: Precapture,
@@ -137,6 +141,7 @@ impl Default for EngineConfig {
             default_k: 2,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             step_batch: MAX_STEP_BATCH,
+            full_k_batch: SPK_FULL_K_ENTRIES,
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             precapture: Precapture::Default,

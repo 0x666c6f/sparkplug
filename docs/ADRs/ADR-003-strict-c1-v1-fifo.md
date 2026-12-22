@@ -1,9 +1,10 @@
 # ADR-003 (revised): Multi-slot continuous batching with a dedicated B = 1 fast path
 
 **Status:** accepted (2026-12-20) as "strictly one active request in version 1, with a FIFO queue";
-**revised 2026-12-21** — the strict-c1 lock-in is superseded by multi-slot continuous batching. The
-filename is kept so that every existing link resolves; the original decision is summarised under
-[History](#history).
+**revised 2026-12-21** — the strict-c1 lock-in is superseded by multi-slot continuous batching;
+**revised 2026-12-22** — batched steps run on the device, and measurements there replaced the rule
+"K = 0 above B = 2" ([MTP policy](#the-mtp-policy-measured)). The filename is kept so that every
+existing link resolves; the original decision is summarised under [History](#history).
 
 Version 1 generates for up to `--max-concurrency` requests at once (default **8**, configurable
 **1 … 16**), each in its own state slot, advanced together by one engine thread: **continuous
@@ -25,7 +26,9 @@ The original decision gave up concurrent throughput (the baseline reaches 180.69
 - **The MTP trade-off flips with concurrency.** The `oMLX` finding: drafts pay off while the step is
   bandwidth-bound by weights; once a batch of B > 2 sequences fills the step with useful rows, `1 + K`
   rows per sequence add compute and verification cost without adding bandwidth headroom, and MTP becomes
-  a net loss. The baseline's own c4/c8 numbers are consistent with that.
+  a net loss. The baseline's own c4/c8 numbers are consistent with that. (Measured on this engine, that
+  is not so: one draft pays at every batch size, the second up to three slots.
+  [The MTP policy](#the-mtp-policy-measured).)
 
 What must not change: the c1 step. Its budget leaves 0.17 ms for overhead at the best measured
 acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat it.
@@ -37,7 +40,8 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
 | Keep strict c1 (the original decision) | Parallel sub-requests and side requests serialise behind each other; the machine idles at a fraction of its throughput under any concurrent load. |
 | The baseline's design: paged KV pool, 65 captured graphs, a general scheduler on every step | 5.83 ms of residual per 23.06 ms c1 step `[STUDY §1.7]`: exactly the overhead the c1 gate cannot afford. |
 | Batching with one shape-polymorphic graph | Polymorphic graphs on `sm_121a` either re-capture or run eager; both cost the c1 step. |
-| **Multi-slot continuous batching: per-batch-size graphs, MTP only for B ≤ 2, a B = 1 fast path that is the M2 step graph unchanged** | Chosen. |
+| MTP off (K = 0) for B > 2, the rule of the first revision | Slower than one draft at 2 and at 8 slots, the sizes measured ([below](#the-mtp-policy-measured)). |
+| **Multi-slot continuous batching: a graph per batch size, MTP at every batch size with fewer drafts in large batches, a B = 1 fast path that is the M2 step graph unchanged** | Chosen. |
 
 ## Decision details
 
@@ -45,23 +49,26 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   `Finalizing` (invariant I1, revised). Requests are admitted in arrival order (I2 unchanged); the
   bounded FIFO queue (`--queue-capacity`, default 8) holds the rest and answers HTTP 429 with
   `Retry-After` when full. `--max-concurrency 1` is the original strict-c1 FIFO.
-- **The engine tick.** One engine thread advances every active request by one unit per tick, in
-  admission order: one prefill pass (≤ 8,192 rows, the Track 2 chunk) or one decode step. Long prefills
-  are therefore chunked and interleaved with the other slots' decode steps instead of stalling them.
-- **The batch step.** The decoding slots of a tick form one batch step of size B. Its slots, graph
-  batch and K are described by `SpkBatchView` (`batch_size`, `graph_batch`, `k_drafts`,
-  `slot_ids[16]`, the per-slot step control blocks and the slot table); every launcher that takes a
-  `SpkStepCtl*` reaches it through `ctl->batch`, and `ctl->batch == NULL` is the B = 1 fast path. No
-  kernel or FFI entry point assumes slot 0 or B = 1: the step control block carries its `slot_id`, and
-  `slot_of_row[]` the slot of each row.
-- **Per-batch-size CUDA graphs** for **B = 1, 2, 4, 8**: a batch runs on the smallest captured B that
-  holds it (padding entries are skipped by the kernels); B = 9 … 16 runs as one B = 8 launch plus one
-  for the remainder. Graph addresses (control blocks, batch view, slot table, scratch) are
-  engine-lifetime constants, so changing the batch composition rewrites data, never a graph.
-- **MTP concurrency policy.** K = `--mtp-k` (2) while **B ≤ 2**; **K = 0 for B > 2**
-  (`SPK_MTP_MAX_BATCH = 2`). The policy is evaluated per batch step and recorded per step and per
-  request (`k_effective_max`), and the telemetry mode tag keeps speculative and K = 0 numbers apart
-  ([ADR-007](ADR-007-telemetry.md)).
+- **The engine tick.** One engine thread runs, per tick, one prefill pass (≤ 8,192 rows, the Track 2
+  chunk) of the prompt that has had the fewest, then one decode step of every decoding slot. Long
+  prefills are therefore chunked, and the running streams wait for one pass at most between two of
+  their steps, whatever the number of prompts.
+- **The batch step.** The decoding slots of a tick that can share a program (same sampler site, head and
+  drafter, and room for a window) run as one, up to `--step-batch` (8) entries. A program of B entries
+  with windows of E rows runs B · E rows. The kernel families that touch only rows (K02–K04, K06–K08)
+  see a longer window; the others take `entry_rows` = E: row r is row `r % E` of the window of entry
+  `r / E`, whose control block and slot record are elements `r / E` of two arrays in control memory
+  ([CUDA_KERNELS.md](../CUDA_KERNELS.md) §1.4). An entry with fewer drafts than the window holds verifies
+  its own and pads the rest. What a program computes for an entry is, bit for bit, what the entry
+  computes alone.
+- **Per-batch-size CUDA graphs.** A program shape — B, the window's rows, the drafts it makes, the
+  head — is captured the first time it runs and replayed from then on. B is the exact number of entries:
+  no padding entries. Graph addresses (control blocks, slot records, scratch) are engine-lifetime
+  constants, so changing the batch composition rewrites data, never a graph.
+- **MTP concurrency policy.** Programs of up to **three** entries make K = `--mtp-k` (2) drafts a slot,
+  larger ones **one** (`SPK_FULL_K_ENTRIES`, `--mtp-full-batch`). The policy is evaluated per batch step
+  and recorded per step and per request (`k_effective_max`), and the telemetry mode tag keeps
+  speculative and K = 0 numbers apart ([ADR-007](ADR-007-telemetry.md)).
 - **The B = 1 fast path** is the M2 full-step graph with MTP K = 2 exactly as specified before this
   revision: one graph launch per step, the device advances position, window and ring base itself, and
   the host writes nothing between steps (the slot record and control block are swapped only when the
@@ -77,11 +84,38 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
 - **Sampling parameters are per control block**, so every slot keeps its own temperature, seed and
   stop ids; I8 (tokens depend only on prompt, parameters and seed) holds per slot.
 
-What M0 implements on the CPU reference backend: the slot table with exclusive leases and per-slot
-rings, prefix forking, admission up to `min(max_concurrency, slots)`, the interleaved tick, the batch
-plan and MTP policy, the ABI (`SpkBatchView`, `SpkStagingView`, `slot_id`, `batch`), and per-step
-telemetry. The reference backend executes a batch step as one B = 1 program per slot behind the same
-control addresses; the batched kernels and per-batch-size graphs are M1–M2 work (ROADMAP.md).
+Both backends implement the batched programs. On the CPU reference backend, `entry_rows` is a loop over
+the entries; it is the oracle the device kernels are held to (`crates/sparkplug-cuda/tests/batch.rs`).
+`SpkBatchView`, `ctl->batch`, padding entries and graph sizes of 1, 2, 4 and 8 belong to a separate design in
+`crates/sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](../M2_STEPGRAPH_NOTES.md)), which the
+engine does not use.
+
+## The MTP policy, measured
+
+GB10, stock artifact, `sparkplug serve` (working tree of 3abf9e1), c streams with distinct prompts of
+4,973 to 7,254 tokens, temperature 0, 256 tokens a stream. Aggregate tok/s including TTFT; step times are
+the median gap between two chunks of a stream `[MEASURED]`:
+
+| Streams | K = 1 | K = 2 | K = 1 over K = 2 | Step, K = 1 / K = 2 |
+|---:|---:|---:|---:|---:|
+| 2 | 152.5 | **165.8** | 0.92 | 22.4 / 25.5 ms |
+| 3 | 192.0 | **199.9** | 0.96 | 26.2 / 30.8 ms |
+| 4 | **226.6** | 219.4 | 1.03 | 28.9 / 36.2 ms |
+| 5 | **246.2** | 222.7 | 1.11 | 33.3 / 44.5 ms |
+| 6 | **264.9** | 241.4 | 1.10 | 37.4 / 49.7 ms |
+| 8 | **300.4** | 272.4 | 1.10 | 44.2 / 59.1 ms |
+
+Medians of 3 passes; host load 8–14 for 2 to 6 streams, 4–6 for 8. At 8 streams K = 0 made 280 to 286 tok/s
+with steps of 28.0 to 28.5 ms (2 passes, load 11–13).
+
+Why: the tokens a step commits per slot were 1.69 at K = 1 and 2.06 at K = 2. The second draft adds
+0.37 tokens, about 22 %, whatever the batch, while the time it costs grows with the batch: 14 % at two
+slots, 33 % from five on, because the rows of a large batch no longer share much of what they stream.
+The first draft adds 0.69 tokens for 57 % more time at eight slots. A text whose drafts are accepted more
+often than these moves the crossover up: K = 2 is the better choice at 8 slots when the second draft
+is accepted in more than about 82 % of the cases in which the first one is, at a first-draft acceptance of
+69 % `[ESTIMATE: from the step times above]`. A rule that follows each stream's acceptance could gain a
+few percent on such texts; it is not built.
 
 ## Consequences
 

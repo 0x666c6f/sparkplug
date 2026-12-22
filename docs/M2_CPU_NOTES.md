@@ -127,8 +127,8 @@ last row, and the further drafts.
   the commit row; their KV rows and ring entries are overwritten when those positions are computed again.
 - **Randomness** is keyed by `(seed, position)` (Philox), so the token sampled at a position does not
   depend on the window that computed it.
-- **Policy.** `mtp_k_for_batch`: K is kept for batches of at most 2 decoding slots and is 0 beyond;
-  such steps run `Drafter::Track`. `ArchSpec.max_k` is 2 for an artifact with a drafter
+- **Policy.** `drafts_for_batch` (2026-12-22; before, K = 0 above 2 slots): programs of up to 3 decoding
+  slots make K drafts for each, larger ones one ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)). `ArchSpec.max_k` is 2 for an artifact with a drafter
   (`RING_ENTRIES − 2`).
 - **Where it runs.** `Runner::start` allows K > 0 and the screen only when
   `backend.caps().is_reference`. A CUDA device runs M1's program: K = 0, full head (§5).
