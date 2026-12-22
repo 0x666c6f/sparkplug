@@ -236,10 +236,10 @@ Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4; for Muse-Glimmer its `tokenizer.json` instead of a `tekken.json`, §4.5) |
+| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4; for Muse-Glimmer its `tokenizer.json` instead of a `tekken.json`, §4.5; for Qwen4 MoE the FP8 release, whose tokenizer is `tokenizer-compat/tokenizer.json`, §4.6) |
 | `--w25 FILE` | required for recipe `w25-int4-mxfp8` | CHW25V01 routed-expert file |
 | `--shortlist FILE.json` | none | draft-head shortlist; without it the artifact supports only K = 0 |
-| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `w25-int4-mxfp8` otherwise; `int4` is refused for the hybrid, the others for a dense checkpoint |
+| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `int4-fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid; a recipe of another model is refused |
 | `-o`, `--output FILE.splug` | required | must end in `.splug` |
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
@@ -472,14 +472,14 @@ Qwen4         <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n  
 | `S`, or the first system message | the model's own preamble, the date if one is given, the client's instructions, the tools, a JSON schema for the answer, the reasoning strength, the valid recipients | the effort, then the tools; the client's instructions are a message of their own |
 | `reasoning_effort` | `low` 8, `medium` 32, `high` 256, `xhigh` 512 (default); left out if the instructions name a strength | `off`, `low`, `high` (default), `xhigh`; `enable_thinking: false` is `off` |
 | What a text is tokenised with | everything up to the next control token | nothing: what the client wrote is tokenised apart from the format's words |
-| A generation ends on | `<|eot|>`, `<|end_of_text|>`; `<|eom|>` only ends a message | `<|im_end|>`, `<|endoftext|>` |
+| A generation ends on | `<\|eot\|>`, `<\|end_of_text\|>`; `<\|eom\|>` only ends a message | `<\|im_end\|>`, `<\|endoftext\|>` |
 
 `tests/chat.rs` of `sparkplug-format` holds both to their arbiters on 57 requests, 81 prompts and 13 refusals: the
-same segments, the same ids with the released tokenizers, and a refusal where the arbiter refuses `[TEST]`. Whatever a client spells, its text
-makes no control token; Muse-Glimmer's template also breaks `<|` in it into `< |`, and so does this one, since that
-is the prompt the model knows. **Refused by name:** images, audio and video (the artifacts hold the text models),
-unknown roles, and Muse-Glimmer's tool namespaces, deferred tools and message timestamps. The parser of the models'
-output (§6.5) is not written for either.
+same segments, the same ids with the released tokenizers, and a refusal where the arbiter refuses `[TEST]`. Whatever a
+client spells, its text makes no control token; Muse-Glimmer's template also breaks `<|` in it into `< |`, and so does
+this one, since that is the prompt the model knows. **Refused by name:** images, audio and video (the artifacts hold
+the text models), unknown roles, and Muse-Glimmer's tool namespaces, deferred tools and message timestamps. The parser
+of the models' output (§6.5) is not written for either.
 
 ### 6.5 Parsing the model's output
 

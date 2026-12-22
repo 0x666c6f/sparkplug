@@ -18,6 +18,8 @@ one of these tags:
 | `[SCU:path]` | Read from `<spark-cu-tree>/` |
 | `[STUDY §n]` | `/tmp/spark-a-fable-study/STUDY.md`, section n |
 | `[TOOL]` | Computed by `tools/byte_budget.py` (this repository) from `[CKPT]` headers and `[W25BIN]`; reproducible with the command in §8.4 |
+| `[HF]` | Read from the files of a released model on Hugging Face: its configuration, SafeTensors headers and tokenizer ([ADR-014](ADR-014-MUSE-QWEN4.md) has the revisions) |
+| `[TEST]` | Asserted by a test of this repository |
 | `[ESTIMATE]` | Projection; derivation given inline |
 | `[UNVERIFIED]` | Depends on GB10/CUDA behaviour that could not be probed while this was written (the GPU was busy) |
 
@@ -81,7 +83,8 @@ offset 0
 │ HEAD section       LM head (INT4-g32) + Q2 screen             │
 │ MTP section        MTP drafter + draft head                   │  payload
 │ EMBED section      token embeddings                           │
-│ EXPERTS sections   one per latent MoE, block order            │
+│ EXPERTS sections   one per routed MoE, block order            │
+│ NGRAM section      the n-gram table of a Qwen4 MoE model      │
 ├─────────────── footer_offset (4 KiB aligned) ─────────────────┤
 │ FileFooter (64 B) + zero padding to 4 KiB                     │
 └───────────────────────────────────────────────────────────────┘
@@ -89,7 +92,8 @@ file_bytes
 ```
 
 Sections are ordered hot to cold: everything a decode step always reads comes first, then row-gathered
-embeddings, then the sparsely read routed experts.
+embeddings, then the sparsely read routed experts. The n-gram table comes last: no residency tier takes it
+(§7.3), and so everything that one does take is one range of the file.
 
 ### 3.1 FileHeader — 256 bytes at offset 0
 
@@ -102,8 +106,8 @@ embeddings, then the sparsely read routed experts.
 | 20 | 4 | u32 | `endian_tag` | `0x01020304` (reads as `04 03 02 01` on disk) |
 | 24 | 8 | u64 | `file_bytes` | total file size |
 | 32 | 8 | u64 | `flags` | bit 0 `HAS_MTP`, bit 1 `HAS_Q2_SCREEN`, bit 2 `HAS_TOKTAB`, bit 3 `REPRODUCIBLE`, bit 4 `HAS_VISION` (reserved, 0 in v1); others 0 |
-| 40 | 4 | u32 | `arch_id` | 1 = `nemochonk_nano`; 2 = `dense_gqa` (§4.4); 0x8000_0001 = `tiny_fixture`, 0x8000_0002 = `tiny_dense` (tests) |
-| 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4`; 3 = `int4` (dense GQA, §4.4) |
+| 40 | 4 | u32 | `arch_id` | 1 = `nemochonk_nano`; 2 = `dense_gqa` (§4.4); 3 = `qwen4_moe` (§4.6); 0x8000_0001 = `tiny_fixture`, 0x8000_0002 = `tiny_dense`, 0x8000_0003 = `tiny_qwen4` (tests) |
+| 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4`; 3 = `int4` (dense GQA, §4.4); 4 = `int4-fp8` (Qwen4 MoE, §4.6) |
 | 48 | 8 | u64 | `section_table_offset` | 4,096 |
 | 56 | 4 | u32 | `section_count` | |
 | 60 | 4 | u32 | `section_entry_bytes` | 64 |
@@ -156,7 +160,8 @@ sections and roles it does not know.
 | 17 | `HEAD` | LM head and Q2 screen |
 | 18 | `MTP` | MTP drafter, draft head, shortlist |
 | 19 | `EMBED` | token embedding table |
-| 20 | `EXPERTS` | the routed experts of one latent MoE |
+| 20 | `EXPERTS` | the routed experts of one MoE |
+| 21 | `NGRAM` | the n-gram table of a Qwen4 MoE model (§4.6): the last section, not `HOT` |
 
 ### 3.3 TensorDesc — 128 bytes
 
@@ -165,18 +170,18 @@ sections and roles it does not know.
 | 0 | 4 | u32 | `name_off` | offset of the tensor's name in the string table |
 | 4 | 2 | u16 | `name_len` | bytes, without the terminating NUL |
 | 6 | 2 | u16 | `role` | `TensorRole` (§4.1) |
-| 8 | 2 | u16 | `layer` | block index 0–39; 40 for the MTP block; `0xFFFF` for global tensors |
+| 8 | 2 | u16 | `layer` | block index; the number after the last block's for the MTP block or draft layer (40 in NemoChonk-Nano and Qwen4-35B-A3B); `0xFFFF` for global tensors |
 | 10 | 2 | u16 | `format` | `TensorFormat` (§6) |
 | 12 | 2 | u16 | `section_index` | index into the section table |
 | 14 | 2 | u16 | `rank` | number of valid `shape` entries |
 | 16 | 8 | u64 | `offset` | absolute, `ALIGN_TENSOR`-aligned |
 | 24 | 8 | u64 | `bytes` | stored bytes, including intra-tensor padding |
 | 32 | 16 | u32[4] | `shape` | logical shape, e.g. `[N, K]` |
-| 48 | 4 | u32 | `group` | quantization group size along `K` (32 or 64), 0 if none |
+| 48 | 4 | u32 | `group` | quantization group size along `K` (32, 64, or 128 for `FP8B128`), 0 if none |
 | 52 | 4 | u32 | `tile_rows` | 16 for tiled formats, 0 otherwise |
 | 56 | 8 | u64 | `stride_bytes` | bytes per tile (tiled formats), per expert (expert formats) or per row (raw formats) |
 | 64 | 32 | u64[4] | `sub_offsets` | plane offsets inside one tile or one expert record |
-| 96 | 8 | u64 | `aux` | format-specific: the WHT64 sign mask for `W25Q2`; 0 otherwise |
+| 96 | 8 | u64 | `aux` | format-specific: the WHT64 sign mask for `W25Q2`; the FP32 bits of the tensor's one scale for `RAW_E4M3`; 0 otherwise |
 | 104 | 4 | u32 | `crc32c` | CRC32C of the tensor's `bytes` |
 | 108 | 4 | u32 | `flags` | bit 0 `LOSSLESS_FROM_SOURCE` (stored values round-trip the checkpoint exactly) |
 | 112 | 16 | bytes | `reserved` | zero |
@@ -206,7 +211,8 @@ converter writes the header last, after the footer and `fsync`.
 
 A role says *what a tensor is for*; `ModelArch::required_tensors` ([ARCHITECTURE.md](ARCHITECTURE.md) §3.2)
 lists the (role, layer) pairs an architecture needs for a recipe. The table is NemoChonk-Nano's; the
-dense GQA architecture's roles (`MLP_W3`, `ATTN_QKV`, `ATTN_OPROJ`, `ROPE_INV_FREQ`) are in §4.4. Its
+dense GQA architecture's roles (`MLP_W3`, `ATTN_QKV`, `ATTN_OPROJ`, `ROPE_INV_FREQ`) are in §4.4, and those
+that only Qwen4 MoE has (0x00A0–0x00AE) in §4.6. Its
 last two rows, `MTP_FC_3TAP` and `MTP_TAPS`, are the EAGLE-3 drafter's (ADR-013): `sparkplug-eagle3` maps
 them, `sparkplug convert` does not write them yet.
 
@@ -431,12 +437,96 @@ are left out. A decoded token reads 15,328,042,496 bytes of it.
 **The tokenizer** is the checkpoint's `tokenizer.json` (§5.2), and only that file: a `tekken.json` next to it is not
 looked at.
 
-### 4.6 Qwen4 MoE: read, not written
+### 4.6 Qwen4 MoE artifacts (`qwen4_moe`, recipe `int4-fp8`)
 
-There is no artifact of Qwen4-35B-A3B (`model_type` `qwen4_moe`) in version 1.0: its mixers, its four-stream
-residual, its FP8 experts and its n-gram table need roles, formats and an architecture id that §4.1 and §6 do not
-have. [ADR-014](ADR-014-MUSE-QWEN4.md) §4 specifies them. `sparkplug convert` checks such a checkpoint whole,
-BF16 or FP8, against the parameters of its `config.json`, then writes nothing and says why.
+Qwen4-35B-A3B (`model_type` `qwen4_moe`) has 40 blocks of a recurrent mixer (Gated DeltaNet) or a sparse attention
+and an MoE of full-width SwiGLU experts, a residual of four streams that every sublayer mixes for itself, an
+n-gram table before block 1 and a draft layer. [ADR-014](ADR-014-MUSE-QWEN4.md) §3 is the model, this section is
+what an artifact holds of it. **No engine runs it yet** ([ADR-014](ADR-014-MUSE-QWEN4.md) §5.2 is the kernel work
+owed): `sparkplug run` and `serve` refuse the architecture. What runs from the artifact is the model's CPU reference,
+`sparkplug_models::qwen4`.
+
+**The source is the FP8 release** (`Qwen/Qwen4-35B-A3B-FP8`). Its experts and its n-gram table are E4M3 codes and
+go in as they are; everything else is BF16 there, and becomes INT4 where it is a large matrix. The BF16 release is
+checked whole and then refused by name: its experts would have to be quantized here, which would make another model.
+
+Shapes are the released model's. Sources are under `model.language_model.layers.{l}.`, or, where marked †, under
+`model.language_model.` itself; ‖ stacks rows.
+
+| Value | Role | Per | Logical shape | Format | Source |
+|---:|---|---|---|---|---|
+| 0x0010, 0x0012 | `RESID_MIXER_NORM`, `RESID_FFN_NORM` | block | [8192] | `RAW_BF16` | `{attn, mlp}_hyper_connection.hc_norm.weight`, as `1 + w` |
+| 0x00A0, 0x00A2 | `RESID_MIXER_MIX_IN`, `RESID_FFN_MIX_IN` | block | [272, 8192] | `INT4G32_T16` | `….input_mix_weight_down.weight` [256] ‖ `….block_inject_weight.weight` [4] ‖ zeros (rule 1) |
+| 0x00A1, 0x00A3 | `RESID_MIXER_MIX_OUT`, `RESID_FFN_MIX_OUT` | block | [8192, 256] | `INT4G32_T16` | `….input_mix_weight_up.weight`, by element (rule 2) |
+| 0x0020 | `GDP_WQKV_GATE` | recurrent | [12288, 2048] | `INT4G32_T16` | `linear_attn.in_proj_qkv.weight` ‖ `linear_attn.in_proj_z.weight` |
+| 0x0021 | `GDP_DECAY_BETA` | recurrent | [64, 2048] | `RAW_BF16` | `linear_attn.in_proj_a.weight` ‖ `linear_attn.in_proj_b.weight` |
+| 0x0022 | `GDP_CONV` | recurrent | [8192, 4] | `RAW_BF16` | `linear_attn.conv1d.weight`: q, k, v |
+| 0x0023 | `GDP_DECAY_PARAMS` | recurrent | [2, 32] | `RAW_BF16` | `linear_attn.A_log` ‖ `linear_attn.dt_bias` |
+| 0x0024 | `GDP_ONORM` | recurrent | [128] | `RAW_BF16` | `linear_attn.norm.weight`, as it is: one weight for all heads |
+| 0x0025 | `GDP_OPROJ` | recurrent | [2048, 4096] | `INT4G32_T16` | `linear_attn.out_proj.weight` |
+| 0x0080 | `ATTN_QKV` | attention | [9216, 2048] | `INT4G32_T16` | `self_attn.{q, k, v}_proj.weight`, rows rearranged: 16 q heads, 2 k heads, 2 v heads, 16 gates (rule 3) |
+| 0x0081 | `ATTN_OPROJ` | attention | [2048, 4096] | `INT4G32_T16` | `self_attn.o_proj.weight` |
+| 0x00A6 | `ATTN_QK_NORM` | attention | [2, 256] | `RAW_BF16` | `self_attn.q_norm.weight` ‖ `self_attn.k_norm.weight`, as `1 + w` (rule 3) |
+| 0x00A7 | `ATTN_IDX_QK` | attention | [640, 2048] | `INT4G32_T16` | `self_attn.indexer.index_qk_proj.weight`: 4 q heads, the key (rule 3) |
+| 0x00A8 | `ATTN_IDX_NORM` | attention | [2, 128] | `RAW_BF16` | `self_attn.indexer.{q, k}_layernorm.weight`, as `1 + w` (rule 3) |
+| 0x0050 | `MOE_GATE` | block | [257, 2048] | `RAW_BF16` | `mlp.gate.weight` ‖ `mlp.shared_expert_gate.weight` |
+| 0x0055 | `MOE_SHARED_W1` | block | [1024, 2048] | `INT4G32_T16` | `mlp.shared_expert.gate_proj.weight` ‖ `mlp.shared_expert.up_proj.weight` |
+| 0x0056 | `MOE_SHARED_W2` | block | [2048, 512] | `INT4G32_T16` | `mlp.shared_expert.down_proj.weight` |
+| 0x0057 | `MOE_EXPERTS` | block | [256, 512, 2048] | `FP8B128` | `mlp.experts.{e}.{gate, up, down}_proj.{weight, weight_scale_inv}` (§6.9) |
+| 0x00A9 | `NGRAM_PROJ` | n-gram layer | [10240, 2048] | `INT4G32_T16` | `ple.key_proj.weight` (a key per stream) ‖ `ple.value_proj.weight` |
+| 0x00AA | `NGRAM_NORMS` | n-gram layer | [3, 8192] | `RAW_BF16` | `ple.norm_key.weight` ‖ `ple.norm_query.weight` ‖ `ple.norm_conv.weight`, as `1 + w` |
+| 0x00AB | `NGRAM_CONV` | n-gram layer | [8192, 4] | `RAW_BF16` | `ple.conv1d.weight` |
+| 0x00AC | `NGRAM_TABLE` | n-gram layer | [160003584, 128] | `RAW_E4M3` | `ple.ple_embedding.ngram_embedding.shard_{i}.weight`, all parts stacked; `….weight_scale` in `aux` |
+| 0x0002 | `FINAL_NORM` | model, draft | [8192] | `RAW_BF16` | `hyper_connection_mixer.hc_norm.weight` †, as `1 + w` |
+| 0x00A4 | `FINAL_MIX_IN` | model, draft | [256, 8192] | `INT4G32_T16` | `hyper_connection_mixer.input_mix_weight_down.weight` † |
+| 0x00A5 | `FINAL_MIX_OUT` | model, draft | [8192, 256] | `INT4G32_T16` | `hyper_connection_mixer.input_mix_weight_up.weight` †, by element (rule 2) |
+| 0x0082 | `ROPE_INV_FREQ` | model | [128] | `RAW_F32` | derived from the parameters: 32 frequencies, then zeros (rule 3) |
+| 0x0060 | `HEAD_INT4` | model | [248320, 2048] | `INT4G32_T16` | `lm_head.weight`, under no prefix |
+| 0x0061, 0x0062 | `HEAD_Q2_*` | model | as §4.1 | `Q2G64_*` | derived from the head (§6.7) |
+| 0x0001 | `EMBED_TOK` | model | [248320, 2048] | `RAW_BF16` | `embed_tokens.weight` † |
+| 0x00AD | `DRAFT_PROJ` | draft | [4096, 2048] | `INT4G32_T16` | `mtp.fc_embedding.weight` ‖ `mtp.fc_hidden.weight` |
+| 0x00AE | `DRAFT_NORMS` | draft | [10240] | `RAW_BF16` | `mtp.pre_fc_norm_embedding.weight` ‖ `mtp.pre_fc_norm_hidden.weight`, as `1 + w` |
+
+**The draft layer** has the number after the last block's (40) and the roles of an attention block, from
+`mtp.layers.0.…`, and a last mix of its own, from `mtp.hyper_connection_mixer.…`. It uses the model's embeddings and
+head.
+
+**Four rules arrange what the checkpoint has otherwise.** They let kernels that exist read this model
+([ADR-014](ADR-014-MUSE-QWEN4.md) §5.3), and change no value:
+
+1. *A mix fills whole tiles.* With `R` the residual's rank and `R'` the next multiple of 32, a `MIX_IN` has the
+   checkpoint's `R` rows, zeros up to row `R'`, a row per stream for its gain, and zeros up to a multiple of 16
+   rows. So the gains begin a tile. The columns from `R` to `R'` of a `MIX_OUT` are zeros. The released rank is 256,
+   a multiple of 32 already; the test fixture's is not. A last mix has no gains.
+2. *A mix weighs an element's streams side by side.* With `b` streams, row `b·i + s` of a `MIX_OUT` is element `i` of
+   stream `s`. The checkpoint has one stream after another.
+3. *A head that turns in part turns as a whole one.* Of an attention head's 256 elements and of an index head's 128,
+   the first `r` = 64 turn, `i` with `i + r/2`; K15 turns `j` with `j + hd/2`. Within every q and k head, stored
+   element `j` is therefore element `order[j]` of the checkpoint's, with `order` = `0 … r/2 − 1`, then the first half
+   of the elements that do not turn, then `r/2 … r − 1`, then the other half. The elements of the q and k norms are
+   in the same order; rows of v and of the gate are not permuted. `ROPE_INV_FREQ` has `θ^(−2i/r)` for `i < r/2` and
+   zeros after them, for the wider of the two heads; the index reads the first 64.
+4. *A norm's weight is the factor it multiplies by*, `1 + w` rounded to BF16, as in §4.5. The norm of the recurrent
+   mixer's output is the one that the checkpoint has as a factor already.
+
+Tensor names, in file order: per block `blk.<l>.mixer_{norm, mix_in, mix_out}`, then
+`blk.<l>.gdp.{wqkv_gate, decay_beta, conv1d, decay, o_norm, o_proj}` or
+`blk.<l>.attn.{qkv, o_proj, qk_norm, index.qk, index.norm}`, then `blk.<l>.ffn_{norm, mix_in, mix_out}` and
+`blk.<l>.moe.{gate, shared.w1, shared.w2}`; `blk.<b>.ngram.{proj, norms, conv}`; `final.{norm, mix_in, mix_out}`;
+`rope.inv_freq`; `head.lm` and the Q2 screen; `mtp.{proj, norms}`, the draft layer's block under `mtp.`,
+`mtp.final.{norm, mix_in, mix_out}`, `mtp.moe.experts`; `embed.tok`; `blk.<l>.moe.experts`; `blk.<b>.ngram.table`.
+
+Sections: TRUNK, HEAD, MTP, EMBED, EXPERTS (one per block), NGRAM.
+
+**Refused:** any other recipe; a shortlist (the draft layer uses the model's own head) and `--w25`; an FP8 form with
+other blocks than 128 × 128; a set key of `config.json` that the converter does not know; n-gram hash constants, which
+the checkpoint also stores, that are not the ones its parameters give, as every row would then belong to another
+n-gram; a tensor that the converter does not read, but for the vision tower's (`model.visual.…`), which is left out by
+name and counted.
+
+The released model, planned from its published shapes: 662 tensors of 56,133,456,128 bytes, of which the trunk's experts
+are 32,254,197,760, the n-gram table 20,480,458,752, the draft layer's experts 806,354,944, and everything else
+2,592,444,672 `[TEST]`. Nobody has converted its weights here.
 
 ---
 
@@ -478,6 +568,10 @@ the one the engine stops at by itself (`ArchSpec::eos`; a server adds the others
 | `logit_multiplier`, `logit_softcap` | `logits = softcap · tanh(z · multiplier / softcap)` of the head's `z` |
 
 An artifact without `block` is the plain dense model of §4.4, and its parameters have none of the three.
+
+A Qwen4 MoE artifact (§4.6) stores the canonical parameters of [ADR-014](ADR-014-MUSE-QWEN4.md) §4.2, with
+`sparkplug_arch` `qwen4_moe` or `tiny_qwen4`. Both released forms of the model give the same ones.
+
 **Converter and runtime refuse a canonical parameter they do not know**, a `block` of another kind, and one with a
 key missing or unknown: each would be a part of the model left out.
 
@@ -485,12 +579,13 @@ key missing or unknown: each would be a part of the model left out.
 
 The checkpoint's tokenizer file verbatim. It is the authoritative tokenizer definition and is what
 `sparkplug convert --verify` checks `META_TOKTAB` against. The engine does not parse it on the serving path. The
-file is one of two, told apart by their content (one has a `config`, the other a `model`):
+file is one of two kinds, told apart by their content (one has a `config`, the other a `model`):
 
 - **`tekken.json`** (33,528,416 B `[CKPT]`), for the hybrid and for the dense models of §4.4.
-- **Hugging Face's `tokenizer.json`**, for Muse-Glimmer (28,129,897 B `[HF]`). The reader takes one family of these
-  files: byte-level BPE behind a split by a regular expression, which is what Muse-Glimmer-1.5-30B and
-  Qwen4-35B-A3B ship.
+- **Hugging Face's `tokenizer.json`**, for Muse-Glimmer (28,129,897 B `[HF]`) and for Qwen4 MoE, whose repository has
+  it under `tokenizer-compat/` (13,305,274 B `[HF]`; the `tiktoken.model` beside it has no control tokens and is not
+  read). The reader takes one family of these files: byte-level BPE behind a split by a regular expression, which is
+  what the two ship.
 
 **Every setting of a `tokenizer.json` is one the runtime implements, or the file is refused by the setting's name
 (exit 7):** a normalizer; any pre-tokenizer but `Split` (`Isolated`, not inverted) and then `ByteLevel` (no prefix
@@ -588,6 +683,7 @@ Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 | 1 | `RAW_BF16` | 16 | norms, gates, convs, embeddings |
 | 2 | `RAW_F32` | 32 | `router_biases` |
 | 3 | `RAW_U32` | — | shortlist ids |
+| 4 | `RAW_E4M3` | 8 | the n-gram table of Qwen4 MoE |
 | 16 | `INT4G32_T16` | 4.625 | GDP, MLP, shared experts, LM head, draft head, eagle |
 | 17 | `MXFP8_T16` | 8.25 | DSA projections, indexer query, latent projections |
 | 18 | `W25Q2` | 2.25 | routed experts (recipe 1) |
@@ -595,6 +691,7 @@ Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 | 20 | `Q2G64_CODES` | 2.0 | Q2 screen codes |
 | 21 | `Q2G64_PARAMS` | 0.5 | Q2 screen step and offset |
 | 22 | `MXFP4_S2` | 4.33 | routed experts: the `MXFP4` record unchanged, then its scales as a base and 2-bit deltas per row, padded to a page; a kernel streams 4.07 bpw when no row falls back ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4.2; written by `sparkplug_mxfp4s2::transcode`, not by `sparkplug convert`) |
+| 23 | `FP8B128` | 8.01 | routed experts of Qwen4 MoE (§6.9) |
 
 ### 6.1 `RAW_*`
 
@@ -602,6 +699,9 @@ Row-major, native element type, no padding between rows. `stride_bytes` is the r
 vectors are stored in their checkpoint dtype (BF16 for every logit, norm weight and decay parameter;
 F32 for `router_biases` `[CKPT]`) so that they are bit-identical to the source; the engine widens them
 to `f32` once at load into a few kilobytes of derived constants.
+
+`RAW_E4M3` is a byte per value, an E4M3 code, with one scale for the whole tensor: the value is
+`e4m3(code) · f32::from_bits(aux)`. A reader refuses an `aux` that is not the bits of a positive, finite FP32.
 
 ### 6.2 The tile order shared by `INT4G32_T16` and `MXFP8_T16`
 
@@ -837,6 +937,25 @@ safety comes from the rescore margin, not from its own accuracy ([CUDA_KERNELS.m
 (which, because INT4-g32 is per row, yields the same codes as selecting rows of the quantized head).
 Size: 2,800 tiles × 28,416 = 79,564,800 B `[TOOL]`.
 
+### 6.9 `FP8B128` — 8.01 bpw routed experts
+
+A SwiGLU expert in the bytes it was released with `[HF]`: E4M3 codes, row-major, and an FP32 scale for every block of
+128 rows by 128 columns, `W[n, k] = e4m3(code[n, k]) · scale[n / 128, k / 128]`. The blocks at the right and the bottom
+edge may be smaller. The record of an expert of Qwen4-35B-A3B (hidden 512, width 2,048):
+
+| Plane | `sub_offsets[i]` | Size | Content |
+|---|---:|---:|---|
+| W1 codes | `[0]` = 0 | 2,097,152 | gate [512, 2048], then up [512, 2048] |
+| S1 | `[1]` = 2,097,152 | 512 | the gate's scales F32 [4, 16], then the up projection's: a block never holds rows of both |
+| W2 codes | `[2]` = 2,097,664 | 1,048,576 | down [2048, 512] |
+| S2 | `[3]` = 3,146,240 | 256 | F32 [16, 4] |
+
+3,146,496 B. Every plane starts at a multiple of 128 B, and the record is padded with zeros to whole pages:
+`stride_bytes` is 3,149,824 (769 pages), and one MoE is 256 × 3,149,824 = 806,354,944 B. `shape` is
+`[experts, hidden, width]`. A 128-byte load of a row has exactly one scale. E4M3 has NaN codes (`0x7F`, `0xFF`) and no
+infinities; the converter and `--verify` refuse a record with either code, or with a scale that is not finite, by the
+expert, the plane and the position.
+
 ---
 
 ## 7. Loading: zero-copy on unified memory
@@ -885,6 +1004,10 @@ measured **effective bandwidth** on a 256 MiB streaming probe is below 90% of ti
 (the probe costs two reads of 256 MiB). The chosen tier and both measurements are logged and exported as
 `sparkplug_weights_bytes{residency=…}`.
 
+**`NGRAM` is in no tier.** The n-gram table is 20.5 of a Qwen4 artifact's 56 GB, and a token reads 2 KiB of it. In
+every tier it stays in the file mapping, is neither populated, copied, locked nor registered, and is in the page cache
+as far as there is room and use for it. `--verify-payload` reads it like any other section.
+
 Tier C is what both existing engines do today: spark.cu's documentation describes host registration, but
 its code allocates with `cudaMalloc` and copies `[SCU: no cudaHostRegister call in src/]`; vLLM copies
 tensors to the device. Tiers B and C therefore carry no functional risk; tiers A and A′ carry the
@@ -912,7 +1035,9 @@ cold-start win.
    device pointer differs from the host pointer, `TensorView::device_addr` carries the device one.
 7. Optionally `mlock2(MLOCK_ONFAULT)` the payload (`--mlock auto|on|off`; `auto` locks only when
    registration did not page-lock, and only if `RLIMIT_MEMLOCK` allows).
-8. `EMBED` gets `madvise(MADV_RANDOM)`; nothing else is read by the CPU after load.
+8. `EMBED` gets `madvise(MADV_RANDOM)`; nothing else is read by the CPU after load, but for `NGRAM`, which gets
+   `MADV_NOHUGEPAGE` and `MADV_RANDOM`: with huge pages advised, a row of 128 bytes would read in 2 MiB. Steps 4 to 7
+   leave `NGRAM` out, and the registration of tier A ends with the last section before it.
 
 `cudaMemAdvise` is used **only** in tier A′ (and for the optional managed-memory variant of the state
 pool); registered and device memory are not managed memory and the call does not apply to them.
@@ -973,10 +1098,10 @@ changes in this section:
 
 | Input | Flag | Required for | Notes |
 |---|---|---|---|
-| Checkpoint directory | `--from-safetensors DIR` | always | `params.json`, `tekken.json`, `consolidated-*.safetensors` — or, for a dense GQA model in Hugging Face's layout (§4.4), `config.json`, `tekken.json`, `model-*.safetensors` (consolidated shards win when a directory holds both); Muse-Glimmer (§4.5) has a `tokenizer.json` instead of the `tekken.json`. Only headers are parsed up front; tensors are read by `pread`, one at a time. |
+| Checkpoint directory | `--from-safetensors DIR` | always | `params.json`, `tekken.json`, `consolidated-*.safetensors` — or, for a dense GQA model in Hugging Face's layout (§4.4), `config.json`, `tekken.json`, `model-*.safetensors` (consolidated shards win when a directory holds both); Muse-Glimmer (§4.5) has a `tokenizer.json` instead of the `tekken.json`, and Qwen4 MoE's FP8 release (§4.6) a `tokenizer-compat/tokenizer.json`. Only headers are parsed up front; tensors are read by `pread`, one at a time. |
 | W25 expert file | `--w25 FILE` | recipe `w25-int4-mxfp8` | A CHW25V01 file. The converter imports it; it does **not** run Hessian calibration or LDLQ. |
 | Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it the artifact has no draft head and the engine refuses `K > 0`. |
-| Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `w25-int4-mxfp8` with), `w25-int4-mxfp8`, `mxfp4` or `int4` (dense GQA only, §4.4). |
+| Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `int4-fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid), `w25-int4-mxfp8`, `mxfp4`, `int4` (dense GQA only, §4.4) or `int4-fp8` (Qwen4 MoE only, §4.6). |
 
 "Convert from MXFP4" means recipe `mxfp4`: the checkpoint's packed experts are copied unchanged.
 
@@ -1003,16 +1128,19 @@ changes in this section:
    - `W25Q2`: per layer, assert the bit-width table is all 2, then copy 512 expert records; verify each
      layer's size and count against the directory.
    - `MXFP4`: copy the four checkpoint tensors of each expert into one record.
+   - `FP8B128`: copy the six of a SwiGLU expert, codes and scales, into one record (§6.9).
+   - `RAW_E4M3`: copy the parts of the n-gram table one after another, one part in memory at a time.
    - `Q2G64_*`: derive from the INT4 head (§6.7).
    - Draft head: select rows, quantize, pack (§6.8).
    - `META_TOKTAB`: parse the tokenizer file, build §5.3.
    Each worker computes the tensor's CRC32C; a per-section BLAKE3 is computed over the written bytes.
 
-   **Every weight is finite.** A NaN or an infinity in a BF16 or F32 source, a UE8M0 scale of `0xFF`, an
-   FP16 scale of a W25 record that is not finite, or a finite weight that its format cannot hold (the BF16
-   scale of an INT4 group overflows) fails the conversion (exit 7) with the tensor's name, the position and
-   the value: `output.weight[3, 17] is NaN: a weight must be finite`. A quantizer would turn such a weight
-   into some finite number that no checksum can question. The rule holds for every tensor the converter reads.
+   **Every weight is finite.** A NaN or an infinity in a BF16 or F32 source, a NaN code in an E4M3 one, a UE8M0
+   scale of `0xFF`, an FP16 scale of a W25 record that is not finite, or a finite weight that its format cannot
+   hold (the BF16 scale of an INT4 group overflows) fails the conversion (exit 7) with the tensor's name, the
+   position and the value: `output.weight[3, 17] is NaN: a weight must be finite`. A quantizer would turn such a
+   weight into some finite number that no checksum can question. The rule holds for every tensor the converter
+   reads.
 4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`. A crash up to here
    leaves no file with a valid header and footer. The artifact is complete now and has its temporary name.
 5. **Verify** (on by default; also `sparkplug convert --verify FILE.splug` on an existing artifact). Hold the
@@ -1022,11 +1150,12 @@ changes in this section:
    roles this version does not know are passed over, §3.1; so are the two that an EAGLE-3 drafter adds,
    [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4. The Q2 screen and the draft head may be
    left out by choice, each as a whole; the header's flags and the provenance say whether they were.) Then
-   re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check that every `RAW_BF16` and
-   `RAW_F32` value is finite, check `META_TOKTAB` against `META_TOKENIZER_JSON` and the tokenizer against the
-   model (§5.2), and decode a deterministic sample of 4,096 weights per tensor back to floating point to
-   compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`, `RAW_*`;
-   `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
+   re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check that every `RAW_BF16`,
+   `RAW_F32`, `RAW_E4M3` and `FP8B128` value is finite, check `META_TOKTAB` against `META_TOKENIZER_JSON` and
+   the tokenizer against the model (§5.2), and decode a deterministic sample of 4,096 weights per tensor back to
+   floating point to compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`, `FP8B128`, `RAW_*`;
+   `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups). Of an expert tensor these are its first, middle and last
+   record; of the n-gram table its scale, rows like any other matrix's, and the first row of every part it came in.
 6. **Publish.** `rename` the verified file to the output's name, then `fsync` the directory. Whatever fails
    before that, the output is what it was: absent, or the artifact it held; the temporary file is removed (a
    process that is killed leaves `OUT.splug.tmp.<pid>`, never a broken `OUT.splug`). An existing output is
@@ -1159,7 +1288,8 @@ A conforming reader MUST:
 4. reject a tiled tensor whose `stride_bytes` is not a multiple of `align_tile` or whose
    `bytes ≠ (shape[0] / tile_rows) × stride_bytes`;
 5. reject an expert tensor whose `bytes ≠ shape[0] × stride_bytes`;
-6. reject a `W25Q2` tensor whose `aux` is not the sign mask its kernels were built for;
+6. reject a `W25Q2` tensor whose `aux` is not the sign mask its kernels were built for, and a `RAW_E4M3` tensor
+   whose `aux` is not the bits of a positive, finite FP32;
 7. never write to the file or to its mapping;
 8. before running a model, reject an artifact without one of the tensors that the model's `META_PARAMS` calls
    for, or with one in another format or shape. The number of layers comes from the parameters and never from
@@ -1186,17 +1316,21 @@ conversion is exact (but for rows scaled by a YaRN attention factor) and `oracle
 pass over the *source* checkpoint in its own RoPE convention and with its own reader of the parameter file, is
 the reference the engine is held to (`crates/sparkplug-models/tests/dense.rs`).
 
-The tiny Muse-Glimmer fixture (`sparkplug_format::fixture::muse`, also arch id `0x8000_0002`) is a 5-layer
-checkpoint with the released model's names, `config.json` and vision tower, a window of 8 and layers 0 and 4
-global, so that a prompt of a few dozen tokens is several windows long and every part of the block shows in the
-logits. Its `tokenizer.json` has the released file's settings and token names over 512 ids; `generate.py` in
+The tiny Muse-Glimmer fixture (`sparkplug_format::fixture::muse`, also arch id `0x8000_0002`) is a 5-layer checkpoint
+with the released model's names, `config.json` and vision tower, a window of 8 and layers 0 and 4 global, so that a
+prompt of a few dozen tokens is several windows long and every part of the block shows in the logits. Its
+`tokenizer.json` has the released file's settings and token names over 512 ids; `generate.py` in
 `crates/sparkplug-format/tests/data/tokenizer_json/` writes it, a second one like Qwen4's, and the ids that
-`tokenizers` and `tiktoken` give for some thirty texts with these and with the released files. Its f64 oracle is itself held to a reference: `crates/sparkplug-format/tests/data/muse_glimmer_ref.py` runs
-transformers' own model on the checkpoint, which `cargo run -p sparkplug-format --example fixture_checkpoint`
-writes, and the oracle is within 2·10⁻⁵ of its logits (which span ±20). With the oracle's vectors rounded to BF16
-where the program stores them, the engine agrees with it in every rounding (`crates/sparkplug-models/tests/muse.rs`).
+`tokenizers` and `tiktoken` give for some thirty texts with these and with the released files. Its f64 oracle is
+itself held to a reference: `crates/sparkplug-format/tests/data/muse_glimmer_ref.py` runs transformers' own model on
+the checkpoint, which `cargo run -p sparkplug-format --example fixture_checkpoint` writes, and the oracle is within
+2·10⁻⁵ of its logits (which span ±20). With the oracle's vectors rounded to BF16 where the program stores them, the
+engine agrees with it in every rounding (`crates/sparkplug-models/tests/muse.rs`).
 
-The tiny Qwen4 fixture (`sparkplug_format::fixture::qwen4`) is a checkpoint and no artifact (§4.6): five blocks
-with the released names, in both released forms, which hold the same weights bit for bit. transformers' logits on
-it, the groups its sparse attention picks and the rows its n-gram hash names are in
-`crates/sparkplug-models/tests/data/qwen4_moe_ref.json`.
+The tiny Qwen4 fixture (`sparkplug_format::fixture::qwen4`, arch id `0x8000_0003`, recipe `int4-fp8`) is a checkpoint
+of five blocks and a draft layer with the released names, in both released forms, which hold the same weights bit for
+bit; the FP8 one converts. Its residual has rank 16, which is stored as 32, and its experts are not a whole number of
+FP8 blocks wide or high. transformers' logits on it, the groups its sparse attention picks and the rows its n-gram
+hash names are in `crates/sparkplug-models/tests/data/qwen4_moe_ref.json`. The artifact gives the reference model
+every parameter as the checkpoint has it, rounded to the parameter's format and otherwise bit for bit
+(`crates/sparkplug-models/tests/qwen4.rs`).

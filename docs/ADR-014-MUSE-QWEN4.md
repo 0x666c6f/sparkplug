@@ -1,17 +1,16 @@
 # ADR-014: Muse-Glimmer-1.5-30B as a dense tenant, Qwen4-35B-A3B as the next hybrid
 
 **Status:** proposed (2026-12-22). Version 3. **Built with this ADR, on the CPU:** Muse-Glimmer's text model
-as a `dense_gqa` artifact and program (§2), the reader of both models' `tokenizer.json`
+as a `dense_gqa` artifact and program (§2); the reader of both models' `tokenizer.json`
 ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §5.2) and the renderers of their chat formats
-([API_AND_CLI.md](API_AND_CLI.md) §6.4), and for Qwen4 a strict reader of both released checkpoint forms
-and an f32 reference of the whole text model, its n-gram layer and its draft layer (§3). **Specified, not
-built:** the kernels both models need (§5) and the `.splug` form of Qwen4 (§4), whose ids belong to
-`sparkplug-core`. **Nothing here has run on a GPU, and nobody has run the released weights here.** Parameters,
-names, types and shapes come from the released files' configuration and headers; of their payload only Qwen4's
-hash constants and one scale were read. The numbers come from a tiny checkpoint of each architecture that
-transformers ran too. **Muse-Glimmer's checkpoint converts as released, as far as its headers and its tokenizer
-show; nobody has converted its weights yet** (§2.3). Qwen4's has no artifact (§4.1). Tags as in
-[SPEC.md](SPEC.md), plus:
+([API_AND_CLI.md](API_AND_CLI.md) §6.4); and for Qwen4 a strict reader of both released checkpoint forms, a
+`.splug` form with its converter (§4), and an f32 reference of the whole text model, its n-gram layer and its
+draft layer, which runs from a checkpoint or from an artifact (§3). **Specified, not built:** the kernels both
+models need, and the program that would run Qwen4 on them (§5). **Nothing here has run on a GPU, and nobody has
+converted or run the released weights here.** Parameters, names, types and shapes come from the released files'
+configuration and headers; of their payload only Qwen4's hash constants and one scale were read. The numbers come
+from a tiny checkpoint of each architecture that transformers ran too. **Both checkpoints convert as released, as
+far as their headers and their tokenizers show** (§2.3, §4.1). Tags as in [SPEC.md](SPEC.md), plus:
 
 | Tag | Meaning |
 |---|---|
@@ -49,11 +48,12 @@ and a runtime that implements only that line produces fluent nonsense. What the 
 | Qwen4-35B-A3B | 40 layers = 10 × (3 Gated DeltaNet + 1 sparse attention), d 2,048, 256 experts of 512, 8 routed + 1 shared, four-branch gated residual of rank 256, an n-gram table at layer 2, one draft layer | no norm before a sublayer but the residual's own; the shared expert has a gate; "layer 2" counts from one; an index key per four tokens, and the tokens after the last complete four always attended to; the n-gram hash resets on 248044 while a chat turn ends on 248046; 16 key heads serve 32 value heads |
 
 None of this is decoration. A test takes eleven parts out of the tiny Qwen4 one at a time: the logits move by
-1.2 to 9.8, where the whole model agrees with transformers to 1.2 · 10⁻⁵
+1.4 to 10.7, where the whole model agrees with transformers to 1.5 · 10⁻⁵
 `[TEST: every_part_shows_in_the_logits]`.
 
-This work was scoped to `sparkplug-format`, `sparkplug-models` and the docs, because two other branches were
-changing `sparkplug-core`. That is why §4.3 and §5.4 are a specification and not a patch.
+This work was scoped to `sparkplug-format`, `sparkplug-models` and the docs, with no more of `sparkplug-core` than
+ids and what the bytes of a format mean, because other branches were changing it. That is why §5 is a
+specification and not a patch.
 
 ## 2. Muse-Glimmer-1.5-30B
 
@@ -91,7 +91,10 @@ transformers' own model ran on the fixture's checkpoint; the fixture's f64 oracl
 2.0 · 10⁻⁵ on logits that span ±20 `[TEST]`. The engine agrees with the oracle within 4.4 · 10⁻⁷ standard
 deviations of the logits once the oracle rounds to BF16 what the artifact stores in BF16, and with an oracle
 that lacks any one part of the block it does not `[TEST]`. Prompt passes of any length, decoding, draft
-windows, prefix-cache hits and a second slot give the same bits `[TEST]`.
+windows, prefix-cache hits and a second slot give the same bits `[TEST]`. Window, missing positions and gate are
+also held to what they mean: a change outside a window reaches nothing, a layer without positions sees a set, a
+shut gate cuts a token off `[TEST]`. And a chat request becomes text by what an artifact holds and nothing else:
+its tokenizer, the model's chat format, its end of turn `[TEST]`.
 
 ### 2.3 What it costs
 
@@ -124,9 +127,9 @@ vision tower, have not been downloaded here (G-MG2).
 ## 3. Qwen4-35B-A3B, exactly
 
 `sparkplug_models::qwen4` is this section in code: f32 values, sums in f64, one token at a time, every part
-callable by itself so that a kernel's test can feed both the same numbers. **It is a reference, not a program
-the engine runs.** 35.0 billion parameters of text model, a table of 20.5 billion, a draft layer of 0.86
-billion `[TEST]`.
+callable by itself so that a kernel's test can feed both the same numbers. Its weights come from a checkpoint or
+from an artifact (§4). **It is a reference, not a program the engine runs.** 35.0 billion parameters of text
+model, a table of 20.5 billion, a draft layer of 0.86 billion `[TEST]`.
 
 ```
 h_b = embed[id]                                    b = 0 … 3: four streams, equal at first
@@ -223,10 +226,13 @@ index. transformers does not run it: it ignores `mtp.*` `[SRC]`. This is vLLM's 
 |---|---|---|
 | The reader wants the right tensors | the headers of both releases: 1,466 and 64,361 names with type and shape | equal |
 | The hash is right | the constants the released shards store | equal |
-| The model is right | transformers on the fixture's checkpoint: 44 tokens with three ends of text, nearly three times the index's budget | logits within 1.22 · 10⁻⁵ (transformers' own decoding differs from its prompt pass by 3.7 · 10⁻⁵); groups attended to and n-gram rows equal at every position |
-| The draft layer is right | transformers' classes, glued as in §3.6 | within 1.64 · 10⁻⁵, a chained draft included |
+| The model is right | transformers on the fixture's checkpoint: 44 tokens with three ends of text, nearly three times the index's budget | logits within 1.48 · 10⁻⁵ (transformers' own decoding differs from its prompt pass by 2.7 · 10⁻⁵); groups attended to and n-gram rows equal at every position, two choices between equal scores included |
+| The draft layer is right | transformers' classes, glued as in §3.6 | within 1.44 · 10⁻⁵, a chained draft included |
+| Each formula of §3.1–§3.5 is what the code computes | small cases, worked out by hand | equal but for rounding |
 | The two forms are one model | the same fixture written as BF16 and as FP8 | equal, bit for bit; every tensor is used |
+| An artifact is the model of its checkpoint | every parameter and every n-gram row, read from both | equal, bit for bit, once the checkpoint's is rounded to the format it is stored in |
 | A slot can go back | checkpoints at every position, up to six tokens ahead, into the middle of a group | equal, bit for bit |
+| A chat works end to end | a request in the model's format, answered from an artifact by the reference and turned into text | it ends with the turn, and the next turn, resumed from a checkpoint of the slot, is a cold run's bit for bit |
 
 **What this does not show:** the released weights have not been run here. The fixture is small (d 192, 5 blocks,
 8 experts), so nothing above speaks for numerical range at full size.
@@ -235,17 +241,22 @@ index. transformers does not run it: it ignores `mtp.*` `[SRC]`. This is vLLM's 
 
 ### 4.1 Today
 
-`sparkplug convert` reads such a checkpoint, checks all of it (`convert::qwen4::check`), writes nothing, and
-says what is wrong with it or that the format has no place for it yet. `Source` gives a program its parameters
-as f32 by name. When the ids of §4.3 exist, the converter is this reader plus a plan. The tokenizer is no longer
-in the way: the repository ships `tiktoken.model` and, for transformers, `tokenizer-compat/tokenizer.json`. The two
-have the same 248,044 regular tokens, the reader takes the second, and it gives the ids of `tokenizers` and of
-`tiktoken` on every text compared `[TEST]`.
+`sparkplug convert` makes an artifact of the FP8 release: every tensor is checked (`convert::qwen4::check`), and it
+is planned, written and verified like any other model's. The BF16 release passes the same checks and is then
+refused by name, because its experts would have to be quantized here (§8). `sparkplug_models::qwen4::Artifact`
+gives the reference its parameters out of the file, and the n-gram rows out of the mapping. There is no program an
+engine could run over it (§5), so an engine refuses the architecture.
+
+The repository ships its tokenizer twice, as `tiktoken.model` and, for transformers, as
+`tokenizer-compat/tokenizer.json`. The two have the same 248,044 regular tokens. The converter reads the second,
+which has the control tokens too, and it gives the ids of `tokenizers` and of `tiktoken` on every text compared
+`[TEST]`.
 
 ### 4.2 Canonical parameters
 
-`META_PARAMS` holds what `Config::to_canonical` writes and `qwen4::Config::from_params` reads. Both refuse a key
-they do not know. How the weights are stored is not in it: both releases give the same object `[TEST]`.
+`META_PARAMS` holds what the converter's `Config::to_canonical` writes. `--verify` (`Config::from_canonical`) and the
+runtime (`sparkplug_models::qwen4::Config`) read it, and both refuse a key they do not know. How the weights are
+stored is not in it: both releases give the same object `[TEST]`.
 
 ```json
 {"sparkplug_arch": "qwen4_moe", "vocab_size": 248320, "dim": 2048, "norm_eps": 1e-6,
@@ -261,7 +272,7 @@ they do not know. How the weights are stored is not in it: both releases give th
  "draft": true}
 ```
 
-### 4.3 Ids to add to `sparkplug-core`
+### 4.3 Ids and tensors
 
 | Kind | Value | Name |
 |---|---:|---|
@@ -270,62 +281,34 @@ they do not know. How the weights are stored is not in it: both releases give th
 | `TensorFormat` | 4 | `RAW_E4M3`: a code per byte, `aux` holds the f32 bits of the tensor's one scale |
 | `TensorFormat` | 23 | `FP8B128`: the expert record of §4.4 |
 | `SectionKind` | 21 | `NGRAM`: not `HOT`, never copied by a residency tier |
+| `TensorRole` | 0x00A0–0x00AE | fifteen that no other model has: the mixes of the residual, the norms and the index of the attention, the n-gram layer, the draft layer's projections and norms |
 
-**Roles that keep their meaning**, with this model's shapes. The draft layer's block is layer 40, as
-NemoChonk-Nano's drafter is.
-
-| Role | Shape | Format | Rows |
-|---|---|---|---|
-| `EMBED_TOK` | [248320, 2048] | `RAW_BF16` | |
-| `HEAD_INT4`, `HEAD_Q2_*` | [248320, 2048] | as today | |
-| `RESID_MIXER_NORM`, `RESID_FFN_NORM`, `FINAL_NORM` | [8192] | `RAW_BF16` | stored as `1 + w` |
-| `GDP_WQKV_GATE` | [12288, 2048] | `INT4G32_T16` | q, k, v, z |
-| `GDP_DECAY_BETA`, `GDP_CONV`, `GDP_DECAY_PARAMS`, `GDP_ONORM` | [64, 2048], [8192, 4], [2, 32], [128] | `RAW_BF16` | decay, β; q, k, v; A, dt; one for all heads |
-| `GDP_OPROJ`, `ATTN_OPROJ` | [2048, 4096] | `INT4G32_T16` | |
-| `ATTN_QKV` | [9216, 2048] | `INT4G32_T16` | q, k, v, gate, as in Muse; q and k permuted (§5.3) |
-| `ROPE_INV_FREQ` | [128] | `RAW_F32` | 32 frequencies, then zeros; the index reads the first 64 |
-| `MOE_GATE` | [257, 2048] | `RAW_BF16` | the 256 routers, then the shared expert's gate |
-| `MOE_SHARED_W1`, `MOE_SHARED_W2` | [1024, 2048], [2048, 512] | `INT4G32_T16` | gate, up; down |
-| `MOE_EXPERTS` | 256 experts | `FP8B128` | |
-
-**New roles.** They start at 0x00A0 because a test in core holds 0x0099 to be unassigned.
-
-| Value | Role | Shape | Format | Rows |
-|---:|---|---|---|---|
-| 0x00A0, 0x00A2 | `RESID_MIXER_MIX_IN`, `RESID_FFN_MIX_IN` | [272, 8192] | `INT4G32_T16` | 256 of `W_in`, 4 of `W_g`, 12 of zeros |
-| 0x00A1, 0x00A3 | `RESID_MIXER_MIX_OUT`, `RESID_FFN_MIX_OUT` | [8192, 256] | `INT4G32_T16` | interleaved by stream (§5.3) |
-| 0x00A4, 0x00A5 | `FINAL_MIX_IN`, `FINAL_MIX_OUT` | [256, 8192], [8192, 256] | `INT4G32_T16` | |
-| 0x00A6 | `ATTN_QK_NORM` | [2, 256] | `RAW_BF16` | q, k |
-| 0x00A7, 0x00A8 | `ATTN_IDX_QK`, `ATTN_IDX_NORM` | [640, 2048], [2, 128] | `INT4G32_T16`, `RAW_BF16` | 4 q heads, k; q, k |
-| 0x00A9 | `NGRAM_PROJ` | [10240, 2048] | `INT4G32_T16` | a key per stream, the value |
-| 0x00AA, 0x00AB | `NGRAM_NORMS`, `NGRAM_CONV` | [3, 8192], [8192, 4] | `RAW_BF16` | key, query, conv |
-| 0x00AC | `NGRAM_TABLE` | [160003584, 128] | `RAW_E4M3` | |
-| 0x00AD, 0x00AE | `DRAFT_PROJ`, `DRAFT_NORMS` | [4096, 2048], [10240] | `INT4G32_T16`, `RAW_BF16` | the embedding's, then the streams' |
+**[WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.6 is the list of tensors**, with shape, format and source of each. Every
+role that NemoChonk-Nano or Muse-Glimmer has keeps its meaning, with this model's shapes: the recurrent mixer has
+the `GDP_*` roles, the attention `ATTN_QKV` with its gate last, as in Muse. The draft layer's block is layer 40, as
+NemoChonk-Nano's drafter is. The released model has 662 tensors `[TEST]`.
 
 ### 4.4 The expert record, `FP8B128`
 
-The released bytes, concatenated. A weight is `e4m3(code) · scale[row / 128, column / 128]`, codes row-major:
-
-| Plane | Offset | Bytes | Content |
-|---|---:|---:|---|
-| W1 codes | 0 | 2,097,152 | [1024, 2048]: gate, then up |
-| S1 | 2,097,152 | 512 | F32 [8, 16] |
-| W2 codes | 2,097,664 | 1,048,576 | [2048, 512] |
-| S2 | 3,146,240 | 256 | F32 [16, 4] |
-
-3,146,496 B, padded to a stride of 3,149,824 (769 pages). A 128-byte load of one row has exactly one scale, so
-the stock order already obeys the whole-lines rule of [CUDA_KERNELS.md](CUDA_KERNELS.md) §1.2.
+The released bytes, concatenated: 2,097,152 codes of gate and up projection, 512 B of scales, 1,048,576 codes of the
+down projection, 256 B of scales; 3,146,496 B, padded to a stride of 3,149,824 (769 pages). A weight is
+`e4m3(code) · scale[row / 128, column / 128]` ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.9). A 128-byte load of one row
+has exactly one scale, so the stock order already obeys the whole-lines rule of [CUDA_KERNELS.md](CUDA_KERNELS.md)
+§1.2.
 
 ### 4.5 The n-gram table
 
 A token needs 16 rows of 128 B from 16 different pages. That is no bandwidth, but it is latency, and it falls
 early: the rows are due before block 1. The seam is the trait `qwen4::NgramTable`: `prefetch(rows)` when the
-token is known, `gather(rows)` after block 0 `[TEST]`. Two ways to fill it, and the first is enough for K = 0:
+token is known, `gather(rows)` after block 0 `[TEST]`. An artifact is such a table. No residency tier copies, locks,
+registers or reads ahead its `NGRAM` section, and in all of them the rows come from the file's mapping `[TEST]`. Two
+ways to bring them to the device, and the first is enough for K = 0:
 
-1. **The host gathers.** It hashes the token it has just read back, copies 2 KiB from the mapped file into the
+1. **The host gathers.** It hashes the token it has just read back, copies 2 KiB from the mapping into the
    step's staging buffer, and the graph reads that.
-2. **The device gathers**, from the registered mapping. Drafted tokens are born on the device in the middle of a
-   step, so a window with drafts needs this, and the hash (64-bit multiply, xor, 16 remainders) in K14.
+2. **The device gathers**, from the mapping, through the host's page tables or a registration of this section's own.
+   Drafted tokens are born on the device in the middle of a step, so a window with drafts needs this, and the hash
+   (64-bit multiply, xor, 16 remainders) in K14.
 
 Kept resident, the table takes 20.5 GB of the machine's 128. Cold, a token costs up to 16 page reads from the
 SSD, and a prompt of 8,192 tokens 131,072 of them; nobody has measured either here (G-QW5).
@@ -365,8 +348,9 @@ so these are the step model's figures, not a forecast.
   assumes.
 - **The index scan grows with the context**, 640 B per token of it: 671 MB per decoded token at 1,048,576.
 
-In memory, `int4-fp8` holds 55.9 GB: experts 32.2, table 20.5, everything else 3.2. The stock FP8 files hold
-59.3 and the BF16 ones 112.8 `[TEST]`, which would leave 15 GB of a 128 GB machine for everything else.
+In memory, `int4-fp8` holds 56.1 GB: experts 33.1, the draft layer's included, table 20.5, everything else 2.6
+`[TEST]`. The stock FP8 files hold 59.3 and the BF16 ones 112.8 `[TEST]`, which would leave 15 GB of a 128 GB
+machine for everything else.
 
 ### 4.7 What a slot holds
 
@@ -419,6 +403,9 @@ the shared expert: they come first.
 
 ### 5.3 Three foldings that save a kernel
 
+The converter does all three. The reference, which reads an artifact, undoes them and has the checkpoint's order back
+`[TEST]`.
+
 1. **A partial rotation is a whole one in another order.** K15 turns element `i` with `i + hd/2`; Qwen4 turns
    `i` with `i + 32` in the first 64 elements. The converter permutes the rows of q and k, and their norm
    weights, the same way within every head, so that the turning pairs lie `hd/2` apart, and gives the others a
@@ -433,7 +420,8 @@ the shared expert: they come first.
 
 ### 5.4 In `sparkplug-core`
 
-- The ids of §4.3, the arguments of §5.1 and §5.2, and reference kernels for K17 and K18.
+- The ids of §4.3 are there, and what the bytes of the two new formats mean. Owed: the arguments of §5.1 and §5.2,
+  and reference kernels for K17 and K18.
 - **A question per operation instead of `Backend::has_dense_kernels`.** That one answers for K15 and K16
   together. A device that has both, but not the four operations of §5.1, passes it at start-up and is refused
   by the first request `[TEST]`. The engine should learn that when it opens the artifact.
@@ -447,11 +435,12 @@ the shared expert: they come first.
 | G-MG3 | GPU | the four operations as kernels, against `dense/host.rs` on the fixture | open |
 | G-MG4 | GPU | on the released model, a pass of 8 rows takes at most 10% longer than a pass of one (16 rows: ADR-012's G-W16) | open |
 | G-QW1 | CPU | both released inventories, the hash constants, and transformers' logits, groups and rows on the fixture | **passed** |
-| G-QW2 | CPU | a `.splug` of the fixture, run by a program on the reference backend, gives what `models::qwen4` gives on the same (INT4) weights | open: needs §4.3 |
+| G-QW2 | CPU | a `.splug` of the fixture, run by a program on the reference backend, gives what `models::qwen4` gives on the same (INT4) weights | half: `models::qwen4` runs from the `.splug` `[TEST]`. The program is open |
 | G-QW3 | GPU | each kernel of §5.2 against its part of `models::qwen4` | open |
 | G-QW4 | GPU | the harnesses of G-Q1 and G-Q2 ([SPEC.md](SPEC.md) §10), `int4-fp8` paired with the stock form instead of the baseline: McNemar p ≥ 0.05 on both. The KL per token is reported with the residual mixes alone in INT4; they stay BF16 if they are what fails | open |
 | G-QW5 | CPU | 16 random rows of the mapped table, resident and cold: p99 below the time of block 0 (0.3 ms `[ESTIMATE]`) | open: needs the table |
 | G-QW6 | GPU, CPU | the draft layer's acceptance on real prompts is above the break-even of §4.6: the target's streams captured on the device, the draft layer run by `models::qwen4` | open |
+| G-QW7 | CPU | the released FP8 checkpoint converts and `--verify` holds it to its source; 56,133,456,128 B of tensors | open: needs the weights. The plan is held to the released headers `[TEST]` |
 
 ## 7. Order of work
 
@@ -460,7 +449,8 @@ the shared expert: they come first.
 2. **K03's two epilogues** (GPU). Every model in this ADR needs them.
 3. **K15, K16 and K13 for Muse** (GPU, G-MG3), then G-MG4. Muse is a dense program that already runs, so this is
    the shortest way to a second stock model.
-4. **Core ids, converter and program for Qwen4** on the reference backend (CPU, G-QW2).
+4. ~~Core ids and converter for Qwen4 (CPU).~~ **Done.** Its **program** on the reference backend is next (CPU,
+   G-QW2).
 5. **Qwen4's kernels**, by the bytes they read per token: experts (1,007 MB), DeltaNet (592), head and residual
    (294, 206), sparse attention (165), n-gram layer.
 6. **The draft layer**, if G-QW6 passes. Measuring that takes the target's streams and no kernel of its own.
@@ -475,9 +465,9 @@ the shared expert: they come first.
 | Host math for Muse on a device | four round trips per layer and token |
 | **Qwen4 as a program of its own over shared kernel families** | **chosen** |
 | Qwen4 inside `HybridArch` | that program is built on NemoChonk's inventory: three streams, latent MoE, shortcut reads. Nearly every launch would sit behind a switch |
-| Write Qwen4 artifacts now under provisional ids | two branches are changing core. An id that means one thing here and another there makes a file that loads and is wrong |
+| An artifact of Qwen4 only once its kernels exist | a kernel's test needs the tensors it will be given and a reference on the same ones. Version 1.0 lets sections, roles and formats be added ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §3.1), and no other branch had taken the ids |
 | **The FP8 release as the source** | **chosen** |
-| The BF16 release as the source | 112.8 GB to read, and its experts would have to be quantized here. It stays readable, to compare with |
+| The BF16 release as the source | 112.8 GB to read, and its experts would have to be quantized here: another model than either release. It stays readable, to compare with |
 | INT4 experts by default | 425 MB less per token `[TEST]`, but requantized without calibration. A recipe for later, behind G-QW4 |
 | **The n-gram table in the file** | **chosen** |
 | … in device memory | 20.5 GB of it for 2 KiB per token |
@@ -486,16 +476,17 @@ the shared expert: they come first.
 
 ## 9. Consequences
 
-- **`sparkplug convert` writes artifacts of Muse-Glimmer**, text only, with the checkpoint's own `tokenizer.json`.
-  An image token has no meaning in them.
+- **`sparkplug convert` writes artifacts of Muse-Glimmer and of Qwen4's FP8 release**, text only, with the
+  checkpoint's own `tokenizer.json`. An image token has no meaning in them.
 - **A chat with either model needs two things from its server:** the other ids of `eos_token_ids` as stop tokens
   of the request (the engine stops by itself on the first one only; a Muse turn ends on 200008, which is the
   second), and the model's chat format. `sparkplug_format::chat` renders both formats, held to the models' own
   renderers `[TEST]` ([API_AND_CLI.md](API_AND_CLI.md) §6.4). The server and the CLI do not call it yet, and
   nobody has written the parsers of the models' output.
 - **On any backend but the reference one, Muse is refused**, by the names of the missing kernels.
-- Qwen4 has a reader, a reference and golden numbers, and no program. The reference runs one token at a time and
-  is for fixtures, not for the released model.
+- Qwen4 has an artifact, a reference that runs from it and golden numbers, and no program: **an engine refuses its
+  artifacts.** The reference runs one token at a time over weights in FP32, 144 GB of them for the released model:
+  it is for fixtures.
 - The converter refuses a checkpoint with a tensor it does not read, for every dense model, not only for these.
 - The dense rotation is now read from every spelling the released files use, YaRN included
   ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4, §5.1). **An artifact converted before that from a transformers-5
@@ -531,12 +522,19 @@ Below an acceptance of about one half it makes the model slower, and nobody has 
 NemoChonk-Nano's K = 2 step is only 28% longer than its K = 0 step; that intuition does not carry over.
 
 **7. A 20 GB table for 2 KiB a token: why not drop it?** It is part of the trained model. Without its
-convolution alone, or its keys alone, the fixture's logits move by 2 to 4 `[TEST]`. It costs capacity, and there
-is room for it.
+convolution alone, or its keys alone, the fixture's logits move by 5.3 and by 2.4 `[TEST]`. It costs capacity, and
+there is room for it.
 
 **8. Is Muse-Glimmer worth running at 15 steps per second?** One token at a time, hardly. With windows of
 accepted lookup or drafter tokens a step returns several for the same bytes, and that is what the dense profile
 is for. A drafter that shares the target's embeddings needs the raw ones: the artifact stores them normalised.
 
-**9. Why does the FP8 release not simply load?** It does, up to the last step: every tensor is checked and can
-be read by name today, and so can its tokenizer. What is missing is a format to write and a program to run it.
+**9. The converter writes a Qwen4 artifact. Why does the model not run?** What is missing is no longer in the
+checkpoint or in the format, but in the engine: the kernels of §5.2, the slot state of §4.7, and the program that
+calls them. Each has a part of `models::qwen4` to be held to, on the artifact's own weights.
+
+**10. On the fixture, the artifact's logits have a cosine of only 0.88 to transformers'. Is the recipe broken?**
+That number says nothing about the released model. The fixture's weights are random, so what INT4 rounds off is as
+large as it gets, and a route or a group of tokens is chosen by a hair. For that reason no test asks more of these
+logits than to be alike (a cosine above 0.8), and the parameters are compared instead, one by one and bit for bit.
+What INT4 costs the trained model is G-QW4's question, and it is open.
