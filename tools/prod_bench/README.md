@@ -122,6 +122,7 @@ counted chunks when the server reports no usage (a lower bound).
 | ITL | Gap between consecutive text chunks. With MTP one chunk can carry several tokens (see *tokens/chunk*), so ITL is per chunk. |
 | TPOT | (t_last − t_first) ÷ (nᵢ − 1) per stream: per token. |
 | MTP acceptance | Accepted ÷ drafted tokens, from `/metrics` deltas around each pass. vLLM: `vllm:spec_decode_num_accepted_tokens_total` ÷ `vllm:spec_decode_num_draft_tokens_total`. sparkplug: `sparkplug_mtp_accepted_total` ÷ `sparkplug_mtp_drafted_total`. sparkplug's decode mode comes from `sparkplug_requests_by_mode_total`. |
+| drafts/step | The K that ran, as the server counted it: drafted tokens ÷ decode steps over the warm passes. 2 at K = 2, or a little less, since a stream's last steps have no use for two drafts; 0 at K = 0. vLLM: ÷ `vllm:spec_decode_num_drafts_total`. sparkplug: ÷ `sparkplug_decode_step_seconds_count`. |
 
 A setting reports the mean ± sample SD of its warm passes. TTFT, ITL and TPOT pool every stream of
 every warm pass. Percentiles interpolate linearly, as numpy's default does.

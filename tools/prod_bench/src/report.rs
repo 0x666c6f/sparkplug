@@ -325,9 +325,9 @@ pub fn decode_markdown(e: &Value) -> String {
     );
     let _ = writeln!(
         md,
-        "| setting | warm passes | decode tok/s (mean ± SD) | tok/s incl. TTFT (mean ± SD) | TTFT p50 / p95 ms | ITL p50 / p95 / p99 ms | TPOT ms | tokens/chunk | MTP acceptance | cached (min) | protocol |"
+        "| setting | warm passes | decode tok/s (mean ± SD) | tok/s incl. TTFT (mean ± SD) | TTFT p50 / p95 ms | ITL p50 / p95 / p99 ms | TPOT ms | tokens/chunk | MTP acceptance | drafts/step | mode | cached (min) | protocol |"
     );
-    let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+    let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|");
     let mut notes = vec![];
     for s in settings(e) {
         let sm = &s["summary"];
@@ -339,7 +339,7 @@ pub fn decode_markdown(e: &Value) -> String {
         }
         let _ = writeln!(
             md,
-            "| {key} | {} | {} | {} | {} / {} | {} / {} / {} | {} | {} | {} | {} | {} |",
+            "| {key} | {} | {} | {} | {} / {} | {} / {} / {} | {} | {} | {} | {} | {} | {} | {} |",
             sm["warm_passes"],
             pm(&sm["decode_tok_s"], 2),
             pm(&sm["tok_s_incl_ttft"], 2),
@@ -351,6 +351,10 @@ pub fn decode_markdown(e: &Value) -> String {
             num(tpot.as_ref().map(|d| d.mean), 2),
             num(sm["tokens_per_chunk"].as_f64(), 2),
             pct(sm["acceptance"].as_f64()),
+            num(sm["drafts_per_step"].as_f64(), 2),
+            Some(sm["modes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .filter(|m| !m.is_empty())
+                .unwrap_or("—".into()),
             pct(conf["min_cached_ratio"].as_f64()),
             if conf["ok"] == true { "ok" } else { "**not comparable**" },
         );

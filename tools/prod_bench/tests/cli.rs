@@ -137,7 +137,7 @@ fn decode_follows_the_protocol_at_c1_and_c4() {
         // 32 tokens in 12 chunks; 20 of 22 drafts accepted (the last chunk carries one token).
         assert!(sum["tokens_per_chunk"].as_f64().unwrap() > 2.5, "{sum}");
         assert!((sum["acceptance"].as_f64().unwrap() - 20.0 / 22.0).abs() < 1e-9, "{sum}");
-        assert_eq!(sum["modes"], json!(["speculative"]));
+        assert_eq!((sum["drafts_per_step"].as_f64(), &sum["modes"]), (Some(2.0), &json!(["speculative"])), "the K that ran, from the server's counters");
         assert_eq!(s["passes"].as_array().unwrap().len(), 3, "one warm-up pass and two warm passes");
         for p in s["passes"].as_array().unwrap() {
             for st in p["streams"].as_array().unwrap() {
@@ -233,7 +233,7 @@ fn vllm_dialect_suite_prompts_and_extra_fields() {
     assert!(sum["conformance"]["prompt_tokens_ok"].is_null(), "no expected length off the bench prompt");
     // 16 tokens: 1, then 7 chunks of 2 and one of 1; vLLM's counters sum both draft positions.
     assert!((sum["acceptance"].as_f64().unwrap() - 7.0 / 16.0).abs() < 1e-9, "{sum}");
-    assert_eq!(sum["modes"], json!([]));
+    assert_eq!((sum["drafts_per_step"].as_f64(), &sum["modes"]), (Some(2.0), &json!([])), "vLLM says which K it runs in its counters only");
     let bodies = m.bodies();
     assert_eq!(bodies.len(), 2 * 2);
     for b in &bodies {

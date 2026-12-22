@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
-use crate::openai::{self, Target};
+use crate::openai::{self, SpecCounters, Target};
 use crate::prompts;
 use crate::stats::{self, Dist};
 
@@ -294,8 +294,8 @@ pub struct Pass {
     pub warmup: bool,
     pub seed: u64,
     pub streams: Vec<Stream>,
-    /// Δ `(accepted, drafted)` over the pass.
-    pub spec: Option<(f64, f64)>,
+    /// The draft counters' growth over the pass.
+    pub spec: Option<SpecCounters>,
     pub modes: Vec<String>,
 }
 
@@ -309,7 +309,7 @@ impl Pass {
             "tok_s_incl_ttft": s.tok_s_incl_ttft, "completion_tokens": s.completion_tokens, "wall_s": s.wall_s,
             "content_chunks": s.content_chunks,
             "ttft_ms": Dist::of(&s.ttft_ms).map(|d| d.json()), "itl_ms": Dist::of(&s.itl_ms).map(|d| d.json()),
-            "spec": self.spec.map(|(a, d)| json!({"accepted": a, "drafted": d, "acceptance": if d > 0.0 { Some(a / d) } else { None }})),
+            "spec": self.spec.map(SpecCounters::json),
             "modes": self.modes,
             "conformance": Conformance::of(&refs, max_tokens, expect_prompt_tokens).json(),
             "streams": self.streams.iter().map(Stream::json).collect::<Vec<_>>(),
@@ -412,7 +412,7 @@ pub fn run_pass(t: &Target, cfg: &DecodeConfig, c: usize, temperature: f64, seed
     let after = cfg.scrape_metrics.then(|| t.metrics()).flatten();
     let (spec, modes) = match (before.as_deref(), after.as_deref()) {
         (Some(b), Some(a)) => (
-            openai::spec_counters(b).zip(openai::spec_counters(a)).map(|((ab, db), (aa, da))| (aa - ab, da - db)),
+            openai::spec_counters(b).zip(openai::spec_counters(a)).map(|(b, a)| a.since(b)),
             openai::modes_between(&openai::mode_counts(b), &openai::mode_counts(a)),
         ),
         _ => (None, vec![]),
@@ -444,8 +444,7 @@ impl Setting {
         let (ttft, itl, tpot) = (pooled(|s| &s.ttft_ms), pooled(|s| &s.itl_ms), pooled(|s| &s.tpot_ms));
         let tokens: u64 = stats.iter().map(|s| s.completion_tokens).sum();
         let chunks: u64 = stats.iter().map(|s| s.content_chunks).sum();
-        let (accepted, drafted) = warm.iter().filter_map(|p| p.spec).fold((0.0, 0.0), |(a, d), (x, y)| (a + x, d + y));
-        let have_spec = warm.iter().any(|p| p.spec.is_some());
+        let spec = warm.iter().filter_map(|p| p.spec).reduce(SpecCounters::plus);
         let modes: BTreeSet<&str> = warm.iter().flat_map(|p| p.modes.iter().map(String::as_str)).collect();
         let streams: Vec<&Stream> = warm.iter().flat_map(|p| p.streams.iter()).collect();
         let conformance = Conformance::of(&streams, cfg.max_tokens, cfg.expect_prompt_tokens);
@@ -458,8 +457,9 @@ impl Setting {
             "itl_ms": Dist::of(&itl).map(|d| d.json()),
             "tpot_ms": Dist::of(&tpot).map(|d| d.json()),
             "tokens_per_chunk": if chunks > 0 { Some(tokens as f64 / chunks as f64) } else { None },
-            "acceptance": if have_spec && drafted > 0.0 { Some(accepted / drafted) } else { None },
-            "spec": have_spec.then(|| json!({"accepted": accepted, "drafted": drafted})),
+            "acceptance": spec.and_then(SpecCounters::acceptance),
+            "drafts_per_step": spec.and_then(SpecCounters::drafts_per_step),
+            "spec": spec.map(SpecCounters::json),
             "modes": modes,
             "conformance": conformance.json(),
         })

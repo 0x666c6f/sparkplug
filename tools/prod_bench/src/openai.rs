@@ -224,13 +224,47 @@ pub fn label<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
     v.find('"').map(|end| &v[..end])
 }
 
-/// MTP counters, `(accepted, drafted)` draft tokens since the server started: vLLM's
-/// `vllm:spec_decode_num_{accepted,draft}_tokens_total` (the study's source) or sparkplug's
-/// `sparkplug_mtp_{accepted,drafted}_total`, summed over their labels.
-pub fn spec_counters(text: &str) -> Option<(f64, f64)> {
-    let pair = |a: &str, d: &str| Some((sum_samples(text, a)?, sum_samples(text, d)?));
-    pair("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_num_draft_tokens_total")
-        .or_else(|| pair("sparkplug_mtp_accepted_total", "sparkplug_mtp_drafted_total"))
+/// Draft tokens over a span of a server's life: since it started, or between two scrapes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpecCounters {
+    pub accepted: f64,
+    pub drafted: f64,
+    /// The steps the drafts were verified in, when the server counts them.
+    pub steps: Option<f64>,
+}
+
+impl SpecCounters {
+    pub fn since(self, before: SpecCounters) -> SpecCounters {
+        let steps = self.steps.zip(before.steps).map(|(a, b)| a - b);
+        SpecCounters { accepted: self.accepted - before.accepted, drafted: self.drafted - before.drafted, steps }
+    }
+
+    pub fn plus(self, o: SpecCounters) -> SpecCounters {
+        SpecCounters { accepted: self.accepted + o.accepted, drafted: self.drafted + o.drafted, steps: self.steps.zip(o.steps).map(|(a, b)| a + b) }
+    }
+
+    pub fn acceptance(self) -> Option<f64> {
+        (self.drafted > 0.0).then(|| self.accepted / self.drafted)
+    }
+
+    /// The K that ran, as a mean over the steps: 2 at K = 2, a little less where a stream's last
+    /// steps had no use for two drafts.
+    pub fn drafts_per_step(self) -> Option<f64> {
+        self.steps.filter(|s| *s > 0.0).map(|s| self.drafted / s)
+    }
+
+    pub fn json(self) -> Value {
+        json!({"accepted": self.accepted, "drafted": self.drafted, "steps": self.steps, "acceptance": self.acceptance(), "drafts_per_step": self.drafts_per_step()})
+    }
+}
+
+/// The draft counters since the server started, summed over their labels: vLLM's
+/// `vllm:spec_decode_num_{accepted_tokens,draft_tokens,drafts}_total` (the study's source) or
+/// sparkplug's `sparkplug_mtp_{accepted,drafted}_total` and the count of its decode steps.
+pub fn spec_counters(text: &str) -> Option<SpecCounters> {
+    let read = |a: &str, d: &str, s: &str| Some(SpecCounters { accepted: sum_samples(text, a)?, drafted: sum_samples(text, d)?, steps: sum_samples(text, s) });
+    read("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_num_draft_tokens_total", "vllm:spec_decode_num_drafts_total")
+        .or_else(|| read("sparkplug_mtp_accepted_total", "sparkplug_mtp_drafted_total", "sparkplug_decode_step_seconds_count"))
 }
 
 /// sparkplug's finished requests by mode tag (`lossless_k0`, `speculative`, `lossy`).
@@ -270,24 +304,40 @@ mod tests {
         # TYPE vllm:spec_decode_num_accepted_tokens_total counter\n\
         vllm:spec_decode_num_accepted_tokens_total{engine=\"0\",model_name=\"spark\"} 465.0\n\
         vllm:spec_decode_num_accepted_tokens_total_created{engine=\"0\"} 1.7e9\n\
+        vllm:spec_decode_num_drafts_total{engine=\"0\",model_name=\"spark\"} 500.0\n\
         vllm:spec_decode_num_draft_tokens_total{engine=\"0\",model_name=\"spark\"} 1000.0\n";
 
     const SPARKPLUG: &str =
-        "sparkplug_build_info{version=\"0.1.0\",git_sha=\"31ab06254fc4\",arch=\"nemochonk-nano\",recipe=\"w25-int4-mxfp8\",artifact_uuid=\"ab12\"} 1\n\
-        sparkplug_mtp_drafted_total{pos=\"0\"} 600\nsparkplug_mtp_drafted_total{pos=\"1\"} 600\n\
-        sparkplug_mtp_accepted_total{pos=\"0\"} 390\nsparkplug_mtp_accepted_total{pos=\"1\"} 242\n\
+        "sparkplug_build_info{version=\"0.1.0\",git_sha=\"31ab06254fc4\",arch=\"nemochonk_nano\",recipe=\"w25-int4-mxfp8\",artifact_uuid=\"ab12\"} 1\n\
+        sparkplug_decode_step_seconds_bucket{le=\"+Inf\"} 604\nsparkplug_decode_step_seconds_sum 12.1\nsparkplug_decode_step_seconds_count 604\n\
+        sparkplug_mtp_drafted_total{position=\"0\"} 602\nsparkplug_mtp_drafted_total{position=\"1\"} 598\n\
+        sparkplug_mtp_accepted_total{position=\"0\"} 390\nsparkplug_mtp_accepted_total{position=\"1\"} 242\n\
         sparkplug_requests_by_mode_total{mode=\"lossless_k0\"} 3\nsparkplug_requests_by_mode_total{mode=\"speculative\"} 12\n\
         sparkplug_requests_by_mode_total{mode=\"lossy\"} 0\nsparkplug_queue_depth 0 1700000000000\n";
 
     #[test]
     fn counters_are_summed_over_labels_and_names_are_matched_whole() {
-        assert_eq!(spec_counters(VLLM), Some((465.0, 1000.0)), "the _created series is another family");
-        assert_eq!(spec_counters(SPARKPLUG), Some((632.0, 1200.0)));
+        let vllm = SpecCounters { accepted: 465.0, drafted: 1000.0, steps: Some(500.0) };
+        assert_eq!(spec_counters(VLLM), Some(vllm), "the _created series is another family");
+        assert_eq!(spec_counters(SPARKPLUG), Some(SpecCounters { accepted: 632.0, drafted: 1200.0, steps: Some(604.0) }));
         assert_eq!(spec_counters("other_metric 1\n"), None);
         assert_eq!(sum_samples(SPARKPLUG, "sparkplug_queue_depth"), Some(0.0), "a timestamp after the value is ignored");
         assert_eq!(sum_samples(SPARKPLUG, "sparkplug_queue"), None);
         assert_eq!(samples("x{a=\"}\\\"\"} 2\n", "x").collect::<Vec<_>>(), [("a=\"}\\\"\"", 2.0)], "a brace inside a quoted value");
         assert_eq!(samples("h_bucket{le=\"+Inf\"} +Inf\n", "h_bucket").next().map(|s| s.1), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn the_k_that_ran_is_drafts_per_step_between_two_scrapes() {
+        let c = |accepted: f64, drafted: f64, steps: Option<f64>| SpecCounters { accepted, drafted, steps };
+        let pass = c(632.0, 1200.0, Some(604.0)).since(c(500.0, 960.0, Some(483.0)));
+        assert_eq!(pass, c(132.0, 240.0, Some(121.0)));
+        assert_eq!(pass.acceptance(), Some(0.55));
+        assert_eq!(pass.drafts_per_step().unwrap().round(), 2.0);
+        assert_eq!(c(0.0, 0.0, Some(255.0)).drafts_per_step(), Some(0.0), "K = 0 is known, not unknown");
+        assert_eq!((c(0.0, 0.0, None).drafts_per_step(), c(0.0, 0.0, None).acceptance()), (None, None));
+        assert_eq!(pass.plus(pass), c(264.0, 480.0, Some(242.0)));
+        assert_eq!(pass.plus(c(1.0, 2.0, None)).steps, None, "one uncounted part leaves the sum uncounted");
     }
 
     #[test]

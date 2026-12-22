@@ -4,8 +4,12 @@
 //! counters and sparkplug's mode tag on `/metrics`, and `x_sparkplug` on `/v1/models`, in the
 //! dialect of sparkplug or of vLLM.
 //!
-//! Non-streaming replies have just enough of a brain for the quality runners: a GSM8K question is
-//! answered with `#### <its last integer>`, a Needle prompt with the identifier it hides.
+//! A streamed answer depends on its prompt and nothing else, as greedy decoding does. Non-streaming
+//! replies have just enough of a brain for the quality runners: a GSM8K question is answered with
+//! `#### <its last integer>`, a Needle prompt with the identifier it hides.
+//!
+//! The mock says it runs the model `mock`, on which no gate is judged ([`crate::report`]): a dry
+//! run passes nothing. The tests give it the real model's name.
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -16,6 +20,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::gsm8k::INSTRUCTION;
+use crate::prompts;
 
 /// Whose dialect the mock speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +35,14 @@ pub enum Flavor {
 pub struct MockConfig {
     pub flavor: Flavor,
     pub model: String,
+    /// `x_sparkplug`: what the server says it runs.
+    pub arch: String,
+    pub recipe: String,
+    pub mtp_k: u64,
+    pub max_concurrency: u64,
+    pub max_model_len: u64,
+    /// Requests are tagged `lossy` instead of `speculative` or `lossless_k0`.
+    pub lossy: bool,
     pub first_token_ms: u64,
     pub chunk_ms: u64,
     /// Tokens per streamed chunk: 1 + accepted drafts, as a server with MTP sends them.
@@ -49,6 +62,12 @@ impl Default for MockConfig {
         MockConfig {
             flavor: Flavor::Sparkplug,
             model: "mock-model".into(),
+            arch: "mock".into(),
+            recipe: "mock".into(),
+            mtp_k: 2,
+            max_concurrency: 8,
+            max_model_len: 131_072,
+            lossy: false,
             first_token_ms: 5,
             chunk_ms: 2,
             tokens_per_chunk: 1,
@@ -67,6 +86,7 @@ struct State {
     requests: AtomicU64,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    steps: AtomicU64,
     drafted: [AtomicU64; 2],
     accepted: [AtomicU64; 2],
     seen_prompts: Mutex<HashSet<String>>,
@@ -205,32 +225,44 @@ fn handle(cfg: &MockConfig, st: &State, mut s: TcpStream) -> io::Result<()> {
 fn models(cfg: &MockConfig) -> Value {
     let entry = match cfg.flavor {
         Flavor::Sparkplug => json!({
-            "id": cfg.model, "object": "model", "owned_by": "sparkplug", "max_model_len": 131072,
-            "x_sparkplug": {"arch": "mock", "recipe": "mock", "artifact_uuid": "00000000000000000000000000000000", "mtp_k": 2, "residency": "host", "max_concurrency": 8},
+            "id": cfg.model, "object": "model", "owned_by": "sparkplug", "max_model_len": cfg.max_model_len,
+            "x_sparkplug": {"arch": cfg.arch, "recipe": cfg.recipe, "artifact_uuid": "00000000000000000000000000000000", "mtp_k": cfg.mtp_k,
+                            "residency": "host", "max_concurrency": cfg.max_concurrency},
         }),
-        Flavor::Vllm => json!({"id": cfg.model, "object": "model", "owned_by": "vllm", "max_model_len": 524288}),
+        Flavor::Vllm => json!({"id": cfg.model, "object": "model", "owned_by": "vllm", "max_model_len": cfg.max_model_len}),
     };
     json!({"object": "list", "data": [entry]})
 }
 
 fn metrics(cfg: &MockConfig, st: &State) -> String {
     let (d, a) = ([0, 1].map(|p| st.drafted[p].load(Ordering::SeqCst)), [0, 1].map(|p| st.accepted[p].load(Ordering::SeqCst)));
+    let steps = st.steps.load(Ordering::SeqCst);
     match cfg.flavor {
-        Flavor::Sparkplug => format!(
-            "# TYPE sparkplug_build_info gauge\nsparkplug_build_info{{version=\"0.0.0\",git_sha=\"mock\",arch=\"mock\",recipe=\"mock\",artifact_uuid=\"0\"}} 1\n\
-             # TYPE sparkplug_mtp_drafted_total counter\nsparkplug_mtp_drafted_total{{pos=\"0\"}} {}\nsparkplug_mtp_drafted_total{{pos=\"1\"}} {}\n\
-             # TYPE sparkplug_mtp_accepted_total counter\nsparkplug_mtp_accepted_total{{pos=\"0\"}} {}\nsparkplug_mtp_accepted_total{{pos=\"1\"}} {}\n\
-             # TYPE sparkplug_requests_by_mode_total counter\nsparkplug_requests_by_mode_total{{mode=\"lossless_k0\"}} 0\n\
-             sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} 0\n",
-            d[0],
-            d[1],
-            a[0],
-            a[1],
+        Flavor::Sparkplug => {
             // Counted at admission, so that a scrape right after a stream's [DONE] sees it.
-            st.requests.load(Ordering::SeqCst)
-        ),
+            let requests = st.requests.load(Ordering::SeqCst);
+            let ran = if cfg.lossy {
+                "lossy"
+            } else if cfg.mtp_k == 0 {
+                "lossless_k0"
+            } else {
+                "speculative"
+            };
+            let modes: String = ["lossless_k0", "speculative", "lossy"]
+                .map(|m| format!("sparkplug_requests_by_mode_total{{mode=\"{m}\"}} {}\n", if m == ran { requests } else { 0 }))
+                .concat();
+            format!(
+                "# TYPE sparkplug_build_info gauge\nsparkplug_build_info{{version=\"0.0.0\",git_sha=\"mock\",arch=\"{}\",recipe=\"{}\",artifact_uuid=\"0\"}} 1\n\
+                 # TYPE sparkplug_decode_step_seconds histogram\nsparkplug_decode_step_seconds_count {steps}\n\
+                 # TYPE sparkplug_mtp_drafted_total counter\nsparkplug_mtp_drafted_total{{position=\"0\"}} {}\nsparkplug_mtp_drafted_total{{position=\"1\"}} {}\n\
+                 # TYPE sparkplug_mtp_accepted_total counter\nsparkplug_mtp_accepted_total{{position=\"0\"}} {}\nsparkplug_mtp_accepted_total{{position=\"1\"}} {}\n\
+                 # TYPE sparkplug_requests_by_mode_total counter\n{modes}",
+                cfg.arch, cfg.recipe, d[0], d[1], a[0], a[1]
+            )
+        }
         Flavor::Vllm => format!(
-            "# TYPE vllm:spec_decode_num_accepted_tokens_total counter\nvllm:spec_decode_num_accepted_tokens_total{{engine=\"0\",model_name=\"{m}\"}} {}\n\
+            "# TYPE vllm:spec_decode_num_drafts_total counter\nvllm:spec_decode_num_drafts_total{{engine=\"0\",model_name=\"{m}\"}} {steps}\n\
+             # TYPE vllm:spec_decode_num_accepted_tokens_total counter\nvllm:spec_decode_num_accepted_tokens_total{{engine=\"0\",model_name=\"{m}\"}} {}\n\
              # TYPE vllm:spec_decode_num_draft_tokens_total counter\nvllm:spec_decode_num_draft_tokens_total{{engine=\"0\",model_name=\"{m}\"}} {}\n",
             a[0] + a[1],
             d[0] + d[1],
@@ -279,15 +311,18 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::
     sse(s, &chunk(json!({"role": "assistant", "content": ""}), None))?;
     std::thread::sleep(Duration::from_millis(cfg.first_token_ms));
     let per = cfg.tokens_per_chunk.max(1);
+    let prompt = prompt_text(body);
+    let tag = prompts::fingerprint(&prompt)[..4].to_string();
     let mut sent = 0u64;
     while sent < n {
         // The first chunk is the prefill's one token; later chunks carry `per` tokens.
         let k = if sent == 0 { 1 } else { per.min(n - sent) };
-        let text: String = (sent..sent + k).map(|i| format!(" t{i}")).collect();
+        let text: String = (sent..sent + k).map(|i| format!(" {tag}.{i}")).collect();
         let field = if sent < cfg.reasoning_tokens { reasoning_field } else { "content" };
         sse(s, &chunk(json!({ field: text }), None))?;
         if sent > 0 {
-            for p in 0..2 {
+            st.steps.fetch_add(1, Ordering::SeqCst);
+            for p in 0..cfg.mtp_k.min(2) as usize {
                 st.drafted[p].fetch_add(1, Ordering::SeqCst);
                 if k > p as u64 + 1 {
                     st.accepted[p].fetch_add(1, Ordering::SeqCst);
@@ -301,7 +336,7 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::
     }
     sse(s, &chunk(json!({}), Some(finish)))?;
     if body["stream_options"]["include_usage"] == true {
-        sse(s, &json!({"id": "mock", "object": "chat.completion.chunk", "model": cfg.model, "choices": [], "usage": usage(cfg, st, &prompt_text(body), n)}))?;
+        sse(s, &json!({"id": "mock", "object": "chat.completion.chunk", "model": cfg.model, "choices": [], "usage": usage(cfg, st, &prompt, n)}))?;
     }
     let done = "data: [DONE]\n\n";
     write!(s, "{:x}\r\n{done}\r\n0\r\n\r\n", done.len())?;
