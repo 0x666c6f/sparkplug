@@ -728,7 +728,14 @@ fn streaming(run: Run, first: Vec<Piece>, conn: Option<Conn>) -> Response {
 
 /// Runs a stream to its end, or until its client is gone.
 async fn drive_stream(mut run: Run, first: Vec<Piece>, mut out: Outbox, conn: Option<Conn>) {
-    let Err(gone) = deliver(&mut run, first, &mut out, conn.as_ref()).await else { return };
+    let Err(mut gone) = deliver(&mut run, first, &mut out, conn.as_ref()).await else { return };
+    // The kernel gives a client up after the same time as the outbox, and at the pace of a model before
+    // it: it counts from when the client had no room, the outbox from when the kernel had none either.
+    if let (Gone::Left, Some(limit)) = (gone, run.s.config().client_timeout) {
+        if conn.as_ref().is_some_and(Conn::timed_out) {
+            gone = Gone::Silent(limit);
+        }
+    }
     let generated = run.counted;
     run.cancel(gone);
     if gone != Gone::Left {

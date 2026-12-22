@@ -37,6 +37,23 @@ struct Shared {
     aborted: AtomicBool,
     /// hyper, while it waits for room to write.
     writer: Mutex<Option<Waker>>,
+    /// Whether the kernel gave the client up (see [`watch_for_silence`]).
+    timed_out: Mutex<bool>,
+}
+
+impl Shared {
+    fn new(tcp: TcpStream) -> Shared {
+        Shared { tcp, aborted: AtomicBool::new(false), writer: Mutex::new(None), timed_out: Mutex::new(false) }
+    }
+
+    /// Makes a call on the socket. The kernel tells once why a connection failed, to whoever makes
+    /// the next call, so all of them are made here, and one at a time.
+    fn call<T>(&self, call: impl FnOnce(&TcpStream) -> io::Result<T>) -> io::Result<T> {
+        let mut timed_out = self.timed_out.lock().unwrap();
+        let result = call(&self.tcp);
+        *timed_out |= result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut);
+        result
+    }
 }
 
 /// One accepted connection.
@@ -53,6 +70,13 @@ impl Conn {
                 Err(_) => return,
             }
         }
+    }
+
+    /// Of a connection that is lost: whether that is because the client took nothing of what was there
+    /// for it, or gave no sign of life, for as long as it may.
+    pub fn timed_out(&self) -> bool {
+        let _ = self.0.call(|tcp| tcp.take_error()?.map_or(Ok(()), Err));
+        *self.0.timed_out.lock().unwrap()
     }
 
     /// Closes the connection at once and forgets what was still on its way to the client.
@@ -91,7 +115,7 @@ impl Listener for Accept {
         // axum's own accept, which outlives a failed one.
         let (tcp, addr) = Listener::accept(&mut self.listener).await;
         configure_socket(&tcp, &self.cfg, &self.counters);
-        (Io(Conn(Arc::new(Shared { tcp, aborted: AtomicBool::new(false), writer: Mutex::new(None) }))), addr)
+        (Io(Conn(Arc::new(Shared::new(tcp)))), addr)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -147,7 +171,7 @@ impl AsyncRead for Io {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         loop {
             ready!(self.tcp().poll_read_ready(cx))?;
-            match self.tcp().try_read(buf.initialize_unfilled()) {
+            match self.0 .0.call(|tcp| tcp.try_read(buf.initialize_unfilled())) {
                 Ok(n) => {
                     buf.advance(n);
                     return Poll::Ready(Ok(()));
@@ -173,7 +197,7 @@ impl Io {
                 return aborted().map_or(Poll::Pending, |e| Poll::Ready(Err(e)));
             };
             ready?;
-            match send(&shared.tcp) {
+            match shared.call(&send) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 sent => return Poll::Ready(sent),
             }
@@ -251,6 +275,42 @@ mod tests {
         drop(client);
         tokio::time::timeout(within(2_000), conn.left()).await.expect("it closed the connection");
         tokio::time::timeout(within(100), conn.left()).await.expect("and that is final");
+    }
+
+    /// The kernel says once why a connection ended: to hyper, when that writes, or to whoever asks.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_client_the_kernel_gave_up_has_timed_out_and_one_that_closed_has_not() {
+        use tokio::io::AsyncWriteExt;
+        let within = |ms| Duration::from_millis(ms);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = ServerConfig { client_timeout: Some(within(300)), ..Default::default() };
+        let mut accept = Accept { listener, cfg, counters: Arc::default() };
+        let block = vec![b'x'; 64 << 10];
+        for (closes, hyper_writes) in [(false, true), (false, false), (true, true), (true, false)] {
+            let (client, (mut io, _)) = tokio::join!(TcpStream::connect(addr), Listener::accept(&mut accept));
+            let (mut client, conn) = (client.ok(), io.0.clone());
+            while let Ok(written) = tokio::time::timeout(within(50), io.write_all(&block)).await {
+                written.unwrap();
+            }
+            assert!(!conn.timed_out(), "it has read nothing, but not for long");
+            if closes {
+                client = None;
+            }
+            let ended = async {
+                if hyper_writes {
+                    while io.write_all(&block).await.is_ok() {}
+                } else {
+                    conn.left().await;
+                }
+            };
+            tokio::time::timeout(within(10_000), ended).await.expect("the connection is still there");
+            for _ in 0..2 {
+                assert_eq!(conn.timed_out(), !closes, "closes: {closes}, hyper writes: {hyper_writes}");
+            }
+            drop(client);
+        }
     }
 
     #[tokio::test]

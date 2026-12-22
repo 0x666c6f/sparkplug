@@ -394,13 +394,35 @@ pub async fn serve_rig(rig: &Rig) -> (std::net::SocketAddr, tokio::sync::oneshot
     (addr, tx, server)
 }
 
+/// A chat request as it goes over the wire.
+pub fn request(addr: std::net::SocketAddr, body: &str) -> String {
+    format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
 pub async fn send_chat(addr: std::net::SocketAddr, body: &str) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt;
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let request =
-        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    s.write_all(request.as_bytes()).await.unwrap();
+    s.write_all(request(addr, body).as_bytes()).await.unwrap();
     s
+}
+
+/// A client whose own buffers are small, so that what it leaves unread stays with the server.
+pub async fn connect(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.set_recv_buffer_size(8 << 10).unwrap();
+    s.connect(addr).await.unwrap()
+}
+
+pub const MS: Duration = Duration::from_millis(1);
+/// Far more than anything over a socket here takes; what is not over by then is stuck.
+pub const STUCK: Duration = Duration::from_secs(20);
+
+pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let since = std::time::Instant::now();
+    while !done() {
+        assert!(since.elapsed() < STUCK, "waited {STUCK:?} until {what}");
+        tokio::time::sleep(MS).await;
+    }
 }
 
 /// The `error.code` of an error body, after checking its shape (§6.9).

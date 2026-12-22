@@ -3,7 +3,6 @@
 //! that is merely slow loses nothing.
 mod common;
 
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,26 +13,11 @@ use sparkplug_core::engine::{Event, FinishReason, Timings};
 use sparkplug_core::ids::TokenId;
 use sparkplug_server::{Outcome, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::Sender;
-
-const MS: Duration = Duration::from_millis(1);
-/// Far more than anything here takes; what is not over by then is stuck.
-const STUCK: Duration = Duration::from_secs(20);
 
 fn body(stream: bool) -> String {
     format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "hi"}}], "stream": {stream}}}"#)
-}
-
-fn request(addr: SocketAddr, body: &str) -> String {
-    format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
-}
-
-/// A client whose own buffers are small, so that what it leaves unread stays with the server.
-async fn connect(addr: SocketAddr) -> TcpStream {
-    let s = TcpSocket::new_v4().unwrap();
-    s.set_recv_buffer_size(8 << 10).unwrap();
-    s.connect(addr).await.unwrap()
 }
 
 /// Feeds `n` steps, each saying its own number, as fast as the server takes them, and counts them.
@@ -71,14 +55,6 @@ async fn read_until(s: &mut TcpStream, raw: &mut Vec<u8>, what: &str) {
         let n = tokio::time::timeout(STUCK, s.read(&mut buf)).await.expect("the server went quiet").unwrap();
         assert!(n > 0, "the stream ended before {what:?}: {}", String::from_utf8_lossy(raw));
         raw.extend_from_slice(&buf[..n]);
-    }
-}
-
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let since = Instant::now();
-    while !done() {
-        assert!(since.elapsed() < STUCK, "waited {STUCK:?} until {what}");
-        tokio::time::sleep(MS).await;
     }
 }
 
@@ -137,6 +113,34 @@ async fn a_client_that_stops_reading_gives_up_its_slot() {
     assert!(!String::from_utf8_lossy(&raw).contains("[DONE]"));
     let _ = stop.send(());
     tokio::time::timeout(Duration::from_secs(5), server).await.expect("nothing holds the server open").unwrap().unwrap();
+}
+
+/// The same at the pace of a model: before the server has more than the kernel takes, the kernel has
+/// given the client up. That is no client that disconnected, and it is not counted as one.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_stops_reading_a_slow_stream_is_counted_as_stalled_too() {
+    let rig = scripted(ServerConfig { client_timeout: Some(400 * MS), ..server_config() });
+    rig.source.manual();
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut stalled = connect(addr).await;
+    stalled.write_all(request(addr, &body(true)).as_bytes()).await.unwrap();
+    let feed = rig.source.feed(0).await;
+    feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+    let ids = rig.ids(&[&"slow ".repeat(16)]);
+    let mut sent = 0;
+    while feed.send(Event::Tokens { ids: ids.iter().copied().collect(), logprobs: None }).await.is_ok() {
+        sent += 1;
+        // A chunk is some 300 bytes: a second for each hundred kilobytes, 128 of which the kernel takes.
+        assert!(sent < 5_000, "the client that does not read still has its slot");
+        tokio::time::sleep(3 * MS).await;
+    }
+    let m = rig.state.metrics();
+    until("the stream is counted", || m.outcome(Outcome::Cancelled) == 1).await;
+    until("and as a stalled one", || m.streams_stalled() == 1).await;
+    drop(stalled);
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
 }
 
 /// P2-2, by the amount: a fast model and a client that reads nothing. The time limit is far away.
