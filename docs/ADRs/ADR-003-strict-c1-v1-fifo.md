@@ -82,7 +82,9 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   `r / E`, whose control block and slot record are elements `r / E` of two arrays in control memory
   ([CUDA_KERNELS.md](../CUDA_KERNELS.md) §1.4). An entry with fewer drafts than the window holds verifies
   its own and pads the rest. What a program computes for an entry is, bit for bit, what the entry
-  computes alone.
+  computes alone: `crates/sparkplug-models/tests/isolation.rs` compares the windows, states, readouts, tokens
+  and checkpoints of requests that run together, at 4, 8 and 16 slots, with those of each request alone,
+  whoever picks K and whoever drafts.
 - **Per-batch-size CUDA graphs.** A program shape — B, the window's rows, the drafts it makes, the
   head — is captured the first time it runs and replayed from then on. B is the exact number of entries:
   no padding entries. Graph addresses (control blocks, slot records, scratch) are engine-lifetime
