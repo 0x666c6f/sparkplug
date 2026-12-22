@@ -380,6 +380,7 @@ impl Watching {
         let probe = Probe {
             engine: engine.clone(),
             exposition,
+            series: Arc::default(),
             sensor: None,
             host: Host::new("/".into()),
             files: vec![],

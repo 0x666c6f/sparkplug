@@ -39,26 +39,30 @@ fn hear<T: serde::de::DeserializeOwned>(v: &mut Viewer, heard: &mut Vec<Event>, 
     })
 }
 
-/// As the server wires it: `/metrics` has the series of the engine, and then those from here.
-fn wired(engine: &Arc<Engine>, cfg: LiveConfig, turns: Option<u64>) -> Arc<Live> {
+/// The page of `/metrics` as the engine's telemetry makes it: one source after the other, all of them locked meanwhile.
+type Served = Arc<Mutex<Vec<Box<dyn Fn(&mut String) + Send>>>>;
+
+fn read(page: &Served) -> String {
+    let mut out = String::new();
+    lock(page).iter().for_each(|source| source(&mut out));
+    out
+}
+
+/// As the server wires it: the series from here are a source of the page that the thread reads.
+fn wired(engine: &Arc<Engine>, cfg: LiveConfig) -> (Live, Served) {
     let mut src = sources(engine);
-    let (theirs, live) = (src.exposition, Arc::new(OnceLock::<Weak<Live>>::new()));
-    let ours = live.clone();
-    src.exposition = Box::new(move |out| {
-        theirs(out);
-        if let Some(live) = ours.get().and_then(Weak::upgrade) {
-            live.metrics(out);
-        }
-    });
-    let started = Arc::new(Live::with(cfg, src, None, turns).unwrap());
-    live.set(Arc::downgrade(&started)).unwrap();
-    started
+    let page: Served = Arc::new(Mutex::new(vec![src.exposition]));
+    let same = page.clone();
+    src.exposition = Box::new(move |out| out.push_str(&read(&same)));
+    let live = Live::with(cfg, src, None, None).unwrap();
+    lock(&page).push(Box::new(live.series()));
+    (live, page)
 }
 
 #[test]
 fn a_viewer_sees_the_requests_come_and_go_until_the_server_says_goodbye() {
     let engine = Arc::new(engine());
-    let live = wired(&engine, quick(), None);
+    let (live, _page) = wired(&engine, quick());
     let mut viewer = live.subscribe();
     let first = next_frame(&mut viewer);
     assert_eq!((first.state, first.requests.len()), (EngineState::Ready, 0));
@@ -114,7 +118,7 @@ fn a_viewer_sees_the_requests_come_and_go_until_the_server_says_goodbye() {
 fn every_page_can_be_read_while_nobody_looks() {
     let engine = Arc::new(engine());
     let cfg = LiveConfig { profile_mem: true, ..quick() };
-    let live = wired(&engine, cfg, None);
+    let live = Live::with(cfg, sources(&engine), None, None).unwrap();
     let ids: Vec<u64> = (0..5).map(|i| engine.submit(request(i, 60, 30)).unwrap()).map(|g| (g.id.0, g.collect_blocking()).0).collect();
     // Percentiles come once a second, and the tokens of a program a moment after its end.
     let s: Snapshot = until("five finished requests and all about them", || {
@@ -126,6 +130,7 @@ fn every_page_can_be_read_while_nobody_looks() {
     assert_eq!((s.schema, s.engine.slots, s.engine.arch.as_str(), s.frame.decode.tokens_total), (1, 4, "tiny_fixture", 150));
     assert_eq!((s.frame.requests.len(), s.frame.memory.slots.len(), s.build.version.is_empty()), (0, 4, false));
     assert!(s.series.len() > 200 && s.anomalies.is_empty(), "{:?}", s.anomalies);
+    assert!(s.series.keys().any(|k| k.starts_with("sparkplug_weights_component_bytes{")), "the page did not have it, so the thread added it");
     assert!(s.frame.latency.itl_us.is_some() && s.frame.latency.steps.iter().all(|x| x.streams == 1));
     assert_eq!(s.weights.parts.iter().map(|p| p.bytes).sum::<u64>(), s.weights.bytes);
 
@@ -155,7 +160,41 @@ fn a_dropped_live_ends_its_thread_and_its_streams() {
     until("the end of the events", || matches!(viewer.events.try_recv(), Err(broadcast::error::TryRecvError::Closed)).then_some(()));
 }
 
-/// Whoever reads `/metrics` holds a [`Live`] for that time. If it is the last one, the thread drops it, and must not wait for itself.
+/// The server goes on with its page while the live numbers end. They leave it, and neither side waits for the other.
+#[test]
+fn the_series_end_with_the_thread_and_the_page_goes_on() {
+    let engine = Arc::new(engine());
+    let (live, page) = wired(&engine, quick());
+    let count = |text: &str, name: &str| text.matches(&format!("# TYPE {name} ")).count();
+    let ours = ["sparkplug_weights_component_bytes", "sparkplug_memory_headroom_bytes", "sparkplug_anomaly_active"];
+    until("the first second", || (ours.map(|name| count(&read(&page), name)) == [1; 3]).then_some(()));
+    let (over, served) = (Arc::new(AtomicUsize::new(0)), page.clone());
+    let stop = over.clone();
+    let server = std::thread::spawn(move || {
+        while stop.load(SeqCst) == 0 {
+            read(&served);
+        }
+    });
+    drop(live);
+    over.store(1, SeqCst);
+    server.join().unwrap();
+    assert_eq!(Arc::strong_count(&engine), 1, "the page holds no engine");
+    assert_eq!(ours.map(|name| count(&read(&page), name)), [1, 0, 0], "what stands still is gone, the weights are what they were");
+}
+
+#[test]
+fn a_page_gets_the_series_from_here_once() {
+    let weights = export::weights(&crate::model::tests::weights());
+    let series = Series { weights, text: Mutex::new("# TYPE sparkplug_memory_pressure_ratio gauge\nsparkplug_memory_pressure_ratio 0\n".into()) };
+    let mut page = "sparkplug_active_requests 1\n".to_string();
+    series.complete(&mut page);
+    let once = page.clone();
+    series.complete(&mut page);
+    assert_eq!(page, once);
+    assert!(once.starts_with("sparkplug_active_requests 1\n# HELP ") && once.ends_with("\nsparkplug_memory_pressure_ratio 0\n"), "{once}");
+}
+
+/// Whoever reads `/metrics` may hold a [`Live`] for that time. If it is the last one, the thread drops it, and must not wait for itself.
 #[test]
 fn the_thread_ends_when_it_holds_the_last_live_itself() {
     let engine = Arc::new(engine());

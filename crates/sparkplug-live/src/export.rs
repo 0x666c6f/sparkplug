@@ -25,6 +25,9 @@ fn one<V>(v: Option<V>) -> [(String, Option<V>); 1] {
     [(String::new(), v)]
 }
 
+/// What a page has if the series from here are in it.
+pub(crate) const OURS: &str = "\n# TYPE sparkplug_weights_component_bytes ";
+
 /// What does not change while the server runs.
 pub(crate) fn weights(w: &Weights) -> String {
     let mut out = String::new();

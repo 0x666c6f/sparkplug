@@ -55,8 +55,7 @@ pub use watch::TokenWatch;
 /// What the numbers come from.
 pub struct Sources {
     pub engine: Arc<Engine>,
-    /// Appends the text that `/metrics` serves. It may call [`Live::metrics`], through a `Weak` as in the example of [`Live`]: a closure
-    /// that owned the [`Live`] it belongs to would keep it for ever.
+    /// Appends the text that `/metrics` serves. The series from here may be in it already; where they are missing the thread adds them.
     pub exposition: Box<dyn Fn(&mut String) + Send>,
     pub facts: EngineFacts,
     pub weights: Weights,
@@ -102,25 +101,16 @@ pub struct Viewer {
 
 /// The live numbers of one engine. Dropping it ends its thread, which holds the engine: so it goes before `Engine::shutdown`.
 ///
-/// `/metrics` has the series from here as well, and they are read back with the others:
+/// `/metrics` serves the series from here as well. [`Live::series`] is for whoever writes that page:
 ///
 /// ```no_run
-/// use std::sync::{Arc, OnceLock, Weak};
 /// use sparkplug_live::{Live, LiveConfig, Sources};
 ///
-/// /// `metrics` appends what `/metrics` had before. The server's route appends that and then `Live::metrics`, too.
-/// fn start(mut src: Sources, metrics: impl Fn(&mut String) + Send + 'static) -> std::io::Result<Arc<Live>> {
-///     let live = Arc::new(OnceLock::<Weak<Live>>::new());
-///     let ours = live.clone();
-///     src.exposition = Box::new(move |out| {
-///         metrics(out);
-///         if let Some(live) = ours.get().and_then(Weak::upgrade) {
-///             live.metrics(out);
-///         }
-///     });
-///     let started = Arc::new(Live::start(LiveConfig::default(), src)?);
-///     let _ = live.set(Arc::downgrade(&started));
-///     Ok(started)
+/// /// `add` takes another source of series for `/metrics`.
+/// fn start(src: Sources, add: impl Fn(Box<dyn Fn(&mut String) + Send + Sync>)) -> std::io::Result<Live> {
+///     let live = Live::start(LiveConfig::default(), src)?;
+///     add(Box::new(live.series()));
+///     Ok(live)
 /// }
 /// ```
 pub struct Live {
@@ -131,16 +121,38 @@ pub struct Live {
 struct Shared {
     engine: Arc<Engine>,
     sampler: Mutex<Sampler>,
-    /// The series of the sampler as of the last second. Apart from it, because the thread itself reads `/metrics`.
-    text: Mutex<String>,
-    /// The part of them that never changes.
-    weights: String,
+    series: Arc<Series>,
     verdicts: watch::Verdicts,
     frames: latest::Sender<Arc<str>>,
     events: broadcast::Sender<Event>,
     viewers: Arc<AtomicUsize>,
     alarm: Mutex<Alarm>,
     woken: Condvar,
+}
+
+/// The series that come from here, as text for `/metrics`. Apart from the sampler, because its thread reads that page as well, and
+/// apart from [`Live`], so that whoever serves the page holds neither the thread nor the engine.
+#[derive(Default)]
+struct Series {
+    /// Those that never change.
+    weights: String,
+    /// The others, as of the last second. Empty before the first one and once the thread has ended: a series that stands still would
+    /// say that all is well.
+    text: Mutex<String>,
+}
+
+impl Series {
+    fn append(&self, out: &mut String) {
+        out.push_str(&self.weights);
+        out.push_str(&lock(&self.text));
+    }
+
+    /// Appends them to a page that does not have them.
+    fn complete(&self, page: &mut String) {
+        if page.rfind(export::OURS).is_none() {
+            self.append(page);
+        }
+    }
 }
 
 /// Why the thread should not sleep on.
@@ -203,9 +215,9 @@ impl Live {
         let Sources { engine, exposition, facts, weights, plan } = src;
         let telemetry = engine.telemetry();
         let (files, records, epoch_unix_us) = (plan.files.clone(), telemetry.enabled(), telemetry.epoch_unix_us());
+        let series = Arc::new(Series { weights: export::weights(&weights), ..Default::default() });
         let shared = Arc::new(Shared {
-            text: Mutex::default(),
-            weights: export::weights(&weights),
+            series: series.clone(),
             sampler: Mutex::new(Sampler::new(Fixed { facts, weights, plan, records, epoch_unix_us })),
             verdicts: watch::Verdicts::default(),
             frames: latest::Sender::new("".into()),
@@ -220,6 +232,7 @@ impl Live {
             cursor: telemetry.ring.written().saturating_sub(telemetry.ring.capacity() as u64),
             engine,
             exposition,
+            series,
             sensor,
             host: Host::new(cfg.root.clone()),
             files,
@@ -287,8 +300,14 @@ impl Live {
 
     /// Appends the series that come from here, as text for `/metrics`. As of the last second; it waits for nothing.
     pub fn metrics(&self, out: &mut String) {
-        out.push_str(&self.shared.weights);
-        out.push_str(&lock(&self.shared.text));
+        self.shared.series.append(out);
+    }
+
+    /// The same for a source of `/metrics` that is there for as long as the server. It holds neither the thread nor the engine: with a
+    /// [`Live`] in it the page would keep both for ever, or wait for the thread's end while the thread waits for the page.
+    pub fn series(&self) -> impl Fn(&mut String) + Send + Sync + 'static {
+        let series = self.shared.series.clone();
+        move |out| series.append(out)
     }
 
     /// What the experts were used for: [`moe::json`]. `None`, because nothing counts it yet.
@@ -350,6 +369,14 @@ enum Pace {
 
 impl Shared {
     fn run(&self, cfg: &LiveConfig, mut probe: Probe, turns: Option<u64>) {
+        /// However the thread ends, a panic included.
+        struct Ends<'a>(&'a Series);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.text).clear();
+            }
+        }
+        let _ends = Ends(&self.series);
         // SAFETY: a call without pointers. On Linux it is this thread alone that becomes nicer.
         unsafe { libc::nice(10) };
         let (mut input, mut text) = (Input::new(), String::new());
@@ -384,7 +411,7 @@ impl Shared {
         if input.second {
             text.clear();
             sampler.export(text);
-            std::mem::swap(text, &mut *lock(&self.text));
+            std::mem::swap(text, &mut *lock(&self.series.text));
         }
         let (anomalies, done) = sampler.news();
         if !watched {
@@ -410,6 +437,7 @@ impl Shared {
 struct Probe {
     engine: Arc<Engine>,
     exposition: Box<dyn Fn(&mut String) + Send>,
+    series: Arc<Series>,
     sensor: Option<Sensor>,
     host: Host,
     files: Vec<FileRow>,
@@ -455,6 +483,7 @@ impl Probe {
         if every(if watched { 2 } else { 5 }) {
             text.clear();
             (self.exposition)(&mut text);
+            self.series.complete(&mut text);
             input.page = Some(text);
         }
         if self.profile_mem && every(60) {
