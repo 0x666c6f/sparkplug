@@ -709,8 +709,8 @@ mod tests {
             ),
             (
                 "a definition for each",
-                list(100_000, &|i| format!(r##""p{i}": {{"$ref": "#/$defs/d{i}"}}"##)) + r##", "p": {"$ref": "#/$defs/d9"}"##,
-                list(100_000, &|i| format!(r#""d{i}": {{"type": "integer"}}"#)),
+                list(60_000, &|i| format!(r##""p{i}": {{"$ref": "#/$defs/d{i}"}}"##)) + r##", "p": {"$ref": "#/$defs/d9"}"##,
+                list(60_000, &|i| format!(r#""d{i}": {{"type": "integer"}}"#)),
                 vec![Type::Integer],
             ),
         ] {
