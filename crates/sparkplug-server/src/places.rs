@@ -1,4 +1,4 @@
-//! Places in the engine that are on their way back.
+//! Who gets a place in the engine: a slot, or one in its queue.
 //!
 //! The engine runs so many requests, lets so many more wait, and refuses the next one. The place of a
 //! request that it ends itself is free before the client hears of the end, so whoever comes straight back
@@ -7,9 +7,12 @@
 //! that is back by then would be told that the queue is full, by its own last request.
 //!
 //! So a place on its way back counts as free, for one request each: that waits for it.
+//!
+//! And a few requests for many choices could take every place there is. The first choice of a request goes
+//! where it can; the others may wait in one half of the queue only ([`Places::further`]).
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 
 use sparkplug_core::engine::{Event, Generation};
 use sparkplug_core::Rejected;
@@ -21,6 +24,17 @@ pub(crate) struct Places {
     given_up: Mutex<VecDeque<Generation>>,
     /// How many of them were forgotten because the engine is done with them.
     returned: AtomicU64,
+    /// Further choices of requests that the engine has, and has not begun with.
+    further: Arc<AtomicUsize>,
+}
+
+/// A further choice of a request on its way into a slot, until this is dropped.
+pub(crate) struct Further(Arc<AtomicUsize>);
+
+impl Drop for Further {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
 }
 
 /// Whether `event` is the last of its generation. The engine takes the place back before it sends that.
@@ -67,6 +81,13 @@ impl Places {
                 None => return Err(Rejected::QueueFull),
             }
         }
+    }
+
+    /// Leave to ask the engine for a further choice of a request: if fewer than `most` are waiting, or a slot
+    /// `is_free`.
+    pub fn further(&self, most: usize, is_free: impl FnOnce() -> bool) -> Option<Further> {
+        let further = Further(self.further.clone());
+        (self.further.fetch_add(1, SeqCst) < most || is_free()).then_some(further)
     }
 
     /// Whether nobody would be admitted now: the engine is `full()`, and there is no place to wait for.
@@ -217,5 +238,19 @@ mod tests {
         // With nothing on its way back, no is no.
         assert!(matches!(places.admit(|| Err(Rejected::QueueFull)).await, Err(Rejected::QueueFull)));
         assert!(matches!(places.admit(|| Err(Rejected::NotAccepting)).await, Err(Rejected::NotAccepting)));
+    }
+
+    #[test]
+    fn further_choices_have_their_share_and_what_is_free() {
+        let places = Places::default();
+        let further = |is_free| places.further(2, || is_free);
+        let waiting = [further(false), further(false)];
+        assert!(waiting.iter().all(Option::is_some));
+        assert!(further(false).is_none() && further(false).is_none(), "one that is refused does not count");
+        let third = further(true);
+        assert!(third.is_some());
+        drop(waiting);
+        let next = further(false);
+        assert!(next.is_some() && further(false).is_none(), "the third still waits, and the next");
     }
 }

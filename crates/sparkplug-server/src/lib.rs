@@ -343,6 +343,15 @@ impl AppState {
         })
     }
 
+    /// Leave to ask the engine for a further choice of a request.
+    pub(crate) fn further(&self) -> Option<places::Further> {
+        let engine = &self.0.engine;
+        self.0.places.further((engine.config().queue_capacity / 2).max(1), || {
+            let st = engine.stats();
+            st.active + st.queued < engine.config().max_concurrency
+        })
+    }
+
     /// Gives up a generation that is not over.
     pub(crate) fn give_up(&self, generation: Generation) {
         if self.0.source.ends_what_is_cancelled() {

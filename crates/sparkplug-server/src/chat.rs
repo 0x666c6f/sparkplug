@@ -28,6 +28,7 @@ use crate::metrics::{Outcome, Rates};
 use crate::outbox::{outbox, Gone, Outbox};
 use crate::panics::{bug, caught};
 use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Markup, Piece, Reader};
+use crate::places::Further;
 use crate::prompt::{token_text, Conversation, Prompt, Start};
 use crate::schema::{ChatRequest, Common};
 use crate::stop::StopMatcher;
@@ -513,7 +514,8 @@ pub(crate) struct Asked<S> {
 enum Stage {
     /// The engine has not been asked for it yet.
     Waiting,
-    Generating(Generation),
+    /// With what a further choice holds until the engine has begun with it.
+    Generating(Generation, Option<Further>),
     Over,
 }
 
@@ -521,7 +523,7 @@ impl Stage {
     /// The choice is complete, or not wanted any more. The generation, if there was one.
     fn end(&mut self) -> Option<Generation> {
         match std::mem::replace(self, Stage::Over) {
-            Stage::Generating(generation) => Some(generation),
+            Stage::Generating(generation, _) => Some(generation),
             _ => None,
         }
     }
@@ -583,8 +585,8 @@ const LONGEST_TICK: Duration = Duration::from_secs(10);
 ///
 /// The choices of a prompt share one evaluation of it. The first goes to the engine alone; when its
 /// first token is there, the state of the prompt is in its slot, and the others go on from a copy of
-/// that. A request has no more generations in the engine at a time than the engine runs side by side:
-/// the queue is for other requests too.
+/// that. A request has no more generations in the engine at a time than the engine runs side by side, and
+/// those of all requests wait in one half of its queue at most: the queue is for other requests too.
 pub(crate) struct Run {
     pub s: AppState,
     pub meta: Meta,
@@ -628,8 +630,8 @@ impl Run {
         self.live.iter().any(|&i| self.choices[i].begun)
     }
 
-    /// Asks the engine for choice `i`.
-    fn submit(&mut self, i: usize) -> Result<(), Rejected> {
+    /// Asks the engine for choice `i`; with leave for all but the first.
+    fn submit(&mut self, i: usize, further: Option<Further>) -> Result<(), Rejected> {
         let (at, nth) = (i / self.n, i % self.n);
         let prompt = &mut self.prompts[at];
         // A copy: if the engine refuses it, it is asked again.
@@ -643,7 +645,7 @@ impl Run {
         if nth + 1 == self.n {
             *prompt = None;
         }
-        self.choices[i].stage = Stage::Generating(generation);
+        self.choices[i].stage = Stage::Generating(generation, further);
         self.live.push(i);
         self.waiting -= 1;
         Ok(())
@@ -661,7 +663,11 @@ impl Run {
     fn ask_for_more(&mut self) -> Option<(usize, Option<Event>)> {
         while self.waiting > 0 && self.live.len() < self.places && self.ask_again.is_none() {
             let i = self.next_choice()?;
-            match self.submit(i) {
+            let asked = match self.s.further() {
+                None => Err(Rejected::QueueFull),
+                leave => self.submit(i, leave),
+            };
+            match asked {
                 Ok(()) => {}
                 Err(Rejected::QueueFull) => self.ask_again = Some(Instant::now() + ASK_AGAIN),
                 Err(Rejected::NotAccepting) if self.s.engine().health() == Health::Failed => return Some((i, None)),
@@ -702,7 +708,7 @@ impl Run {
     /// when the prompt has been read.
     fn has_a_slot(&self) -> bool {
         self.live.iter().any(|&i| match &self.choices[i].stage {
-            Stage::Generating(generation) => self.s.engine().request_log(generation.id) != [RequestState::Queued],
+            Stage::Generating(generation, _) => self.s.engine().request_log(generation.id) != [RequestState::Queued],
             _ => false,
         })
     }
@@ -712,7 +718,7 @@ impl Run {
         for k in 0..self.live.len() {
             let at = (self.turn_of + k) % self.live.len();
             let i = self.live[at];
-            let Stage::Generating(generation) = &mut self.choices[i].stage else { continue };
+            let Stage::Generating(generation, _) = &mut self.choices[i].stage else { continue };
             if let Poll::Ready(event) = generation.events.poll_recv(cx) {
                 self.turn_of = at + 1;
                 return Poll::Ready((i, event));
@@ -727,6 +733,9 @@ impl Run {
             Some(Event::Started { prompt_tokens, cached_tokens, queue_wait }) => {
                 let choice = &mut self.choices[i];
                 (choice.prompt_tokens, choice.cached_tokens, choice.begun) = (prompt_tokens, cached_tokens, true);
+                if let Stage::Generating(_, further) = &mut choice.stage {
+                    *further = None;
+                }
                 out.append(&mut choice.first);
                 if self.t_first.is_none() {
                     (self.t_first, self.slot_by) = (Some(Instant::now()), None);
@@ -1025,7 +1034,7 @@ async fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiE
         counted: false,
     };
     // Whether the engine takes the request is decided by its first choice.
-    let admitted = tokio::time::timeout(LONGEST_TICK, s.places().admit(|| run.submit(0))).await;
+    let admitted = tokio::time::timeout(LONGEST_TICK, s.places().admit(|| run.submit(0, None))).await;
     // Nearly nothing, unless it waited for a place.
     run.queue_wait = run.t_submit.elapsed();
     admitted.unwrap_or(Err(Rejected::QueueFull)).map_err(|r| {

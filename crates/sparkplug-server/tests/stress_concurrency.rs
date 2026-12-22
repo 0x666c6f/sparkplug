@@ -85,3 +85,29 @@ async fn a_place_on_its_way_back_is_free_for_one_request() {
     assert_eq!([Outcome::Length, Outcome::Rejected, Outcome::Cancelled].map(|o| m.outcome(o)), [2, 3, 1]);
     assert_eq!((st.completed, st.cancelled), (2, 1));
 }
+
+/// Two requests for many choices, which would take every slot and every place in the queue, on the defaults
+/// of `serve`. Their choices can wait; the requests of others are not refused for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_choices_of_a_few_leave_room_for_the_requests_of_others() {
+    let o = EngineOptions { slots: 8, max_concurrency: 8, queue_capacity: 8, max_context: 4096, ..Default::default() };
+    let rig = real(server_config(), o);
+    let ask = |n: usize, tokens: usize| {
+        let body = body(json!({"messages": hi(), "temperature": 0, "max_tokens": tokens, "n": n, "logit_bias": only_a()}));
+        let app = rig.app.clone();
+        tokio::spawn(async move { call(&app, chat(&body)).await })
+    };
+    let many = [ask(24, 100), ask(24, 100)];
+    until("every slot is taken", || rig.engine.stats().active == 8).await;
+    tokio::time::sleep(100 * MS).await;
+    let others: Vec<_> = (0..3).map(|_| ask(1, 4)).collect();
+    for other in others {
+        let (status, _, text) = other.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}; {:?}", rig.engine.stats());
+    }
+    for one in many {
+        let (status, _, text) = one.await.unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((status, v["choices"].as_array().map(Vec::len), &v["usage"]["completion_tokens"]), (StatusCode::OK, Some(24), &json!(2_400)));
+    }
+}
