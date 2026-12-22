@@ -64,9 +64,11 @@ pub struct StepCosts {
 impl StepCosts {
     /// The device as main has it since b809f2a: the line 12.75 ms + 1.913 ms per row (docs/V2_SPEC_TREE.md
     /// §2.6). It was fitted to the steps timed at K = 2 with 1, 4 and 8 streams, and is within 3 % of
-    /// those timed along with them for that many at K = 0 and 1. No window of one stream with more than 3
-    /// rows has been timed: there the line is an `[ESTIMATE]`, 28.05 ms for 8 rows, and the dearest there
-    /// is. [`BatchCosts::alone`](crate::batch::BatchCosts::alone) and [`of`](Self::of) are the others.
+    /// those timed along with them for that many at K = 0 and 1. A row in it has the time of its MTP
+    /// draft, which a lookup draft does not take. So the 28.05 ms it has for 7 lookup drafts are the
+    /// dearest `[ESTIMATE]` there is: [`BatchCosts::alone`](crate::batch::BatchCosts::alone) and
+    /// [`of`](Self::of) have less. The drafter does best by the line even where one of those holds
+    /// (docs/V2_LOOKUP_ACCEPTANCE.md §4.6).
     pub fn measured() -> Self {
         Self::line(12.75, 1.913)
     }

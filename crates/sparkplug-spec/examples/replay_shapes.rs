@@ -22,7 +22,7 @@ use sparkplug_spec::{HybridConfig, HybridDrafter, Shape, StepCosts};
 mod corpus;
 use corpus::{each, geomean, table, Input, Scenario};
 
-/// The bounds on a window: what the device's kernels compute exactly today, and the control block's.
+/// The bounds on a window: one more entry in the state ring than version 1 has, and the control block's 8 rows.
 const ROOMS: [usize; 2] = [3, 7];
 
 /// The hybrid drafter over the sequences of a scenario in turn, as one engine slot serves its

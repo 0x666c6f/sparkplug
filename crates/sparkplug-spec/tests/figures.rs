@@ -196,11 +196,15 @@ fn section_2_4_windows_that_keep_the_mtp_drafter() {
 #[test]
 fn section_2_6_the_step_as_measured() {
     // Streams, K, and ms of the step on main: ITL p50, ADR-003 there but for the steps of a lone stream
-    // (617613d and b809f2a), 2 streams at K = 0 (one pass), and the middle of 28.0 to 28.5 for 8. Then its rows, the
-    // step model, the line and the batch fit, the last two with how far they are off in percent.
+    // (617613d, b809f2a, and f24d4d4 from K = 3 on), 2 streams at K = 0 (one pass), and the middle of 28.0 to 28.5 for
+    // 8. Then its rows, the step model, the line and the batch fit, the last two with how far they are off in percent.
     let want = [
         (1, 0, 14.91, ["1", "14.19", "14.66", "-1.7", "13.28", "-10.9"]),
         (1, 2, 18.45, ["3", "19.31", "18.49", "+0.2", "18.46", "+0.1"]),
+        (1, 3, 20.89, ["4", "21.67", "20.40", "-2.3", "21.05", "+0.8"]),
+        (1, 4, 23.21, ["5", "23.91", "22.32", "-3.9", "23.65", "+1.9"]),
+        (1, 5, 26.66, ["6", "26.04", "24.23", "-9.1", "26.24", "-1.6"]),
+        (1, 7, 29.87, ["8", "30.02", "28.05", "-6.1", "31.42", "+5.2"]),
         (2, 0, 16.17, ["2", "16.11", "16.58", "+2.5", "17.26", "+6.7"]),
         (2, 1, 22.4, ["4", "20.25", "20.40", "-8.9", "21.73", "-3.0"]),
         (2, 2, 25.5, ["6", "23.92", "24.23", "-5.0", "26.21", "+2.8"]),
@@ -218,53 +222,55 @@ fn section_2_6_the_step_as_measured() {
     ];
     let (model, line, fit) = (BatchCosts::of(&M, Head::Screen), StepCosts::measured(), BatchCosts::device());
     let row_ms = line.window_ms[1] - line.window_ms[0];
-    let mut worst = [0.0f64; 3];
+    let mut worst = [0.0f64; 5];
     let mut wrong = vec![];
     for (streams, k, ms, want) in want {
         let (rows, mtp) = (streams * (1 + k), Some(k).filter(|&k| k > 0));
         let on_line = line.window_ms[0] + (rows - 1) as f64 * row_ms;
         let off = |x: f64| 100.0 * (x / ms - 1.0);
-        let fitted = fit.program_ms(rows, streams, mtp);
-        let got = [
-            rows.to_string(),
-            fig(model.program_ms(rows, streams, mtp), 2),
-            fig(on_line, 2),
-            format!("{:+.1}", off(on_line)),
-            fig(fitted, 2),
-            format!("{:+.1}", off(fitted)),
-        ];
+        let (modelled, fitted) = (model.program_ms(rows, streams, mtp), fit.program_ms(rows, streams, mtp));
+        let got = [rows.to_string(), fig(modelled, 2), fig(on_line, 2), format!("{:+.1}", off(on_line)), fig(fitted, 2), format!("{:+.1}", off(fitted))];
         if got != want {
             wrong.push(format!("{streams} streams at K = {k}: {got:?}"));
         }
-        let at = if [1, 4, 8].contains(&streams) { 0 } else { 1 };
+        let at = if [1, 4, 8].contains(&streams) && k <= 2 { 0 } else { 1 };
         worst[at] = worst[at].max(off(on_line).abs());
-        if ![(1, 0), (2, 0)].contains(&(streams, k)) {
+        if ![(1, 0), (2, 0), (1, 7)].contains(&(streams, k)) {
             worst[2] = worst[2].max(off(fitted).abs());
         }
+        let at = if streams == 1 { 3 } else { 4 };
+        worst[at] = worst[at].max(off(modelled).abs());
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // The line at the numbers of streams it was fitted to, and at the others; the batch fit but for the two
-    // smallest steps without drafts.
-    assert_eq!(worst.map(|w| fig(w, 1)), ["2.9", "8.9", "3.4"]);
+    // The line at the numbers of streams it was fitted to with up to two drafts each, and elsewhere; the batch fit
+    // but for the two smallest steps without drafts and a lone stream's 8 rows; the step model for a stream alone, and
+    // for several.
+    assert_eq!(worst.map(|w| fig(w, 1)), ["2.9", "9.1", "3.4", "4.8", "35.3"]);
     // Main's sweep at 617613d, a prompt of its own for every stream: how far off the batch fit and the line are.
     let sweep = [(1, 2, 19.18), (4, 1, 29.25), (8, 1, 45.55)].map(|(streams, k, ms)| {
         let rows = streams * (1 + k);
         [fit.program_ms(rows, streams, Some(k)), line.window_ms[0] + (rows - 1) as f64 * row_ms].map(|x| format!("{:+.1}", 100.0 * (x / ms - 1.0)))
     });
     assert_eq!(sweep, [["-3.7", "-3.6"], ["-0.1", "-4.1"], ["-3.3", "-4.8"]]);
-    // One stream's window of 8 rows, which nobody has timed: the step model, the batch fit without a
+    // One stream's window of 7 lookup drafts, which nobody has timed: the step model and the batch fit without a
     // pass of the MTP block and with one, and the line.
-    let eight = [StepCosts::of(&M, Head::Screen).window_ms[7], fit.alone().window_ms[7], fit.program_ms(8, 1, Some(0)), line.window_ms[7]];
-    assert_eq!(eight.map(|ms| fig(ms, 2)), ["24.05", "25.46", "26.31", "28.05"]);
+    let of_model = StepCosts::of(&M, Head::Screen);
+    let eight = [of_model.window_ms[7], of_model.window_ms[7] + of_model.track_ms, fit.alone().window_ms[7], fit.program_ms(8, 1, Some(0)), line.window_ms[7]];
+    assert_eq!(eight.map(|ms| fig(ms, 2)), ["24.05", "24.90", "25.46", "26.31", "28.05"]);
     // From the 3 rows of one stream to the 24 of eight, at K = 2, by the row: with everything in it, and
     // without. What else there is: an entry, and an MTP draft for one stream and for eight.
     let climb = (fit.program_ms(24, 8, Some(2)) - fit.program_ms(3, 1, Some(2))) / 21.0;
     let row = fit.rows_ms[2] - fit.rows_ms[1];
     assert_eq!([climb, row, climb - row, row_ms].map(|ms| fig(ms, 2)), ["1.96", "1.74", "0.22", "1.91"]);
     assert_eq!([fit.entry_ms, fit.draft_ms[1], fit.draft_ms[8]].map(|ms| fig(ms, 2)), ["0.14", "0.85", "1.62"]);
-    // A lone stream over eight prompts, without drafts and with two (617613d): a row and its MTP draft, a row by
-    // itself if a draft costs what the step model has for it, and 8 such rows, without and with the KV rows of
-    // the MTP block.
+    // Main's run of longer windows (f24d4d4): a row and its MTP draft, from 3 rows to 8. If a draft costs what the
+    // step model has for it: a row by itself, and the step of 8 rows without its drafts, then with the KV rows of the
+    // MTP block.
+    let (short, long) = (18.15, 29.87);
+    let climb = (long - short) / 5.0;
+    assert_eq!([climb, climb - line.behind_ms].map(|ms| fig(ms, 2)), ["2.34", "1.49"]);
+    assert_eq!([long - 7.0 * line.behind_ms, long - 6.0 * line.behind_ms].map(|ms| fig(ms, 1)), ["23.9", "24.8"]);
+    // The same from a lone stream over eight prompts, without drafts and with two (617613d).
     let (none, two) = (14.91, 19.06);
     let row = (two - none) / 2.0 - line.behind_ms;
     assert_eq!([(two - none) / 2.0, row].map(|ms| fig(ms, 2)), ["2.07", "1.22"]);
@@ -362,6 +368,8 @@ fn section_7_what_the_seam_costs() {
     const ENTRY: u64 = 32 * (786_432 + 101_376);
     assert_eq!([4, 9, 17].map(|entries| entries * ENTRY), [113_639_424, 255_688_704, 482_967_552]);
     assert_eq!([4, 9, 17].map(|entries| fig((entries * ENTRY) as f64 / 1e6, 1)), ["113.6", "255.7", "483.0"]);
+    // What windows of 4 and of 8 rows take more than version 1's four entries, a slot; and eight slots of the latter.
+    assert_eq!([1, 5, 8 * 5].map(|entries| fig((entries * ENTRY) as f64 / 1e6, 1)), ["28.4", "142.0", "1136.4"]);
     // The step model streams the recurrent part of it per read and per write.
     assert_eq!(fig(NEMOCHONK.gdp_state_mb, 1), fig(32.0 * 786_432.0 / 1e6, 1));
     // The conv windows a jump reloads with the state: 32 × 101,376 B, which the step model leaves out.
@@ -510,6 +518,10 @@ fn section_7_8_what_a_tree_has_to_show() {
     assert_eq!(fig(own.program_ms(3, 1, Some(2)), 2), "19.05");
     assert_eq!([1.0, 0.8, 0.5].map(|shared| of_all(shared, 1, &own)), ["0.09", "0.12", "0.16"]);
     assert_eq!(fig(100.0 * Verdict::least_caught(&right, 1.0, 1, &own, Verdict::GO).unwrap(), 0), "28");
+    // And at those of main's longer windows.
+    let longer = BatchCosts { expert_ms: fits[1].expert_ms, ..BatchCosts::line(18.15 - 2.0 * fits[0].draft_ms[1] - fits[0].entry_ms - 3.0 * 1.49, 1.49) };
+    assert_eq!(fig(longer.program_ms(3, 1, Some(2)), 2), "18.15");
+    assert_eq!([1.0, 0.8, 0.5].map(|shared| of_all(shared, 1, &longer)), ["0.13", "0.16", "0.20"]);
     // What the third row of a window is expected to add of experts, and a jump.
     assert_eq!([fig(M.distinct_experts(3.0) - M.distinct_experts(2.0), 2), fig(fits[0].alone().jump_ms, 2)], ["6.72", "0.11"]);
     // An expert: by K06, by whole steps, by the step model. The second is what main's steps at 617613d are
@@ -534,6 +546,8 @@ fn section_7_8_what_a_tree_has_to_show() {
     assert_eq!(both(&third), "-3.4 / -0.2");
     let third = |c: &BatchCosts| format!("{:+.1}", 100.0 * (chain(&[0.676, 0.596, 0.583], 3, 1, c).rate() / chain(&right, 2, 1, c).rate() - 1.0));
     assert_eq!(both(&third), "-2.4 / +0.9");
+    // What main timed: tok/s of a lone stream with 3, 4, 5 and 7 drafts against two (f24d4d4).
+    assert_eq!([114.8, 111.8, 98.7, 89.5].map(|tok_s| format!("{:+.1}", 100.0 * (tok_s / 116.6 - 1.0))), ["-1.5", "-4.1", "-15.4", "-23.2"]);
 }
 
 #[test]

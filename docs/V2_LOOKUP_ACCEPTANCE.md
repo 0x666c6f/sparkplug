@@ -13,16 +13,16 @@ device are involved. Two tags keep what was counted apart from what was modelled
 
 - **`[MEASURED-CPU-REPLAY]`**: what the text accepts of lookup drafts, counted token by token (§2.1).
 - **`[ESTIMATE]`**: every rate in tok/s, and **everything that depends on the MTP drafter**, tokens per step included.
-  A step costs what main has timed on the device, and past 3 rows what a line through those times has. The MTP
-  drafter is a random one that is right as often as the real one, because only the model can run that (§2.2).
+  A step costs what a line through the steps that main has timed has for it. The MTP drafter is a random one that is
+  right as often as the real one, because only the model can run that (§2.2).
 
 ## 1. Summary
 
 One stream, with the checkpoint's own vocabulary. Each cell is the lowest and the highest of its scenarios. K counts
-the drafts of a window of lookup drafts: K ≤ 3 is the most the device's kernels compute exactly today, K ≤ 7 the most
-the control block holds. "Every match" drafts whenever the text repeats two tokens or more. Tokens per step count the
-accepted drafts and the token the trunk adds. The gain is that of the hybrid drafter over the MTP drafter alone, which
-makes 106 to 148 tok/s on these texts.
+the drafts of a window of lookup drafts. K ≤ 7 is the most the control block holds, and takes five more GDP states in
+the ring of a slot than version 1 has, 142 MB. K ≤ 3 takes one more, 28 MB. "Every match" drafts whenever the text
+repeats two tokens or more. Tokens per step count the accepted drafts and the token the trunk adds. The gain is that
+of the hybrid drafter over the MTP drafter alone, which makes 106 to 148 tok/s on these texts.
 
 | Text | Kind | Scenarios | Every match, K ≤ 3: tokens per step `[MEASURED-CPU-REPLAY]` | K ≤ 7 | Hybrid, K ≤ 3: tok/s `[ESTIMATE]` | K ≤ 7 | Gain, K ≤ 3 `[ESTIMATE]` | K ≤ 7 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -60,8 +60,8 @@ MTP drafter alone (§7.5) `[ESTIMATE]`:
   of 42.8 % with K ≤ 7 `[ESTIMATE]`.
 - **E-M2 of [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) says GO for one stream, with windows of 4 rows or
   more** (§4.6). Grounded work gains 17.0 % on this repository and 10.3 % on the model's own JSON answers, and 42.8 % and
-  21.4 % with windows of 8 rows. With the 3 rows the engine runs today it is 4.2 % and 1.8 %, which is no GO
-  `[ESTIMATE]`. It takes 0.2 µs of CPU per step, where E-M2 allows 50.
+  21.4 % with windows of 8 rows, which main's kernels take since f24d4d4. With its default of 3 rows it is 4.2 % and
+  1.8 %, which is no GO `[ESTIMATE]`. It takes 0.2 µs of CPU per step, where E-M2 allows 50.
 - **In a batch a row has to bring in more** (§7). With step programs as main builds them, windows picked for all streams
   together gain 3 % to 5 % at four streams and 2 % at eight, and at eight 3 rows are all they can use. If programs need
   not pad their windows to one depth it is 14 % to 18 % and 9 % to 11 %. Drafters that each act as if they were alone
@@ -72,7 +72,7 @@ MTP drafter alone (§7.5) `[ESTIMATE]`:
 - **Trees against chains: NO-GO** (§6). Trees gain 0.2 % with K ≤ 3 and 0.4 % with K ≤ 7, and chains that can start with
   the MTP drafts gain as much `[ESTIMATE]`. What could change that is a count of the MTP drafter's second candidates,
   which nobody has made. §6 has the bars it would have to clear.
-- **Not known:** what a window of more than 3 rows costs a stream alone, and what grounded transcripts of served requests
+- **Not known:** what a step with lookup drafts takes on the device, and what grounded transcripts of served requests
   accept behind their own prompts (§8).
 
 ## 2. Method
@@ -124,9 +124,10 @@ HD-11).
 
 **Time** is a line through the steps main has timed, 12.75 ms and 1.913 ms per row, with what the MTP block does in a
 step included ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6): 14.66 ms without drafts, 18.49 ms with 2, 20.40 ms with 3 and
-28.05 ms with 7. Main has timed a lone stream with 3 rows, at 18.45 ms, and none with more. MTP drafts made on demand
-add 0.85 ms each and 0.1 ms once `[ASSUMPTION]`. The gate and "every match" take the MTP drafter at its mean, 2.054
-tokens per step. The time of a batch is in §7.1.
+28.05 ms with 7. Main has timed a lone stream's windows of 3 to 8 rows with MTP drafts, and none with lookup drafts. For
+those the line is the dearest of three price lists (§4.6). MTP drafts made on demand add 0.85 ms each and 0.1 ms once
+`[ASSUMPTION]`. The gate and "every match" take the MTP drafter at its mean, 2.054 tokens per step. The time of a batch
+is in §7.1.
 
 ### 2.3 Tokenizers
 
@@ -368,8 +369,8 @@ What it replaced, and what drafting without a price would do, beside the simple 
 
 By the most lookup drafts a window may hold, with the gain over the MTP drafter alone. K ≤ 2 is the default architecture,
 with version 1's windows and its four ring entries. K ≤ 3 is `WindowLimits::for_k(3)`: one more GDP state per slot,
-28.4 MB, and no new kernel. K ≤ 7 waits for kernels that compute 8 rows of one window exactly; on main K12 is the one that
-is left ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
+28.4 MB. K ≤ 7 takes five more, 142 MB, and kernels that compute 8 rows of one window exactly, which main has since
+f24d4d4 ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
 
 | Kind of text | MTP alone, tok/s | K ≤ 2: tok/s | K ≤ 3: tok/s | K ≤ 7: tok/s |
 |---|---:|---:|---:|---:|
@@ -465,7 +466,7 @@ the model's `answer-json`:
 
 | Windows of | This repository, grounded: gain | At most | The model's JSON answers: gain | At most | Verdict |
 |---|---:|---:|---:|---:|---|
-| 3 rows (K ≤ 2, as the engine runs today) | +4.2 % | +27.5 % | +1.8 % | +17.4 % | **no GO** |
+| 3 rows (K ≤ 2, main's default) | +4.2 % | +27.5 % | +1.8 % | +17.4 % | **no GO** |
 | 4 rows (K ≤ 3) | +17.0 % | +43.4 % | +10.3 % | +26.2 % | **GO** |
 | 8 rows (K ≤ 7) | +42.8 % | +75.4 % | +21.4 % | +40.2 % | **GO** |
 
@@ -474,7 +475,7 @@ Other draws move the first column by 0.2 points. They move the model's answers, 
 there. What is still missing for a final word is in §8.
 
 **The verdict is the same at every price a row may have.** §4 goes by the line, the dearest of the three price lists there
-are for a window of more than 3 rows ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6). The same replays at the two others
+are for a window of lookup drafts ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6). The same replays at the two others
 (`--costs`), the gains with windows of 3, 4 and 8 rows beside the fitted stand-in `[ESTIMATE]`:
 
 | Price list | 8 rows, ms | This repository, 17 scenarios | The model's own texts | E-M2: grounded, this repository | E-M2: the model's JSON answers |
@@ -485,6 +486,20 @@ are for a window of more than 3 rows ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6).
 
 So the gains of §4 are the least of the three. The steps of a lone stream speak for the cheaper lists: the line has the time
 of the MTP drafter in its rows, and a lookup row needs none of it.
+
+**The drafter does best by the line at every price.** It weighs its rows by one of the lists (`HybridConfig::costs`), and the
+device may go by another. Here the steps take the times of one list while the drafter goes by each of them (`--go-by`).
+The gains are those with K ≤ 3 and K ≤ 7 `[ESTIMATE]`:
+
+| The steps take | This repository: it goes by the line | The batch fit | The step model | The model's own texts: the line | The batch fit | The step model |
+|---|---|---|---|---|---|---|
+| The line | +10.5 %, +24.8 % | +10.3 %, +24.4 % | +10.2 %, +23.5 % | +1.6 %, +3.7 % | +1.2 %, +3.2 % | +1.3 %, +2.9 % |
+| The batch fit | +13.4 %, +28.6 % | +13.3 %, +28.3 % | +13.2 %, +27.5 % | +2.6 %, +4.9 % | +2.4 %, +4.5 % | +2.4 %, +4.3 % |
+| The step model | +14.2 %, +33.9 % | +14.0 %, +33.7 % | +14.0 %, +33.4 % | +2.8 %, +6.0 % | +2.6 %, +5.8 % | +2.7 %, +5.7 % |
+
+Where one of the cheaper lists holds, going by the line is 0.1 % to 0.4 % ahead of going by the list that holds. Where the
+line holds, going by another is 0.2 % to 1.0 % behind. Three other sets of draws say the same. So the line stays the
+drafter's default, even if steps with lookup drafts turn out cheaper.
 
 **E-S2**, the run on the device that follows, also allows no more than 1 % of loss on the bench prompt. `long-prompt` is
 text behind the prompts that main times its batches with, and it is short, so the draws decide. Over six sets of them
@@ -690,7 +705,7 @@ to whatever a run has logged:
 | 3, 2, 1 | below 0.25, 0.17, 0.09 | any | **NO-GO** |
 | 1 | 0.25 or more | half or more | **GO**: 3 % more tok/s, by the cheapest price of a row and by the dearest |
 | 1 | 0.21 or more | four fifths or more | **GO** |
-| up to 3 | in between | | **NO-GO for now**: time a window of 4 rows and what an expert costs in it first, since the prices differ on that |
+| up to 3 | in between | | **NO-GO for now**: time what an expert costs in a window of 4 rows first, since the prices differ on that |
 
 **Today the verdict is NO-GO**: the first candidate is right in 67.6 % of the windows `[MEASURED]`, and nobody has counted
 how often the second one is in the rest, nor what experts siblings share.
@@ -713,7 +728,7 @@ requests are those of this repository (§2.4), one of every scenario in turn, cu
 | Uniform | The coordinator's search, which also picks who shares a program. Windows of a program are all as deep, as main builds them. |
 | Ragged | The same search, with programs that hold the rows their windows ask for and no padding. No kernel does this today. |
 
-Programs hold up to 8 entries and 24 rows, main's bounds, and windows of up to 8 rows, where main has 3 (§7.4). A
+Programs hold up to 8 entries and 24 rows, main's bounds, and windows of up to 8 rows, where main's default is 3 (§7.4). A
 step's time is that of one of two fits to the steps main has timed ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6)
 `[ESTIMATE]`:
 
@@ -793,8 +808,8 @@ Eight streams, all of one kind, against the better of the two MTP columns `[ESTI
 ### 7.4 What the backend's bounds are worth
 
 **The rows of a window**, in uniform programs: tokens per second, with the difference from the better of the two
-MTP columns of §7.2 `[ESTIMATE]`. Main runs windows of 3 rows today. Windows of 4 take a longer state ring and
-device tests, windows of 8 a kernel as well ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
+MTP columns of §7.2 `[ESTIMATE]`. Main's default is 3 rows. Longer windows take a longer state ring, and a bound of its
+own for the MTP drafter ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
 
 | Streams | Batch fit: windows of 3 rows | 4 rows | 8 rows | Line: windows of 3 rows | 4 rows | 8 rows |
 |---|---:|---:|---:|---:|---:|---:|
@@ -805,7 +820,7 @@ device tests, windows of 8 a kernel as well ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) 
 | 16 | 339.3 (+5.7 %) | 338.8 (+5.5 %) | 338.2 (+5.3 %) | 340.3 (+4.3 %) | 339.9 (+4.2 %) | 339.3 (+4.0 %) |
 
 - **From eight streams on, 3 rows are enough**: a program has three for each of its entries anyway. So all of the
-  gain is there with the kernels and the state ring main has.
+  gain is there with main's default state ring.
 - **At four streams** windows of 3 rows lose 1.1 % to 1.5 % against windows of 8, and windows of 4 rows 0.3 % to 0.4 %.
 - **Alone, a stream uses the room.** With windows of 3 rows it loses 15.5 %, with windows of 4 rows 9.4 % to 9.5 %.
 
@@ -963,11 +978,12 @@ without a prediction `[ESTIMATE]`:
 
 | Experiment | GO, and NO-GO | What there is | Verdict |
 |---|---|---|---|
-| E-M2, lookup drafts on grounded work | ≥ +10 % at ≤ 50 µs of CPU per step; < +3 % | §4.6: +4.2 % and +1.8 % with windows of 3 rows, +17.0 % and +10.3 % with 4, +42.8 % and +21.4 % with 8; 0.2 µs per step | **GO for one stream with windows of 4 rows or more**, not with today's 3 |
-| E-S2, lookup drafts on the device | ≥ +10 % on grounded work and ≥ −1 % on the bench prompt | §4.6: −0.4 %, +0.8 % and +1.3 % on text behind that prompt with windows of 3, 4 and 8 rows, over six sets of draws | to be run, with windows of 4 rows |
+| E-M2, lookup drafts on grounded work | ≥ +10 % at ≤ 50 µs of CPU per step; < +3 % | §4.6: +4.2 % and +1.8 % with windows of 3 rows, +17.0 % and +10.3 % with 4, +42.8 % and +21.4 % with 8; 0.2 µs per step | **GO for one stream with windows of 4 rows or more**, not with main's default of 3 |
+| E-S2, lookup drafts on the device | ≥ +10 % on grounded work and ≥ −1 % on the bench prompt | §4.6: −0.4 %, +0.8 % and +1.3 % on text behind that prompt with windows of 3, 4 and 8 rows, over six sets of draws | to be run, with windows of 4 rows or more |
+| E-S1, more MTP drafts | K = 3 where it is faster; otherwise K = 2 stays | main has run it with a stream alone: 114.8 tok/s with three drafts and 111.8 with four, against 116.6 with two `[MEASURED]` (f24d4d4) | **K = 2 stays** |
 | E-M3 (a), the experts that M rows read | at most 10 % more than the model has at M = 5 and 8; more than 25 % withdraws K > 2 | 3 rows read 11.6 % fewer at T = 0 and 15.5 % fewer at T = 0.6 `[MEASURED]` | no objection as far as 3 rows go; 5 and 8 are open |
 | E-M3 (b), the experts that siblings share | ≥ 50 %; less closes trees | nothing | open |
-| E-M4, drafts by position | the third right ≥ 0.55 of the time; < 0.45 | 0.583 behind 0.615 and 0.554 `[MEASURED]` | passes its bar, and **K = 2 stays** for the MTP drafter: at what a row costs a third draft makes one stream 0.2 % to 3.4 % slower |
+| E-M4, drafts by position | the third right ≥ 0.55 of the time; < 0.45 | 0.583 behind 0.615 and 0.554 `[MEASURED]` | passes its bar, and a third draft does not pay all the same (E-S1) |
 | E-S4, trees | was: 0.08 of all windows at 80 % shared experts, 0.19 at 50 % | no count of second candidates | **NO-GO**; the bars are now 0.21 and 0.25, and below 0.09 it is closed (§6) |
 
 The figures of E-M3 and E-M4 are the baseline's, and [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.8 has where they come from.
@@ -999,9 +1015,9 @@ The figures of E-M3 and E-M4 are the baseline's, and [V2_SPEC_TREE.md](V2_SPEC_T
   for them a correct answer has to reproduce the unchanged text, so the copied part is what any correct model emits
   `[ASSUMPTION]`. The model's own texts have no edits and no tool calls, and mostly no prompts. What E-M2 asks for is a
   quality run that keeps its prompts, on code edits, quoting and tool calls. `replay_corpus --text` reads it as it is.
-- **No window of one stream with more than 3 rows has been timed**, and no step with lookup drafts at all. The times past 3
-  rows are the line's, drawn on. For 8 rows the step model has 24.90 ms, the batch fit 26.31 and the line 28.05. The gains
-  of K ≤ 7 go by the dearest of them, and §4.6 has them at the others.
+- **No step with lookup drafts has been timed.** The windows of up to 8 rows that main has timed hold MTP drafts. For 8 rows
+  of lookup drafts the step model has 24.90 ms, the batch fit 26.31 and the line 28.05. The gains here go by the dearest of
+  them, and §4.6 has them at the others.
 - **The fitted stand-in is a fit** (§4.5), to two runs of one set of tasks. Beside a drafter that is less good at copies
   lookup gains more, up to what stands under "at most". Only a run on the device can tell: E-S2 of
   [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md).
@@ -1024,6 +1040,7 @@ run replay_corpus -- $REPO                       # §3.1 to §3.3, §4.1, and K 
 run replay_corpus -- $REPO --k 2                 # K ≤ 2 of §4.2 and §4.6
 run replay_corpus -- $REPO --mtp 0.5205,0.4342   # §4.3
 run replay_corpus -- $REPO --costs fit           # the price lists of §4.6: also `model`, with $TEXTS, and with --k 2
+run replay_corpus -- $REPO --costs fit --go-by line   # §4.6, by which list the drafter does best: every pair, and $TEXTS
 run replay_corpus -- --rev d2bea75               # pieces and tiny of §4.4
 run replay_corpus -- $TEXTS                      # §3.4 and §4.6; with --k 2 its first line
 run census -- --utc-offset 1 --run $LOG1 $RUN1 --run $LOG2 $RUN2 $TEK   # §4.5
@@ -1059,6 +1076,8 @@ What the examples take:
 
 - `--k 1..7` (default 7): the longer of the two window limits; the other is 3, or `--k` where that is less;
 - `--mtp A1,A2`: the acceptance of the simple stand-in's first draft, and of its second where the first is right;
+- `--costs line|fit|model` (default `line`): what a step takes, and `--go-by line|fit|model`: what the hybrid drafter takes
+  it to take, where that is something else;
 - `--only SCENARIO`;
 - `--conversations N`: sequences of each scenario that is drawn (default 64).
 
