@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use common::dense::{argmax, logprobs, same_bits, AsDevice};
 use common::fixed;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sparkplug_core::arch::*;
 use sparkplug_core::backend::*;
 use sparkplug_core::backend_v3::{Elem, V3Op};
@@ -23,7 +23,7 @@ use sparkplug_core::weights::{WeightStore, LAYER_GLOBAL};
 use sparkplug_core::{HostStatePool, PoolConfig};
 use sparkplug_format::convert::inventory::{tensors, Dims};
 use sparkplug_format::convert::qwen4 as checkpoint;
-use sparkplug_format::fixture::{parts::Parts, qwen4 as fx, VOCAB};
+use sparkplug_format::fixture::{parts::Parts, qwen4 as fx, wide, VOCAB};
 use sparkplug_format::MemStore;
 use sparkplug_models::dense::MAX_CONTEXT_CAP;
 use sparkplug_models::model_from_store;
@@ -57,7 +57,7 @@ fn tokens() -> Vec<TokenId> {
     (0..150).map(|i| if [9, 10, 25, 100].contains(&i) { fx::EOS } else { 16 + (5 + 53 * i) % 480 }).collect()
 }
 
-/// What the reference model says of [`tokens`], one after another.
+/// What a reference model says of some tokens, one after another.
 struct Said {
     model: Model,
     streams: Vec<Vec<f32>>,
@@ -67,23 +67,27 @@ struct Said {
     groups: Vec<Vec<u32>>,
 }
 
+/// The reference model of `store` says `tokens`; `sparse` is the block whose index it tells of.
+fn say(store: &MemStore, tokens: &[TokenId], sparse: usize) -> Said {
+    let table = Artifact::open(store).unwrap();
+    let model = table.model().unwrap();
+    let mut st = model.start();
+    let (mut streams, mut logits, mut rows, mut groups) = (vec![], vec![], vec![], vec![]);
+    for &t in tokens {
+        rows.push(model.ngram.as_ref().unwrap().hash.rows(&st.ngram.as_ref().unwrap().context, t));
+        let h = model.step(&mut st, t, &table).unwrap();
+        logits.push(model.logits(&h));
+        streams.push(h);
+        let BlockState::Sparse(b) = &st.blocks[sparse] else { panic!("block {sparse} has no index") };
+        groups.push(b.selected.groups.iter().map(|&g| g as u32).collect());
+    }
+    Said { model, streams, logits, rows, groups }
+}
+
+/// What the stock model says of [`tokens`].
 fn said() -> &'static Said {
     static SAID: OnceLock<Said> = OnceLock::new();
-    SAID.get_or_init(|| {
-        let table = Artifact::open(stock().as_ref()).unwrap();
-        let model = table.model().unwrap();
-        let mut st = model.start();
-        let (mut streams, mut logits, mut rows, mut groups) = (vec![], vec![], vec![], vec![]);
-        for t in tokens() {
-            rows.push(model.ngram.as_ref().unwrap().hash.rows(&st.ngram.as_ref().unwrap().context, t));
-            let h = model.step(&mut st, t, &table).unwrap();
-            logits.push(model.logits(&h));
-            streams.push(h);
-            let BlockState::Sparse(b) = &st.blocks[LAST_SPARSE] else { panic!("block {LAST_SPARSE} has no index") };
-            groups.push(b.selected.groups.iter().map(|&g| g as u32).collect());
-        }
-        Said { model, streams, logits, rows, groups }
-    })
+    SAID.get_or_init(|| say(stock(), &tokens(), LAST_SPARSE))
 }
 
 /// The largest difference between two lists of numbers.
@@ -104,7 +108,12 @@ struct Slot {
 
 impl Slot {
     fn new(arch: Qwen4Arch, elem: Elem) -> Slot {
-        let (arch, store) = (arch.with_rows(elem), stock());
+        Slot::of(stock(), arch, elem)
+    }
+
+    /// A slot of the model in `store`, which has to outlive it.
+    fn of(store: &MemStore, arch: Qwen4Arch, elem: Elem) -> Slot {
+        let arch = arch.with_rows(elem);
         let mut b = ReferenceBackend::new();
         b.adopt(store.payload_region(), true).unwrap();
         let mut alloc = |bytes: u64| b.alloc(bytes, MemClass::State).unwrap();
@@ -129,7 +138,7 @@ impl Slot {
         let buffers = arch.scratch_plan(&limits).buffers.into_iter().map(|(name, bytes)| (name, alloc(bytes))).collect();
         b.write(control.slot, &view.to_bytes()).unwrap();
         let scratch = ScratchMap { buffers, control };
-        let bound = arch.bind(store.as_ref(), &scratch, RecipeId::FP8).unwrap();
+        let bound = arch.bind(store, &scratch, RecipeId::FP8).unwrap();
         Slot { b, arch, bound, scratch, view, elem }
     }
 
@@ -223,6 +232,27 @@ fn the_program_is_the_reference_model() {
     }
     eprintln!("the program is the reference over {} tokens; against transformers {}: at most {worst:.2e}", tokens().len(), golden["commit"]);
     assert!(worst < 1e-4, "{worst}");
+}
+
+/// So it is as wide as the released model, in two blocks with one mixer each: over a pass that fills
+/// the index past its budget, made two groups here, then token by token.
+#[test]
+fn at_the_released_widths_it_is_the_reference_model_too() {
+    let mut params = wide::qwen4();
+    params["sparse_attention"]["index"]["budget"] = json!(8);
+    let store = MemStore::from_bytes(&wide::artifact(&params, RecipeId::FP8, SEED).unwrap()).unwrap();
+    let tokens = &tokens()[..16];
+    let want = say(&store, tokens, 1);
+    assert!(want.groups[13..].iter().all(|g| g.len() == 2) && want.groups[13] != want.groups[15], "{:?}", want.groups);
+    let mut s = Slot::of(&store, Qwen4Arch::from_store(&store).unwrap(), Elem::F32);
+    let got = s.prefill(0, &tokens[..13], [0, 1], 0);
+    assert!(same_bits(&got, &want.logits[12]), "the scores of the pass are up to {} off", apart(&got, &want.logits[12]));
+    for p in 13..tokens.len() {
+        let logits = s.window(p as u64, p as u32 % 2, &tokens[p..=p]).remove(0);
+        let streams = &s.streams()[..want.streams[p].len()];
+        assert!(same_bits(streams, &want.streams[p]), "the streams of position {p} are up to {} off", apart(streams, &want.streams[p]));
+        assert!(same_bits(&logits, &want.logits[p]), "the scores of position {p} are up to {} off", apart(&logits, &want.logits[p]));
+    }
 }
 
 /// Prompt passes of any lengths compute what decoding computes, and leave the same slot: the ring entry

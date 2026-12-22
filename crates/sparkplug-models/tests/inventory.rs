@@ -11,16 +11,20 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
-use sparkplug_core::engine::RouterConfig;
+use common::dense::logprobs;
+use serde_json::json;
+use sparkplug_core::engine::{emitted_tokens, Engine, EngineConfig, EngineParts, GenerateRequest, HeadConfig, RouterConfig};
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::RecipeId;
+use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
-use sparkplug_core::{ArchId, WeightError};
+use sparkplug_core::{ArchId, HostStatePool, PoolConfig, WeightError};
 use sparkplug_format::convert::inventory::{tensors, Dims};
 use sparkplug_format::fixture::dense::Variant;
 use sparkplug_format::fixture::parts::Parts;
-use sparkplug_format::fixture::{muse, qwen4};
+use sparkplug_format::fixture::{muse, qwen4, wide};
 use sparkplug_format::{verify, FormatError, MemStore, MmapStore, ResidencyPolicy};
 use sparkplug_models::{model_from_store, FfnKind, HybridArch, MixerKind, Routing};
 
@@ -64,6 +68,64 @@ fn every_kind_of_artifact_verifies_and_starts() {
         assert_eq!(verify(&path, None).unwrap().tensors, Parts::of(&bytes).unwrap().names().len(), "{which}");
         assert_eq!(start(&path), Ok(spec), "{which}");
     }
+}
+
+/// So do artifacts as wide as the released models: the hybrid's in both recipes, and with every kind of
+/// block and three taps that are layers of it.
+#[test]
+fn artifacts_as_wide_as_the_models_verify_and_start() {
+    const GRAFT: &str = "w25 with three taps";
+    let kinds = [
+        ("w25", wide::nemochonk(wide::BLOCKS), RecipeId::W25_INT4_MXFP8, (2, 2)),
+        ("mxfp4", wide::nemochonk(wide::BLOCKS), RecipeId::MXFP4, (2, 2)),
+        (GRAFT, wide::nemochonk(wide::EVERY_BLOCK), RecipeId::W25_INT4_MXFP8, (4, 2)),
+        ("qwen4", wide::qwen4(), RecipeId::FP8, (2, 0)),
+        ("muse", wide::muse(), RecipeId::INT4, (2, 0)),
+    ];
+    std::thread::scope(|s| {
+        for (which, params, recipe, spec) in &kinds {
+            s.spawn(move || {
+                let mut bytes = wide::artifact(params, *recipe, 7).unwrap();
+                if *which == GRAFT {
+                    bytes = Parts::of(&bytes).unwrap().with_three_taps(TensorFormat::Mxfp8T16, [0, 1, 3]).seal().unwrap();
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("model.splug");
+                std::fs::write(&path, bytes).unwrap();
+                verify(&path, None).unwrap_or_else(|e| panic!("{which}: {e}"));
+                assert_eq!(start(&path), Ok(*spec), "{which}");
+            });
+        }
+    });
+}
+
+/// The wide hybrid runs, as the model it has the id of: its router prunes. A prompt in one pass and
+/// decoding, or in two and with two drafts a step, give the same tokens and the same scores. The index
+/// has something to leave out: four tokens are its budget here.
+#[test]
+fn the_wide_hybrid_says_the_same_in_windows() {
+    let mut params = wide::nemochonk(wide::BLOCKS);
+    params["dsa"]["topk"] = json!(4);
+    let store = Arc::new(MemStore::from_bytes(&wide::artifact(&params, RecipeId::W25_INT4_MXFP8, 7).unwrap()).unwrap());
+    let said = |max_prefill_rows: u32, default_k: u8| {
+        let arch = model_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+        let mut backend = ReferenceBackend::new();
+        let pool_cfg = PoolConfig { slots: 1, capacity_tokens: 256, checkpoint_budget: 0, turn_keep: 0 };
+        let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, &mut backend).unwrap();
+        let head = HeadConfig { screen: false, ..Default::default() };
+        let cfg = EngineConfig { max_context: 256, max_prefill_rows, default_k, head, ..Default::default() };
+        let e = Engine::open(cfg, EngineParts { arch, weights: store.clone(), backend: Box::new(backend), pool: Box::new(pool) }).unwrap();
+        let prompt = (0..7).map(|i| 70 + (i * 37 + 11) % 300).collect();
+        let ev = e.submit(GenerateRequest { logprobs: Some(8), ..GenerateRequest::greedy(prompt, 4) }).unwrap().collect_blocking();
+        let scores: Vec<_> = logprobs(&ev).iter().map(|l| l.top.iter().map(|&(t, z)| (t, z.to_bits())).collect::<Vec<_>>()).collect();
+        (emitted_tokens(&ev), scores)
+    };
+    let (decoded, windows) = std::thread::scope(|s| {
+        let decoded = s.spawn(|| said(64, 0));
+        (said(5, 2), decoded.join().unwrap())
+    });
+    assert_eq!((decoded.0.len(), decoded.1.len()), (4, 4));
+    assert_eq!(decoded, windows);
 }
 
 /// The first floating-point number of a tensor: after the codes where weights share scales, unless

@@ -18,7 +18,7 @@ use sparkplug_core::backend::Backend;
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RouterConfig,
 };
-use sparkplug_core::ids::{ArchId, TokenId};
+use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16};
 use sparkplug_core::testing::SharedBackend;
 use sparkplug_core::tokenizer::Tokenizer;
@@ -27,7 +27,7 @@ use sparkplug_core::{CachePolicy, HostStatePool, PoolConfig, ProfileEvidence, Re
 use sparkplug_format::chat::{ChatFormat, Request};
 use sparkplug_format::convert::safetensors::Checkpoint;
 use sparkplug_format::fixture::muse::{self as fx, Feature, Oracle, Variant};
-use sparkplug_format::fixture::D;
+use sparkplug_format::fixture::{wide, D};
 use sparkplug_format::{verify, ConvertOptions, MemStore, MmapStore, ResidencyPolicy, Tekken, VerifySources};
 use sparkplug_models::{model_from_store, DenseArch, DenseDims};
 
@@ -376,6 +376,27 @@ fn a_shut_gate_cuts_a_token_off_and_an_open_one_is_none() {
 fn draft_windows_are_sequential_decoding() {
     chain_windows_are_decoding(artifact());
     tree_windows_are_decoding(artifact());
+}
+
+/// As wide as the released model, too, in one layer of each kind.
+#[test]
+fn at_the_released_widths_passes_and_windows_are_decoding() {
+    let bytes = wide::artifact(&wide::muse(), RecipeId::INT4, SEED).unwrap();
+    let p = prompt(4);
+    let (one, many) = std::thread::scope(|s| {
+        let one = s.spawn(|| Seam::new(&bytes).decode(0, &p));
+        let mut seam = Seam::new(&bytes);
+        let mut many = vec![seam.prefill(&p[..2])];
+        many.extend(seam.window(2, &p[2..], None));
+        (one.join().unwrap(), many)
+    });
+    for (r, (a, b)) in one[1..].iter().zip(&many).enumerate() {
+        assert!(same_bits(a, b), "position {}", r + 1);
+        // Scores as far apart as a model's, and within the softcap.
+        let best = a[argmax(a) as usize];
+        let mean = a.iter().sum::<f32>() / a.len() as f32;
+        assert!(best - mean > 1.0 && a.iter().all(|z| z.abs() < 20.0), "position {}: {best} over {mean}", r + 1);
+    }
 }
 
 /// The engine's other ways to the same tokens: a prompt in passes of 64, a resumed prefix, two
