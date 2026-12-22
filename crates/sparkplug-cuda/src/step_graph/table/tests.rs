@@ -326,13 +326,31 @@ fn a_failed_capture_runs_eagerly_with_the_same_results() {
 }
 
 #[test]
+fn unwinding_the_emitter_discards_the_capture_before_retry() {
+    let mut r = rig(mtp(1), 1, Toy::perfect);
+    let key = r.graphs.policy().default_key();
+    let interrupted = |_: &GraphKey, _: &ControlMap, sink: &mut dyn Backend| -> Result<(), ArchError> {
+        sink.fork()?;
+        sink.lane(true)?;
+        panic!("interrupted emission");
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.graphs.capture(&mut r.be, &interrupted, key).unwrap();
+    }));
+    assert!(result.is_err());
+    r.be.sync().unwrap();
+    assert!(matches!(r.graphs.capture(&mut r.be, &r.toy, key), Ok(GraphState::Captured(GraphId(0)))));
+}
+
+#[test]
 fn the_default_graph_must_capture_unless_eager_is_allowed() {
     let mut r = rig(mtp(1), 1, Toy::perfect);
     r.toy.host_write.set(true);
     let err = r.graphs.startup(&mut r.be, &r.toy).unwrap_err();
     assert!(matches!(&err, GraphError::DefaultCapture { key, .. } if *key == r.graphs.policy().default_key()), "{err}");
     assert!(err.to_string().contains("--allow-eager"));
-    // The failed capture left the backend usable.
+    // The failed capture left the backend usable without retaining a partial graph.
+    assert!(r.be.graph(GraphId(0)).is_none());
     r.toy.host_write.set(false);
     r.graphs.startup(&mut r.be, &r.toy).unwrap();
     assert_eq!(r.graphs.stats().captured, 3);

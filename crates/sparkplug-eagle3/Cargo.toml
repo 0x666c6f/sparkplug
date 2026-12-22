@@ -15,7 +15,7 @@ serde_json = { workspace = true }
 blake3 = { workspace = true, features = ["rayon"] }
 rayon = { workspace = true }
 libc = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
 sparkplug-models = { workspace = true }
-tempfile = { workspace = true }

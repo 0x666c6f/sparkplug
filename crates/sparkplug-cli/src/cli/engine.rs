@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 use sparkplug_core::backend::SPK_FULL_K_ENTRIES;
+use sparkplug_core::cpu_affinity::CpuAffinity;
 use sparkplug_core::engine::{DEFAULT_STEP_BATCH, MAX_STEP_BATCH};
 
 use super::{boolean, parse_size};
@@ -119,6 +120,12 @@ pub struct EngineArgs {
     /// Prepare the artifact after the device context instead of beside it (to compare start-up times).
     #[arg(long, env = "SPARKPLUG_SERIAL_START", value_parser = boolean(), hide = true)]
     pub serial_start: bool,
+    /// The CPUs the threads run on. `off` leaves that to the system. `auto` takes the fast ones where Linux
+    /// says which those are: the best cluster of them for the engine thread, the others for everything
+    /// else. A list such as `5-9,15-19` is for all threads alike. What cannot be had here is left out, and
+    /// the log says what came of it. The tokens are the same either way.
+    #[arg(long, env = "SPARKPLUG_CPU_AFFINITY", default_value = "off", value_name = "off|auto|LIST")]
+    pub cpu_affinity: CpuAffinity,
     #[arg(long, env = "SPARKPLUG_ROUTER_MIN_K", default_value_t = 6)]
     pub router_min_k: u32,
     #[arg(long, env = "SPARKPLUG_ROUTER_CUM_MASS", default_value_t = 0.90)]

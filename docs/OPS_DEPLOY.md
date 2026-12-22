@@ -138,6 +138,46 @@ documents every entry. In short:
 Changes to the unit go in a drop-in (`systemctl edit sparkplug`), so that a reinstall of the unit
 file keeps them.
 
+### Which CPUs it runs on
+
+One thread of the server drives the GPU, and every step waits for it. A GB10 has two clusters of ten CPUs, each with
+an L3 of its own: five fast ones (Cortex-X925: 5–9 and 15–19) and five slower ones (Cortex-A725: 0–4 and 10–14)
+`[MEASURED: cpu_capacity and cache/index3/shared_cpu_list in /sys/devices/system/cpu/cpu*]`. Linux may run any thread
+on any of them, and as shipped sparkplug leaves it at that. There are two ways to say otherwise, and neither changes
+a token:
+
+| setting | on a GB10 |
+|---|---|
+| `SPARKPLUG_CPU_AFFINITY=auto` (`--cpu-affinity auto`) | the engine thread runs on 15–19 and every other thread on 5–9: HTTP, the tokenizer, the SSD prefix cache, and at the start those that load the weights |
+| `SPARKPLUG_CPU_AFFINITY=5-9,15-19` | all threads of the server run on these ten |
+| `CPUAffinity=5-9 15-19` in the unit | all processes of the unit run on these ten |
+
+- **`auto` finds the CPUs itself**, on any machine. The fast ones are those in the upper half between the slowest and
+  the fastest CPU. The engine thread gets the best cluster of them, by the L3 they share, and the other threads get the
+  others; if there is only one, all threads share it. Where the CPUs are all about as fast, or Linux does not say how
+  fast they are, it changes nothing.
+- **A list is for one machine.** `5-9` means other CPUs on another one, or none:
+  `grep . /sys/devices/system/cpu/cpu*/cpu_capacity` shows which are the fast ones. sparkplug wants commas between the
+  ranges, where systemd also takes spaces, and exits 2 on a list that is none. What the machine does not have is left
+  out. If nothing is left, sparkplug runs without the list, and a unit with such a `CPUAffinity=` does not start
+  (`215/CPUAFFINITY`).
+- **Both together.** `auto` divides what the server was given. With `CPUAffinity=5-9 15-19` in the unit that makes 15–19
+  and 5–9 again; with `CPUAffinity=15-19` all threads share those five. A list in `SPARKPLUG_CPU_AFFINITY` replaces the
+  unit's.
+- **To see it.** The log says `--cpu-affinity auto: the engine thread runs on CPUs 15-19, everything else on 5-9`, or why
+  nothing came of it, and `taskset -acp $(pidof sparkplug)` lists every thread.
+- **What it takes away.** The HTTP server starts a worker for each CPU it may use, so 5 instead of 20, and at the start
+  the eight threads that load the weights share those five CPUs.
+
+What a step gains and a start loses has not been measured on a GPU, and the gates of [SPEC.md](SPEC.md) §10 are judged
+without it. So measure before you keep it: `sparkplug bench <ARTIFACT> --suite decode`, then the same with `--cpu-affinity
+auto`, and `--suite cold-start` likewise. For the unit's own setting use a drop-in:
+
+```ini
+[Service]
+CPUAffinity=5-9 15-19
+```
+
 ## 5. Run
 
 **Before the first start**, and whenever a start fails, ask `sparkplug doctor`. It takes the flags

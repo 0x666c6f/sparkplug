@@ -88,7 +88,7 @@ The binary answers each of these flags with a usage error, exit code 2.
 |---|---|---|---|
 | `--head-margin F`, `--head-cap N` | `serve`, `run`, `bench` | margin and candidate cap of the Q2 screen | fixed at 10.0 and 512 |
 | `--allow-eager` | `serve` | starting although the default step graph cannot be captured | not needed: starting does not depend on a capture, and a shape that cannot be captured runs kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3) |
-| `--engine-cpu N` | `serve` | pinning the engine thread to a CPU | the thread is not pinned |
+| `--engine-cpu N` | `serve` | pinning the engine thread to a CPU | not needed: `--cpu-affinity` (§2) gives it a cluster of its own, or the CPUs of a list |
 | `--profile-kernels` | `serve` | µs per kernel family and layer, from CUDA events | `bench --suite kernels`, or `SPARKPLUG_KERNEL_TRACE=1` on any command (§4) |
 | `--show-reasoning` | `run` | the reasoning, dimmed, before the answer | the text is printed as it is generated, reasoning included; a chat (`-i`) prints the reasoning to stderr, dimmed |
 
@@ -136,6 +136,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--profile auto\|moe\|dense` | `auto` | **runtime profile** ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)): the execution path over the weights. `auto` follows the artifact's tensor table — `moe` if any block holds a router or routed experts, `dense` otherwise. `dense` on an artifact with routed experts exits 2; so does a changed router flag where the resolved profile is `dense`; `moe` on an artifact without routed experts runs with a warning (a control arm). Fixed for the life of the engine; not the kernel profiler (`--profile-kernels`) |
 | `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixtures, for a dense GQA artifact and for a Qwen4 MoE one (their kernels, K15 and K16, K17 and K18, have no CUDA build: `cuda` and `shadow` exit 4 on one). `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
+| `--cpu-affinity off\|auto\|LIST` | `off` | which CPUs the threads run on ([OPS_DEPLOY.md](OPS_DEPLOY.md) §4). `off` leaves that to the system. `auto` takes the fast ones of a machine that has slower ones too, the best cluster of them for the engine thread and the others for all other threads: 15–19 and 5–9 on a GB10. A list such as `5-9,15-19` is for all threads alike; one that is none exits 2. What cannot be had is no error: the log says what came of it. Linux only. The tokens are the same either way. Also `SPARKPLUG_CPU_AFFINITY`, and on `run` and `bench` |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
 | `--warmup` | off | run one decode step before reporting ready, so that the first request does not pay for what the device loads lazily; the systemd unit sets it |
 | `--self-check auto\|off\|FILE` | `auto` | prompts with known answers. The engine is asked for them before the server is ready, at every `POST /selfcheck` (§6.13) and at intervals; a wrong answer is logged with the name of its prompt and ends the server with exit code 9. `auto` takes the file beside the artifact that has its name and ends in `.selfcheck.json`, if there is one for this artifact and these router flags. A `FILE` that is not for them exits 2 |
@@ -254,7 +255,7 @@ as the server. `--show-reasoning` is not built (§1.4).
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
 | `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
-| `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
+| `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
 Output text goes to stdout as it is generated, reasoning included. Exit code 0 on a normal stop or length stop.
 
@@ -308,7 +309,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--trace-out FILE.jsonl` | none | JSONL flight record of the run, as `serve` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 0 when at least one gate was judged and all of them passed; 8 when one failed or was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend) |
-| `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--no-telemetry`, router flags | as `serve` | |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|

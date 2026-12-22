@@ -4,6 +4,7 @@ pub mod bench;
 pub mod convert;
 pub mod doctor;
 pub mod engine;
+pub mod export_taps;
 pub mod run;
 pub mod serve;
 
@@ -15,6 +16,7 @@ pub use bench::{BenchArgs, Suite};
 pub use convert::ConvertArgs;
 pub use doctor::DoctorArgs;
 pub use engine::{BackendChoice, EngineArgs, Mlock, PrecaptureArg, Residency};
+pub use export_taps::ExportTapsArgs;
 pub use run::{ReasoningEffort, RunArgs};
 pub use serve::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
 
@@ -79,6 +81,8 @@ pub enum Command {
     Bench(BenchArgs),
     /// Convert a checkpoint into a .splug artifact, or verify / inspect one.
     Convert(ConvertArgs),
+    /// Export EAGLE-3 prefill taps and teacher logits (requires a GPU capture hook).
+    ExportTaps(ExportTapsArgs),
     /// Say what would stop or slow `serve` on this machine, without starting it.
     ///
     /// Takes the flags of `serve`. Loads no weights and needs no GPU; the exit code is the one `serve`
@@ -173,7 +177,7 @@ mod tests {
             Command::Serve(a) => a.engine,
             Command::Run(a) => a.engine,
             Command::Bench(a) => a.engine,
-            Command::Convert(_) => panic!("convert has no engine flags"),
+            Command::Convert(_) | Command::ExportTaps(_) => panic!("command has no engine flags"),
             Command::Doctor(a) => a.serve.engine,
         }
     }
@@ -189,6 +193,29 @@ mod tests {
                 let argv: Vec<&str> = base.iter().copied().chain(["--profile", value]).collect();
                 let got = engine_args(&argv).runtime_profile;
                 assert_eq!((RuntimeProfile::from(got), got.name()), (want, value), "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_affinity_is_off_unless_somebody_asks_for_it() {
+        use clap::Parser;
+        use sparkplug_core::cpu_affinity::CpuAffinity;
+        let commands: [&[&str]; 3] =
+            [&["sparkplug", "serve", "m.splug"], &["sparkplug", "bench", "m.splug", "--suite", "decode"], &["sparkplug", "run", "m.splug", "-p", "x"]];
+        for base in commands {
+            let with = |value| base.iter().copied().chain(["--cpu-affinity", value]).collect::<Vec<&str>>();
+            assert_eq!(engine_args(base).cpu_affinity, CpuAffinity::Off, "{base:?}");
+            for (value, want) in [("off", CpuAffinity::Off), ("auto", CpuAffinity::Auto), ("5-9,15-19", CpuAffinity::List("5-9,15-19".parse().unwrap()))] {
+                assert_eq!(engine_args(&with(value)).cpu_affinity, want, "{base:?}");
+            }
+            for (value, why) in
+                [("", "the list is empty"), ("9-5", "the range `9-5` runs backwards"), ("5,,6", "nothing"), ("fast", "`fast` is neither a CPU nor")]
+            {
+                let refused = Cli::try_parse_from(with(value)).unwrap_err();
+                let said = refused.to_string();
+                assert_eq!(refused.exit_code(), 2, "{said}");
+                assert!(said.contains("--cpu-affinity <off|auto|LIST>") && said.contains(why) && said.contains("such as 5-9,15-19"), "{said}");
             }
         }
     }

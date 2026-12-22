@@ -68,6 +68,9 @@ pub const SPK_RN_PAIR: u32 = 16;
 /// row (`SPK_EPI_F32`) and `update` a BF16 one, added in f32 and rounded once — what a K03 launch
 /// with `SPK_EPI_ADD_BF16` would have stored. The two addends may come from different lanes.
 pub const SPK_RN_SUM: u32 = 32;
+/// Standalone EAGLE-3 capture. Unit-normalize BF16 plain_in into out_a, already
+/// offset to the selected third of the first row. Output pitch is 3 · d_model.
+pub const SPK_RN_TAP: u32 = 64;
 
 pub const SPK_EPI_NONE: u32 = 0;
 pub const SPK_EPI_CLAMPED_RELU2_BF16: u32 = 1;
@@ -81,6 +84,8 @@ pub const SPK_EPI_HALF: u32 = 5;
 /// stored BF16. `add` holds the BF16 gate rows (`N` values per row); the SiLU is taken in f32 of
 /// the BF16 gate and the product is rounded once.
 pub const SPK_EPI_SWIGLU_BF16: u32 = 6;
+/// EAGLE-3 fusion over all rows. Round the projection to BF16 before adding fin.
+pub const SPK_EPI_ADD_ROUNDED_BF16: u32 = 7;
 
 pub const SPK_DSA_APPEND: u32 = 1;
 pub const SPK_DSA_TOPK: u32 = 2;
@@ -1431,6 +1436,36 @@ pub struct BufSlice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GraphId(pub u32);
 
+/// A capture that is abandoned if emission returns early or unwinds.
+pub struct GraphCapture<'a, B: Backend + ?Sized> {
+    backend: &'a mut B,
+    open: bool,
+}
+
+impl<'a, B: Backend + ?Sized> GraphCapture<'a, B> {
+    pub fn begin(backend: &'a mut B) -> Result<Self, BackendError> {
+        backend.begin_graph()?;
+        Ok(Self { backend, open: true })
+    }
+
+    pub fn backend(&mut self) -> &mut B {
+        self.backend
+    }
+
+    pub fn end(mut self) -> Result<GraphId, BackendError> {
+        self.open = false;
+        self.backend.end_graph()
+    }
+}
+
+impl<B: Backend + ?Sized> Drop for GraphCapture<'_, B> {
+    fn drop(&mut self) {
+        if self.open {
+            self.backend.abort_graph();
+        }
+    }
+}
+
 /// What the backend can do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceCaps {
@@ -1490,7 +1525,12 @@ pub trait Backend: Send {
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError>;
     fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError>;
     fn begin_graph(&mut self) -> Result<(), BackendError>;
+    /// Closes the capture even when finalisation fails.
     fn end_graph(&mut self) -> Result<GraphId, BackendError>;
+    /// Leave capture mode after interrupted emission. Backends can discard partial work directly.
+    fn abort_graph(&mut self) {
+        let _ = self.end_graph();
+    }
     fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError>;
     fn sync(&mut self) -> Result<(), BackendError>;
     /// M0 addition: host write into backend memory (control block, id buffers, state reset).
