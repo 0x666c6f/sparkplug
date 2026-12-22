@@ -511,7 +511,7 @@ const CACHE = { miss: 'a new prompt', repeat: 'a prompt seen before', continuati
 const FLAGS = {
   stream: 'streamed', constrained: 'fixed form', logprobs: 'with probabilities', ignore_eos: 'runs to its limit', stalled: 'reader is slow', repeats: 'repeats itself',
 };
-const SOURCES = { none: 'no drafts', mtp: 'draft model', lookup: 'text seen before', forced: 'fixed form' };
+const SOURCES = { none: 'no drafts', mtp: 'draft model', lookup: 'text seen before', prediction: 'predicted answer', forced: 'fixed form' };
 const ROWS = {
   weights: 'Weights', kv: 'Conversations (KV)', rings: 'Recurrent state', checkpoints: 'Checkpoints of prompts', pass_records: 'Records of a prompt pass',
   scratch: 'Working space', control: 'Control blocks', staging: 'Read-back buffer', shim: 'CUDA helper', host_anon: 'Host memory of this process',

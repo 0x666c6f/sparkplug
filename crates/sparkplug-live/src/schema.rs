@@ -210,7 +210,7 @@ pub struct Dist {
 pub struct ShapeDist {
     pub streams: u32,
     pub k: u32,
-    /// `none`, `mtp`, `lookup`, `forced`.
+    /// `none`, `mtp`, `lookup`, `prediction`, `forced`.
     pub source: String,
     pub us: Dist,
     pub mean_us: u32,

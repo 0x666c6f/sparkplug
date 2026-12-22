@@ -25,10 +25,12 @@ pub enum DraftSource {
     Lookup = 2,
     /// The constraint on the request's output, where it leaves one token to choose.
     Forced = 3,
+    /// The host's lookup drafter, from what the client said the answer would be (`GenerateRequest::prediction`).
+    Prediction = 4,
 }
 
 impl DraftSource {
-    pub const ALL: [DraftSource; 4] = [DraftSource::None, DraftSource::Mtp, DraftSource::Lookup, DraftSource::Forced];
+    pub const ALL: [DraftSource; 5] = [DraftSource::None, DraftSource::Mtp, DraftSource::Lookup, DraftSource::Forced, DraftSource::Prediction];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -36,6 +38,7 @@ impl DraftSource {
             DraftSource::Mtp => "mtp",
             DraftSource::Lookup => "lookup",
             DraftSource::Forced => "forced",
+            DraftSource::Prediction => "prediction",
         }
     }
 

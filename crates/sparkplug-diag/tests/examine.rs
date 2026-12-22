@@ -3,7 +3,7 @@ mod common;
 
 use common::{meta, Random};
 use serde_json::{json, Value};
-use sparkplug_core::telemetry::{Span, SpanKind, StepShapeWord, Telemetry};
+use sparkplug_core::telemetry::{DraftSource, Span, SpanKind, StepShapeWord, Telemetry};
 use sparkplug_diag::{examine, fault, part, read, trace, write, Bundle, Finding, Meta, Part, Reason, Redactor, Report, Severity};
 
 const MS: u64 = 1000;
@@ -286,6 +286,17 @@ fn steps_that_became_slow() {
     s = healthy();
     s.set("/frame/latency/steps/1/best_p50_us", json!(15_000));
     assert!(s.finding("step_slow", Severity::Warning).text.contains(", against 15.0 ms at their best"));
+}
+
+#[test]
+fn a_step_goes_by_who_drafted_for_it() {
+    for source in DraftSource::ALL {
+        let mut s = healthy();
+        let shape = StepShapeWord { batch: 4, graph_batch: 4, k: 2, rows: 3, n_emit: 2, n_acc: 1 }.pack();
+        s.span(812, SpanKind::DecodeStep, 33_000, [500, shape, 900, source as u64]);
+        let steps = Report::of(&s.bundle()).steps;
+        assert_eq!(steps.iter().filter(|r| r.streams == 4).map(|r| r.source).collect::<Vec<_>>(), [source.name()]);
+    }
 }
 
 #[test]

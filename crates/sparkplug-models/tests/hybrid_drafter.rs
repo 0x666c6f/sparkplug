@@ -707,6 +707,9 @@ mod shipped {
             assert_eq!(emitted_tokens(&ev), want, "K = {k:?}");
             let (s, u) = (r.engine.stats(), usage_of(&ev));
             assert!(s.predicted_drafted <= s.host_drafted && s.predicted_accepted <= s.host_accepted, "{s:?}");
+            // The step series have a source of its own for them, without the step of the first token.
+            let by = drafts_by(&r, DraftSource::Prediction);
+            assert!(by.0 <= s.predicted_drafted && s.predicted_drafted <= by.0 + 7 && by.1 <= s.predicted_accepted, "{by:?}, {s:?}");
             ((u.accepted_prediction_tokens, u.rejected_prediction_tokens), (s.predicted_drafted, s.predicted_accepted))
         };
         let shipped = || Some(sparkplug_spec::engine::factory(hybrid()));

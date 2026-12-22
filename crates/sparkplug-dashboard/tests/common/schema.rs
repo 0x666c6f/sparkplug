@@ -174,7 +174,7 @@ pub struct Dist {
 pub struct ShapeDist {
     pub streams: u32,
     pub k: u32,
-    pub source: String, // none, mtp, lookup, forced
+    pub source: String, // none, mtp, lookup, prediction, forced
     pub us: Dist,
     pub mean_us: u32,
     pub best_p50_us: Option<u32>,

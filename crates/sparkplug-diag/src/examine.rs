@@ -409,7 +409,7 @@ impl<'b> Case<'b> {
 pub(crate) struct Shape {
     pub streams: u32,
     pub k: u32,
-    /// Where the drafts come from: `none`, `mtp`, `lookup` or `forced`.
+    /// Where the drafts come from: `none`, `mtp`, `lookup`, `prediction` or `forced`.
     pub source: &'static str,
 }
 
@@ -622,6 +622,7 @@ fn step(v: &Value, start: u64, us: u64) -> Step {
         Some("mtp") => "mtp",
         Some("forced") => "forced",
         Some("lookup") => "lookup",
+        Some("prediction") => "prediction",
         Some("none") => "none",
         _ if k > 0 => "mtp",
         _ if rows > 1 => "lookup",

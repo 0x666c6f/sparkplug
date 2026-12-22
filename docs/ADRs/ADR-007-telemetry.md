@@ -68,13 +68,14 @@ speculative or lossy ones.
   outcome.
 - **Steps by shape.** The time of a step depends on what it ran, so a change of load moves
   `decode_step_seconds` as much as a slower kernel does. `decode_step_by_shape_seconds`,
-  `draft_tokens_total` and `draft_tokens_accepted_total` are labelled with the slots that decoded in the
-  step's tick (`streams`), the drafts in its program's window (`k`) and who proposed them (`source`:
-  `none`, `mtp`, `lookup`, `forced`), the two counters also with the draft `position`. The engine names
-  the source when it records the step (`Telemetry::step_from`): the shape cannot tell, because a window
-  of rejected host drafts looks like that of a slot that had none. A cell for each of the 512 shapes is
-  allocated at start-up (0.5 MB); `/metrics` shows those that ran. The time is the program's: above 8
-  streams a tick runs several programs, and `batch_step_seconds` has their sum.
+  `draft_tokens_total` and `draft_tokens_accepted_total` are labelled with the slots that decoded in
+  the step's tick (`streams`), the drafts in its program's window (`k`) and who proposed them
+  (`source`: `none`, `mtp`, `lookup`, `prediction`, `forced`), the two counters also with the draft
+  `position`. The engine names the source when it records the step (`Telemetry::step_from`): the shape
+  cannot tell, because a window of rejected host drafts looks like that of a slot that had none. A
+  cell for each of the 640 shapes is allocated at start-up (0.6 MB); `/metrics` shows those that ran.
+  The time is the program's: above 8 streams a tick runs several programs, and `batch_step_seconds`
+  has their sum.
 - **Client-side smoothness.** `GapTracker` records the gap between consecutive events of one stream —
   SSE events over HTTP, or `Tokens` events in-process — and reports p50/p95/p99/max. `sparkplug bench`
   reports it per pass next to engine-side ITL; the server exports `sparkplug_sse_event_gap_seconds`.

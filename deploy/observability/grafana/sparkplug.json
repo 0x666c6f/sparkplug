@@ -1022,7 +1022,7 @@
       "id": 24,
       "type": "timeseries",
       "title": "Tokens per step, by draft source",
-      "description": "Tokens a step commits: its own and the accepted drafts, for steps with drafts from the MTP drafter, the lookup drafter or a constraint.",
+      "description": "Tokens a step commits: its own and the accepted drafts, for steps with drafts from the MTP drafter, the lookup drafter, a request's prediction or a constraint.",
       "gridPos": {"h": 8, "w": 8, "x": 0, "y": 42},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -1047,6 +1047,10 @@
           {
             "matcher": {"id": "byName", "options": "lookup"},
             "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "prediction"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
           },
           {
             "matcher": {"id": "byName", "options": "forced"},
@@ -1098,6 +1102,10 @@
           {
             "matcher": {"id": "byName", "options": "lookup"},
             "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "prediction"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
           },
           {
             "matcher": {"id": "byName", "options": "forced"},

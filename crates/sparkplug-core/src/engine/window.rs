@@ -224,6 +224,7 @@ impl Drafting {
             _ if k == 0 => DraftSource::None,
             _ if k > c.own => DraftSource::Forced,
             By::Mtp => DraftSource::Mtp,
+            By::Host { predicted: true, .. } => DraftSource::Prediction,
             By::Host { .. } => DraftSource::Lookup,
         };
         self.ran = Ran { source, host, predicted, forced: Kept { ran: k - own.ran, kept: kept - own.kept } };
@@ -551,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_window_says_who_drafted_it() {
-        use DraftSource::{Forced, Lookup, Mtp, None as Nobody};
+        use DraftSource::{Forced, Lookup, Mtp, None as Nobody, Prediction};
         // Of windows with 0, 1, … drafts, all kept: whose they are, and how many are from the prediction.
         let of = |host: Option<Told>, constraint: Option<Only>| -> Vec<(DraftSource, usize)> {
             let deepest = look(&mut drafting((2, 4), host.as_ref(), constraint.clone())).0.len();
@@ -566,10 +567,10 @@ mod tests {
         let copies = |foretold| Some(Told { foretold, ..Told::new(&[5, 6, 7], Some(0.9)) });
         assert_eq!(of(None, None), [(Nobody, 0), (Mtp, 0), (Mtp, 0)]);
         assert_eq!(of(copies(false), None), [(Nobody, 0), (Lookup, 0), (Lookup, 0), (Lookup, 0)]);
-        assert_eq!(of(copies(true), None), [(Nobody, 0), (Lookup, 1), (Lookup, 2), (Lookup, 3)]);
+        assert_eq!(of(copies(true), None), [(Nobody, 0), (Prediction, 1), (Prediction, 2), (Prediction, 3)]);
         // One token the constraint is certain of makes the window the constraint's.
         assert_eq!(of(None, text(1)), [(Nobody, 0), (Mtp, 0), (Mtp, 0), (Forced, 0), (Forced, 0)]);
-        assert_eq!(of(copies(true), text(1)), [(Nobody, 0), (Lookup, 1), (Lookup, 2), (Lookup, 3), (Forced, 3)]);
+        assert_eq!(of(copies(true), text(1)), [(Nobody, 0), (Prediction, 1), (Prediction, 2), (Prediction, 3), (Forced, 3)]);
     }
 
     #[test]

@@ -1006,11 +1006,12 @@ Still open:
 - **On by default.** `sparkplug serve`, `run` and `bench` open the engine with the hybrid drafter where
   `--drafter hybrid` asks for it, and without a host drafter otherwise, until E-S2 has timed it (§10.3).
 - **Telemetry of one request.** The step records and the step series name who drafted a window
-  (`telemetry::DraftSource`: `lookup` for a host drafter, also where it copied from a prediction, `forced` for a
-  constraint that was certain of a token in it; HD-1, C-5), and the MTP drafter's acceptance counts its own drafts
-  only. `EngineStats` has the totals (`host_draft_steps`, `host_drafted`, `host_accepted`, of these
-  `predicted_drafted` and `predicted_accepted`, and `mtp_on_demand` for the programs behind them), and the `Usage`
-  of a request what came of its prediction. Other per-request counts in `RequestRecord` are not built.
+  (`telemetry::DraftSource`: `lookup` for a host drafter, `prediction` where it copied from what the
+  request expects to be the answer, `forced` for a constraint that was certain of a token in it;
+  HD-1, C-5), and the MTP drafter's acceptance counts its own drafts only. `EngineStats` has the
+  totals (`host_draft_steps`, `host_drafted`, `host_accepted`, of these `predicted_drafted` and
+  `predicted_accepted`, and `mtp_on_demand` for the programs behind them), and the `Usage` of a
+  request what came of its prediction. Other per-request counts in `RequestRecord` are not built.
 - **Host windows on a dense artifact.** `DenseArch` (ADR-011's `dense` profile) has
   `max_window_k = 0`, so the engine lends a dense request no host drafter; the dense program's own
   windows are `BoundDense::emit_window`'s, which the engine does not drive yet.

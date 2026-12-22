@@ -30,7 +30,7 @@ pub struct Report {
 pub struct StepRow {
     pub streams: u32,
     pub k: u32,
-    /// Where the drafts come from: `none`, `mtp`, `lookup` or `forced`.
+    /// Where the drafts come from: `none`, `mtp`, `lookup`, `prediction` or `forced`.
     pub source: &'static str,
     pub steps: u64,
     pub p50_us: u64,
