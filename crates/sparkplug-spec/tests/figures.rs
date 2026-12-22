@@ -423,6 +423,48 @@ fn section_7_6_what_a_program_costs() {
 }
 
 #[test]
+fn section_7_7_what_a_row_has_to_bring_in() {
+    let fits = [BatchCosts::device(), BatchCosts::measured()];
+    let both = |f: &dyn Fn(&BatchCosts) -> String| fits.map(|c| f(&c)).join(" / ");
+    // What the baseline's MTP drafter had at T = 0, by path. What a ms is worth goes by it.
+    let mtp = |c: &BatchCosts, streams: usize| c.mtp_cycle(streams, 2, |k| streams as f64 * [0.676, 0.676 * 0.596][k - 1]);
+    // Streams; the drafts that drafter does best with alone, the tokens per second of all streams then,
+    // and how often a draft has to be accepted for its row to pay. Under both fits.
+    let want = [
+        (1, ["2 / 2", "112.6 / 112.4", "0.20 / 0.22"]),
+        (2, ["2 / 2", "158.6 / 171.6", "0.28 / 0.33"]),
+        (3, ["1 / 2", "197.3 / 208.1", "0.34 / 0.40"]),
+        (4, ["1 / 1", "229.4 / 239.0", "0.40 / 0.46"]),
+        (6, ["1 / 1", "274.3 / 281.6", "0.48 / 0.54"]),
+        (8, ["1 / 1", "304.3 / 309.2", "0.53 / 0.59"]),
+    ];
+    for (streams, want) in want {
+        let got = [
+            both(&|c| mtp(c, streams).0.to_string()),
+            both(&|c| fig(1e3 * mtp(c, streams).1, 1)),
+            both(&|c| fig(c.row_price(streams, 2, mtp(c, streams).1), 2)),
+        ];
+        assert_eq!(got, want, "{streams} streams");
+    }
+    // The drafts that pay when every stream copies, and each copy goes on with this probability a token:
+    // 1, 2, 3, 4, 6 and 8 streams to a program of 24 rows.
+    let want = [
+        (0.6, ["3 / 3", "2 / 2", "2 / 1", "1 / 1", "1 / 1", "1 / 1"]),
+        (0.7, ["4 / 4", "3 / 3", "2 / 2", "2 / 2", "2 / 1", "1 / 1"]),
+        (0.8, ["7 / 6", "5 / 4", "4 / 4", "4 / 3", "3 / 2", "2 / 2"]),
+        (0.9, ["7 / 7", "7 / 7", "7 / 7", "5 / 5", "3 / 3", "2 / 2"]),
+        (1.0f64, ["7 / 7", "7 / 7", "7 / 7", "5 / 5", "3 / 3", "2 / 2"]),
+    ];
+    for (goes_on, want) in want {
+        let depth = |c: &BatchCosts, streams: usize| {
+            let most = 7.min(24 / streams - 1);
+            c.depth(streams, most, mtp(c, streams).1, |k| streams as f64 * goes_on.powi(k as i32))
+        };
+        assert_eq!([1, 2, 3, 4, 6, 8].map(|streams| both(&|c| depth(c, streams).to_string())), want, "{goes_on}");
+    }
+}
+
+#[test]
 fn section_7_8_what_a_tree_has_to_show() {
     // What a run of the baseline had at T = 0: the first and the second draft of the MTP drafter, each
     // behind right ones (V2_LOOKUP_ACCEPTANCE.md §4.5).
