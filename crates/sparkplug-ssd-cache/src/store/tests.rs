@@ -651,6 +651,45 @@ fn a_manifest_that_cannot_be_read_fails_the_open_and_costs_nothing() {
     }
 }
 
+/// A crash can bring back a manifest that a newer one had replaced. It names records that were
+/// deleted since and none that were added, so it does not stand in for the newer one while that
+/// cannot be read.
+#[test]
+fn an_older_manifest_does_not_stand_in_for_one_that_cannot_be_read() {
+    let mut rig = Rig::new();
+    let tokens = path(1, 4);
+    let (cache, _) = rig.open(cfg(1 << 20));
+    spill(&cache, &tokens, &[32]);
+    let first = cache.stats().manifest_generation;
+    rig.sim.sync_dir(&rig.dir()).unwrap();
+    drop(cache);
+    let (cache, report) = rig.open(cfg(1 << 20));
+    let second = report.generation;
+    drop(cache);
+    let image = rig.sim.image();
+    let (old, new) = (manifest_file_name(first), manifest_file_name(second));
+    // What happens when a look of `kind` at the manifest `name` fails. Both are there again.
+    let mut open_failing = |kind, name: &str, errno| {
+        rig.sim = image.materialize(Unsynced::Kept, DirOps::Undone);
+        let files = rig.sim.list(&rig.dir()).unwrap();
+        assert_eq!(files.iter().filter(|f| f.name == old || f.name == new).count(), 2, "{files:?}");
+        rig.sim.inject(Fault { kind, path_contains: name.into(), nth: 0, error: std::io::Error::from_raw_os_error(errno).kind() });
+        let opened = rig.try_open(cfg(1 << 20));
+        if opened.is_err() {
+            assert_eq!(rig.sim.list(&rig.dir()).unwrap(), files, "the failed open changed the filesystem");
+        }
+        opened.map(|(cache, report)| (report.replayed_generation, restored(&cache, &tokens)))
+    };
+    for kind in [OpKind::Open, OpKind::Stat, OpKind::Read] {
+        let err = open_failing(kind, &new, libc::EIO).expect_err("it opened without the newest manifest");
+        assert!(matches!(&err, SsdCacheError::Io(s) if s.contains(&new)), "{err}");
+        // The older one is not even looked at when the newest is whole.
+        assert_eq!(open_failing(kind, &old, libc::EIO), Ok((Some(second), Some(32))));
+    }
+    // One that is gone by the time it is opened is no reason to wait.
+    assert_eq!(open_failing(OpKind::Open, &new, libc::ENOENT), Ok((Some(first), Some(32))));
+}
+
 /// Whichever look at the filesystem fails while the store opens — an open, a read, a stat, a
 /// listing — nothing that was committed is lost by it.
 #[test]
