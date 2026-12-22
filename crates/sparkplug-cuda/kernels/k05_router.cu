@@ -46,6 +46,7 @@ struct RouterP {
   uint32_t entry_rows;  /* rows per entry of a batched call; 0: all rows count in *ctl */
   uint32_t row_sel;
   uint32_t wide;        /* gate: rows are 16-byte aligned */
+  uint32_t clear;       /* gate of a batch: it also zeroes the counters g.tail, which the selection adds to */
 };
 
 __device__ __forceinline__ float bf16_lo(uint32_t v) { return __uint_as_float(v << 16); }
@@ -135,6 +136,7 @@ __global__ void __launch_bounds__(kGateWarps * 32) k_router_gate_rows(RouterP p)
   const uint32_t ne = e0 >= p.e ? 0u : (p.e - e0 < 2u ? 1u : 2u);
   if (blockIdx.y == 0u) spk_prefetch_l2(p.gate + (uint64_t)e0 * p.d, (uint64_t)ne * p.d * 2u, lane, 32u);
   spk_pdl_entry();
+  if (p.clear && blockIdx.y == 0u && lane < ne) p.g.tail[e0 + lane] = 0u;
   const uint32_t nr = p.rows - r0 < kGateRows ? p.rows - r0 : kGateRows, words = p.d / 8u;
   const uint4* xg = (const uint4*)(p.x + (uint64_t)r0 * p.d);
   for (uint32_t i = tid; i < nr * words; i += T) cp_async16(sm + i * 16u, xg + i);
@@ -484,12 +486,14 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
   p.entry_rows = a->entry_rows;
   p.row_sel = a->row_sel;
   p.wide = 0;
+  p.clear = 0;
 
   if (!a->logits_in) {
     SPK_REQUIRE(rt, a->gate.format == SPK_FMT_RAW_BF16 && a->gate.dev && a->x, "K05: the gate must be a RAW_BF16 tensor with an input");
     SPK_REQUIRE(rt, a->logits, "K05: the CUDA router needs a logits buffer unless logits_in is given");
     p.wide = p.d % 8u == 0 && ((uintptr_t)p.gate & 15u) == 0 && ((uintptr_t)p.x & 15u) == 0;
     if (sel > 8u && a->entry_rows && p.wide && kGateRows * p.d * 2u <= 48u * 1024u) {
+      p.clear = a->groups ? 1u : 0u;
       spk_launch(rt, k_router_gate_rows, dim3((E + 2u * kGateWarps - 1u) / (2u * kGateWarps), (sel + kGateRows - 1u) / kGateRows), kGateWarps * 32u,
                  kGateRows * p.d * 2u, p);
       SPK_TRY(spk_launched(rt, "K05 router_gate_rows"));
@@ -528,7 +532,7 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
     spk_launch(rt, k_router_select, 1, 256, smem, p, sel, a->groups ? 1u : 0u);
     return spk_launched(rt, "K05 router_select");
   }
-  if (a->groups) SPK_CUDA(rt, cudaMemsetAsync(p.g.tail, 0, (size_t)E * 4u, spk_stream(rt)));
+  if (a->groups && !p.clear) SPK_CUDA(rt, cudaMemsetAsync(p.g.tail, 0, (size_t)E * 4u, spk_stream(rt)));
   spk_launch(rt, k_router_select, (sel + 7u) / 8u, 256, smem, p, sel, 0u);
   SPK_TRY(spk_launched(rt, "K05 router_select"));
   if (a->groups) {

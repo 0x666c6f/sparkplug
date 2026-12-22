@@ -163,6 +163,56 @@ fn bf16_rows_have_their_bits_alone() {
     rows_have_their_bits_alone(TensorFormat::RawBf16, &[(512, 3072)], &[(SPK_EPI_F32, "f32"), (SPK_EPI_NONE, "bf16")]);
 }
 
+/// The sums over the column ranges pass from one launch to the next through one scratch buffer per
+/// lane. Calls that follow each other without a pause, each over other activations and another number
+/// of rows, must neither miss a sum nor see one of the call before.
+#[test]
+fn launches_in_a_row_keep_their_sums_apart() {
+    const CALLS: usize = 40;
+    let mut b = CudaBackend::new().unwrap();
+    let shapes = [
+        (TensorFormat::Int4G32T16, 3072, 1536, SPK_EPI_NONE),
+        (TensorFormat::Int4G32T16, 4096, 3072, SPK_EPI_NONE),
+        (TensorFormat::Mxfp8T16, 3072, 768, SPK_EPI_NONE),
+        (TensorFormat::Mxfp8T16, 768, 3072, SPK_EPI_WHT64_HALF),
+    ];
+    for (format, n, k, epilogue) in shapes {
+        let w = weight(&mut b, format, n, k);
+        let sets: Vec<Vec<u8>> = (0..5).map(|i| activations(k, n + 37 * i)).collect();
+        let alone: Vec<Vec<Vec<u8>>> = sets.iter().map(|x| (0..MAX_ROWS).map(|m| linear(&mut b, &w, x, m, 1, epilogue)).collect()).collect();
+        let calls: Vec<(usize, SpkLinearArgs)> = (0..CALLS)
+            .map(|i| {
+                let a = SpkLinearArgs {
+                    w,
+                    x: put(&mut b, &sets[i % sets.len()], MemClass::Scratch),
+                    y: put(&mut b, &vec![0u8; MAX_ROWS * n * 2], MemClass::Scratch),
+                    ctl: put(&mut b, &SpkStepCtl::default().to_bytes(), MemClass::Control),
+                    epilogue,
+                    rows: [16, 9, 24, 12, 21, 5, 8][i % 7],
+                    row_sel: SPK_ROWS_ALL,
+                    wht_sign_mask: 0x9E37_79B9_7F4A_7C15,
+                    ..Default::default()
+                };
+                (i % sets.len(), a)
+            })
+            .collect();
+        for pass in 0..25 {
+            for (_, a) in &calls {
+                b.launch(&KernelCall::LinearDecode(a)).unwrap();
+            }
+            b.sync().unwrap();
+            for (i, (set, a)) in calls.iter().enumerate() {
+                let got = read(&mut b, a.y, a.rows as usize * n * 2);
+                for (r, row) in got.chunks_exact(n * 2).enumerate() {
+                    let d = differing(row, &alone[*set][r], 2, epilogue == SPK_EPI_WHT64_HALF);
+                    assert_eq!(d, 0, "[{n}x{k}] pass {pass}, call {i} of {} rows: row {r} differs from the row alone in {d} of {n} values", a.rows);
+                }
+                b.write(a.y, &vec![0u8; MAX_ROWS * n * 2]).unwrap();
+            }
+        }
+    }
+}
+
 /// Timing aid, not a check: the INT4 layers of a GDP block and the drafter's widest over the rows of
 /// a step program, copies of a matrix in turn so that none is still in a cache. `SPK_TIME_ROWS`
 /// narrows the row counts.

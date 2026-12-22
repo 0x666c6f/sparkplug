@@ -334,7 +334,15 @@ SpkStatus launch_step(SpkRt* rt, const GdpStepP& p, uint32_t entries, uint32_t t
     SPK_CUDA(rt, cudaFuncSetAttribute(k_gdp_step<TPR, R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemLimit));
     allowed = true;
   }
-  spk_launch(rt, k_gdp_step<TPR, R>, dim3(p.heads, entries), threads, p.at.bytes, p);
+  const dim3 grid(p.heads, entries);
+  /* Behind an in-projection that left SMs to the side (SpkRt::room) not a dependent launch: placed early, these
+   * blocks, which fill an SM, took them, and the router waited for the in-projection after all. */
+  if (rt->room == 2 && !rt->lane) {
+    rt->room = 0;
+    spk_launch_alone(rt, k_gdp_step<TPR, R>, grid, threads, p.at.bytes, p);
+  } else {
+    spk_launch(rt, k_gdp_step<TPR, R>, grid, threads, p.at.bytes, p);
+  }
   return spk_launched(rt, "K09 gdp step");
 }
 

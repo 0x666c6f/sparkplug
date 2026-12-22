@@ -282,6 +282,7 @@ SpkLinearArgs linear_rows(const SpkLinearArgs& a, uint32_t r, uint32_t m) {
 /* Whether the batch kernels take the call: tiles, more rows than the kernels of k03_linear.cu
  * serve in one launch over this matrix, and no more than SPK_STEP_ROWS. */
 bool spk_linear_batch_takes(const SpkLinearArgs* a);
-SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a);
+/* `first`: the call is the stream's first matrix behind a fork and leaves SMs to the side. */
+SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a, bool first);
 
 #endif /* SPARKPLUG_K03_LINEAR_CUH */

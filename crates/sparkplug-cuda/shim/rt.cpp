@@ -356,7 +356,7 @@ extern "C" SpkStatus spk_rt_graph_begin(SpkRt* rt) {
   if (!rt) return SPK_E_INVALID;
   if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "a capture is already open");
   rt->lane = 0;
-  rt->forked = 0;
+  rt->forked = rt->room = 0;
   cudaError_t e = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeThreadLocal);
   if (e != cudaSuccess) {
     cudaGetLastError();
@@ -376,7 +376,7 @@ extern "C" SpkStatus spk_rt_fork(SpkRt* rt) {
   cudaEvent_t ev = rt->ev[rt->ev_next++ % SPK_LANE_EVENTS];
   SPK_CUDA(rt, cudaEventRecord(ev, rt->stream));
   SPK_CUDA(rt, cudaStreamWaitEvent(rt->side, ev, 0));
-  rt->forked = 1;
+  rt->forked = rt->room = 1;
   return SPK_OK;
 }
 
@@ -392,7 +392,7 @@ extern "C" SpkStatus spk_rt_join(SpkRt* rt) {
   SPK_CUDA(rt, cudaEventRecord(ev, rt->side));
   SPK_CUDA(rt, cudaStreamWaitEvent(rt->stream, ev, 0));
   rt->lane = 0;
-  rt->forked = 0;
+  rt->forked = rt->room = 0;
   return SPK_OK;
 }
 
