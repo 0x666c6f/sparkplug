@@ -855,7 +855,8 @@ impl SsdPrefixCache {
         // The keys are made a few links ahead of the probes. In a large index every probe waits for
         // memory, and probes that do not depend on each other wait at the same time. The first
         // batch is one link: that is all a miss costs.
-        let mut keys = [key; 16];
+        const BATCH: usize = 16;
+        let mut keys = [key; BATCH];
         let mut ahead = 1;
         let mut strips = tokens[..limit.min(tokens.len() as u64) as usize].chunks_exact(stride as usize);
         'walk: loop {
@@ -868,9 +869,15 @@ impl SsdPrefixCache {
             if n == 0 {
                 break;
             }
-            for k in &keys[..n] {
+            // At first only where the nodes are: the shorter the loop, the more of its probes are
+            // under way at once. It counts when the GPU keeps the memory busy.
+            let mut nodes = [None; BATCH];
+            for (node, k) in nodes.iter_mut().zip(&keys[..n]) {
+                *node = st.index.usable(k);
+            }
+            for (k, node) in keys[..n].iter().zip(nodes) {
                 position += stride;
-                let Some(node) = st.index.usable(k).filter(|n| n.position == position) else { break 'walk };
+                let Some(node) = node.filter(|n| n.position == position) else { break 'walk };
                 let record = |kind, rec: Rec| {
                     let file = st.segments.get(&rec.loc.segment)?.file.clone();
                     Some(Planned { kind, key: *k, parent: node.parent, position, rec, file })
@@ -885,7 +892,7 @@ impl SsdPrefixCache {
                     }
                 }
             }
-            ahead = (2 * ahead).min(keys.len());
+            ahead = (2 * ahead).min(BATCH);
         }
         let (strips, checkpoint) = best?;
         let (position, key) = (checkpoint.position, checkpoint.key);
