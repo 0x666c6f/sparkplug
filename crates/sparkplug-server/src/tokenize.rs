@@ -4,10 +4,10 @@
 //! A conversation is laid out as `/v1/chat/completions` lays it out, by the same code: the body of a chat
 //! request, sent here as it is, says how long its prompt will be. Neither endpoint asks the engine for
 //! anything; they answer while it is busy, and count as no request.
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use sparkplug_core::ids::TokenId;
 
-use crate::chat::{json_response, read, Received};
+use crate::chat::{json_response, read, unless_left, Received};
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::prompt::{text_of, token_text};
@@ -18,8 +18,8 @@ use crate::AppState;
 /// What `/tokenize` has of its own. A chat request may bring all it has.
 const TOKENIZE_FIELDS: &[&str] = &["prompt", "add_special_tokens", "return_token_strs", "add_generation_prompt"];
 
-async fn answer(Received { s, body, .. }: Received, ask: fn(&AppState, &[u8]) -> Result<Json, ApiError>) -> Response {
-    read(&s, body, ask).await.map_or_else(IntoResponse::into_response, |body| json_response(&body))
+async fn answer(Received { s, conn, body }: Received, ask: fn(&AppState, &[u8]) -> Result<Json, ApiError>) -> Response {
+    unless_left(conn.as_ref(), async { Ok(json_response(&read(&s, body, || Ok(()), ask).await?)) }).await
 }
 
 pub(crate) async fn tokenize(received: Received) -> Response {

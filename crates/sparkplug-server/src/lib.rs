@@ -329,6 +329,16 @@ impl AppState {
         &self.0.places
     }
 
+    /// Whether the engine would refuse a request now, and the server with it.
+    pub(crate) fn is_full(&self) -> bool {
+        let engine = &self.0.engine;
+        let places = engine.config().max_concurrency as usize + engine.config().queue_capacity;
+        self.0.places.none_left(|| {
+            let st = engine.stats();
+            (st.active + st.queued) as usize >= places
+        })
+    }
+
     /// Gives up a generation that is not over.
     pub(crate) fn give_up(&self, generation: Generation) {
         if self.0.source.ends_what_is_cancelled() {

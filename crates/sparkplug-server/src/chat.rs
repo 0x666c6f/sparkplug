@@ -5,6 +5,7 @@
 //! - [`Run`]: one HTTP request — its choices, their generations in the engine, the accounting;
 //! - [`Shape`]: how an endpoint writes the answer, as one JSON body or as a stream of SSE events;
 //! - [`answer`]: from the body of a request to its response.
+use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -897,10 +898,12 @@ impl Drop for Run {
 // From a request to its response.
 // ---------------------------------------------------------------------------------------------
 
-/// Whether the server takes a request now. One that it does not take is counted like one the engine
-/// refuses.
-fn accepting(s: &AppState, name: &str) -> Result<(), ApiError> {
+/// Whether the server takes a request now, as far as it can tell before it has read it. That the queue is
+/// full it says only of a `large` one: any other is as soon read. One that it does not take is counted
+/// like one the engine refuses.
+fn accepting(s: &AppState, name: &str, large: bool) -> Result<(), ApiError> {
     let error = match s.engine().health() {
+        Health::Ready | Health::Busy if large && s.is_full() => ApiError::queue_full(),
         Health::Ready | Health::Busy => return Ok(()),
         Health::Starting => ApiError::not_ready(),
         Health::Draining | Health::Stopped => ApiError::shutting_down(),
@@ -939,13 +942,20 @@ impl FromRequest<AppState> for Received {
 /// can take up to a second, during which that worker would serve no stream and no health check.
 const READ_IN_PLACE: usize = 16 << 10;
 
-/// Reads a request's body, away from the runtime's workers if it is large.
-pub(crate) async fn read<T: Send + 'static>(s: &AppState, body: Bytes, ask: fn(&AppState, &[u8]) -> Result<T, ApiError>) -> Result<T, ApiError> {
+/// Reads a request's body, away from the runtime's workers if it is large, and then only if it is
+/// `still_wanted` when its turn has come.
+pub(crate) async fn read<T: Send + 'static>(
+    s: &AppState,
+    body: Bytes,
+    still_wanted: impl FnOnce() -> Result<(), ApiError>,
+    ask: fn(&AppState, &[u8]) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
     if body.len() <= READ_IN_PLACE {
         return ask(s, &body);
     }
     // The permit goes along: whoever reads needs it until the end, also when nobody waits any more.
     let permit = s.large_bodies().clone().acquire_owned().await.expect("never closed");
+    still_wanted()?;
     let s = s.clone();
     let read = tokio::task::spawn_blocking(move || {
         let asked = ask(&s, &body);
@@ -1021,42 +1031,45 @@ async fn left(conn: Option<&Conn>) {
     }
 }
 
+/// Answers a request, unless its client leaves before that. hyper drops the handler of one that has left,
+/// where it notices; here the others are (see [`crate::conn`]).
+pub(crate) async fn unless_left(conn: Option<&Conn>, answer: impl Future<Output = Result<Response, ApiError>>) -> Response {
+    tokio::select! {
+        biased;
+        answer = answer => answer.unwrap_or_else(IntoResponse::into_response),
+        // The status nginx logs for this; nobody is there to read it.
+        _ = left(conn) => StatusCode::from_u16(499).expect("a valid status").into_response(),
+    }
+}
+
 /// Answers a request. `ask` reads its body: validates it, lays the prompts out and tokenises them.
 pub(crate) async fn answer<S: Shape>(Received { s, conn, body }: Received, ask: fn(&AppState, &[u8]) -> Result<Asked<S>, ApiError>) -> Response {
-    let started = match accepting(&s, S::NAME) {
-        Ok(()) => match read(&s, body, ask).await {
-            Ok(asked) => start(&s, asked).await,
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(e),
+    let answer = async {
+        accepting(&s, S::NAME, false)?;
+        let asked = read(&s, body, || accepting(&s, S::NAME, true), ask).await?;
+        let (run, shape) = start(&s, asked).await?;
+        if run.stream {
+            Ok(streaming(run, shape, conn.clone()))
+        } else {
+            blocking(run, shape).await
+        }
     };
-    match started {
-        Ok((run, shape)) if run.stream => streaming(run, shape, conn),
-        Ok((run, shape)) => blocking(run, shape, conn).await,
-        Err(e) => e.into_response(),
-    }
+    unless_left(conn.as_ref(), answer).await
 }
 
 pub(crate) fn json_response(body: &Json) -> Response {
     ([(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body.compact()).into_response()
 }
 
-/// `stream: false`: one JSON body when the last choice is complete. If the client disconnects, hyper
-/// drops this future, and the run with it, or this notices by itself (see [`crate::conn`]).
-async fn blocking<S: Shape>(mut run: Run, mut shape: S, conn: Option<Conn>) -> Response {
-    let mut left = pin!(left(conn.as_ref()));
+/// `stream: false`: one JSON body when the last choice is complete. If the client disconnects, this future
+/// is dropped, and the run with it.
+async fn blocking<S: Shape>(mut run: Run, mut shape: S) -> Result<Response, ApiError> {
     let mut pieces = vec![];
     loop {
-        let (i, event) = tokio::select! {
-            next = run.next_event() => next,
-            // The status nginx logs for this; nobody is there to read it.
-            _ = &mut left => return StatusCode::from_u16(499).expect("a valid status").into_response(),
-        };
+        let (i, event) = run.next_event().await;
         pieces.clear();
-        match run.on_event(i, event, &mut pieces) {
-            Ok(Step::Ended { last: true }) => return json_response(&shape.body(&mut run)),
-            Ok(_) => {}
-            Err(e) => return e.into_response(),
+        if let Step::Ended { last: true } = run.on_event(i, event, &mut pieces)? {
+            return Ok(json_response(&shape.body(&mut run)));
         }
     }
 }

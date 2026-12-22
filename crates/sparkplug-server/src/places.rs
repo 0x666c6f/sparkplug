@@ -69,6 +69,20 @@ impl Places {
         }
     }
 
+    /// Whether nobody would be admitted now: the engine is `full()`, and there is no place to wait for.
+    pub fn none_left(&self, full: impl Fn() -> bool) -> bool {
+        loop {
+            let returned = self.returned.load(SeqCst);
+            if !full() || !self.given_up.lock().unwrap().is_empty() {
+                return false;
+            }
+            // Otherwise one may have come back between the two looks.
+            if self.returned.load(SeqCst) == returned {
+                return true;
+            }
+        }
+    }
+
     /// A place on its way back that nobody waits for yet.
     fn claim(&self) -> Option<Claim<'_>> {
         let generation = self.given_up.lock().unwrap().pop_front()?;
@@ -184,6 +198,22 @@ mod tests {
         });
         admitted.await.unwrap();
         assert_eq!(asked, 2);
+        // The same for whoever only looks.
+        let (generation, feed) = scripted_generation(3, 4);
+        places.give_up(generation);
+        assert!(!places.none_left(|| true), "it is on its way back");
+        feed.events.try_send(last()).unwrap();
+        let looked = std::cell::Cell::new(0);
+        let full = || {
+            looked.set(looked.get() + 1);
+            let (over, _) = scripted_generation(4, 4);
+            if looked.get() == 1 {
+                places.give_up(over);
+            }
+            looked.get() == 1
+        };
+        assert!(!places.none_left(full) && looked.get() == 2, "it has come back since");
+        assert!(places.none_left(|| true) && !places.none_left(|| false));
         // With nothing on its way back, no is no.
         assert!(matches!(places.admit(|| Err(Rejected::QueueFull)).await, Err(Rejected::QueueFull)));
         assert!(matches!(places.admit(|| Err(Rejected::NotAccepting)).await, Err(Rejected::NotAccepting)));
