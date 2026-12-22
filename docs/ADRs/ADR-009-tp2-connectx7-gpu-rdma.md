@@ -3,8 +3,9 @@
 **Status:** proposed (2026-12-21); revised 2026-12-22 with what `crates/sparkplug-tp` found on a CPU, change
 by change in [V2_TP2_NOTES.md](../V2_TP2_NOTES.md) §6. The decision is the same. Version 2,
 [ROADMAP.md](../ROADMAP.md) §11 track 1. No version 1 interface changes, and no work on it in the engine
-starts before G-D1 passes (grill question 8 says why); on `main` it has, with 112.8 tok/s against 110
-`[MEASURED: docs/M2_NOTES.md §1 on main, 617613d]`. Tags as in [SPEC.md](../SPEC.md), plus
+starts before G-D1 passes (grill question 8 says why). On `main` it has, with 112.8 tok/s against 110 at a host
+load of 4–6. On a fully busy host (load 20–22) the same code made 105.6, below the gate
+`[MEASURED: docs/M2_NOTES.md §1 on main, 419038a]`. Tags as in [SPEC.md](../SPEC.md), plus
 `[PUBLISHED: source]`: read from a public document, not checked on Spark A, and `[MEASURED-CPU: test]`: a test
 of `crates/sparkplug-tp`, which shows bits, bytes and counts, and never a time of the link.
 
