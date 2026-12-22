@@ -56,7 +56,7 @@ fn vocabulary(rng: &mut Rng, schema: &Schema) -> Vec<Vec<u8>> {
     }
     for _ in 0..60 {
         let mut text = vec![];
-        write_string(rng, rng.clone().pick(&WORDS), &mut text);
+        write_string(rng, rng.clone().pick::<&str>(&WORDS), &mut text);
         rng.next();
         let from = rng.below(text.len());
         vocab.push([&text[from..], rng.pick(&AFTER_QUOTE).as_bytes()].concat());

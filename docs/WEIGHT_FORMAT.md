@@ -732,7 +732,8 @@ UTF-8 JSON, at most 512 KiB, with at least:
 }
 ```
 
-`quantization` is empty for the recipe `fp8`, which quantizes nothing.
+`git_sha` is the commit of the `sparkplug` that wrote the artifact, as its `--version` names it. `quantization` is
+empty for the recipe `fp8`, which quantizes nothing.
 
 Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 
@@ -1296,8 +1297,10 @@ verified while the GPU of Spark A is in use.
 
 ### 8.3 Determinism
 
-Given the same inputs, converter version and `--reproducible`, the output is byte-identical: workers
-write to fixed offsets, padding is zero, `uuid` derives from `payload_blake3`, `created_unix_s` is 0.
+Given the same inputs, the same build of the converter and `--reproducible`, the output is byte-identical:
+workers write to fixed offsets, padding is zero, `uuid` derives from `payload_blake3`, `created_unix_s` is 0.
+Two commits that convert alike write the same payload, and so the same `payload_blake3` and `uuid`. Their index
+regions differ, because `META_PROVENANCE` names the commit (§5.4).
 
 ### 8.4 Exact byte budget `[TOOL]`
 

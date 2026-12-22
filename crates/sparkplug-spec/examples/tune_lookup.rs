@@ -218,7 +218,13 @@ impl Bench<'_> {
 
     /// Tokens per second at both bounds, and occurrences examined per search.
     fn hybrid(&self, cfg: HybridConfig, afresh: bool) -> ([f64; 2], f64) {
-        let r = each(self.all, self.threads, Scenario::tokens, |s| ROOMS.map(|max_drafts| hybrid(s, HybridConfig { max_drafts, ..cfg }, afresh)));
+        let rooms = ROOMS.map(|max_drafts| {
+            // Not `HybridConfig { max_drafts, ..cfg }`: rustc 1.85 crashes on that in a closure.
+            let mut cfg = cfg;
+            cfg.max_drafts = max_drafts;
+            cfg
+        });
+        let r = each(self.all, self.threads, Scenario::tokens, |s| rooms.map(|cfg| hybrid(s, cfg, afresh)));
         ([0, 1].map(|k| geomean(r.iter().map(|r| r[k].0.tok_s()))), r.iter().map(|r| r[1].1).sum::<f64>() / r.len() as f64)
     }
 }

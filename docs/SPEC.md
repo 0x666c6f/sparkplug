@@ -490,8 +490,9 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 17. A decode step is one CUDA Graph for requests the in-graph sampler supports; requests needing
     logprobs, bias or penalties run as two graphs with the host sampler in between
     ([ADR-005](ADRs/ADR-005-two-milestone-m1-m2-mtp-cuda-graph.md)).
-18. MTP uses K ∈ {0, 1, 2}, default 2, greedy drafts over the shortlist, and verification by equality
-    with the token sampled from the trunk's distribution. Speculation never changes the output distribution.
+18. MTP uses K ∈ {0, 1, 2}, default 2 (`--mtp-k` goes up to 7 by now), greedy drafts over the shortlist, and
+    verification by equality with the token sampled from the trunk's distribution. Speculation never changes the
+    output distribution.
 19. Random numbers are counter-based and keyed by seed and position.
 20. The Q2 screen is used only under the baseline's eligibility rule; margin 10.0, cap 512; overflow
     falls back to the full head for that step.
@@ -526,8 +527,9 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 
 **Surface**
 
-28. HTTP: chat completions (streaming and not), models, health, metrics. Nothing else. Every accepted
-    socket gets `TCP_NODELAY` (default on), so SSE token events are not held back by Nagle's algorithm.
+28. HTTP: chat completions (streaming and not), models, health, metrics. Nothing else in version 1; what came
+    later is in [API_AND_CLI.md](API_AND_CLI.md) §6. Every accepted socket gets `TCP_NODELAY` (default on), so SSE
+    token events are not held back by Nagle's algorithm.
 29. Prompt rendering reproduces `mistral_common` v15 exactly; a golden corpus is the arbiter.
 30. Reasoning and tool calls are parsed from token ids by a five-state machine.
 31. Forced tool choice is implemented by prompt prefix. `response_format` and the arguments of strict tools are
@@ -689,7 +691,6 @@ G-Q1 and G-Q2 still pass with it.
 | Encrypted, compressed, streamed or partially downloaded artifacts | |
 | Decode throughput gates at contexts beyond the bench prompt | reported (§4.6) |
 | In-process recovery from device faults | the process exits |
-| Publishing: `git push`, GitHub, releases | this specification was written locally only |
 
 ---
 

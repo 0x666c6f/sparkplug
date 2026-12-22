@@ -32,7 +32,7 @@ pub const LONG_VERSION: &str = concat!(
 );
 
 #[derive(Debug, Parser)]
-#[command(name = "sparkplug", version, long_version = LONG_VERSION, about = "Single-request inference for NemoChonk-Nano on GB10")]
+#[command(name = "sparkplug", version, long_version = LONG_VERSION, about = "LLM inference engine for the NVIDIA DGX Spark (GB10)")]
 pub struct Cli {
     /// TOML file with the flags that are not typed: `max_context = 65536` under `[serve]` is `serve
     /// --max-context 65536`. A flag wins over its variable, a variable over the file.
@@ -169,6 +169,35 @@ mod tests {
             let want = format!("SPARKPLUG_{}", long.replace('-', "_").to_uppercase());
             assert_eq!(flag.get_env().and_then(|e| e.to_str()), Some(want.as_str()), "--{long}");
         }
+    }
+
+    /// A flag that another command shares with `serve` has its variable (API_AND_CLI.md §1.1). These differ: three
+    /// have only the name in common with one of `serve`, `bench` wants its artifact typed, and `--k` is its own.
+    #[test]
+    fn the_flags_of_the_other_commands_have_the_variables_of_serve() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let variables = |command: &str| {
+            let args = cli.find_subcommand(command).unwrap().get_arguments();
+            args.map(|a| (a.get_long().unwrap_or(a.get_id().as_str()), a.get_env().and_then(|e| e.to_str()))).collect::<Vec<_>>()
+        };
+        let serve = variables("serve");
+        let mut differ = Vec::new();
+        for command in ["run", "bench", "convert", "doctor"] {
+            for (flag, variable) in variables(command) {
+                if variable != serve.iter().find(|(name, _)| *name == flag).and_then(|(_, variable)| *variable) {
+                    differ.push((command, flag, variable));
+                }
+            }
+        }
+        let want = [
+            ("bench", "artifact", None),
+            ("bench", "k", Some("SPARKPLUG_BENCH_K")),
+            ("bench", "max-concurrency", None),
+            ("bench", "checkpoint-budget", None),
+            ("convert", "drafter", None),
+        ];
+        assert_eq!(differ, want);
     }
 
     fn engine_args(argv: &[&str]) -> EngineArgs {

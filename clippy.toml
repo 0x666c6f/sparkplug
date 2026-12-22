@@ -1,0 +1,2 @@
+# `rust-version` of Cargo.toml holds for the tests too.
+check-incompatible-msrv-in-tests = true

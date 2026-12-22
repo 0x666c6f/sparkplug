@@ -47,8 +47,11 @@ pub(crate) async fn authenticate(State(App(d)): State<App>, req: Request, next: 
     }
 }
 
+/// The token of `Authorization: Bearer TOKEN`. The name of the scheme may be written in any case
+/// (RFC 9110 §11.1); the token is taken as it stands.
 fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+    let (scheme, token) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("Bearer").then_some(token)
 }
 
 /// Takes the same time wherever the two differ.

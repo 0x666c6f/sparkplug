@@ -423,7 +423,7 @@ pub const NUMBERS: [&str; 24] =
     ["0", "1", "2", "3", "5", "7", "9", "10", "12", "20", "99", "100", "101", "-1", "-2", "-10", "0.5", "0.25", "-0.5", "1.5", "2.75", "9.99", "1000", "-99.5"];
 
 fn number(rng: &mut Rng) -> Schema {
-    serde_json::from_str(rng.pick(&NUMBERS)).unwrap()
+    serde_json::from_str(rng.pick::<&str>(&NUMBERS)).unwrap()
 }
 
 fn scalar(rng: &mut Rng) -> Schema {
@@ -480,7 +480,7 @@ pub fn schema(rng: &mut Rng, depth: usize, definitions: usize) -> Schema {
             }
             let mut required: Vec<&str> = names.into_iter().filter(|_| rng.one_in(2)).collect();
             if rng.one_in(6) {
-                required.push(rng.pick(&WORDS));
+                required.push(rng.pick::<&str>(&WORDS));
             }
             required.sort_unstable();
             required.dedup();

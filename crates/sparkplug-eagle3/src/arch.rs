@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+//
+// Derived in part from spark.cu (https://github.com/andginja/spark.cu): the 3-tap drafter.
+// Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE.
+
 //! What the 3-tap EAGLE-3 drafter is (ADR-013 §2): three trunk activations, one fusion matrix, and
 //! the MTP block sparkplug already runs.
 //!
