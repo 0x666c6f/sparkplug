@@ -887,6 +887,8 @@ dependencies = [
  "libc",
  "rayon",
  "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
  "tempfile",
  "tracing",
 ]
