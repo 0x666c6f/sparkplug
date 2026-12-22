@@ -135,6 +135,7 @@ systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=in
 | `huge_pages` | the THP mode (§7) |
 | `memlock` | the locked-memory limit against what `--mlock` has to lock (§7) |
 | `memory` | the available memory against the weights, the slots, the prefix cache and the scratch space |
+| `trace_out` | with `--trace-out` only: that file can be written |
 | `port` | the address is free |
 
 Every finding comes with one line of advice. The exit code is the one `serve` would end with (§6), or 0
