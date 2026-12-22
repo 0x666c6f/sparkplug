@@ -3,9 +3,9 @@
 //! NemoChonk-Nano and the tiny fixture are one hybrid program ([`HybridArch`]) over different
 //! dimensions; the block structure comes from the artifact's parameters. Dense GQA models (the
 //! Llama-3 / Mistral-dense family, and Muse-Glimmer's text model) and the tiny dense fixtures are
-//! one dense program ([`DenseArch`], ADR-011's `dense` runtime profile). [`model_from_store`] picks the program an
-//! artifact's architecture id names. [`qwen4`] is a model without a program yet: a CPU reference,
-//! over the weights of an artifact or of a checkpoint.
+//! one dense program ([`DenseArch`], ADR-011's `dense` runtime profile). Qwen4 MoE has a program of
+//! its own ([`Qwen4Arch`]), next to the reference model it is held to ([`qwen4`]).
+//! [`model_from_store`] picks the program an artifact's architecture id names.
 pub mod dense;
 pub mod hybrid;
 pub mod qwen4;
@@ -20,10 +20,11 @@ use sparkplug_core::weights::WeightStore;
 
 pub use dense::{BoundDense, DenseArch, DenseDims, MuseBlock, WindowBuffers};
 pub use hybrid::{arch_from_store, arch_with_window, BlockPlan, FfnKind, HybridArch, HybridDims, MixerKind, Routing};
+pub use qwen4::Qwen4Arch;
 pub use rope::{RopeParams, RopeScaling};
 
 /// The architecture an artifact declares: the hybrid program (with the routing the engine
-/// configures) or the dense one.
+/// configures), the dense one, or Qwen4 MoE's.
 pub fn model_from_store(store: &dyn WeightStore, router: &RouterConfig) -> Result<Arc<dyn ModelArch>, ArchError> {
     model_with_window(store, router, WindowLimits::V1)
 }
@@ -36,8 +37,11 @@ pub fn model_with_window(store: &dyn WeightStore, router: &RouterConfig, window:
         return Ok(dense::dense_from_store(store)?);
     }
     if store.arch_id().is_qwen4() {
-        let why = "the engine has no program for Qwen4 MoE yet; `sparkplug_models::qwen4` is its CPU reference";
-        return Err(ArchError::Unsupported(format!("{}: {why}", store.arch_id().name())));
+        if router.is_lossy() {
+            let why = "its program runs all routes; router pruning (min_k, cum_mass) is the hybrid's";
+            return Err(ArchError::Unsupported(format!("{}: {why}", store.arch_id().name())));
+        }
+        return Ok(Arc::new(Qwen4Arch::from_store(store)?));
     }
     Ok(arch_with_window(store, router, window)?)
 }

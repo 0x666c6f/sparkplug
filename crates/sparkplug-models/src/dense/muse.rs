@@ -2,29 +2,38 @@
 //!
 //! ```text
 //! xn = rms_norm(x) · attn_norm[0]                      K02 (stream 0)
-//! qkv = W_qkv · xn;  g = W_gate · xn                   K03 / K04, two row ranges of one tensor
-//! q, k = rms_norm per head; q ·= q_scale               host (K15 owed)
+//! qkv = W_qkv · xn                                     K03 / K04
+//! q, k = rms_norm per head; q ·= q_scale               K15 qk_norm
 //! rotate q and k, or not (NoPE); K, V → arena          K15, by the table or by the table of zeros
-//! a = attention over all positions, or the last W      K16, or host (K16 owed)
-//! a = a ⊙ σ(g)                                         host (K03 owed)
+//! a = attention over all positions, or the last W      K16, or K16 attend_window
+//! a = a ⊙ σ(W_gate · xn)                               K03 linear_gate, more rows of qkv's tensor
 //! u = W_o · a                                          K03 / K04
 //! u = rms_norm(u, ε_post) · attn_norm[1]               K02 (plain)
 //! x = x + u;  xn = rms_norm(x) · ffn_norm[0]           K02 (write and read stream 0)
 //! …the SwiGLU MLP, its norm ffn_norm[1], and the write the same way
+//! logits = softcap(head · rms_norm(x))                 K13, K13 softcap
 //! ```
+//!
+//! The four operations with a name are `sparkplug_core::backend_v3`'s: kernels that exist, with an
+//! argument they do not have in the C ABI. Only the reference backend has them, and the program asks
+//! before its first launch.
 //!
 //! The norm after a sublayer stands between the projection and the residual, so the residual
 //! epilogue of K03 does not apply. The residual rows are stream 0 of K02's wide residual, which
 //! writes an update and reads the next sublayer's input in one launch; the other two streams take
 //! no part, and are zero from the first write on.
-//!
-//! But for the four host operations ([`super::host`]) these are kernels that exist.
 use serde_json::Value;
 use sparkplug_core::arch::HeadMode;
 use sparkplug_core::backend::*;
+use sparkplug_core::backend_v3::*;
 use sparkplug_core::error::ArchError;
 
-use super::{bf16_rows, host, BoundDense, DenseDims, Epi, Pass};
+use super::{bf16_rows, BoundDense, DenseDims, Epi, Pass};
+
+/// What the block launches beyond K01 to K16.
+const OPS: [V3Op; 4] = [V3Op::QkNorm, V3Op::AttendWindow, V3Op::LinearGate, V3Op::Softcap];
+/// Its rows, between launches and in the arena.
+const ELEM: u32 = Elem::Bf16 as u32;
 
 /// What the block has beyond [`DenseDims`]: the canonical parameters' `block` object
 /// (WEIGHT_FORMAT.md §5.1).
@@ -112,30 +121,71 @@ impl BoundDense {
         Ok(())
     }
 
+    /// Each q and k head over its RMS, and the q heads times `q_scale`, in place. The rotation is the
+    /// next launch's: K15 knows where the rows of a draft tree stand.
+    fn qk_norm(&self, sink: &mut dyn Backend, rows: u32, q_scale: f32) -> Result<(), ArchError> {
+        let d = &self.dims;
+        let a = SpkQkvArgs {
+            at: SpkRowsAt { rows, ..Default::default() },
+            qkv: self.bufs.qkv,
+            eps: d.eps,
+            q_scale,
+            ops: SPK_V3_QKV_NORM,
+            stride: d.qkv_rows(),
+            q_heads: d.q_heads,
+            kv_heads: d.kv_heads,
+            head_dim: d.head_dim,
+            elem: ELEM,
+            ..Default::default()
+        };
+        Ok(sink.launch_v3(&V3Call::Qkv(&a))?)
+    }
+
+    /// K16 of `layer` over the last `window` positions of each row's context.
+    fn attend_window(&self, sink: &mut dyn Backend, pass: Pass, layer: u32, window: u32) -> Result<(), ArchError> {
+        let k16 = self.attend_args(pass, layer);
+        let SpkGqaAttendArgs { ctl, slot, start_position, rows, from_ctl, .. } = k16;
+        let a = SpkAttendV3Args {
+            at: SpkRowsAt { ctl, slot, start_position, rows, from_ctl, ..Default::default() },
+            q: k16.qkv,
+            out: k16.out,
+            tree: k16.tree,
+            stride: self.dims.qkv_rows(),
+            window,
+            layer,
+            layers: k16.layers,
+            q_heads: k16.q_heads,
+            kv_heads: k16.kv_heads,
+            head_dim: k16.head_dim,
+            elem: ELEM,
+            ..Default::default()
+        };
+        Ok(sink.launch_v3(&V3Call::Attend(&a))?)
+    }
+
     /// The blocks over `pass.rows()` rows, leaving the residual rows in stream 0.
     pub(super) fn muse_trunk(&self, m: &MuseBlock, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        sink.require_v3(&OPS)?;
         let (b, d, rows) = (&self.bufs, &self.dims, pass.rows());
-        host::admit(sink, b.x)?;
         self.embed(sink, pass, b.streams, 0)?;
         // The output of the sublayer before: added by the launch that reads the next one's input.
         let mut update = None;
         for (l, w) in self.layers.iter().enumerate() {
             self.stream(sink, rows, update, Some((w.attn_norm, b.xn)))?;
             self.linear(sink, pass, w.qkv, b.xn, b.qkv, Epi::None)?;
+            self.qk_norm(sink, rows, m.q_scale)?;
             let mut kv = self.kv_args(pass, l as u32);
-            host::qk_norm(sink, &kv, d.eps, m.q_scale)?;
             if !m.rotary[l] {
                 kv.inv_freq += (d.head_dim / 2 * 4) as u64;
             }
             sink.launch_dense(&DenseCall::GqaKv(&kv))?;
-            let attend = self.attend_args(pass, l as u32);
             match m.windows[l] {
-                Some(window) => host::attend_window(sink, &attend, window)?,
-                None => sink.launch_dense(&DenseCall::GqaAttend(&attend))?,
+                Some(window) => self.attend_window(sink, pass, l as u32, window)?,
+                None => sink.launch_dense(&DenseCall::GqaAttend(&self.attend_args(pass, l as u32)))?,
             }
             let gate = w.attn_gate.ok_or_else(|| ArchError::BadShape("bound without the attention gate".into()))?;
-            self.linear(sink, pass, gate, b.xn, b.attn_gate, Epi::F32)?;
-            host::sigmoid_gate(sink, b.attn, b.attn_gate, rows, d.q_heads * d.head_dim)?;
+            let gate = SpkLinearV3Args { w: gate, x: b.xn, y: b.attn, add: b.attn, epilogue: SPK_V3_EPI_GATE, rows, elem: ELEM, ..Default::default() };
+            sink.launch_v3(&V3Call::Linear(&gate))?;
             self.linear(sink, pass, w.o_proj, b.attn, b.x, Epi::None)?;
             self.post_norm(sink, rows, w.attn_norm, m.post_norm_eps)?;
             self.stream(sink, rows, Some(b.post), Some((w.ffn_norm, b.xn)))?;
@@ -154,7 +204,17 @@ impl BoundDense {
             // `enable_screen` said no; a screened step was never asked for.
             return Err(ArchError::Unsupported("the Q2 screen on logits with a softcap".into()));
         }
-        host::softcap(sink, self.bufs.logits, rows, self.dims.vocab, m.logit_multiplier, m.logit_softcap)
+        // Without a head: K13 has written the products, and has seen whether they are numbers.
+        let a = SpkHeadV3Args {
+            logits: self.bufs.logits,
+            multiplier: m.logit_multiplier,
+            cap: m.logit_softcap,
+            rows,
+            vocab: self.dims.vocab,
+            elem: ELEM,
+            ..Default::default()
+        };
+        Ok(sink.launch_v3(&V3Call::Head(&a))?)
     }
 }
 

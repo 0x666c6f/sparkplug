@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use sparkplug_core::weights::{TensorFormat, TensorRole};
-use sparkplug_core::ArchId;
+use sparkplug_core::{ArchId, RecipeId};
 
 use super::dense;
 use super::inventory::{Planned, SecKey, Src};
@@ -73,7 +73,7 @@ fn measured(t: &Planned, crc: u32, lossless: bool, max_abs_err: f32) -> Result<W
     Ok(Written { crc, lossless, max_abs_err })
 }
 
-fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
+pub(crate) fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
     let (k, g) = (head.k, head.k / 32);
     let mut m = Int4Matrix { n: ids.len(), k, codes: Vec::new(), zp: Vec::new(), scale: Vec::new(), clipped: Vec::new() };
     for &r in ids {
@@ -135,9 +135,7 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             if t.format == TensorFormat::Int4G32T16 {
                 return quantized(&stored.arrange(&stored.read(&weights, n)?, 0..n, k));
             }
-            let values = t.bytes as usize / 2;
-            let w = stored.arrange(&stored.read(&weights, values)?, 0..values, 1);
-            let (b, err) = raw::rounded_bf16(w.into_iter().map(f64::from));
+            let (b, err) = stored.raw(&weights, t.format, &t.shape)?;
             measured(t, put(file, path, t, &b)?, err == 0.0, err)
         }
         Src::RopeInvFreq => {
@@ -273,7 +271,11 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
     if plan.dims.qwen4.is_some() {
         notes.push("routed experts and n-gram table in the FP8 codes and with the scales of the source".into());
         notes.push("norm weights stored as 1 + w; the source has w, but for the norm of the recurrent mixer's output, which is as it was".into());
-        notes.push("the rows of a gated residual's outer matrix by element, then stream; its rank filled up with zeros to a multiple of 32".into());
+        notes.push("the rows of a gated residual's outer matrix by element, then stream".into());
+        notes.push(match plan.recipe {
+            RecipeId::FP8 => "every other matrix in the BF16 of the source: nothing was quantized".into(),
+            _ => "the rank of a gated residual filled up with zeros to a multiple of 32".to_string(),
+        });
         notes.push("q and k rows of each head, and the elements of their norms, permuted so that a whole head turns, a part of it by nothing".into());
     }
     notes.extend(plan.left_out.iter().map(|l| l.to_string()));
@@ -286,15 +288,20 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
             serde_json::json!({"name": t.name, "lossless_from_source": w.lossless, "max_abs_requant_error": err})
         })
         .collect();
+    // What the converter did to a weight, where the recipe has it do something.
+    let quantization = match plan.recipe {
+        RecipeId::FP8 => serde_json::json!({}),
+        _ => serde_json::json!({
+            "int4": {"group": 32, "asymmetric": true, "mse_clip": true, "shrinks": int4::SHRINKS},
+            "mxfp8": {"group": 32, "scale": "ue8m0"}
+        }),
+    };
     let v = serde_json::json!({
         "converter": {"name": "sparkplug", "version": env!("CARGO_PKG_VERSION"), "git_sha": option_env!("SPARKPLUG_GIT_SHA").unwrap_or("unknown")},
         "arch": plan.dims.arch.name(),
         "recipe": plan.recipe.name(),
         "sources": sources,
-        "quantization": {
-            "int4": {"group": 32, "asymmetric": true, "mse_clip": true, "shrinks": int4::SHRINKS},
-            "mxfp8": {"group": 32, "scale": "ue8m0"}
-        },
+        "quantization": quantization,
         "per_tensor": per_tensor,
         "weights_license": match plan.dims.arch {
             ArchId::NEMOCHONK_NANO => "Mistral 5 Ecosystem Open-Weight License",
@@ -310,7 +317,7 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
     Ok(b)
 }
 
-fn section_flags(key: SecKey) -> u32 {
+pub(crate) fn section_flags(key: SecKey) -> u32 {
     match key {
         SecKey::Trunk | SecKey::Head => SECTION_HOT,
         SecKey::Mtp => SECTION_HOT | SECTION_OPTIONAL,

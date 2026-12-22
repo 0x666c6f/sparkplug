@@ -5,7 +5,8 @@
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use sparkplug_core::layouts::ExpertGeom;
+use sparkplug_core::layouts::{int4_decode, mxfp4_expert_decode, mxfp8_decode, w25_expert_decode, ExpertGeom};
+use sparkplug_core::numerics::f16_to_f32;
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 use sparkplug_core::RecipeId;
 use sparkplug_format::convert::qwen4::Form;
@@ -16,10 +17,10 @@ use sparkplug_format::fixture::{self, dense, muse, qwen4};
 use sparkplug_format::formats::w25::W25File;
 use sparkplug_format::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN};
 use sparkplug_format::tables::SectionKind;
-use sparkplug_format::{convert, verify, ConvertOptions, FormatError, TokTab, VerifyReport, VerifySources};
+use sparkplug_format::{convert, verify, ConvertOptions, FormatError, MmapStore, ResidencyPolicy, TokTab, VerifyReport, VerifySources};
 
 /// The converted fixtures, by name: both recipes of the hybrid, the dense model, Muse-Glimmer's and
-/// Qwen4 MoE's.
+/// both of Qwen4 MoE's.
 fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
     let read = |p: &PathBuf| std::fs::read(p).unwrap();
     let sub = |name: &str| {
@@ -32,7 +33,8 @@ fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
         ("mxfp4", read(&fixture::build_artifact(&sub("mxfp4"), 7, RecipeId::MXFP4).unwrap().1.output)),
         ("dense", read(&dense::build_artifact(&sub("dense"), 7, dense::Variant::HF).unwrap().1.output)),
         ("muse", read(&muse::build_artifact(&sub("muse"), 7, muse::Variant::default()).unwrap().1.output)),
-        ("qwen4", read(&qwen4::build_artifact(&sub("qwen4"), 7).unwrap().1.output)),
+        ("qwen4", read(&qwen4::build_artifact(&sub("qwen4"), 7, RecipeId::FP8).unwrap().1.output)),
+        ("qwen4 in INT4", read(&qwen4::build_artifact(&sub("qwen4-int4"), 7, RecipeId::INT4_FP8).unwrap().1.output)),
     ]
 }
 
@@ -65,7 +67,7 @@ fn verify_names_the_tensor_an_artifact_lacks() {
             assert_eq!(m, format!("tensors missing: {name}"), "{which}");
         }
         // All of the last block: the parameters say how many blocks there are.
-        let last = if ["muse", "qwen4"].contains(&which) { "blk.4." } else { "blk.1." };
+        let last = if which == "muse" || which.starts_with("qwen4") { "blk.4." } else { "blk.1." };
         let last: Vec<String> = parts.names().into_iter().filter(|n| n.starts_with(last)).collect();
         let m = refusal(dir.path(), &parts.without(&last.iter().map(String::as_str).collect::<Vec<_>>()));
         assert!(m.starts_with("tensors missing: ") && m.contains("more"), "{which}: {m}");
@@ -142,7 +144,7 @@ fn verify_refuses_a_tensor_that_is_not_the_planned_one() {
 }
 
 /// The other way round: a tensor nobody asked for is a sign of another model, unless it is one this
-/// version cannot know (§4.1: a reader ignores the roles it does not know) or an EAGLE-3 drafter's.
+/// version cannot know (§4.1: a reader ignores the roles it does not know).
 #[test]
 fn verify_refuses_a_tensor_the_model_does_not_have() {
     let dir = tempfile::tempdir().unwrap();
@@ -160,7 +162,50 @@ fn verify_refuses_a_tensor_the_model_does_not_have() {
     let m = refusal(dir.path(), &adding("blk.0.other_norm", TensorRole::ResidMixerNorm as u16, 0));
     assert!(m.contains("blk.0.other_norm"), "{m}");
     check(dir.path(), &adding("blk.0.later_version", 0x0F00, 0).seal().unwrap()).unwrap();
-    check(dir.path(), &adding("mtp.eagle3.fc_3tap", TensorRole::MtpFc3Tap as u16, 2).seal().unwrap()).unwrap();
+}
+
+/// A graft adds two tensors that no conversion writes: the matrix that fuses the three taps, and the
+/// layers it taps. They are a pair, each has one shape and one place, and only the hybrid has an MTP
+/// block to graft on.
+#[test]
+fn verify_checks_what_a_three_tap_drafter_adds() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = Parts::of(&std::fs::read(fixture::build_artifact(dir.path(), 7, RecipeId::MXFP4).unwrap().1.output).unwrap()).unwrap();
+    let (fusion, list) = ("mtp.eagle3.fc_3tap", "mtp.eagle3.taps");
+    for format in [TensorFormat::Int4G32T16, TensorFormat::Mxfp8T16, TensorFormat::RawBf16] {
+        let graft = base.clone().with_three_taps(format, [0, 0, 1]);
+        let r = check(dir.path(), &graft.seal().unwrap()).unwrap();
+        assert_eq!(r.tensors, base.names().len() + 2, "{}", format.name());
+        for name in [fusion, list] {
+            let m = refusal(dir.path(), &graft.clone().without(&[name]));
+            assert!(m.contains(name) && m.contains("missing"), "{} without {name}: {m}", format.name());
+            // Opening it reads the same list.
+            let e = MmapStore::open(&dir.path().join("under-test.splug"), ResidencyPolicy::Auto).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains(&m), "{e}");
+        }
+    }
+    let graft = base.with_three_taps(TensorFormat::Int4G32T16, [0, 0, 1]);
+    // The matrix of a drafter that fuses two taps; one for the first block; the format of an expert.
+    let d = fixture::D as u32;
+    let changes: [(&str, Change, String); 5] = [
+        (fusion, |t| t.shape[1] -= fixture::D as u32, format!("[{d}, {}]", 2 * d)),
+        (fusion, |t| t.layer = 0, "missing".into()),
+        (fusion, |t| t.format = TensorFormat::Mxfp4 as u16, String::new()),
+        (list, |t| t.format = TensorFormat::RawF32 as u16, "format".into()),
+        (list, |t| t.role = TensorRole::MtpShortlistIds as u16, String::new()),
+    ];
+    for (name, change, why) in changes {
+        let mut p = graft.clone();
+        change(&mut p.tensor(name).0);
+        let m = refusal(dir.path(), &p);
+        assert!(m.contains("mtp.") && m.contains(&why), "{name}, {why}: {m}");
+    }
+    // A model without the block: here the pair is of another model, not half of this one.
+    let pair: Vec<_> = graft.sections.iter().flat_map(|s| &s.tensors).filter(|(t, _)| t.name.starts_with("mtp.eagle3")).cloned().collect();
+    let mut p = Parts::of(&std::fs::read(dense::build_artifact(&dir.path().join("dense"), 7, dense::Variant::HF).unwrap().1.output).unwrap()).unwrap();
+    p.sections[0].tensors.extend(pair);
+    let m = refusal(dir.path(), &p);
+    assert!(m.contains(fusion) && m.contains("MtpFc3Tap"), "{m}");
 }
 
 /// The tokenizer's table is checked against the tokenizer; one without the other is not a pass.
@@ -295,14 +340,16 @@ fn a_muse_weight_that_is_not_finite_is_refused_by_name() {
     refuses_non_finite_weights("muse", dir.path(), path, RecipeId::INT4, &|_| true);
 }
 
-/// FP8 codes and their scales go into the artifact as they are. Of the experts, all alike, two: the
-/// first of a block and the last of the draft layer.
+/// FP8 codes and their scales go into the artifact as they are, and in the recipe `fp8` every other
+/// weight does. Of the experts, all alike, two: the first of a block and the last of the draft layer.
 #[test]
 fn a_qwen4_weight_that_is_not_finite_is_refused_by_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = qwen4::write_checkpoint(dir.path(), 7, Form::Fp8).unwrap();
-    let of = |name: &str| !name.contains(".experts.") || name.contains("layers.3.mlp.experts.0.") || name.contains("mtp.layers.0.mlp.experts.7.");
-    refuses_non_finite_weights("qwen4", dir.path(), path, RecipeId::INT4_FP8, &of);
+    for recipe in [RecipeId::FP8, RecipeId::INT4_FP8] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = qwen4::write_checkpoint(dir.path(), 7, Form::Fp8).unwrap();
+        let of = |name: &str| !name.contains(".experts.") || name.contains("layers.3.mlp.experts.0.") || name.contains("mtp.layers.0.mlp.experts.7.");
+        refuses_non_finite_weights(&format!("qwen4 in {}", recipe.name()), dir.path(), path, recipe, &of);
+    }
 }
 
 /// The message says which element, as an index into the tensor's own shape.
@@ -356,31 +403,27 @@ fn a_weight_too_large_for_its_format_is_refused() {
 #[test]
 fn verify_finds_a_raw_value_that_is_not_finite() {
     let dir = tempfile::tempdir().unwrap();
-    let good = Parts::of(&std::fs::read(fixture::build_artifact(dir.path(), 7, RecipeId::MXFP4).unwrap().1.output).unwrap()).unwrap();
-    for (name, at, bytes, place) in [
-        ("embed.tok", 2 * (5 * 64 + 9), &0x7FC0u16.to_le_bytes()[..], "NaN at byte 658"),
-        ("blk.1.moe.router_biases", 12, &f32::INFINITY.to_le_bytes()[..], "inf at byte 12"),
-    ] {
+    let artifact = |path: PathBuf| Parts::of(&std::fs::read(path).unwrap()).unwrap();
+    let finds = |good: &Parts, name: &str, at: usize, bytes: &[u8], what: &str| {
         let mut p = good.clone();
         p.tensor(name).1[at..at + bytes.len()].copy_from_slice(bytes);
-        let m = refusal(dir.path(), &p);
-        assert!(m.starts_with(name) && m.ends_with(place), "{m}");
-    }
-    // The FP8 formats: a code has no infinity and one NaN, a scale has both.
-    let good = Parts::of(&std::fs::read(qwen4::build_artifact(dir.path(), 7).unwrap().1.output).unwrap()).unwrap();
+        assert_eq!(refusal(dir.path(), &p), format!("{name}: non-finite values: 1, the first {what} at byte {at}"));
+    };
+    let good = artifact(fixture::build_artifact(dir.path(), 7, RecipeId::MXFP4).unwrap().1.output);
+    finds(&good, "embed.tok", 2 * (5 * 64 + 9), &0x7FC0u16.to_le_bytes(), "NaN");
+    finds(&good, "blk.1.moe.router_biases", 12, &f32::INFINITY.to_le_bytes(), "inf");
+    // The FP8 formats: a code has no infinity and one NaN, a scale has both. And what a stock artifact
+    // has beside them: matrices in BF16, factors of norms in FP32.
+    let good = artifact(qwen4::build_artifact(dir.path(), 7, RecipeId::FP8).unwrap().1.output);
     let (planes, _) = ExpertGeom { n_mid: qwen4::HIDDEN, k_lat: qwen4::D }.fp8_sub_offsets();
     let stride = good.clone().tensor("blk.2.moe.experts").0.stride_bytes as usize;
-    for (name, at, bytes, what) in [
-        ("blk.1.ngram.table", 16 * 700 + 3, vec![0x7F], "NaN"),
-        ("blk.2.moe.experts", 5 * stride + 150 * qwen4::D + 9, vec![0xFF], "NaN"),
-        ("blk.2.moe.experts", 7 * stride + planes[1] as usize + 12, f32::INFINITY.to_le_bytes().to_vec(), "inf"),
-        ("mtp.moe.experts", planes[2] as usize, vec![0x7F], "NaN"),
-    ] {
-        let mut p = good.clone();
-        p.tensor(name).1[at..at + bytes.len()].copy_from_slice(&bytes);
-        let m = refusal(dir.path(), &p);
-        assert_eq!(m, format!("{name}: non-finite values: 1, the first {what} at byte {at}"));
-    }
+    finds(&good, "blk.1.ngram.table", 16 * 700 + 3, &[0x7F], "NaN");
+    finds(&good, "blk.2.moe.experts", 5 * stride + 150 * qwen4::D + 9, &[0xFF], "NaN");
+    finds(&good, "blk.2.moe.experts", 7 * stride + planes[1] as usize + 12, &f32::INFINITY.to_le_bytes(), "inf");
+    finds(&good, "mtp.moe.experts", planes[2] as usize, &[0x7F], "NaN");
+    finds(&good, "blk.3.gdp.wqkv_gate", 2 * (2 * qwen4::D + 7), &0xFF80u16.to_le_bytes(), "-inf");
+    finds(&good, "head.lm", 2 * (3 * qwen4::D), &0x7FC0u16.to_le_bytes(), "NaN");
+    finds(&good, "blk.4.ffn_norm", 4 * 700, &f32::NAN.to_le_bytes(), "NaN");
     // The one scale of the table is in its descriptor, and the reader looks at it.
     for scale in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
         let mut p = good.clone();
@@ -388,6 +431,74 @@ fn verify_finds_a_raw_value_that_is_not_finite() {
         let e = p.seal().map(|b| check(dir.path(), &b)).and_then(|r| r).map(|_| panic!("a scale of {scale}")).unwrap_err().to_string();
         assert!(e.contains("blk.1.ngram.table") && e.contains("is not the scale of its codes"), "{e}");
     }
+}
+
+/// The formats whose weights share scales, where a tile or a record has integers and floats side by
+/// side. Four bytes of ones are NaN as two BF16 or FP16 or as four E4M3 or E8M0, and an ordinary
+/// number as anything else. At both ends of every plane, `verify` refuses them where the decoder turns
+/// them into a weight that is not finite, and nowhere else.
+#[test]
+fn verify_finds_a_scale_that_is_not_finite_in_every_format() {
+    use TensorFormat::*;
+    let dir = tempfile::tempdir().unwrap();
+    let g = ExpertGeom { n_mid: fixture::EXPERT_HIDDEN, k_lat: fixture::EXPERT_LATENT };
+    let (mut refused, mut taken) = (vec![], vec![]);
+    for (recipe, names) in [
+        (RecipeId::W25_INT4_MXFP8, &["blk.1.moe.experts", "head.lm", "blk.1.dsa.qkv_proj", "head.q2.params", "head.q2.codes", "mtp.shortlist_ids"][..]),
+        (RecipeId::MXFP4, &["blk.1.moe.experts", "mtp.eagle3.fc_3tap"][..]),
+    ] {
+        let good = Parts::of(&std::fs::read(fixture::build_artifact(&dir.path().join(recipe.name()), 7, recipe).unwrap().1.output).unwrap()).unwrap();
+        let good = good.with_three_taps(Mxfp8T16, [0, 0, 1]);
+        for name in names {
+            let (t, bytes) = good.clone().tensor(name).clone();
+            let (format, k) = (t.format().unwrap(), t.shape[1] as usize);
+            let decode = |record: &[u8]| -> Vec<u32> {
+                let w = match format {
+                    Int4G32T16 => int4_decode(record, 16, k).dense(),
+                    Mxfp8T16 => mxfp8_decode(record, 16, k).dense(),
+                    W25Q2 => <[_; 2]>::from(w25_expert_decode(record, g)).concat(),
+                    Mxfp4 => <[_; 2]>::from(mxfp4_expert_decode(record, g)).concat(),
+                    Q2G64Params => record.chunks(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect(),
+                    Q2G64Codes | RawU32 => record.iter().map(|&b| b as f32).collect(),
+                    f => panic!("{name}: {}", f.name()),
+                };
+                w.iter().map(|x| x.to_bits()).collect()
+            };
+            let stride = t.stride_bytes as usize;
+            let mut at: Vec<usize> = t.sub_offsets.iter().map(|&o| o as usize).flat_map(|o| [o, o.wrapping_sub(4)]).collect();
+            at.extend([0, stride - 4]);
+            at.retain(|&o| o < stride);
+            at.sort_unstable();
+            at.dedup();
+            for o in at {
+                let mut p = good.clone();
+                let from = bytes.len() - stride;
+                p.tensor(name).1[from + o..from + o + 4].fill(0xFF);
+                let weights = decode(&p.tensor(name).1[from..]);
+                if weights == decode(&bytes[from..]) {
+                    continue; // What pads a tile to 128 bytes is no weight.
+                }
+                let ok = weights.iter().all(|&w| f32::from_bits(w).is_finite());
+                match check(dir.path(), &p.seal().unwrap()) {
+                    // The shortlist, the screen and the draft head have rules of their own, after this one.
+                    Err(FormatError::Invalid(m)) if m.contains("finite") => {
+                        assert!(!ok && m.contains(name), "{name} at {o}: {m}");
+                        refused.push(format.name());
+                    }
+                    other => {
+                        assert!(ok, "{name} at {o}: {other:?}");
+                        taken.push(format.name());
+                    }
+                }
+            }
+        }
+    }
+    let count = |of: &[&str], f: TensorFormat| of.iter().filter(|n| **n == f.name()).count();
+    let counts = |f| (count(&refused, f), count(&taken, f));
+    // An expert has two planes of scales between its codes. An INT4 tile has its scales between codes
+    // and zero points, whose end the padding hides; the codes of the two MXFP8 matrices have a NaN too.
+    assert_eq!([W25Q2, Mxfp4, Int4G32T16].map(counts), [(4, 4), (4, 4), (2, 3)]);
+    assert_eq!([Mxfp8T16, Q2G64Params, Q2G64Codes, RawU32].map(counts), [(6, 0), (2, 0), (0, 2), (0, 2)]);
 }
 
 /// P2-15. The new artifact verifies under a temporary name before it takes the output's: when it does

@@ -7,7 +7,7 @@ use std::fmt::Debug;
 use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
 use sparkplug_core::RecipeId;
 
-use crate::convert::inventory::{tensors, Dims, Planned, SecKey};
+use crate::convert::inventory::{drafter, tensors, Dims, Planned, SecKey};
 use crate::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN, FLAG_HAS_TOKTAB};
 use crate::reader::Artifact;
 use crate::FormatError;
@@ -50,6 +50,12 @@ pub fn check(art: &Artifact, params: &[u8]) -> Result<Contents, FormatError> {
     let is_screen = |p: &Planned| matches!(p.role, TensorRole::HeadQ2Codes | TensorRole::HeadQ2Params);
     let screen = planned.iter().any(|p| is_screen(p) && held(p.role, p.layer).is_some());
     planned.retain(|p| screen || !is_screen(p));
+    // Another pair is a graft's to add: an EAGLE-3 drafter replaces the MTP block's tensors in place and
+    // brings its fusion of three taps and the list of them (ADR-013 §2.4).
+    let fusion = held(TensorRole::MtpFc3Tap, ml);
+    if dims.is_hybrid() && dims.has_mtp && fusion.or(held(TensorRole::MtpTaps, ml)).is_some() {
+        planned.extend(drafter(&dims, fusion.and_then(|t| t.format())).map_err(own)?);
+    }
 
     let mut missing = Vec::new();
     for p in &planned {
@@ -72,8 +78,6 @@ pub fn check(art: &Artifact, params: &[u8]) -> Result<Contents, FormatError> {
     for t in &art.tensors {
         match t.role() {
             None => unknown.push(t.name.clone()),
-            // An EAGLE-3 drafter replaces the MTP block's tensors in place and adds these two (ADR-013 §2.4).
-            Some(TensorRole::MtpFc3Tap | TensorRole::MtpTaps) if t.layer == ml => {}
             Some(r) if !expected.contains(&(t.role, t.layer)) => {
                 return invalid(format!("{}: META_PARAMS and the recipe call for no {r:?} in layer {}", t.name, t.layer));
             }
@@ -107,7 +111,7 @@ fn difference(art: &Artifact, t: &TensorDesc, p: &Planned) -> Option<String> {
     }
     let s = &art.sections[t.section_index as usize];
     let (kind, index) = p.section.kind_and_index();
-    // The scale of a table comes from the checkpoint; the reader has seen that it is one.
+    // The one scale of an n-gram table comes from the checkpoint; the reader has seen that it is one.
     let aux = if p.format == TensorFormat::RawE4M3 { t.aux } else { p.aux };
     field("name", t.name.as_str(), p.name.as_str())
         .or_else(|| field("format", t.format, p.format as u16))

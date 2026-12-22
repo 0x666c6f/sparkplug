@@ -45,7 +45,6 @@ use crate::check_tensors;
 use crate::hybrid::{spk_weight, SCREEN_CAP, SCREEN_MIN_RANK};
 use crate::rope::RopeParams;
 
-mod host;
 mod muse;
 
 pub use muse::MuseBlock;
@@ -248,7 +247,6 @@ impl DenseArch {
             gate: s("gate")?,
             mlp_h: s("mlp_h")?,
             streams: opt("streams"),
-            attn_gate: opt("attn_gate"),
             post: opt("post"),
             fin: s("fin")?,
             logits: s("logits")?,
@@ -335,7 +333,6 @@ impl ModelArch for DenseArch {
         add("mlp_h", m * d.hidden as u64 * BF16);
         if d.block.is_some() {
             add("streams", m * 3 * d.d_model as u64 * BF16);
-            add("attn_gate", m * d.gate_rows() as u64 * F32);
             add("post", m * d.d_model as u64 * BF16);
         }
         add("fin", step_rows * d.d_model as u64 * BF16);
@@ -396,7 +393,6 @@ struct Bufs {
     gate: Dev,
     mlp_h: Dev,
     streams: Dev,
-    attn_gate: Dev,
     post: Dev,
     /// The final norm of the rows the head reads.
     fin: Dev,
@@ -469,8 +465,6 @@ impl Pass {
 #[derive(Clone, Copy)]
 enum Epi {
     None,
-    /// `y = W·x`, f32.
-    F32,
     /// `y = W·x + add`, BF16 (`y` may be `add`: the residual, in place).
     Add(Dev),
     /// `y = silu(gate) ⊙ (W·x)`, BF16.
@@ -543,7 +537,6 @@ impl BoundDense {
     fn linear(&self, sink: &mut dyn Backend, pass: Pass, w: SpkWeight, x: Dev, y: Dev, epi: Epi) -> Result<(), ArchError> {
         let (epilogue, add) = match epi {
             Epi::None => (SPK_EPI_NONE, 0),
-            Epi::F32 => (SPK_EPI_F32, 0),
             Epi::Add(a) => (SPK_EPI_ADD_BF16, a),
             Epi::SwiGlu(g) => (SPK_EPI_SWIGLU_BF16, g),
         };

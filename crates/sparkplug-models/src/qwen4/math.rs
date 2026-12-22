@@ -36,7 +36,8 @@ pub(super) fn softmax(scores: &[f32]) -> Vec<f32> {
 }
 
 /// RoPE on the first elements of a head, in the rotate-half order: elements `i` and `i + n` turn
-/// together, `n` being the number of frequencies. The rest of the head has no position.
+/// together, `n` being the number of frequencies. The rest of the head has no position. The
+/// arithmetic is K15's.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Rotation(Vec<f32>);
 
@@ -45,10 +46,15 @@ impl Rotation {
         Rotation((0..rotary_dim / 2).map(|i| (1.0 / theta.powf(2.0 * i as f64 / rotary_dim as f64)) as f32).collect())
     }
 
+    pub fn frequencies(&self) -> &[f32] {
+        &self.0
+    }
+
     pub fn apply(&self, head: &mut [f32], position: usize) {
         let n = self.0.len();
         for (i, f) in self.0.iter().enumerate() {
-            let (sin, cos) = (position as f32 * f).sin_cos();
+            let (sin, cos) = ((position as f32 * f) as f64).sin_cos();
+            let (sin, cos) = (sin as f32, cos as f32);
             let (a, b) = (head[i], head[i + n]);
             (head[i], head[i + n]) = (a * cos - b * sin, b * cos + a * sin);
         }

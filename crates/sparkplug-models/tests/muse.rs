@@ -18,7 +18,7 @@ use sparkplug_core::backend::Backend;
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RouterConfig,
 };
-use sparkplug_core::ids::{ArchId, TokenId};
+use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16};
 use sparkplug_core::testing::SharedBackend;
 use sparkplug_core::tokenizer::Tokenizer;
@@ -27,7 +27,7 @@ use sparkplug_core::{CachePolicy, HostStatePool, PoolConfig, ProfileEvidence, Re
 use sparkplug_format::chat::{ChatFormat, Request};
 use sparkplug_format::convert::safetensors::Checkpoint;
 use sparkplug_format::fixture::muse::{self as fx, Feature, Oracle, Variant};
-use sparkplug_format::fixture::D;
+use sparkplug_format::fixture::{wide, D};
 use sparkplug_format::{verify, ConvertOptions, MemStore, MmapStore, ResidencyPolicy, Tekken, VerifySources};
 use sparkplug_models::{model_from_store, DenseArch, DenseDims};
 
@@ -113,8 +113,8 @@ fn the_engine_matches_the_reference_model_and_misses_no_part_of_the_block() {
     assert!(exact < 0.15, "{exact}");
 }
 
-/// The program of each layer is its own: K16 for a global layer, the host's window for a sliding
-/// one, K15 for all of them.
+/// The program of each layer is its own: K16 for a global layer, K16 with a window for a sliding one
+/// (an operation of `backend_v3`, which this count does not see), K15 for all of them.
 #[test]
 fn global_layers_run_k16_and_sliding_layers_their_window() {
     let backend = SharedBackend::new();
@@ -132,18 +132,18 @@ fn global_layers_run_k16_and_sliding_layers_their_window() {
     assert!((5..=12).all(|k| count(&format!("K{k:02}")) == 0), "no router, no experts");
 }
 
-/// A window no context outgrows is full attention: the host's arithmetic is K16's, to the bit.
+/// A window no context outgrows is full attention: the arithmetic is K16's, to the bit.
 #[test]
 fn a_window_longer_than_the_context_is_k16() {
     let wide = convert(Variant { window: 512, ..Default::default() });
     let all_k16 = |a: &mut DenseArch| a.dims.block.as_mut().unwrap().windows.fill(None);
-    let (mut host, mut k16, mut narrow) = (Seam::new(&wide), Seam::with(&wide, all_k16), Seam::new(artifact()));
+    let (mut windows, mut k16, mut narrow) = (Seam::new(&wide), Seam::with(&wide, all_k16), Seam::new(artifact()));
     let p = prompt(41);
     let want = k16.prefill(&p);
-    assert!(same_bits(&host.prefill(&p), &want));
+    assert!(same_bits(&windows.prefill(&p), &want));
     assert!(!same_bits(&narrow.prefill(&p), &want), "a window of 8 does not see what the wide one sees");
     let draft: Vec<TokenId> = (0..12).map(|i| 30 + 7 * i).collect();
-    let (a, b) = (host.window(41, &draft, None), k16.window(41, &draft, None));
+    let (a, b) = (windows.window(41, &draft, None), k16.window(41, &draft, None));
     assert!(a.iter().zip(&b).all(|(x, y)| same_bits(x, y)));
 }
 
@@ -378,6 +378,27 @@ fn draft_windows_are_sequential_decoding() {
     tree_windows_are_decoding(artifact());
 }
 
+/// As wide as the released model, too, in one layer of each kind.
+#[test]
+fn at_the_released_widths_passes_and_windows_are_decoding() {
+    let bytes = wide::artifact(&wide::muse(), RecipeId::INT4, SEED).unwrap();
+    let p = prompt(4);
+    let (one, many) = std::thread::scope(|s| {
+        let one = s.spawn(|| Seam::new(&bytes).decode(0, &p));
+        let mut seam = Seam::new(&bytes);
+        let mut many = vec![seam.prefill(&p[..2])];
+        many.extend(seam.window(2, &p[2..], None));
+        (one.join().unwrap(), many)
+    });
+    for (r, (a, b)) in one[1..].iter().zip(&many).enumerate() {
+        assert!(same_bits(a, b), "position {}", r + 1);
+        // Scores as far apart as a model's, and within the softcap.
+        let best = a[argmax(a) as usize];
+        let mean = a.iter().sum::<f32>() / a.len() as f32;
+        assert!(best - mean > 1.0 && a.iter().all(|z| z.abs() < 20.0), "position {}: {best} over {mean}", r + 1);
+    }
+}
+
 /// The engine's other ways to the same tokens: a prompt in passes of 64, a resumed prefix, two
 /// requests at a time.
 #[test]
@@ -415,8 +436,8 @@ fn the_q2_screen_stays_off() {
     assert_eq!((t.head_steps(true), t.head_steps(false)), (0, 32));
 }
 
-/// A device has none of the four operations the block needs: a request ends with their names, not
-/// with the tokens of a model without them.
+/// A device has none of the four operations the block needs beyond K01 to K16: a request ends with
+/// their names, not with the tokens of a model without them.
 #[test]
 fn a_device_is_refused_by_the_names_of_the_kernels_it_lacks() {
     let e = open_on(artifact(), Box::new(AsDevice::new(true)), |_| ());
@@ -424,9 +445,7 @@ fn a_device_is_refused_by_the_names_of_the_kernels_it_lacks() {
     assert!(emitted_tokens(&ev).is_empty(), "{ev:?}");
     let Some(Event::Failed(e)) = ev.last() else { panic!("{ev:?}") };
     let said = e.to_string();
-    for name in ["QK-norm (K15)", "sliding window (K16)", "sigmoid gate (K03)", "softcap (K13)", "a device"] {
-        assert!(said.contains(name), "{name}: {said}");
-    }
+    assert!(said.contains("qk_norm (K15), attend_window (K16), linear_gate (K03), softcap (K13) on a device"), "{said}");
 }
 
 /// Logits that are not numbers end the request, though a softcap would make finite ones of them.

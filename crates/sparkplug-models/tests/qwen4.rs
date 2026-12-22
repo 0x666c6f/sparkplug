@@ -6,7 +6,6 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use serde_json::{json, Value};
-use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{ArchId, RecipeId};
 use sparkplug_core::numerics::{f32_to_bf16, round_bf16};
@@ -18,7 +17,6 @@ use sparkplug_format::fixture::parts::Parts;
 use sparkplug_format::fixture::qwen4 as fx;
 use sparkplug_format::formats::int4::quantize;
 use sparkplug_format::{convert, verify, ConvertOptions, MemStore, MmapStore, ResidencyPolicy, Tekken, VerifySources};
-use sparkplug_models::model_from_store;
 use sparkplug_models::qwen4::{Artifact, BlockState, Config, DraftLayer, Gate, MemoryTable, Model, NgramHash, NgramTable, Selection, State};
 
 const SEED: u64 = 7;
@@ -185,8 +183,8 @@ fn both_forms_hold_one_model_and_nothing_else() {
     assert_eq!(of(&a), of(&b));
 }
 
-/// The parameter `name` as an artifact holds it: a linear in INT4, each row in groups of 32, and
-/// anything else in BF16. (The checkpoint has it so, but for norms: it says how far they are from 1.)
+/// The parameter `name` as an `int4-fp8` artifact holds it: a linear in INT4, each row in groups of 32,
+/// and anything else in BF16. (The checkpoint has it so, but for norms: it says how far they are from 1.)
 fn rounded(s: &Source, name: &str) -> Vec<f32> {
     let int4 = |w: &[f32], k: usize| -> Vec<f32> {
         let q = quantize(w, w.len() / k, k);
@@ -209,12 +207,40 @@ fn rounded(s: &Source, name: &str) -> Vec<f32> {
     }
 }
 
-/// The model of an artifact is that of its checkpoint, but for the INT4 of the linears: every
-/// parameter comes back from where the converter put it, bit for bit, and so does every n-gram row.
+/// The stock artifact is its checkpoint: every parameter comes back from where the converter put it,
+/// bit for bit, and so does every n-gram row. So the model of the artifact is transformers' as well.
+#[test]
+fn a_stock_artifact_is_the_model_of_its_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ck, report) = fx::build_artifact(dir.path(), SEED, RecipeId::FP8).unwrap();
+    let (s, store) = (Source::open(&ck).unwrap(), MmapStore::open(&report.output, ResidencyPolicy::Auto).unwrap());
+    let a = Artifact::open(&store).unwrap();
+    assert_eq!(a.config, config(&s));
+    let mut read = |name: &str| {
+        let got = a.read(name).unwrap();
+        assert!(got == s.read(name).unwrap(), "{name}");
+        Ok(got)
+    };
+    let model = Model::load(config(&s), &mut read).unwrap();
+    DraftLayer::load(&config(&s), &mut read).unwrap();
+    let all: Vec<u64> = (0..fx::NGRAM_ROWS as u64).collect();
+    let mut rows = vec![0f32; fx::NGRAM_ROWS * fx::NGRAM_EMBED / fx::NGRAM_HEADS];
+    a.gather(&all, &mut rows).unwrap();
+    assert_eq!(rows, s.ngram_rows(&all).unwrap());
+
+    let r = Reference::read();
+    let streams = run(&model, &r.tokens(), &a);
+    let worst = r.ints("positions").iter().enumerate().map(|(i, &p)| r.worst(&model.logits(&streams[p]), &r.0["logits"][i])).fold(0.0, f64::max);
+    assert!(worst < 1e-4, "{worst}");
+}
+
+/// The model of an `int4-fp8` artifact is that of its checkpoint, but for the INT4 of the linears:
+/// every parameter comes back from where the converter put it, bit for bit, and so does every n-gram
+/// row.
 #[test]
 fn an_artifact_is_the_model_of_its_checkpoint_rounded() {
     let dir = tempfile::tempdir().unwrap();
-    let (ck, report) = fx::build_artifact(dir.path(), SEED).unwrap();
+    let (ck, report) = fx::build_artifact(dir.path(), SEED, RecipeId::INT4_FP8).unwrap();
     let (s, store) = (Source::open(&ck).unwrap(), MmapStore::open(&report.output, ResidencyPolicy::Auto).unwrap());
     let a = Artifact::open(&store).unwrap();
     assert_eq!(a.config, config(&s));
@@ -261,8 +287,14 @@ fn an_artifact_is_the_model_of_its_checkpoint_rounded() {
 /// tensor's role and block.
 #[test]
 fn an_artifact_that_lacks_a_tensor_is_no_model() {
+    // The reference works out the frequencies of its rotations, and scores the whole vocabulary.
+    lacks_a_tensor(RecipeId::FP8, &["rope.inv_freq"]);
+    lacks_a_tensor(RecipeId::INT4_FP8, &["rope.inv_freq", "head.q2.codes", "head.q2.params"]);
+}
+
+fn lacks_a_tensor(recipe: RecipeId, never_read: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
-    let good = Parts::of(&std::fs::read(fx::build_artifact(dir.path(), SEED).unwrap().1.output).unwrap()).unwrap();
+    let good = Parts::of(&std::fs::read(fx::build_artifact(dir.path(), SEED, recipe).unwrap().1.output).unwrap()).unwrap();
     let whole = |p: &Parts| -> Result<(), ArchError> {
         let store = MemStore::from_bytes(&p.seal().unwrap()).unwrap();
         let a = Artifact::open(&store)?;
@@ -291,25 +323,21 @@ fn an_artifact_that_lacks_a_tensor_is_no_model() {
         let b = unread(b);
         [a.join().unwrap(), b].concat()
     });
-    // The reference works out the frequencies of its rotations, and scores the whole vocabulary.
-    assert_eq!(unread, ["rope.inv_freq", "head.q2.codes", "head.q2.params"]);
+    assert_eq!(unread, never_read);
     assert!(names.len() > 60, "{}", names.len());
 
     // A tensor whose bytes are not those of its shape, which no rule of the reader looks at.
     let mut short = good.clone();
     let (d, b) = short.tensor("blk.2.attn.qk_norm");
+    let takes = if recipe == RecipeId::FP8 { "RAW_F32 [2, 32] takes 256" } else { "RAW_BF16 [2, 32] takes 128" };
     (d.bytes, *b) = (100, b[..100].to_vec());
     let e = whole(&short).unwrap_err().to_string();
-    assert!(e.contains("blk.2.attn.qk_norm: 100 bytes, RAW_BF16 [2, 32] takes 128"), "{e}");
+    assert!(e.contains(&format!("blk.2.attn.qk_norm: 100 bytes, {takes}")), "{e}");
     // Another model's artifact.
     let e = whole(&Parts { arch: ArchId::QWEN4_MOE, ..good.clone() }).unwrap_err().to_string();
     assert!(e.contains("tiny_qwen4, in an artifact of qwen4_moe"), "{e}");
     let e = whole(&Parts { arch: ArchId::TINY_DENSE, ..good.clone() }).unwrap_err().to_string();
-    assert!(e.contains("not a Qwen4 MoE artifact (tiny_dense, recipe int4-fp8)"), "{e}");
-    // And the engine, which has no kernels for this one, says so.
-    let store = MemStore::from_bytes(&good.seal().unwrap()).unwrap();
-    let e = model_from_store(&store, &RouterConfig::default()).map(|_| ()).unwrap_err().to_string();
-    assert!(e.contains("tiny_qwen4") && e.contains("no program for Qwen4 MoE"), "{e}");
+    assert!(e.contains(&format!("not a Qwen4 MoE artifact (tiny_dense, recipe {})", recipe.name())), "{e}");
 }
 
 /// Overwrites a BF16 tensor of a checkpoint with what `f` makes of its values.
@@ -348,7 +376,7 @@ fn a_chat_request_is_answered_in_text_and_the_next_turn_goes_on_from_it() {
     let ck = fx::write_checkpoint(dir.path(), SEED, Form::Fp8).unwrap();
     let served = |name: &str| {
         let mut o = ConvertOptions::new(&ck, dir.path().join(name));
-        (o.recipe, o.reproducible) = (RecipeId::INT4_FP8, true);
+        (o.recipe, o.reproducible) = (RecipeId::FP8, true);
         let r = convert(&o).unwrap();
         verify(&r.output, Some(&VerifySources { checkpoint: Some(ck.clone()), w25: None })).unwrap();
         let store = MmapStore::open(&r.output, ResidencyPolicy::Auto).unwrap();

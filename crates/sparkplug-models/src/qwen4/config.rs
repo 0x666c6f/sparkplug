@@ -262,12 +262,16 @@ impl Config {
         Ok(self)
     }
 
+    /// Blocks whose mixer is the sparse attention.
+    pub fn sparse_blocks(&self) -> usize {
+        self.mixers.iter().filter(|m| **m == MixerKind::SparseAttention).count()
+    }
+
     /// Bytes a token adds to a slot for good: K and V of every sparse-attention block and its share
     /// of an index key, BF16.
     pub fn token_bytes(&self) -> usize {
         let a = &self.attention;
-        let blocks = self.mixers.iter().filter(|m| **m == MixerKind::SparseAttention).count();
-        blocks * (2 * a.kv_heads * a.head_dim * 2 + a.index.dim * 2 / a.index.group)
+        self.sparse_blocks() * (2 * a.kv_heads * a.head_dim * 2 + a.index.dim * 2 / a.index.group)
     }
 
     /// Bytes to keep for every position a slot may be rewound to ([`super::Checkpoint`]): recurrent

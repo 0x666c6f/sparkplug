@@ -2,7 +2,8 @@
 //! model's own format (`params.json`, `tekken.json`, SafeTensors, a CHW25V01 file, a shortlist),
 //! so the same inventory and converter produce the `tiny_fixture` artifact (arch `0x8000_0001`).
 //! Nothing binary is committed: tests generate it. The dense GQA fixture is [`dense`], the one with
-//! Muse-Glimmer's block [`muse`], and Qwen4 MoE's [`qwen4`].
+//! Muse-Glimmer's block [`muse`], and Qwen4 MoE's [`qwen4`]. What depends on a width, as the choice of a
+//! device kernel does, is tested on artifacts as wide as the released models: [`wide`].
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -24,6 +25,7 @@ pub mod dense;
 pub mod muse;
 pub mod parts;
 pub mod qwen4;
+pub mod wide;
 
 pub const D: usize = 64;
 pub const VOCAB: usize = 512;

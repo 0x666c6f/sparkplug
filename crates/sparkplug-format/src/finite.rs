@@ -102,8 +102,9 @@ impl Scan {
         let (stride, planes) = match format {
             Some(TensorFormat::RawBf16) => (bytes, vec![(0, bytes, Elem::Bf16)]),
             Some(TensorFormat::RawF32) => (bytes, vec![(0, bytes, Elem::F32)]),
-            Some(TensorFormat::Q2G64Params) => (bytes, vec![(0, bytes, Elem::F16)]),
+            // One scale for the whole table, in the descriptor: the reader looks at that one.
             Some(TensorFormat::RawE4M3) => (bytes, vec![(0, bytes, Elem::E4m3)]),
+            Some(TensorFormat::Q2G64Params) => (bytes, vec![(0, bytes, Elem::F16)]),
             Some(TensorFormat::Int4G32T16) => (stride, vec![(so[1], so[2], Elem::Bf16)]),
             Some(TensorFormat::Mxfp8T16) => (stride, vec![(0, so[1], Elem::E4m3), (so[1], stride, Elem::E8m0)]),
             Some(TensorFormat::W25Q2) => (stride, vec![(so[1], so[2], Elem::F16), (so[3], stride, Elem::F16)]),
@@ -113,9 +114,11 @@ impl Scan {
                 let s2_end = so[3].saturating_add(so[2].saturating_sub(so[1])).min(stride);
                 (stride, vec![(so[1], so[2], Elem::E8m0), (so[3], s2_end, Elem::E8m0)])
             }
-            // Codes, then their scales, of W1 and of W2.
+            // Codes and the scales of their blocks, twice. What pads a plane to its tile and the record to
+            // its page is zero, which every element type takes for a number.
             Some(TensorFormat::Fp8B128) => {
-                (stride, vec![(so[0], so[1], Elem::E4m3), (so[1], so[2], Elem::F32), (so[2], so[3], Elem::E4m3), (so[3], stride, Elem::F32)])
+                let planes = [(0, so[1], Elem::E4m3), (so[1], so[2], Elem::F32), (so[2], so[3], Elem::E4m3), (so[3], stride, Elem::F32)];
+                (stride, planes.to_vec())
             }
             Some(TensorFormat::RawU32 | TensorFormat::Q2G64Codes) | None => (bytes, vec![]),
         };
@@ -241,25 +244,35 @@ mod tests {
                 assert_eq!(scan(format, s, so, at, &nan16), None, "{format:?} codes");
             }
         }
+        // The same planes in a longer record: the rest of it is derived from the scales, in integers.
+        let (so, s) = (g.mxfp4_sub_offsets().0, 12_288);
+        for at in [so[1], s + so[2] - 2, s + so[3], 2 * s + so[3] + 254] {
+            assert_eq!(scan(TensorFormat::Mxfp4S2, s, so, at, &nan16), message(2, at), "MXFP4-S2 scales");
+        }
+        for at in [0, so[1] - 2, so[2], s + so[3] - 2, s + so[3] + 256, 3 * s - 2] {
+            assert_eq!(scan(TensorFormat::Mxfp4S2, s, so, at, &nan16), None, "MXFP4-S2 codes and what is derived from the scales");
+        }
+        // 140 × 160 fills neither its blocks nor its tiles: planes of 44,800 + 32 + 22,400 + 16 bytes.
+        let g = ExpertGeom { n_mid: 140, k_lat: 160 };
+        let (s, so) = (fp8::stride(g), g.fp8_sub_offsets().0);
+        for at in [0, s + 2 * 140 * 160 - 1, so[2], 2 * s + so[2] + 140 * 160 - 1] {
+            assert_eq!(scan(TensorFormat::Fp8B128, s, so, at, &nan16[..1]), message(1, at), "an FP8 code");
+        }
+        for at in [so[1], s + so[1] + 28, so[3], 2 * s + so[3] + 12] {
+            for v in [f32::NAN, f32::NEG_INFINITY] {
+                let want = format!("non-finite values: 1, the first {v} at byte {at}");
+                assert_eq!(scan(TensorFormat::Fp8B128, s, so, at, &v.to_le_bytes()), Some(want), "an FP8 scale");
+            }
+            // One byte of a scale: it is read as a number of four.
+            assert_eq!(scan(TensorFormat::Fp8B128, s, so, at, &nan16[..1]), None);
+        }
+        assert_eq!(scan(TensorFormat::RawE4M3, 16, [0; 4], 33, &nan16[..1]), message(1, 33));
+        assert_eq!(scan(TensorFormat::RawE4M3, 16, [0; 4], 33, &[0x7E, 0xFE, 0x80]), None, "the largest codes, and minus zero");
         for format in [TensorFormat::RawBf16, TensorFormat::Q2G64Params] {
             assert_eq!(scan(format, 8, [0; 4], 22, &nan16), message(1, 22), "{format:?}");
         }
-        let inf32 = f32::INFINITY.to_le_bytes();
-        let inf = scan(TensorFormat::RawF32, 8, [0; 4], 20, &inf32);
+        let inf = scan(TensorFormat::RawF32, 8, [0; 4], 20, &f32::INFINITY.to_le_bytes());
         assert_eq!(inf.as_deref(), Some("non-finite values: 1, the first inf at byte 20"));
-        // The FP8 formats of a release: a code has no infinity and one NaN of each sign, a scale has both.
-        assert_eq!(scan(TensorFormat::RawE4M3, 8, [0; 4], 13, &[0x7F]), message(1, 13));
-        assert_eq!(scan(TensorFormat::RawE4M3, 8, [0; 4], 13, &[0x7E, 0xFE, 0x80]), None, "the largest codes, and minus zero");
-        // Two blocks down and two across, neither side whole.
-        let g = ExpertGeom { n_mid: 140, k_lat: 160 };
-        let (so, s) = (g.fp8_sub_offsets().0, fp8::stride(g));
-        for at in [0, s + 139 * 160 + 7, 2 * s + 279 * 160 + 159, s + so[2] + 140 * 3 + 1] {
-            assert_eq!(scan(TensorFormat::Fp8B128, s, so, at, &nan16[..1]), message(1, at), "FP8B128 codes");
-        }
-        for at in [so[1], s + so[1] + 4 * 7, 2 * s + so[3] + 4 * 3] {
-            assert_eq!(scan(TensorFormat::Fp8B128, s, so, at, &inf32), Some(format!("non-finite values: 1, the first inf at byte {at}")), "FP8B128 scales");
-            assert_eq!(scan(TensorFormat::Fp8B128, s, so, at, &[0x7F]), None, "one byte of a scale is not a code");
-        }
         for format in [TensorFormat::RawU32, TensorFormat::Q2G64Codes] {
             assert_eq!(scan(format, 8, [0; 4], 4, &[0xFF; 4]), None, "{format:?} stores integers");
         }
@@ -278,15 +291,8 @@ mod tests {
     #[test]
     fn nonsense_descriptors_do_not_panic() {
         for (stride, so) in [(0, [0; 4]), (7, [3, 5, 4, 1]), (64, [u64::MAX; 4]), (u64::MAX, [1, 2, 3, u64::MAX])] {
-            for format in [
-                TensorFormat::Int4G32T16,
-                TensorFormat::Mxfp8T16,
-                TensorFormat::W25Q2,
-                TensorFormat::Mxfp4,
-                TensorFormat::Mxfp4S2,
-                TensorFormat::Fp8B128,
-                TensorFormat::RawBf16,
-            ] {
+            use TensorFormat::*;
+            for format in [Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Mxfp4S2, Fp8B128, RawBf16, RawE4M3] {
                 let mut s = Scan::new(Some(format), 100, stride, &so);
                 s.feed(&[0xFF; 50]);
                 s.feed(&[0xFF; 50]);

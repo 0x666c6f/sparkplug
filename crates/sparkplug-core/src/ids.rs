@@ -23,8 +23,8 @@ impl ArchId {
     /// attention, SwiGLU MLP, no routed experts (ADR-011's `dense` profile).
     pub const DENSE_GQA: ArchId = ArchId(2);
     /// Qwen4 MoE (Qwen4-35B-A3B): Gated DeltaNet and indexed sparse attention under a residual of
-    /// four streams, routed FP8 experts and an n-gram table (ADR-014). It has an artifact and a CPU
-    /// reference model (`sparkplug_models::qwen4`), and no program that an engine runs yet.
+    /// four streams, routed FP8 experts and an n-gram table (ADR-014). Its program
+    /// (`sparkplug_models::qwen4`) runs on the reference backend alone.
     pub const QWEN4_MOE: ArchId = ArchId(3);
     pub const TINY_FIXTURE: ArchId = ArchId(0x8000_0001);
     /// The tiny dense test architecture: the `DENSE_GQA` program over test dimensions.
@@ -49,7 +49,7 @@ impl ArchId {
         matches!(self, ArchId::DENSE_GQA | ArchId::TINY_DENSE)
     }
 
-    /// The architectures of the Qwen4 MoE reference model (`sparkplug_models::qwen4`).
+    /// The architectures of the Qwen4 MoE program (`sparkplug_models::qwen4`).
     pub fn is_qwen4(self) -> bool {
         matches!(self, ArchId::QWEN4_MOE | ArchId::TINY_QWEN4)
     }
@@ -73,6 +73,9 @@ impl RecipeId {
     /// Qwen4 MoE: linears `INT4G32_T16`, embeddings and norms BF16, and the routed experts and the
     /// n-gram table in the FP8 codes they were released with (ADR-014 §4).
     pub const INT4_FP8: RecipeId = RecipeId(4);
+    /// Qwen4 MoE as released: the routed experts and the n-gram table in their FP8 codes, everything
+    /// else in the release's BF16. Nothing is quantized by the converter (ADR-014 §4).
+    pub const FP8: RecipeId = RecipeId(5);
 
     pub fn name(self) -> &'static str {
         match self {
@@ -80,6 +83,7 @@ impl RecipeId {
             RecipeId::MXFP4 => "mxfp4",
             RecipeId::INT4 => "int4",
             RecipeId::INT4_FP8 => "int4-fp8",
+            RecipeId::FP8 => "fp8",
             _ => "unknown",
         }
     }
@@ -90,6 +94,7 @@ impl RecipeId {
             "mxfp4" => Some(RecipeId::MXFP4),
             "int4" => Some(RecipeId::INT4),
             "int4-fp8" => Some(RecipeId::INT4_FP8),
+            "fp8" => Some(RecipeId::FP8),
             _ => None,
         }
     }

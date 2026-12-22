@@ -2,14 +2,15 @@
 //! [`Model::load`] and [`DraftLayer::load`] ask for, out of the tensor that holds it, and the rows of
 //! the n-gram table straight from the mapping.
 //!
-//! The artifact arranges some parameters for kernels that exist: matrices filled up to whole tiles,
-//! the weights of a mix by element, the rows of a head that turns in part (ADR-014 §5.3). Here they
-//! come back in the order of the checkpoint. The values are the artifact's: a linear is what its INT4
-//! codes say, which is what a kernel would compute with, and not what the checkpoint said.
+//! The artifact arranges some parameters for its kernels: the weights of a mix by element, the rows of
+//! a head that turns in part, and in INT4 matrices filled up to whole tiles (ADR-014 §5.3). Here they
+//! come back in the order of the checkpoint. The values are the artifact's. In the recipe `fp8` those
+//! are the checkpoint's own; in `int4-fp8` a linear is what its INT4 codes say, which is what a kernel
+//! would compute with.
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{BlockIdx, RecipeId};
 use sparkplug_core::layouts::{fp8_expert_decode, int4_decode, int4_stride, partial_rotation_order, ExpertGeom};
-use sparkplug_core::numerics::{bf16_slice_to_f32, e4m3_to_f32};
+use sparkplug_core::numerics::{bf16_slice_to_f32, e4m3_to_f32, f32_slice};
 use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole as R, TensorView, WeightStore};
 
 use super::{Config, DraftLayer, Model, NgramTable};
@@ -17,6 +18,9 @@ use super::{Config, DraftLayer, Model, NgramTable};
 pub struct Artifact<'a> {
     store: &'a dyn WeightStore,
     pub config: Config,
+    /// The linears are INT4 and the factors of norms BF16 (`int4-fp8`). Otherwise these are the
+    /// release's BF16 and FP32 (`fp8`).
+    int4: bool,
 }
 
 /// The block a tensor belongs to; `None` for the model's own.
@@ -28,7 +32,7 @@ type Found = Result<Option<Vec<f32>>, ArchError>;
 impl<'a> Artifact<'a> {
     pub fn open(store: &'a dyn WeightStore) -> Result<Artifact<'a>, ArchError> {
         let (arch, recipe) = (store.arch_id(), store.recipe());
-        if !arch.is_qwen4() || recipe != RecipeId::INT4_FP8 {
+        if !arch.is_qwen4() || ![RecipeId::FP8, RecipeId::INT4_FP8].contains(&recipe) {
             return Err(ArchError::Unsupported(format!("not a Qwen4 MoE artifact ({}, recipe {})", arch.name(), recipe.name())));
         }
         let params = store.metadata(MetaKind::Params).ok_or_else(|| ArchError::MissingTensor("the artifact has no parameters".into()))?;
@@ -36,7 +40,7 @@ impl<'a> Artifact<'a> {
         if config.arch != arch {
             return Err(ArchError::BadShape(format!("params.json: {}, in an artifact of {}", config.arch.name(), arch.name())));
         }
-        Ok(Artifact { store, config })
+        Ok(Artifact { store, config, int4: recipe == RecipeId::INT4_FP8 })
     }
 
     /// The reference over this artifact. It holds the weights in FP32: those of the released model,
@@ -72,7 +76,7 @@ impl<'a> Artifact<'a> {
         match name.split_once('.') {
             Some(("final_residual", part)) => self.last_mix(part, None),
             None if name == "embed" => self.bf16(R::EmbedTok, None, &[c.vocab, c.dim]).map(Some),
-            None if name == "head" => self.int4(R::HeadInt4, None, [c.vocab, c.dim]).map(Some),
+            None if name == "head" => self.matrix(R::HeadInt4, None, [c.vocab, c.dim]).map(Some),
             _ => Ok(None),
         }
     }
@@ -92,8 +96,8 @@ impl<'a> Artifact<'a> {
 
     fn draft(&self, name: &str, draft: BlockIdx) -> Found {
         let (d, at) = (self.config.dim, Some(draft));
-        let proj = || self.int4(R::DraftProj, at, [2 * d, d]);
-        let norms = || self.bf16(R::DraftNorms, at, &[(1 + self.config.branches) * d]);
+        let proj = || self.matrix(R::DraftProj, at, [2 * d, d]);
+        let norms = || self.factors(R::DraftNorms, at, &[(1 + self.config.branches) * d]);
         Ok(Some(match name {
             "embed_proj" => proj()?[..d * d].to_vec(),
             "hidden_proj" => proj()?[d * d..].to_vec(),
@@ -109,19 +113,20 @@ impl<'a> Artifact<'a> {
 
     fn residual(&self, name: &str, at: Layer, [norm, mix_in, mix_out]: [R; 3], gains: bool) -> Found {
         let c = &self.config;
-        // The low rank is stored in whole groups of 32: zeros follow the first `c.rank`.
-        let (b, streams, rank) = (c.branches, c.branches * c.dim, c.rank.next_multiple_of(32));
+        // INT4 stores the low rank in whole groups of 32: zeros follow the first `c.rank`.
+        let (b, streams) = (c.branches, c.branches * c.dim);
+        let (rank, tile) = if self.int4 { (c.rank.next_multiple_of(32), 16) } else { (c.rank, 1) };
         Ok(Some(match name {
-            "norm" => self.bf16(norm, at, &[streams])?,
+            "norm" => self.factors(norm, at, &[streams])?,
             // The rows of the gains, where there are any, begin a tile.
             "mix_in" if gains => {
-                let w = self.int4(mix_in, at, [(rank + b).next_multiple_of(16), streams])?;
+                let w = self.matrix(mix_in, at, [(rank + b).next_multiple_of(tile), streams])?;
                 [&w[..c.rank * streams], &w[rank * streams..][..b * streams]].concat()
             }
-            "mix_in" => self.int4(mix_in, at, [rank, streams])?[..c.rank * streams].to_vec(),
+            "mix_in" => self.matrix(mix_in, at, [rank, streams])?[..c.rank * streams].to_vec(),
             // By element, its streams side by side.
             "mix_out" => {
-                let w = self.int4(mix_out, at, [streams, rank])?;
+                let w = self.matrix(mix_out, at, [streams, rank])?;
                 (0..streams).flat_map(|i| w[(i % c.dim * b + i / c.dim) * rank..][..c.rank].iter().copied()).collect()
             }
             _ => return Ok(None),
@@ -132,12 +137,12 @@ impl<'a> Artifact<'a> {
         let (d, n) = (self.config.dim, &self.config.delta_net);
         let (k, v) = (n.key_heads * n.key_dim, n.value_heads * n.value_dim);
         Ok(Some(match name {
-            "input" => self.int4(R::GdpWqkvGate, at, [2 * k + 2 * v, d])?,
+            "input" => self.matrix(R::GdpWqkvGate, at, [2 * k + 2 * v, d])?,
             "decay_beta" => self.bf16(R::GdpDecayBeta, at, &[2 * n.value_heads, d])?,
             "conv" => self.bf16(R::GdpConv, at, &[2 * k + v, n.conv])?,
             "decay" => self.bf16(R::GdpDecayParams, at, &[2, n.value_heads])?,
             "norm" => self.bf16(R::GdpOnorm, at, &[n.value_dim])?,
-            "output" => self.int4(R::GdpOproj, at, [d, v])?,
+            "output" => self.matrix(R::GdpOproj, at, [d, v])?,
             _ => return Ok(None),
         }))
     }
@@ -147,15 +152,15 @@ impl<'a> Artifact<'a> {
         let (q, kv) = (a.q_heads * a.head_dim, a.kv_heads * a.head_dim);
         // The q heads and the k heads turn, and their norms with them; the v heads and the gate do not.
         let norm = |role: R, dim: usize, row: usize| -> Found {
-            let w = unturned(self.bf16(role, at, &[2, dim])?, 1, 2, dim, a.rotary_dim);
+            let w = unturned(self.factors(role, at, &[2, dim])?, 1, 2, dim, a.rotary_dim);
             Ok(Some(w[row * dim..][..dim].to_vec()))
         };
         Ok(Some(match name {
-            "input" => unturned(self.int4(R::AttnQkv, at, [2 * q + 2 * kv, d])?, d, a.q_heads + a.kv_heads, a.head_dim, a.rotary_dim),
-            "output" => self.int4(R::AttnOproj, at, [d, q])?,
+            "input" => unturned(self.matrix(R::AttnQkv, at, [2 * q + 2 * kv, d])?, d, a.q_heads + a.kv_heads, a.head_dim, a.rotary_dim),
+            "output" => self.matrix(R::AttnOproj, at, [d, q])?,
             "q_norm" => return norm(R::AttnQkNorm, a.head_dim, 0),
             "k_norm" => return norm(R::AttnQkNorm, a.head_dim, 1),
-            "index.input" => unturned(self.int4(R::AttnIdxQk, at, [(i.heads + 1) * i.dim, d])?, d, i.heads + 1, i.dim, a.rotary_dim),
+            "index.input" => unturned(self.matrix(R::AttnIdxQk, at, [(i.heads + 1) * i.dim, d])?, d, i.heads + 1, i.dim, a.rotary_dim),
             "index.q_norm" => return norm(R::AttnIdxNorm, i.dim, 0),
             "index.k_norm" => return norm(R::AttnIdxNorm, i.dim, 1),
             _ => return Ok(None),
@@ -168,8 +173,8 @@ impl<'a> Artifact<'a> {
         Ok(Some(match name {
             "router" => gate()?[..m.experts * d].to_vec(),
             "shared_gate" => gate()?[m.experts * d..].to_vec(),
-            "shared_in" => self.int4(R::MoeSharedW1, at, [2 * m.shared_hidden, d])?,
-            "shared_out" => self.int4(R::MoeSharedW2, at, [d, m.shared_hidden])?,
+            "shared_in" => self.matrix(R::MoeSharedW1, at, [2 * m.shared_hidden, d])?,
+            "shared_out" => self.matrix(R::MoeSharedW2, at, [d, m.shared_hidden])?,
             _ => {
                 let Some((expert, side)) = name.strip_prefix("experts.").and_then(|r| r.split_once('.')) else { return Ok(None) };
                 let Some(e) = expert.parse().ok().filter(|e: &usize| *e < m.experts) else { return Ok(None) };
@@ -198,9 +203,9 @@ impl<'a> Artifact<'a> {
     fn ngram(&self, name: &str, at: Layer) -> Found {
         let (d, Some(n)) = (self.config.dim, &self.config.ngram) else { return Ok(None) };
         let streams = self.config.branches * d;
-        let norm = |i: usize| -> Found { Ok(Some(self.bf16(R::NgramNorms, at, &[3, streams])?[i * streams..][..streams].to_vec())) };
+        let norm = |i: usize| -> Found { Ok(Some(self.factors(R::NgramNorms, at, &[3, streams])?[i * streams..][..streams].to_vec())) };
         match name {
-            "input" => self.int4(R::NgramProj, at, [streams + d, n.embed_dim]).map(Some),
+            "input" => self.matrix(R::NgramProj, at, [streams + d, n.embed_dim]).map(Some),
             "key_norm" => norm(0),
             "query_norm" => norm(1),
             "conv_norm" => norm(2),
@@ -237,7 +242,19 @@ impl<'a> Artifact<'a> {
         Ok(bf16_slice_to_f32(self.bytes(role, at, TensorFormat::RawBf16, shape, 2 * shape.iter().product::<usize>())?))
     }
 
-    fn int4(&self, role: R, at: Layer, [n, k]: [usize; 2]) -> Result<Vec<f32>, ArchError> {
+    /// The factors of norms.
+    fn factors(&self, role: R, at: Layer, shape: &[usize]) -> Result<Vec<f32>, ArchError> {
+        if self.int4 {
+            return self.bf16(role, at, shape);
+        }
+        Ok(f32_slice(self.bytes(role, at, TensorFormat::RawF32, shape, 4 * shape.iter().product::<usize>())?))
+    }
+
+    /// A linear.
+    fn matrix(&self, role: R, at: Layer, [n, k]: [usize; 2]) -> Result<Vec<f32>, ArchError> {
+        if !self.int4 {
+            return self.bf16(role, at, &[n, k]);
+        }
         if n % 16 != 0 || k % 32 != 0 {
             return Err(ArchError::BadShape(format!("{role:?} [{n}, {k}]: INT4 has tiles of 16 rows and groups of 32 columns")));
         }

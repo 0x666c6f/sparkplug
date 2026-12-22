@@ -18,6 +18,7 @@ pub mod k15;
 mod k16;
 pub mod mem;
 mod tree;
+pub mod v3;
 
 use std::collections::BTreeMap;
 
