@@ -138,7 +138,7 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--no-dual-stream", e.no_dual_stream),
         ("--step-batch", e.step_batch != 8),
         ("--mtp-full-batch", e.mtp_full_batch != 3),
-        ("--head-audit", e.head_audit != 0),
+        ("--head-audit", e.head_audit != sparkplug_core::engine::HeadConfig::default().audit_every),
         ("--precapture", e.precapture == PrecaptureArg::None),
         ("--expert-ring", e.expert_ring),
         ("--no-telemetry", e.no_telemetry),

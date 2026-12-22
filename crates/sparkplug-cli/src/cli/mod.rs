@@ -183,6 +183,14 @@ mod tests {
     }
 
     #[test]
+    fn head_audit_defaults_and_overrides() {
+        assert_eq!(engine_args(&["sparkplug", "serve", "m.splug"]).head_audit, 128);
+        for n in [0, 1, 17] {
+            assert_eq!(engine_args(&["sparkplug", "serve", "m.splug", "--head-audit", &n.to_string()]).head_audit, n);
+        }
+    }
+
+    #[test]
     fn profile_is_an_engine_flag_of_run_serve_and_bench() {
         use sparkplug_core::RuntimeProfile;
         let commands: [&[&str]; 3] =

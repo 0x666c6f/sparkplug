@@ -172,7 +172,7 @@ pub struct EngineArgs {
     pub drafts: crate::wire::drafter::DraftArgs,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is
     /// finished from the full logits and counted as a host step.
-    #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = 0)]
+    #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = sparkplug_core::engine::HeadConfig::default().audit_every)]
     pub head_audit: u32,
     /// Step programs as replayed CUDA graphs, or (`none`) launched kernel by kernel.
     #[arg(long, env = "SPARKPLUG_PRECAPTURE", default_value = "default")]

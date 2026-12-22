@@ -783,8 +783,10 @@ Against steps of one Spark (tests "one_number_takes_the_launches_into_the_graph"
 | K = 2 | two, 411c82a | 18.45 | 18.45 | the bandwidth is fitted here |
 
 The K = 0 steps are close to the roofline's 15.14 ms, and under it on two lanes, because they stream less: the
-engine reads the certified Q2 screen of the head (252 MB), and the full head (466 MB) only where the
-certificate fails, 2 times in 255 steps. The roofline of `lossless_k0` reads the full head.
+engine read the Q2 screen (252 MB) and fell back to the full head (466 MB) twice in 255 steps.
+The tuned margin of 10.0 has empirical validation but no [certified bound](V2_SHORTLIST_QUANT.md).
+By default the engine now checks every 128th screened step against the full head and uses the
+full-head result on disagreement. Misses between audits can go undetected. The roofline of `lossless_k0` reads the full head.
 
 Two more checks that nothing was fitted to: an nsys profile of the one-lane step agrees stage by stage,
 within 2.1% in the trunk and 6% in the drafts; and one lane at TP = 2 takes to the nanosecond as long as the
