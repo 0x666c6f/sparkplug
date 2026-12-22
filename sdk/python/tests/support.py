@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Union
 from urllib.parse import urlsplit
@@ -31,15 +32,20 @@ import scripted  # noqa: E402
 from sparkplug_client import AsyncClient, AsyncStream, Client, Stream  # noqa: E402
 
 DESCRIPTION = REPOSITORY / "sdk/openapi.json"
+# The client and the file are for a server that has the chat formats of Muse-Glimmer and Qwen4. In a checkout
+# with an older one, what that one cannot do is skipped.
+NEW = (REPOSITORY / "crates/sparkplug-cli/src/chat_format.rs").exists()
+needs_the_new_server = unittest.skipUnless(NEW, "the server of this checkout is older than this")
 _directory = tempfile.mkdtemp(prefix="sparkplug-sdk-")
 atexit.register(shutil.rmtree, _directory, ignore_errors=True)
 
 
 @functools.lru_cache(maxsize=None)
 def built() -> Dict[str, str]:
-    """The programs of this checkout, by name: `sparkplug`, and `loadprobe`, which writes the tiny fixture."""
+    """The programs of this checkout, by name: `sparkplug`, and those that write the models of the Rust tests."""
     cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
     command = [cargo, "build", "--locked", "-p", "sparkplug-cli", "-p", "sparkplug-format", "--bin", "sparkplug", "--example", "loadprobe"]
+    command += ["--example", "fixture_checkpoint"] if NEW else []
     done = subprocess.run([*command, "--message-format=json"], cwd=REPOSITORY, stdout=subprocess.PIPE, text=True, check=True)
     messages = map(json.loads, done.stdout.splitlines())
     return {m["target"]["name"]: m["executable"] for m in messages if m.get("executable")}
@@ -55,6 +61,15 @@ def tiny_fixture() -> Path:
     artifact = new_directory() / "tiny.splug"
     subprocess.run([built()["loadprobe"], "make", artifact, "--index-mib", "1", "--sections", "0"], stdout=subprocess.DEVNULL, check=True)
     return artifact
+
+
+@functools.lru_cache(maxsize=None)
+def small_model(kind: str) -> Path:
+    """The model of the Rust tests that is built like Muse-Glimmer (`muse`) or Qwen4 (`qwen4-fp8`), with the chat format of that and a
+    small tokenizer. What it says is random as well."""
+    directory = new_directory()
+    made = subprocess.run([built()["fixture_checkpoint"], kind, "7", directory], stdout=subprocess.PIPE, text=True, check=True)
+    return scripted.convert(Path(built()["sparkplug"]), Path(made.stdout.strip()), directory / "model.splug")
 
 
 def scripted_model(user: Sequence[str], tool: Sequence[str] = (), **more: Sequence[str]) -> Path:

@@ -25,6 +25,10 @@ from ._errors import (
     UnavailableError,
     UnsupportedError,
 )
+from ._formats import ChatFormat, Prompt
+from ._mistral import MISTRAL
+from ._muse import MUSE_GLIMMER
+from ._qwen4 import QWEN4
 from ._tools import ToolCall, function_tool
 
 __all__ = [
@@ -35,13 +39,18 @@ __all__ = [
     "BadRequestError",
     "ChatAnswer",
     "ChatChoice",
+    "ChatFormat",
     "Chunk",
     "Client",
     "Completion",
     "CompletionChoice",
     "ContextLengthError",
+    "MISTRAL",
+    "MUSE_GLIMMER",
     "Model",
     "NotFoundError",
+    "Prompt",
+    "QWEN4",
     "QueueFullError",
     "RequestTooLargeError",
     "Response",

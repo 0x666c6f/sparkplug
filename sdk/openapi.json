@@ -44,6 +44,11 @@
         ],
         "summary": "Answers a conversation",
         "description": "The server keeps nothing between two requests: each has the whole conversation, and what it shares with an earlier one comes from the prefix cache.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/traceparent"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -135,6 +140,11 @@
         ],
         "summary": "Goes on with a text",
         "description": "There is no conversation around it: no reasoning, no tool calls, and control tokens are left out.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/traceparent"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -222,6 +232,11 @@
         ],
         "summary": "Answers a conversation of items",
         "description": "A chat by OpenAI's newer interface: what goes in is a list of items instead of messages, and what comes out too.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/traceparent"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -594,7 +609,7 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "The text format 0.0.4 of Prometheus.",
+            "description": "The text format 0.0.4 of Prometheus. `docs/API_AND_CLI.md` lists the series in §6.8.",
             "content": {
               "text/plain": {
                 "schema": {
@@ -617,6 +632,17 @@
         "type": "http",
         "scheme": "bearer",
         "description": "For a server that runs with `--api-key`."
+      }
+    },
+    "parameters": {
+      "traceparent": {
+        "name": "traceparent",
+        "in": "header",
+        "schema": {
+          "type": "string"
+        },
+        "example": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "description": "The caller's span, as W3C Trace Context writes it: what the server records of the request becomes part of that trace. One that is malformed counts as none, and so do two."
       }
     },
     "responses": {
@@ -1376,7 +1402,7 @@
               "boolean",
               "null"
             ],
-            "description": "Of the last message: the answer goes on with it instead of beginning anew.",
+            "description": "Of the last message: the answer goes on with it instead of beginning anew. Only NemoChonk has this.",
             "x-sparkplug-extension": true
           }
         },
@@ -1595,7 +1621,7 @@
                 "type": "null"
               }
             ],
-            "description": "`auto`: the model decides (the default). `none`: it does not see the tools. `required` (or `any`): it has to call one. An object: it has to call this one."
+            "description": "`auto`: the model decides (the default). `none`: it does not see the tools. `required` (or `any`): it has to call one; Muse-Glimmer can only be told so if there is one tool. An object: it has to call this one."
           },
           "reasoning_effort": {
             "type": [
@@ -1604,12 +1630,15 @@
             ],
             "enum": [
               "none",
+              "off",
               "low",
+              "medium",
               "high",
+              "xhigh",
               "max",
               null
             ],
-            "description": "How much the model thinks before it answers. Default: `--default-reasoning-effort`, `high` unless set. A model with a chat format of its own has its own words."
+            "description": "How much the model thinks before it answers. Each model knows some of these words, and the server refuses the others: NemoChonk `none`, `low`, `high` and `max`; Qwen4 `none` or `off`, `low`, `high` and `xhigh`; Muse-Glimmer `low`, `medium`, `high` and `xhigh`. Default: `--default-reasoning-effort` for NemoChonk, which is `high` unless set, `high` for Qwen4 and `xhigh` for Muse-Glimmer."
           },
           "response_format": {
             "anyOf": [
@@ -1636,7 +1665,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether the answer goes on with the last message, which is the assistant's. As `prefix` in that message.",
+            "description": "Whether the answer goes on with the last message, which is the assistant's. As `prefix` in that message. Only NemoChonk has this.",
             "x-sparkplug-extension": true
           },
           "chat_template_kwargs": {
@@ -1645,7 +1674,7 @@
               "null"
             ],
             "additionalProperties": true,
-            "description": "The switches of the chat template, for a model that has a chat format of its own.",
+            "description": "The switches of the chat template: `enable_thinking` and `preserve_thinking` for Qwen4, `current_date` for Muse-Glimmer. They refuse any other. NemoChonk has none, and does not look at this.",
             "x-sparkplug-extension": true
           }
         },
@@ -1666,7 +1695,7 @@
             "$ref": "#/components/schemas/Content"
           }
         },
-        "description": "What the answer is going to be for the most part, e.g. the file that is to be edited. It is there to make the answer faster and never changes it."
+        "description": "What the answer is going to be for the most part, e.g. the file that is to be edited. It is there to make the answer faster and never changes it. A server without `--host-drafter hybrid` does nothing with it."
       },
       "ChatCompletionRequest": {
         "allOf": [
@@ -2228,7 +2257,7 @@
                     "minItems": 1
                   }
                 ],
-                "description": "What the text goes on from: a text, token ids, or a list of either, whose texts go on side by side."
+                "description": "What the text goes on from: a text, token ids, or a list of either, whose texts go on side by side. The name of a control token in a text is a text to NemoChonk, and that token to Qwen4 and Muse-Glimmer."
               },
               "max_tokens": {
                 "type": [
@@ -2890,8 +2919,11 @@
                     ],
                     "enum": [
                       "none",
+                      "off",
                       "low",
+                      "medium",
                       "high",
+                      "xhigh",
                       "max",
                       null
                     ],
@@ -3044,7 +3076,7 @@
                   "null"
                 ],
                 "additionalProperties": true,
-                "description": "The switches of the chat template, for a model that has a chat format of its own.",
+                "description": "The switches of the chat template: `enable_thinking` and `preserve_thinking` for Qwen4, `current_date` for Muse-Glimmer. They refuse any other. NemoChonk has none, and does not look at this.",
                 "x-sparkplug-extension": true
               },
               "previous_response_id": {
@@ -3530,8 +3562,11 @@
                 ],
                 "enum": [
                   "none",
+                  "off",
                   "low",
+                  "medium",
                   "high",
+                  "xhigh",
                   "max",
                   null
                 ]

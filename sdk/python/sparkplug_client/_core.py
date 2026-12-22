@@ -8,7 +8,8 @@ import ssl
 from typing import Any, Dict, List, Mapping, Optional, Type, Union
 from urllib.parse import quote, urlsplit
 
-from ._errors import NotFoundError, SparkplugError, TransportError, error_of_reply
+from ._errors import BadRequestError, NotFoundError, SparkplugError, TransportError, error_of_reply
+from ._formats import Control, Prompt
 from ._http import Reply, request_bytes, seconds_of
 from ._net import Address, AsyncConnection, BlockingConnection
 
@@ -127,7 +128,7 @@ class Core:
     async def generate(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
         """Asks for an answer in one piece."""
         try:
-            return await self.ask("POST", path, await self._with_model(body))
+            return await self.ask("POST", path, await self._ready(body))
         except NotFoundError:
             self._found_model = None  # The server may have been started again with another one.
             raise
@@ -140,20 +141,57 @@ class Core:
     async def model(self, id: str) -> Dict[str, Any]:
         return await self.ask("GET", f"/v1/models/{quote(id)}")
 
-    async def _with_model(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        """Names the model of a request that names none: the client's, else the one the server has."""
+    async def _ready(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Names the model of a request that names none: the client's, else the one the server has. A prompt
+        that is laid out goes there as tokens: a text could not say which of its words are control tokens."""
+        if isinstance(body.get("prompt"), Prompt):
+            body = {**body, "prompt": (await self.tokenize({"prompt": body["prompt"]}))["tokens"]}
         if "model" in body:
             return body
         if self._model is None and self._found_model is None:
             self._found_model = (await self.models())[0]["id"]
         return {"model": self._model or self._found_model, **body}
 
+    # -- Tokens ---------------------------------------------------------------------------------------
+
+    async def tokenize(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """What `/tokenize` says of a text or a conversation. Of a prompt that is laid out it is asked for
+        each text, since no token goes across the ends of one. The control tokens have to be where the
+        format says: else the server has another model, and would read something else in the prompt."""
+        prompt = body.get("prompt")
+        if not isinstance(prompt, Prompt):
+            return await self.ask("POST", "/tokenize", body)
+        ids = prompt.format.control_tokens
+        parts = [part for piece in prompt.pieces for part in ([piece] if isinstance(piece, Control) else prompt.format.apart(piece))]
+        controls = list(dict.fromkeys(part for part in parts if isinstance(part, Control)))
+        try:
+            names = (await self.ask("POST", "/detokenize", {"tokens": [ids[name] for name in controls]}))["prompt"]
+        except BadRequestError:
+            names = None  # It has fewer tokens than that.
+        if names != "".join(controls):
+            raise ValueError(f"this is a prompt for {prompt.format.name}, and the server has a model with other control tokens")
+        # A prompt without any text is asked for as well: the reply says how long one can be.
+        texts = list(dict.fromkeys(part for part in parts if not isinstance(part, Control))) or [""]
+        replies = {text: await self.ask("POST", "/tokenize", {**body, "prompt": text, "add_special_tokens": False}) for text in texts}
+        tokens: List[int] = []
+        strings: List[str] = []
+        for part in parts:
+            control = isinstance(part, Control)
+            tokens += [ids[part]] if control else replies[part]["tokens"]
+            strings += [str(part)] if control else replies[part]["token_strs"] or []
+        return {
+            "count": len(tokens),
+            "max_model_len": replies[texts[0]]["max_model_len"],
+            "tokens": tokens,
+            "token_strs": strings if body.get("return_token_strs") else None,
+        }
+
     # -- Streams --------------------------------------------------------------------------------------
 
     async def stream(self, path: str, body: Dict[str, Any], options: Mapping[str, Any]) -> Reply:
         """Asks for an answer as it is written."""
         try:
-            return await self.open("POST", path, {**await self._with_model(body), "stream": True, **options})
+            return await self.open("POST", path, {**await self._ready(body), "stream": True, **options})
         except NotFoundError:
             self._found_model = None
             raise

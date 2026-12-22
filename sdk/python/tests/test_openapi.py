@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 from schema import Schemas
-from support import DESCRIPTION, Server, built, new_directory, scripted_model, tiny_fixture, wait_until
+from support import DESCRIPTION, Server, built, needs_the_new_server, new_directory, scripted_model, small_model, tiny_fixture, wait_until
 
 DOCUMENT = json.loads(DESCRIPTION.read_text())
 SCHEMAS = Schemas(DOCUMENT)
@@ -235,6 +235,12 @@ def in_place(items: Dict[str, Any], value: Any) -> List[Any]:
     return [value]
 
 
+def effort_of(body: Dict[str, Any]) -> Any:
+    """The reasoning effort that a request asks for."""
+    reasoning = body.get("reasoning")
+    return reasoning.get("effort") if isinstance(reasoning, dict) else body.get("reasoning_effort")
+
+
 # The logit of `</s>` is raised above all others, so that an answer ends with its first token.
 SHORT = {"temperature": 0, "logit_bias": {"2": 100}}
 REQUESTS = {
@@ -259,6 +265,11 @@ NOT_LOOKED_AT = {
     RESPONSES: {"store", "chat_template_kwargs"},
     "/tokenize": {"chat_template_kwargs"},
     "/detokenize": set(),
+}
+# The efforts that each model knows, which the description of the field lists.
+EFFORTS = {
+    model: re.findall(r"`(\w+)`", words)
+    for model, words in re.findall(r"([\w-]+) ((?:`\w+`(?:, | and | or )?){4,})", SCHEMAS.at("#/components/schemas/Conversation/properties/reasoning_effort")["description"])
 }
 # Rules about several fields at once, which the file has in words only: what the server says to who breaks one.
 RULES = (
@@ -289,7 +300,7 @@ class Requests(unittest.TestCase):
                     continue
                 if not wrong and reply.status == 400 and re.search("|".join(RULES), reply.json["error"]["message"]):
                     continue
-                expected = [400] if wrong else [200, 404] if name == "model" else [200]
+                expected = [400] if wrong or effort_of(body) not in (None, *EFFORTS["NemoChonk"]) else [200, 404] if name == "model" else [200]
                 with self.subTest(name, value=body[name]):
                     self.assertIn(reply.status, expected, f"by the file: {wrong or 'it fits'}; by the server: {reply.body[:500]!r}")
 
@@ -313,6 +324,37 @@ class Requests(unittest.TestCase):
 
     def test_detokenize(self):
         self.compare("/detokenize")
+
+    @needs_the_new_server
+    def test_what_other_models_know(self):
+        """What the file says in words about Muse-Glimmer and Qwen4."""
+        self.assertEqual(EFFORTS.keys(), {"NemoChonk", "Qwen4", "Muse-Glimmer"})
+        listed = SCHEMAS.at("#/components/schemas/Conversation/properties/reasoning_effort")["enum"]
+        self.assertEqual({effort for efforts in EFFORTS.values() for effort in efforts}, set(listed) - {None})
+        tools = [{"type": "function", "function": {"name": name}} for name in ("f", "g")]
+        begun = {"role": "assistant", "content": "x"}
+        for kind, model, switches in [("muse", "Muse-Glimmer", {"current_date": "2026-12-22"}), ("qwen4-fp8", "Qwen4", {"enable_thinking": False, "preserve_thinking": False})]:
+            with self.subTest(model), Server(small_model(kind)) as server:
+                it = Asker(server)
+
+                def tokens(status: int = 200, **more: Any) -> Any:
+                    reply = it.send("POST", "/tokenize", {"messages": [USER, {**begun, "reasoning": "y"}, USER], **more})
+                    self.assertEqual(reply.status, status, f"{more}: {reply.body!r}")
+                    return reply.json.get("tokens")
+
+                for effort in set(listed) - {None}:
+                    tokens(200 if effort in EFFORTS[model] else 400, reasoning_effort=effort)
+                self.assertEqual(tokens(), tokens(reasoning_effort="xhigh" if kind == "muse" else "high"))
+                for name, value in switches.items():
+                    self.assertNotEqual(tokens(), tokens(chat_template_kwargs={name: value}), name)
+                tokens(400, chat_template_kwargs={"other": 1})
+                tokens(tools=tools[:1], tool_choice="required")
+                tokens(400 if kind == "muse" else 200, tools=tools, tool_choice="required")
+                tokens(400, messages=[USER, begun], continue_final_message=True)
+                tokens(400, messages=[USER, {**begun, "prefix": True}])
+                # The name of a control token is that token here, and a text to NemoChonk.
+                end = "<|eot|>" if kind == "muse" else "<|im_end|>"
+                self.assertEqual(len(it.ask("/tokenize", {"prompt": end, "add_special_tokens": False}).json["tokens"]), 1)
 
 
 # -- Replies ------------------------------------------------------------------------------------------
@@ -366,6 +408,7 @@ def damaged(artifact: Any) -> Any:
     return copy
 
 
+@needs_the_new_server
 class Replies(unittest.TestCase):
     """Requests of every kind. Each reply has to be as the file describes it, with nothing in it that the
     file does not have; and all that the file describes has to be seen, but for what `UNSEEN` names."""
@@ -425,6 +468,10 @@ class Replies(unittest.TestCase):
             *({"text": {"verbosity": verbosity}} for verbosity in ("low", "medium", "high")),
         ]:
             tiny.ask(RESPONSES, {"input": "x", "max_output_tokens": 1, **SHORT, **body})
+        for kind, model in [("muse", "Muse-Glimmer"), ("qwen4-fp8", "Qwen4")]:
+            other = self.serve(small_model(kind))
+            for effort in EFFORTS[model]:
+                other.ask(RESPONSES, {"input": "x", "max_output_tokens": 1, "reasoning": {"effort": effort}})
 
     def the_examples_of_the_file(self) -> None:
         tiny = self.serve(tiny_fixture())
