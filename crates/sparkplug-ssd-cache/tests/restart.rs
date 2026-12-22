@@ -64,7 +64,14 @@ impl Life {
                 static BUILD: OnceLock<String> = OnceLock::new();
                 let build = BUILD.get_or_init(|| this_build().unwrap());
                 let ns = namespace(a.header.uuid, a.arch(), a.recipe(), &geometry, backend.caps(), build, &router).unwrap();
-                let cfg = SsdCacheConfig { idle_delay: Duration::ZERO, segment_bytes: 16 << 20, chunk_bytes: 1 << 20, ..Default::default() };
+                let cfg = SsdCacheConfig {
+                    idle_delay: Duration::ZERO,
+                    segment_bytes: 16 << 20,
+                    chunk_bytes: 1 << 20,
+                    // The test is about restarts, not about how full the drive is it runs on.
+                    min_free_bytes: 0,
+                    ..Default::default()
+                };
                 let (pool, report) = SsdStatePool::open(ram, dir, &ns, cfg).unwrap();
                 assert!(report.is_some(), "the fixture has GDP state");
                 let pool = SharedPool::new(pool);
