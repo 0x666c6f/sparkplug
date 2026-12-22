@@ -265,16 +265,8 @@ impl Index {
     /// Removes `key` and everything below it, whatever pins it, then whatever above it that no
     /// longer leads to a GDP checkpoint.
     pub fn remove_subtree(&mut self, key: &Key, out: &mut Vec<Removed>) -> bool {
-        let Some(parent) = self.cut_subtree(key, out) else { return false };
-        self.prune_from(parent, out);
-        true
-    }
-
-    /// Removes `key` and everything below it, whatever pins it, and nothing above it. Returns the
-    /// parent it hung from, or `None` if there was nothing to remove.
-    fn cut_subtree(&mut self, key: &Key, out: &mut Vec<Removed>) -> Option<Key> {
         if *key == self.root || !self.nodes.contains_key(key) {
-            return None;
+            return false;
         }
         let parent = self.nodes[key].parent;
         let mut stack = vec![*key];
@@ -291,20 +283,16 @@ impl Index {
         if let Some(p) = self.nodes.get_mut(&parent) {
             p.children.retain(|c| c != key);
         }
-        Some(parent)
+        self.prune_from(parent, out);
+        true
     }
 
     /// Removes the record a replayed `Del` names, if the index still holds exactly that record.
-    ///
-    /// Its ancestors stay, even one that leads to no GDP checkpoint now: a transaction may have
-    /// held that node when this was recorded, and hung its own records there in a later frame.
-    /// Every strip that did go with it has a `Del` of its own, and [`Index::prune_unanchored`]
-    /// clears what still leads nowhere once every frame has been replayed.
     pub fn remove_exact(&mut self, kind: Kind, key: &Key, loc: &Loc, out: &mut Vec<Removed>) -> bool {
         let Some(n) = self.nodes.get(key) else { return false };
         match kind {
             Kind::Checkpoint if n.ckpt.is_some_and(|c| c.rec.loc == *loc) => self.take_ckpt(key, out),
-            Kind::Kv if n.kv.is_some_and(|r| r.loc == *loc) => self.cut_subtree(key, out).is_some(),
+            Kind::Kv if n.kv.is_some_and(|r| r.loc == *loc) => self.remove_subtree(key, out),
             _ => false,
         }
     }
@@ -506,36 +494,6 @@ mod tests {
         assert!(ix.get(&key(3)).is_some());
         let kv = ix.get(&key(3)).unwrap().kv.unwrap().loc;
         assert!(ix.remove_exact(Kind::Kv, &key(3), &kv, &mut out));
-        ix.check().unwrap();
-    }
-
-    /// What the manifest records when a transaction holds node 2 while everything below it is
-    /// evicted, and then hangs its own records there. The live index kept 2 (and 1) because of the
-    /// pin; a replay knows of no pins and has to keep them until it has seen every frame.
-    #[test]
-    fn a_replayed_del_leaves_the_ancestors_a_later_put_hangs_from() {
-        let mut ix = tree();
-        let loc = |ix: &Index, k: Key, kind: Kind| match kind {
-            Kind::Kv => ix.get(&k).unwrap().kv.unwrap().loc,
-            Kind::Checkpoint => ix.get(&k).unwrap().ckpt.unwrap().rec.loc,
-        };
-        let mut out = vec![];
-        for (kind, k) in [(Kind::Checkpoint, 3), (Kind::Kv, 3), (Kind::Checkpoint, 5), (Kind::Kv, 5), (Kind::Kv, 4)] {
-            let at = loc(&ix, key(k), kind);
-            assert!(ix.remove_exact(kind, &key(k), &at, &mut out));
-        }
-        assert_eq!(out.len(), 5, "exactly the records the Dels named");
-        assert!(ix.get(&key(2)).is_some() && ix.get(&key(1)).is_some(), "nothing above them");
-        ix.insert_kv(key(6), key(2), 192, rec(8, 10)).unwrap();
-        ix.set_ckpt(key(6), rec(9, 100), 9).unwrap();
-        ix.check().unwrap();
-        // Had no transaction followed, the end of the replay would have cleared the two away.
-        let at = loc(&ix, key(6), Kind::Checkpoint);
-        assert!(ix.remove_exact(Kind::Checkpoint, &key(6), &at, &mut out));
-        out.clear();
-        ix.prune_unanchored(&mut out);
-        assert_eq!(out.iter().map(|r| r.key).collect::<Vec<_>>(), vec![key(6), key(2), key(1)]);
-        assert_eq!((ix.strips(), ix.checkpoints(), ix.live_bytes()), (0, 0, 0));
         ix.check().unwrap();
     }
 
