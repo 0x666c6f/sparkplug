@@ -450,14 +450,14 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
    `sm_121a`), behind an architecture trait with a second, tiny adapter so the trait is exercised from day one.
 2. Version 1 is text-only. The vision encoder is not converted, stored or served.
 3. Multi-slot continuous batching: up to `--max-concurrency` requests (default 8, 1 … 16) are active at
-   once, one slot each, admitted in arrival order from a bounded FIFO queue; one engine thread advances
-   the active requests by one prefill pass and one decode step of every decoding slot per tick. Decode
+   once, one slot each, admitted in arrival order from a bounded FIFO queue; one engine thread runs, per
+   tick, one prefill pass, or a few short ones, and then one decode step of every decoding slot. Decode
    runs a CUDA graph per batch size (B = 1 … 8), with K = 2 for up to three slots and K = 1 for more; a
    single active request runs the dedicated B = 1 fast path (the full-step graph with K = 2). No
-   pre-emption or priority
-   ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
-4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a 30-function
-   C interface ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).
+   pre-emption or priority ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
+4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a C
+   interface of 34 functions, and 8 more for the levers and the step-graph scaffold
+   ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).
 5. The engine is token-in, token-out; chat templates, parsers and stop strings live in the server crate.
 
 **Weights**
@@ -589,6 +589,7 @@ Plan, verification seams and effort: [ROADMAP.md](ROADMAP.md).
 | T-TOK | server | golden corpus: rendered token ids equal `mistral_common`'s for every case | no |
 | E-1…E-8 | S1 | invariants I1–I8 of the request state machine, including cancellation at every state | no |
 | B-1…B-6 | S1 | multi-slot batching: interleaved requests equal isolated runs, admission bounded by slots, `max_concurrency = 1` is strict FIFO, prefix fork from a busy slot, slot id in the control block, batch size and mode recorded | no |
+| S-1…S-9 | S1 | scheduling at c4, c8 and c16: one short prefill pass at most between two tokens of a stream, or short prompts that share its time, full passes when nobody waits, turns that neither hold a short prompt up nor starve a long one, bursts and closed loops of slots + queue never refused, mixed traffic with cancellations equal to isolated runs | no |
 | T-1…T-5 | S1 | telemetry: mode / `mean_a` / ITL per request, cache outcomes split TTFT, JSONL flight record, sub-ms Prometheus buckets, off switch | no |
 | E-9 | S1 | prefix cache: restore point, tail recompute, fork vs in-place, eviction order, budget | no |
 | E-10 | S1 | resumed generation is token-identical to uninterrupted generation | no (and yes, repeated on GPU) |

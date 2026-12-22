@@ -1,7 +1,7 @@
-//! sparkplug-tp: the transport seam of tensor parallelism over two DGX Sparks (ROADMAP.md §11
-//! track 1, ADR-009).
+//! sparkplug-tp: tensor parallelism over two DGX Sparks (ROADMAP.md §11 track 1, ADR-009) —
+//! the transport seam, and everything about TP = 2 that a CPU can settle.
 //!
-//! Three things live here, and nothing in the engine depends on any of them yet:
+//! Nothing in the engine depends on this crate yet, and nothing in it needs a GPU or a link:
 //!
 //! - [`dl`] and [`provider`]: `libibverbs` and `libnccl` are found with `dlopen` at run time.
 //!   The crate links neither; a machine without them, or without an RDMA device, gets a
@@ -13,14 +13,50 @@
 //! - [`allreduce`], [`session`] and [`projection`]: the one-shot and ring all-reduce, a toy
 //!   rank-split decode loop that falls back to one rank after a fault, and the step-time model
 //!   behind the figures of ADR-009.
+//! - [`rankview`]: the rank views of every tensor of NemoChonk-Nano-95B-A7B — which rows,
+//!   columns, experts and state each rank computes — with the bytes a rank holds and the bytes
+//!   it streams per step, and the exchange points of the step graph.
+//! - [`collective`]: all-reduce, reduce-scatter and all-gather of two ranks as one
+//!   double-buffered state machine per exchange point, over any [`Transport`].
+//! - [`simlink`]: a two-rank loopback in virtual time, for timing that must not depend on the
+//!   machine a test runs on.
+//! - [`rankops`]: the CPU reference of the operations a rank view cuts, on one rank and on two.
+//!   `tests/parity.rs` holds the two against each other.
+//! - [`overlap`]: a step on one time axis — kernels at the roofline, exchanges over the link —
+//!   under the blocking schedule of ADR-009 and under one that hides exchanges behind work.
+//! - `tcp` (Linux): `TcpTransport`, the [`Transport`] between processes — loopback or LAN —
+//!   with one `TCP_NODELAY` connection per pair of ranks, frames sent from the caller's buffer
+//!   and received straight into the mailbox, a handshake that refuses a peer with another plan,
+//!   and prompt errors when a peer dies. The CPU stand-in for the RDMA WRITE data plane.
+//! - `verbs` (feature `rdma`, off by default): `#[repr(C)]` mirrors of `<infiniband/verbs.h>`,
+//!   still loaded with `dlopen`, and the discovery of Mellanox adapters, ConnectX-7 included, in
+//!   the manner of `ibv_devinfo`.
+//! - [`bench`](mod@bench): ping-pong and all-reduce timing over any [`Transport`], every exchange checked;
+//!   the `sparkplug-tp-bench` binary runs it between two processes.
+//!
+//! What these found is in `docs/V2_TP2_NOTES.md` and `docs/V2_RDMA_TRANSPORT.md`;
+//! `examples/tp2_report.rs` prints the figures of the first.
 pub mod allreduce;
+pub mod bench;
+pub mod collective;
 pub mod dl;
+pub mod overlap;
 pub mod projection;
 pub mod provider;
+pub mod rankops;
+pub mod rankview;
 pub mod session;
+pub mod simlink;
+#[cfg(target_os = "linux")]
+pub mod tcp;
 pub mod transport;
+#[cfg(feature = "rdma")]
+pub mod verbs;
 
 pub use allreduce::{all_reduce, Algorithm};
+pub use collective::{Collectives, Op};
+#[cfg(target_os = "linux")]
+pub use tcp::{RecvMode, TcpOptions, TcpTransport};
 pub use transport::{Fabric, Link, Loopback, MockEndpoint, Transport};
 
 use std::fmt;

@@ -15,6 +15,9 @@ pub enum Json {
     Array(Vec<Json>),
     /// Fields in the order they are written.
     Object(Vec<(String, Json)>),
+    /// Written already, by [`Json::compact`]: what is kept for long takes about a fifth of the
+    /// memory this way.
+    Written(String),
 }
 
 impl Json {
@@ -51,7 +54,8 @@ impl Json {
         out
     }
 
-    fn write(&self, out: &mut String) {
+    /// [`Json::compact`], appended to `out`.
+    pub fn write(&self, out: &mut String) {
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -59,6 +63,7 @@ impl Json {
             Json::Float(f) if !f.is_finite() => out.push_str("null"),
             Json::Float(f) => pyjson::write_float(out, *f),
             Json::Str(s) => pyjson::write_str(out, s),
+            Json::Written(s) => out.push_str(s),
             Json::Array(a) => {
                 out.push('[');
                 for (i, v) in a.iter().enumerate() {
@@ -160,6 +165,7 @@ mod tests {
         assert_eq!(v.get("n"), Some(&Json::UInt(3)));
         assert_eq!(v.get("list").and_then(Json::as_array).map(<[Json]>::len), Some(2));
         assert_eq!(Json::from(String::from("s")).compact(), "\"s\"");
+        assert_eq!(Json::object([("a", Json::Written(v.compact())), ("b", 1u32.into())]).compact(), format!("{{\"a\":{text},\"b\":1}}"));
     }
 
     #[test]

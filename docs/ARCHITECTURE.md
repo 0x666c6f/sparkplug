@@ -72,9 +72,10 @@ sparkplug/
     ├── sparkplug-format/
     │   └── src/
     │       ├── lib.rs  header.rs  tables.rs  checksum.rs
-    │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs q2.rs
+    │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs fp8.rs q2.rs
     │       ├── reader.rs            # MmapStore (residency tiers)     memstore.rs  # MemStore
-    │       ├── tekken.rs  toktab.rs # Tekken tokenizer over META_TOKTAB
+    │       ├── tekken.rs  toktab.rs # the tokenizer over META_TOKTAB  tokenizer_json.rs  # Hugging Face's file
+    │       ├── chat/                # muse.rs qwen4.rs: the prompts of the models without Mistral's format
     │       └── convert/             # safetensors.rs chw25.rs plan.rs write.rs verify.rs
     ├── sparkplug-cuda/
     │   ├── build.rs                 # nvcc -arch=sm_121a -O3 -std=c++17 → libsparkplug_kernels.a
@@ -154,9 +155,10 @@ pub struct EngineParts {
 pub struct EngineConfig {
     pub max_context: u32,          // default 131_072; at most 524_288
     pub default_k: u8,             // 0 | 1 | 2; default 2
-    pub queue_capacity: usize,     // default 8 (waiting, not active)
+    pub queue_capacity: usize,     // default 8: requests waiting beside the active ones (§7.3)
     pub max_concurrency: u32,      // default 8, 1..=16: requests active at once (ADR-003 revised)
     pub max_prefill_rows: u32,     // default 8_192 (Spark A Track 2: +4.25 % at 8K prefill)
+    pub interleaved_prefill_rows: u32, // default 1_024: rows read between two tokens of the streams (§7.3)
     pub precapture: Precapture,    // Default | All | None
     pub router: RouterConfig,      // min_k 6, cum_mass 0.90, unpruned_blocks [27]
     pub head: HeadConfig,          // screen margin 10.0, cap 512, audit_every 0
@@ -403,8 +405,8 @@ pub trait Tokenizer: Send + Sync {
 
 The FIFO queue is the bounded command channel into the engine thread: there is no lock around the model.
 The engine thread admits requests from it in arrival order while fewer than
-`min(max_concurrency, slots)` are active and runs one **tick** at a time: each active request
-contributes one unit (a prefill pass of ≤ 8,192 rows, or a decode step), and the decoding requests of a
+`min(max_concurrency, slots)` are active and runs one **tick** at a time: a decode step for every request
+that decodes, then a prefill pass for one that does not yet, or for a few with little to read (§7.3). The decoding requests of a
 tick form one batch (`BatchPlan`: slot ids, graph batch size, MTP K) — continuous batching without a
 separate scheduler thread ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). With one active
 request the tick is the **B = 1 fast path**: nothing is re-planned, the control block and slot record are
@@ -418,10 +420,11 @@ for the engine thread, is not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
 
 ## 5. The FFI
 
-The C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **19 runtime
-functions + 14 launchers = 33 functions** (15 runtime functions as designed, the residency probe's
-`spk_rt_stream_read`, added in M0 pass 3, and three for the dual stream, added in M2). `sparkplug_m2.h`
-beside it adds ten: the step-graph glue, the variants of levers L1–L4 and a test's view of K14's weights
+The C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **20 runtime
+functions + 14 launchers = 34 functions** (15 runtime functions as designed, the residency probe's
+`spk_rt_stream_read`, added in M0 pass 3, three for the dual stream, added in M2, and `spk_rt_crc32c`, with
+which the loader checks device copies of the weights). `sparkplug_m2.h` beside it adds eight: the step-graph
+glue, the variants of levers L1, L2 and L4 and a test's view of K14's weights
 ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)). Nothing else crosses the language line. All structs are plain
 old data, fixed layout, little-endian, with explicit padding; `build.rs` emits `static_assert`s for every
 size and field offset against the Rust `#[repr(C)]` mirrors in `sparkplug-core::backend`.
@@ -765,13 +768,23 @@ Rules:
      │ fatal             │  └───────────────────────────────────┘
      ▼                   │ shutdown()                           │ shutdown()
   Failed ◄───────────────┴──────────────► Draining ◄────────────┘
-  (any CUDA fault)                           │ active request done or deadline
+  (any fault)                                │ active request done or deadline
                                              ▼
                                           Stopped
 ```
 
 `/healthz` is 200 only in `Ready` and `Busy`. `Failed` is terminal: the process exits non-zero after
 flushing error responses; there is no in-process recovery from a CUDA fault.
+
+A *fault* is a device error, a numeric fault (§9.4) or a panic on the engine thread; the engine does not
+tell them apart. The thread has one way out for all of them: it moves the engine to `Failed`, which no
+later transition replaces (a drain included), closes the queue, and gives every request — active,
+waiting, or halfway through its admission — its `Failed` event. A thread that ended in any other way
+without being asked to leaves the engine `Failed` too, so `/healthz` never reports an engine nobody runs.
+`Engine::failed()` resolves at that moment, and `Engine::drain` of a failed engine returns the fault.
+`serve` waits for the first and checks the second: it closes the listener, gives the connections 2 s to
+flush, writes the flight record and exits with code 9 ([API_AND_CLI.md](API_AND_CLI.md) §1.3), 10 s after
+the fault at the latest if the device no longer answers its own teardown.
 
 ### 7.2 Request state machine
 
@@ -788,7 +801,7 @@ flushing error responses; there is no in-process recovery from a CUDA fault.
 | `Queued` | waits in the FIFO queue | it reaches the head and fewer than `min(max_concurrency, slots)` requests are active |
 | `Admitted` | `Started` not yet sent; step control block and sampler configured | immediately |
 | `Restoring` | `StatePool::acquire`: longest-common-prefix match, restore point, GDP checkpoint copied into the ring, the slot's `SpkSlotView` written | restore copy enqueued |
-| `Prefilling` | eager passes of ≤ 8,192 rows over `[restore point, L − 1)`, `L` the prompt's length — none when the restore point is `L − 1`; a checkpoint at `L − 1`; then the first decode step, a window of one row holding the prompt's last token, which samples the first token | the first token is emitted (`Started`, then the first `Tokens`) |
+| `Prefilling` | eager passes over `[restore point, L − 1)`, `L` the prompt's length, one in each tick that is this request's turn, of ≤ 8,192 rows, or ≤ 1,024 while others decode (§7.3); none when the restore point is `L − 1`; a checkpoint at `L − 1`; then the first decode step, a window of one row holding the prompt's last token, which samples the first token | the first token is emitted (`Started`, then the first `Tokens`) |
 | `Decoding` | one decode step per tick, batched with the other decoding requests (§9) | stop token, `max_new_tokens`, context full, or cancellation |
 | `Finalizing` | commit, store the turn checkpoint, `StatePool::release` | done |
 
@@ -812,13 +825,37 @@ flushing error responses; there is no in-process recovery from a CUDA fault.
 
 ### 7.3 Admission and the batch tick
 
-The FIFO is bounded (`queue_capacity`, default 8, counting *waiting* requests). `submit` on a full queue
-returns `Rejected::QueueFull` (HTTP 429 with `Retry-After`). Up to `max_concurrency` (default 8, 1..16)
-requests are active at once, each on its own leased slot. There is no priority and no pre-emption; the
-only fairness rule is the tick: one prefill pass (≤ 8,192 rows, of the prompt that has had the fewest),
-then one decode step of every decoding slot, so prefills delay the other requests' next token by at most
-one pass, however many prompts wait. A client that disconnects while queued is removed; one that disconnects while active is cancelled
-at the next tick and its slot released.
+Up to `max_concurrency` (default 8, 1..16) requests are active at once, each on its own leased slot, and
+`queue_capacity` (default 8) more may wait. Beyond that `submit` returns `Rejected::QueueFull` (HTTP 429
+with `Retry-After`). The engine thread admits requests between two ticks, and a tick can take seconds, so
+the bound is on both numbers together:
+
+    active + queued ≤ min(max_concurrency, slots) + queue_capacity
+
+A request that a free slot is there for is therefore never refused because the engine has not got round to
+it. A slot is given back before the last event of its request goes out, so as many clients as the right
+side says, each with one request at a time, never see a 429.
+
+There is no priority and no pre-emption. The fairness rule is the tick:
+
+1. one prefill pass for one request that still has prompt to read — at most `max_prefill_rows` (8,192)
+   rows if nothing decodes, at most `interleaved_prefill_rows` (1,024) if anything does;
+2. if anything decodes, a pass for each of the shortest other prompts, as long as it ends the prompt and
+   the passes of the tick are together worth at most `interleaved_prefill_rows`. A pass is worth its rows
+   and 192 more, for what it costs whatever its length;
+3. one decode step for every decoding request, those included whose prompt ended in this tick, in as few
+   programs as their needs allow (§9). The requests that have waited longest are in the first program, so
+   nobody waits for more programs than there are others.
+
+The pass of rule 1 goes by turns to the request admitted first and to the one with the fewest rows left.
+So a stream's next token waits for one short pass at most, or for a few that take about as long, however
+many prompts arrive; prompts of one length are read one after the other, in arrival order; a short prompt
+behind a long one waits for about one pass; short ones that arrive together, such as follow-up turns whose
+history is cached, do not each wait for another step of every stream; and no prompt starves, because the
+first in line has every other turn at least.
+
+A client that disconnects while queued is removed; one that disconnects while active is cancelled at the
+next tick and its slot released, whether or not it had a turn.
 
 | Decoding requests B | Graph | Drafts a slot | Note |
 |---:|---|---:|---|
@@ -893,7 +930,8 @@ On `acquire(prompt)`:
    prefix is copied into it — `R × 5,940` B of arena plus one checkpoint — so that two conversations
    sharing only a system prompt do not destroy each other's state.
 5. Copy the checkpoint at `R` into ring entry `ring_base`; write the slot's `SpkSlotView` record.
-6. Prefill `[R, prompt.len)`: the **tail recompute**, at most 63 tokens plus whatever is genuinely new.
+6. Prefill `[R, prompt.len − 1)`: the **tail recompute**, at most 63 tokens plus whatever is genuinely new.
+   The prompt's last token is the input of the first decode step (§7.3).
 
 `cached_tokens = R` is reported in `Started` and in `usage.prompt_tokens_details.cached_tokens`. Telemetry
 classifies every lookup as `miss` (`R = 0`), `repeat` (the prompt is entirely a prefix of the slot's
@@ -1069,7 +1107,9 @@ keep — the definition under which the restriction is exact bit for bit
 ### 9.4 Faults
 
 Any non-zero `SpkStatus`, or `NUMERIC_FAULT` (a kernel saw a non-finite value in logits or state), fails
-every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`. A
+every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`
+(§7.1). The head a prefill ends with raises it as a step's does, so no request — the one-token warm-up of
+`serve --warmup` among them — is given a token sampled from logits that are not numbers. A
 failed capture (`SPK_E_CAPTURE`) for a non-default graph degrades that shape to eager mode and logs a
 warning. As built (§9.3), the default graph is no exception: starting does not depend on a capture, no
 warning is logged, and there is no `--allow-eager`.

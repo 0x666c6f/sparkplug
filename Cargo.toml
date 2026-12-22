@@ -11,6 +11,12 @@ members = [
     "crates/sparkplug-exl3",
     "crates/sparkplug-grammar",
     "crates/sparkplug-tp",
+    "crates/sparkplug-prune",
+    "crates/sparkplug-spec",
+    "crates/sparkplug-shortlist",
+    "crates/sparkplug-mxfp4s2",
+    "crates/sparkplug-eagle3",
+    "crates/sparkplug-dualstream",
     "tools/prod_bench",
 ]
 
@@ -26,6 +32,9 @@ sparkplug-format = { path = "crates/sparkplug-format" }
 sparkplug-cuda = { path = "crates/sparkplug-cuda" }
 sparkplug-models = { path = "crates/sparkplug-models" }
 sparkplug-server = { path = "crates/sparkplug-server" }
+sparkplug-spec = { path = "crates/sparkplug-spec" }
+sparkplug-mxfp4s2 = { path = "crates/sparkplug-mxfp4s2" }
+sparkplug-eagle3 = { path = "crates/sparkplug-eagle3" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
@@ -38,6 +47,7 @@ rayon = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 smallvec = "1"
+socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
 base64 = "0.22"
 tempfile = "3"

@@ -1,7 +1,7 @@
 //! `ModelArch`: an architecture is a program over kernel families (ARCHITECTURE.md §3.2).
 use std::collections::HashMap;
 
-use crate::backend::{Backend, Buf, Dev};
+use crate::backend::{Backend, Buf, Dev, SPK_MAX_BATCH};
 use crate::error::ArchError;
 use crate::ids::{ArchId, Position, RecipeId, TokenId};
 use crate::weights::{TensorFormat, TensorRole, WeightStore};
@@ -23,10 +23,59 @@ pub struct ArchSpec {
     pub d_model: u32,
     pub n_blocks: u16,
     pub max_context: u32,
+    /// The most drafts the artifact's MTP drafter makes for a window; 0 without one.
     pub max_k: u8,
+    /// The most drafts a window holds, whoever drafts them: the MTP drafter, or the host
+    /// (`engine::HostDrafter`). At least `max_k`; the state ring has room for its windows.
+    pub max_window_k: u8,
     pub bos: TokenId,
     pub eos: TokenId,
     pub dialect: ChatDialect,
+}
+
+/// The windows a step runs: up to `max_k` drafts behind the request's last token, over a state
+/// ring of `ring_entries` entries (ARCHITECTURE.md §9.3, docs/V2_SPEC_TREE.md §7.1).
+///
+/// Row `r` of a window writes ring entry `(ring_base + 1 + r) mod ring_entries`, and the entry at
+/// `ring_base` — the state before the window, where a refused row's successor resumes — has to
+/// outlive every row of it: `ring_entries ≥ rows + 1 = max_k + 2`. A longer ring costs one more GDP
+/// state per slot per entry and nothing else. The step control block holds a window of at most
+/// [`WindowLimits::MAX_ROWS`] rows (`window_ids`, `emit_ids`, `cand_count`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowLimits {
+    pub max_k: u8,
+    pub ring_entries: u8,
+}
+
+impl WindowLimits {
+    /// The rows of a window at most: `SpkStepCtl::window_ids`.
+    pub const MAX_ROWS: u32 = 8;
+    /// Version 1's windows: two MTP drafts over four ring entries.
+    pub const V1: WindowLimits = WindowLimits { max_k: 2, ring_entries: 4 };
+
+    /// Windows of up to `max_k` drafts over the shortest ring that holds them, and no shorter
+    /// than version 1's.
+    pub fn for_k(max_k: u8) -> Result<WindowLimits, ArchError> {
+        let ring = (max_k as u32 + 2).clamp(Self::V1.ring_entries as u32, u8::MAX as u32) as u8;
+        Self::with_ring(max_k, ring)
+    }
+
+    /// Windows of up to `max_k` drafts over a ring of `ring_entries` entries.
+    pub fn with_ring(max_k: u8, ring_entries: u8) -> Result<WindowLimits, ArchError> {
+        let rows = max_k as u32 + 1;
+        if rows > Self::MAX_ROWS {
+            return Err(ArchError::Unsupported(format!("windows of {rows} rows (at most {})", Self::MAX_ROWS)));
+        }
+        if (ring_entries as u32) < rows + 1 {
+            return Err(ArchError::Unsupported(format!("a state ring of {ring_entries} entries for windows of {rows} rows (at least {})", rows + 1)));
+        }
+        Ok(WindowLimits { max_k, ring_entries })
+    }
+
+    /// The rows of the largest window.
+    pub fn rows(&self) -> u32 {
+        self.max_k as u32 + 1
+    }
 }
 
 /// Per-token and per-sequence state sizes.
@@ -212,6 +261,17 @@ pub trait ModelArch: Send + Sync + 'static {
     fn state_geometry(&self) -> StateGeometry;
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan;
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError>;
+    /// Whether the program launches the dense GQA families K15 and K16 ([`Backend::launch_dense`]),
+    /// which a backend has only if [`Backend::has_dense_kernels`] says so.
+    fn needs_dense_kernels(&self) -> bool {
+        false
+    }
+    /// The most slots one step program of this architecture advances (`StepShape::entries`); the
+    /// engine forms no larger one, whatever the backend takes (`DeviceCaps::step_entries`). 1 for a
+    /// program with a kernel that has no entries.
+    fn max_step_entries(&self) -> u32 {
+        SPK_MAX_BATCH
+    }
 }
 
 pub trait BoundArch: Send {
@@ -252,5 +312,17 @@ mod tests {
         // A pass starting exactly on the grid excludes its start.
         assert_eq!(GridBitmap(1).positions(128), vec![192]);
         assert_eq!(GridBitmap(1).positions(100), vec![128]);
+    }
+
+    #[test]
+    fn a_window_needs_one_ring_entry_more_than_it_has_rows() {
+        assert_eq!(WindowLimits::for_k(2).unwrap(), WindowLimits::V1);
+        assert_eq!(WindowLimits::for_k(0).unwrap(), WindowLimits { max_k: 0, ring_entries: 4 });
+        assert_eq!(WindowLimits::for_k(7).unwrap(), WindowLimits { max_k: 7, ring_entries: 9 });
+        assert_eq!(WindowLimits::with_ring(5, 7).unwrap().rows(), 6);
+        assert!(WindowLimits::with_ring(5, 6).is_err(), "row 5 would overwrite the entry the window started from");
+        assert!(WindowLimits::with_ring(3, 255).is_ok(), "a longer ring only costs memory");
+        assert!(WindowLimits::for_k(8).is_err(), "nine rows do not fit the step control block");
+        assert!(WindowLimits::for_k(u8::MAX).is_err());
     }
 }

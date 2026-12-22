@@ -1,11 +1,12 @@
 //! `sparkplug convert` (API_AND_CLI.md §5, WEIGHT_FORMAT.md §8).
 use sparkplug_core::ids::RecipeId;
+use sparkplug_eagle3::{FcFormat, GraftError, GraftOptions};
 use sparkplug_format::convert::inspect::{inspect_json, inspect_text};
-use sparkplug_format::convert::{finish, stage, staged::Staged};
-use sparkplug_format::{dry_run, verify, ConvertOptions, FormatError, VerifyReport, VerifySources};
+use sparkplug_format::convert::{stage, Staged};
+use sparkplug_format::{dry_run, verify, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
 use crate::cli::ConvertArgs;
-use crate::fail::{Fail, Result, GATE_FAILED, IO, OK};
+use crate::fail::{Fail, Result, GATE_FAILED, IO, OK, SOURCE_MISMATCH, USAGE};
 
 /// `--verify` failures are gate failures (8); a file that cannot be read stays an I/O error (6).
 fn verification(e: FormatError) -> Fail {
@@ -36,12 +37,21 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         }
         return Ok(OK);
     }
-    let ckpt = a.from_safetensors.clone().ok_or_else(|| Fail::usage("convert needs --from-safetensors DIR (or --verify / --inspect FILE)"))?;
+    if a.eagle3.is_some() {
+        return graft(&a);
+    }
+    let ckpt = a
+        .from_safetensors
+        .clone()
+        .ok_or_else(|| Fail::usage("convert needs --from-safetensors DIR, --base FILE --eagle3 FILE, or --verify / --inspect FILE"))?;
     let out = a.output.clone().ok_or_else(|| Fail::usage("convert needs -o/--output FILE.splug"))?;
     if out.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(Fail::usage(format!("output {} must end in .splug", out.display())));
     }
-    let recipe = RecipeId::from_name(&a.recipe).ok_or_else(|| Fail::usage(format!("unknown recipe {:?} (w25-int4-mxfp8 or mxfp4)", a.recipe)))?;
+    let recipe = match a.recipe.as_str() {
+        "auto" => sparkplug_format::convert::default_recipe(&ckpt)?,
+        name => RecipeId::from_name(name).ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, w25-int4-mxfp8, mxfp4 or int4)")))?,
+    };
     let mut o = ConvertOptions::new(&ckpt, &out);
     o.w25 = a.w25.clone();
     o.shortlist = a.shortlist.clone();
@@ -60,20 +70,88 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         }
         return Ok(OK);
     }
-    let (staged, r) = stage(&o)?;
-    let verified = publish(staged, o.verify.then_some(&sources))?;
+    o.verify = !a.no_verify;
+    let r = publish(stage(&o)?, o.verify)?;
     println!("wrote {} ({} bytes, {} tensors, {} lossless)", r.output.display(), r.file_bytes, r.tensors, r.lossless_tensors);
     println!("payload_blake3 {}", sparkplug_format::checksum::hex(&r.payload_blake3));
-    if let Some(v) = verified {
+    if let Some(v) = &r.verify {
         println!("verified: {} tensors, {} sections, {} tensors re-derived from sources", v.tensors, v.sections, v.sampled_tensors);
     }
     Ok(OK)
 }
 
-/// [`finish`] for the command line: a conversion that does not verify exits with 8, not with a
-/// conversion's code. `sources` is `None` with `--no-verify`.
-fn publish(staged: Staged, sources: Option<&VerifySources>) -> Result<Option<VerifyReport>> {
-    finish(staged, sources).map_err(verification).map_err(|f| Fail::new(f.code, format!("{}; nothing was written", f.message)))
+/// The artifact verifies under a temporary name and only then takes the output's, so a failure of
+/// either pass leaves the output as it was. Verification is a step of its own for its exit code, 8.
+fn publish(mut staged: Staged, verify: bool) -> Result<ConvertReport> {
+    if verify {
+        staged.verify().map_err(verification).map_err(|f| Fail::new(f.code, format!("{}; nothing was written", f.message)))?;
+    }
+    Ok(staged.publish()?)
+}
+
+/// `--base FILE.splug --eagle3 FILE.safetensors` (ADR-013 §2.6): the base with the drafter's MTP
+/// block. The graft verifies what it wrote unless `--no-verify`: every checksum and padding byte,
+/// then the grafted tensors against the conversion; a failure there is exit code 8.
+fn graft(a: &ConvertArgs) -> Result<u8> {
+    let (Some(base), Some(drafter)) = (&a.base, &a.eagle3) else { return Err(Fail::usage("--eagle3 needs --base FILE.splug")) };
+    let out = a.output.clone().ok_or_else(|| Fail::usage("convert --eagle3 needs -o/--output FILE.splug"))?;
+    let mut o = GraftOptions::new(base, drafter, &out);
+    o.fc = a.eagle3_fc;
+    o.taps = a.eagle3_taps;
+    o.threads = a.threads;
+    o.force = a.force;
+    o.reproducible = a.reproducible;
+    o.verify = !a.no_verify;
+    o.drop_base_cache = a.drop_base_cache;
+    if a.dry_run {
+        let plan = sparkplug_eagle3::graft::dry_run(&o).map_err(graft_failure)?;
+        if a.json {
+            println!("{}", serde_json::to_string_pretty(&plan.to_json()).unwrap());
+        } else {
+            print!("{}", plan.render());
+        }
+        return Ok(OK);
+    }
+    let r = sparkplug_eagle3::graft(&o).map_err(graft_failure)?;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&r.to_json()).unwrap());
+        return Ok(OK);
+    }
+    print!("{}", r.plan.render());
+    for t in &r.tensors {
+        let err = if t.lossless { "exact".to_string() } else { format!("max |stored - HF| {:.3e}", t.max_abs_err) };
+        println!("  {} {} {:?} {} bytes, {err}", t.name, t.format, t.shape, t.bytes);
+    }
+    println!("wrote {} ({} bytes; convert {:.2} s, write {:.2} s, verify {:.2} s)", out.display(), r.plan.file_bytes, r.seconds[0], r.seconds[1], r.seconds[2]);
+    println!("payload_blake3 {} (base {})", sparkplug_format::checksum::hex(&r.payload_blake3), sparkplug_format::checksum::hex(&r.base_payload_blake3));
+    if let Some(v) = &r.verify {
+        println!("verified: {} tensors, {} sections, {} bytes read", v.tensors, v.sections, v.bytes_read);
+    }
+    Ok(OK)
+}
+
+/// Exit codes of a graft: usage 2, a damaged or unreadable base 3 / 6, a drafter that does not
+/// fit 7, a written file that fails its verification 8.
+fn graft_failure(e: GraftError) -> Fail {
+    let code = match &e {
+        GraftError::Usage(_) => USAGE,
+        GraftError::Io(_) => IO,
+        GraftError::Base(f) => Fail::from(f.clone()).code,
+        GraftError::Mismatch(_) => SOURCE_MISMATCH,
+        GraftError::Verify(_) => GATE_FAILED,
+    };
+    Fail::new(code, e.to_string())
+}
+
+/// `--eagle3-fc`.
+pub fn parse_fc(s: &str) -> std::result::Result<FcFormat, String> {
+    FcFormat::parse(s).ok_or_else(|| format!("{s:?} is not int4, mxfp8 or bf16"))
+}
+
+/// `--eagle3-taps L0,L1,LAST`: three trunk layer indices.
+pub fn parse_taps(s: &str) -> std::result::Result<[u16; 3], String> {
+    let v = s.split(',').map(|x| x.trim().parse::<u16>().map_err(|e| format!("{x:?}: {e}"))).collect::<std::result::Result<Vec<u16>, String>>()?;
+    v.try_into().map_err(|v: Vec<u16>| format!("{} layers given; a 3-tap drafter reads three (L0,L1,LAST)", v.len()))
 }
 
 #[cfg(test)]
@@ -96,32 +174,30 @@ mod tests {
         let names = || std::fs::read_dir(dir.path()).unwrap().count();
         let before = names();
 
-        let (staged, r) = stage(&o).unwrap();
+        let staged = stage(&o).unwrap();
         assert_eq!(names(), before + 1, "the new artifact has a temporary name");
         // One bit of the payload flips on its way to the disk.
         let file = std::fs::OpenOptions::new().read(true).write(true).open(staged.path()).unwrap();
-        let (at, mut byte) = (r.file_bytes / 2, [0u8]);
+        let (at, mut byte) = (file.metadata().unwrap().len() / 2, [0u8]);
         file.read_exact_at(&mut byte, at).unwrap();
         file.write_all_at(&[byte[0] ^ 1], at).unwrap();
-        let e = publish(staged, Some(&sources)).unwrap_err();
+        let e = publish(staged, true).unwrap_err();
         assert_eq!(e.code, GATE_FAILED, "{}", e.message);
         assert!(e.message.contains("verification failed") && e.message.contains("nothing was written"), "{}", e.message);
         assert_eq!(std::fs::read(&built.output).unwrap(), old);
         assert_eq!(names(), before);
 
         // The same conversion, undamaged.
-        let (staged, _) = stage(&o).unwrap();
-        let v = publish(staged, Some(&sources)).unwrap().expect("verified");
+        let v = publish(stage(&o).unwrap(), true).unwrap().verify.expect("verified");
         assert!(v.sampled_tensors > 20);
         assert_ne!(std::fs::read(&built.output).unwrap(), old, "without a shortlist the artifact differs");
         assert_eq!(names(), before);
-        // `--no-verify` publishes what was sealed, under a name that is free.
-        let (staged, _) = stage(&o).unwrap();
-        let e = publish(staged, None).unwrap_err();
+        // One that nobody verified replaces nothing, but takes a name that is free.
+        let e = publish(stage(&o).unwrap(), false).unwrap_err();
         assert!(e.code == IO && e.message.contains("--no-verify"), "{}: {}", e.code, e.message);
+        assert_eq!(names(), before);
         std::fs::remove_file(&built.output).unwrap();
-        let (staged, _) = stage(&o).unwrap();
-        assert!(publish(staged, None).unwrap().is_none());
+        assert!(publish(stage(&o).unwrap(), false).unwrap().verify.is_none());
         verify(&built.output, Some(&sources)).unwrap();
     }
 }

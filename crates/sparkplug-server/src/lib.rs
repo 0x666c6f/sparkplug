@@ -5,36 +5,41 @@
 //! - [`prompt`]: the server's use of it — default reasoning effort, where the answer starts;
 //! - [`parser`]: the output parser over token ids (§6.5) — reasoning, content, tool calls;
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
+//! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
+//!   that left or stopped reading is noticed;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
 //! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models`.
 //!
 //! Every accepted socket gets `TCP_NODELAY` (on by default) so an SSE event leaves as soon as it
 //! is written.
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::serve::ListenerExt;
 use axum::Router;
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Engine, GenerateRequest, Generation};
 use sparkplug_core::{ChatDialect, Health, Rejected, Tokenizer};
+use tokio::sync::Semaphore;
 
 mod chat;
+mod conn;
 pub mod errors;
 pub mod json;
 pub mod metrics;
+mod outbox;
 pub mod parser;
 pub mod prompt;
 pub mod schema;
 pub mod stop;
 pub mod template;
 
+pub use conn::configure_socket;
 pub use errors::ApiError;
 pub use metrics::{Outcome, ServerMetrics};
 pub use prompt::{Renderer, Specials};
@@ -99,6 +104,11 @@ pub struct ServerConfig {
     pub strict_requests: bool,
     /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling.
     pub keep_alive: Duration,
+    /// `--client-timeout`: a client that takes nothing for this long while there is something for
+    /// it, or that has vanished for this long, has given up its request. `None`: never.
+    pub client_timeout: Option<Duration>,
+    /// The most a stream may hold for a client that reads more slowly than the model writes.
+    pub max_stream_backlog_bytes: usize,
     /// The architecture's prompt dialect.
     pub dialect: ChatDialect,
 }
@@ -122,8 +132,48 @@ impl Default for ServerConfig {
             stream_granularity: StreamGranularity::Step,
             strict_requests: false,
             keep_alive: Duration::from_secs(15),
+            client_timeout: Some(Duration::from_secs(30)),
+            max_stream_backlog_bytes: 8 << 20,
             dialect: ChatDialect::MistralV15,
         }
+    }
+}
+
+/// The smallest `max_body_bytes`: with less, a server would refuse requests of a line or two.
+const SMALLEST_BODY_LIMIT: usize = 1 << 10;
+
+impl ServerConfig {
+    /// Refuses a configuration a server would start with and then answer every request with an error,
+    /// or every request that leaves a field to its default. The message names the flag, and never says
+    /// the API key.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.served_model_names.is_empty() {
+            return Err("--served-model-name: at least one name".into());
+        }
+        if let Some(name) = self.served_model_names.iter().find(|n| n.is_empty() || n.contains(char::is_whitespace)) {
+            return Err(format!("--served-model-name {name:?}: a name is one word (several names are several values of the flag; its variable holds one)"));
+        }
+        match self.api_key.as_deref() {
+            Some("") => return Err("--api-key: the key is empty, which no request can match; leave it out to serve without one".into()),
+            // Header values are visible ASCII, and lose the spaces around them.
+            Some(key) if key.trim() != key || !key.bytes().all(|b| (b' '..=b'~').contains(&b)) => {
+                return Err("--api-key: no request can match a key with a space or a line end around it, or with characters other than visible ASCII".into())
+            }
+            _ => {}
+        }
+        for (flag, value, range) in [
+            ("--default-temperature", self.default_temperature, &schema::TEMPERATURE),
+            ("--default-top-p", self.default_top_p, &schema::TOP_P),
+            ("--default-min-p", self.default_min_p, &schema::MIN_P),
+        ] {
+            if !(range.holds)(value.into()) {
+                return Err(format!("{flag} {value}: must be a number {}", range.says));
+            }
+        }
+        if self.max_body_bytes < SMALLEST_BODY_LIMIT {
+            return Err(format!("--max-body-bytes {}: must be at least {SMALLEST_BODY_LIMIT}", self.max_body_bytes));
+        }
+        Ok(())
     }
 }
 
@@ -149,27 +199,18 @@ struct Inner {
     started: Instant,
     conn: Arc<ConnCounters>,
     metrics: ServerMetrics,
+    large_bodies: Arc<Semaphore>,
 }
+
+/// Large request bodies read at the same time. Each takes a core, which the engine's thread needs
+/// too, and several times its size in memory.
+const LARGE_BODIES: usize = 4;
 
 /// Accepted connections, and how many got `TCP_NODELAY`.
 #[derive(Debug, Default)]
 pub struct ConnCounters {
     pub accepted: AtomicU64,
     pub nodelay: AtomicU64,
-}
-
-/// Applies the socket options of `cfg` to an accepted connection.
-pub fn configure_socket(tcp: &tokio::net::TcpStream, cfg: &ServerConfig, counters: &ConnCounters) {
-    counters.accepted.fetch_add(1, Ordering::Relaxed);
-    if cfg.tcp_nodelay {
-        match tcp.set_nodelay(true).and_then(|_| tcp.nodelay()) {
-            Ok(true) => {
-                counters.nodelay.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(false) => tracing::warn!("TCP_NODELAY did not stick on an accepted connection"),
-            Err(e) => tracing::warn!("cannot set TCP_NODELAY: {e}"),
-        }
-    }
 }
 
 /// Shared server state.
@@ -189,7 +230,8 @@ impl AppState {
         let specials = Specials::of(tokenizer.as_ref(), info.eos);
         let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort);
         let (started, conn, metrics) = (Instant::now(), Arc::default(), ServerMetrics::default());
-        AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics }))
+        let large_bodies = Arc::new(Semaphore::new(LARGE_BODIES));
+        AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies }))
     }
 
     pub fn connections(&self) -> &ConnCounters {
@@ -222,6 +264,10 @@ impl AppState {
         &self.0.renderer
     }
 
+    pub(crate) fn large_bodies(&self) -> &Arc<Semaphore> {
+        &self.0.large_bodies
+    }
+
     pub(crate) fn source(&self) -> &dyn TokenSource {
         self.0.source.as_ref()
     }
@@ -241,19 +287,35 @@ pub fn router(state: AppState) -> Router {
         .merge(api)
         .fallback(|| async { ApiError::not_found() })
         .layer(axum::extract::DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn_with_state(state.clone(), say_goodbye))
         .with_state(state)
 }
 
-/// Serves `router(state)` on `listener` until `shutdown` resolves. Accepted sockets get the
-/// options of [`configure_socket`] (`TCP_NODELAY` by default).
+/// Serves `router(state)` on `listener` until `shutdown` resolves, then closes the listener and ends
+/// once the open connections have. Accepted sockets get the options of [`configure_socket`]
+/// (`TCP_NODELAY` by default, and the client timeout).
+///
+/// To stop without leaving anybody without an answer, drain the engine first ([`Engine::drain`]) and
+/// resolve `shutdown` when that is done: a draining server tells new requests 503 `shutting_down` and
+/// `/healthz` `draining`, a closed one can tell them nothing.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let (cfg, counters) = (state.0.cfg.clone(), state.0.conn.clone());
-    let listener = listener.tap_io(move |tcp| configure_socket(tcp, &cfg, &counters));
-    axum::serve(listener, router(state)).with_graceful_shutdown(shutdown).await
+    let listener = conn::Accept { listener, cfg: state.0.cfg.clone(), counters: state.0.conn.clone() };
+    axum::serve(listener, router(state).into_make_service_with_connect_info::<conn::Conn>()).with_graceful_shutdown(shutdown).await
+}
+
+/// A server that is shutting down answers, and says that the connection ends with that: what a client
+/// asks next goes over a new one, to whichever server a balancer picks, and not into a socket that is
+/// closed under it.
+async fn say_goodbye(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let mut answer = next.run(req).await;
+    if matches!(s.0.engine.health(), Health::Draining | Health::Stopped | Health::Failed) {
+        answer.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    answer
 }
 
 async fn authenticate(State(s): State<AppState>, headers: HeaderMap, req: Request, next: Next) -> Response {
@@ -277,15 +339,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn healthz(State(s): State<AppState>) -> Response {
     use axum::http::StatusCode;
     let e = &s.0.engine;
+    let st = e.stats();
     let (code, body) = match e.health() {
         Health::Starting => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "starting"})),
         h @ (Health::Ready | Health::Busy) => (
             StatusCode::OK,
-            json!({"status": "ready", "state": format!("{h:?}"), "queue_depth": e.stats().queued, "active": e.stats().active,
+            json!({"status": "ready", "state": format!("{h:?}"), "queue_depth": st.queued, "active": st.active,
                    "max_concurrency": s.0.cfg.max_concurrency, "uptime_s": s.0.started.elapsed().as_secs_f64()}),
         ),
         Health::Draining | Health::Stopped => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "draining"})),
-        Health::Failed => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "failed", "error": "the engine failed; see the server log"})),
+        Health::Failed => (StatusCode::SERVICE_UNAVAILABLE, json!({"status": "failed", "error": errors::ENGINE_FAILED})),
     };
     (code, axum::Json(body)).into_response()
 }
@@ -301,7 +364,9 @@ async fn models(State(s): State<AppState>) -> axum::Json<Value> {
                 "id": name, "object": "model", "created": chat::unix_now(), "owned_by": "sparkplug",
                 "max_model_len": info.max_context,
                 "x_sparkplug": {"arch": info.arch.name(), "recipe": info.recipe.name(), "artifact_uuid": cfg.artifact_uuid,
-                                "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency}
+                                "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency,
+                                "runtime_profile": info.runtime_profile.resolved.name(),
+                                "runtime_profile_requested": info.runtime_profile.requested.name()}
             })
         })
         .collect();
@@ -310,4 +375,62 @@ async fn models(State(s): State<AppState>) -> axum::Json<Value> {
 
 async fn metrics_page(State(s): State<AppState>) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], metrics::render(&s)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_configuration_that_would_refuse_every_request_is_refused_itself() {
+        type Change = fn(&mut ServerConfig);
+        let with = |change: Change| {
+            let mut cfg = ServerConfig::default();
+            change(&mut cfg);
+            cfg.validate()
+        };
+        let good: [Change; 9] = [
+            |_| {},
+            |c| c.api_key = Some("s3cret".into()),
+            |c| c.api_key = Some("two words ~!".into()),
+            |c| c.served_model_names = vec!["spark".into(), "org/nemochonk-nano:latest".into()],
+            |c| c.default_temperature = 0.0,
+            |c| c.default_temperature = 2.0,
+            |c| c.default_top_p = 1e-6,
+            |c| c.default_min_p = 0.0,
+            |c| c.max_body_bytes = 1024,
+        ];
+        for (i, change) in good.into_iter().enumerate() {
+            assert_eq!(with(change), Ok(()), "{i}");
+        }
+        let bad: [(&str, Change); 22] = [
+            ("--api-key", |c| c.api_key = Some("".into())),
+            ("--api-key", |c| c.api_key = Some("s3cret ".into())),
+            ("--api-key", |c| c.api_key = Some(" s3cret".into())),
+            ("--api-key", |c| c.api_key = Some("s3cret\r".into())),
+            ("--api-key", |c| c.api_key = Some("s3\ncret".into())),
+            ("--api-key", |c| c.api_key = Some("s3cr\u{e9}t".into())),
+            ("--served-model-name", |c| c.served_model_names = vec![]),
+            ("--served-model-name", |c| c.served_model_names = vec!["".into()]),
+            ("--served-model-name", |c| c.served_model_names = vec!["spark".into(), "nemochonk-nano ".into()]),
+            ("--served-model-name", |c| c.served_model_names = vec!["nemochonk-nano spark".into()]),
+            ("--default-temperature", |c| c.default_temperature = 5.0),
+            ("--default-temperature", |c| c.default_temperature = -0.1),
+            ("--default-temperature", |c| c.default_temperature = f32::NAN),
+            ("--default-temperature", |c| c.default_temperature = f32::INFINITY),
+            ("--default-top-p", |c| c.default_top_p = 7.0),
+            ("--default-top-p", |c| c.default_top_p = 0.0),
+            ("--default-top-p", |c| c.default_top_p = f32::NAN),
+            ("--default-min-p", |c| c.default_min_p = 1.0),
+            ("--default-min-p", |c| c.default_min_p = -0.005),
+            ("--default-min-p", |c| c.default_min_p = f32::NAN),
+            ("--max-body-bytes", |c| c.max_body_bytes = 0),
+            ("--max-body-bytes", |c| c.max_body_bytes = 32),
+        ];
+        for (i, (flag, change)) in bad.into_iter().enumerate() {
+            let why = with(change).expect_err(&format!("{flag} {i} is accepted"));
+            assert!(why.starts_with(flag), "{why}");
+            assert!(!why.contains("cr"), "the key is shown: {why}");
+        }
+    }
 }

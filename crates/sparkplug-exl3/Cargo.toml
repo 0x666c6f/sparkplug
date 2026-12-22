@@ -13,7 +13,13 @@ rayon = { workspace = true }
 [dev-dependencies]
 # The converter's INT4-g32 quantizer, as the baseline of the benchmark's L8 table.
 sparkplug-format = { workspace = true }
+# The TP = 2 step model of ADR-009: a test checks that budget.rs agrees with it.
+sparkplug-tp = { path = "../sparkplug-tp" }
 
 [[bench]]
 name = "trellis"
+harness = false
+
+[[bench]]
+name = "recipes"
 harness = false

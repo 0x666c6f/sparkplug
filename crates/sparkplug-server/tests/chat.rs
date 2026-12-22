@@ -40,6 +40,13 @@ fn keys(v: &Value) -> Vec<&str> {
     v.as_object().unwrap().keys().map(String::as_str).collect()
 }
 
+/// The body of a completion whose events the test feeds meanwhile.
+async fn answer_to(app: &axum::Router, request: &str) -> Value {
+    let (status, _, text) = call(app, chat(request)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
 fn is_alphanumeric(s: &str, n: usize) -> bool {
     s.len() == n && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
@@ -523,6 +530,115 @@ async fn a25_without_parallel_tool_calls_the_second_call_ends_the_generation() {
     assert!(rig.source.cancelled(0).await, "the engine's request was cancelled");
 }
 
+/// P2-6: a client that sends back what it got is never refused for it.
+#[tokio::test]
+async fn a44_the_servers_answers_are_accepted_as_history() {
+    let rig = scripted(server_config());
+    let history =
+        |answer: &Value, rest: &str| format!(r#"{{"model": "spark", {WEATHER}, "messages": [{{"role": "user", "content": "q"}}, {answer}, {rest}]}}"#);
+    let go_on = r#"{"role": "user", "content": "go on"}"#;
+    let prompt = |rig: &Rig| rig.show(&rig.source.last().prompt).replace(WEATHER_BLOCK, "");
+
+    // The budget ran out while the model was reasoning, and the client keeps the standard fields only.
+    rig.say(&[&["[THINK]", "Hm"]]);
+    let mut answer = message(&rig.complete(&body(r#""max_tokens": 9"#)).await).clone();
+    assert_eq!(answer, json!({"role": "assistant", "content": "", "reasoning": "Hm"}));
+    rig.complete(&history(&answer, go_on)).await;
+    assert_eq!(prompt(&rig), "<s>[INST]q[/INST][THINK]Hm[/THINK]</s>[INST]go on[/INST]");
+    answer.as_object_mut().unwrap().remove("reasoning");
+    for content in [json!(""), Value::Null, json!([]), json!([{"type": "text", "text": ""}])] {
+        answer["content"] = content;
+        rig.complete(&history(&answer, go_on)).await;
+        assert_eq!(prompt(&rig), "<s>[INST]q[/INST]</s>[INST]go on[/INST]", "an empty turn, not a missing one: {answer}");
+    }
+    // Clients that fill every field of the message in.
+    let filled = json!({"role": "assistant", "content": "", "refusal": null, "annotations": [], "audio": null, "function_call": null, "tool_calls": null});
+    rig.complete(&history(&filled, go_on)).await;
+    assert_eq!(prompt(&rig), "<s>[INST]q[/INST]</s>[INST]go on[/INST]");
+
+    // A name with whitespace around it is returned without, one no function can have as it is.
+    let deep = "[".repeat(300) + &"]".repeat(300);
+    for (written, name, arguments, rendered) in [
+        (" get_weather", "get_weather", r#"{"city":"Paris"}"#, r#"{"city": "Paris"}"#.to_owned()),
+        ("get weather\n", "get weather", "", "{}".to_owned()),
+        ("weather.get", "weather.get", r#"{"city": "Par"#, r#""{\"city\": \"Par""#.to_owned()),
+        ("get_weather", "get_weather", &deep, format!("\"{deep}\"")),
+    ] {
+        rig.say(&[&["[TOOL_CALLS]", written, "[ARGS]", arguments, "</s>"]]);
+        let answer = message(&rig.complete(&body(WEATHER)).await).clone();
+        let call = &answer["tool_calls"][0];
+        assert_eq!((call["function"]["name"].as_str(), call["function"]["arguments"].as_str()), (Some(name), Some(arguments)));
+        let result = json!({"role": "tool", "tool_call_id": call["id"], "name": name, "content": "22"});
+        rig.complete(&history(&answer, &result.to_string())).await;
+        assert_eq!(prompt(&rig), format!("<s>[INST]q[/INST][TOOL_CALLS]{name}[ARGS]{rendered}</s>[TOOL_RESULTS]22[/TOOL_RESULTS]"));
+    }
+
+    // What the server cannot have answered is refused as before.
+    let (status, v) = rig.post(&history(&json!({"role": "assistant", "content": null, "tool_calls": [{"id": "abcdefghi", "type": "function", "function": {"name": " ", "arguments": "{}"}}]}), go_on)).await;
+    assert_eq!((status, error_code(&v).as_str()), (StatusCode::BAD_REQUEST, "invalid_value"));
+}
+
+/// P2-7: `tool_choice: "none"` holds for what the client gets, not only for what the model is shown.
+#[tokio::test]
+async fn a43_where_no_tool_call_is_allowed_none_comes_back() {
+    let rig = scripted(server_config());
+    let none = format!("{WEATHER}, \"tool_choice\": \"none\"");
+    let call = ["[TOOL_CALLS]", "get_weather", "[ARGS]", r#"{"city": "Paris"}"#, "</s>"];
+    // Without tools the choice is "none" as well.
+    for request in [none.as_str(), "\"tools\": []", ""] {
+        for lead in [&["I cannot look. "][..], &["[THINK]", "I need the weather", "[/THINK]", "Well"], &["[THINK]", "I need it"], &[]] {
+            let script = [lead, &call[..]].concat();
+            let text = |open: bool| -> String {
+                let mut thinking = false;
+                lead.iter()
+                    .filter(|s| match **s {
+                        "[THINK]" => {
+                            thinking = true;
+                            false
+                        }
+                        "[/THINK]" => {
+                            thinking = false;
+                            false
+                        }
+                        _ => thinking == open,
+                    })
+                    .copied()
+                    .collect()
+            };
+            let (reasoning, content) = (text(true), text(false));
+            rig.say(&[&script]);
+            let v = rig.complete(&body(request)).await;
+            let m = message(&v);
+            assert_eq!((m["content"].as_str(), m["reasoning"].as_str().unwrap_or("")), (Some(content.as_str()), reasoning.as_str()), "{request}: {script:?}");
+            assert_eq!((m.get("tool_calls"), finish(&v)), (None, "stop"), "{request}: {script:?}");
+            // The marker is the last token read.
+            assert_eq!(v["usage"]["completion_tokens"], rig.ids(lead).len() as u64 + 1);
+            // The same in a stream, whichever step the call begins in.
+            for size in [1, 3, 64] {
+                let tokens = rig.ids(&script);
+                rig.source.script(tokens.chunks(size).map(<[u32]>::to_vec).collect());
+                let extra = if request.is_empty() { "\"stream\": true".to_owned() } else { format!("{request}, \"stream\": true") };
+                let a = assemble(&chunks_of(&rig.stream(&body(&extra)).await));
+                assert_eq!((a.content.as_str(), a.reasoning.as_str()), (content.as_str(), reasoning.as_str()), "{request}: {script:?}");
+                assert_eq!((a.tool_calls.len(), a.finish_reason.as_deref()), (0, Some("stop")), "{request}: {script:?}");
+            }
+        }
+    }
+    let m = rig.metrics().await;
+    assert!(m.contains("sparkplug_requests_total{outcome=\"tool_calls\"} 0\n") && m.contains("sparkplug_tool_call_invalid_json_total 0\n"), "{m}");
+
+    // The engine does not write the rest of a call nobody gets.
+    rig.source.manual();
+    let app = rig.app.clone();
+    let response = tokio::spawn(async move { answer_to(&app, &body(&none)).await });
+    let feed = rig.source.feed(0).await;
+    feed.send(Event::Started { prompt_tokens: 40, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+    feed.send(Event::Tokens { ids: rig.ids(&["No. ", "[TOOL_CALLS]"]).into_iter().collect(), logprobs: None }).await.unwrap();
+    let v = response.await.unwrap();
+    assert_eq!((message(&v)["content"].as_str(), finish(&v)), (Some("No. "), "stop"));
+    assert!(rig.source.cancelled(0).await, "the engine's request was cancelled");
+}
+
 #[tokio::test]
 async fn a26_a_stop_string_ends_the_answer_and_is_not_returned() {
     let rig = scripted(server_config());
@@ -894,26 +1010,6 @@ async fn a39_an_error_after_the_stream_began_is_an_error_event_without_done() {
     assert_eq!(events.len(), 1, "{events:?}");
     let SseEvent::Data(only) = &events[0] else { panic!("{events:?}") };
     assert_eq!(error_code(only), "shutting_down");
-}
-
-/// Raw HTTP over a real socket, for the tests that need a client that goes away.
-async fn serve_rig(rig: &Rig) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<std::io::Result<()>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(sparkplug_server::serve(listener, rig.state.clone(), async move {
-        let _ = rx.await;
-    }));
-    (addr, tx, server)
-}
-
-async fn send_chat(addr: std::net::SocketAddr, body: &str) -> tokio::net::TcpStream {
-    use tokio::io::AsyncWriteExt;
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let request =
-        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    s.write_all(request.as_bytes()).await.unwrap();
-    s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

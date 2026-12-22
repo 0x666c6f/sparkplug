@@ -440,6 +440,12 @@ impl Backend for Watched {
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
         self.inner.read(src, out)
     }
+    fn max_window_rows(&self) -> u32 {
+        self.inner.max_window_rows()
+    }
+    fn max_program_rows(&self) -> u32 {
+        self.inner.max_program_rows()
+    }
 }
 
 /// What a slot holds when all requests are done.

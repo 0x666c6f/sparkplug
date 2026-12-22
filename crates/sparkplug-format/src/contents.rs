@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fmt::Debug;
 
-use sparkplug_core::weights::{MetaKind, TensorDesc, TensorRole};
+use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
 use sparkplug_core::RecipeId;
 
 use crate::convert::inventory::{tensors, Dims, Planned, SecKey};
@@ -72,6 +72,8 @@ pub fn check(art: &Artifact, params: &[u8]) -> Result<Contents, FormatError> {
     for t in &art.tensors {
         match t.role() {
             None => unknown.push(t.name.clone()),
+            // An EAGLE-3 drafter replaces the MTP block's tensors in place and adds these two (ADR-013 §2.4).
+            Some(TensorRole::MtpFc3Tap | TensorRole::MtpTaps) if t.layer == ml => {}
             Some(r) if !expected.contains(&(t.role, t.layer)) => {
                 return invalid(format!("{}: META_PARAMS and the recipe call for no {r:?} in layer {}", t.name, t.layer));
             }
@@ -105,6 +107,8 @@ fn difference(art: &Artifact, t: &TensorDesc, p: &Planned) -> Option<String> {
     }
     let s = &art.sections[t.section_index as usize];
     let (kind, index) = p.section.kind_and_index();
+    // The scale of a table comes from the checkpoint; the reader has seen that it is one.
+    let aux = if p.format == TensorFormat::RawE4M3 { t.aux } else { p.aux };
     field("name", t.name.as_str(), p.name.as_str())
         .or_else(|| field("format", t.format, p.format as u16))
         .or_else(|| field("shape", t.dims(), &p.shape))
@@ -114,5 +118,5 @@ fn difference(art: &Artifact, t: &TensorDesc, p: &Planned) -> Option<String> {
         .or_else(|| field("sub-offsets", t.sub_offsets, p.sub_offsets))
         .or_else(|| field("group", t.group, p.group))
         .or_else(|| field("tile height", t.tile_rows, p.tile_rows))
-        .or_else(|| field("aux", t.aux, p.aux))
+        .or_else(|| field("aux", t.aux, aux))
 }

@@ -1,0 +1,10 @@
+[package]
+name = "sparkplug-dualstream"
+description = "Dual-stream step programs: a fork/join IR with byte-range hazards, its validator, the MoE ∥ mixer split, and the L2 load-hint rules (ADR-013)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sparkplug-core = { workspace = true }

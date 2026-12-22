@@ -66,6 +66,7 @@ pub fn run(a: RunArgs) -> Result<u8> {
     };
     let u = usage.unwrap_or_default();
     let tm = timings.unwrap_or_default();
+    let profile = m.engine.info().runtime_profile.resolved.name();
     drop(g);
     m.finish_trace()?;
     if a.json {
@@ -73,7 +74,7 @@ pub fn run(a: RunArgs) -> Result<u8> {
             "text": text_out, "reasoning": null, "tool_calls": [], "token_ids": ids, "finish_reason": reason,
             "usage": {"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens, "cached_tokens": u.cached_tokens},
             "timings": {"ttft_s": ttft.map(|d| d.as_secs_f64()), "total_s": elapsed.as_secs_f64(), "mode": tm.mode.name(), "mean_a": tm.mean_a,
-                        "cache": tm.cache.name(),
+                        "runtime_profile": profile, "cache": tm.cache.name(),
                         "itl_us": {"p50": tm.itl.p50, "p95": tm.itl.p95, "p99": tm.itl.p99, "max": tm.itl.max}},
         });
         let _ = writeln!(stdout, "{v}");
@@ -85,7 +86,7 @@ pub fn run(a: RunArgs) -> Result<u8> {
         let decode = elapsed.saturating_sub(ttft).as_secs_f64();
         let tps = if decode > 0.0 { ids.len().saturating_sub(1) as f64 / decode } else { 0.0 };
         eprintln!(
-            "mode {}, ttft {:.3} s, decode {:.1} tok/s, mean_a {:.2}, itl p50/p99 {:.2}/{:.2} ms, {} prompt tokens ({} cached), {} generated, finish {reason}",
+            "profile {profile}, mode {}, ttft {:.3} s, decode {:.1} tok/s, mean_a {:.2}, itl p50/p99 {:.2}/{:.2} ms, {} prompt tokens ({} cached), {} generated, finish {reason}",
             tm.mode.name(),
             ttft.as_secs_f64(),
             tps,

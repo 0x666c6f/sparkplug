@@ -7,10 +7,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use common::{code, fixture, metric, run, s, stderr, Server};
+use common::{code, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, run, s, says_close, status, stderr, Server};
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
+const SIGSTOP: i32 = 19;
+const SIGCONT: i32 = 18;
 const C8: [&str; 2] = ["--max-concurrency", "8"];
 
 /// A request the client never finishes: the headers without the blank line that ends them.
@@ -110,6 +112,140 @@ fn a_request_never_finished_does_not_hold_the_drain_past_its_grace() {
     assert!(srv.log.iter().any(|l| l == "stopped"), "{}", srv.log.join("\n"));
 }
 
+/// API_AND_CLI.md §1.3 and §6.7, with a drain that takes a while: whoever comes meanwhile is told at
+/// once that the server is going down. They used to be accepted by the kernel, wait until the drain was
+/// over, and be reset.
+#[test]
+fn whoever_comes_during_a_drain_is_answered_and_the_running_answers_are_finished() {
+    const TOKENS: u32 = 900;
+    let mut srv = Server::start(&C8);
+    // A connection that was there before, as a client's pool keeps it.
+    let mut pooled = TcpStream::connect(&srv.addr).unwrap();
+    pooled.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    pooled.write_all(request("GET", "/health", "").as_bytes()).unwrap();
+    let mut first = String::new();
+    while !first.ends_with('}') {
+        let mut buf = [0u8; 1024];
+        let n = pooled.read(&mut buf).unwrap();
+        first.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+    }
+    assert!(status(&first) == 200 && !says_close(&first), "{first}");
+
+    let running: Vec<_> = [true, false]
+        .map(|stream| {
+            let addr = srv.addr.clone();
+            std::thread::spawn(move || (exchange(&addr, &request("POST", "/v1/chat/completions", &long_answer(TOKENS, stream))), Instant::now()))
+        })
+        .into();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !srv.get("/healthz").1.contains("\"active\":2") {
+        assert!(Instant::now() < deadline, "the requests never ran");
+    }
+    srv.signal(SIGTERM);
+    assert!(srv.line_with("draining (up to 30 s", Duration::from_secs(10)).is_some(), "{}", srv.log.join("\n"));
+    // The line comes just before the drain.
+    while srv.get("/healthz").0 == 200 {
+        assert!(Instant::now() < deadline, "the drain never began");
+    }
+
+    let chat = |stream| request("POST", "/v1/chat/completions", &long_answer(3, stream));
+    for (ask, code, says) in [
+        (request("GET", "/healthz", ""), 503, "{\"status\":\"draining\"}"),
+        (request("GET", "/health", ""), 503, "{\"status\":\"draining\"}"),
+        (chat(false), 503, "\"code\":\"shutting_down\""),
+        (chat(true), 503, "\"code\":\"shutting_down\""),
+        (request("GET", "/metrics", ""), 200, "sparkplug_requests_total{outcome=\"rejected\"} 2\n"),
+        (request("GET", "/metrics", ""), 200, "sparkplug_engine_state{state=\"draining\"} 1\n"),
+    ] {
+        let raw = exchange(&srv.addr, &ask).unwrap_or_else(|e| panic!("{ask}\nwas not answered: {e}"));
+        assert!(status(&raw) == code && raw.contains(says) && says_close(&raw), "{ask}\ngot {raw}");
+    }
+    pooled.write_all(chat(false).as_bytes()).unwrap();
+    let mut last = String::new();
+    pooled.read_to_string(&mut last).unwrap();
+    assert!(status(&last) == 503 && last.contains("\"code\":\"shutting_down\"") && says_close(&last), "{last}");
+    let all_answered = Instant::now();
+
+    for (i, r) in running.into_iter().enumerate() {
+        let (raw, ended) = r.join().unwrap();
+        let raw = raw.unwrap_or_else(|e| panic!("answer {i} was cut off: {e}"));
+        assert!(ended > all_answered, "answer {i} was over before the drain could show anything");
+        assert!(status(&raw) == 200 && raw.contains("\"finish_reason\":\"length\""), "{raw}");
+        let letters = raw.matches("\"content\":\"a\"").count() + raw.matches(&"a".repeat(TOKENS as usize)).count() * TOKENS as usize;
+        assert_eq!(letters, TOKENS as usize, "{raw}");
+    }
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "{}", srv.log.join("\n"));
+    assert!(srv.log.iter().any(|l| l == "stopped"), "{}", srv.log.join("\n"));
+    assert!(TcpStream::connect(&srv.addr).is_err(), "the socket is closed");
+}
+
+/// A chat request with a prompt of about `words` words.
+fn ask(words: usize) -> String {
+    format!("{{\"model\":\"nemochonk-nano\",\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}", "hello ".repeat(words))
+}
+
+/// API_AND_CLI.md §1.3, exit code 9: the request the fault happened in is answered, and then the
+/// process ends — by itself, where it used to answer 500 until somebody restarted it.
+#[test]
+fn a_device_fault_ends_the_server_with_exit_code_9() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bad, trace) = (faulty_artifact(dir.path()), dir.path().join("trace.jsonl"));
+    let mut srv = Server::try_start_on(&bad, &["--trace-out", s(&trace)]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(srv.get("/healthz").0, 200, "nothing has run yet");
+    // A connection in the middle of a request does not keep a failed server alive.
+    let _held = half_sent_request(&srv.addr);
+    let t = Instant::now();
+    let (status, body) = http_post(&srv.addr, "/v1/chat/completions", &ask(1));
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("\"device_fault\"") && body.contains("non-finite logits"), "{body}");
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(9), "{}", srv.log.join("\n"));
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    let log = srv.log.join("\n");
+    assert!(log.contains("sparkplug: the engine failed: ") && log.contains("non-finite logits"), "{log}");
+    assert!(!log.contains("\nstopped"), "it did not stop, it failed: {log}");
+    assert!(TcpStream::connect(&srv.addr).is_err(), "the socket is closed");
+    // The flight recorder is flushed on this way out too: it is what one looks at next.
+    let trace = std::fs::read_to_string(&trace).unwrap();
+    assert!(trace.lines().any(|l| l.contains("\"failed\"")), "{trace}");
+}
+
+/// A drain that ends in a fault did not end well: exit 9, not 0. The request runs while the signal
+/// arrives, so the fault comes before it, during the drain, or as it begins.
+#[test]
+fn a_fault_while_draining_is_exit_code_9_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut srv = Server::try_start_on(&faulty_artifact(dir.path()), &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let addr = srv.addr.clone();
+    let request = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &ask(150)));
+    // Stopped as soon as the request is in the engine, it has the signal pending when it goes on.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, health) = srv.get("/healthz");
+        if status != 200 || health.contains("\"active\":1") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the request never ran: {health}");
+    }
+    for signal in [SIGSTOP, SIGTERM, SIGCONT] {
+        srv.signal(signal);
+    }
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(9), "{}", srv.log.join("\n"));
+    let log = srv.log.join("\n");
+    assert!(log.contains("sparkplug: the engine failed"), "{log}");
+    let (status, body) = request.join().unwrap();
+    assert_eq!(status, 500, "{body}");
+}
+
+/// The warm-up step is the first forward pass of a server started with `--warmup`: if the device
+/// cannot run it, the server never listens.
+#[test]
+fn a_fault_in_the_warm_up_step_is_exit_code_9_before_the_socket_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (exit, log) = Server::try_start_on(&faulty_artifact(dir.path()), &["--warmup"]).err().expect("a server that cannot run a step");
+    assert_eq!(exit, Some(9), "{log}");
+    assert!(log.contains("sparkplug: warm-up step: ") && log.contains("non-finite logits"), "{log}");
+}
+
 #[test]
 fn clients_that_go_away_leave_the_server_whole() {
     let mut srv = Server::start(&C8);
@@ -194,11 +330,11 @@ fn the_start_up_switches_each_do_what_they_say() {
     assert!(locked.log.iter().any(|l| l.contains("memory plan: ") && l.contains(" locked)")), "{}", locked.log.join("\n"));
     let unlocked = Server::start(&["--mlock", "off"]);
     assert!(unlocked.log.iter().any(|l| l.contains("memory plan: ")) && !unlocked.log.iter().any(|l| l.contains(" locked)")), "{}", unlocked.log.join("\n"));
-    // A port already taken is an I/O error, reported after the engine was ready.
+    // A port already taken is an I/O error, reported before the artifact is read.
     let port = warm.addr.rsplit(':').next().unwrap();
-    let o = run(&["serve", s(&fixture().artifact), "--port", port, "--max-context", "1024", "--checkpoint-budget", "64MiB"]);
+    let o = run(&["serve", s(&fixture().artifact), "--port", port, "--max-context", "1024", "--checkpoint-budget", "64MiB", "--log-level", "info"]);
     assert_eq!(code(&o), 6, "{}", stderr(&o));
-    assert!(stderr(&o).contains("bind 127.0.0.1:"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("bind 127.0.0.1:") && !stderr(&o).contains("artifact loaded"), "{}", stderr(&o));
 }
 
 #[test]

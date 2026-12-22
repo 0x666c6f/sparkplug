@@ -232,6 +232,10 @@ the served model cannot use, or that no client sends by accident:
 22. JSON nesting stops at 256 levels with 400 `invalid_json`; CPython stops near 10,000 with a `RecursionError`
     whose depth depends on the interpreter build.
 
+Since W5 (P2-6) the server also takes back as history what it answered itself, which the reference
+refuses in three cases (API_AND_CLI.md §6.4). `MistralV15::own_answers` turns that on for the server; the
+corpus is checked without it, rejections included.
+
 `tool_choice` is sparkplug's rule (§6.5: `required` appends `[TOOL_CALLS]`, a named function
 `[TOOL_CALLS] T(name) [ARGS]`); `mistral_common` ignores the field, so the corpus checks the layout
 without it.

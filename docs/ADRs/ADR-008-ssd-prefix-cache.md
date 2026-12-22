@@ -412,8 +412,8 @@ into preallocated buffers — and that hashing, writing, flushing and evicting h
 never waits for?
 
 ➡️ **Yes.** (a) A synchronous restore is one unit of the tick in the sense of ADR-003: it stalls the
-other slots for tens of milliseconds, where the prefill pass it replaces stalls them for up to 2.3 s
-`[ESTIMATE: 8,192 rows ÷ 3,500 tok/s]`. (b) Idle copies yield to the queue between units and start only
+other slots for tens of milliseconds, where each prefill pass it replaces stalls them for about 0.4 s
+`[ESTIMATE: 1,024 rows, ADR-003]`. (b) Idle copies yield to the queue between units and start only
 after 20 ms of idleness, so a client that sends its next request immediately never meets one; one that
 arrives mid-unit waits for at most one GDP checkpoint copy. If the writer falls behind, the engine does
 not wait for it: with no free chunk `maintain` returns at once and the slot stays pending; the SSD

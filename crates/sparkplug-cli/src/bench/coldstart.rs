@@ -47,6 +47,8 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
     let mut v = vec![
         "--backend".into(),
         name(&|| e.backend.to_possible_value()),
+        "--profile".into(),
+        e.runtime_profile.name().into(),
         "--max-context".into(),
         e.max_context.to_string(),
         "--mtp-k".into(),
@@ -106,6 +108,8 @@ struct Start {
     /// The child's own timeline, from its `/metrics`.
     startup: Option<Startup>,
     residency: Option<String>,
+    /// `(resolved, requested)` of the child's `sparkplug_runtime_profile` series.
+    runtime_profile: Option<(String, String)>,
     weights_bytes: Option<u64>,
     pmd_mapped_bytes: Option<u64>,
     /// SIGTERM → exit.
@@ -146,6 +150,15 @@ fn weights(metrics: &str) -> (Option<String>, Option<u64>) {
         .collect();
     let total: u64 = series.iter().map(|s| s.1).sum();
     (series.iter().max_by_key(|s| s.1).map(|s| s.0.clone()), (!series.is_empty()).then_some(total))
+}
+
+/// `(resolved, requested)`: the labels of the `sparkplug_runtime_profile` series whose value is 1 (ADR-011).
+fn runtime_profile(metrics: &str) -> Option<(String, String)> {
+    metrics.lines().find_map(|l| {
+        let (resolved, rest) = l.strip_prefix("sparkplug_runtime_profile{runtime_profile=\"")?.split_once("\",requested=\"")?;
+        let (requested, value) = rest.split_once("\"} ")?;
+        (value.trim() == "1").then(|| (resolved.to_string(), requested.to_string()))
+    })
 }
 
 /// What came of waiting for the child's `listening on` line.
@@ -243,6 +256,7 @@ fn start_once(exe: &Path, argv: &[String], kind: &'static str, deadline: Duratio
         let text = ep.get("/metrics", Duration::from_secs(5)).ok().filter(|r| r.status == 200).map(|r| r.text()).unwrap_or_default();
         s.startup = Startup::from_metrics(&text);
         (s.residency, s.weights_bytes) = weights(&text);
+        s.runtime_profile = runtime_profile(&text);
         s.pmd_mapped_bytes = target::metric(&text, "sparkplug_weights_pmd_mapped_bytes").map(|v| v as u64);
         if s.pmd_mapped_bytes.is_some() || Instant::now() > scrape_deadline {
             break;
@@ -277,7 +291,8 @@ impl Start {
         json!({
             "kind": self.kind, "total_s": self.total_s, "listening_s": self.listening_s,
             "ready_s": self.startup.as_ref().map(|t| t.total_s), "timeline": self.startup.as_ref().map(Startup::to_json),
-            "residency": self.residency, "weights_bytes": self.weights_bytes, "pmd_mapped_bytes": self.pmd_mapped_bytes,
+            "residency": self.residency, "runtime_profile": self.runtime_profile.as_ref().map(|p| &p.0),
+            "weights_bytes": self.weights_bytes, "pmd_mapped_bytes": self.pmd_mapped_bytes,
             "stop_s": self.stop_s, "exit_code": self.exit_code, "killed": self.killed,
         })
     }
@@ -323,6 +338,7 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     }
     let timed: Vec<&Start> = starts.iter().filter(|s| s.kind == "page-cache").collect();
     let residency = timed.iter().find_map(|s| s.residency.clone());
+    let served = timed.iter().find_map(|s| s.runtime_profile.clone());
     // The reference backend reads the mapping: `host` is its residency and no device tier's.
     let reference = residency.as_deref() == Some("host");
     let info = TargetInfo {
@@ -335,6 +351,8 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
         recipe: Some(recipe.name().to_string()),
         url: None,
         model: None,
+        runtime_profile: served.as_ref().map(|p| p.0.clone()),
+        runtime_profile_requested: served.map(|p| p.1),
         judged: !reference,
     };
     let mut s = Section { name: "cold-start".into(), target: info.clone(), mode: "none".into(), k: None, ..Section::default() };
@@ -485,6 +503,39 @@ mod tests {
         assert_eq!((e.code, e.message.as_str()), (IO, "the server exited with Some(6) before it was ready: no such artifact"));
         let (e, _) = sh("exit 77", Duration::from_secs(60));
         assert_eq!((e.code, e.message.as_str()), (UNCLASSIFIED, "the server exited with Some(77) before it was ready: it wrote nothing"));
+    }
+
+    #[test]
+    fn the_child_gets_the_runtime_profile_of_this_command() {
+        let child = |extra: &[&str]| {
+            let argv = ["sparkplug", "bench", "x.splug", "--suite", "cold-start"];
+            let a = match crate::cli::Cli::parse_from(argv.iter().chain(extra)).command {
+                crate::cli::Command::Bench(a) => a,
+                _ => unreachable!(),
+            };
+            serve_argv(&a, Path::new("x.splug"))
+        };
+        let has = |v: &[String], value: &str| v.windows(2).any(|w| w[0] == "--profile" && w[1] == value);
+        assert!(has(&child(&[]), "auto"), "the default is passed as itself: the child's environment does not decide");
+        assert!(has(&child(&["--profile", "moe"]), "moe"));
+        let dense = child(&["--profile", "dense"]);
+        assert!(has(&dense, "dense"));
+        // `serve` parses what was built, and reads the same profile from it.
+        let mut full = vec!["sparkplug".to_string()];
+        full.extend(dense);
+        match crate::cli::Cli::try_parse_from(full).map(|c| c.command) {
+            Ok(crate::cli::Command::Serve(s)) => assert_eq!(s.engine.runtime_profile, crate::cli::ProfileChoice::Dense),
+            _ => panic!("the child's command line is not a serve command"),
+        }
+    }
+
+    #[test]
+    fn the_runtime_profile_is_read_from_its_series() {
+        let m = "sparkplug_runtime_profile{runtime_profile=\"moe\",requested=\"auto\"} 1\nsparkplug_runtime_profile{runtime_profile=\"dense\",requested=\"auto\"} 0\n";
+        assert_eq!(runtime_profile(m), Some(("moe".into(), "auto".into())));
+        let m = "sparkplug_other 1\nsparkplug_runtime_profile{runtime_profile=\"moe\",requested=\"dense\"} 0\nsparkplug_runtime_profile{runtime_profile=\"dense\",requested=\"dense\"} 1\n";
+        assert_eq!(runtime_profile(m), Some(("dense".into(), "dense".into())));
+        assert_eq!(runtime_profile("sparkplug_weights_bytes{residency=\"host\"} 1\n"), None, "a server from before ADR-011, or one that is not sparkplug");
     }
 
     #[test]

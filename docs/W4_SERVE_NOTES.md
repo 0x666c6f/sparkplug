@@ -1,0 +1,76 @@
+# W4 serve notes
+
+Branch `feat/w4-serve-p0-p1-fixes`, started from `feat/w3-full-integration` at `d2bea75`. Written on
+2026-12-22. It merges `main` at `534ef7c` and fixes six findings of the code review of 2026-12-21: P0-1,
+P0-2, P1-1, P1-2, P1-4 and P1-5. Everything here was built, tested and measured on the CPU, with the
+reference backend and the tiny fixture; the GPU was not used. The commit messages say what was done and
+why. This file has the numbers, what the device still has to show, and what is open.
+
+## 1. What changed
+
+| Finding | Commit | Before | Now |
+|---|---|---|---|
+| P0-2 | `7017310` | `main` and w3 merged into a test build that did not compile | merged ([W3_INTEGRATION_NOTES.md](W3_INTEGRATION_NOTES.md) §4) |
+| P0-1 | `5698d6d` | the shipped unit sets `SPARKPLUG_WARMUP=1`, and `serve` exited 2 on it | boolean variables take 1 and 0; `sparkplug-cli/tests/deploy.rs` runs the unit and its environment example against the real binary |
+| P1-1, P1-2 | `09e6993` | after a device fault the server stayed up and answered 500; after an engine panic `/healthz` said ready and requests hung | either ends the process with exit code 9, which the unit restarts; until then `/healthz` and `/health` answer 503 |
+| P1-4 | `5d1af9c`, `5a0cc73` | between two tokens of a stream, a pass of up to 8,192 rows for every request with a prompt to read | one pass of at most 1,024 rows (`--interleaved-prefill-rows`), or a few short prompts that take no longer |
+| P1-5 | `5d1af9c` | 16 requests at once on 8 slots and a queue of 8: seven 429s | none: a request is refused when there is one for every slot and `--queue-capacity` more |
+
+**One bug the review does not list**, fixed in `09e6993`: the head that ends a prefill had no control
+block, so K13 could not raise a numeric fault for the first token. A one-token request over logits that
+are not numbers "succeeded" with token 0, and so did the warm-up step of the unit.
+
+`cargo test --workspace` passes 1256 tests, 0 failed, 0 ignored (1219 after the merge). The review counts
+1,234 because its rehearsal also merged `feat/w3-eagle3-hf-loader`, which has 15 more; that branch is not
+in here.
+
+## 2. Numbers
+
+`sparkplug serve --max-context 16384`, all else at its default, at `09e6993` and with the new scheduler:
+
+| CPU, tiny fixture | `09e6993` | now |
+|---|---:|---:|
+| prod-bench at c16 | exit 1, seven 429s | exit 0, none |
+| a stream beside seven prompts of 1,705 tokens: longest wait between two of its steps | 2,124 ms (7 passes, 11,935 rows) | 169 ms (1 pass, 1,024 rows) |
+| the same: until all seven are answered | 2.28 s | 2.32 s |
+
+They show the schedule, not the speed of the device. The opposite case is a burst of prompts that are
+cached but for a row or two: there the steps between the prompts cost more than the prompts. The device's
+costs are in [M2_NOTES.md](M2_NOTES.md) §10: 40 ms from such a prompt to its first token, 14.9 ms for a
+K = 0 step. With the passes and steps the engine ran on the CPU before the last first token (in the first
+column: one step, then a pass for everyone) they give:
+
+| Last first token of a warm burst `[ESTIMATE]` | a pass for everyone, every tick | one pass a tick | as built |
+|---|---:|---:|---:|
+| c8 | 340 ms (measured: p95 342 ms) | 736 ms | 424 ms |
+| c16 | 660 ms | 2.4 s | 0.9 s |
+
+The middle column is what the review proposes and `5d1af9c` did. It is why short prompts share a tick
+([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)).
+
+## 3. Owed on the device
+
+- **The CUDA build and its suite.** `crates/sparkplug-cuda` is `main`'s, byte for byte, and the gated code
+  type-checks against the changed engine (`SPARKPLUG_CUDA_CHECK_ONLY=1`). Nothing was compiled by `nvcc`
+  or run.
+- **K13 at the end of a prefill** now gets the control block. By its source (`k13_head.cu`) that is one
+  more launch, the scan for logits that are not finite, and changes no logit. G-X1 would show it.
+- **A pass of 1,024 rows.** Its cost is an estimate, 0.4 s. It runs K07's dispatch for 256 to 1,535 rows,
+  the gates' prompts the one for longer passes. `serve --max-prefill-rows 1024` reads a lone prompt in
+  such passes: its TTFT against the default's gives the cost of one. `--interleaved-prefill-rows` is the
+  knob.
+- **Short prompts in one tick.** `prod-bench decode --concurrency 1,4,8,16`: TTFT p50 and p95 against §10
+  of the M2 notes (c4 116 and 180 ms, c8 219 and 342 ms). If ticks get too long, raise `PASS_ROWS`
+  (`engine/prefill.rs`), the 192 rows a pass counts for itself.
+- **Several slots in the device suite.** Its tests run one request at a time; c4 and c8 have only been run
+  by prod-bench, on a011a9b.
+- **The unit under systemd**: a start, a stop, and a restart after exit code 9.
+
+## 4. Open
+
+- Findings of the review that bear on the server and are not fixed here: P1-3 (from three streams on
+  nothing is batched and drafts are off, so they share the rate of one) and P2-1 to P2-8.
+- The prefix cache is searched when a request is admitted, so requests that arrive together with one long
+  document read it once each, as they did before: five of them beside a stream read 1,711 rows each.
+  Prompts are now read one after the other, so a search at a request's first turn would find what the one
+  before it left.

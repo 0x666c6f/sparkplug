@@ -16,8 +16,10 @@ One binary, `sparkplug`, with four subcommands: `serve`, `run`, `bench`, `conver
 specified to come between the last two. It is not built (§1.4).
 
 Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG` and the TOML key
-`some_flag` (under a table named after the subcommand, e.g. `[serve]`). Booleans accept `1/0`,
-`true/false`. Sizes accept a plain byte count or the suffixes `KiB`, `MiB`, `GiB`.
+`some_flag` (under a table named after the subcommand, e.g. `[serve]`). Boolean variables accept
+`1/0`, `true/false`, `yes/no` and `on/off`; anything else, an empty value included, is a usage error. On
+the command line a boolean flag takes no value. Sizes accept a plain byte count or the suffixes `KiB`,
+`MiB`, `GiB`.
 
 ### 1.2 Global flags
 
@@ -43,11 +45,14 @@ Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG`
 | 6 | I/O error |
 | 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
 | 8 | verification or gate failed (`convert --verify`, `bench --gate`) |
-| 9 | device fault during serving |
+| 9 | device fault during serving: a device error, a non-finite logit or a crash of the engine, while answering requests, while draining, or in the `--warmup` step |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
-The first SIGINT or SIGTERM starts a graceful drain (`serve`: stop admitting, finish the active request
-within `--shutdown-grace`); the second exits immediately.
+The first SIGINT or SIGTERM starts a graceful drain; the second exits immediately. While `serve` drains,
+the active requests have `--shutdown-grace` seconds to finish and are then cancelled, the queued ones are
+cancelled at once, and whoever comes is answered: 503 `shutting_down` to a chat request, 503 `draining`
+from `/healthz`, and `Connection: close` with every response. When the drain is over the socket closes, and
+the connections that are still open get 2 s to take what is left for them.
 
 ### 1.4 Specified, not built
 
@@ -79,8 +84,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `<ARTIFACT.splug>` | required (`SPARKPLUG_MODEL`) | the artifact to serve |
 | `--host ADDR` | `127.0.0.1` | bind address |
 | `--port N` | `8000` | bind port (the baseline deployment uses 18001 `[STUDY]`) |
-| `--served-model-name NAME…` | `nemochonk-nano` | names accepted in the `model` field and listed by `/v1/models`; repeatable (the baseline serves `spark` and `nemochonk-nano`) |
-| `--api-key KEY` | none | if set, requests need `Authorization: Bearer KEY` |
+| `--served-model-name NAME…` | `nemochonk-nano` | names accepted in the `model` field and listed by `/v1/models`, one word each; repeatable (the baseline serves `spark` and `nemochonk-nano`) |
+| `--api-key KEY` | none | if set, requests need `Authorization: Bearer KEY`; visible ASCII, not empty |
 | `--max-context N` | `131072` | tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64 |
 | `--mtp-k 0\|1\|2` | `2` | default K |
 | `--max-concurrency N` | `8` | requests decoded at once, 1 ≤ N ≤ 16 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised); 1 = the B = 1 fast path only |
@@ -91,12 +96,15 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--anchor-interval N` | `4096` | tokens between anchors; multiple of 64; 0 disables anchors |
 | `--turn-keep N` | `8` | turn checkpoints kept per slot |
 | `--fork-threshold F` | `0.5` | reuse a slot in place if the shared prefix is at least this fraction of it |
-| `--queue-capacity N` | `8` | FIFO admission queue length (waiting requests, not active ones); beyond it requests get 429 |
-| `--max-prefill-rows N` | `8192` | rows per prefill pass (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
+| `--queue-capacity N` | `8` | requests that may wait beside the active ones, N ≥ 1. A request gets 429 only when there is one for every slot and N more wait ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3) |
+| `--max-prefill-rows N` | `8192` | rows per prefill pass, 1 ≤ N ≤ 8,192 (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
+| `--interleaved-prefill-rows N` | `1024` | rows of prompt read between two tokens of a stream, 1 ≤ N ≤ 8,192, `--max-prefill-rows` at most: one pass of N rows, about 0.4 s at 1,024 against 2.3 s at 8,192 `[ESTIMATE]`, or a few short prompts that take no longer together ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3). Fewer rows keep the streams smoother, more read the prompts that arrive under load sooner. A request that has the engine to itself is read in full passes either way |
 | `--residency auto\|hybrid\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3, §7.6); `auto` is `device` on CUDA; on the reference backend any tier but `auto` exits 4 |
-| `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixture. `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
+| `--profile auto\|moe\|dense` | `auto` | **runtime profile** ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)): the execution path over the weights. `auto` follows the artifact's tensor table — `moe` if any block holds a router or routed experts, `dense` otherwise. `dense` on an artifact with routed experts exits 2; so does a changed router flag where the resolved profile is `dense`; `moe` on an artifact without routed experts runs with a warning (a control arm). Fixed for the life of the engine; not the kernel profiler (`--profile-kernels`) |
+| `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixtures and for a dense GQA artifact (its attention kernels K15 and K16 have no CUDA build: `cuda` and `shadow` exit 4 on one). `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
+| `--warmup` | off | run one decode step before reporting ready, so that the first request does not pay for what the device loads lazily; the systemd unit sets it |
 | `--precapture default\|all\|none` | `default` | which step graphs to capture at start. As built (M2): `default` and `all` capture the program of a step shape as a CUDA graph the first time the shape runs and replay it afterwards; `none` launches every step kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3). Also `SPARKPLUG_PRECAPTURE`, and on `run` and `bench` |
 | `--router-min-k N` | `6` | adaptive pruning: routes always kept |
 | `--router-cum-mass F` | `0.90` | adaptive pruning: mass threshold |
@@ -106,21 +114,30 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--no-head-screen` | off | always use the full INT4-g32 head |
 | `--no-draft-screen` | off | the drafter reads its whole head instead of its Q2 screen (lever L1); the drafts may differ, the emitted tokens do not |
 | `--no-dual-stream` | off | run a step's routed experts on the mixer's stream instead of a second one ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3); the tokens are the same either way |
-| `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`) |
+| `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
 | `--default-top-p F` | `1.0` | |
 | `--default-min-p F` | `0.005` | |
 | `--default-reasoning-effort none\|low\|high\|max` | `high` | the tokenizer's `model_settings_builder` default `[CKPT: tekken.json]` |
 | `--reasoning-field reasoning\|reasoning_content\|both` | `reasoning` | response field name for reasoning text |
 | `--stream-granularity step\|token` | `step` | one SSE chunk per step, or one per token |
-| `--max-body-bytes SIZE` | `32MiB` | request body limit |
+| `--max-body-bytes SIZE` | `32MiB` | request body limit, 1 KiB at least |
+| `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
 | `--shutdown-grace SECS` | `30` | drain deadline |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
+The configuration is checked before the artifact is read. One that would come up and then answer every
+request with an error (an empty API key, a default no request could ask for, a body limit no request fits)
+is a usage error, exit code 2. A port or an address that cannot be bound and a trace file that cannot be
+written are I/O errors, exit code 6. The port is taken at that point, but connections are refused until the
+server is ready.
+
 Start-up prints one line per cold-start stage with its duration, the residency tier chosen and why, the
-memory plan, and finally `ready in <t> s`. Failure to meet a stage's needs maps to exit codes 3, 4 or 5.
+runtime profile (what it resolved to, what was requested, and the routed and dense-MLP block counts it
+was resolved from), the memory plan, and finally `ready in <t> s`. Failure to meet a stage's needs maps
+to exit codes 3, 4 or 5.
 
 Example:
 
@@ -149,13 +166,12 @@ One-shot generation in the terminal, through the same engine and the same chat t
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed` | server defaults; seed random | sampling |
 | `--mtp-k 0\|1\|2` | `2` | |
 | `--reasoning-effort none\|low\|high\|max` | `high` | |
-| `--show-reasoning` | off | print reasoning (dimmed) before the answer |
-| `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `mean_a`, `cache`, `itl_us`) |
-| `--stats` | off | print TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
+| `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `runtime_profile`, `mean_a`, `cache`, `itl_us`) |
+| `--stats` | off | print the runtime profile, TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
 | `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
-| `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, router flags | as `serve` | |
+| `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
 Output text goes to stdout as it is generated. Exit code 0 on a normal stop or length stop.
 
@@ -186,6 +202,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--max-tokens N` | `256` | |
 | `--temperature F` | `0` | also run with `0.6` when `--suite all` |
 | `--mtp-k 0\|1\|2` | `2` | |
+| `--profile auto\|moe\|dense` | `auto` | runtime profile, as `serve`: of the engine a local run opens, and of the `serve` that `cold-start` spawns. With `--url` the flag has no effect and the report names the profile the server's `/v1/models` gives, if any |
 | `--prefill-tokens LIST` | `5960,8139` | cold prefill probe lengths, the baseline's probes `[STUDY]` |
 | `--duration SECS` | `1800` | soak length |
 | `--max-concurrency N` | `8` | requests decoded at once in the soak and in the servers `cold-start` spawns; with `--url`, the client streams of the soak |
@@ -224,12 +241,16 @@ time per kernel at exit (a debugging aid; it slows the run).
 Every `bench` header and report carries the **mode tag** — `lossless_k0` (K = 0, exact head, default
 router), `speculative` (MTP K > 0, distribution-preserving) or `lossy` (a router or head setting more
 aggressive than the defaults) — so a number measured under a lossy setting is never compared with a
-lossless one by accident ([ADR-007](ADRs/ADR-007-telemetry.md)). Requests use `ignore_eos` so every pass
+lossless one by accident ([ADR-007](ADRs/ADR-007-telemetry.md)). They carry the **runtime profile** beside
+it — in the header, in the report (`runtime_profile` and `runtime_profile_requested`, also under
+`target`; what the command asked for under `config.engine.profile`), in every decode pass, and as a
+difference in `--compare` when two reports disagree — so a `moe` number is never read as a `dense` one
+([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)). Requests use `ignore_eos` so every pass
 emits exactly `--max-tokens` tokens. On the reference backend `decode`'s gate line reads `not judged`
 because the CPU oracle's speed is not a sparkplug number.
 
 ```
-sparkplug bench · suite decode · backend reference (CPU FP32) · mode lossless_k0 · k 0 · concurrency 1 · …
+sparkplug bench · suite decode · backend reference (CPU FP32) · profile moe · mode lossless_k0 · k 0 · concurrency 1 · …
 pass  kind  cache   ttft_ms  tok/s  itl_p50/p95/p99_ms  gap_p50/p95/p99/max_ms  mean_a  cached  tokens
 ```
 
@@ -242,6 +263,7 @@ tier and the full configuration, so that two reports are comparable or visibly n
 
 ```
 sparkplug convert --from-safetensors DIR [--w25 FILE] [--shortlist FILE.json] [--recipe NAME] -o OUT.splug [flags]
+sparkplug convert --base BASE.splug --eagle3 DRAFTER.safetensors -o OUT.splug [--eagle3-fc F] [--eagle3-taps L0,L1,LAST] [flags]
 sparkplug convert --verify  FILE.splug
 sparkplug convert --inspect FILE.splug [--json]
 ```
@@ -251,26 +273,56 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`) |
+| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4; for Muse-Glimmer its `tokenizer.json` instead of a `tekken.json`, §4.5; for Qwen4 MoE the FP8 release, whose tokenizer is `tokenizer-compat/tokenizer.json`, §4.6) |
 | `--w25 FILE` | required for recipe `w25-int4-mxfp8` | CHW25V01 routed-expert file |
 | `--shortlist FILE.json` | none | draft-head shortlist; without it the artifact supports only K = 0 |
-| `--recipe w25-int4-mxfp8\|mxfp4` | `w25-int4-mxfp8` | |
+| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `int4-fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid; a recipe of another model is refused |
 | `-o`, `--output FILE.splug` | required | must end in `.splug` |
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
 | `--shortlist-rows N` | 44,800 for NemoChonk-Nano | with `--dry-run` and without `--shortlist`: plan for a shortlist of N rows |
 | `--reproducible` | off | deterministic `uuid` and zero timestamp |
-| `--no-verify` | off | skip the verification pass: the output gets its name unverified. Replaces nothing, also with `--force` |
+| `--no-verify` | off | skip the verification pass; refused together with `--force` when the output exists |
 | `--no-q2-screen` | off | omit the Q2 screen (the engine then always uses the full head) |
-| `--force` | off | replace an existing output, once the new one has verified |
-| `--verify FILE.splug` | | verify an existing artifact (all checksums, padding, tokenizer table, sampled dequantisation where sources are given); exit 0 or 8 |
+| `--force` | off | replace an existing output, once the new artifact has verified under a temporary name: on any failure the old one stays ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8.2) |
+| `--verify FILE.splug` | | verify an existing artifact (every tensor its parameters call for, all checksums, padding, finite values, the tokenizer and its table, sampled dequantisation where sources are given); exit 0 or 8 |
 | `--inspect FILE.splug` | | print header, sections, tensors, provenance |
-| `--json` | off | JSON output of `--inspect` and `--dry-run` |
+| `--json` | off | JSON output for `--inspect`, `--dry-run` and `--eagle3` |
 
 ```
 sparkplug convert --from-safetensors ~/hf/nemochonk-nano \
     --w25 ~/spark-cu/moe_wht64_ldlq_225.bin --shortlist shortlist_union_fr_44800.json \
     -o nemochonk-nano.splug
+```
+
+**Grafting an EAGLE-3 drafter** ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.6,
+§8.7). `--eagle3` takes a SafeTensors file of an MTP block under the Hugging Face names, for example
+`andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap`'s `eagle3_v7_stock_wild_full3600.safetensors`, with
+(3-tap) or without (plain) `mtp_fc_3tap.weight`. The output is `--base` with that MTP block: every
+other section is copied byte for byte and keeps its digest. A 3-tap drafter adds `mtp.eagle3.fc_3tap`
+and `mtp.eagle3.taps`, and the provenance records the file's SHA-256 and training metadata. It takes
+`-o`, `--threads`, `--dry-run`, `--reproducible`, `--no-verify`, `--force` and `--json`, and conflicts
+with the conversion's source flags.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--base FILE.splug` | required with `--eagle3` | the artifact whose trunk, head, embedding and experts the output keeps |
+| `--eagle3 FILE.safetensors` | | the drafter |
+| `--eagle3-fc int4\|mxfp8\|bf16` | `int4` | storage of `mtp_fc_3tap` (3-tap drafters only) |
+| `--eagle3-taps L0,L1,LAST` | `2,20,39` on a 40-block NemoChonk-Nano base, else required | the trunk layers the 3-tap drafter reads (3-tap drafters only) |
+| `--drop-base-cache` | off | drop the base's cached pages once copied; leave it off while a server maps the base |
+
+Exit codes: 2 for options that cannot work (including a 3-tap drafter without taps, and taps or
+`--eagle3-fc` given for a plain drafter); 3 for a damaged base; 6 for I/O, including an existing output
+without `--force` or with `--no-verify`; 7 for a drafter whose names, shapes or scales do not fit the
+base, or with a value that is not finite; 8 for a file that fails its verification, which leaves the
+output as it was. Verify a grafted artifact without `--from-safetensors`: its MTP tensors
+are no longer the checkpoint's.
+
+```
+sparkplug convert --base nemochonk-nano.splug \
+    --eagle3 ~/.cache/sparkplug-eagle3-3tap/5d434e0318b4f472a320b29fa1c497232aeb57e4/eagle3_v7_stock_wild_full3600.safetensors \
+    -o nemochonk-nano-eagle3.splug --reproducible
 ```
 
 ---
@@ -390,11 +442,18 @@ data: [DONE]
   a step whose tokens span reasoning and content yields two chunks.
 - Text is flushed only at complete UTF-8 sequences; a stop-string match holds back at most
   `longest stop − 1` characters.
+- With `logprobs`, a chunk carries the entries of every token since the last one that had any, those
+  without text of their own (markers, `</s>`) included. After 64 tokens without text they come in a
+  chunk with an empty `delta`.
 - The usage chunk is sent only with `stream_options.include_usage`.
 - While a request is queued or prefilling, a comment line `: keep-alive` is sent every 15 s.
 - An error after streaming has begun is sent as `data: {"error":{…}}` and the connection is closed
   without `[DONE]`.
-- Client disconnect cancels the request; its slot stays valid at the last committed step.
+- Client disconnect cancels the request, streamed or not; its slot stays valid at the last committed step.
+- A client that stops reading gives up its request too: when it has taken nothing for
+  `--client-timeout` seconds with something there to take, or is 8 MiB behind, the request is cancelled
+  and the connection reset. A client that reads slowly gets the whole stream. Neither holds up the
+  engine or another stream.
 - Every accepted socket has `TCP_NODELAY` set (default; `--no-tcp-nodelay` to disable), so a one-step
   chunk is never held back by Nagle's algorithm waiting for the previous segment's ACK. The server records
   the gap between consecutive SSE events in `sparkplug_sse_event_gap_seconds` (populated from M1, when
@@ -443,6 +502,11 @@ tool        := [TOOL_RESULTS] T(content) [/TOOL_RESULTS]
 - A final assistant message with `"prefix": true` is rendered without `</s>` and with trailing spaces
   removed, and generation continues it.
 - A reasoning part inside a system message is rejected (400), as `mistral_common` does for v15.
+- What the server answered is accepted back as history, whatever the client kept of it, where
+  `mistral_common` would refuse it: an assistant message with neither content nor tool calls (an answer
+  cut while reasoning, sent back without its `reasoning`) is an empty turn, `</s>` alone; the function of
+  a call may have any name that is not blank; arguments nested deeper than 256 levels are rendered like
+  arguments that are not JSON, as one JSON string.
 
 **Arbiter.** The rules above are a transcription; the binding definition is a golden corpus of
 (request → token ids) pairs produced offline with `mistral_common` 2.0.0rc1 on the CPU, covering every
@@ -463,6 +527,41 @@ what this text leaves out. Consecutive user messages, and consecutive assistant 
 with `"\n\n"`. A system message right after an assistant message is refused. A prefix that carries
 reasoning keeps its trailing spaces ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §7).
 
+#### Muse-Glimmer and Qwen4
+
+The two stock models of [ADR-014](ADR-014-MUSE-QWEN4.md) have chat formats of their own, which
+`sparkplug_format::chat` renders: `ChatFormat::of` says which one an artifact's model speaks,
+`Request::from_json` reads the fields of §6.1 that a prompt is made of. **The server and the CLI do not call it
+yet:** for such a model the server puts the messages' bare text one after the other (`ChatDialect::Raw`), and
+`sparkplug run` starts a prompt with token 1 where the tokenizer has no `<s>`.
+
+```
+Muse-Glimmer  <|begin_of_text|><|start|>system<|message|>S<|eot|>
+              <|start|>user<|message|>…<|eot|>
+              <|start|>assistant to=self<|message|>reasoning<|eom|><|start|>assistant to=user<|message|>answer<|eot|>
+              <|start|>assistant to=NAME<|message|><atem:function_calls>…<|eot|><|start|>tool NAME<|message|>…<|eot|>
+              <|start|>assistant                                                    ← generation starts here
+Qwen4         <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n      ← tools go into this message
+              <|im_start|>user\n…<|im_end|>\n
+              <|im_start|>assistant\n<think>reasoning</think>answer<tool_call>\n…</tool_call><|im_end|>\n
+              <|im_start|>assistant\n<think>                                        ← generation starts here
+```
+
+| | Muse-Glimmer | Qwen4 |
+|---|---|---|
+| Arbiter | `chat_template.jinja` (`4bc2b405`), run by transformers 5.27.1 | `encoding_qwen4.py` (`c93e56b8`), the model's own encoder; its jinja template tokenises some texts otherwise |
+| `S`, or the first system message | the model's own preamble, the date if one is given, the client's instructions, the tools, a JSON schema for the answer, the reasoning strength, the valid recipients | the effort, then the tools; the client's instructions are a message of their own |
+| `reasoning_effort` | `low` 8, `medium` 32, `high` 256, `xhigh` 512 (default); left out if the instructions name a strength | `off`, `low`, `high` (default), `xhigh`; `enable_thinking: false` is `off` |
+| What a text is tokenised with | everything up to the next control token | nothing: what the client wrote is tokenised apart from the format's words |
+| A generation ends on | `<\|eot\|>`, `<\|end_of_text\|>`; `<\|eom\|>` only ends a message | `<\|im_end\|>`, `<\|endoftext\|>` |
+
+`tests/chat.rs` of `sparkplug-format` holds both to their arbiters on 57 requests, 81 prompts and 13 refusals: the
+same segments, the same ids with the released tokenizers, and a refusal where the arbiter refuses `[TEST]`. Whatever a
+client spells, its text makes no control token; Muse-Glimmer's template also breaks `<|` in it into `< |`, and so does
+this one, since that is the prompt the model knows. **Refused by name:** images, audio and video (the artifacts hold
+the text models), unknown roles, and Muse-Glimmer's tool namespaces, deferred tools and message timestamps. The parser
+of the models' output (§6.5) is not written for either.
+
 ### 6.5 Parsing the model's output
 
 The parser consumes **token ids**, not text, so content that merely looks like a marker cannot confuse it.
@@ -482,10 +581,12 @@ The parser consumes **token ids**, not text, so content that merely looks like a
 | `Content` | `delta.content` | `[THINK]` → `Reasoning`; `[TOOL_CALLS]` → `ToolName`; `</s>` → `End` |
 | `Reasoning` | `delta.reasoning` | `[/THINK]` → `Content`; `[TOOL_CALLS]` → `ToolName` (a tool call implicitly ends reasoning); `</s>` → `End` |
 | `ToolName` | the name of tool call *i* | `[ARGS]` → `ToolArgs`; `[CALL_ID]` → `ToolCallId` |
-| `ToolCallId` | discarded | `[ARGS]` → `ToolArgs` |
+| `ToolCallId` | discarded | `[ARGS]` → `ToolArgs`; `[TOOL_CALLS]` → `ToolName` for call *i+1*; `</s>` → `End` |
 | `ToolArgs` | `delta.tool_calls[i].function.arguments` | `[TOOL_CALLS]` → `ToolName` for call *i+1*; `</s>` → `End` |
 
 - Special tokens are never returned as text.
+- A function's name is returned without the whitespace around it. A call whose name is blank is no call,
+  and its arguments are dropped.
 - A tool call's first delta (index, `id`, `type`, `function.name`, empty `arguments`) is sent when
   `[ARGS]` arrives; argument text follows as it is generated.
 - Tool-call ids are 9 random alphanumeric characters, the format the baseline's Mistral parser produces
@@ -501,7 +602,7 @@ The parser consumes **token ids**, not text, so content that merely looks like a
 | Value | Behaviour |
 |---|---|
 | `"auto"` (default with tools) | tools rendered; the model decides |
-| `"none"` (default without tools) | tools are not rendered |
+| `"none"` (default without tools) | tools are not rendered; if the model begins a call all the same, the answer ends there: `finish_reason` `stop`, no `tool_calls` |
 | `"required"` | tools rendered; `[TOOL_CALLS]` is appended to the prompt, so the output starts in `ToolName` |
 | named function | tools rendered; `[TOOL_CALLS] T(name) [ARGS]` appended, so the output starts in `ToolArgs` of that function |
 
@@ -517,11 +618,14 @@ second `[TOOL_CALLS]` is emitted.
   "max_model_len": 131072,
   "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8",
                   "artifact_uuid": "3f9a1c2e-…", "mtp_k": 2, "residency": "registered",
-                  "max_concurrency": 8}
+                  "max_concurrency": 8,
+                  "runtime_profile": "moe", "runtime_profile_requested": "auto"}
 }]}
 ```
 
-One entry per served model name; all entries describe the same artifact.
+One entry per served model name; all entries describe the same artifact. `runtime_profile` is the
+profile the engine runs, `runtime_profile_requested` what `--profile` asked for
+([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)).
 
 ### 6.7 `GET /healthz`
 
@@ -530,9 +634,10 @@ One entry per served model name; all entries describe the same artifact.
 | `Starting` | 503 | `{"status":"starting","stage":"register"}` |
 | `Ready`, `Busy` | 200 | `{"status":"ready","state":"Ready","queue_depth":0,"active":0,"max_concurrency":8,"uptime_s":12.3}` |
 | `Draining` | 503 | `{"status":"draining"}` |
-| `Failed` | 503 | `{"status":"failed","error":"…"}` |
+| `Failed` | 503 | `{"status":"failed","error":"…"}`, for the moment until the server exits with code 9 |
 
-The first 200 defines the end of a **cold start**.
+`active` and `queue_depth` are read at one moment: together they are at most min(`--max-concurrency`,
+`--slots`) + `--queue-capacity`. The first 200 defines the end of a **cold start**.
 
 ### 6.8 `GET /metrics`
 
@@ -549,7 +654,8 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `unified_memory_bytes` | gauge | `kind` (`total`, `available`, `page_cache`, `dirty`) | from `/proc/meminfo` |
 | `checkpoints` | gauge | `kind` (`tail`, `turn`, `anchor`) | |
 | `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`; M0 reports `completed` for stop + length) | |
-| `queue_depth` | gauge | | |
+| `streams_stalled_total` | counter | | streams broken off because the client did not read them (§6.3) |
+| `queue_depth` | gauge | | requests not admitted yet, those on their way into a free slot included |
 | `active_requests` | gauge | | requests between admission and finish |
 | `max_concurrency` | gauge | | configured `--max-concurrency` |
 | `batch_size` | histogram | | decoding slots per engine tick; buckets 1, 2, 4, 8, 16 |
@@ -557,6 +663,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `restore_seconds` | histogram | | prefix-cache lookup and restore |
 | `prefill_chunk_seconds`, `prefill_seconds` | histogram | | one prefill pass; all passes of a request |
 | `requests_by_mode_total` | counter | `mode` (`lossless_k0`, `speculative`, `lossy`) | |
+| `runtime_profile` | gauge (0/1) | `runtime_profile` (`moe`, `dense`), `requested` (`auto`, `moe`, `dense`) | one series per profile, 1 on the one the engine runs ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)); reported with telemetry off too |
 | `telemetry_enabled` | gauge (0/1) | | |
 | `telemetry_spans_total`, `telemetry_records_dropped_total` | counter | | flight-recorder ring health |
 | `http_connections_total`, `http_connections_nodelay_total` | counter | | accepted sockets; those with `TCP_NODELAY` |
@@ -568,7 +675,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `tpot_seconds` | histogram | | per-request mean time per output token after the first |
 | `sse_event_gap_seconds` | histogram | | server-side gap between SSE events (M1) |
 | `request_seconds` | histogram | | admission to finish |
-| `decode_step_seconds`, `batch_step_seconds` | histogram | | one slot's decode step; one tick over all decoding slots |
+| `decode_step_seconds`, `batch_step_seconds` | histogram | | one slot's decode step; the decode steps of one tick over all decoding slots, without the tick's prefill pass |
 | `decode_tokens_per_second` | gauge | | last finished request, decode only |
 | `prefill_tokens_per_second` | gauge | | last finished request |
 | `mtp_drafted_total` | counter | `position` (`0`, `1`) | |
@@ -614,7 +721,7 @@ throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class.
 | 400 | `invalid_request_error` | `unsupported_parameter` | `response_format` other than text; unknown field with `--strict-requests` |
 | 400 | `invalid_request_error` | `unsupported_content` | image, audio or file content part |
 | 400 | `invalid_request_error` | `n_not_supported` | `n ≠ 1` |
-| 400 | `invalid_request_error` | `context_length_exceeded` | rendered prompt does not fit |
+| 400 | `invalid_request_error` | `context_length_exceeded` | rendered prompt does not fit; one whose length alone says so is not tokenised, and the message then gives the fewest tokens it can be (`prompt is at least … tokens`) |
 | 401 | `authentication_error` | `invalid_api_key` | missing or wrong bearer token |
 | 404 | `invalid_request_error` | `model_not_found` | `model` is not a served name |
 | 404 | `invalid_request_error` | `not_found` | unknown path |

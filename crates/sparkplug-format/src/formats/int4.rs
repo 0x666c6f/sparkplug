@@ -3,7 +3,8 @@
 use sparkplug_core::layouts::int4_stride;
 use sparkplug_core::numerics::{bf16_to_f32, f32_to_bf16};
 
-use super::frag;
+use super::{first_non_finite, frag, not_finite};
+use crate::FormatError;
 
 /// The MSE-clip shrink factors tried after `1.0`, in order (§6.3).
 pub const SHRINKS: [f32; 6] = [0.96, 0.92, 0.88, 0.84, 0.80, 0.76];
@@ -33,14 +34,10 @@ fn quantize_with(w: &[f32], w_min: f32, w_max: f32, shrink: f32) -> (Int4Group, 
     (Int4Group { codes, zp: zp as u8, scale: scale_bits, clipped: shrink != 1.0 }, err)
 }
 
-/// Quantizes one group as the baseline does, operation for operation in FP32. A code cannot say
-/// "not a number", so a group with a weight that is not finite gets a NaN scale: all of it decodes
-/// to NaN, which the converter and `verify` refuse.
+/// Quantizes one group as the baseline does, operation for operation in FP32. The weights are
+/// finite: [`try_quantize`] checks that, once per matrix.
 pub fn quantize_group(w: &[f32]) -> Int4Group {
     assert_eq!(w.len(), 32);
-    if w.iter().any(|x| !x.is_finite()) {
-        return Int4Group { codes: [0; 32], zp: 0, scale: f32_to_bf16(f32::NAN), clipped: false };
-    }
     let w_min = w.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
     let w_max = w.iter().copied().fold(f32::NEG_INFINITY, f32::max).max(0.0);
     let (mut best, mut best_err) = quantize_with(w, w_min, w_max, 1.0);
@@ -77,11 +74,20 @@ impl Int4Matrix {
     }
 }
 
-/// Quantizes a row-major FP32 matrix (rows in parallel).
+/// [`try_quantize`] of weights that are known to be finite. Panics on any other.
 pub fn quantize(w: &[f32], n: usize, k: usize) -> Int4Matrix {
+    try_quantize(w, n, k).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Quantizes a row-major FP32 matrix (rows in parallel). A weight that is NaN or infinite is
+/// refused: a code would turn it into some finite number.
+pub fn try_quantize(w: &[f32], n: usize, k: usize) -> Result<Int4Matrix, FormatError> {
     use rayon::prelude::*;
     assert_eq!(w.len(), n * k);
     assert!(k % 32 == 0, "INT4G32 needs K % 32 == 0, got {k}");
+    if let Some(i) = first_non_finite(w) {
+        return Err(FormatError::Inventory(not_finite("weight", &[n as u64, k as u64], i, w[i])));
+    }
     let g = k / 32;
     let rows: Vec<Vec<Int4Group>> = w.par_chunks(k).map(|row| row.chunks(32).map(quantize_group).collect()).collect();
     let mut m = Int4Matrix { n, k, codes: vec![0; n * k], zp: vec![0; n * g], scale: vec![0; n * g], clipped: vec![false; n * g] };
@@ -93,7 +99,7 @@ pub fn quantize(w: &[f32], n: usize, k: usize) -> Int4Matrix {
             m.clipped[r * g + gi] = q.clipped;
         }
     }
-    m
+    Ok(m)
 }
 
 /// Packs a quantized matrix into `N/16` tiles of `int4_stride(K)` bytes (§6.3 table).
@@ -164,17 +170,17 @@ mod tests {
         assert_eq!(q.codes, [10, 3, 12, 9, 6, 12, 14, 2, 8, 3, 8, 14, 15, 14, 4, 5, 11, 7, 7, 7, 9, 15, 0, 8, 10, 14, 6, 12, 7, 5, 2, 14]);
     }
 
+    /// P2-14: a NaN used to be stored as `(0 − zp) · scale`, a number like any other.
     #[test]
-    fn a_group_with_a_weight_that_is_not_finite_decodes_to_nan() {
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let mut w = vec![0.25f32; 16 * 64];
-            w[3 * 64 + 40] = bad;
-            let m = quantize(&w, 16, 64);
-            let dec = int4_decode(&pack(&m), 16, 64).dense();
-            for (i, v) in dec.iter().enumerate() {
-                // Row 3, columns 32 to 63.
-                assert_eq!(v.is_nan(), i / 32 == 3 * 2 + 1, "{bad} at [3, 40]: element {i} is {v}");
-            }
+    fn a_weight_that_is_not_finite_has_no_code() {
+        let mut w = vec![0.25f32; 32 * 64];
+        w[7] = -0.5;
+        assert!(try_quantize(&w, 32, 64).is_ok());
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad = w.clone();
+            bad[3 * 64 + 17] = v;
+            assert_eq!(try_quantize(&bad, 32, 64), Err(FormatError::Inventory(format!("weight[3, 17] is {v}: a weight must be finite"))));
+            assert!(std::panic::catch_unwind(|| quantize(&bad, 32, 64)).is_err());
         }
     }
 

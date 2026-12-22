@@ -9,8 +9,8 @@
 //! * a stop ends the answer at its first occurrence; a cancel ends it within a few tokens;
 //! * a full queue refuses and nothing else does; nothing is lost: at rest, every submitted
 //!   request is accounted for as completed, cancelled, failed or refused, no slot is leased;
-//! * the engine never runs more requests than `--max-concurrency`, queues more than its capacity
-//!   or holds more checkpoints than its budget.
+//! * the engine never runs more requests than `--max-concurrency`, never holds more than those and
+//!   its queue's capacity, waiting ones included, nor more checkpoints than its budget.
 //!
 //! The schedule is a fixed cycle per client, not a random draw, so the traffic of the last window
 //! is the traffic of the first and their tok/s can be held against each other (G-S1: within 2 %).
@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use sparkplug_core::engine::{Engine, Event, FinishReason, GenerateRequest, Generation, Health};
+use sparkplug_core::engine::{Engine, Event, FinishReason, GenerateRequest, Generation, Health, DEFAULT_INTERLEAVED_PREFILL_ROWS};
 use sparkplug_core::error::Rejected;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
@@ -680,7 +680,10 @@ impl Local<'_> {
     fn sample(&self, slots: u32, checkpoint_budget: u64) -> Sample {
         let (st, state, l) = (self.engine.stats(), self.engine.telemetry().state(), self.ledger);
         l.check(st.active <= self.max_concurrency, || format!("{} requests active with --max-concurrency {}", st.active, self.max_concurrency));
-        l.check(st.queued as usize <= QUEUE_CAPACITY, || format!("{} requests queued in a queue of {QUEUE_CAPACITY}", st.queued));
+        // A slot that is free, and that the engine has not got round to filling, is one more place to wait.
+        l.check((st.active + st.queued) as usize <= self.max_concurrency as usize + QUEUE_CAPACITY, || {
+            format!("{} requests active and {} queued on {} slots with a queue of {QUEUE_CAPACITY}", st.active, st.queued, self.max_concurrency)
+        });
         l.check(state.slots_leased <= slots as u64, || format!("{} slots leased of {slots}", state.slots_leased));
         l.check(state.kv_used <= state.kv_reserved, || format!("{} KV bytes used of {} reserved", state.kv_used, state.kv_reserved));
         l.check(state.checkpoints <= checkpoint_budget, || format!("{} checkpoint bytes held with a budget of {checkpoint_budget}", state.checkpoints));
@@ -790,6 +793,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
         fork_threshold: 0.5,
         queue_capacity: QUEUE_CAPACITY,
         max_prefill_rows: 8192,
+        interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
         profile: false,
         verify_payload: false,
     };

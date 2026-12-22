@@ -245,6 +245,9 @@ Decision records:
 | [ADR-007](docs/ADRs/ADR-007-telemetry.md) | High-precision telemetry, on by default from M0, with a mode tag on every number |
 | [ADR-009](docs/ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) | Version 2, proposed: TP = 2 over ConnectX-7 — rank views of one artifact, all-reduce inside the step graph, fallback to TP = 1 |
 | [ADR-010](docs/ADRs/ADR-010-exl3-trellis-quantization.md) | Version 2, proposed: optional trellis recipes for routed experts, in half-bit steps |
+| [ADR-011](docs/ADRs/ADR-011-dual-runtime-profiles-moe-dense.md) | Version 2, proposed: two runtime profiles, `moe` and `dense`, resolved once per engine (`--profile`; the CPU-side plumbing is built) |
+| [ADR-012](docs/ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) | Version 2, proposed: the GB10 roofline for 200 tok/s at c1 and the R&D plan towards it |
+| [ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) | Version 2, proposed: an EAGLE-3 3-tap drafter, dual-stream MoE ∥ mixer step graphs, L2 load hints and MXFP4-S2 expert scales (the M2 step runs dual stream and the load hints, [M2_NOTES](docs/M2_NOTES.md) §9; the drafter and MXFP4-S2 are CPU halves) |
 
 ## Roadmap
 
@@ -260,8 +263,9 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## Not in version 1
 
 More than 16 concurrent requests, pre-emption or priorities; tensor parallelism across two Sparks, a
-persistent SSD prefix cache and EXL3 quantization (version 2 tracks); any device other than the GB10;
-architectures other than NemoChonk-Nano
+persistent SSD prefix cache, EXL3 quantization, what the `dense` runtime profile executes and the
+200 tok/s programme (version 2 tracks; `--profile` itself is built and labels every number); any
+device other than the GB10; architectures other than NemoChonk-Nano
 (the `ModelArch` trait is there for Qwen3 MoE and Llama later); vision input; a web UI; endpoints beyond
 chat completions, models, health and metrics. Full list: [SPEC §11](docs/SPEC.md).
 

@@ -4,6 +4,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+/// What `/healthz` and every later request say of an engine that has failed; the reason is in the log.
+pub(crate) const ENGINE_FAILED: &str = "the engine failed; see the server log";
+
 /// One row of the error table: HTTP status, `type`, `code`, and the offending field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiError {
@@ -53,6 +56,14 @@ impl ApiError {
         ApiError::bad_request("context_length_exceeded", Some("messages"), format!("prompt is {prompt_tokens} tokens; the context limit is {max_context}"))
     }
 
+    /// [`ApiError::context_length_exceeded`] for a prompt so long that nobody counted its tokens.
+    pub fn context_length_exceeded_by_far(at_least: usize, max_context: u32) -> ApiError {
+        ApiError {
+            message: format!("prompt is at least {at_least} tokens; the context limit is {max_context}"),
+            ..ApiError::context_length_exceeded(at_least, max_context)
+        }
+    }
+
     /// 401.
     pub fn invalid_api_key() -> ApiError {
         ApiError::new(StatusCode::UNAUTHORIZED, "authentication_error", "invalid_api_key", "missing or invalid bearer token")
@@ -94,6 +105,11 @@ impl ApiError {
     /// 500: a CUDA or numeric fault.
     pub fn device_fault(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "device_fault", message)
+    }
+
+    /// The `device_fault` of a request that finds the engine already failed, by another's fault.
+    pub fn engine_failed() -> ApiError {
+        ApiError::device_fault(ENGINE_FAILED)
     }
 
     /// 503: the engine is starting.

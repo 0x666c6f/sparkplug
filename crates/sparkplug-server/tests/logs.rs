@@ -101,6 +101,16 @@ async fn every_request_leaves_one_structured_event_whatever_its_outcome() {
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert_eq!((logged[0].get("stream"), logged[0].get("finish_reason")), ("true", "stop"));
 
+    // An answer the server ended says what ended it: a stop string, or a call that was not allowed.
+    rig.say(&[&["abcEND"], &["d", "</s>"]]);
+    rig.complete(&body(r#""stop": "END""#)).await;
+    rig.say(&[&["No", "[TOOL_CALLS]", "f", "[ARGS]", "{}", "</s>"]]);
+    rig.complete(&body(r#""max_tokens": 9"#)).await;
+    let logged = capture.take();
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert_eq!((logged[0].get("finish_reason"), logged[0].get("cut")), ("stop", "stop_string"));
+    assert_eq!((logged[1].get("finish_reason"), logged[1].get("cut"), logged[1].get("tool_calls")), ("stop", "tool_call", "0"));
+
     // Refused at admission: a warning with the error code.
     rig.source.reject_next(Rejected::QueueFull);
     let (status, _) = rig.post(&body(r#""max_tokens": 4"#)).await;

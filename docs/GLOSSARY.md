@@ -284,6 +284,10 @@ The module behind `sparkplug convert` that turns a checkpoint (plus a W25 expert
 The module that owns one loaded artifact, its state and the GPU, and turns a generation request into a stream of tokens.
 _Avoid_: runtime, model runner, executor, worker
 
+**Runtime profile**:
+The execution path an engine runs over its artifact: `moe` (router and routed-expert kernels in the step; a row reads only the experts it routes to) or `dense` (neither). Resolved once when the engine opens — `auto` follows the tensor table — fixed for the engine's life, and a label on every number it reports. Not a recipe: a recipe is how weights are stored.
+_Avoid_: profile (alone), mode (that is the mode tag), execution mode, path
+
 **Request**:
 One call to generate: a token prompt, sampling parameters and limits.
 
@@ -299,7 +303,7 @@ One trunk pass during decode over a window, followed by head, sampling, verifica
 _Avoid_: iteration, forward, tick
 
 **Tick**:
-One round of the engine thread in which every active request advances by one unit — a prefill pass or a decode step; the decode steps of a tick form one batch.
+One round of the engine thread: a decode step for every decoding request — together they form one batch — then one prefill pass for one request that still has prompt to read, or for a few that have little.
 
 **Batch**:
 The decoding slots of one tick that share a step program, B of them (at most 8), run by the step graph captured for that B; K = 2 up to B = 3, K = 1 above.
@@ -518,6 +522,9 @@ A number read from a file or instrument on Spark A; always followed by its sourc
 **`[ESTIMATE]`**:
 A projection derived from measured numbers; always followed by its derivation.
 
+**`[ROOFLINE]`**:
+An upper bound, not a projection: streamed bytes ÷ a stated bandwidth, with no launch cost, no exchange cost and no step residual ([ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md)).
+
 **`[ASSUMPTION]`**:
 A fact relied upon but read from no source and not yet measured.
 
@@ -577,4 +584,5 @@ _Avoid_: bit width, precision
 - "segment" alone is banned: a range of an artifact is a **section**; a file of the SSD prefix cache is a **log segment**.
 - "stream" alone means a CUDA stream in runtime text and a residual stream in model text; qualify it wherever both appear.
 - "sequence" alone is a sequence of tokens; the unit of a trellis code is a **trellis sequence**, and its bits are a **bit stream**.
-- "depth" is never used for K: `params.json` has `mtp.depth = 3` while the baseline and sparkplug run K = 2.
+- "depth" is never used for K: `params.json` has `mtp.depth = 3` while the baseline and sparkplug run K = 2. A window that is not a chain is described by its longest path K and its node count N.
+- "profile" alone is banned: say **runtime profile** (`--profile`, the `moe` or `dense` path), **kernel profile** (`--profile-kernels`, `bench --suite kernels`: time per kernel family) or **recipe** (the formats of the weights).

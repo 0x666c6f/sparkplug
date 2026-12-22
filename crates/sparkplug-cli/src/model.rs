@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sparkplug_core::backend::Backend;
-use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, RouterConfig};
+use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::state::StatePool;
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
+use sparkplug_core::{HostStatePool, PoolConfig, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::Tekken;
 
@@ -42,6 +42,7 @@ pub struct PoolArgs {
     pub fork_threshold: f32,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
+    pub interleaved_prefill_rows: u32,
     pub max_concurrency: u32,
     /// Per-launch timing (`bench --suite kernels`): one stream sync per launch.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -62,6 +63,7 @@ impl PoolArgs {
             fork_threshold: 0.5,
             queue_capacity: 1,
             max_prefill_rows: 8192,
+            interleaved_prefill_rows: sparkplug_core::engine::DEFAULT_INTERLEAVED_PREFILL_ROWS,
             max_concurrency: 1,
             profile: false,
             verify_payload: false,
@@ -177,17 +179,33 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
     };
     // `FilePmdMapped` is read after ready ([`Loaded::pmd_mapped_bytes`]), not on the way there.
     let opts = OpenOptions { residency: policy, mlock, verify_payload: p.verify_payload, measure_pmd: false, ..OpenOptions::default() };
+    // The dense GQA program's attention families (K15, K16) exist on the reference backend only:
+    // `auto` runs a dense artifact there, and a device backend is refused before it is opened.
     let choice = match (e.backend, arch_id) {
-        (BackendChoice::Auto, ArchId::TINY_FIXTURE) => BackendChoice::Reference,
+        (BackendChoice::Auto, id) if id.is_test_fixture() || id.is_dense() => BackendChoice::Reference,
         (BackendChoice::Auto, _) => BackendChoice::Cuda,
+        (BackendChoice::Cuda | BackendChoice::Shadow, id) if id.is_dense() => {
+            return Err(Fail::new(
+                DEVICE_UNSUPPORTED,
+                format!(
+                    "{}: {} needs the dense GQA kernels (K15, K16), which have no CUDA build yet: use --backend reference (or auto)",
+                    path.display(),
+                    id.name()
+                ),
+            ))
+        }
         (other, _) => other,
     };
     let no_device =
         |err: sparkplug_core::error::BackendError| Fail::new(DEVICE_UNSUPPORTED, format!("{}: the CUDA backend is not available: {err}", path.display()));
     match choice {
         BackendChoice::Reference | BackendChoice::Auto => {
-            if arch_id != ArchId::TINY_FIXTURE {
-                tracing::warn!("the reference backend is a CPU FP32 oracle: NemoChonk-Nano runs at seconds per token on it");
+            match arch_id {
+                id if id.is_test_fixture() => {}
+                ArchId::DENSE_GQA => {
+                    tracing::warn!("the reference backend is a CPU FP32 oracle: a dense GQA model of billions of parameters runs at seconds per token on it")
+                }
+                _ => tracing::warn!("the reference backend is a CPU FP32 oracle: NemoChonk-Nano runs at seconds per token on it"),
             }
             // A device tier asked of the CPU oracle is refused (exit code 4) before the file is read.
             if !policy.is_host() {
@@ -268,7 +286,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let origin = startup::origin();
     let args_s = origin.elapsed().as_secs_f64();
     let arch_id = peek_arch(path)?;
-    if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO) {
+    if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO | ArchId::TINY_DENSE | ArchId::DENSE_GQA) {
         return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
     }
     let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p)?;
@@ -293,10 +311,24 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         check_s = load.check_s,
         "artifact loaded"
     );
-    let t = Instant::now();
     let router =
         RouterConfig { min_k: e.router_min_k, cum_mass: e.router_cum_mass, unpruned_blocks: e.router_unpruned_blocks.clone(), pruning: !e.no_router_pruning };
-    let arch = sparkplug_models::arch_from_store(store.as_ref(), &router)?;
+    // The runtime profile (ADR-011) is settled here, from the tensor table alone: a profile this
+    // artifact cannot run under is a usage error before the architecture is bound and before the
+    // state pool or the engine exist. `Engine::open` resolves it again from the same inputs and
+    // is the authority.
+    let runtime_profile = RuntimeProfile::from(e.runtime_profile);
+    let resolution = resolve_runtime_profile(runtime_profile, &router, store.tensors())
+        .map_err(|err| Fail::usage(format!("--profile {}: {err}", e.runtime_profile.name())))?;
+    if resolution.overrides_inference() {
+        tracing::warn!(
+            "--profile {}: this artifact holds no routed experts (auto resolves to {}); the router path runs idle — a control arm, not a serving configuration",
+            e.runtime_profile.name(),
+            resolution.evidence.inferred().name()
+        );
+    }
+    let t = Instant::now();
+    let arch = sparkplug_models::model_from_store(store.as_ref(), &router)?;
     let bind_s = t.elapsed().as_secs_f64();
     let max_context = e.max_context.min(arch.spec().max_context);
     let max_context = max_context - max_context % 64;
@@ -328,9 +360,11 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         max_context,
         queue_capacity: p.queue_capacity,
         max_prefill_rows: p.max_prefill_rows,
+        interleaved_prefill_rows: p.interleaved_prefill_rows,
         max_concurrency: p.max_concurrency,
         default_k: e.mtp_k,
         router,
+        runtime_profile,
         ..Default::default()
     };
     cfg.head.screen = !e.no_head_screen;
@@ -394,7 +428,7 @@ pub fn open_ready(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
 impl Loaded {
     /// Closes the start-up timeline: `warmup_s` is what the caller spent between the engine and
     /// ready. Exports it (`sparkplug_cold_start_seconds`, `sparkplug_weights_bytes`) and logs one
-    /// line per stage, the tier and why, the memory plan, then `ready in <t> s`.
+    /// line per stage, the tier and why, the runtime profile, the memory plan, then `ready in <t> s`.
     pub fn ready(&mut self, warmup_s: f64) {
         self.startup.add("warmup", warmup_s);
         self.startup.total_s = self.origin.elapsed().as_secs_f64();
@@ -415,6 +449,15 @@ impl Loaded {
             tracing::info!("{line}");
         }
         tracing::info!("residency {} ({})", self.residency, self.tier_reason);
+        // `self.profile` is the kernel profiler's handle; the runtime profile is what the engine reports.
+        let served = self.engine.info().runtime_profile;
+        tracing::info!(
+            "runtime profile {} (requested {}; {} routed and {} dense-MLP blocks)",
+            served.resolved.name(),
+            served.requested.name(),
+            served.evidence.routed_blocks,
+            served.evidence.dense_blocks
+        );
         tracing::info!("memory plan: {}", self.memory_plan);
         tracing::info!(
             "ready in {:.3} s of {:.2} s (backend {}, residency {})",

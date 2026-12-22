@@ -383,7 +383,8 @@ them changes a version 1 interface.
    keeps no link-time dependency on them. The TP = 2 step is captured as one CUDA Graph per batch size,
    like the TP = 1 graphs. Gate to define: tok/s at c1 and c8 against TP = 1, with the same
    `lossless_k0`/`speculative` mode tags. → [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) (proposed);
-   prototype of the transport seam: `crates/sparkplug-tp`.
+   prototype of the transport seam: `crates/sparkplug-tp`, with its TCP transport, verbs discovery and
+   link benchmark in [V2_RDMA_TRANSPORT.md](V2_RDMA_TRANSPORT.md).
 2. **Crash-safe persistent SSD prefix cache** (`--ssd-cache DIR`). The 64-token prefix grid and its GDP
    checkpoints spill to a radix tree on SSD, keyed by the SHA-256 of the token prefix (and the artifact
    UUID), written append-only with checksums and an fsync'd index so a crash loses at most the last
@@ -396,3 +397,20 @@ them changes a version 1 interface.
    protected precision ([ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md), Track 3).
    → [ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md) (proposed); prototype of the quantizer:
    `crates/sparkplug-exl3`.
+4. **Two runtime profiles, `moe` and `dense`**
+   ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)). The execution path over an artifact:
+   the sparse routed-expert path, where a verified row costs routed experts and must pay for itself, or
+   the dense path, where a row costs no weight bytes and the activation operand is filled.
+   `--profile auto|moe|dense` on `serve`, `run` and `bench`; `auto` follows the tensor table. The profile
+   type, its resolution, the validation and the telemetry label are built (CPU side, additive); what a
+   profile does differently on the device is specified and waits for the gates of track 5. No dense
+   architecture exists yet.
+5. **200 tok/s at c1: roofline and R&D plan**
+   ([ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md), gate G-200). One calculator
+   (`tools/roofline_200tps.py`) for one Spark, TP = 2 and dense models. With the shipped MTP block one
+   Spark's ceiling is 143–150 tok/s `[ROOFLINE: ADR-012 §7]`; 200 needs a one-pass drafter at a
+   per-position acceptance ≥ 0.84 on one Spark, or TP = 2 with a drafter at ≥ 0.66–0.71 `[ESTIMATE:
+   ADR-012 §3]`. An experiment matrix with go/no-go thresholds fixed in advance — speculation shape,
+   byte levers, zero-bubble execution — two classes of quality gates, and a written rule for when one
+   Spark is at its limit. Phase 0 (dead-unit census, lookup-draft replay) is CPU work and needs no
+   engine change; every later phase waits for a version 1 gate, M1's exit first, then G-X1 and G-D1.

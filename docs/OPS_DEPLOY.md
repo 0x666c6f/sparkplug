@@ -7,10 +7,12 @@ it, and benchmarking it against the vLLM W25 v3 baseline with
 
 > **Status: written, not yet run on a GPU.**
 >
-> - The unit passes `systemd-analyze verify` (systemd 255). The readiness probe was tested against
->   prod-bench's mock server and against a server that reports `failed`.
-> - `sparkplug serve` itself has been tested on the reference backend only: no CUDA test and no GPU
->   benchmark has been run of it ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §4).
+> - The unit passes `systemd-analyze verify` (systemd 255).
+> - `cargo test -p sparkplug-cli --test deploy` reads the unit and the environment example as systemd
+>   does and runs the real binary with them, on the reference backend and a tiny model: the server
+>   starts, `sparkplug-wait-ready` sees it, SIGTERM drains it, and the restart rules match the exit
+>   codes. systemd itself has never run the unit.
+> - `sparkplug serve` has run on the GPU by hand ([M2_NOTES.md](M2_NOTES.md) §10), never as this service.
 > - The first deployment on a Spark is therefore also the first test of this document.
 > - Every number below is tagged with its source. This document makes no performance claim of its
 >   own.
@@ -85,8 +87,10 @@ The configuration lives in `/etc/sparkplug/sparkplug.env`, edited with `sudoedit
 documents every entry. In short:
 
 - **Variables.** Every flag of `sparkplug serve` has a `SPARKPLUG_*` variable (`sparkplug serve
-  --help`), and the artifact is `SPARKPLUG_MODEL`. Booleans take 1 or 0. One `KEY=VALUE` a line,
-  with no comment after a value.
+  --help`), and the artifact is `SPARKPLUG_MODEL`. Booleans take 1 or 0 (or true/false). One
+  `KEY=VALUE` a line, with no comment after a value. To unset a variable, comment its line out. An
+  empty value is an error. So is any other that would let the server start and then refuse every
+  request: it exits with 2 and names the flag before it reads the artifact.
 - **Defaults.** The unit sets `SPARKPLUG_HOST=127.0.0.1`, `SPARKPLUG_PORT=8000`, JSON logs,
   `SPARKPLUG_WARMUP=1` and a 30 s shutdown grace. The env file overrides any of them.
 - **Address.** There is no TLS. Keep `127.0.0.1` unless a TLS proxy or a trusted network is in
@@ -125,9 +129,10 @@ target/release/prod-bench needle --url http://127.0.0.1:8000 --gate   # three 32
 
 | event | what happens |
 |---|---|
-| start | The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server reports `failed` or 300 s (`TimeoutStartSec`) pass. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
-| stop | `systemctl stop` sends SIGTERM and the server drains: nothing new is admitted, the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30) and are then cancelled, connections get 2 s to close, and serve exits 0. `TimeoutStopSec=45` leaves room for that before systemd's SIGKILL. Raise it with the grace. |
+| start | The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server exits or reports `failed`, or if 300 s (`TimeoutStartSec`) pass. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
+| stop | `systemctl stop` sends SIGTERM and the server drains: new requests get 503 `shutting_down` and `/healthz` says `draining`, the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30) and are then cancelled, connections get 2 s to close, and serve exits 0. `TimeoutStopSec=45` leaves room for that before systemd's SIGKILL. Raise it with the grace. |
 | restart, config change | `systemctl restart sparkplug` drains, then starts. There is no reload. |
+| device fault | The server ends itself. The requests it had are answered with 500 `device_fault`, `/healthz` says `failed`, and the process exits 9: within 2 s or so, 10 s at most. systemd then restarts it as after a crash. A fault in the warm-up step ends the start the same way, before the port opens. |
 | crash | `Restart=on-failure` after 5 s, at most 3 starts in 5 minutes, then the unit stays failed. Clear it with `systemctl reset-failed sparkplug` once the cause is fixed. |
 | exit that a restart can't fix | No restart for exits 2, 3, 4, 5, 6, 7 (below). |
 

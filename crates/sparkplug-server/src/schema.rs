@@ -120,6 +120,18 @@ pub struct ChatRequest {
     pub cache: CachePolicy,
 }
 
+/// The values a sampling field can have, in a request or as the server's default for it.
+pub(crate) struct Range {
+    pub says: &'static str,
+    pub holds: fn(f64) -> bool,
+}
+
+pub(crate) const TEMPERATURE: Range = Range { says: "in [0, 2]", holds: |t| (0.0..=2.0).contains(&t) };
+pub(crate) const TOP_P: Range = Range { says: "in (0, 1]", holds: |p| p > 0.0 && p <= 1.0 };
+pub(crate) const MIN_P: Range = Range { says: "in [0, 1)", holds: |p| (0.0..1.0).contains(&p) };
+const PENALTY: Range = Range { says: "in [-2, 2]", holds: |p| (-2.0..=2.0).contains(&p) };
+const REPETITION_PENALTY: Range = Range { says: "greater than 0", holds: |p| p > 0.0 && p.is_finite() };
+
 /// A refusal of the template's reader or renderer as the API says it: a media part is
 /// `unsupported_content`, a control token the served tokenizer lacks is `unsupported_parameter`,
 /// anything else is an `invalid_value` of `param`.
@@ -192,12 +204,11 @@ impl ChatRequest {
             Some(Value::Bool(b)) => Ok(Some(*b)),
             Some(x) => Err(ApiError::invalid_value(key, format!("`{key}` must be a boolean, not {}", article(x)))),
         };
-        // A number that satisfies `ok`, as `f32`.
-        let ranged = |key: &'static str, range: &str, ok: &dyn Fn(f64) -> bool| match get(key) {
+        let ranged = |key: &'static str, range: &Range| match get(key) {
             None => Ok(None),
             Some(x) => match number(x) {
-                Some(f) if ok(f) => Ok(Some(f as f32)),
-                _ => Err(ApiError::invalid_value(key, format!("`{key}` must be a number {range}"))),
+                Some(f) if (range.holds)(f) => Ok(Some(f as f32)),
+                _ => Err(ApiError::invalid_value(key, format!("`{key}` must be a number {}", range.says))),
             },
         };
 
@@ -211,9 +222,9 @@ impl ChatRequest {
             Some((name, _)) => return Err(ApiError::invalid_value(name, format!("`{name}` must be at least 1"))),
             None => None,
         };
-        let temperature = ranged("temperature", "in [0, 2]", &|t| (0.0..=2.0).contains(&t))?;
-        let top_p = ranged("top_p", "in (0, 1]", &|p| p > 0.0 && p <= 1.0)?;
-        let min_p = ranged("min_p", "in [0, 1)", &|p| (0.0..1.0).contains(&p))?;
+        let temperature = ranged("temperature", &TEMPERATURE)?;
+        let top_p = ranged("top_p", &TOP_P)?;
+        let min_p = ranged("min_p", &MIN_P)?;
         let top_k = match int("top_k")? {
             Some(k) if k >= 0 => Some(k.min(u32::MAX as i128) as u32),
             Some(_) => return Err(ApiError::invalid_value("top_k", "`top_k` must be an integer ≥ 0 (0 turns it off)")),
@@ -257,9 +268,9 @@ impl ChatRequest {
             (false, None) => None,
         };
         let logit_bias = logit_bias(get("logit_bias"), limits.vocab_size)?;
-        let presence_penalty = ranged("presence_penalty", "in [-2, 2]", &|p| (-2.0..=2.0).contains(&p))?.unwrap_or(0.0);
-        let frequency_penalty = ranged("frequency_penalty", "in [-2, 2]", &|p| (-2.0..=2.0).contains(&p))?.unwrap_or(0.0);
-        let repetition_penalty = ranged("repetition_penalty", "greater than 0", &|p| p > 0.0 && p.is_finite())?.unwrap_or(1.0);
+        let presence_penalty = ranged("presence_penalty", &PENALTY)?.unwrap_or(0.0);
+        let frequency_penalty = ranged("frequency_penalty", &PENALTY)?.unwrap_or(0.0);
+        let repetition_penalty = ranged("repetition_penalty", &REPETITION_PENALTY)?.unwrap_or(1.0);
         let mtp_k = match get("x_mtp_k") {
             None => None,
             Some(k) => match integer(k) {

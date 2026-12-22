@@ -193,6 +193,14 @@ fn entry_addr(sv: &SpkSlotView, entry: u32, ring_offset: u64) -> Result<u64, Bac
 }
 
 pub fn gdp_decode(m: &mut Mem, a: &SpkGdpDecodeArgs) -> Result<(), BackendError> {
+    gdp_rows(m, a, |r| r - 1)
+}
+
+/// K09 over rows that each follow row `parent(r)` (for `r ≥ 1`, an earlier one): the row before in
+/// a chain, whose state is in registers; any other in a draft tree, whose state is read back from
+/// the ring entry it wrote. That entry has to hold a state in full, so a tree's call does not run
+/// under factor commit (`tree::execute`).
+pub(super) fn gdp_rows(m: &mut Mem, a: &SpkGdpDecodeArgs, parent: impl Fn(usize) -> usize) -> Result<(), BackendError> {
     let g = GdpGeom { heads: a.heads, key_dim: a.key_dim, value_dim: a.value_dim, householder: a.householder };
     let d = a.d_model as usize;
     let w = GdpWeights::load(m, &g, d, a.decay_beta, a.conv, a.decay_params, a.o_norm_weight)?;
@@ -209,19 +217,22 @@ pub fn gdp_decode(m: &mut Mem, a: &SpkGdpDecodeArgs) -> Result<(), BackendError>
     if factor && g.factor_floats() * 4 > g.head_bytes() {
         return invalid("K09: a factor record does not fit its head's share of the state");
     }
-    // Every load of the ring precedes every store: the destinations may be the sources.
+    let after = |r: usize| entry_addr(&sv, (ctl.ring_base + 1 + r as u32) % sv.ring_entries, a.ring_offset);
+    // In a chain every load of the ring precedes every store: the destinations may be the sources.
     let mut st = committed_state(m, &sv, &ctl, a.ring_offset, &g, factor)?;
-    for r in 0..a.rows {
-        let u = m.bf16(a.u + r as u64 * width as u64 * 2, width)?;
-        let x = m.bf16(a.x + r as u64 * d as u64 * 2, d)?;
+    for r in 0..a.rows as usize {
+        if r > 0 && parent(r) != r - 1 {
+            st = GdpState::load(m, after(parent(r))?, &g)?;
+        }
+        let u = m.bf16(a.u + (r * width * 2) as u64, width)?;
+        let x = m.bf16(a.x + (r * d * 2) as u64, d)?;
         let (o, f) = step_factors(&mut st, &u, &x, &w, &g);
-        m.put_bf16(a.out + r as u64 * g.o_dim() as u64 * 2, &o)?;
-        let at = entry_addr(&sv, (ctl.ring_base + 1 + r) % sv.ring_entries, a.ring_offset)?;
-        if !factor || ctl.stores_full(r) {
-            st.store(m, at, &g)?;
+        m.put_bf16(a.out + (r * g.o_dim() as usize * 2) as u64, &o)?;
+        if !factor || ctl.stores_full(r as u32) {
+            st.store(m, after(r)?, &g)?;
         } else {
-            f.store(m, at, &g)?;
-            st.store_window(m, at, &g)?;
+            f.store(m, after(r)?, &g)?;
+            st.store_window(m, after(r)?, &g)?;
         }
     }
     Ok(())

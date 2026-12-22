@@ -795,6 +795,7 @@ dependencies = [
  "serde_json",
  "sparkplug-core",
  "sparkplug-cuda",
+ "sparkplug-eagle3",
  "sparkplug-format",
  "sparkplug-models",
  "sparkplug-server",
@@ -824,12 +825,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-dualstream"
+version = "0.1.0"
+dependencies = [
+ "sparkplug-core",
+]
+
+[[package]]
+name = "sparkplug-eagle3"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "rayon",
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
+ "sparkplug-models",
+ "sparkplug-mxfp4s2",
+ "tempfile",
+]
+
+[[package]]
 name = "sparkplug-exl3"
 version = "0.1.0"
 dependencies = [
  "rayon",
  "sparkplug-core",
  "sparkplug-format",
+ "sparkplug-tp",
 ]
 
 [[package]]
@@ -863,6 +887,30 @@ dependencies = [
  "serde_json",
  "sparkplug-core",
  "sparkplug-format",
+ "sparkplug-spec",
+ "tempfile",
+]
+
+[[package]]
+name = "sparkplug-mxfp4s2"
+version = "0.1.0"
+dependencies = [
+ "sparkplug-core",
+ "sparkplug-format",
+]
+
+[[package]]
+name = "sparkplug-prune"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "crc32c",
+ "libc",
+ "rayon",
+ "serde_json",
+ "sparkplug-core",
+ "sparkplug-format",
  "tempfile",
 ]
 
@@ -875,6 +923,7 @@ dependencies = [
  "http-body-util",
  "serde",
  "serde_json",
+ "socket2",
  "sparkplug-core",
  "sparkplug-format",
  "sparkplug-models",
@@ -883,6 +932,24 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "sparkplug-shortlist"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "sparkplug-core",
+ "sparkplug-exl3",
+]
+
+[[package]]
+name = "sparkplug-spec"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "sparkplug-core",
+ "sparkplug-format",
 ]
 
 [[package]]

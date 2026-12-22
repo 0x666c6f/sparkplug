@@ -3,7 +3,7 @@
 //! token source behind the same HTTP layer.
 #![allow(dead_code)]
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, RouterConfig, Timings};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedBackend, ScriptedGeneration};
+use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
 use sparkplug_format::{MemStore, Tekken};
 use sparkplug_server::{router, AppState, ServerConfig, TokenSource};
@@ -245,6 +245,8 @@ impl TokenSource for Scripted {
 
 /// A server and what a test needs to talk to it and to look behind it.
 pub struct Rig {
+    /// Dropped before the engine, which waits for its thread.
+    _gate_opens: OpenOnDrop,
     pub app: axum::Router,
     pub state: AppState,
     pub engine: Arc<Engine>,
@@ -255,11 +257,16 @@ pub struct Rig {
 
 /// A server whose chat completions come from scripts.
 pub fn scripted(cfg: ServerConfig) -> Rig {
-    let (engine, tok, gate) = engine(EngineOptions::default());
+    scripted_over(cfg, EngineOptions::default())
+}
+
+/// [`scripted`] with a choice of the engine behind it, whose health the server reports.
+pub fn scripted_over(cfg: ServerConfig, o: EngineOptions) -> Rig {
+    let (engine, tok, gate) = engine(o);
     let info = engine.info();
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
     let state = AppState::with_source(engine.clone(), source.clone(), Arc::new(tok.clone()), cfg);
-    Rig { app: router(state.clone()), state, engine, tok, source, gate }
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate }
 }
 
 /// A server over the real engine.
@@ -268,7 +275,8 @@ pub fn real(cfg: ServerConfig, o: EngineOptions) -> Rig {
     let (engine, tok, gate) = engine(o);
     let info = engine.info();
     let state = AppState::new(engine.clone(), Arc::new(tok.clone()), cfg);
-    Rig { app: router(state.clone()), state, source: Arc::new(Scripted::new(info.eos, info.vocab_size)), engine, tok, gate }
+    let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate }
 }
 
 impl Rig {
@@ -283,6 +291,18 @@ impl Rig {
             }
         }
         out
+    }
+
+    /// The tokens of `text`, even where it spells a special token.
+    pub fn tok_text(&self, text: &str) -> Vec<TokenId> {
+        let mut out = vec![];
+        self.tok.encode(text, &mut out);
+        out
+    }
+
+    /// The special token `name`.
+    pub fn tok_id(&self, name: &str) -> TokenId {
+        self.tok.special(name).unwrap_or_else(|| panic!("no special token {name}"))
     }
 
     /// The token that is the single byte `b`.
@@ -361,6 +381,78 @@ pub fn get(path: &str) -> Request<Body> {
 
 pub fn chat(body: &str) -> Request<Body> {
     Request::post("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+}
+
+/// Raw HTTP over a real socket, for the tests that need a client that goes away.
+pub async fn serve_rig(rig: &Rig) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(sparkplug_server::serve(listener, rig.state.clone(), async move {
+        let _ = rx.await;
+    }));
+    (addr, tx, server)
+}
+
+/// A chat request as it goes over the wire.
+pub fn request(addr: std::net::SocketAddr, body: &str) -> String {
+    format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+pub async fn send_chat(addr: std::net::SocketAddr, body: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(request(addr, body).as_bytes()).await.unwrap();
+    s
+}
+
+/// A client whose own buffers are small, so that what it leaves unread stays with the server.
+pub async fn connect(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.set_recv_buffer_size(8 << 10).unwrap();
+    s.connect(addr).await.unwrap()
+}
+
+pub const MS: Duration = Duration::from_millis(1);
+/// Far more than anything over a socket here takes; what is not over by then is stuck.
+pub const STUCK: Duration = Duration::from_secs(60);
+
+pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let since = std::time::Instant::now();
+    while !done() {
+        assert!(since.elapsed() < STUCK, "waited {STUCK:?} until {what}");
+        tokio::time::sleep(MS).await;
+    }
+}
+
+/// Runs a test with clients that have to read in time. On a machine that is short of memory a process
+/// stands still for seconds now and then; whoever was reading has then been silent for as long, and
+/// the server is right to give them up. A test that fails in such a run has shown nothing: once more.
+pub async fn unless_it_stood_still<T: std::future::Future<Output = ()> + Send + 'static>(test: impl Fn() -> T) {
+    let begun = std::time::Instant::now();
+    loop {
+        let over = Arc::new(AtomicBool::new(false));
+        let watch = std::thread::spawn({
+            let over = over.clone();
+            move || {
+                let mut longest = Duration::ZERO;
+                while !over.load(Ordering::Relaxed) {
+                    let since = std::time::Instant::now();
+                    std::thread::sleep(5 * MS);
+                    longest = longest.max(since.elapsed());
+                }
+                longest
+            }
+        });
+        let ended = tokio::spawn(test()).await;
+        over.store(true, Ordering::Relaxed);
+        let longest = watch.join().unwrap();
+        match ended {
+            Ok(()) => return,
+            Err(e) if longest < 100 * MS || begun.elapsed() > STUCK => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => eprintln!("this process stood still for {longest:?}: once more"),
+        }
+    }
 }
 
 /// The `error.code` of an error body, after checking its shape (§6.9).

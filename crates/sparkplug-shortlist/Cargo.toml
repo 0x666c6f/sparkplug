@@ -1,0 +1,17 @@
+[package]
+name = "sparkplug-shortlist"
+description = "CPU prototype of a certified two-stage LM head: a screen with a proven error bound per vocabulary row, an exact rescore of the candidates, a full-vocabulary fallback (docs/V2_SHORTLIST_QUANT.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sparkplug-core = { workspace = true }
+# The trellis code of ADR-010 as a screen, and the step model of budget.rs.
+sparkplug-exl3 = { path = "../sparkplug-exl3" }
+rayon = { workspace = true }
+
+[[bench]]
+name = "shortlist"
+harness = false

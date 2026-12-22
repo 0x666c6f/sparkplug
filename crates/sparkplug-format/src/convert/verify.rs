@@ -1,6 +1,6 @@
-//! `convert --verify` (§8.2 step 5): check that the artifact holds the tensors its parameters call for,
-//! no more and no less; re-read the whole file, check every CRC32C and BLAKE3 and all zero padding;
-//! check `META_TOKTAB` against `META_TOKENIZER_JSON`; and re-derive a deterministic sample of every
+//! `convert --verify` (§8.2 step 5): check that the artifact holds exactly the tensors its own
+//! parameters call for, re-read the whole file, check every CRC32C and BLAKE3 and all zero padding,
+//! check `META_TOKTAB` against `META_TOKENIZER_JSON`, and re-derive a deterministic sample of every
 //! tensor from its sources (exact equality: the converter is deterministic).
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -9,18 +9,20 @@ use std::path::{Path, PathBuf};
 
 use sparkplug_core::layouts::{int4_decode, mxfp8_decode, GroupMatrix};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
-use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
+use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 
 use super::inventory::{tensors, Dims, Src};
 use super::safetensors::Checkpoint;
+use super::{muse, qwen4, tokenizer};
 use crate::checksum::{blake3, crc32c_append};
 use crate::finite::Scan;
 use crate::formats::int4;
-use crate::formats::raw::check_shortlist;
+use crate::formats::raw::{self, check_shortlist};
 use crate::formats::w25::W25File;
-use crate::formats::{mxfp4, mxfp8, q2};
+use crate::formats::{fp8, mxfp4, mxfp8, q2};
 use crate::header::FOOTER_BYTES;
 use crate::reader::Artifact;
+use crate::tables::SectionKind;
 use crate::toktab::TokTab;
 use crate::{contents, FormatError};
 
@@ -84,18 +86,6 @@ fn bad(m: String) -> FormatError {
     FormatError::Checksum(m)
 }
 
-/// The provenance has an entry for every tensor the converter wrote. One without its tensor is what
-/// remains of a pair that an artifact may lack (`contents`) but this one had.
-fn check_provenance(art: &Artifact, json: &[u8]) -> Result<(), FormatError> {
-    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
-    let stored: HashSet<&str> = art.tensors.iter().map(|t| t.name.as_str()).collect();
-    let written = v["per_tensor"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str());
-    match written.into_iter().find(|n| !stored.contains(n)) {
-        Some(n) => Err(FormatError::Invalid(format!("tensors missing: {n}, which META_PROVENANCE lists"))),
-        None => Ok(()),
-    }
-}
-
 /// Deterministic sample of row indices: first, last, and a stride walk.
 fn sample_rows(n: usize, k: usize, salt: u64) -> Vec<usize> {
     let want = (4096 / k.max(1)).clamp(1, n);
@@ -118,19 +108,59 @@ fn row_of(m: &GroupMatrix, r: usize) -> Vec<f32> {
     d[r * m.k..(r + 1) * m.k].to_vec()
 }
 
-/// Rows of row-stacked source matrices.
-fn source_row(ck: &Checkpoint, parts: &[String], r: usize) -> Result<Vec<f32>, FormatError> {
+/// Row `r` of row-stacked source matrices, and whether its values are F32.
+fn source_bytes(ck: &Checkpoint, parts: &[String], r: usize) -> Result<(Vec<u8>, bool), FormatError> {
     let mut base = 0;
     for p in parts {
         let e = ck.entry(p)?;
         let n = e.shape[0] as usize;
         if r < base + n {
-            let b = ck.read_rows(p, (r - base) as u64, 1)?;
-            return Ok(if e.dtype == "F32" { f32_slice(&b) } else { bf16_slice_to_f32(&b) });
+            return Ok((ck.read_rows(p, (r - base) as u64, 1)?, e.dtype == "F32"));
         }
         base += n;
     }
     Err(FormatError::Invalid(format!("row {r} beyond the sources")))
+}
+
+fn source_row(ck: &Checkpoint, parts: &[String], r: usize) -> Result<Vec<f32>, FormatError> {
+    let (b, f32s) = source_bytes(ck, parts, r)?;
+    Ok(if f32s { f32_slice(&b) } else { bf16_slice_to_f32(&b) })
+}
+
+/// The first row of each of the row-stacked matrices `parts`.
+fn first_rows(ck: &Checkpoint, parts: &[String]) -> Result<Vec<usize>, FormatError> {
+    let mut end = 0;
+    let first = |p: &String| {
+        let rows = ck.entry(p)?.shape[0] as usize;
+        end += rows;
+        Ok(end - rows)
+    };
+    parts.iter().map(first).collect()
+}
+
+/// An artifact cannot show that its parameters were misread when it was written: its frequencies
+/// are the ones they give either way. Reading the checkpoint again can.
+fn same_params(stored: &[u8], source: &[u8]) -> Result<(), FormatError> {
+    let json = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).map_err(|e| FormatError::Invalid(format!("META_PARAMS: {e}")));
+    let (a, b) = (json(stored)?, json(source)?);
+    let keys: std::collections::BTreeSet<&String> = [&a, &b].iter().filter_map(|v| v.as_object()).flat_map(|m| m.keys()).collect();
+    let differ: Vec<String> = keys.into_iter().filter(|k| a[k.as_str()] != b[k.as_str()]).map(|k| format!("{k} {} (the checkpoint: {})", a[k], b[k])).collect();
+    if differ.is_empty() {
+        return Ok(());
+    }
+    Err(FormatError::Invalid(format!("META_PARAMS is not what this checkpoint converts to: {}; convert it again", differ.join(", "))))
+}
+
+/// The provenance has an entry for every tensor the converter wrote. One without its tensor is what
+/// remains of a pair that an artifact may lack (`contents`) but this one had.
+fn check_provenance(art: &Artifact, json: &[u8]) -> Result<(), FormatError> {
+    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
+    let stored: HashSet<&str> = art.tensors.iter().map(|t| t.name.as_str()).collect();
+    let written = v["per_tensor"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str());
+    match written.into_iter().find(|n| !stored.contains(n)) {
+        Some(n) => Err(FormatError::Invalid(format!("tensors missing: {n}, which META_PROVENANCE lists"))),
+        None => Ok(()),
+    }
 }
 
 /// Verifies an artifact. With `sources`, also re-derives a sample of every tensor.
@@ -138,6 +168,13 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
     let (art, file) = Artifact::open(path)?;
     let h = art.header.clone();
     let mut r = Reader { f: &file, path, read: 0 };
+    let meta = |r: &mut Reader, k: SectionKind| -> Result<Vec<u8>, FormatError> {
+        let s = art.sections.iter().find(|s| s.kind() == Some(k)).ok_or_else(|| FormatError::Invalid(format!("{} is missing", k.name())))?;
+        r.at(s.offset, s.bytes)
+    };
+    let params = meta(&mut r, SectionKind::MetaParams)?;
+    let held = contents::check(&art, &params)?;
+    check_provenance(&art, &meta(&mut r, SectionKind::MetaProvenance)?)?;
 
     // Header page and footer page padding.
     r.zeros(256, 4096 - 256, "the header page")?;
@@ -161,15 +198,6 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
         pos = pos.max(o + l);
     }
     r.zeros(pos, h.payload_offset - pos, "the index region")?;
-
-    // The inventory, before the payload is read: an artifact may be tens of gigabytes.
-    let meta = |r: &mut Reader, k: MetaKind| -> Result<Vec<u8>, FormatError> {
-        let s = art.meta_section(k).ok_or_else(|| FormatError::Invalid(format!("missing {k:?}")))?;
-        r.at(s.offset, s.bytes)
-    };
-    let params = meta(&mut r, MetaKind::Params)?;
-    let held = contents::check(&art, &params)?;
-    check_provenance(&art, &meta(&mut r, MetaKind::Provenance)?)?;
 
     // Payload: per section, tensor CRCs, zero gaps, section BLAKE3; then payload_blake3.
     let mut payload: Vec<(usize, &_)> = art.sections.iter().enumerate().filter(|(_, s)| s.kind().is_some_and(|k| !k.is_meta())).collect();
@@ -233,10 +261,14 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
         return Err(bad("payload_blake3".into()));
     }
 
-    // META_TOKTAB against META_TOKENIZER_JSON.
-    let (json, tab) = (meta(&mut r, MetaKind::TokenizerJson)?, meta(&mut r, MetaKind::TokTab)?);
-    if TokTab::from_tekken_json(&json)?.encode() != tab {
+    // META_TOKTAB against META_TOKENIZER_JSON, and the tokenizer against the model.
+    let (json, stored) = (meta(&mut r, SectionKind::MetaTokenizerJson)?, meta(&mut r, SectionKind::MetaTokTab)?);
+    let tab = TokTab::from_json(&json)?;
+    if tab.encode() != stored {
         return Err(FormatError::Invalid("META_TOKTAB does not match META_TOKENIZER_JSON".into()));
+    }
+    if let Some(why) = tokenizer::misfit(&tab, &held.dims, &params) {
+        return Err(FormatError::Invalid(format!("META_TOKENIZER_JSON is not this model's tokenizer: {why}")));
     }
 
     // Shortlist rules hold regardless of sources.
@@ -264,13 +296,20 @@ fn sample_check(
     sources: Option<&VerifySources>,
     rep: &mut VerifyReport,
 ) -> Result<(), FormatError> {
-    let dims = Dims::from_params(params)?;
-    let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), None)?;
-    let src_of: HashMap<&str, &Src> = planned.iter().map(|p| (p.name.as_str(), &p.src)).collect();
+    let mut dims = Dims::from_params(params)?;
     let ck = match sources.and_then(|s| s.checkpoint.as_ref()) {
         Some(p) => Some(Checkpoint::open(p)?),
         None => None,
     };
+    // The sources of an artifact with canonical parameters are named as the checkpoint at hand names
+    // them, and the parameters are the ones the checkpoint's own file gives.
+    if let (false, Some(ck)) = (dims.is_hybrid(), &ck) {
+        let (source, read) = super::read_params(ck)?;
+        same_params(params, &source)?;
+        dims = read;
+    }
+    let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), None)?;
+    let src_of: HashMap<&str, &Src> = planned.iter().map(|p| (p.name.as_str(), &p.src)).collect();
     let w25 = match sources.and_then(|s| s.w25.as_ref()) {
         Some(p) => Some(W25File::open(p)?),
         None => None,
@@ -283,6 +322,12 @@ fn sample_check(
         let mut checked = 0;
         match (src, &ck) {
             (Src::Raw(parts), Some(ck)) => {
+                if let (Some(TensorFormat::RawE4M3), Some(n)) = (t.format(), dims.qwen4.as_ref().and_then(|c| c.ngram.as_ref())) {
+                    let scale = qwen4::ngram_scale(ck, n)?;
+                    if t.aux != scale.to_bits() as u64 {
+                        return Err(mismatch(t, format!("the scale is {scale}, not {}", f32::from_bits(t.aux as u32))));
+                    }
+                }
                 if t.bytes <= 64 << 20 {
                     let mut want = Vec::new();
                     for p in parts {
@@ -293,19 +338,59 @@ fn sample_check(
                     }
                     checked = 1;
                 } else {
-                    for row in sample_rows(n, k, ti as u64) {
+                    // A row of every part among them: two parts may have changed places.
+                    for row in sample_rows(n, k, ti as u64).into_iter().chain(first_rows(ck, parts)?) {
                         let got = r.at(t.offset + row as u64 * t.stride_bytes, t.stride_bytes)?;
-                        if got != ck.read_rows(&parts[0], row as u64, 1)? {
+                        if got != source_bytes(ck, parts, row)?.0 {
                             return Err(mismatch(t, format!("row {row}")));
                         }
                         checked += 1;
                     }
                 }
             }
-            (Src::Int4(parts), Some(ck)) => {
+            (Src::Centered(parts), Some(ck)) => {
+                let mut w = Vec::new();
+                for p in parts {
+                    w.extend(ck.read_f32(p)?);
+                }
+                if r.at(t.offset, t.bytes)? != muse::centered(&w).0 {
+                    return Err(mismatch(t, "1 + w".into()));
+                }
+                checked = parts.len();
+            }
+            (Src::NormedRows { part, eps }, Some(ck)) => {
                 for row in sample_rows(n, k, ti as u64) {
-                    let w = source_row(ck, parts, row)?;
-                    let q = int4::quantize(&w, 1, k);
+                    let want = muse::normed_rows(&source_row(ck, std::slice::from_ref(part), row)?, k, *eps).0;
+                    if r.at(t.offset + row as u64 * t.stride_bytes, t.stride_bytes)? != want {
+                        return Err(mismatch(t, format!("row {row}")));
+                    }
+                    checked += 1;
+                }
+            }
+            (Src::Qwen4(stored), Some(ck)) if t.format() == Some(TensorFormat::RawBf16) => {
+                let values = t.bytes as usize / 2;
+                let w = stored.arrange(&stored.read(&qwen4::Weights::of(&dims, ck)?, values)?, 0..values, 1);
+                if r.at(t.offset, t.bytes)? != raw::rounded_bf16(w.into_iter().map(f64::from)).0 {
+                    return Err(mismatch(t, "its values".into()));
+                }
+                checked = 1;
+            }
+            (Src::Int4(_) | Src::Int4Rope { .. } | Src::Qwen4(_), Some(ck)) => {
+                let whole = match src {
+                    Src::Qwen4(stored) => stored.read(&qwen4::Weights::of(&dims, ck)?, n)?,
+                    _ => vec![],
+                };
+                for row in sample_rows(n, k, ti as u64) {
+                    let w = match src {
+                        Src::Int4(parts) => source_row(ck, parts, row)?,
+                        Src::Int4Rope { parts, rope } => {
+                            let (s, gain) = rope.source(row as u64);
+                            source_row(ck, parts, s as usize)?.iter().map(|x| x * gain).collect()
+                        }
+                        Src::Qwen4(stored) => stored.arrange(&whole, [row], k),
+                        _ => unreachable!(),
+                    };
+                    let q = int4::try_quantize(&w, 1, k)?;
                     let got = row_of(&decode_tile(r, t, row / 16)?, row % 16);
                     for (c, &g) in got.iter().enumerate() {
                         let want = q.value(0, c);
@@ -333,7 +418,7 @@ fn sample_check(
             }
             (Src::Mxfp8Online(name), Some(ck)) => {
                 for row in sample_rows(n, k, ti as u64) {
-                    let m = mxfp8::online(&source_row(ck, std::slice::from_ref(name), row)?, 1, k);
+                    let m = mxfp8::try_online(&source_row(ck, std::slice::from_ref(name), row)?, 1, k)?;
                     let got = row_of(&decode_tile(r, t, row / 16)?, row % 16);
                     if (0..k).any(|c| got[c] != m.value(0, c)) {
                         return Err(mismatch(t, format!("row {row}")));
@@ -353,6 +438,15 @@ fn sample_check(
                     checked += 1;
                 }
             }
+            (Src::Fp8(prefix), Some(ck)) => {
+                for e in [0, n / 2, n - 1] {
+                    let record = fp8::assemble(dims.expert_geom(), |part| ck.read(&format!("{prefix}.{e}.{part}")))?;
+                    if r.at(t.offset + e as u64 * t.stride_bytes, t.stride_bytes)? != record {
+                        return Err(mismatch(t, format!("expert {e}")));
+                    }
+                    checked += 1;
+                }
+            }
             (Src::W25(layer), _) if w25.is_some() => {
                 let f = w25.as_ref().unwrap();
                 for e in [0, n / 2, n - 1] {
@@ -363,6 +457,14 @@ fn sample_check(
                     }
                     checked += 1;
                 }
+            }
+            // Derived from the parameters alone.
+            (Src::RopeInvFreq, _) => {
+                let (_, table) = dims.rope_table().ok_or_else(|| FormatError::Invalid(format!("{}: the model has no table of frequencies", t.name)))?;
+                if r.at(t.offset, t.bytes)? != raw::f32_bytes(&table) {
+                    return Err(mismatch(t, "inverse frequencies".into()));
+                }
+                checked = 1;
             }
             // Head-derived tensors are checked against the stored head (no source needed).
             (Src::Q2Codes | Src::Q2Params, _) if head.is_some() => {

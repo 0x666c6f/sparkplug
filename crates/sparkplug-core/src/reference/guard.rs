@@ -71,14 +71,28 @@ impl Running {
 
 /// Runs a call that is not the calls of several entries.
 pub(super) fn call(m: &mut Mem, call: &KernelCall<'_>, kernel: Kernel) -> Result<(), BackendError> {
-    run(m, call, None, kernel)
+    run(m, call.family(), blocks_of(call), None, |m| kernel(m, call))
+}
+
+/// Runs a call of the dense families or of a draft tree's step, which is one slot's: the control
+/// block at `ctl` names it (0 for a prefill pass), the slot record is at `record` (0: a kernel
+/// without one).
+pub(super) fn one_slot(
+    m: &mut Mem,
+    family: &'static str,
+    ctl: Dev,
+    record: Dev,
+    kernel: impl FnOnce(&mut Mem) -> Result<(), BackendError>,
+) -> Result<(), BackendError> {
+    run(m, family, (ctl, record), None, kernel)
 }
 
 /// Runs a batched call: the calls of its entries, one after the other, which may not have met.
 pub(super) fn entries(m: &mut Mem, calls: &[OwnedCall], kernel: Kernel) -> Result<(), BackendError> {
     m.take_log();
     for (b, c) in calls.iter().enumerate() {
-        run(m, &c.as_call(), Some(b as u32), kernel)?;
+        let c = c.as_call();
+        run(m, c.family(), blocks_of(&c), Some(b as u32), |m| kernel(m, &c))?;
     }
     let log = m.take_log();
     match meeting(&log) {
@@ -100,28 +114,38 @@ pub(super) fn entries(m: &mut Mem, calls: &[OwnedCall], kernel: Kernel) -> Resul
     }
 }
 
-fn run(m: &mut Mem, call: &KernelCall<'_>, entry: Option<u32>, kernel: Kernel) -> Result<(), BackendError> {
-    if !m.guarded() {
-        return kernel(m, call);
-    }
-    let slot = slot_of(m, call)?;
-    m.set_running(Some(Running { family: call.family(), slot, entry }));
-    let r = kernel(m, call);
-    m.set_running(None);
-    r
-}
-
-/// The slot `call` runs for. A step's is the one its control block names, and the state its
-/// record names becomes that slot's; a prefill's is the one its record's state belongs to, if a
-/// step has run in it.
-fn slot_of(m: &mut Mem, call: &KernelCall<'_>) -> Result<Option<SlotId>, BackendError> {
-    let (ctl, record) = match *call {
+/// The control block and the slot record of a call; 0 for one it does not have.
+fn blocks_of(call: &KernelCall<'_>) -> (Dev, Dev) {
+    match *call {
         KernelCall::GdpDecode(a) => (a.ctl, a.slot),
         KernelCall::GdpPrefill(a) => (0, a.slot),
         KernelCall::DsaIndex(a) => (a.ctl, a.slot),
         KernelCall::SmqaAttend(a) => (a.ctl, a.slot),
-        _ => return Ok(None),
-    };
+        _ => (0, 0),
+    }
+}
+
+fn run(
+    m: &mut Mem,
+    family: &'static str,
+    blocks: (Dev, Dev),
+    entry: Option<u32>,
+    kernel: impl FnOnce(&mut Mem) -> Result<(), BackendError>,
+) -> Result<(), BackendError> {
+    if !m.guarded() {
+        return kernel(m);
+    }
+    let slot = slot_of(m, family, blocks)?;
+    m.set_running(Some(Running { family, slot, entry }));
+    let r = kernel(m);
+    m.set_running(None);
+    r
+}
+
+/// The slot a call with these control block and slot record runs for. A step's is the one its
+/// control block names, and the state its record names becomes that slot's; a prefill's is the one
+/// its record's state belongs to, if a step has run in it.
+fn slot_of(m: &mut Mem, family: &'static str, (ctl, record): (Dev, Dev)) -> Result<Option<SlotId>, BackendError> {
     // A kernel reports the record it misses.
     if record == 0 {
         return Ok(None);
@@ -129,7 +153,7 @@ fn slot_of(m: &mut Mem, call: &KernelCall<'_>) -> Result<Option<SlotId>, Backend
     let v = SpkSlotView::from_bytes(&m.read(record, SpkSlotView::BYTES)?);
     let layers = v.kv_layers as usize;
     let state = v.kv_rows.iter().take(layers).chain(v.index_keys.iter().take(layers)).chain([&v.ring]);
-    let refuse = |what: String| Err(BackendError::Invalid(format!("{}: {what}", call.family())));
+    let refuse = |what: String| Err(BackendError::Invalid(format!("{family}: {what}")));
     if ctl != 0 {
         let slot = read_ctl(m, ctl)?.slot_id;
         for &at in state {

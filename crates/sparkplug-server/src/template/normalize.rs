@@ -109,7 +109,8 @@ fn aggregate_content<'a>(contents: impl Iterator<Item = Option<&'a Content>>) ->
 }
 
 /// `_normalize_json_content` followed by the tokenizer's `json.dumps(_parse_json_content(…))`.
-fn arguments(raw: &str) -> Result<String> {
+/// `own_answers`: see [`super::MistralV15::own_answers`].
+fn arguments(raw: &str, own_answers: bool) -> Result<String> {
     if raw.is_empty() {
         return Ok("{}".to_owned());
     }
@@ -117,11 +118,12 @@ fn arguments(raw: &str) -> Result<String> {
         Ok(v) => Ok(pyjson::dumps(&v)),
         // Not JSON: the reference keeps the text and serialises it as one JSON string.
         Err(ParseError::Syntax { .. }) => Ok(pyjson::dumps(&Value::Str(raw.to_owned()))),
+        Err(ParseError::TooDeep) if own_answers => Ok(pyjson::dumps(&Value::Str(raw.to_owned()))),
         Err(ParseError::TooDeep) => fail(ErrorKind::Unsupported, format!("tool-call arguments are nested deeper than {} levels", pyjson::MAX_DEPTH)),
     }
 }
 
-pub(super) fn aggregate(messages: &[Message]) -> Result<Vec<Agg>> {
+pub(super) fn aggregate(messages: &[Message], own_answers: bool) -> Result<Vec<Agg>> {
     let mut out = Vec::new();
     // Ids of the calls made since the last group of tool results: the order tool results are put in.
     let mut latest_call_ids: Vec<String> = Vec::new();
@@ -156,7 +158,7 @@ pub(super) fn aggregate(messages: &[Message]) -> Result<Vec<Agg>> {
                 for m in group {
                     if let Message::Assistant { tool_calls: calls, prefix, .. } = m {
                         for call in calls.iter().flatten() {
-                            tool_calls.push(Call { id: call.id.clone(), name: call.name.clone(), arguments: arguments(&call.arguments)? });
+                            tool_calls.push(Call { id: call.id.clone(), name: call.name.clone(), arguments: arguments(&call.arguments, own_answers)? });
                         }
                         any_prefix |= prefix;
                     }
@@ -217,7 +219,9 @@ const NAME_RULE: &str = "Function name must be a-z, A-Z, 0-9, or contain undersc
 const ID_RULE: &str = "Tool call id must be a non-empty string other than 'null' for tokenizer version 13 or newer.";
 
 /// `validate_messages`: the structure of the conversation first, then each message.
-pub(super) fn validate(messages: &[Agg]) -> Result<()> {
+pub(super) fn validate(messages: &[Agg], own_answers: bool) -> Result<()> {
+    // The function of a call that was made: any the model can have named.
+    let called = |name: &str| valid_name(name) || own_answers && !name.trim().is_empty();
     structure(messages)?;
     for (at, m) in messages.iter().enumerate() {
         match m {
@@ -228,14 +232,14 @@ pub(super) fn validate(messages: &[Agg]) -> Result<()> {
                 }
             }
             Agg::Assistant { content, tool_calls, prefix } => {
-                if content.is_empty() && tool_calls.is_empty() {
+                if content.is_empty() && tool_calls.is_empty() && !own_answers {
                     return fail(ErrorKind::InvalidAssistantMessage, "Assistant message must have either content or tool_calls, but not none.");
                 }
                 for call in tool_calls {
                     if call.id.is_empty() || call.id == "null" {
                         return fail(ErrorKind::InvalidFunctionCall, ID_RULE);
                     }
-                    if !valid_name(&call.name) {
+                    if !called(&call.name) {
                         return fail(ErrorKind::InvalidFunctionCall, NAME_RULE);
                     }
                 }
@@ -244,7 +248,7 @@ pub(super) fn validate(messages: &[Agg]) -> Result<()> {
                 }
             }
             Agg::Tool { tool_call_id, name, .. } => {
-                if name.as_deref().is_some_and(|n| !valid_name(n)) {
+                if name.as_deref().is_some_and(|n| !called(n)) {
                     return fail(ErrorKind::InvalidToolMessage, NAME_RULE);
                 }
                 if tool_call_id.as_deref().is_none_or(|id| id.is_empty() || id == "null") {
@@ -361,12 +365,36 @@ mod tests {
 
     #[test]
     fn arguments_are_python_json_or_a_json_string() {
-        assert_eq!(arguments("").unwrap(), "{}");
-        assert_eq!(arguments(r#"{"b":2,"a":1.50}"#).unwrap(), r#"{"b": 2, "a": 1.5}"#);
-        assert_eq!(arguments("not json").unwrap(), "\"not json\"");
-        assert_eq!(arguments("{\"a\": 1,}").unwrap(), "\"{\\\"a\\\": 1,}\"");
+        for own_answers in [false, true] {
+            let arguments = |raw: &str| arguments(raw, own_answers).unwrap();
+            assert_eq!(arguments(""), "{}");
+            assert_eq!(arguments(r#"{"b":2,"a":1.50}"#), r#"{"b": 2, "a": 1.5}"#);
+            assert_eq!(arguments("not json"), "\"not json\"");
+            assert_eq!(arguments("{\"a\": 1,}"), "\"{\\\"a\\\": 1,}\"");
+        }
         let deep = "[".repeat(pyjson::MAX_DEPTH + 1) + &"]".repeat(pyjson::MAX_DEPTH + 1);
-        assert_eq!(arguments(&deep).unwrap_err().kind, ErrorKind::Unsupported);
+        assert_eq!(arguments(&deep, false).unwrap_err().kind, ErrorKind::Unsupported);
+        // A model can write them, so the server takes them back: as the text they are.
+        assert_eq!(arguments(&deep, true).unwrap(), format!("\"{deep}\""));
+    }
+
+    #[test]
+    fn what_the_reference_refuses_in_an_assistant_message_and_the_server_can_have_answered() {
+        let user = || Agg::User { content: text("q") };
+        let call = |name: &str| Call { id: "abcdefghi".into(), name: name.into(), arguments: "{}".into() };
+        let answer = |content: &str, tool_calls: Vec<Call>| Agg::Assistant { content: text(content), tool_calls, prefix: false };
+        let result = |name: Option<&str>| Agg::Tool { content: text("r"), tool_call_id: Some("abcdefghi".into()), name: name.map(str::to_owned) };
+        let verdicts = |messages: &[Agg]| [false, true].map(|own_answers| validate(messages, own_answers).map_err(|e| e.kind));
+        // Nothing, or nothing left of it: the client dropped the reasoning.
+        assert_eq!(verdicts(&[user(), answer("", vec![]), user()]), [Err(ErrorKind::InvalidAssistantMessage), Ok(())]);
+        for name in ["get weather", "ns.tool", "m\u{e9}t\u{e9}o", &"n".repeat(65)] {
+            assert_eq!(verdicts(&[user(), answer("", vec![call(name)]), result(None)]), [Err(ErrorKind::InvalidFunctionCall), Ok(())], "{name:?}");
+            assert_eq!(verdicts(&[user(), answer("", vec![call("f")]), result(Some(name))]), [Err(ErrorKind::InvalidToolMessage), Ok(())], "{name:?}");
+        }
+        // The server never answers with these, so nobody has to be able to send them.
+        for name in ["", " ", "\n"] {
+            assert_eq!(verdicts(&[user(), answer("", vec![call(name)]), result(None)]), [Err(ErrorKind::InvalidFunctionCall); 2], "{name:?}");
+        }
     }
 
     #[test]

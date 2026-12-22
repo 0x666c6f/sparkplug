@@ -184,10 +184,23 @@ impl TrellisExpert {
         w1 + w2
     }
 
+    /// Bytes of one record whose two matrices have different codes: `W1` as `w1`, `W2` as `w2`.
+    /// Rates of 3 and 4 half-bits make a record of 1.75 bits per weight out of two half-bit codes.
+    pub fn split_record_size(geom: ExpertGeom, w1: &TrellisSpec, w2: &TrellisSpec) -> u64 {
+        let first: u64 = TrellisMatrix::plane_bytes(geom.n_mid, geom.k_lat, w1).iter().sum();
+        let second: u64 = TrellisMatrix::plane_bytes(geom.k_lat, geom.n_mid, w2).iter().sum();
+        first + second
+    }
+
     pub fn quantize(w1: &[f32], w2: &[f32], geom: ExpertGeom, spec: TrellisSpec, tail: TailBiting) -> Result<Self, Exl3Error> {
+        Self::quantize_split(w1, w2, geom, spec, spec, tail)
+    }
+
+    /// Quantizes `W1` with `spec_w1` and `W2` with `spec_w2`.
+    pub fn quantize_split(w1: &[f32], w2: &[f32], geom: ExpertGeom, spec_w1: TrellisSpec, spec_w2: TrellisSpec, tail: TailBiting) -> Result<Self, Exl3Error> {
         Ok(TrellisExpert {
-            w1: TrellisMatrix::quantize(w1, geom.n_mid, geom.k_lat, spec, tail)?,
-            w2: TrellisMatrix::quantize(w2, geom.k_lat, geom.n_mid, spec, tail)?,
+            w1: TrellisMatrix::quantize(w1, geom.n_mid, geom.k_lat, spec_w1, tail)?,
+            w2: TrellisMatrix::quantize(w2, geom.k_lat, geom.n_mid, spec_w2, tail)?,
         })
     }
 
@@ -203,13 +216,19 @@ impl TrellisExpert {
     }
 
     pub fn from_record(bytes: &[u8], geom: ExpertGeom, spec: TrellisSpec) -> Result<Self, Exl3Error> {
-        if bytes.len() as u64 != Self::record_size(geom, &spec) {
-            return Err(Exl3Error::Record(format!("{} bytes for a record of {}", bytes.len(), Self::record_size(geom, &spec))));
+        Self::from_split_record(bytes, geom, spec, spec)
+    }
+
+    /// Reads a record whose `W1` was written with `spec_w1` and whose `W2` with `spec_w2`.
+    pub fn from_split_record(bytes: &[u8], geom: ExpertGeom, spec_w1: TrellisSpec, spec_w2: TrellisSpec) -> Result<Self, Exl3Error> {
+        let size = Self::split_record_size(geom, &spec_w1, &spec_w2);
+        if bytes.len() as u64 != size {
+            return Err(Exl3Error::Record(format!("{} bytes for a record of {size}", bytes.len())));
         }
-        let split = TrellisMatrix::plane_bytes(geom.n_mid, geom.k_lat, &spec).iter().sum::<u64>() as usize;
+        let split = TrellisMatrix::plane_bytes(geom.n_mid, geom.k_lat, &spec_w1).iter().sum::<u64>() as usize;
         Ok(TrellisExpert {
-            w1: TrellisMatrix::read(&bytes[..split], geom.n_mid, geom.k_lat, spec)?,
-            w2: TrellisMatrix::read(&bytes[split..], geom.k_lat, geom.n_mid, spec)?,
+            w1: TrellisMatrix::read(&bytes[..split], geom.n_mid, geom.k_lat, spec_w1)?,
+            w2: TrellisMatrix::read(&bytes[split..], geom.k_lat, geom.n_mid, spec_w2)?,
         })
     }
 }
@@ -285,6 +304,38 @@ mod tests {
         // 8 sub-tiles of 80 bytes and 8 + 64 or 32 scales, padded to lines: the small geometry pays for padding.
         assert_eq!(expert.w1.stored_bytes(), 640 + 128 + 128);
         assert_eq!(expert.w2.stored_bytes(), 640 + 128 + 128);
+    }
+
+    #[test]
+    fn a_record_can_hold_two_rates() {
+        // The routed expert at 1.5 and 2.0 bits: 1.75 bits of bit streams, 1,435,136 bytes.
+        let geom = ExpertGeom { n_mid: 4096, k_lat: 768 };
+        let (low, high) = (TrellisSpec::recipe(3).unwrap(), TrellisSpec::recipe(4).unwrap());
+        assert_eq!(TrellisExpert::split_record_size(geom, &low, &high), 1_435_136);
+        assert_eq!(TrellisExpert::split_record_size(geom, &low, &high), TrellisExpert::split_record_size(geom, &high, &low));
+        assert_eq!(TrellisExpert::split_record_size(geom, &high, &high), TrellisExpert::record_size(geom, &high));
+        assert_eq!(2 * 1_435_136, TrellisExpert::record_size(geom, &low) + TrellisExpert::record_size(geom, &high));
+
+        let geom = ExpertGeom { n_mid: 64, k_lat: 32 };
+        let (s1, s2) = (spec(8, 3), spec(8, 4));
+        let (w1, w2) = (gaussian(11, 64 * 32), gaussian(12, 32 * 64));
+        let expert = TrellisExpert::quantize_split(&w1, &w2, geom, s1, s2, TailBiting::TwoPass).unwrap();
+        let record = expert.to_record();
+        assert_eq!(record.len() as u64, TrellisExpert::split_record_size(geom, &s1, &s2));
+        assert_eq!(TrellisExpert::from_split_record(&record, geom, s1, s2).unwrap(), expert);
+        assert!(TrellisExpert::from_split_record(&record, geom, s2, s2).is_err(), "a record of another size");
+        // A record does not say which matrix has which rate, and both orders have one size: the rates
+        // belong to the header. Read the other way round the record is another expert.
+        let same = match TrellisExpert::from_split_record(&record, geom, s2, s1) {
+            Ok(swapped) => swapped.dequantize() == expert.dequantize(),
+            Err(_) => false,
+        };
+        assert!(!same, "the two rates are not interchangeable");
+        // Each matrix is coded as it would be alone, so the error of the record is the mean of the two.
+        let (d1, d2) = expert.dequantize();
+        let alone = TrellisMatrix::quantize(&w2, 32, 64, s2, TailBiting::TwoPass).unwrap().dequantize();
+        assert_eq!(d2, alone);
+        assert!(sqnr_db(&w2, &d2) > sqnr_db(&w1, &d1) + 1.5, "the matrix with the extra half bit is the better one");
     }
 
     #[test]

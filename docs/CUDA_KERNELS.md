@@ -155,6 +155,19 @@ the projections below and what M1 measures.
 
 Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 
+**Version 2, reference backend only** ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)): the
+dense GQA architecture adds two families that are not in this count, not in `KernelCall` and not in the
+C header. They are launched through `Backend::launch_dense(&DenseCall)`, which a backend without them
+answers `Unsupported`, and no `.cu` file exists for either yet:
+
+| ID | Family | Calls | Purpose |
+|---|---|---|---|
+| K15 | `gqa_kv` | `SPK_GQA_ROPE_APPEND`, `SPK_GQA_KV_MOVE` | RoPE (rotate-half, `ROPE_INV_FREQ`) on a pass's q and k rows in place, and the append of K and V to the slot's packed KV arena at position `base + depth(row)`; or the move of an accepted tree path's KV rows into consecutive positions |
+| K16 | `gqa_attend` | `gqa_attend` | Grouped-query attention of a window's rows over the committed positions and the window: causal for a chain, ancestors and self for a tree (`SpkGqaAttendArgs.tree`, a parent per row, up to 16 rows) |
+
+K03 gains the epilogue `SWIGLU_BF16` (6), `y = silu(other) ⊙ W·x`, on the reference backend; the CUDA
+K03 refuses it as an unknown epilogue.
+
 Row counts: `M` is the number of rows in a pass. In a decode step `M = B × (1 + K)` for a batch of B
 slots: B = 1, K = 2 → 3 (the fast path); B = 2 and 3, K = 2 → 6 and 9; B = 4 … 8, K = 1 → 8 … 16. The
 launchers accept 24 rows, eight entries at K = 2. Row `r` belongs to entry `r div E` (§1.4); no kernel

@@ -11,6 +11,7 @@ use crate::error::{BackendError, StateError};
 use crate::ids::{Position, RequestId, SlotId, TokenId};
 use crate::reference::ReferenceBackend;
 use crate::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
+use crate::tree::TreeCall;
 use crate::weights::HostRegion;
 
 /// A reference backend shared between the engine and the test.
@@ -61,7 +62,15 @@ impl Gate {
     pub fn release(&self) {
         let (m, cv) = &*self.inner;
         let mut g = m.lock().unwrap();
-        g.released += 1;
+        g.released = g.released.saturating_add(1);
+        g.paused = false;
+        cv.notify_all();
+    }
+    /// Lets the backend continue, now and at every later pause.
+    pub fn open(&self) {
+        let (m, cv) = &*self.inner;
+        let mut g = m.lock().unwrap();
+        g.released = u64::MAX;
         g.paused = false;
         cv.notify_all();
     }
@@ -75,6 +84,16 @@ impl Gate {
         while g.released < ticket {
             g = cv.wait(g).unwrap();
         }
+    }
+}
+
+/// Opens the gate when dropped. Held in front of the engine it guards, it lets a test that fails
+/// while the engine is paused fail, instead of waiting for the engine thread for ever.
+pub struct OpenOnDrop(pub Gate);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
     }
 }
 
@@ -188,6 +207,24 @@ impl Backend for SharedBackend {
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
         self.0.lock().unwrap().read(src, out)
     }
+    fn has_dense_kernels(&self) -> bool {
+        true
+    }
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        self.0.lock().unwrap().launch_dense(call)
+    }
+    fn max_window_rows(&self) -> u32 {
+        self.0.lock().unwrap().max_window_rows()
+    }
+    fn max_program_rows(&self) -> u32 {
+        self.0.lock().unwrap().max_program_rows()
+    }
+    fn has_tree_kernels(&self) -> bool {
+        true
+    }
+    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        self.0.lock().unwrap().launch_tree(call)
+    }
 }
 
 impl<B: Backend> Backend for InterposedBackend<B> {
@@ -294,6 +331,24 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
         self.inner.crc32c(dev, bytes)
+    }
+    fn has_dense_kernels(&self) -> bool {
+        self.inner.has_dense_kernels()
+    }
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch_dense(call)
+    }
+    fn max_window_rows(&self) -> u32 {
+        self.inner.max_window_rows()
+    }
+    fn max_program_rows(&self) -> u32 {
+        self.inner.max_program_rows()
+    }
+    fn has_tree_kernels(&self) -> bool {
+        self.inner.has_tree_kernels()
+    }
+    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch_tree(call)
     }
 }
 

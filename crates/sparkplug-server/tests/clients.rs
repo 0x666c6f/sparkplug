@@ -1,0 +1,295 @@
+//! Clients that stop reading, read slowly, or go away, over real sockets (API_AND_CLI.md §6.3):
+//! none of them keeps a slot, none of them makes the server hold more than its share, and a client
+//! that is merely slow loses nothing.
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use sparkplug_core::engine::request::{TokenLogprobs, Usage};
+use sparkplug_core::engine::{Event, FinishReason, Timings};
+use sparkplug_core::ids::TokenId;
+use sparkplug_server::{Outcome, ServerConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::Sender;
+
+fn body(stream: bool) -> String {
+    format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "hi"}}], "stream": {stream}}}"#)
+}
+
+/// Feeds `n` steps, each saying its own number, as fast as the server takes them, and counts them.
+/// Ends early when the server drops the request.
+async fn talk(rig: &Rig, feed: Sender<Event>, n: usize, taken: Arc<AtomicUsize>) -> bool {
+    feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+    for i in 0..n {
+        let ids: Vec<TokenId> = rig.ids(&[&format!("{i:06} ")]);
+        if feed.send(Event::Tokens { ids: ids.into_iter().collect(), logprobs: None }).await.is_err() {
+            return false;
+        }
+        taken.fetch_add(1, Ordering::Relaxed);
+    }
+    feed.send(Event::Finished { reason: FinishReason::Stop, usage: Usage::default(), timings: Timings::default() }).await.is_ok()
+}
+
+/// What `talk` makes a client hear.
+fn said(n: usize) -> String {
+    (0..n).map(|i| format!("{i:06} ")).collect()
+}
+
+/// The text of a chunked SSE response so far, without the framing.
+fn content(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: {"))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(&format!("{{{l}")).ok())
+        .filter_map(|v| v["choices"][0]["delta"]["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn read_until(s: &mut TcpStream, raw: &mut Vec<u8>, what: &str) {
+    let mut buf = [0u8; 4096];
+    while !String::from_utf8_lossy(raw).contains(what) {
+        let n = tokio::time::timeout(STUCK, s.read(&mut buf)).await.expect("the server went quiet").unwrap();
+        assert!(n > 0, "the stream ended before {what:?}: {}", String::from_utf8_lossy(raw));
+        raw.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// P2-2. The client reads the beginning of a stream and then nothing, with the connection open.
+/// Its request is cancelled after `client_timeout` and the connection reset; a stream beside it
+/// notices nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_stops_reading_gives_up_its_slot() {
+    unless_it_stood_still(one_stops_reading_beside_one_that_reads).await;
+}
+
+async fn one_stops_reading_beside_one_that_reads() {
+    const N: usize = 400_000;
+    let rig = scripted(ServerConfig { client_timeout: Some(400 * MS), max_stream_backlog_bytes: 1 << 30, ..server_config() });
+    rig.source.manual();
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut stalled = connect(addr).await;
+    stalled.write_all(request(addr, &body(true)).as_bytes()).await.unwrap();
+    let (feed, taken) = (rig.source.feed(0).await, Arc::new(AtomicUsize::new(0)));
+    let mut raw = vec![];
+    let mut healthy = connect(addr).await;
+    healthy.write_all(request(addr, &body(true)).as_bytes()).await.unwrap();
+    let healthy_feed = rig.source.feed(1).await;
+
+    let since = Instant::now();
+    let flood = async {
+        // Slowly enough that the time limit, not the amount, is what ends it.
+        feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+        let ids = rig.ids(&[&"stalled ".repeat(16)]);
+        for _ in 0..N {
+            if feed.send(Event::Tokens { ids: ids.iter().copied().collect(), logprobs: None }).await.is_err() {
+                return since.elapsed();
+            }
+            if taken.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+                tokio::time::sleep(MS).await;
+            }
+        }
+        panic!("the server took {N} events for a client that reads none");
+    };
+    let beside = async {
+        assert!(talk(&rig, healthy_feed, 3_000, Arc::default()).await);
+    };
+    let reading = async {
+        read_until(&mut stalled, &mut raw, "stalled").await;
+        let mut heard = vec![];
+        read_until(&mut healthy, &mut heard, "[DONE]").await;
+        assert_eq!(content(&heard), said(3_000));
+    };
+    let all = async { tokio::join!(flood, beside, reading) };
+    let (gave_up, (), ()) = tokio::time::timeout(STUCK, all).await.expect("the client that does not read still has its slot");
+    assert!(gave_up >= 400 * MS, "{gave_up:?}");
+    assert!(rig.source.cancelled(0).await, "the engine's request was cancelled");
+
+    let m = rig.state.metrics();
+    let counts = || (m.outcome(Outcome::Cancelled), m.outcome(Outcome::Stop), m.streams_stalled());
+    until("each stream is counted as what it was", || counts() == (1, 1, 1)).await;
+    // The client comes back: it finds what it had been sent, and that this is not the end.
+    let ended = tokio::time::timeout(STUCK, stalled.read_to_end(&mut raw)).await.expect("the connection is still open");
+    assert_eq!(ended.map_err(|e| e.kind()), Err(std::io::ErrorKind::ConnectionReset));
+    assert!(!String::from_utf8_lossy(&raw).contains("[DONE]"));
+    let _ = stop.send(());
+    tokio::time::timeout(STUCK, server).await.expect("something holds the server open").unwrap().unwrap();
+}
+
+/// The same at the pace of a model: before the server has more than the kernel takes, the kernel has
+/// given the client up. That is no client that disconnected, and it is not counted as one.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_stops_reading_a_slow_stream_is_counted_as_stalled_too() {
+    let rig = scripted(ServerConfig { client_timeout: Some(400 * MS), ..server_config() });
+    rig.source.manual();
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut stalled = connect(addr).await;
+    stalled.write_all(request(addr, &body(true)).as_bytes()).await.unwrap();
+    let feed = rig.source.feed(0).await;
+    feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+    let ids = rig.ids(&[&"slow ".repeat(16)]);
+    let mut sent = 0;
+    while feed.send(Event::Tokens { ids: ids.iter().copied().collect(), logprobs: None }).await.is_ok() {
+        sent += 1;
+        // A chunk is some 300 bytes: a second for each hundred kilobytes, 128 of which the kernel takes.
+        assert!(sent < 5_000, "the client that does not read still has its slot");
+        tokio::time::sleep(3 * MS).await;
+    }
+    let m = rig.state.metrics();
+    until("the stream is counted", || m.outcome(Outcome::Cancelled) == 1).await;
+    until("and as a stalled one", || m.streams_stalled() == 1).await;
+    drop(stalled);
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// P2-2, by the amount: a fast model and a client that reads nothing. The time limit is far away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_falls_too_far_behind_is_cut_off() {
+    const BACKLOG: usize = 256 << 10;
+    let rig = scripted(ServerConfig { client_timeout: None, max_stream_backlog_bytes: BACKLOG, ..server_config() });
+    rig.source.manual();
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut socket = connect(addr).await;
+    socket.write_all(request(addr, &body(true)).as_bytes()).await.unwrap();
+    let (feed, taken) = (rig.source.feed(0).await, Arc::new(AtomicUsize::new(0)));
+    let all = tokio::time::timeout(STUCK, talk(&rig, feed, 200_000, taken.clone())).await.expect("the client that does not read still has its slot");
+    assert!(!all, "all of it was taken for a client that reads nothing");
+    // The backlog, and what the kernel took: a chunk here is about 200 bytes. 4,096 may wait in the channel.
+    let taken = taken.load(Ordering::Relaxed);
+    assert!(taken < 4_096 + (BACKLOG + (4 << 20)) / 150, "{taken} events were taken");
+    assert!(rig.source.cancelled(0).await);
+    until("the stall is counted", || rig.state.metrics().streams_stalled() == 1).await;
+    drop(socket);
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// The other side of P2-2: whoever takes something now and then is slow, not gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_client_gets_the_whole_stream() {
+    unless_it_stood_still(one_reads_slowly).await;
+}
+
+async fn one_reads_slowly() {
+    const N: usize = 4_000;
+    let rig = scripted(ServerConfig { client_timeout: Some(500 * MS), ..server_config() });
+    rig.source.manual();
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut socket = connect(addr).await;
+    socket.write_all(request(addr, &body(true)).as_bytes()).await.unwrap();
+    let feed = rig.source.feed(0).await;
+    let since = Instant::now();
+    let reading = async {
+        let (mut raw, mut buf) = (vec![], vec![0u8; 32 << 10]);
+        // A pause below the limit, then a reader that never catches up with the model, for longer
+        // in all than the limit.
+        tokio::time::sleep(250 * MS).await;
+        while !raw.ends_with(b"data: [DONE]\n\n\r\n0\r\n\r\n") {
+            let n = tokio::time::timeout(STUCK, socket.read(&mut buf)).await.expect("the server went quiet").unwrap();
+            assert!(n > 0, "cut off after {} bytes", raw.len());
+            raw.extend_from_slice(&buf[..n]);
+            tokio::time::sleep(8 * MS).await;
+        }
+        raw
+    };
+    let (raw, finished) = tokio::join!(reading, talk(&rig, feed, N, Arc::default()));
+    assert!(finished && since.elapsed() > 750 * MS, "too fast to show anything: {:?}", since.elapsed());
+    assert_eq!(content(&raw), said(N), "every token once and in order");
+    let m = rig.state.metrics();
+    assert_eq!((m.outcome(Outcome::Stop), m.outcome(Outcome::Cancelled), m.streams_stalled()), (1, 0, 0));
+    drop(socket);
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// An answer in one piece needs no slot once it is complete, but it needs memory: the kernel closes
+/// the connection of a client that does not take it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_nobody_reads_is_not_kept() {
+    let rig = scripted(ServerConfig { client_timeout: Some(Duration::from_secs(1)), ..server_config() });
+    rig.source.manual();
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut socket = connect(addr).await;
+    let body = r#"{"model": "spark", "messages": [{"role": "user", "content": "hi"}], "logprobs": true, "top_logprobs": 20}"#;
+    socket.write_all(request(addr, body).as_bytes()).await.unwrap();
+    let feed = rig.source.feed(0).await;
+    feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+    // Well over a megabyte of log-probabilities: more than the two sockets take.
+    let id = rig.byte(b'x');
+    for _ in 0..1_500 {
+        let lp = TokenLogprobs { token: id, logprob: -0.5, top: (0..20).map(|j| (id, -0.5 - j as f32)).collect() };
+        feed.send(Event::Tokens { ids: [id].into_iter().collect(), logprobs: Some(vec![lp]) }).await.unwrap();
+    }
+    feed.send(Event::Finished { reason: FinishReason::Stop, usage: Usage::default(), timings: Timings::default() }).await.unwrap();
+    until("the answer is complete", || rig.state.metrics().outcome(Outcome::Stop) == 1).await;
+    // A server that stops waits for its open connections, and nobody closes this one.
+    let since = Instant::now();
+    let _ = stop.send(());
+    tokio::time::timeout(STUCK, server).await.expect("the answer is still kept for a client that does not read it").unwrap().unwrap();
+    assert!(since.elapsed() > 500 * MS, "the client had taken all of it, which shows nothing: {:?}", since.elapsed());
+    drop(socket);
+}
+
+/// P2-5. hyper does not see the client leave while it holds a byte it has not parsed: a line break
+/// after the body, as some clients send, or the next request of a pipeline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_leaves_is_noticed_whatever_it_sent_after_the_body() {
+    let rig = scripted(server_config());
+    rig.source.manual();
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut i = 0;
+    for stream in [false, true] {
+        for after in ["", "\r\n", "\r\n\r\n", &request(addr, &body(false)), "GET /healthz HTTP/1.1\r\n"] {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            socket.write_all((request(addr, &body(stream)) + after).as_bytes()).await.unwrap();
+            let feed = rig.source.feed(i).await;
+            if !stream {
+                feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+                feed.send(Event::Tokens { ids: rig.ids(&["Hello"]).into_iter().collect(), logprobs: None }).await.unwrap();
+            }
+            tokio::time::sleep(20 * MS).await;
+            assert!(!rig.source.held.lock().unwrap()[i].cancelled(), "it is still there");
+            drop(socket);
+            assert!(rig.source.cancelled(i).await, "stream: {stream}, after the body: {after:?}");
+            i += 1;
+        }
+    }
+    let m = rig.state.metrics();
+    until("every one of them is counted", || m.outcome(Outcome::Cancelled) == i as u64).await;
+    assert_eq!(rig.source.requests.lock().unwrap().len(), i, "a request behind one whose client left is not run");
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// Bytes after the body are no sign that the client left: a pipeline is answered in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipelined_request_waits_for_the_first_and_is_answered() {
+    let rig = scripted(server_config());
+    rig.source.manual();
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    let both = request(addr, &body(false)) + &request(addr, &body(true));
+    socket.write_all(both.as_bytes()).await.unwrap();
+    let mut raw = vec![];
+    for (i, end) in [(0, "\"total_tokens\""), (1, "[DONE]")] {
+        let feed = rig.source.feed(i).await;
+        // Longer than the watcher's own interval.
+        tokio::time::sleep(300 * MS).await;
+        assert!(talk(&rig, feed, 3, Arc::default()).await, "request {i} was dropped");
+        read_until(&mut socket, &mut raw, end).await;
+    }
+    let text = String::from_utf8(raw).unwrap();
+    assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 2, "{text}");
+    assert!(text.contains(r#""content":"000000 000001 000002 ""#), "{text}");
+    let m = rig.state.metrics();
+    assert_eq!((m.outcome(Outcome::Stop), m.outcome(Outcome::Cancelled)), (2, 0));
+    drop(socket);
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}

@@ -1,21 +1,30 @@
 //! A tiny-fixture engine rig for tests at seam S1: the real artifact, `MemStore`, the reference
 //! backend and the host state pool, with the backend and pool shared so a test can observe them.
 #![allow(dead_code)]
+pub mod dense;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use sparkplug_core::arch::{ModelArch, WindowLimits};
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX};
 use sparkplug_core::engine::{
-    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, Precapture, RouterConfig,
+    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, HostDraftConfig, HostDrafterFactory,
+    Precapture, RouterConfig,
 };
 use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::reference::k09::{committed_state, GdpState};
-use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, SampleRewrite, SharedBackend, SharedPool};
+use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, OpenOnDrop, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
+use sparkplug_core::weights::{TensorRole, WeightStore};
+use sparkplug_core::{HostStatePool, PoolConfig, RuntimeProfile};
+use sparkplug_format::fixture::dense::Variant;
 use sparkplug_format::{MemStore, Tekken};
-use sparkplug_models::arch_from_store;
+use sparkplug_models::{arch_with_window, model_from_store};
+
+/// The seed of the dense fixture every test converts.
+pub const DENSE_SEED: u64 = 7;
 
 /// The bytes of a tiny artifact, converted once per test binary.
 pub fn artifact(recipe: RecipeId) -> &'static [u8] {
@@ -29,9 +38,27 @@ pub fn artifact(recipe: RecipeId) -> &'static [u8] {
     })
 }
 
+/// The bytes of the tiny dense artifact of `variant` (converted on each call: it takes
+/// milliseconds).
+pub fn dense_artifact(variant: Variant) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, report) = sparkplug_format::fixture::dense::build_artifact(dir.path(), DENSE_SEED, variant).unwrap();
+    std::fs::read(&report.output).unwrap()
+}
+
 pub struct RigOptions {
     pub recipe: RecipeId,
+    /// The tiny dense artifact of this variant instead of the hybrid fixture of `recipe`.
+    pub dense: Option<Variant>,
+    /// Not-a-number in the artifact's final norm: no pass computes a finite logit.
+    pub nan_norm: bool,
+    /// `EngineConfig::runtime_profile` (default `auto`).
+    pub runtime_profile: RuntimeProfile,
     pub max_prefill_rows: u32,
+    /// `EngineConfig::interleaved_prefill_rows`; `None` keeps the default.
+    pub interleaved_prefill_rows: Option<u32>,
+    /// `EngineConfig::queue_capacity`.
+    pub queue_capacity: usize,
     pub slots: u32,
     /// `EngineConfig::max_concurrency`; `None` keeps the default (8, clamped to `slots`).
     pub max_concurrency: Option<u32>,
@@ -60,6 +87,12 @@ pub struct RigOptions {
     /// `EngineConfig::full_k_batch`: the most slots of a program that makes `default_k` drafts
     /// for each; every one here, so that a test decides K by itself.
     pub full_k_batch: u32,
+    /// The architecture's windows and state ring (`HybridArch::with_window`); `None` keeps the
+    /// artifact's (version 1's).
+    pub window: Option<WindowLimits>,
+    /// A host drafter (`Engine::open_with_drafter`) and `EngineConfig::host_drafts`.
+    pub host: Option<HostDrafterFactory>,
+    pub host_drafts: HostDraftConfig,
     /// `EngineConfig::dual_stream`, and where the backend logs its lanes (`log_lanes`).
     pub dual_stream: bool,
     pub lanes: Option<LaneLog>,
@@ -69,7 +102,12 @@ impl Default for RigOptions {
     fn default() -> Self {
         RigOptions {
             recipe: RecipeId::W25_INT4_MXFP8,
+            dense: None,
+            nan_norm: false,
+            runtime_profile: RuntimeProfile::Auto,
             max_prefill_rows: 8_192,
+            interleaved_prefill_rows: None,
+            queue_capacity: 8,
             slots: 1,
             max_concurrency: None,
             telemetry: true,
@@ -87,6 +125,9 @@ impl Default for RigOptions {
             fork_threshold: 0.5,
             step_batch: EngineConfig::default().step_batch,
             full_k_batch: 8,
+            window: None,
+            host: None,
+            host_drafts: HostDraftConfig::default(),
             dual_stream: EngineConfig::default().dual_stream,
             lanes: None,
         }
@@ -94,6 +135,8 @@ impl Default for RigOptions {
 }
 
 pub struct Rig {
+    /// Dropped before the engine, which waits for its thread.
+    _gate_opens: OpenOnDrop,
     pub engine: Engine,
     pub backend: SharedBackend,
     pub pool: SharedPool<HostStatePool>,
@@ -107,9 +150,22 @@ pub fn rig() -> Rig {
 }
 
 pub fn rig_with(o: RigOptions) -> Rig {
-    let store = Arc::new(MemStore::from_bytes(artifact(o.recipe)).unwrap());
+    let mut bytes = match o.dense {
+        Some(v) => dense_artifact(v),
+        None => artifact(o.recipe).to_vec(),
+    };
+    if o.nan_norm {
+        let at = MemStore::from_bytes(&bytes).unwrap().tensor(TensorRole::FinalNorm, None).unwrap().desc.offset as usize;
+        bytes[at..at + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+    }
+    let store = Arc::new(MemStore::from_bytes(&bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-    let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+    // Windows other than the artifact's are the hybrid's (`HybridArch::with_window`); otherwise
+    // the program the artifact names, hybrid or dense.
+    let arch: Arc<dyn ModelArch> = match o.window {
+        Some(w) => arch_with_window(store.as_ref(), &RouterConfig::default(), w).unwrap(),
+        None => model_from_store(store.as_ref(), &RouterConfig::default()).unwrap(),
+    };
     let geom = arch.state_geometry();
     let mut shared = SharedBackend::new();
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
@@ -135,22 +191,27 @@ pub fn rig_with(o: RigOptions) -> Rig {
     let mut cfg = EngineConfig {
         max_context: o.max_context,
         max_prefill_rows: o.max_prefill_rows,
-        queue_capacity: 8,
+        queue_capacity: o.queue_capacity,
         default_k: o.default_k,
         head: o.head,
         precapture: o.precapture,
         step_batch: o.step_batch,
         full_k_batch: o.full_k_batch,
+        runtime_profile: o.runtime_profile,
+        host_drafts: o.host_drafts,
         dual_stream: o.dual_stream,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {
         cfg.max_concurrency = c;
     }
+    if let Some(rows) = o.interleaved_prefill_rows {
+        cfg.interleaved_prefill_rows = rows;
+    }
     cfg.telemetry.enabled = o.telemetry;
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool.clone()) };
-    let engine = Engine::open(cfg, parts).unwrap();
-    Rig { engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes }
+    let engine = Engine::open_with_drafter(cfg, parts, o.host).unwrap();
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes }
 }
 
 impl Rig {
@@ -280,6 +341,11 @@ impl DraftScript {
 
     pub fn set_slot(&self, slot: SlotId, prompt_len: usize, truth: &[TokenId], pattern: &[[Draft; 2]]) {
         self.0.lock().unwrap().slots.insert(slot, SlotScript { prompt_len, truth: truth.to_vec(), pattern: pattern.to_vec(), programs: 0 });
+    }
+
+    /// The programs that drafted for `slot` since it was scripted; an empty pattern only counts them.
+    pub fn programs(&self, slot: SlotId) -> usize {
+        self.0.lock().unwrap().slots[&slot].programs
     }
 
     /// Drafts rewritten so far: `(right, wrong)`.

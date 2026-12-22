@@ -13,6 +13,8 @@ use super::k11::encode_kv_row;
 use super::*;
 use crate::geometry::{GdpGeom, GroupsLayout};
 use crate::numerics::{f32_bytes, f32_to_bf16_bytes, f32_to_f16_bytes};
+use crate::speculation::WindowShape;
+use crate::tree::{SpkTreeCommitArgs, SpkTreeWindow, TreeCall};
 use crate::weights::TensorFormat;
 
 /// SplitMix64.
@@ -778,4 +780,57 @@ fn a_kernel_stays_out_of_the_state_of_other_slots() {
     // Memory a pool gave back belongs to nobody.
     w.b.free(Buf { dev: ring.0, bytes: ring.1, class: MemClass::State });
     assert_eq!(w.b.mem().owner(ring.0), None);
+}
+
+/// So it is of a draft tree's launches, which run for the slot their control block names: the
+/// window record says which row a row follows, not whose rows they are.
+#[test]
+fn the_launches_of_a_tree_stay_out_of_the_state_of_other_slots() {
+    // The full head: K14 needs no candidates of the block's.
+    let (s, seed) = (Shape::telling(false), 6);
+    let mut w = World::new(&s, seed, &[0, 1], &[]);
+    w.run().unwrap();
+    // Slot 0's next window, a chain, with its record. A tree's rows are the input and its drafts.
+    let ctl = SpkStepCtl { k_drafts: s.window - 1, ..w.first_ctl(seed, 0) };
+    w.set_ctl(0, &ctl);
+    let tree = SpkTreeWindow::new(&WindowShape::chain(s.window as u8 - 1), &ctl.window_ids[..s.window as usize]).unwrap();
+    let record = w.b.alloc(SpkTreeWindow::BYTES as u64, MemClass::Control).unwrap().dev;
+    w.b.write(record, &tree.to_bytes()).unwrap();
+    let calls = w.calls();
+    let (OwnedCall::GdpDecode(gdp), OwnedCall::DsaIndex(dsa), OwnedCall::SampleVerify(sample)) = (calls[2], calls[3], calls[9]) else { panic!("{calls:?}") };
+    let gdp = SpkGdpDecodeArgs { rows: s.window, entry_rows: 0, ..gdp };
+    let dsa = SpkDsaIndexArgs { rows: s.window, entry_rows: 0, ..dsa };
+    let sample = SpkSampleArgs { rows: s.window, entry_rows: 0, ..sample };
+    let commit = SpkTreeCommitArgs {
+        ctl: w.ctl,
+        slot: w.records,
+        tree: record,
+        kv_row_bytes: (w.state[&0][0].1 / s.capacity as u64) as u32,
+        index_key_bytes: (w.state[&0][LAYERS].1 / s.capacity as u64) as u32,
+        first_layer: 0,
+        layers: LAYERS as u32,
+    };
+    let (kv, ring) = (w.state[&1][0], w.state[&1][2 * LAYERS]);
+    let before = w.state_of(1);
+    let strays = [
+        (TreeCall::GdpDecode(&SpkGdpDecodeArgs { out: ring.0, ..gdp }, record), "K09 tree for slot 0 writes the state of slot 1 at"),
+        (TreeCall::DsaIndex(&SpkDsaIndexArgs { sel: kv.0, ..dsa }, record), "K11 tree for slot 0 writes the state of slot 1 at"),
+        // Without a slot record a launch runs for no slot.
+        (TreeCall::SampleVerify(&SpkSampleArgs { sampled: kv.0, ..sample }, record), "K14 tree for a call without a slot writes the state of slot 1 at"),
+        // The accepted path of slot 0, moved in slot 1.
+        (
+            TreeCall::KvCommit(&SpkTreeCommitArgs { slot: w.records + SpkSlotView::BYTES as u64, ..commit }),
+            "KV tree: the control block names slot 0, the slot record the state of slot 1",
+        ),
+    ];
+    for (stray, says) in &strays {
+        let e = w.b.launch_tree(stray).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+    assert_eq!(difference(&w.state_of(1), &before), None);
+    // In its own slot the same step runs.
+    for call in [TreeCall::GdpDecode(&gdp, record), TreeCall::DsaIndex(&dsa, record), TreeCall::SampleVerify(&sample, record), TreeCall::KvCommit(&commit)] {
+        w.b.launch_tree(&call).unwrap();
+    }
+    assert_eq!(difference(&w.state_of(1), &before), None);
 }

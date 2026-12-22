@@ -3,8 +3,10 @@
 **Status:** accepted (2026-12-20) as "strictly one active request in version 1, with a FIFO queue";
 **revised 2026-12-21** — the strict-c1 lock-in is superseded by multi-slot continuous batching;
 **revised 2026-12-22** — batched steps run on the device, and measurements there replaced the rule
-"K = 0 above B = 2" ([MTP policy](#the-mtp-policy-measured)). The filename is kept so that every
-existing link resolves; the original decision is summarised under [History](#history).
+"K = 0 above B = 2" ([MTP policy](#the-mtp-policy-measured)); a tick has one prefill pass, a short one
+while anything decodes, or a few short prompts that take no longer; and the queue bound counts the
+free slots. The filename is kept so that every existing link resolves; the original decision is
+summarised under [History](#history).
 
 Version 1 generates for up to `--max-concurrency` requests at once (default **8**, configurable
 **1 … 16**), each in its own state slot, advanced together by one engine thread: **continuous
@@ -48,19 +50,42 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
 - **Admission.** At most `min(--max-concurrency, --slots)` requests are between `Admitted` and
   `Finalizing` (invariant I1, revised). Requests are admitted in arrival order (I2 unchanged); the
   bounded FIFO queue (`--queue-capacity`, default 8) holds the rest and answers HTTP 429 with
-  `Retry-After` when full. `--max-concurrency 1` is the original strict-c1 FIFO.
-- **The engine tick.** One engine thread runs, per tick, one prefill pass (≤ 8,192 rows, the Track 2
-  chunk) of the prompt that has had the fewest, then one decode step of every decoding slot. Long
-  prefills are therefore chunked, and the running streams wait for one pass at most between two of
-  their steps, whatever the number of prompts.
+  `Retry-After` when full. `--max-concurrency 1` is the original strict-c1 FIFO. Full means one request
+  for every slot and `--queue-capacity` more. Requests are admitted between ticks, so counting the
+  waiting ones alone refused 7 of 16 simultaneous requests while 7 of 8 slots were free.
+- **The engine tick.** One engine thread runs, per tick, one prefill pass, for a request that still has
+  prompt to read, and then one decode step of every decoding slot, the ones whose prompt was read to its
+  end in this tick included. Between two steps of a stream there is one pass at most, or a few short ones
+  that take no longer (below), however many prompts wait. Before, every prefilling request ran a pass in
+  every tick: seven of them put seven passes, up to 2.3 s each, between two tokens.
+- **The length of a pass.** With nothing decoding, ≤ 8,192 rows (`--max-prefill-rows`, the Track 2
+  chunk), so the time to the first token of a lone request is what it was. While anything decodes,
+  ≤ 1,024 (`--interleaved-prefill-rows`): about 0.4 s a pass, at 70 % of the rows per second, because every
+  pass streams the experts anew `[ESTIMATE: 8,139 rows in 2.276 s, M2_NOTES.md §1; up to 113 ms per pass
+  for the experts, CUDA_KERNELS.md K07]`.
+- **Whose pass.** By turns the request admitted first and the one with the fewest rows left. Strict
+  arrival order would make a short question wait for the whole of a long document ahead of it; plain round
+  robin would give every prompt of a burst its first token at the end of the burst.
+- **Short prompts share a tick.** Every further tick costs the prompts that still wait a step of all
+  streams. So while anything decodes, other prompts that end with one pass get it in the same tick, the
+  shortest first, as long as the passes are together worth at most `--interleaved-prefill-rows` rows. Each
+  counts 192 rows on top of its own, about 75 ms, for what a pass costs whatever its length: 40 ms with one
+  row (M2_NOTES.md §10), up to 113 ms for the experts once it needs them all. That makes five prompts of a
+  few rows a tick. No prompt is cut to fill what is left, so two long ones never share a tick. The rule was
+  made for steps that ran slot after slot: there, the last of eight requests with one row to read had its
+  first token after about 0.43 s, instead of 0.75 s at one pass a tick `[ESTIMATE: the costs of M2_NOTES.md
+  §10]`. Steps are batched now, so a tick costs less; what the rule gains has not been measured since.
 - **The batch step.** The decoding slots of a tick that can share a program (same sampler site, head and
-  drafter, and room for a window) run as one, up to `--step-batch` (8) entries. A program of B entries
-  with windows of E rows runs B · E rows. The kernel families that touch only rows (K02–K04, K06–K08)
-  see a longer window; the others take `entry_rows` = E: row r is row `r % E` of the window of entry
-  `r / E`, whose control block and slot record are elements `r / E` of two arrays in control memory
-  ([CUDA_KERNELS.md](../CUDA_KERNELS.md) §1.4). An entry with fewer drafts than the window holds verifies
-  its own and pads the rest. What a program computes for an entry is, bit for bit, what the entry
-  computes alone.
+  drafter, and room for a window) run as one, up to `--step-batch` (8) entries and 24 rows
+  (`SPK_STEP_ROWS`). A program of B entries with windows of E rows runs B · E rows. The kernel families
+  that touch only rows (K02–K04, K06–K08) see a longer window; the others take `entry_rows` = E: row r is
+  row `r % E` of the window of entry `r / E`, whose control block and slot record are elements `r / E` of
+  two arrays in control memory ([CUDA_KERNELS.md](../CUDA_KERNELS.md) §1.4). An entry with fewer drafts than
+  the window holds verifies its own and pads the rest. What a program computes for an entry is, bit for
+  bit, what the entry computes alone.
+- **The order of the programs.** When the slots of a tick need several programs, the slots that have
+  waited longest are in the first. So the programs keep their order from tick to tick, a new stream comes
+  last, and no slot waits for more programs than there are others.
 - **Per-batch-size CUDA graphs.** A program shape — B, the window's rows, the drafts it makes, the
   head — is captured the first time it runs and replayed from then on. B is the exact number of entries:
   no padding entries. Graph addresses (control blocks, slot records, scratch) are engine-lifetime
@@ -68,7 +93,9 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
 - **MTP concurrency policy.** Programs of up to **three** entries make K = `--mtp-k` (2) drafts a slot,
   larger ones **one** (`SPK_FULL_K_ENTRIES`, `--mtp-full-batch`). The policy is evaluated per batch step
   and recorded per step and per request (`k_effective_max`), and the telemetry mode tag keeps
-  speculative and K = 0 numbers apart ([ADR-007](ADR-007-telemetry.md)).
+  speculative and K = 0 numbers apart ([ADR-007](ADR-007-telemetry.md)). Slots whose windows hold drafts of
+  a host drafter ([V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7) run in programs of their own, which make no
+  MTP drafts and hold as many drafts a slot as fit the 24 rows.
 - **The B = 1 fast path** is the M2 full-step graph with MTP K = 2 exactly as specified before this
   revision: one graph launch per step, the device advances position, window and ring base itself, and
   the host writes nothing between steps (the slot record and control block are swapped only when the
@@ -125,9 +152,10 @@ few percent on such texts; it is not built.
   request the engine runs the B = 1 fast path, so batching costs the c1 step nothing.
 - Every step and every request records its batch size and effective K; numbers measured at B > 1 are
   never reported as c1 numbers, and `lossless_k0` numbers are never mixed with speculative ones.
-- Fairness is per tick and in arrival order; there is no priority or pre-emption. A long prefill is
-  chunked at 8,192 rows and interleaved, so it delays the other slots by one chunk per tick, not by the
-  whole prompt.
+- Fairness is per tick; there is no priority or pre-emption. A prompt delays the streams by one short pass
+  per tick, not by its whole length and not once per waiting prompt. It pays for that with a later first
+  token when it arrives while others decode: its passes are shorter, and a step of every stream runs
+  between two of them.
 - The engine thread still owns all GPU objects; there are no locks around the model.
 - Memory: one KV arena and one GDP ring per slot. With the defaults (8 slots, 131,072 tokens) the arenas
   reserve 6,228,541,440 B, touched lazily, and the rings 909,115,392 B (ARCHITECTURE.md §6).

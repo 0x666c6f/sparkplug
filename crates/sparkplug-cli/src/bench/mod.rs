@@ -98,7 +98,8 @@ fn config(a: &BenchArgs) -> Value {
         "prefill_tokens": a.prefill_tokens, "duration_s": a.duration, "max_concurrency": a.max_concurrency,
         "checkpoint_budget": a.checkpoint_budget, "no_cold_disk": a.no_cold_disk, "serve_args": a.serve_args,
         "engine": {
-            "backend": name_of(&e.backend), "max_context": e.max_context, "mtp_k": e.mtp_k, "residency": e.residency.name(), "mlock": name_of(&e.mlock),
+            "backend": name_of(&e.backend), "profile": e.runtime_profile.name(), "max_context": e.max_context, "mtp_k": e.mtp_k,
+            "residency": e.residency.name(), "mlock": name_of(&e.mlock),
             "serial_start": e.serial_start, "router_min_k": e.router_min_k, "router_cum_mass": e.router_cum_mass,
             "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "step_batch": e.step_batch, "mtp_full_batch": e.mtp_full_batch,
             "head_audit": e.head_audit, "no_telemetry": e.no_telemetry, "precapture": name_of(&e.precapture),
@@ -363,5 +364,17 @@ mod tests {
         assert_eq!((c["suite"].as_str(), c["seeds"].to_string(), c["prefill_tokens"].to_string()), (Some("cold-start"), "[1,2]".into(), "[64]".into()));
         assert_eq!((c["engine"]["mlock"].as_str(), c["engine"]["backend"].as_str(), c["prompt"].as_str()), (Some("off"), Some("auto"), Some("builtin")));
         assert!(!c.to_string().contains("sekrit"));
+    }
+
+    #[test]
+    fn the_configuration_names_the_runtime_profile_asked_for() {
+        use clap::Parser;
+        let asked = |extra: &[&str]| {
+            let argv = ["sparkplug", "bench", "x.splug", "--suite", "decode"];
+            let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv.iter().chain(extra)).command else { unreachable!() };
+            config(&a)["engine"]["profile"].as_str().map(str::to_string)
+        };
+        assert_eq!(asked(&[]), Some("auto".into()), "what was asked for, not what the artifact resolved it to");
+        assert_eq!(asked(&["--profile", "dense"]), Some("dense".into()));
     }
 }

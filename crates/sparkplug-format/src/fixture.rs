@@ -1,7 +1,8 @@
 //! The tiny fixture (WEIGHT_FORMAT.md §10): a seeded, scaled-down checkpoint in the reference
 //! model's own format (`params.json`, `tekken.json`, SafeTensors, a CHW25V01 file, a shortlist),
 //! so the same inventory and converter produce the `tiny_fixture` artifact (arch `0x8000_0001`).
-//! Nothing binary is committed: tests generate it.
+//! Nothing binary is committed: tests generate it. The dense GQA fixture is [`dense`], the one with
+//! Muse-Glimmer's block [`muse`], and Qwen4 MoE's [`qwen4`].
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -18,6 +19,11 @@ use crate::header::{FileFooter, FileHeader, ALIGN_SECTION, ALIGN_TENSOR};
 use crate::reader::Artifact;
 use crate::tables::{encode_tensor, SectionEntry, SectionKind};
 use crate::FormatError;
+
+pub mod dense;
+pub mod muse;
+pub mod parts;
+pub mod qwen4;
 
 pub const D: usize = 64;
 pub const VOCAB: usize = 512;

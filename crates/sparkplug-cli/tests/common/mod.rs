@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use sparkplug_core::weights::TensorRole;
 use sparkplug_format::fixture::{self, TinyPaths};
 
 pub fn bin() -> Command {
@@ -71,15 +72,104 @@ pub fn fixture() -> &'static Fixture {
     })
 }
 
-/// One GET on a fresh connection: status and body.
-pub fn http_get(addr: &str, path: &str) -> (u16, String) {
+/// The tiny artifact with not-a-number in its final norm, written to `dir`: whatever the model reads,
+/// its logits are not finite, which is a numeric fault. The payload is not checked at a normal
+/// start, so the server comes up and the first forward pass finds it.
+pub fn faulty_artifact(dir: &Path) -> PathBuf {
+    let source = &fixture().artifact;
+    let (index, _) = sparkplug_format::Artifact::open(source).unwrap();
+    let norm = index.tensors.iter().find(|t| t.role() == Some(TensorRole::FinalNorm)).expect("a final norm");
+    let mut bytes = std::fs::read(source).unwrap();
+    // All ones is not a number in every float format.
+    bytes[norm.offset as usize..][..4].fill(0xff);
+    let path = dir.join("faulty.splug");
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// The tiny dense checkpoint (consolidated layout) and the artifact the CLI converted from it
+/// with the default recipe (once per test binary).
+pub struct DenseFixture {
+    pub dir: tempfile::TempDir,
+    pub checkpoint: PathBuf,
+    pub artifact: PathBuf,
+    pub convert_output: String,
+}
+
+pub fn dense_fixture() -> &'static DenseFixture {
+    static F: OnceLock<DenseFixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = fixture::dense::write_checkpoint(dir.path(), 7, fixture::dense::Variant::NATIVE).unwrap();
+        let artifact = dir.path().join("tiny-dense.splug");
+        let o = run(&["convert", "--from-safetensors", s(&checkpoint), "-o", s(&artifact), "--reproducible", "--threads", "2"]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        DenseFixture { convert_output: stdout(&o), dir, checkpoint, artifact }
+    })
+}
+
+/// One POST of a JSON body on a fresh connection: status and body.
+pub fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    write!(s, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        .unwrap();
     let mut r = String::new();
     s.read_to_string(&mut r).unwrap();
     let status = r.split_whitespace().nth(1).unwrap().parse().unwrap();
     (status, r.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+}
+
+/// One GET on a fresh connection: status and body.
+pub fn http_get(addr: &str, path: &str) -> (u16, String) {
+    http_get_with(addr, path, "")
+}
+
+/// [`http_get`] with more header lines, each ending in `\r\n`.
+pub fn http_get_with(addr: &str, path: &str, headers: &str) -> (u16, String) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\n\r\n").unwrap();
+    let mut r = String::new();
+    s.read_to_string(&mut r).unwrap();
+    let status = r.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, r.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+}
+
+/// One request as a client that wants to keep its connection sends it.
+pub fn request(method: &str, path: &str, body: &str) -> String {
+    format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+/// Sends `request` on a fresh connection and reads until the server closes it: status line, headers
+/// and body as they came.
+pub fn exchange(addr: &str, request: &str) -> std::io::Result<String> {
+    let mut s = std::net::TcpStream::connect(addr)?;
+    s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    s.write_all(request.as_bytes())?;
+    let mut raw = String::new();
+    s.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+/// The status of a raw response.
+pub fn status(raw: &str) -> u16 {
+    raw.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("not a response: {raw:?}"))
+}
+
+/// Whether the server said that the connection ends with this response.
+pub fn says_close(raw: &str) -> bool {
+    raw.split("\r\n\r\n").next().unwrap().lines().any(|l| l.eq_ignore_ascii_case("connection: close"))
+}
+
+/// A chat request with an answer of `tokens` tokens: the tiny model, which says whatever comes to its
+/// mind, is left one letter to say, so nothing ends the answer before.
+pub fn long_answer(tokens: u32, stream: bool) -> String {
+    let letter = fixture::N_SPECIAL + b'a' as usize;
+    format!(
+        "{{\"model\":\"nemochonk-nano\",\"stream\":{stream},\"max_tokens\":{tokens},\"temperature\":0,\"logit_bias\":{{\"{letter}\":100}},\
+         \"messages\":[{{\"role\":\"user\",\"content\":\"hello\"}}]}}"
+    )
 }
 
 /// The value of one series of a Prometheus exposition, named with its labels.
@@ -87,7 +177,7 @@ pub fn metric(text: &str, series: &str) -> Option<f64> {
     text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.trim().parse().ok())
 }
 
-/// A running `sparkplug serve` on the tiny fixture; killed when dropped.
+/// A running `sparkplug serve`; killed when dropped.
 pub struct Server {
     pub child: Child,
     pub addr: String,
@@ -101,15 +191,14 @@ impl Server {
     /// plus `extra`; returns once it listens. `Err` carries the exit code and stderr of a start
     /// that failed.
     pub fn try_start_on(artifact: &Path, extra: &[&str]) -> Result<Server, (Option<i32>, String)> {
-        let mut child = bin()
-            .args(["serve", s(artifact), "--port", "0", "--max-context", "1024", "--checkpoint-budget", "64MiB"])
-            .args(extra)
-            .env("SPARKPLUG_LOG_LEVEL", "info")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut c = bin();
+        c.args(["serve", s(artifact), "--port", "0", "--max-context", "1024", "--checkpoint-budget", "64MiB"]).args(extra).env("SPARKPLUG_LOG_LEVEL", "info");
+        Server::try_start(c)
+    }
+
+    /// Runs a `serve` command line as it is; returns as [`Server::try_start_on`] does.
+    pub fn try_start(mut command: Command) -> Result<Server, (Option<i32>, String)> {
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
         let err = child.stderr.take().unwrap();
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
