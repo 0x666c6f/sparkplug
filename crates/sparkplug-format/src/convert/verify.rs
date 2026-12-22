@@ -438,10 +438,9 @@ fn sample_check(
                     checked += 1;
                 }
             }
-            (Src::Qwen4(stored), Some(ck)) if t.format() == Some(TensorFormat::RawBf16) => {
-                let values = t.bytes as usize / 2;
-                let w = stored.arrange(&stored.read(&qwen4::Weights::of(&dims, ck)?, values)?, 0..values, 1);
-                if r.at(t.offset, t.bytes)? != raw::rounded_bf16(w.into_iter().map(f64::from)).0 {
+            (Src::Qwen4(stored), Some(ck)) if t.format() != Some(TensorFormat::Int4G32T16) => {
+                let format = t.format().ok_or_else(|| FormatError::Unsupported(format!("{}: format {}", t.name, t.format)))?;
+                if r.at(t.offset, t.bytes)? != stored.raw(&qwen4::Weights::of(&dims, ck)?, format, t.dims())?.0 {
                     return Err(mismatch(t, "its values".into()));
                 }
                 checked = 1;

@@ -131,12 +131,13 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
 }
 
 /// The recipe a checkpoint converts with when none is named: `int4` for a dense model (it has no
-/// routed experts), `int4-fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid.
+/// routed experts), `fp8` for Qwen4 MoE, which is the release as it is, `w25-int4-mxfp8` for the
+/// hybrid.
 pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
     let (_, dims) = read_params(&Checkpoint::open(checkpoint)?)?;
     Ok(match (&dims.dense, &dims.qwen4) {
         (Some(_), _) => RecipeId::INT4,
-        (_, Some(_)) => RecipeId::INT4_FP8,
+        (_, Some(_)) => RecipeId::FP8,
         _ => RecipeId::W25_INT4_MXFP8,
     })
 }
@@ -181,7 +182,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.is_hybrid() => {
             return Err(FormatError::Inventory("recipe w25-int4-mxfp8 needs --w25 FILE".into()));
         }
-        (_, r) if ![RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4, RecipeId::INT4, RecipeId::INT4_FP8].contains(&r) => {
+        (_, r) if ![RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4, RecipeId::INT4, RecipeId::INT4_FP8, RecipeId::FP8].contains(&r) => {
             return Err(FormatError::Unsupported(format!("recipe id {}", r.0)));
         }
         _ => None,

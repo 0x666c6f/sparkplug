@@ -268,8 +268,8 @@ pub enum Src {
     Mxfp4(String),
     /// `<prefix>.{e}.{gate,up,down}_proj.{weight,weight_scale_inv}`: FP8 codes and scales, verbatim.
     Fp8(String),
-    /// Parameters of a Qwen4 MoE model, in the order the artifact has them in: BF16, or quantized to
-    /// INT4-g32.
+    /// Parameters of a Qwen4 MoE model, in the order the artifact has them in: BF16, FP32, or
+    /// quantized to INT4-g32.
     Qwen4(qwen4::Stored),
     Q2Codes,
     Q2Params,
@@ -386,9 +386,15 @@ impl Builder<'_> {
     }
 
     pub fn bf16(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) {
-        let elems: u64 = shape.iter().product();
-        let mut p = Self::base(name, role, layer, TensorFormat::RawBf16, shape, sec, elems * 2, src);
-        p.stride = shape.last().copied().unwrap_or(1) * 2;
+        self.floats(name, role, layer, sec, TensorFormat::RawBf16, shape, src);
+    }
+
+    /// Values in `RAW_BF16` or `RAW_F32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn floats(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, format: TensorFormat, shape: &[u64], src: Src) {
+        let width = if format == TensorFormat::RawF32 { 4 } else { 2 };
+        let mut p = Self::base(name, role, layer, format, shape, sec, shape.iter().product::<u64>() * width, src);
+        p.stride = shape.last().copied().unwrap_or(1) * width;
         self.push(p);
     }
 

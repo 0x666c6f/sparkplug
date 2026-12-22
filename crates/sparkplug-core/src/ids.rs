@@ -73,6 +73,9 @@ impl RecipeId {
     /// Qwen4 MoE: linears `INT4G32_T16`, embeddings and norms BF16, and the routed experts and the
     /// n-gram table in the FP8 codes they were released with (ADR-014 §4).
     pub const INT4_FP8: RecipeId = RecipeId(4);
+    /// Qwen4 MoE as released: the routed experts and the n-gram table in their FP8 codes, everything
+    /// else in the release's BF16. Nothing is quantized by the converter (ADR-014 §4).
+    pub const FP8: RecipeId = RecipeId(5);
 
     pub fn name(self) -> &'static str {
         match self {
@@ -80,6 +83,7 @@ impl RecipeId {
             RecipeId::MXFP4 => "mxfp4",
             RecipeId::INT4 => "int4",
             RecipeId::INT4_FP8 => "int4-fp8",
+            RecipeId::FP8 => "fp8",
             _ => "unknown",
         }
     }
@@ -90,6 +94,7 @@ impl RecipeId {
             "mxfp4" => Some(RecipeId::MXFP4),
             "int4" => Some(RecipeId::INT4),
             "int4-fp8" => Some(RecipeId::INT4_FP8),
+            "fp8" => Some(RecipeId::FP8),
             _ => None,
         }
     }

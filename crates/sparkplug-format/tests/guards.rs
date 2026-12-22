@@ -19,7 +19,7 @@ use sparkplug_format::tables::SectionKind;
 use sparkplug_format::{convert, verify, ConvertOptions, FormatError, TokTab, VerifyReport, VerifySources};
 
 /// The converted fixtures, by name: both recipes of the hybrid, the dense model, Muse-Glimmer's and
-/// Qwen4 MoE's.
+/// both of Qwen4 MoE's.
 fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
     let read = |p: &PathBuf| std::fs::read(p).unwrap();
     let sub = |name: &str| {
@@ -32,7 +32,8 @@ fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
         ("mxfp4", read(&fixture::build_artifact(&sub("mxfp4"), 7, RecipeId::MXFP4).unwrap().1.output)),
         ("dense", read(&dense::build_artifact(&sub("dense"), 7, dense::Variant::HF).unwrap().1.output)),
         ("muse", read(&muse::build_artifact(&sub("muse"), 7, muse::Variant::default()).unwrap().1.output)),
-        ("qwen4", read(&qwen4::build_artifact(&sub("qwen4"), 7).unwrap().1.output)),
+        ("qwen4", read(&qwen4::build_artifact(&sub("qwen4"), 7, RecipeId::FP8).unwrap().1.output)),
+        ("qwen4 in INT4", read(&qwen4::build_artifact(&sub("qwen4-int4"), 7, RecipeId::INT4_FP8).unwrap().1.output)),
     ]
 }
 
@@ -65,7 +66,7 @@ fn verify_names_the_tensor_an_artifact_lacks() {
             assert!(m.contains(&format!("{name} is missing")), "{which} without {name}: {m}");
         }
         // All of the last block: the parameters say how many blocks there are.
-        let last = if ["muse", "qwen4"].contains(&which) { "blk.4." } else { "blk.1." };
+        let last = if which == "muse" || which.starts_with("qwen4") { "blk.4." } else { "blk.1." };
         let last: Vec<String> = parts.names().into_iter().filter(|n| n.starts_with(last)).collect();
         let m = refusal(dir.path(), &parts.without(&last.iter().map(String::as_str).collect::<Vec<_>>()));
         assert!(m.contains("is missing") && m.contains("more"), "{which}: {m}");
@@ -294,14 +295,16 @@ fn a_muse_weight_that_is_not_finite_is_refused_by_name() {
     refuses_non_finite_weights("muse", dir.path(), path, RecipeId::INT4, &|_| true);
 }
 
-/// FP8 codes and their scales go into the artifact as they are. Of the experts, all alike, two: the
-/// first of a block and the last of the draft layer.
+/// FP8 codes and their scales go into the artifact as they are, and in the recipe `fp8` every other
+/// weight does. Of the experts, all alike, two: the first of a block and the last of the draft layer.
 #[test]
 fn a_qwen4_weight_that_is_not_finite_is_refused_by_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = qwen4::write_checkpoint(dir.path(), 7, Form::Fp8).unwrap();
-    let of = |name: &str| !name.contains(".experts.") || name.contains("layers.3.mlp.experts.0.") || name.contains("mtp.layers.0.mlp.experts.7.");
-    refuses_non_finite_weights("qwen4", dir.path(), path, RecipeId::INT4_FP8, &of);
+    for recipe in [RecipeId::FP8, RecipeId::INT4_FP8] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = qwen4::write_checkpoint(dir.path(), 7, Form::Fp8).unwrap();
+        let of = |name: &str| !name.contains(".experts.") || name.contains("layers.3.mlp.experts.0.") || name.contains("mtp.layers.0.mlp.experts.7.");
+        refuses_non_finite_weights(&format!("qwen4 in {}", recipe.name()), dir.path(), path, recipe, &of);
+    }
 }
 
 /// The message says which element, as an index into the tensor's own shape.
@@ -365,8 +368,9 @@ fn verify_finds_a_raw_value_that_is_not_finite() {
         let m = refusal(dir.path(), &p);
         assert!(m.contains(&format!("{name}{place}")), "{m}");
     }
-    // The FP8 formats: a code has no infinity and one NaN, a scale has both.
-    let good = Parts::of(&std::fs::read(qwen4::build_artifact(dir.path(), 7).unwrap().1.output).unwrap()).unwrap();
+    // The FP8 formats: a code has no infinity and one NaN, a scale has both. And what a stock artifact
+    // has beside them: matrices in BF16, factors of norms in FP32.
+    let good = Parts::of(&std::fs::read(qwen4::build_artifact(dir.path(), 7, RecipeId::FP8).unwrap().1.output).unwrap()).unwrap();
     let (planes, _) = ExpertGeom { n_mid: qwen4::HIDDEN, k_lat: qwen4::D }.fp8_sub_offsets();
     let stride = good.clone().tensor("blk.2.moe.experts").0.stride_bytes as usize;
     for (name, at, bytes, place) in [
@@ -374,6 +378,9 @@ fn verify_finds_a_raw_value_that_is_not_finite() {
         ("blk.2.moe.experts", 5 * stride + 150 * qwen4::D + 9, vec![0xFF], "[5].W1[150, 9] is NaN"),
         ("blk.2.moe.experts", 7 * stride + planes[1] as usize + 12, f32::INFINITY.to_le_bytes().to_vec(), "[7].S1[3] is inf"),
         ("mtp.moe.experts", planes[2] as usize, vec![0x7F], "[0].W2[0, 0] is NaN"),
+        ("blk.3.gdp.wqkv_gate", 2 * (2 * qwen4::D + 7), 0xFF80u16.to_le_bytes().to_vec(), "[2, 7] is -inf"),
+        ("head.lm", 2 * (3 * qwen4::D), 0x7FC0u16.to_le_bytes().to_vec(), "[3, 0] is NaN"),
+        ("blk.4.ffn_norm", 4 * 700, f32::NAN.to_le_bytes().to_vec(), "[700] is NaN"),
     ] {
         let mut p = good.clone();
         p.tensor(name).1[at..at + bytes.len()].copy_from_slice(&bytes);

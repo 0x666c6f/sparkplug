@@ -107,7 +107,7 @@ embeddings, then the sparsely read routed experts. The n-gram table comes last: 
 | 24 | 8 | u64 | `file_bytes` | total file size |
 | 32 | 8 | u64 | `flags` | bit 0 `HAS_MTP`, bit 1 `HAS_Q2_SCREEN`, bit 2 `HAS_TOKTAB`, bit 3 `REPRODUCIBLE`, bit 4 `HAS_VISION` (reserved, 0 in v1); others 0 |
 | 40 | 4 | u32 | `arch_id` | 1 = `nemochonk_nano`; 2 = `dense_gqa` (§4.4); 3 = `qwen4_moe` (§4.6); 0x8000_0001 = `tiny_fixture`, 0x8000_0002 = `tiny_dense`, 0x8000_0003 = `tiny_qwen4` (tests) |
-| 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4`; 3 = `int4` (dense GQA, §4.4); 4 = `int4-fp8` (Qwen4 MoE, §4.6) |
+| 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4`; 3 = `int4` (dense GQA, §4.4); 4 = `int4-fp8`, 5 = `fp8` (Qwen4 MoE, §4.6) |
 | 48 | 8 | u64 | `section_table_offset` | 4,096 |
 | 56 | 4 | u32 | `section_count` | |
 | 60 | 4 | u32 | `section_entry_bytes` | 64 |
@@ -437,7 +437,7 @@ are left out. A decoded token reads 15,328,042,496 bytes of it.
 **The tokenizer** is the checkpoint's `tokenizer.json` (§5.2), and only that file: a `tekken.json` next to it is not
 looked at.
 
-### 4.6 Qwen4 MoE artifacts (`qwen4_moe`, recipe `int4-fp8`)
+### 4.6 Qwen4 MoE artifacts (`qwen4_moe`, recipes `fp8` and `int4-fp8`)
 
 Qwen4-35B-A3B (`model_type` `qwen4_moe`) has 40 blocks of a recurrent mixer (Gated DeltaNet) or a sparse attention
 and an MoE of full-width SwiGLU experts, a residual of four streams that every sublayer mixes for itself, an
@@ -447,45 +447,58 @@ owed): `sparkplug run` and `serve` refuse the architecture. What runs from the a
 `sparkplug_models::qwen4`.
 
 **The source is the FP8 release** (`Qwen/Qwen4-35B-A3B-FP8`). Its experts and its n-gram table are E4M3 codes and
-go in as they are; everything else is BF16 there, and becomes INT4 where it is a large matrix. The BF16 release is
-checked whole and then refused by name: its experts would have to be quantized here, which would make another model.
+go in as they are. Everything else is BF16 there, and two recipes differ in what becomes of it:
+
+| | `fp8` | `int4-fp8` |
+|---|---|---|
+| a *linear* of the table below | `RAW_BF16`, the checkpoint's | `INT4G32_T16`, quantized here |
+| a *factor* `1 + w` of a norm | `RAW_F32`, in which the model computes it | `RAW_BF16`, rounded |
+| the matrices of a mix | as wide and as high as the checkpoint's | filled up to whole tiles (rule 1) |
+| a Q2 screen of the head | none: it is made of INT4 codes | §6.7 |
+| tensors, and their bytes | 660, 59,299,816,192 `[TEST]` | 662, 56,133,456,128 `[TEST]` |
+| of which are not FP8 codes | 5,758,804,736 `[TEST]` | 2,592,444,672 `[TEST]` |
+
+`fp8` is what `--recipe auto` takes. It is the release: nothing is quantized, every tensor has the flag of a lossless
+copy, and transformers' logits are the reference for what runs it. `int4-fp8` has to be asked for by name, since a
+linear in INT4 is another one than Qwen released. The BF16 release is checked whole and then refused by name: its
+experts would have to be quantized here, which would make another model.
 
 Shapes are the released model's. Sources are under `model.language_model.layers.{l}.`, or, where marked †, under
 `model.language_model.` itself; ‖ stacks rows.
 
 | Value | Role | Per | Logical shape | Format | Source |
 |---:|---|---|---|---|---|
-| 0x0010, 0x0012 | `RESID_MIXER_NORM`, `RESID_FFN_NORM` | block | [8192] | `RAW_BF16` | `{attn, mlp}_hyper_connection.hc_norm.weight`, as `1 + w` |
-| 0x00A0, 0x00A2 | `RESID_MIXER_MIX_IN`, `RESID_FFN_MIX_IN` | block | [272, 8192] | `INT4G32_T16` | `….input_mix_weight_down.weight` [256] ‖ `….block_inject_weight.weight` [4] ‖ zeros (rule 1) |
-| 0x00A1, 0x00A3 | `RESID_MIXER_MIX_OUT`, `RESID_FFN_MIX_OUT` | block | [8192, 256] | `INT4G32_T16` | `….input_mix_weight_up.weight`, by element (rule 2) |
-| 0x0020 | `GDP_WQKV_GATE` | recurrent | [12288, 2048] | `INT4G32_T16` | `linear_attn.in_proj_qkv.weight` ‖ `linear_attn.in_proj_z.weight` |
+| 0x0010, 0x0012 | `RESID_MIXER_NORM`, `RESID_FFN_NORM` | block | [8192] | factor | `{attn, mlp}_hyper_connection.hc_norm.weight`, as `1 + w` |
+| 0x00A0, 0x00A2 | `RESID_MIXER_MIX_IN`, `RESID_FFN_MIX_IN` | block | [260, 8192] | linear | `….input_mix_weight_down.weight` [256] ‖ `….block_inject_weight.weight` [4]; [272, 8192] in INT4 (rule 1) |
+| 0x00A1, 0x00A3 | `RESID_MIXER_MIX_OUT`, `RESID_FFN_MIX_OUT` | block | [8192, 256] | linear | `….input_mix_weight_up.weight`, by element (rule 2) |
+| 0x0020 | `GDP_WQKV_GATE` | recurrent | [12288, 2048] | linear | `linear_attn.in_proj_qkv.weight` ‖ `linear_attn.in_proj_z.weight` |
 | 0x0021 | `GDP_DECAY_BETA` | recurrent | [64, 2048] | `RAW_BF16` | `linear_attn.in_proj_a.weight` ‖ `linear_attn.in_proj_b.weight` |
 | 0x0022 | `GDP_CONV` | recurrent | [8192, 4] | `RAW_BF16` | `linear_attn.conv1d.weight`: q, k, v |
 | 0x0023 | `GDP_DECAY_PARAMS` | recurrent | [2, 32] | `RAW_BF16` | `linear_attn.A_log` ‖ `linear_attn.dt_bias` |
 | 0x0024 | `GDP_ONORM` | recurrent | [128] | `RAW_BF16` | `linear_attn.norm.weight`, as it is: one weight for all heads |
-| 0x0025 | `GDP_OPROJ` | recurrent | [2048, 4096] | `INT4G32_T16` | `linear_attn.out_proj.weight` |
-| 0x0080 | `ATTN_QKV` | attention | [9216, 2048] | `INT4G32_T16` | `self_attn.{q, k, v}_proj.weight`, rows rearranged: 16 q heads, 2 k heads, 2 v heads, 16 gates (rule 3) |
-| 0x0081 | `ATTN_OPROJ` | attention | [2048, 4096] | `INT4G32_T16` | `self_attn.o_proj.weight` |
-| 0x00A6 | `ATTN_QK_NORM` | attention | [2, 256] | `RAW_BF16` | `self_attn.q_norm.weight` ‖ `self_attn.k_norm.weight`, as `1 + w` (rule 3) |
-| 0x00A7 | `ATTN_IDX_QK` | attention | [640, 2048] | `INT4G32_T16` | `self_attn.indexer.index_qk_proj.weight`: 4 q heads, the key (rule 3) |
-| 0x00A8 | `ATTN_IDX_NORM` | attention | [2, 128] | `RAW_BF16` | `self_attn.indexer.{q, k}_layernorm.weight`, as `1 + w` (rule 3) |
+| 0x0025 | `GDP_OPROJ` | recurrent | [2048, 4096] | linear | `linear_attn.out_proj.weight` |
+| 0x0080 | `ATTN_QKV` | attention | [9216, 2048] | linear | `self_attn.{q, k, v}_proj.weight`, rows rearranged: 16 q heads, 2 k heads, 2 v heads, 16 gates (rule 3) |
+| 0x0081 | `ATTN_OPROJ` | attention | [2048, 4096] | linear | `self_attn.o_proj.weight` |
+| 0x00A6 | `ATTN_QK_NORM` | attention | [2, 256] | factor | `self_attn.q_norm.weight` ‖ `self_attn.k_norm.weight`, as `1 + w` (rule 3) |
+| 0x00A7 | `ATTN_IDX_QK` | attention | [640, 2048] | linear | `self_attn.indexer.index_qk_proj.weight`: 4 q heads, the key (rule 3) |
+| 0x00A8 | `ATTN_IDX_NORM` | attention | [2, 128] | factor | `self_attn.indexer.{q, k}_layernorm.weight`, as `1 + w` (rule 3) |
 | 0x0050 | `MOE_GATE` | block | [257, 2048] | `RAW_BF16` | `mlp.gate.weight` ‖ `mlp.shared_expert_gate.weight` |
-| 0x0055 | `MOE_SHARED_W1` | block | [1024, 2048] | `INT4G32_T16` | `mlp.shared_expert.gate_proj.weight` ‖ `mlp.shared_expert.up_proj.weight` |
-| 0x0056 | `MOE_SHARED_W2` | block | [2048, 512] | `INT4G32_T16` | `mlp.shared_expert.down_proj.weight` |
+| 0x0055 | `MOE_SHARED_W1` | block | [1024, 2048] | linear | `mlp.shared_expert.gate_proj.weight` ‖ `mlp.shared_expert.up_proj.weight` |
+| 0x0056 | `MOE_SHARED_W2` | block | [2048, 512] | linear | `mlp.shared_expert.down_proj.weight` |
 | 0x0057 | `MOE_EXPERTS` | block | [256, 512, 2048] | `FP8B128` | `mlp.experts.{e}.{gate, up, down}_proj.{weight, weight_scale_inv}` (§6.9) |
-| 0x00A9 | `NGRAM_PROJ` | n-gram layer | [10240, 2048] | `INT4G32_T16` | `ple.key_proj.weight` (a key per stream) ‖ `ple.value_proj.weight` |
-| 0x00AA | `NGRAM_NORMS` | n-gram layer | [3, 8192] | `RAW_BF16` | `ple.norm_key.weight` ‖ `ple.norm_query.weight` ‖ `ple.norm_conv.weight`, as `1 + w` |
+| 0x00A9 | `NGRAM_PROJ` | n-gram layer | [10240, 2048] | linear | `ple.key_proj.weight` (a key per stream) ‖ `ple.value_proj.weight` |
+| 0x00AA | `NGRAM_NORMS` | n-gram layer | [3, 8192] | factor | `ple.norm_key.weight` ‖ `ple.norm_query.weight` ‖ `ple.norm_conv.weight`, as `1 + w` |
 | 0x00AB | `NGRAM_CONV` | n-gram layer | [8192, 4] | `RAW_BF16` | `ple.conv1d.weight` |
 | 0x00AC | `NGRAM_TABLE` | n-gram layer | [160003584, 128] | `RAW_E4M3` | `ple.ple_embedding.ngram_embedding.shard_{i}.weight`, all parts stacked; `….weight_scale` in `aux` |
-| 0x0002 | `FINAL_NORM` | model, draft | [8192] | `RAW_BF16` | `hyper_connection_mixer.hc_norm.weight` †, as `1 + w` |
-| 0x00A4 | `FINAL_MIX_IN` | model, draft | [256, 8192] | `INT4G32_T16` | `hyper_connection_mixer.input_mix_weight_down.weight` † |
-| 0x00A5 | `FINAL_MIX_OUT` | model, draft | [8192, 256] | `INT4G32_T16` | `hyper_connection_mixer.input_mix_weight_up.weight` †, by element (rule 2) |
+| 0x0002 | `FINAL_NORM` | model, draft | [8192] | factor | `hyper_connection_mixer.hc_norm.weight` †, as `1 + w` |
+| 0x00A4 | `FINAL_MIX_IN` | model, draft | [256, 8192] | linear | `hyper_connection_mixer.input_mix_weight_down.weight` † |
+| 0x00A5 | `FINAL_MIX_OUT` | model, draft | [8192, 256] | linear | `hyper_connection_mixer.input_mix_weight_up.weight` †, by element (rule 2) |
 | 0x0082 | `ROPE_INV_FREQ` | model | [128] | `RAW_F32` | derived from the parameters: 32 frequencies, then zeros (rule 3) |
-| 0x0060 | `HEAD_INT4` | model | [248320, 2048] | `INT4G32_T16` | `lm_head.weight`, under no prefix |
-| 0x0061, 0x0062 | `HEAD_Q2_*` | model | as §4.1 | `Q2G64_*` | derived from the head (§6.7) |
+| 0x0060 | `HEAD_INT4` | model | [248320, 2048] | linear | `lm_head.weight`, under no prefix |
+| 0x0061, 0x0062 | `HEAD_Q2_*` | model | as §4.1 | `Q2G64_*` | derived from the head's INT4 (§6.7); not in `fp8` |
 | 0x0001 | `EMBED_TOK` | model | [248320, 2048] | `RAW_BF16` | `embed_tokens.weight` † |
-| 0x00AD | `DRAFT_PROJ` | draft | [4096, 2048] | `INT4G32_T16` | `mtp.fc_embedding.weight` ‖ `mtp.fc_hidden.weight` |
-| 0x00AE | `DRAFT_NORMS` | draft | [10240] | `RAW_BF16` | `mtp.pre_fc_norm_embedding.weight` ‖ `mtp.pre_fc_norm_hidden.weight`, as `1 + w` |
+| 0x00AD | `DRAFT_PROJ` | draft | [4096, 2048] | linear | `mtp.fc_embedding.weight` ‖ `mtp.fc_hidden.weight` |
+| 0x00AE | `DRAFT_NORMS` | draft | [10240] | factor | `mtp.pre_fc_norm_embedding.weight` ‖ `mtp.pre_fc_norm_hidden.weight`, as `1 + w` |
 
 **The draft layer** has the number after the last block's (40) and the roles of an attention block, from
 `mtp.layers.0.…`, and a last mix of its own, from `mtp.hyper_connection_mixer.…`. It uses the model's embeddings and
@@ -494,10 +507,11 @@ head.
 **Four rules arrange what the checkpoint has otherwise.** They let kernels that exist read this model
 ([ADR-014](ADR-014-MUSE-QWEN4.md) §5.3), and change no value:
 
-1. *A mix fills whole tiles.* With `R` the residual's rank and `R'` the next multiple of 32, a `MIX_IN` has the
+1. *A mix in INT4 fills whole tiles.* With `R` the residual's rank and `R'` the next multiple of 32, a `MIX_IN` has the
    checkpoint's `R` rows, zeros up to row `R'`, a row per stream for its gain, and zeros up to a multiple of 16
    rows. So the gains begin a tile. The columns from `R` to `R'` of a `MIX_OUT` are zeros. The released rank is 256,
-   a multiple of 32 already; the test fixture's is not. A last mix has no gains.
+   a multiple of 32 already; the test fixture's is not. A last mix has no gains. In `fp8` there are no zeros: a
+   `MIX_IN` is `R` rows and then the gains, a `MIX_OUT` has `R` columns.
 2. *A mix weighs an element's streams side by side.* With `b` streams, row `b·i + s` of a `MIX_OUT` is element `i` of
    stream `s`. The checkpoint has one stream after another.
 3. *A head that turns in part turns as a whole one.* Of an attention head's 256 elements and of an index head's 128,
@@ -506,8 +520,8 @@ head.
    of the elements that do not turn, then `r/2 … r − 1`, then the other half. The elements of the q and k norms are
    in the same order; rows of v and of the gate are not permuted. `ROPE_INV_FREQ` has `θ^(−2i/r)` for `i < r/2` and
    zeros after them, for the wider of the two heads; the index reads the first 64.
-4. *A norm's weight is the factor it multiplies by*, `1 + w` rounded to BF16, as in §4.5. The norm of the recurrent
-   mixer's output is the one that the checkpoint has as a factor already.
+4. *A norm's weight is the factor it multiplies by*, `1 + w`, as in §4.5: in FP32, or rounded to BF16. The norm of the
+   recurrent mixer's output is the one that the checkpoint has as a factor already, and it stays BF16.
 
 Tensor names, in file order: per block `blk.<l>.mixer_{norm, mix_in, mix_out}`, then
 `blk.<l>.gdp.{wqkv_gate, decay_beta, conv1d, decay, o_norm, o_proj}` or
@@ -524,9 +538,9 @@ the checkpoint also stores, that are not the ones its parameters give, as every 
 n-gram; a tensor that the converter does not read, but for the vision tower's (`model.visual.…`), which is left out by
 name and counted.
 
-The released model, planned from its published shapes: 662 tensors of 56,133,456,128 bytes, of which the trunk's experts
-are 32,254,197,760, the n-gram table 20,480,458,752, the draft layer's experts 806,354,944, and everything else
-2,592,444,672 `[TEST]`. Nobody has converted its weights here.
+The sizes above are planned from the released model's published shapes. Of either recipe's bytes the trunk's experts are
+32,254,197,760, the n-gram table 20,480,458,752 and the draft layer's experts 806,354,944 `[TEST]`. Nobody has converted
+the released weights here.
 
 ---
 
@@ -672,6 +686,8 @@ UTF-8 JSON, at most 512 KiB, with at least:
 }
 ```
 
+`quantization` is empty for the recipe `fp8`, which quantizes nothing.
+
 Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 
 ---
@@ -680,8 +696,8 @@ Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 
 | `format` | Name | bpw | Used for |
 |---:|---|---:|---|
-| 1 | `RAW_BF16` | 16 | norms, gates, convs, embeddings |
-| 2 | `RAW_F32` | 32 | `router_biases` |
+| 1 | `RAW_BF16` | 16 | norms, gates, convs, embeddings; every matrix of Qwen4 MoE's recipe `fp8` |
+| 2 | `RAW_F32` | 32 | `router_biases`; the norms of Qwen4 MoE's recipe `fp8` |
 | 3 | `RAW_U32` | — | shortlist ids |
 | 4 | `RAW_E4M3` | 8 | the n-gram table of Qwen4 MoE |
 | 16 | `INT4G32_T16` | 4.625 | GDP, MLP, shared experts, LM head, draft head, eagle |
@@ -1004,7 +1020,7 @@ measured **effective bandwidth** on a 256 MiB streaming probe is below 90% of ti
 (the probe costs two reads of 256 MiB). The chosen tier and both measurements are logged and exported as
 `sparkplug_weights_bytes{residency=…}`.
 
-**`NGRAM` is in no tier.** The n-gram table is 20.5 of a Qwen4 artifact's 56 GB, and a token reads 2 KiB of it. In
+**`NGRAM` is in no tier.** The n-gram table is 20.5 of a Qwen4 artifact's 59 GB, and a token reads 2 KiB of it. In
 every tier it stays in the file mapping, is neither populated, copied, locked nor registered, and is in the page cache
 as far as there is room and use for it. `--verify-payload` reads it like any other section.
 
@@ -1101,7 +1117,7 @@ changes in this section:
 | Checkpoint directory | `--from-safetensors DIR` | always | `params.json`, `tekken.json`, `consolidated-*.safetensors` — or, for a dense GQA model in Hugging Face's layout (§4.4), `config.json`, `tekken.json`, `model-*.safetensors` (consolidated shards win when a directory holds both); Muse-Glimmer (§4.5) has a `tokenizer.json` instead of the `tekken.json`, and Qwen4 MoE's FP8 release (§4.6) a `tokenizer-compat/tokenizer.json`. Only headers are parsed up front; tensors are read by `pread`, one at a time. |
 | W25 expert file | `--w25 FILE` | recipe `w25-int4-mxfp8` | A CHW25V01 file. The converter imports it; it does **not** run Hessian calibration or LDLQ. |
 | Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it the artifact has no draft head and the engine refuses `K > 0`. |
-| Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `int4-fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid), `w25-int4-mxfp8`, `mxfp4`, `int4` (dense GQA only, §4.4) or `int4-fp8` (Qwen4 MoE only, §4.6). |
+| Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid), `w25-int4-mxfp8`, `mxfp4`, `int4` (dense GQA only, §4.4), or `fp8` or `int4-fp8` (Qwen4 MoE only, §4.6). |
 
 "Convert from MXFP4" means recipe `mxfp4`: the checkpoint's packed experts are copied unchanged.
 
@@ -1327,10 +1343,10 @@ the checkpoint, which `cargo run -p sparkplug-format --example fixture_checkpoin
 2·10⁻⁵ of its logits (which span ±20). With the oracle's vectors rounded to BF16 where the program stores them, the
 engine agrees with it in every rounding (`crates/sparkplug-models/tests/muse.rs`).
 
-The tiny Qwen4 fixture (`sparkplug_format::fixture::qwen4`, arch id `0x8000_0003`, recipe `int4-fp8`) is a checkpoint
-of five blocks and a draft layer with the released names, in both released forms, which hold the same weights bit for
-bit; the FP8 one converts. Its residual has rank 16, which is stored as 32, and its experts are not a whole number of
-FP8 blocks wide or high. transformers' logits on it, the groups its sparse attention picks and the rows its n-gram
-hash names are in `crates/sparkplug-models/tests/data/qwen4_moe_ref.json`. The artifact gives the reference model
-every parameter as the checkpoint has it, rounded to the parameter's format and otherwise bit for bit
-(`crates/sparkplug-models/tests/qwen4.rs`).
+The tiny Qwen4 fixture (`sparkplug_format::fixture::qwen4`, arch id `0x8000_0003`, either recipe) is a checkpoint of
+five blocks and a draft layer with the released names, in both released forms, which hold the same weights bit for bit;
+the FP8 one converts. Its residual has rank 16, which INT4 stores as 32, and its experts are not a whole number of FP8
+blocks wide or high. transformers' logits on it, the groups its sparse attention picks and the rows its n-gram hash
+names are in `crates/sparkplug-models/tests/data/qwen4_moe_ref.json`. An `fp8` artifact gives the reference model every
+parameter as the checkpoint has it, bit for bit, and with it transformers' logits; an `int4-fp8` one gives it each
+parameter rounded to its format (`crates/sparkplug-models/tests/qwen4.rs`).

@@ -328,12 +328,12 @@ pub fn write_checkpoint(dir: &Path, seed: u64, form: Form) -> Result<PathBuf, Fo
     Ok(ck)
 }
 
-/// Generates the FP8 checkpoint of `seed` under `dir` and converts it (recipe `int4-fp8`,
+/// Generates the FP8 checkpoint of `seed` under `dir` and converts it (recipe `fp8`, or `int4-fp8`;
 /// reproducible, verified). Returns the checkpoint directory and the report.
-pub fn build_artifact(dir: &Path, seed: u64) -> Result<(PathBuf, ConvertReport), FormatError> {
+pub fn build_artifact(dir: &Path, seed: u64, recipe: RecipeId) -> Result<(PathBuf, ConvertReport), FormatError> {
     let ck = write_checkpoint(dir, seed, Form::Fp8)?;
-    let mut o = ConvertOptions::new(&ck, dir.join("tiny-qwen4.splug"));
-    (o.recipe, o.reproducible, o.force, o.threads) = (RecipeId::INT4_FP8, true, true, Some(2));
+    let mut o = ConvertOptions::new(&ck, dir.join(format!("tiny-qwen4-{}.splug", recipe.name())));
+    (o.recipe, o.reproducible, o.force, o.threads) = (recipe, true, true, Some(2));
     let report = convert(&o)?;
     Ok((ck, report))
 }

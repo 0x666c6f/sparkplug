@@ -1,14 +1,18 @@
-//! The tensors of a Qwen4 MoE artifact (recipe `int4-fp8`, WEIGHT_FORMAT.md §4.6): the linears as
-//! INT4, norms and small matrices as BF16, the routed experts and the n-gram table in the codes of
-//! the FP8 release.
+//! The tensors of a Qwen4 MoE artifact (WEIGHT_FORMAT.md §4.6), in one of two recipes. Both keep the
+//! routed experts and the n-gram table in the codes of the FP8 release.
 //!
-//! Three things are arranged otherwise than in the checkpoint, so that kernels which exist can read
-//! them (ADR-014 §5.3):
+//! - `fp8` is the release: every matrix in its BF16, and the norms' factors `1 + w` in FP32, in which
+//!   the model computes them. Nothing is quantized here.
+//! - `int4-fp8` quantizes the linears to INT4 here, and rounds the factors to BF16.
 //!
-//! - the two matrices of a gated residual fill whole tiles and groups ([`Rows::MixIn`]),
-//! - and the second has its rows by element instead of by stream ([`Rows::MixOut`]);
+//! Some rows are arranged otherwise than in the checkpoint, so that kernels which exist can read them
+//! (ADR-014 §5.3):
+//!
+//! - the second matrix of a gated residual has its rows by element instead of by stream
+//!   ([`Rows::MixOut`]);
 //! - the rows of the q and k heads, and the elements of their norms, are in the order in which a head
-//!   that turns in part turns as a whole one does ([`Rows::Turning`]).
+//!   that turns in part turns as a whole one does ([`Rows::Turning`]);
+//! - in INT4, both matrices of a gated residual fill whole tiles and groups ([`Rows::MixIn`]).
 use sparkplug_core::layouts::partial_rotation_order;
 use sparkplug_core::weights::{TensorFormat, TensorRole as R, LAYER_GLOBAL};
 use sparkplug_core::RecipeId;
@@ -18,6 +22,7 @@ use super::inventory::{DRAFT, LANGUAGE};
 use super::{ngram_scale, ngram_table, Weights};
 use crate::convert::inventory::{q2_screen, Builder, Dims, Planned, SecKey, Src};
 use crate::convert::safetensors::Checkpoint;
+use crate::formats::raw;
 use crate::FormatError;
 
 /// How a tensor of the artifact is made of the model's parameters ([`Weights::read`]).
@@ -25,7 +30,8 @@ use crate::FormatError;
 pub struct Stored {
     /// Their names. Their rows are stacked.
     pub parts: Vec<String>,
-    /// Values in a row of theirs. A row of the tensor may be longer: zeros follow.
+    /// Values in a row of theirs. A row of the tensor may be longer: zeros follow. With one value a
+    /// row, the elements are what is arranged, whatever the shape.
     pub width: usize,
     pub rows: Rows,
 }
@@ -35,8 +41,9 @@ pub struct Stored {
 pub enum Rows {
     /// The one with its number.
     Same,
-    /// What a gated residual reads the streams with. The `rank` rows of its first matrix, zeros up to
-    /// [`whole_rank`], then a row per stream for the gains, which so begin a tile, and zeros.
+    /// What a gated residual reads the streams with, in tiles. The `rank` rows of its first matrix,
+    /// zeros up to [`whole_rank`], then a row per stream for the gains, which so begin a tile, and
+    /// zeros.
     MixIn { rank: usize },
     /// Row `branches · i + s` is element `i` of stream `s`; the parameter has one stream after another.
     MixOut { branches: usize, dim: usize },
@@ -45,7 +52,7 @@ pub enum Rows {
     Turning { heads: usize, order: Vec<usize> },
 }
 
-/// The low rank of a gated residual as it is stored: whole groups of 32. The rest is zeros.
+/// The low rank of a gated residual as INT4 stores it: whole groups of 32. The rest is zeros.
 pub fn whole_rank(rank: u64) -> u64 {
     rank.next_multiple_of(32)
 }
@@ -83,6 +90,18 @@ impl Stored {
         Ok(w)
     }
 
+    /// The bytes of a tensor of floats, `shape`, and how far the worst of them is from its source.
+    pub(in crate::convert) fn raw(&self, weights: &Weights, format: TensorFormat, shape: &[u32]) -> Result<(Vec<u8>, f32), FormatError> {
+        let values: usize = shape.iter().map(|&n| n as usize).product();
+        let k = if self.width == 1 { 1 } else { shape[shape.len() - 1] as usize };
+        let w = self.arrange(&self.read(weights, values / k)?, 0..values / k, k);
+        match format {
+            TensorFormat::RawF32 => Ok((raw::f32_bytes(&w), 0.0)),
+            TensorFormat::RawBf16 => Ok(raw::rounded_bf16(w.into_iter().map(f64::from))),
+            other => Err(FormatError::Invalid(format!("{}: {} is no format of floats", self.parts.join(", "), other.name()))),
+        }
+    }
+
     /// The rows `rows` of the tensor, `k` values each, given its parameters.
     pub(in crate::convert) fn arrange(&self, w: &[f32], rows: impl IntoIterator<Item = usize>, k: usize) -> Vec<f32> {
         let mut out = vec![];
@@ -107,36 +126,63 @@ struct Place {
     sec: SecKey,
 }
 
+impl Place {
+    fn params(&self, names: &[&str]) -> Vec<String> {
+        names.iter().map(|p| format!("{}{p}", self.param)).collect()
+    }
+}
+
 struct List<'a> {
     b: Builder<'a>,
     dims: &'a Dims,
     c: &'a Config,
+    /// The linears become INT4 (`int4-fp8`); otherwise nothing is quantized (`fp8`).
+    int4: bool,
 }
 
 impl List<'_> {
-    /// An INT4 matrix `[n, k]` from the parameter `param`, whose rows are as long, but for those of the
-    /// second matrix of a mix: they have the model's rank, and the tensor's a whole one.
-    fn int4(&mut self, at: &Place, name: &str, role: R, [n, k]: [u64; 2], param: &str, rows: Rows) -> Result<(), FormatError> {
+    /// A matrix `[n, k]` from the parameters `params`, whose rows are as long, but for those of the
+    /// second matrix of a mix: they have the model's rank, and in INT4 the tensor's is a whole one.
+    fn matrix(&mut self, at: &Place, name: &str, role: R, [n, k]: [u64; 2], params: &[&str], rows: Rows) -> Result<(), FormatError> {
         let width = if let Rows::MixOut { .. } = rows { self.c.rank } else { k };
-        let src = Src::Qwen4(Stored { parts: vec![format!("{}{param}", at.param)], width: width as usize, rows });
-        self.b.int4(format!("{}{name}", at.name), role, at.layer, at.sec, n, k, src)
+        let src = Src::Qwen4(Stored { parts: at.params(params), width: width as usize, rows });
+        let name = format!("{}{name}", at.name);
+        if self.int4 {
+            return self.b.int4(name, role, at.layer, at.sec, n, k, src);
+        }
+        self.b.bf16(name, role, at.layer, at.sec, &[n, k], src);
+        Ok(())
     }
 
-    /// BF16 values from the parameters `params`, one after another.
-    fn bf16(&mut self, at: &Place, name: &str, role: R, shape: &[u64], params: &[&str], rows: Rows) {
-        let src = Src::Qwen4(Stored { parts: params.iter().map(|p| format!("{}{p}", at.param)).collect(), width: 1, rows });
+    /// Values that are BF16 in the checkpoint and stay so, from the parameters `params`, one after
+    /// another.
+    fn bf16(&mut self, at: &Place, name: &str, role: R, shape: &[u64], params: &[&str]) {
+        let src = Src::Qwen4(Stored { parts: at.params(params), width: 1, rows: Rows::Same });
         self.b.bf16(format!("{}{name}", at.name), role, at.layer, at.sec, shape, src);
+    }
+
+    /// The factors of norms, `1 + w`: in FP32, as the model computes them, or rounded to BF16.
+    fn norm(&mut self, at: &Place, name: &str, role: R, shape: &[u64], params: &[&str], rows: Rows) {
+        let src = Src::Qwen4(Stored { parts: at.params(params), width: 1, rows });
+        let format = if self.int4 { TensorFormat::RawBf16 } else { TensorFormat::RawF32 };
+        self.b.floats(format!("{}{name}", at.name), role, at.layer, at.sec, format, shape, src);
     }
 
     /// A gated residual: its norm, and the matrices that mix the streams.
     fn residual(&mut self, at: &Place, roles: [R; 3], gains: bool) -> Result<(), FormatError> {
         let c = self.c;
-        let (streams, rank) = (c.branches * c.dim, whole_rank(c.rank));
-        let rows = if gains { (rank + c.branches).next_multiple_of(16) } else { rank };
-        self.bf16(at, "norm", roles[0], &[streams], &["norm"], Rows::Same);
-        self.int4(at, "mix_in", roles[1], [rows, streams], "mix_in", Rows::MixIn { rank: c.rank as usize })?;
+        let streams = c.branches * c.dim;
+        let gain_rows = if gains { c.branches } else { 0 };
+        let (rows, rank, by_rank) = if self.int4 {
+            let rank = whole_rank(c.rank);
+            ((rank + gain_rows).next_multiple_of(16), rank, Rows::MixIn { rank: c.rank as usize })
+        } else {
+            (c.rank + gain_rows, c.rank, Rows::Same)
+        };
+        self.norm(at, "norm", roles[0], &[streams], &["norm"], Rows::Same);
+        self.matrix(at, "mix_in", roles[1], [rows, streams], &["mix_in"], by_rank)?;
         let by_element = Rows::MixOut { branches: c.branches as usize, dim: c.dim as usize };
-        self.int4(at, "mix_out", roles[2], [streams, rank], "mix_out", by_element)
+        self.matrix(at, "mix_out", roles[2], [streams, rank], &["mix_out"], by_element)
     }
 
     fn block(&mut self, at: &Place, mixer: Mixer) -> Result<(), FormatError> {
@@ -149,20 +195,21 @@ impl List<'_> {
         }
         self.residual(&within("ffn_", "ffn_residual."), [R::ResidFfnNorm, R::ResidFfnMixIn, R::ResidFfnMixOut], true)?;
         let (at, d, hidden) = (within("moe.", "moe."), c.dim, c.moe.shared_hidden);
-        self.bf16(&at, "gate", R::MoeGate, &[c.moe.experts + 1, d], &["router", "shared_gate"], Rows::Same);
-        self.int4(&at, "shared.w1", R::MoeSharedW1, [2 * hidden, d], "shared_in", Rows::Same)?;
-        self.int4(&at, "shared.w2", R::MoeSharedW2, [d, hidden], "shared_out", Rows::Same)
+        self.bf16(&at, "gate", R::MoeGate, &[c.moe.experts + 1, d], &["router", "shared_gate"]);
+        self.matrix(&at, "shared.w1", R::MoeSharedW1, [2 * hidden, d], &["shared_in"], Rows::Same)?;
+        self.matrix(&at, "shared.w2", R::MoeSharedW2, [d, hidden], &["shared_out"], Rows::Same)
     }
 
     fn delta_net(&mut self, at: &Place) -> Result<(), FormatError> {
         let (d, n) = (self.c.dim, &self.c.delta_net);
         let (k, v) = (n.key_heads * n.key_dim, n.value_heads * n.value_dim);
-        self.int4(at, "wqkv_gate", R::GdpWqkvGate, [2 * k + 2 * v, d], "input", Rows::Same)?;
-        self.bf16(at, "decay_beta", R::GdpDecayBeta, &[2 * n.value_heads, d], &["decay_beta"], Rows::Same);
-        self.bf16(at, "conv1d", R::GdpConv, &[2 * k + v, n.conv], &["conv"], Rows::Same);
-        self.bf16(at, "decay", R::GdpDecayParams, &[2, n.value_heads], &["decay"], Rows::Same);
-        self.bf16(at, "o_norm", R::GdpOnorm, &[n.value_dim], &["norm"], Rows::Same);
-        self.int4(at, "o_proj", R::GdpOproj, [d, v], "output", Rows::Same)
+        self.matrix(at, "wqkv_gate", R::GdpWqkvGate, [2 * k + 2 * v, d], &["input"], Rows::Same)?;
+        self.bf16(at, "decay_beta", R::GdpDecayBeta, &[2 * n.value_heads, d], &["decay_beta"]);
+        self.bf16(at, "conv1d", R::GdpConv, &[2 * k + v, n.conv], &["conv"]);
+        self.bf16(at, "decay", R::GdpDecayParams, &[2, n.value_heads], &["decay"]);
+        // The one norm whose factor is what the checkpoint has.
+        self.bf16(at, "o_norm", R::GdpOnorm, &[n.value_dim], &["norm"]);
+        self.matrix(at, "o_proj", R::GdpOproj, [d, v], &["output"], Rows::Same)
     }
 
     fn sparse_attention(&mut self, at: &Place) -> Result<(), FormatError> {
@@ -170,20 +217,20 @@ impl List<'_> {
         let turning = |heads: u64, dim: u64| Rows::Turning { heads: heads as usize, order: partial_rotation_order(dim as usize, a.rotary_dim as usize) };
         let (q, kv) = (a.q_heads * a.head_dim, a.kv_heads * a.head_dim);
         // The q heads and the k heads turn; the v heads and the gate do not.
-        self.int4(at, "qkv", R::AttnQkv, [2 * q + 2 * kv, d], "input", turning(a.q_heads + a.kv_heads, a.head_dim))?;
-        self.int4(at, "o_proj", R::AttnOproj, [d, q], "output", Rows::Same)?;
-        self.bf16(at, "qk_norm", R::AttnQkNorm, &[2, a.head_dim], &["q_norm", "k_norm"], turning(2, a.head_dim));
-        self.int4(at, "index.qk", R::AttnIdxQk, [(a.index_heads + 1) * a.index_dim, d], "index.input", turning(a.index_heads + 1, a.index_dim))?;
-        self.bf16(at, "index.norm", R::AttnIdxNorm, &[2, a.index_dim], &["index.q_norm", "index.k_norm"], turning(2, a.index_dim));
+        self.matrix(at, "qkv", R::AttnQkv, [2 * q + 2 * kv, d], &["input"], turning(a.q_heads + a.kv_heads, a.head_dim))?;
+        self.matrix(at, "o_proj", R::AttnOproj, [d, q], &["output"], Rows::Same)?;
+        self.norm(at, "qk_norm", R::AttnQkNorm, &[2, a.head_dim], &["q_norm", "k_norm"], turning(2, a.head_dim));
+        self.matrix(at, "index.qk", R::AttnIdxQk, [(a.index_heads + 1) * a.index_dim, d], &["index.input"], turning(a.index_heads + 1, a.index_dim))?;
+        self.norm(at, "index.norm", R::AttnIdxNorm, &[2, a.index_dim], &["index.q_norm", "index.k_norm"], turning(2, a.index_dim));
         Ok(())
     }
 
     fn ngram(&mut self, n: &Ngram) -> Result<(), FormatError> {
         let (d, streams) = (self.c.dim, self.c.branches * self.c.dim);
         let at = Place { name: format!("blk.{}.ngram.", n.block), param: format!("blocks.{}.ngram.", n.block), layer: n.block as u16, sec: SecKey::Trunk };
-        self.int4(&at, "proj", R::NgramProj, [streams + d, n.embed_dim], "input", Rows::Same)?;
-        self.bf16(&at, "norms", R::NgramNorms, &[3, streams], &["key_norm", "query_norm", "conv_norm"], Rows::Same);
-        self.bf16(&at, "conv", R::NgramConv, &[streams, n.conv], &["conv"], Rows::Same);
+        self.matrix(&at, "proj", R::NgramProj, [streams + d, n.embed_dim], &["input"], Rows::Same)?;
+        self.norm(&at, "norms", R::NgramNorms, &[3, streams], &["key_norm", "query_norm", "conv_norm"], Rows::Same);
+        self.bf16(&at, "conv", R::NgramConv, &[streams, n.conv], &["conv"]);
         let parts = (0..n.parts).map(|i| format!("{}.shard_{i}.weight", ngram_table(n))).collect();
         let shape = [n.table_rows, n.head_dim()];
         let bytes = n.table_rows * n.head_dim();
@@ -201,9 +248,8 @@ impl List<'_> {
         let layer = self.c.mixers.len() as u16;
         let place = |name: &str, param: &str| Place { name: name.into(), param: param.into(), layer, sec: SecKey::Mtp };
         let at = place("mtp.", "draft.");
-        let src = Src::Qwen4(Stored { parts: vec!["draft.embed_proj".into(), "draft.hidden_proj".into()], width: d as usize, rows: Rows::Same });
-        self.b.int4("mtp.proj".into(), R::DraftProj, layer, at.sec, 2 * d, d, src)?;
-        self.bf16(&at, "norms", R::DraftNorms, &[d + streams], &["embed_norm", "hidden_norm"], Rows::Same);
+        self.matrix(&at, "proj", R::DraftProj, [2 * d, d], &["embed_proj", "hidden_proj"], Rows::Same)?;
+        self.norm(&at, "norms", R::DraftNorms, &[d + streams], &["embed_norm", "hidden_norm"], Rows::Same);
         self.block(&place("mtp.", "draft.blocks.0."), Mixer::SparseAttention)?;
         self.residual(&place("mtp.final.", "draft.final_residual."), [R::FinalNorm, R::FinalMixIn, R::FinalMixOut], false)?;
         self.experts("mtp.moe.experts".into(), layer, at.sec, &format!("{DRAFT}.layers.0"))
@@ -223,13 +269,13 @@ pub(in crate::convert) fn tensors(
     shortlist_rows: Option<u64>,
     ckpt: Option<&Checkpoint>,
 ) -> Result<Vec<Planned>, FormatError> {
-    if recipe != RecipeId::INT4_FP8 {
-        return Err(FormatError::Unsupported(format!("recipe {} on a Qwen4 MoE checkpoint (its recipe is int4-fp8)", recipe.name())));
+    if ![RecipeId::FP8, RecipeId::INT4_FP8].contains(&recipe) {
+        return Err(FormatError::Unsupported(format!("recipe {} on a Qwen4 MoE checkpoint (its recipe is fp8, or int4-fp8)", recipe.name())));
     }
     if shortlist_rows.is_some() {
         return Err(FormatError::Inventory("the draft layer of a Qwen4 MoE artifact uses the model's own head: a shortlist does not apply".into()));
     }
-    let mut l = List { b: Builder { out: vec![], ckpt }, dims, c };
+    let mut l = List { b: Builder { out: vec![], ckpt }, dims, c, int4: recipe == RecipeId::INT4_FP8 };
     for (i, &mixer) in c.mixers.iter().enumerate() {
         l.block(&Place { name: format!("blk.{i}."), param: format!("blocks.{i}."), layer: i as u16, sec: SecKey::Trunk }, mixer)?;
     }
@@ -237,8 +283,14 @@ pub(in crate::convert) fn tensors(
     let last = Place { name: "final.".into(), param: "final_residual.".into(), layer: LAYER_GLOBAL, sec: SecKey::Trunk };
     l.residual(&last, [R::FinalNorm, R::FinalMixIn, R::FinalMixOut], false)?;
     l.b.rope_table(c.rope_table());
-    l.b.int4("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, c.vocab, c.dim, Src::Int4(vec!["lm_head.weight".into()]))?;
-    q2_screen(&mut l.b, c.vocab, c.dim)?;
+    let (head, tensors) = ("head.lm".into(), vec!["lm_head.weight".into()]);
+    if l.int4 {
+        l.b.int4(head, R::HeadInt4, LAYER_GLOBAL, SecKey::Head, c.vocab, c.dim, Src::Int4(tensors))?;
+        q2_screen(&mut l.b, c.vocab, c.dim)?;
+    } else {
+        // No screen: it is made of the head's INT4 codes.
+        l.b.raw(head, R::HeadInt4, LAYER_GLOBAL, SecKey::Head, &[c.vocab, c.dim], tensors)?;
+    }
     let embed = vec![format!("{LANGUAGE}.embed_tokens.weight")];
     l.b.raw("embed.tok".into(), R::EmbedTok, LAYER_GLOBAL, SecKey::Embed, &[c.vocab, c.dim], embed)?;
     if c.draft {

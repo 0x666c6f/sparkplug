@@ -25,6 +25,8 @@ use sparkplug_format::reader::{MlockPolicy, OpenOptions};
 use sparkplug_format::{convert, dry_run, verify, Artifact, ConvertOptions, MmapStore, ResidencyPolicy, VerifySources};
 
 const SEED: u64 = 7;
+/// The release as it is, and with its linears in INT4.
+const RECIPES: [RecipeId; 2] = [RecipeId::FP8, RecipeId::INT4_FP8];
 const BF16: &str = "Qwen/Qwen4-35B-A3B";
 const FP8: &str = "Qwen/Qwen4-35B-A3B-FP8";
 
@@ -345,40 +347,51 @@ fn parameters_come_in_the_order_a_program_wants() {
     }
 }
 
-fn options(checkpoint: &Path, output: &Path) -> ConvertOptions {
+fn options(checkpoint: &Path, output: &Path, recipe: RecipeId) -> ConvertOptions {
     let mut o = ConvertOptions::new(checkpoint, output);
-    (o.recipe, o.reproducible, o.threads) = (RecipeId::INT4_FP8, true, Some(2));
+    (o.recipe, o.reproducible, o.threads) = (recipe, true, Some(2));
     o
 }
 
 /// The FP8 form becomes an artifact, every tensor of which `verify` derives again from the checkpoint.
+/// By default no weight becomes another one: the recipe `fp8` quantizes nothing.
 #[test]
 fn the_fp8_release_becomes_an_artifact() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ck, r) = fx::build_artifact(dir.path(), SEED).unwrap();
-    assert_eq!(default_recipe(&ck).unwrap(), RecipeId::INT4_FP8);
-    let v = r.verify.unwrap();
-    assert_eq!((v.tensors, v.sampled_tensors), (r.tensors, r.tensors));
-    let (art, _) = Artifact::open(&r.output).unwrap();
-    assert_eq!((art.arch(), art.recipe()), (ArchId::TINY_QWEN4, RecipeId::INT4_FP8));
-    let sections: Vec<_> = art.sections.iter().filter(|s| s.kind().is_some_and(|k| !k.is_meta())).map(|s| (s.kind().unwrap().name(), s.index)).collect();
-    let experts = (0..fx::LAYERS as u32).map(|b| ("EXPERTS", b));
-    assert_eq!(sections, [("TRUNK", 0), ("HEAD", 0), ("MTP", 0), ("EMBED", 0)].into_iter().chain(experts).chain([("NGRAM", 0)]).collect::<Vec<_>>());
-    // What is copied is copied exactly: the experts, the table, and all that was BF16 and stays so.
-    let lossy = |t: &TensorDesc| t.flags & 1 == 0;
-    let exact = ["embed.tok", "blk.0.gdp.decay_beta", "blk.1.gdp.conv1d", "blk.3.gdp.decay", "blk.0.gdp.o_norm", "blk.2.moe.gate", "blk.4.moe.experts"];
-    for name in exact.into_iter().chain(["mtp.moe.experts", "blk.1.ngram.conv", "blk.1.ngram.table", "rope.inv_freq"]) {
-        assert!(!lossy(art.by_name(name).unwrap()), "{name}");
+    for recipe in RECIPES {
+        let dir = tempfile::tempdir().unwrap();
+        let (ck, r) = fx::build_artifact(dir.path(), SEED, recipe).unwrap();
+        assert_eq!(default_recipe(&ck).unwrap(), RecipeId::FP8);
+        let v = r.verify.unwrap();
+        assert_eq!((v.tensors, v.sampled_tensors), (r.tensors, r.tensors));
+        let (art, _) = Artifact::open(&r.output).unwrap();
+        assert_eq!((art.arch(), art.recipe()), (ArchId::TINY_QWEN4, recipe));
+        let sections: Vec<_> = art.sections.iter().filter(|s| s.kind().is_some_and(|k| !k.is_meta())).map(|s| (s.kind().unwrap().name(), s.index)).collect();
+        let experts = (0..fx::LAYERS as u32).map(|b| ("EXPERTS", b));
+        assert_eq!(sections, [("TRUNK", 0), ("HEAD", 0), ("MTP", 0), ("EMBED", 0)].into_iter().chain(experts).chain([("NGRAM", 0)]).collect::<Vec<_>>());
+        let provenance = inspect_json(&r.output).unwrap()["provenance"].clone();
+        let notes: Vec<&str> = provenance["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+        // What is copied is copied exactly: the experts, the table, and all that was BF16 and stays so.
+        let lossy = |t: &TensorDesc| t.flags & 1 == 0;
+        let formats: BTreeSet<&str> = art.tensors.iter().map(|t| t.format().unwrap().name()).collect();
+        if recipe == RecipeId::FP8 {
+            assert_eq!(formats, ["FP8B128", "RAW_BF16", "RAW_E4M3", "RAW_F32"].into());
+            assert_eq!((r.lossless_tensors, art.tensors.iter().any(lossy)), (r.tensors, false));
+            assert_eq!(provenance["quantization"], json!({}));
+            assert!(notes.iter().any(|n| n.contains("nothing was quantized")), "{notes:?}");
+        } else {
+            let exact = ["embed.tok", "blk.0.gdp.decay_beta", "blk.1.gdp.conv1d", "blk.3.gdp.decay", "blk.0.gdp.o_norm", "blk.2.moe.gate", "blk.4.moe.experts"];
+            for name in exact.into_iter().chain(["mtp.moe.experts", "blk.1.ngram.conv", "blk.1.ngram.table", "rope.inv_freq"]) {
+                assert!(!lossy(art.by_name(name).unwrap()), "{name}");
+            }
+            assert!(art.tensors.iter().filter(|t| t.format() == Some(TensorFormat::Int4G32T16)).all(lossy));
+        }
+        // The vision tower is what it does without, and the artifact says so.
+        assert!(notes.iter().any(|n| n.starts_with("the vision tower, left out: 21 tensors")), "{notes:?}");
+        // The same checkpoint gives the same file.
+        let again = dir.path().join("again.splug");
+        convert(&options(&ck, &again, recipe)).unwrap();
+        assert!(std::fs::read(&again).unwrap() == std::fs::read(&r.output).unwrap());
     }
-    assert!(art.tensors.iter().filter(|t| t.format() == Some(TensorFormat::Int4G32T16)).all(lossy));
-    // The vision tower is what it does without, and the artifact says so.
-    let provenance = inspect_json(&r.output).unwrap()["provenance"].clone();
-    let notes: Vec<&str> = provenance["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
-    assert!(notes.iter().any(|n| n.starts_with("the vision tower, left out: 21 tensors")), "{notes:?}");
-    // The same checkpoint gives the same file.
-    let again = dir.path().join("again.splug");
-    convert(&options(&ck, &again)).unwrap();
-    assert!(std::fs::read(&again).unwrap() == std::fs::read(&r.output).unwrap());
 }
 
 /// Every tensor of the text checkpoint is a source of one tensor of the artifact, or a constant that
@@ -388,70 +401,90 @@ fn every_tensor_of_the_checkpoint_has_a_place() {
     let dir = tempfile::tempdir().unwrap();
     let ck = fx::write_checkpoint(dir.path(), SEED, Form::Fp8).unwrap();
     let s = Source::open(&ck).unwrap();
-    let plan = dry_run(&options(&ck, &dir.path().join("x.splug"))).unwrap();
-    let mut placed = BTreeMap::new();
-    for t in &plan.tensors {
-        let sources = match &t.src {
-            Src::Raw(names) | Src::Int4(names) => names.clone(),
-            Src::Qwen4(stored) => stored.parts.iter().flat_map(|p| s.tensors_of(p).unwrap()).collect(),
-            Src::Fp8(prefix) => {
-                let of =
-                    |e: usize| ["gate", "up", "down"].map(|p| [format!("{prefix}.{e}.{p}_proj.weight"), format!("{prefix}.{e}.{p}_proj.weight_scale_inv")]);
-                (0..fx::EXPERTS).flat_map(of).flatten().collect()
+    for recipe in RECIPES {
+        let plan = dry_run(&options(&ck, &dir.path().join("x.splug"), recipe)).unwrap();
+        let mut placed = BTreeMap::new();
+        for t in &plan.tensors {
+            let sources = match &t.src {
+                Src::Raw(names) | Src::Int4(names) => names.clone(),
+                Src::Qwen4(stored) => stored.parts.iter().flat_map(|p| s.tensors_of(p).unwrap()).collect(),
+                Src::Fp8(prefix) => {
+                    let of =
+                        |e: usize| ["gate", "up", "down"].map(|p| [format!("{prefix}.{e}.{p}_proj.weight"), format!("{prefix}.{e}.{p}_proj.weight_scale_inv")]);
+                    (0..fx::EXPERTS).flat_map(of).flatten().collect()
+                }
+                Src::RopeInvFreq | Src::Q2Codes | Src::Q2Params => vec![],
+                other => panic!("{}: {other:?}", t.name),
+            };
+            for name in sources {
+                assert_eq!(placed.insert(name.clone(), &t.name), None, "{name} has two places");
             }
-            Src::RopeInvFreq | Src::Q2Codes | Src::Q2Params => vec![],
-            other => panic!("{}: {other:?}", t.name),
-        };
-        for name in sources {
-            assert_eq!(placed.insert(name.clone(), &t.name), None, "{name} has two places");
         }
+        let table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+        let want: Vec<String> = inventory(&s.config, Form::Fp8).into_iter().filter(|t| t.dtype != "I64" && t.name != table).map(|t| t.name).collect();
+        assert_eq!(placed.len(), want.len());
+        want.iter().for_each(|n| assert!(placed.contains_key(n), "{n} has no place"));
+        // The scale of the table's codes is in its descriptor.
+        let aux = plan.tensors.iter().find(|t| t.name == "blk.1.ngram.table").unwrap().aux;
+        assert_eq!(f32::from_bits(aux as u32), Checkpoint::open(&ck).unwrap().read_f32(table).unwrap()[0]);
     }
-    let table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
-    let want: Vec<String> = inventory(&s.config, Form::Fp8).into_iter().filter(|t| t.dtype != "I64" && t.name != table).map(|t| t.name).collect();
-    assert_eq!(placed.len(), want.len());
-    want.iter().for_each(|n| assert!(placed.contains_key(n), "{n} has no place"));
-    // The scale of the table's codes is in its descriptor.
-    let aux = plan.tensors.iter().find(|t| t.name == "blk.1.ngram.table").unwrap().aux;
-    assert_eq!(f32::from_bits(aux as u32), Checkpoint::open(&ck).unwrap().read_f32(table).unwrap()[0]);
 }
 
 /// Where a row of the checkpoint went, tensor by tensor, by the rules of WEIGHT_FORMAT.md §4.6 written
-/// out for this fixture.
+/// out for this fixture, in both recipes.
 #[test]
 fn the_rows_of_an_artifact() {
+    RECIPES.into_iter().for_each(rows_of);
+}
+
+fn rows_of(recipe: RecipeId) {
+    let stock = recipe == RecipeId::FP8;
     let dir = tempfile::tempdir().unwrap();
-    let (path, r) = fx::build_artifact(dir.path(), SEED).unwrap();
+    let (path, r) = fx::build_artifact(dir.path(), SEED, recipe).unwrap();
     let (ck, store) = (Checkpoint::open(&path).unwrap(), MmapStore::open(&r.output, ResidencyPolicy::Host).unwrap());
     let raw = |n: &str| ck.read_f32(&format!("model.language_model.{n}.weight")).unwrap();
     let tensor = |role: TensorRole, layer: u16| store.tensor(role, Some(layer)).unwrap();
-    let int4 = |role: TensorRole, layer: u16| {
+    let matrix = |role: TensorRole, layer: u16| {
         let t = tensor(role, layer);
         let (n, k) = (t.desc.shape[0] as usize, t.desc.shape[1] as usize);
-        (int4_decode(t.host, n, k).dense(), n, k)
+        assert_eq!(t.desc.format(), Some(if stock { TensorFormat::RawBf16 } else { TensorFormat::Int4G32T16 }));
+        (if stock { bf16_slice_to_f32(t.host) } else { int4_decode(t.host, n, k).dense() }, n, k)
     };
-    // A row of the artifact is a row of the source as INT4 makes it, by itself.
+    // The factors of a norm, 1 + w: exact or rounded.
+    let factors = |role: TensorRole, layer: u16| {
+        let t = tensor(role, layer);
+        assert_eq!(t.desc.format(), Some(if stock { TensorFormat::RawF32 } else { TensorFormat::RawBf16 }));
+        if stock {
+            f32_slice(t.host)
+        } else {
+            bf16_slice_to_f32(t.host)
+        }
+    };
+    let factor = |w: f32| if stock { 1.0 + w } else { round_bf16(1.0 + w) };
+    // A row of the artifact is a row of the source, or what INT4 makes of it by itself.
     let same = |what: &str, got: &[f32], source: &[f32]| {
         let filled: Vec<f32> = source.iter().copied().chain(std::iter::repeat(0.0)).take(got.len()).collect();
-        let q = quantize(&filled, 1, got.len());
-        assert!((0..got.len()).all(|c| got[c] == q.value(0, c)), "{what}");
+        let q = (!stock).then(|| quantize(&filled, 1, got.len()));
+        assert!((0..got.len()).all(|c| got[c] == q.as_ref().map_or(filled[c], |q| q.value(0, c))), "{what}");
     };
     let (d, streams, rank) = (fx::D, fx::BRANCHES * fx::D, fx::RANK);
 
-    // The gated residual: rank 16 is stored as 32, and the four gains begin the third tile.
-    let (mix, n, k) = int4(TensorRole::ResidFfnMixIn, 3);
-    assert_eq!((n, k), (48, streams));
+    // The gated residual. In INT4 rank 16 is stored as 32, and the four gains begin the third tile.
+    let (whole, rows) = if stock { (16, 20) } else { (32, 48) };
+    let (mix, n, k) = matrix(TensorRole::ResidFfnMixIn, 3);
+    assert_eq!((n, k), (rows, streams));
     let (down, gains) = (raw("layers.3.mlp_hyper_connection.input_mix_weight_down"), raw("layers.3.mlp_hyper_connection.block_inject_weight"));
     for row in 0..n {
         let got = &mix[row * k..][..k];
-        match row {
-            0..16 => same(&format!("mix_in row {row}"), got, &down[row * k..][..k]),
-            32..36 => same(&format!("gain {row}"), got, &gains[(row - 32) * k..][..k]),
+        match row.checked_sub(whole) {
+            None if row < rank => same(&format!("mix_in row {row}"), got, &down[row * k..][..k]),
+            Some(gain @ 0..4) => same(&format!("gain {gain}"), got, &gains[gain * k..][..k]),
             _ => assert!(got.iter().all(|x| *x == 0.0), "row {row}"),
         }
     }
-    let (mix, n, k) = int4(TensorRole::ResidFfnMixOut, 3);
+    let (mix, n, k) = matrix(TensorRole::ResidFfnMixOut, 3);
     let up = raw("layers.3.mlp_hyper_connection.input_mix_weight_up");
-    assert_eq!((n, k), (streams, 32));
+    assert_eq!((n, k), (streams, whole));
     for (element, stream) in [(0, 0), (0, 1), (0, 3), (1, 0), (77, 2), (d - 1, 3)] {
         let got = &mix[(fx::BRANCHES * element + stream) * k..][..k];
         same(&format!("element {element} of stream {stream}"), got, &up[(stream * d + element) * rank..][..rank]);
@@ -460,7 +493,7 @@ fn the_rows_of_an_artifact() {
 
     // A head of 32 of which 8 elements turn, 0 with 4: a kernel turns 0 with 16.
     let order: Vec<usize> = [0..4, 8..20, 4..8, 20..32].into_iter().flatten().collect();
-    let (hd, (qkv, n, _)) = (fx::HEAD_DIM, int4(TensorRole::AttnQkv, 2));
+    let (hd, (qkv, n, _)) = (fx::HEAD_DIM, matrix(TensorRole::AttnQkv, 2));
     let (q, kv) = (fx::Q_HEADS * hd, fx::KV_HEADS * hd);
     assert_eq!(n, 2 * q + 2 * kv);
     let [wq, wk, wv] = ["q", "k", "v"].map(|p| raw(&format!("layers.2.self_attn.{p}_proj")));
@@ -475,13 +508,12 @@ fn the_rows_of_an_artifact() {
             same("v", &qkv[(q + kv + h * hd + j) * d..][..d], &wv[(h * hd + j) * d..][..d]);
         }
     }
-    let norms = bf16_slice_to_f32(tensor(TensorRole::AttnQkNorm, 2).host);
-    let factor = |w: &[f32], i: usize| round_bf16(1.0 + w[i]);
+    let norms = factors(TensorRole::AttnQkNorm, 2);
     let (qn, kn) = (raw("layers.2.self_attn.q_norm"), raw("layers.2.self_attn.k_norm"));
-    assert!(order.iter().enumerate().all(|(j, &i)| norms[j] == factor(&qn, i) && norms[hd + j] == factor(&kn, i)));
+    assert!(order.iter().enumerate().all(|(j, &i)| norms[j] == factor(qn[i]) && norms[hd + j] == factor(kn[i])));
     // An index head of 16 turns the same 8.
     let order: Vec<usize> = [0..4, 8..12, 4..8, 12..16].into_iter().flatten().collect();
-    let (qk, n, _) = int4(TensorRole::AttnIdxQk, 2);
+    let (qk, n, _) = matrix(TensorRole::AttnIdxQk, 2);
     let w = raw("layers.2.self_attn.indexer.index_qk_proj");
     assert_eq!(n, (fx::IDX_HEADS + 1) * fx::IDX_DIM);
     (0..n).for_each(|row| same("index", &qk[row * d..][..d], &w[(row / 16 * 16 + order[row % 16]) * d..][..d]));
@@ -491,15 +523,15 @@ fn the_rows_of_an_artifact() {
     assert_eq!(f[..4], [0, 1, 2, 3].map(|i| (1.0 / 1e7f64.powf(i as f64 / 4.0)) as f32));
 
     // A norm is stored as the factor, the recurrent mixer's as it was.
-    let norm = bf16_slice_to_f32(tensor(TensorRole::ResidMixerNorm, 0).host);
-    assert_eq!(norm, raw("layers.0.attn_hyper_connection.hc_norm").iter().map(|w| round_bf16(1.0 + w)).collect::<Vec<_>>());
+    let norm = factors(TensorRole::ResidMixerNorm, 0);
+    assert_eq!(norm, raw("layers.0.attn_hyper_connection.hc_norm").into_iter().map(factor).collect::<Vec<_>>());
     assert_eq!(bf16_slice_to_f32(tensor(TensorRole::GdpOnorm, 0).host), raw("layers.0.linear_attn.norm"));
     // The shared expert's gate is one more router.
     let gate = bf16_slice_to_f32(tensor(TensorRole::MoeGate, 4).host);
     assert_eq!(gate, [raw("layers.4.mlp.gate"), raw("layers.4.mlp.shared_expert_gate")].concat());
 
     // The draft layer is block 5: its projections, and an expert, bytes for bytes.
-    let (proj, n, _) = int4(TensorRole::DraftProj, 5);
+    let (proj, n, _) = matrix(TensorRole::DraftProj, 5);
     assert_eq!(n, 2 * d);
     same("fc_embedding", &proj[5 * d..][..d], &ck.read_f32("mtp.fc_embedding.weight").unwrap()[5 * d..][..d]);
     same("fc_hidden", &proj[(d + 5) * d..][..d], &ck.read_f32("mtp.fc_hidden.weight").unwrap()[5 * d..][..d]);
@@ -515,6 +547,13 @@ fn the_rows_of_an_artifact() {
     let scale = f32::from_bits(table.desc.aux as u32);
     let all: Vec<u64> = (0..fx::NGRAM_ROWS as u64).collect();
     assert_eq!(table.host.iter().map(|&c| e4m3_to_f32(c) * scale).collect::<Vec<_>>(), s.ngram_rows(&all).unwrap());
+
+    // The head: INT4 with a screen made of its codes, or the release's BF16 and no screen.
+    let head = store.tensor(TensorRole::HeadInt4, None).unwrap();
+    let screen = [TensorRole::HeadQ2Codes, TensorRole::HeadQ2Params].map(|r| store.tensor(r, None).is_ok());
+    assert_eq!(screen, [!stock; 2]);
+    let first = if stock { bf16_slice_to_f32(&head.host[..2 * d]) } else { int4_decode(head.host, fixture::VOCAB, d).dense()[..d].to_vec() };
+    same("head", &first, &ck.read_f32("lm_head.weight").unwrap()[..d]);
 }
 
 /// ADR-014 §4: the released model as an artifact, from its published shapes.
@@ -523,9 +562,17 @@ fn the_released_model_as_an_artifact() {
     let r = released(FP8);
     let c = read(&r["config"], &r["generation_config"]).unwrap();
     let dims = Dims::from_params(&serde_json::to_vec(&c.to_canonical()).unwrap()).unwrap();
-    let list = tensors(&dims, RecipeId::INT4_FP8, None, None).unwrap();
+    // Everything but the FP8 codes, and the whole; tensors; and the rows of a mix with gains, whole
+    // tiles in INT4. As released, everything but the codes is the BF16 of the checkpoint, 5,755,878,656 B
+    // without the scale of the table, the 2,925,568 B of the norms in FP32, and the rotation's 512 B.
+    released_as(&dims, RecipeId::FP8, [5_755_878_656 + 2_925_568 + 512, 59_299_816_192], 660, 260);
+    released_as(&dims, RecipeId::INT4_FP8, [2_592_444_672, 56_133_456_128], 662, 272);
+}
+
+fn released_as(dims: &Dims, recipe: RecipeId, bytes_in: [u64; 2], count: usize, mix_rows: u32) {
+    let list = tensors(dims, recipe, None, None).unwrap();
     // The sizes of the metadata move the payload by less than a section's alignment.
-    let plan = Plan::layout(dims, RecipeId::INT4_FP8, list, [2_000, 14_000_000, 4_000_000]);
+    let plan = Plan::layout(dims.clone(), recipe, list, [2_000, 14_000_000, 4_000_000]);
     let t = |name: &str| plan.tensors.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no {name}"));
     for (name, role, shape) in [
         ("blk.0.gdp.wqkv_gate", TensorRole::GdpWqkvGate, &[12_288, 2_048][..]),
@@ -540,9 +587,9 @@ fn the_released_model_as_an_artifact() {
         ("blk.3.attn.index.qk", TensorRole::AttnIdxQk, &[640, 2_048]),
         ("blk.3.attn.index.norm", TensorRole::AttnIdxNorm, &[2, 128]),
         ("blk.7.mixer_norm", TensorRole::ResidMixerNorm, &[8_192]),
-        ("blk.7.mixer_mix_in", TensorRole::ResidMixerMixIn, &[272, 8_192]),
+        ("blk.7.mixer_mix_in", TensorRole::ResidMixerMixIn, &[mix_rows, 8_192]),
         ("blk.7.mixer_mix_out", TensorRole::ResidMixerMixOut, &[8_192, 256]),
-        ("blk.7.ffn_mix_in", TensorRole::ResidFfnMixIn, &[272, 8_192]),
+        ("blk.7.ffn_mix_in", TensorRole::ResidFfnMixIn, &[mix_rows, 8_192]),
         ("blk.7.moe.gate", TensorRole::MoeGate, &[257, 2_048]),
         ("blk.7.moe.shared.w1", TensorRole::MoeSharedW1, &[1_024, 2_048]),
         ("blk.7.moe.shared.w2", TensorRole::MoeSharedW2, &[2_048, 512]),
@@ -570,9 +617,9 @@ fn the_released_model_as_an_artifact() {
     let (experts, table) = (bytes(&|s| matches!(s, SecKey::Experts(_))), bytes(&|s| s == SecKey::Ngram));
     let draft: u64 = t("mtp.moe.experts").bytes;
     let rest = plan.tensor_bytes() - experts - table - draft;
-    eprintln!("{} tensors, about {:.1} GB", plan.tensors.len(), plan.file_bytes as f64 / 1e9);
+    eprintln!("{}: {} tensors, about {:.1} GB", recipe.name(), plan.tensors.len(), plan.file_bytes as f64 / 1e9);
     assert_eq!((experts, draft, table), (32_254_197_760, 806_354_944, 20_480_458_752));
-    assert_eq!((rest, plan.tensor_bytes(), plan.tensors.len()), (2_592_444_672, 56_133_456_128, 662));
+    assert_eq!(([rest, plan.tensor_bytes()], plan.tensors.len()), (bytes_in, count), "{}", recipe.name());
 }
 
 /// The parameters an artifact stores say all that its tensors depend on, and are read strictly.
@@ -621,22 +668,22 @@ fn conversions_that_would_make_another_model_are_refused() {
     };
     // Quantizing the experts and the table here would be another FP8 model than the released one.
     let bf16 = fx::write_checkpoint(dir.path(), SEED, Form::Bf16).unwrap();
-    let m = refused(&options(&bf16, &out));
+    let m = refused(&options(&bf16, &out, RecipeId::FP8));
     assert!(m.contains("the checkpoint is complete") && m.contains("Qwen/Qwen4-35B-A3B-FP8"), "{m}");
     assert_eq!(default_recipe(&bf16).unwrap_err().to_string(), m);
     // One that is not even complete says that first.
     let broken = rewritten(&dir.path().join("broken"), Form::Bf16, |t| t.retain(|t| t.0 != "lm_head.weight"));
-    assert!(refused(&options(&broken, &out)).contains("no tensor lm_head.weight"));
+    assert!(refused(&options(&broken, &out, RecipeId::FP8)).contains("no tensor lm_head.weight"));
 
     let fp8 = fx::write_checkpoint(dir.path(), SEED, Form::Fp8).unwrap();
     let with = |change: &dyn Fn(&mut ConvertOptions)| {
-        let mut o = options(&fp8, &out);
+        let mut o = options(&fp8, &out, RecipeId::FP8);
         change(&mut o);
         refused(&o)
     };
     for recipe in [RecipeId::INT4, RecipeId::MXFP4, RecipeId::W25_INT4_MXFP8] {
         let m = with(&|o| o.recipe = recipe);
-        assert!(m.contains(recipe.name()) && m.contains("its recipe is int4-fp8"), "{m}");
+        assert!(m.contains(recipe.name()) && m.contains("its recipe is fp8, or int4-fp8"), "{m}");
     }
     let m = with(&|o| o.w25 = Some("experts.w25".into()));
     assert!(m.contains("--w25") && m.contains("the checkpoint's own"), "{m}");
@@ -644,12 +691,12 @@ fn conversions_that_would_make_another_model_are_refused() {
     std::fs::write(&shortlist, json!((0..256).collect::<Vec<u32>>()).to_string()).unwrap();
     let m = with(&|o| o.shortlist = Some(shortlist.clone()));
     assert!(m.contains("a shortlist does not apply"), "{m}");
-    // The recipe is this model's alone.
+    // The recipes are this model's alone.
     let hybrid = fixture::write_checkpoint(&dir.path().join("hybrid"), SEED).unwrap().checkpoint;
     let dense = fixture::dense::write_checkpoint(&dir.path().join("dense"), SEED, fixture::dense::Variant::HF).unwrap();
-    for ck in [hybrid, dense] {
-        let m = refused(&options(&ck, &out));
-        assert!(m.contains("recipe int4-fp8"), "{m}");
+    for (ck, recipe) in [&hybrid, &dense].into_iter().flat_map(|ck| RECIPES.map(|r| (ck, r))) {
+        let m = refused(&options(ck, &out, recipe));
+        assert!(m.contains(&format!("recipe {}", recipe.name())), "{m}");
     }
 
     let tokenizer = fp8.join("tokenizer-compat/tokenizer.json");
@@ -667,8 +714,12 @@ type Change = dyn Fn(&mut (TensorDesc, Vec<u8>));
 /// `verify` with the checkpoint finds an artifact that was made of other weights, in every format.
 #[test]
 fn an_artifact_of_other_weights_does_not_verify_against_the_checkpoint() {
+    RECIPES.into_iter().for_each(other_weights);
+}
+
+fn other_weights(recipe: RecipeId) {
     let dir = tempfile::tempdir().unwrap();
-    let (ck, r) = fx::build_artifact(dir.path(), SEED).unwrap();
+    let (ck, r) = fx::build_artifact(dir.path(), SEED, recipe).unwrap();
     let good = Parts::of(&std::fs::read(&r.output).unwrap()).unwrap();
     let path = dir.path().join("changed.splug");
     let sources = VerifySources { checkpoint: Some(ck), w25: None };
@@ -680,15 +731,20 @@ fn an_artifact_of_other_weights_does_not_verify_against_the_checkpoint() {
         verify(&path, None).unwrap();
         verify(&path, Some(&sources)).map(|_| panic!("{name}: passed")).unwrap_err().to_string()
     };
+    // In INT4 the head has a screen, which a changed head no longer fits.
+    let (linear, head) = if recipe == RecipeId::FP8 { ("its values", Some(("head.lm", "raw bytes"))) } else { ("row 0", None) };
     for (name, what) in [
-        ("blk.0.gdp.wqkv_gate", "row 0"),
-        ("blk.2.attn.index.qk", "row 0"),
-        ("mtp.final.mix_in", "row 0"),
+        ("blk.0.gdp.wqkv_gate", linear),
+        ("blk.2.attn.index.qk", linear),
+        ("mtp.final.mix_in", linear),
         ("blk.2.attn.qk_norm", "its values"),
         ("blk.1.ngram.table", "raw bytes"),
         ("blk.3.moe.experts", "expert 0"),
         ("mtp.moe.experts", "expert 0"),
-    ] {
+    ]
+    .into_iter()
+    .chain(head)
+    {
         let m = with(name, &|t| t.1[0] ^= 1);
         assert!(m.contains(name) && m.contains(what), "{m}");
     }
@@ -782,7 +838,7 @@ impl Backend for AsDevice {
 #[test]
 fn the_ngram_table_stays_in_the_mapping() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, r) = fx::build_artifact(dir.path(), SEED).unwrap();
+    let (_, r) = fx::build_artifact(dir.path(), SEED, RecipeId::FP8).unwrap();
     let (store, _) = MmapStore::open_host(&r.output, OpenOptions { verify_payload: true, ..OpenOptions::default() }).unwrap();
     let served = store.section_ranges();
     let names: Vec<&str> = served.iter().map(|(name, ..)| name.as_str()).collect();
