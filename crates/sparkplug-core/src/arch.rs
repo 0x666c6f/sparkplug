@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 
 use crate::backend::{Backend, Buf, Dev};
+use crate::backend_v3::V3Op;
 use crate::error::ArchError;
 use crate::ids::{ArchId, Position, RecipeId, TokenId};
 use crate::weights::{TensorFormat, TensorRole, WeightStore};
@@ -274,6 +275,11 @@ pub trait ModelArch: Send + Sync + 'static {
     /// the other slots whatever its scratch held.
     fn max_step_entries(&self) -> u32 {
         1
+    }
+    /// The operations of [`crate::backend_v3`] the program launches. An engine does not open on a
+    /// backend that lacks one ([`Backend::supports_v3`]).
+    fn needs_v3(&self) -> Vec<V3Op> {
+        vec![]
     }
 }
 

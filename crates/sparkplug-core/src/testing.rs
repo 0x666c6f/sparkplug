@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::*;
+use crate::backend_v3::{V3Call, V3Op};
 use crate::engine::{Event, Generation};
 use crate::error::{BackendError, StateError};
 use crate::ids::{Position, RequestId, SlotId, TokenId};
@@ -249,6 +250,12 @@ impl Backend for SharedBackend {
     fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
         self.0.lock().unwrap().launch_tree(call)
     }
+    fn supports_v3(&self, op: V3Op) -> bool {
+        self.0.lock().unwrap().supports_v3(op)
+    }
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        self.0.lock().unwrap().launch_v3(call)
+    }
 }
 
 impl<B: Backend> Backend for InterposedBackend<B> {
@@ -373,6 +380,12 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
         self.inner.launch_tree(call)
+    }
+    fn supports_v3(&self, op: V3Op) -> bool {
+        self.inner.supports_v3(op)
+    }
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        self.inner.launch_v3(call)
     }
 }
 

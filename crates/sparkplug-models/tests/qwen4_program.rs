@@ -415,6 +415,8 @@ fn the_engine_serves_it() {
         // Another prompt in the same slot starts from nothing.
         let other = &tokens()[95..130];
         assert_eq!(answer(&e.submit(fixed(other, 6)).unwrap().collect_blocking()), (greedy(other, 6).0, 0));
+        // Its steps are replays of a graph.
+        assert!(e.stats().graph_programs >= 5, "{}", e.stats().graph_programs);
     }
 }
 
@@ -598,15 +600,19 @@ fn what_it_does_not_run_is_refused() {
     let said = open(&MemStore::from_bytes(&parts.seal().unwrap()).unwrap(), &RouterConfig::default());
     assert!(said.contains("ROPE_INV_FREQ is not the table"), "{said}");
 
-    // An engine does not open on a device without K15 and K16.
-    let (arch_, mut device) = (Arc::new(arch()), AsDevice::new(false));
-    let pool = PoolConfig { slots: 1, capacity_tokens: CAPACITY, checkpoint_budget: 0, turn_keep: 0 };
-    let pool = Box::new(HostStatePool::new(arch_.state_geometry(), pool, &mut device).unwrap());
-    let cfg = EngineConfig { max_context: CAPACITY as u32, ..Default::default() };
-    let said = Engine::open(cfg, EngineParts { arch: arch_, weights: stock().clone(), backend: Box::new(device), pool }).err().unwrap().to_string();
-    assert!(said.contains("tiny_qwen4 needs the dense GQA kernels (K15, K16)"), "{said}");
+    // An engine does not open on a device without K15 and K16, nor on one that has only those.
+    let on_device = |dense_kernels| {
+        let (arch_, mut device) = (Arc::new(arch()), AsDevice::new(dense_kernels));
+        let pool = PoolConfig { slots: 1, capacity_tokens: CAPACITY, checkpoint_budget: 0, turn_keep: 0 };
+        let pool = Box::new(HostStatePool::new(arch_.state_geometry(), pool, &mut device).unwrap());
+        let cfg = EngineConfig { max_context: CAPACITY as u32, ..Default::default() };
+        Engine::open(cfg, EngineParts { arch: arch_, weights: stock().clone(), backend: Box::new(device), pool }).err().unwrap().to_string()
+    };
+    assert!(on_device(false).contains("tiny_qwen4 needs the dense GQA kernels (K15, K16)"));
+    let said = on_device(true);
+    assert!(said.contains("tiny_qwen4") && said.contains("gated_delta (K17)") && said.contains("ngram_mix (K18)"), "{said}");
 
-    // A device with them, by the names of everything it lacks, and with nothing launched.
+    // Nor does the program launch anything on one, for whoever drives it without an engine.
     let mut s = Slot::new(arch(), Elem::F32);
     let mut device = AsDevice::new(true);
     let rows = PrefillRows { start: 0, len: 4, checkpoints: GridBitmap(0), ring_in: 0, ring_out: 1, mtp: false };

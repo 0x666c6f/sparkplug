@@ -58,8 +58,7 @@ None of this is decoration. A test takes eleven parts out of the tiny Qwen4 one 
 
 This work was scoped to `sparkplug-format`, `sparkplug-models`, the docs, and those parts of `sparkplug-core` that
 no other branch was changing: ids, what the bytes of a format mean, and files of its own. That is why the new
-kernel calls stand beside the `Backend` trait and the C header, and not in them (§5.4), and why §5 owes a device
-its kernels.
+kernel calls have argument structs of their own beside the C header (§5.4), and why §5 owes a device its kernels.
 
 ## 2. Muse-Glimmer-1.5-30B
 
@@ -467,21 +466,14 @@ artifact, undoes them and has the checkpoint's order back `[TEST]`.
 
 - The ids of §4.3 are there, and what the bytes of the two new formats mean.
 - **`backend_v3` is the seam:** a struct of arguments for each launch, a name for each of the 20 operations (`V3Op`),
-  and on `dyn Backend` a question and a call. `supports_v3(op)` is answered per operation, so a device can gain them
-  one at a time; a program asks for all it needs before it launches anything (`require_v3`), and names what is
-  missing `[TEST]`. `launch_v3(call)` runs one.
+  and two methods of the `Backend` trait. `supports_v3(op)` is answered per operation, so a device can gain them one at
+  a time, and a backend that does not answer has none. `launch_v3(call)` runs one.
+- **A program says which of them it launches** (`ModelArch::needs_v3`). `Engine::open` asks the backend for each, and
+  refuses one that lacks any, by the names of what is missing `[TEST]`.
+- **To an engine such a launch is like any other:** a graph records and replays it, launch counts have its name, and a
+  backend that wraps another one hands it on `[TEST]`.
 - **`reference::v3` has a reference kernel for each,** over anything that can load and store bytes. On BF16 rows
   `linear` is K03, `qkv_append` without a norm K15, and `attend_window` without a window K16, bit for bit `[TEST]`.
-
-**The seam is not in the trait yet,** which other branches were changing. Until `supports_v3` and `launch_v3` are
-methods of `Backend`, with a default that has none of the operations:
-
-- only the reference backend has them;
-- a graph cannot record them. A capture fails at the first one, and the engine runs the program launch by launch;
-- launch counts and backends that wrap another one do not see them;
-- an engine does not ask at start-up. `Backend::has_dense_kernels` answers for K15 and K16 together, so a device
-  that has both, but not the operations of this section, opens the artifact and is refused by the first request
-  `[TEST]`.
 
 ## 6. Gates
 
@@ -503,8 +495,8 @@ methods of `Backend`, with a default that has none of the operations:
 
 1. ~~A `tokenizer.json` reader (CPU).~~ **Done.** Llama-3's file is of the family it reads; what a plain dense
    model lacks is a chat format other than Mistral's ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.4).
-2. **The seam in the trait** (§5.4), then **K03's epilogues** (GPU): SwiGLU for every dense model and for Qwen4's
-   shared expert, the gate for Muse, the two of a mix for Qwen4.
+2. **K03's epilogues** (GPU), behind the seam of §5.4: SwiGLU for every dense model and for Qwen4's shared expert, the
+   gate for Muse, the two of a mix for Qwen4.
 3. **K15, K16 and K13 for Muse** (GPU, G-MG3), then G-MG4. Muse is a dense program that already runs, so this is
    the shortest way to a second stock model.
 4. ~~Core ids, converter and program for Qwen4 (CPU, G-QW2).~~ **Done.**
@@ -597,11 +589,11 @@ there is room for it.
 accepted lookup or drafter tokens a step returns several for the same bytes, and that is what the dense profile
 is for. A drafter that shares the target's embeddings needs the raw ones: the artifact stores them normalised.
 
-**9. The program runs on the reference backend. What does the device still lack?** The operations of §5.2, and
-methods of the trait to reach them by (§5.4). The program, the artifact and the slot's layout are there, and are the
-same for a device, with BF16 rows. Each operation has a reference kernel to be held to, launch by launch, on the
-artifact's own weights, and there are artifacts as wide as the released model, so that the kernels a test reaches are
-the ones the model will run on ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §10).
+**9. The program runs on the reference backend. What does the device still lack?** The operations of §5.2. The
+program, the artifact and the slot's layout are there, and are the same for a device, with BF16 rows. Each operation has
+a reference kernel to be held to, launch by launch, on the artifact's own weights, and there are artifacts as wide as
+the released model, so that the kernels a test reaches are the ones the model will run on
+([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §10).
 
 **10. On the fixture, an `int4-fp8` artifact's logits have a cosine of only 0.88 to transformers'. Is the recipe
 broken?** That number says nothing about the released model. The fixture's weights are random, so what INT4 rounds

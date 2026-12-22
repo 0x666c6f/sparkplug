@@ -23,6 +23,7 @@ pub mod v3;
 use std::collections::BTreeMap;
 
 use crate::backend::*;
+use crate::backend_v3::{OwnedV3, V3Call, V3Op};
 use crate::error::BackendError;
 use crate::tree::TreeCall;
 use crate::weights::HostRegion;
@@ -34,6 +35,7 @@ enum Op {
     Call(Box<OwnedCall>),
     Dense(Box<OwnedDense>),
     Tree(Box<tree::OwnedTree>),
+    V3(Box<OwnedV3>),
     Copy(BufSlice, BufSlice),
 }
 
@@ -100,7 +102,7 @@ impl ReferenceBackend {
         &mut self.mem
     }
 
-    /// Launch counts per kernel family since creation.
+    /// Launch counts since creation, per kernel family; those of `backend_v3` per operation.
     pub fn launch_counts(&self) -> &BTreeMap<&'static str, u64> {
         &self.launches
     }
@@ -152,6 +154,11 @@ impl ReferenceBackend {
             TreeCall::KvCommit(a) => (a.ctl, a.slot),
         };
         guard::one_slot(&mut self.mem, call.family(), ctl, record, |m| tree::execute(m, call))
+    }
+
+    fn execute_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        *self.launches.entry(call.op().name()).or_default() += 1;
+        v3::run(&mut self.mem, call)
     }
 }
 
@@ -213,6 +220,7 @@ impl Backend for ReferenceBackend {
                 Op::Call(c) => self.execute(&c.as_call())?,
                 Op::Dense(c) => self.execute_dense(&c.as_call())?,
                 Op::Tree(c) => self.execute_tree(&c.as_call())?,
+                Op::V3(c) => self.execute_v3(&c.as_call())?,
                 Op::Copy(d, s) => self.mem.copy(d.dev, s.dev, s.bytes)?,
             }
         }
@@ -253,6 +261,16 @@ impl Backend for ReferenceBackend {
             return Ok(());
         }
         self.execute_tree(call)
+    }
+    fn supports_v3(&self, _op: V3Op) -> bool {
+        true
+    }
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        if let Some(rec) = &mut self.recording {
+            rec.push(Op::V3(Box::new(call.into())));
+            return Ok(());
+        }
+        self.execute_v3(call)
     }
 }
 

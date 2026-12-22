@@ -1,7 +1,7 @@
 //! The reference kernels of [`crate::backend_v3`]: K17, K18, and the families they extend.
 //!
-//! They run over any [`Memory`]: [`Mem`], or a backend through its `read` and `write` ([`Host`]),
-//! which is how `launch_v3` reaches them today. A row's sums are taken as its format says ([`Elem`]).
+//! They run over any [`Memory`]; the reference backend's is [`Mem`]. A row's sums are taken as its
+//! format says ([`Elem`]).
 //! In FP32 every kernel repeats a part of `sparkplug_models::qwen4` operation by operation, so a
 //! program made of them can be held to that model bit by bit; in BF16 `linear` is K03, and
 //! `attend_window` without a window K16.
@@ -11,7 +11,7 @@
 use super::common::{invalid, Matrix};
 use super::Mem;
 use crate::arch::GridBitmap;
-use crate::backend::{Backend, Dev, SpkSlotView, SpkStepCtl, SpkWeight};
+use crate::backend::{Dev, SpkSlotView, SpkStepCtl, SpkWeight};
 use crate::backend_v3::{Elem, SpkRowsAt, V3Call};
 use crate::error::BackendError;
 use crate::layouts;
@@ -60,18 +60,6 @@ impl Memory for Mem {
     }
     fn store(&mut self, at: Dev, bytes: &[u8]) -> Result<(), BackendError> {
         self.write(at, bytes)
-    }
-}
-
-/// The memory of a backend whose addresses the host may use.
-pub struct Host<'a>(pub &'a mut (dyn Backend + 'a));
-
-impl Memory for Host<'_> {
-    fn load(&mut self, at: Dev, out: &mut [u8]) -> Result<(), BackendError> {
-        self.0.read(at, out)
-    }
-    fn store(&mut self, at: Dev, bytes: &[u8]) -> Result<(), BackendError> {
-        self.0.write(at, bytes)
     }
 }
 

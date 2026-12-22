@@ -93,7 +93,7 @@ impl Rig {
     }
 
     fn launch(&mut self, call: V3Call<'_>) -> Result<(), BackendError> {
-        (&mut self.b as &mut dyn Backend).launch_v3(&call)
+        self.b.launch_v3(&call)
     }
     fn run(&mut self, call: V3Call<'_>) {
         self.launch(call).unwrap();
@@ -180,7 +180,7 @@ impl Backend for Device {
 }
 
 /// A device has none of the operations, and says so by name; a backend that shares the reference one
-/// has them all; and a graph does not record what it could not replay.
+/// has them all; and a graph records a launch with its arguments, and runs it when it is replayed.
 #[test]
 fn a_backend_runs_an_operation_or_names_it() {
     let mut device = Device::new();
@@ -193,15 +193,17 @@ fn a_backend_runs_an_operation_or_names_it() {
     assert!(matches!(device.launch_v3(&V3Call::Head(&softcap)), Err(BackendError::Unsupported(m)) if m.contains("softcap (K13)")));
 
     let mut shared = SharedBackend::new();
-    let shared: &mut dyn Backend = &mut shared;
-    shared.require_v3(&V3Op::ALL).unwrap();
+    (&shared as &dyn Backend).require_v3(&V3Op::ALL).unwrap();
     let at = shared.alloc(16, MemClass::Scratch).unwrap().dev;
     shared.write(at, &f32_bytes(&[1.0, 100.0])).unwrap();
     let softcap = SpkHeadV3Args { logits: at, ..softcap };
+    let count = |b: &SharedBackend| b.0.lock().unwrap().launch_counts().get("softcap").copied();
     shared.begin_graph().unwrap();
-    assert!(matches!(shared.launch_v3(&V3Call::Head(&softcap)), Err(BackendError::Capture(_))));
-    shared.end_graph().unwrap();
     shared.launch_v3(&V3Call::Head(&softcap)).unwrap();
+    let g = shared.end_graph().unwrap();
+    assert_eq!(count(&shared), None);
+    shared.run_graph(g).unwrap();
+    assert_eq!(count(&shared), Some(1));
     let mut z = [0u8; 8];
     shared.read(at, &mut z).unwrap();
     assert_eq!(f32_slice(&z), [1f32.tanh(), 1.0]);

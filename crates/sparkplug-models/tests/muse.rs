@@ -113,8 +113,8 @@ fn the_engine_matches_the_reference_model_and_misses_no_part_of_the_block() {
     assert!(exact < 0.15, "{exact}");
 }
 
-/// The program of each layer is its own: K16 for a global layer, K16 with a window for a sliding one
-/// (an operation of `backend_v3`, which this count does not see), K15 for all of them.
+/// The program of each layer is its own: K16 for a global layer, K16 with a window for a sliding one,
+/// K15 for all of them. The steps are replays of a graph.
 #[test]
 fn global_layers_run_k16_and_sliding_layers_their_window() {
     let backend = SharedBackend::new();
@@ -123,12 +123,12 @@ fn global_layers_run_k16_and_sliding_layers_their_window() {
     assert_eq!(i.resolved, ResolvedProfile::Dense);
     assert_eq!(i.evidence, ProfileEvidence { routed_blocks: 0, dense_blocks: fx::LAYERS as u32 });
     let count = |k: &str| backend.0.lock().unwrap().launch_counts().get(k).copied().unwrap_or(0) as usize;
-    let before = [count("K15"), count("K16")];
+    let (before, windows) = ([count("K15"), count("K16")], count("attend_window"));
     assert_eq!(emitted_tokens(&run(&e, cold(&prompt(20), 9))).len(), 9);
-    // A prefill pass and nine steps.
+    // A prefill pass and nine steps, the first token's among them.
     assert_eq!(count("K15") - before[0], 10 * fx::LAYERS);
-    assert_eq!(count("K16") - before[1], 10 * GLOBAL);
-    assert_eq!(GLOBAL + SLIDING, fx::LAYERS);
+    assert_eq!((count("K16") - before[1], count("attend_window") - windows), (10 * GLOBAL, 10 * SLIDING));
+    assert_eq!(e.stats().graph_programs, 9);
     assert!((5..=12).all(|k| count(&format!("K{k:02}")) == 0), "no router, no experts");
 }
 
@@ -436,15 +436,17 @@ fn the_q2_screen_stays_off() {
     assert_eq!((t.head_steps(true), t.head_steps(false)), (0, 32));
 }
 
-/// A device has none of the four operations the block needs beyond K01 to K16: a request ends with
-/// their names, not with the tokens of a model without them.
+/// A device has none of the four operations the block needs beyond K01 to K16: the engine does not
+/// open, and says their names.
 #[test]
 fn a_device_is_refused_by_the_names_of_the_kernels_it_lacks() {
-    let e = open_on(artifact(), Box::new(AsDevice::new(true)), |_| ());
-    let ev = run(&e, cold(&prompt(12), 4));
-    assert!(emitted_tokens(&ev).is_empty(), "{ev:?}");
-    let Some(Event::Failed(e)) = ev.last() else { panic!("{ev:?}") };
-    let said = e.to_string();
+    let store = Arc::new(MemStore::from_bytes(artifact()).unwrap());
+    let arch = model_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+    let mut device = AsDevice::new(true);
+    let pool = PoolConfig { slots: 1, capacity_tokens: 1024, checkpoint_budget: 0, turn_keep: 0 };
+    let pool = Box::new(HostStatePool::new(arch.state_geometry(), pool, &mut device).unwrap());
+    let parts = EngineParts { arch, weights: store, backend: Box::new(device), pool };
+    let said = Engine::open(EngineConfig { max_context: 1024, ..Default::default() }, parts).err().unwrap().to_string();
     assert!(said.contains("qk_norm (K15), attend_window (K16), linear_gate (K03), softcap (K13) on a device"), "{said}");
 }
 

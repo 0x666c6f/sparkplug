@@ -391,6 +391,9 @@ impl Runner {
                 backend.caps().name
             )));
         }
+        if let Err(e) = backend.require_v3(&arch.needs_v3()) {
+            return Err(EngineError::Config(format!("{}: {e}", arch.spec().name)));
+        }
         if weights.residency() == Residency::HostOnly {
             backend.adopt(weights.payload_region(), true)?;
         }

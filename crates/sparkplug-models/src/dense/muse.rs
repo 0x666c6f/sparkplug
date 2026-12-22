@@ -15,8 +15,8 @@
 //! ```
 //!
 //! The four operations with a name are `sparkplug_core::backend_v3`'s: kernels that exist, with an
-//! argument they do not have in the C ABI. Only the reference backend has them, and the program asks
-//! before its first launch.
+//! argument they do not have in the C ABI. Only the reference backend has them; an engine asks when it
+//! opens, and the program before its first launch.
 //!
 //! The norm after a sublayer stands between the projection and the residual, so the residual
 //! epilogue of K03 does not apply. The residual rows are stream 0 of K02's wide residual, which
@@ -31,7 +31,7 @@ use sparkplug_core::error::ArchError;
 use super::{bf16_rows, BoundDense, DenseDims, Epi, Pass};
 
 /// What the block launches beyond K01 to K16.
-const OPS: [V3Op; 4] = [V3Op::QkNorm, V3Op::AttendWindow, V3Op::LinearGate, V3Op::Softcap];
+pub(super) const OPS: [V3Op; 4] = [V3Op::QkNorm, V3Op::AttendWindow, V3Op::LinearGate, V3Op::Softcap];
 /// Its rows, between launches and in the arena.
 const ELEM: u32 = Elem::Bf16 as u32;
 

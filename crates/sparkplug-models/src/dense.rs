@@ -36,6 +36,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use sparkplug_core::arch::*;
 use sparkplug_core::backend::*;
+use sparkplug_core::backend_v3::V3Op;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::numerics::f32_slice;
@@ -359,6 +360,10 @@ impl ModelArch for DenseArch {
 
     fn needs_dense_kernels(&self) -> bool {
         true
+    }
+
+    fn needs_v3(&self) -> Vec<V3Op> {
+        self.dims.block.as_ref().map_or(vec![], |_| muse::OPS.to_vec())
     }
 }
 

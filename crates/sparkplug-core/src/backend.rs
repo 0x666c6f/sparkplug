@@ -4,6 +4,7 @@
 //! Every pointer field is a device address stored as `u64` (`Dev`), so the structs are plain old
 //! data on every 64-bit host and `Send`. Sizes and field offsets are asserted at compile time below
 //! and checked against the C header by `sparkplug-cuda`'s ABI test.
+use crate::backend_v3::{V3Call, V3Op};
 use crate::error::BackendError;
 use crate::geometry::GdpGeom;
 use crate::weights::HostRegion;
@@ -1544,6 +1545,17 @@ pub trait Backend: Send {
     /// graph like a [`Backend::launch`].
     fn launch_tree(&mut self, call: &crate::tree::TreeCall<'_>) -> Result<(), BackendError> {
         Err(BackendError::Unsupported(format!("{} {} (draft trees) on {}", call.family(), call.name(), self.caps().name)))
+    }
+    /// Whether [`Backend::launch_v3`] runs `op`: a device can gain the operations of
+    /// [`crate::backend_v3`] one at a time.
+    fn supports_v3(&self, op: V3Op) -> bool {
+        let _ = op;
+        false
+    }
+    /// One launch of an operation that Qwen4 MoE or Muse-Glimmer need beyond K01 to K16. Recorded into
+    /// a graph like a [`Backend::launch`].
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!("{} on {}", call.op(), self.caps().name)))
     }
 }
 

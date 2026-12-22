@@ -1,17 +1,14 @@
 //! What Qwen4 MoE and Muse-Glimmer need beyond K01–K16, as kernel calls: [`V3Call`], launched with
-//! `launch_v3` on a [`dyn Backend`](Backend) (docs/ADRs/ADR-014-muse-qwen4.md §5).
+//! [`Backend::launch_v3`] (docs/ADRs/ADR-014-muse-qwen4.md §5).
 //!
 //! An operation is a family that exists with arguments it does not have yet (K01, K03, K13, K15,
 //! K16), or belongs to one of two new families: **K17**, the linear recurrence of Gated DeltaNet, and
 //! **K18**, gated attention over the groups an index picks and the other operations of Qwen4's block.
 //! The 14 families of the C ABI and the dense families are untouched. A backend answers for each
-//! operation by itself (`supports_v3`): a device can gain them one at a time, and a program can say
-//! which ones it lacks.
+//! operation by itself ([`Backend::supports_v3`]): a device can gain them one at a time, and an engine
+//! says which ones it lacks when it opens (`ModelArch::needs_v3`).
 //!
-//! **Only the reference backend has them** ([`crate::reference::v3`]). `launch_v3` is no method of
-//! the trait yet but one of `dyn Backend`, written over [`Backend::read`] and [`Backend::write`].
-//! So a launch cannot be recorded into a graph: a capture fails at the first one, and the engine
-//! runs the program launch by launch.
+//! **Only the reference backend has them** ([`crate::reference::v3`]).
 //!
 //! Addresses, NULL and `reserved` fields are as in [`crate::backend`]; the structs are not in the C
 //! header. "Factors" are the weights of a norm, `RAW_F32` as the release stores them.
@@ -19,7 +16,6 @@ use std::fmt;
 
 use crate::backend::{Backend, Dev, SpkWeight};
 use crate::error::BackendError;
-use crate::reference::v3;
 use crate::weights::TensorFormat;
 
 /// The format of a launch's rows, and of what it keeps of them in the slot (`elem`).
@@ -475,7 +471,7 @@ const _: () = {
     assert!(size_of::<SpkNgramMixArgs>() == 56 + 5 * 8 + 6 * 4);
 };
 
-/// One thing a backend can do or not: what `supports_v3` answers for.
+/// One thing a backend can do or not: what [`Backend::supports_v3`] answers for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum V3Op {
     EmbedStreams,
@@ -614,13 +610,66 @@ impl V3Call<'_> {
     }
 }
 
-impl dyn Backend + '_ {
-    /// Whether `launch_v3` runs `op` on this backend.
-    pub fn supports_v3(&self, op: V3Op) -> bool {
-        let _ = op;
-        self.caps().is_reference
-    }
+/// One launch with its arguments, as a graph keeps it.
+#[derive(Debug, Clone)]
+pub enum OwnedV3 {
+    EmbedStreams(SpkEmbedStreamsArgs),
+    Linear(SpkLinearV3Args),
+    Head(SpkHeadV3Args),
+    Qkv(SpkQkvArgs),
+    Attend(SpkAttendV3Args),
+    GatedDelta(SpkGatedDeltaArgs),
+    GroupIndex(SpkGroupIndexArgs),
+    StreamMix(SpkStreamMixArgs),
+    Route(SpkRouteV3Args),
+    Experts(SpkExpertsV3Args),
+    /// Twice as long as the others: the constants of the hash are in it.
+    NgramRows(Box<SpkNgramRowsArgs>),
+    NgramGather(SpkNgramGatherArgs),
+    NgramMix(SpkNgramMixArgs),
+}
 
+impl From<&V3Call<'_>> for OwnedV3 {
+    fn from(call: &V3Call<'_>) -> OwnedV3 {
+        match *call {
+            V3Call::EmbedStreams(a) => OwnedV3::EmbedStreams(*a),
+            V3Call::Linear(a) => OwnedV3::Linear(*a),
+            V3Call::Head(a) => OwnedV3::Head(*a),
+            V3Call::Qkv(a) => OwnedV3::Qkv(*a),
+            V3Call::Attend(a) => OwnedV3::Attend(*a),
+            V3Call::GatedDelta(a) => OwnedV3::GatedDelta(*a),
+            V3Call::GroupIndex(a) => OwnedV3::GroupIndex(*a),
+            V3Call::StreamMix(a) => OwnedV3::StreamMix(*a),
+            V3Call::Route(a) => OwnedV3::Route(*a),
+            V3Call::Experts(a) => OwnedV3::Experts(*a),
+            V3Call::NgramRows(a) => OwnedV3::NgramRows(Box::new(*a)),
+            V3Call::NgramGather(a) => OwnedV3::NgramGather(*a),
+            V3Call::NgramMix(a) => OwnedV3::NgramMix(*a),
+        }
+    }
+}
+
+impl OwnedV3 {
+    pub fn as_call(&self) -> V3Call<'_> {
+        match self {
+            OwnedV3::EmbedStreams(a) => V3Call::EmbedStreams(a),
+            OwnedV3::Linear(a) => V3Call::Linear(a),
+            OwnedV3::Head(a) => V3Call::Head(a),
+            OwnedV3::Qkv(a) => V3Call::Qkv(a),
+            OwnedV3::Attend(a) => V3Call::Attend(a),
+            OwnedV3::GatedDelta(a) => V3Call::GatedDelta(a),
+            OwnedV3::GroupIndex(a) => V3Call::GroupIndex(a),
+            OwnedV3::StreamMix(a) => V3Call::StreamMix(a),
+            OwnedV3::Route(a) => V3Call::Route(a),
+            OwnedV3::Experts(a) => V3Call::Experts(a),
+            OwnedV3::NgramRows(a) => V3Call::NgramRows(a),
+            OwnedV3::NgramGather(a) => V3Call::NgramGather(a),
+            OwnedV3::NgramMix(a) => V3Call::NgramMix(a),
+        }
+    }
+}
+
+impl dyn Backend + '_ {
     /// Refuses a program on a backend that lacks some of its operations, by the names of all of them:
     /// asked before its first launch, it leaves nothing half run.
     pub fn require_v3(&self, ops: &[V3Op]) -> Result<(), BackendError> {
@@ -629,15 +678,6 @@ impl dyn Backend + '_ {
             return Ok(());
         }
         Err(BackendError::Unsupported(format!("{} on {}: run it on the reference backend", missing.join(", "), self.caps().name)))
-    }
-
-    /// One launch of an operation of this module.
-    pub fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
-        self.require_v3(&[call.op()])?;
-        // A graph records launches, not host code. An empty write says so to a capture before
-        // anything has run.
-        self.write(0, &[])?;
-        v3::run(&mut v3::Host(self), call)
     }
 }
 

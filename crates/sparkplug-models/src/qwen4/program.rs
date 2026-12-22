@@ -346,6 +346,10 @@ impl ModelArch for Qwen4Arch {
     fn needs_dense_kernels(&self) -> bool {
         true
     }
+
+    fn needs_v3(&self) -> Vec<V3Op> {
+        OPS.to_vec()
+    }
 }
 
 /// The tensors a program asks for.

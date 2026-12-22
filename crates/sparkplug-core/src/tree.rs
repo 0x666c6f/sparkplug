@@ -24,6 +24,7 @@ use smallvec::SmallVec;
 
 use crate::arch::StateGeometry;
 use crate::backend::*;
+use crate::backend_v3::{V3Call, V3Op};
 use crate::error::BackendError;
 use crate::ids::TokenId;
 use crate::sampler::commit_path;
@@ -460,6 +461,12 @@ impl Backend for TreeSink<'_> {
     }
     fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
         self.inner.launch_tree(call)
+    }
+    fn supports_v3(&self, op: V3Op) -> bool {
+        self.inner.supports_v3(op)
+    }
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        self.inner.launch_v3(call)
     }
 }
 
